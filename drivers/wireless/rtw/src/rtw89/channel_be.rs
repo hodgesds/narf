@@ -18,14 +18,16 @@
 //! 2. `chip->ops->set_channel` = `rtw8922a_set_channel_mac` +
 //!    `rtw8922a_set_channel_bb` + `rtw8922a_set_channel_rf`
 //!    (rtw8922a.c:2232..2241). This owner programs the MAC leg
-//!    (`set_channel_mac_program`, rtw8922a.c:1048..1145) and the
-//!    BB leg (`set_channel_bb_program`, rtw8922a.c:2179..2198,
-//!    minus the two gain sub-legs — see remainders) synchronously
-//!    over the BAR2 register port; the RF leg
-//!    (`program_set_channel_rf`, rtw8922a_rfk.c:103) is an async
-//!    `rfk::Interface` owner in this file, because the RF writes
-//!    carry 100 us sleeps and the sync owner has no RF transport
-//!    (see below).
+//!    (`set_channel_mac_program`, rtw8922a.c:1048..1145), the BB
+//!    leg (`set_channel_bb_program`, rtw8922a.c:2179..2198, plus
+//!    the two gain sub-legs via `set_channel_bb_program_with_gain`
+//!    once the owner records them) and the RF leg
+//!    (`program_set_channel_rf_sync`, rtw8922a_rfk.c:103)
+//!    synchronously over the BAR2 register port — the RF writes
+//!    carry 100 us spins (`spin_delay_us`) over the sync HWSI
+//!    transport (`rf_access_be`), not sleeps on an async
+//!    `Interface`. The async RF leg (`program_set_channel_rf`)
+//!    remains for the native cold-start path.
 //! 3. `chip->ops->set_txpwr` (`rtw8922a_set_txpwr`,
 //!    rtw8922a.c:2540) — driven by
 //!    `Prepared8922a::set_channel` immediately after the MAC+BB
@@ -40,40 +42,28 @@
 //!    rtw8922a.c:2412). This owner records the band change in
 //!    `SetChannelOutcome::band_changed`; the SCAN offload and the
 //!    full `rtw8922a_rfk_channel` (rtw8922a.c:2388) run on the
-//!    async path (`rfk::be_channel::Channel`), which needs a
-//!    native BE `Interface` (H2C send + C2H report wait) that
-//!    does not exist on the 8922A path yet — a follow-up, not
-//!    invented here.
+//!    async path (`rfk::be_channel::Channel`), driven from the
+//!    native radio owner through its native BE `Interface`
+//!    (`native_radio_be_io::Port`) — not from this sync owner.
 //!
 //! What this owner deliberately does NOT program (each a grounded
 //! absence with its Linux site, for follow-up lanes):
 //! - The two gain sub-legs of `rtw8922a_ctrl_ch`
-//!   (rtw8922a.c:1508..1515): `rtw8922a_set_gain`
-//!   (`rtw8922a_set_lna_tia_gain` :1316 + `rtw8922a_set_rpl_gain`
-//!   :1271, both paths) and `rtw8922a_set_rx_gain_normal`
-//!   (:1451..1464, both paths). Both consume per-device calibration
-//!   state no BE owner produces yet: `rtwdev->bb_gain.be`
-//!   (`struct rtw89_phy_bb_gain_info_be`, decoded by
+//!   (rtw8922a.c:1508..1515), on the PLAIN BB program only:
+//!   `rtw8922a_set_gain` (`rtw8922a_set_lna_tia_gain` :1316 +
+//!   `rtw8922a_set_rpl_gain` :1271, both paths) and
+//!   `rtw8922a_set_rx_gain_normal` (:1451..1464, both paths).
+//!   Both consume per-device calibration state
+//!   (`rtwdev->bb_gain.be`, decoded by
 //!   `rtw89_phy_config_bb_gain_be`, phy_be.c:398, from the chip
-//!   BB-gain tables + efuse `rfe_type`) and
-//!   `rtwdev->efuse_gain.offset[]` + `offset_valid`. In-tree only
-//!   the AX decoder exists (`rtw89_phy_config_bb_gain_ax`,
-//!   consumed by `radio_gain::Gain` for the 8851B/8852C lanes);
-//!   there is no BE gain owner, so the BB program writes no gain
-//!   word — inventing one would be fabrication. The gain writes
-//!   are pinned absent by the BB tests (the LNA/TIA/RPL registers
-//!   stay untouched after a channel program).
-//! - The RF leg inside the sync `Prepared8922a::set_channel`:
-//!   `program_set_channel_rf` exists and is fixture-validated,
-//!   but the sync owner cannot drive it — it needs 100 us sleeps
-//!   (`fsleep(100)`, rtw8922a_rfk.c:82) and an RF transport, and
-//!   the only RF transports in-tree are async (`rfk::Interface`,
-//!   implemented natively only for the B/C adapters in
-//!   `command_native.rs`; no native BE `Interface` exists on the
-//!   8922A path yet). Wiring the RF leg into a station-path caller
-//!   needs that native BE `Interface` plus an async set-channel
-//!   entry point — the same missing piece as the async channel
-//!   RFK, not built here.
+//!   BB-gain tables + efuse `rfe_type`, and
+//!   `rtwdev->efuse_gain.offset[]` + `offset_valid`), held in-tree
+//!   as `radio_gain_be::Gain` + `factory_be::Calibration` and
+//!   programmed by `set_channel_bb_program_with_gain` once the
+//!   owner records them (`Prepared8922a::record_gain`). The plain
+//!   BB program takes no gain inputs, so it writes no gain word:
+//!   the BB tests pin the gain registers absent after a plain
+//!   program and present after a with-gain program.
 //! - The help enter/exit bracket (`rtw8922a_set_channel_help`,
 //!   rtw8922a.c:2321..2340, incl. `hal_reset` :2297 and the
 //!   DBCC-only pre/post BB/RF steps, which are no-ops without
@@ -84,10 +74,10 @@
 //! A refused `set_channel` writes nothing when the refusal
 //! happens before the MAC program (unknown station, geometry
 //! mismatch, unbuildable MAC program). A `set_txpwr` refusal
-//! AFTER the MAC+BB program leaves the MAC+BB registers on the
-//! new channel with the old power program: the owner records no
-//! channel, so a retry re-programs the MAC+BB idempotently before
-//! retrying power (see `Prepared8922a::set_channel`).
+//! AFTER the MAC+BB+RF program leaves the MAC+BB+RF registers on
+//! the new channel with the old power program: the owner records
+//! no channel, so a retry re-programs the MAC+BB+RF idempotently
+//! before retrying power (see `Prepared8922a::set_channel`).
 //!
 //! The RF leg mirrors Linux's partial-write behaviour: an
 //! `INV_RF_DATA` word is checked per (path, register) immediately
@@ -102,8 +92,10 @@ use super::eht::{
 };
 use super::irq::Regs;
 use super::operating_channel_c::{Band, Profile, Width};
-use super::{power, rfk};
+use super::{power, rf_access_be, rfk};
 use alloc::vec::Vec;
+use narf_scheduler::responsive_spin_until;
+use narf_time::Deadline;
 
 /// `R_BE_TXRATE_CHK` (`reg.h:7203`); the C1 alias is `0x14828`.
 pub(super) const R_BE_TXRATE_CHK: u32 = 0x10828;
@@ -228,7 +220,8 @@ pub(super) fn program_set_channel_mac(
 // `ctrl_ch`, `ctrl_bw`, `ctrl_cck_en`, `spur_elimination`, the
 // `R_RSTB_ASYNC` write, then the `rtw8922a_tssi_reset` pulse.
 // The two gain sub-legs of `ctrl_ch` are NOT programmed here
-// (no BE gain owner exists yet — see the module header).
+// (they live in `set_channel_bb_program_with_gain` — see the
+// module header).
 // Every address is the BE PHY window (`0x20000 + CR`, PHY_0
 // without DBCC, as in `radio_power_be`); values are positioned
 // into their masks, in this file's `apply_entry` convention.
@@ -708,6 +701,113 @@ pub(super) async unsafe fn program_set_channel_rf(
     for path in 0..2u8 {
         for (i, address) in RF_ADDR.into_iter().enumerate() {
             let actual = access.read(path, address).await?;
+            if actual == INV_RF_DATA {
+                return Err(power::Error::Gone.into());
+            }
+            if actual != stored[path as usize][i] {
+                return Err(power::Error::Access.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Blocking microsecond delay for the sync channel legs: the same
+/// `responsive_spin_until` idiom the sync efuse/FWDL owners use
+/// (`fwdl_be.rs`, `efuse.rs`). The sync `set_channel` owner runs
+/// under its owner lock with local IRQs masked, so the delay must
+/// spin, not sleep: 100 us per CFGCH write is ~400 us per channel
+/// set, bounded and pump-friendly.
+pub(super) fn spin_delay_us(us: u64) {
+    responsive_spin_until(|| false, Deadline::after_us(us));
+}
+
+/// Sync `rtw8922a_set_channel_rf` for `profile` over the BAR2
+/// register port: the same sequence as [`program_set_channel_rf`]
+/// (read both CFGCH words on both paths, the syn-path `INV_RF_DATA`
+/// refusal before any write, the per-(path, register) `INV_RF_DATA`
+/// check, write-back with a 100 us delay after each write, the
+/// CAV-only path-A LUT tail, read-back verification), driven
+/// through the sync HWSI transport (`rf_access_be::Rf::read_sync` /
+/// `write_sync`) instead of the async `rfk::Interface`. The CFGCH
+/// delays run through `delay` (production: [`spin_delay_us`];
+/// fixtures: a counting closure), so the 100 us sleeps are
+/// observable without real time. An `INV_RF_DATA` word is
+/// unreachable through the 20-bit HWSI transport (the read masks
+/// to `RFREG_MASK`); the checks are retained for Linux parity
+/// (rtw8922a_rfk.c:70..84) and covered by the async leg's
+/// fixtures. `Err(Policy)` for 320 MHz; `Err(Register(Gone))` on
+/// an `INV_RF_DATA` word or a gone device; `Err(Register(Timeout))`
+/// on an HWSI wait timeout; `Err(Register(Access))` on a read-back
+/// mismatch. A failure part-way leaves Linux's partial writes
+/// behind; a retry re-programs from the top.
+///
+/// # Safety
+/// Actual RTL8922A PHY_0 with completed BE tables and RFK init,
+/// inside the channel-help window, with exclusive radio ownership
+/// and a current channel grant for `profile`. `chip_version` is the
+/// retained `hal->cv`. Blocking spins of up to 3800 us per HWSI
+/// wait run in the caller's context.
+pub(super) unsafe fn program_set_channel_rf_sync(
+    regs: &mut impl Regs,
+    profile: Profile,
+    chip_version: u8,
+    delay: &mut impl FnMut(u64),
+) -> Result<(), rfk::Error> {
+    let value = set_channel_rf_value(profile).ok_or(rfk::Error::Policy)?;
+    let mut rf = rf_access_be::Rf::default();
+    let mut stored = [[0u32; 2]; 2];
+    for path in 0..2u8 {
+        for (i, address) in RF_ADDR.into_iter().enumerate() {
+            // SAFETY: this function's `# Safety` contract — exclusive
+            // radio ownership on the live BAR2 port, channel-help window.
+            stored[path as usize][i] = unsafe { rf.read_sync(regs, path, address, RFREG_MASK) }?;
+        }
+    }
+    // SAFETY: this function's `# Safety` contract — exclusive radio
+    // ownership on the live BAR2 port, channel-help window.
+    if unsafe { rf.read_sync(regs, 0, RR_CFGCH, RFREG_MASK) }? == INV_RF_DATA {
+        return Err(power::Error::Gone.into());
+    }
+    const CLEAR: u32 = RR_CFGCH_BAND1 | RR_CFGCH_BW_V2 | RR_CFGCH_BAND0 | RR_CFGCH_CH;
+    for path in 0..2u8 {
+        for (i, address) in RF_ADDR.into_iter().enumerate() {
+            let old = stored[path as usize][i];
+            if old == INV_RF_DATA {
+                return Err(power::Error::Gone.into());
+            }
+            let new = (old & !CLEAR) | value;
+            stored[path as usize][i] = new;
+            // SAFETY: this function's `# Safety` contract — exclusive
+            // radio ownership on the live BAR2 port, channel-help window.
+            unsafe { rf.write_sync(regs, path, address, RFREG_MASK, new) }?;
+            delay(CFGCH_SLEEP_US);
+        }
+    }
+    if chip_version == CHIP_CAV {
+        // CAV-only LUT tail (rtw8922a_rfk.c:87..101), path A.
+        let lutwd1 = if profile.band() == Band::Ghz2 {
+            0x0c990
+        } else {
+            0x0c190
+        };
+        for (address, word) in [
+            (RR_LUTWE, 0x80000),
+            (RR_LUTWA, 0x00003),
+            (RR_LUTWD1, lutwd1),
+            (RR_LUTWD0, 0xebe38),
+            (RR_LUTWE, 0x00000),
+        ] {
+            // SAFETY: this function's `# Safety` contract — exclusive
+            // radio ownership on the live BAR2 port, channel-help window.
+            unsafe { rf.write_sync(regs, 0, address, RFREG_MASK, word) }?;
+        }
+    }
+    for path in 0..2u8 {
+        for (i, address) in RF_ADDR.into_iter().enumerate() {
+            // SAFETY: this function's `# Safety` contract — exclusive
+            // radio ownership on the live BAR2 port, channel-help window.
+            let actual = unsafe { rf.read_sync(regs, path, address, RFREG_MASK) }?;
             if actual == INV_RF_DATA {
                 return Err(power::Error::Gone.into());
             }

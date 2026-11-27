@@ -3,11 +3,13 @@
 // Linux driver family: drivers/net/wireless/realtek/rtw89/. See LICENSES.md.
 
 use super::bacam_v1;
+use super::channel_be;
 use super::chip_8922a;
 use super::dma::{TxBd, TXBD_OPT_LS, TXCH_NUM};
 use super::dma_8922a::WP_SEL_BASE;
 use super::dma_be::{Regs, INIT_CFG1};
 use super::efuse_be::BeFactory;
+use super::factory_be::Calibration;
 use super::fw::FwError;
 use super::irq::Line;
 use super::mac::ChipId;
@@ -16,10 +18,12 @@ use super::prepared::{self, Files};
 use super::prepared_8922a::*;
 use super::ra_mask::{EhtCaps, StationCaps};
 use super::radio_assets::Element;
+use super::radio_gain_be::Gain;
 use super::radio_power_c::{
     ID_BYRATE, ID_LMT_2GHZ, ID_LMT_5GHZ, ID_LMT_6GHZ, ID_LMT_RU_2GHZ, ID_LMT_RU_5GHZ,
     ID_LMT_RU_6GHZ, ID_REGD, ID_TX_SHAPE_LMT, RS_CCK, RS_HEDCM, RS_MCS, RS_OFDM, RS_OFFSET, WW,
 };
+use super::radio_table::Pair;
 use super::station_8922a::{Band, Error as StationError, LinkRequest, Request, SixGhzAdmission};
 use super::tx_8922a::{PrepareArgs, DATA_RING_DEPTH};
 use super::txrx_be::{encode_txwd_be, fill_txwd_info_v2, TxwdBeInfo, TxwdInfoV2};
@@ -39,6 +43,13 @@ struct Model {
     regs32: BTreeMap<u32, u32>,
     regs16: BTreeMap<u32, u16>,
     bound_clears: bool,
+    /// Emulated HWSI radio slots, per (path, RF address), for the
+    /// sync `set_channel` RF leg (`channel_be`): a port write
+    /// lands the 20-bit word here; a control write with a rising
+    /// POLL bit completes the pending indirect read with the
+    /// slot's word in `rf_status`.
+    rf: BTreeMap<(u8, u8), u32>,
+    rf_status: [u32; 2],
 }
 
 impl Model {
@@ -47,6 +58,8 @@ impl Model {
             regs32: BTreeMap::new(),
             regs16: BTreeMap::new(),
             bound_clears: false,
+            rf: BTreeMap::new(),
+            rf_status: [0; 2],
         }
     }
 
@@ -82,13 +95,35 @@ impl Regs for Model {
 
 /// [`super::irq::Regs`] over the same fixture bank, for the v2
 /// interrupt programs. Infallible, like the production `MmioRegs`.
+/// The HWSI status reads return the emulated RF status and the
+/// HWSI control/port writes carry their side effects (see the
+/// `Model` fields); every other address behaves as the plain bank.
 impl super::irq::Regs for Model {
     fn read32(&mut self, address: u32) -> Result<u32, super::power::Error> {
+        for path in 0..2 {
+            if address == [0x22c24, 0x22d24][path] {
+                return Ok(self.rf_status[path]);
+            }
+        }
         Ok(<Self as Regs>::read32(self, address))
     }
 
     fn write32(&mut self, address: u32, value: u32) -> Result<(), super::power::Error> {
+        let old = <Self as Regs>::read32(self, address);
         <Self as Regs>::write32(self, address, value);
+        for path in 0..2u8 {
+            let p = usize::from(path);
+            if address == [0x22adc, 0x22bdc][p] && old & 4 == 0 && value & 4 != 0 {
+                let addr = ((value >> 4) & 0xff) as u8;
+                let data = self.rf.get(&(path, addr)).copied().unwrap_or(0);
+                self.rf_status[p] = 0x8000_0000 | data;
+            }
+            if address == [0x22ae0, 0x22be0][p] {
+                let addr = value as u8;
+                let word = (value >> 8) & 0xfffff;
+                self.rf.insert((path, addr), word);
+            }
+        }
         Ok(())
     }
 }
@@ -1614,10 +1649,10 @@ fn smoke_rtw89_prepared_8922a_set_channel_drives_mac_and_txpwr() -> TestResult {
     let Some(profile) = Profile::new20(ChanBand::Ghz6, 37) else {
         return TestResult::Fail("6GHz ch37 profile refused");
     };
-    // A set_txpwr refusal AFTER the MAC+BB program leaves the
-    // MAC+BB registers on the new channel with the old power
-    // program and records no channel: only the 5 MAC registers
-    // and the 20 BB registers land.
+    // A set_txpwr refusal AFTER the MAC+BB+RF program leaves the
+    // MAC+BB+RF registers on the new channel with the old power
+    // program and records no channel: only the 5 MAC registers,
+    // the 20 BB registers and the 6 RF registers land.
     let no_byrate: Vec<Element> = txpwr_elements()
         .into_iter()
         .filter(|e| e.id != ID_BYRATE)
@@ -1626,16 +1661,19 @@ fn smoke_rtw89_prepared_8922a_set_channel_drives_mac_and_txpwr() -> TestResult {
     if owner
         .set_channel(macid, profile, &no_byrate, *b"US", &mut regs)
         .is_ok()
-        || regs.regs32.len() != 25
+        || regs.regs32.len() != 31
         || regs.regs32.get(&0x10088) != Some(&0x0001_0000)
         || regs.regs32.get(&0x26B4C) != Some(&6135)
         || regs.regs32.get(&0x26B50) != Some(&43)
         || regs.regs32.get(&0x20734) != Some(&0x0082_0000)
+        || regs.regs32.get(&0x2e060) != Some(&0x30025)
+        || regs.regs32.get(&0x22ae0) != Some(&0x0300_2518)
+        || regs.regs32.get(&0x22be0) != Some(&0x0300_2518)
         || regs.regs32.contains_key(&0x11E00)
         || owner.channel().is_some()
     {
         return TestResult::Fail(
-            "set_channel without BYRATE did not fail after the MAC+BB program",
+            "set_channel without BYRATE did not fail after the MAC+BB+RF program",
         );
     }
     // First channel-set: MAC words (rtw8922a_set_channel_mac,
@@ -1643,8 +1681,10 @@ fn smoke_rtw89_prepared_8922a_set_channel_drives_mac_and_txpwr() -> TestResult {
     // CCK_EN|RTS6, SIFS 0x3f/0x3e), BB words
     // (rtw8922a_set_channel_bb, 20 MHz 6 GHz: FC0 6135, SCO 43,
     // chan_idx 0x82, band-select 0, CCK off, RSTB_ASYNC 1, TSSI
-    // pulsed to 1), plus the 194-register set_txpwr program
-    // (by-rate head as in the set_txpwr test).
+    // pulsed to 1), RF words (rtw8922a_set_channel_rf, 20 MHz
+    // 6 GHz ch37: CFGCH 0x30025 on both paths, direct + port),
+    // plus the 194-register set_txpwr program (by-rate head as in
+    // the set_txpwr test).
     let mut regs = Model::new();
     let outcome = match owner.set_channel(macid, profile, &elements, *b"US", &mut regs) {
         Ok(outcome) => outcome,
@@ -1669,15 +1709,20 @@ fn smoke_rtw89_prepared_8922a_set_channel_drives_mac_and_txpwr() -> TestResult {
         || regs.regs32.get(&0x20704) != Some(&0x2)
         || regs.regs32.get(&0x2E60C) != Some(&0x0001_0000)
         || regs.regs32.get(&0x2E70C) != Some(&0x0001_0000)
+        || regs.regs32.get(&0x2e060) != Some(&0x30025)
+        || regs.regs32.get(&0x2f060) != Some(&0x30025)
+        || regs.regs32.get(&0x22ae0) != Some(&0x0300_2518)
+        || regs.regs32.get(&0x22be0) != Some(&0x0300_2518)
         || regs.regs32.get(&0x11E00) != Some(&0x0302_0105)
-        || regs.regs32.len() != 219
+        || regs.regs32.len() != 225
     {
-        return TestResult::Fail("set_channel did not run the MAC + BB + set_txpwr programs");
+        return TestResult::Fail("set_channel did not run the MAC + BB + RF + set_txpwr programs");
     }
     // Retune across bands: a second station admitted on 5 GHz
     // 80 MHz primary 36 (center 42). Band change reported, MAC
-    // words for 80 MHz (RFMOD 2, SIFS 0x41/0x41), and the
-    // set_txpwr program ran (by-rate head present).
+    // words for 80 MHz (RFMOD 2, SIFS 0x41/0x41), RF words
+    // (CFGCH 0x1092a on both paths), and the set_txpwr program
+    // ran (by-rate head present).
     let mut req5 = base_req();
     req5.width_mhz = 80;
     let macid5 = match owner.admit_station(&req5) {
@@ -1705,9 +1750,11 @@ fn smoke_rtw89_prepared_8922a_set_channel_drives_mac_and_txpwr() -> TestResult {
         || regs5.regs32.get(&0x26B54) != Some(&0x2000)
         || regs5.regs32.get(&0x20734) != Some(&0x0020_0000)
         || regs5.regs32.get(&0x2E44C) != Some(&1)
+        || regs5.regs32.get(&0x2e060) != Some(&0x1092a)
+        || regs5.regs32.get(&0x2f060) != Some(&0x1092a)
         || !regs5.regs32.contains_key(&0x11E00)
     {
-        return TestResult::Fail("5GHz retune did not run the MAC + BB + set_txpwr programs");
+        return TestResult::Fail("5GHz retune did not run the MAC + BB + RF + set_txpwr programs");
     }
     // Refusals write nothing: an unknown MACID, a channel that
     // disagrees with the admitted station's geometry, and a
@@ -1741,4 +1788,164 @@ fn smoke_rtw89_prepared_8922a_set_channel_drives_mac_and_txpwr() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/rtw89",
     smoke_rtw89_prepared_8922a_set_channel_drives_mac_and_txpwr
+);
+
+/// Same BE gain tables as the `channel_be` with-gain pins:
+/// distinctive LNA/TIA/OP1dB/RPL values on band 0 (2.4 GHz)
+/// path A and band 1 (5 GHz low) path B.
+fn gain_fixture() -> Gain {
+    Gain::decode(
+        &[
+            Pair(0x0000_0000, 0x0403_0201),
+            Pair(0x0000_0001, 0x0007_0605),
+            Pair(0x0000_0002, 0x0000_0908),
+            Pair(0x0300_0000, 0x0403_0201),
+            Pair(0x0300_0002, 0x0403_0201),
+            Pair(0x0100_0030, 0x0403_0201),
+            Pair(0x0100_0031, 0x0807_0605),
+            Pair(0x0100_0000, 0x0000_007f),
+            Pair(0x0001_1100, 0x2120_1f1e),
+            Pair(0x0101_0130, 0x0403_0201),
+            Pair(0x0101_0131, 0x0807_0605),
+        ],
+        1,
+    )
+    .unwrap()
+}
+
+/// Same packed RF logical map as the `channel_be` calibration
+/// pin: byte `i` at offset `i`.
+fn calibration_fixture() -> Calibration {
+    let mut rf = [0u8; 440];
+    for (i, v) in rf.iter_mut().enumerate() {
+        *v = i as u8;
+    }
+    Calibration::from_logical(&rf).unwrap()
+}
+
+/// Fold a BB program per address the way `verify_program` does:
+/// later and overlapping writes win within each address.
+/// (`ProgramEntry` is the `(address, mask, value)` triple from
+/// `eht.rs`.)
+fn fold_program(program: &[(u32, u32, u32)]) -> BTreeMap<u32, (u32, u32)> {
+    let mut folded: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    for &(address, mask, value) in program {
+        let bits = value & mask;
+        match folded.get_mut(&address) {
+            Some(entry) => {
+                entry.0 |= mask;
+                entry.1 = (entry.1 & !mask) | bits;
+            }
+            None => {
+                folded.insert(address, (mask, bits));
+            }
+        }
+    }
+    folded
+}
+
+fn smoke_rtw89_prepared_8922a_set_channel_with_gain_programs_mac_bb_rf_txpwr() -> TestResult {
+    use super::operating_channel_c::{Band as ChanBand, Profile};
+    let elements = txpwr_elements();
+    // 2.4 GHz 20 MHz ch1 station, the `Profile::INITIAL` geometry
+    // the native cold-start path programs with gain.
+    let mut req = base_req();
+    req.band = Band::Ghz2;
+    req.width_mhz = 20;
+    req.primary = 1;
+    req.six_ghz = None;
+    let mut owner = match Prepared8922a::new(factory(), 1) {
+        Ok(owner) => owner,
+        Err(_) => return TestResult::Fail("Prepared8922a::new failed"),
+    };
+    let macid = match owner.admit_station(&req) {
+        Ok(macid) => macid,
+        Err(_) => return TestResult::Fail("2.4GHz ch1 admission refused"),
+    };
+    let gain = gain_fixture();
+    let cal = calibration_fixture();
+    owner.record_gain(gain.clone(), cal.clone());
+    let Some(profile) = Profile::new20(ChanBand::Ghz2, 1) else {
+        return TestResult::Fail("2.4GHz ch1 profile refused");
+    };
+    if profile != Profile::INITIAL {
+        return TestResult::Fail("2.4GHz ch1 20MHz is not Profile::INITIAL");
+    }
+    let mut regs = Model::new();
+    let outcome = match owner.set_channel(macid, profile, &elements, *b"US", &mut regs) {
+        Ok(outcome) => outcome,
+        Err(_) => return TestResult::Fail("set_channel with gain refused"),
+    };
+    if !outcome.band_changed || owner.channel() != Some(profile) {
+        return TestResult::Fail(
+            "set_channel with gain did not report a band change and retain it",
+        );
+    }
+    // Gain words (rtw8922a_set_gain, 2.4 GHz ch1) + calibration
+    // words (rtw8922a_set_rx_gain_normal), absolute addresses:
+    // 0x41e8/0x45e8 carry the gain RPL + OFDM merge.
+    let w = |addr: u32| regs.regs32.get(&addr).copied();
+    if w(0x2409c) != Some(0x0200_0100)
+        || w(0x2449c) != Some(0)
+        || w(0x24054) != Some(0x0020_0000)
+        || w(0x24058) != Some(0x9)
+        || w(0x240ac) != Some(0x0302_0100)
+        || w(0x240b0) != Some(0x04)
+        || w(0x240b4) != Some(0x0201_0000)
+        || w(0x240b8) != Some(0x0403)
+        || w(0x241e8) != Some(0x0302_017f)
+        || w(0x241ec) != Some(0x0706_0504)
+        || w(0x241f0) != Some(0x7f08)
+        || w(0x241f4) != Some(0)
+        || w(0x245e8) != Some(0x0000_007f)
+        || w(0x2672c) != Some(0x44)
+        || w(0x26750) != Some(0xf3)
+        || w(0x240c8) != Some(0xa400_0000)
+        || w(0x244c8) != Some(0x9f00_0000)
+        || w(0x241f8) != Some(0x007f_527f)
+        || w(0x24208) != Some(0x527f_0000)
+        || w(0x245f8) != Some(0x007f_667f)
+        || w(0x24608) != Some(0x667f_0000)
+    {
+        return TestResult::Fail("set_channel with gain did not program the Linux gain words");
+    }
+    // RF words (rtw8922a_set_channel_rf, 2.4 GHz ch1, CBV:
+    // CFGCH 0x1 on both paths, direct + port).
+    if w(0x2e060) != Some(0x1)
+        || w(0x2f060) != Some(0x1)
+        || w(0x22ae0) != Some(0x118)
+        || w(0x22be0) != Some(0x118)
+    {
+        return TestResult::Fail("set_channel with gain did not program the RF words");
+    }
+    // Cross-path agreement: the owner-programmed BB gain regs
+    // equal the native cold-start builder's output for the same
+    // profile + tables. The builder and the owner must agree
+    // register-for-register — the gain addresses are exactly
+    // where the with-gain fold differs from the plain fold.
+    let Some(plain) = channel_be::set_channel_bb_program(Profile::INITIAL) else {
+        return TestResult::Fail("plain BB program refused Profile::INITIAL");
+    };
+    let Some(with_gain) =
+        channel_be::set_channel_bb_program_with_gain(Profile::INITIAL, &gain, &cal)
+    else {
+        return TestResult::Fail("with-gain BB program refused Profile::INITIAL");
+    };
+    let plain = fold_program(&plain);
+    let with_gain = fold_program(&with_gain);
+    for (address, (_, expected)) in &with_gain {
+        let plain_value = plain.get(address).map(|entry| entry.1);
+        if plain_value == Some(*expected) {
+            continue;
+        }
+        if regs.regs32.get(address).copied() != Some(*expected) {
+            return TestResult::Fail("owner BB gain program differs from the native builder");
+        }
+    }
+    TestResult::Pass
+}
+
+kernel_test_in!(
+    "drivers/wireless/rtw89",
+    smoke_rtw89_prepared_8922a_set_channel_with_gain_programs_mac_bb_rf_txpwr
 );
