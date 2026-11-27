@@ -696,6 +696,16 @@ impl rfk::Interface for Port<'_> {
             (2, 11, 1) if wlan => Some(ReportKind::Iqk),
             (2, 11, 0) if wlan => Some(ReportKind::Tssi),
             (2, 11, 3) if wlan => Some(ReportKind::Dpk),
+            // TX-duty (`rtw89_fw_h2c_tx_duty`, `fw.c:5746`): the
+            // thermal-protect H2C, `H2C_CAT_MAC` /
+            // `H2C_CL_MAC_FW_OFLD` / `H2C_FUNC_TX_DUTY`, no C2H
+            // report expected (ack 0, 0). No other MAC-category
+            // command is admitted on this sealed path.
+            (
+                super::h2c::H2C_CAT_MAC,
+                super::h2c::H2C_CL_MAC_FW_OFLD,
+                super::h2c::H2C_FUNC_TX_DUTY,
+            ) => None,
             _ => return Err(rfk::Error::Policy),
         };
         self.control(cat, class, func, payload, expected)

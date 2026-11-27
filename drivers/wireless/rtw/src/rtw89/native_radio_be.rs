@@ -25,6 +25,7 @@ use super::{
         self, be_channel, be_features::Features, be_late, be_notify, be_tssi, c_tssi,
         Interface as _,
     },
+    thermal_be,
 };
 use core::sync::atomic::AtomicBool;
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
@@ -76,6 +77,7 @@ pub(super) struct Radio {
     coex: be_coex::Owner,
     channel_rfk: be_channel::Channel,
     tracking: Option<c_tssi::Tracking>,
+    thermal: thermal_be::ThermalStat,
     rf: rf_access_be::Rf,
     operating: phy_operating_be::Operating,
     paths: be_path::Paths,
@@ -151,6 +153,24 @@ impl Radio {
     pub(super) fn late_report(&self, kind: rfk::be_rfk::ReportKind) -> Option<rfk::be_rfk::Report> {
         self.late.report(kind)
     }
+    /// One `rtw89_phy_stat_track` thermal half-period for the
+    /// retained 8922A radio (`phy.c:6269` thermal steps, 2 s
+    /// `rtw89_track_work` cadence): per-path thermal update plus
+    /// thermal protect, sending the TX-duty H2C only on a level
+    /// change. Mirrors the AX station's `track()` driver shape
+    /// (`station.rs`): the caller supplies the current native
+    /// `Port` and the clock; this owner holds the state. Returns
+    /// the new protect level when a duty command was sent.
+    /// Remainder: no periodic caller drives this yet — the BE
+    /// station/track-work loop does not exist (station path not
+    /// production); the loop calls this when it lands.
+    pub(super) async fn thermal_track(
+        &mut self,
+        port: &mut Port<'_>,
+        now_ms: u64,
+    ) -> Result<Option<u8>, rfk::Error> {
+        self.thermal.tick(port, now_ms).await
+    }
     /// # Safety
     /// Same exclusive original function and original completed checked
     /// FW/System/closedTRX owner which produced every supplied source fact.
@@ -189,6 +209,12 @@ impl Radio {
         let power_channel =
             radio_power_be::Channel::new(Band::Ghz2, 1, 1, radio_power_be::Bw::Mhz20)
                 .ok_or(Error::State)?;
+        // Linux `rtw89_phy_stat_track` thermal half (`phy.c:6269`):
+        // the 2 s thermal-stat/protect owner, thresholded by this
+        // device's PCI thermal quirk (0xb4 for the Dell 0xa891
+        // device, else 0 = protect off). The periodic caller drives
+        // `thermal_track`; this only installs the owner.
+        self.thermal = thermal_be::ThermalStat::new(be_qualification::thermal_threshold(device.id));
         self.power_plan = Some(radio_power_be::Plan::from_assets(
             assets,
             factory.factory.rfe_type,

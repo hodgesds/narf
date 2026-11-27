@@ -120,6 +120,10 @@ pub const H2C_FUNC_PACKET_OFLD: u8 = 0x1;
 pub const H2C_FUNC_OFLD_CFG: u8 = 0x14;
 /// `H2C_FUNC_SCANOFLD` (0x17). `fw.h:4593`. AX scan offload.
 pub const H2C_FUNC_SCANOFLD: u8 = 0x17;
+/// `H2C_FUNC_TX_DUTY` (0x18). `fw.h:4851`. Thermal-protect TX-duty
+/// (`rtw89_fw_h2c_tx_duty`, `fw.c:5746`): class `H2C_CL_MAC_FW_OFLD`,
+/// no ACK.
+pub const H2C_FUNC_TX_DUTY: u8 = 0x18;
 /// `H2C_FUNC_SCANOFLD_BE` (0x2C). `fw.h:4600`. BE scan offload.
 pub const H2C_FUNC_SCANOFLD_BE: u8 = 0x2C;
 /// `H2C_FUNC_ADD_SCANOFLD_CH` (0x16). `fw.h:4592`.
