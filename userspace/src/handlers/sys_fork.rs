@@ -68,15 +68,16 @@ pub(super) fn fork_cpu(allowed: narf_scheduler::CpuSet) -> Option<narf_scheduler
     narf_scheduler::select_fork_cpu_prefer_current(allowed, preferred).or(rotated)
 }
 
-/// Boot trace: the first few forks print the child's allowed CPUs and
+/// Boot trace (level 7, debug): the first few forks record the child's allowed CPUs and
 /// whether they came from the parent's explicit affinity, so a hardware
-/// boot shows whether userspace spreads beyond the boot CPU.
+/// boot shows whether userspace spreads beyond the boot CPU. Recorded in
+/// the klog store for dmesg; not printed to the console at default loglevel.
 pub(super) fn trace_fork_affinity(parent: u64, allowed: narf_scheduler::CpuSet, inherited: bool) {
     static LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
         use core::fmt::Write as _;
         let _ = writeln!(
-            narf_console::Writer,
+            narf_console::PriorityWriter::<7>,
             "  fork-affinity: parent={parent} allowed={:#x} inherited={inherited} online={:#x}",
             allowed.bits(),
             narf_scheduler::online_cpu_set().bits(),
