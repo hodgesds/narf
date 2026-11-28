@@ -2422,11 +2422,35 @@ impl Transport {
         if !ssids.is_empty() {
             crate::platform::reg_db::ensure_domain().map_err(|_| Error::Authority)?;
         }
-        self.session
+        let result = self
+            .session
             .scan_with_options_and_policy(channels, ssids, options, || {
                 crate::platform::reg_db::get_domain().ok_or(Error::Authority)
             })
-            .await
+            .await;
+        if self.session.firmware.connac3 && crate::mt7921::debug::enabled() {
+            use core::fmt::Write;
+            match &result {
+                Ok(report) => {
+                    let _ = writeln!(
+                        crate::platform::Console,
+                        "mt7925: scan {} channels, RX packets {}, ignored {}, BSS {}",
+                        channels.len(),
+                        report.received,
+                        report.ignored,
+                        report.bss.len()
+                    );
+                }
+                Err(error) => {
+                    let _ = writeln!(
+                        crate::platform::Console,
+                        "mt7925: scan failed in {:?}: {error:?}",
+                        self.session.state
+                    );
+                }
+            }
+        }
+        result
     }
     /// Prepare the bounded native HT20 RX/A-MSDU owner from actual radio/AP
     /// capabilities. This does not enable HT MLME, peer firmware state or TX.

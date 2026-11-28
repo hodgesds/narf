@@ -73,6 +73,15 @@ pub struct ScanReport {
 impl ScanReport {
     fn observe(&mut self, packet: &[u8], nss: u8, channels: &[u8], modern: bool) {
         self.received = self.received.saturating_add(1);
+        if modern && self.received <= 2 && crate::mt7921::debug::enabled() {
+            use core::fmt::Write;
+            let words = [0, 4, 8, 12, 16].map(|offset| word(packet, offset).unwrap_or_default());
+            let fc = connac3::observation(packet).and_then(|(frame, _, _)| frame.first().copied());
+            let _ = writeln!(
+                crate::platform::Console,
+                "mt7925: scan RXD {words:x?}, frame control {fc:x?}"
+            );
+        }
         if let Some((bss, beacon)) = scan_observation(packet, nss, modern) {
             if scan_id(&bss).is_some_and(|id| channels.contains(&id)) {
                 self.record_observation(beacon, bss);
@@ -683,6 +692,8 @@ impl<B: Backend> Session<B> {
         // installs a separate authenticated host policy before transmission.
         self.set_scan_domain(&passive_domain(info)).await?;
         if self.firmware.connac3 {
+            self.exchange(Command::Unified { id: 8 }, &connac3::receive_beacons())
+                .await?;
             return Ok(());
         }
         self.exchange(

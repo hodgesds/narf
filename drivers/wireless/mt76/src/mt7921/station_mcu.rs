@@ -487,6 +487,16 @@ impl<B: Backend> Session<B> {
                     }
                     let status = u32::from_le_bytes(event[40..44].try_into().unwrap());
                     if status != 0 {
+                        if self.firmware.connac3 && crate::mt7921::debug::enabled() {
+                            use core::fmt::Write;
+                            let tag = body
+                                .get(4..6)
+                                .map(|tag| u16::from_le_bytes([tag[0], tag[1]]));
+                            let _ = writeln!(
+                                crate::platform::Console,
+                                "mt7925: UNI {id:#x} tag {tag:x?} seq {seq} rejected: {status:#x}"
+                            );
+                        }
                         return Err(Error::RejectedCommand(status));
                     }
                 }
