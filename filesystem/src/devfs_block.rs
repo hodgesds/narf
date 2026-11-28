@@ -188,7 +188,7 @@ impl BlockFile {
         const BLKGETSIZE: u32 = 0x1260; // _IO(0x12,96)  -> long, 512-byte sectors
         const BLKFLSBUF: u32 = 0x1261; // _IO(0x12,97)  -> flush, no arg
         const BLKSSZGET: u32 = 0x1268; // _IO(0x12,104) -> int, logical sector size
-        const BLKBSZGET: u32 = 0x8008_1270; // _IOR(0x12,112,size_t) -> u64 soft block size
+        const BLKBSZGET: u32 = 0x8008_1270; // encoded size_t, but returns int soft block size
         const BLKGETSIZE64: u32 = 0x8008_1272; // _IOR(0x12,114,size_t) -> u64 byte capacity
         const BLKPBSZGET: u32 = 0x127B; // _IO(0x12,123) -> int, physical block size
 
@@ -222,8 +222,10 @@ impl BlockFile {
                 Ok(0)
             }
             BLKBSZGET => {
-                // Soft block size (size_t). Default to the logical size.
-                ctx.write(arg, &(self.block_size as u64).to_le_bytes())?;
+                // Linux's historical command encodes sizeof(size_t), but
+                // blkdev_ioctl uses put_int. Writing eight bytes corrupts
+                // callers such as libblkid that pass a four-byte int.
+                ctx.write(arg, &self.block_size.to_le_bytes())?;
                 Ok(0)
             }
             BLKFLSBUF => {
@@ -1101,6 +1103,7 @@ fn smoke_block_ioctl_sizes() -> TestResult {
     const BLKGETSIZE: u32 = 0x1260;
     const BLKSSZGET: u32 = 0x1268;
     const BLKGETSIZE64: u32 = 0x8008_1272;
+    const BLKBSZGET: u32 = 0x8008_1270;
 
     let file = BlockFile::from_dev(Arc::new(MockBlk));
 
@@ -1115,6 +1118,21 @@ fn smoke_block_ioctl_sizes() -> TestResult {
     let g = ctx.buf.lock();
     if g.len() != 8 || u64::from_le_bytes(g[..8].try_into().unwrap()) != 1_048_576 {
         return TestResult::Fail("BLKGETSIZE64 returned wrong byte capacity");
+    }
+    drop(g);
+
+    // Linux BLKBSZGET encodes an eight-byte size_t but writes a four-byte
+    // int. libblkid places that int immediately before its stack canary.
+    let ctx = CaptureCtx {
+        buf: IrqSafeSpinLock::new(Vec::new()),
+    };
+    match poll_ready(file.ioctl_user(BLKBSZGET, 0x1000, &ctx)) {
+        Some(Ok(0)) => {}
+        _ => return TestResult::Fail("BLKBSZGET did not succeed"),
+    }
+    let g = ctx.buf.lock();
+    if g.len() != 4 || u32::from_le_bytes(g[..4].try_into().unwrap()) != 512 {
+        return TestResult::Fail("BLKBSZGET must write exactly one C int");
     }
     drop(g);
 

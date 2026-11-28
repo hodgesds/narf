@@ -157,6 +157,9 @@ responses. With the advertised ABI version, libdevmapper completes its own
 udev cookie when the response reports no generated event.
 Block nodes implement `BLKROGET` using their effective read-only state, in
 addition to the existing size and sector-geometry queries used by cryptsetup.
+`BLKBSZGET` writes a four-byte C `int`, matching Linux's historical payload
+ABI even though its command number encodes an eight-byte `size_t`; bytes
+after that result remain untouched.
 
 `sysfs::refresh_block_devices()` refreshes discovery links without emitting
 uevents or completing cookies. DM nodes live at `/sys/devices/virtual/block/dm-N`
