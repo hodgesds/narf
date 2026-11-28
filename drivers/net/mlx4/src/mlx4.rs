@@ -559,11 +559,12 @@ impl Mlx4Eth {
         mtt_index * u64::from(self.mtt_entry_sz)
     }
 
-    /// WRITE_MTT `npages` consecutive page addresses starting at
-    /// `mtt_index`.
+    /// Write consecutive translations through the native HCR interface.
+    /// Its mailbox takes an MTT byte address (iPXE `hermon_alloc_mtt`),
+    /// not the entry index used by Linux's software-intercepted VF command.
     fn write_mtt(&self, mtt_index: u64, pages: &[u64]) -> Result<(), Mlx4Error> {
         let mut mb = alloc::vec![0u8; 16 + pages.len() * 8];
-        wire::put_be64(&mut mb, 0, mtt_index);
+        wire::put_be64(&mut mb, 0, self.mtt_addr(mtt_index));
         // bytes 8..16 reserved (0).
         for (i, &p) in pages.iter().enumerate() {
             wire::put_be64(&mut mb, 16 + i * 8, mr::mtt_entry(p));
@@ -646,10 +647,11 @@ impl Mlx4Eth {
     /// `Arc` so caps gathered here can be re-folded via a rebuild when
     /// interior mutability would otherwise be required.
     fn run_bringup(dev: Arc<Self>) -> Result<Arc<Self>, Mlx4Error> {
+        use core::fmt::Write as _;
+        let _ = writeln!(narf_console::Writer, "mlx4: firmware handshake starting");
         // 1. QUERY_FW — firmware version + ICM firmware-area size.
         let fw_mb = dev.cmd_out_mailbox(CmdOp::QueryFw, 0, 0, 0x100)?;
         let fw_info = fw::decode_query_fw(&fw_mb);
-        use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,
             "mlx4: firmware {}.{}.{} requests {} pages ({} KiB)",
@@ -663,9 +665,17 @@ impl Mlx4Eth {
         // 2. MAP_FA — map the firmware area's ICM pages.
         let fw_pages = fw_info.fw_pages.max(1);
         let fw_area = dev.map_icm_pages(CmdOp::MapFa, fw_pages, &mut 0, false)?;
+        let _ = writeln!(
+            narf_console::Writer,
+            "mlx4: firmware pages mapped; RUN_FW starting"
+        );
 
         // 3. RUN_FW.
         dev.cmd(0, 0, 0, CmdOp::RunFw, 0, false)?;
+        let _ = writeln!(
+            narf_console::Writer,
+            "mlx4: firmware running; context setup starting"
+        );
 
         // 4. QUERY_DEV_CAP.
         let dc_mb = dev.cmd_out_mailbox(CmdOp::QueryDevCap, 0, 0, 0x100)?;
@@ -728,12 +738,20 @@ impl Mlx4Eth {
             d._icm.lock().extend(icm_pages);
         }
 
+        let _ = writeln!(
+            narf_console::Writer,
+            "mlx4: HCA initialized; datapath setup starting"
+        );
         dev.setup_datapath(&layout)?;
         dev.cmd(0, 1, 0, CmdOp::InitPort, 0, false)?;
         Arc::get_mut(&mut dev)
             .ok_or(Mlx4Error::Other("mlx4 Arc aliased during init"))?
             .bringup_deadline = None;
         dev.refresh_link()?;
+        let _ = writeln!(
+            narf_console::Writer,
+            "mlx4: datapath and initial link query complete"
+        );
         Ok(dev)
     }
 

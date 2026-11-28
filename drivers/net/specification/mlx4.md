@@ -28,6 +28,15 @@ the ICM context-memory model, so none of the mlx5 wire formats apply.
    the datapath buffers, `SET_PORT` MTU + unicast MAC + legacy A0 receive steering, post the RX ring.
 9. `INIT_PORT` (port 1), then `QUERY_PORT` for actual carrier.
 
+Native HCR `WRITE_MTT` carries a **byte offset** from the MTT table base:
+`entry_index * QUERY_DEV_CAP.mtt_entry_sz`, followed by eight reserved
+bytes and big-endian page-address/present entries. Queue contexts use
+the same byte offset. Linux's wrapped VF command instead carries an
+entry index and is intercepted by the PF's software resource tracker;
+that format must not be sent directly to the hardware. The native format
+is independently exercised by [iPXE's `hermon_alloc_mtt`](https://github.com/ipxe/ipxe/blob/master/src/drivers/infiniband/hermon.c)
+and its `hermon_cmd_write_mtt` helper.
+
 ## Datapath
 
 One EQ, one CQ (shared TX+RX completions), one QP. TX: copy into a staging
@@ -61,12 +70,20 @@ derived from `QUERY_DEV_CAP` rather than hardcoded: the driver's doorbell
 UAR page is the first page past `reserved_uars`; the EQ/CQ/QP/MPT numbers
 and the MTT base sit at the first index past each resource's reserved
 range; and the ICM context tables are sized to cover `reserved + 1` so
-those objects always fit. The following still require confirmation on a
-ConnectX-3 card at boot (QEMU cannot exercise them):
+those objects always fit.
 
-- End-to-end bring-up (firmware handshake, ICM mapping, `INIT_HCA` accept).
-- Firmware acceptance of the sparse, size-aligned ICM profile. cMPT bank
-  addresses now use Linux's type index at bits 25:24; host tests check it.
+The 2026-11-28 MT27500 boot reached `INIT_HCA` with firmware 2.36.5000 and
+1542 firmware pages (6168 KiB), then failed `SW2HW_CQ` with `InternalErr`.
+The driver was sending MTT indices as native byte offsets; the corrected
+host model rejects that encoding and accepts the fixed module. The same
+boot accepted the sparse, size-aligned ICM profile. cMPT bank addresses
+use Linux's type index at bits 25:24; host tests check it.
+
+The following still require confirmation on a ConnectX-3 card at boot
+(QEMU cannot exercise them):
+
+- Physical validation of the MTT fix: EQ/CQ/QP creation, port activation
+  and bidirectional traffic.
 - Whether a pre-driver hardware reset is required on this board (left out
   deliberately — a blind, untested reset risks wedging bring-up; add it
   only once silicon shows it is needed).
@@ -90,6 +107,7 @@ are pinned on every exit, including built-in failure. This trades retained
 memory for avoiding DMA into freed pages. Reset/drain/rebind is open.
 
 Host module tests execute 8193 firmware pages through 33 MAP_FA commands,
+resolve native MTT byte offsets for CQ/QP setup after 64 reserved entries,
 exercise TX and RX with non-identity DMA addresses, and reject stuck GO,
 stale toggle and required port-command failure. `modules/e2e/wired` checks
 loading the compiled module image inside NARF. Neither substitutes for a
