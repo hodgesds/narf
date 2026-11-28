@@ -2203,54 +2203,24 @@ kernel_test_in!(
     smoke_scheduler_replace_address_space_from_task_without_as
 );
 
-/// Drive executor rounds until `cond` holds (or `n` rounds elapse),
-/// mirroring the workqueue tests' driver. A round is one
-/// `poll_one_round` on the calling CPU's executor.
-fn rounds_until<F: FnMut() -> bool>(n: usize, mut cond: F) -> bool {
-    for _ in 0..n {
-        if cond() {
-            return true;
-        }
-        crate::poll_one_round();
-    }
-    cond()
-}
-
 /// A displaced address space is torn down by the background reclaimer, not
 /// inline on the execve path (execve E2): `replace_address_space` from
 /// inside a user task queues the old AS's `mmput`, and the `system_wq`
-/// worker runs `exit_mmap` for it while the task parks on a gate holding
-/// the new AS — so the `exit_mmap` count advances by exactly one in that
-/// window (the new AS cannot contribute one while it is still attached),
+/// worker runs `exit_mmap` for it while the task yields holding the new
+/// AS — so the `exit_mmap` count advances by exactly one in that window (the new AS cannot contribute one while it is still attached),
 /// the count is still at baseline right after `replace` returns (recorded
 /// synchronously inside the task's poll, before any worker can run on
 /// this CPU), and the old AS is gone after the drain.
 fn smoke_scheduler_deferred_as_teardown_runs_exit_mmap() -> TestResult {
     extern crate alloc;
     use alloc::sync::Arc;
-    use core::future::Future;
-    use core::pin::Pin;
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use core::task::{Context, Poll};
+    use core::sync::atomic::{AtomicU64, Ordering};
     use narf_memory::{AddressSpace, Region, RegionPerms, VirtAddr};
 
-    static GATE: AtomicBool = AtomicBool::new(false);
     static RECORDED: AtomicU64 = AtomicU64::new(u64::MAX);
-    GATE.store(false, Ordering::Relaxed);
+    static OBSERVED: AtomicU64 = AtomicU64::new(u64::MAX);
     RECORDED.store(u64::MAX, Ordering::Relaxed);
-
-    struct Gate;
-    impl Future for Gate {
-        type Output = ();
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            if GATE.load(Ordering::Acquire) {
-                Poll::Ready(())
-            } else {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        }
-    }
+    OBSERVED.store(u64::MAX, Ordering::Relaxed);
 
     crate::__reset_queues_for_test();
     // SAFETY: paging is live in the kernel-test environment.
@@ -2283,24 +2253,33 @@ fn smoke_scheduler_deferred_as_teardown_runs_exit_mmap() -> TestResult {
             let _ = crate::replace_address_space(task, Arc::clone(&replacement_for_poll));
             let _ = replacement_for_poll.activate();
             RECORDED.store(crate::exit_mmap_stats().0, Ordering::Release);
-            Gate.await;
+            // The deferred teardown runs on the `system_wq` worker, which
+            // only gets polled when this task yields: spin yields until the
+            // `exit_mmap` count advances (or the bound elapses) and record
+            // what the count reached, so the test thread can tell
+            // "deferred and ran" from "never ran".
+            for _ in 0..1000 {
+                if crate::exit_mmap_stats().0 == before + 1 {
+                    break;
+                }
+                crate::yield_now().await;
+            }
+            OBSERVED.store(crate::exit_mmap_stats().0, Ordering::Release);
         },
         crate::TaskSpec::unthrottled(),
         Arc::clone(&old_mm),
     );
 
-    if !rounds_until(1000, || crate::exit_mmap_stats().0 == before + 1) {
-        GATE.store(true, Ordering::Release);
-        crate::run_until_empty();
-        return TestResult::Fail("deferred address-space teardown did not run exit_mmap");
-    }
+    // `run_until_empty` polls user tasks through the full AS-handoff path;
+    // the old `rounds_until` driver used `poll_one_round`, which only polls
+    // kernel-side tasks and never ran this task at all.
+    crate::run_until_empty();
     if RECORDED.load(Ordering::Acquire) != before {
-        GATE.store(true, Ordering::Release);
-        crate::run_until_empty();
         return TestResult::Fail("exit_mmap ran inline instead of deferred");
     }
-    GATE.store(true, Ordering::Release);
-    crate::run_until_empty();
+    if OBSERVED.load(Ordering::Acquire) != before + 1 {
+        return TestResult::Fail("deferred address-space teardown did not run exit_mmap");
+    }
     drop(old_mm);
     drop(replacement);
     if crate::__deferred_as_teardowns_for_test() != 0 {
@@ -2325,29 +2304,11 @@ kernel_test_in!(
 fn smoke_scheduler_deferred_as_teardown_falls_back_inline_when_bounded() -> TestResult {
     extern crate alloc;
     use alloc::sync::Arc;
-    use core::future::Future;
-    use core::pin::Pin;
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use core::task::{Context, Poll};
+    use core::sync::atomic::{AtomicU64, Ordering};
     use narf_memory::{AddressSpace, Region, RegionPerms, VirtAddr};
 
-    static GATE: AtomicBool = AtomicBool::new(false);
     static RECORDED: AtomicU64 = AtomicU64::new(u64::MAX);
-    GATE.store(false, Ordering::Relaxed);
     RECORDED.store(u64::MAX, Ordering::Relaxed);
-
-    struct Gate;
-    impl Future for Gate {
-        type Output = ();
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            if GATE.load(Ordering::Acquire) {
-                Poll::Ready(())
-            } else {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        }
-    }
 
     crate::__reset_queues_for_test();
     crate::__set_deferred_as_teardowns_for_test(crate::MAX_DEFERRED_AS_TEARDOWNS);
@@ -2380,25 +2341,20 @@ fn smoke_scheduler_deferred_as_teardown_falls_back_inline_when_bounded() -> Test
             let _ = crate::replace_address_space(task, Arc::clone(&replacement_for_poll));
             let _ = replacement_for_poll.activate();
             RECORDED.store(crate::exit_mmap_stats().0, Ordering::Release);
-            Gate.await;
         },
         crate::TaskSpec::unthrottled(),
         Arc::clone(&old_mm),
     );
 
     // Drive until the task has run its replace (recorded) — no worker
-    // should ever fire on this path.
-    if !rounds_until(1000, || RECORDED.load(Ordering::Acquire) != u64::MAX) {
-        crate::__set_deferred_as_teardowns_for_test(0);
-        GATE.store(true, Ordering::Release);
-        crate::run_until_empty();
-        return TestResult::Fail("bounded test task never ran its replace");
-    }
+    // should ever fire on this path. `run_until_empty` polls user tasks
+    // through the full AS-handoff path; the old `rounds_until` driver used
+    // `poll_one_round`, which only polls kernel-side tasks and never ran
+    // this task at all.
+    crate::run_until_empty();
     let recorded = RECORDED.load(Ordering::Acquire);
     let pending = crate::__deferred_as_teardowns_for_test();
     crate::__set_deferred_as_teardowns_for_test(0);
-    GATE.store(true, Ordering::Release);
-    crate::run_until_empty();
     drop(old_mm);
     drop(replacement);
     if recorded != before + 1 {
@@ -2427,29 +2383,11 @@ fn smoke_scheduler_deferred_as_teardown_falls_back_inline_when_node_under_low_wa
 ) -> TestResult {
     extern crate alloc;
     use alloc::sync::Arc;
-    use core::future::Future;
-    use core::pin::Pin;
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use core::task::{Context, Poll};
+    use core::sync::atomic::{AtomicU64, Ordering};
     use narf_memory::{AddressSpace, Region, RegionPerms, VirtAddr};
 
-    static GATE: AtomicBool = AtomicBool::new(false);
     static RECORDED: AtomicU64 = AtomicU64::new(u64::MAX);
-    GATE.store(false, Ordering::Relaxed);
     RECORDED.store(u64::MAX, Ordering::Relaxed);
-
-    struct Gate;
-    impl Future for Gate {
-        type Output = ();
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            if GATE.load(Ordering::Acquire) {
-                Poll::Ready(())
-            } else {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        }
-    }
 
     let Some(node) = crate::local_node() else {
         return TestResult::Skip("NUMA topology unpublished");
@@ -2504,25 +2442,20 @@ fn smoke_scheduler_deferred_as_teardown_falls_back_inline_when_node_under_low_wa
             let _ = crate::replace_address_space(task, Arc::clone(&replacement_for_poll));
             let _ = replacement_for_poll.activate();
             RECORDED.store(crate::exit_mmap_stats().0, Ordering::Release);
-            Gate.await;
         },
         crate::TaskSpec::unthrottled(),
         Arc::clone(&old_mm),
     );
 
     // Drive until the task has run its replace (recorded) — no worker
-    // should ever fire on this path.
-    if !rounds_until(1000, || RECORDED.load(Ordering::Acquire) != u64::MAX) {
-        restore_watermarks();
-        GATE.store(true, Ordering::Release);
-        crate::run_until_empty();
-        return TestResult::Fail("watermark test task never ran its replace");
-    }
+    // should ever fire on this path. `run_until_empty` polls user tasks
+    // through the full AS-handoff path; the old `rounds_until` driver used
+    // `poll_one_round`, which only polls kernel-side tasks and never ran
+    // this task at all.
+    crate::run_until_empty();
     let recorded = RECORDED.load(Ordering::Acquire);
     let pending = crate::__deferred_as_teardowns_for_test();
     restore_watermarks();
-    GATE.store(true, Ordering::Release);
-    crate::run_until_empty();
     drop(old_mm);
     drop(replacement);
     if recorded != before + 1 {
