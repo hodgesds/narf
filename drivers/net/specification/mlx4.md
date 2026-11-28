@@ -79,6 +79,14 @@ host model rejects that encoding and accepts the fixed module. The same
 boot accepted the sparse, size-aligned ICM profile. cMPT bank addresses
 use Linux's type index at bits 25:24; host tests check it.
 
+The subsequent physical boot with the corrected MTT encoding still failed
+`SW2HW_CQ` with `InternalErr`. The MTT change therefore does not establish
+working networking on this card. Bring-up logs now include decoded device
+caps, and a CQ failure records the object numbers, DMA addresses, exact CQ
+mailbox words and ICM layout so the next hardware log can distinguish the
+remaining resource and translation hypotheses. No recovery retry or reset
+is attempted after this failure.
+
 The following still require confirmation on a ConnectX-3 card at boot
 (QEMU cannot exercise them):
 

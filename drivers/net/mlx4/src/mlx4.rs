@@ -11,7 +11,7 @@
 //!
 //! The wire encodings (commands, contexts, descriptors) are
 //! unit-tested in `tests.rs`; the end-to-end bring-up and datapath are
-//! validated on ConnectX-3 silicon at boot (QEMU emulates no mlx4
+//! require validation on ConnectX-3 silicon (QEMU emulates no mlx4
 //! device).
 
 use core::sync::atomic::{fence, Ordering};
@@ -463,7 +463,7 @@ impl Mlx4Eth {
         if status != 0 {
             let _ = writeln!(
                 narf_console::Writer,
-                "mlx4: {:?} failed: {:?}",
+                "mlx4: {:?} failed: {:?} (status={status:#04x}, in_mod={in_modifier:#x}, op_mod={op_modifier:#x})",
                 op,
                 cmd::CmdStatus::from_raw(status)
             );
@@ -680,6 +680,7 @@ impl Mlx4Eth {
         // 4. QUERY_DEV_CAP.
         let dc_mb = dev.cmd_out_mailbox(CmdOp::QueryDevCap, 0, 0, 0x100)?;
         let dev_cap = fw::decode_query_dev_cap(&dc_mb);
+        let _ = writeln!(narf_console::Writer, "mlx4: device caps {dev_cap:?}");
 
         // 5. Plan ICM + SET_ICM_SIZE + MAP_ICM_AUX + MAP_ICM(tables).
         // Size each context table to cover the device's reserved range
@@ -811,7 +812,7 @@ impl Mlx4Eth {
     /// Create the single Ethernet EQ/CQ/QP, a physical MR covering the
     /// datapath buffers, program the MAC + MTU, and post the initial
     /// receive ring. Runs in `bring_up` before the pumps spawn.
-    fn setup_datapath(&self, _layout: &icm::IcmLayout) -> Result<(), Mlx4Error> {
+    fn setup_datapath(&self, layout: &icm::IcmLayout) -> Result<(), Mlx4Error> {
         // One page backs the SQ+RQ, one the CQ, one the doorbell record.
         let wq = alloc_dma(&self.device, 4096).map_err(|_| Mlx4Error::NoMemory)?;
         let cq_buf = alloc_dma(&self.device, 4096).map_err(|_| Mlx4Error::NoMemory)?;
@@ -873,7 +874,30 @@ impl Mlx4Eth {
             comp_eqn: eq_number as u8,
             db_rec_addr: db_rec.dma_addr_at(0).raw(),
         });
-        self.cmd_in_mailbox(CmdOp::Sw2hwCq, 0, cq_number, &cq_ctx)?;
+        if let Err(error) = self.cmd_in_mailbox(CmdOp::Sw2hwCq, 0, cq_number, &cq_ctx) {
+            // Failure path only. Preserve the exact queue and ICM inputs in
+            // the installed-root log; InternalErr alone does not distinguish
+            // a context-table fault from a queue-buffer translation fault.
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "mlx4: CQ setup cqn={cq_number} eqn={eq_number} uar={uar_index} mtt={:#x} ring_dma={:#x} db_dma={:#x}",
+                self.mtt_addr(cq_mtt), cq_buf.dma_addr().raw(), db_rec.dma_addr().raw()
+            );
+            for (offset, words) in cq_ctx.chunks_exact(16).enumerate() {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "mlx4: CQ context +{:#04x}: {:08x} {:08x} {:08x} {:08x}",
+                    offset * 16,
+                    wire::get_be32(words, 0),
+                    wire::get_be32(words, 4),
+                    wire::get_be32(words, 8),
+                    wire::get_be32(words, 12)
+                );
+            }
+            let _ = writeln!(narf_console::Writer, "mlx4: ICM layout {layout:?}");
+            return Err(error);
+        }
 
         // QP (SQ+RQ in one page).
         let qp_mtt = self.alloc_mtt(1);
