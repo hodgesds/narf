@@ -320,7 +320,11 @@ fn smoke_demand_page_for_fault_counts_minor() -> TestResult {
         let anon = Region {
             base: VirtAddr::new(BASE),
             len: 8192,
-            perms: RegionPerms::READ | RegionPerms::WRITE,
+            // Ordinary private-anonymous: ANON_MERGEABLE admits the
+            // sparse (unbacked) pages the demand fill materializes.
+            // FILE_DEMAND would be wrong here — it routes the fill
+            // through the backing-file hook instead of a zeroed frame.
+            perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::ANON_MERGEABLE,
             phys: alloc::vec![].into(),
         };
         let space = AddressSpace::empty();
