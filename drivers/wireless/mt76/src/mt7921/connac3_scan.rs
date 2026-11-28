@@ -85,6 +85,18 @@ pub(super) fn cancel(sequence: u8, vif: u8) -> [u8; 12] {
     [sequence, vif, 0, 0, 2, 0, 8, 0, 0, 0, 0, 0]
 }
 
+/// mt7925_mcu_set_rxfilter, bitmap mode on the primary PHY. While the VIF
+/// is unassociated its RX filter must pass beacons from other BSSs.
+pub(super) fn receive_beacons() -> [u8; 72] {
+    let mut request = [0; 72];
+    request[4..6].copy_from_slice(&12u16.to_le_bytes());
+    request[6..8].copy_from_slice(&68u16.to_le_bytes());
+    request[8] = 1;
+    request[16..20].copy_from_slice(&(1u32 << 11).to_le_bytes()); // DROP_OTHER_BEACON
+    request[20] = 2; // MT7925_FIF_BIT_CLR
+    request
+}
+
 /// Caller supplies the same regulatory grant used for the legacy domain.
 pub(super) fn domain(channels: &[u8]) -> Vec<u8> {
     let mut body = channels[..8].to_vec();
@@ -113,7 +125,7 @@ pub(super) fn power(permission: TxPermission, channels: &[u8], limit: i8, last: 
 /// The MCU command sequence belongs to the ACK, not the unsolicited event.
 pub(super) fn done(body: &[u8], sequence: u8) -> Result<bool, Error> {
     let mut tlvs = body.get(4..).ok_or(Error::MalformedEvent)?;
-    let mut basic = false;
+    let mut basic = None;
     while !tlvs.is_empty() {
         let header = tlvs.get(..4).ok_or(Error::MalformedEvent)?;
         let len = usize::from(u16::from_le_bytes([header[2], header[3]]));
@@ -125,11 +137,18 @@ pub(super) fn done(body: &[u8], sequence: u8) -> Result<bool, Error> {
             if len < 12 {
                 return Err(Error::MalformedEvent);
             }
-            basic = true;
+            basic = Some((tlvs[4], word(tlvs, 8).ok_or(Error::MalformedEvent)?));
         }
         tlvs = &tlvs[len..];
     }
-    Ok(basic && body[0] & 0x7f == sequence)
+    let Some((channels, beacons)) = basic.filter(|_| body[0] & 0x7f == sequence) else {
+        return Ok(false);
+    };
+    if crate::mt7921::debug::enabled() {
+        use core::fmt::Write;
+        let _ = writeln!(crate::platform::Console, "mt7925: scan {sequence} firmware completed {channels} channels, counted {beacons} beacons");
+    }
+    Ok(true)
 }
 
 pub(super) fn observation(packet: &[u8]) -> Option<(&[u8], u8, Option<u32>)> {
@@ -142,7 +161,10 @@ pub(super) fn observation(packet: &[u8]) -> Option<(&[u8], u8, Option<u32>)> {
     let r2 = word(packet, 8)?;
     let r3 = word(packet, 12)?;
     let r4 = word(packet, 16)?;
-    if r1 & (0xf << 23) != 0
+    // CM and CLM describe a missing cipher/key match. Linux accepts native
+    // plaintext management frames with these bits set for an unassociated AP.
+    // ICV and MIC failures still invalidate the frame.
+    if r1 & (3 << 25) != 0
         || r2 & ((1 << 7) | (31 << 16) | (7 << 23) | (1 << 27)) != 0
         || r3 & (1 << 24) != 0
         || r4 & 3 != 0

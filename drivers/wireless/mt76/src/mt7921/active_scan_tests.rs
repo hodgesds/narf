@@ -714,7 +714,7 @@ fn mt7925_foreground_scan_delivers_bss_and_orders_unified_commands() -> TestResu
     let mut packet = scan_beacon(6, b"scan-fixture");
     // Replace the fixture's CONNAC2 prefix, preserving its 802.11 MPDU.
     let mut descriptor = vec![0u8; 48];
-    descriptor[4..8].copy_from_slice(&(1u32 << 18).to_le_bytes());
+    descriptor[4..8].copy_from_slice(&((1u32 << 18) | (3 << 23)).to_le_bytes());
     descriptor[13] = 6;
     descriptor[44..48].copy_from_slice(&[100, 120, 0, 0]);
     descriptor.extend_from_slice(&packet.split_off(32));
@@ -733,11 +733,16 @@ fn mt7925_foreground_scan_delivers_bss_and_orders_unified_commands() -> TestResu
         .iter()
         .map(|(_, f)| u16::from_le_bytes([f[34], f[35]]))
         .collect();
-    if ids != [1, 2, 0x15, 0x16] || frames[0].1[49] != 0xff || frames[1].1[59] != 0xff {
+    if ids != [1, 2, 0x15, 8, 0x16] || frames[0].1[49] != 0xff || frames[1].1[59] != 0xff {
         return TestResult::Fail("MT7925 station setup uses the wrong protocol or band");
     }
     let domain = &frames[2].1[48..];
-    let request = &frames[3].1[48..];
+    let filter = &frames[3].1[48..];
+    if filter.len() != 72 || filter[4..9] != [12, 0, 68, 0, 1] || filter[16..21] != [0, 8, 0, 0, 2]
+    {
+        return TestResult::Fail("MT7925 unassociated beacon RX filter");
+    }
+    let request = &frames[4].1[48..];
     if domain[8..10] != [2, 0]
         || domain[16..].chunks_exact(8).any(|e| e[4..] != [2, 0, 0, 0])
         || request.len() != 556
