@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Run real Linux cryptsetup against NARF and verify encrypted Btrfs writes.
+"""Run Linux cryptsetup and mount against NARF and verify encrypted Btrfs writes.
 
 All disks and credentials are disposable fixture files. No host mappings,
 mounts, loop devices, or physical disks are opened. Requires cryptsetup,
-dmsetup, musl-gcc, mkfs.ext4, btrfs tools, QEMU and Python cryptography.
+dmsetup, mount, umount, musl-gcc, mkfs.ext4, btrfs tools, QEMU and Python cryptography.
 """
 import argparse
 import hashlib
@@ -60,6 +60,8 @@ def prepare(work):
         (tree / directory).mkdir(parents=True, exist_ok=True)
     copy_program(shutil.which("cryptsetup"), tree)
     copy_program(shutil.which("dmsetup"), tree)
+    copy_program(shutil.which("mount"), tree)
+    copy_program(shutil.which("umount"), tree)
     run("musl-gcc", "-static", "-O2", "-Wall", "-Wextra", "-Werror",
         ROOT / "packaging/device-mapper-init.c", "-o", tree / "sbin/openrc-init")
     (tree / "fixture-password").write_bytes(PASSWORD)

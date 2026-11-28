@@ -3,9 +3,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -20,12 +22,21 @@ static int command(char *const argv[]) {
     pid_t pid = fork();
     if (pid < 0) fail("fork");
     if (!pid) {
+        if (!strcmp(argv[0], "/usr/bin/mount") || !strcmp(argv[0], "/usr/bin/umount")) {
+            setenv("LIBMOUNT_DEBUG", "all", 1);
+            setenv("LIBBLKID_DEBUG", "all", 1);
+        }
         execv(argv[0], argv);
         _exit(127);
     }
     int status;
     if (waitpid(pid, &status, 0) != pid) fail("waitpid");
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+    if (WIFSIGNALED(status)) {
+        printf("NARF-DM-SIGNAL: %s signal=%d\n", argv[0], WTERMSIG(status));
+        return 128 + WTERMSIG(status);
+    }
+    printf("NARF-DM-EXIT: %s status=%d\n", argv[0], WEXITSTATUS(status));
+    return WEXITSTATUS(status);
 }
 
 static void expect_file(const char *path, const char *expected) {
@@ -36,6 +47,21 @@ static void expect_file(const char *path, const char *expected) {
     close(fd);
     if (n != (ssize_t)strlen(expected) || memcmp(buffer, expected, n))
         fail("plaintext read mismatch");
+}
+
+/* BLKBSZGET encodes sizeof(size_t), but its Linux result is a C int. */
+static void check_block_ioctl_width(const char *path) {
+    struct {
+        uint32_t value;
+        uint32_t canary;
+    } result = {0, UINT32_C(0xa51c72e9)};
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) fail("open block ioctl canary");
+    if (ioctl(fd, 0x80081270UL, &result.value)) fail("BLKBSZGET");
+    close(fd);
+    if (result.value != 512 || result.canary != UINT32_C(0xa51c72e9))
+        fail("BLKBSZGET result width");
+    printf("NARF-DM-IOCTL-WIDTH-PASS: %s\n", path);
 }
 
 /* Exercise the saved SYSCALL frame from a real parked userspace task. */
@@ -99,13 +125,19 @@ int main(void) {
                      "/dev/nvme0n1", "data", NULL};
     char *status[] = {"/usr/bin/cryptsetup", "status", "data", NULL};
     char *close_mapping[] = {"/usr/bin/cryptsetup", "close", "data", NULL};
+    char *mount_rw[] = {"/usr/bin/mount", "--verbose", "--types", "auto",
+                       "/dev/mapper/data", "/data", NULL};
+    char *mount_ro[] = {"/usr/bin/mount", "--verbose", "--read-only", "--types", "auto",
+                       "/dev/mapper/data", "/data", NULL};
+    char *unmount[] = {"/usr/bin/umount", "/data", NULL};
     if (command(version) || command(dmversion)) fail("DM version negotiation");
     if (!command(wrong) || !access("/dev/mapper/data", F_OK))
         fail("wrong passphrase exposed a mapping");
     if (command(unlock)) fail("cryptsetup open");
     if (command(status)) fail("cryptsetup status");
-    if (mount("/dev/mapper/data", "/data", "btrfs", 0, "subvolid=5"))
-        fail("mount mapped Btrfs");
+    check_block_ioctl_width("/dev/nvme0n1");
+    check_block_ioctl_width("/dev/mapper/data");
+    if (command(mount_rw)) fail("mount command mapped Btrfs");
     expect_file("/data/preexisting", "NARF-DM-PREEXISTING\n");
     const char proof[] = "NARF-DM-PERSISTED\n";
     int fd = open("/data/proof", O_WRONLY | O_CREAT | O_TRUNC, 0600);
@@ -114,13 +146,16 @@ int main(void) {
         fail("write/fsync proof");
     close(fd);
     if (!command(close_mapping)) fail("removed mounted mapping");
-    if (umount("/data")) fail("unmount mapped Btrfs");
+    if (command(unmount)) fail("umount command mapped Btrfs");
     if (command(close_mapping)) fail("cryptsetup close");
     if (!access("/dev/mapper/data", F_OK)) fail("stale mapper alias");
     /* Reopening proves teardown and a second activation preserve data. */
     if (command(unlock)) fail("cryptsetup reopen");
+    if (command(mount_ro)) fail("mount command read-only mapped Btrfs");
+    expect_file("/data/proof", proof);
+    if (command(unmount)) fail("umount command read-only mapped Btrfs");
     if (mount("/dev/mapper/data", "/data", "btrfs", MS_RDONLY, "subvolid=5"))
-        fail("remount mapped Btrfs");
+        fail("direct mount mapped Btrfs");
     expect_file("/data/proof", proof);
     if (umount("/data") || command(close_mapping)) fail("final teardown");
     puts("NARF-DM-PASS");

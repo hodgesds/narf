@@ -383,6 +383,15 @@ configuration calls see EBUSY while construction is in progress. Both mount
 APIs attach instances through the caller's mount namespace and report shared
 construction errors (including ENOENT for a missing registered block source).
 Bind, move, remount and propagation operate on existing mount objects.
+Filesystem-context and detached-mount state lives until the final shared
+file reference closes, including dup/fork aliases and process exit. Final
+close releases the context's filesystem or an abandoned detached tree and
+its pending attributes outside their registry locks; failed fd installation
+also releases them outside the fd-table lock. Attached mounts retain their
+namespace-owned reference until unmount.
+Each in-flight fd-based mount operation retains the shared file reference
+through completion, including construction outside registry locks; concurrent
+descriptor close cannot remove its context or resurrect detached attributes.
 `mount_setattr` with `AT_RECURSIVE` applies the attributes to the named mount
 and every mount below it; without it, to the named mount only.
 A mount a task makes — `mount(2)`, a bind or recursive bind, an `fsmount` or

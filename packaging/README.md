@@ -277,7 +277,8 @@ Use a kernel built with `boot-init`; logs and results are saved under
 
 ## Device-mapper interoperability test
 
-`test-device-mapper.py` runs the host's unmodified `cryptsetup` and `dmsetup`
+`test-device-mapper.py` runs the host's unmodified `cryptsetup`, `dmsetup`,
+`mount`, and `umount`
 inside a disposable NARF guest. It opens a LUKS2/Argon2id volume, mounts its
 Btrfs filesystem, checks existing plaintext, writes and fsyncs a proof file,
 rejects removal while mounted, and closes/reopens the mapping. The host then
@@ -286,6 +287,11 @@ verify persisted data independently of NARF. A wrong-passphrase attempt must
 not publish a mapping.
 The guest also checks `/proc/<pid>/syscall` for a child blocked in `read`,
 covering the x86 syscall frame layout used by parked-task inspection.
+Mount commands probe the filesystem automatically, including a read-only
+reopen; a direct mount syscall also checks the stored proof. Block ioctl
+canaries verify the four-byte `BLKBSZGET` result despite its eight-byte
+encoded size. Libmount/libblkid diagnostics and command exit signals are
+captured in the serial log.
 
 ```sh
 python3 packaging/test-device-mapper.py \
@@ -296,7 +302,7 @@ python3 packaging/test-device-mapper.py \
 
 Use a `boot-init` x86 kernel with the distro-init features (the native EFI
 build for `init=/sbin/openrc-init` supplies them). Dependencies are
-`cryptsetup`, `dmsetup`, `musl-gcc`, `mkfs.ext4`, Btrfs tools, QEMU, and Python
+`cryptsetup`, `dmsetup`, `mount`, `umount`, `musl-gcc`, `mkfs.ext4`, Btrfs tools, QEMU, and Python
 `cryptography`. KVM uses the host CPU, which is needed when installed binaries
 require instructions absent from QEMU's software CPU; generic binaries can
 use the default `--accel tcg`.
