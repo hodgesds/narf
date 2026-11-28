@@ -404,9 +404,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // three NUMA tables instead of three separate gate checks + table ops.
     crate::handlers::numa_fork(parent_pid, child_tid.raw());
     // brk is inherited by `clone_for_fork` (it's address-space state), not copied
-    // per-task.
-    sigaction_fork(parent_pid, child_tid.raw());
-    signal_mask_fork(parent_pid, child_tid.raw());
+    // per-task. Signal state follows in one fused step: handler-table
+    // deep-copy + mask seed (see `signal_fork`).
+    signal_fork(parent_pid, child_tid.raw());
     // POSIX: inherit the parent's process group, session, and controlling
     // terminal. pgid inheritance keeps a forked foreground job in the
     // terminal's foreground pgrp (no spurious SIGTTIN on its first read).

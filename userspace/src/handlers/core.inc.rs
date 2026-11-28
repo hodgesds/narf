@@ -8093,10 +8093,21 @@ pub fn __test_set_dumpable_for_test(task: u64, dumpable: bool) {
 /// Fork inherits all five sets unchanged (`kernel/fork.c` copies the
 /// parent's `struct cred` wholesale; capabilities are transformed at
 /// EXECVE, not at fork).
+///
+/// Fused (F2 follow-on): one CAP_TABLE acquisition for the read + write.
+/// The table is a single global lock; the old `read_caps` + `write_caps`
+/// pair took it twice for one copy. A parent with no row still gets the
+/// child an explicit row holding `Caps::boot` — `read_caps`' default —
+/// so the "every forked child gets an explicit row" invariant holds.
 fn cap_fork(parent: u64, child: u64) {
     crate::network_daemon::inherit(parent, child);
-    let inherited = read_caps(parent);
-    write_caps(child, inherited);
+    let mut g = CAP_TABLE.lock();
+    let inherited = g
+        .as_ref()
+        .and_then(|m| m.get(&process_state_key(parent)).copied())
+        .unwrap_or_else(Caps::boot);
+    g.get_or_insert_with(BTreeMap::new)
+        .insert(process_state_key(child), inherited);
 }
 
 /// `security/commoncap.c::cap_capset` — the rules that make a capability
@@ -13429,6 +13440,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // before this, a pthread had an EMPTY handler table and any signal
     // sent to it took the default action and killed it). Everything
     // else deep-copies (fork semantics).
+    // The signal MASK is inherited by every clone flavour (Linux
+    // copy_process copies blocked unconditionally). A new thread that
+    // started with an empty mask would take signals its creator had
+    // deliberately blocked — so every branch below seeds it, and the
+    // fork branch takes the fused `signal_fork` (handler deep-copy +
+    // mask seed in one step).
     if (flags & CLONE_CLEAR_SIGHAND) != 0 && !share_sighand && !share_thread {
         // clone3 CLONE_CLEAR_SIGHAND: the child starts with every
         // disposition SIG_DFL. Simply don't copy the parent's table —
@@ -13436,16 +13453,13 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // (delivery falls back to default actions; sys_rt_sigaction
         // lazily allocates on first write). glibc posix_spawn passes
         // this on every spawn to close the handler-inheritance race.
+        signal_mask_fork(parent_pid, child_tid.raw());
     } else if share_sighand || share_thread {
         sigaction_share(parent_pid, child_tid.raw());
+        signal_mask_fork(parent_pid, child_tid.raw());
     } else {
-        sigaction_fork(parent_pid, child_tid.raw());
+        signal_fork(parent_pid, child_tid.raw());
     }
-    // The signal MASK is inherited by every clone flavour (Linux
-    // copy_process copies blocked unconditionally). A new thread that
-    // started with an empty mask would take signals its creator had
-    // deliberately blocked.
-    signal_mask_fork(parent_pid, child_tid.raw());
 
     // CLONE_PARENT_SETTID: write child TID to *parent_tid in the
     // parent's AS (still active here — we haven't returned to the
@@ -19908,13 +19922,58 @@ pub(crate) fn task_set_no_new_privs(task: u64) {
 /// `is_child_subreaper` bit of a new `signal_struct`; the name travels with
 /// `proc_identity_fork`.
 pub(crate) fn prctl_fork(parent: u64, child: u64) {
-    let p = read_prctl(parent);
-    modify_prctl(child, |c| {
-        c.no_new_privs = p.no_new_privs;
-        c.securebits = p.securebits;
-        c.dumpable = p.dumpable;
-    });
+    // Fused (F2 follow-on): one PRCTL_TABLE acquisition for the read +
+    // write. The table is a single global lock; the old `read_prctl` +
+    // `modify_prctl` pair took it twice for one copy. The table-
+    // uninitialised no-op (`modify_prctl`'s `None` guard) is preserved,
+    // and exactly the same three fields are copied — `name` travels with
+    // `proc_identity_fork`, `pdeathsig` / `child_subreaper` are not
+    // inherited, per the doc comment above.
+    let mut g = PRCTL_TABLE.lock();
+    let Some(m) = g.as_mut() else {
+        return;
+    };
+    let p = m.get(&parent).copied().unwrap_or_default();
+    let entry = m.entry(child).or_default();
+    entry.no_new_privs = p.no_new_privs;
+    entry.securebits = p.securebits;
+    entry.dumpable = p.dumpable;
 }
+
+/// `prctl_fork` copies exactly the three inherited fields — no_new_privs,
+/// securebits, dumpable — and NOT the name (which travels with
+/// `proc_identity_fork`), the parent-death signal, or the subreaper bit.
+#[cfg(feature = "kernel-test")]
+fn smoke_prctl_fork_inherits_three_fields() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    const PARENT: u64 = 0x9a00;
+    const CHILD: u64 = 0x9a01;
+
+    __test_prctl_reset();
+    modify_prctl(PARENT, |s| {
+        s.no_new_privs = true;
+        s.securebits = 0b101;
+        s.dumpable = false;
+        s.pdeathsig = 17;
+        s.child_subreaper = true;
+        s.name = *b"parent-name\0\0\0\0\0";
+    });
+    prctl_fork(PARENT, CHILD);
+    let child = read_prctl(CHILD);
+    if !child.no_new_privs || child.securebits != 0b101 || child.dumpable {
+        __test_prctl_reset();
+        return TestResult::Fail("fork did not inherit the three prctl fields");
+    }
+    if child.pdeathsig != 0 || child.child_subreaper || child.name != [0; TASK_COMM_LEN] {
+        __test_prctl_reset();
+        return TestResult::Fail("fork inherited a prctl field Linux clears");
+    }
+    __test_prctl_reset();
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("userspace", smoke_prctl_fork_inherits_three_fields);
 
 fn modify_prctl<F: FnOnce(&mut PrctlState)>(task: u64, f: F) -> bool {
     let mut g = PRCTL_TABLE.lock();

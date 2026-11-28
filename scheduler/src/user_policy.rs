@@ -237,20 +237,42 @@ pub fn set_user_scheduling(
 
 /// Inherit a parent's existing authority before making a child runnable.
 /// Revocation remains attached to the grant and is enforced at dispatch.
+///
+/// Fused (F2 follow-on): one CONTROLS acquisition fetches the parent's
+/// and the child's controls together. The fork path used to take it three
+/// times — `user_scheduling(child)` in `apply_user_scheduling_from`, this
+/// parent fetch, and `publish`'s child fetch — for one inheritance.
+/// Error behaviour is unchanged: a missing child control is `Ok(())` for
+/// synthetic kernel-test identities and `TaskNotFound` (→ ESRCH in the
+/// caller) otherwise, and a realtime config with no parent control is
+/// `TaskNotFound`, exactly as before.
 pub fn inherit_user_scheduling(
     parent: TaskId,
     child: TaskId,
     config: UserScheduling,
 ) -> Result<(), UserSchedulingError> {
-    let control = CONTROLS.lock().get(&parent).cloned();
-    let authority = control
+    let (parent_control, child_control) = {
+        let controls = CONTROLS.lock();
+        (
+            controls.get(&parent).cloned(),
+            controls.get(&child).cloned(),
+        )
+    };
+    let Some(child_control) = child_control else {
+        #[cfg(feature = "kernel-test")]
+        return Ok(());
+        #[cfg(not(feature = "kernel-test"))]
+        return Err(UserSchedulingError::TaskNotFound);
+    };
+    let authority = parent_control
         .as_ref()
         .and_then(|control| control.desired.lock().authority.clone());
-    if config.policy.is_realtime() && control.is_none() {
+    if config.policy.is_realtime() && parent_control.is_none() {
         return Err(UserSchedulingError::TaskNotFound);
     }
-    publish(
+    publish_with_control(
         child,
+        child_control,
         config,
         authority,
         false,
@@ -273,6 +295,28 @@ fn publish(
         .get(&id)
         .cloned()
         .ok_or(UserSchedulingError::TaskNotFound)?;
+    publish_with_control(
+        id,
+        control,
+        config,
+        authority,
+        validate_grants,
+        inherited_affinity,
+    )
+}
+
+/// The body of `publish` once the target's control is in hand. Split out
+/// so `inherit_user_scheduling` can fetch the parent's and the child's
+/// controls under a single CONTROLS acquisition instead of taking the lock
+/// once per control.
+fn publish_with_control(
+    id: TaskId,
+    control: Arc<UserControl>,
+    config: UserScheduling,
+    authority: Option<Arc<UserSchedulingAuthority>>,
+    validate_grants: bool,
+    inherited_affinity: Option<bool>,
+) -> Result<(), UserSchedulingError> {
     if config.policy.is_realtime() {
         let grant = authority
             .as_ref()
