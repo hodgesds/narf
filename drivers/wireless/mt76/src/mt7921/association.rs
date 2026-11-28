@@ -2496,13 +2496,16 @@ impl TxPermission {
     /// Keep it across single-stream peers, rejoin and scan so an earlier native
     /// two-path configuration can never observe a temporarily raised ceiling.
     /// This is not a measured gain or a replacement for EFUSE/firmware CLC.
-    pub(crate) fn rate_limits_for_paths(self, paths: u8) -> Option<Vec<u8>> {
+    pub(super) fn rate_ceiling_for_paths(self, paths: u8) -> Option<i8> {
         let delta = match paths {
             1 => 0,
             2 => 6,
             _ => return None,
         };
-        let limit = i8::try_from(i16::from(self.power_dbm) * 2 - delta).ok()?;
+        i8::try_from(i16::from(self.power_dbm) * 2 - delta).ok()
+    }
+    pub(crate) fn rate_limits_for_paths(self, paths: u8) -> Option<Vec<u8>> {
+        let limit = self.rate_ceiling_for_paths(paths)?;
         let mut bytes = self.rate_limits();
         for row in bytes[44..].chunks_exact_mut(162) {
             row[1..].fill(limit as u8);

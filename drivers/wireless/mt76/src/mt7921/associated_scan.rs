@@ -77,27 +77,12 @@ impl<B: Backend> Session<B> {
                 let Some(packet) = self.backend.receive_data_captured()? else {
                     break;
                 };
-                report.received = report.received.saturating_add(1);
-                if let Some(bss) = beacon(&packet.bytes, info.capabilities.phy.spatial_streams) {
-                    if scan_id(&bss).is_some_and(|id| channels.contains(&id)) {
-                        report.note_beacon(&packet.bytes, &bss);
-                        if let Some(old) = report.bss.iter_mut().find(|old| {
-                            old.bssid == bss.bssid
-                                && old.channel == bss.channel
-                                && old.band == bss.band
-                        }) {
-                            if !bss.ssid.is_empty() || old.ssid.is_empty() {
-                                *old = bss;
-                            }
-                        } else if report.bss.len() < 64 {
-                            report.bss.push(bss);
-                        } else {
-                            report.truncated = true;
-                        }
-                    }
-                } else {
-                    report.ignored = report.ignored.saturating_add(1);
-                }
+                report.observe(
+                    &packet.bytes,
+                    info.capabilities.phy.spatial_streams,
+                    channels,
+                    self.firmware.connac3,
+                );
                 // Off-channel observations do not enter the operating
                 // station's reorder/key state. Its own beacons still do.
                 if rx_native_with_amsdu(&packet.bytes).is_some_and(|rx| rx.channel == channel) {
@@ -129,18 +114,8 @@ impl<B: Backend> Session<B> {
                 None => self.backend.receive()?,
             };
             if let Some(event) = event {
-                if event.len() < 36 {
-                    return Err(Error::MalformedEvent);
-                }
-                let length = usize::from(u16::from_le_bytes([event[24], event[25]])) + 24;
-                if length < 36 || length > event.len() {
-                    return Err(Error::MalformedEvent);
-                }
-                if event[28] == 0x0d {
-                    if length < 44 {
-                        return Err(Error::MalformedEvent);
-                    }
-                    done |= event[36] == sequence;
+                if scan_done(&event, self.firmware.connac3, sequence)? {
+                    done = true;
                 } else {
                     report.ignored = report.ignored.saturating_add(1);
                 }
@@ -180,27 +155,11 @@ impl<B: Backend> Session<B> {
         permission: crate::mt7921::association::TxPermission,
     ) -> Result<(), Error> {
         self.check_station_tx()?;
-        let limits = permission
-            .rate_limits_for_paths(info.capabilities.phy.spatial_streams)
-            .ok_or(Error::Bounds)?;
-        self.notify(
-            Command::Ce {
-                id: 0x5d,
-                query: false,
-            },
-            &limits,
-        )
-        .await?;
-        self.confirm_command_progress().await?;
+        self.set_scan_power(permission, info.capabilities.phy.spatial_streams, true)
+            .await?;
         self.check_station_tx()?;
-        self.notify(
-            Command::Ce {
-                id: 0x0f,
-                query: false,
-            },
-            &associated_domain(info, permission, None, &[], false)?,
-        )
-        .await?;
+        self.set_scan_domain(&associated_domain(info, permission, None, &[], false)?)
+            .await?;
         self.check_station_tx()
     }
 }

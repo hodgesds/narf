@@ -654,6 +654,15 @@ impl Backend for Model {
                             self.packets.append(&mut self.tx_ba_late_rx);
                         }
                     }
+                    if frame[34..36] == [0x16, 0] && frame.get(52..54) == Some(&[1, 0]) {
+                        // MT7925 may produce SCAN_DONE before acknowledging SCAN_REQ.
+                        let mut payload = [0; 16];
+                        payload[0] = frame[48];
+                        payload[6] = 12;
+                        let mut done = runtime_event(0x0e, 0, 0, &payload);
+                        done[30] = 4;
+                        self.replies.push_back(done);
+                    }
                     reply = runtime_event(1, frame[39], 0, &result);
                 } else if cmd == 3 {
                     let mut done = [0u8; 8];

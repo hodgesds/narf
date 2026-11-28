@@ -702,3 +702,101 @@ kernel_test_in!(
     "drivers/wireless/mt7921/scan",
     mcu_active_scan_timeout_and_dropped_waiter_require_verified_recovery
 );
+
+/// Continue from a ready radio and exercise the same owner entry point used by iw.
+/// Capture actual host-to-MCU frames, including the regulatory setup and restore.
+fn mt7925_foreground_scan_delivers_bss_and_orders_unified_commands() -> TestResult {
+    let mut session = Session::new_boxed(Model::new(), firmware(32));
+    if run(session.run()).is_err() || run(session.initialize_radio()).is_err() {
+        return TestResult::Fail("radio fixture setup");
+    }
+    session.firmware.connac3 = true;
+    let mut packet = scan_beacon(6, b"scan-fixture");
+    // Replace the fixture's CONNAC2 prefix, preserving its 802.11 MPDU.
+    let mut descriptor = vec![0u8; 48];
+    descriptor[4..8].copy_from_slice(&(1u32 << 18).to_le_bytes());
+    descriptor[13] = 6;
+    descriptor[44..48].copy_from_slice(&[100, 120, 0, 0]);
+    descriptor.extend_from_slice(&packet.split_off(32));
+    let length = descriptor.len() as u32;
+    descriptor[..4].copy_from_slice(&(0x7801_0000 | length).to_le_bytes());
+    let mut corrupted = descriptor.clone();
+    corrupted[15] |= 1; // CONNAC3 FCS error
+    session.backend.packets.push_back(corrupted);
+    session.backend.packets.push_back(descriptor);
+    let before = session.backend.frames.len();
+    let Ok(report) = run(session.scan_passive(&[6, 36])) else {
+        return TestResult::Fail("MT7925 passive scan / unsolicited completion before ACK");
+    };
+    let frames = &session.backend.frames[before..];
+    let ids: Vec<_> = frames
+        .iter()
+        .map(|(_, f)| u16::from_le_bytes([f[34], f[35]]))
+        .collect();
+    if ids != [1, 2, 0x15, 0x16] || frames[0].1[49] != 0xff || frames[1].1[59] != 0xff {
+        return TestResult::Fail("MT7925 station setup uses the wrong protocol or band");
+    }
+    let domain = &frames[2].1[48..];
+    let request = &frames[3].1[48..];
+    if domain[8..10] != [2, 0]
+        || domain[16..].chunks_exact(8).any(|e| e[4..] != [2, 0, 0, 0])
+        || request.len() != 556
+        || request[..11] != [0x81, 0, 0, 0, 1, 0, 20, 0, 0, 0, 32]
+        || request[24..30] != [10, 0, 0x70, 1, 1, 0]
+        || request[392..402] != [11, 0, 16, 0, 255, 255, 255, 255, 255, 255]
+        || request[408..420] != [12, 0, 136, 0, 4, 2, 0, 0, 1, 6, 2, 36]
+        || request[544..548] != [14, 0, 12, 0]
+    {
+        return TestResult::Fail("MT7925 passive scan/domain wire format");
+    }
+    if report.received != 2
+        || report.ignored != 1
+        || report.beaconed.len() != 1
+        || report.bss.len() != 1
+        || report.bss[0].ssid != b"scan-fixture"
+        || report.bss[0].signal_dbm != Some(-50)
+        || report.bss[0].channel != 6
+    {
+        return TestResult::Fail("MT7925 forwarded management RXD or BSS reporting");
+    }
+
+    let before = session.backend.frames.len();
+    let opts = ScanOptions {
+        extra_ies: &[221, 3, 1, 2, 3],
+        random_mac: Some(narf_wireless::ScanRandomMac {
+            addr: [2, 1, 2, 3, 4, 5],
+            mask: [255; 6],
+        }),
+    };
+    if run(session.scan_with_options_and_policy(&[6], &[b"hidden".to_vec()], opts, || Ok(policy())))
+        .is_err()
+    {
+        return TestResult::Fail("MT7925 directed scan");
+    }
+    let frames = &session.backend.frames[before..];
+    let ids: Vec<_> = frames.iter().map(|(_, f)| f[34]).collect();
+    if ids != [0x2c, 0x15, 0x16, 0x15] {
+        return TestResult::Fail("MT7925 active scan power/domain order");
+    }
+    let sku = &frames[0].1[48..];
+    let req = &frames[2].1[48..];
+    if sku.len() != 502
+        || sku[4..8] != [1, 0, 52, 0]
+        || sku[12..15] != [1, 1, 1]
+        || sku[16..18] != *b"US"
+        || sku[52] != 6
+        || sku[53..].iter().any(|&n| n != 28)
+        || req[8..11] != [1, 2, 33]
+        || req[28..30] != [4, 1]
+        || req[32..42] != *b"\x06\0\0\0hidden"
+        || req[548..554] != [2, 1, 2, 3, 4, 5]
+        || req[556..] != [13, 0, 13, 0, 5, 0, 1, 0, 221, 3, 1, 2, 3]
+    {
+        return TestResult::Fail("MT7925 SKU ceiling, probe SSID, IEs or random address");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7925/scan",
+    mt7925_foreground_scan_delivers_bss_and_orders_unified_commands
+);
