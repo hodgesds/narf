@@ -90,8 +90,8 @@ use narf_power::suspend_service::{
 use crate::intel_gpu::ActiveScanout;
 use crate::intel_gpu_aux::MmioWindow;
 use crate::intel_gpu_dmc::{
-    load_program, parse_dmc_firmware, set_dc_target, verify_loaded, DcTarget, DmcId, DC_STATE_EN,
-    DC_STATE_EN_UPTO_MASK, DMC_MAX_FW_SIZE_GEN12,
+    load_program, parse_gen12_display, set_dc_target, verify_loaded, DcTarget, DmcId, DmcPlatform,
+    DC_STATE_EN, DC_STATE_EN_UPTO_MASK,
 };
 use crate::intel_gpu_forcewake::{Forcewake, FwError};
 use crate::intel_gpu_modeset::Mode;
@@ -534,7 +534,7 @@ pub struct PmCore {
     next_seq: u64,
     rc6: Rc6,
     fw: Forcewake,
-    dmc_blob: Option<&'static [u8]>,
+    dmc_blob: Option<(&'static [u8], DmcPlatform)>,
     dmc_programs: u8,
 }
 
@@ -606,20 +606,23 @@ impl PmCore {
     /// [`crate::intel_gpu_gen12_dmc::load_for_display`], which
     /// fetches the platform blob from the firmware registry
     /// and registers the resident copy after loading it.
-    /// Stepping selection is wildcard: the core owns no
-    /// silicon-stepping readout (probe's `ChipInfo` does not
-    /// carry one in this tree), and the registrant fetched
-    /// the blob for this platform.
     pub fn register_dmc_firmware(&mut self, blob: &'static [u8]) -> Result<u8, PmError> {
-        let fw = parse_dmc_firmware(blob, b'*', b'*', DMC_MAX_FW_SIZE_GEN12)
-            .map_err(|_| PmError::DmcParse)?;
+        self.register_dmc_for(blob, DmcPlatform::Gen12)
+    }
+
+    fn register_dmc_for(
+        &mut self,
+        blob: &'static [u8],
+        platform: DmcPlatform,
+    ) -> Result<u8, PmError> {
+        let fw = parse_gen12_display(blob, platform).map_err(|_| PmError::DmcParse)?;
         let mut mask = 0u8;
         for (i, id) in DmcId::ALL.iter().enumerate() {
             if fw.program(*id).is_some() {
                 mask |= 1 << i;
             }
         }
-        self.dmc_blob = Some(blob);
+        self.dmc_blob = Some((blob, platform));
         self.dmc_programs = mask;
         Ok(mask)
     }
@@ -807,12 +810,8 @@ impl PmCore {
     /// it is re-parsed here because the firmware object
     /// borrows the bytes and this is its natural lifetime.
     fn restore_dmc<M: MmioWindow>(&mut self, regs: &M, dc_target_bits: u8) -> Result<(), PmError> {
-        let blob = self.dmc_blob.ok_or(PmError::DmcVerify)?;
-        // Stepping selection is wildcard (see the registration
-        // seam): the blob was fetched for this platform by its
-        // registrant; the reload re-selects the same entries.
-        let fw = parse_dmc_firmware(blob, b'*', b'*', DMC_MAX_FW_SIZE_GEN12)
-            .map_err(|_| PmError::DmcVerify)?;
+        let (blob, platform) = self.dmc_blob.ok_or(PmError::DmcVerify)?;
+        let fw = parse_gen12_display(blob, platform).map_err(|_| PmError::DmcVerify)?;
         if !fw.has_main() {
             return Err(PmError::DmcVerify);
         }
@@ -1223,6 +1222,10 @@ pub fn note_active_mode(mode: Option<Mode>) {
 /// [`PmCore::register_dmc_firmware`] for the seam's status).
 pub fn register_dmc_firmware(blob: &'static [u8]) -> Result<u8, PmError> {
     PM_CORE.lock().register_dmc_firmware(blob)
+}
+
+pub(super) fn register_dmc_for(blob: &'static [u8], platform: DmcPlatform) -> Result<u8, PmError> {
+    PM_CORE.lock().register_dmc_for(blob, platform)
 }
 
 /// The tracked D-state as the DRM `power_state()` string.
