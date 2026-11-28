@@ -311,16 +311,17 @@ impl CpuSetState {
     }
 }
 
-/// Boot trace: the first few attaches print the CPU set pushed to the
+/// Boot trace (level 7, debug): the first few attaches record the CPU set pushed to the
 /// task as its affinity, so a hardware boot shows cgroup placement no
-/// longer narrows tasks to CPU 0.
+/// longer narrows tasks to CPU 0. Recorded in the klog store for dmesg;
+/// not printed to the console at default loglevel.
 fn trace_attach(pid: u64, effective: u64) {
     use core::sync::atomic::{AtomicU32, Ordering};
     static LOGGED: AtomicU32 = AtomicU32::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
         use core::fmt::Write as _;
         let _ = writeln!(
-            narf_console::Writer,
+            narf_console::PriorityWriter::<7>,
             "  cgroup-cpuset: attach pid={pid} cpus={} (online {})",
             format_cpulist(effective),
             format_cpulist(all_online_mask()),
