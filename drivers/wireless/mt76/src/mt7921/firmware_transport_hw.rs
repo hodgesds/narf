@@ -519,7 +519,12 @@ impl Hardware {
         let rxd = u32::from_le_bytes(bytes[..4].try_into().unwrap());
         let storage = self.owner.storage.as_mut().ok_or(Error::Busy)?;
         // Linux `mt7921_queue_rx_skb` (`mt7921_rx_check` on the DMA path).
-        match rx_packet(rxd) {
+        let kind = if is_mt7925_did(self.device.id.device) {
+            crate::mt7921::txrx::connac3_rx_packet(rxd)
+        } else {
+            rx_packet(rxd)
+        };
+        match kind {
             // `mt7921_mac_tx_free`: the firmware's token releases. Linux
             // drops a release it cannot walk (WARN_ON_ONCE). One that may
             // concern an owned token instead fails closed ("a malformed

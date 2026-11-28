@@ -395,7 +395,7 @@ fn unsolicited(frame: &[u8]) -> bool {
 /// and every other unsolicited event carry nothing a later owner reads.
 fn retained_unsolicited(frame: &[u8]) -> bool {
     match (frame.get(28), frame.get(30)) {
-        (Some(&eid), Some(&option)) if option & 4 != 0 => eid == 0x27,
+        (Some(&eid), Some(&option)) if option & 4 != 0 => matches!(eid, 0x0e | 0x27),
         (Some(&eid), Some(_)) => matches!(eid, 0x0d | 0x23),
         _ => false,
     }

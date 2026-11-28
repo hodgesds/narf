@@ -1,9 +1,11 @@
-//! Retained CONNAC2 passive and policy-authorized active scan.
+//! Retained passive and policy-authorized active foreground scan.
 //! Reference: Linux ecd997b0189a
 //! mt76_connac_mcu.{c,h}, mt7921/{mac,mcu}.c and mt792x.h.
 use super::{station::Command, *};
 #[path = "associated_scan.rs"]
 mod associated;
+#[path = "connac3_scan.rs"]
+mod connac3;
 pub(super) fn occupied_domain(
     info: RadioInfo,
     permission: crate::mt7921::association::TxPermission,
@@ -69,13 +71,25 @@ pub struct ScanReport {
 }
 
 impl ScanReport {
+    fn observe(&mut self, packet: &[u8], nss: u8, channels: &[u8], modern: bool) {
+        self.received = self.received.saturating_add(1);
+        if let Some((bss, beacon)) = scan_observation(packet, nss, modern) {
+            if scan_id(&bss).is_some_and(|id| channels.contains(&id)) {
+                self.record_observation(beacon, bss);
+            }
+        } else {
+            self.ignored = self.ignored.saturating_add(1);
+        }
+    }
+
     /// Record `bss` as beaconed when `packet` is its Beacon frame.
     pub(super) fn note_beacon(&mut self, packet: &[u8], bss: &ScanBss) {
+        self.note_observation(is_beacon(packet), bss);
+    }
+
+    fn note_observation(&mut self, beacon: bool, bss: &ScanBss) {
         let key = (bss.bssid, bss.channel);
-        if bss.band.is_none()
-            && is_beacon(packet)
-            && !self.beaconed.contains(&key)
-            && self.beaconed.len() < 64
+        if bss.band.is_none() && beacon && !self.beaconed.contains(&key) && self.beaconed.len() < 64
         {
             self.beaconed.push(key);
         }
@@ -84,7 +98,11 @@ impl ScanReport {
     /// Add or refresh `bss`, received in `packet`; a hidden-SSID Beacon
     /// does not replace a Probe Response's SSID. At most 64 results.
     pub(super) fn record(&mut self, packet: &[u8], bss: ScanBss) {
-        self.note_beacon(packet, &bss);
+        self.record_observation(is_beacon(packet), bss);
+    }
+
+    fn record_observation(&mut self, beacon: bool, bss: ScanBss) {
+        self.note_observation(beacon, &bss);
         if let Some(old) = self.bss.iter_mut().find(|old| {
             old.bssid == bss.bssid && old.channel == bss.channel && old.band == bss.band
         }) {
@@ -243,28 +261,22 @@ pub(super) fn rx_native_with_amsdu(packet: &[u8]) -> Option<NativeRx<'_>> {
 // Parse only native management RX here. Translated/aggregated/protected data
 // cannot become scan results. Every group and padding extent is checked.
 pub(super) fn beacon(packet: &[u8], nss: u8) -> Option<ScanBss> {
-    let frame = rx_frame(packet)?;
-    let r0 = word(packet, 0)?;
-    let len = (r0 & 0xffff) as usize;
-    let packet = &packet[..len];
-    let r1 = word(packet, 4)?;
-    let r3 = word(packet, 12)?;
-    let frequency = (r3 >> 8) & 0xff;
-    // mt792x_get_status_freq_info: 6 GHz beacons arrive with CH_FREQ > 180.
-    let (band, channel) = super::super::channel::from_rx_channel(frequency as u8)?;
-    let mut offset = 24usize;
+    scan_observation(packet, nss, false).map(|(bss, _)| bss)
+}
+
+fn scan_observation(packet: &[u8], nss: u8, modern: bool) -> Option<(ScanBss, bool)> {
+    let (frame, id, rcpi) = if modern {
+        connac3::observation(packet)?
+    } else {
+        let rx = rx_native(packet)?;
+        if rx.ccmp.is_some() {
+            return None;
+        }
+        (rx.frame, rx.channel, rx.rcpi)
+    };
+    let (band, channel) = super::super::channel::from_rx_channel(id)?;
     let mut signal = None;
-    for (flag, size) in [(14, 16), (11, 16), (12, 8)] {
-        if r1 & (1 << flag) != 0 {
-            offset += size;
-        }
-    }
-    if r1 & (1 << 13) != 0 {
-        let mut rcpi = word(packet, offset + 4)?;
-        offset += 8;
-        if r1 & (1 << 15) != 0 {
-            rcpi = word(packet, offset + 24)?;
-        }
+    if let Some(rcpi) = rcpi {
         for chain in 0..nss.min(2) {
             let value = ((rcpi >> (chain * 8)) & 255) as i16;
             if (1..220).contains(&value) {
@@ -315,20 +327,23 @@ pub(super) fn beacon(packet: &[u8], nss: u8) -> Option<ScanBss> {
         }
         rest = &rest[2 + len..];
     }
-    Some(ScanBss {
-        bssid,
-        ssid: ssid?,
-        channel,
-        band: (band == super::super::channel::Band::Ghz6)
-            .then_some(narf_wireless::association::channel::Band::Ghz6),
-        signal_dbm: signal,
-        capability: u16::from_le_bytes([frame[34], frame[35]]),
-        beacon_interval: u16::from_le_bytes([frame[32], frame[33]]),
-        information_elements: ies.to_vec(),
-    })
+    Some((
+        ScanBss {
+            bssid,
+            ssid: ssid?,
+            channel,
+            band: (band == super::super::channel::Band::Ghz6)
+                .then_some(narf_wireless::association::channel::Band::Ghz6),
+            signal_dbm: signal,
+            capability: u16::from_le_bytes([frame[34], frame[35]]),
+            beacon_interval: u16::from_le_bytes([frame[32], frame[33]]),
+            information_elements: ies.to_vec(),
+        },
+        frame[0] == 0x80,
+    ))
 }
 
-pub(super) fn scan_request(sequence: u8, channels: &[u8]) -> Result<Vec<u8>, Error> {
+fn validate_channels(sequence: u8, channels: &[u8]) -> Result<(), Error> {
     if sequence == 0
         || sequence > 127
         || channels.is_empty()
@@ -343,6 +358,18 @@ pub(super) fn scan_request(sequence: u8, channels: &[u8]) -> Result<Vec<u8>, Err
     {
         return Err(Error::Bounds);
     }
+    Ok(())
+}
+
+fn validate_ssids(ssids: &[Vec<u8>]) -> Result<(), Error> {
+    if ssids.len() > 4 || ssids.iter().any(|ssid| ssid.len() > 32) {
+        return Err(Error::Bounds);
+    }
+    Ok(())
+}
+
+pub(super) fn scan_request(sequence: u8, channels: &[u8]) -> Result<Vec<u8>, Error> {
+    validate_channels(sequence, channels)?;
     // Packed mt76_connac_hw_scan_req: four SSIDs, 32 channels, 600 IE bytes,
     // version-1 extension containing another 32 channels and six SSIDs.
     let mut body = vec![0u8; 1186];
@@ -388,7 +415,8 @@ pub(super) fn active_scan_request_with_ies(
     extra_ies: &[u8],
 ) -> Result<Vec<u8>, Error> {
     validate_scan_probe_ies(extra_ies)?;
-    if ssids.is_empty() || ssids.len() > 4 || ssids.iter().any(|ssid| ssid.len() > 32) {
+    validate_ssids(ssids)?;
+    if ssids.is_empty() {
         return Err(Error::Bounds);
     }
     let mut body = scan_request(sequence, channels)?;
@@ -550,11 +578,89 @@ pub(super) fn station_device_record_on(
     Ok(dev)
 }
 
+fn scan_event_id(modern: bool) -> u8 {
+    if modern {
+        connac3::EVENT_ID
+    } else {
+        0x0d
+    }
+}
+
+fn scan_done(event: &[u8], modern: bool, sequence: u8) -> Result<bool, Error> {
+    let header = event.get(..36).ok_or(Error::MalformedEvent)?;
+    let len = usize::from(u16::from_le_bytes([header[24], header[25]])) + 24;
+    let body = event.get(36..len).ok_or(Error::MalformedEvent)?;
+    if header[28] != scan_event_id(modern) {
+        return Ok(false);
+    }
+    if modern {
+        return if header[30] & 4 != 0 {
+            connac3::done(body, sequence)
+        } else {
+            Ok(false)
+        };
+    }
+    Ok(body.get(..8).ok_or(Error::MalformedEvent)?[0] == sequence)
+}
+
 impl<B: Backend> Session<B> {
     pub(super) async fn notify(&mut self, command: Command, body: &[u8]) -> Result<(), Error> {
         self.seq = self.seq % 15 + 1;
         self.send(false, &command.encode(self.seq, body)?).await
     }
+    async fn set_scan_domain(&mut self, domain: &[u8]) -> Result<(), Error> {
+        if self.firmware.connac3 {
+            self.exchange(Command::Unified { id: 0x15 }, &connac3::domain(domain))
+                .await?;
+        } else {
+            self.notify(
+                Command::Ce {
+                    id: 0x0f,
+                    query: false,
+                },
+                domain,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn set_scan_power(
+        &mut self,
+        permission: super::super::association::TxPermission,
+        paths: u8,
+        last: bool,
+    ) -> Result<(), Error> {
+        if self.firmware.connac3 {
+            let limit = permission
+                .rate_ceiling_for_paths(paths)
+                .ok_or(Error::Bounds)?;
+            let channels = permission.channels();
+            let batches = channels.chunks(3);
+            let count = batches.len();
+            for (i, batch) in batches.enumerate() {
+                let request = connac3::power(permission, batch, limit, last && i + 1 == count);
+                self.exchange(Command::Unified { id: 0x2c }, &request)
+                    .await?;
+            }
+        } else {
+            let mut limits = permission
+                .rate_limits_for_paths(paths)
+                .ok_or(Error::Bounds)?;
+            limits[6] = u8::from(last);
+            self.notify(
+                Command::Ce {
+                    id: 0x5d,
+                    query: false,
+                },
+                &limits,
+            )
+            .await?;
+            self.confirm_command_progress().await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn scan_setup(&mut self, info: RadioInfo) -> Result<(), Error> {
         // Publish a single unassociated station VIF, not a host netdev: the
         // station owner's own link (the physical interface's HOME vif).
@@ -565,21 +671,20 @@ impl<B: Backend> Session<B> {
             return Err(Error::Busy);
         }
         let vif = self.station.link.vif();
-        let dev = station_device_record_on(vif, info.capabilities.mac, true)?;
+        let mut dev = station_device_record_on(vif, info.capabilities.mac, true)?;
+        let mut bss = station_bss_record_on(vif, true);
+        if self.firmware.connac3 {
+            dev[1] = connac3::BAND_IDX;
+            bss[11] = connac3::BAND_IDX;
+        }
         self.exchange(Command::Unified { id: 1 }, &dev).await?;
-        let bss = station_bss_record_on(vif, true);
         self.exchange(Command::Unified { id: 2 }, &bss).await?;
         // Every exposed band remains NO_IR during passive scan. Association
         // installs a separate authenticated host policy before transmission.
-        let domain = passive_domain(info);
-        self.notify(
-            Command::Ce {
-                id: 0x0f,
-                query: false,
-            },
-            &domain,
-        )
-        .await?;
+        self.set_scan_domain(&passive_domain(info)).await?;
+        if self.firmware.connac3 {
+            return Ok(());
+        }
         self.exchange(
             Command::Extended {
                 id: 0x46,
@@ -654,14 +759,12 @@ impl<B: Backend> Session<B> {
             return Err(Error::Busy);
         }
         let sequence = self.scan_seq % 127 + 1;
-        let mut request = if ssids.is_empty() {
-            if !options.extra_ies.is_empty() {
-                return Err(Error::Bounds);
-            }
-            scan_request(sequence, channels)?
-        } else {
-            active_scan_request_with_ies(sequence, channels, ssids, options.extra_ies)?
-        }; // No writes on invalid input.
+        let modern = self.firmware.connac3;
+        validate_channels(sequence, channels)?;
+        validate_ssids(ssids)?;
+        if ssids.is_empty() && !options.extra_ies.is_empty() {
+            return Err(Error::Bounds);
+        }
         let mut active = if ssids.is_empty() {
             None
         } else {
@@ -716,11 +819,11 @@ impl<B: Backend> Session<B> {
         if let Some(active) = &active {
             for (_, permission) in &active.permissions {
                 permission
-                    .rate_limits_for_paths(info.capabilities.phy.spatial_streams)
+                    .rate_ceiling_for_paths(info.capabilities.phy.spatial_streams)
                     .ok_or(Error::Bounds)?;
             }
         }
-        if let Some(random) = options.random_mac {
+        let random_address = if let Some(random) = options.random_mac {
             self.backend.check()?;
             let mut address = [0; 6];
             self.backend.random_bytes(&mut address)?;
@@ -729,9 +832,32 @@ impl<B: Backend> Session<B> {
             }
             // Source get_random_mask_addr is host-side; firmware receives
             // one resolved address, not addr/mask or a fabricated RNG seed.
-            request[6] |= 1; // SCAN_FUNC_RANDOM_MAC, alongside split scan.
-            request[1116..1122].copy_from_slice(&address);
-        }
+            Some(address)
+        } else {
+            None
+        };
+        let vif = self.station.link.vif().index();
+        let request = if modern {
+            connac3::request(
+                sequence,
+                vif,
+                channels,
+                ssids,
+                options.extra_ies,
+                random_address,
+            )?
+        } else {
+            let mut body = if ssids.is_empty() {
+                scan_request(sequence, channels)?
+            } else {
+                active_scan_request_with_ies(sequence, channels, ssids, options.extra_ies)?
+            };
+            if let Some(address) = random_address {
+                body[6] |= 1;
+                body[1116..1122].copy_from_slice(&address);
+            }
+            body
+        };
         self.scan_seq = sequence;
         self.boot_started = Some(self.backend.now_ns());
         self.scanning = associated.is_some();
@@ -751,104 +877,65 @@ impl<B: Backend> Session<B> {
                 // Include the live occupied channel in the same SKU batch.
                 // Stable band ordering keeps operating rows before overlapping
                 // (clipped) scan rows, while preserving Linux's 2G/5G order.
-                let mut rows = Vec::new();
-                if let Some(permission) = operating {
-                    rows.push(
-                        permission
-                            .rate_limits_for_paths(info.capabilities.phy.spatial_streams)
-                            .ok_or(Error::Bounds)?,
-                    );
-                }
-                for (_, permission) in &active.permissions {
-                    rows.push(
-                        permission
-                            .rate_limits_for_paths(info.capabilities.phy.spatial_streams)
-                            .ok_or(Error::Bounds)?,
-                    );
-                }
-                rows.sort_by_key(|row| row[5]);
-                let row_count = rows.len();
-                for (index, mut limits) in rows.into_iter().enumerate() {
+                let mut rows: Vec<_> = operating
+                    .into_iter()
+                    .chain(active.permissions.iter().map(|(_, permission)| *permission))
+                    .collect();
+                rows.sort_by_key(|p| p.band().map(|b| b.scan_tag()));
+                for (i, &permission) in rows.iter().enumerate() {
                     if operating.is_some() {
                         self.check_station_tx()?;
                     }
                     active.current(&policy()?, channels)?;
-                    limits[6] = u8::from(index + 1 == row_count);
-                    self.notify(
-                        Command::Ce {
-                            id: 0x5d,
-                            query: false,
-                        },
-                        &limits,
-                    )
-                    .await?;
-                    // Linux drains each SKU batch via an MCU PSE register
-                    // read to avoid exhausting PSE command-buffer space.
-                    let mut request = [0; 8];
-                    request[..4].copy_from_slice(&0x820c8000u32.to_le_bytes());
-                    let reply = self
-                        .exchange(
-                            Command::Ce {
-                                id: 0xc0,
-                                query: true,
-                            },
-                            &request,
-                        )
+                    let last = rows
+                        .get(i + 1)
+                        .is_none_or(|next| modern && permission.band() != next.band());
+                    self.set_scan_power(permission, info.capabilities.phy.spatial_streams, last)
                         .await?;
-                    if reply.len() != 8 || reply[..4] != request[..4] {
-                        return Err(Error::MalformedEvent);
-                    }
                 }
                 active.current(&policy()?, channels)?;
-                self.notify(
-                    Command::Ce {
-                        id: 0x0f,
-                        query: false,
-                    },
-                    &match operating {
-                        Some(permission) => associated::associated_domain(
-                            info,
-                            permission,
-                            Some(active),
-                            channels,
-                            six,
-                        )?,
-                        None => active.domain(channels),
-                    },
-                )
+                self.set_scan_domain(&match operating {
+                    Some(permission) => associated::associated_domain(
+                        info,
+                        permission,
+                        Some(active),
+                        channels,
+                        six,
+                    )?,
+                    None => active.domain(channels),
+                })
                 .await?;
                 // Scan is the first autonomous probe-producing command.
                 active.current(&policy()?, channels)?;
             }
             if six {
-                self.notify(
-                    Command::Ce {
-                        id: 0x0f,
-                        query: false,
-                    },
-                    &match operating {
-                        Some(permission) => {
-                            associated::associated_domain(info, permission, None, channels, true)?
-                        }
-                        None => passive_domain_6ghz(info),
-                    },
-                )
+                self.set_scan_domain(&match operating {
+                    Some(permission) => {
+                        associated::associated_domain(info, permission, None, channels, true)?
+                    }
+                    None => passive_domain_6ghz(info),
+                })
                 .await?;
             }
             // Discard bounded stale completions before this scan's command.
-            self.events.retain(|event| event.get(28) != Some(&0x0d));
+            self.events
+                .retain(|event| event.get(28) != Some(&scan_event_id(modern)));
             self.stage(Stage::ScanWait);
             if operating.is_some() {
                 self.check_station_tx()?;
             }
-            self.notify(
-                Command::Ce {
-                    id: 3,
-                    query: false,
-                },
-                &request,
-            )
-            .await?;
+            if modern {
+                self.exchange(connac3::SCAN, &request).await?;
+            } else {
+                self.notify(
+                    Command::Ce {
+                        id: 3,
+                        query: false,
+                    },
+                    &request,
+                )
+                .await?;
+            }
             let mut report = ScanReport {
                 bss: Vec::new(),
                 beaconed: Vec::new(),
@@ -867,47 +954,50 @@ impl<B: Backend> Session<B> {
                 )
                 .await?;
             } else {
+                // The unsolicited completion can beat the command ACK on the MCU ring.
+                let mut done = false;
+                while let Some(i) = self
+                    .events
+                    .iter()
+                    .position(|e| e.get(28) == Some(&scan_event_id(modern)))
+                {
+                    done |= scan_done(&self.events.remove(i).unwrap(), modern, sequence)?;
+                }
                 self.wait(15_000, |backend| {
                     if let Some(active) = &active {
                         active.current(&policy()?, channels)?;
                     }
-                    // Bound work per poll even if the device continuously receives.
-                    for _ in 0..16 {
-                        let Some(packet) = backend.receive_data()? else {
-                            break;
-                        };
-                        report.received = report.received.saturating_add(1);
-                        let Some(bss) = beacon(&packet, info.capabilities.phy.spatial_streams)
-                        else {
-                            report.ignored = report.ignored.saturating_add(1);
-                            continue;
-                        };
-                        if scan_id(&bss).is_none_or(|id| !channels.contains(&id)) {
-                            continue;
-                        }
-                        report.record(&packet, bss);
-                    }
-                    if let Some(event) = backend.receive()? {
-                        if event.len() < 36 {
-                            return Err(Error::MalformedEvent);
-                        }
-                        let len = usize::from(u16::from_le_bytes([event[24], event[25]])) + 24;
-                        if len < 36 || len > event.len() {
-                            return Err(Error::MalformedEvent);
-                        }
-                        if event[28] == 0x0d {
-                            if len < 44 {
-                                return Err(Error::MalformedEvent);
+                    let drain =
+                        |backend: &mut B, report: &mut ScanReport, budget| -> Result<(), Error> {
+                            for _ in 0..budget {
+                                let Some(packet) = backend.receive_data()? else {
+                                    break;
+                                };
+                                report.observe(
+                                    &packet,
+                                    info.capabilities.phy.spatial_streams,
+                                    channels,
+                                    modern,
+                                );
                             }
-                            if event[36] == sequence {
-                                return Ok(Some(()));
+                            Ok(())
+                        };
+                    if !done {
+                        // receive_data can move an MCU event into the reply queue.
+                        drain(backend, &mut report, 16)?;
+                        if let Some(event) = backend.receive()? {
+                            done = scan_done(&event, modern, sequence)?;
+                            if !done {
+                                report.ignored = report.ignored.saturating_add(1);
                             }
                         }
-                        // Scan owns no command waiter here; bounded diagnostics
-                        // count unrelated notifications without growing a queue.
-                        report.ignored = report.ignored.saturating_add(1);
                     }
-                    Ok(None)
+                    if done {
+                        // The completion may be the last IRQ. Drain the data ring
+                        // on this wake, with a bound for a continuously busy radio.
+                        drain(backend, &mut report, 64)?;
+                    }
+                    Ok(done.then_some(()))
                 })
                 .await?;
             }
@@ -916,14 +1006,7 @@ impl<B: Backend> Session<B> {
             } else if active.is_some() || six {
                 // Probe permission belongs to this scan, not the idle VIF.
                 // Passive follow-up scans inherit a NO_IR-only domain.
-                self.notify(
-                    Command::Ce {
-                        id: 0x0f,
-                        query: false,
-                    },
-                    &passive_domain(info),
-                )
-                .await?;
+                self.set_scan_domain(&passive_domain(info)).await?;
             }
             Ok(report)
         }
@@ -949,24 +1032,22 @@ impl<B: Backend> Session<B> {
                     // Best effort only: neither DMA receipt proves firmware
                     // scan-idle. Keep this attempt terminal and require reset
                     // even when cancellation/domain closure can be submitted.
-                    let _ = self
-                        .notify(
-                            Command::Ce {
-                                id: 0x1b,
-                                query: false,
-                            },
-                            &[sequence, 0, 0, 0],
-                        )
-                        .await;
-                    let _ = self
-                        .notify(
-                            Command::Ce {
-                                id: 0x0f,
-                                query: false,
-                            },
-                            &passive_domain(info),
-                        )
-                        .await;
+                    if modern {
+                        let _ = self
+                            .exchange(connac3::SCAN, &connac3::cancel(sequence, vif))
+                            .await;
+                    } else {
+                        let _ = self
+                            .notify(
+                                Command::Ce {
+                                    id: 0x1b,
+                                    query: false,
+                                },
+                                &[sequence, 0, 0, 0],
+                            )
+                            .await;
+                    }
+                    let _ = self.set_scan_domain(&passive_domain(info)).await;
                 }
                 self.scan_packets.clear();
                 self.scanning = false;
