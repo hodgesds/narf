@@ -23,7 +23,7 @@ impl Fake {
         }
     }
     fn shift(&self) -> u64 {
-        if self.profile == Profile::Dcn315 {
+        if matches!(self.profile, Profile::Dcn312 | Profile::Dcn315) {
             DCN315_CRB_SHIFT
         } else {
             0
@@ -43,7 +43,12 @@ impl Io for Fake {
         let compbuf = COMPBUF_CTRL + self.shift();
         let mut value = value;
         if (det..det + 4).contains(&reg) && !self.stuck_det {
-            value = value & !DET_SIZE_CURRENT | (value & DET_SIZE) << 8;
+            let mask = if self.profile == Profile::Dcn35 {
+                0x1f
+            } else {
+                DET_SIZE
+            };
+            value = value & !(mask << 8) | (value & mask) << 8;
         }
         if reg == compbuf {
             value = value & !COMPBUF_SIZE_CURRENT | (value & COMPBUF_SIZE) << 8;
@@ -74,6 +79,27 @@ fn run<T>(future: impl core::future::Future<Output = T>) -> T {
 fn hubbub_det_plan_follows_the_populate_policy() -> TestResult {
     let cases = [
         // (profile, live others' DET segments, width, pixel kHz, expected)
+        (
+            Profile::Dcn312,
+            &[][..],
+            1920,
+            148_500,
+            Some((192, 1600, 1600, true)),
+        ),
+        (
+            Profile::Dcn312,
+            &[6][..],
+            1920,
+            148_500,
+            Some((384, 1024, 1024, false)),
+        ),
+        (
+            Profile::Dcn312,
+            &[6, 6, 6][..],
+            1920,
+            148_500,
+            Some((384, 256, 256, false)),
+        ),
         (
             Profile::Dcn314,
             &[][..],
@@ -168,6 +194,7 @@ kernel_test_in!(
 fn hubbub_det_and_compbuf_keep_the_crb_consistent() -> TestResult {
     for (profile, det0, compbuf, crb) in [
         (Profile::Dcn314, 0x4bb_u64, 0x4ba_u64, 28u32),
+        (Profile::Dcn312, 0x4cc, 0x4cb, 28),
         (Profile::Dcn315, 0x4cc, 0x4cb, 16),
     ] {
         let mut hub = engine(profile);
@@ -361,4 +388,67 @@ fn hubbub_finds_live_pipes_and_converts_the_mode_math() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/dcn-hubbub",
     hubbub_finds_live_pipes_and_converts_the_mode_math
+);
+
+fn hubbub_dcn35_uses_extended_det_and_separate_retraining_watermarks() -> TestResult {
+    let mut hub = engine(Profile::Dcn35);
+    // Strix has five-bit DET counts. A 512 KiB DET (eight segments) must not
+    // wrap to zero as it would with DCN31's three-bit mask.
+    hub.io.write(0x4ba, 20);
+    if hub.program_det_size(2, 512).is_err()
+        || run(hub.wait_for_det_apply(2)).is_err()
+        || hub.io.values[0x4bd] & 0x1f1f != 0x0808
+    {
+        return TestResult::Fail("DCN35 eight-segment DET truncated");
+    }
+    hub.io.write(0x4ba, 11);
+    hub.io.values[0x1bc3] = OTG_MASTER_EN; // OTG1 control, 0x1b43 + 0x80.
+    hub.io.write(0x4bc, 9);
+    if hub.live_others(0) != Ok(vec![9]) {
+        return TestResult::Fail("DCN35 live DET inventory used DCN31 offsets or masks");
+    }
+    hub.io.values[0x4fd] = 0x303; // status bits preserved; force bits cleared.
+    if hub
+        .program_watermarks(&watermarks(), 48, Mode::Exact)
+        .is_err()
+    {
+        return TestResult::Fail("DCN35 watermarks rejected");
+    }
+    // Golden DCN35 addresses from dcn_3_5_0_offset.h. Set A's urgent is
+    // 5 us, FCLK latency adds 24 us, retraining adds 2 us, all at 48 MHz.
+    for set in 0..4 {
+        let offset = set * 11;
+        if hub.io.values[0x4fe + offset] != 240
+            || hub.io.values[0x4ff + offset] != 336
+            || hub.io.values[0x500 + offset] != 192
+            || hub.io.values[0x506 + offset] != 1392
+            || hub.io.values[0x507 + offset] != watermarks().frac_urg_bw_nom
+        {
+            return TestResult::Fail("DCN35 watermark set layout or transition latency");
+        }
+    }
+    if hub.io.values[0x4fd] != 3
+        || hub.io.values[0x4fa] != 2880
+        || hub.io.values[0x4f9] & 0x7fc7_fc00 != (0xff << 10) | (0xa << 22)
+        || hub.io.values[0x52a] & 0xf000_0000 != 0xf000_0000
+    {
+        return TestResult::Fail("DCN35 arbitration or retraining force control");
+    }
+    // The extended WM fields must also keep firmware's larger values while
+    // an inherited pipe remains active.
+    hub.io.values[0x4ff] = 400;
+    hub.io.values[0x506] = 1500;
+    if hub
+        .program_watermarks(&watermarks(), 48, Mode::Raise)
+        .is_err()
+        || hub.io.values[0x4ff] != 400
+        || hub.io.values[0x506] != 1500
+    {
+        return TestResult::Fail("DCN35 live-pipe transition watermarks lowered");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-hubbub",
+    hubbub_dcn35_uses_extended_det_and_separate_retraining_watermarks
 );

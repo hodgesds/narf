@@ -288,6 +288,14 @@ fn inventory_memory_configuration_is_never_defaulted() -> TestResult {
     if slow.kind != MemoryKind::Lpddr5 || slow.channels != 8 || slow.channel_width_bytes != 4 {
         return TestResult::Fail("LPDDR5 configuration");
     }
+    for (code, kind, width) in [(26, MemoryKind::Ddr4, 8), (30, MemoryKind::Lpddr4, 4)] {
+        let mut image = Image::new();
+        image.integrated(code, 2);
+        let got = memory_config(image.bytes(), &levels).unwrap();
+        if got.kind != kind || got.channel_width_bytes != width || got.channels != 2 {
+            return TestResult::Fail("DCN2.1 channel width/type mapping");
+        }
+    }
     // Linux substitutes four channels when the table says zero. That is a
     // guess, and the channel count multiplies into every watermark.
     let mut zero = Image::new();

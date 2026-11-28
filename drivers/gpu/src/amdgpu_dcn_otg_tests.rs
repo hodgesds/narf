@@ -785,3 +785,57 @@ kernel_test_in!(
     "drivers/gpu/dcn-otg",
     otg_dcn315_moves_sync_quartet_and_clears_underflow_on_disable
 );
+
+fn otg_dcn21_uses_two_segments_and_legacy_disable() -> TestResult {
+    let mut o = engine(2);
+    o.profile = Profile::Dcn21;
+    o.io.values[0x1c2e] = 2; // reserved high DIV field on DCN21
+    o.io.values[0x1c33] = 0xffff_ff9f;
+    o.io.values[0x1c82] = 0xd1ff_ffff;
+    if o.program_tmds_timing(&timing(), &sync()).is_err() || o.enable().is_err() {
+        return TestResult::Fail("DCN21 timing rejected");
+    }
+    for (reg, value) in [
+        (0x1c87, 9),
+        (0x1c88, 550 | 247 << 16),
+        (0x1c89, 328),
+        (0x1aeb, 0xf200),
+    ] {
+        if o.io.values[reg] != value {
+            return TestResult::Fail("DCN21 timing address/ODM segments");
+        }
+    }
+    if o.io.values[0x52a] & (1 << 31) == 0
+        || o.io.values[0x1c41] & 0x301 != 0x301
+        || o.io.values[0x1c2e] != 2
+        || o.io.values[0x1c33] != 0
+        || o.io.values[0x1c82] != 0
+    {
+        return TestResult::Fail("DCN21 VTG/enable/divider fields");
+    }
+    if run(o.disable()).is_err() || o.io.values[0x1c41] & 0x301 != 0x300 {
+        return TestResult::Fail("DCN21 must retire at blank before releasing mux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-otg",
+    otg_dcn21_uses_two_segments_and_legacy_disable
+);
+
+fn otg_dcn35_uses_relocated_vtg() -> TestResult {
+    let mut o = engine(0);
+    o.profile = Profile::Dcn35;
+    if o.program_tmds_timing(&timing(), &sync()).is_err() || o.enable().is_err() {
+        return TestResult::Fail("DCN35 OTG programming");
+    }
+    if o.io.values[0x537] & (1 << 31) == 0
+        || o.io.values[0x52d] != 0
+        || o.io.values[0x1b85] != 9
+        || o.io.values[0x1b43] & 0x301 != 0x201
+    {
+        return TestResult::Fail("DCN35 VTG/OTG layout");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/dcn-otg", otg_dcn35_uses_relocated_vtg);

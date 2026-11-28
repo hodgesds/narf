@@ -690,3 +690,167 @@ kernel_test_in!(
     "drivers/gpu/dml",
     dml_dram_clock_change_counts_det_line_buffer_and_compbuf
 );
+
+fn dml_rembrandt_and_strix_use_their_own_buffer_and_latency_models() -> TestResult {
+    for (dcn, exit, enter, z8_exit, z8_enter) in [
+        (Dcn::Dcn312, Fx::int(9), Fx::int(11), 442, 560),
+        (Dcn::Dcn35, Fx::int(31), Fx::int(33), 250, 350),
+    ] {
+        let config = Config {
+            dcn,
+            ..config_1080p()
+        };
+        let geometry = match config.geometry_with_det(192) {
+            Ok(g) => g,
+            Err(_) => return TestResult::Fail("APU 1080p geometry rejected"),
+        };
+        let wm = config.watermarks(&memory_ddr5(), &clocks_1080p()).unwrap();
+        let wake = Fx::int(10).over(mhz(clocks_1080p().deep_sleep_dcfclk_khz));
+        if geometry.det_buffer_bytes != 192 * 1024
+            || wm.sr_exit_us != exit
+            || wm.sr_enter_plus_exit_us != enter
+            || wm.z8_stutter_exit_us != Fx::int(z8_exit).plus(wm.extra_latency_us).plus(wake)
+            || wm.z8_stutter_enter_plus_exit_us
+                != Fx::int(z8_enter).plus(wm.extra_latency_us).plus(wake)
+        {
+            return TestResult::Fail("APU used another family's buffers or self-refresh latency");
+        }
+        let prefetch = match config.prefetch(&geometry, &clocks_1080p(), &wm) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("APU 1080p prefetch rejected"),
+        };
+        if prefetch.max_v_startup != 44 || prefetch.v_ratio_prefetch > Fx::int(4) {
+            return TestResult::Fail("APU prefetch exceeded its vertical blank or source rate");
+        }
+    }
+    let config = Config {
+        dcn: Dcn::Dcn312,
+        ..config_1080p()
+    };
+    let lpddr5 = Memory {
+        kind: MemoryKind::Lpddr5,
+        ..memory_ddr5()
+    };
+    let wm = config.watermarks(&lpddr5, &clocks_1080p()).unwrap();
+    if wm.sr_exit_us != Fx::ratio(115, 10)
+        || wm.sr_enter_plus_exit_us != Fx::ratio(145, 10)
+        || wm.pstate_latency_us != Fx::ratio(1_165_333, 100_000)
+    {
+        return TestResult::Fail("Rembrandt LPDDR5 latency row");
+    }
+    // A real line-buffer boundary: Strix's 32-bpp 986880-bit store can
+    // retain eight taps at 3840 pixels; DCN31's 48-bpp store cannot.
+    let mut wide = Config {
+        dcn: Dcn::Dcn35,
+        ..config_1080p()
+    };
+    wide.timing.h_active = 3840;
+    wide.timing.h_total = 4400;
+    wide.plane.surface_width = 3840;
+    wide.plane.viewport_width = 3840;
+    wide.plane.pitch = 3840;
+    wide.plane.v_taps = 8;
+    if wide.geometry().is_err() {
+        return TestResult::Fail("Strix line-buffer capacity underestimated");
+    }
+    wide.dcn = Dcn::Dcn312;
+    if wide.geometry() != Err(Error::ViewportTooLarge) {
+        return TestResult::Fail("Rembrandt was given Strix's larger line buffer");
+    }
+    // At this pixel clock the 1.11% Strix ramp crosses a DFS step while
+    // DCN31's 1.00% ramp does not: 14.4 GHz divided by 140 vs141.
+    let mut ramp = config_1080p();
+    ramp.timing.pixel_clock_khz = 100_504;
+    let g = ramp.geometry().unwrap();
+    if ramp.requirements(&g, 1_200_000).unwrap().dispclk_khz != 102_128 {
+        return TestResult::Fail("DCN31 ramp DFS boundary");
+    }
+    ramp.dcn = Dcn::Dcn35;
+    if ramp.requirements(&g, 1_200_000).unwrap().dispclk_khz != 102_858 {
+        return TestResult::Fail("Strix 1.11% ramp DFS boundary");
+    }
+    if Dcn::Dcn35.dpte_buffer_luma() != 68 || Dcn::Dcn312.dpte_buffer_luma() != 64 {
+        return TestResult::Fail("DPTE buffer capacity was borrowed from another generation");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dml",
+    dml_rembrandt_and_strix_use_their_own_buffer_and_latency_models
+);
+
+fn dml_dcn21_keeps_fixed_det_and_legacy_prefetch_accounting() -> TestResult {
+    let config = Config {
+        dcn: Dcn::Dcn21,
+        ..config_1080p()
+    };
+    let memory = Memory {
+        kind: MemoryKind::Ddr4,
+        speed_mts: 3200,
+        ..memory_ddr5()
+    };
+    let geometry = config.geometry().unwrap();
+    if geometry.det_buffer_bytes != 164 * 1024
+        || config.geometry_with_det(192) != Err(Error::Invalid)
+        || config.dcn.dpte_buffer_luma() != 44
+    {
+        return TestResult::Fail("DCN21 fixed buffer treated as a later CRB allocation");
+    }
+    let wm = config.watermarks(&memory, &clocks_1080p()).unwrap();
+    // DDR4 is bandwidth-limited by DCFCLK: min(38400,38400,51200)*0.8.
+    // The 21 path has 128+32 cycles, followed by 16 KiB reorder + 8 KiB
+    // pixel chunk; the 31 path would incorrectly add another 70 cycles.
+    if wm.return_bandwidth_bytes_per_us != Fx::int(30_720)
+        || wm.extra_latency_us != Fx::ratio(160, 600).plus(Fx::ratio(24_576, 30_720))
+        || wm.sr_exit_us != Fx::ratio(139, 10)
+        || wm.pstate_latency_us != Fx::ratio(2384, 100)
+    {
+        return TestResult::Fail("DCN21 DRAM bandwidth or round-trip/SR model");
+    }
+    let prefetch = config.prefetch(&geometry, &clocks_1080p(), &wm).unwrap();
+    // Linux21 no-VM/no-DCC: .25 VM + 2*.5 row + 2 source + .75 guard
+    // lines =4. Unlike31, all four remain available for pixel prefetch.
+    if prefetch.max_v_startup != 44
+        || prefetch.v_startup != 13
+        || prefetch.dst_y_prefetch != Fx::int(4)
+        || prefetch.lines_for_prefetch_pixel_data != Fx::int(4)
+        || prefetch.v_ratio_prefetch != Fx::ONE
+        || prefetch.prefetch_bandwidth_bytes_per_us.ceil() != 436
+    {
+        return TestResult::Fail("DCN21 prefetch used DCN31 placeholders or bandwidth cases");
+    }
+    if geometry.swath_width_ub != 1984 {
+        return TestResult::Fail("DCN21 prefetch omitted its extra request block");
+    }
+    let mut low_clock = config;
+    low_clock.timing.pixel_clock_khz = 25_175;
+    low_clock.timing.h_active = 640;
+    low_clock.timing.h_total = 800;
+    low_clock.timing.v_active = 480;
+    low_clock.timing.v_total = 525;
+    low_clock.plane.surface_width = 640;
+    low_clock.plane.viewport_width = 640;
+    low_clock.plane.surface_height = 480;
+    low_clock.plane.viewport_height = 480;
+    low_clock.plane.pitch = 640;
+    if low_clock
+        .requirements(&low_clock.geometry().unwrap(), 1_200_000)
+        .unwrap()
+        .deep_sleep_dcfclk_khz
+        != 8_000
+    {
+        return TestResult::Fail("DCN21 8 MHz deep-sleep clock floor lost");
+    }
+    let wrong_memory = Memory {
+        kind: MemoryKind::Ddr5,
+        ..memory
+    };
+    if config.watermarks(&wrong_memory, &clocks_1080p()) != Err(Error::Unsupported) {
+        return TestResult::Fail("DCN21 silently accepted another generation's DRAM type");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dml",
+    dml_dcn21_keeps_fixed_det_and_legacy_prefetch_accounting
+);

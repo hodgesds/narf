@@ -339,8 +339,10 @@ fn resolve(gpu: &AmdGpu) -> Result<(u32, u64), Error> {
     ) {
         return Err(Error::Unsupported);
     }
+    // smu_v14_0_0_ppt.c defines C2PMSG_66/82/90 on BASE_IDX0. Segment1
+    // is a different MP1 window; using it addresses no GFX mailbox.
     let mp1 =
-        bank(gpu, discovery::HW_ID_MP1, &[(14, 0, 0)], 1, 0x29a).map_err(|_| Error::Unsupported)?;
+        bank(gpu, discovery::HW_ID_MP1, &[(14, 0, 0)], 0, 0x29a).map_err(|_| Error::Unsupported)?;
     let nbio = bank(gpu, discovery::HW_ID_NBIF, NBIO_VERSIONS_711, 0, 0x0f)
         .map_err(|_| Error::Unsupported)?;
     let mp1_base = u32::try_from(mp1).map_err(|_| Error::Unsupported)?;

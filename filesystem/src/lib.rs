@@ -84,6 +84,7 @@ pub mod devfs_ptp;
 pub mod devfs_pty;
 pub mod devfs_rtc;
 pub(crate) mod devfs_vt;
+pub mod device_mapper;
 pub mod dma_buf;
 pub mod efivarfs;
 pub mod fifo;

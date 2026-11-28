@@ -139,6 +139,59 @@ also supplies no-echo passphrase prompts with `rd.luks.prompt=serial|console`
 passphrase (1 to 5 attempts in total). Before each retry it prints cryptsetup's
 "No key available with this passphrase." at KERN_ALERT, the prompt's level.
 
+### 3.4 Userspace-authenticated device-mapper targets
+
+```rust
+pub struct DmCryptParams {
+    pub data_offset_sectors: u64,
+    pub length_sectors: u64,
+    pub iv_offset_sectors: u64,
+    pub sector_size: u32,
+    pub iv_large_sectors: bool,
+}
+pub fn EncryptedBlockDevice::from_dm_crypt(
+    inner: Arc<dyn BlockDeviceSync>,
+    key: &[u8],
+    params: DmCryptParams,
+) -> Result<EncryptedBlockDevice, DmCryptError>;
+pub fn EncryptedBlockDevice::from_dm_crypt_hex(
+    inner: Arc<dyn BlockDeviceSync>,
+    hex: &str,
+    params: DmCryptParams,
+) -> Result<EncryptedBlockDevice, DmCryptError>;
+```
+
+This constructor implements the AES-XTS data path for Linux userspace that
+has already derived and authenticated the volume key. It accepts exactly
+32 or 64 key bytes, keeps its owned copy redacted and zeroized, and neither
+parses nor modifies LUKS metadata. Callers must authorize activation and
+zeroize the borrowed input storage themselves. Raw-key construction is not
+an authenticated LUKS open and cannot be used as the encrypted-root policy
+proof required by root designation or `register_encrypted_root`.
+
+The hex constructor accepts a fault-contained kernel copy of Linux's table
+key and rejects invalid encoding. Both constructors query backing geometry in
+the caller's domain, then enter KEYS for key decoding/copying. Crypto access
+and key destruction also enter KEYS. These synchronous, preemption-pinned
+scopes pair the scheduler's logical scope with the active hardware domain
+backend and restore the caller's state on every return; they never span an
+await or backing-device operation. The hex temporary is zeroized before the
+scope exits. Existing key-construction domain assertions remain enforced.
+
+All offsets and the fixed mapping length use Linux's 512-byte sector units.
+The payload offset must align to the backing LBA; the nonempty length must
+align to both that LBA and the encryption-sector size. IV offset alignment
+matches Linux `crypt_ctr`. Arithmetic overflow or a mapping outside the
+backing capacity is rejected before I/O. `iv_large_sectors=false` numbers
+each data unit by its starting 512-byte sector; `true` divides that number
+by `sector_size/512`. The distinction is exercised against independent
+OpenSSL AES-XTS vectors for 512-byte and 4096-byte data units.
+
+The original backing handle remains in the data path, including any disk
+policy guard. Device-mapper owns mapping suspension, table replacement,
+read-only activation and the optional `allow_discards` policy above this
+adapter. Those controls do not override the backing handle's restrictions.
+
 ## 4. Operation: Read/Write Flow
 
 - **Read(LBA, N)**:

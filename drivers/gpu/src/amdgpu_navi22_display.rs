@@ -132,6 +132,26 @@ fn connectors(paths: &[Path]) -> Result<Vec<Connector>, Error> {
     Ok(out)
 }
 
+/// Validate against physical resource counts before excluding DP/eDP paths.
+fn apu_connectors(
+    paths: &[Path],
+    profile: crate::amdgpu_dcn_profile::Profile,
+) -> Result<Vec<Connector>, Error> {
+    let checked = connectors(paths)?;
+    for connector in &checked {
+        if connector.line >= profile.channels()
+            || connector.hpd.is_some_and(|h| h >= profile.channels())
+            || connector.path.transmitter >= profile.streams()
+            || paths
+                .iter()
+                .any(|p| *p != connector.path && p.transmitter == connector.path.transmitter)
+        {
+            return Err(Error::Invalid);
+        }
+    }
+    Ok(checked)
+}
+
 pub(crate) struct Detector<I: Io> {
     engine: Engine<I>,
     connectors: Vec<Connector>,
@@ -414,6 +434,41 @@ impl Display {
         // SAFETY: forwarded unchanged.
         let ddc = unsafe { ddc::Ddc::new(gpu, authority, crystal_khz) }?;
         Ok(Self(Detector::new_with(ddc.into_engine(), paths)?))
+    }
+    /// APU HDMI-only DDC owner. Validate the complete topology before
+    /// filtering, so a DP connector sharing a pad cannot be claimed as HDMI.
+    ///
+    /// # Safety
+    /// Caller owns the shared hardware I2C engine and the HDMI pads/HPD blocks.
+    /// Other clients must never access these pads, including through DMUB AUX.
+    /// The mapping, authority and board data obey [`Self::new`]'s contract.
+    pub(crate) unsafe fn apu_hdmi(
+        gpu: &AmdGpu,
+        authority: Cap<BusDeviceCap, Write>,
+        paths: &[Path],
+        crystal_khz: u32,
+    ) -> Result<Self, Error> {
+        let profile =
+            crate::amdgpu_dcn_profile::Profile::resolve(gpu).map_err(|_| Error::Unsupported)?;
+        if !profile.is_apu() {
+            return Err(Error::Unsupported);
+        }
+        let checked = apu_connectors(paths, profile)?;
+        let selected: Vec<_> = checked
+            .into_iter()
+            .filter(|c| c.signal == Signal::Hdmi)
+            .map(|c| c.path)
+            .collect();
+        // SAFETY: only the validated HDMI pads will be bound or accessed.
+        unsafe { Self::new(gpu, authority, &selected, crystal_khz) }
+    }
+    /// Suspend may reset GPIO, HPD and I2C state. Rebind under the same
+    /// exclusive owner before the next detection/transfer.
+    pub(crate) fn reset_detection(&mut self) {
+        self.0.bound = false;
+        self.0.settling = 0;
+        self.0.settle_until = None;
+        self.0.links.fill(None);
     }
     pub fn connectors(&self) -> &[Connector] {
         &self.0.connectors

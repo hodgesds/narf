@@ -1,7 +1,7 @@
 use crate::module_test_support as hw;
 use core::sync::atomic::Ordering;
 #[test]
-fn module_large_firmware_packets_and_stalled_commands() {
+fn module_native_mtt_large_firmware_packets_and_stalled_commands() {
     hw::MODEL.lock().unwrap().setup_mlx4();
     assert_eq!(crate::register(), 0);
     assert_eq!(hw::probe(1), 0);
@@ -17,6 +17,11 @@ fn module_large_firmware_packets_and_stalled_commands() {
         assert_eq!(m.commands.iter().filter(|c| c.0 == 0xfff).count(), 33);
         assert!(m.freed > 33, "completed command mailboxes must be freed");
         assert!(m.rx.is_empty(), "empty CQ must not fabricate packets");
+        assert_eq!(
+            m.mtt.keys().copied().collect::<std::vec::Vec<_>>(),
+            [512, 520, 528],
+            "EQ, CQ and QP translations follow 64 reserved eight-byte entries"
+        );
         assert!(
             m.commands.contains(&(0xc, 0x101)),
             "RX steering is required"

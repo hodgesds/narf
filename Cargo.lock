@@ -917,6 +917,7 @@ version = "0.0.0"
 dependencies = [
  "argon2",
  "async-trait",
+ "narf-arch",
  "narf-boot",
  "narf-capabilities",
  "narf-console",
@@ -3254,6 +3255,7 @@ dependencies = [
  "narf-rcu",
  "narf-scheduler",
  "narf-time",
+ "zeroize",
 ]
 
 [[package]]

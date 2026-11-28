@@ -775,6 +775,14 @@ impl Jobs {
             health.mark_canceled();
         }
     }
+    fn submission_error(&self, health: &Health) -> Option<FsError> {
+        match (health.error(), self.terminal) {
+            // Device loss cancels pending contexts, but that bookkeeping
+            // must not hide the device's terminal error on their next job.
+            (Some(FsError::Canceled), Some(FsError::NoDevice)) => Some(FsError::NoDevice),
+            (context, terminal) => context.or(terminal),
+        }
+    }
     /// A job on `ring` hung: the oldest job's context is guilty, every
     /// other job is abandoned (`-ECANCELED`). A watchdog lane calls this;
     /// there is no recovery owner yet, so the terminal error stands until
@@ -1238,7 +1246,7 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                 health.mark_canceled();
                 return Err(FsError::Canceled);
             }
-            if let Some(error) = health.error().or(self.jobs.lock().terminal) {
+            if let Some(error) = self.jobs.lock().submission_error(health) {
                 return Err(error);
             }
             let id = submission_ring(&submission.ibs)?;
@@ -1274,7 +1282,7 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                     health.mark_canceled();
                     return Err(FsError::Canceled);
                 }
-                if let Some(error) = health.error().or(self.jobs.lock().terminal) {
+                if let Some(error) = self.jobs.lock().submission_error(health) {
                     return Err(error);
                 }
                 let completed = self.progress().ok_or(FsError::NoDevice)?;

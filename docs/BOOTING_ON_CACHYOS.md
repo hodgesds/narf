@@ -323,8 +323,11 @@ Each command emits `narf.disks=<mode> root=UUID=<uuid> rootflags=subvol=/@
 init=/usr/lib/systemd/systemd systemd.zram=0` (`--rootflags` changes the subvolume;
 `systemd.zram=0` keeps zram-generator from creating swap units for a zram
 device NARF does not have), then
-`narf.bootlog=<token>` and the `--cmdline-extra` arguments. Without
-`--root-policy`, grub-image still writes `boot-only`.
+`narf.bootlog=<token>` and the `--cmdline-extra` arguments. With
+`--root-uuid`, omitting `--root-policy` selects `root-rw`. Without either
+option, grub-image uses the writable `narf.disks=all` default. Writable
+ext4/Btrfs roots save `/var/log/narf-boot-NNNN.log` automatically; no USB
+logging is needed.
 
 - `--root-policy` builds the systemd PID 1 kernel by itself: it adds the
   features `boot-init` (honours `init=`), `cgroup-all` (a real

@@ -80,12 +80,12 @@ copy has non-loadable symbol/debug sections stripped.
 
 ## Boot configuration and firmware
 
-The default embedded command line is `narf.disks=boot-only`. To select an
-installed root for the existing kernel root-mount path, build a separate image:
+The default embedded command line is `narf.disks=all`: normal boots use
+read/write disks. Select an installed root and its init when building the image:
 
 ```sh
 cargo narf build efi-image --output target/narf-installed.efi \
-  --cmdline 'root=UUID=YOUR-FILESYSTEM-UUID init=/usr/lib/systemd/systemd narf.disks=root-ro'
+  --cmdline 'root=UUID=YOUR-FILESYSTEM-UUID init=/usr/lib/systemd/systemd'
 ```
 
 For Gentoo with OpenRC, select the installed `/sbin/openrc-init` as PID 1.
@@ -95,20 +95,25 @@ includes cgroup v2 and namespace support. If using `--prebuilt`, compile the
 kernel with `boot-init,cgroup-all,container` so elogind can attach login
 sessions to their cgroups.
 On a desktop installation, the default runlevel typically includes
-`display-manager`. To try it with a RAM-backed writable view of the root, use
+`display-manager`. To boot the installed root read/write, use
 
 ```sh
 cargo narf build efi-image --output target/narf-openrc.efi \
-  --cmdline 'root=UUID=YOUR-FILESYSTEM-UUID narf.disks=root-ro init=/sbin/openrc-init console=ttyS0 console=tty0'
+  --cmdline 'root=UUID=YOUR-FILESYSTEM-UUID init=/sbin/openrc-init console=ttyS0 console=tty0'
 ```
 
-For a disk log before OpenRC starts, replace `narf.disks=root-ro` with
-`narf.disks=root-rw rw narf.rootlog`. When the kernel mounts the selected
-Btrfs root it creates and syncs `/var/log/narf-boot-0001.log`, choosing the
+Writable ext4 and Btrfs roots save boot logs automatically. When the kernel
+mounts the selected root it creates and syncs `/var/log/narf-boot-0001.log`, choosing the
 next unused number on subsequent boots. Once the scheduler runs, the kernel
 appends and syncs new messages once per second. After rebooting into Linux,
 read the newest numbered file on the same root. Gentoo's `syslogd` can also
 save its usual `/var/log/kern.log` after OpenRC starts.
+
+Use `narf.rootlog=off` to disable the kernel's persistent boot log. Use `ro`
+for a read-only root, or `narf.disks=root-ro` for a read-only root with a
+RAM-backed writable session. Neither read-only mode saves a root boot log.
+`narf.disks=root-rw` remains available to restrict disk writes to the selected
+root and its verified ESP.
 
 To capture OpenRC startup on the same writable root, install the optional
 trace configuration in the Gentoo root before booting with `init=/sbin/openrc-init` and

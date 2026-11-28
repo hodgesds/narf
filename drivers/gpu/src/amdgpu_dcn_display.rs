@@ -1,4 +1,4 @@
-//! The DCN314 external DisplayPort bring-up: choose a mode from the sink's
+//! Native APU DisplayPort/HDMI bring-up: choose a mode from the sink's
 //! EDID, reserve a scanout, derive the mode math, and drive every block in the
 //! order Linux's `dcn20_hwseq.c` enable-stream path uses.
 //!
@@ -8,7 +8,8 @@
 //! encoder describes it, and pixels released only once all of that holds.
 use crate::{
     amdgpu::AmdGpu,
-    amdgpu_dcn_clk::{self as clk, ClockManager},
+    amdgpu_apu_blocks::{Clocks, Hubbub},
+    amdgpu_dcn_clk as clk,
     amdgpu_dcn_dccg::{Dccg, Divider, SinglePipe},
     amdgpu_dcn_hubp::{Hubp, Surface},
     amdgpu_dcn_inventory as inventory,
@@ -61,6 +62,7 @@ pub enum Error {
     Inventory(inventory::Error),
     /// The USB4 tunnel will not carry this mode.
     Tunnel(crate::amdgpu_dp_tunnel::Error),
+    Hdmi(crate::amdgpu_navi22_modeset::Error),
 }
 impl From<dml::Error> for Error {
     fn from(error: dml::Error) -> Self {
@@ -75,6 +77,11 @@ impl From<clk::Error> for Error {
 impl From<crate::amdgpu_dp_training::Error> for Error {
     fn from(error: crate::amdgpu_dp_training::Error) -> Self {
         Error::Link(error)
+    }
+}
+impl From<crate::amdgpu_navi22_modeset::Error> for Error {
+    fn from(error: crate::amdgpu_navi22_modeset::Error) -> Self {
+        Self::Hdmi(error)
     }
 }
 
@@ -300,21 +307,30 @@ fn publish(scanout: Option<GenericFb>) {
 /// Everything one external DisplayPort stream needs, on one pipe.
 #[derive(Debug)]
 pub struct Pipeline {
-    clocks: ClockManager,
+    clocks: Clocks,
     dccg: Dccg,
-    hubbub: crate::amdgpu_dcn_hubbub::Hubbub,
+    hubbub: Hubbub,
     otg: Otg,
     hubp: Hubp,
     dpp: Dpp,
     mpc: Mpc,
     opp: Opp,
-    stream: Stream,
-    source: amdgpu_dio::Source,
+    output: Output,
+    gb_addr_config: Option<u32>,
     /// The DML parameters and rules this pipe's DCN follows.
     dcn: crate::amdgpu_dml::Dcn,
     pipe: u8,
     route: Route,
     streaming: bool,
+}
+
+#[derive(Debug)]
+enum Output {
+    Dp {
+        stream: Stream,
+        source: amdgpu_dio::Source,
+    },
+    Hdmi(alloc::boxed::Box<crate::amdgpu_apu_hdmi::Output>),
 }
 
 /// What the platform must tell the pipeline about itself. None of it can be
@@ -346,7 +362,63 @@ impl Pipeline {
         pipe: u8,
         route: Route,
     ) -> Result<Self, Error> {
+        // These are the previously qualified DP sequences. Additional APU
+        // families enter through new_hdmi, with their TMDS-specific owners.
+        if !matches!(
+            crate::amdgpu_dcn_profile::Profile::resolve(gpu)?,
+            crate::amdgpu_dcn_profile::Profile::Dcn314 | crate::amdgpu_dcn_profile::Profile::Dcn315
+        ) {
+            return Err(Error::Unsupported);
+        }
+        // SAFETY: the caller exclusively owns this route and its blocks.
+        let output = unsafe {
+            Output::Dp {
+                stream: Stream::new(gpu, authority, route.frontend)?,
+                source: amdgpu_dio::Source::new(gpu, authority, route).map_err(Error::Link)?,
+            }
+        };
+        // SAFETY: forwarded unchanged.
+        unsafe { Self::with_output(gpu, authority, pool, pipe, route, output) }
+    }
+    /// # Safety
+    /// Same exclusive pipe/block ownership as `new`; the HDMI output also
+    /// owns the route's idle frontend/backend and an unshared PHY PLL.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn new_hdmi(
+        gpu: &AmdGpu,
+        authority: Cap<BusDeviceCap, Write>,
+        pool: &Pool,
+        pipe: u8,
+        route: Route,
+        output: crate::amdgpu_apu_hdmi::Output,
+        gb_addr_config: u32,
+    ) -> Result<Self, Error> {
+        // SAFETY: forwarded unchanged, with an exclusively owned HDMI route.
+        unsafe {
+            let mut pipeline = Self::with_output(
+                gpu,
+                authority,
+                pool,
+                pipe,
+                route,
+                Output::Hdmi(alloc::boxed::Box::new(output)),
+            )?;
+            pipeline.gb_addr_config = Some(gb_addr_config);
+            Ok(pipeline)
+        }
+    }
+    unsafe fn with_output(
+        gpu: &AmdGpu,
+        authority: Cap<BusDeviceCap, Write>,
+        pool: &Pool,
+        pipe: u8,
+        route: Route,
+        output: Output,
+    ) -> Result<Self, Error> {
         let dcn = match crate::amdgpu_dcn_profile::Profile::resolve(gpu)? {
+            crate::amdgpu_dcn_profile::Profile::Dcn21 => crate::amdgpu_dml::Dcn::Dcn21,
+            crate::amdgpu_dcn_profile::Profile::Dcn312 => crate::amdgpu_dml::Dcn::Dcn312,
+            crate::amdgpu_dcn_profile::Profile::Dcn35 => crate::amdgpu_dml::Dcn::Dcn35,
             crate::amdgpu_dcn_profile::Profile::Dcn314 => crate::amdgpu_dml::Dcn::Dcn314,
             crate::amdgpu_dcn_profile::Profile::Dcn315 => crate::amdgpu_dml::Dcn::Dcn315,
             _ => return Err(Error::Hardware(clk::Error::Unsupported)),
@@ -354,16 +426,16 @@ impl Pipeline {
         // SAFETY: every claim below is covered by this constructor's contract.
         unsafe {
             Ok(Self {
-                clocks: ClockManager::new(gpu, authority, pool)?,
+                clocks: Clocks::new(gpu, authority, pool)?,
                 dccg: Dccg::new(gpu, authority)?,
-                hubbub: crate::amdgpu_dcn_hubbub::Hubbub::new(gpu, authority)?,
+                hubbub: Hubbub::new(gpu, authority)?,
                 otg: Otg::new(gpu, authority, pipe)?,
                 hubp: Hubp::new(gpu, authority, pipe)?,
                 dpp: Dpp::new(gpu, authority, pipe)?,
                 mpc: Mpc::new(gpu, authority, pipe)?,
                 opp: Opp::new(gpu, authority, pipe)?,
-                stream: Stream::new(gpu, authority, route.frontend)?,
-                source: amdgpu_dio::Source::new(gpu, authority, route).map_err(Error::Link)?,
+                output,
+                gb_addr_config: None,
                 dcn,
                 pipe,
                 route,
@@ -430,6 +502,21 @@ impl Pipeline {
     pub fn streaming(&self) -> bool {
         self.streaming
     }
+    pub(crate) fn select_hdmi(
+        &mut self,
+        stream: crate::amdgpu_dcn30_hdmi::Stream,
+    ) -> Result<(), Error> {
+        if self.streaming {
+            return Err(Error::Invalid);
+        }
+        match &mut self.output {
+            Output::Hdmi(output) => {
+                output.select(stream);
+                Ok(())
+            }
+            Output::Dp { .. } => Err(Error::Unsupported),
+        }
+    }
     /// Latch the firmware's clock levels. Nothing can be validated until this
     /// succeeds, so it is separate from construction.
     pub async fn start(&mut self) -> Result<(), Error> {
@@ -480,13 +567,30 @@ impl Pipeline {
         {
             return Err(Error::Bandwidth);
         }
+        // A firmware pipe's DTO is outside this owner's lifetime. Keep the
+        // shared source at the firmware ceiling while another pipe consumes
+        // it; a first update must not lower a clock merely because our cache
+        // started at zero.
+        let shared = self.hubbub.others_live(self.pipe)?;
         let clocks = ClockState {
             dcfclk_khz: levels.max_dcfclk_khz(),
             fclk_khz: levels.max_fclk_khz(),
             socclk_khz: levels.max_socclk_khz(),
-            dispclk_khz: requirements.dispclk_khz,
-            dppclk_khz: requirements.dppclk_khz,
-            deep_sleep_dcfclk_khz: requirements.deep_sleep_dcfclk_khz,
+            dispclk_khz: if shared {
+                levels.max_dispclk_khz()
+            } else {
+                requirements.dispclk_khz
+            },
+            dppclk_khz: if shared {
+                levels.max_dppclk_khz()
+            } else {
+                requirements.dppclk_khz
+            },
+            deep_sleep_dcfclk_khz: if shared {
+                levels.max_dcfclk_khz()
+            } else {
+                requirements.deep_sleep_dcfclk_khz
+            },
         };
         let watermarks = config.watermarks(&platform.memory, &clocks)?;
         let prefetch = config.prefetch(&geometry, &clocks, &watermarks)?;
@@ -536,6 +640,9 @@ impl Pipeline {
             .clamp(0, u32::MAX as i64) as u32;
         let arbiter = crate::amdgpu_dcn_hubbub::Watermarks::from_dml(
             match self.dcn {
+                crate::amdgpu_dml::Dcn::Dcn21 => crate::amdgpu_dcn_profile::Profile::Dcn21,
+                crate::amdgpu_dml::Dcn::Dcn312 => crate::amdgpu_dcn_profile::Profile::Dcn312,
+                crate::amdgpu_dml::Dcn::Dcn35 => crate::amdgpu_dcn_profile::Profile::Dcn35,
                 crate::amdgpu_dml::Dcn::Dcn314 => crate::amdgpu_dcn_profile::Profile::Dcn314,
                 crate::amdgpu_dml::Dcn::Dcn315 => crate::amdgpu_dcn_profile::Profile::Dcn315,
                 crate::amdgpu_dml::Dcn::Dcn320 => crate::amdgpu_dcn_profile::Profile::Dcn320,
@@ -612,6 +719,7 @@ impl Pipeline {
         sink_caps: [u8; 16],
     ) -> Result<(), Error> {
         // 1. Clocks, with the per-pipe dividers following the global change.
+        self.dccg.prepare_dpp(self.pipe).await?;
         let mut consumers = SinglePipe {
             dccg: &mut self.dccg,
             pipe: self.pipe,
@@ -639,28 +747,40 @@ impl Pipeline {
         self.hubbub
             .program_compbuf_size(plan.crb.prepare_compbuf_kbytes, false)
             .await?;
-        // A DisplayPort stream with one pixel per container and no ODM combine.
-        // dccg31 (DCN 3.1.5) has no K1/K2 dividers, and Linux skips the call.
-        if self.dccg.has_pixel_rate_div() {
+        if let Output::Hdmi(output) = &mut self.output {
+            output.prepare(timing).await?;
+            self.hubp.blank_strict().await?;
+            self.hubp
+                .initialize(self.gb_addr_config.ok_or(Error::Invalid)?)?;
+            self.hubp.select_vtg(self.pipe)?;
+        } else {
+            // A DisplayPort stream with one pixel per container and no ODM combine.
+            // dccg31 (DCN 3.1.5) has no K1/K2 dividers, and Linux skips the call.
+            if self.dccg.has_pixel_rate_div() {
+                self.dccg
+                    .set_pixel_rate_div(self.pipe, Divider::By1, Divider::By4)?;
+            }
+            // dcn31_program_pix_clk: a DP stream's pixel clock is its OTG's DP
+            // DTO, which nothing else sets for a pipe the boot firmware left idle.
+            let reference =
+                clk::dp_dto_reference_khz(self.clocks.dprefclk_khz(), platform.dpref_spread);
             self.dccg
-                .set_pixel_rate_div(self.pipe, Divider::By1, Divider::By4)?;
-        }
-        // dcn31_program_pix_clk: a DP stream's pixel clock is its OTG's DP
-        // DTO, which nothing else sets for a pipe the boot firmware left idle.
-        let reference =
-            clk::dp_dto_reference_khz(self.clocks.dprefclk_khz(), platform.dpref_spread);
-        self.dccg
-            .set_dp_dto(self.pipe, timing.pixel_clock_khz, reference)?;
-        if self.route.channel == crate::amdgpu_dmub::Channel::Dpia {
-            self.dccg.set_dp_stream_clock(
-                self.route.aux,
-                self.pipe,
-                crate::amdgpu_dcn_dccg::StreamClock::Dtbclk,
-            )?;
+                .set_dp_dto(self.pipe, timing.pixel_clock_khz, reference)?;
+            if self.route.channel == crate::amdgpu_dmub::Channel::Dpia {
+                self.dccg.set_dp_stream_clock(
+                    self.route.aux,
+                    self.pipe,
+                    crate::amdgpu_dcn_dccg::StreamClock::Dtbclk,
+                )?;
+            }
         }
 
         // 2. Timing, with the global sync the prefetch schedule settled on.
-        self.otg.program_timing(timing, &plan.sync)?;
+        if matches!(self.output, Output::Hdmi(_)) {
+            self.otg.program_tmds_timing(timing, &plan.sync)?;
+        } else {
+            self.otg.program_timing(timing, &plan.sync)?;
+        }
 
         // 3. The plane, blanked. The pattern generator paints black until the
         // link is up, so nothing undefined is ever sent to the sink.
@@ -718,16 +838,22 @@ impl Pipeline {
 
         // 7. Train the link. The pixel clock and depth bound what rate and lane
         // count are acceptable, so an untrainable mode fails here.
-        let settings = self.source.train(loader, sink_caps, limits).await?;
-
-        // 8. Describe the stream to the sink at the rate training settled on.
-        self.stream.program(timing, depth, settings.rate)?;
+        match &mut self.output {
+            Output::Dp { source, stream } => {
+                let settings = source.train(loader, sink_caps, limits).await?;
+                // 8. Describe the stream at the rate training settled on.
+                stream.program(timing, depth, settings.rate)?;
+            }
+            Output::Hdmi(output) => output.enable().await?,
+        }
 
         // 9. Release pixels: the pipe first, then the encoder, then the
         // formatter. Unblanking the formatter last means the sink never sees a
         // frame the pipe was not yet fetching for.
         self.hubp.unblank().await?;
-        self.stream.unblank().await?;
+        if let Output::Dp { stream, .. } = &mut self.output {
+            stream.unblank().await?;
+        }
         self.opp.set_blank(false)?;
 
         // 10. dcn20_optimize_bandwidth: grow the compressed buffer once every
@@ -755,12 +881,24 @@ impl Pipeline {
             }
         };
         record(self.opp.set_blank(true).map_err(Error::Hardware));
-        record(self.stream.blank().await.map_err(Error::Hardware));
-        record(self.hubp.blank().await.map_err(Error::Hardware));
-        record(self.source.disable(loader).await.map_err(Error::Link));
+        if let Output::Dp { stream, .. } = &mut self.output {
+            record(stream.blank().await.map_err(Error::Hardware));
+        }
+        let hubp_stopped = if matches!(self.output, Output::Hdmi(_)) {
+            self.hubp.blank_strict().await
+        } else {
+            self.hubp.blank().await
+        };
+        record(hubp_stopped.map_err(Error::Hardware));
+        match &mut self.output {
+            Output::Dp { source, stream } => {
+                record(source.disable(loader).await.map_err(Error::Link));
+                record(stream.reset().map_err(Error::Hardware));
+            }
+            Output::Hdmi(output) => record(output.disable().await.map_err(Error::Hdmi)),
+        }
         // Linux's DP 8b/10b SST order: link down first so the sink never sees
         // TPS1, then `disable_stream` releases the front end's FIFO.
-        record(self.stream.reset().map_err(Error::Hardware));
         if self.route.channel == crate::amdgpu_dmub::Channel::Dpia {
             // Hand the tunnel's bandwidth back, or the other endpoints on this
             // router never see it again.
@@ -771,6 +909,9 @@ impl Pipeline {
             );
         }
         record(self.otg.disable().await.map_err(Error::Hardware));
+        if let Output::Hdmi(output) = &mut self.output {
+            record(output.stop_clock().map_err(Error::Hdmi));
+        }
         // A disabled pipe gives its DET back (dcn20_prepare_bandwidth's
         // program_det_size(.., 0)) and stops unbounded requesting.
         record(
@@ -806,7 +947,8 @@ impl Pipeline {
         crate::scanout_access::wait_retired().await;
         first
     }
-    /// Take the stream down. The scanout is safe to release once this returns.
+    /// Take the stream down. Release the scanout only after `Ok(())`;
+    /// on error the caller retains it until a later shutdown proves retirement.
     pub async fn disable(&mut self, loader: &mut Loader) -> Result<(), Error> {
         self.tear_down(loader).await
     }

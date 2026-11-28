@@ -109,6 +109,7 @@ impl Model {
             out[0x1b] = 20;
             out[0x1d] = 20;
             out[0x1f] = 8;
+            out[0x20] = 6 << 4; // 64 reserved MTT entries, each eight bytes.
             out[0x37] = 1;
             for (off, size) in [
                 (0x80, 32u16),
@@ -151,10 +152,13 @@ impl Model {
             if op == 0x11 {
                 let bytes =
                     core::slice::from_raw_parts(self.ptr(input), 16 + modifier as usize * 8);
+                // Native HCR WRITE_MTT takes a byte address, unlike Linux's
+                // software-intercepted VF command, which takes an index.
+                // Reference: iPXE hermon_alloc_mtt / hermon_cmd_write_mtt.
                 let base = be64(&bytes[0..8]);
                 for i in 0..modifier as usize {
                     self.mtt.insert(
-                        (base + i as u64) * 8,
+                        base + i as u64 * 8,
                         be64(&bytes[16 + i * 8..24 + i * 8]) & !1,
                     );
                 }
@@ -162,7 +166,13 @@ impl Model {
             if op == 0x16 {
                 let bytes = core::slice::from_raw_parts(self.ptr(input), 64);
                 let mtt = (u64::from(bytes[0x1b]) << 32) | u64::from(be32(&bytes[0x1c..0x20]));
-                self.cq_cpu = self.ptr(self.mtt[&mtt]) as usize;
+                let Some(&page) = self.mtt.get(&mtt) else {
+                    // A CQ cannot be initialized without a mapped buffer.
+                    self.regs
+                        .insert((1, 0x80698), ((word & (1 << 21)) | (1 << 24)).to_be());
+                    return;
+                };
+                self.cq_cpu = self.ptr(page) as usize;
                 assert_eq!(
                     *(self.cq_cpu as *const u8).add(31),
                     0x80,

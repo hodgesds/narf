@@ -1094,9 +1094,67 @@ pub fn console_active_sysfs() -> String {
     crate::console_tty::active_sysfs()
 }
 
+#[derive(Clone, Copy)]
+struct BlockProjection {
+    id: narf_block::disk_policy::DevId,
+    parent: Option<&'static str>,
+    number: (u32, u32),
+    backing: Option<&'static str>,
+    backing_id: Option<narf_block::disk_policy::DevId>,
+}
+
+// Serializes graph refreshes, never held by the block or device-mapper registries.
+static BLOCK_PUBLICATION: IrqSafeSpinLock<BTreeMap<&'static str, BlockProjection>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+fn block_node(
+    virtual_block: &Arc<Kobject>,
+    name: &str,
+    parent: Option<&str>,
+) -> Option<Arc<Kobject>> {
+    match parent {
+        Some(parent) => virtual_block.get_child(parent)?.get_child(name),
+        None => virtual_block.get_child(name),
+    }
+}
+
+fn block_path(name: &str, parent: Option<&str>) -> String {
+    match parent {
+        Some(parent) => format!("{parent}/{name}"),
+        None => name.to_string(),
+    }
+}
+
 /// Publish canonical disk and partition kobjects and their Linux discovery links.
 pub fn populate_block_class() {
+    refresh_block_devices();
+}
+
+/// Refresh block discovery after a registration, table change, rename or removal.
+/// Callers release device-mapper and block-registry locks before entering here.
+/// This updates the graph only; the caller owns its operation's uevent/cookie.
+pub fn refresh_block_devices() {
     use crate::devfs_block::BLOCK_EXT_MAJOR;
+    let mut published = BLOCK_PUBLICATION.lock();
+    let registered = narf_block::block_devices();
+    let current: BTreeMap<_, _> = registered
+        .iter()
+        .enumerate()
+        .map(|(index, dev)| {
+            let mapping = crate::device_mapper::mapping_info(dev.name);
+            (
+                dev.name,
+                BlockProjection {
+                    id: dev.dev_id,
+                    parent: partition_parent(dev),
+                    number: crate::device_mapper::device_number(dev.name)
+                        .unwrap_or((BLOCK_EXT_MAJOR, index as u32)),
+                    backing: mapping.as_ref().and_then(|info| info.backing),
+                    backing_id: mapping.and_then(|info| info.backing_id),
+                },
+            )
+        })
+        .collect();
     let root = get_root();
     let class_block = {
         let class_dir = get_or_create_child(&root, "class");
@@ -1110,17 +1168,54 @@ pub fn populate_block_class() {
     let dev_block = get_or_create_child(&dev_dir, "block");
     let _dev_char = get_or_create_child(&dev_dir, "char");
 
-    // Conventional block dev_t: NARF's block devices carry no intrinsic
-    // major/minor, so assign the Linux "block extended" major 259
-    // (BLOCK_EXT_MAJOR) with a per-device minor by enumeration order. udev
-    // only needs a stable, unique <major>:<minor> to key /dev/<name>, its
-    // by-devnum links, and the char/block-node mknod. Linux ref:
-    // `include/linux/major.h` (BLOCK_EXT_MAJOR = 259).
-    for (idx, dev) in narf_block::block_devices().into_iter().enumerate() {
+    // Registration IDs distinguish replacement from refresh: an open sysfs
+    // inode for a removed mapping must not become the replacement's inode.
+    for (&name, previous) in published.iter() {
+        let replacement = current.get(name);
+        let same = replacement
+            .is_some_and(|next| next.id == previous.id && next.parent == previous.parent);
+        let backing_changed = previous.backing.is_some_and(|backing| {
+            current.get(backing).map(|info| info.id) != published.get(backing).map(|info| info.id)
+        });
+        if !same
+            || backing_changed
+            || replacement.and_then(|next| next.backing) != previous.backing
+            || replacement.and_then(|next| next.backing_id) != previous.backing_id
+        {
+            if let Some(backing) = previous.backing {
+                if let Some(backing_info) = published.get(backing) {
+                    if let Some(holders) = block_node(&virtual_block, backing, backing_info.parent)
+                        .and_then(|node| node.get_child("holders"))
+                    {
+                        holders.remove_symlink(name);
+                    }
+                }
+                if let Some(slaves) = block_node(&virtual_block, name, previous.parent)
+                    .and_then(|node| node.get_child("slaves"))
+                {
+                    slaves.remove_symlink(backing);
+                }
+            }
+        }
+        if !same {
+            let parent = previous
+                .parent
+                .and_then(|name| virtual_block.get_child(name))
+                .unwrap_or_else(|| virtual_block.clone());
+            parent.remove_child(name);
+            class_block.remove_symlink(name);
+            sys_block.remove_symlink(name);
+        }
+        if !same || replacement.is_some_and(|next| next.number != previous.number) {
+            dev_block.remove_symlink(&format!("{}:{}", previous.number.0, previous.number.1));
+        }
+    }
+
+    // Device-mapper owns major 253 and its allocated minor. Other block
+    // devices use major 259 and their current registry index, matching devfs.
+    for dev in registered {
         let name: &'static str = dev.name;
-        let capacity = dev.dev.capacity();
-        let lba_size = dev.dev.lba_size();
-        let minor = idx as u32;
+        let (major, minor) = current[name].number;
         // A partition carries GPT/MBR metadata; its uevent must say
         // DEVTYPE=partition so udev applies blkid and by-uuid rules instead
         // of treating it as a whole disk. This distinction is what turns an
@@ -1162,10 +1257,12 @@ pub fn populate_block_class() {
             sys_block.add_symlink(name, format!("../devices/virtual/block/{name}"));
         }
         class_block.add_symlink(name, target.clone());
-        dev_block.add_symlink(format!("{BLOCK_EXT_MAJOR}:{minor}"), target);
+        dev_block.add_symlink(format!("{major}:{minor}"), target);
 
         // Linux reports size in 512-byte sectors for every logical block size.
-        let sectors = capacity.saturating_mul(u64::from(lba_size)) / 512;
+        // Sysfs must not retain an open block handle: device-mapper counts
+        // guarded handles when deciding whether DM_DEV_REMOVE is busy.
+        let volume = Arc::downgrade(&dev.dev);
         let stats = dev.stats.clone();
         kobject_add_attr(&kobj, "stat", move || {
             crate::procfs::aggregate::disk_stat_line(&stats, is_partition)
@@ -1173,12 +1270,46 @@ pub fn populate_block_class() {
         if let Some(partno) = dev.partno {
             kobject_add_attr(&kobj, "partition", move || format!("{partno}\n"));
         }
-        kobject_add_attr(&kobj, "size", move || format!("{sectors}\n"));
+        kobject_add_attr(&kobj, "size", move || {
+            let sectors = volume.upgrade().map_or(0, |volume| {
+                volume
+                    .capacity()
+                    .saturating_mul(u64::from(volume.lba_size()))
+                    / 512
+            });
+            format!("{sectors}\n")
+        });
+        let volume = Arc::downgrade(&dev.dev);
+        kobject_add_attr(&kobj, "ro", move || {
+            format!(
+                "{}\n",
+                u8::from(volume.upgrade().is_none_or(|volume| volume.is_read_only()))
+            )
+        });
         add_block_stacking_dirs(&kobj, is_partition);
         kobject_add_attr(&kobj, "removable", || "0\n".to_string());
         let queue = get_or_create_child(&kobj, "queue");
         kobject_add_attr(&queue, "scheduler", || "none\n".to_string());
-        kobject_add_attr(&kobj, "dev", move || format!("{BLOCK_EXT_MAJOR}:{minor}\n"));
+        let volume = Arc::downgrade(&dev.dev);
+        kobject_add_attr(&queue, "logical_block_size", move || {
+            format!(
+                "{}\n",
+                volume.upgrade().map_or(0, |volume| volume.lba_size())
+            )
+        });
+        kobject_add_attr(&kobj, "dev", move || format!("{major}:{minor}\n"));
+        let dm_identity = if let Some(info) = crate::device_mapper::mapping_info(name) {
+            add_dm_attrs(&kobj, name, dev.dev_id);
+            format!(
+                "DM_NAME={}\nDM_UUID={}\nDM_SUSPENDED={}\nDEVLINKS=/dev/mapper/{}\n",
+                info.name,
+                info.uuid,
+                u8::from(info.suspended),
+                info.name
+            )
+        } else {
+            String::new()
+        };
         // `dev` (<major>:<minor>) + writable `uevent` (MAJOR/MINOR/DEVNAME)
         // are what `udevadm info` and the coldplug walker read to synthesise
         // an ADD carrying the block dev_t; without them udev can't create
@@ -1188,8 +1319,7 @@ pub fn populate_block_class() {
         add_writable_uevent(
             &kobj,
             format!(
-                "MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE={}\n{}",
-                BLOCK_EXT_MAJOR, minor, name, devtype, fs_identity
+                "MAJOR={major}\nMINOR={minor}\nDEVNAME={name}\nDEVTYPE={devtype}\n{fs_identity}{dm_identity}",
             ),
         );
         kobj.add_symlink(
@@ -1209,6 +1339,84 @@ pub fn populate_block_class() {
             add_identity_attrs(&kobj, id);
         }
     }
+    for (&name, projection) in &current {
+        let Some(backing) = projection.backing else {
+            continue;
+        };
+        let Some(backing_info) = current.get(backing) else {
+            continue;
+        };
+        if Some(backing_info.id) != projection.backing_id {
+            continue;
+        }
+        let Some(mapped) = block_node(&virtual_block, name, projection.parent) else {
+            continue;
+        };
+        let Some(backing_node) = block_node(&virtual_block, backing, backing_info.parent) else {
+            continue;
+        };
+        get_or_create_child(&mapped, "slaves").add_symlink(
+            backing,
+            format!("../../{}", block_path(backing, backing_info.parent)),
+        );
+        get_or_create_child(&backing_node, "holders").add_symlink(
+            name,
+            format!(
+                "{}{}",
+                if backing_info.parent.is_some() {
+                    "../../../"
+                } else {
+                    "../../"
+                },
+                block_path(name, projection.parent)
+            ),
+        );
+    }
+    *published = current;
+    populate_device_mapper_control(&root);
+}
+
+fn add_dm_attrs(node: &Arc<Kobject>, name: &'static str, id: narf_block::disk_policy::DevId) {
+    let dm = get_or_create_child(node, "dm");
+    for attr in ["name", "uuid", "suspended"] {
+        kobject_add_attr(&dm, attr, move || {
+            // An old open inode must not resolve a newly registered mapping
+            // with the same dm-N name after removal.
+            if !narf_block::block_devices()
+                .iter()
+                .any(|dev| dev.name == name && dev.dev_id == id)
+            {
+                return String::new();
+            }
+            let Some(info) = crate::device_mapper::mapping_info(name) else {
+                return String::new();
+            };
+            match attr {
+                "name" => format!("{}\n", info.name),
+                "uuid" => format!("{}\n", info.uuid),
+                _ => format!("{}\n", u8::from(info.suspended)),
+            }
+        });
+    }
+}
+
+fn populate_device_mapper_control(root: &Arc<Kobject>) {
+    let devices = get_or_create_child(root, "devices");
+    let virtual_devices = get_or_create_child(&devices, "virtual");
+    let misc = get_or_create_child(&virtual_devices, "misc");
+    let control = get_or_create_child(&misc, "device-mapper");
+    kobject_add_attr(&control, "dev", || "10:236\n".to_string());
+    add_writable_uevent(
+        &control,
+        "MAJOR=10\nMINOR=236\nDEVNAME=mapper/control\n".to_string(),
+    );
+    control.add_symlink("subsystem", "../../../../class/misc");
+    let class = get_or_create_child(root, "class");
+    get_or_create_child(&class, "misc")
+        .add_symlink("device-mapper", "../../devices/virtual/misc/device-mapper");
+    let dev = get_or_create_child(root, "dev");
+    get_or_create_child(&dev, "char")
+        .add_symlink("10:236", "../../devices/virtual/misc/device-mapper");
 }
 
 /// Only numbered partitions share their parent's gendisk directory. Stacked
@@ -1221,8 +1429,8 @@ fn partition_parent(dev: &narf_block::registry::RegisteredBlockDevice) -> Option
 /// stacked on top of this one (device-mapper, md, bcache) and exists on
 /// every disk and partition (`bd_holder_dir`, created in `add_disk` /
 /// `add_partition`); `slaves/` lists what a disk is itself stacked on and
-/// exists on whole disks only (`disk->slave_dir`). NARF has no stacking
-/// block drivers in sysfs, so both are empty — but they must exist:
+/// exists on whole disks only (`disk->slave_dir`). Device-mapper populates
+/// the reciprocal links after all canonical nodes exist. Both must exist:
 /// multipath's `sysfs_is_multipathed` and lsblk scan `holders/` on every
 /// device and report an error when the directory cannot be opened.
 fn add_block_stacking_dirs(node: &Arc<Kobject>, is_partition: bool) {
@@ -4595,6 +4803,7 @@ kernel_test_in!(
 /// after one of these resets.
 #[doc(hidden)]
 pub fn __reset_for_test() {
+    BLOCK_PUBLICATION.lock().clear();
     *SYSFS_ROOT.lock() = None;
     *PROVIDERS.lock() = None;
 }

@@ -11,7 +11,7 @@
 //!
 //! The wire encodings (commands, contexts, descriptors) are
 //! unit-tested in `tests.rs`; the end-to-end bring-up and datapath are
-//! validated on ConnectX-3 silicon at boot (QEMU emulates no mlx4
+//! require validation on ConnectX-3 silicon (QEMU emulates no mlx4
 //! device).
 
 use core::sync::atomic::{fence, Ordering};
@@ -463,7 +463,7 @@ impl Mlx4Eth {
         if status != 0 {
             let _ = writeln!(
                 narf_console::Writer,
-                "mlx4: {:?} failed: {:?}",
+                "mlx4: {:?} failed: {:?} (status={status:#04x}, in_mod={in_modifier:#x}, op_mod={op_modifier:#x})",
                 op,
                 cmd::CmdStatus::from_raw(status)
             );
@@ -559,11 +559,12 @@ impl Mlx4Eth {
         mtt_index * u64::from(self.mtt_entry_sz)
     }
 
-    /// WRITE_MTT `npages` consecutive page addresses starting at
-    /// `mtt_index`.
+    /// Write consecutive translations through the native HCR interface.
+    /// Its mailbox takes an MTT byte address (iPXE `hermon_alloc_mtt`),
+    /// not the entry index used by Linux's software-intercepted VF command.
     fn write_mtt(&self, mtt_index: u64, pages: &[u64]) -> Result<(), Mlx4Error> {
         let mut mb = alloc::vec![0u8; 16 + pages.len() * 8];
-        wire::put_be64(&mut mb, 0, mtt_index);
+        wire::put_be64(&mut mb, 0, self.mtt_addr(mtt_index));
         // bytes 8..16 reserved (0).
         for (i, &p) in pages.iter().enumerate() {
             wire::put_be64(&mut mb, 16 + i * 8, mr::mtt_entry(p));
@@ -646,10 +647,11 @@ impl Mlx4Eth {
     /// `Arc` so caps gathered here can be re-folded via a rebuild when
     /// interior mutability would otherwise be required.
     fn run_bringup(dev: Arc<Self>) -> Result<Arc<Self>, Mlx4Error> {
+        use core::fmt::Write as _;
+        let _ = writeln!(narf_console::Writer, "mlx4: firmware handshake starting");
         // 1. QUERY_FW — firmware version + ICM firmware-area size.
         let fw_mb = dev.cmd_out_mailbox(CmdOp::QueryFw, 0, 0, 0x100)?;
         let fw_info = fw::decode_query_fw(&fw_mb);
-        use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::Writer,
             "mlx4: firmware {}.{}.{} requests {} pages ({} KiB)",
@@ -663,13 +665,22 @@ impl Mlx4Eth {
         // 2. MAP_FA — map the firmware area's ICM pages.
         let fw_pages = fw_info.fw_pages.max(1);
         let fw_area = dev.map_icm_pages(CmdOp::MapFa, fw_pages, &mut 0, false)?;
+        let _ = writeln!(
+            narf_console::Writer,
+            "mlx4: firmware pages mapped; RUN_FW starting"
+        );
 
         // 3. RUN_FW.
         dev.cmd(0, 0, 0, CmdOp::RunFw, 0, false)?;
+        let _ = writeln!(
+            narf_console::Writer,
+            "mlx4: firmware running; context setup starting"
+        );
 
         // 4. QUERY_DEV_CAP.
         let dc_mb = dev.cmd_out_mailbox(CmdOp::QueryDevCap, 0, 0, 0x100)?;
         let dev_cap = fw::decode_query_dev_cap(&dc_mb);
+        let _ = writeln!(narf_console::Writer, "mlx4: device caps {dev_cap:?}");
 
         // 5. Plan ICM + SET_ICM_SIZE + MAP_ICM_AUX + MAP_ICM(tables).
         // Size each context table to cover the device's reserved range
@@ -728,12 +739,20 @@ impl Mlx4Eth {
             d._icm.lock().extend(icm_pages);
         }
 
+        let _ = writeln!(
+            narf_console::Writer,
+            "mlx4: HCA initialized; datapath setup starting"
+        );
         dev.setup_datapath(&layout)?;
         dev.cmd(0, 1, 0, CmdOp::InitPort, 0, false)?;
         Arc::get_mut(&mut dev)
             .ok_or(Mlx4Error::Other("mlx4 Arc aliased during init"))?
             .bringup_deadline = None;
         dev.refresh_link()?;
+        let _ = writeln!(
+            narf_console::Writer,
+            "mlx4: datapath and initial link query complete"
+        );
         Ok(dev)
     }
 
@@ -793,7 +812,7 @@ impl Mlx4Eth {
     /// Create the single Ethernet EQ/CQ/QP, a physical MR covering the
     /// datapath buffers, program the MAC + MTU, and post the initial
     /// receive ring. Runs in `bring_up` before the pumps spawn.
-    fn setup_datapath(&self, _layout: &icm::IcmLayout) -> Result<(), Mlx4Error> {
+    fn setup_datapath(&self, layout: &icm::IcmLayout) -> Result<(), Mlx4Error> {
         // One page backs the SQ+RQ, one the CQ, one the doorbell record.
         let wq = alloc_dma(&self.device, 4096).map_err(|_| Mlx4Error::NoMemory)?;
         let cq_buf = alloc_dma(&self.device, 4096).map_err(|_| Mlx4Error::NoMemory)?;
@@ -855,7 +874,30 @@ impl Mlx4Eth {
             comp_eqn: eq_number as u8,
             db_rec_addr: db_rec.dma_addr_at(0).raw(),
         });
-        self.cmd_in_mailbox(CmdOp::Sw2hwCq, 0, cq_number, &cq_ctx)?;
+        if let Err(error) = self.cmd_in_mailbox(CmdOp::Sw2hwCq, 0, cq_number, &cq_ctx) {
+            // Failure path only. Preserve the exact queue and ICM inputs in
+            // the installed-root log; InternalErr alone does not distinguish
+            // a context-table fault from a queue-buffer translation fault.
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "mlx4: CQ setup cqn={cq_number} eqn={eq_number} uar={uar_index} mtt={:#x} ring_dma={:#x} db_dma={:#x}",
+                self.mtt_addr(cq_mtt), cq_buf.dma_addr().raw(), db_rec.dma_addr().raw()
+            );
+            for (offset, words) in cq_ctx.chunks_exact(16).enumerate() {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "mlx4: CQ context +{:#04x}: {:08x} {:08x} {:08x} {:08x}",
+                    offset * 16,
+                    wire::get_be32(words, 0),
+                    wire::get_be32(words, 4),
+                    wire::get_be32(words, 8),
+                    wire::get_be32(words, 12)
+                );
+            }
+            let _ = writeln!(narf_console::Writer, "mlx4: ICM layout {layout:?}");
+            return Err(error);
+        }
 
         // QP (SQ+RQ in one page).
         let qp_mtt = self.alloc_mtt(1);

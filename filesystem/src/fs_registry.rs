@@ -67,6 +67,9 @@ pub fn block_source_name(source: &str) -> Option<&str> {
         None if !source.contains('/') => source,
         None => return None,
     };
+    if let Some(alias) = name.strip_prefix("mapper/") {
+        return crate::device_mapper::registry_name(alias);
+    }
     (!name.is_empty() && !name.contains('/') && narf_block::find_block_device(name).is_some())
         .then_some(name)
 }

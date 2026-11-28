@@ -45,7 +45,7 @@ pub struct Args {
     #[arg(long, value_name = "CPIO")]
     initramfs: Option<PathBuf>,
     /// Embedded kernel command line. EFI load options cannot override it.
-    #[arg(long, default_value = "narf.disks=boot-only")]
+    #[arg(long, default_value = "narf.disks=all")]
     cmdline: String,
     /// Destination EFI file (default: target/narf-x86_64[-smoke].efi).
     #[arg(long, value_name = "EFI")]
@@ -367,6 +367,15 @@ fn boot(args: &Args, esp: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn efi_defaults_to_writable_disks() {
+        let cli = Cli::try_parse_from(["cargo-narf", "build", "efi-image"]).unwrap();
+        let TopCommand::Build(BuildCmd::EfiImage(args)) = cli.command else {
+            panic!("wrong command")
+        };
+        assert_eq!(args.cmdline, "narf.disks=all");
+    }
 
     #[test]
     fn efi_distro_init_selects_native_cgroups_and_namespaces() {

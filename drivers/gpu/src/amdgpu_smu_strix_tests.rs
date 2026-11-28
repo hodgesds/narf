@@ -412,9 +412,9 @@ kernel_test_in!(
 );
 
 /// `resolve` admits only Strix Point (1002:150E) with MP1 14.0.0 at
-/// BASE_IDX 1 and an NBIO 7.11 bank at BASE_IDX 0. Phoenix, Navi22, a
+/// BASE_IDX 0 and an NBIO 7.11 bank at BASE_IDX 0. Phoenix, Navi22, a
 /// 13.0.4 mailbox, the 14.0.1 mailbox #2486 admitted (Strix Halo, not
-/// Strix Point), a window-0-only layout, and a missing or 7.11.6 NBIO
+/// Strix Point), a missing/short MP1 window, and a missing or 7.11.6 NBIO
 /// are all refused. NBIO 7.11.5 resolves too: the SMN pair is at the
 /// same dwords in both 7.11 headers.
 fn smu_strix_resolves_only_the_audited_layout() -> TestResult {
@@ -427,12 +427,13 @@ fn smu_strix_resolves_only_the_audited_layout() -> TestResult {
         )
         .unwrap();
         let template = gpu.ip_blocks[0];
-        let ip = |id, v: (u8, u8, u8), base1: u32| {
+        let ip = |id, v: (u8, u8, u8), base0: u32| {
             let mut block = template;
             block.hw_id = id;
             (block.major, block.minor, block.revision) = v;
             block.num_bases = 2;
-            block.base_addrs[1] = base1;
+            block.base_addrs[0] = base0;
+            block.base_addrs[1] = 0x1c000; // another window, never the mailbox
             block
         };
         let mut nbif = template;
@@ -440,15 +441,15 @@ fn smu_strix_resolves_only_the_audited_layout() -> TestResult {
         (nbif.major, nbif.minor, nbif.revision) = (7, 11, 0);
         nbif.num_bases = 1;
         nbif.base_addrs[0] = 0x3000;
-        gpu.ip_blocks = vec![ip(d::HW_ID_MP1, (14, 0, 0), 0x2000), nbif];
+        gpu.ip_blocks = vec![ip(d::HW_ID_MP1, (14, 0, 0), 0x16000), nbif];
         gpu
     };
-    if resolve(&gpu()) != Ok((0x2000 * 4, 0x3000 * 4)) {
+    if resolve(&gpu()) != Ok((0x16000 * 4, 0x3000 * 4)) {
         return TestResult::Fail("Strix SMU layout refused");
     }
     let mut nbif5 = gpu();
     nbif5.ip_blocks[1].revision = 5;
-    if resolve(&nbif5) != Ok((0x2000 * 4, 0x3000 * 4)) {
+    if resolve(&nbif5) != Ok((0x16000 * 4, 0x3000 * 4)) {
         return TestResult::Fail("Strix SMU layout refused NBIO 7.11.5");
     }
     let mut phoenix = gpu();
@@ -470,6 +471,14 @@ fn smu_strix_resolves_only_the_audited_layout() -> TestResult {
     smu1304.ip_blocks[0].major = 13;
     let mut window0 = gpu();
     window0.ip_blocks[0].num_bases = 1;
+    if resolve(&window0) != Ok((0x58000, 0xc000)) {
+        return TestResult::Fail("Strix segment0-only mailbox refused");
+    }
+    let mut no_mp1_window = gpu();
+    no_mp1_window.ip_blocks[0].num_bases = 0;
+    let mut short_mp1_window = gpu();
+    // C2PMSG90 is byte0x58a68 and needs all four bytes mapped.
+    short_mp1_window.regs.len = 0x58a6b;
     let mut no_nbio = gpu();
     no_nbio.ip_blocks.truncate(1);
     let mut nbif716 = gpu();
@@ -479,7 +488,14 @@ fn smu_strix_resolves_only_the_audited_layout() -> TestResult {
         (navi22, "SMU 14.0.0 mailbox admitted a discrete GPU"),
         (smu1401, "SMU 14.0.0 mailbox admitted MP1 14.0.1"),
         (smu1304, "SMU 14.0.0 mailbox admitted MP1 13.0.4"),
-        (window0, "SMU 14.0.0 mailbox admitted a window-0-only MP1"),
+        (
+            no_mp1_window,
+            "SMU 14.0.0 mailbox admitted a missing MP1 window",
+        ),
+        (
+            short_mp1_window,
+            "SMU 14.0.0 mailbox admitted a short MP1 map",
+        ),
         (no_nbio, "SMU 14.0.0 mailbox admitted a missing NBIO"),
         (nbif716, "SMU 14.0.0 mailbox admitted NBIO 7.11.6"),
     ] {

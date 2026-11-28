@@ -825,7 +825,15 @@ fn gfx11_submit_end_to_end_on_fixture_backend() -> TestResult {
     if frame[ib + 3] != 4 | (1 << 24) {
         return TestResult::Fail("the IB must run under VMID 1");
     }
-    if frame[frame.len() - 3] != 1 {
+    // The final RELEASE_MEM is the job fence; SWITCH_BUFFER follows it.
+    let fence_address = backend.fence_address(Ring::Gfx).expect("fixture gfx fence");
+    let Some(fence) = frame.windows(8).rfind(|packet| {
+        packet[0] == p3(pm4::PACKET3_RELEASE_MEM, 6)
+            && u64::from(packet[3]) | (u64::from(packet[4]) << 32) == fence_address
+    }) else {
+        return TestResult::Fail("the frame must carry the job fence");
+    };
+    if fence[5] != 1 {
         return TestResult::Fail("the fence must carry sequence 1");
     }
     // Uncompleted: not signalled, not retired; then the backend reports
@@ -946,9 +954,18 @@ fn gfx11_dark_device_fails_waits_without_wedging() -> TestResult {
     if submitter.error(ticket) != Some(FsError::NoDevice) {
         return TestResult::Fail("the dark device must surface as the job error");
     }
-    // A new submission after the loss is refused.
+    // Device loss canceled the pending context, but the terminal device
+    // error must still be reported on its next submission.
+    if health.error() != Some(FsError::Canceled) {
+        return TestResult::Fail("device loss must cancel its pending context");
+    }
     if run(submitter.submit(&vm, &sub, &health)) != Err(FsError::NoDevice) {
         return TestResult::Fail("a submission after device loss must be refused");
+    }
+    // A context already found guilty keeps its more specific error.
+    health.mark_guilty();
+    if run(submitter.submit(&vm, &sub, &health)) != Err(FsError::TimedOut) {
+        return TestResult::Fail("device loss must preserve a guilty context's error");
     }
     Navi31Submitter::unregister(CARD);
     TestResult::Pass

@@ -363,6 +363,21 @@ impl Plan {
         boot_framebuffer: Range<u64>,
         other_clients: &[Range<u64>],
     ) -> Result<Self, Error> {
+        // SAFETY: forwarded unchanged with the supplied boot surface.
+        unsafe { Self::read_optional(gpu, authority, Some(boot_framebuffer), other_clients) }
+    }
+    /// As `read`, but permits a bootloader without a framebuffer. All live
+    /// GPU scanouts/cursors still have to be inventoried in `other_clients`.
+    ///
+    /// # Safety
+    /// Same contract as `read`; None means no bootloader surface exists,
+    /// never permission to omit an existing surface from the inventory.
+    pub unsafe fn read_optional(
+        gpu: &AmdGpu,
+        authority: &Cap<BusDeviceCap, Write>,
+        boot_framebuffer: Option<Range<u64>>,
+        other_clients: &[Range<u64>],
+    ) -> Result<Self, Error> {
         let ip = amdgpu_dmub::dmub_ip(gpu).map_err(|_| Error::Unsupported)?;
         if ip.num_bases < 3 {
             return Err(Error::Unsupported);
@@ -378,11 +393,18 @@ impl Plan {
         authority
             .invoke(ReadOp(|| {
                 // SAFETY: bounded register bank, stable readable mapping and live cap.
-                snapshot(
+                snapshot_with_fields(
                     gpu.fb_bar,
                     vbios.bytes(),
                     boot_framebuffer,
                     other_clients,
+                    unsafe {
+                        [
+                            gpu.regs.read32(base + 0x475 * 4),
+                            gpu.regs.read32(base + 0x476 * 4),
+                            gpu.regs.read32(base + 0x477 * 4),
+                        ]
+                    },
                     |reg| unsafe { gpu.regs.read32(base + reg as u64 * 4) },
                 )
             }))
@@ -503,6 +525,7 @@ impl<F: FnOnce() -> T, T> CapOp<BusDeviceCap, Write> for ReadOp<F> {
     }
 }
 
+#[cfg(feature = "kernel-test")]
 fn snapshot(
     mapping: MmioRegion,
     vbios: &[u8],

@@ -308,6 +308,11 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
 
 ## 4. Invariants & safety properties
 
+- x86_64 assembly entry aligns RSP to 16 bytes before each Rust call
+  (callee-entry RSP is 8 modulo 16). SYSCALL places its 152-byte UserState
+  below a 16-byte domain snapshot and eight zeroed padding bytes; domain
+  fields stay at UserState offsets 152/160. Parked-frame decoding uses the
+  same layout and the zero final word distinguishes it from a trap's user SS.
 - There is exactly one `CpuLocal` per CPU, pinned to its per-CPU page.
 - Hard-IRQ handling never allocates. The completed own-stack user-return loop
   may grow a ready queue after IRQ accounting ends and interrupts are enabled.

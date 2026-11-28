@@ -244,11 +244,21 @@ fn record_detached_attr(mid: u64, attr: &MountAttr) {
     });
 }
 
-fn context_of(task: u64, fd_no: u32) -> Option<u64> {
-    fd::with_table(task, |t| t.get(fd_no).and_then(|e| e.ops.fs_context_id())).flatten()
+/// Linux fdget: the operation owns a file reference even if another thread
+/// closes the last descriptor while filesystem construction runs unlocked.
+fn context_of(task: u64, fd_no: u32) -> Option<(u64, Arc<dyn FileOps>)> {
+    fd::with_table(task, |t| {
+        let file = &t.get(fd_no)?.ops;
+        Some((file.fs_context_id()?, file.clone()))
+    })
+    .flatten()
 }
-fn mount_of(task: u64, fd_no: u32) -> Option<u64> {
-    fd::with_table(task, |t| t.get(fd_no).and_then(|e| e.ops.mount_object_id())).flatten()
+fn mount_of(task: u64, fd_no: u32) -> Option<(u64, Arc<dyn FileOps>)> {
+    fd::with_table(task, |t| {
+        let file = &t.get(fd_no)?.ops;
+        Some((file.mount_object_id()?, file.clone()))
+    })
+    .flatten()
 }
 
 /// Convenience wrapper for filesystem consumers without mount options.
@@ -470,6 +480,26 @@ struct MountObjectFile {
     root: narf_filesystem::inode_id::InodeId,
 }
 
+impl Drop for FsContextFile {
+    fn drop(&mut self) {
+        // Linux fscontext_release -> put_fs_context drops the superblock
+        // when the last shared file reference closes (including dup/fork).
+        // Never run filesystem destruction under the context registry lock.
+        let context = with_contexts(|contexts| contexts.remove(&self.id));
+        drop(context);
+    }
+}
+
+impl Drop for MountObjectFile {
+    fn drop(&mut self) {
+        let mount = with_mounts(|mounts| mounts.remove(&self.id));
+        with_mount_attrs(|attrs| attrs.remove(&self.id));
+        // Attached mounts have already transferred their references to the
+        // namespace; abandoned detached trees must release theirs here.
+        drop(mount);
+    }
+}
+
 /// `(st_dev, st_ino)` of a directory, as `stat(2)` of it reports.
 fn dir_identity(dir: &Arc<dyn narf_filesystem::DirOps>) -> narf_filesystem::inode_id::InodeId {
     narf_filesystem::inode_id::InodeId {
@@ -547,15 +577,19 @@ impl FileOps for MountObjectFile {
 
 fn install_fd(file: Arc<dyn FileOps>, cloexec: bool) -> Option<u32> {
     let flags = if cloexec { fd::FD_CLOEXEC } else { 0 };
-    fd::install(
+    let installed = fd::install(
         current_task_id(),
         fd::FdEntry {
-            ops: file,
+            // Retain a reference outside the fd-table lock so EMFILE cannot
+            // destroy a filesystem while fd::install holds that lock.
+            ops: file.clone(),
             offset: 0,
             flags,
             status_flags: 0,
         },
-    )
+    );
+    drop(file);
+    installed
 }
 
 fn validate_open_tree_flags(flags: u64) -> Result<(), i64> {
@@ -719,11 +753,8 @@ impl TrapContext for ReturnCapture<'_> {
 }
 
 fn discard_open_tree_fd(task: u64, fd_no: u32) {
-    let mount_id = mount_of(task, fd_no);
-    fd::with_table(task, |table| table.close(fd_no));
-    if let Some(mount_id) = mount_id {
-        with_mounts(|mounts| mounts.remove(&mount_id));
-    }
+    let entry = fd::with_table(task, |table| table.take(fd_no));
+    drop(entry);
 }
 
 /// `fsopen(fsname, flags)` → fs-context fd.
@@ -849,8 +880,8 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
         return;
     }
     let fd_no = a.arg0 as u32;
-    let id = match context_of(task, fd_no) {
-        Some(id) => id,
+    let (id, _context_file) = match context_of(task, fd_no) {
+        Some(handle) => handle,
         None => {
             ctx.set_return(err(if fd_open(task, fd_no) { EINVAL } else { EBADF }));
             return;
@@ -1117,8 +1148,8 @@ pub fn sys_fsmount(ctx: &mut dyn TrapContext) {
         return;
     }
     let fd_no = a.arg0 as u32;
-    let id = match context_of(task, fd_no) {
-        Some(id) => id,
+    let (id, _context_file) = match context_of(task, fd_no) {
+        Some(handle) => handle,
         None => {
             ctx.set_return(err(if fd_open(task, fd_no) { EINVAL } else { EBADF }));
             return;
@@ -1282,8 +1313,8 @@ pub fn sys_move_mount(ctx: &mut dyn TrapContext) {
     let auth = narf_filesystem::bootstrap_mount_authority();
     // from_dfd is normally the detached-mount fd from fsmount / open_tree.
     let from_fd = a.arg0 as u32;
-    let mid = match mount_of(task, from_fd) {
-        Some(id) => id,
+    let (mid, _mount_file) = match mount_of(task, from_fd) {
+        Some(handle) => handle,
         None if !from_path.is_empty() => {
             // The path form moves an ATTACHED mount, as `mount(MS_MOVE)` does:
             // -ENOENT for a source that names nothing, -EINVAL for one that
@@ -1389,8 +1420,10 @@ pub fn sys_open_tree(ctx: &mut dyn TrapContext) {
     // open_tree lookup. systemd first opens the mount covering `/run`, then
     // addresses `run` relative to that detached mount root.
     if !raw_path.starts_with('/') {
-        if let Some(mut base_mount) =
-            mount_of(task, a.arg0 as u32).and_then(|mid| with_mounts(|m| m.get(&mid).cloned()))
+        let source_file = mount_of(task, a.arg0 as u32);
+        if let Some(mut base_mount) = source_file
+            .as_ref()
+            .and_then(|(mid, _file)| with_mounts(|m| m.get(mid).cloned()))
         {
             let mut dir = base_mount.fs.root();
             let mut found = true;
@@ -1567,15 +1600,16 @@ pub fn sys_open_tree_attr(ctx: &mut dyn TrapContext) {
 
     let task = current_task_id();
     let fd_no = opened.value as u32;
+    let mount_file = mount_of(task, fd_no);
     if a.arg3 != 0 {
         let applied = validate_mount_attr(a.arg3, a.arg4 as usize, a.arg2 & OPEN_TREE_CLONE != 0)
             .and_then(|attr| {
                 if attr.is_nop() {
                     return Ok(());
                 }
-                if let Some(mid) = mount_of(task, fd_no) {
+                if let Some((mid, _file)) = mount_file.as_ref() {
                     // Detached: land the attributes when move_mount attaches it.
-                    record_detached_attr(mid, &attr);
+                    record_detached_attr(*mid, &attr);
                     return Ok(());
                 }
                 let path = resolve_at_mount_path(task, u64::from(fd_no), "")?;
@@ -1726,7 +1760,7 @@ pub fn sys_mount_setattr(ctx: &mut dyn TrapContext) {
     // against the detached mount now and apply them in `sys_move_mount`. Any
     // other fd names the path it was opened on, below.
     if a.arg2 & AT_EMPTY_PATH != 0 {
-        if let Some(mid) = mount_of(task, a.arg0 as u32) {
+        if let Some((mid, _mount_file)) = mount_of(task, a.arg0 as u32) {
             record_detached_attr(mid, &attr);
             ctx.set_return(ok(0));
             return;
@@ -1853,3 +1887,7 @@ fn mount_attr_to_mnt_flags(current: u64, attr: &MountAttr) -> u64 {
     }
     (current & !clr) | set
 }
+
+#[cfg(feature = "kernel-test")]
+#[path = "mount_api_tests.rs"]
+mod tests;

@@ -17,6 +17,15 @@ struct Log {
 
 static BOOT_LOG: Mutex<Option<Log>> = Mutex::new(None);
 
+/// Writable installed roots persist their boot log by default. Keep the
+/// original bare flag working and allow an explicit opt-out.
+pub(crate) fn enabled(cmdline: &str) -> bool {
+    !matches!(
+        narf_boot::args::KernelCmdline::new(cmdline).value("narf.rootlog"),
+        Some("off" | "0" | "false")
+    )
+}
+
 impl Log {
     async fn append(&mut self, bytes: &[u8]) -> Result<(), FsError> {
         let len = bytes.len().min(FILE_LIMIT - self.offset);
