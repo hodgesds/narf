@@ -2,8 +2,8 @@
 
 `narf-drivers-wireless-mt76` is the MediaTek CONNAC2/CONNAC3 Wi-Fi driver
 for MT7921 / MT7922 / MT7961 / MT7920 and MT7925, promoted from the former
-`drivers/wireless/src/mt7921/` module. MT7925 code is present, but the
-probe's chip-id gate (`src/mt7921/pci.rs`) still refuses MT7925 silicon.
+`drivers/wireless/src/mt7921/` module. MT7925 probe checks the PCI ID and
+reads silicon ID `0x7925` under driver ownership before WFSYS reset.
 It is dual-build: built in through the `narf-drivers-wireless` umbrella
 (default `builtin` feature) or as `mt76.ko` (`--no-default-features
 --features module`).

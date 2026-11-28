@@ -161,8 +161,7 @@ pub(super) const fn is_mt7925(did: u16) -> bool {
 /// runs there is no effective id yet) and the effective device id
 /// (`Mt7921Device::effective_did`) afterwards. The two agree on the
 /// table for every registered id: the 7961→7920 re-tag stays inside
-/// CONNAC2, and both MT7925 ids select the CONNAC3 table whatever
-/// `MT_HW_CHIPID` reads (Q1, #2494).
+/// CONNAC2, and both MT7925 PCI IDs are checked against silicon ID 0x7925.
 pub(super) fn plan(did: u16, addr: u32, len: u64) -> Result<Plan, Error> {
     if addr & 3 != 0 {
         return Err(Error::Alignment);

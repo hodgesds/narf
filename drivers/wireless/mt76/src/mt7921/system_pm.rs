@@ -265,6 +265,16 @@ impl<B: Backend> Session<B> {
         info: super::RadioInfo,
         env_6g: u8,
     ) -> Result<(), Error> {
+        if self.firmware.connac3 {
+            // The MT7925 power-limit TLV has no per-AP env_6g field.
+            if env_6g != crate::mt7921::six_ghz::MT_AP_UNSET {
+                return Err(Error::UnsupportedFirmware);
+            }
+            for body in self.firmware.mt7925_world_limits(info.hardware_type)?.0 {
+                self.exchange(Command::Unified { id: 0x2c }, &body).await?;
+            }
+            return Ok(());
+        }
         let responses = info.capabilities.chip_capabilities & 1 != 0;
         for mut body in self.firmware.world_limits(info.hardware_type, responses)? {
             body[12] = env_6g;

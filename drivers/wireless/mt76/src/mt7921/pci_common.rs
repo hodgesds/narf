@@ -19,7 +19,7 @@ pub enum ProbeError {
     UnsupportedRegisterWindow,
     /// The hardware did not latch the requested indirect register page.
     RemapRejected,
-    /// Chip identity is not supported by this CONNAC2 implementation.
+    /// Hardware identity does not match a supported silicon family.
     UnsupportedChip,
     /// `map_bar_control(device, 0)` failed. Most likely the BAR isn't
     /// implemented (wrong PCI ID matched) or another driver claimed it.
@@ -41,6 +41,71 @@ pub enum ProbeError {
     /// initramfs scan path; absent that, probe still records the
     /// device as bound.
     NotImplemented,
+}
+
+impl From<super::mac::PowerError> for ProbeError {
+    fn from(error: super::mac::PowerError) -> Self {
+        use super::mac::PowerError;
+        match error {
+            PowerError::Timeout => Self::DriverOwnTimeout,
+            PowerError::DeviceGone => Self::DeviceGone,
+            PowerError::InvalidWindow => Self::UnsupportedRegisterWindow,
+            PowerError::ResetRejected | PowerError::ResetTimeout => Self::ResetFailed,
+        }
+    }
+}
+
+pub(super) fn effective_chip(did: u16, raw: u16, bound: u32) -> Result<u16, ProbeError> {
+    if is_mt7925_did(did) {
+        return (raw == MTK_DEV_MT7925)
+            .then_some(raw)
+            .ok_or(ProbeError::UnsupportedChip);
+    }
+    match raw {
+        MTK_DEV_MT7961 if bound & MT_HW_BOUND_DBDC != 0 => Ok(MTK_DEV_MT7920),
+        MTK_DEV_MT7961 | MTK_DEV_MT7922 | MTK_DEV_MT7920 => Ok(raw),
+        _ => Err(ProbeError::UnsupportedChip),
+    }
+}
+
+/// Read silicon identity with PCI bus mastering parked. The PCI ID selects
+/// the register window, while the silicon ID selects the subsequent transport.
+///
+/// # Safety
+/// Caller holds the current exclusive invocation and BAR0 selector, has
+/// enabled memory decoding with mastering off, and has no live transport.
+pub(super) unsafe fn identify(did: u16, mmio: &MmioRegion) -> Result<(u16, u32, u8), ProbeError> {
+    use core::fmt::Write as _;
+    // Linux mt7925_pci_probe takes ownership before reading MT_HW_CHIPID.
+    if is_mt7925_did(did) {
+        // SAFETY: probe owns the mapping and has parked bus mastering.
+        unsafe {
+            super::mac::give_firmware_own(mmio, did)?;
+            super::mac::take_driver_own(mmio, did)?;
+        }
+    }
+    // SAFETY: the exclusive probe owns the checked selector transaction.
+    let (chip, rev) = unsafe { (chip_id_read(did, mmio)?, hw_rev_read(did, mmio)?) };
+    if chip == u32::MAX || rev == u32::MAX {
+        return Err(ProbeError::DeviceGone);
+    }
+    let raw = chip as u16;
+    let _ = writeln!(
+        crate::platform::Console,
+        "  mt76: PCI {did:04x} chip={raw:04x} rev={rev:#x}"
+    );
+    // Only MT7961 uses the DBDC bond bit to identify its MT7920 variant.
+    let bound = if raw == MTK_DEV_MT7961 && !is_mt7925_did(did) {
+        // SAFETY: same exclusive mapping.
+        let value = unsafe { hw_bound_read(did, mmio)? };
+        if value == u32::MAX {
+            return Err(ProbeError::DeviceGone);
+        }
+        value
+    } else {
+        0
+    };
+    Ok((effective_chip(did, raw, bound)?, chip, rev as u8))
 }
 
 /// Validate all identity/power accesses, including the indirect selector.

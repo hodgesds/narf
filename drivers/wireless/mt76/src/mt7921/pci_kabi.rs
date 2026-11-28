@@ -30,8 +30,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::firmware_transport::{Error, Firmware, Transport};
 use super::mac;
+use super::pci_common::identify;
 pub(super) use super::pci_common::validate_probe_window;
-use super::pci_common::{chip_id_read, hw_bound_read, hw_rev_read};
 pub use super::pci_common::{firmware_blobs_for, l1_remap, name_for, ProbeError};
 use super::regs::*;
 use crate::platform::bus::{cmd, BusDevice, DeviceCap, MmioRegion, PciId};
@@ -247,52 +247,22 @@ fn bring_up(dev: u64, id: PciId) -> Result<Controller, ProbeError> {
         "  mt76.ko: BAR0 mapped ({} bytes); reading identity",
         mmio.len
     );
-    // SAFETY: probe owns BAR0 and its L1 selector; the checked access
-    // validates every word.
-    let (chip_id, hw_rev, bound) = unsafe {
-        (
-            chip_id_read(id.device, &mmio)?,
-            hw_rev_read(id.device, &mmio)?,
-            hw_bound_read(id.device, &mmio)?,
-        )
-    };
-    if [chip_id, hw_rev, bound].contains(&u32::MAX) {
-        return Err(ProbeError::DeviceGone);
-    }
-    let raw_chip = (chip_id & 0xffff) as u16;
-    if !matches!(raw_chip, MTK_DEV_MT7961 | MTK_DEV_MT7922 | MTK_DEV_MT7920) {
-        return Err(ProbeError::UnsupportedChip);
-    }
-    let effective_did = if raw_chip == MTK_DEV_MT7961 && (bound & MT_HW_BOUND_DBDC) != 0 {
-        MTK_DEV_MT7920
-    } else {
-        raw_chip
-    };
-    let _ = writeln!(
-        platform::Console,
-        "  mt76.ko: chip={raw_chip:04x} rev={hw_rev:#x}; taking driver ownership"
-    );
+    // SAFETY: this probe owns BAR0 and its selector with mastering parked.
+    let (effective_did, chip_id, chip_rev) = unsafe { identify(id.device, &mmio)? };
+
     // Ownership before any WFSYS access, with bus mastering verified off.
     if command(dev, 0, 0)? & PARKED != PROBE_COMMAND {
         return Err(ProbeError::Authority);
     }
     // SAFETY: probe owns BAR0, bus mastering is verified off and no host DMA
     // allocation or transport exists.
-    match unsafe { mac::initialize_probe(&mmio, effective_did) } {
-        Ok(()) => {}
-        Err(mac::PowerError::Timeout) => return Err(ProbeError::DriverOwnTimeout),
-        Err(mac::PowerError::DeviceGone) => return Err(ProbeError::DeviceGone),
-        Err(mac::PowerError::InvalidWindow) => return Err(ProbeError::UnsupportedRegisterWindow),
-        Err(mac::PowerError::ResetRejected | mac::PowerError::ResetTimeout) => {
-            return Err(ProbeError::ResetFailed);
-        }
-    }
+    unsafe { mac::initialize_probe(&mmio, effective_did)? };
     Ok(Controller {
         mmio,
         device: BusDevice { token: dev, id },
         effective_did,
         chip_id,
-        chip_rev: (hw_rev & 0xff) as u8,
+        chip_rev,
     })
 }
 

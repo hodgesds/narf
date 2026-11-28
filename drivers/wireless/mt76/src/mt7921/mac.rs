@@ -121,7 +121,13 @@ impl super::mac_power::Io for ProbePower<'_> {
 /// The caller owns BAR0 and its selector under the current PCI invocation,
 /// has verified PCI bus mastering is disabled, and has no live DMA owner.
 pub(super) unsafe fn initialize_probe(mmio: &MmioRegion, did: u16) -> Result<(), PowerError> {
-    let result = super::mac_power::initialize(&mut ProbePower { mmio, did });
+    let mut io = ProbePower { mmio, did };
+    let result = if is_mt7925_did(did) {
+        // identify() already completed the firmware-own / driver-own cycle.
+        super::mac_power::initialize_owned_mt7925(&mut io)
+    } else {
+        super::mac_power::initialize(&mut io)
+    };
     if let Err(error) = result {
         if !matches!(error, PowerError::DeviceGone | PowerError::InvalidWindow) {
             // SAFETY: the failed probe still holds the current PCI invocation;

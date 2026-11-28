@@ -2164,6 +2164,43 @@ kernel_test_in!(
     mcu_clc_world_limits_select_package_and_validate_before_dispatch
 );
 
+fn mt7925_package_limits_use_segment_directory_and_uni_header() -> TestResult {
+    let mut fw = firmware(32);
+    let mut table = vec![0; 42];
+    table[..4].copy_from_slice(&42u32.to_le_bytes());
+    table[5..9].copy_from_slice(&[2, 1, 1, 1]);
+    table[20..24].copy_from_slice(&24u32.to_le_bytes());
+    table[24..28].copy_from_slice(&2u32.to_le_bytes());
+    table[32..38].copy_from_slice(b"00-D\x01\x12");
+    table[40..].copy_from_slice(&[0xab, 0xcd]);
+    fw.ram = table.clone().into();
+    fw.clc_regions = vec![0..table.len()];
+    let Ok((commands, channels)) = fw.mt7925_world_limits(1) else {
+        return TestResult::Fail("valid MT7925 CLC v2 table rejected");
+    };
+    if channels != 0x12
+        || commands.len() != 1
+        || commands[0][4..14] != [3, 0, 80, 0, 2, 0, 2, 0, 0, 1]
+        || &commands[0][16..20] != b"00-D"
+        || commands[0][84..] != [0xab, 0xcd]
+        || fw.mt7925_world_limits(0).is_ok()
+    {
+        return TestResult::Fail("MT7925 UNI power-limit segment/package mismatch");
+    }
+    for (offset, value) in [(36, 0), (36, 2), (20, 8), (24, 3)] {
+        let mut bad = table.clone();
+        bad[offset] = value;
+        if station::mt7925_clc_tables(&bad, |_, _, _| Ok(())).is_ok() {
+            return TestResult::Fail("invalid MT7925 CLC segment accepted");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921",
+    mt7925_package_limits_use_segment_directory_and_uni_header
+);
+
 fn mcu_station_cancel_and_wtbl_timeout_are_terminal() -> TestResult {
     let mut session = Session::new(Model::new(), firmware(32));
     if run(session.run()).is_err() {

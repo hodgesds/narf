@@ -111,6 +111,18 @@ fn reset(io: &mut impl Io) -> Result<(), PowerError> {
 /// parking host DMA does not prove that the radio's register clocks are on.
 pub(super) fn initialize(io: &mut impl Io) -> Result<(), PowerError> {
     ownership_cycle(io)?;
+    reset_owned(io)
+}
+
+/// mt7925_pci_probe enables EMI sleep protection after reading the ASIC
+/// revision and before resetting WFSYS. Preserve the other control bits.
+pub(super) fn initialize_owned_mt7925(io: &mut impl Io) -> Result<(), PowerError> {
+    let emi = read(io, MT_HW_EMI_CTL)?;
+    io.write(MT_HW_EMI_CTL, emi | MT_HW_EMI_CTL_SLPPROT_EN)?;
+    reset_owned(io)
+}
+
+fn reset_owned(io: &mut impl Io) -> Result<(), PowerError> {
     // Linux resets WFSYS before DMA/firmware setup even on the normal probe
     // path. Do not depend on a previous OS having unloaded firmware cleanly.
     reset(io)?;
