@@ -274,3 +274,35 @@ python3 packaging/test-native-root-defaults.py \
 
 Use a kernel built with `boot-init`; logs and results are saved under
 `target/native-root-defaults/`.
+
+## Device-mapper interoperability test
+
+`test-device-mapper.py` runs the host's unmodified `cryptsetup` and `dmsetup`
+inside a disposable NARF guest. It opens a LUKS2/Argon2id volume, mounts its
+Btrfs filesystem, checks existing plaintext, writes and fsyncs a proof file,
+rejects removal while mounted, and closes/reopens the mapping. The host then
+decrypts the fixture and uses `btrfs check --readonly` and `btrfs restore` to
+verify persisted data independently of NARF. A wrong-passphrase attempt must
+not publish a mapping.
+The guest also checks `/proc/<pid>/syscall` for a child blocked in `read`,
+covering the x86 syscall frame layout used by parked-task inspection.
+
+```sh
+python3 packaging/test-device-mapper.py \
+  --kernel target/device-mapper-kernel.elf \
+  --initramfs target/device-mapper-initramfs.cpio \
+  --accel kvm
+```
+
+Use a `boot-init` x86 kernel with the distro-init features (the native EFI
+build for `init=/sbin/openrc-init` supplies them). Dependencies are
+`cryptsetup`, `dmsetup`, `musl-gcc`, `mkfs.ext4`, Btrfs tools, QEMU, and Python
+`cryptography`. KVM uses the host CPU, which is needed when installed binaries
+require instructions absent from QEMU's software CPU; generic binaries can
+use the default `--accel tcg`.
+
+All disks and test credentials are regular files under
+`target/device-mapper-smoke`; the test opens no host block devices, creates
+no host mapper entries, and needs no host mounts. `--prepare-only` prepares
+the fixture, and `--reuse` retains it while iterating on the kernel. The
+serial log and `report.json` record the result.

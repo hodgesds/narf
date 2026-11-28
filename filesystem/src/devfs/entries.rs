@@ -11,6 +11,13 @@ pub(super) struct Entry {
 
 pub(super) const ENTRIES: &[Entry] = &[
     Entry {
+        name: "mapper",
+        file_type: FileType::Dir,
+        file: || None,
+        directory: || Some(Arc::new(crate::device_mapper::MapperDir)),
+        visible: || true,
+    },
+    Entry {
         name: "fd",
         file_type: FileType::Symlink,
         file: || {

@@ -184,6 +184,7 @@ impl BlockFile {
     /// Linux ref: `block/ioctl.c::blkdev_common_ioctl`.
     fn blk_ioctl(&self, cmd: u32, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, FsError> {
         // Command numbers from `include/uapi/linux/fs.h`.
+        const BLKROGET: u32 = 0x125e; // _IO(0x12,94) -> int, effective readonly
         const BLKGETSIZE: u32 = 0x1260; // _IO(0x12,96)  -> long, 512-byte sectors
         const BLKFLSBUF: u32 = 0x1261; // _IO(0x12,97)  -> flush, no arg
         const BLKSSZGET: u32 = 0x1268; // _IO(0x12,104) -> int, logical sector size
@@ -193,6 +194,10 @@ impl BlockFile {
 
         let capacity = self.byte_capacity();
         match cmd {
+            BLKROGET => {
+                ctx.write(arg, &u32::from(self.dev.is_read_only()).to_le_bytes())?;
+                Ok(0)
+            }
             BLKGETSIZE64 => {
                 ctx.write(arg, &capacity.to_le_bytes())?;
                 Ok(0)
@@ -467,7 +472,9 @@ impl FileOps for BlockFile {
 pub fn lookup_block_file(name: &str) -> Option<Arc<dyn FileOps>> {
     narf_block::find_block_device_indexed(name).map(|(minor, dev)| {
         let mut file = BlockFile::from_dev(dev);
-        file.rdev = crate::devfs::linux_makedev(BLOCK_EXT_MAJOR, minor as u32);
+        let (major, minor) =
+            crate::device_mapper::device_number(name).unwrap_or((BLOCK_EXT_MAJOR, minor as u32));
+        file.rdev = crate::devfs::linux_makedev(major, minor);
         // Carry the registry name so chown/chmod persist across lookups.
         file.name = Some(String::from(name));
         Arc::new(file) as Arc<dyn FileOps>

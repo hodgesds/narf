@@ -109,6 +109,68 @@ options, creator uid/gid and whether this is the initial mount namespace.
   mount path ORs `mnt_flags::READONLY` into such a mount, so writes are EROFS
   at `mnt_want_write`, before any filesystem operation.
 
+### 3.0a.1 Device-mapper activation
+
+`device_mapper::Control` implements `/dev/mapper/control` (character device
+10:236, mode 0600) using Linux's `dm_ioctl` ABI. Every request also requires
+`caller_capable(CAP_SYS_ADMIN)` in the initial user namespace. The supported
+interface version is 4.26.0 and the `crypt` target reports 1.17.0; in
+particular, kernel keyring descriptors and deferred removal are not advertised.
+
+The initial command set supports VERSION, LIST_DEVICES, LIST_VERSIONS,
+DEV_CREATE, DEV_REMOVE, DEV_RENAME (including initial UUID assignment),
+DEV_STATUS, TABLE_LOAD, TABLE_CLEAR, TABLE_DEPS, TABLE_STATUS and activation
+through DEV_SUSPEND with the suspend flag clear. A created mapping has no
+active table and zero capacity. TABLE_LOAD builds one inactive crypt target;
+resume publishes that target. Active table replacement, live suspension,
+key messages, event waits, and unsupported targets/options return errors.
+These are not simulated successes. Removal returns EBUSY while any open,
+mounted filesystem or stacked mapping retains the mapped block device.
+
+`cryptsetup` performs LUKS parsing, key derivation and key authentication in
+userspace. The target accepts an explicit 32- or 64-byte AES-XTS key with
+`aes-xts-plain64` (or `capi:xts(aes)-plain64`), validated payload bounds and
+512/1024/2048/4096-byte encryption sectors. The ordinary single-segment
+LUKS1/LUKS2 activation path can therefore use the existing Linux tool.
+`sector_size`, `iv_large_sectors`, and explicit `allow_discards` are supported.
+The workqueue placement options are accepted by the synchronous crypt engine;
+unsupported ciphers, integrity profiles and options are rejected.
+
+Ioctl allocation is capped at 1 MiB and mapping count at 256. Copied table
+buffers and decoded keys use zeroizing storage. SECURE_DATA requests clear
+the user input buffer before processing; table status returns a zero-filled
+key placeholder preserving key length, never the volume key. Active reload is
+refused so this redacted status cannot be used to replace a live key.
+The mapped adapter retains guarded backing devices. Neither raw supplied
+keys nor mapping creation confer authenticated encrypted-root write authority;
+`narf.disks` continues to gate both the mapped view and its backing disk.
+
+Each mapping owns a stable registered `/dev/dm-N` block node (major 253),
+published at create, plus `/dev/mapper/<name>` as a devfs alias. The mapping
+UUID/name, size, device number and backing dependency are projected into
+sysfs; procfs reports the same major/minor. Node discovery is synchronous and
+does not require udev. Udev-cookie events are not claimed: the
+UEVENT_GENERATED output flag remains clear. `block_source_name` resolves mapper
+aliases for named filesystem constructors, including Btrfs and ext4 mounts.
+Linux's historical libdevmapper existence bit is preserved in successful
+responses. With the advertised ABI version, libdevmapper completes its own
+udev cookie when the response reports no generated event.
+Block nodes implement `BLKROGET` using their effective read-only state, in
+addition to the existing size and sector-geometry queries used by cryptsetup.
+
+`sysfs::refresh_block_devices()` refreshes discovery links without emitting
+uevents or completing cookies. DM nodes live at `/sys/devices/virtual/block/dm-N`
+with `/sys/block`, `/sys/class/block` and `/sys/dev/block/253:N` aliases;
+`dm/{name,uuid,suspended}` and size/geometry attributes reflect live state.
+Identity-bound `slaves`/`holders` links describe the backing dependency.
+`/sys/class/misc/device-mapper` and `/proc/misc` identify control device 10:236;
+`/proc/partitions` and `/proc/diskstats` use the same block device numbers.
+
+`device_mapper::device_number(registry_name)` and
+`device_mapper::mapping_info(registry_name)` supply non-secret discovery
+snapshots. Dependency snapshots include the immutable backing registration ID,
+so removal/reuse of a registry name cannot relink a stale mapping to new media.
+
 ### 3.0d Random devices and the userspace CSPRNG floor
 
 `/dev/random` (1:8) and `/dev/urandom` (1:9) are identical post-5.18 Linux

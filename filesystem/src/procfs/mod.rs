@@ -3808,14 +3808,15 @@ fn gen_partitions() -> String {
     use core::fmt::Write as _;
     // Linux format:
     //   major minor  #blocks  name
-    // We don't have a major/minor allocator (no devnode space yet),
-    // so report 0/N for major and the registry index for minor.
+    // Keep dev_t consistent with devfs/sysfs, including mapped devices.
     // #blocks is capacity_kb, derived from capacity * lba_size.
     let mut s = String::from("major minor  #blocks  name\n");
     for (i, dev) in narf_block::block_devices().iter().enumerate() {
+        let (major, minor) = crate::device_mapper::device_number(dev.name)
+            .unwrap_or((crate::devfs_block::BLOCK_EXT_MAJOR, i as u32));
         let bytes = dev.dev.capacity().saturating_mul(dev.dev.lba_size() as u64);
         let kb = bytes / 1024;
-        let _ = writeln!(s, "    0  {:>4}  {:>10}  {}", i, kb, dev.name);
+        let _ = writeln!(s, "{major:>5}  {minor:>4}  {kb:>10}  {}", dev.name);
     }
     s
 }
