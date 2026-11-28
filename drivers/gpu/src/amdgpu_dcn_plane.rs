@@ -562,10 +562,27 @@ impl<I: Io> Block<I> {
 }
 impl<I: Io> Block<I> {
     fn dpp(&self, reg: u64) -> u64 {
+        let reg = if self.profile == Profile::Dcn21 {
+            match reg {
+                SCL_COEF_RAM_TAP_SELECT..=LB_MEMORY_CTRL => reg - 0xf,
+                CM_CONTROL => 0x0d1a,
+                _ => reg,
+            }
+        } else {
+            reg
+        };
         reg + self.instance as u64 * DPP_STRIDE
     }
     fn mpcc(&self, reg: u64) -> u64 {
-        reg + self.instance as u64 * MPCC_STRIDE
+        self.mpcc_at(self.instance, reg)
+    }
+    fn mpc_out(&self, opp: u8) -> u64 {
+        let base = match self.profile {
+            Profile::Dcn21 => 0x1385,
+            Profile::Dcn35 => 0x03d8,
+            _ => MPC_OUT_MUX,
+        };
+        base + u64::from(opp) * MPC_OUT_STRIDE
     }
     fn opp(&self, reg: u64) -> u64 {
         reg + self.instance as u64 * OPP_STRIDE
@@ -583,23 +600,38 @@ impl<I: Io> Block<I> {
         let reg = self.dpp(CNVC_SURFACE_PIXEL_FORMAT);
         // No separate alpha surface (RGBE_ALPHA is not an accepted format).
         // linux-lit: 0x17f=CNVC_CFG0_CNVC_SURFACE_PIXEL_FORMAT__CNVC_SURFACE_PIXEL_FORMAT_MASK | CNVC_CFG0_CNVC_SURFACE_PIXEL_FORMAT__CNVC_ALPHA_PLANE_ENABLE_MASK
-        self.update(reg, 0x17f, cnvc_format(format))?;
+        let format_mask = if self.profile == Profile::Dcn21 {
+            0x7f
+        } else {
+            0x17f
+        };
+        self.update(reg, format_mask, cnvc_format(format))?;
         // dpp3_cnv_setup: zero expansion, R/G/B crossbar 0/1/2, no float,
         // clamp or converter bypass inherited from a previous stream.
         let reg = self.dpp(FORMAT_CONTROL);
         let alpha = u32::from(format != Format::Rgb16) << 8;
         // linux-lit: 0x3f033111=CNVC_CFG0_FORMAT_CONTROL__FORMAT_EXPANSION_MODE_MASK | CNVC_CFG0_FORMAT_CONTROL__FORMAT_CNV16_MASK | CNVC_CFG0_FORMAT_CONTROL__ALPHA_EN_MASK | CNVC_CFG0_FORMAT_CONTROL__CNVC_BYPASS_MASK | CNVC_CFG0_FORMAT_CONTROL__CNVC_BYPASS_MSB_ALIGN_MASK | CNVC_CFG0_FORMAT_CONTROL__CLAMP_POSITIVE_MASK | CNVC_CFG0_FORMAT_CONTROL__CLAMP_POSITIVE_C_MASK | CNVC_CFG0_FORMAT_CONTROL__FORMAT_CROSSBAR_R_MASK | CNVC_CFG0_FORMAT_CONTROL__FORMAT_CROSSBAR_G_MASK | CNVC_CFG0_FORMAT_CONTROL__FORMAT_CROSSBAR_B_MASK
-        self.update(reg, 0x3f03_3111, 0x2400_0001 | alpha)?;
-        for field in [PRE_DEALPHA, PRE_REALPHA] {
-            let reg = self.dpp(field);
-            // linux-lit: 0x11=CNVC_CFG0_PRE_DEALPHA__PRE_DEALPHA_EN_MASK | CNVC_CFG0_PRE_DEALPHA__PRE_DEALPHA_ABLND_EN_MASK
-            self.update(reg, 0x11, 0)?;
+        if self.profile == Profile::Dcn21 {
+            // dpp2_cnv_setup has neither the DCN3 crossbar nor PRE_DEGAM.
+            self.update(reg, 0x0003_3111, 1 | alpha)?;
+            // dpp2_program_input_csc(BYPASS), then dpp2_power_on_obuf.
+            let stride = u64::from(self.instance) * DPP_STRIDE;
+            self.update(0x0d1b + stride, 3, 0)?;
+            self.update(0x0da2 + stride, 4, 4)?;
+            self.update(0x0d0b + stride, 3, 0)?;
+            self.update(0x0d08 + stride, 3, 0)?;
+        } else {
+            self.update(reg, 0x3f03_3111, 0x2400_0001 | alpha)?;
+            for field in [PRE_DEALPHA, PRE_REALPHA] {
+                let reg = self.dpp(field);
+                // linux-lit: 0x11=CNVC_CFG0_PRE_DEALPHA__PRE_DEALPHA_EN_MASK | CNVC_CFG0_PRE_DEALPHA__PRE_DEALPHA_ABLND_EN_MASK
+                self.update(reg, 0x11, 0)?;
+            }
+            // CNVC's ROM degamma precedes CM on DCN3.
+            let reg = self.dpp(PRE_DEGAM);
+            // linux-lit: 0x73=CNVC_CFG0_PRE_DEGAM__PRE_DEGAM_MODE_MASK | CNVC_CFG0_PRE_DEGAM__PRE_DEGAM_SELECT_MASK
+            self.update(reg, 0x73, 0)?;
         }
-        // CNVC's ROM degamma is before the CM block, so bypass both. This
-        // path accepts already encoded RGB pixels and owns no color LUTs.
-        let reg = self.dpp(PRE_DEGAM);
-        // linux-lit: 0x73=CNVC_CFG0_PRE_DEGAM__PRE_DEGAM_MODE_MASK | CNVC_CFG0_PRE_DEGAM__PRE_DEGAM_SELECT_MASK
-        self.update(reg, 0x73, 0)?;
         let reg = self.dpp(CM_CONTROL);
         // linux-lit: 1=CM0_CM_CONTROL__CM_BYPASS_MASK
         self.update(reg, 1, 1)?;
@@ -833,7 +865,14 @@ impl<I: Io> Block<I> {
         }
         // mpc3_program_ogam(NULL): this passthrough path owns no output
         // gamma LUT. A firmware LUT may still be selected after mpc_init.
-        let reg = MPCC_OGAM_CONTROL + u64::from(self.instance) * OGAM_STRIDE;
+        let reg = if self.profile == Profile::Dcn21 {
+            // DCN2's OGAM lives in DCN base2 and its RAM is 0x41 apart.
+            0x13ae + u64::from(self.instance) * 0x41
+        } else if self.profile == Profile::Dcn35 {
+            0x00a8 + u64::from(self.instance) * 0x5e
+        } else {
+            MPCC_OGAM_CONTROL + u64::from(self.instance) * OGAM_STRIDE
+        };
         self.update(reg, 3, 0)?; // linux-lit: 3=MPCC_OGAM0_MPCC_OGAM_CONTROL__MPCC_OGAM_MODE_MASK
         let reg = self.mpcc(MPCC_TOP_SEL);
         self.update(reg, 0xf, dpp as u32)?; // linux-lit: 0xf=MPCC0_MPCC_TOP_SEL__MPCC_TOP_SEL_MASK
@@ -861,14 +900,14 @@ impl<I: Io> Block<I> {
                 | MPCC_GLOBAL_ALPHA_OPAQUE << MPCC_GLOBAL_ALPHA.trailing_zeros(),
         )?;
         let instance = self.instance as u32;
-        let reg = MPC_OUT_MUX + opp as u64 * MPC_OUT_STRIDE;
+        let reg = self.mpc_out(opp);
         self.update(reg, 0xf, instance) // linux-lit: 0xf=MPC_OUT0_MUX__MPC_OUT_MUX_MASK
     }
     fn mpc_release(&mut self, opp: u8) -> Result<(), Error> {
         if opp >= self.profile.pipes() {
             return Err(Error::Invalid);
         }
-        let reg = MPC_OUT_MUX + opp as u64 * MPC_OUT_STRIDE;
+        let reg = self.mpc_out(opp);
         self.update(reg, 0xf, MPCC_UNSET)?; // linux-lit: 0xf=MPC_OUT0_MUX__MPC_OUT_MUX_MASK
         for reg in [MPCC_TOP_SEL, MPCC_BOT_SEL, MPCC_OPP_ID] {
             let reg = self.mpcc(reg);
@@ -880,7 +919,13 @@ impl<I: Io> Block<I> {
     /// This MPCC's register `reg` of MPCC `id` (the tree spans instances;
     /// the mux, top and bottom selects of several MPCCs are one tree).
     fn mpcc_at(&self, id: u8, reg: u64) -> u64 {
-        reg + u64::from(id) * MPCC_STRIDE
+        if self.profile == Profile::Dcn21 {
+            0x1271 + reg + u64::from(id) * 0x1b
+        } else if self.profile == Profile::Dcn35 {
+            reg + u64::from(reg >= MPCC_BG_R_CR) + u64::from(id) * 0x15
+        } else {
+            reg + u64::from(id) * MPCC_STRIDE
+        }
     }
     /// The MPCC id the OPP's output mux names, or `MPCC_UNSET` for an empty
     /// tree.
@@ -888,7 +933,7 @@ impl<I: Io> Block<I> {
         if opp >= self.profile.pipes() {
             return Err(Error::Invalid);
         }
-        let reg = MPC_OUT_MUX + u64::from(opp) * MPC_OUT_STRIDE;
+        let reg = self.mpc_out(opp);
         Ok(self.read_reg(reg)? & 0xf)
     }
     /// `mpc2_update_blending` (DCN30's blend op, `dcn20_mpc.c`) on MPCC
@@ -1005,7 +1050,7 @@ impl<I: Io> Block<I> {
         self.update(reg, MPCC_MODE, mode)?; // linux-lit: 0x3=MPCC0_MPCC_CONTROL__MPCC_MODE_MASK
         match link {
             Link::Mux => {
-                let reg = MPC_OUT_MUX + u64::from(opp) * MPC_OUT_STRIDE;
+                let reg = self.mpc_out(opp);
                 self.update(reg, 0xf, u32::from(self.instance))?;
                 // linux-lit: 0xf=MPC_OUT0_MUX__MPC_OUT_MUX_MASK
             }
@@ -1036,7 +1081,7 @@ impl<I: Io> Block<I> {
         let head = self.mpc_tree_head(opp)?;
         if head == me {
             let bot = self.read_reg(self.mpcc(MPCC_BOT_SEL))? & 0xf;
-            let reg = MPC_OUT_MUX + u64::from(opp) * MPC_OUT_STRIDE;
+            let reg = self.mpc_out(opp);
             self.update(reg, 0xf, bot)?; // linux-lit: 0xf=MPC_OUT0_MUX__MPC_OUT_MUX_MASK
         } else if head != MPCC_UNSET && head < u32::from(pipes) {
             let mut temp = head;
@@ -1384,8 +1429,10 @@ impl Mpc {
                 regs: crate::amdgpu_reg_window::Window::new(gpu.regs),
                 base: profile.bank(
                     gpu,
-                    3, // linux-lit: 3=mmMPCC0_MPCC_TOP_SEL_BASE_IDX
-                    if profile.is_dcn30() {
+                    if profile == Profile::Dcn21 { 2 } else { 3 },
+                    if profile == Profile::Dcn21 {
+                        0x13ae + u32::from(profile.pipes() - 1) * 0x41
+                    } else if profile.is_dcn30() {
                         MPC_RMU_CONTROL as u32
                     } else {
                         (MPC_OUT_MUX + u64::from(profile.pipes() - 1) * MPC_OUT_STRIDE) as u32

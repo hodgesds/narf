@@ -191,6 +191,13 @@ const GFXHUB_WINDOWS: &[VmWindow] = &[
         base_idx: 0,
         ctx0_cntl: 0x1688,
     },
+    // Strix: gfxhub_v11_5_0.c uses gc_11_5_0_offset.h. This block is
+    // four dwords above GC11.0.0; reusing Phoenix would inspect another reg.
+    VmWindow {
+        version: (11, 5, 0),
+        base_idx: 0,
+        ctx0_cntl: 0x168c,
+    },
     // Discrete GC10.3 shares gfxhub_v2_1 context windows.
     VmWindow {
         version: (10, 3, 0),
@@ -272,6 +279,12 @@ const MMHUB_WINDOWS: &[VmWindow] = &[
         version: (3, 0, 2),
         base_idx: 0,
         ctx0_cntl: 0x06c0,
+    },
+    // Strix: mmhub_v3_3.c / mmhub_3_3_0_offset.h.
+    VmWindow {
+        version: (3, 3, 0),
+        base_idx: 1,
+        ctx0_cntl: 0x0840,
     },
     VmWindow {
         version: (2, 1, 1),
@@ -754,21 +767,23 @@ fn stage_failed<T>(stage: &str, result: Result<T, Error>) -> Result<T, Error> {
 /// 8 KiB kernel frame budget (`build/frame-budget.txt`).
 #[inline(never)]
 pub(crate) fn prepare() -> Result<(Loader, Arc<Pool>), Error> {
-    let boot = stage_failed(
-        "boot-framebuffer-record",
-        BOOT_FB.lock().ok_or(Error::Invalid),
-    )?;
-    let size = (boot.pitch as u64)
-        .checked_mul(boot.height as u64)
-        .filter(|n| *n != 0)
-        .ok_or(Error::Invalid)?;
-    let boot_range = stage_failed(
-        "boot-framebuffer-geometry",
-        boot.addr
-            .checked_add(size)
-            .map(|end| boot.addr..end)
-            .ok_or(Error::Invalid),
-    )?;
+    let boot_range = if let Some(boot) = *BOOT_FB.lock() {
+        let size = (boot.pitch as u64)
+            .checked_mul(boot.height as u64)
+            .filter(|n| *n != 0)
+            .ok_or(Error::Invalid)?;
+        Some(stage_failed(
+            "boot-framebuffer-geometry",
+            boot.addr
+                .checked_add(size)
+                .map(|end| boot.addr..end)
+                .ok_or(Error::Invalid),
+        )?)
+    } else {
+        // A headless firmware boot must still allow a later HDMI plug. The
+        // register inventory below protects all live surfaces independently.
+        None
+    };
     let cap = stage_failed(
         "pci-authority",
         crate::amdgpu::pci_authority().ok_or(Error::Revoked),
@@ -832,8 +847,10 @@ pub(crate) fn prepare() -> Result<(Loader, Arc<Pool>), Error> {
         let clients = stage_failed("display-inventory", inventory(gpu, &cap))?;
         // SAFETY: sole boot owner, no NARF clients have initialized; VM clients
         // are rejected and all live supported scanouts/cursors inventoried.
-        let plan = unsafe { crate::amdgpu_vram_boot::Plan::read(gpu, &cap, boot_range, &clients) }
-            .map_err(Error::Memory);
+        let plan = unsafe {
+            crate::amdgpu_vram_boot::Plan::read_optional(gpu, &cap, boot_range, &clients)
+        }
+        .map_err(Error::Memory);
         let plan = stage_failed("vram-boot-plan", plan)?;
         // SAFETY: boot handoff owns the free VRAM; all subsequent display
         // clients share this pool. Firmware and boot surfaces remain excluded.
@@ -2229,6 +2246,29 @@ fn free_pipe(gpu: &AmdGpu, cap: &Cap<BusDeviceCap, Write>) -> Option<u8> {
     .flatten()
 }
 
+/// A disabled OTG may have a powered-down HUBP whose blank bit is unreadable.
+/// The HDMI owner powers it and proves blank/retirement before programming.
+fn idle_hdmi_pipe(pipes: u8, mut control: impl FnMut(u8) -> u32) -> Option<u8> {
+    (0..pipes).find(|&pipe| {
+        let value = control(pipe);
+        value != u32::MAX && value & 1 == 0
+    })
+}
+fn free_hdmi_pipe(gpu: &AmdGpu, cap: &Cap<BusDeviceCap, Write>) -> Option<u8> {
+    let (dcn, window) =
+        crate::amdgpu_psp_ring::bank_for(gpu, crate::amdgpu_discovery::HW_ID_DCN, SURFACE_WINDOWS)
+            .ok()?;
+    cap.invoke(Op(|| {
+        idle_hdmi_pipe(window.pipes, |pipe| {
+            let reg = crate::amdgpu_dcn::for_pipe(window.otg_control, pipe, window.otg_stride);
+            // SAFETY: bounded exact-generation bank and live authority.
+            unsafe { gpu.regs.read32(dcn + u64::from(reg) * 4) }
+        })
+    }))
+    .ok()
+    .flatten()
+}
+
 /// Bring up the first sink the board can answer for. Attempted once per boot:
 /// the clock manager publishes a table buffer to firmware, so a retried failure
 /// would quarantine another reservation each time, and re-running a sequence
@@ -2326,6 +2366,7 @@ async fn arm(display: &mut Display, sinks: &[crate::amdgpu_usbc::Sink]) {
                     platform,
                     depth: Depth::Bpc8,
                     caps: sink.dpcd,
+                    hdmi: None,
                 });
             }
             Err(error) => {
@@ -2337,6 +2378,231 @@ async fn arm(display: &mut Display, sinks: &[crate::amdgpu_usbc::Sink]) {
                 );
             }
         }
+        return;
+    }
+}
+
+/// Native HDMI detection is independent of DPCD/AUX. Reuse one I2C owner
+/// across discovery, SCDC and hotplug; the display mutex serializes modesets.
+async fn arm_hdmi(display: &mut Display) {
+    use crate::amdgpu_navi22_display::Detection;
+    use core::fmt::Write as _;
+    let Some(detector) = display.hdmi_detector.clone() else {
+        return;
+    };
+    let reports = match detector.lock().await.detect_all().await {
+        Ok(reports) => reports,
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: APU HDMI detection failed: {error:?}"
+            );
+            return;
+        }
+    };
+    if let Some(running) = display.stream.as_mut() {
+        let Some((index, edid)) = &running.hdmi else {
+            return;
+        };
+        let same_sink = reports.get(*index).is_some_and(
+            |report| matches!(&report.detection, Detection::Connected(sink) if &sink.edid == edid),
+        );
+        if same_sink {
+            return;
+        }
+        if let Err(error) = running.pipeline.disable(&mut display.loader).await {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: HDMI unplug could not quiesce: {error:?}"
+            );
+            return; // retain the scanout and hardware owner
+        }
+        display.stream = None;
+        display.attempted = false;
+    }
+    if display.stream.is_none() && display.attempted {
+        if let Some((index, edid)) = &display.hdmi_attempt {
+            let unchanged = reports.get(*index).is_some_and(|report|
+                matches!(&report.detection, Detection::Connected(sink) if &sink.edid == edid));
+            if !unchanged {
+                display.attempted = false;
+                display.hdmi_attempt = None;
+            }
+        }
+    }
+    if display.attempted {
+        return;
+    }
+    let Some(cap) = crate::amdgpu::pci_authority() else {
+        return;
+    };
+    for (index, report) in reports.iter().enumerate() {
+        let Detection::Connected(sink) = &report.detection else {
+            continue;
+        };
+        // Do not disturb firmware's output for a sink with no usable TMDS
+        // timing. Capture is read-only; retirement happens before choosing
+        // new resources so the old route becomes available to the allocator.
+        let takeover = crate::amdgpu::with_controller(|gpu| {
+            let bios = gpu.vbios.as_ref()?.bytes();
+            let hdmi6g = crate::amdgpu_apu_hdmi::hdmi6g(bios, report.connector.path.transmitter);
+            if !crate::amdgpu_navi48_boot::edid_timings(&sink.edid)
+                .iter()
+                .any(|timing| crate::amdgpu_apu_hdmi::mode(&sink.edid, timing, hdmi6g).is_some())
+            {
+                return None;
+            }
+            // SAFETY: the platform's display mutex serializes all modesets
+            // and firmware commands. GPU mappings and every boot surface stay
+            // reserved; capture validates the complete inherited route.
+            Some(unsafe { crate::amdgpu_apu_hdmi_takeover::capture(gpu, cap, report.connector) })
+        })
+        .flatten();
+        let Some(takeover) = takeover else {
+            continue;
+        };
+        let retired = match takeover {
+            Ok(Some(mut takeover)) => takeover.retire().await,
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = retired {
+            display.hdmi_attempt = Some((index, sink.edid.clone()));
+            display.attempted = true;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: inherited HDMI stream could not be retired: {error:?}"
+            );
+            return;
+        }
+        let pool = display.pool.clone();
+        let built = crate::amdgpu::with_controller(|gpu| {
+            let pipe = free_hdmi_pipe(gpu, &cap)?;
+            // Each frontend can source any OTG. Never reuse one selected by
+            // a live boot stream; Output::new checks all five backends.
+            for frontend in 0..5 {
+                // SAFETY: the platform owns this GPU and detector; the output
+                // refuses live/ambiguous blocks and reserves a free PLL.
+                let Ok(output) = (unsafe {
+                    crate::amdgpu_apu_hdmi::Output::new(
+                        gpu,
+                        cap,
+                        pipe,
+                        frontend,
+                        report.connector,
+                        detector.clone(),
+                        index,
+                    )
+                }) else {
+                    continue;
+                };
+                let hdmi6g = output.hdmi6g();
+                let route = crate::amdgpu_dio::Route {
+                    channel: crate::amdgpu_dmub::Channel::Legacy,
+                    aux: report.connector.line,
+                    backend: report.connector.path.transmitter,
+                    frontend,
+                    hpd: report.connector.path.hpd,
+                };
+                // SAFETY: same exclusive ownership; free_hdmi_pipe checked the
+                // OTG, and Output checked the encoder and PLL. The pipeline
+                // powers and strictly blanks its HUBP before programming it.
+                return unsafe {
+                    Pipeline::new_hdmi(
+                        gpu,
+                        cap,
+                        &pool,
+                        pipe,
+                        route,
+                        output,
+                        display.gb_addr_config?,
+                    )
+                }
+                .ok()
+                .map(|pipeline| (pipeline, hdmi6g));
+            }
+            None
+        })
+        .flatten();
+        let Some((mut pipeline, hdmi6g)) = built else {
+            continue;
+        };
+        // Retry only after this sink disappears or its EDID changes. An
+        // unchanged failure must not allocate another firmware DMA buffer.
+        display.hdmi_attempt = Some((index, sink.edid.clone()));
+        // start() retains a DMA clock table: on failure keep this owner.
+        if let Err(error) = pipeline.start().await {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: APU HDMI clocks failed: {error:?}"
+            );
+            display.retired_pipelines.push(pipeline);
+            display.attempted = true;
+            return;
+        }
+        let platform = crate::amdgpu::with_controller(|gpu| {
+            // SAFETY: the retained VBIOS and live authority match the GPU.
+            unsafe { pipeline.platform(gpu, &cap, gpu.vbios.as_ref()?.bytes()) }.ok()
+        })
+        .flatten();
+        let Some(platform) = platform else {
+            display.retired_pipelines.push(pipeline);
+            display.attempted = true;
+            return;
+        };
+        for timing in crate::amdgpu_navi48_boot::edid_timings(&sink.edid) {
+            let Some(mode) = crate::amdgpu_apu_hdmi::mode(&sink.edid, &timing, hdmi6g) else {
+                continue;
+            };
+            let Ok(mut scanout) = Scanout::reserve(&pool, &timing, Format::Rgb32) else {
+                continue;
+            };
+            // Validate with this generation's DML clocks/watermarks before writing
+            // any pipe registers; try the next advertised timing if it fails.
+            if pipeline.plan(&timing, &scanout, &platform).is_err() {
+                continue;
+            }
+            if pipeline.select_hdmi(mode).is_err() {
+                continue;
+            }
+            display.attempted = true;
+            scanout.clear().await;
+            let result = pipeline
+                .enable(
+                    &mut display.loader,
+                    &scanout,
+                    &timing,
+                    &platform,
+                    Depth::Bpc8,
+                    [0; 16],
+                )
+                .await;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: APU HDMI {}x{} at {} kHz: {result:?}",
+                timing.h_active,
+                timing.v_active,
+                timing.pixel_clock_khz
+            );
+            // Retain even on failure: a failed rollback cannot prove that the
+            // GPU has stopped fetching. PM/unplug may retry shutdown safely.
+            display.stream = Some(Stream {
+                pipeline,
+                scanout,
+                timing,
+                platform,
+                depth: Depth::Bpc8,
+                caps: [0; 16],
+                hdmi: Some((index, sink.edid.clone())),
+            });
+            return;
+        }
+        display.retired_pipelines.push(pipeline);
+        display.attempted = true;
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: APU HDMI has no admitted RGB8 mode"
+        );
         return;
     }
 }
@@ -2353,6 +2619,7 @@ struct Stream {
     platform: crate::amdgpu_dcn_display::Platform,
     depth: Depth,
     caps: [u8; 16],
+    hdmi: Option<(usize, Vec<u8>)>,
 }
 struct Display {
     loader: Loader,
@@ -2360,6 +2627,13 @@ struct Display {
     pool: Arc<Pool>,
     stream: Option<Stream>,
     attempted: bool,
+    hdmi_detector: Option<crate::amdgpu_apu_hdmi::Detection>,
+    hdmi_attempt: Option<(usize, Vec<u8>)>,
+    gb_addr_config: Option<u32>,
+    display_power: Option<crate::amdgpu_dcn35_clk::DisplayPower>,
+    /// Clock-manager buffers may have reached firmware even before a mode was
+    /// admitted. Keep their owners for the rest of boot after failed setup.
+    retired_pipelines: Vec<Pipeline>,
     /// Raphael's graphics engines, retained whether or not their bring-up
     /// finished: an engine may still reach memory it published.
     graphics: Option<crate::amdgpu_raphael_boot::ColdBoot>,
@@ -2432,10 +2706,49 @@ pub(crate) async fn graphics_owner() -> Graphics {
 
 pub(crate) fn start() -> bool {
     // Telemetry is independent of display: attach the APU SMU owner
-    // first, so Renoir/Cezanne/Rembrandt get a temperature even though
-    // `prepare()` refuses their display path (#1698). A refusal logs
-    // and leaves the display bring-up to proceed without it.
+    // first: DCN2.1 captures its display levels through that sole PPSMU
+    // table owner before telemetry starts. Failure is logged independently.
     crate::amdgpu_apu_platform::attach();
+    // Stage::Late runs before the executor. Wake Strix's shared DIO/OPTC
+    // islands before the inherited surface inventory or native DDC reads.
+    let display_power = crate::amdgpu::with_controller(|gpu| {
+        if crate::amdgpu_dcn_profile::Profile::resolve(gpu)
+            != Ok(crate::amdgpu_dcn_profile::Profile::Dcn35)
+        {
+            return None;
+        }
+        let cap = crate::amdgpu::pci_authority()?;
+        // SAFETY: this is the exclusive display initialization owner.
+        Some(unsafe { crate::amdgpu_dcn35_clk::DisplayPower::new(gpu, cap) })
+    })
+    .flatten();
+    let mut display_power = match display_power.transpose() {
+        Ok(power) => power,
+        Err(error) => {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: display power unavailable: {error:?}"
+            );
+            return false;
+        }
+    };
+    if let Some(power) = display_power.as_mut() {
+        if let Err(error) = narf_scheduler::block_on_spin(power.enable()) {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: display power failed: {error:?}"
+            );
+            return false;
+        }
+    }
+    let gb_addr_config = crate::amdgpu::with_controller(|gpu| {
+        let cap = crate::amdgpu::pci_authority()?;
+        // SAFETY: boot capture precedes graphics power management.
+        unsafe { crate::amdgpu_apu_hdmi::gb_addr_config(gpu, cap) }.ok()
+    })
+    .flatten();
     // Every `false` below means "the native path did not take"; the caller
     // then falls back to attaching to running DAL firmware, which leaves the
     // panel on the UEFI framebuffer. That fallback used to be silent and
@@ -2462,11 +2775,36 @@ pub(crate) fn start() -> bool {
         );
         return false;
     }
+    let hdmi_detector = crate::amdgpu::with_controller(|gpu| {
+        if !crate::amdgpu_dcn_profile::Profile::resolve(gpu).is_ok_and(|p| p.is_apu()) {
+            return None;
+        }
+        let cap = crate::amdgpu::pci_authority()?;
+        // SAFETY: this display owner serializes the native I2C engine with all
+        // modesets; DMUB discovery skips HDMI pads from the same board table.
+        match unsafe { crate::amdgpu_apu_hdmi::detector(gpu, cap) } {
+            Ok(detector) => Some(detector),
+            Err(error) => {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: APU HDMI unavailable: {error:?}"
+                );
+                None
+            }
+        }
+    })
+    .flatten();
     *owner = Some(Display {
         loader,
         pool,
         stream: None,
         attempted: false,
+        hdmi_detector,
+        hdmi_attempt: None,
+        gb_addr_config,
+        display_power,
+        retired_pipelines: Vec::new(),
         graphics: None,
         retired: Vec::new(),
         graphics_phoenix: None,
@@ -2526,6 +2864,11 @@ pub(crate) fn start() -> bool {
                             .await;
                             if let Some(graphics) = display.graphics_strix.as_mut() {
                                 alloc::boxed::Box::pin(media_boot_strix(graphics)).await;
+                                if let crate::amdgpu_strix_boot::State::Ready(report) =
+                                    graphics.state()
+                                {
+                                    display.gb_addr_config = Some(report.topology.gb_addr_config);
+                                }
                                 serve_clients_strix(graphics);
                                 gate_graphics_strix(graphics).await;
                             }
@@ -2547,6 +2890,11 @@ pub(crate) fn start() -> bool {
                             .await;
                             if let Some(graphics) = display.graphics_phoenix.as_mut() {
                                 alloc::boxed::Box::pin(media_boot_phoenix(graphics)).await;
+                                if let crate::amdgpu_phoenix_boot::State::Ready(report) =
+                                    graphics.state()
+                                {
+                                    display.gb_addr_config = Some(report.topology.gb_addr_config);
+                                }
                                 serve_clients_phoenix(graphics);
                                 gate_graphics_phoenix(graphics).await;
                             }
@@ -2565,6 +2913,8 @@ pub(crate) fn start() -> bool {
                         alloc::boxed::Box::pin(graphics_boot(&display.pool, firmware)).await;
                     if let Some(graphics) = display.graphics.as_mut() {
                         alloc::boxed::Box::pin(media_boot(graphics, &mut display.loader)).await;
+                        display.gb_addr_config =
+                            crate::amdgpu_info::navi22_gb_addr_config().or(display.gb_addr_config);
                         serve_clients(graphics);
                         gate_graphics(graphics).await;
                     }
@@ -2576,6 +2926,7 @@ pub(crate) fn start() -> bool {
             if crate::amdgpu_usbc::begin_cycle() {
                 let result = {
                     let mut guard = DISPLAY.lock().await;
+                    alloc::boxed::Box::pin(arm_hdmi(guard.as_mut().unwrap())).await;
                     alloc::boxed::Box::pin(guard.as_mut().unwrap().loader.discover_sinks()).await
                 };
                 match result {
@@ -2700,11 +3051,23 @@ pub(crate) fn resume() -> bool {
         stream,
         graphics,
         graphics_pm,
+        display_power,
+        hdmi_detector,
         ..
     } = display;
     if *graphics_pm == GraphicsPm::Idle {
         // Nothing was suspended (see `prepare_graphics_idle`).
         return true;
+    }
+    if let Some(power) = display_power.as_mut() {
+        if narf_scheduler::block_on_spin(power.enable()).is_err() {
+            return false;
+        }
+    }
+    if let Some(detector) = hdmi_detector {
+        narf_scheduler::block_on_spin(async {
+            detector.lock().await.reset_detection();
+        });
     }
     let s0ix = *graphics_pm == GraphicsPm::S0ix;
     if s0ix {
@@ -2770,7 +3133,9 @@ pub(crate) fn resume() -> bool {
                 narf_console::Writer,
                 "amdgpu-usbc: external stream not replayed after resume: {error:?}"
             );
-            *stream = None;
+            if running.hdmi.is_none() {
+                *stream = None;
+            }
         }
     }
     true
@@ -3013,6 +3378,12 @@ mod tests {
                 base_idx: 0,
                 ctx0_cntl: 0x1688,
             },
+            // gc_11_5_0_offset.h, selected by gfxhub_v11_5_0_funcs.
+            VmWindow {
+                version: (11, 5, 0),
+                base_idx: 0,
+                ctx0_cntl: 0x168c,
+            },
             VmWindow {
                 version: (10, 3, 0),
                 base_idx: 0,
@@ -3081,6 +3452,12 @@ mod tests {
                 version: (3, 0, 2),
                 base_idx: 0,
                 ctx0_cntl: 0x06c0,
+            },
+            // mmhub_3_3_0_offset.h: context15 is0x84f in segment1.
+            VmWindow {
+                version: (3, 3, 0),
+                base_idx: 1,
+                ctx0_cntl: 0x0840,
             },
             VmWindow {
                 version: (2, 1, 1),
@@ -3399,6 +3776,13 @@ mod tests {
         // Pipe 0 is fetching, pipe 1 is blanked but its generator still runs,
         // pipe 2 is genuinely idle.
         let state = [(0, 1), (1, 1), (1, 0), (1, 0)];
+        if idle_hdmi_pipe(4, |_| 0) != Some(0)
+            || idle_hdmi_pipe(4, |_| u32::MAX).is_some()
+            || idle_hdmi_pipe(4, |_| 1).is_some()
+            || idle_hdmi_pipe(4, |p| if p == 2 { 0 } else { 1 }) != Some(2)
+        {
+            return TestResult::Fail("HDMI idle OTG selection depended on powered HUBP");
+        }
         if idle_pipe(DCN_3_1_4.pipes, |pipe| state[pipe as usize]) != Some(2) {
             return TestResult::Fail("claimed a pipe that was not idle");
         }

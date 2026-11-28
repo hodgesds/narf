@@ -710,11 +710,13 @@ pub(crate) fn integrated_memory(vbios: &[u8]) -> Option<(u8, u8)> {
 /// guess, and the channel count multiplies straight into every watermark.
 pub fn memory_config(vbios: &[u8], levels: &Levels) -> Result<Memory, Error> {
     let info = table(vbios, TABLE_INTEGRATED_SYSTEM_INFO)?;
-    header(info, 2, &[1, 2])?;
+    header(info, 2, &[1, 2, 3])?;
     if (u16_at(info, 0) as usize) < CHANNEL_COUNT_OFFSET + 1 {
         return Err(Error::Invalid);
     }
     let (kind, channel_width_bytes) = match info[MEMORY_TYPE_OFFSET] {
+        26 => (MemoryKind::Ddr4, 8),   // ATOM_DMI_T17_TYPE_DDR4: 64-bit channels
+        30 => (MemoryKind::Lpddr4, 4), // ATOM_DMI_T17_TYPE_LPDDR4: 32-bit channels
         MEM_TYPE_DDR5 => (MemoryKind::Ddr5, DDR5_CHANNEL_WIDTH_BYTES),
         MEM_TYPE_LPDDR5 => (MemoryKind::Lpddr5, LPDDR5_CHANNEL_WIDTH_BYTES),
         _ => return Err(Error::Unsupported),
@@ -1074,7 +1076,13 @@ pub unsafe fn platform(
     levels: &Levels,
 ) -> Result<Platform, Error> {
     let memory = memory_config(vbios, levels)?;
-    let dchub_refclk_khz = dchub_refclk_khz(vbios)?;
+    let dchub_refclk_khz = if Profile::resolve(gpu) == Ok(Profile::Dcn35) {
+        // dcn35_hwseq/dcn35_hubbub: GLOBAL_TIMER is enabled at 24 MHz
+        // by the platform before probing; DCE's crystal is a separate clock.
+        24_000
+    } else {
+        dchub_refclk_khz(vbios)?
+    };
     // SAFETY: forwarded unchanged from this function's contract.
     let dentist_vco_khz = unsafe { dentist_vco_khz(gpu, authority) }?;
     // Only DCN 3.1.4's clock manager adjusts the DP DTO reference

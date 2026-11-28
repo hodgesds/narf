@@ -1541,7 +1541,9 @@ impl Ddc {
         crystal_khz: u32,
     ) -> Result<Self, Error> {
         let profile = Profile::resolve(gpu).map_err(|_| Error::Unsupported)?;
-        if !profile.is_dcn30() {
+        // DCN315 instantiates dcn2_i2c_hw with the same register offsets
+        // and fields (dcn315_resource.c); bounds come from its five pads.
+        if !profile.is_dcn30() && !profile.is_apu() {
             return Err(Error::Unsupported);
         }
         let base = profile

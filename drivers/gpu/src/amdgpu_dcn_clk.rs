@@ -1,6 +1,10 @@
-//! DCN314 and DCN315 display clock manager. The display clock interface is a
+//! DCN312, DCN314 and DCN315 display clock manager. The display clock interface is a
 //! mailbox on MP1 that is distinct from the GFX SMU's own message space, and
 //! its message ids are the VBIOSSMC set, not PPSMC.
+//!
+//! DCN 3.1.2 (Rembrandt, SMU 13.0.1/13.0.3) shares the C2PMSG_67/83/91
+//! protocol and the complete 304-byte DPM table, including WCK ratios, with
+//! DCN 3.1.4. Its MP1 registers use discovery base index 0, not 1.
 //!
 //! DCN 3.1.4 (Phoenix, SMU 13.0.4/13.0.11) uses C2PMSG_67/83/91 where the
 //! power driver uses 66/82/90: `dcn314_smu.c`, `dcn314_clk_mgr.c`,
@@ -70,7 +74,8 @@ const STATUS_BUSY: u32 = 0x00; // linux: n/a (DCN 3.1.4 path)
 const STATUS_OK: u32 = 0x01; // linux: n/a (DCN 3.1.4 path)
 
 const TABLE_DPMCLOCKS: u32 = 4; // linux: n/a (DCN 3.1.4 path)
-/// `DpmClocks314_t`: six 8-entry clock arrays, voltages, four DF p-states,
+/// Rembrandt `DpmClocks_t` and Phoenix `DpmClocks314_t` have the same ABI:
+/// six 8-entry clock arrays, voltages, four DF p-states,
 /// the enabled-level counts and the GFX clock range.
 const TABLE_SIZE: u64 = 304; // linux: n/a (DCN 3.1.4 path)
 const LEVELS: usize = 8; // linux: n/a (DCN 3.1.4 path)
@@ -237,7 +242,7 @@ impl Consumers for Unattached {
 /// Which display mailbox protocol the firmware speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mailbox {
-    /// `dcn314_smu.c`: C2PMSG_67 message, 83 parameter, 91 response.
+    /// `dcn31_smu.c` / `dcn314_smu.c`: C2PMSG_67/83/91 and identical DPM tables.
     Dcn314,
     /// `dcn315_smu.c`: C2PMSG_37 parameter, 38 response, message by SMN.
     Dcn315,
@@ -593,6 +598,12 @@ fn parse(words: &[u32; (TABLE_SIZE / 4) as usize]) -> Result<Levels, Error> {
         // Each 16-byte p-state entry ends with WckRatio and three spare bytes.
         levels.wck_ratio[index] = words[59 + index * 4] as u8;
     }
+    if levels.wck_ratio[..usize::from(levels.df_pstates).min(DF_PSTATES)]
+        .iter()
+        .any(|ratio| *ratio > 2)
+    {
+        return Err(Error::Unsupported);
+    }
     checked(levels, LEVELS)
 }
 /// `DpmClocks_315_t`: DcfClocks, DispClocks, DppClocks, SocClocks, VClocks,
@@ -679,55 +690,55 @@ impl ClockManager {
         authority: Cap<BusDeviceCap, Write>,
         pool: &Pool,
     ) -> Result<Self, Error> {
-        let (mailbox, mp1, nbio) = if let Ok(mp1) = bank(
-            gpu,
-            discovery::HW_ID_MP1,
-            &[(13, 0, 5)],
-            0,
-            RESPONSE_315 as u32,
-        ) {
-            // SMU 13.0.5 is Raphael's, and so is DCN 3.1.5's clock manager
-            // (dc_clk_mgr_create picks it by DCN version).
-            if crate::amdgpu_dcn_profile::Profile::resolve(gpu)
-                != Ok(crate::amdgpu_dcn_profile::Profile::Dcn315)
-                || mp1 != MP1_BASE_315 * 4
-            {
-                return Err(Error::Unsupported);
+        use crate::amdgpu_dcn_profile::Profile;
+        // A matching MP1 block alone does not establish the display ABI.
+        // Select the family from the verified DCN identity first, then require
+        // its MP1 version and register segment. In particular a Phoenix must
+        // never fall back to Rembrandt's base-index-zero window.
+        let (mailbox, mp1, nbio) = match Profile::resolve(gpu)? {
+            Profile::Dcn315 => {
+                let mp1 = bank(
+                    gpu,
+                    discovery::HW_ID_MP1,
+                    &[(13, 0, 5)],
+                    0,
+                    RESPONSE_315 as u32,
+                )?;
+                if mp1 != MP1_BASE_315 * 4 {
+                    return Err(Error::Unsupported);
+                }
+                let nbio = bank(
+                    gpu,
+                    discovery::HW_ID_NBIF,
+                    NBIO_VERSIONS_315,
+                    0,
+                    PCIE_DATA2 as u32,
+                )?;
+                (Mailbox::Dcn315, mp1, Some(nbio))
             }
-            let nbio = bank(
-                gpu,
-                discovery::HW_ID_NBIF,
-                NBIO_VERSIONS_315,
-                0,
-                PCIE_DATA2 as u32,
-            )?;
-            (Mailbox::Dcn315, mp1, Some(nbio))
-        } else {
-            // `dcn31_smu.c` is `dcn314_smu.c`: the same C2PMSG_67/83/91
-            // registers and VBIOSSMC message IDs. The window differs by MP1
-            // version: 13.0.4/13.0.11 put every C2PMSG register on `_BASE_IDX`
-            // 1 (`mp_13_0_4_offset.h`), while the generic `psp_v13_0` family
-            // — 13.0.0/13.0.2/13.0.5 in the headers, and 13.0.1/13.0.3 by the
-            // same driver — puts them on `_BASE_IDX` 0. DPREFCLK is 600 MHz
-            // on both (`dcn31_clk_mgr.c`,
-            // `clk_mgr->base.dprefclk_khz = 600000`).
-            let mp1 = bank(
-                gpu,
-                discovery::HW_ID_MP1,
-                &[(13, 0, 4), (13, 0, 11)],
-                1,
-                RESPONSE as u32,
-            )
-            .or_else(|_| {
+            Profile::Dcn312 => (
+                Mailbox::Dcn314,
                 bank(
                     gpu,
                     discovery::HW_ID_MP1,
                     &[(13, 0, 1), (13, 0, 3)],
                     0,
                     RESPONSE as u32,
-                )
-            })?;
-            (Mailbox::Dcn314, mp1, None)
+                )?,
+                None,
+            ),
+            Profile::Dcn314 => (
+                Mailbox::Dcn314,
+                bank(
+                    gpu,
+                    discovery::HW_ID_MP1,
+                    &[(13, 0, 4), (13, 0, 11)],
+                    1,
+                    RESPONSE as u32,
+                )?,
+                None,
+            ),
+            _ => return Err(Error::Unsupported),
         };
         let table = pool
             .reserve(mailbox.table_size())

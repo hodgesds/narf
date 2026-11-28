@@ -45,11 +45,14 @@ impl<I: Io> Engine<I> {
     /// Retire a firmware variable-refresh context before starting a new
     /// fixed-rate mode. Equal MIN/MAX alone does not retire MID/event state.
     pub(super) fn reset_dcn30_drr(&mut self) -> Result<(), Error> {
-        if self.profile.is_dcn30() {
+        if self.profile.is_dcn30() || self.profile == Profile::Dcn21 {
             self.update(self.otg(V_TOTAL_CONTROL), DRR_FIELDS, 0)?;
             self.set(self.otg(V_TOTAL_MID), 0)?;
             self.set(self.otg(TRIGA_CONTROL), 0)?;
-            self.update(self.otg(STATIC_SCREEN_CONTROL), STATIC_FIELDS, 0)?;
+            // This file names DCN30 offsets. DCN21's STATIC_SCREEN is also
+            // 0x1b82, whereas otg() takes DCN314's 0x1b81 for that profile.
+            let static_screen = STATIC_SCREEN_CONTROL - u64::from(self.profile == Profile::Dcn21);
+            self.update(self.otg(static_screen), STATIC_FIELDS, 0)?;
         }
         self.drr = None;
         self.drr_dirty = false;

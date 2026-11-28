@@ -31,8 +31,11 @@ const DENTIST_DISPCLK_CNTL: u64 = 0x0064; // linux: mmDENTIST_DISPCLK_CNTL
 const OTG_PIXEL_RATE_DIV: u64 = 0x006f; // linux: n/a (DCN 3.1.4 path; refused on Navi22)
 const DPPCLK0_DTO_PARAM: u64 = 0x0099; // linux: mmDPPCLK0_DTO_PARAM
 const DPPCLK_DTO_CTRL: u64 = 0x00b6; // linux: mmDPPCLK_DTO_CTRL
-                                     // linux-ctx: hdr=dcn
-                                     // One OTG's pixel clock source and its DP DTO, stride 4.
+                                     // DCN35 moved DTO source selection out of the legacy DTO_ENABLE fields.
+const DPPCLK_CTRL_35: u64 = 0x00a8; // linux: regDPPCLK_CTRL
+const DCCG_GATE_DISABLE_CNTL6_35: u64 = 0x00a9; // linux: regDCCG_GATE_DISABLE_CNTL6
+                                                // linux-ctx: hdr=dcn
+                                                // One OTG's pixel clock source and its DP DTO, stride 4.
 const OTG0_PIXEL_RATE_CNTL: u64 = 0x0080; // linux: mmOTG0_PIXEL_RATE_CNTL
 const DP_DTO0_PHASE: u64 = 0x0081; // linux: mmDP_DTO0_PHASE
 const DP_DTO0_MODULO: u64 = 0x0082; // linux: mmDP_DTO0_MODULO
@@ -141,6 +144,9 @@ impl<I: Io> Engine<I> {
         if pipe >= self.profile.pipes() {
             return Err(Error::Invalid);
         }
+        if self.profile == Profile::Dcn35 {
+            return self.dpp_dto35(pipe, requested_khz);
+        }
         // linux-lit: 4=DPPCLK_DTO_CTRL__DPPCLK1_DTO_ENABLE__SHIFT - DPPCLK_DTO_CTRL__DPPCLK0_DTO_ENABLE__SHIFT
         let enable = 1 << (pipe as u32 * 4);
         // linux-lit: 4=DPPCLK_DTO_CTRL__DPPCLK1_DTO_ENABLE__SHIFT
@@ -164,6 +170,54 @@ impl<I: Io> Engine<I> {
             )
         })?;
         self.update(DPPCLK_DTO_CTRL, enable | double_buffer, enable)
+    }
+    /// `dccg35_set_dppclk_rcg(false)` requires10us for the root clock to
+    /// ramp. Keep this outside the synchronous clock consumer callback.
+    async fn prepare_dpp(&mut self, pipe: u8) -> Result<(), Error> {
+        if pipe >= self.profile.pipes() {
+            return Err(Error::Invalid);
+        }
+        if self.profile != Profile::Dcn35 {
+            return Ok(());
+        }
+        self.update(DCCG_GATE_DISABLE_CNTL6_35, 1 << pipe, 1 << pipe)?;
+        #[cfg(feature = "kernel-test")]
+        if self.io.wait_poll_limit().is_some() {
+            narf_scheduler::yield_now().await;
+            return Ok(());
+        }
+        narf_time::SleepUntil::new(narf_time::Deadline::after_us(10).as_instant()).await;
+        Ok(())
+    }
+    /// dccg35_update_dpp_dto_cb: root ungated, select DCCG DTO, initialize
+    /// its unity ratio, then program the requested fraction. The root stays
+    /// ungated while this owner exists; disabling switches to REFCLK and a
+    /// zero ratio without requiring a later synchronous ramp wait.
+    fn dpp_dto35(&mut self, pipe: u8, requested_khz: u32) -> Result<(), Error> {
+        let root = self.access(|io| io.read(DCCG_GATE_DISABLE_CNTL6_35))?;
+        if root == u32::MAX {
+            return Err(Error::DeviceGone);
+        }
+        if root & (1 << pipe) == 0 {
+            return Err(Error::Invalid);
+        }
+        let select = 1 << (u32::from(pipe) * 3);
+        let param = DPPCLK0_DTO_PARAM + u64::from(pipe);
+        let reference = self.reference_dppclk_khz;
+        if reference == 0 || requested_khz == 0 {
+            self.update(DPPCLK_CTRL_35, select, 0)?;
+            return self.access(|io| io.write(param, 1 << 16));
+        }
+        let phase =
+            (u64::from(DTO_MODULO) * u64::from(requested_khz)).div_ceil(u64::from(reference));
+        if phase > u64::from(DTO_MODULO) {
+            return Err(Error::Invalid);
+        }
+        self.update(DPPCLK_CTRL_35, select, select)?;
+        self.access(|io| {
+            io.write(param, DTO_MODULO | DTO_MODULO << 16);
+            io.write(param, phase as u32 | DTO_MODULO << 16);
+        })
     }
 }
 
@@ -405,6 +459,11 @@ impl Dccg {
     }
     pub fn update_dpp_dto(&mut self, pipe: u8, requested_khz: u32) -> Result<(), Error> {
         self.0.dpp_dto(pipe, requested_khz)
+    }
+    /// Call before a clock consumer can program this pipe. Strix must wait
+    /// for its root clock to ramp; older DCNs require no preparation.
+    pub async fn prepare_dpp(&mut self, pipe: u8) -> Result<(), Error> {
+        self.0.prepare_dpp(pipe).await
     }
     /// Called only by the Navi22 clock owner after checking all six OTGs and
     /// stream encoders are idle. Its persistent InFlight state excludes a

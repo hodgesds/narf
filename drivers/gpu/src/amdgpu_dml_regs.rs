@@ -12,8 +12,8 @@
 //! of silently omitting.
 use crate::amdgpu_dml::{
     ceil_multiple, log2_floor, ClockState, Config, Error, Fx, Geometry, Prefetch, Watermarks,
-    CHUNK_BYTES, DPTE_BUFFER_IN_PTE_REQS_LUMA, DPTE_GROUP_BYTES, GPUVM_MIN_PAGE_BYTES,
-    META_CHUNK_BYTES, MIN_CHUNK_BYTES, MIN_META_CHUNK_BYTES, MPTE_GROUP_BYTES,
+    CHUNK_BYTES, DPTE_GROUP_BYTES, GPUVM_MIN_PAGE_BYTES, META_CHUNK_BYTES, MIN_CHUNK_BYTES,
+    MIN_META_CHUNK_BYTES, MPTE_GROUP_BYTES,
 };
 
 /// Request geometry: how a linear surface is divided into 64-byte page-table
@@ -188,7 +188,7 @@ impl Requests {
         // The PTE row height is how much pitch the request buffer can hold,
         // rounded down to a power of two. DML asserts at least eight lines and
         // caps at 128; a pitch that violates the floor is not supported here.
-        let rows = DPTE_BUFFER_IN_PTE_REQS_LUMA * dpte_req_width / pitch.max(1);
+        let rows = config.dcn.dpte_buffer_luma() * dpte_req_width / pitch.max(1);
         let log2_row_height = log2_floor(rows);
         if log2_row_height < 3 {
             return Err(Error::Unsupported);
@@ -304,7 +304,10 @@ impl Registers {
                 .saturating_sub(config.timing.v_front_porch as u64)
                 .saturating_sub(config.timing.v_active as u64)
                 .saturating_sub(prefetch.max_v_startup as u64),
-            crate::amdgpu_dml::Dcn::Dcn315
+            crate::amdgpu_dml::Dcn::Dcn21
+            | crate::amdgpu_dml::Dcn::Dcn312
+            | crate::amdgpu_dml::Dcn::Dcn315
+            | crate::amdgpu_dml::Dcn::Dcn35
             | crate::amdgpu_dml::Dcn::Dcn320
             | crate::amdgpu_dml::Dcn::Dcn321 => {
                 (config.timing.v_total as u64).saturating_sub(config.timing.v_front_porch as u64)

@@ -1149,3 +1149,99 @@ kernel_test_in!(
     "drivers/gpu/dcn30-hdmi",
     dcn30_hdmi_retires_reset_clock_pattern_without_replacing_configured_patterns
 );
+
+fn apu_hdmi_uses_generation_specific_encoder_banks() -> TestResult {
+    for (profile, fe, hdmi, be, be_clock) in [
+        (Profile::Dcn21, 0x2168, 0x2171, 0x22af, 0x22af),
+        (Profile::Dcn312, 0x218b, 0x2193, 0x22b0, 0x22b0),
+        (Profile::Dcn314, 0x218b, 0x2194, 0x22b1, 0x22b1),
+        (Profile::Dcn315, 0x218b, 0x2193, 0x22b0, 0x22b0),
+        (Profile::Dcn35, 0x21b7, 0x21c2, 0x2304, 0x2303),
+    ] {
+        let mut e = engine(1, 2);
+        e.profile = profile;
+        if e.connect_to_otg(3).is_err()
+            || e.setup(DigMode::Hdmi).is_err()
+            || e.connect_be_to_fe(true).is_err()
+            || e.stream_attribute(148_500).is_err()
+        {
+            return TestResult::Fail("APU HDMI routing refused");
+        }
+        let mode = if profile == Profile::Dcn35 {
+            3
+        } else {
+            3 << 16
+        };
+        if e.io.regs[fe] & 7 != 3
+            || e.io.regs[be] & (1 << 9) == 0
+            || e.io.regs[be_clock] & mode != mode
+            || e.io.regs[hdmi] & HDMI_PACKET_GEN_VERSION == 0
+        {
+            return TestResult::Fail("APU encoder generation register mismatch");
+        }
+        if profile == Profile::Dcn35 && e.io.regs[0x1f0e] & 7 != 2 {
+            return TestResult::Fail("Strix stream mapped to wrong PHY");
+        }
+        if e.connect_to_otg(4) != Err(Error::Invalid) {
+            return TestResult::Fail("APU admitted fifth OTG");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/apu-hdmi",
+    apu_hdmi_uses_generation_specific_encoder_banks
+);
+
+fn apu_hdmi_fifo_owns_frontend_clocks_on_strix() -> TestResult {
+    let mut e = engine(1, 2);
+    e.profile = Profile::Dcn35;
+    // Gated clock: reset has no completion edge and must use the bounded delay.
+    if run(e.enable_fifo()).is_err()
+        || e.io.regs[0x21bf] & 0x7f != 0x1d
+        || e.io.regs[0x21b8] & 0x17 != 0x13
+        || e.io.regs[0x21b9] & 1 == 0
+    {
+        return TestResult::Fail("Strix FIFO/frontend clock not enabled");
+    }
+    if e.disable_fifo().is_err()
+        || e.io.regs[0x21bf] & 1 != 0
+        || e.io.regs[0x21b8] & 0x10 != 0
+        || e.io.regs[0x21b9] & 1 != 0
+    {
+        return TestResult::Fail("Strix FIFO/frontend clock not disabled");
+    }
+    // A running symbol clock must acknowledge reset; never spin indefinitely.
+    e.profile = Profile::Dcn314;
+    e.io.regs[0x218b] = 0x0100_0000;
+    if run(e.enable_fifo()) != Err(Error::Timeout) || e.io.regs[0x2191] & 1 != 0 {
+        return TestResult::Fail("stuck Phoenix FIFO admitted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/apu-hdmi",
+    apu_hdmi_fifo_owns_frontend_clocks_on_strix
+);
+
+fn apu_hdmi_renoir_uses_afmt_packet_memory() -> TestResult {
+    let mut e = engine(1, 2);
+    e.profile = Profile::Dcn21;
+    let packet = core::array::from_fn(|i| i as u8);
+    if run(e.vpg_packet(4, &packet)).is_err() {
+        return TestResult::Fail("Renoir AFMT packet refused");
+    }
+    for (i, word) in packet.chunks_exact(4).enumerate() {
+        if e.io.regs[0x218c + i] != u32::from_le_bytes(word.try_into().unwrap()) {
+            return TestResult::Fail("Renoir packet payload not in AFMT RAM");
+        }
+    }
+    if e.io.regs[0x21ab] >> 28 != 4 || e.io.regs[0x21e7] & (1 << 18) == 0 || !e.io.data.is_empty() {
+        return TestResult::Fail("Renoir packet index/update used VPG layout");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/apu-hdmi",
+    apu_hdmi_renoir_uses_afmt_packet_memory
+);

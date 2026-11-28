@@ -1,11 +1,11 @@
-//! DCN 3.1.4 / 3.1.5 DCHUBBUB: how the configurable return buffer (CRB) is
+//! DCN 3.1.2 / 3.1.4 / 3.1.5 DCHUBBUB: how the configurable return buffer (CRB) is
 //! split between each pipe's detile buffer (DET) and the compressed buffer,
 //! and the arbiter's urgency, self-refresh and DRAM-clock-change watermarks.
 //!
-//! Both DCNs build `hubbub31` (`dcn31_hubbub.c`); the arbiter watermark
+//! These DCNs build `hubbub31` (`dcn31_hubbub.c`); the arbiter watermark
 //! registers sit at the same offsets in `dcn_3_1_4_offset.h` and
 //! `dcn_3_1_5_offset.h`, while the DET/COMPBUF block is 0x11 dwords higher on
-//! DCN 3.1.5. Every field mask used here is identical in both `_sh_mask.h`.
+//! DCN 3.1.2 and 3.1.5. Every field mask used here is identical across them.
 //!
 //! The split and the watermarks are global: they also serve any pipe the boot
 //! firmware left scanning out, which the single-plane mode math does not model.
@@ -59,7 +59,7 @@ const OTG_CONTROL: u64 = 0x1b41; // linux: mmOTG0_OTG_CONTROL
 const OTG_STRIDE: u64 = 0x80; // linux: mmOTG1_OTG_H_TOTAL - mmOTG0_OTG_H_TOTAL
 const OTG_MASTER_EN: u32 = 0x1; // linux: OTG0_OTG_CONTROL__OTG_MASTER_EN_MASK
 /// The highest DCN register this module touches, for the bank bound.
-const LAST_REG: u32 = (OTG_CONTROL + 3 * OTG_STRIDE) as u32;
+const LAST_REG: u32 = (OTG_CONTROL + 2 + 3 * OTG_STRIDE) as u32;
 /// `REG_WAIT(DCHUBBUB_DETn_CTRL, DETn_SIZE_CURRENT, size, 1000, 30)`.
 const DET_APPLY_POLLS: u32 = 30;
 /// `dcn314_resource.c` `minimum_z8_residency_time`, in µs: a Z8 enter
@@ -71,7 +71,7 @@ const DCN314_MIN_Z8_RESIDENCY_US: u32 = 2100; // linux: n/a (dcn314 debug_defaul
 /// 1280 on DCN 3.2.0 and 3.2.1 (`dcn32_fpu.c` / `dcn321_fpu.c`).
 fn crb_kbytes(profile: Profile) -> Option<u32> {
     match profile {
-        Profile::Dcn314 => Some(1792),
+        Profile::Dcn312 | Profile::Dcn314 | Profile::Dcn35 => Some(1792),
         Profile::Dcn315 => Some(1024),
         Profile::Dcn320 | Profile::Dcn321 => Some(1280),
         _ => None,
@@ -295,7 +295,7 @@ impl<I: Io> Engine<I> {
         self.access(|io| io.write(reg, (old & !mask) | (value & mask)))
     }
     fn crb(&self, reg: u64) -> u64 {
-        reg + if self.profile == Profile::Dcn315 {
+        reg + if matches!(self.profile, Profile::Dcn312 | Profile::Dcn315) {
             DCN315_CRB_SHIFT
         } else {
             0
@@ -303,6 +303,32 @@ impl<I: Io> Engine<I> {
     }
     fn det_ctrl(&self, pipe: u8) -> u64 {
         self.crb(DET0_CTRL) + u64::from(pipe)
+    }
+    fn det_mask(&self) -> u32 {
+        if self.profile == Profile::Dcn35 {
+            0x1f
+        } else {
+            DET_SIZE
+        }
+    }
+    fn otg_control(&self, pipe: u8) -> u64 {
+        OTG_CONTROL
+            + u64::from(pipe) * OTG_STRIDE
+            + if self.profile == Profile::Dcn35 { 2 } else { 0 }
+    }
+    /// DCN35 inserted USR_RETRAINING at 0x4ff and FCLK_CHANGE at 0x506.
+    /// Its sets consequently have eleven registers instead of nine.
+    fn watermark_reg(&self, reg: u64, set: u64) -> u64 {
+        if self.profile != Profile::Dcn35 {
+            return reg + set * SET_STRIDE;
+        }
+        let offset = match reg {
+            URGENCY => 1,
+            TRIP_TO_MEMORY | SR_ENTER | SR_ENTER_Z8 | SR_EXIT | SR_EXIT_Z8 | DRAM_CLK_CHANGE => 2,
+            FRAC_URG_BW_NOM | FRAC_URG_BW_FLIP => 3,
+            _ => 0,
+        };
+        reg + offset + set * 11
     }
     fn pipes(&self) -> u8 {
         self.profile.pipes()
@@ -312,11 +338,11 @@ impl<I: Io> Engine<I> {
     fn live_others(&mut self, pipe: u8) -> Result<alloc::vec::Vec<u32>, Error> {
         let mut out = alloc::vec::Vec::new();
         for other in (0..self.pipes()).filter(|p| *p != pipe) {
-            let control = self.read(OTG_CONTROL + u64::from(other) * OTG_STRIDE)?;
+            let control = self.read(self.otg_control(other))?;
             if control & OTG_MASTER_EN != 0 {
                 let det = self.read(self.det_ctrl(other))?;
                 out.try_reserve(1).map_err(|_| Error::Allocation)?;
-                out.push((det & DET_SIZE_CURRENT) >> DET_SIZE_CURRENT.trailing_zeros());
+                out.push((det >> DET_SIZE_CURRENT.trailing_zeros()) & self.det_mask());
             }
         }
         Ok(out)
@@ -329,18 +355,18 @@ impl<I: Io> Engine<I> {
         }
         let crb = crb_kbytes(self.profile).ok_or(Error::Unsupported)? / SEGMENT_KB;
         let new = segments(kbytes);
-        if new > DET_SIZE {
+        if new > self.det_mask() {
             return Err(Error::Invalid);
         }
         let mut total = new;
         for other in (0..self.pipes()).filter(|p| *p != pipe) {
-            total += self.read(self.det_ctrl(other))? & DET_SIZE;
+            total += self.read(self.det_ctrl(other))? & self.det_mask();
         }
         total += self.read(self.crb(COMPBUF_CTRL))? & COMPBUF_SIZE;
         if total > crb {
             return Err(Error::Invalid);
         }
-        self.update(self.det_ctrl(pipe), DET_SIZE, new)
+        self.update(self.det_ctrl(pipe), self.det_mask(), new)
     }
     /// `dcn31_wait_for_det_apply`: DETn_SIZE_CURRENT follows DETn_SIZE within
     /// 30 ms. Linux only logs a timeout; a DET that never changed is refused.
@@ -349,7 +375,9 @@ impl<I: Io> Engine<I> {
         let limit = self.io.wait_poll_limit();
         for _ in 0..limit.unwrap_or(DET_APPLY_POLLS) {
             let value = self.read(reg)?;
-            if (value & DET_SIZE_CURRENT) >> DET_SIZE_CURRENT.trailing_zeros() == value & DET_SIZE {
+            if (value >> DET_SIZE_CURRENT.trailing_zeros()) & self.det_mask()
+                == value & self.det_mask()
+            {
                 return Ok(());
             }
             if limit.is_some() {
@@ -384,7 +412,7 @@ impl<I: Io> Engine<I> {
         }
         let mut total = new;
         for pipe in 0..self.pipes() {
-            total += self.read(self.det_ctrl(pipe))? & DET_SIZE;
+            total += self.read(self.det_ctrl(pipe))? & self.det_mask();
         }
         if total > crb {
             return Err(Error::Invalid);
@@ -404,6 +432,9 @@ impl<I: Io> Engine<I> {
         refclk_mhz: u32,
         mode: Mode,
     ) -> Result<(), Error> {
+        if refclk_mhz == 0 {
+            return Err(Error::Invalid);
+        }
         let fields = [
             (
                 URGENCY,
@@ -446,15 +477,63 @@ impl<I: Io> Engine<I> {
         if fields.iter().any(|&(_, value, mask)| value > mask) {
             return Err(Error::Invalid);
         }
+        // DCN35 additionally protects fabric clock changes and DRAM user
+        // retraining. dcn35's bounding box has 24 us FCLK latency and 2 us
+        // retraining latency; CalculateWatermarksMALLUseAndDRAMSpeedChangeSupport
+        // adds urgent latency + its extra term (SMN latency is zero here).
+        let additional = if self.profile == Profile::Dcn35 {
+            Some([
+                (
+                    0x0506,
+                    cycles(
+                        wm.urgent_ns.checked_add(24_000).ok_or(Error::Invalid)?,
+                        refclk_mhz,
+                        DRAM_CLK_MASK,
+                    )?,
+                    DRAM_CLK_MASK,
+                ),
+                (
+                    0x04ff,
+                    cycles(
+                        wm.urgent_ns.checked_add(2_000).ok_or(Error::Invalid)?,
+                        refclk_mhz,
+                        URGENCY_MASK,
+                    )?,
+                    URGENCY_MASK,
+                ),
+            ])
+        } else {
+            None
+        };
+        let saturation = refclk_mhz.checked_mul(60).ok_or(Error::Invalid)?;
         for set in 0..SETS {
             for &(reg, value, mask) in &fields {
-                let reg = reg + set * SET_STRIDE;
+                let reg = self.watermark_reg(reg, set);
                 let value = match mode {
                     Mode::Exact => value,
                     Mode::Raise => value.max(self.read(reg)? & mask),
                 };
                 self.access(|io| io.write(reg, value))?;
             }
+        }
+        if let Some(additional) = additional {
+            for set in 0..SETS {
+                for (reg, value, mask) in additional {
+                    let reg = reg + set * 11;
+                    let value = match mode {
+                        Mode::Exact => value,
+                        Mode::Raise => value.max(self.read(reg)? & mask),
+                    };
+                    self.access(|io| io.write(reg, value))?;
+                }
+            }
+            // hubbub35_program_watermarks: arbitration saturation and QoS.
+            self.access(|io| io.write(0x04fa, saturation))?;
+            self.update(0x04f9, 0x7fc7_fc00, (0xff << 10) | (0xa << 22))?;
+            self.update(0x052a, 0xf000_0000, 0xf000_0000)?;
+            // force_usr_retraining_allow(false): leave gating to the newly
+            // programmed watermarks. Force bits are 8/9; 0/1 are status.
+            self.update(0x04fd, 0x300, 0)?;
         }
         if mode == Mode::Exact {
             // allow_self_refresh_control(!disable_stutter): neither forced.

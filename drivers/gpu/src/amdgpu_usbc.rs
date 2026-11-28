@@ -257,12 +257,27 @@ async fn edid(dmub: &mut Dmub, channel: Channel, instance: u8) -> Result<Vec<u8>
 
 pub(crate) async fn scan(dmub: &mut Dmub) -> Result<Vec<Sink>, Error> {
     let mut result = Vec::new();
+    let hdmi_pads = super::amdgpu::with_controller(|gpu| {
+        if !crate::amdgpu_dcn_profile::Profile::resolve(gpu).is_ok_and(|p| p.is_apu()) {
+            return 0;
+        }
+        gpu.vbios
+            .as_ref()
+            .and_then(|bios| crate::amdgpu_dcn_inventory::display_paths(gpu, bios.bytes()).ok())
+            .map_or(0xff, |paths| crate::amdgpu_apu_hdmi::hdmi_pads(&paths))
+    })
+    .unwrap_or(0);
     // DCN314 exposes four DPIAs (dcn314_resource.c), independently of the
     // number of NHI PCI functions or physical receptacles; DCN315 has none.
     // Native AUX channels are probed directly, without assuming an
     // HPD-to-DDC wiring map.
     for (channel, count) in [(Channel::Legacy, 6), (Channel::Dpia, dmub.dpias())] {
         for instance in 0..count {
+            // APU HDMI pads belong to the native I2C owner. HDMI has
+            // no DPCD, and an AUX probe must not reconfigure those pins.
+            if channel == Channel::Legacy && hdmi_pads & (1 << instance) != 0 {
+                continue;
+            }
             if channel == Channel::Dpia {
                 match dmub.hpd(instance, channel).await {
                     Ok(true) => {}
