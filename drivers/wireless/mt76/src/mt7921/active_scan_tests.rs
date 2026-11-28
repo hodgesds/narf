@@ -786,7 +786,7 @@ fn mt7925_foreground_scan_delivers_bss_and_orders_unified_commands() -> TestResu
     let sku = &frames[0].1[48..];
     let req = &frames[2].1[48..];
     if sku.len() != 502
-        || sku[4..8] != [1, 0, 52, 0]
+        || sku[4..8] != [1, 0, 0xf2, 0x01]
         || sku[12..15] != [1, 1, 1]
         || sku[16..18] != *b"US"
         || sku[52] != 6
