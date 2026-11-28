@@ -2461,8 +2461,17 @@ async fn arm_hdmi(display: &mut Display) {
         let Some(takeover) = takeover else {
             continue;
         };
+        let inherited = matches!(&takeover, Ok(Some(_)));
         let retired = match takeover {
-            Ok(Some(mut takeover)) => takeover.retire().await,
+            Ok(Some(mut takeover)) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: retiring inherited HDMI stream"
+                );
+                let result = takeover.retire().await;
+                let _ = writeln!(narf_console::Writer, "amdgpu: HDMI retirement: {result:?}");
+                result
+            }
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
@@ -2525,12 +2534,22 @@ async fn arm_hdmi(display: &mut Display) {
         })
         .flatten();
         let Some((mut pipeline, hdmi6g)) = built else {
+            if inherited {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: no replacement HDMI pipeline after inherited stream retirement"
+                );
+            }
             continue;
         };
         // Retry only after this sink disappears or its EDID changes. An
         // unchanged failure must not allocate another firmware DMA buffer.
         display.hdmi_attempt = Some((index, sink.edid.clone()));
         // start() retains a DMA clock table: on failure keep this owner.
+        let _ = writeln!(
+            narf_console::Writer,
+            "amdgpu: APU HDMI clock discovery starting"
+        );
         if let Err(error) = pipeline.start().await {
             let _ = writeln!(
                 narf_console::Writer,
@@ -2546,6 +2565,10 @@ async fn arm_hdmi(display: &mut Display) {
         })
         .flatten();
         let Some(platform) = platform else {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: APU HDMI platform inventory unavailable"
+            );
             display.retired_pipelines.push(pipeline);
             display.attempted = true;
             return;
@@ -2566,6 +2589,13 @@ async fn arm_hdmi(display: &mut Display) {
                 continue;
             }
             display.attempted = true;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: enabling APU HDMI {}x{} at {} kHz",
+                timing.h_active,
+                timing.v_active,
+                timing.pixel_clock_khz
+            );
             scanout.clear().await;
             let result = pipeline
                 .enable(
