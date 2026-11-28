@@ -422,39 +422,70 @@ fn firmware_tags(builder: &mut Multiboot2Builder<'_>) -> Result<(), LoadError> {
     Ok(())
 }
 
+// EFI_CONSOLE_OUT_DEVICE_GUID, used by Linux find_handle_with_primary_gop().
+#[uefi::proto::unsafe_protocol("d3b36f2c-d551-11d4-9a46-0090273fc14d")]
+struct ConsoleOutDevice;
+
 fn framebuffer_tag(builder: &mut Multiboot2Builder<'_>) -> Result<(), LoadError> {
-    let Ok(handle) = boot::get_handle_for_protocol::<GraphicsOutput>() else {
-        return Ok(());
-    };
-    let Ok(mut gop) = boot::open_protocol_exclusive::<GraphicsOutput>(handle) else {
-        return Ok(());
-    };
-    let mode = gop.current_mode_info();
-    // The current kernel ABI assumes BGRX; other layouts remain serial-only.
-    if mode.pixel_format() != PixelFormat::Bgr {
-        return Ok(());
+    let mut selected = None;
+    for handle in boot::find_handles::<GraphicsOutput>().unwrap_or_default() {
+        let params = boot::OpenProtocolParams {
+            handle,
+            agent: boot::image_handle(),
+            controller: None,
+        };
+        let Some(tag) = active_framebuffer(params) else {
+            continue;
+        };
+        // Console splitters can expose several GOPs. Prefer a real console
+        // output and retain the first usable framebuffer as the fallback.
+        if boot::test_protocol::<ConsoleOutDevice>(params).unwrap_or(false) {
+            selected = Some(tag);
+            break;
+        }
+        selected.get_or_insert(tag);
+    }
+    if let Some(tag) = selected {
+        builder.tag(8, &tag)?;
+    } else {
+        uefi::println!("NARF native EFI: no usable 32-bit BGR firmware framebuffer");
+    }
+    Ok(())
+}
+
+fn active_framebuffer(params: boot::OpenProtocolParams) -> Option<[u8; 30]> {
+    // SAFETY: the chainloader is suspended. Read only the current GOP mode
+    // and framebuffer metadata, without changing mode, touching pixels or
+    // invoking firmware callbacks while borrowing the protocol.
+    let mut gop = unsafe {
+        boot::open_protocol::<GraphicsOutput>(params, boot::OpenProtocolAttributes::GetProtocol)
+    }
+    .ok()?;
+    let mode = gop.get()?.current_mode_info();
+    let bgr_mask = mode.pixel_bitmask().is_some_and(|mask| {
+        mask.red == 0x00ff0000
+            && mask.green == 0x0000ff00
+            && mask.blue == 0x000000ff
+            && mask.reserved == 0xff000000
+    });
+    if mode.pixel_format() != PixelFormat::Bgr && !bgr_mask {
+        return None;
     }
     let (width, height) = mode.resolution();
-    let pitch = mode
-        .stride()
-        .checked_mul(4)
-        .and_then(|value| u32::try_from(value).ok())
-        .ok_or(LoadError::InvalidFirmwareTable)?;
-    let width = u32::try_from(width).map_err(|_| LoadError::InvalidFirmwareTable)?;
-    let height = u32::try_from(height).map_err(|_| LoadError::InvalidFirmwareTable)?;
+    let pitch = u32::try_from(mode.stride().checked_mul(4)?).ok()?;
+    let width = u32::try_from(width).ok()?;
+    let height = u32::try_from(height).ok()?;
     let mut framebuffer = gop.frame_buffer();
     let required = u64::from(height) * u64::from(pitch);
     let address = framebuffer.as_mut_ptr() as u64;
-    if pitch
-        < width
-            .checked_mul(4)
-            .ok_or(LoadError::InvalidFirmwareTable)?
-        || address.checked_add(required).is_none()
-        || height == 0
+    if address == 0
         || width == 0
+        || height == 0
+        || pitch < width.checked_mul(4)?
+        || address.checked_add(required).is_none()
         || required > framebuffer.size() as u64
     {
-        return Err(LoadError::InvalidFirmwareTable);
+        return None;
     }
     let mut tag = [0u8; 30];
     tag[..8].copy_from_slice(&address.to_le_bytes());
@@ -464,8 +495,7 @@ fn framebuffer_tag(builder: &mut Multiboot2Builder<'_>) -> Result<(), LoadError>
     tag[20] = 32;
     tag[21] = 1;
     tag[24..].copy_from_slice(&[16, 8, 8, 8, 0, 8]);
-    builder.tag(8, &tag)?;
-    Ok(())
+    Some(tag)
 }
 
 fn fatal_after_exit(message: &[u8]) -> ! {
