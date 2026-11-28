@@ -32,7 +32,12 @@ dest=$boot_dir$efi_path
 # This layout keeps the GRUB environment and the chainloaded image on one ESP.
 [[ -f $grub_env && -f $grub_cfg ]] || die "missing GRUB environment or configuration in $boot_dir/grub"
 boot_fs=$(findmnt -nro FSTYPE --mountpoint "$boot_dir")
-case "$boot_fs" in
+# Select NARF's offline update path for both FAT mount type spellings.
+esp_driver=$boot_fs
+if [[ $boot_fs == vfat && -d /proc/narf ]]; then
+    esp_driver=fat32
+fi
+case "$esp_driver" in
     vfat)
         [[ $(grub-probe --target=fs "$grub_env") == fat ]] || die 'GRUB does not see its environment on FAT'
         abstraction=$(grub-probe --target=abstraction "$grub_env")
@@ -107,7 +112,7 @@ install_narf_esp() (
             sync || rc=1
         fi
         if $detached; then
-            mount -t fat32 -o "$options" "$esp_device" "$boot_dir" || rc=1
+            mount -t "$boot_fs" -o "$options" "$esp_device" "$boot_dir" || rc=1
         fi
         rm -f -- "$work/original" "$work/next"
         rmdir -- "$work"
@@ -151,7 +156,7 @@ install_narf_esp() (
     if $moved; then mdel -i "$esp_device" "$backup"; fi
 )
 
-if [[ $boot_fs == fat32 ]]; then
+if [[ $esp_driver == fat32 ]]; then
     install_narf_esp
     printf 'Installed %s. Next GRUB boot: %s.\n' "$dest" "$entry"
     exit 0
