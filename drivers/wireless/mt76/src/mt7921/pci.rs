@@ -28,8 +28,8 @@ use narf_capabilities::{Cap, CapError, Write};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::mac;
+use super::pci_common::identify;
 pub(super) use super::pci_common::validate_probe_window;
-use super::pci_common::{chip_id_read, hw_bound_read, hw_rev_read};
 pub use super::pci_common::{firmware_blobs_for, l1_remap, name_for, ProbeError};
 use super::regs::*;
 
@@ -361,30 +361,8 @@ fn bring_up_current(
         "  mt7921: BAR0 mapped ({} bytes); reading identity",
         mmio_bar0.len
     );
-    // SAFETY: caller owns BAR0/latch; checked access validates every word.
-    // The PCI id selects the fixed table: the chip-id gate below has not
-    // run yet, so there is no effective id to pass here.
-    let chip_id = unsafe { chip_id_read(device.id.device, &mmio_bar0)? };
-    // SAFETY: same ownership and checked transaction.
-    let hw_rev = unsafe { hw_rev_read(device.id.device, &mmio_bar0)? };
-    // SAFETY: same ownership and checked transaction.
-    let bound = unsafe { hw_bound_read(device.id.device, &mmio_bar0)? };
-    if [chip_id, hw_rev, bound].contains(&u32::MAX) {
-        return Err(ProbeError::DeviceGone);
-    }
-    let raw_chip = (chip_id & 0xffff) as u16;
-    if !matches!(raw_chip, MTK_DEV_MT7961 | MTK_DEV_MT7922 | MTK_DEV_MT7920) {
-        return Err(ProbeError::UnsupportedChip);
-    }
-    let effective_did = if raw_chip == MTK_DEV_MT7961 && (bound & MT_HW_BOUND_DBDC) != 0 {
-        MTK_DEV_MT7920
-    } else {
-        raw_chip
-    };
-    let _ = writeln!(
-        narf_console::Writer,
-        "  mt7921: chip={raw_chip:04x} rev={hw_rev:#x}; taking driver ownership"
-    );
+    // SAFETY: this probe owns BAR0 and its selector with mastering parked.
+    let (effective_did, chip_id, chip_rev) = unsafe { identify(device.id.device, &mmio_bar0)? };
 
     // Linux mt7921_pci_probe performs firmware-own -> driver-own -> WFSYS
     // reset before DMA/firmware setup. Ownership failure must return before
@@ -397,15 +375,7 @@ fn bring_up_current(
     }
     // SAFETY: exclusive current invocation, verified BME-off, mapped control
     // window, and no published controller/transport or host DMA allocations.
-    match unsafe { mac::initialize_probe(&mmio_bar0, effective_did) } {
-        Ok(()) => {}
-        Err(mac::PowerError::Timeout) => return Err(ProbeError::DriverOwnTimeout),
-        Err(mac::PowerError::DeviceGone) => return Err(ProbeError::DeviceGone),
-        Err(mac::PowerError::InvalidWindow) => return Err(ProbeError::UnsupportedRegisterWindow),
-        Err(mac::PowerError::ResetRejected | mac::PowerError::ResetTimeout) => {
-            return Err(ProbeError::ResetFailed);
-        }
-    }
+    unsafe { mac::initialize_probe(&mmio_bar0, effective_did)? };
     let _ = writeln!(narf_console::Writer, "  mt7921: ownership and WFSYS ready");
 
     // Firmware payloads are not registered until Late init. The retained
@@ -416,7 +386,7 @@ fn bring_up_current(
         mmio_bar0,
         effective_did,
         chip_id,
-        chip_rev: (hw_rev & 0xff) as u8,
+        chip_rev,
         driver_owned: true,
         mac: mac_bytes,
     })

@@ -136,17 +136,11 @@ kernel_test_in!(
     smoke_mt7921_authored_tables_do_not_substitute_for_missing_payloads
 );
 
-/// MT7925 RAM image: same shape as `ram()`, but the trailer `chip_id`
-/// byte carries the MT7925 value. `0x25` is the low byte of `0x7925`,
-/// by the same convention as the `0x22` byte in `ram()` for MT7922 —
-/// a stated convention, NOT verified against a real MT7925 blob (the
-/// real-blob value is a hardware-validation item; see the MT7925
-/// programme record §5). `Firmware::prepare` does not gate on the
-/// trailer `chip_id` byte, so the 7925 value must be accepted exactly
-/// like the 7922 one.
+/// The NUC's MT7925 RAM image (build 20260813113118) has trailer byte
+/// 0x18. PCI and register identity select the transport independently.
 fn ram_mt7925() -> Vec<u8> {
     let mut bytes = ram();
-    bytes[88] = 0x25;
+    bytes[88] = 0x18;
     bytes
 }
 
@@ -164,7 +158,7 @@ fn smoke_mt7925_authored_ram_trailer_accepted_by_prepare() -> TestResult {
     }
     let bytes = ram_mt7925();
     let tail = parse_fw_trailer(&bytes).unwrap();
-    if tail.chip_id != 0x25
+    if tail.chip_id != 0x18
         || tail.eco_code != 1
         || tail.n_region != 2
         || tail.format_ver != 2

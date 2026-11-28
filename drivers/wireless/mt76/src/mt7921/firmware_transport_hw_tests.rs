@@ -88,7 +88,7 @@ fn rig_with(
         receive_epoch: 0,
         receive_open: false,
         p2p_capture: super::super::p2p_management_capture::Queue::new(),
-        rx: [
+        rx: vec![
             Ring::allocate_for(dma, RX_PRE, true, DEPTH)?,
             Ring::allocate_for(dma, RX_POST, true, DEPTH)?,
             Ring::allocate_for(dma, RX_DATA, true, DEPTH)?,
@@ -1463,6 +1463,13 @@ kernel_test_in!(
 /// `has_mcu_wa` and the 8-entry event ring (only MT7902 differs). Each ring
 /// is armed in every slot and programmed with its own descriptor count.
 fn mcu_rx_rings_are_sized_as_linux_mt7921_dma_init() -> TestResult {
+    for device in [0x7925, 0x0717] {
+        let layout = dma_layout(device);
+        if (layout.tx_wm, layout.rx_event, layout.rx_wa, layout.rx_data) != (0xd43f0, 512, 0, 1536)
+        {
+            return TestResult::Fail("MT7925 needs WM TX15 and two RX rings");
+        }
+    }
     for device in [0x0608u16, 0x0616, 0x7920, 0x7922, 0x7961] {
         let layout = dma_layout(device);
         if (layout.rx_event, layout.rx_wa, layout.rx_data) != (8, 512, 1536) {

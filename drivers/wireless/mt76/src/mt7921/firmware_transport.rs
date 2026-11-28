@@ -1519,6 +1519,7 @@ struct Region {
 /// Owned, fully validated firmware; preparation performs no device writes.
 #[derive(Clone, Debug)]
 pub struct Firmware {
+    connac3: bool,
     patch: Arc<[u8]>,
     ram: Arc<[u8]>,
     patch_regions: Vec<Region>,
@@ -1532,6 +1533,10 @@ pub struct Firmware {
 impl Firmware {
     /// Validate every table, range and mode before any firmware command.
     pub fn prepare(patch: &[u8], ram: &[u8]) -> Result<Self, Error> {
+        Self::prepare_for_chip(0, patch, ram)
+    }
+    fn prepare_for_chip(did: u16, patch: &[u8], ram: &[u8]) -> Result<Self, Error> {
+        let connac3 = super::regs::is_mt7925_did(did);
         if patch.len() > MAX_IMAGE || ram.len() > MAX_IMAGE {
             return Err(Error::InvalidFirmware);
         }
@@ -1618,7 +1623,11 @@ impl Firmware {
                     bytes: offset..next,
                 });
             } else if region.region_type == 2 {
-                station::validate_clc_tables(&ram[offset..next])?;
+                if connac3 {
+                    station::mt7925_clc_tables(&ram[offset..next], |_, _, _| Ok(()))?;
+                } else {
+                    station::validate_clc_tables(&ram[offset..next])?;
+                }
                 clc_regions.push(offset..next);
             }
             offset = next;
@@ -1627,6 +1636,7 @@ impl Firmware {
             return Err(Error::InvalidFirmware);
         }
         Ok(Self {
+            connac3,
             patch: patch.into(),
             ram: ram.into(),
             patch_regions,
@@ -1647,7 +1657,7 @@ impl Firmware {
         let (patch, ram) = super::pci::firmware_blobs_for(did);
         let patch = super::firmware_assets::load(auth, patch)?;
         let ram = super::firmware_assets::load(auth, ram)?;
-        Self::prepare(&patch, &ram)
+        Self::prepare_for_chip(did, &patch, &ram)
     }
     /// The same two files through the module's `Firmware` manifest cap
     /// (`narf_firmware_open`), under the built-in copy's 16 MiB bound.
@@ -1663,7 +1673,7 @@ impl Firmware {
         };
         let patch = read(patch)?;
         let ram = read(ram)?;
-        Self::prepare(&patch, &ram)
+        Self::prepare_for_chip(did, &patch, &ram)
     }
     /// Optional WM release metadata, retained from this immutable artifact.
     /// Missing metadata gives no CNM capability; malformed metadata remains
@@ -2426,12 +2436,12 @@ impl<B: Backend> Session<B> {
                 continue;
             }
             if cmd == 0x10 || cmd == 0x07 {
-                if !matches!(event[28], 1 | 4) || size + 24 < 33 {
+                if size + 24 < 33 || (!self.firmware.connac3 && !matches!(event[28], 1 | 4)) {
                     return Err(Error::MalformedEvent);
                 }
                 return Ok(event[32]);
             }
-            if size < 12 || event[28] != 1 {
+            if size < 12 || (!self.firmware.connac3 && event[28] != 1) {
                 return Err(Error::MalformedEvent);
             }
             return Ok(0);
@@ -2446,7 +2456,9 @@ impl<B: Backend> Session<B> {
             &mut body,
         )
         .ok_or(Error::Bounds)?;
-        let cmd = if matches!(region.addr, 0x200000 | 0x900000) {
+        let cmd = if matches!(region.addr, 0x200000 | 0x900000)
+            || (self.firmware.connac3 && region.addr == 0xe0002800)
+        {
             5
         } else {
             1
@@ -2492,13 +2504,17 @@ impl<B: Backend> Session<B> {
         self.backend.request_driver_own()?;
         self.wait(500, |b| b.driver_owned().map(|ready| ready.then_some(())))
             .await?;
-        self.stage(Stage::Restart);
-        self.command(4, &[1, 0, 0, 0], false).await?;
-        self.stage(Stage::RomReady);
-        self.wait(1000, |b| {
-            b.fw_state().map(|state| (state & 7 == 1).then_some(()))
-        })
-        .await?;
+        // MT7925 PCI has already reset WFSYS and reacquired ownership.
+        // mt7925e_mcu_init starts the ROM patch semaphore directly.
+        if !self.firmware.connac3 {
+            self.stage(Stage::Restart);
+            self.command(4, &[1, 0, 0, 0], false).await?;
+            self.stage(Stage::RomReady);
+            self.wait(1000, |b| {
+                b.fw_state().map(|state| (state & 7 == 1).then_some(()))
+            })
+            .await?;
+        }
         self.stage(Stage::PatchSemaphore);
         let sem = self.command(0x10, &1u32.to_le_bytes(), true).await?;
         let patch_already_loaded = sem == 1;
