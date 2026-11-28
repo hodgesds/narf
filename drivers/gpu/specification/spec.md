@@ -4107,6 +4107,12 @@ per-card qualified layouts; legacy Y remains absent on MTL.
 `intel_gpu_dmc::DmcPlatform` selects the DMC rules that a container is
 validated, loaded and verified under. `DmcFirmware::platform` records it.
 `parse_dmc_firmware` keeps the Gen12 behaviour unchanged.
+On Alder Lake-P/N (display 13), the probe selects the main program in
+`i915/adlp_dmc.bin` for the PCI display stepping. It validates the
+0x20000-byte per-program ceiling and the MMIO tables for pipes A–D at
+0x5F000 + 0x400 per pipe. Loading and disabling DMC hold all four pipe
+clocks ungated during programming and leave A/B ungated afterward
+(Wa_16015201720). Resume uses the original container and stepping.
 `parse_dmc_firmware_xelpdp` validates `MTL_DMC_FIRMWARE`
 (`i915/mtl_dmc.bin`) with a 0x7000-byte payload ceiling and a main table in
 0x8F000–0x8FFFF. It refuses a main payload outside 0x80000–0x8EFFF, accepts

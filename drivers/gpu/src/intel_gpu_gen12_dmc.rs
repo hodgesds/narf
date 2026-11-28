@@ -55,11 +55,10 @@
 
 use crate::intel_gpu_aux::MmioWindow;
 use crate::intel_gpu_dmc::{
-    load_program, parse_dmc_firmware, verify_loaded, DmcError, DmcId, DmcVerifyError,
-    DMC_MAX_FW_SIZE_GEN12,
+    load_program, parse_gen12_display, verify_loaded, DmcError, DmcId, DmcPlatform, DmcVerifyError,
 };
 use crate::intel_gpu_gt::Gen12Platform;
-use crate::intel_gpu_pm::{register_dmc_firmware, PmError};
+use crate::intel_gpu_pm::{register_dmc_for, PmError};
 use alloc::vec::Vec;
 use narf_capabilities::{Cap, Read};
 
@@ -206,22 +205,20 @@ fn open_firmware_blob<T>(
 pub fn load_from_bytes<M: MmioWindow + ?Sized>(
     mmio: &M,
     bytes: &[u8],
+    platform: DmcPlatform,
 ) -> Result<(u32, u8), DmcLoadError> {
-    let fw =
-        parse_dmc_firmware(bytes, b'*', b'*', DMC_MAX_FW_SIZE_GEN12).map_err(
-            |error| match error {
-                // `parse_for` reports a main-less container as
-                // `NoMainProgram`; surface it as the load error of the
-                // same name instead of burying it under `Parse` —
-                // otherwise the `has_main()` gate below is unreachable
-                // (a successful parse always carries a main program)
-                // and callers cannot tell "no main program" from a
-                // malformed container. All other parse refusals stay
-                // `Parse`.
-                DmcError::NoMainProgram => DmcLoadError::NoMainProgram,
-                error => DmcLoadError::Parse(error),
-            },
-        )?;
+    let fw = parse_gen12_display(bytes, platform).map_err(|error| match error {
+        // `parse_for` reports a main-less container as
+        // `NoMainProgram`; surface it as the load error of the
+        // same name instead of burying it under `Parse` —
+        // otherwise the `has_main()` gate below is unreachable
+        // (a successful parse always carries a main program)
+        // and callers cannot tell "no main program" from a
+        // malformed container. All other parse refusals stay
+        // `Parse`.
+        DmcError::NoMainProgram => DmcLoadError::NoMainProgram,
+        error => DmcLoadError::Parse(error),
+    })?;
     if !fw.has_main() {
         return Err(DmcLoadError::NoMainProgram);
     }
@@ -249,9 +246,37 @@ pub fn load_from_bytes<M: MmioWindow + ?Sized>(
 pub fn load_for_display<M: MmioWindow + ?Sized>(
     mmio: &M,
     family: Gen12Platform,
+    pci: Option<(u16, u8)>,
     authority: &Cap<narf_firmware::FirmwareRegistry, Read>,
 ) -> Result<DmcLoaded, DmcLoadError> {
-    let outcome = load_for_display_inner(mmio, family, authority);
+    let platform = match family {
+        Gen12Platform::AlderLakeN => DmcPlatform::AlderLakeP(if matches!(pci, Some((_, 0))) {
+            b'D'
+        } else {
+            b'?'
+        }),
+        Gen12Platform::AlderLakeP => {
+            // intel_display_device.c adl_p_steppings and RPL-P/U subplatforms.
+            // With no known stepping, only the generic firmware entry matches.
+            let step = match pci {
+                Some((0xa720 | 0xa721 | 0xa7a0 | 0xa7a1 | 0xa7a8..=0xa7ad, rev)) => {
+                    if rev <= 4 {
+                        b'E'
+                    } else {
+                        b'?'
+                    }
+                }
+                Some((_, 0)) => b'A',
+                Some((_, 1..=4)) => b'B',
+                Some((_, 5..=8)) => b'C',
+                Some((_, 9..=12)) => b'D',
+                _ => b'?',
+            };
+            DmcPlatform::AlderLakeP(step)
+        }
+        _ => DmcPlatform::Gen12,
+    };
+    let outcome = load_for_display_inner(mmio, family, platform, authority);
     log_load_outcome(&outcome, family);
     outcome
 }
@@ -259,6 +284,7 @@ pub fn load_for_display<M: MmioWindow + ?Sized>(
 fn load_for_display_inner<M: MmioWindow + ?Sized>(
     mmio: &M,
     family: Gen12Platform,
+    platform: DmcPlatform,
     authority: &Cap<narf_firmware::FirmwareRegistry, Read>,
 ) -> Result<DmcLoaded, DmcLoadError> {
     let names = dmc_firmware_names(family).ok_or(DmcLoadError::Unsupported)?;
@@ -267,18 +293,16 @@ fn load_for_display_inner<M: MmioWindow + ?Sized>(
         narf_firmware::FirmwareError::AuthorityRevoked => DmcLoadError::Revoked,
         error => DmcLoadError::Registry(error),
     })?;
-    let (version, programs) = load_from_bytes(mmio, view.bytes)?;
-    // The PM core reloads from the registered bytes at resume,
-    // so the copy must outlive this call — the same shape as
-    // i915 keeping the firmware in memory after init. Leaked
-    // once per boot, at most `DMC_MAX_FW_SIZE_GEN12` bytes.
+    let (version, programs) = load_from_bytes(mmio, view.bytes, platform)?;
+    // Resume reloads from this resident copy of the entire container,
+    // using the same platform and stepping as the initial probe.
     let mut owned = Vec::new();
     owned
         .try_reserve_exact(view.bytes.len())
         .map_err(|_| DmcLoadError::Allocation)?;
     owned.extend_from_slice(view.bytes);
     let resident: &'static [u8] = alloc::boxed::Box::leak(owned.into_boxed_slice());
-    let registered = register_dmc_firmware(resident).map_err(DmcLoadError::Register)?;
+    let registered = register_dmc_for(resident, platform).map_err(DmcLoadError::Register)?;
     debug_assert_eq!(registered, programs);
     Ok(DmcLoaded {
         name,
@@ -502,7 +526,7 @@ mod tests {
     fn smoke_gen12_dmc_load_from_bytes() -> TestResult {
         let io = RegFile::new();
         let blob = fixture_dmc_blob();
-        let (version, programs) = match load_from_bytes(&io, &blob) {
+        let (version, programs) = match load_from_bytes(&io, &blob, DmcPlatform::Gen12) {
             Ok(result) => result,
             Err(_) => {
                 return TestResult::Fail("fixture DMC blob refused at load");
@@ -576,7 +600,7 @@ mod tests {
         // before any register write.
         put32(&mut blob, 0, 0x08);
         if !matches!(
-            load_from_bytes(&io, &blob),
+            load_from_bytes(&io, &blob, DmcPlatform::Gen12),
             Err(DmcLoadError::Parse(DmcError::BadCssModuleType(0x08)))
         ) {
             return TestResult::Fail("corrupt CSS module type not refused as Parse");
@@ -588,7 +612,7 @@ mod tests {
         // writes either.
         let io = RegFile::new();
         if !matches!(
-            load_from_bytes(&io, &blob[..64]),
+            load_from_bytes(&io, &blob[..64], DmcPlatform::Gen12),
             Err(DmcLoadError::Parse(_))
         ) {
             return TestResult::Fail("truncated DMC blob not refused as Parse");
@@ -610,7 +634,7 @@ mod tests {
         // "DMC firmware main program not found" and loads
         // nothing.
         let blob = fixture_dmc_blob_with_main(false);
-        if load_from_bytes(&io, &blob) != Err(DmcLoadError::NoMainProgram) {
+        if load_from_bytes(&io, &blob, DmcPlatform::Gen12) != Err(DmcLoadError::NoMainProgram) {
             return TestResult::Fail("main-less DMC container not refused");
         }
         if !io.writes.borrow().is_empty() {

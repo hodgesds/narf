@@ -1459,7 +1459,7 @@ Public interface:
 - `set_dc_target(fw, DcTarget)` — RMW of `DC_STATE_EN`'s
   field; DC5/DC6 refused (`NoMainProgram`) with no main
   program loaded.
-- `intel_gpu_gen12_dmc::load_for_display(mmio, family,
+- `intel_gpu_gen12_dmc::load_for_display(mmio, family, pci_identity,
   authority)` — the probe-time wiring (`intel_dmc_init` +
   `dmc_load_work_fn`): resolves the platform blob name
   (TGL `i915/tgl_dmc_ver2_12.bin`, RKL
@@ -1469,7 +1469,8 @@ Public interface:
   its subplatform), fetches it from the firmware registry,
   parses/loads/verifies via the interface above, and
   registers the resident copy with the PM core for the
-  resume reload. Non-fatal: any failure only disables
+  resume reload. ADL-P/N uses the PCI device ID and revision to select
+  its display stepping for both loads. A failure disables
   runtime power management and the display still modesets.
   DG1 has no Gen12 modeset path and is not wired; with
   `narf.intel.dg1_kms=1` its firmware-lit Pipe A gets the
