@@ -132,9 +132,14 @@ pub unsafe extern "C" fn syscall_entry_x86_64() {
         // The user register file is preserved below before any scratch
         // register is reused. Offsets from the final UserState pointer are
         // +152 state, +160 kind (0 inactive, 1 PKRS, 2 CR3/PCID).
-        "sub rsp, 16",
+        // Eight extra bytes above the snapshot keep the 152-byte UserState
+        // 16-byte aligned before every Rust call (24 + 152 = 176).
+        "sub rsp, 24",
         "mov qword ptr [rsp], 0",
         "mov qword ptr [rsp + 8], 0",
+        // The parked-frame decoder uses the last word below stack_top to
+        // distinguish SYSCALL from a trap frame ending in a user SS.
+        "mov qword ptr [rsp + 16], 0",
 
         // Build a full `UserState` snapshot on the kernel stack.
         // Layout (low addr → high addr) from
@@ -243,9 +248,9 @@ pub unsafe extern "C" fn syscall_entry_x86_64() {
         "mov edi, dword ptr [rsp + 112]",      // syscall number (low 32 of rax slot)
         "mov rsi, rsp",                        // &UserState
 
-        // Pre-call rsp = kernel_stack_top - 152 = -152, which is
-        // 8-aligned; the call's push lands at -160 = 16-aligned,
-        // which is what SysV requires inside the callee.
+        // Pre-call rsp = kernel_stack_top - 176 is 16-byte aligned.
+        // The return-address push gives the callee RSP % 16 == 8,
+        // as required by SysV; aligned SIMD locals depend on this.
         "call {dispatch}",
 
         // After dispatch the SysV 16-byte struct return

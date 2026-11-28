@@ -463,13 +463,21 @@ pub fn set_task_kernel_stack(top: u64) {
 struct ApCpuBlock {
     gdt: [u64; GDT_ENTRIES],
     tss: Tss,
-    rsp0_stack: [u8; KERNEL_RSP0_BYTES],
+    rsp0_stack: KernelRsp0Stack,
     /// This AP's dedicated hardirq stack — genuinely per-CPU (lives in the
     /// per-AP leaked block, never shared with another CPU). See the
     /// shared-TSS/IST corruption lesson that motivated per-CPU AP stacks.
-    irq_stack: [u8; IRQ_STACK_BYTES],
-    ist_stacks: [[u8; IST_STACK_BYTES]; 4],
+    irq_stack: IrqStack,
+    ist_stacks: [IstStack; 4],
 }
+
+// Align the fields themselves: the packed 104-byte TSS leaves the next
+// byte-array field eight bytes off the ABI boundary even in an aligned block.
+const _: () = {
+    assert!(core::mem::offset_of!(ApCpuBlock, rsp0_stack) % 16 == 0);
+    assert!(core::mem::offset_of!(ApCpuBlock, irq_stack) % 16 == 0);
+    assert!(core::mem::offset_of!(ApCpuBlock, ist_stacks) % 16 == 0);
+};
 
 /// Install a per-AP GDT + TSS on the calling CPU. Allocates this AP's
 /// own `ApCpuBlock` (leaked — lives forever), points `TSS.rsp0` and
