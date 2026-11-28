@@ -109,7 +109,6 @@ pub(super) fn domain(channels: &[u8]) -> Vec<u8> {
 pub(super) fn power(permission: TxPermission, channels: &[u8], limit: i8, last: bool) -> Vec<u8> {
     let mut body = vec![0u8; 52];
     body[4..6].copy_from_slice(&1u16.to_le_bytes());
-    body[6..8].copy_from_slice(&52u16.to_le_bytes()); // firmware counts the fixed header only
     body[12] = channels.len() as u8;
     body[13] = permission.band().unwrap().scan_tag();
     body[14] = u8::from(last);
@@ -118,6 +117,10 @@ pub(super) fn power(permission: TxPermission, channels: &[u8], limit: i8, last: 
         body.push(channel);
         body.resize(body.len() + 449, limit as u8);
     }
+    // mt7925_mcu_rate_txpower_band (Linux 7.2.6 and newer): the TLV
+    // includes every channel row and excludes the four-byte UNI prefix.
+    let tlv_len = (body.len() - 4) as u16;
+    body[6..8].copy_from_slice(&tlv_len.to_le_bytes());
     body
 }
 
