@@ -348,12 +348,37 @@ jobs:
         run: packaging/test-secure-boot.sh
 
       - name: Native encrypted root (cryptsetup LUKS1/LUKS2)
+        id: native-luks
         if: matrix.arch == 'x86_64'
         run: |
           cargo narf build efi-image
           python3 packaging/test-native-luks.py \
             --kernel target/native-uefi-x86_64/kernel.elf \
             --initramfs target/native-uefi-x86_64/initramfs.cpio
+
+      # The guest serial log is the evidence that separates "the shell never
+      # ran the line" from "cat printed nothing" from "the guest panicked"
+      # in the luks1-unlock failure (22 sightings on main, all at
+      # test-native-luks.py:199 expect(PROOF)). Upload it even when the
+      # step fails — that is when it is needed.
+      - name: Upload native LUKS logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-luks-logs
+          path: target/native-luks-tests/
+          if-no-files-found: ignore
+
+      # One 300 s-deadline rerun of the failing case, only when the main
+      # LUKS step failed: if luks1-unlock passes with the longer deadline,
+      # the 180 s deadline itself is the suspect, not the unlock path.
+      - name: Native encrypted root, luks1-unlock at 300 s deadline (probe)
+        if: ${{ failure() && steps.native-luks.outcome == 'failure' }}
+        run: |
+          python3 packaging/test-native-luks.py \
+            --kernel target/native-uefi-x86_64/kernel.elf \
+            --initramfs target/native-uefi-x86_64/initramfs.cpio \
+            --case luks1-unlock --deadline 300
 
       # xAPIC fallback boot. With x2APIC masked off, every LAPIC access is
       # MMIO instead of an MSR — the path real Renoir/Phoenix firmware puts

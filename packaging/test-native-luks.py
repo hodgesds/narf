@@ -96,7 +96,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", required=True, type=pathlib.Path)
     parser.add_argument("--initramfs", required=True, type=pathlib.Path)
-    parser.add_argument("--case", choices=("all", "write"), default="all")
+    parser.add_argument("--case", choices=("all", "write", "luks1-unlock"), default="all")
+    parser.add_argument("--deadline", type=int, default=180,
+                        help="seconds per boot case before expect() gives up (default: 180)")
     firmware = os.environ.get("OVMF_CODE") or next((p for p in (
         "/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_CODE.fd",
         "/usr/share/edk2/x64/OVMF_CODE.fd", "/usr/share/edk2/OvmfX64/OVMF_CODE.fd")
@@ -156,7 +158,7 @@ def main():
             selector.register(process.stdout, selectors.EVENT_READ)
             received = bytearray()
             cursor = 0
-            deadline = time.monotonic() + 180
+            deadline = time.monotonic() + args.deadline
 
             def expect(marker):
                 nonlocal cursor
@@ -171,6 +173,16 @@ def main():
                             break
                         received.extend(block)
                         log_path.write_bytes(received)
+                # The guest serial log is uploaded as a CI artifact, but the
+                # tail belongs in the job log too: it is what separates "the
+                # shell never ran the line" from "cat printed nothing" from
+                # "the guest panicked". Redact the passphrase first — it must
+                # never be echoed into a log.
+                tail = bytes(received[-4096:])
+                for secret in (PASS, b"wrong-passphrase"):
+                    tail = tail.replace(secret, b"<redacted>")
+                print(f"{name}: missing {marker!r} after {args.deadline}s; "
+                      f"last {len(tail)} serial bytes:\n{tail!r}", flush=True)
                 raise RuntimeError(f"{name}: missing {marker!r}; see {log_path}")
 
             def send(data):
@@ -194,6 +206,13 @@ def main():
                     send(b"root\r")
                     expect(b"Password:")
                     send(b"narf\r")
+                    expect(b"narf>")
+                    # Prove the shell executes typed lines at all before
+                    # reading the proof file: `ls` is a shell builtin, so
+                    # a re-prompt here means the line reached the shell
+                    # (the `cat` read path is then the suspect); silence
+                    # here means the line never arrived.
+                    send(b"ls /\r")
                     expect(b"narf>")
                     send(b"cat /luks-proof\r")
                     expect(PROOF)
@@ -245,6 +264,10 @@ def main():
             boot_case("luks2-retry", "luks2", "retry")
             boot_case("luks2-cancel", "luks2", "cancel")
             boot_case("luks1-timeout", "luks1", "timeout")
+        elif args.case == "luks1-unlock":
+            disks["luks1"] = make_disk(work, "luks1", plaintext)
+            boot_case("luks1-unlock", "luks1", "unlock")
+            return
         plain_btrfs = work / "plain.btrfs"
         with plain_btrfs.open("wb") as output:
             output.truncate(128 * 1024**2)
