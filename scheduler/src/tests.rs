@@ -2258,6 +2258,8 @@ fn smoke_scheduler_deferred_as_teardown_runs_exit_mmap() -> TestResult {
     // One mapped 4 KiB region so `exit_mmap` has a real unmap to run.
     let frame = narf_memory::alloc_frame().expect("fixture frame");
     let phys = frame.start_address();
+    // SAFETY: `phys` is a freshly allocated frame owned by this test; its
+    // kernel direct-map pointer covers exactly the 4 KiB `write_bytes` fills.
     unsafe { core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), 0x5a, 4096) };
     old_mm
         .map_region(Region {
@@ -2268,6 +2270,7 @@ fn smoke_scheduler_deferred_as_teardown_runs_exit_mmap() -> TestResult {
         })
         .expect("map fixture region");
     let old_weak = Arc::downgrade(&old_mm);
+    // SAFETY: as above; this allocation produces a distinct live root.
     let replacement =
         Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc replacement AS"));
     let replacement_for_poll = Arc::clone(&replacement);
@@ -2352,6 +2355,8 @@ fn smoke_scheduler_deferred_as_teardown_falls_back_inline_when_bounded() -> Test
     let old_mm = Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc old AS"));
     let frame = narf_memory::alloc_frame().expect("fixture frame");
     let phys = frame.start_address();
+    // SAFETY: `phys` is a freshly allocated frame owned by this test; its
+    // kernel direct-map pointer covers exactly the 4 KiB `write_bytes` fills.
     unsafe { core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), 0x5a, 4096) };
     old_mm
         .map_region(Region {
@@ -2362,6 +2367,7 @@ fn smoke_scheduler_deferred_as_teardown_falls_back_inline_when_bounded() -> Test
         })
         .expect("map fixture region");
     let old_weak = Arc::downgrade(&old_mm);
+    // SAFETY: as above; this allocation produces a distinct live root.
     let replacement =
         Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc replacement AS"));
     let replacement_for_poll = Arc::clone(&replacement);
@@ -2454,6 +2460,8 @@ fn smoke_scheduler_deferred_as_teardown_falls_back_inline_when_node_under_low_wa
     let old_mm = Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc old AS"));
     let frame = narf_memory::alloc_frame().expect("fixture frame");
     let phys = frame.start_address();
+    // SAFETY: `phys` is a freshly allocated frame owned by this test; its
+    // kernel direct-map pointer covers exactly the 4 KiB `write_bytes` fills.
     unsafe { core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), 0x5a, 4096) };
     old_mm
         .map_region(Region {
@@ -2464,6 +2472,7 @@ fn smoke_scheduler_deferred_as_teardown_falls_back_inline_when_node_under_low_wa
         })
         .expect("map fixture region");
     let old_weak = Arc::downgrade(&old_mm);
+    // SAFETY: as above; this allocation produces a distinct live root.
     let replacement =
         Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc replacement AS"));
     let replacement_for_poll = Arc::clone(&replacement);
