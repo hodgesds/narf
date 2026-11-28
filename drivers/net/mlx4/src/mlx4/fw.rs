@@ -123,7 +123,9 @@ pub struct DevCap {
     /// so the minimum legal value maps to 1 MiB.
     pub log2_uar_sz: u8,
     /// Number of firmware-reserved UAR pages at the low end of the UAR
-    /// region; the driver's own doorbell UAR is the first page past them.
+    /// region. CQ/send UAR allocation must also skip the first 128
+    /// hardware pages reserved for EQ doorbells (Linux
+    /// `mlx4_get_num_reserved_uar`), independently of this field.
     pub reserved_uars: u8,
 }
 

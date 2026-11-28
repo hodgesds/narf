@@ -66,8 +66,11 @@ The kernel wire-format tests cover:
 ## Silicon validation (open)
 
 The wire encodings are unit-validated, and the resource numbers are now
-derived from `QUERY_DEV_CAP` rather than hardcoded: the driver's doorbell
-UAR page is the first page past `reserved_uars`; the EQ/CQ/QP/MPT numbers
+derived from `QUERY_DEV_CAP` rather than hardcoded: with 4-KiB UAR pages,
+the driver's CQ/send doorbell page is `max(128, reserved_uars)`, following
+Linux `mlx4_get_num_reserved_uar` and `mlx4_set_num_reserved_uars`. The
+first 128 hardware UAR pages are reserved for EQ doorbells independently
+of the firmware reservation. The EQ/CQ/QP/MPT numbers
 and the MTT base sit at the first index past each resource's reserved
 range; and the ICM context tables are sized to cover `reserved + 1` so
 those objects always fit.
@@ -86,6 +89,14 @@ caps, and a CQ failure records the object numbers, DMA addresses, exact CQ
 mailbox words and ICM layout so the next hardware log can distinguish the
 remaining resource and translation hypotheses. No recovery retry or reset
 is attempted after this failure.
+
+The captured CQ used `uar=2`, matching the firmware's reported reservation
+but falling inside the EQ-only UAR range. CQ/QP contexts and the send
+doorbell now use page 128 on this card. The module model rejects a CQ in
+the EQ-only range and checks both queue contexts and the actual send MMIO
+address; it fails with the old allocator. This corrects a Linux-reference
+mismatch, but resolving the physical `SW2HW_CQ` failure and working traffic
+remain unconfirmed until the next hardware test.
 
 The following still require confirmation on a ConnectX-3 card at boot
 (QEMU cannot exercise them):

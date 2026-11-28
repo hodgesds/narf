@@ -43,6 +43,7 @@ pub struct Model {
     pub auto_tx: bool,
     pub mtt: BTreeMap<u64, u64>,
     pub cq_cpu: usize,
+    pub cq_context: Vec<u8>,
     pub wq_cpu: usize,
     pub qp_context: Vec<u8>,
 }
@@ -103,22 +104,29 @@ impl Model {
             out[6..8].copy_from_slice(&36u16.to_be_bytes());
         }
         if op == 3 {
-            out[0x11] = 12;
-            out[0x13] = 20;
-            out[0x19] = 16;
-            out[0x1b] = 20;
-            out[0x1d] = 20;
-            out[0x1f] = 8;
+            // MT27500 / firmware 2.36.5000 capabilities captured on hardware.
+            out[0x11] = 14;
+            out[0x12] = 6;
+            out[0x13] = 24;
+            out[0x19] = 22;
+            out[0x1a] = 7;
+            out[0x1b] = 24;
+            out[0x1d] = 24;
+            out[0x1e] = 3;
+            out[0x1f] = 9;
             out[0x20] = 6 << 4; // 64 reserved MTT entries, each eight bytes.
+            out[0x22] = 8;
             out[0x37] = 1;
+            out[0x48] = 2 << 4; // Physical MT27500 reports two firmware UARs.
+            out[0x49] = 2; // 4 MiB UAR region, with 4-KiB pages.
             for (off, size) in [
                 (0x80, 32u16),
                 (0x82, 256),
-                (0x84, 64),
+                (0x84, 1),
                 (0x86, 64),
-                (0x88, 64),
-                (0x8a, 64),
-                (0x8e, 32),
+                (0x88, 128),
+                (0x8a, 128),
+                (0x8e, 64),
                 (0x90, 8),
                 (0x92, 64),
             ] {
@@ -165,6 +173,16 @@ impl Model {
             }
             if op == 0x16 {
                 let bytes = core::slice::from_raw_parts(self.ptr(input), 64);
+                self.cq_context = bytes.to_vec();
+                // Linux mlx4_get_num_reserved_uar / mlx4_set_num_reserved_uars:
+                // the first 128 hardware UAR pages carry EQ doorbells, even
+                // when QUERY_DEV_CAP reports only two firmware-reserved pages.
+                let uar = be32(&bytes[0x0c..0x10]) & 0x00ff_ffff;
+                if uar < 128 {
+                    self.regs
+                        .insert((1, 0x80698), ((word & (1 << 21)) | (1 << 24)).to_be());
+                    return;
+                }
                 let mtt = (u64::from(bytes[0x1b]) << 32) | u64::from(be32(&bytes[0x1c..0x20]));
                 let Some(&page) = self.mtt.get(&mtt) else {
                     // A CQ cannot be initialized without a mapped buffer.

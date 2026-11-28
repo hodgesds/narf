@@ -18,6 +18,16 @@ fn module_native_mtt_large_firmware_packets_and_stalled_commands() {
         assert!(m.freed > 33, "completed command mailboxes must be freed");
         assert!(m.rx.is_empty(), "empty CQ must not fabricate packets");
         assert_eq!(
+            hw::be32(&m.cq_context[0x0c..]) & 0x00ff_ffff,
+            128,
+            "CQ must skip all EQ doorbell pages, not just firmware's two UARs"
+        );
+        assert_eq!(
+            hw::be32(&m.qp_context[0x0c..]) & 0x00ff_ffff,
+            128,
+            "QP context must use the same non-EQ UAR as the CQ"
+        );
+        assert_eq!(
             m.mtt.keys().copied().collect::<std::vec::Vec<_>>(),
             [512, 520, 528],
             "EQ, CQ and QP translations follow 64 reserved eight-byte entries"
@@ -31,6 +41,11 @@ fn module_native_mtt_large_firmware_packets_and_stalled_commands() {
     assert_eq!(hw::transmit(1, &frame), 0);
     {
         let m = hw::MODEL.lock().unwrap();
+        assert_eq!(
+            m.reg(3, 128 * 4096 + 0x14).swap_bytes(),
+            hw::be32(&m.qp_context[0x10..]) << 8,
+            "send doorbell must be written on the QP's non-EQ UAR page"
+        );
         // Linux SQ stride > RQ stride: SQ first, RQ at 16 * 64.
         // SAFETY: the test owns the model and its mapped DMA allocations; pointers and sizes refer to live buffers.
         let sq = unsafe { core::slice::from_raw_parts(m.wq_cpu as *const u8, 32) };

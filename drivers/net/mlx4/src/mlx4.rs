@@ -287,8 +287,8 @@ pub struct Mlx4Eth {
     dev_cap: fw::DevCap,
     fw_info: fw::FwInfo,
     mtt_entry_sz: u16,
-    /// BAR2 UAR page index the driver rings its doorbells through — the
-    /// first page past the firmware-reserved UARs (`QUERY_DEV_CAP`).
+    /// BAR2 UAR page index for CQ and send doorbells, past both the
+    /// firmware reservation and the first 128 EQ-only hardware pages.
     uar_index: u32,
     #[cfg(feature = "builtin")]
     pub addr: narf_bus::BusAddr,
@@ -730,9 +730,12 @@ impl Mlx4Eth {
             d.fw_info = fw_info;
             d.dev_cap = dev_cap;
             d.mtt_entry_sz = dev_cap.mtt_entry_sz.max(8);
-            // Driver doorbell UAR + MTT bump base live past the
-            // firmware-reserved ranges.
-            d.uar_index = u32::from(dev_cap.reserved_uars);
+            // Linux mlx4_get_num_reserved_uar / mlx4_set_num_reserved_uars:
+            // hardware UAR pages 0..128 hold EQ doorbells, independently of
+            // QUERY_DEV_CAP's firmware reservation. We always configure
+            // 4-KiB UAR pages, so the first CQ/send page is at least 128.
+            d.uar_index = u32::from(dev_cap.reserved_uars).max(128);
+            // MTT bump base lives past the firmware-reserved entries.
             *d.next_mtt.lock() = 1u64 << dev_cap.log2_rsvd_mtts;
             d._fw_area.lock().extend(fw_area);
             d._icm.lock().extend(icm_aux);
