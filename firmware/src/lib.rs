@@ -15,11 +15,11 @@
 //!
 //! ## Sources
 //!
-//! Three population paths, walked in priority order at lookup time:
-//! in-tree fallback (lowest, registered at `register_initcalls`),
-//! initramfs unpack (mid, written into the registry by the boot
-//! path at `Stage::Late`), and hot-install (highest, via
-//! `install()` cap-gated on `Cap<FirmwareRegistry, Write>`).
+//! The in-tree fallback has the lowest priority. The initramfs scan
+//! at `Stage::Fs` makes boot firmware available before PCI probing.
+//! The root filesystem can override those entries at `Stage::Late`.
+//! Blobs installed through `install()` with `Cap<FirmwareRegistry, Write>`
+//! take precedence over all boot sources.
 //!
 //! Signature verification uses `narf-crypto`. Deployment public keys
 //! are embedded through `NARF_FIRMWARE_TRUSTED_KEYS` and registered
@@ -150,7 +150,7 @@ pub struct BlobIdentity {
 pub enum BlobSource {
     /// `register_initcalls` time; an `include_bytes!` blob.
     InTree,
-    /// `Stage::Late` initramfs unpack (firmware-scan-initramfs).
+    /// `Stage::Fs` initramfs scan (firmware-scan-initramfs).
     Initramfs,
     /// `Stage::Late` root-partition scan (firmware-scan-rootfs).
     /// Registered AFTER `root-mount-auto`; a Rootfs entry for the
@@ -412,12 +412,12 @@ pub fn register_in_tree_bundle(blobs: &[(&'static str, &'static [u8])]) {
     }
 }
 
-/// Stage::Subsys + Stage::Late initcalls for this crate.
+/// Register firmware initcalls for the staged boot sources.
 ///
 /// `Stage::Subsys` slot reserved for build profiles that ship
 /// kernel-baked vendor firmware images via `register_in_tree_bundle`.
 ///
-/// Two `Stage::Late` slots implement the Linux hybrid firmware model:
+/// The initramfs and root partition populate the registry in boot order:
 ///
 /// - `firmware-scan-initramfs`: scans the multiboot2 initramfs for
 ///   `firmware/*` entries (populated only when `--initramfs-firmware`
@@ -438,7 +438,7 @@ pub fn register_initcalls() {
     register_initramfs_scan_initcall();
 }
 
-/// Register the `firmware-scan-initramfs` initcall at `Stage::Late`.
+/// Register the staged CPIO scan before PCI drivers request firmware at Device.
 pub fn register_initramfs_scan_initcall() {
     use narf_init::{InitResult, Stage};
     // Install image-owned trust roots before an in-tree registration or
@@ -446,11 +446,11 @@ pub fn register_initramfs_scan_initcall() {
     signature::install_build_trusted_signers();
     narf_init::register(Stage::Subsys, "firmware-init", || InitResult::Ok);
 
-    // ── firmware-scan-initramfs (Stage::Late, registered first) ────
+    // Linux populates initramfs at rootfs_initcall, before device_initcall.
     // Linux convention: initramfs holds only what must be available
     // BEFORE root mounts (CPU microcode, early-FB GPU firmware, storage
     // controller quirk blobs). Default builds carry zero firmware here.
-    narf_init::register(Stage::Late, "firmware-scan-initramfs", || {
+    narf_init::register(Stage::Fs, "firmware-scan-initramfs", || {
         // The staged initramfs lives in `narf-initramfs` (spec §6
         // step-2 consolidation). When the boot path stages one,
         // we pick up `firmware/*` entries; otherwise no-op.
@@ -520,7 +520,7 @@ pub fn register_rootfs_scan_initcall() {
     });
 }
 
-/// Stage an initramfs for the Stage::Late firmware scanner.
+/// Stage an initramfs for the Stage::Fs firmware scanner.
 ///
 /// Deprecated: thin shim around `narf_initramfs::install`. New
 /// callers should reach `narf-initramfs` directly so the eventual
