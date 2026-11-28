@@ -490,8 +490,10 @@ impl<I: Io> Engine<I> {
     /// early in Linux, which this owner does not model — the caller
     /// reports MGCG parts as unsupported until that branch is grounded).
     async fn disable_clock_gating(&mut self) -> Result<(), Error> {
-        // CGC_CTRL: clear DYN_CLOCK_MODE, set DLY_TIMER=1, OFF_DELAY=4.
-        self.set(CGC_CTRL, 0x1, CGC_CTRL_VALUE)?;
+        // Linux clears DYN_CLOCK_MODE and ORs the delay bits, preserving
+        // everything else. Include every bit we set in the readback mask;
+        // a mask of only DYN_CLOCK_MODE can never read back 0x104.
+        self.set(CGC_CTRL, 0x1 | CGC_CTRL_VALUE, CGC_CTRL_VALUE)?;
         self.set(CGC_GATE, CGC_GATE_CLEAR, 0)?;
         self.wait(CGC_GATE, u32::MAX, 0).await?;
         self.set(CGC_CTRL, CGC_CTRL_MODE_CLEAR, 0)?;
