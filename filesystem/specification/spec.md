@@ -230,8 +230,8 @@ mapping. In root-ro/root-rw policy, selection uses the outer container UUID
 and block verifies the exact backing registration before designation.
 `RootMountError::LuksMapping(BlockIoError)` reports a name collision or a
 backing registration that changed while the decrypted view was installed.
-Root-policy mounts always use the named constructor, including a default
-`root-rw` without `rootflags`, so a refused writable mount cannot silently
+Selected ext4/Btrfs roots always use the named constructor, including a
+default writable boot without `rootflags`, so a refused writable mount cannot silently
 become a read-only root through the generic factory.
 Opting into `rd.luks.key` or `rd.luks.prompt` requires an explicit valid root
 selector; a failed selected-root mount is fatal, rather than returning to
@@ -247,16 +247,29 @@ The upper inherits the lower root's owner and mode, is limited by the normal
 tmpfs policy (half of managed RAM by default), and is discarded at shutdown.
 `RootMountError::TmpfsOverlay` reports failure to construct that session view.
 
-With `narf.rootlog` on a designated writable Btrfs root, the kernel creates
+Normal installed-root boots mount the real root read/write. Selecting an
+installed init does not implicitly enable an overlay under the default
+`narf.disks=all` policy. An explicit `ro` mounts the real root read-only;
+`narf.disks=root-ro` selects the read-only lower with a session overlay.
+Every selected root is checked for an ESP entry in `/etc/fstab`, including
+under the default policy. When present, early boot leaves the installed
+system's ESP mount to init instead of mounting over its `/boot`. The
+installed init applies the remaining fstab mounts normally.
+
+On a writable Btrfs or ext4 root, the kernel creates by default
 a fresh mode-0600 `/var/log/narf-boot-NNNN.log` in the mounted subvolume.
+`narf.rootlog=off` (also `0` or `false`) disables this; the historic bare
+`narf.rootlog` flag remains accepted. Read-only roots and session overlays
+never start the persistent writer.
 It commits the filename and buffered kernel messages before returning from
-the root mount. The boot thread checkpoints the file before each remaining
-initcall and before publishing the installed PID 1. A kernel task, which
+the root mount. The optional bare `narf.rootlog` flag additionally checkpoints
+the file before each remaining initcall and before publishing the installed
+PID 1. A kernel task, which
 may run on any CPU so the log outlives a stalled boot CPU, appends and
 syncs new records once per second, up to 4 MiB per boot. The root must contain
 the `var/log` directories. A logging failure is reported to the console and
 boot continues. If the kernel stops before mounting the root, it cannot
-create the file. The panic handler does not enter Btrfs transactions.
+create the file. The panic handler does not enter filesystem transactions.
 
 ### 3.0c System-wide sync
 

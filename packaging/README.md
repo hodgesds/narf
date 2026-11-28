@@ -259,3 +259,18 @@ not a passing rejection. Logs and a JSON report remain under
 `packaging/test-native-luks.py` boots real cryptsetup-generated LUKS1/LUKS2
 regular-file fixtures, including serial unlock/retry/cancel/timeout; see the
 native EFI guide for invocation and physical-machine acceptance.
+
+`packaging/test-native-root-defaults.py` boots an installed-init syscall
+fixture on disposable ext4 images. It verifies that default boots persist
+both user writes and `/var/log/narf-boot-0001.log`, that `ro` leaves the
+entire image unchanged, and that `narf.rootlog=off` disables only logging:
+
+```sh
+python3 packaging/test-native-root-defaults.py \
+  --kernel target/x86_64-unknown-none/release/narf-frame \
+  --initramfs target/native-uefi-x86_64/initramfs.cpio \
+  --ovmf /usr/share/edk2-ovmf/OVMF_CODE.fd
+```
+
+Use a kernel built with `boot-init`; logs and results are saved under
+`target/native-root-defaults/`.

@@ -799,9 +799,8 @@ pub(crate) struct GrubImageArgs {
     #[command(flatten)]
     build: BuildArgs,
 
-    /// Leave `narf.disks=boot-only` off the generated GRUB and Limine
-    /// command lines, so every disk of the machine is writable. Never use
-    /// this on a machine whose internal disks hold data you want to keep.
+    /// Legacy option: omit the explicit default `narf.disks=all` token.
+    /// Disks are writable by default with or without this option.
     #[arg(long)]
     allow_all_disks: bool,
 
@@ -809,9 +808,9 @@ pub(crate) struct GrubImageArgs {
     /// NARF's own userspace, under a root disk policy: `root-ro` (nothing is
     /// writable; a tmpfs overlay gives a writable view) or `root-rw` (ONLY
     /// the partition whose filesystem UUID is `--root-uuid` is written;
-    /// every other disk and partition, its ESP included, stays read-only).
+    /// its verified ESP is also writable; other devices stay read-only).
     /// Emits `narf.disks=<mode> root=UUID=<uuid> rootflags=<flags>
-    /// init=/usr/lib/systemd/systemd`. Without it the default (`boot-only`) is unchanged.
+    /// init=/usr/lib/systemd/systemd`. With --root-uuid, defaults to root-rw.
     #[arg(
         long,
         value_enum,
@@ -822,11 +821,11 @@ pub(crate) struct GrubImageArgs {
 
     /// Filesystem UUID of the installed root (`blkid -s UUID -o value
     /// /dev/<root partition>`, or the `UUID=` of `/` in its fstab).
-    #[arg(long, requires = "root_policy")]
+    #[arg(long, conflicts_with = "allow_all_disks")]
     root_uuid: Option<String>,
 
     /// `rootflags=` for the installed root (the btrfs subvolume of `/`).
-    #[arg(long, default_value = "subvol=/@", requires = "root_policy")]
+    #[arg(long, default_value = "subvol=/@", requires = "root_uuid")]
     rootflags: String,
 
     /// Persistent boot log: add `narf.bootlog=<token>`, so NARF writes its
@@ -845,11 +844,18 @@ pub(crate) struct GrubImageArgs {
     cmdline_extra: Vec<String>,
 }
 
+impl GrubImageArgs {
+    fn installed_root_policy(&self) -> Option<RootPolicy> {
+        self.root_policy
+            .or_else(|| self.root_uuid.as_ref().map(|_| RootPolicy::RootRw))
+    }
+}
+
 /// Installed-root bundles include boot-init for direct PID 1 launch and the
 /// cgroup support required by the default systemd selection.
 fn grub_image_build_args(grub: &GrubImageArgs) -> BuildArgs {
     let mut build = grub.build.clone();
-    if grub.root_policy.is_some() {
+    if grub.installed_root_policy().is_some() {
         configure_distro_pid1_build(&mut build, false);
     }
     build
@@ -953,7 +959,7 @@ fn grub_image_cmdline(cmdline: &str, grub: &GrubImageArgs) -> Result<String> {
 pub(crate) const NO_ZRAM_ARG: &str = "systemd.zram=0";
 
 fn grub_image_policy_cmdline(cmdline: &str, grub: &GrubImageArgs) -> Result<String> {
-    let Some(policy) = grub.root_policy else {
+    let Some(policy) = grub.installed_root_policy() else {
         return Ok(cmdline_with_disk_policy(cmdline, grub.allow_all_disks));
     };
     let uuid = canonical_fs_uuid(grub.root_uuid.as_deref().unwrap_or_default())?;
@@ -994,10 +1000,8 @@ fn grub_image_policy_cmdline(cmdline: &str, grub: &GrubImageArgs) -> Result<Stri
     })
 }
 
-/// `cmdline` with the host-install disk policy applied: `narf.disks=boot-only`
-/// appended unless `allow_all_disks` (or the line already names a policy).
-/// Every generator of media meant for a real machine goes through this, as
-/// `usb-image` does; the kernel's own default (`all`) is kept for QEMU.
+/// Host-install images use the kernel's writable default. Explicit policies
+/// are preserved; removable-media images select boot-only separately.
 fn cmdline_with_disk_policy(cmdline: &str, allow_all_disks: bool) -> String {
     let cmdline = cmdline.trim();
     if allow_all_disks
@@ -1008,9 +1012,9 @@ fn cmdline_with_disk_policy(cmdline: &str, allow_all_disks: bool) -> String {
         return cmdline.to_string();
     }
     if cmdline.is_empty() {
-        usb_image::BOOT_ONLY_ARG.to_string()
+        "narf.disks=all".to_string()
     } else {
-        format!("{cmdline} {}", usb_image::BOOT_ONLY_ARG)
+        format!("{cmdline} narf.disks=all")
     }
 }
 
@@ -1100,29 +1104,33 @@ mod disk_policy_tests {
     use super::*;
 
     #[test]
-    fn host_install_cmdline_defaults_to_boot_only() {
-        assert_eq!(cmdline_with_disk_policy("", false), "narf.disks=boot-only");
+    fn host_install_cmdline_defaults_to_writable_disks() {
+        assert_eq!(cmdline_with_disk_policy("", false), "narf.disks=all");
         assert_eq!(
             cmdline_with_disk_policy(" quiet root=PARTLABEL=NARF_ROOT", false),
-            "quiet root=PARTLABEL=NARF_ROOT narf.disks=boot-only"
+            "quiet root=PARTLABEL=NARF_ROOT narf.disks=all"
         );
         assert_eq!(cmdline_with_disk_policy("quiet", true), "quiet");
         assert_eq!(
             cmdline_with_disk_policy("narf.disks=all", false),
             "narf.disks=all"
         );
+        for policy in ["boot-only", "root-ro", "root-rw"] {
+            let line = format!("narf.disks={policy}");
+            assert_eq!(cmdline_with_disk_policy(&line, false), line);
+        }
     }
 
     #[test]
-    fn grub_image_limine_conf_gets_boot_only() {
+    fn grub_image_limine_conf_gets_writable_default() {
         let without = "/NARF\n    protocol: multiboot2\n    path: boot():/boot/narf-frame\n    module_path: boot():/boot/initramfs.cpio\n";
         let got = limine_conf_with_disk_policy(without, false);
-        assert!(got.contains(
-            "    path: boot():/boot/narf-frame\n    kernel_cmdline: narf.disks=boot-only\n"
-        ));
+        assert!(
+            got.contains("    path: boot():/boot/narf-frame\n    kernel_cmdline: narf.disks=all\n")
+        );
         let with = "/NARF\n    path: boot():/boot/narf-frame\n    kernel_cmdline: amdgpu.native_display=1\n";
         let got = limine_conf_with_disk_policy(with, false);
-        assert!(got.contains("    kernel_cmdline: amdgpu.native_display=1 narf.disks=boot-only\n"));
+        assert!(got.contains("    kernel_cmdline: amdgpu.native_display=1 narf.disks=all\n"));
         assert_eq!(got.matches("kernel_cmdline").count(), 1);
         assert_eq!(limine_conf_with_disk_policy(without, true), without);
     }
@@ -1159,7 +1167,7 @@ mod disk_policy_tests {
         let plain = grub(&["--bootlog-token", tok]);
         assert_eq!(
             grub_image_cmdline("", &plain).unwrap(),
-            format!("narf.disks=boot-only narf.bootlog={tok} console=ttyS0 console=tty0")
+            format!("narf.disks=all narf.bootlog={tok} console=ttyS0 console=tty0")
         );
         assert!(grub_image_cmdline(&format!("narf.bootlog={tok}"), &plain).is_err());
         assert!(grub_image_cmdline("", &grub(&["--bootlog-token", "short"])).is_err());
@@ -1179,6 +1187,14 @@ mod disk_policy_tests {
     fn grub_image_root_policy_emits_the_installed_root_cmdline() {
         const UUID: &str = "653602c3-cd42-420e-95ef-4c4033d17b56";
         let rw = grub(&["--root-policy", "root-rw", "--root-uuid", UUID]);
+        let default = grub(&["--root-uuid", UUID]);
+        assert_eq!(
+            grub_image_cmdline("", &default).unwrap(),
+            grub_image_cmdline("", &rw).unwrap()
+        );
+        let features = grub_image_build_args(&default).features;
+        assert!(features.split(',').any(|f| f == "boot-init"));
+        assert!(features.split(',').any(|f| f == "cgroup-all"));
         assert_eq!(
             grub_image_cmdline("", &rw).unwrap(),
             format!(
@@ -1201,15 +1217,15 @@ mod disk_policy_tests {
                  rootflags=subvol=/@,noatime init=/usr/lib/systemd/systemd systemd.zram=0 console=ttyS0 console=tty0"
             )
         );
-        // No default change: without --root-policy the boot-only line stays.
+        // The normal image uses the writable kernel default.
         assert_eq!(
             grub_image_cmdline("", &grub(&[])).unwrap(),
-            "narf.disks=boot-only console=ttyS0 console=tty0"
+            "narf.disks=all console=ttyS0 console=tty0"
         );
         // A console= the caller chose replaces the display-first pair.
         assert_eq!(
             grub_image_cmdline("console=ttyS0", &grub(&[])).unwrap(),
-            "console=ttyS0 narf.disks=boot-only"
+            "console=ttyS0 narf.disks=all"
         );
         // A clash or a malformed UUID is an error, not a second policy.
         assert!(grub_image_cmdline("narf.disks=all", &rw).is_err());
@@ -1336,7 +1352,7 @@ mod disk_policy_tests {
         let plain = grub(&["--cmdline-extra", "quiet"]);
         assert_eq!(
             grub_image_cmdline("", &plain).unwrap(),
-            "narf.disks=boot-only quiet console=ttyS0 console=tty0"
+            "narf.disks=all quiet console=ttyS0 console=tty0"
         );
     }
 
@@ -1360,7 +1376,7 @@ mod disk_policy_tests {
         };
         assert!(!args.allow_all_disks);
         assert!(installed_root_limine_conf(&args)
-            .contains("kernel_cmdline: quiet root=PARTLABEL=NARF_ROOT narf.disks=boot-only\n"));
+            .contains("kernel_cmdline: quiet root=PARTLABEL=NARF_ROOT narf.disks=all\n"));
     }
 }
 
@@ -1397,9 +1413,8 @@ pub(crate) struct DiskWritePartitionedArgs {
     #[arg(long)]
     yes: bool,
 
-    /// Leave `narf.disks=boot-only` off the installed kernel command line,
-    /// so every disk of the machine is writable. Never use this on a
-    /// machine whose internal disks hold data you want to keep.
+    /// Legacy option: omit the explicit `narf.disks=all` token. Installed
+    /// disks are writable by default with or without this option.
     #[arg(long)]
     allow_all_disks: bool,
 }
@@ -15352,7 +15367,7 @@ fn grub_image_cmd(grub: &GrubImageArgs) -> Result<()> {
     std::fs::copy(&initramfs, esp_boot.join("initramfs.cpio"))
         .with_context(|| format!("copying UEFI initramfs from {}", initramfs.display()))?;
     // The staged config is the QEMU image's (kernel default `narf.disks=all`);
-    // a host install gets `narf.disks=boot-only` unless opted out.
+    // a host install gets writable disks unless it selects another policy.
     let staged_conf = std::fs::read_to_string(&limine_conf).with_context(|| {
         format!(
             "reading Limine configuration from {}",
@@ -15423,25 +15438,20 @@ menuentry "NARF" {
     println!("  ESP:       {}", esp_dir.display());
     println!("  stanza:    {}", bundle.join("grub.cfg").display());
     println!("  BIOS: direct GRUB Multiboot2; UEFI: GRUB chainloads bundled Limine");
-    if let Some(policy) = grub.root_policy {
+    if let Some(policy) = grub.installed_root_policy() {
         let uuid = canonical_fs_uuid(grub.root_uuid.as_deref().unwrap_or_default())?;
         match policy {
             RootPolicy::RootRo => println!(
                 "  disks: narf.disks=root-ro: NOTHING writable; root=UUID={uuid} mounted read-only"
             ),
             RootPolicy::RootRw => println!(
-                "  disks: narf.disks=root-rw: ONLY the partition with filesystem UUID {uuid} is \
-                 WRITTEN (real read-write); every other disk and partition stays read-only"
+                "  disks: narf.disks=root-rw: root UUID {uuid} and its verified ESP are writable; \
+                 other devices stay read-only"
             ),
         }
         println!("  cmdline:   {}", grub_image_cmdline("", grub)?);
-    } else if grub.allow_all_disks {
-        println!("  disks: ALL writable (--allow-all-disks)");
     } else {
-        println!(
-            "  disks: {} (internal disks read-only, never auto-mounted)",
-            usb_image::BOOT_ONLY_ARG
-        );
+        println!("  disks: ALL writable (default; explicit read-only policies remain available)");
     }
     Ok(())
 }
@@ -16166,7 +16176,7 @@ fn disk_write_cmd(args: &DiskWriteArgs) -> Result<()> {
 
 /// The installed root's `limine.conf`: `root=PARTLABEL=<label>` so the
 /// kernel's root_selector picks the root partition, plus the host-install
-/// disk policy (`narf.disks=boot-only` unless `--allow-all-disks`).
+/// disk policy (`narf.disks=all` unless explicitly overridden).
 fn installed_root_limine_conf(args: &DiskWritePartitionedArgs) -> String {
     let cmdline = cmdline_with_disk_policy(
         &format!("quiet root=PARTLABEL={}", args.root_label),
