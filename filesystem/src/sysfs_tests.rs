@@ -2597,7 +2597,7 @@ fn smoke_sysfs_pci_registry_projection_is_complete() -> TestResult {
                 "0x8086\n",
                 "0x2922\n",
                 "0x010601\n",
-                "pci:v00008086d00002922sv00001028sd00001F2Di01sc06i01\n",
+                "pci:v00008086d00002922sv00001028sd00001F2Dbc01sc06i01\n",
             ),
         ] {
             let node = root
