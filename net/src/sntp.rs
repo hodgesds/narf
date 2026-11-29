@@ -1240,7 +1240,7 @@ mod tests {
         let moved = narf_time::wall_offset_ns() - before;
         e2e_teardown();
         if !matches!(outcome, DisciplineOutcome::Stepped(_)) {
-            return TestResult::Fail("a 3600 s sample should step, not slew");
+            return TestResult::Fail("a 500 s sample should step");
         }
         if moved != sample.offset_ns {
             return TestResult::Fail("a step should move the wall by exactly the sample offset");
