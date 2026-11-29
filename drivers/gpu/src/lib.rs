@@ -965,6 +965,8 @@ mod intel_gpu_guc_wa;
 #[cfg(feature = "intel")]
 pub mod intel_gpu_hdmi;
 #[cfg(feature = "intel")]
+pub mod intel_gpu_hdmi_kms;
+#[cfg(feature = "intel")]
 pub mod intel_gpu_hdr;
 #[cfg(feature = "intel")]
 mod intel_gpu_huc;

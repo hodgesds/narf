@@ -81,6 +81,12 @@ struct Device {
     /// The backend can turn its panel's crtc off (display 14).
     panel_power: Arc<AtomicBool>,
     dark: Arc<AtomicBool>,
+    /// HDMI modeset / copy / off calls.
+    hdmi_modesets: Arc<AtomicUsize>,
+    hdmi_copies: Arc<AtomicUsize>,
+    hdmi_offs: Arc<AtomicUsize>,
+    /// The HDMI hooks refuse when set.
+    hdmi_fail: Arc<AtomicBool>,
     /// restore / vblank / off / on, in call order.
     log: Arc<IrqSafeSpinLock<Vec<&'static str>>>,
 }
@@ -96,6 +102,10 @@ impl Device {
             invalid: Arc::new(AtomicBool::new(false)),
             panel_power: Arc::new(AtomicBool::new(false)),
             dark: Arc::new(AtomicBool::new(false)),
+            hdmi_modesets: Arc::new(AtomicUsize::new(0)),
+            hdmi_copies: Arc::new(AtomicUsize::new(0)),
+            hdmi_offs: Arc::new(AtomicUsize::new(0)),
+            hdmi_fail: Arc::new(AtomicBool::new(false)),
             log: Arc::new(IrqSafeSpinLock::new(Vec::new())),
         }
     }
@@ -161,6 +171,46 @@ impl Backend for Device {
     }
     fn panel_dark(&self) -> bool {
         self.dark.load(Ordering::Acquire)
+    }
+    fn modeset_hdmi(
+        &mut self,
+        _card_index: u32,
+        _route: crate::intel_gpu_hdmi_kms::HdmiRoute,
+    ) -> FsFuture<'_, FlipStamp> {
+        self.hdmi_modesets.fetch_add(1, Ordering::AcqRel);
+        if self.hdmi_fail.load(Ordering::Acquire) {
+            return alloc::boxed::Box::pin(async { Err(FsError::Unsupported) });
+        }
+        alloc::boxed::Box::pin(async {
+            Ok(FlipStamp {
+                ns: 7654321000,
+                sequence: 78,
+            })
+        })
+    }
+    fn copy_to<'a>(
+        &'a mut self,
+        _card_index: u32,
+        _route: crate::intel_gpu_hdmi_kms::HdmiRoute,
+        _frame: &'a Framebuffer,
+        _mode: &'a ModeState,
+    ) -> FsFuture<'a, ()> {
+        self.hdmi_copies.fetch_add(1, Ordering::AcqRel);
+        if self.hdmi_fail.load(Ordering::Acquire) {
+            return alloc::boxed::Box::pin(async { Err(FsError::Unsupported) });
+        }
+        alloc::boxed::Box::pin(async { Ok(()) })
+    }
+    fn hdmi_off(
+        &mut self,
+        _card_index: u32,
+        _route: crate::intel_gpu_hdmi_kms::HdmiRoute,
+    ) -> FsFuture<'_, ()> {
+        self.hdmi_offs.fetch_add(1, Ordering::AcqRel);
+        if self.hdmi_fail.load(Ordering::Acquire) {
+            return alloc::boxed::Box::pin(async { Err(FsError::Unsupported) });
+        }
+        alloc::boxed::Box::pin(async { Ok(()) })
     }
     fn vblank(&mut self) -> FsFuture<'_, FlipStamp> {
         self.calls.fetch_add(1, Ordering::AcqRel);
@@ -1316,4 +1366,296 @@ fn intel_kms_content_protection_round_trip() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/intel_gpu_kms",
     intel_kms_content_protection_round_trip
+);
+
+fn hdmi_mode() -> ModeState {
+    let mut card = crate::intel_gpu_hdmi::tests::hdmi_connector_card();
+    card.native_atomic = true;
+    card.master_open(7);
+    Arc::new(IrqSafeSpinLock::new(card))
+}
+
+fn hdmi_framebuffer(mode: &ModeState, owner: u64) -> Result<u32, FsError> {
+    use crate::intel_gpu_gem::{GemState, Placement};
+    let gem = GemState::new();
+    let handle = gem.create_placed(7680 * 1080, None, Placement::System, |_, _| Ok(()))?;
+    let object = gem.object(handle)?;
+    let cmd = crate::drm::fb_cmd::FbCmd {
+        width: 1920,
+        height: 1080,
+        pixel_format: DRM_FORMAT_XRGB8888,
+        handles: [handle, 0, 0, 0],
+        pitches: [7680, 0, 0, 0],
+        ..Default::default()
+    };
+    mode.lock()
+        .addfb2_intel(&cmd, object, owner, true)
+        .map_err(|_| FsError::InvalidData)
+}
+
+/// The published HDMI timing as the userspace SETCRTC mode.
+fn hdmi_mode_uapi(mode: &ModeState) -> crate::drm_uapi::DrmModeModeInfoUapi {
+    let timing = mode
+        .lock()
+        .native_output(6)
+        .expect("HDMI native timing")
+        .timings[0];
+    crate::drm_uapi::DrmModeModeInfoUapi {
+        clock: timing.clock,
+        hdisplay: timing.hdisplay,
+        hsync_start: timing.hsync_start,
+        hsync_end: timing.hsync_end,
+        htotal: timing.htotal,
+        hskew: timing.hskew,
+        vdisplay: timing.vdisplay,
+        vsync_start: timing.vsync_start,
+        vsync_end: timing.vsync_end,
+        vtotal: timing.vtotal,
+        vscan: timing.vscan,
+        vrefresh: timing.vrefresh,
+        flags: timing.flags,
+        r#type: timing.r#type,
+        name: timing.name,
+    }
+}
+
+fn hdmi_setcrtc(mode: &ModeState, fb_id: u32, mode_valid: u32) -> Request {
+    Request::SetCrtc(
+        DrmModeCrtcUapi {
+            crtc_id: 4,
+            fb_id,
+            x: 0,
+            y: 0,
+            mode_valid,
+            mode: hdmi_mode_uapi(mode),
+            ..Default::default()
+        },
+        Some(6),
+    )
+}
+
+fn intel_kms_hdmi_setcrtc_modesets_via_connector() -> TestResult {
+    let mode = hdmi_mode();
+    let target = hdmi_framebuffer(&mode, 7).expect("HDMI framebuffer");
+    let cpu = Cpu::new();
+    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let out = OutFences::new(Vec::new());
+    let mut device = Device::new();
+    let run = |device: &mut Device, request| {
+        let mut call = core::pin::pin!(execute(
+            device,
+            &mode,
+            7,
+            request,
+            &cpu,
+            Some(&events),
+            Some(&out)
+        ));
+        call.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    };
+    assert_eq!(
+        run(&mut device, hdmi_setcrtc(&mode, target, 1)),
+        Poll::Ready(Ok(0))
+    );
+    if device.hdmi_modesets.load(Ordering::Acquire) != 1
+        || device.hdmi_copies.load(Ordering::Acquire) != 1
+    {
+        return TestResult::Fail("HDMI SETCRTC must modeset the pipe and copy the frame");
+    }
+    let card = mode.lock();
+    let Some(crtc) = card.crtcs.iter().find(|c| c.id == 4) else {
+        return TestResult::Fail("HDMI CRTC must exist after modeset");
+    };
+    if !crtc.enabled
+        || crtc.mode
+            != Some(crate::Mode {
+                width: 1920,
+                height: 1080,
+                refresh_hz: 60,
+                bpp: 32,
+            })
+        || crtc.primary_fb != Some(target)
+    {
+        return TestResult::Fail("HDMI CRTC must be lit with the advertised mode and frame");
+    }
+    // The panel is untouched by the HDMI commit.
+    let Some(panel) = card.crtcs.iter().find(|c| c.id == 1) else {
+        return TestResult::Fail("panel CRTC must exist after HDMI modeset");
+    };
+    if !panel.enabled || panel.primary_fb.is_some() {
+        return TestResult::Fail("HDMI modeset must not disturb the panel CRTC");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_kms",
+    intel_kms_hdmi_setcrtc_modesets_via_connector
+);
+
+fn intel_kms_hdmi_setcrtc_wrong_mode_refused() -> TestResult {
+    let mode = hdmi_mode();
+    let target = hdmi_framebuffer(&mode, 7).expect("HDMI framebuffer");
+    let cpu = Cpu::new();
+    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let out = OutFences::new(Vec::new());
+    let mut device = Device::new();
+    let run = |device: &mut Device, request| {
+        let mut call = core::pin::pin!(execute(
+            device,
+            &mode,
+            7,
+            request,
+            &cpu,
+            Some(&events),
+            Some(&out)
+        ));
+        call.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    };
+    let mut timing = hdmi_mode_uapi(&mode);
+    timing.clock += 1;
+    let request = Request::SetCrtc(
+        DrmModeCrtcUapi {
+            crtc_id: 4,
+            fb_id: target,
+            mode_valid: 1,
+            mode: timing,
+            ..Default::default()
+        },
+        Some(6),
+    );
+    assert_eq!(
+        run(&mut device, request),
+        Poll::Ready(Err(FsError::Unsupported))
+    );
+    if device.hdmi_modesets.load(Ordering::Acquire) != 0 {
+        return TestResult::Fail("a refused HDMI modeset must not reach the backend");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_kms",
+    intel_kms_hdmi_setcrtc_wrong_mode_refused
+);
+
+fn intel_kms_hdmi_setcrtc_off_stops_pipe() -> TestResult {
+    let mode = hdmi_mode();
+    let cpu = Cpu::new();
+    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let out = OutFences::new(Vec::new());
+    let mut device = Device::new();
+    let run = |device: &mut Device, request| {
+        let mut call = core::pin::pin!(execute(
+            device,
+            &mode,
+            7,
+            request,
+            &cpu,
+            Some(&events),
+            Some(&out)
+        ));
+        call.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    };
+    let request = Request::SetCrtc(
+        DrmModeCrtcUapi {
+            crtc_id: 4,
+            fb_id: 0,
+            mode_valid: 0,
+            ..Default::default()
+        },
+        Some(6),
+    );
+    assert_eq!(run(&mut device, request), Poll::Ready(Ok(0)));
+    if device.hdmi_offs.load(Ordering::Acquire) != 1 {
+        return TestResult::Fail("HDMI SETCRTC without a framebuffer must stop the pipe");
+    }
+    let card = mode.lock();
+    let Some(crtc) = card.crtcs.iter().find(|c| c.id == 4) else {
+        return TestResult::Fail("HDMI CRTC must exist after the off");
+    };
+    if crtc.enabled || crtc.mode.is_some() || crtc.primary_fb.is_some() {
+        return TestResult::Fail("HDMI CRTC must be off with no mode after the off");
+    }
+    // The panel stays lit: turning the HDMI pipe off must not touch it.
+    let Some(panel) = card.crtcs.iter().find(|c| c.id == 1) else {
+        return TestResult::Fail("panel CRTC must exist after the HDMI off");
+    };
+    if !panel.enabled {
+        return TestResult::Fail("HDMI off must not disturb the panel CRTC");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_kms",
+    intel_kms_hdmi_setcrtc_off_stops_pipe
+);
+
+fn intel_kms_hdmi_pageflip_refused() -> TestResult {
+    let mode = hdmi_mode();
+    let target = hdmi_framebuffer(&mode, 7).expect("HDMI framebuffer");
+    let cpu = Cpu::new();
+    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let out = OutFences::new(Vec::new());
+    let mut device = Device::new();
+    let run = |device: &mut Device, request| {
+        let mut call = core::pin::pin!(execute(
+            device,
+            &mode,
+            7,
+            request,
+            &cpu,
+            Some(&events),
+            Some(&out)
+        ));
+        call.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    };
+    let request = Request::PageFlip(DrmModePageFlipUapi {
+        crtc_id: 4,
+        fb_id: target,
+        flags: 0,
+        reserved: 0,
+        user_data: 0,
+    });
+    assert_eq!(
+        run(&mut device, request),
+        Poll::Ready(Err(FsError::NotFound))
+    );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/intel_gpu_kms", intel_kms_hdmi_pageflip_refused);
+
+fn intel_kms_hdmi_atomic_binding_refused() -> TestResult {
+    let mode = hdmi_mode();
+    let cpu = Cpu::new();
+    let events = Events::new(IrqSafeSpinLock::new(Default::default()));
+    let out = OutFences::new(Vec::new());
+    let mut device = Device::new();
+    let run = |device: &mut Device, request| {
+        let mut call = core::pin::pin!(execute(
+            device,
+            &mode,
+            7,
+            request,
+            &cpu,
+            Some(&events),
+            Some(&out)
+        ));
+        call.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    };
+    let request = Request::Atomic(OwnedAtomic {
+        flags: ALLOW_MODESET,
+        cookie: 0,
+        objects: vec![6],
+        counts: vec![1],
+        props: vec![CONNECTOR_CRTC_ID_PROP_ID],
+        values: vec![4],
+    });
+    assert_eq!(
+        run(&mut device, request),
+        Poll::Ready(Err(FsError::Unsupported))
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_kms",
+    intel_kms_hdmi_atomic_binding_refused
 );

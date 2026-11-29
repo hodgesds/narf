@@ -1711,6 +1711,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
                 hdr_output_metadata: Some(0),
                 max_bpc: Some(8),
             });
+            // The HDMI connectors for this generation's capable DDIs,
+            // all starting Disconnected; the HPD path publishes a sink
+            // into them on connect.
+            crate::intel_gpu_hdmi_kms::register_hdmi_connectors(&mut kms, kms_generation);
             let index = crate::drm_registry::register_drm_card_with_state(intel_card, kms);
             publish_scanout(Some(narf_graphics_driver::generic::GenericFb::new(
                 mode.phys_base,
@@ -1722,10 +1726,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             index
         }
         None => match firmware_scanout {
-            Some(fb) => crate::drm_registry::register_drm_card_with_state(
-                intel_card,
-                firmware_display::fixed_mode_card(fb),
-            ),
+            Some(fb) => {
+                let mut card = firmware_display::fixed_mode_card(fb);
+                crate::intel_gpu_hdmi_kms::register_hdmi_connectors(&mut card, kms_generation);
+                crate::drm_registry::register_drm_card_with_state(intel_card, card)
+            }
             None => crate::drm_registry::register_drm_card(intel_card),
         },
     };
@@ -2351,6 +2356,11 @@ struct HdmiSessionState {
     alloc: ScanoutAllocation,
     /// The publication serial: an HDMI unplug withdraws only its own image.
     serial: u64,
+    /// The sink's negotiated bits per colour, published to the connector.
+    bpc: u8,
+    /// Whether the sink is HDMI (`false` is a DVI sink): the KMS
+    /// re-modeset configures the DDI the same way the activation did.
+    hdmi_sink: bool,
 }
 
 static HDMI_SESSION: IrqSafeSpinLock<Option<HdmiSessionState>> = IrqSafeSpinLock::new(None);
@@ -2644,6 +2654,12 @@ fn disconnect_sessions(ddi: crate::intel_gpu_ddi::Ddi) {
                     // repartition the DBUF over the pipes still lit.
                     crate::intel_gpu_multipipe::release_pipe(state.conn.pipe, ddi);
                     crate::intel_gpu_multipipe::reprogram_active_dbuf_shares(&window);
+                    // Withdraw the sink from the KMS connector: back to
+                    // Disconnected with no modes.
+                    crate::intel_gpu_hdmi_kms::withdraw_hdmi_for_bar(
+                        &gpu.gtt_mmadr,
+                        state.conn.ddi,
+                    );
                 }
                 stopped
             })
@@ -2817,6 +2833,15 @@ fn hdmi_connect(ddi: crate::intel_gpu_ddi::Ddi) -> Option<crate::intel_gpu_hdmi:
         match crate::intel_gpu_hdmi::activate_on_pipe(&window, &probe, &fb, pipe, share) {
             Ok(conn) => {
                 crate::intel_gpu_multipipe::reprogram_active_dbuf_shares(&window);
+                // Publish the sink into the KMS connector: Connected with
+                // the preferred mode and the exact EDID timing.
+                let edid_len = probe.edid_len.min(crate::intel_gpu_hdmi::EDID_CAPACITY);
+                crate::intel_gpu_hdmi_kms::publish_hdmi_for_bar(
+                    &gpu.gtt_mmadr,
+                    &conn,
+                    &probe.edid[..edid_len],
+                    probe.bpc,
+                );
                 *HDMI_SESSION.lock() = Some(HdmiSessionState {
                     bar: gpu.gtt_mmadr.phys.raw(),
                     conn: conn.clone(),
@@ -2828,6 +2853,8 @@ fn hdmi_connect(ddi: crate::intel_gpu_ddi::Ddi) -> Option<crate::intel_gpu_hdmi:
                         order: alloc.order,
                         size_bytes: alloc.size_bytes,
                     },
+                    bpc: probe.bpc,
+                    hdmi_sink: probe.hdmi_sink,
                 });
                 Some(conn)
             }
@@ -2848,6 +2875,101 @@ fn hdmi_connect(ddi: crate::intel_gpu_ddi::Ddi) -> Option<crate::intel_gpu_hdmi:
         }
     })
     .flatten()
+}
+
+/// The live HDMI session's scanout surface for `ddi` on `card_index`:
+/// (physical base, stride, width, height, size). `None` when no session
+/// owns that route on that card.
+pub(crate) fn hdmi_session_scanout(
+    card_index: u32,
+    ddi: crate::intel_gpu_ddi::Ddi,
+) -> Option<(u64, u32, u32, u32, u64)> {
+    let display = crate::intel_gpu_kms::display(card_index)?;
+    let bar = display.bar();
+    let state = HDMI_SESSION.lock();
+    let state = state
+        .as_ref()
+        .filter(|s| s.conn.ddi == ddi && s.bar == bar.phys.raw())?;
+    Some((
+        state.alloc.phys_base,
+        state.fb.stride_bytes,
+        u32::from(state.conn.mode.h_active),
+        u32::from(state.conn.mode.v_active),
+        state.alloc.size_bytes,
+    ))
+}
+
+/// KMS execution for an HDMI connector modeset: re-time the live session's
+/// pipe to its preferred mode via `Modeset::modeset_hdmi`, with the same
+/// DVI / bpc / 4:2:0 configuration the activation used. SCDC, infoframes
+/// and ELD state come from the original activation and are not re-run.
+/// `false` when no session owns the route on this card (nothing to time)
+/// or the modeset refuses. The session is only borrowed for its route
+/// state; a concurrent unplug tears it down and the commit's
+/// `still_valid` re-check discards the plan.
+pub(crate) fn kms_hdmi_modeset(
+    card_index: u32,
+    route: crate::intel_gpu_hdmi_kms::HdmiRoute,
+) -> bool {
+    let Some(display) = crate::intel_gpu_kms::display(card_index) else {
+        return false;
+    };
+    let bar = display.bar();
+    let (conn, fb, hdmi_sink, bpc) = {
+        let session = HDMI_SESSION.lock();
+        let Some(state) = session
+            .as_ref()
+            .filter(|s| s.conn.ddi == route.ddi && s.bar == bar.phys.raw())
+        else {
+            return false;
+        };
+        (state.conn.clone(), state.fb, state.hdmi_sink, state.bpc)
+    };
+    with_display_info(|gpu| {
+        if gpu.gtt_mmadr.phys != bar.phys {
+            return false;
+        }
+        let window = gpu.mode_window();
+        let Some(family) = crate::intel_gpu_aux::SourceFamily::of(&window) else {
+            return false;
+        };
+        let mut modeset =
+            crate::intel_gpu_modeset::Modeset::for_pipe(&window, route.ddi, conn.pipe);
+        modeset.set_source_family(family);
+        modeset.set_hdmi_dvi(!hdmi_sink);
+        modeset.set_hdmi_bpc(bpc);
+        modeset.set_hdmi_ycbcr420(conn.format == crate::intel_gpu_hdmi::SinkFormat::Ycbcr420);
+        modeset
+            .modeset_hdmi(&fb, &conn.mode, conn.scrambling, conn.scrambling)
+            .is_ok()
+    })
+    .unwrap_or(false)
+}
+
+/// KMS execution for an HDMI connector off: stop the live session's pipe
+/// through the same teardown an unplug runs, including the connector
+/// withdraw. `false` when no session owns the route on this card or the
+/// stop is unproven (the session is kept, as an unplug keeps it).
+pub(crate) fn kms_hdmi_disconnect(
+    card_index: u32,
+    route: crate::intel_gpu_hdmi_kms::HdmiRoute,
+) -> bool {
+    let Some(display) = crate::intel_gpu_kms::display(card_index) else {
+        return false;
+    };
+    let bar = display.bar();
+    if !HDMI_SESSION
+        .lock()
+        .as_ref()
+        .is_some_and(|s| s.conn.ddi == route.ddi && s.bar == bar.phys.raw())
+    {
+        return false;
+    }
+    disconnect_sessions(route.ddi);
+    HDMI_SESSION
+        .lock()
+        .as_ref()
+        .is_none_or(|s| s.conn.ddi != route.ddi)
 }
 
 /// The DDI some external session (DP SST, HDMI or MST) already owns.
