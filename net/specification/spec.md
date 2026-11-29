@@ -1059,7 +1059,12 @@ binding in `ConnectOptions { local_addr, local_port, oif }`, as
 (SO_BINDTODEVICE) the route and next hop are that device's and every
 segment of the connection (`Tcb::oif`) leaves through it, resolving on its
 neighbour table (`tcp_stack::neigh_output_on`). An unknown device is
-`ENODEV`.
+`ENODEV`. `listen_on_in(ns, addr, port, backlog, oif)` publishes an IPv4
+listener with a device binding. Passive opens inherit that binding, and
+accept-queue selection stays within listeners with the same binding.
+Both active and passive opens retain the interface and next hop from the
+same route. ARP lookup, queued SYN or SYN-ACK transmission, and neighbour
+retry all use that interface, including for sockets without a binding.
 A send bound to a device (SO_BINDTODEVICE) routes with that output device,
 as `flowi4_oif` does: `route::route_lookup_oif_in(ns, dst, oif)` considers
 only routes through `oif` and otherwise treats the destination as on-link

@@ -41,8 +41,8 @@ pub use crate::tcp::core::{
     accept, close, close_linger, connect, connect6_errno_in, connect6_errno_with_options_in,
     connect6_start_in, connect_errno_in, connect_in, connect_start_in, connect_status,
     connect_wait, endpoints, endpoints6, getsockopt_cong, getsockopt_int, has_peer_name, listen,
-    listen6_in, listen_has_pending, listen_in, lookup_tcb, poll_err_hup, readable, recv,
-    recv_errno, recv_peek_errno, release, remove_tcb, send, send_errno, setsockopt_int,
+    listen6_in, listen_has_pending, listen_in, listen_on_in, lookup_tcb, poll_err_hup, readable,
+    recv, recv_errno, recv_peek_errno, release, remove_tcb, send, send_errno, setsockopt_int,
     setsockopt_str, shutdown, shutdown_errno, take_sock_error, tick_retransmit, writable,
     ConnectStatus, Tcb, TCP_CONGESTION, TCP_CORK, TCP_DEFER_ACCEPT, TCP_KEEPALIVE, TCP_KEEPCNT,
     TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_MAXSEG, TCP_NODELAY, TCP_NOTSENT_LOWAT, TCP_QUICKACK,
@@ -381,7 +381,7 @@ fn neigh_timer_handler(nt: &alloc::sync::Arc<NeighTimer>) {
                 arp_cache::entry_state(name, ip),
                 Some(arp_cache::ArpState::Incomplete)
             ) {
-                match arp_lookup_local(net_ns_id, ip) {
+                match arp_cache::lookup(name, ip) {
                     Some(mac) => neigh_resolved(net_ns_id, name, ip, mac),
                     None => {
                         for cont in arp_cache::take_pending(net_ns_id, name, ip) {
