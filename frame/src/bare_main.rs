@@ -4713,6 +4713,19 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 narf_init::InitResult::Ok
             });
 
+            // The early SysFs population happens before PCI probing, so it
+            // cannot see any driver bindings (`bound_devices` is empty until
+            // `Stage::Device` runs `probe_all`). Publish the generic
+            // driver-bind projection now that probing has bound drivers:
+            // `/sys/bus/pci/drivers/<driver>/` + each device's `driver`
+            // symlink, which `lspci -k` reads as "Kernel driver in use".
+            // Idempotent; `populate_pci_devices` calls the same publisher
+            // on every re-run.
+            narf_init::register(narf_init::Stage::Late, "sysfs-pci-driver-bindings", || {
+                narf_filesystem::sysfs::publish_pci_driver_bindings();
+                narf_init::InitResult::Ok
+            });
+
             // Make NARF's /dev reachable inside a chrooted /mnt rootfs, so a
             // real distro booted from the virtio-blk image (see distro_init /
             // distro_desktop) can open device files — /dev/fb0, /dev/dri,

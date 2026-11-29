@@ -2218,6 +2218,25 @@ kobject, and its read-only `config` binary attribute reads the live 4 KiB ECAM
 window at the caller's offset. The projection never invents a config header or
 a PCI location: a missing ECAM mapping yields no bytes rather than fabricated
 values.
+Each PCI parent also carries the files `pciutils` reads for `lspci -k` and
+`lspci -v`: `modalias` (the `pci:v…d…sv…sd…bc…sc…i…` string, the same
+value the `uevent` attribute's `MODALIAS=` key carries), `irq` (the
+interrupt-line byte as a decimal number — the INTx value firmware
+assigned; MSI/MSI-X first vectors have no central record and are not
+guessed), and `resource` (seven `start end flags` lines: six BARs plus
+the expansion ROM, Linux `resource_show` format). BARs are sized once,
+at first populate, with the bus crate's sizing ritual; an unimplemented,
+unprogrammed, or unsizable BAR prints as all zeros, as Linux prints an
+unassigned BAR, and an unmapped config window yields all zeros without
+ever entering the sizing ritual. A driver binding is published
+generically, for every driver — not only the net bridge — as
+`/sys/bus/pci/drivers/<driver>/` with one symlink per bound device
+plus the device's `driver` symlink (the link `lspci -k` reads as
+"Kernel driver in use"). Early population runs before `Stage::Device`
+probing binds anything, so the binding projection is re-published from
+a `Stage::Late` initcall (`sysfs-pci-driver-bindings`) and again at the
+end of every `populate_pci_devices` run; both are idempotent. No
+`numa_node` file is published: no per-device NUMA mapping exists.
 `/sys/class/net/<dev>` is a discovery symlink. They are populated from the network stack's interface list after the
 NIC drivers have probed and the cross-crate snapshot hook plus loopback device
 are installed. That completed projection begins or extends the bounded udev

@@ -2578,13 +2578,18 @@ fn smoke_sysfs_pci_registry_projection_is_complete() -> TestResult {
 
     let result = (|| {
         let root = crate::sysfs::get_root();
-        for (host, slot, vendor, device, class) in [
+        // The fixture's config windows are unmapped (`cfg_phys = 0`),
+        // so every BAR reads as unprogrammed: seven all-zero lines,
+        // never a BAR fabricated from an unmapped read.
+        let zero_resource = "0x0000000000000000 0x0000000000000000 0x00000000\n".repeat(7);
+        for (host, slot, vendor, device, class, modalias) in [
             (
                 "pci0000:02",
                 "0000:02:03.1",
                 "0x1af4\n",
                 "0x1050\n",
                 "0x038000\n",
+                "pci:v00001AF4d00001050sv00001AF4sd00001050bc03sc80i00\n",
             ),
             (
                 "pci1234:04",
@@ -2592,6 +2597,7 @@ fn smoke_sysfs_pci_registry_projection_is_complete() -> TestResult {
                 "0x8086\n",
                 "0x2922\n",
                 "0x010601\n",
+                "pci:v00008086d00002922sv00001028sd00001F2Di01sc06i01\n",
             ),
         ] {
             let node = root
@@ -2603,8 +2609,16 @@ fn smoke_sysfs_pci_registry_projection_is_complete() -> TestResult {
                 || node.attr_show("device").as_deref() != Some(device)
                 || node.attr_show("class").as_deref() != Some(class)
                 || !node.has_attr("config")
+                || node.attr_show("modalias").as_deref() != Some(modalias)
+                || node.attr_show("irq").as_deref() != Some("0\n")
+                || node.attr_show("resource").as_deref() != Some(zero_resource.as_str())
             {
                 return Err("registry PCI node has incomplete identity or config endpoint");
+            }
+            // No binding was registered for the fixture, so no driver
+            // link may appear: the link exists only for bound devices.
+            if node.get_symlink("driver").is_some() {
+                return Err("unbound registry PCI node published a driver link");
             }
             if node.get_symlink("subsystem").as_deref() != Some("../../../bus/pci") {
                 return Err("registry PCI node has no /sys/bus/pci subsystem link");
@@ -2632,6 +2646,109 @@ fn smoke_sysfs_pci_registry_projection_is_complete() -> TestResult {
 kernel_test_in!(
     "filesystem",
     smoke_sysfs_pci_registry_projection_is_complete
+);
+
+/// Probe that always succeeds, for the driver-binding smoke: the
+/// binding itself (not any driver behavior) is what the test proves.
+fn test_pci_driver_probe_ok(
+    _device: narf_bus::BusDevice,
+    _cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
+) -> Result<(), narf_bus::driver_match::ProbeError> {
+    Ok(())
+}
+
+/// A successful `probe_all` binding must publish the generic driver
+/// projection: `/sys/bus/pci/drivers/<driver>/` with one symlink per
+/// bound device, plus the device's `driver` symlink — the link
+/// `lspci -k` reads as "Kernel driver in use". The net bridge is the
+/// only other writer of these links, so a non-net driver binding is
+/// the case that proves the generic path. The test mirrors the boot
+/// order: populate first (bindings not yet visible), probe, then
+/// publish from the Late-initcall path.
+fn smoke_sysfs_pci_driver_binding_publishes_driver_link() -> TestResult {
+    use narf_bus::addr::{BusAddr, PcieAddr};
+    use narf_bus::device::{BusDevice, BusKind, DeviceId};
+    use narf_bus::driver_match;
+    use narf_bus::registry as bus_registry;
+    use narf_memory::PhysAddr;
+
+    let saved_registry = narf_bus::snapshot();
+    let saved_drivers = driver_match::registered();
+    driver_match::__reset_for_test();
+    let fixture = alloc::vec![BusDevice {
+        addr: BusAddr::Pcie(PcieAddr::new(0, 0x02, 0x03, 1)),
+        id: DeviceId {
+            vendor: 0x1af4,
+            device: 0x1050,
+            class: 0x038000,
+            subsystem_vendor: 0x1af4,
+            subsystem_id: 0x1050,
+        },
+        kind: BusKind::Pcie {
+            addr: PcieAddr::new(0, 0x02, 0x03, 1),
+            cfg_phys: PhysAddr::new(0),
+        },
+    }];
+    bus_registry::install(fixture);
+    driver_match::register(driver_match::PciMatch {
+        name: "test-pci-driver",
+        kind: driver_match::MatchKind::VendorDevice {
+            vendor: 0x1af4,
+            device: 0x1050,
+        },
+        probe: test_pci_driver_probe_ok,
+    });
+    crate::sysfs::__reset_for_test();
+    crate::sysfs::populate_pci_devices();
+    let authority = narf_bus::bootstrap_registry_authority();
+    let bound = driver_match::probe_all(&authority);
+    // Populate's own tail call already ran pre-probe and saw an empty
+    // snapshot; publish again like the Late initcall does.
+    crate::sysfs::publish_pci_driver_bindings();
+
+    let result = (|| {
+        match bound {
+            Ok(1) => {}
+            _ => return Err("probe_all did not bind exactly the fixture device"),
+        }
+        let root = crate::sysfs::get_root();
+        let node = root
+            .get_child("devices")
+            .and_then(|devices| devices.get_child("pci0000:02"))
+            .and_then(|host| host.get_child("0000:02:03.1"))
+            .ok_or("bound PCI function has no canonical sysfs node")?;
+        if node.get_symlink("driver").as_deref() != Some("../../../bus/pci/drivers/test-pci-driver")
+        {
+            return Err("bound PCI function has no driver symlink");
+        }
+        let link = root
+            .get_child("bus")
+            .and_then(|bus| bus.get_child("pci"))
+            .and_then(|pci| pci.get_child("drivers"))
+            .and_then(|drivers| drivers.get_child("test-pci-driver"))
+            .and_then(|driver| driver.get_symlink("0000:02:03.1"));
+        if link.as_deref() != Some("../../../../devices/pci0000:02/0000:02:03.1") {
+            return Err("/sys/bus/pci/drivers/test-pci-driver has no device link");
+        }
+        Ok(())
+    })();
+
+    // Restore the match table + registry exactly: other tests register
+    // their own matches and must not see this fixture's driver.
+    driver_match::__reset_for_test();
+    for m in saved_drivers {
+        driver_match::register(m);
+    }
+    bus_registry::install(saved_registry);
+    crate::sysfs::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_sysfs_pci_driver_binding_publishes_driver_link
 );
 
 // A registered BINARY attribute must be reachable from the VFS — both

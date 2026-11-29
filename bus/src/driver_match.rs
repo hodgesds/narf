@@ -244,6 +244,25 @@ pub fn bound_count() -> usize {
     BOUND.lock().len()
 }
 
+/// Snapshot of every recorded binding as `(device, driver name)`.
+///
+/// The filesystem's sysfs layer consumes this to publish
+/// `/sys/bus/pci/drivers/<driver>/` + the per-device `driver` symlink
+/// (Linux driver-core shape, `pciutils`' "Kernel driver in use" line):
+/// the bus crate cannot depend on sysfs, so the snapshot — not a
+/// callback into sysfs — is the publication path. The snapshot is
+/// taken under the same lock as [`bound_count`]; callers that need
+/// the bindings after a probe round re-read it (the Late initcall in
+/// `frame` does exactly that, because early sysfs population runs
+/// before `Stage::Device` probing binds anything).
+pub fn bound_devices() -> Vec<(BusDevice, &'static str)> {
+    BOUND
+        .lock()
+        .iter()
+        .map(|b| (b.device.clone(), b.name))
+        .collect()
+}
+
 /// Detach the device at `addr`: drop its binding record and, when
 /// the driver that bound it registered a remove hook, invoke the
 /// hook with a freshly minted `Cap<BusDeviceCap, Write>` (the same

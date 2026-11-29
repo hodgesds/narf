@@ -1497,21 +1497,31 @@ fn pci_host_name(addr: narf_bus::PcieAddr) -> String {
 /// Render Linux's PCI modalias from the discovery-time authoritative device
 /// identity. The bus registry reads these fields from the real type-0 header
 /// during ECAM enumeration; this function does not assign compatibility IDs.
-fn pci_uevent_body(device: &narf_bus::BusDevice, slot_name: &str) -> String {
+/// The same string is the `modalias` file's content and the `MODALIAS=`
+/// uevent key (`pciutils` resolves it to "Kernel modules", `lspci -k`).
+fn pci_modalias(device: &narf_bus::BusDevice) -> String {
     let class = device.id.class;
-    let base = (class >> 16) & 0xff;
-    let subclass = (class >> 8) & 0xff;
-    let prog_if = class & 0xff;
     format!(
-        "PCI_CLASS={class:06X}\nPCI_ID={:04X}:{:04X}\nPCI_SUBSYS_ID={:04X}:{:04X}\nPCI_SLOT_NAME={slot_name}\nMODALIAS=pci:v{:08X}d{:08X}sv{:08X}sd{:08X}bc{base:02X}sc{subclass:02X}i{prog_if:02X}\n",
-        device.id.vendor,
-        device.id.device,
-        device.id.subsystem_vendor,
-        device.id.subsystem_id,
+        "pci:v{:08X}d{:08X}sv{:08X}sd{:08X}bc{:02X}sc{:02X}i{:02X}",
         device.id.vendor as u32,
         device.id.device as u32,
         device.id.subsystem_vendor as u32,
         device.id.subsystem_id as u32,
+        (class >> 16) & 0xff,
+        (class >> 8) & 0xff,
+        class & 0xff,
+    )
+}
+
+fn pci_uevent_body(device: &narf_bus::BusDevice, slot_name: &str) -> String {
+    format!(
+        "PCI_CLASS={:06X}\nPCI_ID={:04X}:{:04X}\nPCI_SUBSYS_ID={:04X}:{:04X}\nPCI_SLOT_NAME={slot_name}\nMODALIAS={}\n",
+        device.id.class,
+        device.id.vendor,
+        device.id.device,
+        device.id.subsystem_vendor,
+        device.id.subsystem_id,
+        pci_modalias(device),
     )
 }
 
@@ -1539,6 +1549,219 @@ fn pci_config_read(cfg_phys: narf_memory::PhysAddr, offset: usize, buf: &mut [u8
     }
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
     count
+}
+
+/// Read one config-space dword through the sysfs config path. `None`
+/// when the window is unmapped — unlike a raw ECAM read, which yields
+/// all-ones for an unmapped window, this never fabricates a value.
+fn pci_config_dword(cfg_phys: narf_memory::PhysAddr, offset: usize) -> Option<u32> {
+    let mut buf = [0u8; 4];
+    if pci_config_read(cfg_phys, offset, &mut buf) != 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes(buf))
+}
+
+/// Linux `resource` flag bits (`include/linux/ioport.h`) as `pciutils`
+/// understands them.
+const PCI_RESOURCE_IO: u64 = 0x100; // IORESOURCE_IO
+const PCI_RESOURCE_MEM: u64 = 0x200; // IORESOURCE_MEM
+const PCI_RESOURCE_PREFETCH: u64 = 0x2000; // IORESOURCE_PREFETCH
+const PCI_RESOURCE_MEM_64: u64 = 0x100000; // IORESOURCE_MEM_64
+/// Linux ROM-resource flags (`pci_read_bases`): MEM | PREFETCH |
+/// READONLY (0x4000) | CACHEABLE (0x8000).
+const PCI_RESOURCE_ROM_FLAGS: u64 = 0xE200;
+/// ROM BAR address mask (`PCI_ROM_ADDRESS_MASK`): bits 11..31.
+const PCI_ROM_ADDRESS_MASK: u32 = 0xFFFF_F800;
+
+/// Size an expansion ROM the way Linux's `pci_read_bases` does: the ROM
+/// BAR's enable bit must already be set (firmware or a driver turned
+/// decoding on); the mask probe writes all-ones, reads the size mask,
+/// and restores the original value, verifying the restore. Returns
+/// `(start, size)`; any failure (unmapped window, disabled ROM, mask 0,
+/// restore mismatch) means "no ROM" and yields `(0, 0)` — the `resource`
+/// line is then all zeros, exactly what Linux prints for a disabled or
+/// absent ROM.
+fn pci_rom_bar_size(cfg_phys: narf_memory::PhysAddr) -> (u64, u64) {
+    let Some(original) = pci_config_dword(cfg_phys, 0x30) else {
+        return (0, 0);
+    };
+    if original & 1 == 0 {
+        return (0, 0);
+    }
+    let start = (original & PCI_ROM_ADDRESS_MASK) as u64;
+    // SAFETY: 0x30 is 4-byte aligned inside the ECAM window owned by
+    // `narf_bus`; the probe runs only at first populate (see
+    // `pci_resource_body`), when no driver owns this device's config
+    // window yet — the same exclusivity `narf_bus::read_bar` requires.
+    // Fencing mirrors `pci_config_read` exactly.
+    let Some(base) = narf_bus::ecam::ptr_for(cfg_phys, 0x30) else {
+        return (0, 0);
+    };
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    let (mask, restored) = unsafe {
+        core::ptr::write_volatile(base as *mut u32, u32::MAX);
+        let mask = core::ptr::read_volatile(base as *const u32);
+        core::ptr::write_volatile(base as *mut u32, original);
+        let restored = core::ptr::read_volatile(base as *const u32);
+        (mask, restored)
+    };
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    if restored != original {
+        return (0, 0);
+    }
+    let masked = mask & PCI_ROM_ADDRESS_MASK;
+    if masked == 0 {
+        return (0, 0);
+    }
+    (start, (!masked as u64).wrapping_add(1))
+}
+
+/// Linux `resource` file: seven `start end flags` lines — six BARs plus
+/// the expansion ROM (`drivers/pci/pci-sysfs.c: resource_show`).
+///
+/// BARs are sized once, at first populate, with the in-tree sizing ritual
+/// (`narf_bus::read_bar`: decode disable, mask probe, restore, verify).
+/// A slot whose BAR is unimplemented, unprogrammed, or unsizable prints
+/// as all zeros, exactly as Linux prints an unassigned BAR. A 64-bit
+/// BAR's high half is not a separate resource: `read_bar` reports it
+/// `OutOfRange`, so its line is zeros.
+///
+/// Sizing runs only when at least one BAR or ROM dword is nonzero: an
+/// unmapped config window (the kernel-test fixture's `cfg_phys = 0`)
+/// reads back all-ones through `read_bar`'s raw ECAM accessors, which
+/// would fabricate a bogus I/O BAR. The all-zero fast path keeps that
+/// window out of the sizing ritual entirely. On real hardware a device
+/// whose BARs firmware left at zero is genuinely unprogrammed, so zeros
+/// are the honest answer there too.
+fn pci_resource_body(device: &narf_bus::BusDevice) -> String {
+    const ZERO_LINE: &str = "0x0000000000000000 0x0000000000000000 0x00000000\n";
+    let narf_bus::BusKind::Pcie { cfg_phys, .. } = device.kind else {
+        return ZERO_LINE.repeat(7);
+    };
+    // Raw BAR dwords + ROM BAR through the safe config path.
+    let mut raw = [0u32; 7];
+    for (i, slot) in raw.iter_mut().enumerate() {
+        let offset = if i < 6 { 0x10 + 4 * i } else { 0x30 };
+        *slot = pci_config_dword(cfg_phys, offset).unwrap_or(0);
+    }
+    if raw.iter().all(|&v| v == 0) {
+        return ZERO_LINE.repeat(7);
+    }
+    let mut out = String::new();
+    for idx in 0..narf_bus::NUM_BARS {
+        // SAFETY: `read_bar` requires exclusive ownership of the
+        // device's config window with all BAR users quiesced. This runs
+        // only at first populate (guarded by `has_attr("resource")` in
+        // `populate_pci_devices`): at early populate no driver owns any
+        // BAR yet, and a late first-populate happens inside the bring-up
+        // sequence after `probe_all`, before the device is handed to any
+        // I/O path — the same window every driver probe already takes.
+        // A sizing failure leaves the slot as zeros, never a guess.
+        let (start, end, flags) = match unsafe { narf_bus::read_bar(device, idx) } {
+            Ok(bar) => {
+                let phys = bar.phys.raw();
+                let size = bar.size;
+                if size == 0 || phys == 0 {
+                    (0, 0, 0)
+                } else {
+                    let flags = match bar.kind {
+                        narf_bus::BarKind::Io => PCI_RESOURCE_IO,
+                        narf_bus::BarKind::Mmio32 { prefetchable } => {
+                            PCI_RESOURCE_MEM
+                                | if prefetchable {
+                                    PCI_RESOURCE_PREFETCH
+                                } else {
+                                    0
+                                }
+                        }
+                        narf_bus::BarKind::Mmio64 { prefetchable } => {
+                            PCI_RESOURCE_MEM
+                                | PCI_RESOURCE_MEM_64
+                                | if prefetchable {
+                                    PCI_RESOURCE_PREFETCH
+                                } else {
+                                    0
+                                }
+                        }
+                    };
+                    (phys, phys.wrapping_add(size.wrapping_sub(1)), flags)
+                }
+            }
+            // Unimplemented / out-of-range (64-bit high half) / unsizable:
+            // Linux prints an unassigned BAR.
+            Err(_) => (0, 0, 0),
+        };
+        out.push_str(&format!("0x{start:016x} 0x{end:016x} 0x{flags:08x}\n"));
+    }
+    // Expansion ROM (line 7).
+    let (rom_start, rom_size) = pci_rom_bar_size(cfg_phys);
+    if rom_size == 0 || rom_start == 0 {
+        out.push_str(ZERO_LINE);
+    } else {
+        out.push_str(&format!(
+            "0x{rom_start:016x} 0x{:016x} 0x{:08x}\n",
+            rom_start.wrapping_add(rom_size.wrapping_sub(1)),
+            PCI_RESOURCE_ROM_FLAGS,
+        ));
+    }
+    out
+}
+
+/// Linux `irq` file: the interrupt line byte (config offset 0x3C) as a
+/// decimal number. This is the INTx value firmware assigned; MSI/MSI-X
+/// first vectors live in per-driver state with no central record, so a
+/// device whose driver enabled MSI still reports its line byte here.
+/// A central MSI-vector record is the follow-up; guessing a vector is
+/// not an option.
+fn pci_irq_line(device: &narf_bus::BusDevice) -> u8 {
+    let narf_bus::BusKind::Pcie { cfg_phys, .. } = device.kind else {
+        return 0;
+    };
+    let mut byte = [0u8; 1];
+    if pci_config_read(cfg_phys, 0x3C, &mut byte) != 1 {
+        return 0;
+    }
+    byte[0]
+}
+
+/// Publish the generic driver-bind projection for every device the
+/// match-table dispatcher bound: `/sys/bus/pci/drivers/<driver>/` with
+/// one symlink per bound device, plus the device's `driver` symlink.
+/// This is the Linux driver-core shape (`pciutils` reads the device
+/// link for "Kernel driver in use", `lspci -k`); the link targets
+/// mirror the net bridge's (`publish_net_iface_entry`) exactly.
+///
+/// Idempotent (`add_symlink` replaces): safe to call at the end of
+/// every [`populate_pci_devices`] run and again from the Late initcall
+/// in `frame`, which is the boot path that actually publishes bindings —
+/// early sysfs population runs before `Stage::Device` probing binds
+/// anything, so a populate-time call alone would see an empty snapshot.
+///
+/// A binding removed after publication (`driver_match::detach`) leaves
+/// its links behind until the next populate: stale-link removal on
+/// detach is a follow-up, not part of this change.
+pub fn publish_pci_driver_bindings() {
+    let root = get_root();
+    let bus = get_or_create_child(&root, "bus");
+    let pci_bus = get_or_create_child(&bus, "pci");
+    let drivers = get_or_create_child(&pci_bus, "drivers");
+    let devices = get_or_create_child(&root, "devices");
+    for (device, name) in narf_bus::bound_pci_devices_snapshot() {
+        let narf_bus::BusKind::Pcie { addr, .. } = device.kind else {
+            continue;
+        };
+        let host_name = pci_host_name(addr);
+        let slot_name = pci_slot_name(addr);
+        let pci_host = get_or_create_child(&devices, &host_name);
+        let pci_device = get_or_create_child(&pci_host, &slot_name);
+        let driver = get_or_create_child(&drivers, name);
+        driver.add_symlink(
+            slot_name.clone(),
+            format!("../../../../devices/{host_name}/{slot_name}"),
+        );
+        pci_device.add_symlink("driver", format!("../../../bus/pci/drivers/{name}"));
+    }
 }
 
 /// Populate the canonical PCIe sysfs projection from the bus registry.
@@ -1582,6 +1805,17 @@ pub fn populate_pci_devices() {
         });
         let class = device.id.class;
         kobject_add_attr(&pci_device, "class", move || format!("0x{class:06x}\n"));
+        // `modalias` (uevent already carries the same string) and `irq`
+        // are cheap identity reads; `resource` is sized once — the
+        // `read_bar` ritual must not re-run on every re-populate.
+        let modalias = pci_modalias(&device);
+        kobject_add_attr(&pci_device, "modalias", move || format!("{modalias}\n"));
+        let irq = pci_irq_line(&device);
+        kobject_add_attr(&pci_device, "irq", move || format!("{irq}\n"));
+        if !pci_device.has_attr("resource") {
+            let resource = pci_resource_body(&device);
+            kobject_add_attr(&pci_device, "resource", move || resource.clone());
+        }
         add_writable_uevent(&pci_device, pci_uevent_body(&device, &slot_name));
         pci_device.add_symlink("subsystem", "../../../bus/pci");
 
@@ -1595,6 +1829,7 @@ pub fn populate_pci_devices() {
             format!("../../../devices/{host_name}/{}", pci_slot_name(addr)),
         );
     }
+    publish_pci_driver_bindings();
 }
 
 /// Queue an ADD uevent for every canonical block-device node.
