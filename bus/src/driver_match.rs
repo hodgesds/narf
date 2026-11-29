@@ -400,13 +400,14 @@ pub fn shutdown_bound(
 
 /// Linux attaches a newly registered PCI driver to the devices already on the
 /// bus. Our modules register before Stage::Device, so replay their attachment
-/// order for Ethernet controllers. Keep other devices in their walk slots,
-/// and preserve PCI order between ports owned by the same module.
-fn order_module_ethernet(devices: &mut [BusDevice], matches: &[ModuleThunk]) {
+/// order for PCI network controllers. A ConnectX-3 Ethernet port can report
+/// subclass 0x80 ("other network controller"). Keep other devices in their
+/// walk slots and preserve PCI order between ports owned by the same module.
+fn order_module_network_devices(devices: &mut [BusDevice], matches: &[ModuleThunk]) {
     let ports: Vec<_> = devices
         .iter_mut()
         .filter_map(|device| {
-            if device.id.class >> 8 != 0x0200 || !matches!(device.kind, BusKind::Pcie { .. }) {
+            if device.id.class >> 16 != 0x02 || !matches!(device.kind, BusKind::Pcie { .. }) {
                 return None;
             }
             let module = matches
@@ -427,19 +428,19 @@ fn order_module_ethernet(devices: &mut [BusDevice], matches: &[ModuleThunk]) {
 }
 
 #[cfg(feature = "kernel-test")]
-fn smoke_module_ethernet_attach_order() -> narf_kernel_test::TestResult {
+fn smoke_module_network_attach_order() -> narf_kernel_test::TestResult {
     extern "C" fn probe(_: u64, _: u64) -> i32 {
         0
     }
-    let driver = |owner, device| ModuleThunk {
+    let driver = |owner, vendor, device| ModuleThunk {
         owner,
         device,
-        vendor: 1,
+        vendor,
         name: "fixture",
         thunk: probe,
     };
-    let device = |id, class| {
-        let addr = crate::addr::PcieAddr::new(0, 1, id as u8, 0);
+    let device = |bus, vendor, id, class| {
+        let addr = crate::addr::PcieAddr::new(0, bus, 0, 0);
         BusDevice {
             addr: BusAddr::Pcie(addr),
             kind: BusKind::Pcie {
@@ -447,7 +448,7 @@ fn smoke_module_ethernet_attach_order() -> narf_kernel_test::TestResult {
                 cfg_phys: narf_memory::PhysAddr::new(0),
             },
             id: crate::DeviceId {
-                vendor: 1,
+                vendor,
                 device: id,
                 class,
                 subsystem_vendor: 0,
@@ -456,23 +457,27 @@ fn smoke_module_ethernet_attach_order() -> narf_kernel_test::TestResult {
         }
     };
     let mut devices = [
-        device(1, 0x020000),
-        device(2, 0x010800),
-        device(3, 0x020000),
-        device(4, 0x020000),
-        device(5, 0x020000),
+        device(1, 0x15b3, 0x1003, 0x028000), // ConnectX-3 in Ethernet mode
+        device(2, 0x144d, 0xa808, 0x010802), // NVMe
+        device(3, 0x8086, 0x100e, 0x020000), // built-in Ethernet driver
+        device(5, 0x10ec, 0x8125, 0x020000), // RTL8125
+        device(6, 0x10ec, 0x8126, 0x020000),
     ];
-    // First module matches both ports 4 and 5. Their PCI order wins over
-    // their order in its ID table. Port 3 has a built-in driver.
-    let drivers = [driver(10, 5), driver(10, 4), driver(11, 1)];
-    order_module_ethernet(&mut devices, &drivers);
-    if devices.map(|dev| dev.id.device) != [4, 2, 3, 5, 1] {
-        return narf_kernel_test::TestResult::Fail("unexpected Ethernet probe order");
+    // Module order is Realtek then mlx4. Keep PCI order within Realtek,
+    // independent of the ID table, and leave NVMe and the built-in NIC in place.
+    let drivers = [
+        driver(10, 0x10ec, 0x8126),
+        driver(10, 0x10ec, 0x8125),
+        driver(11, 0x15b3, 0x1003),
+    ];
+    order_module_network_devices(&mut devices, &drivers);
+    if devices.map(|dev| dev.id.device) != [0x8125, 0xa808, 0x100e, 0x8126, 0x1003] {
+        return narf_kernel_test::TestResult::Fail("unexpected network probe order");
     }
     narf_kernel_test::TestResult::Pass
 }
 #[cfg(feature = "kernel-test")]
-narf_kernel_test::kernel_test_in!("bus", smoke_module_ethernet_attach_order);
+narf_kernel_test::kernel_test_in!("bus", smoke_module_network_attach_order);
 
 /// Walk every device in the bus registry and bind a driver to it.
 ///
@@ -499,7 +504,7 @@ narf_kernel_test::kernel_test_in!("bus", smoke_module_ethernet_attach_order);
 /// drivers do this, notably Intel VMD enumerating the functions
 /// behind the bridge (issue #933). Devices appended by an
 /// earlier probe in the same call are attempted as a fresh batch
-/// (including Ethernet module ordering) before the call returns (bus spec §9.5). Every
+/// (including network module ordering) before the call returns (bus spec §9.5). Every
 /// device is attempted at most once per call: the registry is
 /// append-only during a walk (probes append via
 /// `append_devices`; `install` is an enumeration / test-setup
@@ -510,7 +515,7 @@ pub fn probe_all(
     authority.check_live()?;
     let drivers = registered();
     let mut devs = devices();
-    order_module_ethernet(&mut devs, &MODULE_THUNKS.lock());
+    order_module_network_devices(&mut devs, &MODULE_THUNKS.lock());
     let mut bound = 0u32;
 
     // Index-based walk over a refreshable snapshot (bus spec
@@ -592,7 +597,7 @@ pub fn probe_all(
             // snapshot already in hand.
             let mut fresh = devices();
             if fresh.len() > devs.len() {
-                order_module_ethernet(&mut fresh[idx..], &MODULE_THUNKS.lock());
+                order_module_network_devices(&mut fresh[idx..], &MODULE_THUNKS.lock());
                 devs = fresh;
             }
         }
