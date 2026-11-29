@@ -448,7 +448,7 @@ impl Plan {
             Request::SetCrtc(r, _) => {
                 let target = card
                     .crtc(r.crtc_id)
-                    .map(|c| c.clone())
+                    .cloned()
                     .map_err(|_| FsError::NotFound)?;
                 previous.filter(|p| p.id == target.id).unwrap_or(target)
             }

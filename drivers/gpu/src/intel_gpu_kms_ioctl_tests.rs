@@ -1368,11 +1368,53 @@ kernel_test_in!(
     intel_kms_content_protection_round_trip
 );
 
+/// An Intel card in the DRM registry for the HDMI SETCRTC smokes.
+/// `execute_plan`'s HDMI branches resolve the card index through
+/// `card_index_of`, which only matches mode-state Arcs present in the
+/// registry — a freestanding card never matches, so every HDMI SETCRTC
+/// failed with `NoDevice` (issue #2636). The PCI ids are the same
+/// obviously-fake fixture pair the HDCP test in this file uses; the
+/// setcrtc path never consults them.
+#[derive(Debug)]
+struct HdmiCard;
+impl crate::drm_registry::DrmCard for HdmiCard {
+    fn name(&self) -> &str {
+        "intel-hdmi-fixture"
+    }
+    fn driver(&self) -> &str {
+        "intel-gpu"
+    }
+    fn vendor_id(&self) -> u16 {
+        0xf00d
+    }
+    fn device_id(&self) -> u16 {
+        0xcafe
+    }
+    fn subsystem_vendor(&self) -> u16 {
+        0
+    }
+    fn subsystem_device(&self) -> u16 {
+        0
+    }
+    fn vbios_version(&self) -> Option<&str> {
+        None
+    }
+    fn gpu_busy_percent(&self) -> Option<u32> {
+        None
+    }
+    fn power_state(&self) -> &str {
+        "D0"
+    }
+}
+
 fn hdmi_mode() -> ModeState {
     let mut card = crate::intel_gpu_hdmi::tests::hdmi_connector_card();
     card.native_atomic = true;
     card.master_open(7);
-    Arc::new(IrqSafeSpinLock::new(card))
+    // Return the registry's own Arc, not a fresh one: `card_index_of`
+    // matches by `Arc::ptr_eq` against the registered mode state.
+    let index = crate::drm_registry::register_drm_card_with_state(Arc::new(HdmiCard), card);
+    crate::drm_registry::mode_state(index).expect("HDMI card registered")
 }
 
 fn hdmi_framebuffer(mode: &ModeState, owner: u64) -> Result<u32, FsError> {
@@ -1453,10 +1495,9 @@ fn intel_kms_hdmi_setcrtc_modesets_via_connector() -> TestResult {
         ));
         call.as_mut().poll(&mut Context::from_waker(Waker::noop()))
     };
-    assert_eq!(
-        run(&mut device, hdmi_setcrtc(&mode, target, 1)),
-        Poll::Ready(Ok(0))
-    );
+    if run(&mut device, hdmi_setcrtc(&mode, target, 1)) != Poll::Ready(Ok(0)) {
+        return TestResult::Fail("HDMI SETCRTC modeset must succeed");
+    }
     if device.hdmi_modesets.load(Ordering::Acquire) != 1
         || device.hdmi_copies.load(Ordering::Acquire) != 1
     {
@@ -1523,10 +1564,9 @@ fn intel_kms_hdmi_setcrtc_wrong_mode_refused() -> TestResult {
         },
         Some(6),
     );
-    assert_eq!(
-        run(&mut device, request),
-        Poll::Ready(Err(FsError::Unsupported))
-    );
+    if run(&mut device, request) != Poll::Ready(Err(FsError::Unsupported)) {
+        return TestResult::Fail("HDMI SETCRTC with a wrong mode must be refused");
+    }
     if device.hdmi_modesets.load(Ordering::Acquire) != 0 {
         return TestResult::Fail("a refused HDMI modeset must not reach the backend");
     }
@@ -1564,7 +1604,9 @@ fn intel_kms_hdmi_setcrtc_off_stops_pipe() -> TestResult {
         },
         Some(6),
     );
-    assert_eq!(run(&mut device, request), Poll::Ready(Ok(0)));
+    if run(&mut device, request) != Poll::Ready(Ok(0)) {
+        return TestResult::Fail("HDMI SETCRTC without a framebuffer must succeed");
+    }
     if device.hdmi_offs.load(Ordering::Acquire) != 1 {
         return TestResult::Fail("HDMI SETCRTC without a framebuffer must stop the pipe");
     }
@@ -1615,10 +1657,9 @@ fn intel_kms_hdmi_pageflip_refused() -> TestResult {
         reserved: 0,
         user_data: 0,
     });
-    assert_eq!(
-        run(&mut device, request),
-        Poll::Ready(Err(FsError::NotFound))
-    );
+    if run(&mut device, request) != Poll::Ready(Err(FsError::NotFound)) {
+        return TestResult::Fail("HDMI pageflip without an atomic binding must be refused");
+    }
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/intel_gpu_kms", intel_kms_hdmi_pageflip_refused);
@@ -1649,10 +1690,9 @@ fn intel_kms_hdmi_atomic_binding_refused() -> TestResult {
         props: vec![CONNECTOR_CRTC_ID_PROP_ID],
         values: vec![4],
     });
-    assert_eq!(
-        run(&mut device, request),
-        Poll::Ready(Err(FsError::Unsupported))
-    );
+    if run(&mut device, request) != Poll::Ready(Err(FsError::Unsupported)) {
+        return TestResult::Fail("HDMI atomic connector binding must be refused");
+    }
     TestResult::Pass
 }
 kernel_test_in!(
