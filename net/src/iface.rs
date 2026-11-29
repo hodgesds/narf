@@ -2634,14 +2634,23 @@ pub fn for_dst(dst: [u8; 4]) -> Option<NetIfaceSnapshot> {
 }
 
 pub fn for_dst_in(net_ns_id: u64, dst: [u8; 4]) -> Option<NetIfaceSnapshot> {
-    if let Some(r) = crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(dst)) {
-        if let Some(s) = lookup_in(net_ns_id, &r.iface) {
-            if s.link_layer == LinkLayer::Ethernet {
-                return Some(s);
+    ethernet_route_in(net_ns_id, dst).map(|(iface, _)| iface)
+}
+
+/// Keep the output device and next hop from one FIB lookup. If no Ethernet
+/// route exists, preserve the direct-send fallback through the primary NIC.
+pub(crate) fn ethernet_route_in(
+    net_ns_id: u64,
+    dst: [u8; 4],
+) -> Option<(NetIfaceSnapshot, [u8; 4])> {
+    if let Some(route) = crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(dst)) {
+        if let Some(dev) = lookup_in(net_ns_id, &route.iface) {
+            if dev.link_layer == LinkLayer::Ethernet {
+                return Some((dev, route.nexthop.0));
             }
         }
     }
-    primary_in(net_ns_id)
+    primary_in(net_ns_id).map(|dev| (dev, dst))
 }
 
 /// Send a complete Ethernet frame through the iface chosen by

@@ -2972,14 +2972,13 @@ kernel_test_in!("net/arp-ingress", smoke_arp_reply_leaves_the_ingress_device);
 // sent on the bound NIC but took the next hop from the unbound lookup and
 // resolved it on whichever NIC `for_dst` picked, so the queued frame waited
 // for a reply that could only arrive on the other NIC.
-fn smoke_udp_bound_device_routes_and_resolves_on_that_device() -> TestResult {
+fn check_udp_egress_neighbor(bound: bool) -> TestResult {
     use crate::pkt::{write_arp, ArpPacket, ARP_OP_REPLY, ARP_OP_REQUEST, ETHERTYPE_ARP};
     const A: &str = "e2e-bdev-a";
     const B: &str = "e2e-bdev-b";
     const A_IP: [u8; 4] = [10, 32, 3, 165];
     const A_GW: [u8; 4] = [10, 32, 3, 1];
     const B_IP: [u8; 4] = [10, 32, 1, 211];
-    const B_GW: [u8; 4] = [10, 32, 1, 254];
     const B_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x32, 0x0b];
     const B_GW_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x00, 0x32, 0xfe];
     const DST: [u8; 4] = [9, 9, 9, 9];
@@ -2996,42 +2995,50 @@ fn smoke_udp_bound_device_routes_and_resolves_on_that_device() -> TestResult {
             && f[ETH_HDR_LEN + 9] == IP_PROTO_UDP
     };
 
+    // Exercise distinct gateways for the explicit binding and a shared
+    // gateway for the two default routes of the unbound socket.
+    let b_gateway = if bound { [10, 32, 3, 254] } else { A_GW };
     full_reset(A, A_IP, A_GW);
     iface::register(B, B_MAC, capture_b);
     iface::set_link_state(B, true);
-    iface::set_iface_ipv4_fields(B, B_IP, B_GW);
+    iface::set_iface_ipv4_fields(B, B_IP, b_gateway);
     iface::add_addr(B, B_IP, 22);
     default_via(A, A_GW, 100);
-    default_via(B, B_GW, 600);
+    default_via(B, b_gateway, if bound { 600 } else { 50 });
+    // A has the more specific connected route to B's gateway and knows a
+    // different MAC for it. A lookup by gateway address alone selects A.
+    let other_mac = [0x02, 0, 0, 0, 0x32, 0xaa];
+    arp_cache::insert(A, b_gateway, other_mac);
+    crate::tcp_stack::__arp_insert_legacy(b_gateway, other_mac);
     let Some(b_index) = iface::ifindex_of(B) else {
         return TestResult::Fail("second test device has no ifindex");
     };
     drain_captured();
     B_TX.lock().clear();
 
-    let payload = b"bound-to-b";
+    let payload = b"dns-via-b";
     let opts = UdpOptions {
-        bind_to_device: b_index,
+        bind_to_device: if bound { b_index } else { 0 },
         ..UdpOptions::default()
     };
     let sent =
         crate::udp_sock::udp_send_from(0, 49170, SocketAddrV4::new(DST, 53), payload, &opts, None);
     if sent != Ok(payload.len()) {
-        return TestResult::Fail("bound UDP send to an unresolved next hop was not accepted");
+        return TestResult::Fail("UDP send to an unresolved next hop was not accepted");
     }
     let on_a = drain_captured();
     let on_b = ::core::mem::take(&mut *B_TX.lock());
     if on_a.iter().any(|f| is_arp(f) || is_udp(f)) {
-        return TestResult::Fail("a send bound to B put frames on A");
+        return TestResult::Fail("a send routed through B put frames on A");
     }
     let Some(request) = on_b.iter().find(|&f| is_arp(f)) else {
-        return TestResult::Fail("the bound device's next hop was not resolved on that device");
+        return TestResult::Fail("ARP did not resolve the gateway on the selected device");
     };
     let arp = &request[ETH_HDR_LEN..];
     if u16::from_be_bytes([arp[6], arp[7]]) != ARP_OP_REQUEST
         || arp[8..14] != B_MAC
         || arp[14..18] != B_IP
-        || arp[24..28] != B_GW
+        || arp[24..28] != b_gateway
     {
         return TestResult::Fail("ARP request is not for B's gateway from B's address");
     }
@@ -3043,7 +3050,7 @@ fn smoke_udp_bound_device_routes_and_resolves_on_that_device() -> TestResult {
         &ArpPacket {
             op: ARP_OP_REPLY,
             sha: B_GW_MAC,
-            spa: B_GW,
+            spa: b_gateway,
             tha: B_MAC,
             tpa: B_IP,
         },
@@ -3051,7 +3058,7 @@ fn smoke_udp_bound_device_routes_and_resolves_on_that_device() -> TestResult {
     crate::tcp_stack::handle_arp_on_in(&reply, 0, Some(B));
     let on_b = ::core::mem::take(&mut *B_TX.lock());
     let Some(frame) = on_b.iter().find(|&f| is_udp(f)) else {
-        return TestResult::Fail("ARP reply on B did not release the bound datagram");
+        return TestResult::Fail("ARP reply on B did not release the queued datagram");
     };
     let ip = &frame[ETH_HDR_LEN..];
     if frame[..6] != B_GW_MAC
@@ -3060,13 +3067,34 @@ fn smoke_udp_bound_device_routes_and_resolves_on_that_device() -> TestResult {
         || ip[16..20] != DST
         || frame[ETH_HDR_LEN + IPV4_HDR_LEN + UDP_HDR_LEN..] != *payload
     {
-        return TestResult::Fail("bound datagram is not B's, to B's gateway");
+        return TestResult::Fail("datagram is not B's, to B's gateway");
     }
     if drain_captured().iter().any(is_udp) {
-        return TestResult::Fail("bound datagram also left A");
+        return TestResult::Fail("datagram also left A");
+    }
+    // A later observation on A must not replace the warm entry for B.
+    crate::tcp_stack::__arp_insert_legacy(b_gateway, other_mac);
+    if crate::udp_sock::udp_send_from(0, 49170, SocketAddrV4::new(DST, 53), payload, &opts, None)
+        != Ok(payload.len())
+    {
+        return TestResult::Fail("second send to the resolved gateway failed");
+    }
+    let warm = ::core::mem::take(&mut *B_TX.lock());
+    if !warm.iter().any(|f| is_udp(f) && f[..6] == B_GW_MAC) || warm.iter().any(is_arp) {
+        return TestResult::Fail("second send did not use the selected device's cached gateway");
     }
     TestResult::Pass
 }
+fn smoke_udp_bound_device_routes_and_resolves_on_that_device() -> TestResult {
+    check_udp_egress_neighbor(true)
+}
+fn smoke_udp_default_route_resolves_on_its_own_device() -> TestResult {
+    check_udp_egress_neighbor(false)
+}
+kernel_test_in!(
+    "net/udp-egress",
+    smoke_udp_default_route_resolves_on_its_own_device
+);
 kernel_test_in!(
     "net/udp-bound-dev",
     smoke_udp_bound_device_routes_and_resolves_on_that_device
