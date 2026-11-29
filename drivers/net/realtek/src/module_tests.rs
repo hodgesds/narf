@@ -9,6 +9,37 @@ fn module_firmware_packet_io_and_failures() {
     }
     assert_eq!(crate::register(), 0);
     assert_eq!(hw::probe(1), 0);
+    assert_eq!(
+        hw::MODEL.lock().unwrap().reg(3, 0x37) & 0x0c,
+        0,
+        "DMA must wait for PHY"
+    );
+    let frame = [0xabu8; 60];
+    assert_eq!(hw::transmit(1, &frame), -100, "firmware not ready");
+    assert_eq!(hw::poll(1), 0);
+    assert!(!hw::MODEL.lock().unwrap().carrier);
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.fw_missing = false;
+        // > 1 MiB of valid instructions, crossing seventeen broker chunks.
+        m.firmware = std::vec![0, 0, 0, 0x10].repeat(262145);
+        // Finish firmware with BMCR_RESET; the PHY remains busy for reads.
+        m.firmware.extend_from_slice(&0x8000_8000u32.to_le_bytes());
+        m.rtl_phy_reset_reads = 3;
+    }
+    hw::CLOCK.fetch_add(1_000_000_000, Ordering::Relaxed);
+    assert_eq!(hw::poll(1), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert!(m.carrier);
+        assert_eq!(m.fw_reads.len(), 17);
+        assert_eq!(m.closes, 1);
+        assert!(m.retain);
+        assert!(
+            !m.rtl_phy_reset_config_violation,
+            "PHY table ran during firmware reset"
+        );
+    }
     {
         let m = hw::MODEL.lock().unwrap();
         // Independent Linux MAC_VER_63 values, not driver helper round trips.
@@ -46,32 +77,6 @@ fn module_firmware_packet_io_and_failures() {
         assert!(
             failures.is_empty(),
             "Linux startup mismatches: {failures:?}"
-        );
-    }
-    let frame = [0xabu8; 60];
-    assert_eq!(hw::transmit(1, &frame), -100, "firmware not ready");
-    assert_eq!(hw::poll(1), 0);
-    assert!(!hw::MODEL.lock().unwrap().carrier);
-    {
-        let mut m = hw::MODEL.lock().unwrap();
-        m.fw_missing = false;
-        // > 1 MiB of valid instructions, crossing seventeen broker chunks.
-        m.firmware = std::vec![0, 0, 0, 0x10].repeat(262145);
-        // Finish firmware with BMCR_RESET; the PHY remains busy for reads.
-        m.firmware.extend_from_slice(&0x8000_8000u32.to_le_bytes());
-        m.rtl_phy_reset_reads = 3;
-    }
-    hw::CLOCK.fetch_add(1_000_000_000, Ordering::Relaxed);
-    assert_eq!(hw::poll(1), 0);
-    {
-        let m = hw::MODEL.lock().unwrap();
-        assert!(m.carrier);
-        assert_eq!(m.fw_reads.len(), 17);
-        assert_eq!(m.closes, 1);
-        assert!(m.retain);
-        assert!(
-            !m.rtl_phy_reset_config_violation,
-            "PHY table ran during firmware reset"
         );
     }
     assert_eq!(hw::transmit(1, &frame), 0);
@@ -114,7 +119,12 @@ fn module_firmware_packet_io_and_failures() {
             .unwrap()
             .inject_rtl(&packet, usize::from(i) + 2, 0);
     }
-    assert_eq!(hw::poll(1), 0);
+    assert!(hw::MODEL.lock().unwrap().budgeted);
+    assert_eq!(
+        hw::poll(1),
+        1,
+        "full budget must request an immediate repoll"
+    );
     assert_eq!(hw::MODEL.lock().unwrap().rx.len(), 65);
     assert_eq!(hw::poll(1), 0);
     assert_eq!(hw::MODEL.lock().unwrap().rx.len(), 66);
@@ -131,10 +141,106 @@ fn module_firmware_packet_io_and_failures() {
     }
     assert_eq!(hw::MODEL.lock().unwrap().sent.len(), 257);
     assert_eq!(hw::MODEL.lock().unwrap().rx.len(), 322);
-    // TX ownership timeout must not overwrite the already-submitted packet.
+    // Delayed DMA must not block submissions or corrupt a full ring. One
+    // descriptor is reserved, matching the kernel's stop/wake geometry.
     hw::MODEL.lock().unwrap().auto_tx = false;
+    let before = hw::CLOCK.load(Ordering::Relaxed);
+    for _ in 0..255 {
+        assert_eq!(hw::transmit(1, &frame), 0);
+    }
+    assert!(
+        hw::CLOCK.load(Ordering::Relaxed) - before < 1_000_000,
+        "TX waited for DMA"
+    );
+    assert_eq!(hw::transmit(1, &[0x55; 60]), -11);
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.complete_rtl(1);
+        m.auto_tx = true;
+    }
+    assert_eq!(hw::poll(1), 0); // reclaim re-rings the doorbell for the rest
+    assert_eq!(hw::poll(1), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.sent.len(), 512);
+        assert!(m.sent.iter().all(|p| p == &frame));
+        assert!(m.tx_pending.is_empty());
+        assert_eq!(m.tx_completed, 512);
+    }
+    // A stalled owned descriptor triggers one bounded drain/reset/rearm.
+    hw::MODEL.lock().unwrap().auto_tx = false;
+    assert_eq!(hw::transmit(1, &frame), 0);
+    hw::CLOCK.fetch_add(6_000_000_000, Ordering::Relaxed);
+    // A down carrier is not evidence of a wedged TX engine. Keep ownership
+    // and recover only once link returns while the descriptor is still stuck.
+    hw::MODEL.lock().unwrap().regs.insert((3, 0x6c), phy & !2);
+    assert_eq!(hw::poll(1), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().tx_resets, 0);
+    hw::MODEL.lock().unwrap().regs.insert((3, 0x6c), phy);
+    hw::STEP.store(100_000, Ordering::Relaxed);
+    let before = hw::CLOCK.load(Ordering::Relaxed);
+    assert_eq!(hw::poll(1), 0);
+    assert!(hw::CLOCK.load(Ordering::Relaxed) - before < 150_000_000);
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.tx_resets, 1);
+        assert!(m.tx_running && m.carrier && m.retain);
+        assert!(m.tx_pending.is_empty());
+        let stop = m
+            .rtl_writes
+            .iter()
+            .rposition(|&(o, v, _)| o == 0x37 && v & 0x80 != 0)
+            .unwrap();
+        let reset = m
+            .rtl_writes
+            .iter()
+            .rposition(|&(o, v, _)| o == 0x37 && v == 0x10)
+            .unwrap();
+        let start = m
+            .rtl_writes
+            .iter()
+            .rposition(|&(o, v, _)| o == 0x37 && v == 0x0c)
+            .unwrap();
+        assert!(stop < reset && reset < start);
+        m.auto_tx = true;
+        m.inject_rtl(&frame, 0, 0);
+    }
+    assert_eq!(hw::transmit(1, &frame), 0);
+    assert_eq!(hw::poll(1), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().rx.last().unwrap(), &frame);
+    assert_eq!(hw::MODEL.lock().unwrap().sent.len(), 513);
+    // Error ISR recovery follows the same path, including bounded FIFO waits.
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.regs.insert((3, 0x3c), 1 << 15);
+        m.regs.insert((3, 0xd3), 0);
+        m.regs.insert((3, 0xe2), 0);
+    }
+    assert_eq!(hw::poll(1), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().tx_resets, 2);
+    // Failed reset must leave the owned descriptor intact and the interface
+    // permanently down, never reusing DMA still possibly owned by hardware.
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.auto_tx = false;
+        m.stuck_reset = true;
+    }
+    assert_eq!(hw::transmit(1, &frame), 0);
+    let owned = hw::MODEL.lock().unwrap().rtl_tx_flags(0);
+    assert_ne!(owned & (1 << 31), 0);
+    hw::CLOCK.fetch_add(6_000_000_000, Ordering::Relaxed);
+    let before = hw::CLOCK.load(Ordering::Relaxed);
+    assert_eq!(hw::poll(1), 0);
+    assert!(hw::CLOCK.load(Ordering::Relaxed) - before < 150_000_000);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.rtl_tx_flags(0), owned);
+        assert!(!m.carrier && !m.tx_running && m.retain);
+    }
+    assert_eq!(hw::transmit(1, &frame), -5);
+    assert_eq!(hw::poll(1), -5);
+    hw::MODEL.lock().unwrap().stuck_reset = false;
     hw::STEP.store(1_000_000, Ordering::Relaxed);
-    assert_ne!(hw::transmit(1, &frame), 0);
     // Check the shared receive API, not just the module's delivery wrapper:
     // built-in and module users must both receive packets without FCS.
     hw::MODEL.lock().unwrap().firmware = 0x8000_8000u32.to_le_bytes().to_vec();
@@ -142,6 +248,12 @@ fn module_firmware_packet_io_and_failures() {
     // SAFETY: this test exclusively owns the model BAR and DMA allocations.
     let nic = unsafe { crate::rtl8125::RtlNic::bring_up(&dev) }.unwrap();
     nic.configure_module_phy().unwrap();
+    hw::MODEL.lock().unwrap().auto_tx = true;
+    nic.transmit(&[0x5a; 16384], &crate::platform::net::TxMeta::plain())
+        .unwrap();
+    assert_eq!(hw::MODEL.lock().unwrap().sent.last().unwrap().len(), 16384);
+    let completion = nic.reclaim_tx();
+    assert_eq!((completion.packets, completion.bytes), (1, 16384));
     hw::MODEL.lock().unwrap().inject_rtl(&frame, 0, 0);
     assert_eq!(nic.receive().unwrap(), frame, "shared RX API includes FCS");
 

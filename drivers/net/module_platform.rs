@@ -60,6 +60,11 @@ mod module {
             pub fn narf_dma_free(dev: u64, handle: u64) -> i32;
             pub fn narf_dma_retain_on_teardown(dev: u64, retain: u32) -> i32;
             pub fn narf_spawn_poller(dev: u64, callback: usize, cookie: u64) -> i32;
+            pub fn narf_spawn_budgeted_poller(dev: u64, callback: usize, cookie: u64) -> i32;
+            pub fn narf_netif_enable_tx_queue(dev: u64, ifindex: u32, ring_len: u32) -> i32;
+            pub fn narf_netif_tx_complete(dev: u64, ifindex: u32, packets: u32, bytes: u64) -> i32;
+            pub fn narf_netif_tx_quiesce(dev: u64, ifindex: u32) -> i32;
+            pub fn narf_netif_tx_reset(dev: u64, ifindex: u32, running: u32) -> i32;
             pub fn narf_netif_register_with_context(
                 dev: u64,
                 mac: *const u8,
@@ -362,6 +367,14 @@ pub mod network {
     pub trait Nic: Send + Sync {
         fn transmit(&self, frame: &[u8]) -> Result<(), i32>;
         fn poll(&self);
+        fn poll_budget(&self) -> bool {
+            self.poll();
+            false
+        }
+        // Opt-in promises transmit only enqueues, without pumping or waiting.
+        fn tx_ring_len(&self) -> Option<u32> {
+            None
+        }
         fn link_up(&self) -> bool;
         fn failed(&self) -> bool;
     }
@@ -403,6 +416,11 @@ pub mod network {
                 &mut ifindex,
             )
         })?;
+        let ring_len = nic.tx_ring_len();
+        if let Some(len) = ring_len {
+            // SAFETY: Nic's opt-in promises the nonblocking FIFO contract.
+            result(unsafe { ffi::narf_netif_enable_tx_queue(device.token, ifindex, len) })?;
+        }
         let carrier = nic.link_up();
         // SAFETY: newly registered interface belongs to this device grant.
         result(unsafe { ffi::narf_netif_set_link(device.token, ifindex, u32::from(carrier)) })?;
@@ -416,7 +434,15 @@ pub mod network {
         }));
         // SAFETY: static poll callback and device token remain valid until the kernel drains upcalls.
         result(unsafe {
-            ffi::narf_spawn_poller(device.token, poll as *const () as usize, device.token)
+            if ring_len.is_some() {
+                ffi::narf_spawn_budgeted_poller(
+                    device.token,
+                    poll as *const () as usize,
+                    device.token,
+                )
+            } else {
+                ffi::narf_spawn_poller(device.token, poll as *const () as usize, device.token)
+            }
         })
     }
     extern "C" fn tx(token: u64, frame: *const u8, len: usize) -> i32 {
@@ -426,8 +452,13 @@ pub mod network {
         let Some(device) = lookup(token) else {
             return -19;
         };
-        let Some(_busy) = enter(&device.transmitting) else {
-            return -11;
+        let _busy = if device.nic.tx_ring_len().is_none() {
+            let Some(busy) = enter(&device.transmitting) else {
+                return -11;
+            };
+            Some(busy)
+        } else {
+            None
         };
         if device.nic.failed() {
             return -5;
@@ -453,6 +484,10 @@ pub mod network {
             return 0;
         };
         if device.nic.failed() {
+            if device.nic.tx_ring_len().is_some() {
+                let _ = tx_quiesce(token);
+                let _ = tx_reset(token, false);
+            }
             narf_module_rt::printkln!(
                 "module-net: ifindex={} device failed; stopping poller",
                 device.ifindex
@@ -461,7 +496,7 @@ pub mod network {
             let _ = unsafe { ffi::narf_netif_set_link(token, device.ifindex, 0) };
             return -5;
         }
-        device.nic.poll();
+        let more = device.nic.poll_budget();
         let carrier = device.nic.link_up();
         // SAFETY: KABI validates the interface against this device and owner.
         let result = unsafe { ffi::narf_netif_set_link(token, device.ifindex, u32::from(carrier)) };
@@ -472,7 +507,25 @@ pub mod network {
                 if carrier { "up" } else { "down" }
             );
         }
-        0
+        i32::from(more)
+    }
+    #[allow(dead_code)] // Shared with modules that have not opted into queued TX.
+    pub fn tx_complete(token: u64, packets: u32, bytes: u64) -> Result<(), i32> {
+        let device = lookup(token).ok_or(-19)?;
+        // SAFETY: FIFO batch from this device, outside the driver lock.
+        result(unsafe { ffi::narf_netif_tx_complete(token, device.ifindex, packets, bytes) })
+    }
+    #[allow(dead_code)] // Shared with modules that have not opted into queued TX.
+    pub fn tx_quiesce(token: u64) -> Result<(), i32> {
+        let device = lookup(token).ok_or(-19)?;
+        // SAFETY: poll context with no ring lock held.
+        result(unsafe { ffi::narf_netif_tx_quiesce(token, device.ifindex) })
+    }
+    #[allow(dead_code)] // Shared with modules that have not opted into queued TX.
+    pub fn tx_reset(token: u64, running: bool) -> Result<(), i32> {
+        let device = lookup(token).ok_or(-19)?;
+        // SAFETY: caller has quiesced admissions and completed recovery.
+        result(unsafe { ffi::narf_netif_tx_reset(token, device.ifindex, u32::from(running)) })
     }
     pub fn deliver(token: u64, frame: &mut [u8]) {
         let Some(device) = lookup(token) else {

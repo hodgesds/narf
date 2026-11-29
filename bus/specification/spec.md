@@ -525,6 +525,14 @@ pub fn module_spawn_poller(
     callback: ModuleCallbackFn,
     cookie: u64,
 ) -> i32;
+/// Return 1 to yield/re-poll, 0 to sleep 1 ms, otherwise retire.
+/// The original module_spawn_poller keeps its nonzero-means-stop contract.
+pub fn module_spawn_budgeted_poller(owner: u64, dev: u64, callback: ModuleCallbackFn, cookie: u64) -> i32;
+/// Opt into nonblocking FIFO copy TX; ring_len in 3..=4096, capacity ring_len-1.
+pub fn module_netif_enable_tx_queue(owner: u64, dev: u64, ifindex: u32, ring_len: u32) -> i32;
+pub fn module_netif_tx_complete(owner: u64, dev: u64, ifindex: u32, packets: u32, bytes: u64) -> i32;
+pub fn module_netif_tx_quiesce(owner: u64, dev: u64, ifindex: u32) -> i32;
+pub fn module_netif_tx_reset(owner: u64, dev: u64, ifindex: u32, running: bool) -> i32;
 pub fn module_netif_register(
     owner: u64,
     dev: u64,
@@ -557,6 +565,21 @@ pub type ModuleContextRetiredHook = fn(owner: u64, token: u64);
 pub fn set_module_context_retired_hook(hook: ModuleContextRetiredHook);
 pub fn module_context_retired(owner: u64, token: u64);
 ```
+
+The queued-TX opt-in validates owner, device capability and ifindex for
+every operation, attaches `TxBackpressure`, and retains connection charges
+in a bounded kernel FIFO. The per-interface admission lock covers the short
+module enqueue callback and accounting publication. An opted-in callback
+must never wait, pump tasks, deliver RX or invoke completion/recovery exports.
+It returns 0 only after enqueue, -EAGAIN without enqueue when full. A
+completion must match the FIFO packet/byte counts; mismatches return -EINVAL
+without consuming records. Completion/reset wakes TCP outside all queue
+locks. Quiesce closes admissions and drains callbacks before hardware reset;
+reset requires quiesce, discards charges, then reopens only after hardware
+recovery succeeds. A failed reset/teardown permanently closes the host queue,
+wakes waiters and releases charges independently of DMA retention. The module
+must serialize completion and recovery; no module function pointer is called
+outside the existing lifecycle/domain gate.
 
 The module subsystem installs all three call gates. They resolve `owner` to the
 module's load-time domain and enter that domain before invoking module text.

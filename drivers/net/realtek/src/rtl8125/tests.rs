@@ -574,11 +574,11 @@ kernel_test_in!("drivers/net/rtl8125", smoke_rtl8125_mtu_switch);
 
 fn smoke_rtl8125_model() -> TestResult {
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicBool, AtomicU64};
+    use core::sync::atomic::AtomicBool;
 
     use super::{
         alloc_coherent, ChipKind, DomainId, IrqSafeSpinLock, MmioRegion, Rtl8125Nic, RtlNic,
-        RING_BYTES, RING_LEN, RTL_DEV_8125, RTL_VENDOR,
+        RING_BYTES, RTL_DEV_8125, RTL_VENDOR,
     };
     use crate::{HwNic, NicModel};
 
@@ -615,12 +615,7 @@ fn smoke_rtl8125_model() -> TestResult {
         mmio: csr,
         tx_ring,
         tx_pool: alloc::vec::Vec::new(),
-        tx_head: IrqSafeSpinLock::new(0),
-        tx_posted_at: IrqSafeSpinLock::new([0; RING_LEN]),
-        tx_timeouts: AtomicU64::new(0),
-        tx_resets: AtomicU64::new(0),
-        recovering: AtomicBool::new(false),
-        tx_epoch: AtomicU64::new(0),
+        tx: IrqSafeSpinLock::new(super::TxState::new().unwrap()),
         rx_ring,
         rx_pool: alloc::vec::Vec::new(),
         rx_head: IrqSafeSpinLock::new(0),
@@ -632,6 +627,12 @@ fn smoke_rtl8125_model() -> TestResult {
         link_up: false,
         suspended: AtomicBool::new(false),
         phy_ready: AtomicBool::new(true),
+        recovering: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+        tx_queue: narf_net::txq::TxQueue::new(narf_net::txq::TxQueueGeometry {
+            ring_len: RING_LEN as u32,
+            max_frame_descs: 1,
+        }),
         irq_vector: None,
         msix: None,
         addr: narf_bus::BusAddr::Mmio(mem.phys_addr()),
@@ -652,294 +653,3 @@ fn smoke_rtl8125_model() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/rtl8125", smoke_rtl8125_model);
-
-// ── TX watchdog (issue #796) ─────────────────────────────────────────
-
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-fn smoke_rtl8125_tx_stall_detection() -> TestResult {
-    use super::{tx_note_completed, tx_stalled, RING_LEN, TX_TIMEOUT_NS};
-    let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);
-    let mut posted = [0u64; RING_LEN];
-    if tx_stalled(&posted, 1_000_000, timeout) {
-        return TestResult::Fail("rtl8125 idle TX ring reported stalled");
-    }
-    let now = 10_000_000u64;
-    posted[5] = now;
-    if tx_stalled(&posted, now + timeout, timeout) {
-        return TestResult::Fail("rtl8125 TX stall fired at exactly the timeout");
-    }
-    if !tx_stalled(&posted, now + timeout + 1, timeout) {
-        return TestResult::Fail("rtl8125 TX stall did not fire past the timeout");
-    }
-    // A second, later post does not mask the older stuck one...
-    posted[6] = now + 100;
-    if !tx_stalled(&posted, now + timeout + 1, timeout) {
-        return TestResult::Fail("rtl8125 later TX post masked the stuck descriptor");
-    }
-    // ...and completing the oldest clears the stall once nothing
-    // aged remains.
-    tx_note_completed(&mut posted, 5, now);
-    if tx_stalled(&posted, now + timeout + 1, timeout) {
-        return TestResult::Fail("rtl8125 TX stall survived completing the stuck slot");
-    }
-    // A completion stamped for a different post leaves the
-    // current post's stamp alone.
-    tx_note_completed(&mut posted, 6, now);
-    if posted[6] == 0 {
-        return TestResult::Fail("rtl8125 completion cleared a different post's stamp");
-    }
-    tx_note_completed(&mut posted, 6, now + 100);
-    if tx_stalled(&posted, now + timeout + 1, timeout) {
-        return TestResult::Fail("rtl8125 empty TX ring reported stalled");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("drivers/net/rtl8125", smoke_rtl8125_tx_stall_detection);
-
-/// Fake RTL8125 for the TX-timeout fixture: a 4 KiB MMIO backing
-/// page plus a sleep-pump that emulates the two hardware
-/// behaviours recovery depends on — CR.RST self-clear
-/// (datasheet §2.4) and TX descriptor completion (OWN clear) once
-/// the test arms it. Built from the spec (register offsets, reset
-/// semantics), never from the implementation's constants.
-static FIXTURE_MMIO: AtomicU64 = AtomicU64::new(0);
-static FIXTURE_COMPLETE_TX: AtomicBool = AtomicBool::new(false);
-static FIXTURE_PUMP_REGISTERED: AtomicBool = AtomicBool::new(false);
-
-fn fixture_pump() {
-    let base = FIXTURE_MMIO.load(Ordering::Acquire);
-    if base == 0 {
-        return;
-    }
-    // SAFETY: fixture-owned fake MMIO; base is published by the
-    // fixture and cleared on drop. The backing page is 4 KiB, so
-    // every register offset below is in bounds.
-    unsafe {
-        let cr = core::ptr::read_volatile((base + super::REG_CR) as *const u8);
-        if cr & super::CR_RST != 0 {
-            core::ptr::write_volatile((base + super::REG_CR) as *mut u8, cr & !super::CR_RST);
-        }
-        if FIXTURE_COMPLETE_TX.load(Ordering::Acquire) {
-            let tnpds_lo = core::ptr::read_volatile((base + super::REG_TNPDS) as *const u32) as u64;
-            let tnpds_hi =
-                core::ptr::read_volatile((base + super::REG_TNPDS + 4) as *const u32) as u64;
-            let ring = (tnpds_hi << 32) | tnpds_lo;
-            if ring != 0 {
-                for slot in 0..super::RING_LEN {
-                    let desc = narf_memory::PhysAddr::new(
-                        ring + (slot * core::mem::size_of::<super::TxDesc>()) as u64,
-                    );
-                    // SAFETY: fixture-owned DMA ring; slot bounded.
-                    let word0 = desc.kernel_ptr::<u32>();
-                    if core::ptr::read_volatile(word0) & super::TXD_OWN != 0 {
-                        let word0_mut = desc.kernel_mut_ptr::<u32>();
-                        let flags = core::ptr::read_volatile(word0_mut);
-                        core::ptr::write_volatile(word0_mut, flags & !super::TXD_OWN);
-                    }
-                }
-            }
-        }
-    }
-}
-
-struct TxTimeoutFixture {
-    device: super::RtlNic,
-    _mmio_mem: super::DmaBuffer,
-}
-
-impl TxTimeoutFixture {
-    fn new() -> Self {
-        use super::{
-            alloc_coherent, channel, ChipKind, DomainId, Frame, IrqSafeSpinLock, MmioRegion,
-            RtlNic, CR_RE, CR_TE, PHYSTAT_LINKSTS, REG_CR, REG_PHYSTAT, REG_RDSAR, REG_RMS,
-            REG_TNPDS, RING_BYTES, RING_LEN, RX_BUF_LEN, RX_RING_N, TX_BUF_LEN, TX_RING_N,
-        };
-        // 4 KiB fake BAR2.
-        let mut mem = alloc_coherent(4096, DomainId::DRIVER_0).unwrap();
-        mem.as_mut_slice().fill(0);
-        let csr = MmioRegion {
-            phys: mem.phys_addr(),
-            virt: mem.as_mut_ptr() as u64,
-            len: mem.len() as u64,
-            kind: narf_bus::BarKind::Mmio32 {
-                prefetchable: false,
-            },
-        };
-        // Link up: the watchdog only fires with carrier.
-        // SAFETY: fixture-owned MMIO backing.
-        unsafe {
-            csr.write8(REG_PHYSTAT, PHYSTAT_LINKSTS);
-        }
-        FIXTURE_MMIO.store(csr.virt, Ordering::Release);
-        if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
-            narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
-        }
-        let tx_ring = alloc_coherent(RING_BYTES, DomainId::DRIVER_0).unwrap();
-        let rx_ring = alloc_coherent(RING_BYTES, DomainId::DRIVER_0).unwrap();
-        let mut tx_pool = alloc::vec::Vec::with_capacity(RING_LEN);
-        for _ in 0..RING_LEN {
-            tx_pool.push(alloc_coherent(TX_BUF_LEN, DomainId::DRIVER_0).unwrap());
-        }
-        let mut rx_pool = alloc::vec::Vec::with_capacity(RING_LEN);
-        for _ in 0..RING_LEN {
-            rx_pool.push(alloc_coherent(RX_BUF_LEN, DomainId::DRIVER_0).unwrap());
-        }
-        let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
-        let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
-        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
-        let device = RtlNic {
-            mmio: csr,
-            tx_ring,
-            tx_pool,
-            tx_head: IrqSafeSpinLock::new(0),
-            tx_posted_at: IrqSafeSpinLock::new([0; RING_LEN]),
-            tx_timeouts: AtomicU64::new(0),
-            tx_resets: AtomicU64::new(0),
-            recovering: AtomicBool::new(false),
-            tx_epoch: AtomicU64::new(0),
-            rx_ring,
-            rx_pool,
-            rx_head: IrqSafeSpinLock::new(0),
-            mac,
-            xid: 0,
-            chip_kind: ChipKind::Rtl8125B,
-            mtu: IrqSafeSpinLock::new(1500),
-            wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
-            link_up: true,
-            suspended: AtomicBool::new(false),
-            phy_ready: AtomicBool::new(true),
-            irq_vector: None,
-            msix: None,
-            addr: narf_bus::BusAddr::Mmio(mem.phys_addr()),
-            ifname: crate::publish::IfName::new(),
-            rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
-            tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
-        };
-        // Bring-up register program (steps 5–6b), minus the PHY
-        // tables and the registers `recover` must prove it
-        // programs (TCR/MTPS/RCR): C+CR, TX/RX ring bases, CR.
-        let tx_phys = device.tx_ring.dma_addr().raw();
-        let rx_ring_phys = device.rx_ring.dma_addr().raw();
-        // SAFETY: fixture-owned fake MMIO.
-        unsafe {
-            let mut regs = crate::features::MmioRegs(&device.mmio);
-            crate::features::apply_cplus(&mut regs, false, true);
-            crate::features::apply_eee_txidle(&mut regs, 1500);
-            device.mmio.write32(REG_TNPDS, tx_phys as u32);
-            device.mmio.write32(REG_TNPDS + 4, (tx_phys >> 32) as u32);
-        }
-        RtlNic::prime_rx_ring(&device.rx_ring, &device.rx_pool);
-        // SAFETY: fixture-owned fake MMIO.
-        unsafe {
-            device.mmio.write32(REG_RDSAR, rx_ring_phys as u32);
-            device
-                .mmio
-                .write32(REG_RDSAR + 4, (rx_ring_phys >> 32) as u32);
-            device.mmio.write16(REG_RMS, RX_BUF_LEN as u16);
-            device.mmio.write8(REG_CR, CR_TE | CR_RE);
-        }
-        core::mem::drop(rx_prod);
-        core::mem::drop(tx_cons);
-        Self {
-            device,
-            _mmio_mem: mem,
-        }
-    }
-}
-
-impl Drop for TxTimeoutFixture {
-    fn drop(&mut self) {
-        FIXTURE_COMPLETE_TX.store(false, Ordering::Release);
-        FIXTURE_MMIO.store(0, Ordering::Release);
-    }
-}
-
-fn smoke_rtl8125_tx_timeout_recovery_fixture() -> TestResult {
-    use super::{
-        tx_stalled, NicError, TxMeta, CR_RE, CR_TE, RCR_MXDMA_UNLIMITED, REG_CR, REG_RCR,
-        REG_RDSAR, REG_RMS, REG_TCR, REG_TNPDS, RX_BUF_LEN, TCR_MXDMA_UNLIMITED, TX_TIMEOUT_NS,
-    };
-    let fixture = TxTimeoutFixture::new();
-    let device = &fixture.device;
-    let frame = [0xAAu8; 64];
-    // 1. Stall: the fake device never completes the descriptor.
-    //    `transmit` polls OWN for 250 ms and reports `TxTimeout`;
-    //    the slot stays posted (`tx_head` advanced, stamp left).
-    if device.transmit(&frame, &TxMeta::plain()) != Err(NicError::TxTimeout) {
-        return TestResult::Fail("rtl8125 TX did not time out on a wedged ring");
-    }
-    let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);
-    let posted = device.tx_posted_at.lock()[0];
-    if posted == 0 {
-        return TestResult::Fail("rtl8125 TX post did not stamp a post time");
-    }
-    // 2. The watchdog does not fire inside the grace period...
-    if device.check_tx_watchdog_at(posted + timeout) {
-        return TestResult::Fail("rtl8125 watchdog fired at exactly the timeout");
-    }
-    if device.tx_resets() != 0 || device.tx_timeouts() != 0 {
-        return TestResult::Fail("rtl8125 watchdog counted a recovery it did not fire");
-    }
-    // ...but fires past it, resets the controller, and the ring
-    // comes back.
-    if !device.check_tx_watchdog_at(posted + timeout + 1) {
-        return TestResult::Fail("rtl8125 watchdog did not fire past the timeout");
-    }
-    if device.tx_timeouts() != 1 || device.tx_resets() != 1 {
-        return TestResult::Fail("rtl8125 watchdog recovery was not counted");
-    }
-    // The recovery advanced the TX epoch exactly once, so a
-    // `transmit` whose OWN poll straddled the reset cannot
-    // mistake the zeroed ring for a completion.
-    if device.tx_epoch.load(Ordering::Relaxed) != 1 {
-        return TestResult::Fail("rtl8125 recovery did not advance the TX epoch");
-    }
-    // SAFETY: fixture-owned fake MMIO.
-    unsafe {
-        let tnpds_lo = device.mmio.read32(REG_TNPDS) as u64;
-        let tnpds_hi = device.mmio.read32(REG_TNPDS + 4) as u64;
-        if (tnpds_hi << 32) | tnpds_lo != device.tx_ring.dma_addr().raw() {
-            return TestResult::Fail("rtl8125 recovery left a stale TX ring base");
-        }
-        if device.mmio.read8(REG_CR) & (CR_TE | CR_RE) != (CR_TE | CR_RE) {
-            return TestResult::Fail("rtl8125 recovery left TX/RX disabled");
-        }
-        if device.mmio.read32(REG_TCR) & TCR_MXDMA_UNLIMITED == 0 {
-            return TestResult::Fail("rtl8125 recovery left TCR unprogrammed");
-        }
-        let rdsar_lo = device.mmio.read32(REG_RDSAR) as u64;
-        let rdsar_hi = device.mmio.read32(REG_RDSAR + 4) as u64;
-        if (rdsar_hi << 32) | rdsar_lo != device.rx_ring.dma_addr().raw() {
-            return TestResult::Fail("rtl8125 recovery left a stale RX ring base");
-        }
-        if device.mmio.read16(REG_RMS) != RX_BUF_LEN as u16 {
-            return TestResult::Fail("rtl8125 recovery left RMS unprogrammed");
-        }
-        if device.mmio.read32(REG_RCR) & RCR_MXDMA_UNLIMITED == 0 {
-            return TestResult::Fail("rtl8125 recovery left RCR unprogrammed");
-        }
-    }
-    if tx_stalled(&device.tx_posted_at.lock(), posted + timeout + 1, timeout) {
-        return TestResult::Fail("rtl8125 TX stall survived the recovery");
-    }
-    // 3. Traffic resumes: with the fake device completing
-    // descriptors again, a fresh post completes.
-    FIXTURE_COMPLETE_TX.store(true, Ordering::Release);
-    if device.transmit(&frame, &TxMeta::plain()).is_err() {
-        return TestResult::Fail("rtl8125 TX did not resume after recovery");
-    }
-    // The completed frame cleared its post time, so nothing aged
-    // remains for the watchdog to fire on.
-    if device.tx_posted_at.lock()[0] != 0 {
-        return TestResult::Fail("rtl8125 completed TX left a stale post time");
-    }
-    if device.check_tx_watchdog_at(narf_time::now_cycles()) {
-        return TestResult::Fail("rtl8125 watchdog fired on an empty ring");
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/net/rtl8125",
-    smoke_rtl8125_tx_timeout_recovery_fixture
-);

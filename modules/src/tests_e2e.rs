@@ -2470,10 +2470,27 @@ fn _force_imports() -> String {
 // models. QEMU does not emulate these NICs: this test instead loads the actual
 // ET_REL artifacts, resolves their imports, invokes probe rejection and unloads.
 fn e2e_wired_module_images() -> TestResult {
-    use narf_bus::driver_match::{__module_thunk_for_test, count};
-    for (name, vendor, ids) in [
-        ("realtek", 0x10ec, [0x8125, 0x3000]),
-        ("mlx4", 0x15b3, [0x1003, 0x1007]),
+    use narf_bus::driver_match::{__module_thunk_for_test, count, register, registered};
+    use narf_bus::{MatchKind, PciMatch};
+    struct RestoreMatches(Vec<PciMatch>);
+    impl Drop for RestoreMatches {
+        fn drop(&mut self) {
+            for entry in &self.0 {
+                register(*entry);
+            }
+        }
+    }
+    for (name, vendor, matches) in [
+        (
+            "realtek",
+            0x10ec,
+            [(0x8125, "rtl8125"), (0x3000, "rtl8125b")],
+        ),
+        (
+            "mlx4",
+            0x15b3,
+            [(0x1003, "mlx4-connectx3"), (0x1007, "mlx4-connectx3-pro")],
+        ),
     ] {
         let Some(initramfs) = narf_initramfs::staged() else {
             return TestResult::Fail("wired module initramfs missing");
@@ -2494,22 +2511,51 @@ fn e2e_wired_module_images() -> TestResult {
         let Some(image) = stamp_fixture_abi(staged, abi) else {
             return TestResult::Fail("wired module ABI stamp missing");
         };
+        // register() replaces identical (name, kind) rows. This kernel also
+        // contains the built-in drivers, whereas the physical EFI uses the
+        // module-only facade. Count replacements and restore those fixtures
+        // after unload instead of assuming every module match adds a row.
+        let saved = RestoreMatches(
+            registered()
+                .into_iter()
+                .filter(|entry| {
+                    matches.iter().any(|&(device, driver)| {
+                        entry.name == driver
+                            && entry.kind == MatchKind::VendorDevice { vendor, device }
+                    })
+                })
+                .collect(),
+        );
         let before = count();
         let Ok(module) = sys_init_module_with_params(&image, "domain=driver2") else {
             return TestResult::Fail("wired module relocation or init failed");
         };
-        let live =
-            module.name() == name && *module.state.lock() == crate::lifecycle::ModuleState::Live;
-        let claims = count() == before + 2
-            && ids.iter().all(|&id| {
-                __module_thunk_for_test(vendor, id).is_some_and(|probe| probe(0, 0) == -19)
+        let live = module.name() == name
+            && module.domain == narf_lib::id::DomainId::DRIVER_2
+            && *module.state.lock() == crate::lifecycle::ModuleState::Live;
+        let claims = count() == before + 2 - saved.0.len()
+            && matches.iter().all(|&(id, _)| {
+                __module_thunk_for_test(vendor, id).is_some_and(|probe| {
+                    crate::call_in_module_context(module.id.0, || probe(0, 0)) == -19
+                })
             });
         drop(module);
         if sys_delete_module(name).is_err() {
             return TestResult::Fail("wired module unload failed");
         }
-        if !live || !claims || count() != before {
-            return TestResult::Fail("wired module identity, probes or cleanup failed");
+        let cleaned = count() == before - saved.0.len()
+            && matches
+                .iter()
+                .all(|&(id, _)| __module_thunk_for_test(vendor, id).is_none());
+        drop(saved);
+        if !live {
+            return TestResult::Fail("wired module identity/domain mismatch");
+        }
+        if !claims {
+            return TestResult::Fail("wired module matches or probe rejection failed");
+        }
+        if !cleaned || count() != before {
+            return TestResult::Fail("wired module cleanup or built-in fixture restoration failed");
         }
     }
     TestResult::Pass

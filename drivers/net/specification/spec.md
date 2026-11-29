@@ -937,6 +937,18 @@ The module logs carrier transitions and terminal poller failure. RTL8125 TX
 failures report the driver error, PHYStatus and a cumulative count at powers
 of two; successful packet traffic does not emit per-packet diagnostics.
 
+RTL8125 `transmit` now means accepted into the DMA ring, not hardware
+completion. The shared engine admits 255 outstanding frames, reclaims in
+FIFO order and checks a five-second TX watchdog while carrier is up.
+Both build modes register `TxBackpressure`; copied frames retain their TCP
+charge until completion/reset. The module opts into `narf_netif_enable_tx_queue`
+and reports ordered packet/byte completion batches. Recovery quiesces host
+admissions before closing RX, gating RXDV, draining FIFOs and resetting the
+MAC. Descriptor reuse requires a confirmed reset; failure leaves the
+interface down and DMA retained. RX budgets of 64 request immediate repoll
+when exhausted (`narf_spawn_budgeted_poller`); idle polls sleep 1 ms.
+Firmware and PHY soft reset finish before the first DMA enable.
+
 ConnectX-3 uses onboard flash firmware plus paged host context memory,
 not an external firmware file; see [mlx4](mlx4.md) for command and memory
 lifetime limits. These changes establish module packet paths and bounded

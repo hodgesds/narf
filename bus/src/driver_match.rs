@@ -23,6 +23,12 @@
 //! receive a `Cap<BusDeviceCap, Write>` minted on their behalf.
 
 use alloc::vec::Vec;
+#[path = "module_tx.rs"]
+mod module_tx;
+pub use module_tx::{
+    module_netif_enable_tx_queue, module_netif_tx_complete, module_netif_tx_quiesce,
+    module_netif_tx_reset,
+};
 
 use narf_capabilities::{Cap, CapError, CapOp, Grant, Write};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -977,6 +983,7 @@ struct ModuleNetIface {
     name: alloc::string::String,
     ifindex: u32,
     tx_callback: ModuleTxCallback,
+    tx_queue: Option<alloc::sync::Arc<module_tx::ModuleTxQueue>>,
 }
 
 const MODULE_IRQ_HANDLER_NAME: &str = "module-msix";
@@ -1078,6 +1085,9 @@ fn teardown_device_ctx(mut ctx: DeviceCtx) {
         .lock()
         .retain(|entry| entry.owner != ctx.owner);
     if let Some(iface) = ctx.net_iface.take() {
+        if let Some(queue) = iface.tx_queue {
+            queue.reset(false);
+        }
         let _ = narf_net::iface::unregister(&iface.name);
     }
     // Stop new MSI-X delivery before detaching handlers. The module lifecycle
@@ -2469,6 +2479,26 @@ pub fn module_dma_alloc_mapped(
 /// polls immediately, then roughly every 1 ms while the callback returns zero.
 /// A non-zero return retires the poller.
 pub fn module_spawn_poller(owner: u64, token: u64, callback: ModuleCallbackFn, cookie: u64) -> i32 {
+    spawn_poller(owner, token, callback, cookie, false)
+}
+
+/// Budgeted variant: 1 yields and polls again, 0 sleeps 1 ms; other values stop.
+pub fn module_spawn_budgeted_poller(
+    owner: u64,
+    token: u64,
+    callback: ModuleCallbackFn,
+    cookie: u64,
+) -> i32 {
+    spawn_poller(owner, token, callback, cookie, true)
+}
+
+fn spawn_poller(
+    owner: u64,
+    token: u64,
+    callback: ModuleCallbackFn,
+    cookie: u64,
+    budgeted: bool,
+) -> i32 {
     let callback_id = {
         let mut g = DEVICE_CTXS.lock();
         let Some(ctx) = g.iter_mut().find(|c| c.owner == owner && c.token == token) else {
@@ -2496,7 +2526,15 @@ pub fn module_spawn_poller(owner: u64, token: u64, callback: ModuleCallbackFn, c
                 return;
             }
             let result = call_module_callback(owner, callback, cookie);
-            record_callback_result(owner, token, result);
+            record_callback_result(
+                owner,
+                token,
+                if budgeted && result == 1 { 0 } else { result },
+            );
+            if budgeted && result == 1 {
+                narf_scheduler::yield_now().await;
+                continue;
+            }
             if result != 0 {
                 clear_poller(owner, token, callback_id);
                 return;
@@ -2512,7 +2550,12 @@ fn module_net_tx_bridge(token: u64, frame: &[u8], meta: narf_net::TxMeta) -> Res
         let g = DEVICE_CTXS.lock();
         let ctx = g.iter().find(|ctx| ctx.token == token).ok_or(())?;
         let iface = ctx.net_iface.as_ref().ok_or(())?;
-        (ctx.owner, ctx.cap, iface.tx_callback)
+        (
+            ctx.owner,
+            ctx.cap,
+            iface.tx_callback,
+            iface.tx_queue.clone(),
+        )
     };
     // Only a meta-aware callback can honour offload requests; for the plain
     // callbacks the interface advertises none, so non-plain metadata would
@@ -2528,6 +2571,15 @@ fn module_net_tx_bridge(token: u64, frame: &[u8], meta: narf_net::TxMeta) -> Res
         return Err(());
     }
     let result = call_module_tx(owner, callback, token, frame);
+    record_module_tx(owner, token, result);
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+fn record_module_tx(owner: u64, token: u64, result: i32) {
     if let Some(ctx) = DEVICE_CTXS
         .lock()
         .iter_mut()
@@ -2537,10 +2589,6 @@ fn module_net_tx_bridge(token: u64, frame: &[u8], meta: narf_net::TxMeta) -> Res
         if result != 0 {
             ctx.net_tx_failures = ctx.net_tx_failures.saturating_add(1);
         }
-    }
-    match result {
-        0 => Ok(()),
-        _ => Err(()),
     }
 }
 
@@ -2635,6 +2683,7 @@ fn module_netif_register_inner(
         name,
         ifindex,
         tx_callback,
+        tx_queue: None,
     });
     Ok(ifindex)
 }

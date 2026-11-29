@@ -368,6 +368,12 @@ impl Frame {
         raw_sock::skb_tx_timestamp(self);
     }
 
+    /// Copy-mode drivers retain the connection charge until DMA completion,
+    /// even when the original frame storage can be returned immediately.
+    pub fn take_tx_charge(&mut self) -> Option<txq::TxCharge> {
+        self.tx_charge.take()
+    }
+
     #[inline]
     pub fn truncate(&mut self, len: u32) {
         self.len = self.len.min(len);

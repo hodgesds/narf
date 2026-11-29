@@ -5,7 +5,7 @@
 extern crate std;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     sync::{LazyLock, Mutex},
     vec::Vec,
 };
@@ -41,6 +41,13 @@ pub struct Model {
     pub freed: usize,
     pub retain: bool,
     pub auto_tx: bool,
+    pub rtl_tx_consumer: usize,
+    pub tx_queue: bool,
+    pub tx_running: bool,
+    pub tx_pending: VecDeque<usize>,
+    pub tx_completed: usize,
+    pub tx_resets: usize,
+    pub budgeted: bool,
     pub rtl_writes: Vec<(u64, u32, usize)>,
     pub rtl_phy_reset_reads: usize,
     pub rtl_phy_reset_stuck: bool,
@@ -82,6 +89,8 @@ impl Model {
             self.regs.insert((3, i as u64), u32::from(*b));
         }
         self.regs.insert((3, 0x6c), 2);
+        self.regs.insert((3, 0xd3), 0x30);
+        self.regs.insert((3, 0xe2), 0x0103);
     }
     pub fn setup_mlx4(&mut self) {
         self.vendor = 0x15b3;
@@ -102,6 +111,30 @@ impl Model {
         );
         self.mtt.insert(offset, value & !1);
         value & !1
+    }
+    pub fn complete_rtl(&mut self, limit: usize) {
+        let ring = u64::from(self.reg(3, 0x20)) | (u64::from(self.reg(3, 0x24)) << 32);
+        // SAFETY: model owns the mapped coherent descriptor and payload memory.
+        unsafe {
+            for _ in 0..limit {
+                let d = self.ptr(ring).add(self.rtl_tx_consumer * 16).cast::<u32>();
+                let flags = d.read();
+                if flags >> 31 == 0 {
+                    break;
+                }
+                let bus = u64::from(d.add(2).read()) | (u64::from(d.add(3).read()) << 32);
+                self.sent.push(
+                    core::slice::from_raw_parts(self.ptr(bus), (flags & 0xffff) as usize).to_vec(),
+                );
+                d.write(flags & !(1 << 31));
+                self.rtl_tx_consumer = (self.rtl_tx_consumer + 1) % 256;
+            }
+        }
+    }
+    pub fn rtl_tx_flags(&self, slot: usize) -> u32 {
+        let ring = u64::from(self.reg(3, 0x20)) | (u64::from(self.reg(3, 0x24)) << 32);
+        // SAFETY: model owns the live descriptor allocation.
+        unsafe { self.ptr(ring).add(slot * 16).cast::<u32>().read() }
     }
     pub fn inject_rtl(&mut self, packet: &[u8], slot: usize, extra_flags: u32) {
         let ring = u64::from(self.reg(3, 0xe4)) | (u64::from(self.reg(3, 0xe8)) << 32);
@@ -403,6 +436,10 @@ fn write(bar: u64, off: u64, value: u32, width: usize) {
         m.rtl_writes.push((off, value, width));
         if off == 0x37 && value & 0x10 != 0 && !m.stuck_reset {
             m.regs.insert((bar, off), 0);
+            m.rtl_tx_consumer = 0;
+        }
+        if off == 0x3c {
+            m.regs.insert((bar, off), 0);
         }
         if off == 0x80 || off == 0xb8 {
             let addr = if off == 0xb8 {
@@ -448,22 +485,7 @@ fn write(bar: u64, off: u64, value: u32, width: usize) {
             }
         }
         if off == 0x90 && width == 2 && value == 1 && m.auto_tx {
-            let ring = u64::from(m.reg(3, 0x20)) | (u64::from(m.reg(3, 0x24)) << 32);
-            // SAFETY: descriptors/payload are model-owned mapped allocations.
-            unsafe {
-                for slot in 0..256 {
-                    let d = m.ptr(ring).add(slot * 16).cast::<u32>();
-                    let flags = d.read();
-                    if flags >> 31 == 0 {
-                        continue;
-                    }
-                    let bus = u64::from(d.add(2).read()) | (u64::from(d.add(3).read()) << 32);
-                    let frame =
-                        core::slice::from_raw_parts(m.ptr(bus), (flags & 0x3fff) as usize).to_vec();
-                    m.sent.push(frame);
-                    d.write(flags & !(1 << 31));
-                }
-            }
+            m.complete_rtl(256);
         }
     } else if bar == 1 && off == 0x80698 {
         m.hcr(value.swap_bytes());
@@ -531,6 +553,51 @@ extern "C" fn narf_dma_free(_: u64, handle: u64) -> i32 {
 #[unsafe(no_mangle)]
 extern "C" fn narf_spawn_poller(_: u64, cb: usize, _: u64) -> i32 {
     MODEL.lock().unwrap().poll = cb;
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_spawn_budgeted_poller(_: u64, cb: usize, _: u64) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    m.poll = cb;
+    m.budgeted = true;
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_enable_tx_queue(_: u64, _: u32, len: u32) -> i32 {
+    assert_eq!(len, 256);
+    let mut m = MODEL.lock().unwrap();
+    m.tx_queue = true;
+    m.tx_running = true;
+    m.tx_pending.clear();
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_tx_complete(_: u64, _: u32, packets: u32, bytes: u64) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    assert!(m.tx_running);
+    assert!(packets as usize <= m.tx_pending.len());
+    assert_eq!(
+        m.tx_pending.iter().take(packets as usize).sum::<usize>() as u64,
+        bytes
+    );
+    for _ in 0..packets {
+        m.tx_pending.pop_front();
+    }
+    m.tx_completed += packets as usize;
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_tx_quiesce(_: u64, _: u32) -> i32 {
+    MODEL.lock().unwrap().tx_running = false;
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_tx_reset(_: u64, _: u32, running: u32) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    assert!(!m.tx_running);
+    m.tx_pending.clear();
+    m.tx_running = running != 0;
+    m.tx_resets += 1;
     0
 }
 #[unsafe(no_mangle)]
@@ -628,5 +695,10 @@ pub fn transmit(token: u64, frame: &[u8]) -> i32 {
     let callback: extern "C" fn(u64, *const u8, usize) -> i32 =
         // SAFETY: address was registered by this driver with exactly this C callback signature.
         unsafe { core::mem::transmute(address) };
-    callback(token, frame.as_ptr(), frame.len())
+    let result = callback(token, frame.as_ptr(), frame.len());
+    let mut m = MODEL.lock().unwrap();
+    if result == 0 && m.tx_queue {
+        m.tx_pending.push_back(frame.len());
+    }
+    result
 }

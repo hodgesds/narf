@@ -816,6 +816,18 @@ kernel_abi! {
     }
 
 
+    /// Budgeted task poller: return 1 for more work (yield), 0 for idle
+    /// (sleep 1 ms), otherwise retire. Same callback lifetime as narf_spawn_poller.
+    /// # Safety
+    /// callback is valid module text until callback teardown completes.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_spawn_budgeted_poller(dev: u64, callback: usize, cookie: u64) -> i32 {
+        if callback == 0 { return -22; }
+        // SAFETY: caller supplies the documented callback signature/lifetime.
+        let callback: narf_bus::ModuleCallbackFn = unsafe { core::mem::transmute(callback) };
+        narf_bus::driver_match::module_spawn_budgeted_poller(crate::symbols::current_execution_id().0, dev, callback, cookie)
+    }
+
     // ── Device datapath: identity, plain MSI, ASPM, mapped DMA ──────────
     //
     // What a PCIe driver with its own interrupt and ring programming needs
@@ -1182,6 +1194,41 @@ kernel_abi! {
         if carrier > 1 { return -22; }
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::driver_match::module_netif_set_link(owner, dev, ifindex, carrier != 0)
+    }
+
+    /// Enable FIFO TX backpressure. TX callbacks must only copy/enqueue;
+    /// they must never wait or reenter the stack/completion exports.
+    /// # Safety
+    /// Caller obeys the nonblocking enqueue and ordered completion contract.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_enable_tx_queue(dev: u64, ifindex: u32, ring_len: u32) -> i32 {
+        narf_bus::driver_match::module_netif_enable_tx_queue(crate::symbols::current_execution_id().0, dev, ifindex, ring_len)
+    }
+
+    /// Complete an ordered batch; validates packet and byte counts.
+    /// # Safety
+    /// Module serializes completion and recovery, outside its ring locks.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_tx_complete(dev: u64, ifindex: u32, packets: u32, bytes: u64) -> i32 {
+        narf_bus::driver_match::module_netif_tx_complete(crate::symbols::current_execution_id().0, dev, ifindex, packets, bytes)
+    }
+
+    /// Stop admissions and drain active enqueue callbacks before a reset.
+    /// # Safety
+    /// Called outside the driver's ring locks, never from TX callback.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_tx_quiesce(dev: u64, ifindex: u32) -> i32 {
+        narf_bus::driver_match::module_netif_tx_quiesce(crate::symbols::current_execution_id().0, dev, ifindex)
+    }
+
+    /// Discard pending accounting after quiesce; running=1 reopens TX,
+    /// running=0 fails it permanently. Does not release DMA resources.
+    /// # Safety
+    /// Caller reopens only after hardware reset/rearm succeeds.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_tx_reset(dev: u64, ifindex: u32, running: u32) -> i32 {
+        if running > 1 { return -22; }
+        narf_bus::driver_match::module_netif_tx_reset(crate::symbols::current_execution_id().0, dev, ifindex, running != 0)
     }
 
     /// Deliver one copied Ethernet frame from a module RX ring into the kernel

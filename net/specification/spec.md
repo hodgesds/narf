@@ -812,6 +812,11 @@ pub fn tx_ring(iface: &Cap<NetIface, Tx>, queue: u16) -> Ring<Frame>;
   with `Frame::queue` naming the queue, so existing `rx_ring()` consumers
   are unchanged. The default is `None` (every queue on `rx_ring()`).
 
+`Frame::take_tx_charge() -> Option<txq::TxCharge>` transfers an attached TCP
+byte charge to a copy-mode driver's completion record. The driver may then
+release the frame storage while retaining the charge until DMA completion
+or a terminal reset; `None` means the frame has no charge.
+
 The in-tree `Frame` owns a DMA buffer, payload offset and length. Its
 `tx_meta()` / `set_tx_meta(TxMeta)` and `rx_meta()` / `set_rx_meta(RxMeta)`
 accessors carry offload metadata with the same IPC ownership transfer.

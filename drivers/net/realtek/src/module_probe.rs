@@ -20,6 +20,9 @@ impl network::Nic for Nic {
         self.controller
             .transmit(frame, &platform::net::TxMeta::plain())
             .map_err(|error| {
+                if matches!(error, rtl8125::NicError::TxRingFull) {
+                    return -11;
+                }
                 // Failure path only, logarithmically rate-limited. A timeout
                 // used to become an unobservable EIO above the module bridge.
                 let count = self
@@ -35,34 +38,69 @@ impl network::Nic for Nic {
                 -5
             })
     }
+    fn tx_ring_len(&self) -> Option<u32> {
+        Some(rtl8125::RING_LEN as u32)
+    }
     fn poll(&self) {
+        self.poll_budget();
+    }
+    fn poll_budget(&self) -> bool {
         if self.state.load(Ordering::Acquire) == 0 {
             {
                 let mut next = self.next_attempt.lock();
                 if next.is_some_and(|d| !d.expired()) {
-                    return;
+                    return false;
                 }
                 *next = Some(platform::time::Deadline::after_ms(1000));
             }
             match self.controller.configure_module_phy() {
                 Ok(()) => self.state.store(1, Ordering::Release),
-                Err(-2 | -11 | -19) if !self.firmware_deadline.expired() => return,
+                Err(-2 | -11 | -19) if !self.firmware_deadline.expired() => return false,
                 Err(error) => {
                     narf_module_rt::printkln!(
                         "rtl8125: firmware/PHY setup failed ({error}); interface remains down"
                     );
                     self.state.store(2, Ordering::Release);
-                    return;
+                    return false;
                 }
             }
         }
         if self.state.load(Ordering::Acquire) != 1 {
-            return;
+            return false;
+        }
+        let completed = self.controller.reclaim_tx();
+        if network::tx_complete(self.device.token, completed.packets, completed.bytes).is_err() {
+            let _ = network::tx_quiesce(self.device.token);
+            let _ = network::tx_reset(self.device.token, false);
+            self.state.store(2, Ordering::Release);
+            return false;
+        }
+        let isr = self.controller.ack_isr();
+        if completed.stalled || isr & (1 << 15) != 0 {
+            narf_module_rt::printkln!(
+                "rtl8125: recovering TX/MAC (stalled={}, ISR={isr:#x})",
+                completed.stalled
+            );
+            let quiesced = network::tx_quiesce(self.device.token);
+            let recovered = quiesced.is_ok()
+                && match self.controller.recover() {
+                    Ok(()) => true,
+                    Err(error) => {
+                        narf_module_rt::printkln!("rtl8125: MAC recovery error: {error:?}");
+                        false
+                    }
+                };
+            if network::tx_reset(self.device.token, recovered).is_err() || !recovered {
+                self.state.store(2, Ordering::Release);
+                narf_module_rt::printkln!("rtl8125: recovery failed; interface down, DMA retained");
+                return false;
+            }
+            narf_module_rt::printkln!("rtl8125: MAC recovery complete");
         }
         // A per-callback bound prevents a continuously busy link starving boot.
         for _ in 0..64 {
             let Some(mut frame) = self.controller.receive() else {
-                break;
+                return false;
             };
             // The shared receive path strips FCS and returns an empty buffer
             // for a consumed invalid descriptor. Keep draining those drops.
@@ -70,6 +108,7 @@ impl network::Nic for Nic {
                 network::deliver(self.device.token, &mut frame);
             }
         }
+        true
     }
     fn link_up(&self) -> bool {
         self.state.load(Ordering::Acquire) == 1 && self.controller.phy_status() & 2 != 0
