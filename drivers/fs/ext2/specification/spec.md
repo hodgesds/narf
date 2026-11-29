@@ -60,6 +60,10 @@ The driver implements `narf_filesystem::FsInstance` for `Ext2Volume`.
 Per-node ops live on `Ext2Node`, which implements both `FileOps` and
 `DirOps`.
 
+Pathname Unix sockets are created with an `S_IFSOCK` inode, their creator's
+filesystem ownership and permissions, and an `EXT2_FT_SOCK` directory entry
+on filetype-enabled volumes. The inode supports chmod and unlink.
+
 FITRIM (`fstrim`, #1166) is the first discard caller: `Ext2Volume::fitrim`
 scans the block bitmaps for free blocks in the requested byte range,
 coalesces contiguous free runs of at least `minlen`, and issues one

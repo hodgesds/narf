@@ -28,6 +28,7 @@ pub const S_IFMT: u16 = 0xF000;
 pub const S_IFDIR: u16 = 0x4000;
 pub const S_IFREG: u16 = 0x8000;
 pub const S_IFLNK: u16 = 0xA000;
+pub const S_IFSOCK: u16 = 0xC000;
 
 /// `i_flags` bit: directory uses HTREE indexing. Matches
 /// `EXT4_INDEX_FL` from `include/uapi/linux/ext4_fs.h`.
@@ -237,6 +238,10 @@ impl Inode {
         (self.mode & S_IFMT) == S_IFREG
     }
 
+    pub fn is_socket(&self) -> bool {
+        (self.mode & S_IFMT) == S_IFSOCK
+    }
+
     pub fn is_symlink(&self) -> bool {
         (self.mode & S_IFMT) == S_IFLNK
     }
@@ -356,6 +361,14 @@ impl Inode {
             ctime_extra: None,
             mtime_extra: None,
             has_xattrs: false,
+        }
+    }
+
+    /// A pathname socket has one link and no block map or device number.
+    pub fn new_socket(perms: u16) -> Self {
+        Self {
+            mode: S_IFSOCK | (perms & 0o7777),
+            ..Self::new_regular(perms)
         }
     }
 

@@ -6664,6 +6664,72 @@ fn smoke_ext2_dir_reports_mtime() -> TestResult {
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext2_dir_reports_mtime);
 
+/// The Unix bind/listen/chmod sequence on a persistent ext4 directory.
+fn check_ext4_pathname_socket_inode(features: u32) -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FileType, FsError, FsInstance};
+
+    let mut image = build_ext4_extent_image(b"x");
+    put_u32(&mut image, 1024 + 96, features);
+    let disk = RamBlockDevice::from_image(512, image);
+    let (volume, _) = match mount_ext4_data(disk) {
+        Ok(mounted) => mounted,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let dir = volume.root();
+    let Some(Ok(file)) = poll_once(dir.create_socket_with_attrs("control", 0o750, 70001, 70002))
+    else {
+        return TestResult::Fail("ext4 refused pathname socket creation");
+    };
+    if file.owners() != (70001, 70002)
+        || file.stat().mode.file_type != FileType::Socket
+        || file.stat().mode.perms != 0o750
+        || !matches!(poll_once(file.set_perms(0o600)), Some(Ok(())))
+    {
+        return TestResult::Fail("socket type, ownership or chmod was lost");
+    }
+    let Some(Ok(inode)) = poll_once(volume.read_inode(file.ino() as u32)) else {
+        return TestResult::Fail("socket inode missing from disk");
+    };
+    if inode.mode != crate::inode::S_IFSOCK | 0o600
+        || (inode.uid, inode.gid) != (70001, 70002)
+        || inode.flags & crate::inode::I_FLAGS_EXTENTS != 0
+        || inode.blocks != 0
+        || inode.block.iter().any(|&b| b != 0)
+    {
+        return TestResult::Fail("on-disk socket metadata invalid");
+    }
+    if !matches!(poll_once(dir.enumerate_async(0, 32)), Some(Ok(entries))
+        if entries.iter().any(|(n, t)| n == "control" && *t == FileType::Socket))
+        || !matches!(
+            poll_once(dir.create_socket("control", 0o777)),
+            Some(Err(FsError::Busy))
+        )
+    {
+        return TestResult::Fail("socket dirent missing or overwritten by duplicate bind");
+    }
+    if !matches!(poll_once(dir.unlink("control")), Some(Ok(())))
+        || !matches!(
+            poll_once(dir.lookup_async("control")),
+            Some(Err(FsError::NotFound))
+        )
+    {
+        return TestResult::Fail("socket unlink left a name behind");
+    }
+    TestResult::Pass
+}
+fn smoke_ext4_pathname_socket_inode() -> TestResult {
+    use crate::superblock::incompat::{EXTENTS, FILETYPE};
+    for features in [EXTENTS, EXTENTS | FILETYPE] {
+        let result = check_ext4_pathname_socket_inode(features);
+        if !matches!(result, TestResult::Pass) {
+            return result;
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_pathname_socket_inode);
+
 /// `link(2)` on ext2/ext4 gives the existing inode a second name and bumps
 /// `i_links_count` (`ext4_link`); a name that already exists is refused
 /// (EEXIST at the syscall layer). fontconfig's `FcAtomicLock` takes its

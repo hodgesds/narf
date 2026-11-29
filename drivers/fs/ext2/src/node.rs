@@ -131,22 +131,45 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         state.stat = stat;
     }
 
-    /// Translate an on-disk inode into a VFS `Stat`. Block count is
-    /// reported in 512-byte sectors (matching `i_blocks`).
-    fn stat_from_inode(volume: &Ext2Volume<B>, inode: &Inode) -> Stat {
-        let _ = volume;
-        let file_type = if inode.is_dir() {
+    fn create_leaf<'a>(
+        &'a self,
+        name: &'a str,
+        inode: Inode,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        Box::pin(async move {
+            let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
+            let parent = self.state.lock().inode_no;
+            let ino = self
+                .volume
+                .dir_create_leaf(parent, name.as_bytes(), inode, uid, gid)
+                .await?;
+            Ok(self.volume.iget(ino).await? as Arc<dyn FileOps>)
+        })
+    }
+
+    fn inode_file_type(inode: &Inode) -> FileType {
+        if inode.is_dir() {
             FileType::Dir
+        } else if inode.is_socket() {
+            FileType::Socket
         } else if inode.is_symlink() {
             FileType::Symlink
         } else {
             FileType::File
-        };
+        }
+    }
+
+    /// Translate an on-disk inode into a VFS `Stat`. Block count is
+    /// reported in 512-byte sectors (matching `i_blocks`).
+    fn stat_from_inode(volume: &Ext2Volume<B>, inode: &Inode) -> Stat {
+        let _ = volume;
         Stat {
             size: inode.size,
             blocks: inode.blocks as u64,
             mode: Mode {
-                file_type,
+                file_type: Self::inode_file_type(inode),
                 perms: inode.mode & 0o7777,
             },
             // Report the on-disk `i_mtime` (wall-clock seconds since the epoch),
@@ -776,6 +799,9 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             if inode.is_dir() {
                 return self.read_inode_at(&inode, offset, buf).await;
             }
+            if inode.is_socket() {
+                return Err(FsError::InvalidPath);
+            }
             self.read_file(offset, buf).await
         })
     }
@@ -786,7 +812,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             // Mutations start from the current on-disk inode.
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.volume.read_inode(inode_no).await?;
-            if inode.is_dir() {
+            if inode.is_dir() || inode.is_socket() {
                 return Err(FsError::InvalidPath);
             }
             let before = inode;
@@ -1004,7 +1030,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             let _update = self.volume.lock_inode_updates().await;
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.volume.read_inode(inode_no).await?;
-            if inode.is_dir() {
+            if inode.is_dir() || inode.is_socket() {
                 return Err(FsError::InvalidPath);
             }
             // `ext4_do_fallocate` -> `inode_newsize_ok`: past `s_maxbytes` is
@@ -1051,7 +1077,7 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
             let _update = self.volume.lock_inode_updates().await;
             let inode_no = self.state.lock().inode_no;
             let mut inode = self.volume.read_inode(inode_no).await?;
-            if inode.is_dir() {
+            if inode.is_dir() || inode.is_socket() {
                 return Err(FsError::InvalidPath);
             }
             let old_size = inode.size;
@@ -1325,6 +1351,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         Box::pin(async move {
             let inode = self.load_inode().await?;
             let mut out: Vec<(String, FileType)> = Vec::new();
+            let mut unknown_types = Vec::new();
             let mut idx = 0usize;
             self.walk_dir(&inode, |name, ino, ft| {
                 if ino == 0 {
@@ -1334,11 +1361,14 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                     let typ = match ft {
                         ftype::DIR => FileType::Dir,
                         ftype::SYMLINK => FileType::Symlink,
+                        ftype::SOCK => FileType::Socket,
                         ftype::REGULAR => FileType::File,
-                        // rev-0 volumes — the on-disk inode mode is
-                        // the authority; we'd need to fetch it to
-                        // know for sure. For enumerate, default to
-                        // File for unknown.
+                        // Without the filetype feature, the on-disk dirent
+                        // carries only the inode number and name length.
+                        ftype::UNKNOWN => {
+                            unknown_types.push((out.len(), ino));
+                            FileType::File
+                        }
                         _ => FileType::File,
                     };
                     out.push((String::from(name), typ));
@@ -1350,6 +1380,9 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                 true
             })
             .await?;
+            for (index, ino) in unknown_types {
+                out[index].1 = Self::inode_file_type(&self.volume.read_inode(ino).await?);
+            }
             Ok(out)
         })
     }
@@ -1409,15 +1442,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     //   * dispatches to the volume operation,
     //   * returns a fresh handle for create/mkdir/symlink.
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move {
-            let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            let parent_ino = self.state.lock().inode_no;
-            let new_ino = self
-                .volume
-                .dir_create_regular(parent_ino, name.as_bytes(), 0o644)
-                .await?;
-            Ok(self.volume.iget(new_ino).await? as Arc<dyn FileOps>)
-        })
+        self.create_with_attrs(name, 0o644, 0, 0)
     }
 
     fn create_with_attrs<'a>(
@@ -1427,16 +1452,23 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         uid: u32,
         gid: u32,
     ) -> FsFuture<'a, Arc<dyn FileOps>> {
-        Box::pin(async move {
-            let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
-            let parent_ino = self.state.lock().inode_no;
-            let new_ino = self
-                .volume
-                .dir_create_regular_with_attrs(parent_ino, name.as_bytes(), perms, uid, gid)
-                .await?;
-            Ok(self.volume.iget(new_ino).await? as Arc<dyn FileOps>)
-        })
+        self.create_leaf(name, Inode::new_regular(perms), uid, gid)
     }
+
+    fn create_socket<'a>(&'a self, name: &'a str, perms: u16) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.create_socket_with_attrs(name, perms, 0, 0)
+    }
+
+    fn create_socket_with_attrs<'a>(
+        &'a self,
+        name: &'a str,
+        perms: u16,
+        uid: u32,
+        gid: u32,
+    ) -> FsFuture<'a, Arc<dyn FileOps>> {
+        self.create_leaf(name, Inode::new_socket(perms), uid, gid)
+    }
+
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);
