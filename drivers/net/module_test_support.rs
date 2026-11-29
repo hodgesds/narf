@@ -46,6 +46,15 @@ pub struct Model {
     pub cq_context: Vec<u8>,
     pub wq_cpu: usize,
     pub qp_context: Vec<u8>,
+    pub mlx4_page_size_set: bool,
+    pub icm: BTreeMap<u64, u64>,
+    pub mtt_base: u64,
+    pub mlx4_reset_done: bool,
+    pub fail_mlx4_reset: bool,
+    pub catas_reads: usize,
+    pub catas_offset: u64,
+    pub catas_words: u32,
+    pub sys_eqs: u16,
 }
 impl Model {
     pub fn reg(&self, bar: u64, off: u64) -> u32 {
@@ -74,6 +83,21 @@ impl Model {
         self.vendor = 0x15b3;
         self.device = 0x1003;
         self.fw_pages = 8193;
+        self.catas_offset = 0x90000;
+        self.catas_words = 2;
+    }
+    fn mlx4_translation(&mut self, offset: u64) -> u64 {
+        let virt = self.mtt_base + offset;
+        let bus = self.icm[&(virt & !4095)] + (virt & 4095);
+        // SAFETY: MAP_ICM recorded a live model-owned coherent page.
+        let value = unsafe { self.ptr(bus).cast::<u64>().read_unaligned() }.to_be();
+        assert_eq!(
+            value & 1,
+            1,
+            "PF must publish the MTT present bit in host memory"
+        );
+        self.mtt.insert(offset, value & !1);
+        value & !1
     }
     pub fn inject_rtl(&mut self, packet: &[u8], slot: usize, extra_flags: u32) {
         let ring = u64::from(self.reg(3, 0xe4)) | (u64::from(self.reg(3, 0xe8)) << 32);
@@ -97,17 +121,40 @@ impl Model {
         let output = (u64::from(self.reg(1, 0x8068c).swap_bytes()) << 32)
             | u64::from(self.reg(1, 0x80690).swap_bytes());
         let mut out = [0u8; 256];
+        if op == 0xff6 {
+            self.mlx4_page_size_set = false;
+        }
+        if op == 0x34 {
+            // Linux mlx4_init_fw -> mlx4_MOD_STAT_CFG: modify log_pg_sz,
+            // select 4 KiB before querying capabilities or creating contexts.
+            assert_eq!(modifier, 0);
+            assert_eq!((word >> 12) & 0xf, 0);
+            // SAFETY: input is the live DMA mailbox owned by this model.
+            let bytes = unsafe { core::slice::from_raw_parts(self.ptr(input), 256) };
+            assert_eq!(bytes[2], 1);
+            assert_eq!(bytes[3], 0);
+            assert!(bytes.iter().enumerate().all(|(i, &v)| i == 2 || v == 0));
+            self.mlx4_page_size_set = self.fail_op != op;
+        }
         if op == 4 {
+            assert!(self.mlx4_reset_done, "firmware accessed before PF reset");
             out[0..2].copy_from_slice(&self.fw_pages.to_be_bytes());
             out[2..4].copy_from_slice(&2u16.to_be_bytes());
             out[4..6].copy_from_slice(&5000u16.to_be_bytes());
             out[6..8].copy_from_slice(&36u16.to_be_bytes());
+            out[0x30..0x38].copy_from_slice(&self.catas_offset.to_be_bytes());
+            out[0x38..0x3c].copy_from_slice(&self.catas_words.to_be_bytes());
         }
         if op == 3 {
+            assert!(
+                self.mlx4_page_size_set,
+                "missing Linux page-size setup before QUERY_DEV_CAP"
+            );
             // MT27500 / firmware 2.36.5000 capabilities captured on hardware.
             out[0x11] = 14;
             out[0x12] = 6;
             out[0x13] = 24;
+            out[0x14] = 4 << 4;
             out[0x19] = 22;
             out[0x1a] = 7;
             out[0x1b] = 24;
@@ -116,9 +163,11 @@ impl Model {
             out[0x1f] = 9;
             out[0x20] = 6 << 4; // 64 reserved MTT entries, each eight bytes.
             out[0x22] = 8;
+            out[0x26..0x28].copy_from_slice(&self.sys_eqs.to_be_bytes());
             out[0x37] = 1;
             out[0x48] = 2 << 4; // Physical MT27500 reports two firmware UARs.
             out[0x49] = 2; // 4 MiB UAR region, with 4-KiB pages.
+            out[0x64] = 1 << 4; // PD 0 belongs to firmware.
             for (off, size) in [
                 (0x80, 32u16),
                 (0x82, 256),
@@ -126,6 +175,7 @@ impl Model {
                 (0x86, 64),
                 (0x88, 128),
                 (0x8a, 128),
+                (0x8c, 64),
                 (0x8e, 64),
                 (0x90, 8),
                 (0x92, 64),
@@ -137,9 +187,14 @@ impl Model {
             out[0] = 0x80;
             out[0x12..0x18].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
         }
+        if op == 0x56 {
+            out[4..6].copy_from_slice(&24u16.to_be_bytes());
+            out[6..8].copy_from_slice(&128u16.to_be_bytes());
+            out[0x0b] = 2;
+        }
         // SAFETY: command fields refer to allocations registered by this model.
         unsafe {
-            if [3, 4, 6, 0x43].contains(&op) {
+            if [3, 4, 6, 0x43, 0x56].contains(&op) {
                 core::ptr::copy_nonoverlapping(out.as_ptr(), self.ptr(output), out.len());
             }
             if op == 0xfff {
@@ -157,23 +212,41 @@ impl Model {
                 self.regs.insert((1, 0x8068c), 0);
                 self.regs.insert((1, 0x80690), 1u32.to_be());
             }
-            if op == 0x11 {
-                let bytes =
-                    core::slice::from_raw_parts(self.ptr(input), 16 + modifier as usize * 8);
-                // Native HCR WRITE_MTT takes a byte address, unlike Linux's
-                // software-intercepted VF command, which takes an index.
-                // Reference: iPXE hermon_alloc_mtt / hermon_cmd_write_mtt.
-                let base = be64(&bytes[0..8]);
+            assert_ne!(op, 0x11, "Linux PF path must write MTT memory directly");
+            if op == 0xffa {
+                let bytes = core::slice::from_raw_parts(self.ptr(input), modifier as usize * 16);
                 for i in 0..modifier as usize {
-                    self.mtt.insert(
-                        base + i as u64 * 8,
-                        be64(&bytes[16 + i * 8..24 + i * 8]) & !1,
+                    self.icm
+                        .insert(be64(&bytes[i * 16..]), be64(&bytes[i * 16 + 8..]));
+                }
+            }
+            if op == 7 {
+                self.mtt_base = be64(core::slice::from_raw_parts(self.ptr(input).add(0x100), 8));
+                let bytes = core::slice::from_raw_parts(self.ptr(input), 512);
+                assert_eq!(bytes[0x87], if self.sys_eqs == 0 { 7 } else { 0x1f });
+                assert_eq!(u16::from_be_bytes([bytes[0x8a], bytes[0x8b]]), self.sys_eqs);
+                let eqc = be64(&bytes[0x80..]) & !0xff;
+                let physical = if self.sys_eqs == 0 {
+                    1024
+                } else {
+                    self.sys_eqs
+                };
+                for offset in (0..u64::from(physical) * 128).step_by(4096) {
+                    assert!(
+                        self.icm.contains_key(&(eqc + offset)),
+                        "physical EQ context page missing"
                     );
                 }
+            }
+            if op == 0x13 {
+                let bytes = core::slice::from_raw_parts(self.ptr(input), 64);
+                let offset = (u64::from(bytes[0x1b]) << 32) | u64::from(be32(&bytes[0x1c..]));
+                self.mlx4_translation(offset);
             }
             if op == 0x16 {
                 let bytes = core::slice::from_raw_parts(self.ptr(input), 64);
                 self.cq_context = bytes.to_vec();
+                assert_eq!(bytes[0x17], if self.sys_eqs == 0 { 8 } else { 24 });
                 // Linux mlx4_get_num_reserved_uar / mlx4_set_num_reserved_uars:
                 // the first 128 hardware UAR pages carry EQ doorbells, even
                 // when QUERY_DEV_CAP reports only two firmware-reserved pages.
@@ -184,12 +257,7 @@ impl Model {
                     return;
                 }
                 let mtt = (u64::from(bytes[0x1b]) << 32) | u64::from(be32(&bytes[0x1c..0x20]));
-                let Some(&page) = self.mtt.get(&mtt) else {
-                    // A CQ cannot be initialized without a mapped buffer.
-                    self.regs
-                        .insert((1, 0x80698), ((word & (1 << 21)) | (1 << 24)).to_be());
-                    return;
-                };
+                let page = self.mlx4_translation(mtt);
                 self.cq_cpu = self.ptr(page) as usize;
                 assert_eq!(
                     *(self.cq_cpu as *const u8).add(31),
@@ -200,8 +268,14 @@ impl Model {
             if op == 0x19 {
                 let ctx = core::slice::from_raw_parts(self.ptr(input).add(8), 256);
                 self.qp_context = ctx.to_vec();
+                assert_eq!(
+                    be32(&ctx[4..]) & 0x00ffffff,
+                    1,
+                    "QP used firmware-reserved PD"
+                );
                 let mtt = (u64::from(ctx[0xab]) << 32) | u64::from(be32(&ctx[0xac..0xb0]));
-                self.wq_cpu = self.ptr(self.mtt[&mtt]) as usize;
+                let page = self.mlx4_translation(mtt);
+                self.wq_cpu = self.ptr(page) as usize;
             }
         }
         let mut status = word & (1 << 21);
@@ -267,6 +341,17 @@ extern "C" fn narf_pci_prepare_probe(_: u64) -> i32 {
     0
 }
 #[unsafe(no_mangle)]
+extern "C" fn narf_mlx4_reset(_: u64) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    m.mlx4_reset_done = !m.fail_mlx4_reset;
+    m.regs.insert((1, 0x80698), 0);
+    if m.fail_mlx4_reset {
+        -5
+    } else {
+        0
+    }
+}
+#[unsafe(no_mangle)]
 extern "C" fn narf_dma_retain_on_teardown(_: u64, r: u32) -> i32 {
     MODEL.lock().unwrap().retain = r != 0;
     0
@@ -283,8 +368,19 @@ unsafe extern "C" fn narf_pci_command(_: u64, _: u16, set: u16, out: *mut u16) -
 extern "C" fn narf_bar_map_control(_: u64, bar: u8) -> u64 {
     u64::from(bar) + 1
 }
+#[unsafe(no_mangle)]
+unsafe extern "C" fn narf_bar_len(_: u64, _: u64, len: *mut u64) -> i32 {
+    // SAFETY: the KABI caller supplies a valid local output.
+    unsafe { len.write(1024 * 1024) };
+    0
+}
 fn read(bar: u64, off: u64) -> u32 {
-    MODEL.lock().unwrap().reg(bar, off)
+    let mut m = MODEL.lock().unwrap();
+    if m.vendor == 0x15b3 && bar == 1 && (0x90000..0x90100).contains(&off) {
+        m.catas_reads += 1;
+        return 0x12345678u32.to_be();
+    }
+    m.reg(bar, off)
 }
 fn write(bar: u64, off: u64, value: u32, width: usize) {
     let mut m = MODEL.lock().unwrap();

@@ -287,9 +287,11 @@ pub struct Mlx4Eth {
     dev_cap: fw::DevCap,
     fw_info: fw::FwInfo,
     mtt_entry_sz: u16,
+    mtt_pages: IrqSafeSpinLock<Vec<DmaBuffer>>,
     /// BAR2 UAR page index for CQ and send doorbells, past both the
     /// firmware reservation and the first 128 EQ-only hardware pages.
     uar_index: u32,
+    eq_number: u32,
     #[cfg(feature = "builtin")]
     pub addr: narf_bus::BusAddr,
     nic_state: IrqSafeSpinLock<NicCachedState>,
@@ -559,17 +561,30 @@ impl Mlx4Eth {
         mtt_index * u64::from(self.mtt_entry_sz)
     }
 
-    /// Write consecutive translations through the native HCR interface.
-    /// Its mailbox takes an MTT byte address (iPXE `hermon_alloc_mtt`),
-    /// not the entry index used by Linux's software-intercepted VF command.
+    /// Linux's physical-function path writes the mapped host MTT directly
+    /// (`mlx4_write_mtt_chunk`), then publishes it before queue commands.
     fn write_mtt(&self, mtt_index: u64, pages: &[u64]) -> Result<(), Mlx4Error> {
-        let mut mb = alloc::vec![0u8; 16 + pages.len() * 8];
-        wire::put_be64(&mut mb, 0, self.mtt_addr(mtt_index));
-        // bytes 8..16 reserved (0).
+        let table = self.mtt_pages.lock();
+        let start = self.mtt_addr(mtt_index);
         for (i, &p) in pages.iter().enumerate() {
-            wire::put_be64(&mut mb, 16 + i * 8, mr::mtt_entry(p));
+            let offset = start
+                .checked_add(i as u64 * u64::from(self.mtt_entry_sz))
+                .ok_or(Mlx4Error::Other("MTT offset overflow"))?;
+            let page = table
+                .get((offset / 4096) as usize)
+                .ok_or(Mlx4Error::Other("MTT outside mapped table"))?;
+            if offset % 8 != 0 || p % 4096 != 0 {
+                return Err(Mlx4Error::Other("unaligned MTT translation"));
+            }
+            // SAFETY: this table exclusively owns coherent 4-KiB pages;
+            // offset is eight-byte aligned and the entry stays in its page.
+            unsafe {
+                page.cpu_mut_ptr_at::<u64>(offset % 4096)
+                    .write_volatile(mr::mtt_entry(p).to_be());
+            }
         }
-        self.cmd_in_mailbox(CmdOp::WriteMtt, 0, pages.len() as u32, &mb)
+        fence(Ordering::SeqCst);
+        Ok(())
     }
 
     // ── Bring-up ─────────────────────────────────────────────────────
@@ -607,7 +622,9 @@ impl Mlx4Eth {
             dev_cap: fw::DevCap::default(),
             fw_info: fw::FwInfo::default(),
             mtt_entry_sz: 8,
+            mtt_pages: IrqSafeSpinLock::new(Vec::new()),
             uar_index: 0,
+            eq_number: 0,
             #[cfg(feature = "builtin")]
             addr: device.addr,
             nic_state: IrqSafeSpinLock::new(NicCachedState {
@@ -677,6 +694,13 @@ impl Mlx4Eth {
             "mlx4: firmware running; context setup starting"
         );
 
+        // Linux mlx4_init_fw selects 4-KiB pages before QUERY_DEV_CAP.
+        // Do not inherit a boot-ROM/firmware page-size configuration.
+        let mut page_config = [0u8; 0x100];
+        page_config[2] = 1; // log_pg_sz_m; log_pg_sz at byte 3 stays zero.
+        dev.cmd_in_mailbox(CmdOp::ModStatCfg, 0, 0, &page_config)?;
+        let _ = writeln!(narf_console::Writer, "mlx4: firmware page size set to 4096");
+
         // 4. QUERY_DEV_CAP.
         let dc_mb = dev.cmd_out_mailbox(CmdOp::QueryDevCap, 0, 0, 0x100)?;
         let dev_cap = fw::decode_query_dev_cap(&dc_mb);
@@ -688,8 +712,9 @@ impl Mlx4Eth {
         // first index past the reserved range) always fit.
         let counts = icm::IcmCounts {
             log_num_qps: (dev_cap.log2_rsvd_qps + 1).max(7),
+            log_num_srqs: (dev_cap.log2_rsvd_srqs + 1).max(4),
             log_num_cqs: (dev_cap.log2_rsvd_cqs + 1).max(7),
-            log_num_eqs: (dev_cap.log2_rsvd_eqs + 1).max(4),
+            log_num_eqs: dev_cap.log2_max_eqs.min(7), // Linux MAX_MSIX=128.
             log_num_mpts: (dev_cap.log2_rsvd_mrws + 1).max(7),
             log_num_mtts: (dev_cap.log2_rsvd_mtts + 1).max(14),
             ..icm::IcmCounts::default()
@@ -702,19 +727,51 @@ impl Mlx4Eth {
         let icm_aux = dev.map_icm_pages(CmdOp::MapIcmAux, aux_pages as u32, &mut 0, false)?;
 
         let mut icm_pages: Vec<DmaBuffer> = Vec::new();
+        let mut mtt_pages = Vec::new();
         for (virt, size) in layout.regions() {
             let pages = (size / icm::ICM_PAGE_SIZE).max(1) as u32;
             let mut v = virt;
             let mut chunk = dev.map_icm_pages(CmdOp::MapIcm, pages, &mut v, true)?;
-            icm_pages.append(&mut chunk);
+            if virt == layout.mtt.base {
+                mtt_pages.append(&mut chunk);
+            } else {
+                icm_pages.append(&mut chunk);
+            }
         }
 
         // 6. INIT_HCA. UAR region holds `num_uars = uar_bytes / 4 KiB`
         // pages; `uar_page_sz = PAGE_SHIFT - 12 = 0` for 4-KiB pages.
         let log_uar_sz = dev_cap.log2_uar_sz.saturating_sub(12);
-        let init = layout.init_hca_params(&counts, log_uar_sz, 0);
+        let mut init = layout.init_hca_params(&counts, log_uar_sz, 0);
+        if dev_cap.num_sys_eqs != 0 {
+            init.log_num_eqs = 0x1f;
+            init.num_sys_eqs = dev_cap.num_sys_eqs;
+        }
         let init_mb = icm::build_init_hca(&init);
         dev.cmd_in_mailbox(CmdOp::InitHca, 0, 0, &init_mb)?;
+
+        // Linux QUERY_FUNC supplies this PF's EQ/UAR reservation on firmware
+        // advertising SYS_EQS. Legacy firmware reserves four EQs per UAR.
+        let (eq_number, reserved_uars, max_eqs) = if dev_cap.num_sys_eqs != 0 {
+            let func = dev.cmd_out_mailbox(CmdOp::QueryFunc, 0, 0, 0x100)?;
+            (
+                u32::from(wire::get_be16(&func, 4)),
+                u32::from(func[0x0b] & 0xf),
+                u32::from(wire::get_be16(&func, 6)),
+            )
+        } else {
+            (
+                (1u32 << dev_cap.log2_rsvd_eqs).max(u32::from(dev_cap.reserved_uars) * 4),
+                u32::from(dev_cap.reserved_uars),
+                1u32 << counts.log_num_eqs,
+            )
+        };
+        if eq_number >= max_eqs
+            || eq_number > u32::from(u8::MAX)
+            || u64::from(eq_number) >= 1u64 << layout.eqc.log_num
+        {
+            return Err(Mlx4Error::Other("no usable completion EQ"));
+        }
 
         // 7. QUERY_ADAPTER (board id / inta pin — informational).
         dev.cmd_out_mailbox(CmdOp::QueryAdapter, 0, 0, 0x100)?;
@@ -734,9 +791,14 @@ impl Mlx4Eth {
             // hardware UAR pages 0..128 hold EQ doorbells, independently of
             // QUERY_DEV_CAP's firmware reservation. We always configure
             // 4-KiB UAR pages, so the first CQ/send page is at least 128.
-            d.uar_index = u32::from(dev_cap.reserved_uars).max(128);
+            d.uar_index = reserved_uars.max(128);
+            d.eq_number = eq_number;
             // MTT bump base lives past the firmware-reserved entries.
-            *d.next_mtt.lock() = 1u64 << dev_cap.log2_rsvd_mtts;
+            // Linux aligns firmware-owned MTT bytes to the DMA cache line
+            // before the first entry the driver can update directly.
+            let reserved = (1u64 << dev_cap.log2_rsvd_mtts) * u64::from(d.mtt_entry_sz);
+            *d.next_mtt.lock() = reserved.div_ceil(64) * 64 / u64::from(d.mtt_entry_sz);
+            *d.mtt_pages.lock() = mtt_pages;
             d._fw_area.lock().extend(fw_area);
             d._icm.lock().extend(icm_aux);
             d._icm.lock().extend(icm_pages);
@@ -812,6 +874,59 @@ impl Mlx4Eth {
 
     // ── Datapath setup ──────────────────────────────────────────────
 
+    fn dump_firmware_error(&self) {
+        use core::fmt::Write as _;
+        let info = self.fw_info;
+        let bar = match info.error_bar {
+            0 => &self.mmio,
+            2 => &self.uar,
+            _ => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "mlx4: firmware error BAR {} not mapped",
+                    info.error_bar
+                );
+                return;
+            }
+        };
+        let end = info
+            .error_offset
+            .checked_add(u64::from(info.error_words) * 4);
+        if info.error_words == 0
+            || info.error_offset % 4 != 0
+            || end
+                .zip(crate::platform::mmio_len(bar))
+                .is_none_or(|(end, len)| end > len)
+        {
+            let _ = writeln!(
+                narf_console::Writer,
+                "mlx4: invalid firmware error-buffer bounds"
+            );
+            return;
+        }
+        // SAFETY: firmware-provided aligned register window is BAR-bounded.
+        let first = unsafe { bar.read32(info.error_offset) }.swap_bytes();
+        let _ = writeln!(
+            narf_console::Writer,
+            "mlx4: firmware error buffer BAR{}+{:#x}, {} words, first={first:08x}",
+            info.error_bar,
+            info.error_offset,
+            info.error_words
+        );
+        if first == 0 {
+            return;
+        }
+        // Linux catas.c reads big-endian words. Limit failure-path output.
+        for index in 1..info.error_words.min(64) {
+            // SAFETY: index is below the validated firmware word count.
+            let word = unsafe { bar.read32(info.error_offset + u64::from(index) * 4) }.swap_bytes();
+            let _ = writeln!(
+                narf_console::Writer,
+                "mlx4: firmware error[{index:02x}]={word:08x}"
+            );
+        }
+    }
+
     /// Create the single Ethernet EQ/CQ/QP, a physical MR covering the
     /// datapath buffers, program the MAC + MTU, and post the initial
     /// receive ring. Runs in `bring_up` before the pumps spawn.
@@ -830,7 +945,7 @@ impl Mlx4Eth {
         // sized in bring-up to cover reserved + these.
         let dc = self.dev_cap;
         let uar_index = self.uar_index;
-        let eq_number = 1u32 << dc.log2_rsvd_eqs;
+        let eq_number = self.eq_number;
         let cq_number = 1u32 << dc.log2_rsvd_cqs;
         let qp_number = 1u32 << dc.log2_rsvd_qps;
 
@@ -899,6 +1014,7 @@ impl Mlx4Eth {
                 );
             }
             let _ = writeln!(narf_console::Writer, "mlx4: ICM layout {layout:?}");
+            self.dump_firmware_error();
             return Err(error);
         }
 
@@ -906,7 +1022,7 @@ impl Mlx4Eth {
         let qp_mtt = self.alloc_mtt(1);
         self.write_mtt(qp_mtt, &[wq.dma_addr().raw()])?;
         let mut qp_ctx = qp::build_qp_context(&qp::QpEthParams {
-            pd: 0,
+            pd: u32::from(dc.reserved_pds),
             uar_index,
             cqn_send: cq_number,
             cqn_recv: cq_number,
@@ -993,7 +1109,7 @@ impl Mlx4Eth {
         let mpt_index = 1u32 << self.dev_cap.log2_rsvd_mrws; // first free MPT.
         let key = mr::hw_index_to_key(mpt_index);
         let mpt = mr::build_mpt(&mr::MptParams {
-            pd: 0,
+            pd: u32::from(self.dev_cap.reserved_pds),
             access: mr::MLX4_PERM_LOCAL_READ | mr::MLX4_PERM_LOCAL_WRITE,
             key,
             start: 0,
@@ -1400,6 +1516,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if CONTROLLERS.lock().iter().any(|c| c.addr == device.addr) {
         return Ok(());
     }
+    narf_bus::pci::prepare_memory_probe(&cap, &device)
+        .and_then(|_| narf_bus::mlx4_reset::reset_pf(&cap, &device))
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     narf_bus::pci::set_command(
         &cap,
         &device,

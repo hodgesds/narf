@@ -1179,6 +1179,32 @@ pub fn module_device_publish<T>(
     ctx.cap.invoke(DeviceOp(publish)).map_err(|_| -19)
 }
 
+/// Claim/reset a fresh ConnectX-3 PF while retaining kernel-owned PCI state.
+pub fn module_mlx4_reset(owner: u64, token: u64) -> i32 {
+    let (device, cap) = {
+        let contexts = DEVICE_CTXS.lock();
+        let Some(ctx) = contexts
+            .iter()
+            .find(|c| c.owner == owner && c.token == token)
+        else {
+            return -19;
+        };
+        if !ctx.bars.is_empty()
+            || !ctx.dmabufs.is_empty()
+            || ctx.msix.is_some()
+            || ctx.poller.is_some()
+            || ctx.net_iface.is_some()
+        {
+            return -16;
+        }
+        (ctx.device, ctx.cap)
+    };
+    match crate::mlx4_reset::reset_pf(&cap, &device) {
+        Ok(()) => 0,
+        Err(_) => -5,
+    }
+}
+
 /// Normalize a fresh module context before its initial BAR/DMA setup.
 pub fn module_pci_prepare_probe(owner: u64, token: u64) -> i32 {
     let (device, cap) = {

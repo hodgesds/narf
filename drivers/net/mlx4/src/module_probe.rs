@@ -36,6 +36,8 @@ fn bring_up(token: u64) -> Result<(), i32> {
         return Err(-19);
     }
     device.prepare()?;
+    // SAFETY: fresh exclusive PF probe; kernel owns the saved PCI header.
+    crate::platform::result(unsafe { ffi::narf_mlx4_reset(token) })?;
     // SAFETY: this probe owns the device context and all BAR/DMA grants.
     let controller = unsafe { mlx4::Mlx4Eth::bring_up(&device) }.map_err(|_| -5)?;
     let mac = controller.nic_state().mac;

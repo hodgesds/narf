@@ -11,6 +11,12 @@ pub fn alloc_dma(_device: &BusDevice, len: usize) -> Result<DmaBuffer, ()> {
     narf_io::alloc_coherent(len, narf_lib::id::DomainId::DRIVER_0).map_err(|_| ())
 }
 
+#[cfg(feature = "builtin")]
+#[allow(dead_code)] // Shared platform: only drivers with bounded diagnostics use this.
+pub fn mmio_len(region: &MmioRegion) -> Option<u64> {
+    Some(region.len)
+}
+
 #[cfg(feature = "module")]
 pub use module::*;
 
@@ -33,8 +39,10 @@ mod module {
             ) -> i32;
             pub fn narf_pci_identity(dev: u64, out: *mut u8, len: usize) -> i32;
             pub fn narf_pci_prepare_probe(dev: u64) -> i32;
+            pub fn narf_mlx4_reset(dev: u64) -> i32;
             pub fn narf_pci_command(dev: u64, clear: u16, set: u16, out: *mut u16) -> i32;
             pub fn narf_bar_map_control(dev: u64, bar: u8) -> u64;
+            pub fn narf_bar_len(dev: u64, bar: u64, out: *mut u64) -> i32;
             pub fn narf_mmio_read8(dev: u64, bar: u64, off: u64, out: *mut u8) -> i32;
             pub fn narf_mmio_read16(dev: u64, bar: u64, off: u64, out: *mut u16) -> i32;
             pub fn narf_mmio_read32(dev: u64, bar: u64, off: u64, out: *mut u32) -> i32;
@@ -163,6 +171,12 @@ mod module {
         pub fn failed(&self) -> bool {
             self.failed.load(Ordering::Acquire)
         }
+    }
+
+    pub fn mmio_len(region: &MmioRegion) -> Option<u64> {
+        let mut len = 0;
+        // SAFETY: live device/BAR handles and writable local output.
+        (unsafe { ffi::narf_bar_len(region.dev, region.bar, &mut len) } == 0).then_some(len)
     }
 
     /// # Safety

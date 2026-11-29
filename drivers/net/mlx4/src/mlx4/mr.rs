@@ -74,7 +74,7 @@ pub const MLX4_MTT_FLAG_PRESENT: u64 = 1;
 /// Construct the host-endian value for one MTT entry.
 ///
 /// The caller is responsible for writing the returned `u64` to the mailbox
-/// in big-endian byte order before submitting `WRITE_MTT`.
+/// in big-endian byte order when publishing the host MTT entry.
 #[inline]
 pub fn mtt_entry(phys_addr: u64) -> u64 {
     phys_addr | MLX4_MTT_FLAG_PRESENT

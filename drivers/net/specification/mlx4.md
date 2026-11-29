@@ -17,25 +17,34 @@ the ICM context-memory model, so none of the mlx5 wire formats apply.
 
 ## Bring-up sequence (`run_bringup`)
 
-1. `QUERY_FW` — firmware version, ICM firmware-area page count.
+0. Claim PF ownership and perform Linux's HCA reset/PCI restore sequence
+   through `bus::mlx4_reset` (the module uses `narf_mlx4_reset`).
+1. `QUERY_FW` — firmware version, ICM firmware-area page count and error buffer.
 2. `MAP_FA` — map the firmware area's ICM pages (VPM mailbox).
 3. `RUN_FW`.
+   Then `MOD_STAT_CFG` sets `log_pg_sz_m=1`, `log_pg_sz=0`, as in Linux
+   `mlx4_init_fw`, before querying capabilities. Failure aborts probe.
 4. `QUERY_DEV_CAP` — object counts, entry sizes, port count.
 5. Plan ICM layout → `SET_ICM_SIZE` → `MAP_ICM_AUX` → `MAP_ICM` per table.
 6. `INIT_HCA` — hand firmware the table bases + log sizes.
+   The physical EQ context/cMPT tables cover Linux's 1024 EQs, or the
+   firmware's `num_sys_eqs` rounded up to a power of two. The PF's usable
+   EQ quota is separate. With `SYS_EQS`, encode `log_num_eqs=0x1f` and
+   `num_sys_eqs`, then issue `QUERY_FUNC` for EQ/UAR reservations. Legacy
+   firmware reserves at least four EQs per reserved UAR. SRQ sizing and
+   the first usable protection domain also honor firmware reservations.
 7. `QUERY_ADAPTER` — board id / interrupt pin (informational).
 8. `setup_datapath`: EQ → CQ → QP (RST→INIT→RTR→RTS), one physical MR over
    the datapath buffers, `SET_PORT` MTU + unicast MAC + legacy A0 receive steering, post the RX ring.
 9. `INIT_PORT` (port 1), then `QUERY_PORT` for actual carrier.
 
-Native HCR `WRITE_MTT` carries a **byte offset** from the MTT table base:
-`entry_index * QUERY_DEV_CAP.mtt_entry_sz`, followed by eight reserved
-bytes and big-endian page-address/present entries. Queue contexts use
-the same byte offset. Linux's wrapped VF command instead carries an
-entry index and is intercepted by the PF's software resource tracker;
-that format must not be sent directly to the hardware. The native format
-is independently exercised by [iPXE's `hermon_alloc_mtt`](https://github.com/ipxe/ipxe/blob/master/src/drivers/infiniband/hermon.c)
-and its `hermon_cmd_write_mtt` helper.
+The PF now follows Linux `mlx4_write_mtt_chunk`: write big-endian
+page-address/present entries into the coherent host pages mapped for the
+MTT, then publish with a memory barrier before queue commands. Firmware's
+reserved MTT range is rounded to a 64-byte DMA cache line. Queue contexts
+still carry the byte offset `entry_index * mtt_entry_sz`. The previous
+native HCR `WRITE_MTT` path is no longer used; Linux's wrapped VF command
+is a different interface, intercepted by its PF resource tracker.
 
 ## Datapath
 
@@ -104,9 +113,9 @@ The following still require confirmation on a ConnectX-3 card at boot
 
 - Physical validation of the MTT fix: EQ/CQ/QP creation, port activation
   and bidirectional traffic.
-- Whether a pre-driver hardware reset is required on this board (left out
-  deliberately — a blind, untested reset risks wedging bring-up; add it
-  only once silicon shows it is needed).
+- Whether the Linux PF reset, page-size configuration and direct host MTT
+  path resolve this board's CQ failure. Protocol/model tests cover their
+  ordering and failure handling; physical acceptance is still outstanding.
 - Live TCP/UDP throughput (the follow-on performance pass).
 
 ## Module interface and bounded waits
@@ -127,8 +136,15 @@ are pinned on every exit, including built-in failure. This trades retained
 memory for avoiding DMA into freed pages. Reset/drain/rebind is open.
 
 Host module tests execute 8193 firmware pages through 33 MAP_FA commands,
-resolve native MTT byte offsets for CQ/QP setup after 64 reserved entries,
+resolve EQ/CQ/QP translations from the actual mapped host MTT pages after 64 reserved entries,
 exercise TX and RX with non-identity DMA addresses, and reject stuck GO,
-stale toggle and required port-command failure. `modules/e2e/wired` checks
+stale toggle, reset/page-configuration refusal and required port-command failure.
+Both legacy and `SYS_EQS` models verify the full physical EQ mapping and
+the PF's usable EQ selection; the latter requires `QUERY_FUNC`.
+CQ failure reads Linux's QUERY_FW error-buffer tuple at offsets 0x30/0x38/0x3c,
+validates alignment and BAR bounds, and logs at most 64 big-endian dwords
+only when the first word is nonzero. It performs no periodic hot-path reads
+or recovery reset. Tests check that success never reads it and invalid bounds
+cannot cause MMIO accesses. `modules/e2e/wired` checks
 loading the compiled module image inside NARF. Neither substitutes for a
 cold boot and bidirectional traffic on the physical card.

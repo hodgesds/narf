@@ -79,6 +79,7 @@ pub enum CmdOp {
     Nop = 0x031,
     ModStatCfg = 0x034,
     QueryPort = 0x043,
+    QueryFunc = 0x056,
     SetIcmSize = 0xffd,
     MapFa = 0xfff,
     UnmapFa = 0xffe,

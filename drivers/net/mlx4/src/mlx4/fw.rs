@@ -15,7 +15,7 @@
 //! | QUERY_DEV_CAP    | 0x11 – 0x92              |
 //! | QUERY_ADAPTER    | 0x10 – 0x60              |
 
-use super::wire::{get_be16, get_u8};
+use super::wire::{get_be16, get_be32, get_be64, get_u8};
 
 // ── QUERY_FW ──────────────────────────────────────────────────────────────────
 
@@ -38,6 +38,11 @@ pub struct FwInfo {
     pub cmd_iface_rev: u16,
     /// Number of firmware pages the driver must map.
     pub fw_pages: u32,
+    /// Linux QUERY_FW catastrophic-error buffer: BAR byte offset, dwords,
+    /// and PCI BAR index (encoded selector times two).
+    pub error_offset: u64,
+    pub error_words: u32,
+    pub error_bar: u8,
 }
 
 /// Decode a `QUERY_FW` output mailbox.
@@ -58,6 +63,9 @@ pub fn decode_query_fw(mb: &[u8]) -> FwInfo {
         subminor: get_be16(mb, 0x04),
         minor: get_be16(mb, 0x06),
         cmd_iface_rev: get_be16(mb, 0x0a),
+        error_offset: get_be64(mb, 0x30),
+        error_words: get_be32(mb, 0x38),
+        error_bar: (get_u8(mb, 0x3c) >> 6) * 2,
     }
 }
 
@@ -72,6 +80,10 @@ pub fn decode_query_fw(mb: &[u8]) -> FwInfo {
 pub struct DevCap {
     /// Number of physical ports (1 or 2).
     pub num_ports: u8,
+    pub log2_rsvd_srqs: u8,
+    pub srqc_entry_sz: u16,
+    pub reserved_pds: u8,
+    pub num_sys_eqs: u16,
 
     /// Log₂ of reserved QP count.
     pub log2_rsvd_qps: u8,
@@ -161,6 +173,10 @@ pub struct DevCap {
 /// | 0x92   | —    | dmpt_entry_sz     |
 pub fn decode_query_dev_cap(mb: &[u8]) -> DevCap {
     DevCap {
+        log2_rsvd_srqs: get_u8(mb, 0x14) >> 4,
+        srqc_entry_sz: get_be16(mb, 0x8c),
+        reserved_pds: get_u8(mb, 0x64) >> 4,
+        num_sys_eqs: get_be16(mb, 0x26) & 0x0fff,
         log2_max_qp_sz: get_u8(mb, 0x11),
         log2_rsvd_qps: get_u8(mb, 0x12) & 0x0f,
         log2_max_qps: get_u8(mb, 0x13) & 0x1f,

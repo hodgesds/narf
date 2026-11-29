@@ -164,6 +164,20 @@ preserving other controls without acknowledging Device Status RW1C bits.
 `module_pci_enable` verifies that requested Command bits latched before
 reporting success; absent configuration or rejected bits return `-EIO`.
 
+`mlx4_reset::reset_pf(write_cap, device) -> Result<(), PciError>` claims a
+ConnectX-3 PF (`15b3:1003`/`1007`) and follows Linux's HCA reset sequence:
+capture the first 256 PCI bytes excluding dwords 22/23, acquire the hardware
+semaphore (10-second deadline), issue reset, wait one second without device
+access, wait up to two seconds for vendor ID, restore PCIe Device/Link
+Control and the type-0 header with Command last. Callers must own a fresh,
+parked D0 function without live DMA/IRQ resources. The module entry
+`driver_match::module_mlx4_reset(owner, token)` enforces the fresh-resource
+condition and exact owner/token lookup; `narf_mlx4_reset` exposes it through
+the KABI. Saved configuration remains kernel-owned, and no arbitrary PCI
+header writes become available to modules. Waits hold no context spinlock
+and block nested executor polling. Successful ownership is retained for
+the device lifetime; runtime reset/rebind and full teardown remain separate.
+
 ### 3.1 Device descriptor
 
 ```rust

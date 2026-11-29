@@ -503,6 +503,16 @@ kernel_abi! {
         }
     }
 
+    /// Claim/reset a fresh ConnectX-3 PF, restoring kernel-captured PCI state.
+    /// Refuses another owner's token, other PCI IDs, and live resources.
+    ///
+    /// # Safety
+    /// The caller serializes this fresh probe after `narf_pci_prepare_probe`.
+    fn narf_mlx4_reset(dev: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::driver_match::module_mlx4_reset(owner, dev)
+    }
+
     /// Enable PCI command bits (e.g. `MEM_SPACE | BUS_MASTER`) on the module's
     /// device so its BARs respond. Returns 0, or `-ENODEV`/`-EIO`.
     ///

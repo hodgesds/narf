@@ -1,7 +1,7 @@
 use crate::module_test_support as hw;
 use core::sync::atomic::Ordering;
 #[test]
-fn module_native_mtt_large_firmware_packets_and_stalled_commands() {
+fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
     hw::MODEL.lock().unwrap().setup_mlx4();
     assert_eq!(crate::register(), 0);
     assert_eq!(hw::probe(1), 0);
@@ -17,6 +17,12 @@ fn module_native_mtt_large_firmware_packets_and_stalled_commands() {
         assert_eq!(m.commands.iter().filter(|c| c.0 == 0xfff).count(), 33);
         assert!(m.freed > 33, "completed command mailboxes must be freed");
         assert!(m.rx.is_empty(), "empty CQ must not fabricate packets");
+        assert!(m.mlx4_reset_done && m.mlx4_page_size_set);
+        assert_eq!(
+            m.catas_reads, 0,
+            "error-buffer reads stay off the success path"
+        );
+        assert!(!m.commands.iter().any(|&(op, _)| op == 0x11));
         assert_eq!(
             hw::be32(&m.cq_context[0x0c..]) & 0x00ff_ffff,
             128,
@@ -111,6 +117,48 @@ fn module_native_mtt_large_firmware_packets_and_stalled_commands() {
     }
     hw::STEP.store(100, Ordering::Relaxed);
     assert_ne!(hw::probe(4), 0);
+    // Failed Linux page-size configuration must stop before QUERY_DEV_CAP.
+    let before = {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.fail_op = 0x34;
+        m.commands.len()
+    };
+    assert_ne!(hw::probe(5), 0);
+    assert!(!hw::MODEL.lock().unwrap().commands[before..]
+        .iter()
+        .any(|&(op, _)| op == 3));
+    // Reset refusal must not reach any firmware command.
+    let before = {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.fail_mlx4_reset = true;
+        m.commands.len()
+    };
+    assert_ne!(hw::probe(6), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().commands.len(), before);
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.fail_mlx4_reset = false;
+        m.fail_op = 0x16;
+    }
+    assert_ne!(hw::probe(7), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().catas_reads, 2);
+    // Firmware with SYS_EQS requires the INIT_HCA sentinel and QUERY_FUNC
+    // reservations; its physical EQ table is independent of the PF quota.
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.fail_op = 0;
+        m.sys_eqs = 512;
+    }
+    assert_eq!(hw::probe(9), 0);
+    assert!(hw::MODEL.lock().unwrap().commands.contains(&(0x56, 0)));
+    // A firmware buffer crossing the BAR boundary is never dereferenced.
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.fail_op = 0x16;
+        m.catas_offset = 1024 * 1024 - 4;
+    }
+    assert_ne!(hw::probe(8), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().catas_reads, 2);
     // Sparse cMPT banks are indexed by type in bits 25:24, per Linux.
     let cap = crate::mlx4::fw::DevCap {
         cmpt_entry_sz: 32,
