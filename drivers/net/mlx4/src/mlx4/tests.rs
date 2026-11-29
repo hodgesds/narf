@@ -351,7 +351,10 @@ fn smoke_mlx4_qp_context() -> TestResult {
     });
     check!(qp::decode_service_type(&c) == 7, "service type not MLX(7)");
     check!(c[0x08] == 0xff, "mtu_msgmax not 0xff");
-    check!(c[0x25] == 0x83, "sched_queue port-1 wrong");
+    check!(c.len() == 248, "Linux QP context size");
+    check!(c[0x38] == 0x83, "sched_queue port-1 wrong");
+    check!(wire::get_be64(&c, 0xa0) == 8, "RQ doorbell field");
+    check!(wire::get_be32(&c, 0xcc) == 0x10000, "QP MTT field");
     // RST→INIT stamps the Init state nibble in flags[31:28].
     let mb = qp::build_modify_mailbox(&c, qp::QpTransition::RstToInit, 0);
     check!(mb.len() == 8 + qp::QP_CONTEXT_LEN, "modify mailbox length");

@@ -48,6 +48,13 @@ is a different interface, intercepted by its PF resource tracker.
 
 ## Datapath
 
+The QP context follows Linux `include/linux/mlx4/qp.h`: 248 bytes,
+with two 44-byte address paths. `pri_path.sched_queue` is at 0x38,
+send/receive CQs at 0x7c/0x9c, the receive doorbell at 0xa0, `param3`
+at 0xc0, and page-size/MTT fields at 0xc8/0xcb/0xcc. The transition
+mailbox prefixes that context with eight bytes. The module model and
+wire tests check these Linux offsets independently of the encoder.
+
 One EQ, one CQ (shared TX+RX completions), one QP. TX: copy into a staging
 slot, post a `Send` WQE for a software-checksummed frame, ring
 the BAR2 send doorbell. RX: scatter WQEs into a pool; on a completion, read
@@ -105,17 +112,22 @@ doorbell now use page 128 on this card. The module model rejects a CQ in
 the EQ-only range and checks both queue contexts and the actual send MMIO
 address; it fails with the old allocator. This corrects a Linux-reference
 mismatch, but the subsequent physical boot still rejected `SW2HW_CQ` with
-`InternalErr` and `uar=128` (`narf-boot-0004.log`). CQ creation and working
-traffic remain unresolved; the UAR change alone does not fix this card.
+`InternalErr` and `uar=128` (`narf-boot-0004.log`). The UAR change alone
+did not fix this card.
+
+The boot with Linux PF reset, page-size configuration, direct host MTT
+writes and physical EQ reservations (`narf-boot-0005.log`) passed EQ/CQ
+creation, then failed `RST2INIT_QP` with `BadParam`. An audit against
+Linux's actual C struct found the old encoder assumed 28-byte address
+paths instead of 44, shifting the queue/translation fields. The corrected
+encoder passes a regression that fails on the old layout; physical QP
+acceptance and traffic still require validation.
 
 The following still require confirmation on a ConnectX-3 card at boot
 (QEMU cannot exercise them):
 
-- Physical validation of the MTT fix: EQ/CQ/QP creation, port activation
-  and bidirectional traffic.
-- Whether the Linux PF reset, page-size configuration and direct host MTT
-  path resolve this board's CQ failure. Protocol/model tests cover their
-  ordering and failure handling; physical acceptance is still outstanding.
+- Physical validation of the QP layout fix, port activation and
+  bidirectional traffic. The preceding EQ/CQ creation now succeeds.
 - Live TCP/UDP throughput (the follow-on performance pass).
 
 ## Module interface and bounded waits

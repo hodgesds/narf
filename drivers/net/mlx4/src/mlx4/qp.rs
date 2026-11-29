@@ -12,7 +12,7 @@
 //! RST  ──RstToInit──►  INIT  ──InitToRtr──►  RTR  ──RtrToRts──►  RTS
 //! ```
 //!
-//! ## QP context byte layout (256 bytes, Stage subset)
+//! ## QP context byte layout (248 bytes, Linux `mlx4_qp_context`)
 //!
 //! | offset | width   | field            | notes                            |
 //! |--------|---------|------------------|----------------------------------|
@@ -24,20 +24,25 @@
 //! | 0x0a   | u8      | sq_size_stride   | (log_sq_size<<3) | (stride-4)   |
 //! | 0x0c   | BE u32  | usr_page         | UAR page index                   |
 //! | 0x20   | u8      | ackto            | 1 (pri_path+0x08)                |
-//! | 0x25   | u8      | sched_queue      | 0x83 | ((port-1)<<6)            |
-//! | 0x5c   | BE u32  | cqn_send         | send CQ number                   |
-//! | 0x7c   | BE u32  | cqn_recv         | receive CQ number                |
-//! | 0x80   | BE u64  | db_rec_addr      | DMA addr of receive doorbell  |
-//! | 0xa8   | u8      | log_page_size    | log2 of backing-page size        |
-//! | 0xab   | u8      | mtt_base_addr_h  | bits [39:32] of MTT base         |
-//! | 0xac   | BE u32  | mtt_base_addr_l  | bits [31:0] of MTT base          |
+//! | 0x38   | u8      | sched_queue      | 0x83 | ((port-1)<<6)            |
+//! | 0x7c   | BE u32  | cqn_send         | send CQ number                   |
+//! | 0x9c   | BE u32  | cqn_recv         | receive CQ number                |
+//! | 0xa0   | BE u64  | db_rec_addr      | DMA addr of receive doorbell  |
+//! | 0xc0   | BE u32  | param3           | VLAN stripping control           |
+//! | 0xc8   | u8      | log_page_size    | backing-page log2 minus 12       |
+//! | 0xcb   | u8      | mtt_base_addr_h  | bits [39:32] of MTT base         |
+//! | 0xcc   | BE u32  | mtt_base_addr_l  | bits [31:0] of MTT base          |
+//!
+//! Each address path is 44 bytes: primary at 0x18, alternate at 0x44.
+//! In particular, sched_queue follows the 16-byte remote GID. Omitting
+//! that GID shifts every field after the paths and makes RST2INIT fail.
 
 use alloc::vec::Vec;
 
 use super::wire::{get_be32, put_be32, put_be64, put_u8};
 
 /// Length of the QP context structure (bytes).
-pub const QP_CONTEXT_LEN: usize = 256;
+pub const QP_CONTEXT_LEN: usize = 248;
 
 /// Parameters for constructing an Ethernet MLX QP context.
 #[derive(Copy, Clone, Debug)]
@@ -50,9 +55,9 @@ pub struct QpEthParams {
     pub cqn_send: u32,
     /// Receive completion queue number.
     pub cqn_recv: u32,
-    /// Physical base address of the MTT backing the QP buffer.
+    /// Byte offset of the translations within the mapped MTT.
     pub mtt_base: u64,
-    /// log2 of the QP-buffer page size (e.g. 12 for 4-KiB pages).
+    /// log2 of the QP-buffer page size minus 12 (zero for 4-KiB pages).
     pub log_page_size: u8,
     /// log2 of the receive queue depth in WQEs.
     pub log_rq_size: u8,
@@ -70,7 +75,7 @@ pub struct QpEthParams {
     pub db_rec_addr: u64,
 }
 
-/// Build the base 256-byte QP context for SW2HW_QP / RST2INIT_QP.
+/// Build the base 248-byte Linux QP context for RST2INIT_QP.
 ///
 /// The state nibble in flags[31:28] is left 0 (RST); `build_modify_mailbox`
 /// stamps it to the target state at transition time.
@@ -99,36 +104,36 @@ pub fn build_qp_context(p: &QpEthParams) -> [u8; QP_CONTEXT_LEN] {
     // usr_page @0x0c: UAR page index for SQ/RQ doorbells.
     put_be32(&mut b, 0x0c, p.uar_index);
 
-    // pri_path sub-struct begins at 0x18 (28 bytes).
+    // pri_path sub-struct begins at 0x18 (44 bytes).
     // ackto @0x20 (pri_path+0x08): ACK timeout; 1 is the smallest non-zero
     // value and suits initial bring-up before path tuning.
     put_u8(&mut b, 0x20, 1);
 
-    // sched_queue @0x25 (pri_path+0x0d): scheduler queue selector.
+    // sched_queue @0x38 (pri_path+0x20): scheduler queue selector.
     // Bits [7:6] select the port (0-based); bits [1:0] = 0x3 selects the
     // default Ethernet QoS class; bit 7 is always set.
     // port is >=1 by contract; saturating_sub prevents any underflow.
     let port0 = p.port.saturating_sub(1);
-    put_u8(&mut b, 0x25, 0x83 | (port0 << 6));
+    put_u8(&mut b, 0x38, 0x83 | (port0 << 6));
 
-    // cqn_send @0x5c and cqn_recv @0x7c.
-    put_be32(&mut b, 0x5c, p.cqn_send);
-    put_be32(&mut b, 0x7c, p.cqn_recv);
+    // cqn_send @0x7c and cqn_recv @0x9c, after both full address paths.
+    put_be32(&mut b, 0x7c, p.cqn_send);
+    put_be32(&mut b, 0x9c, p.cqn_recv);
 
-    // db_rec_addr @0x80: DMA address of the receive doorbell record (Linux en_rx).
-    put_be64(&mut b, 0x80, p.db_rec_addr);
+    // db_rec_addr @0xa0: DMA address of the receive doorbell record (Linux en_rx).
+    put_be64(&mut b, 0xa0, p.db_rec_addr);
 
     // Preserve VLAN headers: module RX delivers complete Ethernet frames.
-    put_be32(&mut b, 0xa0, 1 << 30);
+    put_be32(&mut b, 0xc0, 1 << 30);
 
-    // log_page_size @0xa8.
-    put_u8(&mut b, 0xa8, p.log_page_size);
+    // log_page_size @0xc8.
+    put_u8(&mut b, 0xc8, p.log_page_size);
 
     // mtt_base_addr split:
-    //   mtt_base_addr_h @0xab: bits [39:32].
-    //   mtt_base_addr_l @0xac: bits [31:0].
-    put_u8(&mut b, 0xab, (p.mtt_base >> 32) as u8);
-    put_be32(&mut b, 0xac, (p.mtt_base & 0xffff_ffff) as u32);
+    //   mtt_base_addr_h @0xcb: bits [39:32].
+    //   mtt_base_addr_l @0xcc: bits [31:0].
+    put_u8(&mut b, 0xcb, (p.mtt_base >> 32) as u8);
+    put_be32(&mut b, 0xcc, (p.mtt_base & 0xffff_ffff) as u32);
 
     b
 }
@@ -165,10 +170,10 @@ impl QpTransition {
 }
 
 /// Build the MODIFY_QP input mailbox: 4-byte BE `optpar`, 4 bytes
-/// reserved, then the 256-byte context with the target-state nibble
+/// reserved, then the 248-byte context with the target-state nibble
 /// stamped into flags[31:28].
 ///
-/// Returns 8 + 256 = 264 bytes; the caller places this into the HCR
+/// Returns 8 + 248 = 256 bytes; the caller places this into the HCR
 /// mailbox and issues the appropriate transition opcode.
 pub fn build_modify_mailbox(
     ctx: &[u8; QP_CONTEXT_LEN],
@@ -181,7 +186,7 @@ pub fn build_modify_mailbox(
     put_be32(&mut out, 0x00, optpar);
     // bytes 4..7: reserved, left 0.
 
-    // Copy the base context into out[8..264].
+    // Copy the base context after the eight-byte mailbox prefix.
     out[8..8 + QP_CONTEXT_LEN].copy_from_slice(ctx);
 
     // Stamp the target-state nibble into flags[31:28] within the

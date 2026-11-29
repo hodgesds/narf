@@ -266,14 +266,20 @@ impl Model {
                 );
             }
             if op == 0x19 {
-                let ctx = core::slice::from_raw_parts(self.ptr(input).add(8), 256);
+                // Linux include/linux/mlx4/qp.h: two 44-byte address paths,
+                // 248-byte context. Reject the old truncated-path layout.
+                let ctx = core::slice::from_raw_parts(self.ptr(input).add(8), 248);
                 self.qp_context = ctx.to_vec();
+                assert_eq!(ctx[0x38], 0x83, "Linux scheduler queue field");
+                assert_eq!(be32(&ctx[0x7c..]), 128, "Linux send CQ field");
+                assert_eq!(be32(&ctx[0x9c..]), 128, "Linux receive CQ field");
+                assert_eq!(be32(&ctx[0xc0..]), 1 << 30);
                 assert_eq!(
                     be32(&ctx[4..]) & 0x00ffffff,
                     1,
                     "QP used firmware-reserved PD"
                 );
-                let mtt = (u64::from(ctx[0xab]) << 32) | u64::from(be32(&ctx[0xac..0xb0]));
+                let mtt = (u64::from(ctx[0xcb]) << 32) | u64::from(be32(&ctx[0xcc..0xd0]));
                 let page = self.mlx4_translation(mtt);
                 self.wq_cpu = self.ptr(page) as usize;
             }

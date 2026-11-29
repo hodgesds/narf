@@ -1,5 +1,41 @@
 use crate::module_test_support as hw;
 use core::sync::atomic::Ordering;
+
+#[test]
+fn linux_qp_context_layout() {
+    // Offsets/size measured with offsetof/sizeof on the actual structs in
+    // /usr/src/linux/include/linux/mlx4/qp.h, not from NARF's encoder.
+    let ctx = crate::mlx4::qp::build_qp_context(&crate::mlx4::qp::QpEthParams {
+        pd: 4,
+        uar_index: 128,
+        cqn_send: 0x1234,
+        cqn_recv: 0x5678,
+        mtt_base: 0x12_3456_7800,
+        log_page_size: 3,
+        log_rq_size: 5,
+        log_rq_stride: 4,
+        log_sq_size: 4,
+        log_sq_stride: 6,
+        port: 2,
+        db_rec_addr: 0x1234_5678_9008,
+    });
+    assert_eq!(ctx[0x38], 0xc3, "Linux pri_path.sched_queue offset");
+    assert_eq!(ctx.len(), 248, "Linux sizeof(mlx4_qp_context)");
+    assert_eq!(ctx[0x20], 1);
+    assert_eq!(ctx[0x25], 0, "IPv6 flow-label byte must stay zero");
+    assert_eq!(hw::be32(&ctx[0x7c..]), 0x1234);
+    assert_eq!(hw::be32(&ctx[0x9c..]), 0x5678);
+    assert_eq!(hw::be64(&ctx[0xa0..]), 0x1234_5678_9008);
+    assert_eq!(hw::be32(&ctx[0xc0..]), 1 << 30);
+    assert_eq!(ctx[0xc8], 3);
+    assert_eq!(ctx[0xcb], 0x12);
+    assert_eq!(hw::be32(&ctx[0xcc..]), 0x3456_7800);
+    assert!(
+        ctx[0x44..0x70].iter().all(|&b| b == 0),
+        "alternate path must stay zero"
+    );
+}
+
 #[test]
 fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
     hw::MODEL.lock().unwrap().setup_mlx4();
@@ -67,7 +103,7 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
         // SAFETY: the test owns the model and its mapped DMA allocations; pointers and sizes refer to live buffers.
         let rq = unsafe { core::slice::from_raw_parts((m.wq_cpu + 1024) as *const u8, 16) };
         let rx = m.ptr(hw::be64(&rq[8..]));
-        let db = m.ptr(hw::be64(&m.qp_context[0x80..]));
+        let db = m.ptr(hw::be64(&m.qp_context[0xa0..]));
         assert_eq!(
             // SAFETY: the test owns the model and its mapped DMA allocations; pointers and sizes refer to live buffers.
             u32::from_be(unsafe { db.cast::<u32>().read() }),
