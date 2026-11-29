@@ -978,6 +978,18 @@ work: a device must be detached *before* its record leaves the
 registry — `detach` mints the hook's cap through the registry,
 so a device removed first would silently skip its teardown.
 
+The binding record is also readable as a snapshot:
+`bound_devices()` returns every `(device, driver name)` pair
+currently recorded, taken under the same lock as `bound_count()`.
+The bus crate cannot depend on sysfs, so the snapshot — not a
+callback into sysfs — is the publication path for the generic
+driver-bind projection: the filesystem layer reads it to publish
+`/sys/bus/pci/drivers/<driver>/` plus each device's `driver`
+symlink (Linux driver-core shape, `lspci -k`'s "Kernel driver in
+use"). A binding removed by `detach` leaves its published links
+behind until the next sysfs populate; stale-link removal on
+detach is a follow-up, not part of the snapshot contract.
+
 ### 9.7 VMD remap cleanup on detach
 
 `detach` also releases the device's VMD remap mappings
