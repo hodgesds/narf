@@ -2483,6 +2483,34 @@ pub mod tests {
     }
     kernel_test_in!("drivers/gpu/intel_gpu_dp", smoke_dp_hpd_short_pulse_retrain);
 
+    fn smoke_hpd_runtime_drain_observes_late_plug() -> TestResult {
+        // The runtime drain is a periodic re-poll of the
+        // level-based monitor: a sink attached after boot (level
+        // low at the first pass, high at the next) must surface as
+        // Connected on the second pass — the probe-time drain
+        // alone never sees it.
+        let caps = fixture_caps(BW_HBR2, 4);
+        let edid = fixture_edid(148_500, 1920, 1080, b"TEST DP MON");
+        let mmio = SinkMmio::new(Ddi::B, DpSink::new(caps, edid));
+        let mut monitor = HpdMonitor::new();
+        // Boot-time pass: nothing attached.
+        if monitor.poll(&mmio).is_some() {
+            return TestResult::Fail("first poll with no sink must report nothing");
+        }
+        // Plug after boot: level rises between passes.
+        let bit = hotplug_bit(Ddi::B).unwrap_or(0);
+        *mmio.hpd_level.borrow_mut() = bit;
+        match monitor.poll(&mmio) {
+            Some(HpdEvent::Connected(Ddi::B)) => {}
+            _ => return TestResult::Fail("second poll after a late plug must be Connected"),
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_dp",
+        smoke_hpd_runtime_drain_observes_late_plug
+    );
+
     fn smoke_dp_caps_negotiation_matrix() -> TestResult {
         use crate::dp_link_training::{negotiate, stream_demand_kbps, SourceCaps};
         let source = SourceCaps {

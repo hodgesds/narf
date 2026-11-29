@@ -1833,7 +1833,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // installed after the hotplug monitor and the display suspend owner (its
     // system-sleep preparation runs before theirs). Without the option nothing
     // is installed or written.
-    if let Some(platform) =
+    let gen9_irq_installed = if let Some(platform) =
         with_controller(|gpu| crate::intel_gpu_modeset::gen9_family_for_chip(gpu.chip)).flatten()
     {
         crate::intel_gpu_gen9_irq::install(
@@ -1842,8 +1842,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             gt_bar,
             device,
             cap,
-        );
-    }
+        )
+    } else {
+        false
+    };
+    // Runtime HPD drain (HDMI hotplug after boot): a periodic re-poll of
+    // the hotplug monitor for generations without the Gen9 IRQ owner,
+    // whose service task already drains. Without the option or the owner
+    // nothing is installed.
+    install_hpd_runtime_drain(gen9_irq_installed);
 
     // Power management (Q9, #1015): retain the PCI authority,
     // note the takeover mode for resume re-light, and register
@@ -2428,6 +2435,61 @@ pub fn poll_dp_hpd_events() {
             }
             _ => return,
         }
+    }
+}
+
+/// Runtime HPD drain interval (HDMI/DP hotplug after boot): the Gen9
+/// IRQ owner's service task wakes on an interrupt or, for a lost edge,
+/// every 100 ms (`intel_gpu_gen9_irq::service_task`); the drain matches
+/// that bound so a plug after boot is observed within the same window on
+/// generations without an IRQ owner. The DC cost is bounded — DC states
+/// may re-enter between passes (`DC_REENABLE_DELAY_NS` is 17 ms).
+const HPD_RUNTIME_DRAIN_INTERVAL_MS: u64 = 100;
+
+/// Whether the runtime HPD drain is wanted for `generation` when the Gen9
+/// IRQ owner is (`gen9_irq_installed`) installed. The drain exists only
+/// for the generations whose external-display sequence runs through this
+/// session layer; when the IRQ owner is installed its service task
+/// already drains on hotplug plus its 100 ms lost-edge fallback.
+fn hpd_runtime_drain_wanted(generation: Generation, gen9_irq_installed: bool) -> bool {
+    generation.external_display_supported() && !gen9_irq_installed
+}
+
+/// Whether the runtime HPD drain task is already installed (single
+/// controller tree; probe runs once, but the install is idempotent).
+static HPD_RUNTIME_DRAIN_INSTALLED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Install the runtime HPD drain: a periodic re-poll of the level-based
+/// hotplug monitor for a sink attached after boot. Installed only when
+/// the generation's external display is supported and the Gen9 IRQ owner
+/// is not installed; gating on `external_display_supported()` keeps MTL
+/// out (it drains through its own service pass; #1837).
+fn install_hpd_runtime_drain(gen9_irq_installed: bool) {
+    let Some(generation) = with_controller(|gpu| gpu.chip.generation) else {
+        return;
+    };
+    if !hpd_runtime_drain_wanted(generation, gen9_irq_installed) {
+        return;
+    }
+    if HPD_RUNTIME_DRAIN_INSTALLED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let _ = narf_scheduler::spawn(hpd_runtime_drain_task());
+}
+
+/// The runtime HPD drain task: sleep first (probe already drained once),
+/// then run the same external-output pass the probe-time drain and the
+/// Gen9 service task run. The pass is a no-op when nothing changed and
+/// fails closed when the display registers are unavailable, so a pass
+/// during suspend costs one cheap DC-acquire attempt.
+async fn hpd_runtime_drain_task() {
+    loop {
+        narf_time::SleepUntil::new(
+            narf_time::Deadline::after_ms(HPD_RUNTIME_DRAIN_INTERVAL_MS).as_instant(),
+        )
+        .await;
+        poll_dp_hpd_events();
     }
 }
 
@@ -4585,6 +4647,67 @@ pub mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu",
         smoke_unsupported_external_hpd_never_touches_mmio
+    );
+
+    fn smoke_hpd_runtime_drain_wanted() -> TestResult {
+        // Every external-display generation wants the runtime drain
+        // when the Gen9 IRQ owner is not installed; none wants it
+        // when it is (the service task already drains on hotplug
+        // plus its 100 ms lost-edge fallback).
+        for generation in [
+            Generation::TigerLake,
+            Generation::RocketLake,
+            Generation::AlderLake,
+            Generation::IceLake,
+            Generation::Skylake,
+            Generation::Broxton,
+        ] {
+            if !hpd_runtime_drain_wanted(generation, false) {
+                return TestResult::Fail(
+                    "external-display generation without IRQ owner must want the runtime drain",
+                );
+            }
+            if hpd_runtime_drain_wanted(generation, true) {
+                return TestResult::Fail(
+                    "generation with the IRQ owner installed must not want the runtime drain",
+                );
+            }
+        }
+        // MTL/LNL/PTL never want it: no external-display sequence
+        // runs on this path (MTL drains through its own service
+        // pass; #1837).
+        for generation in [
+            Generation::MeteorLake,
+            Generation::LunarLake,
+            Generation::PantherLake,
+        ] {
+            if hpd_runtime_drain_wanted(generation, false) {
+                return TestResult::Fail(
+                    "generation without external display support must not want the runtime drain",
+                );
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/gpu/intel_gpu", smoke_hpd_runtime_drain_wanted);
+
+    fn smoke_hpd_runtime_drain_dispatch_fails_closed_without_controller() -> TestResult {
+        // The drain's dispatch is the probe-time pass
+        // (`poll_dp_hpd_events` → `handle_dp_hpd_event` → MST → DP →
+        // HDMI fallback). With no controller installed — the test
+        // harness never probes a GPU — a post-boot plug event must
+        // run the whole fallback chain and fail closed: no session
+        // is created, no MMIO is touched, nothing panics.
+        use crate::intel_gpu_ddi::Ddi;
+        handle_dp_hpd_event(crate::intel_gpu_dp::HpdEvent::Connected(Ddi::B));
+        if external_session_owns(Ddi::B) {
+            return TestResult::Fail("plug event without a controller must not create a session");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu",
+        smoke_hpd_runtime_drain_dispatch_fails_closed_without_controller
     );
 
     /// Arrow Lake classification (#1023): the product name says
