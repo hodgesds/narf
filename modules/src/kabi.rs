@@ -733,6 +733,29 @@ kernel_abi! {
         narf_bus::module_msix_enable(owner, dev)
     }
 
+    /// Register a NIC PM callback: extern C fn(device, event) -> errno.
+    /// Events follow power::driver_pm::DriverPowerOps; callbacks are pinned
+    /// through the live module/domain gate and removed with the device.
+    /// # Safety
+    /// callback must remain valid until context retirement.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_device_pm_register(dev: u64, callback: usize) -> i32 {
+        if callback == 0 { return -22; }
+        // SAFETY: module promises the documented C function and lifetime.
+        let callback = unsafe { core::mem::transmute::<usize, extern "C" fn(u64, u32) -> i32>(callback) };
+        crate::device_pm::register(crate::symbols::current_execution_id().0, dev, callback)
+    }
+
+    /// Saved PCI/MSI-X lifecycle for module NICs. op=0 park,1 D3hot,
+    /// 2 restore D0,3 enable DMA,4 query PME,5 query platform ASPM policy,
+    /// 6 disable unsafe endpoint L1.
+    /// # Safety
+    /// Driver serializes transitions and quiesces DMA before D3 entry.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_power(dev: u64, op: u32, arg: u32) -> i32 {
+        narf_bus::driver_match::module_pci_power(crate::symbols::current_execution_id().0, dev, op, arg)
+    }
+
     /// Allocate and program one MSI-X vector, writing its kernel vector number
     /// through `out_vector`.
     ///
@@ -1214,6 +1237,38 @@ kernel_abi! {
         }
     }
 
+    /// Register metadata-aware copy-mode TX (nic_protocol ABI v1).
+    /// # Safety
+    /// MAC/output must be valid and callback has signature
+    /// extern C fn(device, frame, len, metadata:u64)->i32 until retirement.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_register_with_metadata(dev:u64, mac:*const u8, callback:usize, out:*mut u32)->i32 {
+        if mac.is_null() || callback==0 || out.is_null() {return -22;}
+        let mut address=[0;6];
+        // SAFETY: module promises six readable bytes.
+        address.copy_from_slice(unsafe {core::slice::from_raw_parts(mac,6)});
+        // SAFETY: module promises the C callback signature and lifetime above.
+        let callback=unsafe {core::mem::transmute::<usize,extern "C" fn(u64,*const u8,usize,u64)->i32>(callback)};
+        match narf_bus::driver_match::module_netif_register_with_metadata(crate::symbols::current_execution_id().0,dev,address,callback) {
+            Ok(index)=>{
+                // SAFETY: caller promises writable output.
+                unsafe {out.write(index)}; 0
+            }, Err(e)=>e,
+        }
+    }
+
+    /// Install RTL8125 v1 NIC controls on a metadata-aware interface.
+    /// # Safety
+    /// callback is extern C fn(device, op, buffer, len)->i32; buffer is
+    /// borrowed for the call and callback remains live until retirement.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_control(dev:u64,index:u32,callback:usize)->i32 {
+        if callback==0 {return -22;}
+        // SAFETY: caller promises the signature and lifetime above.
+        let callback=unsafe {core::mem::transmute::<usize,extern "C" fn(u64,u32,*mut u8,usize)->i32>(callback)};
+        crate::nic_control::register(crate::symbols::current_execution_id().0,dev,index,callback)
+    }
+
     /// Publish physical carrier for this module's own device and ifindex.
     /// Administrative IFF_UP is unchanged. `carrier` must be 0 or 1.
     ///
@@ -1263,12 +1318,14 @@ kernel_abi! {
     }
 
     /// Discard pending accounting after quiesce; running=1 reopens TX,
-    /// running=0 fails it permanently. Does not release DMA resources.
+    /// running=0 fails it permanently; running=2 retains a resumable stopped
+    /// queue after suspend. Does not release DMA resources.
     /// # Safety
     /// Caller reopens only after hardware reset/rearm succeeds.
     requires narf_capabilities::CapKind::NetIface;
     fn narf_netif_tx_reset(dev: u64, ifindex: u32, running: u32) -> i32 {
-        if running > 1 { return -22; }
+        if running > 2 { return -22; }
+        if running == 2 { return narf_bus::driver_match::module_netif_tx_suspend(crate::symbols::current_execution_id().0, dev, ifindex); }
         narf_bus::driver_match::module_netif_tx_reset(crate::symbols::current_execution_id().0, dev, ifindex, running != 0)
     }
 

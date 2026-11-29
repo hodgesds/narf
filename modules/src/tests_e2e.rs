@@ -2484,12 +2484,16 @@ fn e2e_wired_module_images() -> TestResult {
         (
             "realtek",
             0x10ec,
-            [(0x8125, "rtl8125"), (0x3000, "rtl8125b")],
+            &[
+                (0x8125, "rtl8125"),
+                (0x3000, "rtl8125b"),
+                (0x2502, "rtl8125-oem"),
+            ][..],
         ),
         (
             "mlx4",
             0x15b3,
-            [(0x1003, "mlx4-connectx3"), (0x1007, "mlx4-connectx3-pro")],
+            &[(0x1003, "mlx4-connectx3"), (0x1007, "mlx4-connectx3-pro")][..],
         ),
     ] {
         let Some(initramfs) = narf_initramfs::staged() else {
@@ -2533,7 +2537,7 @@ fn e2e_wired_module_images() -> TestResult {
         let live = module.name() == name
             && module.domain == narf_lib::id::DomainId::DRIVER_2
             && *module.state.lock() == crate::lifecycle::ModuleState::Live;
-        let claims = count() == before + 2 - saved.0.len()
+        let claims = count() == before + matches.len() - saved.0.len()
             && matches.iter().all(|&(id, _)| {
                 __module_thunk_for_test(vendor, id).is_some_and(|probe| {
                     crate::call_in_module_context(module.id.0, || probe(0, 0)) == -19

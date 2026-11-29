@@ -27,8 +27,12 @@ use alloc::vec::Vec;
 mod module_tx;
 pub use module_tx::{
     module_netif_enable_tx_queue, module_netif_tx_complete, module_netif_tx_quiesce,
-    module_netif_tx_reset,
+    module_netif_tx_reset, module_netif_tx_suspend,
 };
+
+#[path = "module_power.rs"]
+mod module_power;
+pub use module_power::{module_pci_power, module_power_device};
 
 #[path = "module_poll.rs"]
 mod module_poll;
@@ -649,6 +653,7 @@ pub type ModuleTxMetaFn =
 /// the stored registration).
 #[derive(Clone, Copy, Debug)]
 pub enum ModuleTxCallback {
+    Metadata(extern "C" fn(u64, *const u8, usize, u64) -> i32),
     Legacy(ModuleTxFn),
     WithDevice(ModuleTxCtxFn),
     WithMeta(ModuleTxMetaFn, u64),
@@ -673,7 +678,7 @@ pub fn pack_module_tx_meta(meta: &narf_net::TxMeta) -> u64 {
 }
 
 /// Domain/lifecycle gate for network-stack transmit callbacks.
-pub type ModuleTxCallGate = fn(u64, ModuleTxCallback, u64, &[u8]) -> i32;
+pub type ModuleTxCallGate = fn(u64, ModuleTxCallback, u64, &[u8], narf_net::TxMeta) -> i32;
 
 /// Wireless control-plane event callback. The native cfg80211 stack delivers
 /// scan/connect/key requests to a loadable Wi-Fi frontend through this
@@ -857,7 +862,13 @@ pub fn call_module_wireless_event(
     gate(owner, callback, token, event, payload)
 }
 
-fn call_module_tx(owner: u64, callback: ModuleTxCallback, token: u64, frame: &[u8]) -> i32 {
+fn call_module_tx(
+    owner: u64,
+    callback: ModuleTxCallback,
+    token: u64,
+    frame: &[u8],
+    meta: narf_net::TxMeta,
+) -> i32 {
     let gate = MODULE_TX_CALL_GATE.load(core::sync::atomic::Ordering::Acquire);
     if gate == 0 {
         return -19;
@@ -865,7 +876,7 @@ fn call_module_tx(owner: u64, callback: ModuleTxCallback, token: u64, frame: &[u
     // SAFETY: only `set_module_tx_call_gate` writes this atomic and stores a
     // `ModuleTxCallGate` function address.
     let gate: ModuleTxCallGate = unsafe { core::mem::transmute(gate) };
-    gate(owner, callback, token, frame)
+    gate(owner, callback, token, frame, meta)
 }
 
 struct ModuleThunk {
@@ -947,6 +958,9 @@ struct DeviceCtx {
     /// handle remains stale after free instead of aliasing a later allocation.
     dmabufs: Vec<Option<Cap<narf_io::DmaBuffer, Write>>>,
     retain_dma_on_teardown: bool,
+    power: Option<alloc::sync::Arc<crate::pci::device_power::DevicePower>>,
+    saved_msix: Option<crate::msix::MsixSavedState>,
+    power_parked: bool,
     /// MSI-X objects remain kernel-owned; modules see only bounded vector
     /// numbers and callback cookies.
     msix: Option<crate::msix::MsixTable>,
@@ -1003,7 +1017,10 @@ fn module_irq_claim_stub(cookie: u64) -> narf_interrupts::IrqStatus {
         return narf_interrupts::IrqStatus::None;
     };
     let contexts = DEVICE_CTXS.lock();
-    if let Some(ctx) = contexts.iter().find(|ctx| ctx.token == cookie) {
+    if let Some(ctx) = contexts
+        .iter()
+        .find(|ctx| ctx.token == cookie && !ctx.power_parked)
+    {
         for irq in ctx.irqs.iter().filter(|irq| irq.vector == vector) {
             if let Some((bar, offset)) = irq.mask {
                 if let Some(mmio) = ctx.bars.get(bar as usize - 1) {
@@ -1071,6 +1088,9 @@ fn install_device_ctx(owner: u64, token: u64, device: BusDevice, cap: Cap<BusDev
         bars: Vec::new(),
         dmabufs: Vec::new(),
         retain_dma_on_teardown: false,
+        power: None,
+        saved_msix: None,
+        power_parked: false,
         msix: None,
         msi: None,
         irqs: Vec::new(),
@@ -2635,7 +2655,7 @@ fn module_net_tx_bridge(token: u64, frame: &[u8], meta: narf_net::TxMeta) -> Res
     if cap.invoke(DeviceOp(|| ())).is_err() {
         return Err(());
     }
-    let result = call_module_tx(owner, callback, token, frame);
+    let result = call_module_tx(owner, callback, token, frame, meta);
     record_module_tx(owner, token, result);
     if result == 0 {
         Ok(())
@@ -2677,6 +2697,17 @@ pub fn module_netif_register_with_context(
     tx_callback: ModuleTxCtxFn,
 ) -> Result<u32, i32> {
     module_netif_register_inner(owner, token, mac, ModuleTxCallback::WithDevice(tx_callback))
+}
+
+/// Metadata TX ABI: csum bits0..1 (none/TCP/UDP), bit2 MSS valid,
+/// bit3 VLAN valid, bit4 more; MSS bits16..31, VLAN bits32..47.
+pub fn module_netif_register_with_metadata(
+    owner: u64,
+    token: u64,
+    mac: [u8; 6],
+    callback: extern "C" fn(u64, *const u8, usize, u64) -> i32,
+) -> Result<u32, i32> {
+    module_netif_register_inner(owner, token, mac, ModuleTxCallback::Metadata(callback))
 }
 
 fn module_netif_register_inner(
@@ -2807,6 +2838,16 @@ pub fn module_pci_device(owner: u64, token: u64) -> Option<(BusDevice, Cap<BusDe
 /// The name of the netdev module `owner` registered on device `token`, if
 /// its ifindex is `ifindex`. Lets a wireless family host bind its wiphy to
 /// exactly that interface.
+pub fn module_netif_has_metadata(owner: u64, token: u64, ifindex: u32) -> bool {
+    let contexts = DEVICE_CTXS.lock();
+    contexts
+        .iter()
+        .find(|c| c.owner == owner && c.token == token)
+        .and_then(|c| c.net_iface.as_ref())
+        .is_some_and(|i| {
+            i.ifindex == ifindex && matches!(i.tx_callback, ModuleTxCallback::Metadata(_))
+        })
+}
 pub fn module_netif_name(owner: u64, token: u64, ifindex: u32) -> Option<alloc::string::String> {
     DEVICE_CTXS
         .lock()

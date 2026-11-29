@@ -112,6 +112,11 @@ impl RtlNic {
         let Some(_control) = self.try_control() else {
             return Ok(self.link_info());
         };
+        // A PM transition may have completed between the first gate and
+        // acquiring control. Never start an OCP transaction in D3.
+        if !self.datapath_ready() {
+            return Ok(self.link_info());
+        }
         let status = self.phy_status();
         {
             let state = self.link.lock();
@@ -120,7 +125,10 @@ impl RtlNic {
             }
         }
         let phy = PhyAccess::new(&self.mmio);
-        let sampled = sample(&phy, status & PHYSTAT_LINKSTS != 0);
+        let sampled = sample(&phy, status & PHYSTAT_LINKSTS != 0).map(|mut info| {
+            info.tx_lpi &= self.tx_lpi_enabled();
+            info
+        });
         let info = sampled.as_ref().copied().unwrap_or(LinkInfo {
             phase: LinkPhase::Fault,
             ..LinkInfo::default()

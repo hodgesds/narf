@@ -40,6 +40,7 @@
 extern crate alloc;
 
 pub mod compression;
+mod device_pm;
 pub mod domain;
 pub mod elf;
 pub mod got;
@@ -223,8 +224,22 @@ fn module_tx_call_gate(
     callback: narf_bus::ModuleTxCallback,
     token: u64,
     frame: &[u8],
+    meta: narf_net::TxMeta,
 ) -> i32 {
     call_in_module_context(owner, || match callback {
+        narf_bus::ModuleTxCallback::Metadata(callback) => {
+            let flags = match meta.csum_l4 {
+                None => 0,
+                Some(narf_net::L4CsumKind::Tcp) => 1,
+                Some(narf_net::L4CsumKind::Udp) => 2,
+                Some(narf_net::L4CsumKind::Sctp) => return -95,
+            } | (u64::from(meta.tso_mss.is_some()) << 2)
+                | (u64::from(meta.vlan_tag.is_some()) << 3)
+                | (u64::from(meta.more) << 4)
+                | (u64::from(meta.tso_mss.unwrap_or(0)) << 16)
+                | (u64::from(meta.vlan_tag.unwrap_or(0)) << 32);
+            callback(token, frame.as_ptr(), frame.len(), flags)
+        }
         narf_bus::ModuleTxCallback::Legacy(callback) => callback(frame.as_ptr(), frame.len()),
         narf_bus::ModuleTxCallback::WithDevice(callback) => {
             callback(token, frame.as_ptr(), frame.len())
@@ -264,6 +279,7 @@ fn install_bus_call_gate() {
 /// to it — module disks, USB Wi-Fi interfaces and pollers, and device PM
 /// registrations.
 fn module_context_retired(owner: u64, token: u64) {
+    device_pm::retire(owner, token);
     module_block::retire_token(owner, token);
     usb_wifi::retire_token(owner, token);
     kabi_net::retire_token(owner, token);

@@ -104,6 +104,11 @@ pub fn register_async_system_pm(name: &str, ops: Arc<dyn AsyncSystemPm>) {
     }
 }
 
+/// Withdraw a device before its owner/module context is retired.
+pub fn unregister_async_system_pm(name: &str) {
+    REGISTRY.lock().retain(|entry| entry.name != name);
+}
+
 /// Number of registered asynchronous system-PM hooks.
 pub fn async_system_pm_count() -> usize {
     REGISTRY.lock().len()

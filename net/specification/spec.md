@@ -37,6 +37,17 @@
 
 ## 3. Public interface
 
+`nic_wire::Control<Transport>` provides the RTL8125 control profile to native
+and loadable devices. `Transport::request(op, &mut bytes)` holds lifetime and
+runtime-power authority; bytes are borrowed for one call, with positive errno
+inside the kernel. `nic_protocol` defines the endian-stable version 1 layout.
+`NicControl::{fixed_rings,channels_supported,rss_supported,coalesce_supported}` lets the codec
+reject unsupported operations and report actual ring maxima. Driver-specific
+`set_eee`, `eee_supported_modes` and `eee_tx_lpi_timer` preserve per-driver EEE
+rules. `pause_status` reports negotiated pause while settings retain the
+configured advertisement. Netlink EEE uses the full 64-bit link-mode set, including 2500baseT;
+it does not truncate through the older 32-bit ioctl format.
+
 Native NIC extensions live in `net::nic::NicControl`, reached through
 `iface::DeviceControl::nic()` / `nic::with_control`. Drivers serialize settings,
 ring/channel/RSS changes, diagnostics, flow rules, PHC/timestamp and TSN/MAC

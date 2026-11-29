@@ -819,8 +819,43 @@ pub struct PreemptionStatus {
 }
 /// Hardware features. Defaults explicitly reject operations absent on a NIC.
 pub trait NicControl: core::fmt::Debug + Send + Sync {
+    fn channels_supported(&self) -> bool {
+        true
+    }
+    fn fixed_rings(&self) -> Option<(u32, u32)> {
+        None
+    }
+    fn rss_supported(&self) -> bool {
+        true
+    }
+    fn coalesce_supported(&self) -> bool {
+        true
+    }
+    fn eee_supported_modes(&self) -> u32 {
+        self.supported_link_modes() & 0x18
+    }
+    fn eee_tx_lpi_timer(&self) -> Result<u32> {
+        Ok(0)
+    }
+    /// Driver-specific EEE validation. Default preserves igc's timer/LPI rules.
+    fn set_eee(&self, enabled: bool, _advertised: u32, tx_lpi: bool, timer: u32) -> Result<()> {
+        let mut s = self.settings()?;
+        if s.eee {
+            if tx_lpi != self.eee_status().map(|st| st.tx_lpi).unwrap_or(false) || timer != 0 {
+                return Err(22);
+            }
+        } else if !enabled {
+            return Err(22);
+        }
+        s.eee = enabled;
+        self.set_settings(s)
+    }
     fn settings(&self) -> Result<Settings> {
         Err(95)
+    }
+    /// Negotiated pause for GET; settings retain the configured advertisement.
+    fn pause_status(&self) -> Result<Pause> {
+        Ok(self.settings()?.pause)
     }
     fn set_settings(&self, _: Settings) -> Result<()> {
         Err(95)

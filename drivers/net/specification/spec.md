@@ -27,6 +27,16 @@ a raw-frame Narf-Ring and nothing higher.
 
 ## 3. Public interface
 
+RTL8125 built-in and module controls share `rtl8125::control`: station address,
+receive filters, version-bounded MTU, advertisement/forced link settings,
+pause/EEE/WoL, counters and register inspection. Controls are serialized with
+firmware, recovery and PM and preserve configured policy across resume.
+The module opts into metadata TX through `narf_netif_register_with_metadata`
+and publishes controls with `narf_netif_set_control`; it supports jumbo frames
+and checksum/TSO/VLAN metadata. The shared Realtek `TransportInfo` includes IP
+protocol and network-header offset for validation and private IPv6 TSO header
+preparation. TSO and checksum-only descriptor flags are mutually exclusive.
+
 RTL8125's shared `receive` / `receive_with_meta` return Ethernet bytes
 without FCS for both built-in and module callers. `Some` with an empty
 buffer means an invalid descriptor was consumed and rearmed; pumps discard
@@ -964,10 +974,20 @@ is disabled on down/error and reapplied after reset. Pause advertisements
 follow IEEE symmetric/asymmetric resolution and the built-in jumbo MTU
 switch clears pause advertisement. Modules publish speed and duplex with
 `narf_netif_set_link_info`. The OCP control gate excludes firmware, PHY
-observation, recovery, WoL, MTU and built-in PM sequences without holding an
+observation, recovery, WoL, MTU and PM sequences without holding an
 IRQ-disabling lock across hardware waits. CSI programs PCI byte 0x70f to
-Linux's default 0x27 while preserving adjacent bytes; chip ASPM stays off.
-Firmware and PHY soft reset finish before the first DMA enable.
+Linux's default 0x27 while preserving adjacent bytes. Chip ASPM follows the
+existing endpoint/parent policy with Linux's unsafe-L1 workaround and LTR
+programming. Firmware and PHY soft reset finish before the first DMA enable.
+Both builds validate A/B/D/K/CP/BP/9151A/9151AS silicon and use its complete
+MAC/EPHY/PHY sequence and firmware; unknown extended IDs fail closed.
+`RtlNic::suspend/resume` now preserve PCI and MSI-X state, stop/reset DMA,
+program PHY/PLL/WoL state, and rebuild hardware from cached firmware before
+reopening networking. Registration uses `power::driver_pm` for coordinated
+system/runtime PM, ten-second link-down autosuspend and PME wake polling.
+The public PM coordinator's `set_wol` works with built-in and module drivers;
+system wake requires the platform's verified route. See [RTL8125](rtl8125.md)
+for revision details, failure semantics and hardware qualification limits.
 
 ConnectX-3 uses onboard flash firmware plus paged host context memory,
 not an external firmware file; see [mlx4](mlx4.md) for command and memory

@@ -112,6 +112,8 @@ pub mod netlink_generic;
 pub mod netlink_netfilter;
 pub mod netlink_route;
 pub mod nic;
+pub mod nic_protocol;
+pub mod nic_wire;
 pub mod pkt;
 pub mod pkt_coap;
 pub mod pkt_dhcp;

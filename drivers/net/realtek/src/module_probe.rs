@@ -46,27 +46,68 @@ impl Nic {
     }
 }
 impl network::Nic for Nic {
-    fn transmit(&self, frame: &[u8]) -> Result<(), i32> {
+    fn supports_pm(&self) -> bool {
+        true
+    }
+    fn power_event(&self, event: u32) -> i32 {
+        let Some(_service) = self.enter_service() else {
+            return -16;
+        };
+        if event == 0 && self.state.load(Ordering::Acquire) != 1 {
+            return -16;
+        }
+        let transition = event == 1 || event & 0x100 != 0;
+        if transition && network::tx_quiesce(self.device.token).is_err() {
+            return -5;
+        }
+        let result = self.controller.power_event(event);
+        if transition {
+            let reset = if self.controller.module_running() {
+                network::tx_reset(self.device.token, true)
+            } else if self.controller.module_access_failed() {
+                network::tx_reset(self.device.token, false)
+            } else {
+                network::tx_suspend(self.device.token)
+            };
+            if reset.is_err() {
+                return -5;
+            }
+        }
+        result
+    }
+    fn control_v1(&self) -> bool {
+        true
+    }
+    fn control(&self, op: u32, data: &mut [u8]) -> i32 {
+        let Some(_service) = self.enter_service() else {
+            return -16;
+        };
         self.controller
-            .transmit(frame, &platform::net::TxMeta::plain())
-            .map_err(|error| {
-                if matches!(error, rtl8125::NicError::TxRingFull) {
-                    return -11;
-                }
-                // Failure path only, logarithmically rate-limited. A timeout
-                // used to become an unobservable EIO above the module bridge.
-                let count = self
-                    .tx_errors
-                    .fetch_add(1, Ordering::Relaxed)
-                    .wrapping_add(1);
-                if count.is_power_of_two() {
-                    narf_module_rt::printkln!(
-                        "rtl8125: TX failed: {error:?} (count={count}, PHYStatus={:#04x})",
-                        self.controller.phy_status()
-                    );
-                }
-                -5
-            })
+            .control_request(op, data)
+            .map_or_else(|e| -e, |()| 0)
+    }
+    fn transmit(&self, frame: &[u8]) -> Result<(), i32> {
+        self.transmit_meta(frame, platform::net::TxMeta::plain())
+    }
+    fn transmit_meta(&self, frame: &[u8], meta: platform::net::TxMeta) -> Result<(), i32> {
+        self.controller.transmit(frame, &meta).map_err(|error| {
+            if matches!(error, rtl8125::NicError::TxRingFull) {
+                return -11;
+            }
+            // Failure path only, logarithmically rate-limited. A timeout
+            // used to become an unobservable EIO above the module bridge.
+            let count = self
+                .tx_errors
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            if count.is_power_of_two() {
+                narf_module_rt::printkln!(
+                    "rtl8125: TX failed: {error:?} (count={count}, PHYStatus={:#04x})",
+                    self.controller.phy_status()
+                );
+            }
+            -5
+        })
     }
     fn irq_vector(&self) -> Option<u16> {
         self.irq
@@ -78,7 +119,7 @@ impl network::Nic for Nic {
         self.state.load(Ordering::Acquire) == 1 && self.controller.rearm_interrupts()
     }
     fn drain_rx(&self) -> bool {
-        if self.state.load(Ordering::Acquire) != 1 {
+        if self.state.load(Ordering::Acquire) != 1 || !self.controller.module_running() {
             return false;
         }
         // Completion is short and nonblocking. A concurrent recovery owns
@@ -121,7 +162,7 @@ impl network::Nic for Nic {
                 }
             }
         }
-        if self.state.load(Ordering::Acquire) != 1 {
+        if self.state.load(Ordering::Acquire) != 1 || !self.controller.module_running() {
             return false;
         }
         let Some(service) = self.enter_service() else {
@@ -210,7 +251,7 @@ extern "C" fn probe(token: u64, _reserved: u64) -> i32 {
 }
 fn bring_up(token: u64) -> Result<(), i32> {
     let device = BusDevice::from_token(token)?;
-    if device.vendor != 0x10ec || ![0x8125, 0x3000].contains(&device.device) {
+    if device.vendor != 0x10ec || ![0x8125, 0x3000, 0x2502].contains(&device.device) {
         return Err(-19);
     }
     device.prepare()?;
@@ -247,6 +288,7 @@ pub fn register() -> i32 {
     for (id, name) in [
         (0x8125, b"rtl8125".as_slice()),
         (0x3000, b"rtl8125b".as_slice()),
+        (0x2502, b"rtl8125-oem".as_slice()),
     ] {
         // SAFETY: static match name and callback; kernel owns match lifetime.
         let rc = unsafe {

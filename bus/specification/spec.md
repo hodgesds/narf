@@ -40,6 +40,36 @@
 
 ## 3. Public interface
 
+The module TX callback enum also supports metadata-aware callbacks through
+`module_netif_register_with_metadata`. The lifetime/domain gate receives the
+complete `TxMeta`; its queue retains 14–16384-byte packets and metadata for
+the opt-in ABI, while legacy callbacks retain plain-frame admission.
+`module_netif_has_metadata` validates eligibility before NIC controls attach.
+All callbacks remain bound to the owning module, device token and ifindex.
+
+`pci::device_power::DevicePower` owns endpoint D3hot state. `park()` snapshots
+header, PCIe controls, LTR and L1SS controls and clears BME; `suspend(wake)`
+uses no PME (0), endpoint-owned runtime PME (1), or externally owned system
+PME (2). `resume()` returns to D0 and restores config with BME off;
+`enable()` is called only after driver ring reconstruction. `wake_pending()`
+reads config-space PME and `aspm_enabled()` observes endpoint/parent policy;
+`disable_l1()` applies an endpoint-only workaround. Settle waits hold no
+IRQ-off lock. Current device authority is checked on every operation.
+`MsixTable::save_power_state/restore_power_state` preserve all allocated
+message address/data/control words and function enable state; callers must
+mask sources and restore BARs before restoring MSI-X. Sources stay masked
+until the driver's poller drains/rearms them.
+
+`driver_match::module_pci_power(owner, token, op, arg)` exposes those ordered
+operations (0 park, 1 D3hot, 2 D0 restore, 3 enable, 4 pending PME, 5 ASPM
+policy, 6 disable L1) through the module endpoint grant. Kernel hard-IRQ mask
+writes are suppressed while parked. `module_power_device` lends current
+endpoint authority only to kernel PM adapters. No module callback runs under
+the global device-context lock.
+`module_netif_tx_suspend` discards confirmed-reset queue accounting while
+keeping a resumable stopped queue; permanent failure still uses reset(false).
+
+
 `driver_match::module_netif_set_link(owner, token, ifindex, carrier)`
 publishes physical carrier for the interface owned by that module/device
 context, inside its current device-capability invocation. A foreign context

@@ -626,8 +626,6 @@ fn map(command: u8, set: bool) -> Option<ScalarMap> {
         (18, true) => (0x3c, 18, &[(6, 20, 4), (7, 24, 4), (8, 28, 4), (9, 32, 4)]),
         (21, false) => (0x12, 22, &[(2, 4, 1), (3, 8, 1), (4, 12, 1)]),
         (22, true) => (0x12, 22, &[(2, 4, 1), (3, 8, 1), (4, 12, 1)]),
-        (23, false) => (0x44, 24, &[(4, 16, 1), (5, 20, 1), (6, 24, 1), (7, 28, 4)]),
-        (24, true) => (0x44, 24, &[(5, 20, 1), (6, 24, 1), (7, 28, 4)]),
         _ => return None,
     })
 }
@@ -678,6 +676,7 @@ pub(super) fn handle(
                 // driver's supported mask is applied per device.
                 20 => (2..=COALESCE_LAST_ATTR).contains(&k),
                 12 => k == 3,
+                24 => matches!(k, 2 | 5 | 6 | 7),
                 _ => {
                     map(command, true).is_some_and(|(_, _, m)| m.iter().any(|x| x.0 as usize == k))
                 }

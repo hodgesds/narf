@@ -286,7 +286,8 @@ fn module_firmware_packet_io_and_failures() {
     hw::MODEL.lock().unwrap().csi_stuck = true;
     let before = hw::CLOCK.load(Ordering::Relaxed);
     assert!(nic.configure_module_phy().is_err());
-    assert!(hw::CLOCK.load(Ordering::Relaxed) - before < 200_000_000);
+    // Includes rtlgen_resume's mandatory 20-ms PHY settle.
+    assert!(hw::CLOCK.load(Ordering::Relaxed) - before < 250_000_000);
     assert_eq!(
         hw::MODEL.lock().unwrap().reg(3, 0x50),
         0,
@@ -345,6 +346,9 @@ fn module_firmware_packet_io_and_failures() {
         Err(crate::phy_access::PhyError::FirmwareTimeout)
     );
     assert_eq!(phy.ocp_base(), crate::phy_access::OCP_STD_PHY_BASE);
+    drop(nic);
+    revision_and_power_matrix(&frame);
+    full_control_and_offload_test();
 }
 
 // One model owner: exercises the compiled module callbacks rather than a
@@ -460,4 +464,370 @@ fn irq_phy_and_nested_drain(frame: &[u8; 60]) {
         writes,
         "packet drain ran PHY/control work"
     );
+}
+
+fn revision_and_power_matrix(frame: &[u8; 60]) {
+    hw::STEP.store(100, Ordering::Relaxed);
+    // Firmware names and revision register expectations from Linux, including
+    // upstream a90e3029's CP addition (newer than /usr/src/linux).
+    for (index, (xid, name)) in [
+        (0x609, "rtl8125a-3.fw"),
+        (0xe41, "rtl8125b-2.fw"),
+        (0x688, "rtl8125d-1.fw"),
+        (0x689, "rtl8125d-2.fw"),
+        (0x68a, "rtl8125k-1.fw"),
+        (0x68b, "rtl9151a-1.fw"),
+        (0x681, "rtl8125bp-2.fw"),
+        (0x708, "rtl8125cp-1.fw"),
+        (0x7c8, "rtl9151a-1.fw"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let token = 100 + index as u64;
+        {
+            let mut m = hw::MODEL.lock().unwrap();
+            m.regs.clear();
+            m.ocp.clear();
+            m.eri.clear();
+            m.setup_realtek();
+            m.rtl_xid = xid;
+            m.device = [0x8125, 0x3000, 0x2502][index % 3];
+            m.stuck_reset = false;
+            m.rtl_phy_reset_stuck = false;
+            m.rtl_phy_reset_reads = 0;
+            m.short_read = false;
+            m.fw_missing = false;
+            m.power_state = 0;
+            m.pm_fail = None;
+            m.aspm = index % 2 == 0;
+            let safe = u16::from(m.aspm);
+            m.ocp.insert(0xc0b2, safe);
+            m.tx_pending.clear();
+            m.tx_running = true;
+            m.rtl_writes.clear();
+            m.pm_ops.clear();
+            m.firmware = std::vec![0, 0, 0, 0x10].repeat(262145);
+        }
+        assert_eq!(hw::probe(token), 0, "XID {xid:x}");
+        assert_eq!(hw::poll(token), 0, "XID {xid:x}");
+        {
+            let m = hw::MODEL.lock().unwrap();
+            assert!(m.carrier, "XID {xid:x}");
+            assert_eq!(
+                m.firmware_names.last().unwrap(),
+                &std::format!("rtl_nic/{name}")
+            );
+            let b = xid & 0x7cf == 0x641;
+            assert_eq!(m.ocp[&0xe614] & 0x700, if b { 0x200 } else { 0x300 });
+            assert_eq!(m.ocp[&0xe63e] & 0xc30, if b { 0 } else { 0x20 });
+            assert_eq!(m.rtl_writes.iter().any(|&(off, _, _)| off == 0x7a), b);
+            assert_eq!(
+                m.rtl_writes
+                    .iter()
+                    .filter(|&&(o, _, _)| (0xa00..0xb00).contains(&o))
+                    .count(),
+                if b { 32 } else { 64 }
+            );
+            if xid == 0x609 {
+                assert_eq!(m.ocp[&4], 0xd000);
+                assert_eq!(m.reg(3, 0x44) & (1 << 11), 0);
+            }
+            if b {
+                assert_eq!(m.ocp[&0xb], 0xa908);
+            }
+            if m.aspm {
+                assert_eq!(m.ocp[&0xcdd4], 0x8c30);
+                assert_eq!(m.ocp[&0xe092] & 0xff, 4);
+            }
+        }
+        assert_eq!(hw::pm(token, 0), -16, "active link autosuspended");
+        let saved_wol = if index % 2 == 0 { 0x20 } else { 0 };
+        assert_eq!(hw::pm(token, 0x200 | saved_wol), 0);
+        assert_eq!(hw::pm(token, 3), saved_wol as i32);
+        let reads = hw::MODEL.lock().unwrap().fw_reads.len();
+        // Owned TX is discarded only after confirmed reset; host FIFO follows.
+        hw::MODEL.lock().unwrap().auto_tx = false;
+        assert_eq!(hw::transmit(token, frame), 0);
+        assert_eq!(hw::pm(token, 0x100), 0);
+        {
+            let m = hw::MODEL.lock().unwrap();
+            assert_eq!(m.power_state, 3);
+            assert!(!m.carrier && !m.tx_running && m.tx_pending.is_empty());
+            assert_ne!(m.ocp[&0xa400] & 0x0800, 0, "PHY power down");
+        }
+        assert_eq!(hw::transmit(token, frame), -100);
+        assert_eq!(hw::poll(token), 0, "poll touched sleeping hardware");
+        assert_eq!(hw::drain(token), 0, "drain touched sleeping hardware");
+        assert_eq!(hw::pm(token, 2), 0);
+        hw::MODEL.lock().unwrap().pme_pending = true;
+        assert_eq!(hw::pm(token, 2), 1);
+        // No filesystem/broker access is available during resume.
+        hw::MODEL.lock().unwrap().fw_missing = true;
+        assert_eq!(hw::pm(token, 1), 0);
+        assert_eq!(hw::poll(token), 0);
+        {
+            let m = hw::MODEL.lock().unwrap();
+            assert!(m.carrier && m.tx_running && m.bus_master);
+            assert_eq!(m.fw_reads.len(), reads, "resume fetched firmware");
+            assert_eq!(m.reg(3, 0xda), 16384);
+            assert_eq!(m.reg(3, 0x6048), 1546);
+            assert_eq!(m.reg(3, 0x38), 0x2f);
+        }
+        hw::MODEL.lock().unwrap().auto_tx = true;
+        assert_eq!(hw::transmit(token, frame), 0);
+        hw::MODEL.lock().unwrap().inject_rtl(frame, 0, 0);
+        assert_eq!(hw::poll(token), 0);
+        assert_eq!(hw::MODEL.lock().unwrap().rx.last(), Some(&frame.to_vec()));
+        // Link loss qualifies for runtime PM; WAKE_PHY must retain the PLL.
+        hw::MODEL.lock().unwrap().regs.insert((3, 0x6c), 0);
+        assert_eq!(hw::poll(token), 0);
+        assert_eq!(hw::pm(token, 0), 0);
+        assert_eq!(hw::pm(token, 0x101), 0);
+        {
+            let m = hw::MODEL.lock().unwrap();
+            assert_eq!(m.pm_ops.last(), Some(&(1, 1)));
+            assert_eq!(m.reg(3, 0x6f) & 0xc0, 0xc0);
+            assert_eq!(m.ocp[&0xa400] & 0x0800, 0);
+            assert_eq!(m.ocp[&0xe0c6] & 0x3f, 0x13);
+            assert_eq!(m.reg(3, 0xf0) & (1 << 19), 0);
+        }
+        assert_eq!(hw::pm(token, 1), 0);
+        assert_eq!(
+            hw::pm(token, 3),
+            saved_wol as i32,
+            "temporary runtime WoL became persistent"
+        );
+        hw::MODEL.lock().unwrap().regs.insert((3, 0x6c), 2);
+        assert_eq!(hw::poll(token), 0);
+        assert_eq!(hw::pm(token, 0x10120), 0);
+        assert_eq!(hw::MODEL.lock().unwrap().pm_ops.last(), Some(&(1, 2)));
+        assert_eq!(hw::MODEL.lock().unwrap().ocp[&0xc0b6] & 1, 1);
+        assert_eq!(hw::pm(token, 1), 0);
+        assert_eq!(hw::poll(token), 0);
+        // D3 entry failure rolls back through full D0/PHY/ring restoration.
+        hw::MODEL.lock().unwrap().pm_fail = Some(1);
+        assert_eq!(hw::pm(token, 0x100), -5);
+        assert_eq!(hw::poll(token), 0);
+        assert!(hw::MODEL.lock().unwrap().carrier);
+        hw::MODEL.lock().unwrap().pm_fail = None;
+        if xid == 0x681 {
+            // DASH management stays powered and prevents runtime autosuspend.
+            let mut m = hw::MODEL.lock().unwrap();
+            m.eri.insert(0x128, 1);
+            m.fw_missing = false;
+            drop(m);
+            assert_eq!(hw::probe(199), 0);
+            assert_eq!(hw::poll(199), 0);
+            hw::MODEL.lock().unwrap().regs.insert((3, 0x6c), 0);
+            assert_eq!(hw::poll(199), 0);
+            assert_eq!(hw::pm(199, 0), -16);
+            assert_eq!(hw::pm(199, 0x100), 0);
+            assert_eq!(hw::MODEL.lock().unwrap().eri[&0x14], 6);
+            assert_eq!(hw::MODEL.lock().unwrap().ocp[&0xa400] & 0x0800, 0);
+            assert_eq!(hw::pm(199, 1), 0);
+            assert_eq!(hw::MODEL.lock().unwrap().eri[&0x14], 5);
+        }
+    }
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.setup_realtek();
+        m.fw_missing = false;
+        m.pm_fail = None;
+    }
+    assert_eq!(hw::probe(250), 0);
+    assert_eq!(hw::poll(250), 0);
+    hw::MODEL.lock().unwrap().auto_tx = false;
+    assert_eq!(hw::transmit(250, frame), 0);
+    let owned = hw::MODEL.lock().unwrap().rtl_tx_flags(0);
+    hw::MODEL.lock().unwrap().stuck_reset = true;
+    assert_eq!(hw::pm(250, 0x100), -5);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.rtl_tx_flags(0), owned, "unconfirmed reset reused DMA");
+        assert!(!m.bus_master && m.retain && !m.tx_running);
+    }
+    hw::MODEL.lock().unwrap().stuck_reset = false;
+    assert_eq!(hw::probe(251), 0);
+    assert_eq!(hw::poll(251), 0);
+    assert_eq!(hw::pm(251, 0x100), 0);
+    hw::MODEL.lock().unwrap().phy_stuck = true;
+    assert_eq!(hw::pm(251, 1), -5);
+    assert!(!hw::MODEL.lock().unwrap().bus_master);
+    assert_eq!(hw::poll(251), -5);
+    hw::MODEL.lock().unwrap().phy_stuck = false;
+    // Unknown extended silicon must fail before allocating DMA or firmware.
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.rtl_xid = 0x7c8;
+        m.regs.insert((3, 0x60b0), 1);
+    }
+    let dma = hw::MODEL.lock().unwrap().dma.len();
+    assert_ne!(hw::probe(299), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().dma.len(), dma);
+}
+
+fn full_control_and_offload_test() {
+    fn word(b: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
+    }
+    fn put(b: &mut [u8], off: usize, v: u32) {
+        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let token = 301;
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.setup_realtek();
+        m.fw_missing = false;
+        m.pm_fail = None;
+        m.phy_stuck = false;
+        m.stuck_reset = false;
+        m.rtl_xid = 0x641;
+        m.regs.insert((3, 0x60b0), 0);
+    }
+    assert_eq!(hw::probe(token), 0);
+    assert_eq!(hw::poll(token), 0);
+    let mut state = [0; 48];
+    assert_eq!(hw::control(token, 1, &mut state), 0);
+    let defaults = state;
+    let mut permanent = [0; 6];
+    assert_eq!(hw::control(token, 7, &mut permanent), 0);
+    // Advertisement is independently checked against MII/OCP register bits.
+    put(&mut state, 0, 8);
+    put(&mut state, 4, 7);
+    put(&mut state, 12, 0x20);
+    assert_eq!(hw::control(token, 2, &mut state), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.ocp[&0xa408] & 0xde0, 0x100);
+        assert_eq!(m.ocp[&0xa412] & 0x300, 0);
+        assert_eq!(m.ocp[&0xa5d4] & 0x80, 0);
+        assert_eq!(m.ocp[&0xa5d0] & 6, 0);
+    }
+    assert_eq!(hw::control(token, 6, &mut []), 0);
+    // Forced 100/full; restart is invalid until autoneg is restored.
+    put(&mut state, 4, 2);
+    put(&mut state, 8, 100);
+    assert_eq!(hw::control(token, 2, &mut state), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().ocp[&0xa400] & 0x3140, 0x2100);
+    assert_eq!(hw::control(token, 6, &mut []), -22);
+    state = defaults;
+    assert_eq!(hw::control(token, 2, &mut state), 0);
+    // A rejected link mode must leave the old settings intact.
+    put(&mut state, 0, 0x40);
+    assert_eq!(hw::control(token, 2, &mut state), -22);
+    state = defaults;
+    assert_eq!(hw::control(token, 2, &mut state), 0);
+    let mut config = [0; 24];
+    put(&mut config, 0, 9000);
+    config[4..10].copy_from_slice(&[2, 3, 4, 5, 6, 7]);
+    config[16..22].copy_from_slice(&[0x33, 0x33, 0, 0, 0, 1]);
+    config[4] = 3;
+    assert_eq!(hw::control(token, 3, &mut config), -22);
+    config[4] = 2;
+    assert_eq!(hw::control(token, 3, &mut config), 0);
+    assert_eq!(word(&config, 12), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.reg(3, 0), 0x05040302);
+        assert_eq!(m.reg(3, 4), 0x0706);
+        assert_eq!(m.reg(3, 8), 0x40);
+        assert_eq!(m.reg(3, 12), 0);
+        assert_eq!(m.reg(3, 0x44) & 15, 14);
+        assert_eq!(m.ocp[&0xa408] & 0xc00, 0);
+    }
+    assert_eq!(hw::poll(token), 0);
+    let jumbo = std::vec![0xab;9014];
+    assert_eq!(hw::transmit(token, &jumbo), 0);
+    assert_eq!(hw::poll(token), 0);
+    hw::MODEL.lock().unwrap().inject_rtl(&jumbo, 0, 0);
+    assert_eq!(hw::poll(token), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().rx.last(), Some(&jumbo));
+    // Nondefault configuration survives D3 and a full cached-firmware replay.
+    assert_eq!(hw::pm(token, 0x100), 0);
+    assert_eq!(hw::pm(token, 1), 0);
+    assert_eq!(hw::poll(token), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.reg(3, 0), 0x05040302);
+        assert_eq!(m.reg(3, 8), 0x40);
+        assert_eq!(m.reg(3, 0x6048), 9046);
+        assert_eq!(m.ocp[&0xa408] & 0xc00, 0);
+    }
+    assert_eq!(hw::control(token, 7, &mut permanent), 0);
+    assert_eq!(&permanent, &defaults[20..26]);
+    // Promiscuous and all-multicast reprogram the live filter.
+    config[10] = 1;
+    assert_eq!(hw::control(token, 3, &mut config), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().reg(3, 0x44) & 15, 15);
+    config[10] = 0;
+    config[11] = 1;
+    assert_eq!(hw::control(token, 3, &mut config), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().reg(3, 8), u32::MAX);
+    put(&mut config, 0, 1500);
+    assert_eq!(hw::control(token, 3, &mut config), 0);
+    assert_eq!(word(&config, 12), 3);
+    assert_eq!(hw::poll(token), 0);
+    let mut tcp = std::vec![0;4096];
+    tcp[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    tcp[14] = 0x45;
+    tcp[23] = 6;
+    tcp[46] = 0x50;
+    let metadata = 1 | 4 | 8 | (1460u64 << 16) | (123u64 << 32);
+    assert_eq!(hw::transmit_meta(token, &tcp, metadata), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        let ring = u64::from(m.reg(3, 0x20)) | (u64::from(m.reg(3, 0x24)) << 32);
+        // SAFETY: model owns this descriptor ring; first TX after D3 is slot 0.
+        let d = unsafe { core::slice::from_raw_parts(m.ptr(ring).cast::<u32>(), 4) };
+        assert_eq!(d[0] & (1 << 26), 1 << 26);
+        assert_eq!(d[1] & (0x7ff << 18), 1460 << 18);
+        assert_eq!(d[1], (1460 << 18) | 0x27b00);
+    }
+    assert_eq!(hw::poll(token), 0);
+    assert_eq!(hw::transmit_meta(token, &tcp, 3), -22);
+    let mut tcp6 = std::vec![0;4096];
+    tcp6[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+    tcp6[14] = 0x60;
+    tcp6[18..20].copy_from_slice(&4042u16.to_be_bytes());
+    tcp6[20] = 6;
+    tcp6[37] = 1;
+    tcp6[53] = 2;
+    tcp6[66] = 0x50;
+    tcp6[70..72].copy_from_slice(&4051u16.to_be_bytes());
+    assert_eq!(hw::transmit_meta(token, &tcp6, 1 | 4 | (512u64 << 16)), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        let ring = u64::from(m.reg(3, 0x20)) | (u64::from(m.reg(3, 0x24)) << 32);
+        // SAFETY: slot 1 is the second descriptor since resume.
+        let d = unsafe { core::slice::from_raw_parts(m.ptr(ring).add(16).cast::<u32>(), 4) };
+        assert_eq!(d[0] & (1 << 25), 1 << 25);
+        assert_eq!(d[1], 512 << 18);
+        let sent = m.sent.last().unwrap();
+        assert_eq!(&sent[18..20], &[0, 0]);
+        assert_eq!(&sent[70..72], &[0, 9]);
+    }
+    assert_eq!(&tcp6[18..20], &4042u16.to_be_bytes()); // caller's frame stays untouched
+    assert_eq!(hw::poll(token), 0);
+    tcp[23] = 17;
+    assert_eq!(hw::transmit_meta(token, &tcp, metadata), -5);
+
+    // Tally DMA uses independent CPU/bus addresses and mixed-width fields.
+    let mut stats = [0; 39 * 8];
+    assert_eq!(hw::control(token, 4, &mut stats), 0);
+    assert_eq!(word(&stats, 0), 123);
+    assert_eq!(word(&stats, 3 * 8), 7);
+    assert_eq!(word(&stats, 4 * 8), 3);
+    assert_eq!(
+        u64::from_le_bytes(stats[14 * 8..15 * 8].try_into().unwrap()),
+        0x123456789
+    );
+    assert_eq!(word(&stats, 38 * 8), 19);
+    let mut regs = [0; 256];
+    assert_eq!(hw::control(token, 5, &mut regs), 0);
+    assert_eq!(word(&regs, 0), 0x05040302);
+    hw::MODEL.lock().unwrap().counters_stuck = true;
+    assert_eq!(hw::control(token, 4, &mut stats), -110);
+    assert_eq!(hw::control(token, 4, &mut stats), -16);
+    hw::MODEL.lock().unwrap().counters_stuck = false;
 }

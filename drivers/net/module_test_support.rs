@@ -22,6 +22,9 @@ pub struct Model {
     pub next_dma: u64,
     pub probe: usize,
     pub tx: usize,
+    pub tx_metadata: bool,
+    pub control: usize,
+    pub counters_stuck: bool,
     pub poll: usize,
     pub carrier: bool,
     pub speed: u32,
@@ -33,6 +36,17 @@ pub struct Model {
     pub nested_drain: bool,
     pub irq_on_rearm: u32,
     pub csi: u32,
+    pub rtl_xid: u32,
+    pub pm_callback: usize,
+    pub saved_irq: bool,
+    pub bus_master: bool,
+    pub firmware_names: Vec<std::string::String>,
+    pub power_state: u32,
+    pub pm_ops: Vec<(u32, u32)>,
+    pub pm_fail: Option<u32>,
+    pub pme_pending: bool,
+    pub aspm: bool,
+    pub eri: BTreeMap<u32, u32>,
     pub csi_stuck: bool,
     pub phy_stuck: bool,
     pub an_restart_stuck: bool,
@@ -97,6 +111,7 @@ impl Model {
         self.device = 0x8125;
         self.auto_tx = true;
         self.csi = 0x55abcdef;
+        self.rtl_xid = 0x641;
         self.ocp.insert(0xa402, 0x24);
         self.ocp.insert(0xa434, 0x218);
         self.ocp.insert(0xa40a, 0xde1);
@@ -439,9 +454,10 @@ unsafe extern "C" fn narf_bar_len(_: u64, _: u64, len: *mut u64) -> i32 {
 }
 fn read(bar: u64, off: u64) -> u32 {
     let mut m = MODEL.lock().unwrap();
+    assert_eq!(m.power_state, 0, "MMIO read in D3 at {off:x}");
     if m.vendor == 0x10ec && off == 0x40 {
         // TxConfig's chip-identification bits are read-only on silicon.
-        return (m.reg(bar, off) & !(0xfcf << 20)) | 0x6410_0000;
+        return (m.reg(bar, off) & !(0xfcf << 20)) | (m.rtl_xid << 20);
     }
     if m.vendor == 0x15b3 && bar == 1 && (0x90000..0x90100).contains(&off) {
         m.catas_reads += 1;
@@ -451,6 +467,7 @@ fn read(bar: u64, off: u64) -> u32 {
 }
 fn write(bar: u64, off: u64, value: u32, width: usize) {
     let mut m = MODEL.lock().unwrap();
+    assert_eq!(m.power_state, 0, "MMIO write in D3 at {off:x}");
     let old = m.reg(bar, off);
     m.regs.insert((bar, off), value);
     if m.vendor == 0x10ec {
@@ -465,6 +482,34 @@ fn write(bar: u64, off: u64, value: u32, width: usize) {
         if off == 0x38 && value != 0 && m.irq_on_rearm != 0 {
             let pending = m.reg(bar, 0x3c) | core::mem::take(&mut m.irq_on_rearm);
             m.regs.insert((bar, 0x3c), pending);
+        }
+        if off == 0x10 && value & 8 != 0 && !m.counters_stuck {
+            let addr = (u64::from(m.reg(bar, 0x14)) << 32) | u64::from(value & !63);
+            let ptr = m.ptr(addr);
+            // SAFETY: dedicated 256-byte live DMA allocation, independent tally offsets.
+            unsafe {
+                core::ptr::write_bytes(ptr, 0, 192);
+                ptr.cast::<u64>().write_unaligned(123u64.to_le());
+                ptr.add(24).cast::<u32>().write_unaligned(7u32.to_le());
+                ptr.add(28).cast::<u16>().write_unaligned(3u16.to_le());
+                ptr.add(72)
+                    .cast::<u64>()
+                    .write_unaligned(0x123456789u64.to_le());
+                ptr.add(188).cast::<u32>().write_unaligned(19u32.to_le());
+            }
+            m.regs.insert((bar, off), value & !8);
+        }
+        if off == 0x74 {
+            let address = value & 0xfff;
+            if value & 0x80000000 != 0 {
+                let data = m.reg(bar, 0x70);
+                m.eri.insert(address, data);
+                m.regs.insert((bar, off), value & !0x80000000);
+            } else {
+                let data = m.eri.get(&address).copied().unwrap_or(0);
+                m.regs.insert((bar, 0x70), data);
+                m.regs.insert((bar, off), value | 0x80000000);
+            }
         }
         if off == 0x68 && !m.csi_stuck {
             assert_eq!(value & 0xffff, 0xf70c);
@@ -680,7 +725,7 @@ extern "C" fn narf_netif_tx_reset(_: u64, _: u32, running: u32) -> i32 {
     let mut m = MODEL.lock().unwrap();
     assert!(!m.tx_running);
     m.tx_pending.clear();
-    m.tx_running = running != 0;
+    m.tx_running = running == 1;
     m.tx_resets += 1;
     0
 }
@@ -727,12 +772,16 @@ unsafe extern "C" fn narf_netif_rx(token: u64, _: u32, p: *mut u8, n: usize) -> 
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn narf_firmware_open(
-    _: *const u8,
-    _: usize,
+    name: *const u8,
+    len: usize,
     h: *mut u64,
     size: *mut usize,
 ) -> i32 {
-    let m = MODEL.lock().unwrap();
+    let mut m = MODEL.lock().unwrap();
+    // SAFETY: caller supplies the readable firmware pathname.
+    let bytes = unsafe { core::slice::from_raw_parts(name, len) };
+    m.firmware_names
+        .push(std::string::String::from_utf8_lossy(bytes).into_owned());
     if m.fw_missing {
         return -2;
     }
@@ -787,14 +836,107 @@ pub fn poll(token: u64) -> i32 {
     callback(token)
 }
 pub fn transmit(token: u64, frame: &[u8]) -> i32 {
-    let address = MODEL.lock().unwrap().tx;
-    let callback: extern "C" fn(u64, *const u8, usize) -> i32 =
+    transmit_meta(token, frame, 0)
+}
+pub fn transmit_meta(token: u64, frame: &[u8], bits: u64) -> i32 {
+    let (address, metadata) = {
+        let m = MODEL.lock().unwrap();
+        (m.tx, m.tx_metadata)
+    };
+    let result = if metadata {
+        // SAFETY: metadata registration supplies this exact callback ABI.
+        let cb: extern "C" fn(u64, *const u8, usize, u64) -> i32 =
+            unsafe { core::mem::transmute(address) };
+        cb(token, frame.as_ptr(), frame.len(), bits)
+    } else {
+        let callback: extern "C" fn(u64, *const u8, usize) -> i32 =
         // SAFETY: address was registered by this driver with exactly this C callback signature.
         unsafe { core::mem::transmute(address) };
-    let result = callback(token, frame.as_ptr(), frame.len());
+        callback(token, frame.as_ptr(), frame.len())
+    };
     let mut m = MODEL.lock().unwrap();
     if result == 0 && m.tx_queue {
         m.tx_pending.push_back(frame.len());
     }
     result
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn narf_device_pm_register(_dev: u64, callback: usize) -> i32 {
+    MODEL.lock().unwrap().pm_callback = callback;
+    0
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn narf_pci_power(_dev: u64, op: u32, arg: u32) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    m.pm_ops.push((op, arg));
+    if m.pm_fail == Some(op) {
+        return -5;
+    }
+    match op {
+        0 => {
+            m.bus_master = false;
+            m.saved_irq = m.irq;
+            m.irq = false;
+        }
+        1 => {
+            assert!(!m.bus_master);
+            assert_eq!(m.reg(3, 0x37) & 0x1c, 0, "D3 before DMA reset");
+            m.power_state = 3;
+            for off in [0x20, 0x24, 0xe4, 0xe8, 0x44, 0x6048, 0xda] {
+                m.regs.insert((3, off), 0);
+            }
+            m.csi = 0;
+        }
+        2 => {
+            m.power_state = 0;
+            m.pme_pending = false;
+            m.irq = m.saved_irq;
+        }
+        3 => {
+            assert_eq!(m.power_state, 0);
+            assert_eq!(m.reg(3, 0x37) & 0x1c, 0x0c, "BME before DMA rebuild");
+            assert_ne!(m.reg(3, 0xe8), 0, "lost RX DMA base");
+            m.bus_master = true;
+        }
+        4 => return i32::from(m.pme_pending),
+        5 => return i32::from(m.aspm),
+        6 => {
+            m.aspm = false;
+        }
+        _ => return -22,
+    }
+    0
+}
+pub fn pm(token: u64, event: u32) -> i32 {
+    let callback = MODEL.lock().unwrap().pm_callback;
+    assert_ne!(callback, 0);
+    // SAFETY: registered compiled driver's PM function.
+    let callback: extern "C" fn(u64, u32) -> i32 = unsafe { core::mem::transmute(callback) };
+    callback(token, event)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn narf_netif_register_with_metadata(
+    dev: u64,
+    mac: *const u8,
+    tx: usize,
+    index: *mut u32,
+) -> i32 {
+    // SAFETY: same output contract as the legacy model registration.
+    let rc = unsafe { narf_netif_register_with_context(dev, mac, tx, index) };
+    MODEL.lock().unwrap().tx_metadata = true;
+    rc
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_set_control(_dev: u64, _index: u32, cb: usize) -> i32 {
+    MODEL.lock().unwrap().control = cb;
+    0
+}
+pub fn control(token: u64, op: u32, data: &mut [u8]) -> i32 {
+    let address = MODEL.lock().unwrap().control;
+    // SAFETY: driver registered the control ABI; mutable buffer lives for the upcall.
+    let cb: extern "C" fn(u64, u32, *mut u8, usize) -> i32 =
+        unsafe { core::mem::transmute(address) };
+    cb(token, op, data.as_mut_ptr(), data.len())
 }

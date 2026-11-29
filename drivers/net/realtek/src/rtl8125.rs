@@ -1,25 +1,13 @@
-//! Realtek RTL8125 family 2.5 Gigabit Ethernet driver — Stage-2 cut,
-//! extended with the Linux compared feature set: probe + reset +
-//! TX/RX rings + one MSI-X vector, plus TX checksum (TCP/UDP,
-//! v4/v6) and TSO
-//! (v2 layout — every 8125-family chip is csum-v2), VLAN tag
-//! insertion on TX, RX checksum decode, jumbo-sized rings / RMS /
-//! MTPS, WoL register programming (including the 8125-family
-//! MAC-OCP steps), the EEE TX LPI idle timer, EEE PHY
-//! advertisement through the OCP window (emulated AN MMD
-//! registers, with an auto-negotiation restart when the
-//! advertisement changes), the runtime MTU switch (#1276, via
-//! [`Rtl8125MtuControl`]: the EEE timer is reprogrammed per
-//! MTU and TX offload follows Linux's `fix_features` rules),
-//! and per-variant
-//! PHY-config tables applied from a `Stage::Late` hook (firmware
-//! first, except 8125A where Linux runs firmware mid-table —
-//! see [`phy_table_for`]). Deliberate asymmetries, shared with
-//! the r8169 driver: RX VLAN stripping stays OFF (no VLAN-tag
-//! field in `Frame::rx_meta`), and
-//! RSS stays off (Linux enables RSS only on VER_80).
-//! Link observation resolves autonegotiation, pause and speed-specific EEE;
-//! userspace advertisement/forced-mode controls remain separate work.
+//! Realtek RTL8125 family: revision-specific firmware/PHY initialization,
+//! bounded TX/RX rings, MSI-X polling, checksum/TSO/VLAN offloads, jumbo MTU,
+//! negotiated link/pause/EEE and native/module device controls. Runtime and
+//! system PM restore PCI/MSI-X, cached firmware and configured MAC/PHY policy.
+//!
+//! All supported revisions use the v2 descriptor layout. RX VLAN stripping
+//! stays disabled because the shared receive API delivers complete Ethernet
+//! frames. Linux also keeps RSS disabled for this family (RSS is VER_80).
+//! Firmware runs first except on RTL8125A, whose PHY table contains the
+//! firmware boundary; see [`phy_table_for`].
 //!
 //! ## Reference
 //!
@@ -59,13 +47,14 @@
 //!    enable bit + CLKREQ gate; we leave both off, matching the 8169
 //!    no-coalescing default.
 //! 5. The MAC chip XID lives at `(TxConfig >> 20) & 0xfcf` per
-//!    `r8169_main.c:5647`; we expose `decode_xid` so a future stage
-//!    can branch on RTL8125A / RTL8125B / RTL8125D for chip-specific
-//!    PHY-config tables.
+//!    `r8169_main.c`; classification masks bit 11 as Linux does and
+//!    selects the revision-specific MAC/EPHY/PHY tables and firmware.
 
 #![allow(dead_code)]
 
+mod control;
 mod link;
+mod power;
 use link::LinkState;
 pub use link::{LinkInfo, LinkPhase};
 
@@ -78,11 +67,12 @@ mod tests;
 pub const RTL_VENDOR: u16 = 0x10EC;
 /// RTL8125 — original 2.5 GbE silicon.
 pub const RTL_DEV_8125: u16 = 0x8125;
-/// RTL8125B — refreshed 2.5 GbE silicon. Same register layout as
-/// RTL8125, only differs in PHY-side feature negotiation.
+/// Killer E3000 PCI alias. The actual RTL8125 revision comes from XID.
 pub const RTL_DEV_8125B: u16 = 0x3000;
+/// OEM PCI alias from Linux r8169; XID still determines the actual revision.
+pub const RTL_DEV_8125_OEM: u16 = 0x2502;
 
-const ALL_DEV_IDS: &[u16] = &[RTL_DEV_8125, RTL_DEV_8125B];
+const ALL_DEV_IDS: &[u16] = &[RTL_DEV_8125, RTL_DEV_8125B, RTL_DEV_8125_OEM];
 
 /// Human-readable name for a known device id; `"rtl8125"` falls back
 /// for anything not on the match table.
@@ -90,6 +80,7 @@ pub const fn name_for(did: u16) -> &'static str {
     match did {
         RTL_DEV_8125 => "rtl8125",
         RTL_DEV_8125B => "rtl8125b",
+        RTL_DEV_8125_OEM => "rtl8125-oem",
         _ => "rtl8125",
     }
 }
@@ -385,13 +376,13 @@ pub enum ChipKind {
     /// 0x68b / MAC_VER_64. RTL9151A (same PHY function as D,
     /// different blob).
     Rtl9151A,
+    /// Extended XID 0 at TX_CONFIG_V2 (MAC_VER_64).
+    Rtl9151As,
     /// 0x708 / MAC_VER_65. RTL8125CP.
     Rtl8125Cp,
     /// 0x681 / MAC_VER_66. RTL8125BP.
     Rtl8125Bp,
-    /// XID didn't match any known 8125. Bring-up still attempts —
-    /// the common path doesn't depend on the sub-rev — but no
-    /// PHY table or firmware blob is known for it.
+    /// Unknown silicon is rejected before any rings are allocated.
     Unknown(u32),
 }
 
@@ -403,7 +394,7 @@ pub const fn decode_xid(txconfig: u32) -> u32 {
 
 /// Classify an XID into `ChipKind`.
 pub const fn chip_kind_from_xid(xid: u32) -> ChipKind {
-    match xid {
+    match xid & 0x7cf {
         0x609 => ChipKind::Rtl8125A,
         0x641 => ChipKind::Rtl8125B,
         0x688 | 0x689 => ChipKind::Rtl8125D,
@@ -411,7 +402,8 @@ pub const fn chip_kind_from_xid(xid: u32) -> ChipKind {
         0x68b => ChipKind::Rtl9151A,
         0x708 => ChipKind::Rtl8125Cp,
         0x681 => ChipKind::Rtl8125Bp,
-        other => ChipKind::Unknown(other),
+        0x7c8 => ChipKind::Rtl9151As,
+        _ => ChipKind::Unknown(xid),
     }
 }
 
@@ -703,11 +695,22 @@ pub struct RtlNic {
     mtu: IrqSafeSpinLock<u32>,
     /// Last WoL option set programmed via [`RtlNic::set_wol_opts`].
     wol_opts: IrqSafeSpinLock<crate::features::WolOpts>,
+    policy: IrqSafeSpinLock<control::Policy>,
+    counter_dma: Option<DmaBuffer>,
     /// Historical bring-up snapshot; live carrier is in `link_info()`.
     pub link_up: bool,
     /// Set by `suspend`, cleared by `resume`: the datapath gates
     /// refuse TX and RX while this is set (issue #793).
     suspended: AtomicBool,
+    io_gate: IrqSafeSpinLock<()>,
+    firmware: IrqSafeSpinLock<Option<Arc<[u32]>>>,
+    dash: AtomicBool,
+    #[cfg(feature = "module")]
+    device_token: u64,
+    #[cfg(feature = "builtin")]
+    pci_power: IrqSafeSpinLock<Option<Arc<narf_bus::pci::device_power::DevicePower>>>,
+    #[cfg(feature = "builtin")]
+    saved_msix: IrqSafeSpinLock<Option<narf_bus::msix::MsixSavedState>>,
     phy_ready: AtomicBool,
     irq_mode: AtomicBool,
     control: AtomicBool,
@@ -817,6 +820,7 @@ impl RtlNic {
         let bmcr = phy.mdio_read(0).map_err(NicError::Phy)?;
         phy.mdio_write(0, bmcr | 0x8000).map_err(NicError::Phy)?;
         wait_phy_reset(&phy).map_err(NicError::Phy)?;
+        self.apply_saved_policy()?;
         self.reset_mac()?;
         self.start_hardware()
     }
@@ -875,6 +879,9 @@ impl RtlNic {
     /// host TX queue first. No pumped hardware wait holds a ring lock.
     pub(crate) fn recover(&self) -> Result<(), NicError> {
         let _control = self.try_control().ok_or(NicError::Suspended)?;
+        if !self.datapath_ready() {
+            return Err(NicError::Suspended);
+        }
         if self.recovering.swap(true, Ordering::AcqRel) {
             return Err(NicError::Suspended);
         }
@@ -907,6 +914,11 @@ impl RtlNic {
     }
 
     fn recover_inner(&self) -> Result<(), NicError> {
+        self.stop_hardware()?;
+        self.clear_rings();
+        self.start_hardware()
+    }
+    fn stop_hardware(&self) -> Result<(), NicError> {
         // SAFETY: admissions and RX are quiesced, registers are controller-owned.
         unsafe {
             self.mmio.write32(REG_IMR_8125, 0);
@@ -937,7 +949,9 @@ impl RtlNic {
         }
         let delay = narf_time::Deadline::after_ms(2);
         narf_scheduler::responsive_spin_until(|| delay.expired(), narf_time::Deadline::after_ms(3));
-        self.reset_mac()?;
+        self.reset_mac()
+    }
+    fn clear_rings(&self) {
         // Hardware stopped: no DMA can use the old descriptors now.
         {
             let mut tx = self.tx.lock();
@@ -951,8 +965,6 @@ impl RtlNic {
             tx.used = 0;
         }
         *self.rx_head.lock() = 0;
-        self.start_hardware()?;
-        Ok(())
     }
 
     /// Reset the controller, read MAC/XID and allocate rings. DMA remains
@@ -1011,12 +1023,17 @@ impl RtlNic {
         let txcfg = unsafe { mmio.read32(REG_TCR) };
         let xid = decode_xid(txcfg);
         let chip_kind = chip_kind_from_xid(xid);
-
-        #[cfg(feature = "module")]
-        if chip_kind != ChipKind::Rtl8125B {
-            return Err(NicError::Other(
-                "module bring-up currently supports RTL8125B XID 641",
-            ));
+        if txcfg == u32::MAX || matches!(chip_kind, ChipKind::Unknown(_)) {
+            return Err(NicError::Other("unknown RTL8125 revision"));
+        }
+        if chip_kind == ChipKind::Rtl9151As {
+            // Linux's extended table currently contains only RTL9151AS.
+            if crate::platform::mmio_len(&mmio).is_none_or(|len| len < 0x60b4)
+                // SAFETY: length checked above; read-only extended chip ID.
+                || unsafe { mmio.read32(0x60b0) } & 0x7fff_ffff != 0
+            {
+                return Err(NicError::Other("unknown extended RTL8125 revision"));
+            }
         }
         // 4. Allocate descriptor rings + per-slot buffers. zeroed
         //    pages give us "host-owned (OWN=0)" descriptors, which
@@ -1066,8 +1083,19 @@ impl RtlNic {
             chip_kind,
             mtu: IrqSafeSpinLock::new(1500),
             wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
+            policy: IrqSafeSpinLock::new(control::Policy::new(mac)),
+            counter_dma: Some(alloc_dma(device, 256).map_err(|_| NicError::NoMemory)?),
             link_up,
             suspended: AtomicBool::new(false),
+            io_gate: IrqSafeSpinLock::new(()),
+            firmware: IrqSafeSpinLock::new(None),
+            dash: AtomicBool::new(false),
+            #[cfg(feature = "module")]
+            device_token: device.token,
+            #[cfg(feature = "builtin")]
+            pci_power: IrqSafeSpinLock::new(None),
+            #[cfg(feature = "builtin")]
+            saved_msix: IrqSafeSpinLock::new(None),
             phy_ready: AtomicBool::new(false),
             irq_mode: AtomicBool::new(false),
             control: AtomicBool::new(false),
@@ -1147,12 +1175,16 @@ impl RtlNic {
             return Err(error);
         }
         // Linux rtl_hw_start sets CPlusCmd/EEE before MAC/EPHY setup.
-        if chip_kind == ChipKind::Rtl8125B {
-            if let Err(error) = start_mac_8125b(mmio) {
-                // SAFETY: probe still owns the configuration registers.
-                unsafe { mmio.write8(REG_9346CR, EEM_NORMAL) };
-                return Err(NicError::Phy(error));
-            }
+        if let Err(error) = start_mac(mmio, chip_kind) {
+            // SAFETY: close configuration access on every failed revision path.
+            unsafe { mmio.write8(REG_9346CR, EEM_NORMAL) };
+            return Err(NicError::Phy(error));
+        }
+
+        if let Err(error) = self.program_aspm() {
+            // SAFETY: close the config window before reporting failed startup.
+            unsafe { mmio.write8(REG_9346CR, EEM_NORMAL) };
+            return Err(error);
         }
 
         // 6a. Program the high word before the low word, as Linux's
@@ -1227,6 +1259,9 @@ impl RtlNic {
             mmio.write32(REG_RCR, rxcfg | RCR_APM | RCR_AM | RCR_AB);
         }
 
+        let policy = *self.policy.lock();
+        self.program_receive(policy);
+
         // 7. Disable RTL8125's interrupt-aggregation block. Off in
         //    Stage 2 — aggregation hides individual TX completions
         //    behind a timer that complicates the polled / IRQ-driven
@@ -1257,6 +1292,10 @@ impl RtlNic {
     /// Poll owner masks before reading/acknowledging causes. The module's
     /// kernel hard stub also masks here before deferring work to task context.
     pub(crate) fn mask_interrupts(&self) {
+        let _io = self.io_gate.lock();
+        if self.suspended.load(Ordering::Acquire) {
+            return;
+        }
         // SAFETY: live RTL8125 32-bit interrupt-mask register.
         unsafe { self.mmio.write32(REG_IMR_8125, 0) };
     }
@@ -1265,6 +1304,7 @@ impl RtlNic {
     /// Recheck latched causes after the posted write so a missed edge cannot
     /// strand packets until another arrival. True requests immediate repoll.
     pub(crate) fn rearm_interrupts(&self) -> bool {
+        let _io = self.io_gate.lock();
         if !self.irq_mode.load(Ordering::Acquire) || !self.datapath_ready() {
             return false;
         }
@@ -1354,6 +1394,29 @@ impl RtlNic {
         if frame.is_empty() || frame.len() > TX_BUF_LEN {
             return Err(NicError::FrameTooLong);
         }
+        let (checksum, tso) = current_tx_offloads(self);
+        if (meta.csum_l4.is_some() && !checksum) || (meta.tso_mss.is_some() && !tso) {
+            return Err(NicError::UnsupportedOffload);
+        }
+        let transport = if meta.csum_l4.is_some() || meta.tso_mss.is_some() {
+            let info =
+                crate::features::parse_transport(frame).ok_or(NicError::UnsupportedOffload)?;
+            let tcp =
+                meta.tso_mss.is_some() || matches!(meta.csum_l4, Some(narf_net::L4CsumKind::Tcp));
+            let protocol = if tcp { 6 } else { 17 };
+            let off = usize::from(info.offset);
+            if info.protocol != protocol
+                || off + if tcp { 20 } else { 8 } > frame.len()
+                || (tcp
+                    && ((frame[off + 12] >> 4) < 5
+                        || off + usize::from(frame[off + 12] >> 4) * 4 > frame.len()))
+            {
+                return Err(NicError::UnsupportedOffload);
+            }
+            Some(info)
+        } else {
+            None
+        };
         let mut tx = self.tx.lock();
         if !self.datapath_ready() {
             if self.recovering.load(Ordering::Acquire) {
@@ -1383,6 +1446,37 @@ impl RtlNic {
         unsafe {
             for (i, b) in frame.iter().enumerate() {
                 core::ptr::write_volatile(self.tx_pool[slot].cpu_mut_ptr_at::<u8>(i as u64), *b);
+            }
+        }
+
+        if let Some(info) =
+            transport.filter(|i| meta.tso_mss.is_some() && i.ip == crate::features::IpVersion::V6)
+        {
+            // Linux tcp_v6_gso_csum_prep: zero IPv6 payload length and
+            // seed TCP with the zero-length pseudo-header (addresses + TCP).
+            // Modify the private DMA copy, never the caller's borrowed frame.
+            let ip = usize::from(info.network_offset);
+            let tcp = usize::from(info.offset);
+            let mut sum = 6u32;
+            for pair in frame[ip + 8..ip + 40].chunks_exact(2) {
+                sum += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+            }
+            while sum >> 16 != 0 {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            let seed = (sum as u16).to_be_bytes();
+            // SAFETY: transport validation bounds both headers in this slot.
+            unsafe {
+                for (off, value) in [
+                    (ip + 4, 0),
+                    (ip + 5, 0),
+                    (tcp + 16, seed[0]),
+                    (tcp + 17, seed[1]),
+                ] {
+                    self.tx_pool[slot]
+                        .cpu_mut_ptr_at::<u8>(off as u64)
+                        .write_volatile(value);
+                }
             }
         }
 
@@ -1563,7 +1657,9 @@ impl RtlNic {
         match kind {
             ChipKind::Rtl8125A => 61,
             ChipKind::Rtl8125B => 63,
-            ChipKind::Rtl8125D | ChipKind::Rtl8125K | ChipKind::Rtl9151A => 64,
+            ChipKind::Rtl8125D | ChipKind::Rtl8125K | ChipKind::Rtl9151A | ChipKind::Rtl9151As => {
+                64
+            }
             ChipKind::Rtl8125Cp => 65,
             ChipKind::Rtl8125Bp => 66,
             ChipKind::Unknown(_) => 0,
@@ -1632,6 +1728,14 @@ impl RtlNic {
     /// performed here through the shared OCP accessor.
     pub fn set_wol_opts(&self, opts: crate::features::WolOpts) -> Result<(), NicError> {
         let _control = self.try_control().ok_or(NicError::Suspended)?;
+        if self.suspended.load(Ordering::Acquire) {
+            return Err(NicError::Suspended);
+        }
+        self.program_wol(opts)?;
+        *self.wol_opts.lock() = opts;
+        Ok(())
+    }
+    fn program_wol(&self, opts: crate::features::WolOpts) -> Result<(), NicError> {
         if !opts.is_valid() {
             return Err(NicError::UnsupportedOffload);
         }
@@ -1647,8 +1751,13 @@ impl RtlNic {
                 crate::features::WolMagic::MacOcpC0b6,
                 crate::features::WolPmeReg::Config2,
             );
+            if !self.dash.load(Ordering::Acquire) {
+                let pll = self.mmio.read8(0x6f) | 0x40;
+                self.mmio
+                    .write8(0x6f, if opts.0 == 0 { pll & !0x80 } else { pll | 0x80 });
+            }
             self.mmio.write8(REG_9346CR, EEM_NORMAL);
-            *self.wol_opts.lock() = opts;
+
             // Consume the pending 8125-family steps. The OCP
             // window is not a config register, so it stays usable
             // after the lock.
@@ -1688,6 +1797,7 @@ impl RtlNic {
 
     /// Read the PHY-status register. Useful for tests; bit 1 = link.
     pub fn phy_status(&self) -> u8 {
+        let _io = self.io_gate.lock();
         if !self.datapath_ready() {
             return 0;
         }
@@ -1699,6 +1809,10 @@ impl RtlNic {
     /// handler / async waiter path uses this to drain pending events
     /// before re-arming.
     pub fn ack_isr(&self) -> u32 {
+        let _io = self.io_gate.lock();
+        if self.suspended.load(Ordering::Acquire) {
+            return 0;
+        }
         // SAFETY: identity-mapped MMIO.
         let s = unsafe { self.mmio.read32(REG_ISR_8125) };
         // 8125 ISR: write 1 to clear.
@@ -1717,69 +1831,6 @@ impl RtlNic {
         let up = phystat & PHYSTAT_LINKSTS != 0;
         self.link_up = up;
         up
-    }
-
-    /// Suspend the device for system suspend (issue #793): mask
-    /// interrupts, acknowledge pending causes, stop the TX/RX DMA
-    /// engines via the shared `pm` plan, and publish link down. A
-    /// second suspend is a no-op success. The PHY stays powered
-    /// (its autoneg advertisement persists), and the descriptor
-    /// rings persist — only the CR EN bits gate DMA.
-    #[cfg(feature = "builtin")]
-    pub fn suspend(&self) -> Result<(), NicError> {
-        let _control = self.try_control().ok_or(NicError::Suspended)?;
-        if self.suspended.swap(true, Ordering::AcqRel) {
-            return Ok(());
-        }
-        drop(self.tx.lock());
-        drop(self.rx_head.lock());
-        crate::pm::suspend_plan(&crate::pm::MmioBank::new(&self.mmio), crate::pm::IMR_WIDE);
-        self.link.lock().info = LinkInfo {
-            phase: LinkPhase::Suspended,
-            ..LinkInfo::default()
-        };
-        crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
-        Ok(())
-    }
-
-    /// Resume a suspended device (issue #793): re-kick the PHY so
-    /// the link re-negotiates after the DMA stop, restore the DMA
-    /// engines + interrupt mask via the shared `pm` plan, and
-    /// republish link from live PHYStatus. Resuming a running
-    /// device is a no-op success. The PHY re-kick is best-effort:
-    /// a failed MDIO read leaves the advertisement as it was, and
-    /// the link still comes back on its own.
-    #[cfg(feature = "builtin")]
-    pub fn resume(&self) -> Result<(), NicError> {
-        let control = self.try_control().ok_or(NicError::Suspended)?;
-        if !self.suspended.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let mut phy = crate::phy_access::PhyAccess::new(&self.mmio);
-        if let Ok(bmcr) = phy.mdio_read(crate::phy_access::MII_BMCR_REG) {
-            if let Some(word) = crate::phy_access::bmcr_restart_value(bmcr) {
-                let _ = phy.mdio_write(crate::phy_access::MII_BMCR_REG, word);
-            }
-        }
-        crate::pm::resume_plan(
-            &crate::pm::MmioBank::new(&self.mmio),
-            crate::pm::IMR_WIDE,
-            0x2f,
-            false, // RX task rearms only after polling the restored rings.
-        );
-        {
-            let mut link = self.link.lock();
-            link.next = None;
-            link.applied_lpi = None;
-        }
-        self.suspended.store(false, Ordering::Release);
-        drop(control);
-        let _ = self.poll_link(true);
-        crate::publish::publish_link(
-            self.ifname(),
-            rtl8125_link_sample_with_phy(self, self.phy_status()),
-        );
-        Ok(())
     }
 }
 
@@ -2070,13 +2121,13 @@ const PHY_TABLE_BP: &[PhyConfigEntry] = &[
 /// `rtl9151a-1.fw`, `rtl8125cp-1.fw`, `rtl8125bp-2.fw`).
 /// `None` for an XID with no known blob.
 pub fn firmware_name_for(xid: u32) -> Option<&'static str> {
-    Some(match xid {
+    Some(match xid & 0x7cf {
         0x609 => "rtl_nic/rtl8125a-3.fw",
         0x641 => "rtl_nic/rtl8125b-2.fw",
         0x688 => "rtl_nic/rtl8125d-1.fw",
         0x689 => "rtl_nic/rtl8125d-2.fw",
         0x68a => "rtl_nic/rtl8125k-1.fw",
-        0x68b => "rtl_nic/rtl9151a-1.fw",
+        0x68b | 0x7c8 => "rtl_nic/rtl9151a-1.fw",
         0x708 => "rtl_nic/rtl8125cp-1.fw",
         0x681 => "rtl_nic/rtl8125bp-2.fw",
         _ => return None,
@@ -2092,7 +2143,9 @@ pub fn phy_table_for(kind: ChipKind) -> (&'static [PhyConfigEntry], &'static [Ph
     match kind {
         ChipKind::Rtl8125A => (PHY_TABLE_A_PRE, PHY_TABLE_A_POST),
         ChipKind::Rtl8125B => (&[], PHY_TABLE_B),
-        ChipKind::Rtl8125D | ChipKind::Rtl8125K | ChipKind::Rtl9151A => (&[], PHY_TABLE_D),
+        ChipKind::Rtl8125D | ChipKind::Rtl8125K | ChipKind::Rtl9151A | ChipKind::Rtl9151As => {
+            (&[], PHY_TABLE_D)
+        }
         ChipKind::Rtl8125Cp => (&[], PHY_TABLE_CP),
         ChipKind::Rtl8125Bp => (&[], PHY_TABLE_BP),
         ChipKind::Unknown(_) => (&[], &[]),
@@ -2118,11 +2171,16 @@ pub fn configure_phy_late() {
         };
         use core::fmt::Write as _;
         match load_phy_firmware(controller.xid) {
-            Some(code) => match configure_phy(&controller.mmio, controller.chip_kind, &code)
-                .map_err(NicError::Phy)
+            Some(code) => match controller
+                .initialize_management()
+                .and_then(|()| {
+                    configure_phy(&controller.mmio, controller.chip_kind, &code)
+                        .map_err(NicError::Phy)
+                })
                 .and_then(|()| controller.finish_phy_setup())
             {
                 Ok(()) => {
+                    *controller.firmware.lock() = Some(Arc::from(code));
                     controller.phy_ready.store(true, Ordering::Release);
                     drop(control);
                     let _ = controller.poll_link(true);
@@ -2162,6 +2220,9 @@ fn configure_phy(
     access.mdio_write(0x1f, 0)?;
     let bmcr = access.mdio_read(0)?;
     access.mdio_write(0, (bmcr & !0x0800) | 0x1000)?;
+    // rtlgen_resume: the internal PHY needs 20 ms after power up.
+    let deadline = narf_time::Deadline::after_ms(20);
+    narf_scheduler::responsive_spin_until(|| deadline.expired(), narf_time::Deadline::after_ms(21));
     access.apply_config_table(pre)?;
     access.run_firmware(code)?;
     wait_phy_reset(&access)?;
@@ -2216,9 +2277,9 @@ fn wait_phy_reset(
     }
 }
 
-// RTL8125B MAC_VER_63, adapted from Linux r8169_main.c (GPL-2.0).
-// ASPM/clock-request stays disabled until NARF has platform ASPM management.
-fn start_mac_8125b(mmio: &MmioRegion) -> Result<(), crate::phy_access::PhyError> {
+// MAC_VER_61/63/64/65/66, adapted from Linux r8169_main.c (GPL-2.0).
+// Disable chip ASPM before EPHY; the caller reapplies admitted policy afterwards.
+fn start_mac(mmio: &MmioRegion, kind: ChipKind) -> Result<(), crate::phy_access::PhyError> {
     use crate::phy_access::{PhyAccess, PhyError};
     let access = PhyAccess::new(mmio);
     let modify = |addr: u32, clear: u16, set: u16| -> Result<(), PhyError> {
@@ -2227,29 +2288,49 @@ fn start_mac_8125b(mmio: &MmioRegion) -> Result<(), crate::phy_access::PhyError>
     // SAFETY: probe owns the BAR; widths and offsets follow r8169_main.c.
     unsafe {
         mmio.write8(REG_INT_CFG0_8125, 0);
-        mmio.write16(REG_INT_CFG1_8125, 0);
+        if kind == ChipKind::Rtl8125B {
+            mmio.write16(REG_INT_CFG1_8125, 0);
+        }
         mmio.write32(REG_IMR_8125, 0);
-        for offset in (0xa00..0xa80).step_by(4) {
+        let end = if kind == ChipKind::Rtl8125B {
+            0xa80
+        } else {
+            0xb00
+        };
+        for offset in (0xa00..end).step_by(4) {
             mmio.write32(offset, 0);
         }
         mmio.write8(0x53, mmio.read8(0x53) & !0x80); // Config2.ClkReqEn
         mmio.write8(0x56, mmio.read8(0x56) & !1); // Config5.ASPM_en
-        mmio.write8(0x54, mmio.read8(0x54) & !2); // Config3.Rdy_to_L23
-        mmio.write8(0x52, mmio.read8(0x52) & !0x10);
-        mmio.write16(0x382, 0x221b);
-        mmio.write32(REG_RSS_CTRL_8125, 0);
-        mmio.write16(REG_Q_NUM_CTRL_8125, 0);
     }
     modify(0xe092, 0x00ff, 0)?;
     modify(0xea84, 0, 3)?;
-    for (reg, mask, bits) in [
-        (0x0b, 0xffff, 0xa908),
-        (0x1e, 0xffff, 0x20eb),
-        (0x4b, 0xffff, 0xa908),
-        (0x5e, 0xffff, 0x20eb),
-        (0x22, 0x0030, 0x0020),
-        (0x62, 0x0030, 0x0020),
-    ] {
+    let ephy: &[(u32, u16, u16)] = match kind {
+        ChipKind::Rtl8125A => &[
+            (0x04, 0xffff, 0xd000),
+            (0x0a, 0xffff, 0x8653),
+            (0x23, 0xffff, 0xab66),
+            (0x20, 0xffff, 0x9455),
+            (0x21, 0xffff, 0x99ff),
+            (0x29, 0xffff, 0xfe04),
+            (0x44, 0xffff, 0xd000),
+            (0x4a, 0xffff, 0x8653),
+            (0x63, 0xffff, 0xab66),
+            (0x60, 0xffff, 0x9455),
+            (0x61, 0xffff, 0x99ff),
+            (0x69, 0xffff, 0xfe04),
+        ],
+        ChipKind::Rtl8125B => &[
+            (0x0b, 0xffff, 0xa908),
+            (0x1e, 0xffff, 0x20eb),
+            (0x4b, 0xffff, 0xa908),
+            (0x5e, 0xffff, 0x20eb),
+            (0x22, 0x0030, 0x0020),
+            (0x62, 0x0030, 0x0020),
+        ],
+        _ => &[], // Linux rtl_hw_start_8125d, including CP and BP.
+    };
+    for &(reg, mask, bits) in ephy {
         let address = (reg & 0x1f) << 16;
         // SAFETY: exclusive probe owns this mapped RTL8125 register window; offset and width follow Linux MAC_VER_63.
         unsafe {
@@ -2277,6 +2358,15 @@ fn start_mac_8125b(mmio: &MmioRegion) -> Result<(), crate::phy_access::PhyError>
         }
         let _ = narf_scheduler::responsive_spin_until(|| false, narf_time::Deadline::after_us(10));
     }
+    // Linux common MAC programming follows the revision's EPHY table.
+    // SAFETY: controller owns the configuration write window.
+    unsafe {
+        mmio.write8(0x54, mmio.read8(0x54) & !2); // Config3.Rdy_to_L23
+        mmio.write8(0x52, mmio.read8(0x52) & !0x10);
+        mmio.write16(0x382, 0x221b);
+        mmio.write32(REG_RSS_CTRL_8125, 0);
+        mmio.write16(REG_Q_NUM_CTRL_8125, 0);
+    }
     access.mac_ocp_write(0xc140, 0xffff)?;
     access.mac_ocp_write(0xc142, 0xffff)?;
     for (addr, clear, set) in [
@@ -2285,8 +2375,24 @@ fn start_mac_8125b(mmio: &MmioRegion) -> Result<(), crate::phy_access::PhyError>
         (0xd3e4, 0x00ff, 0),
         (0xe860, 0, 0x0080),
         (0xeb58, 1, 0),
-        (0xe614, 0x0700, 0x0200),
-        (0xe63e, 0x0c30, 0),
+        (
+            0xe614,
+            0x0700,
+            if kind == ChipKind::Rtl8125B {
+                0x0200
+            } else {
+                0x0300
+            },
+        ),
+        (
+            0xe63e,
+            0x0c30,
+            if kind == ChipKind::Rtl8125B {
+                0
+            } else {
+                0x0020
+            },
+        ),
         (0xc0b4, 0, 0x000c),
         (0xeb6a, 0x00ff, 0x0033),
         (0xeb50, 0x03e0, 0x0040),
@@ -2456,18 +2562,6 @@ fn rtl8125_link_sample_with_phy(device: &RtlNic, _status: u8) -> crate::publish:
     }
 }
 
-#[cfg(feature = "builtin")]
-impl narf_power::device_pm::DevicePmOps for RtlNic {
-    fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
-        self.suspend()
-            .map_err(|_| narf_power::device_pm::DevicePmError::DriverError)
-    }
-    fn resume(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
-        self.resume()
-            .map_err(|_| narf_power::device_pm::DevicePmError::DriverError)
-    }
-}
-
 /// Probe entry — installed via `bus::register_pci_driver`. A second
 /// probe of the SAME function is a no-op success (the old idempotent
 /// behaviour): the bus re-walks devices, and rebuilding a second
@@ -2499,6 +2593,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Ok(d) => d,
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
+
+    *dev.pci_power.lock() = Some(Arc::new(narf_bus::pci::device_power::DevicePower::new(
+        cap, device,
+    )));
 
     // Retain before any ring DMA address reaches the device; the
     // index is this instance's send-path cookie (see `CONTROLLERS`).
@@ -2541,13 +2639,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     dev.ifname.set(name);
     narf_net::iface::set_tx_backpressure(dev.ifname(), dev.clone());
 
-    // Device-PM registration (#793): system suspend fans out
-    // through `suspend` / `resume` via the `DevicePmOps` impl
-    // above. The registry is idempotent on the interface name.
-    // There is no detach path to withdraw the entry from yet —
-    // the CONTROLLER slot is never drained either, so the entry
-    // lives as long as the device does.
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
+    // Runtime/system coordination owns PCI ordering and a stable controller
+    // reference. The built-in binding lives for the lifetime of the device.
+    narf_power::driver_pm::register(dev.ifname(), cap, device, dev.clone());
 
     // Stage-4 registry (cap-gated)
     let auth = match narf_net::trusted_net_authority() {
@@ -2576,10 +2670,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         let name = ctrl.ifname();
         let _ = narf_net::iface::set_device_control(
             name,
-            Arc::new(Rtl8125MtuControl {
-                controller: ctrl.clone(),
-                name,
-            }),
+            Arc::new(narf_net::nic_wire::Control(control::Native(ctrl.clone()))),
         );
         let initial = crate::features::mtu_transition(ctrl.mac_version_opt(), 1500)
             .map(offloads_for_program)
@@ -2735,9 +2826,8 @@ async fn rtl8125_tx_pump(device: Arc<RtlNic>, mut tx_cons: Consumer<Frame, TX_RI
     }
 }
 
-/// Register a PCI match-table entry per supported device id. Realtek
-/// keeps the IDs distinct between RTL8125 and RTL8125B even though
-/// the register layouts are identical; we register both.
+/// Register RTL8125 and OEM PCI aliases. Probe validates the silicon XID
+/// independently; a PCI alias never selects a PHY/firmware revision.
 #[cfg(feature = "builtin")]
 pub fn register_pci_driver() {
     for &did in ALL_DEV_IDS {
@@ -2797,59 +2887,9 @@ fn current_tx_offloads(nic: &RtlNic) -> (bool, bool) {
         .unwrap_or((false, false))
 }
 
-/// Linux `EINVAL` for a rejected MTU (see `netlink_route.rs`).
-const EINVAL: i32 = 22;
-
-/// `iface::DeviceControl` for the RTL8125 family: a proposed MTU
-/// change validates against the version range, programs the
-/// hardware switch, and republishes the offload advertisement
-/// so it always matches the programmed hardware. Any other
-/// metadata change passes through untouched (same MTU ⇒
-/// no-op Ok), and a rejected MTU leaves registry metadata
-/// unchanged (the `configure_device` contract: the hook runs
-/// before commit). The hook compares against the controller's
-/// programmed MTU, not the registry's, so a commit that lost a
-/// race to a rebind self-heals on the next `try_set_mtu` to
-/// the same value.
-#[derive(Debug)]
+/// Shared native/module control adapter (including MTU and ethtool).
 #[cfg(feature = "builtin")]
-pub struct Rtl8125MtuControl {
-    controller: Arc<RtlNic>,
-    name: &'static str,
-}
-
-#[cfg(feature = "builtin")]
-impl narf_net::iface::DeviceControl for Rtl8125MtuControl {
-    fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
-        if config.mtu == *self.controller.mtu.lock() {
-            return Ok(());
-        }
-        let program =
-            crate::features::mtu_transition(self.controller.mac_version_opt(), config.mtu)
-                .map_err(|_| EINVAL)?;
-        let _control = self.controller.try_control().ok_or(-16)?;
-        if self.controller.phy_ready.load(Ordering::Acquire) {
-            let mut phy = crate::phy_access::PhyAccess::new(&self.controller.mmio);
-            let adv = phy.mdio_read(4).map_err(|_| -5)?;
-            let wanted = (adv & !0xc00) | if program.mtu <= 1500 { 0xc00 } else { 0 };
-            if wanted != adv {
-                phy.mdio_write(4, wanted).map_err(|_| -5)?;
-                let bmcr = phy.mdio_read(0).map_err(|_| -5)?;
-                phy.mdio_write(0, bmcr | 0x1200).map_err(|_| -5)?;
-                let mut link = self.controller.link.lock();
-                link.info = LinkInfo {
-                    phase: LinkPhase::Negotiating,
-                    ..LinkInfo::default()
-                };
-                link.next = None;
-            }
-        }
-        self.controller.program_mtu(program);
-        *self.controller.mtu.lock() = program.mtu;
-        narf_net::iface::set_offloads(self.name, offloads_for_program(program));
-        Ok(())
-    }
-}
+pub type Rtl8125MtuControl = narf_net::nic_wire::Control<control::Native>;
 
 #[cfg(feature = "builtin")]
 impl narf_net::Interface for Rtl8125Nic {
@@ -2864,7 +2904,7 @@ impl narf_net::Interface for Rtl8125Nic {
         }
     }
     fn mac(&self) -> [u8; 6] {
-        self.nic.mac
+        self.nic.policy.lock().mac
     }
     fn mtu(&self) -> u32 {
         *self.nic.mtu.lock()
@@ -2910,7 +2950,7 @@ impl crate::HwNic for Rtl8125Nic {
         }
     }
     fn mac(&self) -> [u8; 6] {
-        self.nic.mac
+        self.nic.policy.lock().mac
     }
     fn mtu(&self) -> u32 {
         *self.nic.mtu.lock()
@@ -2991,6 +3031,7 @@ impl RtlNic {
             "rtl8125: applying {name} ({} bytes), PHY setup starting",
             bytes.len()
         );
+        self.initialize_management().map_err(|_| -5)?;
         configure_phy(&self.mmio, self.chip_kind, &code).map_err(|error| {
             narf_module_rt::printkln!("rtl8125: PHY initialization failed: {error:?}");
             -5
@@ -2999,9 +3040,13 @@ impl RtlNic {
             narf_module_rt::printkln!("rtl8125: post-PHY MAC startup failed: {error:?}");
             -5
         })?;
+        *self.firmware.lock() = Some(Arc::from(code));
         self.phy_ready.store(true, Ordering::Release);
         narf_module_rt::printkln!("rtl8125: firmware/PHY setup complete");
         Ok(())
+    }
+    pub(crate) fn module_running(&self) -> bool {
+        self.datapath_ready()
     }
     pub(crate) fn module_access_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire) || self.mmio.failed()

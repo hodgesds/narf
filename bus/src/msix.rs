@@ -192,7 +192,71 @@ pub struct MsixTable {
     region: Option<MmioRegion>,
 }
 
+/// Saved allocated MSI-X entries and function enable state, retained in RAM.
+#[derive(Clone, Debug)]
+pub struct MsixSavedState {
+    entries: alloc::vec::Vec<[u32; 4]>,
+    enabled: bool,
+}
+
 impl MsixTable {
+    /// Snapshot and mask allocated entries before entering a PCI low power state.
+    /// # Safety
+    /// Caller has quiesced the device's interrupt sources and owns its table.
+    pub unsafe fn save_power_state(&mut self) -> Result<MsixSavedState, MsixError> {
+        let enabled = self.is_enabled();
+        let mut entries = alloc::vec::Vec::with_capacity(self.next_free as usize);
+        if self.next_free != 0 {
+            // SAFETY: exclusive live table promised by caller.
+            let region = unsafe { self.table_region_shared()? };
+            for index in 0..self.next_free {
+                let off = u64::from(self.table_offset) + u64::from(index) * 16;
+                // SAFETY: allocated entry is inside the validated table BAR.
+                entries.push(unsafe {
+                    [
+                        region.read32(off),
+                        region.read32(off + 4),
+                        region.read32(off + 8),
+                        region.read32(off + 12),
+                    ]
+                });
+            }
+        }
+        // SAFETY: sources quiesced by caller, snapshot already captured.
+        unsafe { self.disable() };
+        Ok(MsixSavedState { entries, enabled })
+    }
+    /// Restore saved message addresses/data before enabling MSI-X delivery.
+    /// # Safety
+    /// Caller restored BARs in D0 and keeps device interrupt sources masked.
+    pub unsafe fn restore_power_state(&mut self, saved: &MsixSavedState) -> Result<(), MsixError> {
+        if saved.entries.len() != self.next_free as usize {
+            return Err(MsixError::VectorOutOfRange);
+        }
+        // SAFETY: live restored function owned by caller.
+        unsafe { self.disable() };
+        if !saved.entries.is_empty() {
+            // SAFETY: restored BAR, original mapping remains valid.
+            let region = unsafe { self.table_region_shared()? };
+            for (index, entry) in saved.entries.iter().enumerate() {
+                let off = u64::from(self.table_offset) + index as u64 * 16;
+                // SAFETY: allocated, validated entry. Mask before message edits.
+                unsafe {
+                    region.write32(off + 12, 1);
+                    region.write32(off, entry[0]);
+                    region.write32(off + 4, entry[1]);
+                    region.write32(off + 8, entry[2]);
+                    region.write32(off + 12, entry[3]);
+                }
+            }
+        }
+        if saved.enabled {
+            // SAFETY: all saved messages have been restored before enable.
+            unsafe { self.enable()? };
+        }
+        Ok(())
+    }
+
     /// BAR index the MSI-X table lives in.
     #[inline]
     pub const fn bir(&self) -> u8 {
@@ -1039,3 +1103,50 @@ unsafe fn cfg_write16(cfg: PhysAddr, off: u64, value: u16) {
     }
     compiler_fence(Ordering::SeqCst);
 }
+
+#[cfg(feature = "kernel-test")]
+fn msix_power_restore_keeps_message_and_mask_state() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::{kt_assert_eq, TestResult};
+    let mut cfg = alloc::boxed::Box::new([0u32; 1024]);
+    let mut bar = alloc::boxed::Box::new([0u32; 1024]);
+    let cfg_phys = PhysAddr::new(cfg.as_ptr() as u64);
+    // SAFETY: fixture pages remain live throughout the scoped ECAM override.
+    let _mapping =
+        unsafe { crate::ecam::__test_windows(&[(cfg_phys, cfg.as_mut_ptr() as *mut u8, 4096)]) };
+    let mut table = __synth_msix_table(2);
+    table.cfg_phys = cfg_phys;
+    table.cap_offset = 0x80;
+    table.next_free = 2;
+    table.table_offset = 0x20;
+    table.region = Some(MmioRegion {
+        phys: PhysAddr::new(bar.as_ptr() as u64),
+        virt: bar.as_mut_ptr() as u64,
+        len: 4096,
+        kind: crate::BarKind::Mmio32 {
+            prefetchable: false,
+        },
+    });
+    cfg[0x80 / 4] = 0x8001_0011;
+    let words = [0xfee12000, 0x12, 0x51, 0, 0xfee34000, 0x34, 0x52, 1];
+    bar[8..16].copy_from_slice(&words);
+    // SAFETY: exclusive fixture table, no device/IRQ shares its pages.
+    let saved = match unsafe { table.save_power_state() } {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("MSI-X save"),
+    };
+    kt_assert_eq!(cfg[0x80 / 4] >> 30, 1);
+    bar[8..16].fill(0);
+    cfg[0x80 / 4] = 0x0001_0011;
+    // SAFETY: simulated D0, stable BAR mapping and interrupt sources masked.
+    if unsafe { table.restore_power_state(&saved) }.is_err() {
+        return TestResult::Fail("MSI-X restore");
+    }
+    kt_assert_eq!(&bar[8..16], &words[..]);
+    kt_assert_eq!(cfg[0x80 / 4] >> 30, 2);
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "bus/pci-power",
+    msix_power_restore_keeps_message_and_mask_state
+);

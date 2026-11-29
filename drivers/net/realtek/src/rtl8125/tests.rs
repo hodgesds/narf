@@ -26,7 +26,7 @@ fn smoke_rtl8125_pci_match_table() -> TestResult {
     __reset_for_test();
     super::register_pci_driver();
     let registered = registered_pci_drivers();
-    for did in [RTL_DEV_8125, RTL_DEV_8125B] {
+    for did in [RTL_DEV_8125, RTL_DEV_8125B, super::RTL_DEV_8125_OEM] {
         let matched = registered.iter().any(|m| {
             matches!(m.kind, MatchKind::VendorDevice {
                 vendor: RTL_VENDOR, device,
@@ -323,7 +323,7 @@ fn smoke_rtl8125_chip_kind_classification() -> TestResult {
     if !pre_u.is_empty() || !post_u.is_empty() {
         return TestResult::Fail("unknown kind must have no PHY table");
     }
-    // 0x123 is reserved / unknown. Driver still attempts bring-up.
+    // Preserve unknown raw XIDs for diagnostics; probe refuses them.
     match chip_kind_from_xid(0x123) {
         ChipKind::Unknown(0x123) => {}
         _ => return TestResult::Fail("unknown XID didn't surface raw value"),
@@ -624,8 +624,15 @@ fn smoke_rtl8125_model() -> TestResult {
         chip_kind: ChipKind::Rtl8125A,
         mtu: IrqSafeSpinLock::new(1500),
         wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
+        policy: IrqSafeSpinLock::new(super::control::Policy::new([2, 0, 0, 0, 0, 1])),
+        counter_dma: None,
         link_up: false,
         suspended: AtomicBool::new(false),
+        io_gate: IrqSafeSpinLock::new(()),
+        firmware: IrqSafeSpinLock::new(None),
+        dash: AtomicBool::new(false),
+        pci_power: IrqSafeSpinLock::new(None),
+        saved_msix: IrqSafeSpinLock::new(None),
         phy_ready: AtomicBool::new(true),
         irq_mode: AtomicBool::new(false),
         control: AtomicBool::new(false),

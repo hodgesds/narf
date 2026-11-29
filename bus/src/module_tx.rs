@@ -39,7 +39,7 @@ impl ModuleTxQueue {
         check_stop: bool,
     ) -> Result<(), TxRefusal> {
         self.send_with(frame, meta, charge, check_stop, || {
-            let rc = call_module_tx(self.owner, self.callback, self.token, frame);
+            let rc = call_module_tx(self.owner, self.callback, self.token, frame, meta);
             record_module_tx(self.owner, self.token, rc);
             rc
         })
@@ -52,8 +52,9 @@ impl ModuleTxQueue {
         check_stop: bool,
         enqueue: impl FnOnce() -> i32,
     ) -> Result<(), TxRefusal> {
-        if meta != narf_net::TxMeta::plain()
-            || !(14..=1514).contains(&frame.len())
+        let metadata = matches!(self.callback, ModuleTxCallback::Metadata(_));
+        if (!metadata && meta != narf_net::TxMeta::plain())
+            || !(14..=if metadata { 16384 } else { 1514 }).contains(&frame.len())
             || self.cap.invoke(DeviceOp(|| ())).is_err()
         {
             return Err(TxRefusal::Dropped);
@@ -273,6 +274,27 @@ pub fn module_netif_tx_reset(owner: u64, token: u64, ifindex: u32, running: bool
     q.reset_inner(running, true)
 }
 
+/// Discard reset descriptors while retaining a resumable stopped queue.
+pub fn module_netif_tx_suspend(owner: u64, token: u64, ifindex: u32) -> i32 {
+    let q = match lookup(owner, token, ifindex) {
+        Ok(q) => q,
+        Err(e) => return e,
+    };
+    let mut state = q.state.lock();
+    if state.dead {
+        return -19;
+    }
+    if state.running {
+        return -16;
+    }
+    state.pending.clear();
+    q.queue.reset();
+    q.queue.refused();
+    drop(state);
+    q.queue.run_wakeups();
+    0
+}
+
 fn smoke_module_tx_queue() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     use narf_net::txq::TxAccount;
@@ -340,6 +362,13 @@ fn smoke_module_tx_queue() -> narf_kernel_test::TestResult {
         kt_assert_eq!(module_netif_tx_reset(OWNER, TOKEN, index, true), 0);
         kt_assert_eq!(account.queued(), 0);
         kt_assert_eq!(q.queue.is_stopped(), false);
+        kt_assert_eq!(module_netif_tx_quiesce(OWNER, TOKEN, index), 0);
+        kt_assert_eq!(module_netif_tx_suspend(OWNER, TOKEN, index), 0);
+        kt_assert_eq!(
+            q.send_with(&frame, meta, None, false, || 0),
+            Err(TxRefusal::Busy)
+        );
+        kt_assert_eq!(module_netif_tx_reset(OWNER, TOKEN, index, true), 0);
         // Module refusal must return a charge and stop the queue; a subsequent
         // completion/reset is the only wake, never a spin in the send callback.
         kt_assert_eq!(

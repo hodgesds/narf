@@ -39,6 +39,8 @@ mod module {
             ) -> i32;
             pub fn narf_pci_identity(dev: u64, out: *mut u8, len: usize) -> i32;
             pub fn narf_pci_prepare_probe(dev: u64) -> i32;
+            pub fn narf_pci_power(dev: u64, op: u32, arg: u32) -> i32;
+            pub fn narf_device_pm_register(dev: u64, callback: usize) -> i32;
             pub fn narf_mlx4_reset(dev: u64) -> i32;
             pub fn narf_pci_command(dev: u64, clear: u16, set: u16, out: *mut u16) -> i32;
             pub fn narf_bar_map_control(dev: u64, bar: u8) -> u64;
@@ -75,6 +77,13 @@ mod module {
             pub fn narf_netif_tx_complete(dev: u64, ifindex: u32, packets: u32, bytes: u64) -> i32;
             pub fn narf_netif_tx_quiesce(dev: u64, ifindex: u32) -> i32;
             pub fn narf_netif_tx_reset(dev: u64, ifindex: u32, running: u32) -> i32;
+            pub fn narf_netif_register_with_metadata(
+                dev: u64,
+                mac: *const u8,
+                tx: usize,
+                index: *mut u32,
+            ) -> i32;
+            pub fn narf_netif_set_control(dev: u64, index: u32, callback: usize) -> i32;
             pub fn narf_netif_register_with_context(
                 dev: u64,
                 mac: *const u8,
@@ -372,21 +381,21 @@ mod module {
         read
     }
 
-    // Internal TX metadata for the shared Realtek descriptor builders. The
-    // module ABI carries complete software-checksummed frames, so its entry
-    // point always requests plain(). These types never cross the KABI.
+    // Rust-side metadata for shared descriptor builders. The opt-in C ABI
+    // encodes these fields in a u64; Rust layouts never cross the KABI.
     pub mod net {
-        #[derive(Clone, Copy, Debug)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum L4CsumKind {
             Tcp,
             Udp,
             Sctp,
         }
-        #[derive(Clone, Copy, Debug, Default)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
         pub struct TxMeta {
             pub csum_l4: Option<L4CsumKind>,
             pub tso_mss: Option<u16>,
             pub vlan_tag: Option<u16>,
+            pub more: bool,
         }
         impl TxMeta {
             pub fn plain() -> Self {
@@ -403,6 +412,24 @@ pub mod network {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     pub trait Nic: Send + Sync {
+        fn control_v1(&self) -> bool {
+            false
+        }
+        fn control(&self, _op: u32, _data: &mut [u8]) -> i32 {
+            -95
+        }
+        fn transmit_meta(&self, frame: &[u8], meta: super::net::TxMeta) -> Result<(), i32> {
+            if meta != super::net::TxMeta::plain() {
+                return Err(-95);
+            }
+            self.transmit(frame)
+        }
+        fn supports_pm(&self) -> bool {
+            false
+        }
+        fn power_event(&self, _event: u32) -> i32 {
+            -95
+        }
         fn transmit(&self, frame: &[u8]) -> Result<(), i32>;
         fn poll(&self);
         fn poll_budget(&self) -> bool {
@@ -458,16 +485,27 @@ pub mod network {
             return Err(-5);
         }
         let mut ifindex = 0;
+        let control_v1 = nic.control_v1();
         // SAFETY: live MAC/output, static callbacks. Kernel removes callbacks
         // and drains their upcalls before unloading the module text.
         result(unsafe {
-            ffi::narf_netif_register_with_context(
-                device.token,
-                mac.as_ptr(),
-                tx as *const () as usize,
-                &mut ifindex,
-            )
+            if control_v1 {
+                ffi::narf_netif_register_with_metadata(
+                    device.token,
+                    mac.as_ptr(),
+                    tx_meta as *const () as usize,
+                    &mut ifindex,
+                )
+            } else {
+                ffi::narf_netif_register_with_context(
+                    device.token,
+                    mac.as_ptr(),
+                    tx as *const () as usize,
+                    &mut ifindex,
+                )
+            }
         })?;
+        let supports_pm = nic.supports_pm();
         let irq = nic.irq_vector();
         let ring_len = nic.tx_ring_len();
         if let Some(len) = ring_len {
@@ -492,6 +530,18 @@ pub mod network {
                 ffi::narf_netif_set_rx_drain(device.token, ifindex, drain as *const () as usize)
             })?;
         }
+        if supports_pm {
+            // SAFETY: live device binding; teardown withdraws PM and pins upcalls.
+            result(unsafe {
+                ffi::narf_device_pm_register(device.token, pm as *const () as usize)
+            })?;
+        }
+        if control_v1 {
+            // SAFETY: control callback is pinned and withdrawn with the device.
+            result(unsafe {
+                ffi::narf_netif_set_control(device.token, ifindex, control as *const () as usize)
+            })?;
+        }
         // SAFETY: static poll callback and device token remain valid until the kernel drains upcalls.
         result(unsafe {
             if let Some(vector) = irq {
@@ -512,8 +562,58 @@ pub mod network {
             }
         })
     }
+    extern "C" fn control(token: u64, op: u32, data: *mut u8, len: usize) -> i32 {
+        if data.is_null() || len > 32784 {
+            return -22;
+        }
+        let Some(device) = lookup(token) else {
+            return -19;
+        };
+        let Some(_busy) = enter(&device.polling) else {
+            return -16;
+        };
+        // SAFETY: kernel lends an exclusive in-bounds control buffer for this call.
+        device
+            .nic
+            .control(op, unsafe { core::slice::from_raw_parts_mut(data, len) })
+    }
+    extern "C" fn tx_meta(token: u64, frame: *const u8, len: usize, bits: u64) -> i32 {
+        if bits & !0x0000_ffff_ffff_001f != 0 || bits & 3 == 3 {
+            return -22;
+        }
+        let meta = super::net::TxMeta {
+            csum_l4: match bits & 3 {
+                1 => Some(super::net::L4CsumKind::Tcp),
+                2 => Some(super::net::L4CsumKind::Udp),
+                _ => None,
+            },
+            tso_mss: (bits & 4 != 0).then_some((bits >> 16) as u16),
+            vlan_tag: (bits & 8 != 0).then_some((bits >> 32) as u16),
+            more: bits & 16 != 0,
+        };
+        tx_inner(token, frame, len, meta)
+    }
+    extern "C" fn pm(token: u64, event: u32) -> i32 {
+        let Some(device) = lookup(token) else {
+            return -19;
+        };
+        let Some(_busy) = enter(&device.polling) else {
+            return -16;
+        };
+        let rc = device.nic.power_event(event);
+        if event == 1 || event & 0x100 != 0 {
+            let carrier = device.nic.link_up();
+            // SAFETY: same live device binding as the pinned PM callback.
+            let _ = unsafe { ffi::narf_netif_set_link(token, device.ifindex, u32::from(carrier)) };
+            device.carrier.store(carrier, Ordering::Release);
+        }
+        rc
+    }
     extern "C" fn tx(token: u64, frame: *const u8, len: usize) -> i32 {
-        if frame.is_null() || !(14..=1514).contains(&len) {
+        tx_inner(token, frame, len, super::net::TxMeta::plain())
+    }
+    fn tx_inner(token: u64, frame: *const u8, len: usize, meta: super::net::TxMeta) -> i32 {
+        if frame.is_null() || !(14..=16384).contains(&len) {
             return -22;
         }
         let Some(device) = lookup(token) else {
@@ -537,7 +637,7 @@ pub mod network {
         match device
             .nic
             // SAFETY: the synchronous TX upcall supplies len readable bytes for this call.
-            .transmit(unsafe { core::slice::from_raw_parts(frame, len) })
+            .transmit_meta(unsafe { core::slice::from_raw_parts(frame, len) }, meta)
         {
             Ok(()) => 0,
             Err(error) => error,
@@ -609,6 +709,12 @@ pub mod network {
         let device = lookup(token).ok_or(-19)?;
         // SAFETY: caller has quiesced admissions and completed recovery.
         result(unsafe { ffi::narf_netif_tx_reset(token, device.ifindex, u32::from(running)) })
+    }
+    #[allow(dead_code)]
+    pub fn tx_suspend(token: u64) -> Result<(), i32> {
+        let device = lookup(token).ok_or(-19)?;
+        // SAFETY: PM quiesced admissions and confirmed descriptor reset.
+        result(unsafe { ffi::narf_netif_tx_reset(token, device.ifindex, 2) })
     }
     pub fn deliver(token: u64, frame: &mut [u8]) {
         let Some(device) = lookup(token) else {
