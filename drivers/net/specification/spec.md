@@ -946,7 +946,27 @@ and reports ordered packet/byte completion batches. Recovery quiesces host
 admissions before closing RX, gating RXDV, draining FIFOs and resetting the
 MAC. Descriptor reuse requires a confirmed reset; failure leaves the
 interface down and DMA retained. RX budgets of 64 request immediate repoll
-when exhausted (`narf_spawn_budgeted_poller`); idle polls sleep 1 ms.
+when exhausted. Built-in and module RTL8125 use one MSI-X vector when
+available, mask it in the hard handler, and rearm only after draining. The
+module uses `narf_spawn_irq_poller`; both builds wait on IRQs with a 100-ms
+fallback for missed events/watchdog/PHY work. Failed MSI-X setup retains
+1-ms polling. Both register a packet-only synchronous RX drain with TX
+completion, so a kernel network wait can progress without the main poller.
+The Linux VER_63 mask is 0x2f; legacy SYSErr does not reset RTL8125B.
+`RtlNic::enable_msix` now takes `&self`; its caller must retain the controller
+for the handler lifetime. `irq_vector()` replaces the mutable public field.
+`link_info()` returns `LinkInfo` with phase, speed, duplex, resolved pause and
+TX-LPI state. The serialized PHY observer reads on LinkChg/MAC transitions
+or once per second, handles latch-low BMSR/autoneg completion, and decodes
+RTL_PHYSR speed and duplex. Failed PHY reads withdraw carrier. EEE requires
+common advertisement for the actual negotiated speed/full duplex; MAC LPI
+is disabled on down/error and reapplied after reset. Pause advertisements
+follow IEEE symmetric/asymmetric resolution and the built-in jumbo MTU
+switch clears pause advertisement. Modules publish speed and duplex with
+`narf_netif_set_link_info`. The OCP control gate excludes firmware, PHY
+observation, recovery, WoL, MTU and built-in PM sequences without holding an
+IRQ-disabling lock across hardware waits. CSI programs PCI byte 0x70f to
+Linux's default 0x27 while preserving adjacent bytes; chip ASPM stays off.
 Firmware and PHY soft reset finish before the first DMA enable.
 
 ConnectX-3 uses onboard flash firmware plus paged host context memory,

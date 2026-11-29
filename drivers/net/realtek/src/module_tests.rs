@@ -209,7 +209,14 @@ fn module_firmware_packet_io_and_failures() {
     assert_eq!(hw::poll(1), 0);
     assert_eq!(hw::MODEL.lock().unwrap().rx.last().unwrap(), &frame);
     assert_eq!(hw::MODEL.lock().unwrap().sent.len(), 513);
-    // Error ISR recovery follows the same path, including bounded FIFO waits.
+    // RTL8125B does not reset for legacy SYSErr. Its Linux IRQ mask is 0x2f.
+    hw::MODEL.lock().unwrap().regs.insert((3, 0x3c), 1 << 15);
+    assert_eq!(hw::poll(1), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().tx_resets, 1);
+    // A watchdog recovery still proceeds when both FIFO drains time out.
+    hw::MODEL.lock().unwrap().auto_tx = false;
+    assert_eq!(hw::transmit(1, &frame), 0);
+    hw::CLOCK.fetch_add(6_000_000_000, Ordering::Relaxed);
     {
         let mut m = hw::MODEL.lock().unwrap();
         m.regs.insert((3, 0x3c), 1 << 15);
@@ -218,6 +225,7 @@ fn module_firmware_packet_io_and_failures() {
     }
     assert_eq!(hw::poll(1), 0);
     assert_eq!(hw::MODEL.lock().unwrap().tx_resets, 2);
+    irq_phy_and_nested_drain(&frame);
     // Failed reset must leave the owned descriptor intact and the interface
     // permanently down, never reusing DMA still possibly owned by hardware.
     {
@@ -226,7 +234,7 @@ fn module_firmware_packet_io_and_failures() {
         m.stuck_reset = true;
     }
     assert_eq!(hw::transmit(1, &frame), 0);
-    let owned = hw::MODEL.lock().unwrap().rtl_tx_flags(0);
+    let owned = hw::MODEL.lock().unwrap().rtl_tx_flags(2);
     assert_ne!(owned & (1 << 31), 0);
     hw::CLOCK.fetch_add(6_000_000_000, Ordering::Relaxed);
     let before = hw::CLOCK.load(Ordering::Relaxed);
@@ -234,7 +242,7 @@ fn module_firmware_packet_io_and_failures() {
     assert!(hw::CLOCK.load(Ordering::Relaxed) - before < 150_000_000);
     {
         let m = hw::MODEL.lock().unwrap();
-        assert_eq!(m.rtl_tx_flags(0), owned);
+        assert_eq!(m.rtl_tx_flags(2), owned);
         assert!(!m.carrier && !m.tx_running && m.retain);
     }
     assert_eq!(hw::transmit(1, &frame), -5);
@@ -256,6 +264,52 @@ fn module_firmware_packet_io_and_failures() {
     assert_eq!((completion.packets, completion.bytes), (1, 16384));
     hw::MODEL.lock().unwrap().inject_rtl(&frame, 0, 0);
     assert_eq!(nic.receive().unwrap(), frame, "shared RX API includes FCS");
+
+    // IEEE pause resolution against independent advertisement combinations.
+    for (local, peer, expected) in [
+        (0xc00, 0xc00, (true, true)),
+        (0xc00, 0x800, (true, false)),
+        (0x800, 0xc00, (false, true)),
+        (0x800, 0x800, (false, false)),
+        (0x400, 0x800, (false, false)),
+        (0, 0xc00, (false, false)),
+    ] {
+        {
+            let mut m = hw::MODEL.lock().unwrap();
+            m.ocp.insert(0xa408, local | 0x1e1);
+            m.ocp.insert(0xa40a, peer | 0x1e1);
+        }
+        let link = nic.poll_link(true).unwrap();
+        assert_eq!((link.rx_pause, link.tx_pause), expected);
+    }
+    // Missing extended-config handshake fails boundedly, before DMA restart.
+    hw::MODEL.lock().unwrap().csi_stuck = true;
+    let before = hw::CLOCK.load(Ordering::Relaxed);
+    assert!(nic.configure_module_phy().is_err());
+    assert!(hw::CLOCK.load(Ordering::Relaxed) - before < 200_000_000);
+    assert_eq!(
+        hw::MODEL.lock().unwrap().reg(3, 0x50),
+        0,
+        "CSI error left config unlocked"
+    );
+    hw::MODEL.lock().unwrap().csi_stuck = false;
+
+    // MSI-X setup failure must preserve working polling networking.
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.msix_missing = true;
+        m.irq = false;
+    }
+    assert_eq!(hw::probe(6), 0);
+    assert_eq!(hw::poll(6), 0);
+    assert!(!hw::MODEL.lock().unwrap().irq);
+    assert!(hw::MODEL.lock().unwrap().carrier);
+    assert_eq!(hw::transmit(6, &frame), 0);
+    hw::MODEL.lock().unwrap().inject_rtl(&frame, 0, 0);
+    assert_eq!(hw::poll(6), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().rx.last(), Some(&frame.to_vec()));
+    assert_eq!(hw::MODEL.lock().unwrap().reg(3, 0x38), 0);
+    hw::MODEL.lock().unwrap().msix_missing = false;
 
     // A permanently resetting PHY must fail within its budget, without
     // applying post-firmware settings or publishing carrier.
@@ -291,4 +345,119 @@ fn module_firmware_packet_io_and_failures() {
         Err(crate::phy_access::PhyError::FirmwareTimeout)
     );
     assert_eq!(phy.ocp_base(), crate::phy_access::OCP_STD_PHY_BASE);
+}
+
+// One model owner: exercises the compiled module callbacks rather than a
+// second implementation of the PHY state machine or interrupt handoff.
+fn irq_phy_and_nested_drain(frame: &[u8; 60]) {
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert!(m.irq);
+        assert_eq!(m.irq_mask, Some((3, 0x38)));
+        assert_eq!(m.reg(3, 0x38), 0x2f);
+        assert_eq!(m.csi, 0x27abcdef, "CSI must preserve adjacent config bytes");
+        assert_eq!((m.speed, m.duplex), (2500, 2));
+    }
+    // Cause appears between interrupt unmask and the pending-status read.
+    hw::MODEL.lock().unwrap().irq_on_rearm = 1;
+    assert_eq!(hw::poll(1), 1, "rearm lost an arriving interrupt");
+    assert_eq!(hw::MODEL.lock().unwrap().reg(3, 0x38), 0);
+    assert_eq!(hw::poll(1), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().reg(3, 0x38), 0x2f);
+    hw::MODEL.lock().unwrap().irq_on_rearm = u32::MAX;
+    assert_eq!(
+        hw::poll(1),
+        0,
+        "inaccessible ISR caused an endless immediate repoll"
+    );
+    assert_eq!(hw::MODEL.lock().unwrap().reg(3, 0x38), 0);
+    assert_eq!(hw::poll(1), 0); // timeout fallback retries after access returns
+                                // Missed IRQs are covered by the timer poll; an unchanged MAC status
+                                // must still notice PHY autonegotiation completion and speed changes.
+    let tick = || {
+        hw::CLOCK.fetch_add(1_100_000_000, Ordering::Relaxed);
+        assert_eq!(hw::poll(1), 0);
+    };
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.an_restart_stuck = true;
+        m.ocp.insert(0xa400, 0x1200);
+    }
+    tick();
+    assert!(
+        !hw::MODEL.lock().unwrap().carrier,
+        "AN restart retained stale carrier"
+    );
+    hw::MODEL.lock().unwrap().an_restart_stuck = false;
+    hw::MODEL.lock().unwrap().ocp.insert(0xa402, 4);
+    tick();
+    assert!(
+        !hw::MODEL.lock().unwrap().carrier,
+        "AN incomplete published carrier"
+    );
+    assert_eq!(hw::MODEL.lock().unwrap().ocp[&0xe040] & 3, 0);
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.ocp.insert(0xa402, 0x24);
+        m.ocp.insert(0xa434, 0x28); // 1000 full, not MAC byte's ambiguous >=1G.
+        m.ocp.insert(0xa5d2, 2); // partner offers EEE at 100 only.
+    }
+    tick();
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert!(m.carrier);
+        assert_eq!((m.speed, m.duplex), (1000, 2));
+        assert_eq!(m.ocp[&0xe040] & 3, 0, "wrong-speed EEE enabled LPI");
+    }
+    hw::MODEL.lock().unwrap().ocp.insert(0xa5d2, 6);
+    tick();
+    assert_eq!(hw::MODEL.lock().unwrap().ocp[&0xe040] & 3, 3);
+    hw::MODEL.lock().unwrap().ocp.insert(0xa434, 0x10); // 100 half
+    tick();
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!((m.speed, m.duplex), (100, 1));
+        assert_eq!(m.ocp[&0xe040] & 3, 0, "half duplex enabled EEE");
+    }
+    hw::MODEL.lock().unwrap().phy_stuck = true;
+    tick();
+    assert!(
+        !hw::MODEL.lock().unwrap().carrier,
+        "PHY timeout retained stale carrier"
+    );
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.phy_stuck = false;
+        m.ocp.insert(0xa434, 0x218);
+    }
+    tick();
+    assert_eq!(hw::MODEL.lock().unwrap().speed, 2500);
+    // RX delivery simulates a nested synchronous network wait. It must
+    // drain the next packet and reclaim TX even with the poll callback live.
+    {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.auto_tx = true;
+        m.inject_rtl(frame, 0, 0);
+        m.inject_rtl(frame, 1, 0);
+        m.nested_drain = true;
+    }
+    assert_eq!(hw::transmit(1, frame), 0);
+    let before = hw::MODEL.lock().unwrap().rx.len();
+    assert_eq!(hw::poll(1), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.rx.len(), before + 2);
+        assert!(m.tx_pending.is_empty());
+    }
+    // Drain itself (without the normal poller) also completes admissions.
+    assert_eq!(hw::transmit(1, frame), 0);
+    let writes = hw::MODEL.lock().unwrap().rtl_writes.len();
+    assert_eq!(hw::drain(1), 0);
+    let m = hw::MODEL.lock().unwrap();
+    assert!(m.tx_pending.is_empty());
+    assert_eq!(
+        m.rtl_writes.len(),
+        writes,
+        "packet drain ran PHY/control work"
+    );
 }

@@ -24,6 +24,18 @@ pub struct Model {
     pub tx: usize,
     pub poll: usize,
     pub carrier: bool,
+    pub speed: u32,
+    pub duplex: u32,
+    pub irq: bool,
+    pub msix_missing: bool,
+    pub irq_mask: Option<(u64, u64)>,
+    pub drain: usize,
+    pub nested_drain: bool,
+    pub irq_on_rearm: u32,
+    pub csi: u32,
+    pub csi_stuck: bool,
+    pub phy_stuck: bool,
+    pub an_restart_stuck: bool,
     pub firmware: Vec<u8>,
     pub fw_missing: bool,
     pub short_read: bool,
@@ -84,6 +96,12 @@ impl Model {
         self.vendor = 0x10ec;
         self.device = 0x8125;
         self.auto_tx = true;
+        self.csi = 0x55abcdef;
+        self.ocp.insert(0xa402, 0x24);
+        self.ocp.insert(0xa434, 0x218);
+        self.ocp.insert(0xa40a, 0xde1);
+        self.ocp.insert(0xa5d2, 6);
+        self.ocp.insert(0xa6d0, 1);
         self.regs.insert((3, 0x40), 0x64100000);
         for (i, b) in [2u8, 1, 2, 3, 4, 5].iter().enumerate() {
             self.regs.insert((3, i as u64), u32::from(*b));
@@ -128,6 +146,7 @@ impl Model {
                 );
                 d.write(flags & !(1 << 31));
                 self.rtl_tx_consumer = (self.rtl_tx_consumer + 1) % 256;
+                self.regs.insert((3, 0x3c), self.reg(3, 0x3c) | 4);
             }
         }
     }
@@ -144,6 +163,7 @@ impl Model {
             let buffer = u64::from(d.add(2).read()) | (u64::from(d.add(3).read()) << 32);
             core::ptr::copy_nonoverlapping(packet.as_ptr(), self.ptr(buffer), packet.len());
             d.write((3 << 28) | (packet.len() as u32 + 4) | extra_flags);
+            self.regs.insert((3, 0x3c), self.reg(3, 0x3c) | 1);
         }
     }
     fn hcr(&mut self, word: u32) {
@@ -431,6 +451,7 @@ fn read(bar: u64, off: u64) -> u32 {
 }
 fn write(bar: u64, off: u64, value: u32, width: usize) {
     let mut m = MODEL.lock().unwrap();
+    let old = m.reg(bar, off);
     m.regs.insert((bar, off), value);
     if m.vendor == 0x10ec {
         m.rtl_writes.push((off, value, width));
@@ -439,7 +460,25 @@ fn write(bar: u64, off: u64, value: u32, width: usize) {
             m.rtl_tx_consumer = 0;
         }
         if off == 0x3c {
-            m.regs.insert((bar, off), 0);
+            m.regs.insert((bar, off), old & !value);
+        }
+        if off == 0x38 && value != 0 && m.irq_on_rearm != 0 {
+            let pending = m.reg(bar, 0x3c) | core::mem::take(&mut m.irq_on_rearm);
+            m.regs.insert((bar, 0x3c), pending);
+        }
+        if off == 0x68 && !m.csi_stuck {
+            assert_eq!(value & 0xffff, 0xf70c);
+            if value & (1 << 31) == 0 {
+                let csi = m.csi;
+                m.regs.insert((bar, 0x64), csi);
+                m.regs.insert((bar, off), value | (1 << 31));
+            } else {
+                m.csi = m.reg(bar, 0x64);
+                m.regs.insert((bar, off), value & !(1 << 31));
+            }
+        }
+        if off == 0xb8 && m.phy_stuck {
+            return;
         }
         if off == 0x80 || off == 0xb8 {
             let addr = if off == 0xb8 {
@@ -469,6 +508,11 @@ fn write(bar: u64, off: u64, value: u32, width: usize) {
                         }
                     } else {
                         m.rtl_phy_reset_reads -= 1;
+                    }
+                }
+                if off == 0xb8 && addr == 0xa400 && !m.an_restart_stuck {
+                    if let Some(bmcr) = m.ocp.get_mut(&addr) {
+                        *bmcr &= !0x0200;
                     }
                 }
                 let data = u32::from(*m.ocp.get(&addr).unwrap_or(&0));
@@ -551,6 +595,46 @@ extern "C" fn narf_dma_free(_: u64, handle: u64) -> i32 {
     0
 }
 #[unsafe(no_mangle)]
+extern "C" fn narf_msix_enable(_: u64) -> i32 {
+    if MODEL.lock().unwrap().msix_missing {
+        -95
+    } else {
+        0
+    }
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn narf_msix_claim(_: u64, vector: *mut u16) -> i32 {
+    // SAFETY: caller provides a live output.
+    unsafe { vector.write(80) };
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_irq_mask_on_entry(_: u64, vector: u16, bar: u64, off: u64) -> i32 {
+    assert_eq!(vector, 80);
+    MODEL.lock().unwrap().irq_mask = Some((bar, off));
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_spawn_irq_poller(_: u64, vector: u16, cb: usize, _: u64) -> i32 {
+    assert_eq!(vector, 80);
+    let mut m = MODEL.lock().unwrap();
+    m.irq = true;
+    m.budgeted = true;
+    m.poll = cb;
+    0
+}
+#[unsafe(no_mangle)]
+extern "C" fn narf_netif_set_rx_drain(_: u64, _: u32, cb: usize) -> i32 {
+    MODEL.lock().unwrap().drain = cb;
+    0
+}
+pub fn drain(token: u64) -> i32 {
+    let cb = MODEL.lock().unwrap().drain;
+    // SAFETY: callback is registered with this exact KABI signature.
+    let cb: extern "C" fn(u64) -> i32 = unsafe { core::mem::transmute(cb) };
+    cb(token)
+}
+#[unsafe(no_mangle)]
 extern "C" fn narf_spawn_poller(_: u64, cb: usize, _: u64) -> i32 {
     MODEL.lock().unwrap().poll = cb;
     0
@@ -620,13 +704,25 @@ extern "C" fn narf_netif_set_link(_: u64, _: u32, c: u32) -> i32 {
     0
 }
 #[unsafe(no_mangle)]
-unsafe extern "C" fn narf_netif_rx(_: u64, _: u32, p: *mut u8, n: usize) -> i32 {
+extern "C" fn narf_netif_set_link_info(_: u64, _: u32, c: u32, speed: u32, duplex: u32) -> i32 {
+    let mut m = MODEL.lock().unwrap();
+    m.carrier = c != 0;
+    m.speed = if c != 0 { speed } else { 0 };
+    m.duplex = if c != 0 { duplex } else { 0 };
+    0
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn narf_netif_rx(token: u64, _: u32, p: *mut u8, n: usize) -> i32 {
     MODEL
         .lock()
         .unwrap()
         .rx
         // SAFETY: the driver supplies n live frame bytes; the model copies them before returning.
         .push(unsafe { core::slice::from_raw_parts(p, n) }.to_vec());
+    let nested = core::mem::take(&mut MODEL.lock().unwrap().nested_drain);
+    if nested {
+        assert_eq!(drain(token), 1, "synchronous nested RX wait stalled");
+    }
     0
 }
 #[unsafe(no_mangle)]

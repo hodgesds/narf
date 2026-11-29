@@ -828,6 +828,37 @@ kernel_abi! {
         narf_bus::driver_match::module_spawn_budgeted_poller(crate::symbols::current_execution_id().0, dev, callback, cookie)
     }
 
+    /// IRQ-woken budgeted poller with a 100-ms watchdog fallback.
+    /// # Safety
+    /// callback has the same signature/lifetime as narf_spawn_poller.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_spawn_irq_poller(dev: u64, vector: u16, callback: usize, cookie: u64) -> i32 {
+        if callback == 0 { return -22; }
+        // SAFETY: caller supplies the registered module callback signature.
+        let callback: narf_bus::ModuleCallbackFn = unsafe { core::mem::transmute(callback) };
+        narf_bus::driver_match::module_spawn_irq_poller(crate::symbols::current_execution_id().0, dev, vector, callback, cookie)
+    }
+
+    /// Clear a validated device mask register in the hard IRQ stub.
+    /// # Safety
+    /// offset names a 32-bit interrupt-mask register where zero masks delivery.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_irq_mask_on_entry(dev: u64, vector: u16, bar: u64, offset: u64) -> i32 {
+        narf_bus::driver_match::module_irq_mask_on_entry(crate::symbols::current_execution_id().0, dev, vector, bar, offset)
+    }
+
+    /// Packet-only, nonblocking callback for synchronous network waits.
+    /// # Safety
+    /// Callback must not wait, configure PHY/firmware or reset hardware. It
+    /// returns 1 on packet progress, 0 otherwise, and remains valid until unload.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_rx_drain(dev: u64, ifindex: u32, callback: usize) -> i32 {
+        if callback == 0 { return -22; }
+        // SAFETY: caller promises the ModuleCallbackFn signature/lifetime.
+        let callback: narf_bus::ModuleCallbackFn = unsafe { core::mem::transmute(callback) };
+        narf_bus::driver_match::module_netif_set_rx_drain(crate::symbols::current_execution_id().0, dev, ifindex, callback)
+    }
+
     // ── Device datapath: identity, plain MSI, ASPM, mapped DMA ──────────
     //
     // What a PCIe driver with its own interrupt and ring programming needs
@@ -1194,6 +1225,16 @@ kernel_abi! {
         if carrier > 1 { return -22; }
         let owner = crate::symbols::current_execution_id().0;
         narf_bus::driver_match::module_netif_set_link(owner, dev, ifindex, carrier != 0)
+    }
+
+    /// Publish negotiated link; speed zero and duplex zero mean unknown.
+    /// Duplex is 1 for half, 2 for full. Down clears both metadata values.
+    /// # Safety
+    /// The kernel validates module, device and interface ownership.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_link_info(dev: u64, ifindex: u32, carrier: u32, speed: u32, duplex: u32) -> i32 {
+        if carrier > 1 { return -22; }
+        narf_bus::driver_match::module_netif_set_link_info(crate::symbols::current_execution_id().0, dev, ifindex, carrier != 0, speed, duplex)
     }
 
     /// Enable FIFO TX backpressure. TX callbacks must only copy/enqueue;

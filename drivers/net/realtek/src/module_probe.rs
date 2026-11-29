@@ -5,7 +5,7 @@ use crate::{
 };
 use alloc::sync::Arc;
 
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 struct Nic {
     device: BusDevice,
     controller: Arc<rtl8125::RtlNic>,
@@ -14,6 +14,36 @@ struct Nic {
     firmware_deadline: platform::time::Deadline,
     next_attempt: platform::Lock<Option<platform::time::Deadline>>,
     tx_errors: AtomicU32,
+    irq: Option<u16>,
+    servicing: AtomicBool,
+}
+struct ServiceGuard<'a>(&'a AtomicBool);
+impl Drop for ServiceGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+impl Nic {
+    fn enter_service(&self) -> Option<ServiceGuard<'_>> {
+        self.servicing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| ServiceGuard(&self.servicing))
+    }
+    fn receive_one(&self) -> bool {
+        let Some(mut frame) = self.controller.receive() else {
+            return false;
+        };
+        if !frame.is_empty() {
+            network::deliver(self.device.token, &mut frame);
+        }
+        true
+    }
+    fn complete_tx(&self) -> Result<bool, i32> {
+        let completion = self.controller.reclaim_tx();
+        network::tx_complete(self.device.token, completion.packets, completion.bytes)?;
+        Ok(completion.stalled)
+    }
 }
 impl network::Nic for Nic {
     fn transmit(&self, frame: &[u8]) -> Result<(), i32> {
@@ -37,6 +67,32 @@ impl network::Nic for Nic {
                 }
                 -5
             })
+    }
+    fn irq_vector(&self) -> Option<u16> {
+        self.irq
+    }
+    fn mask_irq(&self) {
+        self.controller.mask_interrupts();
+    }
+    fn rearm_irq(&self) -> bool {
+        self.state.load(Ordering::Acquire) == 1 && self.controller.rearm_interrupts()
+    }
+    fn drain_rx(&self) -> bool {
+        if self.state.load(Ordering::Acquire) != 1 {
+            return false;
+        }
+        // Completion is short and nonblocking. A concurrent recovery owns
+        // servicing and the receiver's own gate excludes DMA ring access.
+        if let Some(_service) = self.enter_service() {
+            if self.complete_tx().is_err() {
+                self.controller.mask_interrupts();
+                self.state.store(2, Ordering::Release);
+                let _ = network::tx_quiesce(self.device.token);
+                let _ = network::tx_reset(self.device.token, false);
+                return false;
+            }
+        }
+        self.receive_one()
     }
     fn tx_ring_len(&self) -> Option<u32> {
         Some(rtl8125::RING_LEN as u32)
@@ -68,18 +124,23 @@ impl network::Nic for Nic {
         if self.state.load(Ordering::Acquire) != 1 {
             return false;
         }
-        let completed = self.controller.reclaim_tx();
-        if network::tx_complete(self.device.token, completed.packets, completed.bytes).is_err() {
+        let Some(service) = self.enter_service() else {
+            return true;
+        };
+        let completed = self.complete_tx();
+        if completed.is_err() {
             let _ = network::tx_quiesce(self.device.token);
             let _ = network::tx_reset(self.device.token, false);
             self.state.store(2, Ordering::Release);
             return false;
         }
         let isr = self.controller.ack_isr();
-        if completed.stalled || isr & (1 << 15) != 0 {
+        // Linux only treats SYSErr as actionable on the old VER_02..06.
+        // RTL8125B uses the TX watchdog; unknown causes are acknowledged.
+        if completed == Ok(true) {
             narf_module_rt::printkln!(
                 "rtl8125: recovering TX/MAC (stalled={}, ISR={isr:#x})",
-                completed.stalled
+                completed == Ok(true)
             );
             let quiesced = network::tx_quiesce(self.device.token);
             let recovered = quiesced.is_ok()
@@ -97,21 +158,44 @@ impl network::Nic for Nic {
             }
             narf_module_rt::printkln!("rtl8125: MAC recovery complete");
         }
-        // A per-callback bound prevents a continuously busy link starving boot.
+        let previous = self.controller.link_info();
+        match self.controller.poll_link(isr & (1 << 5) != 0) {
+            Ok(link) if link != previous => narf_module_rt::printkln!(
+                "rtl8125: PHY {:?}, {} Mbps, full={}, pause rx/tx={}/{}, EEE={}",
+                link.phase,
+                link.speed_mbps,
+                link.full_duplex,
+                link.rx_pause,
+                link.tx_pause,
+                link.tx_lpi
+            ),
+            Err(error) if previous.phase != rtl8125::LinkPhase::Fault => {
+                narf_module_rt::printkln!("rtl8125: PHY link read failed: {error:?}")
+            }
+            _ => {}
+        }
+        drop(service);
+        // Release service before stack delivery: a synchronous kernel wait
+        // may drain this same ring and reclaim TX on this CPU.
         for _ in 0..64 {
-            let Some(mut frame) = self.controller.receive() else {
+            if !self.receive_one() {
                 return false;
-            };
-            // The shared receive path strips FCS and returns an empty buffer
-            // for a consumed invalid descriptor. Keep draining those drops.
-            if !frame.is_empty() {
-                network::deliver(self.device.token, &mut frame);
             }
         }
         true
     }
     fn link_up(&self) -> bool {
-        self.state.load(Ordering::Acquire) == 1 && self.controller.phy_status() & 2 != 0
+        self.state.load(Ordering::Acquire) == 1
+            && self.controller.link_info().carrier()
+            && self.controller.phy_status() & 2 != 0
+    }
+    fn link_details(&self) -> (u32, u32) {
+        let info = self.controller.link_info();
+        if !info.carrier() {
+            (0, 0)
+        } else {
+            (info.speed_mbps, if info.full_duplex { 2 } else { 1 })
+        }
     }
     fn failed(&self) -> bool {
         self.state.load(Ordering::Acquire) == 2 || self.controller.module_access_failed()
@@ -133,6 +217,16 @@ fn bring_up(token: u64) -> Result<(), i32> {
     // SAFETY: this probe owns the device context and both DMA and BAR grants.
     let controller = unsafe { rtl8125::RtlNic::bring_up(&device) }.map_err(|_| -5)?;
     let mac = controller.mac;
+    let irq = match controller.claim_module_irq() {
+        Ok(vector) => {
+            narf_module_rt::printkln!("rtl8125: MSI-X vector {vector}, IRQ-driven poll");
+            Some(vector)
+        }
+        Err(error) => {
+            narf_module_rt::printkln!("rtl8125: IRQ setup unavailable ({error}); using polling");
+            None
+        }
+    };
     network::publish(
         device,
         mac,
@@ -143,6 +237,8 @@ fn bring_up(token: u64) -> Result<(), i32> {
             firmware_deadline: platform::time::Deadline::after_ms(60_000),
             next_attempt: platform::Lock::new(None),
             tx_errors: AtomicU32::new(0),
+            irq,
+            servicing: AtomicBool::new(false),
         }),
     )
 }

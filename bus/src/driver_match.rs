@@ -30,6 +30,12 @@ pub use module_tx::{
     module_netif_tx_reset,
 };
 
+#[path = "module_poll.rs"]
+mod module_poll;
+pub use module_poll::{
+    module_irq_mask_on_entry, module_netif_set_rx_drain, module_spawn_irq_poller,
+};
+
 use narf_capabilities::{Cap, CapError, CapOp, Grant, Write};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -970,6 +976,7 @@ struct ModuleIrq {
     callback: Option<ModuleCallbackFn>,
     cookie: u64,
     callback_id: u64,
+    mask: Option<(u64, u64)>,
 }
 
 #[derive(Copy, Clone)]
@@ -984,13 +991,32 @@ struct ModuleNetIface {
     ifindex: u32,
     tx_callback: ModuleTxCallback,
     tx_queue: Option<alloc::sync::Arc<module_tx::ModuleTxQueue>>,
+    rx_drain: Option<ModuleCallbackFn>,
 }
 
 const MODULE_IRQ_HANDLER_NAME: &str = "module-msix";
 
-fn module_irq_claim_stub(_cookie: u64) -> narf_interrupts::IrqStatus {
-    // Dispatch has already advanced fire_count and woken waiters. Module code
-    // is deliberately deferred to a normal executor task.
+fn module_irq_claim_stub(cookie: u64) -> narf_interrupts::IrqStatus {
+    // No module text in hard IRQ context. Optional validated device-mask
+    // writes suppress further interrupts until the task finishes its budget.
+    let Some(vector) = narf_lib::context::current_irq_vector() else {
+        return narf_interrupts::IrqStatus::None;
+    };
+    let contexts = DEVICE_CTXS.lock();
+    if let Some(ctx) = contexts.iter().find(|ctx| ctx.token == cookie) {
+        for irq in ctx.irqs.iter().filter(|irq| irq.vector == vector) {
+            if let Some((bar, offset)) = irq.mask {
+                if let Some(mmio) = ctx.bars.get(bar as usize - 1) {
+                    let _ = ctx.cap.invoke(DeviceOp(|| {
+                        // SAFETY: mask registration validated this live BAR/range.
+                        unsafe {
+                            mmio.write32(offset, 0);
+                        }
+                    }));
+                }
+            }
+        }
+    }
     narf_interrupts::IrqStatus::Handled
 }
 
@@ -1939,6 +1965,7 @@ pub fn module_msix_claim(owner: u64, token: u64) -> Result<u16, i32> {
         callback: None,
         cookie: 0,
         callback_id: 0,
+        mask: None,
     });
     ctx.msix = Some(table);
     Ok(vector as u16)
@@ -2016,6 +2043,13 @@ fn clear_poller(owner: u64, token: u64, callback_id: u64) {
     };
     if ctx.poller.map(|p| p.callback_id) == Some(callback_id) {
         ctx.poller = None;
+        for irq in &mut ctx.irqs {
+            if irq.callback_id == callback_id {
+                irq.callback = None;
+                irq.cookie = 0;
+                irq.callback_id = 0;
+            }
+        }
     }
 }
 
@@ -2254,6 +2288,7 @@ pub fn module_msi_enable(owner: u64, token: u64, want: u16) -> Result<ModuleMsiG
             callback: None,
             cookie: 0,
             callback_id: 0,
+            mask: None,
         });
     }
     ctx.msi = Some(cfg);
@@ -2479,7 +2514,7 @@ pub fn module_dma_alloc_mapped(
 /// polls immediately, then roughly every 1 ms while the callback returns zero.
 /// A non-zero return retires the poller.
 pub fn module_spawn_poller(owner: u64, token: u64, callback: ModuleCallbackFn, cookie: u64) -> i32 {
-    spawn_poller(owner, token, callback, cookie, false)
+    spawn_poller(owner, token, callback, cookie, false, None)
 }
 
 /// Budgeted variant: 1 yields and polls again, 0 sleeps 1 ms; other values stop.
@@ -2489,7 +2524,7 @@ pub fn module_spawn_budgeted_poller(
     callback: ModuleCallbackFn,
     cookie: u64,
 ) -> i32 {
-    spawn_poller(owner, token, callback, cookie, true)
+    spawn_poller(owner, token, callback, cookie, true, None)
 }
 
 fn spawn_poller(
@@ -2498,6 +2533,7 @@ fn spawn_poller(
     callback: ModuleCallbackFn,
     cookie: u64,
     budgeted: bool,
+    irq: Option<u8>,
 ) -> i32 {
     let callback_id = {
         let mut g = DEVICE_CTXS.lock();
@@ -2509,6 +2545,17 @@ fn spawn_poller(
         }
         if ctx.poller.is_some() {
             return -16;
+        }
+        if let Some(vector) = irq {
+            let Some(claim) = ctx.irqs.iter_mut().find(|i| i.vector == vector) else {
+                return -22;
+            };
+            if claim.callback.is_some() {
+                return -16;
+            }
+            claim.callback = Some(callback);
+            claim.cookie = cookie;
+            claim.callback_id = ctx.next_callback_id;
         }
         let callback_id = ctx.next_callback_id;
         ctx.next_callback_id = ctx.next_callback_id.saturating_add(1);
@@ -2525,6 +2572,14 @@ fn spawn_poller(
             if !poller_is_live(owner, token, callback, cookie, callback_id) {
                 return;
             }
+            let observed = irq.map(narf_interrupts::fire_count);
+            // fire_count increments before the device's hard mask handler.
+            // Yield until a previously observed dispatch finishes; otherwise
+            // it could mask the NIC after this callback has rearmed it.
+            if irq.is_some_and(|v| narf_interrupts::dispatch::in_flight(v) != 0) {
+                narf_scheduler::yield_now().await;
+                continue;
+            }
             let result = call_module_callback(owner, callback, cookie);
             record_callback_result(
                 owner,
@@ -2539,7 +2594,17 @@ fn spawn_poller(
                 clear_poller(owner, token, callback_id);
                 return;
             }
-            narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
+            if let Some(vector) = irq {
+                // Construct the wait before rechecking the pre-poll counter:
+                // neither an IRQ during rearm nor during waiter setup is lost.
+                let wait =
+                    narf_interrupts::wait_for_irq_until(vector, narf_time::Deadline::after_ms(100));
+                if Some(narf_interrupts::fire_count(vector)) == observed {
+                    let _ = wait.await;
+                }
+            } else {
+                narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
+            }
         }
     });
     0
@@ -2684,6 +2749,7 @@ fn module_netif_register_inner(
         ifindex,
         tx_callback,
         tx_queue: None,
+        rx_drain: None,
     });
     Ok(ifindex)
 }
@@ -2754,6 +2820,25 @@ pub fn module_netif_name(owner: u64, token: u64, ifindex: u32) -> Option<alloc::
 /// Publish carrier for exactly this module-owned device/interface.
 /// Administrative interface state is unchanged.
 pub fn module_netif_set_link(owner: u64, token: u64, ifindex: u32, carrier: bool) -> i32 {
+    module_netif_set_link_info(owner, token, ifindex, carrier, 0, 0)
+}
+
+/// Publish negotiated speed/duplex. Zero means unknown; duplex 1=half, 2=full.
+pub fn module_netif_set_link_info(
+    owner: u64,
+    token: u64,
+    ifindex: u32,
+    carrier: bool,
+    speed: u32,
+    duplex: u32,
+) -> i32 {
+    let duplex = match duplex {
+        0 => None,
+        1 => Some(narf_net::iface::LinkDuplex::Half),
+        2 => Some(narf_net::iface::LinkDuplex::Full),
+        _ => return -22,
+    };
+
     let (cap, name) = {
         let contexts = DEVICE_CTXS.lock();
         let Some(ctx) = contexts
@@ -2772,7 +2857,12 @@ pub fn module_netif_set_link(owner: u64, token: u64, ifindex: u32, carrier: bool
         (ctx.cap, iface.name.clone())
     };
     match cap.invoke(DeviceOp(|| {
-        narf_net::iface::set_link_metadata(&name, carrier, None, None)
+        narf_net::iface::set_link_metadata(
+            &name,
+            carrier,
+            (carrier && speed != 0).then_some(speed),
+            if carrier { duplex } else { None },
+        )
     })) {
         Ok(true) => 0,
         Ok(false) => -19,

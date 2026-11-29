@@ -528,6 +528,14 @@ pub fn module_spawn_poller(
 /// Return 1 to yield/re-poll, 0 to sleep 1 ms, otherwise retire.
 /// The original module_spawn_poller keeps its nonzero-means-stop contract.
 pub fn module_spawn_budgeted_poller(owner: u64, dev: u64, callback: ModuleCallbackFn, cookie: u64) -> i32;
+/// Budgeted task polling on a claimed vector, with a 100-ms fallback.
+pub fn module_spawn_irq_poller(owner: u64, dev: u64, vector: u16, callback: ModuleCallbackFn, cookie: u64) -> i32;
+/// Clear a validated, aligned 32-bit BAR mask register in the hard handler.
+pub fn module_irq_mask_on_entry(owner: u64, dev: u64, vector: u16, bar: u64, offset: u64) -> i32;
+/// Packet-only synchronous drain, called through the lifecycle/domain gate.
+pub fn module_netif_set_rx_drain(owner: u64, dev: u64, ifindex: u32, callback: ModuleCallbackFn) -> i32;
+/// Zero speed/duplex means unknown; duplex 1=half, 2=full; down clears both.
+pub fn module_netif_set_link_info(owner: u64, dev: u64, ifindex: u32, carrier: bool, speed: u32, duplex: u32) -> i32;
 /// Opt into nonblocking FIFO copy TX; ring_len in 3..=4096, capacity ring_len-1.
 pub fn module_netif_enable_tx_queue(owner: u64, dev: u64, ifindex: u32, ring_len: u32) -> i32;
 pub fn module_netif_tx_complete(owner: u64, dev: u64, ifindex: u32, packets: u32, bytes: u64) -> i32;
@@ -565,6 +573,25 @@ pub type ModuleContextRetiredHook = fn(owner: u64, token: u64);
 pub fn set_module_context_retired_hook(hook: ModuleContextRetiredHook);
 pub fn module_context_retired(owner: u64, token: u64);
 ```
+
+IRQ pollers reserve the claimed vector's callback slot and the device's single
+poller slot together. Return 1 yields and repolls; 0 waits for an IRQ or the
+100-ms fallback; any other value retires both callback reservations. The
+kernel compares a pre-poll IRQ counter after creating the wait, and defers a
+poll if an already-observed hard handler is still in flight. This prevents
+lost notifications and rearming ahead of the hard mask write. No module code
+runs in hard IRQ context. The optional mask registration validates the live
+capability, claimed vector, BAR handle, alignment and full four-byte range.
+
+The RX drain hook survives as kernel code but looks up only live device
+contexts. It snapshots callback/capability information, drops the registry
+lock, then enters the module lifecycle/domain gate. Removed contexts are no
+longer dispatched; a copied callback racing unload is rejected by the gate.
+Drains may reclaim TX and copy/deliver RX, but must not run firmware, reset,
+PHY transactions or hardware waits. Modules serialize completion/reset and
+release that exclusion before delivering RX, so a synchronous network wait
+inside delivery can drain again. Link metadata validates owner, capability
+and ifindex and never changes administrative IFF_UP.
 
 The queued-TX opt-in validates owner, device capability and ifindex for
 every operation, attaches `TxBackpressure`, and retains connection charges

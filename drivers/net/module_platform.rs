@@ -60,6 +60,16 @@ mod module {
             pub fn narf_dma_free(dev: u64, handle: u64) -> i32;
             pub fn narf_dma_retain_on_teardown(dev: u64, retain: u32) -> i32;
             pub fn narf_spawn_poller(dev: u64, callback: usize, cookie: u64) -> i32;
+            pub fn narf_msix_enable(dev: u64) -> i32;
+            pub fn narf_msix_claim(dev: u64, vector: *mut u16) -> i32;
+            pub fn narf_irq_mask_on_entry(dev: u64, vector: u16, bar: u64, offset: u64) -> i32;
+            pub fn narf_spawn_irq_poller(
+                dev: u64,
+                vector: u16,
+                callback: usize,
+                cookie: u64,
+            ) -> i32;
+            pub fn narf_netif_set_rx_drain(dev: u64, ifindex: u32, callback: usize) -> i32;
             pub fn narf_spawn_budgeted_poller(dev: u64, callback: usize, cookie: u64) -> i32;
             pub fn narf_netif_enable_tx_queue(dev: u64, ifindex: u32, ring_len: u32) -> i32;
             pub fn narf_netif_tx_complete(dev: u64, ifindex: u32, packets: u32, bytes: u64) -> i32;
@@ -70,6 +80,13 @@ mod module {
                 mac: *const u8,
                 tx: usize,
                 ifindex: *mut u32,
+            ) -> i32;
+            pub fn narf_netif_set_link_info(
+                dev: u64,
+                ifindex: u32,
+                carrier: u32,
+                speed: u32,
+                duplex: u32,
             ) -> i32;
             pub fn narf_netif_set_link(dev: u64, ifindex: u32, carrier: u32) -> i32;
             pub fn narf_netif_rx(dev: u64, ifindex: u32, frame: *mut u8, len: usize) -> i32;
@@ -96,6 +113,7 @@ mod module {
         pub token: u64,
         pub vendor: u16,
         pub device: u16,
+        pub function: u8,
     }
 
     impl BusDevice {
@@ -107,6 +125,7 @@ mod module {
                 token,
                 vendor: u16::from_le_bytes([id[0], id[1]]),
                 device: u16::from_le_bytes([id[2], id[3]]),
+                function: id[15] & 7,
             })
         }
 
@@ -182,6 +201,25 @@ mod module {
         let mut len = 0;
         // SAFETY: live device/BAR handles and writable local output.
         (unsafe { ffi::narf_bar_len(region.dev, region.bar, &mut len) } == 0).then_some(len)
+    }
+
+    impl MmioRegion {
+        pub fn claim_irq(&self, mask_offset: u64) -> Result<u16, i32> {
+            let mut vector = 0;
+            // SAFETY: this live device owns the BAR and output; interrupts are
+            // masked at the NIC until the task poller has been registered.
+            unsafe {
+                result(ffi::narf_msix_enable(self.dev))?;
+                result(ffi::narf_msix_claim(self.dev, &mut vector))?;
+                result(ffi::narf_irq_mask_on_entry(
+                    self.dev,
+                    vector,
+                    self.bar,
+                    mask_offset,
+                ))?;
+            }
+            Ok(vector)
+        }
     }
 
     /// # Safety
@@ -375,7 +413,20 @@ pub mod network {
         fn tx_ring_len(&self) -> Option<u32> {
             None
         }
+        fn irq_vector(&self) -> Option<u16> {
+            None
+        }
+        fn rearm_irq(&self) -> bool {
+            false
+        }
+        fn mask_irq(&self) {}
+        fn drain_rx(&self) -> bool {
+            false
+        }
         fn link_up(&self) -> bool;
+        fn link_details(&self) -> (u32, u32) {
+            (0, 0)
+        }
         fn failed(&self) -> bool;
     }
     struct Bound {
@@ -385,6 +436,7 @@ pub mod network {
         polling: AtomicBool,
         transmitting: AtomicBool,
         carrier: AtomicBool,
+        draining: AtomicBool,
     }
     static DEVICES: Lock<Vec<Arc<Bound>>> = Lock::new(Vec::new());
     fn lookup(token: u64) -> Option<Arc<Bound>> {
@@ -416,6 +468,7 @@ pub mod network {
                 &mut ifindex,
             )
         })?;
+        let irq = nic.irq_vector();
         let ring_len = nic.tx_ring_len();
         if let Some(len) = ring_len {
             // SAFETY: Nic's opt-in promises the nonblocking FIFO contract.
@@ -431,10 +484,24 @@ pub mod network {
             polling: AtomicBool::new(false),
             transmitting: AtomicBool::new(false),
             carrier: AtomicBool::new(carrier),
+            draining: AtomicBool::new(false),
         }));
+        if ring_len.is_some() {
+            // SAFETY: drain only moves packets; firmware/recovery stay in poll.
+            result(unsafe {
+                ffi::narf_netif_set_rx_drain(device.token, ifindex, drain as *const () as usize)
+            })?;
+        }
         // SAFETY: static poll callback and device token remain valid until the kernel drains upcalls.
         result(unsafe {
-            if ring_len.is_some() {
+            if let Some(vector) = irq {
+                ffi::narf_spawn_irq_poller(
+                    device.token,
+                    vector,
+                    poll as *const () as usize,
+                    device.token,
+                )
+            } else if ring_len.is_some() {
                 ffi::narf_spawn_budgeted_poller(
                     device.token,
                     poll as *const () as usize,
@@ -483,6 +550,7 @@ pub mod network {
         let Some(_busy) = enter(&device.polling) else {
             return 0;
         };
+        device.nic.mask_irq();
         if device.nic.failed() {
             if device.nic.tx_ring_len().is_some() {
                 let _ = tx_quiesce(token);
@@ -498,8 +566,11 @@ pub mod network {
         }
         let more = device.nic.poll_budget();
         let carrier = device.nic.link_up();
+        let (speed, duplex) = device.nic.link_details();
         // SAFETY: KABI validates the interface against this device and owner.
-        let result = unsafe { ffi::narf_netif_set_link(token, device.ifindex, u32::from(carrier)) };
+        let result = unsafe {
+            ffi::narf_netif_set_link_info(token, device.ifindex, u32::from(carrier), speed, duplex)
+        };
         if result == 0 && device.carrier.swap(carrier, Ordering::Relaxed) != carrier {
             narf_module_rt::printkln!(
                 "module-net: ifindex={} carrier {}",
@@ -507,7 +578,19 @@ pub mod network {
                 if carrier { "up" } else { "down" }
             );
         }
-        i32::from(more)
+        i32::from(more || device.nic.rearm_irq())
+    }
+    extern "C" fn drain(token: u64) -> i32 {
+        let Some(device) = lookup(token) else {
+            return 0;
+        };
+        let Some(_guard) = enter(&device.draining) else {
+            return 0;
+        };
+        if device.nic.failed() {
+            return 0;
+        }
+        i32::from(device.nic.drain_rx())
     }
     #[allow(dead_code)] // Shared with modules that have not opted into queued TX.
     pub fn tx_complete(token: u64, packets: u32, bytes: u64) -> Result<(), i32> {
