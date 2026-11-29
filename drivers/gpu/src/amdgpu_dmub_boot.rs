@@ -689,7 +689,7 @@ impl Loader {
         }
         .map_err(Error::Memory)?;
         // SAFETY: caller supplies the complete inventory and owns the remainder.
-        let pool = unsafe { plan.into_pool() }.map_err(Error::Memory)?;
+        let pool = unsafe { plan.into_display_pool(&authority) }.map_err(Error::Memory)?;
         // SAFETY: this pool owns the free ranges; the retained VBIOS and device
         // lifetime/direct-load requirements are inherited from the caller.
         unsafe { Self::new(gpu, authority, &pool, &prepared) }

@@ -38,6 +38,7 @@ pub(crate) fn secure_plan(
             ],
             region6: false,
             dcn30: true,
+            apu: false,
             size: Some(size),
         },
         |reg| regs[reg as usize],
@@ -740,6 +741,116 @@ kernel_test_in!(
     navi22_vram_checks_gmc_dcn_size_and_authority
 );
 
+/// The Raphael boot geometry from Linux on the 7940HX: 2 GiB of UMA,
+/// of which only the first 256 MiB are mapped through the PCI framebuffer BAR.
+fn raphael_vram_initializes_only_an_idle_display_aperture() -> TestResult {
+    use crate::{
+        amdgpu::{ChipInfo, Family, VramInfo, RAPHAEL},
+        amdgpu_discovery::{IpBlock, HW_ID_DCN, HW_ID_GC, MAX_BASE_ADDRS},
+    };
+    const FIELDS: [u32; 3] = [0xf400, 0xf47f, 0x7b8];
+    let mut regs = vec![0; 0x1700];
+    regs[0x16fc] = FIELDS[0];
+    regs[0x16e7] = FIELDS[2];
+    let gpu = AmdGpu {
+        fb_bar: mapping(256 * MIB),
+        regs: MmioRegion {
+            virt: regs.as_mut_ptr() as u64,
+            len: regs.len() as u64 * 4,
+            ..mapping(0)
+        },
+        chip: ChipInfo {
+            vid: 0x1002,
+            did: RAPHAEL,
+            family: Family::Navi2,
+            asic: "raphael",
+            fw_name: "",
+            fw_list: &[],
+            revision: 0,
+            rev_id: 0,
+            mall_size: 0,
+        },
+        vram: VramInfo {
+            base: BAR_BASE,
+            size: 2048 * MIB,
+            visible_size: 256 * MIB,
+        },
+        mode: None,
+        backlight_percent: None,
+        fw_loaded: false,
+        gc_info: None,
+        ip_blocks: [(HW_ID_DCN, 3, 1, 5), (HW_ID_GC, 10, 3, 6)]
+            .map(|(hw_id, major, minor, revision)| IpBlock {
+                hw_id,
+                major,
+                minor,
+                revision,
+                instance: 0,
+                sub_revision: 0,
+                variant: 0,
+                base_addrs: [0; MAX_BASE_ADDRS],
+                num_bases: 3,
+            })
+            .to_vec(),
+        vbios: Some(crate::amdgpu_vbios::tests::with_image(bios())),
+    };
+    let cap = Cap::bootstrap();
+    // SAFETY: exclusive RAM-backed register fixture; no VRAM is dereferenced.
+    let read = |boot| unsafe { Plan::read_optional(&gpu, &cap, boot, &[]) };
+    regs[amdgpu_dmub::Regs::DCN314.cntl as usize] = 1 << 16;
+    if read(None).err() != Some(Error::Busy) {
+        return TestResult::Fail("reprogrammed aperture beneath active DMUB");
+    }
+    regs[amdgpu_dmub::Regs::DCN314.cntl as usize] = 0;
+    let Ok(plan) = read(None) else {
+        return TestResult::Fail("no VRAM on headless firmware boot");
+    };
+    if plan.gpu_base() != 0xf400000000
+        || plan.vram_size() != 2048 * MIB
+        || plan.visible_size() != 256 * MIB
+        || regs[0x475..0x478] != [0; 3]
+    {
+        return TestResult::Fail("wrong MC geometry or read-only plan changed DCN");
+    }
+    // SAFETY: sole fixture owner; all mappings and client state remain stable.
+    if unsafe { plan.into_display_pool(&cap) }.is_err() || regs[0x475..0x478] != FIELDS {
+        return TestResult::Fail("idle DCN did not receive verified GMC framebuffer fields");
+    }
+    // Values read from Raphael's REGION4 after a Linux boot.
+    regs[0x1a1] = ENABLE | 0xffff;
+    regs[0x196] = 0x7fe00000;
+    regs[0x197] = 0xf4;
+    let Ok(plan) = read(None) else {
+        return TestResult::Fail("firmware mailbox alias blocked takeover");
+    };
+    if !plan
+        .protected()
+        .iter()
+        .any(|r| r.owner == Owner::Dmub && r.range == (0x7fe00000..0x7fe10000))
+    {
+        return TestResult::Fail("firmware mailbox alias left allocatable");
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let uma = u64::from(FIELDS[2]) << 24;
+        let Ok(plan) = read(Some(uma + 16 * MIB..uma + 20 * MIB)) else {
+            return TestResult::Fail("CPU UMA GOP framebuffer rejected");
+        };
+        if !plan.protected().iter().any(|r| {
+            r.owner == Owner::BootFramebuffer
+                && r.range.start <= 16 * MIB
+                && r.range.end >= 20 * MIB
+        }) {
+            return TestResult::Fail("GOP UMA alias not retained");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/vram",
+    raphael_vram_initializes_only_an_idle_display_aperture
+);
+
 fn vram_boot_loader_construction_does_not_modify_hardware() -> TestResult {
     use crate::amdgpu::{ChipInfo, Family};
     use crate::amdgpu_discovery::{IpBlock, HW_ID_DCN, MAX_BASE_ADDRS};
@@ -750,6 +861,9 @@ fn vram_boot_loader_construction_does_not_modify_hardware() -> TestResult {
     let mut vram = vec![0xa5u8; 16 * MIB as usize + 4095];
     let aligned = (vram.as_mut_ptr() as u64 + 4095) & !4095;
     let mut regs = registers();
+    regs.resize(0x1700, 0);
+    regs[0x1678] = regs[0x475];
+    regs[0x15a7] = regs[0x477];
     regs[0xca] = 1 << 16; // DMCUB supported fuse
     let before = regs.clone();
     let gpu = AmdGpu {
@@ -773,21 +887,38 @@ fn vram_boot_loader_construction_does_not_modify_hardware() -> TestResult {
             rev_id: 0,
             mall_size: 0,
         },
-        vram: Default::default(),
+        vram: crate::amdgpu::VramInfo {
+            size: 128 * MIB,
+            visible_size: 16 * MIB,
+            base: BAR_BASE,
+        },
         mode: None,
         backlight_percent: None,
         fw_loaded: false,
-        ip_blocks: vec![IpBlock {
-            hw_id: HW_ID_DCN,
-            instance: 0,
-            major: 3,
-            minor: 1,
-            revision: 4,
-            sub_revision: 0,
-            variant: 0,
-            base_addrs: [0; MAX_BASE_ADDRS],
-            num_bases: 3,
-        }],
+        ip_blocks: vec![
+            IpBlock {
+                hw_id: crate::amdgpu_discovery::HW_ID_GC,
+                instance: 0,
+                major: 11,
+                minor: 0,
+                revision: 1,
+                sub_revision: 0,
+                variant: 0,
+                base_addrs: [0; MAX_BASE_ADDRS],
+                num_bases: 1,
+            },
+            IpBlock {
+                hw_id: HW_ID_DCN,
+                instance: 0,
+                major: 3,
+                minor: 1,
+                revision: 4,
+                sub_revision: 0,
+                variant: 0,
+                base_addrs: [0; MAX_BASE_ADDRS],
+                num_bases: 3,
+            },
+        ],
         vbios: Some(crate::amdgpu_vbios::tests::with_image(bios())),
         // Synthetic fixture: no discovery blob, so no GC table.
         gc_info: None,

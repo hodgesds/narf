@@ -10,7 +10,7 @@
 //! `amdgpu_smu_apu_telemetry_tests` beside the fake buffer and the
 //! hand-built metrics tables; this file pins the version-detection
 //! half of the attach (the step that refuses any SMU generation
-//! outside 12 / 13.0.4 by the SMU's own answer).
+//! outside the discovered Renoir/Phoenix IPs and their metrics ABIs).
 
 use crate::amdgpu_smu::{
     detect_version, MockSmu, SmuVersion, MP1_C2PMSG_ARG_REL, MP1_C2PMSG_MSG_REL,
@@ -37,7 +37,7 @@ fn stage_driver_if(smu: &mut MockSmu, mp1_base: u32, driver_if: u32) {
 fn apu_detect_version_phoenix_v13() -> TestResult {
     let mut smu = MockSmu::new();
     stage_driver_if(&mut smu, MP1_BASE, 0x07); // SMU_13_0_4_DRIVER_IF_VERSION
-    match detect_version(&mut smu, MP1_BASE) {
+    match detect_version(&mut smu, MP1_BASE, (13, 0, 4)) {
         Some(SmuVersion::V13) => {}
         _ => return TestResult::Fail("driver-IF 0x07 must detect SMU 13.0.4 (Phoenix)"),
     }
@@ -59,7 +59,7 @@ kernel_test_in!(
 fn apu_detect_version_renoir_v12() -> TestResult {
     let mut smu = MockSmu::new();
     stage_driver_if(&mut smu, MP1_BASE, 0x0F); // SMU12_DRIVER_IF_VERSION
-    match detect_version(&mut smu, MP1_BASE) {
+    match detect_version(&mut smu, MP1_BASE, (12, 0, 0)) {
         Some(SmuVersion::V12) => TestResult::Pass,
         _ => TestResult::Fail("driver-IF 0x0F must detect SMU 12 (Renoir)"),
     }
@@ -70,17 +70,21 @@ kernel_test_in!(
 );
 
 fn apu_detect_version_refuses_smu_13_0_0() -> TestResult {
-    // 0x3D is the SMU 13.0.0 driver-IF version (Navi31 discrete,
-    // `SMU_13_0_0_DRIVER_IF_VERSION`): the attach must refuse it
-    // rather than misreading the chip as Phoenix. Any generation
-    // whose driver-IF is not 0x0F / 0x07 — Raphael answers 5 — is
-    // refused the same way, by the same `None`.
+    for ip in [(13, 0, 0), (13, 0, 5), (14, 0, 0)] {
+        let mut smu = MockSmu::new();
+        // Even a plausible IF reply cannot make a foreign mailbox safe.
+        // On Raphael (13.0.5), opcode 3 would enable GFXOFF.
+        stage_driver_if(&mut smu, MP1_BASE, 0x07);
+        if detect_version(&mut smu, MP1_BASE, ip).is_some() || !smu.writes.is_empty() {
+            return TestResult::Fail("telemetry sent a command to a foreign MP1");
+        }
+    }
     let mut smu = MockSmu::new();
     stage_driver_if(&mut smu, MP1_BASE, SMU_13_0_0_DRIVER_IF_VERSION);
-    match detect_version(&mut smu, MP1_BASE) {
-        None => TestResult::Pass,
-        Some(_) => TestResult::Fail("driver-IF 0x3D must not resolve to an APU SMU version"),
+    if detect_version(&mut smu, MP1_BASE, (13, 0, 11)).is_some() {
+        return TestResult::Fail("incompatible metrics ABI accepted");
     }
+    TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/apu_platform",
@@ -92,7 +96,7 @@ fn apu_detect_version_refuses_silent_smu() -> TestResult {
     // bounded poll gives up, and detect returns None — a SMU that
     // never answers refuses the attach instead of hanging boot.
     let mut smu = MockSmu::new();
-    match detect_version(&mut smu, MP1_BASE) {
+    match detect_version(&mut smu, MP1_BASE, (13, 0, 4)) {
         None => TestResult::Pass,
         Some(_) => TestResult::Fail("a silent SMU must not resolve to any version"),
     }

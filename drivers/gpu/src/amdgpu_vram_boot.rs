@@ -59,7 +59,18 @@ pub struct Plan {
     protected: Vec<Protected>,
     training: Option<Training>,
     secure_dmub: SecureDmub,
+    idle_dchub: Option<IdleDchub>,
 }
+
+/// The display aperture mirror, captured with all display clients stopped.
+#[derive(Debug)]
+struct IdleDchub {
+    regs: MmioRegion,
+    first: u64,
+    before: [u32; 3],
+    after: [u32; 3],
+}
+
 /// Only inherited CW0/CW1 VRAM, permanently excluded by this Plan. Other
 /// protected clients and DMUB's nonsecure windows never authorize firmware.
 #[derive(Clone, Debug)]
@@ -229,7 +240,7 @@ impl Plan {
         let vbios = gpu.vbios.as_ref().ok_or(Error::MissingVbios)?;
         let inherited = crate::amdgpu_platform::boot_clients(gpu, authority)?;
         authority
-            .invoke(ReadOp(|| {
+            .invoke(RegisterOp(|| {
                 // SAFETY: exact discovered banks bounded above, live authority.
                 let fields = unsafe {
                     [
@@ -270,6 +281,7 @@ impl Plan {
                         fields,
                         region6: rdna4.is_some(),
                         dcn30: navi22,
+                        apu: false,
                         // amdgpu_gmc_vram_location: fb_end = fb_start +
                         // mc_vram_size - 1, mc_vram_size from MEMSIZE.
                         // GMC v11 derives the end from MEMSIZE exactly as
@@ -391,24 +403,109 @@ impl Plan {
         }
         let vbios = gpu.vbios.as_ref().ok_or(Error::MissingVbios)?;
         authority
-            .invoke(ReadOp(|| {
-                // SAFETY: bounded register bank, stable readable mapping and live cap.
-                snapshot_with_fields(
+            .invoke(RegisterOp(|| {
+                let read = |reg: u32| {
+                    // SAFETY: bounded DCN bank, stable mapping and live cap.
+                    unsafe { gpu.regs.read32(base + u64::from(reg) * 4) }
+                };
+                let display = [read(0x475), read(0x476), read(0x477)];
+                let apu = gpu.is_apu() && ip.major == 3;
+                let (fields, size) = if apu {
+                    // SAFETY: live PCI authority and stable GC mapping.
+                    (unsafe { apu_fb_fields(gpu)? }, Some(gpu.vram.size))
+                } else {
+                    (display, None)
+                };
+                let layout = SnapshotLayout {
+                    fields,
+                    size,
+                    region6: (ip.major, ip.minor) == (3, 5),
+                    dcn30: false,
+                    apu,
+                };
+                let plan = snapshot_with_layout(
                     gpu.fb_bar,
                     vbios.bytes(),
-                    boot_framebuffer,
+                    boot_framebuffer.clone(),
                     other_clients,
-                    unsafe {
-                        [
-                            gpu.regs.read32(base + 0x475 * 4),
-                            gpu.regs.read32(base + 0x476 * 4),
-                            gpu.regs.read32(base + 0x477 * 4),
-                        ]
-                    },
-                    |reg| unsafe { gpu.regs.read32(base + reg as u64 * 4) },
-                )
+                    layout,
+                    read,
+                );
+                let mut plan = plan.inspect_err(|error| {
+                    use core::fmt::Write;
+                    let _ = writeln!(narf_console::Writer,
+                        "amdgpu: VRAM inventory {error:?}: DCN={display:x?} MC={fields:x?} bytes={:#x} BAR0={:#x}+{:#x} bootfb={boot_framebuffer:x?} active={other_clients:x?}",
+                        gpu.vram.size, gpu.fb_bar.phys.raw(), gpu.fb_bar.len);
+                })?;
+                if apu && display != fields {
+                    // Do not reinterpret inherited surfaces or DMCUB addresses.
+                    // A headless EFI boot can leave these DCN copies unset.
+                    let cntl = read(amdgpu_dmub::Regs::DCN314.cntl);
+                    if display.contains(&u32::MAX) || cntl == u32::MAX {
+                        return Err(Error::Invalid);
+                    }
+                    if !other_clients.is_empty()
+                        || boot_framebuffer.is_some()
+                        || cntl & (1 << 16) != 0
+                        || plan.protected.iter().any(|r| r.owner == Owner::Dmub)
+                    {
+                        use core::fmt::Write;
+                        let _ = writeln!(narf_console::Writer,
+                            "amdgpu: active display owns a different aperture: DCN={display:x?} MC={fields:x?}");
+                        return Err(Error::Busy);
+                    }
+                    plan.idle_dchub = Some(IdleDchub {
+                        regs: gpu.regs,
+                        first: base + 0x475 * 4,
+                        before: display,
+                        after: fields,
+                    });
+                }
+                Ok(plan)
             }))
             .map_err(|_| Error::Revoked)?
+    }
+
+    /// Initialize a headless APU's display copy after the whole inventory has
+    /// succeeded, while the caller still owns the GPU. Linux
+    /// hubbub31_init_dchub_sys_ctx writes these from the GMC aperture.
+    ///
+    /// # Safety
+    /// The caller upholds the exclusive GPU/client inventory contract of
+    /// `into_pool` and supplies the authority for this same PCI function.
+    pub(crate) unsafe fn into_display_pool(
+        mut self,
+        authority: &Cap<BusDeviceCap, Write>,
+    ) -> Result<Pool, Error> {
+        let update = self.idle_dchub.take();
+        // SAFETY: same exclusive ownership contract as into_pool.
+        let pool = unsafe { self.into_pool()? };
+        if let Some(update) = update {
+            authority
+                .invoke(RegisterOp(|| {
+                    let reg = |i: usize| update.first + i as u64 * 4;
+                    // SAFETY: all offsets were bounded by read_optional and the
+                    // caller holds this device quiescent across the handoff.
+                    unsafe {
+                        for (i, old) in update.before.into_iter().enumerate() {
+                            if update.regs.read32(reg(i)) != old {
+                                return Err(Error::Busy);
+                            }
+                        }
+                        for (i, value) in update.after.into_iter().enumerate() {
+                            update.regs.write32(reg(i), value);
+                        }
+                        for (i, value) in update.after.into_iter().enumerate() {
+                            if update.regs.read32(reg(i)) != value {
+                                return Err(Error::Invalid);
+                            }
+                        }
+                    }
+                    Ok(())
+                }))
+                .map_err(|_| Error::Revoked)??;
+        }
+        Ok(pool)
     }
 
     pub fn protected(&self) -> &[Protected] {
@@ -517,8 +614,44 @@ impl Plan {
     }
 }
 
-struct ReadOp<F>(F);
-impl<F: FnOnce() -> T, T> CapOp<BusDeviceCap, Write> for ReadOp<F> {
+/// GC is the source of the physical framebuffer geometry on GMC10/11.
+/// DCN is a consumer and its mirror can be unset before display init.
+pub(crate) unsafe fn apu_fb_fields(gpu: &AmdGpu) -> Result<[u32; 3], Error> {
+    use crate::{amdgpu_discovery as ip, amdgpu_psp_ring::bank};
+    let gc = ip::find_ip(&gpu.ip_blocks, ip::HW_ID_GC, 0).ok_or(Error::Unsupported)?;
+    let version = (gc.major, gc.minor, gc.revision);
+    // gfxhub_v2_1_get_fb_location, gfxhub_v3_0_get_fb_location and
+    // gfxhub_v11_5_0_get_fb_location. Their get_mc_fb_offset uses the same bank.
+    let (first, offset): (u32, u32) = match version {
+        (10, 3, 3 | 6) => (0x16fc, 0x16e7),
+        (11, 0, 1 | 4) => (0x1678, 0x15a7),
+        (11, 5, 0) => (0x167c, 0x15a7),
+        _ => return Err(Error::Unsupported),
+    };
+    let base = bank(gpu, ip::HW_ID_GC, &[version], 0, first).map_err(|_| Error::Unsupported)?;
+    // SAFETY: both registers are inside the discovered GC bank. The caller
+    // holds matching PCI authority during these reads.
+    let (start, offset) = unsafe {
+        (
+            gpu.regs.read32(base + u64::from(first) * 4),
+            gpu.regs.read32(base + u64::from(offset) * 4),
+        )
+    };
+    if start == u32::MAX || offset == u32::MAX || gpu.vram.size == 0 {
+        return Err(Error::Invalid);
+    }
+    let start = start & 0xff_ffff;
+    // Linux amdgpu_gmc_vram_location uses the actual installed memory size,
+    // independent of BAR0 and the inherited (16 MiB granular) TOP.
+    let top = u64::from(start) + ((gpu.vram.size - 1) >> 24);
+    if top > 0xff_ffff {
+        return Err(Error::Invalid);
+    }
+    Ok([start, top as u32, offset & 0xff_ffff])
+}
+
+struct RegisterOp<F>(F);
+impl<F: FnOnce() -> T, T> CapOp<BusDeviceCap, Write> for RegisterOp<F> {
     type Output = T;
     fn execute(self, _: &Cap<BusDeviceCap, Write>) -> Result<T, CapError> {
         Ok((self.0)())
@@ -543,6 +676,7 @@ fn snapshot(
         read,
     )
 }
+#[cfg(feature = "kernel-test")]
 fn snapshot_with_fields(
     mapping: MmioRegion,
     vbios: &[u8],
@@ -560,12 +694,14 @@ fn snapshot_with_fields(
             fields,
             region6: false,
             dcn30: false,
+            apu: false,
             size: None,
         },
         read,
     )
 }
 struct SnapshotLayout {
+    apu: bool,
     fields: [u32; 3],
     region6: bool,
     /// DCN3.0 (dmub_dcn30_setup_windows): CW2..CW7 and REGION4..7 carry
@@ -607,18 +743,28 @@ fn snapshot_with_layout(
         return Err(Error::Invalid);
     }
     let fb_end = if let Some(boot_framebuffer) = boot_framebuffer {
-        let fb_start = boot_framebuffer
-            .start
-            .checked_sub(mapping.phys.raw())
-            .ok_or(Error::Invalid)?;
-        let fb_end = boot_framebuffer
-            .end
-            .checked_sub(mapping.phys.raw())
-            .ok_or(Error::Invalid)?;
-        if fb_start >= fb_end || fb_end > mapping.len {
-            return Err(Error::Invalid);
-        }
-        fb_end
+        // On bare-metal x86 APUs, Linux also uses the CPU physical UMA
+        // aperture at get_mc_fb_offset. GOP can publish either alias.
+        let end_in = |base: u64, len: u64| {
+            if boot_framebuffer.start >= boot_framebuffer.end || boot_framebuffer.start < base {
+                return None;
+            }
+            boot_framebuffer
+                .end
+                .checked_sub(base)
+                .filter(|end| *end <= len)
+        };
+        let bar_end = end_in(mapping.phys.raw(), mapping.len);
+        let uma_end = if layout.apu && cfg!(target_arch = "x86_64") {
+            end_in(fb_offset, vram_size)
+        } else {
+            None
+        };
+        bar_end
+            .into_iter()
+            .chain(uma_end)
+            .max()
+            .ok_or(Error::Invalid)?
     } else {
         0
     };
@@ -628,6 +774,7 @@ fn snapshot_with_layout(
         vram_size,
         protected: Vec::new(),
         training: None,
+        idle_dchub: None,
         secure_dmub: SecureDmub {
             aperture: gpu_base..gpu_end,
             windows: [None, None],
@@ -718,7 +865,13 @@ fn snapshot_with_layout(
         if top & ENABLE == 0 {
             continue;
         }
-        if index != 1 && !(index == 2 && layout.region6) && !layout.dcn30 {
+        let supported = match index {
+            0 => layout.apu,
+            1 => true,
+            2 => layout.region6,
+            _ => false,
+        };
+        if !layout.dcn30 && !supported {
             return Err(Error::Unsupported);
         }
         // linux-lit: 0x196=mmDMCUB_REGION4_OFFSET@dcn; 2=mmDMCUB_REGION5_OFFSET - mmDMCUB_REGION4_OFFSET
@@ -730,7 +883,14 @@ fn snapshot_with_layout(
         // linux-lit: 0xffff=DMCUB_REGION4_OFFSET_HIGH__DMCUB_REGION4_OFFSET_HIGH_MASK@dcn
         // linux-lit: 0xffff_ff00=DMCUB_REGION4_OFFSET__DMCUB_REGION4_OFFSET_MASK@dcn
         let address = ((high & 0xffff) as u64) << 32 | (low & 0xffff_ff00) as u64;
-        plan.protect_dmub(address, (top & ADDRESS_MASK) as u64 + 1)?;
+        let size = u64::from(top & ADDRESS_MASK) + 1;
+        // Firmware can leave REGION4 enabled on Raphael. Only admit that
+        // inherited alias when it names a bounded GPU VRAM allocation.
+        if layout.apu && index == 0 {
+            plan.protect_gpu(Owner::Dmub, address, size)?;
+        } else {
+            plan.protect_dmub(address, size)?;
+        }
     }
     Ok(plan)
 }

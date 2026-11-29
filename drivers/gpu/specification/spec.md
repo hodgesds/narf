@@ -15041,17 +15041,36 @@ pool-relative range permanently, as `amdgpu_bo_create_kernel_at` pins a
 firmware range: it may cover protected ranges (merged with them) but is
 `Busy` over any live or retired reservation and `Invalid` past the pool.
 
-`amdgpu_vram_boot::Plan::read` snapshots the DCN 3.1.x FB base/top/offset through
-live PCI authority and builds a read-only VRAM inventory. It requires the
-bootloader framebuffer's bus-physical byte range and explicit GPU-address
+`amdgpu_smu::detect_version(mmio, mp1_base, mp1_ip)` queries the telemetry
+interface only on MP1 12.0.0/1 or 13.0.4/11 and requires the matching
+Renoir or Phoenix metrics schema. Other IPs receive no metrics probe.
+Raphael's SMU 13.0.5 owner uses its own command and mailbox.
+
+`amdgpu_platform::mapped_console_scanout()` resolves the active DCN surface
+when firmware supplies no GOP descriptor. It requires a running timing
+generator and a latched linear XRGB8888 primary plane in the CPU-visible
+BAR. The returned address is the BAR's kernel mapping plus the GPU surface
+offset. A pending flip, incompatible format, or unmapped extent leaves
+that pipe unavailable to the framebuffer console.
+
+`amdgpu_vram_boot::Plan::read` builds a read-only VRAM inventory through
+live PCI authority. On DCN3 Raphael, Phoenix and Strix APUs, the GPU
+framebuffer base and MC offset come from GFXHUB and the size comes from
+RCC_CONFIG_MEMSIZE. The PCI BAR still bounds CPU allocations. An x86
+bootloader framebuffer may also address UMA through the MC physical alias.
+If a headless boot leaves the three DCN framebuffer registers stale, the
+display owner installs and verifies the GMC aperture after inventory and
+before any firmware load. It refuses a conflicting live firmware display. It requires
+the bootloader framebuffer's bus-physical byte range and explicit GPU-address
 ranges for other clients. It retains the entire framebuffer prefix (at least
 Linux's 9 MiB VGA reservation), the VBIOS FirmwareInfo v3.4/v3.5 tail, the
 discovery tail, VRAMUsage v2.1/v2.2 firmware/driver ranges, and existing
 supported DMCUB windows. FirmwareInfo and the master directory revision must
 be known; missing or unsupported metadata, SR-IOV reservation modes, invalid
 translations and all-ones register reads fail closed. Unsupported active
-CW2/CW7 and Region4/6 layouts also reject provisioning. CW0/1 addresses use
-the inverse MC translation; other supported windows use GPU addresses.
+CW2/CW7 and unsupported Region4/6 layouts also reject provisioning. DCN3 APUs
+retain the firmware Region4 mailbox alias and DCN3.5 Region6 shared state.
+CW0/1 addresses use the inverse MC translation; other supported windows use GPU addresses.
 
 The plan preserves full-aperture offsets even when BAR0 is smaller than VRAM.
 `Plan::into_pool` clips exclusions to the visible mapping before allocation.
