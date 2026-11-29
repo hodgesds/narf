@@ -290,6 +290,7 @@ impl Plan {
                         // Navi3 arm takes the size like the Navi22 one.
                         size: (navi22 || rdna3.is_some()).then_some(gpu.vram.size),
                     },
+                    &mut InventoryCheck::Aperture,
                     // SAFETY: DCN bank bounds every window register read.
                     |reg| unsafe { gpu.regs.read32(dcn + reg as u64 * 4) },
                 )?;
@@ -423,19 +424,23 @@ impl Plan {
                     dcn30: false,
                     apu,
                 };
+                let mut check = InventoryCheck::Aperture;
                 let plan = snapshot_with_layout(
                     gpu.fb_bar,
                     vbios.bytes(),
                     boot_framebuffer.clone(),
                     other_clients,
                     layout,
+                    &mut check,
                     read,
                 );
                 let mut plan = plan.inspect_err(|error| {
                     use core::fmt::Write;
-                    let _ = writeln!(narf_console::Writer,
-                        "amdgpu: VRAM inventory {error:?}: DCN={display:x?} MC={fields:x?} bytes={:#x} BAR0={:#x}+{:#x} bootfb={boot_framebuffer:x?} active={other_clients:x?}",
-                        gpu.vram.size, gpu.fb_bar.phys.raw(), gpu.fb_bar.len);
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "amdgpu: VRAM inventory {error:?} at {check:x?}: DCN={display:x?} MC={fields:x?} bytes={:#x} BAR0={:#x}+{:#x} mapped={:#x} bootfb={boot_framebuffer:x?} active={other_clients:x?}",
+                        gpu.vram.size, gpu.fb_bar.phys.raw(), gpu.fb_bar.len, gpu.fb_bar.virt
+                    );
                 })?;
                 if apu && display != fields {
                     // Do not reinterpret inherited surfaces or DMCUB addresses.
@@ -697,8 +702,36 @@ fn snapshot_with_fields(
             apu: false,
             size: None,
         },
+        &mut InventoryCheck::Aperture,
         read,
     )
+}
+/// Last ownership check attempted. Capture raw values during the original
+/// authorized read: a later read could observe a different firmware window.
+#[derive(Debug, PartialEq, Eq)]
+enum InventoryCheck {
+    Aperture,
+    BootFramebuffer,
+    AtomTable(&'static str),
+    Reservation(Owner, u64, u64),
+    Client(u64, u64),
+    Top {
+        reg: u32,
+        value: u32,
+    },
+    Cache {
+        index: u32,
+        base: u32,
+        top: u32,
+        low: u32,
+        high: u32,
+    },
+    Region {
+        number: u32,
+        top: u32,
+        low: u32,
+        high: u32,
+    },
 }
 struct SnapshotLayout {
     apu: bool,
@@ -716,6 +749,7 @@ fn snapshot_with_layout(
     boot_framebuffer: Option<Range<u64>>,
     other_clients: &[Range<u64>],
     layout: SnapshotLayout,
+    check: &mut InventoryCheck,
     mut read: impl FnMut(u32) -> u32,
 ) -> Result<Plan, Error> {
     let fields = layout.fields;
@@ -742,6 +776,7 @@ fn snapshot_with_layout(
     {
         return Err(Error::Invalid);
     }
+    *check = InventoryCheck::BootFramebuffer;
     let fb_end = if let Some(boot_framebuffer) = boot_framebuffer {
         // On bare-metal x86 APUs, Linux also uses the CPU physical UMA
         // aperture at get_mc_fb_offset. GOP can publish either alias.
@@ -783,8 +818,9 @@ fn snapshot_with_layout(
     // Retain the full prefix, including VGA emulation, firmware shadow and
     // the pre-OS framebuffer. Do not reclaim it while the boot console is live.
     plan.protect(Owner::BootFramebuffer, 0, VGA_RESERVATION.max(fb_end))?;
-    firmware_reservations(&mut plan, vbios)?;
+    firmware_reservations(&mut plan, vbios, check)?;
     for range in other_clients {
+        *check = InventoryCheck::Client(range.start, range.end);
         let size = range
             .end
             .checked_sub(range.start)
@@ -801,6 +837,7 @@ fn snapshot_with_layout(
     };
     for &reg in refused {
         let top = read(reg);
+        *check = InventoryCheck::Top { reg, value: top };
         if top == u32::MAX {
             return Err(Error::Invalid);
         }
@@ -809,7 +846,9 @@ fn snapshot_with_layout(
         }
     }
     for index in 0..8 {
-        let top = read(0x1ad + index); // linux-lit: 0x1ad=mmDMCUB_REGION3_CW0_TOP_ADDRESS@dcn
+        let reg = 0x1ad + index;
+        let top = read(reg); // linux-lit: 0x1ad=mmDMCUB_REGION3_CW0_TOP_ADDRESS@dcn
+        *check = InventoryCheck::Top { reg, value: top };
         if top == u32::MAX {
             return Err(Error::Invalid);
         }
@@ -827,6 +866,13 @@ fn snapshot_with_layout(
         let low = read(0x1b5 + index * 2);
         // linux-lit: 0x1b6=mmDMCUB_REGION3_CW0_OFFSET_HIGH@dcn
         let high = read(0x1b6 + index * 2);
+        *check = InventoryCheck::Cache {
+            index,
+            base,
+            top,
+            low,
+            high,
+        };
         if [base, low, high].contains(&u32::MAX) {
             return Err(Error::Invalid);
         }
@@ -858,7 +904,9 @@ fn snapshot_with_layout(
     // Region4..7 there is a direct GPU offset, so all are inventoried.
     // linux: n/a (DCN3.0 REGION4..7 count, dmub_dcn30_setup_windows)
     for index in 0..if layout.dcn30 { 4 } else { 3 } {
-        let top = read(0x1a1 + index); // linux-lit: 0x1a1=mmDMCUB_REGION4_TOP_ADDRESS@dcn
+        let reg = 0x1a1 + index;
+        let top = read(reg); // linux-lit: 0x1a1=mmDMCUB_REGION4_TOP_ADDRESS@dcn
+        *check = InventoryCheck::Top { reg, value: top };
         if top == u32::MAX {
             return Err(Error::Invalid);
         }
@@ -877,6 +925,12 @@ fn snapshot_with_layout(
         // linux-lit: 0x196=mmDMCUB_REGION4_OFFSET@dcn; 2=mmDMCUB_REGION5_OFFSET - mmDMCUB_REGION4_OFFSET
         let low = read(0x196 + index * 2);
         let high = read(0x197 + index * 2); // linux-lit: 0x197=mmDMCUB_REGION4_OFFSET_HIGH@dcn
+        *check = InventoryCheck::Region {
+            number: 4 + index,
+            top,
+            low,
+            high,
+        };
         if low == u32::MAX || high == u32::MAX {
             return Err(Error::Invalid);
         }
@@ -895,8 +949,14 @@ fn snapshot_with_layout(
     Ok(plan)
 }
 
-fn firmware_reservations(plan: &mut Plan, vbios: &[u8]) -> Result<(), Error> {
+fn firmware_reservations(
+    plan: &mut Plan,
+    vbios: &[u8],
+    check: &mut InventoryCheck,
+) -> Result<(), Error> {
+    *check = InventoryCheck::AtomTable("ROM header");
     let header = atombios::header::parse_rom_header(vbios).map_err(|_| Error::Invalid)?;
+    *check = InventoryCheck::AtomTable("master directory");
     let directory =
         atombios::tables::MasterDataTable::parse(vbios, &header).map_err(|_| Error::Invalid)?;
     // linux: n/a (atom master data table revision 2.1)
@@ -904,6 +964,7 @@ fn firmware_reservations(plan: &mut Plan, vbios: &[u8]) -> Result<(), Error> {
         return Err(Error::Unsupported);
     }
     // linux-lit: 4=offsetof(struct atom_master_list_of_data_tables_v2_1, firmwareinfo) / 2
+    *check = InventoryCheck::AtomTable("FirmwareInfo");
     let info = directory.table_slice(4).ok_or(Error::MissingMetadata)?;
     // linux-lit: 88=offsetof(struct atom_firmware_info_v3_4, fw_reserved_size_in_kb) + 4
     if info.len() < 88 || info[2] != 3 || !matches!(info[3], 4 | 5) {
@@ -919,6 +980,7 @@ fn firmware_reservations(plan: &mut Plan, vbios: &[u8]) -> Result<(), Error> {
         tail = tail.max((u32_at(info, 0x14) as u64) << 10);
     }
     tail = tail.max(crate::amdgpu_discovery::DISCOVERY_TMR_OFFSET);
+    *check = InventoryCheck::Reservation(Owner::FirmwareTail, plan.vram_size, tail);
     let start = plan.vram_size.checked_sub(tail).ok_or(Error::Invalid)?;
     plan.protect(Owner::FirmwareTail, start, tail)?;
     // linux-lit: 11=offsetof(struct atom_master_list_of_data_tables_v2_1, vram_usagebyfirmware) / 2
@@ -926,6 +988,7 @@ fn firmware_reservations(plan: &mut Plan, vbios: &[u8]) -> Result<(), Error> {
         return Ok(());
     }
     // linux-lit: 11=offsetof(struct atom_master_list_of_data_tables_v2_1, vram_usagebyfirmware) / 2
+    *check = InventoryCheck::AtomTable("VRAMUsageByFirmware");
     let usage = directory.table_slice(11).ok_or(Error::Invalid)?;
     if usage[2] != 2 {
         // linux: n/a (vram_usagebyfirmware format revision 2)
@@ -945,8 +1008,10 @@ fn firmware_reservations(plan: &mut Plan, vbios: &[u8]) -> Result<(), Error> {
             // linux-lit: 30=ATOM_VRAM_OPERATION_FLAGS_SHIFT
             match raw >> 30 {
                 0 => {
+                    *check = InventoryCheck::Reservation(Owner::FirmwareUsage, start, fw_size);
                     plan.protect(Owner::FirmwareUsage, start, fw_size)?;
                     if drv_size != 0 {
+                        *check = InventoryCheck::Reservation(Owner::DriverUsage, start, drv_size);
                         plan.protect(
                             Owner::DriverUsage,
                             start.checked_sub(drv_size).ok_or(Error::Invalid)?,
@@ -977,6 +1042,7 @@ fn firmware_reservations(plan: &mut Plan, vbios: &[u8]) -> Result<(), Error> {
                 ),
             ] {
                 // linux-lit: 30=ATOM_VRAM_OPERATION_FLAGS_SHIFT
+                *check = InventoryCheck::Reservation(owner, u64::from(raw) << 10, size);
                 match raw >> 30 {
                     // linux-lit: 0x3fff_ffff=~ATOM_VRAM_OPERATION_FLAGS_MASK & 0xffffffff
                     0 => plan.protect(owner, (raw as u64 & 0x3fff_ffff) << 10, size)?,

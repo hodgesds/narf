@@ -41,6 +41,7 @@ pub(crate) fn secure_plan(
             apu: false,
             size: Some(size),
         },
+        &mut InventoryCheck::Aperture,
         |reg| regs[reg as usize],
     )
     .unwrap()
@@ -743,6 +744,104 @@ kernel_test_in!(
 
 /// The Raphael boot geometry from Linux on the 7940HX: 2 GiB of UMA,
 /// of which only the first 256 MiB are mapped through the PCI framebuffer BAR.
+/// Geometry and VBIOS reservation fields from physical boot 0007, with the
+/// window readback from Linux after its PSP/DMUB initialization on that board.
+/// Keep only the numeric fields consumed by the inventory.
+fn raphael_inventory_reports_the_rejecting_firmware_window() -> TestResult {
+    let mut image = bios();
+    put32(&mut image, 0x154, 2048);
+    image[0x200..0x20c].fill(0);
+    image[0x200..0x204].copy_from_slice(&[12, 0, 2, 1]);
+    let mut regs = vec![0; 0x200];
+    for (index, (base, top, low, high)) in [
+        (0x0000000, 0x8003a51f, 0x36300000, 0x08),
+        (0x1000000, 0x810c5adf, 0x3633a600, 0x08),
+        (0, 0, 0, 0),
+        (0x3000000, 0x8300ae00, 0x7f8da600, 0xf4),
+        (0x4000000, 0x84004000, 0x7f8e5400, 0xf4),
+        (0x5000000, 0x85010040, 0x7f8e9400, 0xf4),
+        (0x6000000, 0x8600c880, 0x7f8f9500, 0xf4),
+        (0x7000000, 0, 0, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        regs[0x1a5 + index] = base;
+        regs[0x1ad + index] = top;
+        regs[0x1b5 + index * 2] = low;
+        regs[0x1b6 + index * 2] = high;
+    }
+    regs[0x196..0x19a].copy_from_slice(&[0x7fe00000, 0xf4, 0x7f8e9400, 0xf4]);
+    regs[0x1a1..0x1a3].copy_from_slice(&[0x8000ffff, 0x8001003f]);
+    let run = |regs: &[u32], check: &mut InventoryCheck| {
+        snapshot_with_layout(
+            MmioRegion {
+                phys: PhysAddr::new(0xfce0000000),
+                ..mapping(256 * MIB)
+            },
+            &image,
+            None,
+            &[],
+            SnapshotLayout {
+                fields: [0xf400, 0xf47f, 0x7b8],
+                size: Some(2048 * MIB),
+                apu: true,
+                region6: false,
+                dcn30: false,
+            },
+            check,
+            |reg| regs[reg as usize],
+        )
+    };
+    let mut check = InventoryCheck::Aperture;
+    let Ok(plan) = run(&regs, &mut check) else {
+        return TestResult::Fail("Raphael Linux window/firmware reservation snapshot rejected");
+    };
+    if !plan
+        .secure_dmub()
+        .contains(0, &(0xf47e300000..0xf47e33a520))
+        || !plan
+            .protected()
+            .iter()
+            .any(|r| r.owner == Owner::Dmub && r.range == (0x7fe00000..0x7fe10000))
+    {
+        return TestResult::Fail("Raphael secure image or mailbox alias lost");
+    }
+    // The failed physical boot did not log these registers. Inject separate
+    // refusals that both report Invalid, and check the exact offending inputs.
+    regs[0x1b6] = 0;
+    if run(&regs, &mut check).err() != Some(Error::Invalid)
+        || check
+            != (InventoryCheck::Cache {
+                index: 0,
+                base: 0,
+                top: 0x8003a51f,
+                low: 0x36300000,
+                high: 0,
+            })
+    {
+        return TestResult::Fail("missing secure CW0 offset on failed translation");
+    }
+    regs[0x1b6] = 8;
+    regs[0x197] = 0;
+    if run(&regs, &mut check).err() != Some(Error::Invalid)
+        || check
+            != (InventoryCheck::Region {
+                number: 4,
+                top: 0x8000ffff,
+                low: 0x7fe00000,
+                high: 0,
+            })
+    {
+        return TestResult::Fail("missing Region4 offset on failed inventory");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/vram",
+    raphael_inventory_reports_the_rejecting_firmware_window
+);
+
 fn raphael_vram_initializes_only_an_idle_display_aperture() -> TestResult {
     use crate::{
         amdgpu::{ChipInfo, Family, VramInfo, RAPHAEL},
