@@ -64,9 +64,9 @@ impl network::Nic for Nic {
             let Some(mut frame) = self.controller.receive() else {
                 break;
             };
-            // RTL8125 reports the four-byte Ethernet FCS in descriptor length.
-            if frame.len() >= 18 {
-                frame.truncate(frame.len() - 4);
+            // The shared receive path strips FCS and returns an empty buffer
+            // for a consumed invalid descriptor. Keep draining those drops.
+            if !frame.is_empty() {
                 network::deliver(self.device.token, &mut frame);
             }
         }

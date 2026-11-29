@@ -9,6 +9,45 @@ fn module_firmware_packet_io_and_failures() {
     }
     assert_eq!(crate::register(), 0);
     assert_eq!(hw::probe(1), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        // Independent Linux MAC_VER_63 values, not driver helper round trips.
+        // rtl_hw_start -> rtl_init_rxcfg / rtl_set_tx_config_registers;
+        // rtl_set_rx_max_size and rtl_set_rx_tx_desc_registers.
+        let pos = |offset| {
+            m.rtl_writes
+                .iter()
+                .position(|&(o, _, _)| o == offset)
+                .unwrap()
+        };
+        let enabled = m
+            .rtl_writes
+            .iter()
+            .position(|&(o, v, _)| o == 0x37 && v == 0x0c)
+            .unwrap();
+        let checks = [
+            // rtl_is_8168evl_up excludes VER_63: AUTO_FIFO must stay off.
+            ("TX configuration", m.reg(3, 0x40) == 0x0300_0700),
+            ("RX pause slot", m.reg(3, 0x44) == 0x4000_0f0e),
+            ("RX maximum", m.reg(3, 0xda) == 16384),
+            ("TX base high before low", pos(0x24) < pos(0x20)),
+            ("RX base high before low", pos(0xe8) < pos(0xe4)),
+            ("TX config after DMA enable", pos(0x40) > enabled),
+            (
+                "no legacy MTPS write",
+                !m.rtl_writes.iter().any(|&(o, _, _)| o == 0xec),
+            ),
+            (
+                "L1 exit triggers",
+                m.ocp.get(&0xc0ac).is_some_and(|v| v & 0x1f80 == 0x1f80),
+            ),
+        ];
+        let failures: std::vec::Vec<_> = checks.iter().filter(|(_, ok)| !ok).collect();
+        assert!(
+            failures.is_empty(),
+            "Linux startup mismatches: {failures:?}"
+        );
+    }
     let frame = [0xabu8; 60];
     assert_eq!(hw::transmit(1, &frame), -100, "firmware not ready");
     assert_eq!(hw::poll(1), 0);
@@ -18,6 +57,9 @@ fn module_firmware_packet_io_and_failures() {
         m.fw_missing = false;
         // > 1 MiB of valid instructions, crossing seventeen broker chunks.
         m.firmware = std::vec![0, 0, 0, 0x10].repeat(262145);
+        // Finish firmware with BMCR_RESET; the PHY remains busy for reads.
+        m.firmware.extend_from_slice(&0x8000_8000u32.to_le_bytes());
+        m.rtl_phy_reset_reads = 3;
     }
     hw::CLOCK.fetch_add(1_000_000_000, Ordering::Relaxed);
     assert_eq!(hw::poll(1), 0);
@@ -27,6 +69,10 @@ fn module_firmware_packet_io_and_failures() {
         assert_eq!(m.fw_reads.len(), 17);
         assert_eq!(m.closes, 1);
         assert!(m.retain);
+        assert!(
+            !m.rtl_phy_reset_config_violation,
+            "PHY table ran during firmware reset"
+        );
     }
     assert_eq!(hw::transmit(1, &frame), 0);
     assert_eq!(hw::MODEL.lock().unwrap().sent[0], frame);
@@ -58,10 +104,58 @@ fn module_firmware_packet_io_and_failures() {
         1,
         "bad RX must be dropped"
     );
+    // Burst and wrap both descriptor rings. The poll budget must leave the
+    // 65th frame for the next callback while preserving FIFO packet order.
+    for i in 0..65u16 {
+        let mut packet = frame;
+        packet[..2].copy_from_slice(&i.to_le_bytes());
+        hw::MODEL
+            .lock()
+            .unwrap()
+            .inject_rtl(&packet, usize::from(i) + 2, 0);
+    }
+    assert_eq!(hw::poll(1), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().rx.len(), 65);
+    assert_eq!(hw::poll(1), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().rx.len(), 66);
+    for i in 0..65u16 {
+        assert_eq!(
+            hw::MODEL.lock().unwrap().rx[usize::from(i) + 1][..2],
+            i.to_le_bytes()
+        );
+    }
+    for i in 67..(256 + 67) {
+        assert_eq!(hw::transmit(1, &frame), 0);
+        hw::MODEL.lock().unwrap().inject_rtl(&frame, i % 256, 0);
+        assert_eq!(hw::poll(1), 0);
+    }
+    assert_eq!(hw::MODEL.lock().unwrap().sent.len(), 257);
+    assert_eq!(hw::MODEL.lock().unwrap().rx.len(), 322);
     // TX ownership timeout must not overwrite the already-submitted packet.
     hw::MODEL.lock().unwrap().auto_tx = false;
     hw::STEP.store(1_000_000, Ordering::Relaxed);
     assert_ne!(hw::transmit(1, &frame), 0);
+    // Check the shared receive API, not just the module's delivery wrapper:
+    // built-in and module users must both receive packets without FCS.
+    hw::MODEL.lock().unwrap().firmware = 0x8000_8000u32.to_le_bytes().to_vec();
+    let dev = crate::platform::BusDevice::from_token(4).unwrap();
+    // SAFETY: this test exclusively owns the model BAR and DMA allocations.
+    let nic = unsafe { crate::rtl8125::RtlNic::bring_up(&dev) }.unwrap();
+    nic.configure_module_phy().unwrap();
+    hw::MODEL.lock().unwrap().inject_rtl(&frame, 0, 0);
+    assert_eq!(nic.receive().unwrap(), frame, "shared RX API includes FCS");
+
+    // A permanently resetting PHY must fail within its budget, without
+    // applying post-firmware settings or publishing carrier.
+    hw::MODEL.lock().unwrap().rtl_phy_reset_stuck = true;
+    assert_eq!(hw::probe(5), 0);
+    let before = hw::CLOCK.load(Ordering::Relaxed);
+    assert_eq!(hw::poll(5), 0);
+    assert!(hw::CLOCK.load(Ordering::Relaxed) - before < 1_000_000_000);
+    assert!(!hw::MODEL.lock().unwrap().rtl_phy_reset_config_violation);
+    assert!(!hw::MODEL.lock().unwrap().carrier);
+    assert_eq!(hw::transmit(5, &frame), -5);
+    assert_eq!(hw::poll(5), -5);
     // Reset wedge returns promptly without publishing another interface.
     hw::MODEL.lock().unwrap().stuck_reset = true;
     let before = hw::CLOCK.load(Ordering::Relaxed);
@@ -69,8 +163,9 @@ fn module_firmware_packet_io_and_failures() {
     assert!(hw::CLOCK.load(Ordering::Relaxed) - before < 200_000_000);
     // The actual reader closes a handle on short/zero reads as well as success.
     hw::MODEL.lock().unwrap().short_read = true;
+    let closes = hw::MODEL.lock().unwrap().closes;
     assert_eq!(crate::platform::firmware("rtl_nic/rtl8125b-2.fw"), Err(-5));
-    assert_eq!(hw::MODEL.lock().unwrap().closes, 2);
+    assert_eq!(hw::MODEL.lock().unwrap().closes, closes + 1);
     // Valid backward jump with no hardware access must still terminate and
     // restore the page selector after failure.
     hw::STEP.store(100, Ordering::Relaxed);

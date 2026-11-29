@@ -197,6 +197,8 @@ pub(crate) const RCR_RXFTH_NONE: u32 = 0b111 << 13;
 // TCR bits (§2.7).
 pub(crate) const TCR_MXDMA_UNLIMITED: u32 = 0b111 << 8;
 pub(crate) const TCR_IFG_STD: u32 = 0b11 << 24;
+/// Linux `rtl_init_rxcfg`: RTL8125B and newer, not RTL8125A.
+pub(crate) const RCR_RX_PAUSE_SLOT_ON: u32 = 1 << 11;
 
 // ISR / IMR (16-bit alias) bits (§2.6).
 pub(crate) const INT_ROK: u16 = 1 << 0;
@@ -512,8 +514,8 @@ pub(crate) const RXD_LS_LOCAL: u32 = 1 << 28;
 pub(crate) const RXD_LEN_MASK_LOCAL: u32 = 0x3FFF;
 
 /// RX buffer size. Linux sizes every RX buffer on this family to
-/// `R8169_RX_BUF_SIZE` (16 KiB − 1) and programs RMS to the
-/// buffer bound, independent of MTU; jumbo frames are therefore
+/// `R8169_RX_BUF_SIZE` (16 KiB − 1) and programs RMS to that size
+/// plus one, independent of MTU; jumbo frames are therefore
 /// receivable even while the interface MTU stays 1500.
 pub const RX_BUF_LEN: usize = 16383;
 
@@ -814,7 +816,7 @@ impl RtlNic {
         };
 
         // 3. Detect sub-family from TxConfig XID. Read BEFORE step
-        //    6a overwrites TCR: the reset-default TCR carries the
+        //    6c writes TCR: the reset-default TCR carries the
         //    chip's XID in bits 29:20 (Linux `rtl_read_mac_version`
         //    reads the same register at probe).
         // SAFETY: identity-mapped MMIO.
@@ -828,21 +830,6 @@ impl RtlNic {
                 "module bring-up currently supports RTL8125B XID 641",
             ));
         }
-        // The B silicon needs its MAC/EPHY sequence before DMA is enabled.
-        // SAFETY: probe exclusively owns the configuration registers.
-        unsafe {
-            mmio.write8(REG_9346CR, EEM_CONFIG_WRITE);
-        }
-        if chip_kind == ChipKind::Rtl8125B {
-            if let Err(error) = start_mac_8125b(&mmio) {
-                // SAFETY: exclusive probe owns this mapped RTL8125 register window; offset and width follow Linux MAC_VER_63.
-                unsafe {
-                    mmio.write8(REG_9346CR, EEM_NORMAL);
-                }
-                return Err(NicError::Phy(error));
-            }
-        }
-
         // 4. Allocate descriptor rings + per-slot buffers. zeroed
         //    pages give us "host-owned (OWN=0)" descriptors, which
         //    is the correct initial state for TX; RX gets explicitly
@@ -869,40 +856,39 @@ impl RtlNic {
         //    8125 family takes the 0x6048 register).
         // SAFETY: bring_up owns the BAR exclusively.
         unsafe {
+            mmio.write8(REG_9346CR, EEM_CONFIG_WRITE);
             let mut regs = crate::features::MmioRegs(&mmio);
             crate::features::apply_cplus(&mut regs, false, true);
             crate::features::apply_eee_txidle(&mut regs, 1500);
         }
-
-        // 6a. Program TX descriptor ring base + TCR. Splits the
-        //     64-bit phys as low-32@offset+0, high-32@offset+4 per
-        //     datasheet §2.3. EOR set lazily on the last slot at
-        //     first `transmit`.
-        let tx_phys = tx_ring.dma_addr().raw();
-        // MTPS from the family jumbo tagged frame (16384 bytes →
-        // 128 units of 128 bytes). The whole 8125 family needs no
-        // jumbo Config-register writes (Linux's `rtl_jumbo_config`
-        // default arm), so MTPS is the only jumbo sizing here.
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            mmio.write32(REG_TNPDS, tx_phys as u32);
-            mmio.write32(REG_TNPDS + 4, (tx_phys >> 32) as u32);
-            mmio.write32(REG_TCR, TCR_MXDMA_UNLIMITED | TCR_IFG_STD);
-            mmio.write8(REG_MTPS, crate::features::mtps_for_frame(TX_BUF_LEN as u32));
+        // Linux rtl_hw_start sets CPlusCmd/EEE before MAC/EPHY setup.
+        if chip_kind == ChipKind::Rtl8125B {
+            if let Err(error) = start_mac_8125b(&mmio) {
+                // SAFETY: probe still owns the configuration registers.
+                unsafe { mmio.write8(REG_9346CR, EEM_NORMAL) };
+                return Err(NicError::Phy(error));
+            }
         }
+
+        // 6a. Program the high word before the low word, as Linux's
+        // rtl_set_rx_tx_desc_registers does. TCR is set after DMA enable.
+        let tx_phys = tx_ring.dma_addr().raw();
+        // Linux rtl_hw_start_8125 does not program the older MTPS register.
 
         // 6b. Pre-fill RX descriptors: each points at its pooled
         //     buffer + has BufferSize=RX_BUF_LEN + OWN=1 so the NIC
         //     can DMA into it. Slot RING_LEN-1 carries EOR.
         Self::prime_rx_ring(&rx_ring, &rx_pool);
         let rx_ring_phys = rx_ring.dma_addr().raw();
-        // RMS is the buffer bound (16383), not the MTU bound —
-        // Linux's `rtl_set_rx_max_size` shape.
+        // Linux rtl_set_rx_max_size disables filtering with buffer size + 1.
+        // Descriptor lengths remain limited to RX_BUF_LEN (14 bits).
         // SAFETY: identity-mapped MMIO.
         unsafe {
-            mmio.write32(REG_RDSAR, rx_ring_phys as u32);
+            mmio.write16(REG_RMS, (RX_BUF_LEN + 1) as u16);
+            mmio.write32(REG_TNPDS + 4, (tx_phys >> 32) as u32);
+            mmio.write32(REG_TNPDS, tx_phys as u32);
             mmio.write32(REG_RDSAR + 4, (rx_ring_phys >> 32) as u32);
-            mmio.write16(REG_RMS, RX_BUF_LEN as u16);
+            mmio.write32(REG_RDSAR, rx_ring_phys as u32);
         }
 
         // Publish initialized rings before enabling either DMA engine.
@@ -910,6 +896,8 @@ impl RtlNic {
         // SAFETY: exclusive probe owns this mapped RTL8125 register window; offset and width follow Linux MAC_VER_63.
         unsafe {
             mmio.write8(REG_9346CR, EEM_NORMAL);
+            // Linux rtl_pci_commit: flush posted configuration writes.
+            let _ = mmio.read8(REG_CR);
             mmio.write8(REG_CR, CR_TE | CR_RE);
         }
 
@@ -922,13 +910,20 @@ impl RtlNic {
         //     without throttling on the 2.5 G PHY's burst rate.
         // SAFETY: same.
         unsafe {
+            let rxcfg = RX_FETCH_DFLT_8125
+                | RCR_MXDMA_UNLIMITED
+                | if chip_kind == ChipKind::Rtl8125A {
+                    0
+                } else {
+                    RCR_RX_PAUSE_SLOT_ON
+                };
+            mmio.write32(REG_RCR, rxcfg);
+            // rtl_is_8168evl_up excludes VER_61+: AUTO_FIFO stays clear.
+            mmio.write32(REG_TCR, TCR_MXDMA_UNLIMITED | TCR_IFG_STD);
             // All multicast hashes: IPv6 neighbor discovery requires multicast.
             mmio.write32(REG_MAR0, u32::MAX);
             mmio.write32(REG_MAR0 + 4, u32::MAX);
-            mmio.write32(
-                REG_RCR,
-                RX_FETCH_DFLT_8125 | RCR_APM | RCR_AM | RCR_AB | RCR_MXDMA_UNLIMITED,
-            );
+            mmio.write32(REG_RCR, rxcfg | RCR_APM | RCR_AM | RCR_AB);
         }
 
         // 7. Disable RTL8125's interrupt-aggregation block. Off in
@@ -1211,7 +1206,11 @@ impl RtlNic {
     }
 
     /// Like [`RtlNic::receive`], plus the chip's RX checksum
-    /// verification result decoded from the returned descriptor.
+    /// verification result decoded from the returned descriptor. Valid frames
+    /// exclude the four-byte FCS. An invalid consumed descriptor returns an
+    /// empty buffer so bounded callers can keep draining; it must not be sent
+    /// to the network stack. `None` means the next descriptor is still owned
+    /// by the device (or the datapath is stopped).
     pub fn receive_with_meta(&self) -> Option<(alloc::vec::Vec<u8>, RxCsumResult)> {
         if self.suspended.load(Ordering::Acquire) || !self.phy_ready.load(Ordering::Acquire) {
             return None;
@@ -1238,19 +1237,20 @@ impl RtlNic {
         }
         .rx_csum_result();
 
-        // Status layout per §3.1.2: bits[13:0] = received frame
-        // length (incl. CRC unless RCR.SECRC strips it; Stage 2
-        // leaves SECRC off so CRC is preserved — caller strips if
-        // they care). LS must be set; multi-segment fragments get
-        // their non-LS prefixes dropped.
+        // Linux rtl_rx: bits[13:0] include FCS; both FirstFrag and LastFrag
+        // are required, and RxRES rejects the frame. Strip FCS here so every
+        // caller, including the built-in pump, gets the same Ethernet bytes.
         let len = (flags_len & RXD_LEN_MASK_LOCAL) as usize;
-
-        let mut out = alloc::vec::Vec::with_capacity(len.min(RX_BUF_LEN));
-        if flags_len & (RXD_LS_LOCAL | (1 << 29)) == (RXD_LS_LOCAL | (1 << 29))
+        let copy_len = if flags_len & (RXD_LS_LOCAL | (1 << 29)) == (RXD_LS_LOCAL | (1 << 29))
             && flags_len & (1 << 21) == 0
             && (18..=RX_BUF_LEN).contains(&len)
         {
-            let copy_len = len.min(RX_BUF_LEN);
+            len - 4
+        } else {
+            0
+        };
+        let mut out = alloc::vec::Vec::with_capacity(copy_len);
+        if copy_len != 0 {
             // SAFETY: identity-mapped DMA buffer.
             for i in 0..copy_len {
                 // SAFETY: `buf_phys` is the identity-mapped DMA buffer the NIC
@@ -1326,13 +1326,12 @@ impl RtlNic {
     /// `rtl_set_eee_txidle_timer` VER_61..LAST arm writes
     /// `EEE_TXIDLE_TIMER_8125` = mtu + ETH_HLEN + 0x20; the
     /// only live register write in `change_mtu` for this
-    /// family). RMS is NOT touched: it stays at the 16383
-    /// buffer bound, which covers every MTU up to the version
+    /// family). RMS is NOT touched: it stays at Linux's 16384
+    /// filter threshold, which covers every MTU up to the version
     /// max, and Linux's change_mtu does not touch it either
     /// (`rtl_set_rx_max_size` runs at hw-start only). MTPS is
-    /// NOT touched: the bring-up jumbo-max value already covers
-    /// any MTU up to the version max, and Linux's change_mtu
-    /// writes it only for VER_31..33. Rings are NOT resized:
+    /// NOT touched, matching Linux's RTL8125 startup and change_mtu.
+    /// Rings are NOT resized:
     /// RX buffers (16383) and TX slots (16384) already cover
     /// the version max. Pause capabilities need phylink, which
     /// NARF does not have; PCIe read-request size is never
@@ -2021,6 +2020,7 @@ fn configure_phy(
     access.mdio_write(0, (bmcr & !0x0800) | 0x1000)?;
     access.apply_config_table(pre)?;
     access.run_firmware(code)?;
+    wait_phy_reset(&access)?;
     access.apply_config_table(post)?;
     // Advertise 10/100 full/half, 1000 full, and 2500 full (rtlgen PHY).
     access.mdio_write(4, (access.mdio_read(4)? & !0x03e0) | 0x01e1)?;
@@ -2036,6 +2036,40 @@ fn configure_phy(
         code.len()
     );
     Ok(())
+}
+
+// Linux r8169_apply_firmware waits for a PHY soft reset left by the blob.
+// Do not apply the PHY table or restart autonegotiation while it is pending.
+fn wait_phy_reset(
+    access: &crate::phy_access::PhyAccess<'_>,
+) -> Result<(), crate::phy_access::PhyError> {
+    let deadline = narf_time::Deadline::after_ms(600);
+    let mut error = None;
+    let ready = narf_scheduler::responsive_spin_until(
+        || {
+            // Linux phy_read_poll_timeout: 50 ms between reads, including
+            // before the first one. Use the shared wait so pumps keep moving.
+            let _ = narf_scheduler::responsive_spin_until(
+                || false,
+                narf_time::Deadline::after_ms(50).min(deadline),
+            );
+            match access.mdio_read(0) {
+                Ok(bmcr) => bmcr & 0x8000 == 0,
+                Err(e) => {
+                    error = Some(e);
+                    true
+                }
+            }
+        },
+        deadline,
+    );
+    if let Some(error) = error {
+        Err(error)
+    } else if ready {
+        Ok(())
+    } else {
+        Err(crate::phy_access::PhyError::ResetTimeout)
+    }
 }
 
 // RTL8125B MAC_VER_63, adapted from Linux r8169_main.c (GPL-2.0).
@@ -2145,6 +2179,8 @@ fn start_mac_8125b(mmio: &MmioRegion) -> Result<(), crate::phy_access::PhyError>
     unsafe {
         mmio.write32(0xf0, mmio.read32(0xf0) & !(1 << 19));
     }
+    // rtl_enable_exit_l1 runs even when OS-managed ASPM stays disabled.
+    modify(0xc0ac, 0, 0x1f80)?;
     Ok(())
 }
 
@@ -2469,7 +2505,10 @@ async fn rtl8125_rx_pump(device: Arc<RtlNic>, mut rx_prod: Producer<Frame, RX_RI
                 crate::publish::publish_link(device.ifname(), sample);
             }
         }
-        if let Some((pkt, csum)) = device.receive_with_meta() {
+        if let Some((pkt, csum)) = device
+            .receive_with_meta()
+            .filter(|(pkt, _)| !pkt.is_empty())
+        {
             let dma_buf =
                 alloc_coherent(pkt.len(), DomainId::DRIVER_0).expect("Frame alloc failed");
             let mut frame = Frame::new(dma_buf, pkt.len() as u32);
@@ -2748,7 +2787,10 @@ impl RtlNic {
             "rtl8125: applying {name} ({} bytes), PHY setup starting",
             bytes.len()
         );
-        configure_phy(&self.mmio, self.chip_kind, &code).map_err(|_| -5)?;
+        configure_phy(&self.mmio, self.chip_kind, &code).map_err(|error| {
+            narf_module_rt::printkln!("rtl8125: PHY initialization failed: {error:?}");
+            -5
+        })?;
         self.phy_ready.store(true, Ordering::Release);
         narf_module_rt::printkln!("rtl8125: firmware/PHY setup complete");
         Ok(())

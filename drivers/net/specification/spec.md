@@ -27,6 +27,15 @@ a raw-frame Narf-Ring and nothing higher.
 
 ## 3. Public interface
 
+RTL8125's shared `receive` / `receive_with_meta` return Ethernet bytes
+without FCS for both built-in and module callers. `Some` with an empty
+buffer means an invalid descriptor was consumed and rearmed; pumps discard
+it and continue within their budget. `None` means no descriptor is ready or
+the datapath is stopped. Firmware-triggered PHY reset must clear before
+post-firmware programming; expiry is `PhyError::ResetTimeout` and leaves
+initialization incomplete. The [RTL8125 Linux audit](rtl8125.md) records the
+qualified module revision, corrected register sequence and remaining gaps.
+
 - Inbound, **batch-first**:
   - `submit_tx_batch(bufs: &[BufRef]) -> Future<BatchResult>`
   - `recv_rx_batch(max: usize) -> Future<Vec<Frame>>`
@@ -739,8 +748,11 @@ frame itself and builds its descriptors from the shared builders.
 - **Jumbo.** RX buffers are 16 KiB − 1 and TX slots 16 KiB. On
   r8169, RxMaxSize is Linux's 16384 and MaxTxPacketSize is EarlySize
   0x27 on evl-up parts (TxPacketMax 0x3f before; VER_31..33 jumbo
-  override), with TXCFG_AUTO_FIFO; the 8125 family sizes MTPS from
-  the jumbo tagged frame.
+  override), with TXCFG_AUTO_FIFO. RTL8125 programs RMS to 16384
+  (buffer size + 1), matching Linux, and leaves the legacy MTPS
+  register untouched; the other family paths program RMS to 16383 and
+  size MTPS from the chip's jumbo tagged frame (with Linux's
+  VER_31..33 override).
   Jumbo frames are therefore receivable and transmittable
   through the driver API. The runtime MTU switch (#1276) is
   wired for the r8169 family: `try_set_mtu` validates

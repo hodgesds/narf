@@ -41,6 +41,10 @@ pub struct Model {
     pub freed: usize,
     pub retain: bool,
     pub auto_tx: bool,
+    pub rtl_writes: Vec<(u64, u32, usize)>,
+    pub rtl_phy_reset_reads: usize,
+    pub rtl_phy_reset_stuck: bool,
+    pub rtl_phy_reset_config_violation: bool,
     pub mtt: BTreeMap<u64, u64>,
     pub cq_cpu: usize,
     pub cq_context: Vec<u8>,
@@ -382,6 +386,10 @@ unsafe extern "C" fn narf_bar_len(_: u64, _: u64, len: *mut u64) -> i32 {
 }
 fn read(bar: u64, off: u64) -> u32 {
     let mut m = MODEL.lock().unwrap();
+    if m.vendor == 0x10ec && off == 0x40 {
+        // TxConfig's chip-identification bits are read-only on silicon.
+        return (m.reg(bar, off) & !(0xfcf << 20)) | 0x6410_0000;
+    }
     if m.vendor == 0x15b3 && bar == 1 && (0x90000..0x90100).contains(&off) {
         m.catas_reads += 1;
         return 0x12345678u32.to_be();
@@ -392,25 +400,46 @@ fn write(bar: u64, off: u64, value: u32, width: usize) {
     let mut m = MODEL.lock().unwrap();
     m.regs.insert((bar, off), value);
     if m.vendor == 0x10ec {
+        m.rtl_writes.push((off, value, width));
         if off == 0x37 && value & 0x10 != 0 && !m.stuck_reset {
             m.regs.insert((bar, off), 0);
         }
         if off == 0x80 || off == 0xb8 {
             let addr = if off == 0xb8 {
-                (value >> 15) & 0xffff
+                // Bits 30:16 encode addr >> 1; bit 15 is DATA, not address.
+                (value >> 15) & 0xfffe
             } else {
                 (value >> 16) & 0x7fff
             };
             if value & 0x80000000 != 0 {
+                if off == 0xb8
+                    && m.ocp.get(&0xa400).is_some_and(|v| v & 0x8000 != 0)
+                    && (addr != 0xa400 || value & 0x8000 == 0)
+                {
+                    m.rtl_phy_reset_config_violation = true;
+                }
                 m.ocp.insert(addr, value as u16);
                 m.regs.insert((bar, off), value & !0x80000000);
             } else {
+                if off == 0xb8
+                    && addr == 0xa400
+                    && !m.rtl_phy_reset_stuck
+                    && m.ocp.get(&addr).is_some_and(|v| v & 0x8000 != 0)
+                {
+                    if m.rtl_phy_reset_reads == 0 {
+                        if let Some(bmcr) = m.ocp.get_mut(&addr) {
+                            *bmcr &= !0x8000;
+                        }
+                    } else {
+                        m.rtl_phy_reset_reads -= 1;
+                    }
+                }
                 let data = u32::from(*m.ocp.get(&addr).unwrap_or(&0));
                 m.regs.insert((bar, off), 0x80000000 | data);
             }
         }
         if off == 0xb0 {
-            let addr = (value >> 15) & 0xffff;
+            let addr = (value >> 15) & 0xfffe;
             if value & 0x80000000 != 0 {
                 m.ocp.insert(addr, value as u16);
             } else {
