@@ -15919,13 +15919,16 @@ struct that owns BAR5 (`drivers/gpu/src/amdgpu.rs`):
   `service_hotplug` on every tick and logs each outcome.
 - Probe-time KMS ownership: `probe()` calls
   `AmdGpu::init_kms_from_vbios` after capturing the VBIOS, which
-  builds the topology via `AmdGpu::kms_from_vbios` (ATOM
-  display-object table 0x05 → `KmsState::ingest_atom_paths` +
-  encoder binding from the path chains, DIG via Linux's
-  `translate_encoder_to_transmitter`; 6 CRTCs on Navi3, 4
-  elsewhere) and binds HPD sources via
+  uses the validated DCN inventory for modern ATOM displayobjectinfo
+  (directory slot 22, v1.4/v1.5). `kms_from_display_paths` preserves
+  connector instances, device tags and physical transmitter identities,
+  shares encoders by transmitter, and creates four CRTCs. Table 5 is
+  firmwareinfo on these boards and cannot supply connector topology.
+  The older path walker remains a fallback when the modern inventory is
+  unavailable. Modern paths bind HPD sources via
   `AmdGpu::bind_hpd_from_inventory` (inventory per-path HPD
-  selectors matched by `usDeviceTag`). Best-effort: any parse
+  selectors matched by `usDeviceTag`, including after skipped unsupported
+  paths). Best-effort: any parse
   failure leaves KMS empty and probe continues — the panel path
   (`set_mode`) does not need it. `DisplayObjectTable` walks by
   each path record's own `usSize` (header + chain), not a fixed

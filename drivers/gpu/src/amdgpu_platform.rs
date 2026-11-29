@@ -60,7 +60,11 @@ impl CapOp<narf_firmware::FirmwareRegistry, Read> for OpenToc {
     ) -> Result<Self::Output, CapError> {
         let blob = match narf_firmware::open(self.0, cap) {
             Ok(blob) => blob,
-            Err(_) => return Ok(Err(Error::Invalid)),
+            Err(error) => {
+                return Ok(Err(Error::Firmware(
+                    crate::amdgpu_dmub::FirmwareError::Registry(error),
+                )));
+            }
         };
         blob.invoke(CopyToc)
     }
@@ -93,7 +97,11 @@ impl CapOp<narf_firmware::FirmwareRegistry, Read> for OpenAsd {
     ) -> Result<Self::Output, CapError> {
         let blob = match narf_firmware::open(self.0, cap) {
             Ok(blob) => blob,
-            Err(_) => return Ok(Err(Error::Invalid)),
+            Err(error) => {
+                return Ok(Err(Error::Firmware(
+                    crate::amdgpu_dmub::FirmwareError::Registry(error),
+                )));
+            }
         };
         blob.invoke(CopyAsd)
     }

@@ -117,6 +117,62 @@ impl Image {
 fn display_paths(vbios: &[u8]) -> Result<Vec<Path>, Error> {
     display_paths_at(vbios, DCN_BASE, 5)
 }
+
+/// Modern firmware carries displayobjectinfo at directory slot 22, with
+/// fixed-size v1.4/v1.5 paths. Probe must publish those connectors even when
+/// the unrelated table at slot 5 cannot be interpreted as legacy paths.
+fn inventory_modern_paths_publish_kms_topology() -> TestResult {
+    use crate::amdgpu_atom_displayobj::ConnectorKind;
+    use crate::amdgpu_hpd::HpdSource;
+    use crate::amdgpu_modeset::ConnectorStatus;
+    for revision in [4, 5] {
+        let mut image = Image::new();
+        image.paths(&[
+            (0, 0x211e),
+            (0x3113, 0x2120),
+            (0x330c, 0x2220),
+            (0x3213, 0x2121),
+            (0x3414, 0x2120),
+            (0x3505, 0x211e),
+        ]);
+        image.0[DISPLAY_OBJECT + 3] = revision;
+        let Ok(paths) = display_paths(image.bytes()) else {
+            return TestResult::Fail("modern display paths rejected");
+        };
+        let (kms, hpd) = AmdGpu::kms_from_display_paths(&paths);
+        if kms.connectors.len() != 4 || kms.encoders.len() != 3 || kms.crtcs.len() != 4 {
+            return TestResult::Fail("modern KMS connector/encoder/CRTC counts");
+        }
+        let hdmi = &kms.connectors[1];
+        if hdmi.kind != ConnectorKind::HdmiA
+            || hdmi.instance != 3
+            || hdmi.device_tag != 3
+            || hdmi.status != ConnectorStatus::Disconnected
+            || hdmi.bound_encoder != Some(1)
+            || kms.encoders[1].instance != 3
+        {
+            return TestResult::Fail("HDMI identity or transmitter lost");
+        }
+        if kms.connectors[3].status != ConnectorStatus::Connected
+            || kms.connectors[3].bound_encoder != Some(0)
+            || kms.encoders[0].possible_connectors != 0b1001
+        {
+            return TestResult::Fail("shared DP/eDP transmitter not preserved");
+        }
+        if hpd.connector_for(HpdSource::Hpd3) != Some(1)
+            || hpd.connector_for(HpdSource::Hpd1).is_some()
+            || hpd.connector_for(HpdSource::Hpd6).is_some()
+        {
+            return TestResult::Fail("HPD must follow device tags after skipped paths");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-inventory",
+    inventory_modern_paths_publish_kms_topology
+);
+
 fn routes_for_sink(
     paths: &[Path],
     sink: &crate::amdgpu_usbc::Sink,
