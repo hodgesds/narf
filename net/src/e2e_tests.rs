@@ -3670,3 +3670,123 @@ kernel_test_in!(
     "net/tcp-bound-dev-rx",
     smoke_tcp_bound_device_matches_only_its_own_arrivals
 );
+
+/// Two links can reach the same gateway IP through different Ethernet peers.
+/// Exercise both a warm neighbour and a queued SYN using real ARP replies.
+fn smoke_tcp_ipv4_neighbour_belongs_to_output_device() -> TestResult {
+    const A: &str = "tcp-neigh-a";
+    const B: &str = "tcp-neigh-b";
+    const A_IP: [u8; 4] = [10, 47, 0, 10];
+    const B_IP: [u8; 4] = [10, 47, 0, 11];
+    const GW: [u8; 4] = [10, 47, 0, 1];
+    const REMOTE: [u8; 4] = [192, 0, 2, 19];
+    const A_MAC: [u8; 6] = [2, 0, 0, 0, 0, 5];
+    const B_MAC: [u8; 6] = [2, 0, 0, 0, 0, 11];
+    const GW_A: [u8; 6] = [2, 0, 0, 0, 1, 10];
+    const GW_B: [u8; 6] = [2, 0, 0, 0, 1, 11];
+
+    fn learn(dev: &str, mac: [u8; 6], ip: [u8; 4], peer: [u8; 6]) {
+        let mut reply = [0; 60];
+        let request = crate::pkt::ArpPacket {
+            op: crate::pkt::ARP_OP_REQUEST,
+            sha: mac,
+            spa: ip,
+            tha: [0; 6],
+            tpa: GW,
+        };
+        let n = crate::pkt::build_arp_reply(&mut reply, peer, GW, &request).unwrap();
+        crate::tcp_stack::rx_handler(dev, &mut reply[..n]);
+    }
+    fn sent(frames: &[Vec<u8>], src: [u8; 6], dst: [u8; 6], flags: u8) -> bool {
+        frames.iter().any(|f| {
+            f.len() >= ETH_HDR_LEN + IPV4_HDR_LEN + TCP_HDR_MIN
+                && f[..6] == dst
+                && f[6..12] == src
+                && f[12..14] == ETHERTYPE_IPV4.to_be_bytes()
+                && f[ETH_HDR_LEN + 9] == IP_PROTO_TCP
+                && f[ETH_HDR_LEN + IPV4_HDR_LEN + 13] == flags
+        })
+    }
+    full_reset(A, A_IP, GW);
+    iface::register(B, B_MAC, capture_send);
+    iface::set_link_state(B, true);
+    iface::set_iface_ipv4_fields(B, B_IP, GW);
+    iface::add_addr(B, B_IP, 24);
+    default_via(A, GW, 100);
+    default_via(B, GW, 600);
+    learn(A, A_MAC, A_IP, GW_A);
+    learn(B, B_MAC, B_IP, GW_B);
+    drain_captured();
+
+    if core::connect_start_in(0, REMOTE, 443, core::ConnectOptions::default()).is_err()
+        || !sent(&drain_captured(), A_MAC, GW_A, FLAG_SYN)
+    {
+        return TestResult::Fail("active SYN used the other device's gateway MAC");
+    }
+    let inbound = |dst_mac, dst_ip, dst_port, flags| {
+        build_tcp_frame(TcpFrameSpec {
+            src_mac: if dst_mac == A_MAC { GW_A } else { GW_B },
+            dst_mac,
+            src_ip: REMOTE,
+            dst_ip,
+            src_port: 41000,
+            dst_port,
+            seq: 77,
+            ack: 0,
+            flags,
+            window: 65535,
+            payload: &[],
+        })
+    };
+    crate::tcp_stack::rx_handler(A, &mut inbound(A_MAC, A_IP, 32000, FLAG_ACK));
+    if !sent(&drain_captured(), A_MAC, GW_A, crate::pkt_tcp::FLAG_RST) {
+        return TestResult::Fail("closed-port reset used the other device's gateway MAC");
+    }
+    if listen([0; 4], 32001, 4).is_err() {
+        return TestResult::Fail("listen failed");
+    }
+    crate::tcp_stack::rx_handler(A, &mut inbound(A_MAC, A_IP, 32001, FLAG_SYN));
+    if !sent(&drain_captured(), A_MAC, GW_A, FLAG_SYN | FLAG_ACK) {
+        return TestResult::Fail("passive SYN-ACK used the other device's gateway MAC");
+    }
+    let Some(b_index) = iface::ifindex_of(B) else {
+        return TestResult::Fail("missing B");
+    };
+    if core::listen_on_in(0, B_IP, 32002, 4, b_index).is_err() {
+        return TestResult::Fail("bound listen failed");
+    }
+    crate::tcp_stack::rx_handler(B, &mut inbound(B_MAC, B_IP, 32002, FLAG_SYN));
+    if !sent(&drain_captured(), B_MAC, GW_B, FLAG_SYN | FLAG_ACK) {
+        return TestResult::Fail("bound listener's SYN-ACK did not use its device");
+    }
+
+    arp_cache::remove(A, GW);
+    if core::connect_start_in(0, REMOTE, 80, core::ConnectOptions::default()).is_err() {
+        return TestResult::Fail("cold connect failed before ARP");
+    }
+    let frames = drain_captured();
+    if !frames.iter().any(|f| {
+        f.get(6..12) == Some(&A_MAC)
+            && f.get(12..14) == Some(&crate::pkt::ETHERTYPE_ARP.to_be_bytes())
+            && crate::pkt::parse_arp(&f[ETH_HDR_LEN..])
+                .is_some_and(|p| p.tpa == GW && p.op == crate::pkt::ARP_OP_REQUEST)
+    }) || frames
+        .iter()
+        .any(|f| f.get(12..14) == Some(&ETHERTYPE_IPV4.to_be_bytes()))
+    {
+        return TestResult::Fail("cold SYN did not wait for ARP on the selected output");
+    }
+    learn(B, B_MAC, B_IP, GW_B);
+    if !drain_captured().is_empty() {
+        return TestResult::Fail("ARP on B released the SYN queued on A");
+    }
+    learn(A, A_MAC, A_IP, GW_A);
+    if !sent(&drain_captured(), A_MAC, GW_A, FLAG_SYN) {
+        return TestResult::Fail("ARP on A did not release the queued SYN to A's peer");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp-neigh-device",
+    smoke_tcp_ipv4_neighbour_belongs_to_output_device
+);

@@ -1067,6 +1067,42 @@ fn smoke_time_wait_holds_no_buffers() -> TestResult {
         options: Vec::new(),
         payload: &[],
     });
+    // Even after the route changes, a retransmitted FIN needs an ACK on
+    // the device paired with the connection's cached peer MAC.
+    let _ = drain();
+    iface::register("tcp-tw-other", [2, 0, 0, 0, 0, 0x32], capture_send);
+    route::route_add(route::Route {
+        net_ns_id: 0,
+        dst: route::Ipv4Net {
+            addr: crate::ipv4::Ipv4Addr(peer),
+            prefix_len: 32,
+        },
+        gateway: None,
+        iface: "tcp-tw-other".into(),
+        src_hint: None,
+        metric: 0,
+        scope: route::Scope::Link,
+        table: route::TABLE_MAIN,
+        protocol: route::RTPROT_KERNEL,
+    });
+    inject(Seg {
+        src: peer,
+        dst: local,
+        sport: 80,
+        dport: 40_005,
+        seq: rcv_nxt,
+        ack: snd_nxt,
+        flags: FLAG_FIN | FLAG_ACK,
+        window: 65535,
+        options: Vec::new(),
+        payload: &[],
+    });
+    if !tcp_frames(&drain())
+        .iter()
+        .any(|f| f[6..12] == [2, 0, 0, 0, 0, 0x31] && frame_flags(f) == FLAG_ACK)
+    {
+        return TestResult::Fail("TIME-WAIT ACK lost the egress of its cached neighbour");
+    }
     let held = __with_tcb(id, |t| {
         (
             t.state,

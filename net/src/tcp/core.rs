@@ -5516,7 +5516,10 @@ fn enter_time_wait(t: &mut Tcb) {
     if !t.recv_buf.has_data() {
         t.recv_buf = RecvBuf::new(t.recv_buf.limit);
     }
-    t.egress = None;
+    // TIME-WAIT may ACK a retransmitted FIN using this IPv4 neighbour.
+    if t.is_ipv6 {
+        t.egress = None;
+    }
     t.tx_bind = None;
 }
 
