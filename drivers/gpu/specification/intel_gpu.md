@@ -838,7 +838,11 @@ display 9-11 stop order), HDMI and MST through `SourceFamily::of`; the
 USB-C DP Alt Mode bridge drives Gen12 Dekel and Ice Lake MG ports.
 Unsupported generations return before HPD
 register access; enabling the Xe-LPG internal panel must not enable Gen12
-ports.
+ports. After probe, a runtime HPD drain re-polls the level-based hotplug
+monitor every 100 ms for a sink attached after boot, on generations
+without the Gen9 IRQ owner (whose service task already drains on hotplug
+plus its 100 ms lost-edge fallback); the probe-time drain alone never
+sees a late plug.
 The Gen12 gate is necessary but insufficient: physical combo-B HPD/SST also
 requires exact TGL/ADL-P/N GPU and actually observed matching PCH policy.
 
