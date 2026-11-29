@@ -513,6 +513,98 @@ kernel_test_in!(
     smoke_passive_synack_queues_on_unresolved_neighbour
 );
 
+/// Two physical ports advertise the same subnet. ARP learned on the other
+/// port must not address a SYN-ACK, even when its global entry is newer.
+fn smoke_passive_open_uses_egress_neighbour() -> TestResult {
+    let local = [10, 11, 12, 1];
+    let peer = [10, 11, 12, 40];
+    let _ = reset("ssh-port-a", local);
+    let peer_mac = [2, 1, 2, 3, 4, 5];
+    iface::register("ssh-port-b", [2, 0, 0, 0, 0, 0x32], capture_send);
+    iface::add_addr("ssh-port-b", [10, 11, 12, 3], 24);
+    arp_reply("ssh-port-b", [10, 11, 12, 3], peer, [2, 9, 8, 7, 6, 5]);
+    let Ok(id) = listen([0; 4], 22, 1) else {
+        return TestResult::Fail("listen failed");
+    };
+    let _ = drain();
+    inject(syn(local, 22, peer, 45000, 100));
+    let frames = drain();
+    if !tcp_frames(&frames).is_empty()
+        || arp_requests_for(&frames, peer) != 1
+        || arp_cache::__pending_count("ssh-port-a", peer) != 1
+    {
+        return TestResult::Fail("SYN-ACK used a neighbour from the other device");
+    }
+    arp_reply("ssh-port-a", local, peer, peer_mac);
+    let frames = drain();
+    let tcp = tcp_frames(&frames);
+    let [reply] = tcp.as_slice() else {
+        return TestResult::Fail("expected one SYN-ACK");
+    };
+    if reply[..6] != peer_mac
+        || reply[6..12] != [2, 0, 0, 0, 0, 0x31]
+        || frame_flags(reply) != FLAG_SYN | FLAG_ACK
+    {
+        return TestResult::Fail("wrong SYN-ACK Ethernet addresses or flags");
+    }
+    let iss = u32::from_be_bytes(reply[TCP_OFF + 4..TCP_OFF + 8].try_into().unwrap());
+    inject(Seg {
+        flags: FLAG_ACK,
+        ack: iss.wrapping_add(1),
+        ..syn(local, 22, peer, 45000, 101)
+    });
+    if !matches!(core::accept(id), Ok(Some(_))) {
+        return TestResult::Fail("SSH peer could not complete handshake");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_passive_open_uses_egress_neighbour);
+
+fn smoke_bound_listeners_reply_and_accept_on_their_device() -> TestResult {
+    let local_a = [10, 11, 12, 1];
+    let local_b = [10, 11, 12, 3];
+    let peer = reset("listen-a", local_a);
+    let mac_b = [2, 0, 0, 0, 0, 0x32];
+    iface::register("listen-b", mac_b, capture_send);
+    iface::add_addr("listen-b", local_b, 24);
+    let peer_mac = [2, 1, 2, 3, 4, 5];
+    arp_cache::insert("listen-b", peer, peer_mac);
+    let a = iface::ifindex_of("listen-a").unwrap();
+    let b = iface::ifindex_of("listen-b").unwrap();
+    let listen_a = core::listen_on_in(0, [0; 4], 22, 1, a).unwrap();
+    let listen_b = core::listen_on_in(0, [0; 4], 22, 1, b).unwrap();
+    let _ = drain();
+    let segment = |seq| syn(local_b, 22, peer, 45000, seq);
+    core::handle_segment_on(0, peer, local_b, &tcp_bytes(segment(100)), b);
+    let frames = drain();
+    let replies = tcp_frames(&frames);
+    let [reply] = replies.as_slice() else {
+        return TestResult::Fail("missing bound SYN-ACK");
+    };
+    if reply[..6] != peer_mac || reply[6..12] != mac_b || frame_flags(reply) != FLAG_SYN | FLAG_ACK
+    {
+        return TestResult::Fail("bound SYN-ACK left through the wrong device");
+    }
+    let iss = u32::from_be_bytes(reply[TCP_OFF + 4..TCP_OFF + 8].try_into().unwrap());
+    let ack = tcp_bytes(Seg {
+        flags: FLAG_ACK,
+        ack: iss.wrapping_add(1),
+        ..segment(101)
+    });
+    core::handle_segment_on(0, peer, local_b, &ack, b);
+    let Ok(Some(child)) = core::accept(listen_b) else {
+        return TestResult::Fail("bound listener did not receive the connection");
+    };
+    if __with_tcb(child, |t| t.oif) != Some(b) || core::accept(listen_a) != Ok(None) {
+        return TestResult::Fail("accepted connection lost its device binding");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_bound_listeners_reply_and_accept_on_their_device
+);
+
 /// `unres_qlen_bytes`: a neighbour holds at most `UNRES_QLEN_BYTES` of queued
 /// transmits; past it the oldest are dropped (never called), and the rest
 /// run in order when the neighbour resolves.
