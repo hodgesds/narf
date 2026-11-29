@@ -54,7 +54,7 @@ def crypt_payload(source, destination, key, length, offset, decrypt=False):
             dst.write(transform.update(block) + transform.finalize())
 
 
-def prepare(work):
+def prepare(work, stress=False):
     tree = work / "root"
     for directory in ("sbin", "usr/bin", "etc", "var/log", "run", "dev", "proc", "sys", "mnt", "data"):
         (tree / directory).mkdir(parents=True, exist_ok=True)
@@ -66,6 +66,11 @@ def prepare(work):
         ROOT / "packaging/device-mapper-init.c", "-o", tree / "sbin/openrc-init")
     (tree / "fixture-password").write_bytes(PASSWORD)
     (tree / "wrong-password").write_bytes(b"wrong-disposable-password")
+    stress_marker = tree / "fixture-stress"
+    if stress:
+        stress_marker.touch()
+    else:
+        stress_marker.unlink(missing_ok=True)
     (tree / "etc/fstab").write_text("/dev/mapper/data /data btrfs defaults 0 0\n")
     root_disk = work / "root.ext4"
     with root_disk.open("wb") as f:
@@ -94,7 +99,8 @@ def prepare(work):
         "cryptsetup", "luksDump", "--dump-json-metadata", str(encrypted)]))
     offset = int(metadata["segments"]["0"]["offset"])
     crypt_payload(plain, encrypted, key, plain.stat().st_size, offset)
-    (work / "fixture.json").write_text(json.dumps({"offset": offset, "bytes": plain.stat().st_size}))
+    (work / "fixture.json").write_text(json.dumps({
+        "offset": offset, "bytes": plain.stat().st_size, "stress": stress}))
 
 
 def main():
@@ -105,22 +111,29 @@ def main():
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--reuse", action="store_true", help="reuse previously prepared fixture images")
     parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--stress", action="store_true",
+                        help="exercise concurrent mapped I/O, fsync, rename and a heartbeat")
+    parser.add_argument("--cpus", type=int, choices=range(1, 65), default=2)
     parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg",
                         help="KVM uses host CPU features for distribution binaries built for this machine")
     args = parser.parse_args()
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not args.reuse:
-        prepare(work)
+        prepare(work, args.stress)
+    fixture = json.loads((work / "fixture.json").read_text())
+    if fixture.get("stress", False) != args.stress:
+        parser.error("reused fixture stress mode differs; prepare a fresh fixture")
     if args.prepare_only:
         return
     kernel, archive = args.kernel.resolve(), args.initramfs.resolve()
     serial = work / "serial.log"
     serial.write_bytes(b"")
-    report = {"passed": False, "kernel_sha256": hashlib.sha256(kernel.read_bytes()).hexdigest()}
+    report = {"passed": False, "kernel_sha256": hashlib.sha256(kernel.read_bytes()).hexdigest(),
+              "stress": args.stress, "cpus": args.cpus, "accel": args.accel}
     (work / "report.json").write_text(json.dumps(report, indent=2))
     command = ["qemu-system-x86_64", "-machine", "q35", "-accel", args.accel,
-               "-cpu", "host" if args.accel == "kvm" else "max", "-smp", "2", "-m", "4096",
+               "-cpu", "host" if args.accel == "kvm" else "max", "-smp", str(args.cpus), "-m", "4096",
                "-display", "none", "-monitor", "none", "-nic", "none", "-no-reboot",
                "-serial", f"file:{serial}", "-kernel", str(kernel), "-initrd", str(archive),
                "-append", f"root=UUID={ROOT_UUID} init=/sbin/openrc-init narf.disks=all console=ttyS0"]
@@ -135,6 +148,8 @@ def main():
             while True:
                 output = serial.read_text(errors="replace")
                 if "NARF-DM-PASS" in output:
+                    if args.stress and "NARF-DM-STRESS-PERSISTED-PASS" not in output:
+                        raise RuntimeError("guest did not run the requested stress test")
                     break
                 if ("NARF-DM-FAIL" in output or "KERNEL PANIC" in output or
                         "CPU EXCEPTION" in output or "FATAL EXCEPTION" in output or
@@ -148,15 +163,19 @@ def main():
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
-    fixture = json.loads((work / "fixture.json").read_text())
     decrypted = work / "persisted.btrfs"
     crypt_payload(work / "data.luks", decrypted, (work / "fixture-volume-key").read_bytes(),
                   fixture["bytes"], fixture["offset"], decrypt=True)
-    run("btrfs", "check", "--readonly", decrypted)
+    run("btrfs", "check", "--readonly", "--check-data-csum", decrypted)
     restored = work / "restored"
     restored.mkdir(exist_ok=True)
     run("btrfs", "restore", "-o", decrypted, restored)
     assert (restored / "proof").read_bytes() == b"NARF-DM-PERSISTED\n"
+    if args.stress:
+        for worker in range(2):
+            expected = b"".join(bytes((worker * 53 + block * 7 + i % 251) & 255
+                                     for i in range(65536)) for block in range(64))
+            assert (restored / f"stress-{worker}").read_bytes() == expected
     report["passed"] = True
     (work / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print("device-mapper cryptsetup/Btrfs interoperability: passed")
