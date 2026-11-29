@@ -31,6 +31,7 @@ pub(crate) fn secure_plan(
         None,
         &[],
         SnapshotLayout {
+            reset_foreign_stack: None,
             fields: [
                 (base >> 24) as u32,
                 ((base + size - 1) >> 24) as u32,
@@ -773,7 +774,9 @@ fn raphael_inventory_reports_the_rejecting_firmware_window() -> TestResult {
     }
     regs[0x196..0x19a].copy_from_slice(&[0x7fe00000, 0xf4, 0x7f8e9400, 0xf4]);
     regs[0x1a1..0x1a3].copy_from_slice(&[0x8000ffff, 0x8001003f]);
-    let run = |regs: &[u32], check: &mut InventoryCheck| {
+    let run = |regs: &[u32],
+               check: &mut InventoryCheck,
+               reset_foreign_stack: Option<&dyn Fn() -> bool>| {
         snapshot_with_layout(
             MmioRegion {
                 phys: PhysAddr::new(0xfce0000000),
@@ -783,6 +786,7 @@ fn raphael_inventory_reports_the_rejecting_firmware_window() -> TestResult {
             None,
             &[],
             SnapshotLayout {
+                reset_foreign_stack,
                 fields: [0xf400, 0xf47f, 0x7b8],
                 size: Some(2048 * MIB),
                 apu: true,
@@ -794,7 +798,7 @@ fn raphael_inventory_reports_the_rejecting_firmware_window() -> TestResult {
         )
     };
     let mut check = InventoryCheck::Aperture;
-    let Ok(plan) = run(&regs, &mut check) else {
+    let Ok(plan) = run(&regs, &mut check, None) else {
         return TestResult::Fail("Raphael Linux window/firmware reservation snapshot rejected");
     };
     if !plan
@@ -807,10 +811,9 @@ fn raphael_inventory_reports_the_rejecting_firmware_window() -> TestResult {
     {
         return TestResult::Fail("Raphael secure image or mailbox alias lost");
     }
-    // The failed physical boot did not log these registers. Inject separate
-    // refusals that both report Invalid, and check the exact offending inputs.
+    // Attribute malformed readbacks to the exact window that rejected them.
     regs[0x1b6] = 0;
-    if run(&regs, &mut check).err() != Some(Error::Invalid)
+    if run(&regs, &mut check, None).err() != Some(Error::Invalid)
         || check
             != (InventoryCheck::Cache {
                 index: 0,
@@ -824,7 +827,7 @@ fn raphael_inventory_reports_the_rejecting_firmware_window() -> TestResult {
     }
     regs[0x1b6] = 8;
     regs[0x197] = 0;
-    if run(&regs, &mut check).err() != Some(Error::Invalid)
+    if run(&regs, &mut check, None).err() != Some(Error::Invalid)
         || check
             != (InventoryCheck::Region {
                 number: 4,
@@ -834,6 +837,45 @@ fn raphael_inventory_reports_the_rejecting_firmware_window() -> TestResult {
             })
     {
         return TestResult::Fail("missing Region4 offset on failed inventory");
+    }
+    // Physical boot 0008, before Linux's PSP load. CW1 starts in the ATOM
+    // tail and ends in host System RAM. No inherited access can adopt it.
+    regs[0x197] = 0xf4;
+    regs[0x1ae] = 0x810dff6f;
+    regs[0x1b7] = 0x37fd0100;
+    if run(&regs, &mut check, None).err() != Some(Error::Invalid)
+        || run(&regs, &mut check, Some(&|| false)).err() != Some(Error::Busy)
+    {
+        return TestResult::Fail("foreign CW1 escaped without verified reset");
+    }
+    let resets = core::cell::Cell::new(0);
+    let reset = || {
+        resets.set(resets.get() + 1);
+        true
+    };
+    let Ok(plan) = run(&regs, &mut check, Some(&reset)) else {
+        return TestResult::Fail("PSP replacement of boot 0008 stack refused");
+    };
+    if resets.get() != 1
+        || plan.secure_dmub.windows[1].is_some()
+        || !plan
+            .protected
+            .iter()
+            .any(|r| r.owner == Owner::FirmwareTail && r.range == (0x7fe00000..0x80000000))
+    {
+        return TestResult::Fail("retired CW1 trusted, or its UMA tail released");
+    }
+    // Even for a PSP replacement, do not accept a foreign window that can
+    // reach unreserved VRAM, or a foreign instruction window.
+    regs[0x1ae] = 0x813fffff;
+    regs[0x1b7] = 0x37d00000;
+    if run(&regs, &mut check, Some(&reset)).err() != Some(Error::Invalid) {
+        return TestResult::Fail("unreserved crossing VRAM accepted");
+    }
+    regs[0x1ad] = 0x800dff6f;
+    regs[0x1b5] = 0x37fd0100;
+    if run(&regs, &mut check, Some(&reset)).err() != Some(Error::Invalid) || resets.get() != 1 {
+        return TestResult::Fail("crossing instruction window accepted");
     }
     TestResult::Pass
 }
@@ -942,6 +984,32 @@ fn raphael_vram_initializes_only_an_idle_display_aperture() -> TestResult {
         }) {
             return TestResult::Fail("GOP UMA alias not retained");
         }
+    }
+    // Exercise the platform entry and actual reset registers, including the
+    // restriction to a machine with no GOP or scanout client.
+    let dcn = amdgpu_dmub::Regs::DCN314;
+    regs[dcn.cntl as usize] = 1 << 16;
+    regs[0x1a6] = 0x01000000;
+    regs[0x1ae] = 0x810dff6f;
+    regs[0x1b7] = 0x37fd0100;
+    regs[0x1b8] = 8;
+    // SAFETY: same exclusive RAM-backed register fixture and no device DMA.
+    let replace =
+        |boot, clients: &[Range<u64>]| unsafe { Plan::read_for_psp(&gpu, &cap, boot, clients) };
+    let scanout = 0xf401000000..0xf401100000;
+    if replace(Some(BAR_BASE..BAR_BASE + MIB), &[]).err() != Some(Error::Invalid)
+        || replace(None, core::slice::from_ref(&scanout)).err() != Some(Error::Invalid)
+        || regs[dcn.cntl as usize] != 1 << 16
+    {
+        return TestResult::Fail("reset a DMCUB supporting a live display");
+    }
+    if replace(None, &[]).is_err()
+        || regs[dcn.cntl as usize] & (1 << 16) != 0
+        || regs[dcn.cntl2.unwrap() as usize] & 1 == 0
+        || regs[dcn.hub_reset as usize] & (1 << 8) == 0
+        || regs[0x1ae] != 0x810dff6f
+    {
+        return TestResult::Fail("foreign stack was not held in verified reset for the PSP");
     }
     TestResult::Pass
 }

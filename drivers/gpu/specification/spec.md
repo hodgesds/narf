@@ -15072,6 +15072,16 @@ CW2/CW7 and unsupported Region4/6 layouts also reject provisioning. DCN3 APUs
 retain the firmware Region4 mailbox alias and DCN3.5 Region6 shared state.
 CW0/1 addresses use the inverse MC translation; other supported windows use GPU addresses.
 
+The Raphael PSP replacement path can retire an inherited DMCUB stack whose
+first byte lies in the ATOM firmware tail and whose end exceeds UMA. It
+requires matching GMC/DCN geometry and an idle display with no boot or
+scanout clients. It forces and verifies DMCUB reset without asking firmware
+to execute on that stack. The ATOM tail stays reserved and the inherited
+stack supplies no authority over either UMA or host RAM. After PSP loads
+the replacement firmware, DMCUB reset release requires both complete,
+disjoint secure windows inside the new session's trusted memory region.
+The read-only inventory and direct loader reject a crossing window.
+
 The plan preserves full-aperture offsets even when BAR0 is smaller than VRAM.
 `Plan::into_pool` clips exclusions to the visible mapping before allocation.
 `unsafe Plan::unmapped_pool()` (called first) returns the VRAM above the

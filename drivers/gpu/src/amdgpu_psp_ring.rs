@@ -1742,6 +1742,29 @@ impl Psp {
     pub(crate) fn fb_location(&self) -> (u64, u64) {
         (self.session.fb_base, self.session.fb_offset)
     }
+    /// MC physical bounds of this session's acknowledged TMR. Raphael's
+    /// display loader reads back CW0/1 in this space before releasing reset.
+    pub(crate) fn raphael_dmub_tmr(&self) -> Result<Option<core::ops::Range<u64>>, Error> {
+        if self.kind != Kind::Raphael {
+            return Ok(None);
+        }
+        let tmr = self
+            .session
+            .tmr
+            .as_ref()
+            .filter(|_| self.session.tmr_ready)
+            .ok_or(Error::Invalid)?;
+        let start = tmr
+            .address()
+            .checked_sub(self.session.fb_base)
+            .and_then(|offset| self.session.fb_offset.checked_add(offset))
+            .ok_or(Error::Invalid)?;
+        let end = start
+            .checked_add(tmr.size())
+            .filter(|end| *end <= 1 << 48)
+            .ok_or(Error::Invalid)?;
+        Ok(Some(start..end))
+    }
     pub(crate) fn dmub_tmr(&self) -> Result<core::ops::Range<u64>, Error> {
         if self.kind.rdna2_profile().is_none()
             || !self.session.tmr_ready

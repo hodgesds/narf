@@ -279,6 +279,7 @@ impl Plan {
                     other_clients,
                     SnapshotLayout {
                         fields,
+                        reset_foreign_stack: None,
                         region6: rdna4.is_some(),
                         dcn30: navi22,
                         apu: false,
@@ -391,6 +392,31 @@ impl Plan {
         boot_framebuffer: Option<Range<u64>>,
         other_clients: &[Range<u64>],
     ) -> Result<Self, Error> {
+        // SAFETY: forwarded stable, exclusive read-only inventory contract.
+        unsafe { Self::read_apu(gpu, authority, boot_framebuffer, other_clients, false) }
+    }
+
+    /// Inventory for the platform's authenticated PSP replacement. With an
+    /// idle Raphael display this can hold a foreign firmware stack in reset.
+    /// # Safety
+    /// The caller owns DMCUB reset as well as the exclusive inventory in
+    /// `read`. Only the PSP loader may subsequently restart the engine.
+    pub(crate) unsafe fn read_for_psp(
+        gpu: &AmdGpu,
+        authority: &Cap<BusDeviceCap, Write>,
+        boot_framebuffer: Option<Range<u64>>,
+        other_clients: &[Range<u64>],
+    ) -> Result<Self, Error> {
+        // SAFETY: the platform owns the reset and subsequent verified restart.
+        unsafe { Self::read_apu(gpu, authority, boot_framebuffer, other_clients, true) }
+    }
+    unsafe fn read_apu(
+        gpu: &AmdGpu,
+        authority: &Cap<BusDeviceCap, Write>,
+        boot_framebuffer: Option<Range<u64>>,
+        other_clients: &[Range<u64>],
+        psp_replacement: bool,
+    ) -> Result<Self, Error> {
         let ip = amdgpu_dmub::dmub_ip(gpu).map_err(|_| Error::Unsupported)?;
         if ip.num_bases < 3 {
             return Err(Error::Unsupported);
@@ -417,9 +443,21 @@ impl Plan {
                 } else {
                     (display, None)
                 };
+                let reset = || {
+                    // SAFETY: bounded DCN3.1.5 bank, exclusive PSP replacement
+                    // and live PCI authority. No firmware memory is accessed.
+                    unsafe { crate::amdgpu_dmub_boot::reset_foreign_stack(gpu, base) }
+                };
+                let replacing = psp_replacement && apu
+                    && (gpu.chip.vid, gpu.chip.did) == (crate::amdgpu::AMD_VENDOR, crate::amdgpu::RAPHAEL)
+                    && (ip.major, ip.minor, ip.revision) == (3, 1, 5)
+                    && display == fields
+                    && boot_framebuffer.is_none()
+                    && other_clients.is_empty();
                 let layout = SnapshotLayout {
                     fields,
                     size,
+                    reset_foreign_stack: replacing.then_some(&reset),
                     region6: (ip.major, ip.minor) == (3, 5),
                     dcn30: false,
                     apu,
@@ -697,6 +735,7 @@ fn snapshot_with_fields(
         other_clients,
         SnapshotLayout {
             fields,
+            reset_foreign_stack: None,
             region6: false,
             dcn30: false,
             apu: false,
@@ -733,7 +772,10 @@ enum InventoryCheck {
         high: u32,
     },
 }
-struct SnapshotLayout {
+struct SnapshotLayout<'a> {
+    /// Available only to the exclusive PSP reset/replacement path on an idle
+    /// DCN3.1.5 display. Returns true only after reading back hardware reset.
+    reset_foreign_stack: Option<&'a dyn Fn() -> bool>,
     apu: bool,
     fields: [u32; 3],
     region6: bool,
@@ -748,7 +790,7 @@ fn snapshot_with_layout(
     vbios: &[u8],
     boot_framebuffer: Option<Range<u64>>,
     other_clients: &[Range<u64>],
-    layout: SnapshotLayout,
+    layout: SnapshotLayout<'_>,
     check: &mut InventoryCheck,
     mut read: impl FnMut(u32) -> u32,
 ) -> Result<Plan, Error> {
@@ -873,23 +915,40 @@ fn snapshot_with_layout(
             low,
             high,
         };
-        if [base, low, high].contains(&u32::MAX) {
-            return Err(Error::Invalid);
-        }
         // Treat TOP as inclusive for exclusions (conservative also for the
         // Linux CW3..6 end convention). The allocator rounds outward to pages.
-        let size = ((top & ADDRESS_MASK) as u64)
-            .checked_sub((base & ADDRESS_MASK) as u64)
-            .and_then(|n| n.checked_add(1))
-            .ok_or(Error::Invalid)?;
-        // linux-lit: 0xffff=DMCUB_REGION3_CW0_OFFSET_HIGH__DMCUB_REGION3_CW0_OFFSET_HIGH_MASK@dcn
-        // linux-lit: 0xffff_ff00=DMCUB_REGION3_CW0_OFFSET__DMCUB_REGION3_CW0_OFFSET_MASK@dcn
-        let mut address = ((high & 0xffff) as u64) << 32 | (low & 0xffff_ff00) as u64;
+        let window = amdgpu_dmub::cache_window(base, top, low, high).ok_or(Error::Invalid)?;
+        let size = window.end - window.start;
+        let mut address = window.start;
         if index <= 1 {
             address = address
                 .checked_sub(fb_offset)
                 .and_then(|n| n.checked_add(gpu_base))
                 .ok_or(Error::Invalid)?;
+        }
+        if index == 1
+            && (base & ADDRESS_MASK) == 1 << 24
+            && address < gpu_end
+            && address.checked_add(size).is_some_and(|end| end > gpu_end)
+            && plan.protected.iter().any(|r| {
+                r.owner == Owner::FirmwareTail
+                    && address >= gpu_base + r.range.start
+                    && r.range.end == vram_size
+            })
+        {
+            if let Some(reset) = layout.reset_foreign_stack {
+                // The in-VRAM suffix already belongs to firmware. The rest
+                // may be system RAM. Do not adopt this window or ask the old
+                // firmware to run STOP_FW on its unowned stack.
+                if !reset() {
+                    return Err(Error::Busy);
+                }
+                use core::fmt::Write as _;
+                let _ = writeln!(narf_console::Writer,
+                    "amdgpu: held DMCUB in reset for PSP replacement of CW1 {:#x}..{:#x} crossing UMA end {:#x}",
+                    window.start, window.end, fb_offset + vram_size);
+                continue;
+            }
         }
         plan.protect_dmub(address, size)?;
         // protect_dmub also permits wholly external GART mappings, which

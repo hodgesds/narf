@@ -955,12 +955,12 @@ pub(crate) fn prepare() -> Result<(Loader, Arc<Pool>), Error> {
             Firmware::open(gpu, &fw_cap).map_err(Error::Firmware),
         )?;
         let clients = stage_failed("display-inventory", inventory(gpu, &cap))?;
-        // SAFETY: sole boot owner, no NARF clients have initialized; VM clients
-        // are rejected and all live supported scanouts/cursors inventoried.
-        let plan = unsafe {
-            crate::amdgpu_vram_boot::Plan::read_optional(gpu, &cap, boot_range, &clients)
-        }
-        .map_err(Error::Memory);
+        // SAFETY: sole PSP/DMCUB boot owner. VM clients are rejected and all
+        // live supported scanouts/cursors inventoried. Only the secure loader
+        // can release reset after replacing a foreign Raphael firmware stack.
+        let plan =
+            unsafe { crate::amdgpu_vram_boot::Plan::read_for_psp(gpu, &cap, boot_range, &clients) }
+                .map_err(Error::Memory);
         let plan = stage_failed("vram-boot-plan", plan)?;
         // SAFETY: boot handoff owns the free VRAM; all subsequent display
         // clients share this pool. Firmware and boot surfaces remain excluded.
