@@ -256,11 +256,7 @@ pub fn bound_count() -> usize {
 /// `frame` does exactly that, because early sysfs population runs
 /// before `Stage::Device` probing binds anything).
 pub fn bound_devices() -> Vec<(BusDevice, &'static str)> {
-    BOUND
-        .lock()
-        .iter()
-        .map(|b| (b.device.clone(), b.name))
-        .collect()
+    BOUND.lock().iter().map(|b| (b.device, b.name)).collect()
 }
 
 /// Detach the device at `addr`: drop its binding record and, when
