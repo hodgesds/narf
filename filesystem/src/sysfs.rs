@@ -1599,6 +1599,11 @@ fn pci_rom_bar_size(cfg_phys: narf_memory::PhysAddr) -> (u64, u64) {
         return (0, 0);
     };
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    // SAFETY: `base` is the 4-byte-aligned ROM BAR dword inside this
+    // device's ECAM window (see the `ptr_for` guard above); the probe
+    // writes all-ones, reads the size mask, and restores `original`
+    // before returning, and it runs only at first populate, when no
+    // driver owns this config window yet.
     let (mask, restored) = unsafe {
         core::ptr::write_volatile(base as *mut u32, u32::MAX);
         let mask = core::ptr::read_volatile(base as *const u32);
