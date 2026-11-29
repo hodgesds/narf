@@ -1226,8 +1226,11 @@ impl<'a, M: MmioWindow + ?Sized> Modeset<'a, M> {
     ///   runs — the register bits must not change while the
     ///   port is enabled).
     ///
-    /// `scrambling` / `high_tmds_char_rate` are both set iff
-    /// the character rate exceeds 340 Mcsc.
+    /// `high_tmds_char_rate` is set iff the character rate
+    /// exceeds 340 Mcsc; `scrambling` is set above 340 Mcsc,
+    /// and at or below it when the sink declares low-rate
+    /// scrambling and the source supports it (the SCDC side
+    /// is written on every HDMI enable, Linux parity).
     pub fn modeset_hdmi(
         &mut self,
         primary_fb: &Framebuffer,
