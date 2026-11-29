@@ -170,6 +170,37 @@ readers never read MSRs or wait for another CPU. Workers
 cover CPUs online at startup; bringing a later hotplugged CPU into telemetry
 is not implemented yet.
 
+The same `cpuN/cpufreq/` directories also carry the Linux cpufreq policy
+interface (`Documentation/admin-guide/pm/cpufreq.rst`), registered by
+`sysfs_bridge::register_cpufreq_sysfs()` from the `cpufreq-init` initcall
+once a backend is live. `scaling_governor` (read/write) takes only the
+Linux names — `performance`, `schedutil` (NARF's Balanced), `powersave`,
+`userspace`; there is no `balanced` alias. `scaling_available_governors`
+lists all four; `scaling_driver` reports `intel_pstate`, `amd-pstate`,
+or `acpi-cpufreq`. `cpuinfo_min_freq` / `cpuinfo_max_freq` are the
+hardware limits in kHz (Linux `cppc_perf_to_khz`, linear in perf
+anchored on the nominal frequency); `cpuinfo_cur_freq` is the measured
+busy frequency; `cpuinfo_transition_latency` is `-1` (unknown).
+`scaling_min_freq` / `scaling_max_freq` (read/write) set the policy
+window one bound at a time, each clamped to the hardware range, an
+inverted window refused; `energy_performance_preference` (read/write)
+and `energy_performance_available_preferences` exist only for the
+HWP / CPPC backends and take `default`, `performance`,
+`balance_performance`, `balance_power`, `power`. A store returns
+EINVAL for an unknown name, unparseable input, an inverted window, or
+an unseeded CPU (the milliseconds between `cpufreq-init` and the
+first worker poll). Unlike the `CpuOpKind::SetGovernor` / `SetEpp`
+syscalls, which require the caller to run on the target CPU, a sysfs
+store accepts any CPU: a remote CPU's slot is mutated under the slot
+lock and its governor worker is kicked, so the change applies on the
+worker's next tick. `scaling_cur_freq` stays owned by the telemetry
+bridge and is not re-registered here. Omitted as remainders:
+`scaling_available_frequencies` (continuous perf range, no frequency
+table), `scaling_setspeed` (the Userspace policy has no desired-perf
+setter), `cpuinfo_avg_freq` / `bios_limit` (no backing), `policyX`
+directories (policies are per-CPU), and the `apply_freq_range`
+syscall stub, which is still unwired.
+
 ```rust
 pub struct Opp { pub freq_khz: u32, pub voltage_uv: u32 }
 
@@ -181,6 +212,21 @@ pub enum Policy { Performance, Balanced, Powersave, Userspace }
 pub fn set_policy_current(policy: Policy) -> Result<(), CpuFreqError>;
 pub fn set_epp_current(epp: u8) -> Result<(), CpuFreqError>;
 pub fn current_perf(cpu: CpuId) -> Option<PerfState>;
+
+// Linux sysfs control surface (any-CPU setters; see above).
+pub fn policy_linux_name(policy: Policy) -> &'static str;
+pub fn policy_from_linux_name(name: &str) -> Option<Policy>;
+pub fn epp_linux_name(epp: u8) -> Option<&'static str>;
+pub fn epp_from_linux_name(name: &str) -> Option<u8>;
+pub fn scaling_driver_name() -> Option<&'static str>;
+pub fn perf_to_khz(perf: u8, nominal_perf: u8, nominal_freq_khz: u64) -> u64;
+pub fn khz_to_perf(khz: u64, nominal_perf: u8, nominal_freq_khz: u64) -> u8;
+pub fn cpuinfo_khz_range(cpu: CpuId) -> Option<(u64, u64)>;
+pub fn window_khz(cpu: CpuId) -> Option<(u64, u64)>;
+pub fn set_policy(cpu: CpuId, policy: Policy) -> Result<(), CpuFreqError>;
+pub fn set_epp(cpu: CpuId, epp: u8) -> Result<(), CpuFreqError>;
+pub fn set_window(cpu: CpuId, min_perf: u8, max_perf: u8) -> Result<(), CpuFreqError>;
+pub fn kick_cpu(cpu: CpuId);
 
 // Thermal limit (passive cooling, §3.4): a ceiling in permille of
 // each CPU's policy window — 1000 = uncapped, 0 = window floor.

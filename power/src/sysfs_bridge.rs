@@ -684,6 +684,189 @@ pub fn populate_power_supply_and_thermal() {
     populate_power_state();
 }
 
+// ── cpufreq policy attributes ────────────────────────────────────────
+//
+// Linux `Documentation/admin-guide/pm/cpufreq.rst`: per-CPU policy
+// attributes under `/sys/devices/system/cpu/cpuN/cpufreq/`.
+// `cpu_frequency::start()` already owns `scaling_cur_freq` on the
+// same kobject (registered from the telemetry initcall); this
+// section adds the remaining policy attributes — including the
+// writable `scaling_governor` — and must NOT re-register
+// `scaling_cur_freq`.
+
+/// Parse a sysfs kHz store (`"123456\n"` → 123456). Garbage or an
+/// empty write is EINVAL.
+#[cfg(target_arch = "x86_64")]
+fn parse_khz(data: &[u8]) -> Result<u64, narf_filesystem::FsError> {
+    use narf_filesystem::FsError;
+    let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
+    text.trim().parse::<u64>().map_err(|_| FsError::InvalidData)
+}
+
+/// Register the Linux cpufreq policy attributes for one CPU under
+/// `cpu_dir` (`/sys/devices/system/cpu/`), i.e. in
+/// `cpuN/cpufreq/`. `cpu_dir` is a parameter (rather than the
+/// global root) so tests can pass a fresh kobject tree, following
+/// `cpu_frequency::install_sysfs_reader`.
+#[cfg(target_arch = "x86_64")]
+pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu: u32) {
+    use narf_filesystem::FsError;
+    let device = get_or_create_child(cpu_dir, &alloc::format!("cpu{cpu}"));
+    let policy = get_or_create_child(&device, "cpufreq");
+
+    // scaling_governor (rw): the Linux governor name; `schedutil`
+    // is NARF's Balanced. An unknown name is EINVAL; an unseeded
+    // CPU (no backend window yet) is EINVAL until its worker
+    // seeds the slot.
+    kobject_add_writable_attr(
+        &policy,
+        "scaling_governor",
+        move || {
+            crate::cpufreq::current_perf(cpu)
+                .map(|p| alloc::format!("{}\n", crate::cpufreq::policy_linux_name(p.policy)))
+                .unwrap_or_default()
+        },
+        move |data: &[u8]| {
+            let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
+            let policy =
+                crate::cpufreq::policy_from_linux_name(text.trim()).ok_or(FsError::InvalidData)?;
+            crate::cpufreq::set_policy(cpu, policy).map_err(|_| FsError::InvalidData)
+        },
+    );
+
+    // scaling_available_governors (ro): alphabetical, Linux order.
+    kobject_add_attr(&policy, "scaling_available_governors", || {
+        "performance powersave schedutil userspace\n".to_string()
+    });
+
+    // scaling_driver (ro): intel_pstate / amd-pstate / acpi-cpufreq.
+    kobject_add_attr(&policy, "scaling_driver", move || {
+        crate::cpufreq::scaling_driver_name()
+            .map(|name| alloc::format!("{name}\n"))
+            .unwrap_or_default()
+    });
+
+    // cpuinfo_cur_freq (ro): measured busy frequency, or empty
+    // while unavailable (same convention as scaling_cur_freq).
+    kobject_add_attr(&policy, "cpuinfo_cur_freq", move || {
+        crate::cpu_frequency::current_khz(cpu)
+            .map(|khz| alloc::format!("{khz}\n"))
+            .unwrap_or_default()
+    });
+
+    // cpuinfo_min_freq / cpuinfo_max_freq (ro): hardware limits.
+    kobject_add_attr(&policy, "cpuinfo_min_freq", move || {
+        crate::cpufreq::cpuinfo_khz_range(cpu)
+            .map(|(min, _)| alloc::format!("{min}\n"))
+            .unwrap_or_default()
+    });
+    kobject_add_attr(&policy, "cpuinfo_max_freq", move || {
+        crate::cpufreq::cpuinfo_khz_range(cpu)
+            .map(|(_, max)| alloc::format!("{max}\n"))
+            .unwrap_or_default()
+    });
+
+    // cpuinfo_transition_latency (ro): -1 = unknown (CPUFREQ_ETERNAL).
+    kobject_add_attr(&policy, "cpuinfo_transition_latency", || "-1\n".to_string());
+
+    // scaling_min_freq / scaling_max_freq (rw): policy window.
+    // One bound at a time, keeping the other; an inverted window
+    // is EINVAL.
+    kobject_add_writable_attr(
+        &policy,
+        "scaling_min_freq",
+        move || {
+            crate::cpufreq::window_khz(cpu)
+                .map(|(min, _)| alloc::format!("{min}\n"))
+                .unwrap_or_default()
+        },
+        move |data: &[u8]| {
+            let khz = parse_khz(data)?;
+            let max = crate::cpufreq::current_perf(cpu)
+                .ok_or(FsError::InvalidData)?
+                .max;
+            let min_perf =
+                crate::cpufreq::khz_to_perf_for_cpu(cpu, khz).ok_or(FsError::InvalidData)?;
+            crate::cpufreq::set_window(cpu, min_perf, max).map_err(|_| FsError::InvalidData)
+        },
+    );
+    kobject_add_writable_attr(
+        &policy,
+        "scaling_max_freq",
+        move || {
+            crate::cpufreq::window_khz(cpu)
+                .map(|(_, max)| alloc::format!("{max}\n"))
+                .unwrap_or_default()
+        },
+        move |data: &[u8]| {
+            let khz = parse_khz(data)?;
+            let min = crate::cpufreq::current_perf(cpu)
+                .ok_or(FsError::InvalidData)?
+                .min;
+            let max_perf =
+                crate::cpufreq::khz_to_perf_for_cpu(cpu, khz).ok_or(FsError::InvalidData)?;
+            crate::cpufreq::set_window(cpu, min, max_perf).map_err(|_| FsError::InvalidData)
+        },
+    );
+
+    // EPP attributes: only for the HWP / CPPC backends — Linux
+    // adds them only for intel_pstate / amd-pstate-epp.
+    if matches!(
+        crate::cpufreq::backend(),
+        crate::cpufreq::Backend::IntelHwp | crate::cpufreq::Backend::AmdCppc
+    ) {
+        kobject_add_writable_attr(
+            &policy,
+            "energy_performance_preference",
+            move || {
+                crate::cpufreq::current_perf(cpu)
+                    .map(|p| match crate::cpufreq::epp_linux_name(p.epp) {
+                        Some(name) => alloc::format!("{name}\n"),
+                        // A raw byte written via the EPP syscall
+                        // has no profile name; Linux never has
+                        // this case — report the byte itself.
+                        None => alloc::format!("{}\n", p.epp),
+                    })
+                    .unwrap_or_default()
+            },
+            move |data: &[u8]| {
+                let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
+                let epp =
+                    crate::cpufreq::epp_from_linux_name(text.trim()).ok_or(FsError::InvalidData)?;
+                crate::cpufreq::set_epp(cpu, epp).map_err(|_| FsError::InvalidData)
+            },
+        );
+        kobject_add_attr(&policy, "energy_performance_available_preferences", || {
+            "default performance balance_performance balance_power power\n".to_string()
+        });
+    }
+
+    // affected_cpus / related_cpus (ro): NARF policies are per-CPU,
+    // so both are the CPU itself.
+    kobject_add_attr(&policy, "affected_cpus", move || alloc::format!("{cpu}\n"));
+    kobject_add_attr(&policy, "related_cpus", move || alloc::format!("{cpu}\n"));
+}
+
+/// Register the cpufreq policy attributes for every CPU online at
+/// `cpufreq-init` time. Called from the `cpufreq-init` initcall's
+/// `Ok(())` arm, after `start_workers()` + passive cooling — i.e.
+/// only once a live backend exists. Registration requires
+/// `enable()` success; with no backend there are no policy attrs
+/// (telemetry's `scaling_cur_freq` is independent and unchanged).
+#[cfg(target_arch = "x86_64")]
+pub fn register_cpufreq_sysfs() {
+    let devices = get_or_create_child(&get_root(), "devices");
+    let system = get_or_create_child(&devices, "system");
+    let cpu_dir = get_or_create_child(&system, "cpu");
+    let cpus = narf_lib::smp::cpu_count() as usize;
+    for cpu in 0..cpus.min(narf_lib::percpu::MAX_CPUS) {
+        if !narf_lib::smp::is_online(cpu as u32) {
+            continue;
+        }
+        register_cpufreq_cpu(&cpu_dir, cpu as u32);
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────
 
 mod tests {
@@ -1322,4 +1505,272 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/sysfs_bridge", smoke_sysfs_power_state_store_refusals);
+
+    // ── cpufreq policy attributes ────────────────────────────────────
+    //
+    // Nominal 100 at 3_800_000 kHz (3.8 GHz base), hardware window
+    // perf 1..200 → cpuinfo 38_000..7_600_000 kHz. The reference
+    // is forced so the round-trips do not depend on host CPUID.
+
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_sysfs_cpufreq_governor_round_trip() -> TestResult {
+        use crate::cpufreq;
+        use narf_filesystem::sysfs::Kobject;
+        use narf_filesystem::FsError;
+        let cleanup = || {
+            __reset_for_test();
+            cpufreq::__reset_for_test();
+            crate::cpu_frequency::__reset_reference_khz_for_test();
+        };
+        cleanup();
+        cpufreq::__force_backend_for_test(cpufreq::Backend::AmdCppc);
+        crate::cpu_frequency::__set_reference_khz_for_test(3_800_000);
+        cpufreq::__seed_slot_for_test(0, 1, 100, 200);
+
+        let root = Kobject::new_root("cpu");
+        register_cpufreq_cpu(&root, 0);
+        let policy = match root
+            .get_child("cpu0")
+            .and_then(|dev| dev.get_child("cpufreq"))
+        {
+            Some(p) => p,
+            None => {
+                cleanup();
+                return TestResult::Fail("cpu0/cpufreq kobject missing");
+            }
+        };
+        // scaling_cur_freq is owned by the telemetry bridge, not
+        // re-registered here.
+        if policy.attr_show("scaling_cur_freq").is_some() {
+            cleanup();
+            return TestResult::Fail("scaling_cur_freq must not be re-registered");
+        }
+        if policy.attr_show("scaling_governor").as_deref() != Some("schedutil\n") {
+            cleanup();
+            return TestResult::Fail("initial governor must be schedutil (Balanced)");
+        }
+        if policy.attr_show("energy_performance_preference").as_deref()
+            != Some("balance_performance\n")
+        {
+            cleanup();
+            return TestResult::Fail("initial EPP must be balance_performance (0x80)");
+        }
+        if policy.attr_show("scaling_min_freq").as_deref() != Some("38000\n")
+            || policy.attr_show("scaling_max_freq").as_deref() != Some("7600000\n")
+        {
+            cleanup();
+            return TestResult::Fail("initial window must be the full hardware range");
+        }
+        if policy.attr_show("cpuinfo_min_freq").as_deref() != Some("38000\n")
+            || policy.attr_show("cpuinfo_max_freq").as_deref() != Some("7600000\n")
+        {
+            cleanup();
+            return TestResult::Fail("cpuinfo range must be (38000, 7600000) kHz");
+        }
+        if policy.attr_show("cpuinfo_transition_latency").as_deref() != Some("-1\n") {
+            cleanup();
+            return TestResult::Fail("transition latency must be -1 (unknown)");
+        }
+        if policy.attr_show("scaling_available_governors").as_deref()
+            != Some("performance powersave schedutil userspace\n")
+        {
+            cleanup();
+            return TestResult::Fail("available governors content");
+        }
+        if policy.attr_show("scaling_driver").as_deref() != Some("amd-pstate\n") {
+            cleanup();
+            return TestResult::Fail("scaling driver must be amd-pstate");
+        }
+        if policy
+            .attr_show("energy_performance_available_preferences")
+            .as_deref()
+            != Some("default performance balance_performance balance_power power\n")
+        {
+            cleanup();
+            return TestResult::Fail("available EPP preferences content");
+        }
+        if policy.attr_show("affected_cpus").as_deref() != Some("0\n")
+            || policy.attr_show("related_cpus").as_deref() != Some("0\n")
+        {
+            cleanup();
+            return TestResult::Fail("affected/related cpus must be the CPU itself");
+        }
+        // Storing "performance" moves the window floor to nominal
+        // and the EPP to 0x00 (the policy's own window, not a
+        // sysfs-side effect).
+        if policy.attr_store("scaling_governor", b"performance") != Some(Ok(()))
+            || policy.attr_show("scaling_governor").as_deref() != Some("performance\n")
+        {
+            cleanup();
+            return TestResult::Fail("governor store performance must land and read back");
+        }
+        if policy.attr_show("scaling_min_freq").as_deref() != Some("3800000\n")
+            || policy.attr_show("energy_performance_preference").as_deref() != Some("performance\n")
+        {
+            cleanup();
+            return TestResult::Fail("performance policy must floor the window at nominal");
+        }
+        if policy.attr_store("scaling_governor", b"balanced") != Some(Err(FsError::InvalidData)) {
+            cleanup();
+            return TestResult::Fail("the balanced alias must be refused");
+        }
+        if policy.attr_store("scaling_governor", b"bogus\n") != Some(Err(FsError::InvalidData)) {
+            cleanup();
+            return TestResult::Fail("unknown governor must be refused");
+        }
+        if policy.attr_store("scaling_max_freq", b"5700000") != Some(Ok(()))
+            || policy.attr_show("scaling_max_freq").as_deref() != Some("5700000\n")
+        {
+            cleanup();
+            return TestResult::Fail("max freq store must land perf 150 and read back");
+        }
+        if policy.attr_store("scaling_min_freq", b"1900000") != Some(Ok(()))
+            || policy.attr_show("scaling_min_freq").as_deref() != Some("1900000\n")
+        {
+            cleanup();
+            return TestResult::Fail("min freq store must land perf 50 and read back");
+        }
+        if policy.attr_store("scaling_min_freq", b"9999999") != Some(Err(FsError::InvalidData)) {
+            cleanup();
+            return TestResult::Fail("min above max must be refused");
+        }
+        if policy.attr_store("scaling_max_freq", b"garbage") != Some(Err(FsError::InvalidData))
+            || policy.attr_store("scaling_min_freq", b"") != Some(Err(FsError::InvalidData))
+        {
+            cleanup();
+            return TestResult::Fail("garbage and empty freq stores must be refused");
+        }
+        if policy.attr_store("energy_performance_preference", b"power") != Some(Ok(()))
+            || policy.attr_show("energy_performance_preference").as_deref() != Some("power\n")
+        {
+            cleanup();
+            return TestResult::Fail("EPP store power must land and read back");
+        }
+        if policy.attr_store("energy_performance_preference", b"default") != Some(Ok(()))
+            || policy.attr_show("energy_performance_preference").as_deref()
+                != Some("balance_performance\n")
+        {
+            cleanup();
+            return TestResult::Fail("EPP store default must land balance_performance");
+        }
+        if policy.attr_store("energy_performance_preference", b"bogus")
+            != Some(Err(FsError::InvalidData))
+        {
+            cleanup();
+            return TestResult::Fail("unknown EPP profile must be refused");
+        }
+        cleanup();
+        TestResult::Pass
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_sysfs_cpufreq_governor_round_trip
+    );
+
+    /// EPP attributes exist only for the HWP / CPPC backends;
+    /// `acpi-cpufreq` gets the governor and window knobs but no
+    /// EPP knobs (Linux adds them only for intel_pstate /
+    /// amd-pstate-epp).
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_sysfs_cpufreq_epp_absent_without_epp_backend() -> TestResult {
+        use crate::cpufreq;
+        use narf_filesystem::sysfs::Kobject;
+        let cleanup = || {
+            __reset_for_test();
+            cpufreq::__reset_for_test();
+        };
+        cleanup();
+        cpufreq::__force_backend_for_test(cpufreq::Backend::AcpiPss);
+        cpufreq::__seed_slot_for_test(0, 1, 100, 200);
+        let root = Kobject::new_root("cpu");
+        register_cpufreq_cpu(&root, 0);
+        let policy = match root
+            .get_child("cpu0")
+            .and_then(|dev| dev.get_child("cpufreq"))
+        {
+            Some(p) => p,
+            None => {
+                cleanup();
+                return TestResult::Fail("cpu0/cpufreq kobject missing");
+            }
+        };
+        if policy.attr_show("energy_performance_preference").is_some()
+            || policy
+                .attr_show("energy_performance_available_preferences")
+                .is_some()
+        {
+            cleanup();
+            return TestResult::Fail("EPP attrs must be absent for acpi-cpufreq");
+        }
+        if policy.attr_show("scaling_driver").as_deref() != Some("acpi-cpufreq\n") {
+            cleanup();
+            return TestResult::Fail("scaling driver must be acpi-cpufreq");
+        }
+        if policy.attr_store("scaling_governor", b"powersave") != Some(Ok(()))
+            || policy.attr_show("scaling_governor").as_deref() != Some("powersave\n")
+        {
+            cleanup();
+            return TestResult::Fail("governor must still work without EPP");
+        }
+        cleanup();
+        TestResult::Pass
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_sysfs_cpufreq_epp_absent_without_epp_backend
+    );
+
+    /// An unseeded CPU (backend live, worker has not seeded the
+    /// slot yet) reads empty and refuses stores — the
+    /// milliseconds-long window between `cpufreq-init` and the
+    /// first worker poll, not a missing backend.
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_sysfs_cpufreq_unseeded_cpu() -> TestResult {
+        use crate::cpufreq;
+        use narf_filesystem::sysfs::Kobject;
+        use narf_filesystem::FsError;
+        let cleanup = || {
+            __reset_for_test();
+            cpufreq::__reset_for_test();
+        };
+        cleanup();
+        cpufreq::__force_backend_for_test(cpufreq::Backend::AmdCppc);
+        let root = Kobject::new_root("cpu");
+        register_cpufreq_cpu(&root, 0);
+        let policy = match root
+            .get_child("cpu0")
+            .and_then(|dev| dev.get_child("cpufreq"))
+        {
+            Some(p) => p,
+            None => {
+                cleanup();
+                return TestResult::Fail("cpu0/cpufreq kobject missing");
+            }
+        };
+        if policy.attr_show("scaling_governor").as_deref() != Some("") {
+            cleanup();
+            return TestResult::Fail("unseeded governor must read empty");
+        }
+        if policy.attr_store("scaling_governor", b"performance") != Some(Err(FsError::InvalidData))
+        {
+            cleanup();
+            return TestResult::Fail("unseeded governor store must be refused");
+        }
+        if policy.attr_show("scaling_driver").as_deref() != Some("amd-pstate\n") {
+            cleanup();
+            return TestResult::Fail("driver name does not need a seeded slot");
+        }
+        if policy.attr_show("cpuinfo_min_freq").as_deref() != Some("")
+            || policy.attr_show("scaling_min_freq").as_deref() != Some("")
+        {
+            cleanup();
+            return TestResult::Fail("unseeded freq attrs must read empty");
+        }
+        cleanup();
+        TestResult::Pass
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!("power/sysfs_bridge", smoke_sysfs_cpufreq_unseeded_cpu);
 }
