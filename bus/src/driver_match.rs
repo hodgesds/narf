@@ -361,7 +361,6 @@ pub fn detach(authority: &Cap<BusRegistryCap, Grant>, addr: BusAddr) -> Result<b
     Ok(true)
 }
 
-<<<<<<< HEAD
 /// `device_shutdown()` for bound PCI functions: every recorded binding,
 /// newest first (Linux shuts devices down in reverse probe order),
 /// whose match registered a shutdown hook has it invoked with the bound
@@ -399,7 +398,6 @@ pub fn shutdown_bound(
     Ok(ran)
 }
 
-=======
 /// Linux attaches a newly registered PCI driver to the devices already on the
 /// bus. Our modules register before Stage::Device, so replay their attachment
 /// order for Ethernet controllers. Keep other devices in their walk slots,
@@ -476,7 +474,6 @@ fn smoke_module_ethernet_attach_order() -> narf_kernel_test::TestResult {
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("bus", smoke_module_ethernet_attach_order);
 
->>>>>>> 83986fe9f (pci: respect MCFG bus bounds and Ethernet module probe order)
 /// Walk every device in the bus registry and bind a driver to it.
 ///
 /// For each device, the matching `PciMatch` entries form a

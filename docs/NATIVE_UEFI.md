@@ -269,8 +269,10 @@ fails only when no free range fits. `cargo narf build efi-image --smoke
 initramfs, handoff and EFI boot-services pages reserved for the kernel lifetime;
 firmware configuration tables can still refer into the latter. It bounds the
 EFI map to 1024 descriptors and the coalesced kernel map to 64 regions; excess
-entries fail instead of being dropped. BGRX GOP framebuffers are passed to
-the existing kernel framebuffer ABI; other layouts use serial output.
+entries fail instead of being dropped. The loader examines each GOP's current
+mode and prefers a usable framebuffer on a firmware ConsoleOutDevice handle.
+A 32-bit BGRX framebuffer, including its equivalent bitmask mode, passes to
+the kernel. Unsupported pixel layouts use serial output.
 
 The EFI entry prints the firmware's `SecureBoot` and `SetupMode` variables
 before ExitBootServices. This is the enforcement-state evidence used by the
