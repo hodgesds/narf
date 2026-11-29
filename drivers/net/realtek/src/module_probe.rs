@@ -5,7 +5,7 @@ use crate::{
 };
 use alloc::sync::Arc;
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 struct Nic {
     device: BusDevice,
     controller: Arc<rtl8125::RtlNic>,
@@ -13,12 +13,27 @@ struct Nic {
     state: AtomicU8,
     firmware_deadline: platform::time::Deadline,
     next_attempt: platform::Lock<Option<platform::time::Deadline>>,
+    tx_errors: AtomicU32,
 }
 impl network::Nic for Nic {
     fn transmit(&self, frame: &[u8]) -> Result<(), i32> {
         self.controller
             .transmit(frame, &platform::net::TxMeta::plain())
-            .map_err(|_| -5)
+            .map_err(|error| {
+                // Failure path only, logarithmically rate-limited. A timeout
+                // used to become an unobservable EIO above the module bridge.
+                let count = self
+                    .tx_errors
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1);
+                if count.is_power_of_two() {
+                    narf_module_rt::printkln!(
+                        "rtl8125: TX failed: {error:?} (count={count}, PHYStatus={:#04x})",
+                        self.controller.phy_status()
+                    );
+                }
+                -5
+            })
     }
     fn poll(&self) {
         if self.state.load(Ordering::Acquire) == 0 {
@@ -88,6 +103,7 @@ fn bring_up(token: u64) -> Result<(), i32> {
             state: AtomicU8::new(0),
             firmware_deadline: platform::time::Deadline::after_ms(60_000),
             next_attempt: platform::Lock::new(None),
+            tx_errors: AtomicU32::new(0),
         }),
     )
 }

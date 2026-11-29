@@ -95,8 +95,9 @@ but falling inside the EQ-only UAR range. CQ/QP contexts and the send
 doorbell now use page 128 on this card. The module model rejects a CQ in
 the EQ-only range and checks both queue contexts and the actual send MMIO
 address; it fails with the old allocator. This corrects a Linux-reference
-mismatch, but resolving the physical `SW2HW_CQ` failure and working traffic
-remain unconfirmed until the next hardware test.
+mismatch, but the subsequent physical boot still rejected `SW2HW_CQ` with
+`InternalErr` and `uar=128` (`narf-boot-0004.log`). CQ creation and working
+traffic remain unresolved; the UAR change alone does not fix this card.
 
 The following still require confirmation on a ConnectX-3 card at boot
 (QEMU cannot exercise them):

@@ -357,6 +357,7 @@ pub mod network {
         nic: Arc<dyn Nic>,
         polling: AtomicBool,
         transmitting: AtomicBool,
+        carrier: AtomicBool,
     }
     static DEVICES: Lock<Vec<Arc<Bound>>> = Lock::new(Vec::new());
     fn lookup(token: u64) -> Option<Arc<Bound>> {
@@ -388,16 +389,16 @@ pub mod network {
                 &mut ifindex,
             )
         })?;
+        let carrier = nic.link_up();
         // SAFETY: newly registered interface belongs to this device grant.
-        result(unsafe {
-            ffi::narf_netif_set_link(device.token, ifindex, u32::from(nic.link_up()))
-        })?;
+        result(unsafe { ffi::narf_netif_set_link(device.token, ifindex, u32::from(carrier)) })?;
         DEVICES.lock().push(Arc::new(Bound {
             token: device.token,
             ifindex,
             nic,
             polling: AtomicBool::new(false),
             transmitting: AtomicBool::new(false),
+            carrier: AtomicBool::new(carrier),
         }));
         // SAFETY: static poll callback and device token remain valid until the kernel drains upcalls.
         result(unsafe {
@@ -438,15 +439,25 @@ pub mod network {
             return 0;
         };
         if device.nic.failed() {
+            narf_module_rt::printkln!(
+                "module-net: ifindex={} device failed; stopping poller",
+                device.ifindex
+            );
             // SAFETY: owner/device/ifindex are validated by the KABI.
             let _ = unsafe { ffi::narf_netif_set_link(token, device.ifindex, 0) };
             return -5;
         }
         device.nic.poll();
+        let carrier = device.nic.link_up();
         // SAFETY: KABI validates the interface against this device and owner.
-        let _ = unsafe {
-            ffi::narf_netif_set_link(token, device.ifindex, u32::from(device.nic.link_up()))
-        };
+        let result = unsafe { ffi::narf_netif_set_link(token, device.ifindex, u32::from(carrier)) };
+        if result == 0 && device.carrier.swap(carrier, Ordering::Relaxed) != carrier {
+            narf_module_rt::printkln!(
+                "module-net: ifindex={} carrier {}",
+                device.ifindex,
+                if carrier { "up" } else { "down" }
+            );
+        }
         0
     }
     pub fn deliver(token: u64, frame: &mut [u8]) {

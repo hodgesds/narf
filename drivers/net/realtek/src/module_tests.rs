@@ -30,6 +30,16 @@ fn module_firmware_packet_io_and_failures() {
     }
     assert_eq!(hw::transmit(1, &frame), 0);
     assert_eq!(hw::MODEL.lock().unwrap().sent[0], frame);
+    // A carrier loss is independent of successful PHY initialization, and
+    // renegotiation must restore TX without rerunning firmware.
+    let phy = hw::MODEL.lock().unwrap().reg(3, 0x6c);
+    hw::MODEL.lock().unwrap().regs.insert((3, 0x6c), phy & !2);
+    assert_eq!(hw::poll(1), 0);
+    assert!(!hw::MODEL.lock().unwrap().carrier);
+    assert_eq!(hw::transmit(1, &frame), -100);
+    hw::MODEL.lock().unwrap().regs.insert((3, 0x6c), phy);
+    assert_eq!(hw::poll(1), 0);
+    assert!(hw::MODEL.lock().unwrap().carrier);
     {
         hw::MODEL.lock().unwrap().inject_rtl(&frame, 0, 0);
     }

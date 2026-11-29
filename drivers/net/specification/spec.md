@@ -921,6 +921,9 @@ for at most 60 seconds; reads span 64 KiB chunks without a fixed total-size
 buffer. PHY bytecode parsing uses fallible allocation; execution validates
 jumps and has both a 30-second deadline and a finite instruction budget.
 Firmware failure stops setup and restores the software page selector.
+The module logs carrier transitions and terminal poller failure. RTL8125 TX
+failures report the driver error, PHYStatus and a cumulative count at powers
+of two; successful packet traffic does not emit per-packet diagnostics.
 
 ConnectX-3 uses onboard flash firmware plus paged host context memory,
 not an external firmware file; see [mlx4](mlx4.md) for command and memory
