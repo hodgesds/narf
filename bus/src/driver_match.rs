@@ -906,6 +906,11 @@ fn teardown_device_ctx(mut ctx: DeviceCtx) {
     // A wireless host retains its native futures/DMA independently of module
     // text. Withdraw it while the original probe authority is still current.
     crate::module_wireless::retire_device(ctx.owner, ctx.token);
+    // A monitor token is bound to this owner's netdev: drop it with the
+    // device, so no handle outlives the interface it published for.
+    MONITOR_TOKENS
+        .lock()
+        .retain(|entry| entry.owner != ctx.owner);
     if let Some(iface) = ctx.net_iface.take() {
         let _ = narf_net::iface::unregister(&iface.name);
     }
@@ -2461,6 +2466,216 @@ pub fn module_netif_rx(owner: u64, token: u64, ifindex: u32, frame: &mut [u8]) -
     0
 }
 
+/// Administrative state bits reported by [`module_netif_link_state`]:
+/// link-up, carrier, radiotap link layer.
+pub const MODULE_NETIF_LINK_UP: u32 = 1;
+pub const MODULE_NETIF_CARRIER: u32 = 1 << 1;
+pub const MODULE_NETIF_RADIOTAP: u32 = 1 << 2;
+
+/// Link-layer values for [`module_netif_set_link_layer`]: Ethernet (the
+/// station default) and radiotap (a monitor interface).
+pub const MODULE_NETIF_LINK_ETHERNET: u32 = 0;
+pub const MODULE_NETIF_LINK_RADIOTAP: u32 = 1;
+
+/// Administrative state of exactly this module-owned device/interface, as
+/// one flags word ([`MODULE_NETIF_LINK_UP`] / [`MODULE_NETIF_CARRIER`] /
+/// [`MODULE_NETIF_RADIOTAP`]). A module's service pass reads it to learn
+/// admin-UP/DOWN — the trigger the built-in monitor worker reads from the
+/// netdev entry — without any netdev record crossing the KABI.
+pub fn module_netif_link_state(owner: u64, token: u64, ifindex: u32) -> Result<u32, i32> {
+    let (cap, name) = {
+        let g = DEVICE_CTXS.lock();
+        let Some(ctx) = g
+            .iter()
+            .find(|ctx| ctx.owner == owner && ctx.token == token)
+        else {
+            return Err(-19);
+        };
+        let Some(iface) = ctx
+            .net_iface
+            .as_ref()
+            .filter(|iface| iface.ifindex == ifindex)
+        else {
+            return Err(-22);
+        };
+        (ctx.cap, iface.name.clone())
+    };
+    if cap.invoke(DeviceOp(|| ())).is_err() {
+        return Err(-19);
+    }
+    let Some(entry) = narf_net::iface::lookup(&name) else {
+        return Err(-19);
+    };
+    let mut state = 0u32;
+    if entry.link_up {
+        state |= MODULE_NETIF_LINK_UP;
+    }
+    if entry.carrier {
+        state |= MODULE_NETIF_CARRIER;
+    }
+    if entry.link_layer == narf_net::iface::LinkLayer::Ieee80211Radiotap {
+        state |= MODULE_NETIF_RADIOTAP;
+    }
+    Ok(state)
+}
+
+/// Switch a down, carrier-free module interface's link representation (the
+/// KABI form of `narf_net::iface::set_link_layer`). A real change bumps the
+/// packet generation and retires bound packet hooks, so an old monitor token
+/// cannot publish under the new representation.
+pub fn module_netif_set_link_layer(owner: u64, token: u64, ifindex: u32, layer: u32) -> i32 {
+    let layer = match layer {
+        MODULE_NETIF_LINK_ETHERNET => narf_net::iface::LinkLayer::Ethernet,
+        MODULE_NETIF_LINK_RADIOTAP => narf_net::iface::LinkLayer::Ieee80211Radiotap,
+        _ => return -22,
+    };
+    let (cap, name) = {
+        let g = DEVICE_CTXS.lock();
+        let Some(ctx) = g
+            .iter()
+            .find(|ctx| ctx.owner == owner && ctx.token == token)
+        else {
+            return -19;
+        };
+        let Some(iface) = ctx
+            .net_iface
+            .as_ref()
+            .filter(|iface| iface.ifindex == ifindex)
+        else {
+            return -22;
+        };
+        (ctx.cap, iface.name.clone())
+    };
+    match cap.invoke(DeviceOp(|| {
+        narf_net::iface::set_link_layer(&name, layer).is_ok()
+    })) {
+        Ok(true) => 0,
+        Ok(false) => -16,
+        Err(_) => -19,
+    }
+}
+
+/// One issued monitor-capture token: the kernel's `MonitorRxToken` behind
+/// an opaque, owner-scoped, never-reused handle. The module holds only the
+/// handle; every frame/end call re-validates the token's currency against
+/// the live netdev (generation / namespace / mode rebind), exactly as
+/// `narf_net::iface::on_monitor_frame_from` does for built-in drivers. A
+/// handle survives no device teardown: [`teardown_device_ctx`] drops the
+/// owner's tokens, and a token whose interface was rebound or removed
+/// simply refuses its frames.
+struct MonitorToken {
+    handle: u64,
+    owner: u64,
+    token: narf_net::iface::MonitorRxToken,
+}
+
+static MONITOR_TOKENS: IrqSafeSpinLock<Vec<MonitorToken>> = IrqSafeSpinLock::new(Vec::new());
+static NEXT_MONITOR_HANDLE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// Begin AF_PACKET monitor publication on exactly this module-owned
+/// device/interface, after the module's native sniffer receipts. The
+/// snapshot is taken here, in the kernel, so the token binds the same
+/// generation / namespace / identity the built-in `begin_monitor_rx`
+/// requires; the returned handle is the only thing that crosses to the
+/// module. Fails `-16` when the interface is not an admin-UP radiotap
+/// netdev or already has a live capture.
+pub fn module_netif_monitor_begin(owner: u64, token: u64, ifindex: u32) -> Result<u64, i32> {
+    let (cap, name) = {
+        let g = DEVICE_CTXS.lock();
+        let Some(ctx) = g
+            .iter()
+            .find(|ctx| ctx.owner == owner && ctx.token == token)
+        else {
+            return Err(-19);
+        };
+        let Some(iface) = ctx
+            .net_iface
+            .as_ref()
+            .filter(|iface| iface.ifindex == ifindex)
+        else {
+            return Err(-22);
+        };
+        (ctx.cap, iface.name.clone())
+    };
+    if cap.invoke(DeviceOp(|| ())).is_err() {
+        return Err(-19);
+    }
+    let Some(snapshot) = narf_net::iface::lookup(&name) else {
+        return Err(-19);
+    };
+    let Some(rx_token) = narf_net::iface::begin_monitor_rx(&snapshot) else {
+        return Err(-16);
+    };
+    let handle = NEXT_MONITOR_HANDLE
+        .fetch_update(
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+            |id| id.checked_add(1),
+        )
+        .map_err(|_| -75)?;
+    MONITOR_TOKENS.lock().push(MonitorToken {
+        handle,
+        owner,
+        token: rx_token,
+    });
+    Ok(handle)
+}
+
+/// Publish one validated radiotap+MPDU buffer only to AF_PACKET, under a
+/// token [`module_netif_monitor_begin`] issued. `dev` is the module's probe
+/// token: the device context must still be live, so a handle cannot publish
+/// after its device retired. `-19` when the device, the handle, or the
+/// owner is unknown, the token is stale after a rebind, or the frame fails
+/// the radiotap validation `on_monitor_frame_from` performs.
+pub fn module_netif_monitor_frame(owner: u64, dev: u64, token: u64, frame: &[u8]) -> i32 {
+    if !DEVICE_CTXS
+        .lock()
+        .iter()
+        .any(|ctx| ctx.owner == owner && ctx.token == dev)
+    {
+        return -19;
+    }
+    let rx_token = {
+        let g = MONITOR_TOKENS.lock();
+        match g.iter().find(|t| t.handle == token && t.owner == owner) {
+            Some(entry) => entry.token,
+            None => return -19,
+        }
+    };
+    if narf_net::iface::on_monitor_frame_from(rx_token, frame) {
+        0
+    } else {
+        -19
+    }
+}
+
+/// End the capture a token [`module_netif_monitor_begin`] issued and drop
+/// its handle. `dev` is the module's probe token: the device context must
+/// still be live. Returns 0 whenever the handle belonged to the caller — a
+/// token already retired by a rebind has nothing left to stop.
+pub fn module_netif_monitor_end(owner: u64, dev: u64, token: u64) -> i32 {
+    if !DEVICE_CTXS
+        .lock()
+        .iter()
+        .any(|ctx| ctx.owner == owner && ctx.token == dev)
+    {
+        return -19;
+    }
+    let rx_token = {
+        let mut g = MONITOR_TOKENS.lock();
+        match g
+            .iter()
+            .position(|t| t.handle == token && t.owner == owner)
+            .map(|index| g.remove(index).token)
+        {
+            Some(token) => token,
+            None => return -19,
+        }
+    };
+    let _ = narf_net::iface::end_monitor_rx(rx_token);
+    0
+}
+
 /// The single `PciProbeFn` installed for every module-registered match.
 /// Dispatches to the module's thunk by the discovered device's IDs.
 fn module_probe_trampoline(
@@ -2821,6 +3036,7 @@ pub fn __reset_for_test() {
     INTERNED_NAMES.lock().clear();
     REMOVE_FNS.lock().clear();
     BOUND.lock().clear();
+    MONITOR_TOKENS.lock().clear();
 }
 
 fn smoke_module_dma_quarantine_survives_context_teardown() -> narf_kernel_test::TestResult {
@@ -3012,3 +3228,115 @@ fn smoke_module_pci_cfg_window_validates() -> narf_kernel_test::TestResult {
 }
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("bus", smoke_module_pci_cfg_window_validates);
+
+/// A module monitor token is generation-bound: a link-layer rebind retires
+/// it, and only a fresh begin on the new generation publishes again.
+/// The radiotap frame is built from the Linux layout (version 0, FLAGS +
+/// CHANNEL present, a 24-byte management MPDU), not from production output.
+fn smoke_module_netif_monitor_token_generation_fence() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let owner = 0x1_2260;
+    let token = 0x1_2261;
+    let mac = [0x02, 0x00, 0x5e, 0x00, 0x53, 0x99];
+    let Some((name, ifindex)) = __install_module_netif_for_test(owner, token, mac) else {
+        return TestResult::Fail("monitor token fixture netdev install");
+    };
+    let cleanup = |name: &str| {
+        narf_net::iface::set_link_state(name, false);
+        __remove_module_device_for_test(token);
+    };
+    // A version-0 radiotap header (FLAGS + CHANNEL present) + a beacon MPDU.
+    let mut frame = alloc::vec![0u8; 14 + 28];
+    frame[2..4].copy_from_slice(&14u16.to_le_bytes());
+    frame[4..8].copy_from_slice(&0x2au32.to_le_bytes());
+    frame[10..12].copy_from_slice(&5180u16.to_le_bytes());
+    frame[12..14].copy_from_slice(&0x0100u16.to_le_bytes());
+    frame[14] = 0x80;
+    if module_netif_link_state(owner, token, ifindex) != Ok(0)
+        || module_netif_link_state(owner + 1, token, ifindex) != Err(-19)
+        || module_netif_link_state(owner, token, ifindex + 1) != Err(-22)
+        || module_netif_set_link_layer(owner, token, ifindex, 2) != -22
+        || module_netif_set_link_layer(owner, token, ifindex, MODULE_NETIF_LINK_RADIOTAP) != 0
+        || module_netif_link_state(owner, token, ifindex) != Ok(MODULE_NETIF_RADIOTAP)
+        || module_netif_monitor_begin(owner, token, ifindex) != Err(-16)
+    {
+        cleanup(&name);
+        return TestResult::Fail("monitor link-state query or radiotap switch");
+    }
+    narf_net::iface::set_link_state(&name, true);
+    if module_netif_link_state(owner, token, ifindex)
+        != Ok(MODULE_NETIF_LINK_UP | MODULE_NETIF_RADIOTAP)
+    {
+        cleanup(&name);
+        return TestResult::Fail("admin-UP did not reach the module link-state query");
+    }
+    let handle = match module_netif_monitor_begin(owner, token, ifindex) {
+        Ok(handle) => handle,
+        Err(_) => {
+            cleanup(&name);
+            return TestResult::Fail("monitor begin on an admin-UP radiotap netdev");
+        }
+    };
+    if module_netif_monitor_begin(owner, token, ifindex) != Err(-16)
+        || module_netif_monitor_frame(owner, token, handle, &frame) != 0
+        || module_netif_monitor_frame(owner + 1, token, handle, &frame) != -19
+        || module_netif_monitor_frame(owner, token, handle + 1000, &frame) != -19
+        || module_netif_monitor_frame(owner, token, handle, &[0u8; 4]) != -19
+        || !narf_net::iface::lookup(&name).is_some_and(|entry| entry.carrier)
+    {
+        cleanup(&name);
+        return TestResult::Fail("monitor publication or foreign/stale handle checks");
+    }
+    // Rebind: DOWN, back to Ethernet — the generation bump retires the token.
+    narf_net::iface::set_link_state(&name, false);
+    if module_netif_set_link_layer(owner, token, ifindex, MODULE_NETIF_LINK_ETHERNET) != 0
+        || module_netif_monitor_frame(owner, token, handle, &frame) != -19
+        || module_netif_monitor_begin(owner, token, ifindex) != Err(-16)
+    {
+        cleanup(&name);
+        return TestResult::Fail("stale monitor token published after a mode rebind");
+    }
+    if module_netif_monitor_end(owner, token, handle) != 0
+        || module_netif_monitor_frame(owner, token, handle, &frame) != -19
+    {
+        cleanup(&name);
+        return TestResult::Fail("ended monitor token still published");
+    }
+    // A fresh begin on the new generation publishes again.
+    if module_netif_set_link_layer(owner, token, ifindex, MODULE_NETIF_LINK_RADIOTAP) != 0 {
+        cleanup(&name);
+        return TestResult::Fail("radiotap switch after a rebind");
+    }
+    narf_net::iface::set_link_state(&name, true);
+    let fresh = match module_netif_monitor_begin(owner, token, ifindex) {
+        Ok(handle) => handle,
+        Err(_) => {
+            cleanup(&name);
+            return TestResult::Fail("monitor re-begin after a rebind");
+        }
+    };
+    if fresh == handle
+        || module_netif_monitor_frame(owner, token, fresh, &frame) != 0
+        || module_netif_monitor_end(owner, token, fresh) != 0
+        || module_netif_monitor_frame(owner, token, fresh, &frame) != -19
+        || narf_net::iface::lookup(&name).is_some_and(|entry| entry.carrier)
+    {
+        cleanup(&name);
+        return TestResult::Fail("monitor re-begin reused a retired handle or left carrier up");
+    }
+    // Device teardown drops a live handle with the interface.
+    narf_net::iface::set_link_state(&name, true);
+    let live = match module_netif_monitor_begin(owner, token, ifindex) {
+        Ok(handle) => handle,
+        Err(_) => {
+            cleanup(&name);
+            return TestResult::Fail("monitor begin for the teardown check");
+        }
+    };
+    __remove_module_device_for_test(token);
+    if module_netif_monitor_frame(owner, token, live, &frame) != -19 {
+        return TestResult::Fail("monitor token outlived its device teardown");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("bus", smoke_module_netif_monitor_token_generation_fence);

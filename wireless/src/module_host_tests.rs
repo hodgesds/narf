@@ -146,6 +146,17 @@ fn register(f: &Fixture) -> Option<Arc<dyn WirelessNetIface>> {
     find_shell(f.mac)
 }
 
+/// Like [`register`], but with the caller's mode bits — a monitor-capable
+/// module advertises STATION | MONITOR (0x5).
+fn register_modes(f: &Fixture, modes: u32) -> Option<Arc<dyn WirelessNetIface>> {
+    let mut request = valid_request(f.ifindex, f.mac);
+    request[10..14].copy_from_slice(&modes.to_le_bytes());
+    if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
+        return None;
+    }
+    find_shell(f.mac)
+}
+
 fn find_shell(mac: [u8; 6]) -> Option<Arc<dyn WirelessNetIface>> {
     registry::list()
         .into_iter()
@@ -554,6 +565,9 @@ static SCRIPT_MODE: AtomicUsize = AtomicUsize::new(0);
 static LAST_EVENT: AtomicU64 = AtomicU64::new(0);
 static LAST_LEN: AtomicUsize = AtomicUsize::new(0);
 static LAST_BYTE6: AtomicUsize = AtomicUsize::new(0);
+/// First four payload bytes as a little-endian u32 (a monitor channel's
+/// frequency, or an iftype word).
+static LAST_U32: AtomicU32 = AtomicU32::new(0);
 static CALLBACK_TOKEN: AtomicU64 = AtomicU64::new(0);
 static CALLBACK_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -569,6 +583,13 @@ extern "C" fn scripted_module(token: u64, event: u32, payload: *const u8, len: u
     let bytes = unsafe { core::slice::from_raw_parts(payload, len) };
     LAST_BYTE6.store(
         bytes.get(6).copied().unwrap_or(0) as usize,
+        Ordering::Release,
+    );
+    LAST_U32.store(
+        bytes
+            .get(..4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4])))
+            .unwrap_or(0),
         Ordering::Release,
     );
     let id = SCRIPT_SESSION.load(Ordering::Acquire);
@@ -776,4 +797,140 @@ fn smoke_module_host_shell_refusal_disconnect_and_unsupported() -> TestResult {
 kernel_test_in!(
     "wireless/module-host",
     smoke_module_host_shell_refusal_disconnect_and_unsupported
+);
+
+// ── monitor mode (mt76.ko slice 1) ──────────────────────────────────────
+
+/// A monitor-capable `REGISTER_WIPHY` advertises MONITOR; a station-only
+/// one does not. Any explicitly supplied MONITOR_FLAGS mask is refused,
+/// exactly as the built-in mt76 driver's trait default refuses it.
+fn smoke_module_host_monitor_advertised_and_flags_refused() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(station) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let Some(station_shell) = register(&station) else {
+        return TestResult::Fail("REGISTER_WIPHY failed");
+    };
+    if station_shell.current_iftype() != 2
+        || station_shell
+            .get_wireless_info()
+            .modes
+            .contains(WirelessModes::MONITOR)
+    {
+        return TestResult::Fail("station-only REGISTER_WIPHY advertised MONITOR");
+    }
+    let Some(monitor) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let Some(shell) = register_modes(&monitor, 0x5) else {
+        return TestResult::Fail("monitor REGISTER_WIPHY failed");
+    };
+    if !shell
+        .get_wireless_info()
+        .modes
+        .contains(WirelessModes::MONITOR)
+        || shell.validate_monitor_flags(0).is_ok()
+        || shell.validate_monitor_flags(1 << 6).is_ok()
+        || shell.validate_monitor_flags(u32::MAX).is_ok()
+    {
+        return TestResult::Fail("MONITOR advertised without the mode bit, or flags accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_monitor_advertised_and_flags_refused
+);
+
+/// `SET_IFTYPE` / `SET_MONITOR_CHANNEL` reach the module as the new events
+/// with the documented payloads; unadvertised roles and monitor channel
+/// selection while in station mode never reach it.
+fn smoke_module_host_monitor_iftype_and_channel_events() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let Some(shell) = register_modes(&f, 0x5) else {
+        return TestResult::Fail("monitor REGISTER_WIPHY failed");
+    };
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    let channel = crate::monitor::Channel {
+        frequency_mhz: 5180,
+        width: 3,
+        center1_mhz: 5190,
+        center2_mhz: 0,
+    };
+    if shell.set_monitor_channel(channel).is_ok()
+        || CALLBACK_CALLS.load(Ordering::Acquire) != 0
+        || shell.set_iftype(3).is_ok()
+        || CALLBACK_CALLS.load(Ordering::Acquire) != 0
+        || shell.set_iftype(6).is_err()
+        || shell.current_iftype() != 6
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_SET_IFTYPE)
+        || LAST_LEN.load(Ordering::Acquire) != 4
+        || LAST_U32.load(Ordering::Acquire) != 6
+    {
+        return TestResult::Fail("monitor mode change did not reach the module as SET_IFTYPE");
+    }
+    if shell.set_monitor_channel(channel).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_SET_MONITOR_CHANNEL)
+        || LAST_LEN.load(Ordering::Acquire) != 16
+        || LAST_U32.load(Ordering::Acquire) != 5180
+    {
+        return TestResult::Fail("monitor channel did not reach the module as SET_MONITOR_CHANNEL");
+    }
+    if shell.set_iftype(2).is_err()
+        || shell.current_iftype() != 2
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_SET_IFTYPE)
+        || LAST_U32.load(Ordering::Acquire) != 2
+    {
+        return TestResult::Fail("return to station mode did not reach the module");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_monitor_iftype_and_channel_events
+);
+
+/// A mode change is refused while the module reports an association: the
+/// host's carrier guard, not the module, stops it, so no event is sent.
+fn smoke_module_host_monitor_iftype_busy_while_associated() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(1) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let Some(shell) = register_modes(&f, 0x5) else {
+        return TestResult::Fail("monitor REGISTER_WIPHY failed");
+    };
+    let req = AssociateRequest {
+        bssid: AP,
+        ssid: b"narf".to_vec(),
+        frequency_mhz: 2437,
+        channel: 6,
+        security: SecurityConfig::Wpa2 { psk: [0x42; 32] },
+        ie: Vec::new(),
+    };
+    if narf_scheduler::block_on_spin(shell.associate(req)).is_err() || !shell.link_up() {
+        return TestResult::Fail("association failed against a reporting module");
+    }
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    if shell.set_iftype(6).is_ok()
+        || shell.current_iftype() != 2
+        || CALLBACK_CALLS.load(Ordering::Acquire) != 0
+    {
+        return TestResult::Fail("mode change reached the module while associated");
+    }
+    if narf_scheduler::block_on_spin(shell.disassociate()).is_err()
+        || shell.set_iftype(6).is_err()
+        || shell.current_iftype() != 6
+    {
+        return TestResult::Fail("mode change failed after disconnect");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_monitor_iftype_busy_while_associated
 );

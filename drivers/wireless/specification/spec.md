@@ -2052,7 +2052,8 @@ services come from `src/platform/`: `kernel.rs` re-exports the kernel crates;
   - The netif bridge names the netdev `wlan%d`.
   - `REGISTER_WIPHY` (§4.1) advertises the firmware-reported bands, HT/VHT,
     the built-in eight cipher suites and `PSK_OFFLOAD | SAE_OFFLOAD |
-    REPORTS_DISCONNECT`, four scan SSIDs and 600 bytes of scan IEs.
+    REPORTS_DISCONNECT`, four scan SSIDs and 600 bytes of scan IEs, with the
+    mode bits STATION and MONITOR.
   - Scan, connect (open, PSK, SAE) and disconnect run the same boot-owner
     entry points and scan/join helpers (`iface_station.rs`) as the built-in
     netdev. A `CONNECT` without a BSSID or frequency takes the strongest
@@ -2063,12 +2064,36 @@ services come from `src/platform/`: `kernel.rs` re-exports the kernel crates;
     queued and serviced on the next pass. Peer loss is reported as
     `DISCONNECTED` with the AP's reason; a firmware failure resets the radio
     on the built-in 1 s / 5 s / 30 s schedule.
+- **Passive monitor capture** (`iface_module.rs`, the built-in
+  `mt7921.md` "Passive monitor capture" carried into the `.ko`).
+  - The host drives the down-only mode change (`SET_IFTYPE`, station 2 /
+    monitor 6) and channel selection (`SET_MONITOR_CHANNEL`: frequency,
+    width, center1, center2) through the `WIFI` family host; the module
+    validates the channel against its radio and the current regulatory
+    domain exactly as built in (20/40/80 MHz, MT7922-only contiguous 160,
+    6 GHz only with the real NIC capability) and switches the netdev's link
+    representation through `narf_netif_set_link_layer`, which bumps the
+    packet generation and retires bound packet hooks.
+  - Any explicitly supplied MONITOR_FLAGS mask is refused by the host,
+    exactly as the built-in driver's trait default refuses it (ACTIVE /
+    injection, error-frame and cooked/control requests); absent flags select
+    the passive raw OTHER_BSS/CONTROL profile.
+  - On admin-UP the service pass starts the native sniffer through the same
+    retained boot transport as built in (`Transport::{start_monitor,
+    stop_monitor}`: UNI DEV/BSS records, NO_IR-only domain, OTHER_BSS /
+    CONTROL filters, UNI SNIFFER enable) and publishes radiotap+MPDU frames
+    to AF_PACKET through the `narf_netif_monitor_*` KABI exports, under a
+    kernel-minted token that enforces the generation / namespace /
+    mode-rebind rules. Frames never enter the station RX epoch or
+    Ethernet/IP ingress; a stale token stops publication and retires the
+    sniffer. No station port, key, BA, data TX or injection grant follows
+    from monitor state.
 - **Parameters.** `.narf_kparams` declares `debug`; `mt76.debug=1` enables
   the routine traces the built-in prints under `mt76.dyndbg=+p`.
-- **Not carried (built-in only).** AP, P2P and monitor roles (the AP/P2P
-  owner code is linked but no authority can be minted); WoW and system PM;
-  scheduled scan; roaming; CQM, survey and station statistics; power-save
-  control; the association-comeback event; the userspace SME.
+- **Not carried (built-in only).** AP and P2P roles (the AP/P2P owner code
+  is linked but no authority can be minted); WoW and system PM; scheduled
+  scan; roaming; CQM, survey and station statistics; power-save control;
+  the association-comeback event; the userspace SME.
 - **Private family (retired).** The mt76 copy-mode family (`0x6d74_3736`,
   version 1, `module_host.rs`) is gone: no host answers it, and `mt76.ko`
   runs MCU/WFDMA in-module over the generic `WIFI` host. `module_tests.rs`

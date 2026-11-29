@@ -17,7 +17,10 @@
 //!   MCU/WFDMA in-module over the generic `WIFI` host instead.
 //! - As a module, `mt7921::pci_kabi` binds the function over the KABI and
 //!   `iface_module` publishes the station netdev and wiphy through the netif
-//!   bridge and the generic `WIFI` family host (version 2).
+//!   bridge and the generic `WIFI` family host (version 2), plus the passive
+//!   monitor role: MONITOR advertised in `REGISTER_WIPHY`, mode and channel
+//!   driven by the host's `SET_IFTYPE` / `SET_MONITOR_CHANNEL` events,
+//!   capture published to AF_PACKET under a kernel-minted token.
 //!
 //! ## Hardware validation is gated
 //!

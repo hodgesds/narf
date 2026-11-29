@@ -20,14 +20,24 @@
 //!   events run [`ModuleNetdev::scan`] / [`ModuleNetdev::associate`] /
 //!   [`ModuleNetdev::disassociate`] (the station owner does WPA2-PSK and
 //!   WPA3-SAE with PMF itself), answered with `SCAN_RESULT` / `SCAN_DONE` /
-//!   `CONNECT_RESULT` / `DISCONNECTED`;
+//!   `CONNECT_RESULT` / `DISCONNECTED`; `SET_IFTYPE` / `SET_MONITOR_CHANNEL`
+//!   run the down-only mode change and monitor channel selection below;
+//! - **monitor** — the passive capture the built-in netdev owns, carried
+//!   here: `REGISTER_WIPHY` advertises MONITOR beside STATION, the host
+//!   refuses any explicit MONITOR_FLAGS mask, and the service pass starts
+//!   the native sniffer on admin-UP (UNI DEV/BSS records, NO_IR-only
+//!   domain, OTHER_BSS/CONTROL filters, UNI SNIFFER enable) and publishes
+//!   radiotap+MPDU frames to AF_PACKET under a kernel-minted token, never
+//!   into the station RX epoch or Ethernet/IP. ACTIVE/injection,
+//!   error-frame and cooked/control flag requests are refused exactly as
+//!   built in (any explicit mask);
 //! - **data** — the service task is the built-in worker pass: mask and
 //!   acknowledge the device sources, one packet step (queued TX, a batch of
 //!   RX), key service, unmask; a peer or firmware loss is reported as
 //!   `DISCONNECTED` with mac80211's reason, and the built-in recovery
 //!   schedule (1 s, 5 s, 30 s) resets the radio.
 //!
-//! Not carried (built-in only): AP, P2P and monitor roles; WoW and system PM;
+//! Not carried (built-in only): AP and P2P roles; WoW and system PM;
 //! scheduled scan; roaming; CQM, survey and station statistics; power-save
 //! control; the association-comeback event; the userspace SME.
 
@@ -84,6 +94,11 @@ mod ffi {
             len: usize,
             out_len: *mut usize,
         ) -> i32;
+        pub fn narf_netif_link_state(dev: u64, ifindex: u32, out_state: *mut u32) -> i32;
+        pub fn narf_netif_set_link_layer(dev: u64, ifindex: u32, layer: u32) -> i32;
+        pub fn narf_netif_monitor_begin(dev: u64, ifindex: u32, out_token: *mut u64) -> i32;
+        pub fn narf_netif_monitor_frame(dev: u64, token: u64, frame: *const u8, len: usize) -> i32;
+        pub fn narf_netif_monitor_end(dev: u64, token: u64) -> i32;
     }
 }
 
@@ -100,7 +115,17 @@ mod wifi {
     pub const EVENT_CONNECT: u32 = 0x02;
     pub const EVENT_DISCONNECT: u32 = 0x03;
     pub const EVENT_SCAN_ABORT: u32 = 0x04;
+    pub const EVENT_SET_IFTYPE: u32 = 0x05;
+    pub const EVENT_SET_MONITOR_CHANNEL: u32 = 0x06;
     pub const MODE_STATION: u32 = 1;
+    pub const MODE_MONITOR: u32 = 4;
+    /// `narf_netif_link_state` bits: link-up, carrier, radiotap link layer.
+    pub const LINK_UP: u32 = 1;
+    pub const LINK_CARRIER: u32 = 1 << 1;
+    pub const LINK_RADIOTAP: u32 = 1 << 2;
+    /// `narf_netif_set_link_layer` values: Ethernet, radiotap.
+    pub const LINK_LAYER_ETHERNET: u32 = 0;
+    pub const LINK_LAYER_RADIOTAP: u32 = 1;
     pub const HW_HT: u8 = 1;
     pub const HW_VHT: u8 = 2;
     pub const FLAG_PSK_OFFLOAD: u8 = 0x01;
@@ -149,6 +174,15 @@ pub struct ModuleNetdev {
     serviced: AtomicBool,
     recovery_attempts: AtomicU32,
     recovery_after_ns: AtomicU64,
+    /// Current `NL80211_IFTYPE_*` (station = 2 until a `SET_IFTYPE` the
+    /// host accepted moves it to monitor = 6).
+    iftype: AtomicU32,
+    /// Retained receive-only monitor channel, selected while down.
+    monitor_channel: IrqSafeSpinLock<Option<narf_wireless::monitor::Channel>>,
+    /// Native sniffer running and publication live.
+    monitor_started: AtomicBool,
+    /// Opaque kernel-minted AF_PACKET publication token, if any.
+    monitor_token: IrqSafeSpinLock<Option<u64>>,
 }
 
 /// The one radio. Callbacks find it here.
@@ -471,6 +505,193 @@ impl ModuleNetdev {
         Ok(())
     }
 
+    /// Admin state of this netdev, read through the KABI (bit 0 link-up,
+    /// bit 1 carrier, bit 2 radiotap). Zero when the call fails, so a
+    /// failed query reads as down — never as up.
+    fn link_state(&self) -> u32 {
+        let mut state = 0u32;
+        // SAFETY: `state` is a live local.
+        let rc =
+            unsafe { ffi::narf_netif_link_state(platform::device(), self.ifindex, &mut state) };
+        if rc == 0 {
+            state
+        } else {
+            0
+        }
+    }
+
+    /// The built-in `change_iftype`, module subset: station (2) and monitor
+    /// (6) only — AP/P2P stay built-in-only. Synchronous: the host drives it
+    /// through `EVENT_SET_IFTYPE` and records the new type only on 0. The
+    /// link-layer switch is the KABI `narf_netif_set_link_layer` call, which
+    /// bumps the packet generation and retires bound packet hooks; a monitor
+    /// capture already running, an association, a pending station teardown,
+    /// or an up/carrier netdev refuses with `-16`.
+    fn change_iftype(&self, iftype: u32) -> i32 {
+        if !matches!(iftype, 2 | 6) {
+            return -95;
+        }
+        let _control = match self.control.try_lock() {
+            Some(guard) => guard,
+            None => return -16,
+        };
+        if self.teardown_needed.load(Ordering::Acquire)
+            || self.link_up()
+            || self.monitor_started.load(Ordering::Acquire)
+            || radio_needs_recovery()
+            || matches!(transport::boot_status(), transport::BootStatus::Running)
+        {
+            return -16;
+        }
+        if self.link_state() & (wifi::LINK_UP | wifi::LINK_CARRIER) != 0 {
+            return -16;
+        }
+        let layer = if iftype == 6 {
+            wifi::LINK_LAYER_RADIOTAP
+        } else {
+            wifi::LINK_LAYER_ETHERNET
+        };
+        // SAFETY: no pointers cross; `dev`/`ifindex` are this module's own.
+        let rc = unsafe { ffi::narf_netif_set_link_layer(platform::device(), self.ifindex, layer) };
+        if rc != 0 {
+            return rc;
+        }
+        self.iftype.store(iftype, Ordering::Release);
+        self.scan_cache.lock().clear();
+        self.scan_beaconed.lock().clear();
+        0
+    }
+
+    /// The built-in `configure_monitor`, module subset: retain a receive-only
+    /// monitor channel while down. The channel is validated against the
+    /// radio and the current regulatory domain, exactly as built in (20/40/
+    /// 80 MHz, MT7922-only contiguous 160, 6 GHz only with the real NIC
+    /// capability). No default channel is assumed.
+    fn configure_monitor(&self, channel: narf_wireless::monitor::Channel) -> i32 {
+        let _control = match self.control.try_lock() {
+            Some(guard) => guard,
+            None => return -16,
+        };
+        if self.iftype.load(Ordering::Acquire) != 6 {
+            return -95;
+        }
+        if self.link_state() & wifi::LINK_UP != 0 || self.monitor_started.load(Ordering::Acquire) {
+            return -16;
+        }
+        let domain = match platform::reg_db::ensure_domain() {
+            Ok(domain) => domain,
+            Err(_) => return -13,
+        };
+        if transport::validate_monitor_channel(self.radio, &domain, channel).is_err() {
+            return -22;
+        }
+        *self.monitor_channel.lock() = Some(channel);
+        0
+    }
+
+    /// End AF_PACKET publication under the issued token, if any. The firmware
+    /// sniffer stop is the poll path's job (async); this only retires the
+    /// kernel-side token, so a stale setup can never publish again.
+    fn close_monitor(&self) {
+        if let Some(token) = self.monitor_token.lock().take() {
+            // SAFETY: `token` is a handle this module's begin call returned.
+            let _ = unsafe { ffi::narf_netif_monitor_end(platform::device(), token) };
+        }
+    }
+
+    /// The built-in `poll_monitor`, module subset: on admin-UP in monitor
+    /// mode, start the native sniffer after the current receive-policy and
+    /// silicon validation, begin AF_PACKET publication under a kernel-minted
+    /// token, and step the bounded capture; on DOWN, a stale token, or radio
+    /// failure, close the token and stop the sniffer. Frames publish only
+    /// through the token — never into the station RX epoch or Ethernet/IP.
+    async fn poll_monitor(&self) {
+        if radio_needs_recovery() {
+            self.close_monitor();
+            let _ = self.finish_teardown(false).await;
+            self.monitor_started.store(false, Ordering::Release);
+        }
+        let state = self.link_state();
+        let running = self.monitor_started.load(Ordering::Acquire);
+        let token = *self.monitor_token.lock();
+        if running && (state & wifi::LINK_UP == 0 || token.is_none()) {
+            self.close_monitor();
+            let _ = transport::stop_boot_monitor().await;
+            self.monitor_started.store(false, Ordering::Release);
+            return;
+        }
+        if state & wifi::LINK_UP == 0 {
+            return;
+        }
+        if !running {
+            let Some(channel) = *self.monitor_channel.lock() else {
+                log(format_args!(
+                    "monitor up without a channel; configure one while down"
+                ));
+                return;
+            };
+            match transport::start_boot_monitor(channel).await {
+                Ok(()) => {}
+                Err(Error::Busy) => return,
+                Err(error) => {
+                    log(format_args!("monitor start failed: {error:?}"));
+                    return;
+                }
+            }
+            let mut handle = 0u64;
+            // SAFETY: `handle` is a live local.
+            let rc = unsafe {
+                ffi::narf_netif_monitor_begin(platform::device(), self.ifindex, &mut handle)
+            };
+            if rc != 0 {
+                log(format_args!("monitor publication refused ({rc})"));
+                let _ = transport::stop_boot_monitor().await;
+                return;
+            }
+            *self.monitor_token.lock() = Some(handle);
+            self.monitor_started.store(true, Ordering::Release);
+        }
+        let report = match transport::step_boot_monitor() {
+            Ok(report) => report,
+            Err(Error::Busy) => return,
+            Err(error) => {
+                log(format_args!("monitor step failed: {error:?}"));
+                self.close_monitor();
+                if !radio_needs_recovery() {
+                    let _ = transport::stop_boot_monitor().await;
+                    self.monitor_started.store(false, Ordering::Release);
+                }
+                return;
+            }
+        };
+        // The guard must not survive an await: the module executor requires
+        // `Send` futures, and the spinlock guard is `!Send`.
+        let token = *self.monitor_token.lock();
+        if let Some(token) = token {
+            for frame in report.frames {
+                // SAFETY: `frame` names `len` readable bytes for the call.
+                let rc = unsafe {
+                    ffi::narf_netif_monitor_frame(
+                        platform::device(),
+                        token,
+                        frame.as_ptr(),
+                        frame.len(),
+                    )
+                };
+                if rc != 0 {
+                    // A stale token (rebind, namespace move): stop publishing
+                    // under it and retire the sniffer; the next pass restarts
+                    // cleanly if the interface is still up in monitor mode.
+                    log(format_args!("monitor publication refused ({rc})"));
+                    self.close_monitor();
+                    let _ = transport::stop_boot_monitor().await;
+                    self.monitor_started.store(false, Ordering::Release);
+                    break;
+                }
+            }
+        }
+    }
+
     /// Deliver one received Ethernet frame to the stack (`narf_netif_rx`).
     fn deliver(&self, mut frame: Vec<u8>) {
         // SAFETY: `frame` names `len` bytes the call may rewrite in place.
@@ -543,7 +764,14 @@ impl ModuleNetdev {
 
     /// The built-in `poll_data`, station subset: teardown/recovery, the
     /// packet step and the key/control service of an associated link.
+    /// Monitor mode returns into `poll_monitor` first, before any station
+    /// work: no station BSS, key service, or TX queue runs under a monitor
+    /// capture.
     async fn poll_data(&self) {
+        if self.iftype.load(Ordering::Acquire) == 6 {
+            self.poll_monitor().await;
+            return;
+        }
         if self.teardown_needed.load(Ordering::Acquire) || radio_needs_recovery() {
             if let Some(_control) = self.control.try_lock() {
                 let _ = self.finish_teardown(false).await;
@@ -707,6 +935,26 @@ extern "C" fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
         // A firmware scan runs to its end; the host discards an aborted
         // scan's results.
         wifi::EVENT_SCAN_ABORT => 0,
+        wifi::EVENT_SET_IFTYPE => {
+            if bytes.len() != 4 {
+                return -22;
+            }
+            dev.change_iftype(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        }
+        wifi::EVENT_SET_MONITOR_CHANNEL => {
+            if bytes.len() != 16 {
+                return -22;
+            }
+            let word = |at: usize| {
+                u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+            };
+            dev.configure_monitor(narf_wireless::monitor::Channel {
+                frequency_mhz: word(0),
+                width: word(4),
+                center1_mhz: word(8),
+                center2_mhz: word(12),
+            })
+        }
         _ => -95,
     }
 }
@@ -857,7 +1105,7 @@ fn encode_register_wiphy(ifindex: u32, radio: RadioInfo) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&ifindex.to_le_bytes());
     out.extend_from_slice(&radio.capabilities.mac);
-    out.extend_from_slice(&wifi::MODE_STATION.to_le_bytes());
+    out.extend_from_slice(&(wifi::MODE_STATION | wifi::MODE_MONITOR).to_le_bytes());
     out.push(hw);
     out.push(CIPHER_SUITES.len() as u8);
     out.push(bands.len() as u8);
@@ -949,6 +1197,10 @@ pub fn register(info: RadioInfo) -> Result<(), WirelessError> {
         serviced: AtomicBool::new(false),
         recovery_attempts: AtomicU32::new(0),
         recovery_after_ns: AtomicU64::new(0),
+        iftype: AtomicU32::new(2),
+        monitor_channel: IrqSafeSpinLock::new(None),
+        monitor_started: AtomicBool::new(false),
+        monitor_token: IrqSafeSpinLock::new(None),
     });
     let rc = dev.report(
         wifi::OP_REGISTER_WIPHY,
@@ -972,6 +1224,11 @@ pub fn register(info: RadioInfo) -> Result<(), WirelessError> {
 pub fn withdraw() {
     if let Some(dev) = NETDEV.lock().take() {
         dev.dead.store(true, Ordering::Release);
+        // Retire AF_PACKET publication first: the netdev goes away with the
+        // device, and a live token must never outlive it. The firmware
+        // sniffer itself is retired by the transport removal that follows
+        // (`retire_for_removal`).
+        dev.close_monitor();
         dev.clear_link();
     }
     LINE.raise();
