@@ -10,6 +10,22 @@ use crate::{
     source_for, view_of, BlobSource, FirmwareError, BLOB_TRAILER_MAGIC,
 };
 
+/// Assert the production registration contract, without replacing or running
+/// the boot registry: GPU firmware consumers must not precede discovery.
+fn smoke_firmware_initramfs_precedes_device_probes() -> TestResult {
+    use narf_init::{registered_names, Stage};
+    if !registered_names(Stage::Early).contains(&"initramfs-stage") {
+        return TestResult::Fail("initramfs staging is not registered before firmware discovery");
+    }
+    if !registered_names(Stage::Fs).contains(&"firmware-scan-initramfs")
+        || registered_names(Stage::Late).contains(&"firmware-scan-initramfs")
+    {
+        return TestResult::Fail("initramfs firmware must be discovered before device probes");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("firmware", smoke_firmware_initramfs_precedes_device_probes);
+
 /// Build an unsigned firmware blob whose payload is the supplied
 /// bytes followed by the all-zero "unsigned" sentinel trailer.
 /// Useful only under `firmware-allow-unsigned`; signed-build
