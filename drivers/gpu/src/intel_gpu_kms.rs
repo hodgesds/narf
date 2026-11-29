@@ -1429,6 +1429,17 @@ impl Display {
             .and_then(|backend| backend.status())
             .map_or(0, |status| status.epoch)
     }
+
+    /// The mode-state card index of this display, for the HDMI KMS
+    /// connector model (`intel_gpu_hdmi_kms`).
+    pub(crate) fn card_index(&self) -> u32 {
+        self.platform.index
+    }
+
+    /// The display's BAR0 region, for the HDMI KMS connector model.
+    pub(crate) fn bar(&self) -> narf_bus::MmioRegion {
+        self.platform.bar
+    }
 }
 
 impl<M: Platform> Device<M> {

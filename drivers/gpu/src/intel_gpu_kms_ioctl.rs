@@ -322,6 +322,10 @@ struct Plan {
     /// `SETCRTC` without a framebuffer): after the console restore, the
     /// panel's crtc goes off where the backend can turn it off.
     off: bool,
+    /// A legacy SETCRTC on an HDMI connector: the route its execution
+    /// drives (the connector, its CRTC, the DDI, lit or off). `None`
+    /// for every panel commit.
+    hdmi: Option<crate::intel_gpu_hdmi_kms::HdmiRoute>,
     /// "Content Protection" / "HDCP Content Type" connector changes
     /// (drm_atomic_connector_set_property), committed into the connector
     /// state with the transaction and then handed to HDCP
@@ -433,9 +437,25 @@ impl Plan {
             }
             other => other,
         };
-        let previous = previous
-            .or_else(|| card.crtcs.first().cloned())
-            .ok_or(FsError::NoDevice)?;
+        // The plan's geometry is the console's until an HDMI SETCRTC
+        // re-roots it to the advertised mode (see the arm below).
+        let mut geometry = geometry;
+        // A legacy SETCRTC names its CRTC: stage against that CRTC, not
+        // the panel. A queued projection names a predecessor only when it
+        // is for the same CRTC; any other CRTC stages from the card's
+        // live state. Every other request keeps the panel default.
+        let previous = match &request {
+            Request::SetCrtc(r, _) => {
+                let target = card
+                    .crtc(r.crtc_id)
+                    .map(|c| c.clone())
+                    .map_err(|_| FsError::NotFound)?;
+                previous.filter(|p| p.id == target.id).unwrap_or(target)
+            }
+            _ => previous
+                .or_else(|| card.crtcs.first().cloned())
+                .ok_or(FsError::NoDevice)?,
+        };
         let fixed = previous
             .mode
             .or_else(|| {
@@ -473,6 +493,7 @@ impl Plan {
             legacy_store,
             damage: crate::drm::fb_cmd::Damage::Full,
             off: false,
+            hdmi: None,
             protection: Vec::new(),
         };
         let mut fb = p.next.primary_fb;
@@ -581,6 +602,12 @@ impl Plan {
             }
             Request::PageFlip(r) => {
                 primary_changed = true;
+                // PageFlip on a lit HDMI pipe is out of scope: the pipe's
+                // scanout is the legacy session's allocation, not a
+                // flippable DRM plane.
+                if crate::intel_gpu_hdmi_kms::ddi_for_hdmi_crtc(r.crtc_id).is_some() {
+                    return Err(FsError::NotFound);
+                }
                 if r.flags & !EVENT != 0 || r.reserved != 0 {
                     return Err(FsError::InvalidData);
                 }
@@ -615,6 +642,32 @@ impl Plan {
                 }
                 if r.fb_id != 0 && r.mode_valid != 0 && !same_timing(&legacy_wire(r.mode), &wire) {
                     return Err(FsError::Unsupported);
+                }
+                // An HDMI connector routes this SETCRTC to its pipe: the
+                // plan carries the route for execution, and the geometry
+                // becomes the advertised mode's — the framebuffer must
+                // cover the HDMI mode, not the panel console. The
+                // connector's CRTC must be the request's CRTC.
+                if let Some(id) = connector {
+                    if let Some(ddi) = crate::intel_gpu_hdmi_kms::ddi_for_hdmi_connector(id) {
+                        if crate::intel_gpu_hdmi_kms::hdmi_crtc_id(ddi) != r.crtc_id {
+                            return Err(FsError::NotFound);
+                        }
+                        p.hdmi = Some(crate::intel_gpu_hdmi_kms::HdmiRoute {
+                            connector: id,
+                            crtc: r.crtc_id,
+                            ddi,
+                            enable: r.fb_id != 0,
+                        });
+                        geometry.width = fixed.width;
+                        geometry.height = fixed.height;
+                        p.geometry.width = fixed.width;
+                        p.geometry.height = fixed.height;
+                        rect[2] = fixed.width << 16;
+                        rect[3] = fixed.height << 16;
+                        rect[6] = fixed.width;
+                        rect[7] = fixed.height;
+                    }
                 }
                 fb = (r.fb_id != 0).then_some(r.fb_id);
                 route = fb.map(|_| p.next.id);
@@ -797,6 +850,16 @@ impl Plan {
                                 _ => return Err(FsError::InvalidData),
                             }
                         } else if card.connector(object).is_ok() {
+                            // Atomic HDMI is out of scope: an HDMI connector
+                            // cannot be bound to a CRTC by atomic commit;
+                            // the legacy SETCRTC path owns it. Content
+                            // protection properties below still apply.
+                            if prop == CONNECTOR_CRTC_ID_PROP_ID
+                                && crate::intel_gpu_hdmi_kms::ddi_for_hdmi_connector(object)
+                                    .is_some()
+                            {
+                                return Err(FsError::Unsupported);
+                            }
                             let at = p.protection.iter().position(|(c, _)| *c == object);
                             let mut change =
                                 at.map_or_else(Default::default, |i| p.protection[i].1);
@@ -1283,6 +1346,36 @@ trait Backend {
     fn panel_dark(&self) -> bool {
         false
     }
+    /// KMS modeset on an HDMI connector: re-time the live session's pipe
+    /// to its preferred mode. `Unsupported` where the backend cannot
+    /// drive HDMI.
+    fn modeset_hdmi(
+        &mut self,
+        _card_index: u32,
+        _route: crate::intel_gpu_hdmi_kms::HdmiRoute,
+    ) -> FsFuture<'_, FlipStamp> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+    /// Copy a framebuffer into an HDMI connector's session scanout.
+    /// `Unsupported` where the backend cannot drive HDMI.
+    fn copy_to<'a>(
+        &'a mut self,
+        _card_index: u32,
+        _route: crate::intel_gpu_hdmi_kms::HdmiRoute,
+        _frame: &'a Framebuffer,
+        _mode: &'a ModeState,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+    /// Turn an HDMI connector's pipe off. `Unsupported` where the backend
+    /// cannot drive HDMI.
+    fn hdmi_off(
+        &mut self,
+        _card_index: u32,
+        _route: crate::intel_gpu_hdmi_kms::HdmiRoute,
+    ) -> FsFuture<'_, ()> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
 }
 impl<M: crate::intel_gpu_kms::Platform> Backend for crate::intel_gpu_kms::Guard<'_, M> {
     fn valid(&self) -> Result<(), FsError> {
@@ -1366,6 +1459,44 @@ impl<M: crate::intel_gpu_kms::Platform> Backend for crate::intel_gpu_kms::Guard<
     fn panel_dark(&self) -> bool {
         crate::intel_gpu_kms::Guard::panel_dark(self)
     }
+    fn modeset_hdmi(
+        &mut self,
+        card_index: u32,
+        route: crate::intel_gpu_hdmi_kms::HdmiRoute,
+    ) -> FsFuture<'_, FlipStamp> {
+        Box::pin(async move {
+            if crate::intel_gpu::kms_hdmi_modeset(card_index, route) {
+                Ok(FlipStamp {
+                    ns: narf_time::monotonic_ns(),
+                    sequence: 0,
+                })
+            } else {
+                Err(FsError::Unsupported)
+            }
+        })
+    }
+    fn copy_to<'a>(
+        &'a mut self,
+        card_index: u32,
+        route: crate::intel_gpu_hdmi_kms::HdmiRoute,
+        frame: &'a Framebuffer,
+        mode: &'a ModeState,
+    ) -> FsFuture<'a, ()> {
+        Box::pin(async move { copy_to_hdmi_scanout(card_index, route, frame, mode) })
+    }
+    fn hdmi_off(
+        &mut self,
+        card_index: u32,
+        route: crate::intel_gpu_hdmi_kms::HdmiRoute,
+    ) -> FsFuture<'_, ()> {
+        Box::pin(async move {
+            if crate::intel_gpu::kms_hdmi_disconnect(card_index, route) {
+                Ok(())
+            } else {
+                Err(FsError::Unsupported)
+            }
+        })
+    }
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -1395,6 +1526,82 @@ async fn copy_frame(
     .await?;
     narf_console::bump_scanout_gen();
     crate::drm_fb_hook::flush_scanout();
+    Ok(())
+}
+
+/// Copy a DRM framebuffer into an HDMI connector's live session scanout:
+/// the row loop of [`copy_frame_to_query`], retargeted at the session
+/// surface instead of the console. Only the rows and columns the session
+/// mode covers are copied.
+fn copy_to_hdmi_scanout(
+    card_index: u32,
+    route: crate::intel_gpu_hdmi_kms::HdmiRoute,
+    frame: &Framebuffer,
+    mode: &ModeState,
+) -> Result<(), FsError> {
+    if frame.modifier != 0 || !matches!(frame.format, PixelFormat::Xrgb8888 | PixelFormat::Argb8888)
+    {
+        return Err(FsError::Unsupported);
+    }
+    let Some((phys_base, stride, width, height, size_bytes)) =
+        crate::intel_gpu::hdmi_session_scanout(card_index, route.ddi)
+    else {
+        return Err(FsError::NoDevice);
+    };
+    let rows = u32::min(frame.height, height);
+    let cols = u32::min(frame.width, width);
+    let len = cols as usize * 4;
+    if len == 0 || rows == 0 || frame.pitch < cols * 4 {
+        return Err(FsError::InvalidData);
+    }
+    let mut pages = None;
+    let mut phys = None;
+    let size = if let Some(intel) = &frame.intel {
+        // A foreign import's pages are DMA addresses of another card's
+        // memory or BAR, not CPU frames: only the plane may fetch them.
+        if intel.object.is_imported() {
+            return Err(FsError::Unsupported);
+        }
+        if !intel.object.sync_for_cpu_read() {
+            return Err(crate::intel_gpu_user::io_error());
+        }
+        pages = Some(intel.object.pages().collect::<Vec<_>>());
+        intel.object.size()
+    } else {
+        let source = {
+            mode.lock()
+                .dumb_backing(frame.gem_handle)
+                .map(|b| (b.phys, b.byte_len))
+                .ok_or(FsError::Unsupported)?
+        };
+        phys = Some(source.0);
+        source.1 as u64
+    };
+    if u64::from(frame.pitch) * u64::from(rows) > size
+        || u64::from(stride) * u64::from(rows) > size_bytes
+    {
+        return Err(FsError::InvalidData);
+    }
+    for row in 0..rows {
+        let offset = u64::from(row) * u64::from(stride);
+        let dst = narf_memory::PhysAddr::new(phys_base + offset).kernel_mut_ptr::<u8>();
+        if let Some(pages) = &pages {
+            // SAFETY: retained source pages and validated pitch/extent;
+            // the session scanout has a full writable destination row.
+            unsafe {
+                crate::drm_ioctl_bridge::copy_object_row(pages, size, frame.pitch, row, dst, len)
+            };
+        } else {
+            let src = narf_memory::PhysAddr::new(
+                phys.expect("dumb source") + u64::from(row) * u64::from(frame.pitch),
+            )
+            .kernel_ptr::<u8>();
+            // SAFETY: the card transaction excludes destruction of the
+            // validated dumb source; the session scanout and the source
+            // allocation differ.
+            unsafe { core::ptr::copy_nonoverlapping(src, dst, len) };
+        }
+    }
     Ok(())
 }
 
@@ -1605,19 +1812,31 @@ async fn execute_plan<B: Backend>(
             }
         }
         Action::Restore => {
-            backend.restore().await?;
-            if backend.panel_dark() {
-                // drm_crtc_send_vblank_event for a crtc that stays off.
+            if let Some(route) = &plan.hdmi {
+                // An HDMI connector off: stop its pipe. The panel console
+                // is untouched (no restore, no panel_off). The stamp is
+                // the commit itself: the stop is synchronous.
+                let card_index = card_index_of(mode).ok_or(FsError::NoDevice)?;
+                backend.hdmi_off(card_index, *route).await?;
                 stamp = Some(FlipStamp {
                     ns: narf_time::monotonic_ns(),
                     sequence: 0,
                 });
             } else {
-                stamp = Some(backend.vblank().await?);
-                if plan.off {
-                    match backend.panel_off().await {
-                        Ok(()) | Err(FsError::Unsupported) => {}
-                        Err(error) => return Err(error),
+                backend.restore().await?;
+                if backend.panel_dark() {
+                    // drm_crtc_send_vblank_event for a crtc that stays off.
+                    stamp = Some(FlipStamp {
+                        ns: narf_time::monotonic_ns(),
+                        sequence: 0,
+                    });
+                } else {
+                    stamp = Some(backend.vblank().await?);
+                    if plan.off {
+                        match backend.panel_off().await {
+                            Ok(()) | Err(FsError::Unsupported) => {}
+                            Err(error) => return Err(error),
+                        }
                     }
                 }
             }
@@ -1657,55 +1876,70 @@ async fn execute_plan<B: Backend>(
             });
         }
         Action::Present => {
-            // The crtc enable of a commit that lights it again.
-            backend.panel_on().await?;
-            let fb = plan.framebuffer.as_ref().ok_or(FsError::InvalidData)?;
-            // A PXP-protected frame only ever reaches the plane, which
-            // decrypts it or shows it black; a CPU copy would put its
-            // ciphertext on the console.
-            let protected = protected(fb);
-            let direct = fb.intel.as_ref().filter(|i| {
-                fb.format == PixelFormat::Xrgb8888
-                    && !i.object.is_userptr()
-                    && i.object.scanout()
-                    && ((backend.allows_vram_scanout() && i.object.is_vram())
-                        || i.object.is_wc()
-                        || (!backend.allows_vram_scanout() && i.object.is_imported()))
-            });
-            let direct = if direct.is_some() {
-                match backend.check(plan.geometry) {
-                    Ok(()) => true,
-                    Err(FsError::Unsupported | FsError::InvalidData) => false,
-                    Err(e) => return Err(e),
+            if let Some(route) = &plan.hdmi {
+                // An HDMI connector modeset: re-time the sink's preferred
+                // mode on its pipe, then copy the framebuffer into the
+                // session's scanout. A PXP-protected frame never reaches
+                // the pipe: a CPU copy would put its ciphertext on the
+                // scanout.
+                let fb = plan.framebuffer.as_ref().ok_or(FsError::InvalidData)?;
+                if protected(fb) {
+                    return Err(FsError::Unsupported);
                 }
+                let card_index = card_index_of(mode).ok_or(FsError::NoDevice)?;
+                stamp = Some(backend.modeset_hdmi(card_index, *route).await?);
+                backend.copy_to(card_index, *route, fb, mode).await?;
             } else {
-                false
-            };
-            if direct {
-                let object = direct_object(fb)?;
-                stamp = Some(
-                    match backend
-                        .present_damaged(object.clone(), plan.geometry, &plan.damage)
-                        .await
-                    {
-                        Ok(stamp) => stamp,
-                        // The display owner uses Unsupported only for admission
-                        // before arm. A hard/lost/pending hardware error must keep
-                        // its owners and cannot silently turn into CPU presentation.
-                        Err(FsError::Unsupported) if !protected => {
-                            backend.surface().await?;
-                            backend.copy(fb, mode).await?;
-                            backend.vblank().await?
-                        }
-                        Err(error) => return Err(error),
-                    },
-                );
-            } else if protected {
-                return Err(FsError::Unsupported);
-            } else {
-                backend.surface().await?;
-                backend.copy(fb, mode).await?;
-                stamp = Some(backend.vblank().await?);
+                // The crtc enable of a commit that lights it again.
+                backend.panel_on().await?;
+                let fb = plan.framebuffer.as_ref().ok_or(FsError::InvalidData)?;
+                // A PXP-protected frame only ever reaches the plane, which
+                // decrypts it or shows it black; a CPU copy would put its
+                // ciphertext on the console.
+                let protected = protected(fb);
+                let direct = fb.intel.as_ref().filter(|i| {
+                    fb.format == PixelFormat::Xrgb8888
+                        && !i.object.is_userptr()
+                        && i.object.scanout()
+                        && ((backend.allows_vram_scanout() && i.object.is_vram())
+                            || i.object.is_wc()
+                            || (!backend.allows_vram_scanout() && i.object.is_imported()))
+                });
+                let direct = if direct.is_some() {
+                    match backend.check(plan.geometry) {
+                        Ok(()) => true,
+                        Err(FsError::Unsupported | FsError::InvalidData) => false,
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    false
+                };
+                if direct {
+                    let object = direct_object(fb)?;
+                    stamp = Some(
+                        match backend
+                            .present_damaged(object.clone(), plan.geometry, &plan.damage)
+                            .await
+                        {
+                            Ok(stamp) => stamp,
+                            // The display owner uses Unsupported only for admission
+                            // before arm. A hard/lost/pending hardware error must keep
+                            // its owners and cannot silently turn into CPU presentation.
+                            Err(FsError::Unsupported) if !protected => {
+                                backend.surface().await?;
+                                backend.copy(fb, mode).await?;
+                                backend.vblank().await?
+                            }
+                            Err(error) => return Err(error),
+                        },
+                    );
+                } else if protected {
+                    return Err(FsError::Unsupported);
+                } else {
+                    backend.surface().await?;
+                    backend.copy(fb, mode).await?;
+                    stamp = Some(backend.vblank().await?);
+                }
             }
         }
         Action::Cursor {

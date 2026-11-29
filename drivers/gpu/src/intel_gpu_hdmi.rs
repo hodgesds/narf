@@ -1991,6 +1991,70 @@ pub mod tests {
         e
     }
 
+    /// A Tiger Lake card with the panel CRTC (64x32, as the KMS ioctl
+    /// tests use it) and a live HDMI connector on DDI B (1920x1080@60,
+    /// RGB, 8 bpc): the card the HPD path publishes on connect, for the
+    /// KMS ioctl tests to stage SETCRTC against.
+    pub(crate) fn hdmi_connector_card() -> crate::drm::card::Card {
+        use crate::drm::card::{
+            Card, Connector, ConnectorStatus, ConnectorType, Crtc, Encoder, EncoderType,
+        };
+        let mut card = Card::new("intel-gpu", "Intel test", (1, 0, 0));
+        card.crtcs.push(Crtc {
+            id: 1,
+            mode: Some(crate::Mode {
+                width: 64,
+                height: 32,
+                refresh_hz: 60,
+                bpp: 32,
+            }),
+            enabled: true,
+            primary_fb: None,
+            x: 0,
+            y: 0,
+        });
+        card.encoders.push(Encoder {
+            id: 2,
+            encoder_type: EncoderType::Tmds,
+            possible_crtcs: 0x1,
+            possible_clones: 0,
+            crtc_id: Some(1),
+        });
+        card.connectors.push(Connector {
+            id: 3,
+            connector_type: ConnectorType::Edp,
+            connector_type_id: 1,
+            status: ConnectorStatus::Connected,
+            encoder_id: Some(2),
+            modes: alloc::vec![crate::Mode {
+                width: 64,
+                height: 32,
+                refresh_hz: 60,
+                bpp: 32,
+            }],
+        });
+        crate::intel_gpu_hdmi_kms::register_hdmi_connectors(
+            &mut card,
+            crate::intel_gpu::Generation::TigerLake,
+        );
+        let conn = HdmiConnection {
+            family: crate::intel_gpu_aux::SourceFamily::Gen12(
+                crate::intel_gpu_gt::Gen12Platform::TigerLake,
+            ),
+            ddi: Ddi::B,
+            pipe: crate::intel_gpu_pipes::Pipe::B,
+            format: SinkFormat::Rgb,
+            mode: mode_1080p(),
+            audio_published: false,
+            scrambling: false,
+            pin: PinPair::Pin2Bxt,
+            scrambler_status: None,
+            audio_infoframe: None,
+        };
+        crate::intel_gpu_hdmi_kms::publish_hdmi_connected(&mut card, &conn, &[0xab; 128], 8);
+        card
+    }
+
     // ── Smokes ──────────────────────────────────────────────────
 
     /// `drm_match_cea_mode`: the full timing, the clock or its 1000/1001
