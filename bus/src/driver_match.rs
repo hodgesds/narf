@@ -361,6 +361,7 @@ pub fn detach(authority: &Cap<BusRegistryCap, Grant>, addr: BusAddr) -> Result<b
     Ok(true)
 }
 
+<<<<<<< HEAD
 /// `device_shutdown()` for bound PCI functions: every recorded binding,
 /// newest first (Linux shuts devices down in reverse probe order),
 /// whose match registered a shutdown hook has it invoked with the bound
@@ -398,6 +399,84 @@ pub fn shutdown_bound(
     Ok(ran)
 }
 
+=======
+/// Linux attaches a newly registered PCI driver to the devices already on the
+/// bus. Our modules register before Stage::Device, so replay their attachment
+/// order for Ethernet controllers. Keep other devices in their walk slots,
+/// and preserve PCI order between ports owned by the same module.
+fn order_module_ethernet(devices: &mut [BusDevice], matches: &[ModuleThunk]) {
+    let ports: Vec<_> = devices
+        .iter_mut()
+        .filter_map(|device| {
+            if device.id.class >> 8 != 0x0200 || !matches!(device.kind, BusKind::Pcie { .. }) {
+                return None;
+            }
+            let module = matches
+                .iter()
+                .find(|m| (m.vendor, m.device) == (device.id.vendor, device.id.device))?;
+            let rank = matches.iter().position(|m| m.owner == module.owner)?;
+            Some((device, rank))
+        })
+        .collect();
+    let mut ordered: Vec<_> = ports
+        .iter()
+        .map(|(device, rank)| (*rank, **device))
+        .collect();
+    ordered.sort_by_key(|(rank, _)| *rank);
+    for ((slot, _), (_, device)) in ports.into_iter().zip(ordered) {
+        *slot = device;
+    }
+}
+
+#[cfg(feature = "kernel-test")]
+fn smoke_module_ethernet_attach_order() -> narf_kernel_test::TestResult {
+    extern "C" fn probe(_: u64, _: u64) -> i32 {
+        0
+    }
+    let driver = |owner, device| ModuleThunk {
+        owner,
+        device,
+        vendor: 1,
+        name: "fixture",
+        thunk: probe,
+    };
+    let device = |id, class| {
+        let addr = crate::addr::PcieAddr::new(0, 1, id as u8, 0);
+        BusDevice {
+            addr: BusAddr::Pcie(addr),
+            kind: BusKind::Pcie {
+                addr,
+                cfg_phys: narf_memory::PhysAddr::new(0),
+            },
+            id: crate::DeviceId {
+                vendor: 1,
+                device: id,
+                class,
+                subsystem_vendor: 0,
+                subsystem_id: 0,
+            },
+        }
+    };
+    let mut devices = [
+        device(1, 0x020000),
+        device(2, 0x010800),
+        device(3, 0x020000),
+        device(4, 0x020000),
+        device(5, 0x020000),
+    ];
+    // First module matches both ports 4 and 5. Their PCI order wins over
+    // their order in its ID table. Port 3 has a built-in driver.
+    let drivers = [driver(10, 5), driver(10, 4), driver(11, 1)];
+    order_module_ethernet(&mut devices, &drivers);
+    if devices.map(|dev| dev.id.device) != [4, 2, 3, 5, 1] {
+        return narf_kernel_test::TestResult::Fail("unexpected Ethernet probe order");
+    }
+    narf_kernel_test::TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("bus", smoke_module_ethernet_attach_order);
+
+>>>>>>> 83986fe9f (pci: respect MCFG bus bounds and Ethernet module probe order)
 /// Walk every device in the bus registry and bind a driver to it.
 ///
 /// For each device, the matching `PciMatch` entries form a
@@ -422,8 +501,8 @@ pub fn shutdown_bound(
 /// probe may append devices while the walk is running — bridge
 /// drivers do this, notably Intel VMD enumerating the functions
 /// behind the bridge (issue #933). Devices appended by an
-/// earlier probe in the same call are attempted, in registry
-/// order, before the call returns (bus spec §9.5). Every
+/// earlier probe in the same call are attempted as a fresh batch
+/// (including Ethernet module ordering) before the call returns (bus spec §9.5). Every
 /// device is attempted at most once per call: the registry is
 /// append-only during a walk (probes append via
 /// `append_devices`; `install` is an enumeration / test-setup
@@ -434,6 +513,7 @@ pub fn probe_all(
     authority.check_live()?;
     let drivers = registered();
     let mut devs = devices();
+    order_module_ethernet(&mut devs, &MODULE_THUNKS.lock());
     let mut bound = 0u32;
 
     // Index-based walk over a refreshable snapshot (bus spec
@@ -513,8 +593,9 @@ pub fn probe_all(
             // a same-length one ends the walk, and a shorter one
             // (not reachable today) defensively keeps the
             // snapshot already in hand.
-            let fresh = devices();
+            let mut fresh = devices();
             if fresh.len() > devs.len() {
+                order_module_ethernet(&mut fresh[idx..], &MODULE_THUNKS.lock());
                 devs = fresh;
             }
         }

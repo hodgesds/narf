@@ -208,6 +208,12 @@ header writes become available to modules. Waits hold no context spinlock
 and block nested executor polling. Successful ownership is retained for
 the device lifetime; runtime reset/rebind and full teardown remain separate.
 
+On x86, PCI enumeration maps and probes only the inclusive bus range of
+the selected segment-zero ACPI MCFG allocation.
+
+PCI Ethernet modules probe in module registration order within a discovered
+batch (§9.5), so their netdevs allocate names in that order.
+
 ### 3.1 Device descriptor
 
 ```rust
@@ -1208,8 +1214,13 @@ under a synthetic segment (issue #933). The walk therefore
 iterates by index over a refreshable snapshot: when the walk
 catches up with the snapshot it re-reads the registry and
 continues over the appended tail, so devices appended by an
-earlier probe in the same call are attempted, in registry
-order, exactly once each, before the call returns.
+earlier probe in the same call are attempted exactly once each before the
+call returns. The walk follows registry order with one exception. Within each batch, PCI
+Ethernet controllers matched by loadable modules take their probe slots in
+module registration order (normally the order in `modules_load=`). Ports
+matched by the same module retain PCI order. This lets dynamic `eth%d`
+names follow driver load order. Other device slots and per-device driver
+arbitration are unchanged.
 
 The registry is append-only during a walk — probes append
 through `append_devices`; `install` remains an enumeration /

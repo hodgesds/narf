@@ -55,20 +55,49 @@ pub unsafe fn enumerate_n(ecam_base: PhysAddr, n_buses: u16) -> Vec<BusDevice> {
 /// `ecam_base + n_buses * 0x10_0000` must lie inside the kernel's
 /// identity map of MMIO-tolerant memory.
 pub unsafe fn enumerate_segment(ecam_base: PhysAddr, n_buses: u16, segment: u16) -> Vec<BusDevice> {
+    if n_buses == 0 || n_buses > MAX_BUSES {
+        return Vec::new();
+    }
+    // SAFETY: requested range is inside the caller's ECAM window.
+    unsafe { enumerate_bus_range(ecam_base, segment, 0, (n_buses - 1) as u8) }
+}
+
+/// Walk only the inclusive bus numbers decoded by this ECAM allocation.
+/// `base` is the MCFG bus-zero origin, not the start of the mapping.
+///
+/// # Safety
+/// The caller must establish that the selected buses decode PCI configuration
+/// space. All address calculations use absolute bus numbers relative to base.
+pub(crate) unsafe fn enumerate_bus_range(
+    ecam_base: PhysAddr,
+    segment: u16,
+    first_bus: u8,
+    last_bus: u8,
+) -> Vec<BusDevice> {
+    if first_bus > last_bus
+        || ecam_base
+            .raw()
+            .checked_add((u64::from(last_bus) + 1) << 20)
+            .is_none()
+    {
+        return Vec::new();
+    }
+    let start = PhysAddr::new(ecam_base.raw() + (u64::from(first_bus) << 20));
+    let len = (u64::from(last_bus) - u64::from(first_bus) + 1) << 20;
     // Config space is MMIO and must be ioremap'd before any access — the low
     // identity map that used to make `phys as *const u32` work is gone.
     // SAFETY: caller's contract that this names a real ECAM window.
-    if !unsafe { crate::ecam::map_segment(ecam_base, (n_buses as u64) * 0x10_0000) } {
+    if !unsafe { crate::ecam::map_segment(start, len) } {
         return Vec::new();
     }
     let mut devices = Vec::new();
 
-    for bus in 0..n_buses {
+    for bus in first_bus..=last_bus {
         for dev in 0..32u8 {
             // Probe function 0 first. If vendor is invalid, slot is empty.
             // If valid, the header-type bit 7 says "multi-function" —
             // if clear, fn 0 is the only function on the device.
-            let addr0 = PcieAddr::new(segment, bus as u8, dev, 0);
+            let addr0 = PcieAddr::new(segment, bus, dev, 0);
             let cfg0 = phys_for(ecam_base, addr0);
             // SAFETY: ecam_base + offset is inside the ECAM region per
             // the MAX_BUSES bound; reads are 4-byte aligned.
@@ -92,7 +121,7 @@ pub unsafe fn enumerate_segment(ecam_base: PhysAddr, n_buses: u16, segment: u16)
             let max_fn: u8 = if multifn { 8 } else { 1 };
 
             for fn_ in 0..max_fn {
-                let addr = PcieAddr::new(segment, bus as u8, dev, fn_);
+                let addr = PcieAddr::new(segment, bus, dev, fn_);
                 let cfg = phys_for(ecam_base, addr);
                 // SAFETY: in-range ECAM read.
                 let vd = unsafe { ecam_read32(cfg) };

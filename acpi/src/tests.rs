@@ -1787,6 +1787,34 @@ fn smoke_acpi_madt_topology_present() -> TestResult {
 kernel_test_in!("acpi", smoke_acpi_madt_topology_present);
 
 #[cfg(target_arch = "x86_64")]
+fn smoke_mcfg_bounds() -> TestResult {
+    let mut rows = [0u8; 32];
+    for row in rows.chunks_exact_mut(16) {
+        row[..8].copy_from_slice(&0xf0000000u64.to_le_bytes());
+        row[10] = 0x20;
+        row[11] = 0x7f;
+    }
+    rows[8] = 2;
+    let expected = crate::McfgWindow {
+        base: 0xf0000000,
+        first_bus: 0x20,
+        last_bus: 0x7f,
+    };
+    if crate::segment_zero_window(&rows) != Some(expected)
+        || crate::segment_zero_window(&rows[..31]).is_some()
+    {
+        return TestResult::Fail("MCFG bounds or segment selection");
+    }
+    rows[26] = 0x80;
+    if crate::segment_zero_window(&rows).is_some() {
+        return TestResult::Fail("inverted ECAM range accepted");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("acpi", smoke_mcfg_bounds);
+
+#[cfg(target_arch = "x86_64")]
 fn smoke_acpi_mcfg_ecam_base() -> TestResult {
     // QEMU q35 places ECAM at 0xB000_0000; MCFG should report the
     // same address that the bus walker successfully used.

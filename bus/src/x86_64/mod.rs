@@ -1,15 +1,5 @@
-//! x86_64 PCIe ECAM enumeration.
-//!
-//! Spec: `bus/` §5 x86_64. QEMU `q35` exposes a PCIe host bridge with
-//! ECAM at `0xb000_0000` (the `pcie.0` memory region, 256 MiB =
-//! 256 buses × 32 devices × 8 functions × 4 KiB). The MCFG ACPI table
-//! would tell us this authoritatively; Stage 2 doesn't yet parse it
-//! (boot/ exposes PVH memmap, not ACPI), so we fall back to the
-//! QEMU default. The moment `boot/` surfaces an MCFG pointer this
-//! file picks it up (see `ECAM_DEFAULT_BASE`).
-//!
-//! Walker body lives in `crate::pcie` so the aarch64 backend (QEMU
-//! virt PCIe at `0x3F00_0000`) can share the implementation.
+//! x86_64 PCIe enumeration uses the bus range decoded by ACPI MCFG.
+//! Explicit q35 fixtures can also supply their known 256 MiB ECAM window.
 
 use alloc::vec::Vec;
 
@@ -30,8 +20,18 @@ pub use crate::pcie::MAX_BUSES;
 /// Walk the ECAM and return every function whose vendor ID is valid.
 ///
 /// # Safety
-/// Forwarded to `crate::pcie::enumerate`.
+/// The base must name the parsed segment-zero MCFG window, or an explicit
+/// ECAM window of 256 buses when firmware describes none.
 pub unsafe fn enumerate(ecam_base: PhysAddr) -> Vec<BusDevice> {
-    // SAFETY: caller-checked ECAM range.
+    if let Some(window) = narf_acpi::mcfg_window() {
+        if window.base != ecam_base.raw() {
+            return Vec::new();
+        }
+        // SAFETY: map and walk exactly the decoded firmware window.
+        return unsafe {
+            crate::pcie::enumerate_bus_range(ecam_base, 0, window.first_bus, window.last_bus)
+        };
+    }
+    // SAFETY: caller explicitly supplied the full window.
     unsafe { crate::pcie::enumerate(ecam_base) }
 }
