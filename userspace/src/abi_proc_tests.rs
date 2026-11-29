@@ -3883,7 +3883,11 @@ kernel_test_in!(
 
 /// Write `v` to `path` (NUL-terminated): `write(2)`'s return, or the open's
 /// -errno.
-#[cfg(feature = "cgroup")]
+///
+/// x86_64-only like the pids test below: its only caller is
+/// `smoke_abi_proc_pids_max_refuses_fork`, so compiling it on aarch64
+/// would be dead code.
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
 fn cgroup_file_write(path: &[u8], v: &[u8]) -> i64 {
     let fd = match call_open(path.as_ptr() as u64, 1) {
         Some(fd) if fd >= 0 => fd,
@@ -3899,7 +3903,7 @@ fn cgroup_file_write(path: &[u8], v: &[u8]) -> i64 {
     n
 }
 
-#[cfg(feature = "cgroup")]
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
 fn cgroup_file_read(path: &[u8]) -> alloc::string::String {
     let Some(fd) = call_open(path.as_ptr() as u64, 0).filter(|fd| *fd >= 0) else {
         return alloc::string::String::new();
@@ -3919,7 +3923,17 @@ fn cgroup_file_read(path: &[u8]) -> alloc::string::String {
 /// past `pids.max` fails with -EAGAIN and counts a `max` event — how Linux
 /// contains a fork bomb confined to a cgroup — checked with the other
 /// copy_process admission checks, before any address-space work.
-#[cfg(feature = "cgroup")]
+///
+/// x86_64-only, like `smoke_abi_proc_rlimit_nproc_refuses_fork` below:
+/// aarch64 has no `fork` syscall (the generic ABI dropped it; glibc's
+/// `fork()` is built on `clone`), so `Syscall::Fork.raw()` is the
+/// out-of-range sentinel there and the call reports -ENOSYS instead of
+/// ever reaching the pids check. `clone` cannot substitute: `do_clone3`
+/// resolves the parent address space *before* the `cgroup_can_fork`
+/// check, while the ABI-smoke harness runs with no address space
+/// installed, so a clone would report -ENOMEM before the pids check
+/// and could not express the same -EAGAIN assertion.
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
 fn smoke_abi_proc_pids_max_refuses_fork() -> TestResult {
     const ROOT_CONTROL: &[u8] = b"/sys/fs/cgroup/cgroup.subtree_control\0";
     const DIR: &[u8] = b"/sys/fs/cgroup/t_pids_fork\0";
@@ -3972,7 +3986,7 @@ fn smoke_abi_proc_pids_max_refuses_fork() -> TestResult {
         TestResult::Skip("the pids controller is not built in")
     }
 }
-#[cfg(feature = "cgroup")]
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
 kernel_test_in!("syscall_abi/pids_max", smoke_abi_proc_pids_max_refuses_fork);
 
 #[cfg(target_arch = "x86_64")]
