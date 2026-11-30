@@ -370,6 +370,35 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 put(b, 4, u32::from(driver.settings()?.channels));
                 return Ok(());
             }
+            0x0e => {
+                let c = driver.coalesce()?;
+                b[4..].fill(0);
+                put(b, 4, c.rx_usecs);
+                put(b, 8, c.rx_max_frames);
+                put(b, 20, c.tx_usecs);
+                put(b, 24, c.tx_max_frames);
+                return Ok(());
+            }
+            0x0f => {
+                // Linux `ethtool_set_coalesce`: get_coalesce first, then
+                // `ethtool_set_coalesce_supported` over every nonzero
+                // field, then the driver.
+                driver.coalesce()?;
+                if let Some(mask) = driver.coalesce_supported() {
+                    let nonzero = (0..22)
+                        .filter(|i| get(b, 4 + i * 4) != 0)
+                        .fold(0u32, |m, i| m | (1 << i));
+                    if nonzero & !mask != 0 {
+                        return Err(95);
+                    }
+                }
+                return driver.set_coalesce(nic::Coalesce {
+                    rx_usecs: get(b, 4),
+                    rx_max_frames: get(b, 8),
+                    tx_usecs: get(b, 20),
+                    tx_max_frames: get(b, 24),
+                });
+            }
             _ => {}
         }
         let mut s = driver.settings()?;
@@ -420,21 +449,6 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
             }
             0x06 => {
                 s.wake = get(b, 8);
-                changed = true;
-            }
-            0x0e => {
-                b[4..].fill(0);
-                put(b, 4, s.coalesce_us);
-                put(b, 20, s.coalesce_us);
-            }
-            0x0f => {
-                if get(b, 4) != get(b, 20) {
-                    return Err(95);
-                }
-                // Linux igc_ethtool_set_coalesce ignores every field other
-                // than rx/tx usecs; the driver hook validates the pair.
-                driver.check_coalesce(get(b, 4), get(b, 20))?;
-                s.coalesce_us = get(b, 4);
                 changed = true;
             }
             0x10 => {

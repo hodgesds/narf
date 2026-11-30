@@ -464,8 +464,6 @@ fn map(command: u8, set: bool) -> Option<ScalarMap> {
             ],
         ),
         (18, true) => (0x3c, 18, &[(6, 20, 4), (7, 24, 4), (8, 28, 4), (9, 32, 4)]),
-        (19, false) => (0x0e, 20, &[(2, 4, 4), (6, 20, 4)]),
-        (20, true) => (0x0e, 20, &[(2, 4, 4), (6, 20, 4)]),
         (21, false) => (0x12, 22, &[(2, 4, 1), (3, 8, 1), (4, 12, 1)]),
         (22, true) => (0x12, 22, &[(2, 4, 1), (3, 8, 1), (4, 12, 1)]),
         (23, false) => (0x44, 24, &[(4, 16, 1), (5, 20, 1), (6, 24, 1), (7, 28, 4)]),
@@ -512,6 +510,9 @@ pub(super) fn handle(
             match command {
                 5 => matches!(k, 2 | 3 | 5 | 6),
                 8 | 10 | 14 => k == 2,
+                // COALESCE_SET: the policy covers every scalar; the
+                // driver's supported mask is applied per device.
+                20 => (2..=COALESCE_LAST_ATTR).contains(&k),
                 12 => k == 3,
                 _ => {
                     map(command, true).is_some_and(|(_, _, m)| m.iter().any(|x| x.0 as usize == k))
@@ -564,7 +565,10 @@ fn one(
     let mut out = reply_header(name, index);
     let mut reply = command;
     let set = is_set(command);
-    if let Some((cmd, response, fields)) = map(command, set) {
+    if matches!(command, 19 | 20) {
+        coalesce(command, attrs, name, &mut out)?;
+        reply = 20;
+    } else if let Some((cmd, response, fields)) = map(command, set) {
         let mut b = wire(name, cmd)?;
         reply = response;
         if set {
@@ -765,6 +769,50 @@ fn one(
             attrs: out,
         }])
     }
+}
+/// Last `ETHTOOL_A_COALESCE_*` scalar NARF carries (`RATE_SAMPLE_INTERVAL`).
+const COALESCE_LAST_ATTR: usize = 23;
+/// Netlink COALESCE_GET / COALESCE_SET over the ioctl codec. Attribute
+/// `k` is `ethtool_coalesce` field `k - 2` (byte offset `4 + 4 (k - 2)`,
+/// `supported_coalesce_params` bit `k - 2`); USE_ADAPTIVE_RX/TX (11, 12)
+/// are u8. GET reports the driver's supported attributes
+/// (`coalesce_put_u32` skips the rest); SET refuses an unsupported one
+/// with -EINVAL (`ethnl_set_coalesce_validate`). A driver without a
+/// mask reports / accepts rx and tx usecs only.
+fn coalesce(
+    command: u8,
+    attrs: &[Option<&[u8]>; 32],
+    name: &str,
+    out: &mut Vec<u8>,
+) -> Result<(), i32> {
+    let mask = nic::with_control(name, |d| Ok(d.coalesce_supported()))?
+        .unwrap_or(nic::ETHTOOL_COALESCE_USECS);
+    let mut b = wire(name, 0x0e)?;
+    let width = |k: usize| if matches!(k, 11 | 12) { 1 } else { 4 };
+    for k in 2..=COALESCE_LAST_ATTR {
+        let offset = 4 + (k - 2) * 4;
+        let supported = mask & (1 << (k - 2)) != 0;
+        if command == 20 {
+            let Some(p) = attrs[k] else { continue };
+            if !supported || p.len() != width(k) {
+                return Err(22);
+            }
+            let v = if width(k) == 1 {
+                u32::from(p[0])
+            } else {
+                u32_value(p)?
+            };
+            put(&mut b, offset, v);
+        } else if supported {
+            let v = get(&b, offset).to_ne_bytes();
+            push_nla(out, k as u16, &v[..width(k)]);
+        }
+    }
+    if command == 20 {
+        put(&mut b, 0, 0x0f);
+        execute(name, &mut b)?;
+    }
+    Ok(())
 }
 fn strsets(
     attrs: &[Option<&[u8]>; 32],

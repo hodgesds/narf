@@ -281,6 +281,38 @@ impl Settings {
     }
 }
 
+/// Interrupt coalescing (the `struct ethtool_coalesce` fields NARF models:
+/// Atlantic `aq_ethtool_get/set_coalesce` uses usecs + max_frames per
+/// direction). `GCOALESCE` / netlink `COALESCE_GET` report these; every
+/// other `ethtool_coalesce` field reads 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Coalesce {
+    pub rx_usecs: u32,
+    pub rx_max_frames: u32,
+    pub tx_usecs: u32,
+    pub tx_max_frames: u32,
+}
+
+// Linux `supported_coalesce_params` bits (include/linux/ethtool.h). Bit
+// `n` is `struct ethtool_coalesce` field `n` (byte offset `4 + 4n`) and
+// netlink attribute `ETHTOOL_A_COALESCE_*` number `n + 2`.
+pub const ETHTOOL_COALESCE_RX_USECS: u32 = 1 << 0;
+pub const ETHTOOL_COALESCE_RX_MAX_FRAMES: u32 = 1 << 1;
+pub const ETHTOOL_COALESCE_RX_USECS_IRQ: u32 = 1 << 2;
+pub const ETHTOOL_COALESCE_RX_MAX_FRAMES_IRQ: u32 = 1 << 3;
+pub const ETHTOOL_COALESCE_TX_USECS: u32 = 1 << 4;
+pub const ETHTOOL_COALESCE_TX_MAX_FRAMES: u32 = 1 << 5;
+pub const ETHTOOL_COALESCE_TX_USECS_IRQ: u32 = 1 << 6;
+pub const ETHTOOL_COALESCE_TX_MAX_FRAMES_IRQ: u32 = 1 << 7;
+pub const ETHTOOL_COALESCE_STATS_BLOCK_USECS: u32 = 1 << 8;
+pub const ETHTOOL_COALESCE_USE_ADAPTIVE_RX: u32 = 1 << 9;
+pub const ETHTOOL_COALESCE_USE_ADAPTIVE_TX: u32 = 1 << 10;
+/// `ETHTOOL_COALESCE_USECS`: rx + tx usecs.
+pub const ETHTOOL_COALESCE_USECS: u32 = ETHTOOL_COALESCE_RX_USECS | ETHTOOL_COALESCE_TX_USECS;
+/// `ETHTOOL_COALESCE_MAX_FRAMES`: rx + tx max frames.
+pub const ETHTOOL_COALESCE_MAX_FRAMES: u32 =
+    ETHTOOL_COALESCE_RX_MAX_FRAMES | ETHTOOL_COALESCE_TX_MAX_FRAMES;
+
 /// MAC Merge statistics (Linux `ethtool_mm_stats`): the five counters
 /// `igc_ethtool_get_mm_stats` reports. HOLD_COUNT is not reported by igc.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -465,6 +497,40 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     /// previous codec behaviour for drivers that do not override it.
     fn registers_version(&self) -> u32 {
         1
+    }
+    /// Linux `supported_coalesce_params`. With `Some(mask)` the codec
+    /// enforces it like Linux: an ioctl SCOALESCE with a nonzero field
+    /// outside the mask is -EOPNOTSUPP (`ethtool_set_coalesce_supported`),
+    /// a netlink COALESCE_SET carrying such an attribute is -EINVAL
+    /// (`ethnl_set_coalesce_validate`), and COALESCE_GET reports only the
+    /// masked attributes. `None` (default) keeps the historical NARF
+    /// behaviour: only rx/tx usecs are reported and other fields are
+    /// ignored. Atlantic: `ETHTOOL_COALESCE_USECS | ETHTOOL_COALESCE_MAX_FRAMES`.
+    fn coalesce_supported(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `get_coalesce`. The default reports `Settings::coalesce_us`
+    /// for both directions.
+    fn coalesce(&self) -> Result<Coalesce> {
+        let s = self.settings()?;
+        Ok(Coalesce {
+            rx_usecs: s.coalesce_us,
+            tx_usecs: s.coalesce_us,
+            ..Coalesce::default()
+        })
+    }
+    /// Linux `set_coalesce`, after the supported-mask check. The default
+    /// is the single-value igc path: rx and tx usecs must match
+    /// (-EOPNOTSUPP otherwise), `check_coalesce` validates them, and the
+    /// value commits as `Settings::coalesce_us` through `set_settings`.
+    fn set_coalesce(&self, c: Coalesce) -> Result<()> {
+        if c.rx_usecs != c.tx_usecs {
+            return Err(95);
+        }
+        self.check_coalesce(c.rx_usecs, c.tx_usecs)?;
+        let mut s = self.settings()?;
+        s.coalesce_us = c.rx_usecs;
+        self.set_settings(s)
     }
     /// Linux `igc_ethtool_set_coalesce` validation for one rx/tx usecs pair.
     /// The default accepts everything; the shared `Settings` cap still
@@ -1407,7 +1473,7 @@ mod tests {
     /// 8 queues, 32..=8184 descriptors in multiples of 8, 64-entry RSS
     /// table, WAKE_MAGIC | WAKE_PHY, no `get_channels`).
     #[derive(Debug)]
-    struct Multigig(IrqSafeSpinLock<Settings>);
+    struct Multigig(IrqSafeSpinLock<Settings>, IrqSafeSpinLock<Coalesce>);
     fn multigig_bounds() -> SettingsBounds {
         let ring = RingBounds {
             min: 32,
@@ -1478,6 +1544,28 @@ mod tests {
         fn check_eee(&self, _: bool, _: bool, _: bool, _: u32) -> Result<()> {
             Ok(())
         }
+        fn coalesce_supported(&self) -> Option<u32> {
+            Some(ETHTOOL_COALESCE_USECS | ETHTOOL_COALESCE_MAX_FRAMES)
+        }
+        fn coalesce(&self) -> Result<Coalesce> {
+            Ok(*self.1.lock())
+        }
+        /// `aq_ethtool_set_coalesce`.
+        fn set_coalesce(&self, c: Coalesce) -> Result<()> {
+            if c.rx_max_frames > 1 || c.tx_max_frames > 1 {
+                return Err(95);
+            }
+            if c.rx_max_frames != u32::from(c.rx_usecs == 0)
+                || c.tx_max_frames != u32::from(c.tx_usecs == 0)
+            {
+                return Err(95);
+            }
+            if c.rx_usecs > 0x1ff * 2 || c.tx_usecs > 0x1ff * 2 {
+                return Err(22);
+            }
+            *self.1.lock() = c;
+            Ok(())
+        }
     }
     fn smoke_ethtool_multigig_link_modes_and_bounds() -> TestResult {
         // Native ↔ ETHTOOL_LINK_MODE_* mapping.
@@ -1531,7 +1619,13 @@ mod tests {
         ));
         s.link = LinkSettings::default();
         s.eee = false;
-        crate::iface::set_device_control(&name.0, Arc::new(Multigig(IrqSafeSpinLock::new(s))));
+        crate::iface::set_device_control(
+            &name.0,
+            Arc::new(Multigig(
+                IrqSafeSpinLock::new(s),
+                IrqSafeSpinLock::new(Coalesce::default()),
+            )),
+        );
         // GLINKSETTINGS: driver masks verbatim, FIBRE port, 10G speed.
         let mut link = alloc::vec![0; 72];
         put(&mut link, 0, 0x4c);
@@ -1618,4 +1712,107 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/ethtool", smoke_ethtool_multigig_link_modes_and_bounds);
+
+    /// Find netlink attribute `kind` in a flat attribute stream.
+    fn find_nla(raw: &[u8], kind: u16) -> Option<&[u8]> {
+        let mut at = 0;
+        while at + 4 <= raw.len() {
+            let len = u16::from_ne_bytes([raw[at], raw[at + 1]]) as usize;
+            let k = u16::from_ne_bytes([raw[at + 2], raw[at + 3]]) & 0x3fff;
+            if len < 4 || at + len > raw.len() {
+                return None;
+            }
+            if k == kind {
+                return Some(&raw[at + 4..at + len]);
+            }
+            at += (len + 3) & !3;
+        }
+        None
+    }
+    fn smoke_ethtool_coalesce_rx_tx_and_supported_mask() -> TestResult {
+        let name = Interface(crate::iface::register(
+            "coalesce%d",
+            [2, 9, 9, 9, 9, 2],
+            send,
+        ));
+        let m = Arc::new(Multigig(
+            IrqSafeSpinLock::new(defaults()),
+            IrqSafeSpinLock::new(Coalesce {
+                rx_usecs: 256,
+                tx_usecs: 512,
+                ..Coalesce::default()
+            }),
+        ));
+        crate::iface::set_device_control(&name.0, m.clone());
+        let mut coal = alloc::vec![0; 92];
+        put(&mut coal, 0, 0x0e);
+        if crate::ethtool::execute(&name.0, &mut coal).is_err()
+            || get(&coal, 4) != 256
+            || get(&coal, 20) != 512
+            || get(&coal, 8) != 0
+        {
+            return TestResult::Fail("GCOALESCE lost separate rx/tx usecs");
+        }
+        // A nonzero field outside USECS|MAX_FRAMES is -EOPNOTSUPP
+        // (ethtool_set_coalesce_supported) before the driver runs.
+        put(&mut coal, 0, 0x0f);
+        put(&mut coal, 12, 3);
+        if crate::ethtool::execute(&name.0, &mut coal) != Err(95) {
+            return TestResult::Fail("unsupported rx_coalesce_usecs_irq accepted");
+        }
+        put(&mut coal, 12, 0);
+        put(&mut coal, 4, 100);
+        put(&mut coal, 20, 0);
+        put(&mut coal, 24, 1);
+        if crate::ethtool::execute(&name.0, &mut coal).is_err()
+            || *m.1.lock()
+                != (Coalesce {
+                    rx_usecs: 100,
+                    rx_max_frames: 0,
+                    tx_usecs: 0,
+                    tx_max_frames: 1,
+                })
+        {
+            return TestResult::Fail("SCOALESCE rx/tx + max_frames not committed");
+        }
+        // The driver's own rule (frame counting unsupported).
+        put(&mut coal, 8, 1);
+        if crate::ethtool::execute(&name.0, &mut coal) != Err(95) {
+            return TestResult::Fail("driver set_coalesce rule bypassed");
+        }
+        // Netlink: GET reports the four supported attributes only.
+        let req = eth_request(&name.0);
+        let Ok(r) = crate::ethtool::handle_genl(19, &req, false, eth_context(false, 0)) else {
+            return TestResult::Fail("COALESCE_GET failed");
+        };
+        let attrs = &r[0].attrs;
+        if find_nla(attrs, 2) != Some(&100u32.to_ne_bytes()[..])
+            || find_nla(attrs, 7) != Some(&1u32.to_ne_bytes()[..])
+            || find_nla(attrs, 3).is_none()
+            || find_nla(attrs, 6).is_none()
+            || find_nla(attrs, 4).is_some()
+        {
+            return TestResult::Fail("COALESCE_GET attributes not per supported mask");
+        }
+        // SET: an unsupported attribute is -EINVAL; supported ones apply.
+        let mut set = req.clone();
+        nla(&mut set, 4, &5u32.to_ne_bytes());
+        if crate::ethtool::handle_genl(20, &set, false, eth_context(true, 0)).err() != Some(22) {
+            return TestResult::Fail("COALESCE_SET accepted an unsupported attribute");
+        }
+        let mut set = req.clone();
+        nla(&mut set, 6, &300u32.to_ne_bytes());
+        nla(&mut set, 7, &0u32.to_ne_bytes());
+        if crate::ethtool::handle_genl(20, &set, false, eth_context(true, 0)).is_err()
+            || m.1.lock().tx_usecs != 300
+            || m.1.lock().rx_usecs != 100
+        {
+            return TestResult::Fail("COALESCE_SET tx usecs did not reach the driver");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/ethtool",
+        smoke_ethtool_coalesce_rx_tx_and_supported_mask
+    );
 }

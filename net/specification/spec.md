@@ -136,6 +136,16 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
 - **EEE**: `eee_supported()` (GEEE `supported`; default the 100/1000-full
   subset of the link modes) and `check_eee(current, enabled, tx_lpi,
   timer)` (SEEE admission; default `igc_ethtool_set_eee`).
+- **Coalescing**: `coalesce() -> Coalesce` / `set_coalesce(Coalesce)`
+  carry rx/tx usecs and rx/tx max_frames separately (Linux
+  `get/set_coalesce`); `coalesce_supported() -> Option<u32>` is
+  `supported_coalesce_params` (`ETHTOOL_COALESCE_*`). With a mask, an ioctl
+  SCOALESCE carrying a nonzero unsupported field is -EOPNOTSUPP
+  (`ethtool_set_coalesce_supported`), a netlink COALESCE_SET carrying an
+  unsupported attribute is -EINVAL (`ethnl_set_coalesce_validate`) and
+  COALESCE_GET reports only supported attributes. Without one (default)
+  rx/tx usecs are reported, other fields ignored, and the value commits as
+  `Settings::coalesce_us` via `check_coalesce` + `set_settings`.
 
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside
