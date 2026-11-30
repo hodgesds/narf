@@ -10,6 +10,8 @@
 use crate::amdgpu_smu_navi22 as smu;
 use crate::amdgpu_smu_navi22_telemetry::{Limits, Telemetry, CRIT_HYST_MILLI, THROTTLERS};
 use alloc::{string::String, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
+use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Refresh period; also hwmon's natural update granularity.
@@ -30,6 +32,13 @@ pub struct Snapshot {
     pub samples: u64,
 }
 
+impl Snapshot {
+    /// The previous sample is retained for diagnostics and transition tracking.
+    pub(crate) fn current_telemetry(&self) -> Option<Telemetry> {
+        self.telemetry.filter(|_| self.error.is_none())
+    }
+}
+
 /// One owner-serialized refresh, as returned by the platform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
@@ -39,8 +48,12 @@ pub struct Sample {
 }
 
 static SNAPSHOT: IrqSafeSpinLock<Option<Snapshot>> = IrqSafeSpinLock::new(None);
-/// Bumped by `restart`, so a monitor of a replaced owner exits.
-static EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Updated under SNAPSHOT on start and stop to fence in-flight publications.
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn epoch() -> u64 {
+    EPOCH.load(Ordering::Acquire)
+}
 
 pub fn snapshot() -> Option<Snapshot> {
     *SNAPSHOT.lock()
@@ -148,39 +161,31 @@ fn report(snapshot: &Snapshot, events: Events) {
 }
 
 /// Fold one sample into the published snapshot and log transitions.
-pub(crate) fn publish_sample(sample: Sample) -> Snapshot {
+pub(crate) fn publish_sample(owner_epoch: u64, result: Result<Sample, smu::Error>) {
     let (snapshot, events) = {
         let mut published = SNAPSHOT.lock();
+        if epoch() != owner_epoch {
+            return;
+        }
+        let sample = result.unwrap_or_else(|error| Sample {
+            telemetry: Err(error),
+            limits: published.and_then(|s| s.limits),
+            protected: false,
+        });
         let (snapshot, events) = update(*published, sample);
         *published = Some(snapshot);
         (snapshot, events)
     };
     report(&snapshot, events);
-    snapshot
 }
 
 /// Poll until a terminal SMU failure or a restart. Each refresh holds the
 /// platform owner only for its mailbox commands.
-pub(crate) async fn monitor(epoch: u64) {
-    use core::sync::atomic::Ordering;
-    loop {
-        if EPOCH.load(Ordering::Acquire) != epoch {
-            return;
-        }
-        let sample = match crate::amdgpu_navi22_platform::power_sample().await {
-            Ok(sample) => sample,
-            Err(_) => return, // owner absent, recovering or boot not complete
-        };
-        if EPOCH.load(Ordering::Acquire) != epoch {
-            return;
-        }
-        let terminal = matches!(
-            sample.telemetry,
-            Err(e) if !matches!(e, smu::Error::Rejected(_))
-        );
-        publish_sample(sample);
-        if terminal {
-            return;
+pub(crate) async fn monitor(owner_epoch: u64) {
+    while epoch() == owner_epoch {
+        match crate::amdgpu_navi22_platform::power_sample(owner_epoch).await {
+            Ok(_) | Err(smu::Error::Rejected(_)) => {}
+            Err(_) => return,
         }
         narf_time::SleepUntil::new(narf_time::Deadline::after_ms(POLL_MS).as_instant()).await;
     }
@@ -193,7 +198,7 @@ pub(crate) fn attributes(fan: bool) -> Vec<&'static str> {
 }
 
 fn reading(snapshot: Option<&Snapshot>) -> crate::amdgpu_hwmon::Reading {
-    let t = snapshot.and_then(|s| s.telemetry);
+    let t = snapshot.and_then(Snapshot::current_telemetry);
     let l = snapshot.and_then(|s| s.limits);
     let m = t.map(|t| t.metrics);
     crate::amdgpu_hwmon::Reading {
@@ -233,9 +238,15 @@ fn reading(snapshot: Option<&Snapshot>) -> crate::amdgpu_hwmon::Reading {
     }
 }
 
-/// One attribute's sysfs text; empty until telemetry/limits exist.
-pub(crate) fn show(snapshot: Option<&Snapshot>, name: &str) -> String {
-    crate::amdgpu_hwmon::show(&reading(snapshot), name)
+/// Publish static attributes even when the firmware cannot supply a measurement.
+pub(crate) fn show(snapshot: Option<&Snapshot>, name: &str) -> Result<String, FsError> {
+    let value = crate::amdgpu_hwmon::show(&reading(snapshot), name);
+    if value.is_empty() {
+        if let Some(error) = snapshot.and_then(|s| s.error) {
+            return Err(crate::amdgpu_info_stats::smu_error(error));
+        }
+    }
+    Ok(value)
 }
 
 static PUBLISHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -244,10 +255,9 @@ static PUBLISHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 /// owner. A recovered owner calls this again: the hwmon node persists and
 /// the previous monitor exits on the epoch change.
 pub(crate) fn start(limits: Option<Limits>) {
-    use core::sync::atomic::Ordering;
-    let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
-    {
+    let epoch = {
         let mut published = SNAPSHOT.lock();
+        let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
         *published = Some(Snapshot {
             telemetry: None,
             limits,
@@ -256,7 +266,8 @@ pub(crate) fn start(limits: Option<Limits>) {
             error: None,
             samples: 0,
         });
-    }
+        epoch
+    };
     if !PUBLISHED.swap(true, Ordering::AcqRel) {
         crate::amdgpu_hwmon::publish(
             attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
@@ -266,15 +277,12 @@ pub(crate) fn start(limits: Option<Limits>) {
     narf_scheduler::spawn(monitor(epoch));
 }
 
-/// Stop the current monitor (recovery quiesce or device loss); hwmon keeps
-/// the last sample and reports `error`.
+/// Quiesce atomically with respect to publishing an in-flight refresh.
 pub(crate) fn stop(error: Option<smu::Error>) {
-    use core::sync::atomic::Ordering;
+    let mut published = SNAPSHOT.lock();
     EPOCH.fetch_add(1, Ordering::AcqRel);
-    if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
-        if error.is_some() {
-            snapshot.error = error;
-        }
+    if let Some(snapshot) = published.as_mut() {
+        snapshot.error = Some(error.unwrap_or(smu::Error::Busy));
     }
 }
 

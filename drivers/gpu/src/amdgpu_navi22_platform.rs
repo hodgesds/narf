@@ -1085,13 +1085,24 @@ pub(crate) async fn reenable_acdc() -> Result<(), crate::amdgpu_smu_navi22::Erro
 }
 
 /// One PMFW telemetry refresh, serialized with every retained owner user.
-pub(crate) async fn power_sample() -> Result<crate::amdgpu_navi22_power::Sample, boot::Error> {
+pub(crate) async fn power_sample(
+    epoch: u64,
+) -> Result<crate::amdgpu_smu_navi22::Telemetry, crate::amdgpu_smu_navi22::Error> {
+    use crate::{amdgpu_navi22_power as power, amdgpu_smu_navi22::Error};
     let mut owner = OWNER.lock().await;
-    owner
-        .as_mut()
-        .ok_or(boot::Error::Invalid)?
-        .power_sample()
-        .await
+    // A thermal IRQ still needs its fresh hotspot for the shutdown decision.
+    // Epochs govern publication only. OWNER serializes the hardware access.
+    let sample = match owner.as_mut() {
+        Some(boot) => boot.power_sample().await.map_err(|error| match error {
+            boot::Error::Busy => Error::Busy,
+            boot::Error::Smu(cause) => cause,
+            _ => Error::Invalid,
+        }),
+        None => Err(Error::DeviceGone),
+    };
+    // Keep the monitor and thermal IRQ samples in firmware acquisition order.
+    power::publish_sample(epoch, sample);
+    sample?.telemetry
 }
 
 /// Faults logged before the service only counts them (Linux rate-limits

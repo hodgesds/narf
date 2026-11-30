@@ -535,6 +535,8 @@ struct Engine<I: Io> {
     io: I,
     authority: Cap<BusDeviceCap, Write>,
     state: State,
+    // A terminal runtime failure belongs to this owner until it is replaced.
+    runtime_error: Option<Error>,
     // SMU retains DriverDramAddr even after acknowledgement. Keep this buffer
     // for the lifetime of the owner; Drop quarantines published allocations.
     power_memory: Option<crate::amdgpu_vram::Reservation>,
@@ -603,6 +605,11 @@ impl<I: Io> Engine<I> {
                 continue;
             }
             if deadline.expired() {
+                use core::fmt::Write;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: SMU11 mailbox timeout: message={message:#x} parameter={parameter:#x} response={response:#x}"
+                );
                 return Err(Error::Timeout);
             }
             narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
@@ -772,6 +779,9 @@ impl<I: Io> Engine<I> {
         result
     }
     fn begin_runtime(&mut self) -> Result<State, Error> {
+        if let Some(error) = self.runtime_error {
+            return Err(error);
+        }
         let resume = self.state;
         if !matches!(resume, State::PowerReady | State::DisplayPowerReady) {
             return Err(Error::Busy);
@@ -784,7 +794,10 @@ impl<I: Io> Engine<I> {
     fn end_runtime<T>(&mut self, resume: State, result: &Result<T, Error>) {
         self.state = match result {
             Ok(_) | Err(Error::Rejected(_)) => resume,
-            Err(_) => State::Failed,
+            Err(error) => {
+                self.runtime_error = Some(*error);
+                State::Failed
+            }
         };
     }
     fn protected(&self, enabled: u64) -> bool {
@@ -1320,6 +1333,7 @@ impl Smu {
                 },
                 authority,
                 state: State::Prepared,
+                runtime_error: None,
                 power_memory: None,
                 power_policy: None,
                 versions: None,

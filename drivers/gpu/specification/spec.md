@@ -4427,8 +4427,9 @@ below the table maximum, otherwise that maximum; standard and peak UCLK use
 its maximum. These queries change no clock or power policy.
 
 DPM unavailable returns ENOENT before checking the sensor selector.
-Unavailable measurements, unsupported selectors and clean SMU refusals return EINVAL;
-revocation/device loss returns ENODEV. Cancellation preserves the SMU's pending
+Unavailable measurements, unsupported selectors and clean SMU refusals return EINVAL.
+Revocation and device loss return ENODEV. SMU11 reports a runtime mailbox
+timeout as ETIMEDOUT and a busy mailbox as EBUSY. Cancellation preserves the SMU's pending
 Runtime ownership; no partial or stale reply is copied. Replies retain the
 existing min(return_size, sizeof(reply)) copy and user-address validation.
 
@@ -11985,9 +11986,17 @@ monitor that takes the owner lock per refresh. The last published edge
 temperature also feeds the power service: `amdgpu_smu_temp::gpu_temp_mc`
 reads it live and the Stage::Late `amdgpu-power-providers` initcall
 registers it as the service's `gpu_temp_mc` provider, so the fused
-snapshot carries the GPU package temperature; with no published sample
-the field stays unknown, never fabricated. Attributes are the Linux SMU11
-dGPU set, read-only: `temp1..3` (edge/junction/mem) with crit/crit_hyst
+snapshot carries the GPU package temperature. A failed refresh or a quiesced
+owner makes the Navi22 temperature unavailable to the service. In hwmon,
+sample-dependent attributes propagate the firmware error until the next
+successful refresh. An unanswered SMU runtime command reports ETIMEDOUT on
+subsequent reads until owner recovery. Quiesce reports EBUSY and device loss
+reports ENODEV. Labels, board limits and the default power cap remain readable.
+Diagnostic snapshots retain the last successful measurement alongside its
+error. The timeout log includes the SMU11 message, parameter and response.
+A refresh from a replaced owner cannot republish that measurement.
+
+Attributes are the Linux SMU11 dGPU set, read-only: `temp1..3` (edge/junction/mem) with crit/crit_hyst
 (-273150)/emergency; with a fan `pwm1` (register duty), `pwm1_enable` 2,
 `pwm1_min/max`, `fan1_input/min/max/target`, `fan1_enable` 0; `in0` vddgfx and
 `in1` vddsoc; `power1_average/input/cap/cap_default` (µW; input uses the

@@ -343,6 +343,7 @@ fn engine() -> Engine<Fake> {
         },
         authority: Cap::bootstrap(),
         state: State::Prepared,
+        runtime_error: None,
         power_memory: None,
         power_policy: None,
         versions: None,
@@ -1308,11 +1309,12 @@ fn smu_navi22_telemetry_requires_power_and_fails_terminally() -> TestResult {
     // Timeout is terminal and cancellation retains Runtime (no replay).
     let (mut engine, _pool) = powered_engine(0x413f00);
     engine.io.stall = Some(TRANSFER_TO_DRIVER);
-    if run(engine.read_telemetry()) != Err(Error::Timeout)
-        || engine.state != State::Failed
-        || run(engine.read_telemetry()) != Err(Error::Busy)
-    {
-        return TestResult::Fail("timeout not terminal");
+    if run(engine.read_telemetry()) != Err(Error::Timeout) || engine.state != State::Failed {
+        return TestResult::Fail("timeout did not fail the owner");
+    }
+    let writes = engine.io.writes.len();
+    if run(engine.read_telemetry()) != Err(Error::Timeout) || engine.io.writes.len() != writes {
+        return TestResult::Fail("terminal timeout lost its cause or replayed the mailbox");
     }
     let (mut engine, _pool) = powered_engine(0x413f00);
     engine.io.stall = Some(TRANSFER_TO_DRIVER);

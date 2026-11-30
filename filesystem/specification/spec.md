@@ -253,6 +253,11 @@ its canonical `/sys/devices/.../net/<name>` kobject, and any wireless
 `/sys/class/ieee80211/phy0` entry (emitting `ADD`/`CHANGE` when `emit` is set),
 and `sysfs::unpublish_net_iface(name)` tears them down with `REMOVE`.
 
+`sysfs::kobject_add_fallible_attr(kobj, name, show)` registers a read-only text
+attribute whose callback returns `Result<String, FsError>`. A nonempty file
+read propagates the callback error to the caller. Kernel callers can use
+`Kobject::attr_show_result` to retain this error.
+
 `sysfs::kobject_add_attr_mode(kobj, name, mode, show)` declares a text
 attribute with a mode other than the default 0444 (0644 with a store), and
 `sysfs::kobject_add_sized_bin_attr(kobj, name, mode, size, read)` a binary one
