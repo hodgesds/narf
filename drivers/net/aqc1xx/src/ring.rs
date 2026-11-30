@@ -565,7 +565,11 @@ impl AqRing {
                 continue;
             }
             let data = self.copy_from_slot(head, usize::from(buff.len));
-            let meta = self.rx_checksum(features, &buff);
+            let mut meta = self.rx_checksum(features, &buff);
+            // __vlan_hwaccel_put_tag for a stripped tag.
+            if buff.is_vlan {
+                meta.vlan_tag = Some(buff.vlan_rx_tag);
+            }
             self.stats.rx.packets += 1;
             self.stats.rx.bytes += data.len() as u64;
             out.push(AqRxFrame { data, meta });
