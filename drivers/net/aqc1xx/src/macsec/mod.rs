@@ -11,10 +11,41 @@
 use crate::hw::AqResult;
 use crate::nic::AqNicInner;
 
+/// `struct aq_macsec_txsc` — the members `aq_ethtool_get_strings`
+/// reads.
+// PORT(macsec): stub added by fw — lane macsec owns the full struct.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct AqMacsecTxsc {
+    pub hw_sc_idx: u32,
+    /// `unsigned long tx_sa_idx_busy`.
+    pub tx_sa_idx_busy: u64,
+}
+
+/// `struct aq_macsec_rxsc` — the members `aq_ethtool_get_strings`
+/// reads.
+// PORT(macsec): stub added by fw — lane macsec owns the full struct.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct AqMacsecRxsc {
+    pub hw_sc_idx: u32,
+    /// `unsigned long rx_sa_idx_busy`.
+    pub rx_sa_idx_busy: u64,
+}
+
 /// `struct aq_macsec_cfg` (TX/RX SC tables, SA keys, stats). Lane
 /// macsec defines the contents.
+// PORT(macsec): busy maps + SC tables stubbed by fw for
+// aq_ethtool_get_strings (Linux names and widths).
 #[derive(Debug, Default)]
-pub struct AqMacsecCfg {}
+pub struct AqMacsecCfg {
+    /// `unsigned long txsc_idx_busy`.
+    pub txsc_idx_busy: u64,
+    /// `struct aq_macsec_txsc aq_txsc[AQ_MACSEC_MAX_SC]`.
+    pub aq_txsc: [AqMacsecTxsc; crate::hw::AQ_MACSEC_MAX_SC as usize],
+    /// `unsigned long rxsc_idx_busy`.
+    pub rxsc_idx_busy: u64,
+    /// `struct aq_macsec_rxsc aq_rxsc[AQ_MACSEC_MAX_SC]`.
+    pub aq_rxsc: [AqMacsecRxsc; crate::hw::AQ_MACSEC_MAX_SC as usize],
+}
 
 /// `aq_macsec_init`.
 // PORT(macsec): only when fw_ops->send_macsec_req and the FW caps carry
