@@ -34,6 +34,8 @@
 //! | `CONNECT` | [`encode_connect`] — Open, a PSK/PMK, or an SAE password |
 //! | `DISCONNECT` | reason u16, reserved u16 |
 //! | `SCAN_ABORT` | empty |
+//! | `SET_IFTYPE` | iftype u32 (2 station, 6 monitor); a synchronous mode change, refused while associated, scanning, or up |
+//! | `SET_MONITOR_CHANNEL` | frequency u32, width u32, center1 u32, center2 u32 (nl80211 width values); retained while down, capture starts on admin-UP |
 //!
 //! The shell advertises the module's SME offloads (`flags`), so nl80211's
 //! CONNECT hands a PSK (`NL80211_ATTR_PMK`) or SAE password straight to
@@ -41,6 +43,15 @@
 //! supplicant — the same split as a FullMAC driver. A userspace SME
 //! (`SecurityConfig::External`, AUTHENTICATE/ASSOCIATE, control-port EAPOL)
 //! is not carried by this version and is refused.
+//!
+//! A module that advertises MONITOR (mode bit 4, `mt76.ko`) also answers
+//! `SET_IFTYPE` / `SET_MONITOR_CHANNEL`. The shell's
+//! `validate_monitor_flags` refuses any explicitly supplied MONITOR_FLAGS
+//! mask — the built-in mt76 default, so ACTIVE/injection, error-frame and
+//! cooked/control requests never reach the module; absent flags select the
+//! passive raw OTHER_BSS/CONTROL profile. Capture itself stays in the
+//! module over the `narf_netif_monitor_*` KABI exports, whose kernel-side
+//! token enforces the generation / namespace / mode-rebind rules.
 //!
 //! Lifetime rules (same contract as every `module_wireless::Host`): hosts
 //! are kernel-resident — no hook points into unloadable text. The module's
@@ -63,7 +74,7 @@ use async_trait::async_trait;
 use core::{
     future::Future,
     pin::Pin,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     task::{Context, Poll, Waker},
 };
 use narf_bus::{BusDevice, BusDeviceCap, ModuleWirelessEventFn};
@@ -93,6 +104,16 @@ pub const EVENT_SCAN_REQUEST: u32 = 0x01;
 pub const EVENT_CONNECT: u32 = 0x02;
 pub const EVENT_DISCONNECT: u32 = 0x03;
 pub const EVENT_SCAN_ABORT: u32 = 0x04;
+/// Synchronous mode change: iftype u32 (`NL80211_IFTYPE_STATION` = 2,
+/// `NL80211_IFTYPE_MONITOR` = 6). The module validates its own state and
+/// switches the netdev's link representation; the shell updates its
+/// `current_iftype` only on acceptance.
+pub const EVENT_SET_IFTYPE: u32 = 0x05;
+/// Monitor channel selection: frequency u32, width u32, center1 u32,
+/// center2 u32 (little-endian, nl80211 width values). The module validates
+/// the channel against its radio and the current regulatory domain and
+/// retains it while down; capture starts on admin-UP.
+pub const EVENT_SET_MONITOR_CHANNEL: u32 = 0x06;
 
 /// `REGISTER_WIPHY` flags: the module's SME offloads.
 /// The module runs the WPA2 4-way handshake from a supplied PMK.
@@ -185,7 +206,12 @@ pub fn register() {
 pub fn deliver_event(session_id: u64, event: u32, payload: &[u8]) -> i32 {
     if !matches!(
         event,
-        EVENT_SCAN_REQUEST | EVENT_CONNECT | EVENT_DISCONNECT | EVENT_SCAN_ABORT
+        EVENT_SCAN_REQUEST
+            | EVENT_CONNECT
+            | EVENT_DISCONNECT
+            | EVENT_SCAN_ABORT
+            | EVENT_SET_IFTYPE
+            | EVENT_SET_MONITOR_CHANNEL
     ) {
         return -95;
     }
@@ -326,6 +352,10 @@ pub struct ModuleWiphy {
     flags: u8,
     max_scan_ssids: u8,
     max_scan_ie_len: u16,
+    /// Current `NL80211_IFTYPE_*` (station = 2 until a `SET_IFTYPE` the
+    /// module accepted moves it). The shell's SET_WIPHY gates monitor
+    /// channel selection on this value.
+    iftype: AtomicU32,
     info: IrqSafeSpinLock<WirelessIfaceInfo>,
     /// Validated cipher suites, leaked once at registration so
     /// `cipher_suites()` can return the `&'static [u32]` the trait requires
@@ -422,6 +452,21 @@ impl ModuleWiphy {
             0 => Ok(()),
             -16 => Err(WirelessError::Busy),
             -19 => Err(WirelessError::NotSupported),
+            _ => Err(WirelessError::HardwareError),
+        }
+    }
+
+    /// Like [`Self::event`], but a module `-22` (an invalid mode or channel
+    /// the host did not pre-validate) stays `InvalidArgs` instead of
+    /// collapsing to a hardware error. Used by the synchronous mode controls,
+    /// whose failures the shell reports as `EINVAL`.
+    fn event_mapped(&self, event: u32, payload: &[u8]) -> Result<(), WirelessError> {
+        match deliver_event(self.session_id, event, payload) {
+            0 => Ok(()),
+            -13 => Err(WirelessError::Denied),
+            -16 => Err(WirelessError::Busy),
+            -19 | -95 => Err(WirelessError::NotSupported),
+            -22 => Err(WirelessError::InvalidArgs),
             _ => Err(WirelessError::HardwareError),
         }
     }
@@ -592,6 +637,61 @@ impl WirelessNetIface for ModuleWiphy {
 
     async fn set_config(&self, _cfg: WirelessConfig) -> Result<(), WirelessError> {
         Err(WirelessError::NotSupported)
+    }
+
+    fn current_iftype(&self) -> u32 {
+        self.iftype.load(Ordering::Acquire)
+    }
+
+    /// Any explicitly supplied MONITOR_FLAGS mask is refused — the built-in
+    /// mt76 driver's trait default, so ACTIVE/injection, error-frame and
+    /// cooked/control requests never reach the module. Absent flags select
+    /// the module's passive raw OTHER_BSS/CONTROL profile.
+    fn validate_monitor_flags(&self, _flags: u32) -> Result<(), WirelessError> {
+        Err(WirelessError::NotSupported)
+    }
+
+    /// Down-only mode change to a role the module carries (station or
+    /// monitor; AP/P2P stay built-in-only). The host refuses an associated
+    /// radio, a pending scan, or an up/carrier netdev before the module
+    /// ever sees the request; the module validates its own state and
+    /// switches the link representation, and the host records the new type
+    /// only on acceptance.
+    fn set_iftype(&self, iftype: u32) -> Result<(), WirelessError> {
+        const STATION: u32 = 2;
+        const MONITOR: u32 = 6;
+        if !matches!(iftype, STATION | MONITOR) {
+            return Err(WirelessError::NotSupported);
+        }
+        if iftype == self.current_iftype() {
+            return Ok(());
+        }
+        let state = self.state.lock();
+        if state.bssid.is_some() || state.scan.is_some() {
+            return Err(WirelessError::Busy);
+        }
+        drop(state);
+        if narf_net::iface::lookup(&self.name).is_some_and(|entry| entry.link_up || entry.carrier) {
+            return Err(WirelessError::Busy);
+        }
+        self.event_mapped(EVENT_SET_IFTYPE, &iftype.to_le_bytes())?;
+        self.iftype.store(iftype, Ordering::Release);
+        Ok(())
+    }
+
+    /// Retain a receive-only monitor channel while down. The host gates on
+    /// monitor mode; the module validates the channel against its radio and
+    /// the current regulatory domain.
+    fn set_monitor_channel(&self, channel: crate::monitor::Channel) -> Result<(), WirelessError> {
+        if self.current_iftype() != 6 {
+            return Err(WirelessError::NotSupported);
+        }
+        let mut payload = Vec::with_capacity(16);
+        payload.extend_from_slice(&channel.frequency_mhz.to_le_bytes());
+        payload.extend_from_slice(&channel.width.to_le_bytes());
+        payload.extend_from_slice(&channel.center1_mhz.to_le_bytes());
+        payload.extend_from_slice(&channel.center2_mhz.to_le_bytes());
+        self.event_mapped(EVENT_SET_MONITOR_CHANNEL, &payload)
     }
 }
 
@@ -1020,6 +1120,7 @@ fn register_wiphy(session: &Arc<Session>, request: &[u8]) -> Result<Vec<u8>, i32
         flags: decoded.flags,
         max_scan_ssids: decoded.max_scan_ssids,
         max_scan_ie_len: decoded.max_scan_ie_len,
+        iftype: AtomicU32::new(2),
         info: IrqSafeSpinLock::new(WirelessIfaceInfo {
             base_name: name,
             base_mac: decoded.mac,

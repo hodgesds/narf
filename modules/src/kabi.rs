@@ -1132,6 +1132,104 @@ kernel_abi! {
         narf_bus::module_netif_rx(owner, dev, ifindex, frame)
     }
 
+    /// Administrative state of this module's own device/interface, as one
+    /// flags word: bit 0 link-up, bit 1 carrier, bit 2 radiotap link layer.
+    /// A module's service pass reads it to learn admin-UP/DOWN — the
+    /// trigger the built-in monitor worker reads from the netdev entry.
+    ///
+    /// # Safety
+    /// `out_state` names writable `u32` storage.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_link_state(dev: u64, ifindex: u32, out_state: *mut u32) -> i32 {
+        if out_state.is_null() {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        match narf_bus::module_netif_link_state(owner, dev, ifindex) {
+            Ok(state) => {
+                // SAFETY: non-null above; caller promises writable storage.
+                unsafe { out_state.write(state) };
+                0
+            }
+            Err(errno) => errno,
+        }
+    }
+
+    /// Switch a down, carrier-free module interface's link representation:
+    /// `0` Ethernet (the station default), `1` radiotap (a monitor
+    /// interface). A real change bumps the packet generation and retires
+    /// bound packet hooks, so an old monitor token cannot publish under
+    /// the new representation. `-16` when the interface is up or has
+    /// carrier; `-22` for any other layer value.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_link_layer(dev: u64, ifindex: u32, layer: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::module_netif_set_link_layer(owner, dev, ifindex, layer)
+    }
+
+    /// Begin AF_PACKET monitor publication on this module's own
+    /// device/interface, after the module's native sniffer receipts. The
+    /// kernel takes the netdev snapshot here, so the token binds the same
+    /// generation / namespace / identity the built-in `begin_monitor_rx`
+    /// requires; `out_token` receives an opaque, owner-scoped, never-reused
+    /// handle — the only thing that crosses to the module. `-16` when the
+    /// interface is not an admin-UP radiotap netdev or already has a live
+    /// capture.
+    ///
+    /// # Safety
+    /// `out_token` names writable `u64` storage.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_monitor_begin(dev: u64, ifindex: u32, out_token: *mut u64) -> i32 {
+        if out_token.is_null() {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        match narf_bus::module_netif_monitor_begin(owner, dev, ifindex) {
+            Ok(handle) => {
+                // SAFETY: non-null above; caller promises writable storage.
+                unsafe { out_token.write(handle) };
+                0
+            }
+            Err(errno) => errno,
+        }
+    }
+
+    /// Publish one radiotap+MPDU buffer only to AF_PACKET, under a token
+    /// [`narf_netif_monitor_begin`] issued. Never enters Ethernet/IP/XDP
+    /// ingress or the station RX epoch. `-19` when the device retired, the
+    /// handle is unknown, owned by another module, stale after a rebind, or
+    /// the frame fails the radiotap validation.
+    ///
+    /// # Safety
+    /// `frame` names `len` readable bytes for the duration of the call.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_monitor_frame(dev: u64, token: u64, frame: *const u8, len: usize) -> i32 {
+        if frame.is_null() || len == 0 || len > u16::MAX as usize {
+            return -22;
+        }
+        // SAFETY: the module promises this readable range; the host copies
+        // or publishes it only synchronously and never retains the pointer.
+        let frame = unsafe { core::slice::from_raw_parts(frame, len) };
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::module_netif_monitor_frame(owner, dev, token, frame)
+    }
+
+    /// End the capture a token [`narf_netif_monitor_begin`] issued and drop
+    /// its handle. Returns 0 whenever the handle belonged to the caller — a
+    /// token already retired by a rebind has nothing left to stop. `-19`
+    /// when the device retired or the handle is unknown or foreign.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_monitor_end(dev: u64, token: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::module_netif_monitor_end(owner, dev, token)
+    }
+
     /// Open a versioned permanent wireless host on this module's existing
     /// probe device. No Rust object, MMIO mapping or firmware pointer crosses
     /// the boundary. `out_session` receives a never-reused, owner-scoped id.
@@ -2565,6 +2663,11 @@ fn smoke_kabi_netif_exports_require_cap() -> TestResult {
     for name in [
         "narf_netif_register",
         "narf_netif_register_with_context",
+        "narf_netif_link_state",
+        "narf_netif_set_link_layer",
+        "narf_netif_monitor_begin",
+        "narf_netif_monitor_frame",
+        "narf_netif_monitor_end",
         "narf_wireless_open",
         "narf_wireless_open_with_event",
         "narf_wireless_submit",
