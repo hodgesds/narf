@@ -3,8 +3,11 @@
 //! (`fw_interface_in` host → firmware, `fw_interface_out` firmware →
 //! host, `hw_atl2_utils.h`).
 //!
-//! Owner in wave 1: lane fw (statistics, power/WoL, temperatures, EEE,
-//! renegotiate, flow-control request, PHY loopback, downshift).
+//! Every op of Linux's table: init / deinit, link speed and state,
+//! link status (+ partner abilities), permanent MAC, statistics (the A0
+//! and B0 `statistics_s` layouts, `aq_a2_fill_{a0,b0}_stats`),
+//! renegotiate, sleep-proxy WoL (`aq_a2_fw_set_wol_params`), PHY / MAC
+//! temperature, EEE get/set, flow control, PHY loopback and downshift.
 
 #![allow(dead_code)]
 
@@ -16,7 +19,14 @@ use crate::hw::{
     AQ_NIC_RATE_EEE_5G,
 };
 
+use crate::hw::{AQ_FW_WAKE_ON_LINK_RTPM, WAKE_MAGIC, WAKE_PHY};
+use crate::hw_atl::llh;
 use crate::hw_atl2::llh as llh2;
+use crate::hw_atl2::utils_defs::{
+    device_link_caps_s, fw_interface_in, fw_interface_out, link_control_s, link_options_s,
+    mac_address_aligned_s, phy_health_monitor_s, statistics_s, version_s, wake_on_lan_s,
+    AQ_A2_FW_INTERFACE_A0, AQ_HOST_MODE_SLEEP_PROXY,
+};
 
 // ── Shared-buffer registers (`hw_atl2_llh_internal.h`) ──────────────
 
@@ -391,9 +401,10 @@ fn finish_ack_timeout(regs: &dyn RegIo, ms: u64) -> AqResult {
     }
 }
 
-/// `hw_atl2_shared_buffer_read_block`: read OUT dwords under the
-/// transaction-counter guard (halves equal and unchanged across the
-/// read), up to `AQ_A2_FW_READ_TRY_MAX` attempts (`-ETIME`).
+/// `hw_atl2_shared_buffer_read_block` (`hw_atl2_shared_buffer_read_safe`):
+/// read OUT dwords under the transaction-counter guard (halves equal
+/// and unchanged across the read; 1 ms between torn counter reads), up
+/// to `AQ_A2_FW_READ_TRY_MAX` counter reads (`-ETIME`).
 pub(crate) fn read_shared_out_block(
     regs: &dyn RegIo,
     offset_dwords: u64,
@@ -406,7 +417,7 @@ pub(crate) fn read_shared_out_block(
             let t = sh_out_read(regs, SH_OUT_TRANSACTION_DWORD);
             cnt += 1;
             if cnt > AQ_A2_FW_READ_TRY_MAX {
-                return Err(NicError::FwTimeout);
+                return Err(NicError::Time);
             }
             if stable(t) {
                 break t;
@@ -419,7 +430,7 @@ pub(crate) fn read_shared_out_block(
         let tid2 = sh_out_read(regs, SH_OUT_TRANSACTION_DWORD);
         cnt += 1;
         if cnt > AQ_A2_FW_READ_TRY_MAX {
-            return Err(NicError::FwTimeout);
+            return Err(NicError::Time);
         }
         if stable(tid2) && (tid1 & 0xFFFF) == (tid2 & 0xFFFF) {
             return Ok(());
@@ -523,6 +534,235 @@ pub(crate) fn a2_fw_init_regs(regs: &dyn RegIo) -> AqResult {
     let _ = sh_in_get(regs, SH_IN_MTU_DWORD);
     sh_in_write(regs, SH_IN_MTU_DWORD, HW_ATL2_MTU_JUMBO);
     finish_ack_timeout(regs, 5000)
+}
+
+/// `hw_atl2_shared_buffer_write` of a multi-dword IN member.
+pub(crate) fn sh_in_write_block(regs: &dyn RegIo, dword: u64, value: &[u32]) {
+    llh2::mif_shared_buf_write(regs, dword as i32, value, value.len() as i32);
+}
+
+/// `a2_fw_dev_to_eee_mask`: the EEE rates of `device_link_caps_s`.
+pub const fn a2_fw_dev_to_eee_mask(caps: u32) -> u32 {
+    let c = device_link_caps_s([caps]);
+    let mut rate = 0;
+    if c.get(device_link_caps_s::EEE_10G) != 0 {
+        rate |= AQ_NIC_RATE_EEE_10G;
+    }
+    if c.get(device_link_caps_s::EEE_5G) != 0 {
+        rate |= AQ_NIC_RATE_EEE_5G;
+    }
+    if c.get(device_link_caps_s::EEE_2P5G) != 0 {
+        rate |= AQ_NIC_RATE_EEE_2G5;
+    }
+    if c.get(device_link_caps_s::EEE_1G) != 0 {
+        rate |= AQ_NIC_RATE_EEE_1G;
+    }
+    if c.get(device_link_caps_s::EEE_100M) != 0 {
+        rate |= AQ_NIC_RATE_EEE_100M;
+    }
+    rate
+}
+
+/// One `AQ_SDELTA` step of `aq_a2_fill_{a0,b0}_stats` for a 64-bit
+/// counter: once a delta is negative as `s64` the rest are skipped and
+/// nothing is committed.
+fn sdelta64(corrupted: &mut bool, acc: &mut u64, new: u64, old: u64) {
+    let d = new.wrapping_sub(old);
+    if !*corrupted && d as i64 >= 0 {
+        *acc = acc.wrapping_add(d);
+    } else {
+        *corrupted = true;
+    }
+}
+
+/// `AQ_SDELTA` for a 32-bit counter: the `u32` difference widened to
+/// `s64` is never negative, so it always accumulates (unless an
+/// earlier field was already corrupt).
+fn sdelta32(corrupted: &mut bool, acc: &mut u64, new: u32, old: u32) {
+    if !*corrupted {
+        *acc = acc.wrapping_add(u64::from(new.wrapping_sub(old)));
+    }
+}
+
+/// `aq_a2_fill_a0_stats`: the A0 `statistics_s` layout (`a0.msm`).
+pub(crate) fn aq_a2_fill_a0_stats(hw: &mut AqHw, stats: &statistics_s) {
+    use statistics_s as st;
+    let AqHwPriv::Atl2(priv_) = &hw.priv_data else {
+        return;
+    };
+    let last = priv_.last_stats;
+    let mut cs = hw.curr_stats;
+    let mut c = false;
+    if hw.aq_link_status.mbps != 0 {
+        let g32 = |f| (stats.get(f), last.get(f));
+        let g64 = |f| (stats.get64(f), last.get64(f));
+        let (n, o) = g32(st::A0_MSM_RX_UNICAST_FRAMES);
+        sdelta32(&mut c, &mut cs.uprc, n, o);
+        let (n, o) = g32(st::A0_MSM_RX_MULTICAST_FRAMES);
+        sdelta32(&mut c, &mut cs.mprc, n, o);
+        let (n, o) = g32(st::A0_MSM_RX_BROADCAST_FRAMES);
+        sdelta32(&mut c, &mut cs.bprc, n, o);
+        let (n, o) = g32(st::A0_MSM_RX_ERROR_FRAMES);
+        sdelta32(&mut c, &mut cs.erpr, n, o);
+
+        let (n, o) = g32(st::A0_MSM_TX_UNICAST_FRAMES);
+        sdelta32(&mut c, &mut cs.uptc, n, o);
+        let (n, o) = g32(st::A0_MSM_TX_MULTICAST_FRAMES);
+        sdelta32(&mut c, &mut cs.mptc, n, o);
+        let (n, o) = g32(st::A0_MSM_TX_BROADCAST_FRAMES);
+        sdelta32(&mut c, &mut cs.bptc, n, o);
+        let (n, o) = g32(st::A0_MSM_TX_ERRORS);
+        sdelta32(&mut c, &mut cs.erpt, n, o);
+
+        let (n, o) = g64(st::A0_MSM_RX_UNICAST_OCTETS);
+        sdelta64(&mut c, &mut cs.ubrc, n, o);
+        let (n, o) = g64(st::A0_MSM_TX_UNICAST_OCTETS);
+        sdelta64(&mut c, &mut cs.ubtc, n, o);
+        let (n, o) = g64(st::A0_MSM_RX_MULTICAST_OCTETS);
+        sdelta64(&mut c, &mut cs.mbrc, n, o);
+        let (n, o) = g64(st::A0_MSM_TX_MULTICAST_OCTETS);
+        sdelta64(&mut c, &mut cs.mbtc, n, o);
+        let (n, o) = g64(st::A0_MSM_RX_BROADCAST_OCTETS);
+        sdelta64(&mut c, &mut cs.bbrc, n, o);
+        let (n, o) = g64(st::A0_MSM_TX_BROADCAST_OCTETS);
+        sdelta64(&mut c, &mut cs.bbtc, n, o);
+
+        if !c {
+            hw.curr_stats = cs;
+        }
+    }
+}
+
+/// `aq_a2_fill_b0_stats`: the B0 `statistics_s` layout (all 64-bit).
+pub(crate) fn aq_a2_fill_b0_stats(hw: &mut AqHw, stats: &statistics_s) {
+    use statistics_s as st;
+    let AqHwPriv::Atl2(priv_) = &hw.priv_data else {
+        return;
+    };
+    let last = priv_.last_stats;
+    let mut cs = hw.curr_stats;
+    let mut c = false;
+    if hw.aq_link_status.mbps != 0 {
+        let f = |f| (stats.get64(f), last.get64(f));
+        let (n, o) = f(st::B0_RX_UNICAST_FRAMES);
+        sdelta64(&mut c, &mut cs.uprc, n, o);
+        let (n, o) = f(st::B0_RX_MULTICAST_FRAMES);
+        sdelta64(&mut c, &mut cs.mprc, n, o);
+        let (n, o) = f(st::B0_RX_BROADCAST_FRAMES);
+        sdelta64(&mut c, &mut cs.bprc, n, o);
+        let (n, o) = f(st::B0_RX_ERRORS);
+        sdelta64(&mut c, &mut cs.erpr, n, o);
+        let (n, o) = f(st::B0_RX_GOOD_OCTETS);
+        sdelta64(&mut c, &mut cs.brc, n, o);
+
+        let (n, o) = f(st::B0_TX_UNICAST_FRAMES);
+        sdelta64(&mut c, &mut cs.uptc, n, o);
+        let (n, o) = f(st::B0_TX_MULTICAST_FRAMES);
+        sdelta64(&mut c, &mut cs.mptc, n, o);
+        let (n, o) = f(st::B0_TX_BROADCAST_FRAMES);
+        sdelta64(&mut c, &mut cs.bptc, n, o);
+        let (n, o) = f(st::B0_TX_ERRORS);
+        sdelta64(&mut c, &mut cs.erpt, n, o);
+        let (n, o) = f(st::B0_TX_GOOD_OCTETS);
+        sdelta64(&mut c, &mut cs.btc, n, o);
+
+        if !c {
+            hw.curr_stats = cs;
+        }
+    }
+}
+
+/// `aq_a2_fw_update_stats`: the guarded `version` and `stats` reads,
+/// the A0 or B0 accumulation by `version.drv_iface_ver`, the DMA
+/// counters and RX DMA drops, then `last_stats` = this image.
+pub(crate) fn aq_a2_fw_update_stats(hw: &mut AqHw) -> AqResult {
+    let mut version = version_s::ZERO;
+    read_shared_out_block(hw, u64::from(fw_interface_out::VERSION), &mut version.0)?;
+    let mut stats = statistics_s::ZERO;
+    read_shared_out_block(hw, u64::from(fw_interface_out::STATS), &mut stats.0)?;
+
+    if version.get(version_s::DRV_IFACE_VER) == AQ_A2_FW_INTERFACE_A0 {
+        aq_a2_fill_a0_stats(hw, &stats);
+    } else {
+        aq_a2_fill_b0_stats(hw, &stats);
+    }
+
+    hw.curr_stats.dma_pkt_rc = llh::stats_rx_dma_good_pkt_counter_get(hw);
+    hw.curr_stats.dma_pkt_tc = llh::stats_tx_dma_good_pkt_counter_get(hw);
+    hw.curr_stats.dma_oct_rc = llh::stats_rx_dma_good_octet_counter_get(hw);
+    hw.curr_stats.dma_oct_tc = llh::stats_tx_dma_good_octet_counter_get(hw);
+    hw.curr_stats.dpc = u64::from(llh::rpb_rx_dma_drop_pkt_cnt_get(hw));
+
+    if let AqHwPriv::Atl2(priv_) = &mut hw.priv_data {
+        priv_.last_stats = stats;
+    }
+    Ok(())
+}
+
+/// `aq_a2_fw_get_phy_temp`: the guarded `phy_health_monitor` read (its
+/// result is ignored, as in Linux) and the signed whole-degree
+/// temperature in millidegrees.
+pub(crate) fn aq_a2_fw_get_phy_temp(hw: &mut AqHw) -> AqResult<i32> {
+    let mut phm = phy_health_monitor_s::ZERO;
+    let _ = read_shared_out_block(
+        hw,
+        u64::from(fw_interface_out::PHY_HEALTH_MONITOR),
+        &mut phm.0,
+    );
+    Ok(phm.get(phy_health_monitor_s::PHY_TEMPERATURE) as u8 as i8 as i32 * 1000)
+}
+
+/// `aq_a2_fw_set_wol_params`: the MAC to `mac_address`, a zeroed
+/// `wake_on_lan_s` (magic packet for `WAKE_MAGIC`, link-up for
+/// `WAKE_PHY` / `AQ_FW_WAKE_ON_LINK_RTPM`) to `sleep_proxy`, link
+/// control mode `SLEEP_PROXY`, then the finish-ack.
+pub(crate) fn aq_a2_fw_set_wol_params(hw: &mut AqHw, mac: &[u8; 6], wol: u32) -> AqResult {
+    let mut mac_address = mac_address_aligned_s::ZERO;
+    mac_address.aligned.mac_address = *mac;
+    sh_in_write_block(
+        hw,
+        u64::from(fw_interface_in::MAC_ADDRESS),
+        &mac_address.words(),
+    );
+
+    let mut wake_on_lan = wake_on_lan_s::ZERO;
+    if wol & WAKE_MAGIC != 0 {
+        wake_on_lan.set(wake_on_lan_s::WAKE_ON_MAGIC_PACKET, 1);
+    }
+    if wol & (WAKE_PHY | AQ_FW_WAKE_ON_LINK_RTPM) != 0 {
+        wake_on_lan.set(wake_on_lan_s::WAKE_ON_LINK_UP, 1);
+    }
+    sh_in_write_block(hw, u64::from(fw_interface_in::SLEEP_PROXY), &wake_on_lan.0);
+
+    let mut link_control = link_control_s([sh_in_get(hw, SH_IN_LINK_CONTROL_DWORD)]);
+    link_control.set(link_control_s::MODE, AQ_HOST_MODE_SLEEP_PROXY);
+    sh_in_write(hw, SH_IN_LINK_CONTROL_DWORD, link_control.0[0]);
+
+    finish_ack(hw)
+}
+
+/// `aq_a2_fw_renegotiate`: raise `link_renegotiate`, finish-ack, then
+/// write it back to 0 (no second ack), returning the ack's result.
+pub(crate) fn aq_a2_fw_renegotiate(hw: &mut AqHw) -> AqResult {
+    let mut lo = link_options_s([sh_in_get(hw, SH_IN_LINK_OPTIONS_DWORD)]);
+    lo.set(link_options_s::LINK_RENEGOTIATE, 1);
+    sh_in_write(hw, SH_IN_LINK_OPTIONS_DWORD, lo.0[0]);
+    let err = finish_ack(hw);
+    lo.set(link_options_s::LINK_RENEGOTIATE, 0);
+    sh_in_write(hw, SH_IN_LINK_OPTIONS_DWORD, lo.0[0]);
+    err
+}
+
+/// `aq_a2_fw_get_eee_rate`: supported rates from `device_link_caps`,
+/// the partner's full ability mask from `lkp_link_caps`. Returns
+/// `(rate, supported_rates)`.
+pub(crate) fn aq_a2_fw_get_eee_rate(hw: &mut AqHw) -> (u32, u32) {
+    let device_link_caps = sh_out_read(hw, SH_OUT_DEVICE_LINK_CAPS_DWORD);
+    let lkp_link_caps = sh_out_read(hw, SH_OUT_LKP_LINK_CAPS_DWORD);
+    (
+        a2_fw_lkp_to_mask(lkp_link_caps),
+        a2_fw_dev_to_eee_mask(device_link_caps),
+    )
 }
 
 /// `aq_a2_fw_ops`.
@@ -683,12 +923,48 @@ impl FwOps for AqA2FwOps {
     }
 
     /// `aq_a2_fw_update_stats`.
-    // PORT(fw): statistics_s read_safe + aq_a2_fill_{a0,b0}_stats AQ_SDELTA.
-    fn update_stats(&self, _hw: &mut AqHw) -> AqResult {
+    fn update_stats(&self, hw: &mut AqHw) -> AqResult {
+        aq_a2_fw_update_stats(hw)
+    }
+
+    /// `aq_a2_fw_renegotiate`.
+    fn renegotiate(&self, hw: &mut AqHw) -> AqResult {
+        aq_a2_fw_renegotiate(hw)
+    }
+
+    /// `aq_a2_fw_set_power`: `aq_a2_fw_set_wol_params` when WoL is
+    /// configured.
+    fn set_power(&self, hw: &mut AqHw, _power_state: u32, mac: &[u8; 6]) -> AqResult {
+        let wol = hw.cfg.wol;
+        if wol != 0 {
+            return aq_a2_fw_set_wol_params(hw, mac, wol);
+        }
         Ok(())
     }
 
-    // PORT(fw): aq_a2_fw_renegotiate, aq_a2_fw_set_power (+ set_wol_params),
-    // aq_a2_fw_get_mac_temp, aq_a2_fw_get_phy_temp, aq_a2_fw_set_eee_rate,
-    // aq_a2_fw_get_eee_rate keep the trait's -EOPNOTSUPP bodies until then.
+    /// `aq_a2_fw_get_phy_temp`.
+    fn get_phy_temp(&self, hw: &mut AqHw) -> AqResult<i32> {
+        aq_a2_fw_get_phy_temp(hw)
+    }
+
+    /// `aq_a2_fw_get_mac_temp`: A2 has one sensor, shared with the PHY.
+    fn get_mac_temp(&self, hw: &mut AqHw) -> AqResult<i32> {
+        aq_a2_fw_get_phy_temp(hw)
+    }
+
+    /// `aq_a2_fw_set_eee_rate`.
+    fn set_eee_rate(&self, hw: &mut AqHw, speed: u32) -> AqResult {
+        let lo = sh_in_get(hw, SH_IN_LINK_OPTIONS_DWORD);
+        sh_in_write(
+            hw,
+            SH_IN_LINK_OPTIONS_DWORD,
+            a2_upd_eee_rate_bits(lo, speed),
+        );
+        finish_ack(hw)
+    }
+
+    /// `aq_a2_fw_get_eee_rate`.
+    fn get_eee_rate(&self, hw: &mut AqHw) -> AqResult<(u32, u32)> {
+        Ok(aq_a2_fw_get_eee_rate(hw))
+    }
 }

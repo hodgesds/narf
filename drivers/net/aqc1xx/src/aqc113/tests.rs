@@ -814,11 +814,11 @@ fn smoke_aqc113_fake_boot_failure() -> TestResult {
     if HW_ATL2_OPS.hw_soft_reset(&mut hw) != Err(NicError::FwFailed) {
         return TestResult::Fail("soft reset accepted a failed boot");
     }
-    // Host-req READY with no firmware → "No FW detected".
+    // Host-req READY with no firmware → "No FW detected" (-EIO).
     let fake = Arc::new(FakeRegs::new());
     fake.set_boot_mode(FAKE_BOOT_NO_FW);
     let mut hw = fake_hw(&fake);
-    if HW_ATL2_OPS.hw_soft_reset(&mut hw) != Err(NicError::NoFirmware) {
+    if HW_ATL2_OPS.hw_soft_reset(&mut hw) != Err(NicError::Io) {
         return TestResult::Fail("soft reset accepted a firmware-less device");
     }
     // Torn mailbox: transaction counter halves disagree → the guarded

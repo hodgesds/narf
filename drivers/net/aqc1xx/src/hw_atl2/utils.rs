@@ -1,6 +1,7 @@
-//! Antigua (`hw_atl2`) utilities — Linux `hw_atl2/hw_atl2_utils.c`:
-//! the MIF boot handshake (`hw_atl2_utils_soft_reset`), firmware-ops
-//! selection (`hw_atl2_utils_initfw`) and the register dump
+//! Antigua (`hw_atl2`) utilities — Linux `hw_atl2/hw_atl2_utils.c`
+//! (all of it): the MIF boot handshake (`hw_atl2_utils_soft_reset`,
+//! `hw_atl2_mcp_boot_complete`), firmware-ops selection
+//! (`hw_atl2_utils_initfw`) and the register dump
 //! (`hw_atl2_utils_hw_get_regs`).
 
 #![allow(dead_code)]
@@ -68,8 +69,8 @@ pub(crate) fn soft_reset_regs(regs: &dyn RegIo) -> AqResult {
         return Err(NicError::FwFailed);
     }
     if llh2::mif_host_req_int_get(regs) & HW_ATL2_MCP_HOST_REQ_INT_READY != 0 {
-        // "No FW detected. Dynamic FW load not implemented".
-        return Err(NicError::NoFirmware);
+        // "No FW detected. Dynamic FW load not implemented" (-EIO).
+        return Err(NicError::Io);
     }
     Ok(())
 }
