@@ -1105,8 +1105,9 @@ impl AqNic {
     /// `aq_nic_init`: D0, `hw_reset`, restore downshift / media detect,
     /// `hw_init` with the netdev MAC, the Atlantic TP PHY scan (+ the
     /// bad-PTP quirk), per-vector ring alloc + init, PTP init, carrier
-    /// off.
-    pub fn aq_nic_init(&self) -> AqResult {
+    /// off. (The PTP state keeps a handle on the NIC — Linux's
+    /// `container_of` from the PHC and the poll work — hence `Arc`.)
+    pub fn aq_nic_init(self: &Arc<Self>) -> AqResult {
         {
             let mut g = self.lock();
             g.power_state = AQ_HW_POWER_STATE_D0;
@@ -1156,7 +1157,7 @@ impl AqNic {
                 } else {
                     0
                 };
-                crate::ptp::aq_ptp_init(&mut g, ptp_isr_vec)?;
+                crate::ptp::aq_ptp_init(&mut g, ptp_isr_vec, Arc::downgrade(self))?;
                 crate::ptp::aq_ptp_ring_alloc(&mut g)?;
                 crate::ptp::aq_ptp_ring_init(&mut g)?;
             }
@@ -1428,7 +1429,7 @@ impl AqNic {
     /// `aq_nic_map_skb` for one linear frame (NARF copies into the
     /// ring slot's buffer; context descriptors for TSO / VLAN are lane
     /// data's). Returns the descriptor count, 0 on failure.
-    fn aq_nic_map_skb(ring: &mut crate::ring::AqRing, frame: &[u8]) -> u32 {
+    pub(crate) fn aq_nic_map_skb(ring: &mut crate::ring::AqRing, frame: &[u8]) -> u32 {
         let dx = ring.sw_tail;
         if !ring.copy_to_slot(dx, frame) {
             return 0;
@@ -1577,6 +1578,12 @@ impl AqNic {
     /// Fixtures: do not spawn the timer tasks on start.
     pub(crate) fn disable_timer_tasks(&self) {
         self.timers.store(false, Ordering::Release);
+    }
+
+    /// Whether timer / work tasks may be spawned (fixtures turn this
+    /// off; lane ptp's poll-sync work honours it too).
+    pub(crate) fn timer_tasks_enabled(&self) -> bool {
+        self.timers.load(Ordering::Acquire)
     }
 
     /// The current generation of the service timer (tests).

@@ -44,7 +44,11 @@ pub struct AqPtp {}
 /// `aq_ptp_init(aq_nic, idx_ptp_vec)`.
 // PORT(ptp): bail out (aq_ptp = NULL) when !hw_get_ptp_ts or the PHY
 // quirks say no PTP; allocate aq_ptp_s, ptp_clock_register, FW enable_ptp.
-pub fn aq_ptp_init(nic: &mut AqNicInner, _idx_ptp_vec: u32) -> AqResult {
+pub fn aq_ptp_init(
+    nic: &mut AqNicInner,
+    _idx_ptp_vec: u32,
+    _owner: alloc::sync::Weak<crate::nic::AqNic>,
+) -> AqResult {
     nic.aq_ptp = None;
     Ok(())
 }
