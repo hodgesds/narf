@@ -3,5 +3,7 @@
 
 pub(crate) mod a0_internal;
 pub(crate) mod b0_internal;
+pub(crate) mod llh;
 pub(crate) mod llh_internal;
+mod llh_tests;
 pub(crate) mod utils_defs;
