@@ -293,6 +293,9 @@ pub struct NetIfaceEntry {
     /// Registered VLAN ids (Linux `vlan_info` vid list): `(proto, vid,
     /// refcount)`, see [`vlan_vid_add`].
     pub(crate) vlan_vids: Vec<(u16, u16, u32)>,
+    /// The offloaded root `mqprio` qdisc and its handle (Linux
+    /// `mqprio_sched`), see [`mqprio`].
+    pub(crate) mqprio: Option<alloc::boxed::Box<(crate::nic::Mqprio, u32)>>,
     /// Whether this interface opts into the kernel stack's software GRO stage.
     /// This is deliberately per-interface: one GRO-capable driver must not
     /// change receive semantics for another driver's poll loop.
@@ -473,6 +476,27 @@ pub fn active_features(name: &str) -> Option<u64> {
     crate::ethtool::features::snapshot(name)
         .ok()
         .map(|(_, _, a)| a)
+}
+
+/// The offloaded root `mqprio` qdisc on `name` (the configuration the
+/// driver accepted in `NicControl::setup_tc_mqprio`) and its handle.
+pub fn mqprio(name: &str) -> Option<(crate::nic::Mqprio, u32)> {
+    IFACES
+        .lock()
+        .as_ref()
+        .and_then(|v| v.iter().find(|e| e.name == name))
+        .and_then(|e| e.mqprio.as_deref().copied())
+}
+pub(crate) fn set_mqprio(name: &str, value: Option<(crate::nic::Mqprio, u32)>) -> bool {
+    let mut g = IFACES.lock();
+    let Some(entry) = g
+        .as_mut()
+        .and_then(|v| v.iter_mut().find(|e| e.name == name))
+    else {
+        return false;
+    };
+    entry.mqprio = value.map(alloc::boxed::Box::new);
+    true
 }
 
 /// Linux `ETH_P_8021Q` / `ETH_P_8021AD` VLAN protocols.
@@ -1370,6 +1394,7 @@ fn register_inner(
         vlan_vids: old
             .as_ref()
             .map_or_else(Vec::new, |old| old.vlan_vids.clone()),
+        mqprio: None,
         software_gro: old.as_ref().is_some_and(|old| old.software_gro),
         // A re-probe preserves any zero-copy TX opt-in (hook + pool + headroom)
         // so the stack keeps the same recycling pool across a driver reset.
@@ -2120,6 +2145,7 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         driver_hw_features: 0,
         driver_features: 0,
         vlan_vids: Vec::new(),
+        mqprio: None,
         software_gro: false,
         send_frame: None,
         tx_backpressure: None,

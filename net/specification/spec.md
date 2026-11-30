@@ -187,6 +187,19 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   up/down path, which adds / removes VID 0 on a CTAG-filtering device like
   the 8021q module's NETDEV_UP / NETDEV_DOWN handler; a future VLAN device
   calls `vlan_vid_add` on creation.
+- **mqprio offload** (Linux `ndo_setup_tc(TC_SETUP_QDISC_MQPRIO)`):
+  `NicControl::setup_tc_mqprio(&mut Mqprio)` receives `struct
+  tc_mqprio_qopt_offload` (num_tc, prio_tc_map[16], hw, count/offset[16],
+  mode, shaper, `TC_MQPRIO_F_*` flags, per-TC min/max rate in bytes/s,
+  preemptible TCs) from an rtnetlink root `mqprio` qdisc, after
+  `mqprio_validate_qopt` / `mqprio_parse_nlattr` checks (num_tc ≤ 16, map
+  entries < num_tc, rates only with the bw_rlimit shaper, DCB mode passes
+  flags 0). The driver may rewrite count/offset/hw; the result is the
+  qdisc state (`iface::mqprio(name) -> Option<(Mqprio, handle)>`) that
+  RTM_GETQDISC dumps (`mqprio_dump` layout). RTM_DELQDISC (kind `mqprio`,
+  or kind-less on the root while installed) passes the all-zero value
+  (`mqprio_disable_offload`). Software mqprio (`hw 0`) is -EOPNOTSUPP:
+  NARF has no netdev TC → txq mapping.
 
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside
@@ -205,7 +218,7 @@ Direct queue claims exclude competing software claims on that interface.
 Both the native `AF_BYPASS` capability/ring contract and the Linux `AF_XDP`
 user-UMEM + shared `mmap` ring layout (`XDP_PGOFF_*`, `XDP_MMAP_OFFSETS`,
 `XDP_STATISTICS`) are supported, alongside `NETLINK_ROUTE` `tc` (`taprio`,
-`cbs`, `etf`) and `NETLINK_GENERIC` `ethtool` MAC Merge (`ETHTOOL_MSG_MM_*`).
+`cbs`, `etf`, offloaded `mqprio`) and `NETLINK_GENERIC` `ethtool` MAC Merge (`ETHTOOL_MSG_MM_*`).
 
 
 ### 3.1 Interface object

@@ -543,6 +543,42 @@ pub struct FlowRule {
     pub drop: bool,
 }
 
+// `tc_mqprio_qopt_offload` constants (include/uapi/linux/pkt_sched.h).
+pub const TC_MQPRIO_HW_OFFLOAD_TCS: u8 = 1;
+pub const TC_MQPRIO_MODE_DCB: u16 = 0;
+pub const TC_MQPRIO_MODE_CHANNEL: u16 = 1;
+pub const TC_MQPRIO_SHAPER_DCB: u16 = 0;
+pub const TC_MQPRIO_SHAPER_BW_RATE: u16 = 1;
+pub const TC_MQPRIO_F_MODE: u32 = 0x1;
+pub const TC_MQPRIO_F_SHAPER: u32 = 0x2;
+pub const TC_MQPRIO_F_MIN_RATE: u32 = 0x4;
+pub const TC_MQPRIO_F_MAX_RATE: u32 = 0x8;
+
+/// Linux `struct tc_mqprio_qopt_offload` (include/net/pkt_sched.h), the
+/// `ndo_setup_tc(TC_SETUP_QDISC_MQPRIO)` argument: `struct tc_mqprio_qopt`
+/// (num_tc, 16-entry prio→tc map, hw, per-TC queue count/offset) plus the
+/// channel-mode mode / shaper / flags and per-TC rates in **bytes per
+/// second** (Atlantic `aq_ndo_setup_tc` divides by `AQ_MBPS_DIVISOR`).
+/// `min_rate` / `max_rate` are meaningful only when `flags` carries
+/// `TC_MQPRIO_F_MIN_RATE` / `_MAX_RATE`; in DCB mode the qdisc passes
+/// flags 0 and zero rates, as `mqprio_enable_offload` does. A disable
+/// (qdisc delete) is the all-zero value (`num_tc == 0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mqprio {
+    pub num_tc: u8,
+    pub prio_tc_map: [u8; 16],
+    pub hw: u8,
+    pub count: [u16; 16],
+    pub offset: [u16; 16],
+    pub mode: u16,
+    pub shaper: u16,
+    pub flags: u32,
+    pub min_rate: [u64; 16],
+    pub max_rate: [u64; 16],
+    /// TCs marked `TC_FP_PREEMPTIBLE` (`mqprio_fp_to_offload`).
+    pub preemptible_tcs: u16,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Preemption {
     pub enabled: bool,
@@ -774,6 +810,16 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
         Err(95)
     }
     fn traffic_schedule(&self) -> Result<TrafficSchedule> {
+        Err(95)
+    }
+    /// Linux `ndo_setup_tc(TC_SETUP_QDISC_MQPRIO, mqprio)` from an
+    /// rtnetlink `mqprio` qdisc (`hw` mode). The driver validates and
+    /// programs the TCs (Atlantic `aq_validate_mqprio_opt` +
+    /// `aq_nic_setup_tc_max_rate` / `_min_rate` + `aq_nic_setup_tc_mqprio`)
+    /// and may rewrite `count` / `offset` / `hw` as Linux drivers do; the
+    /// qdisc stores the result (`iface::mqprio`). A delete passes the
+    /// all-zero value and its error is ignored.
+    fn setup_tc_mqprio(&self, _: &mut Mqprio) -> Result<()> {
         Err(95)
     }
     fn flow_rules(&self) -> Result<Vec<FlowRule>> {
@@ -2348,4 +2394,158 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/ethtool", smoke_ethtool_driver_features_and_vlan_filter);
+
+    /// `aq_ndo_setup_tc`-shaped mqprio offload: power-of-two TC counts up
+    /// to 8, four queues per TC written back into the queue layout.
+    #[derive(Debug)]
+    struct TcNic(IrqSafeSpinLock<Vec<Mqprio>>);
+    impl crate::iface::DeviceControl for TcNic {
+        fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
+            Ok(())
+        }
+        fn nic(&self) -> Option<&dyn NicControl> {
+            Some(self)
+        }
+    }
+    impl NicControl for TcNic {
+        fn setup_tc_mqprio(&self, m: &mut Mqprio) -> Result<()> {
+            if m.num_tc > 8 || (m.num_tc != 0 && !m.num_tc.is_power_of_two()) {
+                return Err(95);
+            }
+            for tc in 0..usize::from(m.num_tc) {
+                m.count[tc] = 4;
+                m.offset[tc] = (tc * 4) as u16;
+            }
+            self.0.lock().push(*m);
+            Ok(())
+        }
+    }
+    fn qdisc_request(msg_type: u16, ifindex: u32, attrs: &[u8]) -> Vec<u8> {
+        let mut m = Vec::new();
+        m.extend_from_slice(&((16 + 20 + attrs.len()) as u32).to_ne_bytes());
+        m.extend_from_slice(&msg_type.to_ne_bytes());
+        m.extend_from_slice(&(0x1u16 | 0x4 | 0x400).to_ne_bytes());
+        m.extend_from_slice(&7u32.to_ne_bytes());
+        m.extend_from_slice(&0u32.to_ne_bytes());
+        m.extend_from_slice(&[0; 4]);
+        m.extend_from_slice(&(ifindex as i32).to_ne_bytes());
+        m.extend_from_slice(&0u32.to_ne_bytes());
+        m.extend_from_slice(&u32::MAX.to_ne_bytes());
+        m.extend_from_slice(&0u32.to_ne_bytes());
+        m.extend_from_slice(attrs);
+        m
+    }
+    /// The errno an rtnetlink ACK / error reply carries.
+    fn ack_errno(replies: &[Vec<u8>]) -> i32 {
+        replies.first().map_or(i32::MIN, |r| {
+            -i32::from_ne_bytes(r[16..20].try_into().unwrap())
+        })
+    }
+    fn mqprio_attrs(num_tc: u8, map: [u8; 16], tail: &[u8]) -> Vec<u8> {
+        let mut opt = alloc::vec![0u8; 84];
+        opt[0] = num_tc;
+        opt[1..17].copy_from_slice(&map);
+        opt[17] = 1;
+        opt.extend_from_slice(tail);
+        let mut attrs = Vec::new();
+        nla(&mut attrs, 1, b"mqprio\0");
+        nla(&mut attrs, 2, &opt);
+        attrs
+    }
+    fn smoke_rtnetlink_mqprio_offload() -> TestResult {
+        let name = Interface(crate::iface::register("mqprio%d", [2, 9, 9, 9, 9, 5], send));
+        let m = Arc::new(TcNic(IrqSafeSpinLock::new(Vec::new())));
+        crate::iface::set_device_control(&name.0, m.clone());
+        let Some(ifindex) = crate::netlink_route::ifindex_for_name(&name.0) else {
+            return TestResult::Fail("no ifindex");
+        };
+        let run = |req: &[u8]| {
+            ack_errno(
+                &crate::netlink_route::build_replies_with_options(
+                    req,
+                    None,
+                    crate::netlink_route::ReplyOptions {
+                        net_admin: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_default(),
+            )
+        };
+        let map = [0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1];
+        // Channel mode, bw_rlimit shaper, per-TC max rates (bytes/s).
+        let mut tail = Vec::new();
+        nla(&mut tail, 1, &TC_MQPRIO_MODE_CHANNEL.to_ne_bytes());
+        nla(&mut tail, 2, &TC_MQPRIO_SHAPER_BW_RATE.to_ne_bytes());
+        let mut rates = Vec::new();
+        nla(&mut rates, 4, &125_000_000u64.to_ne_bytes());
+        nla(&mut rates, 4, &250_000_000u64.to_ne_bytes());
+        nla(&mut tail, 4, &rates);
+        let req = qdisc_request(36, ifindex, &mqprio_attrs(2, map, &tail));
+        if run(&req) != 0 {
+            return TestResult::Fail("mqprio offload rejected");
+        }
+        {
+            let seen = m.0.lock();
+            let Some(got) = seen.last() else {
+                return TestResult::Fail("setup_tc_mqprio not called");
+            };
+            if got.num_tc != 2
+                || got.prio_tc_map != map
+                || got.flags != TC_MQPRIO_F_MODE | TC_MQPRIO_F_SHAPER | TC_MQPRIO_F_MAX_RATE
+                || got.max_rate[..2] != [125_000_000, 250_000_000]
+                || got.min_rate != [0; 16]
+            {
+                return TestResult::Fail("mqprio offload fields wrong");
+            }
+        }
+        match crate::iface::mqprio(&name.0) {
+            Some((stored, _)) if stored.count[1] == 4 && stored.offset[1] == 4 => {}
+            _ => return TestResult::Fail("driver queue layout not kept"),
+        }
+        // The dump reports the root mqprio qdisc with its options.
+        let mut dump = alloc::vec![0u8; 36];
+        dump[..4].copy_from_slice(&36u32.to_ne_bytes());
+        dump[4..6].copy_from_slice(&38u16.to_ne_bytes());
+        dump[6..8].copy_from_slice(&(0x1u16 | 0x300).to_ne_bytes());
+        let found = crate::netlink_route::build_dump(&dump).iter().any(|msg| {
+            msg.len() > 36
+                && u32::from_ne_bytes(msg[20..24].try_into().unwrap()) == ifindex
+                && find_nla(&msg[36..], 1) == Some(&b"mqprio\0"[..])
+                && find_nla(&msg[36..], 2).is_some_and(|o| o[0] == 2 && o[17] == 1)
+        });
+        if !found {
+            return TestResult::Fail("mqprio qdisc missing from the dump");
+        }
+        // Linux validation: an out-of-range prio map is -EINVAL, a min rate
+        // without the bw_rlimit shaper is -EINVAL, the driver's own refusal
+        // (3 TCs) passes through.
+        let mut bad = map;
+        bad[3] = 2;
+        if run(&qdisc_request(36, ifindex, &mqprio_attrs(2, bad, &[]))) != 22 {
+            return TestResult::Fail("out-of-range prio_tc_map accepted");
+        }
+        let mut rate_only = Vec::new();
+        nla(&mut rate_only, 3, &rates);
+        if run(&qdisc_request(
+            36,
+            ifindex,
+            &mqprio_attrs(2, map, &rate_only),
+        )) != 22
+        {
+            return TestResult::Fail("min rate without bw_rlimit accepted");
+        }
+        if run(&qdisc_request(36, ifindex, &mqprio_attrs(3, [0; 16], &[]))) != 95 {
+            return TestResult::Fail("driver refusal lost");
+        }
+        // Root delete disables the offload with the all-zero value.
+        if run(&qdisc_request(37, ifindex, &[])) != 0
+            || m.0.lock().last() != Some(&Mqprio::default())
+            || crate::iface::mqprio(&name.0).is_some()
+        {
+            return TestResult::Fail("mqprio delete did not disable the offload");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ethtool", smoke_rtnetlink_mqprio_offload);
 }
