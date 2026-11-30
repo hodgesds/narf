@@ -946,6 +946,27 @@ fn raphael_ih_layout_takes_only_raphaels_blocks() -> TestResult {
             return TestResult::Fail("Raphael IH banks");
         }
     }
+    let desktop = raphael_gpu((5, 2, 1), (7, 3, 0), (5, 2, 0));
+    let Ok(layout) = Layout::resolve_raphael(&desktop) else {
+        return TestResult::Fail("Raphael desktop IH refused the discovered IPs");
+    };
+    let (_pool, shared, handle) = fixture();
+    with(&shared, |e| {
+        e.layout = layout;
+        // Native x86 APU ring memory is coherent on both HDP revisions.
+        e.io.no_read_cache = true;
+    });
+    enable(&shared, true).unwrap();
+    let mut eop = handle.subscribe(source::GFX_EOP).unwrap();
+    with(&shared, |e| e.io.push(iv(source::GFX_EOP, 0, 9)));
+    if handle.drain() != Ok(1)
+        || eop.try_next().unwrap().is_none()
+        || with(&shared, |e| e.io.writes.contains(&(HDP + 0xd1 * 4, 1)))
+    {
+        return TestResult::Fail(
+            "native Raphael IH failed to receive an IV without HDP invalidation",
+        );
+    }
     let mut navi22 = raphael_gpu((5, 2, 1), (7, 2, 1), (5, 2, 1));
     navi22.chip =
         crate::amdgpu::__test_chip_info_for_pci_id(0x1002, crate::amdgpu::NAVI22).unwrap();

@@ -12383,8 +12383,8 @@ IBs under the VMID (`vcn_v2_0_dec/enc_ring_emit_ib`,
 `MediaFrame::hdp`, the HDP segment-0 base), the fence on the kernel ring's
 sequence and `insert_end`/`VCN_ENC_CMD_END`; JPEG reaches both HDP
 registers through `JRBC_DEC_EXTERNAL_REG_WRITE_ADDR`. These are in
-addition to the CPU HDP flush before the doorbell. An APU's frame (Raphael:
-`MediaFrame::hdp` is `None`, HDP 5.2.1 has no read cache) carries neither,
+addition to the CPU HDP flush before the doorbell. A native Raphael APU's
+frame (`MediaFrame::hdp` is `None` on HDP 5.2.0 and 5.2.1) carries neither,
 as `amdgpu_device_{flush,invalidate}_hdp` return early on x86_64. MMHUB
 invalidation engines follow `amdgpu_gmc_allocate_vm_inv_eng` over ring order
 (dec 0, enc 1/4, JPEG 5 with VCN1 harvested, 8 otherwise). JPEG IBs run from
@@ -15735,6 +15735,13 @@ differences on the profile rather than a renumbering:
 - **Boot inventory**: DCN 3.1.4's surface window; GC 10.3.6 `gfxhub_v2_1`
   (`GCVM_CONTEXT0_CNTL` 0x15fc, index 0); MMHUB 2.3.0/2.4.0/2.4.1
   `mmhub_v2_3` (`MMVM_CONTEXT0_CNTL` 0x0740, index 1).
+
+Raphael's graphics coordinator selects the HDP implementation from discovery.
+HDP 5.2.0 uses Linux's `hdp_v5_0_init_registers` in GMC bring-up to set
+`HDP_MISC_CNTL.FLUSH_INVALIDATE_CACHE`; HDP 5.2.1 has no cache initialization
+register. Native x86 APU interrupt processing and IB submission skip
+per-transfer HDP read-cache invalidation on both revisions, following
+`amdgpu_device_invalidate_hdp`.
 
 DCN 3.1.5 has no USB4 DPIA (`dcn315_resource.c` sets no `usb4_dpia_count`).
 Only native routes exist, and no DPIA command is sent to its firmware.

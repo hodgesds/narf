@@ -287,6 +287,9 @@ pub const RAPHAEL: Profile = Profile {
     vcn_versions: &[(3, 1, 2)],
 };
 
+/// HDP 5.2.0 uses hdp_v5_0_funcs; 5.2.1 uses hdp_v5_2_funcs.
+pub(crate) const RAPHAEL_HDP_VERSIONS: &[(u8, u8, u8)] = &[(5, 2, 0), (5, 2, 1)];
+
 /// Rembrandt (`1002:1681`), the RDNA2 APU in Ryzen 6000 mobile parts
 /// (Radeon 680M). Not in [`PROFILES`], for the same reason as Raphael: a
 /// backend serves it only once it resolves [`apu_for_pci_id`] itself.

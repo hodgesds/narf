@@ -196,7 +196,7 @@ impl Layout {
         })
     }
     /// Raphael: GC 10.3.6's gfxhub_v2_1 (Navi22's), mmhub_v2_3 on MMHUB
-    /// 2.3.0/2.4.0/2.4.1 (`gmc_v10_0_set_mmhub_funcs`), NBIO 7.2 and HDP 5.2.1.
+    /// 2.3.0/2.4.0/2.4.1 (`gmc_v10_0_set_mmhub_funcs`), NBIO 7.2 and HDP 5.2.0/5.2.1.
     fn resolve_raphael(gpu: &AmdGpu) -> Result<Self, Error> {
         if crate::amdgpu_rdna2::apu_for_pci_id(gpu.chip.vid, gpu.chip.did)
             != Some(&crate::amdgpu_rdna2::RAPHAEL)
@@ -213,7 +213,20 @@ impl Layout {
             .ok_or(Error::Unsupported)?;
         // The highest MM23 register: engine 17's ADDR_RANGE_HI32.
         let mm_last = MM23.inv_range + 17 * MM23.eng_addr_distance + 1;
-        reg(ip::HW_ID_HDP, &[(5, 2, 1)], 0, 0)?;
+        // gmc_v10_0_gart_enable calls hdp.funcs->init_registers even on a native APU.
+        let hdp = ip::find_ip(&gpu.ip_blocks, ip::HW_ID_HDP, 0).ok_or(Error::Unsupported)?;
+        let needs_hdp_init = (hdp.major, hdp.minor, hdp.revision) == (5, 2, 0);
+        let last = if needs_hdp_init {
+            HDP_MISC_CNTL as u32
+        } else {
+            0
+        };
+        let hdp = reg(
+            ip::HW_ID_HDP,
+            crate::amdgpu_rdna2::RAPHAEL_HDP_VERSIONS,
+            0,
+            last,
+        )?;
         Ok(Self {
             bases: [
                 // linux-lit: 0x1703=mmGCMC_VM_MX_L1_TLB_CNTL@gc
@@ -228,7 +241,7 @@ impl Layout {
             hubs: [GFX, MM23],
             nbio: nbio.bif,
             init: NbioInit::V7_2(nbio),
-            hdp: None,
+            hdp: needs_hdp_init.then_some(hdp),
             mmhub,
         })
     }
@@ -897,7 +910,7 @@ impl Gmc {
         })
     }
     /// Reserve backing for Raphael's VMID0/GART/GPUVM support: GC 10.3.6's
-    /// gfxhub_v2_1, mmhub_v2_3 (MMHUB 2.3.0/2.4.x), NBIO 7.2 and HDP 5.2.1 are
+    /// gfxhub_v2_1, mmhub_v2_3 (MMHUB 2.3.0/2.4.x), NBIO 7.2 and HDP 5.2.0/5.2.1 are
     /// validated before allocation. Construction performs no I/O. VRAM is the
     /// BIOS carve-out (`RCC_CONFIG_MEMSIZE`, as on Navi22).
     ///

@@ -2669,6 +2669,11 @@ fn raphael_vcn_layout_and_3_1_x_rules() -> TestResult {
     {
         return TestResult::Fail("Raphael VCN banks or 3.1.2 rules");
     }
+    let mut desktop = gpu();
+    crate::amdgpu_cp_navi22::tests::use_raphael_desktop_ips(&mut desktop);
+    if Layout::resolve_raphael(&desktop, 1).map(|(l, _)| l.hdp_invalidate()) != Ok(None) {
+        return TestResult::Fail("native Raphael VCN emitted an HDP read-cache invalidate");
+    }
     let navi22 = layout(1);
     if navi22.smu_interface_type().is_some()
         || !navi22.jpeg_reads_harvesting()

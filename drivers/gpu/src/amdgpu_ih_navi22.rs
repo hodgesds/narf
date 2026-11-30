@@ -448,7 +448,7 @@ impl Layout {
         })
     }
     /// Raphael: GC 10.3.6 with `navi10_ih` on OSSSYS 5.0.x/5.2.x, NBIO 7.2 and
-    /// HDP 5.2.1. NBIO 7.2 keeps `INTERRUPT_CNTL`/`2` and the HDP remap at
+    /// HDP 5.2.0/5.2.1. NBIO 7.2 keeps `INTERRUPT_CNTL`/`2` and the HDP remap at
     /// their NBIO 2.3 offsets on segment 2; only the doorbell range moves.
     fn resolve_raphael(gpu: &AmdGpu) -> Result<Self, Error> {
         if crate::amdgpu_rdna2::apu_for_pci_id(gpu.chip.vid, gpu.chip.did)
@@ -461,7 +461,12 @@ impl Layout {
             bank(gpu, id, versions, index, last).map_err(|_| Error::Unsupported)
         };
         resolve(ip::HW_ID_GC, &[(10, 3, 6)], 0, 0)?;
-        resolve(ip::HW_ID_HDP, &[(5, 2, 1)], 0, 0)?;
+        resolve(
+            ip::HW_ID_HDP,
+            crate::amdgpu_rdna2::RAPHAEL_HDP_VERSIONS,
+            0,
+            0,
+        )?;
         let banks = crate::amdgpu_nbio_v7_2::Banks::resolve(gpu).ok_or(Error::Unsupported)?;
         Ok(Self {
             oss: resolve(
@@ -471,6 +476,7 @@ impl Layout {
                 IH_CNTL2,
             )?,
             nbio: banks.bif,
+            // amdgpu_device_invalidate_hdp skips native x86 APUs on either revision.
             hdp: None,
             nbio_v7_2: Some(banks),
             self_wptr_update: self_wptr_update(gpu),
@@ -1469,8 +1475,8 @@ impl Ih {
         Self::with_layout(gpu, authority, pool, device, layout)
     }
     /// Reserve Raphael's RB0 ring: GC 10.3.6, `navi10_ih` on OSSSYS 5.0.x/5.2.x,
-    /// NBIO 7.2 and HDP 5.2.1. The ring is in the carve-out, read through BAR0
-    /// with no HDP invalidate (HDP 5.2.1 has no read cache). No device I/O or
+    /// NBIO 7.2 and HDP 5.2.0/5.2.1. The ring is in the carve-out, read through BAR0
+    /// without a per-transfer HDP invalidate on the native APU. No device I/O or
     /// interrupt routing occurs during construction.
     ///
     /// # Safety

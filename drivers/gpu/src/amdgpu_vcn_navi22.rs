@@ -540,7 +540,7 @@ impl Layout {
         })
     }
     /// Raphael: its one VCN 3.1.2 (`vcn_v3_0`, `vcn_3_0_0_offset.h` like
-    /// Navi22's), GC 10.3.6, NBIO 7.2 and HDP 5.2.1. NBIO 7.2's banks come
+    /// Navi22's), GC 10.3.6, NBIO 7.2 and HDP 5.2.0/5.2.1. NBIO 7.2's banks come
     /// back beside the layout: its single VCN doorbell range is GDC0's,
     /// through the PCIe port pair, where NBIO 2.3 has MMSCH ranges.
     pub(crate) fn resolve_raphael(
@@ -557,12 +557,18 @@ impl Layout {
             crate::amdgpu_psp_ring::bank(gpu, id, versions, index, last)
                 .map_err(|_| Error::Unsupported)
         };
-        bank(ip::HW_ID_HDP, &[(5, 2, 1)], 0, 0)?;
+        bank(
+            ip::HW_ID_HDP,
+            crate::amdgpu_rdna2::RAPHAEL_HDP_VERSIONS,
+            0,
+            0,
+        )?;
         let nbio = crate::amdgpu_nbio_v7_2::Banks::resolve(gpu).ok_or(Error::Unsupported)?;
         let layout = Self {
             vcn: [Some(vcn_bases(gpu, profile, 0)?), None],
             gc: bank(ip::HW_ID_GC, &[profile.gc_version], 0, GB_ADDR_CONFIG)?,
             nbio: nbio.bif,
+            // amdgpu_device_invalidate_hdp skips native x86 APUs on either revision.
             hdp: None,
             vcn_version: vcn_version(gpu)?,
         };
@@ -3402,7 +3408,7 @@ impl<I: Io> Engine<I> {
             ring,
             hub: client.hub,
             // HDP 5.0's bank, which Layout bounds inside the sub-4 GiB
-            // register BAR. Raphael's HDP 5.2.1 has none: an APU skips
+            // register BAR. A native x86 APU skips
             // amdgpu_device_{flush,invalidate}_hdp.
             hdp: self.hw.layout.hdp.map(|hdp| (hdp.get() / 4) as u32),
             engine,
