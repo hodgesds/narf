@@ -149,6 +149,25 @@ pub struct AqRingStats {
     pub tx: AqRingStatsTx,
 }
 
+/// What the PTP step of `aq_ring_tx_clean` hands back (lane ptp).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TxTsEvent {
+    /// `aq_ptp_tx_hwtstamp(aq_nic, ts)`.
+    Stamp(u64),
+    /// `aq_ptp_tx_skb_drop_head(aq_nic)` (the timestamp never came).
+    DropHead,
+}
+
+/// The PTP step of `aq_ring_tx_clean` (lane ptp): the backend for
+/// `hw_ring_tx_ptp_get_ts`, `jiffies` for `ptp_ts_deadline`, and where
+/// the outcome goes.
+pub(crate) struct TxTsHook<'a> {
+    pub ops: &'a dyn crate::hw::HwOps,
+    /// Monotonic ns; `ptp_ts_deadline` is in the same unit.
+    pub now_ns: u64,
+    pub event: &'a mut dyn FnMut(TxTsEvent),
+}
+
 /// One frame [`AqRing::rx_clean`] took off the ring, ready for the
 /// stack (`napi_gro_receive` in Linux).
 #[derive(Debug)]
@@ -450,9 +469,21 @@ impl AqRing {
     /// `aq_ring_tx_clean`: walk `sw_head` up to `hw_head` (budget
     /// `AQ_CFG_TX_CLEAN_BUDGET`), stopping at a multi-descriptor packet
     /// whose EOP the hardware has not passed yet. Returns `!!budget`.
-    /// (NARF: buffers are persistent, so "unmap" is a no-op; TX PTP
-    /// timestamp retrieval is lane ptp's `aq_ptp_tx_hwtstamp`.)
+    /// (NARF: buffers are persistent, so "unmap" is a no-op. Only the
+    /// PTP TX ring requests timestamps; it is cleaned through
+    /// [`AqRing::tx_clean_ts`].)
     pub fn tx_clean(&mut self) -> bool {
+        self.tx_clean_ts(None)
+    }
+
+    /// [`AqRing::tx_clean`] with Linux's PTP TX timestamp step (lane
+    /// ptp): at the EOP of a frame that requested a timestamp
+    /// (`request_ts`) and when the backend has `hw_ring_tx_ptp_get_ts`,
+    /// a written-back timestamp goes to `aq_ptp_tx_hwtstamp`; none yet
+    /// stops the walk until `ptp_ts_deadline`, after which the skb-ring
+    /// head is dropped (`aq_ptp_tx_skb_drop_head`) and the frame
+    /// completes without counting.
+    pub(crate) fn tx_clean_ts(&mut self, mut ts: Option<TxTsHook<'_>>) -> bool {
         let mut budget = AQ_CFG_TX_CLEAN_BUDGET;
         while budget != 0 && self.sw_head != self.hw_head {
             let head = self.sw_head;
@@ -465,7 +496,30 @@ impl AqRing {
             {
                 break;
             }
-            if buff.is_eop && buff.has_frame {
+            let mut counted = buff.is_eop && buff.has_frame;
+            if buff.is_eop && buff.request_ts {
+                if let Some(h) = ts.as_mut() {
+                    if h.ops.supports(crate::hw::HwOp::RingTxPtpGetTs) {
+                        let t = h.ops.hw_ring_tx_ptp_get_ts(self);
+                        if t == 0 {
+                            if h.now_ns <= self.ptp_ts_deadline {
+                                let b = &mut self.buff_ring[head as usize];
+                                b.is_mapped = false;
+                                b.pa = 0;
+                                break;
+                            }
+                            // Timeout: drain skb_ring head to keep in
+                            // sync with buff_ring.
+                            (h.event)(TxTsEvent::DropHead);
+                            self.buff_ring[head as usize].request_ts = false;
+                            counted = false;
+                        } else {
+                            (h.event)(TxTsEvent::Stamp(t));
+                        }
+                    }
+                }
+            }
+            if counted {
                 self.stats.tx.packets += 1;
                 self.stats.tx.bytes += u64::from(buff.len_pkt);
             }
