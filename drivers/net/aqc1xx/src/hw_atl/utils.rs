@@ -615,6 +615,35 @@ pub(crate) fn hw_atl_utils_init_ucp(hw: &mut AqHw) -> AqResult {
     }
 }
 
+/// `hw_atl_utils_mpi_read_stats`: download the whole mailbox image at
+/// `mbox_addr` into `pmbox`; then A0 synthesises the byte counters from
+/// the packet counters and the MTU and takes `dpc` from the software
+/// counter, everything else reads `dpc` from the RX DMA drop counter.
+/// A failed download leaves `pmbox` as it was (Linux returns void).
+// PORT(fw): stub added by ptp (`aq_ptp_init` reads `caps_ex`, the GPIO
+// pins and the PTP offsets through it).
+pub(crate) fn hw_atl_utils_mpi_read_stats(
+    hw: &mut AqHw,
+    pmbox: &mut crate::hw_atl::utils_defs::hw_atl_utils_mbox,
+) {
+    use crate::hw_atl::utils_defs::hw_atl_utils_mbox;
+    let mut words = [0u32; hw_atl_utils_mbox::DWORDS];
+    let mbox_addr = hw.mbox_addr;
+    if hw_atl_utils_fw_downld_dwords(hw, mbox_addr, &mut words, is_b1(hw)).is_err() {
+        return;
+    }
+    *pmbox = hw_atl_utils_mbox::from_words(&words);
+    if hw.is_chip_feature(ATL_HW_CHIP_REVISION_A0) {
+        let mtu = hw.cfg.mtu;
+        let (uprc, uptc) = (pmbox.stats.uprc, pmbox.stats.uptc);
+        pmbox.stats.ubrc = uprc.wrapping_mul(mtu);
+        pmbox.stats.ubtc = uptc.wrapping_mul(mtu);
+        pmbox.stats.dpc = hw.dpc.load(Ordering::Relaxed);
+    } else {
+        pmbox.stats.dpc = llh::rpb_rx_dma_drop_pkt_cnt_get(hw);
+    }
+}
+
 /// `hw_atl_utils_fw_rpc_init`.
 // PORT(fw): RPC tid handshake (hw_atl_utils_fw_rpc_call/_wait).
 pub(crate) fn hw_atl_utils_fw_rpc_init(_hw: &mut AqHw) -> AqResult {
