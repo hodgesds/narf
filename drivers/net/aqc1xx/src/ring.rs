@@ -646,14 +646,51 @@ impl AqRing {
     }
 }
 
-/// `aq_ring_hwts_rx_alloc` — lane ptp (`aq_ptp.c` hwts ring).
-pub fn aq_ring_hwts_rx_alloc(_idx: u32, _size: u32, _dx_size: u32) -> AqResult<AqRing> {
-    Err(NicError::NotSupported)
+/// `aq_ring_hwts_rx_alloc(self, aq_nic, idx, size, dx_size)` (lane
+/// ptp): the zeroed HWTS ring — no `buff_ring`, no buffers, one
+/// coherent block of `size * dx_size + AQ_CFG_RXDS_DEF` bytes whose tail
+/// past the descriptors is the scratch area every HWTS descriptor
+/// points at (`hw_atl_b0_hw_ring_hwts_rx_fill`).
+pub fn aq_ring_hwts_rx_alloc(idx: u32, size: u32, dx_size: u32) -> AqResult<AqRing> {
+    let mut ring = AqRing::empty(idx, size, dx_size, AtlRingType::Rx);
+    let sz = (size * dx_size + crate::hw::AQ_CFG_RXDS_DEF) as usize;
+    match alloc_coherent(sz, DomainId::DRIVER_0) {
+        Ok(dx) => {
+            ring.dx_ring_pa = dx.dma_addr().raw();
+            ring.dx_ring = Some(dx);
+            Ok(ring)
+        }
+        Err(_) => {
+            ring.free();
+            Err(NicError::NoMemory)
+        }
+    }
 }
 
 /// `aq_ring_hwts_rx_free` — lane ptp.
 pub fn aq_ring_hwts_rx_free(ring: &mut AqRing) {
     ring.free();
+}
+
+/// `aq_ring_hwts_rx_clean(self, aq_nic)` (lane ptp): every completed
+/// HWTS writeback `sw_head..hw_head` is a TX timestamp — decode it
+/// (`extract_hwts`) and hand it to `aq_ptp_tx_hwtstamp`.
+pub fn aq_ring_hwts_rx_clean(ring: &mut AqRing, aq_nic: &mut crate::nic::AqNicInner) {
+    while ring.sw_head != ring.hw_head {
+        let mut p = [0u8; 16];
+        let dwords = core::cmp::min(4, ring.dx_size as usize / 4);
+        for d in 0..dwords {
+            let w = ring.read_desc_dword(ring.sw_head, d);
+            p[d * 4..d * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let ops = aq_nic.aq_hw_ops;
+        let ns = ops
+            .extract_hwts(&mut aq_nic.hw, &p[..dwords * 4])
+            .unwrap_or(0);
+        crate::ptp::aq_ptp_tx_hwtstamp(aq_nic, ns);
+
+        ring.sw_head = ring.next_dx(ring.sw_head);
+    }
 }
 
 /// `aq_xdp_xmit` — lane data (NARF has no XDP program surface).
