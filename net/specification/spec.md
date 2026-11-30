@@ -229,6 +229,16 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   `iface::set_driver_fw_version` (Atlantic `aq_ethtool_get_drvinfo`
   formats `"%u.%u.%u"`); `n_stats` / string set sizes follow
   `statistics()`, so per-queue / PTP / MACsec names may vary per call.
+- **Hardware timestamp config**: `hwtstamp_get() -> HwTstampConfig {
+  flags, tx_type, rx_filter }` / `hwtstamp_set(HwTstampConfig) ->
+  HwTstampConfig` (Linux `ndo_hwtstamp_get/set`; the returned value is the
+  configuration in force, e.g. Atlantic coercing PTPv2 filters to
+  `HWTSTAMP_FILTER_PTP_V2_EVENT`). `nic::hwtstamp_set(name, cfg)` is
+  `dev_set_hwtstamp` (`net_hwtstamp_validate`: unknown flags -EINVAL,
+  out-of-enum type/filter -ERANGE) and backs SIOCSHWTSTAMP, whose reply is
+  the applied config; `nic::hwtstamp_get` backs SIOCGHWTSTAMP. The defaults
+  bridge to the boolean `timestamps()` / `timestamp_config()` pair (TX
+  OFF/ON only, any filter → ALL). `timestamp_info()` remains ts_info.
 
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside

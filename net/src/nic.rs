@@ -347,6 +347,41 @@ pub struct TimestampConfig {
     pub tx: bool,
     pub rx: bool,
 }
+/// Linux `struct kernel_hwtstamp_config` (uapi `hwtstamp_config`): the
+/// SIOCSHWTSTAMP / SIOCGHWTSTAMP payload with the full `tx_type`
+/// (`HWTSTAMP_TX_*`) and `rx_filter` (`HWTSTAMP_FILTER_*`), so a driver can
+/// coerce a filter and report the one it applied (Atlantic
+/// `aq_ndev_hwtstamp_set`: every PTPv2 L2/L4 SYNC / DELAY_REQ / EVENT
+/// filter becomes `HWTSTAMP_FILTER_PTP_V2_EVENT`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HwTstampConfig {
+    pub flags: u32,
+    pub tx_type: u32,
+    pub rx_filter: u32,
+}
+pub const HWTSTAMP_FLAG_BONDED_PHC_INDEX: u32 = 1 << 0;
+pub const HWTSTAMP_FLAG_MASK: u32 = HWTSTAMP_FLAG_BONDED_PHC_INDEX;
+pub const HWTSTAMP_TX_OFF: u32 = 0;
+pub const HWTSTAMP_TX_ON: u32 = 1;
+pub const HWTSTAMP_TX_ONESTEP_SYNC: u32 = 2;
+pub const HWTSTAMP_TX_ONESTEP_P2P: u32 = 3;
+pub const HWTSTAMP_FILTER_NONE: u32 = 0;
+pub const HWTSTAMP_FILTER_ALL: u32 = 1;
+pub const HWTSTAMP_FILTER_SOME: u32 = 2;
+pub const HWTSTAMP_FILTER_PTP_V1_L4_EVENT: u32 = 3;
+pub const HWTSTAMP_FILTER_PTP_V1_L4_SYNC: u32 = 4;
+pub const HWTSTAMP_FILTER_PTP_V1_L4_DELAY_REQ: u32 = 5;
+pub const HWTSTAMP_FILTER_PTP_V2_L4_EVENT: u32 = 6;
+pub const HWTSTAMP_FILTER_PTP_V2_L4_SYNC: u32 = 7;
+pub const HWTSTAMP_FILTER_PTP_V2_L4_DELAY_REQ: u32 = 8;
+pub const HWTSTAMP_FILTER_PTP_V2_L2_EVENT: u32 = 9;
+pub const HWTSTAMP_FILTER_PTP_V2_L2_SYNC: u32 = 10;
+pub const HWTSTAMP_FILTER_PTP_V2_L2_DELAY_REQ: u32 = 11;
+pub const HWTSTAMP_FILTER_PTP_V2_EVENT: u32 = 12;
+pub const HWTSTAMP_FILTER_PTP_V2_SYNC: u32 = 13;
+pub const HWTSTAMP_FILTER_PTP_V2_DELAY_REQ: u32 = 14;
+pub const HWTSTAMP_FILTER_NTP_ALL: u32 = 15;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timestamp {
     pub cookie: u64,
@@ -882,6 +917,44 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     fn timestamps(&self, _: TimestampConfig) -> Result<()> {
         Err(95)
     }
+    /// Linux `ndo_hwtstamp_get`. Default: the `timestamp_config()` booleans
+    /// as `HWTSTAMP_TX_OFF/ON` and `HWTSTAMP_FILTER_NONE/ALL`.
+    fn hwtstamp_get(&self) -> Result<HwTstampConfig> {
+        let c = self.timestamp_config()?;
+        Ok(HwTstampConfig {
+            flags: 0,
+            tx_type: u32::from(c.tx),
+            rx_filter: if c.rx {
+                HWTSTAMP_FILTER_ALL
+            } else {
+                HWTSTAMP_FILTER_NONE
+            },
+        })
+    }
+    /// Linux `ndo_hwtstamp_set` after `net_hwtstamp_validate`: apply the
+    /// request and return the configuration actually in force (the driver
+    /// may coerce `rx_filter`; an unsupported type/filter is -ERANGE).
+    /// Default: the boolean `timestamps()` path — `tx_type` OFF/ON only
+    /// (else -ERANGE), any filter other than NONE timestamps every frame
+    /// and reports `HWTSTAMP_FILTER_ALL` (igc_ptp_set_timestamp_mode).
+    fn hwtstamp_set(&self, c: HwTstampConfig) -> Result<HwTstampConfig> {
+        if c.tx_type > HWTSTAMP_TX_ON {
+            return Err(34);
+        }
+        let rx = c.rx_filter != HWTSTAMP_FILTER_NONE;
+        self.timestamps(TimestampConfig {
+            tx: c.tx_type == HWTSTAMP_TX_ON,
+            rx,
+        })?;
+        Ok(HwTstampConfig {
+            rx_filter: if rx {
+                HWTSTAMP_FILTER_ALL
+            } else {
+                HWTSTAMP_FILTER_NONE
+            },
+            ..c
+        })
+    }
     fn take_timestamp(&self) -> Result<Option<Timestamp>> {
         Err(95)
     }
@@ -1012,6 +1085,24 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     fn runtime_resume(&self) -> Result<()> {
         Err(95)
     }
+}
+
+/// SIOCSHWTSTAMP: Linux `dev_set_hwtstamp` — `net_hwtstamp_validate`
+/// (unknown flags -EINVAL, a `tx_type` / `rx_filter` outside the uapi
+/// enums -ERANGE), then the driver's `hwtstamp_set`; returns the applied
+/// configuration to copy back to the caller.
+pub fn hwtstamp_set(name: &str, c: HwTstampConfig) -> Result<HwTstampConfig> {
+    if c.flags & !HWTSTAMP_FLAG_MASK != 0 {
+        return Err(22);
+    }
+    if c.tx_type > HWTSTAMP_TX_ONESTEP_P2P || c.rx_filter > HWTSTAMP_FILTER_NTP_ALL {
+        return Err(34);
+    }
+    with_control(name, |d| d.hwtstamp_set(c))
+}
+/// SIOCGHWTSTAMP: the driver's `hwtstamp_get`.
+pub fn hwtstamp_get(name: &str) -> Result<HwTstampConfig> {
+    with_control(name, |d| d.hwtstamp_get())
 }
 
 pub fn with_control<T>(name: &str, f: impl FnOnce(&dyn NicControl) -> Result<T>) -> Result<T> {
@@ -2816,4 +2907,79 @@ mod tests {
         "net/ethtool",
         smoke_ethtool_phy_tunables_module_eeprom_phys_id
     );
+
+    /// `aq_ndev_hwtstamp_set` / `_get`: PTPv2 filters coerce to
+    /// PTP_V2_EVENT; others are -ERANGE.
+    #[derive(Debug)]
+    struct TstampNic(IrqSafeSpinLock<HwTstampConfig>);
+    impl crate::iface::DeviceControl for TstampNic {
+        fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
+            Ok(())
+        }
+        fn nic(&self) -> Option<&dyn NicControl> {
+            Some(self)
+        }
+    }
+    impl NicControl for TstampNic {
+        fn hwtstamp_get(&self) -> Result<HwTstampConfig> {
+            Ok(*self.0.lock())
+        }
+        fn hwtstamp_set(&self, mut c: HwTstampConfig) -> Result<HwTstampConfig> {
+            if c.tx_type > HWTSTAMP_TX_ON {
+                return Err(34);
+            }
+            c.rx_filter = match c.rx_filter {
+                HWTSTAMP_FILTER_PTP_V2_L4_EVENT
+                | HWTSTAMP_FILTER_PTP_V2_L4_SYNC
+                | HWTSTAMP_FILTER_PTP_V2_L4_DELAY_REQ
+                | HWTSTAMP_FILTER_PTP_V2_L2_EVENT
+                | HWTSTAMP_FILTER_PTP_V2_L2_SYNC
+                | HWTSTAMP_FILTER_PTP_V2_L2_DELAY_REQ
+                | HWTSTAMP_FILTER_PTP_V2_SYNC
+                | HWTSTAMP_FILTER_PTP_V2_DELAY_REQ => HWTSTAMP_FILTER_PTP_V2_EVENT,
+                HWTSTAMP_FILTER_PTP_V2_EVENT | HWTSTAMP_FILTER_NONE => c.rx_filter,
+                _ => return Err(34),
+            };
+            *self.0.lock() = c;
+            Ok(c)
+        }
+    }
+    fn smoke_nic_hwtstamp_filter_coercion() -> TestResult {
+        let name = Interface(crate::iface::register("tstamp%d", [2, 9, 9, 9, 9, 7], send));
+        crate::iface::set_device_control(
+            &name.0,
+            Arc::new(TstampNic(IrqSafeSpinLock::new(HwTstampConfig::default()))),
+        );
+        let req = |tx_type, rx_filter| HwTstampConfig {
+            flags: 0,
+            tx_type,
+            rx_filter,
+        };
+        if hwtstamp_set(&name.0, req(HWTSTAMP_TX_ON, HWTSTAMP_FILTER_PTP_V2_L4_SYNC))
+            != Ok(req(HWTSTAMP_TX_ON, HWTSTAMP_FILTER_PTP_V2_EVENT))
+            || hwtstamp_get(&name.0) != Ok(req(HWTSTAMP_TX_ON, HWTSTAMP_FILTER_PTP_V2_EVENT))
+        {
+            return TestResult::Fail("PTPv2 filter not coerced / reported");
+        }
+        // net_hwtstamp_validate: bad flags -EINVAL, out-of-enum -ERANGE;
+        // the driver's own refusal passes through.
+        let mut bad_flags = req(HWTSTAMP_TX_OFF, HWTSTAMP_FILTER_NONE);
+        bad_flags.flags = 2;
+        if hwtstamp_set(&name.0, bad_flags) != Err(22)
+            || hwtstamp_set(&name.0, req(4, 0)) != Err(34)
+            || hwtstamp_set(&name.0, req(0, 16)) != Err(34)
+            || hwtstamp_set(&name.0, req(0, HWTSTAMP_FILTER_ALL)) != Err(34)
+        {
+            return TestResult::Fail("hwtstamp validation wrong");
+        }
+        // A boolean-only driver keeps the bridge: no timestamps hook here.
+        let (plain, _) = setup();
+        if hwtstamp_set(&plain.0, req(HWTSTAMP_TX_ONESTEP_SYNC, 0)) != Err(34)
+            || hwtstamp_set(&plain.0, req(HWTSTAMP_TX_ON, HWTSTAMP_FILTER_ALL)) != Err(95)
+        {
+            return TestResult::Fail("boolean bridge semantics wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net", smoke_nic_hwtstamp_filter_coercion);
 }

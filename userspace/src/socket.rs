@@ -4273,27 +4273,24 @@ impl FileOps for SocketFile {
                 // SAFETY: fixed-size hwtstamp_config is copied before validation.
                 unsafe { crate::handlers::copy_from_user(&mut c, ptr) }
                     .map_err(|_| FsError::BadAddress)?;
-                let flags = i32::from_ne_bytes(c[..4].try_into().unwrap());
-                let tx = i32::from_ne_bytes(c[4..8].try_into().unwrap());
-                let rx = i32::from_ne_bytes(c[8..12].try_into().unwrap());
-                if flags != 0 || !(0..=1).contains(&tx) || !(0..=15).contains(&rx) {
-                    return Err(FsError::InvalidPath);
-                }
-                let config = narf_net::nic::TimestampConfig {
-                    tx: tx == 1,
-                    rx: rx != 0,
+                // `dev_set_hwtstamp`: validation and the driver's coercion
+                // live in `narf_net::nic::hwtstamp_set`.
+                let request = narf_net::nic::HwTstampConfig {
+                    flags: u32::from_ne_bytes(c[..4].try_into().unwrap()),
+                    tx_type: u32::from_ne_bytes(c[4..8].try_into().unwrap()),
+                    rx_filter: u32::from_ne_bytes(c[8..12].try_into().unwrap()),
                 };
-                narf_net::nic::with_control(name, |d| d.timestamps(config))
-                    .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?;
-                config
+                narf_net::nic::hwtstamp_set(name, request)
+                    .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?
             } else {
-                narf_net::nic::with_control(name, |d| d.timestamp_config())
+                narf_net::nic::hwtstamp_get(name)
                     .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?
             };
             let mut out = [0u8; 12];
-            out[4..8].copy_from_slice(&i32::from(config.tx).to_ne_bytes());
-            out[8..12].copy_from_slice(&i32::from(config.rx).to_ne_bytes());
-            // SAFETY: write back the effective filter (ALL on hardware RX).
+            out[0..4].copy_from_slice(&config.flags.to_ne_bytes());
+            out[4..8].copy_from_slice(&config.tx_type.to_ne_bytes());
+            out[8..12].copy_from_slice(&config.rx_filter.to_ne_bytes());
+            // SAFETY: write back the configuration the driver applied.
             unsafe { crate::handlers::copy_to_user(ptr, &out) }.map_err(|_| FsError::BadAddress)?;
             return Ok(0);
         }
