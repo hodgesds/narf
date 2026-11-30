@@ -294,15 +294,6 @@ fn fx_name_zero(seg: &[u8; 4]) -> alloc::vec::Vec<u8> {
     v
 }
 
-/// NameString `\SEG` (root + one NameSeg).
-fn fx_ref1(seg: &[u8; 4]) -> alloc::vec::Vec<u8> {
-    use alloc::vec::Vec;
-    let mut v = Vec::new();
-    v.push(b'\\');
-    v.extend_from_slice(seg);
-    v
-}
-
 /// NameString `\A.B` (root + DualNamePrefix + two segs).
 fn fx_ref2(a: &[u8; 4], b: &[u8; 4]) -> alloc::vec::Vec<u8> {
     use alloc::vec::Vec;
@@ -581,7 +572,7 @@ kernel_test_in!("drivers/platform/thermal", smoke_thermal_loop_end_to_end);
 
 // ── #911: vendor fan CoolingDevice fixtures ──────────────────────
 //
-// The vendor laptop fan controls (ThinkPad `\HFNF`, ASUS fan
+// The vendor laptop fan controls (ThinkPad HFSP EC field, ASUS fan
 // boost) are CoolingDevices as of this lane; these fixtures drive
 // them through the real governor (registry + StepPolicy) and
 // observe the vendor wire writes in fixture firmware, in the
@@ -590,70 +581,109 @@ kernel_test_in!("drivers/platform/thermal", smoke_thermal_loop_end_to_end);
 // asus-wmi.c DEVID_FAN_BOOST 0x00110018 with mode values
 // 0/1/2 via DEVS, method id 1), never what the wrapper computes.
 
-/// Root-level ThinkPad fan fixture: `Name(HFNL, 0xAA)` +
-/// `Method(HFNF, 1) { Store(Arg0, \HFNL) }` — the root-method
-/// shape of the real ThinkPad surface `set_fan_level` writes.
-/// 0xAA is a sentinel the vendor ladder can never produce (its
-/// values are 0..=7 and 255), so "never written" is observable.
-fn fx_hfnf() -> alloc::vec::Vec<u8> {
-    use alloc::vec::Vec;
-    let mut blob = Vec::new();
-    blob.extend_from_slice(&fx_name_byte(b"HFNL", 0xAA));
-    let mut body = Vec::new();
-    body.push(0x70); // StoreOp
-    body.push(0x68); // Arg0
-    body.extend_from_slice(&fx_ref1(b"HFNL"));
-    blob.extend_from_slice(&fx_method(b"HFNF", 1, &body));
-    blob
+/// Absolute path of the ThinkPad fan-level EC field, and its byte
+/// offset inside the EC window (`dsdt.dsl:5201`).
+const THINKPAD_HFSP_PATH: &str = r"\_SB.PCI0.LPC0.EC0.HFSP";
+const THINKPAD_HFSP_OFFSET: usize = 0x2F;
+
+/// Read back the last fan level `set_fan_level` wrote, via the same
+/// `oregion::read_field` path production reads go through.
+fn fx_hfsp_level() -> Option<u64> {
+    narf_aml::oregion::read_field(THINKPAD_HFSP_PATH).ok()
 }
 
-fn smoke_thinkpad_fan_governor_drives_hfnf() -> TestResult {
-    let blob = fx_hfnf();
-    if narf_aml::__parse_body_for_test(&blob, "\\").is_err() {
-        return TestResult::Fail("fixture HFNF parse failed");
-    }
-    if fx_name_int("\\HFNL") != Some(0xAA) {
-        return TestResult::Fail("fixture HFNL sentinel missing");
-    }
-    crate::thinkpad_acpi::__test_reset();
-    ensure_thermal_registry();
-    let cap = narf_power::bootstrap_thermal_authority();
-    if narf_power::thermal::install_active_cooling(&cap, narf_power::thermal::StepPolicy).is_err() {
-        return TestResult::Fail("install_active_cooling rejected a live cap");
-    }
-    // The production registration path (thinkpad_acpi::init calls
-    // this once an HKEY device is found).
-    crate::fan::register_thinkpad_fan();
-    let zone = match narf_power::thermal::register_zone(&cap, "TZTP", 70_000, 90_000) {
-        Ok(id) => id,
-        Err(_) => return TestResult::Fail("register_zone rejected a live cap"),
+fn smoke_thinkpad_fan_governor_drives_hfsp() -> TestResult {
+    use narf_aml::oregion::{
+        register_field, register_region, FieldInfo, OpRegionInfo, RegionSpace,
     };
+    use narf_memory::frame::{alloc_frame, free_frame};
 
-    // No crossing yet → no actuation.
-    let _ = narf_power::thermal::record_temp(zone, 40_000);
-    if fx_name_int("\\HFNL") != Some(0xAA) {
-        return TestResult::Fail("HFNF written before any crossing");
+    // Frame-backed stand-in for the EC window: the QEMU test VM has
+    // no ThinkPad EC, so the HFSP field is registered at its real
+    // path, bit offset (0x2F * 8), and access kind (ByteAcc) against
+    // a 256-byte SystemMemory region — the field shape is the real
+    // firmware's (`Field (ECOR, ByteAcc, NoLock, Preserve)`); only
+    // the backing store is a test frame. 0xAA is a sentinel the
+    // vendor ladder can never produce (its values are 0..=7 and
+    // 255), so "never written" is observable.
+    let frame = match alloc_frame() {
+        Ok(f) => f,
+        Err(_) => return TestResult::Fail("alloc_frame"),
+    };
+    let phys = frame.start_address();
+    let addr = phys.raw();
+    // SAFETY: the frame is exclusively ours; seed the HFSP byte.
+    unsafe {
+        phys.kernel_mut_ptr::<u8>()
+            .add(THINKPAD_HFSP_OFFSET)
+            .write(0xAA);
     }
-    // Warm → StepPolicy 128 → ThinkPad ladder L5 on the wire.
-    let _ = narf_power::thermal::record_temp(zone, 75_000);
-    if fx_name_int("\\HFNL") != Some(5) {
-        return TestResult::Fail("Warm crossing did not write HFNF level 5");
+    register_region(OpRegionInfo {
+        path: alloc::string::String::from(r"\_SB.PCI0.LPC0.EC0.ECRM"),
+        space: RegionSpace::SystemMemory,
+        offset: addr,
+        length: 0x100,
+    });
+    register_field(FieldInfo {
+        path: alloc::string::String::from(THINKPAD_HFSP_PATH),
+        region_path: alloc::string::String::from(r"\_SB.PCI0.LPC0.EC0.ECRM"),
+        bit_offset: (THINKPAD_HFSP_OFFSET * 8) as u64,
+        bit_length: 8,
+        access_kind: 1, // ByteAcc
+        update_rule: 0, // Preserve
+        lock_rule: false,
+        index_field: None,
+        bank_field: None,
+    });
+    if fx_hfsp_level() != Some(0xAA) {
+        free_frame(frame);
+        return TestResult::Fail("fixture HFSP sentinel missing");
     }
-    // Critical → 255 → FullSpeed (255 on the wire).
-    let _ = narf_power::thermal::record_temp(zone, 95_000);
-    if fx_name_int("\\HFNL") != Some(255) {
-        return TestResult::Fail("Critical crossing did not write HFNF full-speed");
-    }
-    // Normal → 0 → Auto (0 on the wire: firmware control).
-    let _ = narf_power::thermal::record_temp(zone, 50_000);
-    if fx_name_int("\\HFNL") != Some(0) {
-        return TestResult::Fail("Normal crossing did not write HFNF auto");
-    }
-    TestResult::Pass
+    let result = 'steps: {
+        crate::thinkpad_acpi::__test_reset();
+        ensure_thermal_registry();
+        let cap = narf_power::bootstrap_thermal_authority();
+        if narf_power::thermal::install_active_cooling(&cap, narf_power::thermal::StepPolicy)
+            .is_err()
+        {
+            break 'steps TestResult::Fail("install_active_cooling rejected a live cap");
+        }
+        // The production registration path (thinkpad_acpi::init calls
+        // this once an HKEY device is found).
+        crate::fan::register_thinkpad_fan();
+        let zone = match narf_power::thermal::register_zone(&cap, "TZTP", 70_000, 90_000) {
+            Ok(id) => id,
+            Err(_) => break 'steps TestResult::Fail("register_zone rejected a live cap"),
+        };
+
+        // No crossing yet → no actuation.
+        let _ = narf_power::thermal::record_temp(zone, 40_000);
+        if fx_hfsp_level() != Some(0xAA) {
+            break 'steps TestResult::Fail("HFSP written before any crossing");
+        }
+        // Warm → StepPolicy 128 → ThinkPad ladder L5 on the wire.
+        let _ = narf_power::thermal::record_temp(zone, 75_000);
+        if fx_hfsp_level() != Some(5) {
+            break 'steps TestResult::Fail("Warm crossing did not write HFSP level 5");
+        }
+        // Critical → 255 → FullSpeed (255 on the wire).
+        let _ = narf_power::thermal::record_temp(zone, 95_000);
+        if fx_hfsp_level() != Some(255) {
+            break 'steps TestResult::Fail("Critical crossing did not write HFSP full-speed");
+        }
+        // Normal → 0 → Auto (0 on the wire: firmware control).
+        let _ = narf_power::thermal::record_temp(zone, 50_000);
+        if fx_hfsp_level() != Some(0) {
+            break 'steps TestResult::Fail("Normal crossing did not write HFSP auto");
+        }
+        TestResult::Pass
+    };
+    free_frame(frame);
+    result
 }
 kernel_test_in!(
     "drivers/platform/thermal",
-    smoke_thinkpad_fan_governor_drives_hfnf
+    smoke_thinkpad_fan_governor_drives_hfsp
 );
 
 /// Fixture ASUS WMI device: Names LSTM/LSTD/LSTC (sentinel 0xEE)

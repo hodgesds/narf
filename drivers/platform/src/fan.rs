@@ -20,7 +20,8 @@
 //!
 //! The vendor laptop fan controls are wrapped the same way
 //! (#911): [`ThinkpadFan`] drives `thinkpad_acpi::set_fan_level`
-//! (`\HFNF`) and [`AsusFan`] drives `asus_wmi::set_fan_boost_mode`
+//! (the `\_SB.PCI0.LPC0.EC0.HFSP` EC-field write) and [`AsusFan`]
+//! drives `asus_wmi::set_fan_boost_mode`
 //! (`DEVID_FAN_BOOST`). Each wrapper maps the governor's 0..=255
 //! level onto the vendor driver's own discrete ladder.
 //!
@@ -356,9 +357,9 @@ pub fn init() {
 /// ladder — the vendor driver's own levels
 /// (`thinkpad_acpi::FanLevel`).
 ///
-/// Level 0 is "no active-cooling demand": `\HFNF` has no fan-off
-/// setting — its 0 is firmware auto control — so 0 hands the fan
-/// back to the firmware. Non-zero levels scale onto the eight
+/// Level 0 is "no active-cooling demand": the HFSP field has no
+/// fan-off setting — its 0 is firmware auto control — so 0 hands the
+/// fan back to the firmware. Non-zero levels scale onto the eight
 /// explicit states L1..=L7 + FullSpeed.
 #[cfg(target_arch = "x86_64")]
 pub fn thinkpad_level_for(level: u8) -> crate::thinkpad_acpi::FanLevel {
@@ -379,7 +380,7 @@ pub fn thinkpad_level_for(level: u8) -> crate::thinkpad_acpi::FanLevel {
 }
 
 /// ThinkPad EC fan as a [`CoolingDevice`], driving
-/// `thinkpad_acpi::set_fan_level` (the `\HFNF` AML write).
+/// `thinkpad_acpi::set_fan_level` (the HFSP EC-field write).
 #[cfg(target_arch = "x86_64")]
 #[derive(Debug)]
 pub struct ThinkpadFan {
