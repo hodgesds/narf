@@ -324,9 +324,11 @@ serial log and `report.json` record the result.
 For installed OpenRC boots, `narf-boot-trace.conf` samples network state,
 process wait channels, mountinfo, diskstats, and public mapper state into
 `/var/log/narf-openrc-*` when the kernel command line enables `narf.rootlog`.
-Install it under `/etc/rc.conf.d/`. The sampler records the local and peer
-endpoints of SSH sockets and the IPv4 neighbour table when a handshake is
-in SYN-RECEIVED. Sampling ends after about an hour. Mapper sampling reads
+Install it under `/etc/rc.conf.d/`. Each full sample includes the IPv4
+neighbour entries and their devices alongside addresses and routes. The
+sampler also records changes to SSH socket endpoints and repeats the
+neighbour dump when it observes a handshake in SYN-RECEIVED. Sampling
+ends after about an hour. Mapper sampling reads
 public state only. Compare completed I/O, outstanding I/O,
 and flush counters between samples to help distinguish storage waits from
 network failures. PSI is not collected because NARF currently exposes
