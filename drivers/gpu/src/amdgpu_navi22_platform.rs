@@ -4321,4 +4321,156 @@ mod tests {
         "drivers/gpu/amdgpu/navi22",
         navi22_planes_admitted_refuses_overlays_off_display_zero
     );
+
+    /// Skip reason when the S3 fixture cannot run: a physical GPU (or a
+    /// park another test left behind) is present.
+    fn s3_fixture_skip_reason() -> Option<&'static str> {
+        if amdgpu::pci_device().is_some() {
+            return Some("physical GPU present");
+        }
+        if narf_scheduler::block_on_spin(async { OWNER.lock().await.is_some() }) {
+            return Some("physical GPU owner present");
+        }
+        if SUSPENDED.lock().is_some() {
+            return Some("a park is already held");
+        }
+        None
+    }
+
+    /// The S3 flavor has no model backend: `suspend_gated(false)` needs a
+    /// FirmwareReady `ColdBoot` owner and `resume_rebuilt` a real PCI
+    /// device, neither of which a fixture can provide. What a fixture CAN
+    /// pin is the registered `SystemPm` hook's S3 gates, through the same
+    /// entry the system-PM phase drives: prepare refuses before touching
+    /// hardware when no recoverable owner exists, resume refuses when
+    /// nothing is parked, and resume refuses a park of the wrong
+    /// (runtime) flavor. The park/restore core itself stays untestable in
+    /// a fixture until a seam lands or silicon runs it.
+    fn navi22_system_pm_prepare_refuses_without_recoverable_owner() -> TestResult {
+        use narf_power::device_pm::DeviceSuspendError;
+        use narf_power::system_pm::{AsyncSystemPm, SystemSleepState};
+        if let Some(reason) = s3_fixture_skip_reason() {
+            return TestResult::Skip(reason);
+        }
+        // SAFETY: the guard above established that no physical GPU or boot
+        // owner exists; prepare must refuse before any teardown/I/O.
+        let hook = SystemPm;
+        let result = narf_scheduler::block_on_spin(hook.prepare_suspend());
+        if result != Err(DeviceSuspendError::Busy) {
+            return TestResult::Fail("S3 prepare did not refuse without a recoverable owner");
+        }
+        // The S3 target routes to the same prepare.
+        let result =
+            narf_scheduler::block_on_spin(hook.prepare_suspend_target(SystemSleepState::S3));
+        if result != Err(DeviceSuspendError::Busy) {
+            return TestResult::Fail(
+                "S3-target prepare did not refuse without a recoverable owner",
+            );
+        }
+        // The free entry agrees with the registered hook.
+        // SAFETY: as above; the free entry must refuse before any teardown/I/O.
+        let result = narf_scheduler::block_on_spin(unsafe { prepare_suspend() });
+        if result != Err(boot::Error::Busy) {
+            return TestResult::Fail("prepare_suspend did not refuse without a recoverable owner");
+        }
+        if SUSPENDED.lock().is_some() {
+            return TestResult::Fail("refused S3 prepare parked state");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu/navi22",
+        navi22_system_pm_prepare_refuses_without_recoverable_owner
+    );
+
+    fn navi22_system_pm_resume_refuses_without_park() -> TestResult {
+        use narf_power::device_pm::DeviceSuspendError;
+        use narf_power::system_pm::AsyncSystemPm;
+        if let Some(reason) = s3_fixture_skip_reason() {
+            return TestResult::Skip(reason);
+        }
+        // SAFETY: as in the prepare test; resume must refuse before any
+        // teardown/I/O when nothing is parked.
+        let hook = SystemPm;
+        let result = narf_scheduler::block_on_spin(hook.resume_from_suspend());
+        if result != Err(DeviceSuspendError::DriverError) {
+            return TestResult::Fail("S3 resume did not refuse without a park");
+        }
+        // SAFETY: as above; the free entry must refuse before any teardown/I/O.
+        let result = narf_scheduler::block_on_spin(unsafe { resume_from_suspend() });
+        if result != Err(boot::Error::Busy) {
+            return TestResult::Fail("resume_from_suspend did not refuse without a park");
+        }
+        if SUSPENDED.lock().is_some() {
+            return TestResult::Fail("refused S3 resume parked state");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu/navi22",
+        navi22_system_pm_resume_refuses_without_park
+    );
+
+    fn navi22_system_pm_resume_refuses_runtime_park() -> TestResult {
+        use narf_power::device_pm::DeviceSuspendError;
+        use narf_power::system_pm::AsyncSystemPm;
+        if let Some(reason) = s3_fixture_skip_reason() {
+            return TestResult::Skip(reason);
+        }
+        // A runtime (GFXOFF) park: the S3 resume must refuse it without
+        // taking it, so the runtime resume still owns the parked device.
+        // The fabricated park holds no interrupts and no owner.
+        *SUSPENDED.lock() = Some(Suspended {
+            interrupts: alloc::vec::Vec::new(),
+            runtime: true,
+        });
+        // SAFETY: the resume must refuse on the flavor check before any
+        // teardown/I/O.
+        let hook = SystemPm;
+        let result = narf_scheduler::block_on_spin(hook.resume_from_suspend());
+        let parked = SUSPENDED.lock().as_ref().is_some_and(|s| s.runtime);
+        *SUSPENDED.lock() = None;
+        if result != Err(DeviceSuspendError::DriverError) {
+            return TestResult::Fail("S3 resume accepted a runtime park");
+        }
+        if !parked {
+            return TestResult::Fail("refused S3 resume dropped the runtime park");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu/navi22",
+        navi22_system_pm_resume_refuses_runtime_park
+    );
+
+    fn navi22_system_pm_prepare_refuses_while_parked() -> TestResult {
+        use narf_power::device_pm::DeviceSuspendError;
+        use narf_power::system_pm::AsyncSystemPm;
+        if let Some(reason) = s3_fixture_skip_reason() {
+            return TestResult::Skip(reason);
+        }
+        // An S3 park (no interrupts, no owner): prepare must refuse before
+        // the owner check, so a second suspend cannot disturb the park.
+        *SUSPENDED.lock() = Some(Suspended {
+            interrupts: alloc::vec::Vec::new(),
+            runtime: false,
+        });
+        // SAFETY: the prepare must refuse on the already-parked check
+        // before any teardown/I/O.
+        let hook = SystemPm;
+        let result = narf_scheduler::block_on_spin(hook.prepare_suspend());
+        let parked = SUSPENDED.lock().as_ref().is_some_and(|s| !s.runtime);
+        *SUSPENDED.lock() = None;
+        if result != Err(DeviceSuspendError::Busy) {
+            return TestResult::Fail("S3 prepare accepted a second suspend while parked");
+        }
+        if !parked {
+            return TestResult::Fail("refused S3 prepare dropped the park");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu/navi22",
+        navi22_system_pm_prepare_refuses_while_parked
+    );
 }
