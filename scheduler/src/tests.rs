@@ -7310,9 +7310,14 @@ kernel_test_in!(
 );
 
 /// Linux `exec_mmap` → `mmput(old_mm)`: an exec that displaces the last user
-/// of the old address space releases that space's mappings and tables at
-/// once, even though the exec path (and here the test) still holds an `Arc`
-/// to it; the new space is untouched.
+/// of the old address space releases that space's mappings and tables, even
+/// though the exec path (and here the test) still holds an `Arc` to it; the
+/// new space is untouched.
+///
+/// The release is deferred, not immediate: since #2617 the displaced teardown
+/// runs on a `system_wq` worker (`mmput_deferred`), so the old space is still
+/// fully mapped when `replace_address_space` returns. The assertions below
+/// must therefore sample the old space only after the reclaimer has run.
 #[cfg(target_arch = "x86_64")]
 fn smoke_scheduler_exec_displacing_last_user_releases_old_mm() -> TestResult {
     extern crate alloc;
@@ -7336,15 +7341,30 @@ fn smoke_scheduler_exec_displacing_last_user_releases_old_mm() -> TestResult {
     );
     let displaced = replace_address_space(tid, new.clone());
     let ok_displaced = matches!(&displaced, Some(p) if alloc::sync::Arc::ptr_eq(p, &old));
-    let old_regions = old.region_count();
-    let old_tables = old.page_table_frames();
+    // Sampled before the drain on purpose: the new space must keep its user
+    // and its tables through the replace itself, before its task completes.
     let new_users = new.scheduler_user_tasks();
     let new_after = new.page_table_frames();
     drop(displaced);
     crate::run_until_empty();
+    // The old space was still mapped when `replace` returned (deferred
+    // teardown): wait for the reclaimer before sampling it, or the
+    // pre-drain values are asserted and the test fails on every
+    // non-pressured run. Same wait the deferred-teardown smoke uses.
+    for _ in 0..1000 {
+        if crate::__deferred_as_teardowns_for_test() == 0 {
+            break;
+        }
+        crate::run_until_empty();
+    }
     if !ok_displaced {
         return TestResult::Fail("replace_address_space did not return the old space");
     }
+    if crate::__deferred_as_teardowns_for_test() != 0 {
+        return TestResult::Fail("deferred address-space teardown did not run");
+    }
+    let old_regions = old.region_count();
+    let old_tables = old.page_table_frames();
     if old_regions != 0 || old_tables != 1 {
         return TestResult::Fail("the displaced space kept its mappings or tables");
     }
