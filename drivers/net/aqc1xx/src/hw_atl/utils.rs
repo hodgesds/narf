@@ -567,6 +567,22 @@ pub fn hw_atl_utils_get_fw_version(hw: &AqHw) -> u32 {
     hw.read32(REG_MPI_FW_VERSION)
 }
 
+/// `hw_atl_utils_mbps_2_speed_index`: the row of the interrupt-moderation
+/// timer tables for a link speed (10G 0, 5G 1, 2.5G 3, 1G 4, 100M 5;
+/// anything else 0).
+// PORT(fw): stub added by data (the whole Linux body; the moderation ops
+// in b0/irq.rs, hw_atl2/hw/irq.rs and a0.rs call it).
+pub fn hw_atl_utils_mbps_2_speed_index(mbps: u32) -> u32 {
+    match mbps {
+        100 => 5,
+        1000 => 4,
+        2500 => 3,
+        5000 => 1,
+        10000 => 0,
+        _ => 0,
+    }
+}
+
 /// `hw_atl_utils_get_hw_stats`: `&self->curr_stats`.
 pub fn hw_atl_utils_get_hw_stats(hw: &AqHw) -> AqStats {
     hw.curr_stats
