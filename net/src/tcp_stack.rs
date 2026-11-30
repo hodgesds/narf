@@ -103,9 +103,7 @@ pub fn send_arp_request(target_ip: [u8; 4]) -> Result<(), ()> {
 
 pub fn send_arp_request_in(net_ns_id: u64, target_ip: [u8; 4]) -> Result<(), ()> {
     let iface = iface::for_dst_in(net_ns_id, target_ip).ok_or(())?;
-    arp_xmit(&iface, |frame| {
-        pkt::build_arp_request(frame, iface.mac, iface.ipv4, target_ip)
-    })
+    xmit_arp_request(&iface, target_ip)
 }
 
 /// `arp_xmit`: an ARP frame built straight in a buffer of the device's
@@ -130,15 +128,17 @@ pub(crate) fn arp_xmit(
 /// device's address.
 pub fn send_arp_request_on(net_ns_id: u64, iface_name: &str, target_ip: [u8; 4]) -> Result<(), ()> {
     let iface = iface::lookup_in(net_ns_id, iface_name).ok_or(())?;
-    arp_xmit(&iface, |frame| {
-        pkt::build_arp_request(frame, iface.mac, iface.ipv4, target_ip)
-    })
+    xmit_arp_request(&iface, target_ip)
 }
 
-/// Non-blocking neighbour lookup: the cached MAC for `ip`, or `None`.
-/// For RX-path callers (e.g. a TCP reset) that must never spin on ARP.
-pub(crate) fn arp_cached_in(net_ns_id: u64, ip: [u8; 4]) -> Option<[u8; 6]> {
-    arp_lookup_local(net_ns_id, ip)
+fn xmit_arp_request(iface: &iface::NetIfaceSnapshot, target_ip: [u8; 4]) -> Result<(), ()> {
+    let src = crate::route::iface_src_for(&iface.name, crate::ipv4::Ipv4Addr(target_ip));
+    let src = if src == crate::ipv4::Ipv4Addr::UNSPECIFIED {
+        iface.ipv4
+    } else {
+        src.0
+    };
+    arp_xmit(iface, |frame| pkt::build_arp_request(frame, iface.mac, src, target_ip))
 }
 
 /// `neigh_output` / `neigh_resolve_output` for an IPv4 next hop: run `cont`
@@ -146,9 +146,8 @@ pub(crate) fn arp_cached_in(net_ns_id: u64, ip: [u8; 4]) -> Option<[u8; 6]> {
 /// neighbour (`__neigh_event_send`) and start resolution — never wait. The
 /// ARP reply runs the queued continuations ([`neigh_resolved`]); the
 /// neighbour timer ([`neigh_tick`]) retransmits the request and, once the
-/// probes are spent, runs them with `None` (`arp_error_report`). A
-/// neighbour already given up on (NUD_FAILED) fails at once. `len` is the
-/// frame's size, for the `unres_qlen_bytes` bound.
+/// probes are spent, runs them with `None` (`arp_error_report`). The next
+/// send starts a fresh solicitation. `len` counts against `unres_qlen_bytes`.
 pub fn neigh_output_in(net_ns_id: u64, nexthop: [u8; 4], len: usize, cont: arp_cache::NeighCont) {
     if let Some(mac) = arp_lookup_local(net_ns_id, nexthop) {
         cont(Some(mac));
@@ -158,25 +157,7 @@ pub fn neigh_output_in(net_ns_id: u64, nexthop: [u8; 4], len: usize, cont: arp_c
         cont(None);
         return;
     };
-    if arp_cache::resolution_failed(&name, nexthop) {
-        cont(None);
-        return;
-    }
-    let resolving = matches!(
-        arp_cache::entry_state(&name, nexthop),
-        Some(arp_cache::ArpState::Incomplete)
-    );
-    // Queue before asking, so a reply cannot overtake the transmit.
-    arp_cache::queue_pending(net_ns_id, &name, nexthop, len, cont);
-    if !resolving {
-        arp_cache::mark_incomplete(&name, nexthop);
-        neigh_add_timer(net_ns_id, &name, nexthop);
-        let _ = send_arp_request_in(net_ns_id, nexthop);
-    }
-    // Resolved between the lookup and the queueing: flush now.
-    if let Some(mac) = arp_lookup_local(net_ns_id, nexthop) {
-        neigh_resolved(net_ns_id, &name, nexthop, mac);
-    }
+    neigh_output_on(net_ns_id, &name, nexthop, len, cont);
 }
 
 /// [`neigh_output_in`] for a next hop in `iface_name`'s neighbour table (a
@@ -193,21 +174,9 @@ pub fn neigh_output_on(
         cont(Some(mac));
         return;
     }
-    if arp_cache::resolution_failed(iface_name, nexthop) {
-        cont(None);
-        return;
-    }
-    let resolving = matches!(
-        arp_cache::entry_state(iface_name, nexthop),
-        Some(arp_cache::ArpState::Incomplete)
-    );
+    // Queue before asking so a reply cannot overtake this frame.
     arp_cache::queue_pending(net_ns_id, iface_name, nexthop, len, cont);
-    if !resolving {
-        arp_cache::mark_incomplete(iface_name, nexthop);
-        neigh_add_timer(net_ns_id, iface_name, nexthop);
-        let _ = send_arp_request_on(net_ns_id, iface_name, nexthop);
-    }
-    if let Some(mac) = arp_cache::lookup(iface_name, nexthop) {
+    if let Some(mac) = neigh_start_on(net_ns_id, iface_name, nexthop) {
         neigh_resolved(net_ns_id, iface_name, nexthop, mac);
     }
 }
@@ -220,18 +189,7 @@ pub fn neigh_start_in(net_ns_id: u64, nexthop: [u8; 4]) -> Option<[u8; 6]> {
         return Some(mac);
     }
     let name = iface::for_dst_in(net_ns_id, nexthop)?.name;
-    if arp_cache::resolution_failed(&name, nexthop)
-        || matches!(
-            arp_cache::entry_state(&name, nexthop),
-            Some(arp_cache::ArpState::Incomplete)
-        )
-    {
-        return None;
-    }
-    arp_cache::mark_incomplete(&name, nexthop);
-    neigh_add_timer(net_ns_id, &name, nexthop);
-    let _ = send_arp_request_on(net_ns_id, &name, nexthop);
-    arp_lookup_local(net_ns_id, nexthop)
+    neigh_start_on(net_ns_id, &name, nexthop)
 }
 
 /// [`neigh_start_in`] for a next hop on a known output device (a route with
@@ -243,17 +201,10 @@ pub fn neigh_start_on(net_ns_id: u64, iface_name: &str, nexthop: [u8; 4]) -> Opt
     if let Some(mac) = arp_cache::lookup(iface_name, nexthop) {
         return Some(mac);
     }
-    if arp_cache::resolution_failed(iface_name, nexthop)
-        || matches!(
-            arp_cache::entry_state(iface_name, nexthop),
-            Some(arp_cache::ArpState::Incomplete)
-        )
-    {
-        return None;
+    if arp_cache::begin_resolution(iface_name, nexthop) {
+        neigh_add_timer(net_ns_id, iface_name, nexthop);
+        let _ = send_arp_request_on(net_ns_id, iface_name, nexthop);
     }
-    arp_cache::mark_incomplete(iface_name, nexthop);
-    neigh_add_timer(net_ns_id, iface_name, nexthop);
-    let _ = send_arp_request_on(net_ns_id, iface_name, nexthop);
     arp_cache::lookup(iface_name, nexthop)
 }
 
@@ -381,35 +332,25 @@ fn neigh_timer_fn(r: narf_scheduler::narf_time::timer::TimerRef) {
 /// while the resolution continues; otherwise the timer is forgotten.
 fn neigh_timer_handler(nt: &alloc::sync::Arc<NeighTimer>) {
     let (net_ns_id, name, ip) = (nt.net_ns_id, nt.name.as_str(), nt.ip);
-    match arp_cache::poll_resolution(name, ip) {
+    let mut failed = alloc::vec::Vec::new();
+    let step = arp_cache::poll_resolution_with_failure(name, ip, || {
+        failed = arp_cache::take_pending(net_ns_id, name, ip);
+        crate::udp_sock::neighbor_failed(net_ns_id, name, ip);
+    });
+    match step {
         arp_cache::ResolutionStep::Retransmit => {
             // The retransmission goes out the device this neighbour belongs to.
             let _ = send_arp_request_on(net_ns_id, name, ip);
         }
-        arp_cache::ResolutionStep::GaveUp => {
-            for cont in arp_cache::take_pending(net_ns_id, name, ip) {
-                cont(None);
-            }
-            crate::udp_sock::neighbor_failed(net_ns_id, name, ip);
-        }
+        arp_cache::ResolutionStep::GaveUp => {}
         arp_cache::ResolutionStep::Wait => {
-            // A neighbour that is no longer resolving (resolved by a path
-            // that did not flush, or evicted) releases its queue.
-            if !matches!(
-                arp_cache::entry_state(name, ip),
-                Some(arp_cache::ArpState::Incomplete)
-            ) {
-                match arp_cache::lookup(name, ip) {
-                    Some(mac) => neigh_resolved(net_ns_id, name, ip, mac),
-                    None => {
-                        for cont in arp_cache::take_pending(net_ns_id, name, ip) {
-                            cont(None);
-                        }
-                        crate::udp_sock::neighbor_failed(net_ns_id, name, ip);
-                    }
-                }
+            if let Some(mac) = arp_cache::lookup(name, ip) {
+                neigh_resolved(net_ns_id, name, ip, mac);
             }
         }
+    }
+    for cont in failed {
+        cont(None);
     }
     match arp_cache::retrans_deadline(name, ip) {
         Some(at) => {
@@ -425,7 +366,9 @@ fn neigh_timer_handler(nt: &alloc::sync::Arc<NeighTimer>) {
         None => {
             let mut m = NEIGH_TIMERS.lock();
             let key = (alloc::string::String::from(name), ip);
-            if m.get(&key).is_some_and(|x| alloc::sync::Arc::ptr_eq(x, nt)) {
+            if m.get(&key).is_some_and(|x| alloc::sync::Arc::ptr_eq(x, nt))
+                && arp_cache::retrans_deadline(name, ip).is_none()
+            {
                 // The map's reference; the caller still holds its own.
                 m.remove(&key);
             }

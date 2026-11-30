@@ -2634,23 +2634,52 @@ pub fn for_dst(dst: [u8; 4]) -> Option<NetIfaceSnapshot> {
 }
 
 pub fn for_dst_in(net_ns_id: u64, dst: [u8; 4]) -> Option<NetIfaceSnapshot> {
-    ethernet_route_in(net_ns_id, dst).map(|(iface, _)| iface)
+    ethernet_route_in(net_ns_id, dst, 0).map(|route| route.dev)
+}
+
+/// IPv4 output parameters selected by a single route lookup.
+pub(crate) struct Ipv4Egress {
+    pub dev: NetIfaceSnapshot,
+    pub nexthop: [u8; 4],
+    pub src: [u8; 4],
+}
+
+impl Ipv4Egress {
+    pub(crate) fn from_route(dev: NetIfaceSnapshot, route: crate::route::RouteResult) -> Self {
+        let src = if route.src == crate::ipv4::Ipv4Addr::UNSPECIFIED {
+            dev.ipv4
+        } else {
+            route.src.0
+        };
+        Self {
+            dev,
+            nexthop: route.nexthop.0,
+            src,
+        }
+    }
 }
 
 /// Keep the output device and next hop from one FIB lookup. If no Ethernet
 /// route exists, preserve the direct-send fallback through the primary NIC.
-pub(crate) fn ethernet_route_in(
-    net_ns_id: u64,
-    dst: [u8; 4],
-) -> Option<(NetIfaceSnapshot, [u8; 4])> {
+pub(crate) fn ethernet_route_in(net_ns_id: u64, dst: [u8; 4], oif: u32) -> Option<Ipv4Egress> {
+    if oif != 0 {
+        let dev = by_index_in(net_ns_id, oif)?;
+        let route =
+            crate::route::route_lookup_oif_in(net_ns_id, crate::ipv4::Ipv4Addr(dst), &dev.name);
+        return Some(Ipv4Egress::from_route(dev, route));
+    }
     if let Some(route) = crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(dst)) {
         if let Some(dev) = lookup_in(net_ns_id, &route.iface) {
             if dev.link_layer == LinkLayer::Ethernet {
-                return Some((dev, route.nexthop.0));
+                return Some(Ipv4Egress::from_route(dev, route));
             }
         }
     }
-    primary_in(net_ns_id).map(|dev| (dev, dst))
+    primary_in(net_ns_id).map(|dev| Ipv4Egress {
+        src: dev.ipv4,
+        dev,
+        nexthop: dst,
+    })
 }
 
 /// Send a complete Ethernet frame through the iface chosen by

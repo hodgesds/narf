@@ -380,17 +380,13 @@ pub fn icmp_echo_send_tstamped(
     if icmp_len > 0xFFFF {
         return Err(IcmpError2::MsgTooLong);
     }
-    // Wave-47: route by destination, not boot-time primary; a bound socket
-    // leaves through its device.
-    let iface = if opts.oif != 0 {
-        iface::snapshot_all_in(sock.net_ns_id)
-            .into_iter()
-            .find(|i| iface::ifindex_of(&i.name) == Some(opts.oif))
-            .ok_or(IcmpError2::NoInterface)?
-    } else {
-        iface::for_dst_in(sock.net_ns_id, target).ok_or(IcmpError2::NoInterface)?
-    };
-    let src_ip = opts.src.filter(|s| *s != [0; 4]).unwrap_or(iface.ipv4);
+    let iface::Ipv4Egress {
+        dev: iface,
+        nexthop,
+        src,
+    } = iface::ethernet_route_in(sock.net_ns_id, target, opts.oif)
+        .ok_or(IcmpError2::NoInterface)?;
+    let src_ip = opts.src.filter(|s| *s != [0; 4]).unwrap_or(src);
     // `ip_append_data` (`ip_setup_cork` + `__ip_append_data`), before the
     // neighbour is resolved.
     let mtu = crate::ip_output::fragsize(pmtudisc, iface.mtu);
@@ -410,26 +406,7 @@ pub fn icmp_echo_send_tstamped(
     let (dst_mac, unresolved) = if target == [255, 255, 255, 255] {
         ([0xFF; 6], None)
     } else {
-        let (nexthop, cached) = if opts.oif != 0 {
-            let nexthop = crate::route::route_lookup_oif_in(
-                sock.net_ns_id,
-                crate::ipv4::Ipv4Addr(target),
-                &iface.name,
-            )
-            .nexthop
-            .0;
-            (nexthop, crate::arp_cache::lookup(&iface.name, nexthop))
-        } else {
-            let nexthop =
-                crate::route::route_lookup_in(sock.net_ns_id, crate::ipv4::Ipv4Addr(target))
-                    .map(|r| r.nexthop.0)
-                    .unwrap_or(target);
-            (
-                nexthop,
-                crate::tcp_stack::arp_cached_in(sock.net_ns_id, nexthop),
-            )
-        };
-        match cached {
+        match crate::arp_cache::lookup(&iface.name, nexthop) {
             Some(mac) => (mac, None),
             None => ([0u8; 6], Some(nexthop)),
         }
@@ -508,7 +485,7 @@ pub fn icmp_echo_send_tstamped(
         let net_ns_id = sock.net_ns_id;
         let ignore_df = crate::ip_output::ip_sk_ignore_df(pmtudisc);
         let len = frame.len();
-        let on_device = (opts.oif != 0).then(|| iface.name.clone());
+        let on_device = iface.name.clone();
         let tstamp = tstamp.clone();
         let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {
@@ -532,10 +509,7 @@ pub fn icmp_echo_send_tstamped(
                 );
             }
         });
-        match on_device {
-            Some(name) => crate::tcp_stack::neigh_output_on(net_ns_id, &name, nexthop, len, send),
-            None => crate::tcp_stack::neigh_output_in(net_ns_id, nexthop, len, send),
-        }
+        crate::tcp_stack::neigh_output_on(net_ns_id, &on_device, nexthop, len, send);
         return Ok(());
     }
     // `ip_finish_output`: a request that fits leaves as it was built (a
@@ -813,7 +787,11 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
     let payload = &icmp_body[8..];
 
     // Wave-47: reply via the iface that owns the route to the requester.
-    let iface = match iface::for_dst_in(net_ns_id, src_ip) {
+    let iface::Ipv4Egress {
+        dev: iface,
+        nexthop,
+        src,
+    } = match iface::ethernet_route_in(net_ns_id, src_ip, 0) {
         Some(i) => i,
         None => return,
     };
@@ -829,7 +807,12 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
     }
     // `icmp_reply` runs in the RX path: an unresolved neighbour queues the
     // reply rather than waiting for it.
-    let dst_mac = crate::tcp_stack::arp_cached_in(net_ns_id, src_ip);
+    let dst_mac = crate::arp_cache::lookup(&iface.name, nexthop);
+    let reply_src = if iface::is_local_addr_in(net_ns_id, dst_ip) {
+        dst_ip
+    } else {
+        src
+    };
 
     let icmp_len = 8 + payload.len();
     let ip_total = IPV4_HDR_LEN + icmp_len;
@@ -853,7 +836,7 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
         &mut frame[ETH_HDR_LEN..],
         ip_total as u16,
         IP_PROTO_ICMP,
-        iface.ipv4,
+        reply_src,
         src_ip,
     );
     // `icmp_reply` sends through the per-CPU ICMP control socket, which
@@ -907,9 +890,11 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
     }
     let mut frame = frame.into_vec(&iface);
     let len = frame.len();
-    crate::tcp_stack::neigh_output_in(
+    let on_device = iface.name.clone();
+    crate::tcp_stack::neigh_output_on(
         net_ns_id,
-        src_ip,
+        &on_device,
+        nexthop,
         len,
         alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {

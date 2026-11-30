@@ -422,6 +422,21 @@ fn smoke_connect_fails_ehostunreach_when_arp_gives_up() -> TestResult {
         return TestResult::Fail("the failed neighbour kept its queue");
     }
     core::release(id);
+    let Ok(retry) = core::connect_start_in(0, peer, 80, core::ConnectOptions::default()) else {
+        return TestResult::Fail("a new connect could not retry the failed neighbour");
+    };
+    if arp_requests_for(&drain(), peer) != 1 {
+        return TestResult::Fail("a new send to a failed neighbour must solicit it again");
+    }
+    let recovered_mac = [2, 0, 0, 0, 0, 8];
+    arp_reply("tcp-rob-neigh-fail", local, peer, recovered_mac);
+    if !tcp_frames(&drain())
+        .iter()
+        .any(|f| frame_flags(f) & FLAG_SYN != 0 && f[..6] == recovered_mac)
+    {
+        return TestResult::Fail("the recovered neighbour did not release the new SYN");
+    }
+    core::release(retry);
     TestResult::Pass
 }
 kernel_test_in!(

@@ -414,20 +414,16 @@ impl From<iface::NetIfaceSnapshot> for CachedEgress {
 
 /// A route resolves to one device and one next hop on that device. Looking
 /// up the gateway as a second destination can select another Ethernet port.
-fn ipv4_tcp_route(
-    net_ns_id: u64,
-    peer: [u8; 4],
-    oif: u32,
-) -> Result<(iface::NetIfaceSnapshot, [u8; 4]), i32> {
+fn ipv4_tcp_route(net_ns_id: u64, peer: [u8; 4], oif: u32) -> Result<iface::Ipv4Egress, i32> {
     let dst = crate::ipv4::Ipv4Addr(peer);
     if oif != 0 {
         let dev = iface::by_index_in(net_ns_id, oif).ok_or(errno::ENODEV as i32)?;
         let route = crate::route::route_lookup_oif_in(net_ns_id, dst, &dev.name);
-        return Ok((dev, route.nexthop.0));
+        return Ok(iface::Ipv4Egress::from_route(dev, route));
     }
     let route = crate::route::route_lookup_in(net_ns_id, dst).ok_or(errno::ENETUNREACH as i32)?;
     let dev = iface::lookup_in(net_ns_id, &route.iface).ok_or(errno::ENETUNREACH as i32)?;
-    Ok((dev, route.nexthop.0))
+    Ok(iface::Ipv4Egress::from_route(dev, route))
 }
 
 /// The TX offload metadata for a frame emitted on `dev`: TSO (which implies L4
@@ -2213,13 +2209,14 @@ pub fn connect_start_in(
     remote_port: u16,
     options: ConnectOptions,
 ) -> Result<u32, i32> {
-    let (iface, nexthop) = ipv4_tcp_route(net_ns_id, remote_addr, options.oif)?;
+    let iface::Ipv4Egress {
+        dev: iface,
+        nexthop,
+        src,
+    } = ipv4_tcp_route(net_ns_id, remote_addr, options.oif)?;
     let mac = crate::arp_cache::lookup(&iface.name, nexthop).unwrap_or([0; 6]);
     // A bound source address is kept (`inet->inet_saddr`).
-    let local_addr = options
-        .local_addr
-        .filter(|a| *a != [0; 4])
-        .unwrap_or(iface.ipv4);
+    let local_addr = options.local_addr.filter(|a| *a != [0; 4]).unwrap_or(src);
     let id = fresh_tcb_id();
     // Port choice and index insertion are one step, so two racing connects
     // to the same destination cannot both take a free port.
@@ -5071,7 +5068,12 @@ fn send_stateless_rst(
             + (hdr.flags & FLAG_FIN != 0) as u32;
         (0, hdr.sequence.wrapping_add(seg_len), FLAG_RST | FLAG_ACK)
     };
-    let Ok((iface, nexthop)) = ipv4_tcp_route(net_ns_id, src, oif) else {
+    let Ok(iface::Ipv4Egress {
+        dev: iface,
+        nexthop,
+        ..
+    }) = ipv4_tcp_route(net_ns_id, src, oif)
+    else {
         return;
     };
     let Some(peer_mac) = crate::arp_cache::lookup(&iface.name, nexthop) else {
@@ -5132,7 +5134,7 @@ fn accept_into_listen(
     };
     let parsed = ParsedOptions::parse(opts_raw);
 
-    let Ok((dev, nexthop)) = ipv4_tcp_route(net_ns_id, src, oif) else {
+    let Ok(iface::Ipv4Egress { dev, nexthop, .. }) = ipv4_tcp_route(net_ns_id, src, oif) else {
         return;
     };
     // Resolution may be pending; queue the SYN-ACK on the route's device.

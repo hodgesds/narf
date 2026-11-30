@@ -111,10 +111,7 @@ pub enum ArpState {
     ///
     /// Linux `NUD_FAILED`, set by `neigh_timer_handler`
     /// (`net/core/neighbour.c:1172`) once `probes >= neigh_max_probes()`.
-    /// It is a NEGATIVE cache entry and that is the point: without it every
-    /// send to an unreachable address restarts a full probe cycle, so a
-    /// host that is simply switched off costs a burst of broadcast traffic
-    /// per packet rather than per minute.
+    /// A subsequent send restarts resolution in `__neigh_event_send`.
     Failed,
 }
 
@@ -279,6 +276,26 @@ pub fn mark_incomplete(iface_name: &str, ip: [u8; 4]) {
     let now = now_ns();
     let mut g = CACHES.lock();
     let map = get_or_create_cache(&mut g, iface_name);
+    start_probes(map, ip, now);
+}
+
+/// Only the first sender after a miss or NUD_FAILED starts probing.
+/// Concurrent senders share that solicitation and its retry budget.
+pub(crate) fn begin_resolution(iface_name: &str, ip: [u8; 4]) -> bool {
+    let now = now_ns();
+    let mut caches = CACHES.lock();
+    let map = get_or_create_cache(&mut caches, iface_name);
+    if map
+        .get(&ip)
+        .is_some_and(|entry| entry.state != ArpState::Failed)
+    {
+        return false;
+    }
+    start_probes(map, ip, now);
+    true
+}
+
+fn start_probes(map: &mut BTreeMap<[u8; 4], ArpEntry>, ip: [u8; 4], now: u64) {
     if let Some(entry) = map.get_mut(&ip) {
         // An existing entry starts a FRESH resolution. This used to be an
         // `or_insert_with`, which silently did nothing for an entry that
@@ -343,12 +360,27 @@ pub enum ResolutionStep {
 /// is checked BEFORE sending, so `max_probes` requests go out in total
 /// rather than one more than that.
 pub fn poll_resolution(iface_name: &str, ip: [u8; 4]) -> ResolutionStep {
+    poll_resolution_with_failure(iface_name, ip, || {})
+}
+
+/// Detach the failed attempt's queues before another sender can observe
+/// NUD_FAILED and start a new attempt. Run socket callbacks after unlocking.
+pub(crate) fn poll_resolution_with_failure(
+    iface_name: &str,
+    ip: [u8; 4],
+    detach_failed: impl FnOnce(),
+) -> ResolutionStep {
     let now = now_ns();
     let mut g = CACHES.lock();
     let map = get_or_create_cache(&mut g, iface_name);
     let Some(entry) = map.get_mut(&ip) else {
+        detach_failed();
         return ResolutionStep::Wait;
     };
+    if entry.state == ArpState::Failed {
+        detach_failed();
+        return ResolutionStep::Wait;
+    }
     if !matches!(entry.state, ArpState::Incomplete | ArpState::Probe) {
         return ResolutionStep::Wait;
     }
@@ -361,6 +393,7 @@ pub fn poll_resolution(iface_name: &str, ip: [u8; 4]) -> ResolutionStep {
         // must not keep a MAC that a later lookup could hand out.
         entry.mac = [0u8; 6];
         entry.retrans_at = 0;
+        detach_failed();
         return ResolutionStep::GaveUp;
     }
     entry.requests_outstanding = entry.requests_outstanding.saturating_add(1);
@@ -448,10 +481,7 @@ pub fn start_periodic_gc() {
 
 /// Whether resolution for `ip` has already been given up on.
 ///
-/// The resolver checks this before starting: re-probing an address we just
-/// exhausted the budget on is what the negative cache exists to prevent.
-/// The entry stays Failed until it is evicted or a gratuitous ARP/reply
-/// for it arrives, which `insert` handles by resetting the state.
+/// A new send may transition the entry back to Incomplete.
 pub fn resolution_failed(iface_name: &str, ip: [u8; 4]) -> bool {
     let g = CACHES.lock();
     g.iter()

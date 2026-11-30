@@ -1657,6 +1657,98 @@ fn smoke_wave47_icmp_echo_routes_via_for_dst() -> TestResult {
 }
 kernel_test_in!("net/e2e", smoke_wave47_icmp_echo_routes_via_for_dst);
 
+/// The connected route to the gateway points through A while the default
+/// through B wins for the peer. B acquired a link-local address before DHCP.
+fn smoke_icmp_and_tcp_use_offlink_route_on_multihomed_host() -> TestResult {
+    use crate::pkt::ETHERTYPE_ARP;
+    const A: &str = "rte4-a";
+    const B: &str = "rte4-b";
+    const LINK_LOCAL: [u8; 4] = [169, 254, 124, 88];
+    const DHCP: [u8; 4] = [192, 168, 3, 12];
+    const GATEWAY: [u8; 4] = [192, 168, 1, 1];
+    const PEER: [u8; 4] = [203, 0, 113, 17];
+    const GW_MAC: [u8; 6] = [2, 0, 0, 0, 0, 0xb1];
+
+    full_reset(B, LINK_LOCAL, [0; 4]);
+    iface::add_addr(B, DHCP, 22);
+    iface::register(A, [2, 0, 0, 0, 0, 0xa0], primary_send);
+    iface::set_link_state(A, true);
+    iface::add_addr(A, [192, 168, 1, 69], 24);
+    default_via(B, GATEWAY, 100);
+    default_via(A, GATEWAY, 200);
+    let other_mac = [2, 0, 0, 0, 0, 0xa1];
+    arp_cache::insert(A, GATEWAY, other_mac);
+    crate::tcp_stack::__arp_insert_legacy(GATEWAY, other_mac);
+    drain_captured();
+    *PRIMARY_TX_COUNT.lock() = 0;
+
+    let sock = crate::icmp_sock::icmp_echo_open();
+    let sent = crate::icmp_sock::icmp_echo_send(
+        &sock,
+        PEER,
+        1,
+        b"ping",
+        crate::ip_output::IP_PMTUDISC_WANT,
+        None,
+    );
+    crate::icmp_sock::icmp_echo_close(&sock);
+    if sent.is_err() {
+        return TestResult::Fail("off-link echo send failed");
+    }
+    let request = icmp_echo_request_body(23, 2);
+    crate::icmp_sock::on_icmp_rx_in(0, PEER, LINK_LOCAL, &request);
+    let frames = drain_captured();
+    if frames.len() != 1
+        || frames[0].len() < ETH_HDR_LEN + 28
+        || frames[0][12..14] != ETHERTYPE_ARP.to_be_bytes()
+        || frames[0][ETH_HDR_LEN + 14..ETH_HDR_LEN + 18] != DHCP
+        || frames[0][ETH_HDR_LEN + 24..ETH_HDR_LEN + 28] != GATEWAY
+    {
+        return TestResult::Fail(
+            "echo traffic did not solicit its gateway from B's on-link address",
+        );
+    }
+    let mut reply = [0u8; 28];
+    crate::pkt::write_arp(
+        &mut reply,
+        &crate::pkt::ArpPacket {
+            op: crate::pkt::ARP_OP_REPLY,
+            sha: GW_MAC,
+            spa: GATEWAY,
+            tha: [2, 0, 0, 0, 0, 5],
+            tpa: DHCP,
+        },
+    );
+    crate::tcp_stack::handle_arp_on_in(&reply, 0, Some(B));
+    let Ok(_id) = core::connect_start_in(0, PEER, 443, core::ConnectOptions::default()) else {
+        return TestResult::Fail("off-link TCP connect failed");
+    };
+    let frames = drain_captured();
+    let has_packet = |proto: u8, l4_type: Option<u8>, src: [u8; 4]| {
+        frames.iter().any(|f| {
+            f.len() > ETH_HDR_LEN + IPV4_HDR_LEN
+                && f[..6] == GW_MAC
+                && f[12..14] == ETHERTYPE_IPV4.to_be_bytes()
+                && f[ETH_HDR_LEN + 9] == proto
+                && f[ETH_HDR_LEN + 12..ETH_HDR_LEN + 16] == src
+                && f[ETH_HDR_LEN + 16..ETH_HDR_LEN + 20] == PEER
+                && l4_type.is_none_or(|t| t == f[ETH_HDR_LEN + IPV4_HDR_LEN])
+        })
+    };
+    if !has_packet(IP_PROTO_ICMP, Some(ICMP_ECHO_REQUEST), DHCP)
+        || !has_packet(IP_PROTO_ICMP, Some(ICMP_ECHO_REPLY), LINK_LOCAL)
+        || !has_packet(IP_PROTO_TCP, None, DHCP)
+        || *PRIMARY_TX_COUNT.lock() != 0
+    {
+        return TestResult::Fail("IPv4 output did not preserve the source and device of the flow");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/e2e",
+    smoke_icmp_and_tcp_use_offlink_route_on_multihomed_host
+);
+
 // ── Wave 47 smoke: ARP request egresses on iface owning the target subnet ──
 //
 // tcp_stack::send_arp_request called iface::primary() pre-Wave-47. Build
@@ -3001,7 +3093,9 @@ fn check_udp_egress_neighbor(bound: bool) -> TestResult {
     full_reset(A, A_IP, A_GW);
     iface::register(B, B_MAC, capture_b);
     iface::set_link_state(B, true);
-    iface::set_iface_ipv4_fields(B, B_IP, b_gateway);
+    let link_local = [169, 254, 124, 88];
+    iface::set_iface_ipv4_fields(B, link_local, b_gateway);
+    iface::add_addr(B, link_local, 16);
     iface::add_addr(B, B_IP, 22);
     default_via(A, A_GW, 100);
     default_via(B, b_gateway, if bound { 600 } else { 50 });

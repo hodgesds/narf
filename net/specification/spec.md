@@ -1282,7 +1282,11 @@ the kernel's metric-0 prefix route (`fib_add_ifaddr`, via
 `iface::add_addr_with` / `ifaddr::iface_add_addr_with`), and removing an
 address removes only the kernel's own prefix route (metric 0,
 RTPROT_KERNEL), never another owner's route to the prefix
-(`fib_del_ifaddr`). `RTM_NEWNEIGH`/`RTM_DELNEIGH` update IPv4 ARP or
+(`fib_del_ifaddr`). For addresses sharing a prefix on one
+interface, the first address owns its kernel route and preferred source.
+Removing a secondary preserves that route. Removing the primary promotes
+the first remaining address in the same prefix, respecting its prefix-route
+flag. `RTM_NEWNEIGH`/`RTM_DELNEIGH` update IPv4 ARP or
 IPv6 NDP state through the same interface-bound authority. IPv4 neighbours
 live in `arp_cache`, the table resolution uses: the RTM_GETNEIGH dump lists
 it with each entry's NUD state (NDA_LLADDR only for a valid entry,
@@ -1787,8 +1791,9 @@ No IPv4 output path waits for ARP (Linux `neigh_output` /
 runs the send continuation `cont` with the MAC at once on a cache hit; on a
 miss it queues `cont` on the neighbour (`arp_cache::queue_pending`, at most
 `arp_cache::UNRES_QLEN_BYTES` = 212992 bytes per neighbour, oldest dropped
-first and never run) and starts resolution; a neighbour already FAILED runs
-`cont(None)` at once. An ARP reply runs the queued continuations with the MAC
+first and never run) and starts resolution. A new send after FAILED starts a
+fresh probe cycle, shared by subsequent sends on the same device.
+An ARP reply runs the queued continuations with the MAC
 (`neigh_resolved`); the neighbour timer `neigh_tick` (in the net timer pump)
 retransmits the request every `RETRANS_TIME` and, once the probes are spent,
 marks the neighbour FAILED and runs them with `None` (`arp_error_report`).
@@ -1821,8 +1826,12 @@ timers retransmit on the neighbour's own device. A multicast destination is
 never resolved: it leaves at once for `udp_sock::ip_eth_mc_map(group)`
 (01:00:5e + the group's low 23 bits), as `arp_mc_map` gives a NUD_NOARP
 neighbour.
-IPv4 UDP resolves the next hop on the device selected by the destination route,
-including for unbound sockets when several interfaces share the gateway.
+IPv4 UDP and ICMP echo resolve the next hop on the device selected by the
+destination route, including for unbound sockets when interfaces share a
+gateway. TCP active opens, UDP and ICMP echo requests use the route's preferred
+source unless the caller supplies a source address. An echo reply to a local
+unicast address uses the address that received the request. ARP solicitation
+prefers an address on the egress interface that covers the next hop.
 A UDP send to an unresolved next hop retains the complete post-netfilter
 frame in a namespace/interface/neighbor-scoped bounded queue, starts ARP, and
 reports success without blocking. Learning the neighbor MAC patches and

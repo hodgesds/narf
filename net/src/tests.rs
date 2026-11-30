@@ -6781,6 +6781,34 @@ fn smoke_iface_addr_connected_route_auto_installed() -> TestResult {
     if addrs.is_empty() || addrs[0].addr.0 != [172, 16, 5, 1] {
         return TestResult::Fail("iface_addrs should return the added address");
     }
+    let primary = Ipv4Addr([172, 16, 5, 1]);
+    let secondary = Ipv4Addr([172, 16, 5, 2]);
+    let peer = Ipv4Addr([172, 16, 100, 50]);
+    let source = || route_lookup_raw(peer).and_then(|r| r.src_hint);
+    iface_add_addr("eth0", secondary, 16);
+    if source() != Some(primary) {
+        return TestResult::Fail(
+            "a secondary address replaced the prefix route's preferred source",
+        );
+    }
+    crate::ifaddr::iface_del_addr("eth0", secondary, 16);
+    if source() != Some(primary) {
+        return TestResult::Fail("removing a secondary deleted the primary's route");
+    }
+    iface_add_addr("eth0", secondary, 16);
+    crate::ifaddr::iface_del_addr("eth0", primary, 16);
+    if source() != Some(secondary) {
+        return TestResult::Fail("retained address did not become the prefix source");
+    }
+    let mut admin_route = r;
+    admin_route.protocol = crate::ipv6::route::RTPROT_BOOT;
+    admin_route.src_hint = Some(secondary);
+    crate::route::route_add(admin_route);
+    iface_add_addr("eth0", primary, 16);
+    crate::ifaddr::iface_del_addr("eth0", secondary, 16);
+    if source() != Some(secondary) {
+        return TestResult::Fail("an address change overwrote the administrator's route");
+    }
     TestResult::Pass
 }
 kernel_test_in!("net/route", smoke_iface_addr_connected_route_auto_installed);

@@ -166,7 +166,10 @@ static ROUTE_TABLE: IrqSafeSpinLock<Vec<Route>> = IrqSafeSpinLock::new(Vec::new(
 /// The table is re-sorted by prefix_len descending after insertion so
 /// `route_lookup` always finds the longest match first.
 pub fn route_add(route: Route) {
-    let mut g = ROUTE_TABLE.lock();
+    insert_route(&mut ROUTE_TABLE.lock(), route);
+}
+
+fn insert_route(g: &mut Vec<Route>, route: Route) {
     // Replace only the same alias: Linux keys a FIB alias by (table, dst/len,
     // tos, priority), so a default route at another metric is a separate
     // route that must survive. NetworkManager installs a device's default at
@@ -340,7 +343,7 @@ pub fn route_lookup(dst: Ipv4Addr) -> Option<RouteResult> {
 pub fn route_lookup_in(net_ns_id: u64, dst: Ipv4Addr) -> Option<RouteResult> {
     let route = route_lookup_raw_in(net_ns_id, dst)?;
     let nexthop = route.gateway.unwrap_or(dst);
-    let src = choose_src(&route, nexthop, dst);
+    let src = choose_src(&route, nexthop);
     Some(RouteResult {
         iface: route.iface.clone(),
         nexthop,
@@ -365,7 +368,7 @@ pub fn route_lookup_oif_in(net_ns_id: u64, dst: Ipv4Addr, oif: &str) -> RouteRes
     match route {
         Some(route) => {
             let nexthop = route.gateway.unwrap_or(dst);
-            let src = choose_src(&route, nexthop, dst);
+            let src = choose_src(&route, nexthop);
             RouteResult {
                 iface: route.iface,
                 nexthop,
@@ -401,24 +404,67 @@ pub fn src_for(dst: Ipv4Addr) -> Option<(String, Ipv4Addr, Option<Ipv4Addr>)> {
 /// `iface_name`. Called by `ifaddr::iface_add_addr`.
 /// Ref: Linux `fib_frontend.c:fib_add_ifaddr`.
 pub fn install_connected_route(iface_name: &str, addr: Ipv4Addr, prefix_len: u8) {
-    let mask = prefix_to_mask(prefix_len);
-    let net_addr = Ipv4Addr::from_u32(addr.to_u32() & mask);
+    let ns = crate::iface::lookup(iface_name).map_or(0, |dev| dev.net_ns_id);
+    update_connected_route(
+        ns,
+        iface_name,
+        IfaceAddr { addr, prefix_len },
+        None,
+        Some(addr),
+    );
+}
+
+/// The first address in each prefix supplies the kernel connected route's
+/// preferred source, as in Linux `fib_add_ifaddr`. Address updates share
+/// the address-table lock while applying this change to the routing table.
+pub(crate) fn update_connected_route(
+    ns: u64,
+    iface_name: &str,
+    address: IfaceAddr,
+    old: Option<Ipv4Addr>,
+    new: Option<Ipv4Addr>,
+) {
+    if old == new {
+        return;
+    }
     let dst = Ipv4Net {
-        addr: net_addr,
-        prefix_len,
+        addr: address.network(),
+        prefix_len: address.prefix_len,
     };
     let (table, scope) = connected_route_placement(iface_name);
-    route_add(Route {
-        net_ns_id: crate::iface::lookup(iface_name).map_or(0, |iface| iface.net_ns_id),
-        dst,
-        gateway: None, // direct delivery
-        iface: String::from(iface_name),
-        src_hint: Some(addr),
-        metric: 0,
-        scope,
-        table,
-        protocol: crate::route::RTPROT_KERNEL,
-    });
+    let mut routes = ROUTE_TABLE.lock();
+    if let Some(i) = routes.iter().position(|r| {
+        r.net_ns_id == ns
+            && r.dst == dst
+            && r.iface == iface_name
+            && r.table == table
+            && r.metric == 0
+    }) {
+        // Preserve a route installed independently, including an administrator's prefsrc.
+        let r = &mut routes[i];
+        if r.protocol == RTPROT_KERNEL && r.gateway.is_none() && r.src_hint == old {
+            if new.is_some() {
+                r.src_hint = new;
+            } else {
+                routes.remove(i);
+            }
+        }
+    } else if let Some(src) = new {
+        insert_route(
+            &mut routes,
+            Route {
+                net_ns_id: ns,
+                dst,
+                gateway: None,
+                iface: String::from(iface_name),
+                src_hint: Some(src),
+                metric: 0,
+                scope,
+                table,
+                protocol: RTPROT_KERNEL,
+            },
+        );
+    }
 }
 
 /// Where an address's prefix route goes (Linux `fib_add_ifaddr` →
@@ -442,23 +488,13 @@ fn connected_route_placement(iface_name: &str) -> (u8, Scope) {
 /// installed (NetworkManager's, at the device metric) survives, and an
 /// address added with IFA_F_NOPREFIXROUTE removes nothing.
 pub fn remove_connected_route(iface_name: &str, addr: Ipv4Addr, prefix_len: u8) {
-    let mask = prefix_to_mask(prefix_len);
-    let net_addr = Ipv4Addr::from_u32(addr.to_u32() & mask);
-    let dst = Ipv4Net {
-        addr: net_addr,
-        prefix_len,
-    };
-    let net_ns_id = crate::iface::lookup(iface_name).map_or(0, |iface| iface.net_ns_id);
-    let _ = route_delete_matching_in(
-        net_ns_id,
-        dst,
-        connected_route_placement(iface_name).0,
-        RouteMatch {
-            iface: Some(iface_name),
-            metric: Some(0),
-            gateway: None,
-            protocol: RTPROT_KERNEL,
-        },
+    let ns = crate::iface::lookup(iface_name).map_or(0, |dev| dev.net_ns_id);
+    update_connected_route(
+        ns,
+        iface_name,
+        IfaceAddr { addr, prefix_len },
+        Some(addr),
+        None,
     );
 }
 
@@ -486,24 +522,20 @@ pub fn install_loopback_route() {
 /// Pick the best source address for the given route + nexthop. Returns
 /// `Ipv4Addr::UNSPECIFIED` as a last resort (caller should treat that as
 /// "no address configured on the egress interface").
-fn choose_src(route: &Route, nexthop: Ipv4Addr, dst: Ipv4Addr) -> Ipv4Addr {
+fn choose_src(route: &Route, nexthop: Ipv4Addr) -> Ipv4Addr {
     // Step 1: explicit hint.
     if let Some(h) = route.src_hint {
         return h;
     }
 
-    let addrs: Vec<IfaceAddr> = iface_addrs(&route.iface);
+    iface_src_for(&route.iface, nexthop)
+}
 
-    // Step 2: find an address on the egress iface that covers the nexthop
-    // (or dst if direct delivery). Ref: Linux `inet_select_addr()` in
-    // `net/ipv4/fib_semantics.c` line ~1294.
-    let probe = if route.gateway.is_some() {
-        nexthop
-    } else {
-        dst
-    };
+/// Select a sender address on this link for a next hop (Linux `inet_select_addr`).
+pub(crate) fn iface_src_for(iface_name: &str, nexthop: Ipv4Addr) -> Ipv4Addr {
+    let addrs: Vec<IfaceAddr> = iface_addrs(iface_name);
     for ia in &addrs {
-        if ia.covers(probe) {
+        if ia.covers(nexthop) {
             return ia.addr;
         }
     }

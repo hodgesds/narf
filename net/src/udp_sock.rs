@@ -681,17 +681,13 @@ fn udp_send_inner(
 
     // Linux keeps rt->dst.dev and rt_nexthop together through neighbour
     // resolution, even when multiple devices can reach the same gateway.
-    let (iface, nexthop) = if options.bind_to_device != 0 {
-        let dev =
-            iface::by_index_in(net_ns_id, options.bind_to_device).ok_or(UdpError::NoInterface)?;
-        let route =
-            crate::route::route_lookup_oif_in(net_ns_id, crate::ipv4::Ipv4Addr(dst.ip), &dev.name);
-        (dev, route.nexthop.0)
-    } else {
-        iface::ethernet_route_in(net_ns_id, dst.ip).ok_or(UdpError::NoInterface)?
-    };
-    // IP_PKTINFO ipi_spec_dst overrides the egress interface's source address.
-    let src_ip = options.ip_src_override.unwrap_or(iface.ipv4);
+    let iface::Ipv4Egress {
+        dev: iface,
+        nexthop,
+        src,
+    } = iface::ethernet_route_in(net_ns_id, dst.ip, options.bind_to_device)
+        .ok_or(UdpError::NoInterface)?;
+    let src_ip = options.ip_src_override.unwrap_or(src);
     let dst_ip = dst.ip;
     let dst_port = dst.port;
 
@@ -750,9 +746,6 @@ fn udp_send_inner(
     } else if let Some(mac) = cached {
         Some(Ok(mac))
     } else {
-        if crate::arp_cache::resolution_failed(&iface.name, nexthop) {
-            return Err(UdpError::NetworkUnreachable);
-        }
         Some(Err(nexthop))
     };
     let dst_mac = match pending_neighbor {
