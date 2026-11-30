@@ -121,15 +121,21 @@ const LOG_EQ_SIZE: u8 = 6;
 /// log2 CQ depth (shared TX+RX completions).
 const LOG_CQ_SIZE: u8 = 7;
 /// log2 SQ depth (send WQEs).
-const LOG_SQ_SIZE: u8 = 4;
+const LOG_SQ_SIZE: u8 = 6;
 const SQ_N: usize = 1 << LOG_SQ_SIZE;
+/// Maximum outstanding one-TXBB sends. Linux reserves 2 KiB plus one TXBB
+/// after the producer so the HCA can prefetch without crossing live WQEs.
+const TX_SLOT_COUNT: usize = 16;
+const _: () = assert!(SQ_N - TX_SLOT_COUNT > 2048 / wqe::TXBB_SIZE);
 /// log2 RQ depth (receive WQEs).
 const LOG_RQ_SIZE: u8 = 5;
 const RQ_N: usize = 1 << LOG_RQ_SIZE;
 /// SQ WQE stride is one TXBB (64 B → log 6); RQ WQE is one data seg
 /// (16 B → log 4).
-const LOG_SQ_STRIDE: u8 = 6;
+const LOG_SQ_STRIDE: u8 = wqe::TXBB_SIZE.ilog2() as u8;
 const LOG_RQ_STRIDE: u8 = 4;
+const SQ_BYTES: usize = SQ_N * wqe::TXBB_SIZE;
+const WQ_PAGES: usize = (SQ_BYTES + (RQ_N << LOG_RQ_STRIDE)).div_ceil(4096);
 /// Per-slot RX/TX staging-buffer length (MTU + headroom).
 const RX_SLOT_LEN: usize = 2048;
 const TX_SLOT_LEN: usize = 2048;
@@ -177,17 +183,24 @@ pub struct NicCachedState {
     /// Failed hardware completions since this port's probe.
     pub tx_cqe_errors: u64,
     pub rx_cqe_errors: u64,
+    /// First error in each direction other than a flushed work request.
+    pub tx_first_fault: Option<cq::CqeError>,
+    pub rx_first_fault: Option<cq::CqeError>,
 }
 
 impl NicCachedState {
-    fn count_cqe_error(&mut self, is_send: bool) -> u64 {
-        let errors = if is_send {
-            &mut self.tx_cqe_errors
+    fn count_cqe_error(&mut self, is_send: bool, error: cq::CqeError) -> (u64, bool) {
+        let (errors, first_fault) = if is_send {
+            (&mut self.tx_cqe_errors, &mut self.tx_first_fault)
         } else {
-            &mut self.rx_cqe_errors
+            (&mut self.rx_cqe_errors, &mut self.rx_first_fault)
         };
         *errors = errors.saturating_add(1);
-        *errors
+        let first = first_fault.is_none() && error.syndrome != cq::SYNDROME_WR_FLUSH_ERR;
+        if first {
+            *first_fault = Some(error);
+        }
+        (*errors, first || errors.is_power_of_two())
     }
 }
 
@@ -197,14 +210,14 @@ impl NicCachedState {
 /// exactly the slot its WQE used. Pure data — unit-testable.
 #[derive(Clone, Debug)]
 pub struct TxSlotPool {
-    free: [bool; SQ_N],
+    free: [bool; TX_SLOT_COUNT],
     by_wqe: [Option<usize>; SQ_N],
 }
 
 impl TxSlotPool {
     pub fn new() -> Self {
         Self {
-            free: [true; SQ_N],
+            free: [true; TX_SLOT_COUNT],
             by_wqe: [None; SQ_N],
         }
     }
@@ -242,10 +255,8 @@ struct DatapathState {
     cq_number: u32,
     /// The one physical MR lkey covering all datapath buffers.
     data_lkey: u32,
-    /// SQ + RQ WQE buffer (one page).
-    _wq: DmaBuffer,
-    sq_base: u64,
-    rq_base: u64,
+    /// Contiguous CPU mapping of the SQ followed by the RQ.
+    wq: DmaBuffer,
     /// CQ buffer (one page).
     cq_buf: DmaBuffer,
     /// EQ buffer (one page) — kept resident; the HCA writes EQEs here.
@@ -254,7 +265,7 @@ struct DatapathState {
     db_rec: DmaBuffer,
     /// RX staging pool (`RQ_N` slots).
     rx_pool: DmaBuffer,
-    /// TX staging pool (`SQ_N` slots).
+    /// TX staging pool (`TX_SLOT_COUNT` slots).
     tx_pool: DmaBuffer,
     tx_slots: TxSlotPool,
     /// SQ producer index (WQE count) and RX producer index.
@@ -265,6 +276,10 @@ struct DatapathState {
 }
 
 impl DatapathState {
+    fn sq_slot_cpu(&self, counter: u32) -> *mut u8 {
+        let slot = counter as usize % SQ_N;
+        self.wq.cpu_mut_ptr_at((slot * wqe::TXBB_SIZE) as u64)
+    }
     fn rx_slot_va(&self, slot: usize) -> u64 {
         self.rx_pool.dma_addr_at((slot * RX_SLOT_LEN) as u64).raw()
     }
@@ -945,14 +960,13 @@ impl Mlx4Eth {
     /// datapath buffers, program the MAC + MTU, and post the initial
     /// receive ring. Runs in `bring_up` before the pumps spawn.
     fn setup_datapath(&self, layout: &icm::IcmLayout) -> Result<(), Mlx4Error> {
-        // One page backs the SQ+RQ, one the CQ, one the doorbell record.
-        let wq = alloc_dma(&self.device, 4096).map_err(|_| Mlx4Error::NoMemory)?;
+        let wq = alloc_dma(&self.device, WQ_PAGES * 4096).map_err(|_| Mlx4Error::NoMemory)?;
         let cq_buf = alloc_dma(&self.device, 4096).map_err(|_| Mlx4Error::NoMemory)?;
         let db_rec = alloc_dma(&self.device, 4096).map_err(|_| Mlx4Error::NoMemory)?;
         let rx_pool =
             alloc_dma(&self.device, RQ_N * RX_SLOT_LEN).map_err(|_| Mlx4Error::NoMemory)?;
-        let tx_pool =
-            alloc_dma(&self.device, SQ_N * TX_SLOT_LEN).map_err(|_| Mlx4Error::NoMemory)?;
+        let tx_pool = alloc_dma(&self.device, TX_SLOT_COUNT * TX_SLOT_LEN)
+            .map_err(|_| Mlx4Error::NoMemory)?;
 
         // Our object numbers sit at the first index past each resource's
         // firmware-reserved range (`QUERY_DEV_CAP`); the ICM tables were
@@ -1032,9 +1046,20 @@ impl Mlx4Eth {
             return Err(error);
         }
 
-        // QP (SQ+RQ in one page).
-        let qp_mtt = self.alloc_mtt(1);
-        self.write_mtt(qp_mtt, &[wq.dma_addr().raw()])?;
+        // A send doorbell names the QP, without a producer index. Firmware
+        // stops at the first software-owned block. Zero is the initial HW
+        // phase, so stamp every empty TXBB as Linux mlx4_en_start_port does.
+        for slot in 0..SQ_N {
+            // SAFETY: aligned first dword of an SQ block, before QP activation.
+            unsafe {
+                wq.cpu_mut_ptr_at::<u32>((slot * wqe::TXBB_SIZE) as u64)
+                    .write_volatile(u32::MAX);
+            }
+        }
+        let qp_mtt = self.alloc_mtt(WQ_PAGES as u64);
+        let pages: [u64; WQ_PAGES] =
+            core::array::from_fn(|i| wq.dma_addr_at((i * 4096) as u64).raw());
+        self.write_mtt(qp_mtt, &pages)?;
         let mut qp_ctx = qp::build_qp_context(&qp::QpEthParams {
             pd: u32::from(dc.reserved_pds),
             uar_index,
@@ -1081,10 +1106,6 @@ impl Mlx4Eth {
             &steering,
         )?;
 
-        // Larger-stride queue comes first (Linux mlx4_ib set_kernel_sq_size).
-        let sq_base = wq.cpu_ptr_at::<u8>(0) as u64;
-        let rq_base = wq.cpu_ptr_at::<u8>((SQ_N * (1 << LOG_SQ_STRIDE)) as u64) as u64;
-
         {
             let mut nic = self.nic_state.lock();
             nic.mac = mac;
@@ -1096,9 +1117,7 @@ impl Mlx4Eth {
             qp_number,
             cq_number,
             data_lkey,
-            _wq: wq,
-            sq_base,
-            rq_base,
+            wq,
             cq_buf,
             _eq: eq_buf,
             db_rec,
@@ -1187,46 +1206,39 @@ impl Mlx4Eth {
         if frame.len() > TX_SLOT_LEN {
             return Err(Mlx4Error::FrameTooLarge);
         }
-        let (slot, slot_cpu, slot_va, sq_slot, wqe_idx, own, qpn, sq_addr) = {
+        let (slot_cpu, slot_va, data_lkey, own, qpn, dst) = {
             let mut dp = self.datapath.lock();
             let dp = dp.as_mut().ok_or(Mlx4Error::NoDatapath)?;
             let slot = dp.tx_slots.claim().ok_or(Mlx4Error::TxSlotsExhausted)?;
             let slot_cpu = dp.tx_slot_cpu(slot);
             let slot_va = dp.tx_slot_va(slot);
             let wqe_idx = dp.sq_prod;
-            let sq_slot = (wqe_idx as usize) % SQ_N;
             let own = (wqe_idx & (1 << LOG_SQ_SIZE)) != 0;
-            let sq_addr = dp.sq_base + (sq_slot * (1 << LOG_SQ_STRIDE)) as u64;
             dp.sq_prod = dp.sq_prod.wrapping_add(1);
             dp.tx_slots.record(wqe_idx, slot);
             (
-                slot,
                 slot_cpu,
                 slot_va,
-                sq_slot,
-                wqe_idx,
+                dp.data_lkey,
                 own,
                 dp.qp_number,
-                sq_addr,
+                dp.sq_slot_cpu(wqe_idx),
             )
         };
-        let _ = (slot, sq_slot);
         // Copy the frame into its staging slot.
         // SAFETY: the slot is claimed (exclusively ours) and names
         // `TX_SLOT_LEN` coherent bytes; `frame.len() <= TX_SLOT_LEN`.
         unsafe {
             core::ptr::copy_nonoverlapping(frame.as_ptr(), slot_cpu, frame.len());
         }
-        let data_lkey = {
-            let dp = self.datapath.lock();
-            dp.as_ref().ok_or(Mlx4Error::NoDatapath)?.data_lkey
-        };
         let wqe = wqe::build_tx_wqe(own, false, slot_va, data_lkey, frame.len() as u32);
-        // Write the WQE into the SQ slot.
-        // SAFETY: `sq_addr` is the identity-mapped SQ-slot DMA address.
+        // Linux mlx4_en_build_dma_wqe publishes address and key before the
+        // scatter byte count. Publish the control ownership word last.
+        // SAFETY: TX holds exclusive publication rights to this coherent TXBB.
         unsafe {
-            let dst = sq_addr as *mut u8;
-            core::ptr::copy_nonoverlapping(wqe.as_ptr().add(4), dst.add(4), wqe.len() - 4);
+            core::ptr::copy_nonoverlapping(wqe.as_ptr().add(20), dst.add(20), wqe.len() - 20);
+            core::sync::atomic::fence(Ordering::Release);
+            core::ptr::copy_nonoverlapping(wqe.as_ptr().add(4), dst.add(4), 16);
             core::sync::atomic::fence(Ordering::Release);
             core::ptr::write_volatile(
                 dst.cast::<u32>(),
@@ -1240,7 +1252,6 @@ impl Mlx4Eth {
             wqe::SEND_DOORBELL_UAR_OFFSET,
             wqe::tx_doorbell_word(qpn),
         );
-        let _ = wqe_idx;
         Ok(())
     }
 
@@ -1261,17 +1272,19 @@ impl Mlx4Eth {
             let mut dp = self.datapath.lock();
             let dp = dp.as_mut().ok_or(Mlx4Error::NoDatapath)?;
             let rq_slot = slot % RQ_N;
-            let rq_addr = dp.rq_base + (rq_slot * (1 << LOG_RQ_STRIDE)) as u64;
+            // mlx4 places the larger-stride SQ first in the QP buffer.
+            let rq_addr = dp
+                .wq
+                .cpu_mut_ptr_at::<u8>((SQ_BYTES + (rq_slot << LOG_RQ_STRIDE)) as u64);
             let va = dp.rx_slot_va(slot);
             let lkey = dp.data_lkey;
             dp.rx_prod = dp.rx_prod.wrapping_add(1);
             (rq_addr, va, lkey, dp.rx_prod)
         };
         let wqe = wqe::build_rx_wqe(va, lkey, RX_SLOT_LEN as u32);
-        // SAFETY: `rq_addr` is the identity-mapped RQ-slot DMA address.
+        // SAFETY: rq_addr is the CPU view of the resident coherent RQ slot.
         unsafe {
-            let dst = rq_addr as *mut u8;
-            core::ptr::copy_nonoverlapping(wqe.as_ptr(), dst, wqe.len());
+            core::ptr::copy_nonoverlapping(wqe.as_ptr(), rq_addr, wqe.len());
         }
         fence(Ordering::SeqCst);
         // Bump the RX producer doorbell record (host memory).
@@ -1336,12 +1349,11 @@ impl Mlx4Eth {
                 }
             }
             if let Some(error) = cqe.error() {
-                let (mac, count) = {
+                let (mac, (count, report)) = {
                     let mut nic = self.nic_state.lock();
-                    (nic.mac, nic.count_cqe_error(cqe.is_send))
+                    (nic.mac, nic.count_cqe_error(cqe.is_send, error))
                 };
-                // Each direction logs at most 64 times over the port's lifetime.
-                if count.is_power_of_two() {
+                if report {
                     use core::fmt::Write as _;
                     let dir = if cqe.is_send { "TX" } else { "RX" };
                     let _ = writeln!(narf_console::Writer,
@@ -1352,7 +1364,24 @@ impl Mlx4Eth {
             if cqe.is_send {
                 let mut dp = self.datapath.lock();
                 if let Some(dp) = dp.as_mut() {
-                    dp.tx_slots.release(cqe.wqe_index);
+                    if dp.tx_slots.release(cqe.wqe_index).is_some() {
+                        // mlx4_en_process_tx_cq stamps the preceding TXBB
+                        // after the next WQE completes. Keep its old phase:
+                        // on the next lap hardware sees a software-owned block.
+                        let previous = u32::from(cqe.wqe_index.wrapping_sub(1));
+                        let stamp = if previous as usize & SQ_N != 0 {
+                            u32::MAX
+                        } else {
+                            0x7fff_ffff
+                        };
+                        // SAFETY: the completed block precedes this CQE and
+                        // cannot be republished while the datapath lock is held.
+                        unsafe {
+                            dp.sq_slot_cpu(previous)
+                                .cast::<u32>()
+                                .write_volatile(stamp.to_be());
+                        }
+                    }
                 }
             } else {
                 self.rx_complete(&cqe);

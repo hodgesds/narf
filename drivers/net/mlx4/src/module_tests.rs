@@ -53,6 +53,15 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
         assert_eq!(m.commands.iter().filter(|c| c.0 == 0xfff).count(), 33);
         assert!(m.freed > 33, "completed command mailboxes must be freed");
         assert!(m.rx.is_empty(), "empty CQ must not fabricate packets");
+        // A doorbell names only the QP. Hardware follows the ownership
+        // phase to find the end of the posted send descriptors.
+        let blocks = 1usize << ((m.qp_context[0x0a] >> 3) & 0x0f);
+        for slot in 0..blocks {
+            // SAFETY: the model owns the live SQ described by this QP.
+            let stamp = unsafe { ((m.wq_cpu + slot * 64) as *const u32).read() };
+            assert_eq!(stamp, u32::MAX, "unposted TX block {slot} is device-owned");
+        }
+        assert!(blocks - 16 > 2048 / 64, "SQ lacks prefetch headroom");
         assert!(m.mlx4_reset_done && m.mlx4_page_size_set);
         assert_eq!(
             m.catas_reads, 0,
@@ -88,7 +97,6 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
             hw::be32(&m.qp_context[0x10..]) << 8,
             "send doorbell must be written on the QP's non-EQ UAR page"
         );
-        // Linux SQ stride > RQ stride: SQ first, RQ at 16 * 64.
         // SAFETY: the test owns the model and its mapped DMA allocations; pointers and sizes refer to live buffers.
         let sq = unsafe { core::slice::from_raw_parts(m.wq_cpu as *const u8, 32) };
         assert_eq!(hw::be32(sq), 0xa);
@@ -100,8 +108,16 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
         let source = m.ptr(hw::be64(&sq[24..]));
         // SAFETY: the test owns the model and its mapped DMA allocations; pointers and sizes refer to live buffers.
         assert_eq!(unsafe { core::slice::from_raw_parts(source, 60) }, frame);
-        // SAFETY: the test owns the model and its mapped DMA allocations; pointers and sizes refer to live buffers.
-        let rq = unsafe { core::slice::from_raw_parts((m.wq_cpu + 1024) as *const u8, 16) };
+        // Follow the second QP MTT entry to the RQ, as the HCA does.
+        let offset =
+            (u64::from(m.qp_context[0xcb]) << 32) | u64::from(hw::be32(&m.qp_context[0xcc..]));
+        let entry = m.mtt_base + offset + 8;
+        let bus = m.icm[&(entry & !4095)] + (entry & 4095);
+        // SAFETY: the model owns the mapped MTT and receive queue pages.
+        let pte = unsafe { m.ptr(bus).cast::<u64>().read_unaligned() }.to_be();
+        assert_eq!(pte & 1, 1, "RQ translation must be present");
+        // SAFETY: the translated page contains the first receive WQE.
+        let rq = unsafe { core::slice::from_raw_parts(m.ptr(pte & !1), 16) };
         let rx = m.ptr(hw::be64(&rq[8..]));
         let db = m.ptr(hw::be64(&m.qp_context[0xa0..]));
         assert_eq!(
@@ -153,6 +169,39 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
         let db = m.ptr(hw::be64(&m.qp_context[0xa0..]));
         // SAFETY: the model owns the mapped 4-byte receive doorbell.
         assert_eq!(unsafe { u32::from_be(db.cast::<u32>().read()) }, 34);
+    }
+    // Drive both SQ phases and wrap the CQ while keeping all 16 staging
+    // buffers in use. Check the publication boundary seen by prefetch.
+    for done in 1..=129u16 {
+        let ci = usize::from(done) + 2; // CQEs 0..2 above included two receives.
+        {
+            let m = hw::MODEL.lock().unwrap();
+            // SAFETY: one aligned live CQE in the model's 128-entry ring.
+            let cqe = unsafe {
+                core::slice::from_raw_parts_mut((m.cq_cpu + (ci % 128) * 32) as *mut u8, 32)
+            };
+            cqe.fill(0);
+            cqe[24..26].copy_from_slice(&done.to_be_bytes());
+            cqe[31] = 0x40 | (ci & 128) as u8;
+        }
+        assert_eq!(hw::poll(1), 0);
+        assert_eq!(hw::transmit(1, &frame), 0);
+        let m = hw::MODEL.lock().unwrap();
+        let owner_opcode = |index: usize| {
+            // SAFETY: one aligned TXBB in the live 64-entry send queue.
+            unsafe { u32::from_be(((m.wq_cpu + (index % 64) * 64) as *const u32).read()) }
+        };
+        let phase = |index: usize| ((index as u32 >> 6) & 1) << 31;
+        let posted = usize::from(done) + 16;
+        assert_eq!(owner_opcode(posted), phase(posted) | 0xa);
+        let next = posted + 1;
+        assert_ne!(
+            owner_opcode(next) & (1 << 31),
+            phase(next),
+            "unposted WQE became visible"
+        );
+        let previous = usize::from(done) - 1;
+        assert_eq!(owner_opcode(previous), phase(previous) | 0x7fff_ffff);
     }
     // Fresh model HCR after previous completed toggle: cold interface at zero.
     for (token, stuck, stale) in [(2, true, false), (3, false, true)] {

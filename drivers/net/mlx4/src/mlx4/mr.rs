@@ -39,8 +39,7 @@ use super::wire::{put_be32, put_be64};
 
 // ── MPT flag bits ─────────────────────────────────────────────────────────────
 
-/// Software-owns flag: firmware treats this MPT entry as not yet activated
-/// when these four bits (28..31) are all set.
+/// Software-owned MPT in the input to SW2HW_MPT (Linux mlx4_mr_enable).
 pub const MLX4_MPT_FLAG_SW_OWNS: u32 = 0xf << 28;
 
 /// Memory I/O flag: marks the region as an MMIO bar mapping.
@@ -139,13 +138,14 @@ pub fn build_mpt(p: &MptParams) -> [u8; MPT_ENTRY_LEN] {
     let mut b = [0u8; MPT_ENTRY_LEN];
 
     // flags @0x00
-    let flags = MLX4_MPT_FLAG_MIO
+    let flags = MLX4_MPT_FLAG_SW_OWNS
+        | MLX4_MPT_FLAG_MIO
         | MLX4_MPT_FLAG_REGION
         | p.access
         | if p.physical {
             MLX4_MPT_FLAG_PHYSICAL
         } else {
-            MLX4_MPT_FLAG_SW_OWNS
+            0
         };
     put_be32(&mut b, 0x00, flags);
 

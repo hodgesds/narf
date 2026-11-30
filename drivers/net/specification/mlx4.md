@@ -62,6 +62,14 @@ the CQE (byte count + IP/TCP/UDP checksum status), mirror a copy to the
 frame ring, deliver to the stack, repost the slot. `NicCaps::RX_CSUM` advertised; the RX checksum fast path marks `RxMeta::csum_l4` when
 the CQE reports an IP-OK TCP/UDP frame whose folded checksum is `0xffff`.
 
+The send ring has 64 blocks of 64 bytes and up to 16 outstanding one-block
+sends. This leaves the HCA's 2 KiB plus one block of prefetch headroom.
+All empty blocks start with the software-owned `0xffffffff` stamp. Each
+completion stamps the preceding block in its retired phase, following
+Linux `mlx4_en_process_tx_cq`. Both pages of the combined SQ/RQ buffer
+have MTT entries. Send publication writes the data segment address and key,
+then the byte count, then the owner/opcode, before ringing the doorbell.
+
 ## Test coverage (`src/mlx4/tests.rs`, group `drivers/net/mlx4`)
 
 The kernel wire-format tests cover:
@@ -123,12 +131,13 @@ paths instead of 44, shifting the queue/translation fields. The corrected
 encoder passes a regression that fails on the old layout; physical QP
 acceptance and traffic still require validation.
 
-The following still require confirmation on a ConnectX-3 card at boot
-(QEMU cannot exercise them):
-
-- Physical validation of the QP layout fix, port activation and
-  bidirectional traffic. The preceding EQ/CQ creation now succeeds.
-- Live TCP/UDP throughput (the follow-on performance pass).
+Boot 0010 activated the QP and port and recorded inbound traffic.
+The first reported TX error was a flushed request (syndrome `0x05`) at
+WQE 1. The disk log recorded at least 64 flushes and the gateway
+neighbour on the Mellanox interface entered FAILED. Bidirectional traffic
+and live TCP/UDP throughput still require a physical boot with the corrected
+SQ ownership and headroom. Runtime recovery from a QP fault would require
+quiescing both directions, tearing down queues and restarting the port.
 
 ## Module interface and bounded waits
 

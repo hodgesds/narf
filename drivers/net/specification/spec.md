@@ -990,8 +990,9 @@ system wake requires the platform's verified route. See [RTL8125](rtl8125.md)
 for revision details, failure semantics and hardware qualification limits.
 
 ConnectX-3 retains per-port TX and RX error-completion totals in
-`NicCachedState`. Each direction reports the first error and power-of-two
-counts in the kernel log, with the CQ, WQE and firmware error syndromes.
+`NicCachedState`. Each direction retains its first non-flush fault and
+reports it even after earlier flushed requests. The kernel log includes
+the CQ, WQE and firmware syndromes for that fault and for power-of-two error counts.
 
 ConnectX-3 uses onboard flash firmware plus paged host context memory,
 not an external firmware file; see [mlx4](mlx4.md) for command and memory

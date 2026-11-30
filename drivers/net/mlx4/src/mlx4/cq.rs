@@ -34,6 +34,8 @@ pub const CQE_IS_SEND_MASK: u8 = 0x40;
 /// Opcode occupies the low 5 bits; `0x1e` flags an error completion.
 pub const CQE_OPCODE_MASK: u8 = 0x1f;
 pub const CQE_OPCODE_ERROR: u8 = 0x1e;
+/// Already queued work flushed after a QP error or teardown.
+pub const SYNDROME_WR_FLUSH_ERR: u8 = 0x05;
 
 // ── Ethernet RX checksum status bits (status be16 at 0x10) ─────────
 

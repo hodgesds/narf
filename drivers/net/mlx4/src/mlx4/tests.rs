@@ -249,6 +249,7 @@ fn smoke_mlx4_mpt_layout() -> TestResult {
         physical: true,
     });
     let flags = wire::get_be32(&m, 0x00);
+    check!(flags >> 28 == 0xf, "physical MPT must start software-owned");
     check!(flags & mr::MLX4_MPT_FLAG_MIO != 0, "MIO not set");
     check!(flags & mr::MLX4_MPT_FLAG_REGION != 0, "REGION not set");
     check!(
@@ -353,13 +354,31 @@ fn smoke_mlx4_cqe_error_syndromes() -> TestResult {
                 }),
             "wrong CQE error layout"
         );
+        let flush = cqe.error().unwrap();
         check!(
-            port.count_cqe_error(cqe.is_send) == 1,
-            "first error on this queue"
+            port.count_cqe_error(is_send, flush) == (1, true),
+            "first flush"
+        );
+        check!(
+            port.count_cqe_error(is_send, flush) == (2, true),
+            "second flush"
+        );
+        let fault = cq::CqeError {
+            syndrome: 4,
+            vendor_syndrome: 0x42,
+        };
+        check!(
+            port.count_cqe_error(is_send, fault) == (3, true),
+            "first non-flush syndrome suppressed"
+        );
+        port.count_cqe_error(is_send, flush);
+        check!(
+            port.count_cqe_error(is_send, fault) == (5, false),
+            "repeated non-flush syndrome bypassed rate limiting"
         );
     }
     check!(
-        port.rx_cqe_errors == 1 && port.tx_cqe_errors == 1,
+        port.rx_cqe_errors == 5 && port.tx_cqe_errors == 5,
         "error totals crossed directions"
     );
     for normal in [0, 0x40 | 0x0a, 0x80] {
