@@ -250,10 +250,23 @@ jobs:
   # `clippy_crates` is empty) — direct `needs:` would silently skip
   # every test job on exactly that change, including the main oracle.
   # The aggregator runs under `if: always()` and treats a skipped lint
-  # job as OK while failing on a failed/cancelled one; the test jobs
-  # themselves carry no `if: always()` and skip on a failed gate by
-  # plain `needs:` semantics. `fmt` never skips (no `if:`), so it is
-  # always a real result.
+  # job as OK while failing on a failed/cancelled one. `fmt` never
+  # skips (no `if:`), so it is always a real result.
+  #
+  # The aggregator alone does NOT shield the test jobs. A job-level
+  # `if:` with no status function carries an implicit `success()`,
+  # which is false when ANY job in the `needs` chain was skipped —
+  # including a skipped lint job that is only an ancestor through
+  # lint-gate. Push runs 46432715841 (@ 56012cc) and 46523204650
+  # (@ 58a91e6) proved it: `clippy-host` skipped (no host crates
+  # changed), lint-gate succeeded, yet every test job skipped. So
+  # each test job below carries an explicit `if: !cancelled() &&
+  # needs.lint-gate.result == 'success' && ...` instead of relying
+  # on implicit `success()`: a lint failure still skips the tests
+  # (fail-fast preserved), a skipped lint job does not, and
+  # `!cancelled()` keeps a cancelled run from starting new test
+  # jobs. musl-demo checks `needs.musl-build.result` (it needs
+  # musl-build, not lint-gate directly).
   lint-gate:
     name: lint gate (fmt + clippy)
     needs: [fmt, clippy-kernel, clippy-host]
@@ -297,7 +310,7 @@ jobs:
   boot-smoke:
     name: boot-smoke / ${{ matrix.arch }}
     needs: [changes, lint-gate]
-    if: needs.changes.outputs.run_boot_smoke == 'true'
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_boot_smoke == 'true' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -418,7 +431,7 @@ jobs:
   musl-build:
     name: musl-demo build (x86_64)
     needs: [changes, lint-gate]
-    if: needs.changes.outputs.run_musl_demo == 'true'
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_musl_demo == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
@@ -461,7 +474,7 @@ jobs:
   musl-demo:
     name: musl-demo / ${{ matrix.group }}
     needs: [changes, musl-build]
-    if: needs.changes.outputs.run_musl_demo == 'true'
+    if: ${{ !cancelled() && needs.musl-build.result == 'success' && needs.changes.outputs.run_musl_demo == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -510,7 +523,7 @@ jobs:
   net-smoke:
     name: net-smoke (x86_64, off-box serving)
     needs: [changes, lint-gate]
-    if: needs.changes.outputs.run_net_smoke == 'true'
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_net_smoke == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -759,7 +772,7 @@ jobs:
   kernel-test:
     name: kernel-test (${{ matrix.arch }})
     needs: [changes, lint-gate]
-    if: needs.changes.outputs.run_kernel_test == 'true'
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_kernel_test == 'true' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -1042,7 +1055,7 @@ jobs:
   kernel-test-gpu:
     name: kernel-test (gpu) / ${{ matrix.arch }}
     needs: [changes, lint-gate]
-    if: needs.changes.outputs.run_gpu_tests == 'true'
+    if: ${{ !cancelled() && needs.lint-gate.result == 'success' && needs.changes.outputs.run_gpu_tests == 'true' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
