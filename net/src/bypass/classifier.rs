@@ -510,6 +510,13 @@ pub fn install_xdp<M: CapType>(
     Ok(())
 }
 
+/// Whether a program is attached to `iface` — what a native-XDP driver
+/// reads where Linux tests `dev->xdp_prog` (ring layout, the XDP receive
+/// path, its per-queue XDP counters). Lock-free when nothing is attached.
+pub fn xdp_attached(iface: &str) -> bool {
+    XDP_ANY.load(Ordering::Relaxed) && XDP_PROGS.lock().iter().any(|(n, _)| n == iface)
+}
+
 /// Detach any program on `iface`. Returns whether one was removed.
 pub fn remove_xdp<M: CapType>(cap: &Cap<M, Grant>, iface: &str) -> Result<bool, ClassifyError> {
     require_attach_cap::<M>()?;
