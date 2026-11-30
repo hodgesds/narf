@@ -215,8 +215,7 @@ impl HwOps for HwAtlA0 {
         llh::reg_tx_dma_debug_ctl_set(hw, TX_DMA_DEBUG_CTL_SET);
         llh::reg_tx_dma_debug_ctl_set(hw, TX_DMA_DEBUG_CTL_CLEAR);
 
-        // PORT(life): hw_atl_a0_hw_qos_set. PORT(data): hw_atl_a0_hw_rss_set,
-        // hw_atl_a0_hw_rss_hash_set.
+        // PORT(life): hw_atl_a0_hw_qos_set.
         let rss = hw.cfg.aq_rss;
         let _ = self.hw_rss_set(hw, &rss);
         let _ = self.hw_rss_hash_set(hw, &rss);
@@ -414,15 +413,20 @@ impl HwOps for HwAtlA0 {
     fn hw_interrupt_moderation_set(&self, hw: &mut AqHw) -> AqResult {
         hw_atl_a0_hw_interrupt_moderation_set(hw)
     }
-    /// `hw_atl_a0_hw_rss_set`.
-    // PORT(data).
-    fn hw_rss_set(&self, _hw: &mut AqHw, _rss: &AqRssParameters) -> AqResult {
-        Ok(())
+    /// `hw_atl_a0_hw_rss_set`: the B0 algorithm over
+    /// `HW_ATL_A0_RSS_REDIRECTION_MAX` 3-bit entries (both are 64 x 3).
+    fn hw_rss_set(&self, hw: &mut AqHw, rss: &AqRssParameters) -> AqResult {
+        const _: () = assert!(
+            HW_ATL_A0_RSS_REDIRECTION_MAX
+                == crate::hw_atl::b0_internal::HW_ATL_B0_RSS_REDIRECTION_MAX
+                && HW_ATL_A0_RSS_REDIRECTION_BITS
+                    == crate::hw_atl::b0_internal::HW_ATL_B0_RSS_REDIRECTION_BITS
+        );
+        crate::hw_atl::b0::rss::hw_atl_b0_hw_rss_set(hw, rss)
     }
-    /// `hw_atl_a0_hw_rss_hash_set`.
-    // PORT(data).
-    fn hw_rss_hash_set(&self, _hw: &mut AqHw, _rss: &AqRssParameters) -> AqResult {
-        Ok(())
+    /// `hw_atl_a0_hw_rss_hash_set` (the B0 body).
+    fn hw_rss_hash_set(&self, hw: &mut AqHw, rss: &AqRssParameters) -> AqResult {
+        crate::hw_atl::b0::rss::hw_atl_b0_hw_rss_hash_set(hw, rss)
     }
 
     fn hw_get_regs(&self, hw: &mut AqHw, caps: &AqHwCaps, regs: &mut [u32]) -> AqResult {
