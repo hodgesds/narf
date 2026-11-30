@@ -16,9 +16,8 @@ use narf_io::{alloc_coherent, register_with_cap, DmaBuffer};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
 
-use crate::blk_mq::{submit_async, BlkOp};
+use crate::blk_mq::{submit_async, BlkOp, Outcome, Req};
 
-static PEAK: AtomicUsize = AtomicUsize::new(0);
 static FAILURES: AtomicUsize = AtomicUsize::new(0);
 /// First failing step of the integrity smoke: 1 write, 2 read, 3 data,
 /// 4 cap resolve.
@@ -116,13 +115,11 @@ fn smoke_vblk_mq_concurrent_integrity_qemu() -> TestResult {
     }
     // SAFETY: APIC initialised; the queue's MSI lands in our IDT vector.
     unsafe { narf_arch::enable_interrupts() };
-    PEAK.store(0, Ordering::Release);
     FAILURES.store(0, Ordering::Release);
     FIRST_FAIL.store(0, Ordering::Release);
     let mut futs: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = Vec::new();
     for i in 0..N {
         let sync = Arc::clone(&sync);
-        let queue = Arc::clone(&queue);
         futs.push(Box::pin(async move {
             let seed = (i as u8).wrapping_mul(5).wrapping_add(1);
             let lba = 32 + (i as u64) * BLOCKS as u64;
@@ -148,21 +145,16 @@ fn smoke_vblk_mq_concurrent_integrity_qemu() -> TestResult {
                     note_fail(1);
                 }
                 ok &= w.result.is_ok();
-                let r = sync.submit(BlockRequest {
-                    op: BlockOp::Read,
-                    lba,
-                    blocks: BLOCKS,
-                    buffer: rcap.derive().expect("derive"),
-                    qos: QosHint::Latency,
-                    user_tag: i as u64,
-                });
-                let mut r = core::pin::pin!(r);
-                let c = core::future::poll_fn(|cx| {
-                    let p = r.as_mut().poll(cx);
-                    PEAK.fetch_max(queue.in_flight(), Ordering::AcqRel);
-                    p
-                })
-                .await;
+                let c = sync
+                    .submit(BlockRequest {
+                        op: BlockOp::Read,
+                        lba,
+                        blocks: BLOCKS,
+                        buffer: rcap.derive().expect("derive"),
+                        qos: QosHint::Latency,
+                        user_tag: i as u64,
+                    })
+                    .await;
                 if c.result.is_err() {
                     note_fail(2);
                 }
@@ -202,9 +194,63 @@ fn smoke_vblk_mq_concurrent_integrity_qemu() -> TestResult {
             _ => "a task's read buffer cap did not resolve",
         });
     }
-    if PEAK.load(Ordering::Acquire) < 2 {
+    if queue.in_flight() != 0 {
+        return TestResult::Fail("requests left in flight");
+    }
+    // Deterministic overlap probe (#2658): the old PEAK sample could only
+    // observe overlap if the device was slower than the guest's poll loop,
+    // which aarch64 TCG routinely is not — the device finished each 4 KiB
+    // request before the next task was polled, so at most one request was
+    // ever outstanding at a sample point. Instead, post two reads
+    // back-to-back with interrupts masked: no completion path can run
+    // between the posts, so both must be in flight at once regardless of
+    // device-vs-guest speed.
+    let Some(mq) = crate::blk_pci::with_controller(|c| Arc::clone(c.mq())) else {
+        return TestResult::Fail("no virtio-blk controller for overlap probe");
+    };
+    let Some(slot_a) = mq.try_alloc_slot(None) else {
+        return TestResult::Fail("overlap probe could not allocate a slot");
+    };
+    let Some(slot_b) = mq.try_alloc_slot(None) else {
+        mq.release_slot_unused(slot_a);
+        return TestResult::Fail("overlap probe could not allocate a second slot");
+    };
+    let (Ok(buf_a), Ok(buf_b)) = (
+        alloc_coherent(512, DomainId::DRIVER_0),
+        alloc_coherent(512, DomainId::DRIVER_0),
+    ) else {
+        mq.release_slot_unused(slot_a);
+        mq.release_slot_unused(slot_b);
+        return TestResult::Fail("overlap probe buffer allocation failed");
+    };
+    let Ok(id_a) = mq.post(slot_a, BlkOp::Read, 32, Some(Arc::new(buf_a)), 512) else {
+        // `post` already reaped the slot on its failure paths.
+        mq.release_slot_unused(slot_b);
+        return TestResult::Fail("overlap probe could not post the first read");
+    };
+    let req_a = Req::new(Arc::clone(&mq), id_a);
+    let Ok(id_b) = mq.post(slot_b, BlkOp::Read, 32, Some(Arc::new(buf_b)), 512) else {
+        drop(req_a);
+        return TestResult::Fail("overlap probe could not post the second read");
+    };
+    let req_b = Req::new(Arc::clone(&mq), id_b);
+    if mq.in_flight() < 2 {
+        drop(req_a);
+        drop(req_b);
         return TestResult::Fail("never more than one request in flight");
     }
+    // SAFETY: counterpart to the disable above; the ISR may now reap the
+    // probe requests, which `wait_sync` observes.
+    unsafe { narf_arch::enable_interrupts() };
+    let Outcome::Completed { status: status_a } = req_a.wait_sync();
+    let Outcome::Completed { status: status_b } = req_b.wait_sync();
+    if crate::blk_mq::ok(status_a).is_err() || crate::blk_mq::ok(status_b).is_err() {
+        // SAFETY: restore the masked state this test found on entry.
+        unsafe { narf_arch::disable_interrupts() };
+        return TestResult::Fail("overlap probe read completed with an error");
+    }
+    // SAFETY: restore the masked state this test found on entry.
+    unsafe { narf_arch::disable_interrupts() };
     if queue.in_flight() != 0 {
         return TestResult::Fail("requests left in flight");
     }
