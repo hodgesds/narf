@@ -297,6 +297,9 @@ struct Model {
     /// `frames.len()` when each WTBL clear was issued, to order it
     /// against the MCU commands around it.
     wtbl_clear_marks: Vec<usize>,
+    /// The Protected bit of every station data frame on the management
+    /// path (EAPOL), in submission order.
+    eapol_protection: Vec<bool>,
     clc_result: bool,
     packets: VecDeque<Vec<u8>>,
     scan_stall: bool,
@@ -466,6 +469,7 @@ impl Model {
             wtbl_stall: false,
             wtbl_clears: Vec::new(),
             wtbl_clear_marks: Vec::new(),
+            eapol_protection: Vec::new(),
             clc_result: false,
             packets: VecDeque::new(),
             scan_stall: false,
@@ -1128,6 +1132,25 @@ impl Backend for Model {
         rate: crate::mt7921::association::LegacyRate,
     ) -> Result<(), Error> {
         self.check()?;
+        // A Protected data frame (EAPOL once the PTK is installed) is
+        // encrypted by the hardware with the WCID's key; what the AP takes
+        // after its decrypt is the plaintext frame. Record the request and
+        // keep the decrypted view for the log and the fixture AP.
+        let decrypted;
+        let frame = if frame.first().is_some_and(|fc| fc & 0x0c == 0x08) {
+            let protected = frame.get(1).is_some_and(|flags| flags & 0x40 != 0);
+            self.eapol_protection.push(protected);
+            if protected {
+                let mut copy = frame.to_vec();
+                copy[1] &= !0x40;
+                decrypted = copy;
+                &decrypted[..]
+            } else {
+                frame
+            }
+        } else {
+            frame
+        };
         self.tx_vifs.push(vif.index());
         self.management_rates.push(rate.hardware());
         self.frames.push((false, frame.to_vec()));

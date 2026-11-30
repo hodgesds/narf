@@ -1347,11 +1347,20 @@ impl<B: Backend> Session<B> {
                         true,
                     ),
                 };
-                self.send_management(
-                    &wrap_eapol_frame(info.capabilities.mac, peer, &reply),
-                    u16::from(self.station.link.peer()),
-                )
-                .await?;
+                // mac80211 `ieee80211_tx_h_select_key`: with a PTK installed
+                // every frame to the AP, EAPOL included, takes it (only
+                // userspace's DONT_ENCRYPT opts out), and
+                // `ieee80211_tx_set_protected` marks the header; mt76 sets
+                // MT_TXD3_PROTECT_FRAME and the hardware encrypts with the
+                // peer WCID's key. A rekey's 2/4 and 4/4 therefore go out
+                // under the old PTK, which is replaced only after 4/4
+                // completes; the Group Key Handshake's 2/2 under the PTK.
+                let mut frame = wrap_eapol_frame(info.capabilities.mac, peer, &reply);
+                if security.ptk_installed {
+                    frame[1] |= 0x40;
+                }
+                self.send_management(&frame, u16::from(self.station.link.peer()))
+                    .await?;
                 if let Some(tk) = tk {
                     let record = if crate::mt7921::mlo::is_connac3(info) {
                         crate::mt7921::association::pairwise_key_record_uni_on(

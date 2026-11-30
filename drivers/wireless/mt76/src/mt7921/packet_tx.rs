@@ -66,12 +66,15 @@ pub(super) fn management_on(
     }
     let subtype = u32::from((fc >> 4) & 15);
     let multicast = frame[4] & 1 != 0;
-    // A unicast management frame with the Protected bit is a PMF robust
-    // frame for the installed PTK: mt76_connac2_mac_write_txwi sets
+    // A unicast frame with the Protected bit takes the peer WCID's installed
+    // PTK: mt76_connac2_mac_write_txwi / mt7925_mac_write_txwi set
     // MT_TXD3_PROTECT_FRAME (bit 1) whenever mac80211 selected a hardware
-    // key. Native data here (EAPOL) is never pre-protected.
+    // key (`ieee80211_tx_h_select_key`), and with no GENERATE_IV key flag
+    // the hardware inserts the CCMP header and MIC. That is a PMF robust
+    // management frame, or EAPOL sent once the PTK is installed. A group
+    // frame never names a pairwise key.
     let protected = fc & 0x4000 != 0;
-    if protected && (multicast || !is_mgmt) {
+    if protected && multicast {
         return Err(Error::Bounds);
     }
     // mt76_connac2_mac_write_txwi_80211: ADDBA needs its target

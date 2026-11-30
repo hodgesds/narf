@@ -845,6 +845,77 @@ kernel_test_in!(
     mt76_wmm_rekey_reply_cannot_restore_authority_after_policy_loss
 );
 
+/// mac80211 `ieee80211_tx_h_select_key` takes the PTK for every frame to
+/// the AP once it is installed, EAPOL included: the initial 4-way
+/// handshake's 2/4 and 4/4 go out in the clear (no PTK yet), a rekey's 2/4
+/// with the Protected bit (MT_TXD3_PROTECT_FRAME, hardware CCMP under the
+/// old PTK). The TXD of a protected unicast data frame sets PROTECT_FRAME;
+/// a group one is refused.
+fn mt76_eapol_after_the_ptk_is_installed_is_protected() -> TestResult {
+    let (mut session, bss) = prepared(true, true);
+    if run(session.associate_station(&bss, b"narf", security(true), test_permission(), &[]))
+        != Ok(42)
+    {
+        return TestResult::Fail("EAPOL protection fixture join");
+    }
+    if session.backend.eapol_protection.len() < 2
+        || session.backend.eapol_protection.iter().any(|&p| p)
+    {
+        return TestResult::Fail("initial 4-way handshake EAPOL was protected");
+    }
+    session.backend.access_point = None;
+    let mut m1 = narf_wireless::eapol::KeyFrame::empty(16);
+    m1.key_information = 2 | (1 << 3) | (1 << 7);
+    m1.key_length = 16;
+    m1.replay_counter = 7;
+    m1.key_nonce = [0x56; 32];
+    session
+        .backend
+        .packets
+        .push_back(descriptor(&ap_eapol_frame(OWN, AP, &m1.into_eapol())));
+    if session.receive_ethernet() != Ok(None) || !session.keys_pending() {
+        return TestResult::Fail("rekey M1 was not retained");
+    }
+    let sent = session.backend.eapol_protection.len();
+    let before = session.backend.frames.len();
+    if run(session.service_keys()).is_err()
+        || session.backend.eapol_protection.len() != sent + 1
+        || session.backend.eapol_protection.last() != Some(&true)
+        || !session.backend.frames[before..]
+            .iter()
+            .any(|(_, frame)| extract_eapol(frame).is_some())
+    {
+        return TestResult::Fail("rekey 2/4 was not sent under the installed PTK");
+    }
+    let mut frame = wrap_eapol_frame(OWN, AP, &[2, 3, 0, 0]);
+    frame[1] |= 0x40;
+    let protected = crate::mt7921::packet_tx::management(
+        &frame,
+        0x1000,
+        1,
+        1,
+        crate::mt7921::association::LegacyRate::ONE_MBPS,
+    );
+    frame[4] |= 1;
+    if !protected.is_ok_and(|txd| txd[12] & 2 != 0)
+        || crate::mt7921::packet_tx::management(
+            &frame,
+            0x1000,
+            1,
+            1,
+            crate::mt7921::association::LegacyRate::ONE_MBPS,
+        )
+        .is_ok()
+    {
+        return TestResult::Fail("protected EAPOL TXD lacks PROTECT_FRAME or group was admitted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/wmm",
+    mt76_eapol_after_the_ptk_is_installed_is_protected
+);
+
 fn mt76_wmm_teardown_retires_host_grant_before_cancelled_or_uncertain_cleanup() -> TestResult {
     for cancel in [false, true] {
         let (mut session, bss) = prepared(true, true);
