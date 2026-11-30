@@ -1780,6 +1780,7 @@ dependencies = [
  "narf-driver-macros",
  "narf-driver-runtime",
  "narf-drivers",
+ "narf-drivers-hwmon",
  "narf-drivers-net-core",
  "narf-firmware",
  "narf-interrupts",

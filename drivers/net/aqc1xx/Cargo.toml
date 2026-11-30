@@ -24,7 +24,7 @@ default = ["builtin"]
 builtin = [
     "dep:narf-drivers-net-core", "dep:narf-acpi", "dep:narf-aml", "dep:narf-arch", "dep:narf-bus",
     "dep:narf-capabilities", "dep:narf-console", "dep:narf-driver-runtime",
-    "dep:narf-drivers", "dep:narf-firmware", "dep:narf-interrupts",
+    "dep:narf-drivers", "dep:narf-drivers-hwmon", "dep:narf-firmware", "dep:narf-interrupts",
     "dep:narf-io", "dep:narf-ipc", "dep:narf-kernel-test", "dep:narf-lib",
     "dep:narf-memory", "dep:narf-net", "dep:narf-scheduler", "dep:narf-time",
 ]
@@ -41,6 +41,8 @@ narf-capabilities = { path = "../../../capabilities", optional = true }
 narf-console      = { path = "../../../console", optional = true }
 narf-driver-runtime = { path = "../../runtime", optional = true, default-features = false, features = ["kernel"] }
 narf-drivers      = { path = "../..", optional = true }
+# `aq_drvinfo.c` registers the PHY / MAC temperature sensors.
+narf-drivers-hwmon = { path = "../../hwmon", optional = true }
 narf-firmware     = { path = "../../../firmware", optional = true }
 narf-interrupts   = { path = "../../../interrupts", optional = true }
 narf-io           = { path = "../../../io", optional = true }
