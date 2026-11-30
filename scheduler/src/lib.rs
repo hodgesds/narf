@@ -145,11 +145,12 @@ pub use eevdf::EevdfScheduler;
 pub use numa::{clear_task_mems_allowed, set_task_mems_allowed, task_mems_allowed, ALL_NUMA_NODES};
 pub(crate) use policy::policy_wants_tick;
 pub use policy::{
-    active_quantum_unit, cpu_state, current_scheduler_name, current_scheduler_quantum_unit,
-    install_scheduler, set_default_policy, ClassScheduler, CpuIdleMeta, CpuLoad, CpuSchedContext,
-    CpuState, CpuStateChange, CurrentTask, DispatchReason, FifoScheduler, PriorityScheduler,
-    QuantumUnit, RunQueue, SchedPolicy, SchedRow, Scheduler, SchedulerError, TaskDequeueReason,
-    TaskEnqueueReason, TaskHandle, TaskMeta, TaskQueueEvent, TaskRuntime, WakeReason,
+    active_quantum_unit, cpu_state, current_scheduler_is_class, current_scheduler_name,
+    current_scheduler_quantum_unit, install_scheduler, set_default_policy, ClassScheduler,
+    CpuIdleMeta, CpuLoad, CpuSchedContext, CpuState, CpuStateChange, CurrentTask, DispatchReason,
+    FifoScheduler, PriorityScheduler, QuantumUnit, RunQueue, SchedPolicy, SchedRow, Scheduler,
+    SchedulerError, TaskDequeueReason, TaskEnqueueReason, TaskHandle, TaskMeta, TaskQueueEvent,
+    TaskRuntime, WakeReason,
 };
 pub use priority::{Priority, SchedClass, SmtSharePolicy, WorkKind};
 pub use stackful::{preempt_count, preempt_disable, PreemptGuard};

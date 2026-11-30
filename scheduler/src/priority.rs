@@ -65,6 +65,21 @@ impl SchedClass {
             _ => Self::Default,
         }
     }
+
+    /// Canonical lowercase name, matching the boot-arg spellings and the
+    /// `UserPolicy` mapping. Diagnostics (debugfs `sched/classes`) spell
+    /// the classes a policy dispatches with this; previously no name
+    /// mapping existed anywhere in the tree.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Batch => "batch",
+            Self::Default => "default",
+            Self::Interactive => "interactive",
+            Self::Realtime => "realtime",
+        }
+    }
 }
 
 /// Nice-style priority within a scheduling class. `0` is the default;
