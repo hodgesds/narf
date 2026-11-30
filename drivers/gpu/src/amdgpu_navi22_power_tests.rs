@@ -76,10 +76,15 @@ fn navi22_power_snapshot_reports_transitions_once() -> TestResult {
     {
         return TestResult::Fail("failed refresh must retain the last sample");
     }
-    let (_, e) = update(Some(s), sample(Err(smu::Error::Timeout), true));
-    if e.failed.is_some() {
+    let (s, e) = update(Some(s), sample(Err(smu::Error::TelemetryPending), true));
+    if e.failed.is_some() || e.resumed {
         return TestResult::Fail("repeated failure reported twice");
     }
+    let (s, e) = update(Some(s), sample(Ok(telemetry(70, 0)), true));
+    assert!(e.resumed);
+    assert_eq!(s.samples, 5);
+    let (_, e) = update(Some(s), sample(Ok(telemetry(71, 0)), true));
+    assert!(!e.resumed);
     TestResult::Pass
 }
 kernel_test_in!(
@@ -173,6 +178,7 @@ fn navi22_hwmon_failed_refresh_and_recovery() -> TestResult {
     let (good, _) = update(None, sample(Ok(telemetry(73, 0)), true));
     for (cause, errno) in [
         (smu::Error::Timeout, FsError::TransferTimedOut),
+        (smu::Error::TelemetryPending, FsError::TransferTimedOut),
         (smu::Error::Rejected(0xfd), FsError::InvalidData),
         (smu::Error::Busy, FsError::Busy),
         (smu::Error::DeviceGone, FsError::NoDevice),

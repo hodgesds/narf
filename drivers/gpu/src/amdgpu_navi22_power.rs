@@ -70,6 +70,8 @@ pub(crate) struct Events {
     pub software_shutdown: bool,
     /// The first failed refresh after a success (or at start).
     pub failed: Option<smu::Error>,
+    /// The first fresh sample following a failed refresh.
+    pub resumed: bool,
 }
 
 /// Fold one refresh into the published state.
@@ -92,6 +94,7 @@ pub(crate) fn update(previous: Option<Snapshot>, sample: Sample) -> (Snapshot, E
         events.software_shutdown = hot(Some(new), &limits) && !hot(old, &limits);
     }
     if let Ok(new) = sample.telemetry {
+        events.resumed = previous.is_some_and(|p| p.error.is_some());
         let before = old.map_or(0, |t| t.metrics.throttlers);
         events.started = new.metrics.throttlers & !before;
         events.stopped = before & !new.metrics.throttlers;
@@ -158,6 +161,9 @@ fn report(snapshot: &Snapshot, events: Events) {
     if let Some(error) = events.failed {
         let _ = writeln!(w, "amdgpu: navi22 PMFW telemetry failed: {error:?}");
     }
+    if events.resumed {
+        let _ = writeln!(w, "amdgpu: navi22 PMFW telemetry resumed");
+    }
 }
 
 /// Fold one sample into the published snapshot and log transitions.
@@ -184,7 +190,7 @@ pub(crate) fn publish_sample(owner_epoch: u64, result: Result<Sample, smu::Error
 pub(crate) async fn monitor(owner_epoch: u64) {
     while epoch() == owner_epoch {
         match crate::amdgpu_navi22_platform::power_sample(owner_epoch).await {
-            Ok(_) | Err(smu::Error::Rejected(_)) => {}
+            Ok(_) | Err(smu::Error::Rejected(_) | smu::Error::TelemetryPending) => {}
             Err(_) => return,
         }
         narf_time::SleepUntil::new(narf_time::Deadline::after_ms(POLL_MS).as_instant()).await;

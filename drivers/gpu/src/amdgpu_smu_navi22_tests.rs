@@ -119,6 +119,7 @@ struct Fake {
     buffer: Vec<u8>,
     metrics: Vec<u8>,
     flushes: usize,
+    table_flushed: bool,
     invalidates: usize,
     ppt_limit: u32,
     thm: [u32; 0x6d],
@@ -139,6 +140,7 @@ impl Io for Fake {
     ) -> Result<(), Error> {
         self.buffer[..bytes.len()].copy_from_slice(bytes);
         self.flushes += 1;
+        self.table_flushed = true;
         Ok(())
     }
     fn read_table(
@@ -232,7 +234,10 @@ impl Io for Fake {
                 } else if value == TRANSFER_TO_DRIVER {
                     // table id in the low 16 bits, argument (0) above.
                     assert_eq!(self.argument, METRICS_TABLE);
-                    assert_eq!(self.flushes, 1, "staging not flushed before transfer");
+                    assert!(
+                        core::mem::take(&mut self.table_flushed),
+                        "staging not flushed before transfer"
+                    );
                     let metrics = self.metrics.clone();
                     self.buffer[..metrics.len()].copy_from_slice(&metrics);
                 } else if matches!(value, MIN_DPM_FREQ | MAX_DPM_FREQ) {
@@ -331,6 +336,7 @@ fn engine() -> Engine<Fake> {
             buffer: vec![0x5a; 4096],
             metrics: Vec::new(),
             flushes: 0,
+            table_flushed: false,
             invalidates: 0,
             ppt_limit: 186,
             thm: [0; 0x6d],
@@ -1288,7 +1294,7 @@ kernel_test_in!(
     smu_navi22_telemetry_transfers_metrics_through_retained_buffer
 );
 
-fn smu_navi22_telemetry_requires_power_and_fails_terminally() -> TestResult {
+fn smu_navi22_telemetry_rejection_cancellation_and_removal() -> TestResult {
     let mut engine = ready_engine();
     if run(engine.read_telemetry()) != Err(Error::Invalid) {
         return TestResult::Fail("telemetry before the board table");
@@ -1302,20 +1308,10 @@ fn smu_navi22_telemetry_requires_power_and_fails_terminally() -> TestResult {
         return TestResult::Fail("rejection made the owner unusable");
     }
     engine.io.reject = None;
-    engine.io.flushes = 0;
     if run(engine.read_telemetry()).is_err() {
         return TestResult::Fail("owner not reusable after rejection");
     }
-    // Timeout is terminal and cancellation retains Runtime (no replay).
-    let (mut engine, _pool) = powered_engine(0x413f00);
-    engine.io.stall = Some(TRANSFER_TO_DRIVER);
-    if run(engine.read_telemetry()) != Err(Error::Timeout) || engine.state != State::Failed {
-        return TestResult::Fail("timeout did not fail the owner");
-    }
-    let writes = engine.io.writes.len();
-    if run(engine.read_telemetry()) != Err(Error::Timeout) || engine.io.writes.len() != writes {
-        return TestResult::Fail("terminal timeout lost its cause or replayed the mailbox");
-    }
+    // Cancellation retains Runtime, even if a reply appears later.
     let (mut engine, _pool) = powered_engine(0x413f00);
     engine.io.stall = Some(TRANSFER_TO_DRIVER);
     {
@@ -1325,6 +1321,7 @@ fn smu_navi22_telemetry_requires_power_and_fails_terminally() -> TestResult {
             return TestResult::Fail("stalled transfer completed");
         }
     }
+    engine.io.response = 1;
     if engine.state != State::Runtime || run(engine.read_telemetry()) != Err(Error::Busy) {
         return TestResult::Fail("cancelled refresh replayable");
     }
@@ -1338,7 +1335,105 @@ fn smu_navi22_telemetry_requires_power_and_fails_terminally() -> TestResult {
 }
 kernel_test_in!(
     "drivers/gpu/smu-navi22",
-    smu_navi22_telemetry_requires_power_and_fails_terminally
+    smu_navi22_telemetry_rejection_cancellation_and_removal
+);
+
+fn smu_navi22_late_telemetry_reply_requires_a_fresh_transfer() -> TestResult {
+    for (message, reply, resume) in [
+        (TRANSFER_TO_DRIVER, 1, State::PowerReady),
+        (GET_PPT_LIMIT, 0xfd, State::DisplayPowerReady),
+    ] {
+        let (mut engine, _pool) = powered_engine(0x413f00);
+        engine.state = resume;
+        engine.io.stall = Some(message);
+        assert_eq!(run(engine.read_telemetry()), Err(Error::TelemetryPending));
+        let writes = engine.io.writes.len();
+        let reads = engine.io.reads;
+        let invalidates = engine.io.invalidates;
+        engine.io.buffer.fill(0xab);
+        assert_eq!(run(engine.read_telemetry()), Err(Error::TelemetryPending));
+        assert_eq!(
+            run(engine.set_gfx_level(GfxLevel::Auto)),
+            Err(Error::TelemetryPending)
+        );
+        assert_eq!(
+            run(engine.power_up_media([true, false])),
+            Err(Error::TelemetryPending)
+        );
+        assert_eq!(
+            run(engine.enable_display_power()),
+            Err(Error::TelemetryPending)
+        );
+        assert_eq!(engine.io.reads - reads, 4);
+        assert_eq!(engine.io.writes.len(), writes);
+        assert_eq!(engine.io.flushes, 1);
+        assert_eq!(engine.io.invalidates, invalidates);
+        assert!(engine.io.buffer.iter().all(|byte| *byte == 0xab));
+
+        engine.io.response = reply;
+        engine.io.stall = None;
+        engine.io.metrics[76..78].copy_from_slice(&72u16.to_le_bytes());
+        assert_eq!(
+            run(engine.read_telemetry()).unwrap().metrics.hotspot_milli,
+            72_000
+        );
+        assert_eq!(
+            commands(&engine.io.writes[writes..]),
+            [
+                (TRANSFER_TO_DRIVER, METRICS_TABLE),
+                (RUNNING_LOW, 0),
+                (RUNNING_HIGH, 0),
+                (GET_PPT_LIMIT, 0)
+            ]
+        );
+        assert_eq!(engine.io.flushes, 2);
+        assert_eq!(engine.io.invalidates, invalidates + 1);
+        assert_eq!(engine.state, resume);
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_navi22_late_telemetry_reply_requires_a_fresh_transfer
+);
+
+fn smu_navi22_invalid_reply_and_mutating_timeout_stop_submission() -> TestResult {
+    for (response, error) in [
+        (0x1234, Error::UnexpectedResponse(0x1234)),
+        (u32::MAX, Error::DeviceGone),
+        (1, Error::Revoked),
+    ] {
+        let (mut engine, _pool) = powered_engine(0x413f00);
+        engine.io.stall = Some(TRANSFER_TO_DRIVER);
+        assert_eq!(run(engine.read_telemetry()), Err(Error::TelemetryPending));
+        let writes = engine.io.writes.len();
+        engine.io.response = response;
+        if error == Error::Revoked {
+            engine.authority.revoke();
+        }
+        assert_eq!(run(engine.read_telemetry()), Err(error));
+        assert_eq!(engine.state, State::Failed);
+        engine.io.response = 1;
+        assert_eq!(run(engine.read_telemetry()), Err(error));
+        assert_eq!(engine.io.writes.len(), writes);
+        assert_eq!(engine.io.flushes, 1);
+    }
+    let (mut engine, _pool) = powered_engine(0x413f00);
+    engine.io.stall = Some(SET_SOFT_MIN_BY_FREQ);
+    assert_eq!(
+        run(engine.set_gfx_level(GfxLevel::Auto)),
+        Err(Error::Timeout)
+    );
+    let writes = engine.io.writes.len();
+    engine.io.response = 1;
+    assert_eq!(run(engine.read_telemetry()), Err(Error::Timeout));
+    assert_eq!(engine.io.writes.len(), writes);
+    assert_eq!(engine.io.flushes, 0);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_navi22_invalid_reply_and_mutating_timeout_stop_submission
 );
 
 fn smu_navi22_thermal_alert_programs_smu_v11_0_set_irq_state() -> TestResult {
