@@ -523,28 +523,16 @@ pub fn aq_ndev_set_multicast_settings(nic: &AqNic) {
     let _ = nic.lock().aq_nic_set_multicast_list();
 }
 
-/// `aq_ndo_vlan_rx_add_vid`: mark the VLAN active and refresh the
-/// filters (`-EOPNOTSUPP` without the VLAN filter op).
-pub fn aq_ndo_vlan_rx_add_vid(nic: &AqNic, vid: u16) -> AqResult {
-    let mut g = nic.lock();
-    if !g.aq_hw_ops.supports(crate::hw::HwOp::FilterVlanSet) {
-        return Err(NicError::NotSupported);
-    }
-    g.active_vlans[usize::from(vid / 64) % 64] |= 1 << (vid % 64);
-    crate::filters::aq_filters_vlans_update(&mut g)
+/// `aq_ndo_vlan_rx_add_vid` under the NIC lock (the body is
+/// [`crate::filters::aq_ndo_vlan_rx_add_vid`]).
+pub fn aq_ndo_vlan_rx_add_vid(nic: &AqNic, proto: u16, vid: u16) -> AqResult {
+    crate::filters::aq_ndo_vlan_rx_add_vid(&mut nic.lock(), proto, vid)
 }
 
-/// `aq_ndo_vlan_rx_kill_vid`.
-pub fn aq_ndo_vlan_rx_kill_vid(nic: &AqNic, vid: u16) -> AqResult {
-    let mut g = nic.lock();
-    if !g.aq_hw_ops.supports(crate::hw::HwOp::FilterVlanSet) {
-        return Err(NicError::NotSupported);
-    }
-    g.active_vlans[usize::from(vid / 64) % 64] &= !(1 << (vid % 64));
-    if crate::filters::aq_del_fvlan_by_vlan(&mut g, vid).is_err() {
-        return crate::filters::aq_filters_vlans_update(&mut g);
-    }
-    Ok(())
+/// `aq_ndo_vlan_rx_kill_vid` under the NIC lock (the body is
+/// [`crate::filters::aq_ndo_vlan_rx_kill_vid`]).
+pub fn aq_ndo_vlan_rx_kill_vid(nic: &AqNic, proto: u16, vid: u16) -> AqResult {
+    crate::filters::aq_ndo_vlan_rx_kill_vid(&mut nic.lock(), proto, vid)
 }
 
 /// `aq_ndo_setup_tc` (`TC_SETUP_QDISC_MQPRIO`).
