@@ -654,7 +654,14 @@ impl Backend for Model {
                     if frame[34..36] == [3, 0]
                         && frame
                             .get(56..64)
-                            .is_some_and(|b| b[..4] == [6, 0, 12, 0] && b[4] < 8 && b[5] == 1)
+                            // CONNAC2 12-byte or MT7925 UNI 16-byte
+                            // STA_REC_BA: tid, ba_type, amsdu, ba_en alike.
+                            .is_some_and(|b| {
+                                b[..2] == [6, 0]
+                                    && matches!(b[2..4], [12, 0] | [16, 0])
+                                    && b[4] < 8
+                                    && b[5] == 1
+                            })
                         && result[4..] == [0; 4]
                     {
                         let tid = frame[60];

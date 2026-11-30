@@ -116,7 +116,11 @@ fn extend_bss(s: &mut NativeSession, b: &mut ScanBss, ht: &[u8], vht: &[u8], pri
 }
 
 #[inline(never)]
-fn prepared80_with(secure: bool, chip: u16, eht: bool) -> (NativeSession, ScanBss, TxPermission) {
+pub(super) fn prepared80_with(
+    secure: bool,
+    chip: u16,
+    eht: bool,
+) -> (NativeSession, ScanBss, TxPermission) {
     let (mut s, mut b) = super::wmm_tests::prepared_with_chip(true, secure, chip);
     s.backend.station_channel = 36;
     b.channel = 36;

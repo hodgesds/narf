@@ -1,6 +1,7 @@
 //! Independent fresh-peer originator agreements for TIDs0..7.
 //! Linux mac80211/agg-tx.c and
-//! mt76_connac_mcu.c::mt76_connac_mcu_{wtbl,sta}_ba_tlv.
+//! mt76_connac_mcu.c::mt76_connac_mcu_{wtbl,sta}_ba_tlv (CONNAC2), or
+//! mt7925/mcu.c::mt7925_mcu_sta_ba (CONNAC3).
 use super::{scan::NativeRx, Error};
 use crate::mt7921::vif_slots::Link;
 use alloc::{vec, vec::Vec};
@@ -33,6 +34,9 @@ pub(super) struct Agreement {
     amsdu: bool,
     tid: u8,
     ssn: u16,
+    /// MT7925 (CONNAC3): the agreement is programmed with one UNI
+    /// `STA_REC_BA` (`mt7925_mcu_uni_tx_ba`), never a WTBL TLV.
+    uni: bool,
 }
 impl Default for Agreement {
     fn default() -> Self {
@@ -52,6 +56,7 @@ impl Default for Agreement {
             amsdu: false,
             tid: 0,
             ssn: 0,
+            uni: false,
         }
     }
 }
@@ -310,6 +315,40 @@ impl Agreement {
             out[32..34].copy_from_slice(&self.window.to_le_bytes());
         }
         out
+    }
+    /// Select the radio's BA record format: `true` for an MT7925
+    /// (CONNAC3) radio (`crate::mt7921::mlo::is_connac3`).
+    pub fn set_uni(&mut self, uni: bool) {
+        self.uni = uni;
+    }
+    /// The firmware records for TX_OPERATIONAL (`enable`) or a TX stop, in
+    /// send order. CONNAC2 (mt7921_mcu_uni_tx_ba -> mt76_connac_mcu_sta_ba):
+    /// WTBL_SET/WTBL_BA, then STA_REC_BA. CONNAC3 (mt7925_mcu_uni_tx_ba ->
+    /// mt7925_mcu_sta_ba, mt7925/mcu.c:625-668): exactly one STA_REC_UPDATE
+    /// carrying the 16-byte `sta_rec_ba_uni` and no WTBL TLV.
+    pub fn records(&self, link: Link, enable: bool) -> Result<Vec<Vec<u8>>, Error> {
+        if self.uni {
+            Ok(vec![self.uni_record(link, enable)?])
+        } else {
+            Ok(vec![self.wtbl(link, enable), self.station(link, enable)])
+        }
+    }
+    /// `mt7925_mcu_sta_ba(tx = true)`. agg-tx.c builds the TX_OPERATIONAL
+    /// params with `ssn = 0`, `buf_size = tid_tx->buf_size` and
+    /// `amsdu = tid_tx->amsdu`; every TX stop (`___ieee80211_stop_tx_ba_session`)
+    /// has `buf_size = 0`, `amsdu = false`, `ssn = 0`.
+    pub fn uni_record(&self, link: Link, enable: bool) -> Result<Vec<u8>, Error> {
+        crate::mt7925::mcu::build_uni_tx_ba_req(
+            link.bss(),
+            u16::from(link.peer()),
+            link.omac(),
+            self.tid,
+            enable && self.amsdu,
+            enable,
+            0,
+            if enable { self.window } else { 0 },
+        )
+        .ok_or(Error::Bounds)
     }
     pub fn station(&self, link: Link, enable: bool) -> Vec<u8> {
         let mut out = vec![0; 20];
