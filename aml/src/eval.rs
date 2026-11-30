@@ -932,8 +932,24 @@ fn eval_term(
                 // refs as values, so the looked-up value) into
                 // Target. ACPI 6.5 §19.6.31.
                 0x12 => {
+                    // `read_name_string` roots every name at `\`; a
+                    // relative name must instead go through the
+                    // ACPI 6.5 §5.3 upward scope search, so strip
+                    // that root back off before resolving — the
+                    // same shape as `write_target`'s Store-target
+                    // fix. Otherwise a relative name resolves only
+                    // at root and a scope-local node is missed.
+                    let relative = !matches!(
+                        buf.get(*cur).copied().unwrap_or(0),
+                        ROOT_CHAR | PARENT_PREFIX
+                    );
                     let name = read_name_string(buf, cur, "\\")?;
-                    let value = match resolve_name(&name, &state.scope) {
+                    let lookup = if relative {
+                        name.strip_prefix('\\').unwrap_or(&name)
+                    } else {
+                        name.as_str()
+                    };
+                    let value = match resolve_name(lookup, &state.scope) {
                         Some(_n) => {
                             // Could materialise the node's value
                             // here; for now write 0 to the target
@@ -1031,14 +1047,30 @@ fn eval_term(
         b if is_name_lead(b) => {
             // Put byte back so read_name_string can consume it.
             *cur -= 1;
+            // `read_name_string` roots every name at `\`; strip
+            // that root back off a relative name so it goes
+            // through the ACPI 6.5 §5.3 upward scope search
+            // (same shape as `write_target`'s Store-target fix).
+            // Otherwise a relative method call is silently
+            // dropped: it resolves only at root and never
+            // matches a scope-local Method node.
+            let relative = !matches!(
+                buf.get(*cur).copied().unwrap_or(0),
+                ROOT_CHAR | PARENT_PREFIX
+            );
             let name = read_name_string(buf, cur, "\\")?;
+            let lookup = if relative {
+                name.strip_prefix('\\').unwrap_or(&name)
+            } else {
+                name.as_str()
+            };
             // Method invocation as statement (audit #1). Even
             // though the value is discarded at statement level we
             // MUST advance the cursor past the right number of
             // TermArg bytes; otherwise subsequent decoding goes
             // off the rails. Falls through silently for non-
             // Method names.
-            if let Some(node) = resolve_name(&name, &state.scope) {
+            if let Some(node) = resolve_name(lookup, &state.scope) {
                 if node.kind == crate::NodeKind::Method {
                     let argc = (node.method_flags & 0x07) as usize;
                     let mut args: alloc::vec::Vec<Value> =
@@ -1627,24 +1659,31 @@ fn eval_term_arg_inner(
         // NameString as TermArg — namespace lookup.
         b if is_name_lead(b) => {
             *cur -= 1;
+            // `read_name_string` roots every name at `\`; strip
+            // that root back off a relative name so it goes
+            // through the ACPI 6.5 §5.3 upward scope search from
+            // the method's scope (same shape as `write_target`'s
+            // Store-target fix). Without this, `Return (RBUF)`
+            // from inside `\PMFX.APMF` looked up `\RBUF`, missed,
+            // and silently returned Integer(0) — the
+            // `smoke_pmf_aml_firmware_evaluates_apmf` failure.
+            let relative = !matches!(
+                buf.get(*cur).copied().unwrap_or(0),
+                ROOT_CHAR | PARENT_PREFIX
+            );
             let name = read_name_string(buf, cur, "\\")?;
+            let lookup = if relative {
+                name.strip_prefix('\\').unwrap_or(&name)
+            } else {
+                name.as_str()
+            };
             // Look up the node and return its value. For Unparsed
             // bodies (Buffer / Package literals stored in Name
             // nodes) we follow the (offset, length) into the AML
             // store and run the stateless `decode_value` so a
             // `Return (PRTP)` after a `Method(_PRT)` returns the
             // actual Package, not Integer(0).
-            //
-            // The eval doesn't currently propagate the caller method's
-            // scope down here, so a relative lookup of `PRTP` from
-            // inside `\_SB.PCI0._PRT` first tries `\PRTP` (which
-            // misses) and falls back to a suffix search across the
-            // namespace. ACPI 6.5 §5.3 actually defines a
-            // root-then-walk-parents algorithm; this approximation is
-            // good enough for the patterns we see in QEMU + EDK2
-            // firmware (PRTA / PRTP / PIR* siblings of `_PRT`) and
-            // tightens up when full scope tracking lands.
-            let resolved = resolve_name(&name, &state.scope);
+            let resolved = resolve_name(lookup, &state.scope);
             match resolved {
                 Some(node) => match node.kind {
                     // Method invocation as TermArg (audit #1, the
