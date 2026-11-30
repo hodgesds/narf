@@ -59,6 +59,11 @@ pub const ENOSR: i32 = 63;
 pub const EOPNOTSUPP: i32 = 95;
 pub const ETIMEDOUT: i32 = 110;
 pub const EREMOTEIO: i32 = 121;
+// The RX-filter paths (`aq_filters.c`, `hw_atl*_hw_*filter*`).
+pub const ENOENT: i32 = 2;
+pub const EEXIST: i32 = 17;
+pub const EBADRQC: i32 = 56;
+pub const EMSGSIZE: i32 = 90;
 
 /// Driver error. Each variant maps to the errno Linux returns on the
 /// same path ([`NicError::errno`]).
@@ -100,6 +105,14 @@ pub enum NicError {
     NoDevice,
     /// `-EREMOTEIO`.
     RemoteIo,
+    /// `-ENOENT` (`aq_del_fvlan_by_vlan`: no VLAN rule for the id).
+    NoEntry,
+    /// `-EEXIST` (`aq_check_rule`: the same filter is already set).
+    Exists,
+    /// `-EBADRQC` (`hw_multicast_list_set`: more addresses than filters).
+    BadRqc,
+    /// `-EMSGSIZE` (`aq_get_rxnfc_all_rules`: `rule_cnt` too small).
+    MsgSize,
     /// Catch-all with a message.
     Other(&'static str),
 }
@@ -127,6 +140,10 @@ impl NicError {
             NicError::Range => ERANGE,
             NicError::NoDevice => ENODEV,
             NicError::RemoteIo => EREMOTEIO,
+            NicError::NoEntry => ENOENT,
+            NicError::Exists => EEXIST,
+            NicError::BadRqc => EBADRQC,
+            NicError::MsgSize => EMSGSIZE,
             NicError::Other(_) => EIO,
         }
     }
@@ -272,6 +289,8 @@ pub const AQ_CFG_TCS: usize = AQ_CFG_TCS_MAX as usize;
 pub const AQ_CFG_VECS: usize = AQ_CFG_VECS_MAX as usize;
 
 // `IFF_*` netdev flags the rx-mode path reads (`uapi/linux/if.h`).
+pub const IFF_UP: u32 = 0x1;
+pub const IFF_BROADCAST: u32 = 0x2;
 pub const IFF_PROMISC: u32 = 0x100;
 pub const IFF_ALLMULTI: u32 = 0x200;
 pub const IFF_MULTICAST: u32 = 0x1000;

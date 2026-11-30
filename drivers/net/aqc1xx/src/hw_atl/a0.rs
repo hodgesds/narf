@@ -11,7 +11,7 @@
 
 use crate::hw::{
     AqHw, AqHwCaps, AqResult, AqRssParameters, AqRxFilterL3l4, AqStats, FwOps, FwState, HwOp,
-    HwOps, NicError, RegIo, AQ_HW_MC_MAX,
+    HwOps, NicError, RegIo, AQ_HW_MC_MAX, IFF_BROADCAST, IFF_MULTICAST, IFF_PROMISC,
 };
 use crate::hw_atl::b0::ring::{RxdWb, RXD_WB_DD};
 use crate::hw_atl::b0::{
@@ -394,24 +394,21 @@ impl HwOps for HwAtlA0 {
     }
 
     /// `hw_atl_a0_hw_packet_filter_set`.
-    // PORT(filt).
-    fn hw_packet_filter_set(&self, _hw: &mut AqHw, _packet_filter: u32) -> AqResult {
-        Ok(())
+    fn hw_packet_filter_set(&self, hw: &mut AqHw, packet_filter: u32) -> AqResult {
+        hw_atl_a0_hw_packet_filter_set(hw, packet_filter)
     }
     /// `hw_atl_a0_hw_multicast_list_set`.
-    // PORT(filt).
     fn hw_multicast_list_set(
         &self,
-        _hw: &mut AqHw,
-        _ar_mac: &[[u8; 6]; AQ_HW_MC_MAX],
-        _count: u32,
+        hw: &mut AqHw,
+        ar_mac: &[[u8; 6]; AQ_HW_MC_MAX],
+        count: u32,
     ) -> AqResult {
-        Ok(())
+        hw_atl_a0_hw_multicast_list_set(hw, ar_mac, count)
     }
     /// `hw_atl_a0_hw_fl3l4_set`.
-    // PORT(filt).
-    fn hw_filter_l3l4_set(&self, _hw: &mut AqHw, _data: &AqRxFilterL3l4) -> AqResult {
-        Err(NicError::NotSupported)
+    fn hw_filter_l3l4_set(&self, hw: &mut AqHw, data: &AqRxFilterL3l4) -> AqResult {
+        hw_atl_a0_hw_fl3l4_set(hw, data)
     }
     /// `hw_atl_a0_hw_interrupt_moderation_set`.
     // PORT(data).
@@ -438,4 +435,93 @@ impl HwOps for HwAtlA0 {
     fn hw_get_fw_version(&self, hw: &mut AqHw) -> u32 {
         utils::hw_atl_utils_get_fw_version(hw)
     }
+}
+
+// ── RX filters (lane filt) ──────────────────────────────────────────
+// `hw_atl_ops_a0` has no L2 (ethertype) or VLAN filter ops: those are
+// NULL in Linux, so the `HwOps` defaults refuse with `-EOPNOTSUPP`.
+
+/// `hw_atl_a0_hw_packet_filter_set`: L2 promiscuous = `IFF_PROMISC`,
+/// multicast filter 0 = `IFF_MULTICAST`, broadcast = `IFF_BROADCAST`;
+/// `is_mc_list_enabled` follows `IFF_MULTICAST`, and the unicast
+/// filters `HW_ATL_A0_MAC_MIN..MAX` are enabled up to `mc_list_count`
+/// while it is set.
+pub fn hw_atl_a0_hw_packet_filter_set(hw: &mut AqHw, packet_filter: u32) -> AqResult {
+    let is = |f: u32| b0::filter::is_filter_enabled(packet_filter, f);
+
+    llh::rpfl2promiscuous_mode_en_set(hw, is(IFF_PROMISC));
+    llh::rpfl2multicast_flr_en_set(hw, is(IFF_MULTICAST), 0);
+    llh::rpfl2broadcast_en_set(hw, is(IFF_BROADCAST));
+
+    hw.cfg.is_mc_list_enabled = is(IFF_MULTICAST) != 0;
+
+    let (mc_enabled, mc_count) = (hw.cfg.is_mc_list_enabled, u32::from(hw.cfg.mc_list_count));
+    for i in HW_ATL_A0_MAC_MIN..HW_ATL_A0_MAC_MAX {
+        llh::rpfl2_uc_flr_en_set(hw, u32::from(mc_enabled && i <= mc_count), i);
+    }
+
+    hw.err_from_flags()
+}
+
+/// `hw_atl_a0_hw_multicast_list_set`: `-EBADRQC` above
+/// `HW_ATL_A0_MAC_MAX - HW_ATL_A0_MAC_MIN` addresses; otherwise each
+/// address goes to unicast filter `HW_ATL_A0_MAC_MIN + i` (disable,
+/// address words, enable = `is_mc_list_enabled`), counting
+/// `mc_list_count` up as it goes.
+pub fn hw_atl_a0_hw_multicast_list_set(
+    hw: &mut AqHw,
+    ar_mac: &[[u8; 6]; AQ_HW_MC_MAX],
+    count: u32,
+) -> AqResult {
+    if count > HW_ATL_A0_MAC_MAX - HW_ATL_A0_MAC_MIN {
+        return Err(NicError::BadRqc);
+    }
+    hw.cfg.mc_list_count = 0;
+    while u32::from(hw.cfg.mc_list_count) < count {
+        let i = u32::from(hw.cfg.mc_list_count);
+        let (l, h) = b0::mac_filter_words(ar_mac[i as usize]);
+
+        llh::rpfl2_uc_flr_en_set(hw, 0, HW_ATL_A0_MAC_MIN + i);
+
+        llh::rpfl2unicast_dest_addresslsw_set(hw, l, HW_ATL_A0_MAC_MIN + i);
+
+        llh::rpfl2unicast_dest_addressmsw_set(hw, h, HW_ATL_A0_MAC_MIN + i);
+
+        let en = u32::from(hw.cfg.is_mc_list_enabled);
+        llh::rpfl2_uc_flr_en_set(hw, en, HW_ATL_A0_MAC_MIN + i);
+
+        hw.cfg.mc_list_count += 1;
+    }
+
+    hw.err_from_flags()
+}
+
+/// `hw_atl_a0_hw_fl3l4_clear` (static in Linux): the same sequence as
+/// `hw_atl_b0_hw_fl3l4_clear`.
+pub fn hw_atl_a0_hw_fl3l4_clear(hw: &mut AqHw, data: &AqRxFilterL3l4) -> AqResult {
+    b0::filter::hw_atl_b0_hw_fl3l4_clear(hw, data)
+}
+
+/// `hw_atl_a0_hw_fl3l4_set`: clear the slot; with any command bit set
+/// write both addresses; then both ports (unconditionally, unlike B0)
+/// and the command word.
+pub fn hw_atl_a0_hw_fl3l4_set(hw: &mut AqHw, data: &AqRxFilterL3l4) -> AqResult {
+    let location = data.location;
+
+    let _ = hw_atl_a0_hw_fl3l4_clear(hw, data);
+
+    if data.cmd != 0 {
+        if data.is_ipv6 == 0 {
+            llh::rpfl3l4_ipv4_dest_addr_set(hw, location, data.ip_dst[0]);
+            llh::rpfl3l4_ipv4_src_addr_set(hw, location, data.ip_src[0]);
+        } else {
+            llh::rpfl3l4_ipv6_dest_addr_set(hw, location, &data.ip_dst);
+            llh::rpfl3l4_ipv6_src_addr_set(hw, location, &data.ip_src);
+        }
+    }
+    llh::rpf_l4_dpd_set(hw, u32::from(data.p_dst), u32::from(location));
+    llh::rpf_l4_spd_set(hw, u32::from(data.p_src), u32::from(location));
+    llh::rpfl3l4_cmd_set(hw, location, data.cmd);
+
+    hw.err_from_flags()
 }
