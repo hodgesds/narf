@@ -316,6 +316,17 @@ fn smoke_demand_page_for_fault_counts_minor() -> TestResult {
     // restore the flag afterwards.
     let saved_enabled = narf_lib::perf::enabled();
     narf_lib::perf::set_enabled(true);
+    // SAFETY: allocator and kernel mapping are live. A fresh user root from
+    // `new_for_user` — `empty()` leaves root 0, which the demand path's
+    // page-table walk cannot use (x86_64 fails the fill); this unpublished
+    // mm has no running user, like a stopped tracee's remote-page fault.
+    let space = match unsafe { AddressSpace::new_for_user() } {
+        Ok(space) => space,
+        Err(_) => {
+            narf_lib::perf::set_enabled(saved_enabled);
+            return TestResult::Skip("new_for_user failed");
+        }
+    };
     let outcome: Result<(), &'static str> = (|| {
         let anon = Region {
             base: VirtAddr::new(BASE),
@@ -327,7 +338,6 @@ fn smoke_demand_page_for_fault_counts_minor() -> TestResult {
             perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::ANON_MERGEABLE,
             phys: alloc::vec![].into(),
         };
-        let space = AddressSpace::empty();
         space
             .map_region(anon)
             .map_err(|_| "map anonymous region failed")?;
@@ -348,8 +358,8 @@ fn smoke_demand_page_for_fault_counts_minor() -> TestResult {
         let min_before = total_min();
         let faults_before = total_faults();
         const FAULT_TASK: u64 = 0x5EED_F001;
-        // SAFETY: allocator and kernel mapping are live; this unpublished
-        // mm has no running user, like a stopped tracee's remote-page fault.
+        // SAFETY: live fresh user root (built above); this unpublished mm
+        // has no running user, like a stopped tracee's remote-page fault.
         let filled = unsafe { space.demand_alloc_page_for_fault(VirtAddr::new(BASE), FAULT_TASK) };
         if filled.is_err() {
             return Err("fault-served anonymous demand fill failed");
