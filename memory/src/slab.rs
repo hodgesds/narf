@@ -3179,13 +3179,27 @@ kernel_test_in!("memory", smoke_slab_pagesize_detach_fast_path);
 
 /// A two-page scan must make progress in both the 4 KiB and 2 KiB classes,
 /// rather than spending the whole target on the smallest-object class.
+///
+/// Determinism (#2668): the same state-dependence as #898 — `detach_class_frames`
+/// is best-effort by contract (persistent per-class scan cursor plus the
+/// `SLAB_RECLAIM_SCAN_BLOCKS` latency bound), so one `slab_shrink(2)` call may
+/// legitimately free both pages from other classes when boot history left an
+/// un-completable candidate ahead of this scenario's frames, and every
+/// production caller tolerates that short return. Asserting exact per-class
+/// progress is therefore only sound on class state the scenario controls, so
+/// this smoke first parks both classes' central lists (free queue AND scan
+/// cursor) under their locks and drains the current CPU's magazines into live
+/// holdings — the #900 pattern, extended to two classes. The scenario then
+/// runs against fresh central lists (see
+/// `slab_shrinker_mixed_class_progress_scenario`), and the parked lists are
+/// restored afterwards with the scenario's leftover free blocks merged behind
+/// them — no free block is lost or duplicated. All three pins survive verbatim.
 fn smoke_slab_shrinker_mixed_class_progress() -> narf_kernel_test::TestResult {
     use core::alloc::Layout;
     use narf_kernel_test::TestResult;
 
     const SMALLER: usize = 7; // 2 KiB, two blocks per frame.
     const PAGE_CLASS: usize = 8; // 4 KiB, one block per frame.
-    const M: usize = 64;
     let smaller_layout = match Layout::from_size_align(class_size(SMALLER), 16) {
         Ok(l) => l,
         Err(_) => return TestResult::Fail("bad 2 KiB layout"),
@@ -3194,6 +3208,143 @@ fn smoke_slab_shrinker_mixed_class_progress() -> narf_kernel_test::TestResult {
         Ok(l) => l,
         Err(_) => return TestResult::Fail("bad 4 KiB layout"),
     };
+
+    // Park both classes' central lists, one lock at a time — never hold two
+    // class locks at once. The parked blocks stay exactly as they were —
+    // frames never freed, canaries still armed — they are simply unreachable
+    // while parked, under the same single-threaded harness quiescence the
+    // sibling magazine smokes already assume.
+    let parked_smaller = {
+        let mut guard = CLASSES[SMALLER].head.lock();
+        core::mem::replace(&mut *guard, CentralList::new())
+    };
+    let parked_page = {
+        let mut guard = CLASSES[PAGE_CLASS].head.lock();
+        core::mem::replace(&mut *guard, CentralList::new())
+    };
+
+    // Drain the current CPU's magazines into live holdings, so no stale
+    // block can be handed to the scenario and later sit at the head of
+    // its central list with its frame's siblings elsewhere. Bounded by
+    // MAG_SIZE per class: while `top > 0` an alloc can only pop the magazine.
+    // The drained blocks are freed last, after the restore.
+    let cpu = current_cpu();
+    let mut drained_smaller: [Option<NonNull<u8>>; MAG_SIZE] = [None; MAG_SIZE];
+    let mut drained_smaller_len = 0usize;
+    let mut drained_page: [Option<NonNull<u8>>; MAG_SIZE] = [None; MAG_SIZE];
+    let mut drained_page_len = 0usize;
+    let mut drain_failed = false;
+    while _test_magazine_top(SMALLER, cpu) > 0 {
+        if drained_smaller_len >= MAG_SIZE {
+            drain_failed = true;
+            break;
+        }
+        match alloc(smaller_layout) {
+            Ok(p) => {
+                drained_smaller[drained_smaller_len] = Some(p);
+                drained_smaller_len += 1;
+            }
+            Err(_) => {
+                drain_failed = true;
+                break;
+            }
+        }
+    }
+    while !drain_failed && _test_magazine_top(PAGE_CLASS, cpu) > 0 {
+        if drained_page_len >= MAG_SIZE {
+            drain_failed = true;
+            break;
+        }
+        match alloc(page_layout) {
+            Ok(p) => {
+                drained_page[drained_page_len] = Some(p);
+                drained_page_len += 1;
+            }
+            Err(_) => {
+                drain_failed = true;
+                break;
+            }
+        }
+    }
+
+    let result = if drain_failed {
+        TestResult::Fail("magazine drain alloc failed")
+    } else {
+        slab_shrinker_mixed_class_progress_scenario(smaller_layout, page_layout)
+    };
+
+    // Restore both classes, one lock at a time (see
+    // `restore_parked_class_list`).
+    restore_parked_class_list(SMALLER, parked_smaller);
+    restore_parked_class_list(PAGE_CLASS, parked_page);
+
+    // Only now free the drained magazine blocks: they re-enter the classes
+    // through the ordinary paths, on top of the restored state.
+    for p in drained_smaller.iter().flatten() {
+        // SAFETY: allocated above with `smaller_layout` and held live since.
+        unsafe { dealloc(*p, smaller_layout) };
+    }
+    for p in drained_page.iter().flatten() {
+        // SAFETY: allocated above with `page_layout` and held live since.
+        unsafe { dealloc(*p, page_layout) };
+    }
+    result
+}
+
+/// Restore a class central list parked by a determinism wrapper (see the #900
+/// pattern in `smoke_slab_shrinker_detaches_before_free`): first return any
+/// candidate blocks the scenario's scan is still holding to its queue — the
+/// same re-queue `detach_class_frames` performs when a snapshot drains — then
+/// merge the scenario's leftover queue behind the parked queue and put the
+/// parked list back. The parked scan cursor and its `remaining` snapshot count
+/// are untouched: appended blocks join behind a snapshot exactly as ordinary
+/// frees do, so a parked candidate resumes against the same finite snapshot it
+/// had before the scenario ran.
+fn restore_parked_class_list(c: usize, mut parked: CentralList) {
+    let mut current = {
+        let mut guard = CLASSES[c].head.lock();
+        core::mem::replace(&mut *guard, CentralList::new())
+    };
+    if current.scan.active {
+        let head = current.scan.pending_head;
+        let tail = current.scan.pending_tail;
+        let count = current.scan.pending_count;
+        current.scan.clear();
+        // SAFETY: the scan exclusively owns this chain; every node is a
+        // free scenario block being returned to the queue.
+        unsafe { current.append_chain(head, tail, count) };
+    }
+    // SAFETY: `current`'s chain is a valid class-`c` free-block chain,
+    // exclusively owned here; appending preserves each block once.
+    unsafe { parked.append_chain(current.head, current.tail, current.len) };
+    // SAFETY: scenario frames were freshly grown while the old central lists
+    // were parked. Their frame memberships are disjoint and the class is quiet.
+    unsafe { parked.frames.append(&mut current.frames) };
+    {
+        let mut guard = CLASSES[c].head.lock();
+        *guard = parked;
+    }
+}
+
+/// The mixed-class scenario, run by `smoke_slab_shrinker_mixed_class_progress`
+/// on class state it controls: both central lists are empty with inactive
+/// scans and the current CPU's magazines are empty. Under that precondition
+/// the 64 + 64 allocations grow fresh frames in order and the 64 + 64 frees
+/// spill onto the fresh central lists in the same order — all but each
+/// magazine's final 16 — so each list's head is a scenario frame whose
+/// siblings sit adjacent behind it. The single measured `slab_shrink(2)` must
+/// therefore take exactly one page from the 4 KiB class and one page (two
+/// blocks) from the 2 KiB class; any other distribution is unreachable unless
+/// the fair-share scan itself is broken, which is the assertion's point.
+fn slab_shrinker_mixed_class_progress_scenario(
+    smaller_layout: core::alloc::Layout,
+    page_layout: core::alloc::Layout,
+) -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    const SMALLER: usize = 7; // 2 KiB, two blocks per frame.
+    const PAGE_CLASS: usize = 8; // 4 KiB, one block per frame.
+    const M: usize = 64;
     let mut smaller: [Option<NonNull<u8>>; M] = [None; M];
     let mut page: [Option<NonNull<u8>>; M] = [None; M];
 
