@@ -27,7 +27,8 @@
 //!
 //! ## Stage cut
 //!
-//! - GET_DESCRIPTOR(Hub) → 9-byte (USB 2.0) hub descriptor.
+//! - GET_DESCRIPTOR(Hub) for USB 2.0, or the 12-byte SuperSpeed hub descriptor.
+//! - SET_HUB_DEPTH before powering the downstream ports of a SuperSpeed hub.
 //! - SET_FEATURE(PORT_POWER) for every downstream port.
 //! - GET_STATUS / SET_FEATURE(PORT_RESET) drive the per-port
 //!   reset that the xHCI hot-plug walker normally does at the
@@ -131,6 +132,9 @@ impl HubTransport for Xhci {
     }
 }
 
+#[path = "hub_ssp.rs"]
+mod ssp;
+
 #[cfg(feature = "kernel-test")]
 #[path = "hub_tests.rs"]
 mod tests;
@@ -140,6 +144,9 @@ mod tests;
 /// Standard `GET_DESCRIPTOR` (§11.24.2.5) targeting the hub
 /// descriptor type.
 pub const HUB_DESC_TYPE: u8 = 0x29;
+const SS_HUB_DESC_TYPE: u8 = 0x2a;
+const SS_HUB_DESC_LEN: usize = 12;
+const REQ_SET_HUB_DEPTH: u8 = 12;
 
 // `bmRequestType` discriminators.
 pub const RT_HOST_TO_DEV_CLASS_OTHER: u8 = 0x23;
@@ -216,8 +223,7 @@ impl From<xhci::XhciError> for HubError {
     }
 }
 
-/// Decoded hub descriptor (USB 2.0, 9 bytes — USB 3.x has an
-/// extension we don't decode here).
+/// Fields common to USB 2.0 and SuperSpeed hub descriptors.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct HubDescriptor {
     /// Number of downstream ports.
@@ -232,8 +238,20 @@ pub struct HubDescriptor {
 
 impl HubDescriptor {
     pub fn decode(buf: &[u8]) -> Option<Self> {
-        if buf.len() < 9 || buf[1] != HUB_DESC_TYPE {
-            return None;
+        let (&len, &descriptor_type, &ports) = (buf.first()?, buf.get(1)?, buf.get(2)?);
+        match descriptor_type {
+            HUB_DESC_TYPE if (1..=31).contains(&ports) => {
+                // Linux get_hub_descriptor requires the DeviceRemovable bitmap.
+                let min = (8 + ports / 8).max(9) as usize;
+                if buf.len() < min || (len as usize) < min {
+                    return None;
+                }
+            }
+            SS_HUB_DESC_TYPE
+                if (1..=15).contains(&ports)
+                    && usize::from(len) == SS_HUB_DESC_LEN
+                    && buf.len() == SS_HUB_DESC_LEN => {}
+            _ => return None,
         }
         Some(Self {
             num_ports: buf[2],
@@ -387,7 +405,19 @@ impl UsbHub {
         speed: PortSpeed,
         config: &[u8],
     ) -> Result<Self, HubError> {
-        Self::attach_transport(xhci_dev, slot_id, iface_num, device_protocol, speed, config).await
+        let route = xhci_dev
+            .slot_route_string(slot_id)
+            .ok_or(xhci::XhciError::BadPort)?;
+        Self::attach_transport(
+            xhci_dev,
+            slot_id,
+            iface_num,
+            device_protocol,
+            speed,
+            config,
+            route,
+        )
+        .await
     }
 
     async fn attach_transport(
@@ -397,6 +427,7 @@ impl UsbHub {
         device_protocol: u8,
         speed: PortSpeed,
         config: &[u8],
+        route: u32,
     ) -> Result<Self, HubError> {
         let (mut interface_alt, mut interface_protocol) =
             hub_interface_mode(config, iface_num, device_protocol, speed)?;
@@ -419,25 +450,49 @@ impl UsbHub {
             interface_alt = 0;
             interface_protocol = HUB_PROTOCOL_SINGLE_TT;
         }
-        // GET_DESCRIPTOR(Hub) — bmRequestType 0xA0, value
-        // (HUB_DESC_TYPE << 8), index 0.
+        let superspeed = matches!(speed, PortSpeed::Super | PortSpeed::SuperPlus);
         let mut desc_buf = [0u8; 16];
+        let (desc_type, buf) = if superspeed {
+            (SS_HUB_DESC_TYPE, &mut desc_buf[..SS_HUB_DESC_LEN])
+        } else {
+            (HUB_DESC_TYPE, &mut desc_buf[..])
+        };
         let n = transport
             .read(
                 slot_id,
                 HubRequest {
                     kind: RT_DEV_TO_HOST_CLASS_DEVICE,
                     code: REQ_GET_DESCRIPTOR,
-                    value: (HUB_DESC_TYPE as u16) << 8,
+                    value: u16::from(desc_type) << 8,
                     index: 0,
                 },
-                &mut desc_buf,
+                buf,
             )
             .await?;
-        if n < 9 {
+        let reply = buf.get(..n).ok_or(HubError::BadDescriptor)?;
+        if reply.get(1) != Some(&desc_type) {
             return Err(HubError::BadDescriptor);
         }
-        let descriptor = HubDescriptor::decode(&desc_buf[..n]).ok_or(HubError::BadDescriptor)?;
+        let descriptor = HubDescriptor::decode(reply).ok_or(HubError::BadDescriptor)?;
+
+        if superspeed {
+            // The external hub directly on the root port uses route nibble zero.
+            let depth = crate::attach::route_tier(route);
+            if depth >= 5 {
+                return Err(HubError::BadDescriptor);
+            }
+            transport
+                .write(
+                    slot_id,
+                    HubRequest {
+                        kind: RT_HOST_TO_DEV_CLASS_DEVICE,
+                        code: REQ_SET_HUB_DEPTH,
+                        value: depth as u16,
+                        index: 0,
+                    },
+                )
+                .await?;
+        }
 
         // Power on every downstream port via SET_FEATURE(PORT_POWER).
         for p in 1..=descriptor.num_ports {
@@ -584,7 +639,7 @@ impl UsbHub {
         port: u8,
     ) -> Result<u32, HubError> {
         let mut buf = [0u8; 4];
-        transport
+        let n = transport
             .read(
                 self.slot_id,
                 HubRequest {
@@ -596,6 +651,9 @@ impl UsbHub {
                 &mut buf,
             )
             .await?;
+        if n != buf.len() {
+            return Err(HubError::BadDescriptor);
+        }
         Ok(u32::from_le_bytes(buf))
     }
 
@@ -773,26 +831,30 @@ impl UsbHub {
         v
     }
 
-    /// Decode the negotiated USB speed for a downstream port from
-    /// the hub-class GET_STATUS word. USB 2.0 §11.24.2.7.1: the LS
-    /// bit (9) and HS bit (10) of the status word are mutually
-    /// exclusive; both clear means full-speed. USB 3.x hubs report
-    /// SuperSpeed via the PORT_LINK_STATE field — the device-class
-    /// hub spec for SS hubs ("USB 3.0 Hub Specification" §11.5)
-    /// rides on top of this same encoding for the SS LinkState
-    /// nibble. For Stage 1 we only resolve LS / FS / HS; SS hubs
-    /// are reported as HS until link-state decoding lands.
-    pub async fn port_speed(
+    /// Resolve a downstream device's speed after its port reset completes.
+    pub async fn port_speed(&self, xhci_dev: &Xhci, port: u8) -> Result<PortSpeed, HubError> {
+        self.port_speed_transport(xhci_dev, port).await
+    }
+
+    async fn port_speed_transport(
         &self,
-        xhci_dev: &Xhci,
+        transport: &impl HubTransport,
         port: u8,
-    ) -> Result<crate::xhci::PortSpeed, HubError> {
-        use crate::xhci::PortSpeed;
-        let s = self.port_status(xhci_dev, port).await? as u16;
-        if s & PSTAT_LOW_SPEED != 0 {
-            Ok(PortSpeed::Low)
-        } else if s & PSTAT_HIGH_SPEED != 0 {
+    ) -> Result<PortSpeed, HubError> {
+        if self.speed == PortSpeed::SuperPlus {
+            return ssp::port_speed(transport, self.slot_id, port).await;
+        }
+        let status = self.port_status_transport(transport, port).await? as u16;
+        if status & PSTAT_CONNECTION == 0 {
+            return Err(xhci::XhciError::BadPort.into());
+        }
+        // USB 3.x reuses USB 2.0's LOW_SPEED bit for PORT_POWER.
+        if self.speed == PortSpeed::Super {
+            Ok(PortSpeed::Super)
+        } else if status & PSTAT_HIGH_SPEED != 0 {
             Ok(PortSpeed::High)
+        } else if status & PSTAT_LOW_SPEED != 0 {
+            Ok(PortSpeed::Low)
         } else {
             Ok(PortSpeed::Full)
         }

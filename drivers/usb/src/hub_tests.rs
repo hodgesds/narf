@@ -10,12 +10,29 @@ use narf_lib::sync::IrqSafeSpinLock;
 // Device + Configuration descriptors captured from the physical VIA hub.
 const VIA_DESCRIPTORS: &[u8] = include_bytes!("hid/fixtures/via-2817.bin");
 
+// Configuration tree of the 2109:0822 SuperSpeed companion at 5000 Mb/s.
+const VIA_SS_CONFIG: &[u8] = &[
+    9, 2, 31, 0, 1, 1, 0, 0xe0, 0, 9, 4, 0, 0, 1, 9, 0, 0, 0, 7, 5, 0x81, 0x13, 2, 0, 8, 6, 0x30,
+    0, 0, 2, 0,
+];
+const USB2_DESC: &[u8] = &[9, 0x29, 4, 0x60, 0, 50, 0, 0, 0xff];
+const SS_DESC: &[u8] = &[12, 0x2a, 4, 0, 0, 10, 0, 4, 0, 0, 0, 0];
+// BOS with symmetric 5 Gb/s (ID 1, SS) and 10 Gb/s (ID 3, SSP) RX attributes.
+const SSP_BOS: &[u8] = &[
+    5, 0x0f, 25, 0, 1, 20, 0x10, 0x0a, 0, 0x21, 0, 0, 0, 0, 0, 0, 0, 0x31, 0, 5, 0, 0x33, 0x40, 10,
+    0,
+];
+
 struct HubFirmware {
     alternate: AtomicU16,
     wanted_alternate: u16,
     interface: u16,
     powered: AtomicU16,
     reject_select: bool,
+    descriptor: &'static [u8],
+    depth: Option<u16>,
+    port_reply: Option<&'static [u8]>,
+    bos: Option<&'static [u8]>,
     requests: IrqSafeSpinLock<Vec<HubRequest>>,
     /// GET_STATUS reads of `LATE_PORT`; it connects on the second.
     late_reads: AtomicU16,
@@ -38,6 +55,10 @@ impl HubFirmware {
             interface: 0,
             powered: AtomicU16::new(0),
             reject_select,
+            descriptor: USB2_DESC,
+            depth: None,
+            port_reply: None,
+            bos: Some(SSP_BOS),
             requests: IrqSafeSpinLock::new(Vec::new()),
             late_reads: AtomicU16::new(0),
             late_change: AtomicBool::new(false),
@@ -54,6 +75,32 @@ impl HubTransport for HubFirmware {
         request: HubRequest,
         data: &'a mut [u8],
     ) -> Result<usize, xhci::XhciError> {
+        if slot == 7
+            && request
+                == (HubRequest {
+                    kind: 0x80,
+                    code: 6,
+                    value: 0xf00,
+                    index: 0,
+                })
+        {
+            let bos = self.bos.ok_or(xhci::XhciError::CmdFailed(6))?;
+            let bytes = &bos[..data.len().min(bos.len())];
+            data[..bytes.len()].copy_from_slice(bytes);
+            return Ok(bytes.len());
+        }
+        if let Some(reply) = self.port_reply {
+            if slot == 7
+                && request.kind == 0xa3
+                && request.code == 0
+                && ((data.len() == 4 && request.value == 0)
+                    || (data.len() == 8 && request.value == 2))
+            {
+                let n = reply.len().min(data.len());
+                data[..n].copy_from_slice(&reply[..n]);
+                return Ok(n);
+            }
+        }
         if slot == 7 && request.kind == 0xa3 && request.code == 0 && data.len() == 4 {
             // GET_STATUS(port): LATE_PORT's device connects between the
             // first and second read, latching C_PORT_CONNECTION.
@@ -80,16 +127,19 @@ impl HubTransport for HubFirmware {
                 != (HubRequest {
                     kind: 0xa0,
                     code: 6,
-                    value: 0x2900,
+                    value: if self.depth.is_some() { 0x2a00 } else { 0x2900 },
                     index: 0,
                 })
         {
             return Err(xhci::XhciError::CmdFailed(6));
         }
+        if self.depth.is_some() && data.len() != 12 {
+            return Err(xhci::XhciError::CmdFailed(6));
+        }
         self.requests.lock().push(request);
-        let descriptor = [9, 0x29, 4, 0x60, 0, 50, 0, 0, 0xff];
-        data[..descriptor.len()].copy_from_slice(&descriptor);
-        Ok(descriptor.len())
+        let n = self.descriptor.len().min(data.len());
+        data[..n].copy_from_slice(&self.descriptor[..n]);
+        Ok(n)
     }
 
     async fn write(&self, slot: u8, request: HubRequest) -> Result<usize, xhci::XhciError> {
@@ -98,6 +148,12 @@ impl HubTransport for HubFirmware {
         }
         self.requests.lock().push(request);
         match request {
+            HubRequest {
+                kind: 0x20,
+                code: 12,
+                value,
+                index: 0,
+            } if self.depth == Some(value) => Ok(0),
             HubRequest {
                 kind: 1,
                 code: 11,
@@ -186,6 +242,7 @@ fn smoke_hub_negotiates_multiple_tt() -> TestResult {
         HUB_PROTOCOL_MULTI_TT,
         PortSpeed::High,
         &VIA_DESCRIPTORS[18..],
+        0,
     )) {
         Ok(hub) => hub,
         Err(_) => return TestResult::Fail("multiple-TT hub attach failed"),
@@ -214,6 +271,7 @@ fn smoke_hub_falls_back_to_single_tt_when_switch_fails() -> TestResult {
         HUB_PROTOCOL_MULTI_TT,
         PortSpeed::High,
         &VIA_DESCRIPTORS[18..],
+        0,
     )) {
         Ok(hub) => hub,
         Err(_) => return TestResult::Fail("hub rejected after a refused multiple-TT alternate"),
@@ -244,6 +302,7 @@ fn smoke_hub_single_tt_does_not_switch_alternate() -> TestResult {
         HUB_PROTOCOL_SINGLE_TT,
         PortSpeed::High,
         &VIA_DESCRIPTORS[18..],
+        0,
     )) {
         Ok(hub) => hub,
         Err(_) => return TestResult::Fail("single-TT hub attach failed"),
@@ -275,6 +334,7 @@ fn smoke_hub_rejects_missing_multiple_tt_alternate() -> TestResult {
             HUB_PROTOCOL_MULTI_TT,
             PortSpeed::High,
             config,
+            0,
         )),
         Err(HubError::BadDescriptor)
     ) || !firmware.requests.lock().is_empty()
@@ -303,6 +363,7 @@ fn smoke_hub_selects_advertised_interface_and_alternate() -> TestResult {
         HUB_PROTOCOL_MULTI_TT,
         PortSpeed::High,
         &config,
+        0,
     )) {
         Ok(hub) => hub,
         Err(_) => return TestResult::Fail("advertised hub interface/alternate was not selected"),
@@ -330,6 +391,7 @@ fn single_tt_hub(firmware: &mut HubFirmware) -> Option<UsbHub> {
         HUB_PROTOCOL_SINGLE_TT,
         PortSpeed::High,
         &VIA_DESCRIPTORS[18..],
+        0,
     ))
     .ok()
 }
@@ -435,4 +497,134 @@ fn smoke_hub_walk_acks_resume_completion_on_awake_port() -> TestResult {
 kernel_test_in!(
     "drivers/usb/hub",
     smoke_hub_walk_acks_resume_completion_on_awake_port
+);
+
+fn smoke_superspeed_hub_attach_and_child_speed() -> TestResult {
+    let mut firmware = HubFirmware::new(false);
+    firmware.descriptor = SS_DESC;
+    firmware.wanted_alternate = 0;
+    for (route, depth, speed) in [(0, 0, PortSpeed::Super), (0x32, 2, PortSpeed::SuperPlus)] {
+        firmware.depth = Some(depth);
+        firmware.requests.lock().clear();
+        let Ok(hub) = narf_scheduler::block_on_spin(UsbHub::attach_transport(
+            &firmware,
+            7,
+            0,
+            3,
+            speed,
+            VIA_SS_CONFIG,
+            route,
+        )) else {
+            return TestResult::Fail("SuperSpeed descriptor/depth request stalled");
+        };
+        if hub.is_multi_tt()
+            || hub.descriptor.num_ports != 4
+            || hub.status.map(|s| (s.dci, s.len)) != Some((3, 2))
+        {
+            return TestResult::Fail("SuperSpeed hub port count, TT or status endpoint wrong");
+        }
+        let reqs = firmware.requests.lock();
+        if reqs.len() != 6
+            || reqs[0].value != 0x2a00
+            || reqs[1].code != 12
+            || reqs[1].value != depth
+            || reqs[2..].iter().any(|r| r.value != PORT_POWER)
+        {
+            return TestResult::Fail("SuperSpeed hub depth must precede powering the ports");
+        }
+        drop(reqs);
+        // Connected and powered. Bit 9 is power on SuperSpeed hubs.
+        firmware.port_reply = Some(&[3, 2, 0, 0, 3, 0, 0, 0]);
+        if narf_scheduler::block_on_spin(hub.port_speed_transport(&firmware, 1)) != Ok(speed) {
+            return TestResult::Fail("wrong negotiated downstream speed");
+        }
+        if speed == PortSpeed::SuperPlus {
+            for reply in [&[3, 2, 0, 0, 1, 0, 0, 0][..], &[3, 2, 0, 0, 2, 0, 0, 0]] {
+                firmware.port_reply = Some(reply);
+                if narf_scheduler::block_on_spin(hub.port_speed_transport(&firmware, 1))
+                    != Ok(PortSpeed::Super)
+                {
+                    return TestResult::Fail("5 Gb/s or unknown speed ID must remain SuperSpeed");
+                }
+            }
+            firmware.bos = None;
+            firmware.port_reply = Some(&[3, 2, 0, 0, 3, 0, 0, 0]);
+            if narf_scheduler::block_on_spin(hub.port_speed_transport(&firmware, 1))
+                != Ok(PortSpeed::Super)
+            {
+                return TestResult::Fail("unavailable BOS must leave the child at SuperSpeed");
+            }
+        }
+        firmware.port_reply = Some(&[3, 2]);
+        if narf_scheduler::block_on_spin(hub.port_speed_transport(&firmware, 1))
+            != Err(HubError::BadDescriptor)
+        {
+            return TestResult::Fail("short port status accepted");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/hub",
+    smoke_superspeed_hub_attach_and_child_speed
+);
+
+fn smoke_hub_rejects_wrong_short_and_stalled_descriptors() -> TestResult {
+    let mut firmware = HubFirmware::new(false);
+    for (speed, descriptor, depth, expected) in [
+        (
+            PortSpeed::Super,
+            USB2_DESC,
+            Some(0),
+            HubError::BadDescriptor,
+        ),
+        (
+            PortSpeed::Super,
+            &SS_DESC[..11],
+            Some(0),
+            HubError::BadDescriptor,
+        ),
+        (
+            PortSpeed::Super,
+            SS_DESC,
+            Some(1),
+            HubError::Xhci(xhci::XhciError::CmdFailed(6)),
+        ),
+        (
+            PortSpeed::Super,
+            SS_DESC,
+            None,
+            HubError::Xhci(xhci::XhciError::CmdFailed(6)),
+        ),
+        (PortSpeed::High, SS_DESC, None, HubError::BadDescriptor),
+        (
+            PortSpeed::High,
+            &USB2_DESC[..8],
+            None,
+            HubError::BadDescriptor,
+        ),
+    ] {
+        firmware.depth = depth;
+        firmware.descriptor = descriptor;
+        if narf_scheduler::block_on_spin(UsbHub::attach_transport(
+            &firmware,
+            7,
+            0,
+            0,
+            speed,
+            VIA_SS_CONFIG,
+            0,
+        ))
+        .err()
+            != Some(expected)
+            || firmware.powered.load(Ordering::Acquire) != 0
+        {
+            return TestResult::Fail("wrong/truncated descriptor or depth failure published a hub");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/hub",
+    smoke_hub_rejects_wrong_short_and_stalled_descriptors
 );

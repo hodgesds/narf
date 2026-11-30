@@ -5096,6 +5096,18 @@ impl Xhci {
         Some((d.port, d.speed, d.max_packet_ep0))
     }
 
+    /// Route assigned by Address Device, used for a SuperSpeed hub's SET_HUB_DEPTH.
+    pub(crate) fn slot_route_string(&self, slot_id: u8) -> Option<u32> {
+        let devices = self.devices.lock();
+        Some(
+            devices
+                .get(slot_id as usize)?
+                .as_ref()?
+                .topology
+                .route_string,
+        )
+    }
+
     /// First addressed slot id bound to `root_port` whose retained
     /// topology has exactly `route_string`, or `None`. Root-hub
     /// devices have route 0; a hub's downstream child is identified

@@ -210,6 +210,15 @@ also consult upstream Linux GPL sources.
   binds an addressed, configured hub. A high-speed protocol-2 hub must expose
   a multiple-TT alternate for that interface; if it refuses `SET_INTERFACE`
   the hub continues single-TT in alternate 0 (Linux `hub_configure`).
+  USB 2 hubs return class descriptor `0x29`. At SuperSpeed and SuperSpeedPlus
+  the driver requests the 12-byte `0x2a` descriptor and sends `SET_HUB_DEPTH`
+  before port power. The xHCI route supplies the depth, zero for an external
+  hub connected directly to a root port. A failed depth request aborts attach.
+  `port_speed` uses USB 2 low/high flags only on USB 2 hubs. Children of
+  SuperSpeed hubs use SuperSpeed. On SuperSpeedPlus hubs the driver reads
+  extended port status and matches its RX speed ID and lane count against the
+  hub's BOS sublink attributes, following Linux `get_port_ssp_rate`. A missing
+  BOS or unknown sublink speed leaves the child at SuperSpeed.
   `interface_alt` and `interface_protocol` retain the selected mode;
   `is_multi_tt()` describes that active mode, rather than the Device
   Descriptor capability. `Xhci::mark_as_hub(slot, ports, multi_tt, ttt)`
