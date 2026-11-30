@@ -142,7 +142,7 @@ pub struct ClockCaps {
 
 /// Linux `scaled_ppm_to_ppb`: `(1 + ppm) * 125 >> 13`.
 pub const fn scaled_ppm_to_ppb(scaled_ppm: i64) -> i64 {
-    (1 + scaled_ppm) * 125 >> 13
+    ((1 + scaled_ppm) * 125) >> 13
 }
 
 pub trait HardwareClock: core::fmt::Debug + Send + Sync {
