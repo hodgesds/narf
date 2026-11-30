@@ -969,3 +969,38 @@ fn smoke_aqc_life_mqprio_tc_change() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_mqprio_tc_change);
+
+fn smoke_aqc_life_nic_control_mqprio_reports_tc_queues() -> TestResult {
+    use narf_net::nic::NicControl;
+    // NicControl::setup_tc_mqprio → aq_ndo_setup_tc; the reply carries
+    // aq_nic_start's netdev_set_tc_queue(i, aq_vecs, aq_vecs * i): one
+    // vector here, so TC i is (count 1, offset i).
+    let dev = A2Dev::new();
+    let nic = a2_nic(&dev);
+    if nic.aq_nic_ndev_prepare().is_err() {
+        return TestResult::Fail("aq_nic_ndev_prepare failed");
+    }
+    let name = bind_iface(&nic, "aqtcq%d");
+    narf_net::iface::set_link_state(&name, true);
+    let _ = crate::netdev::aq_ndev_admin_work(&nic);
+    let adapter = crate::netdev::AqNetIf { nic: nic.clone() };
+    let mut m = mqprio(2, [0, 0, 0, 0, 1, 1, 1, 1], 0);
+    let r = adapter.setup_tc_mqprio(&mut m);
+    let mut bad = mqprio(5, [0; 8], 0);
+    let refused = adapter.setup_tc_mqprio(&mut bad);
+    narf_net::iface::set_link_state(&name, false);
+    let _ = crate::netdev::aq_ndev_admin_work(&nic);
+    narf_net::iface::unregister(&name);
+    if r.is_err() || m.count[..2] != [1, 1] || m.offset[..2] != [0, 1] {
+        return TestResult::Fail("mqprio reply does not carry the driver's TC queues");
+    }
+    // -EOPNOTSUPP (95) for a non-power-of-two count.
+    if refused != Err(95) {
+        return TestResult::Fail("5 TCs not refused with -EOPNOTSUPP");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_life_nic_control_mqprio_reports_tc_queues
+);

@@ -1526,4 +1526,22 @@ pub fn aq_ethtool_get_ts_info(nic: &crate::nic::AqNic) -> AqTsInfo {
     fn vlan_rx_kill_vid(&self, _proto: u16, vid: u16) -> narf_net::nic::Result<()> {
         crate::netdev::aq_ndo_vlan_rx_kill_vid(&self.nic, vid).map_err(crate::hw::NicError::errno)
     }
+
+    /// `ndo_setup_tc(TC_SETUP_QDISC_MQPRIO)` = `aq_ndo_setup_tc`
+    /// (`aq_main.c`). In offload mode the qdisc reports the TC queues
+    /// the driver set with `netdev_set_tc_queue` in `aq_nic_start`
+    /// (`mqprio_dump` → `mqprio_qopt_reconstruct` reads
+    /// `dev->tc_to_txq`), so those are copied back.
+    // Added by lane life (aq_ndo_setup_tc lives in netdev.rs).
+    fn setup_tc_mqprio(&self, mqprio: &mut narf_net::nic::Mqprio) -> narf_net::nic::Result<()> {
+        crate::netdev::aq_ndo_setup_tc(&self.nic, mqprio).map_err(crate::hw::NicError::errno)?;
+        let g = self.nic.lock();
+        let n = core::cmp::min(usize::from(mqprio.num_tc), g.ndev.tc_queue.len());
+        for tc in 0..n {
+            let (count, offset) = g.ndev.tc_queue[tc];
+            mqprio.count[tc] = count;
+            mqprio.offset[tc] = offset;
+        }
+        Ok(())
+    }
 }
