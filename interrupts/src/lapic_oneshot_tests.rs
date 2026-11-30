@@ -292,6 +292,17 @@ fn run_smp_wake(online: u64, me: usize, hpet_vector: Option<u8>) -> TestResult {
     // on) for the probe. Only the probe's event may interrupt.
     let bsp = &PROBES[me];
     bsp.reset();
+    // Drain a pending timer softirq before stopping the tick. A raised
+    // softirq makes `next_timer_event_ns_local` report one tick out, so the
+    // one-shot is re-armed every millisecond until the executor runs it —
+    // and this CPU spins below without ever yielding to the executor, so
+    // the flag would stick for the whole window and the "stopped" tick
+    // would fire ~once per millisecond (21 IRQs in 20 ms on CI). The
+    // executor drains it on the next round in production; here the test
+    // drains it itself, so the re-arm targets the probe.
+    if narf_time::timer::softirq_pending_on(me) {
+        narf_time::timer::run_timer_softirq();
+    }
     let irqs = timer_irqs_on(me);
     narf_lib::sync::without_interrupts(|| {
         bsp.arm();
