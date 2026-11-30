@@ -239,6 +239,31 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   the applied config; `nic::hwtstamp_get` backs SIOCGHWTSTAMP. The defaults
   bridge to the boolean `timestamps()` / `timestamp_config()` pair (TX
   OFF/ON only, any filter → ALL). `timestamp_info()` remains ts_info.
+- **MACsec offload** (`net::macsec`, Linux `include/net/macsec.h`):
+  `MacsecOffload` is `struct macsec_ops` — `dev_open/dev_stop`,
+  `add/upd/del_secy`, `add/upd/del_rxsc`, `add/upd/del_rxsa`,
+  `add/upd/del_txsa` and `get_dev/tx_sc/tx_sa/rx_sc/rx_sa_stats` (returning
+  `DevStats`, `TxScStats`, `TxSaStats`, `RxScStats`, `RxSaStats`, the Linux
+  stat structs), each taking a `MacsecContext { iface, offload, secy,
+  rx_sc, sa: SaContext { update_pn, assoc_num, key, rx_sa, tx_sa } }`.
+  `SecY` carries sci, mac, key/icv length, validate_frames, xpn,
+  operational, protect_frames, replay_protect/window, `TxSc { active,
+  encoding_sa, encrypt, send_sci, end_station, scb, sa[4] }` and the `RxSc
+  { sci, active, sa[4] }` list; `RxSa` / `TxSa` hold next_pn, active, ssci,
+  key id + XPN salt and the key as an `SaKey` (zeroed on drop, length-only
+  `Debug`). Every op defaults to -EOPNOTSUPP (Linux treats a *missing* op
+  as success; a driver wanting that returns `Ok`). `set_macsec_offload /
+  macsec_offload / clear_macsec_offload` keep a per-interface registry,
+  cleared on unregister. NARF has **no software MACsec netdev and no `ip
+  macsec` netlink**: `OffloadedSecY` is the in-kernel entry point a future
+  MACsec device calls (`create` = `mdo_add_secy`, `open`/`stop`,
+  `update_secy`, rxsc/rxsa/txsa add/upd/del, stats, `destroy` / drop =
+  `mdo_del_secy`). It ports `drivers/net/macsec.c` request rules: key
+  length = `key_len`, PN ≠ 0 and 32-bit unless XPN, XPN needs SSCI + salt,
+  TX SA needs a PN, occupied AN -EBUSY, deleting an active SA -EBUSY,
+  duplicate RX SCI -EEXIST, unknown SC/SA -ENODEV; the SA reaches
+  `mdo_add_*sa` (with its key) before it joins the tree, the active
+  encoding SA sets `operational`, and updates roll back on a driver error.
 
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside

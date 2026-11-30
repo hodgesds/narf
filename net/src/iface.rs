@@ -1456,6 +1456,7 @@ pub fn unregister(name: &str) -> bool {
         retirement.notify();
     }
     if removed {
+        crate::macsec::clear_macsec_offload(name);
         crate::ipv4::remove_interface_binding(name);
         crate::udp_sock::remove_interface(name);
         crate::arp_cache::remove_interface_pending(name);
