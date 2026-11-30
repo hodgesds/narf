@@ -232,6 +232,47 @@ jobs:
           CI_CLIPPY_CRATES: ${{ needs.changes.outputs.host_clippy_crates }}
         run: cargo narf ci clippy-changed --arch=host --packages "$CI_CLIPPY_CRATES"
 
+  # ── Fail-fast lint gate ──────────────────────────────────────────
+  # The heavy test jobs below (boot-smoke, kernel-test,
+  # kernel-test-gpu, net-smoke, musl-build) `need` this job, so a fmt
+  # or clippy failure skips them instead of burning 40–80 min of TCG
+  # runner time per leg. Measured on the main oracles (runs 46334319006,
+  # 46263492971): fmt ~1 min, clippy-kernel ~7–10 min/arch, test legs
+  # ~40–80 min each — a lint-failing full run skips ~350–450
+  # runner-minutes; a passing PR pays ~+8 min wall-clock (clippy is the
+  # long pole) on a pipeline whose critical path is already 60–80 min.
+  #
+  # Why an aggregator instead of `needs: [fmt, clippy-kernel]` on each
+  # test job: clippy-kernel is conditional (`if: run_clippy`), and
+  # GitHub skips any job whose needed job was skipped. A change
+  # confined to `build/cargo-narf/` forces a full test run (infra path)
+  # while `run_clippy` is false (cargo-narf is a host crate, so
+  # `clippy_crates` is empty) — direct `needs:` would silently skip
+  # every test job on exactly that change, including the main oracle.
+  # The aggregator runs under `if: always()` and treats a skipped lint
+  # job as OK while failing on a failed/cancelled one; the test jobs
+  # themselves carry no `if: always()` and skip on a failed gate by
+  # plain `needs:` semantics. `fmt` never skips (no `if:`), so it is
+  # always a real result.
+  lint-gate:
+    name: lint gate (fmt + clippy)
+    needs: [fmt, clippy-kernel, clippy-host]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if any lint gate failed
+        run: |
+          fail=0
+          for pair in "fmt:${{ needs.fmt.result }}" "clippy-kernel:${{ needs.clippy-kernel.result }}" "clippy-host:${{ needs.clippy-host.result }}"; do
+            name="${pair%%:*}"
+            result="${pair##*:}"
+            case "$result" in
+              success|skipped) echo "$name: $result (ok)" ;;
+              *) echo "::error::lint gate: $name $result"; fail=1 ;;
+            esac
+          done
+          exit "$fail"
+
   uefi-loader:
     name: UEFI loader unit tests and aarch64 lint
     needs: changes
@@ -255,7 +296,7 @@ jobs:
 
   boot-smoke:
     name: boot-smoke / ${{ matrix.arch }}
-    needs: changes
+    needs: [changes, lint-gate]
     if: needs.changes.outputs.run_boot_smoke == 'true'
     runs-on: ubuntu-latest
     strategy:
@@ -376,7 +417,7 @@ jobs:
   # only its group and reruns re-run only that group. See `cargo narf smoke musl-demo`.
   musl-build:
     name: musl-demo build (x86_64)
-    needs: changes
+    needs: [changes, lint-gate]
     if: needs.changes.outputs.run_musl_demo == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -468,7 +509,7 @@ jobs:
 
   net-smoke:
     name: net-smoke (x86_64, off-box serving)
-    needs: changes
+    needs: [changes, lint-gate]
     if: needs.changes.outputs.run_net_smoke == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -717,7 +758,7 @@ jobs:
 
   kernel-test:
     name: kernel-test (${{ matrix.arch }})
-    needs: changes
+    needs: [changes, lint-gate]
     if: needs.changes.outputs.run_kernel_test == 'true'
     runs-on: ubuntu-latest
     strategy:
@@ -1000,7 +1041,7 @@ jobs:
   # boot + postflight for this architecture.
   kernel-test-gpu:
     name: kernel-test (gpu) / ${{ matrix.arch }}
-    needs: changes
+    needs: [changes, lint-gate]
     if: needs.changes.outputs.run_gpu_tests == 'true'
     runs-on: ubuntu-latest
     strategy:
