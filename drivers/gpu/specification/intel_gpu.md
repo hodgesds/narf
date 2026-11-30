@@ -838,7 +838,11 @@ display 9-11 stop order), HDMI and MST through `SourceFamily::of`; the
 USB-C DP Alt Mode bridge drives Gen12 Dekel and Ice Lake MG ports.
 Unsupported generations return before HPD
 register access; enabling the Xe-LPG internal panel must not enable Gen12
-ports.
+ports. After probe, a runtime HPD drain re-polls the level-based hotplug
+monitor every 100 ms for a sink attached after boot, on generations
+without the Gen9 IRQ owner (whose service task already drains on hotplug
+plus its 100 ms lost-edge fallback); the probe-time drain alone never
+sees a late plug.
 The Gen12 gate is necessary but insufficient: physical combo-B HPD/SST also
 requires exact TGL/ADL-P/N GPU and actually observed matching PCH policy.
 
@@ -2419,7 +2423,8 @@ Public interface:
   capabilities, and whether the mode's character rate
   demands scrambling. No display registers are touched.
 - `activate(mmio, probe, fb) -> HdmiConnection` — SCDC
-  configuration where required, the WRPLL modeset
+  configuration on every HDMI enable for an SCDC-capable
+  sink (Linux parity), the WRPLL modeset
   (`Modeset::modeset_hdmi`), the AVI infoframe, then
   display-audio publication. `connect` composes the two.
 - `disconnect(mmio, conn)` — audio disable + sink clear,
@@ -2459,9 +2464,18 @@ TMDS bit-clock ratio, plus both TRANS_DDI_FUNC_CTL HDMI
 bits (Scrambling Enabled bit 0, High TMDS Char Rate
 bit 4); the PLL still runs at 5× the character rate (the
 1/40 ratio divides the bit clock, not the character-rate
-clock). At or below 340 Mcsc the sink is not touched over
-SCDC at all. A >340 Mcsc mode against a sink whose HF-VSDB
-does not declare SCDC is refused with
+clock). At or below 340 Mcsc TMDS_CONFIG is still written
+on every enable for an SCDC-capable sink, Linux parity
+(`intel_ddi_enable_hdmi` calls
+`intel_hdmi_handle_sink_scrambling` unconditionally):
+low-rate scrambling (1/10 ratio, TRANS_DDI_FUNC_CTL bit 0
+only) when the sink declares LTE_340Mcsc_scramble and the
+source can scramble there (`source_supports_scrambling`:
+the source max TMDS exceeds 340 MHz — false only for
+display-9 Skylake at 300 MHz), otherwise an explicit
+reset to the 1/10 ratio, unscrambled. A sink without SCDC
+is never touched over SCDC. A >340 Mcsc mode against a
+sink whose HF-VSDB does not declare SCDC is refused with
 `ScramblingUnsupported`, never silently degraded.
 
 SCDC sequence (`configure_scdc`): refuse unless the
@@ -2476,10 +2490,9 @@ buffer enable; both precede any TMDS data). SCRAMBLER_STATUS
 (0x21) is read only after the stream runs and recorded as
 `HdmiConnection::scrambler_status`; like Linux, it does not
 gate the connect. Disconnect resets the ratio and scrambling
-before the pipeline comes down. The admission rule stays
-narrower than Linux's: at or below 340 Mcsc SCDC is never
-touched, where Linux also writes a scrambling-capable sink's
-TMDS_CONFIG.
+before the pipeline comes down. The admission rule matches
+Linux's: TMDS_CONFIG is written on every HDMI enable for an
+SCDC-capable sink, at any rate.
 
 Clocking: HDMI rates do not come from the fixed DP PLL
 rows — `intel_gpu_pll::hdmi_wrpll_coeffs` runs the WRPLL
@@ -2536,8 +2549,12 @@ not constitute unplug proof or qualify live retraining.
 
 Invariants:
 
-- A ≤340 Mcsc connect produces zero SCDC-slave traffic
-  (fixture-asserted over the recorded GMBUS programs).
+- A ≤340 Mcsc connect against an SCDC-capable sink writes
+  TMDS_CONFIG on enable — the reset (0x00, 0x00) or
+  low-rate scrambling (0x00, 0x01) — and a ≤340 Mcsc
+  connect against a sink without SCDC produces zero
+  SCDC-slave traffic (fixture-asserted over the recorded
+  GMBUS programs).
 - SCDC writes precede the first TRANS_DDI_FUNC_CTL write,
   and SCRAMBLER_STATUS is read only after the DDI buffer is
   enabled (fixture-asserted over the recorded write log).
@@ -2551,7 +2568,8 @@ Invariants:
 Fixtures: a GMBUS sink model (EDID store + SCDC register
 file decoding the GMBUS1 program fields itself, wait phase
 only for CYCLE_WAIT programs, E-DDC segment reset on STOP)
-exercising 1080p connect with no SCDC traffic, 4K60 connect
+exercising 1080p connect with the SCDC reset, 1080p
+low-rate scrambling, 4K60 connect
 with the ratio-then-scrambling RMW + post-stream status +
 func-ctl bit pins, 4K60 refused without SCDC, an unlocked
 scrambler reported after the stream without failing the
@@ -5376,7 +5394,7 @@ and `drivers/gpu/intel_gpu`
 (`smoke_mtl_external_hook_pass_publishes_and_retires_hdmi_route`). These
 were intentionally corrected: `smoke_pin_pair_round_trip`,
 `smoke_edid_read_program_layout`, `smoke_transport_pin_pair_selection`,
-`smoke_hdmi_1080p_connect_no_scdc_traffic` (it now pins pin 2),
+`smoke_hdmi_1080p_connect_resets_scdc` (it now pins pin 2),
 `smoke_hdmi_source_family_arb_slots_and_missing_foreign_metadata_refusal`
 (ADL-S has no DDI B), `smoke_mtl_hdmi_pll_tables_and_typed_refusals` and
 `smoke_mtl_hdmi_probe_refusals_before_mmio`.
@@ -5459,8 +5477,8 @@ Remaining: VBT consumers for the panel (PPS, eDP link, backlight) and for
 the VBT `max_tmds_clock`, DP rate and lane caps; driving a VBT AUX remap or a
 dedicated-external Type-C port; PnP-ID and OpRegion (SWSCI)
 panel-type selection; the PCI option ROM mapping; Gen12 port existence from
-the VBT; Gen12 SCDC for scrambling-capable sinks at or below 340 MHz, as Linux
-writes them; and GMBUS burst reads above 511 bytes. Native fixtures cover all
+the VBT; Gen12 SCDC for scrambling-capable sinks at or below 340 MHz is
+now implemented as Linux writes them; and GMBUS burst reads above 511 bytes. Native fixtures cover all
 of this; it has not been tested against physical VBTs or sinks.
 
 New native tests: `drivers/gpu/intel_gpu_vbt` (16),
@@ -5473,7 +5491,7 @@ and `drivers/gpu/intel_gpu_hdmi` (1). These were intentionally corrected:
 `smoke_transport_scdc_write_then_read`. They now follow the `do_gmbus_xfer`
 conversations, and the first four also had a GMBUS0 select of 3 left over from
 before the pin renumbering. On the Gen12 side,
-`smoke_hdmi_1080p_connect_no_scdc_traffic` and
+`smoke_hdmi_1080p_connect_resets_scdc` and
 `smoke_hdmi_4k60_scdc_scrambling` follow the Linux EDID and SCDC sequences, and
 `smoke_hdmi_edid_segment_pointer` checks the chained segment write.
 `smoke_hdmi_scdc_verify_failure` became

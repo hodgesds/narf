@@ -333,8 +333,14 @@ kernel_test_in!(
 
 fn vcn4_static_boot_pg_sets_power_and_cache_windows() -> TestResult {
     let (_pool, mut e) = fixture(true);
+    // Start with DYN enabled, reserved bit1 and an existing delay bit set.
+    // Linux clears only DYN and ORs its delay bits, preserving the others.
+    e.io.regs.insert(VCN + u64::from(CGC_CTRL) * 4, 0xb);
     if run(e.start(IMAGE)) != Ok(()) || e.state != State::Ready {
         return TestResult::Fail("static start did not reach Ready");
+    }
+    if e.reg(CGC_CTRL) != Ok(0x10e) {
+        return TestResult::Fail("clock setup lost reserved or existing delay bits");
     }
     if !e
         .io
@@ -489,7 +495,7 @@ kernel_test_in!(
 
 fn vcn4_dpg_offset_remaps_soc15_windows() -> TestResult {
     if dpg::offset(0x1fa00, 0) != 0
-        || dpg::offset(0x1fa00 + 0x25fc, 0) != 0x977
+        || dpg::offset(0x1fa00 + 0x25fc, 0) != 0x97f
         || dpg::offset(0x22000, 0) != 0x8800
         || dpg::offset(0x1f800, 0) != 0xc000
         || dpg::offset(0x48200, 0) != 0

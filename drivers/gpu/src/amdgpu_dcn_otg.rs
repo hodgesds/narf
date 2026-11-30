@@ -180,13 +180,11 @@ fn layout_shift(profile: Profile, reg: u64) -> i64 {
         // DCN 3.1.2 and 3.1.5 share the DCN31 timing generator
         // (`OPTC_COMMON_REG_LIST_DCN3_1`; `OPTC_COMMON_MASK_SH_LIST_DCN31X`
         // is exactly `OPTC_COMMON_MASK_SH_LIST_DCN3_1`).
-        Profile::Dcn312 | Profile::Dcn315 => i64::from(reg >= DCN315_INSERTED),
+        Profile::Dcn21 | Profile::Dcn312 | Profile::Dcn315 => i64::from(reg >= DCN315_INSERTED),
         // DCN 3.2 agrees with 3.1.4 on every OTG register this module
         // touches (dcn_3_2_0_offset.h vs dcn_3_1_4_offset.h: H_TOTAL
         // 0x1b2a through VREADY 0x1b88 identical, no 3.1.5-style insert).
-        // DCN 2.1 joins the zero arm: no inserted register is known in
-        // its OTG block; revisit when the DCN 2.1 OTG block is ported.
-        Profile::Dcn21 | Profile::Dcn314 | Profile::Dcn320 | Profile::Dcn321 => 0,
+        Profile::Dcn314 | Profile::Dcn320 | Profile::Dcn321 => 0,
         Profile::Dcn35 => match reg {
             0..=0x1b33 => 0,
             0x1b34..=0x1b43 => 2,
@@ -216,7 +214,7 @@ impl<I: Io> Engine<I> {
         reg.wrapping_add_signed(layout_shift(self.profile, reg)) + self.instance as u64 * OTG_STRIDE
     }
     fn segment_shift(&self) -> u32 {
-        if self.profile.is_dcn30() {
+        if self.profile.is_dcn30() || self.profile == Profile::Dcn21 {
             8 // linux: ODM0_OPTC_DATA_SOURCE_SELECT__OPTC_SEG0_SRC_SEL__SHIFT
         } else {
             16 // linux: n/a (DCN 3.1.4 path)
@@ -226,8 +224,13 @@ impl<I: Io> Engine<I> {
         // linux-lit: 4=ODM0_OPTC_DATA_SOURCE_SELECT__OPTC_SEG1_SRC_SEL__SHIFT - ODM0_OPTC_DATA_SOURCE_SELECT__OPTC_SEG0_SRC_SEL__SHIFT
         // linux-lit: 8=ODM0_OPTC_DATA_SOURCE_SELECT__OPTC_SEG2_SRC_SEL__SHIFT - ODM0_OPTC_DATA_SOURCE_SELECT__OPTC_SEG0_SRC_SEL__SHIFT
         // linux-lit: 12=ODM0_OPTC_DATA_SOURCE_SELECT__OPTC_SEG3_SRC_SEL__SHIFT - ODM0_OPTC_DATA_SOURCE_SELECT__OPTC_SEG0_SRC_SEL__SHIFT
-        (first | SEGMENT_PARKED << 4 | SEGMENT_PARKED << 8 | SEGMENT_PARKED << 12)
-            << self.segment_shift()
+        let segments = if self.profile == Profile::Dcn21 {
+            // optc2_set_odm_bypass: DCN2 has two segments, not four.
+            first | SEGMENT_PARKED << 4
+        } else {
+            first | SEGMENT_PARKED << 4 | SEGMENT_PARKED << 8 | SEGMENT_PARKED << 12
+        };
+        segments << self.segment_shift()
     }
     fn odm(&self, reg: u64) -> u64 {
         reg + self.instance as u64 * ODM_STRIDE
@@ -348,7 +351,8 @@ impl<I: Io> Engine<I> {
             self.segments(self.instance as u32),
         )?;
         // linux-lit: 0x3=OTG0_OTG_H_TIMING_CNTL__OTG_H_TIMING_DIV_MODE_MASK
-        self.update(self.otg(OTG_H_TIMING_CNTL), 0x3, 0)?;
+        let timing_div_mask = if self.profile == Profile::Dcn21 { 1 } else { 3 };
+        self.update(self.otg(OTG_H_TIMING_CNTL), timing_div_mask, 0)?;
         self.set(self.odm(OPTC_MEMORY_CONFIG), 0)?;
         self.update(
             self.odm(OPTC_WIDTH_CONTROL),
@@ -369,8 +373,10 @@ impl<I: Io> Engine<I> {
         self.update(self.otg(OTG_CONTROL), 1 << 12 | 1 << 13, 0)
     }
     fn otg_vtg(&self) -> u64 {
-        let base = if self.profile.is_dcn30() {
+        let base = if self.profile.is_dcn30() || self.profile == Profile::Dcn21 {
             0x0528 // linux: mmVTG0_CONTROL
+        } else if self.profile == Profile::Dcn35 {
+            0x0537 // dcn_3_5_0_offset.h: regVTG0_CONTROL
         } else {
             VTG_CONTROL
         };
@@ -477,7 +483,7 @@ impl<I: Io> Engine<I> {
         )?;
         // linux-lit: 31=VTG0_CONTROL__VTG0_ENABLE__SHIFT
         self.update(self.otg_vtg(), 1 << 31, 1 << 31)?;
-        let disable_point = if self.profile.is_dcn30() {
+        let disable_point = if self.profile.is_dcn30() || self.profile == Profile::Dcn21 {
             3 // linux: n/a (literal in dcn10_optc.c:optc1_enable_crtc, OTG_DISABLE_POINT_CNTL)
         } else {
             2 // linux: n/a (DCN 3.1.4 path)
@@ -493,7 +499,7 @@ impl<I: Io> Engine<I> {
     /// the vertical timing generator and wait for the block to go idle. DCN
     /// 3.1.5 then clears the OPTC underflow, as optc31 does.
     async fn disable(&mut self) -> Result<(), Error> {
-        if !self.profile.is_dcn30() {
+        if !self.profile.is_dcn30() && self.profile != Profile::Dcn21 {
             self.set(
                 self.odm(OPTC_DATA_SOURCE_SELECT),
                 self.segments(SEGMENT_PARKED),

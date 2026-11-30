@@ -809,8 +809,9 @@ pub(crate) unsafe fn saved_syscall_regs(top: u64, state: *const u8) -> Option<[u
                 t.rip,
             ]);
         }
-        // `syscall`: UserState below the 16-byte domain snapshot.
-        let f = top - 16 - core::mem::size_of::<X86State>() as u64;
+        // `syscall`: UserState below the 16-byte domain snapshot and
+        // eight zeroed bytes of ABI-alignment padding.
+        let f = top - 24 - core::mem::size_of::<X86State>() as u64;
         // SAFETY: as above.
         let st = unsafe { core::ptr::read_volatile(f as *const X86State) };
         return (st.valid == 1).then_some([
@@ -884,8 +885,8 @@ impl UserTaskCtx {
     ///
     /// - own-stack task, x86_64 `syscall`: the asm entry builds a
     ///   [`UserState`](narf_arch::x86_64::user_mode::UserState) at
-    ///   `top - 16 - 152` (below a 16-byte domain snapshot whose last word is
-    ///   the 0..=2 domain kind);
+    ///   `top - 24 - 152` (below a 16-byte domain snapshot and eight zeroed
+    ///   bytes of ABI-alignment padding);
     /// - own-stack task, x86_64 `int 0x80`: the CPU and `common_trap` build a
     ///   [`TrapFrame`](narf_arch::x86_64::trap_frame::TrapFrame) ending at
     ///   `top`, whose last word is the user SS (RPL 3) — which is how the two
@@ -2652,6 +2653,9 @@ pub fn install_user_task_hooks() {
     // CPU time needs no hook: the scheduler's `cputime` accounting follows
     // the trap boundary and every switch of the own-stack continuation.
     narf_scheduler::stackful::set_user_perf_switch_hook(crate::perf_event::on_task_switch);
+    // Task-bound software counters (page faults, migrations, alignment,
+    // cgroup switches) are attributed through this hook by `narf_lib::perf`.
+    narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
     // Lets the scheduler's park-with-CPU-local-state report name the system
     // call the offending task is in.
     narf_scheduler::stackful::set_park_syscall_hook(crate::handlers::park_syscall_frame);
@@ -4409,6 +4413,9 @@ pub fn install_user_task_hooks() {
     install_execve_hook(user_task_execve_hook);
     install_freezer_hooks();
     narf_scheduler::stackful::set_user_perf_switch_hook(crate::perf_event::on_task_switch);
+    // Task-bound software counters (page faults, migrations, alignment,
+    // cgroup switches) are attributed through this hook by `narf_lib::perf`.
+    narf_lib::perf::set_sw_event_hook(crate::perf_event::note_task_sw_event);
     narf_scheduler::stackful::set_park_syscall_hook(crate::handlers::park_syscall_frame);
     narf_scheduler::stackful::enable_user_own_stack();
 }

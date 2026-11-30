@@ -1343,6 +1343,20 @@ fn smoke_userspace_sigwinch_handler_fires_on_resize_and_self_kill() -> TestResul
         cleanup();
         return TestResult::Fail("resize-path SIGWINCH left its pending bit set");
     }
+    // Delivery auto-blocks the delivered signal for the handler's
+    // duration (`finish_signal_delivery`, Linux `set_current_blocked`;
+    // the install carries no SA_NODEFER), and only `sys_sigreturn`
+    // restores the pre-handler mask. This harness never sigreturns —
+    // the FakeCtx just records the delivery — so without modelling
+    // that restore the second delivery would find SIGWINCH still
+    // blocked and never reach the handler. Pin the auto-block, then
+    // reset the signal state (mask included, handler table untouched)
+    // as the sigreturn would.
+    if crate::handlers::signal_mask_of(task) & crate::handlers::sig_bit(SIGWINCH as u32) == 0 {
+        cleanup();
+        return TestResult::Fail("resize-path SIGWINCH did not auto-block during its handler");
+    }
+    crate::handlers::__test_signal_reset();
 
     // (2) Self-kill path: kill(getpid(), SIGWINCH).
     let mut ctxk = FakeCtx {

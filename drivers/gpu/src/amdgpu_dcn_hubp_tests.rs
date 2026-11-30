@@ -23,6 +23,9 @@ impl Fake {
     }
 }
 impl Io for Fake {
+    fn wait_poll_limit(&self) -> Option<u32> {
+        Some(16)
+    }
     fn read(&mut self, reg: u64) -> u32 {
         if self.gone {
             return u32::MAX;
@@ -231,8 +234,18 @@ kernel_test_in!(
 
 fn hubp_initialization_uses_device_geometry_and_checks_before_writes() -> TestResult {
     let mut hubp = engine(1);
+    hubp.profile = Profile::Dcn320;
     if hubp.initialize(0x343) != Err(Error::Unsupported) || !hubp.io.writes.is_empty() {
-        return TestResult::Fail("RDNA2 initialization admitted a Phoenix pipe");
+        return TestResult::Fail("APU initialization admitted an unsupported discrete pipe");
+    }
+    for profile in [Profile::Dcn312, Profile::Dcn314, Profile::Dcn315] {
+        let mut apu = engine(1);
+        apu.profile = profile;
+        if apu.initialize(0x343).is_err()
+            || apu.io.values[(DCSURF_ADDR_CONFIG + STRIDE) as usize] != 0x0003_1003
+        {
+            return TestResult::Fail("APU initialization lost captured fabric geometry");
+        }
     }
     hubp.profile = Profile::Navi22;
     let at = |r: u64| (r + STRIDE) as usize;
@@ -565,4 +578,95 @@ fn hubp_dcn30_viewport_and_pitch_follow_min_set_viewport() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/dcn-hubp",
     hubp_dcn30_viewport_and_pitch_follow_min_set_viewport
+);
+
+fn hubp_dcn21_relocates_deadlines_and_preserves_reserved_fields() -> TestResult {
+    let mut h = engine(1);
+    h.profile = Profile::Dcn21;
+    let stride = 0xdc;
+    h.io.values[0x5e5 + stride] = 1 << 11; // reserved on DCN21
+    h.io.values[0x66c + stride] = 0x8000;
+    let gb = 2 | (3 << 12) | (1 << 19) | (2 << 26) | (2 << 6);
+    if h.initialize(gb).is_err()
+        || h.program_surface(&surface()).is_err()
+        || h.program_pacing(&registers()).is_err()
+    {
+        return TestResult::Fail("DCN21 HUBP programming");
+    }
+    if h.io.values[0x5e6 + stride] != 0x291a
+        || h.io.values[0x5e5 + stride] & (1 << 11) == 0
+        || h.io.values[0x66c + stride] & 0x8000 == 0
+    {
+        return TestResult::Fail("DCN21 GC9 geometry or reserved field");
+    }
+    // Literal DCN21 addresses, not the code's address translation.
+    if !h.io.writes.iter().any(|&(r, _)| r == 0x708)
+        || !h.io.writes.iter().any(|&(r, _)| r == 0x722)
+        || !h.io.writes.iter().any(|&(r, _)| r == 0x73b)
+        || h.io.writes.iter().any(|&(r, _)| r == 0x705 || r == 0x720)
+    {
+        return TestResult::Fail("DCN21 request/deadline register bank");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-hubp",
+    hubp_dcn21_relocates_deadlines_and_preserves_reserved_fields
+);
+
+fn hubp_strict_blank_requires_retirement_and_stops_fetch_first() -> TestResult {
+    let mut h = engine(0);
+    h.blanked = false;
+    h.io.stuck = true;
+    // A zero register must not be treated as retirement evidence.
+    if narf_scheduler::block_on_spin(h.blank_strict()) != Err(Error::Timeout)
+        || h.blanked
+        || h.blank_stalls != 1
+        || h.io.writes.first() != Some(&(0x5f3, 1))
+    {
+        return TestResult::Fail("strict blank released an unretired fetch");
+    }
+    h.io.stuck = false;
+    if narf_scheduler::block_on_spin(h.blank_strict()).is_err() || !h.blanked {
+        return TestResult::Fail("strict blank did not accept retired requests");
+    }
+    h.io.gone = true;
+    if narf_scheduler::block_on_spin(h.blank_strict()) != Err(Error::DeviceGone) {
+        return TestResult::Fail("strict blank ignored device removal");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-hubp",
+    hubp_strict_blank_requires_retirement_and_stops_fetch_first
+);
+
+fn hubp_dcn35_relocated_pacing_and_green_crossbar() -> TestResult {
+    let mut h = engine(0);
+    h.profile = Profile::Dcn35;
+    h.io.values[0x66c] = 0x8000;
+    if h.initialize(2).is_err() || h.program_pacing(&registers()).is_err() {
+        return TestResult::Fail("DCN35 HUBP programming");
+    }
+    if h.io.values[0x5f9] != 1 << 26
+        || h.io.values[0x5f4] & 0x1000000 == 0
+        || h.io.values[0x66c] & 0x00fcfff0 != 0x00e48000
+    {
+        return TestResult::Fail("DCN35 debug/FGCG/green crossbar or DET mask");
+    }
+    if !h.io.writes.iter().any(|&(reg, _)| reg == 0x628)
+        || !h.io.writes.iter().any(|&(reg, _)| reg == 0x643)
+        || !h.io.writes.iter().any(|&(reg, _)| reg == 0x65c)
+        || h.io
+            .writes
+            .iter()
+            .any(|&(reg, _)| reg == 0x5f7 || reg == 0x65d)
+    {
+        return TestResult::Fail("DCN35 TTU/DLG relocation");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-hubp",
+    hubp_dcn35_relocated_pacing_and_green_crossbar
 );

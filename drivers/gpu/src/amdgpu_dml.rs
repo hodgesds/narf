@@ -1,5 +1,6 @@
-//! DCN 3.1.4 and 3.1.5 display mode math: the geometry, buffer and clock
-//! derivation that Linux performs in DML. DCN 3.1.4's parameters are
+//! DCN 3.1.2, 3.1.4 and 3.1.5 display mode math: the geometry, buffer and clock
+//! derivation that Linux performs in DML. Rembrandt uses `dcn3_1_ip` /
+//! `dcn3_1_soc` (`dcn31_fpu.c`) and `display_mode_vba_31.c`. DCN 3.1.4's parameters are
 //! `dcn3_14_ip` / `dcn3_14_soc` (`dcn314_fpu.c`) and its algorithms
 //! `display_mode_vba_314.c`; DCN 3.1.5's are `dcn3_15_ip` / `dcn3_15_soc`
 //! (`dcn31_fpu.c`) and `display_mode_vba_31.c`, of which dml314 is a fork.
@@ -142,6 +143,10 @@ fn dfs_down(clock_khz: Fx, vco_khz: Fx) -> Fx {
 /// Which DCN's IP and SoC parameters, and which DML, the mode math follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dcn {
+    /// Renoir/Cezanne: `dcn2_1_ip` / `dcn2_1_soc`, `display_mode_vba_21.c`.
+    Dcn21,
+    /// Rembrandt: `dcn3_1_ip` / `dcn3_1_soc`, `display_mode_vba_31.c`.
+    Dcn312,
     /// Phoenix: `dcn3_14_ip` / `dcn3_14_soc`, `display_mode_vba_314.c`.
     Dcn314,
     /// Raphael: `dcn3_15_ip` / `dcn3_15_soc`, `display_mode_vba_31.c`.
@@ -152,21 +157,40 @@ pub enum Dcn {
     /// reuses `DCN3_2_DEFAULT_DET_SIZE`; 3.2.1 differs only in the DIO
     /// link-encoder instance, not the mode math).
     Dcn321,
+    /// Strix: `dcn3_5_ip` / `dcn3_5_soc`, using `DML_PROJECT_DCN31`.
+    Dcn35,
 }
 impl Dcn {
     /// `det_buffer_size_kbytes`: `DCN3_14_DEFAULT_DET_SIZE` (384),
     /// `DCN3_15_DEFAULT_DET_SIZE` (192) or `DCN3_2_DEFAULT_DET_SIZE` (256).
     pub const fn det_buffer_kbytes(self) -> u64 {
         match self {
-            Self::Dcn314 => 384, // linux: n/a (dcn314_fpu.h DCN3_14_DEFAULT_DET_SIZE)
+            Self::Dcn21 => 164, // fixed DET, not a 64 KiB CRB allocation
+            Self::Dcn312 | Self::Dcn314 | Self::Dcn35 => 384, // linux: n/a (dcn314_fpu.h DCN3_14_DEFAULT_DET_SIZE)
             Self::Dcn315 => 192, // linux: n/a (dcn31_fpu.h DCN3_15_DEFAULT_DET_SIZE)
             Self::Dcn320 | Self::Dcn321 => 256, // linux: n/a (dcn321_fpu.c DCN3_2_DEFAULT_DET_SIZE)
+        }
+    }
+    /// DML's display-clock ramp margin, in hundredths of a percent.
+    const fn ramp_margin_hundredths(self) -> i64 {
+        match self {
+            Self::Dcn35 => 111, // dcn3_5_ip.dispclk_ramp_margin_percent
+            _ => 100,
+        }
+    }
+    /// Page-table request buffer for the luma plane. GPUVM is disabled for
+    /// native scanout, but RQ still encodes the physical hardware capacity.
+    pub(crate) const fn dpte_buffer_luma(self) -> u64 {
+        match self {
+            Self::Dcn21 => 44, // dcn2_1_ip
+            Self::Dcn35 => 68, // dcn3_5_ip.dpte_buffer_size_in_pte_reqs_luma
+            _ => DPTE_BUFFER_IN_PTE_REQS_LUMA,
         }
     }
     /// `dcn_downspread_percent`: 0.5, 0.38 or 0.5, in hundredths of a percent.
     const fn downspread_hundredths(self) -> i64 {
         match self {
-            Self::Dcn314 => 50,
+            Self::Dcn21 | Self::Dcn312 | Self::Dcn314 | Self::Dcn35 => 50,
             Self::Dcn315 => 38,
             Self::Dcn320 | Self::Dcn321 => 50, // linux: n/a (dcn3_2_soc.dcn_downspread_percent)
         }
@@ -174,7 +198,7 @@ impl Dcn {
     /// `max_inter_dcn_tile_repeaters`.
     const fn max_inter_dcn_tile_repeaters(self) -> i64 {
         match self {
-            Self::Dcn314 => 8,
+            Self::Dcn21 | Self::Dcn312 | Self::Dcn314 | Self::Dcn35 => 8,
             Self::Dcn315 => 9,
             Self::Dcn320 | Self::Dcn321 => 8, // linux: n/a (dcn3_2_ip.max_inter_dcn_tile_repeaters)
         }
@@ -183,8 +207,11 @@ impl Dcn {
     /// watermark table does not override.
     const fn z8_us(self) -> (i64, i64) {
         match self {
+            Self::Dcn21 => (0, 0),      // DCN21 has no Z8 watermark registers
+            Self::Dcn312 => (442, 560), // dcn3_1_soc
             Self::Dcn314 => (268, 393),
             Self::Dcn315 => (50, 50),
+            Self::Dcn35 => (250, 350),                 // dcn3_5_soc
             Self::Dcn320 | Self::Dcn321 => (285, 320), // linux: n/a (dcn3_2_soc.sr_exit_z8_time_us)
         }
     }
@@ -192,22 +219,24 @@ impl Dcn {
     /// (`is_line_buffer_bpp_fixed` is true on all three).
     const fn line_buffer(self) -> (u64, u64) {
         match self {
-            Self::Dcn314 | Self::Dcn315 => (789_504, 48), // linux: n/a (dcn31_fpu.c dcn3_1_ip)
+            Self::Dcn21 | Self::Dcn312 | Self::Dcn314 | Self::Dcn315 => (789_504, 48), // linux: n/a (dcn31_fpu.c dcn3_1_ip)
+            Self::Dcn35 => (986_880, 32),                                              // dcn3_5_ip
             Self::Dcn320 | Self::Dcn321 => (1_171_920, 57), // linux: n/a (dcn3_2_ip)
         }
     }
     /// `max_line_buffer_lines`.
     const fn max_line_buffer_lines(self) -> i64 {
         match self {
-            Self::Dcn314 | Self::Dcn315 => 12, // linux: n/a (dcn31_fpu.c dcn3_1_ip)
-            Self::Dcn320 | Self::Dcn321 => 32, // linux: n/a (dcn3_2_ip.max_line_buffer_lines)
+            Self::Dcn21 | Self::Dcn312 | Self::Dcn314 | Self::Dcn315 => 12, // linux: n/a (dcn31_fpu.c dcn3_1_ip)
+            Self::Dcn320 | Self::Dcn321 | Self::Dcn35 => 32,                // dcn3_2_ip / dcn3_5_ip
         }
     }
     /// `round_trip_ping_latency_dcfclk_cycles` (`dcn3_1_soc`: 106;
     /// `dcn3_2_soc`: 263).
     const fn round_trip_ping_latency_dcfclk_cycles(self) -> i64 {
         match self {
-            Self::Dcn314 | Self::Dcn315 => 106,
+            Self::Dcn21 => 128,
+            Self::Dcn312 | Self::Dcn314 | Self::Dcn315 | Self::Dcn35 => 106,
             Self::Dcn320 | Self::Dcn321 => 263,
         }
     }
@@ -215,14 +244,14 @@ impl Dcn {
     /// `dcn3_2_soc`: 64).
     const fn fabric_datapath_to_dcn_return_bytes(self) -> i64 {
         match self {
-            Self::Dcn314 | Self::Dcn315 => 32,
+            Self::Dcn21 | Self::Dcn312 | Self::Dcn314 | Self::Dcn315 | Self::Dcn35 => 32,
             Self::Dcn320 | Self::Dcn321 => 64,
         }
     }
     /// `pct_ideal_sdp_bw_after_urgent` (`dcn3_1_soc`: 80; `dcn3_2_soc`: 90).
     const fn pct_ideal_sdp_after_urgent(self) -> i64 {
         match self {
-            Self::Dcn314 | Self::Dcn315 => 80,
+            Self::Dcn21 | Self::Dcn312 | Self::Dcn314 | Self::Dcn315 | Self::Dcn35 => 80,
             Self::Dcn320 | Self::Dcn321 => 90,
         }
     }
@@ -230,29 +259,33 @@ impl Dcn {
     /// `dcn3_2_soc`: 20).
     const fn pct_ideal_dram_after_urgent_pixel_only(self) -> i64 {
         match self {
-            Self::Dcn314 | Self::Dcn315 => 65,
+            Self::Dcn21 => 80,
+            Self::Dcn312 | Self::Dcn314 | Self::Dcn315 | Self::Dcn35 => 65,
             Self::Dcn320 | Self::Dcn321 => 20,
         }
     }
     /// `dppclk_delay_subtotal` (`dcn3_1_ip`: 46; `dcn3_2_ip`: 47).
     const fn dppclk_delay_subtotal(self) -> i64 {
         match self {
-            Self::Dcn314 | Self::Dcn315 => 46,
-            Self::Dcn320 | Self::Dcn321 => 47,
+            Self::Dcn21 => 77,
+            Self::Dcn312 | Self::Dcn314 | Self::Dcn315 => 46,
+            Self::Dcn320 | Self::Dcn321 | Self::Dcn35 => 47,
         }
     }
     /// `dppclk_delay_cnvc_formatter` (`dcn3_1_ip`: 27; `dcn3_2_ip`: 28).
     const fn dppclk_delay_cnvc_formatter(self) -> i64 {
         match self {
-            Self::Dcn314 | Self::Dcn315 => 27,
-            Self::Dcn320 | Self::Dcn321 => 28,
+            Self::Dcn21 => 8,
+            Self::Dcn312 | Self::Dcn314 | Self::Dcn315 => 27,
+            Self::Dcn320 | Self::Dcn321 | Self::Dcn35 => 28,
         }
     }
     /// `dispclk_delay_subtotal` (`dcn3_1_ip`: 119; `dcn3_2_ip`: 125).
     const fn dispclk_delay_subtotal(self) -> i64 {
         match self {
-            Self::Dcn314 | Self::Dcn315 => 119,
-            Self::Dcn320 | Self::Dcn321 => 125,
+            Self::Dcn21 => 87,
+            Self::Dcn312 | Self::Dcn314 | Self::Dcn315 => 119,
+            Self::Dcn320 | Self::Dcn321 | Self::Dcn35 => 125,
         }
     }
 }
@@ -261,8 +294,6 @@ const MAX_PSCL_TO_LB_PIX_PER_CLK: i64 = 2;
 const MAX_SCL_RATIO: u32 = 6;
 const MAX_SCL_TAPS: u32 = 8;
 const RETURN_BUS_WIDTH_BYTES: i64 = 64;
-/// `dispclk_ramp_margin_percent` = 1.0 on both, in hundredths of a percent.
-const DISPCLK_RAMP_MARGIN_HUNDREDTHS: i64 = 100;
 /// `__DML_MIN_DCFCLK_FACTOR__`, in hundredths.
 const MIN_DCFCLK_FACTOR_HUNDREDTHS: i64 = 115;
 /// Linear surfaces are limited by the detile buffer, not the DPP line store.
@@ -437,9 +468,14 @@ impl Config {
         if p.h_taps == 0 || p.v_taps == 0 || p.h_taps > MAX_SCL_TAPS || p.v_taps > MAX_SCL_TAPS {
             return Err(Error::Unsupported);
         }
-        // Downscaling beyond the scaler's ratio limit is a different pipeline.
-        if p.viewport_width > t.h_active.saturating_mul(MAX_SCL_RATIO)
-            || p.viewport_height > t.v_active.saturating_mul(MAX_SCL_RATIO)
+        // DCN21's scaler supports 4:1; DCN31 and later support 6:1.
+        let max_ratio = if self.dcn == Dcn::Dcn21 {
+            4
+        } else {
+            MAX_SCL_RATIO
+        };
+        if p.viewport_width > t.h_active.saturating_mul(max_ratio)
+            || p.viewport_height > t.v_active.saturating_mul(max_ratio)
         {
             return Err(Error::Unsupported);
         }
@@ -480,11 +516,25 @@ impl Config {
         // swath_width_ub: round the fetched width up to a whole 256-byte
         // request, but never past the allocated surface.
         let surface_width_ub = ceil_multiple(self.plane.surface_width as u64, block_width_256);
-        let swath_width_ub =
-            surface_width_ub.min(ceil_multiple(swath_width - 1, block_width_256) + block_width_256);
+        let swath_width_ub = ceil_multiple(swath_width - 1, block_width_256) + block_width_256;
+        let swath_width_ub = if self.dcn == Dcn::Dcn21 {
+            // CalculatePrefetchSchedule21 retains the extra request block
+            // even at an aligned surface edge; later DML caps by the surface.
+            swath_width_ub
+        } else {
+            surface_width_ub.min(swath_width_ub)
+        };
         // Linear: MinimumSwathHeightY == MaximumSwathHeightY.
         let swath_height = block_height_256;
-        let det_bytes = ceil_multiple(det_kbytes, 64) * 1024;
+        let det_bytes = if self.dcn == Dcn::Dcn21 {
+            // Renoir's fixed 164 KiB buffer must never round to 192 KiB.
+            if det_kbytes != 164 {
+                return Err(Error::Invalid);
+            }
+            164 * 1024
+        } else {
+            ceil_multiple(det_kbytes, 64) * 1024
+        };
         let swath_bytes = swath_width_ub
             .saturating_mul(bytes_per_pixel)
             .saturating_mul(swath_height);
@@ -523,7 +573,7 @@ impl Config {
         let pixel_clock = Fx::int(self.timing.pixel_clock_khz as i64);
         let vco = Fx::int(self.dentist_vco_khz as i64);
         let downspread = Fx::one_plus_percent_hundredths(self.dcn.downspread_hundredths());
-        let ramping = Fx::one_plus_percent_hundredths(DISPCLK_RAMP_MARGIN_HUNDREDTHS);
+        let ramping = Fx::one_plus_percent_hundredths(self.dcn.ramp_margin_hundredths());
         let Geometry {
             h_ratio, v_ratio, ..
         } = *geometry;
@@ -574,9 +624,13 @@ impl Config {
         } else {
             pscl_throughput.times(dppclk)
         };
-        let deep_sleep = bytes_per_cycle
+        let mut deep_sleep = bytes_per_cycle
             .times(pixels_per_unit_time)
             .max(pixel_clock.over(Fx::int(16)));
+        if self.dcn == Dcn::Dcn21 {
+            // CalculateDCFCLKDeepSleep21 starts with an 8 MHz minimum.
+            deep_sleep = deep_sleep.max(Fx::int(8_000));
+        }
 
         // Bytes per microsecond fetched for this plane. Lines per unit time is
         // formed first so the product never reaches the saturation range.
@@ -659,6 +713,8 @@ pub struct DramChangeSupport {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryKind {
+    Ddr4,
+    Lpddr4,
     Ddr5,
     Lpddr5,
 }
@@ -683,14 +739,33 @@ impl Memory {
     /// latency only when the DRAM clock change fits in vactive
     /// ([`Config::dram_clock_change`]); otherwise the caller recomputes with
     /// [`DUMMY_PSTATE_LATENCY_US`] and the clock manager locks p-state.
-    fn latencies(&self, dcn: Dcn) -> (Fx, Fx, Fx) {
-        match (dcn, self.kind) {
+    fn latencies(&self, dcn: Dcn) -> Result<(Fx, Fx, Fx), Error> {
+        // DCN21 has per-rank/per-speed tables. Until rank information is
+        // available, retain conservative bounds over the DDR4/LPDDR4 tables
+        // and the SoC defaults (including LPDDR4's 4.977 us retraining).
+        Ok(match (dcn, self.kind) {
+            (Dcn::Dcn21, MemoryKind::Ddr4) => {
+                (Fx::ratio(2384, 100), Fx::ratio(139, 10), Fx::int(17))
+            }
+            (Dcn::Dcn21, MemoryKind::Lpddr4) => {
+                (Fx::ratio(2384, 100), Fx::ratio(125, 10), Fx::int(17))
+            }
+            (Dcn::Dcn21, _) | (_, MemoryKind::Ddr4 | MemoryKind::Lpddr4) => {
+                return Err(Error::Unsupported)
+            }
+            (Dcn::Dcn312, MemoryKind::Ddr5) => (Fx::ratio(1172, 100), Fx::int(9), Fx::int(11)),
+            (Dcn::Dcn312, MemoryKind::Lpddr5) => (
+                Fx::ratio(1_165_333, 100_000),
+                Fx::ratio(115, 10),
+                Fx::ratio(145, 10),
+            ),
             (Dcn::Dcn314, MemoryKind::Ddr5) => {
                 (Fx::ratio(1172, 100), Fx::ratio(125, 10), Fx::ratio(145, 10))
             }
             (Dcn::Dcn314, MemoryKind::Lpddr5) => {
                 (Fx::ratio(1_165_333, 100_000), Fx::int(30), Fx::int(32))
             }
+            (Dcn::Dcn35, _) => (Fx::int(34), Fx::int(31), Fx::int(33)),
             (Dcn::Dcn315, _) => (Fx::int(129), Fx::ratio(115, 10), Fx::ratio(145, 10)),
             // DCN 3.2's WM_A row (`dcn32_build_wm_range_table_fpu`): the
             // p-state latency is the SoC bounding box's
@@ -699,7 +774,7 @@ impl Memory {
             (Dcn::Dcn320 | Dcn::Dcn321, _) => {
                 (Fx::int(400), Fx::ratio(4297, 100), Fx::ratio(4994, 100))
             }
-        }
+        })
     }
     fn valid(&self) -> bool {
         self.channels > 0
@@ -808,7 +883,12 @@ impl Config {
         let reordering_bytes =
             Fx::int(memory.channels as i64).times(Fx::int(URGENT_OUT_OF_ORDER_BYTES_PER_CHANNEL));
         let bytes = reordering_bytes.plus(Fx::int(PIXEL_CHUNK_KBYTES * 1024));
-        Fx::int(self.dcn.round_trip_ping_latency_dcfclk_cycles() + ARB_TO_RET_DELAY_CYCLES)
+        let arb_delay = if self.dcn == Dcn::Dcn21 {
+            32
+        } else {
+            ARB_TO_RET_DELAY_CYCLES
+        };
+        Fx::int(self.dcn.round_trip_ping_latency_dcfclk_cycles() + arb_delay)
             .over(mhz(clocks.dcfclk_khz))
             .plus(bytes.over(return_bw))
     }
@@ -830,20 +910,37 @@ impl Config {
         if !memory.valid() || !clocks.valid() {
             return Err(Error::Invalid);
         }
-        let (pstate_latency, sr_exit, sr_enter_plus_exit) = memory.latencies(self.dcn);
+        let (pstate_latency, sr_exit, sr_enter_plus_exit) = memory.latencies(self.dcn)?;
         let pstate_latency = pstate_latency_us.unwrap_or(pstate_latency);
         let (sr_exit_z8, sr_enter_plus_exit_z8) = self.dcn.z8_us();
         let urgent_latency = Fx::ratio(URGENT_LATENCY_US_TENTHS, 10);
         let return_bw = self.return_bandwidth(memory, clocks);
         let extra_latency = self.extra_latency(memory, clocks, return_bw);
+        if self.dcn == Dcn::Dcn21 {
+            // display_mode_vba_21.c ROBSupport: one pixel chunk must fit
+            // beside all in-flight return data. Equality is not supported.
+            let round_trip = Fx::int(160)
+                .over(mhz(clocks.dcfclk_khz))
+                .plus(Fx::int(4096 * i64::from(memory.channels)).over(return_bw));
+            if Fx::int((168 - 8) * 1024).over(return_bw) <= round_trip {
+                return Err(Error::Unsupported);
+            }
+        }
         let urgent = urgent_latency.plus(extra_latency);
         // The deep-sleep term is DML's fixed ten-cycle DCHUB wake allowance.
         let wake = Fx::int(10).over(mhz(clocks.deep_sleep_dcfclk_khz));
+        let mut stutter_enter = sr_enter_plus_exit.plus(extra_latency).plus(wake);
+        if self.dcn == Dcn::Dcn21 {
+            // TimeToFinishSwathTransferStutterCriticalPlane is at most one
+            // linear swath (one source line). A full line is conservative
+            // without depending on the fractional DET line occupancy.
+            stutter_enter = stutter_enter.max(self.line_time_us().over(self.ratios().1));
+        }
         Ok(Watermarks {
             urgent_us: urgent,
             pstate_change_us: pstate_latency.plus(urgent),
             stutter_exit_us: sr_exit.plus(extra_latency).plus(wake),
-            stutter_enter_plus_exit_us: sr_enter_plus_exit.plus(extra_latency).plus(wake),
+            stutter_enter_plus_exit_us: stutter_enter,
             z8_stutter_exit_us: Fx::int(sr_exit_z8).plus(extra_latency).plus(wake),
             z8_stutter_enter_plus_exit_us: Fx::int(sr_enter_plus_exit_z8)
                 .plus(extra_latency)
@@ -863,7 +960,10 @@ impl Config {
     /// bandwidth (`EffectiveDETBufferSizeY`).
     ///
     /// The margin is the line-buffer and full-DET buffering time less the
-    /// scaler delay, the urgent watermark and the DRAM-change watermark. With
+    /// scaler delay, the urgent watermark and the DRAM-change watermark.
+    /// On DCN21 this is conservative: its exact margin additionally counts
+    /// DPP output-buffer lines and subtracts only the DRAM-change watermark.
+    /// With
     /// one timing generator, a change that does not fit in vactive still fits
     /// in vblank at prefetch mode 0.
     pub fn dram_clock_change(
@@ -929,7 +1029,9 @@ impl Config {
             // DCN 3.1.5 and 3.2 use the whole vblank:
             // `display_mode_vba_31.c` and `display_mode_vba_32.c` have no
             // `VBlankNomDefaultUS` bound (only `display_mode_vba_314.c` does).
-            Dcn::Dcn315 | Dcn::Dcn320 | Dcn::Dcn321 => vblank_actual,
+            Dcn::Dcn21 | Dcn::Dcn312 | Dcn::Dcn315 | Dcn::Dcn320 | Dcn::Dcn321 | Dcn::Dcn35 => {
+                vblank_actual
+            }
         };
         vblank_size.saturating_sub(1).min(MAX_VSTARTUP)
     }
@@ -1007,7 +1109,14 @@ impl Config {
         let h_total = Fx::int(self.timing.h_total as i64);
         let bytes_per_pixel = Fx::int(geometry.bytes_per_pixel as i64);
         let max_v_startup = self.max_v_startup();
-        if max_v_startup < MIN_VSTARTUP {
+        // display_mode_vba_21 starts its mode-support search at 13 lines;
+        // DCN31 lowered __DML_VBA_MIN_VSTARTUP__ to nine.
+        let min_v_startup = if self.dcn == Dcn::Dcn21 {
+            13
+        } else {
+            MIN_VSTARTUP
+        };
+        if max_v_startup < min_v_startup {
             // The vertical blank cannot even hold DML's minimum prefetch.
             return Err(Error::ViewportTooLarge);
         }
@@ -1070,7 +1179,13 @@ impl Config {
         let prefetch_bw_pr = bytes_per_pixel
             .times(pixel_clock)
             .times(Fx::ONE.min(geometry.v_ratio));
-        let prefetch_bw_oto = prefetch_bw_pr.max(prefetch_sw_bytes.over(max_tsw));
+        let prefetch_bw_oto = if self.dcn == Dcn::Dcn21 {
+            // DCN21's one-to-one schedule transfers the complete source
+            // lines; DCN31 additionally imposes the pixel-clock minimum.
+            prefetch_sw_bytes.over(max_tsw)
+        } else {
+            prefetch_bw_pr.max(prefetch_sw_bytes.over(max_tsw))
+        };
         let min_lsw = Fx::ONE.max(source_lines.over(Fx::int(MAX_VRATIO_PREFETCH)));
         let lsw_oto = Fx::ratio(
             Fx::int(4)
@@ -1085,17 +1200,24 @@ impl Config {
         );
         let dst_y_prefetch_oto = quarter_lines(tvm_oto, line_time)
             .plus(Fx::int(2).times(quarter_lines(tr0_oto, line_time)))
-            .plus(lsw_oto);
+            .plus(lsw_oto)
+            .plus(if self.dcn == Dcn::Dcn21 {
+                Fx::ratio(3, 4)
+            } else {
+                Fx::ZERO
+            });
+        let wait_and_calc = if self.dcn == Dcn::Dcn21 {
+            // DCN21 has no Tdmdl term when dynamic metadata is disabled.
+            t_wait.plus(t_calc)
+        } else {
+            t_wait.plus(t_calc).max(t_dmdl)
+        };
 
-        for v_startup in MIN_VSTARTUP..=max_v_startup {
+        for v_startup in min_v_startup..=max_v_startup {
             // dst_y_prefetch_equ, clamped to the DST_Y_PREFETCH U6.2 field and
             // quantised down to a quarter line with DML's 0.125 bias.
             let equ = Fx::int(v_startup as i64)
-                .minus(
-                    t_setup
-                        .plus(t_wait.plus(t_calc).max(t_dmdl))
-                        .over(line_time),
-                )
+                .minus(t_setup.plus(wait_and_calc).over(line_time))
                 .minus(after_scaler_lines)
                 .min(Fx::ratio(6375, 100));
             let dst_y_prefetch_equ = Fx::ratio(
@@ -1115,7 +1237,11 @@ impl Config {
                 .minus(t_no_bw)
                 .minus(Fx::int(2).times(tr0_trips_rounded));
             let case4_slack = t_pre_rounded.minus(Fx::int(2).times(tr0_trips_rounded));
-            let prefetch_bw_equ = if case2_slack > Fx::ZERO {
+            let prefetch_bw_equ = if self.dcn == Dcn::Dcn21 {
+                // DCN21 computes the bandwidth after selecting the shorter
+                // of the equivalent and one-to-one schedules below.
+                Fx::ZERO
+            } else if case2_slack > Fx::ZERO {
                 prefetch_sw_bytes.over(case2_slack)
             } else if case4_slack > Fx::ZERO {
                 prefetch_sw_bytes.over(case4_slack)
@@ -1124,17 +1250,41 @@ impl Config {
             };
             let tvm_equ = line_time.over(Fx::int(4));
             let tr0_equ = line_time.minus(tvm_equ).over(Fx::int(2));
-            let (dst_y_prefetch, fetch_meta_pte, fetch_row, bandwidth) =
+            let (dst_y_prefetch, fetch_meta_pte, fetch_row, mut bandwidth) =
                 if dst_y_prefetch_oto < dst_y_prefetch_equ {
                     (dst_y_prefetch_oto, tvm_oto, tr0_oto, prefetch_bw_oto)
                 } else {
                     (dst_y_prefetch_equ, tvm_equ, tr0_equ, prefetch_bw_equ)
                 };
+            if self.dcn == Dcn::Dcn21 {
+                // With GPUVM/DCC disabled, case1/3 have zero row bytes and
+                // cannot satisfy the urgent-latency comparison. Case2 uses
+                // the raw round trip, not DCN31's quarter-line rounding.
+                let selected_time = dst_y_prefetch.times(line_time);
+                let slack = if line_time >= watermarks.extra_latency_us.minus(tr0_trips) {
+                    selected_time
+                        .minus(line_time)
+                        .minus(Fx::int(2).times(tr0_trips))
+                } else {
+                    selected_time
+                        .minus(watermarks.extra_latency_us)
+                        .minus(tr0_trips)
+                };
+                if slack <= Fx::ZERO {
+                    continue;
+                }
+                bandwidth = prefetch_sw_bytes.over(slack);
+            }
             let dst_y_per_vm_vblank = quarter_lines(fetch_meta_pte, line_time);
             let dst_y_per_row_vblank = quarter_lines(fetch_row, line_time);
-            let lines = dst_y_prefetch
-                .minus(dst_y_per_vm_vblank)
-                .minus(Fx::int(2).times(dst_y_per_row_vblank));
+            let lines = if self.dcn == Dcn::Dcn21 {
+                // DCN21 subtracts these placeholders only with GPUVM/DCC.
+                dst_y_prefetch
+            } else {
+                dst_y_prefetch
+                    .minus(dst_y_per_vm_vblank)
+                    .minus(Fx::int(2).times(dst_y_per_row_vblank))
+            };
             if lines <= Fx::ZERO {
                 continue;
             }

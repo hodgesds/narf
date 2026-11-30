@@ -256,6 +256,18 @@ impl<B: MetricsBuffer> ApuTelemetryOwner<B> {
         })
     }
 
+    /// Capture DCN2.1's clock table through this buffer's sole PPSMU owner,
+    /// before publishing telemetry. The buffer is retained on transfer failure.
+    pub(crate) fn capture_display_levels(
+        &mut self,
+        mmio: &mut impl SmuMmio,
+    ) -> Result<(), crate::amdgpu_dcn_clk::Error> {
+        if self.version != SmuVersion::V12 || self.published {
+            return Err(crate::amdgpu_dcn_clk::Error::Unsupported);
+        }
+        crate::amdgpu_dcn21_hdmi::capture_levels(mmio, self.mp1_base, &mut self.buffer)
+    }
+
     /// SMU generation this owner talks to.
     pub fn version(&self) -> SmuVersion {
         self.version

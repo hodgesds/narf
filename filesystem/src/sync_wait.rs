@@ -270,12 +270,24 @@ mod tests {
     static LOCK: Mutex<()> = Mutex::new(());
     static BARGER: IrqSafeSpinLock<Option<MutexGuard<'static, ()>>> = IrqSafeSpinLock::new(None);
     static OWNER_POLLS: AtomicUsize = AtomicUsize::new(0);
+    /// Owner poll count snapshotted once the owner has been polled before
+    /// the barge: distinguishes "never polled" from "polled once, not
+    /// re-polled after the barge".
+    static OWNER_POLLS_BEFORE_BARGE: AtomicUsize = AtomicUsize::new(0);
     static OWNER_DONE: AtomicBool = AtomicBool::new(false);
     /// 0 not yet, 1 the lock, 2 the deadline.
     static WAITER_RESULT: AtomicU8 = AtomicU8::new(0);
     static OWNER_DONE_FIRST: AtomicBool = AtomicBool::new(false);
 
     const WAIT_LIMIT_NS: u64 = 2_000_000_000;
+
+    /// Bound on the setup's poll loops. A round is a snapshot budget, not a
+    /// promise to visit a given task: on the 2-CPU aarch64 guest the owner
+    /// is first polled in the second round, so the setup polls until the
+    /// owner has run instead of assuming one round does it. Observed
+    /// behaviour needs 2 rounds; 8 leaves ample margin while still failing
+    /// fast if the owner is genuinely starved.
+    const SETUP_POLL_ROUNDS: usize = 8;
 
     /// `fut`, or `None` once the TSC passes `until`. Self-waking, so it needs
     /// no timer: the waiting CPU may take no interrupt.
@@ -334,6 +346,7 @@ mod tests {
             return TestResult::Skip("must run on the boot CPU outside any task");
         }
         OWNER_POLLS.store(0, Ordering::Release);
+        OWNER_POLLS_BEFORE_BARGE.store(0, Ordering::Release);
         OWNER_DONE.store(false, Ordering::Release);
         WAITER_RESULT.store(0, Ordering::Release);
         OWNER_DONE_FIRST.store(false, Ordering::Release);
@@ -345,7 +358,21 @@ mod tests {
             let _guard = LOCK.lock().await;
             OWNER_DONE.store(true, Ordering::Release);
         })));
-        narf_scheduler::poll_one_round();
+        // Poll until the owner has run once. A round is a snapshot budget,
+        // not a promise to visit a given task: assuming one round polls it
+        // is what failed. The lock is held throughout, so the owner cannot
+        // complete while we wait for its first poll — it parks as a mutex
+        // waiter.
+        for _ in 0..SETUP_POLL_ROUNDS {
+            if OWNER_POLLS.load(Ordering::Acquire) >= 1 {
+                break;
+            }
+            narf_scheduler::poll_one_round();
+        }
+        // Snapshot the owner's poll count before the barge: the failure
+        // below must say whether the owner was never polled, polled once
+        // and not re-polled, or completed — the old single message hid which.
+        OWNER_POLLS_BEFORE_BARGE.store(OWNER_POLLS.load(Ordering::Acquire), Ordering::Release);
         // Release (the owner is woken), barge in before it re-polls, and let
         // it re-poll: passed over once, it is handed the lock at the next
         // release.
@@ -354,11 +381,34 @@ mod tests {
             return TestResult::Fail("barging acquisition failed");
         };
         *BARGER.lock() = Some(barger);
-        narf_scheduler::poll_one_round();
-        if OWNER_POLLS.load(Ordering::Acquire) < 2 || OWNER_DONE.load(Ordering::Acquire) {
+        // Poll until the owner re-polls against the barged lock and
+        // re-queues at the front with the hand-off set. Same one-round
+        // caveat as above: the re-poll may land in a later round. Once
+        // re-polled the owner parks again (its wake is spent), so further
+        // rounds cannot poll it a second time.
+        for _ in 0..SETUP_POLL_ROUNDS {
+            if OWNER_POLLS.load(Ordering::Acquire) >= 2 {
+                break;
+            }
+            narf_scheduler::poll_one_round();
+        }
+        let polls = OWNER_POLLS.load(Ordering::Acquire);
+        let polls_before_barge = OWNER_POLLS_BEFORE_BARGE.load(Ordering::Acquire);
+        let done = OWNER_DONE.load(Ordering::Acquire);
+        if polls < 2 || done {
             let held = BARGER.lock().take();
             drop(held);
-            return TestResult::Fail("could not set up the hand-off");
+            // TestResult::Fail carries a static string, so each outcome gets
+            // its own message instead of a formatted count.
+            return TestResult::Fail(if done {
+                "owner completed before the hand-off check (OWNER_DONE=true)"
+            } else if polls == 0 {
+                "owner never polled within the setup bound (OWNER_POLLS=0)"
+            } else if polls_before_barge == 1 {
+                "owner polled once, not re-polled after the barge (OWNER_POLLS=1)"
+            } else {
+                "owner first polled after the barge, polled only once (OWNER_POLLS=1)"
+            });
         }
         // The waiter: a plain task of this CPU that hands the lock to the
         // owner and then waits for it synchronously.

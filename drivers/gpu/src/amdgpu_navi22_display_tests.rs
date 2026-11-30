@@ -277,3 +277,33 @@ kernel_test_in!(
     "drivers/gpu/amdgpu/navi22-display",
     navi22_display_waits_for_a_freshly_enabled_hpd_filter
 );
+
+fn apu_hdmi_refuses_shared_backend_before_filtering_dp() -> TestResult {
+    use crate::amdgpu_dcn_profile::Profile;
+    for profile in [
+        Profile::Dcn21,
+        Profile::Dcn312,
+        Profile::Dcn314,
+        Profile::Dcn315,
+        Profile::Dcn35,
+    ] {
+        if apu_connectors(&board(), profile).is_err() {
+            return TestResult::Fail("valid APU topology refused");
+        }
+        let mut paths = board();
+        paths[3].transmitter = paths[0].transmitter;
+        if apu_connectors(&paths, profile).is_ok() {
+            return TestResult::Fail("HDMI claimed a DP transmitter");
+        }
+        paths = board();
+        paths[3].aux = Some(profile.channels());
+        if apu_connectors(&paths, profile).is_ok() {
+            return TestResult::Fail("out-of-range APU pad accepted");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/apu-hdmi",
+    apu_hdmi_refuses_shared_backend_before_filtering_dp
+);

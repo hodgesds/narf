@@ -7248,6 +7248,18 @@ pub(crate) fn signal_mask_fork(parent: u64, child: u64) {
     }
 }
 
+/// Fused fork inheritance for signal state (F2 follow-on): the handler
+/// table deep-copy (`sigaction_fork`) and the mask seed
+/// (`signal_mask_fork`) in one call, so `do_fork` / `do_clone3` take one
+/// signal-inheritance step instead of two. The two halves are unchanged
+/// — in particular the mask is only SEEDED (see `signal_mask_fork`'s
+/// hazard note): a child that already established a mask (musl
+/// `__restore_sigs`) keeps its authoritative value.
+pub(crate) fn signal_fork(parent: u64, child: u64) {
+    sigaction_fork(parent, child);
+    signal_mask_fork(parent, child);
+}
+
 /// SIGKILL(9)/SIGSTOP(19) can never be blocked — Linux silently strips
 /// them from every mask install (`sigdelsetmask(&blocked, sigmask(
 /// SIGKILL) | sigmask(SIGSTOP))`). NARF masks store signal N at bit N.
@@ -14610,6 +14622,62 @@ fn smoke_sigaction_shards_preserve_inheritance() -> narf_kernel_test::TestResult
 narf_kernel_test::kernel_test_in!(
     "userspace",
     smoke_sigaction_shards_preserve_inheritance
+);
+
+/// `signal_fork` copies the handler table DEEP (a handler installed by
+/// the child afterwards does not reach the parent) and seeds the child's
+/// mask from the parent — without clobbering a mask the child already
+/// established (the musl `__restore_sigs` hazard in `signal_mask_fork`).
+#[cfg(feature = "kernel-test")]
+fn smoke_signal_fork_copies_handlers_and_seeds_mask() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    const PARENT: u64 = 0x5b00;
+    const CHILD: u64 = 0x5b01;
+    const SEEDED_CHILD: u64 = 0x5b02;
+    const SIGUSR1: usize = 10;
+
+    __test_sigaction_reset();
+    signal_bits_clear(&SIGNAL_MASK);
+    __test_set_sigaction(PARENT, SIGUSR1, 0x2222);
+    set_signal_mask_for_task(PARENT, 1 << SIGUSR1);
+    let parent_mask = signal_mask_of(PARENT);
+
+    signal_fork(PARENT, CHILD);
+    if sigaction_lookup(CHILD, SIGUSR1) != Some(0x2222) {
+        __test_sigaction_reset();
+        signal_bits_clear(&SIGNAL_MASK);
+        return TestResult::Fail("signal_fork did not copy the handler table");
+    }
+    if signal_mask_of(CHILD) != parent_mask {
+        __test_sigaction_reset();
+        signal_bits_clear(&SIGNAL_MASK);
+        return TestResult::Fail("signal_fork did not seed the child's mask");
+    }
+    __test_set_sigaction(CHILD, SIGUSR1, 0x3333);
+    if sigaction_lookup(PARENT, SIGUSR1) != Some(0x2222) {
+        __test_sigaction_reset();
+        signal_bits_clear(&SIGNAL_MASK);
+        return TestResult::Fail("forked handler table was shared, not copied");
+    }
+
+    set_signal_mask_for_task(SEEDED_CHILD, 1 << 5);
+    let seeded = signal_mask_of(SEEDED_CHILD);
+    signal_fork(PARENT, SEEDED_CHILD);
+    if signal_mask_of(SEEDED_CHILD) != seeded {
+        __test_sigaction_reset();
+        signal_bits_clear(&SIGNAL_MASK);
+        return TestResult::Fail("signal_fork clobbered an established child mask");
+    }
+
+    __test_sigaction_reset();
+    signal_bits_clear(&SIGNAL_MASK);
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "userspace",
+    smoke_signal_fork_copies_handlers_and_seeds_mask
 );
 
 // ── Sockets — POSIX shims over the SocketOp dispatcher ───────────

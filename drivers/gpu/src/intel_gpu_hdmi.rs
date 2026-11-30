@@ -246,6 +246,14 @@ pub const fn source_max_tmds_khz(family: crate::intel_gpu_aux::SourceFamily) -> 
     }
 }
 
+/// Whether `family`'s source can scramble at/below 340 Mcsc
+/// (`intel_hdmi_compute_config`'s `low_rates`: the source max TMDS
+/// exceeds 340 MHz). Only display-9 Skylake, capped at 300 MHz,
+/// cannot; every later family can.
+pub const fn source_supports_scrambling(family: crate::intel_gpu_aux::SourceFamily) -> bool {
+    source_max_tmds_khz(family) > SCRAMBLING_THRESHOLD_KHZ
+}
+
 /// `intel_hdmi_tmds_clock` for RGB: `DIV_ROUND_CLOSEST(clock * bpc, 8)`.
 pub const fn tmds_clock_khz(pixel_clock_khz: u32, bpc: u8) -> u32 {
     (pixel_clock_khz * bpc as u32 + 4) / 8
@@ -575,19 +583,28 @@ pub fn scrambler_status<M: MmioWindow + ?Sized>(mmio: &M, pin: PinPair) -> Resul
     Ok(scdc_read(mmio, pin, SCDC_SCRAMBLER_STATUS)? & SCDC_SCRAMBLING_STATUS != 0)
 }
 
-/// Configure SCDC for a >340 Mcsc stream: the sink must declare SCDC in
-/// its HF-VSDB, then [`handle_sink_scrambling`] sets the 1/40 ratio and
-/// scrambling. Callers driving <=340 Mcsc do not call this at all — SCDC
-/// stays untouched there.
+/// Configure SCDC for an HDMI enable, Linux parity
+/// (`intel_ddi_enable_hdmi` calls
+/// `intel_hdmi_handle_sink_scrambling` unconditionally): the sink
+/// must declare SCDC in its HF-VSDB, then
+/// [`handle_sink_scrambling`] writes TMDS_CONFIG with the given
+/// ratio and scrambling — the 1/40 ratio + scrambling above
+/// 340 Mcsc, low-rate scrambling (1/10 ratio) or an explicit
+/// reset (1/10 ratio, unscrambled) at or below it. A sink
+/// without SCDC is never touched; callers check that first.
+/// Refusal (`ScramblingUnsupported`) is the >340 Mcsc path only:
+/// the sink must declare SCDC there, never silently degraded.
 pub fn configure_scdc<M: MmioWindow + ?Sized>(
     mmio: &M,
     pin: PinPair,
     hf_vsdb: &HfVsdb,
+    high_tmds_clock_ratio: bool,
+    scrambling: bool,
 ) -> Result<(), HdmiError> {
     if !hf_vsdb.scdc_present {
         return Err(HdmiError::ScramblingUnsupported);
     }
-    handle_sink_scrambling(mmio, pin, true, true).map_err(HdmiError::Ddc)
+    handle_sink_scrambling(mmio, pin, high_tmds_clock_ratio, scrambling).map_err(HdmiError::Ddc)
 }
 
 // ── Infoframes ─────────────────────────────────────────────────
@@ -1182,16 +1199,17 @@ pub fn probe_sink<M: MmioWindow + ?Sized>(
     })
 }
 
-/// Phase 2 of a connect: SCDC (when the rate demands it),
-/// the TMDS modeset, the AVI infoframe, and audio
-/// publication. Ordering follows the hardware rules: SCDC is
-/// programmed while the port is still disabled (the
-/// TRANS_DDI_FUNC_CTL scrambling bits are written inside the
-/// modeset and must not change while the port is enabled; Linux
-/// also writes it before `intel_ddi_buf_enable`), the scrambler
-/// status is sampled only after the stream runs, and the ELD
-/// lands in the shared sink *before* the codec path enables and
-/// ELD_VALID rises — the same invariant the DP session keeps.
+/// Phase 2 of a connect: SCDC (on every HDMI enable for an
+/// SCDC-capable sink, Linux parity), the TMDS modeset, the AVI
+/// infoframe, and audio publication. Ordering follows the
+/// hardware rules: SCDC is programmed while the port is still
+/// disabled (the TRANS_DDI_FUNC_CTL scrambling bits are written
+/// inside the modeset and must not change while the port is
+/// enabled; Linux also writes it before `intel_ddi_buf_enable`),
+/// the scrambler status is sampled only after the stream runs,
+/// and the ELD lands in the shared sink *before* the codec path
+/// enables and ELD_VALID rises — the same invariant the DP
+/// session keeps.
 pub fn activate<M: MmioWindow + ?Sized>(
     mmio: &M,
     probe: &HdmiSinkProbe,
@@ -1214,15 +1232,28 @@ pub fn activate_on_pipe<M: MmioWindow + ?Sized>(
     let family = crate::intel_gpu_aux::SourceFamily::of(mmio)
         .ok_or(HdmiError::Modeset(ModesetError::UnsupportedGeneration))?;
     let pin = probe.pin;
-    // A DVI sink is single-link TMDS: no SCDC, so the >340 Mcsc branch
-    // below is unreachable for it.
+    // A DVI sink is single-link TMDS: no SCDC, so the SCDC branches
+    // below are unreachable for it.
     if !probe.hdmi_sink && probe.mode.pixel_clock_khz > DVI_MAX_TMDS_KHZ {
         return Err(HdmiError::DviClockTooHigh);
     }
+    // SCDC on every HDMI enable for an SCDC-capable sink
+    // (`intel_ddi_enable_hdmi`): above 340 Mcsc the 1/40 ratio +
+    // scrambling, refused without SCDC; at or below 340 Mcsc
+    // low-rate scrambling when the sink declares
+    // LTE_340Mcsc_scramble and the source can scramble there,
+    // otherwise an explicit reset to the 1/10 ratio,
+    // unscrambled. A sink without SCDC is never touched.
     let mut scrambling = false;
+    let mut high_tmds_clock_ratio = false;
     if probe.scrambling_required {
-        configure_scdc(mmio, pin, &probe.hf_vsdb)?;
+        configure_scdc(mmio, pin, &probe.hf_vsdb, true, true)?;
         scrambling = true;
+        high_tmds_clock_ratio = true;
+    } else if probe.hdmi_sink && probe.hf_vsdb.scdc_present {
+        let low_rate = probe.hf_vsdb.lte_340mcsc_scramble && source_supports_scrambling(family);
+        configure_scdc(mmio, pin, &probe.hf_vsdb, false, low_rate)?;
+        scrambling = low_rate;
     }
     let mut modeset = Modeset::for_pipe(mmio, probe.ddi, pipe);
     modeset.set_source_family(family);
@@ -1233,7 +1264,7 @@ pub fn activate_on_pipe<M: MmioWindow + ?Sized>(
     modeset.set_hdmi_dvi(!probe.hdmi_sink);
     modeset.set_hdmi_bpc(probe.bpc);
     modeset.set_hdmi_ycbcr420(probe.format == SinkFormat::Ycbcr420);
-    let mode = modeset.modeset_hdmi(fb, &probe.mode, scrambling, scrambling)?;
+    let mode = modeset.modeset_hdmi(fb, &probe.mode, scrambling, high_tmds_clock_ratio)?;
 
     // Infoframes and audio are HDMI-sink only (`has_infoframe` and
     // `has_audio` both require `has_hdmi_sink`).
@@ -1806,6 +1837,9 @@ pub mod tests {
         NoScdc,
         /// HF-VSDB present with SCDC_Present set.
         Scdc,
+        /// HF-VSDB present with SCDC_Present and
+        /// LTE_340Mcsc_scramble set.
+        ScdcLowRate,
     }
 
     /// Build a complete EDID (base + CTA extension) for an
@@ -1877,14 +1911,19 @@ pub mod tests {
         if hf != HfFixture::Absent {
             // HDMI Forum VSDB (tag 3, OUI D8 5D C4): version 1,
             // max TMDS char rate 118 x 5 MHz = 590 MHz, feature
-            // byte with SCDC_Present per the fixture kind.
+            // byte with SCDC_Present per the fixture kind (plus
+            // LTE_340Mcsc_scramble, bit 3, for ScdcLowRate).
             e[p] = (3 << 5) | 6;
             e[p + 1] = 0xD8;
             e[p + 2] = 0x5D;
             e[p + 3] = 0xC4;
             e[p + 4] = 1; // version
             e[p + 5] = 118; // max TMDS character rate
-            e[p + 6] = if hf == HfFixture::Scdc { 0x80 } else { 0x00 };
+            e[p + 6] = match hf {
+                HfFixture::Scdc => 0x80,
+                HfFixture::ScdcLowRate => 0x88,
+                _ => 0x00,
+            };
             p += 7;
         }
         e[cta + 2] = (p - cta) as u8;
@@ -1950,6 +1989,70 @@ pub mod tests {
         }
         e[130] = p as u8 - 128;
         e
+    }
+
+    /// A Tiger Lake card with the panel CRTC (64x32, as the KMS ioctl
+    /// tests use it) and a live HDMI connector on DDI B (1920x1080@60,
+    /// RGB, 8 bpc): the card the HPD path publishes on connect, for the
+    /// KMS ioctl tests to stage SETCRTC against.
+    pub(crate) fn hdmi_connector_card() -> crate::drm::card::Card {
+        use crate::drm::card::{
+            Card, Connector, ConnectorStatus, ConnectorType, Crtc, Encoder, EncoderType,
+        };
+        let mut card = Card::new("intel-gpu", "Intel test", (1, 0, 0));
+        card.crtcs.push(Crtc {
+            id: 1,
+            mode: Some(crate::Mode {
+                width: 64,
+                height: 32,
+                refresh_hz: 60,
+                bpp: 32,
+            }),
+            enabled: true,
+            primary_fb: None,
+            x: 0,
+            y: 0,
+        });
+        card.encoders.push(Encoder {
+            id: 2,
+            encoder_type: EncoderType::Tmds,
+            possible_crtcs: 0x1,
+            possible_clones: 0,
+            crtc_id: Some(1),
+        });
+        card.connectors.push(Connector {
+            id: 3,
+            connector_type: ConnectorType::Edp,
+            connector_type_id: 1,
+            status: ConnectorStatus::Connected,
+            encoder_id: Some(2),
+            modes: alloc::vec![crate::Mode {
+                width: 64,
+                height: 32,
+                refresh_hz: 60,
+                bpp: 32,
+            }],
+        });
+        crate::intel_gpu_hdmi_kms::register_hdmi_connectors(
+            &mut card,
+            crate::intel_gpu::Generation::TigerLake,
+        );
+        let conn = HdmiConnection {
+            family: crate::intel_gpu_aux::SourceFamily::Gen12(
+                crate::intel_gpu_gt::Gen12Platform::TigerLake,
+            ),
+            ddi: Ddi::B,
+            pipe: crate::intel_gpu_pipes::Pipe::B,
+            format: SinkFormat::Rgb,
+            mode: mode_1080p(),
+            audio_published: false,
+            scrambling: false,
+            pin: PinPair::Pin2Bxt,
+            scrambler_status: None,
+            audio_infoframe: None,
+        };
+        crate::intel_gpu_hdmi_kms::publish_hdmi_connected(&mut card, &conn, &[0xab; 128], 8);
+        card
     }
 
     // ── Smokes ──────────────────────────────────────────────────
@@ -2384,6 +2487,16 @@ pub mod tests {
         if !hf.present || hf.scdc_present {
             return TestResult::Fail("HF-VSDB without the SCDC bit must report no SCDC");
         }
+        if hf.lte_340mcsc_scramble {
+            return TestResult::Fail(
+                "HF-VSDB without the LTE bit must report no low-rate scramble",
+            );
+        }
+        let edid = fixture_edid_hdmi(148_500, 1920, 280, 1080, 45, HfFixture::ScdcLowRate);
+        let hf = parse_hf_vsdb(&edid);
+        if !hf.present || !hf.scdc_present || !hf.lte_340mcsc_scramble {
+            return TestResult::Fail("HF-VSDB with SCDC + LTE bits must report both");
+        }
         let edid = fixture_edid_hdmi(148_500, 1920, 280, 1080, 45, HfFixture::Absent);
         if parse_hf_vsdb(&edid).present {
             return TestResult::Fail("no HF-VSDB must report absent");
@@ -2392,7 +2505,7 @@ pub mod tests {
     }
     kernel_test_in!("drivers/gpu/intel_gpu_hdmi", smoke_hf_vsdb_parse);
 
-    fn smoke_hdmi_1080p_connect_no_scdc_traffic() -> TestResult {
+    fn smoke_hdmi_1080p_connect_resets_scdc() -> TestResult {
         let edid = fixture_edid_hdmi(148_500, 1920, 280, 1080, 45, HfFixture::Scdc);
         let mmio = HdmiSinkMmio::new(Ddi::B, GmbusSink::new(edid));
         let conn = match connect(&mmio, Ddi::B, &Gen12DdcOverrides::NONE, &test_fb(8192)) {
@@ -2419,9 +2532,14 @@ pub mod tests {
         }
         // Each transfer ends with its own STOP program before the next
         // select (the older engine never issued STOP and waited for an
-        // idle bus that cannot come).
+        // idle bus that cannot come): the two EDID block transfers
+        // plus the four SCDC transfers of the TMDS_CONFIG
+        // read-modify-write cycles below (read, write, read, write),
+        // six in all. The count this assertion used to carry (2) was
+        // the pre-#2630 shape, when a <=340 Mcsc connect touched no
+        // SCDC at all.
         let stop = GMBUS1_SW_RDY | GMBUS1_CYCLE_STOP;
-        if sink.programs.iter().filter(|p| **p == stop).count() != 2 {
+        if sink.programs.iter().filter(|p| **p == stop).count() != 6 {
             return TestResult::Fail("each EDID block transfer must end with a STOP");
         }
         // Tiger Lake DDI B's DDC is GMBUS_PIN_2_BXT ("dpb" in
@@ -2429,9 +2547,12 @@ pub mod tests {
         if mmio.writes_to(GMBUS0).first() != Some(&(GMBUS0_RATE_100KHZ | 2)) {
             return TestResult::Fail("DDI B DDC must select GMBUS pin 2 (dpb)");
         }
-        // A <=340 Mcsc mode must not touch SCDC at all.
-        if sink.slaves_touched().contains(&DDC_SLAVE_SCDC) || !sink.scdc_applied.is_empty() {
-            return TestResult::Fail("HDMI 1.4-rate mode must not touch SCDC");
+        // A <=340 Mcsc mode against an SCDC-capable sink resets
+        // TMDS_CONFIG on every enable (Linux parity): the 1/10
+        // ratio write, then the unscrambled write. A sink
+        // without SCDC is never touched.
+        if sink.scdc_applied != alloc::vec![(SCDC_TMDS_CONFIG, 0x00), (SCDC_TMDS_CONFIG, 0x00)] {
+            return TestResult::Fail("1080p connect must reset TMDS_CONFIG (0x00, 0x00)");
         }
         // The extension read was byte-indexed at 128 through
         // GMBUS1[15:8]; GMBUS5 (2-byte indices only) is untouched.
@@ -2518,7 +2639,86 @@ pub mod tests {
     }
     kernel_test_in!(
         "drivers/gpu/intel_gpu_hdmi",
-        smoke_hdmi_1080p_connect_no_scdc_traffic
+        smoke_hdmi_1080p_connect_resets_scdc
+    );
+
+    /// A <=340 Mcsc connect against a sink declaring
+    /// LTE_340Mcsc_scramble scrambles at the 1/10 ratio
+    /// (Linux parity): TMDS_CONFIG 0x00 then 0x01, the
+    /// TRANS_DDI_FUNC_CTL scrambling bit set without the
+    /// high-rate bit, and the scrambler status reporting
+    /// locked after the stream runs.
+    fn smoke_hdmi_1080p_low_rate_scrambling() -> TestResult {
+        let edid = fixture_edid_hdmi(148_500, 1920, 280, 1080, 45, HfFixture::ScdcLowRate);
+        let mmio = HdmiSinkMmio::new(Ddi::B, GmbusSink::new(edid));
+        let conn = match connect(&mmio, Ddi::B, &Gen12DdcOverrides::NONE, &test_fb(8192)) {
+            Ok(c) => c,
+            Err(_) => {
+                return TestResult::Fail("1080p low-rate connect over the sink model must succeed");
+            }
+        };
+        if conn.mode.h_active != 1920 || conn.mode.v_active != 1080 || !conn.scrambling {
+            return TestResult::Fail("1080p low-rate connection must scramble");
+        }
+        if conn.scrambler_status != Some(true) {
+            return TestResult::Fail("low-rate scrambler must report locked after the stream");
+        }
+        let sink = mmio.sink.borrow();
+        if sink.scdc_applied != alloc::vec![(SCDC_TMDS_CONFIG, 0x00), (SCDC_TMDS_CONFIG, 0x01)] {
+            return TestResult::Fail("low-rate connect must write TMDS_CONFIG (0x00, 0x01)");
+        }
+        drop(sink);
+        // TRANS_DDI_FUNC_CTL: HDMI binding for DDI B, the
+        // scrambling bit set, the high-rate bit clear.
+        let func_ctl_off = Transcoder::A.base() + TRANS_DDI_FUNC_CTL_OFFSET;
+        if mmio.writes_to(func_ctl_off) != alloc::vec![0x9000_0007] {
+            return TestResult::Fail("low-rate func-ctl must be the HDMI binding + scrambling");
+        }
+        clear_display_audio(sink_id_for(Ddi::B));
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_hdmi",
+        smoke_hdmi_1080p_low_rate_scrambling
+    );
+
+    /// `source_supports_scrambling`: only display-9 Skylake,
+    /// capped at a 300 MHz max TMDS clock, cannot scramble
+    /// at/below 340 Mcsc; Gemini Lake and every Gen11/Gen12
+    /// family can.
+    fn smoke_hdmi_source_supports_scrambling() -> TestResult {
+        use crate::intel_gpu_aux::SourceFamily;
+        use crate::intel_gpu_gen9_ddi::SkuFamily;
+        use crate::intel_gpu_gt::{Gen11Platform, Gen12Platform, Gen9Platform};
+        let cases = [
+            (
+                SourceFamily::Gen9 {
+                    platform: Gen9Platform::Skylake,
+                    sku: SkuFamily::Desktop,
+                },
+                false,
+            ),
+            (
+                SourceFamily::Gen9 {
+                    platform: Gen9Platform::GeminiLake,
+                    sku: SkuFamily::Desktop,
+                },
+                true,
+            ),
+            (SourceFamily::Gen11(Gen11Platform::IceLake), true),
+            (SourceFamily::Gen12(Gen12Platform::TigerLake), true),
+            (SourceFamily::Gen12(Gen12Platform::AlderLakeP), true),
+        ];
+        for (family, want) in cases {
+            if source_supports_scrambling(family) != want {
+                return TestResult::Fail("source_supports_scrambling disagrees with the max TMDS");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_hdmi",
+        smoke_hdmi_source_supports_scrambling
     );
 
     fn smoke_hdmi_uy_part_keeps_icl_hdmi_table() -> TestResult {

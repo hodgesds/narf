@@ -2265,11 +2265,18 @@ fn smoke_root_plan_follows_disk_policy() -> TestResult {
     if !plan_root(DiskPolicy::RootRw, true, &ro).read_only {
         return TestResult::Fail("root-rw must honour an explicit ro");
     }
-    // Other policies keep the historical overlay behaviour and never
-    // designate.
+    // Normal installed boots persist writes without requiring a policy flag.
     let p = plan_root(DiskPolicy::All, true, &spec);
-    if p.read_only || !p.tmpfs_overlay || p.designate {
-        return TestResult::Fail("narf.disks=all keeps the selected-root tmpfs overlay");
+    if p.read_only || p.tmpfs_overlay || p.designate {
+        return TestResult::Fail("default disk policy must mount the real root read/write");
+    }
+    let p = plan_root(DiskPolicy::All, true, &ro);
+    if !p.read_only || p.tmpfs_overlay {
+        return TestResult::Fail("explicit ro must stay read-only without a writable overlay");
+    }
+    let p = plan_root(DiskPolicy::BootOnly, true, &spec);
+    if !p.tmpfs_overlay || p.designate {
+        return TestResult::Fail("boot-only retains its removable-media overlay");
     }
     let none = RootSpec::from_cmdline("init=/usr/lib/systemd/systemd");
     let p = plan_root(DiskPolicy::RootRo, true, &none);
@@ -2281,6 +2288,24 @@ fn smoke_root_plan_follows_disk_policy() -> TestResult {
 kernel_test_in!(
     "filesystem/root_selector",
     smoke_root_plan_follows_disk_policy
+);
+
+fn smoke_root_bootlog_defaults_and_opt_out() -> TestResult {
+    for line in ["", "root=UUID=x", "narf.rootlog", "narf.rootlog=1"] {
+        if !crate::root_bootlog::enabled(line) {
+            return TestResult::Fail("root boot log must be enabled by default");
+        }
+    }
+    for line in ["narf.rootlog=off", "narf.rootlog=0", "narf.rootlog=false"] {
+        if crate::root_bootlog::enabled(line) {
+            return TestResult::Fail("root boot log must honour an explicit opt-out");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/root_selector",
+    smoke_root_bootlog_defaults_and_opt_out
 );
 
 fn smoke_root_fstab_esp_detection() -> TestResult {

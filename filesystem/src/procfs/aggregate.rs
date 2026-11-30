@@ -197,13 +197,9 @@ pub(crate) fn disk_stat_line(stats: &narf_block::stats::DiskStats, partition: bo
 fn gen_diskstats() -> Vec<u8> {
     let mut s = String::new();
     for (minor, dev) in narf_block::block_devices().iter().enumerate() {
-        let _ = write!(
-            s,
-            "{:4} {:7} {} ",
-            crate::devfs_block::BLOCK_EXT_MAJOR,
-            minor,
-            dev.name
-        );
+        let (major, minor) = crate::device_mapper::device_number(dev.name)
+            .unwrap_or((crate::devfs_block::BLOCK_EXT_MAJOR, minor as u32));
+        let _ = write!(s, "{:4} {:7} {} ", major, minor, dev.name);
         s.push_str(&disk_stat_line(
             &dev.stats,
             dev.partno.is_some() || dev.partition.is_some(),
@@ -1340,6 +1336,7 @@ fn gen_consoles() -> Vec<u8> {
 fn gen_misc() -> Vec<u8> {
     let mut s = String::new();
     // Standard misc devices.
+    let _ = writeln!(s, "236 device-mapper");
     let _ = writeln!(s, "229 fuse");
     let _ = writeln!(s, "200 tun");
     let _ = writeln!(s, "183 hw_random");

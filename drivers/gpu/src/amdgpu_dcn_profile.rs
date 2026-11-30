@@ -2,12 +2,9 @@
 //! dcn_3_2_0/dcn_3_2_1/dcn_3_5_0 headers and dcn30/dcn31/dcn314/dcn315/dcn32/dcn321
 //! resource tables. Register compatibility is block-specific.
 //!
-//! DCN 3.5 (Strix) has no `dcn35_resource.c` in the ref tree, so
-//! [`Profile::Dcn35`]'s caps are borrowed from the Dcn314/Dcn315/Dcn32
-//! shape (4 pipes, 5 streams, 5 channels) and marked `linux: n/a` until
-//! lane 6 verifies them against `dcn35_resource.c`. Its OTG register
-//! layout IS grounded: `dcn_3_5_0_offset.h` against
-//! `dcn_3_1_4_offset.h` (see `amdgpu_dcn_otg::layout_shift`).
+//! DCN 3.5 (Strix Point) uses `dcn35_resource.c`: four pipes, five stream
+//! encoders, five DDC channels and four PLLs. Its DCCG, power, timing,
+//! HUBP, MPC and DIG layouts require explicit generation dispatch.
 //!
 //! DCN 3.1.5 (Raphael) is "DCN31 proper": `dcn315_resource.c` builds hubp31,
 //! dpp3, mpc31, opp31 and hubbub31 exactly as `dcn314_resource.c` does, and
@@ -33,9 +30,8 @@ pub(crate) enum Profile {
     Dcn302,
     Dcn303,
     /// Renoir / Cezanne / Lucienne / Barcelo: DCN 2.1 (`dcn21_resource.c`,
-    /// 4 pipes / 5 streams / 5 DDC). `Pipeline::new` refuses it — the
-    /// DCN 2.0/2.1 scanout blocks are the follow-up lane — but the PSP
-    /// 12.0 ring and the DMUB boot already resolve through it.
+    /// 4 pipes / 5 streams / 5 DDC). Native HDMI uses its fixed-DET and
+    /// independent display-clock adapters.
     Dcn21,
     Dcn314,
     /// Rembrandt (`1002:1681`). See the module doc for which blocks admit it.
@@ -46,10 +42,7 @@ pub(crate) enum Profile {
     Dcn320,
     /// Navi33: DCN 3.2.1 (`dcn321_resource.c`).
     Dcn321,
-    /// Strix Point (`1002:150E`): DCN 3.5.0. Caps are borrowed from the
-    /// Dcn314/Dcn315/Dcn32 shape (4/5/5) pending `dcn35_resource.c`
-    /// verification (lane 6); the OTG layout shift is grounded in
-    /// `dcn_3_5_0_offset.h`.
+    /// Strix Point (`1002:150E`): DCN 3.5.0, from `dcn35_resource.c`.
     Dcn35,
 }
 
@@ -416,7 +409,7 @@ mod tests {
             || (profile.pipes(), profile.streams(), profile.channels()) != (4, 5, 5)
             || !profile.has_plane_power_gating()
         {
-            return TestResult::Fail("DCN 3.5 resource caps are not the borrowed 4/5/5");
+            return TestResult::Fail("DCN 3.5 resource caps differ from Linux 4/5/5");
         }
         let cap = Cap::bootstrap();
         // SAFETY: constructors only validate the inert maps, never access them.
@@ -445,6 +438,14 @@ mod tests {
     kernel_test_in!("drivers/gpu/dcn-profile", dcn35_resolves_with_four_pipes);
 }
 impl Profile {
+    /// APU display generations whose identity is resolved above. This does
+    /// not imply that every block has the same register layout.
+    pub(crate) fn is_apu(self) -> bool {
+        matches!(
+            self,
+            Self::Dcn21 | Self::Dcn312 | Self::Dcn314 | Self::Dcn315 | Self::Dcn35
+        )
+    }
     pub fn is_dcn30(self) -> bool {
         matches!(self, Self::Navi22 | Self::Dcn302 | Self::Dcn303)
     }
@@ -464,8 +465,7 @@ impl Profile {
             // linux: n/a (literals in dcn32_resource.c / dcn321_resource.c:
             // res_cap_dcn32.num_ddc / res_cap_dcn321.num_ddc)
             Self::Dcn320 | Self::Dcn321 => 5,
-            // linux: n/a (borrowed Dcn314/Dcn315/Dcn32 shape pending
-            // dcn35_resource.c verification, lane 6)
+            // Linux dcn35_resource.c: res_cap_dcn35.
             Self::Dcn35 => 5,
         }
     }
@@ -579,8 +579,7 @@ impl Profile {
             // linux: n/a (literals in dcn32_resource.c / dcn321_resource.c:
             // res_cap_dcn32.num_timing_generator / res_cap_dcn321.num_timing_generator)
             Self::Dcn320 | Self::Dcn321 => 4,
-            // linux: n/a (borrowed Dcn314/Dcn315/Dcn32 shape pending
-            // dcn35_resource.c verification, lane 6)
+            // Linux dcn35_resource.c: res_cap_dcn35.
             Self::Dcn35 => 4,
         }
     }
@@ -603,8 +602,7 @@ impl Profile {
             // linux: n/a (literals in dcn32_resource.c / dcn321_resource.c:
             // res_cap_dcn32.num_stream_encoder / res_cap_dcn321.num_stream_encoder)
             Self::Dcn320 | Self::Dcn321 => 5,
-            // linux: n/a (borrowed Dcn314/Dcn315/Dcn32 shape pending
-            // dcn35_resource.c verification, lane 6)
+            // Linux dcn35_resource.c: res_cap_dcn35.
             Self::Dcn35 => 5,
         }
     }

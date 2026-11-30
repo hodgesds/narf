@@ -197,9 +197,9 @@ pub struct RootMountOptions {
 ///   `ro` nor `rw`) is treated as `rw`, because NARF cannot later flip a
 ///   constructed btrfs volume to read-write the way `systemd-remount-fs`
 ///   expects.
-/// - every other policy keeps the pre-existing behaviour: a distro PID 1
-///   boot with an explicit `root=` gets the tmpfs overlay, and `ro` is
-///   honoured.
+/// - `all` (the default): mount the real root read/write, unless `ro` was
+///   requested. An installed init does not implicitly opt into an overlay.
+/// - `boot-only` retains the removable-media session overlay.
 pub fn plan_root(
     policy: narf_block::disk_policy::DiskPolicy,
     distro_pid1: bool,
@@ -211,9 +211,8 @@ pub fn plan_root(
     let (read_only, tmpfs_overlay, designate) = match policy {
         DiskPolicy::RootRo => (true, distro_pid1, true),
         DiskPolicy::RootRw => (explicit_ro, false, true),
-        DiskPolicy::All | DiskPolicy::BootOnly => {
-            (explicit_ro, distro_pid1 && spec.selector.is_some(), false)
-        }
+        DiskPolicy::All => (explicit_ro, false, false),
+        DiskPolicy::BootOnly => (explicit_ro, distro_pid1 && spec.selector.is_some(), false),
     };
     RootMountOptions {
         tmpfs_overlay,
@@ -314,13 +313,9 @@ pub fn try_mount_root(
     authority: &narf_capabilities::Cap<crate::MountPoint, narf_capabilities::Grant>,
 ) -> Result<MountReport, RootMountError> {
     let spec = crate::root_selector::RootSpec::from_cmdline(narf_boot::cmdline());
-    // An installed Linux userspace needs a writable root for state such as
-    // browser profiles, package caches, and `/var`. Unless `narf.disks=root-rw`
-    // makes the real root writable, distro PID 1 boots with an explicit root
-    // selector receive a tmpfs-backed OverlayFS root while the on-disk image
-    // stays the lower, untouched layer (see [`plan_root`]). The selector-free
-    // installed-root fallback is attached later at `/mnt` and applies the
-    // same wrapper there before PID 1 is spawned.
+    // Installed Linux userspace persists state on the real root by default.
+    // Explicit read-only and overlay policies are resolved by `plan_root`;
+    // the selector-free installed-root fallback at `/mnt` uses the same plan.
     let options = plan_root(
         narf_block::disk_policy::policy(),
         narf_boot::args().has_distro_init(),
@@ -496,7 +491,11 @@ pub fn try_mount_root_with_options(
         } else {
             entry.name
         };
-        let fs = if options.flags.is_some() || options.read_only || options.designate {
+        let fs = if options.flags.is_some()
+            || options.read_only
+            || options.designate
+            || (selector.is_some() && matches!(detect, FsType::Btrfs | FsType::Ext))
+        {
             match build_named_root(detect, device_name, &options) {
                 Ok(fs) => fs,
                 Err(error) => {
@@ -520,7 +519,7 @@ pub fn try_mount_root_with_options(
                 }
             }
         };
-        if options.tmpfs_overlay || options.designate {
+        if selector.is_some() || options.tmpfs_overlay || options.designate {
             INSTALLED_ROOT_HAS_OWN_ESP_MOUNT.store(
                 installed_fstab_mounts_esp(fs.as_ref()),
                 core::sync::atomic::Ordering::Release,
@@ -542,11 +541,12 @@ pub fn try_mount_root_with_options(
             .mount_arc_with_source(authority, "/", fs.clone(), 0, Some(&devname))
             .map_err(|e| RootMountError::FactoryFailed(detect, e))?;
         mapping.0 = false;
-        if options.designate
-            && !options.read_only
+        if !options.read_only
             && !options.tmpfs_overlay
+            && !fs.always_read_only()
+            && !dev.is_read_only()
             && matches!(detect, FsType::Btrfs | FsType::Ext)
-            && narf_boot::args().has_flag("narf.rootlog")
+            && crate::root_bootlog::enabled(narf_boot::cmdline())
         {
             crate::root_bootlog::start(fs.as_ref());
         }

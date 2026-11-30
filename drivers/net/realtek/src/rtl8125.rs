@@ -2476,8 +2476,13 @@ impl RtlNic {
         let name = firmware_name_for(self.xid).ok_or(-19)?;
         let bytes = crate::platform::firmware(name)?;
         let code = crate::phy_access::parse_firmware(&bytes).map_err(|_| -22)?;
+        narf_module_rt::printkln!(
+            "rtl8125: applying {name} ({} bytes), PHY setup starting",
+            bytes.len()
+        );
         configure_phy(&self.mmio, self.chip_kind, &code).map_err(|_| -5)?;
         self.phy_ready.store(true, Ordering::Release);
+        narf_module_rt::printkln!("rtl8125: firmware/PHY setup complete");
         Ok(())
     }
     pub(crate) fn module_access_failed(&self) -> bool {

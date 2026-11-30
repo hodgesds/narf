@@ -180,6 +180,9 @@ pub enum CpuFreqError {
     NoSuchCpu,
     /// Firmware returned a zero or inverted performance range.
     InvalidCapabilities,
+    /// Requested policy window is inverted after clamping
+    /// (`min > max`).
+    InvalidWindow,
 }
 
 /// Per-CPU performance snapshot exposed by [`current_perf()`].
@@ -688,6 +691,261 @@ pub fn set_epp_current(epp: u8) -> Result<(), CpuFreqError> {
         s.last_desired
     };
     write_desired(backend(), cpu, desired).map(|_| ())
+}
+
+// ── Linux sysfs control surface ──────────────────────────────────────
+//
+// The `scaling_*` / `energy_performance_*` attributes published
+// under `/sys/devices/system/cpu/cpuN/cpufreq/` by `sysfs_bridge`
+// call into these entry points. They are the Linux `cpufreq`
+// policy interface
+// (`Documentation/admin-guide/pm/cpufreq.rst`): the governor
+// itself is unchanged — only the control surface is new. Unlike
+// the `CpuOpKind::SetGovernor` / `SetEpp` syscalls, which require
+// the caller to run on the target CPU, these setters accept any
+// online CPU: a remote CPU's slot is mutated under the slot lock
+// and its governor worker is kicked ([`kick_cpu`]); the worker's
+// next tick applies the change. A store that lands the mutation
+// returns `Ok` even when the immediate tick errors (e.g. a `#GP`
+// on the request MSR) — the worker retries on its next tick, and
+// failing the store would leave userspace believing the write
+// failed while the slot already holds the new policy.
+
+/// Linux name for a policy: `performance`, `schedutil` (Balanced),
+/// `powersave`, `userspace`. Only Linux names are accepted on
+/// store; there is no `balanced` alias.
+pub fn policy_linux_name(policy: Policy) -> &'static str {
+    match policy {
+        Policy::Performance => "performance",
+        Policy::Balanced => "schedutil",
+        Policy::Powersave => "powersave",
+        Policy::Userspace => "userspace",
+    }
+}
+
+/// Parse a Linux governor name. `None` for anything else
+/// (including the NARF-internal `balanced`).
+pub fn policy_from_linux_name(name: &str) -> Option<Policy> {
+    match name {
+        "performance" => Some(Policy::Performance),
+        "schedutil" => Some(Policy::Balanced),
+        "powersave" => Some(Policy::Powersave),
+        "userspace" => Some(Policy::Userspace),
+        _ => None,
+    }
+}
+
+/// Linux EPP profile name for an anchor byte. `None` for a raw
+/// byte that is not one of the four anchors (reachable via the
+/// raw-EPP syscall, which accepts arbitrary bytes).
+pub fn epp_linux_name(epp: u8) -> Option<&'static str> {
+    match epp {
+        cppc_epp::PERFORMANCE => Some("performance"),
+        cppc_epp::BALANCED_PERFORMANCE => Some("balance_performance"),
+        cppc_epp::BALANCED_POWER => Some("balance_power"),
+        cppc_epp::POWERSAVE => Some("power"),
+        _ => None,
+    }
+}
+
+/// Parse a Linux EPP profile name. `default` is
+/// `balance_performance` (0x80), the boot default on both vendors.
+pub fn epp_from_linux_name(name: &str) -> Option<u8> {
+    match name {
+        "default" => Some(cppc_epp::BALANCED_PERFORMANCE),
+        "performance" => Some(cppc_epp::PERFORMANCE),
+        "balance_performance" => Some(cppc_epp::BALANCED_PERFORMANCE),
+        "balance_power" => Some(cppc_epp::BALANCED_POWER),
+        "power" => Some(cppc_epp::POWERSAVE),
+        _ => None,
+    }
+}
+
+/// Linux `scaling_driver` name for the active backend, or `None`
+/// when no backend is live.
+pub fn scaling_driver_name() -> Option<&'static str> {
+    match backend() {
+        Backend::IntelHwp => Some("intel_pstate"),
+        Backend::AmdCppc => Some("amd-pstate"),
+        Backend::AcpiPss => Some("acpi-cpufreq"),
+        Backend::None => None,
+    }
+}
+
+/// Linux `cppc_perf_to_khz`: linear perf→kHz anchored on nominal.
+/// `0` when the anchor is missing (nominal perf 0).
+pub fn perf_to_khz(perf: u8, nominal_perf: u8, nominal_freq_khz: u64) -> u64 {
+    if nominal_perf == 0 {
+        return 0;
+    }
+    ((nominal_freq_khz as u128 * perf as u128) / nominal_perf as u128) as u64
+}
+
+/// Inverse of [`perf_to_khz`]: kHz→perf, saturating at 255. `0`
+/// when the anchor is missing.
+pub fn khz_to_perf(khz: u64, nominal_perf: u8, nominal_freq_khz: u64) -> u8 {
+    if nominal_perf == 0 || nominal_freq_khz == 0 {
+        return 0;
+    }
+    ((khz as u128 * nominal_perf as u128) / nominal_freq_khz as u128).min(255) as u8
+}
+
+/// Convert a kHz value to the perf byte for `cpu`'s slot, using the
+/// Linux nominal-anchored formula. `None` when the slot is
+/// unseeded or no reference frequency is available.
+pub fn khz_to_perf_for_cpu(cpu: u32, khz: u64) -> Option<u8> {
+    let nominal_perf = {
+        let pc = PERCPU.lock();
+        let s = pc.get(cpu as usize)?;
+        if s.hw_max_perf == 0 {
+            return None;
+        }
+        s.nominal_perf
+    };
+    let nominal_freq_khz = crate::cpu_frequency::reference_khz()?;
+    Some(khz_to_perf(khz, nominal_perf, nominal_freq_khz))
+}
+
+/// Hardware (cpuinfo) kHz range for `cpu` from the seeded slot
+/// bounds. `None` when the slot is unseeded or no reference
+/// frequency is available.
+pub fn cpuinfo_khz_range(cpu: u32) -> Option<(u64, u64)> {
+    let (hw_min, nominal, hw_max) = {
+        let pc = PERCPU.lock();
+        let s = pc.get(cpu as usize)?;
+        if s.hw_max_perf == 0 {
+            return None;
+        }
+        (s.hw_min_perf, s.nominal_perf, s.hw_max_perf)
+    };
+    let reference_khz = crate::cpu_frequency::reference_khz()?;
+    Some((
+        perf_to_khz(hw_min, nominal, reference_khz),
+        perf_to_khz(hw_max, nominal, reference_khz),
+    ))
+}
+
+/// Current policy-window kHz range for `cpu`. `None` when the slot
+/// is unseeded or no reference frequency is available.
+pub fn window_khz(cpu: u32) -> Option<(u64, u64)> {
+    let (min, max, nominal) = {
+        let pc = PERCPU.lock();
+        let s = pc.get(cpu as usize)?;
+        if s.hw_max_perf == 0 {
+            return None;
+        }
+        (s.min_perf, s.max_perf, s.nominal_perf)
+    };
+    let reference_khz = crate::cpu_frequency::reference_khz()?;
+    Some((
+        perf_to_khz(min, nominal, reference_khz),
+        perf_to_khz(max, nominal, reference_khz),
+    ))
+}
+
+/// Set the policy on any CPU. The slot mutation lands under the
+/// slot lock; on the executing CPU the tick applies it
+/// immediately, on a remote CPU its governor worker is kicked.
+/// Returns `Ok` once the mutation has landed, even if the
+/// immediate tick errors — the worker retries on its next tick.
+pub fn set_policy(cpu: u32, policy: Policy) -> Result<(), CpuFreqError> {
+    let cpu = cpu as usize;
+    if cpu >= MAX_CPUS {
+        return Err(CpuFreqError::NoSuchCpu);
+    }
+    {
+        let mut pc = PERCPU.lock();
+        let s = pc.get_mut(cpu).ok_or(CpuFreqError::NoSuchCpu)?;
+        if s.hw_max_perf == 0 {
+            return Err(CpuFreqError::NotEnabled);
+        }
+        apply_policy_to_slot(s, policy);
+        // Force the next tick to write the new policy even when its
+        // request bytes happen to match the cached write.
+        s.last_desired = 0;
+        s.last_cppc_request = None;
+        s.last_hwp_request = None;
+    }
+    if cpu == narf_lib::percpu::current_cpu() {
+        let _ = tick_cpu(cpu);
+    } else {
+        kick_cpu(cpu as u32);
+    }
+    Ok(())
+}
+
+/// Set EPP on any CPU, without changing its range. Same
+/// land-then-apply shape as [`set_policy`].
+pub fn set_epp(cpu: u32, epp: u8) -> Result<(), CpuFreqError> {
+    let cpu = cpu as usize;
+    if cpu >= MAX_CPUS {
+        return Err(CpuFreqError::NoSuchCpu);
+    }
+    let desired = {
+        let mut pc = PERCPU.lock();
+        let s = pc.get_mut(cpu).ok_or(CpuFreqError::NoSuchCpu)?;
+        if s.hw_max_perf == 0 {
+            return Err(CpuFreqError::NotEnabled);
+        }
+        s.epp = epp;
+        s.last_desired
+    };
+    if cpu == narf_lib::percpu::current_cpu() {
+        let _ = write_desired(backend(), cpu, desired);
+    } else {
+        kick_cpu(cpu as u32);
+    }
+    Ok(())
+}
+
+/// Set the policy window on any CPU, in perf units. Each bound is
+/// clamped into the hardware `[hw_min, hw_max]` range (Linux
+/// clamps to the cpuinfo range in `__cpufreq_set_policy`); a
+/// clamped `min > max` is an error. Same land-then-apply shape as
+/// [`set_policy`].
+pub fn set_window(cpu: u32, min_perf: u8, max_perf: u8) -> Result<(), CpuFreqError> {
+    let cpu = cpu as usize;
+    if cpu >= MAX_CPUS {
+        return Err(CpuFreqError::NoSuchCpu);
+    }
+    {
+        let mut pc = PERCPU.lock();
+        let s = pc.get_mut(cpu).ok_or(CpuFreqError::NoSuchCpu)?;
+        if s.hw_max_perf == 0 {
+            return Err(CpuFreqError::NotEnabled);
+        }
+        let min = min_perf.clamp(s.hw_min_perf, s.hw_max_perf);
+        let max = max_perf.clamp(s.hw_min_perf, s.hw_max_perf);
+        if min > max {
+            return Err(CpuFreqError::InvalidWindow);
+        }
+        s.min_perf = min;
+        s.max_perf = max;
+        s.last_desired = 0;
+        s.last_cppc_request = None;
+        s.last_hwp_request = None;
+    }
+    if cpu == narf_lib::percpu::current_cpu() {
+        let _ = tick_cpu(cpu);
+    } else {
+        kick_cpu(cpu as u32);
+    }
+    Ok(())
+}
+
+/// Wake a remote CPU's governor worker so a slot mutation made
+/// from another CPU is applied on its next tick instead of waiting
+/// for the 100 ms periodic backstop. Harmless when no worker is
+/// parked: the periodic tick picks the mutation up anyway.
+pub fn kick_cpu(cpu: u32) {
+    let cpu = cpu as usize;
+    if cpu >= MAX_CPUS {
+        return;
+    }
+    if let Some(flag) = EVENT_PENDING.get(cpu) {
+        flag.store(true, Ordering::Release);
+    }
+    wake_event_waker(cpu);
 }
 
 // ── Backend detection ──────────────────────────────────────────────
@@ -1349,6 +1607,18 @@ pub fn __reset_for_test() {
 #[doc(hidden)]
 pub fn __force_backend_for_test(b: Backend) {
     BACKEND_RAW.store(encode_backend(b), Ordering::Release);
+}
+
+#[doc(hidden)]
+pub fn __seed_slot_for_test(cpu: u32, lowest: u8, nominal: u8, highest: u8) {
+    let cpu = cpu as usize;
+    if cpu >= MAX_CPUS {
+        return;
+    }
+    let mut pc = PERCPU.lock();
+    if let Some(slot) = pc.get_mut(cpu) {
+        seed_slot(slot, lowest, nominal, highest);
+    }
 }
 
 // ── Smoke tests ────────────────────────────────────────────────────
@@ -2053,4 +2323,179 @@ mod smoke_tests {
         TestResult::Pass
     }
     kernel_test_in!("power/cpufreq", smoke_cpufreq_passive_cooling_end_to_end);
+
+    /// Linux governor/EPP name round-trips. Only the four Linux
+    /// governor names and the five EPP profile names (incl.
+    /// `default`) are accepted; the NARF-internal `balanced` is
+    /// not a Linux name.
+    fn smoke_cpufreq_linux_names() -> TestResult {
+        for (policy, name) in [
+            (Policy::Performance, "performance"),
+            (Policy::Balanced, "schedutil"),
+            (Policy::Powersave, "powersave"),
+            (Policy::Userspace, "userspace"),
+        ] {
+            if policy_linux_name(policy) != name || policy_from_linux_name(name) != Some(policy) {
+                return TestResult::Fail("governor name round-trip");
+            }
+        }
+        if policy_from_linux_name("balanced").is_some()
+            || policy_from_linux_name("").is_some()
+            || policy_from_linux_name("performance\n").is_some()
+        {
+            return TestResult::Fail("unknown governor name accepted");
+        }
+        for (epp, name) in [
+            (cppc_epp::PERFORMANCE, "performance"),
+            (cppc_epp::BALANCED_PERFORMANCE, "balance_performance"),
+            (cppc_epp::BALANCED_POWER, "balance_power"),
+            (cppc_epp::POWERSAVE, "power"),
+        ] {
+            if epp_linux_name(epp) != Some(name) || epp_from_linux_name(name) != Some(epp) {
+                return TestResult::Fail("EPP name round-trip");
+            }
+        }
+        if epp_from_linux_name("default") != Some(cppc_epp::BALANCED_PERFORMANCE) {
+            return TestResult::Fail("default EPP must be balance_performance");
+        }
+        if epp_linux_name(0x40).is_some() || epp_from_linux_name("balanced").is_some() {
+            return TestResult::Fail("unknown EPP name accepted");
+        }
+        // The scaling-driver name follows the forced backend.
+        __reset_for_test();
+        for (backend, name) in [
+            (Backend::IntelHwp, "intel_pstate"),
+            (Backend::AmdCppc, "amd-pstate"),
+            (Backend::AcpiPss, "acpi-cpufreq"),
+        ] {
+            __force_backend_for_test(backend);
+            if scaling_driver_name() != Some(name) {
+                __reset_for_test();
+                return TestResult::Fail("scaling driver name");
+            }
+        }
+        __reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("power/cpufreq", smoke_cpufreq_linux_names);
+
+    /// Linux `cppc_perf_to_khz` conversion pins. Nominal 100 at
+    /// 3_800_000 kHz (3.8 GHz base): highest 166 → 6_308_000 kHz.
+    /// The formula is linear and anchored on nominal; a missing
+    /// anchor maps to 0.
+    fn smoke_cpufreq_perf_khz_conversion() -> TestResult {
+        if perf_to_khz(100, 100, 3_800_000) != 3_800_000 {
+            return TestResult::Fail("nominal must map to the reference");
+        }
+        if perf_to_khz(166, 100, 3_800_000) != 6_308_000 {
+            return TestResult::Fail("highest must scale linearly");
+        }
+        if perf_to_khz(50, 100, 3_800_000) != 1_900_000 {
+            return TestResult::Fail("midpoint must scale linearly");
+        }
+        if perf_to_khz(0, 100, 3_800_000) != 0 {
+            return TestResult::Fail("perf 0 must map to 0");
+        }
+        if perf_to_khz(100, 0, 3_800_000) != 0 || perf_to_khz(100, 100, 0) != 0 {
+            return TestResult::Fail("missing anchor must map to 0");
+        }
+        if khz_to_perf(3_800_000, 100, 3_800_000) != 100 {
+            return TestResult::Fail("nominal kHz must map back");
+        }
+        if khz_to_perf(6_308_000, 100, 3_800_000) != 166 {
+            return TestResult::Fail("highest kHz must map back");
+        }
+        if khz_to_perf(1_900_000, 100, 3_800_000) != 50 {
+            return TestResult::Fail("midpoint kHz must map back");
+        }
+        if khz_to_perf(3_800_000, 0, 3_800_000) != 0 || khz_to_perf(3_800_000, 100, 0) != 0 {
+            return TestResult::Fail("missing anchor must map to 0");
+        }
+        // Saturation: a kHz value above the anchor range pins at 255.
+        if khz_to_perf(99_999_999, 100, 3_800_000) != 255 {
+            return TestResult::Fail("over-range kHz must saturate at 255");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/cpufreq", smoke_cpufreq_perf_khz_conversion);
+
+    /// The sysfs setters (`set_policy` / `set_epp` / `set_window`)
+    /// on a seeded synthetic slot: the mutation lands in the slot
+    /// and is visible through `current_perf`, an inverted window
+    /// is refused, out-of-range bounds clamp to the hardware
+    /// window, and an unseeded CPU refuses the store. The backend
+    /// is forced to AcpiPss so no MSR is written (its write path
+    /// is a no-op); the governor stays disabled so no tick runs.
+    fn smoke_cpufreq_sysfs_setters() -> TestResult {
+        __reset_for_test();
+        __force_backend_for_test(Backend::AcpiPss);
+        let cpu = narf_lib::percpu::current_cpu() as u32;
+        __seed_slot_for_test(cpu, 1, 100, 200);
+        let state = |cpu: u32| current_perf(cpu).map(|p| (p.min, p.max, p.epp, p.policy));
+        if state(cpu) != Some((1, 200, cppc_epp::BALANCED_PERFORMANCE, Policy::Balanced)) {
+            __reset_for_test();
+            return TestResult::Fail("seeded slot must start balanced over the full window");
+        }
+        if set_policy(cpu, Policy::Performance).is_err()
+            || state(cpu) != Some((100, 200, cppc_epp::PERFORMANCE, Policy::Performance))
+        {
+            __reset_for_test();
+            return TestResult::Fail("set_policy performance must land (100, 200, EPP 0x00)");
+        }
+        if set_policy(cpu, Policy::Powersave).is_err()
+            || state(cpu) != Some((1, 100, cppc_epp::POWERSAVE, Policy::Powersave))
+        {
+            __reset_for_test();
+            return TestResult::Fail("set_policy powersave must land (1, 100, EPP 0xFF)");
+        }
+        if set_epp(cpu, 0x40).is_err() || state(cpu).map(|s| s.2) != Some(0x40) {
+            __reset_for_test();
+            return TestResult::Fail("set_epp must land a raw byte");
+        }
+        if set_epp(cpu, 0x80).is_err() || state(cpu).map(|s| s.2) != Some(0x80) {
+            __reset_for_test();
+            return TestResult::Fail("set_epp must land balance_performance");
+        }
+        if set_window(cpu, 50, 150).is_err() || state(cpu).map(|s| (s.0, s.1)) != Some((50, 150)) {
+            __reset_for_test();
+            return TestResult::Fail("set_window must land (50, 150)");
+        }
+        if set_window(cpu, 180, 150) != Err(CpuFreqError::InvalidWindow) {
+            __reset_for_test();
+            return TestResult::Fail("inverted window must be refused");
+        }
+        if state(cpu).map(|s| (s.0, s.1)) != Some((50, 150)) {
+            __reset_for_test();
+            return TestResult::Fail("refused window must leave the slot untouched");
+        }
+        if set_window(cpu, 0, 255).is_err() || state(cpu).map(|s| (s.0, s.1)) != Some((1, 200)) {
+            __reset_for_test();
+            return TestResult::Fail("out-of-range window must clamp to the hardware range");
+        }
+        // An unseeded CPU refuses the store; an out-of-range CPU id
+        // is not a CPU at all. Neither may panic.
+        if set_policy(MAX_CPUS as u32 - 1, Policy::Performance) != Err(CpuFreqError::NotEnabled) {
+            __reset_for_test();
+            return TestResult::Fail("unseeded CPU must refuse set_policy");
+        }
+        if set_epp(MAX_CPUS as u32 - 1, 0x80) != Err(CpuFreqError::NotEnabled) {
+            __reset_for_test();
+            return TestResult::Fail("unseeded CPU must refuse set_epp");
+        }
+        if set_window(MAX_CPUS as u32 - 1, 1, 2) != Err(CpuFreqError::NotEnabled) {
+            __reset_for_test();
+            return TestResult::Fail("unseeded CPU must refuse set_window");
+        }
+        if set_policy(MAX_CPUS as u32, Policy::Performance) != Err(CpuFreqError::NoSuchCpu) {
+            __reset_for_test();
+            return TestResult::Fail("out-of-range CPU must be NoSuchCpu");
+        }
+        // The remote-CPU kick path must not panic with no worker
+        // parked (the periodic tick picks the mutation up anyway).
+        kick_cpu(0);
+        kick_cpu(MAX_CPUS as u32);
+        __reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("power/cpufreq", smoke_cpufreq_sysfs_setters);
 }

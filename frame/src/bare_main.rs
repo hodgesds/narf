@@ -1461,6 +1461,20 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             hz
         );
 
+        // Calibrate the counter scale from CNTFRQ_EL0 (issue #2654):
+        // without this the kernel runs on the identity fallback
+        // (`mult = 1, shift = 0`), under which NTP steering cannot be
+        // expressed at all. The kernel-test boot runs through here too,
+        // so the kt suite gets the calibrated scale as well.
+        let cntfrq_hz = narf_time::calibrate_clocks();
+        if cntfrq_hz != 0 {
+            let _ = writeln!(
+                console::Writer,
+                "  time: counter calibrated to {} Hz via CNTFRQ_EL0",
+                cntfrq_hz
+            );
+        }
+
         // Domain-enforcer selection.
         //
         // `Mte` at last, and only because the claim is now true end to end.
@@ -4710,6 +4724,19 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     "  sysfs-block-class: queued {} canonical block ADD event(s)",
                     events,
                 );
+                narf_init::InitResult::Ok
+            });
+
+            // The early SysFs population happens before PCI probing, so it
+            // cannot see any driver bindings (`bound_devices` is empty until
+            // `Stage::Device` runs `probe_all`). Publish the generic
+            // driver-bind projection now that probing has bound drivers:
+            // `/sys/bus/pci/drivers/<driver>/` + each device's `driver`
+            // symlink, which `lspci -k` reads as "Kernel driver in use".
+            // Idempotent; `populate_pci_devices` calls the same publisher
+            // on every re-run.
+            narf_init::register(narf_init::Stage::Late, "sysfs-pci-driver-bindings", || {
+                narf_filesystem::sysfs::publish_pci_driver_bindings();
                 narf_init::InitResult::Ok
             });
 

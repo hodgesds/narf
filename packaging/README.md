@@ -259,3 +259,56 @@ not a passing rejection. Logs and a JSON report remain under
 `packaging/test-native-luks.py` boots real cryptsetup-generated LUKS1/LUKS2
 regular-file fixtures, including serial unlock/retry/cancel/timeout; see the
 native EFI guide for invocation and physical-machine acceptance.
+
+`packaging/test-native-root-defaults.py` boots an installed-init syscall
+fixture on disposable ext4 images. It verifies that default boots persist
+both user writes and `/var/log/narf-boot-0001.log`, that `ro` leaves the
+entire image unchanged, and that `narf.rootlog=off` disables only logging:
+
+```sh
+python3 packaging/test-native-root-defaults.py \
+  --kernel target/x86_64-unknown-none/release/narf-frame \
+  --initramfs target/native-uefi-x86_64/initramfs.cpio \
+  --ovmf /usr/share/edk2-ovmf/OVMF_CODE.fd
+```
+
+Use a kernel built with `boot-init`; logs and results are saved under
+`target/native-root-defaults/`.
+
+## Device-mapper interoperability test
+
+`test-device-mapper.py` runs the host's unmodified `cryptsetup`, `dmsetup`,
+`mount`, and `umount`
+inside a disposable NARF guest. It opens a LUKS2/Argon2id volume, mounts its
+Btrfs filesystem, checks existing plaintext, writes and fsyncs a proof file,
+rejects removal while mounted, and closes/reopens the mapping. The host then
+decrypts the fixture and uses `btrfs check --readonly` and `btrfs restore` to
+verify persisted data independently of NARF. A wrong-passphrase attempt must
+not publish a mapping.
+The guest also checks `/proc/<pid>/syscall` for a child blocked in `read`,
+covering the x86 syscall frame layout used by parked-task inspection.
+Mount commands probe the filesystem automatically, including a read-only
+reopen; a direct mount syscall also checks the stored proof. Block ioctl
+canaries verify the four-byte `BLKBSZGET` result despite its eight-byte
+encoded size. Libmount/libblkid diagnostics and command exit signals are
+captured in the serial log.
+
+```sh
+python3 packaging/test-device-mapper.py \
+  --kernel target/device-mapper-kernel.elf \
+  --initramfs target/device-mapper-initramfs.cpio \
+  --accel kvm
+```
+
+Use a `boot-init` x86 kernel with the distro-init features (the native EFI
+build for `init=/sbin/openrc-init` supplies them). Dependencies are
+`cryptsetup`, `dmsetup`, `mount`, `umount`, `musl-gcc`, `mkfs.ext4`, Btrfs tools, QEMU, and Python
+`cryptography`. KVM uses the host CPU, which is needed when installed binaries
+require instructions absent from QEMU's software CPU; generic binaries can
+use the default `--accel tcg`.
+
+All disks and test credentials are regular files under
+`target/device-mapper-smoke`; the test opens no host block devices, creates
+no host mapper entries, and needs no host mounts. `--prepare-only` prepares
+the fixture, and `--reuse` retains it while iterating on the kernel. The
+serial log and `report.json` record the result.

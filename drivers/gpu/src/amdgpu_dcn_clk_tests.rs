@@ -755,3 +755,30 @@ kernel_test_in!(
     "drivers/gpu/dcn-clk",
     dcn_clk_dcn315_locks_pstate_with_an_unsupported_dcfclk
 );
+
+fn dcn_clk_rembrandt_phoenix_wck_ratios_follow_each_pstate() -> TestResult {
+    // dcn31_smu.h and dcn314_smu.h both place WckRatio in byte 12 of
+    // each sixteen-byte DF state. The highest MemClk need not be the
+    // highest data rate on LPDDR5.
+    let mut words = table_words();
+    words[57] = 1600;
+    words[59] = 0; // DDR5 1:1, 3200 MT/s.
+    words[61] = 800;
+    words[63] = 2; // LPDDR5 1:4, 6400 MT/s.
+    let levels = match parse(&words) {
+        Ok(levels) => levels,
+        Err(_) => return TestResult::Fail("shared Rembrandt/Phoenix DPM ABI rejected"),
+    };
+    if levels.max_memclk_khz() != 1_600_000 || levels.max_dram_speed_mts() != 6400 {
+        return TestResult::Fail("DRAM rate lost per-state WCK ratio");
+    }
+    words[63] = 3; // WCK_RATIO_MAX is a sentinel, not a hardware ratio.
+    if parse(&words) != Err(Error::Unsupported) {
+        return TestResult::Fail("unknown WCK ratio accepted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-clk",
+    dcn_clk_rembrandt_phoenix_wck_ratios_follow_each_pstate
+);

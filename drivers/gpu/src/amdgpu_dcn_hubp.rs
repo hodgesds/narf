@@ -148,6 +148,10 @@ const ADDRESS_ALIGN: u64 = 256; // linux: n/a (NARF policy: 256-byte request ali
 trait Io: Send {
     fn read(&mut self, reg: u64) -> u32;
     fn write(&mut self, reg: u64, value: u32);
+    #[cfg(feature = "kernel-test")]
+    fn wait_poll_limit(&self) -> Option<u32> {
+        None
+    }
 }
 #[derive(Debug)]
 struct Mmio {
@@ -211,7 +215,7 @@ impl<I: Io> Engine<I> {
     /// hubp3_init plus the device-derived part of hubp3_program_tiling.
     /// Called after power/clock enable and before programming a surface.
     fn initialize(&mut self, gb_addr_config: u32) -> Result<(), Error> {
-        if !self.profile.is_dcn30() {
+        if !self.profile.is_dcn30() && !self.profile.is_apu() {
             return Err(Error::Unsupported);
         }
         if !self.blanked {
@@ -227,19 +231,58 @@ impl<I: Io> Engine<I> {
         if interleave != 0 {
             return Err(Error::Unsupported);
         }
-        let geometry = (gb_addr_config & 7)
-            | (interleave << 6)
-            | (((gb_addr_config >> 6) & 3) << 12)
-            | (((gb_addr_config >> 8) & 7) << 16);
+        let (mask, geometry) = if self.profile == Profile::Dcn21 {
+            // hubp1_program_tiling uses GC9 bank/SE/RB fields. NUM_PKRS
+            // belongs to GC10; writing it on Renoir hits reserved bits.
+            (
+                0x3fff,
+                (gb_addr_config & 7)
+                    | (((gb_addr_config >> 12) & 7) << 3)
+                    | (interleave << 6)
+                    | (((gb_addr_config >> 19) & 3) << 8)
+                    | (((gb_addr_config >> 26) & 3) << 10)
+                    | (((gb_addr_config >> 6) & 3) << 12),
+            )
+        } else {
+            (
+                0x730c7,
+                (gb_addr_config & 7)
+                    | (interleave << 6)
+                    | (((gb_addr_config >> 6) & 3) << 12)
+                    | (((gb_addr_config >> 8) & 7) << 16),
+            )
+        };
         // DEDCN21-133: align DPTE and metadata row starts across flips.
         // linux: n/a (literal 1 << 26 in dcn30_hubp.c:hubp3_init)
         self.set(HUBPREQ_DEBUG, 1 << 26)?;
         // linux-lit: 0x1000=HUBP0_DCHUBP_CNTL__HUBP_TTU_DISABLE_MASK
         self.update(DCHUBP_CNTL, 0x1000, 0)?;
+        if self.profile == Profile::Dcn35 {
+            // hubp35_set_fgcg(false): retain clocks during bring-up.
+            self.update(0x05f4, 0x0100_0000, 0x0100_0000)?;
+        }
         // linux-lit: 0x730c7=HUBP0_DCSURF_ADDR_CONFIG__NUM_PIPES_MASK | HUBP0_DCSURF_ADDR_CONFIG__PIPE_INTERLEAVE_MASK | HUBP0_DCSURF_ADDR_CONFIG__MAX_COMPRESSED_FRAGS_MASK | HUBP0_DCSURF_ADDR_CONFIG__NUM_PKRS_MASK
-        self.update(DCSURF_ADDR_CONFIG, 0x730c7, geometry)
+        self.update(DCSURF_ADDR_CONFIG, mask, geometry)
     }
     fn reg(&self, reg: u64) -> u64 {
+        // dcn_2_1_0_offset.h retains three request registers before TTU,
+        // and two before the deadline block, removed in DCN3.
+        let reg = if self.profile == Profile::Dcn21 {
+            match reg {
+                DCN_EXPANSION_MODE..=DCN_SURF0_TTU_CNTL1 => reg + 3,
+                BLANK_OFFSET_0..=REF_FREQ_TO_PIX_FREQ => reg + 2,
+                _ => reg,
+            }
+        } else if self.profile == Profile::Dcn35 {
+            match reg {
+                HUBPREQ_DEBUG => reg + 2,
+                DCN_EXPANSION_MODE..=DCN_SURF0_TTU_CNTL1
+                | BLANK_OFFSET_0..=REF_FREQ_TO_PIX_FREQ => reg - 1,
+                _ => reg,
+            }
+        } else {
+            reg
+        };
         reg + self.instance as u64 * STRIDE
     }
     fn access<T>(&mut self, f: impl FnOnce(&mut I) -> T) -> Result<T, Error> {
@@ -272,15 +315,27 @@ impl<I: Io> Engine<I> {
         let ttu = &registers.ttu;
         self.update(
             HUBPRET_CONTROL,
-            (if self.profile.is_dcn30() {
+            (if self.profile.is_dcn30() || self.profile == Profile::Dcn21 {
                 // linux-lit: 0xfff=HUBPRET0_HUBPRET_CONTROL__DET_BUF_PLANE1_BASE_ADDRESS_MASK
                 0x00000fff
+            } else if self.profile == Profile::Dcn35 {
+                0x0000_7ff0
             } else {
                 DET_BUF_PLANE1_BASE_ADDRESS
-            }) | CROSSBAR_CB_B_AND_CR_R,
+            }) | CROSSBAR_CB_B_AND_CR_R
+                | if self.profile == Profile::Dcn35 {
+                    0x000c_0000
+                } else {
+                    0
+                },
             // No second detile plane, and the RGB crossbar is straight through.
             CROSSBAR_SRC_CR_R_ARGB << CROSSBAR_SRC_CR_R_SHIFT
-                | CROSSBAR_SRC_CB_B_ARGB << CROSSBAR_SRC_CB_B_SHIFT,
+                | CROSSBAR_SRC_CB_B_ARGB << CROSSBAR_SRC_CB_B_SHIFT
+                | if self.profile == Profile::Dcn35 {
+                    1 << 18
+                } else {
+                    0
+                },
         )?;
         self.set(
             DCN_EXPANSION_MODE,
@@ -387,10 +442,24 @@ impl<I: Io> Engine<I> {
         // unrotated RGB plane, without a separate alpha plane. The GOP or
         // a previous modeset need not have left those fields at reset.
         // linux-lit: 0xf7f=HUBP0_DCSURF_SURFACE_CONFIG__SURFACE_PIXEL_FORMAT_MASK | HUBP0_DCSURF_SURFACE_CONFIG__ROTATION_ANGLE_MASK | HUBP0_DCSURF_SURFACE_CONFIG__H_MIRROR_EN_MASK | HUBP0_DCSURF_SURFACE_CONFIG__ALPHA_PLANE_EN_MASK
-        self.update(DCSURF_SURFACE_CONFIG, 0xf7f, pixel_format(surface.format))?;
+        let format_mask = if self.profile == Profile::Dcn21 {
+            0x77f
+        } else {
+            0xf7f
+        };
+        self.update(
+            DCSURF_SURFACE_CONFIG,
+            format_mask,
+            pixel_format(surface.format),
+        )?;
         // Linear, with no meta surface and no pipe alignment to inherit.
         // linux-lit: 0xa1f=HUBP0_DCSURF_TILING_CONFIG__SW_MODE_MASK | HUBP0_DCSURF_TILING_CONFIG__META_LINEAR_MASK | HUBP0_DCSURF_TILING_CONFIG__PIPE_ALIGNED_MASK
-        self.update(DCSURF_TILING_CONFIG, 0xa1f, SW_MODE_LINEAR)?;
+        let tiling_mask = if self.profile == Profile::Dcn21 {
+            0xe1f
+        } else {
+            0xa1f
+        };
+        self.update(DCSURF_TILING_CONFIG, tiling_mask, SW_MODE_LINEAR)?;
         // The pitch register holds one less, and there is no meta pitch.
         self.set(DCSURF_SURFACE_PITCH, surface.pitch - 1)?;
         self.set(DCSURF_PRI_VIEWPORT_START, x)?;
@@ -504,6 +573,41 @@ impl<I: Io> Engine<I> {
         self.blanked = blank;
         Ok(())
     }
+    /// Quiesce fetches before waiting, and require positive evidence that all
+    /// requests retired. Unlike takeover's best-effort blank, callers may use
+    /// success as proof that the scanout allocation can be released.
+    async fn blank_strict(&mut self) -> Result<(), Error> {
+        self.update(DCHUBP_CNTL, 1 | 1 << 12, 1)?;
+        let reg = self.reg(DCHUBP_CNTL);
+        let deadline = narf_time::Deadline::after_ms(100);
+        #[cfg(feature = "kernel-test")]
+        let mut remaining = self.io.wait_poll_limit();
+        loop {
+            let value = self.access(|io| io.read(reg))?;
+            if value == u32::MAX {
+                return Err(Error::DeviceGone);
+            }
+            if value & 2 != 0 {
+                self.blanked = true;
+                return Ok(());
+            }
+            #[cfg(feature = "kernel-test")]
+            if let Some(left) = &mut remaining {
+                if *left == 0 {
+                    self.blank_stalls = self.blank_stalls.saturating_add(1);
+                    return Err(Error::Timeout);
+                }
+                *left -= 1;
+                narf_scheduler::yield_now().await;
+                continue;
+            }
+            if deadline.expired() {
+                self.blank_stalls = self.blank_stalls.saturating_add(1);
+                return Err(Error::Timeout);
+            }
+            delay(1).await;
+        }
+    }
 }
 
 /// One owned DCN30/DCN314 hub pixel pipe.
@@ -555,6 +659,14 @@ impl Hubp {
     /// early in the prefetch (`CURSOR_REQ_MODE = 1`), whatever `enable` is.
     /// DCN 3.1.x only.
     pub fn set_unbounded_requesting(&mut self, enable: bool) -> Result<(), Error> {
+        if self.0.profile == Profile::Dcn21 {
+            // Fixed DET has no unbounded mode or corresponding register bit.
+            return if enable {
+                Err(Error::Unsupported)
+            } else {
+                Ok(())
+            };
+        }
         if self.0.profile.is_dcn30() {
             return Err(Error::Unsupported);
         }
@@ -618,6 +730,11 @@ impl Hubp {
     /// requests to retire.
     pub async fn blank(&mut self) -> Result<(), Error> {
         self.0.set_blank(true).await
+    }
+    /// Stop new fetches and require all outstanding requests to retire before
+    /// returning success. On error the caller must retain scanout memory.
+    pub async fn blank_strict(&mut self) -> Result<(), Error> {
+        self.0.blank_strict().await
     }
     pub async fn unblank(&mut self) -> Result<(), Error> {
         self.0.set_blank(false).await

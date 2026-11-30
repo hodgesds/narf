@@ -1720,6 +1720,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
                 hdr_output_metadata: Some(0),
                 max_bpc: Some(8),
             });
+            // The HDMI connectors for this generation's capable DDIs,
+            // all starting Disconnected; the HPD path publishes a sink
+            // into them on connect.
+            crate::intel_gpu_hdmi_kms::register_hdmi_connectors(&mut kms, kms_generation);
             let index = crate::drm_registry::register_drm_card_with_state(intel_card, kms);
             publish_scanout(Some(narf_graphics_driver::generic::GenericFb::new(
                 mode.phys_base,
@@ -1731,10 +1735,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             index
         }
         None => match firmware_scanout {
-            Some(fb) => crate::drm_registry::register_drm_card_with_state(
-                intel_card,
-                firmware_display::fixed_mode_card(fb),
-            ),
+            Some(fb) => {
+                let mut card = firmware_display::fixed_mode_card(fb);
+                crate::intel_gpu_hdmi_kms::register_hdmi_connectors(&mut card, kms_generation);
+                crate::drm_registry::register_drm_card_with_state(intel_card, card)
+            }
             None => crate::drm_registry::register_drm_card(intel_card),
         },
     };
@@ -1842,7 +1847,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // installed after the hotplug monitor and the display suspend owner (its
     // system-sleep preparation runs before theirs). Without the option nothing
     // is installed or written.
-    if let Some(platform) =
+    let gen9_irq_installed = if let Some(platform) =
         with_controller(|gpu| crate::intel_gpu_modeset::gen9_family_for_chip(gpu.chip)).flatten()
     {
         crate::intel_gpu_gen9_irq::install(
@@ -1851,8 +1856,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             gt_bar,
             device,
             cap,
-        );
-    }
+        )
+    } else {
+        false
+    };
+    // Runtime HPD drain (HDMI hotplug after boot): a periodic re-poll of
+    // the hotplug monitor for generations without the Gen9 IRQ owner,
+    // whose service task already drains. Without the option or the owner
+    // nothing is installed.
+    install_hpd_runtime_drain(gen9_irq_installed);
 
     // Power management (Q9, #1015): retain the PCI authority,
     // note the takeover mode for resume re-light, and register
@@ -2360,6 +2372,11 @@ struct HdmiSessionState {
     alloc: ScanoutAllocation,
     /// The publication serial: an HDMI unplug withdraws only its own image.
     serial: u64,
+    /// The sink's negotiated bits per colour, published to the connector.
+    bpc: u8,
+    /// Whether the sink is HDMI (`false` is a DVI sink): the KMS
+    /// re-modeset configures the DDI the same way the activation did.
+    hdmi_sink: bool,
 }
 
 static HDMI_SESSION: IrqSafeSpinLock<Option<HdmiSessionState>> = IrqSafeSpinLock::new(None);
@@ -2437,6 +2454,61 @@ pub fn poll_dp_hpd_events() {
             }
             _ => return,
         }
+    }
+}
+
+/// Runtime HPD drain interval (HDMI/DP hotplug after boot): the Gen9
+/// IRQ owner's service task wakes on an interrupt or, for a lost edge,
+/// every 100 ms (`intel_gpu_gen9_irq::service_task`); the drain matches
+/// that bound so a plug after boot is observed within the same window on
+/// generations without an IRQ owner. The DC cost is bounded — DC states
+/// may re-enter between passes (`DC_REENABLE_DELAY_NS` is 17 ms).
+const HPD_RUNTIME_DRAIN_INTERVAL_MS: u64 = 100;
+
+/// Whether the runtime HPD drain is wanted for `generation` when the Gen9
+/// IRQ owner is (`gen9_irq_installed`) installed. The drain exists only
+/// for the generations whose external-display sequence runs through this
+/// session layer; when the IRQ owner is installed its service task
+/// already drains on hotplug plus its 100 ms lost-edge fallback.
+fn hpd_runtime_drain_wanted(generation: Generation, gen9_irq_installed: bool) -> bool {
+    generation.external_display_supported() && !gen9_irq_installed
+}
+
+/// Whether the runtime HPD drain task is already installed (single
+/// controller tree; probe runs once, but the install is idempotent).
+static HPD_RUNTIME_DRAIN_INSTALLED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Install the runtime HPD drain: a periodic re-poll of the level-based
+/// hotplug monitor for a sink attached after boot. Installed only when
+/// the generation's external display is supported and the Gen9 IRQ owner
+/// is not installed; gating on `external_display_supported()` keeps MTL
+/// out (it drains through its own service pass; #1837).
+fn install_hpd_runtime_drain(gen9_irq_installed: bool) {
+    let Some(generation) = with_controller(|gpu| gpu.chip.generation) else {
+        return;
+    };
+    if !hpd_runtime_drain_wanted(generation, gen9_irq_installed) {
+        return;
+    }
+    if HPD_RUNTIME_DRAIN_INSTALLED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let _ = narf_scheduler::spawn(hpd_runtime_drain_task());
+}
+
+/// The runtime HPD drain task: sleep first (probe already drained once),
+/// then run the same external-output pass the probe-time drain and the
+/// Gen9 service task run. The pass is a no-op when nothing changed and
+/// fails closed when the display registers are unavailable, so a pass
+/// during suspend costs one cheap DC-acquire attempt.
+async fn hpd_runtime_drain_task() {
+    loop {
+        narf_time::SleepUntil::new(
+            narf_time::Deadline::after_ms(HPD_RUNTIME_DRAIN_INTERVAL_MS).as_instant(),
+        )
+        .await;
+        poll_dp_hpd_events();
     }
 }
 
@@ -2653,6 +2725,12 @@ fn disconnect_sessions(ddi: crate::intel_gpu_ddi::Ddi) {
                     // repartition the DBUF over the pipes still lit.
                     crate::intel_gpu_multipipe::release_pipe(state.conn.pipe, ddi);
                     crate::intel_gpu_multipipe::reprogram_active_dbuf_shares(&window);
+                    // Withdraw the sink from the KMS connector: back to
+                    // Disconnected with no modes.
+                    crate::intel_gpu_hdmi_kms::withdraw_hdmi_for_bar(
+                        &gpu.gtt_mmadr,
+                        state.conn.ddi,
+                    );
                 }
                 stopped
             })
@@ -2826,6 +2904,15 @@ fn hdmi_connect(ddi: crate::intel_gpu_ddi::Ddi) -> Option<crate::intel_gpu_hdmi:
         match crate::intel_gpu_hdmi::activate_on_pipe(&window, &probe, &fb, pipe, share) {
             Ok(conn) => {
                 crate::intel_gpu_multipipe::reprogram_active_dbuf_shares(&window);
+                // Publish the sink into the KMS connector: Connected with
+                // the preferred mode and the exact EDID timing.
+                let edid_len = probe.edid_len.min(crate::intel_gpu_hdmi::EDID_CAPACITY);
+                crate::intel_gpu_hdmi_kms::publish_hdmi_for_bar(
+                    &gpu.gtt_mmadr,
+                    &conn,
+                    &probe.edid[..edid_len],
+                    probe.bpc,
+                );
                 *HDMI_SESSION.lock() = Some(HdmiSessionState {
                     bar: gpu.gtt_mmadr.phys.raw(),
                     conn: conn.clone(),
@@ -2837,6 +2924,8 @@ fn hdmi_connect(ddi: crate::intel_gpu_ddi::Ddi) -> Option<crate::intel_gpu_hdmi:
                         order: alloc.order,
                         size_bytes: alloc.size_bytes,
                     },
+                    bpc: probe.bpc,
+                    hdmi_sink: probe.hdmi_sink,
                 });
                 Some(conn)
             }
@@ -2857,6 +2946,101 @@ fn hdmi_connect(ddi: crate::intel_gpu_ddi::Ddi) -> Option<crate::intel_gpu_hdmi:
         }
     })
     .flatten()
+}
+
+/// The live HDMI session's scanout surface for `ddi` on `card_index`:
+/// (physical base, stride, width, height, size). `None` when no session
+/// owns that route on that card.
+pub(crate) fn hdmi_session_scanout(
+    card_index: u32,
+    ddi: crate::intel_gpu_ddi::Ddi,
+) -> Option<(u64, u32, u32, u32, u64)> {
+    let display = crate::intel_gpu_kms::display(card_index)?;
+    let bar = display.bar();
+    let state = HDMI_SESSION.lock();
+    let state = state
+        .as_ref()
+        .filter(|s| s.conn.ddi == ddi && s.bar == bar.phys.raw())?;
+    Some((
+        state.alloc.phys_base,
+        state.fb.stride_bytes,
+        u32::from(state.conn.mode.h_active),
+        u32::from(state.conn.mode.v_active),
+        state.alloc.size_bytes,
+    ))
+}
+
+/// KMS execution for an HDMI connector modeset: re-time the live session's
+/// pipe to its preferred mode via `Modeset::modeset_hdmi`, with the same
+/// DVI / bpc / 4:2:0 configuration the activation used. SCDC, infoframes
+/// and ELD state come from the original activation and are not re-run.
+/// `false` when no session owns the route on this card (nothing to time)
+/// or the modeset refuses. The session is only borrowed for its route
+/// state; a concurrent unplug tears it down and the commit's
+/// `still_valid` re-check discards the plan.
+pub(crate) fn kms_hdmi_modeset(
+    card_index: u32,
+    route: crate::intel_gpu_hdmi_kms::HdmiRoute,
+) -> bool {
+    let Some(display) = crate::intel_gpu_kms::display(card_index) else {
+        return false;
+    };
+    let bar = display.bar();
+    let (conn, fb, hdmi_sink, bpc) = {
+        let session = HDMI_SESSION.lock();
+        let Some(state) = session
+            .as_ref()
+            .filter(|s| s.conn.ddi == route.ddi && s.bar == bar.phys.raw())
+        else {
+            return false;
+        };
+        (state.conn.clone(), state.fb, state.hdmi_sink, state.bpc)
+    };
+    with_display_info(|gpu| {
+        if gpu.gtt_mmadr.phys != bar.phys {
+            return false;
+        }
+        let window = gpu.mode_window();
+        let Some(family) = crate::intel_gpu_aux::SourceFamily::of(&window) else {
+            return false;
+        };
+        let mut modeset =
+            crate::intel_gpu_modeset::Modeset::for_pipe(&window, route.ddi, conn.pipe);
+        modeset.set_source_family(family);
+        modeset.set_hdmi_dvi(!hdmi_sink);
+        modeset.set_hdmi_bpc(bpc);
+        modeset.set_hdmi_ycbcr420(conn.format == crate::intel_gpu_hdmi::SinkFormat::Ycbcr420);
+        modeset
+            .modeset_hdmi(&fb, &conn.mode, conn.scrambling, conn.scrambling)
+            .is_ok()
+    })
+    .unwrap_or(false)
+}
+
+/// KMS execution for an HDMI connector off: stop the live session's pipe
+/// through the same teardown an unplug runs, including the connector
+/// withdraw. `false` when no session owns the route on this card or the
+/// stop is unproven (the session is kept, as an unplug keeps it).
+pub(crate) fn kms_hdmi_disconnect(
+    card_index: u32,
+    route: crate::intel_gpu_hdmi_kms::HdmiRoute,
+) -> bool {
+    let Some(display) = crate::intel_gpu_kms::display(card_index) else {
+        return false;
+    };
+    let bar = display.bar();
+    if !HDMI_SESSION
+        .lock()
+        .as_ref()
+        .is_some_and(|s| s.conn.ddi == route.ddi && s.bar == bar.phys.raw())
+    {
+        return false;
+    }
+    disconnect_sessions(route.ddi);
+    HDMI_SESSION
+        .lock()
+        .as_ref()
+        .is_none_or(|s| s.conn.ddi != route.ddi)
 }
 
 /// The DDI some external session (DP SST, HDMI or MST) already owns.
@@ -4594,6 +4778,67 @@ pub mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu",
         smoke_unsupported_external_hpd_never_touches_mmio
+    );
+
+    fn smoke_hpd_runtime_drain_wanted() -> TestResult {
+        // Every external-display generation wants the runtime drain
+        // when the Gen9 IRQ owner is not installed; none wants it
+        // when it is (the service task already drains on hotplug
+        // plus its 100 ms lost-edge fallback).
+        for generation in [
+            Generation::TigerLake,
+            Generation::RocketLake,
+            Generation::AlderLake,
+            Generation::IceLake,
+            Generation::Skylake,
+            Generation::Broxton,
+        ] {
+            if !hpd_runtime_drain_wanted(generation, false) {
+                return TestResult::Fail(
+                    "external-display generation without IRQ owner must want the runtime drain",
+                );
+            }
+            if hpd_runtime_drain_wanted(generation, true) {
+                return TestResult::Fail(
+                    "generation with the IRQ owner installed must not want the runtime drain",
+                );
+            }
+        }
+        // MTL/LNL/PTL never want it: no external-display sequence
+        // runs on this path (MTL drains through its own service
+        // pass; #1837).
+        for generation in [
+            Generation::MeteorLake,
+            Generation::LunarLake,
+            Generation::PantherLake,
+        ] {
+            if hpd_runtime_drain_wanted(generation, false) {
+                return TestResult::Fail(
+                    "generation without external display support must not want the runtime drain",
+                );
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/gpu/intel_gpu", smoke_hpd_runtime_drain_wanted);
+
+    fn smoke_hpd_runtime_drain_dispatch_fails_closed_without_controller() -> TestResult {
+        // The drain's dispatch is the probe-time pass
+        // (`poll_dp_hpd_events` → `handle_dp_hpd_event` → MST → DP →
+        // HDMI fallback). With no controller installed — the test
+        // harness never probes a GPU — a post-boot plug event must
+        // run the whole fallback chain and fail closed: no session
+        // is created, no MMIO is touched, nothing panics.
+        use crate::intel_gpu_ddi::Ddi;
+        handle_dp_hpd_event(crate::intel_gpu_dp::HpdEvent::Connected(Ddi::B));
+        if external_session_owns(Ddi::B) {
+            return TestResult::Fail("plug event without a controller must not create a session");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu",
+        smoke_hpd_runtime_drain_dispatch_fails_closed_without_controller
     );
 
     /// Arrow Lake classification (#1023): the product name says

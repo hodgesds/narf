@@ -1054,3 +1054,80 @@ fn plane_blend_config_from_drm_blend() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/dcn-plane", plane_blend_config_from_drm_blend);
+
+fn plane_dcn21_uses_dpp2_and_base2_mpc() -> TestResult {
+    let mut dpp = block(0, 0x2000);
+    dpp.profile = Profile::Dcn21;
+    dpp.io.values[0xcd0] = 0x3f000000;
+    dpp.io.values[0xd0b] = 3;
+    dpp.io.values[0xd08] = 3;
+    if dpp.dpp_program(Format::Rgb32, 1920, 1080).is_err() {
+        return TestResult::Fail("DCN21 DPP programming");
+    }
+    if dpp.io.values[0xd03] != 1920 | (1080 << 16)
+        || dpp.io.values[0xd04] != 1920 | (1080 << 16)
+        || dpp.io.values[0xd1a] & 1 == 0
+        || dpp.io.values[0xda2] & 4 == 0
+        || dpp.io.values[0xd08] & 3 != 0
+        || dpp.io.values[0xd0b] & 3 != 0
+        || dpp.io.values[0xcd0] & 0x3f000000 != 0x3f000000
+    {
+        return TestResult::Fail("DCN21 DPP2 scaler, power or reserved crossbar");
+    }
+    if dpp
+        .io
+        .writes
+        .iter()
+        .any(|&(reg, _)| [0xcde, 0xced].contains(&reg))
+    {
+        return TestResult::Fail("DCN3 PRE_DEGAM used on DCN21");
+    }
+    let mut mpc = block(2, 0x2000);
+    mpc.profile = Profile::Dcn21;
+    if mpc.mpc_mux_plane(2, 2).is_err() {
+        return TestResult::Fail("DCN21 MPC routing");
+    }
+    if mpc.io.values[0x12a7] != 2
+        || mpc.io.values[0x12a8] != 15
+        || mpc.io.values[0x12a9] != 2
+        || mpc.io.values[0x138d] != 2
+        || !mpc.io.writes.iter().any(|&(reg, _)| reg == 0x1430)
+        || mpc.io.writes.iter().any(|&(reg, _)| reg < 0x1271)
+    {
+        return TestResult::Fail("DCN21 MPC base, stride or OGAM bypass");
+    }
+    if mpc.mpc_release(2).is_err() || mpc.io.values[0x138d] != 15 {
+        return TestResult::Fail("DCN21 MPC release");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/dcn-plane", plane_dcn21_uses_dpp2_and_base2_mpc);
+
+fn plane_dcn35_uses_compact_mpc_and_ogam_banks() -> TestResult {
+    let mut mpc = block(3, 0x700);
+    mpc.profile = Profile::Dcn35;
+    if mpc.mpc_mux_plane(3, 3).is_err() {
+        return TestResult::Fail("DCN35 MPC programming");
+    }
+    if mpc.io.values[0x3f] != 3
+        || mpc.io.values[0x40] != 15
+        || mpc.io.values[0x41] != 3
+        || mpc.io.values[0x3e4] != 3
+        || !mpc.io.writes.iter().any(|&(reg, _)| reg == 0x1c2)
+        || mpc
+            .io
+            .writes
+            .iter()
+            .any(|&(reg, _)| reg == 0x580 || reg == 0x280)
+    {
+        return TestResult::Fail("DCN35 MPC stride/output mux/OGAM layout");
+    }
+    if mpc.mpc_release(3).is_err() || mpc.io.values[0x3e4] != 15 {
+        return TestResult::Fail("DCN35 MPC release");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-plane",
+    plane_dcn35_uses_compact_mpc_and_ogam_banks
+);

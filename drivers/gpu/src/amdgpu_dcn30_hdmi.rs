@@ -81,7 +81,69 @@ const AFMT_CNTL: u64 = 0x20af;
 // DIG backend.
 const DIG_BE_CNTL: u64 = 0x20b0; // linux: mmDIG0_DIG_BE_CNTL
 const DIG_BE_EN_CNTL: u64 = 0x20b1; // linux: mmDIG0_DIG_BE_EN_CNTL
+#[cfg(feature = "kernel-test")]
 const LAST_REG: u32 = (DIG_BE_EN_CNTL + 5 * STRIDE) as u32; // linux: mmDIG5_DIG_BE_EN_CNTL
+
+/// Translate the shared encoder's register IDs against the actual DCN
+/// generation. DCN21 uses AFMT packet RAM; DCN35 also changes DIG stride.
+/// Values are from the matching dcn_2_1_0/3_1_2/3_1_4/3_1_5/3_5_0 headers.
+pub(crate) fn register(profile: Profile, reg: u64, instance: u8) -> u64 {
+    let mapped = match profile {
+        Profile::Dcn21 => match reg {
+            DIG_FE_CNTL => 0x2068,
+            DIG_CLOCK_PATTERN => 0x206b,
+            HDMI_CONTROL => 0x2071,
+            HDMI_VBI_PACKET_CONTROL => 0x2075,
+            HDMI_GENERIC_PACKET_CONTROL0 => 0x2078,
+            HDMI_GC => 0x207b,
+            0x209e => 0x2095,
+            0x209f => 0x2086,
+            0x20a0 => 0x2087,
+            0x20a1 => 0x2070,
+            HDMI_DB_CONTROL => 0x2088,
+            AFMT_CNTL => 0x20e6,
+            DIG_BE_CNTL => 0x20af,
+            DIG_BE_EN_CNTL => 0x20b0,
+            _ => reg,
+        },
+        Profile::Dcn314 => {
+            if reg >= HDMI_CONTROL {
+                reg + 1
+            } else {
+                reg
+            }
+        }
+        Profile::Dcn35 => match reg {
+            DIG_FE_CNTL => 0x2093,
+            DIG_CLOCK_PATTERN => 0x2098,
+            HDMI_CONTROL => 0x209e,
+            HDMI_VBI_PACKET_CONTROL => 0x20a2,
+            HDMI_GENERIC_PACKET_CONTROL0 => 0x20a5,
+            HDMI_GC => 0x20a8,
+            0x209e..=0x20a1 => reg + 0xb,
+            HDMI_DB_CONTROL => 0x20b1,
+            AFMT_CNTL => 0x20ba,
+            DIG_BE_CNTL => 0x20bc,
+            DIG_BE_EN_CNTL => 0x20bd,
+            _ => reg,
+        },
+        _ => reg,
+    };
+    mapped
+        + u64::from(instance)
+            * if profile == Profile::Dcn35 {
+                0x124
+            } else {
+                STRIDE
+            }
+}
+
+pub(crate) fn backend_registers(profile: Profile, instance: u8) -> (u64, u64) {
+    (
+        register(profile, DIG_BE_CNTL, instance),
+        register(profile, DIG_BE_EN_CNTL, instance),
+    )
+}
 
 // linux-ctx: reset
 // linux: DIG0_DIG_FE_CNTL__DIG_SOURCE_SELECT_MASK
@@ -649,6 +711,7 @@ pub(crate) struct Engine<I: Io> {
     authority: Cap<BusDeviceCap, Write>,
     dig: u8,
     transmitter: u8,
+    profile: Profile,
 }
 impl<I: Io> Engine<I> {
     pub(crate) fn new_with(
@@ -662,13 +725,14 @@ impl<I: Io> Engine<I> {
             authority,
             dig,
             transmitter,
+            profile: Profile::Navi22,
         }
     }
     fn fe(&self, reg: u64) -> u64 {
-        reg + u64::from(self.dig) * STRIDE
+        register(self.profile, reg, self.dig)
     }
     fn be(&self, reg: u64) -> u64 {
-        reg + u64::from(self.transmitter) * STRIDE
+        register(self.profile, reg, self.transmitter)
     }
     fn read(&mut self, reg: u64) -> Result<u32, Error> {
         let io = &mut self.io;
@@ -691,6 +755,58 @@ impl<I: Io> Engine<I> {
         let old = self.read(reg)?;
         self.write(reg, (old & !mask) | (value & mask))
     }
+    /// DCN314/35 split the symbol FIFO out of the legacy frontend control.
+    /// Reset completion is clocked only while the symbol clock is running.
+    async fn enable_fifo(&mut self) -> Result<(), Error> {
+        let (fifo, clock, clock_on) = match self.profile {
+            Profile::Dcn314 => (
+                0x2091 + u64::from(self.dig) * 0x100,
+                self.fe(DIG_FE_CNTL),
+                0x0100_0000,
+            ),
+            Profile::Dcn35 => {
+                let stride = u64::from(self.dig) * 0x124;
+                self.update(0x2094 + stride, 0x17, 0x13)?; // HDMI mode + FE clock
+                self.update(0x2095 + stride, 1, 1)?;
+                // Single-pixel RGB8, no ODM/4:2:0 packing.
+                self.update(0x209b + stride, 0x300, 0)?;
+                (0x209b + stride, 0x2094 + stride, 0x800)
+            }
+            _ => return Ok(()),
+        };
+        self.update(fifo, 0x7c, 7 << 2)?;
+        for reset in [true, false] {
+            self.update(fifo, 2, if reset { 2 } else { 0 })?;
+            if self.read(clock)? & clock_on == 0 {
+                sleep_us(10).await;
+                continue;
+            }
+            let mut complete = false;
+            for _ in 0..5000 {
+                if (self.read(fifo)? & 0x0010_0000 != 0) == reset {
+                    complete = true;
+                    break;
+                }
+                sleep_us(10).await;
+            }
+            if !complete {
+                return Err(Error::Timeout);
+            }
+        }
+        self.update(fifo, 1, 1)
+    }
+    fn disable_fifo(&mut self) -> Result<(), Error> {
+        match self.profile {
+            Profile::Dcn314 => self.update(0x2091 + u64::from(self.dig) * 0x100, 1, 0),
+            Profile::Dcn35 => {
+                let stride = u64::from(self.dig) * 0x124;
+                self.update(0x209b + stride, 1, 0)?;
+                self.update(0x2095 + stride, 1, 0)?;
+                self.update(0x2094 + stride, 0x10, 0)
+            }
+            _ => Ok(()),
+        }
+    }
     /// The backend must be idle before this owner programs it.
     pub(crate) fn check_idle(&mut self) -> Result<(), Error> {
         if self.read(self.be(DIG_BE_EN_CNTL))? & DIG_ENABLE != 0 {
@@ -701,7 +817,7 @@ impl<I: Io> Engine<I> {
     /// `enc1_dig_connect_to_otg`: the frontend takes its pixels from `otg`.
     pub(crate) fn connect_to_otg(&mut self, otg: u8) -> Result<(), Error> {
         // linux: n/a (NARF bound: DCN30 has six OTGs)
-        if otg >= 6 {
+        if otg >= self.profile.pipes() {
             return Err(Error::Invalid);
         }
         self.update(self.fe(DIG_FE_CNTL), DIG_SOURCE_SELECT, u32::from(otg))
@@ -709,7 +825,7 @@ impl<I: Io> Engine<I> {
     /// `enc1_setup_stereo_sync(otg, false)`: stereo sync from `otg`, gated.
     pub(crate) fn setup_stereo_sync(&mut self, otg: u8) -> Result<(), Error> {
         // linux: n/a (NARF bound: DCN30 has six OTGs)
-        if otg >= 6 {
+        if otg >= self.profile.pipes() {
             return Err(Error::Invalid);
         }
         self.update(
@@ -721,12 +837,25 @@ impl<I: Io> Engine<I> {
     }
     /// `dcn10_link_encoder_setup`: the backend's DIG_MODE for the signal.
     pub(crate) fn setup(&mut self, mode: DigMode) -> Result<(), Error> {
+        if self.profile == Profile::Dcn35 {
+            // dcn35_link_encoder_setup moved DIG_MODE into BE_CLK_CNTL
+            // and explicitly enables the backend clock.
+            return self.update(
+                0x20bb + u64::from(self.transmitter) * 0x124,
+                0x17,
+                mode as u32 | 0x10,
+            );
+        }
         // linux-lit: 16=DIG0_DIG_BE_CNTL__DIG_MODE__SHIFT
         self.update(self.be(DIG_BE_CNTL), DIG_MODE, (mode as u32) << 16)
     }
     /// `dcn10_link_encoder_connect_dig_be_to_fe`: add or drop this frontend
     /// in the backend's one-hot source mask, keeping any other frontend.
     pub(crate) fn connect_be_to_fe(&mut self, connect: bool) -> Result<(), Error> {
+        if self.profile == Profile::Dcn35 && connect {
+            // The DIO mapper is indexed separately from the DIG register block.
+            self.update(0x1f0d + u64::from(self.dig), 7, u32::from(self.transmitter))?;
+        }
         let be = self.read(self.be(DIG_BE_CNTL))?;
         // linux-lit: 8=DIG0_DIG_BE_CNTL__DIG_FE_SOURCE_SELECT__SHIFT
         let source = 1 << (8 + u32::from(self.dig));
@@ -771,12 +900,21 @@ impl<I: Io> Engine<I> {
         {
             return Err(Error::Unsupported);
         }
-        self.update(
-            self.fe(DIG_FE_CNTL),
-            TMDS_PIXEL_ENCODING,
-            u32::from(format.encoding.is_422()) << 28,
-        )?;
-        self.update(self.fe(DIG_FE_CNTL), TMDS_COLOR_FORMAT, 0)?;
+        if self.profile == Profile::Dcn35 {
+            // DCN35 moves the encoding fields from DIG_FE_CNTL to HDMI_CONTROL.
+            self.update(
+                self.fe(HDMI_CONTROL),
+                0x7000,
+                u32::from(format.encoding.is_422()) << 12,
+            )?;
+        } else {
+            self.update(
+                self.fe(DIG_FE_CNTL),
+                TMDS_PIXEL_ENCODING,
+                u32::from(format.encoding.is_422()) << 28,
+            )?;
+            self.update(self.fe(DIG_FE_CNTL), TMDS_COLOR_FORMAT, 0)?;
+        }
         self.update(
             self.fe(HDMI_CONTROL),
             HDMI_PACKET_GEN_VERSION
@@ -835,6 +973,9 @@ impl<I: Io> Engine<I> {
     }
     /// `vpg3_update_generic_info_packet(index, packet, immediate)`.
     async fn vpg_packet(&mut self, index: u32, packet: &[u8; 36]) -> Result<(), Error> {
+        if self.profile == Profile::Dcn21 {
+            return self.afmt_packet(index, packet).await;
+        }
         let status = self.fe(VPG_GENERIC_STATUS);
         let mut clear = false;
         // linux: n/a (max_retries = 50, literal in dcn30_vpg.c:vpg3_update_generic_info_packet)
@@ -875,6 +1016,33 @@ impl<I: Io> Engine<I> {
             1 << index,
             1 << index,
         )
+    }
+    /// DCN21's enc1_update_generic_info_packet uses AFMT packet RAM,
+    /// not the VPG engine introduced in DCN30.
+    async fn afmt_packet(&mut self, index: u32, packet: &[u8; 36]) -> Result<(), Error> {
+        let base = u64::from(self.dig) * STRIDE;
+        let control = 0x20ab + base;
+        let mut idle = false;
+        for _ in 0..50 {
+            if self.read(control)? & 0x10000 == 0 {
+                idle = true;
+                break;
+            }
+            sleep_us(10).await;
+        }
+        if !idle {
+            return Err(Error::Timeout);
+        }
+        self.update(control, 0x20000, 0x20000)?;
+        self.update(control, 0xf000_0000, index << 28)?;
+        for (word, bytes) in packet.chunks_exact(4).enumerate() {
+            self.write(
+                base + 0x208c + word as u64,
+                u32::from_le_bytes(bytes.try_into().map_err(|_| Error::Invalid)?),
+            )?;
+        }
+        let update = 1 << (index * 4 + 2);
+        self.update(base + 0x20e7, update, update)
     }
     /// `HDMI_GENERIC_PACKET_CONTROL0` CONT/SEND and the packet's line field.
     fn packet_control(&mut self, index: u32, send: bool) -> Result<(), Error> {
@@ -918,7 +1086,11 @@ impl<I: Io> Engine<I> {
         packets.validate()?;
         self.update(self.fe(HDMI_DB_CONTROL), HDMI_DB_DISABLE, HDMI_DB_DISABLE)?;
         self.update(self.fe(AFMT_CNTL), AFMT_AUDIO_CLOCK_EN, AFMT_AUDIO_CLOCK_EN)?;
-        for (index, packet) in packets.ordered() {
+        for (mut index, packet) in packets.ordered() {
+            if self.profile == Profile::Dcn21 {
+                // enc1's AVI/HF-VSIF/gamut/vendor/SPD/HDR slot assignment.
+                index = [0, 3, 2, 4, 5, 1, 6][index as usize];
+            }
             if let Some(packet) = packet {
                 self.vpg_packet(index, packet).await?;
             }
@@ -964,7 +1136,9 @@ impl Hdmi {
         transmitter: u8,
     ) -> Result<Self, Error> {
         let profile = Profile::resolve(gpu).map_err(|_| Error::Unsupported)?;
-        if !profile.is_dcn30() {
+        // DCN315 uses dcn30_dio_stream_encoder + vpg31. The DIG/VPG
+        // registers and fields used here match DCN30; it has five instances.
+        if !profile.is_dcn30() && !profile.is_apu() {
             return Err(Error::Unsupported);
         }
         // linux: n/a (NARF bound: six DIG frontends/backends)
@@ -972,9 +1146,18 @@ impl Hdmi {
             return Err(Error::Invalid);
         }
         let base = profile
-            .bank(gpu, 2, LAST_REG) // linux-lit: 2=mmDIG0_DIG_FE_CNTL_BASE_IDX
+            .bank(
+                gpu,
+                2,
+                register(profile, AFMT_CNTL, profile.streams() - 1).max(register(
+                    profile,
+                    DIG_BE_EN_CNTL,
+                    profile.streams() - 1,
+                )) as u32
+                    + 1,
+            )
             .map_err(|_| Error::Unsupported)?;
-        Ok(Self(Engine::new_with(
+        let mut engine = Engine::new_with(
             Mmio {
                 regs: crate::amdgpu_reg_window::Window::new(gpu.regs),
                 base,
@@ -982,7 +1165,15 @@ impl Hdmi {
             authority,
             dig,
             transmitter,
-        )))
+        );
+        engine.profile = profile;
+        Ok(Self(engine))
+    }
+    pub(crate) async fn enable_fifo(&mut self) -> Result<(), Error> {
+        self.0.enable_fifo().await
+    }
+    pub(crate) fn disable_fifo(&mut self) -> Result<(), Error> {
+        self.0.disable_fifo()
     }
     pub fn check_idle(&mut self) -> Result<(), Error> {
         self.0.check_idle()

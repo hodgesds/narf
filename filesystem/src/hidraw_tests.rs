@@ -946,7 +946,7 @@ fn smoke_hidraw_owner_mode_and_acl_persist() -> TestResult {
         let owner = FileOwner {
             uid: 0,
             gid: 0,
-            perms: 0o600,
+            perms: 0o660,
             is_dir: false,
         };
         let want = AccessRequest {

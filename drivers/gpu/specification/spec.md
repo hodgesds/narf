@@ -4433,8 +4433,9 @@ below the table maximum, otherwise that maximum; standard and peak UCLK use
 its maximum. These queries change no clock or power policy.
 
 DPM unavailable returns ENOENT before checking the sensor selector.
-Unavailable measurements, unsupported selectors and clean SMU refusals return EINVAL;
-revocation/device loss returns ENODEV. Cancellation preserves the SMU's pending
+Unavailable measurements, unsupported selectors and clean SMU refusals return EINVAL.
+Revocation and device loss return ENODEV. SMU11 reports a runtime mailbox
+timeout as ETIMEDOUT and a busy mailbox as EBUSY. Cancellation preserves the SMU's pending
 Runtime ownership; no partial or stale reply is copied. Replies retain the
 existing min(return_size, sizeof(reply)) copy and user-address validation.
 
@@ -11979,8 +11980,14 @@ the running features, `GetPptLimit` (0x33, PPT0/AC; the table limit when PPT is
 not running or the query is rejected), `SMUSVI0_TEL_PLANE0` VDDCOR
 (`smu_v11_0_get_gfx_vdd`) and the THM `CG_FDO_CTRL1`/`CG_THERMAL_STATUS` PWM
 duty (`smu_v11_0_get_fan_speed_pwm`). Runtime commands move `PowerReady`/
-`DisplayPowerReady` through `Runtime`: a clean rejection restores the state,
-timeout, revocation, all-ones sensors or cancellation are terminal.
+`DisplayPowerReady` through `Runtime`. A clean rejection restores the previous
+state. A timed-out telemetry query enters `AwaitingTelemetry`. The next runtime
+operation checks the response register once before touching the mailbox or the
+retained buffer. Zero keeps both reserved. A late success or documented firmware
+rejection releases them and restores the previous power state. A new telemetry
+request always transfers fresh metrics. An unrecognized response, revocation,
+device loss or a timeout during a state-changing operation fails the owner.
+Cancellation retains the in-flight state.
 `Smu::protected(enabled)` checks that the PPT/TDC/VR0HOT/FW_CTF/FAN/THERMAL
 features running at boot still run. `ColdBoot::power_limits()` and
 `power_sample().await` expose this after `FirmwareReady`.
@@ -11991,9 +11998,19 @@ monitor that takes the owner lock per refresh. The last published edge
 temperature also feeds the power service: `amdgpu_smu_temp::gpu_temp_mc`
 reads it live and the Stage::Late `amdgpu-power-providers` initcall
 registers it as the service's `gpu_temp_mc` provider, so the fused
-snapshot carries the GPU package temperature; with no published sample
-the field stays unknown, never fabricated. Attributes are the Linux SMU11
-dGPU set, read-only: `temp1..3` (edge/junction/mem) with crit/crit_hyst
+snapshot carries the GPU package temperature. A failed refresh or a quiesced
+owner makes the Navi22 temperature unavailable to the service. In hwmon,
+sample-dependent attributes propagate the firmware error until the next
+successful refresh. A timed-out sensor query reports ETIMEDOUT while the
+monitor checks for a late response at its usual one-second interval.
+A state-changing timeout requires owner recovery. Quiesce reports EBUSY and device loss
+reports ENODEV. Labels, board limits and the default power cap remain readable.
+Diagnostic snapshots retain the last successful measurement alongside its
+error. The timeout log includes the SMU11 message, parameter and response.
+The monitor logs when the first fresh sample is available after a failure.
+A refresh from a replaced owner cannot republish that measurement.
+
+Attributes are the Linux SMU11 dGPU set, read-only: `temp1..3` (edge/junction/mem) with crit/crit_hyst
 (-273150)/emergency; with a fan `pwm1` (register duty), `pwm1_enable` 2,
 `pwm1_min/max`, `fan1_input/min/max/target`, `fan1_enable` 0; `in0` vddgfx and
 `in1` vddsoc; `power1_average/input/cap/cap_default` (µW; input uses the
@@ -15697,6 +15714,68 @@ is the display path only. None of it has run on Raphael hardware, and the exact
 NBIO and MMHUB revisions are accepted as every version Linux serves with the
 same functions. `drivers/gpu/research/raphael-dcn315-port.md` maps each block
 to the Linux file it follows.
+
+### Native AMD APU HDMI
+
+`amdgpu_apu_hdmi` supplies the TMDS output for the common
+`amdgpu_dcn_display::Pipeline`. Admission requires an exact supported DCN
+profile: Renoir/Cezanne/Lucienne/Barcelo (2.1), Rembrandt (3.1.2),
+Phoenix/HawkPoint (3.1.4), Raphael (3.1.5), or Strix Point (3.5.0).
+This does not admit Raven/Picasso, Strix Halo or unknown future revisions.
+
+The platform owns one external HDMI stream. VBIOS connector records determine
+DDC, HPD and transmitter identities. The complete topology is validated before
+HDMI filtering: shared pads, shared transmitters and out-of-range resources
+are refused. Native HDMI uses hardware I²C for EDID/SCDC; the DMUB AUX scanner
+excludes those pads. Detection supports a later plug after a firmware boot
+without GOP; the VRAM plan still excludes every inherited live surface.
+
+The supported stream is progressive RGB, 8 bits per component, with AVI/SPD
+and required HDMI vendor packets. TMDS is bounded by EDID, board HDMI6G caps
+and 600 MHz; rates requiring scrambling require SCDC. DVI, FRL, deep colour,
+4:2:0-only modes and HDR are not admitted by this APU path. The plane uses
+linear scanout and bypasses scaling and colour transforms.
+
+`Output` reserves an idle pipe/frontend/backend and an unused combo PHYPLL;
+live, unknown or removed-device clock sources fail closed. It powers the
+pipe, enables its clocks, programs the VBIOS PLL and transmitter operations,
+selects PHYPLL rather than DP DTO, and configures the generation's DIG.
+DCN2.1 uses AFMT packet RAM; DCN3 uses VPG. Phoenix and Strix explicitly reset
+and enable their FIFO; Strix also programs frontend clocks and its stream
+mapper. All hardware waits have bounds and yield through scheduler timers.
+
+Before allocating these resources, `amdgpu_apu_hdmi_takeover` can retire the
+connected connector's inherited HDMI stream after EDID mode admission. It
+validates the actual backend/frontend/OTG/OPP/MPCC/HUBP route before writes;
+shared routes, overlays and combined ODM are refused. Retirement blanks and
+drains fetches, disconnects the plane and stops timing with bounded waits,
+without changing other outputs' clocks or power. An already stopped OTG
+requires only backend retirement. Any failure aborts the new modeset, and
+the boot framebuffer reservation remains intact even after success.
+
+The clock and hub adapters implement the actual per-generation interfaces:
+DCN2.1 has fixed 164 KiB DET and captures its DPM table through the existing
+PPSMU telemetry owner's retained DMA buffer before the monitor starts;
+Rembrandt/Phoenix share a validated 304-byte table; Raphael retains its SMN
+mailbox and 176-byte table; Strix uses MP1 segment 0 and a 404-byte table.
+Strix display initialization wakes the shared DIO/OPTC power islands and
+sets a validated 24 MHz DCHUB timer, independently of the DDC crystal.
+Memory inventory admits DDR4/LPDDR4 for DCN2.1 and DDR5/LPDDR5 for DCN3.
+
+DCN2.1 refuses a new stream while another OTG is active: its current DML
+validation covers one plane, not aggregate firmware-panel plus HDMI traffic.
+DCN3 preserves other pipes' DET allocations and uses clock ceilings while
+firmware pipes remain live. Multi-display bandwidth and physical sink lock
+remain hardware qualification work, not results implied by register models.
+
+`Hubp::initialize(gb_addr_config)` takes a captured device topology, before
+fetch begins; modesets never sample GC after graphics enters GFXOFF.
+`Hubp::blank_strict().await` stops new fetches and requires positive
+`HUBP_NO_OUTSTANDING_REQ` within 100 ms. The HDMI teardown uses this proof;
+errors retain the pipe and its scanout allocation. Clock-table DMA buffers
+remain quarantined after firmware transfer failure. Successful teardown on
+unplug returns the console to its boot framebuffer. Resume restores shared
+power, rebinds native DDC and replays the retained mode.
 
 ### Laptop DCN display-audio lifecycle (DCN 2.0 / 3.1.4)
 

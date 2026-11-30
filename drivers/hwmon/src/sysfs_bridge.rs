@@ -49,12 +49,9 @@
 //!
 //! When a device read fails (`read_temp` / `read_fan` / `read_voltage`
 //! returns `None`) the corresponding `*_input` attribute renders an
-//! **empty** value — never a fabricated `0`. Linux hwmon fails such a
-//! read with an error; this tree's sysfs show API
-//! (`narf_filesystem::sysfs::AttrShow`) is infallible, so an empty
-//! render is the honest representation available: consumers see EOF
-//! instead of a plausible-looking 0 °C / 0 RPM / 0 mV. A genuine zero
-//! reading still renders as `"0\n"`.
+//! empty value through this bridge's infallible show callback. A genuine
+//! zero reading renders as `"0\n"`. Drivers with a device error to propagate
+//! can register a fallible text attribute in sysfs.
 //!
 //! Linux references:
 //! - `drivers/hwmon/hwmon.c:597`  `hwmon_device_register_with_info`

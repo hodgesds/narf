@@ -26,6 +26,39 @@ use crate::sysfs::{
 use crate::uevent::{self, UeventAction, UeventReader};
 use crate::{FileType, FsInstance};
 
+fn sysfs_text_read_propagates_driver_error() -> TestResult {
+    use crate::{DirOps, FsError};
+    use core::sync::atomic::{AtomicBool, Ordering};
+    let node = Kobject::new_root("sensor-read");
+    let failed = Arc::new(AtomicBool::new(true));
+    let state = failed.clone();
+    crate::sysfs::kobject_add_fallible_attr(&node, "sensor", move || {
+        if state.load(Ordering::Relaxed) {
+            Err(FsError::TransferTimedOut)
+        } else {
+            Ok("42500\n".into())
+        }
+    });
+    let file = crate::sysfs::SysKobjDir { kobj: node }
+        .lookup("sensor")
+        .unwrap();
+    let mut buf = [0xa5; 8];
+    assert_eq!(narf_scheduler::block_on_spin(file.read(0, &mut [])), Ok(0));
+    assert_eq!(
+        narf_scheduler::block_on_spin(file.read(0, &mut buf)),
+        Err(FsError::TransferTimedOut)
+    );
+    assert_eq!(buf, [0xa5; 8]);
+    failed.store(false, Ordering::Relaxed);
+    assert_eq!(narf_scheduler::block_on_spin(file.read(1, &mut buf)), Ok(5));
+    assert_eq!(&buf[..5], b"2500\n");
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/sysfs/notify",
+    sysfs_text_read_propagates_driver_error
+);
+
 fn smoke_sysfs_notify_wakes_and_preserves_per_open_events() -> TestResult {
     use crate::{DirOps, POLL_ERR, POLL_PRI};
     use alloc::task::Wake;
@@ -1489,6 +1522,260 @@ kernel_test_in!(
     smoke_sysfs_block_size_sectors_and_stacking_dirs
 );
 
+fn smoke_sysfs_block_refresh_removes_stale_links() -> TestResult {
+    crate::sysfs::__reset_for_test();
+    let snap = narf_block::registry::__snapshot_for_test();
+    narf_block::registry::__reset_for_test();
+    narf_block::registry::register_block_device("smoke-refresh0", FakeBlock::new(512, 8));
+    narf_block::registry::register_block_device("smoke-refresh1", FakeBlock::new(4096, 8));
+    crate::sysfs::refresh_block_devices();
+    let result = (|| {
+        let root = crate::sysfs::sysfs_root();
+        let canonical = root
+            .get_child("devices")
+            .and_then(|d| d.get_child("virtual"))
+            .and_then(|d| d.get_child("block"))
+            .unwrap();
+        let first = canonical.get_child("smoke-refresh0").unwrap();
+        let survivor = canonical.get_child("smoke-refresh1").unwrap();
+        let devnums = root.get_child("dev").unwrap().get_child("block").unwrap();
+        let class = root.get_child("class").unwrap().get_child("block").unwrap();
+        let top = root.get_child("block").unwrap();
+        // Attribute callbacks must not keep the block handle open: DM_REMOVE
+        // relies on the guarded block's strong reference count.
+        if narf_block::block_devices()
+            .iter()
+            .any(|dev| Arc::strong_count(&dev.dev) != 2)
+        {
+            return TestResult::Fail("sysfs retains an open block handle");
+        }
+        narf_block::registry::unregister_block_device("smoke-refresh0");
+        crate::sysfs::refresh_block_devices();
+        if canonical.get_child("smoke-refresh0").is_some()
+            || class.get_symlink("smoke-refresh0").is_some()
+            || top.get_symlink("smoke-refresh0").is_some()
+            || devnums.get_symlink("259:1").is_some()
+        {
+            return TestResult::Fail("removed block leaves stale discovery links");
+        }
+        if !Arc::ptr_eq(&survivor, &canonical.get_child("smoke-refresh1").unwrap())
+            || survivor.attr_show("dev").as_deref() != Some("259:0\n")
+            || devnums.get_symlink("259:0").as_deref()
+                != Some("../../devices/virtual/block/smoke-refresh1")
+        {
+            return TestResult::Fail("refresh lost surviving inode or its new registry number");
+        }
+        narf_block::registry::register_block_device("smoke-refresh0", FakeBlock::new(512, 16));
+        crate::sysfs::refresh_block_devices();
+        let replacement = canonical.get_child("smoke-refresh0").unwrap();
+        if Arc::ptr_eq(&first, &replacement)
+            || first.attr_show("size").as_deref() != Some("0\n")
+            || replacement.attr_show("size").as_deref() != Some("16\n")
+            || replacement
+                .get_child("queue")
+                .and_then(|q| q.attr_show("logical_block_size"))
+                .as_deref()
+                != Some("512\n")
+        {
+            return TestResult::Fail("replacement reused removed inode or stale geometry");
+        }
+        TestResult::Pass
+    })();
+    narf_block::registry::__restore_for_test(snap);
+    crate::sysfs::__reset_for_test();
+    result
+}
+kernel_test_in!(
+    "filesystem/sysfs",
+    smoke_sysfs_block_refresh_removes_stale_links
+);
+
+fn smoke_sysfs_device_mapper_control() -> TestResult {
+    crate::sysfs::__reset_for_test();
+    crate::sysfs::refresh_block_devices();
+    let root = crate::sysfs::sysfs_root();
+    let Some(control) = root
+        .get_child("devices")
+        .and_then(|d| d.get_child("virtual"))
+        .and_then(|d| d.get_child("misc"))
+        .and_then(|d| d.get_child("device-mapper"))
+    else {
+        return TestResult::Fail("device-mapper misc device missing");
+    };
+    if control.attr_show("dev").as_deref() != Some("10:236\n")
+        || control.attr_show("uevent").as_deref()
+            != Some("MAJOR=10\nMINOR=236\nDEVNAME=mapper/control\n")
+    {
+        return TestResult::Fail("wrong device-mapper control identity");
+    }
+    let class_link = root
+        .get_child("class")
+        .and_then(|d| d.get_child("misc"))
+        .and_then(|d| d.get_symlink("device-mapper"));
+    let dev_link = root
+        .get_child("dev")
+        .and_then(|d| d.get_child("char"))
+        .and_then(|d| d.get_symlink("10:236"));
+    if class_link.as_deref() != Some("../../devices/virtual/misc/device-mapper")
+        || dev_link != class_link
+        || control.get_symlink("subsystem").as_deref() != Some("../../../../class/misc")
+    {
+        return TestResult::Fail("device-mapper control discovery paths disagree");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_device_mapper_control);
+
+fn smoke_sysfs_device_mapper_lifecycle() -> TestResult {
+    const NAME: &str = "smoke-sysfs-crypt";
+    const RENAMED: &str = "smoke-sysfs-renamed";
+    fn request(name: &str) -> [u8; 1024] {
+        let mut buffer = [0; 1024];
+        buffer[12..16].copy_from_slice(&1024u32.to_le_bytes());
+        buffer[16..20].copy_from_slice(&312u32.to_le_bytes());
+        buffer[48..48 + name.len()].copy_from_slice(name.as_bytes());
+        buffer
+    }
+    crate::sysfs::__reset_for_test();
+    let snap = narf_block::registry::__snapshot_for_test();
+    narf_block::registry::__reset_for_test();
+    narf_block::registry::register_block_device("smoke-dm-disk", FakeBlock::new(512, 128));
+    narf_block::registry::register_partition_device(
+        "smoke-dm-diskp1",
+        "smoke-dm-disk",
+        FakeBlock::new(512, 64),
+        None,
+    );
+    let result = (|| {
+        let mut create = request(NAME);
+        create[28..32].copy_from_slice(&8u32.to_le_bytes());
+        create[40..48].copy_from_slice(&crate::devfs::linux_makedev(253, 250).to_le_bytes());
+        create[176..189].copy_from_slice(b"CRYPT-fixture");
+        if crate::device_mapper::__dispatch_for_test(3, &mut create).is_err() {
+            return TestResult::Fail("create DM sysfs fixture");
+        }
+        let root = crate::sysfs::sysfs_root();
+        let canonical = root
+            .get_child("devices")
+            .and_then(|d| d.get_child("virtual"))
+            .and_then(|d| d.get_child("block"))
+            .unwrap();
+        let Some(mapped) = canonical.get_child("dm-250") else {
+            return TestResult::Fail("DM_CREATE must publish empty mapping");
+        };
+        let dm = mapped.get_child("dm").unwrap();
+        let devnums = root.get_child("dev").unwrap().get_child("block").unwrap();
+        if mapped.attr_show("dev").as_deref() != Some("253:250\n")
+            || mapped.attr_show("size").as_deref() != Some("0\n")
+            || dm.attr_show("name").as_deref() != Some("smoke-sysfs-crypt\n")
+            || dm.attr_show("uuid").as_deref() != Some("CRYPT-fixture\n")
+            || dm.attr_show("suspended").as_deref() != Some("1\n")
+            || devnums.get_symlink("253:250").as_deref()
+                != Some("../../devices/virtual/block/dm-250")
+            || root
+                .get_child("block")
+                .unwrap()
+                .get_symlink("dm-250")
+                .as_deref()
+                != Some("../devices/virtual/block/dm-250")
+        {
+            return TestResult::Fail("wrong empty device-mapper projection");
+        }
+        let mut load = request(NAME);
+        load[20..24].copy_from_slice(&1u32.to_le_bytes());
+        load[28..32].copy_from_slice(&1u32.to_le_bytes()); // read-only fixture
+        load[320..328].copy_from_slice(&32u64.to_le_bytes());
+        load[336..341].copy_from_slice(b"crypt");
+        let params = "aes-xts-plain64 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f 0 /dev/smoke-dm-diskp1 0";
+        load[352..352 + params.len()].copy_from_slice(params.as_bytes());
+        if crate::device_mapper::__dispatch_for_test(9, &mut load).is_err()
+            || crate::device_mapper::__dispatch_for_test(6, &mut request(NAME)).is_err()
+        {
+            return TestResult::Fail("activate DM sysfs fixture");
+        }
+        let backing = canonical
+            .get_child("smoke-dm-disk")
+            .unwrap()
+            .get_child("smoke-dm-diskp1")
+            .unwrap();
+        if mapped.attr_show("size").as_deref() != Some("32\n")
+            || mapped.attr_show("ro").as_deref() != Some("1\n")
+            || dm.attr_show("suspended").as_deref() != Some("0\n")
+            || mapped
+                .get_child("slaves")
+                .unwrap()
+                .get_symlink("smoke-dm-diskp1")
+                .as_deref()
+                != Some("../../smoke-dm-disk/smoke-dm-diskp1")
+            || backing
+                .get_child("holders")
+                .unwrap()
+                .get_symlink("dm-250")
+                .as_deref()
+                != Some("../../../dm-250")
+        {
+            return TestResult::Fail("active DM geometry or reciprocal links are wrong");
+        }
+        let partitions = crate::procfs::ProcFs.root().lookup("partitions").unwrap();
+        let mut contents = [0; 1024];
+        let Ok(count) = narf_scheduler::block_on_spin(partitions.read(0, &mut contents)) else {
+            return TestResult::Fail("read proc partitions");
+        };
+        let text = core::str::from_utf8(&contents[..count]).unwrap();
+        if !text.lines().any(|line| {
+            line.split_ascii_whitespace()
+                .eq(["253", "250", "16", "dm-250"])
+        }) {
+            return TestResult::Fail("proc partitions disagrees with DM sysfs identity");
+        }
+        let mut rename = request(NAME);
+        rename[312..312 + RENAMED.len()].copy_from_slice(RENAMED.as_bytes());
+        if crate::device_mapper::__dispatch_for_test(5, &mut rename).is_err()
+            || dm.attr_show("name").as_deref() != Some("smoke-sysfs-renamed\n")
+        {
+            return TestResult::Fail("DM rename does not update held sysfs inode");
+        }
+        // Removing/replacing a backing registration must not point this
+        // mapping's dependency at a different device with the same name.
+        narf_block::registry::unregister_block_device("smoke-dm-diskp1");
+        narf_block::registry::register_partition_device(
+            "smoke-dm-diskp1",
+            "smoke-dm-disk",
+            FakeBlock::new(512, 64),
+            None,
+        );
+        crate::sysfs::refresh_block_devices();
+        if mapped
+            .get_child("slaves")
+            .unwrap()
+            .get_symlink("smoke-dm-diskp1")
+            .is_some()
+            || backing
+                .get_child("holders")
+                .unwrap()
+                .get_symlink("dm-250")
+                .is_some()
+        {
+            return TestResult::Fail("DM dependency followed replacement backing registration");
+        }
+        if crate::device_mapper::__dispatch_for_test(4, &mut request(RENAMED)).is_err()
+            || canonical.get_child("dm-250").is_some()
+            || devnums.get_symlink("253:250").is_some()
+            || dm.attr_show("name").as_deref() != Some("")
+        {
+            return TestResult::Fail("DM_REMOVE left a live sysfs projection");
+        }
+        TestResult::Pass
+    })();
+    // Also clean up failures that occur between CREATE and REMOVE.
+    let _ = crate::device_mapper::__dispatch_for_test(4, &mut request(NAME));
+    let _ = crate::device_mapper::__dispatch_for_test(4, &mut request(RENAMED));
+    narf_block::registry::__restore_for_test(snap);
+    crate::sysfs::__reset_for_test();
+    result
+}
+kernel_test_in!("filesystem/sysfs", smoke_sysfs_device_mapper_lifecycle);
+
 // ── Test 8b: a block device's canonical sysfs `uevent` is readable + carries ──
 // SUBSYSTEM/MAJOR/MINOR, which is what `udevadm info` reads to create the
 // /dev node. The uevent MUST originate in `/sys/devices/...`; systemd-udevd
@@ -2324,13 +2611,18 @@ fn smoke_sysfs_pci_registry_projection_is_complete() -> TestResult {
 
     let result = (|| {
         let root = crate::sysfs::get_root();
-        for (host, slot, vendor, device, class) in [
+        // The fixture's config windows are unmapped (`cfg_phys = 0`),
+        // so every BAR reads as unprogrammed: seven all-zero lines,
+        // never a BAR fabricated from an unmapped read.
+        let zero_resource = "0x0000000000000000 0x0000000000000000 0x00000000\n".repeat(7);
+        for (host, slot, vendor, device, class, modalias) in [
             (
                 "pci0000:02",
                 "0000:02:03.1",
                 "0x1af4\n",
                 "0x1050\n",
                 "0x038000\n",
+                "pci:v00001AF4d00001050sv00001AF4sd00001050bc03sc80i00\n",
             ),
             (
                 "pci1234:04",
@@ -2338,6 +2630,7 @@ fn smoke_sysfs_pci_registry_projection_is_complete() -> TestResult {
                 "0x8086\n",
                 "0x2922\n",
                 "0x010601\n",
+                "pci:v00008086d00002922sv00001028sd00001F2Dbc01sc06i01\n",
             ),
         ] {
             let node = root
@@ -2349,8 +2642,16 @@ fn smoke_sysfs_pci_registry_projection_is_complete() -> TestResult {
                 || node.attr_show("device").as_deref() != Some(device)
                 || node.attr_show("class").as_deref() != Some(class)
                 || !node.has_attr("config")
+                || node.attr_show("modalias").as_deref() != Some(modalias)
+                || node.attr_show("irq").as_deref() != Some("0\n")
+                || node.attr_show("resource").as_deref() != Some(zero_resource.as_str())
             {
                 return Err("registry PCI node has incomplete identity or config endpoint");
+            }
+            // No binding was registered for the fixture, so no driver
+            // link may appear: the link exists only for bound devices.
+            if node.get_symlink("driver").is_some() {
+                return Err("unbound registry PCI node published a driver link");
             }
             if node.get_symlink("subsystem").as_deref() != Some("../../../bus/pci") {
                 return Err("registry PCI node has no /sys/bus/pci subsystem link");
@@ -2378,6 +2679,109 @@ fn smoke_sysfs_pci_registry_projection_is_complete() -> TestResult {
 kernel_test_in!(
     "filesystem",
     smoke_sysfs_pci_registry_projection_is_complete
+);
+
+/// Probe that always succeeds, for the driver-binding smoke: the
+/// binding itself (not any driver behavior) is what the test proves.
+fn test_pci_driver_probe_ok(
+    _device: narf_bus::BusDevice,
+    _cap: narf_capabilities::Cap<narf_bus::BusDeviceCap, narf_capabilities::Write>,
+) -> Result<(), narf_bus::driver_match::ProbeError> {
+    Ok(())
+}
+
+/// A successful `probe_all` binding must publish the generic driver
+/// projection: `/sys/bus/pci/drivers/<driver>/` with one symlink per
+/// bound device, plus the device's `driver` symlink — the link
+/// `lspci -k` reads as "Kernel driver in use". The net bridge is the
+/// only other writer of these links, so a non-net driver binding is
+/// the case that proves the generic path. The test mirrors the boot
+/// order: populate first (bindings not yet visible), probe, then
+/// publish from the Late-initcall path.
+fn smoke_sysfs_pci_driver_binding_publishes_driver_link() -> TestResult {
+    use narf_bus::addr::{BusAddr, PcieAddr};
+    use narf_bus::device::{BusDevice, BusKind, DeviceId};
+    use narf_bus::driver_match;
+    use narf_bus::registry as bus_registry;
+    use narf_memory::PhysAddr;
+
+    let saved_registry = narf_bus::snapshot();
+    let saved_drivers = driver_match::registered();
+    driver_match::__reset_for_test();
+    let fixture = alloc::vec![BusDevice {
+        addr: BusAddr::Pcie(PcieAddr::new(0, 0x02, 0x03, 1)),
+        id: DeviceId {
+            vendor: 0x1af4,
+            device: 0x1050,
+            class: 0x038000,
+            subsystem_vendor: 0x1af4,
+            subsystem_id: 0x1050,
+        },
+        kind: BusKind::Pcie {
+            addr: PcieAddr::new(0, 0x02, 0x03, 1),
+            cfg_phys: PhysAddr::new(0),
+        },
+    }];
+    bus_registry::install(fixture);
+    driver_match::register(driver_match::PciMatch {
+        name: "test-pci-driver",
+        kind: driver_match::MatchKind::VendorDevice {
+            vendor: 0x1af4,
+            device: 0x1050,
+        },
+        probe: test_pci_driver_probe_ok,
+    });
+    crate::sysfs::__reset_for_test();
+    crate::sysfs::populate_pci_devices();
+    let authority = narf_bus::bootstrap_registry_authority();
+    let bound = driver_match::probe_all(&authority);
+    // Populate's own tail call already ran pre-probe and saw an empty
+    // snapshot; publish again like the Late initcall does.
+    crate::sysfs::publish_pci_driver_bindings();
+
+    let result = (|| {
+        match bound {
+            Ok(1) => {}
+            _ => return Err("probe_all did not bind exactly the fixture device"),
+        }
+        let root = crate::sysfs::get_root();
+        let node = root
+            .get_child("devices")
+            .and_then(|devices| devices.get_child("pci0000:02"))
+            .and_then(|host| host.get_child("0000:02:03.1"))
+            .ok_or("bound PCI function has no canonical sysfs node")?;
+        if node.get_symlink("driver").as_deref() != Some("../../../bus/pci/drivers/test-pci-driver")
+        {
+            return Err("bound PCI function has no driver symlink");
+        }
+        let link = root
+            .get_child("bus")
+            .and_then(|bus| bus.get_child("pci"))
+            .and_then(|pci| pci.get_child("drivers"))
+            .and_then(|drivers| drivers.get_child("test-pci-driver"))
+            .and_then(|driver| driver.get_symlink("0000:02:03.1"));
+        if link.as_deref() != Some("../../../../devices/pci0000:02/0000:02:03.1") {
+            return Err("/sys/bus/pci/drivers/test-pci-driver has no device link");
+        }
+        Ok(())
+    })();
+
+    // Restore the match table + registry exactly: other tests register
+    // their own matches and must not see this fixture's driver.
+    driver_match::__reset_for_test();
+    for m in saved_drivers {
+        driver_match::register(m);
+    }
+    bus_registry::install(saved_registry);
+    crate::sysfs::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_sysfs_pci_driver_binding_publishes_driver_link
 );
 
 // A registered BINARY attribute must be reachable from the VFS — both

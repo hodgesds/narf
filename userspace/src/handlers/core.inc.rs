@@ -8093,10 +8093,21 @@ pub fn __test_set_dumpable_for_test(task: u64, dumpable: bool) {
 /// Fork inherits all five sets unchanged (`kernel/fork.c` copies the
 /// parent's `struct cred` wholesale; capabilities are transformed at
 /// EXECVE, not at fork).
+///
+/// Fused (F2 follow-on): one CAP_TABLE acquisition for the read + write.
+/// The table is a single global lock; the old `read_caps` + `write_caps`
+/// pair took it twice for one copy. A parent with no row still gets the
+/// child an explicit row holding `Caps::boot` — `read_caps`' default —
+/// so the "every forked child gets an explicit row" invariant holds.
 fn cap_fork(parent: u64, child: u64) {
     crate::network_daemon::inherit(parent, child);
-    let inherited = read_caps(parent);
-    write_caps(child, inherited);
+    let mut g = CAP_TABLE.lock();
+    let inherited = g
+        .as_ref()
+        .and_then(|m| m.get(&process_state_key(parent)).copied())
+        .unwrap_or_else(Caps::boot);
+    g.get_or_insert_with(BTreeMap::new)
+        .insert(process_state_key(child), inherited);
 }
 
 /// `security/commoncap.c::cap_capset` — the rules that make a capability
@@ -10202,6 +10213,50 @@ pub(crate) fn numa_balance_fork(parent_task: u64, child_task: u64) {
     map.insert(child_task, NUMA_TICKS_DELAYED);
 }
 
+/// Fused fork inheritance for the three NUMA tables: the task mempolicy
+/// ([`mempolicy_fork`]), the interleave cursor ([`interleave_index_fork`]),
+/// and the NUMA-balancing pacing ([`numa_balance_fork`]).
+///
+/// Fork used to call the three separately, paying the
+/// `custom_mempolicy_possible()` gate check three times plus three
+/// table lock/unlock pairs. The gate is one atomic load, so the saving is
+/// the two redundant gate evaluations and the call/lookup repetition, not
+/// the lock itself — each table still takes its own lock, in the same
+/// order as the separate calls, so no lock-ordering hazard is introduced.
+/// The individual functions stay for the abi_mem tests that exercise each
+/// table on its own. Semantics are
+/// identical: when the gate is closed or a table has no parent row, that
+/// row is skipped exactly as the separate call would skip it.
+pub(crate) fn numa_fork(parent_task: u64, child_task: u64) {
+    if parent_task == child_task || !custom_mempolicy_possible() {
+        return;
+    }
+    {
+        let mut table = MEMPOLICY_TABLE.lock();
+        if let Some(map) = table.as_mut() {
+            if let Some(inherited) = map.get(&parent_task).copied() {
+                map.insert(child_task, inherited);
+            }
+        }
+    }
+    {
+        let mut table = INTERLEAVE_INDEX_TABLE.lock();
+        if let Some(map) = table.as_mut() {
+            if let Some(inherited) = map.get(&parent_task).copied() {
+                map.insert(child_task, inherited);
+            }
+        }
+    }
+    {
+        let mut table = NUMA_BALANCE_TICKS.lock();
+        if let Some(map) = table.as_mut() {
+            if map.contains_key(&parent_task) {
+                map.insert(child_task, NUMA_TICKS_DELAYED);
+            }
+        }
+    }
+}
+
 /// Test accessor: the policy stored for `task`, as (mode, nodemask,
 /// home_node). `None` when the task has no policy of its own — which is
 /// what an un-inherited child looks like.
@@ -10267,7 +10322,15 @@ pub fn io_accounting_of(task: u64) -> TaskIoAccounting {
 pub fn io_accounting_for_pid(pid: u64) -> narf_filesystem::procfs::ProcessIo {
     let task = pid_to_task_raw(pid).unwrap_or(pid);
     let a = io_accounting_of(task);
-    let (read_bytes, write_bytes) = crate::task::with_task_local(task, |t| t.storage_io.bytes())
+    let (read_bytes, write_bytes, cancelled_write_bytes) =
+        crate::task::with_task_local(task, |t| {
+            let (read_bytes, write_bytes) = t.storage_io.bytes();
+            (
+                read_bytes,
+                write_bytes,
+                t.storage_io.cancelled_write_bytes(),
+            )
+        })
         .unwrap_or_default();
     narf_filesystem::procfs::ProcessIo {
         rchar: a.rchar,
@@ -10276,6 +10339,7 @@ pub fn io_accounting_for_pid(pid: u64) -> narf_filesystem::procfs::ProcessIo {
         syscw: a.syscw,
         read_bytes,
         write_bytes,
+        cancelled_write_bytes,
     }
 }
 
@@ -13284,9 +13348,9 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // keeps a forked foreground job in the terminal's foreground pgrp so
     // it does NOT trip the SIGTTIN/SIGTTOU background-access check on its
     // first console read; a job-control shell moves it out via setpgid.
-    pgid_fork(parent_pid, child_tid.raw());
-    sid_fork(parent_pid, child_tid.raw());
-    ctty_fork(parent_pid, child_tid.raw());
+    // One fused call: one pass over the three job-control tables (see
+    // `job_control_fork`).
+    job_control_fork(parent_pid, child_tid.raw());
 
     // `copy_fs`: CLONE_FS shares the parent's root + cwd (a chdir or chroot
     // by either is seen by both); otherwise the child gets a copy. Without
@@ -13306,15 +13370,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     uidgid_fork(parent_pid, child_tid.raw());
     // `copy_process` duplicates the task mempolicy for EVERY child
     // (`kernel/fork.c:2156`) — no CLONE_ flag guards it, so a thread
-    // inherits it exactly as a forked process does.
-    mempolicy_fork(parent_pid, child_tid.raw());
-    // Likewise the interleave cursor: `il_prev` is never reset by
-    // `copy_process`, so the struct copy carries it to every child.
-    interleave_index_fork(parent_pid, child_tid.raw());
-    // Only pacing is seeded. The CLONE_VM split is structural now: a
-    // thread shares its parent's scope and so its cursor, while a new mm
-    // has no cursor yet and starts at the floor.
-    numa_balance_fork(parent_pid, child_tid.raw());
+    // inherits it exactly as a forked process does. The interleave cursor
+    // rides along the same way, and only the NUMA-balancing pacing is
+    // seeded. One fused call: a single gate check, then one pass over the
+    // three NUMA tables (see `numa_fork`).
+    numa_fork(parent_pid, child_tid.raw());
 
     // Namespace inheritance + CLONE_NEW* layering. A child — thread OR
     // process — shares the parent's namespaces (Linux copy_*ns), unless
@@ -13380,6 +13440,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // before this, a pthread had an EMPTY handler table and any signal
     // sent to it took the default action and killed it). Everything
     // else deep-copies (fork semantics).
+    // The signal MASK is inherited by every clone flavour (Linux
+    // copy_process copies blocked unconditionally). A new thread that
+    // started with an empty mask would take signals its creator had
+    // deliberately blocked — so every branch below seeds it, and the
+    // fork branch takes the fused `signal_fork` (handler deep-copy +
+    // mask seed in one step).
     if (flags & CLONE_CLEAR_SIGHAND) != 0 && !share_sighand && !share_thread {
         // clone3 CLONE_CLEAR_SIGHAND: the child starts with every
         // disposition SIG_DFL. Simply don't copy the parent's table —
@@ -13387,16 +13453,13 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // (delivery falls back to default actions; sys_rt_sigaction
         // lazily allocates on first write). glibc posix_spawn passes
         // this on every spawn to close the handler-inheritance race.
+        signal_mask_fork(parent_pid, child_tid.raw());
     } else if share_sighand || share_thread {
         sigaction_share(parent_pid, child_tid.raw());
+        signal_mask_fork(parent_pid, child_tid.raw());
     } else {
-        sigaction_fork(parent_pid, child_tid.raw());
+        signal_fork(parent_pid, child_tid.raw());
     }
-    // The signal MASK is inherited by every clone flavour (Linux
-    // copy_process copies blocked unconditionally). A new thread that
-    // started with an empty mask would take signals its creator had
-    // deliberately blocked.
-    signal_mask_fork(parent_pid, child_tid.raw());
 
     // CLONE_PARENT_SETTID: write child TID to *parent_tid in the
     // parent's AS (still active here — we haven't returned to the
@@ -17586,6 +17649,51 @@ pub fn ctty_fork(parent: u64, child: u64) {
     }
 }
 
+/// Fused fork inheritance for the three job-control tables: process group
+/// ([`pgid_fork`]), session ([`sid_fork`]), and controlling terminal
+/// ([`ctty_fork`]).
+///
+/// Fork used to call the three separately, and the session and ctty arms
+/// each took their table lock TWICE — once to read the parent row, once to
+/// insert the child row. This does one pass over the three tables, with
+/// the session and ctty rows read and written under a single acquisition
+/// each. The individual functions stay for the abi_proc tests that
+/// exercise each table on its own. Semantics are
+/// identical: a missing parent row defaults exactly as the separate calls
+/// default (pgid/sid fall back to the parent id; an absent ctty row stays
+/// absent and resolves to the console default for both).
+pub(crate) fn job_control_fork(parent: u64, child: u64) {
+    {
+        let mut pgids = PGID_TABLE.lock();
+        let pg = pgids
+            .as_ref()
+            .and_then(|m| m.get(&parent).copied())
+            .unwrap_or(parent);
+        crate::task::inherit_process_group_id(parent, child, pg);
+        pgids.get_or_insert_with(BTreeMap::new).insert(child, pg);
+    }
+    {
+        let mut g = SID_TABLE.lock();
+        let sid = g
+            .as_ref()
+            .and_then(|m| m.get(&parent).copied())
+            .unwrap_or(parent);
+        if let Some(m) = g.as_mut() {
+            m.insert(child, sid);
+        }
+    }
+    {
+        let parent = process_state_key(parent);
+        let child = process_state_key(child);
+        let mut g = CTTY_TABLE.lock();
+        if let Some(v) = g.as_ref().and_then(|m| m.get(&parent).copied()) {
+            if let Some(m) = g.as_mut() {
+                m.insert(child, v);
+            }
+        }
+    }
+}
+
 pub fn ctty_init() {
     *CTTY_TABLE.lock() = Some(BTreeMap::new());
 }
@@ -19814,13 +19922,58 @@ pub(crate) fn task_set_no_new_privs(task: u64) {
 /// `is_child_subreaper` bit of a new `signal_struct`; the name travels with
 /// `proc_identity_fork`.
 pub(crate) fn prctl_fork(parent: u64, child: u64) {
-    let p = read_prctl(parent);
-    modify_prctl(child, |c| {
-        c.no_new_privs = p.no_new_privs;
-        c.securebits = p.securebits;
-        c.dumpable = p.dumpable;
-    });
+    // Fused (F2 follow-on): one PRCTL_TABLE acquisition for the read +
+    // write. The table is a single global lock; the old `read_prctl` +
+    // `modify_prctl` pair took it twice for one copy. The table-
+    // uninitialised no-op (`modify_prctl`'s `None` guard) is preserved,
+    // and exactly the same three fields are copied — `name` travels with
+    // `proc_identity_fork`, `pdeathsig` / `child_subreaper` are not
+    // inherited, per the doc comment above.
+    let mut g = PRCTL_TABLE.lock();
+    let Some(m) = g.as_mut() else {
+        return;
+    };
+    let p = m.get(&parent).copied().unwrap_or_default();
+    let entry = m.entry(child).or_default();
+    entry.no_new_privs = p.no_new_privs;
+    entry.securebits = p.securebits;
+    entry.dumpable = p.dumpable;
 }
+
+/// `prctl_fork` copies exactly the three inherited fields — no_new_privs,
+/// securebits, dumpable — and NOT the name (which travels with
+/// `proc_identity_fork`), the parent-death signal, or the subreaper bit.
+#[cfg(feature = "kernel-test")]
+fn smoke_prctl_fork_inherits_three_fields() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    const PARENT: u64 = 0x9a00;
+    const CHILD: u64 = 0x9a01;
+
+    __test_prctl_reset();
+    modify_prctl(PARENT, |s| {
+        s.no_new_privs = true;
+        s.securebits = 0b101;
+        s.dumpable = false;
+        s.pdeathsig = 17;
+        s.child_subreaper = true;
+        s.name = *b"parent-name\0\0\0\0\0";
+    });
+    prctl_fork(PARENT, CHILD);
+    let child = read_prctl(CHILD);
+    if !child.no_new_privs || child.securebits != 0b101 || child.dumpable {
+        __test_prctl_reset();
+        return TestResult::Fail("fork did not inherit the three prctl fields");
+    }
+    if child.pdeathsig != 0 || child.child_subreaper || child.name != [0; TASK_COMM_LEN] {
+        __test_prctl_reset();
+        return TestResult::Fail("fork inherited a prctl field Linux clears");
+    }
+    __test_prctl_reset();
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("userspace", smoke_prctl_fork_inherits_three_fields);
 
 fn modify_prctl<F: FnOnce(&mut PrctlState)>(task: u64, f: F) -> bool {
     let mut g = PRCTL_TABLE.lock();

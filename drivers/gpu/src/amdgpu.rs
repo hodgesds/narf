@@ -3326,14 +3326,16 @@ impl AmdGpu {
             return None;
         }
         // The window follows the discovered MP1 version: 13.0.4/13.0.11 on
-        // window 1, the generic `psp_v13_0` family on window 0. Anything
-        // else keeps the old window-1 default (ungrounded for other
-        // versions; Renoir's SMU 12.0 keeps its current behaviour).
+        // window 1, the generic `psp_v13_0` family on window 0. Renoir /
+        // Cezanne's SMU12 C2PMSG66/82/90 also use window 0, per
+        // mp_12_0_0_offset.h. A window-1 fallback there would prevent both
+        // telemetry and the display's DPMCLOCKS inventory from answering.
         let window =
             match amdgpu_discovery::find_ip(&self.ip_blocks, amdgpu_discovery::HW_ID_MP1, 0)
                 .map(|b| (b.major, b.minor, b.revision))
             {
-                Some((13, 0, 1)) | Some((13, 0, 2)) | Some((13, 0, 3)) | Some((13, 0, 5)) => 0,
+                Some((12, 0, 0)) | Some((12, 0, 1)) | Some((13, 0, 1)) | Some((13, 0, 2))
+                | Some((13, 0, 3)) | Some((13, 0, 5)) => 0,
                 _ => 1,
             };
         self.ip_block_base_idx(amdgpu_discovery::HW_ID_MP1, 0, window)

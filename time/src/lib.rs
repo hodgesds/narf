@@ -1013,13 +1013,23 @@ fn apply_cycles_per_ns(hz: u64) {
     wall::set_clock_hz(hz.max(1));
 }
 
-/// aarch64 calibrate_clocks stub. The Generic Timer's
-/// `CNTFRQ_EL0` reports the counter's Hz directly — wiring that
-/// into `set_cycles_per_ns` is a follow-up; for now the kernel
-/// runs in raw-tick units on aarch64.
+/// aarch64 `calibrate_clocks`: the Generic Timer's `CNTFRQ_EL0`
+/// reports the counter's Hz directly, so feed it into the wall scale
+/// (`set_clock_hz`) the way the x86_64 paths feed the TSC rate.
+/// Until this ran the kernel used the identity fallback (`mult = 1,
+/// shift = 0`), under which the NTP-steered multiplier cannot express
+/// an adjustment at all (`mult_for(1, rate)` rounds the ppm-scale
+/// correction to zero), so no `adjtimex` frequency ever steered the
+/// clock — the kt-aarch64 NTP/vDSO cluster (issue #2654). Returns the
+/// counter Hz, or 0 when it cannot be read (scale left at the
+/// fallback).
 #[cfg(target_arch = "aarch64")]
 pub fn calibrate_clocks() -> u64 {
-    0
+    let hz = narf_arch::aarch64::timer::calibrate();
+    if hz != 0 {
+        wall::set_clock_hz(hz);
+    }
+    hz
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

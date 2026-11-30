@@ -40,14 +40,6 @@ fn apply_user_scheduling(task: u64, state: &SchedState, nice: i32) -> Result<(),
 fn apply_user_scheduling_from(task: u64, state: &SchedState, nice: i32, parent: Option<u64>) -> Result<(), i64> {
     use narf_scheduler::{TaskId, UserPolicy, UserScheduling, UserSchedulingError};
     let id = TaskId(task);
-    if narf_scheduler::user_scheduling(id).is_none() {
-        // ABI fixtures use synthetic identities without executable slots. Live
-        // execution tests register real scheduler controls and take the full path.
-        #[cfg(feature = "kernel-test")]
-        return Ok(());
-        #[cfg(not(feature = "kernel-test"))]
-        return Err(ESRCH);
-    }
     let policy = match state.policy {
         SCHED_OTHER => UserPolicy::Normal,
         SCHED_BATCH => UserPolicy::Batch,
@@ -59,10 +51,27 @@ fn apply_user_scheduling_from(task: u64, state: &SchedState, nice: i32, parent: 
     let slice = if state.policy == SCHED_RR { SCHED_RR_TIMESLICE_NS } else { state.custom_slice };
     let config = UserScheduling { policy, nice: nice.clamp(-20, 19) as i8,
         rt_priority: state.rt_priority as u8, slice_cycles: narf_time::ns_to_cycles(slice) };
-    let authority = USER_SCHEDULING_AUTHORITY.lock().clone();
+    // Fork inheritance (`Some(parent)`) takes the fused path in
+    // `inherit_user_scheduling`: one CONTROLS acquisition fetches the
+    // parent's and the child's controls together, including the
+    // child-existence check the old `user_scheduling(id)` pre-check did
+    // here. That pre-check survives only for the direct-set path, where
+    // `publish` has no parent to inherit from — and the authority lock
+    // with it, since only that path consumes it.
     let result = if let Some(parent) = parent {
         narf_scheduler::inherit_user_scheduling(TaskId(parent), id, config)
-    } else { narf_scheduler::set_user_scheduling(id, config, authority) };
+    } else {
+        if narf_scheduler::user_scheduling(id).is_none() {
+            // ABI fixtures use synthetic identities without executable slots. Live
+            // execution tests register real scheduler controls and take the full path.
+            #[cfg(feature = "kernel-test")]
+            return Ok(());
+            #[cfg(not(feature = "kernel-test"))]
+            return Err(ESRCH);
+        }
+        let authority = USER_SCHEDULING_AUTHORITY.lock().clone();
+        narf_scheduler::set_user_scheduling(id, config, authority)
+    };
     if result.is_ok() {
         // `__setscheduler_params`: a real-time task has no timer slack.
         crate::timer_slack::apply_policy(task, matches!(policy, UserPolicy::Fifo | UserPolicy::RoundRobin));

@@ -1245,11 +1245,19 @@ mod tests {
         if moved != sample.offset_ns {
             return TestResult::Fail("a step should move the wall by exactly the sample offset");
         }
-        // The fixture sets T2 = T1 + 500 s. Offset + delay/2 recovers
-        // T2 - T1 even when a slow guest takes longer to receive the reply.
+        // The raw offset reads low by RTT/2 under TCG (see the slew test):
+        // theta is 500 s + 0.5 ms - RTT/2, so the raw value only lands in
+        // [500 s, 500 s + 1 ms] when RTT <= 1 ms — the exchange routinely
+        // takes milliseconds of wall time. The RTT-corrected value
+        // offset + delay/2 is 500 s for any round-trip time (delay is
+        // RTT - 1 ms, clamped at 0; below ~1 ms RTT the corrected value
+        // sits in (500 s, 500 s + 0.5 ms]), so that is the invariant
+        // asserted here, in a ±1 ms window mirroring the slew test.
         let corrected = sample.offset_ns + sample.delay_ns / 2;
         if !(499_999_000_000..=500_001_000_000).contains(&corrected) {
-            return TestResult::Fail("round-trip-corrected fixture offset should read ~+500 s");
+            return TestResult::Fail(
+                "fixture offset, corrected for the measured round trip, should read ~+500 s",
+            );
         }
         TestResult::Pass
     }

@@ -151,13 +151,19 @@ pub enum Error {
     Revoked,
     Busy,
     Timeout,
+    /// A timed-out sensor query still owns the mailbox and transfer buffer.
+    TelemetryPending,
     DeviceGone,
     Rejected(u32),
+    UnexpectedResponse(u32),
     InterfaceMismatch(u32),
     Image(firmware::Error),
     Registry(narf_firmware::FirmwareError),
     PowerPolicy(u32),
-    Features { allowed: u64, enabled: u64 },
+    Features {
+        allowed: u64,
+        enabled: u64,
+    },
 }
 pub(crate) fn mp1_bank(gpu: &AmdGpu) -> Result<u64, Error> {
     if gpu.chip.vid != crate::amdgpu::AMD_VENDOR || gpu.chip.did != crate::amdgpu::NAVI22 {
@@ -288,6 +294,10 @@ pub enum State {
     DisplayPowerReady,
     /// A runtime telemetry/thermal command is in flight; cancellation keeps it.
     Runtime,
+    /// Only a late firmware acknowledgement can release a timed-out sensor query.
+    AwaitingTelemetry {
+        display_power_ready: bool,
+    },
     Failed,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -535,6 +545,8 @@ struct Engine<I: Io> {
     io: I,
     authority: Cap<BusDeviceCap, Write>,
     state: State,
+    // A terminal runtime failure belongs to this owner until it is replaced.
+    runtime_error: Option<Error>,
     // SMU retains DriverDramAddr even after acknowledgement. Keep this buffer
     // for the lifetime of the owner; Drop quarantines published allocations.
     power_memory: Option<crate::amdgpu_vram::Reservation>,
@@ -549,6 +561,17 @@ struct Engine<I: Io> {
     /// Opt-in gating bits added to the allowed mask at runtime.
     gating_allowed: u64,
 }
+/// SMU11 PPSMC result codes, as decoded by Linux's smu_msg_v1_decode_response.
+fn mailbox_complete(response: u32) -> Result<bool, Error> {
+    match response {
+        0 => Ok(false),
+        1 => Ok(true),                                 // linux-lit: 1=PPSMC_Result_OK
+        0xfc..=0xff => Err(Error::Rejected(response)), // PPSMC_Result_CmdRejectedBusy..Failed
+        u32::MAX => Err(Error::DeviceGone),
+        other => Err(Error::UnexpectedResponse(other)),
+    }
+}
+
 impl<I: Io> Engine<I> {
     fn access<T>(&mut self, f: impl FnOnce(&mut I) -> T) -> Result<T, Error> {
         let io = &mut self.io;
@@ -587,11 +610,8 @@ impl<I: Io> Engine<I> {
         let mut polls = self.io.wait_poll_limit();
         loop {
             let response = self.access(|io| io.read(RESPONSE))?;
-            match response {
-                u32::MAX => return Err(Error::DeviceGone),
-                1 => return self.access(|io| io.read(ARGUMENT)), // linux-lit: 1=PPSMC_Result_OK
-                0 => {}
-                status => return Err(Error::Rejected(status)),
+            if mailbox_complete(response)? {
+                return self.access(|io| io.read(ARGUMENT));
             }
             #[cfg(feature = "kernel-test")]
             if let Some(left) = &mut polls {
@@ -603,6 +623,11 @@ impl<I: Io> Engine<I> {
                 continue;
             }
             if deadline.expired() {
+                use core::fmt::Write;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: SMU11 mailbox timeout: message={message:#x} parameter={parameter:#x} response={response:#x}"
+                );
                 return Err(Error::Timeout);
             }
             narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
@@ -771,7 +796,39 @@ impl<I: Io> Engine<I> {
         self.protection = result.ok().map(|status| status.enabled & PROTECTION);
         result
     }
+    /// A late reply completes the old read. Discard its payload before allowing
+    /// any caller to zero the DMA buffer or submit another command.
+    fn check_runtime_mailbox(&mut self) -> Result<(), Error> {
+        if let Some(error) = self.runtime_error {
+            return Err(error);
+        }
+        if let State::AwaitingTelemetry {
+            display_power_ready,
+        } = self.state
+        {
+            match self
+                .access(|io| io.read(RESPONSE))
+                .and_then(mailbox_complete)
+            {
+                Ok(false) => return Err(Error::TelemetryPending),
+                Ok(true) | Err(Error::Rejected(_)) => {
+                    self.state = if display_power_ready {
+                        State::DisplayPowerReady
+                    } else {
+                        State::PowerReady
+                    };
+                }
+                Err(error) => {
+                    self.runtime_error = Some(error);
+                    self.state = State::Failed;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
     fn begin_runtime(&mut self) -> Result<State, Error> {
+        self.check_runtime_mailbox()?;
         let resume = self.state;
         if !matches!(resume, State::PowerReady | State::DisplayPowerReady) {
             return Err(Error::Busy);
@@ -780,11 +837,14 @@ impl<I: Io> Engine<I> {
         Ok(resume)
     }
     /// A clean PMFW rejection leaves the mailbox idle and the owner reusable,
-    /// as in Linux; timeout, revocation and device loss are terminal.
+    /// as in Linux. A timeout in a state-changing operation is terminal.
     fn end_runtime<T>(&mut self, resume: State, result: &Result<T, Error>) {
         self.state = match result {
             Ok(_) | Err(Error::Rejected(_)) => resume,
-            Err(_) => State::Failed,
+            Err(error) => {
+                self.runtime_error = Some(*error);
+                State::Failed
+            }
         };
     }
     fn protected(&self, enabled: u64) -> bool {
@@ -930,6 +990,12 @@ impl<I: Io> Engine<I> {
             })
         }
         .await;
+        if result == Err(Error::Timeout) {
+            self.state = State::AwaitingTelemetry {
+                display_power_ready: resume == State::DisplayPowerReady,
+            };
+            return Err(Error::TelemetryPending);
+        }
         self.end_runtime(resume, &result);
         result
     }
@@ -1108,16 +1174,20 @@ impl<I: Io> Engine<I> {
     /// while MM_DPM_PG runs, as Linux does. False when it does not run and
     /// nothing was sent.
     async fn power_up_media(&mut self, instances: [bool; 2]) -> Result<bool, Error> {
-        let low = self.command(RUNNING_LOW, 0).await?;
-        let high = self.command(RUNNING_HIGH, 0).await?;
-        if (u64::from(low) | (u64::from(high) << 32)) & MM_DPM_PG == 0 {
-            return Ok(false);
+        let resume = self.begin_runtime()?;
+        let result = async {
+            if self.running().await? & MM_DPM_PG == 0 {
+                return Ok(false);
+            }
+            for (inst, _) in instances.iter().enumerate().filter(|(_, &on)| on) {
+                self.command(POWER_UP_VCN, 0x1_0000 * inst as u32).await?;
+            }
+            self.command(POWER_UP_JPEG, 0).await?;
+            Ok(true)
         }
-        for (inst, _) in instances.iter().enumerate().filter(|(_, &on)| on) {
-            self.command(POWER_UP_VCN, 0x1_0000 * inst as u32).await?;
-        }
-        self.command(POWER_UP_JPEG, 0).await?;
-        Ok(true)
+        .await;
+        self.end_runtime(resume, &result);
+        result
     }
     async fn set_vcn_power(&mut self, instances: [bool; 2], on: bool) -> Result<bool, Error> {
         let resume = self.begin_runtime()?;
@@ -1141,6 +1211,7 @@ impl<I: Io> Engine<I> {
         result
     }
     async fn enable_display_power(&mut self) -> Result<(), Error> {
+        self.check_runtime_mailbox()?;
         if self.state == State::DisplayPowerReady {
             return self.access(|_| ());
         }
@@ -1320,6 +1391,7 @@ impl Smu {
                 },
                 authority,
                 state: State::Prepared,
+                runtime_error: None,
                 power_memory: None,
                 power_policy: None,
                 versions: None,
@@ -1391,8 +1463,8 @@ impl Smu {
         self.engine.protected(enabled)
     }
     /// One PMFW metrics refresh after boot power setup. It shares the
-    /// retained transfer buffer and the mailbox; a clean rejection leaves the
-    /// owner reusable, timeouts/device loss are terminal.
+    /// retained transfer buffer and the mailbox. After a timeout, both stay
+    /// reserved until firmware replies and a new sample can be requested.
     pub async fn read_telemetry(&mut self) -> Result<Telemetry, Error> {
         self.engine.read_telemetry().await
     }

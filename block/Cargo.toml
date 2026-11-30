@@ -8,6 +8,7 @@ description = "NARF block device abstraction"
 
 [dependencies]
 narf-lib = { path = "../lib" }
+narf-arch = { path = "../arch" }
 narf-boot = { path = "../boot" }
 narf-console = { path = "../console" }
 narf-capabilities = { path = "../capabilities" }

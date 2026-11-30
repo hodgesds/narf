@@ -213,6 +213,7 @@ fn kernel_notes_read(offset: usize, buf: &mut [u8]) -> usize {
 /// without needing a global registry.
 /// Linux ref: `struct attribute / show` (include/linux/sysfs.h:24).
 pub type AttrShow = Arc<dyn Fn() -> String + Send + Sync>;
+type FallibleAttrShow = Arc<dyn Fn() -> Result<String, FsError> + Send + Sync>;
 
 /// Attribute store (write) function for writable sysfs files.
 /// Called with the raw user-supplied bytes; returns
@@ -405,7 +406,7 @@ pub struct Kobject {
     /// Direct children.
     children: IrqSafeSpinLock<Vec<Arc<Kobject>>>,
     /// Text attribute files (`show` callbacks).
-    attrs: IrqSafeSpinLock<BTreeMap<&'static str, AttrShow>>,
+    attrs: IrqSafeSpinLock<BTreeMap<&'static str, FallibleAttrShow>>,
     /// Lazily allocated kernfs notification state, shared by all opens of an
     /// attribute. The observed event is separate in each `SysAttrFile`.
     attr_events: IrqSafeSpinLock<BTreeMap<&'static str, Arc<AttrEvents>>>,
@@ -614,8 +615,18 @@ impl Kobject {
 
     /// Call the show function for `name` and return its output.
     pub fn attr_show(&self, name: &str) -> Option<String> {
-        let show = self.attrs.lock().get(name)?.clone();
-        Some(show())
+        self.attr_show_result(name).ok()
+    }
+
+    /// Render a text attribute, preserving a device read error for the caller.
+    pub fn attr_show_result(&self, name: &str) -> Result<String, FsError> {
+        let show = self
+            .attrs
+            .lock()
+            .get(name)
+            .cloned()
+            .ok_or(FsError::NotFound)?;
+        show()
     }
 
     /// Call the store function for `name` with raw user bytes.
@@ -759,6 +770,14 @@ pub fn kobject_add_attr<F>(kobj: &Kobject, name: &'static str, show: F)
 where
     F: Fn() -> String + Send + Sync + 'static,
 {
+    kobject_add_fallible_attr(kobj, name, move || Ok(show()));
+}
+
+/// Add a read-only text attribute whose show callback can return a device error.
+pub fn kobject_add_fallible_attr<F>(kobj: &Kobject, name: &'static str, show: F)
+where
+    F: Fn() -> Result<String, FsError> + Send + Sync + 'static,
+{
     kobj.attrs.lock().insert(name, Arc::new(show));
 }
 
@@ -835,7 +854,7 @@ where
     F: Fn() -> String + Send + Sync + 'static,
     G: Fn(&[u8]) -> Result<(), crate::FsError> + Send + Sync + 'static,
 {
-    kobj.attrs.lock().insert(name, Arc::new(show));
+    kobject_add_attr(kobj, name, show);
     kobj.store_attrs.lock().insert(name, Arc::new(store));
 }
 
@@ -1094,9 +1113,67 @@ pub fn console_active_sysfs() -> String {
     crate::console_tty::active_sysfs()
 }
 
+#[derive(Clone, Copy)]
+struct BlockProjection {
+    id: narf_block::disk_policy::DevId,
+    parent: Option<&'static str>,
+    number: (u32, u32),
+    backing: Option<&'static str>,
+    backing_id: Option<narf_block::disk_policy::DevId>,
+}
+
+// Serializes graph refreshes, never held by the block or device-mapper registries.
+static BLOCK_PUBLICATION: IrqSafeSpinLock<BTreeMap<&'static str, BlockProjection>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+fn block_node(
+    virtual_block: &Arc<Kobject>,
+    name: &str,
+    parent: Option<&str>,
+) -> Option<Arc<Kobject>> {
+    match parent {
+        Some(parent) => virtual_block.get_child(parent)?.get_child(name),
+        None => virtual_block.get_child(name),
+    }
+}
+
+fn block_path(name: &str, parent: Option<&str>) -> String {
+    match parent {
+        Some(parent) => format!("{parent}/{name}"),
+        None => name.to_string(),
+    }
+}
+
 /// Publish canonical disk and partition kobjects and their Linux discovery links.
 pub fn populate_block_class() {
+    refresh_block_devices();
+}
+
+/// Refresh block discovery after a registration, table change, rename or removal.
+/// Callers release device-mapper and block-registry locks before entering here.
+/// This updates the graph only; the caller owns its operation's uevent/cookie.
+pub fn refresh_block_devices() {
     use crate::devfs_block::BLOCK_EXT_MAJOR;
+    let mut published = BLOCK_PUBLICATION.lock();
+    let registered = narf_block::block_devices();
+    let current: BTreeMap<_, _> = registered
+        .iter()
+        .enumerate()
+        .map(|(index, dev)| {
+            let mapping = crate::device_mapper::mapping_info(dev.name);
+            (
+                dev.name,
+                BlockProjection {
+                    id: dev.dev_id,
+                    parent: partition_parent(dev),
+                    number: crate::device_mapper::device_number(dev.name)
+                        .unwrap_or((BLOCK_EXT_MAJOR, index as u32)),
+                    backing: mapping.as_ref().and_then(|info| info.backing),
+                    backing_id: mapping.and_then(|info| info.backing_id),
+                },
+            )
+        })
+        .collect();
     let root = get_root();
     let class_block = {
         let class_dir = get_or_create_child(&root, "class");
@@ -1110,17 +1187,54 @@ pub fn populate_block_class() {
     let dev_block = get_or_create_child(&dev_dir, "block");
     let _dev_char = get_or_create_child(&dev_dir, "char");
 
-    // Conventional block dev_t: NARF's block devices carry no intrinsic
-    // major/minor, so assign the Linux "block extended" major 259
-    // (BLOCK_EXT_MAJOR) with a per-device minor by enumeration order. udev
-    // only needs a stable, unique <major>:<minor> to key /dev/<name>, its
-    // by-devnum links, and the char/block-node mknod. Linux ref:
-    // `include/linux/major.h` (BLOCK_EXT_MAJOR = 259).
-    for (idx, dev) in narf_block::block_devices().into_iter().enumerate() {
+    // Registration IDs distinguish replacement from refresh: an open sysfs
+    // inode for a removed mapping must not become the replacement's inode.
+    for (&name, previous) in published.iter() {
+        let replacement = current.get(name);
+        let same = replacement
+            .is_some_and(|next| next.id == previous.id && next.parent == previous.parent);
+        let backing_changed = previous.backing.is_some_and(|backing| {
+            current.get(backing).map(|info| info.id) != published.get(backing).map(|info| info.id)
+        });
+        if !same
+            || backing_changed
+            || replacement.and_then(|next| next.backing) != previous.backing
+            || replacement.and_then(|next| next.backing_id) != previous.backing_id
+        {
+            if let Some(backing) = previous.backing {
+                if let Some(backing_info) = published.get(backing) {
+                    if let Some(holders) = block_node(&virtual_block, backing, backing_info.parent)
+                        .and_then(|node| node.get_child("holders"))
+                    {
+                        holders.remove_symlink(name);
+                    }
+                }
+                if let Some(slaves) = block_node(&virtual_block, name, previous.parent)
+                    .and_then(|node| node.get_child("slaves"))
+                {
+                    slaves.remove_symlink(backing);
+                }
+            }
+        }
+        if !same {
+            let parent = previous
+                .parent
+                .and_then(|name| virtual_block.get_child(name))
+                .unwrap_or_else(|| virtual_block.clone());
+            parent.remove_child(name);
+            class_block.remove_symlink(name);
+            sys_block.remove_symlink(name);
+        }
+        if !same || replacement.is_some_and(|next| next.number != previous.number) {
+            dev_block.remove_symlink(&format!("{}:{}", previous.number.0, previous.number.1));
+        }
+    }
+
+    // Device-mapper owns major 253 and its allocated minor. Other block
+    // devices use major 259 and their current registry index, matching devfs.
+    for dev in registered {
         let name: &'static str = dev.name;
-        let capacity = dev.dev.capacity();
-        let lba_size = dev.dev.lba_size();
-        let minor = idx as u32;
+        let (major, minor) = current[name].number;
         // A partition carries GPT/MBR metadata; its uevent must say
         // DEVTYPE=partition so udev applies blkid and by-uuid rules instead
         // of treating it as a whole disk. This distinction is what turns an
@@ -1162,10 +1276,12 @@ pub fn populate_block_class() {
             sys_block.add_symlink(name, format!("../devices/virtual/block/{name}"));
         }
         class_block.add_symlink(name, target.clone());
-        dev_block.add_symlink(format!("{BLOCK_EXT_MAJOR}:{minor}"), target);
+        dev_block.add_symlink(format!("{major}:{minor}"), target);
 
         // Linux reports size in 512-byte sectors for every logical block size.
-        let sectors = capacity.saturating_mul(u64::from(lba_size)) / 512;
+        // Sysfs must not retain an open block handle: device-mapper counts
+        // guarded handles when deciding whether DM_DEV_REMOVE is busy.
+        let volume = Arc::downgrade(&dev.dev);
         let stats = dev.stats.clone();
         kobject_add_attr(&kobj, "stat", move || {
             crate::procfs::aggregate::disk_stat_line(&stats, is_partition)
@@ -1173,12 +1289,46 @@ pub fn populate_block_class() {
         if let Some(partno) = dev.partno {
             kobject_add_attr(&kobj, "partition", move || format!("{partno}\n"));
         }
-        kobject_add_attr(&kobj, "size", move || format!("{sectors}\n"));
+        kobject_add_attr(&kobj, "size", move || {
+            let sectors = volume.upgrade().map_or(0, |volume| {
+                volume
+                    .capacity()
+                    .saturating_mul(u64::from(volume.lba_size()))
+                    / 512
+            });
+            format!("{sectors}\n")
+        });
+        let volume = Arc::downgrade(&dev.dev);
+        kobject_add_attr(&kobj, "ro", move || {
+            format!(
+                "{}\n",
+                u8::from(volume.upgrade().is_none_or(|volume| volume.is_read_only()))
+            )
+        });
         add_block_stacking_dirs(&kobj, is_partition);
         kobject_add_attr(&kobj, "removable", || "0\n".to_string());
         let queue = get_or_create_child(&kobj, "queue");
         kobject_add_attr(&queue, "scheduler", || "none\n".to_string());
-        kobject_add_attr(&kobj, "dev", move || format!("{BLOCK_EXT_MAJOR}:{minor}\n"));
+        let volume = Arc::downgrade(&dev.dev);
+        kobject_add_attr(&queue, "logical_block_size", move || {
+            format!(
+                "{}\n",
+                volume.upgrade().map_or(0, |volume| volume.lba_size())
+            )
+        });
+        kobject_add_attr(&kobj, "dev", move || format!("{major}:{minor}\n"));
+        let dm_identity = if let Some(info) = crate::device_mapper::mapping_info(name) {
+            add_dm_attrs(&kobj, name, dev.dev_id);
+            format!(
+                "DM_NAME={}\nDM_UUID={}\nDM_SUSPENDED={}\nDEVLINKS=/dev/mapper/{}\n",
+                info.name,
+                info.uuid,
+                u8::from(info.suspended),
+                info.name
+            )
+        } else {
+            String::new()
+        };
         // `dev` (<major>:<minor>) + writable `uevent` (MAJOR/MINOR/DEVNAME)
         // are what `udevadm info` and the coldplug walker read to synthesise
         // an ADD carrying the block dev_t; without them udev can't create
@@ -1188,8 +1338,7 @@ pub fn populate_block_class() {
         add_writable_uevent(
             &kobj,
             format!(
-                "MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE={}\n{}",
-                BLOCK_EXT_MAJOR, minor, name, devtype, fs_identity
+                "MAJOR={major}\nMINOR={minor}\nDEVNAME={name}\nDEVTYPE={devtype}\n{fs_identity}{dm_identity}",
             ),
         );
         kobj.add_symlink(
@@ -1209,6 +1358,84 @@ pub fn populate_block_class() {
             add_identity_attrs(&kobj, id);
         }
     }
+    for (&name, projection) in &current {
+        let Some(backing) = projection.backing else {
+            continue;
+        };
+        let Some(backing_info) = current.get(backing) else {
+            continue;
+        };
+        if Some(backing_info.id) != projection.backing_id {
+            continue;
+        }
+        let Some(mapped) = block_node(&virtual_block, name, projection.parent) else {
+            continue;
+        };
+        let Some(backing_node) = block_node(&virtual_block, backing, backing_info.parent) else {
+            continue;
+        };
+        get_or_create_child(&mapped, "slaves").add_symlink(
+            backing,
+            format!("../../{}", block_path(backing, backing_info.parent)),
+        );
+        get_or_create_child(&backing_node, "holders").add_symlink(
+            name,
+            format!(
+                "{}{}",
+                if backing_info.parent.is_some() {
+                    "../../../"
+                } else {
+                    "../../"
+                },
+                block_path(name, projection.parent)
+            ),
+        );
+    }
+    *published = current;
+    populate_device_mapper_control(&root);
+}
+
+fn add_dm_attrs(node: &Arc<Kobject>, name: &'static str, id: narf_block::disk_policy::DevId) {
+    let dm = get_or_create_child(node, "dm");
+    for attr in ["name", "uuid", "suspended"] {
+        kobject_add_attr(&dm, attr, move || {
+            // An old open inode must not resolve a newly registered mapping
+            // with the same dm-N name after removal.
+            if !narf_block::block_devices()
+                .iter()
+                .any(|dev| dev.name == name && dev.dev_id == id)
+            {
+                return String::new();
+            }
+            let Some(info) = crate::device_mapper::mapping_info(name) else {
+                return String::new();
+            };
+            match attr {
+                "name" => format!("{}\n", info.name),
+                "uuid" => format!("{}\n", info.uuid),
+                _ => format!("{}\n", u8::from(info.suspended)),
+            }
+        });
+    }
+}
+
+fn populate_device_mapper_control(root: &Arc<Kobject>) {
+    let devices = get_or_create_child(root, "devices");
+    let virtual_devices = get_or_create_child(&devices, "virtual");
+    let misc = get_or_create_child(&virtual_devices, "misc");
+    let control = get_or_create_child(&misc, "device-mapper");
+    kobject_add_attr(&control, "dev", || "10:236\n".to_string());
+    add_writable_uevent(
+        &control,
+        "MAJOR=10\nMINOR=236\nDEVNAME=mapper/control\n".to_string(),
+    );
+    control.add_symlink("subsystem", "../../../../class/misc");
+    let class = get_or_create_child(root, "class");
+    get_or_create_child(&class, "misc")
+        .add_symlink("device-mapper", "../../devices/virtual/misc/device-mapper");
+    let dev = get_or_create_child(root, "dev");
+    get_or_create_child(&dev, "char")
+        .add_symlink("10:236", "../../devices/virtual/misc/device-mapper");
 }
 
 /// Only numbered partitions share their parent's gendisk directory. Stacked
@@ -1221,8 +1448,8 @@ fn partition_parent(dev: &narf_block::registry::RegisteredBlockDevice) -> Option
 /// stacked on top of this one (device-mapper, md, bcache) and exists on
 /// every disk and partition (`bd_holder_dir`, created in `add_disk` /
 /// `add_partition`); `slaves/` lists what a disk is itself stacked on and
-/// exists on whole disks only (`disk->slave_dir`). NARF has no stacking
-/// block drivers in sysfs, so both are empty — but they must exist:
+/// exists on whole disks only (`disk->slave_dir`). Device-mapper populates
+/// the reciprocal links after all canonical nodes exist. Both must exist:
 /// multipath's `sysfs_is_multipathed` and lsblk scan `holders/` on every
 /// device and report an error when the directory cannot be opened.
 fn add_block_stacking_dirs(node: &Arc<Kobject>, is_partition: bool) {
@@ -1289,21 +1516,31 @@ fn pci_host_name(addr: narf_bus::PcieAddr) -> String {
 /// Render Linux's PCI modalias from the discovery-time authoritative device
 /// identity. The bus registry reads these fields from the real type-0 header
 /// during ECAM enumeration; this function does not assign compatibility IDs.
-fn pci_uevent_body(device: &narf_bus::BusDevice, slot_name: &str) -> String {
+/// The same string is the `modalias` file's content and the `MODALIAS=`
+/// uevent key (`pciutils` resolves it to "Kernel modules", `lspci -k`).
+fn pci_modalias(device: &narf_bus::BusDevice) -> String {
     let class = device.id.class;
-    let base = (class >> 16) & 0xff;
-    let subclass = (class >> 8) & 0xff;
-    let prog_if = class & 0xff;
     format!(
-        "PCI_CLASS={class:06X}\nPCI_ID={:04X}:{:04X}\nPCI_SUBSYS_ID={:04X}:{:04X}\nPCI_SLOT_NAME={slot_name}\nMODALIAS=pci:v{:08X}d{:08X}sv{:08X}sd{:08X}bc{base:02X}sc{subclass:02X}i{prog_if:02X}\n",
-        device.id.vendor,
-        device.id.device,
-        device.id.subsystem_vendor,
-        device.id.subsystem_id,
+        "pci:v{:08X}d{:08X}sv{:08X}sd{:08X}bc{:02X}sc{:02X}i{:02X}",
         device.id.vendor as u32,
         device.id.device as u32,
         device.id.subsystem_vendor as u32,
         device.id.subsystem_id as u32,
+        (class >> 16) & 0xff,
+        (class >> 8) & 0xff,
+        class & 0xff,
+    )
+}
+
+fn pci_uevent_body(device: &narf_bus::BusDevice, slot_name: &str) -> String {
+    format!(
+        "PCI_CLASS={:06X}\nPCI_ID={:04X}:{:04X}\nPCI_SUBSYS_ID={:04X}:{:04X}\nPCI_SLOT_NAME={slot_name}\nMODALIAS={}\n",
+        device.id.class,
+        device.id.vendor,
+        device.id.device,
+        device.id.subsystem_vendor,
+        device.id.subsystem_id,
+        pci_modalias(device),
     )
 }
 
@@ -1331,6 +1568,224 @@ fn pci_config_read(cfg_phys: narf_memory::PhysAddr, offset: usize, buf: &mut [u8
     }
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
     count
+}
+
+/// Read one config-space dword through the sysfs config path. `None`
+/// when the window is unmapped — unlike a raw ECAM read, which yields
+/// all-ones for an unmapped window, this never fabricates a value.
+fn pci_config_dword(cfg_phys: narf_memory::PhysAddr, offset: usize) -> Option<u32> {
+    let mut buf = [0u8; 4];
+    if pci_config_read(cfg_phys, offset, &mut buf) != 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes(buf))
+}
+
+/// Linux `resource` flag bits (`include/linux/ioport.h`) as `pciutils`
+/// understands them.
+const PCI_RESOURCE_IO: u64 = 0x100; // IORESOURCE_IO
+const PCI_RESOURCE_MEM: u64 = 0x200; // IORESOURCE_MEM
+const PCI_RESOURCE_PREFETCH: u64 = 0x2000; // IORESOURCE_PREFETCH
+const PCI_RESOURCE_MEM_64: u64 = 0x100000; // IORESOURCE_MEM_64
+/// Linux ROM-resource flags (`pci_read_bases`): MEM | PREFETCH |
+/// READONLY (0x4000) | CACHEABLE (0x8000).
+const PCI_RESOURCE_ROM_FLAGS: u64 = 0xE200;
+/// ROM BAR address mask (`PCI_ROM_ADDRESS_MASK`): bits 11..31.
+const PCI_ROM_ADDRESS_MASK: u32 = 0xFFFF_F800;
+
+/// Size an expansion ROM the way Linux's `pci_read_bases` does: the ROM
+/// BAR's enable bit must already be set (firmware or a driver turned
+/// decoding on); the mask probe writes all-ones, reads the size mask,
+/// and restores the original value, verifying the restore. Returns
+/// `(start, size)`; any failure (unmapped window, disabled ROM, mask 0,
+/// restore mismatch) means "no ROM" and yields `(0, 0)` — the `resource`
+/// line is then all zeros, exactly what Linux prints for a disabled or
+/// absent ROM.
+fn pci_rom_bar_size(cfg_phys: narf_memory::PhysAddr) -> (u64, u64) {
+    let Some(original) = pci_config_dword(cfg_phys, 0x30) else {
+        return (0, 0);
+    };
+    if original & 1 == 0 {
+        return (0, 0);
+    }
+    let start = (original & PCI_ROM_ADDRESS_MASK) as u64;
+    // SAFETY: 0x30 is 4-byte aligned inside the ECAM window owned by
+    // `narf_bus`; the probe runs only at first populate (see
+    // `pci_resource_body`), when no driver owns this device's config
+    // window yet — the same exclusivity `narf_bus::read_bar` requires.
+    // Fencing mirrors `pci_config_read` exactly.
+    let Some(base) = narf_bus::ecam::ptr_for(cfg_phys, 0x30) else {
+        return (0, 0);
+    };
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    // SAFETY: `base` is the 4-byte-aligned ROM BAR dword inside this
+    // device's ECAM window (see the `ptr_for` guard above); the probe
+    // writes all-ones, reads the size mask, and restores `original`
+    // before returning, and it runs only at first populate, when no
+    // driver owns this config window yet.
+    let (mask, restored) = unsafe {
+        core::ptr::write_volatile(base as *mut u32, u32::MAX);
+        let mask = core::ptr::read_volatile(base as *const u32);
+        core::ptr::write_volatile(base as *mut u32, original);
+        let restored = core::ptr::read_volatile(base as *const u32);
+        (mask, restored)
+    };
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    if restored != original {
+        return (0, 0);
+    }
+    let masked = mask & PCI_ROM_ADDRESS_MASK;
+    if masked == 0 {
+        return (0, 0);
+    }
+    (start, (!masked as u64).wrapping_add(1))
+}
+
+/// Linux `resource` file: seven `start end flags` lines — six BARs plus
+/// the expansion ROM (`drivers/pci/pci-sysfs.c: resource_show`).
+///
+/// BARs are sized once, at first populate, with the in-tree sizing ritual
+/// (`narf_bus::read_bar`: decode disable, mask probe, restore, verify).
+/// A slot whose BAR is unimplemented, unprogrammed, or unsizable prints
+/// as all zeros, exactly as Linux prints an unassigned BAR. A 64-bit
+/// BAR's high half is not a separate resource: `read_bar` reports it
+/// `OutOfRange`, so its line is zeros.
+///
+/// Sizing runs only when at least one BAR or ROM dword is nonzero: an
+/// unmapped config window (the kernel-test fixture's `cfg_phys = 0`)
+/// reads back all-ones through `read_bar`'s raw ECAM accessors, which
+/// would fabricate a bogus I/O BAR. The all-zero fast path keeps that
+/// window out of the sizing ritual entirely. On real hardware a device
+/// whose BARs firmware left at zero is genuinely unprogrammed, so zeros
+/// are the honest answer there too.
+fn pci_resource_body(device: &narf_bus::BusDevice) -> String {
+    const ZERO_LINE: &str = "0x0000000000000000 0x0000000000000000 0x00000000\n";
+    let narf_bus::BusKind::Pcie { cfg_phys, .. } = device.kind else {
+        return ZERO_LINE.repeat(7);
+    };
+    // Raw BAR dwords + ROM BAR through the safe config path.
+    let mut raw = [0u32; 7];
+    for (i, slot) in raw.iter_mut().enumerate() {
+        let offset = if i < 6 { 0x10 + 4 * i } else { 0x30 };
+        *slot = pci_config_dword(cfg_phys, offset).unwrap_or(0);
+    }
+    if raw.iter().all(|&v| v == 0) {
+        return ZERO_LINE.repeat(7);
+    }
+    let mut out = String::new();
+    for idx in 0..narf_bus::NUM_BARS {
+        // SAFETY: `read_bar` requires exclusive ownership of the
+        // device's config window with all BAR users quiesced. This runs
+        // only at first populate (guarded by `has_attr("resource")` in
+        // `populate_pci_devices`): at early populate no driver owns any
+        // BAR yet, and a late first-populate happens inside the bring-up
+        // sequence after `probe_all`, before the device is handed to any
+        // I/O path — the same window every driver probe already takes.
+        // A sizing failure leaves the slot as zeros, never a guess.
+        let (start, end, flags) = match unsafe { narf_bus::read_bar(device, idx) } {
+            Ok(bar) => {
+                let phys = bar.phys.raw();
+                let size = bar.size;
+                if size == 0 || phys == 0 {
+                    (0, 0, 0)
+                } else {
+                    let flags = match bar.kind {
+                        narf_bus::BarKind::Io => PCI_RESOURCE_IO,
+                        narf_bus::BarKind::Mmio32 { prefetchable } => {
+                            PCI_RESOURCE_MEM
+                                | if prefetchable {
+                                    PCI_RESOURCE_PREFETCH
+                                } else {
+                                    0
+                                }
+                        }
+                        narf_bus::BarKind::Mmio64 { prefetchable } => {
+                            PCI_RESOURCE_MEM
+                                | PCI_RESOURCE_MEM_64
+                                | if prefetchable {
+                                    PCI_RESOURCE_PREFETCH
+                                } else {
+                                    0
+                                }
+                        }
+                    };
+                    (phys, phys.wrapping_add(size.wrapping_sub(1)), flags)
+                }
+            }
+            // Unimplemented / out-of-range (64-bit high half) / unsizable:
+            // Linux prints an unassigned BAR.
+            Err(_) => (0, 0, 0),
+        };
+        out.push_str(&format!("0x{start:016x} 0x{end:016x} 0x{flags:08x}\n"));
+    }
+    // Expansion ROM (line 7).
+    let (rom_start, rom_size) = pci_rom_bar_size(cfg_phys);
+    if rom_size == 0 || rom_start == 0 {
+        out.push_str(ZERO_LINE);
+    } else {
+        out.push_str(&format!(
+            "0x{rom_start:016x} 0x{:016x} 0x{:08x}\n",
+            rom_start.wrapping_add(rom_size.wrapping_sub(1)),
+            PCI_RESOURCE_ROM_FLAGS,
+        ));
+    }
+    out
+}
+
+/// Linux `irq` file: the interrupt line byte (config offset 0x3C) as a
+/// decimal number. This is the INTx value firmware assigned; MSI/MSI-X
+/// first vectors live in per-driver state with no central record, so a
+/// device whose driver enabled MSI still reports its line byte here.
+/// A central MSI-vector record is the follow-up; guessing a vector is
+/// not an option.
+fn pci_irq_line(device: &narf_bus::BusDevice) -> u8 {
+    let narf_bus::BusKind::Pcie { cfg_phys, .. } = device.kind else {
+        return 0;
+    };
+    let mut byte = [0u8; 1];
+    if pci_config_read(cfg_phys, 0x3C, &mut byte) != 1 {
+        return 0;
+    }
+    byte[0]
+}
+
+/// Publish the generic driver-bind projection for every device the
+/// match-table dispatcher bound: `/sys/bus/pci/drivers/<driver>/` with
+/// one symlink per bound device, plus the device's `driver` symlink.
+/// This is the Linux driver-core shape (`pciutils` reads the device
+/// link for "Kernel driver in use", `lspci -k`); the link targets
+/// mirror the net bridge's (`publish_net_iface_entry`) exactly.
+///
+/// Idempotent (`add_symlink` replaces): safe to call at the end of
+/// every [`populate_pci_devices`] run and again from the Late initcall
+/// in `frame`, which is the boot path that actually publishes bindings —
+/// early sysfs population runs before `Stage::Device` probing binds
+/// anything, so a populate-time call alone would see an empty snapshot.
+///
+/// A binding removed after publication (`driver_match::detach`) leaves
+/// its links behind until the next populate: stale-link removal on
+/// detach is a follow-up, not part of this change.
+pub fn publish_pci_driver_bindings() {
+    let root = get_root();
+    let bus = get_or_create_child(&root, "bus");
+    let pci_bus = get_or_create_child(&bus, "pci");
+    let drivers = get_or_create_child(&pci_bus, "drivers");
+    let devices = get_or_create_child(&root, "devices");
+    for (device, name) in narf_bus::bound_pci_devices_snapshot() {
+        let narf_bus::BusKind::Pcie { addr, .. } = device.kind else {
+            continue;
+        };
+        let host_name = pci_host_name(addr);
+        let slot_name = pci_slot_name(addr);
+        let pci_host = get_or_create_child(&devices, &host_name);
+        let pci_device = get_or_create_child(&pci_host, &slot_name);
+        let driver = get_or_create_child(&drivers, name);
+        driver.add_symlink(
+            slot_name.clone(),
+            format!("../../../../devices/{host_name}/{slot_name}"),
+        );
+        pci_device.add_symlink("driver", format!("../../../bus/pci/drivers/{name}"));
+    }
 }
 
 /// Populate the canonical PCIe sysfs projection from the bus registry.
@@ -1374,6 +1829,17 @@ pub fn populate_pci_devices() {
         });
         let class = device.id.class;
         kobject_add_attr(&pci_device, "class", move || format!("0x{class:06x}\n"));
+        // `modalias` (uevent already carries the same string) and `irq`
+        // are cheap identity reads; `resource` is sized once — the
+        // `read_bar` ritual must not re-run on every re-populate.
+        let modalias = pci_modalias(&device);
+        kobject_add_attr(&pci_device, "modalias", move || format!("{modalias}\n"));
+        let irq = pci_irq_line(&device);
+        kobject_add_attr(&pci_device, "irq", move || format!("{irq}\n"));
+        if !pci_device.has_attr("resource") {
+            let resource = pci_resource_body(&device);
+            kobject_add_attr(&pci_device, "resource", move || resource.clone());
+        }
         add_writable_uevent(&pci_device, pci_uevent_body(&device, &slot_name));
         pci_device.add_symlink("subsystem", "../../../bus/pci");
 
@@ -1387,6 +1853,7 @@ pub fn populate_pci_devices() {
             format!("../../../devices/{host_name}/{}", pci_slot_name(addr)),
         );
     }
+    publish_pci_driver_bindings();
 }
 
 /// Queue an ADD uevent for every canonical block-device node.
@@ -4308,14 +4775,18 @@ impl FileOps for SysAttrFile {
         // happen when the read is issued, as Linux's synchronous read does:
         // the future owns that snapshot, so a later attribute update cannot
         // change a read already in flight.
-        if offset == 0 && !buf.is_empty() {
+        if buf.is_empty() {
+            return Box::pin(async { Ok(0) });
+        }
+        if offset == 0 {
             self.observed.store(
                 self.events.generation.load(Ordering::Acquire),
                 Ordering::Release,
             );
         }
-        let content = self.kobj.attr_show(self.attr_name).unwrap_or_default();
+        let content = self.kobj.attr_show_result(self.attr_name);
         Box::pin(async move {
+            let content = content?;
             let bytes = content.as_bytes();
             let start = offset as usize;
             if start >= bytes.len() {
@@ -4595,6 +5066,7 @@ kernel_test_in!(
 /// after one of these resets.
 #[doc(hidden)]
 pub fn __reset_for_test() {
+    BLOCK_PUBLICATION.lock().clear();
     *SYSFS_ROOT.lock() = None;
     *PROVIDERS.lock() = None;
 }

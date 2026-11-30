@@ -4303,9 +4303,9 @@ fn smoke_blocked_syscall_decodes_saved_registers() -> TestResult {
             return TestResult::Fail("the longjmp-model snapshot was not decoded");
         }
 
-        // `syscall` entry: UserState at top - 16 - 152, domain kind 0 above.
+        // `syscall` entry: UserState at top - 24 - 152, zeroed padding above.
         uc.kernel_stack_top.store(top, Ordering::Release);
-        let us = (top - 16 - core::mem::size_of::<UserState>() as u64) as *mut UserState;
+        let us = (top - 24 - core::mem::size_of::<UserState>() as u64) as *mut UserState;
         // SAFETY: inside `stack`, suitably aligned.
         unsafe {
             (*us).rax = 232;
@@ -4389,7 +4389,10 @@ fn smoke_blocked_syscall_decodes_saved_registers() -> TestResult {
     drop(stack);
     TestResult::Pass
 }
-kernel_test_in!("userspace", smoke_blocked_syscall_decodes_saved_registers);
+kernel_test_in!(
+    "userspace/blocked-syscall",
+    smoke_blocked_syscall_decodes_saved_registers
+);
 
 // A task parked in an `int 0x80` system call is in an i386 call, whatever
 // mode it runs in (Linux `syscall_get_nr` / `syscall_get_arguments` for an
@@ -4565,7 +4568,7 @@ fn smoke_blocked_syscall_frame_reports_user_sp_and_pc() -> TestResult {
             return TestResult::Fail("longjmp-model snapshot: wrong sp/pc");
         }
         uc.kernel_stack_top.store(top, Ordering::Release);
-        let us = (top - 16 - core::mem::size_of::<UserState>() as u64) as *mut UserState;
+        let us = (top - 24 - core::mem::size_of::<UserState>() as u64) as *mut UserState;
         // SAFETY: inside `stack`, suitably aligned.
         unsafe {
             (*us).rax = 202;
@@ -4625,7 +4628,7 @@ fn smoke_blocked_syscall_frame_reports_user_sp_and_pc() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!(
-    "userspace",
+    "userspace/blocked-syscall",
     smoke_blocked_syscall_frame_reports_user_sp_and_pc
 );
 

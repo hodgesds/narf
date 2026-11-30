@@ -109,6 +109,71 @@ options, creator uid/gid and whether this is the initial mount namespace.
   mount path ORs `mnt_flags::READONLY` into such a mount, so writes are EROFS
   at `mnt_want_write`, before any filesystem operation.
 
+### 3.0a.1 Device-mapper activation
+
+`device_mapper::Control` implements `/dev/mapper/control` (character device
+10:236, mode 0600) using Linux's `dm_ioctl` ABI. Every request also requires
+`caller_capable(CAP_SYS_ADMIN)` in the initial user namespace. The supported
+interface version is 4.26.0 and the `crypt` target reports 1.17.0; in
+particular, kernel keyring descriptors and deferred removal are not advertised.
+
+The initial command set supports VERSION, LIST_DEVICES, LIST_VERSIONS,
+DEV_CREATE, DEV_REMOVE, DEV_RENAME (including initial UUID assignment),
+DEV_STATUS, TABLE_LOAD, TABLE_CLEAR, TABLE_DEPS, TABLE_STATUS and activation
+through DEV_SUSPEND with the suspend flag clear. A created mapping has no
+active table and zero capacity. TABLE_LOAD builds one inactive crypt target;
+resume publishes that target. Active table replacement, live suspension,
+key messages, event waits, and unsupported targets/options return errors.
+These are not simulated successes. Removal returns EBUSY while any open,
+mounted filesystem or stacked mapping retains the mapped block device.
+
+`cryptsetup` performs LUKS parsing, key derivation and key authentication in
+userspace. The target accepts an explicit 32- or 64-byte AES-XTS key with
+`aes-xts-plain64` (or `capi:xts(aes)-plain64`), validated payload bounds and
+512/1024/2048/4096-byte encryption sectors. The ordinary single-segment
+LUKS1/LUKS2 activation path can therefore use the existing Linux tool.
+`sector_size`, `iv_large_sectors`, and explicit `allow_discards` are supported.
+The workqueue placement options are accepted by the synchronous crypt engine;
+unsupported ciphers, integrity profiles and options are rejected.
+
+Ioctl allocation is capped at 1 MiB and mapping count at 256. Copied table
+buffers and decoded keys use zeroizing storage. SECURE_DATA requests clear
+the user input buffer before processing; table status returns a zero-filled
+key placeholder preserving key length, never the volume key. Active reload is
+refused so this redacted status cannot be used to replace a live key.
+The mapped adapter retains guarded backing devices. Neither raw supplied
+keys nor mapping creation confer authenticated encrypted-root write authority;
+`narf.disks` continues to gate both the mapped view and its backing disk.
+
+Each mapping owns a stable registered `/dev/dm-N` block node (major 253),
+published at create, plus `/dev/mapper/<name>` as a devfs alias. The mapping
+UUID/name, size, device number and backing dependency are projected into
+sysfs; procfs reports the same major/minor. Node discovery is synchronous and
+does not require udev. Udev-cookie events are not claimed: the
+UEVENT_GENERATED output flag remains clear. `block_source_name` resolves mapper
+aliases for named filesystem constructors, including Btrfs and ext4 mounts.
+Linux's historical libdevmapper existence bit is preserved in successful
+responses. With the advertised ABI version, libdevmapper completes its own
+udev cookie when the response reports no generated event.
+Block nodes implement `BLKROGET` using their effective read-only state, in
+addition to the existing size and sector-geometry queries used by cryptsetup.
+`BLKBSZGET` writes a four-byte C `int`, matching Linux's historical payload
+ABI even though its command number encodes an eight-byte `size_t`; bytes
+after that result remain untouched.
+
+`sysfs::refresh_block_devices()` refreshes discovery links without emitting
+uevents or completing cookies. DM nodes live at `/sys/devices/virtual/block/dm-N`
+with `/sys/block`, `/sys/class/block` and `/sys/dev/block/253:N` aliases;
+`dm/{name,uuid,suspended}` and size/geometry attributes reflect live state.
+Identity-bound `slaves`/`holders` links describe the backing dependency.
+`/sys/class/misc/device-mapper` and `/proc/misc` identify control device 10:236;
+`/proc/partitions` and `/proc/diskstats` use the same block device numbers.
+
+`device_mapper::device_number(registry_name)` and
+`device_mapper::mapping_info(registry_name)` supply non-secret discovery
+snapshots. Dependency snapshots include the immutable backing registration ID,
+so removal/reuse of a registry name cannot relink a stale mapping to new media.
+
 ### 3.0d Random devices and the userspace CSPRNG floor
 
 `/dev/random` (1:8) and `/dev/urandom` (1:9) are identical post-5.18 Linux
@@ -188,6 +253,11 @@ its canonical `/sys/devices/.../net/<name>` kobject, and any wireless
 `/sys/class/ieee80211/phy0` entry (emitting `ADD`/`CHANGE` when `emit` is set),
 and `sysfs::unpublish_net_iface(name)` tears them down with `REMOVE`.
 
+`sysfs::kobject_add_fallible_attr(kobj, name, show)` registers a read-only text
+attribute whose callback returns `Result<String, FsError>`. A nonempty file
+read propagates the callback error to the caller. Kernel callers can use
+`Kobject::attr_show_result` to retain this error.
+
 `sysfs::kobject_add_attr_mode(kobj, name, mode, show)` declares a text
 attribute with a mode other than the default 0444 (0644 with a store), and
 `sysfs::kobject_add_sized_bin_attr(kobj, name, mode, size, read)` a binary one
@@ -230,8 +300,8 @@ mapping. In root-ro/root-rw policy, selection uses the outer container UUID
 and block verifies the exact backing registration before designation.
 `RootMountError::LuksMapping(BlockIoError)` reports a name collision or a
 backing registration that changed while the decrypted view was installed.
-Root-policy mounts always use the named constructor, including a default
-`root-rw` without `rootflags`, so a refused writable mount cannot silently
+Selected ext4/Btrfs roots always use the named constructor, including a
+default writable boot without `rootflags`, so a refused writable mount cannot silently
 become a read-only root through the generic factory.
 Opting into `rd.luks.key` or `rd.luks.prompt` requires an explicit valid root
 selector; a failed selected-root mount is fatal, rather than returning to
@@ -247,16 +317,29 @@ The upper inherits the lower root's owner and mode, is limited by the normal
 tmpfs policy (half of managed RAM by default), and is discarded at shutdown.
 `RootMountError::TmpfsOverlay` reports failure to construct that session view.
 
-With `narf.rootlog` on a designated writable Btrfs root, the kernel creates
+Normal installed-root boots mount the real root read/write. Selecting an
+installed init does not implicitly enable an overlay under the default
+`narf.disks=all` policy. An explicit `ro` mounts the real root read-only;
+`narf.disks=root-ro` selects the read-only lower with a session overlay.
+Every selected root is checked for an ESP entry in `/etc/fstab`, including
+under the default policy. When present, early boot leaves the installed
+system's ESP mount to init instead of mounting over its `/boot`. The
+installed init applies the remaining fstab mounts normally.
+
+On a writable Btrfs or ext4 root, the kernel creates by default
 a fresh mode-0600 `/var/log/narf-boot-NNNN.log` in the mounted subvolume.
+`narf.rootlog=off` (also `0` or `false`) disables this; the historic bare
+`narf.rootlog` flag remains accepted. Read-only roots and session overlays
+never start the persistent writer.
 It commits the filename and buffered kernel messages before returning from
-the root mount. The boot thread checkpoints the file before each remaining
-initcall and before publishing the installed PID 1. A kernel task, which
+the root mount. The optional bare `narf.rootlog` flag additionally checkpoints
+the file before each remaining initcall and before publishing the installed
+PID 1. A kernel task, which
 may run on any CPU so the log outlives a stalled boot CPU, appends and
 syncs new records once per second, up to 4 MiB per boot. The root must contain
 the `var/log` directories. A logging failure is reported to the console and
 boot continues. If the kernel stops before mounting the root, it cannot
-create the file. The panic handler does not enter Btrfs transactions.
+create the file. The panic handler does not enter filesystem transactions.
 
 ### 3.0c System-wide sync
 
@@ -2123,8 +2206,11 @@ The task layer supplies `procfs::ProcessIo` for `/proc/<pid>/io`. Read and
 write syscall counts include completed errors. Storage bytes count successful
 block transfers issued on behalf of the process, including its threads.
 Cached reads and memory files do not issue disk transfers. Kernel-originated
-background I/O appears in disk totals, and `cancelled_write_bytes` is zero
-until dirty-page cancellation is tracked.
+background I/O appears in disk totals, and `cancelled_write_bytes` counts the
+dirty page-cache bytes the process caused to never reach disk by truncating
+or evicting them before writeback, per folio at page granularity. Truncate
+and punch callers normally write back first, so it fires only for pages
+dirtied after the writeback or dropped at inode eviction without a sync.
 
 Network devices have canonical kobjects below `/sys/devices`: a PCI-backed
 interface lives at `/sys/devices/pci<segment>:<bus>/<BDF>/net/<dev>`, with
@@ -2137,6 +2223,25 @@ kobject, and its read-only `config` binary attribute reads the live 4 KiB ECAM
 window at the caller's offset. The projection never invents a config header or
 a PCI location: a missing ECAM mapping yields no bytes rather than fabricated
 values.
+Each PCI parent also carries the files `pciutils` reads for `lspci -k` and
+`lspci -v`: `modalias` (the `pci:v…d…sv…sd…bc…sc…i…` string, the same
+value the `uevent` attribute's `MODALIAS=` key carries), `irq` (the
+interrupt-line byte as a decimal number — the INTx value firmware
+assigned; MSI/MSI-X first vectors have no central record and are not
+guessed), and `resource` (seven `start end flags` lines: six BARs plus
+the expansion ROM, Linux `resource_show` format). BARs are sized once,
+at first populate, with the bus crate's sizing ritual; an unimplemented,
+unprogrammed, or unsizable BAR prints as all zeros, as Linux prints an
+unassigned BAR, and an unmapped config window yields all zeros without
+ever entering the sizing ritual. A driver binding is published
+generically, for every driver — not only the net bridge — as
+`/sys/bus/pci/drivers/<driver>/` with one symlink per bound device
+plus the device's `driver` symlink (the link `lspci -k` reads as
+"Kernel driver in use"). Early population runs before `Stage::Device`
+probing binds anything, so the binding projection is re-published from
+a `Stage::Late` initcall (`sysfs-pci-driver-bindings`) and again at the
+end of every `populate_pci_devices` run; both are idempotent. No
+`numa_node` file is published: no per-device NUMA mapping exists.
 `/sys/class/net/<dev>` is a discovery symlink. They are populated from the network stack's interface list after the
 NIC drivers have probed and the cross-crate snapshot hook plus loopback device
 are installed. That completed projection begins or extends the bounded udev

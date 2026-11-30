@@ -86,6 +86,208 @@ fn smoke_process_storage_io() -> TestResult {
 }
 kernel_test_in!("userspace/io_accounting", smoke_process_storage_io);
 
+// A file read/write through a guarded ext2 volume charges the calling
+// task's storage bytes: the volume's SyncBlock submits through the
+// registry PolicyGuard, whose Accounting attributes completed transfers
+// to the submitting task. This is the end-to-end proof behind
+// `/proc/<pid>/io`'s read_bytes/write_bytes — the raw-device smoke above
+// only proves the guard itself, not that filesystem I/O reaches it.
+fn smoke_process_storage_io_through_ext2() -> TestResult {
+    use narf_block::disk_policy::{DiskPolicy, PolicyGuard};
+    use narf_drivers_fs_ext2::testing;
+    use narf_drivers_fs_ext2::volume::Ext2Volume;
+    use narf_filesystem::FsInstance;
+
+    // Heap-backed block device for the test image: the volume's
+    // write-through writes land here, through the PolicyGuard.
+    // (`RamBlockDevice` is async-only; the guard needs the sync trait.)
+    struct MemDisk {
+        bytes: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<u8>>,
+    }
+    impl narf_block::BlockDeviceSync for MemDisk {
+        fn capacity(&self) -> u64 {
+            (self.bytes.lock().len() / 512) as u64
+        }
+        fn lba_size(&self) -> u32 {
+            512
+        }
+        fn read(
+            &self,
+            lba: u64,
+            n_blocks: u16,
+            out: &mut [u8],
+        ) -> Result<(), narf_block::BlockIoError> {
+            let start = lba as usize * 512;
+            let len = n_blocks as usize * 512;
+            let bytes = self.bytes.lock();
+            let src = bytes
+                .get(start..start + len)
+                .ok_or(narf_block::BlockIoError::OutOfRange)?;
+            out.get_mut(..len)
+                .ok_or(narf_block::BlockIoError::BufferTooSmall)?
+                .copy_from_slice(src);
+            Ok(())
+        }
+        fn write(
+            &self,
+            lba: u64,
+            n_blocks: u16,
+            data: &[u8],
+        ) -> Result<(), narf_block::BlockIoError> {
+            let start = lba as usize * 512;
+            let len = n_blocks as usize * 512;
+            let mut bytes = self.bytes.lock();
+            let dst = bytes
+                .get_mut(start..start + len)
+                .ok_or(narf_block::BlockIoError::OutOfRange)?;
+            dst.copy_from_slice(&data[..len]);
+            Ok(())
+        }
+    }
+
+    with_setup(|| {
+        let image = testing::hard_link_image(b"narf-ext2-io\n");
+        let device = alloc::sync::Arc::new(MemDisk {
+            bytes: narf_lib::sync::IrqSafeSpinLock::new(image),
+        });
+        let guard = alloc::sync::Arc::new(PolicyGuard::new(
+            "proc-io-ext2-test",
+            u64::MAX - 0x10ca,
+            device as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>,
+        )) as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>;
+        narf_block::disk_policy::__set_policy_for_test(Some(DiskPolicy::All));
+        let result = (|| {
+            let volume = match crate::handlers::poll_io_to_completion(Ext2Volume::mount(
+                narf_block::SyncBlock::new(guard),
+                narf_lib::id::DomainId::DRIVER_0,
+            )) {
+                Some(Ok(v)) => v,
+                _ => return Err("mounting the guarded ext2 volume failed"),
+            };
+            let file =
+                match crate::handlers::poll_io_to_completion(volume.root().lookup_async("data")) {
+                    Some(Ok(f)) => f,
+                    _ => return Err("lookup of `data` failed"),
+                };
+            // Cold read: the file's data block is not cached yet, so the
+            // fill issues a block read charged to this task.
+            let before = crate::handlers::io_accounting_for_pid(FAKE_TASK);
+            let mut buf = [0u8; 64];
+            let n = match crate::handlers::poll_io_to_completion(file.read(0, &mut buf)) {
+                Some(Ok(n)) => n,
+                _ => return Err("cold file read failed"),
+            };
+            if n == 0 || &buf[..n] != b"narf-ext2-io\n" {
+                return Err("cold read content mismatch");
+            }
+            let after_read = crate::handlers::io_accounting_for_pid(FAKE_TASK);
+            if after_read.read_bytes < before.read_bytes + n as u64 {
+                return Err("a cold file read did not charge read_bytes to the reader");
+            }
+            // Write-through write: the data reaches the block device
+            // synchronously and charges the writer.
+            let payload = b"freshly written exact-content";
+            let m = match crate::handlers::poll_io_to_completion(file.write(0, payload)) {
+                Some(Ok(m)) => m,
+                _ => return Err("file write failed"),
+            };
+            if m != payload.len() {
+                return Err("short write");
+            }
+            let after_write = crate::handlers::io_accounting_for_pid(FAKE_TASK);
+            if after_write.write_bytes < after_read.write_bytes + payload.len() as u64 {
+                return Err("a file write did not charge write_bytes to the writer");
+            }
+            // The written page stays cached: reading it back issues no
+            // block transfer, so read_bytes does not move again.
+            let m = match crate::handlers::poll_io_to_completion(file.read(0, &mut buf)) {
+                Some(Ok(m)) => m,
+                _ => return Err("cached read-back failed"),
+            };
+            if m != payload.len() || &buf[..m] != payload {
+                return Err("read-back mismatch");
+            }
+            let after_cached = crate::handlers::io_accounting_for_pid(FAKE_TASK);
+            if after_cached.read_bytes != after_write.read_bytes {
+                return Err("a page-cache hit charged read_bytes");
+            }
+            Ok(())
+        })();
+        narf_block::disk_policy::__set_policy_for_test(None);
+        result
+    })
+}
+kernel_test_in!(
+    "userspace/io_accounting",
+    smoke_process_storage_io_through_ext2
+);
+
+// Dropping a still-dirty folio in `PageCache::remove_range` counts its
+// bytes as cancelled writeback on the removing task (Linux
+// `cancelled_write_bytes`); dropping a clean folio counts nothing. The
+// counter lives on the task's storage accumulator, reached through the
+// block layer's submitter lookup — the same source `/proc/<pid>/io`
+// renders.
+//
+// This lives here, not in `filesystem/page_cache_tests`, because the
+// submitter lookup resolves through the current-task hook, which only
+// this harness installs (`with_setup`): the bare filesystem test ran
+// with no current task, so `current_submitter()` returned `None` and
+// the test failed four times on fix-containing trees ("no submitter
+// installed for this task") before exercising any counting code.
+// Refs #2643.
+fn smoke_page_cache_remove_range_counts_cancelled_write_bytes() -> TestResult {
+    use narf_filesystem::page_cache::{
+        set_free_pages_hook, set_low_watermark_pages, CacheFolio, PageCache, PageKey, PAGE_SIZE,
+    };
+
+    with_setup(|| {
+        // Same no-leak promise as the filesystem tests' `reset_globals`:
+        // a test never leaks memory-pressure state into its neighbours.
+        set_low_watermark_pages(0);
+        set_free_pages_hook(None);
+        let owner = match narf_block::stats::current_submitter() {
+            Some(owner) => owner,
+            None => return Err("no submitter installed for this task"),
+        };
+        let key = |page_off: u64| PageKey {
+            fs_id: 0,
+            inode: 0,
+            page_off,
+        };
+        let clean_folio = |fill: u8| {
+            let mut folio = CacheFolio::alloc_zeroed().expect("cache folio frame for test");
+            folio[..].fill(fill);
+            folio
+        };
+        let cache = PageCache::with_capacity(4);
+        cache.__insert_folio_for_test(key(0), clean_folio(0));
+        cache.__insert_folio_for_test(key(1), clean_folio(1));
+        if !cache.mark_dirty(key(0)) {
+            return Err("mark_dirty on a resident page must succeed");
+        }
+        let before = owner.cancelled_write_bytes();
+        // Clean page first: dropping it must not move the counter.
+        if cache.remove_range(0, 0, 1, 2) != 1 {
+            return Err("clean page was not dropped");
+        }
+        if owner.cancelled_write_bytes() != before {
+            return Err("dropping a clean page counted as cancelled");
+        }
+        if cache.remove_range(0, 0, 0, 1) != 1 {
+            return Err("dirty page was not dropped");
+        }
+        if owner.cancelled_write_bytes() != before + PAGE_SIZE as u64 {
+            return Err("dropping a dirty page did not count one page as cancelled");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_remove_range_counts_cancelled_write_bytes
+);
+
 // ── getppid(2) — infallible, returns parent visible pid (0 if none) ──
 
 fn smoke_abi_proc_getppid_pos() -> TestResult {
@@ -263,6 +465,66 @@ fn smoke_abi_proc_pgid_cache_tracks_outer_id() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_proc_pgid_cache_tracks_outer_id);
+
+/// The fused `job_control_fork` inherits all three job-control rows in one
+/// call: process group, session, and controlling terminal. It must copy
+/// exactly what the three separate calls copied — the group's cached outer
+/// id, the session id (the parent's own id when it never setsid'd), and an
+/// explicitly recorded controlling tty.
+fn smoke_abi_proc_job_control_fork_copies_all_three() -> TestResult {
+    with_setup(|| {
+        const LEADER_TASK: u64 = 0x6A10_0011;
+        const LEADER_PID: u64 = 0x6A20_0011;
+        const MEMBER_TASK: u64 = 0x6A10_0012;
+        const MEMBER_PID: u64 = 0x6A20_0012;
+
+        crate::handlers::__test_pgid_reset();
+        crate::handlers::__test_sid_reset();
+        crate::handlers::__test_ctty_reset();
+        crate::task::release_task(LEADER_TASK);
+        crate::task::release_task(MEMBER_TASK);
+        let _ = crate::task::Task::new_registered(LEADER_TASK, LEADER_PID);
+        let _ = crate::task::Task::new_registered(MEMBER_TASK, MEMBER_PID);
+        crate::handlers::register_pid_task_mapping(LEADER_PID, LEADER_TASK);
+        crate::handlers::register_pid_task_mapping(MEMBER_PID, MEMBER_TASK);
+        crate::handlers::register_task_to_pid(LEADER_TASK, LEADER_PID);
+        crate::handlers::register_task_to_pid(MEMBER_TASK, MEMBER_PID);
+
+        crate::handlers::__test_set_pgid(LEADER_TASK, LEADER_TASK);
+        crate::handlers::set_controlling_tty_console(LEADER_TASK);
+        crate::handlers::job_control_fork(LEADER_TASK, MEMBER_TASK);
+
+        let result = (|| {
+            let inherited = crate::task::__test_cached_process_group(MEMBER_TASK);
+            if inherited != Some((LEADER_TASK, LEADER_PID)) {
+                return Err("fused job_control_fork did not cache the inherited pgrp");
+            }
+            // Session: the leader never setsid'd, so its sid is its own id;
+            // the child must read back the leader's visible pid.
+            set_task(MEMBER_TASK);
+            let sid = call(Syscall::Getsid.raw(), a0(0));
+            set_task(FAKE_TASK);
+            match sid {
+                Some(v) if v as u64 == LEADER_PID => {}
+                Some(_) => return Err("fused job_control_fork did not inherit the session"),
+                None => return Err("getsid returned a non-Ok status"),
+            }
+            let parent_ctty = crate::handlers::ctty_for(LEADER_TASK);
+            let child_ctty = crate::handlers::ctty_for(MEMBER_TASK);
+            if parent_ctty.is_none() || child_ctty != parent_ctty {
+                return Err("fused job_control_fork did not inherit the controlling tty");
+            }
+            Ok(())
+        })();
+        crate::task::release_task(LEADER_TASK);
+        crate::task::release_task(MEMBER_TASK);
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_proc_job_control_fork_copies_all_three
+);
 
 // ── setpgid(2) error ladder — kernel/sys.c::SYSCALL_DEFINE2(setpgid) ──
 //
@@ -3687,7 +3949,11 @@ kernel_test_in!(
 
 /// Write `v` to `path` (NUL-terminated): `write(2)`'s return, or the open's
 /// -errno.
-#[cfg(feature = "cgroup")]
+///
+/// x86_64-only like the pids test below: its only caller is
+/// `smoke_abi_proc_pids_max_refuses_fork`, so compiling it on aarch64
+/// would be dead code.
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
 fn cgroup_file_write(path: &[u8], v: &[u8]) -> i64 {
     let fd = match call_open(path.as_ptr() as u64, 1) {
         Some(fd) if fd >= 0 => fd,
@@ -3703,7 +3969,7 @@ fn cgroup_file_write(path: &[u8], v: &[u8]) -> i64 {
     n
 }
 
-#[cfg(feature = "cgroup")]
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
 fn cgroup_file_read(path: &[u8]) -> alloc::string::String {
     let Some(fd) = call_open(path.as_ptr() as u64, 0).filter(|fd| *fd >= 0) else {
         return alloc::string::String::new();
@@ -3723,7 +3989,17 @@ fn cgroup_file_read(path: &[u8]) -> alloc::string::String {
 /// past `pids.max` fails with -EAGAIN and counts a `max` event — how Linux
 /// contains a fork bomb confined to a cgroup — checked with the other
 /// copy_process admission checks, before any address-space work.
-#[cfg(feature = "cgroup")]
+///
+/// x86_64-only, like `smoke_abi_proc_rlimit_nproc_refuses_fork` below:
+/// aarch64 has no `fork` syscall (the generic ABI dropped it; glibc's
+/// `fork()` is built on `clone`), so `Syscall::Fork.raw()` is the
+/// out-of-range sentinel there and the call reports -ENOSYS instead of
+/// ever reaching the pids check. `clone` cannot substitute: `do_clone3`
+/// resolves the parent address space *before* the `cgroup_can_fork`
+/// check, while the ABI-smoke harness runs with no address space
+/// installed, so a clone would report -ENOMEM before the pids check
+/// and could not express the same -EAGAIN assertion.
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
 fn smoke_abi_proc_pids_max_refuses_fork() -> TestResult {
     const ROOT_CONTROL: &[u8] = b"/sys/fs/cgroup/cgroup.subtree_control\0";
     const DIR: &[u8] = b"/sys/fs/cgroup/t_pids_fork\0";
@@ -3776,7 +4052,7 @@ fn smoke_abi_proc_pids_max_refuses_fork() -> TestResult {
         TestResult::Skip("the pids controller is not built in")
     }
 }
-#[cfg(feature = "cgroup")]
+#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
 kernel_test_in!("syscall_abi/pids_max", smoke_abi_proc_pids_max_refuses_fork);
 
 #[cfg(target_arch = "x86_64")]

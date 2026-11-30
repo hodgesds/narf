@@ -49,6 +49,82 @@ fn dccg() -> Engine<Fake> {
         profile: Profile::Dcn314,
     }
 }
+fn dccg35_requires_root_ramp_and_selects_separate_dto_source() -> TestResult {
+    let mut d = dccg();
+    d.profile = Profile::Dcn35;
+    d.reference_dppclk_khz = 600_000;
+    assert_eq!(d.dpp_dto(2, 300_000), Err(Error::Invalid));
+    assert!(d.io.writes.is_empty());
+    // Adjacent pipe selectors, gate controls and legacy DB fields survive.
+    d.io.values[0xa8] = 1;
+    d.io.values[0xa9] = 1;
+    d.io.values[0xb6] = 0x2222;
+    narf_scheduler::block_on_spin(d.prepare_dpp(2)).unwrap();
+    d.dpp_dto(2, 300_000).unwrap();
+    assert_eq!(
+        d.io.writes,
+        [
+            (0xa9, 5),
+            (0xa8, 0x41),
+            (0x9b, 0x00ff00ff),
+            (0x9b, 0x00ff0080)
+        ]
+    );
+    assert_eq!(d.io.values[0xb6], 0x2222);
+    d.io.writes.clear();
+    d.dpp_dto(2, 0).unwrap();
+    assert_eq!(d.io.writes, [(0xa8, 1), (0x9b, 0x10000)]);
+    assert_eq!(d.io.values[0xa9], 5);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-dccg",
+    dccg35_requires_root_ramp_and_selects_separate_dto_source
+);
+
+fn dccg35_rejects_invalid_pipe_ratio_and_removed_bank() -> TestResult {
+    let mut d = dccg();
+    d.profile = Profile::Dcn35;
+    d.reference_dppclk_khz = 600_000;
+    narf_scheduler::block_on_spin(d.prepare_dpp(3)).unwrap();
+    d.io.writes.clear();
+    assert_eq!(d.dpp_dto(3, 600_001), Err(Error::Invalid));
+    assert_eq!(d.dpp_dto(4, 300_000), Err(Error::Invalid));
+    assert_eq!(
+        narf_scheduler::block_on_spin(d.prepare_dpp(4)),
+        Err(Error::Invalid)
+    );
+    assert!(d.io.writes.is_empty());
+    d.io.gone = true;
+    assert_eq!(
+        narf_scheduler::block_on_spin(d.prepare_dpp(3)),
+        Err(Error::DeviceGone)
+    );
+    assert_eq!(d.dpp_dto(3, 300_000), Err(Error::DeviceGone));
+    assert!(d.io.writes.is_empty());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-dccg",
+    dccg35_rejects_invalid_pipe_ratio_and_removed_bank
+);
+
+fn dccg_renoir_and_rembrandt_keep_legacy_dto_enable_fields() -> TestResult {
+    for profile in [Profile::Dcn21, Profile::Dcn312] {
+        let mut d = dccg();
+        d.profile = profile;
+        d.reference_dppclk_khz = 600_000;
+        narf_scheduler::block_on_spin(d.prepare_dpp(1)).unwrap();
+        assert!(d.io.writes.is_empty());
+        d.dpp_dto(1, 300_000).unwrap();
+        assert_eq!(d.io.writes, [(0x9a, 0x00ff0080), (0xb6, 0x10)]);
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/dcn-dccg",
+    dccg_renoir_and_rembrandt_keep_legacy_dto_enable_fields
+);
 fn dccg_navi22_has_six_dtos_and_no_phoenix_pixel_mux() -> TestResult {
     let mut dccg = dccg();
     dccg.profile = Profile::Navi22;

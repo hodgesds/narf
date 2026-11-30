@@ -181,6 +181,8 @@ pub(crate) mod out_of_line;
 #[cfg(feature = "amdgpu")]
 pub use amdgpu_rdna2_cp as amdgpu_cp_navi22;
 #[cfg(feature = "amdgpu")]
+mod amdgpu_apu_blocks;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_cp_rdna3;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_cs;
@@ -194,6 +196,8 @@ pub mod amdgpu_dccg;
 pub mod amdgpu_dcn;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dcn20_audio;
+#[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_dcn21_hdmi;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dcn30_audio;
 #[cfg(feature = "amdgpu")]
@@ -238,6 +242,8 @@ pub mod amdgpu_dcn32_dsc;
 pub mod amdgpu_dcn32_mst;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dcn32_uhbr;
+#[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_dcn35_clk;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dcn401_clk;
 #[cfg(feature = "amdgpu")]
@@ -694,6 +700,10 @@ pub mod amdgpu_rdna2_smu_telemetry;
 #[cfg(feature = "amdgpu")]
 pub use amdgpu_rdna2_smu_telemetry as amdgpu_smu_navi22_telemetry;
 #[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_apu_hdmi;
+#[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_apu_hdmi_takeover;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_dp_bridge;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_nbio_v7_2;
@@ -954,6 +964,8 @@ pub mod intel_gpu_guc_transport;
 mod intel_gpu_guc_wa;
 #[cfg(feature = "intel")]
 pub mod intel_gpu_hdmi;
+#[cfg(feature = "intel")]
+pub mod intel_gpu_hdmi_kms;
 #[cfg(feature = "intel")]
 pub mod intel_gpu_hdr;
 #[cfg(feature = "intel")]

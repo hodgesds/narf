@@ -827,23 +827,61 @@ fn smoke_scheduler_fork_cpu_tie_policy() -> TestResult {
     let cpu0 = CpuId(0);
     let cpu1 = CpuId(1);
     let cpu2 = CpuId(2);
+    let cpu3 = CpuId(3);
 
     // A saturated tie stays with the forking task for cache locality.
-    if choose_fork_cpu(cpu0, 1, cpu1, Some(1), cpu2, Some(1)) != cpu1 {
+    if choose_fork_cpu(cpu0, 1, cpu1, Some(1), cpu2, Some(1), false) != cpu1 {
         return TestResult::Fail("saturated fork placement did not retain current CPU");
     }
     // Any idle candidate wins over a busy current CPU; the rotating preference
     // breaks the minimum-load tie so setup bursts still spread.
-    if choose_fork_cpu(cpu0, 0, cpu1, Some(1), cpu2, Some(0)) != cpu2 {
+    if choose_fork_cpu(cpu0, 0, cpu1, Some(1), cpu2, Some(0), false) != cpu2 {
         return TestResult::Fail("idle fork placement did not honor rotating preference");
     }
     // A preferred CPU that is not minimum-loaded cannot override the best CPU.
-    if choose_fork_cpu(cpu0, 1, cpu1, Some(2), cpu2, Some(2)) != cpu0 {
+    if choose_fork_cpu(cpu0, 1, cpu1, Some(2), cpu2, Some(2), false) != cpu0 {
         return TestResult::Fail("fork placement selected a busier CPU");
     }
     // An affinity-excluded current or preferred CPU has no recorded load.
-    if choose_fork_cpu(cpu0, 1, cpu1, None, cpu2, None) != cpu0 {
+    if choose_fork_cpu(cpu0, 1, cpu1, None, cpu2, None, false) != cpu0 {
         return TestResult::Fail("fork placement escaped its sampled candidates");
+    }
+    // Fork load balancing (`prefer_current`): the load on the parent CPU is
+    // the forking parent itself, so it does not count against that CPU —
+    // but the parent CPU wins only when strictly least-loaded after that
+    // discount. On an idle tie the rotating preference breaks the tie and
+    // the burst spreads instead of collapsing onto the parent.
+    if choose_fork_cpu(cpu0, 0, cpu1, Some(1), cpu2, Some(0), true) != cpu2 {
+        return TestResult::Fail(
+            "idle-tie fork placement did not spread to the rotating preference",
+        );
+    }
+    // A strictly least-loaded parent CPU still keeps its child.
+    if choose_fork_cpu(cpu0, 2, cpu1, Some(1), cpu2, Some(2), true) != cpu1 {
+        return TestResult::Fail("fork placement left a strictly least-loaded parent CPU");
+    }
+    // A fork burst spreads across idle CPUs instead of collapsing onto the
+    // parent: thread the evolving loads through successive placements,
+    // modelling what the placement snapshot sees as children land.
+    let burst = [
+        choose_fork_cpu(cpu0, 0, cpu1, Some(1), cpu2, Some(0), true),
+        choose_fork_cpu(cpu0, 0, cpu1, Some(1), cpu0, Some(0), true),
+        choose_fork_cpu(cpu3, 0, cpu1, Some(1), cpu3, Some(0), true),
+    ];
+    if burst[0] == burst[1] || burst[1] == burst[2] || burst[0] == burst[2] || burst.contains(&cpu1)
+    {
+        return TestResult::Fail(
+            "fork burst collapsed onto the parent CPU instead of spreading across idle CPUs",
+        );
+    }
+    // ...but a parent CPU with genuinely queued work besides the parent
+    // still spreads to the idle CPU.
+    if choose_fork_cpu(cpu0, 0, cpu1, Some(2), cpu2, Some(0), true) != cpu2 {
+        return TestResult::Fail("parent-local fork placement kept a child on a busy parent CPU");
+    }
+    // An affinity-excluded parent CPU cannot take the child either way.
+    if choose_fork_cpu(cpu0, 0, cpu1, None, cpu2, Some(0), true) != cpu2 {
+        return TestResult::Fail("parent-local fork placement escaped its sampled candidates");
     }
 
     TestResult::Pass
@@ -2163,6 +2201,278 @@ fn smoke_scheduler_replace_address_space_from_task_without_as() -> TestResult {
 kernel_test_in!(
     "scheduler",
     smoke_scheduler_replace_address_space_from_task_without_as
+);
+
+/// A displaced address space is torn down by the background reclaimer, not
+/// inline on the execve path (execve E2): `replace_address_space` from
+/// inside a user task queues the old AS's `mmput`, and the `system_wq`
+/// worker runs `exit_mmap` for it while the task yields holding the new
+/// AS — so the `exit_mmap` count advances by exactly one in that window (the new AS cannot contribute one while it is still attached),
+/// the count is still at baseline right after `replace` returns (recorded
+/// synchronously inside the task's poll, before any worker can run on
+/// this CPU), and the old AS is gone after the drain.
+fn smoke_scheduler_deferred_as_teardown_runs_exit_mmap() -> TestResult {
+    extern crate alloc;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use narf_memory::{AddressSpace, Region, RegionPerms, VirtAddr};
+
+    static RECORDED: AtomicU64 = AtomicU64::new(u64::MAX);
+    static OBSERVED: AtomicU64 = AtomicU64::new(u64::MAX);
+    RECORDED.store(u64::MAX, Ordering::Relaxed);
+    OBSERVED.store(u64::MAX, Ordering::Relaxed);
+
+    crate::__reset_queues_for_test();
+    // SAFETY: paging is live in the kernel-test environment.
+    let old_mm = Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc old AS"));
+    // One mapped 4 KiB region so `exit_mmap` has a real unmap to run.
+    let frame = narf_memory::alloc_frame().expect("fixture frame");
+    let phys = frame.start_address();
+    // SAFETY: `phys` is a freshly allocated frame owned by this test; its
+    // kernel direct-map pointer covers exactly the 4 KiB `write_bytes` fills.
+    unsafe { core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), 0x5a, 4096) };
+    old_mm
+        .map_region(Region {
+            base: VirtAddr::new(AddressSpace::USER_FIXED_FLOOR),
+            len: 4096,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![phys].into(),
+        })
+        .expect("map fixture region");
+    let old_weak = Arc::downgrade(&old_mm);
+    // SAFETY: as above; this allocation produces a distinct live root.
+    let replacement =
+        Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc replacement AS"));
+    let replacement_for_poll = Arc::clone(&replacement);
+    let task = crate::alloc_task_id();
+    let before = crate::exit_mmap_stats().0;
+
+    crate::spawn_user(
+        task,
+        async move {
+            let _ = crate::replace_address_space(task, Arc::clone(&replacement_for_poll));
+            let _ = replacement_for_poll.activate();
+            RECORDED.store(crate::exit_mmap_stats().0, Ordering::Release);
+            // The deferred teardown runs on the `system_wq` worker, which
+            // only gets polled when this task yields: spin yields until the
+            // `exit_mmap` count advances (or the bound elapses) and record
+            // what the count reached, so the test thread can tell
+            // "deferred and ran" from "never ran".
+            for _ in 0..1000 {
+                if crate::exit_mmap_stats().0 == before + 1 {
+                    break;
+                }
+                crate::yield_now().await;
+            }
+            OBSERVED.store(crate::exit_mmap_stats().0, Ordering::Release);
+        },
+        crate::TaskSpec::unthrottled(),
+        Arc::clone(&old_mm),
+    );
+
+    // `run_until_empty` polls user tasks through the full AS-handoff path;
+    // the old `rounds_until` driver used `poll_one_round`, which only polls
+    // kernel-side tasks and never ran this task at all.
+    crate::run_until_empty();
+    if RECORDED.load(Ordering::Acquire) != before {
+        return TestResult::Fail("exit_mmap ran inline instead of deferred");
+    }
+    if OBSERVED.load(Ordering::Acquire) != before + 1 {
+        return TestResult::Fail("deferred address-space teardown did not run exit_mmap");
+    }
+    drop(old_mm);
+    drop(replacement);
+    if crate::__deferred_as_teardowns_for_test() != 0 {
+        return TestResult::Fail("deferred teardown left a pending reclaimer count");
+    }
+    if old_weak.upgrade().is_some() {
+        return TestResult::Fail("deferred teardown leaked the old address space");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_deferred_as_teardown_runs_exit_mmap
+);
+
+/// At the deferred bound the execve path falls back to inline `mmput`
+/// (execve E2): with the pending count filled to the bound, `replace`
+/// runs `exit_mmap` synchronously — the count has already advanced by
+/// the time the task records it — and queues no reclaimer work, so the
+/// pending count is unchanged.
+fn smoke_scheduler_deferred_as_teardown_falls_back_inline_when_bounded() -> TestResult {
+    extern crate alloc;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use narf_memory::{AddressSpace, Region, RegionPerms, VirtAddr};
+
+    static RECORDED: AtomicU64 = AtomicU64::new(u64::MAX);
+    RECORDED.store(u64::MAX, Ordering::Relaxed);
+
+    crate::__reset_queues_for_test();
+    crate::__set_deferred_as_teardowns_for_test(crate::MAX_DEFERRED_AS_TEARDOWNS);
+    // SAFETY: paging is live in the kernel-test environment.
+    let old_mm = Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc old AS"));
+    let frame = narf_memory::alloc_frame().expect("fixture frame");
+    let phys = frame.start_address();
+    // SAFETY: `phys` is a freshly allocated frame owned by this test; its
+    // kernel direct-map pointer covers exactly the 4 KiB `write_bytes` fills.
+    unsafe { core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), 0x5a, 4096) };
+    old_mm
+        .map_region(Region {
+            base: VirtAddr::new(AddressSpace::USER_FIXED_FLOOR),
+            len: 4096,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![phys].into(),
+        })
+        .expect("map fixture region");
+    let old_weak = Arc::downgrade(&old_mm);
+    // SAFETY: as above; this allocation produces a distinct live root.
+    let replacement =
+        Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc replacement AS"));
+    let replacement_for_poll = Arc::clone(&replacement);
+    let task = crate::alloc_task_id();
+    let before = crate::exit_mmap_stats().0;
+
+    crate::spawn_user(
+        task,
+        async move {
+            let _ = crate::replace_address_space(task, Arc::clone(&replacement_for_poll));
+            let _ = replacement_for_poll.activate();
+            RECORDED.store(crate::exit_mmap_stats().0, Ordering::Release);
+        },
+        crate::TaskSpec::unthrottled(),
+        Arc::clone(&old_mm),
+    );
+
+    // Drive until the task has run its replace (recorded) — no worker
+    // should ever fire on this path. `run_until_empty` polls user tasks
+    // through the full AS-handoff path; the old `rounds_until` driver used
+    // `poll_one_round`, which only polls kernel-side tasks and never ran
+    // this task at all.
+    crate::run_until_empty();
+    let recorded = RECORDED.load(Ordering::Acquire);
+    let pending = crate::__deferred_as_teardowns_for_test();
+    crate::__set_deferred_as_teardowns_for_test(0);
+    drop(old_mm);
+    drop(replacement);
+    if recorded != before + 1 {
+        return TestResult::Fail("bounded teardown did not run exit_mmap inline");
+    }
+    if pending != crate::MAX_DEFERRED_AS_TEARDOWNS {
+        return TestResult::Fail("bounded teardown queued reclaimer work it should not have");
+    }
+    if old_weak.upgrade().is_some() {
+        return TestResult::Fail("bounded teardown leaked the old address space");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_deferred_as_teardown_falls_back_inline_when_bounded
+);
+
+/// At the local node's `low` watermark the execve path falls back to inline
+/// `mmput` (execve E2): with the node driven under `low`, `replace` runs
+/// `exit_mmap` synchronously — the count has already advanced by the time
+/// the task records it — and queues no reclaimer work, so the pending count
+/// is unchanged. The live watermark band is restored before asserting.
+fn smoke_scheduler_deferred_as_teardown_falls_back_inline_when_node_under_low_watermark(
+) -> TestResult {
+    extern crate alloc;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use narf_memory::{AddressSpace, Region, RegionPerms, VirtAddr};
+
+    static RECORDED: AtomicU64 = AtomicU64::new(u64::MAX);
+    RECORDED.store(u64::MAX, Ordering::Relaxed);
+
+    let Some(node) = crate::local_node() else {
+        return TestResult::Skip("NUMA topology unpublished");
+    };
+
+    crate::__reset_queues_for_test();
+    // SAFETY: paging is live in the kernel-test environment.
+    let old_mm = Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc old AS"));
+    let frame = narf_memory::alloc_frame().expect("fixture frame");
+    let phys = frame.start_address();
+    // SAFETY: `phys` is a freshly allocated frame owned by this test; its
+    // kernel direct-map pointer covers exactly the 4 KiB `write_bytes` fills.
+    unsafe { core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), 0x5a, 4096) };
+    old_mm
+        .map_region(Region {
+            base: VirtAddr::new(AddressSpace::USER_FIXED_FLOOR),
+            len: 4096,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![phys].into(),
+        })
+        .expect("map fixture region");
+    let old_weak = Arc::downgrade(&old_mm);
+    // SAFETY: as above; this allocation produces a distinct live root.
+    let replacement =
+        Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc replacement AS"));
+    let replacement_for_poll = Arc::clone(&replacement);
+    let task = crate::alloc_task_id();
+    let before = crate::exit_mmap_stats().0;
+
+    // Save the live watermark band so it can be restored before asserting.
+    let saved_total = narf_memory::frame::stats().total;
+    let saved_min = narf_memory::reclaim::watermark_min();
+    let saved_scale = narf_memory::reclaim::watermark_scale_factor();
+    let restore_watermarks = || {
+        narf_memory::reclaim::init_watermarks(saved_total);
+        narf_memory::reclaim::set_min_free_pages(saved_min);
+        narf_memory::reclaim::set_watermark_scale_factor(saved_scale);
+    };
+    // Drive every node under `low`: with total 512 the node's share of
+    // `low` is 1.25x its total pages, strictly above its free pages on any
+    // RAM size, on either node — so whichever CPU runs the task, the
+    // fallback predicate fires.
+    narf_memory::reclaim::init_watermarks(512);
+    if !narf_memory::reclaim::under_low_watermark_node(node as usize) {
+        restore_watermarks();
+        return TestResult::Fail("watermark drive did not put the local node under low");
+    }
+
+    crate::spawn_user(
+        task,
+        async move {
+            let _ = crate::replace_address_space(task, Arc::clone(&replacement_for_poll));
+            let _ = replacement_for_poll.activate();
+            RECORDED.store(crate::exit_mmap_stats().0, Ordering::Release);
+        },
+        crate::TaskSpec::unthrottled(),
+        Arc::clone(&old_mm),
+    );
+
+    // Drive until the task has run its replace (recorded) — no worker
+    // should ever fire on this path. `run_until_empty` polls user tasks
+    // through the full AS-handoff path; the old `rounds_until` driver used
+    // `poll_one_round`, which only polls kernel-side tasks and never ran
+    // this task at all.
+    crate::run_until_empty();
+    let recorded = RECORDED.load(Ordering::Acquire);
+    let pending = crate::__deferred_as_teardowns_for_test();
+    restore_watermarks();
+    drop(old_mm);
+    drop(replacement);
+    if recorded != before + 1 {
+        return TestResult::Fail("watermark teardown did not run exit_mmap inline");
+    }
+    if pending != 0 {
+        return TestResult::Fail("watermark teardown queued reclaimer work it should not have");
+    }
+    if old_weak.upgrade().is_some() {
+        return TestResult::Fail("watermark teardown leaked the old address space");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_deferred_as_teardown_falls_back_inline_when_node_under_low_watermark
 );
 
 // ── relocated from verification ──
@@ -7000,9 +7310,14 @@ kernel_test_in!(
 );
 
 /// Linux `exec_mmap` → `mmput(old_mm)`: an exec that displaces the last user
-/// of the old address space releases that space's mappings and tables at
-/// once, even though the exec path (and here the test) still holds an `Arc`
-/// to it; the new space is untouched.
+/// of the old address space releases that space's mappings and tables, even
+/// though the exec path (and here the test) still holds an `Arc` to it; the
+/// new space is untouched.
+///
+/// The release is deferred, not immediate: since #2617 the displaced teardown
+/// runs on a `system_wq` worker (`mmput_deferred`), so the old space is still
+/// fully mapped when `replace_address_space` returns. The assertions below
+/// must therefore sample the old space only after the reclaimer has run.
 #[cfg(target_arch = "x86_64")]
 fn smoke_scheduler_exec_displacing_last_user_releases_old_mm() -> TestResult {
     extern crate alloc;
@@ -7026,15 +7341,30 @@ fn smoke_scheduler_exec_displacing_last_user_releases_old_mm() -> TestResult {
     );
     let displaced = replace_address_space(tid, new.clone());
     let ok_displaced = matches!(&displaced, Some(p) if alloc::sync::Arc::ptr_eq(p, &old));
-    let old_regions = old.region_count();
-    let old_tables = old.page_table_frames();
+    // Sampled before the drain on purpose: the new space must keep its user
+    // and its tables through the replace itself, before its task completes.
     let new_users = new.scheduler_user_tasks();
     let new_after = new.page_table_frames();
     drop(displaced);
     crate::run_until_empty();
+    // The old space was still mapped when `replace` returned (deferred
+    // teardown): wait for the reclaimer before sampling it, or the
+    // pre-drain values are asserted and the test fails on every
+    // non-pressured run. Same wait the deferred-teardown smoke uses.
+    for _ in 0..1000 {
+        if crate::__deferred_as_teardowns_for_test() == 0 {
+            break;
+        }
+        crate::run_until_empty();
+    }
     if !ok_displaced {
         return TestResult::Fail("replace_address_space did not return the old space");
     }
+    if crate::__deferred_as_teardowns_for_test() != 0 {
+        return TestResult::Fail("deferred address-space teardown did not run");
+    }
+    let old_regions = old.region_count();
+    let old_tables = old.page_table_frames();
     if old_regions != 0 || old_tables != 1 {
         return TestResult::Fail("the displaced space kept its mappings or tables");
     }

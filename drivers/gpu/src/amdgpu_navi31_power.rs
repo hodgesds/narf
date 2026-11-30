@@ -322,7 +322,7 @@ pub fn show(snapshot: Option<&Snapshot>, name: &str) -> String {
 pub fn publish(limits: Option<Limits>) {
     crate::amdgpu_hwmon::publish(
         attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
-        |name| show(snapshot().as_ref(), name),
+        |name| Ok(show(snapshot().as_ref(), name)),
     );
 }
 

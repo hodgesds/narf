@@ -449,6 +449,12 @@ pub fn register_initcalls() {
                     );
                 }
             }
+            // Linux cpufreq sysfs control surface
+            // (`/sys/devices/system/cpu/cpuN/cpufreq/`): governor,
+            // window, and EPP knobs with Linux's attribute names
+            // and semantics. Registration needs a live backend,
+            // which `enable()` just established.
+            sysfs_bridge::register_cpufreq_sysfs();
             InitResult::Ok
         }
         Err(cpufreq::CpuFreqError::NoBackend) => InitResult::NotPresent,

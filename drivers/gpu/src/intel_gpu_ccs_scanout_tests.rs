@@ -252,6 +252,10 @@ fn smoke_ccs_view_footprint_and_xe2_dpt_stride() -> TestResult {
         origin: Viewport { x: 32, y: 0 },
         ..view
     };
+    let panned_geometry = Geometry {
+        width: geometry.width - panned.origin.x,
+        ..geometry
+    };
     let linear = View {
         layout: Layout::Linear,
         ..panned
@@ -259,14 +263,19 @@ fn smoke_ccs_view_footprint_and_xe2_dpt_stride() -> TestResult {
     // Tile4 1080 lines -> 34 tile rows x 7680 = 0x7f8000; the AUX plane
     // ends at 0x807000. Panned by one Tile4 column the main surface stays
     // at offset 0 with x 32, as the AUX plane's x/y (32, 0) require.
+    // Its visible width is 1888 so the view ends at the source stride.
     if view.footprint(geometry) != Ok((0, 0, 0x80_7000))
-        || panned.footprint(geometry) != Ok((0, 0x20, 0x80_7000))
-        || panned.footprint_aligned(geometry, 4096) != Ok((0, 0x20, 0x80_7000))
-        || panned.ccs_aux_dist(geometry) != Some(0x7f_8000)
+        || panned.footprint(panned_geometry) != Ok((0, 0x20, 0x80_7000))
+        || panned.footprint_aligned(panned_geometry, 4096) != Ok((0, 0x20, 0x80_7000))
+        || panned.ccs_aux_dist(panned_geometry) != Some(0x7f_8000)
         || view.tiled() != 0xb400
-        || linear.footprint(geometry) != Err(crate::intel_gpu_scanout::ScanoutError::Unsupported)
+        || linear.footprint(panned_geometry)
+            != Err(crate::intel_gpu_scanout::ScanoutError::Unsupported)
     {
         return TestResult::Fail("a CCS view maps its AUX plane at Linux's placement");
+    }
+    if panned.footprint(geometry) != Err(crate::intel_gpu_scanout::ScanoutError::Bounds) {
+        return TestResult::Fail("a panned CCS view must stay within the source stride");
     }
     // 1024 visible pixels (32 Tile4 columns) of a 7680-byte (60-tile)
     // pitch: plain Tile4 remaps to roundup_pow_of_two(32) = 32 < 60 and is

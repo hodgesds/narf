@@ -944,7 +944,18 @@ mailbox, dml31 parameters, PSP ring kind, DMCUB firmware and boot-inventory
 rows. Raphael has no USB4 DPIA. The port map is
 `drivers/gpu/research/raphael-dcn315-port.md`; nothing in it has run on Raphael
 hardware.
-**The one remaining gap is silicon.** Physical Lenovo 50ee USB-C/USB4 validation
+Native HDMI now has generation-specific implementation paths for
+Renoir/Cezanne/Lucienne/Barcelo, Rembrandt, Phoenix/HawkPoint, Raphael and
+Strix Point. They share RGB8 TMDS/EDID/SCDC admission and console publication,
+with separate clock-table, DET, packet, power and FIFO programming where the
+hardware differs. A boot without a GOP framebuffer can detect a later HDMI
+plug. Failed shutdown retains scanout memory until DMA retirement is proven.
+An inherited single-plane HDMI stream can be retired before native takeover;
+ambiguous or shared firmware routes are refused without changing them.
+DCN2.1 currently refuses HDMI beside an already active firmware OTG;
+multidisplay bandwidth, older APU families and physical HDMI qualification
+remain open. See [the native APU HDMI contract](drivers/gpu/specification/spec.md#native-amd-apu-hdmi).
+**Physical validation remains open.** Lenovo 50ee USB-C/USB4 validation
 is pending; nothing in this path has run on real hardware, so the watermarks,
 deadlines and link training are unconfirmed.
 See the USBPD, Thunderbolt and GPU subsystem specifications for the supported

@@ -107,10 +107,10 @@ byte-only wrappers retain their existing return types. Demand-paged PT_LOAD
 mappings fault in on first touch after the new image starts — there is no
 eager page-in inside execve, matching Linux's `binfmt_elf`, which maps with
 `elf_map` and reads zero file bytes before the image runs. The interpreter
-is demand-paged the same way when it comes from the filesystem, except its
-writable segments stay eager so the kernel's `PT_DYNAMIC` relocation pass —
-which writes through page-table translation and cannot fault a page in —
-always finds its targets present.
+is demand-paged the same way when it comes from the filesystem, writable
+segments included: Linux never relocates any interpreter — ld.so relocates
+itself in bootstrap — so no kernel pass writes its pages before first
+touch.
 
 Blocking poll/ppoll and select/pselect distinguish providers with a durable
 readiness arm or broadcast notification from silent legacy providers (such
@@ -383,6 +383,15 @@ configuration calls see EBUSY while construction is in progress. Both mount
 APIs attach instances through the caller's mount namespace and report shared
 construction errors (including ENOENT for a missing registered block source).
 Bind, move, remount and propagation operate on existing mount objects.
+Filesystem-context and detached-mount state lives until the final shared
+file reference closes, including dup/fork aliases and process exit. Final
+close releases the context's filesystem or an abandoned detached tree and
+its pending attributes outside their registry locks; failed fd installation
+also releases them outside the fd-table lock. Attached mounts retain their
+namespace-owned reference until unmount.
+Each in-flight fd-based mount operation retains the shared file reference
+through completion, including construction outside registry locks; concurrent
+descriptor close cannot remove its context or resurrect detached attributes.
 `mount_setattr` with `AT_RECURSIVE` applies the attributes to the named mount
 and every mount below it; without it, to the named mount only.
 A mount a task makes — `mount(2)`, a bind or recursive bind, an `fsmount` or
@@ -2060,7 +2069,22 @@ Linux perf wire definitions are owned by the separate
 `narf-linux-perf-uapi` crate, transcribed through `PERF_ATTR_SIZE_VER9` from
 Linux `include/uapi/linux/perf_event.h`. Defining a UAPI value does not admit
 it: userspace accepts only implemented attribute bits and exact event
-backends. Software events are currently limited to `PERF_COUNT_SW_DUMMY`.
+backends. Software events count for real: `PERF_COUNT_SW_DUMMY` (specified
+zero), `PERF_COUNT_SW_CPU_CLOCK` / `PERF_COUNT_SW_TASK_CLOCK` (scheduler
+ledgers), and `PERF_COUNT_SW_PAGE_FAULTS`, `PERF_COUNT_SW_CONTEXT_SWITCHES`,
+`PERF_COUNT_SW_CPU_MIGRATIONS`, `PERF_COUNT_SW_PAGE_FAULTS_MIN`,
+`PERF_COUNT_SW_PAGE_FAULTS_MAJ`, `PERF_COUNT_SW_ALIGNMENT_FAULTS`,
+`PERF_COUNT_SW_CGROUP_SWITCHES` (per-CPU counters in `narf_lib::perf` for
+CPU-wide events, direct attribution to task-bound events through the
+`note_sw_event` hook — fault entry for page faults, trap-handler heal sites
+for minor/major, the switch hook for context switches and migrations, the
+cgroup move commit for cgroup switches). All seven are counting-only:
+sampling one declines as EOPNOTSUPP. `PERF_COUNT_SW_EMULATION_FAULTS` has
+no countable source (no instruction-emulation path in the tree) and
+`PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter (no PERF_EVENT_ARRAY
+map type, no `bpf_perf_event_output` helper); both still decline as
+EOPNOTSUPP. On aarch64 a major fault on a swapped page has no counting site
+yet (swap-in batching lives only in the x86_64 demand path).
 Hardware events require x86_64 and a real programmable PMU. Task-scoped events
 follow scheduler execution across CPUs; per-CPU events currently require a
 uniprocessor target matching the calling CPU.

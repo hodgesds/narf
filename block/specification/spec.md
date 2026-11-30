@@ -237,6 +237,9 @@ and each transfer contributes once to the corresponding whole disk.
 `stats::install_submitter` supplies a reference-counted process accumulator
 at submission. Completed data reads and writes charge once across registry
 guards, including partition windows and authenticated encrypted roots.
+The accumulator also carries `cancelled_write_bytes`, charged by the page
+cache — not the block layer — when the truncating task drops a still-dirty
+folio before writeback (see the filesystem spec).
 `BlockDeviceSync::accounts_process_io()` follows the live backing handle,
 so a retained partition still charges its caller after the disk leaves the registry.
 
@@ -458,6 +461,25 @@ unrelated partition guards remain read-only. Removing/replacing the designated
 backing device revokes both guards. A failed root mount removes the view.
 `fs_detect::detect_filesystem_sync(&dyn BlockDeviceSync)` offers the same
 read-only probes as the Arc wrapper before adapter registration.
+
+Linux device-mapper activation uses
+`EncryptedBlockDevice::from_dm_crypt(inner, key, DmCryptParams)` after userspace
+has authenticated the volume key. The caller supplies a 32-byte AES-128-XTS
+or 64-byte AES-256-XTS key and `aes-xts-plain64` geometry: payload offset,
+length and IV offset in 512-byte sectors, encryption-sector size
+512/1024/2048/4096, and the `iv_large_sectors` selection. Construction checks
+the backing geometry, alignment, address arithmetic and complete mapping
+bounds without issuing I/O. The adapter retains the original guarded backing
+handle and exposes a fixed mapping length. A raw DM key does not establish
+LUKS authentication: neither encrypted-root designation nor
+`register_encrypted_root` accepts a view constructed this way. The device
+manager must use ordinary block registration and enforce caller permission,
+mapping read-only state, discard opt-in, and table lifetime separately.
+`from_dm_crypt_hex(inner, hex, params)` accepts the fault-contained kernel copy
+of a Linux table key. Decoding, key copying, cryptographic use and destruction
+enter KEYS using paired logical and hardware domain scopes, with preemption
+disabled; backing metadata queries and I/O remain in the caller's domain.
+The scopes restore caller state on success and error and never cross await.
 
 ### 3.7 Module-backed disks
 

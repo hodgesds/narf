@@ -10881,8 +10881,8 @@ fn smoke_amdgpu_phoenix_identity_matches_linux() -> TestResult {
         return TestResult::Fail("Rembrandt bundle is not the audited Yellow Carp set");
     }
     // Strix Point (0x150E) has its own family and bundle now: the PSP
-    // 14.0.1 TOC first, no SMU entry (APU PMFW is BIOS-resident), the
-    // 14.0.1 TA last.
+    // 14.0.0 TOC first, no SMU entry (APU PMFW is BIOS-resident), the
+    // 14.0.0 TA last.
     let Some(strix) = amdgpu::__test_chip_info_for_pci_id(amdgpu::AMD_VENDOR, amdgpu::STRIX_POINT)
     else {
         return TestResult::Fail("Strix Point's device id resolves to no chip");
@@ -10891,7 +10891,7 @@ fn smoke_amdgpu_phoenix_identity_matches_linux() -> TestResult {
         return TestResult::Fail("Strix Point must resolve to Family::Strix, not Phoenix");
     }
     if strix.fw_list.is_empty()
-        || !strix.fw_list[0].name.contains("psp_14_0_1_toc.bin")
+        || !strix.fw_list[0].name.contains("psp_14_0_0_toc.bin")
         || strix
             .fw_list
             .iter()
@@ -10899,9 +10899,9 @@ fn smoke_amdgpu_phoenix_identity_matches_linux() -> TestResult {
         || !strix
             .fw_list
             .last()
-            .is_some_and(|e| e.name.contains("psp_14_0_1_ta.bin"))
+            .is_some_and(|e| e.name.contains("psp_14_0_0_ta.bin"))
     {
-        return TestResult::Fail("Strix bundle is not the audited 14.0.1 set");
+        return TestResult::Fail("Strix bundle is not the audited 14.0.0 set");
     }
     TestResult::Pass
 }

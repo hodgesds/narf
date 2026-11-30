@@ -5,7 +5,7 @@
 //! idle time. Governor requests and the invariant TSC alone are not current
 //! CPU frequency. Pinned workers sample MSRs; proc readers only copy a cache.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_arch::x86_64::{cpuid::cpuid, msr::rdmsr_or_gp, tsc};
 use narf_lib::sync::{without_interrupts, IrqSafeSpinLock};
 
@@ -89,6 +89,41 @@ fn reference_hz() -> Option<u64> {
         let hz = tsc::frequency_hz();
         (invariant && hz != 0).then_some(hz)
     })
+}
+
+static REFERENCE_KHZ: AtomicU64 = AtomicU64::new(0);
+static REFERENCE_KHZ_COMPUTED: AtomicBool = AtomicBool::new(false);
+
+/// Cached reference frequency in kHz (CPUID 0x16 base / AMD P0 /
+/// invariant-TSC fallback) — the nominal anchor for the Linux
+/// `cppc_perf_to_khz` conversion. `None` when no reference is
+/// available. Safe to call from initcall context; the underlying
+/// probe is the same one the telemetry workers use.
+pub fn reference_khz() -> Option<u64> {
+    if REFERENCE_KHZ_COMPUTED.load(Ordering::Acquire) {
+        let khz = REFERENCE_KHZ.load(Ordering::Acquire);
+        return (khz != 0).then_some(khz);
+    }
+    let khz = reference_hz().map(|hz| hz / 1000).unwrap_or(0);
+    REFERENCE_KHZ.store(khz, Ordering::Release);
+    REFERENCE_KHZ_COMPUTED.store(true, Ordering::Release);
+    (khz != 0).then_some(khz)
+}
+
+/// Test-only override for the cached reference frequency, so sysfs
+/// round-trip tests do not depend on the host CPUID. Follows the
+/// existing `__reset_for_test` / `__force_backend_for_test` pattern.
+#[doc(hidden)]
+pub fn __set_reference_khz_for_test(khz: u64) {
+    REFERENCE_KHZ.store(khz, Ordering::Release);
+    REFERENCE_KHZ_COMPUTED.store(true, Ordering::Release);
+}
+
+/// Test-only reset for the cached reference frequency.
+#[doc(hidden)]
+pub fn __reset_reference_khz_for_test() {
+    REFERENCE_KHZ.store(0, Ordering::Release);
+    REFERENCE_KHZ_COMPUTED.store(false, Ordering::Release);
 }
 
 fn read_counters(cpu: usize) -> Option<Counters> {

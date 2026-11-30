@@ -144,7 +144,7 @@ pub(crate) fn attach() {
             return;
         }
     };
-    let mut owner = match ApuTelemetryOwner::with_coherent_buffer(version, mp1_base) {
+    let owner = match ApuTelemetryOwner::with_coherent_buffer(version, mp1_base) {
         Ok(owner) => owner,
         Err(error) => {
             let _ = writeln!(
@@ -154,7 +154,18 @@ pub(crate) fn attach() {
             return;
         }
     };
-    let epoch = match publish_and_begin_epoch(&mut owner, &mut mailbox) {
+    // Firmware may retain this address as soon as either table transfer is
+    // attempted, including a timeout. Keep the buffer even if setup fails.
+    let owner = Box::leak(Box::new(owner));
+    if owner.version() == crate::amdgpu_smu::SmuVersion::V12 {
+        if let Err(error) = owner.capture_display_levels(&mut mailbox) {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: DCN2.1 display clock table unavailable: {error:?}"
+            );
+        }
+    }
+    let epoch = match publish_and_begin_epoch(owner, &mut mailbox) {
         Ok(epoch) => epoch,
         Err(error) => {
             let _ = writeln!(
@@ -167,7 +178,6 @@ pub(crate) fn attach() {
     // Retain both for the device lifetime: the SMU keeps DMAing into
     // the published buffer, and the monitor holds the mailbox. The
     // leak is deliberate — see the module docs.
-    let owner = Box::leak(Box::new(owner));
     let mailbox = Box::leak(Box::new(mailbox));
     narf_scheduler::spawn(monitor(owner, mailbox, epoch));
     let _ = writeln!(
