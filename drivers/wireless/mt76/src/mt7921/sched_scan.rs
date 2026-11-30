@@ -103,20 +103,23 @@ impl<B: Backend> Session<B> {
         };
         running.plan.current(&self.backend)?;
         let nss = running.info.capabilities.phy.spatial_streams;
+        let modern = self.firmware.connac3;
         for _ in 0..STEP_FRAMES {
             let Some(packet) = self.backend.receive_data()? else {
                 break;
             };
             let cycle = &mut running.cycle;
             cycle.received = cycle.received.saturating_add(1);
-            let Some(bss) = beacon(&packet, nss) else {
+            // The descriptor decoder of this chip generation (CONNAC3 RXD1
+            // bits 16..20 are RX groups, not CONNAC2 cipher bits).
+            let Some((bss, is_beacon)) = scan_observation(&packet, nss, modern) else {
                 cycle.ignored = cycle.ignored.saturating_add(1);
                 continue;
             };
             if scan_id(&bss).is_none_or(|id| !running.plan.scan_ids().contains(&id)) {
                 continue;
             }
-            cycle.record(&packet, bss);
+            cycle.record_observation(is_beacon, bss);
         }
         let mut done = false;
         if let Some(at) = self

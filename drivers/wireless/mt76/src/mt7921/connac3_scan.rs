@@ -1,4 +1,5 @@
 //! MT7925 foreground scan wire formats (Linux mt7925/{mcu.c,mcu.h,mac.c}).
+use super::rx_drop::Reason;
 use super::*;
 use crate::mt7921::{association::TxPermission, channel, txrx};
 
@@ -169,21 +170,39 @@ pub(super) fn observation(packet: &[u8]) -> Option<(&[u8], u8, Option<u32>)> {
 }
 
 /// Decode the native MT7925 descriptor before exposing an MPDU to a station.
-/// RX header translation is disabled on its WCID. A decrypted MPDU must
-/// have a successful key match and its own group-1 packet number.
+/// RX header translation is disabled on its WCID.
 pub(super) fn station_rx(packet: &[u8]) -> Option<super::NativeRx<'_>> {
-    let r0 = word(packet, 0)?;
+    decode(packet).ok()
+}
+
+/// `station_rx`, counting the reason of a rejected descriptor.
+pub(super) fn station_rx_counted(packet: &[u8]) -> Option<super::NativeRx<'_>> {
+    decode(packet)
+        .inspect_err(|reason| super::rx_drop::count(*reason, packet, true))
+        .ok()
+}
+
+/// Linux mt7925_mac_fill_rx. RXD1 CM/CLM (cipher or key mismatch, e.g. a
+/// plaintext Deauthentication or Authentication from a peer whose WCID
+/// still holds a key) do not drop the frame: they only withhold
+/// RX_FLAG_DECRYPTED, so such a frame has no `ccmp` and needs no group-1
+/// packet number. Only a decrypted MPDU must carry its own PN.
+fn decode(packet: &[u8]) -> Result<super::NativeRx<'_>, Reason> {
+    use Reason::*;
+    let r0 = word(packet, 0).ok_or(Descriptor)?;
     if txrx::connac3_rx_packet(r0) != txrx::RxPacket::Normal {
-        return None;
+        return Err(Descriptor);
     }
-    let packet = packet.get(..(r0 & 0xffff) as usize)?;
-    let r1 = word(packet, 4)?;
-    let r2 = word(packet, 8)?;
-    let r3 = word(packet, 12)?;
-    let r4 = word(packet, 16)?;
+    let packet = packet.get(..(r0 & 0xffff) as usize).ok_or(Descriptor)?;
+    let r1 = word(packet, 4).ok_or(Descriptor)?;
+    let r2 = word(packet, 8).ok_or(Descriptor)?;
+    let r3 = word(packet, 12).ok_or(Descriptor)?;
+    let r4 = word(packet, 16).ok_or(Descriptor)?;
     let cipher = ((r2 >> 16) & 31) as u8;
     let fragment = r2 & (1 << 27) != 0;
     let amsdu = (r4 & 3) as u8;
+    // MT_RXD2_NORMAL_SEC_MODE != 0 && !(rxd1 & (CLM | CM)).
+    let decrypted = cipher != 0 && r1 & (3 << 23) == 0;
     // Sample unicast data descriptors before validation so rejected frames
     // (e.g. a cipher mismatch or translated header) are visible as well.
     if (r3 >> 16) & 3 == 1 && r2 & (1 << 29) == 0 && crate::mt7921::debug::enabled() {
@@ -196,20 +215,26 @@ pub(super) fn station_rx(packet: &[u8]) -> Option<super::NativeRx<'_>> {
                 "mt7925: unicast data RX #{n} rxd1={r1:#010x} rxd2={r2:#010x} rxd3={r3:#010x} amsdu={amsdu}");
         }
     }
-    // CM/CLM are expected on plaintext beacons from an unknown BSS.
-    if r1 & (3 << 25) != 0
-        // HDR_TRANS_ERROR (bit 25) has no meaning on this native path.
-        || r2 & ((1 << 7) | txrx::RXD2_NATIVE_ERRORS) != 0
-        || r3 & (1 << 24) != 0
-        || (fragment && amsdu != 0)
-        || !matches!(cipher, 0 | 4 | 10 | 11 | 12)
-        || (cipher != 0 && r1 & (3 << 23) != 0)
-    {
-        return None;
+    // ICV_ERR / TKIP_MIC_ERR: Linux passes these to monitor only.
+    if r1 & (3 << 25) != 0 {
+        return Err(IcvMic);
+    }
+    // HDR_TRANS_ERROR (bit 25) has no meaning on this native path.
+    if r2 & ((1 << 7) | txrx::RXD2_NATIVE_ERRORS) != 0 || r3 & (1 << 24) != 0 {
+        return Err(RxdError);
+    }
+    if fragment && amsdu != 0 {
+        return Err(Descriptor);
+    }
+    // AES_CCMP, CCMP_256, GCMP, GCMP_256 are the only ciphers whose
+    // hardware decryption this path trusts. The SEC_MODE of a frame the
+    // hardware did not decrypt (CM/CLM) is not checked.
+    if decrypted && !matches!(cipher, 4 | 10 | 11 | 12) {
+        return Err(Cipher);
     }
     let mut offset = 32;
     let group_tid = if r1 & (1 << 19) != 0 {
-        let qos = word(packet, offset + 8)? >> 16;
+        let qos = word(packet, offset + 8).ok_or(Descriptor)? >> 16;
         offset += 16;
         Some((qos & 15) as u8)
     } else {
@@ -218,7 +243,7 @@ pub(super) fn station_rx(packet: &[u8]) -> Option<super::NativeRx<'_>> {
     let mut pn = None;
     if r1 & (1 << 16) != 0 {
         let mut bytes = [0; 8];
-        bytes[..6].copy_from_slice(packet.get(offset..offset + 6)?);
+        bytes[..6].copy_from_slice(packet.get(offset..offset + 6).ok_or(Descriptor)?);
         pn = Some(u64::from_le_bytes(bytes));
         offset += 16;
     }
@@ -226,29 +251,42 @@ pub(super) fn station_rx(packet: &[u8]) -> Option<super::NativeRx<'_>> {
         offset += 16;
     }
     let rcpi = if r1 & (1 << 18) != 0 {
-        let value = word(packet, offset + 12)?;
+        let value = word(packet, offset + 12).ok_or(Descriptor)?;
         offset += 16;
         Some(value)
     } else {
         None
     };
     if r1 & (1 << 20) != 0 {
-        rcpi?;
+        rcpi.ok_or(Descriptor)?;
         offset += 96;
     }
     offset += 2 * ((r2 >> 13) & 7) as usize;
-    let frame = packet.get(offset..)?;
+    let frame = packet.get(offset..).ok_or(Descriptor)?;
     let tid = if frame.first().is_some_and(|fc| fc & 0x8c == 0x88) {
-        let qos_offset = if frame.get(1)? & 3 == 3 { 30 } else { 24 };
-        let native_tid = frame.get(qos_offset)? & 15;
+        let qos_offset = if frame.get(1).ok_or(Descriptor)? & 3 == 3 {
+            30
+        } else {
+            24
+        };
+        let native_tid = frame.get(qos_offset).ok_or(Descriptor)? & 15;
         if group_tid.is_some_and(|tid| tid != native_tid) {
-            return None;
+            return Err(Descriptor);
         }
         native_tid
     } else {
         0
     };
-    Some(super::NativeRx {
+    let ccmp = if decrypted {
+        Some(super::CcmpRx {
+            pn: pn.ok_or(MissingPn)?,
+            key_id: ((r1 >> 21) & 3) as u8,
+            cipher,
+        })
+    } else {
+        None
+    };
+    Ok(super::NativeRx {
         frame,
         channel: (r3 >> 8) as u8,
         amsdu,
@@ -258,15 +296,7 @@ pub(super) fn station_rx(packet: &[u8]) -> Option<super::NativeRx<'_>> {
         fragment,
         phy: None,
         rcpi,
-        ccmp: if cipher == 0 {
-            None
-        } else {
-            Some(super::CcmpRx {
-                pn: pn?,
-                key_id: ((r1 >> 21) & 3) as u8,
-                cipher,
-            })
-        },
+        ccmp,
     })
 }
 
@@ -299,20 +329,94 @@ mod tests {
         {
             return TestResult::Fail("MT7925 key, TID, channel or plaintext admission");
         }
-        packet[6] &= !1; // Strip group 1 from a cipher-marked frame.
-        if station_rx(&packet).is_some() {
+        packet[6] &= !1; // Strip group 1 from a decrypted frame.
+        let missing = super::super::rx_drop::total(Reason::MissingPn);
+        if station_rx_counted(&packet).is_some()
+            || super::super::rx_drop::total(Reason::MissingPn) <= missing
+        {
             return TestResult::Fail("missing MT7925 packet number");
         }
         packet[6] |= 1;
-        packet[7] |= 1; // CLM
+        // mt7925_mac_fill_rx: CLM (key mismatch) or CM (cipher mismatch)
+        // only withholds RX_FLAG_DECRYPTED; the frame is not dropped.
+        for (byte, bit) in [(6, 0x80u8), (7, 1)] {
+            let mut mismatched = packet;
+            mismatched[byte] |= bit; // RXD1 bit 23 CM, bit 24 CLM
+            let Some(rx) = station_rx(&mismatched) else {
+                return TestResult::Fail("MT7925 key/cipher mismatch dropped the frame");
+            };
+            if rx.ccmp.is_some() || rx.tid != 5 || rx.frame != &mismatched[48..] {
+                return TestResult::Fail("MT7925 key mismatch was reported as decrypted");
+            }
+            // Not decrypted, so no group-1 packet number is required.
+            mismatched[6] &= !1;
+            if station_rx(&mismatched).is_none_or(|rx| rx.ccmp.is_some()) {
+                return TestResult::Fail("undecrypted MT7925 frame required a packet number");
+            }
+        }
+        // A decrypted frame under a cipher this path does not trust is
+        // dropped; the same SEC_MODE with CM is merely not decrypted.
+        packet[10] = 2; // MT_CIPHER_TKIP
         if station_rx(&packet).is_some() {
-            return TestResult::Fail("MT7925 key mismatch");
+            return TestResult::Fail("MT7925 TKIP-decrypted frame admitted");
+        }
+        packet[6] |= 0x80;
+        if station_rx(&packet).is_none_or(|rx| rx.ccmp.is_some()) {
+            return TestResult::Fail("MT7925 undecrypted frame rejected by its SEC_MODE");
+        }
+        packet[6] &= !0x80;
+        packet[10] = 4;
+        packet[7] |= 2; // ICV_ERR
+        let icv = super::super::rx_drop::total(Reason::IcvMic);
+        if station_rx_counted(&packet).is_some()
+            || super::super::rx_drop::total(Reason::IcvMic) <= icv
+        {
+            return TestResult::Fail("MT7925 ICV error admitted or not counted");
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/wireless/mt7925/station",
         mt7925_station_rx_keeps_key_and_channel_binding
+    );
+
+    /// A plaintext Deauthentication from an AP whose WCID still holds the
+    /// pairwise key: SEC_MODE = CCMP with RXD1 CM. Linux delivers it
+    /// without RX_FLAG_DECRYPTED; it must reach the MLME.
+    fn plaintext_deauth(own: [u8; 6], ap: [u8; 6], reason: u16) -> Vec<u8> {
+        let mut packet = vec![0; 32 + 26];
+        let len = packet.len() as u32;
+        packet[..4].copy_from_slice(&(0x3801_0000u32 | len).to_le_bytes());
+        packet[4..8].copy_from_slice(&((1u32 << 23) | 1).to_le_bytes()); // CM, WCID 1
+        packet[8..12].copy_from_slice(&(4u32 << 16).to_le_bytes()); // SEC_MODE CCMP
+        packet[12..16].copy_from_slice(&((6u32 << 8) | (1 << 16)).to_le_bytes());
+        packet[32] = 0xc0;
+        packet[36..42].copy_from_slice(&own);
+        packet[42..48].copy_from_slice(&ap);
+        packet[48..54].copy_from_slice(&ap);
+        packet[56..58].copy_from_slice(&reason.to_le_bytes());
+        packet
+    }
+
+    fn mt7925_plaintext_deauth_with_cipher_mismatch_decodes_undecrypted() -> TestResult {
+        let own = [2, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ap = [2, 1, 2, 3, 4, 5];
+        let packet = plaintext_deauth(own, ap, 7);
+        let Some(rx) = station_rx(&packet) else {
+            return TestResult::Fail("plaintext MT7925 Deauthentication with CM dropped");
+        };
+        if rx.ccmp.is_some() || rx.channel != 6 || rx.frame != &packet[32..] || rx.wcid != 1 {
+            return TestResult::Fail("plaintext MT7925 Deauthentication decode");
+        }
+        // The scan/authentication observation path admits it as well.
+        if observation(&packet).is_none_or(|(frame, channel, _)| channel != 6 || frame[0] != 0xc0) {
+            return TestResult::Fail("plaintext MT7925 management observation");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/wireless/mt7925/station",
+        mt7925_plaintext_deauth_with_cipher_mismatch_decodes_undecrypted
     );
 
     fn mt7925_scan_done_selects_sequence_and_validates_complete_tlvs() -> TestResult {

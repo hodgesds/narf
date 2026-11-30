@@ -4013,6 +4013,126 @@ kernel_test_in!(
     mt76_link_loss_reports_its_reason_and_origin
 );
 
+/// A native MT7925 (CONNAC3) RX packet for `frame` from WCID 1 on channel
+/// 6: eight RXD words, no RX groups, SEC_MODE = CCMP. `mismatch` sets
+/// RXD1 CM: the WCID holds a key the frame was not decrypted with.
+fn connac3_rx(frame: &[u8], mismatch: bool) -> Vec<u8> {
+    let mut packet = vec![0; 32];
+    let len = (32 + frame.len()) as u32;
+    packet[..4].copy_from_slice(&(0x3801_0000u32 | len).to_le_bytes());
+    let cm = if mismatch { 1u32 << 23 } else { 0 };
+    packet[4..8].copy_from_slice(&(cm | 1).to_le_bytes());
+    packet[8..12].copy_from_slice(&(4u32 << 16).to_le_bytes());
+    let u2m = frame.get(4).is_some_and(|byte| byte & 1 == 0);
+    packet[12..16].copy_from_slice(&((6u32 << 8) | u32::from(u2m) << 16).to_le_bytes());
+    packet.extend_from_slice(frame);
+    packet
+}
+
+/// mt7925_mac_fill_rx never drops RXD1 CM/CLM frames; it only withholds
+/// RX_FLAG_DECRYPTED. On a non-PMF RSNA the AP's plaintext Deauthentication
+/// or Disassociation (e.g. its reason 6/7 class-2/3 reply after it dropped
+/// the station) carries SEC_MODE = CCMP with CM, because the peer WCID
+/// still holds the pairwise key. mac80211 `ieee80211_rx_mgmt_deauth`
+/// accepts any reason code, 0 included. A Protected frame the hardware
+/// did not decrypt is dropped; the AP's plaintext EAPOL is admitted.
+fn mt7925_plaintext_deauth_with_cipher_mismatch_ends_the_link() -> TestResult {
+    use super::scan::rx_drop::{total, Reason};
+    for (subtype, reason) in [(0xc0u8, 7u16), (0xc0, 0), (0xa0, 6), (0xa0, 0)] {
+        let mut session = secure_model();
+        session.firmware.connac3 = true;
+        let State::Associated { info, peer, .. } = session.state else {
+            unreachable!()
+        };
+        let mut frame = vec![0; 26];
+        frame[0] = subtype;
+        frame[4..10].copy_from_slice(&info.capabilities.mac);
+        frame[10..16].copy_from_slice(&peer);
+        frame[16..22].copy_from_slice(&peer);
+        frame[24..26].copy_from_slice(&reason.to_le_bytes());
+        session.backend.packets.push_back(connac3_rx(&frame, true));
+        if session.receive_ethernet() != Err(Error::DeviceGone)
+            || session.station.loss
+                != Some(LinkLoss {
+                    reason,
+                    from_ap: true,
+                })
+        {
+            return TestResult::Fail(
+                "plaintext MT7925 Deauth/Disassoc with CM did not end the link",
+            );
+        }
+    }
+    // A Protected unicast data frame with CM was not decrypted: dropped.
+    let mut session = secure_model();
+    session.firmware.connac3 = true;
+    let mut frame = native_data_packet(true)[24..].to_vec();
+    frame[1] |= 0x40;
+    let before = total(Reason::Undecrypted);
+    session.backend.packets.push_back(connac3_rx(&frame, true));
+    if session.receive_ethernet() != Ok(None) || total(Reason::Undecrypted) <= before {
+        return TestResult::Fail("undecrypted MT7925 Protected data admitted or not counted");
+    }
+    // Plaintext data under the RSNA is dropped; the AP's plaintext EAPOL
+    // passes the control port.
+    let before = total(Reason::Unprotected);
+    let plain = native_data_packet(true)[24..].to_vec();
+    session.backend.packets.push_back(connac3_rx(&plain, true));
+    if session.receive_ethernet() != Ok(None) || total(Reason::Unprotected) <= before {
+        return TestResult::Fail("plaintext MT7925 data admitted under an RSNA");
+    }
+    let State::Associated { info, peer, .. } = session.state else {
+        unreachable!()
+    };
+    let mut key = narf_wireless::eapol::KeyFrame::empty(16);
+    key.key_information = 2 | (1 << 3) | (1 << 7);
+    key.key_length = 16;
+    key.replay_counter = 9;
+    key.key_nonce = [0x66; 32];
+    let eapol = ap_eapol_frame(info.capabilities.mac, peer, &key.into_eapol());
+    session.backend.packets.push_back(connac3_rx(&eapol, true));
+    if session.receive_ethernet() != Ok(None) || !session.keys_pending() {
+        return TestResult::Fail("the AP's plaintext MT7925 EAPOL with CM was dropped");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7925/station",
+    mt7925_plaintext_deauth_with_cipher_mismatch_ends_the_link
+);
+
+/// wpa_supplicant and mac80211 use the low six octets of the GTK Key RSC
+/// for CCMP/GCMP; nonzero upper octets do not fail the key install.
+fn mt76_gtk_rsc_ignores_upper_two_octets() -> TestResult {
+    let mut session = secure_model();
+    let security = session.station.security.as_mut().unwrap();
+    let mut rsc = 9u64.to_le_bytes();
+    rsc[6] = 0xaa;
+    rsc[7] = 0x55;
+    if security
+        .commit_group(&narf_wireless::eapol::Gtk {
+            key_id: 2,
+            tx: false,
+            key: vec![0x78; 16],
+            rsc,
+        })
+        .is_err()
+    {
+        return TestResult::Fail("GTK with nonzero RSC upper octets rejected");
+    }
+    // The replay counter is the 48-bit PN 9: PN 9 replays, PN 10 passes.
+    session.backend.packets.push_back(ccmp_packet(9, 2, true));
+    session.backend.packets.push_back(ccmp_packet(10, 2, true));
+    if !matches!(session.receive_ethernet(), Ok(Some(_))) || !session.backend.packets.is_empty() {
+        return TestResult::Fail("GTK RSC upper octets entered the replay counter");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/join",
+    mt76_gtk_rsc_ignores_upper_two_octets
+);
+
 /// An idle associated link has no timed work (`service_deadline` is
 /// `None`): the interrupt-driven worker sleeps until the device or the
 /// host raises its line. Queued work is due at once; a frame in flight is

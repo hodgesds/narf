@@ -85,7 +85,11 @@ impl<B: Backend> Session<B> {
                 );
                 // Off-channel observations do not enter the operating
                 // station's reorder/key state. Its own beacons still do.
-                if rx_native_with_amsdu(&packet.bytes).is_some_and(|rx| rx.channel == channel) {
+                // The decoder must match the chip generation, as in
+                // `receive_ethernet` (CONNAC3 RXD1 bits 16..20 are groups).
+                if station_rx(&packet.bytes, self.firmware.connac3)
+                    .is_some_and(|rx| rx.channel == channel)
+                {
                     if self.scan_packets.len() == 64 {
                         return Err(Error::EventOverflow);
                     }

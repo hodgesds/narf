@@ -427,17 +427,18 @@ impl<B: Backend> Session<B> {
         mut after_rx: impl FnMut(&mut B) -> Result<(), Error>,
     ) -> Result<T, Error> {
         let own = self.own_rx_identity();
+        let modern = self.firmware.connac3;
         self.wait_split(ms, |backend, other, go| {
             for _ in 0..16 {
                 let Some(packet) = backend.receive_data_captured()? else {
                     break;
                 };
                 // The concurrent GO's copy goes to its demux queue.
-                let Some(packet) = Session::<B>::split_go(go, packet) else {
+                let Some(packet) = Session::<B>::split_go(go, packet, modern) else {
                     continue;
                 };
                 if let Some(other) = other.as_mut() {
-                    if super::scan::rx_native_with_amsdu(&packet.bytes)
+                    if super::scan::station_rx(&packet.bytes, modern)
                         .is_some_and(|native| owns_rx(other, own, &native))
                     {
                         push_demuxed(other, packet);

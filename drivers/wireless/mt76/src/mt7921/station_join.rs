@@ -2,8 +2,12 @@
 //! Channel/power authorization, MLME open authentication/association
 //! request/response loops, and peer record installation.
 use super::{
-    scan::rx_on_channel, station::Command, Backend, Error, RadioInfo, ScanBss, Session, Stage,
-    State, TIMEOUT_MS,
+    scan::{
+        rx_drop::{self, Reason},
+        rx_on_channel,
+    },
+    station::Command,
+    Backend, Error, RadioInfo, ScanBss, Session, Stage, State, TIMEOUT_MS,
 };
 use crate::mt7921::{
     association::{disconnect_record_on, JoinPlan, Security},
@@ -323,11 +327,10 @@ impl StationSecurity {
     }
 
     pub(super) fn commit_group(&mut self, gtk: &Gtk) -> Result<(), Error> {
-        if gtk.key_id > 3 || gtk.key.len() != self.ciphers.group_key_len() || gtk.rsc[6..] != [0, 0]
-        {
+        if gtk.key_id > 3 || gtk.key.len() != self.ciphers.group_key_len() {
             return Err(Error::MalformedEvent);
         }
-        self.group[usize::from(gtk.key_id)] = Some([u64::from_le_bytes(gtk.rsc); 17]);
+        self.group[usize::from(gtk.key_id)] = Some([group_rsc(gtk); 17]);
         self.gtk_id = gtk.key_id;
         self.supplicant.group_keys_installed(Some(&gtk.key), None);
         Ok(())
@@ -452,6 +455,17 @@ impl Drop for StationSecurity {
         // BipKey keys are Zeroizing: dropping them wipes the IGTKs.
         self.igtk = narf_wireless::mfp::BipKeyStore::new();
     }
+}
+
+/// The GTK's receive sequence counter as a 48-bit CCMP/GCMP packet number.
+/// The Key RSC field is eight octets; wpa_supplicant (`wpa_sm_set_key`
+/// with a 6-octet seq for CCMP/GCMP) and mac80211 (`ieee80211_key_alloc`
+/// seq_len 6) use only the low six, so APs that leave junk in the upper two
+/// still install.
+fn group_rsc(gtk: &Gtk) -> u64 {
+    let mut rsc = [0; 8];
+    rsc[..6].copy_from_slice(&gtk.rsc[..6]);
+    u64::from_le_bytes(rsc)
 }
 
 /// Linux v7.2 include/linux/ieee80211.h `_ieee80211_is_robust_mgmt_frame`:
@@ -783,36 +797,50 @@ impl<B: Backend> Session<B> {
     /// counter, and continuations must carry PN `last + 1`; only a complete
     /// MSDU advances the counter (to the last fragment's PN). Fragments
     /// bypass the BA reorder buffer, as in `ieee80211_rx_reorder_ampdu`.
-    /// The controlled port never accepts a fragmented EAPOL PDU.
-    fn receive_fragment(&mut self, native: &super::scan::NativeRx<'_>) -> Option<Vec<u8>> {
+    /// The controlled port never accepts a fragmented EAPOL PDU. `raw` is
+    /// the RX packet, for drop accounting.
+    fn receive_fragment(
+        &mut self,
+        native: &super::scan::NativeRx<'_>,
+        raw: &[u8],
+    ) -> Option<Vec<u8>> {
+        let modern = self.firmware.connac3;
+        let drop = |reason| {
+            rx_drop::count(reason, raw, modern);
+            None
+        };
         let frame = native.frame;
         let header = frame.get(..24)?;
         let fragmented = header[1] & 0x04 != 0 || header[22] & 15 != 0;
         // Fragments are never A-MPDU subframes, and the RXD FRAG marker must
         // agree with the MAC header before any PN is trusted.
         if native.ampdu || native.amsdu != 0 || native.fragment != fragmented {
-            return None;
+            return drop(Reason::Fragment);
         }
         let pn = match (native.ccmp, self.station.security.as_ref()) {
             (Some(ccmp), Some(security)) if ccmp.key_id == 0 && security.decrypted_by(&ccmp) => {
                 Some(ccmp.pn)
             }
             (None, None) => None,
-            _ => return None,
+            (Some(_), _) => return drop(Reason::Cipher),
+            (None, Some(_)) => return drop(Reason::Unprotected),
         };
-        let (fragment, _) = super::fragment::Cache::parse(frame, pn)?;
+        let Some((fragment, _)) = super::fragment::Cache::parse(frame, pn) else {
+            return drop(Reason::Fragment);
+        };
         if let (Some(pn), Some(security)) = (pn, self.station.security.as_ref()) {
             if pn <= security.pairwise[fragment.queue] {
-                return None;
+                return drop(Reason::Replay);
             }
         }
+        // An incomplete MSDU is held, not dropped.
         let complete = self
             .station
             .rx_fragments
             .insert(frame, pn, self.backend.now_ns())?;
         let ethernet = to_ethernet(&complete.frame)?;
         if ethernet[12..14] == [0x88, 0x8e] {
-            return None;
+            return drop(Reason::Fragment);
         }
         if let (Some(security), Some((_, last))) = (self.station.security.as_mut(), complete.pn) {
             security.pairwise[complete.queue] = last;
@@ -820,36 +848,46 @@ impl<B: Backend> Session<B> {
         Some(ethernet)
     }
 
+    /// One hardware-deaggregated A-MSDU subframe (mt7921/mt7925
+    /// `mac_fill_rx` -> `mt76_rx_release_burst`). `raw` is the RX packet,
+    /// for drop accounting.
     fn receive_aggregate(
         &mut self,
         native: &super::scan::NativeRx<'_>,
         own: [u8; 6],
         peer: [u8; 6],
         channel: u8,
+        raw: &[u8],
     ) -> Option<Vec<u8>> {
-        let receiver = self.station.ht20_rx.as_mut()?;
-        if !receiver.matches(own, peer, channel) {
+        let modern = self.firmware.connac3;
+        let drop = |receiver: &mut super::amsdu::Receiver, reason| {
             receiver.clear();
-            return None;
-        }
-        let Some(qos) = native.frame.get(24) else {
-            receiver.clear();
+            rx_drop::count(reason, raw, modern);
+            None
+        };
+        let Some(receiver) = self.station.ht20_rx.as_mut() else {
+            rx_drop::count(Reason::Amsdu, raw, modern);
             return None;
         };
-        let qos = *qos;
+        if !receiver.matches(own, peer, channel) {
+            return drop(receiver, Reason::Amsdu);
+        }
+        // The A-MSDU receiver admits only FromDS QoS Data, whose QoS
+        // Control follows the three addresses.
+        let Some(&qos) = native.frame.get(24) else {
+            return drop(receiver, Reason::Descriptor);
+        };
         let tid = usize::from(qos & 15);
         let active = self.station.rx_ba.active(tid as u8);
         // A-MSDU inside an A-MPDU needs an agreement that negotiated it.
         if native.ampdu && active && !self.station.rx_ba.amsdu(tid as u8) {
-            receiver.clear();
-            return None;
+            return drop(receiver, Reason::Amsdu);
         }
         if active
             && (native.wcid != u16::from(self.station.link.peer())
                 || usize::from(native.tid) != tid)
         {
-            receiver.clear();
-            return None;
+            return drop(receiver, Reason::Address);
         }
         // mt76 `mt76_rx_aggr_reorder`: with no active agreement the MPDU is
         // delivered unreordered (see `receive_ethernet`).
@@ -860,8 +898,7 @@ impl<B: Backend> Session<B> {
         // A frame the hardware decrypted under another cipher is dropped.
         if let (Some(ccmp), Some(security)) = (native.ccmp, self.station.security.as_ref()) {
             if !security.decrypted_by(&ccmp) {
-                receiver.clear();
-                return None;
+                return drop(receiver, Reason::Cipher);
             }
         }
         let floor = self
@@ -869,36 +906,61 @@ impl<B: Backend> Session<B> {
             .security
             .as_ref()
             .map(|security| security.pairwise[tid]);
-        let complete = receiver.observe_with_ba(
-            native,
-            floor,
-            self.backend.now_ns(),
-            self.station.rx_ba.active(tid as u8),
-        )?;
-        if self.station.rx_ba.active(tid as u8) {
-            let sequence = u16::from_le_bytes([native.frame[22], native.frame[23]]) >> 4;
-            self.station.rx_ba.insert(
-                tid as u8,
-                super::ba::Packet::new(
-                    sequence,
-                    complete.replay.map(|r| r.pn),
-                    complete.frames,
-                    None,
-                ),
-                self.backend.now_ns(),
-            );
+        // mt76_rx_aggr_reorder: a No-Ack MPDU is not part of the BA session;
+        // it bypasses the reorder buffer (and still meets the PN check).
+        let block_ack = active && qos & 0x60 != 0x20;
+        receiver.observe_with_ba(native, floor, self.backend.now_ns(), block_ack);
+        for _ in 0..receiver.take_failures() {
+            rx_drop::count(Reason::Amsdu, raw, modern);
+        }
+        self.deliver_aggregates(raw)
+    }
+
+    /// Deliver every released A-MSDU burst: under a BA agreement through
+    /// its TID's reorder buffer, otherwise after its single PN check. Only
+    /// a complete, checked MPDU consumes its PN, and only once for all
+    /// hardware-deaggregated MSDUs sharing it.
+    fn deliver_aggregates(&mut self, raw: &[u8]) -> Option<Vec<u8>> {
+        let modern = self.firmware.connac3;
+        let mut reordered = false;
+        while let Some(complete) = self.station.ht20_rx.as_mut().and_then(|r| r.take()) {
+            if complete.block_ack && self.station.rx_ba.active(complete.tid) {
+                self.station.rx_ba.insert(
+                    complete.tid,
+                    super::ba::Packet::new(
+                        complete.sequence,
+                        complete.replay.map(|r| r.pn),
+                        complete.frames,
+                        None,
+                    ),
+                    self.backend.now_ns(),
+                );
+                reordered = true;
+                continue;
+            }
+            match (complete.replay, self.station.security.as_mut()) {
+                (Some(replay), Some(security)) if replay.pn > security.pairwise[replay.tid] => {
+                    security.pairwise[replay.tid] = replay.pn;
+                }
+                (None, None) => {}
+                _ => {
+                    rx_drop::count(Reason::Replay, raw, modern);
+                    continue;
+                }
+            }
+            self.station.received_msdu.extend(complete.frames);
+        }
+        if let Some(frame) = self.station.received_msdu.pop_front() {
+            return Some(frame);
+        }
+        if reordered {
             return self.receive_ba_ready();
         }
-        // Only a complete, checked MPDU can consume its PN, and only once
-        // for all hardware-deaggregated MSDUs sharing that PN.
-        if let Some(replay) = complete.replay {
-            self.station.security.as_mut()?.pairwise[replay.tid] = replay.pn;
-        }
-        self.station.received_msdu = complete.frames;
-        self.station.received_msdu.pop_front()
+        None
     }
 
     fn receive_ba_ready(&mut self) -> Option<Vec<u8>> {
+        let modern = self.firmware.connac3;
         // Replay validation follows sequence reordering, as mt76_rx_complete
         // calls mt76_check_ccmp_pn only after mt76_rx_aggr_reorder.
         for _ in 0..32 {
@@ -914,6 +976,7 @@ impl<B: Backend> Session<B> {
                     .as_ref()
                     .is_some_and(|security| !security.port_open())
             {
+                rx_drop::count(Reason::PortClosed, &[], modern);
                 continue;
             }
             match (self.station.security.as_mut(), packet.pn) {
@@ -922,13 +985,18 @@ impl<B: Backend> Session<B> {
                 }
                 (None, None) => {}
                 (Some(_), None) if packet.eapol.is_some() => {}
-                _ => continue,
+                _ => {
+                    rx_drop::count(Reason::Replay, &[], modern);
+                    continue;
+                }
             }
             if let Some(pdu) = packet.eapol.take() {
                 if let Some(security) = &mut self.station.security {
                     if security.pending.len() < 16 {
                         security.pending.push_back((pdu, packet.pn.is_some()));
                         self.close_own_receive_capture();
+                    } else {
+                        rx_drop::count(Reason::QueueFull, &[], modern);
                     }
                 }
                 continue;
@@ -1015,9 +1083,8 @@ impl<B: Backend> Session<B> {
         info: RadioInfo,
         peer: [u8; 6],
     ) -> Result<(), Error> {
-        if gtk.rsc[6..] != [0, 0] {
-            return Err(Error::MalformedEvent);
-        }
+        // The RSC's upper two octets carry no CCMP/GCMP PN state; they are
+        // ignored (see `group_rsc`), not a reason to fail the handshake.
         let record = if crate::mt7921::mlo::is_connac3(info) {
             crate::mt7921::association::JoinPlan::key_record_uni_on(
                 self.station.link,
@@ -1281,6 +1348,19 @@ impl<B: Backend> Session<B> {
         if self.station.rx_ba.tick(self.backend.now_ns()) {
             self.clear_aggregate_receive();
         }
+        let modern = self.firmware.connac3;
+        // A held A-MSDU burst whose successor frame never came is released.
+        if let Some(receiver) = self.station.ht20_rx.as_mut() {
+            let released = receiver.release_expired(self.backend.now_ns());
+            for _ in 0..receiver.take_failures() {
+                rx_drop::count(Reason::Amsdu, &[], modern);
+            }
+            if released {
+                if let Some(frame) = self.deliver_aggregates(&[]) {
+                    return Ok(Some(frame));
+                }
+            }
+        }
         if let Some(frame) = self.station.received_msdu.pop_front() {
             return Ok(Some(frame));
         }
@@ -1322,16 +1402,35 @@ impl<B: Backend> Session<B> {
                 }
             }
             if !self.epoch_admits(&self.station, packet.epoch) {
+                rx_drop::count(Reason::Epoch, &packet.bytes, modern);
                 self.clear_aggregate_receive();
                 continue;
             }
-            let Some(native) = super::scan::station_rx(&packet.bytes, self.firmware.connac3) else {
+            let Some(native) = super::scan::station_rx_counted(&packet.bytes, modern) else {
                 self.clear_aggregate_receive();
                 continue;
             };
             if native.channel != channel {
+                rx_drop::count(Reason::Channel, &packet.bytes, modern);
                 self.clear_aggregate_receive();
                 continue;
+            }
+            // mt76_rx_release_burst: any other frame on the queue ends a held
+            // A-MSDU burst, which is delivered first. This frame is retried
+            // after the burst's MSDUs.
+            if native.amsdu == 0 {
+                if let Some(receiver) = self.station.ht20_rx.as_mut() {
+                    let released = receiver.release();
+                    for _ in 0..receiver.take_failures() {
+                        rx_drop::count(Reason::Amsdu, &packet.bytes, modern);
+                    }
+                    if released {
+                        if let Some(frame) = self.deliver_aggregates(&packet.bytes) {
+                            self.station.demuxed.push_front(packet);
+                            return Ok(Some(frame));
+                        }
+                    }
+                }
             }
             // Only a Beacon of this associated AP can change its timing.
             if native.ccmp.is_none()
@@ -1369,6 +1468,7 @@ impl<B: Backend> Session<B> {
                         && native.frame.get(10..16) == Some(&peer[..]) =>
                 {
                     let Some(frame) = security.admit_management(native.frame, native.ccmp) else {
+                        rx_drop::count(Reason::Management, &packet.bytes, modern);
                         self.clear_aggregate_receive();
                         continue;
                     };
@@ -1381,10 +1481,21 @@ impl<B: Backend> Session<B> {
                 }
                 _ => native,
             };
+            // A Protected frame the hardware did not decrypt (RXD1 CM/CLM: no
+            // or another key on the WCID) has no RX_FLAG_DECRYPTED; mac80211
+            // cannot decrypt it in software here and drops it. PMF-admitted
+            // management above already had its Protected bit cleared.
+            if native.ccmp.is_none() && native.frame.get(1).is_some_and(|fc| fc & 0x40 != 0) {
+                rx_drop::count(Reason::Undecrypted, &packet.bytes, modern);
+                self.clear_aggregate_receive();
+                continue;
+            }
             if native.ccmp.is_none() {
                 if let Some(response) = sa_query_response(native.frame, own, peer) {
                     if self.station.control_pending.len() < 4 {
                         self.station.control_pending.push_back(response);
+                    } else {
+                        rx_drop::count(Reason::QueueFull, &packet.bytes, modern);
                     }
                     continue;
                 }
@@ -1396,6 +1507,7 @@ impl<B: Backend> Session<B> {
                 && (native.amsdu != 0
                     || extract_native_eapol(native.frame, native.ccmp.is_some()).is_none());
             if ordinary && (!packet.port_open || !self.receive_current(packet.epoch)?) {
+                rx_drop::count(Reason::PortClosed, &packet.bytes, modern);
                 self.clear_aggregate_receive();
                 continue;
             }
@@ -1412,6 +1524,7 @@ impl<B: Backend> Session<B> {
                     })
                 });
             if he_ppdu == Some(false) {
+                rx_drop::count(Reason::Phy, &packet.bytes, modern);
                 self.clear_aggregate_receive();
                 continue;
             }
@@ -1424,6 +1537,7 @@ impl<B: Backend> Session<B> {
                     })
                 });
             if eht_ppdu == Some(false) {
+                rx_drop::count(Reason::Phy, &packet.bytes, modern);
                 self.clear_aggregate_receive();
                 continue;
             }
@@ -1433,6 +1547,7 @@ impl<B: Backend> Session<B> {
                         && eht_ppdu.is_none()
                         && !profile.receive_allowed(native.phy)
                 {
+                    rx_drop::count(Reason::Phy, &packet.bytes, modern);
                     self.clear_aggregate_receive();
                     continue;
                 }
@@ -1493,6 +1608,7 @@ impl<B: Backend> Session<B> {
                         },
                     )
                 {
+                    rx_drop::count(Reason::Phy, &packet.bytes, modern);
                     self.clear_aggregate_receive();
                     continue;
                 }
@@ -1529,14 +1645,14 @@ impl<B: Backend> Session<B> {
                 }
             }
             if native.amsdu != 0 {
-                if let Some(frame) = self.receive_aggregate(&native, own, peer, channel) {
+                if let Some(frame) =
+                    self.receive_aggregate(&native, own, peer, channel, &packet.bytes)
+                {
                     return Ok(Some(frame));
                 }
                 continue;
             }
-            if let Some(receiver) = &mut self.station.ht20_rx {
-                receiver.clear();
-            }
+            // A held A-MSDU burst was already released above.
             let frame = native.frame;
             if self.receive_ba_control(&native, own, peer) {
                 if let Some(frame) = self.receive_ba_ready() {
@@ -1638,9 +1754,10 @@ impl<B: Backend> Session<B> {
                 && (header[4..10] == own || header[4..10] == [0xff; 6])
                 && header[10..16] == peer
                 && header[16..22] == peer
-                && frame.get(24..26).is_some_and(|reason| reason != [0, 0])
+                && frame.len() >= 26
             {
-                // mac80211 `ieee80211_rx_mgmt_deauth` / `_disassoc`.
+                // mac80211 `ieee80211_rx_mgmt_deauth` / `_disassoc`: any
+                // reason code, reserved 0 included, ends the association.
                 let reason = u16::from_le_bytes([frame[24], frame[25]]);
                 let why = if header[0] == 0xc0 {
                     "deauthenticated us"
@@ -1655,26 +1772,36 @@ impl<B: Backend> Session<B> {
                 || header[16] & 1 != 0
                 || header[4] & 1 != 0 && header[16..22] == own
             {
+                // Not addressed from the AP to this station: a management
+                // or control frame no consumer above took is not counted.
+                if header[0] & 0x0c == 0x08 {
+                    rx_drop::count(Reason::Address, &packet.bytes, modern);
+                }
                 continue;
             }
             if native.fragment || header[1] & 0x04 != 0 || header[22] & 15 != 0 {
-                if let Some(ethernet) = self.receive_fragment(&native) {
+                if let Some(ethernet) = self.receive_fragment(&native, &packet.bytes) {
                     return Ok(Some(ethernet));
                 }
                 continue;
             }
             let qos = (header[0] == 0x88).then(|| frame.get(24..26)).flatten();
             let tid = qos.map(|qos| qos[0] & 15);
-            let reordered = tid.is_some_and(|tid| self.station.rx_ba.active(tid));
-            if reordered
-                && (native.wcid != u16::from(self.station.link.peer())
-                    || tid != Some(native.tid)
-                    || header[4..10] != own
-                    || header[22] & 15 != 0
-                    || qos.is_none_or(|q| q[1] != 0 || !matches!(q[0] & 0xe0, 0 | 0x60)))
+            // mt76 `mt76_rx_aggr_reorder` (`status->aggr`: unicast QoS Data;
+            // a No-Ack MPDU is "not part of a BA session"): group-addressed
+            // and No-Ack MPDUs bypass the reorder buffer and are delivered
+            // in arrival order after the PN check. QoS Control byte 1 (TXOP
+            // / queue size) is not part of the decision.
+            let aggregate = tid.is_some_and(|tid| self.station.rx_ba.active(tid))
+                && header[4] & 1 == 0
+                && qos.is_some_and(|q| q[0] & 0x60 != 0x20);
+            if aggregate
+                && (native.wcid != u16::from(self.station.link.peer()) || tid != Some(native.tid))
             {
+                rx_drop::count(Reason::Address, &packet.bytes, modern);
                 continue;
             }
+            let reordered = aggregate;
             // mt76 `mt76_rx_aggr_reorder`: with no active agreement on the
             // TID (none, still being set up, or stopped) the subframe is
             // delivered unreordered and still meets the PN check below.
@@ -1688,13 +1815,16 @@ impl<B: Backend> Session<B> {
             let mut replay = None;
             let frame = if let Some(ccmp) = native.ccmp {
                 let Some(security) = self.station.security.as_mut() else {
+                    rx_drop::count(Reason::Cipher, &packet.bytes, modern);
                     continue;
                 };
                 if !protected || !security.decrypted_by(&ccmp) {
+                    rx_drop::count(Reason::Cipher, &packet.bytes, modern);
                     continue;
                 }
                 let tid = if header[0] & 0x80 != 0 {
                     let Some(qos) = frame.get(24) else {
+                        rx_drop::count(Reason::Descriptor, &packet.bytes, modern);
                         continue;
                     };
                     usize::from(qos & 15)
@@ -1703,16 +1833,19 @@ impl<B: Backend> Session<B> {
                 };
                 let counter = if header[4] & 1 != 0 {
                     let Some(counters) = security.group[usize::from(ccmp.key_id)].as_ref() else {
+                        rx_drop::count(Reason::Cipher, &packet.bytes, modern);
                         continue;
                     };
                     counters[tid]
                 } else {
                     if ccmp.key_id != 0 {
+                        rx_drop::count(Reason::Cipher, &packet.bytes, modern);
                         continue;
                     }
                     security.pairwise[tid]
                 };
                 if ccmp.pn <= counter {
+                    rx_drop::count(Reason::Replay, &packet.bytes, modern);
                     continue;
                 }
                 replay = Some((tid, ccmp.pn, ccmp.key_id, header[4] & 1 != 0));
@@ -1722,22 +1855,30 @@ impl<B: Backend> Session<B> {
                 normalized[1] &= !0x40;
                 &normalized[..]
             } else {
+                // Not decrypted (checked above, kept for this local proof).
                 if protected {
+                    rx_drop::count(Reason::Undecrypted, &packet.bytes, modern);
                     continue;
                 }
                 frame
             };
             if let Some(ethernet) = to_ethernet(frame) {
                 let eapol = ethernet[12..14] == [0x88, 0x8e];
+                // mac80211 `ieee80211_drop_unencrypted` behind the control
+                // port (`ieee80211_frame_allowed`): under an RSNA only the
+                // AP's EAPOL may arrive in the clear.
                 if self.station.security.is_some() && !protected && !eapol {
+                    rx_drop::count(Reason::Unprotected, &packet.bytes, modern);
                     continue;
                 }
                 if reordered {
                     let pdu = if eapol {
                         if ethernet[..6] != own || ethernet[6..12] != peer {
+                            rx_drop::count(Reason::Address, &packet.bytes, modern);
                             continue;
                         }
                         let Some(pdu) = extract_eapol(frame) else {
+                            rx_drop::count(Reason::Descriptor, &packet.bytes, modern);
                             continue;
                         };
                         Some(pdu.to_vec())
@@ -1774,6 +1915,8 @@ impl<B: Backend> Session<B> {
                                 if security.pending.len() < 16 {
                                     security.pending.push_back((pdu.to_vec(), protected));
                                     self.close_own_receive_capture();
+                                } else {
+                                    rx_drop::count(Reason::QueueFull, &packet.bytes, modern);
                                 }
                             }
                         }

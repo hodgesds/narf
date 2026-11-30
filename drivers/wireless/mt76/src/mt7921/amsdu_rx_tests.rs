@@ -378,6 +378,23 @@ fn mt76_amsdu_malformed_middle_invalidates_entire_burst_without_pn() -> TestResu
             if session.receive_ethernet() != Ok(Some(eth.clone())) {
                 return TestResult::Fail("RX descriptor length did not bound DMA storage");
             }
+        } else if case == 9 {
+            // mt76_rx_release_burst: another sequence number ends the held
+            // burst, which is delivered as received (its one subframe) and
+            // consumes the MPDU's PN; the other "subframes" replay it.
+            if session.receive_ethernet() != Ok(Some(eth.clone()))
+                || session.receive_ethernet() != Ok(None)
+            {
+                return TestResult::Fail("sequence change did not release the held burst");
+            }
+            // PN 1 is dropped as a replay in the same call that returns PN 2.
+            session.backend.packets.push_back(ccmp_packet(1, 0, false));
+            session.backend.packets.push_back(ccmp_packet(2, 0, false));
+            if !matches!(session.receive_ethernet(), Ok(Some(_)))
+                || !session.backend.packets.is_empty()
+            {
+                return TestResult::Fail("released burst did not consume exactly its PN");
+            }
         } else {
             if session.receive_ethernet() != Ok(None) {
                 return TestResult::Fail("malformed aggregate retained pieces");
@@ -405,6 +422,8 @@ fn mt76_amsdu_bounds_timeout_and_peer_teardown_discard_partial_or_queued_data() 
     if session.receive_ethernet() != Ok(None) {
         return TestResult::Fail("first subframe delivery");
     }
+    // A burst held past its age bound is released (delivered), not
+    // discarded; its MPDU's late tail then replays the consumed PN.
     session
         .backend
         .ticks
@@ -413,50 +432,71 @@ fn mt76_amsdu_bounds_timeout_and_peer_teardown_discard_partial_or_queued_data() 
         .backend
         .packets
         .push_back(packet(&eth, true, 1, 1, 7));
+    if session.receive_ethernet() != Ok(Some(eth.clone())) {
+        return TestResult::Fail("held burst was not released at its age bound");
+    }
     if session.receive_ethernet() != Ok(None) {
-        return TestResult::Fail("expired aggregate retained authority or consumed PN");
+        return TestResult::Fail("late tail of a released MPDU replayed its PN");
     }
     let large = ethernet(8, 1500);
     for marker in [3, 2, 1] {
         session
             .backend
             .packets
-            .push_back(packet(&large, true, 1, marker, 8));
+            .push_back(packet(&large, true, 2, marker, 8));
     }
     if session.receive_ethernet() != Ok(None) {
         return TestResult::Fail("aggregate exceeded the negotiated 3839-byte envelope");
     }
-    // A normal frame separates bursts; neither an orphan tail nor a future
-    // same-sequence burst can complete the abandoned head.
+    // mt76_rx_release_burst: a normal frame ends the held burst, which is
+    // delivered before it; the orphan tail cannot complete the head again.
     session
         .backend
         .packets
-        .push_back(packet(&eth, true, 1, 3, 9));
+        .push_back(packet(&eth, true, 3, 3, 9));
     session.backend.packets.push_back(native_data_packet(true));
     session
         .backend
         .packets
-        .push_back(packet(&eth, true, 1, 1, 9));
+        .push_back(packet(&eth, true, 3, 1, 9));
+    if session.receive_ethernet() != Ok(Some(eth.clone())) {
+        return TestResult::Fail("normal frame did not release the held burst");
+    }
     if session.receive_ethernet() != Ok(None) {
-        return TestResult::Fail("normal frame spliced aggregate");
+        return TestResult::Fail("orphan tail spliced the released burst");
     }
     // Adversarial endless middles retain bounded work per receive call.
     for _ in 0..33 {
         session
             .backend
             .packets
-            .push_back(packet(&eth, true, 1, 2, 10));
+            .push_back(packet(&eth, true, 4, 2, 10));
     }
     if session.receive_ethernet() != Ok(None) || session.backend.packets.len() != 17 {
         return TestResult::Fail("malformed aggregate bypassed 16-descriptor receive budget");
     }
     session.backend.packets.clear();
+    // Linux starts a burst at a middle subframe too: the next first
+    // subframe releases those 16 MSDUs (one PN) ahead of its own MPDU.
     for marker in [3, 1] {
         session
             .backend
             .packets
-            .push_back(packet(&eth, true, 1, marker, 11));
+            .push_back(packet(&eth, true, 5, marker, 11));
     }
+    for _ in 0..18 {
+        if session.receive_ethernet() != Ok(Some(eth.clone())) {
+            return TestResult::Fail("released middle burst or teardown fixture burst");
+        }
+    }
+    session
+        .backend
+        .packets
+        .push_back(packet(&eth, true, 6, 3, 12));
+    session
+        .backend
+        .packets
+        .push_back(packet(&eth, true, 6, 1, 12));
     if session.receive_ethernet() != Ok(Some(eth)) {
         return TestResult::Fail("teardown fixture burst");
     }
@@ -471,6 +511,180 @@ fn mt76_amsdu_bounds_timeout_and_peer_teardown_discard_partial_or_queued_data() 
 kernel_test_in!(
     "drivers/wireless/mt7921/ht_receive",
     mt76_amsdu_bounds_timeout_and_peer_teardown_discard_partial_or_queued_data
+);
+
+/// mt76_rx_release_burst: a held burst is released (not discarded) by a
+/// new first subframe, by another sequence number, or by a frame that is
+/// not an A-MSDU subframe; one burst consumes one PN.
+fn mt76_amsdu_next_frame_releases_held_burst() -> TestResult {
+    for protected in [false, true] {
+        let mut session = model(protected);
+        let (one, two, three) = (ethernet(1, 3), ethernet(2, 5), ethernet(3, 7));
+        // First + middle of seq 7, then a new first subframe (seq 8).
+        for (eth, pn, marker, seq) in [(&one, 1, 3, 7), (&two, 1, 2, 7), (&three, 2, 3, 8)] {
+            session
+                .backend
+                .packets
+                .push_back(packet(eth, protected, pn, marker, seq));
+        }
+        session
+            .backend
+            .packets
+            .push_back(packet(&one, protected, 2, 1, 8));
+        if session.receive_ethernet() != Ok(Some(one.clone()))
+            || session.receive_ethernet() != Ok(Some(two.clone()))
+            || session.receive_ethernet() != Ok(Some(three.clone()))
+            || session.receive_ethernet() != Ok(Some(one.clone()))
+            || session.receive_ethernet() != Ok(None)
+        {
+            return TestResult::Fail("new first subframe discarded the held burst");
+        }
+        // A middle subframe of another MPDU (its first was lost) releases
+        // the held burst and starts its own (Linux keeps no first-only rule).
+        session
+            .backend
+            .packets
+            .push_back(packet(&two, protected, 3, 3, 9));
+        session
+            .backend
+            .packets
+            .push_back(packet(&three, protected, 4, 2, 10));
+        session
+            .backend
+            .packets
+            .push_back(packet(&one, protected, 4, 1, 10));
+        if session.receive_ethernet() != Ok(Some(two.clone()))
+            || session.receive_ethernet() != Ok(Some(three.clone()))
+            || session.receive_ethernet() != Ok(Some(one.clone()))
+        {
+            return TestResult::Fail("sequence change discarded the held burst");
+        }
+        // A frame that is not a subframe: the burst is delivered first, then
+        // that frame is processed (here a beacon, so nothing more).
+        session
+            .backend
+            .packets
+            .push_back(packet(&three, protected, 5, 3, 11));
+        let mut beacon = vec![0; 36];
+        beacon[0] = 0x80;
+        beacon[4..10].fill(0xff);
+        beacon[10..16].copy_from_slice(&AP);
+        beacon[16..22].copy_from_slice(&AP);
+        beacon[32] = 100;
+        session.backend.packets.push_back(descriptor(&beacon));
+        if session.receive_ethernet() != Ok(Some(three.clone()))
+            || session.receive_ethernet() != Ok(None)
+            || !session.backend.packets.is_empty()
+        {
+            return TestResult::Fail("non-A-MSDU frame discarded the held burst");
+        }
+        if protected && session.station.security.as_ref().unwrap().pairwise[0] != 5 {
+            return TestResult::Fail("released bursts did not each consume one PN");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/ht_receive",
+    mt76_amsdu_next_frame_releases_held_burst
+);
+
+/// A single-subframe A-MSDU is delivered: as a lone last subframe at once,
+/// and as a lone first subframe when the next frame (or the age bound)
+/// releases it.
+fn mt76_amsdu_single_subframe_is_delivered() -> TestResult {
+    let mut session = model(true);
+    let eth = ethernet(9, 4);
+    session
+        .backend
+        .packets
+        .push_back(packet(&eth, true, 1, 1, 7));
+    if session.receive_ethernet() != Ok(Some(eth.clone())) {
+        return TestResult::Fail("single last-marked subframe rejected");
+    }
+    session
+        .backend
+        .packets
+        .push_back(packet(&eth, true, 2, 3, 8));
+    if session.receive_ethernet() != Ok(None) {
+        return TestResult::Fail("lone first subframe released before its successor");
+    }
+    session.backend.packets.push_back(ccmp_packet(3, 0, false));
+    if session.receive_ethernet() != Ok(Some(eth.clone()))
+        || !matches!(session.receive_ethernet(), Ok(Some(_)))
+    {
+        return TestResult::Fail("lone first subframe was not released by the next frame");
+    }
+    session
+        .backend
+        .packets
+        .push_back(packet(&eth, true, 4, 3, 9));
+    if session.receive_ethernet() != Ok(None) {
+        return TestResult::Fail("lone first subframe fixture");
+    }
+    session
+        .backend
+        .ticks
+        .set(session.backend.ticks.get() + 100_000_000);
+    if session.receive_ethernet() != Ok(Some(eth))
+        || session.station.security.as_ref().unwrap().pairwise[0] != 4
+    {
+        return TestResult::Fail("lone first subframe waited forever for a successor");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/ht_receive",
+    mt76_amsdu_single_subframe_is_delivered
+);
+
+/// `packet` with the Order bit and a four-byte HT Control field after QoS
+/// Control: the 802.11 header is 30 bytes, then the two-byte pad.
+fn packet_with_ht_control(eth: &[u8], marker: u8, seq: u16) -> Vec<u8> {
+    let mut packet = packet(eth, false, 0, marker, seq);
+    packet[25] |= 0x80; // Order (frame control byte 1, after the 24-byte RXD).
+    packet.splice(24 + 26..24 + 26, [0x11, 0x22, 0x33, 0x44]);
+    let len = packet.len() as u32;
+    packet[..4].copy_from_slice(&((2u32 << 27) | len).to_le_bytes());
+    packet
+}
+
+/// Linux `ieee80211_get_hdrlen_from_skb`: the subframe follows the actual
+/// header (here QoS + HT Control) and its pad; the Order bit is valid.
+fn mt76_amsdu_header_length_follows_ht_control() -> TestResult {
+    let mut session = model(false);
+    let (one, two) = (ethernet(1, 3), ethernet(2, 6));
+    session
+        .backend
+        .packets
+        .push_back(packet_with_ht_control(&one, 3, 7));
+    session
+        .backend
+        .packets
+        .push_back(packet_with_ht_control(&two, 1, 7));
+    if session.receive_ethernet() != Ok(Some(one.clone()))
+        || session.receive_ethernet() != Ok(Some(two.clone()))
+    {
+        return TestResult::Fail("A-MSDU with HT Control rejected or misparsed");
+    }
+    // Subframes of one MPDU repeat one header: an HT Control mismatch
+    // invalidates the burst.
+    session
+        .backend
+        .packets
+        .push_back(packet_with_ht_control(&one, 3, 8));
+    session
+        .backend
+        .packets
+        .push_back(packet(&two, false, 0, 1, 8));
+    if session.receive_ethernet() != Ok(None) {
+        return TestResult::Fail("subframes with different headers composed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/ht_receive",
+    mt76_amsdu_header_length_follows_ht_control
 );
 
 fn mt76_amsdu_key_cancellation_teardown_and_reset_close_received_ownership() -> TestResult {

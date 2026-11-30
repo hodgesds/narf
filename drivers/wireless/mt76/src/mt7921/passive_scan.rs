@@ -6,6 +6,8 @@ use super::{station::Command, *};
 mod associated;
 #[path = "connac3_scan.rs"]
 mod connac3;
+#[path = "rx_drop.rs"]
+pub(super) mod rx_drop;
 pub(super) fn occupied_domain(
     info: RadioInfo,
     permission: crate::mt7921::association::TxPermission,
@@ -184,11 +186,28 @@ pub(super) struct NativeRx<'a> {
     pub rcpi: Option<u32>,
 }
 
+/// The station descriptor decoder of this chip generation: CONNAC3
+/// (MT7925) or CONNAC2 (MT7921/MT7922). The RXD1/RXD2 bit layouts differ;
+/// a CONNAC2 decode of an MT7925 descriptor rejects every frame.
 pub(super) fn station_rx(packet: &[u8], modern: bool) -> Option<NativeRx<'_>> {
     if modern {
         connac3::station_rx(packet)
     } else {
         rx_native_with_amsdu(packet)
+    }
+}
+
+/// `station_rx` for the station's own receive path: a rejected descriptor
+/// is counted in `rx_drop`.
+pub(super) fn station_rx_counted(packet: &[u8], modern: bool) -> Option<NativeRx<'_>> {
+    if modern {
+        connac3::station_rx_counted(packet)
+    } else {
+        let native = rx_native_with_amsdu(packet);
+        if native.is_none() {
+            rx_drop::count(rx_drop::Reason::Descriptor, packet, false);
+        }
+        native
     }
 }
 
