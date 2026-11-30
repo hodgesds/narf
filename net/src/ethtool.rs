@@ -69,9 +69,12 @@ pub fn request_size(header: &[u8]) -> nic::Result<usize> {
         0x37 => u64::from_ne_bytes(header[8..16].try_into().unwrap()).count_ones() as usize * 4,
         0x3a => (get(header, 4) as usize).checked_mul(16).ok_or(22)?,
         0x3b => (get(header, 4) as usize).checked_mul(8).ok_or(22)?,
+        // RSS sizes are per driver (`SettingsBounds`); the request is
+        // only bounded here, the exact sizes are checked against the
+        // driver when the command runs.
         0x38 | 0x39 => {
             let size = get(header, 4) as usize;
-            if size > 128 {
+            if size > RSS_INDIR_MAX {
                 return Err(22);
             }
             size.checked_mul(4).ok_or(22)?
@@ -79,7 +82,7 @@ pub fn request_size(header: &[u8]) -> nic::Result<usize> {
         0x46 | 0x47 => {
             let indir = get(header, 8);
             let key = get(header, 12);
-            if (indir != u32::MAX && indir > 128) || key > 40 {
+            if (indir != u32::MAX && indir as usize > RSS_INDIR_MAX) || key as usize > RSS_KEY_MAX {
                 return Err(22);
             }
             (if indir == u32::MAX {
@@ -104,11 +107,23 @@ pub fn request_size(header: &[u8]) -> nic::Result<usize> {
     }
     Ok(total)
 }
+/// Largest RSS indirection table any driver may report.
+const RSS_INDIR_MAX: usize = 4096;
+/// Largest RSS hash key any driver may report.
+const RSS_KEY_MAX: usize = 256;
+/// Legacy (`ethtool_cmd` / `ethtool_eee`, low 32 link-mode bits) mask.
 fn legacy_modes(bits: u32) -> u32 {
-    (bits & 15) | ((bits & 16) << 1)
+    nic::link_modes_to_ethtool(bits) as u32
 }
 fn native_modes(bits: u32) -> u32 {
-    (bits & 15) | ((bits >> 1) & 16)
+    nic::link_modes_from_ethtool(u64::from(bits))
+}
+/// Legacy EEE masks carry only the EEE-capable BASE-T modes.
+fn legacy_eee(bits: u32) -> u32 {
+    legacy_modes(bits & nic::LINK_EEE_MODES)
+}
+const fn mode_bit(bit: u32) -> u64 {
+    1u64 << bit
 }
 
 pub fn execute(name: &str, b: &mut [u8]) -> nic::Result<()> {
@@ -358,9 +373,25 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
             _ => {}
         }
         let mut s = driver.settings()?;
+        let bounds = driver.bounds();
         let mut changed = false;
         match cmd {
             0x01 => {
+                if let Ok(ks) = driver.link_ksettings() {
+                    // Linux `ethtool_get_settings`: the ksettings reply
+                    // through `convert_link_ksettings_to_legacy_settings`
+                    // (low 32 link-mode bits).
+                    put(b, 4, ks.supported as u32);
+                    put(b, 8, ks.advertising as u32);
+                    let speed = ks.speed_mbps.unwrap_or(u32::MAX);
+                    b[12..14].copy_from_slice(&(speed as u16).to_ne_bytes());
+                    b[14] = ks.full_duplex.map_or(0xff, u8::from);
+                    b[15] = ks.port;
+                    b[18] = u8::from(ks.autoneg);
+                    b[28..30].copy_from_slice(&((speed >> 16) as u16).to_ne_bytes());
+                    put(b, 32, ks.lp_advertising as u32);
+                    return Ok(());
+                }
                 let link = crate::iface::lookup(name).ok_or(19)?;
                 put(b, 4, legacy_modes(driver.supported_link_modes()) | (1 << 6));
                 put(b, 8, legacy_modes(s.link.advertised));
@@ -371,8 +402,11 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 b[28..30].copy_from_slice(&((speed >> 16) as u16).to_ne_bytes());
             }
             0x02 => {
+                // Modes the device cannot run are ignored, as
+                // `igc_ethtool_set_link_ksettings` / Atlantic
+                // `aq_nic_set_link_ksettings` ignore them.
                 s.link = LinkSettings {
-                    advertised: native_modes(get(b, 8)),
+                    advertised: native_modes(get(b, 8)) & driver.supported_link_modes(),
                     autoneg: b[18] != 0,
                     speed_mbps: u32::from(u16::from_ne_bytes(b[12..14].try_into().unwrap()))
                         | (u32::from(u16::from_ne_bytes(b[28..30].try_into().unwrap())) << 16),
@@ -381,7 +415,7 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 changed = true;
             }
             0x05 => {
-                put(b, 4, 0x2f);
+                put(b, 4, bounds.wake_modes);
                 put(b, 8, s.wake);
             }
             0x06 => {
@@ -405,13 +439,20 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
             }
             0x10 => {
                 b[4..].fill(0);
-                put(b, 4, 4096);
-                put(b, 16, 4096);
+                put(b, 4, bounds.rx_ring.max);
+                put(b, 16, bounds.tx_ring.max);
                 put(b, 20, s.rx_entries);
                 put(b, 32, s.tx_entries);
             }
             0x11 => {
-                if get(b, 24) != 0 || get(b, 28) != 0 {
+                // Linux `ethtool_set_ringparam`: anything above the
+                // reported maxima (mini / jumbo maxima are 0) is -EINVAL
+                // before the driver runs.
+                if get(b, 24) != 0
+                    || get(b, 28) != 0
+                    || get(b, 20) > bounds.rx_ring.max
+                    || get(b, 32) > bounds.tx_ring.max
+                {
                     return Err(22);
                 }
                 s.rx_entries = get(b, 20);
@@ -432,69 +473,72 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 changed = true;
             }
             0x3c => {
+                // A driver without `get_channels` (Atlantic) reports no
+                // `other_channels` bound: -EOPNOTSUPP like Linux.
+                let other = bounds.other_channels.ok_or(95)?;
                 b[4..].fill(0);
-                put(b, 12, 1);
-                put(b, 16, 4);
-                put(b, 28, 1);
+                put(b, 12, other);
+                put(b, 16, u32::from(bounds.max_queues));
+                put(b, 28, other);
                 put(b, 32, u32::from(s.channels));
             }
             0x3d => {
                 // Linux igc_ethtool_set_channels: no separate rx/tx vectors,
                 // and other_count must stay NON_Q_VECTORS (1).
-                if [20, 24].iter().any(|i| get(b, *i) != 0) || get(b, 28) != 1 {
+                let other = bounds.other_channels.ok_or(95)?;
+                if [20, 24].iter().any(|i| get(b, *i) != 0) || get(b, 28) != other {
                     return Err(22);
                 }
                 let count = get(b, 32);
-                if count == 0 || count > 4 {
+                if count == 0 || count > u32::from(bounds.max_queues) {
                     return Err(22);
                 }
                 s.channels = count as u16;
-                s.rss = crate::rss::RssConfig::standard(count as usize, 128);
+                s.rss = crate::rss::RssConfig::standard(
+                    count as usize,
+                    usize::from(bounds.rss_indirection_len),
+                );
                 changed = true;
             }
             0x44 => {
                 b[4..].fill(0);
                 let status = driver.eee_status()?;
-                put(b, 4, legacy_modes(driver.supported_link_modes()) & 0x28);
-                put(b, 8, legacy_modes(status.advertised) & 0x28);
-                put(b, 12, legacy_modes(status.partner) & 0x28);
+                put(b, 4, legacy_eee(driver.eee_supported()));
+                put(b, 8, legacy_eee(status.advertised));
+                put(b, 12, legacy_eee(status.partner));
                 put(b, 16, u32::from(status.active));
                 put(b, 20, u32::from(s.eee));
                 put(b, 24, u32::from(status.tx_lpi));
             }
             0x45 => {
-                // Linux igc_ethtool_set_eee: while EEE is enabled, tx-lpi
-                // cannot change and the LPI timer is not implemented; while
-                // it is disabled, a set that does not enable EEE is rejected.
+                // The admission rule is the driver's (`check_eee`; the
+                // default is igc_ethtool_set_eee).
                 let enabled = get(b, 20) != 0;
                 let tx_lpi = get(b, 24) != 0;
                 let timer = get(b, 28);
-                if s.eee {
-                    let current_lpi = driver.eee_status().map(|st| st.tx_lpi).unwrap_or(false);
-                    if tx_lpi != current_lpi || timer != 0 {
-                        return Err(22);
-                    }
-                } else if !enabled {
-                    return Err(22);
-                }
+                driver.check_eee(s.eee, enabled, tx_lpi, timer)?;
                 s.eee = enabled;
                 changed = true;
             }
             0x38 | 0x39 => {
                 // Legacy RXFH indirection (struct ethtool_rxfh_indir: cmd,
                 // size, then size u32 queue indices). A GET with size 0
-                // reports the table size (128) with no entries.
+                // reports the table size with no entries.
                 let size = get(b, 4) as usize;
+                let table = s.rss.indirection.len();
                 if cmd == 0x38 {
-                    put(b, 4, 128);
+                    if size > table {
+                        return Err(22);
+                    }
+                    put(b, 4, table as u32);
                     for i in 0..size {
                         put(b, 8 + i * 4, u32::from(s.rss.indirection[i]));
                     }
                 } else {
-                    if size != 128 {
+                    if size != table {
                         return Err(22);
                     }
-                    for i in 0..128 {
+                    for i in 0..table {
                         let q = get(b, 8 + i * 4);
                         if q >= u32::from(s.channels) {
                             return Err(22);
@@ -510,19 +554,22 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 }
                 let n = get(b, 8);
                 let k = get(b, 12);
+                let table = s.rss.indirection.len();
+                let key = s.rss.key.len();
                 let entries = if n == u32::MAX { 0 } else { n as usize };
-                if (n != 0 && n != u32::MAX && n != 128) || (k != 0 && k != 40) {
+                if (n != 0 && n != u32::MAX && n as usize != table) || (k != 0 && k as usize != key)
+                {
                     return Err(22);
                 }
                 if cmd == 0x46 {
-                    put(b, 8, 128);
-                    put(b, 12, 40);
+                    put(b, 8, table as u32);
+                    put(b, 12, key as u32);
                     b[16] = 1;
                     for i in 0..entries {
                         put(b, 24 + i * 4, u32::from(s.rss.indirection[i]));
                     }
                     if k != 0 {
-                        b[24 + entries * 4..24 + entries * 4 + 40].copy_from_slice(&s.rss.key);
+                        b[24 + entries * 4..24 + entries * 4 + key].copy_from_slice(&s.rss.key);
                     }
                 } else {
                     for i in 0..entries {
@@ -535,7 +582,7 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                     if k != 0 {
                         s.rss
                             .key
-                            .copy_from_slice(&b[24 + entries * 4..24 + entries * 4 + 40]);
+                            .copy_from_slice(&b[24 + entries * 4..24 + entries * 4 + key]);
                     }
                     changed = true;
                 }
@@ -552,62 +599,81 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                     b[15] = (-2i8) as u8;
                     return Ok(());
                 }
+                let put_mask = |b: &mut [u8], at: usize, v: u64| {
+                    put(b, at, v as u32);
+                    put(b, at + 4, (v >> 32) as u32);
+                };
+                let mask =
+                    |b: &[u8], at: usize| u64::from(get(b, at)) | (u64::from(get(b, at + 4)) << 32);
+                let autoneg = mode_bit(nic::ETHTOOL_LINK_MODE_AUTONEG);
+                let tp = mode_bit(nic::ETHTOOL_LINK_MODE_TP);
+                let pause = mode_bit(nic::ETHTOOL_LINK_MODE_PAUSE);
+                let asym = mode_bit(nic::ETHTOOL_LINK_MODE_ASYM_PAUSE);
+                let reported = driver.link_ksettings();
                 if cmd == 0x4c {
+                    if let Ok(ks) = reported {
+                        put(b, 4, ks.speed_mbps.unwrap_or(u32::MAX));
+                        b[8] = ks.full_duplex.map_or(0xff, u8::from);
+                        b[9] = ks.port;
+                        b[11] = u8::from(ks.autoneg);
+                        put_mask(b, 48, ks.supported);
+                        put_mask(b, 56, ks.advertising);
+                        put_mask(b, 64, ks.lp_advertising);
+                        return Ok(());
+                    }
                     let link = crate::iface::lookup(name).ok_or(19)?;
                     put(b, 4, link.speed_mbps.unwrap_or(u32::MAX));
                     b[8] = u8::from(link.duplex == Some(crate::iface::LinkDuplex::Full));
                     b[11] = u8::from(s.link.autoneg);
-                    // ksettings word 0: speed bits (native bit 4 is
-                    // 1000baseT_Full, ksettings bit 5), Autoneg (6), TP (7),
-                    // Pause (13). Word 1 bit 15 is 2500baseT_Full.
+                    // Supported: the driver's speeds plus Autoneg, TP and
+                    // Pause (igc_ethtool_get_link_ksettings).
                     let supported = driver.supported_link_modes();
-                    put(
+                    put_mask(
                         b,
                         48,
-                        legacy_modes(supported) | (1 << 6) | (1 << 7) | (1 << 13),
+                        nic::link_modes_to_ethtool(supported) | autoneg | tp | pause,
                     );
-                    put(b, 52, if supported & 0x20 != 0 { 1 << 15 } else { 0 });
                     // Advertising: TP always; speeds, Autoneg and
                     // Pause/Asym_Pause only while autoneg is on (Linux
                     // igc_ethtool_get_link_ksettings). Pause follows the
                     // flow-control mode: full -> Pause, rx-only -> Pause +
                     // Asym_Pause, tx-only -> Asym_Pause.
-                    let mut adv_w0 = 1 << 7;
-                    let mut adv_w1 = 0;
+                    let mut adv = tp;
                     if s.link.autoneg {
-                        adv_w0 |= (1 << 6) | legacy_modes(s.link.advertised);
-                        if s.link.advertised & 0x20 != 0 {
-                            adv_w1 |= 1 << 15;
-                        }
+                        adv |= autoneg | nic::link_modes_to_ethtool(s.link.advertised);
                         match (s.pause.rx, s.pause.tx) {
-                            (true, true) => adv_w0 |= 1 << 13,
-                            (true, false) => adv_w0 |= (1 << 13) | (1 << 14),
-                            (false, true) => adv_w0 |= 1 << 14,
+                            (true, true) => adv |= pause,
+                            (true, false) => adv |= pause | asym,
+                            (false, true) => adv |= asym,
                             (false, false) => {}
                         }
                     }
-                    put(b, 56, adv_w0);
-                    put(b, 60, adv_w1);
-                    put(b, 64, 0);
-                    put(b, 68, 0);
+                    put_mask(b, 56, adv);
+                    put_mask(b, 64, 0);
                 } else {
                     // Advertised modes must be a subset of supported: the
                     // driver's speeds, plus TP / Autoneg / Pause /
                     // Asym_Pause (Linux advertises Asym_Pause although it
                     // is not in the supported mask, so it is allowed here).
-                    let supported = driver.supported_link_modes();
-                    let sup_w0 =
-                        legacy_modes(supported) | (1 << 6) | (1 << 7) | (1 << 13) | (1 << 14);
-                    let sup_w1 = if supported & 0x20 != 0 { 1 << 15 } else { 0 };
-                    if get(b, 56) & !sup_w0 != 0 || get(b, 60) & !sup_w1 != 0 {
+                    let allowed = match reported {
+                        Ok(ks) => ks.supported | autoneg | pause | asym,
+                        Err(_) => {
+                            nic::link_modes_to_ethtool(driver.supported_link_modes())
+                                | autoneg
+                                | tp
+                                | pause
+                                | asym
+                        }
+                    };
+                    let advertising = mask(b, 56);
+                    if advertising & !allowed != 0 {
                         return Err(22);
                     }
                     if b[11] != 0 && b[11] != 1 {
                         return Err(22);
                     }
                     s.link = LinkSettings {
-                        advertised: native_modes(get(b, 56))
-                            | if get(b, 60) & (1 << 15) != 0 { 0x20 } else { 0 },
+                        advertised: nic::link_modes_from_ethtool(advertising),
                         autoneg: b[11] != 0,
                         speed_mbps: get(b, 4),
                         full_duplex: b[8] != 0,

@@ -103,6 +103,40 @@ return ENODEV. Timestamp capability claims come from `NicControl::timestamp_info
 a generic control defaults to software timestamping and never inherits I225 PHC
 capabilities. Link queries require both administrative up and physical carrier.
 
+#### 3.0a Per-driver ethtool hooks (beyond igc)
+
+Every hook below has a default that keeps the igc behaviour above (or
+refuses with -EOPNOTSUPP), so existing implementers need no change.
+
+- **Link modes.** The native bitmap in `LinkSettings::advertised`,
+  `supported_link_modes()`, `eee_supported()` and `EeeStatus` is
+  `LINK_10_HALF`(0) `LINK_10_FULL`(1) `LINK_100_HALF`(2) `LINK_100_FULL`(3)
+  `LINK_1000_FULL`(4) `LINK_2500_FULL`(5) `LINK_5000_FULL`(6)
+  `LINK_10000_FULL`(7) `LINK_1000_HALF`(8). `link_modes_to_ethtool` /
+  `link_modes_from_ethtool` map it onto `ETHTOOL_LINK_MODE_*` bits (0..=5,
+  12, 47, 48); legacy GSET/SSET/GEEE carry the low 32 bits, GLINKSETTINGS
+  and netlink LINKMODES/EEE the full 64. Legacy SSET ignores modes the device
+  cannot run (`igc`/`aq_nic_set_link_ksettings` do).
+- **`link_ksettings() -> LinkKsettings`** (Linux `get_link_ksettings`):
+  supported / advertising / lp_advertising as raw link-mode bits, port
+  (`PORT_TP`/`PORT_FIBRE`), autoneg, speed, duplex — returned verbatim by
+  GLINKSETTINGS, GSET (low 32 bits) and netlink LINKINFO/LINKMODES. The
+  default (`Err(95)`) builds the igc reply from `settings()`. Sets still
+  commit through `set_settings` after the subset check against the reported
+  supported mask (+ Autoneg/Pause/Asym_Pause).
+- **`bounds() -> SettingsBounds`**: max queues, rx/tx `RingBounds`
+  (min/max/multiple, `clamp` = Linux `ALIGN(min(max(n,min),max),mult)`),
+  coalesce max, RSS key and indirection lengths, link / forced-link modes,
+  WoL `supported`, and `other_channels` (`None` = no get/set_channels:
+  GCHANNELS/SCHANNELS -EOPNOTSUPP). The codec reports the ring maxima,
+  refuses SRINGPARAM above them with -EINVAL (Linux core), sizes
+  GRXFHINDIR/GRSSH from the driver's RSS config and reports GWOL
+  `supported`. `Settings::validate_with(&bounds)` is the parameterised
+  check; `validate(queues, gigabit_only)` is the igc wrapper.
+- **EEE**: `eee_supported()` (GEEE `supported`; default the 100/1000-full
+  subset of the link modes) and `check_eee(current, enabled, tx_lpi,
+  timer)` (SEEE admission; default `igc_ethtool_set_eee`).
+
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside
 queue-local recycling. `Frame::tx_timing` carries an optional hardware timestamp

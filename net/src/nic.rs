@@ -6,9 +6,213 @@ use alloc::{string::String, vec::Vec};
 
 pub type Result<T> = core::result::Result<T, i32>;
 
+// ── Native link-mode bitmap ───────────────────────────────────────────────
+//
+// `LinkSettings::advertised`, `NicControl::supported_link_modes`,
+// `NicControl::eee_supported` and `EeeStatus::{advertised, partner}` share
+// this encoding. Bits 0..=5 are the historical igc set; 6..=8 extend it for
+// multi-gig BASE-T (Atlantic `AQ_NIC_RATE_5G` / `_10G`) and the 1000BASE-T
+// half-duplex mode Atlantic A2 reports (`AQ_NIC_RATE_1G_HALF`; the 100/10
+// half modes are bits 2 and 0). The codec maps them onto Linux
+// `ETHTOOL_LINK_MODE_*_BIT` numbers with [`link_modes_to_ethtool`].
+
+/// 10BASE-T half duplex (`ETHTOOL_LINK_MODE_10baseT_Half_BIT`, 0).
+pub const LINK_10_HALF: u32 = 1 << 0;
+/// 10BASE-T full duplex (`ETHTOOL_LINK_MODE_10baseT_Full_BIT`, 1).
+pub const LINK_10_FULL: u32 = 1 << 1;
+/// 100BASE-TX half duplex (`ETHTOOL_LINK_MODE_100baseT_Half_BIT`, 2).
+pub const LINK_100_HALF: u32 = 1 << 2;
+/// 100BASE-TX full duplex (`ETHTOOL_LINK_MODE_100baseT_Full_BIT`, 3).
+pub const LINK_100_FULL: u32 = 1 << 3;
+/// 1000BASE-T full duplex (`ETHTOOL_LINK_MODE_1000baseT_Full_BIT`, 5).
+pub const LINK_1000_FULL: u32 = 1 << 4;
+/// 2.5GBASE-T full duplex (`ETHTOOL_LINK_MODE_2500baseT_Full_BIT`, 47).
+pub const LINK_2500_FULL: u32 = 1 << 5;
+/// 5GBASE-T full duplex (`ETHTOOL_LINK_MODE_5000baseT_Full_BIT`, 48).
+pub const LINK_5000_FULL: u32 = 1 << 6;
+/// 10GBASE-T full duplex (`ETHTOOL_LINK_MODE_10000baseT_Full_BIT`, 12).
+pub const LINK_10000_FULL: u32 = 1 << 7;
+/// 1000BASE-T half duplex (`ETHTOOL_LINK_MODE_1000baseT_Half_BIT`, 4).
+pub const LINK_1000_HALF: u32 = 1 << 8;
+/// Every native link-mode bit.
+pub const LINK_MODES_ALL: u32 = 0x1ff;
+/// The modes EEE (802.3az / 802.3bz) is defined for.
+pub const LINK_EEE_MODES: u32 =
+    LINK_100_FULL | LINK_1000_FULL | LINK_2500_FULL | LINK_5000_FULL | LINK_10000_FULL;
+
+/// `ETHTOOL_LINK_MODE_Autoneg_BIT`.
+pub const ETHTOOL_LINK_MODE_AUTONEG: u32 = 6;
+/// `ETHTOOL_LINK_MODE_TP_BIT`.
+pub const ETHTOOL_LINK_MODE_TP: u32 = 7;
+/// `ETHTOOL_LINK_MODE_FIBRE_BIT`.
+pub const ETHTOOL_LINK_MODE_FIBRE: u32 = 10;
+/// `ETHTOOL_LINK_MODE_Pause_BIT`.
+pub const ETHTOOL_LINK_MODE_PAUSE: u32 = 13;
+/// `ETHTOOL_LINK_MODE_Asym_Pause_BIT`.
+pub const ETHTOOL_LINK_MODE_ASYM_PAUSE: u32 = 14;
+
+/// Native bit → `ETHTOOL_LINK_MODE_*_BIT` number.
+const LINK_MODE_MAP: [(u32, u32); 9] = [
+    (LINK_10_HALF, 0),
+    (LINK_10_FULL, 1),
+    (LINK_100_HALF, 2),
+    (LINK_100_FULL, 3),
+    (LINK_1000_HALF, 4),
+    (LINK_1000_FULL, 5),
+    (LINK_10000_FULL, 12),
+    (LINK_2500_FULL, 47),
+    (LINK_5000_FULL, 48),
+];
+
+/// Native link modes → the first 64 Linux `ETHTOOL_LINK_MODE_*` bits.
+/// The low 32 bits are the legacy `ethtool_cmd` / `ethtool_eee` mask.
+pub const fn link_modes_to_ethtool(native: u32) -> u64 {
+    let mut out = 0u64;
+    let mut i = 0;
+    while i < LINK_MODE_MAP.len() {
+        if native & LINK_MODE_MAP[i].0 != 0 {
+            out |= 1u64 << LINK_MODE_MAP[i].1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Linux link-mode bits → native modes; bits with no native mode drop.
+pub const fn link_modes_from_ethtool(bits: u64) -> u32 {
+    let mut out = 0u32;
+    let mut i = 0;
+    while i < LINK_MODE_MAP.len() {
+        if bits & (1u64 << LINK_MODE_MAP[i].1) != 0 {
+            out |= LINK_MODE_MAP[i].0;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The native mode for a forced `(speed, duplex)`, 0 for none.
+pub const fn link_mode_for_speed(speed_mbps: u32, full_duplex: bool) -> u32 {
+    match (speed_mbps, full_duplex) {
+        (10, false) => LINK_10_HALF,
+        (10, true) => LINK_10_FULL,
+        (100, false) => LINK_100_HALF,
+        (100, true) => LINK_100_FULL,
+        (1000, false) => LINK_1000_HALF,
+        (1000, true) => LINK_1000_FULL,
+        (2500, true) => LINK_2500_FULL,
+        (5000, true) => LINK_5000_FULL,
+        (10000, true) => LINK_10000_FULL,
+        _ => 0,
+    }
+}
+
+/// Driver-reported Linux `ethtool_link_ksettings` (`get_link_ksettings`).
+/// Masks are `ETHTOOL_LINK_MODE_*` bit numbers 0..=63, carried verbatim
+/// to GLINKSETTINGS / GSET / netlink LINKMODES. A driver that reports
+/// its own ksettings (Atlantic `aq_nic_get_link_ksettings`: FIBRE vs TP
+/// port, Pause / Asym_Pause from the current flow control, a real
+/// partner mask) overrides [`NicControl::link_ksettings`]; otherwise the
+/// codec builds the igc-shaped answer from `Settings::link`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkKsettings {
+    pub supported: u64,
+    pub advertising: u64,
+    pub lp_advertising: u64,
+    /// `PORT_TP` (0), `PORT_FIBRE` (3), ...
+    pub port: u8,
+    pub autoneg: bool,
+    /// `None` reports `SPEED_UNKNOWN`.
+    pub speed_mbps: Option<u32>,
+    /// `None` reports `DUPLEX_UNKNOWN`; `Some(true)` is full duplex.
+    pub full_duplex: Option<bool>,
+}
+
+/// Linux `PORT_TP`.
+pub const PORT_TP: u8 = 0;
+/// Linux `PORT_FIBRE`.
+pub const PORT_FIBRE: u8 = 3;
+
+/// One descriptor-ring bound (Linux `aq_hw_caps_s.{rx,tx}ds_{min,max}` +
+/// `AQ_HW_{R,T}XD_MULTIPLE`; igc `IGC_{MIN,MAX}_{R,T}XD` +
+/// `REQ_{R,T}X_DESCRIPTOR_MULTIPLE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingBounds {
+    pub min: u32,
+    pub max: u32,
+    pub multiple: u32,
+}
+impl RingBounds {
+    /// A committed ring size: inside `min..=max` and a whole multiple.
+    pub const fn contains(&self, n: u32) -> bool {
+        n >= self.min && n <= self.max && (self.multiple == 0 || n % self.multiple == 0)
+    }
+    /// Linux `aq_set_ringparam` / `igc_set_ringparam` normalisation:
+    /// `ALIGN(min(max(n, min), max), multiple)`. The ethtool core has
+    /// already refused `n > max` with -EINVAL before a driver sees it.
+    pub const fn clamp(&self, n: u32) -> u32 {
+        let n = if n < self.min { self.min } else { n };
+        let n = if n > self.max { self.max } else { n };
+        if self.multiple == 0 {
+            n
+        } else {
+            n.div_ceil(self.multiple) * self.multiple
+        }
+    }
+}
+
+/// Per-driver limits for [`Settings::validate_with`] and the ethtool codec
+/// (GRINGPARAM maxima, GCHANNELS, RSS sizes, GWOL `supported`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SettingsBounds {
+    /// Combined channels / RSS queues (`max_combined`).
+    pub max_queues: u16,
+    pub rx_ring: RingBounds,
+    pub tx_ring: RingBounds,
+    /// Largest rx/tx usecs (Atlantic `AQ_CFG_INTERRUPT_MODERATION_USEC_MAX`).
+    pub coalesce_max: u32,
+    pub rss_key_len: u16,
+    pub rss_indirection_len: u16,
+    /// Native link modes that may be advertised.
+    pub link_modes: u32,
+    /// Native modes a forced (autoneg off) link may select.
+    pub forced_link_modes: u32,
+    /// igc refuses EEE on a forced link.
+    pub forced_rejects_eee: bool,
+    /// Linux `WAKE_*` bits GWOL reports as `supported` and SWOL accepts.
+    pub wake_modes: u32,
+    /// GCHANNELS `max_other` / required SCHANNELS `other_count`
+    /// (igc `NON_Q_VECTORS` = 1). `None`: the driver has no
+    /// `get_channels` / `set_channels` (Atlantic) and both are -EOPNOTSUPP.
+    pub other_channels: Option<u32>,
+}
+impl SettingsBounds {
+    /// The igc numbers `Settings::validate` always used.
+    pub const fn igc(maximum_queues: u16, gigabit_only: bool) -> Self {
+        let ring = RingBounds {
+            min: 64,
+            max: 4096,
+            multiple: 8,
+        };
+        Self {
+            max_queues: maximum_queues,
+            rx_ring: ring,
+            tx_ring: ring,
+            coalesce_max: 8388,
+            rss_key_len: 40,
+            rss_indirection_len: 128,
+            link_modes: if gigabit_only { 0x1f } else { 0x3f },
+            forced_link_modes: LINK_10_HALF | LINK_10_FULL | LINK_100_HALF | LINK_100_FULL,
+            forced_rejects_eee: true,
+            wake_modes: 0x2f,
+            other_channels: Some(1),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkSettings {
-    /// Bits: 10 half/full, 100 half/full, 1000 full, 2500 full.
+    /// Native link-mode bits (`LINK_*`).
     pub advertised: u32,
     pub autoneg: bool,
     pub speed_mbps: u32,
@@ -46,25 +250,30 @@ pub struct Settings {
     pub wake: u32,
 }
 impl Settings {
+    /// The igc bounds: `validate_with(&SettingsBounds::igc(..))`.
     pub fn validate(&self, maximum_queues: u16, gigabit_only: bool) -> Result<()> {
+        self.validate_with(&SettingsBounds::igc(maximum_queues, gigabit_only))
+    }
+    /// Validate against a driver's own limits; -EINVAL on any violation.
+    pub fn validate_with(&self, b: &SettingsBounds) -> Result<()> {
+        let forced = link_mode_for_speed(self.link.speed_mbps, self.link.full_duplex);
         if self.channels == 0
-            || self.channels > maximum_queues
-            || [self.rx_entries, self.tx_entries]
-                .iter()
-                .any(|n| !(64..=4096).contains(n) || n % 8 != 0)
-            || self.coalesce_us > 8388
-            || self.rss.key.len() != 40
-            || self.rss.indirection.len() != 128
+            || self.channels > b.max_queues
+            || !b.rx_ring.contains(self.rx_entries)
+            || !b.tx_ring.contains(self.tx_entries)
+            || self.coalesce_us > b.coalesce_max
+            || self.rss.key.len() != usize::from(b.rss_key_len)
+            || self.rss.indirection.len() != usize::from(b.rss_indirection_len)
             || self
                 .rss
                 .indirection
                 .iter()
                 .any(|q| u16::from(*q) >= self.channels)
-            || self.link.advertised & !0x3f != 0
-            || (gigabit_only && self.link.advertised & 0x20 != 0)
+            || self.link.advertised & !b.link_modes != 0
             || (self.link.autoneg && self.link.advertised == 0)
-            || (!self.link.autoneg && (!matches!(self.link.speed_mbps, 10 | 100) || self.eee))
-            || self.wake & !0x2f != 0
+            || (!self.link.autoneg
+                && (forced & b.forced_link_modes == 0 || (b.forced_rejects_eee && self.eee)))
+            || self.wake & !b.wake_modes != 0
         {
             return Err(22);
         }
@@ -272,8 +481,53 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     fn nvm_info(&self) -> Result<(u32, u32)> {
         Err(95)
     }
+    /// Native link modes (`LINK_*`) the PHY can run. Atlantic reports
+    /// `aq_hw_caps.link_speed_msk` translated to `LINK_*`.
     fn supported_link_modes(&self) -> u32 {
         0x3f
+    }
+    /// Limits the ethtool codec enforces for this device (ring maxima,
+    /// channel counts, RSS key / indirection sizes, WoL `supported`).
+    /// The default is the igc set with this device's link modes; drivers
+    /// with other hardware limits override it and call
+    /// `Settings::validate_with(&self.bounds())` in `set_settings`.
+    fn bounds(&self) -> SettingsBounds {
+        SettingsBounds {
+            link_modes: self.supported_link_modes(),
+            ..SettingsBounds::igc(4, false)
+        }
+    }
+    /// Linux `get_link_ksettings` with driver-built masks. `Err(95)` (the
+    /// default) makes the codec derive the reply from `settings()` and
+    /// `supported_link_modes()` the way `igc_ethtool_get_link_ksettings`
+    /// does. SLINKSETTINGS / SSET still commit through `set_settings`
+    /// (`Settings::link` carries autoneg, speed, duplex, advertised).
+    fn link_ksettings(&self) -> Result<LinkKsettings> {
+        Err(95)
+    }
+    /// EEE-capable native modes (Linux `ethtool_keee.supported`). Atlantic
+    /// reports the firmware's `get_eee_rate` supported mask
+    /// (`eee_mask_to_ethtool_mask`). The default keeps the igc answer:
+    /// the 100/1000 full-duplex subset of `supported_link_modes()`.
+    fn eee_supported(&self) -> u32 {
+        self.supported_link_modes() & (LINK_100_FULL | LINK_1000_FULL)
+    }
+    /// SEEE admission (`enabled` = requested `eee_enabled`, `current` =
+    /// `Settings::eee`). The default is `igc_ethtool_set_eee`: while EEE
+    /// is on, tx-lpi cannot change and the LPI timer is unsupported;
+    /// while it is off, a set that does not enable it is -EINVAL.
+    /// Atlantic `aq_ethtool_set_eee` accepts every request (override with
+    /// `Ok(())`).
+    fn check_eee(&self, current: bool, enabled: bool, tx_lpi: bool, timer: u32) -> Result<()> {
+        if current {
+            let current_lpi = self.eee_status().map(|st| st.tx_lpi).unwrap_or(false);
+            if tx_lpi != current_lpi || timer != 0 {
+                return Err(22);
+            }
+        } else if !enabled {
+            return Err(22);
+        }
+        Ok(())
     }
     fn nvm(&self, _: u32, _: u32) -> Result<Vec<u8>> {
         Err(95)
@@ -1148,4 +1402,220 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/ethtool", smoke_ethtool_netlink_features_bitsets);
+
+    /// A multi-gig device with Atlantic-shaped limits (`aq_hw_caps_s`:
+    /// 8 queues, 32..=8184 descriptors in multiples of 8, 64-entry RSS
+    /// table, WAKE_MAGIC | WAKE_PHY, no `get_channels`).
+    #[derive(Debug)]
+    struct Multigig(IrqSafeSpinLock<Settings>);
+    fn multigig_bounds() -> SettingsBounds {
+        let ring = RingBounds {
+            min: 32,
+            max: 8184,
+            multiple: 8,
+        };
+        SettingsBounds {
+            max_queues: 8,
+            rx_ring: ring,
+            tx_ring: ring,
+            coalesce_max: 0x1ff * 2,
+            rss_key_len: 40,
+            rss_indirection_len: 64,
+            link_modes: LINK_MODES_ALL,
+            forced_link_modes: LINK_MODES_ALL,
+            forced_rejects_eee: false,
+            wake_modes: 0x21,
+            other_channels: None,
+        }
+    }
+    impl crate::iface::DeviceControl for Multigig {
+        fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
+            Ok(())
+        }
+        fn nic(&self) -> Option<&dyn NicControl> {
+            Some(self)
+        }
+    }
+    impl NicControl for Multigig {
+        fn settings(&self) -> Result<Settings> {
+            Ok(self.0.lock().clone())
+        }
+        fn set_settings(&self, s: Settings) -> Result<()> {
+            s.validate_with(&self.bounds())?;
+            *self.0.lock() = s;
+            Ok(())
+        }
+        fn supported_link_modes(&self) -> u32 {
+            LINK_MODES_ALL
+        }
+        fn bounds(&self) -> SettingsBounds {
+            multigig_bounds()
+        }
+        fn link_ksettings(&self) -> Result<LinkKsettings> {
+            Ok(LinkKsettings {
+                supported: link_modes_to_ethtool(LINK_MODES_ALL)
+                    | (1 << ETHTOOL_LINK_MODE_AUTONEG)
+                    | (1 << ETHTOOL_LINK_MODE_FIBRE),
+                advertising: link_modes_to_ethtool(LINK_10000_FULL | LINK_5000_FULL),
+                lp_advertising: link_modes_to_ethtool(LINK_10000_FULL),
+                port: PORT_FIBRE,
+                autoneg: true,
+                speed_mbps: Some(10000),
+                full_duplex: Some(true),
+            })
+        }
+        fn eee_status(&self) -> Result<EeeStatus> {
+            Ok(EeeStatus {
+                advertised: LINK_10000_FULL | LINK_1000_FULL,
+                partner: LINK_10000_FULL,
+                active: true,
+                tx_lpi: true,
+            })
+        }
+        fn eee_supported(&self) -> u32 {
+            LINK_10000_FULL | LINK_1000_FULL | LINK_100_FULL
+        }
+        fn check_eee(&self, _: bool, _: bool, _: bool, _: u32) -> Result<()> {
+            Ok(())
+        }
+    }
+    fn smoke_ethtool_multigig_link_modes_and_bounds() -> TestResult {
+        // Native ↔ ETHTOOL_LINK_MODE_* mapping.
+        if link_modes_to_ethtool(LINK_MODES_ALL) != 0x3f | (1 << 12) | (1 << 47) | (1 << 48)
+            || link_modes_from_ethtool(link_modes_to_ethtool(LINK_MODES_ALL)) != LINK_MODES_ALL
+            || link_modes_to_ethtool(0x3f) as u32 != 0x2f
+            || link_mode_for_speed(5000, true) != LINK_5000_FULL
+            || link_mode_for_speed(2500, false) != 0
+        {
+            return TestResult::Fail("link-mode mapping wrong");
+        }
+        let b = multigig_bounds();
+        if b.rx_ring.clamp(5) != 32 || b.rx_ring.clamp(33) != 40 || b.rx_ring.clamp(9000) != 8184 {
+            return TestResult::Fail("ring clamp is not ALIGN(min(max(n,min),max))");
+        }
+        let mut s = Settings {
+            rx_entries: 2048,
+            tx_entries: 4096,
+            channels: 8,
+            coalesce_us: 1022,
+            rss: crate::rss::RssConfig::standard(8, 64),
+            link: LinkSettings {
+                advertised: LINK_10000_FULL | LINK_5000_FULL,
+                ..LinkSettings::default()
+            },
+            pause: Pause::default(),
+            eee: false,
+            wake: 0x21,
+        };
+        if s.validate_with(&b).is_err() || s.validate(4, false).is_ok() {
+            return TestResult::Fail("bounds not parameterised");
+        }
+        s.link = LinkSettings {
+            advertised: LINK_10000_FULL,
+            autoneg: false,
+            speed_mbps: 10000,
+            full_duplex: true,
+        };
+        s.eee = true;
+        if s.validate_with(&b).is_err() {
+            return TestResult::Fail("forced 10G rejected under multigig bounds");
+        }
+        s.link.full_duplex = false;
+        if s.validate_with(&b).is_ok() {
+            return TestResult::Fail("forced 10G half duplex accepted");
+        }
+        let name = Interface(crate::iface::register(
+            "multigig%d",
+            [2, 9, 9, 9, 9, 1],
+            send,
+        ));
+        s.link = LinkSettings::default();
+        s.eee = false;
+        crate::iface::set_device_control(&name.0, Arc::new(Multigig(IrqSafeSpinLock::new(s))));
+        // GLINKSETTINGS: driver masks verbatim, FIBRE port, 10G speed.
+        let mut link = alloc::vec![0; 72];
+        put(&mut link, 0, 0x4c);
+        link[15] = 2;
+        if crate::ethtool::execute(&name.0, &mut link).is_err()
+            || get(&link, 4) != 10000
+            || link[8] != 1
+            || link[9] != PORT_FIBRE
+            || get(&link, 48) & (1 << 12) == 0
+            || get(&link, 52) & ((1 << 15) | (1 << 16)) != (1 << 15) | (1 << 16)
+            || get(&link, 56) != 1 << 12
+            || get(&link, 60) != 1 << 16
+            || get(&link, 64) != 1 << 12
+        {
+            return TestResult::Fail("GLINKSETTINGS did not carry driver ksettings");
+        }
+        // SLINKSETTINGS with 5G advertised reaches Settings::link.
+        put(&mut link, 0, 0x4d);
+        put(&mut link, 56, 0);
+        put(&mut link, 60, 1 << 16);
+        link[11] = 1;
+        if crate::ethtool::execute(&name.0, &mut link).is_err() {
+            return TestResult::Fail("SLINKSETTINGS 5G rejected");
+        }
+        // GSET (legacy): low 32 bits, lp_advertising, port.
+        let mut cmd = alloc::vec![0; 44];
+        put(&mut cmd, 0, 0x01);
+        if crate::ethtool::execute(&name.0, &mut cmd).is_err()
+            || get(&cmd, 4) & (1 << 12) == 0
+            || get(&cmd, 32) != 1 << 12
+            || cmd[15] != PORT_FIBRE
+        {
+            return TestResult::Fail("GSET did not carry driver ksettings");
+        }
+        // Rings report the driver maxima; above-max is -EINVAL.
+        let mut ring = alloc::vec![0; 36];
+        put(&mut ring, 0, 0x10);
+        if crate::ethtool::execute(&name.0, &mut ring).is_err()
+            || get(&ring, 4) != 8184
+            || get(&ring, 16) != 8184
+        {
+            return TestResult::Fail("GRINGPARAM maxima not per driver");
+        }
+        put(&mut ring, 0, 0x11);
+        put(&mut ring, 20, 8192);
+        if crate::ethtool::execute(&name.0, &mut ring) != Err(22) {
+            return TestResult::Fail("SRINGPARAM above maximum accepted");
+        }
+        // No get_channels: -EOPNOTSUPP.
+        let mut ch = alloc::vec![0; 36];
+        put(&mut ch, 0, 0x3c);
+        if crate::ethtool::execute(&name.0, &mut ch) != Err(95) {
+            return TestResult::Fail("GCHANNELS answered without a channels bound");
+        }
+        // WoL supported mask and RSS sizes come from the bounds.
+        let mut wol = alloc::vec![0; 20];
+        put(&mut wol, 0, 0x05);
+        if crate::ethtool::execute(&name.0, &mut wol).is_err() || get(&wol, 4) != 0x21 {
+            return TestResult::Fail("GWOL supported not per driver");
+        }
+        let mut indir = alloc::vec![0; 8];
+        put(&mut indir, 0, 0x38);
+        if crate::ethtool::execute(&name.0, &mut indir).is_err() || get(&indir, 4) != 64 {
+            return TestResult::Fail("GRXFHINDIR size not per driver");
+        }
+        let mut rss = alloc::vec![0; 24];
+        put(&mut rss, 0, 0x46);
+        if crate::ethtool::execute(&name.0, &mut rss).is_err()
+            || get(&rss, 8) != 64
+            || get(&rss, 12) != 40
+        {
+            return TestResult::Fail("GRSSH sizes not per driver");
+        }
+        // EEE: 10G is legacy bit 12.
+        let mut eee = alloc::vec![0; 40];
+        put(&mut eee, 0, 0x44);
+        if crate::ethtool::execute(&name.0, &mut eee).is_err()
+            || get(&eee, 4) != (1 << 12) | (1 << 5) | (1 << 3)
+            || get(&eee, 8) != (1 << 12) | (1 << 5)
+            || get(&eee, 12) != 1 << 12
+        {
+            return TestResult::Fail("GEEE multigig masks wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ethtool", smoke_ethtool_multigig_link_modes_and_bounds);
 }

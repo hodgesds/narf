@@ -592,24 +592,30 @@ fn one(
                 push_nla(&mut out, kind, &v[..width]);
             }
             if command == 23 {
+                // The netlink masks are full link-mode bitsets, so the
+                // multi-gig EEE modes the legacy ioctl words cannot carry
+                // (2.5G/5G) come straight from the driver.
                 let names = global_strings(9).unwrap();
-                bitset(
-                    &mut out,
-                    2,
-                    u64::from(get(&b, 8)),
-                    Some(u64::from(get(&b, 4))),
-                    names,
-                    compact,
-                );
-                bitset(&mut out, 3, u64::from(get(&b, 12)), None, names, compact);
+                let (supported, advertised, partner) = nic::with_control(name, |d| {
+                    let status = d.eee_status()?;
+                    let supported = d.eee_supported() & nic::LINK_EEE_MODES;
+                    Ok((
+                        nic::link_modes_to_ethtool(supported),
+                        nic::link_modes_to_ethtool(status.advertised & supported),
+                        nic::link_modes_to_ethtool(status.partner & nic::LINK_EEE_MODES),
+                    ))
+                })?;
+                bitset(&mut out, 2, advertised, Some(supported), names, compact);
+                bitset(&mut out, 3, partner, None, names, compact);
             }
         }
     } else {
         match command {
             2 => {
-                wire(name, 0x4c)?;
-                push_nla(&mut out, 2, &[0]);
-            } // PORT_TP
+                // ETHTOOL_A_LINKINFO_PORT from the ksettings `port` byte.
+                let b = wire(name, 0x4c)?;
+                push_nla(&mut out, 2, &[b[9]]);
+            }
             4 | 5 => {
                 let mut b = wire(name, 0x4c)?;
                 if set {
