@@ -22,7 +22,7 @@ path = "src/lib.rs"
 [features]
 default = ["builtin"]
 builtin = [
-    "dep:narf-drivers-net-core", "dep:narf-arch", "dep:narf-bus",
+    "dep:narf-drivers-net-core", "dep:narf-acpi", "dep:narf-aml", "dep:narf-arch", "dep:narf-bus",
     "dep:narf-capabilities", "dep:narf-console", "dep:narf-driver-runtime",
     "dep:narf-drivers", "dep:narf-firmware", "dep:narf-interrupts",
     "dep:narf-io", "dep:narf-ipc", "dep:narf-kernel-test", "dep:narf-lib",
@@ -33,6 +33,8 @@ module = []
 [dependencies]
 narf-driver-macros = { path = "../../../driver-macros" }
 narf-drivers-net-core = { path = "../core", optional = true }
+narf-acpi         = { path = "../../../acpi", optional = true }
+narf-aml          = { path = "../../../aml", optional = true }
 narf-arch         = { path = "../../../arch", optional = true }
 narf-bus          = { path = "../../../bus", optional = true }
 narf-capabilities = { path = "../../../capabilities", optional = true }

@@ -13,7 +13,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_driver_runtime::{BusDevice, BusDeviceCap, Cap, Lock as IrqSafeSpinLock, Write};
 
@@ -26,9 +26,10 @@ use crate::hw::{
     AQ_DEVICE_ID_AQC113C, AQ_DEVICE_ID_AQC113CA, AQ_DEVICE_ID_AQC113CS, AQ_DEVICE_ID_AQC113DEV,
     AQ_DEVICE_ID_AQC114CS, AQ_DEVICE_ID_AQC115C, AQ_DEVICE_ID_AQC116C, AQ_DEVICE_ID_D100,
     AQ_DEVICE_ID_D107, AQ_DEVICE_ID_D108, AQ_DEVICE_ID_D109, AQ_HWREV_1, AQ_HWREV_2, AQ_HWREV_ANY,
-    AQ_HW_IRQ_MSIX, AQ_HW_MEDIA_TYPE_FIBRE, AQ_HW_MEDIA_TYPE_TP, AQ_HW_PTP_IRQS,
-    AQ_HW_SERVICE_IRQS, AQ_NIC_QUIRK_BAD_PTP, AQ_NIC_RATE_100M, AQ_NIC_RATE_10G, AQ_NIC_RATE_10M,
-    AQ_NIC_RATE_1G, AQ_NIC_RATE_2G5, AQ_NIC_RATE_5G, IFF_UNICAST_FLT, PCI_VENDOR_ID_AQUANTIA,
+    AQ_HW_IRQ_INTX, AQ_HW_IRQ_MSI, AQ_HW_IRQ_MSIX, AQ_HW_MEDIA_TYPE_FIBRE, AQ_HW_MEDIA_TYPE_TP,
+    AQ_HW_PTP_IRQS, AQ_HW_SERVICE_IRQS, AQ_NIC_QUIRK_BAD_PTP, AQ_NIC_RATE_100M, AQ_NIC_RATE_10G,
+    AQ_NIC_RATE_10M, AQ_NIC_RATE_1G, AQ_NIC_RATE_2G5, AQ_NIC_RATE_5G, IFF_UNICAST_FLT,
+    PCI_VENDOR_ID_AQUANTIA,
 };
 use crate::hw_atl::a0::HW_ATL_OPS_A0;
 use crate::hw_atl::a0_internal::*;
@@ -553,34 +554,83 @@ pub const fn aq_itr_params() -> (u32, u16, u16) {
 
 // ── the PCI function ────────────────────────────────────────────────
 
-/// `self->pdev` plus the MSI-X state `pci_alloc_irq_vectors` keeps.
+/// `self->pdev` plus the interrupt state `pci_alloc_irq_vectors` keeps
+/// (`pdev->msix_enabled` / `pdev->msi_enabled`, `pci_irq_vector`).
 pub struct AqPciDev {
     pub device: BusDevice,
     pub cap: Cap<BusDeviceCap, Write>,
-    /// The MSI-X table once vectors are allocated.
+    /// The MSI-X table once vectors are allocated (`pdev->msix_enabled`).
     pub msix: IrqSafeSpinLock<Option<narf_bus::MsixTable>>,
-    /// IDT vector of MSI-X entry `i` (`pci_irq_vector(pdev, i)`).
+    /// The MSI capability once enabled (`pdev->msi_enabled`).
+    pub msi: IrqSafeSpinLock<Option<narf_bus::msi::MsiConfig>>,
+    /// IDT vector of interrupt `i` (`pci_irq_vector(pdev, i)`); one
+    /// entry, the routed INTx line, when neither MSI-X nor MSI is on.
     pub vectors: IrqSafeSpinLock<Vec<u8>>,
+    /// `request_irq` / `free_irq` generation per interrupt index: a
+    /// handler task exits once its index's generation moved.
+    irq_gen: [AtomicU32; 32],
+}
+
+impl AqPciDev {
+    /// A PCI function with no interrupt allocated yet.
+    pub fn new(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Self {
+        Self {
+            device,
+            cap,
+            msix: IrqSafeSpinLock::new(None),
+            msi: IrqSafeSpinLock::new(None),
+            vectors: IrqSafeSpinLock::new(Vec::new()),
+            irq_gen: [const { AtomicU32::new(0) }; 32],
+        }
+    }
+
+    /// `pdev->msix_enabled`.
+    pub fn msix_enabled(&self) -> bool {
+        self.msix.lock().is_some()
+    }
+
+    /// `pdev->msi_enabled`.
+    pub fn msi_enabled(&self) -> bool {
+        self.msi.lock().is_some()
+    }
+
+    /// `pci_irq_vector(pdev, nr)`: the IDT vector of interrupt `nr`
+    /// (INTx has only `nr == 0`).
+    pub fn pci_irq_vector(&self, nr: u32) -> Option<u8> {
+        self.vectors.lock().get(nr as usize).copied()
+    }
 }
 
 impl core::fmt::Debug for AqPciDev {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AqPciDev")
             .field("device", &self.device)
+            .field("msix", &self.msix_enabled())
+            .field("msi", &self.msi_enabled())
             .field("vectors", &*self.vectors.lock())
             .finish_non_exhaustive()
     }
 }
 
-/// `aq_pci_func_get_irq_type`: MSI-X when enabled, MSI, else INTx.
-/// NARF does not allocate vectors at probe yet; the chip keeps being
-/// programmed for single-vector MSI-X (the pre-restructure value) and
-/// the datapath runs in polling mode (see `aq_nic_cfg_start`).
-pub fn aq_pci_func_get_irq_type(_nic: &AqNic) -> u32 {
-    AQ_HW_IRQ_MSIX
+/// `aq_pci_func_get_irq_type`: MSI-X when enabled, MSI, else INTx. A
+/// fixture NIC with no PCI function keeps the single-vector MSI-X
+/// programming the chip had before vectors were allocated at probe.
+pub fn aq_pci_func_get_irq_type(nic: &AqNic) -> u32 {
+    let Some(p) = nic.pdev.as_ref() else {
+        return AQ_HW_IRQ_MSIX;
+    };
+    if p.msix_enabled() {
+        return AQ_HW_IRQ_MSIX;
+    }
+    if p.msi_enabled() {
+        return AQ_HW_IRQ_MSI;
+    }
+    AQ_HW_IRQ_INTX
 }
 
-/// Whether IRQ vectors are wired for the datapath.
+/// Whether any interrupt line is wired for the datapath. Without one
+/// (no MSI-X / MSI and no routable INTx) NARF runs the Linux polling
+/// mode (`cfg->is_polling`) where Linux would have failed the probe.
 pub fn irq_vectors_wired(nic: &AqNic) -> bool {
     nic.pdev
         .as_ref()
@@ -597,70 +647,24 @@ pub fn pci_device_is_present(nic: &AqNic) -> bool {
     }
 }
 
-/// `aq_pci_func_alloc_irq` for vector `i`: an async task waits on the
-/// vector's IRQ and runs the vector's NAPI poll (`aq_vec_isr`).
-pub fn aq_pci_func_alloc_irq(nic: &Arc<AqNic>, i: u32) -> AqResult {
-    let Some(p) = nic.pdev.as_ref() else {
-        return Err(NicError::NotSupported);
-    };
-    let Some(&v) = p.vectors.lock().get(i as usize) else {
-        return Err(NicError::NoSpace);
-    };
-    nic.lock().msix_entry_mask |= 1 << i;
-    let n = nic.clone();
-    narf_scheduler::spawn(async move {
-        loop {
-            narf_driver_runtime::wait_for_irq(v).await;
-            if n.lock().msix_entry_mask & (1 << i) == 0 {
-                break;
-            }
-            n.aq_vec_irq(i as usize);
-        }
-    });
-    Ok(())
-}
+// ── pci_alloc_irq_vectors ───────────────────────────────────────────
 
-/// The link-status IRQ (`request_threaded_irq(..., aq_linkstate_threaded_isr)`).
-pub fn aq_pci_func_alloc_link_irq(nic: &Arc<AqNic>, link_irq_vec: u32) -> AqResult {
-    let Some(p) = nic.pdev.as_ref() else {
-        return Err(NicError::NotSupported);
-    };
-    let Some(&v) = p.vectors.lock().get(link_irq_vec as usize) else {
-        return Err(NicError::NoSpace);
-    };
-    nic.lock().msix_entry_mask |= 1 << link_irq_vec;
-    let n = nic.clone();
-    narf_scheduler::spawn(async move {
-        loop {
-            narf_driver_runtime::wait_for_irq(v).await;
-            if n.lock().msix_entry_mask & (1 << link_irq_vec) == 0 {
-                break;
-            }
-            n.aq_linkstate_isr();
-        }
-    });
-    Ok(())
-}
-
-/// `aq_pci_func_free_irqs`: drop every requested vector (their tasks
-/// exit on the next wake).
-pub fn aq_pci_func_free_irqs(_nic: &AqNic, inner: &mut AqNicInner) {
-    inner.msix_entry_mask = 0;
-}
-
-/// `pci_alloc_irq_vectors(pdev, 1, numvecs, PCI_IRQ_ALL_TYPES)` with
-/// `numvecs = min(AQ_CFG_VECS_DEF, msix_irqs, cpus) + PTP + service`
-/// (MSI-X only). Not called at probe yet (lane life / data wire it).
-pub fn aq_pci_alloc_irq_vectors(p: &AqPciDev, caps: &AqHwCaps) -> AqResult<u32> {
-    let cpus = narf_lib::smp::online_count().max(1);
-    let mut numvecs = core::cmp::min(AQ_CFG_VECS_DEF, u32::from(caps.msix_irqs));
-    numvecs = core::cmp::min(numvecs, cpus);
-    numvecs += AQ_HW_PTP_IRQS + AQ_HW_SERVICE_IRQS;
-    let mut table = narf_bus::enable_msix(&p.cap, &p.device).map_err(|_| NicError::MsixSetup)?;
-    // SAFETY: x2APIC is online by Stage-4 boot.
+/// `pci_enable_msix_range(pdev, min_vecs, max_vecs)`: as many MSI-X
+/// entries as the table and the vector allocator give, up to
+/// `max_vecs`, each delivered to the probing CPU (Linux only sets an
+/// affinity *hint*, `irq_update_affinity_hint`), then the global
+/// enable. `None` below `min_vecs`.
+fn pci_enable_msix_range(p: &AqPciDev, min_vecs: u32, max_vecs: u32) -> Option<u32> {
+    let mut table = narf_bus::enable_msix(&p.cap, &p.device).ok()?;
+    let nvec = core::cmp::min(max_vecs, u32::from(table.size()));
+    if nvec < min_vecs {
+        return None;
+    }
+    // SAFETY: interrupt delivery is set up by Stage-4 boot; reading the
+    // current CPU's target id has no side effect.
     let target = unsafe { narf_interrupts::current_cpu_target_id() };
-    let mut vecs = Vec::new();
-    for i in 0..numvecs {
+    let mut vecs: Vec<u8> = Vec::new();
+    for i in 0..nvec {
         if table.alloc_vector().is_none() {
             break;
         }
@@ -669,19 +673,277 @@ pub fn aq_pci_alloc_irq_vectors(p: &AqPciDev, caps: &AqHwCaps) -> AqResult<u32> 
         };
         // SAFETY: the probe owns the function's MSI-X table.
         if unsafe { table.program_vector(i as u16, target, v) }.is_err() {
+            let _ = narf_interrupts::vector::free(v);
             break;
         }
         vecs.push(v);
     }
-    if vecs.is_empty() {
-        return Err(NicError::MsixSetup);
+    let release = |vecs: &[u8]| {
+        for &v in vecs {
+            let _ = narf_interrupts::vector::free(v);
+        }
+    };
+    if (vecs.len() as u32) < min_vecs {
+        release(&vecs);
+        return None;
     }
     // SAFETY: as above.
-    unsafe { table.enable() }.map_err(|_| NicError::MsixSetup)?;
+    if unsafe { table.enable() }.is_err() {
+        release(&vecs);
+        return None;
+    }
     let n = vecs.len() as u32;
     *p.vectors.lock() = vecs;
     *p.msix.lock() = Some(table);
-    Ok(n)
+    Some(n)
+}
+
+/// `pci_enable_msi_range(pdev, min_vecs, max_vecs)`: the largest power
+/// of two the MSI capability offers up to `max_vecs`, as one aligned
+/// block of vectors (multi-message MSI substitutes the index into the
+/// low message-data bits).
+fn pci_enable_msi_range(p: &AqPciDev, min_vecs: u32, max_vecs: u32) -> Option<u32> {
+    let probe = narf_bus::msi::enable_msi(&p.cap, &p.device, 1).ok()?;
+    let nvec = core::cmp::min(max_vecs, u32::from(probe.vectors_supported()));
+    if nvec < min_vecs {
+        return None;
+    }
+    let mut cfg = narf_bus::msi::enable_msi(&p.cap, &p.device, nvec as u16).ok()?;
+    let n = cfg.vectors_enabled() as u8;
+    let base = narf_interrupts::vector::alloc_block_aligned(n, n).ok()?;
+    let release = || {
+        for v in base..base + n {
+            let _ = narf_interrupts::vector::free(v);
+        }
+    };
+    // SAFETY: interrupt delivery is set up by Stage-4 boot.
+    let target = unsafe { narf_interrupts::current_cpu_target_id() };
+    // SAFETY: the probe owns the function's configuration space.
+    if unsafe { narf_bus::msi::program_msi(&mut cfg, target, base) }.is_err() {
+        release();
+        return None;
+    }
+    // SAFETY: as above.
+    if unsafe { narf_bus::msi::enable(&cfg) }.is_err() {
+        release();
+        return None;
+    }
+    *p.vectors.lock() = (base..base + n).collect();
+    *p.msi.lock() = Some(cfg);
+    Some(u32::from(n))
+}
+
+/// The legacy INTx line (`pdev->irq`): the interrupt pin through the
+/// ACPI `_PRT` to a GSI, routed level / active-low through the IOAPIC.
+#[cfg(target_arch = "x86_64")]
+fn pci_intx_vector(p: &AqPciDev) -> Option<u8> {
+    let pin = narf_bus::pci::read_intx_pin(&p.cap, &p.device).ok()?;
+    if pin == 0 || pin > 4 {
+        return None;
+    }
+    let slot = match p.device.kind {
+        narf_bus::BusKind::Pcie { addr, .. } => addr.device,
+        _ => return None,
+    };
+    let route = narf_aml::irq_routing::route_for("\\_SB.PCI0", slot, pin - 1)?;
+    if route.entry.source.is_some() {
+        // A named link device: its current GSI needs `_CRS`.
+        return None;
+    }
+    let v = narf_interrupts::vector::alloc().ok()?;
+    // SAFETY: the vector is reserved above; this only programs the
+    // IOAPIC redirection entry for the function's GSI.
+    let ok = unsafe {
+        narf_acpi::ioapic::route_gsi_to_vector(
+            route.entry.source_index,
+            v,
+            0,
+            narf_acpi::ioapic::POLARITY_LOW | narf_acpi::ioapic::TRIGGER_LEVEL,
+        )
+    };
+    if !ok {
+        let _ = narf_interrupts::vector::free(v);
+        return None;
+    }
+    Some(v)
+}
+
+/// The legacy INTx line — no INTx router outside x86_64.
+#[cfg(not(target_arch = "x86_64"))]
+fn pci_intx_vector(_p: &AqPciDev) -> Option<u8> {
+    None
+}
+
+/// `pci_alloc_irq_vectors(pdev, min_vecs, max_vecs, PCI_IRQ_ALL_TYPES)`:
+/// MSI-X, else MSI, else the INTx line (`pci_intx(dev, 1)`, one vector,
+/// only when `min_vecs == 1`). `-ENOSPC` when none comes up.
+pub fn pci_alloc_irq_vectors(p: &AqPciDev, min_vecs: u32, max_vecs: u32) -> AqResult<u32> {
+    if let Some(n) = pci_enable_msix_range(p, min_vecs, max_vecs) {
+        return Ok(n);
+    }
+    if let Some(n) = pci_enable_msi_range(p, min_vecs, max_vecs) {
+        return Ok(n);
+    }
+    if min_vecs == 1 {
+        if let Some(v) = pci_intx_vector(p) {
+            // pci_intx(dev, 1): let the function assert INTx again.
+            let _ =
+                narf_bus::pci::clear_command(&p.cap, &p.device, narf_bus::pci::cmd::INTX_DISABLE);
+            *p.vectors.lock() = alloc::vec![v];
+            return Ok(1);
+        }
+    }
+    Err(NicError::NoSpace)
+}
+
+/// `aq_pci_free_irq_vectors` (`pci_free_irq_vectors`): MSI-X / MSI off,
+/// INTx disabled again, every vector returned.
+pub fn aq_pci_free_irq_vectors(p: &AqPciDev) {
+    if let Some(mut t) = p.msix.lock().take() {
+        // SAFETY: the driver owns the function's MSI-X table.
+        unsafe { t.disable() };
+    }
+    if let Some(cfg) = p.msi.lock().take() {
+        // SAFETY: the driver owns the function's configuration space.
+        let _ = unsafe { narf_bus::msi::disable(&cfg) };
+    }
+    let _ = narf_bus::pci::set_command(&p.cap, &p.device, narf_bus::pci::cmd::INTX_DISABLE);
+    for g in p.irq_gen.iter() {
+        g.fetch_add(1, Ordering::AcqRel);
+    }
+    for v in core::mem::take(&mut *p.vectors.lock()) {
+        let _ = narf_interrupts::vector::free(v);
+    }
+}
+
+// ── request_irq / free_irq ──────────────────────────────────────────
+
+/// The `irq_handler_t` + `irq_arg` pairs the driver requests.
+#[derive(Copy, Clone)]
+pub enum AqIrqHandler {
+    /// `aq_vec_isr`, `irq_arg = self->aq_vec[idx]`.
+    Vec(u32),
+    /// `aq_vec_isr_legacy` (shared INTx), `irq_arg = self->aq_vec[idx]`.
+    VecLegacy(u32),
+    /// `aq_linkstate_threaded_isr`, `irq_arg = self`.
+    LinkState,
+    /// Any other NIC-level handler (lane ptp's `aq_ptp_isr`).
+    Nic(fn(&Arc<AqNic>)),
+}
+
+impl core::fmt::Debug for AqIrqHandler {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            AqIrqHandler::Vec(i) => write!(f, "aq_vec_isr({i})"),
+            AqIrqHandler::VecLegacy(i) => write!(f, "aq_vec_isr_legacy({i})"),
+            AqIrqHandler::LinkState => f.write_str("aq_linkstate_threaded_isr"),
+            AqIrqHandler::Nic(_) => f.write_str("nic isr"),
+        }
+    }
+}
+
+/// `request_irq(pci_irq_vector(pdev, nr), handler, ...)`: a task waits
+/// on the vector and runs `handler` on every interrupt until
+/// [`free_irq`] (NARF delivers device interrupts to tasks; the handler
+/// body is Linux's, run in task context like a threaded handler).
+pub fn request_irq(nic: &Arc<AqNic>, nr: u32, handler: AqIrqHandler) -> AqResult {
+    let Some(p) = nic.pdev.as_ref() else {
+        return Err(NicError::NotSupported);
+    };
+    if nr >= 32 {
+        return Err(NicError::Invalid);
+    }
+    let Some(v) = p.pci_irq_vector(nr) else {
+        return Err(NicError::Invalid);
+    };
+    let gen = p.irq_gen[nr as usize].fetch_add(1, Ordering::AcqRel) + 1;
+    let n = nic.clone();
+    narf_scheduler::spawn(async move {
+        aq_irq_thread(n, nr, v, gen, handler).await;
+    });
+    Ok(())
+}
+
+/// `free_irq(pci_irq_vector(pdev, nr), ...)`: the handler task for `nr`
+/// exits at its next wake.
+pub fn free_irq(nic: &AqNic, nr: u32) {
+    if let Some(p) = nic.pdev.as_ref() {
+        if let Some(g) = p.irq_gen.get(nr as usize) {
+            g.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn irq_live(nic: &AqNic, nr: u32, gen: u32) -> bool {
+    nic.pdev
+        .as_ref()
+        .is_some_and(|p| p.irq_gen[nr as usize].load(Ordering::Acquire) == gen)
+}
+
+/// The interrupt thread of one requested vector. The wait is bounded
+/// so a freed vector's task notices its generation moved even when no
+/// interrupt fires.
+async fn aq_irq_thread(nic: Arc<AqNic>, nr: u32, v: u8, gen: u32, handler: AqIrqHandler) {
+    loop {
+        let fired = narf_interrupts::wait_for_irq_until(v, narf_time::Deadline::after_ms(1000))
+            .await
+            .is_ok();
+        if !irq_live(&nic, nr, gen) {
+            return;
+        }
+        if !fired {
+            continue;
+        }
+        match handler {
+            AqIrqHandler::Vec(i) => crate::vec::aq_vec_isr(&nic, i).await,
+            AqIrqHandler::VecLegacy(i) => crate::vec::aq_vec_isr_legacy(&nic, i).await,
+            AqIrqHandler::LinkState => nic.aq_linkstate_threaded_isr(),
+            AqIrqHandler::Nic(f) => f(&nic),
+        }
+    }
+}
+
+/// `aq_pci_func_alloc_irq(self, i, name, irq_handler, irq_arg,
+/// affinity_mask)`: MSI-X / MSI vectors get `irq_handler`, a shared
+/// INTx line `aq_vec_isr_legacy`; on success the vector's bit joins
+/// `msix_entry_mask`. (The affinity mask is only a hint in Linux,
+/// `irq_update_affinity_hint`; NARF delivers to the probing CPU.)
+pub fn aq_pci_func_alloc_irq(
+    nic: &Arc<AqNic>,
+    i: u32,
+    _name: &str,
+    irq_handler: AqIrqHandler,
+    _affinity_mask: Option<u64>,
+) -> AqResult {
+    let Some(p) = nic.pdev.as_ref() else {
+        return Err(NicError::NotSupported);
+    };
+    let handler = match irq_handler {
+        AqIrqHandler::Vec(idx) if !(p.msix_enabled() || p.msi_enabled()) => {
+            AqIrqHandler::VecLegacy(idx)
+        }
+        h => h,
+    };
+    request_irq(nic, i, handler)?;
+    nic.lock().msix_entry_mask |= 1 << i;
+    Ok(())
+}
+
+/// `aq_pci_func_free_irqs`: free every vector in `msix_entry_mask`
+/// (the link vector's and the ring vectors'; anything else is left to
+/// its owner), highest first.
+pub fn aq_pci_func_free_irqs(nic: &AqNic, inner: &mut AqNicInner) {
+    let link_irq_vec = inner.hw.cfg.link_irq_vec;
+    for i in (0..32u32).rev() {
+        if inner.msix_entry_mask & (1 << i) == 0 {
+            continue;
+        }
+        if !((link_irq_vec != 0 && i == link_irq_vec) || i < crate::hw::AQ_CFG_VECS_MAX) {
+            continue;
+        }
+        free_irq(nic, i);
+        inner.msix_entry_mask &= !(1 << i);
+    }
 }
 
 /// The first MEM BAR among BARs 0..3 (`aq_pci_probe`'s scan): a
@@ -802,16 +1064,19 @@ pub fn aq_pci_probe(
     let mmio = unsafe { aq_pci_map_mmio(&device) }.map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let regs: Arc<dyn RegIo + Send + Sync> = Arc::new(AqMmio(mmio));
     let hw = AqHw::new(regs, board.caps);
-    let pdev = AqPciDev {
-        device,
-        cap,
-        msix: IrqSafeSpinLock::new(None),
-        vectors: IrqSafeSpinLock::new(Vec::new()),
-    };
-    // NARF: no vectors are allocated at probe (see
-    // `aq_pci_func_get_irq_type`); `irqvecs` is the one vector Linux's
-    // `pci_alloc_irq_vectors(1, ...)` guarantees.
-    let irqvecs = 1;
+    let pdev = AqPciDev::new(device, cap);
+
+    // The ring vectors (one per CPU, up to the chip's MSI-X count) plus
+    // the PTP and the link-state (service) vectors.
+    let cpus = narf_lib::smp::online_count().max(1);
+    let mut numvecs = core::cmp::min(AQ_CFG_VECS_DEF, u32::from(board.caps.msix_irqs));
+    numvecs = core::cmp::min(numvecs, cpus);
+    numvecs += AQ_HW_PTP_IRQS;
+    numvecs += AQ_HW_SERVICE_IRQS;
+    // Enable interrupts. NARF: when no type comes up (no MSI-X / MSI and
+    // no routable INTx line) the probe continues with one notional
+    // vector in the Linux polling mode instead of failing -ENOSPC.
+    let irqvecs = pci_alloc_irq_vectors(&pdev, 1, numvecs).unwrap_or(1);
     let nic = Arc::new(AqNic::new(board, hw, Some(pdev), irqvecs));
 
     nic.aq_nic_cfg_start();
@@ -826,6 +1091,9 @@ pub fn aq_pci_probe(
 
     if nic.aq_nic_ndev_register().is_err() {
         nic.aq_nic_free_vectors();
+        if let Some(p) = nic.pdev.as_ref() {
+            aq_pci_free_irq_vectors(p);
+        }
         crate::netdev::netif_device_detach(&nic);
         return Err(narf_bus::ProbeError::BadDevice);
     }

@@ -11,6 +11,7 @@
 use alloc::vec::Vec;
 
 use crate::hw::{AqHw, AqNicCfg, AqResult, HwOp, HwOps, AQ_HW_QUEUES};
+use crate::nic::AqNic;
 use crate::ring::{AqRing, AqRingParam, AqRxFrame, AtlRingType};
 
 /// `AQ_VEC_TX_ID`.
@@ -157,32 +158,30 @@ impl AqVec {
         self.rx.clear();
     }
 
-    /// `aq_vec_poll` without the NAPI plumbing: for each tc, TX head
-    /// update + clean + queue state, RX receive + clean + refill. Frames
-    /// land in `out`. When `work_done < budget` the vector's interrupt
-    /// is re-enabled (`hw_irq_enable(1 << vec_idx)`). Returns
-    /// `work_done`.
+    /// `aq_vec_poll` (the NAPI poll, minus `napi_complete_done`): for
+    /// each tc, TX head update + clean + queue state, RX receive + clean
+    /// + refill. Frames land in `out`. An op error ends the walk (Linux
+    /// `goto err_exit`) but the pass still completes: a TX ring cleaned
+    /// only up to its budget claims the whole budget, and under budget
+    /// the vector's interrupt is re-enabled
+    /// (`hw_irq_enable(1 << vec_idx)`). Returns `work_done`.
     pub fn poll(
         &mut self,
         ops: &dyn HwOps,
         hw: &mut AqHw,
         budget: i32,
         out: &mut Vec<AqRxFrame>,
-    ) -> AqResult<i32> {
+    ) -> i32 {
         let mut work_done = 0i32;
         let mut was_tx_cleaned = true;
         let features = hw.cfg.features;
-        let mut res: AqResult = Ok(());
         for tc in 0..self.tx.len() {
             if let Some(rx) = self.rx.get_mut(tc) {
                 rx.stats.rx.polls += 1;
             }
             let tx = &mut self.tx[tc];
-            if ops.supports(HwOp::RingTxHeadUpdate) {
-                if let Err(e) = ops.hw_ring_tx_head_update(hw, tx) {
-                    res = Err(e);
-                    break;
-                }
+            if ops.supports(HwOp::RingTxHeadUpdate) && ops.hw_ring_tx_head_update(hw, tx).is_err() {
+                break;
             }
             if tx.sw_head != tx.hw_head {
                 was_tx_cleaned = tx.tx_clean();
@@ -191,23 +190,22 @@ impl AqVec {
             let Some(rx) = self.rx.get_mut(tc) else {
                 break;
             };
-            if let Err(e) = ops.hw_ring_rx_receive(hw, rx) {
-                res = Err(e);
+            if ops.hw_ring_rx_receive(hw, rx).is_err() {
                 break;
             }
             if rx.sw_head != rx.hw_head {
                 let remaining = budget - work_done;
-                if let Err(e) = rx.rx_clean(features, &mut work_done, remaining, out) {
-                    res = Err(e);
+                if rx
+                    .rx_clean(features, &mut work_done, remaining, out)
+                    .is_err()
+                {
                     break;
                 }
                 let sw_tail_old = rx.sw_tail;
-                if let Err(e) = rx.rx_fill() {
-                    res = Err(e);
+                if rx.rx_fill().is_err() {
                     break;
                 }
-                if let Err(e) = ops.hw_ring_rx_fill(hw, rx, sw_tail_old) {
-                    res = Err(e);
+                if ops.hw_ring_rx_fill(hw, rx, sw_tail_old).is_err() {
                     break;
                 }
             }
@@ -218,7 +216,7 @@ impl AqVec {
         if work_done < budget {
             let _ = ops.hw_irq_enable(hw, 1u64 << self.aq_ring_param.vec_idx);
         }
-        res.map(|()| work_done)
+        work_done
     }
 
     /// `aq_vec_is_valid_tc`.
@@ -239,5 +237,42 @@ impl AqVec {
     /// `aq_vec_get_affinity_mask`.
     pub fn affinity_mask(&self) -> u64 {
         self.aq_ring_param.affinity_mask
+    }
+}
+
+/// `aq_vec_isr`: `napi_schedule(&self->napi)`. NARF runs the NAPI poll
+/// here, in the interrupt thread: `aq_vec_poll` passes of
+/// `NAPI_POLL_WEIGHT` until one finishes under budget (which re-enabled
+/// the vector), yielding between passes as the NAPI softirq does.
+pub async fn aq_vec_isr(nic: &AqNic, idx: u32) {
+    while nic.aq_vec_napi_poll(idx as usize) {
+        narf_scheduler::yield_now().await;
+    }
+}
+
+/// `aq_vec_isr_legacy` (shared INTx): read the cause register; with a
+/// cause pending mask this vector and schedule its NAPI, otherwise
+/// re-enable vector 0 and report `IRQ_NONE`.
+pub async fn aq_vec_isr_legacy(nic: &AqNic, idx: u32) {
+    let scheduled = {
+        let mut g = nic.lock();
+        let ops = g.aq_hw_ops;
+        let Some(vec_idx) = g.aq_vec.get(idx as usize).map(|v| v.aq_ring_param.vec_idx) else {
+            return;
+        };
+        match ops.hw_irq_read(&mut g.hw) {
+            Err(_) => false,
+            Ok(0) => {
+                let _ = ops.hw_irq_enable(&mut g.hw, 1);
+                false
+            }
+            Ok(_) => {
+                let _ = ops.hw_irq_disable(&mut g.hw, 1u64 << vec_idx);
+                true
+            }
+        }
+    };
+    if scheduled {
+        aq_vec_isr(nic, idx).await;
     }
 }

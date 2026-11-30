@@ -33,12 +33,20 @@
 //!
 //! `service_timer` + `service_task` are one async task that runs
 //! `aq_nic_service_task` immediately and then every
-//! `AQ_CFG_SERVICE_TIMER_INTERVAL`; `polling_timer` is one async task
-//! that runs `aq_vec_isr` → `aq_vec_poll` on every vector each executor
-//! pass (Linux polls every `AQ_CFG_POLLING_TIMER_INTERVAL`; NARF has no
-//! IRQ-driven NAPI yet, so this is the datapath). Stop bumps a
+//! `AQ_CFG_SERVICE_TIMER_INTERVAL`; `polling_timer` (only without an
+//! interrupt, `cfg.is_polling`) is one async task that runs `aq_vec_isr`
+//! on every vector each `AQ_CFG_POLLING_TIMER_INTERVAL`. Stop bumps a
 //! generation counter the tasks check under the lock — the
 //! `timer_delete_sync` / `cancel_work_sync` fence.
+//!
+//! ## Interrupts (NARF)
+//!
+//! `aq_pci_probe` allocates MSI-X, else MSI, else the INTx line
+//! (`pci_alloc_irq_vectors`); `aq_nic_start` requests one vector per
+//! ring vector plus the link-state vector. A requested vector is a task
+//! waiting on its IDT vector; `aq_vec_isr` (`napi_schedule`) runs the
+//! vector's NAPI poll in that task, `NAPI_POLL_WEIGHT` per pass, until
+//! a pass ends under budget and re-enables the vector.
 
 #![allow(dead_code)]
 
@@ -987,16 +995,13 @@ impl AqNicInner {
     pub fn aq_nic_poll(&mut self, idx: Option<usize>, out: &mut Vec<AqRxFrame>) -> AqResult {
         let ops = self.aq_hw_ops;
         let Self { aq_vec, hw, .. } = self;
-        let mut res = Ok(());
         for (i, v) in aq_vec.iter_mut().enumerate() {
             if idx.is_some_and(|x| x != i) {
                 continue;
             }
-            if let Err(e) = v.poll(ops, hw, AQ_NAPI_BUDGET, out) {
-                res = Err(e);
-            }
+            v.poll(ops, hw, AQ_NAPI_BUDGET, out);
         }
-        res
+        Ok(())
     }
 }
 
@@ -1151,7 +1156,8 @@ impl AqNic {
             } = inner;
             for (i, v) in aq_vec.iter_mut().enumerate() {
                 v.ring_alloc(i as u32, &cfg, aq_ring_tx)?;
-                v.init(ops, hw)?;
+                // Linux ignores aq_vec_init's result here.
+                let _ = v.init(ops, hw);
             }
 
             if g.hw.cfg.is_ptp {
@@ -1213,11 +1219,24 @@ impl AqNic {
             self.polling_timer_start();
         } else {
             for i in 0..aq_vecs {
-                crate::pci::aq_pci_func_alloc_irq(self, i)?;
+                let affinity = self
+                    .lock()
+                    .aq_vec
+                    .get(i as usize)
+                    .map(|v| v.affinity_mask());
+                crate::pci::aq_pci_func_alloc_irq(
+                    self,
+                    i,
+                    self.ifname(),
+                    crate::pci::AqIrqHandler::Vec(i),
+                    affinity,
+                )?;
             }
             crate::ptp::aq_ptp_irq_alloc(&mut self.lock())?;
             if link_irq_vec != 0 {
-                crate::pci::aq_pci_func_alloc_link_irq(self, link_irq_vec)?;
+                // request_threaded_irq(..., aq_linkstate_threaded_isr, ...)
+                crate::pci::request_irq(self, link_irq_vec, crate::pci::AqIrqHandler::LinkState)?;
+                self.lock().msix_entry_mask |= 1 << link_irq_vec;
             }
             let mut g = self.lock();
             let ops = g.aq_hw_ops;
@@ -1371,10 +1390,10 @@ impl AqNic {
         true
     }
 
-    /// `aq_nic_update_link_status` outside the service task (the link
-    /// IRQ, `aq_linkstate_threaded_isr`): refresh + apply the carrier,
-    /// then re-enable the link vector.
-    pub fn aq_linkstate_isr(&self) {
+    /// `aq_linkstate_threaded_isr`: `aq_nic_update_link_status` from the
+    /// link vector (refresh + apply the carrier), then re-enable the link
+    /// vector.
+    pub fn aq_linkstate_threaded_isr(&self) {
         let ev = {
             let mut g = self.lock();
             let carrier_ok = crate::netdev::netif_carrier_ok(self);
@@ -1402,30 +1421,37 @@ impl AqNic {
         });
     }
 
-    /// One `aq_nic_polling_timer_cb` pass for generation `gen`: poll
-    /// every vector and hand the frames to the stack. `false` once the
-    /// timer was deleted.
-    pub fn aq_nic_polling_pass(&self, gen: u32) -> bool {
-        let mut frames = Vec::new();
-        {
-            let mut g = self.lock();
+    /// `aq_nic_polling_timer_cb` for generation `gen`: `aq_vec_isr` on
+    /// every vector (each runs its NAPI poll to completion). `false` once
+    /// the timer was deleted.
+    pub async fn aq_nic_polling_timer_cb(&self, gen: u32) -> bool {
+        let aq_vecs = self.lock().aq_vecs();
+        for i in 0..aq_vecs {
             if self.poll_gen.load(Ordering::Acquire) != gen {
                 return false;
             }
-            let _ = g.aq_nic_poll(None, &mut frames);
+            crate::vec::aq_vec_isr(self, i).await;
         }
-        crate::netdev::aq_ndev_rx(self, frames);
-        true
+        self.poll_gen.load(Ordering::Acquire) == gen
     }
 
-    /// Poll vector `idx` from its IRQ (`aq_vec_isr` → NAPI).
-    pub fn aq_vec_irq(&self, idx: usize) {
+    /// One NAPI pass of vector `idx`: `aq_vec_poll` with
+    /// `NAPI_POLL_WEIGHT` under the lock, then the frames go to the
+    /// stack (`napi_gro_receive`) with the lock released. `true` when the
+    /// pass used its whole budget, so NAPI polls again.
+    pub fn aq_vec_napi_poll(&self, idx: usize) -> bool {
         let mut frames = Vec::new();
-        {
+        let work_done = {
             let mut g = self.lock();
-            let _ = g.aq_nic_poll(Some(idx), &mut frames);
-        }
+            let ops = g.aq_hw_ops;
+            let AqNicInner { aq_vec, hw, .. } = &mut *g;
+            let Some(v) = aq_vec.get_mut(idx) else {
+                return false;
+            };
+            v.poll(ops, hw, AQ_NAPI_BUDGET, &mut frames)
+        };
         crate::netdev::aq_ndev_rx(self, frames);
+        work_done >= AQ_NAPI_BUDGET
     }
 
     // ── TX ──────────────────────────────────────────────────────────
@@ -1612,13 +1638,13 @@ async fn aq_nic_service_timer(nic: Arc<AqNic>, gen: u32) {
     }
 }
 
-/// `aq_nic_polling_timer_cb`: `aq_vec_isr` on every vector, each
-/// executor pass, until stopped.
+/// `polling_timer`: armed `AQ_CFG_POLLING_TIMER_INTERVAL` after start,
+/// then `aq_nic_polling_timer_cb` + re-arm every interval until stopped.
 async fn aq_nic_polling_timer(nic: Arc<AqNic>, gen: u32) {
     loop {
-        if !nic.aq_nic_polling_pass(gen) {
+        narf_time::sleep_ms(u64::from(crate::hw::AQ_CFG_POLLING_TIMER_INTERVAL)).await;
+        if !nic.aq_nic_polling_timer_cb(gen).await {
             return;
         }
-        narf_scheduler::yield_now().await;
     }
 }
