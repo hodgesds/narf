@@ -12,7 +12,11 @@
 //!     dispatch; its 0x60C0 arm calls back into the LED crate to
 //!     re-assert the mic-mute state.
 //!   - Battery conservation mode (stop charging at ~60%)
-//!   - Fan control: read speed via `\HFSP`, set via `\HFNF` / EC offsets
+//!   - Fan control: level set via the EC field
+//!     `\_SB.PCI0.LPC0.EC0.HFSP` (8-bit, offset 0x2F, `dsdt.dsl:5201`).
+//!     `\_HFNF` does not exist in this firmware (zero hits, decompiled +
+//!     raw AML), so no method call can ever drive the fan. No fan-speed
+//!     readback is wired — do not claim RPM from HFSP.
 //!   - Dock detection via HKEY notify value 0x4010 / 0x4011
 //!
 //! ## Linux references (GPL-2.0-or-later, cited post-relicense 2026-05-20)
@@ -27,7 +31,10 @@
 //!   - `tpacpi_led_set()` — mute/micmute LEDs ONLY, via HKEY `SSMS` /
 //!     `MMTS` (`thinkpad_acpi.c:9409`); it is not a generic LED
 //!     setter and builds no packed byte.
-//!   - `fan_set_level()` — writes `\HFNF` with fan level (line ~6600).
+//!   - `fan_set_level()` — writes the fan level (line ~6600). Linux
+//!     evaluates `\HFNF` on firmware that declares it; this firmware
+//!     does not, so NARF writes the EC field HFSP directly instead
+//!     (see `set_fan_level`).
 //!   - `battery_conservation_mode_show/store()` — reads/writes BIOS WMI
 //!     variable index 0x44 (line ~9400).
 //!
@@ -121,7 +128,7 @@ fn do_set_conservation(enable: bool) {
 // ── Fan control ────────────────────────────────────────────────────────
 
 /// Fan speed levels (0 = auto/firmware, 1–7 = explicit speeds, 255 = max).
-/// Reference: `thinkpad_acpi.c::fan_set_level()` — writes `\HFNF`.
+/// Written to the EC field `\_SB.PCI0.LPC0.EC0.HFSP` (see `set_fan_level`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FanLevel {
     Auto = 0,
@@ -153,14 +160,22 @@ pub fn fan_level() -> FanLevel {
     }
 }
 
-/// Set fan speed level by writing `\HFNF` via AML.
+/// Set fan speed level by writing the EC field HFSP.
 ///
-/// Reference: `thinkpad_acpi.c::fan_set_level()` line ~6600 — evaluates
-/// `\HFNF` with the level byte as Arg0.
+/// `\_SB.PCI0.LPC0.EC0.HFSP` is an 8-bit field at EC offset 0x2F
+/// (`Field (ECOR, ByteAcc, NoLock, Preserve)`, `dsdt.dsl:5201`); the
+/// firmware itself writes it (e.g. `HFSP = 0x00` on S1 entry,
+/// `dsdt.dsl:809`). Linux `thinkpad_acpi.c::fan_set_level()` evaluates
+/// `\HFNF` instead, but this firmware declares no `\HFNF` at all
+/// (zero hits, decompiled + raw AML), so evaluating it can never
+/// drive the fan — the level goes to the EC field directly.
+///
+/// No fan-speed readback is wired here: HFSP is the set-level field,
+/// not an RPM source, and no DSDT reader for it is claimed.
 pub fn set_fan_level(level: FanLevel) {
     let lvl = level as u64;
     FAN_LEVEL.store(lvl as u32, Ordering::Release);
-    let _ = narf_aml::eval::evaluate_method(r"\HFNF", &[narf_aml::Value::Integer(lvl)]);
+    let _ = narf_aml::oregion::write_field(r"\_SB.PCI0.LPC0.EC0.HFSP", lvl);
 }
 
 // ── HKEY hotkey decoder ────────────────────────────────────────────────
@@ -321,9 +336,9 @@ pub fn init() {
         }
     }
     if found {
-        // An HKEY device is present, so the EC fan behind `\HFNF`
-        // is too: expose it as a CoolingDevice so the thermal
-        // governor can drive it (#911).
+        // An HKEY device is present, so the EC fan field HFSP is too:
+        // expose it as a CoolingDevice so the thermal governor can
+        // drive it (#911).
         crate::fan::register_thinkpad_fan();
     }
 }
