@@ -560,6 +560,9 @@ fn connac3() -> Result<(), &'static str> {
     if super::vht_tests::join(&mut session, &bss, permission, false) != Ok(42) {
         return Err("MT7925 HE station fixture");
     }
+    // The BA record format follows the probed radio (`Firmware::connac3`),
+    // which the chip-0 test firmware leaves CONNAC2.
+    session.firmware.connac3 = true;
     let no_wtbl = |frames: &[(bool, Vec<u8>)]| {
         frames
             .iter()

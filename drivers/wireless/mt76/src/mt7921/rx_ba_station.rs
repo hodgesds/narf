@@ -2,7 +2,7 @@
 //! Native recipient BA control receipts. Linux mt7921_mcu_uni_rx_ba calls
 //! mt76_connac_mcu_sta_ba: WTBL_SET/WTBL_BA first, then STA_REC_BA; on
 //! MT7925 mt7925_mcu_uni_rx_ba sends one UNI STA_REC_BA (no WTBL).
-use super::{ba, scan::NativeRx, station::Command, Backend, Error, Session, State};
+use super::{ba, scan::NativeRx, station::Command, Backend, Error, Session};
 use alloc::vec;
 
 impl<B: Backend> Session<B> {
@@ -74,10 +74,7 @@ impl<B: Backend> Session<B> {
             } else {
                 ba::HT_WINDOW
             };
-            let uni = match self.state {
-                State::Associated { info, .. } => crate::mt7921::mlo::is_connac3(info),
-                _ => false,
-            };
+            let uni = self.firmware.connac3;
             if ba::Request::parse(frame, limit)
                 .is_some_and(|r| self.station.rx_ba.reserve(ba::Request { uni, ..r }))
             {

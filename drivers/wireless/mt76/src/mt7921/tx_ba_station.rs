@@ -71,7 +71,7 @@ impl<B: Backend> Session<B> {
         self.station
             .tx_ba
             .get_mut(tid)?
-            .set_uni(crate::mt7921::mlo::is_connac3(info));
+            .set_uni(self.firmware.connac3);
         self.stage(Stage::StaRecord);
         let mut held = Held::new();
         let result = async {
