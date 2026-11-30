@@ -95,6 +95,11 @@ fn smoke_aml_synthetic_scope_and_name() -> TestResult {
                 crate::AmlError::MethodNotFound => "method not found",
                 crate::AmlError::RecursionDepthExceeded => "recursion depth exceeded",
                 crate::AmlError::OperandValue => "stall operand too large",
+                crate::AmlError::UnsupportedOpcode => "unsupported opcode",
+                crate::AmlError::NoReturnValue => "no return value",
+                crate::AmlError::FieldAccess => "field access failed",
+                crate::AmlError::NameNotFound => "name not found",
+                crate::AmlError::TypeMismatch => "type mismatch",
             })
         }
     };
@@ -3821,7 +3826,7 @@ kernel_test_in!("aml", smoke_aml_sec1291_varpackage_count_capped);
 /// A Name holding a Buffer whose PkgLength lies records an
 /// `Unparsed` length far beyond the AML store. Consumers must cap
 /// the allocation to the store's actual remaining length and report
-/// truncation (None / Integer(0)) instead of allocating the lying
+/// truncation (None / `Err(Truncated)`) instead of allocating the lying
 /// length. Covers read_name_as_buffer (lib.rs), the eval_term_arg
 /// Unparsed read and name_value_to_value (eval.rs). Honest twin
 /// must decode to the real buffer.
@@ -3848,15 +3853,15 @@ fn smoke_aml_sec1291_unparsed_alloc_capped() -> TestResult {
         return TestResult::Fail("unparsed reader method parse failed");
     }
     match crate::eval::evaluate_method("\\Z9M", &[]) {
-        Ok(crate::Value::Integer(0)) => {}
-        Ok(_) => return TestResult::Fail("lying unparsed read must yield Integer(0)"),
-        Err(_) => return TestResult::Fail("lying unparsed read evaluation failed"),
+        Err(crate::AmlError::Truncated) => {}
+        Ok(_) => return TestResult::Fail("lying unparsed read must fail closed (Truncated)"),
+        Err(_) => return TestResult::Fail("lying unparsed read failed with the wrong error"),
     }
     // evaluate_object on the Name itself — name_value_to_value path.
     match crate::eval::evaluate_object("\\Z9A", &[]) {
-        Ok(crate::Value::Integer(0)) => {}
-        Ok(_) => return TestResult::Fail("lying unparsed object must yield Integer(0)"),
-        Err(_) => return TestResult::Fail("lying unparsed object evaluation failed"),
+        Err(crate::AmlError::Truncated) => {}
+        Ok(_) => return TestResult::Fail("lying unparsed object must fail closed (Truncated)"),
+        Err(_) => return TestResult::Fail("lying unparsed object failed with the wrong error"),
     }
 
     // Honest twin: Name(\Z9B, Buffer(5-honest) { 0xAA, 0xBB }).
@@ -3878,6 +3883,181 @@ fn smoke_aml_sec1291_unparsed_alloc_capped() -> TestResult {
     }
 }
 kernel_test_in!("aml", smoke_aml_sec1291_unparsed_alloc_capped);
+
+// ── Silent-zero sweep ────────────────────────────────────────────────────
+// Every site in the compat evaluator that used to fabricate
+// `Integer(0)` for a failed evaluation must now fail closed. The
+// slack-mode `evaluate_method` wrapper still folds a *void*
+// method to `Integer(0)` (ACPICA interpreter slack — see
+// `eval.rs`); the distinction lives in `Completion` and in
+// `evaluate_method_value`.
+
+/// An unknown opcode in TermArg position fails closed with
+/// `UnsupportedOpcode` instead of fabricating `Integer(0)` —
+/// both the unknown `0x5B`-extended opcode and a bare opcode
+/// that is not a TermArg at all (`NameOp` 0x08 in value position).
+fn smoke_aml_silent_zero_unknown_termarg_opcode_errors() -> TestResult {
+    // Method(\SZX0, 0) { Return(0x5B 0xFF) } — unknown extended op.
+    let blob = build_eval_method_blob(b"SZX0", 0, &[0xA4, 0x5B, 0xFF]);
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("unknown-ext-op method parse failed");
+    }
+    match crate::eval::evaluate_method("\\SZX0", &[]) {
+        Err(crate::AmlError::UnsupportedOpcode) => {}
+        Ok(_) => return TestResult::Fail("unknown extended opcode returned Ok (silent zero)"),
+        Err(_) => return TestResult::Fail("unknown extended opcode failed with the wrong error"),
+    }
+    // Method(\SZX1, 0) { Return(NameOp ...) } — NameOp is a
+    // NamedObj, never a TermArg.
+    let blob = build_eval_method_blob(b"SZX1", 0, &[0xA4, 0x08, b'\\', b'X', b'X', b'X', b'X']);
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("bare-unknown-op method parse failed");
+    }
+    match crate::eval::evaluate_method("\\SZX1", &[]) {
+        Err(crate::AmlError::UnsupportedOpcode) => TestResult::Pass,
+        Ok(_) => TestResult::Fail("bare unknown opcode returned Ok (silent zero)"),
+        Err(_) => TestResult::Fail("bare unknown opcode failed with the wrong error"),
+    }
+}
+kernel_test_in!("aml", smoke_aml_silent_zero_unknown_termarg_opcode_errors);
+
+/// A TermArg name that resolves to no node fails closed with
+/// `NameNotFound` — the #2673 shape (`Return (RBUF)` missing and
+/// silently reading as zero).
+fn smoke_aml_silent_zero_missing_name_errors() -> TestResult {
+    // Method(\SZM0, 0) { Return(\SZMN) } — \SZMN is never declared.
+    let body: &[u8] = &[0xA4, b'\\', b'S', b'Z', b'M', b'N'];
+    let blob = build_eval_method_blob(b"SZM0", 0, body);
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("missing-name method parse failed");
+    }
+    match crate::eval::evaluate_method("\\SZM0", &[]) {
+        Err(crate::AmlError::NameNotFound) => TestResult::Pass,
+        Ok(_) => TestResult::Fail("missing name returned Ok (silent zero)"),
+        Err(_) => TestResult::Fail("missing name failed with the wrong error"),
+    }
+}
+kernel_test_in!("aml", smoke_aml_silent_zero_missing_name_errors);
+
+/// Void ≠ 0: a method that completes without `Return` is
+/// `Completion::Void` (and `evaluate_method_value` fails closed
+/// with `NoReturnValue`), while the slack-mode `evaluate_method`
+/// wrapper still folds it to `Integer(0)` for void-method callers.
+fn smoke_aml_silent_zero_void_is_not_zero() -> TestResult {
+    // Method(\SZV0, 0) { Store(One, Local0) } — no Return.
+    let body: &[u8] = &[0x70, 0x01, 0x60];
+    let blob = build_eval_method_blob(b"SZV0", 0, body);
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("void method parse failed");
+    }
+    match crate::eval::evaluate_method("\\SZV0", &[]) {
+        Ok(crate::Value::Integer(0)) => {}
+        _ => return TestResult::Fail("slack evaluate_method must still fold void to Integer(0)"),
+    }
+    match crate::eval::evaluate_method_completion("\\SZV0", &[]) {
+        Ok(crate::eval::Completion::Void) => {}
+        _ => return TestResult::Fail("void method must complete as Completion::Void"),
+    }
+    match crate::eval::evaluate_method_value("\\SZV0", &[]) {
+        Err(crate::AmlError::NoReturnValue) => TestResult::Pass,
+        Ok(_) => TestResult::Fail("void method read as a value returned Ok (silent zero)"),
+        Err(_) => TestResult::Fail("void method read as a value failed with the wrong error"),
+    }
+}
+kernel_test_in!("aml", smoke_aml_silent_zero_void_is_not_zero);
+
+/// Nested-call failures propagate instead of being swallowed into
+/// `Integer(0)` — in value position (TermArg) and at statement
+/// level alike. A void callee used as an operand fails closed
+/// (`NoReturnValue`); a void callee called as a statement is
+/// still success, because the statement discards the value.
+fn smoke_aml_silent_zero_nested_call_failure_propagates() -> TestResult {
+    // Helper \SZH0 { Return(0x5B 0xFF) } — always errors.
+    let blob = build_eval_method_blob(b"SZH0", 0, &[0xA4, 0x5B, 0xFF]);
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("failing helper parse failed");
+    }
+    // Caller \SZH1 { Return(\SZH0) } — TermArg position.
+    let blob = build_eval_method_blob(b"SZH1", 0, &[0xA4, b'\\', b'S', b'Z', b'H', b'0']);
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("termarg caller parse failed");
+    }
+    match crate::eval::evaluate_method("\\SZH1", &[]) {
+        Err(crate::AmlError::UnsupportedOpcode) => {}
+        Ok(_) => return TestResult::Fail("swallowed TermArg call failure returned Ok"),
+        Err(_) => return TestResult::Fail("TermArg call failure propagated the wrong error"),
+    }
+    // Caller \SZH2 { \SZH0; Return(One) } — statement position.
+    let blob = build_eval_method_blob(b"SZH2", 0, &[b'\\', b'S', b'Z', b'H', b'0', 0xA4, 0x01]);
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("statement caller parse failed");
+    }
+    match crate::eval::evaluate_method("\\SZH2", &[]) {
+        Err(crate::AmlError::UnsupportedOpcode) => {}
+        Ok(_) => return TestResult::Fail("swallowed statement call failure returned Ok"),
+        Err(_) => return TestResult::Fail("statement call failure propagated the wrong error"),
+    }
+    // Caller \SZH3 { Return(\SZV0) } — void helper as an operand.
+    let blob = build_eval_method_blob(b"SZH3", 0, &[0xA4, b'\\', b'S', b'Z', b'V', b'0']);
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("void-operand caller parse failed");
+    }
+    match crate::eval::evaluate_method("\\SZH3", &[]) {
+        Err(crate::AmlError::NoReturnValue) => {}
+        Ok(_) => return TestResult::Fail("void helper used as a value returned Ok"),
+        Err(_) => return TestResult::Fail("void helper used as a value failed wrongly"),
+    }
+    // Caller \SZH4 { \SZV0; Return(7) } — void helper as a statement.
+    let blob = build_eval_method_blob(
+        b"SZH4",
+        0,
+        &[b'\\', b'S', b'Z', b'V', b'0', 0xA4, 0x0A, 0x07],
+    );
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("void-statement caller parse failed");
+    }
+    match crate::eval::evaluate_method("\\SZH4", &[]) {
+        Ok(crate::Value::Integer(7)) => TestResult::Pass,
+        Ok(_) => TestResult::Fail("void helper as a statement returned the wrong value"),
+        Err(_) => TestResult::Fail("void helper as a statement must succeed"),
+    }
+}
+kernel_test_in!("aml", smoke_aml_silent_zero_nested_call_failure_propagates);
+
+/// A failed OpRegion field read fails closed with `FieldAccess`
+/// instead of fabricating `Integer(0)`. The field is registered
+/// against a region that was never registered, mirroring the
+/// strict evaluator's missing-region receipt.
+fn smoke_aml_silent_zero_field_read_failure_errors() -> TestResult {
+    // Unique names, no reset — the SEC-F1 / SEC-F4 convention in
+    // this file. The field is registered against a region that was
+    // never registered, mirroring the strict evaluator's
+    // missing-region receipt.
+    crate::push_field_node(alloc::string::String::from("\\SZF0"));
+    crate::oregion::register_field(crate::oregion::FieldInfo {
+        path: alloc::string::String::from("\\SZF0"),
+        region_path: alloc::string::String::from("\\SZF0.NONE"),
+        bit_offset: 0,
+        bit_length: 8,
+        access_kind: 1,
+        update_rule: 0,
+        lock_rule: false,
+        index_field: None,
+        bank_field: None,
+    });
+    // Method(\SZFR, 0) { Return(\SZF0) }.
+    let body: &[u8] = &[0xA4, b'\\', b'S', b'Z', b'F', b'0'];
+    let blob = build_eval_method_blob(b"SZFR", 0, body);
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("field-reader method parse failed");
+    }
+    match crate::eval::evaluate_method("\\SZFR", &[]) {
+        Err(crate::AmlError::FieldAccess) => TestResult::Pass,
+        Ok(_) => TestResult::Fail("failed field read returned Ok (silent zero)"),
+        Err(_) => TestResult::Fail("failed field read failed with the wrong error"),
+    }
+}
+kernel_test_in!("aml", smoke_aml_silent_zero_field_read_failure_errors);
 
 /// The cap helper itself: remaining length at an offset is the
 /// store length minus the offset (saturating to 0 past the end).

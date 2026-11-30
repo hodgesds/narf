@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as FmtWrite;
 use core::sync::atomic::{AtomicI32, Ordering};
 
-use narf_aml::eval::evaluate_method;
+use narf_aml::eval::{evaluate_method, evaluate_method_value};
 use narf_aml::{for_each_device, Value};
 
 use crate::{BacklightDevice, BacklightKind};
@@ -177,7 +177,10 @@ impl BacklightDevice for AcpiVideoDevice {
         }
         // Query live via _BQC.
         let path = format!("{}._BQC", self.acpi_path);
-        match evaluate_method(&path, &[]) {
+        // `_BQC` must return an Integer: a void method fails closed
+        // with `NoReturnValue` instead of reading (and caching) a
+        // fabricated brightness 0.
+        match evaluate_method_value(&path, &[]) {
             Ok(v) => {
                 let level = v.as_integer() as u32;
                 self.last.store(level as i32, Ordering::Release);

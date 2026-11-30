@@ -516,7 +516,10 @@ pub fn query_block(guid: &WmiGuid, instance: u8) -> Result<Vec<u8>, WmiError> {
     }
     let path = guid.query_path().ok_or(WmiError::MethodNotFound)?;
     let args = [crate::Value::Integer(instance as u64)];
-    let val = crate::eval::evaluate_method(&path, &args)?;
+    // `WQxx` must return a Buffer: a void method fails closed with
+    // `NoReturnValue` via `into_value` instead of reading as a
+    // fabricated `Integer(0)` (then `NotABuffer`).
+    let val = crate::eval::evaluate_method_value(&path, &args)?;
     match val {
         crate::Value::Buffer(b) => Ok(b),
         _ => Err(WmiError::NotABuffer),
