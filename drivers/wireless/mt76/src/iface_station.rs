@@ -305,6 +305,43 @@ pub(crate) fn validate_join(
 /// `follow_heard_ap` (the infrastructure station only) admits a radar or
 /// NO_IR channel when the latest scan received the BSS's own Beacon;
 /// the returned flag says whether the grant depends on that.
+/// Why a join request names no exact scan-cache entry (the
+/// `InvalidArgs` behind `associate: BSS/security resolution failed`): an
+/// empty cache (never filled, or dropped by a firmware recovery), an entry
+/// for the BSSID whose SSID, channel or band differs, or no entry at all.
+#[cold]
+#[inline(never)]
+fn note_unresolved_join(scan: &[ScanBss], req: &AssociateRequest, six: bool) {
+    use core::fmt::Write;
+    let bssid = req.bssid;
+    let same = scan.iter().find(|entry| entry.bssid == req.bssid);
+    let why = match same {
+        _ if scan.is_empty() => "the scan cache is empty (never filled, or cleared by recovery)",
+        Some(entry) if entry.ssid != req.ssid => "the cached entry has another SSID",
+        Some(entry) if u32::from(entry.channel) != req.channel => {
+            "the cached entry is on another channel"
+        }
+        Some(entry) if crate::mt7921::association::is_six_ghz(entry) != six => {
+            "the cached entry is in another band"
+        }
+        Some(_) => "the cached entry does not match",
+        None => "the BSSID is not in the scan cache",
+    };
+    let _ = writeln!(
+        crate::platform::Console,
+        "mt76: join {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} channel {} unresolved: {why} ({} cached BSSes, cached channel {})",
+        bssid[0],
+        bssid[1],
+        bssid[2],
+        bssid[3],
+        bssid[4],
+        bssid[5],
+        req.channel,
+        scan.len(),
+        same.map_or(0, |entry| entry.channel),
+    );
+}
+
 pub(crate) fn resolve_join(
     radio: RadioInfo,
     scan: &[ScanBss],
@@ -340,7 +377,10 @@ pub(crate) fn resolve_join(
                 && crate::mt7921::association::is_six_ghz(b) == six
         })
         .cloned()
-        .ok_or(WirelessError::InvalidArgs)?;
+        .ok_or_else(|| {
+            note_unresolved_join(scan, req, six);
+            WirelessError::InvalidArgs
+        })?;
 
     let domain = crate::platform::reg_db::ensure_domain().map_err(|_| WirelessError::Denied)?;
     let heard = follow_heard_ap && !six && beaconed.contains(&(bss.bssid, bss.channel));

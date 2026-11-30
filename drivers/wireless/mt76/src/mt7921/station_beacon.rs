@@ -99,44 +99,70 @@ impl Monitor {
     }
     /// Hardware calls this at dequeue, before command waiters or the event
     /// mailbox. Only a currently monitored BSS can acquire a loss indication.
+    ///
+    /// `mt7925_mcu_connection_loss_iter` / `mt7921_mcu_connection_loss_iter`
+    /// read only the header's `bss_idx`: a station vif with that index and
+    /// beacon filtering gets `ieee80211_connection_loss`, whatever the
+    /// reason TLV holds. A short or odd trailing TLV is therefore still a
+    /// loss; only its reason goes unreported. Every event is logged: the
+    /// link ends on it, and a consumed one must not vanish.
     pub fn event(&mut self, modern: bool, frame: &[u8]) -> bool {
         if frame.get(28) != Some(&(if modern { 0x0c } else { 0x13 }))
             || frame.get(30).is_none_or(|o| (o & 4 != 0) != modern)
         {
             return false;
         }
-        let Some(body) = frame.get(36..) else {
+        let body = frame.get(36..).unwrap_or(&[]);
+        let Some(&bss) = body.first() else {
+            note_beacon_loss(None, None, false, body.len());
             return true;
         };
-        let Some(&bss) = body.first().filter(|&&b| b < 4) else {
-            return true;
-        };
+        // UNI `mt7925_uni_beacon_loss_event`: `{ bss_idx, pad[3] }` then
+        // `{ tag, len, reason, nr_btolink, pad[2] }`;
+        // CONNAC2 `mt76_connac_beacon_loss_event`: `{ bss_idx, reason }`.
         let reason = if modern {
-            if body.len() < 12
-                || !(8..=body.len() - 4)
-                    .contains(&(u16::from_le_bytes([body[6], body[7]]) as usize))
-            {
-                return true;
-            }
-            body[8]
+            body.get(6..9).and_then(|tlv| {
+                let len = usize::from(u16::from_le_bytes([tlv[0], tlv[1]]));
+                (len >= 5 && body.len() >= 4 + len).then_some(tlv[2])
+            })
         } else {
-            if body.len() < 4 {
-                return true;
-            }
-            body[1]
+            body.get(1).copied()
         };
-        if self.enabled(bss) {
+        let lost = bss < 8 && self.enabled(bss);
+        if lost {
             self.lost |= 1 << bss;
-            if crate::mt7921::debug::enabled() {
-                use core::fmt::Write;
-                let _ = writeln!(
-                    crate::platform::PriorityConsole::<7>,
-                    "mt76: firmware beacon loss bss={bss} reason={reason}"
-                );
-            }
         }
+        note_beacon_loss(Some(bss), reason, lost, body.len());
         true
     }
+}
+
+/// `mt76: firmware beacon loss ...`: the firmware's BSS_BEACON_LOSS event,
+/// whether it ends a monitored link (`ieee80211_connection_loss`) or is
+/// dropped (no such monitored BSS, or no header at all).
+#[cold]
+#[inline(never)]
+fn note_beacon_loss(bss: Option<u8>, reason: Option<u8>, lost: bool, len: usize) {
+    use core::fmt::Write;
+    let what = if lost {
+        "ends the monitored link"
+    } else {
+        "ignored: no monitored BSS"
+    };
+    let _ = match (bss, reason) {
+        (Some(bss), Some(reason)) => writeln!(
+            crate::platform::Console,
+            "mt76: firmware beacon loss bss={bss} reason={reason} ({what})"
+        ),
+        (Some(bss), None) => writeln!(
+            crate::platform::Console,
+            "mt76: firmware beacon loss bss={bss} reason=? ({len}-byte body; {what})"
+        ),
+        (None, _) => writeln!(
+            crate::platform::Console,
+            "mt76: firmware beacon loss event without a BSS index ({len}-byte body); ignored"
+        ),
+    };
 }
 
 impl<B: Backend> Session<B> {

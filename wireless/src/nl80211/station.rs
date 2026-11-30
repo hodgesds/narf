@@ -282,6 +282,10 @@ pub(super) async fn autodisconnect(
     let Ok(Some(claim_epoch)) = claimed else {
         return;
     };
+    narf_console::klog!(
+        "nl80211: {}: connection owner (portid {portid}) closed its socket; disconnecting (reason 3)",
+        iface.name()
+    );
     // Dropping a retired native future preserves the driver's own pending
     // command/DMA ownership; it must never resume against a later grant.
     let mut future = core::pin::pin!(iface.disassociate());
@@ -296,6 +300,12 @@ pub(super) async fn autodisconnect(
         && !iface.reports_disconnect_events()
         && current_owner_claim(iface.name(), namespace, index, claim_epoch)
     {
+        super::super::note_disconnect_event(
+            iface.name(),
+            3,
+            false,
+            "the connection owner's socket closed",
+        );
         publish_event(
             NL80211_FAMILY_ID,
             19,

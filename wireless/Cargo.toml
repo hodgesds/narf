@@ -17,6 +17,7 @@ release-managed = true
 # (`modules/MODULE_AUTHORING.md`).
 narf-lib = { path = "../lib", optional = true }
 narf-net = { path = "../net", optional = true }
+narf-console = { path = "../console", optional = true }
 narf-bus = { path = "../bus", optional = true }
 narf-crypto = { path = "../crypto", default-features = false }
 narf-capabilities = { path = "../capabilities", optional = true }
@@ -37,6 +38,7 @@ default = ["kernel"]
 kernel = [
     "dep:narf-lib",
     "dep:narf-net",
+    "dep:narf-console",
     "dep:narf-bus",
     "dep:narf-capabilities",
     "dep:narf-ipc",

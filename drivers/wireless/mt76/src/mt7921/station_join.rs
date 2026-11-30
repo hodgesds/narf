@@ -86,6 +86,19 @@ fn note_closing_without_grant(frequency_mhz: u32) {
     );
 }
 
+/// The station's TX grant failed its check without a policy change to
+/// re-derive from (a cleared policy, a revoked device): the owner fails
+/// closed for recovery. Logged once, on the transition.
+#[cold]
+#[inline(never)]
+fn note_tx_grant_revoked(error: Error, step: &str) {
+    use core::fmt::Write;
+    let _ = writeln!(
+        crate::platform::Console,
+        "mt76: station TX grant revoked ({error:?}) at {step}; failing the station closed"
+    );
+}
+
 /// The closing Deauthentication is not sent: the policy no longer permits
 /// TX on the operating channel (or the device is gone). The AP learns of
 /// the leave only from its own inactivity timer.
@@ -96,6 +109,54 @@ fn note_closing_not_sent(channel: u8, error: Error) {
     let _ = writeln!(
         crate::platform::Console,
         "mt76: closing deauthentication not sent on channel {channel}: TX not permitted ({error:?})"
+    );
+}
+
+/// What made an associated station's control work due
+/// (`service_control_in`).
+#[derive(Clone, Copy, Debug)]
+struct ControlDue {
+    switch: bool,
+    width: bool,
+    wmm: bool,
+    beacon_timing: bool,
+    policy: bool,
+    power_save: bool,
+    control: usize,
+    rx_ba: bool,
+    tx_ba: bool,
+}
+impl ControlDue {
+    fn any(self) -> bool {
+        self.switch
+            || self.width
+            || self.wmm
+            || self.beacon_timing
+            || self.policy
+            || self.power_save
+            || self.control != 0
+            || self.rx_ba
+            || self.tx_ba
+    }
+}
+
+/// One line per control pass, before its first firmware command.
+#[cold]
+#[inline(never)]
+fn note_control_due(due: ControlDue) {
+    use core::fmt::Write;
+    let _ = writeln!(
+        crate::platform::Console,
+        "mt76: station control work: switch={} width={} wmm={} beacon_timing={} policy={} ps={} control_frames={} rx_ba={} tx_ba={}",
+        due.switch,
+        due.width,
+        due.wmm,
+        due.beacon_timing,
+        due.policy,
+        due.power_save,
+        due.control,
+        due.rx_ba,
+        due.tx_ba
     );
 }
 
@@ -3413,6 +3474,9 @@ impl<B: Backend> Session<B> {
                 self.boot_started = None;
                 self.station.peer_lost = false;
                 self.station.loss = None;
+                if self.station.link == crate::mt7921::vif_slots::Link::HOME {
+                    self.backend.record_link_loss(None);
+                }
                 // A report from before this association is not its own.
                 self.station.link_stats = crate::mt7921::link_stats::LinkStats::starting_after(
                     self.backend.tx_rate_report().map(|report| report.sequence),
@@ -3837,6 +3901,35 @@ impl<B: Backend> Session<B> {
             .ok_or(Error::Authority)
             .and_then(|permission| self.backend.check_tx_permission(permission));
         if let Err(error) = result {
+            // A newly installed policy (a Country element hint, a user
+            // country) the established association's grant does not meet.
+            // cfg80211 applies it through the reg notifier first
+            // (`service_regulatory`, which `service_control_in` runs before
+            // other control work); a check that still fails here is
+            // `reg_leave_invalid_chans` -> `cfg80211_leave` ->
+            // `cfg80211_disconnect(WLAN_REASON_DEAUTH_LEAVING)`: a logged,
+            // decided leave whose teardown removes keys and the peer and
+            // reports the disconnect, not a silent firmware failure.
+            if error == Error::Authority
+                && self.station.permission.is_some()
+                && matches!(self.state, State::Associated { .. } | State::Running(_))
+                && self.policy_changed(&self.station)
+            {
+                if let Some(peer) = self.station.bss.as_ref().map(|bss| bss.bssid) {
+                    if !self.station.peer_lost {
+                        let _ = self.lose_peer(
+                            peer,
+                            WLAN_REASON_DEAUTH_LEAVING,
+                            false,
+                            "is no longer covered by the new regulatory policy",
+                        );
+                    }
+                    return Err(Error::DeviceGone);
+                }
+            }
+            if self.station.permission.is_some() {
+                note_tx_grant_revoked(error, self.associate_step);
+            }
             self.station.permission = None;
             self.station.bss_sec = None;
             self.station.wmm = None;
@@ -3944,17 +4037,19 @@ impl<B: Backend> Session<B> {
         if self.station.csa_block_tx && !switch_due {
             return Ok(());
         }
-        if !switch_due
-            && !width_due
-            && self.station.wmm_pending.is_none()
-            && self.station.next_beacon_timing.is_none()
-            && !self.policy_changed(&self.station)
-            && self.station.ps_wanted == self.station.ps_applied
-            && self.station.control_pending.is_empty()
-            && !self.station.rx_ba.pending(self.backend.now_ns())
-            && !self.station.tx_ba.pending(self.backend.now_ns())
-            || !self.data_pending.is_empty()
-        {
+        let now = self.backend.now_ns();
+        let due = ControlDue {
+            switch: switch_due,
+            width: width_due,
+            wmm: self.station.wmm_pending.is_some(),
+            beacon_timing: self.station.next_beacon_timing.is_some(),
+            policy: self.policy_changed(&self.station),
+            power_save: self.station.ps_wanted != self.station.ps_applied,
+            control: self.station.control_pending.len(),
+            rx_ba: self.station.rx_ba.pending(now),
+            tx_ba: self.station.tx_ba.pending(now),
+        };
+        if !due.any() || !self.data_pending.is_empty() {
             return Ok(());
         }
         let State::Associated { info, peer, .. } = associated else {
@@ -3969,9 +4064,17 @@ impl<B: Backend> Session<B> {
         {
             return Ok(());
         }
+        // The firmware's next line is `StaRecord`'s; name what made the
+        // control work due so a later failure there has its cause.
+        note_control_due(due);
         self.stage(Stage::StaRecord);
         self.boot_started = Some(self.backend.now_ns());
         let result = async {
+            // cfg80211's reg notifier (`mt79xx_regd_notifier`) applies a
+            // policy change before anything else is published under it:
+            // every later command's TX check runs against the re-derived
+            // grant, and a channel the policy no longer permits is left.
+            self.service_regulatory(info).await?;
             if switch_due {
                 if let Some(channel) = self.service_channel_switch(info, associated).await? {
                     // The state restored after the control work is the
@@ -3992,7 +4095,6 @@ impl<B: Backend> Session<B> {
             if width_due {
                 self.service_width_change(info, associated).await?;
             }
-            self.service_regulatory(info).await?;
             self.service_wmm_update().await?;
             if let Some(timing) = self.station.next_beacon_timing.take() {
                 self.program_beacon_timing(timing).await?;
@@ -4176,7 +4278,11 @@ impl<B: Backend> Session<B> {
     ) -> Error {
         note_link_loss(peer, why, reason, from_ap);
         self.station.peer_lost = true;
-        self.station.loss = Some(super::LinkLoss { reason, from_ap });
+        let loss = super::LinkLoss { reason, from_ap };
+        self.station.loss = Some(loss);
+        if self.station.link == crate::mt7921::vif_slots::Link::HOME {
+            self.backend.record_link_loss(Some(loss));
+        }
         self.station.rx_ba.fence();
         self.station.tx_ba.fence();
         self.clear_aggregate_receive();

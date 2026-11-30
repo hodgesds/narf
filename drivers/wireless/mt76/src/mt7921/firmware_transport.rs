@@ -761,12 +761,34 @@ pub(crate) struct LinkLoss {
     pub(crate) from_ap: bool,
 }
 
+/// The home station's link loss as its owner recorded it (`lose_peer`),
+/// readable without the owner lock: `reason | from_ap << 16 | 1 << 31`,
+/// 0 for none. The disconnect report must name the AP's reason even when
+/// another task holds the owner as the link goes down.
+static BOOT_LINK_LOSS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Record (or, on a new association, clear) the home station's link loss.
+pub(crate) fn record_boot_link_loss(loss: Option<LinkLoss>) {
+    let word = loss.map_or(0, |loss| {
+        u32::from(loss.reason) | u32::from(loss.from_ap) << 16 | 1 << 31
+    });
+    BOOT_LINK_LOSS.store(word, core::sync::atomic::Ordering::Release);
+}
+
 /// The reason the home station's association ended, if a peer loss ended
-/// it (`None` for a firmware or transport failure).
+/// it (`None` for a firmware or transport failure). The owner's own record
+/// wins when it is free; the recorded copy, taken here, covers an owner held
+/// elsewhere as the link goes down.
 pub(crate) fn boot_link_loss() -> Option<LinkLoss> {
+    let word = BOOT_LINK_LOSS.swap(0, core::sync::atomic::Ordering::AcqRel);
+    let recorded = (word & 1 << 31 != 0).then_some(LinkLoss {
+        reason: word as u16,
+        from_ap: word & 1 << 16 != 0,
+    });
     BOOT_OWNER
         .try_lock()
         .and_then(|owner| owner.as_ref().and_then(Transport::link_loss))
+        .or(recorded)
 }
 
 /// Start of one worker service pass (`mt792x_irq_tasklet`): mask and
@@ -1719,6 +1741,9 @@ trait Backend {
     /// Per-interface radio selected by a validated MT7925 JOIN grant.
     fn vif_bands(&mut self) -> &mut [u8; 4];
     fn beacon_monitor(&mut self) -> &mut beacon::Monitor;
+    /// The home station link's loss as `lose_peer` decided it (`None` on a
+    /// new association), for a disconnect report that cannot take the owner.
+    fn record_link_loss(&mut self, _loss: Option<LinkLoss>) {}
     fn close_p2p_capture(&mut self) {}
     fn configure_p2p_capture(
         &mut self,

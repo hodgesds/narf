@@ -1562,7 +1562,18 @@ fn route(
             station::set_control_port_for_link(iface.name(), namespace, index, over)?;
         }
         // cfg80211_disconnect: the owner goes first.
-        Operation::Disconnect => station::clear_owner_for_link(iface.name(), namespace, index)?,
+        Operation::Disconnect => {
+            // nl80211_disconnect's reason (default WLAN_REASON_DEAUTH_LEAVING).
+            // `WirelessNetIface::disassociate` takes no reason, so the
+            // driver's closing frame may carry its own; name the request.
+            let reason = u16_attr(&attrs, 54).ok().flatten().unwrap_or(3);
+            narf_console::klog!(
+                "nl80211: {}: DISCONNECT requested by portid {} (reason {reason})",
+                iface.name(),
+                context.portid
+            );
+            station::clear_owner_for_link(iface.name(), namespace, index)?
+        }
         Operation::Scan(_) | Operation::ScanFlagged(..) => {}
     }
     narf_scheduler::spawn(async move {
@@ -4803,6 +4814,13 @@ async fn execute(
             .await;
             let still_live = authorized_link(&admin, iface.as_ref(), ns, index);
             if result.is_ok() && !still_live {
+                // The association completed, but the link it was made for
+                // (authority, namespace or ifindex) no longer stands: the
+                // CONNECT reports failure and the new link is torn down.
+                narf_console::klog!(
+                    "nl80211: {}: connect completed after its link authority ended; disconnecting",
+                    iface.name()
+                );
                 let _ = iface.disassociate().await;
             }
             let status: u16 = if result.is_ok() && still_live { 0 } else { 1 };
@@ -4863,6 +4881,7 @@ async fn execute(
             if iface.reports_disconnect_events() {
                 return;
             }
+            super::note_disconnect_event(iface.name(), 3, false, "userspace DISCONNECT");
             push_attr(&mut attrs, 54, &3u16.to_ne_bytes());
             (DISCONNECT, 19)
         }

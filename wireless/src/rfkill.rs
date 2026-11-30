@@ -124,6 +124,10 @@ fn shut_down(wiphy: u64) {
         .into_iter()
         .filter(|iface| iface.wiphy_id() == wiphy && iface.connected_bssid().is_some())
     {
+        narf_console::klog!(
+            "rfkill: wiphy {wiphy} blocked; disconnecting {} (reason 3)",
+            iface.name()
+        );
         narf_scheduler::spawn(async move {
             if iface.disassociate().await.is_ok() && !iface.reports_disconnect_events() {
                 // WLAN_REASON_DEAUTH_LEAVING, locally generated.

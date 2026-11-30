@@ -4882,3 +4882,72 @@ kernel_test_in!(
     "drivers/wireless/mt7921/transport/pace",
     boot_keys_wait_for_a_contended_owner_without_spinning
 );
+
+/// `mt7925_mcu_connection_loss_iter` / `mt7921_mcu_connection_loss_iter`
+/// read only the event header's `bss_idx`: a monitored station BSS gets
+/// `ieee80211_connection_loss` whatever the reason TLV holds, so a short
+/// or odd TLV is still a loss. Another BSS, or a header with no index, is
+/// consumed without one; any other event is left to its receiver.
+fn mt76_beacon_loss_event_ends_a_monitored_link_whatever_its_tlv() -> TestResult {
+    let event = |modern: bool, body: &[u8]| {
+        let mut frame = vec![0u8; 36];
+        frame[28] = if modern { 0x0c } else { 0x13 };
+        frame[30] = if modern { 4 } else { 0 };
+        frame.extend_from_slice(body);
+        frame
+    };
+    let mut monitor = super::beacon::Monitor::default();
+    monitor.set(0, true);
+    for (modern, body) in [
+        (true, &[0, 0, 0, 0, 0, 0, 8, 0, 3, 0, 0, 0][..]),
+        (true, &[0, 0, 0, 0, 1, 0][..]),
+        (true, &[0][..]),
+        (false, &[0, 1, 0, 0][..]),
+        (false, &[0][..]),
+    ] {
+        if !monitor.event(modern, &event(modern, body)) || !monitor.take_loss(0) {
+            return TestResult::Fail("a monitored BSS's beacon-loss event was not a loss");
+        }
+    }
+    for body in [&[1, 0, 0, 0][..], &[][..], &[9][..]] {
+        if !monitor.event(true, &event(true, body)) || monitor.take_loss(0) || monitor.take_loss(1)
+        {
+            return TestResult::Fail("an unmonitored or index-less event was a loss");
+        }
+    }
+    if monitor.event(true, &event(false, &[0, 1, 0, 0])) || monitor.take_loss(0) {
+        return TestResult::Fail("a CONNAC2 event was taken as a UNI beacon loss");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/transport",
+    mt76_beacon_loss_event_ends_a_monitored_link_whatever_its_tlv
+);
+
+/// The home station's link loss is recorded where the disconnect report
+/// reads it without the owner lock: the AP's reason and origin survive an
+/// owner held elsewhere, are taken once, and a new association clears them.
+fn mt76_boot_link_loss_survives_a_held_owner() -> TestResult {
+    let loss = LinkLoss {
+        reason: 7,
+        from_ap: true,
+    };
+    record_boot_link_loss(Some(loss));
+    let held = BOOT_OWNER.try_lock();
+    let reported = boot_link_loss();
+    drop(held);
+    if reported != Some(loss) || boot_link_loss().is_some() {
+        return TestResult::Fail("recorded AP reason lost under a held owner, or reported twice");
+    }
+    record_boot_link_loss(Some(loss));
+    record_boot_link_loss(None);
+    if boot_link_loss().is_some() {
+        return TestResult::Fail("a new association kept the previous link's loss");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/transport",
+    mt76_boot_link_loss_survives_a_held_owner
+);

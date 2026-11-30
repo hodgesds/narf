@@ -1267,6 +1267,9 @@ impl Backend for Hardware {
     fn beacon_monitor(&mut self) -> &mut super::beacon::Monitor {
         &mut self.beacon_monitor
     }
+    fn record_link_loss(&mut self, loss: Option<super::LinkLoss>) {
+        super::record_boot_link_loss(loss);
+    }
     fn close_p2p_capture(&mut self) {
         if let Some(storage) = self.owner.storage.as_mut() {
             storage.p2p_capture.close();

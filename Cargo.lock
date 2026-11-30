@@ -4005,6 +4005,7 @@ dependencies = [
  "futures",
  "narf-bus",
  "narf-capabilities",
+ "narf-console",
  "narf-crypto",
  "narf-drivers",
  "narf-firmware",
