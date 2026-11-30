@@ -155,10 +155,10 @@ impl<B: Backend> Session<B> {
         permission: crate::mt7921::association::TxPermission,
     ) -> Result<(), Error> {
         self.check_station_tx()?;
-        self.set_scan_power(permission, info.capabilities.phy.spatial_streams, true)
+        self.set_channel_power(permission, info.capabilities.phy.spatial_streams, true)
             .await?;
         self.check_station_tx()?;
-        self.set_scan_domain(&associated_domain(info, permission, None, &[], false)?)
+        self.set_channel_domain(&associated_domain(info, permission, None, &[], false)?)
             .await?;
         self.check_station_tx()
     }

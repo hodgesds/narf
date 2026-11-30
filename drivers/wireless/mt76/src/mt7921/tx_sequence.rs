@@ -55,6 +55,10 @@ pub(super) struct Owner {
     next: u16,
     occupied: [u64; 2],
     sample: Option<Sample>,
+    // Managed authentication and (re)association use the peer WCID and PID
+    // as mt76_tx_status_skb_get does, independently of BA/rate samples.
+    mlme: Option<(u16, u8, Option<bool>)>,
+    retired_mlme: Vec<(u16, u8, u64)>,
     rate: Option<RateSample>,
     last_rate_ns: Option<u64>,
     rate_report: Option<RateReport>,
@@ -66,6 +70,8 @@ impl Owner {
             next: FIRST_PID,
             occupied: [0; 2],
             sample: None,
+            mlme: None,
+            retired_mlme: Vec::new(),
             rate: None,
             last_rate_ns: None,
             rate_report: None,
@@ -122,6 +128,40 @@ impl Owner {
     pub fn begin_rate(&mut self, token: u16) {
         if let Some(rate) = self.rate.as_mut() {
             rate.token = Some(token);
+        }
+    }
+    /// mt76_tx_status_skb_add falls back to NO_SKB if its PID pool is full.
+    pub fn start_mlme(&mut self, wcid: u16, now: u64) -> Result<Option<u8>, Error> {
+        if self.mlme.is_some() {
+            return Err(Error::Busy);
+        }
+        self.retired_mlme.retain(|&(_, pid, expires)| {
+            if expires > now {
+                return true;
+            }
+            self.occupied[usize::from(pid) / 64] &= !(1u64 << (pid % 64));
+            false
+        });
+        let pid = self.reserve_pid();
+        self.mlme = pid.map(|pid| (wcid, pid, None));
+        Ok(pid)
+    }
+    pub fn mlme_ack(&self) -> Option<bool> {
+        self.mlme.and_then(|(_, _, ack)| ack)
+    }
+    /// TXS may follow a valid response. Hold the old identity until TXS
+    /// arrives or the retired packet ages out (MT_TX_STATUS_SKB_TIMEOUT).
+    /// Without DMA retirement only a firmware reset can reclaim this PID.
+    pub fn finish_mlme(&mut self, retired: bool, now: u64) {
+        if let Some((wcid, pid, ack)) = self.mlme.take() {
+            if retired {
+                if ack.is_some() {
+                    self.release_pid(pid);
+                } else {
+                    self.retired_mlme
+                        .push((wcid, pid, now.saturating_add(250_000_000)));
+                }
+            }
         }
     }
     /// The station's latest sampled TX status.
@@ -244,8 +284,23 @@ impl Owner {
     /// Validate the entire event before mutating the single retained sample.
     /// Unrequested PIDs are diagnostics; a current PID with conflicting
     /// WCID/TID/format/sequence is never accepted as a new observation.
-    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let reports = reports(bytes)?;
+    pub fn receive(&mut self, modern: bool, bytes: &[u8]) -> Result<(), Error> {
+        let reports = reports(modern, bytes)?;
+        for report in reports.iter().filter(|r| r.format <= 1) {
+            if let Some((wcid, pid, ack)) = self.mlme.as_mut() {
+                if report.pid == *pid && report.wcid == *wcid && ack.is_none() {
+                    *ack = Some(!report.failed);
+                }
+            }
+            if let Some(index) = self
+                .retired_mlme
+                .iter()
+                .position(|&(wcid, pid, _)| report.wcid == wcid && report.pid == pid)
+            {
+                let (_, pid, _) = self.retired_mlme.swap_remove(index);
+                self.release_pid(pid);
+            }
+        }
         // `mt76_connac2_mac_fill_txs` for the rate sample's PID and WCID.
         if let Some(mut rate) = self.rate.filter(|rate| rate.token.is_some()) {
             for report in reports
@@ -269,6 +324,13 @@ impl Owner {
                     failures: failures.saturating_add(u32::from(report.failed)),
                     sequence,
                 });
+                if crate::mt7921::debug::enabled() && (sequence <= 24 || sequence.is_power_of_two())
+                {
+                    use core::fmt::Write;
+                    let _ = writeln!(crate::platform::PriorityConsole::<7>,
+                        "mt76: data TX status #{sequence} token={} wcid={} pid={} tid={} ack={} rate={:#x}",
+                        rate.token.unwrap_or_default(), report.wcid, report.pid, report.tid, !report.failed, report.tx_rate);
+                }
                 rate.reported = true;
             }
             self.rate = Some(rate);
@@ -384,7 +446,14 @@ struct Report {
     tx_rate: u16,
     bw: u8,
 }
-fn reports(bytes: &[u8]) -> Result<Vec<Report>, Error> {
+fn reports(modern: bool, bytes: &[u8]) -> Result<Vec<Report>, Error> {
+    // mt7925_queue_rx_skb skips four dwords and walks twelve per report.
+    // mt7921_queue_rx_skb skips two and walks eight.
+    let (prefix, stride, wcid_mask, bw_mask) = if modern {
+        (16, 48, 0xfff, 7)
+    } else {
+        (8, 32, 0x3ff, 3)
+    };
     if bytes.len() < 8 {
         return Err(Error::MalformedEvent);
     }
@@ -392,22 +461,20 @@ fn reports(bytes: &[u8]) -> Result<Vec<Report>, Error> {
     let len = (header & 0xffff) as usize;
     // A `PKT_TYPE_TXS` packet (`mt7921_queue_rx_skb` → `mt7921_mac_add_txs`).
     if crate::mt7921::txrx::rx_packet(header) != crate::mt7921::txrx::RxPacket::TxStatus
-        || len < 8
+        || len < prefix
         || len > bytes.len()
         || len > 4096
     {
         return Err(Error::MalformedEvent);
     }
-    // `for (rxd += 2; rxd + 8 <= end; rxd += 8)`: every complete 8-dword
-    // record after the 2-dword header. A trailing partial record is none.
-    let mut reports = Vec::with_capacity((len - 8) / 32);
-    for data in bytes[8..len].chunks_exact(32) {
+    let mut reports = Vec::with_capacity((len - prefix) / stride);
+    for data in bytes[prefix..len].chunks_exact(stride) {
         let word = |offset| u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
         let r0 = word(0);
         reports.push(Report {
             pid: (word(12) >> 24) as u8,
             tid: ((r0 >> 26) & 7) as u8,
-            wcid: ((word(8) >> 16) & 0x3ff) as u16,
+            wcid: ((word(8) >> 16) & wcid_mask) as u16,
             format: ((r0 >> 23) & 3) as u8,
             ampdu: r0 & (1 << 25) != 0,
             // `mt76_connac2_mac_add_txs_skb`: ACKed unless a bit of
@@ -416,7 +483,7 @@ fn reports(bytes: &[u8]) -> Result<Vec<Report>, Error> {
             failed: r0 & (7 << 16) != 0,
             sequence: (word(4) >> 20) as u16,
             tx_rate: (r0 & 0x3fff) as u16,
-            bw: ((r0 >> 29) & 3) as u8,
+            bw: ((r0 >> 29) & bw_mask) as u8,
         });
     }
     Ok(reports)

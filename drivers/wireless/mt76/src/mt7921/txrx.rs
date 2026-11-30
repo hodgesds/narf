@@ -172,6 +172,8 @@ pub const RXD1_WLAN_IDX_MASK: u32 = 0x3FF;
 pub const RXD1_FCS_ERR: u32 = 1 << 27;
 pub const RXD1_ICV_ERR: u32 = 1 << 25;
 
+/// RXD2 errors that invalidate a native station MPDU on both generations.
+pub(super) const RXD2_NATIVE_ERRORS: u32 = (1 << 23) | (1 << 24); // AMSDU_ERR, MAX_LEN_ERROR
 /// RXD dword 2 — BSSID + header offset.
 ///
 /// `MT_RXD2_NORMAL_HDR_OFFSET` = GENMASK(15, 14).

@@ -53,6 +53,8 @@ mod group_link;
 #[path = "station_mcu.rs"]
 mod station;
 pub use station::{NicCapabilities, PhyCapabilities, RadioInfo};
+#[path = "station_beacon.rs"]
+pub(super) mod beacon;
 #[path = "passive_scan.rs"]
 mod scan;
 pub use scan::{
@@ -145,6 +147,11 @@ impl<T> KeyWork<T> {
 static KEY_WORK: crate::platform::Mutex<Option<KeyWork<Transport>>> =
     crate::platform::Mutex::new(None);
 
+// IRQ and timer futures retain only their most recent waker. Once an async
+// caller starts driving KEY_WORK it must keep that role until completion or
+// cancellation. A synchronous packet drain can advance otherwise idle work.
+static KEY_POLLER: crate::platform::Mutex<()> = crate::platform::Mutex::new(());
+
 /// The bound of a parked owner wait: an interrupt-driven owner re-polls at
 /// least this often (a lost event or a hung MCU still reaches the wait's own
 /// timeout), and a polled owner samples its condition at this period.
@@ -222,6 +229,9 @@ fn acquire<T: 'static>(
 /// One synchronous step of the retained work: `Pending` while another party
 /// holds an owner lock (the caller reports `Busy`).
 fn poll_boot_keys(cx: &mut core::task::Context<'_>) -> Poll<Result<(), Error>> {
+    let Some(_poller) = KEY_POLLER.try_lock() else {
+        return Poll::Pending;
+    };
     poll_boot_keys_in(cx, None)
 }
 
@@ -354,6 +364,7 @@ pub(super) fn provision_after_reprobe() {
 }
 
 async fn finish_boot_keys() -> Result<(), Error> {
+    let _poller = KEY_POLLER.lock().await;
     let mut locks = KeyLocks::default();
     poll_fn(|cx| poll_boot_keys_in(cx, Some(&mut locks))).await
 }
@@ -889,16 +900,25 @@ pub(crate) static BOOT_POWER_SAVE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
 
 pub fn step_boot_network(tx: Option<&[u8]>) -> Result<PacketStep, Error> {
+    with_packet_owner(|owner| owner.step_network(tx))
+}
+
+/// Key work can claim the transport again between poll completion and the
+/// packet step. Take the two locks in the same order as prepare_boot_keys.
+fn with_packet_owner<T>(step: impl FnOnce(&mut Transport) -> Result<T, Error>) -> Result<T, Error> {
     prepare_boot_keys()?;
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
     match poll_boot_keys(&mut cx) {
         Poll::Ready(result) => result?,
         Poll::Pending => return Err(Error::Busy),
     }
-    let Some(mut owner) = BOOT_OWNER.try_lock() else {
+    let work = KEY_WORK.try_lock().ok_or(Error::Busy)?;
+    if work.is_some() {
         return Err(Error::Busy);
-    };
-    owner.as_mut().ok_or(Error::DeviceGone)?.step_network(tx)
+    }
+    let mut owner = BOOT_OWNER.try_lock().ok_or(Error::Busy)?;
+    drop(work);
+    step(owner.as_mut().ok_or(Error::DeviceGone)?)
 }
 
 fn prepare_boot_keys() -> Result<(), Error> {
@@ -997,19 +1017,7 @@ pub(crate) fn step_boot_group_network(
     link: crate::mt7921::vif_slots::Link,
     tx: Option<&[u8]>,
 ) -> Result<PacketStep, Error> {
-    prepare_boot_keys()?;
-    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
-    match poll_boot_keys(&mut cx) {
-        Poll::Ready(result) => result?,
-        Poll::Pending => return Err(Error::Busy),
-    }
-    let Some(mut owner) = BOOT_OWNER.try_lock() else {
-        return Err(Error::Busy);
-    };
-    owner
-        .as_mut()
-        .ok_or(Error::DeviceGone)?
-        .step_group_network(link, tx)
+    with_packet_owner(|owner| owner.step_group_network(link, tx))
 }
 /// The group-link analogue of `boot_receive_current`.
 pub(crate) fn boot_group_receive_current(
@@ -1071,16 +1079,7 @@ pub(crate) async fn boot_go_request(
 pub(crate) fn step_boot_go_network(
     tx: Option<&[u8]>,
 ) -> Result<(PacketStep, Vec<ApRxEvent>), Error> {
-    prepare_boot_keys()?;
-    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
-    match poll_boot_keys(&mut cx) {
-        Poll::Ready(result) => result?,
-        Poll::Pending => return Err(Error::Busy),
-    }
-    let Some(mut owner) = BOOT_OWNER.try_lock() else {
-        return Err(Error::Busy);
-    };
-    owner.as_mut().ok_or(Error::DeviceGone)?.step_go_network(tx)
+    with_packet_owner(|owner| owner.step_go_network(tx))
 }
 /// Whether a GO batch epoch is still current (`go_receive_current`).
 pub(crate) fn boot_go_receive_current(epoch: u64) -> Result<bool, Error> {
@@ -1717,6 +1716,9 @@ struct CapturedData {
 }
 
 trait Backend {
+    /// Per-interface radio selected by a validated MT7925 JOIN grant.
+    fn vif_bands(&mut self) -> &mut [u8; 4];
+    fn beacon_monitor(&mut self) -> &mut beacon::Monitor;
     fn close_p2p_capture(&mut self) {}
     fn configure_p2p_capture(
         &mut self,
@@ -1857,6 +1859,9 @@ trait Backend {
         wcid: u16,
         rate: crate::mt7921::association::LegacyRate,
     ) -> Result<(), Error>;
+    /// ACK status of the current managed auth/(re)association MPDU.
+    fn mlme_ack(&self) -> Option<bool>;
+    fn finish_mlme(&mut self, retired: bool);
     fn management_complete(
         &mut self,
     ) -> Result<Option<crate::mt7921::packet_tx::Completion>, Error>;
@@ -2015,6 +2020,9 @@ struct StationLink {
     /// state the firmware BSS last took (`UNI_BSS_INFO_PS`; awake after
     /// each association).
     ps_wanted: bool,
+    beacon_timings: beacon::Timings,
+    beacon_timing: Option<beacon::Timing>,
+    next_beacon_timing: Option<beacon::Timing>,
     ps_applied: bool,
     /// The regulatory policy snapshot the grant and the firmware channel
     /// domain / power limits were last programmed from.
@@ -2097,6 +2105,9 @@ impl StationLink {
             loss: None,
             link_stats: crate::mt7921::link_stats::LinkStats::default(),
             ps_wanted: false,
+            beacon_timings: beacon::Timings::default(),
+            beacon_timing: None,
+            next_beacon_timing: None,
             ps_applied: false,
             applied_policy: None,
             reassociate_from: None,

@@ -97,6 +97,8 @@ fn rig_with(
     Ok((
         words,
         Hardware {
+            vif_bands: [crate::mt7921::regs::MT7925_BAND_AUTO; 4],
+            beacon_monitor: Default::default(),
             mmio,
             device,
             authority: Cap::bootstrap(),
@@ -688,6 +690,10 @@ fn mcu_management_buffer_waits_for_dma_and_firmware_release_in_either_order() ->
             if hw.management_complete() != Ok(Some(packet_tx::Completion { token, status: 0 })) {
                 return TestResult::Fail("two-phase completion did not retire token");
             }
+            if hw.mlme_ack().is_some() {
+                return TestResult::Fail("buffer retirement supplied a management ACK");
+            }
+            hw.finish_mlme(true);
         }
         hw.owner.published = false; // model has no actual DMA engine
     }

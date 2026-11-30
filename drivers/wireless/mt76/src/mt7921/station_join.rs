@@ -109,8 +109,10 @@ pub(super) fn association_comeback(
 #[derive(Clone, Copy, Debug)]
 struct FailedJoin {
     info: super::RadioInfo,
-    /// The AP accepted the association (the join failed in its RSNA).
+    /// The AP accepted the association response.
     associated: bool,
+    installed_ptk: bool,
+    protect_teardown: bool,
     /// The negotiated HE profile: its BSS HE record is cleared too.
     he: Option<crate::mt7921::he::Profile>,
     permission: Option<crate::mt7921::association::TxPermission>,
@@ -499,6 +501,19 @@ pub(crate) fn sa_query_response(frame: &[u8], own: [u8; 6], peer: [u8; 6]) -> Op
     Some(response)
 }
 
+/// Linux ieee80211_hdrlen for three-address data. The Order bit extends
+/// only QoS headers. A-MSDU payloads take their own deaggregation path.
+fn station_msdu_body(frame: &[u8], fc: u16) -> Option<&[u8]> {
+    if fc & 0x80 == 0 {
+        return frame.get(24..);
+    }
+    if frame.get(24)? & 0x80 != 0 {
+        return None;
+    }
+    let header_len = if fc & 0x8000 != 0 { 30 } else { 26 };
+    frame.get(header_len..)
+}
+
 pub(crate) fn extract_eapol(frame: &[u8]) -> Option<&[u8]> {
     extract_native_eapol(frame, false)
 }
@@ -509,23 +524,13 @@ fn extract_native_eapol(frame: &[u8], decrypted: bool) -> Option<&[u8]> {
     let fc =
         u16::from_le_bytes([header[0], header[1]]) & if decrypted { !0x4000 } else { u16::MAX };
     if !matches!(fc & 0xff, 0x08 | 0x88)
-        || !matches!(fc & 0xc700, 0x0100 | 0x0200)
+        || !matches!(fc & 0x4700, 0x0100 | 0x0200)
         || header[22] & 15 != 0
     {
         return None;
     }
-    let snap_offset = if fc & 0x80 != 0 {
-        if frame.get(24)? & 0x80 != 0 {
-            return None;
-        }
-        26
-    } else {
-        24
-    };
-    if frame.get(snap_offset..snap_offset + 8)? != [0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e] {
-        return None;
-    }
-    let pdu = frame.get(snap_offset + 8..)?;
+    let body = station_msdu_body(frame, fc)?;
+    let pdu = body.strip_prefix(&[0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e])?;
     let eapol = pdu.get(..4)?;
     if !(1..=3).contains(&eapol[0]) || eapol[1] != 3 {
         return None;
@@ -536,8 +541,14 @@ fn extract_native_eapol(frame: &[u8], decrypted: bool) -> Option<&[u8]> {
 /// An authenticator EAPOL PDU must come from the negotiated AP to this
 /// station, in a validated native FromDS MPDU. Ethernet/descriptor fallbacks
 /// cannot establish peer identity for the controlled port.
-pub(super) fn peer_eapol(packet: &[u8], own: [u8; 6], peer: [u8; 6], channel: u8) -> Option<&[u8]> {
-    let frame = rx_on_channel(packet, channel)?;
+pub(super) fn peer_eapol(
+    packet: &[u8],
+    own: [u8; 6],
+    peer: [u8; 6],
+    channel: u8,
+    modern: bool,
+) -> Option<&[u8]> {
+    let frame = rx_on_channel(packet, channel, modern)?;
     let header = frame.get(..24)?;
     if header[1] & 3 != 2
         || header[4..10] != own
@@ -594,21 +605,12 @@ pub fn to_ethernet(frame: &[u8]) -> Option<Vec<u8>> {
     let header = frame.get(..24)?;
     let fc = u16::from_le_bytes([header[0], header[1]]);
     if !matches!(fc & 0xff, 0x08 | 0x88)
-        || fc & 0xc700 != 0x0200 // FromDS only; no fragments, protection or HT control.
+        || fc & 0x4700 != 0x0200 // FromDS only, unfragmented and already decrypted.
         || header[22] & 15 != 0
     {
         return None;
     }
-    let body_offset = if fc & 0x80 != 0 {
-        let qos = frame.get(24..26)?;
-        if qos[0] & 0x80 != 0 {
-            return None; // A-MSDU needs its own bounded deaggregation path.
-        }
-        26
-    } else {
-        24
-    };
-    let body = &frame[body_offset..];
+    let body = station_msdu_body(frame, fc)?;
     let (type_or_length, payload) = match tunnel_protocol(body) {
         Some(protocol) => (protocol, &body[8..]),
         // An 802.3 MSDU carries at least the 802.2 DSAP/SSAP/control header.
@@ -729,6 +731,12 @@ impl<B: Backend> Session<B> {
             return Ok(false);
         }
         self.backend.check()?;
+        // cfg80211 can install the AP's country IE immediately after CONNECT.
+        // Close publication until service_regulatory has applied the new
+        // limits or decided that this station must leave its channel.
+        if self.policy_changed(station) {
+            return Ok(false);
+        }
         let Some(permission) = station.permission else {
             return Ok(false);
         };
@@ -978,7 +986,8 @@ impl<B: Backend> Session<B> {
             && !self.p2p_rf_busy()
             && matches!(state, State::Associated { .. })
             && self.data_pending.is_empty()
-            && (station.wmm_pending.is_some()
+            && (station.next_beacon_timing.is_some()
+                || station.wmm_pending.is_some()
                 || station
                     .csa
                     .is_some_and(|(_, at)| self.backend.now_ns() >= at)
@@ -1259,6 +1268,13 @@ impl<B: Backend> Session<B> {
             _ => return Err(Error::Busy),
         };
         self.backend.check()?;
+        if self
+            .backend
+            .beacon_monitor()
+            .take_loss(self.station.link.bss())
+        {
+            return Err(self.lose_peer(peer, 4, false, "firmware reported beacon loss"));
+        }
         if !self.sync_receive_capture()? {
             self.clear_aggregate_receive();
         }
@@ -1290,7 +1306,7 @@ impl<B: Backend> Session<B> {
             // gates (Linux `mt792x_rx_get_wcid` -> its `mt792x_sta`); that
             // owner applies its own gates when it drains the queue.
             if self.group.is_some() || self.go.is_some() {
-                let (group, go) = super::scan::rx_native_with_amsdu(&packet.bytes)
+                let (group, go) = super::scan::station_rx(&packet.bytes, self.firmware.connac3)
                     .map_or((false, false), |native| {
                         (self.other_owns_rx(&native), self.go_owns_rx(&native))
                     });
@@ -1309,13 +1325,28 @@ impl<B: Backend> Session<B> {
                 self.clear_aggregate_receive();
                 continue;
             }
-            let Some(native) = super::scan::rx_native_with_amsdu(&packet.bytes) else {
+            let Some(native) = super::scan::station_rx(&packet.bytes, self.firmware.connac3) else {
                 self.clear_aggregate_receive();
                 continue;
             };
             if native.channel != channel {
                 self.clear_aggregate_receive();
                 continue;
+            }
+            // Only a Beacon of this associated AP can change its timing.
+            if native.ccmp.is_none()
+                && native.frame.first() == Some(&0x80)
+                && native.frame.get(4..10) == Some(&[0xff; 6][..])
+                && native.frame.get(10..16) == Some(&peer[..])
+                && native.frame.get(16..22) == Some(&peer[..])
+                && native.frame.len() >= 36
+            {
+                let interval = u16::from_le_bytes([native.frame[32], native.frame[33]]);
+                if interval != 0 {
+                    let timing = super::beacon::Timing::from_ies(interval, &native.frame[36..]);
+                    self.station.next_beacon_timing =
+                        (self.station.beacon_timing != Some(timing)).then_some(timing);
+                }
             }
             // GET_STATION: every frame the AP sent on the operating channel
             // contributes its signal; data frames also their rate.
@@ -1879,7 +1910,8 @@ impl<B: Backend> Session<B> {
         }
     }
     pub(super) fn data_controls_pending(&self) -> bool {
-        self.station.wmm_pending.is_some()
+        self.policy_changed(&self.station)
+            || self.station.wmm_pending.is_some()
             || !self.station.control_pending.is_empty()
             || self.station.rx_ba.pending(self.backend.now_ns())
             || self.station.tx_ba.pending(self.backend.now_ns())
@@ -2181,8 +2213,8 @@ impl<B: Backend> Session<B> {
     /// the join grant (`drv_mgd_prepare_tx`). A TX status without ACK
     /// retries at once (`auth_data->timeout = jiffies - 1`); after an ACK
     /// the try waits `reply_ms` for `reply`, then retries. A reply that
-    /// `reply` refuses, a missing TX status (the token stays owned until its
-    /// native release) and any other failure end the exchange.
+    /// `reply` refuses ends the exchange. With no TX status, the original
+    /// rounded half-second MLME timeout drives the next attempt.
     ///
     /// A (Re)Association Response rejecting the request temporarily with an
     /// association comeback time (`reply` stores it in `comeback` and
@@ -2208,11 +2240,42 @@ impl<B: Backend> Session<B> {
             self.prepare_join_tx(join_roc, frequency_mhz, roc_ms)
                 .await?;
             self.associate_step = steps[1];
-            let why = match self.send_management(frame, peer).await {
+            // ieee80211_auth / ieee80211_do_assoc use a rounded HZ/2
+            // timeout until ieee80211_sta_work receives an actual TX status.
+            let now = self.backend.now_ns();
+            let mut deadline =
+                (now.saturating_add(500_000_000) / 1_000_000_000 + 1).saturating_mul(1_000_000_000);
+            let sent = self.send_management(frame, peer).await;
+            let mut ack = None;
+            let why = match sent {
                 Ok(_) => {
                     self.associate_step = steps[2];
-                    match self.wait_station_rx(reply_ms, &mut reply).await {
-                        Err(Error::Timeout) => "no reply",
+                    let result = self
+                        .wait_station_rx_until(1500 + reply_ms, &mut reply, |backend| {
+                            let now = backend.now_ns();
+                            if ack.is_none() {
+                                ack = backend.mlme_ack();
+                                match ack {
+                                    Some(true) => {
+                                        deadline = now.saturating_add(reply_ms * 1_000_000)
+                                    }
+                                    Some(false) => return Err(Error::Timeout),
+                                    None => {}
+                                }
+                            }
+                            if now >= deadline {
+                                return Err(Error::Timeout);
+                            }
+                            Ok(())
+                        })
+                        .await;
+                    self.backend.finish_mlme(true);
+                    match result {
+                        Err(Error::Timeout) => match ack {
+                            Some(false) => "not acknowledged",
+                            Some(true) => "acknowledged, no reply",
+                            None => "no TX status or reply",
+                        },
                         Err(Error::Rejected(WLAN_STATUS_ASSOC_REJECTED_TEMPORARILY))
                             if comeback.is_some_and(|tu| {
                                 tu.load(core::sync::atomic::Ordering::Acquire) != NO_COMEBACK
@@ -2241,8 +2304,14 @@ impl<B: Backend> Session<B> {
                         result => return result,
                     }
                 }
-                Err(Error::Rejected(_)) => "not acknowledged",
-                Err(error) => return Err(error),
+                Err(Error::Rejected(_)) => {
+                    self.backend.finish_mlme(true);
+                    "transmit failed"
+                }
+                Err(error) => {
+                    self.backend.finish_mlme(false);
+                    return Err(error);
+                }
             };
             // The operation's 30 s budget also ends a try with Timeout;
             // it is never retried.
@@ -2282,6 +2351,7 @@ impl<B: Backend> Session<B> {
         frequency_mhz: u32,
     ) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>), Error> {
         use narf_wireless::sae::{SaeError, SaeSession};
+        let modern = self.firmware.connac3;
         let join = plan.sae().ok_or(Error::MalformedEvent)?;
         let (h2e, selector) = (join.h2e(), join.akm_suite_selector());
         let mut session = if h2e {
@@ -2321,7 +2391,7 @@ impl<B: Backend> Session<B> {
                     ["auth-roc", "auth-sae-tx", "auth-sae-rx"],
                     None,
                     |_, packet| {
-                        if let Some(reply) = rx_on_channel(packet, rx_channel) {
+                        if let Some(reply) = rx_on_channel(packet, rx_channel, modern) {
                             if let Some(step) = plan
                                 .sae_authentication_response(reply, &mut session)
                                 .map_err(|_| Error::MalformedEvent)?
@@ -2356,27 +2426,72 @@ impl<B: Backend> Session<B> {
         frequency_mhz: u32,
         steps: [&'static str; 3],
     ) -> Result<Vec<u8>, Error> {
-        self.mlme_exchange(
-            join_roc,
-            frequency_mhz,
-            JOIN_ROC_MS,
-            frame,
-            AUTH_TIMEOUT_SHORT_MS,
-            steps,
-            None,
-            |_, packet| {
-                if let Some(frame) = rx_on_channel(packet, rx_channel) {
-                    if let Some(assoc) = plan
-                        .authentication_response(frame)
-                        .map_err(|_| Error::MalformedEvent)?
-                    {
-                        return Ok(Some(assoc.to_vec()));
+        let modern = self.firmware.connac3;
+        let trace = modern && crate::mt7921::debug::enabled();
+        let (mut received, mut admitted, mut auth) = (0u32, 0u32, 0u32);
+        let mut first_rejected_rxd = None;
+        let mut frame_types = [0u8; 16];
+        let result = self
+            .mlme_exchange(
+                join_roc,
+                frequency_mhz,
+                JOIN_ROC_MS,
+                frame,
+                AUTH_TIMEOUT_SHORT_MS,
+                steps,
+                None,
+                |_, packet| {
+                    if trace {
+                        received += 1;
                     }
-                }
-                Ok(None)
-            },
-        )
-        .await
+                    if let Some(frame) = rx_on_channel(packet, rx_channel, modern) {
+                        if trace {
+                            admitted += 1;
+                            if let Some(&fc) = frame.first() {
+                                if let Some(slot) = frame_types.get_mut(admitted as usize - 1) {
+                                    *slot = fc;
+                                }
+                                auth += u32::from(fc == 0xb0);
+                            }
+                        }
+                        if let Some(assoc) = plan
+                            .authentication_response(frame)
+                            .map_err(|_| Error::MalformedEvent)?
+                        {
+                            return Ok(Some(assoc.to_vec()));
+                        }
+                    } else if trace && first_rejected_rxd.is_none() && packet.len() >= 20 {
+                        let mut rxd = [0u32; 5];
+                        for (word, bytes) in rxd.iter_mut().zip(packet.chunks_exact(4)) {
+                            *word = u32::from_le_bytes(bytes.try_into().unwrap());
+                        }
+                        first_rejected_rxd = Some(rxd);
+                    }
+                    Ok(None)
+                },
+            )
+            .await;
+        if trace && matches!(result, Err(Error::Timeout)) {
+            use core::fmt::Write;
+            let n = (admitted as usize).min(frame_types.len());
+            let _ = writeln!(crate::platform::PriorityConsole::<7>, "mt7925: auth RX channel={rx_channel} packets={received} admitted={admitted} auth={auth} fc={:x?} first_rejected_rxd={first_rejected_rxd:x?}", &frame_types[..n]);
+        }
+        result
+    }
+
+    fn bind_station_bss(&mut self, record: &mut [u8]) -> Result<(), Error> {
+        crate::mt7921::p2p_wire::group_bss(record, self.station.network)?;
+        if record[16] == 0 {
+            if let Some(t) = self.station.beacon_timing {
+                record[26..28].copy_from_slice(&t.interval.to_le_bytes());
+                record[28] = t.dtim;
+            }
+        }
+        if self.firmware.connac3 {
+            let vif = self.station.link.vif().index();
+            record[11] = self.backend.vif_bands()[usize::from(vif)];
+        }
+        Ok(())
     }
 
     pub(super) async fn associate_station(
@@ -2423,12 +2538,19 @@ impl<B: Backend> Session<B> {
         // No station BSS is live here, so the role cannot change under an
         // already published BSS record.
         self.station.network = network;
+        let timing = self.station.beacon_timings.for_bss(bss);
+        self.station.beacon_timing = Some(timing);
+        self.station.next_beacon_timing = None;
         // The UNI BSS SEC identity for this join, retained for the
         // exact BSS-disable record at teardown (see
         // `StationLink::bss_sec`). Set for every radio; only the
         // 7925 teardown reads it. Cleared with the rest of the
         // join state on failure (below).
-        self.station.bss_sec = Some(crate::mt7921::association::uni_bss_sec_for(security));
+        // mt7925_set_key publishes the cipher when the first key is installed.
+        // Open-system authentication and the initial EAPOL frames precede it.
+        let initial_sec = crate::mt7921::association::uni_bss_sec_for(Security::Open);
+        let negotiated_sec = crate::mt7921::association::uni_bss_sec_for(security);
+        self.station.bss_sec = Some(initial_sec);
         let six = crate::mt7921::association::is_six_ghz(bss);
         let band = if six {
             // MT_NIC_CAP_6G gates the 6 GHz band (mt7921/mcu.c:595).
@@ -2455,10 +2577,13 @@ impl<B: Backend> Session<B> {
             crate::mt7921::channel::rx_channel(band, bss.channel).ok_or(Error::Bounds)?;
         let frequency_mhz =
             crate::mt7921::channel::frequency_in(band, bss.channel).ok_or(Error::Bounds)?;
-        let initial_limits = permission
-            .rate_limits_for_paths(info.capabilities.phy.spatial_streams)
-            .ok_or(Error::Bounds)?;
         let own = info.capabilities.mac;
+        // Reject an unrepresentable per-chain ceiling before opening the VIF
+        // or publishing any part of a new station session.
+        permission
+            .rate_ceiling_for_paths(info.capabilities.phy.spatial_streams)
+            .ok_or(Error::Bounds)?;
+        let modern = self.firmware.connac3;
         let ciphers = crate::mt7921::association::supplicant_ciphers(extra_ies);
         let mut plan =
             JoinPlan::prepare_native(bss, own, ssid, security, info, permission, ciphers)?;
@@ -2512,6 +2637,9 @@ impl<B: Backend> Session<B> {
         // Roaming: this join is a reassociation away from that AP.
         let reassociate_from = self.station.reassociate_from.take();
         let mut join_roc: Option<super::p2p::JoinRoc> = None;
+        let mut ap_associated = false;
+        let mut installed_ptk = false;
+        let mut protect_teardown = false;
         let result = async {
             if setup {
                 self.stage(Stage::ScanSetup);
@@ -2526,75 +2654,36 @@ impl<B: Backend> Session<B> {
                     .await?;
                 self.check_station_tx()?;
             }
-            // 1. Authorize transmission on the target channel in channel domain (NO_IR = 0):
-            let domain = station_channel_domain(permission, band);
-            self.notify(
-                Command::Ce {
-                    id: 0x0f,
-                    query: false,
-                },
-                &domain,
-            )
-            .await?;
-
-            // The host policy's power ceiling is programmed before any
-            // authentication/EAPOL/data frame can reach a TX descriptor.
-            self.check_station_tx()?;
-            self.notify(
-                Command::Ce {
-                    id: 0x5d,
-                    query: false,
-                },
-                &initial_limits,
-            )
-            .await?;
-            self.confirm_command_progress().await?;
-            self.check_station_tx()?;
-
-            // 2. Switch channel:
-            let mut switch = [0u8; cmd::CHANNEL_SWITCH_SIZE];
-            cmd::encode_channel_switch(
-                bss.channel,
-                permission.center_channel(),
-                permission.native_width(),
-                1, // The retained legacy profile transmits on one chain.
-                (1 << info.capabilities.phy.spatial_streams.min(2)) - 1,
-                band.switch_tag(),
-                &mut switch,
-            )
-            .ok_or(Error::Bounds)?;
-            self.exchange_station(
-                Command::Extended {
-                    id: crate::mt7921::regs::MCU_EXT_CMD_CHANNEL_SWITCH,
-                    query: false,
-                },
-                &switch,
-            )
-            .await?;
-            // Match Linux `mt7921_set_channel` -> `mt792x_mac_set_timeing`:
-            // update TMAC/SIFS/slot/CF-END and clear ARB TX/RX disable.
-            self.backend.pause_ap_timing()?;
-            let paused = self.backend.now_ns();
-            self.wait(20, |backend| {
-                Ok((backend.now_ns().saturating_sub(paused) >= 1_000).then_some(()))
-            })
-            .await?;
-            self.check_station_tx()?;
-            self.backend
-                .finish_ap_timing(!matches!(band, crate::mt7921::channel::Band::Ghz2), false)?;
-            self.check_station_tx()?;
+            // A join and a response-bound width change use the same firmware
+            // channel policy. On MT7925 set_chctx uses UNI BSS_INFO_RLM.
+            self.reconfigure_station_channel(info, bss.channel, permission, 1)
+                .await?;
+            if !self.firmware.connac3 {
+                // Match Linux `mt7921_set_channel` -> `mt792x_mac_set_timeing`:
+                // update TMAC/SIFS/slot/CF-END and clear ARB TX/RX disable.
+                self.backend.pause_ap_timing()?;
+                let paused = self.backend.now_ns();
+                self.wait(20, |backend| {
+                    Ok((backend.now_ns().saturating_sub(paused) >= 1_000).then_some(()))
+                })
+                .await?;
+                self.check_station_tx()?;
+                self.backend
+                    .finish_ap_timing(!matches!(band, crate::mt7921::channel::Band::Ghz2), false)?;
+                self.check_station_tx()?;
+            }
 
             // Publish BSSID and enable the firmware AP WCID before management
             // or EAPOL RX, like Linux sta_add. Host data authorization remains
             // closed until MLME/RSNA completes; a scan-only BSS has no peer.
             let mut bss_record = if crate::mt7921::mlo::is_connac3(info) {
                 // UNI BSS record (pre-auth: no HE/RLM — the channel
-                // context rides the earlier channel-switch command).
+                // context was installed by set_chctx).
                 crate::mt7921::mlo::uni_bss_record(
                     &plan,
                     self.station.link,
                     bss,
-                    security,
+                    initial_sec,
                     false,
                     permission,
                     info,
@@ -2604,14 +2693,15 @@ impl<B: Backend> Session<B> {
                 crate::mt7921::association::bss_record_qos_on(self.station.link, bss, false, false)
                     .map_err(|_| Error::Bounds)?
             };
-            crate::mt7921::p2p_wire::group_bss(&mut bss_record, network)?;
+            self.bind_station_bss(&mut bss_record)?;
+            self.associate_step = "bss-record";
             self.exchange_station(Command::Unified { id: 2 }, &bss_record)
                 .await?;
             if !crate::mt7921::mlo::is_connac3(info) {
                 // Match Linux `mt76_connac_mcu_uni_add_bss` -> `uni_set_chctx`.
                 // Skipped on 7925: the pre-auth RLM append is CONNAC2-only;
-                // the 7925 channel context rides the channel-switch
-                // command, and RLM rides the assoc-time enable record.
+                // the 7925 channel context uses the separate RLM
+                // update and is included again in the assoc-time record.
                 let tx_streams = info.capabilities.phy.spatial_streams.min(2);
                 let chains = (1 << tx_streams) - 1;
                 let pre_auth_rlm = if six {
@@ -2638,6 +2728,7 @@ impl<B: Backend> Session<B> {
                 plan.peer_record_on(self.station.link, 0, false)
                     .map_err(|_| Error::Bounds)?
             };
+            self.associate_step = "peer-record";
             self.exchange_station(Command::Unified { id: 3 }, &peer_record)
                 .await?;
 
@@ -2647,33 +2738,20 @@ impl<B: Backend> Session<B> {
             // left the first authentication frame without this setup.
             self.associate_step = "initial-edca";
             self.check_station_tx()?;
-            self.notify(
-                Command::Ce {
-                    id: 0x1d,
-                    query: false,
-                },
-                &crate::mt7921::association::wmm::on_vif(
-                    self.station.link.vif(),
-                    crate::mt7921::association::wmm::initial_edca(
-                        self.station.permission.and_then(|p| p.wmm_rule()),
-                    ),
+            self.set_station_edca(
+                crate::mt7921::association::wmm::initial_parameters(
+                    self.station.permission.and_then(|p| p.wmm_rule()),
                 ),
+                false,
             )
             .await?;
-            self.confirm_command_progress().await?;
+
             self.check_station_tx()?;
 
             // Enable standard STA RX filter (`MT7921_FILTER_ENABLE` without
             // monitor promiscuity) before sending Authentication, matching
             // Linux `mt7921_configure_filter`.
-            self.notify(
-                Command::Ce {
-                    id: 0x0a,
-                    query: false,
-                },
-                &super::monitor::filter(false),
-            )
-            .await?;
+            self.set_station_rx_filter().await?;
 
             // 3. Send Authentication Request:
             self.stage(Stage::Authenticate);
@@ -2776,7 +2854,7 @@ impl<B: Backend> Session<B> {
                         ["assoc-roc", "assoc-tx", "assoc-rx"],
                         Some(&comeback),
                         |_, packet| {
-                            if let Some(frame) = rx_on_channel(packet, rx_channel) {
+                            if let Some(frame) = rx_on_channel(packet, rx_channel, modern) {
                                 if let Some(tu) =
                                     association_comeback(frame, own, bss.bssid, reassociation)
                                 {
@@ -2809,7 +2887,10 @@ impl<B: Backend> Session<B> {
                 }
                 .await;
                 match attempt {
-                    Ok(aid) => break aid,
+                    Ok(aid) => {
+                        ap_associated = true;
+                        break aid;
+                    }
                     // wpa_supplicant: "PMKSA caching attempt rejected - drop
                     // PMKSA cache entry and fall back to SAE authentication"
                     // (WLAN_STATUS_INVALID_PMKID, or no answer to it).
@@ -2868,22 +2949,16 @@ impl<B: Backend> Session<B> {
                 // Native SET_EDCA_PARMS has no firmware reply. The following
                 // matching PSE read bounds command progress before QoS WCID
                 // publication; it is not an invented EDCA acceptance event.
-                self.notify(
-                    Command::Ce {
-                        id: 0x1d,
-                        query: false,
-                    },
-                    &crate::mt7921::association::wmm::on_vif(
-                        self.station.link.vif(),
-                        parameters.edca_limited(self.station.permission.and_then(|p| p.wmm_rule())),
-                    ),
+                self.set_station_edca(
+                    parameters.limited(self.station.permission.and_then(|p| p.wmm_rule())),
+                    true,
                 )
                 .await?;
-                self.confirm_command_progress().await?;
+
                 self.check_station_tx()?;
                 // mt7921_mcu_set_tx: SET_MU_EDCA_PARMS follows SET_EDCA_PARMS
                 // whenever he_support is set (no firmware reply either).
-                if let Some(he) = plan.he() {
+                if let Some(he) = plan.he().filter(|_| !self.firmware.connac3) {
                     self.notify(
                         Command::Ce {
                             id: crate::mt7921::he::SET_MU_EDCA_PARMS,
@@ -2906,7 +2981,7 @@ impl<B: Backend> Session<B> {
                     &plan,
                     self.station.link,
                     bss,
-                    security,
+                    initial_sec,
                     true,
                     permission,
                     info,
@@ -2928,7 +3003,8 @@ impl<B: Backend> Session<B> {
                 }
                 record
             };
-            crate::mt7921::p2p_wire::group_bss(&mut bss_record, network)?;
+            self.bind_station_bss(&mut bss_record)?;
+            self.associate_step = "bss-record";
             self.exchange_station(Command::Unified { id: 2 }, &bss_record)
                 .await?;
             self.abort_join_roc(&mut join_roc).await?;
@@ -2991,19 +3067,21 @@ impl<B: Backend> Session<B> {
                 plan.peer_record_on(self.station.link, aid, true)
                     .map_err(|_| Error::Bounds)?
             };
+            self.associate_step = "peer-record";
             self.exchange_station(Command::Unified { id: 3 }, &peer_record)
                 .await?;
-            if !crate::mt7921::mlo::is_connac3(info) {
-                // No UNI equivalent: there is no BMC station record on
-                // UNI (WTBL programming is a separate path); the group
-                // keys go via KEY_V3 on the BMC WCID instead.
-                let group_record =
-                    crate::mt7921::association::group_record_on(self.station.link, bss.bssid, aid)
-                        .map_err(|_| Error::Bounds)?;
-                self.exchange_station(Command::Unified { id: 3 }, &group_record)
-                    .await?;
-            }
+            let link = self.station.link;
+            let group_record = if crate::mt7921::mlo::is_connac3(info) {
+                crate::mt7925::mcu::station_bmc_update(link.bss(), link.bmc())
+            } else {
+                crate::mt7921::association::group_record_on(link, bss.bssid, aid)
+                    .map_err(|_| Error::Bounds)?
+            };
+            self.exchange_station(Command::Unified { id: 3 }, &group_record)
+                .await?;
 
+            // BSS_CHANGED_ASSOC: publish the VIF station then enable BCNFT.
+            self.start_beacon_monitor(timing).await?;
             // 7. Update STA_REC / perform WPA2 4-way handshake:
             match security {
                 Security::Open => {
@@ -3036,7 +3114,9 @@ impl<B: Backend> Session<B> {
                         self.associate_step = "eapol-rx";
                         let result = self
                             .wait_station_rx(3_000, |backend, packet| {
-                                if let Some(pdu) = peer_eapol(packet, own, bss.bssid, rx_channel) {
+                                if let Some(pdu) =
+                                    peer_eapol(packet, own, bss.bssid, rx_channel, modern)
+                                {
                                     if let Some(result) = security
                                         .process(pdu, false, |out| backend.random_bytes(out))?
                                     {
@@ -3074,6 +3154,19 @@ impl<B: Backend> Session<B> {
                                 .await?;
                                 self.stage(Stage::StaRecord);
                                 let record = if crate::mt7921::mlo::is_connac3(info) {
+                                    let mut bss_record = crate::mt7921::mlo::uni_bss_record(
+                                        &plan,
+                                        self.station.link,
+                                        bss,
+                                        negotiated_sec,
+                                        true,
+                                        permission,
+                                        info,
+                                    )?;
+                                    self.bind_station_bss(&mut bss_record)?;
+                                    self.exchange_station(Command::Unified { id: 2 }, &bss_record)
+                                        .await?;
+                                    self.station.bss_sec = Some(negotiated_sec);
                                     // UNI pairwise key: its own STA_REC_UPDATE
                                     // with one STA_REC_KEY_V3 (no full station
                                     // record re-emission).
@@ -3096,6 +3189,8 @@ impl<B: Backend> Session<B> {
                                 self.exchange_station(Command::Unified { id: 3 }, &record)
                                     .await?;
                                 security.commit_pairwise();
+                                installed_ptk = true;
+                                protect_teardown = security.protects_management();
                                 let gtk = m3.gtk.as_ref().unwrap();
                                 self.install_group_key(
                                     gtk,
@@ -3183,7 +3278,9 @@ impl<B: Backend> Session<B> {
                 let left = if join_failure_leaves_cleanly(error) {
                     let join = FailedJoin {
                         info,
-                        associated: stage == Stage::EapolHandshake,
+                        associated: ap_associated,
+                        installed_ptk,
+                        protect_teardown,
                         he: plan.he(),
                         permission: self.station.permission,
                         error,
@@ -3229,16 +3326,9 @@ impl<B: Backend> Session<B> {
     async fn leave_failed_join(&mut self, bss: &ScanBss, join: FailedJoin) -> Result<(), Error> {
         let link = self.station.link;
         let peer = bss.bssid;
-        let keys = self
-            .station
-            .security
-            .as_ref()
-            .is_some_and(|security| security.ptk_installed);
-        let protect = self
-            .station
-            .security
-            .as_ref()
-            .is_some_and(StationSecurity::protects_management);
+        self.stop_beacon_monitor().await?;
+        let keys = join.installed_ptk;
+        let protect = join.protect_teardown;
         self.close_own_receive_capture();
         self.station.rx_ba.fence();
         self.station.tx_ba.fence();
@@ -3301,7 +3391,7 @@ impl<B: Backend> Session<B> {
                 link.bss(),
             )
             .map_err(|_| Error::Bounds)?;
-            crate::mt7921::p2p_wire::group_bss(&mut record, self.station.network)?;
+            self.bind_station_bss(&mut record)?;
             self.exchange(Command::Unified { id: 2 }, &record).await?;
         } else {
             if keys {
@@ -3319,7 +3409,7 @@ impl<B: Backend> Session<B> {
             }
             let mut record = crate::mt7921::association::bss_record_qos_on(link, bss, false, false)
                 .map_err(|_| Error::Bounds)?;
-            crate::mt7921::p2p_wire::group_bss(&mut record, self.station.network)?;
+            self.bind_station_bss(&mut record)?;
             self.exchange(Command::Unified { id: 2 }, &record).await?;
             if let Some(he) = join.he {
                 self.exchange(
@@ -3329,18 +3419,9 @@ impl<B: Backend> Session<B> {
                 .await?;
             }
         }
-        self.notify(
-            Command::Ce {
-                id: 0x1d,
-                query: false,
-            },
-            &crate::mt7921::association::wmm::on_vif(
-                link.vif(),
-                crate::mt7921::association::wmm::legacy_edca(),
-            ),
-        )
-        .await?;
-        self.confirm_command_progress().await?;
+        self.set_station_edca(crate::mt7921::association::wmm::legacy_parameters(), false)
+            .await?;
+
         if join.permission.is_some_and(|p| p.six.is_some()) {
             self.program_6ghz_power_type(join.info, crate::mt7921::six_ghz::MT_AP_UNSET)
                 .await?;
@@ -3398,6 +3479,7 @@ impl<B: Backend> Session<B> {
         let peer_lost = self.station.peer_lost && self.station.loss.is_none_or(|loss| loss.from_ap);
         self.stage(Stage::StaRecord);
         let result = async {
+            self.stop_beacon_monitor().await?;
             // Drain the device FIFO; the other owner's entries are
             // credited to it, never consumed as this owner's.
             while !self.data_pending.is_empty() {
@@ -3415,7 +3497,12 @@ impl<B: Backend> Session<B> {
                 deauth[4..10].copy_from_slice(&peer);
                 deauth[10..16].copy_from_slice(&info.capabilities.mac);
                 deauth[16..22].copy_from_slice(&peer);
-                deauth[24..26].copy_from_slice(&3u16.to_le_bytes());
+                let reason = self
+                    .station
+                    .loss
+                    .filter(|loss| !loss.from_ap)
+                    .map_or(3, |loss| loss.reason);
+                deauth[24..26].copy_from_slice(&reason.to_le_bytes());
                 // A leave the policy no longer permits to transmit on (a
                 // regulatory change) goes without its Deauthentication.
                 let permitted = closing_permission
@@ -3461,7 +3548,7 @@ impl<B: Backend> Session<B> {
                         link.bss(),
                     )
                     .map_err(|_| Error::Bounds)?;
-                    crate::mt7921::p2p_wire::group_bss(&mut record, self.station.network)?;
+                    self.bind_station_bss(&mut record)?;
                     self.exchange(Command::Unified { id: 2 }, &record).await?;
                 }
             } else {
@@ -3486,7 +3573,7 @@ impl<B: Backend> Session<B> {
                         false,
                     )
                     .map_err(|_| Error::Bounds)?;
-                    crate::mt7921::p2p_wire::group_bss(&mut record, self.station.network)?;
+                    self.bind_station_bss(&mut record)?;
                     self.exchange(Command::Unified { id: 2 }, &record).await?;
                     // mt76_connac_mcu_uni_add_bss(enable = false) still sends the
                     // HE request while he_support is set, with BSS color disabled.
@@ -3503,18 +3590,8 @@ impl<B: Backend> Session<B> {
                 }
             }
             if had_wmm {
-                self.notify(
-                    Command::Ce {
-                        id: 0x1d,
-                        query: false,
-                    },
-                    &crate::mt7921::association::wmm::on_vif(
-                        self.station.link.vif(),
-                        crate::mt7921::association::wmm::legacy_edca(),
-                    ),
-                )
-                .await?;
-                self.confirm_command_progress().await?;
+                self.set_station_edca(crate::mt7921::association::wmm::legacy_parameters(), false)
+                    .await?;
             }
             if closing_permission.is_some_and(|p| p.six.is_some()) {
                 // mt7921_mac_sta_remove -> mt7921_regd_set_6ghz_power_type
@@ -3593,39 +3670,32 @@ impl<B: Backend> Session<B> {
         if !(1..=info.capabilities.phy.spatial_streams).contains(&tx_streams) {
             return Err(Error::Bounds);
         }
-        let limits = permission
-            .rate_limits_for_paths(info.capabilities.phy.spatial_streams)
-            .ok_or(Error::Bounds)?;
         let band = permission.band().ok_or(Error::Bounds)?;
-        let channels = permission.channels();
-        let mut domain = vec![0; 12 + 8 * channels.len()];
-        domain[..2].copy_from_slice(&permission.country);
-        domain[4..7].fill(1);
-        domain[3 + usize::from(band.scan_tag())] = permission.domain_width();
-        domain[7 + usize::from(band.scan_tag())] = channels.len() as u8;
-        for (index, ch) in channels.into_iter().enumerate() {
-            domain[12 + index * 8..14 + index * 8].copy_from_slice(&u16::from(ch).to_le_bytes());
+        self.check_station_tx()?;
+        self.associate_step = "channel-domain";
+        self.set_channel_domain(&station_channel_domain(permission, band))
+            .await?;
+        self.check_station_tx()?;
+        self.associate_step = "channel-power";
+        self.set_channel_power(permission, info.capabilities.phy.spatial_streams, true)
+            .await?;
+        self.check_station_tx()?;
+        self.associate_step = "channel-context";
+        if self.firmware.connac3 {
+            use crate::mt7925::mcu;
+            let mut body = [0; mcu::BSS_REQ_HDR_SIZE + mcu::UNI_BSS_RLM_TLV_SIZE];
+            mcu::encode_bss_req_hdr(self.station.link.bss(), &mut body).ok_or(Error::Bounds)?;
+            let rlm = crate::mt7921::mlo::uni_rlm(
+                channel,
+                permission,
+                info.capabilities.phy.spatial_streams.min(2),
+            )?;
+            mcu::encode_uni_bss_rlm_tlv(&rlm, &mut body[mcu::BSS_REQ_HDR_SIZE..])
+                .ok_or(Error::Bounds)?;
+            self.exchange_station(Command::Unified { id: 2 }, &body)
+                .await?;
+            return Ok(());
         }
-        self.check_station_tx()?;
-        self.notify(
-            Command::Ce {
-                id: 0x0f,
-                query: false,
-            },
-            &domain,
-        )
-        .await?;
-        self.check_station_tx()?;
-        self.notify(
-            Command::Ce {
-                id: 0x5d,
-                query: false,
-            },
-            &limits,
-        )
-        .await?;
-        self.confirm_command_progress().await?;
-        self.check_station_tx()?;
         let mut switch = [0; cmd::CHANNEL_SWITCH_SIZE];
         cmd::encode_channel_switch(
             channel,
@@ -3672,6 +3742,7 @@ impl<B: Backend> Session<B> {
         if !switch_due
             && !width_due
             && self.station.wmm_pending.is_none()
+            && self.station.next_beacon_timing.is_none()
             && !self.policy_changed(&self.station)
             && self.station.ps_wanted == self.station.ps_applied
             && self.station.control_pending.is_empty()
@@ -3718,6 +3789,9 @@ impl<B: Backend> Session<B> {
             }
             self.service_regulatory(info).await?;
             self.service_wmm_update().await?;
+            if let Some(timing) = self.station.next_beacon_timing.take() {
+                self.program_beacon_timing(timing).await?;
+            }
             self.service_power_save().await?;
             self.service_transmit_ba().await?;
             self.service_receive_ba(info.capabilities.mac, peer).await?;
@@ -3775,19 +3849,12 @@ impl<B: Backend> Session<B> {
             return Ok(());
         };
         self.check_station_tx()?;
-        self.notify(
-            Command::Ce {
-                id: 0x1d,
-                query: false,
-            },
-            &crate::mt7921::association::wmm::on_vif(
-                self.station.link.vif(),
-                parameters.edca_limited(self.station.permission.and_then(|p| p.wmm_rule())),
-            ),
+        self.set_station_edca(
+            parameters.limited(self.station.permission.and_then(|p| p.wmm_rule())),
+            true,
         )
         .await?;
-        self.check_station_tx()?;
-        self.confirm_command_progress().await?;
+
         self.check_station_tx()?;
         self.station.wmm = Some(parameters);
         self.station.wmm_pending = None;
@@ -4075,30 +4142,18 @@ impl<B: Backend> Session<B> {
             return Err(Error::Authority);
         };
         let band = new.band().ok_or(Error::Bounds)?;
-        let limits = new
-            .rate_limits_for_paths(info.capabilities.phy.spatial_streams)
+        new.rate_ceiling_for_paths(info.capabilities.phy.spatial_streams)
             .ok_or(Error::Bounds)?;
         // The new grant is current under the new policy; the old one may
         // not be (a lower power ceiling).
+        self.renew_receive_epoch()?;
         self.station.permission = Some(new);
         self.check_station_tx()?;
-        self.notify(
-            Command::Ce {
-                id: 0x0f,
-                query: false,
-            },
-            &station_channel_domain(new, band),
-        )
-        .await?;
-        self.notify(
-            Command::Ce {
-                id: 0x5d,
-                query: false,
-            },
-            &limits,
-        )
-        .await?;
-        self.confirm_command_progress().await?;
+        self.set_channel_domain(&station_channel_domain(new, band))
+            .await?;
+        self.check_station_tx()?;
+        self.set_channel_power(new, info.capabilities.phy.spatial_streams, true)
+            .await?;
         self.station.applied_policy = Some(now);
         self.check_station_tx()
     }
@@ -4114,6 +4169,36 @@ impl<B: Backend> Session<B> {
         self.exchange_station(Command::Unified { id: 2 }, &body)
             .await?;
         self.station.ps_applied = self.station.ps_wanted;
+        Ok(())
+    }
+
+    async fn set_station_edca(
+        &mut self,
+        parameters: crate::mt7921::association::wmm::Parameters,
+        qos: bool,
+    ) -> Result<(), Error> {
+        let vif = self.station.link.vif();
+        if self.firmware.connac3 {
+            self.exchange(
+                Command::Unified { id: 4 },
+                &parameters.encode_uni(vif.index()),
+            )
+            .await?;
+        } else {
+            let body = crate::mt7921::association::wmm::on_vif(vif, parameters.encode(qos));
+            self.notify(
+                Command::Ce {
+                    id: 0x1d,
+                    query: false,
+                },
+                &body,
+            )
+            .await?;
+            if qos {
+                self.check_station_tx()?;
+            }
+            self.confirm_command_progress().await?;
+        }
         Ok(())
     }
 

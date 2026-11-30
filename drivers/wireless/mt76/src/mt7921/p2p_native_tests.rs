@@ -31,6 +31,17 @@ fn mt76_cnm_roc_literal_acquire_abort_and_exact_grant_identity() -> TestResult {
     {
         return TestResult::Fail("native CNM literal acquire/abort/grant source layout");
     }
+    let join = Request::new(0, 9, 2437, 500, Kind::Join).unwrap();
+    let mut joined = grant(9, 1, 6, 400);
+    joined[17] = 0;
+    joined[18] = 1;
+    if join.grant_for_radio(&joined, true) != Ok((400, 1)) || join.grant(&joined).is_ok() {
+        return TestResult::Fail("CONNAC3 join must retain the granted radio");
+    }
+    joined[18] = 2;
+    if join.grant_for_radio(&joined, true).is_ok() {
+        return TestResult::Fail("invalid CONNAC3 radio in JOIN grant");
+    }
     for offset in [4, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18] {
         let mut invalid = grant(9, 1, 6, 400);
         invalid[offset] ^= 0x40;

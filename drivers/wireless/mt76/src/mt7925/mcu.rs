@@ -218,6 +218,8 @@ pub fn append_tlv(out: &mut Vec<u8>, tag: u16, body: &[u8]) -> usize {
 
 /// `sta_req_hdr` size (8 bytes).
 pub const STA_REQ_HDR_SIZE: usize = 8;
+/// MUAR selected by __mt76_connac_mcu_alloc_sta_req for a vif BMC WCID.
+const BMC_MUAR: u8 = 0xe;
 /// `bss_req_hdr` size (4 bytes).
 pub const BSS_REQ_HDR_SIZE: usize = 4;
 
@@ -1138,6 +1140,17 @@ fn build_uni_ba_req(
     Some(out)
 }
 
+/// mt7925_vif_cfg_changed(BSS_CHANGED_ASSOC) updates the vif's own WCID.
+/// With no peer station, mt7925_mcu_sta_cmd appends only STA_REC_HDR_TRANS.
+pub(crate) fn station_bmc_update(bss: u8, wcid: u8) -> Vec<u8> {
+    let mut out = alloc::vec![0; STA_REQ_HDR_SIZE + STA_REC_HDR_TRANS_TLV_SIZE];
+    let (hdr, tlv) = out.split_at_mut(STA_REQ_HDR_SIZE);
+    encode_sta_req_hdr(bss, u16::from(wcid), BMC_MUAR, hdr).unwrap();
+    set_sta_req_tlv_count(hdr, 1);
+    encode_sta_rec_hdr_trans_tlv(&UniStaHdrTrans::STATION, tlv).unwrap();
+    out
+}
+
 /// Build one link's UNI station-remove body
 /// (`mt7925/mcu.c:2237-2244`): `sta_req_hdr` + `STA_REC_REMOVE` +
 /// a bare `STA_REC_MLD_OFF` TLV (tag + len only, 4 bytes).
@@ -1233,7 +1246,12 @@ pub fn encode_sta_rec_key_v3_tlv(params: &UniStaKeyParams<'_>, out: &mut [u8]) -
 pub fn build_uni_sta_key_req(params: &UniStaKeyParams<'_>) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(STA_REQ_HDR_SIZE + STA_REC_KEY_V3_TLV_SIZE);
     out.resize(STA_REQ_HDR_SIZE, 0);
-    encode_sta_req_hdr(params.bss_idx, params.wcid_idx, params.omac_idx, &mut out)?;
+    let muar = if params.pairwise {
+        params.omac_idx
+    } else {
+        BMC_MUAR
+    };
+    encode_sta_req_hdr(params.bss_idx, params.wcid_idx, muar, &mut out)?;
     let mut key = [0u8; STA_REC_KEY_V3_TLV_SIZE];
     encode_sta_rec_key_v3_tlv(params, &mut key)?;
     out.extend_from_slice(&key);

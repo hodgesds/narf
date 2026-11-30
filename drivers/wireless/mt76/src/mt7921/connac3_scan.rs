@@ -3,7 +3,7 @@ use super::*;
 use crate::mt7921::{association::TxPermission, channel, txrx};
 
 /// mt7925_mac_link_bss_add lets firmware select the radio for the station.
-pub(super) const BAND_IDX: u8 = 0xff;
+pub(super) const BAND_IDX: u8 = crate::mt7921::regs::MT7925_BAND_AUTO;
 pub(super) const EVENT_ID: u8 = 0x0e;
 pub(super) const SCAN: Command = Command::Unified { id: 0x16 };
 
@@ -87,13 +87,22 @@ pub(super) fn cancel(sequence: u8, vif: u8) -> [u8; 12] {
 
 /// mt7925_mcu_set_rxfilter, bitmap mode on the primary PHY. While the VIF
 /// is unassociated its RX filter must pass beacons from other BSSs.
-pub(super) fn receive_beacons() -> [u8; 72] {
+pub(super) fn beacon_filter(enabled: bool) -> [u8; 72] {
     let mut request = [0; 72];
     request[4..6].copy_from_slice(&12u16.to_le_bytes());
     request[6..8].copy_from_slice(&68u16.to_le_bytes());
     request[8] = 1;
     request[16..20].copy_from_slice(&(1u32 << 11).to_le_bytes()); // DROP_OTHER_BEACON
-    request[20] = 2; // MT7925_FIF_BIT_CLR
+    request[20] = if enabled { 1 } else { 2 }; // FIF_BIT_SET / FIF_BIT_CLR
+    request
+}
+
+/// mt7925_configure_filter: use the normal station filter in flag mode.
+pub(super) fn station_filter() -> [u8; 72] {
+    let mut request = [0; 72];
+    request[4..6].copy_from_slice(&12u16.to_le_bytes());
+    request[6..8].copy_from_slice(&68u16.to_le_bytes());
+    request[12..16].copy_from_slice(&(1u32 << 31).to_le_bytes());
     request
 }
 
@@ -155,6 +164,14 @@ pub(super) fn done(body: &[u8], sequence: u8) -> Result<bool, Error> {
 }
 
 pub(super) fn observation(packet: &[u8]) -> Option<(&[u8], u8, Option<u32>)> {
+    let rx = station_rx(packet)?;
+    (rx.ccmp.is_none() && rx.amsdu == 0 && !rx.fragment).then_some((rx.frame, rx.channel, rx.rcpi))
+}
+
+/// Decode the native MT7925 descriptor before exposing an MPDU to a station.
+/// RX header translation is disabled on its WCID. A decrypted MPDU must
+/// have a successful key match and its own group-1 packet number.
+pub(super) fn station_rx(packet: &[u8]) -> Option<super::NativeRx<'_>> {
     let r0 = word(packet, 0)?;
     if txrx::connac3_rx_packet(r0) != txrx::RxPacket::Normal {
         return None;
@@ -164,42 +181,139 @@ pub(super) fn observation(packet: &[u8]) -> Option<(&[u8], u8, Option<u32>)> {
     let r2 = word(packet, 8)?;
     let r3 = word(packet, 12)?;
     let r4 = word(packet, 16)?;
-    // CM and CLM describe a missing cipher/key match. Linux accepts native
-    // plaintext management frames with these bits set for an unassociated AP.
-    // ICV and MIC failures still invalidate the frame.
+    let cipher = ((r2 >> 16) & 31) as u8;
+    let fragment = r2 & (1 << 27) != 0;
+    let amsdu = (r4 & 3) as u8;
+    // Sample unicast data descriptors before validation so rejected frames
+    // (e.g. a cipher mismatch or translated header) are visible as well.
+    if (r3 >> 16) & 3 == 1 && r2 & (1 << 29) == 0 && crate::mt7921::debug::enabled() {
+        use core::fmt::Write;
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        if n < 24 || n.is_power_of_two() {
+            let _ = writeln!(crate::platform::PriorityConsole::<7>,
+                "mt7925: unicast data RX #{n} rxd1={r1:#010x} rxd2={r2:#010x} rxd3={r3:#010x} amsdu={amsdu}");
+        }
+    }
+    // CM/CLM are expected on plaintext beacons from an unknown BSS.
     if r1 & (3 << 25) != 0
-        || r2 & ((1 << 7) | (31 << 16) | (7 << 23) | (1 << 27)) != 0
+        // HDR_TRANS_ERROR (bit 25) has no meaning on this native path.
+        || r2 & ((1 << 7) | txrx::RXD2_NATIVE_ERRORS) != 0
         || r3 & (1 << 24) != 0
-        || r4 & 3 != 0
+        || (fragment && amsdu != 0)
+        || !matches!(cipher, 0 | 4 | 10 | 11 | 12)
+        || (cipher != 0 && r1 & (3 << 23) != 0)
     {
         return None;
     }
     let mut offset = 32;
-    for flag in [19, 16, 17] {
-        // RXD groups 4, 1, 2
-        if r1 & (1 << flag) != 0 {
-            offset += 16;
-        }
+    let group_tid = if r1 & (1 << 19) != 0 {
+        let qos = word(packet, offset + 8)? >> 16;
+        offset += 16;
+        Some((qos & 15) as u8)
+    } else {
+        None
+    };
+    let mut pn = None;
+    if r1 & (1 << 16) != 0 {
+        let mut bytes = [0; 8];
+        bytes[..6].copy_from_slice(packet.get(offset..offset + 6)?);
+        pn = Some(u64::from_le_bytes(bytes));
+        offset += 16;
+    }
+    if r1 & (1 << 17) != 0 {
+        offset += 16;
     }
     let rcpi = if r1 & (1 << 18) != 0 {
-        let rcpi = word(packet, offset + 12)?; // P-RXV DW3
+        let value = word(packet, offset + 12)?;
         offset += 16;
-        Some(rcpi)
+        Some(value)
     } else {
         None
     };
     if r1 & (1 << 20) != 0 {
-        rcpi?; // C-RXV follows P-RXV
+        rcpi?;
         offset += 96;
     }
     offset += 2 * ((r2 >> 13) & 7) as usize;
-    Some((packet.get(offset..)?, (r3 >> 8) as u8, rcpi))
+    let frame = packet.get(offset..)?;
+    let tid = if frame.first().is_some_and(|fc| fc & 0x8c == 0x88) {
+        let qos_offset = if frame.get(1)? & 3 == 3 { 30 } else { 24 };
+        let native_tid = frame.get(qos_offset)? & 15;
+        if group_tid.is_some_and(|tid| tid != native_tid) {
+            return None;
+        }
+        native_tid
+    } else {
+        0
+    };
+    Some(super::NativeRx {
+        frame,
+        channel: (r3 >> 8) as u8,
+        amsdu,
+        ampdu: r2 & (1 << 30) == 0,
+        wcid: (r1 & 0xfff) as u16,
+        tid,
+        fragment,
+        phy: None,
+        rcpi,
+        ccmp: if cipher == 0 {
+            None
+        } else {
+            Some(super::CcmpRx {
+                pn: pn?,
+                key_id: ((r1 >> 21) & 3) as u8,
+                cipher,
+            })
+        },
+    })
 }
 
 #[cfg(feature = "builtin")]
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn mt7925_station_rx_keeps_key_and_channel_binding() -> TestResult {
+        let mut packet = [0; 76]; // eight RXD words, group 1, QoS MPDU
+        packet[..4].copy_from_slice(&(0x3801_0000u32 | 76).to_le_bytes());
+        packet[4..8].copy_from_slice(&((1u32 << 16) | (2 << 21) | 1).to_le_bytes());
+        packet[8..12].copy_from_slice(&(4u32 << 16).to_le_bytes());
+        packet[12..16].copy_from_slice(&(6u32 << 8).to_le_bytes());
+        packet[32..38].copy_from_slice(&[7, 6, 5, 4, 3, 2]);
+        packet[48] = 0x88;
+        packet[49] = 0x42;
+        packet[72] = 5;
+        let Some(rx) = station_rx(&packet) else {
+            return TestResult::Fail("valid MT7925 protected data");
+        };
+        if rx.channel != 6
+            || rx.tid != 5
+            || rx.wcid != 1
+            || rx.frame != &packet[48..]
+            || !rx
+                .ccmp
+                .is_some_and(|key| key.key_id == 2 && key.cipher == 4 && key.pn == 0x020304050607)
+            || observation(&packet).is_some()
+        {
+            return TestResult::Fail("MT7925 key, TID, channel or plaintext admission");
+        }
+        packet[6] &= !1; // Strip group 1 from a cipher-marked frame.
+        if station_rx(&packet).is_some() {
+            return TestResult::Fail("missing MT7925 packet number");
+        }
+        packet[6] |= 1;
+        packet[7] |= 1; // CLM
+        if station_rx(&packet).is_some() {
+            return TestResult::Fail("MT7925 key mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/wireless/mt7925/station",
+        mt7925_station_rx_keeps_key_and_channel_binding
+    );
 
     fn mt7925_scan_done_selects_sequence_and_validates_complete_tlvs() -> TestResult {
         let mut body = [

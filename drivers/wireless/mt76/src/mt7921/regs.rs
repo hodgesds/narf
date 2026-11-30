@@ -285,6 +285,8 @@ pub const MT7921_RX_RING_COUNT: usize = 2;
 /// MT7925 TX queue ids — per upstream `mt7925.h:218-241`
 /// (`enum mt7925_txq_id`). CONNAC3 numbering differs from CONNAC2:
 /// MCU_WM is 15 (not 17) and FWDL keeps 16.
+pub const MT7925_BAND_AUTO: u8 = 0xff;
+
 pub const MT7925_TXQ_BAND0: u8 = 0;
 /// TX queue 1 — BAND1 data. In the enum, but not wired in the MT7925
 /// DMA layout (no BAND1 data ring), so `mt7925_tx_ring_regs` rejects it.

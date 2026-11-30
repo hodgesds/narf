@@ -1240,13 +1240,16 @@ mod tests {
         let moved = narf_time::wall_offset_ns() - before;
         e2e_teardown();
         if !matches!(outcome, DisciplineOutcome::Stepped(_)) {
-            return TestResult::Fail("a 3600 s sample should step, not slew");
+            return TestResult::Fail("a 500 s sample should step");
         }
         if moved != sample.offset_ns {
             return TestResult::Fail("a step should move the wall by exactly the sample offset");
         }
-        if !(500_000_000_000..=500_001_000_000).contains(&sample.offset_ns) {
-            return TestResult::Fail("fixture offset should read ~+500 s");
+        // The fixture sets T2 = T1 + 500 s. Offset + delay/2 recovers
+        // T2 - T1 even when a slow guest takes longer to receive the reply.
+        let corrected = sample.offset_ns + sample.delay_ns / 2;
+        if !(499_999_000_000..=500_001_000_000).contains(&corrected) {
+            return TestResult::Fail("round-trip-corrected fixture offset should read ~+500 s");
         }
         TestResult::Pass
     }
