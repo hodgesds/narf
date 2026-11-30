@@ -22,6 +22,15 @@ pub use narf_drivers_net_core::*;
 mod hw;
 
 #[cfg(feature = "builtin")]
+mod defs;
+
+#[cfg(feature = "builtin")]
+mod hw_atl;
+
+#[cfg(feature = "builtin")]
+mod hw_atl2;
+
+#[cfg(feature = "builtin")]
 pub mod aqc100;
 
 #[cfg(feature = "builtin")]
