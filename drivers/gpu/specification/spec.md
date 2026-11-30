@@ -4427,8 +4427,9 @@ below the table maximum, otherwise that maximum; standard and peak UCLK use
 its maximum. These queries change no clock or power policy.
 
 DPM unavailable returns ENOENT before checking the sensor selector.
-Unavailable measurements, unsupported selectors and clean SMU refusals return EINVAL;
-revocation/device loss returns ENODEV. Cancellation preserves the SMU's pending
+Unavailable measurements, unsupported selectors and clean SMU refusals return EINVAL.
+Revocation and device loss return ENODEV. SMU11 reports a runtime mailbox
+timeout as ETIMEDOUT and a busy mailbox as EBUSY. Cancellation preserves the SMU's pending
 Runtime ownership; no partial or stale reply is copied. Replies retain the
 existing min(return_size, sizeof(reply)) copy and user-address validation.
 
@@ -11973,8 +11974,14 @@ the running features, `GetPptLimit` (0x33, PPT0/AC; the table limit when PPT is
 not running or the query is rejected), `SMUSVI0_TEL_PLANE0` VDDCOR
 (`smu_v11_0_get_gfx_vdd`) and the THM `CG_FDO_CTRL1`/`CG_THERMAL_STATUS` PWM
 duty (`smu_v11_0_get_fan_speed_pwm`). Runtime commands move `PowerReady`/
-`DisplayPowerReady` through `Runtime`: a clean rejection restores the state,
-timeout, revocation, all-ones sensors or cancellation are terminal.
+`DisplayPowerReady` through `Runtime`. A clean rejection restores the previous
+state. A timed-out telemetry query enters `AwaitingTelemetry`. The next runtime
+operation checks the response register once before touching the mailbox or the
+retained buffer. Zero keeps both reserved. A late success or documented firmware
+rejection releases them and restores the previous power state. A new telemetry
+request always transfers fresh metrics. An unrecognized response, revocation,
+device loss or a timeout during a state-changing operation fails the owner.
+Cancellation retains the in-flight state.
 `Smu::protected(enabled)` checks that the PPT/TDC/VR0HOT/FW_CTF/FAN/THERMAL
 features running at boot still run. `ColdBoot::power_limits()` and
 `power_sample().await` expose this after `FirmwareReady`.
@@ -11985,9 +11992,19 @@ monitor that takes the owner lock per refresh. The last published edge
 temperature also feeds the power service: `amdgpu_smu_temp::gpu_temp_mc`
 reads it live and the Stage::Late `amdgpu-power-providers` initcall
 registers it as the service's `gpu_temp_mc` provider, so the fused
-snapshot carries the GPU package temperature; with no published sample
-the field stays unknown, never fabricated. Attributes are the Linux SMU11
-dGPU set, read-only: `temp1..3` (edge/junction/mem) with crit/crit_hyst
+snapshot carries the GPU package temperature. A failed refresh or a quiesced
+owner makes the Navi22 temperature unavailable to the service. In hwmon,
+sample-dependent attributes propagate the firmware error until the next
+successful refresh. A timed-out sensor query reports ETIMEDOUT while the
+monitor checks for a late response at its usual one-second interval.
+A state-changing timeout requires owner recovery. Quiesce reports EBUSY and device loss
+reports ENODEV. Labels, board limits and the default power cap remain readable.
+Diagnostic snapshots retain the last successful measurement alongside its
+error. The timeout log includes the SMU11 message, parameter and response.
+The monitor logs when the first fresh sample is available after a failure.
+A refresh from a replaced owner cannot republish that measurement.
+
+Attributes are the Linux SMU11 dGPU set, read-only: `temp1..3` (edge/junction/mem) with crit/crit_hyst
 (-273150)/emergency; with a fan `pwm1` (register duty), `pwm1_enable` 2,
 `pwm1_min/max`, `fan1_input/min/max/target`, `fan1_enable` 0; `in0` vddgfx and
 `in1` vddsoc; `power1_average/input/cap/cap_default` (µW; input uses the

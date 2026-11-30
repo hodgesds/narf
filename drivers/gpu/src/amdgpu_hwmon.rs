@@ -158,31 +158,38 @@ pub(crate) fn show(r: &Reading, name: &str) -> String {
 
 /// Publish `/sys/class/hwmon/hwmon<N>` (first free N) named `amdgpu`, each
 /// attribute rendered on read by `show`.
-pub(crate) fn publish(names: Vec<&'static str>, show: fn(&'static str) -> String) {
-    publish_writable(names, show, &[], |_, _| {
-        Err(narf_filesystem::FsError::OperationNotPermitted)
-    });
+pub(crate) fn publish(
+    names: Vec<&'static str>,
+    show: fn(&'static str) -> Result<String, narf_filesystem::FsError>,
+) {
+    if let Some(node) = register_node() {
+        for name in names {
+            narf_filesystem::sysfs::kobject_add_fallible_attr(&node, name, move || show(name));
+        }
+    }
 }
 
-/// [`publish`] with `writable` attributes stored through `store`
-/// (`S_IRUGO | S_IWUSR` in amdgpu_pm.c), which gets the raw written bytes.
+fn register_node() -> Option<alloc::sync::Arc<narf_filesystem::sysfs::Kobject>> {
+    use narf_filesystem::sysfs::{class_device_register, class_register, kobject_add_attr};
+    let class = class_register("hwmon");
+    let taken = class.child_names();
+    let index = (0..).find(|i| !taken.iter().any(|n| *n == format!("hwmon{i}")))?;
+    let node = class_device_register(class, &format!("hwmon{index}"));
+    kobject_add_attr(&node, "name", || "amdgpu\n".into());
+    // Linux hwmon class devices have no device node, so no DEVNAME/MAJOR.
+    narf_filesystem::sysfs::kobject_add_uevent_attr(&node, String::new());
+    Some(node)
+}
+
+/// Publish a hwmon device with selected writable attributes.
 pub(crate) fn publish_writable(
     names: Vec<&'static str>,
     show: fn(&'static str) -> String,
     writable: &[&'static str],
     store: fn(&'static str, &[u8]) -> Result<(), narf_filesystem::FsError>,
 ) {
-    use narf_filesystem::sysfs::{
-        class_device_register, class_register, kobject_add_attr, kobject_add_writable_attr,
-    };
-    let class = class_register("hwmon");
-    let taken = class.child_names();
-    let index = (0..).find(|i| !taken.iter().any(|n| *n == format!("hwmon{i}")));
-    let Some(index) = index else { return };
-    let node = class_device_register(class, &format!("hwmon{index}"));
-    kobject_add_attr(&node, "name", || "amdgpu\n".into());
-    // Linux hwmon class devices have no device node, so no DEVNAME/MAJOR.
-    narf_filesystem::sysfs::kobject_add_uevent_attr(&node, String::new());
+    use narf_filesystem::sysfs::{kobject_add_attr, kobject_add_writable_attr};
+    let Some(node) = register_node() else { return };
     for name in names {
         if writable.contains(&name) {
             kobject_add_writable_attr(&node, name, move || show(name), move |b| store(name, b));

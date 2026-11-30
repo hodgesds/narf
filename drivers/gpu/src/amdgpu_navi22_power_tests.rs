@@ -76,10 +76,15 @@ fn navi22_power_snapshot_reports_transitions_once() -> TestResult {
     {
         return TestResult::Fail("failed refresh must retain the last sample");
     }
-    let (_, e) = update(Some(s), sample(Err(smu::Error::Timeout), true));
-    if e.failed.is_some() {
+    let (s, e) = update(Some(s), sample(Err(smu::Error::TelemetryPending), true));
+    if e.failed.is_some() || e.resumed {
         return TestResult::Fail("repeated failure reported twice");
     }
+    let (s, e) = update(Some(s), sample(Ok(telemetry(70, 0)), true));
+    assert!(e.resumed);
+    assert_eq!(s.samples, 5);
+    let (_, e) = update(Some(s), sample(Ok(telemetry(71, 0)), true));
+    assert!(!e.resumed);
     TestResult::Pass
 }
 kernel_test_in!(
@@ -113,12 +118,12 @@ fn navi22_hwmon_follows_linux_amdgpu_units_and_visibility() -> TestResult {
         "fan1_max",
         "pwm1",
     ] {
-        if !show(Some(&s), name).is_empty() {
+        if !show(Some(&s), name).unwrap().is_empty() {
             return TestResult::Fail("fake value before data");
         }
     }
     s.limits = Some(limits(true));
-    if show(Some(&s), "power1_cap_default") != "203000000\n" {
+    if show(Some(&s), "power1_cap_default").unwrap() != "203000000\n" {
         return TestResult::Fail("table AC limit fallback");
     }
     s.telemetry = Some(telemetry(77, 0));
@@ -148,23 +153,67 @@ fn navi22_hwmon_follows_linux_amdgpu_units_and_visibility() -> TestResult {
         ("freq1_input", "2554000000\n"),
         ("freq2_input", "1000000000\n"),
     ] {
-        if show(Some(&s), name) != value {
+        if show(Some(&s), name).unwrap() != value {
             return TestResult::Fail("hwmon value or unit");
         }
     }
     for name in &names {
-        if show(Some(&s), name).is_empty() {
+        if show(Some(&s), name).unwrap().is_empty() {
             return TestResult::Fail("visible attribute without a value");
         }
     }
     let t = s.telemetry.as_mut().unwrap();
     t.metrics.vddsoc_mv = None;
     t.metrics.socket_power_w = u16::MAX;
-    assert_eq!(show(Some(&s), "in1_input"), "");
-    assert_eq!(show(Some(&s), "power1_input"), "");
+    assert_eq!(show(Some(&s), "in1_input").unwrap(), "");
+    assert_eq!(show(Some(&s), "power1_input").unwrap(), "");
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/navi22-power",
     navi22_hwmon_follows_linux_amdgpu_units_and_visibility
+);
+
+fn navi22_hwmon_failed_refresh_and_recovery() -> TestResult {
+    let (good, _) = update(None, sample(Ok(telemetry(73, 0)), true));
+    for (cause, errno) in [
+        (smu::Error::Timeout, FsError::TransferTimedOut),
+        (smu::Error::TelemetryPending, FsError::TransferTimedOut),
+        (smu::Error::Rejected(0xfd), FsError::InvalidData),
+        (smu::Error::Busy, FsError::Busy),
+        (smu::Error::DeviceGone, FsError::NoDevice),
+    ] {
+        let (failed, _) = update(Some(good), sample(Err(cause), false));
+        assert_eq!(failed.telemetry, good.telemetry);
+        assert_eq!(failed.current_telemetry(), None);
+        for attr in [
+            "freq1_input",
+            "freq2_input",
+            "power1_average",
+            "power1_input",
+            "power1_cap",
+            "temp2_input",
+            "in0_input",
+            "fan1_input",
+            "pwm1",
+        ] {
+            assert_eq!(show(Some(&failed), attr), Err(errno));
+        }
+        for attr in [
+            "freq1_label",
+            "temp2_crit",
+            "power1_cap_default",
+            "fan1_max",
+        ] {
+            assert_eq!(show(Some(&failed), attr), show(Some(&good), attr));
+        }
+    }
+    let (rejected, _) = update(Some(good), sample(Err(smu::Error::Rejected(0xfd)), false));
+    let (fresh, _) = update(Some(rejected), sample(Ok(telemetry(65, 0)), true));
+    assert_eq!(show(Some(&fresh), "temp2_input").unwrap(), "65000\n");
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi22-power",
+    navi22_hwmon_failed_refresh_and_recovery
 );

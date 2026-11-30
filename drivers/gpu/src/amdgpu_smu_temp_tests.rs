@@ -128,6 +128,13 @@ fn smu_temp_provider_reads_last_edge_sample() -> TestResult {
     if gpu_temp_mc_from(None, None, None, None).is_some() {
         return TestResult::Fail("no published sample must stay unknown");
     }
+    let mut stale = snapshot22(Some(telemetry22(52_000, 70_000)));
+    stale.error = Some(crate::amdgpu_smu_navi22::Error::Timeout);
+    assert_eq!(gpu_temp_mc_from(Some(stale), None, None, None), None);
+    assert_eq!(
+        gpu_temp_mc_from(Some(stale), None, None, Some(snapshot_apu(4200, 5000))),
+        Some(42_000)
+    );
     if gpu_temp_mc_from(Some(snapshot22(None)), None, None, None).is_some() {
         return TestResult::Fail("snapshot without telemetry must stay unknown");
     }
@@ -250,11 +257,14 @@ fn restore_none_gpu_provider() {
 /// owner's live handle reaches the power service's fused snapshot
 /// as `gpu_temp_mc` once the provider is registered.
 fn smu_temp_provider_fuses_into_power_snapshot() -> TestResult {
-    crate::amdgpu_navi22_power::publish_sample(Sample22 {
-        telemetry: Ok(telemetry22(52_000, 70_000)),
-        limits: None,
-        protected: true,
-    });
+    crate::amdgpu_navi22_power::publish_sample(
+        crate::amdgpu_navi22_power::epoch(),
+        Ok(Sample22 {
+            telemetry: Ok(telemetry22(52_000, 70_000)),
+            limits: None,
+            protected: true,
+        }),
+    );
     if gpu_temp_mc() != Some(52_000) {
         return TestResult::Fail("provider must read the published Navi22 edge sample");
     }

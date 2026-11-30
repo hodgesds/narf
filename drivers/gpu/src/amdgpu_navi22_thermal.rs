@@ -211,14 +211,15 @@ pub(crate) async fn handle<P: Platform>(platform: &mut P, iv: &Iv) -> Action {
 }
 
 struct Hardware {
+    power_epoch: u64,
     ack: smu::InterruptAck,
     limits: Option<Limits>,
 }
 impl Platform for Hardware {
     async fn hotspot(&mut self) -> Option<i32> {
-        let sample = crate::amdgpu_navi22_platform::power_sample().await.ok()?;
-        let telemetry = sample.telemetry.ok()?;
-        crate::amdgpu_navi22_power::publish_sample(sample);
+        let telemetry = crate::amdgpu_navi22_platform::power_sample(self.power_epoch)
+            .await
+            .ok()?;
         Some(telemetry.metrics.hotspot_milli)
     }
     fn limits(&self) -> Option<Limits> {
@@ -265,7 +266,11 @@ pub(crate) fn spawn(
     let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     STATUS.lock().armed = Some(alert);
     for mut subscription in subscriptions {
-        let mut hw = Hardware { ack, limits };
+        let mut hw = Hardware {
+            ack,
+            limits,
+            power_epoch: crate::amdgpu_navi22_power::epoch(),
+        };
         narf_scheduler::spawn(async move {
             loop {
                 match subscription.wait().await {

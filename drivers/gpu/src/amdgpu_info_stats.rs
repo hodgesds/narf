@@ -197,6 +197,8 @@ pub(crate) trait Backend {
 pub(crate) fn smu_error(error: smu::Error) -> FsError {
     match error {
         smu::Error::Revoked | smu::Error::DeviceGone => FsError::NoDevice,
+        smu::Error::Timeout | smu::Error::TelemetryPending => FsError::TransferTimedOut,
+        smu::Error::Busy => FsError::Busy,
         _ => FsError::InvalidData,
     }
 }

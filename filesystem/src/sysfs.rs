@@ -213,6 +213,7 @@ fn kernel_notes_read(offset: usize, buf: &mut [u8]) -> usize {
 /// without needing a global registry.
 /// Linux ref: `struct attribute / show` (include/linux/sysfs.h:24).
 pub type AttrShow = Arc<dyn Fn() -> String + Send + Sync>;
+type FallibleAttrShow = Arc<dyn Fn() -> Result<String, FsError> + Send + Sync>;
 
 /// Attribute store (write) function for writable sysfs files.
 /// Called with the raw user-supplied bytes; returns
@@ -405,7 +406,7 @@ pub struct Kobject {
     /// Direct children.
     children: IrqSafeSpinLock<Vec<Arc<Kobject>>>,
     /// Text attribute files (`show` callbacks).
-    attrs: IrqSafeSpinLock<BTreeMap<&'static str, AttrShow>>,
+    attrs: IrqSafeSpinLock<BTreeMap<&'static str, FallibleAttrShow>>,
     /// Lazily allocated kernfs notification state, shared by all opens of an
     /// attribute. The observed event is separate in each `SysAttrFile`.
     attr_events: IrqSafeSpinLock<BTreeMap<&'static str, Arc<AttrEvents>>>,
@@ -614,8 +615,18 @@ impl Kobject {
 
     /// Call the show function for `name` and return its output.
     pub fn attr_show(&self, name: &str) -> Option<String> {
-        let show = self.attrs.lock().get(name)?.clone();
-        Some(show())
+        self.attr_show_result(name).ok()
+    }
+
+    /// Render a text attribute, preserving a device read error for the caller.
+    pub fn attr_show_result(&self, name: &str) -> Result<String, FsError> {
+        let show = self
+            .attrs
+            .lock()
+            .get(name)
+            .cloned()
+            .ok_or(FsError::NotFound)?;
+        show()
     }
 
     /// Call the store function for `name` with raw user bytes.
@@ -759,6 +770,14 @@ pub fn kobject_add_attr<F>(kobj: &Kobject, name: &'static str, show: F)
 where
     F: Fn() -> String + Send + Sync + 'static,
 {
+    kobject_add_fallible_attr(kobj, name, move || Ok(show()));
+}
+
+/// Add a read-only text attribute whose show callback can return a device error.
+pub fn kobject_add_fallible_attr<F>(kobj: &Kobject, name: &'static str, show: F)
+where
+    F: Fn() -> Result<String, FsError> + Send + Sync + 'static,
+{
     kobj.attrs.lock().insert(name, Arc::new(show));
 }
 
@@ -835,7 +854,7 @@ where
     F: Fn() -> String + Send + Sync + 'static,
     G: Fn(&[u8]) -> Result<(), crate::FsError> + Send + Sync + 'static,
 {
-    kobj.attrs.lock().insert(name, Arc::new(show));
+    kobject_add_attr(kobj, name, show);
     kobj.store_attrs.lock().insert(name, Arc::new(store));
 }
 
@@ -4756,14 +4775,18 @@ impl FileOps for SysAttrFile {
         // happen when the read is issued, as Linux's synchronous read does:
         // the future owns that snapshot, so a later attribute update cannot
         // change a read already in flight.
-        if offset == 0 && !buf.is_empty() {
+        if buf.is_empty() {
+            return Box::pin(async { Ok(0) });
+        }
+        if offset == 0 {
             self.observed.store(
                 self.events.generation.load(Ordering::Acquire),
                 Ordering::Release,
             );
         }
-        let content = self.kobj.attr_show(self.attr_name).unwrap_or_default();
+        let content = self.kobj.attr_show_result(self.attr_name);
         Box::pin(async move {
+            let content = content?;
             let bytes = content.as_bytes();
             let start = offset as usize;
             if start >= bytes.len() {

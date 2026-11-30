@@ -45,7 +45,7 @@ use crate::amdgpu_smu_apu_telemetry::ApuSnapshot;
 /// or its last sample is absent (owner started, no refresh yet).
 fn edge_from_navi22(snapshot: Option<Navi22Snapshot>) -> Option<i32> {
     snapshot
-        .and_then(|s| s.telemetry)
+        .and_then(|s| s.current_telemetry())
         .map(|t| t.metrics.edge_milli)
 }
 

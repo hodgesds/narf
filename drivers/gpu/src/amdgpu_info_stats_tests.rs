@@ -317,7 +317,8 @@ fn stats_ioctl_refuses_unavailable_data_and_bad_copies() -> TestResult {
     backend.enabled = true;
     for (error, expected) in [
         (smu::Error::Rejected(0xfd), FsError::InvalidData),
-        (smu::Error::Timeout, FsError::InvalidData),
+        (smu::Error::Timeout, FsError::TransferTimedOut),
+        (smu::Error::Busy, FsError::Busy),
         (smu::Error::Revoked, FsError::NoDevice),
         (smu::Error::DeviceGone, FsError::NoDevice),
     ] {

@@ -26,6 +26,39 @@ use crate::sysfs::{
 use crate::uevent::{self, UeventAction, UeventReader};
 use crate::{FileType, FsInstance};
 
+fn sysfs_text_read_propagates_driver_error() -> TestResult {
+    use crate::{DirOps, FsError};
+    use core::sync::atomic::{AtomicBool, Ordering};
+    let node = Kobject::new_root("sensor-read");
+    let failed = Arc::new(AtomicBool::new(true));
+    let state = failed.clone();
+    crate::sysfs::kobject_add_fallible_attr(&node, "sensor", move || {
+        if state.load(Ordering::Relaxed) {
+            Err(FsError::TransferTimedOut)
+        } else {
+            Ok("42500\n".into())
+        }
+    });
+    let file = crate::sysfs::SysKobjDir { kobj: node }
+        .lookup("sensor")
+        .unwrap();
+    let mut buf = [0xa5; 8];
+    assert_eq!(narf_scheduler::block_on_spin(file.read(0, &mut [])), Ok(0));
+    assert_eq!(
+        narf_scheduler::block_on_spin(file.read(0, &mut buf)),
+        Err(FsError::TransferTimedOut)
+    );
+    assert_eq!(buf, [0xa5; 8]);
+    failed.store(false, Ordering::Relaxed);
+    assert_eq!(narf_scheduler::block_on_spin(file.read(1, &mut buf)), Ok(5));
+    assert_eq!(&buf[..5], b"2500\n");
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/sysfs/notify",
+    sysfs_text_read_propagates_driver_error
+);
+
 fn smoke_sysfs_notify_wakes_and_preserves_per_open_events() -> TestResult {
     use crate::{DirOps, POLL_ERR, POLL_PRI};
     use alloc::task::Wake;
