@@ -8968,6 +8968,20 @@ pub fn set_rmdir_leaves_orphan(on: bool) {
     RMDIR_LEAVES_ORPHAN.store(on, core::sync::atomic::Ordering::Release);
 }
 
+/// Report which step of [`rename_same_dir`] failed, then return the error
+/// unchanged. `FsError` carries no step context, so without this a racing
+/// rename that fails with `InvalidData` cannot say which `?` fired
+/// (see #2648). Error-path only: nothing logs on success, and the returned
+/// error — hence the caller's behavior — is identical.
+fn rename_fail_step(step: &'static str, old_name: &str, new_name: &str, err: FsError) -> FsError {
+    use core::fmt::Write as _;
+    let _ = writeln!(
+        narf_console::Writer,
+        "btrfs: rename_same_dir {old_name:?} -> {new_name:?} failed at {step}: {err:?}"
+    );
+    err
+}
+
 /// Rename entry `old_name` to `new_name` within directory `parent_ino` (default
 /// subvolume) via a COW mini-transaction. Works for a file or a directory — the
 /// source inode, its data and its link count are untouched; only its directory
@@ -8997,7 +9011,9 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
         return Ok(());
     }
 
-    ensure_private_subvol(vol).await?;
+    ensure_private_subvol(vol)
+        .await
+        .map_err(|e| rename_fail_step("ensure_private_subvol", old_name, new_name, e))?;
     let (fs_root, _) = vol.fs_tree_root();
 
     // Resolve the exact source record inside its hash bucket.
@@ -9006,7 +9022,10 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
         format::DIR_ITEM_KEY,
         u64::from(name_hash(old_bytes)),
     );
-    let old_di_body = match btree::find_item(vol, fs_root, &old_di_key).await? {
+    let old_di_body = match btree::find_item(vol, fs_root, &old_di_key)
+        .await
+        .map_err(|e| rename_fail_step("find_source_dir_item", old_name, new_name, e))?
+    {
         Some(body) => body,
         None => {
             use core::fmt::Write as _;
@@ -9020,14 +9039,17 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
             return Err(FsError::NotFound);
         }
     };
-    let entry = find_dir_item(&old_di_body, old_name)?;
+    let entry = find_dir_item(&old_di_body, old_name)
+        .map_err(|e| rename_fail_step("decode_source_dir_item", old_name, new_name, e))?;
     if entry.location.item_type != format::INODE_ITEM_KEY {
         return Err(FsError::Unsupported); // subvolume mount point
     }
     let child_ino = entry.location.objectid;
     let ftype = entry.ftype;
     let source_is_dir = ftype == format::FT_DIR;
-    let gen = batch_gen(vol).await?;
+    let gen = batch_gen(vol)
+        .await
+        .map_err(|e| rename_fail_step("batch_gen", old_name, new_name, e))?;
 
     // Resolve the destination. If it already exists, gather what removing it
     // entails (an empty directory, or a file whose data + checksums we free).
@@ -9037,9 +9059,12 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
         u64::from(name_hash(new_bytes)),
     );
     let mut target: Option<RenameTarget> = None;
-    let new_di_body = btree::find_item(vol, fs_root, &new_di_key).await?;
+    let new_di_body = btree::find_item(vol, fs_root, &new_di_key)
+        .await
+        .map_err(|e| rename_fail_step("find_dest_dir_item", old_name, new_name, e))?;
     let target_entry = match &new_di_body {
-        Some(body) => decode_dir_items(body)?
+        Some(body) => decode_dir_items(body)
+            .map_err(|e| rename_fail_step("decode_dest_dir_item", old_name, new_name, e))?
             .into_iter()
             .find(|candidate| candidate.name == new_name),
         None => None,
@@ -9052,7 +9077,8 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
         }
         target = Some(
             prepare_rename_target(vol, fs_root, parent_ino, new_name, &t, source_is_dir, gen)
-                .await?,
+                .await
+                .map_err(|e| rename_fail_step("prepare_rename_target", old_name, new_name, e))?,
         );
     }
     let overwrite = target.is_some();
@@ -9063,10 +9089,14 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
     // Re-key only this source name inside its potentially packed INODE_REF.
     let ref_key = BtrfsKey::new(child_ino, format::INODE_REF_KEY, parent_ino);
     let ref_body = btree::find_item(vol, fs_root, &ref_key)
-        .await?
+        .await
+        .map_err(|e| rename_fail_step("find_inode_ref", old_name, new_name, e))?
         .ok_or(FsError::NotFound)?;
-    let (old_index, mut ref_remaining) = inode_ref_remove(&ref_body, old_bytes)?;
-    let new_index = next_dir_index(vol, fs_root, parent_ino).await?;
+    let (old_index, mut ref_remaining) = inode_ref_remove(&ref_body, old_bytes)
+        .map_err(|e| rename_fail_step("inode_ref_remove", old_name, new_name, e))?;
+    let new_index = next_dir_index(vol, fs_root, parent_ino)
+        .await
+        .map_err(|e| rename_fail_step("next_dir_index", old_name, new_name, e))?;
     ref_remaining.extend_from_slice(&inode_ref(new_index, new_bytes));
 
     // Adjust the parent dir `i_size` (each name counts twice: DIR_ITEM +
@@ -9078,9 +9108,12 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
         fs_root,
         &BtrfsKey::new(parent_ino, format::INODE_ITEM_KEY, 0),
     )
-    .await?
+    .await
+    .map_err(|e| rename_fail_step("find_parent_inode", old_name, new_name, e))?
     .ok_or(FsError::NotFound)?;
-    let psize = le64(&pinode, 16)? as i64;
+    let psize = le64(&pinode, 16)
+        .map_err(|e| rename_fail_step("read_parent_size", old_name, new_name, e))?
+        as i64;
     let size_delta = if overwrite {
         -2 * old_bytes.len() as i64
     } else {
@@ -9088,7 +9121,8 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
     };
     pinode[8..16].copy_from_slice(&gen.to_le_bytes()); // transid
     pinode[16..24].copy_from_slice(&(psize + size_delta).max(0).to_le_bytes());
-    let pseq = le64(&pinode, 72)?;
+    let pseq = le64(&pinode, 72)
+        .map_err(|e| rename_fail_step("read_parent_seq", old_name, new_name, e))?;
     pinode[72..80].copy_from_slice(&(pseq + 1).to_le_bytes());
 
     // Re-key the source into the new name at record granularity. Source and
@@ -9104,14 +9138,20 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
         Edit::Upsert(ref_key, ref_remaining),
     ];
     if old_di_key == new_di_key {
-        let mut bucket = remove_dir_item(&old_di_body, old_name)?;
+        let mut bucket = remove_dir_item(&old_di_body, old_name).map_err(|e| {
+            rename_fail_step("remove_source_dir_item_same_bucket", old_name, new_name, e)
+        })?;
         if overwrite {
-            bucket = remove_dir_item(&bucket, new_name)?;
+            bucket = remove_dir_item(&bucket, new_name).map_err(|e| {
+                rename_fail_step("remove_dest_dir_item_same_bucket", old_name, new_name, e)
+            })?;
         }
-        bucket = append_dir_item(Some(&bucket), new_name, &di)?;
+        bucket = append_dir_item(Some(&bucket), new_name, &di)
+            .map_err(|e| rename_fail_step("append_dir_item_same_bucket", old_name, new_name, e))?;
         edits.push(Edit::Upsert(old_di_key, bucket));
     } else {
-        let old_bucket = remove_dir_item(&old_di_body, old_name)?;
+        let old_bucket = remove_dir_item(&old_di_body, old_name)
+            .map_err(|e| rename_fail_step("remove_source_dir_item", old_name, new_name, e))?;
         edits.push(if old_bucket.is_empty() {
             Edit::Delete(old_di_key)
         } else {
@@ -9119,9 +9159,11 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
         });
         let mut new_bucket = new_di_body.unwrap_or_default();
         if overwrite {
-            new_bucket = remove_dir_item(&new_bucket, new_name)?;
+            new_bucket = remove_dir_item(&new_bucket, new_name)
+                .map_err(|e| rename_fail_step("remove_dest_dir_item", old_name, new_name, e))?;
         }
-        new_bucket = append_dir_item(Some(&new_bucket), new_name, &di)?;
+        new_bucket = append_dir_item(Some(&new_bucket), new_name, &di)
+            .map_err(|e| rename_fail_step("append_dir_item", old_name, new_name, e))?;
         edits.push(Edit::Upsert(new_di_key, new_bucket));
     }
     // A destroyed destination (no surviving inode body) takes its
@@ -9139,7 +9181,9 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
         target.append_edits(&mut edits);
     }
 
-    commit_fs_edits(vol, &edits, dropped_data, Vec::new()).await?;
+    commit_fs_edits(vol, &edits, dropped_data, Vec::new())
+        .await
+        .map_err(|e| rename_fail_step("commit_fs_edits", old_name, new_name, e))?;
     if let Some(ino) = destroyed_target {
         vol.bump_cache_generation(vol.fs_tree_id(), ino);
     }
