@@ -735,7 +735,7 @@ mod stall_wd {
         let thresh = narf_scheduler::narf_time::ns_to_cycles(p.runnable_thresh_ns);
         let now = narf_scheduler::narf_time::now_cycles();
         let mut dump_due = false;
-        for cpu in 0..MAXC {
+        for (cpu, last_rip) in LAST_RIP.iter().enumerate() {
             let online = cpu == 0 || narf_lib::smp::is_online(cpu as u32);
             let oldest = if online && p.runnable_thresh_ns != 0 {
                 narf_scheduler::dbg_oldest_runnable(cpu)
@@ -772,6 +772,7 @@ mod stall_wd {
                 o.allowed,
                 o.origin
             );
+            let rip = last_rip.load(Ordering::Relaxed);
             let _ = writeln!(
                 TrapWriter,
                 "      CPU#{cpu}: current=[{}] halted={halted} sched_passes={passes} last_tick_rip={:#x} ({})",
@@ -779,8 +780,8 @@ mod stall_wd {
                     task: current,
                     origin: None,
                 },
-                LAST_RIP[cpu].load(Ordering::Relaxed),
-                Sym(LAST_RIP[cpu].load(Ordering::Relaxed)),
+                rip,
+                Sym(rip),
             );
             irq_line(cpu);
             dump_due = true;
