@@ -81,12 +81,10 @@ pub(crate) fn init_tx_path(regs: &dyn RegIo, tc_mode: u32) {
 /// hash type ALL, RSS control 1, the L2 unicast filters (only the
 /// firmware's base filter enabled, all HOST), multicast mask 0 +
 /// ANY_TO_HOST, VLAN TPIDs, VLAN promiscuous + accept untagged with the
-/// HOST action, descriptor-writeback IRQs, broadcast HOST + threshold
-/// `0xFFFF`, RX DCA off.
-// PORT(filt): hw_atl2_hw_init_new_rx_filters (ART sections, the L2 /
-// VLAN promisc-off records, PCP→TC records, the UC/BC filter tags,
-// l3_v6_v4_select) between the VLAN setup and the IRQ enable.
-pub(crate) fn init_rx_path(regs: &dyn RegIo, tc_mode: u32, rss_ctrl1: u32, l2_base: u32) {
+/// HOST action, the new-filter ART block
+/// ([`filter::hw_atl2_hw_init_new_rx_filters`]), descriptor-writeback
+/// IRQs, broadcast HOST + threshold `0xFFFF`, RX DCA off.
+pub(crate) fn init_rx_path(regs: &AqHw, tc_mode: u32, rss_ctrl1: u32, l2_base: u32) {
     llh::rpb_rpf_rx_traf_class_mode_set(regs, tc_mode);
     llh::rpb_rx_flow_ctl_mode_set(regs, 1);
     llh2::rpf_rss_hash_type_set(regs, HW_ATL2_RPF_RSS_HASH_TYPE_ALL);
@@ -103,6 +101,7 @@ pub(crate) fn init_rx_path(regs: &dyn RegIo, tc_mode: u32, rss_ctrl1: u32, l2_ba
     // Always accept untagged packets.
     llh::rpf_vlan_accept_untagged_packets_set(regs, 1);
     llh::rpf_vlan_untagged_act_set(regs, 1);
+    filter::hw_atl2_hw_init_new_rx_filters(regs);
     llh::rdm_rx_desc_wr_wb_irq_en_set(regs, 1);
     llh::rpfl2broadcast_flr_act_set(regs, 1);
     llh::rpfl2broadcast_count_threshold_set(regs, 0xFFFF & (!0u32 / 256));

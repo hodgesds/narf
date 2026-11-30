@@ -91,6 +91,9 @@ const FAKE_RPF_VLAN_TPID: u64 = 0x5284;
 const FAKE_RPF_VLAN_CTL: u64 = 0x5280;
 const FAKE_RPF_BC: u64 = 0x5100;
 const FAKE_RPF_NEW_EN: u64 = 0x5104;
+/// `HW_ATL_GLB_CPU_SEM_ADR(HW_ATL2_FW_SM_ACT_RSLVR = 3)`: the Action
+/// Resolver Table semaphore; the fake firmware always grants it (reads 1).
+const FAKE_SEM_ACT_RSLVR: u64 = 0x3AC;
 /// RPF L2 unicast filter `f`: DAFLSW `0x5110 + f*8`, CTL `0x5114 + f*8`.
 const fn fake_rpf_uc_daflsw(f: u64) -> u64 {
     0x5110 + f * 8
@@ -566,6 +569,9 @@ impl RegIo for FakeRegs {
         if (FAKE_MIF_SHARED_OUT..FAKE_MIF_SHARED_OUT + 512 * 4).contains(&off) {
             let idx = ((off - FAKE_MIF_SHARED_OUT) / 4) as usize;
             return self.sh_out.lock()[idx];
+        }
+        if off == FAKE_SEM_ACT_RSLVR {
+            return 1;
         }
         self.bank_read(off)
     }
