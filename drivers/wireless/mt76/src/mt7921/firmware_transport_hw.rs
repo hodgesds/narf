@@ -47,6 +47,12 @@ fn dma_barrier() {
     fence(Ordering::SeqCst);
 }
 
+#[derive(Clone, Copy)]
+enum TxReport {
+    Sequence(u8),
+    Mlme(u16),
+}
+
 const DEPTH: usize = packet_tx::RING_SLOTS;
 
 /// Native reports dropped as unusable (`mt7921_queue_rx_skb` frees them).
@@ -365,6 +371,8 @@ enum SequenceReset {
 }
 #[derive(Debug)]
 struct Hardware {
+    vif_bands: [u8; 4],
+    beacon_monitor: super::beacon::Monitor,
     mmio: MmioRegion,
     device: BusDevice,
     authority: DeviceCap,
@@ -519,7 +527,8 @@ impl Hardware {
         let rxd = u32::from_le_bytes(bytes[..4].try_into().unwrap());
         let storage = self.owner.storage.as_mut().ok_or(Error::Busy)?;
         // Linux `mt7921_queue_rx_skb` (`mt7921_rx_check` on the DMA path).
-        let kind = if is_mt7925_did(self.device.id.device) {
+        let modern = is_mt7925_did(self.device.id.device);
+        let kind = if modern {
             crate::mt7921::txrx::connac3_rx_packet(rxd)
         } else {
             rx_packet(rxd)
@@ -529,7 +538,11 @@ impl Hardware {
             // drops a release it cannot walk (WARN_ON_ONCE). One that may
             // concern an owned token instead fails closed ("a malformed
             // native completion closes host security/grant/producer state").
-            RxPacket::TxFree => match packet_tx::releases(&bytes) {
+            RxPacket::TxFree => match if modern {
+                packet_tx::connac3_releases(&bytes)
+            } else {
+                packet_tx::releases(&bytes)
+            } {
                 Ok(records) => storage.tokens.firmware_done(&records)?,
                 Err(error) if storage.tokens.is_empty() => {
                     dropped_report("TX-free", rxd, error);
@@ -542,7 +555,7 @@ impl Hardware {
             // ambiguous receipt, which quarantines it ("Ambiguous/malformed
             // or missing receipts quarantine the owner until verified
             // reset"). Reports no owner waits for are ignored there.
-            RxPacket::TxStatus => storage.tx_sequence.receive(&bytes)?,
+            RxPacket::TxStatus => storage.tx_sequence.receive(modern, &bytes)?,
             RxPacket::Normal => {
                 storage.p2p_capture.copy(&bytes, now);
                 let packet = CapturedData {
@@ -570,6 +583,9 @@ impl Hardware {
                 }
                 if bytes.len() < 32 {
                     return Err(Error::MalformedEvent);
+                }
+                if self.beacon_monitor.event(modern, &bytes) {
+                    return Ok(None);
                 }
                 if event == Some(true) {
                     return Ok(Some(CapturedData {
@@ -645,9 +661,16 @@ impl Hardware {
         wcid: u16,
         rate: crate::mt7921::association::LegacyRate,
     ) -> Result<(), Error> {
-        self.submit_80211(frame, None, |payload, token| {
-            let mut header = packet_tx::management(frame, payload, token, wcid, rate)?;
-            packet_tx::on_vif(&mut header, vif)?;
+        let modern = is_mt7925_did(self.device.id.device);
+        let band = self.vif_bands[usize::from(vif.index())];
+        let report =
+            matches!(frame.first(), Some(0xb0 | 0x00 | 0x20)).then_some(TxReport::Mlme(wcid));
+        self.submit_80211(frame, report, |payload, token| {
+            let mut header =
+                packet_tx::management_on(vif, modern, frame, payload, token, wcid, rate)?;
+            if modern {
+                packet_tx::connac3_set_band(&mut header, band);
+            }
             Ok(header)
         })
     }
@@ -668,30 +691,32 @@ impl Hardware {
         };
         // The armed sample owner is the home peer's (`arm` = WCID 1).
         let sample_tid = sample_tid.filter(|_| link == crate::mt7921::vif_slots::Link::HOME);
-        self.submit_80211(frame, sample_tid, |payload, token| {
-            let mut header = packet_tx::fragment(frame, payload, token, link.peer().into())?;
-            packet_tx::on_vif(&mut header, link.vif())?;
-            Ok(header)
-        })
+        self.submit_80211(
+            frame,
+            sample_tid.map(TxReport::Sequence),
+            |payload, token| {
+                let mut header = packet_tx::fragment(frame, payload, token, link.peer().into())?;
+                packet_tx::on_vif(&mut header, link.vif())?;
+                Ok(header)
+            },
+        )
     }
     /// Publish one native 802.11 MPDU with the TXD `encode` builds for its
     /// DMA payload address and token.
     fn submit_80211(
         &mut self,
         frame: &[u8],
-        sample_tid: Option<u8>,
+        report: Option<TxReport>,
         encode: impl FnOnce(u64, u16) -> Result<[u8; packet_tx::HEADER], Error>,
     ) -> Result<(), Error> {
         self.check()?;
         if !self.owner.published {
             return Err(Error::Busy);
         }
-        let storage = self.owner.storage.as_ref().ok_or(Error::Busy)?;
+        let modern = is_mt7925_did(self.device.id.device);
+        let now = self.now_ns();
+        let storage = self.owner.storage.as_mut().ok_or(Error::Busy)?;
         let token = storage.tokens.available()?;
-        let sample_pid = match sample_tid {
-            Some(tid) => storage.tx_sequence.pid(tid)?,
-            None => None,
-        };
         let ring = &storage.data;
         let slot = ring.index;
         if ring.pending || ring.word(slot, 1) & DONE == 0 {
@@ -702,8 +727,16 @@ impl Hardware {
             .checked_add(packet_tx::HEADER as u64)
             .ok_or(Error::DmaAddress)?;
         let mut header = encode(payload, token)?;
-        if let Some(pid) = sample_pid {
+        let pid = match report {
+            Some(TxReport::Sequence(tid)) => storage.tx_sequence.pid(tid)?,
+            Some(TxReport::Mlme(wcid)) => storage.tx_sequence.start_mlme(wcid, now)?,
+            None => None,
+        };
+        if let Some(pid) = pid {
             crate::mt7921::tx_sequence::request(&mut header, pid)?;
+            if modern {
+                header[12] &= !(1 << 5); // TXD3_HW_AMSDU
+            }
         }
         // SAFETY: fully validated lengths; this slot has neither DMA nor
         // firmware ownership until the publication below.
@@ -721,8 +754,8 @@ impl Hardware {
         }
         let storage = self.owner.storage.as_mut().ok_or(Error::Busy)?;
         storage.tokens.begin_at(token, slot)?;
-        if sample_pid.is_some() {
-            storage.tx_sequence.begin(sample_tid.unwrap(), token)?;
+        if let (Some(TxReport::Sequence(tid)), Some(_)) = (report, pid) {
+            storage.tx_sequence.begin(tid, token)?;
         }
         let ring = &mut storage.data;
         ring.pending = true; // conservative on any later doorbell failure
@@ -829,22 +862,44 @@ impl Hardware {
         let payload = address
             .checked_add(packet_tx::HEADER as u64)
             .ok_or(Error::DmaAddress)?;
-        let mut header = packet_tx::station_data(
-            link,
-            frame,
-            payload,
-            token,
-            protected,
-            qos.then_some(tid),
-            aggregated,
-        )?;
-        if qos && self.hw_amsdu {
+        let modern = is_mt7925_did(self.device.id.device);
+        let mut header = if modern {
+            let mut header = packet_tx::connac3_station_data(
+                link,
+                frame,
+                payload,
+                token,
+                protected,
+                qos.then_some(tid),
+                aggregated,
+                self.hw_amsdu && qos,
+            )?;
+            packet_tx::connac3_set_band(
+                &mut header,
+                self.vif_bands[usize::from(link.vif().index())],
+            );
+            header
+        } else {
+            packet_tx::station_data(
+                link,
+                frame,
+                payload,
+                token,
+                protected,
+                qos.then_some(tid),
+                aggregated,
+            )?
+        };
+        if !modern && qos && self.hw_amsdu {
             packet_tx::set_hw_amsdu(&mut header);
         }
         // The BA-restart sample owns the frame's status when armed.
         let rate_pid = rate_pid.filter(|_| sample_pid.is_none());
         if let Some(pid) = sample_pid.or(rate_pid) {
             crate::mt7921::tx_sequence::request(&mut header, pid)?;
+            if is_mt7925_did(self.device.id.device) {
+                header[12] &= !(1 << 5); // TXD3_HW_AMSDU
+            }
         }
         // SAFETY: fully validated lengths; this slot has neither DMA nor
         // firmware ownership until the publication below.
@@ -876,7 +931,20 @@ impl Hardware {
         dma_barrier();
         ring.set_word(slot, 1, ((packet_tx::HEADER as u32) << 16) | LAST);
         dma_barrier();
-        self.write(TX_DATA + 8, ((slot + 1) % DEPTH) as u32)
+        self.write(TX_DATA + 8, ((slot + 1) % DEPTH) as u32)?;
+        if crate::mt7921::debug::enabled() {
+            use core::fmt::Write;
+            use core::sync::atomic::{AtomicU32, Ordering};
+            static SAMPLES: AtomicU32 = AtomicU32::new(0);
+            let n = SAMPLES.fetch_add(1, Ordering::Relaxed);
+            if n < 24 || n.is_power_of_two() {
+                let proto = u16::from_be_bytes([frame[12], frame[13]]);
+                let _ = writeln!(crate::platform::PriorityConsole::<7>,
+                    "mt76: data TX #{n} protocol={proto:#06x} bytes={} slot={slot} token={token} tid={tid} ba={aggregated}",
+                    frame.len());
+            }
+        }
+        Ok(())
     }
     fn management_complete(&mut self) -> Result<Option<packet_tx::Completion>, Error> {
         self.check()?;
@@ -1193,6 +1261,12 @@ impl Hardware {
     }
 }
 impl Backend for Hardware {
+    fn vif_bands(&mut self) -> &mut [u8; 4] {
+        &mut self.vif_bands
+    }
+    fn beacon_monitor(&mut self) -> &mut super::beacon::Monitor {
+        &mut self.beacon_monitor
+    }
     fn close_p2p_capture(&mut self) {
         if let Some(storage) = self.owner.storage.as_mut() {
             storage.p2p_capture.close();
@@ -1577,11 +1651,15 @@ impl Backend for Hardware {
         if is_mt7925_did(self.device.id.device) {
             // mt7925_mac_init_basic_rates and mt76_rates: four CCK and eight
             // OFDM rates, starting at MT792x_BASIC_RATES_TBL.
-            let rates = [0, 1, 2, 3, 0x4b, 0x4f, 0x4a, 0x4e, 0x49, 0x4d, 0x48, 0x4c];
+            use crate::mt7921::association::LegacyRate;
+            let rates = LegacyRate::HARDWARE;
             for (i, rate) in rates.into_iter().enumerate() {
-                self.write(0x820d43b8, rate)?;
+                self.write(0x820d43b8, u32::from(rate))?;
                 self.write(0x820d43bc, 1 << 6)?;
-                self.write(0x820d43b0, (1 << 31) | (1 << 16) | (11 + i as u32))?;
+                self.write(
+                    0x820d43b0,
+                    (1 << 31) | (1 << 16) | (u32::from(LegacyRate::MT7925_TABLE_BASE) + i as u32),
+                )?;
             }
         }
         Ok(())
@@ -1755,7 +1833,7 @@ impl Backend for Hardware {
         wcid: u8,
         rate: crate::mt7921::association::LegacyRate,
     ) -> Result<(), Error> {
-        self.submit_80211(frame, Some(0), |payload, token| {
+        self.submit_80211(frame, Some(TxReport::Sequence(0)), |payload, token| {
             super::ap_packet::descriptor_on(vif, frame, payload, token, wcid, rate)
         })
     }
@@ -1800,7 +1878,7 @@ impl Backend for Hardware {
         let header = super::p2p_management_tx_wire::Header::prepare(frame, local)?;
         self.submit_80211(
             frame,
-            (!header.multicast).then_some(header.tid),
+            (!header.multicast).then_some(TxReport::Sequence(header.tid)),
             |payload, token| {
                 super::p2p_management_tx_wire::descriptor(
                     frame,
@@ -1905,6 +1983,15 @@ impl Backend for Hardware {
                 .rx
                 .iter()
                 .all(|ring| ring.word(ring.index, 1) & DONE == 0))
+    }
+    fn mlme_ack(&self) -> Option<bool> {
+        self.owner.storage.as_ref()?.tx_sequence.mlme_ack()
+    }
+    fn finish_mlme(&mut self, retired: bool) {
+        let now = self.now_ns();
+        if let Some(storage) = self.owner.storage.as_mut() {
+            storage.tx_sequence.finish_mlme(retired, now);
+        }
     }
     fn management_complete(
         &mut self,
@@ -2157,6 +2244,8 @@ impl Transport {
             Ok(Self {
                 session: Session::new_boxed(
                     Hardware {
+                        vif_bands: [crate::mt7921::regs::MT7925_BAND_AUTO; 4],
+                        beacon_monitor: Default::default(),
                         mmio,
                         device,
                         authority,

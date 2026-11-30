@@ -498,7 +498,8 @@ impl Mt76Iface {
                                 }
                             }
                         });
-                    if published.is_err() {
+                    if let Err(error) = published {
+                        note_failure("RX publication", &error);
                         self.lose_link();
                         return Err(WirelessError::HardwareError);
                     }
@@ -515,7 +516,8 @@ impl Mt76Iface {
         }
         match crate::mt7921::firmware_transport::boot_receive_current(epoch) {
             Ok(current) => Ok(current),
-            Err(_) => {
+            Err(error) => {
+                note_failure("RX authority", &error);
                 self.lose_link();
                 Err(WirelessError::HardwareError)
             }
@@ -547,7 +549,8 @@ impl Mt76Iface {
         }) {
             Ok(()) => {}
             Err(Error::Busy) => {}
-            Err(_) => {
+            Err(error) => {
+                note_failure("RX epoch refresh", &error);
                 self.lose_link();
                 return Err(WirelessError::HardwareError);
             }

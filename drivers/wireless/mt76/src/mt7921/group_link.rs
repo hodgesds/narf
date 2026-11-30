@@ -418,6 +418,14 @@ impl<B: Backend> Session<B> {
         ms: u64,
         mut f: impl FnMut(&mut B, &[u8]) -> Result<Option<T>, Error>,
     ) -> Result<T, Error> {
+        self.wait_station_rx_until(ms, &mut f, |_| Ok(())).await
+    }
+    pub(super) async fn wait_station_rx_until<T>(
+        &mut self,
+        ms: u64,
+        mut f: impl FnMut(&mut B, &[u8]) -> Result<Option<T>, Error>,
+        mut after_rx: impl FnMut(&mut B) -> Result<(), Error>,
+    ) -> Result<T, Error> {
         let own = self.own_rx_identity();
         self.wait_split(ms, |backend, other, go| {
             for _ in 0..16 {
@@ -440,6 +448,7 @@ impl<B: Backend> Session<B> {
                     return Ok(Some(value));
                 }
             }
+            after_rx(backend)?;
             Ok(None)
         })
         .await

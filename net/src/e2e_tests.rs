@@ -2920,6 +2920,16 @@ fn smoke_arp_reply_leaves_the_ingress_device() -> TestResult {
         return TestResult::Fail("ARP reply on A is not from A's MAC for the requested address");
     }
 
+    // B announces its new lease. The switch reflects that GARP onto A.
+    let announce = arp_body(ARP_OP_REQUEST, B_MAC, B_IP, B_IP);
+    crate::tcp_stack::handle_arp_on_in(&announce, 0, Some(A));
+    if !arp_frames(&drain_captured()).is_empty()
+        || !arp_frames(&::core::mem::take(&mut *B_TX.lock())).is_empty()
+        || arp_cache::lookup(A, B_IP).is_some()
+    {
+        return TestResult::Fail("reflected local ARP announcement produced a reply or neighbour");
+    }
+
     // A DAD probe for A's address arrives on B.
     let probe = arp_body(ARP_OP_REQUEST, PROBER_MAC, [0; 4], A_IP);
     crate::tcp_stack::handle_arp_on_in(&probe, 0, Some(B));

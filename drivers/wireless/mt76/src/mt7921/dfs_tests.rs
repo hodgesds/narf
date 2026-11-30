@@ -122,6 +122,7 @@ fn mt7922_scan_records_beacons_not_probe_responses() -> TestResult {
     let mut report = ScanReport {
         bss: Vec::new(),
         beaconed: Vec::new(),
+        timings: Default::default(),
         received: 0,
         ignored: 0,
         truncated: false,

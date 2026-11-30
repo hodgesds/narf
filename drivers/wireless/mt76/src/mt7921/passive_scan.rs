@@ -65,6 +65,7 @@ pub struct ScanReport {
     /// Probe Response) this scan received. Only such a BSS may be followed
     /// onto a radar/NO_IR channel (`TxPermission::from_heard_ap`).
     pub beaconed: Vec<([u8; 6], u8)>,
+    pub(super) timings: super::beacon::Timings,
     pub received: u32,
     pub ignored: u32,
     pub truncated: bool,
@@ -97,6 +98,9 @@ impl ScanReport {
     }
 
     fn note_observation(&mut self, beacon: bool, bss: &ScanBss) {
+        if beacon {
+            self.timings.record(bss);
+        }
         let key = (bss.bssid, bss.channel);
         if bss.band.is_none() && beacon && !self.beaconed.contains(&key) && self.beaconed.len() < 64
         {
@@ -143,7 +147,11 @@ pub fn rx_frame(packet: &[u8]) -> Option<&[u8]> {
     native.ccmp.is_none().then_some(native.frame)
 }
 
-pub(super) fn rx_on_channel(packet: &[u8], channel: u8) -> Option<&[u8]> {
+pub(super) fn rx_on_channel(packet: &[u8], channel: u8, modern: bool) -> Option<&[u8]> {
+    if modern {
+        let (frame, received_channel, _) = connac3::observation(packet)?;
+        return (received_channel == channel && frame.get(1)? & 0x40 == 0).then_some(frame);
+    }
     let native = rx_native(packet)?;
     (native.channel == channel && native.ccmp.is_none()).then_some(native.frame)
 }
@@ -176,6 +184,14 @@ pub(super) struct NativeRx<'a> {
     pub rcpi: Option<u32>,
 }
 
+pub(super) fn station_rx(packet: &[u8], modern: bool) -> Option<NativeRx<'_>> {
+    if modern {
+        connac3::station_rx(packet)
+    } else {
+        rx_native_with_amsdu(packet)
+    }
+}
+
 pub(super) fn rx_native(packet: &[u8]) -> Option<NativeRx<'_>> {
     let native = rx_native_with_amsdu(packet)?;
     (native.amsdu == 0 && !native.fragment).then_some(native)
@@ -204,7 +220,8 @@ pub(super) fn rx_native_with_amsdu(packet: &[u8]) -> Option<NativeRx<'_>> {
     // MT_CIPHER_NONE, AES_CCMP, CCMP_256, GCMP, GCMP_256.
     if !matches!(cipher, 0 | 4 | 10 | 11 | 12)
         || r1 & (0x3f << 23) != 0
-        || r2 & ((1 << 13) | (7 << 23)) != 0
+        // HDR_TRANS_ERROR (bit 25) has no meaning on this native path.
+        || r2 & ((1 << 13) | crate::mt7921::txrx::RXD2_NATIVE_ERRORS) != 0
     {
         return None;
     }
@@ -617,7 +634,7 @@ impl<B: Backend> Session<B> {
         self.seq = self.seq % 15 + 1;
         self.send(false, &command.encode(self.seq, body)?).await
     }
-    async fn set_scan_domain(&mut self, domain: &[u8]) -> Result<(), Error> {
+    pub(super) async fn set_channel_domain(&mut self, domain: &[u8]) -> Result<(), Error> {
         if self.firmware.connac3 {
             self.exchange(Command::Unified { id: 0x15 }, &connac3::domain(domain))
                 .await?;
@@ -634,7 +651,7 @@ impl<B: Backend> Session<B> {
         Ok(())
     }
 
-    async fn set_scan_power(
+    pub(super) async fn set_channel_power(
         &mut self,
         permission: super::super::association::TxPermission,
         paths: u8,
@@ -670,6 +687,44 @@ impl<B: Backend> Session<B> {
         Ok(())
     }
 
+    pub(super) async fn set_other_beacon_filter(&mut self, enabled: bool) -> Result<(), Error> {
+        if self.firmware.connac3 {
+            self.exchange(Command::Unified { id: 8 }, &connac3::beacon_filter(enabled))
+                .await?;
+        } else {
+            let mut body = [0; 68];
+            body[4] = 2; // bitmap mode, mt7921_mcu_set_rxfilter
+            body[12..16].copy_from_slice(&(1u32 << 11).to_le_bytes());
+            body[16] = if enabled { 1 } else { 2 };
+            self.notify(
+                Command::Ce {
+                    id: 0x0a,
+                    query: false,
+                },
+                &body,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn set_station_rx_filter(&mut self) -> Result<(), Error> {
+        if self.firmware.connac3 {
+            self.exchange(Command::Unified { id: 8 }, &connac3::station_filter())
+                .await?;
+        } else {
+            self.notify(
+                Command::Ce {
+                    id: 0x0a,
+                    query: false,
+                },
+                &super::monitor::filter(false),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn scan_setup(&mut self, info: RadioInfo) -> Result<(), Error> {
         // Publish a single unassociated station VIF, not a host netdev: the
         // station owner's own link (the physical interface's HOME vif).
@@ -683,6 +738,7 @@ impl<B: Backend> Session<B> {
         let mut dev = station_device_record_on(vif, info.capabilities.mac, true)?;
         let mut bss = station_bss_record_on(vif, true);
         if self.firmware.connac3 {
+            self.backend.vif_bands()[usize::from(vif.index())] = connac3::BAND_IDX;
             dev[1] = connac3::BAND_IDX;
             bss[11] = connac3::BAND_IDX;
         }
@@ -690,9 +746,9 @@ impl<B: Backend> Session<B> {
         self.exchange(Command::Unified { id: 2 }, &bss).await?;
         // Every exposed band remains NO_IR during passive scan. Association
         // installs a separate authenticated host policy before transmission.
-        self.set_scan_domain(&passive_domain(info)).await?;
+        self.set_channel_domain(&passive_domain(info)).await?;
         if self.firmware.connac3 {
-            self.exchange(Command::Unified { id: 8 }, &connac3::receive_beacons())
+            self.exchange(Command::Unified { id: 8 }, &connac3::beacon_filter(false))
                 .await?;
             return Ok(());
         }
@@ -901,11 +957,11 @@ impl<B: Backend> Session<B> {
                     let last = rows
                         .get(i + 1)
                         .is_none_or(|next| modern && permission.band() != next.band());
-                    self.set_scan_power(permission, info.capabilities.phy.spatial_streams, last)
+                    self.set_channel_power(permission, info.capabilities.phy.spatial_streams, last)
                         .await?;
                 }
                 active.current(&policy()?, channels)?;
-                self.set_scan_domain(&match operating {
+                self.set_channel_domain(&match operating {
                     Some(permission) => associated::associated_domain(
                         info,
                         permission,
@@ -920,7 +976,7 @@ impl<B: Backend> Session<B> {
                 active.current(&policy()?, channels)?;
             }
             if six {
-                self.set_scan_domain(&match operating {
+                self.set_channel_domain(&match operating {
                     Some(permission) => {
                         associated::associated_domain(info, permission, None, channels, true)?
                     }
@@ -950,6 +1006,7 @@ impl<B: Backend> Session<B> {
             let mut report = ScanReport {
                 bss: Vec::new(),
                 beaconed: Vec::new(),
+                timings: Default::default(),
                 received: 0,
                 ignored: 0,
                 truncated: false,
@@ -1017,13 +1074,14 @@ impl<B: Backend> Session<B> {
             } else if active.is_some() || six {
                 // Probe permission belongs to this scan, not the idle VIF.
                 // Passive follow-up scans inherit a NO_IR-only domain.
-                self.set_scan_domain(&passive_domain(info)).await?;
+                self.set_channel_domain(&passive_domain(info)).await?;
             }
             Ok(report)
         }
         .await;
         match result {
             Ok(report) => {
+                self.station.beacon_timings.merge(&report.timings);
                 self.state = associated.unwrap_or(State::ScanReady(info));
                 self.scanning = false;
                 self.boot_started = None;
@@ -1058,7 +1116,7 @@ impl<B: Backend> Session<B> {
                             )
                             .await;
                     }
-                    let _ = self.set_scan_domain(&passive_domain(info)).await;
+                    let _ = self.set_channel_domain(&passive_domain(info)).await;
                 }
                 self.scan_packets.clear();
                 self.scanning = false;

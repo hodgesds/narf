@@ -207,12 +207,31 @@ fn mt7922_regulatory_change_reprograms_or_leaves_the_channel() -> TestResult {
             .filter(|(_, f)| f.get(36) == Some(&0x5d))
             .count()
     };
+    let epoch = session.receive_epoch;
     policy.database.install(domain_2g(b"DE", 14));
+    let mut packet = [0u8; 60];
+    packet[..6].fill(0xff);
+    let State::Associated { info, .. } = session.state else {
+        return TestResult::Fail("station lost before country update");
+    };
+    packet[6..12].copy_from_slice(&info.capabilities.mac);
+    packet[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+    if session.publish_receive(epoch, || panic!("published under old rules")) != Ok(false)
+        || !session
+            .step_network(Some(&packet))
+            .is_ok_and(|step| !step.transmitted && step.received.is_empty())
+    {
+        return TestResult::Fail(
+            "country hint interrupted the link or admitted data before limits",
+        );
+    }
     if !session.keys_pending() {
         return TestResult::Fail("policy change not scheduled");
     }
     let before = session.backend.frames.len();
     if run(Box::pin(session.service_keys())).is_err()
+        || session.receive_current(epoch) != Ok(false)
+        || session.receive_current(session.receive_epoch) != Ok(true)
         || sku(&session, before) != 1
         || !matches!(session.state, State::Associated { .. })
         || session

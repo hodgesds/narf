@@ -29,6 +29,7 @@ fn empty_report() -> ScanReport {
     ScanReport {
         bss: Vec::new(),
         beaconed: Vec::new(),
+        timings: Default::default(),
         received: 0,
         ignored: 0,
         truncated: false,
@@ -144,6 +145,9 @@ impl<B: Backend> Session<B> {
                 // counted, not queued.
                 running.cycle.ignored = running.cycle.ignored.saturating_add(1);
             }
+        }
+        if done {
+            self.station.beacon_timings.merge(&running.cycle.timings);
         }
         Ok(done.then(|| core::mem::replace(&mut running.cycle, empty_report())))
     }

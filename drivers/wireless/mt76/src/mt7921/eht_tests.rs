@@ -433,6 +433,18 @@ fn uni_join_records() -> Result<(), &'static str> {
         return Err("native UNI association");
     }
     let f = &s.backend.frames;
+    // The vif WCID receives its own header-translation update before keys.
+    let bmc = crate::mt7921::vif_slots::Link::HOME.bmc();
+    let group = f.iter().position(|(_, frame)| {
+        frame.get(48..) == Some(&[0, bmc, 1, 0, 1, 0xe, 0, 0, 0x2b, 0, 8, 0, 0, 1, 1, 0])
+            && super::vht_tests::record(frame, 0x2b).is_some()
+    });
+    let first_key = f
+        .iter()
+        .position(|(_, frame)| super::vht_tests::record(frame, 0x27).is_some());
+    if !matches!((group, first_key), (Some(g), Some(k)) if g < k) {
+        return Err("missing vif WCID header-translation update before key install");
+    }
     // A Unified id-2 UNI BSS enable record: BASIC (tag 0), RLM
     // (tag 2) and MLD (tag 26) TLVs. The pre-auth record has no
     // RLM, so the RLM requirement selects the assoc-time one.
@@ -444,6 +456,16 @@ fn uni_join_records() -> Result<(), &'static str> {
     };
     if record_bss(bss, 26).is_none() {
         return Err("UNI BSS record lacks MLD");
+    }
+    // Linux mt7925_mac_sta_add passes the peer WCID separately from the
+    // broadcast WCID. The BSS stays unkeyed through the initial association.
+    let basic = record_bss(bss, 0).ok_or("missing UNI BSS BASIC")?;
+    let link = crate::mt7921::vif_slots::Link::HOME;
+    if basic[20..22] != u16::from(link.bmc()).to_le_bytes()
+        || basic[26..28] != u16::from(link.peer()).to_le_bytes()
+        || record_bss(bss, 16).is_none_or(|sec| sec[4..7] != [0, 1, 0])
+    {
+        return Err("incorrect peer WCID or premature cipher in association BSS");
     }
     // A Unified id-3 UNI STA update with the negotiated EHT record
     // and no WTBL nesting.
@@ -458,11 +480,15 @@ fn uni_join_records() -> Result<(), &'static str> {
     }
     // The pairwise key is its own STA_REC_UPDATE with one KEY_V3
     // (CCMP, 16-byte key).
-    if !f.iter().any(|(_, f)| {
+    let key = f.iter().position(|(_, f)| {
         super::vht_tests::record(f, 0x27)
             .is_some_and(|tlv| tlv.len() == 68 && tlv[15] == 4 && tlv[17] == 16)
-    }) {
+    });
+    let Some(key) = key else {
         return Err("no pairwise KEY_V3 record");
+    };
+    if key == 0 || record_bss(&f[key - 1].1, 16).is_none_or(|sec| sec[4..7] != [7, 6, 4]) {
+        return Err("first KEY_V3 missing the preceding cipher update");
     }
     let before = s.backend.frames.len();
     run(s.disassociate_station()).map_err(|_| "UNI teardown")?;

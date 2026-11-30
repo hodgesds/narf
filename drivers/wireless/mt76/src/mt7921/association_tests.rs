@@ -602,7 +602,18 @@ fn mt76_uni_bss_record_per_link() -> TestResult {
     };
     // Disconnected (disable) with no HE: no HE/COLOR/RLM/MBSSID,
     // conn_state 1. Bound minus HE 16, COLOR 8, RLM 16, MBSSID 8.
-    let off = bss_record_uni_on(Link::HOME, &bss(false), false, sec, mld, None, None, 20).unwrap();
+    let off = bss_record_uni_on(
+        Link::HOME,
+        &bss(false),
+        false,
+        false,
+        sec,
+        mld,
+        None,
+        None,
+        20,
+    )
+    .unwrap();
     if off.len() != UNI_BSS_UPDATE_BOUND - 48 || off[4 + 12] != 1 {
         return TestResult::Fail("UNI BSS record (disable) wrong");
     }
@@ -620,6 +631,7 @@ fn mt76_uni_bss_record_per_link() -> TestResult {
         Link::HOME,
         &bss(false),
         true,
+        true,
         sec,
         mld,
         Some(UniBssHe {
@@ -635,6 +647,25 @@ fn mt76_uni_bss_record_per_link() -> TestResult {
     .unwrap();
     if on.len() != UNI_BSS_UPDATE_BOUND || on[4 + 12] != 0 {
         return TestResult::Fail("UNI BSS record (enable) wrong");
+    }
+    let qos = |record: &[u8]| {
+        let mut tlvs = record.get(4..)?;
+        while tlvs.len() >= 4 {
+            let tag = u16::from_le_bytes([tlvs[0], tlvs[1]]);
+            let len = usize::from(u16::from_le_bytes([tlvs[2], tlvs[3]]));
+            if len < 4 {
+                return None;
+            }
+            let body = tlvs.get(4..len)?;
+            if tag == 15 {
+                return body.first().copied();
+            }
+            tlvs = &tlvs[len..];
+        }
+        None
+    };
+    if qos(&off) != Some(0) || qos(&on) != Some(1) {
+        return TestResult::Fail("station BSS QoS must follow the negotiated WMM state");
     }
     // BASIC at 4: phymode 6 at +25, nonht 3 at +28..30, link_idx 0.
     if on[4 + 25] != 6 || u16::from_le_bytes([on[4 + 28], on[4 + 29]]) != 3 {
@@ -902,6 +933,7 @@ fn mt76_uni_key_records_v3() -> TestResult {
         JoinPlan::key_record_uni_on(Link::HOME, 19, 1, &gtk, rsn::CIPHER_CCMP_128, AP).unwrap();
     let g = &grec[8..];
     if grec.len() != 76
+        || grec[5] != 0xe
         || g[4] != 1
         || g[5] != 0
         || g[6] != 0
@@ -923,6 +955,7 @@ fn mt76_uni_key_records_v3() -> TestResult {
         JoinPlan::igtk_record_uni_on(Link::HOME, 1, &gtk, rsn::CIPHER_CCMP_128, &igtk, AP).unwrap();
     let i = &irec[8..];
     if irec.len() != 76
+        || irec[5] != 0xe
         || i[15] != 6
         || i[16] != 1
         || i[17] != 32
@@ -941,6 +974,8 @@ fn mt76_uni_key_records_v3() -> TestResult {
     let rrec = JoinPlan::key_remove_uni_on(Link::HOME, 1, AP);
     let r = &rrec[8..];
     if rrec.len() != 76
+        || rrec[5] != Link::HOME.omac()
+        || JoinPlan::key_remove_uni_on(Link::HOME, 19, AP)[5] != 0xe
         || r[4] != 0
         || r[8..14] != AP
         || r[15] != 0

@@ -742,6 +742,13 @@ pub fn handle_arp_on_in(body: &[u8], net_ns_id: u64, iface_name: Option<&str>) {
         }
         return;
     }
+    // arp_process routes a request through ip_route_input_noref. With
+    // accept_local off, fib_validate_source rejects a sender owned by this
+    // namespace. A new DHCP address can announce itself on one NIC and have
+    // the broadcast loop back through another NIC on the same LAN.
+    if arp.op == ARP_OP_REQUEST && iface::is_local_addr_in(net_ns_id, arp.spa) {
+        return;
+    }
     arp_insert_local(net_ns_id, arp.spa, arp.sha);
     // Per-iface cache: record on the ingress interface if known.
     if let Some(name) = iface_name {
