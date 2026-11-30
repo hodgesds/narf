@@ -11,7 +11,7 @@
 //! Rust has no bitfields and the firmware moves them as dwords anyway.
 //! Every layout (size, offset, bit position) was generated from, and is
 //! checked against, the gcc layout of the Linux definition; the sizes are
-//! also asserted at compile time. `from_le` / `to_le` convert to and from
+//! also asserted at compile time. `from_le` / `put_le` convert to and from
 //! the dwords `hw_atl_utils_fw_downld_dwords` / `_upload_dwords` move.
 
 // Intentionally complete table (every Linux definition is kept); most
@@ -380,7 +380,7 @@ impl hw_atl_txd_s {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 8, self.buf_addr);
         le_put(w, at + 8, 4, u64::from(self.ctl));
         le_put(w, at + 12, 4, u64::from(self.ctl2));
@@ -391,9 +391,9 @@ impl hw_atl_txd_s {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 4] {
+    pub(crate) fn words(&self) -> [u32; 4] {
         let mut w = [0u32; 4];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -441,7 +441,7 @@ impl hw_atl_txc_s {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.rsvd));
         le_put(w, at + 4, 4, u64::from(self.len));
         le_put(w, at + 8, 4, u64::from(self.ctl));
@@ -453,9 +453,9 @@ impl hw_atl_txc_s {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 4] {
+    pub(crate) fn words(&self) -> [u32; 4] {
         let mut w = [0u32; 4];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -495,7 +495,7 @@ impl hw_atl_rxd_s {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 8, self.buf_addr);
         le_put(w, at + 8, 8, self.hdr_addr);
     }
@@ -505,9 +505,9 @@ impl hw_atl_rxd_s {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 4] {
+    pub(crate) fn words(&self) -> [u32; 4] {
         let mut w = [0u32; 4];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -563,7 +563,7 @@ impl hw_atl_rxd_wb_s {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.r#type));
         le_put(w, at + 4, 4, u64::from(self.rss_hash));
         le_put(w, at + 8, 2, u64::from(self.status));
@@ -577,9 +577,9 @@ impl hw_atl_rxd_wb_s {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 4] {
+    pub(crate) fn words(&self) -> [u32; 4] {
         let mut w = [0u32; 4];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -627,7 +627,7 @@ impl hw_atl_rxd_hwts_wb_s {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.sec_hw));
         le_put(w, at + 4, 4, u64::from(self.ns));
         le_put(w, at + 8, 4, u64::from(self.sec_lw0));
@@ -639,9 +639,9 @@ impl hw_atl_rxd_hwts_wb_s {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 4] {
+    pub(crate) fn words(&self) -> [u32; 4] {
         let mut w = [0u32; 4];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -733,7 +733,7 @@ impl hw_atl_stats_s {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.uprc));
         le_put(w, at + 4, 4, u64::from(self.mprc));
         le_put(w, at + 8, 4, u64::from(self.bprc));
@@ -756,9 +756,9 @@ impl hw_atl_stats_s {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 15] {
+    pub(crate) fn words(&self) -> [u32; 15] {
         let mut w = [0u32; 15];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -815,7 +815,7 @@ impl drv_msg_enable_wakeup {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         for (i, v) in self.0.iter().enumerate() {
             le_put(w, at + 4 * i, 4, u64::from(*v));
         }
@@ -850,7 +850,7 @@ impl magic_packet_pattern_s {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         {
             let a = self.mac_addr;
             for (i0, v0) in a.iter().enumerate() {
@@ -906,14 +906,14 @@ impl drv_msg_wol_add {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.priority));
         le_put(w, at + 4, 4, u64::from(self.packet_type));
         le_put(w, at + 8, 4, u64::from(self.pattern_id));
         le_put(w, at + 12, 4, u64::from(self.next_pattern_offset));
         {
             let v = self.magic_packet_pattern;
-            v.to_le(w, at + 16);
+            v.put_le(w, at + 16);
         }
     }
 }
@@ -947,7 +947,7 @@ impl drv_msg_wol_remove {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.id));
     }
 
@@ -956,9 +956,9 @@ impl drv_msg_wol_remove {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 1] {
+    pub(crate) fn words(&self) -> [u32; 1] {
         let mut w = [0u32; 1];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -1002,7 +1002,7 @@ impl hw_atl_utils_mbox_header {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.version));
         le_put(w, at + 4, 4, u64::from(self.transaction_id));
         le_put(w, at + 8, 4, u64::from(self.error));
@@ -1013,9 +1013,9 @@ impl hw_atl_utils_mbox_header {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 3] {
+    pub(crate) fn words(&self) -> [u32; 3] {
         let mut w = [0u32; 3];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -1087,7 +1087,7 @@ impl hw_atl_ptp_offset {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 2, u64::from(self.ingress_100));
         le_put(w, at + 2, 2, u64::from(self.egress_100));
         le_put(w, at + 4, 2, u64::from(self.ingress_1000));
@@ -1105,9 +1105,9 @@ impl hw_atl_ptp_offset {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 5] {
+    pub(crate) fn words(&self) -> [u32; 5] {
         let mut w = [0u32; 5];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -1155,7 +1155,7 @@ impl hw_atl_cable_diag {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 1, u64::from(self.fault));
         le_put(w, at + 1, 1, u64::from(self.distance));
         le_put(w, at + 2, 1, u64::from(self.far_distance));
@@ -1167,9 +1167,9 @@ impl hw_atl_cable_diag {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 1] {
+    pub(crate) fn words(&self) -> [u32; 1] {
         let mut w = [0u32; 1];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -1295,7 +1295,7 @@ impl hw_atl_info {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         {
             let a = self.reserved;
             for (i0, v0) in a.iter().enumerate() {
@@ -1309,12 +1309,12 @@ impl hw_atl_info {
         {
             let a = self.cable_diag_data;
             for (i0, v0) in a.iter().enumerate() {
-                v0.to_le(w, at + 12 + i0 * 4);
+                v0.put_le(w, at + 12 + i0 * 4);
             }
         }
         {
             let v = self.ptp_offset;
-            v.to_le(w, at + 28);
+            v.put_le(w, at + 28);
         }
         {
             let a = self.reserved2;
@@ -1419,18 +1419,18 @@ impl hw_atl_utils_mbox {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         {
             let v = self.header;
-            v.to_le(w, at);
+            v.put_le(w, at);
         }
         {
             let v = self.stats;
-            v.to_le(w, at + 12);
+            v.put_le(w, at + 12);
         }
         {
             let v = self.info;
-            v.to_le(w, at + 72);
+            v.put_le(w, at + 72);
         }
     }
 
@@ -1499,7 +1499,7 @@ impl offload_ip_info {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 1, u64::from(self.v4_local_addr_count));
         le_put(w, at + 1, 1, u64::from(self.v4_addr_count));
         le_put(w, at + 2, 1, u64::from(self.v6_local_addr_count));
@@ -1515,9 +1515,9 @@ impl offload_ip_info {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 5] {
+    pub(crate) fn words(&self) -> [u32; 5] {
         let mut w = [0u32; 5];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -1565,7 +1565,7 @@ impl offload_port_info {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 2, u64::from(self.udp_port_count));
         le_put(w, at + 2, 2, u64::from(self.tcp_port_count));
         le_put(w, at + 4, 4, u64::from(self.udp_port));
@@ -1577,9 +1577,9 @@ impl offload_port_info {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 3] {
+    pub(crate) fn words(&self) -> [u32; 3] {
         let mut w = [0u32; 3];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -1635,7 +1635,7 @@ impl offload_ka_info {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 2, u64::from(self.v4_ka_count));
         le_put(w, at + 2, 2, u64::from(self.v6_ka_count));
         le_put(w, at + 4, 4, u64::from(self.retry_count));
@@ -1649,9 +1649,9 @@ impl offload_ka_info {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 5] {
+    pub(crate) fn words(&self) -> [u32; 5] {
         let mut w = [0u32; 5];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -1699,7 +1699,7 @@ impl offload_rr_info {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.rr_count));
         le_put(w, at + 4, 4, u64::from(self.rr_buf_len));
         le_put(w, at + 8, 4, u64::from(self.rr_id_x));
@@ -1711,9 +1711,9 @@ impl offload_rr_info {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 4] {
+    pub(crate) fn words(&self) -> [u32; 4] {
         let mut w = [0u32; 4];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -1777,7 +1777,7 @@ impl offload_info {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.version));
         le_put(w, at + 4, 4, u64::from(self.len));
         {
@@ -1794,19 +1794,19 @@ impl offload_info {
         }
         {
             let v = self.ips;
-            v.to_le(w, at + 16);
+            v.put_le(w, at + 16);
         }
         {
             let v = self.ports;
-            v.to_le(w, at + 36);
+            v.put_le(w, at + 36);
         }
         {
             let v = self.kas;
-            v.to_le(w, at + 48);
+            v.put_le(w, at + 48);
         }
         {
             let v = self.rrs;
-            v.to_le(w, at + 68);
+            v.put_le(w, at + 68);
         }
     }
 
@@ -1815,9 +1815,9 @@ impl offload_info {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 21] {
+    pub(crate) fn words(&self) -> [u32; 21] {
         let mut w = [0u32; 21];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -1946,7 +1946,7 @@ impl hw_atl_utils_fw_rpc {
     }
 
     pub(crate) fn set_msg_wol_add(&mut self, v: &drv_msg_wol_add) {
-        v.to_le(&mut self.0, 4)
+        v.put_le(&mut self.0, 4)
     }
 
     /// Member `msg_wol_remove` (byte 4).
@@ -1955,7 +1955,7 @@ impl hw_atl_utils_fw_rpc {
     }
 
     pub(crate) fn set_msg_wol_remove(&mut self, v: &drv_msg_wol_remove) {
-        v.to_le(&mut self.0, 4)
+        v.put_le(&mut self.0, 4)
     }
 
     /// Member `msg_enable_wakeup` (byte 4).
@@ -1964,7 +1964,7 @@ impl hw_atl_utils_fw_rpc {
     }
 
     pub(crate) fn set_msg_enable_wakeup(&mut self, v: &drv_msg_enable_wakeup) {
-        v.to_le(&mut self.0, 4)
+        v.put_le(&mut self.0, 4)
     }
 
     /// Member `fw2x_offloads` (byte 4).
@@ -1973,7 +1973,7 @@ impl hw_atl_utils_fw_rpc {
     }
 
     pub(crate) fn set_fw2x_offloads(&mut self, v: &offload_info) {
-        v.to_le(&mut self.0, 4)
+        v.put_le(&mut self.0, 4)
     }
 
     /// Decode from little-endian dwords starting at byte `at`.
@@ -1982,7 +1982,7 @@ impl hw_atl_utils_fw_rpc {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         for (i, v) in self.0.iter().enumerate() {
             le_put(w, at + 4 * i, 4, u64::from(*v));
         }
@@ -2028,7 +2028,7 @@ impl hw_fw_request_ptp_gpio_ctrl {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.index));
         le_put(w, at + 4, 4, u64::from(self.period));
         le_put(w, at + 8, 8, self.start);
@@ -2039,9 +2039,9 @@ impl hw_fw_request_ptp_gpio_ctrl {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 4] {
+    pub(crate) fn words(&self) -> [u32; 4] {
         let mut w = [0u32; 4];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -2097,7 +2097,7 @@ impl hw_fw_request_ptp_adj_freq {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.ns_mac));
         le_put(w, at + 4, 4, u64::from(self.fns_mac));
         le_put(w, at + 8, 4, u64::from(self.ns_phy));
@@ -2111,9 +2111,9 @@ impl hw_fw_request_ptp_adj_freq {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 6] {
+    pub(crate) fn words(&self) -> [u32; 6] {
         let mut w = [0u32; 6];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -2157,7 +2157,7 @@ impl hw_fw_request_ptp_adj_clock {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.ns));
         le_put(w, at + 4, 4, u64::from(self.sec));
         le_put(w, at + 8, 4, self.sign as u64);
@@ -2168,9 +2168,9 @@ impl hw_fw_request_ptp_adj_clock {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 3] {
+    pub(crate) fn words(&self) -> [u32; 3] {
         let mut w = [0u32; 3];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -2243,7 +2243,7 @@ impl hw_fw_request_iface {
     }
 
     pub(crate) fn set_ptp_gpio_ctrl(&mut self, v: &hw_fw_request_ptp_gpio_ctrl) {
-        v.to_le(&mut self.0, 4)
+        v.put_le(&mut self.0, 4)
     }
 
     /// Member `ptp_adj_freq` (byte 4).
@@ -2252,7 +2252,7 @@ impl hw_fw_request_iface {
     }
 
     pub(crate) fn set_ptp_adj_freq(&mut self, v: &hw_fw_request_ptp_adj_freq) {
-        v.to_le(&mut self.0, 4)
+        v.put_le(&mut self.0, 4)
     }
 
     /// Member `ptp_adj_clock` (byte 4).
@@ -2261,7 +2261,7 @@ impl hw_fw_request_iface {
     }
 
     pub(crate) fn set_ptp_adj_clock(&mut self, v: &hw_fw_request_ptp_adj_clock) {
-        v.to_le(&mut self.0, 4)
+        v.put_le(&mut self.0, 4)
     }
 
     /// Decode from little-endian dwords starting at byte `at`.
@@ -2270,7 +2270,7 @@ impl hw_fw_request_iface {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         for (i, v) in self.0.iter().enumerate() {
             le_put(w, at + 4 * i, 4, u64::from(*v));
         }
@@ -2460,7 +2460,7 @@ impl hw_atl_utils_settings {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.mtu));
         le_put(w, at + 4, 4, u64::from(self.downshift_retry_count));
         le_put(w, at + 8, 4, u64::from(self.link_pause_frame_quanta_100m));
@@ -2527,9 +2527,9 @@ impl hw_atl_utils_settings {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 39] {
+    pub(crate) fn words(&self) -> [u32; 39] {
         let mut w = [0u32; 39];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -2577,7 +2577,7 @@ impl smbus_request {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.msg_id));
         le_put(w, at + 4, 4, u64::from(self.device_id));
         le_put(w, at + 8, 4, u64::from(self.address));
@@ -2589,9 +2589,9 @@ impl smbus_request {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 4] {
+    pub(crate) fn words(&self) -> [u32; 4] {
         let mut w = [0u32; 4];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -2639,7 +2639,7 @@ impl macsec_cfg_request {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.enabled));
         le_put(w, at + 4, 4, u64::from(self.egress_threshold));
         le_put(w, at + 8, 4, u64::from(self.ingress_threshold));
@@ -2651,9 +2651,9 @@ impl macsec_cfg_request {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 4] {
+    pub(crate) fn words(&self) -> [u32; 4] {
         let mut w = [0u32; 4];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -2697,12 +2697,12 @@ impl macsec_msg_fw_request {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.msg_id));
         le_put(w, at + 4, 4, u64::from(self.msg_type));
         {
             let v = self.cfg;
-            v.to_le(w, at + 8);
+            v.put_le(w, at + 8);
         }
     }
 
@@ -2711,9 +2711,9 @@ impl macsec_msg_fw_request {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 6] {
+    pub(crate) fn words(&self) -> [u32; 6] {
         let mut w = [0u32; 6];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -2747,7 +2747,7 @@ impl macsec_msg_fw_response {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.result));
     }
 
@@ -2756,9 +2756,9 @@ impl macsec_msg_fw_response {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 1] {
+    pub(crate) fn words(&self) -> [u32; 1] {
         let mut w = [0u32; 1];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -2805,7 +2805,7 @@ impl aq_rx_filter_vlan {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 1, u64::from(self.enable));
         le_put(w, at + 1, 1, u64::from(self.location));
         le_put(w, at + 2, 2, u64::from(self.vlan_id));
@@ -2859,7 +2859,7 @@ impl aq_rx_filter_l2 {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 1, self.queue as u64);
         le_put(w, at + 1, 1, u64::from(self.location));
         le_put(w, at + 2, 1, u64::from(self.user_priority_en));
@@ -2923,7 +2923,7 @@ impl aq_rx_filter_l3l4 {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.cmd));
         le_put(w, at + 4, 1, u64::from(self.location));
         {
@@ -2948,9 +2948,9 @@ impl aq_rx_filter_l3l4 {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 12] {
+    pub(crate) fn words(&self) -> [u32; 12] {
         let mut w = [0u32; 12];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -2997,7 +2997,7 @@ impl aq_hw_atl_utils_fw_rpc_tid_s {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         for (i, v) in self.0.iter().enumerate() {
             le_put(w, at + 4 * i, 4, u64::from(*v));
         }
@@ -3039,7 +3039,7 @@ impl fw2x_msg_wol_pattern {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         {
             let a = self.mask;
             for (i0, v0) in a.iter().enumerate() {
@@ -3054,9 +3054,9 @@ impl fw2x_msg_wol_pattern {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 5] {
+    pub(crate) fn words(&self) -> [u32; 5] {
         let mut w = [0u32; 5];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }
@@ -3128,7 +3128,7 @@ impl fw2x_msg_wol {
     }
 
     /// Encode into little-endian dwords starting at byte `at`.
-    pub(crate) fn to_le(&self, w: &mut [u32], at: usize) {
+    pub(crate) fn put_le(&self, w: &mut [u32], at: usize) {
         le_put(w, at, 4, u64::from(self.msg_id));
         {
             let a = self.hw_addr;
@@ -3141,7 +3141,7 @@ impl fw2x_msg_wol {
         {
             let a = self.filter;
             for (i0, v0) in a.iter().enumerate() {
-                v0.to_le(w, at + 12 + i0 * 20);
+                v0.put_le(w, at + 12 + i0 * 20);
             }
         }
         le_put(w, at + 172, 1, u64::from(self.link_up_enabled));
@@ -3156,9 +3156,9 @@ impl fw2x_msg_wol {
         Self::from_le(w, 0)
     }
 
-    pub(crate) fn to_words(&self) -> [u32; 46] {
+    pub(crate) fn words(&self) -> [u32; 46] {
         let mut w = [0u32; 46];
-        self.to_le(&mut w, 0);
+        self.put_le(&mut w, 0);
         w
     }
 }

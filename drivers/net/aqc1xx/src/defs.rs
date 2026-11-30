@@ -382,7 +382,7 @@ pub(crate) const fn HIDWORD(qw: u64) -> u32 {
 
 // `include/uapi/linux/ethtool.h` wake-on-LAN bits used by `AQ_CFG_WOL_MODES`
 // and `AQ_NIC_WOL_MODES`.
-pub(crate) const WAKE_PHY: u32 = 1 << 0;
+pub(crate) const WAKE_PHY: u32 = 1; // 1 << 0
 pub(crate) const WAKE_MAGIC: u32 = 1 << 5;
 
 // `include/linux/skbuff.h` `NET_SKB_PAD` (max(32, L1_CACHE_BYTES), 64 on
