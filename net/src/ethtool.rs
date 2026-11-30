@@ -21,8 +21,11 @@ pub fn header_size(cmd: u32) -> Option<usize> {
         0x04 => 12,
         0x07 | 0x08 | 0x25..=0x28 | 0x3a | 0x3b => 8,
         0x20 => 8,
-        0x0b | 0x0c => 16,
+        0x0b | 0x0c | 0x43 => 16,
         0x09 => 4,
+        0x1c => 8,
+        0x42 => 44,
+        0x4e | 0x4f => 16,
         0x0e | 0x0f => 92,
         0x10 | 0x11 | 0x3c | 0x3d => 36,
         0x12 | 0x13 => 16,
@@ -62,7 +65,7 @@ pub fn request_size(header: &[u8]) -> nic::Result<usize> {
             }
             size
         }
-        0x0b | 0x0c => get(header, 12) as usize,
+        0x0b | 0x0c | 0x43 | 0x4e | 0x4f => get(header, 12) as usize,
         0x1b => (get(header, 8) as usize).checked_mul(32).ok_or(22)?,
         0x1d => (get(header, 4) as usize).checked_mul(8).ok_or(22)?,
         0x1a => (get(header, 12) as usize).checked_mul(8).ok_or(22)?,
@@ -210,11 +213,15 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
         return Err(22);
     }
     let cmd = get(b, 0);
+    if cmd == 0x1c {
+        return phys_id_start(name, get(b, 4));
+    }
     nic::with_control(name, |driver| {
         match cmd {
             0x04 => {
                 let regs = driver.registers()?;
-                let bytes = (get(b, 8) as usize).min(regs.len() * 4);
+                let len = (driver.registers_len()? as usize).min(regs.len() * 4);
+                let bytes = (get(b, 8) as usize).min(len);
                 put(b, 4, driver.registers_version());
                 put(b, 8, bytes as u32);
                 for i in 0..bytes {
@@ -240,6 +247,73 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 let len = get(b, 12) as usize;
                 driver.set_nvm(magic, offset, &b[16..16 + len])?;
                 return Ok(());
+            }
+            0x42 => {
+                // Linux `ethtool_get_module_info`.
+                let info = driver.module_info()?;
+                put(b, 4, info.kind);
+                put(b, 8, info.eeprom_len);
+                return Ok(());
+            }
+            0x43 => {
+                // Linux `ethtool_get_module_eeprom`: module info first,
+                // then `ethtool_get_any_eeprom` bounded by its length,
+                // continuing after partial reads, -EIO on an empty one.
+                let total = driver.module_info()?.eeprom_len;
+                let offset = get(b, 8);
+                let len = get(b, 12);
+                let end = offset
+                    .checked_add(len)
+                    .filter(|end| *end > offset)
+                    .ok_or(22)?;
+                if end > total {
+                    return Err(22);
+                }
+                let mut done = 0u32;
+                while done < len {
+                    let chunk = (len - done).min(4096);
+                    let data = driver.module_eeprom(offset + done, chunk)?;
+                    if data.is_empty() {
+                        return Err(5);
+                    }
+                    let n = data.len().min(chunk as usize);
+                    let at = 16 + done as usize;
+                    b[at..at + n].copy_from_slice(&data[..n]);
+                    done += n as u32;
+                }
+                put(b, 8, offset);
+                put(b, 12, done);
+                return Ok(());
+            }
+            0x4e | 0x4f => {
+                // Linux `ethtool_phy_tunable_valid` then get/set_phy_tunable.
+                let id = get(b, 4);
+                let (width, kind) = match id {
+                    nic::ETHTOOL_PHY_DOWNSHIFT
+                    | nic::ETHTOOL_PHY_FAST_LINK_DOWN
+                    | nic::ETHTOOL_PHY_SHORT_CABLE_PRESET => (1, 1),
+                    nic::ETHTOOL_PHY_EDPD => (2, 2),
+                    nic::ETHTOOL_PHY_LPF_BW | nic::ETHTOOL_PHY_DSP_EQ_INIT_VALUE => (4, 3),
+                    _ => return Err(22),
+                };
+                if get(b, 12) != width || get(b, 8) != kind {
+                    return Err(22);
+                }
+                if cmd == 0x4e {
+                    let v = driver.phy_tunable(id)?;
+                    match width {
+                        1 => b[16] = v as u8,
+                        2 => b[16..18].copy_from_slice(&(v as u16).to_ne_bytes()),
+                        _ => put(b, 16, v),
+                    }
+                    return Ok(());
+                }
+                let v = match width {
+                    1 => u32::from(b[16]),
+                    2 => u32::from(u16::from_ne_bytes([b[16], b[17]])),
+                    _ => get(b, 16),
+                };
+                return driver.set_phy_tunable(id, v);
             }
             0x20 => {
                 // Linux `ethtool_get_perm_addr`: the size word is the
@@ -716,6 +790,146 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
         }
         Ok(())
     })
+}
+
+// ── ETHTOOL_PHYS_ID (Linux `ethtool_phys_id`) ─────────────────────────────
+
+/// Interfaces with an identify window running (`dev->ethtool->phys_id_busy`)
+/// and the window's cancel flag.
+static PHYS_ID_BUSY: narf_lib::sync::IrqSafeSpinLock<
+    alloc::vec::Vec<(
+        alloc::string::String,
+        alloc::sync::Arc<core::sync::atomic::AtomicBool>,
+    )>,
+> = narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+fn phys_id_claim(name: &str) -> nic::Result<alloc::sync::Arc<core::sync::atomic::AtomicBool>> {
+    let mut busy = PHYS_ID_BUSY.lock();
+    if busy.iter().any(|(n, _)| n == name) {
+        return Err(16);
+    }
+    let cancel = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+    busy.push((alloc::string::String::from(name), cancel.clone()));
+    Ok(cancel)
+}
+fn phys_id_release(name: &str) {
+    PHYS_ID_BUSY.lock().retain(|(n, _)| n != name);
+}
+fn phys_id_step(name: &str, state: nic::PhysIdState) -> nic::Result<u32> {
+    nic::with_control(name, |d| d.set_phys_id(state))
+}
+fn phys_id_active(
+    name: &str,
+) -> nic::Result<(u32, alloc::sync::Arc<core::sync::atomic::AtomicBool>)> {
+    let cancel = phys_id_claim(name)?;
+    match phys_id_step(name, nic::PhysIdState::Active) {
+        Ok(rc) => Ok((rc, cancel)),
+        Err(e) => {
+            phys_id_release(name);
+            Err(e)
+        }
+    }
+}
+
+/// Linux `ethtool_phys_id`, synchronously: -EBUSY while another window
+/// runs; `set_phys_id(Active)` (its error returns at once); then either
+/// one `sleep(seconds * 1000)` (driver-driven blink, `rc == 0`; 0 seconds
+/// sleeps `u64::MAX`, i.e. until interrupted) or `On` / `Off` every
+/// `1000 / (2 * rc)` ms for `2 * rc * seconds` steps (forever for 0),
+/// stopping on a driver error or when `sleep` returns `false` (a signal);
+/// finally `set_phys_id(Inactive)`. Returns the loop's driver error.
+pub fn phys_id(name: &str, seconds: u32, sleep: &mut dyn FnMut(u64) -> bool) -> nic::Result<()> {
+    let (rc, cancel) = phys_id_active(name)?;
+    let cancelled = || cancel.load(core::sync::atomic::Ordering::Acquire);
+    let mut result = Ok(());
+    if rc == 0 {
+        sleep(if seconds == 0 {
+            u64::MAX
+        } else {
+            u64::from(seconds) * 1000
+        });
+    } else {
+        let n = u64::from(rc) * 2;
+        let interval = (1000 / n).max(1);
+        let count = n * u64::from(seconds);
+        let mut i = 0u64;
+        loop {
+            let state = if i & 1 != 0 {
+                nic::PhysIdState::Off
+            } else {
+                nic::PhysIdState::On
+            };
+            i += 1;
+            if let Err(e) = phys_id_step(name, state) {
+                result = Err(e);
+                break;
+            }
+            if !sleep(interval) || cancelled() || (seconds != 0 && i >= count) {
+                break;
+            }
+        }
+    }
+    phys_id_release(name);
+    let _ = phys_id_step(name, nic::PhysIdState::Inactive);
+    result
+}
+
+/// End a running identify window early (the `ethtool -p` caller's signal
+/// in Linux). Returns `false` when none runs on `name`.
+pub fn phys_id_cancel(name: &str) -> bool {
+    PHYS_ID_BUSY
+        .lock()
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, c)| c.store(true, core::sync::atomic::Ordering::Release))
+        .is_some()
+}
+
+/// The ioctl form: `Active` (and its errors) run in the caller; the
+/// window itself runs on an executor task, because NARF's ioctl path cannot
+/// park a task for seconds. The ioctl therefore returns when the window
+/// starts, not when it ends; a 0-second window lasts until
+/// [`phys_id_cancel`] or until the device control goes away.
+fn phys_id_start(name: &str, seconds: u32) -> nic::Result<()> {
+    use core::sync::atomic::Ordering;
+    let (rc, cancel) = phys_id_active(name)?;
+    let name = alloc::string::String::from(name);
+    narf_scheduler::spawn(async move {
+        let sleep = narf_scheduler::narf_time::sleep_ms;
+        let stopped = |name: &str| {
+            cancel.load(Ordering::Acquire) || crate::iface::device_control(name).is_none()
+        };
+        if rc == 0 {
+            let mut left = u64::from(seconds) * 1000;
+            while (seconds == 0 || left > 0) && !stopped(&name) {
+                let step = if seconds == 0 { 250 } else { left.min(250) };
+                sleep(step).await;
+                left = left.saturating_sub(step);
+            }
+        } else {
+            let n = u64::from(rc) * 2;
+            let count = n * u64::from(seconds);
+            let mut i = 0u64;
+            while !stopped(&name) {
+                let state = if i & 1 != 0 {
+                    nic::PhysIdState::Off
+                } else {
+                    nic::PhysIdState::On
+                };
+                i += 1;
+                if phys_id_step(&name, state).is_err() {
+                    break;
+                }
+                sleep((1000 / n).max(1)).await;
+                if seconds != 0 && i >= count {
+                    break;
+                }
+            }
+        }
+        phys_id_release(&name);
+        let _ = phys_id_step(&name, nic::PhysIdState::Inactive);
+    });
+    Ok(())
 }
 
 /// Linux `igc_ethtool_init_nfc_rule` + `igc_ethtool_add_nfc_rule`

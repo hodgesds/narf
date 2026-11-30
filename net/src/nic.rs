@@ -543,6 +543,40 @@ pub struct FlowRule {
     pub drop: bool,
 }
 
+// Linux `enum phy_tunable_id` (uapi ethtool.h).
+pub const ETHTOOL_PHY_DOWNSHIFT: u32 = 1;
+pub const ETHTOOL_PHY_FAST_LINK_DOWN: u32 = 2;
+pub const ETHTOOL_PHY_EDPD: u32 = 3;
+pub const ETHTOOL_PHY_SHORT_CABLE_PRESET: u32 = 4;
+pub const ETHTOOL_PHY_LPF_BW: u32 = 5;
+pub const ETHTOOL_PHY_DSP_EQ_INIT_VALUE: u32 = 6;
+/// EDPD values: disabled / no-TX / driver default TX interval.
+pub const ETHTOOL_PHY_EDPD_DISABLE: u16 = 0;
+pub const ETHTOOL_PHY_EDPD_NO_TX: u16 = 0xfffe;
+pub const ETHTOOL_PHY_EDPD_DFLT_TX_MSECS: u16 = 0xffff;
+
+/// Linux `struct ethtool_modinfo` (`get_module_info`): `kind` is
+/// `ETH_MODULE_SFF_8079` (1, 256 bytes) / `ETH_MODULE_SFF_8472` (2, 512
+/// bytes) / ...; `eeprom_len` bounds `module_eeprom`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModuleInfo {
+    pub kind: u32,
+    pub eeprom_len: u32,
+}
+pub const ETH_MODULE_SFF_8079: u32 = 1;
+pub const ETH_MODULE_SFF_8079_LEN: u32 = 256;
+pub const ETH_MODULE_SFF_8472: u32 = 2;
+pub const ETH_MODULE_SFF_8472_LEN: u32 = 512;
+
+/// Linux `enum ethtool_phys_id_state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhysIdState {
+    Inactive,
+    Active,
+    On,
+    Off,
+}
+
 // `tc_mqprio_qopt_offload` constants (include/uapi/linux/pkt_sched.h).
 pub const TC_MQPRIO_HW_OFFLOAD_TCS: u8 = 1;
 pub const TC_MQPRIO_MODE_DCB: u16 = 0;
@@ -710,6 +744,57 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
         Err(95)
     }
     fn nvm_info(&self) -> Result<(u32, u32)> {
+        Err(95)
+    }
+    /// Linux `get_regs_len` in bytes (GDRVINFO `regdump_len`, the GREGS
+    /// clamp). Default: four bytes per `registers()` word (Atlantic
+    /// `aq_ethtool_get_regs_len` = `aq_nic_get_regs_count() * 4`).
+    fn registers_len(&self) -> Result<u32> {
+        Ok((self.registers()?.len() * 4) as u32)
+    }
+    /// Linux `get_phy_tunable` (ETHTOOL_PHY_GTUNABLE): the value of PHY
+    /// tunable `id` (`ETHTOOL_PHY_DOWNSHIFT` u8, `ETHTOOL_PHY_EDPD` u16, ...;
+    /// the codec has already checked the id's length and type like
+    /// `ethtool_phy_tunable_valid`). Atlantic `aq_ethtool_get_phy_tunable`.
+    fn phy_tunable(&self, _id: u32) -> Result<u32> {
+        Err(95)
+    }
+    /// Linux `set_phy_tunable` (ETHTOOL_PHY_STUNABLE); `value` fits the
+    /// id's width. Atlantic `aq_ethtool_set_phy_tunable`.
+    fn set_phy_tunable(&self, _id: u32, _value: u32) -> Result<()> {
+        Err(95)
+    }
+    /// Linux `get_module_info` (ETHTOOL_GMODULEINFO and the netlink
+    /// MODULE_EEPROM_GET fallback). Atlantic `aq_ethtool_get_module_info`.
+    fn module_info(&self) -> Result<ModuleInfo> {
+        Err(95)
+    }
+    /// Linux `get_module_eeprom`: up to `len` bytes at `offset` of the
+    /// module's linear address space (SFF-8472: 0..256 at A0h, 256..512 at
+    /// A2h). A shorter result is a partial read the codec continues from,
+    /// an empty one is -EIO (`ethtool_get_any_eeprom`). Atlantic
+    /// `aq_ethtool_get_module_eeprom`.
+    fn module_eeprom(&self, _offset: u32, _len: u32) -> Result<Vec<u8>> {
+        Err(95)
+    }
+    /// Linux `get_module_eeprom_by_page`. -EOPNOTSUPP (default) makes
+    /// netlink MODULE_EEPROM_GET fall back to `module_info` +
+    /// `module_eeprom` (`eeprom_fallback`).
+    fn module_eeprom_by_page(
+        &self,
+        _i2c_address: u8,
+        _page: u8,
+        _bank: u8,
+        _offset: u32,
+        _len: u32,
+    ) -> Result<Vec<u8>> {
+        Err(95)
+    }
+    /// Linux `set_phys_id` (ETHTOOL_PHYS_ID). `Active` returns `Ok(0)` when
+    /// the device blinks by itself (Atlantic `aq_ethtool_set_phys_id`:
+    /// firmware `led_control` blink) or `Ok(hz)` to have the core toggle
+    /// `On` / `Off` at `2 * hz`; `Inactive` restores the LEDs.
+    fn set_phys_id(&self, _state: PhysIdState) -> Result<u32> {
         Err(95)
     }
     /// Native link modes (`LINK_*`) the PHY can run. Atlantic reports
@@ -2548,4 +2633,187 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/ethtool", smoke_rtnetlink_mqprio_offload);
+
+    /// Atlantic-shaped PHY / module / LED hooks: downshift (u8) and EDPD
+    /// (u16) tunables, an SFF-8472 module whose reads stop at 100 bytes,
+    /// and a 2 Hz software-blinked identify LED.
+    #[derive(Debug)]
+    struct PhyNic {
+        tunables: IrqSafeSpinLock<[u32; 2]>,
+        leds: IrqSafeSpinLock<Vec<PhysIdState>>,
+        blink_hz: u32,
+    }
+    impl crate::iface::DeviceControl for PhyNic {
+        fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
+            Ok(())
+        }
+        fn nic(&self) -> Option<&dyn NicControl> {
+            Some(self)
+        }
+    }
+    impl NicControl for PhyNic {
+        fn phy_tunable(&self, id: u32) -> Result<u32> {
+            match id {
+                ETHTOOL_PHY_DOWNSHIFT => Ok(self.tunables.lock()[0]),
+                ETHTOOL_PHY_EDPD => Ok(self.tunables.lock()[1]),
+                _ => Err(95),
+            }
+        }
+        fn set_phy_tunable(&self, id: u32, value: u32) -> Result<()> {
+            match id {
+                ETHTOOL_PHY_DOWNSHIFT => self.tunables.lock()[0] = value,
+                ETHTOOL_PHY_EDPD => self.tunables.lock()[1] = value,
+                _ => return Err(95),
+            }
+            Ok(())
+        }
+        fn module_info(&self) -> Result<ModuleInfo> {
+            Ok(ModuleInfo {
+                kind: ETH_MODULE_SFF_8472,
+                eeprom_len: ETH_MODULE_SFF_8472_LEN,
+            })
+        }
+        fn module_eeprom(&self, offset: u32, len: u32) -> Result<Vec<u8>> {
+            Ok((offset..offset + len.min(100)).map(|i| i as u8).collect())
+        }
+        fn set_phys_id(&self, state: PhysIdState) -> Result<u32> {
+            self.leds.lock().push(state);
+            Ok(if state == PhysIdState::Active {
+                self.blink_hz
+            } else {
+                0
+            })
+        }
+    }
+    fn smoke_ethtool_phy_tunables_module_eeprom_phys_id() -> TestResult {
+        let name = Interface(crate::iface::register("phyctl%d", [2, 9, 9, 9, 9, 6], send));
+        let m = Arc::new(PhyNic {
+            tunables: IrqSafeSpinLock::new([3, 0]),
+            leds: IrqSafeSpinLock::new(Vec::new()),
+            blink_hz: 2,
+        });
+        crate::iface::set_device_control(&name.0, m.clone());
+        let run = |b: &mut [u8]| crate::ethtool::execute(&name.0, b);
+        // PHY_GTUNABLE downshift: u8, length 1.
+        let mut t = alloc::vec![0; 17];
+        put(&mut t, 0, 0x4e);
+        put(&mut t, 4, ETHTOOL_PHY_DOWNSHIFT);
+        put(&mut t, 8, 1);
+        put(&mut t, 12, 1);
+        if run(&mut t).is_err() || t[16] != 3 {
+            return TestResult::Fail("PHY_GTUNABLE downshift wrong");
+        }
+        // Wrong width for the id is -EINVAL (ethtool_phy_tunable_valid).
+        let mut bad = alloc::vec![0; 18];
+        put(&mut bad, 0, 0x4e);
+        put(&mut bad, 4, ETHTOOL_PHY_DOWNSHIFT);
+        put(&mut bad, 8, 2);
+        put(&mut bad, 12, 2);
+        if run(&mut bad) != Err(22) {
+            return TestResult::Fail("mis-sized tunable accepted");
+        }
+        // PHY_STUNABLE EDPD: u16.
+        let mut e = alloc::vec![0; 18];
+        put(&mut e, 0, 0x4f);
+        put(&mut e, 4, ETHTOOL_PHY_EDPD);
+        put(&mut e, 8, 2);
+        put(&mut e, 12, 2);
+        e[16..18].copy_from_slice(&ETHTOOL_PHY_EDPD_NO_TX.to_ne_bytes());
+        if run(&mut e).is_err() || m.tunables.lock()[1] != u32::from(ETHTOOL_PHY_EDPD_NO_TX) {
+            return TestResult::Fail("PHY_STUNABLE EDPD not applied");
+        }
+        // GMODULEINFO, then GMODULEEEPROM across the 100-byte partial reads.
+        let mut info = alloc::vec![0; 44];
+        put(&mut info, 0, 0x42);
+        if run(&mut info).is_err() || get(&info, 4) != 2 || get(&info, 8) != 512 {
+            return TestResult::Fail("GMODULEINFO wrong");
+        }
+        let mut ee = alloc::vec![0; 16 + 300];
+        put(&mut ee, 0, 0x43);
+        put(&mut ee, 8, 200);
+        put(&mut ee, 12, 300);
+        if run(&mut ee).is_err()
+            || get(&ee, 8) != 200
+            || get(&ee, 12) != 300
+            || (0..300).any(|i| ee[16 + i] != (200 + i) as u8)
+        {
+            return TestResult::Fail("GMODULEEEPROM partial-read loop wrong");
+        }
+        let mut over = alloc::vec![0; 16 + 16];
+        put(&mut over, 0, 0x43);
+        put(&mut over, 8, 500);
+        put(&mut over, 12, 16);
+        if run(&mut over) != Err(22) {
+            return TestResult::Fail("GMODULEEEPROM past eeprom_len accepted");
+        }
+        // Netlink MODULE_EEPROM_GET falls back to module_info/eeprom.
+        let get_page = |offset: u32, len: u32, page: u8, i2c: u8| {
+            let mut req = eth_request(&name.0);
+            nla(&mut req, 2, &offset.to_ne_bytes());
+            nla(&mut req, 3, &len.to_ne_bytes());
+            nla(&mut req, 4, &[page]);
+            nla(&mut req, 6, &[i2c]);
+            crate::ethtool::handle_genl(31, &req, false, eth_context(false, 0))
+        };
+        match get_page(0, 16, 0, 0x51) {
+            Ok(r) if r.len() == 1 && r[0].command == 32 => {
+                if find_nla(&r[0].attrs, 7) != Some(&(0..16).collect::<Vec<u8>>()[..]) {
+                    return TestResult::Fail("A2h page not at linear offset 256");
+                }
+            }
+            _ => return TestResult::Fail("MODULE_EEPROM_GET failed"),
+        }
+        if get_page(0, 16, 1, 0x50).err() != Some(22)
+            || get_page(100, 50, 0, 0x50).err() != Some(22)
+            || get_page(0, 0, 0, 0x50).err() != Some(22)
+        {
+            return TestResult::Fail("MODULE_EEPROM_GET request rules not Linux");
+        }
+        // PHYS_ID, synchronous Linux loop: 2 Hz -> ON/OFF every 250 ms.
+        let mut sleeps = Vec::new();
+        let ok = crate::ethtool::phys_id(&name.0, 1, &mut |ms| {
+            sleeps.push(ms);
+            true
+        });
+        if ok.is_err()
+            || sleeps != [250, 250, 250, 250]
+            || *m.leds.lock()
+                != [
+                    PhysIdState::Active,
+                    PhysIdState::On,
+                    PhysIdState::Off,
+                    PhysIdState::On,
+                    PhysIdState::Off,
+                    PhysIdState::Inactive,
+                ]
+        {
+            return TestResult::Fail("PHYS_ID blink loop wrong");
+        }
+        // A second window while one runs is -EBUSY; an interrupted sleep
+        // still ends with INACTIVE.
+        m.leds.lock().clear();
+        let mut inner = Ok(());
+        let _ = crate::ethtool::phys_id(&name.0, 0, &mut |_| {
+            inner = crate::ethtool::phys_id(&name.0, 1, &mut |_| true);
+            false
+        });
+        if inner != Err(16)
+            || *m.leds.lock() != [PhysIdState::Active, PhysIdState::On, PhysIdState::Inactive]
+        {
+            return TestResult::Fail("PHYS_ID busy / interrupt semantics wrong");
+        }
+        // The ioctl on a device without the hook is -EOPNOTSUPP.
+        let (plain, _) = setup();
+        let mut id = alloc::vec![0; 8];
+        put(&mut id, 0, 0x1c);
+        put(&mut id, 4, 1);
+        if crate::ethtool::execute(&plain.0, &mut id) != Err(95) {
+            return TestResult::Fail("PHYS_ID without set_phys_id accepted");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/ethtool",
+        smoke_ethtool_phy_tunables_module_eeprom_phys_id
+    );
 }

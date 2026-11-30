@@ -101,6 +101,10 @@ pub(super) const OPS: &[GenlOperation] = &[
         flags: 0x02 | 0x04,
     },
     GenlOperation {
+        command: 31,
+        flags: 0x02 | 0x04,
+    },
+    GenlOperation {
         command: 42,
         flags: 0x02 | 0x04,
     },
@@ -519,7 +523,8 @@ pub(super) fn handle(
                 }
             }
         } else {
-            false
+            // MODULE_EEPROM_GET request attributes (OFFSET..I2C_ADDRESS).
+            command == 31 && (2..=6).contains(&k)
         };
         if !valid {
             return Err(22);
@@ -743,6 +748,10 @@ fn one(
                     bitset(&mut out, 5, 0, None, features::NAMES, compact);
                 }
             }
+            31 => {
+                out.extend_from_slice(&module_eeprom(attrs, name)?);
+                reply = 32;
+            }
             25 => {
                 let b = wire(name, 0x41)?;
                 reply = 26;
@@ -770,6 +779,54 @@ fn one(
         }])
     }
 }
+/// Linux `ETHTOOL_MSG_MODULE_EEPROM_GET`: `eeprom_parse_request` (OFFSET,
+/// LENGTH, PAGE, I2C_ADDRESS required; offset ≤ 255, length 1..=128,
+/// address ≤ 0x7f; no lower half of a non-zero page; no half-page
+/// crossing), then `get_module_eeprom_by_page`, falling back on -EOPNOTSUPP
+/// to `get_module_info` + `get_module_eeprom` with `fallback_set_params`
+/// (page `n` → linear `n * 128 + offset`; SFF-8472 address 0x51 → +256).
+/// Returns the `ETHTOOL_A_MODULE_EEPROM_DATA` attribute.
+fn module_eeprom(attrs: &[Option<&[u8]>; 32], name: &str) -> Result<Vec<u8>, i32> {
+    let u8_attr = |k: usize| -> Result<Option<u8>, i32> {
+        attrs[k]
+            .map(|p| if p.len() == 1 { Ok(p[0]) } else { Err(22) })
+            .transpose()
+    };
+    let offset = attrs[2].map(u32_value).transpose()?.ok_or(22)?;
+    let length = attrs[3].map(u32_value).transpose()?.ok_or(22)?;
+    let page = u8_attr(4)?.ok_or(22)?;
+    let bank = u8_attr(5)?.unwrap_or(0);
+    let i2c = u8_attr(6)?.ok_or(22)?;
+    const HALF: u32 = 128;
+    if offset > 2 * HALF - 1 || !(1..=HALF).contains(&length) || i2c > 0x7f {
+        return Err(22);
+    }
+    if page != 0 && offset < HALF {
+        return Err(22);
+    }
+    if (offset < HALF && offset + length > HALF) || offset + length > 2 * HALF {
+        return Err(22);
+    }
+    let data = nic::with_control(name, |d| {
+        match d.module_eeprom_by_page(i2c, page, bank, offset, length) {
+            Err(95) => {}
+            other => return other,
+        }
+        let info = d.module_info()?;
+        let mut linear = offset + u32::from(page) * HALF;
+        if info.kind == nic::ETH_MODULE_SFF_8472 && i2c == 0x51 {
+            linear += 2 * HALF;
+        }
+        if linear >= info.eeprom_len || length > info.eeprom_len - linear {
+            return Err(22);
+        }
+        d.module_eeprom(linear, length)
+    })?;
+    let mut out = Vec::new();
+    push_nla(&mut out, 7, &data[..data.len().min(length as usize)]);
+    Ok(out)
+}
+
 /// Last `ETHTOOL_A_COALESCE_*` scalar NARF carries (`RATE_SAMPLE_INTERVAL`).
 const COALESCE_LAST_ATTR: usize = 23;
 /// Netlink COALESCE_GET / COALESCE_SET over the ioctl codec. Attribute

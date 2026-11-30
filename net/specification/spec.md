@@ -200,6 +200,35 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   or kind-less on the root while installed) passes the all-zero value
   (`mqprio_disable_offload`). Software mqprio (`hw 0`) is -EOPNOTSUPP:
   NARF has no netdev TC → txq mapping.
+- **PHY tunables**: `phy_tunable(id) -> u32` / `set_phy_tunable(id, value)`
+  back ETHTOOL_PHY_GTUNABLE / PHY_STUNABLE after the
+  `ethtool_phy_tunable_valid` length/type check (DOWNSHIFT, FAST_LINK_DOWN,
+  SHORT_CABLE_PRESET u8; EDPD u16 with `ETHTOOL_PHY_EDPD_*`; LPF_BW,
+  DSP_EQ_INIT_VALUE u32; anything else -EINVAL).
+- **Module EEPROM**: `module_info() -> ModuleInfo { kind, eeprom_len }`
+  (ETHTOOL_GMODULEINFO) and `module_eeprom(offset, len) -> Vec<u8>`
+  (ETHTOOL_GMODULEEEPROM through `ethtool_get_any_eeprom`: wrap/zero and
+  past-`eeprom_len` requests -EINVAL, partial reads continued, an empty read
+  -EIO). Netlink MODULE_EEPROM_GET (31, reply 32) applies
+  `eeprom_parse_request` and tries `module_eeprom_by_page(i2c, page, bank,
+  offset, len)`; its -EOPNOTSUPP default falls back to `module_info` +
+  `module_eeprom` with `fallback_set_params` (page n → n·128 + offset,
+  SFF-8472 address 0x51 → +256).
+- **Identify LED**: `set_phys_id(PhysIdState) -> u32` (Linux `set_phys_id`:
+  `Active` returns 0 for a self-blinking device or the blink rate in Hz;
+  `On`/`Off`/`Inactive`). `ethtool::phys_id(name, seconds, sleep)` is the
+  synchronous `ethtool_phys_id` loop (-EBUSY while a window runs, ON/OFF at
+  2·rate, INACTIVE at the end); the ETHTOOL_PHYS_ID ioctl runs `Active` in
+  the caller and the window on an executor task, so it returns when the
+  window starts (NARF's ioctl path cannot park a task for seconds); a
+  0-second window lasts until `ethtool::phys_id_cancel(name)` or the device
+  control goes away.
+- **Driver info**: `registers_len()` (default `registers().len() * 4`)
+  feeds GDRVINFO `regdump_len` and clamps GREGS. The driver name, bus info
+  and firmware version come from `iface::set_driver_info` /
+  `iface::set_driver_fw_version` (Atlantic `aq_ethtool_get_drvinfo`
+  formats `"%u.%u.%u"`); `n_stats` / string set sizes follow
+  `statistics()`, so per-queue / PTP / MACsec names may vary per call.
 
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside

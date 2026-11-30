@@ -2476,8 +2476,8 @@ impl SocketFile {
                     if let Ok(tests) = driver.diagnostics(false) {
                         info[184..188].copy_from_slice(&(tests.len() as u32).to_ne_bytes());
                     }
-                    if let Ok(regs) = driver.registers() {
-                        info[192..196].copy_from_slice(&((regs.len() * 4) as u32).to_ne_bytes());
+                    if let Ok(len) = driver.registers_len() {
+                        info[192..196].copy_from_slice(&len.to_ne_bytes());
                     }
                     if let Ok((_, len)) = driver.nvm_info() {
                         info[188..192].copy_from_slice(&len.to_ne_bytes());
