@@ -165,6 +165,28 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   `table_size_in_data` (igc) reports `max_rules` in `data` and resolves
   `RX_CLS_LOC_ANY`; without it CNT/RULE leave `data` alone and ALL reports
   the active-rule count (`aq_get_rxnfc_all_rules`).
+- **Driver features** (Linux `hw_features` / `ndo_fix_features` /
+  `ndo_set_features`): a driver publishes its toggleable bits and initial
+  active set with `iface::set_hw_features(name, hw, active)` (`NETIF_F_*`
+  bit numbers = ethtool feature-string index: LRO 15, NTUPLE 38, RXHASH
+  39, RXCSUM 40, HW_VLAN_CTAG_RX 8 / FILTER 9, HW_TC 49, ...); they join
+  the frame-contract offloads in GFEATURES / netlink FEATURES. Every
+  SFEATURES / FEATURES_SET / legacy toggle resolves the wanted set, runs
+  `NicControl::fix_features(features) -> u64` and, when the result differs,
+  `set_features(features, changed)` with no lock held; an error keeps the
+  old active set (WISH reported, as in `__netdev_update_features`).
+  `iface::active_features(name)` reads the active set.
+- **VLAN membership** (Linux `vlan_vid_add` / `vlan_vid_del` +
+  `ndo_vlan_rx_add_vid` / `ndo_vlan_rx_kill_vid`):
+  `iface::vlan_vid_add/vlan_vid_del(name, proto, vid)` refcount `(proto,
+  vid)`; the first add / last del call `NicControl::vlan_rx_add_vid /
+  vlan_rx_kill_vid` while HW_VLAN_CTAG_FILTER (`ETH_P_8021Q`) or
+  STAG_FILTER (`ETH_P_8021AD`) is active, and a filter-feature flip pushes
+  / drops every registered VID. NARF has no 802.1Q sub-interfaces or
+  `ip link add type vlan` yet: the in-tree driver of the hook is the admin
+  up/down path, which adds / removes VID 0 on a CTAG-filtering device like
+  the 8021q module's NETDEV_UP / NETDEV_DOWN handler; a future VLAN device
+  calls `vlan_vid_add` on creation.
 
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside

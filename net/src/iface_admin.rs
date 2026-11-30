@@ -157,7 +157,8 @@ impl Effects {
         // Serialize this final original-event check with registration/mode
         // publication, then notify only that current metadata generation.
         let _publish = monitor::PUBLISH.lock();
-        if event.current() {
+        let current = event.current();
+        if current {
             crate::raw_sock::netdev_event(
                 event.snapshot.net_ns_id,
                 event.snapshot.ifindex,
@@ -167,6 +168,10 @@ impl Effects {
                     crate::raw_sock::NetdevEvent::Down
                 },
             );
+        }
+        drop(_publish);
+        if current {
+            super::vlan_link_event(event.name(), event.up());
         }
     }
 }

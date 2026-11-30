@@ -284,6 +284,15 @@ pub struct NetIfaceEntry {
     pub(crate) offload_hardware: crate::OffloadCapabilities,
     pub(crate) feature_wanted: Option<u64>,
     pub(crate) gro_supported: bool,
+    /// Driver-owned toggleable feature bits (Linux `hw_features` beyond
+    /// the frame-contract offloads; `NETIF_F_*_BIT` numbering), published
+    /// with [`set_hw_features`].
+    pub(crate) driver_hw_features: u64,
+    /// The active subset of `driver_hw_features` (Linux `dev->features`).
+    pub(crate) driver_features: u64,
+    /// Registered VLAN ids (Linux `vlan_info` vid list): `(proto, vid,
+    /// refcount)`, see [`vlan_vid_add`].
+    pub(crate) vlan_vids: Vec<(u16, u16, u32)>,
     /// Whether this interface opts into the kernel stack's software GRO stage.
     /// This is deliberately per-interface: one GRO-capable driver must not
     /// change receive semantics for another driver's poll loop.
@@ -434,6 +443,171 @@ pub fn set_software_gro(name: &str, enabled: bool) -> bool {
         }
     }
     true
+}
+
+/// Publish a driver's toggleable feature bits (Linux probe-time
+/// `ndev->hw_features`) and the initially active subset (`ndev->features`),
+/// in `NETIF_F_*_BIT` numbering (the ethtool feature-string index). The
+/// frame-contract offloads (checksum, VLAN insert, TSO, GRO) keep coming
+/// from [`set_offloads`] / [`set_software_gro`]; bits here add the
+/// driver-only features (LRO, RXHASH, NTUPLE, HW_VLAN_CTAG_FILTER/RX,
+/// HW_TC, MACSEC, ...). Changes then reach the driver through
+/// `NicControl::fix_features` / `set_features`. Returns `false` when `name`
+/// is not registered.
+pub fn set_hw_features(name: &str, hw_features: u64, features: u64) -> bool {
+    let mut g = IFACES.lock();
+    let Some(entry) = g
+        .as_mut()
+        .and_then(|ifaces| ifaces.iter_mut().find(|entry| entry.name == name))
+    else {
+        return false;
+    };
+    entry.driver_hw_features = hw_features;
+    entry.driver_features = features & hw_features;
+    crate::ethtool::features::apply(entry);
+    true
+}
+
+/// The active feature bitmap (Linux `dev->features`, first 64 bits).
+pub fn active_features(name: &str) -> Option<u64> {
+    crate::ethtool::features::snapshot(name)
+        .ok()
+        .map(|(_, _, a)| a)
+}
+
+/// Linux `ETH_P_8021Q` / `ETH_P_8021AD` VLAN protocols.
+pub const ETH_P_8021Q: u16 = 0x8100;
+pub const ETH_P_8021AD: u16 = 0x88a8;
+
+/// Linux `vlan_hw_filter_capable`: the device filters `proto` in hardware
+/// now (`NETIF_F_HW_VLAN_CTAG_FILTER` bit 9 / `STAG_FILTER` bit 47 active).
+fn vlan_filter_active(active: u64, proto: u16) -> bool {
+    match proto {
+        ETH_P_8021Q => active & (1 << 9) != 0,
+        ETH_P_8021AD => active & (1 << 47) != 0,
+        _ => false,
+    }
+}
+
+/// Linux `vlan_vid_add(dev, proto, vid)`: register VLAN membership. The
+/// first reference to a `(proto, vid)` calls the driver's
+/// `NicControl::vlan_rx_add_vid` when the matching filter feature is
+/// active (a driver error is returned and nothing is recorded); later ones
+/// only count. NARF has no 802.1Q sub-interfaces yet, so the in-tree
+/// callers are the admin up/down path (VID 0, as the 8021q module does on
+/// NETDEV_UP / NETDEV_DOWN) and in-kernel users; a future VLAN device
+/// calls this on creation. -EINVAL for `vid >= 4096`, -ENODEV for an
+/// unknown interface.
+pub fn vlan_vid_add(name: &str, proto: u16, vid: u16) -> Result<(), i32> {
+    if vid >= 4096 {
+        return Err(22);
+    }
+    let filter = {
+        let mut g = IFACES.lock();
+        let entry = g
+            .as_mut()
+            .and_then(|v| v.iter_mut().find(|e| e.name == name))
+            .ok_or(19)?;
+        if let Some(slot) = entry
+            .vlan_vids
+            .iter_mut()
+            .find(|(p, v, _)| *p == proto && *v == vid)
+        {
+            slot.2 += 1;
+            return Ok(());
+        }
+        vlan_filter_active(crate::ethtool::features::active_bits(entry), proto)
+    };
+    if filter {
+        crate::nic::with_control(name, |d| d.vlan_rx_add_vid(proto, vid))?;
+    }
+    let mut g = IFACES.lock();
+    let entry = g
+        .as_mut()
+        .and_then(|v| v.iter_mut().find(|e| e.name == name))
+        .ok_or(19)?;
+    match entry
+        .vlan_vids
+        .iter_mut()
+        .find(|(p, v, _)| *p == proto && *v == vid)
+    {
+        Some(slot) => slot.2 += 1,
+        None => entry.vlan_vids.push((proto, vid, 1)),
+    }
+    Ok(())
+}
+
+/// Linux `vlan_vid_del`: drop one reference; the last one calls
+/// `NicControl::vlan_rx_kill_vid` while the filter feature is active (its
+/// error is not propagated, as in `__vlan_vid_del`). -ENOENT when the
+/// `(proto, vid)` is not registered (Linux returns silently).
+pub fn vlan_vid_del(name: &str, proto: u16, vid: u16) -> Result<(), i32> {
+    let filter = {
+        let mut g = IFACES.lock();
+        let entry = g
+            .as_mut()
+            .and_then(|v| v.iter_mut().find(|e| e.name == name))
+            .ok_or(19)?;
+        let i = entry
+            .vlan_vids
+            .iter()
+            .position(|(p, v, _)| *p == proto && *v == vid)
+            .ok_or(2)?;
+        entry.vlan_vids[i].2 -= 1;
+        if entry.vlan_vids[i].2 != 0 {
+            return Ok(());
+        }
+        entry.vlan_vids.remove(i);
+        vlan_filter_active(crate::ethtool::features::active_bits(entry), proto)
+    };
+    if filter {
+        let _ = crate::nic::with_control(name, |d| d.vlan_rx_kill_vid(proto, vid));
+    }
+    Ok(())
+}
+
+/// The registered `(proto, vid)` pairs, in registration order.
+pub fn vlan_vids(name: &str) -> Vec<(u16, u16)> {
+    IFACES
+        .lock()
+        .as_ref()
+        .and_then(|v| v.iter().find(|e| e.name == name))
+        .map(|e| e.vlan_vids.iter().map(|(p, v, _)| (*p, *v)).collect())
+        .unwrap_or_default()
+}
+
+/// Linux `vlan_get_rx_{c,s}tag_filter_info` / `vlan_drop_rx_*_filter_info`:
+/// after the filter feature for `proto` turned on, push every registered
+/// VID to the driver; after it turned off, kill them. Membership itself is
+/// unchanged.
+pub(crate) fn vlan_filter_sync(name: &str, proto: u16, on: bool) {
+    let vids: Vec<u16> = vlan_vids(name)
+        .into_iter()
+        .filter(|(p, _)| *p == proto)
+        .map(|(_, v)| v)
+        .collect();
+    let _ = crate::nic::with_control(name, |d| {
+        for vid in vids {
+            let _ = if on {
+                d.vlan_rx_add_vid(proto, vid)
+            } else {
+                d.vlan_rx_kill_vid(proto, vid)
+            };
+        }
+        Ok(())
+    });
+}
+
+/// 8021q `vlan_device_event` NETDEV_UP / NETDEV_DOWN: VID 0 joins a
+/// CTAG-filtering device's table when it comes up and leaves on down.
+pub(crate) fn vlan_link_event(name: &str, up: bool) {
+    if up {
+        if active_features(name).is_some_and(|a| vlan_filter_active(a, ETH_P_8021Q)) {
+            let _ = vlan_vid_add(name, ETH_P_8021Q, 0);
+        }
+    } else if vlan_vids(name).contains(&(ETH_P_8021Q, 0)) {
+        let _ = vlan_vid_del(name, ETH_P_8021Q, 0);
+    }
 }
 
 pub(crate) fn with_features<T>(
@@ -1191,6 +1365,11 @@ fn register_inner(
             .map_or_else(Default::default, |old| old.offload_hardware),
         feature_wanted: old.as_ref().and_then(|old| old.feature_wanted),
         gro_supported: old.as_ref().is_some_and(|old| old.gro_supported),
+        driver_hw_features: old.as_ref().map_or(0, |old| old.driver_hw_features),
+        driver_features: old.as_ref().map_or(0, |old| old.driver_features),
+        vlan_vids: old
+            .as_ref()
+            .map_or_else(Vec::new, |old| old.vlan_vids.clone()),
         software_gro: old.as_ref().is_some_and(|old| old.software_gro),
         // A re-probe preserves any zero-copy TX opt-in (hook + pool + headroom)
         // so the stack keeps the same recycling pool across a driver reset.
@@ -1938,6 +2117,9 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         offload_hardware: Default::default(),
         feature_wanted: None,
         gro_supported: false,
+        driver_hw_features: 0,
+        driver_features: 0,
+        vlan_vids: Vec::new(),
         software_gro: false,
         send_frame: None,
         tx_backpressure: None,

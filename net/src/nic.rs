@@ -817,6 +817,32 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
         rules.retain(|r| r.location != location);
         self.set_flow_rules(rules)
     }
+    /// Linux `ndo_fix_features`: adjust a requested feature set
+    /// (`NETIF_F_*_BIT` numbering, first 64 bits) before it is applied —
+    /// Atlantic `aq_ndev_fix_features` drops LRO without RXCSUM. The
+    /// result is masked to the device's hardware features. Default: as is.
+    fn fix_features(&self, features: u64) -> u64 {
+        features
+    }
+    /// Linux `ndo_set_features(dev, features)`: `features` is the new
+    /// active set, `changed` the bits that differ from the old one. The
+    /// driver programs (or restarts for, e.g. Atlantic LRO / VLAN strip /
+    /// VLAN insert) the hardware; an error keeps the old active set. Only
+    /// called when the set changes. Default: accept (Linux runs without an
+    /// `ndo_set_features`).
+    fn set_features(&self, _features: u64, _changed: u64) -> Result<()> {
+        Ok(())
+    }
+    /// Linux `ndo_vlan_rx_add_vid(proto, vid)`, called by
+    /// `iface::vlan_vid_add` (and on a HW_VLAN_{C,S}TAG_FILTER enable) only
+    /// while the matching filter feature is active.
+    fn vlan_rx_add_vid(&self, _proto: u16, _vid: u16) -> Result<()> {
+        Err(95)
+    }
+    /// Linux `ndo_vlan_rx_kill_vid(proto, vid)`.
+    fn vlan_rx_kill_vid(&self, _proto: u16, _vid: u16) -> Result<()> {
+        Err(95)
+    }
     /// Attach a queue to registered UMEM. Caller holds network administration
     /// authority; driver holds each lease through DMA completion or quiescence.
     /// Bind a native queue while preserving DMA ownership on failure. If a
@@ -2158,4 +2184,168 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/ethtool", smoke_ethtool_rxnfc_extended_l3l4_vlan_drop);
+
+    /// `aq_ndev_set_features` / `aq_ndev_fix_features` / `aq_ndo_vlan_rx_*`
+    /// shaped hooks recording every call.
+    #[derive(Debug)]
+    struct FeatureNic {
+        sets: IrqSafeSpinLock<Vec<(u64, u64)>>,
+        vlans: IrqSafeSpinLock<Vec<(bool, u16)>>,
+        fail: core::sync::atomic::AtomicBool,
+    }
+    impl crate::iface::DeviceControl for FeatureNic {
+        fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
+            Ok(())
+        }
+        fn nic(&self) -> Option<&dyn NicControl> {
+            Some(self)
+        }
+    }
+    const F_VLAN_FILTER: u64 = 1 << 9;
+    const F_LRO: u64 = 1 << 15;
+    const F_NTUPLE: u64 = 1 << 38;
+    const F_RXHASH: u64 = 1 << 39;
+    const F_RXCSUM: u64 = 1 << 40;
+    impl NicControl for FeatureNic {
+        fn fix_features(&self, features: u64) -> u64 {
+            if features & F_RXCSUM == 0 {
+                features & !F_LRO
+            } else {
+                features
+            }
+        }
+        fn set_features(&self, features: u64, changed: u64) -> Result<()> {
+            if self.fail.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(5);
+            }
+            self.sets.lock().push((features, changed));
+            Ok(())
+        }
+        fn vlan_rx_add_vid(&self, proto: u16, vid: u16) -> Result<()> {
+            if proto != crate::iface::ETH_P_8021Q {
+                return Err(22);
+            }
+            self.vlans.lock().push((true, vid));
+            Ok(())
+        }
+        fn vlan_rx_kill_vid(&self, _: u16, vid: u16) -> Result<()> {
+            self.vlans.lock().push((false, vid));
+            Ok(())
+        }
+    }
+    fn smoke_ethtool_driver_features_and_vlan_filter() -> TestResult {
+        let name = Interface(crate::iface::register(
+            "features%d",
+            [2, 9, 9, 9, 9, 4],
+            send,
+        ));
+        let m = Arc::new(FeatureNic {
+            sets: IrqSafeSpinLock::new(Vec::new()),
+            vlans: IrqSafeSpinLock::new(Vec::new()),
+            fail: core::sync::atomic::AtomicBool::new(false),
+        });
+        crate::iface::set_device_control(&name.0, m.clone());
+        crate::iface::set_offloads(
+            &name.0,
+            crate::OffloadCapabilities {
+                rx_checksum: true,
+                ..Default::default()
+            },
+        );
+        crate::iface::set_hw_features(
+            &name.0,
+            F_LRO | F_NTUPLE | F_RXHASH | F_VLAN_FILTER | F_RXCSUM,
+            F_RXHASH | F_VLAN_FILTER | F_RXCSUM,
+        );
+        let sfeatures = |valid: u64, wanted: u64| {
+            let mut b = alloc::vec![0; 24];
+            put(&mut b, 0, 0x3b);
+            put(&mut b, 4, 2);
+            put(&mut b, 8, valid as u32);
+            put(&mut b, 12, wanted as u32);
+            put(&mut b, 16, (valid >> 32) as u32);
+            put(&mut b, 20, (wanted >> 32) as u32);
+            crate::ethtool::execute_with_result(&name.0, &mut b)
+        };
+        let active = || crate::iface::active_features(&name.0).unwrap_or(0);
+        // GFEATURES advertises the driver bits as hardware features.
+        let mut g = alloc::vec![0; 40];
+        put(&mut g, 0, 0x3a);
+        put(&mut g, 4, 2);
+        if crate::ethtool::execute(&name.0, &mut g).is_err()
+            || get(&g, 8) & (F_LRO as u32) == 0
+            || get(&g, 24) & ((F_NTUPLE >> 32) as u32) == 0
+            || active() & (F_RXHASH | F_VLAN_FILTER) != F_RXHASH | F_VLAN_FILTER
+        {
+            return TestResult::Fail("driver hw_features not reported");
+        }
+        // LRO on: one ndo_set_features with exactly that change.
+        if sfeatures(F_LRO, F_LRO) != Ok(0)
+            || m.sets.lock().last() != Some(&(active(), F_LRO))
+            || active() & F_LRO == 0
+        {
+            return TestResult::Fail("LRO enable did not reach set_features");
+        }
+        // RXCSUM off: fix_features drops LRO too; LRO stays wanted (WISH).
+        if sfeatures(F_RXCSUM, 0) != Ok(2)
+            || m.sets.lock().last().map(|s| s.1) != Some(F_RXCSUM | F_LRO)
+            || active() & (F_LRO | F_RXCSUM) != 0
+        {
+            return TestResult::Fail("fix_features / changed mask wrong");
+        }
+        // A driver error keeps the old active set.
+        m.fail.store(true, core::sync::atomic::Ordering::Relaxed);
+        let before = active();
+        if sfeatures(F_NTUPLE, F_NTUPLE) != Ok(2) || active() != before {
+            return TestResult::Fail("failed set_features changed the active set");
+        }
+        m.fail.store(false, core::sync::atomic::Ordering::Relaxed);
+        // VLAN filter: first reference programs the VID, repeats count.
+        let q = crate::iface::ETH_P_8021Q;
+        if crate::iface::vlan_vid_add(&name.0, q, 100).is_err()
+            || crate::iface::vlan_vid_add(&name.0, q, 100).is_err()
+            || *m.vlans.lock() != [(true, 100)]
+            || crate::iface::vlan_vids(&name.0) != [(q, 100)]
+            || crate::iface::vlan_vid_add(&name.0, q, 4096) != Err(22)
+        {
+            return TestResult::Fail("vlan_vid_add refcount/driver call wrong");
+        }
+        // Filter off: the registered VIDs are dropped from the driver.
+        m.vlans.lock().clear();
+        if sfeatures(F_VLAN_FILTER, 0) != Ok(0) || *m.vlans.lock() != [(false, 100)] {
+            return TestResult::Fail("CTAG filter disable did not drop VIDs");
+        }
+        // While off, membership changes do not reach the driver; enabling
+        // pushes every VID.
+        m.vlans.lock().clear();
+        if crate::iface::vlan_vid_add(&name.0, q, 200).is_err()
+            || !m.vlans.lock().is_empty()
+            || sfeatures(F_VLAN_FILTER, F_VLAN_FILTER).is_err()
+            || *m.vlans.lock() != [(true, 100), (true, 200)]
+        {
+            return TestResult::Fail("CTAG filter enable did not push VIDs");
+        }
+        // The last reference kills the VID.
+        m.vlans.lock().clear();
+        if crate::iface::vlan_vid_del(&name.0, q, 100).is_err()
+            || !m.vlans.lock().is_empty()
+            || crate::iface::vlan_vid_del(&name.0, q, 100).is_err()
+            || *m.vlans.lock() != [(false, 100)]
+            || crate::iface::vlan_vid_del(&name.0, q, 100) != Err(2)
+        {
+            return TestResult::Fail("vlan_vid_del refcount/driver call wrong");
+        }
+        // 8021q NETDEV_UP: VID 0 joins a filtering device's table.
+        m.vlans.lock().clear();
+        crate::iface::set_link_state(&name.0, true);
+        if !crate::iface::vlan_vids(&name.0).contains(&(q, 0)) || *m.vlans.lock() != [(true, 0)] {
+            return TestResult::Fail("admin up did not add VID 0");
+        }
+        crate::iface::set_link_state(&name.0, false);
+        if crate::iface::vlan_vids(&name.0).contains(&(q, 0)) {
+            return TestResult::Fail("admin down did not remove VID 0");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ethtool", smoke_ethtool_driver_features_and_vlan_filter);
 }

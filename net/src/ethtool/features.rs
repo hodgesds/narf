@@ -73,8 +73,12 @@ const RX: u64 = 1 << 40;
 const VLAN: u64 = 1 << 7;
 const GRO: u64 = 1 << 14;
 const TSO: u64 = (1 << 16) | (1 << 20);
+/// `NETIF_F_HW_VLAN_CTAG_FILTER` / `NETIF_F_HW_VLAN_STAG_FILTER`.
+const CTAG_FILTER: u64 = 1 << 9;
+const STAG_FILTER: u64 = 1 << 47;
 
-pub(super) fn hardware(e: &NetIfaceEntry) -> u64 {
+/// Frame-contract capabilities (`OffloadCapabilities` + software GRO).
+fn contract(e: &NetIfaceEntry) -> u64 {
     let c = e.offload_hardware;
     (u64::from(c.tx_checksum) * TX)
         | (u64::from(c.rx_checksum) * RX)
@@ -82,6 +86,11 @@ pub(super) fn hardware(e: &NetIfaceEntry) -> u64 {
         | (u64::from(c.max_tso_bytes > 0) * TSO)
         | (u64::from(e.gro_supported) * GRO)
 }
+/// Linux `hw_features`: contract capabilities plus the driver's own bits.
+pub(super) fn hardware(e: &NetIfaceEntry) -> u64 {
+    contract(e) | e.driver_hw_features
+}
+/// Linux `dev->features`.
 fn active(e: &NetIfaceEntry) -> u64 {
     let c = e.offloads;
     (u64::from(c.tx_checksum) * TX)
@@ -89,25 +98,46 @@ fn active(e: &NetIfaceEntry) -> u64 {
         | (u64::from(c.vlan_insert) * VLAN)
         | (u64::from(c.max_tso_bytes > 0) * TSO)
         | (u64::from(e.software_gro) * GRO)
+        | e.driver_features
 }
-pub(crate) fn apply(e: &mut NetIfaceEntry) {
-    let hw = hardware(e);
+pub(crate) fn active_bits(e: &NetIfaceEntry) -> u64 {
+    active(e)
+}
+/// The feature set the wanted policy resolves to, before the driver's
+/// `fix_features`.
+fn resolve(e: &NetIfaceEntry) -> u64 {
     let wanted = e
         .feature_wanted
-        .unwrap_or((hw & !GRO) | (u64::from(e.software_gro) * GRO));
-    let bits = wanted & hw;
+        .unwrap_or((contract(e) & !GRO) | (u64::from(e.software_gro) * GRO) | e.driver_features);
+    contract_rules(wanted & hardware(e))
+}
+/// The frame contract has a single IPv4/IPv6 TSO capability, and TSO
+/// requires checksum generation. Never claim a partially applied setting.
+fn contract_rules(bits: u64) -> u64 {
+    if bits & TSO != TSO || bits & TX == 0 {
+        bits & !TSO
+    } else {
+        bits
+    }
+}
+fn commit(e: &mut NetIfaceEntry, bits: u64) {
     e.offloads = e.offload_hardware;
     e.offloads.tx_checksum &= bits & TX != 0;
     e.offloads.rx_checksum &= bits & RX != 0;
     e.offloads.vlan_insert &= bits & VLAN != 0;
-    // The frame contract has a single IPv4/IPv6 TSO capability, and TSO
-    // requires checksum generation. Never claim a partially applied setting.
-    if bits & TSO != TSO || bits & TX == 0 {
+    if bits & TSO != TSO {
         e.offloads.max_tso_bytes = 0;
     }
     e.software_gro = bits & GRO != 0;
+    e.driver_features = bits & e.driver_hw_features;
 }
-pub(super) fn snapshot(name: &str) -> nic::Result<(u64, u64, u64)> {
+/// Re-derive the active set from the wanted policy without calling the
+/// driver (driver (re)registration, `set_offloads`, `set_hw_features`).
+pub(crate) fn apply(e: &mut NetIfaceEntry) {
+    let bits = resolve(e);
+    commit(e, bits);
+}
+pub(crate) fn snapshot(name: &str) -> nic::Result<(u64, u64, u64)> {
     crate::iface::with_features(name, |e| {
         (
             hardware(e),
@@ -116,16 +146,47 @@ pub(super) fn snapshot(name: &str) -> nic::Result<(u64, u64, u64)> {
         )
     })
 }
+/// Linux `ethtool_set_features` + `__netdev_update_features`: commit the
+/// wanted bits, resolve them, run the driver's `ndo_fix_features` and,
+/// when the result differs from the active set, `ndo_set_features(new,
+/// changed)`. A driver error leaves the active set unchanged (the caller
+/// sees the WISH flag, as in Linux). A HW_VLAN_{C,S}TAG_FILTER flip then
+/// pushes / drops the registered VLAN ids (`vlan_get_rx_ctag_filter_info`
+/// / `vlan_drop_rx_ctag_filter_info`). No lock is held across driver code.
 pub(super) fn update(name: &str, valid: u64, requested: u64) -> nic::Result<u32> {
-    crate::iface::with_features(name, |e| {
+    let (old, candidate, hw, wanted) = crate::iface::with_features(name, |e| {
         let hw = hardware(e);
         let old = e.feature_wanted.unwrap_or_else(|| active(e));
         let mask = valid & hw;
         let wanted = (old & !mask) | (requested & mask);
         e.feature_wanted = Some(wanted);
-        apply(e);
-        u32::from(valid & !hw != 0) | (u32::from(wanted != active(e)) << 1)
-    })
+        (active(e), resolve(e), hw, wanted)
+    })?;
+    let control = crate::iface::device_control(name);
+    let driver = control.as_deref().and_then(|c| c.nic());
+    let features = match driver {
+        Some(d) => contract_rules(d.fix_features(candidate) & hw),
+        None => candidate,
+    };
+    let mut current = old;
+    if features != old {
+        let changed = features ^ old;
+        if driver.is_none_or(|d| d.set_features(features, changed).is_ok()) {
+            current = crate::iface::with_features(name, |e| {
+                commit(e, features);
+                active(e)
+            })?;
+            for (bit, proto) in [
+                (CTAG_FILTER, crate::iface::ETH_P_8021Q),
+                (STAG_FILTER, crate::iface::ETH_P_8021AD),
+            ] {
+                if changed & bit != 0 {
+                    crate::iface::vlan_filter_sync(name, proto, features & bit != 0);
+                }
+            }
+        }
+    }
+    Ok(u32::from(valid & !hw != 0) | (u32::from(wanted != current) << 1))
 }
 pub(super) fn legacy(name: &str, b: &mut [u8]) -> nic::Result<Option<u32>> {
     let cmd = get(b, 0);
