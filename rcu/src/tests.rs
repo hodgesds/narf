@@ -1117,10 +1117,19 @@ fn smoke_rcu_sync_refuses_while_caller_holds_a_guard() -> TestResult {
         return TestResult::Fail("guard-held refusal was not counted");
     }
 
-    // With the guard dropped the same call must now succeed — and against
-    // an already-expired deadline, which proves it did not merely time
-    // out: the grace period genuinely completed on the first pass.
-    if !crate::sync_until(0) {
+    // With the guard dropped the same call must now succeed — but
+    // against a REAL deadline, not an already-expired one. `sync_until(0)`
+    // publishes a fresh target epoch and then gets exactly one
+    // `all_cpus_past` check before the expired deadline forces `false`,
+    // so it only ever passed when every peer happened to be idle at that
+    // instant; any peer active in the census (an executor round, a boot
+    // worker, an interrupt handler that rejoined it) failed it — see
+    // #2669. A `true` return here still proves a grace period genuinely
+    // elapsed, since `sync_until` only returns true after `all_cpus_past`.
+    // One second is 10x the 100 ms stall-warning threshold; grace periods
+    // complete at peer poll boundaries, far inside it.
+    let deadline = narf_time::monotonic_ns() + 1_000_000_000;
+    if !crate::sync_until(deadline) {
         return TestResult::Fail("sync_until failed with no guard held");
     }
     if crate::sync_reader_held_count() != before + 1 {
