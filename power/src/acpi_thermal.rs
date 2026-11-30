@@ -50,7 +50,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_aml::eval::evaluate_method;
+use narf_aml::eval::{evaluate_method, evaluate_method_value};
 use narf_aml::{find_all_devices_by_hid, find_node, for_each_node_of_kind, NodeKind};
 
 /// One ACPI Thermal Zone. Cheap to clone (just the path).
@@ -159,7 +159,10 @@ pub enum ActiveTrip {
 /// for Name nodes: the parser stores `value: None` for Methods, so a
 /// Method that exists but fails to evaluate still yields `None`.
 fn evaluate_object_int(path: &str) -> Option<u64> {
-    if let Ok(v) = evaluate_method(path, &[]) {
+    // A trip-point method must return an Integer: a void method
+    // fails closed with `NoReturnValue` instead of reading as a
+    // fabricated 0 (0 deciKelvin would trip every threshold).
+    if let Ok(v) = evaluate_method_value(path, &[]) {
         return Some(v.as_integer());
     }
     match find_node(path).and_then(|n| n.value) {

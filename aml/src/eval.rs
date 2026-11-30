@@ -108,7 +108,7 @@ struct EvalState {
     scope: alloc::string::String,
     /// Live method-call depth of this frame: 1 for a top-level
     /// `evaluate_method` call, +1 per nested method invocation
-    /// (SEC-F1, #1289). Set by `evaluate_method_with_depth`
+    /// (SEC-F1, #1289). Set by `evaluate_method_completion_with_depth`
     /// after construction; the evaluator never mutates it.
     call_depth: u32,
     /// Live structural-nesting depth inside this method frame:
@@ -166,22 +166,90 @@ impl EvalState {
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
+/// A completed method evaluation, distinguishing a method that
+/// executed `Return(v)` from one that fell through or had an empty
+/// body. Ports the strict evaluator's discipline
+/// (`strict::Completion`): `Void` is not `Value(Integer(0))`.
+/// Callers that need a value use [`Completion::into_value`], which
+/// fails closed with `AmlError::NoReturnValue` for `Void` — the
+/// ACPICA strict-mode `AE_AML_NO_RETURN_VALUE` equivalent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Completion {
+    /// The method completed without `Return` (empty body or
+    /// fall-through). Legitimate for void methods (`_BCM`, `_PTS`,
+    /// `_ON`, …); meaningless as an operand value.
+    Void,
+    /// The method executed `Return(v)`.
+    Value(Value),
+}
+
+impl Completion {
+    /// Extract the returned value, or fail closed when the method
+    /// was void. Value-requiring readers (battery `_BST`, thermal
+    /// `_TMP`, `_PSR`, `_BQC`, `_PRT`/`_CRS`/`_STA`, WMI query
+    /// blocks, `_DSM`) use this so a void method reads as an error
+    /// instead of a fabricated zero.
+    pub fn into_value(self) -> Result<Value, AmlError> {
+        match self {
+            Completion::Value(v) => Ok(v),
+            Completion::Void => Err(AmlError::NoReturnValue),
+        }
+    }
+}
+
 /// Evaluate an AML method at the given fully-qualified namespace path.
 ///
 /// Fetches the method body from the AML store, sets up evaluator state with
 /// the caller-supplied arguments, walks the TermList, and returns the value
-/// produced by `Return(...)` or `Value::Integer(0)` if the body falls through.
+/// produced by `Return(...)`.
+///
+/// A method that completes without `Return` (empty body, or the body
+/// falls through) reads as `Value::Integer(0)` here. That is the
+/// ACPICA interpreter-slack behaviour, not a silent-zero bug:
+/// under slack (the Linux default) a method with no return value
+/// implicitly returns zero (`psparse.c`: "if there is no return
+/// value we should implicitly return zero (0) as a default
+/// value"); only `acpi=strict` raises `AE_AML_NO_RETURN_VALUE`.
+/// Void methods (`_BCM`, `_PTS`, `_ON`, WMI `WSxx`, …) are the
+/// common shape in real firmware and their callers (`let _`,
+/// `set_block`, `power_on_all_devices`, …) depend on `Ok` here,
+/// so this wrapper keeps the slack mapping. Callers that need a
+/// value must use [`evaluate_method_completion`] and
+/// [`Completion::into_value`] instead.
 pub fn evaluate_method(path: &str, args: &[Value]) -> Result<Value, AmlError> {
-    evaluate_method_with_depth(path, args, 0)
+    match evaluate_method_completion(path, args)? {
+        Completion::Value(v) => Ok(v),
+        Completion::Void => Ok(Value::Integer(0)),
+    }
+}
+
+/// Evaluate an AML method that must return a value. Strict
+/// shorthand for `evaluate_method_completion(path, args)?` +
+/// `Completion::into_value()`: a void method fails closed with
+/// `AmlError::NoReturnValue` instead of reading as a fabricated
+/// `Integer(0)`. This is the entry point for value-requiring
+/// readers (`_BST`/`_BIX`, `_TMP`, `_PSR`, `_BQC`,
+/// `_PRT`/`_CRS`/`_STA`, WMI query blocks, `_DSM`, `APMF`).
+pub fn evaluate_method_value(path: &str, args: &[Value]) -> Result<Value, AmlError> {
+    evaluate_method_completion(path, args)?.into_value()
+}
+
+/// Evaluate an AML method, distinguishing a `Return(v)` from a
+/// void completion. Same walk as [`evaluate_method`], but the
+/// strict discipline: a void method is `Ok(Completion::Void)`,
+/// never a fabricated `Integer(0)`.
+pub fn evaluate_method_completion(path: &str, args: &[Value]) -> Result<Completion, AmlError> {
+    evaluate_method_completion_with_depth(path, args, 0)
 }
 
 /// Internal entry point carrying the caller's live method-call
 /// depth (SEC-F1, #1289). `depth` is the number of method frames
 /// already live above this call: 0 for a top-level evaluation,
 /// `state.call_depth` for a nested invocation from inside
-/// another method's `EvalState`. The public `evaluate_method`
-/// keeps its signature — only the two in-evaluator call sites
-/// (statement-level and TermArg method invocation) use this.
+/// another method's `EvalState`. The public `evaluate_method` /
+/// `evaluate_method_completion` keep their signatures — only the
+/// two in-evaluator call sites (statement-level and TermArg method
+/// invocation) use this.
 ///
 /// The bound is checked before the node lookup and before the
 /// per-frame body copy, so a call at the budget allocates
@@ -189,7 +257,11 @@ pub fn evaluate_method(path: &str, args: &[Value]) -> Result<Value, AmlError> {
 /// The predefined `_OSI` shortcut above the check is not a
 /// recursion path — it returns a constant without evaluating
 /// anything — so it neither consumes depth nor needs it.
-fn evaluate_method_with_depth(path: &str, args: &[Value], depth: u32) -> Result<Value, AmlError> {
+fn evaluate_method_completion_with_depth(
+    path: &str,
+    args: &[Value],
+    depth: u32,
+) -> Result<Completion, AmlError> {
     // 1a. Predefined methods we handle without consulting the AML
     //     namespace. `_OSI(string)` (ACPI 6.5 §5.7.2) is the
     //     compatibility shim DSDTs gate behaviour on — touchpad
@@ -202,7 +274,7 @@ fn evaluate_method_with_depth(path: &str, args: &[Value], depth: u32) -> Result<
     //     (which Linux disables but for our bring-up target
     //     compatibility wins over historical caution).
     if path == "\\_OSI" || path.ends_with("._OSI") {
-        return Ok(predefined_osi(args));
+        return Ok(Completion::Value(predefined_osi(args)));
     }
     // SEC-F1 (#1289): numeric call-depth budget. ACPI 6.5 §5.7.5
     // leaves the maximum "implementation defined"; without a cap
@@ -224,7 +296,7 @@ fn evaluate_method_with_depth(path: &str, args: &[Value], depth: u32) -> Result<
     // 2. Pull body bytes from the AML store.
     let (offset, length) = node.method_body;
     if length == 0 {
-        return Ok(Value::Integer(0));
+        return Ok(Completion::Void);
     }
     // SEC-F4 (#1291): cap the allocation to the AML store's actual
     // remaining length at this offset. The `copied < length` check
@@ -247,8 +319,8 @@ fn evaluate_method_with_depth(path: &str, args: &[Value], depth: u32) -> Result<
     state.call_depth = depth + 1;
     let mut cur = 0usize;
     match walk_term_list(&body, &mut cur, body.len(), &mut state)? {
-        Signal::Return(v) => Ok(v),
-        _ => Ok(Value::Integer(0)),
+        Signal::Return(v) => Ok(Completion::Value(v)),
+        _ => Ok(Completion::Void),
     }
 }
 
@@ -274,7 +346,7 @@ pub fn evaluate_object(path: &str, args: &[Value]) -> Result<Value, AmlError> {
     match node.kind {
         crate::NodeKind::Method => evaluate_method(path, args),
         crate::NodeKind::Name => match node.value {
-            Some(nv) => Ok(name_value_to_value(nv)),
+            Some(nv) => name_value_to_value(nv),
             None => Err(AmlError::MethodNotFound),
         },
         _ => Err(AmlError::MethodNotFound),
@@ -532,6 +604,11 @@ fn predefined_osi(args: &[Value]) -> Value {
 /// Returns `Err(MethodNotFound)` if the device has no `_DSM`. Caller
 /// decides what to do with `Value::Buffer(vec![0])` returns (the
 /// AML idiom for "function not implemented").
+///
+/// A `_DSM` always returns a value per spec (Buffer / Integer /
+/// Package), so a void `_DSM` fails closed with
+/// `AmlError::NoReturnValue` instead of reading as a fabricated
+/// `Integer(0)`.
 pub fn evaluate_dsm(
     device_path: &str,
     uuid: [u8; 16],
@@ -555,7 +632,7 @@ pub fn evaluate_dsm(
         Value::Integer(function),
         args,
     ];
-    evaluate_method(&method, &args)
+    evaluate_method_value(&method, &args)
 }
 
 /// Decode a single AML term-arg from a byte slice as a `Value`.
@@ -1048,25 +1125,19 @@ fn eval_term(
                     }
                     // SEC-F1 (#1289): nested calls carry the
                     // caller's live depth so the method-call
-                    // budget spans the whole chain, and a
-                    // budget exhaustion aborts the outer method
-                    // instead of being swallowed. Other failures
-                    // keep the pre-existing best-effort behaviour
-                    // (statement value discarded; a missing or
-                    // failing optional method must not abort the
-                    // caller — that compat question is out of
-                    // scope for this lane).
-                    match evaluate_method_with_depth(
+                    // budget spans the whole chain. The silent-zero
+                    // sweep propagates every nested-call failure
+                    // (a missing or failing callee aborts the
+                    // caller — ACPICA fails the method on a nested
+                    // error, it does not continue on a fabricated
+                    // value); a void callee is still success here,
+                    // because the statement discards the value and
+                    // `Completion::Void` is `Ok`.
+                    evaluate_method_completion_with_depth(
                         &node.path,
                         &args,
                         state.call_depth,
-                    ) {
-                        Ok(_) => {}
-                        Err(AmlError::RecursionDepthExceeded) => {
-                            return Err(AmlError::RecursionDepthExceeded);
-                        }
-                        Err(_) => {}
-                    }
+                    )?;
                 }
             }
         }
@@ -1677,20 +1748,19 @@ fn eval_term_arg_inner(
                         // guard was never a backstop, let alone
                         // a policy.
                         //
-                        // A budget exhaustion propagates as an
-                        // error so the whole evaluation fails
-                        // closed. Other failures keep the
-                        // pre-existing fallback to Integer(0)
-                        // (a missing optional helper must not
-                        // abort the caller — that compat question
-                        // is out of scope for this lane).
-                        match evaluate_method_with_depth(&node.path, &args, state.call_depth) {
-                            Ok(v) => v,
-                            Err(AmlError::RecursionDepthExceeded) => {
-                                return Err(AmlError::RecursionDepthExceeded);
-                            }
-                            Err(_) => Value::Integer(0),
-                        }
+                        // The call is in value position, so every
+                        // failure propagates — including a void
+                        // callee (`NoReturnValue` via
+                        // `into_value`): a method used as an
+                        // operand has no value to contribute, and
+                        // the pre-existing fallback to
+                        // `Integer(0)` fabricated one (a missing
+                        // optional helper silently read as zero).
+                        // Statement-level calls are different:
+                        // they discard the value, so `Void` is
+                        // success there.
+                        evaluate_method_completion_with_depth(&node.path, &args, state.call_depth)?
+                            .into_value()?
                     }
                     // BufferField read (audit #9). Returns the
                     // bit-slice as Integer (max 64 bits).
@@ -1700,10 +1770,15 @@ fn eval_term_arg_inner(
                     // Field read (audit #2/#3 sister of write).
                     // Routes through oregion::read_field so the
                     // returned value reflects current hardware
-                    // state, not the namespace cache.
-                    crate::NodeKind::Field => {
-                        Value::Integer(crate::oregion::read_field(&node.path).unwrap_or(0))
-                    }
+                    // state, not the namespace cache. A failed
+                    // read fails closed (`FieldAccess`) instead of
+                    // the pre-existing `unwrap_or(0)`, which made
+                    // a dead field indistinguishable from a live
+                    // zero.
+                    crate::NodeKind::Field => Value::Integer(
+                        crate::oregion::read_field(&node.path)
+                            .map_err(|_| AmlError::FieldAccess)?,
+                    ),
                     _ => match node.value {
                         Some(NameValue::Integer(v)) => Value::Integer(v),
                         Some(NameValue::String(s)) => Value::String(s),
@@ -1712,27 +1787,50 @@ fn eval_term_arg_inner(
                         // themselves, per ACPI 6.5 §19.6.116.
                         Some(NameValue::Buffer(b)) => Value::Buffer(b),
                         Some(NameValue::Package(p)) => {
-                            Value::Package(p.into_iter().map(name_value_to_value).collect())
+                            let mut out = alloc::vec::Vec::with_capacity(p.len());
+                            for item in p {
+                                out.push(name_value_to_value(item)?);
+                            }
+                            Value::Package(out)
                         }
                         Some(NameValue::Unparsed { offset, length }) if length > 0 => {
                             // SEC-F4 (#1291): cap the allocation to
                             // the bytes the AML store actually holds
                             // at this offset; the `n < length` check
-                            // below still yields Integer(0) for a
-                            // truncated body.
+                            // below fails closed with `Truncated`
+                            // instead of the pre-existing
+                            // `Integer(0)`, and a decode failure
+                            // propagates instead of fabricating 0.
                             let mut body =
                                 alloc::vec![0u8; length.min(crate::aml_remaining_len(offset))];
                             let n = crate::copy_aml_bytes(offset, &mut body);
                             if n < length {
-                                Value::Integer(0)
+                                return Err(AmlError::Truncated);
                             } else {
-                                decode_value(&body).unwrap_or(Value::Integer(0))
+                                decode_value(&body)?
                             }
                         }
-                        _ => Value::Integer(0),
+                        // A zero-length Unparsed body has nothing
+                        // to decode — fail closed (Truncated).
+                        Some(NameValue::Unparsed { .. }) => {
+                            return Err(AmlError::Truncated);
+                        }
+                        // A resolved object that holds no value
+                        // (Device / Scope / … referenced as a
+                        // TermArg): no `Value` representation for
+                        // object references exists, and
+                        // `ObjectType(<device>)` reads through
+                        // this arm, so keep the historical
+                        // `Integer(0)` here rather than aborting
+                        // the method. Known limitation — see
+                        // `AmlError::TypeMismatch`.
+                        None => Value::Integer(0),
                     },
                 },
-                None => Value::Integer(0),
+                // The name resolved to no node at all — the #2673
+                // shape (`Return (RBUF)` missing and silently
+                // reading as zero). Fail closed.
+                None => return Err(AmlError::NameNotFound),
             }
         }
 
@@ -1815,13 +1913,18 @@ fn eval_term_arg_inner(
                     let _ = code;
                     Value::Integer(0)
                 }
-                // Unknown — return 0.
-                _ => Value::Integer(0),
+                // Unknown — fail closed. An unhandled opcode in
+                // value position used to fabricate `Integer(0)`,
+                // so a method hitting an unimplemented opcode
+                // silently computed on zero.
+                _ => return Err(AmlError::UnsupportedOpcode),
             }
         }
 
-        // Default: return 0.
-        _ => Value::Integer(0),
+        // Default: an unhandled opcode in TermArg position fails
+        // closed instead of fabricating `Integer(0)` (same
+        // discipline as the extended-opcode arm above).
+        _ => return Err(AmlError::UnsupportedOpcode),
     };
     Ok(v)
 }
@@ -1865,16 +1968,21 @@ fn read_super_name_value(
             let name = read_name_string(buf, cur, "\\")?;
             let val = match crate::find_node(&name) {
                 Some(node) => match node.value {
-                    Some(nv) => name_value_to_value(nv),
-                    None => Value::Integer(0),
+                    Some(nv) => name_value_to_value(nv)?,
+                    // A resolved object that holds no value
+                    // cannot be incremented / decremented.
+                    None => return Err(AmlError::TypeMismatch),
                 },
-                None => Value::Integer(0),
+                // Incrementing / decrementing a name that does
+                // not exist is not a zero — fail closed.
+                None => return Err(AmlError::NameNotFound),
             };
             Ok((val, SuperNameRef::Named(name)))
         }
         _ => {
-            *cur += 1;
-            Ok((Value::Integer(0), SuperNameRef::Null))
+            // A malformed SuperName byte is not a null target —
+            // fail closed instead of fabricating `(0, Null)`.
+            Err(AmlError::UnsupportedOpcode)
         }
     }
 }
@@ -1999,26 +2107,38 @@ fn value_to_name_value(value: Value) -> NameValue {
 /// (same bound). If a future constructor ever builds a stored
 /// package outside the evaluator, this function needs its own
 /// depth parameter.
-fn name_value_to_value(nv: NameValue) -> Value {
+///
+/// Fallible since the silent-zero sweep: a truncated or
+/// undecodable `Unparsed` body fails closed (`Truncated` / the
+/// decode error) instead of fabricating `Integer(0)` — the shape
+/// `evaluate_sta_for` already guarded against by hand.
+fn name_value_to_value(nv: NameValue) -> Result<Value, AmlError> {
     match nv {
-        NameValue::Integer(v) => Value::Integer(v),
-        NameValue::String(s) => Value::String(s),
-        NameValue::Buffer(b) => Value::Buffer(b),
-        NameValue::Package(p) => Value::Package(p.into_iter().map(name_value_to_value).collect()),
+        NameValue::Integer(v) => Ok(Value::Integer(v)),
+        NameValue::String(s) => Ok(Value::String(s)),
+        NameValue::Buffer(b) => Ok(Value::Buffer(b)),
+        NameValue::Package(p) => {
+            let mut out = alloc::vec::Vec::with_capacity(p.len());
+            for item in p {
+                out.push(name_value_to_value(item)?);
+            }
+            Ok(Value::Package(out))
+        }
         NameValue::Unparsed { offset, length } if length > 0 => {
             // SEC-F4 (#1291): cap the allocation to the bytes the
             // AML store actually holds at this offset; the `n <
-            // length` check below still yields Integer(0) for a
-            // truncated body.
+            // length` check below fails closed with `Truncated`
+            // instead of the pre-existing `Integer(0)`, and a
+            // decode failure propagates.
             let mut body = alloc::vec![0u8; length.min(crate::aml_remaining_len(offset))];
             let n = crate::copy_aml_bytes(offset, &mut body);
             if n < length {
-                Value::Integer(0)
+                Err(AmlError::Truncated)
             } else {
-                decode_value(&body).unwrap_or(Value::Integer(0))
+                decode_value(&body)
             }
         }
-        NameValue::Unparsed { .. } => Value::Integer(0),
+        NameValue::Unparsed { .. } => Err(AmlError::Truncated),
     }
 }
 

@@ -25,7 +25,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_aml::eval::evaluate_method;
+use narf_aml::eval::evaluate_method_value;
 use narf_aml::find_all_devices_by_hid;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -67,7 +67,10 @@ impl AcAdapter {
     pub fn present(&self) -> Result<bool, AcError> {
         let mut method = self.path.clone();
         method.push_str("._PSR");
-        let v = evaluate_method(&method, &[]).map_err(|_| AcError::MethodMissing)?;
+        // `_PSR` must return an Integer: a void method fails closed
+        // with `NoReturnValue` instead of reading as a fabricated
+        // 0 (off-line).
+        let v = evaluate_method_value(&method, &[]).map_err(|_| AcError::MethodMissing)?;
         Ok(v.as_integer() != 0)
     }
 }

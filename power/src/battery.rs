@@ -31,7 +31,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_aml::eval::evaluate_method;
+use narf_aml::eval::{evaluate_method, evaluate_method_value};
 use narf_aml::{find_all_devices_by_hid, Value};
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -246,7 +246,10 @@ impl BatteryDevice {
     pub fn info(&self) -> Result<BatteryInfo, BatteryError> {
         let mut method = self.path.clone();
         method.push_str("._BIX");
-        let v = evaluate_method(&method, &[]).map_err(|_| BatteryError::MethodMissing)?;
+        // `_BIX` must return a Package: a void method fails closed
+        // with `NoReturnValue` instead of reading as a fabricated
+        // zero (then a bogus decode).
+        let v = evaluate_method_value(&method, &[]).map_err(|_| BatteryError::MethodMissing)?;
         decode_bix(&v)
     }
 
@@ -254,7 +257,9 @@ impl BatteryDevice {
     pub fn status(&self) -> Result<BatteryStatus, BatteryError> {
         let mut method = self.path.clone();
         method.push_str("._BST");
-        let v = evaluate_method(&method, &[]).map_err(|_| BatteryError::MethodMissing)?;
+        // `_BST` must return a 4-tuple: a void method fails closed
+        // instead of reading as a fabricated zero (dead battery).
+        let v = evaluate_method_value(&method, &[]).map_err(|_| BatteryError::MethodMissing)?;
         decode_bst(&v)
     }
 

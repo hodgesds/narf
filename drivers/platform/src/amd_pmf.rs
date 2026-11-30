@@ -324,17 +324,20 @@ impl Firmware for AmlFirmware {
             None => Value::Integer(0),
         };
         let path = format!("{}.APMF", self.device);
-        narf_aml::eval::evaluate_method(&path, &[Value::Integer(u64::from(func)), arg]).map_err(
-            |_| {
+        // `APMF` must return a value: a void method fails closed
+        // with `NoReturnValue` instead of a fabricated `Integer(0)`.
+        narf_aml::eval::evaluate_method_value(&path, &[Value::Integer(u64::from(func)), arg])
+            .map_err(|_| {
                 log(format_args!("APMF method:{func} call failed"));
                 FwError::CallFailed
-            },
-        )
+            })
     }
 
     fn apts(&mut self, index: u32) -> Result<Value, FwError> {
         let path = format!("{}.APTS", self.device);
-        narf_aml::eval::evaluate_method(
+        // `APTS` must return a value: a void method fails closed
+        // with `NoReturnValue` instead of a fabricated `Integer(0)`.
+        narf_aml::eval::evaluate_method_value(
             &path,
             &[
                 Value::Integer(1),

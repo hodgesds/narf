@@ -186,12 +186,15 @@ fn refresh_lid_state() {
     // _LID is a sibling of the lid device — path is "<dev>._LID".
     let mut lid_method = path;
     lid_method.push_str("._LID");
-    let v = match crate::eval::evaluate_method(&lid_method, &[]) {
-        Ok(Value::Integer(v)) => v,
-        // Non-integer return — treat as "open" (Linux's button.c
-        // does the same: any non-zero result is open, and a method
-        // that fails to evaluate is treated as "no transition").
-        Ok(other) => other.as_integer(),
+    // A void `_LID` is "no transition" (keep the previous state),
+    // not a fabricated `Integer(0)` reading as "closed".
+    let v = match crate::eval::evaluate_method_completion(&lid_method, &[]) {
+        Ok(crate::eval::Completion::Value(Value::Integer(v))) => v,
+        // Non-integer return — coerce (Linux's button.c does the
+        // same: any non-zero result is open, and a method that
+        // fails to evaluate is treated as "no transition").
+        Ok(crate::eval::Completion::Value(other)) => other.as_integer(),
+        Ok(crate::eval::Completion::Void) => return,
         Err(_) => return,
     };
     let new_open = decode_lid(v);

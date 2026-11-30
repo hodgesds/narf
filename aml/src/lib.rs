@@ -80,8 +80,18 @@ pub enum Value {
 
 impl Value {
     /// Coerce to integer per ACPI implicit conversion rules: integers
-    /// stay as-is; strings/buffers fall back to 0 when they can't
-    /// trivially parse. Future evaluator passes can refine.
+    /// stay as-is; buffers decode little-endian (first 8 bytes);
+    /// anything else falls back to 0.
+    ///
+    /// The 0 fallback is deliberate, not a silent-zero site:
+    /// ACPICA's string-to-integer conversion (`utstrtoul64.c`)
+    /// returns 0 with NO ERROR for unparseable/empty strings, for
+    /// both implicit and explicit (`ToInteger`) conversion, and the
+    /// compat evaluator mirrors that slack. A `Package` operand
+    /// likewise coerces to 0 here (no ACPICA equivalent — a known
+    /// limitation, not a fabricated evaluation result: this
+    /// coercion never invents a value for a failed opcode, call,
+    /// or field read, which is what the silent-zero sweep fixes).
     pub fn as_integer(&self) -> u64 {
         match self {
             Value::Integer(v) => *v,
@@ -139,6 +149,41 @@ pub enum AmlError {
     /// existing BIOSes). The evaluation aborts; the method is
     /// unevaluated, never stalled.
     OperandValue,
+    /// A TermArg-position opcode the evaluator does not implement
+    /// (unknown bare opcode, unknown `0x5B`-extended opcode, or a
+    /// malformed SuperName byte). The silent-zero sweep: an
+    /// unhandled opcode in value position used to fabricate
+    /// `Integer(0)`; it now fails closed (ACPICA `AE_AML_BAD_OPCODE`
+    /// equivalent) so the caller can tell "unevaluated" from "zero".
+    UnsupportedOpcode,
+    /// A method evaluated in a position that needs its value
+    /// completed without executing `Return` (empty body, or the
+    /// body fell through). The ACPICA strict-mode
+    /// `AE_AML_NO_RETURN_VALUE` equivalent, returned by
+    /// `Completion::into_value()`; the slack-mode `evaluate_method`
+    /// wrapper still folds this to `Integer(0)` for void-method
+    /// callers (`_BCM`, `_PTS`, `_ON`, `set_block`, …).
+    NoReturnValue,
+    /// An OpRegion field read failed (`FieldAccessError`: no such
+    /// field, no backing region, unsupported space, or a field
+    /// wider than 64 bits). The silent-zero sweep: the TermArg
+    /// field-read arm used to fold this to `Integer(0)`, so a dead
+    /// EC/field read was indistinguishable from a live zero.
+    FieldAccess,
+    /// A TermArg name lookup resolved to no node at all (the
+    /// `Return (RBUF)` shape from #2673: the name missed and the
+    /// evaluator fabricated `Integer(0)`). Distinct from
+    /// `MethodNotFound` — this is any name in value position, not
+    /// just a method call.
+    NameNotFound,
+    /// A name resolved to an object that holds no value (a
+    /// Device/Scope/Processor/etc. referenced where a value is
+    /// required, e.g. as an `Increment`/`Decrement` target).
+    /// The TermArg name arm keeps its historical `Integer(0)` for
+    /// this shape — `ObjectType(<device>)` has no `Value`
+    /// representation for object references — but
+    /// read-modify-write targets fail closed with this instead.
+    TypeMismatch,
 }
 
 /// Recursion budgets for AML evaluation and namespace build
@@ -2245,8 +2290,8 @@ fn push_node(n: AmlNode) {
 
 /// Register a `Field` namespace node so per-field NameSegs declared
 /// inside `Field(...) {...}` (and IndexField / BankField) bodies are
-/// reachable from `find_node`. Without this the evaluator falls
-/// through to `Value::Integer(0)` instead of routing through
+/// reachable from `find_node`. Without this the evaluator fails
+/// closed with `NameNotFound` instead of routing through
 /// `oregion::read_field` for the backing region.
 pub(crate) fn push_field_node(path: String) {
     push_node(AmlNode {

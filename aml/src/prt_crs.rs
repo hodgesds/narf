@@ -11,7 +11,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::eval::evaluate_method;
+use crate::eval::evaluate_method_value;
 use crate::resource::{
     decode_prt, decode_resource_template, PrtEntry, ResourceError, ResourceItem,
 };
@@ -56,7 +56,10 @@ pub fn evaluate_prt_for(device_path: &str) -> Result<Vec<PrtEntry>, BridgeError>
 
     let node = find_node(&prt_path).ok_or(BridgeError::MethodNotFound)?;
     let value = match node.kind {
-        NodeKind::Method => evaluate_method(&prt_path, &[])?,
+        // `_PRT` must return a Package: a void method fails closed
+        // with `NoReturnValue` via `into_value` instead of reading
+        // as a fabricated `Integer(0)` (then `BadReturn`).
+        NodeKind::Method => evaluate_method_value(&prt_path, &[])?,
         NodeKind::Name => match node.value {
             // Most QEMU / EDK2 firmware writes `Name(_PRT, Package
             // {...})` rather than `Method(_PRT)`. Pull the recorded
@@ -103,7 +106,9 @@ pub fn evaluate_crs_for(device_path: &str) -> Result<Vec<ResourceItem>, BridgeEr
 
     let node = find_node(&crs_path).ok_or(BridgeError::MethodNotFound)?;
     let value = match node.kind {
-        NodeKind::Method => evaluate_method(&crs_path, &[])?,
+        // `_CRS` must return a Buffer: a void method fails closed
+        // with `NoReturnValue` instead of a fabricated `Integer(0)`.
+        NodeKind::Method => evaluate_method_value(&crs_path, &[])?,
         NodeKind::Name => match node.value {
             Some(crate::NameValue::Unparsed { offset, length }) => {
                 // SEC-F4 (#1291): cap the allocation to the bytes
@@ -147,15 +152,17 @@ pub const STA_DEVICE_PRESENT: u64 = 0x01;
 /// `NameValue::Integer`, not `Unparsed`, so mirroring the
 /// `_CRS` Name arm verbatim would reject the common case.
 ///
-/// Deliberately NOT built on `eval::evaluate_object`: that
-/// helper silently folds an undecodable `Unparsed` body to
-/// `Value::Integer(0)`, which for `_STA` would read as "absent"
-/// and drop a device the evaluator simply could not decode.
-/// Here every evaluation failure surfaces as `Err` so the
-/// caller can apply the ACPI 6.5 §6.1 default — a device whose
-/// `_STA` cannot be evaluated is treated as present, the same
-/// assumption the spec mandates for a device with no `_STA`
-/// at all — instead of silently enumerating it away.
+/// Deliberately NOT built on `eval::evaluate_object`: before the
+/// silent-zero sweep that helper silently folded an undecodable
+/// `Unparsed` body to `Value::Integer(0)`, which for `_STA` would
+/// read as "absent" and drop a device the evaluator simply could
+/// not decode. (The sweep made `evaluate_object` fail closed on
+/// undecodable bodies; this function still decodes inline so a
+/// `_STA` failure surfaces here, where the caller can apply the
+/// ACPI 6.5 §6.1 default — a device whose `_STA` cannot be
+/// evaluated is treated as present, the same assumption the spec
+/// mandates for a device with no `_STA` at all — instead of
+/// silently enumerating it away.)
 ///
 /// `MethodNotFound` when the device declares no `_STA` object.
 /// Any other error means `_STA` exists but could not be
@@ -168,7 +175,9 @@ pub fn evaluate_sta_for(device_path: &str) -> Result<u64, BridgeError> {
 
     let node = find_node(&sta_path).ok_or(BridgeError::MethodNotFound)?;
     let value = match node.kind {
-        NodeKind::Method => evaluate_method(&sta_path, &[])?,
+        // `_STA` must return an Integer: a void method fails closed
+        // with `NoReturnValue` instead of reading as "absent" (0).
+        NodeKind::Method => evaluate_method_value(&sta_path, &[])?,
         NodeKind::Name => match node.value {
             Some(crate::NameValue::Integer(v)) => Value::Integer(v),
             Some(crate::NameValue::Unparsed { offset, length }) => {
