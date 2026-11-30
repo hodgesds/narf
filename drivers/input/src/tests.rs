@@ -10361,7 +10361,8 @@ fn smoke_synaptics_image_sensor_irq_path() -> TestResult {
         btn::{BTN_TOOL_DOUBLETAP, BTN_TOOL_QUADTAP, BTN_TOOL_QUINTTAP, BTN_TOOL_TRIPLETAP},
         cursor_abs_px,
         evdev::{key, EventType, ROUTER},
-        init_global_ring, pop_global, set_scanout_dims, InputEvent, TouchState,
+        init_global_ring, pop_global, pop_pointer, pop_touch, set_scanout_dims, InputEvent,
+        TouchState,
     };
     init_global_ring(8);
     __reset_global_ring_for_test();
@@ -10491,21 +10492,23 @@ fn smoke_synaptics_image_sensor_irq_path() -> TestResult {
     if !ok {
         return fail(id, "2-finger frame must only flip the tool keys");
     }
-    match (pop_global(), pop_global(), pop_global()) {
-        (
-            Some(InputEvent::Touch(t0)),
-            Some(InputEvent::Touch(t1)),
-            Some(InputEvent::Pointer(p)),
-        ) if t0.slot == 0
-            && t0.state == TouchState::Move
-            && t0.x == 1000
-            && t0.y == 3856
-            && t1.slot == 1
-            && t1.state == TouchState::Move
-            && t1.x == 3000
-            && t1.y == 1856
-            && p.dx == 0
-            && p.dy == 0 => {}
+    // `pop_global` drains per-class rings in `all_rings` order
+    // (Pointer before Touch) with no cross-class ordering, so a
+    // mixed Touch/Pointer frame must be read with the typed pops —
+    // `pop_global` would hand back the Pointer first and the tuple
+    // below could never match.
+    match (pop_touch(), pop_touch(), pop_pointer()) {
+        (Some(t0), Some(t1), Some(p))
+            if t0.slot == 0
+                && t0.state == TouchState::Move
+                && t0.x == 1000
+                && t0.y == 3856
+                && t1.slot == 1
+                && t1.state == TouchState::Move
+                && t1.x == 3000
+                && t1.y == 1856
+                && p.dx == 0
+                && p.dy == 0 => {}
         _ => {
             return fail(
                 id,
@@ -10536,21 +10539,18 @@ fn smoke_synaptics_image_sensor_irq_path() -> TestResult {
     if !ok {
         return fail(id, "moved contact must keep its slot and tracking id");
     }
-    match (pop_global(), pop_global(), pop_global()) {
-        (
-            Some(InputEvent::Touch(t0)),
-            Some(InputEvent::Touch(t1)),
-            Some(InputEvent::Pointer(p)),
-        ) if t0.slot == 0
-            && t0.state == TouchState::Move
-            && t0.x == 1050
-            && t0.y == 3806
-            && t1.slot == 1
-            && t1.state == TouchState::Move
-            && t1.x == 3000
-            && t1.y == 1856
-            && p.dx == 0
-            && p.dy == -13 => {}
+    match (pop_touch(), pop_touch(), pop_pointer()) {
+        (Some(t0), Some(t1), Some(p))
+            if t0.slot == 0
+                && t0.state == TouchState::Move
+                && t0.x == 1050
+                && t0.y == 3806
+                && t1.slot == 1
+                && t1.state == TouchState::Move
+                && t1.x == 3000
+                && t1.y == 1856
+                && p.dx == 0
+                && p.dy == -13 => {}
         _ => return fail(id, "ring must carry the move and the bridge delta (0, -13)"),
     }
 
@@ -10587,23 +10587,20 @@ fn smoke_synaptics_image_sensor_irq_path() -> TestResult {
     if !ok {
         return fail(id, "crossed frame must swap slots without new tracking ids");
     }
-    match (pop_global(), pop_global(), pop_global()) {
-        (
-            Some(InputEvent::Touch(t0)),
-            Some(InputEvent::Touch(t1)),
-            Some(InputEvent::Pointer(p)),
-        ) if t0.slot == 0
-            && t0.tracking_id == Some(0)
-            && t0.state == TouchState::Move
-            && t0.x == 1100
-            && t0.y == 3756
-            && t1.slot == 1
-            && t1.tracking_id == Some(1)
-            && t1.state == TouchState::Move
-            && t1.x == 3050
-            && t1.y == 1806
-            && p.dx == 403
-            && p.dy == -505 => {}
+    match (pop_touch(), pop_touch(), pop_pointer()) {
+        (Some(t0), Some(t1), Some(p))
+            if t0.slot == 0
+                && t0.tracking_id == Some(0)
+                && t0.state == TouchState::Move
+                && t0.x == 1100
+                && t0.y == 3756
+                && t1.slot == 1
+                && t1.tracking_id == Some(1)
+                && t1.state == TouchState::Move
+                && t1.x == 3050
+                && t1.y == 1806
+                && p.dx == 403
+                && p.dy == -505 => {}
         _ => return fail(id, "ring must carry the crossed moves and the bridge delta"),
     }
 
@@ -10722,17 +10719,14 @@ fn smoke_synaptics_image_sensor_irq_path() -> TestResult {
     if !ok {
         return fail(id, "5-finger frame must only flip QUADTAP to QUINTTAP");
     }
-    match (pop_global(), pop_global(), pop_global()) {
-        (
-            Some(InputEvent::Touch(t0)),
-            Some(InputEvent::Touch(t1)),
-            Some(InputEvent::Pointer(p)),
-        ) if t0.slot == 0
-            && t0.state == TouchState::Move
-            && t1.slot == 1
-            && t1.state == TouchState::Move
-            && p.dx == 0
-            && p.dy == 0 => {}
+    match (pop_touch(), pop_touch(), pop_pointer()) {
+        (Some(t0), Some(t1), Some(p))
+            if t0.slot == 0
+                && t0.state == TouchState::Move
+                && t1.slot == 1
+                && t1.state == TouchState::Move
+                && p.dx == 0
+                && p.dy == 0 => {}
         _ => {
             return fail(
                 id,
