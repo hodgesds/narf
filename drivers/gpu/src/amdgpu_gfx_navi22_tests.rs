@@ -51,6 +51,68 @@ kernel_test_in!(
     "drivers/gpu/amdgpu/rdna2",
     rdna2_dmcub_container_identity_follows_the_profile_dcn
 );
+fn rdna2_registry_opens_dmcub_for_the_selected_profile() -> TestResult {
+    use crate::amdgpu_rdna2::{self, Profile, NAVI22, RAPHAEL};
+
+    // Keep synthetic firmware out of the names used by real adapters.
+    const NAME: &str = "narf-tests/rdna2-dmcub.bin";
+    const APU: Profile = Profile {
+        firmware: amdgpu_rdna2::Firmware {
+            dmcub: NAME,
+            ..RAPHAEL.firmware
+        },
+        ..RAPHAEL
+    };
+    const DISCRETE: Profile = Profile {
+        firmware: amdgpu_rdna2::Firmware {
+            dmcub: NAME,
+            ..NAVI22.firmware
+        },
+        ..NAVI22
+    };
+    let mut blob = container(Source::Dmcub);
+    crate::amdgpu_gfx_firmware::tests::put(&mut blob, 12, 0x10003);
+    let payload_len = blob.len();
+    // Ed25519 signature over BLAKE3 of the synthetic DCN 3.1 container above.
+    // Only the public half of the one-use fixture signing key is retained.
+    const PUBLIC: [u8; 32] = [
+        25, 67, 51, 109, 129, 13, 97, 91, 185, 29, 254, 164, 21, 226, 218, 211, 97, 222, 149, 191,
+        215, 25, 177, 209, 125, 96, 92, 58, 113, 117, 110, 32,
+    ];
+    const FINGERPRINT: [u8; 32] = [
+        2, 12, 86, 82, 104, 98, 215, 201, 239, 88, 239, 226, 100, 177, 194, 97, 211, 190, 42, 106,
+        26, 73, 180, 242, 15, 31, 52, 159, 71, 140, 212, 29,
+    ];
+    const SIGNATURE: [u8; 64] = [
+        196, 19, 12, 229, 127, 244, 8, 3, 42, 78, 156, 33, 67, 255, 108, 29, 141, 240, 174, 180,
+        224, 153, 129, 212, 242, 160, 163, 170, 187, 254, 232, 211, 11, 9, 163, 110, 228, 246, 154,
+        212, 49, 163, 155, 225, 212, 42, 156, 234, 228, 126, 116, 39, 75, 44, 166, 251, 53, 134,
+        208, 154, 208, 2, 240, 11,
+    ];
+    narf_firmware::register_trusted_signer(FINGERPRINT, PUBLIC);
+    blob.extend_from_slice(&SIGNATURE);
+    blob.extend_from_slice(&FINGERPRINT);
+    blob.extend_from_slice(&0u32.to_le_bytes()); // No registry metadata.
+    blob.extend_from_slice(&narf_firmware::BLOB_TRAILER_MAGIC);
+    if narf_firmware::register_in_tree(NAME, &blob).is_err() {
+        return TestResult::Fail("signed DMCUB registry fixture installation failed");
+    }
+    let (_, registry) = narf_firmware::bootstrap_authority();
+    match registry.invoke(Open(Source::Dmcub, &APU)) {
+        Ok(Ok(bytes)) if bytes == blob[..payload_len] => {}
+        _ => return TestResult::Fail("registry failed to copy Raphael's DMCUB"),
+    }
+    match registry.invoke(Open(Source::Dmcub, &DISCRETE)) {
+        Ok(Err(Error::Image(Source::Dmcub, crate::amdgpu_gfx_firmware::Error::Unsupported))) => {
+            TestResult::Pass
+        }
+        _ => TestResult::Fail("registry accepted a DMCUB for another DCN"),
+    }
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/rdna2",
+    rdna2_registry_opens_dmcub_for_the_selected_profile
+);
 fn navi22_graphics_set_requires_all_images_except_missing_mec2() -> TestResult {
     for i in 0..Source::ORDER.len() {
         let mut firmware = fixture();

@@ -138,11 +138,10 @@ impl CapOp<narf_firmware::FirmwareRegistry, Read> for Open {
             Ok(blob) => blob,
             Err(error) => return Ok(Err(Error::Registry(self.0, error))),
         };
-        blob.invoke(CopyImage(self.0))
+        blob.invoke(self)
     }
 }
-struct CopyImage(Source);
-impl CapOp<narf_firmware::FirmwareBlob, Read> for CopyImage {
+impl CapOp<narf_firmware::FirmwareBlob, Read> for Open {
     type Output = Result<Vec<u8>, Error>;
     fn execute(
         self,
@@ -150,7 +149,7 @@ impl CapOp<narf_firmware::FirmwareBlob, Read> for CopyImage {
     ) -> Result<Self::Output, CapError> {
         Ok((|| {
             let view = narf_firmware::view_of(cap).map_err(|e| Error::Registry(self.0, e))?;
-            Image::parse(self.0, view.bytes).map_err(|e| Error::Image(self.0, e))?;
+            Image::parse_for(self.0, view.bytes, self.1).map_err(|e| Error::Image(self.0, e))?;
             let mut bytes = Vec::new();
             bytes
                 .try_reserve_exact(view.bytes.len())
