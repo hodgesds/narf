@@ -222,6 +222,72 @@ kernel_test_in!(
     smoke_process_storage_io_through_ext2
 );
 
+// Dropping a still-dirty folio in `PageCache::remove_range` counts its
+// bytes as cancelled writeback on the removing task (Linux
+// `cancelled_write_bytes`); dropping a clean folio counts nothing. The
+// counter lives on the task's storage accumulator, reached through the
+// block layer's submitter lookup — the same source `/proc/<pid>/io`
+// renders.
+//
+// This lives here, not in `filesystem/page_cache_tests`, because the
+// submitter lookup resolves through the current-task hook, which only
+// this harness installs (`with_setup`): the bare filesystem test ran
+// with no current task, so `current_submitter()` returned `None` and
+// the test failed four times on fix-containing trees ("no submitter
+// installed for this task") before exercising any counting code.
+// Refs #2643.
+fn smoke_page_cache_remove_range_counts_cancelled_write_bytes() -> TestResult {
+    use narf_filesystem::page_cache::{
+        set_free_pages_hook, set_low_watermark_pages, CacheFolio, PageCache, PageKey, PAGE_SIZE,
+    };
+
+    with_setup(|| {
+        // Same no-leak promise as the filesystem tests' `reset_globals`:
+        // a test never leaks memory-pressure state into its neighbours.
+        set_low_watermark_pages(0);
+        set_free_pages_hook(None);
+        let owner = match narf_block::stats::current_submitter() {
+            Some(owner) => owner,
+            None => return Err("no submitter installed for this task"),
+        };
+        let key = |page_off: u64| PageKey {
+            fs_id: 0,
+            inode: 0,
+            page_off,
+        };
+        let clean_folio = |fill: u8| {
+            let mut folio = CacheFolio::alloc_zeroed().expect("cache folio frame for test");
+            folio[..].fill(fill);
+            folio
+        };
+        let cache = PageCache::with_capacity(4);
+        cache.__insert_folio_for_test(key(0), clean_folio(0));
+        cache.__insert_folio_for_test(key(1), clean_folio(1));
+        if !cache.mark_dirty(key(0)) {
+            return Err("mark_dirty on a resident page must succeed");
+        }
+        let before = owner.cancelled_write_bytes();
+        // Clean page first: dropping it must not move the counter.
+        if cache.remove_range(0, 0, 1, 2) != 1 {
+            return Err("clean page was not dropped");
+        }
+        if owner.cancelled_write_bytes() != before {
+            return Err("dropping a clean page counted as cancelled");
+        }
+        if cache.remove_range(0, 0, 0, 1) != 1 {
+            return Err("dirty page was not dropped");
+        }
+        if owner.cancelled_write_bytes() != before + PAGE_SIZE as u64 {
+            return Err("dropping a dirty page did not count one page as cancelled");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_remove_range_counts_cancelled_write_bytes
+);
+
 // ── getppid(2) — infallible, returns parent visible pid (0 if none) ──
 
 fn smoke_abi_proc_getppid_pos() -> TestResult {
