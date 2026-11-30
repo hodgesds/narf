@@ -332,6 +332,46 @@ fn smoke_mlx4_cqe_ownership() -> TestResult {
     TestResult::Pass
 }
 
+fn smoke_mlx4_cqe_error_syndromes() -> TestResult {
+    let mut raw = [0u8; cq::CQE_SIZE];
+    // Linux include/linux/mlx4/cq.h, struct mlx4_err_cqe. These bytes
+    // instead represent a checksum in a successful receive completion.
+    raw[26..28].copy_from_slice(&[0xac, 0x05]);
+    let mut port = super::NicCachedState::default();
+    for (owner_opcode, is_send) in [(0x1e, false), (0xde, true)] {
+        raw[31] = owner_opcode;
+        let cqe = cq::decode_cqe(&raw);
+        check!(
+            cqe.is_send == is_send && cqe.opcode == 0x1e,
+            "wrong CQE direction or opcode"
+        );
+        check!(
+            cqe.error()
+                == Some(cq::CqeError {
+                    vendor_syndrome: 0xac,
+                    syndrome: 0x05
+                }),
+            "wrong CQE error layout"
+        );
+        check!(
+            port.count_cqe_error(cqe.is_send) == 1,
+            "first error on this queue"
+        );
+    }
+    check!(
+        port.rx_cqe_errors == 1 && port.tx_cqe_errors == 1,
+        "error totals crossed directions"
+    );
+    for normal in [0, 0x40 | 0x0a, 0x80] {
+        raw[31] = normal;
+        check!(
+            cq::decode_cqe(&raw).error().is_none(),
+            "normal CQE counted as error"
+        );
+    }
+    TestResult::Pass
+}
+
 // ── QP context ──────────────────────────────────────────────────────
 
 fn smoke_mlx4_qp_context() -> TestResult {
@@ -560,6 +600,7 @@ kernel_test_in!("drivers/net/mlx4", smoke_mlx4_eq_context);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_eqe_decode);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_cq_context);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_cqe_ownership);
+kernel_test_in!("drivers/net/mlx4", smoke_mlx4_cqe_error_syndromes);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_qp_context);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_set_port_general);
 kernel_test_in!("drivers/net/mlx4", smoke_mlx4_mac_table_and_roundtrip);

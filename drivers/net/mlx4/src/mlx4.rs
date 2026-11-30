@@ -174,6 +174,21 @@ pub struct NicCachedState {
     pub mac: [u8; 6],
     pub mtu: u32,
     pub link_up: bool,
+    /// Failed hardware completions since this port's probe.
+    pub tx_cqe_errors: u64,
+    pub rx_cqe_errors: u64,
+}
+
+impl NicCachedState {
+    fn count_cqe_error(&mut self, is_send: bool) -> u64 {
+        let errors = if is_send {
+            &mut self.tx_cqe_errors
+        } else {
+            &mut self.rx_cqe_errors
+        };
+        *errors = errors.saturating_add(1);
+        *errors
+    }
 }
 
 // ── TX staging-slot bookkeeping ─────────────────────────────────────
@@ -628,9 +643,8 @@ impl Mlx4Eth {
             #[cfg(feature = "builtin")]
             addr: device.addr,
             nic_state: IrqSafeSpinLock::new(NicCachedState {
-                mac: [0; 6],
                 mtu: DEFAULT_MTU,
-                link_up: false,
+                ..NicCachedState::default()
             }),
             datapath: IrqSafeSpinLock::new(None),
             #[cfg(feature = "builtin")]
@@ -1289,7 +1303,6 @@ impl Mlx4Eth {
                 None => return 0,
             }
         };
-        let _ = cq_number;
         let cq_cap: u32 = 1 << LOG_CQ_SIZE;
         let mut handled = 0usize;
         while handled < budget {
@@ -1320,6 +1333,20 @@ impl Mlx4Eth {
                 let mut dp = self.datapath.lock();
                 if let Some(dp) = dp.as_mut() {
                     dp.cq_cons = dp.cq_cons.wrapping_add(1);
+                }
+            }
+            if let Some(error) = cqe.error() {
+                let (mac, count) = {
+                    let mut nic = self.nic_state.lock();
+                    (nic.mac, nic.count_cqe_error(cqe.is_send))
+                };
+                // Each direction logs at most 64 times over the port's lifetime.
+                if count.is_power_of_two() {
+                    use core::fmt::Write as _;
+                    let dir = if cqe.is_send { "TX" } else { "RX" };
+                    let _ = writeln!(narf_console::Writer,
+                        "mlx4: port 1 {mac:02x?} {dir} CQ error count={count} cqn={cq_number:#x} ci={cons:#x} qpn={:#x} wqe={:#x} opcode={:#x} syndrome={:#x} vendor={:#x}",
+                        cqe.qpn, cqe.wqe_index, cqe.opcode, error.syndrome, error.vendor_syndrome);
                 }
             }
             if cqe.is_send {

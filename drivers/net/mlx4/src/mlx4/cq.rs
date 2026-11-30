@@ -86,6 +86,13 @@ pub fn build_cq_context(p: &CqParams) -> [u8; CQ_CONTEXT_LEN] {
     c
 }
 
+/// Firmware diagnostics from the Linux `struct mlx4_err_cqe` layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CqeError {
+    pub vendor_syndrome: u8,
+    pub syndrome: u8,
+}
+
 /// A decoded completion entry.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CqeView {
@@ -114,6 +121,18 @@ impl CqeView {
     #[inline]
     pub fn is_error(&self) -> bool {
         self.opcode == CQE_OPCODE_ERROR
+    }
+
+    /// Bytes 26 and 27 carry the error syndromes in an error CQE and the
+    /// big-endian receive checksum in a normal CQE.
+    pub fn error(&self) -> Option<CqeError> {
+        self.is_error().then(|| {
+            let [vendor_syndrome, syndrome] = self.checksum.to_be_bytes();
+            CqeError {
+                vendor_syndrome,
+                syndrome,
+            }
+        })
     }
 
     /// True when the hardware verified the L4 (TCP/UDP) checksum and it

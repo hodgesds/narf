@@ -120,6 +120,40 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
     }
     assert_eq!(hw::poll(1), 0);
     assert_eq!(hw::MODEL.lock().unwrap().rx[0], frame);
+    // A hardware-owned error must wait for the owner bit, including when
+    // the following CQE is already ready. Error RX reposts the buffer and
+    // error TX returns the outstanding slot without delivering either frame.
+    for _ in 1..16 {
+        assert_eq!(hw::transmit(1, &frame), 0);
+    }
+    assert_ne!(hw::transmit(1, &frame), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        // SAFETY: slots 1 and 2 are in the model's live 128-entry CQ.
+        let entries = unsafe { core::slice::from_raw_parts_mut((m.cq_cpu + 32) as *mut u8, 64) };
+        entries[0x14..0x18].copy_from_slice(&60u32.to_be_bytes());
+        entries[0x18..0x1a].copy_from_slice(&1u16.to_be_bytes());
+        entries[26..28].copy_from_slice(&[0xa4, 0x05]);
+        entries[31] = 0x9e; // phase 1, still owned by hardware
+        entries[32 + 26..32 + 28].copy_from_slice(&[0xb4, 0x10]);
+        entries[63] = 0x5e; // send error, WQE 0
+    }
+    assert_eq!(hw::poll(1), 0);
+    assert_ne!(hw::transmit(1, &frame), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        // SAFETY: as above, release slot 1 to the software consumer.
+        unsafe { ((m.cq_cpu + 32 + 31) as *mut u8).write(0x1e) };
+    }
+    assert_eq!(hw::poll(1), 0);
+    assert_eq!(hw::transmit(1, &frame), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(m.rx.len(), 1, "error CQEs never deliver RX packets");
+        let db = m.ptr(hw::be64(&m.qp_context[0xa0..]));
+        // SAFETY: the model owns the mapped 4-byte receive doorbell.
+        assert_eq!(unsafe { u32::from_be(db.cast::<u32>().read()) }, 34);
+    }
     // Fresh model HCR after previous completed toggle: cold interface at zero.
     for (token, stuck, stale) in [(2, true, false), (3, false, true)] {
         {

@@ -989,6 +989,10 @@ The public PM coordinator's `set_wol` works with built-in and module drivers;
 system wake requires the platform's verified route. See [RTL8125](rtl8125.md)
 for revision details, failure semantics and hardware qualification limits.
 
+ConnectX-3 retains per-port TX and RX error-completion totals in
+`NicCachedState`. Each direction reports the first error and power-of-two
+counts in the kernel log, with the CQ, WQE and firmware error syndromes.
+
 ConnectX-3 uses onboard flash firmware plus paged host context memory,
 not an external firmware file; see [mlx4](mlx4.md) for command and memory
 lifetime limits. These changes establish module packet paths and bounded
