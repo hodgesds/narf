@@ -50,13 +50,23 @@ fn idle_deadline_and_qos() -> TestResult {
 kernel_test_in!("power/idle", idle_deadline_and_qos);
 
 fn idle_history_is_per_cpu() -> TestResult {
+    // Witness the per-CPU isolation on a CPU that never ran an executor.
+    // A live peer records its own idle through `reflect_idle` from its
+    // scheduler idle loop, so its stats are never quiescent while this
+    // test runs and asserting on them flakes. The ever-online bitmap is
+    // monotonic and no test can fake it, unlike `cpu_count()` / the
+    // online bitmap (`narf_lib::smp::__reset_for_test` falsifies those).
+    let ever_online = narf_lib::smp::ever_online_bitmap();
+    let Some(peer) = (0..narf_lib::percpu::MAX_CPUS).find(|i| ever_online & (1u64 << i) == 0)
+    else {
+        return TestResult::Skip("no never-online CPU to witness per-CPU isolation");
+    };
     let (_, hints) = fixture();
     let plan = executor::prepare_idle(hints);
     executor::reflect_idle(hints.cpu, plan, narf_time::ns_to_cycles(10_000));
     if executor::prepare_idle(hints).state().id != 1 {
         return TestResult::Fail("short residency was ignored");
     }
-    let peer = (hints.cpu + 1) % narf_lib::percpu::MAX_CPUS;
     if executor::idle_stats(peer).unwrap().entries != 0 {
         return TestResult::Fail("residency leaked between CPUs");
     }
