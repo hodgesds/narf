@@ -78,6 +78,7 @@ pub mod icm;
 pub mod mr;
 pub mod port;
 pub mod qp;
+mod steering;
 pub mod wire;
 pub mod wqe;
 
@@ -556,7 +557,7 @@ impl Mlx4Eth {
         op_modifier: u8,
         in_modifier: u32,
         in_bytes: &[u8],
-    ) -> Result<(), Mlx4Error> {
+    ) -> Result<u64, Mlx4Error> {
         if in_bytes.len() > cmd::MAILBOX_SIZE {
             return Err(Mlx4Error::Other("oversize input mailbox"));
         }
@@ -570,11 +571,18 @@ impl Mlx4Eth {
             );
         }
         fence(Ordering::SeqCst);
-        let result = self.cmd(mb.dma_addr().raw(), in_modifier, op_modifier, op, 0, false);
+        let result = self.cmd(
+            mb.dma_addr().raw(),
+            in_modifier,
+            op_modifier,
+            op,
+            0,
+            op == CmdOp::MgidHash,
+        );
         if !matches!(result, Err(Mlx4Error::CmdTimeout)) {
             mb.free_completed();
         }
-        result.map(|_| ())
+        result
     }
 
     // ── MTT allocation + writing ─────────────────────────────────────
@@ -739,7 +747,7 @@ impl Mlx4Eth {
         // Size each context table to cover the device's reserved range
         // plus the driver's own object, so our objects (placed at the
         // first index past the reserved range) always fit.
-        let counts = icm::IcmCounts {
+        let mut counts = icm::IcmCounts {
             log_num_qps: (dev_cap.log2_rsvd_qps + 1).max(7),
             log_num_srqs: (dev_cap.log2_rsvd_srqs + 1).max(4),
             log_num_cqs: (dev_cap.log2_rsvd_cqs + 1).max(7),
@@ -748,6 +756,12 @@ impl Mlx4Eth {
             log_num_mtts: (dev_cap.log2_rsvd_mtts + 1).max(14),
             ..icm::IcmCounts::default()
         };
+        if dev_cap.b0_steering {
+            // Linux's legacy MGM entry size and low-memory profile: half
+            // the table holds hash heads, the other half collision entries.
+            counts.log_mc_entry_sz = 10;
+            counts.log_mc_hash_sz = counts.log_mc_table_sz - 1;
+        }
         let layout = icm::make_layout(&dev_cap, &counts);
         let aux_pages = dev.cmd(layout.total, 0, 0, CmdOp::SetIcmSize, 0, true)?;
         let aux_pages = u32::try_from(aux_pages)
@@ -772,6 +786,7 @@ impl Mlx4Eth {
         // pages; `uar_page_sz = PAGE_SHIFT - 12 = 0` for 4-KiB pages.
         let log_uar_sz = dev_cap.log2_uar_sz.saturating_sub(12);
         let mut init = layout.init_hca_params(&counts, log_uar_sz, 0);
+        init.b0_steering = dev_cap.b0_steering;
         if dev_cap.num_sys_eqs != 0 {
             init.log_num_eqs = 0x1f;
             init.num_sys_eqs = dev_cap.num_sys_eqs;
@@ -839,13 +854,24 @@ impl Mlx4Eth {
         );
         dev.setup_datapath(&layout)?;
         dev.cmd(0, 1, 0, CmdOp::InitPort, 0, false)?;
+        if dev_cap.b0_steering {
+            let mac = dev.nic_state().mac;
+            let qpn = 1u32 << dev_cap.log2_rsvd_qps;
+            if let Err(error) = dev.attach_b0_steering(mac, qpn, counts.log_mc_hash_sz) {
+                // The port was initialized but has only partial receive
+                // steering. cmd() suppresses MMIO after an HCR timeout.
+                let _ = dev.cmd(0, 1, 0, CmdOp::ClosePort, 0, false);
+                return Err(error);
+            }
+        }
         Arc::get_mut(&mut dev)
             .ok_or(Mlx4Error::Other("mlx4 Arc aliased during init"))?
             .bringup_deadline = None;
         dev.refresh_link()?;
         let _ = writeln!(
             narf_console::Writer,
-            "mlx4: datapath and initial link query complete"
+            "mlx4: datapath and initial link query complete ({} steering)",
+            if dev_cap.b0_steering { "B0" } else { "A0" }
         );
         Ok(dev)
     }
@@ -1096,15 +1122,15 @@ impl Mlx4Eth {
             (u32::from(port::SET_PORT_MAC_TABLE) << 8) | 1,
             &mac_mb,
         )?;
-        // INIT_HCA selects legacy (A0) steering. One receive QP accepts
-        // our MAC and multicast/broadcast (ARP, DHCP, IPv6 discovery).
-        let steering = port::build_rqp_calc(qp_number);
-        self.cmd_in_mailbox(
-            CmdOp::SetPort,
-            port::SET_PORT_ETH_OPCODE,
-            (u32::from(port::SET_PORT_RQP_CALC) << 8) | 1,
-            &steering,
-        )?;
+        if !dc.b0_steering {
+            let steering = port::build_rqp_calc(qp_number);
+            self.cmd_in_mailbox(
+                CmdOp::SetPort,
+                port::SET_PORT_ETH_OPCODE,
+                (u32::from(port::SET_PORT_RQP_CALC) << 8) | 1,
+                &steering,
+            )?;
+        }
 
         {
             let mut nic = self.nic_state.lock();

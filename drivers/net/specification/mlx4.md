@@ -35,8 +35,21 @@ the ICM context-memory model, so none of the mlx5 wire formats apply.
    the first usable protection domain also honor firmware reservations.
 7. `QUERY_ADAPTER` — board id / interrupt pin (informational).
 8. `setup_datapath`: EQ → CQ → QP (RST→INIT→RTR→RTS), one physical MR over
-   the datapath buffers, `SET_PORT` MTU + unicast MAC + legacy A0 receive steering, post the RX ring.
-9. `INIT_PORT` (port 1), then `QUERY_PORT` for actual carrier.
+   the datapath buffers, `SET_PORT` MTU and unicast MAC, and post the RX ring.
+   A0 firmware also takes `SET_PORT RQP_CALC` at this stage.
+9. `INIT_PORT` (port 1), attach the B0 receive rules when selected,
+   then `QUERY_PORT` for actual carrier.
+
+The PF selects B0 steering when `QUERY_DEV_CAP` advertises both VEP
+unicast and multicast steering. This matches Linux's legacy steering
+selection. `INIT_HCA` enables unicast steering and splits the group
+table equally between hash heads and collision entries. The driver
+hashes the port MAC and broadcast GIDs with `MGID_HASH` and installs
+exact Ethernet group members with native `READ_MCG` and `WRITE_MCG`.
+If the firmware returns the same hash for both, the driver writes the
+collision entry before linking the head. The multicast default receives
+other group destinations. Foreign unicast has no default member. Failure
+to install a required rule aborts probe before interface publication.
 
 The PF now follows Linux `mlx4_write_mtt_chunk`: write big-endian
 page-address/present entries into the coherent host pages mapped for the
@@ -138,6 +151,15 @@ neighbour on the Mellanox interface entered FAILED. Bidirectional traffic
 and live TCP/UDP throughput still require a physical boot with the corrected
 SQ ownership and headroom. Runtime recovery from a QP fault would require
 quiescing both directions, tearing down queues and restarting the port.
+
+On boot 0011 the physical Mellanox interface submitted 84 frames totaling
+3528 bytes and received 1457 frames. The firmware reported no TX CQ errors.
+The Realtek interface learned the Mellanox MAC, but gateway resolution on
+the Mellanox interface still failed. Linux on the same port reports
+`Steering Mode 1` (B0) and receives unicast gateway ARP replies. That boot
+of NARF used A0. The host module model checks exact unicast, broadcast,
+multicast, foreign-unicast rejection and both hash-collision cases. The B0
+path still needs a physical gateway reply and bidirectional traffic.
 
 ## Module interface and bounded waits
 

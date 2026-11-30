@@ -1,6 +1,36 @@
 use crate::module_test_support as hw;
 use core::sync::atomic::Ordering;
 
+/// Resolve an Ethernet frame through the model's actual WRITE_MCG entries.
+/// These byte positions come from Linux struct mlx4_mgm, independently of
+/// the driver's encoder. A miss may fall through only to its own default.
+fn receive_qpn(m: &hw::Model, dest: [u8; 6]) -> Option<u32> {
+    let multicast = dest[0] & 1 != 0;
+    let mut index = if m.mlx4_hash_collision || !multicast {
+        40
+    } else {
+        50
+    };
+    for _ in 0..2 {
+        let Some(entry) = m.mlx4_groups.get(&index) else {
+            break;
+        };
+        assert_eq!(hw::be32(&entry[4..]), (1 << 30) | 1);
+        if entry[21] == 1 && entry[23] == if multicast { 0 } else { 2 } && entry[26..32] == dest {
+            return Some(hw::be32(&entry[32..]));
+        }
+        index = hw::be32(entry) >> 6;
+        if index == 0 {
+            break;
+        }
+    }
+    let default = (1 << 16) | if multicast { 0 } else { 2 };
+    m.mlx4_groups.get(&default).map(|e| {
+        assert_eq!(hw::be32(&e[4..]), (1 << 30) | 1);
+        hw::be32(&e[32..])
+    })
+}
+
 #[test]
 fn linux_qp_context_layout() {
     // Offsets/size measured with offsetof/sizeof on the actual structs in
@@ -84,14 +114,35 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
             "EQ, CQ and QP translations follow 64 reserved eight-byte entries"
         );
         assert!(
-            m.commands.contains(&(0xc, 0x101)),
-            "RX steering is required"
+            !m.commands.contains(&(0xc, 0x101)),
+            "A0 RQP_CALC in B0 mode"
         );
+        let port_start = m.commands.iter().position(|c| c.0 == 9).unwrap();
+        assert!(m.commands[port_start..].contains(&(0x48, 1)));
+        let qpn = hw::be32(&m.qp_context[0x10..]);
+        assert_eq!(receive_qpn(&m, [2, 1, 2, 3, 4, 5]), Some(qpn));
+        assert_eq!(receive_qpn(&m, [0xff; 6]), Some(qpn));
+        assert_eq!(receive_qpn(&m, [0x33, 0x33, 0, 0, 0, 1]), Some(qpn));
+        assert_eq!(receive_qpn(&m, [2, 1, 2, 3, 4, 6]), None);
+        assert_eq!(hw::be32(&m.mlx4_groups[&40]) >> 6, 128);
     }
-    let frame = [0xadu8; 60];
+    let mut frame = [0u8; 60];
+    // Padded ARP reply from a gateway to this port's unicast address.
+    frame[..6].copy_from_slice(&[2, 1, 2, 3, 4, 5]);
+    frame[6..12].copy_from_slice(&[0x86, 0x43, 0x42, 0xa5, 0x25, 0x61]);
+    frame[12..22].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, 2]);
+    frame.copy_within(6..12, 22);
+    frame[28..32].copy_from_slice(&[192, 168, 1, 1]);
+    frame.copy_within(0..6, 32);
+    frame[38..42].copy_from_slice(&[192, 168, 3, 12]);
     assert_eq!(hw::transmit(1, &frame), 0);
     {
         let m = hw::MODEL.lock().unwrap();
+        assert_eq!(
+            receive_qpn(&m, frame[..6].try_into().unwrap()),
+            Some(hw::be32(&m.qp_context[0x10..])),
+            "only an HCA-steered frame can produce the RX completion"
+        );
         assert_eq!(
             m.reg(3, 128 * 4096 + 0x14).swap_bytes(),
             hw::be32(&m.qp_context[0x10..]) << 8,
@@ -267,9 +318,31 @@ fn module_linux_pf_bringup_large_firmware_packets_and_stalled_commands() {
         let mut m = hw::MODEL.lock().unwrap();
         m.fail_op = 0;
         m.sys_eqs = 512;
+        m.mlx4_hash_collision = false;
     }
     assert_eq!(hw::probe(9), 0);
     assert!(hw::MODEL.lock().unwrap().commands.contains(&(0x56, 0)));
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert_eq!(hw::be32(&m.mlx4_groups[&40]), 0);
+        assert_eq!(hw::be32(&m.mlx4_groups[&50]), 0);
+    }
+    // A refused steering command cannot publish a carrier-only interface.
+    hw::MODEL.lock().unwrap().fail_op = 0x26;
+    assert_ne!(hw::probe(10), 0);
+    assert_eq!(hw::MODEL.lock().unwrap().commands.last(), Some(&(0xa, 1)));
+    let before = {
+        let mut m = hw::MODEL.lock().unwrap();
+        m.fail_op = 0;
+        m.mlx4_vep_steering = 2; // UC only does not qualify for B0.
+        m.commands.len()
+    };
+    assert_eq!(hw::probe(11), 0);
+    {
+        let m = hw::MODEL.lock().unwrap();
+        assert!(m.commands[before..].contains(&(0xc, 0x101)));
+        assert!(!m.commands[before..].iter().any(|&(op, _)| op == 0x26));
+    }
     // A firmware buffer crossing the BAR boundary is never dereferenced.
     {
         let mut m = hw::MODEL.lock().unwrap();

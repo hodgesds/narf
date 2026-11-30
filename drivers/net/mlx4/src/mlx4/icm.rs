@@ -82,6 +82,7 @@ pub struct InitHcaParams {
     pub rdmarc_base: u64,
     pub log_rd: u8,
     pub mc_base: u64,
+    pub b0_steering: bool,
     pub log_mc_entry_sz: u8,
     pub log_mc_hash_sz: u8,
     pub log_mc_table_sz: u8,
@@ -121,6 +122,9 @@ pub fn build_init_hca(p: &InitHcaParams) -> [u8; INIT_HCA_IN_LEN] {
     wire::put_be64(&mut m, MCAST_OFFSET, p.mc_base);
     wire::put_u8(&mut m, MCAST_OFFSET + 0x13, p.log_mc_entry_sz);
     wire::put_u8(&mut m, MCAST_OFFSET + 0x17, p.log_mc_hash_sz);
+    if p.b0_steering {
+        wire::put_u8(&mut m, MCAST_OFFSET + 0x18, 1 << 3);
+    }
     wire::put_u8(&mut m, MCAST_OFFSET + 0x1b, p.log_mc_table_sz);
 
     // Translation/protection-table section.
@@ -231,6 +235,7 @@ impl IcmLayout {
             rdmarc_base: self.rdmarc.base,
             log_rd: counts.log_rd,
             mc_base: self.mcg.base,
+            b0_steering: false,
             log_mc_entry_sz: counts.log_mc_entry_sz,
             log_mc_hash_sz: counts.log_mc_hash_sz,
             log_mc_table_sz: counts.log_mc_table_sz,

@@ -92,6 +92,9 @@ pub struct Model {
     pub catas_offset: u64,
     pub catas_words: u32,
     pub sys_eqs: u16,
+    pub mlx4_vep_steering: u8,
+    pub mlx4_hash_collision: bool,
+    pub mlx4_groups: BTreeMap<u32, Vec<u8>>,
 }
 impl Model {
     pub fn reg(&self, bar: u64, off: u64) -> u32 {
@@ -131,6 +134,8 @@ impl Model {
         self.fw_pages = 8193;
         self.catas_offset = 0x90000;
         self.catas_words = 2;
+        self.mlx4_vep_steering = 6;
+        self.mlx4_hash_collision = true;
     }
     fn mlx4_translation(&mut self, offset: u64) -> u64 {
         let virt = self.mtt_base + offset;
@@ -237,6 +242,7 @@ impl Model {
             out[0x22] = 8;
             out[0x26..0x28].copy_from_slice(&self.sys_eqs.to_be_bytes());
             out[0x37] = 1;
+            out[0x42] = self.mlx4_vep_steering;
             out[0x48] = 2 << 4; // Physical MT27500 reports two firmware UARs.
             out[0x49] = 2; // 4 MiB UAR region, with 4-KiB pages.
             out[0x64] = 1 << 4; // PD 0 belongs to firmware.
@@ -295,6 +301,13 @@ impl Model {
             if op == 7 {
                 self.mtt_base = be64(core::slice::from_raw_parts(self.ptr(input).add(0x100), 8));
                 let bytes = core::slice::from_raw_parts(self.ptr(input), 512);
+                let b0 = self.mlx4_vep_steering & 6 == 6;
+                assert_eq!(bytes[0xd8] & 8 != 0, b0, "INIT_HCA UC steering");
+                if b0 {
+                    assert_eq!(bytes[0xd3], 10, "MGM entry size");
+                    assert_eq!(bytes[0xd7] + 1, bytes[0xdb], "MGM/AMGM split");
+                }
+                self.mlx4_groups.clear();
                 assert_eq!(bytes[0x87], if self.sys_eqs == 0 { 7 } else { 0x1f });
                 assert_eq!(u16::from_be_bytes([bytes[0x8a], bytes[0x8b]]), self.sys_eqs);
                 let eqc = be64(&bytes[0x80..]) & !0xff;
@@ -314,6 +327,36 @@ impl Model {
                 let bytes = core::slice::from_raw_parts(self.ptr(input), 64);
                 let offset = (u64::from(bytes[0x1b]) << 32) | u64::from(be32(&bytes[0x1c..]));
                 self.mlx4_translation(offset);
+            }
+            if op == 0x27 {
+                assert_eq!((word >> 12) & 0xf, 1);
+                let gid = core::slice::from_raw_parts(self.ptr(input), 16);
+                assert_eq!(gid[5], 1);
+                assert_eq!(gid[7], if gid[10] & 1 == 0 { 2 } else { 0 });
+                let hash: u32 = if self.mlx4_hash_collision || gid[10] & 1 == 0 {
+                    40
+                } else {
+                    50
+                };
+                self.regs.insert((1, 0x80690), hash.to_be());
+            }
+            if op == 0x25 {
+                assert_eq!((word >> 12) & 0xf, 0);
+                if let Some(entry) = self.mlx4_groups.get(&modifier) {
+                    core::ptr::copy_nonoverlapping(entry.as_ptr(), self.ptr(output), entry.len());
+                }
+            }
+            if op == 0x26 {
+                let mode = (word >> 12) & 0xf;
+                assert_eq!(mode, u32::from(modifier == 1 << 16));
+                let entry = core::slice::from_raw_parts(self.ptr(input), 1024);
+                if be32(entry) != 0 {
+                    assert!(
+                        self.mlx4_groups.contains_key(&(be32(entry) >> 6)),
+                        "link to unwritten AMGM"
+                    );
+                }
+                self.mlx4_groups.insert(modifier, entry.to_vec());
             }
             if op == 0x16 {
                 let bytes = core::slice::from_raw_parts(self.ptr(input), 64);
