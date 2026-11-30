@@ -406,7 +406,11 @@ mod tests {
             }
         }
         // The panel's ids and neighbours of the scheme name nothing.
-        for (crtc, connector) in [(1, 3), (2, 4), (3, 5), (5, 6), (6, 7)] {
+        // Connector 6 is DDI B's HDMI connector (3*1+3), not a
+        // neighbour: the (5, 6) pair this list used to carry failed
+        // because 6 genuinely resolves. 5 and 8 are the B/C encoder
+        // ids, which resolve as neither a CRTC nor a connector.
+        for (crtc, connector) in [(1, 3), (2, 4), (3, 5), (5, 8), (6, 7)] {
             if ddi_for_hdmi_crtc(crtc).is_some() || ddi_for_hdmi_connector(connector).is_some() {
                 return TestResult::Fail("non-HDMI ids must not resolve to a DDI");
             }

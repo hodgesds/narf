@@ -2532,9 +2532,14 @@ pub mod tests {
         }
         // Each transfer ends with its own STOP program before the next
         // select (the older engine never issued STOP and waited for an
-        // idle bus that cannot come).
+        // idle bus that cannot come): the two EDID block transfers
+        // plus the four SCDC transfers of the TMDS_CONFIG
+        // read-modify-write cycles below (read, write, read, write),
+        // six in all. The count this assertion used to carry (2) was
+        // the pre-#2630 shape, when a <=340 Mcsc connect touched no
+        // SCDC at all.
         let stop = GMBUS1_SW_RDY | GMBUS1_CYCLE_STOP;
-        if sink.programs.iter().filter(|p| **p == stop).count() != 2 {
+        if sink.programs.iter().filter(|p| **p == stop).count() != 6 {
             return TestResult::Fail("each EDID block transfer must end with a STOP");
         }
         // Tiger Lake DDI B's DDC is GMBUS_PIN_2_BXT ("dpb" in
