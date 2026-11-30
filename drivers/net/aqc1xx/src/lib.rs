@@ -67,6 +67,8 @@ mod vec;
 mod data_tests;
 
 #[cfg(feature = "builtin")]
+mod life_tests;
+
 pub mod aqc100;
 
 #[cfg(feature = "builtin")]

@@ -9,10 +9,14 @@
 
 #![allow(dead_code)]
 
+// The kernel services, through the OS facade (`crate::os`).
+use crate::os::{narf_scheduler, narf_time};
+
 use crate::hw::{read_reg, write_reg};
 use crate::hw::{
     AqHw, AqHwCaps, AqResult, AqRssParameters, AqRxFilterL3l4, AqStats, FwOps, FwState, HwOp,
-    HwOps, NicError, RegIo, AQ_HW_MC_MAX, IFF_BROADCAST, IFF_MULTICAST, IFF_PROMISC, AQ_CFG_INTERRUPT_MODERATION_AUTO, AQ_CFG_IRQ_MASK,
+    HwOps, NicError, RegIo, AQ_CFG_INTERRUPT_MODERATION_AUTO, AQ_CFG_IRQ_MASK, AQ_HW_MC_MAX,
+    IFF_BROADCAST, IFF_MULTICAST, IFF_PROMISC,
 };
 use crate::hw_atl::b0::ring::{RxdWb, RXD_WB_DD};
 use crate::hw_atl::b0::{
@@ -215,7 +219,7 @@ impl HwOps for HwAtlA0 {
         llh::reg_tx_dma_debug_ctl_set(hw, TX_DMA_DEBUG_CTL_SET);
         llh::reg_tx_dma_debug_ctl_set(hw, TX_DMA_DEBUG_CTL_CLEAR);
 
-        // PORT(life): hw_atl_a0_hw_qos_set.
+        let _ = hw_atl_a0_hw_qos_set(hw);
         let rss = hw.cfg.aq_rss;
         let _ = self.hw_rss_set(hw, &rss);
         let _ = self.hw_rss_hash_set(hw, &rss);
@@ -438,6 +442,119 @@ impl HwOps for HwAtlA0 {
     }
 }
 
+/// `hw_timers_tbl_` of `hw_atl_a0_hw_interrupt_moderation_set`: the RX
+/// throttle per `hw_atl_utils_mbps_2_speed_index` row.
+pub(crate) const HW_ATL_A0_TIMERS_TBL: [u32; 6] = [0x01C, 0x039, 0x039, 0x073, 0x120, 0x1FF];
+
+/// `hw_atl_a0_hw_interrupt_moderation_set`: a fixed `itr` (us) becomes
+/// throttle `0x80000000 | min(AQ_CFG_IRQ_MASK, itr / 2) << 16`; AUTO
+/// takes the speed table (or no throttle while the counter at `0x2A00`
+/// is below the link speed) and re-arms that counter; 0 turns
+/// throttling off. Every ring gets the word, highest first.
+pub fn hw_atl_a0_hw_interrupt_moderation_set(hw: &mut AqHw) -> AqResult {
+    let itr = hw.cfg.itr;
+    let itr_rx = if itr != 0 {
+        if itr != AQ_CFG_INTERRUPT_MODERATION_AUTO {
+            let itr_ = core::cmp::min(AQ_CFG_IRQ_MASK, itr >> 1);
+            0x8000_0000 | (itr_ << 0x10)
+        } else {
+            let n = 0xFFFF & read_reg(hw, 0x0000_2A00);
+            let itr_rx = if n < hw.aq_link_status.mbps {
+                0
+            } else {
+                let speed_index = utils::hw_atl_utils_mbps_2_speed_index(hw.aq_link_status.mbps);
+                0x8000_0000 | (HW_ATL_A0_TIMERS_TBL[speed_index as usize] << 0x10)
+            };
+            write_reg(hw, 0x0000_2A00, 0x4000_0000);
+            write_reg(hw, 0x0000_2A00, 0x8D00_0000);
+            itr_rx
+        }
+    } else {
+        0
+    };
+    for i in (0..HW_ATL_A0_RINGS_MAX).rev() {
+        llh::reg_irq_thr_set(hw, itr_rx, i);
+    }
+    hw.err_from_flags()
+}
+
+/// `hw_atl_a0_hw_offload_set`: TX and RX IPv4 header + TCP/UDP checksum
+/// offload on (A0 ignores `NETIF_F_RXCSUM`), LSO on every queue. A0
+/// has no LRO and no `hw_set_offload` op.
+pub fn hw_atl_a0_hw_offload_set(hw: &mut AqHw) -> AqResult {
+    // TX checksums offloads.
+    llh::tpo_ipv4header_crc_offload_en_set(hw, 1);
+    llh::tpo_tcp_udp_crc_offload_en_set(hw, 1);
+    // RX checksums offloads.
+    llh::rpo_ipv4header_crc_offload_en_set(hw, 1);
+    llh::rpo_tcp_udp_crc_offload_en_set(hw, 1);
+    // LSO offloads.
+    llh::tdm_large_send_offload_en_set(hw, 0xFFFF_FFFF);
+    hw.err_from_flags()
+}
+
+/// `hw_atl_a0_hw_ring_tx_xmit`: A0's descriptor builder — a TCP LSO
+/// context (L2/L3/L4 lengths, MSS, IPv6) is the only context A0 knows
+/// (no UDP LSO, no VLAN insertion, no timestamp request); data
+/// descriptors carry PAY_LEN, LSO + context-enable after a context, the
+/// checksum requests, and EOP + writeback on the last buffer. Then the
+/// tail (`hw_atl_a0_hw_tx_ring_tail_update`).
+pub fn hw_atl_a0_hw_ring_tx_xmit(hw: &mut AqHw, ring: &mut AqRing, frags: u32) -> AqResult {
+    let first = ring.buff_ring[ring.sw_tail as usize];
+    let mut pkt_len = if first.is_eop && first.is_sop {
+        u32::from(first.len)
+    } else {
+        first.len_pkt
+    };
+    let mut is_gso = false;
+    for _ in 0..frags {
+        let buff = ring.buff_ring[ring.sw_tail as usize];
+        let mut txd = b0ring::TxDesc::default();
+        if buff.is_gso_tcp {
+            txd.ctl |= (u32::from(buff.len_l3) << 31)
+                | (u32::from(buff.len_l2) << 24)
+                | HW_ATL_A0_TXD_CTL_CMD_TCP
+                | HW_ATL_A0_TXD_CTL_DESC_TYPE_TXC;
+            txd.ctl2 |=
+                (buff.mss << 16) | (u32::from(buff.len_l4) << 8) | (u32::from(buff.len_l3) >> 1);
+            pkt_len = pkt_len.wrapping_sub(
+                u32::from(buff.len_l4) + u32::from(buff.len_l3) + u32::from(buff.len_l2),
+            );
+            is_gso = true;
+            if buff.is_ipv6 {
+                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_IPV6;
+            }
+        } else {
+            txd.buf_addr = buff.pa;
+            txd.ctl |= HW_ATL_A0_TXD_CTL_BLEN & (u32::from(buff.len) << 4);
+            txd.ctl |= HW_ATL_A0_TXD_CTL_DESC_TYPE_TXD;
+            // PAY_LEN
+            txd.ctl2 |= HW_ATL_A0_TXD_CTL2_LEN & (pkt_len << 14);
+            if is_gso {
+                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_LSO;
+                txd.ctl2 |= HW_ATL_A0_TXD_CTL2_CTX_EN;
+            }
+            // Tx checksum offloads.
+            if buff.is_ip_cso {
+                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_IPCSO;
+            }
+            if buff.is_udp_cso || buff.is_tcp_cso {
+                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_TUCSO;
+            }
+            if buff.is_eop {
+                txd.ctl |= HW_ATL_A0_TXD_CTL_EOP;
+                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_WB;
+                is_gso = false;
+            }
+        }
+        ring.write_desc(ring.sw_tail, txd.words());
+        ring.sw_tail = ring.next_dx(ring.sw_tail);
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    b0ring::tx_ring_tail_update(hw, ring);
+    hw.err_from_flags()
+}
+
 // ── RX filters (lane filt) ──────────────────────────────────────────
 // `hw_atl_ops_a0` has no L2 (ethertype) or VLAN filter ops: those are
 // NULL in Linux, so the `HwOps` defaults refuse with `-EOPNOTSUPP`.
@@ -527,113 +644,50 @@ pub fn hw_atl_a0_hw_fl3l4_set(hw: &mut AqHw, data: &AqRxFilterL3l4) -> AqResult 
     hw.err_from_flags()
 }
 
-/// `hw_timers_tbl_` of `hw_atl_a0_hw_interrupt_moderation_set`: the RX
-/// throttle per `hw_atl_utils_mbps_2_speed_index` row.
-pub(crate) const HW_ATL_A0_TIMERS_TBL: [u32; 6] = [0x01C, 0x039, 0x039, 0x073, 0x120, 0x1FF];
+/// `hw_atl_a0_hw_qos_set`: descriptor-rate timer (reset 0, limit 0xA),
+/// VM / descriptor / data arbitration RR, TC0's data credit 0xFFF and
+/// weight 0x64, descriptor credit 0x50 and weight 0x1E, TC0 TX buffer
+/// `HW_ATL_A0_TXBUF_MAX` and RX buffer `HW_ATL_A0_RXBUF_MAX` (KiB) with
+/// 66 % / 50 % thresholds, RX XOFF from the requested flow control, and
+/// every 802.1p priority on TC0 (A0 has one TC).
+pub fn hw_atl_a0_hw_qos_set(hw: &mut AqHw) -> AqResult {
+    use crate::hw_atl::b0::tc::buff_threshold;
+    let tc = 0u32;
 
-/// `hw_atl_a0_hw_interrupt_moderation_set`: a fixed `itr` (us) becomes
-/// throttle `0x80000000 | min(AQ_CFG_IRQ_MASK, itr / 2) << 16`; AUTO
-/// takes the speed table (or no throttle while the counter at `0x2A00`
-/// is below the link speed) and re-arms that counter; 0 turns
-/// throttling off. Every ring gets the word, highest first.
-pub fn hw_atl_a0_hw_interrupt_moderation_set(hw: &mut AqHw) -> AqResult {
-    let itr = hw.cfg.itr;
-    let itr_rx = if itr != 0 {
-        if itr != AQ_CFG_INTERRUPT_MODERATION_AUTO {
-            let itr_ = core::cmp::min(AQ_CFG_IRQ_MASK, itr >> 1);
-            0x8000_0000 | (itr_ << 0x10)
-            let n = 0xFFFF & read_reg(hw, 0x0000_2A00);
-            let itr_rx = if n < hw.aq_link_status.mbps {
-                0
-            } else {
-                let speed_index = utils::hw_atl_utils_mbps_2_speed_index(hw.aq_link_status.mbps);
-                0x8000_0000 | (HW_ATL_A0_TIMERS_TBL[speed_index as usize] << 0x10)
-            };
-            write_reg(hw, 0x0000_2A00, 0x4000_0000);
-            write_reg(hw, 0x0000_2A00, 0x8D00_0000);
-            itr_rx
-        }
-    } else {
-        0
-    };
-    for i in (0..HW_ATL_A0_RINGS_MAX).rev() {
-        llh::reg_irq_thr_set(hw, itr_rx, i);
+    // TPS Descriptor rate init.
+    llh::tps_tx_pkt_shed_desc_rate_curr_time_res_set(hw, 0x0);
+    llh::tps_tx_pkt_shed_desc_rate_lim_set(hw, 0xA);
+
+    // TPS VM init.
+    llh::tps_tx_pkt_shed_desc_vm_arb_mode_set(hw, 0);
+
+    // TPS TC credits init.
+    llh::tps_tx_pkt_shed_desc_tc_arb_mode_set(hw, 0);
+    llh::tps_tx_pkt_shed_data_arb_mode_set(hw, 0);
+
+    llh::tps_tx_pkt_shed_tc_data_max_credit_set(hw, 0, 0xFFF);
+    llh::tps_tx_pkt_shed_tc_data_weight_set(hw, 0, 0x64);
+    llh::tps_tx_pkt_shed_desc_tc_max_credit_set(hw, 0, 0x50);
+    llh::tps_tx_pkt_shed_desc_tc_weight_set(hw, 0, 0x1E);
+
+    // Tx buf size.
+    let buff_size = HW_ATL_A0_TXBUF_MAX;
+    llh::tpb_tx_pkt_buff_size_per_tc_set(hw, buff_size, tc);
+    llh::tpb_tx_buff_hi_threshold_per_tc_set(hw, buff_threshold(buff_size, 66), tc);
+    llh::tpb_tx_buff_lo_threshold_per_tc_set(hw, buff_threshold(buff_size, 50), tc);
+
+    // QoS Rx buf size per TC.
+    let is_rx_flow_control = crate::hw::AQ_NIC_FC_RX & hw.cfg.fc.req != 0;
+    let buff_size = HW_ATL_A0_RXBUF_MAX;
+    llh::rpb_rx_pkt_buff_size_per_tc_set(hw, buff_size, tc);
+    llh::rpb_rx_buff_hi_threshold_per_tc_set(hw, buff_threshold(buff_size, 66), tc);
+    llh::rpb_rx_buff_lo_threshold_per_tc_set(hw, buff_threshold(buff_size, 50), tc);
+    llh::rpb_rx_xoff_en_per_tc_set(hw, u32::from(is_rx_flow_control), tc);
+
+    // QoS 802.1p priority -> TC mapping (priorities 7 down to 0).
+    for i_priority in (0..8u32).rev() {
+        llh::rpf_rpb_user_priority_tc_map_set(hw, i_priority, 0);
     }
-}
 
-/// `hw_atl_a0_hw_offload_set`: TX and RX IPv4 header + TCP/UDP checksum
-/// offload on (A0 ignores `NETIF_F_RXCSUM`), LSO on every queue. A0
-/// has no LRO and no `hw_set_offload` op.
-pub fn hw_atl_a0_hw_offload_set(hw: &mut AqHw) -> AqResult {
-    // TX checksums offloads.
-    llh::tpo_ipv4header_crc_offload_en_set(hw, 1);
-    llh::tpo_tcp_udp_crc_offload_en_set(hw, 1);
-    // RX checksums offloads.
-    llh::rpo_ipv4header_crc_offload_en_set(hw, 1);
-    llh::rpo_tcp_udp_crc_offload_en_set(hw, 1);
-    // LSO offloads.
-    llh::tdm_large_send_offload_en_set(hw, 0xFFFF_FFFF);
-    hw.err_from_flags()
-}
-
-/// `hw_atl_a0_hw_ring_tx_xmit`: A0's descriptor builder — a TCP LSO
-/// context (L2/L3/L4 lengths, MSS, IPv6) is the only context A0 knows
-/// (no UDP LSO, no VLAN insertion, no timestamp request); data
-/// descriptors carry PAY_LEN, LSO + context-enable after a context, the
-/// checksum requests, and EOP + writeback on the last buffer. Then the
-/// tail (`hw_atl_a0_hw_tx_ring_tail_update`).
-pub fn hw_atl_a0_hw_ring_tx_xmit(hw: &mut AqHw, ring: &mut AqRing, frags: u32) -> AqResult {
-    let first = ring.buff_ring[ring.sw_tail as usize];
-    let mut pkt_len = if first.is_eop && first.is_sop {
-        u32::from(first.len)
-    } else {
-        first.len_pkt
-    };
-    let mut is_gso = false;
-    for _ in 0..frags {
-        let buff = ring.buff_ring[ring.sw_tail as usize];
-        let mut txd = b0ring::TxDesc::default();
-        if buff.is_gso_tcp {
-            txd.ctl |= (u32::from(buff.len_l3) << 31)
-                | (u32::from(buff.len_l2) << 24)
-                | HW_ATL_A0_TXD_CTL_CMD_TCP
-                | HW_ATL_A0_TXD_CTL_DESC_TYPE_TXC;
-            txd.ctl2 |=
-                (buff.mss << 16) | (u32::from(buff.len_l4) << 8) | (u32::from(buff.len_l3) >> 1);
-            pkt_len = pkt_len.wrapping_sub(
-                u32::from(buff.len_l4) + u32::from(buff.len_l3) + u32::from(buff.len_l2),
-            );
-            is_gso = true;
-            if buff.is_ipv6 {
-                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_IPV6;
-            }
-        } else {
-            txd.buf_addr = buff.pa;
-            txd.ctl |= HW_ATL_A0_TXD_CTL_BLEN & (u32::from(buff.len) << 4);
-            txd.ctl |= HW_ATL_A0_TXD_CTL_DESC_TYPE_TXD;
-            // PAY_LEN
-            txd.ctl2 |= HW_ATL_A0_TXD_CTL2_LEN & (pkt_len << 14);
-            if is_gso {
-                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_LSO;
-                txd.ctl2 |= HW_ATL_A0_TXD_CTL2_CTX_EN;
-            }
-            // Tx checksum offloads.
-            if buff.is_ip_cso {
-                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_IPCSO;
-            }
-            if buff.is_udp_cso || buff.is_tcp_cso {
-                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_TUCSO;
-            }
-            if buff.is_eop {
-                txd.ctl |= HW_ATL_A0_TXD_CTL_EOP;
-                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_WB;
-                is_gso = false;
-            }
-        }
-        ring.write_desc(ring.sw_tail, txd.words());
-        ring.sw_tail = ring.next_dx(ring.sw_tail);
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    b0ring::tx_ring_tail_update(hw, ring);
     hw.err_from_flags()
 }
