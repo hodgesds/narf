@@ -528,7 +528,7 @@ split); a userspace SME (`SecurityConfig::External`) is refused.
 |2 CONNECT|BSSID[6] (zero = any), security u8 (open/PSK/SAE = 0..2), reserved u8, frequency u32 (0 = any), SSID len u8, reserved u8, IE len u16, secret len u16, reserved u16, SSID, IEs, secret (32-byte PMK or SAE password)|
 |3 DISCONNECT|reason u16, reserved u16|
 |4 SCAN_ABORT|empty|
-|5 SET_IFTYPE|iftype u32 (2 station, 6 monitor); a synchronous mode change, refused while associated, scanning, or up; the host records the new type only on acceptance|
+|5 SET_IFTYPE|iftype u32 (2 station, 6 monitor, 8 P2P client; 9 P2P GO and 10 P2P device refused — GO needs the AP owner, DEVICE is a control-only interface); a synchronous mode change, refused while associated, scanning, or up; the host records the new type only on acceptance|
 |6 SET_MONITOR_CHANNEL|frequency u32, width u32, center1 u32, center2 u32 (nl80211 width values); retained while down, capture starts on admin-UP|
 
 The callback's return is acceptance; the outcome is the matching report. The
@@ -536,12 +536,18 @@ shell waits 15 s for `SCAN_DONE`, 20 s for `CONNECT_RESULT` and 3 s for
 `DISCONNECTED`, aborting the scan or withdrawing the connect on timeout.
 Modes are the `WirelessModes` bits (STATION=1, AP=2, MONITOR=4, P2P=8);
 `hw_caps` bits are HT=1, VHT=2, HE=4, EHT=8. Perf class: no hot path
-(control plane only; frames never pass through the host). Monitor capture
-itself stays in the module: the host refuses any explicit MONITOR_FLAGS
-mask, and the module publishes radiotap+MPDU frames to AF_PACKET through
-the `narf_netif_monitor_*` KABI exports (`narf_netif_link_state`,
-`narf_netif_set_link_layer`, `narf_netif_monitor_begin/frame/end`), whose
-kernel-side token enforces the generation / namespace / mode-rebind rules.
+(control plane only; frames never pass through the host). A P2P-capable
+module advertises the P2P mode bit; the host renders the P2P
+device/client/GO interface types and the one built-in interface
+combination (at most two STATION|P2P_CLIENT, one AP|P2P_GO, one P2P_DEVICE,
+three interfaces on one channel), and a P2P client joins as a station role
+whose `CONNECT` carries the P2P network flag into the retained boot owner.
+NoA offload stays unadvertised. Monitor capture itself stays in the module:
+the host refuses any explicit MONITOR_FLAGS mask, and the module publishes
+radiotap+MPDU frames to AF_PACKET through the `narf_netif_monitor_*` KABI exports
+(`narf_netif_link_state`, `narf_netif_set_link_layer`,
+`narf_netif_monitor_begin/frame/end`), whose kernel-side token enforces the
+generation / namespace / mode-rebind rules.
 
 ## USB transfer datapath
 

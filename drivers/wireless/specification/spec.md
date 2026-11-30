@@ -2053,7 +2053,7 @@ services come from `src/platform/`: `kernel.rs` re-exports the kernel crates;
   - `REGISTER_WIPHY` (§4.1) advertises the firmware-reported bands, HT/VHT,
     the built-in eight cipher suites and `PSK_OFFLOAD | SAE_OFFLOAD |
     REPORTS_DISCONNECT`, four scan SSIDs and 600 bytes of scan IEs, with the
-    mode bits STATION and MONITOR.
+    mode bits STATION, MONITOR and P2P.
   - Scan, connect (open, PSK, SAE) and disconnect run the same boot-owner
     entry points and scan/join helpers (`iface_station.rs`) as the built-in
     netdev. A `CONNECT` without a BSSID or frequency takes the strongest
@@ -2088,9 +2088,27 @@ services come from `src/platform/`: `kernel.rs` re-exports the kernel crates;
     Ethernet/IP ingress; a stale token stops publication and retires the
     sniffer. No station port, key, BA, data TX or injection grant follows
     from monitor state.
+- **P2P client** (`iface_module.rs`, the built-in `mt7921.md` "P2P group
+  roles on the physical interface" carried into the `.ko` for the client
+  role only).
+  - The host drives the down-only mode change (`SET_IFTYPE`, station 2 /
+    monitor 6 / P2P client 8) through the `WIFI` family host; P2P GO (9)
+    and P2P device (10) are refused — GO needs the AP owner, DEVICE is a
+    control-only interface, never a mode of this netdev. The host renders
+    the P2P device/client/GO interface types from the P2P mode bit and the
+    one built-in interface combination (at most two STATION|P2P_CLIENT, one
+    AP|P2P_GO, one P2P_DEVICE, three interfaces on one channel); a second
+    interface is refused because the module supports no virtual interfaces.
+  - A P2P client runs the station data path: mac80211 runs it as a STATION
+    vif, so scan, the packet step, key service and TX/RX run unchanged, and
+    the join carries the P2P network flag into the retained boot owner, so
+    the BSS-basic record retargets to `CONNECTION_P2P_CLIENT` exactly as
+    built in. NoA offload stays unadvertised (a remainder); no new event or
+    opcode is needed for P2P — the mode change rides `SET_IFTYPE` and the
+    join rides `CONNECT`.
 - **Parameters.** `.narf_kparams` declares `debug`; `mt76.debug=1` enables
   the routine traces the built-in prints under `mt76.dyndbg=+p`.
-- **Not carried (built-in only).** AP and P2P roles (the AP/P2P owner code
+- **Not carried (built-in only).** AP roles (the AP owner code
   is linked but no authority can be minted); WoW and system PM; scheduled
   scan; roaming; CQM, survey and station statistics; power-save control;
   the association-comeback event; the userspace SME.

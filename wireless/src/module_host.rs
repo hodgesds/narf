@@ -34,7 +34,7 @@
 //! | `CONNECT` | [`encode_connect`] — Open, a PSK/PMK, or an SAE password |
 //! | `DISCONNECT` | reason u16, reserved u16 |
 //! | `SCAN_ABORT` | empty |
-//! | `SET_IFTYPE` | iftype u32 (2 station, 6 monitor); a synchronous mode change, refused while associated, scanning, or up |
+//! | `SET_IFTYPE` | iftype u32 (2 station, 6 monitor, 8 P2P client); a synchronous mode change, refused while associated, scanning, or up; P2P GO (9) and P2P device (10) are refused — GO needs the AP owner, DEVICE is a control-only interface, never a mode of this netdev |
 //! | `SET_MONITOR_CHANNEL` | frequency u32, width u32, center1 u32, center2 u32 (nl80211 width values); retained while down, capture starts on admin-UP |
 //!
 //! The shell advertises the module's SME offloads (`flags`), so nl80211's
@@ -53,6 +53,19 @@
 //! module over the `narf_netif_monitor_*` KABI exports, whose kernel-side
 //! token enforces the generation / namespace / mode-rebind rules.
 //!
+//! A module that advertises P2P (mode bit 8, `mt76.ko`) also answers
+//! `SET_IFTYPE` to P2P client (8), which the module runs as a station role:
+//! the join carries the P2P network flag into the retained boot owner, so
+//! the BSS-basic record retargets to `CONNECTION_P2P_CLIENT` exactly as
+//! built in. The shell renders the P2P device/client/GO interface types
+//! from the mode bit (the trait default) and the one built-in interface
+//! combination (at most two STATION|P2P_CLIENT, one AP|P2P_GO, one
+//! P2P_DEVICE, three interfaces on one channel); a second interface is
+//! refused because the module supports no virtual interfaces, and NoA
+//! offload stays unadvertised (`supports_p2p_go_power_save` is false), so
+//! a NoA request never reaches the module. No new event or opcode is needed
+//! for P2P: the mode change rides `SET_IFTYPE` and the join rides `CONNECT`.
+//!
 //! Lifetime rules (same contract as every `module_wireless::Host`): hosts
 //! are kernel-resident — no hook points into unloadable text. The module's
 //! event callback is stored in the session, invoked only through the bus
@@ -67,7 +80,8 @@ use crate::{
     iface::{HwCaps, WirelessBand, WirelessIfaceInfo, WirelessModes},
     registry,
     scan::{BssInfo, BssSecurity, ScanRequest},
-    AssociateRequest, SecurityConfig, WirelessConfig, WirelessError, WirelessNetIface,
+    AssociateRequest, InterfaceCombination, InterfaceTypeLimit, SecurityConfig, WirelessConfig,
+    WirelessError, WirelessNetIface,
 };
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use async_trait::async_trait;
@@ -105,9 +119,11 @@ pub const EVENT_CONNECT: u32 = 0x02;
 pub const EVENT_DISCONNECT: u32 = 0x03;
 pub const EVENT_SCAN_ABORT: u32 = 0x04;
 /// Synchronous mode change: iftype u32 (`NL80211_IFTYPE_STATION` = 2,
-/// `NL80211_IFTYPE_MONITOR` = 6). The module validates its own state and
-/// switches the netdev's link representation; the shell updates its
-/// `current_iftype` only on acceptance.
+/// `NL80211_IFTYPE_MONITOR` = 6, `NL80211_IFTYPE_P2P_CLIENT` = 8). The module
+/// validates its own state and switches the netdev's link representation;
+/// the shell updates its `current_iftype` only on acceptance. P2P GO (9)
+/// and P2P device (10) are refused by the shell: GO needs the AP owner,
+/// DEVICE is a control-only interface, never a mode of this netdev.
 pub const EVENT_SET_IFTYPE: u32 = 0x05;
 /// Monitor channel selection: frequency u32, width u32, center1 u32,
 /// center2 u32 (little-endian, nl80211 width values). The module validates
@@ -651,16 +667,18 @@ impl WirelessNetIface for ModuleWiphy {
         Err(WirelessError::NotSupported)
     }
 
-    /// Down-only mode change to a role the module carries (station or
-    /// monitor; AP/P2P stay built-in-only). The host refuses an associated
-    /// radio, a pending scan, or an up/carrier netdev before the module
-    /// ever sees the request; the module validates its own state and
-    /// switches the link representation, and the host records the new type
-    /// only on acceptance.
+    /// Down-only mode change to a role the module carries (station, monitor,
+    /// or P2P client; AP/P2P GO stay built-in-only, P2P device is a
+    /// control-only interface, never a mode of this netdev). The host refuses
+    /// an associated radio, a pending scan, or an up/carrier netdev before
+    /// the module ever sees the request; the module validates its own state
+    /// and switches the link representation, and the host records the new
+    /// type only on acceptance.
     fn set_iftype(&self, iftype: u32) -> Result<(), WirelessError> {
         const STATION: u32 = 2;
         const MONITOR: u32 = 6;
-        if !matches!(iftype, STATION | MONITOR) {
+        const P2P_CLIENT: u32 = 8;
+        if !matches!(iftype, STATION | MONITOR | P2P_CLIENT) {
             return Err(WirelessError::NotSupported);
         }
         if iftype == self.current_iftype() {
@@ -692,6 +710,39 @@ impl WirelessNetIface for ModuleWiphy {
         payload.extend_from_slice(&channel.center1_mhz.to_le_bytes());
         payload.extend_from_slice(&channel.center2_mhz.to_le_bytes());
         self.event_mapped(EVENT_SET_MONITOR_CHANNEL, &payload)
+    }
+
+    /// The one built-in interface combination, when the module advertises
+    /// P2P: at most two STATION|P2P_CLIENT, one AP|P2P_GO, one P2P_DEVICE,
+    /// three interfaces on one channel (`Mt76Iface::interface_combinations`,
+    /// Linux `if_comb_chanctx_base` with NARF's single channel context).
+    /// A module without the P2P mode bit keeps the implicit cfg80211
+    /// one-interface-per-iftype combinations (the trait default: empty).
+    fn interface_combinations(&self) -> Vec<InterfaceCombination> {
+        if !self.info.lock().modes.contains(WirelessModes::P2P) {
+            return Vec::new();
+        }
+        alloc::vec![InterfaceCombination {
+            limits: alloc::vec![
+                InterfaceTypeLimit {
+                    max: 2,
+                    iftypes: alloc::vec![2, 8],
+                },
+                InterfaceTypeLimit {
+                    max: 1,
+                    iftypes: alloc::vec![3, 9],
+                },
+                InterfaceTypeLimit {
+                    max: 1,
+                    iftypes: alloc::vec![10],
+                },
+            ],
+            max_interfaces: 3,
+            max_channels: 1,
+            sta_ap_beacon_interval_match: false,
+            beacon_interval_min_gcd: None,
+            radar_detect_widths: None,
+        }]
     }
 }
 
