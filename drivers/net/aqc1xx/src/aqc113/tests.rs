@@ -1280,6 +1280,14 @@ fn smoke_aqc113_multi_instance_cookie_dispatch() -> TestResult {
         names.push(name);
         ctrls.push(ctrl);
     }
+    // The interfaces register down, as in Linux: an admin up runs
+    // ndo_open (the admin pass is applied here rather than awaited).
+    for (ctrl, name) in ctrls.iter().zip(names.iter()) {
+        narf_net::iface::set_link_state(name, true);
+        if crate::netdev::aq_ndev_admin_work(ctrl).is_err() || !crate::netdev::netif_running(ctrl) {
+            return TestResult::Fail("admin up did not open the interface");
+        }
+    }
     // Re-probe keeps the same controllers (same-function dedup).
     let _ = probe_all_pci(&bootstrap_registry_authority());
     for (i, ctrl) in ctrls.iter().enumerate() {

@@ -242,6 +242,13 @@ impl Drop for RtnlGuard<'_> {
     }
 }
 
+
+    }
+}
+
+    }
+}
+
 // SAFETY: every mutable field is an atomic or lives behind an IRQ-safe
 // lock; the register window is `Send + Sync` (`AqMmio`) and the DMA
 // buffers are only touched under the NIC lock.
@@ -1088,6 +1095,10 @@ impl AqNic {
             narf_scheduler::sleep_pumps::run();
             core::hint::spin_loop();
         }
+    }
+
+        {
+        }
         RtnlGuard(&self.rtnl)
     }
 
@@ -1111,6 +1122,8 @@ impl AqNic {
     /// Whether timer / admin work runs as tasks (off for fixtures).
     pub(crate) fn tasks_enabled(&self) -> bool {
         self.timers.load(Ordering::Acquire)
+    }
+
     }
 
     /// Take the NIC lock (see the module header).

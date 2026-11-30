@@ -121,6 +121,7 @@ pub enum NicError {
     /// `-1` (`-EPERM`): the bare `return -1` paths
     /// (`hw_atl_utils_fw_rpc_call` without `ATL_HW_CHIP_MIPS`).
     Perm,
+    /// `-ENODEV` (`dev_open` on a detached device).
     /// Catch-all with a message.
     Other(&'static str),
 }

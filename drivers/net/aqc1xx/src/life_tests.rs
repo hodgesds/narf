@@ -549,3 +549,287 @@ fn smoke_aqc_life_a2_tc_rate_limit() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_a2_tc_rate_limit);
+
+// ── An AQC113 device: MIF boot + shared buffers ────────────────────
+// From hw_atl2_utils.c / hw_atl2_utils_fw.c / hw_atl2_llh_internal.h:
+//   HW_ATL2_MIF_BOOT_REG_ADR 0x3040: host REBOOT request bit 0; the
+//     firmware answers BOOT_STARTED (bit 24) + FW_INIT_COMP_SUCCESS
+//     (bit 31), or + BOOT_CODE_FAILED (bit 28).
+//   HW_ATL2_MCP_HOST_REQ_INT_ADR 0x0F00 (READY bit 0).
+//   Shared IN buffer at 0x12000 (fw_interface_in): mac_address in dwords
+//     2-3, link_control in dword 4 (host mode bits [3:0]: ACTIVE 1,
+//     SHUTDOWN 4).
+//   Shared OUT buffer at 0x13000 (fw_interface_out): transaction_id in
+//     dword 0 (stable when both halves match), version dword 1,
+//     link_status dword 5 (rate [7:4], duplex bit 11), filter_caps
+//     dwords 477-479.
+
+const DEV_MIF_BOOT: u64 = 0x3040;
+const DEV_SH_IN: u64 = 0x12000;
+const DEV_SH_OUT: u64 = 0x13000;
+const DEV_BOOT_STARTED: u32 = 1 << 24;
+const DEV_BOOT_CODE_FAILED: u32 = 1 << 28;
+const DEV_BOOT_COMPLETE: u32 = 1 << 31;
+/// `link_control` host modes.
+const DEV_HOST_MODE_ACTIVE: u32 = 1;
+const DEV_HOST_MODE_SHUTDOWN: u32 = 4;
+/// 2.5G (rate 4 << 4) full duplex (bit 11).
+const DEV_LINK_2G5_FD: u32 = 0x0840;
+
+struct A2Dev {
+    bank: IrqSafeSpinLock<Vec<(u64, u32)>>,
+    sh_in: IrqSafeSpinLock<Vec<u32>>,
+    sh_out: IrqSafeSpinLock<Vec<u32>>,
+    boot_fail: core::sync::atomic::AtomicBool,
+    unplugged: core::sync::atomic::AtomicBool,
+    reboots: core::sync::atomic::AtomicU32,
+}
+
+impl A2Dev {
+    /// A booted AQC113: transaction counter stable at 1, FW 1.0 build
+    /// 0x1234, 2.5G FD link, filter caps (l2 base 2, 38 filters, rslv
+    /// base 5 / count 8), permanent MAC 52:54:00:ab:cd:ef.
+    fn new() -> Arc<Self> {
+        let mut out = alloc::vec![0u32; 512];
+        out[0] = 0x0001_0001;
+        out[1] = 0x1234_0001;
+        out[5] = DEV_LINK_2G5_FD;
+        out[477] = 0x0000_2602;
+        out[479] = 0x0805_0000;
+        let mut sh_in = alloc::vec![0u32; 16];
+        sh_in[2] = 0xAB00_5452;
+        sh_in[3] = 0x0000_EFCD;
+        Arc::new(Self {
+            bank: IrqSafeSpinLock::new(Vec::new()),
+            sh_in: IrqSafeSpinLock::new(sh_in),
+            sh_out: IrqSafeSpinLock::new(out),
+            boot_fail: core::sync::atomic::AtomicBool::new(false),
+            unplugged: core::sync::atomic::AtomicBool::new(false),
+            reboots: core::sync::atomic::AtomicU32::new(0),
+        })
+    }
+    fn host_mode(&self) -> u32 {
+        self.sh_in.lock()[4] & 0xF
+    }
+    fn bank_get(&self, off: u64) -> u32 {
+        self.bank
+            .lock()
+            .iter()
+            .find(|(a, _)| *a == off)
+            .map(|(_, v)| *v)
+            .unwrap_or(0)
+    }
+    fn bank_set(&self, off: u64, value: u32) {
+        let mut bank = self.bank.lock();
+        if let Some(slot) = bank.iter_mut().find(|(a, _)| *a == off) {
+            slot.1 = value;
+        } else {
+            bank.push((off, value));
+        }
+    }
+    fn reboots(&self) -> u32 {
+        self.reboots.load(core::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl RegIo for A2Dev {
+    fn read32(&self, off: u64) -> u32 {
+        if self.unplugged.load(core::sync::atomic::Ordering::Acquire) {
+            return u32::MAX;
+        }
+        if (DEV_SH_IN..DEV_SH_IN + 16 * 4).contains(&off) {
+            return self.sh_in.lock()[((off - DEV_SH_IN) / 4) as usize];
+        }
+        if (DEV_SH_OUT..DEV_SH_OUT + 512 * 4).contains(&off) {
+            return self.sh_out.lock()[((off - DEV_SH_OUT) / 4) as usize];
+        }
+        self.bank_get(off)
+    }
+    fn write32(&self, off: u64, value: u32) {
+        if self.unplugged.load(core::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if (DEV_SH_IN..DEV_SH_IN + 16 * 4).contains(&off) {
+            self.sh_in.lock()[((off - DEV_SH_IN) / 4) as usize] = value;
+            return;
+        }
+        if off == DEV_MIF_BOOT && value & 1 != 0 {
+            self.reboots
+                .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+            let fail = self.boot_fail.load(core::sync::atomic::Ordering::Acquire);
+            self.bank_set(
+                DEV_MIF_BOOT,
+                DEV_BOOT_STARTED
+                    | if fail {
+                        DEV_BOOT_CODE_FAILED
+                    } else {
+                        DEV_BOOT_COMPLETE
+                    },
+            );
+            return;
+        }
+        self.bank_set(off, value);
+    }
+}
+
+/// An AQC113 `AqNic` over `dev` (no PCI function, no tasks, 64-slot
+/// rings), after `aq_nic_cfg_start` + `aq_nic_ndev_init`.
+fn a2_nic(dev: &Arc<A2Dev>) -> Arc<crate::nic::AqNic> {
+    let regs: Arc<dyn RegIo + Send + Sync> = dev.clone();
+    let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x04C0, 0).expect("AQC113 board");
+    let nic = Arc::new(crate::nic::AqNic::new(
+        board,
+        AqHw::new(regs, board.caps),
+        None,
+        1,
+    ));
+    nic.disable_timer_tasks();
+    nic.aq_nic_cfg_start();
+    {
+        let mut g = nic.lock();
+        g.hw.cfg.rxds = 64;
+        g.hw.cfg.txds = 64;
+    }
+    nic.aq_nic_ndev_init();
+    nic
+}
+
+fn rings_allocated(nic: &crate::nic::AqNic) -> bool {
+    nic.with_ring0(true, |r| r.size).is_some()
+}
+
+fn running(nic: &crate::nic::AqNic) -> bool {
+    crate::netdev::netif_running(nic)
+}
+
+fn refuse_send(_: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
+    Err(())
+}
+
+/// Register a stand-in interface for `nic` (fixtures do not publish
+/// through `register_netdev`: no send cookie, no TX pump) and bind the
+/// admin target to it.
+fn bind_iface(nic: &Arc<crate::nic::AqNic>, template: &str) -> alloc::string::String {
+    let name = narf_net::iface::register(template, [0x02, 0, 0, 0, 0x1a, 0x01], refuse_send);
+    nic.ndev.ifname.set(name.clone());
+    crate::netdev::aq_ndev_install_admin_target(nic);
+    name
+}
+
+fn iff_up(name: &str) -> bool {
+    narf_net::iface::lookup(name).is_some_and(|e| e.link_up)
+}
+
+// ── admin up / down ────────────────────────────────────────────────
+
+fn admin_up_down(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>, name: &str) -> TestResult {
+    use crate::netdev::aq_ndev_admin_work;
+    use core::sync::atomic::Ordering;
+    // register_netdevice: down, nothing opened.
+    if iff_up(name) || running(nic) || rings_allocated(nic) {
+        return TestResult::Fail("interface not down after registration");
+    }
+    // Admin UP: the target records IFF_UP; the admin pass runs ndo_open.
+    if !narf_net::iface::set_link_state(name, true) || !nic.admin_up.load(Ordering::Acquire) {
+        return TestResult::Fail("admin UP did not reach the target");
+    }
+    if running(nic) {
+        return TestResult::Fail("the transition opened the device in the caller's context");
+    }
+    let reboots = dev.reboots();
+    if aq_ndev_admin_work(nic).is_err() || !running(nic) || !rings_allocated(nic) {
+        return TestResult::Fail("admin pass did not run aq_ndev_open");
+    }
+    // aq_nic_init: hw_reset reboots the MIF once, link_control ACTIVE.
+    if dev.reboots() != reboots + 1 || dev.host_mode() != DEV_HOST_MODE_ACTIVE {
+        return TestResult::Fail("open did not reboot the firmware into ACTIVE");
+    }
+    // A repeated pass is a no-op.
+    if aq_ndev_admin_work(nic).is_err() || dev.reboots() != reboots + 1 || !running(nic) {
+        return TestResult::Fail("a second admin pass re-opened the device");
+    }
+    // Admin DOWN: ndo_stop = aq_nic_stop + aq_nic_deinit(link down).
+    narf_net::iface::set_link_state(name, false);
+    if nic.admin_up.load(Ordering::Acquire) || !running(nic) {
+        return TestResult::Fail("admin DOWN not recorded, or stopped in the caller");
+    }
+    if aq_ndev_admin_work(nic).is_err()
+        || running(nic)
+        || rings_allocated(nic)
+        || dev.host_mode() != DEV_HOST_MODE_SHUTDOWN
+    {
+        return TestResult::Fail("admin pass did not run aq_ndev_close (FW SHUTDOWN)");
+    }
+    // dev_open failure (firmware reboot fails): no IFF_UP afterwards.
+    dev.boot_fail.store(true, Ordering::Release);
+    narf_net::iface::set_link_state(name, true);
+    let r = aq_ndev_admin_work(nic);
+    dev.boot_fail.store(false, Ordering::Release);
+    if r != Err(crate::hw::NicError::FwFailed) {
+        return TestResult::Fail("a failed open was not reported as -EIO");
+    }
+    if running(nic) || rings_allocated(nic) || iff_up(name) || nic.admin_up.load(Ordering::Acquire)
+    {
+        return TestResult::Fail("a failed open left IFF_UP set or the device running");
+    }
+    // __dev_open on a detached device: -ENODEV, IFF_UP cleared.
+    crate::netdev::netif_device_detach(nic);
+    narf_net::iface::set_link_state(name, true);
+    let r = aq_ndev_admin_work(nic);
+    crate::netdev::netif_device_attach(nic);
+    if r != Err(crate::hw::NicError::NoDevice) || running(nic) || iff_up(name) {
+        return TestResult::Fail("open of a detached device not refused with -ENODEV");
+    }
+    // And back up for real.
+    narf_net::iface::set_link_state(name, true);
+    if aq_ndev_admin_work(nic).is_err() || !running(nic) {
+        return TestResult::Fail("re-open after the failures did not work");
+    }
+    TestResult::Pass
+}
+
+fn smoke_aqc_life_admin_up_down() -> TestResult {
+    let dev = A2Dev::new();
+    let nic = a2_nic(&dev);
+    if nic.aq_nic_ndev_prepare().is_err() {
+        return TestResult::Fail("aq_nic_ndev_prepare failed");
+    }
+    let name = bind_iface(&nic, "aqlife%d");
+    let r = admin_up_down(&dev, &nic, &name);
+    narf_net::iface::set_link_state(&name, false);
+    let _ = crate::netdev::aq_ndev_admin_work(&nic);
+    narf_net::iface::unregister(&name);
+    r
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_admin_up_down);
+
+fn smoke_aqc_life_admin_rebind_keeps_iff_up() -> TestResult {
+    use core::sync::atomic::Ordering;
+    // A re-registered name keeps IFF_UP without a transition; the newly
+    // bound target observes it once and requests the open.
+    let dev = A2Dev::new();
+    let first = a2_nic(&dev);
+    let name = bind_iface(&first, "aqrebind%d");
+    narf_net::iface::set_link_state(&name, true);
+    let second = a2_nic(&dev);
+    second.ndev.ifname.set(name.clone());
+    crate::netdev::aq_ndev_install_admin_target(&second);
+    let observed = second.admin_up.load(Ordering::Acquire);
+    // The new target owns the registration: DOWN reaches it, not the
+    // old receiver.
+    first.admin_up.store(true, Ordering::Release);
+    narf_net::iface::set_link_state(&name, false);
+    let routed = !second.admin_up.load(Ordering::Acquire) && first.admin_up.load(Ordering::Acquire);
+    narf_net::iface::unregister(&name);
+    if !observed {
+        return TestResult::Fail("preserved IFF_UP not observed by the rebound target");
+    }
+    if !routed {
+        return TestResult::Fail("DOWN did not go to the rebound target only");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_life_admin_rebind_keeps_iff_up
+);
