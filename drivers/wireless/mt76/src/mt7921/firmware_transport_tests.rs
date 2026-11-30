@@ -294,6 +294,9 @@ struct Model {
     revoke_on_submit: bool,
     wtbl_stall: bool,
     wtbl_clears: Vec<u8>,
+    /// `frames.len()` when each WTBL clear was issued, to order it
+    /// against the MCU commands around it.
+    wtbl_clear_marks: Vec<usize>,
     clc_result: bool,
     packets: VecDeque<Vec<u8>>,
     scan_stall: bool,
@@ -462,6 +465,7 @@ impl Model {
             revoke_on_submit: false,
             wtbl_stall: false,
             wtbl_clears: Vec::new(),
+            wtbl_clear_marks: Vec::new(),
             clc_result: false,
             packets: VecDeque::new(),
             scan_stall: false,
@@ -1110,6 +1114,7 @@ impl Backend for Model {
         }
         self.check()?;
         self.wtbl_clears.push(index);
+        self.wtbl_clear_marks.push(self.frames.len());
         Ok(())
     }
     fn wtbl_idle(&mut self) -> Result<bool, Error> {

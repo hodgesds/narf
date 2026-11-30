@@ -58,6 +58,47 @@ fn note_link_loss(peer: [u8; 6], why: &str, reason: u16, from_ap: bool) {
     );
 }
 
+/// The closing Deauthentication `ieee80211_send_deauth_disassoc` builds
+/// (`ieee80211_mgd_deauth` / `ieee80211_set_disassoc`): to and from the AP,
+/// with `reason`; the Protected bit marks a PMF frame the hardware
+/// encrypts under the still-installed PTK.
+fn closing_deauth(peer: [u8; 6], own: [u8; 6], reason: u16, protect: bool) -> [u8; 26] {
+    let mut deauth = [0u8; 26];
+    deauth[0] = 0xc0;
+    deauth[1] = if protect { 0x40 } else { 0 };
+    deauth[4..10].copy_from_slice(&peer);
+    deauth[10..16].copy_from_slice(&own);
+    deauth[16..22].copy_from_slice(&peer);
+    deauth[24..26].copy_from_slice(&reason.to_le_bytes());
+    deauth
+}
+
+/// The firmware reported no JOIN grant for the closing Deauthentication
+/// (`drv_mgd_prepare_tx` has no failure path in mac80211): the frame still
+/// goes out, and this names the missing grant should the AP miss it.
+#[cold]
+#[inline(never)]
+fn note_closing_without_grant(frequency_mhz: u32) {
+    use core::fmt::Write;
+    let _ = writeln!(
+        crate::platform::Console,
+        "mt76: no join grant at {frequency_mhz} MHz for the closing deauthentication; sending it anyway"
+    );
+}
+
+/// The closing Deauthentication is not sent: the policy no longer permits
+/// TX on the operating channel (or the device is gone). The AP learns of
+/// the leave only from its own inactivity timer.
+#[cold]
+#[inline(never)]
+fn note_closing_not_sent(channel: u8, error: Error) {
+    use core::fmt::Write;
+    let _ = writeln!(
+        crate::platform::Console,
+        "mt76: closing deauthentication not sent on channel {channel}: TX not permitted ({error:?})"
+    );
+}
+
 /// `%pM`.
 pub(super) struct Mac(pub(super) [u8; 6]);
 impl core::fmt::Display for Mac {
@@ -3467,9 +3508,7 @@ impl<B: Backend> Session<B> {
     /// power type unset). Any failure here leaves the owner Failed, and so
     /// for recovery, exactly as an unanswered teardown always did.
     async fn leave_failed_join(&mut self, bss: &ScanBss, join: FailedJoin) -> Result<(), Error> {
-        let link = self.station.link;
         let peer = bss.bssid;
-        self.stop_beacon_monitor().await?;
         let keys = join.installed_ptk;
         let protect = join.protect_teardown;
         self.close_own_receive_capture();
@@ -3486,34 +3525,108 @@ impl<B: Backend> Session<B> {
         if join.associated {
             // WLAN_REASON_4WAY_HANDSHAKE_TIMEOUT for an unanswered handshake.
             let reason: u16 = if join.error == Error::Timeout { 15 } else { 1 };
-            let mut deauth = vec![0u8; 26];
-            deauth[0] = 0xc0;
-            deauth[1] = if protect { 0x40 } else { 0 };
-            deauth[4..10].copy_from_slice(&peer);
-            deauth[10..16].copy_from_slice(&join.info.capabilities.mac);
-            deauth[16..22].copy_from_slice(&peer);
-            deauth[24..26].copy_from_slice(&reason.to_le_bytes());
-            if join
-                .permission
-                .is_some_and(|permission| self.backend.check_tx_permission(permission).is_ok())
-            {
-                match self
-                    .transmit_management(&deauth, u16::from(link.peer()))
-                    .await
-                {
-                    Ok(_) | Err(Error::Rejected(_)) => {}
-                    Err(error) => return Err(error),
-                }
+            let deauth = closing_deauth(peer, join.info.capabilities.mac, reason, protect);
+            if let Some(permission) = join.permission {
+                self.send_closing_deauth(
+                    &deauth,
+                    permission,
+                    bss.channel,
+                    crate::mt7921::mlo::is_connac3(join.info),
+                )
+                .await?;
             }
         }
-        if crate::mt7921::mlo::is_connac3(join.info) {
-            // UNI teardown: per-WCID KEY_V3 removals, the UNI
-            // station remove (REMOVE + MLD_OFF), then one
-            // BSS-disable record. The retained BSS SEC is required
-            // — failing closed when it is missing rather than
-            // guessing the SEC. No BMC station record exists on
-            // UNI, so the group disconnect is skipped, and HE rides
-            // the disable record with the color cleared.
+        self.remove_station_firmware(join.info, peer, Some(bss.clone()), keys, join.he)
+            .await?;
+        self.set_station_edca(crate::mt7921::association::wmm::legacy_parameters(), false)
+            .await?;
+
+        if join.permission.is_some_and(|p| p.six.is_some()) {
+            self.program_6ghz_power_type(join.info, crate::mt7921::six_ghz::MT_AP_UNSET)
+                .await?;
+        }
+        self.backend.check()
+    }
+
+    /// `ieee80211_set_disassoc(..., tx = true)` after its queue flush:
+    /// `drv_mgd_prepare_tx` (`mt7925_mgd_prepare_tx`: a JOIN grant on the
+    /// operating channel, the grant each MLME try renews), the closing
+    /// Deauthentication, the flush that waits for its TX status, then
+    /// `drv_mgd_complete_tx` (`mt7925_abort_roc`). `permission` is the
+    /// one-shot closing grant: a policy that no longer permits TX on the
+    /// channel sends nothing. `drv_mgd_prepare_tx` returns nothing in Linux,
+    /// so a grant the firmware never reports does not hold the frame back.
+    async fn send_closing_deauth(
+        &mut self,
+        deauth: &[u8],
+        permission: crate::mt7921::association::TxPermission,
+        channel: u8,
+        grant: bool,
+    ) -> Result<(), Error> {
+        let check = move |session: &mut Self| session.backend.check_tx_permission(permission);
+        if let Err(error) = check(self) {
+            note_closing_not_sent(channel, error);
+            return Ok(());
+        }
+        let mut roc = None;
+        let frequency = permission
+            .band()
+            .and_then(|band| crate::mt7921::channel::frequency_in(band, channel));
+        if let (true, Some(frequency_mhz)) = (grant, frequency) {
+            match self
+                .acquire_join_roc_under(&mut roc, frequency_mhz, JOIN_ROC_MS, check)
+                .await
+            {
+                Ok(()) => {}
+                Err(Error::Authority) => return self.abort_join_roc(&mut roc).await,
+                Err(Error::Timeout) => note_closing_without_grant(frequency_mhz),
+                Err(error) => return Err(error),
+            }
+        }
+        let sent = if check(self).is_ok() {
+            self.transmit_management(deauth, u16::from(self.station.link.peer()))
+                .await
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        let completed = self.abort_join_roc(&mut roc).await;
+        match sent {
+            Ok(()) | Err(Error::Rejected(_)) => completed,
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The firmware half of removing the AP station, after its closing
+    /// Deauthentication: mac80211 `sta_info_flush` (`ieee80211_free_sta_keys`,
+    /// then `drv_sta_state(NONE -> NOTEXIST)`), then `BSS_CHANGED_ASSOC`.
+    ///
+    /// - MT7925: `mt7925_set_key(DISABLE_KEY)` per key (KEY_V3 removals);
+    ///   `mt7925_mac_sta_remove_links` disables the BSS before the STA_REC
+    ///   ("clean up bss before starec"); `mt7925_mac_link_sta_remove` then
+    ///   removes the STA_REC (REMOVE + MLD_OFF), clears the peer WCID's
+    ///   admission counters (`mt7925_mac_wtbl_update(ADM_COUNT_CLEAR)`) and,
+    ///   for a non-MLD station, sends `mt7925_mcu_add_bss_info(false)` once
+    ///   more. No BMC STA_REC exists on UNI.
+    /// - MT7921: key removals; `mt7921_mac_sta_remove` removes the peer
+    ///   (and NARF's group) STA_REC, clears the ADM counters
+    ///   (`mt7921_mac_wtbl_update`), then `mt76_connac_mcu_uni_add_bss(enable
+    ///   = false)` with its HE request.
+    ///
+    /// Both then stop beacon monitoring (`vif_cfg_changed(BSS_CHANGED_ASSOC)`
+    /// -> `mt79xx_mcu_set_beacon_filter(false)`), which mac80211 notifies
+    /// only after the AP station is flushed. No cleanup ACK is optional:
+    /// uncertainty cannot become a reusable ready radio.
+    async fn remove_station_firmware(
+        &mut self,
+        info: super::RadioInfo,
+        peer: [u8; 6],
+        bss: Option<ScanBss>,
+        keys: bool,
+        he: Option<crate::mt7921::he::Profile>,
+    ) -> Result<(), Error> {
+        let link = self.station.link;
+        if crate::mt7921::mlo::is_connac3(info) {
             if keys {
                 for wcid in [link.peer(), link.bmc()] {
                     let record =
@@ -3521,21 +3634,36 @@ impl<B: Backend> Session<B> {
                     self.exchange(Command::Unified { id: 3 }, &record).await?;
                 }
             }
+            // The retained BSS SEC is required: fail closed when it is
+            // missing rather than guess it. HE rides the disable record with
+            // the color cleared.
+            let disable = match &bss {
+                Some(bss) => {
+                    let sec = self.station.bss_sec.ok_or(Error::Bounds)?;
+                    let mut record = crate::mt7921::mlo::uni_bss_disable(
+                        link,
+                        bss,
+                        sec,
+                        he.map(|he| he.uni_bss_he(false)),
+                        info.capabilities.mac,
+                        false,
+                        link.bss(),
+                    )
+                    .map_err(|_| Error::Bounds)?;
+                    self.bind_station_bss(&mut record)?;
+                    Some(record)
+                }
+                None => None,
+            };
+            if let Some(record) = &disable {
+                self.exchange(Command::Unified { id: 2 }, record).await?;
+            }
             let record = crate::mt7921::association::sta_remove_uni_record(link);
             self.exchange(Command::Unified { id: 3 }, &record).await?;
-            let sec = self.station.bss_sec.ok_or(Error::Bounds)?;
-            let mut record = crate::mt7921::mlo::uni_bss_disable(
-                link,
-                bss,
-                sec,
-                join.he.map(|he| he.uni_bss_he(false)),
-                join.info.capabilities.mac,
-                false,
-                link.bss(),
-            )
-            .map_err(|_| Error::Bounds)?;
-            self.bind_station_bss(&mut record)?;
-            self.exchange(Command::Unified { id: 2 }, &record).await?;
+            self.clear_peer_admission().await?;
+            if let Some(record) = &disable {
+                self.exchange(Command::Unified { id: 2 }, record).await?;
+            }
         } else {
             if keys {
                 for wcid in [link.peer(), link.bmc()] {
@@ -3550,26 +3678,35 @@ impl<B: Backend> Session<B> {
             ] {
                 self.exchange(Command::Unified { id: 3 }, &record).await?;
             }
-            let mut record = crate::mt7921::association::bss_record_qos_on(link, bss, false, false)
-                .map_err(|_| Error::Bounds)?;
-            self.bind_station_bss(&mut record)?;
-            self.exchange(Command::Unified { id: 2 }, &record).await?;
-            if let Some(he) = join.he {
-                self.exchange(
-                    Command::Unified { id: 2 },
-                    &crate::mt7921::vif_slots::on_bss(link.vif(), he.bss(false)),
-                )
-                .await?;
+            self.clear_peer_admission().await?;
+            if let Some(bss) = &bss {
+                let mut record =
+                    crate::mt7921::association::bss_record_qos_on(link, bss, false, false)
+                        .map_err(|_| Error::Bounds)?;
+                self.bind_station_bss(&mut record)?;
+                self.exchange(Command::Unified { id: 2 }, &record).await?;
+                // mt76_connac_mcu_uni_add_bss(enable = false) still sends the
+                // HE request while he_support is set, with BSS color disabled.
+                if let Some(he) = he {
+                    self.exchange(
+                        Command::Unified { id: 2 },
+                        &crate::mt7921::vif_slots::on_bss(link.vif(), he.bss(false)),
+                    )
+                    .await?;
+                }
             }
         }
-        self.set_station_edca(crate::mt7921::association::wmm::legacy_parameters(), false)
-            .await?;
+        self.stop_beacon_monitor().await
+    }
 
-        if join.permission.is_some_and(|p| p.six.is_some()) {
-            self.program_6ghz_power_type(join.info, crate::mt7921::six_ghz::MT_AP_UNSET)
-                .await?;
-        }
-        self.backend.check()
+    /// `mt79xx_mac_wtbl_update(dev, wcid, MT_WTBL_UPDATE_ADM_COUNT_CLEAR)`
+    /// for the removed peer WCID, polled idle as `mt76_poll(..., 5000)`.
+    async fn clear_peer_admission(&mut self) -> Result<(), Error> {
+        self.backend.clear_wtbl(self.station.link.peer())?;
+        self.wait(5, |backend| {
+            backend.wtbl_idle().map(|idle| idle.then_some(()))
+        })
+        .await
     }
 
     pub(super) async fn disassociate_station(&mut self) -> Result<(), Error> {
@@ -3620,11 +3757,12 @@ impl<B: Backend> Session<B> {
         // Deauthentication; a local decision sends it as mac80211's
         // `ieee80211_set_disassoc(..., tx = true)` does.
         let peer_lost = self.station.peer_lost && self.station.loss.is_none_or(|loss| loss.from_ap);
+        let bss = self.station.bss.clone();
         self.stage(Stage::StaRecord);
         let result = async {
-            self.stop_beacon_monitor().await?;
-            // Drain the device FIFO; the other owner's entries are
-            // credited to it, never consumed as this owner's.
+            // Drain the device FIFO (`ieee80211_flush_queues`); the other
+            // owner's entries are credited to it, never consumed as this
+            // owner's. Nothing is sent before every queued packet retires.
             while !self.data_pending.is_empty() {
                 let completion = self
                     .wait(TIMEOUT_MS, |backend| backend.management_complete())
@@ -3634,104 +3772,28 @@ impl<B: Backend> Session<B> {
             self.retire_transmit_ba(false).await?;
             self.retire_receive_ba(peer).await?;
             if !peer_lost {
-                let mut deauth = vec![0u8; 26];
-                deauth[0] = 0xc0;
-                deauth[1] = if protect_deauth { 0x40 } else { 0 };
-                deauth[4..10].copy_from_slice(&peer);
-                deauth[10..16].copy_from_slice(&info.capabilities.mac);
-                deauth[16..22].copy_from_slice(&peer);
                 let reason = self
                     .station
                     .loss
                     .filter(|loss| !loss.from_ap)
-                    .map_or(3, |loss| loss.reason);
-                deauth[24..26].copy_from_slice(&reason.to_le_bytes());
+                    .map_or(WLAN_REASON_DEAUTH_LEAVING, |loss| loss.reason);
+                let deauth = closing_deauth(peer, info.capabilities.mac, reason, protect_deauth);
                 // A leave the policy no longer permits to transmit on (a
                 // regulatory change) goes without its Deauthentication.
-                let permitted = closing_permission
-                    .is_some_and(|permission| self.backend.check_tx_permission(permission).is_ok());
-                if permitted {
-                    match self
-                        .transmit_management(&deauth, u16::from(self.station.link.peer()))
-                        .await
-                    {
-                        Ok(_) | Err(Error::Rejected(_)) => {}
-                        Err(error) => return Err(error),
-                    }
+                if let Some(permission) = closing_permission {
+                    let channel = bss.as_ref().map_or(0, |bss| bss.channel);
+                    self.send_closing_deauth(
+                        &deauth,
+                        permission,
+                        channel,
+                        crate::mt7921::mlo::is_connac3(info),
+                    )
+                    .await?;
                 }
                 self.backend.check()?;
             }
-            // Retire keys before removing the station WCIDs. No cleanup ACK
-            // is optional: uncertainty cannot become a reusable ready radio.
-            let link = self.station.link;
-            if crate::mt7921::mlo::is_connac3(info) {
-                // UNI teardown, as in `leave_failed_join`: per-WCID
-                // KEY_V3 removals, the UNI station remove, then one
-                // BSS-disable record with the retained SEC. No BMC
-                // station record exists on UNI.
-                if secure {
-                    for wcid in [link.peer(), link.bmc()] {
-                        let record = crate::mt7921::association::JoinPlan::key_remove_uni_on(
-                            link, wcid, peer,
-                        );
-                        self.exchange(Command::Unified { id: 3 }, &record).await?;
-                    }
-                }
-                let record = crate::mt7921::association::sta_remove_uni_record(link);
-                self.exchange(Command::Unified { id: 3 }, &record).await?;
-                if let Some(bss) = &self.station.bss {
-                    let sec = self.station.bss_sec.ok_or(Error::Bounds)?;
-                    let mut record = crate::mt7921::mlo::uni_bss_disable(
-                        link,
-                        bss,
-                        sec,
-                        had_he.map(|he| he.uni_bss_he(false)),
-                        info.capabilities.mac,
-                        false,
-                        link.bss(),
-                    )
-                    .map_err(|_| Error::Bounds)?;
-                    self.bind_station_bss(&mut record)?;
-                    self.exchange(Command::Unified { id: 2 }, &record).await?;
-                }
-            } else {
-                if secure {
-                    for wcid in [link.peer(), link.bmc()] {
-                        let record = crate::mt7921::association::key_record_on(link, wcid, 0, None)
-                            .map_err(|_| Error::Bounds)?;
-                        self.exchange(Command::Unified { id: 3 }, &record).await?;
-                    }
-                }
-                for record in [
-                    disconnect_record_on(link, peer),
-                    crate::mt7921::association::group_disconnect_record_on(link),
-                ] {
-                    self.exchange(Command::Unified { id: 3 }, &record).await?;
-                }
-                if let Some(bss) = &self.station.bss {
-                    let mut record = crate::mt7921::association::bss_record_qos_on(
-                        self.station.link,
-                        bss,
-                        false,
-                        false,
-                    )
-                    .map_err(|_| Error::Bounds)?;
-                    self.bind_station_bss(&mut record)?;
-                    self.exchange(Command::Unified { id: 2 }, &record).await?;
-                    // mt76_connac_mcu_uni_add_bss(enable = false) still sends the
-                    // HE request while he_support is set, with BSS color disabled.
-                    if let Some(he) = had_he {
-                        self.exchange(
-                            Command::Unified { id: 2 },
-                            &crate::mt7921::vif_slots::on_bss(
-                                self.station.link.vif(),
-                                he.bss(false),
-                            ),
-                        )
-                        .await?;
-                    }
-                }
-            }
+            self.remove_station_firmware(info, peer, bss, secure, had_he)
+                .await?;
             if had_wmm {
                 self.set_station_edca(crate::mt7921::association::wmm::legacy_parameters(), false)
                     .await?;

@@ -515,6 +515,76 @@ kernel_test_in!(
     mt76_mt7925_uni_station_join_records
 );
 
+/// MT7925 station teardown in Linux order: `ieee80211_set_disassoc` sends
+/// the closing Deauthentication while keys and peer still exist; then
+/// `sta_info_flush` removes the keys (`mt7925_set_key` DISABLE, one KEY_V3
+/// per WCID) and `mt7925_mac_sta_remove_links` disables the BSS before the
+/// STA_REC ("clean up bss before starec"), removes the STA_REC (REMOVE +
+/// MLD_OFF), clears the peer WCID's admission counters
+/// (`mt7925_mac_wtbl_update(ADM_COUNT_CLEAR)`) and, non-MLD, disables the
+/// BSS again; `BSS_CHANGED_ASSOC` then stops beacon monitoring and
+/// `BSS_CHANGED_QOS` restores the default EDCA. No peer WCID with an
+/// installed cipher survives into the next join.
+fn uni_teardown_order() -> Result<(), &'static str> {
+    let (mut s, b, p) = prepared80_with(true, 0x7925, false);
+    if super::vht_tests::join(&mut s, &b, p, true) != Ok(42) {
+        return Err("native UNI association");
+    }
+    let before = s.backend.frames.len();
+    let marks = s.backend.wtbl_clear_marks.len();
+    run(s.disassociate_station()).map_err(|_| "UNI teardown")?;
+    let frames = &s.backend.frames;
+    let at = |wanted: &dyn Fn(&[u8]) -> bool| -> Vec<usize> {
+        (before..frames.len())
+            .filter(|&i| wanted(&frames[i].1))
+            .collect()
+    };
+    let ce = |id: u8| move |f: &[u8]| f.len() >= 64 && f[36] == id && f[37] == 0xa0;
+    let deauth = at(&|f| f.len() == 26 && f[0] == 0xc0);
+    let keys = at(&|f| super::vht_tests::record(f, 0x27).is_some());
+    let bss = at(&|f| record_bss(f, 0).is_some());
+    let remove = at(&|f| {
+        super::vht_tests::record(f, 0x25).is_some() && super::vht_tests::record(f, 0x23).is_some()
+    });
+    let beacon = at(&ce(0x17));
+    let edca = at(&ce(0x1d));
+    let clears = &s.backend.wtbl_clear_marks[marks..];
+    if deauth.len() != 1
+        || keys.len() != 2
+        || bss.len() != 2
+        || remove.len() != 1
+        || beacon.len() != 1
+        || edca.len() != 1
+    {
+        return Err("UNI teardown record counts");
+    }
+    if !(deauth[0] < keys[0]
+        && keys[1] < bss[0]
+        && bss[0] < remove[0]
+        && remove[0] < bss[1]
+        && bss[1] < beacon[0]
+        && beacon[0] < edca[0])
+    {
+        return Err("UNI teardown is not keys, BSS, STA_REC, BSS, beacon filter, EDCA");
+    }
+    // The ADM clear of the peer WCID sits between the STA_REC remove and
+    // the second BSS disable.
+    if clears != [remove[0] + 1] || s.backend.wtbl_clears.last() != Some(&1) {
+        return Err("UNI teardown did not clear the peer WCID's admission counters");
+    }
+    if !matches!(s.state, State::ScanReady(_)) || s.station.security.is_some() {
+        return Err("UNI teardown state");
+    }
+    Ok(())
+}
+fn mt76_mt7925_station_teardown_follows_linux_order() -> TestResult {
+    uni_teardown_order().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921",
+    mt76_mt7925_station_teardown_follows_linux_order
+);
+
 fn native160() -> Result<(), &'static str> {
     let (mut s, b, p) = prepared160(true);
     if p.native_width() != 3 {

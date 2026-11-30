@@ -158,11 +158,17 @@ impl<B: Backend> Session<B> {
         Ok(())
     }
 
+    /// Part of the association's publication: like every other join
+    /// command, each earns fresh station TX authority after its wait, so a
+    /// policy lost while one is in flight publishes nothing further.
     pub(super) async fn start_beacon_monitor(&mut self, timing: Timing) -> Result<(), Error> {
         let bss = self.station.link.bss();
+        self.check_station_tx()?;
         self.program_beacon_timing(timing).await?;
+        self.check_station_tx()?;
         self.backend.beacon_monitor().set(bss, true);
-        self.set_other_beacon_filter(true).await
+        self.set_other_beacon_filter(true).await?;
+        self.check_station_tx()
     }
     pub(super) async fn stop_beacon_monitor(&mut self) -> Result<(), Error> {
         let bss = self.station.link.bss();

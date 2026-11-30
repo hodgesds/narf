@@ -556,6 +556,21 @@ impl<B: Backend> Session<B> {
         frequency_mhz: u32,
         duration_ms: u32,
     ) -> Result<(), Error> {
+        self.acquire_join_roc_under(active, frequency_mhz, duration_ms, Self::check_station_tx)
+            .await
+    }
+
+    /// [`Self::acquire_join_roc`] under an explicit TX authority `check`.
+    /// The closing Deauthentication's grant (`ieee80211_set_disassoc` ->
+    /// `drv_mgd_prepare_tx`) runs after the station's own grant is retired
+    /// and checks the one-shot closing permission instead.
+    pub(in crate::mt7921::firmware_transport) async fn acquire_join_roc_under(
+        &mut self,
+        active: &mut Option<JoinRoc>,
+        frequency_mhz: u32,
+        duration_ms: u32,
+        check: impl Fn(&mut Self) -> Result<(), Error> + Copy,
+    ) -> Result<(), Error> {
         if !self.firmware.connac3 && !self.firmware.cnm_capability()? {
             return Ok(());
         }
@@ -563,7 +578,7 @@ impl<B: Backend> Session<B> {
         if !self.firmware.connac3 {
             self.confirm_command_progress().await?;
         }
-        self.check_station_tx()?;
+        check(self)?;
         let token = self.p2p_next;
         self.p2p_next = if token == u8::MAX { 1 } else { token + 1 };
         let bss = self.station.link.vif().index();
@@ -572,7 +587,9 @@ impl<B: Backend> Session<B> {
             id: p2p_wire::UNIFIED_ROC,
         };
         if self.firmware.connac3 {
-            self.exchange_station(command, &request.acquire()).await?;
+            check(self)?;
+            self.exchange(command, &request.acquire()).await?;
+            check(self)?;
         } else {
             self.notify(command, &request.acquire()).await?;
         }
@@ -581,9 +598,7 @@ impl<B: Backend> Session<B> {
             request,
             until_ns: 0,
         });
-        let event = self
-            .wait_roc_grant(bss, request.token(), Self::check_station_tx)
-            .await?;
+        let event = self.wait_roc_grant(bss, request.token(), check).await?;
         self.events.retain(|event| !roc_ack(event));
         let (granted_ms, radio) = request.grant_for_radio(&event[36..], self.firmware.connac3)?;
         if self.firmware.connac3 {
@@ -601,7 +616,7 @@ impl<B: Backend> Session<B> {
                 .now_ns()
                 .saturating_add(u64::from(granted_ms) * 1_000_000),
         });
-        self.check_station_tx()
+        check(self)
     }
 
     /// Release an active CNM join grant (`UNI_ROC_ABORT`), mirroring Linux
