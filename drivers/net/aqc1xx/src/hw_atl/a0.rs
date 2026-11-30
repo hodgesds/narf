@@ -9,9 +9,10 @@
 
 #![allow(dead_code)]
 
+use crate::hw::{read_reg, write_reg};
 use crate::hw::{
     AqHw, AqHwCaps, AqResult, AqRssParameters, AqRxFilterL3l4, AqStats, FwOps, FwState, HwOp,
-    HwOps, NicError, RegIo, AQ_HW_MC_MAX, IFF_BROADCAST, IFF_MULTICAST, IFF_PROMISC,
+    HwOps, NicError, RegIo, AQ_HW_MC_MAX, IFF_BROADCAST, IFF_MULTICAST, IFF_PROMISC, AQ_CFG_INTERRUPT_MODERATION_AUTO, AQ_CFG_IRQ_MASK,
 };
 use crate::hw_atl::b0::ring::{RxdWb, RXD_WB_DD};
 use crate::hw_atl::b0::{
@@ -410,10 +411,8 @@ impl HwOps for HwAtlA0 {
     fn hw_filter_l3l4_set(&self, hw: &mut AqHw, data: &AqRxFilterL3l4) -> AqResult {
         hw_atl_a0_hw_fl3l4_set(hw, data)
     }
-    /// `hw_atl_a0_hw_interrupt_moderation_set`.
-    // PORT(data).
-    fn hw_interrupt_moderation_set(&self, _hw: &mut AqHw) -> AqResult {
-        Ok(())
+    fn hw_interrupt_moderation_set(&self, hw: &mut AqHw) -> AqResult {
+        hw_atl_a0_hw_interrupt_moderation_set(hw)
     }
     /// `hw_atl_a0_hw_rss_set`.
     // PORT(data).
@@ -524,4 +523,38 @@ pub fn hw_atl_a0_hw_fl3l4_set(hw: &mut AqHw, data: &AqRxFilterL3l4) -> AqResult 
     llh::rpfl3l4_cmd_set(hw, location, data.cmd);
 
     hw.err_from_flags()
+}
+
+/// `hw_timers_tbl_` of `hw_atl_a0_hw_interrupt_moderation_set`: the RX
+/// throttle per `hw_atl_utils_mbps_2_speed_index` row.
+pub(crate) const HW_ATL_A0_TIMERS_TBL: [u32; 6] = [0x01C, 0x039, 0x039, 0x073, 0x120, 0x1FF];
+
+/// `hw_atl_a0_hw_interrupt_moderation_set`: a fixed `itr` (us) becomes
+/// throttle `0x80000000 | min(AQ_CFG_IRQ_MASK, itr / 2) << 16`; AUTO
+/// takes the speed table (or no throttle while the counter at `0x2A00`
+/// is below the link speed) and re-arms that counter; 0 turns
+/// throttling off. Every ring gets the word, highest first.
+pub fn hw_atl_a0_hw_interrupt_moderation_set(hw: &mut AqHw) -> AqResult {
+    let itr = hw.cfg.itr;
+    let itr_rx = if itr != 0 {
+        if itr != AQ_CFG_INTERRUPT_MODERATION_AUTO {
+            let itr_ = core::cmp::min(AQ_CFG_IRQ_MASK, itr >> 1);
+            0x8000_0000 | (itr_ << 0x10)
+            let n = 0xFFFF & read_reg(hw, 0x0000_2A00);
+            let itr_rx = if n < hw.aq_link_status.mbps {
+                0
+            } else {
+                let speed_index = utils::hw_atl_utils_mbps_2_speed_index(hw.aq_link_status.mbps);
+                0x8000_0000 | (HW_ATL_A0_TIMERS_TBL[speed_index as usize] << 0x10)
+            };
+            write_reg(hw, 0x0000_2A00, 0x4000_0000);
+            write_reg(hw, 0x0000_2A00, 0x8D00_0000);
+            itr_rx
+        }
+    } else {
+        0
+    };
+    for i in (0..HW_ATL_A0_RINGS_MAX).rev() {
+        llh::reg_irq_thr_set(hw, itr_rx, i);
+    }
 }
