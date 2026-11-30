@@ -569,8 +569,23 @@ impl AqRing {
         &mut self,
         features: u64,
         work_done: &mut i32,
+        budget: i32,
+        out: &mut Vec<AqRxFrame>,
+    ) -> AqResult {
+        self.rx_clean_ts(features, work_done, budget, out, None)
+    }
+
+    /// [`AqRing::rx_clean`] with Linux's PTP-ring step (lane ptp): on the
+    /// PTP RX ring `extract_ts` (`aq_ptp_extract_ts`) returns the
+    /// timestamp-trailer length to strip from the frame and, when that
+    /// is nonzero, its hardware timestamp (`skb_hwtstamps`).
+    pub(crate) fn rx_clean_ts(
+        &mut self,
+        features: u64,
+        work_done: &mut i32,
         mut budget: i32,
         out: &mut Vec<AqRxFrame>,
+        mut extract_ts: Option<&mut dyn FnMut(&[u8]) -> (u16, u64)>,
     ) -> AqResult {
         while self.sw_head != self.hw_head && budget > 0 {
             let head = self.sw_head;
@@ -618,8 +633,19 @@ impl AqRing {
                 self.stats.rx.errors += 1;
                 continue;
             }
-            let data = self.copy_from_slot(head, usize::from(buff.len));
+            let mut data = self.copy_from_slot(head, usize::from(buff.len));
+            let mut hwtstamp = None;
+            if self.is_ptp {
+                if let Some(extract) = extract_ts.as_mut() {
+                    let (trailer, ts) = extract(&data);
+                    if trailer > 0 {
+                        hwtstamp = Some(ts);
+                    }
+                    data.truncate(data.len().saturating_sub(usize::from(trailer)));
+                }
+            }
             let mut meta = self.rx_checksum(features, &buff);
+            meta.timestamp_ns = hwtstamp;
             // __vlan_hwaccel_put_tag for a stripped tag.
             if buff.is_vlan {
                 meta.vlan_tag = Some(buff.vlan_rx_tag);
