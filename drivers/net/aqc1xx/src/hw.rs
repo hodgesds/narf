@@ -46,6 +46,7 @@ use crate::ring::{AqRing, AqRingParam};
 
 /// Linux errno values the Atlantic code paths return (positive, the
 /// NARF `Err(95)` convention).
+pub const EPERM: i32 = 1;
 pub const EIO: i32 = 5;
 pub const ENXIO: i32 = 6;
 pub const ENOMEM: i32 = 12;
@@ -113,6 +114,13 @@ pub enum NicError {
     BadRqc,
     /// `-EMSGSIZE` (`aq_get_rxnfc_all_rules`: `rule_cnt` too small).
     MsgSize,
+    /// `-ETIME` (the MIF RAM semaphore could not be forced,
+    /// `hw_atl_utils_fw_downld_dwords`; the A2 shared-buffer
+    /// transaction counter never settled).
+    Time,
+    /// `-1` (`-EPERM`): the bare `return -1` paths
+    /// (`hw_atl_utils_fw_rpc_call` without `ATL_HW_CHIP_MIPS`).
+    Perm,
     /// Catch-all with a message.
     Other(&'static str),
 }
@@ -144,6 +152,8 @@ impl NicError {
             NicError::Exists => EEXIST,
             NicError::BadRqc => EBADRQC,
             NicError::MsgSize => EMSGSIZE,
+            NicError::Time => ETIME,
+            NicError::Perm => EPERM,
             NicError::Other(_) => EIO,
         }
     }
