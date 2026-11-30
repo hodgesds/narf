@@ -196,6 +196,9 @@ pub struct AqNic {
     service_gen: AtomicU32,
     /// Polling-timer generation (stop bumps it).
     poll_gen: AtomicU32,
+    /// Whether `aq_nic_start` arms the timers as tasks (fixtures turn
+    /// this off and tick `aq_nic_service_task` / the poll by hand).
+    timers: core::sync::atomic::AtomicBool,
 }
 
 // SAFETY: every mutable field is an atomic or lives behind an IRQ-safe
@@ -1011,6 +1014,7 @@ impl AqNic {
             pdev,
             service_gen: AtomicU32::new(0),
             poll_gen: AtomicU32::new(0),
+            timers: core::sync::atomic::AtomicBool::new(true),
         }
     }
 
@@ -1057,7 +1061,23 @@ impl AqNic {
     /// permanent MAC (random when invalid), allocate `cfg.vecs`
     /// vectors, carrier off + TX disabled, `register_netdev`.
     pub fn aq_nic_ndev_register(self: &Arc<Self>) -> AqResult {
-        let res = (|| {
+        if let Err(e) = self.aq_nic_ndev_prepare() {
+            crate::macsec::aq_macsec_free(&mut self.lock());
+            return Err(e);
+        }
+        crate::netdev::netif_carrier_off(self);
+        crate::netdev::netif_tx_disable(self);
+        let r = crate::netdev::register_netdev(self);
+        if r.is_err() {
+            crate::macsec::aq_macsec_free(&mut self.lock());
+        }
+        r
+    }
+
+    /// The hardware half of `aq_nic_ndev_register` (everything before
+    /// `netif_carrier_off` / `register_netdev`).
+    pub fn aq_nic_ndev_prepare(&self) -> AqResult {
+        {
             let mut g = self.lock();
             g.aq_nic_hw_prepare()?;
             crate::macsec::aq_macsec_init(&mut g)?;
@@ -1079,18 +1099,7 @@ impl AqNic {
                 g.aq_vec.push(AqVec::alloc(i, &cfg));
             }
             Ok(())
-        })();
-        if let Err(e) = res {
-            crate::macsec::aq_macsec_free(&mut self.lock());
-            return Err(e);
         }
-        crate::netdev::netif_carrier_off(self);
-        crate::netdev::netif_tx_disable(self);
-        let r = crate::netdev::register_netdev(self);
-        if r.is_err() {
-            crate::macsec::aq_macsec_free(&mut self.lock());
-        }
-        r
     }
 
     /// `aq_nic_init`: D0, `hw_reset`, restore downshift / media detect,
@@ -1313,6 +1322,9 @@ impl AqNic {
 
     fn service_timer_start(self: &Arc<Self>) {
         let gen = self.service_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if !self.timers.load(Ordering::Acquire) {
+            return;
+        }
         let nic = self.clone();
         narf_scheduler::spawn(async move {
             aq_nic_service_timer(nic, gen).await;
@@ -1376,6 +1388,9 @@ impl AqNic {
 
     fn polling_timer_start(self: &Arc<Self>) {
         let gen = self.poll_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if !self.timers.load(Ordering::Acquire) {
+            return;
+        }
         let nic = self.clone();
         narf_scheduler::spawn(async move {
             aq_nic_polling_timer(nic, gen).await;
@@ -1483,6 +1498,34 @@ impl AqNic {
         ops.hw_ring_tx_xmit(hw, ring, frags)
     }
 
+    // ── fixture accessors ───────────────────────────────────────────
+
+    /// Run `f` on vector 0's tc-0 TX (`tx = true`) or RX ring.
+    pub(crate) fn with_ring0<R>(
+        &self,
+        tx: bool,
+        f: impl FnOnce(&mut crate::ring::AqRing) -> R,
+    ) -> Option<R> {
+        let mut g = self.lock();
+        let v = g.aq_vec.get_mut(0)?;
+        let r = if tx {
+            v.tx.get_mut(0)?
+        } else {
+            v.rx.get_mut(0)?
+        };
+        Some(f(r))
+    }
+
+    /// The PCI address this controller was probed at.
+    pub(crate) fn pci_addr(&self) -> Option<narf_bus::BusAddr> {
+        self.pdev.as_ref().map(|p| p.device.addr)
+    }
+
+    /// The published interface name (`""` before registration).
+    pub fn ifname(&self) -> &'static str {
+        self.ndev.ifname.get()
+    }
+
     // ── mqprio ──────────────────────────────────────────────────────
 
     /// `aq_nic_setup_tc_mqprio`: close, set `tcs` / `prio_tc_map` /
@@ -1531,6 +1574,11 @@ impl AqNic {
         Ok(())
     }
 
+    /// Fixtures: do not spawn the timer tasks on start.
+    pub(crate) fn disable_timer_tasks(&self) {
+        self.timers.store(false, Ordering::Release);
+    }
+
     /// The current generation of the service timer (tests).
     pub fn service_generation(&self) -> u32 {
         self.service_gen.load(Ordering::Acquire)
@@ -1563,6 +1611,3 @@ async fn aq_nic_polling_timer(nic: Arc<AqNic>, gen: u32) {
         narf_scheduler::yield_now().await;
     }
 }
-
-#[cfg(all(feature = "builtin", target_arch = "x86_64"))]
-mod tests;
