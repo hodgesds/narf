@@ -228,7 +228,7 @@ impl HwOps for HwAtlA0 {
 
         let (irq_type, vecs, irq_mask) = (hw.cfg.irq_type, hw.cfg.vecs, hw.caps().irq_mask);
         init_interrupts(hw, irq_type, vecs, irq_mask, GEN_IRQ_MAP0_A0, 0);
-        // PORT(data): hw_atl_a0_hw_offload_set.
+        let _ = hw_atl_a0_hw_offload_set(hw);
         Ok(())
     }
 
@@ -557,4 +557,19 @@ pub fn hw_atl_a0_hw_interrupt_moderation_set(hw: &mut AqHw) -> AqResult {
     for i in (0..HW_ATL_A0_RINGS_MAX).rev() {
         llh::reg_irq_thr_set(hw, itr_rx, i);
     }
+}
+
+/// `hw_atl_a0_hw_offload_set`: TX and RX IPv4 header + TCP/UDP checksum
+/// offload on (A0 ignores `NETIF_F_RXCSUM`), LSO on every queue. A0
+/// has no LRO and no `hw_set_offload` op.
+pub fn hw_atl_a0_hw_offload_set(hw: &mut AqHw) -> AqResult {
+    // TX checksums offloads.
+    llh::tpo_ipv4header_crc_offload_en_set(hw, 1);
+    llh::tpo_tcp_udp_crc_offload_en_set(hw, 1);
+    // RX checksums offloads.
+    llh::rpo_ipv4header_crc_offload_en_set(hw, 1);
+    llh::rpo_tcp_udp_crc_offload_en_set(hw, 1);
+    // LSO offloads.
+    llh::tdm_large_send_offload_en_set(hw, 0xFFFF_FFFF);
+    hw.err_from_flags()
 }
