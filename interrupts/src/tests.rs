@@ -608,6 +608,10 @@ fn smoke_timer_pump_drives_wheel_sleep() -> TestResult {
     let cycles_5ms = narf_time::ns_to_cycles(5_000_000);
     let vector = timer_pump::__vector_for_test();
     let before = crate::fire_count(vector);
+    // Lifetime counter, baselined alongside `before` so the failure string
+    // below can tell a never-dispatched IRQ apart from one dropped by the
+    // soft mask. Both reads are counter snapshots only; no behavior change.
+    let masked_before = crate::dispatch::masked_fire_count(vector);
     let deadline = narf_time::Instant::now().plus_cycles(cycles_5ms);
     let mut s = narf_time::SleepUntil::new(deadline);
 
@@ -638,7 +642,22 @@ fn smoke_timer_pump_drives_wheel_sleep() -> TestResult {
     unsafe { narf_arch::disable_interrupts() };
 
     if !woken {
-        return TestResult::Fail("the hrtimer never woke the sleep waker");
+        // Discriminator for #2657: report the HPET vector's IRQ delivery
+        // counters so the next failure pins arm-vs-delivery. `fire_count`
+        // moved + waker 0 => expiry/softirq side; both still => the IRQ
+        // was never dispatched unmasked (arm gave up or delivery failed);
+        // `masked` moved => arrivals were dropped by the soft mask.
+        // Same Box::leak pattern as smoke_dispatch_fire_count_monotonic.
+        let msg = alloc::format!(
+            "the hrtimer never woke the sleep waker (vector {} fire_count {} -> {}, masked_fire_count {} -> {})",
+            vector,
+            before,
+            crate::fire_count(vector),
+            masked_before,
+            crate::dispatch::masked_fire_count(vector)
+        );
+        let s: &'static str = alloc::boxed::Box::leak(msg.into_boxed_str());
+        return TestResult::Fail(s);
     }
 
     if !matches!(Pin::new(&mut s).poll(&mut cx), Poll::Ready(())) {
