@@ -6,6 +6,9 @@ use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
 pub struct PtpFile {
     pub index: u32,
     clock: Arc<dyn narf_time::phc::HardwareClock>,
+    /// The registered clock's state (pins, event queues) and this
+    /// descriptor's external-timestamp queue (Linux `ptp_open`).
+    handle: Option<(narf_time::phc::ClockHandle, Arc<narf_time::phc::EventQueue>)>,
 }
 fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
     let index = name.strip_prefix("ptp")?.parse().ok()?;
@@ -13,10 +16,30 @@ fn lookup(name: &str) -> Option<Arc<dyn FileOps>> {
 }
 impl PtpFile {
     pub fn open(index: u32) -> Option<Arc<Self>> {
+        let handle = narf_time::phc::open(index)?;
+        let events = handle.subscribe();
         Some(Arc::new(Self {
             index,
-            clock: narf_time::phc::get(index)?,
+            clock: handle.clock().clone(),
+            handle: Some((handle, events)),
         }))
+    }
+}
+
+impl PtpFile {
+    /// The registered clock behind this descriptor (aux functions need
+    /// its registry state).
+    fn ptp(&self) -> Result<&narf_time::phc::ClockHandle, FsError> {
+        self.handle
+            .as_ref()
+            .map(|(h, _)| h)
+            .ok_or(FsError::Unsupported)
+    }
+    fn events(&self) -> Result<&narf_time::phc::EventQueue, FsError> {
+        self.handle
+            .as_ref()
+            .map(|(_, q)| q.as_ref())
+            .ok_or(FsError::InvalidPath)
     }
 }
 
@@ -36,10 +59,65 @@ pub fn register() {
 }
 fn error(e: i32) -> FsError {
     match e {
+        1 => FsError::OperationNotPermitted,
+        13 => FsError::PermissionDenied,
+        14 => FsError::BadAddress,
         19 => FsError::NoDevice,
         22 => FsError::InvalidPath,
         16 => FsError::Busy,
+        34 => FsError::OutOfRange,
+        95 => FsError::Unsupported,
         _ => FsError::Io(narf_block::BlockError::IOError),
+    }
+}
+fn word(b: &[u8], at: usize) -> u32 {
+    u32::from_ne_bytes(b[at..at + 4].try_into().unwrap())
+}
+/// `struct ptp_clock_time` at `at`.
+fn clock_time(b: &[u8], at: usize) -> narf_time::phc::PtpTime {
+    narf_time::phc::PtpTime {
+        sec: i64::from_ne_bytes(b[at..at + 8].try_into().unwrap()),
+        nsec: word(b, at + 8),
+    }
+}
+/// `struct ptp_pin_desc` (96 bytes): name[64], index, func, chan, rsv[5].
+fn pin_bytes(p: &narf_time::phc::PinDesc) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    out[..64].copy_from_slice(&p.name);
+    out[64..68].copy_from_slice(&p.index.to_ne_bytes());
+    out[68..72].copy_from_slice(&p.func.to_ne_bytes());
+    out[72..76].copy_from_slice(&p.chan.to_ne_bytes());
+    out
+}
+/// `CAP_SYS_TIME`.
+const CAP_SYS_TIME: u32 = 25;
+/// Linux `ptp_read`: waits until this descriptor's queue has an event or the
+/// clock went away (`ptp->defunct`).
+struct EventWait<'a>(&'a narf_time::phc::EventQueue);
+impl core::future::Future for EventWait<'_> {
+    type Output = Result<(), FsError>;
+    fn poll(
+        self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Self::Output> {
+        let q = self.0;
+        let ready = |q: &narf_time::phc::EventQueue| {
+            if q.defunct() {
+                Some(Err(FsError::NoDevice))
+            } else if !q.is_empty() {
+                Some(Ok(()))
+            } else {
+                None
+            }
+        };
+        if let Some(r) = ready(q) {
+            return core::task::Poll::Ready(r);
+        }
+        q.register_waker(cx.waker());
+        match ready(q) {
+            Some(r) => core::task::Poll::Ready(r),
+            None => core::task::Poll::Pending,
+        }
     }
 }
 fn timestamp(out: &mut [u8], offset: usize, ns: u64) {
@@ -51,8 +129,28 @@ fn wall_ns() -> u64 {
     (w.secs.max(0) as u64).saturating_mul(1_000_000_000) + u64::from(w.nanos)
 }
 impl FileOps for PtpFile {
-    fn read<'a>(&'a self, _: u64, _: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::Unsupported) })
+    /// Linux `ptp_read`: whole `struct ptp_extts_event`s (32 bytes; any
+    /// other multiple is -EINVAL), at most `PTP_BUF_TIMESTAMPS` (30) per
+    /// call, blocking until one is queued (Linux ignores O_NONBLOCK here).
+    fn read<'a>(&'a self, _: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            let (_, q) = self.handle.as_ref().ok_or(FsError::InvalidPath)?;
+            if buf.len() % 32 != 0 {
+                return Err(FsError::InvalidPath);
+            }
+            let max = buf.len().min(30 * 32) / 32;
+            EventWait(q).await?;
+            let events = q.pop(max);
+            for (i, ev) in events.iter().enumerate() {
+                let out = &mut buf[i * 32..i * 32 + 32];
+                out.fill(0);
+                out[..8].copy_from_slice(&ev.t.sec.to_ne_bytes());
+                out[8..12].copy_from_slice(&ev.t.nsec.to_ne_bytes());
+                out[16..20].copy_from_slice(&ev.index.to_ne_bytes());
+                out[20..24].copy_from_slice(&ev.flags.to_ne_bytes());
+            }
+            Ok(events.len() * 32)
+        })
     }
     fn write<'a>(&'a self, _: u64, _: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async { Err(FsError::Unsupported) })
@@ -84,11 +182,113 @@ impl FileOps for PtpFile {
             if (cmd >> 8) & 255 != b'=' as u32 {
                 return Err(FsError::Unsupported);
             }
+            use narf_time::phc;
+            // `ptp_ioctl`: these need a writable descriptor (-EACCES).
+            let writes = matches!(
+                cmd,
+                0x40103d02
+                    | 0x40103d0b
+                    | 0x40383d03
+                    | 0x40383d0c
+                    | 0x40043d04
+                    | 0x40043d0d
+                    | 0x40603d07
+                    | 0x40603d10
+            );
+            if writes && !user.writable() {
+                return Err(FsError::PermissionDenied);
+            }
             match cmd {
                 0x80503d01 | 0x80503d0a => {
+                    // `ptp_clock_getcaps`.
+                    let caps = self.handle.as_ref().map_or(
+                        phc::ClockCaps {
+                            max_adj: self.clock.max_adjust_ppb(),
+                            ..phc::ClockCaps::default()
+                        },
+                        |(h, _)| h.caps(),
+                    );
                     let mut out = [0u8; 80];
-                    out[..4].copy_from_slice(&self.clock.max_adjust_ppb().to_ne_bytes());
+                    out[..4].copy_from_slice(&caps.max_adj.to_ne_bytes());
+                    out[8..12].copy_from_slice(&caps.n_ext_ts.to_ne_bytes());
+                    out[12..16].copy_from_slice(&caps.n_per_out.to_ne_bytes());
+                    out[16..20].copy_from_slice(&i32::from(caps.pps).to_ne_bytes());
+                    out[20..24].copy_from_slice(&caps.n_pins.to_ne_bytes());
                     user.write(arg, &out)?;
+                    Ok(0)
+                }
+                0x40103d02 | 0x40103d0b => {
+                    // `ptp_extts_request`: struct ptp_extts_request
+                    // { index, flags, rsv[2] }.
+                    let mut rq = [0u8; 16];
+                    user.read(arg, &mut rq)?;
+                    self.ptp()?
+                        .extts_request(
+                            cmd == 0x40103d0b,
+                            word(&rq, 0),
+                            word(&rq, 4),
+                            [word(&rq, 8), word(&rq, 12)],
+                        )
+                        .map_err(error)?;
+                    Ok(0)
+                }
+                0x40383d03 | 0x40383d0c => {
+                    // `ptp_perout_request`: start/phase @0, period @16,
+                    // index @32, flags @36, on/rsv @40.
+                    let mut rq = [0u8; 56];
+                    user.read(arg, &mut rq)?;
+                    let request = phc::PerOutRequest {
+                        index: word(&rq, 32),
+                        flags: word(&rq, 36),
+                        start: clock_time(&rq, 0),
+                        period: clock_time(&rq, 16),
+                        on: clock_time(&rq, 40),
+                    };
+                    let rsv = rq[40..56].iter().any(|b| *b != 0);
+                    self.ptp()?
+                        .perout_request(cmd == 0x40383d0c, request, rsv)
+                        .map_err(error)?;
+                    Ok(0)
+                }
+                0x40043d04 | 0x40043d0d => {
+                    // `ptp_enable_pps`: the argument is the value itself.
+                    if !user.capable(CAP_SYS_TIME) {
+                        return Err(FsError::OperationNotPermitted);
+                    }
+                    self.ptp()?.enable_pps(arg != 0).map_err(error)?;
+                    Ok(0)
+                }
+                0xc0603d06 | 0xc0603d0f | 0x40603d07 | 0x40603d10 => {
+                    // `ptp_pin_getfunc` / `ptp_pin_setfunc`.
+                    let mut pd = [0u8; 96];
+                    user.read(arg, &mut pd)?;
+                    if matches!(cmd, 0xc0603d0f | 0x40603d10) && pd[76..96].iter().any(|b| *b != 0)
+                    {
+                        return Err(FsError::InvalidPath);
+                    }
+                    let pin = word(&pd, 64);
+                    if cmd & 0xff == 0x06 || cmd & 0xff == 0x0f {
+                        let desc = self.ptp()?.pin_get(pin).map_err(error)?;
+                        user.write(arg, &pin_bytes(&desc))?;
+                    } else {
+                        self.ptp()?
+                            .pin_set(pin, word(&pd, 68), word(&pd, 72))
+                            .map_err(error)?;
+                    }
+                    Ok(0)
+                }
+                0x3d13 => {
+                    // PTP_MASK_CLEAR_ALL.
+                    self.events()?.mask_clear_all();
+                    Ok(0)
+                }
+                0x40043d14 => {
+                    // PTP_MASK_EN_SINGLE.
+                    let mut ch = [0u8; 4];
+                    user.read(arg, &mut ch)?;
+                    self.events()?
+                        .mask_enable(u32::from_ne_bytes(ch))
+                        .map_err(error)?;
                     Ok(0)
                 }
                 0x43403d05 | 0xc4c03d09 | 0x43403d0e | 0xc4c03d12 => {
@@ -178,6 +378,7 @@ mod tests {
         let file = PtpFile {
             index: 0,
             clock: Arc::new(Clock),
+            handle: None,
         };
         let mut user = User {
             input: [0; 16],
@@ -217,4 +418,175 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("filesystem", smoke_ptp_ioctl_sizes_and_samples);
+
+    /// An Atlantic-shaped clock: one PEROUT pin, one EXTTS pin.
+    #[derive(Debug)]
+    struct Aux(IrqSafeSpinLock<Vec<(narf_time::phc::ClockRequest, bool)>>);
+    impl narf_time::phc::HardwareClock for Aux {
+        fn read_ns(&self) -> Result<u64, i32> {
+            Ok(0)
+        }
+        fn set_ns(&self, _: u64) -> Result<(), i32> {
+            Ok(())
+        }
+        fn adjust(&self, _: i64, _: i32) -> Result<(), i32> {
+            Ok(())
+        }
+        fn max_adjust_ppb(&self) -> u32 {
+            999_999_999
+        }
+        fn n_ext_ts(&self) -> u32 {
+            1
+        }
+        fn n_per_out(&self) -> u32 {
+            1
+        }
+        fn pin_config(&self) -> Vec<narf_time::phc::PinDesc> {
+            alloc::vec![
+                narf_time::phc::PinDesc::new("AQ_GPIO0", 0, narf_time::phc::PTP_PF_PEROUT, 0),
+                narf_time::phc::PinDesc::new("AQ_GPIO1", 1, narf_time::phc::PTP_PF_EXTTS, 0),
+            ]
+        }
+        fn enable(&self, rq: &narf_time::phc::ClockRequest, on: bool) -> Result<(), i32> {
+            self.0.lock().push((*rq, on));
+            Ok(())
+        }
+    }
+    struct Req {
+        input: Vec<u8>,
+        output: IrqSafeSpinLock<Vec<u8>>,
+        writable: bool,
+    }
+    impl IoctlContext for Req {
+        fn read(&self, _: u64, b: &mut [u8]) -> Result<(), FsError> {
+            b.copy_from_slice(&self.input[..b.len()]);
+            Ok(())
+        }
+        fn write(&self, _: u64, b: &[u8]) -> Result<(), FsError> {
+            *self.output.lock() = b.to_vec();
+            Ok(())
+        }
+        fn nonblocking(&self) -> bool {
+            false
+        }
+        fn writable(&self) -> bool {
+            self.writable
+        }
+        fn capable(&self, _: u32) -> bool {
+            true
+        }
+    }
+    fn smoke_ptp_aux_ioctls_and_extts_read() -> TestResult {
+        let clock = Arc::new(Aux(IrqSafeSpinLock::new(Vec::new())));
+        let index = narf_time::phc::register(clock.clone());
+        let result = (|| {
+            let file = PtpFile::open(index).ok_or("open failed")?;
+            let req = |input: Vec<u8>, writable| Req {
+                input,
+                output: IrqSafeSpinLock::new(Vec::new()),
+                writable,
+            };
+            // GETCAPS: n_ext_ts / n_per_out / n_pins.
+            let caps = req(Vec::new(), false);
+            if !matches!(poll(file.ioctl_user(0x80503d01, 1, &caps)), Some(Ok(0))) {
+                return Err("GETCAPS failed");
+            }
+            {
+                let out = caps.output.lock();
+                let w = |at: usize| u32::from_ne_bytes(out[at..at + 4].try_into().unwrap());
+                if w(8) != 1 || w(12) != 1 || w(20) != 2 {
+                    return Err("GETCAPS aux counts wrong");
+                }
+            }
+            // EXTTS_REQUEST (v1) enable on channel 0; read-only fd -EACCES.
+            let mut rq = alloc::vec![0u8; 16];
+            rq[4..8].copy_from_slice(&(narf_time::phc::PTP_ENABLE_FEATURE).to_ne_bytes());
+            if !matches!(
+                poll(file.ioctl_user(0x40103d02, 1, &req(rq.clone(), false))),
+                Some(Err(FsError::PermissionDenied))
+            ) {
+                return Err("EXTTS on a read-only fd accepted");
+            }
+            if !matches!(
+                poll(file.ioctl_user(0x40103d02, 1, &req(rq, true))),
+                Some(Ok(0))
+            ) || clock.0.lock().last()
+                != Some(&(
+                    narf_time::phc::ClockRequest::ExtTs {
+                        index: 0,
+                        flags: narf_time::phc::PTP_ENABLE_FEATURE,
+                    },
+                    true,
+                ))
+            {
+                return Err("EXTTS_REQUEST did not reach enable");
+            }
+            // PEROUT_REQUEST: start 10 s, period 1 s on channel 0.
+            let mut po = alloc::vec![0u8; 56];
+            po[0..8].copy_from_slice(&10i64.to_ne_bytes());
+            po[16..24].copy_from_slice(&1i64.to_ne_bytes());
+            if !matches!(
+                poll(file.ioctl_user(0x40383d03, 1, &req(po, true))),
+                Some(Ok(0))
+            ) {
+                return Err("PEROUT_REQUEST failed");
+            }
+            // PIN_GETFUNC reports the table; GETFUNC2 refuses rsv bytes.
+            let mut pd = alloc::vec![0u8; 96];
+            pd[64..68].copy_from_slice(&1u32.to_ne_bytes());
+            let get = req(pd.clone(), false);
+            if !matches!(poll(file.ioctl_user(0xc0603d06, 1, &get)), Some(Ok(0))) {
+                return Err("PIN_GETFUNC failed");
+            }
+            if get.output.lock()[68..72] != narf_time::phc::PTP_PF_EXTTS.to_ne_bytes()
+                || get.output.lock()[..8] != *b"AQ_GPIO1"
+            {
+                return Err("PIN_GETFUNC descriptor wrong");
+            }
+            pd[80] = 1;
+            if !matches!(
+                poll(file.ioctl_user(0xc0603d0f, 1, &req(pd, false))),
+                Some(Err(FsError::InvalidPath))
+            ) {
+                return Err("PIN_GETFUNC2 accepted reserved bytes");
+            }
+            // read(2): a driver EXTTS event arrives as ptp_extts_event.
+            narf_time::phc::clock_event(
+                index,
+                narf_time::phc::ClockEvent::ExtTs {
+                    index: 0,
+                    timestamp_ns: 3_000_000_005,
+                },
+            );
+            let mut buf = alloc::vec![0u8; 64];
+            match poll(file.read(0, &mut buf)) {
+                Some(Ok(32)) => {}
+                _ => return Err("read did not return one event"),
+            }
+            if i64::from_ne_bytes(buf[..8].try_into().unwrap()) != 3
+                || u32::from_ne_bytes(buf[8..12].try_into().unwrap()) != 5
+                || u32::from_ne_bytes(buf[20..24].try_into().unwrap())
+                    != narf_time::phc::PTP_EXTTS_EVENT_VALID
+            {
+                return Err("ptp_extts_event layout wrong");
+            }
+            let mut odd = alloc::vec![0u8; 31];
+            if !matches!(
+                poll(file.read(0, &mut odd)),
+                Some(Err(FsError::InvalidPath))
+            ) {
+                return Err("partial event read accepted");
+            }
+            if poll(file.read(0, &mut buf)).is_some() {
+                return Err("read without an event did not block");
+            }
+            Ok(())
+        })();
+        narf_time::phc::unregister(index);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("filesystem", smoke_ptp_aux_ioctls_and_extts_read);
 }

@@ -1092,6 +1092,16 @@ pub trait IoctlContext: Sync {
         Err(FsError::Unsupported)
     }
     fn nonblocking(&self) -> bool;
+    /// Linux `file->f_mode & FMODE_WRITE` for the descriptor the ioctl
+    /// arrived on (e.g. `ptp_ioctl` refuses EXTTS / PEROUT / PPS / pin
+    /// changes on a read-only fd with -EACCES). Fail-closed default.
+    fn writable(&self) -> bool {
+        false
+    }
+    /// Linux `capable(cap)` for the calling task. Fail-closed default.
+    fn capable(&self, _cap: u32) -> bool {
+        false
+    }
     /// GUP-style lifetime holds on `pages` resident pages from `address` in
     /// the calling process: every page is faulted in and, when `writable`,
     /// its private COW copy is resolved first, so the pins name the frames

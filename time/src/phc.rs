@@ -1,8 +1,149 @@
 //! Precision hardware clock registry. Device lifetime is retained by open
 //! descriptors; unregistration never redirects an old fd to a new device.
+//!
+//! Beyond read/set/adjust, a clock describes the Linux `ptp_clock_info`
+//! auxiliary functions — external timestamp channels (`n_ext_ts`),
+//! periodic outputs (`n_per_out`), a PPS source (`pps`), programmable pins
+//! (`pin_config` + `verify`) and `enable` — and pushes external timestamp
+//! events into the registry with [`clock_event`] (Linux `ptp_clock_event`).
+//! The registry owns what the Linux PTP core owns: the live pin table
+//! (`ptp_set_pinfunc`) and one event queue per open descriptor
+//! (`ptp_open` / `ptp_read`).
 extern crate alloc;
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
+
+/// Linux `struct ptp_clock_time` (the `reserved` word is not kept).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PtpTime {
+    pub sec: i64,
+    pub nsec: u32,
+}
+impl PtpTime {
+    /// The time in nanoseconds; `None` when negative or out of range.
+    pub fn as_ns(&self) -> Option<u64> {
+        u64::try_from(self.sec)
+            .ok()?
+            .checked_mul(1_000_000_000)?
+            .checked_add(u64::from(self.nsec))
+    }
+}
+
+// `struct ptp_extts_request.flags` / `ptp_extts_event.flags`.
+pub const PTP_ENABLE_FEATURE: u32 = 1 << 0;
+pub const PTP_RISING_EDGE: u32 = 1 << 1;
+pub const PTP_FALLING_EDGE: u32 = 1 << 2;
+pub const PTP_STRICT_FLAGS: u32 = 1 << 3;
+pub const PTP_EXT_OFFSET: u32 = 1 << 4;
+pub const PTP_EXTTS_EDGES: u32 = PTP_RISING_EDGE | PTP_FALLING_EDGE;
+pub const PTP_EXTTS_VALID_FLAGS: u32 =
+    PTP_ENABLE_FEATURE | PTP_RISING_EDGE | PTP_FALLING_EDGE | PTP_STRICT_FLAGS | PTP_EXT_OFFSET;
+pub const PTP_EXTTS_V1_VALID_FLAGS: u32 = PTP_ENABLE_FEATURE | PTP_RISING_EDGE | PTP_FALLING_EDGE;
+pub const PTP_EXTTS_EVENT_VALID: u32 = PTP_ENABLE_FEATURE;
+// `struct ptp_perout_request.flags`.
+pub const PTP_PEROUT_ONE_SHOT: u32 = 1 << 0;
+pub const PTP_PEROUT_DUTY_CYCLE: u32 = 1 << 1;
+pub const PTP_PEROUT_PHASE: u32 = 1 << 2;
+pub const PTP_PEROUT_VALID_FLAGS: u32 =
+    PTP_PEROUT_ONE_SHOT | PTP_PEROUT_DUTY_CYCLE | PTP_PEROUT_PHASE;
+// `enum ptp_pin_function`.
+pub const PTP_PF_NONE: u32 = 0;
+pub const PTP_PF_EXTTS: u32 = 1;
+pub const PTP_PF_PEROUT: u32 = 2;
+pub const PTP_PF_PHYSYNC: u32 = 3;
+/// `PTP_MAX_TIMESTAMPS`: per-descriptor event ring size (one slot is kept
+/// free, as in Linux `queue_free`).
+pub const PTP_MAX_TIMESTAMPS: usize = 128;
+/// `PTP_MAX_CHANNELS`: the per-descriptor channel mask width.
+pub const PTP_MAX_CHANNELS: u32 = 2048;
+
+/// Linux `struct ptp_perout_request` as the chardev hands it to `enable`:
+/// `start` is the phase instead when `PTP_PEROUT_PHASE` is set, `on` is
+/// meaningful only with `PTP_PEROUT_DUTY_CYCLE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerOutRequest {
+    pub index: u32,
+    pub flags: u32,
+    pub start: PtpTime,
+    pub period: PtpTime,
+    pub on: PtpTime,
+}
+
+/// Linux `struct ptp_clock_request`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockRequest {
+    /// `PTP_CLK_REQ_EXTTS`: channel `index`, `PTP_*` flags (the chardev
+    /// adds `PTP_STRICT_FLAGS` for `PTP_EXTTS_REQUEST2`).
+    ExtTs { index: u32, flags: u32 },
+    /// `PTP_CLK_REQ_PEROUT`.
+    PerOut(PerOutRequest),
+    /// `PTP_CLK_REQ_PPS`.
+    Pps,
+}
+
+/// Linux `struct ptp_pin_desc` (the reserved words are not kept).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinDesc {
+    /// NUL-padded name.
+    pub name: [u8; 64],
+    pub index: u32,
+    /// `PTP_PF_*`.
+    pub func: u32,
+    pub chan: u32,
+}
+impl PinDesc {
+    pub fn new(name: &str, index: u32, func: u32, chan: u32) -> Self {
+        let mut n = [0u8; 64];
+        let len = name.len().min(63);
+        n[..len].copy_from_slice(&name.as_bytes()[..len]);
+        Self {
+            name: n,
+            index,
+            func,
+            chan,
+        }
+    }
+}
+
+/// Linux `struct ptp_clock_event` as a driver reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockEvent {
+    /// `PTP_CLOCK_EXTTS`: channel `index` latched `timestamp_ns`.
+    ExtTs { index: u32, timestamp_ns: u64 },
+    /// `PTP_CLOCK_EXTOFF`: channel `index` measured `offset_ns`.
+    ExtOff { index: u32, offset_ns: i64 },
+    /// `PTP_CLOCK_PPS`: NARF has no PPS subsystem; counted only.
+    Pps,
+}
+
+/// Linux `struct ptp_extts_event` as `read(2)` on /dev/ptpN returns it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExtTsEvent {
+    pub t: PtpTime,
+    pub index: u32,
+    pub flags: u32,
+}
+
+/// Linux `struct ptp_clock_caps` (cross-timestamping and phase adjust are
+/// not modelled and read 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClockCaps {
+    pub max_adj: u32,
+    pub n_ext_ts: u32,
+    pub n_per_out: u32,
+    pub pps: bool,
+    pub n_pins: u32,
+}
+
+/// Linux `scaled_ppm_to_ppb`: `(1 + ppm) * 125 >> 13`.
+pub const fn scaled_ppm_to_ppb(scaled_ppm: i64) -> i64 {
+    (1 + scaled_ppm) * 125 >> 13
+}
 
 pub trait HardwareClock: core::fmt::Debug + Send + Sync {
     fn read_ns(&self) -> Result<u64, i32>;
@@ -12,20 +153,159 @@ pub trait HardwareClock: core::fmt::Debug + Send + Sync {
         0
     }
     fn max_adjust_ppb(&self) -> u32;
+    /// Linux `ptp_clock_info.adjfine(scaled_ppm)` (ppm with a 16-bit
+    /// fraction, the `timex.freq` unit). The default keeps the ppb path:
+    /// `adjust(0, scaled_ppm * 1000 / 65536)` (-EINVAL past i32). Atlantic
+    /// `aq_ptp_adjfine` overrides it and converts with
+    /// [`scaled_ppm_to_ppb`].
+    fn adjfine(&self, scaled_ppm: i64) -> Result<(), i32> {
+        let ppb = i32::try_from((i128::from(scaled_ppm) * 1000) / 65536).map_err(|_| 22)?;
+        self.adjust(0, ppb)
+    }
+    /// `ptp_clock_info.n_ext_ts`: external timestamp channels.
+    fn n_ext_ts(&self) -> u32 {
+        0
+    }
+    /// `ptp_clock_info.n_per_out`: periodic output channels.
+    fn n_per_out(&self) -> u32 {
+        0
+    }
+    /// `ptp_clock_info.pps`: the clock can raise PPS events.
+    fn pps(&self) -> bool {
+        false
+    }
+    /// `ptp_clock_info.pin_config`, read once by [`register`] (`n_pins` is
+    /// its length); the registry then owns the live table.
+    fn pin_config(&self) -> Vec<PinDesc> {
+        Vec::new()
+    }
+    /// `ptp_clock_info.supported_extts_flags`.
+    fn supported_extts_flags(&self) -> u32 {
+        0
+    }
+    /// `ptp_clock_info.supported_perout_flags`.
+    fn supported_perout_flags(&self) -> u32 {
+        0
+    }
+    /// `ptp_clock_info.enable(rq, on)` (Atlantic
+    /// `aq_ptp_gpio_feature_enable`).
+    fn enable(&self, _request: &ClockRequest, _on: bool) -> Result<(), i32> {
+        Err(95)
+    }
+    /// `ptp_clock_info.verify(pin, func, chan)` (Atlantic `aq_ptp_verify`);
+    /// an error makes `PTP_PIN_SETFUNC` fail with -EOPNOTSUPP.
+    fn verify(&self, _pin: u32, _func: u32, _chan: u32) -> Result<(), i32> {
+        Err(95)
+    }
 }
-static CLOCKS: IrqSafeSpinLock<Vec<Option<Arc<dyn HardwareClock>>>> =
-    IrqSafeSpinLock::new(Vec::new());
+
+/// One open descriptor's external-timestamp queue (Linux
+/// `struct timestamp_event_queue`).
+#[derive(Debug)]
+pub struct EventQueue {
+    events: IrqSafeSpinLock<VecDeque<ExtTsEvent>>,
+    mask: IrqSafeSpinLock<[u64; (PTP_MAX_CHANNELS / 64) as usize]>,
+    waker: IrqSafeSpinLock<Option<core::task::Waker>>,
+    defunct: AtomicBool,
+}
+impl EventQueue {
+    fn new() -> Self {
+        Self {
+            events: IrqSafeSpinLock::new(VecDeque::new()),
+            mask: IrqSafeSpinLock::new([u64::MAX; (PTP_MAX_CHANNELS / 64) as usize]),
+            waker: IrqSafeSpinLock::new(None),
+            defunct: AtomicBool::new(false),
+        }
+    }
+    fn push(&self, event: ExtTsEvent) {
+        let selected = {
+            let mask = self.mask.lock();
+            mask[(event.index / 64) as usize % mask.len()] & (1 << (event.index % 64)) != 0
+        };
+        if !selected {
+            return;
+        }
+        {
+            let mut q = self.events.lock();
+            if q.len() >= PTP_MAX_TIMESTAMPS - 1 {
+                q.pop_front();
+            }
+            q.push_back(event);
+        }
+        self.wake();
+    }
+    fn wake(&self) {
+        if let Some(w) = self.waker.lock().take() {
+            w.wake();
+        }
+    }
+    /// Queued events (`queue_cnt`).
+    pub fn len(&self) -> usize {
+        self.events.lock().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Take up to `max` events, oldest first.
+    pub fn pop(&self, max: usize) -> Vec<ExtTsEvent> {
+        let mut q = self.events.lock();
+        let n = q.len().min(max);
+        q.drain(..n).collect()
+    }
+    /// The clock was unregistered (`ptp->defunct`): readers get -ENODEV.
+    pub fn defunct(&self) -> bool {
+        self.defunct.load(Ordering::Acquire)
+    }
+    /// Park `waker` until the next event or unregistration.
+    pub fn register_waker(&self, waker: &core::task::Waker) {
+        *self.waker.lock() = Some(waker.clone());
+    }
+    /// `PTP_MASK_CLEAR_ALL`.
+    pub fn mask_clear_all(&self) {
+        self.mask.lock().fill(0);
+    }
+    /// `PTP_MASK_EN_SINGLE`; Linux answers an out-of-range channel with
+    /// -EFAULT.
+    pub fn mask_enable(&self, channel: u32) -> Result<(), i32> {
+        if channel >= PTP_MAX_CHANNELS {
+            return Err(14);
+        }
+        self.mask.lock()[(channel / 64) as usize] |= 1 << (channel % 64);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct ClockState {
+    pins: IrqSafeSpinLock<Vec<PinDesc>>,
+    queues: IrqSafeSpinLock<Vec<Weak<EventQueue>>>,
+}
+
+type Entry = (Arc<dyn HardwareClock>, Arc<ClockState>);
+static CLOCKS: IrqSafeSpinLock<Vec<Option<Entry>>> = IrqSafeSpinLock::new(Vec::new());
+
 pub fn register(clock: Arc<dyn HardwareClock>) -> u32 {
+    let state = Arc::new(ClockState {
+        pins: IrqSafeSpinLock::new(clock.pin_config()),
+        queues: IrqSafeSpinLock::new(Vec::new()),
+    });
     let mut clocks = CLOCKS.lock();
     if let Some(i) = clocks.iter().position(Option::is_none) {
-        clocks[i] = Some(clock);
+        clocks[i] = Some((clock, state));
         i as u32
     } else {
-        clocks.push(Some(clock));
+        clocks.push(Some((clock, state)));
         (clocks.len() - 1) as u32
     }
 }
 pub fn get(index: u32) -> Option<Arc<dyn HardwareClock>> {
+    CLOCKS
+        .lock()
+        .get(index as usize)?
+        .as_ref()
+        .map(|(c, _)| c.clone())
+}
+fn entry(index: u32) -> Option<Entry> {
     CLOCKS.lock().get(index as usize)?.clone()
 }
 pub fn unregister(index: u32) -> bool {
@@ -33,6 +313,12 @@ pub fn unregister(index: u32) -> bool {
         let mut clocks = CLOCKS.lock();
         clocks.get_mut(index as usize).and_then(Option::take)
     };
+    if let Some((_, state)) = &old {
+        for q in state.queues.lock().iter().filter_map(Weak::upgrade) {
+            q.defunct.store(true, Ordering::Release);
+            q.wake();
+        }
+    }
     old.is_some()
 }
 pub fn indices() -> Vec<u32> {
@@ -44,9 +330,238 @@ pub fn indices() -> Vec<u32> {
         .collect()
 }
 
+/// An open clock (Linux `struct ptp_clock` behind one descriptor): the
+/// clock and the registry state it was registered with, so a descriptor
+/// never follows its index to a later clock.
+#[derive(Clone, Debug)]
+pub struct ClockHandle {
+    clock: Arc<dyn HardwareClock>,
+    state: Arc<ClockState>,
+}
+
+/// The clock at `index` with its pin table and event queues.
+pub fn open(index: u32) -> Option<ClockHandle> {
+    entry(index).map(|(clock, state)| ClockHandle { clock, state })
+}
+
+/// `PTP_CLOCK_GETCAPS` for the clock at `index`.
+pub fn caps(index: u32) -> Option<ClockCaps> {
+    open(index).map(|h| h.caps())
+}
+
+/// Linux `ptp_open` for the clock at `index`.
+pub fn subscribe(index: u32) -> Option<Arc<EventQueue>> {
+    open(index).map(|h| h.subscribe())
+}
+
+/// Linux `ptp_clock_event`: an EXTTS / EXTOFF event lands on every open
+/// queue whose mask selects the channel (the oldest event drops when a
+/// queue is full, `enqueue_external_timestamp`); PPS events are accepted
+/// but NARF has no PPS consumer. `index` is the value [`register`]
+/// returned. `false` for an unregistered clock.
+pub fn clock_event(index: u32, event: ClockEvent) -> bool {
+    let Some(h) = open(index) else {
+        return false;
+    };
+    let ev = match event {
+        ClockEvent::ExtTs {
+            index,
+            timestamp_ns,
+        } => ExtTsEvent {
+            t: PtpTime {
+                sec: (timestamp_ns / 1_000_000_000) as i64,
+                nsec: (timestamp_ns % 1_000_000_000) as u32,
+            },
+            index,
+            flags: PTP_EXTTS_EVENT_VALID,
+        },
+        ClockEvent::ExtOff { index, offset_ns } => ExtTsEvent {
+            t: PtpTime {
+                sec: offset_ns.div_euclid(1_000_000_000),
+                nsec: offset_ns.rem_euclid(1_000_000_000) as u32,
+            },
+            index,
+            flags: PTP_EXTTS_EVENT_VALID | PTP_EXT_OFFSET,
+        },
+        ClockEvent::Pps => return true,
+    };
+    let queues: Vec<_> = h
+        .state
+        .queues
+        .lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    for q in queues {
+        q.push(ev);
+    }
+    true
+}
+
+/// Linux `ptp_disable_pinfunc`.
+fn disable_pinfunc(c: &dyn HardwareClock, func: u32, chan: u32) -> Result<(), i32> {
+    match func {
+        PTP_PF_NONE | PTP_PF_PHYSYNC => Ok(()),
+        PTP_PF_EXTTS => c.enable(
+            &ClockRequest::ExtTs {
+                index: chan,
+                flags: 0,
+            },
+            false,
+        ),
+        PTP_PF_PEROUT => c.enable(
+            &ClockRequest::PerOut(PerOutRequest {
+                index: chan,
+                ..PerOutRequest::default()
+            }),
+            false,
+        ),
+        _ => Err(22),
+    }
+}
+
+impl ClockHandle {
+    pub fn clock(&self) -> &Arc<dyn HardwareClock> {
+        &self.clock
+    }
+    /// `ptp_clock_getcaps`.
+    pub fn caps(&self) -> ClockCaps {
+        ClockCaps {
+            max_adj: self.clock.max_adjust_ppb(),
+            n_ext_ts: self.clock.n_ext_ts(),
+            n_per_out: self.clock.n_per_out(),
+            pps: self.clock.pps(),
+            n_pins: self.state.pins.lock().len() as u32,
+        }
+    }
+    /// Linux `ptp_open`: a fresh event queue, every channel selected.
+    /// Dropping the queue unsubscribes it.
+    pub fn subscribe(&self) -> Arc<EventQueue> {
+        let q = Arc::new(EventQueue::new());
+        let mut queues = self.state.queues.lock();
+        queues.retain(|w| w.strong_count() > 0);
+        queues.push(Arc::downgrade(&q));
+        q
+    }
+    /// Linux `ptp_extts_request` after the user copy. `v2` is
+    /// `PTP_EXTTS_REQUEST2`; `rsv` its reserved words.
+    pub fn extts_request(
+        &self,
+        v2: bool,
+        index: u32,
+        flags: u32,
+        rsv: [u32; 2],
+    ) -> Result<(), i32> {
+        let c = &self.clock;
+        let mut flags = flags;
+        if v2 {
+            flags |= PTP_STRICT_FLAGS;
+            if flags & !PTP_EXTTS_VALID_FLAGS != 0 || rsv != [0, 0] {
+                return Err(22);
+            }
+            if flags & PTP_ENABLE_FEATURE != 0 && flags & PTP_EXTTS_EDGES == 0 {
+                return Err(22);
+            }
+        } else {
+            flags &= PTP_EXTTS_V1_VALID_FLAGS;
+        }
+        if index >= c.n_ext_ts() {
+            return Err(22);
+        }
+        let mut supported = c.supported_extts_flags() | PTP_ENABLE_FEATURE;
+        if supported & PTP_STRICT_FLAGS == 0 {
+            supported |= PTP_EXTTS_EDGES;
+        }
+        if flags & !supported != 0 {
+            return Err(95);
+        }
+        c.enable(
+            &ClockRequest::ExtTs { index, flags },
+            flags & PTP_ENABLE_FEATURE != 0,
+        )
+    }
+    /// Linux `ptp_perout_request` after the user copy. `rsv_nonzero` says
+    /// whether the `on` / `rsv` union carried any nonzero byte.
+    pub fn perout_request(
+        &self,
+        v2: bool,
+        mut request: PerOutRequest,
+        rsv_nonzero: bool,
+    ) -> Result<(), i32> {
+        let c = &self.clock;
+        if v2 {
+            if request.flags & !PTP_PEROUT_VALID_FLAGS != 0 {
+                return Err(22);
+            }
+            if request.flags & PTP_PEROUT_DUTY_CYCLE == 0 && rsv_nonzero {
+                return Err(22);
+            }
+            if request.flags & PTP_PEROUT_DUTY_CYCLE != 0 && request.on > request.period {
+                return Err(34);
+            }
+            if request.flags & PTP_PEROUT_PHASE != 0 && request.start >= request.period {
+                return Err(34);
+            }
+        } else {
+            request.flags = 0;
+            request.on = PtpTime::default();
+        }
+        if request.index >= c.n_per_out() {
+            return Err(22);
+        }
+        if request.flags & !c.supported_perout_flags() != 0 {
+            return Err(95);
+        }
+        let on = request.period != PtpTime::default();
+        c.enable(&ClockRequest::PerOut(request), on)
+    }
+    /// Linux `ptp_enable_pps` (the caller checks `CAP_SYS_TIME`).
+    pub fn enable_pps(&self, on: bool) -> Result<(), i32> {
+        self.clock.enable(&ClockRequest::Pps, on)
+    }
+    /// Linux `ptp_pin_getfunc`.
+    pub fn pin_get(&self, pin: u32) -> Result<PinDesc, i32> {
+        self.state.pins.lock().get(pin as usize).copied().ok_or(22)
+    }
+    /// Linux `ptp_pin_setfunc` + `ptp_set_pinfunc`: bounds-check the pin,
+    /// the function and its channel, ask `verify` (-EOPNOTSUPP when it
+    /// refuses), then disable whichever pin had `(func, chan)` and whatever
+    /// `pin` did before, and record the new assignment.
+    pub fn pin_set(&self, pin: u32, func: u32, chan: u32) -> Result<(), i32> {
+        let c = &self.clock;
+        let pins = self.state.pins.lock().clone();
+        let target = pins.get(pin as usize).copied().ok_or(22)?;
+        let holder = pins.iter().position(|p| p.func == func && p.chan == chan);
+        if holder == Some(pin as usize) {
+            return Ok(());
+        }
+        match func {
+            PTP_PF_NONE => {}
+            PTP_PF_EXTTS if chan < c.n_ext_ts() => {}
+            PTP_PF_PEROUT if chan < c.n_per_out() => {}
+            PTP_PF_PHYSYNC if chan == 0 => {}
+            _ => return Err(22),
+        }
+        if c.verify(pin, func, chan).is_err() {
+            return Err(95);
+        }
+        if let Some(h) = holder {
+            let _ = disable_pinfunc(c.as_ref(), func, chan);
+            let mut live = self.state.pins.lock();
+            live[h].func = PTP_PF_NONE;
+            live[h].chan = 0;
+        }
+        let _ = disable_pinfunc(c.as_ref(), target.func, target.chan);
+        let mut live = self.state.pins.lock();
+        live[pin as usize].func = func;
+        live[pin as usize].chan = chan;
+        Ok(())
+    }
+}
+
 mod tests {
     use super::*;
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::AtomicU64;
     use narf_kernel_test::{kernel_test_in, TestResult};
     #[derive(Debug)]
     struct Clock(AtomicU64);
@@ -82,4 +597,186 @@ mod tests {
         }
     }
     kernel_test_in!("time", smoke_phc_unregister_preserves_open_reference);
+
+    /// Atlantic-shaped auxiliary functions (`aq_ptp_gpio_init`): two
+    /// PEROUT pins locked to channels 0/1 and one EXTTS pin on channel 0;
+    /// `aq_ptp_verify` refuses any other function/channel.
+    #[derive(Debug)]
+    struct Gpio {
+        enabled: IrqSafeSpinLock<Vec<(ClockRequest, bool)>>,
+        scaled: AtomicU64,
+    }
+    impl HardwareClock for Gpio {
+        fn read_ns(&self) -> Result<u64, i32> {
+            Ok(0)
+        }
+        fn set_ns(&self, _: u64) -> Result<(), i32> {
+            Ok(())
+        }
+        fn adjust(&self, _: i64, _: i32) -> Result<(), i32> {
+            Ok(())
+        }
+        fn max_adjust_ppb(&self) -> u32 {
+            999_999_999
+        }
+        fn adjfine(&self, scaled_ppm: i64) -> Result<(), i32> {
+            self.scaled.store(scaled_ppm as u64, Ordering::Relaxed);
+            Ok(())
+        }
+        fn n_ext_ts(&self) -> u32 {
+            1
+        }
+        fn n_per_out(&self) -> u32 {
+            2
+        }
+        fn pin_config(&self) -> Vec<PinDesc> {
+            alloc::vec![
+                PinDesc::new("AQ_GPIO0", 0, PTP_PF_PEROUT, 0),
+                PinDesc::new("AQ_GPIO1", 1, PTP_PF_PEROUT, 1),
+                PinDesc::new("AQ_GPIO2", 2, PTP_PF_EXTTS, 0),
+            ]
+        }
+        fn enable(&self, request: &ClockRequest, on: bool) -> Result<(), i32> {
+            if let ClockRequest::PerOut(p) = request {
+                if p.period.sec > 4 || p.period.sec < 0 {
+                    return Err(34);
+                }
+            }
+            self.enabled.lock().push((*request, on));
+            Ok(())
+        }
+        fn verify(&self, pin: u32, func: u32, chan: u32) -> Result<(), i32> {
+            let table = self.pin_config();
+            let p = table.get(pin as usize).ok_or(22)?;
+            if p.func != func || p.chan != chan {
+                return Err(22);
+            }
+            Ok(())
+        }
+    }
+    fn smoke_phc_aux_functions_and_events() -> TestResult {
+        let clock = Arc::new(Gpio {
+            enabled: IrqSafeSpinLock::new(Vec::new()),
+            scaled: AtomicU64::new(0),
+        });
+        let index = register(clock.clone());
+        let h = open(index).unwrap();
+        let extts_request = |_: u32, v2, i, f, r| h.extts_request(v2, i, f, r);
+        let perout_request = |_: u32, v2, rq, rsv| h.perout_request(v2, rq, rsv);
+        let pin_get = |_: u32, pin| h.pin_get(pin);
+        let pin_set = |_: u32, pin, f, c| h.pin_set(pin, f, c);
+        let result = (|| {
+            let c = caps(index).ok_or("caps missing")?;
+            if c.n_ext_ts != 1 || c.n_per_out != 2 || c.n_pins != 3 || c.max_adj != 999_999_999 {
+                return Err("caps wrong");
+            }
+            // EXTTS v2: strict, needs an edge; v1 masks the flags.
+            if extts_request(index, true, 0, PTP_ENABLE_FEATURE, [0, 0]) != Err(22)
+                || extts_request(index, true, 1, PTP_ENABLE_FEATURE | PTP_RISING_EDGE, [0, 0])
+                    != Err(22)
+                || extts_request(index, true, 0, PTP_ENABLE_FEATURE | PTP_RISING_EDGE, [0, 0])
+                    != Err(95)
+                || extts_request(
+                    index,
+                    false,
+                    0,
+                    PTP_ENABLE_FEATURE | PTP_RISING_EDGE | 0x80,
+                    [9, 9],
+                )
+                .is_err()
+            {
+                return Err("EXTTS request rules wrong");
+            }
+            // PEROUT: v1 drops flags; out-of-range channel; driver -ERANGE.
+            let perout = |sec| PerOutRequest {
+                index: 1,
+                flags: 0,
+                start: PtpTime { sec: 10, nsec: 0 },
+                period: PtpTime { sec, nsec: 0 },
+                on: PtpTime::default(),
+            };
+            if perout_request(index, false, perout(1), true).is_err()
+                || perout_request(
+                    index,
+                    false,
+                    PerOutRequest {
+                        index: 2,
+                        ..perout(1)
+                    },
+                    false,
+                ) != Err(22)
+                || perout_request(index, false, perout(5), false) != Err(34)
+                || perout_request(index, true, perout(1), true) != Err(22)
+            {
+                return Err("PEROUT request rules wrong");
+            }
+            if clock.enabled.lock().last() != Some(&(ClockRequest::PerOut(perout(1)), true)) {
+                return Err("PEROUT did not reach enable");
+            }
+            // Pins: get, verify-locked set, and holder hand-over.
+            if pin_get(index, 2).map(|p| p.func) != Ok(PTP_PF_EXTTS)
+                || pin_get(index, 3) != Err(22)
+                || pin_set(index, 0, PTP_PF_EXTTS, 0) != Err(95)
+                || pin_set(index, 0, PTP_PF_PEROUT, 2) != Err(22)
+                || pin_set(index, 0, PTP_PF_PEROUT, 0).is_err()
+            {
+                return Err("pin rules wrong");
+            }
+            // adjfine reaches the driver in scaled ppm.
+            if clock.adjfine(65536).is_err() || clock.scaled.load(Ordering::Relaxed) != 65536 {
+                return Err("adjfine not driver-owned");
+            }
+            if scaled_ppm_to_ppb(65536) != 1000 {
+                return Err("scaled_ppm_to_ppb wrong");
+            }
+            // Events: every open queue whose mask selects the channel.
+            let a = subscribe(index).ok_or("subscribe failed")?;
+            let b = subscribe(index).ok_or("subscribe failed")?;
+            b.mask_clear_all();
+            if !clock_event(
+                index,
+                ClockEvent::ExtTs {
+                    index: 0,
+                    timestamp_ns: 5_000_000_007,
+                },
+            ) || a.len() != 1
+                || !b.is_empty()
+            {
+                return Err("EXTTS event fan-out wrong");
+            }
+            let ev = a.pop(30);
+            if ev.len() != 1
+                || ev[0].t != (PtpTime { sec: 5, nsec: 7 })
+                || ev[0].flags != PTP_EXTTS_EVENT_VALID
+            {
+                return Err("EXTTS event encoding wrong");
+            }
+            for i in 0..200u64 {
+                clock_event(
+                    index,
+                    ClockEvent::ExtTs {
+                        index: 0,
+                        timestamp_ns: i,
+                    },
+                );
+            }
+            if a.len() != PTP_MAX_TIMESTAMPS - 1 || a.pop(1)[0].t.nsec != 73 {
+                return Err("full queue did not drop the oldest");
+            }
+            if b.mask_enable(PTP_MAX_CHANNELS) != Err(14) {
+                return Err("mask channel bound wrong");
+            }
+            Ok(())
+        })();
+        let queue = subscribe(index);
+        unregister(index);
+        if !queue.is_some_and(|q| q.defunct()) {
+            return TestResult::Fail("unregister did not mark queues defunct");
+        }
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("time", smoke_phc_aux_functions_and_events);
 }

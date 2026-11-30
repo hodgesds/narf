@@ -128,7 +128,13 @@ pub(super) fn adjtime(id: i32, ptr: u64) -> Option<i64> {
             } else {
                 clock.frequency_ppb()
             };
-            if modes != 0 {
+            if modes & 0x100 == 0 && modes & 2 != 0 {
+                // Linux `ptp_clock_adjtime`: ADJ_FREQUENCY without
+                // ADJ_SETOFFSET is `adjfine(timex.freq)` (scaled ppm).
+                clock
+                    .adjfine(timex_i64(&bytes, TIMEX_OFF_FREQ))
+                    .map_err(|e| -i64::from(e))?;
+            } else if modes != 0 {
                 clock.adjust(delta, ppb).map_err(|e| -i64::from(e))?;
             }
             timex_put_i64(
