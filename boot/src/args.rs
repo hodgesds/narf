@@ -44,6 +44,7 @@ use core::str::FromStr;
 /// Distro executable selected for direct launch as PID 1 on the mounted root.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DistroInit {
+    Installed,
     OpenRc,
     Systemd,
 }
@@ -135,13 +136,15 @@ impl<'a> KernelCmdline<'a> {
     }
 
     /// Select the installed root's init from `init=<path>`, the Linux
-    /// canonical form: `/usr/lib/systemd/systemd` selects systemd,
-    /// `/sbin/openrc-init` selects OpenRC. Any other value — including the
+    /// canonical form. `/sbin/init` runs the distribution's installed init,
+    /// `/usr/lib/systemd/systemd` selects systemd and `/sbin/openrc-init`
+    /// selects OpenRC. Any other value — including the
     /// removed `systemd_pid1` / `openrc_pid1` bare flags — selects nothing,
     /// and the kernel launches the in-tree init and getty.
     #[must_use]
     pub fn distro_init(&self) -> Option<DistroInit> {
         match self.value("init") {
+            Some("/sbin/init") => Some(DistroInit::Installed),
             Some("/usr/lib/systemd/systemd") => Some(DistroInit::Systemd),
             Some("/sbin/openrc-init") => Some(DistroInit::OpenRc),
             _ => None,
@@ -285,6 +288,8 @@ mod tests {
             ("", None),
             ("init=", None),
             ("init=/bin/sh", None),
+            ("init=/sbin/init", Some(DistroInit::Installed)),
+            ("init=/bin/sh init=/sbin/init", None),
             ("init=/usr/lib/systemd/systemd", Some(DistroInit::Systemd)),
             ("init=/sbin/openrc-init", Some(DistroInit::OpenRc)),
             // The first init= wins.

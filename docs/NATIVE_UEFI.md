@@ -88,8 +88,11 @@ cargo narf build efi-image --output target/narf-installed.efi \
   --cmdline 'root=UUID=YOUR-FILESYSTEM-UUID init=/usr/lib/systemd/systemd'
 ```
 
-For Gentoo with OpenRC, select the installed `/sbin/openrc-init` as PID 1.
-OpenRC runs the services configured in the sysinit, boot and default runlevels.
+For Gentoo with SysVinit and OpenRC services, select `init=/sbin/init`.
+SysVinit reads the installed `/etc/inittab`, starts the configured OpenRC
+runlevels and listens on `/run/initctl` for the distribution's `reboot` and
+`shutdown` commands. On installations using OpenRC's own PID 1, select
+`init=/sbin/openrc-init` and reboot with `openrc-shutdown -r now`.
 When building an installed-root kernel for OpenRC or systemd, `efi-image`
 includes cgroup v2 and namespace support. If using `--prebuilt`, compile the
 kernel with `boot-init,cgroup-all,container` so elogind can attach login
@@ -99,7 +102,7 @@ On a desktop installation, the default runlevel typically includes
 
 ```sh
 cargo narf build efi-image --output target/narf-openrc.efi \
-  --cmdline 'root=UUID=YOUR-FILESYSTEM-UUID init=/sbin/openrc-init console=ttyS0 console=tty0'
+  --cmdline 'root=UUID=YOUR-FILESYSTEM-UUID init=/sbin/init console=ttyS0 console=tty0'
 ```
 
 Writable ext4 and Btrfs roots save boot logs automatically. When the kernel
@@ -116,7 +119,7 @@ RAM-backed writable session. Neither read-only mode saves a root boot log.
 root and its verified ESP.
 
 To capture OpenRC startup on the same writable root, install the optional
-trace configuration in the Gentoo root before booting with `init=/sbin/openrc-init` and
+trace configuration in the Gentoo root before booting with either Gentoo init selection and
 `narf.rootlog`.
 
 ```sh
@@ -305,7 +308,7 @@ The prompt consumes raw serial input; USB keyboard and graphical password
 entry require a later early-userspace design and are not available here.
 
 `narf.disks=root-ro` preserves all media and can supply the existing RAM-backed
-overlay to `init=/sbin/openrc-init` or `init=/usr/lib/systemd/systemd`. `root-rw` additionally requires btrfs inside the
+overlay to `init=/sbin/init`, `init=/sbin/openrc-init` or `init=/usr/lib/systemd/systemd`. `root-rw` additionally requires btrfs inside the
 container and its existing write-safety gate; the designated container
 partition, its decrypted view, and the verified root-disk ESP gain write
 permission. Other partitions and the whole-disk device remain read-only.

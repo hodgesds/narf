@@ -23,10 +23,10 @@ those subsystems the hooks they need.
 
 ## 3. Public interface
 
-With `boot-init` and `init=/sbin/openrc-init`, the framekernel directly starts the
-selected root's `/sbin/openrc-init` as PID 1 with the system executable
-search path. It installs the distro root before scheduling the task. OpenRC
-selects the runlevels and services from that root. A loader error is reported
+With `boot-init`, either `init=/sbin/init` or `init=/sbin/openrc-init` directly
+starts that executable on the selected root as PID 1 with the system executable
+search path. The framekernel installs the distro root before scheduling the task.
+The installed init selects its runlevels and services. A loader error is reported
 on the boot console and ends the launch attempt.
 
 With `narf.rootlog`, the init thread checkpoints the writable Btrfs root

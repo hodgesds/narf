@@ -980,11 +980,9 @@ fn grub_image_policy_cmdline(cmdline: &str, grub: &GrubImageArgs) -> Result<Stri
     let tokens = cmdline
         .split_whitespace()
         .chain(grub.cmdline_extra.iter().flat_map(|e| e.split_whitespace()));
-    // The distro init is selected by init=: an explicit OpenRC init takes
-    // no systemd tokens; anything else (including no init= at all) boots
-    // systemd, and the generated systemd options follow it.
+    // Only add systemd options when selecting systemd, the installed-root default.
     let init = tokens.clone().find(|arg| arg.starts_with("init="));
-    if init != Some("init=/sbin/openrc-init") {
+    if matches!(init, None | Some("init=/usr/lib/systemd/systemd")) {
         if init.is_none() {
             tail.push_str(" init=/usr/lib/systemd/systemd");
         }
@@ -1348,6 +1346,10 @@ mod disk_policy_tests {
         assert!(line
             .split_whitespace()
             .any(|arg| arg == "init=/sbin/openrc-init"));
+        assert!(!line.contains("systemd"));
+        let distro = grub(&["--root-uuid", UUID, "--cmdline-extra", "init=/sbin/init"]);
+        let line = grub_image_cmdline("", &distro).unwrap();
+        assert!(line.split_whitespace().any(|arg| arg == "init=/sbin/init"));
         assert!(!line.contains("systemd"));
         let plain = grub(&["--cmdline-extra", "quiet"]);
         assert_eq!(

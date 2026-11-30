@@ -7043,6 +7043,9 @@ BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";
         const PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
         match init {
+            DistroInit::Installed => {
+                spawn_rooted_pid1("init", "/mnt/sbin/init", "/mnt", &[PATH]);
+            }
             DistroInit::OpenRc => {
                 spawn_rooted_pid1("openrc-init", "/mnt/sbin/openrc-init", "/mnt", &[PATH]);
             }
