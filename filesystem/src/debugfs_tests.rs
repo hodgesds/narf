@@ -10,6 +10,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
+use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -100,7 +101,7 @@ fn smoke_debugfs_wake_next_toggle() -> TestResult {
 kernel_test_in!("filesystem/debugfs", smoke_debugfs_wake_next_toggle);
 
 fn smoke_debugfs_reflectors_are_read_only() -> TestResult {
-    for name in ["policy", "quantum_unit", "steal_strategy"] {
+    for name in ["policy", "quantum_unit", "steal_strategy", "classes"] {
         let file = match sched_knob(name) {
             Some(f) => f,
             None => return TestResult::Fail("reflector knob missing"),
@@ -120,18 +121,98 @@ fn smoke_debugfs_reflectors_are_read_only() -> TestResult {
 }
 kernel_test_in!("filesystem/debugfs", smoke_debugfs_reflectors_are_read_only);
 
-// The `quantum_unit` reflector renders the installed policy's scheduling unit.
+// The `quantum_unit` reflector renders the installed policy's scheduling unit
+// bracketed first among the fixed option set (Linux block-scheduler style).
 // The in-tree defaults are all `QuantumUnit::Nanos`, and `ACTIVE_QUANTUM_UNIT`
-// defaults to Nanos even before any install, so it reads "nanos".
-fn smoke_debugfs_quantum_unit_reads_nanos() -> TestResult {
+// defaults to Nanos even before any install, so it reads
+// "[nanos] cycles instructions".
+fn smoke_debugfs_quantum_unit_lists_options() -> TestResult {
     let file = match sched_knob("quantum_unit") {
         Some(f) => f,
         None => return TestResult::Fail("sched/quantum_unit knob missing"),
     };
     let value = read_str(&file);
-    if value != "nanos\n" {
-        return TestResult::Fail("quantum_unit reflector did not read \"nanos\\n\"");
+    if value != "[nanos] cycles instructions\n" {
+        return TestResult::Fail(
+            "quantum_unit reflector did not read \"[nanos] cycles instructions\\n\"",
+        );
     }
     TestResult::Pass
 }
-kernel_test_in!("filesystem/debugfs", smoke_debugfs_quantum_unit_reads_nanos);
+kernel_test_in!(
+    "filesystem/debugfs",
+    smoke_debugfs_quantum_unit_lists_options
+);
+
+// The `policy` reflector lists the four built-in policies with the live one
+// bracketed first, so the file is both the value and the option list. The
+// bracketed token is the live policy (or "(none)" before any install); the
+// remaining tokens are the other built-ins, each exactly once.
+fn smoke_debugfs_policy_lists_options() -> TestResult {
+    let file = match sched_knob("policy") {
+        Some(f) => f,
+        None => return TestResult::Fail("sched/policy knob missing"),
+    };
+    let value = read_str(&file);
+    let line = match value.strip_suffix('\n') {
+        Some(l) => l,
+        None => return TestResult::Fail("policy read did not end with a newline"),
+    };
+    let parts: Vec<&str> = line.split(' ').collect();
+    if parts.len() < 4 || parts.len() > 5 {
+        return TestResult::Fail("policy read did not list the built-in policies");
+    }
+    let current = match parts[0].strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        Some(c) => c,
+        None => return TestResult::Fail("policy read did not bracket the current value first"),
+    };
+    let names = ["eevdf", "class", "fifo", "priority"];
+    let mut seen = [false; 4];
+    for (i, part) in parts.iter().enumerate() {
+        let name = if i == 0 { current } else { *part };
+        match names.iter().position(|n| n == &name) {
+            Some(idx) => {
+                if seen[idx] {
+                    return TestResult::Fail("policy read listed an option twice");
+                }
+                seen[idx] = true;
+            }
+            None => {
+                if !(i == 0 && name == "(none)") {
+                    return TestResult::Fail("policy read listed an unknown option");
+                }
+            }
+        }
+    }
+    // With a policy installed all four names appear; pre-install the
+    // bracketed "(none)" sits ahead of the same four names.
+    if !seen.iter().all(|s| *s) {
+        return TestResult::Fail("policy read did not list every built-in");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/debugfs", smoke_debugfs_policy_lists_options);
+
+// The `classes` file tracks the `policy` file: under the ClassScheduler it
+// lists the dispatched classes in rank order; under any other policy it
+// reads "(none)" (no other in-tree policy dispatches `SchedClass`).
+fn smoke_debugfs_classes_matches_policy() -> TestResult {
+    let file = match sched_knob("classes") {
+        Some(f) => f,
+        None => return TestResult::Fail("sched/classes knob missing"),
+    };
+    let policy = match sched_knob("policy") {
+        Some(f) => read_str(&f),
+        None => return TestResult::Fail("sched/policy knob missing"),
+    };
+    let value = read_str(&file);
+    if policy.starts_with("[class]") {
+        if value != "[realtime] interactive default batch idle\n" {
+            return TestResult::Fail("classes did not list the ClassScheduler classes");
+        }
+    } else if value != "(none)\n" {
+        return TestResult::Fail("classes listed classes under a non-class policy");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/debugfs", smoke_debugfs_classes_matches_policy);

@@ -43,10 +43,14 @@
 
 ## 3. Public interface
 
-The read-only scheduler debugfs `sched/quantum_unit` file reports `nanos`,
-`cycles`, or `instructions`, reflecting the scheduler's installed quantum
-unit. Instruction-mode admission and limits are defined in
-`scheduler/specification/spec.md` §3.1.1.
+The read-only scheduler debugfs choice files (`sched/policy`,
+`sched/quantum_unit`, `sched/steal_strategy`) print the live value
+bracketed first among the fixed option set, Linux block-scheduler style
+(e.g. `sched/quantum_unit` reads `[nanos] cycles instructions`), and
+`sched/classes` lists the classes the installed policy dispatches
+(`[realtime] interactive default batch idle` under the class scheduler,
+`(none)` under any other policy). Instruction-mode admission and limits
+are defined in `scheduler/specification/spec.md` §3.1.1.
 
 Drivers add top-level debugfs directories with
 `debugfs::register_dir(name: &'static str, dir: Arc<dyn DirOps>)` (Linux

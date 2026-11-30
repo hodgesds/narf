@@ -17,10 +17,19 @@
 //!   cede at its next syscall exit so the wakee runs promptly instead of after a
 //!   fair quantum. Off by default. Collapses producer/consumer handoff latency
 //!   (stress-ng `--futex`) at some cost to batching.
-//! - `policy` (ro) — the installed [`Scheduler`] name. Wake-time CPU placement
-//!   is the policy's `select_task_rq` (a policy that returns `None` does no
-//!   placement), so an operator needs to see what is active.
-//! - `steal_strategy` (ro) — the installed `StealStrategy` name.
+//! - `policy` (ro) — the installed [`Scheduler`] name, bracketed first among
+//!   the four built-ins, Linux block-scheduler style
+//!   (`[class] eevdf fifo priority`), so the file is both the value and the
+//!   option list.
+//! - `quantum_unit` (ro) — the installed policy's scheduling unit, same
+//!   bracketed treatment (`[nanos] cycles instructions`).
+//! - `steal_strategy` (ro) — the installed `StealStrategy` name, same
+//!   bracketed treatment (`[numa-aware] llc-aware random`).
+//! - `classes` (ro) — the classes the installed policy dispatches, in rank
+//!   order (`[realtime] interactive default batch idle` under the class
+//!   scheduler; `(none)` under any other policy, which dispatches no
+//!   `SchedClass`). Kept separate from `policy` so the policy name and the
+//!   class set are never conflated in one read.
 //!
 //! Drivers add their own top-level directories with [`register_dir`]
 //! (Linux `debugfs_create_dir(name, NULL)`, as DRM creates `dri/`). Their
@@ -44,6 +53,25 @@ struct SchedKnob {
     name: &'static str,
     read: fn() -> String,
     write: Option<fn(&[u8])>,
+}
+
+/// Render a choice reflector, Linux block-scheduler style: the current
+/// value bracketed first, then the remaining options of the fixed set, one
+/// line — e.g. `[class] eevdf fifo priority`. A current value outside the
+/// known set (e.g. `(none)` before any policy is installed) is still
+/// bracketed first, so the bracketed token is always the live value.
+fn bracketed(current: &str, options: &[&str]) -> String {
+    let mut s = String::from("[");
+    s.push_str(current);
+    s.push(']');
+    for opt in options {
+        if *opt != current {
+            s.push(' ');
+            s.push_str(opt);
+        }
+    }
+    s.push('\n');
+    s
 }
 
 /// The core executor's `sched/` knob table. Read-only reflectors surface the
@@ -92,9 +120,7 @@ static SCHED_KNOBS: &[SchedKnob] = &[
         name: "policy",
         read: || {
             let name = narf_scheduler::current_scheduler_name().unwrap_or("(none)");
-            let mut s = String::from(name);
-            s.push('\n');
-            s
+            bracketed(name, &["eevdf", "class", "fifo", "priority"])
         },
         write: None,
     },
@@ -103,12 +129,12 @@ static SCHED_KNOBS: &[SchedKnob] = &[
         read: || {
             // The unit the installed policy schedules the slice in (Linux is
             // always ns; NARF makes it first-class). See `QuantumUnit`.
-            let base = match narf_scheduler::current_scheduler_quantum_unit() {
-                narf_scheduler::QuantumUnit::Nanos => "nanos\n",
-                narf_scheduler::QuantumUnit::Cycles => "cycles\n",
-                narf_scheduler::QuantumUnit::Instructions => "instructions\n",
+            let unit = match narf_scheduler::current_scheduler_quantum_unit() {
+                narf_scheduler::QuantumUnit::Nanos => "nanos",
+                narf_scheduler::QuantumUnit::Cycles => "cycles",
+                narf_scheduler::QuantumUnit::Instructions => "instructions",
             };
-            String::from(base)
+            bracketed(unit, &["nanos", "cycles", "instructions"])
         },
         write: None,
     },
@@ -116,9 +142,30 @@ static SCHED_KNOBS: &[SchedKnob] = &[
         name: "steal_strategy",
         read: || {
             let name = narf_scheduler::current_steal_strategy_name().unwrap_or("(none)");
-            let mut s = String::from(name);
-            s.push('\n');
-            s
+            bracketed(name, &["numa-aware", "llc-aware", "random"])
+        },
+        write: None,
+    },
+    SchedKnob {
+        name: "classes",
+        read: || {
+            // The classes the installed policy dispatches, highest rank
+            // first. Only the built-in ClassScheduler dispatches
+            // `SchedClass` at all; any other policy reads `(none)`.
+            if narf_scheduler::current_scheduler_is_class() {
+                bracketed(
+                    narf_scheduler::SchedClass::Realtime.as_str(),
+                    &[
+                        narf_scheduler::SchedClass::Realtime.as_str(),
+                        narf_scheduler::SchedClass::Interactive.as_str(),
+                        narf_scheduler::SchedClass::Default.as_str(),
+                        narf_scheduler::SchedClass::Batch.as_str(),
+                        narf_scheduler::SchedClass::Idle.as_str(),
+                    ],
+                )
+            } else {
+                String::from("(none)\n")
+            }
         },
         write: None,
     },

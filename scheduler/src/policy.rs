@@ -1198,6 +1198,18 @@ pub fn current_scheduler_name() -> Option<&'static str> {
         .map(|published| published.instance.policy.name())
 }
 
+/// Whether the scheduler installed on the current CPU is the built-in
+/// [`ClassScheduler`] — the only in-tree policy that dispatches
+/// [`SchedClass`] classes. Diagnostics (debugfs `sched/classes`) use this
+/// rather than string-matching the policy name, so an out-of-tree policy
+/// that happens to call itself `"class"` cannot fake a class list.
+pub fn current_scheduler_is_class() -> bool {
+    let cpu = narf_lib::percpu::current_cpu();
+    with_scheduler(CpuId(cpu as u32), |scheduler| {
+        scheduler.is_some_and(|s| s.type_id() == TypeId::of::<ClassScheduler>())
+    })
+}
+
 /// The resolved active [`QuantumUnit`], set once at scheduler install — the
 /// single source of truth for the core's clock-selection branch and for the
 /// unit a policy sees. `0` == `Nanos`.
