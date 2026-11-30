@@ -1980,3 +1980,17 @@ impl HardwareClock for AqPtpClock {
         aq_ptp_verify(&self.pins, pin, func, chan)
     }
 }
+/// `aq_ptp_hwtstamp_config_get(aq_ptp, config)`: the stored
+/// `kernel_hwtstamp_config` (`aq_ndev_hwtstamp_get`).
+// PORT(ptp): stub added by fw — returns the zeroed config until the
+// aq_ptp_s state exists.
+pub fn aq_ptp_hwtstamp_config_get(_nic: &AqNicInner) -> narf_net::nic::HwTstampConfig {
+    narf_net::nic::HwTstampConfig::default()
+}
+/// `ptp_clock_index(aq_ptp_get_ptp_clock(aq_ptp))`: the NARF PHC index
+/// of the registered clock (`aq_ethtool_get_ts_info`'s `phc_index`),
+/// `None` before one is registered.
+// PORT(ptp): stub added by fw.
+pub fn aq_ptp_get_ptp_clock(_aq_ptp: &AqPtp) -> Option<u32> {
+    None
+}
