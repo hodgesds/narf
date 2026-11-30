@@ -833,3 +833,139 @@ kernel_test_in!(
     "drivers/net/aqc113",
     smoke_aqc_life_admin_rebind_keeps_iff_up
 );
+
+// ── mqprio (aq_ndo_setup_tc → aq_nic_setup_tc_mqprio) ──────────────
+
+fn mqprio(num_tc: u8, map: [u8; 8], flags: u32) -> narf_net::nic::Mqprio {
+    let mut m = narf_net::nic::Mqprio {
+        num_tc,
+        prio_tc_map: [0; 16],
+        hw: 1,
+        count: [0; 16],
+        offset: [0; 16],
+        mode: 0,
+        shaper: 0,
+        flags,
+        min_rate: [0; 16],
+        max_rate: [0; 16],
+        preemptible_tcs: 0,
+    };
+    m.prio_tc_map[..8].copy_from_slice(&map);
+    m
+}
+
+fn tc_change(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>, name: &str) -> TestResult {
+    use crate::hw::NicError;
+    use crate::netdev::{aq_ndev_admin_work, aq_ndo_setup_tc};
+    // aq_validate_mqprio_opt: 3 TCs (not a power of two), 16 TCs (over
+    // min(tcs_max 8, AQ_CFG_TCS_MAX 8)): -EOPNOTSUPP.
+    if aq_ndo_setup_tc(nic, &mqprio(3, [0; 8], 0)) != Err(NicError::NotSupported)
+        || aq_ndo_setup_tc(nic, &mqprio(16, [0; 8], 0)) != Err(NicError::NotSupported)
+    {
+        return TestResult::Fail("invalid TC counts accepted");
+    }
+    narf_net::iface::set_link_state(name, true);
+    if aq_ndev_admin_work(nic).is_err() || !running(nic) {
+        return TestResult::Fail("could not open the device");
+    }
+    // 4 TCs, shaper max rates in bytes/s: 125e6 → 1000 Mbit/s, 625e3 →
+    // 5 Mbit/s → raised to the 10 Mbit/s minimum. TC_MQPRIO_F_MAX_RATE
+    // = 0x8; min rates (0x4) are Antigua-only and accepted here: 2.5e6
+    // → 20, 1.25e6 → 10 → raised to 20.
+    let mut m = mqprio(4, [0, 0, 1, 1, 2, 2, 3, 3], 0x8 | 0x4);
+    m.max_rate[0] = 125_000_000;
+    m.max_rate[2] = 625_000;
+    m.min_rate[1] = 2_500_000;
+    m.min_rate[3] = 1_250_000;
+    let reboots = dev.reboots();
+    if aq_ndo_setup_tc(nic, &m).is_err() {
+        return TestResult::Fail("4-TC mqprio refused");
+    }
+    {
+        let g = nic.lock();
+        let c = &g.hw.cfg;
+        if c.tcs != 4 || !c.is_qos || c.is_ptp || c.prio_tc_map != [0, 0, 1, 1, 2, 2, 3, 3] {
+            return TestResult::Fail("4-TC cfg: tcs / is_qos / is_ptp / map wrong");
+        }
+        if c.tc_max_rate[..4] != [1000, 0, 10, 0] {
+            return TestResult::Fail("max rates not bytes/s / 125000 with the 10 Mbit/s floor");
+        }
+        if c.tc_min_rate[..4] != [0, 20, 0, 20] || c.tc_min_rate_msk != 0b1010 {
+            return TestResult::Fail("min rates / mask wrong");
+        }
+        if g.ndev.num_tc != 4 {
+            return TestResult::Fail("netdev_set_num_tc not applied");
+        }
+    }
+    // dev_close + dev_open: one firmware reboot, back running with
+    // IFF_UP, and the Antigua 4-TC buffers programmed (TX 128/4 = 32,
+    // RX 172/4 = 43).
+    if !running(nic) || !iff_up(name) || dev.reboots() != reboots + 1 {
+        return TestResult::Fail("TC change did not close and re-open the device");
+    }
+    if dev.bank_get(0x7910) != 32 || dev.bank_get(0x5740) != 43 {
+        return TestResult::Fail("re-open did not program the 4-TC buffers");
+    }
+    // The same configuration again is a no-op.
+    if aq_ndo_setup_tc(nic, &m).is_err() || dev.reboots() != reboots + 1 {
+        return TestResult::Fail("an unchanged TC count re-opened the device");
+    }
+    // Delete (all zero): one TC, QoS off, PTP back, the zero map.
+    if aq_ndo_setup_tc(nic, &mqprio(0, [0; 8], 0)).is_err() {
+        return TestResult::Fail("mqprio delete refused");
+    }
+    {
+        let g = nic.lock();
+        let c = &g.hw.cfg;
+        if c.tcs != 1 || c.is_qos || !c.is_ptp || c.prio_tc_map != [0; 8] {
+            return TestResult::Fail("delete did not restore one TC with PTP");
+        }
+    }
+    // A second delete with QoS off is a no-op.
+    let reboots = dev.reboots();
+    if aq_ndo_setup_tc(nic, &mqprio(0, [0; 8], 0)).is_err() || dev.reboots() != reboots {
+        return TestResult::Fail("delete with QoS off re-opened the device");
+    }
+    // While down, the change only edits the configuration.
+    narf_net::iface::set_link_state(name, false);
+    let _ = aq_ndev_admin_work(nic);
+    let reboots = dev.reboots();
+    if aq_ndo_setup_tc(nic, &mqprio(8, [0, 1, 2, 3, 4, 5, 6, 7], 0)).is_err()
+        || running(nic)
+        || iff_up(name)
+        || dev.reboots() != reboots
+        || nic.lock().hw.cfg.tcs != 8
+    {
+        return TestResult::Fail("TC change on a down device opened it");
+    }
+    TestResult::Pass
+}
+
+fn smoke_aqc_life_mqprio_tc_change() -> TestResult {
+    let dev = A2Dev::new();
+    let nic = a2_nic(&dev);
+    if nic.aq_nic_ndev_prepare().is_err() {
+        return TestResult::Fail("aq_nic_ndev_prepare failed");
+    }
+    let name = bind_iface(&nic, "aqtc%d");
+    let r = tc_change(&dev, &nic, &name);
+    narf_net::iface::set_link_state(&name, false);
+    let _ = crate::netdev::aq_ndev_admin_work(&nic);
+    narf_net::iface::unregister(&name);
+    if r != TestResult::Pass {
+        return r;
+    }
+    // Minimum rates need Antigua (ATL_HW_IS_CHIP_FEATURE(ANTIGUA), set by
+    // hw_atl2_utils_initfw): an AQC107 refuses them, max rates pass.
+    let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x07B1, 0).expect("AQC107 board");
+    let regs: Arc<dyn RegIo + Send + Sync> = RegFile::new();
+    let b0 = crate::nic::AqNic::new(board, AqHw::new(regs, board.caps), None, 1);
+    if crate::netdev::aq_validate_mqprio_opt(&b0, &mqprio(2, [0; 8], 0x4), 2)
+        != Err(crate::hw::NicError::NotSupported)
+        || crate::netdev::aq_validate_mqprio_opt(&b0, &mqprio(2, [0; 8], 0x8), 2).is_err()
+    {
+        return TestResult::Fail("B0 min-rate / max-rate validation wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_mqprio_tc_change);
