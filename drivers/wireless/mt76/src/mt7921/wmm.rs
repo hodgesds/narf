@@ -95,13 +95,17 @@ impl Parameters {
         self.acm
     }
 
-    /// mt7925_mcu_set_tx uses mac80211 AC order (VO, VI, BE, BK) and
-    /// contention-window exponents in one UNI TLV per queue.
+    /// `mt7925_mcu_set_tx` (`MCU_UNI_CMD(EDCA_UPDATE)`): the `bss_idx`
+    /// header, then one `struct edca` TLV per queue with
+    /// contention-window exponents. `mt7925_conf_tx` stores
+    /// `queue_params[mq_to_aci[queue]]` ("firmware uses access class
+    /// index") and `mt7925_mcu_set_tx` sends `e->queue = ac` with
+    /// `queue_params[ac]`: queue N is ACI N (0 BE, 1 BK, 2 VI, 3 VO),
+    /// the canonical order `ac[]` already holds.
     pub(crate) fn encode_uni(self, bss: u8) -> [u8; 52] {
         let mut body = [0; 52];
         body[0] = bss;
-        for (queue, (row, index)) in body[4..].chunks_exact_mut(12).zip([3, 2, 0, 1]).enumerate() {
-            let ac = self.ac[index];
+        for (queue, (row, ac)) in body[4..].chunks_exact_mut(12).zip(self.ac).enumerate() {
             row[2..4].copy_from_slice(&12u16.to_le_bytes());
             row[4] = queue as u8;
             row[5] = 0x0f;

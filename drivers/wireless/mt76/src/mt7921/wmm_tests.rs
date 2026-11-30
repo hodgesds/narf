@@ -193,6 +193,52 @@ kernel_test_in!(
     mt76_wmm_parameter_validation_and_native_edca_wire_values
 );
 
+/// MT7925 `MCU_UNI_CMD(EDCA_UPDATE)` (`mt7925_mcu_set_tx`): `mt7925_conf_tx`
+/// files mac80211's queue under `queue_params[mq_to_aci[queue]]` and
+/// `set_tx` sends `e->queue = ac` with `queue_params[ac]`, so firmware
+/// queue N is ACI N: queue 0 carries BE, 3 carries VO. CW fields are
+/// `fls(cw)` exponents. The CONNAC2 CE row order stays BE/BK/VI/VO.
+#[inline(never)]
+fn mt76_wmm_mt7925_edca_queue_index_is_the_access_category() -> TestResult {
+    let parameters = Parameters::parse(&PARAMETERS).unwrap().unwrap();
+    let row = |queue: u8, cw_min: u8, cw_max: u8, txop: u16, aifs: u8| {
+        let mut row = [0u8; 12];
+        row[2] = 12;
+        row[4] = queue;
+        row[5] = 0x0f;
+        row[6] = cw_min;
+        row[7] = cw_max;
+        row[8..10].copy_from_slice(&txop.to_le_bytes());
+        row[10] = aifs;
+        row
+    };
+    let mut expected = [0u8; 52];
+    expected[0] = 3;
+    for (index, record) in [
+        row(0, 4, 10, 0, 3), // BE: CW 15/1023, AIFSN 3
+        row(1, 4, 10, 0, 7), // BK: CW 15/1023, AIFSN 7
+        row(2, 3, 4, 94, 2), // VI: CW 7/15, TXOP 94
+        row(3, 2, 3, 47, 2), // VO: CW 3/7, TXOP 47
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        expected[4 + index * 12..16 + index * 12].copy_from_slice(&record);
+    }
+    if parameters.encode_uni(3) != expected {
+        return TestResult::Fail("MT7925 EDCA queue index is not the WMM ACI");
+    }
+    // The CONNAC2 command keeps its own order (BE row first).
+    if parameters.edca()[..10] != [15, 0, 255, 3, 0, 0, 3, 0, 0, 0] {
+        return TestResult::Fail("CONNAC2 EDCA row order changed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/wmm",
+    mt76_wmm_mt7925_edca_queue_index_is_the_access_category
+);
+
 fn mt76_wmm_negotiated_open_and_wpa2_program_edca_before_qos_peer() -> TestResult {
     for wpa2 in [false, true] {
         let (mut session, bss) = prepared(true, wpa2);

@@ -477,7 +477,15 @@ fn vht_policy(wide: u32, upper: u32) -> Arc<CurrentPolicy> {
 /// An MT7922 VHT station associated (WPA2) at `width` on channel 36 under
 /// `policy`, and the AP's address.
 fn vht_associated(width: u8, policy: Arc<CurrentPolicy>) -> Option<(NativeSession, [u8; 6])> {
-    let (mut session, bss, _) = super::vht_tests::prepared(width, true);
+    vht_associated_on(0, width, policy)
+}
+/// [`vht_associated`] on the radio `chip_id` reports.
+fn vht_associated_on(
+    chip_id: u16,
+    width: u8,
+    policy: Arc<CurrentPolicy>,
+) -> Option<(NativeSession, [u8; 6])> {
+    let (mut session, bss, _) = super::vht_tests::prepared_on(width, true, chip_id);
     session.backend.tx_policy = Some(policy.clone());
     let domain = policy.database.snapshot()?;
     let State::RadioReady(info) = session.state else {
@@ -720,4 +728,61 @@ fn mt7922_station_follows_a_channel_switch_at_the_announced_width() -> TestResul
 kernel_test_in!(
     "drivers/wireless/mt7921/dfs",
     mt7922_station_follows_a_channel_switch_at_the_announced_width
+);
+
+/// An MT7925 station follows a Beacon width change (80 -> 20 MHz on 36)
+/// with exactly one CONNAC3 `bss_rlm_tlv` (`mt7925_change_chanctx` ->
+/// `mt7925_mcu_set_chctx`: control, centre, centre2, bw, tx, rx,
+/// ht_op_info, sco, band). The CONNAC2 RLM (`mt76_connac_mcu_uni_set_chctx`)
+/// carries `short_st` before `ht_op_info`; read as `bss_rlm_tlv` it
+/// shifts every later byte and the band lands as 0 at 20 MHz.
+fn connac3_width_change() -> Result<(), &'static str> {
+    use crate::mt7925::mcu::{RLM_BAND_5G, RLM_BW_20};
+    let (mut session, ap) =
+        vht_associated_on(0x7925, 2, vht_policy(80, 80)).ok_or("MT7925 80 MHz association")?;
+    session
+        .backend
+        .packets
+        .push_back(vht_beacon(ap, 36, 0, &[]));
+    if session.receive_ethernet().is_err() || session.station.bw_change.is_none() {
+        return Err("narrower Beacon not recorded as a width change");
+    }
+    // The control work runs the CONNAC3 firmware protocol; the Beacon above
+    // came in the fixture's CONNAC2 RX descriptor.
+    session.firmware.connac3 = true;
+    let from = session.backend.frames.len();
+    let now = session.backend.ticks.get();
+    session.backend.ticks.set(now + 1_000_000_000);
+    if !session.keys_pending() || run(Box::pin(session.service_keys())).is_err() {
+        return Err("MT7925 width change service");
+    }
+    let rlm: Vec<&[u8]> = session.backend.frames[from..]
+        .iter()
+        .map(|(_, f)| &f[..])
+        .filter(|f| {
+            f.len() == 68 && f[34..36] == [2, 0] && f[43] == 7 && f[52..56] == [2, 0, 16, 0]
+        })
+        .collect();
+    if rlm.len() != 1
+        || rlm[0][56..60] != [36, 36, 0, RLM_BW_20]
+        || rlm[0][62..65] != [0, 0, RLM_BAND_5G]
+    {
+        return Err("MT7925 width change sent a CONNAC2 RLM or a wrong bss_rlm_tlv");
+    }
+    if session
+        .station
+        .permission
+        .is_none_or(|p| p.native_width() != 0)
+        || !matches!(session.state, State::Associated { .. })
+    {
+        return Err("MT7925 station not at 20 MHz after the width change");
+    }
+    Ok(())
+}
+fn mt7925_station_width_change_sends_only_the_connac3_rlm() -> TestResult {
+    connac3_width_change().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/dfs",
+    mt7925_station_width_change_sends_only_the_connac3_rlm
 );

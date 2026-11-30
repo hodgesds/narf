@@ -4213,6 +4213,15 @@ impl<B: Backend> Session<B> {
         );
         self.reconfigure_station_channel(info, used.primary, grant, tx_streams)
             .await?;
+        if self.firmware.connac3 {
+            // `reconfigure_station_channel` already sent the CONNAC3
+            // `bss_rlm_tlv` (`mt7925_change_chanctx` ->
+            // `mt7925_mcu_set_chctx`). The CONNAC2 RLM below carries
+            // `short_st` before `ht_op_info`: read as `bss_rlm_tlv`
+            // (mt7925/mcu.h) every later field slides one byte and the
+            // band lands as 0 at 20 MHz.
+            return Ok(());
+        }
         let chains = (1 << info.capabilities.phy.spatial_streams.min(2)) - 1;
         self.exchange_station(
             Command::Unified { id: 2 },
@@ -4322,9 +4331,10 @@ impl<B: Backend> Session<B> {
     ) -> Result<(), Error> {
         let vif = self.station.link.vif();
         if self.firmware.connac3 {
+            // `mt7925_mcu_set_tx`: `hdr.bss_idx = mconf->mt76.idx`.
             self.exchange(
                 Command::Unified { id: 4 },
-                &parameters.encode_uni(vif.index()),
+                &parameters.encode_uni(self.station.link.bss()),
             )
             .await?;
         } else {
