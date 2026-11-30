@@ -874,40 +874,7 @@ pub fn decode_rx_wb(wb: &RxdWb, frame_max: u32) -> RxDecode {
 // cited at the top of this file; the fake's expected values are
 // computed from the same sources independently (see `tests.rs`).
 
-/// Minimal 32-bit register access for the Atlantic register file.
-pub(crate) trait RegIo {
-    fn read32(&self, offset: u64) -> u32;
-    fn write32(&self, offset: u64, value: u32);
-
-    /// Read-modify-write of a bitfield: set the masked bits to
-    /// `value` (already shifted into place).
-    fn rmw32(&self, offset: u64, mask: u32, value: u32) {
-        let cur = self.read32(offset);
-        self.write32(offset, (cur & !mask) | (value & mask));
-    }
-
-    /// Set one bit.
-    fn set_bit(&self, offset: u64, bit: u32) {
-        self.rmw32(offset, bit, bit);
-    }
-
-    /// Clear one bit.
-    fn clear_bit(&self, offset: u64, bit: u32) {
-        self.rmw32(offset, bit, 0);
-    }
-}
-
-impl RegIo for MmioRegion {
-    fn read32(&self, offset: u64) -> u32 {
-        // SAFETY: identity-mapped MMIO; the caller owns the BAR.
-        unsafe { MmioRegion::read32(self, offset) }
-    }
-
-    fn write32(&self, offset: u64, value: u32) {
-        // SAFETY: identity-mapped MMIO; the caller owns the BAR.
-        unsafe { MmioRegion::write32(self, offset, value) }
-    }
-}
+pub(crate) use crate::hw::RegIo;
 
 // ── Bring-up sequence (register conversation) ───────────────────────
 

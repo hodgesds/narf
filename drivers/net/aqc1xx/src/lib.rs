@@ -19,6 +19,9 @@ extern crate alloc;
 pub use narf_drivers_net_core::*;
 
 #[cfg(feature = "builtin")]
+mod hw;
+
+#[cfg(feature = "builtin")]
 pub mod aqc100;
 
 #[cfg(feature = "builtin")]
