@@ -52,6 +52,8 @@ use crate::udp_sock::{deliver_icmp_error_in, SockError};
 // identifier (the socket's hash in the ping table; here we use a
 // monotonically incrementing counter).
 
+pub mod raw;
+
 static NEXT_ECHO_ID: AtomicU16 = AtomicU16::new(1);
 
 // ── Received ICMP datagram ─────────────────────────────────────────
@@ -403,13 +405,10 @@ pub fn icmp_echo_send_tstamped(
     // `ip_neigh_for_gw()`. Pinging anything off-link ARPed the remote address
     // on the local link and failed. `ping_v4_sendmsg` never waits for the
     // neighbour: an unresolved one gets the request queued on it below.
-    let (dst_mac, unresolved) = if target == [255, 255, 255, 255] {
-        ([0xFF; 6], None)
+    let dst_mac = if target == [255, 255, 255, 255] {
+        Some([0xFF; 6])
     } else {
-        match crate::arp_cache::lookup(&iface.name, nexthop) {
-            Some(mac) => (mac, None),
-            None => ([0u8; 6], Some(nexthop)),
-        }
+        crate::arp_cache::lookup(&iface.name, nexthop)
     };
 
     // Build: Eth + IPv4 + ICMP echo request — straight in a buffer of the
@@ -417,14 +416,19 @@ pub fn icmp_echo_send_tstamped(
     // a resolved neighbour, in memory otherwise.
     let ip_total = IPV4_HDR_LEN + icmp_len;
     let frame_len = ETH_HDR_LEN + ip_total;
-    let mut frame = if unresolved.is_none() && ip_total <= mtu as usize {
+    let mut frame = if dst_mac.is_some() && ip_total <= mtu as usize {
         let probe = crate::rss::flow_probe_ipv4(src_ip, target, IP_PROTO_ICMP, sock.identifier, 0);
         iface.tx_buf(frame_len, &probe, info)
     } else {
         iface::TxBuf::mem(frame_len)
     };
 
-    write_eth_header(&mut frame, dst_mac, iface.mac, ETHERTYPE_IPV4);
+    write_eth_header(
+        &mut frame,
+        dst_mac.unwrap_or([0; 6]),
+        iface.mac,
+        ETHERTYPE_IPV4,
+    );
     write_ipv4_header(
         &mut frame[ETH_HDR_LEN..],
         ip_total as u16,
@@ -480,7 +484,7 @@ pub fn icmp_echo_send_tstamped(
         sock.sync_readiness(&pending);
     }
 
-    if let Some(nexthop) = unresolved {
+    if dst_mac.is_none() {
         let mut frame = frame.into_vec(&iface);
         let net_ns_id = sock.net_ns_id;
         let ignore_df = crate::ip_output::ip_sk_ignore_df(pmtudisc);
@@ -678,6 +682,8 @@ pub fn icmp_raw_recv(sock: &Arc<IcmpRawSocket>) -> Option<IcmpDatagram> {
 /// ICMP socket error type.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IcmpError2 {
+    /// The supplied IP_HDRINCL header does not describe an IPv4 ICMP datagram.
+    InvalidHeader,
     NoInterface,
     NetworkUnreachable,
     BufferTooSmall,
@@ -791,7 +797,7 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
         dev: iface,
         nexthop,
         src,
-    } = match iface::ethernet_route_in(net_ns_id, src_ip, 0) {
+    } = match raw::route(net_ns_id, src_ip, 0) {
         Some(i) => i,
         None => return,
     };
@@ -807,7 +813,11 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
     }
     // `icmp_reply` runs in the RX path: an unresolved neighbour queues the
     // reply rather than waiting for it.
-    let dst_mac = crate::arp_cache::lookup(&iface.name, nexthop);
+    let dst_mac = if iface.name == "lo" {
+        Some(iface.mac)
+    } else {
+        crate::arp_cache::lookup(&iface.name, nexthop)
+    };
     let reply_src = if iface::is_local_addr_in(net_ns_id, dst_ip) {
         dst_ip
     } else {
@@ -876,40 +886,50 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
         frame.discard(&iface);
         return;
     }
-    if dst_mac.is_some() {
+    let _ = finish_output(net_ns_id, frame, iface, nexthop, dst_mac, mtu, true);
+}
+
+/// Submit through the route's Ethernet device; queue unresolved next hops
+/// on that same device until their ARP reply arrives.
+fn finish_output(
+    ns: u64,
+    mut frame: iface::TxBuf,
+    iface: iface::NetIfaceSnapshot,
+    nexthop: [u8; 4],
+    mac: Option<[u8; 6]>,
+    mtu: u32,
+    ignore_df: bool,
+) -> Result<(), crate::ip_output::OutputError> {
+    let transmit = move |iface: &iface::NetIfaceSnapshot, frame: &[u8]| {
+        crate::ip_output::ip_finish_output(ns, frame, ETH_HDR_LEN, mtu, ignore_df, |f| {
+            iface.xmit(f)
+        })
+    };
+    if let Some(mac) = mac {
+        frame[..6].copy_from_slice(&mac);
         if !crate::ip_output::needs_fragment(&frame, ETH_HDR_LEN, mtu) {
-            let _ = frame.xmit(&iface, crate::TxMeta::plain(), iface::TxSkbInfo::default());
-            return;
+            return frame
+                .xmit(&iface, crate::TxMeta::plain(), iface::TxSkbInfo::default())
+                .map_err(|()| crate::ip_output::OutputError::Output);
         }
-        let frame = frame.into_vec(&iface);
-        let _ =
-            crate::ip_output::ip_finish_output(net_ns_id, &frame, ETH_HDR_LEN, mtu, true, |f| {
-                iface.xmit(f)
-            });
-        return;
+        return transmit(&iface, &frame.into_vec(&iface));
     }
     let mut frame = frame.into_vec(&iface);
+    let name = iface.name.clone();
     let len = frame.len();
-    let on_device = iface.name.clone();
     crate::tcp_stack::neigh_output_on(
-        net_ns_id,
-        &on_device,
+        ns,
+        &name,
         nexthop,
         len,
         alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {
                 frame[..6].copy_from_slice(&mac);
-                let _ = crate::ip_output::ip_finish_output(
-                    net_ns_id,
-                    &frame,
-                    ETH_HDR_LEN,
-                    mtu,
-                    true,
-                    |f| iface.xmit(f),
-                );
+                let _ = transmit(&iface, &frame);
             }
         }),
     );
+    Ok(())
 }
 
 fn handle_echo_reply(net_ns_id: u64, _src_ip: [u8; 4], icmp_body: &[u8], meta: EchoRxMeta) {

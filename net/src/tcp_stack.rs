@@ -989,7 +989,13 @@ fn reverse_path_ok(net_ns_id: u64, iface_in: &str, src: [u8; 4]) -> bool {
 /// `ip_local_deliver_finish`: hand a whole, LOCAL_IN-accepted datagram to
 /// its transport protocol. `csum_verified` is the driver/GRO
 /// `CHECKSUM_UNNECESSARY` verdict; it never covers a reassembled datagram.
-fn local_deliver_finish(net_ns_id: u64, iface_in: &str, body: &[u8], csum_verified: bool) {
+fn local_deliver_finish(
+    net_ns_id: u64,
+    iface_in: &str,
+    eth: &pkt::EthHeader,
+    body: &[u8],
+    csum_verified: bool,
+) {
     let (ip, payload) = match parse_ipv4(body) {
         Some(t) => t,
         None => return,

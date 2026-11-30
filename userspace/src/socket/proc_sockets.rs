@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use narf_lib::sync::IrqSafeSpinLock;
 
-static SOCKETS: IrqSafeSpinLock<BTreeMap<(u16, u64), Weak<SocketFile>>> =
+static SOCKETS: IrqSafeSpinLock<BTreeMap<(u16, u32, u64), Weak<SocketFile>>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
 pub(super) fn tracked(domain: u16, kind: u32) -> bool {
@@ -16,13 +16,14 @@ pub(super) fn tracked(domain: u16, kind: u32) -> bool {
 }
 
 pub(super) fn track(socket: &Arc<SocketFile>) {
-    SOCKETS
-        .lock()
-        .insert((socket.domain, socket.inode.ino), Arc::downgrade(socket));
+    SOCKETS.lock().insert(
+        (socket.domain, socket.kind, socket.inode.ino),
+        Arc::downgrade(socket),
+    );
 }
 
-pub(super) fn forget(domain: u16, inode: u64) {
-    SOCKETS.lock().remove(&(domain, inode));
+pub(super) fn forget(domain: u16, kind: u32, inode: u64) {
+    SOCKETS.lock().remove(&(domain, kind, inode));
 }
 
 pub(super) fn current_net_ns_id() -> u64 {
@@ -33,12 +34,16 @@ pub(super) fn current_net_ns_id() -> u64 {
     0
 }
 
-fn sockets_in(domain: u16, namespace: u64) -> impl Iterator<Item = Arc<SocketFile>> {
+fn sockets_in(
+    domain: u16,
+    namespace: u64,
+    kind: Option<u32>,
+) -> impl Iterator<Item = Arc<SocketFile>> {
     // The last reference can run SocketFile::drop. Release the index lock
     // before upgrading weak references, inspecting socket state or dropping them.
     let sockets: Vec<_> = SOCKETS
         .lock()
-        .range((domain, 0)..=(domain, u64::MAX))
+        .range((domain, kind.unwrap_or(0), 0)..=(domain, kind.unwrap_or(u32::MAX), u64::MAX))
         .map(|(_, socket)| socket.clone())
         .collect();
     sockets
@@ -47,11 +52,16 @@ fn sockets_in(domain: u16, namespace: u64) -> impl Iterator<Item = Arc<SocketFil
         .filter(move |socket| socket.net_ns_id() == namespace)
 }
 
+pub(super) fn raw_icmp_sockets_in(namespace: u64) -> impl Iterator<Item = Arc<SocketFile>> {
+    sockets_in(AF_INET, namespace, Some(SOCK_RAW))
+        .filter(|socket| socket.protocol == super::IPPROTO_ICMP)
+}
+
 /// TCP endpoints implemented by local rings rather than the network stack.
 /// Wired listeners/connections already appear in the stack's snapshot; a
 /// bound-only socket has not entered the TCP hash tables and is omitted too.
 pub fn tcp4_loopback_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs::net::TcbSnapshot> {
-    sockets_in(AF_INET, namespace)
+    sockets_in(AF_INET, namespace, Some(SOCK_STREAM))
         .filter_map(|socket| {
             let state = socket.state.lock();
             let (local_addr, local_port, remote_addr, remote_port, state_code, rx_queue) =
@@ -111,7 +121,7 @@ pub fn tcp4_loopback_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs:
 pub fn tcp6_loopback_snapshot_in(
     namespace: u64,
 ) -> Vec<narf_filesystem::procfs::net::Tcb6Snapshot> {
-    sockets_in(AF_INET6, namespace)
+    sockets_in(AF_INET6, namespace, Some(SOCK_STREAM))
         .filter_map(|socket| {
             let state = socket.state.lock();
             let (local_addr, local_port, remote_addr, remote_port, state_code, rx_queue) =
@@ -159,7 +169,7 @@ pub fn tcp6_loopback_snapshot_in(
 }
 
 pub fn raw4_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs::net::RawSocketSnapshot> {
-    sockets_in(AF_INET, namespace)
+    sockets_in(AF_INET, namespace, Some(SOCK_RAW))
         .filter_map(|socket| {
             let state = socket.state.lock();
             let SocketState::InetRaw {
@@ -184,7 +194,7 @@ pub fn raw4_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs::net::Raw
 }
 
 pub fn raw6_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs::net::Raw6SocketSnapshot> {
-    sockets_in(AF_INET6, namespace)
+    sockets_in(AF_INET6, namespace, Some(SOCK_RAW))
         .filter_map(|socket| {
             let state = socket.state.lock();
             let SocketState::Inet6Raw {
@@ -210,7 +220,7 @@ pub fn raw6_snapshot_in(namespace: u64) -> Vec<narf_filesystem::procfs::net::Raw
 
 pub(crate) fn render_unix(namespace: u64) -> Vec<u8> {
     let mut out = b"Num       RefCount Protocol Flags    Type St Inode Path\n".to_vec();
-    for socket in sockets_in(AF_UNIX, namespace) {
+    for socket in sockets_in(AF_UNIX, namespace, None) {
         let (flags, state, addr, inode) = {
             let state = socket.state.lock();
             let inode = socket.inode.ino;

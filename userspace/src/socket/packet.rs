@@ -612,10 +612,7 @@ impl SocketFile {
         };
         let filter = match bpf {
             Some(prog) => Some(packet::SkFilter::Ebpf(prog)),
-            None => classic
-                .as_deref()
-                .and_then(narf_net::cbpf::Program::from_bytes)
-                .map(|p| packet::SkFilter::Classic(Arc::new(p))),
+            None => classic.map(packet::SkFilter::Classic),
         };
         sock.set_sk_filter(filter);
         sock.set_rcvbuf(rcvbuf);

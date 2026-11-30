@@ -1755,6 +1755,11 @@ is namespace-scoped. ICMP echo and raw delivery, plus ICMP-originated TCP/UDP
 errors, are restricted to the receiving namespace. TCP, UDP, and ICMP output resolves only namespace-owned
 interfaces and routes and traverses that namespace's `LOCAL_OUT` and
 `POST_ROUTING` netfilter hooks.
+`icmp_sock::raw::send` transmits the supplied ICMP bytes through IPv4 output,
+using the socket's namespace, bound source, output interface and PMTU mode.
+`icmp_sock::raw::install_rx_hook` registers the socket fanout that receives
+the full reassembled IPv4 datagram after LOCAL_IN and before ICMP processing.
+
 ICMP echo-reply demultiplexing indexes each live socket by
 `(network-namespace id, echo identifier)` in cache-line-isolated shards. RX
 holds a registry shard only to obtain its socket reference, then modifies that

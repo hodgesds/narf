@@ -2606,6 +2606,17 @@ while a V6ONLY reservation remains independent. NARF's family demux lock may
 nest the reservation lock, but the reservation layer never enters either
 family table, providing a fixed lock order without an IPv4/IPv6 ABBA path.
 
+`AF_INET/SOCK_RAW/IPPROTO_ICMP` transmits the caller's ICMP identifier,
+sequence, checksum and payload on the selected IPv4 route. With `IP_HDRINCL`
+the caller supplies the IPv4 header and its options. Each matching raw socket
+in the receiving network namespace obtains the complete IPv4 datagram with
+the IPv4 header, filtered by bound address, connected peer and bound device.
+An ICMP_FILTER mask can block selected ICMP types. An attached classic BPF
+program sees the IPv4 header at offset zero and its return value limits the
+bytes queued. A local ping delivers both Echo Request and Echo Reply to an
+unfiltered receiver. Raw socket creation
+requires `CAP_NET_RAW` in the network namespace's owning user namespace.
+
 AF_INET6 registers `SOCK_RAW` with `IPPROTO_ICMPV6` (58) and other raw protocols;
 opening one requires `CAP_NET_RAW` authority and must not return `EAFNOSUPPORT`.
 Native IPv6 raw sockets retain 128-bit local and peer addresses, link-local /
