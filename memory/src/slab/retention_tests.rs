@@ -24,6 +24,13 @@ const CHURN_FRAMES: usize = 128;
 /// runs.
 const NOISE_FRAMES: usize = super::MAG_SIZE + 8;
 
+/// Frames other CPUs can pin with live blocks across the assert window: a
+/// block another CPU allocates from an empty frame and still holds keeps
+/// that frame partial after the drain has run. Magazine pins are counted
+/// exactly via `ClassDetail::magazine_free` at the assert site instead of
+/// guessed (same 8-frame value as the shrink smoke's `OTHER_CPU_NOISE`).
+const OTHER_CPU_LIVE_FRAMES: usize = 8;
+
 /// SLUB keeps at most `min_partial` (5..=10) empty slabs per node; the
 /// retained empty-frame cache must be no larger.
 const MAX_EMPTY_CACHE: usize = 10;
@@ -93,6 +100,17 @@ fn churn_every_class() -> Result<(), TestResult> {
 /// maintenance hook has run, every class is back at its baseline frame count
 /// plus at most a SLUB-sized empty-frame cache. Fails while freed frames are
 /// parked until a class's whole free pool passes a large watermark.
+///
+/// Determinism (#2674): the drain never flushes magazines, so a frame with
+/// any block parked in a per-CPU magazine stays partial and undetachable
+/// by design (bounded by `MAG_SIZE` blocks per CPU, each pinning at most
+/// one frame). The old fixed noise allowance (`MAG_SIZE + 8`) covered
+/// ~1.5 CPUs' magazines, but the x86_64 guest has 16 vCPUs and aarch64
+/// has 2 — a full magazine on one other CPU already exceeds it, and every
+/// sighting was kmalloc-16, the hottest class. The `frames` pin therefore
+/// counts the pins that are actually there (`magazine_free`) instead of
+/// guessing them; the `empty_frames` pin is unchanged and is what guards
+/// the drain's real job (returning tracked-empty frames past `min_partial`).
 fn smoke_slab_mixed_churn_returns_empty_frames() -> TestResult {
     let mut base = [0usize; N_CLASSES];
     for (c, slot) in base.iter_mut().enumerate() {
@@ -108,7 +126,7 @@ fn smoke_slab_mixed_churn_returns_empty_frames() -> TestResult {
     }
     for (c, &before) in base.iter().enumerate() {
         let d = class_detail(c);
-        if d.frames > before + MAX_EMPTY_CACHE + NOISE_FRAMES {
+        if d.frames > before + MAX_EMPTY_CACHE + d.magazine_free + OTHER_CPU_LIVE_FRAMES {
             return TestResult::Fail(match c {
                 0 => "kmalloc-16 kept the churn's freed frames",
                 1 => "kmalloc-32 kept the churn's freed frames",
