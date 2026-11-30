@@ -7,3 +7,10 @@ pub(crate) mod llh;
 pub(crate) mod llh_internal;
 mod llh_tests;
 pub(crate) mod utils_defs;
+
+// Lane core: the backends (`hw_atl_a0.c`, `hw_atl_b0.c`,
+// `hw_atl_utils.c`, `hw_atl_utils_fw2x.c`).
+pub(crate) mod a0;
+pub(crate) mod b0;
+pub(crate) mod fw2x;
+pub(crate) mod utils;

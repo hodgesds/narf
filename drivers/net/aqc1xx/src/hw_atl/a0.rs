@@ -1,0 +1,446 @@
+//! Atlantic A0 hardware ops — Linux `hw_atl/hw_atl_a0.c`
+//! (`hw_atl_ops_a0`, D-series revision 1).
+//!
+//! A0 shares the B0 register map for rings, filters and interrupts;
+//! it differs in reset (GLB soft-reset dance, no firmware reboot), the
+//! RX path (no accept-untagged, no RPF2), the TX DMA debug writes, the
+//! four-field error-interrupt map, the IRQ enable (error interrupt
+//! always on) and the descriptor-0 RX errata.
+
+#![allow(dead_code)]
+
+use crate::hw::{
+    AqHw, AqHwCaps, AqResult, AqRssParameters, AqRxFilterL3l4, AqStats, FwOps, FwState, HwOp,
+    HwOps, NicError, RegIo, AQ_HW_MC_MAX,
+};
+use crate::hw_atl::b0::ring::{RxdWb, RXD_WB_DD};
+use crate::hw_atl::b0::{
+    self, init_interrupts, init_rx_path, init_tx_path, mac_addr_set, reg_rx_dma_ctl,
+    reg_rx_dma_head_ptr, reg_rx_dma_stat, ring as b0ring, DESC_EN, DESC_HEAD_PTR_MSK,
+    REG_ITR_IMCRLSW, REG_ITR_IMSRLSW, REG_ITR_ISCRLSW, REG_ITR_ISRLSW, RXD_RESET,
+};
+use crate::hw_atl::utils::{
+    self, GLB_REG_RES_DIS, GLB_SOFT_RES, ITR_RES, REG_GLB_SOFT_RES, REG_ITR_RES,
+    REG_PCI_REG_RES_DSBL, REG_RES_DSBL, REG_RX_REG_RES_DSBL, REG_TX_REG_RES_DSBL,
+};
+use crate::ring::{AqRing, AqRingParam};
+
+pub(crate) use crate::hw_atl::a0_internal::*;
+
+/// TX DMA debug control (`HW_ATL_TX_DMA_DEBUG_CTL_ADR`).
+pub(crate) const REG_TX_DMA_DEBUG_CTL: u64 = 0x8920;
+pub(crate) const TX_DMA_DEBUG_CTL_SET: u32 = 0x8000_00B8;
+pub(crate) const TX_DMA_DEBUG_CTL_CLEAR: u32 = 0x0000_00B8;
+/// General IRQ status (`HW_ATL_GEN_INTR_STAT_ADR`).
+pub(crate) const REG_GEN_INTR_STAT: u64 = 0x21A4;
+/// General IRQ map 0, A0: the error interrupt in all four fields.
+pub(crate) const GEN_IRQ_MAP0_A0: u32 = (HW_ATL_A0_ERR_INT << 0x18)
+    | (1 << 0x1F)
+    | (HW_ATL_A0_ERR_INT << 0x10)
+    | (1 << 0x17)
+    | (HW_ATL_A0_ERR_INT << 8)
+    | (1 << 0xF)
+    | HW_ATL_A0_ERR_INT
+    | (1 << 0x7);
+/// A0 RSS control 1 when RSS is on (`0xB3333333`).
+pub(crate) const A0_RSS_CTRL1_ENABLED: u32 = 0xB333_3333;
+/// A0 RX completion test (`status & 0x5`).
+pub(crate) const RXD_WB_DONE_A0: u16 = 0x0005;
+/// RX DMA descriptor status bit 4 — the descriptor-engine reset trigger.
+pub(crate) const RX_DMA_STAT_BIT4: u32 = 1 << 4;
+
+/// `hw_atl_a0_hw_reset` register sequence (no firmware state change).
+pub(crate) fn a0_reset_regs(regs: &dyn RegIo) -> AqResult {
+    regs.rmw32(REG_GLB_SOFT_RES, GLB_REG_RES_DIS, GLB_REG_RES_DIS);
+    regs.rmw32(REG_PCI_REG_RES_DSBL, REG_RES_DSBL, 0);
+    regs.rmw32(REG_RX_REG_RES_DSBL, REG_RES_DSBL, 0);
+    regs.rmw32(REG_TX_REG_RES_DSBL, REG_RES_DSBL, 0);
+    // HW_ATL_FLUSH().
+    let _ = regs.read32(b0::REG_ALIVE_CHECK);
+    regs.rmw32(REG_GLB_SOFT_RES, GLB_SOFT_RES, GLB_SOFT_RES);
+    // Check 10 times by 1 ms.
+    let reset_done = narf_scheduler::responsive_spin_until(
+        || regs.read32(REG_GLB_SOFT_RES) & GLB_SOFT_RES == 0,
+        narf_time::Deadline::after_ms(10),
+    );
+    if !reset_done {
+        return Err(NicError::FwTimeout);
+    }
+    regs.rmw32(REG_ITR_RES, REG_RES_DSBL, 0);
+    regs.rmw32(REG_ITR_RES, ITR_RES, ITR_RES);
+    let itr_done = narf_scheduler::responsive_spin_until(
+        || regs.read32(REG_ITR_RES) & ITR_RES == 0,
+        narf_time::Deadline::after_ms(10),
+    );
+    if !itr_done {
+        return Err(NicError::FwTimeout);
+    }
+    Ok(())
+}
+
+/// Decode an A0 writeback, mirroring `hw_atl_a0_hw_ring_rx_receive`'s
+/// summary: DMA-error only, L4 trusted on the enable bit + a clear
+/// error bit, no `Fail`.
+pub fn decode_rx_wb_a0(wb: &RxdWb, frame_max: u32) -> b0ring::RxDecode {
+    use b0ring::{
+        RxCsumResult, RXD_WB_CSUM_EN_SHIFT, RXD_WB_DMA_ERR, RXD_WB_EOP, RXD_WB_PKTTYPE_MSK,
+        RXD_WB_PKTTYPE_SHIFT, RXD_WB_RXSTAT_MSK, RXD_WB_RXSTAT_SHIFT,
+    };
+    let status = wb.status;
+    let type_ = wb.type_;
+    let rx_stat = (status & RXD_WB_RXSTAT_MSK) >> RXD_WB_RXSTAT_SHIFT;
+    let pkt_type = (type_ & RXD_WB_PKTTYPE_MSK) >> RXD_WB_PKTTYPE_SHIFT;
+    let csum_en = (type_ >> RXD_WB_CSUM_EN_SHIFT) & 0x3;
+    let is_eop = status & RXD_WB_EOP != 0;
+    let error = (type_ & RXD_WB_DMA_ERR) != 0;
+    let pkt_len = u32::from(wb.pkt_len);
+    let mut l4_ok = false;
+    if csum_en & 0x2 != 0 && ((pkt_type & 0x1C) == 0x04 || (pkt_type & 0x1C) == 0x00) {
+        l4_ok = (rx_stat & 0x4) == 0;
+    }
+    let csum = if l4_ok {
+        RxCsumResult::Ok
+    } else {
+        RxCsumResult::None
+    };
+    let len = if is_eop {
+        let r = pkt_len % frame_max;
+        if r == 0 {
+            frame_max as usize
+        } else {
+            r as usize
+        }
+    } else {
+        core::cmp::min(pkt_len, frame_max) as usize
+    };
+    b0ring::RxDecode {
+        len,
+        csum,
+        error,
+        is_eop,
+    }
+}
+
+/// Sample an A0 RX slot (completion test `status & 0x5`).
+#[inline]
+pub(crate) fn sample_a0_wb(mut dword: impl FnMut(usize) -> u32) -> Option<RxdWb> {
+    RxdWb::sample_with(&mut dword, RXD_WB_DONE_A0)
+}
+
+/// `hw_atl_ops_a0`.
+#[derive(Debug)]
+pub struct HwAtlA0;
+
+/// `hw_atl_ops_a0`.
+pub static HW_ATL_OPS_A0: HwAtlA0 = HwAtlA0;
+
+impl HwOps for HwAtlA0 {
+    fn name(&self) -> &'static str {
+        "hw_atl_ops_a0"
+    }
+
+    fn supports(&self, op: HwOp) -> bool {
+        use HwOp::*;
+        matches!(
+            op,
+            SoftReset
+                | Prepare
+                | SetMacAddress
+                | Init
+                | Reset
+                | Start
+                | RingTxStart
+                | RingTxStop
+                | RingRxStart
+                | RingRxStop
+                | Stop
+                | RingTxXmit
+                | RingTxHeadUpdate
+                | RingRxReceive
+                | RingRxFill
+                | IrqEnable
+                | IrqDisable
+                | IrqRead
+                | RingRxInit
+                | RingTxInit
+                | PacketFilterSet
+                | FilterL3l4Set
+                | MulticastListSet
+                | InterruptModerationSet
+                | RssSet
+                | RssHashSet
+                | GetRegs
+                | GetHwStats
+                | GetFwVersion
+        )
+    }
+
+    fn hw_soft_reset(&self, hw: &mut AqHw) -> AqResult {
+        utils::hw_atl_utils_soft_reset(hw)
+    }
+
+    fn hw_prepare(&self, hw: &mut AqHw) -> AqResult<&'static dyn FwOps> {
+        utils::hw_atl_utils_initfw(hw)
+    }
+
+    /// `hw_atl_a0_hw_mac_addr_set`.
+    fn hw_set_mac_address(&self, hw: &mut AqHw, mac: &[u8; 6]) -> AqResult {
+        mac_addr_set(hw, HW_ATL_A0_MAC, *mac);
+        hw.err_from_flags()
+    }
+
+    /// `hw_atl_a0_hw_reset`: GLB soft-reset + ITR reset dance, then
+    /// firmware `MPI_RESET` (result ignored, as in Linux).
+    fn hw_reset(&self, hw: &mut AqHw) -> AqResult {
+        a0_reset_regs(hw)?;
+        let fw = hw.fw()?;
+        let _ = fw.set_state(hw, FwState::Reset);
+        hw.err_from_flags()
+    }
+
+    /// `hw_atl_a0_hw_init`.
+    fn hw_init(&self, hw: &mut AqHw, mac: &[u8; 6]) -> AqResult {
+        init_tx_path(hw, false);
+        let rss_ctrl1 = if hw.cfg.is_rss {
+            A0_RSS_CTRL1_ENABLED
+        } else {
+            0
+        };
+        init_rx_path(hw, true, false, rss_ctrl1);
+        let _ = self.hw_set_mac_address(hw, mac);
+
+        let fw = hw.fw()?;
+        let speed = hw.cfg.link_speed_msk;
+        let _ = fw.set_link_speed(hw, speed);
+        let _ = fw.set_state(hw, FwState::Init);
+
+        hw.write32(REG_TX_DMA_DEBUG_CTL, TX_DMA_DEBUG_CTL_SET);
+        hw.write32(REG_TX_DMA_DEBUG_CTL, TX_DMA_DEBUG_CTL_CLEAR);
+
+        // PORT(life): hw_atl_a0_hw_qos_set. PORT(data): hw_atl_a0_hw_rss_set,
+        // hw_atl_a0_hw_rss_hash_set.
+        let rss = hw.cfg.aq_rss;
+        let _ = self.hw_rss_set(hw, &rss);
+        let _ = self.hw_rss_hash_set(hw, &rss);
+
+        hw.aq_link_status.mbps = 0;
+        let _ = fw.update_stats(hw);
+
+        hw.err_from_flags()?;
+
+        let (irq_type, vecs, irq_mask) = (hw.cfg.irq_type, hw.cfg.vecs, hw.caps().irq_mask);
+        init_interrupts(hw, irq_type, vecs, irq_mask, GEN_IRQ_MAP0_A0, 0);
+        // PORT(data): hw_atl_a0_hw_offload_set.
+        Ok(())
+    }
+
+    fn hw_start(&self, hw: &mut AqHw) -> AqResult {
+        hw.set_bit(b0::REG_TPB_TX_BUF, b0::TPB_TX_BUF_EN);
+        hw.set_bit(b0::REG_RPB_RX_BUF, b0::RPB_RX_BUF_EN);
+        hw.err_from_flags()
+    }
+
+    /// `hw_atl_a0_hw_stop`.
+    fn hw_stop(&self, hw: &mut AqHw) -> AqResult {
+        let _ = self.hw_irq_disable(hw, u64::from(HW_ATL_A0_INT_MASK));
+        hw.err_from_flags()
+    }
+
+    /// `hw_atl_a0_hw_ring_tx_xmit` — the B0 builder covers A0's (A0 has
+    /// no VLAN context and no TS bits; neither is ever requested here).
+    fn hw_ring_tx_xmit(&self, hw: &mut AqHw, ring: &mut AqRing, frags: u32) -> AqResult {
+        b0ring::hw_atl_b0_hw_ring_tx_xmit(hw, ring, frags)
+    }
+
+    /// `hw_atl_a0_hw_ring_tx_head_update` (no range check on A0).
+    fn hw_ring_tx_head_update(&self, hw: &mut AqHw, ring: &mut AqRing) -> AqResult {
+        let hw_head = hw.read32(b0::reg_tx_dma_head(u64::from(ring.idx))) & DESC_HEAD_PTR_MSK;
+        if hw.flags_test(crate::hw::AQ_HW_FLAG_ERR_UNPLUG) {
+            return Err(NicError::Unplugged);
+        }
+        ring.hw_head = hw_head;
+        hw.err_from_flags()
+    }
+
+    fn hw_ring_rx_fill(&self, hw: &mut AqHw, ring: &mut AqRing, sw_tail_old: u32) -> AqResult {
+        b0ring::hw_atl_b0_hw_ring_rx_fill(hw, ring, sw_tail_old)
+    }
+
+    /// `hw_atl_a0_hw_ring_rx_receive` with the descriptor-0 errata.
+    fn hw_ring_rx_receive(&self, hw: &mut AqHw, ring: &mut AqRing) -> AqResult {
+        let is_rss = hw.cfg.is_rss;
+        while ring.hw_head != ring.sw_tail {
+            let head = ring.hw_head;
+            let q = u64::from(ring.idx);
+            let wb = match sample_a0_wb(|d| ring.read_desc_dword(head, d)) {
+                Some(wb) => wb,
+                None => {
+                    // RxD is not done.
+                    if hw.read32(reg_rx_dma_stat(q)) & RX_DMA_STAT_BIT4 != 0 {
+                        hw.rmw32(reg_rx_dma_ctl(q), DESC_EN, 0);
+                        hw.rmw32(reg_rx_dma_ctl(q), RXD_RESET, RXD_RESET);
+                        hw.rmw32(reg_rx_dma_ctl(q), RXD_RESET, 0);
+                        hw.rmw32(reg_rx_dma_ctl(q), DESC_EN, DESC_EN);
+                    }
+                    if head != 0 || hw.read32(reg_rx_dma_head_ptr(q)) & DESC_HEAD_PTR_MSK < 2 {
+                        break;
+                    }
+                    // Descriptor 1 done while descriptor 0 never was:
+                    // synthesise descriptor 0's completion in place.
+                    if ring.read_desc_dword(1, 2) as u16 & RXD_WB_DD == 0 {
+                        break;
+                    }
+                    let status_len = (1514u32 << 16) | 3;
+                    ring.write_desc_dword(head, 2, status_len);
+                    RxdWb {
+                        type_: ring.read_desc_dword(head, 0),
+                        rss_hash: ring.read_desc_dword(head, 1),
+                        status: 3,
+                        pkt_len: 1514,
+                        next_desc_ptr: 0,
+                        vlan: 0,
+                    }
+                }
+            };
+            let mut status = wb.status;
+            let frame_max = u32::from(ring.frame_max);
+            let next = ring.next_dx(head);
+            let buff = &mut ring.buff_ring[head as usize];
+            if status & 0x3 != 0x3 {
+                status |= 4;
+            }
+            let mut is_err = u32::from(status) & 0x1C;
+            let csum_en = wb.type_ & (0x3 << 19);
+            let pkt_type = 0xFF & (wb.type_ >> 4);
+            if csum_en != 0 {
+                if pkt_type & 0x3 == 0 {
+                    buff.is_ip_cso = is_err & 0x08 == 0;
+                }
+                if pkt_type & 0x1C == 0x4 {
+                    buff.is_udp_cso = is_err & 0x10 == 0;
+                } else if pkt_type & 0x1C == 0 {
+                    buff.is_tcp_cso = is_err & 0x10 == 0;
+                }
+                // Checksum offload workaround for small packets.
+                if wb.pkt_len <= 60 {
+                    buff.is_ip_cso = false;
+                    buff.is_cso_err = false;
+                }
+            }
+            is_err &= !0x18;
+            is_err &= !0x04;
+            if is_err != 0 || wb.type_ & 0x1000 != 0 {
+                buff.is_error = true;
+            } else {
+                if is_rss {
+                    let rss_type = wb.type_ & 0xF;
+                    if rss_type != 0 && rss_type < 0x8 {
+                        buff.is_hash_l4 = rss_type == 0x4 || rss_type == 0x5;
+                        buff.rss_hash = wb.rss_hash;
+                    }
+                }
+                if status & 0x2 != 0 {
+                    let len = u32::from(wb.pkt_len) % frame_max;
+                    buff.len = if len != 0 {
+                        len as u16
+                    } else {
+                        frame_max as u16
+                    };
+                    buff.next = 0;
+                    buff.is_eop = true;
+                } else {
+                    buff.next = next as u16;
+                    ring.stats.rx.jumbo_packets += 1;
+                }
+            }
+            ring.hw_head = next;
+        }
+        hw.err_from_flags()
+    }
+
+    fn hw_ring_tx_init(&self, hw: &mut AqHw, ring: &mut AqRing, param: &AqRingParam) -> AqResult {
+        b0ring::hw_atl_b0_hw_ring_tx_init(hw, ring, param)
+    }
+    /// `hw_atl_a0_hw_ring_rx_init` (VLAN stripping always off on A0).
+    fn hw_ring_rx_init(&self, hw: &mut AqHw, ring: &mut AqRing, param: &AqRingParam) -> AqResult {
+        b0ring::hw_atl_b0_hw_ring_rx_init(hw, ring, param, false)
+    }
+    fn hw_ring_tx_start(&self, hw: &mut AqHw, ring: &mut AqRing) -> AqResult {
+        b0ring::hw_atl_b0_hw_ring_tx_start(hw, ring)
+    }
+    fn hw_ring_rx_start(&self, hw: &mut AqHw, ring: &mut AqRing) -> AqResult {
+        b0ring::hw_atl_b0_hw_ring_rx_start(hw, ring)
+    }
+    fn hw_ring_tx_stop(&self, hw: &mut AqHw, ring: &mut AqRing) -> AqResult {
+        b0ring::hw_atl_b0_hw_ring_tx_stop(hw, ring)
+    }
+    fn hw_ring_rx_stop(&self, hw: &mut AqHw, ring: &mut AqRing) -> AqResult {
+        b0ring::hw_atl_b0_hw_ring_rx_stop(hw, ring)
+    }
+
+    /// `hw_atl_a0_hw_irq_enable`: the error interrupt stays enabled.
+    fn hw_irq_enable(&self, hw: &mut AqHw, mask: u64) -> AqResult {
+        hw.write32(REG_ITR_IMSRLSW, (mask as u32) | (1 << HW_ATL_A0_ERR_INT));
+        hw.err_from_flags()
+    }
+    /// `hw_atl_a0_hw_irq_disable`: `dpc++` only when the general
+    /// interrupt status shows bit 16.
+    fn hw_irq_disable(&self, hw: &mut AqHw, mask: u64) -> AqResult {
+        hw.write32(REG_ITR_IMCRLSW, mask as u32);
+        hw.write32(REG_ITR_ISCRLSW, mask as u32);
+        if hw.read32(REG_GEN_INTR_STAT) & (1 << 16) != 0 {
+            hw.dpc.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        hw.err_from_flags()
+    }
+    fn hw_irq_read(&self, hw: &mut AqHw) -> AqResult<u64> {
+        let mask = u64::from(hw.read32(REG_ITR_ISRLSW));
+        hw.err_from_flags().map(|()| mask)
+    }
+
+    /// `hw_atl_a0_hw_packet_filter_set`.
+    // PORT(filt).
+    fn hw_packet_filter_set(&self, _hw: &mut AqHw, _packet_filter: u32) -> AqResult {
+        Ok(())
+    }
+    /// `hw_atl_a0_hw_multicast_list_set`.
+    // PORT(filt).
+    fn hw_multicast_list_set(
+        &self,
+        _hw: &mut AqHw,
+        _ar_mac: &[[u8; 6]; AQ_HW_MC_MAX],
+        _count: u32,
+    ) -> AqResult {
+        Ok(())
+    }
+    /// `hw_atl_a0_hw_fl3l4_set`.
+    // PORT(filt).
+    fn hw_filter_l3l4_set(&self, _hw: &mut AqHw, _data: &AqRxFilterL3l4) -> AqResult {
+        Err(NicError::NotSupported)
+    }
+    /// `hw_atl_a0_hw_interrupt_moderation_set`.
+    // PORT(data).
+    fn hw_interrupt_moderation_set(&self, _hw: &mut AqHw) -> AqResult {
+        Ok(())
+    }
+    /// `hw_atl_a0_hw_rss_set`.
+    // PORT(data).
+    fn hw_rss_set(&self, _hw: &mut AqHw, _rss: &AqRssParameters) -> AqResult {
+        Ok(())
+    }
+    /// `hw_atl_a0_hw_rss_hash_set`.
+    // PORT(data).
+    fn hw_rss_hash_set(&self, _hw: &mut AqHw, _rss: &AqRssParameters) -> AqResult {
+        Ok(())
+    }
+
+    fn hw_get_regs(&self, hw: &mut AqHw, caps: &AqHwCaps, regs: &mut [u32]) -> AqResult {
+        utils::hw_atl_utils_hw_get_regs(hw, caps, regs)
+    }
+    fn hw_get_hw_stats(&self, hw: &mut AqHw) -> Option<AqStats> {
+        Some(utils::hw_atl_utils_get_hw_stats(hw))
+    }
+    fn hw_get_fw_version(&self, hw: &mut AqHw) -> u32 {
+        utils::hw_atl_utils_get_fw_version(hw)
+    }
+}

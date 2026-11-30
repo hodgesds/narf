@@ -1,0 +1,1568 @@
+//! The NIC state machine — Linux `atlantic/aq_nic.c`.
+//!
+//! [`AqNic`] is `struct aq_nic_s`: the board's `aq_hw_ops`, the
+//! `AQ_NIC_FLAG_*` word, and — behind one lock — the hardware state
+//! ([`AqHw`], which carries `aq_nic_cfg_s`), the vectors and rings, and
+//! the control fields (`packet_filter`, `power_state`, `link_status`,
+//! `mc_list`, `active_vlans`, `msix_entry_mask`, `irqvecs`, PTP,
+//! MACsec, RX filters). Every function of `aq_nic.c` is here under its
+//! Linux name, with Linux's control flow and error paths:
+//!
+//! ```text
+//! probe:  aq_nic_cfg_start → aq_nic_ndev_init → aq_nic_ndev_register
+//!                                                 └ aq_nic_hw_prepare (hw_soft_reset + hw_prepare)
+//! open:   aq_nic_init (hw_reset, hw_init, rings) → aq_nic_start
+//!                                                 └ service timer, polling timer | IRQs
+//! service: aq_nic_service_task → aq_nic_update_link_status (carrier, FC, PTP, MACsec)
+//! close:  aq_nic_stop → aq_nic_deinit
+//! power:  aq_nic_set_power, aq_nic_shutdown
+//! ```
+//!
+//! ## Locking (NARF)
+//!
+//! Linux serialises control paths with rtnl / `fwreq_mutex` and lets
+//! NAPI touch rings without them. Here one IRQ-safe lock covers the
+//! hardware state and rings ([`AqNic::lock`]); it is held only for
+//! register / ring work, never across an `.await`, and every
+//! stack-facing call (carrier publication, RX delivery) runs after it is
+//! released. While the lock is held the CPU's sleep pumps run without a
+//! nested executor step (`sleep_pumps::block_nested`), so a firmware
+//! poll inside the lock cannot re-enter a task that wants the lock.
+//!
+//! ## Timers (NARF)
+//!
+//! `service_timer` + `service_task` are one async task that runs
+//! `aq_nic_service_task` immediately and then every
+//! `AQ_CFG_SERVICE_TIMER_INTERVAL`; `polling_timer` is one async task
+//! that runs `aq_vec_isr` → `aq_vec_poll` on every vector each executor
+//! pass (Linux polls every `AQ_CFG_POLLING_TIMER_INTERVAL`; NARF has no
+//! IRQ-driven NAPI yet, so this is the datapath). Stop bumps a
+//! generation counter the tasks check under the lock — the
+//! `timer_delete_sync` / `cancel_work_sync` fence.
+
+#![allow(dead_code)]
+
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use narf_driver_runtime::Lock as IrqSafeSpinLock;
+use narf_lib::sync::IrqSafeSpinLockGuard;
+
+use crate::aq_phy::HW_ATL_PHY_ID_MAX;
+use crate::filters::AqHwRxFltrs;
+use crate::hw::{
+    netif_f, AqHw, AqHwLinkStatus, AqNicCfg, AqResult, AqRxFilterType, AqStats, AqTcMode, FwOp,
+    HwOp, HwOps, NicError, AQ_CFG_FC_MODE, AQ_CFG_IRQ_MASK, AQ_CFG_IS_AUTONEG_DEF,
+    AQ_CFG_IS_LRO_DEF, AQ_CFG_IS_POLLING_DEF, AQ_CFG_IS_RSS_DEF, AQ_CFG_MTU_DEF,
+    AQ_CFG_NUM_RSS_QUEUES_DEF, AQ_CFG_RSS_BASE_CPU_NUM_DEF, AQ_CFG_RSS_INDIRECTION_TABLE_MAX,
+    AQ_CFG_RXDS_DEF, AQ_CFG_RX_PAGEORDER, AQ_CFG_SKB_FRAGS_MAX, AQ_CFG_SPEED_MSK, AQ_CFG_TCS,
+    AQ_CFG_TCS_DEF, AQ_CFG_TXDS_DEF, AQ_CFG_TX_FRAME_MAX, AQ_CFG_VECS_DEF, AQ_CFG_WOL_MODES,
+    AQ_HW_IRQ_INTX, AQ_HW_LOOPBACK_DMA_NET, AQ_HW_LOOPBACK_DMA_SYS, AQ_HW_LOOPBACK_PHYEXT_SYS,
+    AQ_HW_LOOPBACK_PHYINT_SYS, AQ_HW_LOOPBACK_PKT_SYS, AQ_HW_MC_MAX, AQ_HW_MEDIA_DETECT_CNT,
+    AQ_HW_MEDIA_TYPE_FIBRE, AQ_HW_MEDIA_TYPE_TP, AQ_HW_POWER_STATE_D0, AQ_HW_PTP_IRQS,
+    AQ_HW_PTP_TC, AQ_HW_QUEUES, AQ_HW_SERVICE_IRQS, AQ_NIC_FC_RX, AQ_NIC_FC_TX,
+    AQ_NIC_FLAGS_IS_NOT_READY, AQ_NIC_FLAG_STARTED, AQ_NIC_LINK_DOWN, AQ_NIC_QUIRK_BAD_PTP,
+    AQ_NIC_RATE_100M, AQ_NIC_RATE_100M_HALF, AQ_NIC_RATE_10G, AQ_NIC_RATE_10M,
+    AQ_NIC_RATE_10M_HALF, AQ_NIC_RATE_1G, AQ_NIC_RATE_1G_HALF, AQ_NIC_RATE_2G5, AQ_NIC_RATE_5G,
+    AQ_RX_FIRST_LOC_FETHERT, AQ_RX_FIRST_LOC_FL3L4, AQ_RX_LAST_LOC_FETHERT, AQ_RX_LAST_LOC_FL3L4,
+    ATL_HW_CHIP_ANTIGUA, ATL_HW_CHIP_ATLANTIC, ETH_HLEN, IFF_ALLMULTI, IFF_MULTICAST, IFF_PROMISC,
+};
+use crate::macsec::AqMacsecCfg;
+use crate::netdev::{AqNdev, AqNdevCfg};
+use crate::pci::{AqBoardRevision, AqPciDev};
+use crate::ptp::{AqPtp, AqPtpState};
+use crate::ring::AqRxFrame;
+use crate::vec::{AqVec, TxRingRef, AQ_VEC_TX_ID};
+
+/// NAPI budget of one `aq_vec_poll` pass (`NAPI_POLL_WEIGHT`).
+pub const AQ_NAPI_BUDGET: i32 = 64;
+
+/// NARF ring-size cap: the per-slot copy buffers (`ring.rs`) make a
+/// Linux-default 4096-slot TX ring 64 MiB, so `aq_nic_cfg_start`
+/// clamps `txds` / `rxds` here until lane data moves to mapped skbs and
+/// page-flip RX buffers.
+pub const NARF_RING_SIZE_MAX: u32 = 256;
+
+/// `self->mc_list`.
+#[derive(Clone, Debug)]
+pub struct AqMcList {
+    pub count: u32,
+    pub ar: [[u8; 6]; AQ_HW_MC_MAX],
+}
+
+impl Default for AqMcList {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            ar: [[0; 6]; AQ_HW_MC_MAX],
+        }
+    }
+}
+
+/// The locked part of `struct aq_nic_s`.
+pub struct AqNicInner {
+    /// `aq_hw` (with `aq_nic_cfg`).
+    pub hw: AqHw,
+    /// `aq_hw_ops`.
+    pub aq_hw_ops: &'static dyn HwOps,
+    /// `aq_vec[]`; `len()` is `aq_vecs`.
+    pub aq_vec: Vec<AqVec>,
+    /// `aq_ring_tx[]` (vector, tc) of each hardware TX queue.
+    pub aq_ring_tx: [TxRingRef; AQ_HW_QUEUES],
+    pub packet_filter: u32,
+    pub power_state: u32,
+    pub port: u8,
+    pub link_status: AqHwLinkStatus,
+    pub mc_list: AqMcList,
+    /// `active_vlans[BITS_TO_LONGS(VLAN_N_VID)]`.
+    pub active_vlans: [u64; 64],
+    pub msix_entry_mask: u32,
+    pub irqvecs: u32,
+    pub msg_enable: u32,
+    /// The `net_device` fields the driver programs.
+    pub ndev: AqNdevCfg,
+    /// `aq_ptp` (lane ptp).
+    pub aq_ptp: Option<Box<AqPtp>>,
+    /// `macsec_cfg` (lane macsec).
+    pub macsec_cfg: Option<Box<AqMacsecCfg>>,
+    /// `aq_hw_rx_fltrs` (lane filt).
+    pub aq_hw_rx_fltrs: AqHwRxFltrs,
+}
+
+impl core::fmt::Debug for AqNicInner {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AqNicInner")
+            .field("hw", &self.hw)
+            .field("ops", &self.aq_hw_ops.name())
+            .field("aq_vecs", &self.aq_vec.len())
+            .field("link_status", &self.link_status)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The lock guard of [`AqNic::lock`]: the NIC lock plus a
+/// `sleep_pumps::block_nested` window (the lock drops first).
+pub struct NicGuard<'a> {
+    g: IrqSafeSpinLockGuard<'a, AqNicInner>,
+    _nb: narf_scheduler::sleep_pumps::NestedBlock,
+}
+
+impl core::fmt::Debug for NicGuard<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NicGuard").finish_non_exhaustive()
+    }
+}
+
+impl core::ops::Deref for NicGuard<'_> {
+    type Target = AqNicInner;
+    fn deref(&self) -> &AqNicInner {
+        &self.g
+    }
+}
+
+impl core::ops::DerefMut for NicGuard<'_> {
+    fn deref_mut(&mut self) -> &mut AqNicInner {
+        &mut self.g
+    }
+}
+
+/// What `aq_nic_update_link_status` decided about the carrier
+/// (applied after the lock is released).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CarrierEvent {
+    None,
+    /// `netif_carrier_on` + `netif_tx_wake_all_queues`.
+    On,
+    /// `netif_carrier_off` + `netif_tx_disable`.
+    Off,
+}
+
+/// `struct aq_nic_s`.
+pub struct AqNic {
+    /// `atomic_t flags` (`AQ_NIC_FLAG_*`, `AQ_NIC_LINK_DOWN`, …).
+    pub flags: AtomicU32,
+    /// `aq_hw_ops` (also in [`AqNicInner::aq_hw_ops`]).
+    pub aq_hw_ops: &'static dyn HwOps,
+    /// The `hw_atl_boards[]` entry this function matched.
+    pub board: &'static AqBoardRevision,
+    inner: IrqSafeSpinLock<AqNicInner>,
+    /// The `net_device` (name, carrier, queues, IPC rings).
+    pub ndev: AqNdev,
+    /// `pdev` (`None` for fixture-built NICs).
+    pub pdev: Option<AqPciDev>,
+    /// Service-timer generation (stop bumps it).
+    service_gen: AtomicU32,
+    /// Polling-timer generation (stop bumps it).
+    poll_gen: AtomicU32,
+}
+
+// SAFETY: every mutable field is an atomic or lives behind an IRQ-safe
+// lock; the register window is `Send + Sync` (`AqMmio`) and the DMA
+// buffers are only touched under the NIC lock.
+unsafe impl Send for AqNic {}
+// SAFETY: see `Send`.
+unsafe impl Sync for AqNic {}
+
+impl core::fmt::Debug for AqNic {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AqNic")
+            .field("board", &self.board.name)
+            .field("ops", &self.aq_hw_ops.name())
+            .field("flags", &self.flags.load(Ordering::Relaxed))
+            .field("ifname", &self.ndev.ifname.get())
+            .finish_non_exhaustive()
+    }
+}
+
+/// `is_valid_ether_addr`: not multicast, not all-zero.
+pub const fn is_valid_ether_addr(a: &[u8; 6]) -> bool {
+    (a[0] & 1) == 0 && (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) != 0
+}
+
+/// `aq_nic_is_valid_ether_addr`: some engineering samples carry a
+/// partially populated MAC (zero OUI), which is still invalid.
+pub const fn aq_nic_is_valid_ether_addr(a: &[u8; 6]) -> bool {
+    !(a[0] == 0 && a[1] == 0 && a[2] == 0)
+}
+
+/// `eth_hw_addr_random` / `eth_random_addr`: a locally administered
+/// unicast address from the cycle counter.
+pub fn eth_random_addr() -> [u8; 6] {
+    let t = narf_time::now_cycles();
+    let x = t.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17) ^ (t >> 7);
+    let b = x.to_le_bytes();
+    [(b[0] & 0xFE) | 0x02, b[1], b[2], b[3], b[4], b[5]]
+}
+
+// ── ethtool link settings (aq_nic_{get,set}_link_ksettings) ─────────
+
+/// `ethtool_link_ksettings` link-mode bits the driver reports
+/// (`ETHTOOL_LINK_MODE_*` names; NARF-local bit values).
+pub mod link_mode {
+    pub const T10000_FULL: u64 = 1 << 0;
+    pub const T5000_FULL: u64 = 1 << 1;
+    pub const T2500_FULL: u64 = 1 << 2;
+    pub const T1000_FULL: u64 = 1 << 3;
+    pub const T1000_HALF: u64 = 1 << 4;
+    pub const T100_FULL: u64 = 1 << 5;
+    pub const T100_HALF: u64 = 1 << 6;
+    pub const T10_FULL: u64 = 1 << 7;
+    pub const T10_HALF: u64 = 1 << 8;
+    pub const PAUSE: u64 = 1 << 9;
+    pub const ASYM_PAUSE: u64 = 1 << 10;
+    pub const AUTONEG: u64 = 1 << 11;
+    pub const TP: u64 = 1 << 12;
+    pub const FIBRE: u64 = 1 << 13;
+}
+
+/// `PORT_TP` / `PORT_FIBRE`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AqPort {
+    Tp,
+    Fibre,
+}
+
+/// `DUPLEX_*`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AqDuplex {
+    Half,
+    Full,
+    Unknown,
+}
+
+/// The `ethtool_link_ksettings` fields `aq_nic_get_link_ksettings`
+/// fills and `aq_nic_set_link_ksettings` reads.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AqLinkKsettings {
+    pub port: AqPort,
+    pub duplex: AqDuplex,
+    pub autoneg: bool,
+    /// Requested speed (`SPEED_*`, Mbit/s) for `set`.
+    pub speed: u32,
+    pub supported: u64,
+    pub advertising: u64,
+    pub lp_advertising: u64,
+}
+
+/// `AQ_NIC_RATE_*` → link-mode bits, in the order
+/// `aq_nic_get_link_ksettings` tests them.
+const RATE_MODES: [(u32, u64); 9] = [
+    (AQ_NIC_RATE_10G, link_mode::T10000_FULL),
+    (AQ_NIC_RATE_5G, link_mode::T5000_FULL),
+    (AQ_NIC_RATE_2G5, link_mode::T2500_FULL),
+    (AQ_NIC_RATE_1G, link_mode::T1000_FULL),
+    (AQ_NIC_RATE_1G_HALF, link_mode::T1000_HALF),
+    (AQ_NIC_RATE_100M, link_mode::T100_FULL),
+    (AQ_NIC_RATE_100M_HALF, link_mode::T100_HALF),
+    (AQ_NIC_RATE_10M, link_mode::T10_FULL),
+    (AQ_NIC_RATE_10M_HALF, link_mode::T10_HALF),
+];
+
+fn rate_modes(msk: u32) -> u64 {
+    RATE_MODES
+        .iter()
+        .filter(|(r, _)| msk & r != 0)
+        .fold(0, |a, (_, m)| a | m)
+}
+
+/// `aq_nic_rss_init`'s default key.
+const AQ_RSS_KEY: [u8; 40] = [
+    0x1e, 0xad, 0x71, 0x87, 0x65, 0xfc, 0x26, 0x7d, 0x0d, 0x45, 0x67, 0x74, 0xcd, 0x06, 0x1a, 0x18,
+    0xb6, 0xc1, 0xf0, 0xc7, 0xbb, 0x18, 0xbe, 0xf8, 0x19, 0x13, 0x4b, 0xa9, 0xd0, 0x3e, 0xfe, 0x70,
+    0x25, 0x03, 0xab, 0x50, 0x6a, 0x8b, 0x82, 0x0c,
+];
+
+impl AqNicInner {
+    /// The zeroed `aq_nic_s` `alloc_etherdev_mq` hands Linux.
+    pub fn new(hw: AqHw, aq_hw_ops: &'static dyn HwOps, irqvecs: u32) -> Self {
+        Self {
+            hw,
+            aq_hw_ops,
+            aq_vec: Vec::new(),
+            aq_ring_tx: [None; AQ_HW_QUEUES],
+            packet_filter: 0,
+            power_state: AQ_HW_POWER_STATE_D0,
+            port: 0,
+            link_status: AqHwLinkStatus::default(),
+            mc_list: AqMcList::default(),
+            active_vlans: [0; 64],
+            msix_entry_mask: 0,
+            irqvecs,
+            msg_enable: 0,
+            ndev: AqNdevCfg::default(),
+            aq_ptp: None,
+            macsec_cfg: None,
+            aq_hw_rx_fltrs: AqHwRxFltrs::default(),
+        }
+    }
+
+    /// `aq_nic_get_cfg`.
+    pub fn aq_nic_get_cfg(&self) -> &AqNicCfg {
+        &self.hw.cfg
+    }
+
+    /// `aq_vecs`.
+    pub fn aq_vecs(&self) -> u32 {
+        self.aq_vec.len() as u32
+    }
+
+    /// `aq_nic_rss_init`: the default key and an indirection table
+    /// spreading over `num_rss_queues` (a power of two).
+    pub fn aq_nic_rss_init(&mut self, num_rss_queues: u32) {
+        let rss = &mut self.hw.cfg.aq_rss;
+        rss.hash_secret_key_size = AQ_RSS_KEY.len() as u16;
+        for (i, w) in rss.hash_secret_key.iter_mut().enumerate() {
+            let k = &AQ_RSS_KEY[i * 4..i * 4 + 4];
+            *w = u32::from_le_bytes([k[0], k[1], k[2], k[3]]);
+        }
+        rss.indirection_table_size = AQ_CFG_RSS_INDIRECTION_TABLE_MAX as u16;
+        for i in (0..rss.indirection_table_size as usize).rev() {
+            rss.indirection_table[i] = (i as u32 & num_rss_queues.wrapping_sub(1)) as u8;
+        }
+    }
+
+    /// `aq_nic_cfg_update_num_vecs`: vectors from the caps, the CPU
+    /// count and the allocated IRQ vectors (minus the service and PTP
+    /// vectors), rounded down to a power of two; Antigua with more than
+    /// two TCs caps at 4; `tc_mode` from the vector count; RSS queues.
+    pub fn aq_nic_cfg_update_num_vecs(&mut self, online_cpus: u32) {
+        let irqvecs = self.irqvecs;
+        let antigua = self.hw.is_chip_feature(ATL_HW_CHIP_ANTIGUA);
+        let cfg = &mut self.hw.cfg;
+        cfg.vecs = core::cmp::min(cfg.aq_hw_caps.vecs, AQ_CFG_VECS_DEF);
+        cfg.vecs = core::cmp::min(cfg.vecs, online_cpus);
+        if irqvecs > AQ_HW_SERVICE_IRQS + AQ_HW_PTP_IRQS {
+            cfg.vecs = core::cmp::min(cfg.vecs, irqvecs - AQ_HW_SERVICE_IRQS - AQ_HW_PTP_IRQS);
+        } else if irqvecs > AQ_HW_PTP_IRQS {
+            cfg.vecs = core::cmp::min(cfg.vecs, irqvecs - AQ_HW_PTP_IRQS);
+        } else {
+            cfg.vecs = 1;
+        }
+        // rounddown_pow_of_two (vecs >= 1 here).
+        cfg.vecs = 1u32 << (31 - cfg.vecs.max(1).leading_zeros());
+        if antigua && cfg.tcs > 2 {
+            cfg.vecs = core::cmp::min(cfg.vecs, 4);
+        }
+        cfg.tc_mode = if cfg.vecs <= 4 {
+            AqTcMode::Tcs8
+        } else {
+            AqTcMode::Tcs4
+        };
+        cfg.num_rss_queues = core::cmp::min(cfg.vecs, AQ_CFG_NUM_RSS_QUEUES_DEF);
+        let n = cfg.num_rss_queues;
+        self.aq_nic_rss_init(n);
+    }
+
+    /// `aq_nic_cfg_start`: Linux defaults, vectors / TC mode, IRQ type,
+    /// RSS on only with several MSI(-X) vectors, the link vector, the
+    /// link-speed mask restricted to the caps, features, VLAN offload
+    /// flags and the default prio → TC map.
+    pub fn aq_nic_cfg_start(
+        &mut self,
+        irq_type: u32,
+        online_cpus: u32,
+        itr: (u32, u16, u16),
+        irq_wired: bool,
+    ) {
+        {
+            let cfg = &mut self.hw.cfg;
+            cfg.tcs = AQ_CFG_TCS_DEF as u8;
+            cfg.is_polling = AQ_CFG_IS_POLLING_DEF != 0;
+            cfg.itr = itr.0;
+            cfg.tx_itr = itr.1;
+            cfg.rx_itr = itr.2;
+            cfg.rxpageorder = AQ_CFG_RX_PAGEORDER;
+            cfg.is_rss = AQ_CFG_IS_RSS_DEF != 0;
+            cfg.aq_rss.base_cpu_number = AQ_CFG_RSS_BASE_CPU_NUM_DEF as u16;
+            cfg.fc.req = AQ_CFG_FC_MODE;
+            cfg.wol = AQ_CFG_WOL_MODES;
+            cfg.mtu = AQ_CFG_MTU_DEF;
+            cfg.link_speed_msk = AQ_CFG_SPEED_MSK;
+            cfg.is_autoneg = AQ_CFG_IS_AUTONEG_DEF != 0;
+            cfg.is_lro = AQ_CFG_IS_LRO_DEF != 0;
+            cfg.is_ptp = true;
+            // Descriptors.
+            cfg.rxds = core::cmp::min(cfg.aq_hw_caps.rxds_max, AQ_CFG_RXDS_DEF);
+            cfg.txds = core::cmp::min(cfg.aq_hw_caps.txds_max, AQ_CFG_TXDS_DEF);
+        }
+        self.aq_nic_cfg_update_num_vecs(online_cpus);
+        let irqvecs = self.irqvecs;
+        let cfg = &mut self.hw.cfg;
+        cfg.irq_type = irq_type;
+        if cfg.irq_type == AQ_HW_IRQ_INTX || cfg.aq_hw_caps.vecs == 1 || cfg.vecs == 1 {
+            cfg.is_rss = false;
+            cfg.vecs = 1;
+        }
+        // Enough vectors for a link-status IRQ? Otherwise the slower
+        // service task observes the link.
+        cfg.link_irq_vec =
+            if AQ_HW_SERVICE_IRQS > 0 && irqvecs > AQ_HW_PTP_IRQS + AQ_HW_SERVICE_IRQS {
+                cfg.vecs
+            } else {
+                0
+            };
+        cfg.link_speed_msk &= cfg.aq_hw_caps.link_speed_msk as u32;
+        cfg.features = cfg.aq_hw_caps.hw_features;
+        cfg.is_vlan_rx_strip = cfg.features & netif_f::HW_VLAN_CTAG_RX != 0;
+        cfg.is_vlan_tx_insert = cfg.features & netif_f::HW_VLAN_CTAG_TX != 0;
+        cfg.is_vlan_force_promisc = true;
+        for i in 0..cfg.prio_tc_map.len() {
+            cfg.prio_tc_map[i] = (u32::from(cfg.tcs) * i as u32 / 8) as u8;
+        }
+
+        // NARF: the copy-buffer rings are capped (see
+        // NARF_RING_SIZE_MAX), VLAN offloads stay off until lane data
+        // carries the tag through `RxMeta`/`TxMeta`, and with no IRQ
+        // vector wired at probe the datapath runs in Linux's polling
+        // mode.
+        cfg.rxds = core::cmp::min(cfg.rxds, NARF_RING_SIZE_MAX);
+        cfg.txds = core::cmp::min(cfg.txds, NARF_RING_SIZE_MAX);
+        cfg.features &= !(netif_f::HW_VLAN_CTAG_RX | netif_f::HW_VLAN_CTAG_TX);
+        cfg.is_vlan_rx_strip = false;
+        cfg.is_vlan_tx_insert = false;
+        if !irq_wired {
+            self.hw.cfg.is_polling = true;
+        }
+    }
+
+    /// `aq_nic_ndev_init`: features, MTU (`cfg.mtu - ETH_HLEN`), max MTU
+    /// (`caps.mtu - ETH_FCS_LEN - ETH_HLEN`), message level.
+    pub fn aq_nic_ndev_init(&mut self) {
+        let caps = self.hw.caps();
+        let cfg_mtu = self.hw.cfg.mtu;
+        let n = &mut self.ndev;
+        n.hw_features |= caps.hw_features;
+        n.features = self.hw.cfg.features;
+        n.vlan_features |= netif_f::HW_CSUM
+            | netif_f::RXCSUM
+            | netif_f::RXHASH
+            | netif_f::SG
+            | netif_f::LRO
+            | netif_f::TSO
+            | netif_f::TSO6;
+        n.gso_partial_features = netif_f::GSO_UDP_L4;
+        n.priv_flags = caps.hw_priv_flags;
+        self.msg_enable = crate::netdev::NETIF_MSG_DRV | crate::netdev::NETIF_MSG_LINK;
+        self.ndev.mtu = cfg_mtu - ETH_HLEN;
+        self.ndev.max_mtu = caps.mtu - crate::hw::ETH_FCS_LEN - ETH_HLEN;
+    }
+
+    /// `aq_nic_hw_prepare`: `hw_soft_reset`, then `hw_prepare` (which
+    /// binds the firmware ops).
+    pub fn aq_nic_hw_prepare(&mut self) -> AqResult {
+        let ops = self.aq_hw_ops;
+        ops.hw_soft_reset(&mut self.hw)?;
+        ops.hw_prepare(&mut self.hw)?;
+        Ok(())
+    }
+
+    /// `aq_nic_update_interrupt_moderation_settings`.
+    pub fn aq_nic_update_interrupt_moderation_settings(&mut self) -> AqResult {
+        let ops = self.aq_hw_ops;
+        ops.hw_interrupt_moderation_set(&mut self.hw)
+    }
+
+    /// `aq_nic_set_downshift`: `-EOPNOTSUPP` without the firmware op,
+    /// `-EINVAL` above 15.
+    pub fn aq_nic_set_downshift(&mut self, val: i32) -> AqResult {
+        let fw = self.hw.fw()?;
+        if !fw.supports(FwOp::SetDownshift) {
+            return Err(NicError::NotSupported);
+        }
+        if val > 15 {
+            return Err(NicError::Invalid);
+        }
+        self.hw.cfg.downshift_counter = val;
+        fw.set_downshift(&mut self.hw, val as u32)
+    }
+
+    /// `aq_nic_set_media_detect`: only 0 or `AQ_HW_MEDIA_DETECT_CNT`.
+    pub fn aq_nic_set_media_detect(&mut self, val: i32) -> AqResult {
+        let fw = self.hw.fw()?;
+        if !fw.supports(FwOp::SetMediaDetect) {
+            return Err(NicError::NotSupported);
+        }
+        if val > 0 && val != AQ_HW_MEDIA_DETECT_CNT as i32 {
+            return Err(NicError::Invalid);
+        }
+        let r = fw.set_media_detect(&mut self.hw, val != 0);
+        if r.is_ok() {
+            self.hw.cfg.is_media_detect = val != 0;
+        }
+        r
+    }
+
+    /// `aq_nic_set_loopback`: the three MAC loopbacks and two PHY
+    /// loopbacks from `cfg.priv_flags`.
+    pub fn aq_nic_set_loopback(&mut self) -> AqResult {
+        let ops = self.aq_hw_ops;
+        let fw = self.hw.fw()?;
+        if !ops.supports(HwOp::SetLoopback) || !fw.supports(FwOp::SetPhyloopback) {
+            return Err(NicError::NotSupported);
+        }
+        let pf = self.hw.cfg.priv_flags;
+        let on = |b: u32| pf & (1 << b) != 0;
+        let _ = ops.hw_set_loopback(
+            &mut self.hw,
+            AQ_HW_LOOPBACK_DMA_SYS,
+            on(AQ_HW_LOOPBACK_DMA_SYS),
+        );
+        let _ = ops.hw_set_loopback(
+            &mut self.hw,
+            AQ_HW_LOOPBACK_PKT_SYS,
+            on(AQ_HW_LOOPBACK_PKT_SYS),
+        );
+        let _ = ops.hw_set_loopback(
+            &mut self.hw,
+            AQ_HW_LOOPBACK_DMA_NET,
+            on(AQ_HW_LOOPBACK_DMA_NET),
+        );
+        let _ = fw.set_phyloopback(
+            &mut self.hw,
+            AQ_HW_LOOPBACK_PHYINT_SYS,
+            on(AQ_HW_LOOPBACK_PHYINT_SYS),
+        );
+        let _ = fw.set_phyloopback(
+            &mut self.hw,
+            AQ_HW_LOOPBACK_PHYEXT_SYS,
+            on(AQ_HW_LOOPBACK_PHYEXT_SYS),
+        );
+        Ok(())
+    }
+
+    /// `aq_nic_update_link_status`: refresh the firmware link status
+    /// and negotiated flow control; on a speed change re-tune interrupt
+    /// moderation, re-arm PTP and push FC to the RX block; then decide
+    /// the carrier (`flags`: `AQ_NIC_FLAG_STARTED` / `AQ_NIC_LINK_DOWN`;
+    /// MACsec enable + TC rate limits on carrier up).
+    pub fn aq_nic_update_link_status(
+        &mut self,
+        flags: &AtomicU32,
+        carrier_ok: bool,
+    ) -> AqResult<CarrierEvent> {
+        let fw = self.hw.fw()?;
+        fw.update_link_status(&mut self.hw)?;
+        let mut fc = 0;
+        if fw.supports(FwOp::GetFlowControl) {
+            fc = fw.get_flow_control(&mut self.hw).unwrap_or(0);
+        }
+        self.hw.cfg.fc.cur = fc;
+
+        let ops = self.aq_hw_ops;
+        if self.link_status.mbps != self.hw.aq_link_status.mbps {
+            let _ = self.aq_nic_update_interrupt_moderation_settings();
+            if self.aq_ptp.is_some() {
+                // AQC113 TSG needs >= 100 Mbit/s full duplex.
+                let good = self.hw.aq_link_status.mbps >= 100 && self.hw.aq_link_status.full_duplex;
+                let mbps = self.hw.aq_link_status.mbps;
+                crate::ptp::aq_ptp_clock_init(
+                    self,
+                    if good {
+                        AqPtpState::LinkUp
+                    } else {
+                        AqPtpState::NoLink
+                    },
+                );
+                crate::ptp::aq_ptp_tm_offset_set(self, mbps);
+                let _ = crate::ptp::aq_ptp_link_change(self);
+            }
+            // The RX block's flow control follows every link event.
+            if ops.supports(HwOp::SetFc) {
+                let _ = ops.hw_set_fc(&mut self.hw, fc, 0);
+            }
+        }
+
+        self.link_status = self.hw.aq_link_status;
+        let mut ev = CarrierEvent::None;
+        if !carrier_ok && self.link_status.mbps != 0 {
+            flags.fetch_or(AQ_NIC_FLAG_STARTED, Ordering::AcqRel);
+            flags.fetch_and(!AQ_NIC_LINK_DOWN, Ordering::AcqRel);
+            ev = CarrierEvent::On;
+            let _ = crate::macsec::aq_macsec_enable(self);
+            if ops.supports(HwOp::TcRateLimitSet) {
+                let _ = ops.hw_tc_rate_limit_set(&mut self.hw);
+            }
+        }
+        if carrier_ok && self.link_status.mbps == 0 {
+            ev = CarrierEvent::Off;
+            flags.fetch_or(AQ_NIC_LINK_DOWN, Ordering::AcqRel);
+        }
+        Ok(ev)
+    }
+
+    /// `aq_nic_update_ndev_stats`'s source: the backend's counters.
+    pub fn aq_nic_hw_stats(&mut self) -> Option<AqStats> {
+        let ops = self.aq_hw_ops;
+        ops.hw_get_hw_stats(&mut self.hw)
+    }
+
+    /// `aq_nic_set_packet_filter`.
+    pub fn aq_nic_set_packet_filter(&mut self, flags: u32) -> AqResult {
+        let ops = self.aq_hw_ops;
+        ops.hw_packet_filter_set(&mut self.hw, flags)?;
+        self.packet_filter = flags;
+        Ok(())
+    }
+
+    /// `aq_nic_set_multicast_list`: unicast addresses first (promisc
+    /// beyond `AQ_HW_MULTICAST_ADDRESS_MAX`), then multicast (allmulti
+    /// beyond the same total), program the list, then the packet
+    /// filter. The address lists come from [`AqNdevCfg`].
+    pub fn aq_nic_set_multicast_list(&mut self) -> AqResult {
+        let mut packet_filter = self.ndev.flags;
+        let mut i = 0usize;
+        self.mc_list.count = 0;
+        if self.ndev.uc.len() > AQ_HW_MC_MAX {
+            packet_filter |= IFF_PROMISC;
+        } else {
+            for a in self.ndev.uc.iter() {
+                self.mc_list.ar[i] = *a;
+                i += 1;
+            }
+        }
+        self.hw.cfg.is_mc_list_enabled = packet_filter & IFF_MULTICAST != 0;
+        if self.hw.cfg.is_mc_list_enabled {
+            if i + self.ndev.mc.len() > AQ_HW_MC_MAX {
+                packet_filter |= IFF_ALLMULTI;
+            } else {
+                for a in self.ndev.mc.iter() {
+                    self.mc_list.ar[i] = *a;
+                    i += 1;
+                }
+            }
+        }
+        if i > 0 && i <= AQ_HW_MC_MAX {
+            self.mc_list.count = i as u32;
+            let ops = self.aq_hw_ops;
+            let ar = self.mc_list.ar;
+            ops.hw_multicast_list_set(&mut self.hw, &ar, i as u32)?;
+        }
+        self.aq_nic_set_packet_filter(packet_filter)
+    }
+
+    /// `aq_nic_set_mtu`: the frame size (`new_mtu + ETH_HLEN`) goes to
+    /// the config; the datapath picks it up on the next init.
+    pub fn aq_nic_set_mtu(&mut self, new_mtu: u32) -> AqResult {
+        self.hw.cfg.mtu = new_mtu;
+        Ok(())
+    }
+
+    /// `aq_nic_set_mac`.
+    pub fn aq_nic_set_mac(&mut self) -> AqResult {
+        let ops = self.aq_hw_ops;
+        let mac = self.ndev.dev_addr;
+        ops.hw_set_mac_address(&mut self.hw, &mac)
+    }
+
+    /// `aq_nic_get_link_speed`.
+    pub fn aq_nic_get_link_speed(&self) -> u32 {
+        self.link_status.mbps
+    }
+
+    /// `aq_nic_get_regs`.
+    pub fn aq_nic_get_regs(&mut self, regs: &mut [u32]) -> AqResult {
+        let ops = self.aq_hw_ops;
+        if !ops.supports(HwOp::GetRegs) {
+            return Err(NicError::NotSupported);
+        }
+        let caps = *self.hw.caps();
+        ops.hw_get_regs(&mut self.hw, &caps, regs)
+    }
+
+    /// `aq_nic_get_regs_count`.
+    pub fn aq_nic_get_regs_count(&self) -> u32 {
+        if !self.aq_hw_ops.supports(HwOp::GetRegs) {
+            return 0;
+        }
+        self.hw.caps().mac_regs_count
+    }
+
+    /// `aq_nic_get_fw_version`.
+    pub fn aq_nic_get_fw_version(&mut self) -> u32 {
+        let ops = self.aq_hw_ops;
+        ops.hw_get_fw_version(&mut self.hw)
+    }
+
+    /// `aq_nic_get_stats`: refresh the firmware counters, then the
+    /// `aq_ethtool_stat_names` block followed by the per-TC, per-vector
+    /// software ring counters.
+    pub fn aq_nic_get_stats(&mut self, data: &mut Vec<u64>) {
+        if let Ok(fw) = self.hw.fw() {
+            if fw.supports(FwOp::UpdateStats) {
+                let _ = fw.update_stats(&mut self.hw);
+            }
+        }
+        let Some(s) = self.aq_nic_hw_stats() else {
+            return;
+        };
+        data.extend_from_slice(&[
+            s.uprc + s.mprc + s.bprc,
+            s.uprc,
+            s.mprc,
+            s.bprc,
+            s.erpt,
+            s.uptc + s.mptc + s.bptc,
+            s.uptc,
+            s.mptc,
+            s.bptc,
+            s.ubrc,
+            s.ubtc,
+            s.mbrc,
+            s.mbtc,
+            s.bbrc,
+            s.bbtc,
+            if s.brc != 0 {
+                s.brc
+            } else {
+                s.ubrc + s.mbrc + s.bbrc
+            },
+            if s.btc != 0 {
+                s.btc
+            } else {
+                s.ubtc + s.mbtc + s.bbtc
+            },
+            s.dma_pkt_rc,
+            s.dma_pkt_tc,
+            s.dma_oct_rc,
+            s.dma_oct_tc,
+            s.dpc,
+        ]);
+        for tc in 0..u32::from(self.hw.cfg.tcs) {
+            for v in self.aq_vec.iter() {
+                v.get_sw_stats(tc, data);
+            }
+        }
+    }
+
+    /// `aq_nic_get_link_ksettings`.
+    pub fn aq_nic_get_link_ksettings(&self) -> AqLinkKsettings {
+        let caps = self.hw.caps();
+        let cfg = &self.hw.cfg;
+        let fibre = caps.media_type == AQ_HW_MEDIA_TYPE_FIBRE;
+        let duplex = if self.link_status.mbps != 0 {
+            if self.link_status.full_duplex {
+                AqDuplex::Full
+            } else {
+                AqDuplex::Half
+            }
+        } else {
+            AqDuplex::Unknown
+        };
+        let media = if fibre {
+            link_mode::FIBRE
+        } else {
+            link_mode::TP
+        };
+        let mut supported = rate_modes(caps.link_speed_msk as u32);
+        if caps.flow_control {
+            supported |= link_mode::PAUSE | link_mode::ASYM_PAUSE;
+        }
+        supported |= link_mode::AUTONEG | media;
+        let mut advertising = 0;
+        if cfg.is_autoneg {
+            advertising |= link_mode::AUTONEG;
+        }
+        advertising |= rate_modes(cfg.link_speed_msk);
+        if cfg.fc.cur & AQ_NIC_FC_RX != 0 {
+            advertising |= link_mode::PAUSE;
+        }
+        // Asym is when either RX or TX, but not both.
+        if (cfg.fc.cur & AQ_NIC_FC_TX != 0) ^ (cfg.fc.cur & AQ_NIC_FC_RX != 0) {
+            advertising |= link_mode::ASYM_PAUSE;
+        }
+        advertising |= media;
+        let lp = &self.hw.aq_link_status;
+        let mut lp_advertising = rate_modes(lp.lp_link_speed_msk);
+        if lp.lp_flow_control & AQ_NIC_FC_RX != 0 {
+            lp_advertising |= link_mode::PAUSE;
+        }
+        if (lp.lp_flow_control & AQ_NIC_FC_TX != 0) ^ (lp.lp_flow_control & AQ_NIC_FC_RX != 0) {
+            lp_advertising |= link_mode::ASYM_PAUSE;
+        }
+        AqLinkKsettings {
+            port: if fibre { AqPort::Fibre } else { AqPort::Tp },
+            duplex,
+            autoneg: cfg.is_autoneg,
+            speed: self.link_status.mbps,
+            supported,
+            advertising,
+            lp_advertising,
+        }
+    }
+
+    /// `aq_nic_set_link_ksettings`: autoneg advertises every caps rate;
+    /// a forced speed maps to one `AQ_NIC_RATE_*` (half duplex above
+    /// 1G is `-EINVAL`, an unknown or unsupported speed `-1`), then the
+    /// firmware `set_link_speed`.
+    pub fn aq_nic_set_link_ksettings(&mut self, cmd: &AqLinkKsettings) -> AqResult {
+        let fduplex = cmd.duplex == AqDuplex::Full;
+        let speed = cmd.speed;
+        if !fduplex && speed > 1000 {
+            return Err(NicError::Invalid);
+        }
+        let caps_msk = self.hw.caps().link_speed_msk as u32;
+        let rate;
+        if cmd.autoneg {
+            rate = caps_msk;
+            self.hw.cfg.is_autoneg = true;
+        } else {
+            rate = match speed {
+                10 => {
+                    if fduplex {
+                        AQ_NIC_RATE_10M
+                    } else {
+                        AQ_NIC_RATE_10M_HALF
+                    }
+                }
+                100 => {
+                    if fduplex {
+                        AQ_NIC_RATE_100M
+                    } else {
+                        AQ_NIC_RATE_100M_HALF
+                    }
+                }
+                1000 => {
+                    if fduplex {
+                        AQ_NIC_RATE_1G
+                    } else {
+                        AQ_NIC_RATE_1G_HALF
+                    }
+                }
+                2500 => AQ_NIC_RATE_2G5,
+                5000 => AQ_NIC_RATE_5G,
+                10000 => AQ_NIC_RATE_10G,
+                _ => return Err(NicError::Other("unsupported link speed")),
+            };
+            if caps_msk & rate == 0 {
+                return Err(NicError::Other("link speed not in caps"));
+            }
+            self.hw.cfg.is_autoneg = false;
+        }
+        let fw = self.hw.fw()?;
+        fw.set_link_speed(&mut self.hw, rate)?;
+        self.hw.cfg.link_speed_msk = rate;
+        Ok(())
+    }
+
+    /// `aq_nic_reserve_filter`: ethertype filters are taken from the top
+    /// of `[FETHERT]`, L3/L4 filters from the top of `[FL3L4]`.
+    pub fn aq_nic_reserve_filter(&mut self, type_: AqRxFilterType) -> u8 {
+        let f = &mut self.aq_hw_rx_fltrs;
+        match type_ {
+            AqRxFilterType::Ethertype => {
+                let loc = AQ_RX_LAST_LOC_FETHERT
+                    - AQ_RX_FIRST_LOC_FETHERT
+                    - u32::from(f.fet_reserved_count);
+                f.fet_reserved_count += 1;
+                loc as u8
+            }
+            AqRxFilterType::L3l4 => {
+                let fltr_cnt = AQ_RX_LAST_LOC_FL3L4 - AQ_RX_FIRST_LOC_FL3L4;
+                let n_bit = fltr_cnt - u32::from(f.fl3l4.reserved_count);
+                f.fl3l4.active_ipv4 |= 1u8.wrapping_shl(n_bit);
+                f.fl3l4.reserved_count += 1;
+                n_bit as u8
+            }
+            AqRxFilterType::Vlan => 0xFF,
+        }
+    }
+
+    /// `aq_nic_release_filter`.
+    pub fn aq_nic_release_filter(&mut self, type_: AqRxFilterType, location: u32) {
+        let f = &mut self.aq_hw_rx_fltrs;
+        match type_ {
+            AqRxFilterType::Ethertype => {
+                f.fet_reserved_count = f.fet_reserved_count.wrapping_sub(1)
+            }
+            AqRxFilterType::L3l4 => {
+                f.fl3l4.reserved_count = f.fl3l4.reserved_count.wrapping_sub(1);
+                f.fl3l4.active_ipv4 &= !1u8.wrapping_shl(location);
+            }
+            AqRxFilterType::Vlan => {}
+        }
+    }
+
+    /// `aq_nic_setup_tc_max_rate`: below 10 Mbit/s → 10.
+    pub fn aq_nic_setup_tc_max_rate(&mut self, tc: u32, max_rate: u32) -> AqResult {
+        if tc as usize >= AQ_CFG_TCS {
+            return Err(NicError::Invalid);
+        }
+        self.hw.cfg.tc_max_rate[tc as usize] = if max_rate != 0 && max_rate < 10 {
+            10
+        } else {
+            max_rate
+        };
+        Ok(())
+    }
+
+    /// `aq_nic_setup_tc_min_rate`: `tc_min_rate_msk` bit, below 20 → 20.
+    pub fn aq_nic_setup_tc_min_rate(&mut self, tc: u32, min_rate: u32) -> AqResult {
+        if tc as usize >= AQ_CFG_TCS {
+            return Err(NicError::Invalid);
+        }
+        let cfg = &mut self.hw.cfg;
+        if min_rate != 0 {
+            cfg.tc_min_rate_msk |= 1 << tc;
+        } else {
+            cfg.tc_min_rate_msk &= !(1 << tc);
+        }
+        cfg.tc_min_rate[tc as usize] = if min_rate != 0 && min_rate < 20 {
+            20
+        } else {
+            min_rate
+        };
+        Ok(())
+    }
+
+    /// `aq_nic_free_vectors`.
+    pub fn aq_nic_free_vectors(&mut self) {
+        for v in self.aq_vec.iter_mut() {
+            v.ring_free();
+        }
+        self.aq_vec.clear();
+        self.aq_ring_tx = [None; AQ_HW_QUEUES];
+    }
+
+    /// `aq_nic_realloc_vectors`.
+    pub fn aq_nic_realloc_vectors(&mut self) -> AqResult {
+        self.aq_nic_free_vectors();
+        let cfg = self.hw.cfg.clone();
+        for i in 0..cfg.vecs {
+            self.aq_vec.push(AqVec::alloc(i, &cfg));
+        }
+        Ok(())
+    }
+
+    /// Run `aq_vec_poll` on vector `idx` (`None`: every vector), the
+    /// `aq_vec_isr` → NAPI step. Frames land in `out`.
+    pub fn aq_nic_poll(&mut self, idx: Option<usize>, out: &mut Vec<AqRxFrame>) -> AqResult {
+        let ops = self.aq_hw_ops;
+        let Self { aq_vec, hw, .. } = self;
+        let mut res = Ok(());
+        for (i, v) in aq_vec.iter_mut().enumerate() {
+            if idx.is_some_and(|x| x != i) {
+                continue;
+            }
+            if let Err(e) = v.poll(ops, hw, AQ_NAPI_BUDGET, out) {
+                res = Err(e);
+            }
+        }
+        res
+    }
+}
+
+impl AqNic {
+    /// A NIC for `board` over `hw` (`aq_pci_probe` after
+    /// `aq_pci_probe_get_hw_by_id` and the `aq_hw_s` allocation).
+    pub fn new(
+        board: &'static AqBoardRevision,
+        hw: AqHw,
+        pdev: Option<AqPciDev>,
+        irqvecs: u32,
+    ) -> Self {
+        Self {
+            flags: AtomicU32::new(0),
+            aq_hw_ops: board.ops,
+            board,
+            inner: IrqSafeSpinLock::new(AqNicInner::new(hw, board.ops, irqvecs)),
+            ndev: AqNdev::new(),
+            pdev,
+            service_gen: AtomicU32::new(0),
+            poll_gen: AtomicU32::new(0),
+        }
+    }
+
+    /// Take the NIC lock (see the module header).
+    pub fn lock(&self) -> NicGuard<'_> {
+        let nb = narf_scheduler::sleep_pumps::block_nested();
+        NicGuard {
+            g: self.inner.lock(),
+            _nb: nb,
+        }
+    }
+
+    /// `aq_utils_obj_test(&self->flags, mask)`.
+    pub fn flags_test(&self, mask: u32) -> bool {
+        self.flags.load(Ordering::Acquire) & mask != 0
+    }
+
+    /// `aq_utils_obj_set`.
+    pub fn flags_set(&self, mask: u32) {
+        self.flags.fetch_or(mask, Ordering::AcqRel);
+    }
+
+    /// `aq_utils_obj_clear`.
+    pub fn flags_clear(&self, mask: u32) {
+        self.flags.fetch_and(!mask, Ordering::AcqRel);
+    }
+
+    /// `aq_nic_cfg_start` with the PCI function's IRQ type and the
+    /// online CPU count (`num_online_cpus`).
+    pub fn aq_nic_cfg_start(&self) {
+        let irq_type = crate::pci::aq_pci_func_get_irq_type(self);
+        let cpus = narf_lib::smp::online_count().max(1);
+        let itr = crate::pci::aq_itr_params();
+        let wired = crate::pci::irq_vectors_wired(self);
+        self.lock().aq_nic_cfg_start(irq_type, cpus, itr, wired);
+    }
+
+    /// `aq_nic_ndev_init`.
+    pub fn aq_nic_ndev_init(&self) {
+        self.lock().aq_nic_ndev_init();
+    }
+
+    /// `aq_nic_ndev_register`: prepare the hardware, MACsec init, the
+    /// permanent MAC (random when invalid), allocate `cfg.vecs`
+    /// vectors, carrier off + TX disabled, `register_netdev`.
+    pub fn aq_nic_ndev_register(self: &Arc<Self>) -> AqResult {
+        let res = (|| {
+            let mut g = self.lock();
+            g.aq_nic_hw_prepare()?;
+            crate::macsec::aq_macsec_init(&mut g)?;
+            // platform_get_ethdev_address: PCI functions carry no DT MAC
+            // in NARF, so the device is always asked.
+            let fw = g.hw.fw()?;
+            let addr = fw.get_mac_permanent(&mut g.hw)?;
+            let mac = if is_valid_ether_addr(&addr) && aq_nic_is_valid_ether_addr(&addr) {
+                addr
+            } else {
+                // "MAC is invalid, will use random."
+                eth_random_addr()
+            };
+            g.ndev.dev_addr = mac;
+            g.ndev.perm_addr = mac;
+            let cfg = g.hw.cfg.clone();
+            g.aq_vec.clear();
+            for i in 0..cfg.vecs {
+                g.aq_vec.push(AqVec::alloc(i, &cfg));
+            }
+            Ok(())
+        })();
+        if let Err(e) = res {
+            crate::macsec::aq_macsec_free(&mut self.lock());
+            return Err(e);
+        }
+        crate::netdev::netif_carrier_off(self);
+        crate::netdev::netif_tx_disable(self);
+        let r = crate::netdev::register_netdev(self);
+        if r.is_err() {
+            crate::macsec::aq_macsec_free(&mut self.lock());
+        }
+        r
+    }
+
+    /// `aq_nic_init`: D0, `hw_reset`, restore downshift / media detect,
+    /// `hw_init` with the netdev MAC, the Atlantic TP PHY scan (+ the
+    /// bad-PTP quirk), per-vector ring alloc + init, PTP init, carrier
+    /// off.
+    pub fn aq_nic_init(&self) -> AqResult {
+        {
+            let mut g = self.lock();
+            g.power_state = AQ_HW_POWER_STATE_D0;
+            let ops = g.aq_hw_ops;
+            ops.hw_reset(&mut g.hw)?;
+            let ds = g.hw.cfg.downshift_counter;
+            let _ = g.aq_nic_set_downshift(ds);
+            let md = if g.hw.cfg.is_media_detect {
+                AQ_HW_MEDIA_DETECT_CNT as i32
+            } else {
+                0
+            };
+            let _ = g.aq_nic_set_media_detect(md);
+            let mac = g.ndev.dev_addr;
+            ops.hw_init(&mut g.hw, &mac)?;
+
+            if g.hw.is_chip_feature(ATL_HW_CHIP_ATLANTIC)
+                && g.hw.caps().media_type == AQ_HW_MEDIA_TYPE_TP
+            {
+                g.hw.phy_id = HW_ATL_PHY_ID_MAX;
+                let _ = crate::aq_phy::aq_phy_init(&mut g.hw);
+                // Disable PTP where it is known to break the datapath.
+                if g.hw.caps().quirks & AQ_NIC_QUIRK_BAD_PTP != 0
+                    && g.hw.phy_id != HW_ATL_PHY_ID_MAX
+                {
+                    crate::aq_phy::aq_phy_disable_ptp(&mut g.hw);
+                }
+            }
+
+            let cfg = g.hw.cfg.clone();
+            let inner = &mut *g;
+            let AqNicInner {
+                aq_vec,
+                aq_ring_tx,
+                hw,
+                ..
+            } = inner;
+            for (i, v) in aq_vec.iter_mut().enumerate() {
+                v.ring_alloc(i as u32, &cfg, aq_ring_tx)?;
+                v.init(ops, hw)?;
+            }
+
+            if g.hw.cfg.is_ptp {
+                let irqvecs = g.irqvecs;
+                let ptp_isr_vec = if irqvecs > AQ_HW_PTP_IRQS {
+                    irqvecs - AQ_HW_PTP_IRQS
+                } else {
+                    0
+                };
+                crate::ptp::aq_ptp_init(&mut g, ptp_isr_vec)?;
+                crate::ptp::aq_ptp_ring_alloc(&mut g)?;
+                crate::ptp::aq_ptp_ring_init(&mut g)?;
+            }
+        }
+        crate::netdev::netif_carrier_off(self);
+        Ok(())
+    }
+
+    /// `aq_nic_start`: multicast list + packet filter, start every
+    /// vector, re-apply RX rules and VLAN filters, PTP ring start,
+    /// loopback, `hw_start`, interrupt moderation; the service timer
+    /// (first pass immediately); then either the polling timer or the
+    /// per-vector IRQs (+ PTP and link IRQs, `hw_irq_enable`); real TX/RX
+    /// queue counts per TC; TX queues on.
+    pub fn aq_nic_start(self: &Arc<Self>) -> AqResult {
+        let (is_polling, link_irq_vec, aq_vecs, tcs) = {
+            let mut g = self.lock();
+            let ops = g.aq_hw_ops;
+            let ar = g.mc_list.ar;
+            let count = g.mc_list.count;
+            ops.hw_multicast_list_set(&mut g.hw, &ar, count)?;
+            let pf = g.packet_filter;
+            ops.hw_packet_filter_set(&mut g.hw, pf)?;
+            {
+                let AqNicInner { aq_vec, hw, .. } = &mut *g;
+                for v in aq_vec.iter_mut() {
+                    v.start(ops, hw)?;
+                }
+            }
+            crate::filters::aq_reapply_rxnfc_all_rules(&mut g)?;
+            crate::filters::aq_filters_vlans_update(&mut g)?;
+            crate::ptp::aq_ptp_ring_start(&mut g)?;
+            let _ = g.aq_nic_set_loopback();
+            ops.hw_start(&mut g.hw)?;
+            g.aq_nic_update_interrupt_moderation_settings()?;
+            let cfg = &g.hw.cfg;
+            (
+                cfg.is_polling,
+                cfg.link_irq_vec,
+                g.aq_vecs(),
+                u32::from(cfg.tcs),
+            )
+        };
+
+        // INIT_WORK + timer_setup + aq_nic_service_timer_cb().
+        self.service_timer_start();
+
+        if is_polling {
+            self.polling_timer_start();
+        } else {
+            for i in 0..aq_vecs {
+                crate::pci::aq_pci_func_alloc_irq(self, i)?;
+            }
+            crate::ptp::aq_ptp_irq_alloc(&mut self.lock())?;
+            if link_irq_vec != 0 {
+                crate::pci::aq_pci_func_alloc_link_irq(self, link_irq_vec)?;
+            }
+            let mut g = self.lock();
+            let ops = g.aq_hw_ops;
+            ops.hw_irq_enable(&mut g.hw, u64::from(AQ_CFG_IRQ_MASK))?;
+        }
+
+        {
+            let mut g = self.lock();
+            g.ndev.real_num_tx_queues = aq_vecs * tcs;
+            g.ndev.real_num_rx_queues = aq_vecs * tcs;
+            for i in 0..tcs as usize {
+                if let Some(q) = g.ndev.tc_queue.get_mut(i) {
+                    *q = (aq_vecs as u16, (aq_vecs as usize * i) as u16);
+                }
+            }
+        }
+        crate::netdev::netif_tx_start_all_queues(self);
+        Ok(())
+    }
+
+    /// `aq_nic_stop`: TX off + carrier off, cancel the service timer,
+    /// mask interrupts, stop polling (or free the IRQs), stop every
+    /// vector and the PTP ring, `hw_stop`.
+    pub fn aq_nic_stop(&self) -> AqResult {
+        crate::netdev::netif_tx_disable(self);
+        // timer_delete_sync + cancel_work_sync: the bump is checked
+        // under the lock, and carrier changes after it are dropped.
+        self.service_gen.fetch_add(1, Ordering::AcqRel);
+        crate::netdev::netif_carrier_off(self);
+
+        let mut g = self.lock();
+        let ops = g.aq_hw_ops;
+        let _ = ops.hw_irq_disable(&mut g.hw, u64::from(AQ_CFG_IRQ_MASK));
+        if g.hw.cfg.is_polling {
+            self.poll_gen.fetch_add(1, Ordering::AcqRel);
+        } else {
+            crate::pci::aq_pci_func_free_irqs(self, &mut g);
+        }
+        crate::ptp::aq_ptp_irq_free(&mut g);
+        {
+            let AqNicInner { aq_vec, hw, .. } = &mut *g;
+            for v in aq_vec.iter_mut() {
+                v.stop(ops, hw);
+            }
+        }
+        crate::ptp::aq_ptp_ring_stop(&mut g);
+        ops.hw_stop(&mut g.hw)
+    }
+
+    /// `aq_nic_set_power`: tell the firmware the power state (and the
+    /// MAC for WoL) when leaving D0 or when WoL is armed.
+    pub fn aq_nic_set_power(&self) {
+        let mut g = self.lock();
+        if g.power_state != AQ_HW_POWER_STATE_D0 || g.hw.cfg.wol != 0 {
+            if let Ok(fw) = g.hw.fw() {
+                if fw.supports(FwOp::SetPower) {
+                    let (ps, mac) = (g.power_state, g.ndev.dev_addr);
+                    let _ = fw.set_power(&mut g.hw, ps, &mac);
+                }
+            }
+        }
+    }
+
+    /// `aq_nic_deinit`: per-vector deinit + ring free, PTP teardown,
+    /// then — when the device is still present and `link_down` — the
+    /// firmware `deinit`.
+    pub fn aq_nic_deinit(&self, link_down: bool) {
+        let present = crate::pci::pci_device_is_present(self);
+        let mut g = self.lock();
+        for v in g.aq_vec.iter_mut() {
+            v.deinit();
+            v.ring_free();
+        }
+        g.aq_ring_tx = [None; AQ_HW_QUEUES];
+        crate::ptp::aq_ptp_unregister(&mut g);
+        crate::ptp::aq_ptp_ring_deinit(&mut g);
+        crate::ptp::aq_ptp_ring_free(&mut g);
+        crate::ptp::aq_ptp_free(&mut g);
+        if present && link_down {
+            if let Ok(fw) = g.hw.fw() {
+                if fw.supports(FwOp::Deinit) {
+                    let _ = fw.deinit(&mut g.hw);
+                }
+            }
+        }
+    }
+
+    /// `aq_nic_free_vectors`.
+    pub fn aq_nic_free_vectors(&self) {
+        self.lock().aq_nic_free_vectors();
+    }
+
+    /// `aq_nic_shutdown`: detach, stop when running, deinit (link down
+    /// unless WoL), set power.
+    pub fn aq_nic_shutdown(&self) -> AqResult {
+        crate::netdev::netif_device_detach(self);
+        if crate::netdev::netif_running(self) {
+            self.aq_nic_stop()?;
+        }
+        let wol = self.lock().hw.cfg.wol;
+        self.aq_nic_deinit(wol == 0);
+        self.aq_nic_set_power();
+        Ok(())
+    }
+
+    // ── service timer / task ────────────────────────────────────────
+
+    fn service_timer_start(self: &Arc<Self>) {
+        let gen = self.service_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let nic = self.clone();
+        narf_scheduler::spawn(async move {
+            aq_nic_service_timer(nic, gen).await;
+        });
+    }
+
+    /// `aq_nic_service_task` for generation `gen`: PTP service, then
+    /// (when ready) link status, MACsec work, firmware statistics and
+    /// the netdev counters. Returns `false` once the timer was deleted.
+    pub fn aq_nic_service_task(&self, gen: u32) -> bool {
+        let ev = {
+            let mut g = self.lock();
+            if self.service_gen.load(Ordering::Acquire) != gen {
+                return false;
+            }
+            crate::ptp::aq_ptp_service_task(&mut g);
+            if self.flags_test(AQ_NIC_FLAGS_IS_NOT_READY) {
+                return true;
+            }
+            let carrier_ok = crate::netdev::netif_carrier_ok(self);
+            let ev = match g.aq_nic_update_link_status(&self.flags, carrier_ok) {
+                Ok(ev) => ev,
+                Err(_) => return true,
+            };
+            crate::macsec::aq_macsec_work(&mut g);
+            if let Ok(fw) = g.hw.fw() {
+                if fw.supports(FwOp::UpdateStats) {
+                    let _ = fw.update_stats(&mut g.hw);
+                }
+            }
+            if let Some(s) = g.aq_nic_hw_stats() {
+                crate::netdev::aq_nic_update_ndev_stats(self, &s);
+            }
+            ev
+        };
+        crate::netdev::apply_carrier_event(self, ev, || {
+            self.service_gen.load(Ordering::Acquire) == gen
+        });
+        true
+    }
+
+    /// `aq_nic_update_link_status` outside the service task (the link
+    /// IRQ, `aq_linkstate_threaded_isr`): refresh + apply the carrier,
+    /// then re-enable the link vector.
+    pub fn aq_linkstate_isr(&self) {
+        let ev = {
+            let mut g = self.lock();
+            let carrier_ok = crate::netdev::netif_carrier_ok(self);
+            let ev = g
+                .aq_nic_update_link_status(&self.flags, carrier_ok)
+                .unwrap_or(CarrierEvent::None);
+            let ops = g.aq_hw_ops;
+            let v = g.hw.cfg.link_irq_vec;
+            let _ = ops.hw_irq_enable(&mut g.hw, 1u64 << v);
+            ev
+        };
+        crate::netdev::apply_carrier_event(self, ev, || true);
+    }
+
+    // ── polling timer ───────────────────────────────────────────────
+
+    fn polling_timer_start(self: &Arc<Self>) {
+        let gen = self.poll_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let nic = self.clone();
+        narf_scheduler::spawn(async move {
+            aq_nic_polling_timer(nic, gen).await;
+        });
+    }
+
+    /// One `aq_nic_polling_timer_cb` pass for generation `gen`: poll
+    /// every vector and hand the frames to the stack. `false` once the
+    /// timer was deleted.
+    pub fn aq_nic_polling_pass(&self, gen: u32) -> bool {
+        let mut frames = Vec::new();
+        {
+            let mut g = self.lock();
+            if self.poll_gen.load(Ordering::Acquire) != gen {
+                return false;
+            }
+            let _ = g.aq_nic_poll(None, &mut frames);
+        }
+        crate::netdev::aq_ndev_rx(self, frames);
+        true
+    }
+
+    /// Poll vector `idx` from its IRQ (`aq_vec_isr` → NAPI).
+    pub fn aq_vec_irq(&self, idx: usize) {
+        let mut frames = Vec::new();
+        {
+            let mut g = self.lock();
+            let _ = g.aq_nic_poll(Some(idx), &mut frames);
+        }
+        crate::netdev::aq_ndev_rx(self, frames);
+    }
+
+    // ── TX ──────────────────────────────────────────────────────────
+
+    /// `aq_nic_map_skb` for one linear frame (NARF copies into the
+    /// ring slot's buffer; context descriptors for TSO / VLAN are lane
+    /// data's). Returns the descriptor count, 0 on failure.
+    fn aq_nic_map_skb(ring: &mut crate::ring::AqRing, frame: &[u8]) -> u32 {
+        let dx = ring.sw_tail;
+        if !ring.copy_to_slot(dx, frame) {
+            return 0;
+        }
+        let pa = ring.buf_pa(dx);
+        let b = &mut ring.buff_ring[dx as usize];
+        b.clear_flags();
+        b.len = frame.len() as u16;
+        b.pa = pa;
+        b.len_pkt = frame.len() as u32;
+        b.is_sop = true;
+        b.is_mapped = true;
+        b.eop_index = dx as u16;
+        b.is_eop = true;
+        b.has_frame = true;
+        1
+    }
+
+    /// `aq_nic_xmit`: pick the ring for queue 0 (`skb->queue_mapping`),
+    /// update its queue state, refuse while the DMA_NET loopback is on
+    /// or the queue is stopped, map the frame and `hw_ring_tx_xmit`.
+    /// `Err(TxRingFull)` is `NETDEV_TX_BUSY`.
+    pub fn aq_nic_xmit(&self, frame: &[u8], _meta: &narf_net::TxMeta) -> AqResult {
+        if frame.is_empty() || frame.len() > AQ_CFG_TX_FRAME_MAX as usize {
+            return Err(NicError::FrameTooLong);
+        }
+        let mut g = self.lock();
+        let queue_mapping = 0u32;
+        let cfg = &g.hw.cfg;
+        let vecs = cfg.vecs.max(1);
+        let vec = queue_mapping % vecs;
+        let tc = queue_mapping / vecs;
+        let idx = cfg.tcvec2ring(tc, vec) as usize;
+        let frags = 1u32;
+        if frags > AQ_CFG_SKB_FRAGS_MAX {
+            return Ok(());
+        }
+        let loopback_dma_net = cfg.priv_flags & (1 << AQ_HW_LOOPBACK_DMA_NET) != 0;
+        let Some((v, t)) = g.aq_ring_tx.get(idx).copied().flatten() else {
+            return Err(NicError::TxRingFull);
+        };
+        let ops = g.aq_hw_ops;
+        let AqNicInner { aq_vec, hw, .. } = &mut *g;
+        let Some(ring) = aq_vec
+            .get_mut(v as usize)
+            .and_then(|v| v.tx.get_mut(t as usize))
+        else {
+            return Err(NicError::TxRingFull);
+        };
+        ring.update_queue_state();
+        if ring.queue_stopped && ops.supports(HwOp::RingTxHeadUpdate) {
+            // NARF: completions are reaped by the polling pass; reap
+            // inline once before reporting busy.
+            if ops.hw_ring_tx_head_update(hw, ring).is_ok() && ring.sw_head != ring.hw_head {
+                ring.tx_clean();
+            }
+            ring.update_queue_state();
+        }
+        if loopback_dma_net || ring.queue_stopped {
+            return Err(NicError::TxRingFull);
+        }
+        let frags = Self::aq_nic_map_skb(ring, frame);
+        if frags == 0 {
+            return Err(NicError::TxRingFull);
+        }
+        let _ = AQ_VEC_TX_ID;
+        ops.hw_ring_tx_xmit(hw, ring, frags)
+    }
+
+    // ── mqprio ──────────────────────────────────────────────────────
+
+    /// `aq_nic_setup_tc_mqprio`: close, set `tcs` / `prio_tc_map` /
+    /// `is_qos` / `is_ptp` (PTP needs `tcs <= AQ_HW_PTP_TC`), recompute
+    /// vectors (reallocating when the count changed), reopen.
+    pub fn aq_nic_setup_tc_mqprio(
+        self: &Arc<Self>,
+        tcs: u32,
+        prio_tc_map: Option<[u8; 8]>,
+    ) -> AqResult {
+        {
+            let g = self.lock();
+            if tcs == u32::from(g.hw.cfg.tcs) || (tcs == 0 && !g.hw.cfg.is_qos) {
+                return Ok(());
+            }
+        }
+        let running = crate::netdev::netif_running(self);
+        if running {
+            let _ = crate::netdev::aq_ndev_close(self);
+        }
+        {
+            let mut g = self.lock();
+            let prev_vecs = g.hw.cfg.vecs;
+            let cfg = &mut g.hw.cfg;
+            cfg.tcs = if tcs == 0 { 1 } else { tcs as u8 };
+            match prio_tc_map {
+                Some(m) => cfg.prio_tc_map = m,
+                None => {
+                    for i in 0..8 {
+                        cfg.prio_tc_map[i] = (u32::from(cfg.tcs) * i as u32 / 8) as u8;
+                    }
+                }
+            }
+            cfg.is_qos = tcs != 0;
+            cfg.is_ptp = u32::from(cfg.tcs) <= AQ_HW_PTP_TC;
+            g.ndev.num_tc = g.hw.cfg.tcs;
+            let cpus = narf_lib::smp::online_count().max(1);
+            g.aq_nic_cfg_update_num_vecs(cpus);
+            if prev_vecs != g.hw.cfg.vecs {
+                g.aq_nic_realloc_vectors()?;
+            }
+        }
+        if running {
+            crate::netdev::aq_ndev_open(self)?;
+        }
+        Ok(())
+    }
+
+    /// The current generation of the service timer (tests).
+    pub fn service_generation(&self) -> u32 {
+        self.service_gen.load(Ordering::Acquire)
+    }
+
+    /// The current generation of the polling timer (tests).
+    pub fn polling_generation(&self) -> u32 {
+        self.poll_gen.load(Ordering::Acquire)
+    }
+}
+
+/// `aq_nic_service_timer_cb` + `aq_nic_service_task`: run now, then
+/// every `AQ_CFG_SERVICE_TIMER_INTERVAL` until stopped.
+async fn aq_nic_service_timer(nic: Arc<AqNic>, gen: u32) {
+    loop {
+        if !nic.aq_nic_service_task(gen) {
+            return;
+        }
+        narf_time::sleep_ms(u64::from(crate::hw::AQ_CFG_SERVICE_TIMER_INTERVAL)).await;
+    }
+}
+
+/// `aq_nic_polling_timer_cb`: `aq_vec_isr` on every vector, each
+/// executor pass, until stopped.
+async fn aq_nic_polling_timer(nic: Arc<AqNic>, gen: u32) {
+    loop {
+        if !nic.aq_nic_polling_pass(gen) {
+            return;
+        }
+        narf_scheduler::yield_now().await;
+    }
+}
+
+#[cfg(all(feature = "builtin", target_arch = "x86_64"))]
+mod tests;
