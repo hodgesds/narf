@@ -28,7 +28,7 @@ use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
 
 use crate::hw::{
     netif_f, AqResult, AqStats, NicError, AQ_CFG_RX_FRAME_MAX, AQ_NIC_PTP_DPATH_UP, ETH_FCS_LEN,
-    ETH_HLEN, IFF_ALLMULTI, IFF_MULTICAST, IFF_PROMISC,
+    ETH_HLEN, IFF_ALLMULTI, IFF_PROMISC,
 };
 use crate::nic::{AqNic, CarrierEvent};
 use crate::ring::AqRxFrame;
@@ -675,7 +675,9 @@ impl narf_net::iface::DeviceControl for AqNetIf {
         }
         {
             let mut g = self.nic.lock();
-            let mut flags = IFF_MULTICAST;
+            // Only the rx-mode bits change; IFF_BROADCAST / IFF_MULTICAST
+            // (`ether_setup`) and IFF_UP stay.
+            let mut flags = g.ndev.flags & !(IFF_PROMISC | IFF_ALLMULTI);
             if config.promiscuous {
                 flags |= IFF_PROMISC;
             }

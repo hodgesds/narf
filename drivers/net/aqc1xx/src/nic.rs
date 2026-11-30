@@ -334,7 +334,11 @@ impl AqNicInner {
             msix_entry_mask: 0,
             irqvecs,
             msg_enable: 0,
-            ndev: AqNdevCfg::default(),
+            // `alloc_etherdev_mq` → `ether_setup`: IFF_BROADCAST | IFF_MULTICAST.
+            ndev: AqNdevCfg {
+                flags: crate::hw::IFF_BROADCAST | IFF_MULTICAST,
+                ..AqNdevCfg::default()
+            },
             aq_ptp: None,
             macsec_cfg: None,
             aq_hw_rx_fltrs: AqHwRxFltrs::default(),

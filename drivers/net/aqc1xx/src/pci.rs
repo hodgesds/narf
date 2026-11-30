@@ -839,8 +839,13 @@ pub fn aq_pci_probe(
         domain: narf_drivers::BoundKind::Net.default_domain(),
     });
 
-    // ndo_open.
-    let _ = crate::netdev::aq_ndev_open(&nic);
+    // ndo_open, then what `__dev_open` does after it: IFF_UP and
+    // `dev_set_rx_mode` (→ ndo_set_rx_mode), which programs the first
+    // real packet filter (broadcast, multicast, the address lists).
+    if crate::netdev::aq_ndev_open(&nic).is_ok() {
+        nic.lock().ndev.flags |= crate::hw::IFF_UP;
+        crate::netdev::aq_ndev_set_multicast_settings(&nic);
+    }
     Ok(())
 }
 
