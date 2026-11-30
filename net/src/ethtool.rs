@@ -252,55 +252,69 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 return Ok(());
             }
             0x2e..=0x32 => {
-                let mut rules = driver.flow_rules()?;
+                let caps = driver.rxnfc_caps();
+                let table = u64::from(caps.max_rules);
                 let location = get(b, 176);
+                // A location outside u16 cannot name a rule: igc answers
+                // -ENOENT, an extended (Atlantic) driver -EINVAL.
+                let absent = if caps.extended { 22 } else { 2 };
                 match cmd {
                     0x2e => {
-                        put(b, 184, rules.len() as u32);
-                        put64(b, 8, u64::from(nic::MAX_RXNFC_RULES));
+                        put(b, 184, driver.flow_rules()?.len() as u32);
+                        if caps.table_size_in_data {
+                            put64(b, 8, table);
+                        }
                     }
                     0x30 => {
+                        let rules = driver.flow_rules()?;
                         let capacity = get(b, 184) as usize;
                         if capacity < rules.len() {
                             return Err(90);
                         }
-                        put64(b, 8, u64::from(nic::MAX_RXNFC_RULES));
+                        put64(
+                            b,
+                            8,
+                            if caps.table_size_in_data {
+                                table
+                            } else {
+                                rules.len() as u64
+                            },
+                        );
                         put(b, 184, rules.len() as u32);
                         for (i, r) in rules.iter().enumerate() {
                             put(b, 188 + i * 4, u32::from(r.location));
                         }
                     }
                     0x2f => {
-                        let r = rules
-                            .iter()
-                            .find(|r| u32::from(r.location) == location)
-                            .ok_or(2)?;
+                        let r = driver.flow_rule(u16::try_from(location).map_err(|_| absent)?)?;
                         // Linux `igc_ethtool_get_nfc_rule` reports the
                         // table size here too.
-                        put64(b, 8, u64::from(nic::MAX_RXNFC_RULES));
-                        encode_rule(b, r);
+                        if caps.table_size_in_data {
+                            put64(b, 8, table);
+                        }
+                        if r.spec.is_some() {
+                            encode_spec(b, &r);
+                        } else {
+                            encode_rule(b, &r);
+                        }
                     }
                     0x32 => {
-                        if get(b, 176) == u32::MAX {
-                            let location = (0..u32::from(nic::MAX_RXNFC_RULES))
+                        if location == u32::MAX && caps.table_size_in_data {
+                            let rules = driver.flow_rules()?;
+                            let location = (0..u32::from(caps.max_rules))
                                 .find(|i| !rules.iter().any(|r| u32::from(r.location) == *i))
                                 .ok_or(28)?;
                             put(b, 176, location);
                         }
-                        let r = decode_rule(b)?;
-                        if rules.iter().any(|old| old.location == r.location) {
-                            rules.retain(|old| old.location != r.location);
-                        }
-                        rules.push(r);
-                        rules.sort_by_key(|r| r.location);
-                        driver.set_flow_rules(rules)?;
+                        let r = if caps.extended {
+                            decode_spec(b)?
+                        } else {
+                            decode_rule(b)?
+                        };
+                        driver.insert_flow_rule(r)?;
                     }
                     0x31 => {
-                        if !rules.iter().any(|r| u32::from(r.location) == location) {
-                            return Err(2);
-                        }
-                        rules.retain(|r| u32::from(r.location) != location);
-                        driver.set_flow_rules(rules)?;
+                        driver.delete_flow_rule(u16::try_from(location).map_err(|_| absent)?)?;
                     }
                     _ => unreachable!(),
                 }
@@ -737,6 +751,8 @@ fn decode_rule(b: &[u8]) -> nic::Result<nic::FlowRule> {
         user_data: None,
         user_mask: None,
         default_queue: false,
+        spec: None,
+        drop: false,
     };
     // Masks with no Linux-igc meaning: the ether_spec union tail, the
     // flow-ext padding, and the flow-ext destination MAC (FLOW_MAC_EXT
@@ -863,6 +879,166 @@ fn encode_rule(b: &mut [u8], r: &nic::FlowRule) {
         // No mask stored means "match all eight bytes".
         b[156..164].copy_from_slice(&r.user_mask.unwrap_or([0xff; 8]));
     }
+}
+
+fn be16(b: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([b[at], b[at + 1]])
+}
+fn bytes<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
+    b[at..at + N].try_into().unwrap()
+}
+/// `union ethtool_flow_union` at `at` (h_u @20, m_u @92), by base type.
+fn decode_header(b: &[u8], at: usize, base: u32) -> nic::Result<nic::FlowHeader> {
+    use nic::{FlowHeader, Ip4Header, Ip6Header};
+    Ok(match base {
+        nic::ETHER_FLOW => FlowHeader::Ether {
+            dst: bytes(b, at),
+            src: bytes(b, at + 6),
+            proto: be16(b, at + 12),
+        },
+        nic::TCP_V4_FLOW | nic::UDP_V4_FLOW | nic::SCTP_V4_FLOW => FlowHeader::Ip4(Ip4Header {
+            src: bytes(b, at),
+            dst: bytes(b, at + 4),
+            src_port: be16(b, at + 8),
+            dst_port: be16(b, at + 10),
+            tos: b[at + 12],
+            ..Ip4Header::default()
+        }),
+        nic::IPV4_USER_FLOW | nic::IPV4_FLOW => FlowHeader::Ip4(Ip4Header {
+            src: bytes(b, at),
+            dst: bytes(b, at + 4),
+            l4_4_bytes: bytes(b, at + 8),
+            tos: b[at + 12],
+            ip_ver: b[at + 13],
+            proto: b[at + 14],
+            ..Ip4Header::default()
+        }),
+        nic::TCP_V6_FLOW | nic::UDP_V6_FLOW | nic::SCTP_V6_FLOW => FlowHeader::Ip6(Ip6Header {
+            src: bytes(b, at),
+            dst: bytes(b, at + 16),
+            src_port: be16(b, at + 32),
+            dst_port: be16(b, at + 34),
+            tclass: b[at + 36],
+            ..Ip6Header::default()
+        }),
+        nic::IPV6_USER_FLOW | nic::IPV6_FLOW => FlowHeader::Ip6(Ip6Header {
+            src: bytes(b, at),
+            dst: bytes(b, at + 16),
+            l4_4_bytes: bytes(b, at + 32),
+            tclass: b[at + 36],
+            l4_proto: b[at + 37],
+            ..Ip6Header::default()
+        }),
+        _ => return Err(22),
+    })
+}
+fn encode_header(b: &mut [u8], at: usize, base: u32, h: &nic::FlowHeader) {
+    use nic::FlowHeader;
+    match h {
+        FlowHeader::Ether { dst, src, proto } => {
+            b[at..at + 6].copy_from_slice(dst);
+            b[at + 6..at + 12].copy_from_slice(src);
+            b[at + 12..at + 14].copy_from_slice(&proto.to_be_bytes());
+        }
+        FlowHeader::Ip4(h) => {
+            b[at..at + 4].copy_from_slice(&h.src);
+            b[at + 4..at + 8].copy_from_slice(&h.dst);
+            if matches!(
+                base,
+                nic::TCP_V4_FLOW | nic::UDP_V4_FLOW | nic::SCTP_V4_FLOW
+            ) {
+                b[at + 8..at + 10].copy_from_slice(&h.src_port.to_be_bytes());
+                b[at + 10..at + 12].copy_from_slice(&h.dst_port.to_be_bytes());
+                b[at + 12] = h.tos;
+            } else {
+                b[at + 8..at + 12].copy_from_slice(&h.l4_4_bytes);
+                b[at + 12] = h.tos;
+                b[at + 13] = h.ip_ver;
+                b[at + 14] = h.proto;
+            }
+        }
+        FlowHeader::Ip6(h) => {
+            b[at..at + 16].copy_from_slice(&h.src);
+            b[at + 16..at + 32].copy_from_slice(&h.dst);
+            if matches!(
+                base,
+                nic::TCP_V6_FLOW | nic::UDP_V6_FLOW | nic::SCTP_V6_FLOW
+            ) {
+                b[at + 32..at + 34].copy_from_slice(&h.src_port.to_be_bytes());
+                b[at + 34..at + 36].copy_from_slice(&h.dst_port.to_be_bytes());
+                b[at + 36] = h.tclass;
+            } else {
+                b[at + 32..at + 36].copy_from_slice(&h.l4_4_bytes);
+                b[at + 36] = h.tclass;
+                b[at + 37] = h.l4_proto;
+            }
+        }
+    }
+}
+/// `struct ethtool_flow_ext` at `at` (h_ext @72, m_ext @144).
+fn decode_ext(b: &[u8], at: usize) -> nic::FlowExtFields {
+    nic::FlowExtFields {
+        h_dest: bytes(b, at + 2),
+        vlan_etype: be16(b, at + 8),
+        vlan_tci: be16(b, at + 10),
+        data: bytes(b, at + 12),
+    }
+}
+fn encode_ext(b: &mut [u8], at: usize, e: &nic::FlowExtFields) {
+    b[at + 2..at + 8].copy_from_slice(&e.h_dest);
+    b[at + 8..at + 10].copy_from_slice(&e.vlan_etype.to_be_bytes());
+    b[at + 10..at + 12].copy_from_slice(&e.vlan_tci.to_be_bytes());
+    b[at + 12..at + 20].copy_from_slice(&e.data);
+}
+/// Extended-mode (`RxnfcCaps::extended`) SRXCLSRLINS decode: the whole
+/// `ethtool_rx_flow_spec` into `FlowRule::spec`, the drop action into
+/// `FlowRule::drop`. Only what cannot be represented is refused here
+/// (-EINVAL: a base flow type outside ETHER / TCP,UDP,SCTP v4/v6 /
+/// IPV4,IPV6 (USER) FLOW, a ring cookie beyond u16, a location beyond
+/// u16); every policy decision is the driver's `insert_flow_rule`.
+fn decode_spec(b: &[u8]) -> nic::Result<nic::FlowRule> {
+    let flow_type = get(b, 16);
+    let base = flow_type & !(nic::FLOW_EXT | nic::FLOW_MAC_EXT | nic::FLOW_RSS);
+    let cookie = u64::from_ne_bytes(b[168..176].try_into().unwrap());
+    let (queue, drop) = if cookie == nic::RX_CLS_FLOW_DISC {
+        (0, true)
+    } else {
+        (u16::try_from(cookie).map_err(|_| 22)?, false)
+    };
+    Ok(nic::FlowRule {
+        location: u16::try_from(get(b, 176)).map_err(|_| 22)?,
+        queue,
+        drop,
+        spec: Some(nic::FlowSpec {
+            flow_type,
+            value: decode_header(b, 20, base)?,
+            mask: decode_header(b, 92, base)?,
+            ext: decode_ext(b, 72),
+            ext_mask: decode_ext(b, 144),
+        }),
+        ..nic::FlowRule::default()
+    })
+}
+/// GRXCLSRULE for an extended rule: the stored spec, byte for byte.
+fn encode_spec(b: &mut [u8], r: &nic::FlowRule) {
+    let Some(spec) = r.spec else { return };
+    b[16..184].fill(0);
+    put(b, 16, spec.flow_type);
+    let base = spec.base_type();
+    encode_header(b, 20, base, &spec.value);
+    encode_ext(b, 72, &spec.ext);
+    encode_header(b, 92, base, &spec.mask);
+    encode_ext(b, 144, &spec.ext_mask);
+    put64(
+        b,
+        168,
+        if r.drop {
+            nic::RX_CLS_FLOW_DISC
+        } else {
+            u64::from(r.queue)
+        },
+    );
+    put(b, 176, u32::from(r.location));
 }
 
 // ── Generic Netlink "ethtool" MAC Merge (802.3br / 802.1Qbu) ───────────

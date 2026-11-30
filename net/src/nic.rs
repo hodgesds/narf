@@ -384,7 +384,129 @@ pub struct TrafficSchedule {
 ///   even though each hardware table behind it is smaller.
 pub const MAX_RXNFC_RULES: u16 = 65;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Linux uapi flow types (`enum ethtool_flow_type`) and flags.
+pub const TCP_V4_FLOW: u32 = 0x01;
+pub const UDP_V4_FLOW: u32 = 0x02;
+pub const SCTP_V4_FLOW: u32 = 0x03;
+pub const TCP_V6_FLOW: u32 = 0x05;
+pub const UDP_V6_FLOW: u32 = 0x06;
+pub const SCTP_V6_FLOW: u32 = 0x07;
+/// `IPV4_USER_FLOW` (= `IP_USER_FLOW`).
+pub const IPV4_USER_FLOW: u32 = 0x0d;
+pub const IPV6_USER_FLOW: u32 = 0x0e;
+pub const IPV4_FLOW: u32 = 0x10;
+pub const IPV6_FLOW: u32 = 0x11;
+pub const ETHER_FLOW: u32 = 0x12;
+pub const FLOW_EXT: u32 = 0x8000_0000;
+pub const FLOW_MAC_EXT: u32 = 0x4000_0000;
+pub const FLOW_RSS: u32 = 0x2000_0000;
+/// `ring_cookie` drop action.
+pub const RX_CLS_FLOW_DISC: u64 = u64::MAX;
+/// `ETH_RX_NFC_IP4` (`usr_ip4_spec.ip_ver`).
+pub const ETH_RX_NFC_IP4: u8 = 1;
+/// `VLAN_VID_MASK` / `VLAN_PRIO_MASK` for `m_ext.vlan_tci`.
+pub const VLAN_VID_MASK: u16 = 0x0fff;
+pub const VLAN_PRIO_MASK: u16 = 0xe000;
+
+/// `ethtool_tcpip4_spec` (TCP/UDP/SCTP_V4_FLOW: ports + tos),
+/// `ethtool_usrip4_spec` (IPV4_USER_FLOW: l4_4_bytes, tos, ip_ver, proto)
+/// and the IPV4_FLOW address-only form. Addresses are network-order
+/// bytes; ports are host order. Fields a layout does not have are 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ip4Header {
+    pub src: [u8; 4],
+    pub dst: [u8; 4],
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub l4_4_bytes: [u8; 4],
+    pub tos: u8,
+    pub ip_ver: u8,
+    pub proto: u8,
+}
+/// `ethtool_tcpip6_spec` (TCP/UDP/SCTP_V6_FLOW) / `ethtool_usrip6_spec`
+/// (IPV6_USER_FLOW) / IPV6_FLOW, as `Ip4Header`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ip6Header {
+    pub src: [u8; 16],
+    pub dst: [u8; 16],
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub l4_4_bytes: [u8; 4],
+    pub tclass: u8,
+    pub l4_proto: u8,
+}
+/// `union ethtool_flow_union` (`h_u` / `m_u`), by the base flow type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowHeader {
+    /// ETHER_FLOW `ethhdr`; `proto` is host order.
+    Ether {
+        dst: [u8; 6],
+        src: [u8; 6],
+        proto: u16,
+    },
+    Ip4(Ip4Header),
+    Ip6(Ip6Header),
+}
+/// `struct ethtool_flow_ext` (`h_ext` / `m_ext`); `h_dest` is the
+/// FLOW_MAC_EXT destination MAC. Multi-byte values are host order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowExtFields {
+    pub h_dest: [u8; 6],
+    pub vlan_etype: u16,
+    pub vlan_tci: u16,
+    pub data: [u8; 8],
+}
+/// A lossless `struct ethtool_rx_flow_spec` match (action and location
+/// live in `FlowRule`). `flow_type` keeps FLOW_EXT / FLOW_MAC_EXT /
+/// FLOW_RSS exactly as the request carried them, so GRXCLSRULE returns
+/// what was inserted (Atlantic `aq_get_rxnfc_rule` memcpy semantics) and
+/// equality is Atlantic `aq_match_filter`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowSpec {
+    pub flow_type: u32,
+    pub value: FlowHeader,
+    pub mask: FlowHeader,
+    pub ext: FlowExtFields,
+    pub ext_mask: FlowExtFields,
+}
+impl FlowSpec {
+    /// `flow_type & ~(FLOW_EXT | FLOW_MAC_EXT | FLOW_RSS)`.
+    pub const fn base_type(&self) -> u32 {
+        self.flow_type & !(FLOW_EXT | FLOW_MAC_EXT | FLOW_RSS)
+    }
+    /// Atlantic `aq_is_ipv6_flow_type`.
+    pub const fn is_ipv6(&self) -> bool {
+        matches!(self.value, FlowHeader::Ip6(_))
+    }
+}
+
+/// How the codec treats a driver's RX classification rules
+/// (`ETHTOOL_GRXCLSRLCNT` .. `ETHTOOL_SRXCLSRLDEL`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RxnfcCaps {
+    /// Valid locations are `0..max_rules`.
+    pub max_rules: u16,
+    /// `true`: decode every modelled flow type losslessly into
+    /// `FlowRule::spec` (plus `drop` for `RX_CLS_FLOW_DISC`) and let the
+    /// driver validate the shape (Atlantic `aq_check_rule`). `false`: the
+    /// igc decoder (ETHER_FLOW shapes only, full masks, no drop).
+    pub extended: bool,
+    /// `true` (igc): `ethtool_rxnfc.data` reports `max_rules` on
+    /// GRXCLSRLCNT / GRXCLSRULE / GRXCLSRLALL, and `RX_CLS_LOC_ANY`
+    /// inserts at the first free location. `false` (Atlantic): CNT and
+    /// RULE leave `data` alone, ALL reports the active-rule count
+    /// (`aq_get_rxnfc_all_rules`), and a special location is passed on.
+    pub table_size_in_data: bool,
+}
+impl RxnfcCaps {
+    pub const IGC: Self = Self {
+        max_rules: MAX_RXNFC_RULES,
+        extended: false,
+        table_size_in_data: true,
+    };
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FlowRule {
     pub location: u16,
     pub queue: u16,
@@ -412,6 +534,13 @@ pub struct FlowRule {
     /// match field at all, plain `ETHER_FLOW`, zero masks. Everything
     /// unmatched goes to `queue` (MRQC default queue).
     pub default_queue: bool,
+    /// Extended-mode match (`RxnfcCaps::extended`): every field and mask
+    /// of the request. `None` for igc-decoded rules, whose match lives in
+    /// the option fields above.
+    pub spec: Option<FlowSpec>,
+    /// `ring_cookie == RX_CLS_FLOW_DISC` (extended mode only): drop the
+    /// frame; `queue` is 0.
+    pub drop: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -652,6 +781,41 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     }
     fn set_flow_rules(&self, _: Vec<FlowRule>) -> Result<()> {
         Err(95)
+    }
+    /// Location space, decoder and `data` semantics for this driver's
+    /// RXNFC rules. Default: igc (65 locations, igc decoder).
+    fn rxnfc_caps(&self) -> RxnfcCaps {
+        RxnfcCaps::IGC
+    }
+    /// ETHTOOL_GRXCLSRULE. Default: the rule at `location` in
+    /// `flow_rules()`, -ENOENT when absent (Atlantic `aq_get_rxnfc_rule`
+    /// returns -EINVAL: override).
+    fn flow_rule(&self, location: u16) -> Result<FlowRule> {
+        self.flow_rules()?
+            .into_iter()
+            .find(|r| r.location == location)
+            .ok_or(2)
+    }
+    /// ETHTOOL_SRXCLSRLINS after decoding. Default: replace any rule at
+    /// the same location, keep location order, `set_flow_rules`.
+    /// Atlantic `aq_add_rxnfc_rule` overrides with its own
+    /// `aq_check_rule` (-EINVAL / -EOPNOTSUPP / -EEXIST) ordering.
+    fn insert_flow_rule(&self, rule: FlowRule) -> Result<()> {
+        let mut rules = self.flow_rules()?;
+        rules.retain(|old| old.location != rule.location);
+        rules.push(rule);
+        rules.sort_by_key(|r| r.location);
+        self.set_flow_rules(rules)
+    }
+    /// ETHTOOL_SRXCLSRLDEL. Default: -ENOENT when absent, else
+    /// `set_flow_rules` without it (Atlantic `aq_del_rxnfc_rule`: -EINVAL).
+    fn delete_flow_rule(&self, location: u16) -> Result<()> {
+        let mut rules = self.flow_rules()?;
+        if !rules.iter().any(|r| r.location == location) {
+            return Err(2);
+        }
+        rules.retain(|r| r.location != location);
+        self.set_flow_rules(rules)
     }
     /// Attach a queue to registered UMEM. Caller holds network administration
     /// authority; driver holds each lease through DMA completion or quiescence.
@@ -1815,4 +1979,183 @@ mod tests {
         "net/ethtool",
         smoke_ethtool_coalesce_rx_tx_and_supported_mask
     );
+
+    /// Extended-mode RXNFC with Atlantic-shaped rules: 40 locations
+    /// (`AQ_RX_MAX_RXNFC_LOC` = 39), no table size in `data`, -EINVAL for
+    /// an absent rule, -EEXIST for a duplicate match (`aq_match_filter`).
+    #[derive(Debug)]
+    struct Classifier(IrqSafeSpinLock<Vec<FlowRule>>);
+    impl crate::iface::DeviceControl for Classifier {
+        fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
+            Ok(())
+        }
+        fn nic(&self) -> Option<&dyn NicControl> {
+            Some(self)
+        }
+    }
+    impl NicControl for Classifier {
+        fn flow_rules(&self) -> Result<Vec<FlowRule>> {
+            Ok(self.0.lock().clone())
+        }
+        fn rxnfc_caps(&self) -> RxnfcCaps {
+            RxnfcCaps {
+                max_rules: 40,
+                extended: true,
+                table_size_in_data: false,
+            }
+        }
+        fn flow_rule(&self, location: u16) -> Result<FlowRule> {
+            self.0
+                .lock()
+                .iter()
+                .find(|r| r.location == location)
+                .cloned()
+                .ok_or(22)
+        }
+        fn insert_flow_rule(&self, rule: FlowRule) -> Result<()> {
+            let spec = rule.spec.ok_or(22)?;
+            if rule.location > 39 || spec.flow_type & FLOW_MAC_EXT != 0 {
+                return Err(22);
+            }
+            let mut rules = self.0.lock();
+            if rules
+                .iter()
+                .any(|r| r.location != rule.location && r.spec == rule.spec)
+            {
+                return Err(17);
+            }
+            rules.retain(|r| r.location != rule.location);
+            rules.push(rule);
+            rules.sort_by_key(|r| r.location);
+            Ok(())
+        }
+        fn delete_flow_rule(&self, location: u16) -> Result<()> {
+            let mut rules = self.0.lock();
+            let before = rules.len();
+            rules.retain(|r| r.location != location);
+            if rules.len() == before {
+                return Err(22);
+            }
+            Ok(())
+        }
+    }
+    fn smoke_ethtool_rxnfc_extended_l3l4_vlan_drop() -> TestResult {
+        let name = Interface(crate::iface::register(
+            "classify%d",
+            [2, 9, 9, 9, 9, 3],
+            send,
+        ));
+        let m = Arc::new(Classifier(IrqSafeSpinLock::new(Vec::new())));
+        crate::iface::set_device_control(&name.0, m.clone());
+        let put64 = |b: &mut [u8], at: usize, v: u64| {
+            b[at..at + 8].copy_from_slice(&v.to_ne_bytes());
+        };
+        let get64 = |b: &[u8], at: usize| u64::from_ne_bytes(b[at..at + 8].try_into().unwrap());
+        let run = |b: &mut [u8]| crate::ethtool::execute(&name.0, b);
+        // TCP_V4_FLOW: 10.0.0.1/32 -> port 80, queue 2, location 32.
+        let mut tcp = alloc::vec![0; 192];
+        put(&mut tcp, 0, 0x32);
+        put(&mut tcp, 16, TCP_V4_FLOW);
+        tcp[20..24].copy_from_slice(&[10, 0, 0, 1]);
+        tcp[30..32].copy_from_slice(&80u16.to_be_bytes());
+        tcp[92..96].fill(0xff);
+        tcp[102..104].fill(0xff);
+        put64(&mut tcp, 168, 2);
+        put(&mut tcp, 176, 32);
+        // IPV6_USER_FLOW, l4_proto UDP, dst ::1, drop, location 36.
+        let mut v6 = alloc::vec![0; 192];
+        put(&mut v6, 0, 0x32);
+        put(&mut v6, 16, IPV6_USER_FLOW);
+        v6[51] = 1;
+        v6[57] = 17;
+        v6[108..124].fill(0xff);
+        put64(&mut v6, 168, RX_CLS_FLOW_DISC);
+        put(&mut v6, 176, 36);
+        // ETHER_FLOW | FLOW_EXT VLAN-id 100 (m_ext.vlan_tci VLAN_VID_MASK).
+        let mut vid = alloc::vec![0; 192];
+        put(&mut vid, 0, 0x32);
+        put(&mut vid, 16, ETHER_FLOW | FLOW_EXT);
+        vid[82..84].copy_from_slice(&100u16.to_be_bytes());
+        vid[154..156].copy_from_slice(&VLAN_VID_MASK.to_be_bytes());
+        put64(&mut vid, 168, 1);
+        put(&mut vid, 176, 0);
+        for b in [&mut tcp, &mut v6, &mut vid] {
+            if run(b).is_err() {
+                return TestResult::Fail("extended RXNFC insert failed");
+            }
+        }
+        {
+            let rules = m.0.lock();
+            let Some(FlowSpec {
+                value: FlowHeader::Ip4(h),
+                ..
+            }) = rules.iter().find(|r| r.location == 32).and_then(|r| r.spec)
+            else {
+                return TestResult::Fail("TCP_V4 rule not decoded as Ip4");
+            };
+            if h.src != [10, 0, 0, 1] || h.dst_port != 80 {
+                return TestResult::Fail("TCP_V4 fields decoded wrong");
+            }
+            let v6r = rules.iter().find(|r| r.location == 36).unwrap();
+            if !v6r.drop || !v6r.spec.is_some_and(|s| s.is_ipv6()) {
+                return TestResult::Fail("IPv6 drop rule decoded wrong");
+            }
+        }
+        // GRXCLSRULE returns exactly the inserted spec.
+        for want in [&tcp, &v6, &vid] {
+            let mut got = alloc::vec![0; 192];
+            put(&mut got, 0, 0x2f);
+            put(&mut got, 176, get(want, 176));
+            if run(&mut got).is_err() || got[16..184] != want[16..184] {
+                return TestResult::Fail("GRXCLSRULE not lossless");
+            }
+        }
+        // CNT leaves data alone; ALL reports the active count in data.
+        let mut cnt = alloc::vec![0; 192];
+        put(&mut cnt, 0, 0x2e);
+        put64(&mut cnt, 8, 0x1234);
+        if run(&mut cnt).is_err() || get(&cnt, 184) != 3 || get64(&cnt, 8) != 0x1234 {
+            return TestResult::Fail("GRXCLSRLCNT data semantics wrong");
+        }
+        let mut all = alloc::vec![0; 204];
+        put(&mut all, 0, 0x30);
+        put(&mut all, 184, 3);
+        if run(&mut all).is_err()
+            || get64(&all, 8) != 3
+            || [get(&all, 188), get(&all, 192), get(&all, 196)] != [0, 32, 36]
+        {
+            return TestResult::Fail("GRXCLSRLALL wrong");
+        }
+        // Driver-owned errors: absent rule, duplicate, location range.
+        let mut missing = alloc::vec![0; 192];
+        put(&mut missing, 0, 0x2f);
+        put(&mut missing, 176, 5);
+        if run(&mut missing) != Err(22) {
+            return TestResult::Fail("absent rule not the driver's -EINVAL");
+        }
+        let mut dup = tcp.clone();
+        put(&mut dup, 176, 33);
+        if run(&mut dup) != Err(17) {
+            return TestResult::Fail("duplicate match accepted");
+        }
+        put(&mut dup, 176, u32::MAX);
+        if run(&mut dup) != Err(22) {
+            return TestResult::Fail("RX_CLS_LOC_ANY allocated without a table size");
+        }
+        // A flow type with no modelled layout (AH_ESP_V4_FLOW) is -EINVAL.
+        let mut ah = tcp.clone();
+        put(&mut ah, 16, 0x04);
+        put(&mut ah, 176, 34);
+        if run(&mut ah) != Err(22) {
+            return TestResult::Fail("unmodelled flow type accepted");
+        }
+        let mut del = alloc::vec![0; 192];
+        put(&mut del, 0, 0x31);
+        put(&mut del, 176, 36);
+        if run(&mut del).is_err() || m.0.lock().len() != 2 || run(&mut del) != Err(22) {
+            return TestResult::Fail("SRXCLSRLDEL wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ethtool", smoke_ethtool_rxnfc_extended_l3l4_vlan_drop);
 }

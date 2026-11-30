@@ -146,6 +146,25 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   COALESCE_GET reports only supported attributes. Without one (default)
   rx/tx usecs are reported, other fields ignored, and the value commits as
   `Settings::coalesce_us` via `check_coalesce` + `set_settings`.
+- **RX classification (RXNFC)**: `rxnfc_caps() -> RxnfcCaps { max_rules,
+  extended, table_size_in_data }` replaces the igc-global
+  `MAX_RXNFC_RULES` (still `RxnfcCaps::IGC.max_rules`). `extended` drivers
+  get a lossless decode of `ethtool_rx_flow_spec` into
+  `FlowRule::spec: Option<FlowSpec>` — `flow_type` with FLOW_EXT /
+  FLOW_MAC_EXT / FLOW_RSS kept, `value`/`mask: FlowHeader` (`Ether`,
+  `Ip4` = tcp_ip4/usr_ip4, `Ip6` = tcp_ip6/usr_ip6: addresses, ports,
+  tos/tclass, l4_4_bytes, ip_ver, proto) and `ext`/`ext_mask:
+  FlowExtFields` (h_dest, vlan_etype, vlan_tci, data) — plus
+  `FlowRule::drop` for `RX_CLS_FLOW_DISC`; GRXCLSRULE re-encodes the
+  stored spec byte for byte. Only unrepresentable requests (a base flow
+  type outside ETHER / TCP,UDP,SCTP v4/v6 / IPV4,IPV6(_USER)_FLOW, a
+  cookie or location beyond u16) are refused in the codec (-EINVAL); the
+  driver validates the rest. `flow_rule(loc)`, `insert_flow_rule(rule)` and
+  `delete_flow_rule(loc)` are the per-command hooks (defaults: over
+  `flow_rules()` / `set_flow_rules()`, -ENOENT when absent).
+  `table_size_in_data` (igc) reports `max_rules` in `data` and resolves
+  `RX_CLS_LOC_ANY`; without it CNT/RULE leave `data` alone and ALL reports
+  the active-rule count (`aq_get_rxnfc_all_rules`).
 
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside

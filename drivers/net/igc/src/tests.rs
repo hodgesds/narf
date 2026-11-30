@@ -2010,6 +2010,8 @@ fn smoke_igc_flow_filters_and_validation() -> TestResult {
             user_data: None,
             user_mask: None,
             default_queue: false,
+            spec: None,
+            drop: false,
         },
         FlowRule {
             location: 1,
@@ -2023,6 +2025,8 @@ fn smoke_igc_flow_filters_and_validation() -> TestResult {
             user_data: None,
             user_mask: None,
             default_queue: false,
+            spec: None,
+            drop: false,
         },
         FlowRule {
             location: 2,
@@ -2036,6 +2040,8 @@ fn smoke_igc_flow_filters_and_validation() -> TestResult {
             user_data: None,
             user_mask: None,
             default_queue: false,
+            spec: None,
+            drop: false,
         },
     ];
     crate::traffic::validate_flows(&rules, 4, 0).unwrap();
@@ -2075,6 +2081,8 @@ fn smoke_igc_flow_filters_gap14() -> TestResult {
             user_data: None,
             user_mask: None,
             default_queue: false,
+            spec: None,
+            drop: false,
         }
     }
     let m = Model::new();
