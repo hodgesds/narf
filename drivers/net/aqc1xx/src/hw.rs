@@ -95,6 +95,8 @@ pub enum NicError {
     NoSpace,
     /// `-ERANGE`.
     Range,
+    /// `-ENODEV`.
+    NoDevice,
     /// Catch-all with a message.
     Other(&'static str),
 }
@@ -120,6 +122,7 @@ impl NicError {
             NicError::Busy => EBUSY,
             NicError::NoSpace => ENOSPC,
             NicError::Range => ERANGE,
+            NicError::NoDevice => ENODEV,
             NicError::Other(_) => EIO,
         }
     }
