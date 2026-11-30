@@ -1,9 +1,10 @@
-//! `hw_atl::llh` accessor smokes against a fake register file.
+//! `hw_atl::llh` / `hw_atl2::llh` accessor smokes against a fake register
+//! file.
 //!
 //! Fixture discipline: every address, mask and expected register value
-//! below is transcribed from Linux 7.4-rc5 `atlantic/hw_atl/`
-//! (`hw_atl_llh_internal.h`, `hw_atl_llh.c`, `aq_hw_utils.c`), never read
-//! back from the constants under test, so a wrong constant fails here.
+//! below is transcribed from Linux 7.4-rc5 `atlantic/` (`hw_atl_llh*`,
+//! `hw_atl2_llh*`, `aq_hw_utils.c`), never read back from the constants
+//! under test, so a wrong constant fails here.
 
 #![cfg(target_arch = "x86_64")]
 
@@ -14,6 +15,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::llh;
 use crate::hw::RegIo;
+use crate::hw_atl2::llh as llh2;
 
 /// One register access seen by [`FakeRegs`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,3 +196,50 @@ fn smoke_aqc_llh_ipv6_filter_word_order() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc_llh_ipv6_filter_word_order);
+
+fn smoke_aqc_llh2_tsg_clock_select() -> TestResult {
+    // HW_ATL2_TSG_REG_ADR(clk, READ_CUR_NS_LSW): CLK0 0xCB8, CLK1 0xD68;
+    // read through aq_hw_read_reg64 (LSW first).
+    let f = FakeRegs::new();
+    f.preset(0xD68, 0x0000_0002);
+    f.preset(0xD6C, 0x0000_0001);
+    if llh2::tsg_clock_read(&f, 1) != 0x0000_0001_0000_0002 {
+        return TestResult::Fail("clock 1 time not read from 0xD68/0xD6C");
+    }
+    if f.take_log() != [Op::R(0xD68), Op::R(0xD6C)] {
+        return TestResult::Fail("clock 1 read order wrong");
+    }
+    llh2::tsg_clock_read(&f, 0);
+    if f.take_log() != [Op::R(0xCB8), Op::R(0xCBC)] {
+        return TestResult::Fail("clock 0 time not read from 0xCB8/0xCBC");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_llh2_tsg_clock_select);
+
+fn smoke_aqc_llh2_shared_buffer_and_ipv6() -> TestResult {
+    // HW_ATL2_MIF_SHARED_BUFFER_OUT_ADR(dword) = 0x13000 + dword * 4.
+    let f = FakeRegs::new();
+    f.preset(0x13014, 0x1111_1111);
+    f.preset(0x13018, 0x2222_2222);
+    let mut buf = [0u32; 2];
+    llh2::mif_shared_buf_read(&f, 5, &mut buf, 2);
+    if buf != [0x1111_1111, 0x2222_2222] {
+        return TestResult::Fail("shared OUT dwords 5..7 not read in order");
+    }
+    // hw_atl2_rpf_l3_v6_src_addr_set writes ipv6_src[i] to
+    // HW_ATL2_RPF_L3_SA_DW_ADR(location, 3 - i) = 0x6400 + loc * 0x10 + dw * 4.
+    f.take_log();
+    llh2::rpf_l3_v6_src_addr_set(&f, 1, &[0xB0, 0xB1, 0xB2, 0xB3]);
+    let want = [
+        Op::W(0x641C, 0xB0),
+        Op::W(0x6418, 0xB1),
+        Op::W(0x6414, 0xB2),
+        Op::W(0x6410, 0xB3),
+    ];
+    if f.take_log() != want {
+        return TestResult::Fail("A2 ipv6 source dwords not written 3..0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_llh2_shared_buffer_and_ipv6);

@@ -2,5 +2,6 @@
 //! Linux `atlantic/hw_atl2/` file.
 
 pub(crate) mod internal;
+pub(crate) mod llh;
 pub(crate) mod llh_internal;
 pub(crate) mod utils_defs;
