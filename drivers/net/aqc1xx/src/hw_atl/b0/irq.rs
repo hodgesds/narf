@@ -5,26 +5,26 @@
 
 #![allow(dead_code)]
 
-use super::{REG_ITR_IMCRLSW, REG_ITR_IMSRLSW, REG_ITR_ISCRLSW, REG_ITR_ISRLSW};
-use crate::hw::{AqHw, AqResult, RegIo};
+use crate::hw::{AqHw, AqResult};
+use crate::hw_atl::llh;
 
 /// `hw_atl_b0_hw_irq_enable`: `hw_atl_itr_irq_msk_setlsw_set(LODWORD(mask))`.
 pub fn hw_atl_b0_hw_irq_enable(hw: &mut AqHw, mask: u64) -> AqResult {
-    hw.write32(REG_ITR_IMSRLSW, mask as u32);
+    llh::itr_irq_msk_setlsw_set(hw, mask as u32);
     hw.err_from_flags()
 }
 
 /// `hw_atl_b0_hw_irq_disable`: mask clear + status clear, `dpc++`.
 pub fn hw_atl_b0_hw_irq_disable(hw: &mut AqHw, mask: u64) -> AqResult {
-    hw.write32(REG_ITR_IMCRLSW, mask as u32);
-    hw.write32(REG_ITR_ISCRLSW, mask as u32);
+    llh::itr_irq_msk_clearlsw_set(hw, mask as u32);
+    llh::itr_irq_status_clearlsw_set(hw, mask as u32);
     hw.dpc.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     hw.err_from_flags()
 }
 
 /// `hw_atl_b0_hw_irq_read`: `hw_atl_itr_irq_statuslsw_get`.
 pub fn hw_atl_b0_hw_irq_read(hw: &mut AqHw) -> AqResult<u64> {
-    let mask = u64::from(hw.read32(REG_ITR_ISRLSW));
+    let mask = u64::from(llh::itr_irq_statuslsw_get(hw));
     hw.err_from_flags().map(|()| mask)
 }
 

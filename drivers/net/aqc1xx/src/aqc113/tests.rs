@@ -716,7 +716,9 @@ fn smoke_aqc113_fake_bringup_conversation() -> TestResult {
     if fake.observed(FAKE_TDM_WRB_EN) != 0x2 || fake.observed(FAKE_RDM_WRB_EN) != 0x4 {
         return TestResult::Fail("TX/RX writeback-IRQ enables wrong");
     }
-    if fake.observed(FAKE_TPB_TX_BUF) != 0x1 || fake.observed(FAKE_RPB_RX_BUF) != 0x1 {
+    // TX buffer enable bit 0; RX buffer enable bit 0 plus RX flow
+    // control mode 1 in bits [5:4] (hw_atl_rpb_rx_flow_ctl_mode_set).
+    if fake.observed(FAKE_TPB_TX_BUF) != 0x1 || fake.observed(FAKE_RPB_RX_BUF) != 0x11 {
         return TestResult::Fail("TX/RX packet-buffer enables wrong");
     }
     // Interrupt block: IGCR[MSIX][single vector] 0x20000022, auto-mask

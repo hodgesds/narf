@@ -8,9 +8,10 @@
 
 use crate::hw::{AqHw, AqResult};
 
-/// `hw_atl2_init_launchtime` (TX launch-time / TSN clock divider).
-// PORT(life): hw_atl2_tdm_tx_launchtime_* from the PCIe link speed.
-pub fn hw_atl2_init_launchtime(_hw: &mut AqHw) -> AqResult {
+/// `hw_atl2_init_launchtime` (`hw_atl2_llh.c`: the launch-time clock
+/// divider from the PCIe link speed).
+pub fn hw_atl2_init_launchtime(hw: &mut AqHw) -> AqResult {
+    crate::hw_atl2::llh::init_launchtime(hw);
     Ok(())
 }
 

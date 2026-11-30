@@ -15,6 +15,7 @@ use crate::hw::{
     AqHw, AqResult, NicError, RegIo, AQ_HW_FLAG_ERR_UNPLUG, ATL_HW_CHIP_ANTIGUA,
     ATL_TSG_CLOCK_SEL_1,
 };
+use crate::hw_atl::llh;
 use crate::ring::{AqRing, AqRingParam};
 
 // ── Descriptors ─────────────────────────────────────────────────────
@@ -280,8 +281,7 @@ pub const fn itr_map_rx_en_bit(q: u32) -> u32 {
 
 /// `hw_atl_b0_hw_ring_tx_init` register writes: 64-bit base, ring
 /// length `size / 8`, tail = `sw_tail`, writeback threshold 0, IRQ map
-/// to `vec` + enable.
-// PORT(data): hw_atl_tdm_cpu_id_set(cpu), hw_atl_tdm_tx_desc_dca_en_set(0).
+/// to `vec` + enable, DCA CPU id, descriptor DCA off.
 pub(crate) fn ring_tx_init_regs(
     regs: &dyn RegIo,
     q: u32,
@@ -289,28 +289,24 @@ pub(crate) fn ring_tx_init_regs(
     size: u32,
     sw_tail: u32,
     vec: u32,
+    cpu: u32,
 ) {
-    let qq = u64::from(q);
-    regs.write32(reg_tx_dma_base_lsw(qq), pa as u32);
-    regs.write32(reg_tx_dma_base_msw(qq), (pa >> 32) as u32);
-    regs.rmw32(
-        reg_tx_dma_ctl(qq),
-        DESC_LEN_MSK,
-        ((size / 8) << DESC_LEN_SHIFT) & DESC_LEN_MSK,
-    );
-    regs.write32(reg_tx_dma_tail(qq), sw_tail);
-    regs.rmw32(reg_tx_dma_wrb_thresh(qq), 0x7F00, 0);
-    let (map_reg, map_msk, map_shift) = itr_map_tx_field(q);
-    regs.rmw32(map_reg, map_msk, vec << map_shift);
-    regs.set_bit(map_reg, itr_map_tx_en_bit(q));
+    llh::reg_tx_dma_desc_base_addresslswset(regs, pa as u32, q);
+    llh::reg_tx_dma_desc_base_addressmswset(regs, (pa >> 32) as u32, q);
+    llh::tdm_tx_desc_len_set(regs, size / 8, q);
+    llh::reg_tx_dma_desc_tail_ptr_set(regs, sw_tail, q);
+    llh::tdm_tx_desc_wr_wb_threshold_set(regs, 0, q);
+    llh::itr_irq_map_tx_set(regs, vec, q);
+    llh::itr_irq_map_en_tx_set(regs, 1, q);
+    llh::tdm_cpu_id_set(regs, cpu, q);
+    llh::tdm_tx_desc_dca_en_set(regs, 0, q);
 }
 
-/// `hw_atl_b0_hw_ring_rx_init` register writes: 64-bit base, length
-/// `size / 8` with header split off and VLAN strip per `vlan_strip`,
-/// data buffer `frame_max / 1024` KiB, header size 0, IRQ map to
-/// `vec` + enable.
-// PORT(data): hw_atl_rdm_rx_desc_en_set(false) first,
-//             hw_atl_rdm_cpu_id_set(cpu), the three rx DCA enables = 0.
+/// `hw_atl_b0_hw_ring_rx_init` register writes: descriptor engine off,
+/// header split off, 64-bit base, length `size / 8`, data buffer
+/// `frame_max / 1024` KiB, header buffer 0, VLAN strip per
+/// `vlan_strip`, IRQ map to `vec` + enable, DCA CPU id, DCA off.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ring_rx_init_regs(
     regs: &dyn RegIo,
     q: u32,
@@ -318,26 +314,30 @@ pub(crate) fn ring_rx_init_regs(
     size: u32,
     frame_max: u32,
     vec: u32,
+    cpu: u32,
     vlan_strip: bool,
 ) {
-    let qq = u64::from(q);
-    regs.write32(reg_rx_dma_base_lsw(qq), pa as u32);
-    regs.write32(reg_rx_dma_base_msw(qq), (pa >> 32) as u32);
-    regs.rmw32(
-        reg_rx_dma_ctl(qq),
-        DESC_LEN_MSK | RXD_HDR_SPLIT | RXD_VL_STRIP,
-        (((size / 8) << DESC_LEN_SHIFT) & DESC_LEN_MSK) | if vlan_strip { RXD_VL_STRIP } else { 0 },
-    );
-    regs.write32(reg_rx_dma_buf_size(qq), (frame_max / 1024) & 0x1F);
-    let (map_reg, map_msk, map_shift) = itr_map_rx_field(q);
-    regs.rmw32(map_reg, map_msk, vec << map_shift);
-    regs.set_bit(map_reg, itr_map_rx_en_bit(q));
+    llh::rdm_rx_desc_en_set(regs, 0, q);
+    llh::rdm_rx_desc_head_splitting_set(regs, 0, q);
+    llh::reg_rx_dma_desc_base_addresslswset(regs, pa as u32, q);
+    llh::reg_rx_dma_desc_base_addressmswset(regs, (pa >> 32) as u32, q);
+    llh::rdm_rx_desc_len_set(regs, size / 8, q);
+    llh::rdm_rx_desc_data_buff_size_set(regs, frame_max / 1024, q);
+    llh::rdm_rx_desc_head_buff_size_set(regs, 0, q);
+    llh::rdm_rx_desc_head_splitting_set(regs, 0, q);
+    llh::rpo_rx_desc_vlan_stripping_set(regs, u32::from(vlan_strip), q);
+    llh::itr_irq_map_rx_set(regs, vec, q);
+    llh::itr_irq_map_en_rx_set(regs, 1, q);
+    llh::rdm_cpu_id_set(regs, cpu, q);
+    llh::rdm_rx_desc_dca_en_set(regs, 0, q);
+    llh::rdm_rx_head_dca_en_set(regs, 0, q);
+    llh::rdm_rx_pld_dca_en_set(regs, 0, q);
 }
 
 /// Queue-0 TX + RX ring programming for a `ring_len`-slot pair
 /// (fixture helper: the conversation `aq_vec_init` issues for vector 0).
 pub(crate) fn program_rings(regs: &dyn RegIo, tx_phys: u64, rx_phys: u64, ring_len: u32) {
-    ring_tx_init_regs(regs, 0, tx_phys, ring_len, 0, 0);
+    ring_tx_init_regs(regs, 0, tx_phys, ring_len, 0, 0, 0);
     ring_rx_init_regs(
         regs,
         0,
@@ -345,22 +345,23 @@ pub(crate) fn program_rings(regs: &dyn RegIo, tx_phys: u64, rx_phys: u64, ring_l
         ring_len,
         crate::hw::AQ_CFG_RX_FRAME_MAX,
         0,
+        0,
         false,
     );
 }
 
 /// RX tail publication (`hw_atl_reg_rx_dma_desc_tail_ptr_set`).
 pub(crate) fn set_rx_tail(regs: &dyn RegIo, q: u32, tail: u32) {
-    regs.write32(reg_rx_dma_tail(u64::from(q)), tail);
+    llh::reg_rx_dma_desc_tail_ptr_set(regs, tail, q);
 }
 
 /// Queue-0 enable + packet buffers (`aq_vec_start` then
 /// `hw_atl_b0_hw_start`; fixture helper).
 pub(crate) fn start_hw(regs: &dyn RegIo) {
-    regs.set_bit(reg_tx_dma_ctl(0), DESC_EN);
-    regs.set_bit(reg_rx_dma_ctl(0), DESC_EN);
-    regs.set_bit(REG_TPB_TX_BUF, TPB_TX_BUF_EN);
-    regs.set_bit(REG_RPB_RX_BUF, RPB_RX_BUF_EN);
+    llh::tdm_tx_desc_en_set(regs, 1, 0);
+    llh::rdm_rx_desc_en_set(regs, 1, 0);
+    llh::tpb_tx_buff_en_set(regs, 1);
+    llh::rpb_rx_buff_en_set(regs, 1);
 }
 
 // ── Ring ops ────────────────────────────────────────────────────────
@@ -378,6 +379,7 @@ pub fn hw_atl_b0_hw_ring_tx_init(
         ring.size,
         ring.sw_tail,
         param.vec_idx,
+        param.cpu,
     );
     hw.err_from_flags()
 }
@@ -396,6 +398,7 @@ pub fn hw_atl_b0_hw_ring_rx_init(
         ring.size,
         u32::from(ring.frame_max),
         param.vec_idx,
+        param.cpu,
         vlan_strip,
     );
     hw.err_from_flags()
@@ -403,31 +406,31 @@ pub fn hw_atl_b0_hw_ring_rx_init(
 
 /// `hw_atl_b0_hw_ring_tx_start`.
 pub fn hw_atl_b0_hw_ring_tx_start(hw: &mut AqHw, ring: &mut AqRing) -> AqResult {
-    hw.set_bit(reg_tx_dma_ctl(u64::from(ring.idx)), DESC_EN);
+    llh::tdm_tx_desc_en_set(hw, 1, ring.idx);
     hw.err_from_flags()
 }
 
 /// `hw_atl_b0_hw_ring_rx_start`.
 pub fn hw_atl_b0_hw_ring_rx_start(hw: &mut AqHw, ring: &mut AqRing) -> AqResult {
-    hw.set_bit(reg_rx_dma_ctl(u64::from(ring.idx)), DESC_EN);
+    llh::rdm_rx_desc_en_set(hw, 1, ring.idx);
     hw.err_from_flags()
 }
 
 /// `hw_atl_b0_hw_ring_tx_stop`.
 pub fn hw_atl_b0_hw_ring_tx_stop(hw: &mut AqHw, ring: &mut AqRing) -> AqResult {
-    hw.clear_bit(reg_tx_dma_ctl(u64::from(ring.idx)), DESC_EN);
+    llh::tdm_tx_desc_en_set(hw, 0, ring.idx);
     hw.err_from_flags()
 }
 
 /// `hw_atl_b0_hw_ring_rx_stop`.
 pub fn hw_atl_b0_hw_ring_rx_stop(hw: &mut AqHw, ring: &mut AqRing) -> AqResult {
-    hw.clear_bit(reg_rx_dma_ctl(u64::from(ring.idx)), DESC_EN);
+    llh::rdm_rx_desc_en_set(hw, 0, ring.idx);
     hw.err_from_flags()
 }
 
 /// `hw_atl_b0_hw_tx_ring_tail_update`.
 pub(crate) fn tx_ring_tail_update(hw: &AqHw, ring: &AqRing) {
-    hw.write32(reg_tx_dma_tail(u64::from(ring.idx)), ring.sw_tail);
+    llh::reg_tx_dma_desc_tail_ptr_set(hw, ring.sw_tail, ring.idx);
 }
 
 /// `hw_atl_b0_hw_ring_tx_xmit`: build `frags` descriptors from
@@ -515,7 +518,7 @@ pub fn hw_atl_b0_hw_ring_tx_xmit(hw: &mut AqHw, ring: &mut AqRing, frags: u32) -
 /// `hw_atl_b0_hw_ring_tx_head_update`: read the hardware head pointer;
 /// `-ENXIO` once unplugged or when the head is out of range.
 pub fn hw_atl_b0_hw_ring_tx_head_update(hw: &mut AqHw, ring: &mut AqRing) -> AqResult {
-    let hw_head = hw.read32(reg_tx_dma_head(u64::from(ring.idx))) & DESC_HEAD_PTR_MSK;
+    let hw_head = llh::tdm_tx_desc_head_ptr_get(hw, ring.idx);
     if hw.flags_test(AQ_HW_FLAG_ERR_UNPLUG) {
         return Err(NicError::Unplugged);
     }

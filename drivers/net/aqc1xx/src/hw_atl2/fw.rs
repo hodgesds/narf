@@ -16,6 +16,8 @@ use crate::hw::{
     AQ_NIC_RATE_EEE_5G,
 };
 
+use crate::hw_atl2::llh as llh2;
+
 // ── Shared-buffer registers (`hw_atl2_llh_internal.h`) ──────────────
 
 /// MIF shared-buffer IN base (`HW_ATL2_MIF_SHARED_BUFFER_IN_ADR(0)`).
@@ -353,17 +355,21 @@ pub fn a2_fw_lkp_to_mask(lkp: u32) -> u32 {
 
 /// `hw_atl2_mif_shared_buf_get` of one IN dword.
 pub(crate) fn sh_in_get(regs: &dyn RegIo, dword: u64) -> u32 {
-    regs.read32(REG_MIF_SHARED_IN + dword * 4)
+    let mut v = [0u32; 1];
+    llh2::mif_shared_buf_get(regs, dword as i32, &mut v, 1);
+    v[0]
 }
 
 /// `hw_atl2_mif_shared_buf_write` of one IN dword.
 pub(crate) fn sh_in_write(regs: &dyn RegIo, dword: u64, value: u32) {
-    regs.write32(REG_MIF_SHARED_IN + dword * 4, value);
+    llh2::mif_shared_buf_write(regs, dword as i32, &[value], 1);
 }
 
 /// `hw_atl2_mif_shared_buf_read` of one OUT dword (`hw_atl2_shared_buffer_read`).
 pub(crate) fn sh_out_read(regs: &dyn RegIo, dword: u64) -> u32 {
-    regs.read32(REG_MIF_SHARED_OUT + dword * 4)
+    let mut v = [0u32; 1];
+    llh2::mif_shared_buf_read(regs, dword as i32, &mut v, 1);
+    v[0]
 }
 
 /// `hw_atl2_shared_buffer_finish_ack`: set HOST_FINISHED_WRITE, wait
@@ -373,9 +379,9 @@ pub(crate) fn finish_ack(regs: &dyn RegIo) -> AqResult {
 }
 
 fn finish_ack_timeout(regs: &dyn RegIo, ms: u64) -> AqResult {
-    regs.write32(REG_MIF_HOST_FINISHED_WRITE, 1);
+    llh2::mif_host_finished_write_set(regs, 1);
     let acked = narf_scheduler::responsive_spin_until(
-        || regs.read32(REG_MIF_MCP_FINISHED_READ) == 0,
+        || llh2::mif_mcp_finished_read_get(regs) == 0,
         narf_time::Deadline::after_ms(ms),
     );
     if acked {

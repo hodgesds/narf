@@ -15,14 +15,10 @@ use crate::hw::{
 };
 use crate::hw_atl::b0::ring::{RxdWb, RXD_WB_DD};
 use crate::hw_atl::b0::{
-    self, init_interrupts, init_rx_path, init_tx_path, mac_addr_set, reg_rx_dma_ctl,
-    reg_rx_dma_head_ptr, reg_rx_dma_stat, ring as b0ring, DESC_EN, DESC_HEAD_PTR_MSK,
-    REG_ITR_IMCRLSW, REG_ITR_IMSRLSW, REG_ITR_ISCRLSW, REG_ITR_ISRLSW, RXD_RESET,
+    self, init_interrupts, init_rx_path, init_tx_path, mac_addr_set, ring as b0ring,
 };
-use crate::hw_atl::utils::{
-    self, GLB_REG_RES_DIS, GLB_SOFT_RES, ITR_RES, REG_GLB_SOFT_RES, REG_ITR_RES,
-    REG_PCI_REG_RES_DSBL, REG_RES_DSBL, REG_RX_REG_RES_DSBL, REG_TX_REG_RES_DSBL,
-};
+use crate::hw_atl::llh;
+use crate::hw_atl::utils;
 use crate::ring::{AqRing, AqRingParam};
 
 pub(crate) use crate::hw_atl::a0_internal::*;
@@ -49,27 +45,28 @@ pub(crate) const RXD_WB_DONE_A0: u16 = 0x0005;
 /// RX DMA descriptor status bit 4 — the descriptor-engine reset trigger.
 pub(crate) const RX_DMA_STAT_BIT4: u32 = 1 << 4;
 
-/// `hw_atl_a0_hw_reset` register sequence (no firmware state change).
+/// `hw_atl_a0_hw_reset` register sequence (no firmware state change):
+/// register-reset-disable dance, flush, GLB soft reset (10 x 1 ms),
+/// ITR reset (10 x 1 ms).
 pub(crate) fn a0_reset_regs(regs: &dyn RegIo) -> AqResult {
-    regs.rmw32(REG_GLB_SOFT_RES, GLB_REG_RES_DIS, GLB_REG_RES_DIS);
-    regs.rmw32(REG_PCI_REG_RES_DSBL, REG_RES_DSBL, 0);
-    regs.rmw32(REG_RX_REG_RES_DSBL, REG_RES_DSBL, 0);
-    regs.rmw32(REG_TX_REG_RES_DSBL, REG_RES_DSBL, 0);
+    llh::glb_glb_reg_res_dis_set(regs, 1);
+    llh::pci_pci_reg_res_dis_set(regs, 0);
+    llh::rx_rx_reg_res_dis_set(regs, 0);
+    llh::tx_tx_reg_res_dis_set(regs, 0);
     // HW_ATL_FLUSH().
     let _ = regs.read32(b0::REG_ALIVE_CHECK);
-    regs.rmw32(REG_GLB_SOFT_RES, GLB_SOFT_RES, GLB_SOFT_RES);
-    // Check 10 times by 1 ms.
+    llh::glb_soft_res_set(regs, 1);
     let reset_done = narf_scheduler::responsive_spin_until(
-        || regs.read32(REG_GLB_SOFT_RES) & GLB_SOFT_RES == 0,
+        || llh::glb_soft_res_get(regs) == 0,
         narf_time::Deadline::after_ms(10),
     );
     if !reset_done {
         return Err(NicError::FwTimeout);
     }
-    regs.rmw32(REG_ITR_RES, REG_RES_DSBL, 0);
-    regs.rmw32(REG_ITR_RES, ITR_RES, ITR_RES);
+    llh::itr_irq_reg_res_dis_set(regs, 0);
+    llh::itr_res_irq_set(regs, 1);
     let itr_done = narf_scheduler::responsive_spin_until(
-        || regs.read32(REG_ITR_RES) & ITR_RES == 0,
+        || llh::itr_res_irq_get(regs) == 0,
         narf_time::Deadline::after_ms(10),
     );
     if !itr_done {
@@ -200,13 +197,13 @@ impl HwOps for HwAtlA0 {
 
     /// `hw_atl_a0_hw_init`.
     fn hw_init(&self, hw: &mut AqHw, mac: &[u8; 6]) -> AqResult {
-        init_tx_path(hw, false);
+        init_tx_path(hw, true, 0, false);
         let rss_ctrl1 = if hw.cfg.is_rss {
             A0_RSS_CTRL1_ENABLED
         } else {
             0
         };
-        init_rx_path(hw, true, false, rss_ctrl1);
+        init_rx_path(hw, true, 0, false, rss_ctrl1);
         let _ = self.hw_set_mac_address(hw, mac);
 
         let fw = hw.fw()?;
@@ -214,8 +211,8 @@ impl HwOps for HwAtlA0 {
         let _ = fw.set_link_speed(hw, speed);
         let _ = fw.set_state(hw, FwState::Init);
 
-        hw.write32(REG_TX_DMA_DEBUG_CTL, TX_DMA_DEBUG_CTL_SET);
-        hw.write32(REG_TX_DMA_DEBUG_CTL, TX_DMA_DEBUG_CTL_CLEAR);
+        llh::reg_tx_dma_debug_ctl_set(hw, TX_DMA_DEBUG_CTL_SET);
+        llh::reg_tx_dma_debug_ctl_set(hw, TX_DMA_DEBUG_CTL_CLEAR);
 
         // PORT(life): hw_atl_a0_hw_qos_set. PORT(data): hw_atl_a0_hw_rss_set,
         // hw_atl_a0_hw_rss_hash_set.
@@ -234,10 +231,9 @@ impl HwOps for HwAtlA0 {
         Ok(())
     }
 
+    /// `hw_atl_a0_hw_start`.
     fn hw_start(&self, hw: &mut AqHw) -> AqResult {
-        hw.set_bit(b0::REG_TPB_TX_BUF, b0::TPB_TX_BUF_EN);
-        hw.set_bit(b0::REG_RPB_RX_BUF, b0::RPB_RX_BUF_EN);
-        hw.err_from_flags()
+        b0::hw_atl_b0_hw_start(hw)
     }
 
     /// `hw_atl_a0_hw_stop`.
@@ -254,7 +250,7 @@ impl HwOps for HwAtlA0 {
 
     /// `hw_atl_a0_hw_ring_tx_head_update` (no range check on A0).
     fn hw_ring_tx_head_update(&self, hw: &mut AqHw, ring: &mut AqRing) -> AqResult {
-        let hw_head = hw.read32(b0::reg_tx_dma_head(u64::from(ring.idx))) & DESC_HEAD_PTR_MSK;
+        let hw_head = llh::tdm_tx_desc_head_ptr_get(hw, ring.idx);
         if hw.flags_test(crate::hw::AQ_HW_FLAG_ERR_UNPLUG) {
             return Err(NicError::Unplugged);
         }
@@ -271,18 +267,17 @@ impl HwOps for HwAtlA0 {
         let is_rss = hw.cfg.is_rss;
         while ring.hw_head != ring.sw_tail {
             let head = ring.hw_head;
-            let q = u64::from(ring.idx);
             let wb = match sample_a0_wb(|d| ring.read_desc_dword(head, d)) {
                 Some(wb) => wb,
                 None => {
                     // RxD is not done.
-                    if hw.read32(reg_rx_dma_stat(q)) & RX_DMA_STAT_BIT4 != 0 {
-                        hw.rmw32(reg_rx_dma_ctl(q), DESC_EN, 0);
-                        hw.rmw32(reg_rx_dma_ctl(q), RXD_RESET, RXD_RESET);
-                        hw.rmw32(reg_rx_dma_ctl(q), RXD_RESET, 0);
-                        hw.rmw32(reg_rx_dma_ctl(q), DESC_EN, DESC_EN);
+                    if llh::reg_rx_dma_desc_status_get(hw, ring.idx) & RX_DMA_STAT_BIT4 != 0 {
+                        llh::rdm_rx_desc_en_set(hw, 0, ring.idx);
+                        llh::rdm_rx_desc_res_set(hw, 1, ring.idx);
+                        llh::rdm_rx_desc_res_set(hw, 0, ring.idx);
+                        llh::rdm_rx_desc_en_set(hw, 1, ring.idx);
                     }
-                    if head != 0 || hw.read32(reg_rx_dma_head_ptr(q)) & DESC_HEAD_PTR_MSK < 2 {
+                    if head != 0 || llh::rdm_rx_desc_head_ptr_get(hw, ring.idx) < 2 {
                         break;
                     }
                     // Descriptor 1 done while descriptor 0 never was:
@@ -380,21 +375,21 @@ impl HwOps for HwAtlA0 {
 
     /// `hw_atl_a0_hw_irq_enable`: the error interrupt stays enabled.
     fn hw_irq_enable(&self, hw: &mut AqHw, mask: u64) -> AqResult {
-        hw.write32(REG_ITR_IMSRLSW, (mask as u32) | (1 << HW_ATL_A0_ERR_INT));
+        llh::itr_irq_msk_setlsw_set(hw, (mask as u32) | (1 << HW_ATL_A0_ERR_INT));
         hw.err_from_flags()
     }
     /// `hw_atl_a0_hw_irq_disable`: `dpc++` only when the general
     /// interrupt status shows bit 16.
     fn hw_irq_disable(&self, hw: &mut AqHw, mask: u64) -> AqResult {
-        hw.write32(REG_ITR_IMCRLSW, mask as u32);
-        hw.write32(REG_ITR_ISCRLSW, mask as u32);
-        if hw.read32(REG_GEN_INTR_STAT) & (1 << 16) != 0 {
+        llh::itr_irq_msk_clearlsw_set(hw, mask as u32);
+        llh::itr_irq_status_clearlsw_set(hw, mask as u32);
+        if llh::reg_gen_irq_status_get(hw) & (1 << 16) != 0 {
             hw.dpc.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         hw.err_from_flags()
     }
     fn hw_irq_read(&self, hw: &mut AqHw) -> AqResult<u64> {
-        let mask = u64::from(hw.read32(REG_ITR_ISRLSW));
+        let mask = u64::from(llh::itr_irq_statuslsw_get(hw));
         hw.err_from_flags().map(|()| mask)
     }
 

@@ -32,12 +32,13 @@ pub mod ring;
 pub mod rss;
 pub mod tc;
 
+use crate::hw::{read_reg, write_reg};
 use crate::hw::{
     AqHw, AqHwCaps, AqResult, AqRssParameters, AqRxFilterL2, AqRxFilterL3l4, AqRxFilterVlan,
     AqStats, FwOps, FwState, HwOp, HwOps, RegIo, AQ_HW_IRQ_INTX, AQ_HW_IRQ_INVALID, AQ_HW_IRQ_MSI,
     AQ_HW_IRQ_MSIX, AQ_HW_MC_MAX, AQ_VLAN_FILTERS, ATL_HW_CHIP_RPF2, ATL_HW_CHIP_TPO2,
 };
-use crate::hw_atl::utils;
+use crate::hw_atl::{llh, llh_internal, utils};
 use crate::ring::{AqRing, AqRingParam};
 
 // ── Register offsets (`hw_atl_llh_internal.h`) ──────────────────────
@@ -267,81 +268,76 @@ pub const fn mac_filter_words(mac: [u8; 6]) -> (u32, u32) {
 
 // ── Register sequences ──────────────────────────────────────────────
 
-/// `hw_atl_b0_hw_init_tx_path` — the writes that gate TX today:
-/// descriptor-writeback IRQs on, then the TPO2 word (`0x7040` =
-/// `0x10000` with `ATL_HW_CHIP_TPO2`, else 0).
-// PORT(life): hw_atl_tpb_tps_tx_tc_mode_set(tc_mode).
-// PORT(data): hw_atl_thm_lso_tcp_flag_of_{first,middle,last}_pkt_set
-//             (0x0FF6/0x0FF6/0x0F7F), hw_atl_tdm_tx_dca_{en,mode}_set(0),
-//             hw_atl_tpb_tx_path_scp_ins_en_set(1).
-pub(crate) fn init_tx_path(regs: &dyn RegIo, tpo2: bool) {
-    regs.set_bit(REG_TDM_INT_DESC_WRB_EN, TDM_WRB_IRQ_EN);
-    regs.write32(REG_TPO2_CTL, if tpo2 { TPO2_CTL_VALUE } else { 0 });
+/// `hw_atl_b0_hw_init_tx_path` (and `hw_atl_a0_hw_init_tx_path` with
+/// `a0 = true`: no TC-mode write, `0x7040` always 0): TC mode, the LSO
+/// TCP flag words, descriptor-writeback IRQs, the TPO2 word (`0x7040`),
+/// TX DCA off, TX-path scope insert on.
+pub(crate) fn init_tx_path(regs: &dyn RegIo, a0: bool, tc_mode: u32, tpo2: bool) {
+    if !a0 {
+        llh::tpb_tps_tx_tc_mode_set(regs, tc_mode);
+    }
+    llh::thm_lso_tcp_flag_of_first_pkt_set(regs, 0x0FF6);
+    llh::thm_lso_tcp_flag_of_middle_pkt_set(regs, 0x0FF6);
+    llh::thm_lso_tcp_flag_of_last_pkt_set(regs, 0x0F7F);
+    llh::tdm_tx_desc_wr_wb_irq_en_set(regs, 1);
+    write_reg(regs, 0x7040, if tpo2 { TPO2_CTL_VALUE } else { 0 });
+    llh::tdm_tx_dca_en_set(regs, 0);
+    llh::tdm_tx_dca_mode_set(regs, 0);
+    llh::tpb_tx_path_scp_ins_en_set(regs, 1);
 }
 
 /// `hw_atl_b0_hw_init_rx_path` (and `hw_atl_a0_hw_init_rx_path` with
-/// `a0 = true`): RX flow-control mode 1, RSS control 1 (`rss_ctrl1`),
-/// the L2 unicast filters (only filter 0 enabled, all HOST), multicast
-/// mask 0 + ANY_TO_HOST, VLAN TPIDs, VLAN promiscuous (+ accept-untagged
-/// + untagged HOST on B0/B1), descriptor-writeback IRQs, the RPF2 word
-/// (B0/B1), broadcast HOST + threshold `0xFFFF`.
-// PORT(life): hw_atl_rpb_rpf_rx_traf_class_mode_set(tc_mode) first.
-// PORT(data): hw_atl_rdm_rx_dca_{en,mode}_set(0) last.
-pub(crate) fn init_rx_path(regs: &dyn RegIo, a0: bool, rpf2: bool, rss_ctrl1: u32) {
-    regs.rmw32(
-        REG_RPB_RX_BUF,
-        RPB_RX_FC_MODE_MSK,
-        1 << RPB_RX_FC_MODE_SHIFT,
-    );
-    regs.write32(REG_RX_FLR_RSS_CONTROL1, rss_ctrl1);
-    for i in 0..HW_ATL_B0_MAC_MAX {
-        let en = if i == 0 { RPF_UC_EN } else { 0 };
-        regs.rmw32(
-            reg_rpf_uc_ctl(u64::from(i)),
-            RPF_UC_EN | RPF_UC_ACT_MSK,
-            en | (L2_ACT_HOST << RPF_UC_ACT_SHIFT),
-        );
+/// `a0 = true`: TC mode 1, no accept-untagged, no RPF2): RX TC mode,
+/// flow-control mode 1, RSS control 1 (`rss_ctrl1`), the L2 unicast
+/// filters (only filter 0 enabled, all HOST, walked downwards like
+/// Linux), multicast mask 0 + ANY_TO_HOST, VLAN TPIDs, VLAN
+/// promiscuous (+ accept-untagged + untagged HOST), descriptor-writeback
+/// IRQs, the RPF2 word (`0x5040`), broadcast HOST + threshold `0xFFFF`,
+/// RX DCA off.
+pub(crate) fn init_rx_path(regs: &dyn RegIo, a0: bool, tc_mode: u32, rpf2: bool, rss_ctrl1: u32) {
+    llh::rpb_rpf_rx_traf_class_mode_set(regs, if a0 { 1 } else { tc_mode });
+    llh::rpb_rx_flow_ctl_mode_set(regs, 1);
+    llh::reg_rx_flr_rss_control1set(regs, rss_ctrl1);
+    for i in (0..HW_ATL_B0_MAC_MAX).rev() {
+        llh::rpfl2_uc_flr_en_set(regs, u32::from(i == 0), i);
+        llh::rpfl2unicast_flr_act_set(regs, 1, i);
     }
-    regs.write32(REG_RPF_MCST_MSK, 0);
-    regs.write32(REG_RPF_MCST_FLR_BASE, MCST_FLT_ANY_TO_HOST);
-    regs.write32(REG_RPF_VLAN_TPID, (0x88A8 << 16) | 0x8100);
-    let mut vlan_ctl = RPF_VL_PROMIS_MODE;
+    llh::reg_rx_flr_mcst_flr_msk_set(regs, 0);
+    llh::reg_rx_flr_mcst_flr_set(regs, MCST_FLT_ANY_TO_HOST, 0);
+    llh::rpf_vlan_outer_etht_set(regs, 0x88A8);
+    llh::rpf_vlan_inner_etht_set(regs, 0x8100);
+    llh::rpf_vlan_prom_mode_en_set(regs, 1);
     if !a0 {
-        vlan_ctl |= RPF_VL_ACCEPT_UNTAGGED | (L2_ACT_HOST << RPF_VL_UNTAGGED_ACT_SHIFT);
+        // Always accept untagged packets.
+        llh::rpf_vlan_accept_untagged_packets_set(regs, 1);
+        llh::rpf_vlan_untagged_act_set(regs, 1);
     }
-    regs.rmw32(
-        REG_RPF_VLAN_CTL,
-        RPF_VL_PROMIS_MODE | RPF_VL_ACCEPT_UNTAGGED | RPF_VL_UNTAGGED_ACT_MSK,
-        vlan_ctl,
-    );
-    regs.set_bit(REG_RDM_INT_DESC_WRB_EN, RDM_WRB_IRQ_EN);
+    llh::rdm_rx_desc_wr_wb_irq_en_set(regs, 1);
     if !a0 {
-        regs.write32(REG_RPF2_CTL, if rpf2 { RPF2_CTL_VALUE } else { 0 });
+        write_reg(regs, 0x5040, if rpf2 { RPF2_CTL_VALUE } else { 0 });
     }
-    regs.rmw32(
-        REG_RPF_BC,
-        RPF_BC_ACT_MSK | RPF_BC_THRESH_MSK,
-        (L2_ACT_HOST << RPF_BC_ACT_SHIFT) | (RPF_BC_THRESH << RPF_BC_THRESH_SHIFT),
-    );
+    llh::rpfl2broadcast_flr_act_set(regs, 1);
+    llh::rpfl2broadcast_count_threshold_set(regs, 0xFFFF & (!0u32 / 256));
+    llh::rdm_rx_dca_en_set(regs, 0);
+    llh::rdm_rx_dca_mode_set(regs, 0);
 }
 
 /// `hw_atl_b0_hw_mac_addr_set` / `hw_atl_a0_hw_mac_addr_set`: disable
-/// the filter at `location`, write the address words, set the HOST
-/// action, re-enable. (No tag field: that is `hw_atl2`-only.)
+/// the filter at `location`, write the address words, re-enable (the
+/// HOST action was set by the RX-path init; the tag field is
+/// `hw_atl2`-only).
 pub(crate) fn mac_addr_set(regs: &dyn RegIo, location: u32, mac: [u8; 6]) {
     let (l, h) = mac_filter_words(mac);
-    let ctl = reg_rpf_uc_ctl(u64::from(location));
-    regs.clear_bit(ctl, RPF_UC_EN);
-    regs.write32(reg_rpf_uc_daflsw(u64::from(location)), l);
-    regs.rmw32(ctl, RPF_UC_DAFMSW_MSK, h);
-    regs.rmw32(ctl, RPF_UC_ACT_MSK, L2_ACT_HOST << RPF_UC_ACT_SHIFT);
-    regs.set_bit(ctl, RPF_UC_EN);
+    llh::rpfl2_uc_flr_en_set(regs, 0, location);
+    llh::rpfl2unicast_dest_addresslsw_set(regs, l, location);
+    llh::rpfl2unicast_dest_addressmsw_set(regs, h, location);
+    llh::rpfl2_uc_flr_en_set(regs, 1, location);
 }
 
-/// The interrupt tail of `hw_atl_b0_hw_init` / `hw_atl2_hw_init`:
-/// global control from the IGCR table, auto-mask = `caps.irq_mask`,
-/// general IRQ map 0, and (with a link vector) general IRQ map 3 =
-/// `BIT(7) | link_irq_vec`.
+/// The interrupt tail of `hw_atl_b0_hw_init` / `hw_atl2_hw_init` /
+/// `hw_atl_a0_hw_init`: global control from the IGCR table, auto-mask =
+/// `caps.irq_mask`, general IRQ map 0, and (with a link vector) general
+/// IRQ map 3 = `BIT(7) | link_irq_vec`.
 pub(crate) fn init_interrupts(
     regs: &dyn RegIo,
     irq_type: u32,
@@ -350,25 +346,31 @@ pub(crate) fn init_interrupts(
     gen_map0: u32,
     link_irq_vec: u32,
 ) {
-    regs.write32(REG_IRQ_GLB_CTL, igcr(irq_type, vecs > 1));
-    regs.write32(REG_ITR_IAMRLSW, irq_mask);
-    regs.write32(REG_GEN_IRQ_MAP_BASE, gen_map0);
+    llh::reg_irq_glb_ctl_set(regs, igcr(irq_type, vecs > 1));
+    llh::itr_irq_auto_masklsw_set(regs, irq_mask);
+    llh::reg_gen_irq_map_set(regs, gen_map0, 0);
     if link_irq_vec != 0 {
-        regs.write32(reg_gen_irq_map(3), (1 << 7) | link_irq_vec);
+        llh::reg_gen_irq_map_set(regs, (1 << 7) | link_irq_vec, 3);
     }
 }
 
 /// `aq_hw_invalidate_descriptor_cache` (`aq_hw_utils.c`): toggle the
 /// RX descriptor-cache init word, then wait (10 ms) for init-done.
 pub(crate) fn invalidate_descriptor_cache(hw: &AqHw) -> AqResult {
-    let val = hw.read32(REG_RDM_RX_DMA_DESC_CACHE_INIT);
-    hw.write32(REG_RDM_RX_DMA_DESC_CACHE_INIT, val ^ 1);
+    llh::rdm_rx_dma_desc_cache_init_tgl(hw);
     hw.err_from_flags()?;
     let _ = narf_scheduler::responsive_spin_until(
-        || hw.read32(REG_RDM_RX_DMA_DESC_CACHE_INIT_DONE) & 1 == 1,
+        || llh::rdm_rx_dma_desc_cache_init_done_get(hw) == 1,
         narf_time::Deadline::after_ms(10),
     );
     Ok(())
+}
+
+/// `hw_atl_b0_hw_start`: TX then RX packet buffers on.
+pub(crate) fn hw_atl_b0_hw_start(hw: &AqHw) -> AqResult {
+    llh::tpb_tx_buff_en_set(hw, 1);
+    llh::rpb_rx_buff_en_set(hw, 1);
+    hw.err_from_flags()
 }
 
 // ── The ops table ───────────────────────────────────────────────────
@@ -475,11 +477,8 @@ impl HwOps for HwAtlB0 {
         hw_atl_b0_hw_init(hw, mac)
     }
 
-    /// `hw_atl_b0_hw_start`: TX then RX packet buffers on.
     fn hw_start(&self, hw: &mut AqHw) -> AqResult {
-        hw.set_bit(REG_TPB_TX_BUF, TPB_TX_BUF_EN);
-        hw.set_bit(REG_RPB_RX_BUF, RPB_RX_BUF_EN);
-        hw.err_from_flags()
+        hw_atl_b0_hw_start(hw)
     }
 
     /// `hw_atl_b0_hw_stop`: mask every interrupt, then invalidate the
@@ -672,9 +671,10 @@ pub fn hw_atl_b0_hw_mac_addr_set(hw: &mut AqHw, mac: &[u8; 6]) -> AqResult {
 pub fn hw_atl_b0_hw_init(hw: &mut AqHw, mac: &[u8; 6]) -> AqResult {
     let tpo2 = hw.is_chip_feature(ATL_HW_CHIP_TPO2);
     let rpf2 = hw.is_chip_feature(ATL_HW_CHIP_RPF2);
-    init_tx_path(hw, tpo2);
+    let tc_mode = hw.cfg.tc_mode.hw_value();
+    init_tx_path(hw, false, tc_mode, tpo2);
     let ctrl1 = rss_ctrl1(hw);
-    init_rx_path(hw, false, rpf2, ctrl1);
+    init_rx_path(hw, false, tc_mode, rpf2, ctrl1);
     let _ = hw_atl_b0_hw_mac_addr_set(hw, mac);
 
     let fw = hw.fw()?;
@@ -688,14 +688,19 @@ pub fn hw_atl_b0_hw_init(hw: &mut AqHw, mac: &[u8; 6]) -> AqResult {
     let _ = rss::hw_atl_b0_hw_rss_hash_set(hw, &rss);
 
     // Force limit MRRS on RDM/TDM to 2K.
-    let val = hw.read32(REG_PCI_REG_CONTROL6);
-    hw.write32(
-        REG_PCI_REG_CONTROL6,
+    let val = read_reg(hw, llh_internal::PCI_REG_CONTROL6_ADR);
+    write_reg(
+        hw,
+        llh_internal::PCI_REG_CONTROL6_ADR,
         (val & !PCI_CTL6_MRRSMASK) | PCI_CTL6_MRRSVAL,
     );
     // TX DMA total request limit: B0 handles at most (8K - MRRS) of
     // incoming DMA data; 24 in 256-byte units.
-    hw.write32(REG_TX_DMA_TOTAL_REQ_LIMIT, TX_DMA_TOTAL_REQ_LIMIT);
+    write_reg(
+        hw,
+        llh_internal::TX_DMA_TOTAL_REQ_LIMIT_ADR,
+        TX_DMA_TOTAL_REQ_LIMIT,
+    );
 
     // Reset link status and read out initial hardware counters.
     hw.aq_link_status.mbps = 0;

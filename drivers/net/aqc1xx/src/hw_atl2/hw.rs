@@ -28,15 +28,11 @@ use crate::hw::{
     AQ_HW_PTP_AVAILABLE, AQ_VLAN_FILTERS,
 };
 use crate::hw_atl::b0::{
-    self, init_interrupts, irq as b0irq, misc as b0misc, offload as b0offload, reg_rpf_uc_ctl,
-    reg_rpf_uc_daflsw, ring as b0ring, rss as b0rss, tc as b0tc, GEN_IRQ_MAP0_B0, L2_ACT_HOST,
-    MCST_FLT_ANY_TO_HOST, RDM_WRB_IRQ_EN, REG_RDM_INT_DESC_WRB_EN, REG_RPF_BC,
-    REG_RPF_MCST_FLR_BASE, REG_RPF_MCST_MSK, REG_RPF_VLAN_CTL, REG_RPF_VLAN_TPID,
-    REG_TDM_INT_DESC_WRB_EN, REG_TPB_TX_BUF, RPF_BC_ACT_MSK, RPF_BC_ACT_SHIFT, RPF_BC_THRESH,
-    RPF_BC_THRESH_MSK, RPF_BC_THRESH_SHIFT, RPF_UC_ACT_MSK, RPF_UC_ACT_SHIFT, RPF_UC_DAFMSW_MSK,
-    RPF_UC_EN, RPF_VL_ACCEPT_UNTAGGED, RPF_VL_PROMIS_MODE, RPF_VL_UNTAGGED_ACT_MSK,
-    RPF_VL_UNTAGGED_ACT_SHIFT, TDM_WRB_IRQ_EN,
+    self, init_interrupts, irq as b0irq, misc as b0misc, offload as b0offload, ring as b0ring,
+    rss as b0rss, tc as b0tc, GEN_IRQ_MAP0_B0,
 };
+use crate::hw_atl::llh;
+use crate::hw_atl2::llh as llh2;
 use crate::hw_atl2::utils;
 use crate::ring::{AqRing, AqRingParam};
 
@@ -61,67 +57,69 @@ pub(crate) fn priv_of(hw: &AqHw) -> AqResult<&hw_atl2_priv> {
 
 // ── Register sequences ──────────────────────────────────────────────
 
-/// `hw_atl2_hw_init_tx_path` — the writes that gate TX today:
-/// descriptor-writeback IRQs on, TX buffer clock gate off.
-// PORT(life): hw_atl_tpb_tps_tx_tc_mode_set(tc_mode).
-// PORT(data): LSO TCP flag words, tdm DCA off, tpb scp_ins_en,
-//             the phi_ext_tag read-request limits (0x7F / 0x0F).
-pub(crate) fn init_tx_path(regs: &dyn RegIo) {
-    regs.set_bit(REG_TDM_INT_DESC_WRB_EN, TDM_WRB_IRQ_EN);
-    regs.clear_bit(REG_TPB_TX_BUF, TPB_TX_BUF_CLK_GATE_EN);
+/// `hw_atl2_hw_init_tx_path`: TC mode, LSO TCP flag words,
+/// descriptor-writeback IRQs, TX DCA off, scope insert on, TX buffer
+/// clock gate off, and — with PCIe extended tags — the TX data /
+/// descriptor read-request limits (0x7F / 0x0F).
+pub(crate) fn init_tx_path(regs: &dyn RegIo, tc_mode: u32) {
+    llh::tpb_tps_tx_tc_mode_set(regs, tc_mode);
+    llh::thm_lso_tcp_flag_of_first_pkt_set(regs, 0x0FF6);
+    llh::thm_lso_tcp_flag_of_middle_pkt_set(regs, 0x0FF6);
+    llh::thm_lso_tcp_flag_of_last_pkt_set(regs, 0x0F7F);
+    llh::tdm_tx_desc_wr_wb_irq_en_set(regs, 1);
+    llh::tdm_tx_dca_en_set(regs, 0);
+    llh::tdm_tx_dca_mode_set(regs, 0);
+    llh::tpb_tx_path_scp_ins_en_set(regs, 1);
+    llh2::tpb_tx_buf_clk_gate_en_set(regs, 0);
+    if llh2::phi_ext_tag_get(regs) != 0 {
+        llh2::tdm_tx_data_read_req_limit_set(regs, 0x7F);
+        llh2::tdm_tx_desc_read_req_limit_set(regs, 0x0F);
+    }
 }
 
-/// `hw_atl2_hw_init_rx_path` / `hw_atl2_hw_init_new_rx_filters` for
-/// the single-queue case: descriptor-writeback IRQs, multicast mask 0 +
-/// ANY_TO_HOST, VLAN TPIDs, accept untagged with the HOST action in
-/// VLAN-promiscuous mode, the new RPF engine on, the L2 unicast filters
-/// (only the firmware's base filter enabled, all HOST), broadcast
-/// HOST + threshold `0xFFFF`.
-// PORT(life): hw_atl_rpb_rpf_rx_traf_class_mode_set, rx flow-control mode 1.
-// PORT(data): hw_atl2_rpf_rss_hash_type_set(ALL), hw_atl_b0_hw_init_rx_rss_ctrl1.
-// PORT(filt): the ART sections / L2+VLAN promisc-off records / PCP→TC
-//             records and the UC/BC filter tags of
-//             hw_atl2_hw_init_new_rx_filters, rx DCA off.
-pub(crate) fn init_rx_path(regs: &dyn RegIo, l2_base: u32) {
-    regs.set_bit(REG_RDM_INT_DESC_WRB_EN, RDM_WRB_IRQ_EN);
-    regs.write32(REG_RPF_MCST_MSK, 0);
-    regs.write32(REG_RPF_MCST_FLR_BASE, MCST_FLT_ANY_TO_HOST);
-    regs.write32(REG_RPF_VLAN_TPID, (0x88A8 << 16) | 0x8100);
-    regs.rmw32(
-        REG_RPF_VLAN_CTL,
-        RPF_VL_PROMIS_MODE | RPF_VL_ACCEPT_UNTAGGED | RPF_VL_UNTAGGED_ACT_MSK,
-        RPF_VL_PROMIS_MODE | RPF_VL_ACCEPT_UNTAGGED | (L2_ACT_HOST << RPF_VL_UNTAGGED_ACT_SHIFT),
-    );
-    regs.set_bit(REG_RPF_NEW_EN, RPF_NEW_EN);
-    for i in 0..HW_ATL2_MAC_MAX {
-        let en = if i == l2_base { RPF_UC_EN } else { 0 };
-        regs.rmw32(
-            reg_rpf_uc_ctl(u64::from(i)),
-            RPF_UC_EN | RPF_UC_ACT_MSK,
-            en | (L2_ACT_HOST << RPF_UC_ACT_SHIFT),
-        );
+/// `hw_atl2_hw_init_rx_path`: RX TC mode, flow-control mode 1, RSS
+/// hash type ALL, RSS control 1, the L2 unicast filters (only the
+/// firmware's base filter enabled, all HOST), multicast mask 0 +
+/// ANY_TO_HOST, VLAN TPIDs, VLAN promiscuous + accept untagged with the
+/// HOST action, descriptor-writeback IRQs, broadcast HOST + threshold
+/// `0xFFFF`, RX DCA off.
+// PORT(filt): hw_atl2_hw_init_new_rx_filters (ART sections, the L2 /
+// VLAN promisc-off records, PCP→TC records, the UC/BC filter tags,
+// l3_v6_v4_select) between the VLAN setup and the IRQ enable.
+pub(crate) fn init_rx_path(regs: &dyn RegIo, tc_mode: u32, rss_ctrl1: u32, l2_base: u32) {
+    llh::rpb_rpf_rx_traf_class_mode_set(regs, tc_mode);
+    llh::rpb_rx_flow_ctl_mode_set(regs, 1);
+    llh2::rpf_rss_hash_type_set(regs, HW_ATL2_RPF_RSS_HASH_TYPE_ALL);
+    llh::reg_rx_flr_rss_control1set(regs, rss_ctrl1);
+    for i in (0..HW_ATL2_MAC_MAX).rev() {
+        llh::rpfl2_uc_flr_en_set(regs, u32::from(i == l2_base), i);
+        llh::rpfl2unicast_flr_act_set(regs, 1, i);
     }
-    regs.rmw32(
-        REG_RPF_BC,
-        RPF_BC_ACT_MSK | RPF_BC_THRESH_MSK,
-        (L2_ACT_HOST << RPF_BC_ACT_SHIFT) | (RPF_BC_THRESH << RPF_BC_THRESH_SHIFT),
-    );
+    llh::reg_rx_flr_mcst_flr_msk_set(regs, 0);
+    llh::reg_rx_flr_mcst_flr_set(regs, HW_ATL_MCAST_FLT_ANY_TO_HOST, 0);
+    llh::rpf_vlan_outer_etht_set(regs, 0x88A8);
+    llh::rpf_vlan_inner_etht_set(regs, 0x8100);
+    llh::rpf_vlan_prom_mode_en_set(regs, 1);
+    // Always accept untagged packets.
+    llh::rpf_vlan_accept_untagged_packets_set(regs, 1);
+    llh::rpf_vlan_untagged_act_set(regs, 1);
+    llh::rdm_rx_desc_wr_wb_irq_en_set(regs, 1);
+    llh::rpfl2broadcast_flr_act_set(regs, 1);
+    llh::rpfl2broadcast_count_threshold_set(regs, 0xFFFF & (!0u32 / 256));
+    llh::rdm_rx_dca_en_set(regs, 0);
+    llh::rdm_rx_dca_mode_set(regs, 0);
 }
 
 /// `hw_atl2_hw_mac_addr_set`: disable the filter at `location`, write
 /// the address words, HOST action + unicast tag, re-enable.
 pub(crate) fn mac_addr_set(regs: &dyn RegIo, location: u32, mac: [u8; 6]) {
     let (l, h) = b0::mac_filter_words(mac);
-    let ctl = reg_rpf_uc_ctl(u64::from(location));
-    regs.clear_bit(ctl, RPF_UC_EN);
-    regs.write32(reg_rpf_uc_daflsw(u64::from(location)), l);
-    regs.rmw32(ctl, RPF_UC_DAFMSW_MSK, h);
-    regs.rmw32(
-        ctl,
-        RPF_UC_ACT_MSK | RPF_UC_TAG_MSK,
-        (L2_ACT_HOST << RPF_UC_ACT_SHIFT) | (HW_ATL2_RPF_TAG_BASE_UC << RPF_UC_TAG_SHIFT),
-    );
-    regs.set_bit(ctl, RPF_UC_EN);
+    llh::rpfl2_uc_flr_en_set(regs, 0, location);
+    llh::rpfl2unicast_dest_addresslsw_set(regs, l, location);
+    llh::rpfl2unicast_dest_addressmsw_set(regs, h, location);
+    llh::rpfl2unicast_flr_act_set(regs, 1, location);
+    llh2::rpfl2_uc_flr_tag_set(regs, HW_ATL2_RPF_TAG_BASE_UC, location);
+    llh::rpfl2_uc_flr_en_set(regs, 1, location);
 }
 
 // ── The ops table ───────────────────────────────────────────────────
@@ -237,9 +235,11 @@ impl HwOps for HwAtl2 {
     /// `hw_atl2_hw_init`.
     fn hw_init(&self, hw: &mut AqHw, mac: &[u8; 6]) -> AqResult {
         let _ = tc::hw_atl2_init_launchtime(hw);
-        init_tx_path(hw);
+        let tc_mode = hw.cfg.tc_mode.hw_value();
+        init_tx_path(hw, tc_mode);
         let l2_base = priv_of(hw)?.l2_filters_base_index;
-        init_rx_path(hw, l2_base);
+        let rss_ctrl1 = crate::hw_atl::b0::rss::hw_atl_b0_rss_ctrl1_value(&hw.cfg);
+        init_rx_path(hw, tc_mode, rss_ctrl1, l2_base);
         let _ = self.hw_set_mac_address(hw, mac);
 
         let fw = hw.fw()?;
@@ -251,7 +251,7 @@ impl HwOps for HwAtl2 {
         let rss = hw.cfg.aq_rss;
         let _ = rss::hw_atl2_hw_rss_set(hw, &rss);
         let _ = b0rss::hw_atl_b0_hw_rss_hash_set(hw, &rss);
-        // hw_atl2_rpf_new_enable_set(1): already set by init_rx_path.
+        llh2::rpf_new_enable_set(hw, 1);
 
         // Reset link status and read out initial hardware counters.
         hw.aq_link_status.mbps = 0;

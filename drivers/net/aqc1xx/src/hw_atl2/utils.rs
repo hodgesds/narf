@@ -8,6 +8,7 @@
 use crate::hw::{AqHw, AqHwCaps, AqResult, FwOps, NicError, RegIo, ATL_HW_CHIP_ANTIGUA};
 use crate::hw_atl::utils::hw_atl_utils_ver_match;
 use crate::hw_atl2::fw::{hw_atl2_utils_get_fw_version, AQ_A2_FW_OPS};
+use crate::hw_atl2::llh as llh2;
 
 /// MIF boot register (`HW_ATL2_MIF_BOOT_REG_ADR`).
 pub(crate) const REG_MIF_BOOT: u64 = 0x3040;
@@ -38,11 +39,11 @@ pub(crate) const HW_ATL2_MCP_HOST_REQ_INT_READY: u32 = 1 << 0;
 /// complete or a host-boot request (2 s), then fail on the failure
 /// bits or on a host-boot request ("No FW detected").
 pub(crate) fn soft_reset_regs(regs: &dyn RegIo) -> AqResult {
-    regs.write32(REG_MIF_HOST_REQ_INT_CLR, 0x01);
-    regs.write32(REG_MIF_BOOT, AQ_A2_FW_BOOT_REQ_REBOOT);
+    llh2::mif_host_req_int_clr(regs, 0x01);
+    llh2::mif_mcp_boot_reg_set(regs, AQ_A2_FW_BOOT_REQ_REBOOT);
     let started = narf_scheduler::responsive_spin_until(
         || {
-            let s = regs.read32(REG_MIF_BOOT);
+            let s = llh2::mif_mcp_boot_reg_get(regs);
             s != 0xFFFF_FFFF && s & AQ_A2_BOOT_STARTED != 0
         },
         narf_time::Deadline::after_ms(200),
@@ -53,8 +54,8 @@ pub(crate) fn soft_reset_regs(regs: &dyn RegIo) -> AqResult {
     }
     let done = narf_scheduler::responsive_spin_until(
         || {
-            regs.read32(REG_MIF_BOOT) & AQ_A2_FW_BOOT_COMPLETE_MASK != 0
-                || regs.read32(REG_MIF_HOST_REQ_INT) & HW_ATL2_MCP_HOST_REQ_INT_READY != 0
+            llh2::mif_mcp_boot_reg_get(regs) & AQ_A2_FW_BOOT_COMPLETE_MASK != 0
+                || llh2::mif_host_req_int_get(regs) & HW_ATL2_MCP_HOST_REQ_INT_READY != 0
         },
         narf_time::Deadline::after_ms(2000),
     );
@@ -62,11 +63,11 @@ pub(crate) fn soft_reset_regs(regs: &dyn RegIo) -> AqResult {
         // "FW Restart timed out".
         return Err(NicError::FwTimeout);
     }
-    if regs.read32(REG_MIF_BOOT) & AQ_A2_FW_BOOT_FAILED_MASK != 0 {
+    if llh2::mif_mcp_boot_reg_get(regs) & AQ_A2_FW_BOOT_FAILED_MASK != 0 {
         // "FW Restart failed".
         return Err(NicError::FwFailed);
     }
-    if regs.read32(REG_MIF_HOST_REQ_INT) & HW_ATL2_MCP_HOST_REQ_INT_READY != 0 {
+    if llh2::mif_host_req_int_get(regs) & HW_ATL2_MCP_HOST_REQ_INT_READY != 0 {
         // "No FW detected. Dynamic FW load not implemented".
         return Err(NicError::NoFirmware);
     }

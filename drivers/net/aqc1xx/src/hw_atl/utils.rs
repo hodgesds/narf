@@ -17,6 +17,7 @@ use crate::hw::{
     ATL_HW_CHIP_MIPS, ATL_HW_CHIP_MPI_AQ, ATL_HW_CHIP_REVISION_A0, ATL_HW_CHIP_REVISION_B0,
     ATL_HW_CHIP_REVISION_B1, ATL_HW_CHIP_RPF2, ATL_HW_CHIP_TPO2,
 };
+use crate::hw_atl::llh;
 
 // ── Registers (`hw_atl_utils.c` / `hw_atl_llh_internal.h`) ──────────
 
@@ -262,14 +263,14 @@ pub(crate) fn hw_atl_utils_fw_downld_dwords(
     out: &mut [u32],
     is_b1: bool,
 ) -> AqResult {
-    let sem = reg_glb_cpu_sem(FW_SEM_RAM);
+    let sem = FW_SEM_RAM as u32;
     let acquired = narf_scheduler::responsive_spin_until(
-        || regs.read32(sem) == 1,
+        || llh::reg_glb_cpu_sem_get(regs, sem) == 1,
         narf_time::Deadline::after_ms(10),
     );
     if !acquired {
-        regs.write32(sem, 1);
-        if regs.read32(sem) != 1 {
+        llh::reg_glb_cpu_sem_set(regs, 1, sem);
+        if llh::reg_glb_cpu_sem_get(regs, sem) != 1 {
             return Err(NicError::FwTimeout);
         }
     }
@@ -288,13 +289,13 @@ pub(crate) fn hw_atl_utils_fw_downld_dwords(
             )
         };
         if !done {
-            regs.write32(sem, 1);
+            llh::reg_glb_cpu_sem_set(regs, 1, sem);
             return Err(NicError::FwTimeout);
         }
         *w = regs.read32(REG_MIF_VAL);
         addr = addr.wrapping_add(4);
     }
-    regs.write32(sem, 1);
+    llh::reg_glb_cpu_sem_set(regs, 1, sem);
     Ok(())
 }
 
@@ -454,9 +455,15 @@ fn soft_reset_flb(regs: &dyn RegIo) -> AqResult {
     // Kickstart PHY — skipped in Linux too.
 
     // Global software reset.
-    regs.rmw32(REG_RX_REG_RES_DSBL, REG_RES_DSBL, 0);
-    regs.rmw32(REG_TX_REG_RES_DSBL, REG_RES_DSBL, 0);
-    regs.rmw32(REG_MAC_PHY_CONTROL, MAC_PHY_MPI_RESET_BIT, 0);
+    llh::rx_rx_reg_res_dis_set(regs, 0);
+    llh::tx_tx_reg_res_dis_set(regs, 0);
+    crate::hw::write_reg_bit(
+        regs,
+        REG_MAC_PHY_CONTROL as u32,
+        MAC_PHY_MPI_RESET_BIT,
+        29,
+        0,
+    );
     let gsr = regs.read32(REG_GLB_SOFT_RES);
     regs.write32(REG_GLB_SOFT_RES, (gsr & !GLB_REG_RES_DIS) | GLB_SOFT_RES);
 
@@ -487,9 +494,15 @@ fn soft_reset_rbl(regs: &dyn RegIo) -> AqResult {
     regs.write32(REG_SPI_CTL, val | SPI_RESET);
 
     // Global software reset.
-    regs.rmw32(REG_RX_REG_RES_DSBL, REG_RES_DSBL, 0);
-    regs.rmw32(REG_TX_REG_RES_DSBL, REG_RES_DSBL, 0);
-    regs.rmw32(REG_MAC_PHY_CONTROL, MAC_PHY_MPI_RESET_BIT, 0);
+    llh::rx_rx_reg_res_dis_set(regs, 0);
+    llh::tx_tx_reg_res_dis_set(regs, 0);
+    crate::hw::write_reg_bit(
+        regs,
+        REG_MAC_PHY_CONTROL as u32,
+        MAC_PHY_MPI_RESET_BIT,
+        29,
+        0,
+    );
     let gsr = regs.read32(REG_GLB_SOFT_RES);
     regs.write32(REG_GLB_SOFT_RES, (gsr & 0xFFFF_BFFF) | GLB_SOFT_RES);
 
@@ -538,7 +551,7 @@ pub fn hw_atl_utils_soft_reset(hw: &mut AqHw) -> AqResult {
 /// `hw_atl_utils_initfw` (`hw_prepare` of A0/B0/B1): chip features
 /// from the MIF ID, firmware version, ops choice, `fw_ops->init`.
 pub fn hw_atl_utils_initfw(hw: &mut AqHw) -> AqResult<&'static dyn FwOps> {
-    hw.chip_features = hw_atl_utils_hw_chip_features(hw.read32(REG_MIF_ID));
+    hw.chip_features = hw_atl_utils_hw_chip_features(llh::reg_glb_mif_id_get(hw));
     hw.fw_ver_actual = hw_atl_utils_get_fw_version(hw);
     let Some(fw) = fw_ops_for_version(hw.fw_ver_actual) else {
         // "Bad FW version detected".
@@ -584,7 +597,7 @@ pub static AQ_FW_1X_OPS: AqFw1xOps = AqFw1xOps;
 /// Linux, only the RPC poll's outcome is returned.
 pub(crate) fn hw_atl_utils_init_ucp(hw: &mut AqHw) -> AqResult {
     seed_ucp_0x370(hw);
-    hw.write32(reg_glb_cpu_scratch(25), 0x0);
+    llh::reg_glb_cpu_scratch_scp_set(hw, 0x0, 25);
     let _ = narf_scheduler::responsive_spin_until(
         || hw.read32(REG_SCRPAD_MBOX_ADDR) != 0,
         narf_time::Deadline::after_ms(10),
