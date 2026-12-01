@@ -128,6 +128,16 @@ return ENODEV. Timestamp capability claims come from `NicControl::timestamp_info
 a generic control defaults to software timestamping and never inherits I225 PHC
 capabilities. Link queries require both administrative up and physical carrier.
 
+`netdev_printk` is Linux's driver message surface: the `NETIF_MSG_*` classes,
+`netif_msg_<class>(msg_enable)`, `netif_msg_init`, the `netdev_err!` /
+`netdev_warn!` / `netdev_notice!` / `netdev_info!` / `netdev_dbg!` macros
+(`__netdev_printk`: `"<driver> <bus> <ifname>: …"` when driver info with a bus
+address is published, `"<ifname>: …"` otherwise; `netdev_dbg` is off until
+`set_netdev_debug(true)`, Linux dynamic debug) and `netif_err!` / `netif_warn!`
+/ `netif_info!` / `netif_dbg!(msg_enable, class, name, …)` (`netif_level`).
+GDRVINFO reports the kernel release as `version` when the driver gives none
+(`ethtool_get_drvinfo`).
+
 #### 3.0a Per-driver ethtool hooks (beyond igc)
 
 Every hook below has a default that keeps the igc behaviour above (or

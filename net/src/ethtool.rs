@@ -1034,7 +1034,7 @@ pub fn rss_indir_user_size(name: &str) -> u32 {
 /// count), so it is the default again ("device error, RSS indirection
 /// table lost").
 pub fn ethtool_rxfh_indir_lost(name: &str) {
-    narf_console::klog!("{}: device error, RSS indirection table lost", name);
+    crate::netdev_err!(name, "device error, RSS indirection table lost");
     set_rss_indir_user_size(name, 0);
 }
 

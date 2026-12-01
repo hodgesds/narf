@@ -186,7 +186,18 @@ pub(super) fn update(name: &str, valid: u64, requested: u64) -> nic::Result<u32>
     let mut current = old;
     if features != old {
         let changed = features ^ old;
-        if driver.is_none_or(|d| d.set_features(features, changed).is_ok()) {
+        crate::netdev_dbg!(name, "Features changed: {:#018x} -> {:#018x}", old, features);
+        let result = driver.map_or(Ok(()), |d| d.set_features(features, changed));
+        if let Err(e) = result {
+            crate::netdev_err!(
+                name,
+                "set_features() failed ({}); wanted {:#018x}, left {:#018x}",
+                -e,
+                features,
+                old
+            );
+        }
+        if result.is_ok() {
             current = crate::iface::with_features(name, |e| {
                 commit(e, features);
                 active(e)
