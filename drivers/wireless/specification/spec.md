@@ -1617,8 +1617,12 @@ copy-mode host services").
   interface removal and unpublishes the shell.
 - **Not carried (version 2).** A userspace SME (`SecurityConfig::External`:
   AUTHENTICATE/ASSOCIATE, control-port EAPOL, key installation) is refused;
-  so are AP/P2P/monitor roles, power save and station statistics. Those are
-  a later protocol version.
+  so are AP/P2P/monitor roles and station statistics. Those are a later
+  protocol version. Station power save is carried for a module that sets
+  `FLAG_POWER_SAVE` (0x10). For it, nl80211 `SET/GET_POWER_SAVE` work with
+  the default on, and a change arrives as `SET_POWER_SAVE` (event 0x07,
+  enabled u8, reserved u8[3]). Without the flag, the trait default stays:
+  `-EOPNOTSUPP`.
 - **Perf class:** no hot path. TX/RX frames never pass through the host.
 - **Test fixtures.** Each module's `modules/e2e/<family>` test loads the
   real `.ko` from the test initramfs, where it is staged LZ4-compressed as
@@ -1887,7 +1891,10 @@ feature off).
     - connect: open, in-driver PSK, or in-driver SAE. A `CONNECT` without
       a BSSID resolves to the strongest matching network of the last scan.
     - disconnect;
-    - link-loss reports from the MAC poll.
+    - link-loss reports from the MAC poll;
+    - power save: `FLAG_POWER_SAVE`, with `SET_POWER_SAVE` running the
+      MAC's `set_power_save` (`ieee80211_set_power_mgmt`). A MAC rebuilt
+      by recovery or resume starts from the last setting.
   - RX goes through `narf_netif_rx`; TX is queued into the per-AC TXQs
     by a pump that parks on a doorbell the netif TX callback rings, so an
     idle pump arms no timer. A queued frame waits at most for the
@@ -1929,7 +1936,6 @@ feature off).
 - **Not carried (built-in only).**
   - AP, P2P and monitor roles, and virtual interfaces.
   - WoW (suspend always takes the cold cycle).
-  - Power-save control.
   - Checksum offload.
   - The userspace SME (`SecurityConfig::External`).
 - **Proof.** `modules/e2e/ath11k` loads the real `.ko` on both

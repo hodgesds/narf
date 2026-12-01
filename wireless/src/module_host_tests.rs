@@ -820,6 +820,68 @@ kernel_test_in!(
     smoke_module_host_shell_scan_and_connect_round_trip
 );
 
+/// Station power save (audit PS-5): only a module that advertised
+/// `FLAG_POWER_SAVE` gets nl80211's `SET/GET_POWER_SAVE`. The default is
+/// on (`WIPHY_FLAG_PS_ON_BY_DEFAULT`, net/wireless/core.c:559) and a change
+/// reaches the module as `SET_POWER_SAVE` with the new state. Without the
+/// flag the shell keeps the trait default: `None` and `-EOPNOTSUPP`
+/// (cfg80211 `nl80211_set_power_save` without `set_power_mgmt`).
+fn smoke_module_host_power_save_follows_the_flag() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let with_ps = register_request(
+        f.ifindex,
+        f.mac,
+        0x1,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_POWER_SAVE,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    if report(f.id, OP_REGISTER_WIPHY, &with_ps) != 0 {
+        return TestResult::Fail("REGISTER_WIPHY with FLAG_POWER_SAVE refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("power-save shell not published");
+    };
+    if shell.power_save_default() != Some(true) {
+        return TestResult::Fail("power save not on by default");
+    }
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    if shell.set_power_save(false).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_SET_POWER_SAVE)
+        || LAST_LEN.load(Ordering::Acquire) != 4
+        || LAST_U32.load(Ordering::Acquire) != 0
+        || CALLBACK_CALLS.load(Ordering::Acquire) != 1
+    {
+        return TestResult::Fail("SET_POWER_SAVE off did not reach the module");
+    }
+    if shell.set_power_save(true).is_err() || LAST_U32.load(Ordering::Acquire) != 1 {
+        return TestResult::Fail("SET_POWER_SAVE on did not reach the module");
+    }
+    let Some(g) = scripted_fixture(3) else {
+        return TestResult::Fail("second fixture install failed");
+    };
+    let Some(plain) = register(&g) else {
+        return TestResult::Fail("REGISTER_WIPHY without power save failed");
+    };
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    if plain.power_save_default().is_some()
+        || plain.set_power_save(false) != Err(crate::EOPNOTSUPP)
+        || CALLBACK_CALLS.load(Ordering::Acquire) != 0
+    {
+        return TestResult::Fail("power save offered without FLAG_POWER_SAVE");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_power_save_follows_the_flag
+);
+
 fn smoke_module_host_shell_refusal_disconnect_and_unsupported() -> TestResult {
     narf_scheduler::__reset_queues_for_test();
     let Some(f) = scripted_fixture(2) else {

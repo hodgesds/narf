@@ -34,8 +34,11 @@
 //!   module exit power the device down into reset ([`shutdown_netdev`],
 //!   [`remove_netdev`]).
 //!
-//! Not carried yet (built-in only): AP/P2P/monitor, WoW, power save
-//! control, checksum offload and the userspace SME.
+//! - **power save** — nl80211 `SET_POWER_SAVE` arrives as the host's
+//!   `SET_POWER_SAVE` and runs the MAC's `set_power_save`.
+//!
+//! Not carried yet (built-in only): AP/P2P/monitor, WoW, checksum offload
+//! and the userspace SME.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -117,6 +120,8 @@ mod wifi {
     pub const FLAG_SAE_OFFLOAD: u8 = 0x02;
     pub const FLAG_REPORTS_DISCONNECT: u8 = 0x04;
     pub const FLAG_SCAN_RANDOM_MAC: u8 = 0x08;
+    pub const FLAG_POWER_SAVE: u8 = 0x10;
+    pub const EVENT_SET_POWER_SAVE: u32 = 0x07;
     pub const SECURITY_OPEN: u8 = 0;
     pub const SECURITY_PSK: u8 = 1;
     pub const SECURITY_SAE: u8 = 2;
@@ -158,6 +163,9 @@ pub struct ModuleNetdev {
     tx_bell: super::ko_policy::Doorbell,
     /// Rung by the host's `SCAN_ABORT` for the scan in flight.
     scan_abort: super::ko_policy::Doorbell,
+    /// `wdev->ps` as nl80211 last set it (`SET_POWER_SAVE`); on by default
+    /// (`WIPHY_FLAG_PS_ON_BY_DEFAULT`). A rebuilt MAC starts from it.
+    power_save: AtomicBool,
     /// The last scan's networks, for a `CONNECT` without a BSSID.
     last_scan: IrqSafeSpinLock<Vec<BssInfo>>,
 }
@@ -484,7 +492,8 @@ impl ModuleNetdev {
                 }
             };
         self.report_crash_dump();
-        let config = m.config();
+        let mut config = m.config();
+        config.powersave = self.power_save.load(Ordering::Acquire);
         let mut caps = dev.caps;
         caps.mac_addr = self.mac_addr;
         let mut mac = Mac::new(
@@ -643,7 +652,8 @@ impl ModuleNetdev {
             };
         let reopen = self.reopen.swap(false, Ordering::AcqRel);
         let mut m = self.mac.lock().await;
-        let config = m.config();
+        let mut config = m.config();
+        config.powersave = self.power_save.load(Ordering::Acquire);
         let pdev_id = m.pdev_id();
         let mut caps = dev.caps;
         caps.mac_addr = self.mac_addr;
@@ -849,6 +859,24 @@ extern "C" fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
             dev.scan_abort.ring();
             0
         }
+        // nl80211 SET_POWER_SAVE → `ieee80211_set_power_mgmt` →
+        // `ieee80211_recalc_ps_vif` (BSS_CHANGED_PS →
+        // `ath11k_mac_vif_setup_ps`): the MAC applies it once associated
+        // and authorized, and turns it off at once.
+        wifi::EVENT_SET_POWER_SAVE => {
+            let Some(&enabled) = bytes.first() else {
+                return -22;
+            };
+            if enabled > 1 {
+                return -22;
+            }
+            let enabled = enabled == 1;
+            dev.power_save.store(enabled, Ordering::Release);
+            platform::spawn(async move {
+                dev.mac.lock().await.set_power_save(enabled).await;
+            });
+            0
+        }
         _ => -95,
     }
 }
@@ -1019,7 +1047,13 @@ fn encode_register_wiphy(ifindex: u32, mac_addr: [u8; 6], m: &PciMac) -> Vec<u8>
     out.push(hw);
     out.push(ciphers.len() as u8);
     out.push(bands.len() as u8);
-    let mut flags = wifi::FLAG_PSK_OFFLOAD | wifi::FLAG_SAE_OFFLOAD | wifi::FLAG_REPORTS_DISCONNECT;
+    // `ath11k_mac_register` sets SUPPORTS_PS / SUPPORTS_DYNAMIC_PS
+    // (mac.c:10508-10509); station power save itself is gated on
+    // `supports_sta_ps`, true for WCN6855.
+    let mut flags = wifi::FLAG_PSK_OFFLOAD
+        | wifi::FLAG_SAE_OFFLOAD
+        | wifi::FLAG_REPORTS_DISCONNECT
+        | wifi::FLAG_POWER_SAVE;
     // `ath11k_mac_register`: NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR when the
     // firmware has WMI_TLV_SERVICE_SPOOF_MAC_SUPPORT.
     if m.supports_scan_random_mac() {
@@ -1102,6 +1136,7 @@ pub fn register_pci_module(
         tx: IrqSafeSpinLock::new(VecDeque::new()),
         tx_bell: super::ko_policy::Doorbell::new(),
         scan_abort: super::ko_policy::Doorbell::new(),
+        power_save: AtomicBool::new(true),
         last_scan: IrqSafeSpinLock::new(Vec::new()),
     });
     let rc = dev.report(wifi::OP_REGISTER_WIPHY, &wiphy);

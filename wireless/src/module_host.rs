@@ -36,6 +36,7 @@
 //! | `SCAN_ABORT` | empty |
 //! | `SET_IFTYPE` | iftype u32 (2 station, 6 monitor, 8 P2P client); a synchronous mode change, refused while associated, scanning, or up; P2P GO (9) and P2P device (10) are refused — GO needs the AP owner, DEVICE is a control-only interface, never a mode of this netdev |
 //! | `SET_MONITOR_CHANNEL` | frequency u32, width u32, center1 u32, center2 u32 (nl80211 width values); retained while down, capture starts on admin-UP |
+//! | `SET_POWER_SAVE` | enabled u8, reserved u8[3]; only with `FLAG_POWER_SAVE` |
 //!
 //! The shell advertises the module's SME offloads (`flags`), so nl80211's
 //! CONNECT hands a PSK (`NL80211_ATTR_PMK`) or SAE password straight to
@@ -130,6 +131,10 @@ pub const EVENT_SET_IFTYPE: u32 = 0x05;
 /// the channel against its radio and the current regulatory domain and
 /// retains it while down; capture starts on admin-UP.
 pub const EVENT_SET_MONITOR_CHANNEL: u32 = 0x06;
+/// `ieee80211_set_power_mgmt`: enabled u8 (0 or 1), reserved u8[3]. Sent
+/// only to a module that advertised [`FLAG_POWER_SAVE`]; its return is
+/// the acceptance, the module applies the change asynchronously.
+pub const EVENT_SET_POWER_SAVE: u32 = 0x07;
 
 /// `REGISTER_WIPHY` flags: the module's SME offloads and scan features.
 /// The module runs the WPA2 4-way handshake from a supplied PMK.
@@ -144,8 +149,16 @@ pub const FLAG_REPORTS_DISCONNECT: u8 = 0x04;
 /// accept `NL80211_SCAN_FLAG_RANDOM_ADDR` and put the address in
 /// `SCAN_REQUEST`.
 pub const FLAG_SCAN_RANDOM_MAC: u8 = 0x08;
-const KNOWN_FLAGS: u8 =
-    FLAG_PSK_OFFLOAD | FLAG_SAE_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_SCAN_RANDOM_MAC;
+/// The module carries station power save (mac80211 `SUPPORTS_PS`, as
+/// ath11k sets it, mac.c:10508): nl80211 `SET/GET_POWER_SAVE` work, the
+/// default is on (`WIPHY_FLAG_PS_ON_BY_DEFAULT`, net/wireless/core.c:559)
+/// and a change reaches the module as `SET_POWER_SAVE`.
+pub const FLAG_POWER_SAVE: u8 = 0x10;
+const KNOWN_FLAGS: u8 = FLAG_PSK_OFFLOAD
+    | FLAG_SAE_OFFLOAD
+    | FLAG_REPORTS_DISCONNECT
+    | FLAG_SCAN_RANDOM_MAC
+    | FLAG_POWER_SAVE;
 
 /// `SCAN_REQUEST` flag bits.
 /// Active scan (probe requests).
@@ -246,6 +259,7 @@ pub fn deliver_event(session_id: u64, event: u32, payload: &[u8]) -> i32 {
             | EVENT_SCAN_ABORT
             | EVENT_SET_IFTYPE
             | EVENT_SET_MONITOR_CHANNEL
+            | EVENT_SET_POWER_SAVE
     ) {
         return -95;
     }
@@ -574,6 +588,22 @@ impl WirelessNetIface for ModuleWiphy {
     }
     fn supports_scan_random_mac(&self) -> bool {
         self.flags & FLAG_SCAN_RANDOM_MAC != 0
+    }
+    fn power_save_default(&self) -> Option<bool> {
+        (self.flags & FLAG_POWER_SAVE != 0).then_some(true)
+    }
+    fn set_power_save(&self, enabled: bool) -> Result<(), i32> {
+        if self.flags & FLAG_POWER_SAVE == 0 {
+            return Err(crate::EOPNOTSUPP);
+        }
+        match deliver_event(
+            self.session_id,
+            EVENT_SET_POWER_SAVE,
+            &[u8::from(enabled), 0, 0, 0],
+        ) {
+            0 => Ok(()),
+            rc => Err(rc),
+        }
     }
     fn connected_bssid(&self) -> Option<[u8; 6]> {
         self.state.lock().bssid
