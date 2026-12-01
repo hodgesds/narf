@@ -253,7 +253,15 @@ fn smoke_module_host_register_wiphy_decode_rejects_malformed() -> TestResult {
     cases.push(r(0, 0x1, 0, 0, &[], &[(2412, &[1])])); // zero modes
     cases.push(r(0x10, 0x1, 0, 0, &[], &[(2412, &[1])])); // unknown mode bit
     cases.push(r(0x1, 0x10, 0, 0, &[], &[(2412, &[1])])); // unknown hw-cap bit
-    cases.push(r(0x1, 0x1, 0x08, 0, &[], &[(2412, &[1])])); // unknown flag
+                                                          // Every flag bit the protocol does not define. Derived from
+                                                          // KNOWN_FLAGS: a hard-coded "unknown" bit silently becomes valid when
+                                                          // a later flag claims it (0x08 did, as FLAG_SCAN_RANDOM_MAC).
+    for bit in (0..8)
+        .map(|b| 1u8 << b)
+        .filter(|bit| KNOWN_FLAGS & bit == 0)
+    {
+        cases.push(r(0x1, 0x1, bit, 0, &[], &[(2412, &[1])])); // unknown flag
+    }
     cases.push(r(0x1, 0x1, 0, 17, &[], &[(2412, &[1])])); // too many scan SSIDs
     cases.push(r(0x1, 0x1, 0, 0, &[0x000f_ac99], &[(2412, &[1])])); // unknown cipher
     cases.push(r(0x1, 0x1, 0, 0, &[], &[])); // zero bands
@@ -264,6 +272,23 @@ fn smoke_module_host_register_wiphy_decode_rejects_malformed() -> TestResult {
     for case in cases.iter() {
         if decode_register_wiphy(case) != Err(-22) {
             return TestResult::Fail("malformed REGISTER_WIPHY was accepted");
+        }
+    }
+    // The undefined bits are exactly 0x40 and 0x80 today, and every
+    // defined flag on its own is accepted.
+    if KNOWN_FLAGS != 0x3f {
+        return TestResult::Fail("REGISTER_WIPHY flag set changed without this test");
+    }
+    for flag in [
+        FLAG_PSK_OFFLOAD,
+        FLAG_SAE_OFFLOAD,
+        FLAG_REPORTS_DISCONNECT,
+        FLAG_SCAN_RANDOM_MAC,
+        FLAG_POWER_SAVE,
+        FLAG_EXTERNAL_SME,
+    ] {
+        if decode_register_wiphy(&r(0x1, 0x1, flag, 0, &[], &[(2412, &[1])])).is_err() {
+            return TestResult::Fail("a defined REGISTER_WIPHY flag was refused");
         }
     }
     TestResult::Pass
