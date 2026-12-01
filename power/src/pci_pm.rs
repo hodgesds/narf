@@ -145,6 +145,13 @@ pub trait PciPlatformWake: Send + Sync {
     fn choose_state(&self, _may_wakeup: bool, _d3cold_allowed: bool) -> Option<PciState> {
         None
     }
+    /// `pci_acpi_setup`'s `acpi_device_power_add_dependent(adev, dev)`:
+    /// for a companion that can wake, the function (`key`) becomes a
+    /// dependent of its `_PR0` power resources, so `resume`
+    /// (`pm_request_resume`) runs when a shared one turns back on.
+    fn power_add_dependent(&self, _key: u64, _resume: crate::acpi_device_pm::DependentResume) {}
+    /// `pci_acpi_cleanup`'s `acpi_device_power_remove_dependent`.
+    fn power_remove_dependent(&self, _key: u64) {}
 }
 
 /// ECAM-backed [`PciSleepIo`]: PMC/PMCSR through `narf_bus::pci::pme`, the
@@ -407,11 +414,36 @@ impl PciDevPm {
         let Some(platform) = self.platform.as_ref() else {
             return;
         };
+        // acpi_device_power_add_dependent: the platform adds it once its
+        // companion is known to wake (a deferred platform when it resolves).
+        let me = self.me.clone();
+        platform.power_add_dependent(
+            self.dependent_key(),
+            Arc::new(move || {
+                if let Some(dev) = me.upgrade() {
+                    dev.pm_request_resume();
+                }
+            }),
+        );
         if !platform.wakeup_valid() {
             return;
         }
         let _ = narf_bus::wakeup::device_set_wakeup_capable(&self.cap, &self.device, true);
         platform.set_wakeup(false);
+    }
+
+    /// This function's identity as a power-resource dependent.
+    fn dependent_key(&self) -> u64 {
+        Weak::as_ptr(&self.me) as u64
+    }
+
+    /// `pm_request_resume(&dev->dev)`: the runtime-PM owner's resume
+    /// request ([`Self::set_resume_request`]), nothing without one.
+    pub fn pm_request_resume(&self) {
+        let request = self.resume_request.lock().clone();
+        if let Some(request) = request {
+            request();
+        }
     }
 
     /// `pci_pm_init` after the capability walk: a PME-capable function
@@ -586,10 +618,7 @@ impl PciDevPm {
         }
         if self.pci_check_pme_status() {
             narf_bus::wakeup::pm_wakeup_event(&self.device, 100);
-            let request = self.resume_request.lock().clone();
-            if let Some(request) = request {
-                request();
-            }
+            self.pm_request_resume();
         }
     }
 

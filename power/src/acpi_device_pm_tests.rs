@@ -546,3 +546,101 @@ kernel_test_in!(
     "power/acpi",
     smoke_power_acpi_prw_gpe_block_device_is_not_wake_capable
 );
+
+/// Power-resource dependents (`acpi_device_power_add_dependent`,
+/// `__acpi_power_on`'s `pm_request_resume` of every dependent when there
+/// is more than one) and `acpi_turn_off_unused_power_resources`, which acts
+/// only once the whole namespace has been scanned (`acpi_scan_init`).
+fn smoke_power_acpi_power_resource_dependents_and_unused() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static A: AtomicU32 = AtomicU32::new(0);
+    static B: AtomicU32 = AtomicU32::new(0);
+    A.store(0, Ordering::Release);
+    B.store(0, Ordering::Release);
+    let pr01 = || pkg(&[path("\\_SB.PR01")]);
+    let model = Model::new(
+        &[
+            ("\\_SB.DEVA", Obj::Device),
+            ("\\_SB.DEVA._PR0", pr01()),
+            ("\\_SB.DEVB", Obj::Device),
+            ("\\_SB.DEVB._PR0", pr01()),
+            ("\\_SB.DEVC", Obj::Device),
+            ("\\_SB.DEVC._PR0", pr01()),
+            ("\\_SB.DEVC._PR3", pkg(&[path("\\_SB.PR02")])),
+            ("\\_SB.PR01._STA", int(1)),
+            ("\\_SB.PR01._ON", Obj::Method),
+            ("\\_SB.PR01._OFF", Obj::Method),
+            ("\\_SB.PR02._STA", int(1)),
+            ("\\_SB.PR02._ON", Obj::Method),
+            ("\\_SB.PR02._OFF", Obj::Method),
+        ],
+        &[("\\_SB.PR01", 0, 0), ("\\_SB.PR02", 0, 1)],
+    );
+    let pm = AcpiPm::new(model.clone());
+    let (Some(a), Some(b), Some(c)) = (
+        pm.device("\\_SB.DEVA"),
+        pm.device("\\_SB.DEVB"),
+        pm.device("\\_SB.DEVC"),
+    ) else {
+        return TestResult::Fail("device lookup failed");
+    };
+    let _ = model.taken();
+    // Dependents of _PR0's resources, each once.
+    pm.acpi_device_power_add_dependent(
+        &a,
+        1,
+        Arc::new(|| {
+            A.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+    pm.acpi_device_power_add_dependent(
+        &b,
+        2,
+        Arc::new(|| {
+            B.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+    pm.acpi_device_power_add_dependent(&b, 2, Arc::new(|| {}));
+    if pm.dependent_count("\\_SB.PR01") != 2 || pm.dependent_count("\\_SB.PR02") != 0 {
+        return TestResult::Fail("dependents join every _PR0 resource once");
+    }
+    // PR02 is on with no reference, but not every device is scanned yet.
+    pm.acpi_turn_off_unused_power_resources();
+    if !model.taken().is_empty() {
+        return TestResult::Fail("unused resources stay on until the namespace is scanned");
+    }
+    pm.acpi_bus_scan();
+    if model.taken() != [exec("\\_SB.PR02._OFF", &[])]
+        || pm.resource("\\_SB.PR01").map(|r| r.ref_count) != Some(3)
+    {
+        return TestResult::Fail("acpi_turn_off_unused_power_resources differs from Linux");
+    }
+    // All three leave D0: PR01 goes off with its last reference.
+    for d in [&a, &b, &c] {
+        if pm.acpi_device_set_power(d, ACPI_STATE_D3_HOT) != 0 {
+            return TestResult::Fail("D3hot transition failed");
+        }
+    }
+    let _ = model.taken();
+    // PR01 back on: two dependents, so both are asked to resume.
+    if pm.acpi_device_set_power(&a, ACPI_STATE_D0) != 0
+        || A.load(Ordering::Acquire) != 1
+        || B.load(Ordering::Acquire) != 1
+    {
+        return TestResult::Fail("__acpi_power_on must pm_request_resume every dependent");
+    }
+    // With a single dependent left, turning on resumes nobody.
+    pm.acpi_device_power_remove_dependent(&b, 2);
+    if pm.acpi_device_set_power(&a, ACPI_STATE_D3_HOT) != 0
+        || pm.acpi_device_set_power(&a, ACPI_STATE_D0) != 0
+        || A.load(Ordering::Acquire) != 1
+        || pm.dependent_count("\\_SB.PR01") != 1
+    {
+        return TestResult::Fail("a singular dependent list resumes nobody");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/acpi",
+    smoke_power_acpi_power_resource_dependents_and_unused
+);

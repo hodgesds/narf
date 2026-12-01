@@ -22,11 +22,19 @@
 //! (`wakeup.gpe_device`); as in Linux 7.4, where `acpi_install_gpe_block`
 //! has no caller, no ACPI0006 block is ever installed, so ACPICA's
 //! `acpi_ev_get_gpe_event_info` finds none and such a device is not
-//! wake-capable (its `_PRW` resources and `_DSW` are still handled). Not
-//! modelled: power-resource dependents (`pm_request_resume`
-//! of other users when a shared resource turns on), `_IRC` / `_DSC`, PM QoS
-//! `NO_POWER_OFF`, wake IRQs (`dev->power.wakeirq`) and
-//! `acpi_turn_off_unused_power_resources`. The ACPI device's own
+//! wake-capable (its `_PRW` resources and `_DSW` are still handled).
+//!
+//! A device's `_PR0` resources carry its dependents
+//! ([`AcpiPm::acpi_device_power_add_dependent`]): turning a resource with
+//! more than one dependent on asks each of them to runtime-resume
+//! (`pm_request_resume`). [`AcpiPm::acpi_turn_off_unused_power_resources`]
+//! turns off every resource that is on with no reference; it needs every
+//! namespace device's references counted, so it acts only after
+//! [`AcpiPm::acpi_bus_scan`] scanned the whole namespace (Linux's
+//! `acpi_scan_init`, which NARF's on-demand scan does not run at boot), and
+//! then also from [`acpi_pm_end`]. Not modelled: `_IRC` / `_DSC`, PM QoS
+//! `NO_POWER_OFF`, wake IRQs (`dev->power.wakeirq`), and the
+//! `dmi_leave_unused_power_resources_on` quirk table (no DMI matching). The ACPI device's own
 //! `device_may_wakeup(&adev->dev)` is false (no ACPI-device sysfs), so
 //! [`AcpiPm::acpi_enable_wakeup_devices`] only sets the wake masks of devices
 //! whose wakeup power a driver prepared, as Linux does for PCI companions.
@@ -266,11 +274,26 @@ pub struct PowerResource {
     pub state: u8,
 }
 
+/// `pm_request_resume(dep->dev)` of one power-resource dependent.
+pub type DependentResume = Arc<dyn Fn() + Send + Sync>;
+
+/// `struct acpi_power_dependent_device`: the dependent (`key`, the
+/// device's identity) of one resource (`path`).
+struct Dependent {
+    resource: String,
+    key: u64,
+    resume: DependentResume,
+}
+
 /// The ACPI PM state of one firmware namespace.
 pub struct AcpiPm {
     fw: Arc<dyn AcpiFirmware>,
     devices: IrqSafeSpinLock<Vec<Arc<AcpiDevice>>>,
     resources: IrqSafeSpinLock<Vec<PowerResource>>,
+    /// Every resource's `dependents` list, in add order.
+    dependents: IrqSafeSpinLock<Vec<Dependent>>,
+    /// [`AcpiPm::acpi_bus_scan`] has scanned the whole namespace.
+    scanned_all: core::sync::atomic::AtomicBool,
 }
 
 impl fmt::Debug for AcpiPm {
@@ -297,9 +320,13 @@ pub fn acpi_pm_start(state: u8) {
     TARGET_SLEEP_STATE.store(state, Ordering::Release);
 }
 
-/// `acpi_pm_end`: the transition is over (or failed); the target is S0
-/// again.
+/// `acpi_pm_end`: the transition is over (or failed): unused power
+/// resources are turned off (`acpi_turn_off_unused_power_resources`, once
+/// the namespace was fully scanned) and the target is S0 again.
 pub fn acpi_pm_end() {
+    if let Some(pm) = FIRMWARE.get() {
+        pm.acpi_turn_off_unused_power_resources();
+    }
     TARGET_SLEEP_STATE.store(ACPI_STATE_S0, Ordering::Release);
 }
 
@@ -341,6 +368,8 @@ impl AcpiPm {
             fw,
             devices: IrqSafeSpinLock::new(Vec::new()),
             resources: IrqSafeSpinLock::new(Vec::new()),
+            dependents: IrqSafeSpinLock::new(Vec::new()),
+            scanned_all: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -644,14 +673,120 @@ impl AcpiPm {
         system_level
     }
 
-    /// `__acpi_power_on`: `_ON`, state on, or unknown and `-ENODEV`.
+    /// `__acpi_power_on`: `_ON`, state on, or unknown and `-ENODEV`. With
+    /// more than one dependent, each is asked to runtime-resume so its
+    /// driver can re-initialize the hardware that just got power back.
     fn __acpi_power_on(&self, path: &str) -> i32 {
         if self.fw.execute(&format!("{path}._ON"), &[]) != Ok(true) {
             self.set_resource(path, |r| r.state = ACPI_STATE_UNKNOWN);
             return -ENODEV;
         }
         self.set_resource(path, |r| r.state = RES_ON);
+        let resumes: Vec<DependentResume> = self
+            .dependents
+            .lock()
+            .iter()
+            .filter(|d| d.resource == path)
+            .map(|d| d.resume.clone())
+            .collect();
+        if resumes.len() > 1 {
+            for resume in resumes {
+                resume();
+            }
+        }
         0
+    }
+
+    /// `acpi_device_power_add_dependent(adev, dev)`: `key` (the dependent
+    /// device) joins the dependents of every `_PR0` resource of a
+    /// power-manageable `adev`, once each; nothing without `_PR0`. 0.
+    pub fn acpi_device_power_add_dependent(
+        &self,
+        adev: &AcpiDevice,
+        key: u64,
+        resume: DependentResume,
+    ) -> i32 {
+        let (manageable, list) = {
+            let s = adev.state.lock();
+            (
+                s.manageable,
+                s.states[usize::from(ACPI_STATE_D0)].resources.clone(),
+            )
+        };
+        if !manageable {
+            return 0;
+        }
+        let mut deps = self.dependents.lock();
+        for path in list {
+            if deps.iter().any(|d| d.resource == path && d.key == key) {
+                continue;
+            }
+            deps.push(Dependent {
+                resource: path,
+                key,
+                resume: resume.clone(),
+            });
+        }
+        0
+    }
+
+    /// `acpi_device_power_remove_dependent(adev, dev)`.
+    pub fn acpi_device_power_remove_dependent(&self, adev: &AcpiDevice, key: u64) {
+        let (manageable, list) = {
+            let s = adev.state.lock();
+            (
+                s.manageable,
+                s.states[usize::from(ACPI_STATE_D0)].resources.clone(),
+            )
+        };
+        if !manageable {
+            return;
+        }
+        self.dependents
+            .lock()
+            .retain(|d| !(d.key == key && list.contains(&d.resource)));
+    }
+
+    /// The dependents of resource `path` (diagnostics, tests).
+    pub fn dependent_count(&self, path: &str) -> usize {
+        self.dependents
+            .lock()
+            .iter()
+            .filter(|d| d.resource == path)
+            .count()
+    }
+
+    /// `acpi_turn_off_unused_power_resources`: in reverse registration
+    /// order, every resource that is on with no reference is turned off
+    /// (`__acpi_power_off`). Only once [`Self::acpi_bus_scan`] counted every
+    /// device's references; before that a resource of a device not yet
+    /// scanned would look unused.
+    pub fn acpi_turn_off_unused_power_resources(&self) {
+        if !self.scanned_all.load(Ordering::Acquire) {
+            return;
+        }
+        let unused: Vec<String> = self
+            .resources
+            .lock()
+            .iter()
+            .rev()
+            .filter(|r| r.ref_count == 0 && r.state == RES_ON)
+            .map(|r| r.path.clone())
+            .collect();
+        for path in unused {
+            let _ = self.__acpi_power_off(&path);
+        }
+    }
+
+    /// `acpi_bus_scan(ACPI_ROOT_OBJECT)`'s PM part for every namespace
+    /// device (`acpi_add_single_object` + `acpi_bus_init_power`), then, as
+    /// `acpi_scan_init` ends, `acpi_turn_off_unused_power_resources`.
+    pub fn acpi_bus_scan(&self) {
+        for path in self.fw.devices() {
+            let _ = self.device(&path);
+        }
+        self.scanned_all.store(true, Ordering::Release);
+        self.acpi_turn_off_unused_power_resources();
     }
 
     /// `__acpi_power_off`: `_OFF`, state off, or unknown and `-ENODEV`.

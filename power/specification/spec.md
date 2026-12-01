@@ -1455,7 +1455,13 @@ impl AcpiPm {
     pub fn acpi_enable_wakeup_devices / acpi_disable_wakeup_devices(&self, sleep_state);
     pub fn acpi_enter_sleep_state_prep / acpi_sleep_prepare(&self, sleep_state) -> i32;
     pub fn acpi_power_off_prepare(&self);
+    pub fn acpi_device_power_add_dependent(&self, adev, key: u64, resume: DependentResume) -> i32;
+    pub fn acpi_device_power_remove_dependent(&self, adev, key: u64);
+    pub fn dependent_count(&self, resource: &str) -> usize;
+    pub fn acpi_turn_off_unused_power_resources(&self);   // only after acpi_bus_scan
+    pub fn acpi_bus_scan(&self);                          // acpi_scan_init's PM part
 }
+pub type DependentResume = Arc<dyn Fn() + Send + Sync>;  // pm_request_resume
 pub unsafe fn acpi_power_off(slp_typ_a: u8, slp_typ_b: u8);   // x86_64
 pub fn acpi_target_system_state() -> u8;
 // narf_power::pci_acpi — drivers/acpi/pci_irq.c
@@ -1539,7 +1545,17 @@ state / reference-counted power resources sorted by resource order, then
 `_PRW` whose first element is `{GPE block device, index}` is extracted with
 `gpe_device` set, but `setup_block_gpe_for_wake` fails (Linux 7.4 installs no
 ACPI0006 block: `acpi_install_gpe_block` has no caller), so the device is not
-wake-capable and no FADT GPE of that number is touched.
+wake-capable and no FADT GPE of that number is touched. A power resource
+keeps its dependents (`acpi_device_power_add_dependent`: the `_PR0` resources
+of a power-manageable companion; `pci_acpi_setup` adds the PCI function when
+its companion can wake, through `PciPlatformWake::power_add_dependent`, a
+deferred platform at resolution); `__acpi_power_on` of a resource with more
+than one dependent calls each one's `pm_request_resume` (`PciDevPm::
+pm_request_resume`, the runtime-PM owner's request). `acpi_turn_off_unused_
+power_resources` (reverse registration order, on and unreferenced → `_OFF`)
+acts only after `acpi_bus_scan` scanned every namespace device, since NARF
+scans on demand; `acpi_pm_end` then runs it too. The DMI quirk list that
+skips it is not ported.
 `acpi_target_system_state()` is S3 while `suspend` runs its device phases
 (x86_64, `acpi_suspend_begin` … `acpi_pm_end`), S4 during a platform-mode
 hibernation's freeze/snapshot/thaw and again for its poweroff phase

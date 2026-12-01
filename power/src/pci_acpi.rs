@@ -279,6 +279,23 @@ impl PciPlatformWake for AcpiPciPlatform {
         }
     }
 
+    /// `acpi_device_power_add_dependent(adev, dev)` of `pci_acpi_setup`,
+    /// which runs it only for a companion whose wakeup is valid.
+    fn power_add_dependent(&self, key: u64, resume: crate::acpi_device_pm::DependentResume) {
+        if let Some(adev) = self.companion.as_ref().filter(|c| c.can_wakeup()) {
+            self.with_power((), || {
+                let _ = self.pm.acpi_device_power_add_dependent(adev, key, resume);
+            });
+        }
+    }
+
+    /// `acpi_device_power_remove_dependent(adev, dev)`.
+    fn power_remove_dependent(&self, key: u64) {
+        if let Some(adev) = self.companion.as_ref() {
+            self.with_power((), || self.pm.acpi_device_power_remove_dependent(adev, key));
+        }
+    }
+
     /// `acpi_pci_choose_state`: the deepest state ACPI allows for the
     /// system's target state, up to D3cold when it is allowed; `None` is
     /// `PCI_POWER_ERROR`.
@@ -313,6 +330,8 @@ pub struct DeferredAcpiPciPlatform {
     device: BusDevice,
     /// `None` until resolved; then the platform, if the firmware has one.
     resolved: IrqSafeSpinLock<Option<Option<Arc<AcpiPciPlatform>>>>,
+    /// `pci_acpi_setup`'s power-resource dependent, added at resolution.
+    dependent: IrqSafeSpinLock<Option<(u64, crate::acpi_device_pm::DependentResume)>>,
 }
 
 impl fmt::Debug for DeferredAcpiPciPlatform {
@@ -333,6 +352,7 @@ impl DeferredAcpiPciPlatform {
             cap,
             device,
             resolved: IrqSafeSpinLock::new(None),
+            dependent: IrqSafeSpinLock::new(None),
         });
         if pci_wake::delegated_authority().is_ok() {
             let _ = me.resolve();
@@ -374,6 +394,10 @@ impl DeferredAcpiPciPlatform {
         if let Some(p) = platform.as_ref().filter(|p| p.wakeup_valid()) {
             let _ = narf_bus::wakeup::device_set_wakeup_capable(&self.cap, &self.device, true);
             p.set_wakeup(false);
+            let dependent = self.dependent.lock().clone();
+            if let Some((key, resume)) = dependent {
+                p.power_add_dependent(key, resume);
+            }
         }
         platform
     }
@@ -422,6 +446,21 @@ impl PciPlatformWake for DeferredAcpiPciPlatform {
     fn choose_state(&self, may_wakeup: bool, d3cold_allowed: bool) -> Option<PciState> {
         self.get()
             .and_then(|p| p.choose_state(may_wakeup, d3cold_allowed))
+    }
+    /// Kept for the resolution, or added now when already resolved.
+    fn power_add_dependent(&self, key: u64, resume: crate::acpi_device_pm::DependentResume) {
+        *self.dependent.lock() = Some((key, resume.clone()));
+        let resolved = self.resolved.lock().clone();
+        if let Some(Some(p)) = resolved {
+            p.power_add_dependent(key, resume);
+        }
+    }
+    fn power_remove_dependent(&self, key: u64) {
+        *self.dependent.lock() = None;
+        let resolved = self.resolved.lock().clone();
+        if let Some(Some(p)) = resolved {
+            p.power_remove_dependent(key);
+        }
     }
 }
 
