@@ -276,7 +276,7 @@ fn smoke_ath11k_native_recovery_restart_disconnect_station_only() -> TestResult 
             "station disconnected after reconfig_complete"
         );
         ensure!(
-            s.dev.link_up() && u.shared.operating_channels() == [0, 5180, 0, 0],
+            s.dev.link_up() && u.shared.operating_channels() == [0, 5180, 0],
             "only the station's channel claim released"
         );
         Ok(())
