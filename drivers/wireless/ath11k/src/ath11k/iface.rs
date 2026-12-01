@@ -1505,6 +1505,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             let loss = m.poll().await;
             let gtk_rekey = m.take_gtk_rekey_notify();
             let cqm_pktloss = m.take_cqm_pktloss();
+            let cqm_beacon_loss = m.take_cqm_beacon_loss();
             let cqm_rssi = m.take_cqm_rssi();
             let bss_surveys = m.take_bss_survey();
             let mgmt_rx = m.take_registered_mgmt_rx();
@@ -1578,6 +1579,11 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
                 // this but retains ownership of any subsequent deauth and
                 // DEL_STATION sequence.
                 narf_wireless::nl80211::notify_cqm_packet_loss(self.name, peer, 10);
+            }
+            if cqm_beacon_loss {
+                // ath11k_mac_handle_beacon_miss_iter → ieee80211_beacon_loss
+                // → ieee80211_mgd_probe_ap → ieee80211_cqm_beacon_loss_notify.
+                narf_wireless::nl80211::notify_cqm_beacon_loss(self.name);
             }
             for event in cqm_rssi {
                 narf_wireless::nl80211::notify_cqm_rssi(self.name, event.high, event.level_dbm);

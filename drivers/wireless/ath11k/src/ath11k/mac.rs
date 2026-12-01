@@ -1215,8 +1215,17 @@ pub enum LinkLoss {
     /// `PEER_STA_KICKOUT` for the AP.
     Kickout,
     /// `WMI_ROAM_REASON_BEACON_MISS` with no beacon for
-    /// `ATH11K_CONNECTION_LOSS_HZ`.
+    /// `ATH11K_CONNECTION_LOSS_HZ`: ath11k's `connection_loss_work` →
+    /// `ieee80211_connection_loss` → `__ieee80211_disconnect` (a
+    /// Deauthentication is sent and the BSS is unlinked), whether or not the
+    /// beacon-loss probe was acknowledged.
     BeaconLoss,
+    /// The beacon-loss AP probe failed: both directed Null probes went
+    /// unacknowledged, or one got no TX status within `probe_wait_ms`
+    /// (`ieee80211_sta_work` → `ieee80211_sta_connection_lost(sdata,
+    /// WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY, false)`: no Deauthentication
+    /// is transmitted).
+    ProbeFailed,
     /// The AP's CSA/ECSA names an unusable or cross-band channel, or the
     /// firmware rejects the vdev restart at the advertised switch time.
     ChannelSwitch,
@@ -1264,7 +1273,13 @@ pub struct Link {
     pub ptk_installed: bool,
     pub gtk_idx: Option<u8>,
     pub have_beacon: bool,
+    /// ath11k's `connection_loss_work` deadline, armed by a beacon miss and
+    /// cancelled only by a beacon from the BSSID.
     pub conn_loss_deadline: Option<u64>,
+    /// `IEEE80211_STA_CONNECTION_POLL`: a beacon miss asked
+    /// `ieee80211_mgd_probe_ap` to probe the AP; cleared by the probe's
+    /// result or a beacon (`ieee80211_reset_ap_probe`).
+    pub connection_poll: bool,
     pub loss: Option<LinkLoss>,
     /// `ieee80211_mgd_assoc`'s `uapsd` / `wmm` decisions.
     pub wmm: bool,
@@ -1530,6 +1545,9 @@ struct Pending {
     /// deletion: cfg80211 publishes one CQM packet-loss event and hostapd
     /// remains responsible for its own inactivity policy.
     cqm_pktloss: Vec<[u8; 6]>,
+    /// `ieee80211_mgd_probe_ap(sdata, true)` →
+    /// `ieee80211_cqm_beacon_loss_notify` for a beacon miss.
+    cqm_beacon_loss: bool,
     /// Software CQM RSSI threshold crossings from associated-AP beacons.
     cqm_rssi: Vec<CqmRssiEvent>,
     /// Pdev-wide BSS channel-counter samples. The runtime drains these into
@@ -1803,7 +1821,10 @@ impl LinkLoss {
                 deauth,
                 bssid,
             },
-            LinkLoss::Kickout | LinkLoss::BeaconLoss | LinkLoss::ChannelSwitch => Disconnect {
+            LinkLoss::Kickout
+            | LinkLoss::BeaconLoss
+            | LinkLoss::ProbeFailed
+            | LinkLoss::ChannelSwitch => Disconnect {
                 reason: frame::WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY,
                 from_ap: false,
                 deauth: true,
@@ -3062,6 +3083,13 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.pending.cqm_pktloss.drain(..).collect()
     }
 
+    /// Take a pending `cfg80211_cqm_beacon_loss_notify`: mac80211 raises it
+    /// from `ieee80211_mgd_probe_ap(sdata, true)` for each firmware beacon
+    /// miss on an associated, non-scanning station (mlme.c).
+    pub fn take_cqm_beacon_loss(&mut self) -> bool {
+        core::mem::take(&mut self.pending.cqm_beacon_loss)
+    }
+
     /// Configure mac80211's generic CQM RSSI monitor. A singleton threshold
     /// uses its native hysteresis path; a list maintains cfg80211's adjacent
     /// low/high range. No ath11k WMI command is involved: software samples
@@ -3913,34 +3941,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
         self.rx_eapol().await;
         self.michael_mic_failures().await;
-        let probe_due = self.link.as_ref().is_some_and(|l| {
-            l.loss.is_none()
-                && l.assoc
-                && l.conn_loss_deadline.is_some_and(|d| self.wmi.now_ms() >= d)
-        });
-        if probe_due {
-            // ieee80211_mgd_probe_ap / ieee80211_sta_tx_notify: ath11k
-            // reports per-MSDU ACK status, so two directed Null probes
-            // are preferable to probe requests. A successful ACK resets
-            // connection polling even if a beacon has not arrived yet.
-            let mut acked = false;
-            for _ in 0..timeout::CONNECTION_PROBE_TRIES {
-                match self.dp.probe_ap(timeout::CONNECTION_PROBE_WAIT).await {
-                    Ok(status) if status.acked => {
-                        acked = true;
-                        break;
-                    }
-                    Ok(_) | Err(_) => {}
-                }
-            }
-            if let Some(l) = self.link.as_mut() {
-                if acked {
-                    l.conn_loss_deadline = None;
-                } else if l.loss.is_none() {
-                    l.loss = Some(LinkLoss::BeaconLoss);
-                }
-            }
-        }
+        self.connection_monitor().await;
         let loss = self.link.as_ref().and_then(|l| l.loss);
         if let Some(loss) = loss {
             let bssid = self.link.as_ref().map_or([0; 6], |l| l.bss.bssid);
@@ -3952,6 +3953,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 let (s, d) = match loss {
                     LinkLoss::Kickout => (step::LINK_KICKOUT, 0),
                     LinkLoss::BeaconLoss => (step::LINK_BEACON_LOSS, 0),
+                    LinkLoss::ProbeFailed => (step::LINK_BEACON_LOSS, 1),
                     LinkLoss::ChannelSwitch => (step::AP_CHANNEL_SWITCH, 0),
                     LinkLoss::Deauth { deauth, reason } => (
                         step::LINK_DEAUTH_RX,
@@ -3962,8 +3964,18 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 MacError::new(s, d, errno::ENOLINK).report("link");
                 // __ieee80211_disconnect: WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY;
                 // the supplicant's deauth carries its reason; a deauth /
-                // disassoc from the AP is not answered.
-                let send_deauth = !matches!(loss, LinkLoss::Deauth { .. });
+                // disassoc from the AP is not answered, and neither is a
+                // failed AP probe (`ieee80211_sta_connection_lost(.., false)`).
+                let send_deauth = !matches!(loss, LinkLoss::Deauth { .. } | LinkLoss::ProbeFailed);
+                if loss == LinkLoss::BeaconLoss {
+                    // __ieee80211_disconnect: "AP is probably out of range
+                    // (or not reachable for another reason) so remove the
+                    // bss structs for that AP" (cfg80211_unlink_bss).
+                    if let Some(l) = self.link.as_ref() {
+                        let (b, f) = (l.bss.bssid, l.bss.freq);
+                        self.bss.retain(|e| !(e.bssid == b && e.freq == f));
+                    }
+                }
                 let reason = match loss {
                     LinkLoss::Supplicant { reason, .. } => reason,
                     _ => frame::WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY,
@@ -3976,6 +3988,68 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             }
         }
         loss
+    }
+
+    /// The two halves of ath11k's beacon-miss handling
+    /// (`ath11k_mac_handle_beacon_miss_iter`, ath11k mac.c:1759-1782), run
+    /// from [`Mac::poll`]:
+    ///
+    /// * `ieee80211_beacon_loss` → `ieee80211_mgd_probe_ap(sdata, true)`
+    ///   probes the AP at once (net/mac80211/mlme.c:4522-4575, 4476-4520).
+    ///   ath11k sets `REPORTS_TX_ACK_STATUS`, so the probe is a directed
+    ///   Null / QoS Null, sent up to `max_nullfunc_tries` (2) times. An ACK
+    ///   ends the poll (`ieee80211_reset_ap_probe`); a NACK retries; a second
+    ///   NACK, or no TX status within `probe_wait_ms`, is
+    ///   `ieee80211_sta_connection_lost(sdata,
+    ///   WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY, false)` (mlme.c:8644-8695).
+    /// * `connection_loss_work` (`ATH11K_CONNECTION_LOSS_HZ`, mac.c:1792-1802)
+    ///   calls `ieee80211_connection_loss` unless a beacon from the BSSID
+    ///   cancelled it first (`ath11k_mac_handle_beacon_iter`). An ACKed probe
+    ///   does not cancel it: "Firmware doesn't report beacon loss events
+    ///   repeatedly. If AP probe (done by mac80211) succeeds but beacons do
+    ///   not resume then it doesn't make sense to continue operation."
+    async fn connection_monitor(&mut self) {
+        let now = self.wmi.now_ms();
+        let up = self.vif.as_ref().is_some_and(|v| v.is_up);
+        if let Some(l) = self.link.as_mut() {
+            if l.conn_loss_deadline.is_some_and(|d| now >= d) {
+                l.conn_loss_deadline = None;
+                // ath11k_mac_vif_sta_connection_loss_work:
+                // `if (!arvif->is_up) return;`
+                if up && l.loss.is_none() {
+                    l.loss = Some(LinkLoss::BeaconLoss);
+                }
+            }
+        }
+        let probe = self
+            .link
+            .as_ref()
+            .is_some_and(|l| l.connection_poll && l.assoc && l.loss.is_none());
+        if !probe {
+            return;
+        }
+        let mut lost = true;
+        for _ in 0..timeout::CONNECTION_PROBE_TRIES {
+            match self.dp.probe_ap(timeout::CONNECTION_PROBE_WAIT).await {
+                Ok(status) if status.acked => {
+                    // ieee80211_sta_tx_notify: probe_send_count = 0 →
+                    // ieee80211_reset_ap_probe.
+                    lost = false;
+                    break;
+                }
+                // nullfunc_failed: try again until max_nullfunc_tries.
+                Ok(_) => {}
+                // "Failed to send nullfunc to AP %pM after %dms,
+                // disconnecting" (no TX status at probe_timeout).
+                Err(_) => break,
+            }
+        }
+        if let Some(l) = self.link.as_mut() {
+            l.connection_poll = false;
+            if lost && l.loss.is_none() {
+                l.loss = Some(LinkLoss::ProbeFailed);
+            }
+        }
     }
 
     /// `wpa_sm_deauthenticate(sm, WLAN_REASON_UNSPECIFIED)`: the link is
@@ -4329,13 +4403,30 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 }
             }
             WmiEvent::Roam(r) if r.reason == WMI_ROAM_REASON_BEACON_MISS => {
+                // ath11k_mac_handle_beacon_miss_iter: only the named vdev,
+                // and only while it is up.
                 let up = self
                     .vif
                     .as_ref()
                     .is_some_and(|v| v.vdev_id == r.vdev_id && v.is_up);
                 let now = self.wmi.now_ms();
+                // ieee80211_mgd_probe_ap returns early while a hardware scan
+                // is running (`local->scanning`); ath11k's remain-on-channel
+                // is not a mac80211 scan.
+                let scanning = self.scan.state != ScanState::Idle && self.scan.roc.is_none();
                 if let (true, Some(l)) = (up, self.link.as_mut()) {
-                    l.conn_loss_deadline = Some(now + timeout::CONNECTION_LOSS as u64);
+                    // ieee80211_beacon_loss → ieee80211_mgd_probe_ap(sdata,
+                    // true): CQM beacon-loss notification, then the AP probe
+                    // (a poll already in progress is not restarted).
+                    if l.assoc && !scanning {
+                        self.pending.cqm_beacon_loss = true;
+                        l.connection_poll = true;
+                    }
+                    // ieee80211_queue_delayed_work(connection_loss_work,
+                    // ATH11K_CONNECTION_LOSS_HZ) leaves a pending work's
+                    // expiry unchanged.
+                    l.conn_loss_deadline
+                        .get_or_insert(now + timeout::CONNECTION_LOSS as u64);
                 }
             }
             WmiEvent::PdevBssChanInfo(info) if self.pdev_event_ours(info.pdev_id) => {
@@ -9529,10 +9620,13 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     let mut ours = false;
                     if let Some(l) = self.link.as_mut() {
                         if hdr.bssid == l.bss.bssid {
-                            // ath11k_mac_handle_beacon: cancel connection_loss_work,
+                            // ath11k_mac_handle_beacon: cancel connection_loss_work;
+                            // ieee80211_rx_mgmt_beacon: "cancelling AP probe due
+                            // to a received beacon" (ieee80211_reset_ap_probe);
                             // and refresh the associated cfg80211 BSS's
                             // beacon IEs before CSA/TPE consumers inspect it.
                             l.conn_loss_deadline = None;
+                            l.connection_poll = false;
                             l.have_beacon = true;
                             l.last_signal = Some(st.signal);
                             l.bss.capability = b.capability;
@@ -10638,6 +10732,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 .as_deref()
                 .is_some_and(|b| frame::find_elem(b, eid::TIM).is_some()),
             conn_loss_deadline: None,
+            connection_poll: false,
             loss: None,
             wmm: ies.wmm_used,
             wmm_last_param_set: None,

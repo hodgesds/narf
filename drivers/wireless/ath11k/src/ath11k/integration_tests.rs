@@ -3002,9 +3002,10 @@ fn smoke_ath11k_int_disconnect_reason() -> TestResult {
             "deauth to another DA ignored"
         );
 
-        // Beacon loss: WMI_ROAM BEACON_MISS, no beacon for 3 s, and the AP
-        // is gone: the directed Null probes of ieee80211_mgd_probe_ap go
-        // unacknowledged (an ACK would keep the connection).
+        // Beacon loss: WMI_ROAM BEACON_MISS and the AP is gone: the directed
+        // Null probes ieee80211_mgd_probe_ap sends at once go unacknowledged,
+        // so ieee80211_sta_connection_lost(.., 4, tx = false) disconnects
+        // without waiting for ath11k's 3 s connection_loss_work.
         u.dev.st.borrow_mut().tx_rel = TxRel::Tqm {
             reason: super::dp_ring::tqm::CMD_REMOVE_TX,
             peer: AP_PEER_ID as u32,
@@ -3035,8 +3036,8 @@ fn smoke_ath11k_int_disconnect_reason() -> TestResult {
                 .world
                 .mgmt
                 .last()
-                .is_some_and(|f| f[0] == 0xc0 && f[24..26] == [4, 0]),
-            "Deauthentication reason 4 sent"
+                .is_some_and(|f| f[0] != 0xc0),
+            "no Deauthentication after a failed AP probe (tx = false)"
         );
         Ok(())
     })

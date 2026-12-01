@@ -937,12 +937,17 @@ Vec<BssInfo>` / `hw_scan(ssids, freqs, random_mac, colocated_6ghz)`
 (`ath11k_mac_op_hw_scan`,
 `ath11k_start_scan`, scan event state machine, timeout work, cfg80211
 BSS table), `associate(&AssociateRequest)` / `connect`, `disassociate()`,
-`poll() -> Option<LinkLoss>` (dispatch events: kickout, beacon miss →
-3 s deadline → up to two 500 ms requested-status Null / QoS Null probes;
-an ACK cancels the deadline, two no-ACK results cause connection loss —
-this is NARF's policy, not Linux's: ath11k probes at once through
-`ieee80211_beacon_loss` and its `connection_loss_work` disconnects 3 s
-after the miss unless a beacon arrives, ACKed probes or not;
+`poll() -> Option<LinkLoss>` (dispatch events: kickout; beacon miss,
+ported from `ath11k_mac_handle_beacon_miss_iter`: unless a hardware scan
+is running, `ieee80211_beacon_loss` → `ieee80211_mgd_probe_ap` raises a
+CQM beacon-loss notification (`Mac::take_cqm_beacon_loss`) and probes the
+AP in the same poll with up to two 500 ms requested-status Null / QoS Null
+frames — an ACK ends the poll, two NACKs or a missing TX status are
+`LinkLoss::ProbeFailed` (reason 4, no Deauthentication transmitted); in
+parallel `connection_loss_work` disconnects unconditionally 3 s after the
+first miss (`LinkLoss::BeaconLoss`: Deauthentication reason 4, BSS
+unlinked) unless a beacon from the BSSID arrives first — an ACKed probe
+does not cancel it, and a later miss does not extend it;
 deauth / disassoc RX, 11d new country, regulatory updates — a new
 regd reaches the wiphy at once, and on a started pdev its
 WMI_SCAN_CHAN_LIST waits, as `ath11k_regd_update_chan_list_work` does,

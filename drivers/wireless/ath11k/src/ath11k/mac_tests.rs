@@ -4654,15 +4654,47 @@ fn smoke_ath11k_mac_link_loss() -> TestResult {
             "same teardown as disassociate"
         );
 
-        // Beacon miss: ROAM(BEACON_MISS) arms 3 s; a beacon cancels it.
+        // Beacon miss (ath11k_mac_handle_beacon_miss_iter, mac.c:1759-1782):
+        // ieee80211_beacon_loss probes the AP at once and connection_loss_work
+        // is armed for ATH11K_CONNECTION_LOSS_HZ = 3 s (core.h:50).
+        let nullfuncs = |w: &Shared| {
+            w.lock()
+                .dp_calls
+                .iter()
+                .filter(|&&c| c == "nullfunc")
+                .count()
+        };
+        let roam_ev = |vdev: u32, reason: u32| {
+            event(
+                WMI_ROAM_EVENTID,
+                &[tlv(WMI_TAG_ROAM_EVENT, &le(&[vdev, reason, 0]))],
+            )
+        };
         let (mut m, w) = open_ap_mac();
         block(m.connect(&open_req())).unwrap();
-        let roam = event(
-            WMI_ROAM_EVENTID,
-            &[tlv(WMI_TAG_ROAM_EVENT, &le(&[0, 2, 0]))],
+        // A miss on another vdev is not ours: no probe, no CQM, no timer.
+        w.lock().events.push_back(roam_ev(1, 2));
+        ensure!(block(m.poll()).is_none(), "foreign vdev");
+        ensure!(
+            nullfuncs(&w) == 0 && !m.take_cqm_beacon_loss(),
+            "other vdev's beacon miss ignored"
         );
-        w.lock().events.push_back(roam.clone());
-        ensure!(block(m.poll()).is_none(), "armed");
+        // WMI_ROAM_REASON_BETTER_AP (1) is "not implemented" in Linux.
+        w.lock().events.push_back(roam_ev(0, 1));
+        w.lock().now += 5000;
+        ensure!(
+            block(m.poll()).is_none() && nullfuncs(&w) == 0,
+            "BETTER_AP ignored"
+        );
+        // ROAM(BEACON_MISS): the first directed Null goes out in the same
+        // poll, without waiting the 3 s (the old NARF delay), and
+        // ieee80211_mgd_probe_ap(sdata, true) raises the CQM beacon loss.
+        w.lock().events.push_back(roam_ev(0, 2));
+        ensure!(block(m.poll()).is_none(), "ACKed probe keeps the link");
+        ensure!(nullfuncs(&w) == 1, "AP probed immediately, one ACKed Null");
+        ensure!(m.take_cqm_beacon_loss(), "CQM beacon-loss notification");
+        ensure!(!m.take_cqm_beacon_loss(), "notification drained once");
+        // A beacon from the BSSID cancels connection_loss_work.
         w.lock().now += 1000;
         w.lock().events.push_back(mgmt_rx_event(
             6,
@@ -4676,56 +4708,78 @@ fn smoke_ath11k_mac_link_loss() -> TestResult {
             block(m.poll()).is_none() && m.connected_bssid().is_some(),
             "beacon cancels connection loss"
         );
-        // Better-AP reason is ignored.
-        w.lock().events.push_back(event(
-            WMI_ROAM_EVENTID,
-            &[tlv(WMI_TAG_ROAM_EVENT, &le(&[0, 1, 0]))],
-        ));
-        w.lock().now += 5000;
-        ensure!(block(m.poll()).is_none(), "BETTER_AP ignored");
-        // Beacon miss with silence for 3 s: mac80211 probes with a
-        // directed QoS Null and an ACK proves the AP is still alive.
-        w.lock().events.push_back(roam);
-        ensure!(block(m.poll()).is_none(), "armed again");
-        w.lock().now += 2999;
-        ensure!(block(m.poll()).is_none(), "not yet");
+        ensure!(nullfuncs(&w) == 1, "no further probe after the beacon");
+        // An ACKed probe does NOT cancel connection_loss_work ("Firmware
+        // doesn't report beacon loss events repeatedly"): with no beacon
+        // the link is lost at exactly 3 s. A second miss inside the window
+        // leaves the queued delayed work's expiry unchanged.
+        let bss_cached = |m: &TestMac| m.bss_table().iter().any(|b| b.bssid == BSSID);
+        ensure!(bss_cached(&m), "BSS cached before the loss");
+        w.lock().mgmt.clear();
+        w.lock().events.push_back(roam_ev(0, 2));
+        ensure!(block(m.poll()).is_none(), "armed");
+        w.lock().now += 2000;
+        w.lock().events.push_back(roam_ev(0, 2));
+        ensure!(block(m.poll()).is_none(), "second miss, still associated");
+        ensure!(nullfuncs(&w) == 3, "each miss is probed, each ACKed");
+        w.lock().now += 999;
+        ensure!(block(m.poll()).is_none(), "2999 ms: not yet");
         w.lock().now += 1;
+        let (l, err, detail) = latched(|| block(m.poll()));
         ensure!(
-            block(m.poll()).is_none() && m.connected_bssid().is_some(),
-            "nullfunc ACK preserves association"
-        );
-        ensure!(
-            w.lock()
-                .dp_calls
-                .iter()
-                .filter(|&&c| c == "nullfunc")
-                .count()
-                == 1,
-            "one successful nullfunc probe"
-        );
-
-        // Two no-ACK probes are the mac80211 `max_nullfunc_tries` limit;
-        // only then does the existing ath11k connection-loss teardown run.
-        set_cfg(&w, |c| c.nullfunc_ack = false);
-        w.lock().events.push_back(event(
-            WMI_ROAM_EVENTID,
-            &[tlv(WMI_TAG_ROAM_EVENT, &le(&[0, 2, 0]))],
-        ));
-        ensure!(block(m.poll()).is_none(), "armed after ACK");
-        w.lock().now += 3000;
-        let (l, err, _) = latched(|| block(m.poll()));
-        ensure!(
-            l == Some(LinkLoss::BeaconLoss)
-                && err == step::LINK_BEACON_LOSS
-                && w.lock()
-                    .dp_calls
-                    .iter()
-                    .filter(|&&c| c == "nullfunc")
-                    .count()
-                    == 3,
-            "two no-ACK nullfunc probes cause beacon loss"
+            l == Some(LinkLoss::BeaconLoss) && err == step::LINK_BEACON_LOSS && detail == 0,
+            "connection loss at 3 s despite the ACKed probe"
         );
         ensure!(m.link().is_none(), "disconnected");
+        ensure!(
+            w.lock().mgmt.last() == Some(&frame::build_deauth(&OWN, &BSSID, 4)),
+            "__ieee80211_disconnect sends deauth reason 4"
+        );
+        ensure!(
+            !bss_cached(&m),
+            "__ieee80211_disconnect unlinks the BSS (cfg80211_unlink_bss)"
+        );
+        ensure!(
+            m.take_disconnect()
+                == Some(Disconnect {
+                    reason: 4,
+                    from_ap: false,
+                    deauth: true,
+                    bssid: BSSID,
+                }),
+            "locally generated deauth reported"
+        );
+
+        // Two unacknowledged Nulls are mac80211's max_nullfunc_tries (2):
+        // ieee80211_sta_connection_lost(.., 4, tx = false) right away,
+        // without waiting for connection_loss_work and without a deauth.
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        set_cfg(&w, |c| c.nullfunc_ack = false);
+        w.lock().mgmt.clear();
+        w.lock().events.push_back(roam_ev(0, 2));
+        let (l, err, detail) = latched(|| block(m.poll()));
+        ensure!(
+            l == Some(LinkLoss::ProbeFailed) && err == step::LINK_BEACON_LOSS && detail == 1,
+            "two NACKed probes lose the connection immediately"
+        );
+        ensure!(nullfuncs(&w) == 2, "exactly max_nullfunc_tries probes");
+        ensure!(m.link().is_none(), "disconnected");
+        ensure!(w.lock().mgmt.is_empty(), "no deauth on a failed probe");
+        ensure!(
+            bss_cached(&m),
+            "the BSS stays cached (no __ieee80211_disconnect)"
+        );
+        ensure!(
+            m.take_disconnect()
+                == Some(Disconnect {
+                    reason: 4,
+                    from_ap: false,
+                    deauth: true,
+                    bssid: BSSID,
+                }),
+            "reason 4 reported as a local deauth"
+        );
 
         // Deauthentication from the AP: no deauth sent back.
         let (mut m, w) = open_ap_mac();
