@@ -878,7 +878,9 @@ blocking a generic-netlink syscall for Linux's three-second WMI wait.
 `cfg_{tx,rx}_chainmask`: an accepted `SET_WIPHY` pair rebuilds local
 HT/VHT/HE stream maps, programs `WMI_PDEV_PARAM_{TX,RX}_CHAIN_MASK` once on
 the live physical pdev, and is replayed before every later vdev creation or
-recovery start. `configure_rts_threshold` / `set_rts_threshold` retain
+recovery start. In `start` the pair is `__ath11k_set_antenna` with its result
+ignored, as `ath11k_mac_op_start` does: a TX-mask send failure warns and
+skips the RX mask, an RX failure warns, and the start continues. `configure_rts_threshold` / `set_rts_threshold` retain
 `WMI_VDEV_PARAM_RTS_THRESHOLD`, apply it to a live vdev, and make every
 sibling vdev worker converge to the new value. The native fragmentation
 threshold operation remains intentionally unsupported, matching Linux
@@ -1243,7 +1245,7 @@ singleton hysteresis or the moving low/high range before
 - Physical `SET_WIPHY`: GET_WIPHY exposes current and available TX/RX chain
   masks plus the retained RTS threshold. A full TX/RX chain-mask pair is
   normalized by nl80211 (all ones means all available chains); the runtime
-  shares it between the four supported-family vdevs so the first active worker sends
+  shares it between the three supported-family vdevs so the first active worker sends
   the pdev WMI update while every MAC rebuilds its host capability maps. RTS
   updates are sent to each live vdev and retained for the initial
   `VDEV_CREATE` sequence and recovery. Fragment-threshold input below 256 is

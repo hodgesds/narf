@@ -384,6 +384,9 @@ pub(super) struct World {
     pub(super) done_descs: Vec<u32>,
     pub(super) eapol_rx: VecDeque<Vec<u8>>,
     pub(super) rng_error: bool,
+    /// Sends of these exact commands fail with the errno (and are not
+    /// recorded in `sent`): a WMI send error such as a credit timeout.
+    pub(super) send_fail: Vec<(WmiCmd, i32)>,
     pub(super) rng_calls: u32,
     pub(super) eth_tx: Vec<Vec<u8>>,
     pub(super) ap: Ap,
@@ -767,6 +770,9 @@ impl World {
 impl WmiPort for FakeWmi {
     fn send(&self, cmd: WmiCmd) -> impl Future<Output = Result<(), i32>> + Send {
         let mut w = self.0.lock();
+        if let Some(&(_, e)) = w.send_fail.iter().find(|(c, _)| *c == cmd) {
+            return core::future::ready(Err(e));
+        }
         w.on_cmd(&cmd);
         w.sent.push(cmd);
         core::future::ready(Ok(()))
@@ -4522,6 +4528,73 @@ fn smoke_ath11k_mac_country_resent_after_rebuild() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_mac_country_resent_after_rebuild
+);
+
+/// F-INIT-02: `ath11k_mac_op_start` ignores `__ath11k_set_antenna`'s
+/// result (mac.c:6698). A TX chain-mask failure warns and skips the RX
+/// mask (mac.c:6095-6101), an RX failure warns (6105-6111); the start
+/// goes on with the channel list, LRO and idle PS, and nothing latches.
+/// Every other pdev parameter failure still fails the start (`goto err`).
+fn smoke_ath11k_mac_start_ignores_chain_mask_failure() -> TestResult {
+    run(|| {
+        let reg = us_reg(false);
+        // TX fails (-ETIMEDOUT from a credit wait, say): RX not sent.
+        let tx = pdev(WMI_PDEV_PARAM_TX_CHAIN_MASK, 3);
+        let rx = pdev(WMI_PDEV_PARAM_RX_CHAIN_MASK, 3);
+        let ((r, sent, exp), err, _) = latched(|| {
+            let (mut m, w) = new_mac(default_caps(), Some(&reg), FwCfg::default());
+            w.lock().send_fail.push((tx.clone(), errno::ETIMEDOUT));
+            let r = block(m.start());
+            let exp: Vec<WmiCmd> = exp_start(&m, &SEEDS)
+                .into_iter()
+                .filter(|c| *c != tx && *c != rx)
+                .collect();
+            (r, take_sent(&w), exp)
+        });
+        ensure!(
+            r.is_ok() && err == 0,
+            "TX chain mask failure: start goes on"
+        );
+        ensure!(
+            same_cmds(&sent, &exp),
+            "no RX chain mask after TX failed; rest of start unchanged"
+        );
+        // RX fails: TX was sent, start goes on.
+        let ((r, sent, exp), err, _) = latched(|| {
+            let (mut m, w) = new_mac(default_caps(), Some(&reg), FwCfg::default());
+            w.lock().send_fail.push((rx.clone(), errno::ETIMEDOUT));
+            let r = block(m.start());
+            let exp: Vec<WmiCmd> = exp_start(&m, &SEEDS)
+                .into_iter()
+                .filter(|c| *c != rx)
+                .collect();
+            (r, take_sent(&w), exp)
+        });
+        ensure!(
+            r.is_ok() && err == 0,
+            "RX chain mask failure: start goes on"
+        );
+        ensure!(same_cmds(&sent, &exp), "TX sent, RX dropped");
+        // Negative: MESH_MCAST_ENABLE (just before) still aborts.
+        let (r, err, _) = latched(|| {
+            let (mut m, w) = new_mac(default_caps(), Some(&reg), FwCfg::default());
+            w.lock()
+                .send_fail
+                .push((pdev(WMI_PDEV_PARAM_MESH_MCAST_ENABLE, 1), errno::ETIMEDOUT));
+            let r = block(m.start());
+            (r, m.is_started())
+        });
+        ensure!(
+            matches!(r, (Err(e), false) if e.errno == errno::ETIMEDOUT)
+                && err == step::START_PDEV_PARAM,
+            "other pdev params still fail the start"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_start_ignores_chain_mask_failure
 );
 
 /// Unused helper kept for symmetry with the wiphy type in signatures.

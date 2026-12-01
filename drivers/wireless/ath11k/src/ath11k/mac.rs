@@ -5206,10 +5206,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             return fail(step::START_DP, 1, e, "ppdu stats req");
         }
         self.pdev_param(WMI_PDEV_PARAM_MESH_MCAST_ENABLE, 1).await?;
-        // __ath11k_set_antenna(ar, cfg_tx_chainmask, cfg_rx_chainmask)
+        // __ath11k_set_antenna(ar, cfg_tx_chainmask, cfg_rx_chainmask),
+        // whose result ath11k_mac_op_start ignores (mac.c:6698).
         let (tx, rx) = (self.cfg_tx_chain_mask, self.cfg_rx_chain_mask);
-        self.pdev_param(WMI_PDEV_PARAM_TX_CHAIN_MASK, tx).await?;
-        self.pdev_param(WMI_PDEV_PARAM_RX_CHAIN_MASK, rx).await?;
+        self.start_chain_masks(tx, rx).await;
         // ath11k_reg_update_chan_list(ar, false): the return value is
         // ignored by ath11k_mac_op_start.
         let _ = self.send_chan_list().await;
@@ -5240,6 +5240,30 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             self.pdev_param(WMI_PDEV_PARAM_IDLE_PS_CONFIG, 1).await?;
         }
         Ok(())
+    }
+
+    /// `__ath11k_set_antenna`'s firmware half during `ath11k_mac_op_start`
+    /// (mac.c:6095-6111): a TX chain-mask failure is warned and skips the
+    /// RX mask, an RX failure is warned; neither fails the start, since
+    /// the caller drops the result. Not latched: Linux only warns.
+    async fn start_chain_masks(&mut self, tx: u32, rx: u32) {
+        for (id, mask, which) in [
+            (WMI_PDEV_PARAM_TX_CHAIN_MASK, tx, "tx"),
+            (WMI_PDEV_PARAM_RX_CHAIN_MASK, rx, "rx"),
+        ] {
+            let c = pdev_set_param_cmd(id, mask, self.caps.pdev_id);
+            if let Err(e) = self.wmi.send(c).await {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    crate::ath11k::platform::Console,
+                    "  ath11k: mac: failed to set {}-chainmask: -{}, req {:#x}",
+                    which,
+                    e,
+                    mask
+                );
+                return;
+            }
+        }
     }
 
     /// Join a pdev already started by a sibling virtual interface.  This
