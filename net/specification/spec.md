@@ -509,6 +509,13 @@ pub fn tx_ring(iface: &Cap<NetIface, Tx>, queue: u16) -> Ring<Frame>;
 - Resolved interface snapshots retain references to their TX recyclers. The
   routing/TCP fast path acquires from that snapshot, not by taking the global
   interface-registry lock once per packet.
+- Per-queue RX publication (`Interface::rx_queue_ring(q) -> Option<&Lock<
+  Option<Consumer<Frame, RX_RING_N>>>>`, Linux: one NAPI context per vector,
+  `skb_record_rx_queue`): a consumer that takes queue `q`'s ring receives
+  that queue's frames only (`Frame::queue == q`), and they stop going to
+  `rx_ring()`; queues whose ring nobody took keep publishing on `rx_ring()`
+  with `Frame::queue` naming the queue, so existing `rx_ring()` consumers
+  are unchanged. The default is `None` (every queue on `rx_ring()`).
 
 The in-tree `Frame` owns a DMA buffer, payload offset and length. Its
 `tx_meta()` / `set_tx_meta(TxMeta)` and `rx_meta()` / `set_rx_meta(RxMeta)`

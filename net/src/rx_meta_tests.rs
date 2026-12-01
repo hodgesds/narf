@@ -396,3 +396,98 @@ fn smoke_rx_meta_xsk_queue_binding() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/rx-meta", smoke_rx_meta_xsk_queue_binding);
+
+/// `Interface::rx_queue_ring`: a device that publishes RX queue 1 on its
+/// own ring hands that consumer out through the registry; queues without
+/// one, and devices that publish every queue on `rx_ring` (the default),
+/// answer `None`.
+fn smoke_rx_meta_per_queue_ring_contract() -> TestResult {
+    use crate::{Consumer, Frame, Producer, RX_RING_N, TX_RING_N};
+    struct TwoQueues {
+        rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
+        tx: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
+        q1: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
+    }
+    impl crate::Interface for TwoQueues {
+        fn name(&self) -> &str {
+            "rxq.smoke-2q"
+        }
+        fn mac(&self) -> [u8; 6] {
+            [0x02, 0, 0, 0, 0x5d, 0x22]
+        }
+        fn mtu(&self) -> u32 {
+            1500
+        }
+        fn link_up(&self) -> bool {
+            true
+        }
+        fn rx_ring(&self) -> &IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>> {
+            &self.rx
+        }
+        fn tx_ring(&self) -> &IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>> {
+            &self.tx
+        }
+        fn num_rx_queues(&self) -> u16 {
+            2
+        }
+        fn rx_queue_ring(
+            &self,
+            q: u16,
+        ) -> Option<&IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>> {
+            (q == 1).then_some(&self.q1)
+        }
+    }
+    let authority = crate::bootstrap_authority();
+    if crate::registry()
+        .with_interface("rxq.smoke-2q", |_| ())
+        .is_none()
+    {
+        let (_p0, c0) = narf_ipc::channel::<Frame, RX_RING_N>();
+        let (t, _tc) = narf_ipc::channel::<Frame, TX_RING_N>();
+        let (_p1, c1) = narf_ipc::channel::<Frame, RX_RING_N>();
+        let dev = TwoQueues {
+            rx: IrqSafeSpinLock::new(Some(c0)),
+            tx: IrqSafeSpinLock::new(Some(t)),
+            q1: IrqSafeSpinLock::new(Some(c1)),
+        };
+        if crate::registry().register(&authority, dev).is_err() {
+            return TestResult::Fail("registration failed");
+        }
+    }
+    let took = crate::registry().with_interface("rxq.smoke-2q", |i| {
+        (
+            i.rx_queue_ring(0).is_some(),
+            i.rx_queue_ring(1)
+                .is_some_and(|r| r.lock().take().is_some()),
+            i.rx_ring().lock().is_some(),
+        )
+    });
+    if took != Some((false, true, true)) {
+        return TestResult::Fail("queue 1's ring was not handed out alone");
+    }
+    if crate::registry()
+        .with_interface("rxq.smoke-1q", |_| ())
+        .is_none()
+    {
+        let (t, _tc) = narf_ipc::channel::<Frame, TX_RING_N>();
+        let (_p, c) = narf_ipc::channel::<Frame, RX_RING_N>();
+        let nic = crate::virtio_net::VirtioNet::new(
+            alloc::string::String::from("rxq.smoke-1q"),
+            [0x02, 0, 0, 0, 0x5d, 0x23],
+            1500,
+            true,
+            t,
+            c,
+        );
+        if crate::registry().register(&authority, nic).is_err() {
+            return TestResult::Fail("single-queue registration failed");
+        }
+    }
+    if crate::registry().with_interface("rxq.smoke-1q", |i| i.rx_queue_ring(0).is_none())
+        != Some(true)
+    {
+        return TestResult::Fail("the default publishes a per-queue ring");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/rx-meta", smoke_rx_meta_per_queue_ring_contract);

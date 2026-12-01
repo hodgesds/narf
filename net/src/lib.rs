@@ -171,13 +171,13 @@ mod ipv6_e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod protocol_coverage_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod rx_meta_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod tcp_e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tcp_robust_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tcp_timer_e2e_tests;
-#[cfg(any(test, feature = "kernel-test"))]
-mod rx_meta_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -563,6 +563,19 @@ pub trait Interface: Send + Sync {
     /// the boot CPU with no dedicated vector (the single-queue case).
     fn queue_affinity(&self, _q: u16) -> crate::rss::QueueAffinity {
         crate::rss::QueueAffinity::default()
+    }
+    /// RX queue `q`'s own consumer half (Linux: one NAPI context per
+    /// vector, each skb tagged by `skb_record_rx_queue`). A consumer that
+    /// takes it receives queue `q`'s frames, each with [`Frame::queue`] =
+    /// `q`, and those frames no longer go to [`Interface::rx_ring`]; every
+    /// queue whose ring was not taken keeps publishing on `rx_ring`, so its
+    /// consumers are unchanged. `None` — the default — when the device has
+    /// no per-queue publication or `q` is not one of its RX queues.
+    fn rx_queue_ring(
+        &self,
+        _q: u16,
+    ) -> Option<&IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>> {
+        None
     }
 }
 
