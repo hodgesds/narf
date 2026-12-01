@@ -2791,6 +2791,81 @@ pub mod mac {
         }
     }
 
+    /// `CounterReset` (ResetCounterCommand).
+    pub const COUNTER_RESET: u32 = 0x1;
+    /// `CounterDump` (DumpCounterCommand).
+    pub const COUNTER_DUMP: u32 = 0x8;
+
+    /// `rtl8169_do_counters` (r8169_main.c:1915): point the chip at the
+    /// 64-byte tally buffer at bus address `phys` and issue `cmd`, then
+    /// wait up to 1000 x 10 µs for the command bits to clear. Returns
+    /// whether the command completed.
+    ///
+    /// # Safety
+    /// The caller owns the register window and `phys` names a 64-byte
+    /// aligned coherent buffer of at least 64 bytes.
+    pub unsafe fn do_counters<R: RegFile>(regs: &mut R, phys: u64, cmd: u32) -> bool {
+        let lo = phys as u32;
+        // SAFETY: forwarded contract.
+        unsafe {
+            regs.write32(COUNTER_ADDR_HIGH, (phys >> 32) as u32);
+            pci_commit(regs);
+            regs.write32(COUNTER_ADDR_LOW, lo);
+            regs.write32(COUNTER_ADDR_LOW, lo | cmd);
+        }
+        let r = &*regs;
+        // SAFETY: as above.
+        features::wait_us(10, 1000, || {
+            (unsafe { r.read32(COUNTER_ADDR_LOW) } & (COUNTER_RESET | COUNTER_DUMP)) == 0
+        })
+    }
+
+    /// `struct rtl8169_counters` (r8169_main.c), little-endian.
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Tally {
+        pub tx_packets: u64,
+        pub rx_packets: u64,
+        pub tx_errors: u64,
+        pub rx_errors: u32,
+        pub rx_missed: u16,
+        pub align_errors: u16,
+        pub tx_one_collision: u32,
+        pub tx_multi_collision: u32,
+        pub rx_unicast: u64,
+        pub rx_broadcast: u64,
+        pub rx_multicast: u32,
+        pub tx_aborted: u16,
+        pub tx_underrun: u16,
+    }
+
+    impl Tally {
+        /// Decode the 64-byte dump.
+        pub fn from_bytes(b: &[u8; 64]) -> Self {
+            let u64_at = |o: usize| {
+                let mut a = [0u8; 8];
+                a.copy_from_slice(&b[o..o + 8]);
+                u64::from_le_bytes(a)
+            };
+            let u32_at = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+            Self {
+                tx_packets: u64_at(0),
+                rx_packets: u64_at(8),
+                tx_errors: u64_at(16),
+                rx_errors: u32_at(24),
+                rx_missed: u16_at(28),
+                align_errors: u16_at(30),
+                tx_one_collision: u32_at(32),
+                tx_multi_collision: u32_at(36),
+                rx_unicast: u64_at(40),
+                rx_broadcast: u64_at(48),
+                rx_multicast: u32_at(56),
+                tx_aborted: u16_at(60),
+                tx_underrun: u16_at(62),
+            }
+        }
+    }
+
     /// One `struct ephy_info` row: `(offset, mask, bits)`.
     pub type EphyInfo = (u32, u16, u16);
 
@@ -4347,4 +4422,50 @@ mod mac_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_ver51_tx_lpi);
+
+    fn smoke_r8169_tally_counters() -> TestResult {
+        // rtl8169_do_counters: CounterAddrHigh, commit, CounterAddrLow =
+        // addr, then addr | cmd; the command bits self-clear.
+        let mut f = Fake8168::new(0x502);
+        // SAFETY: register model.
+        if !unsafe { mac::do_counters(&mut f, 0x0000_0001_2345_6000, mac::COUNTER_DUMP) } {
+            return TestResult::Fail("tally dump did not complete on a clearing chip");
+        }
+        let w = f.matching(|a| matches!(a, Access::Bar(0x10, 4, _) | Access::Bar(0x14, 4, _)));
+        if w != [
+            Access::Bar(0x14, 4, 0x0000_0001),
+            Access::Bar(0x10, 4, 0x2345_6000),
+            Access::Bar(0x10, 4, 0x2345_6008),
+        ] {
+            return TestResult::Fail("tally command sequence mismatch");
+        }
+        // struct rtl8169_counters layout: tx_packets @0, rx_packets @8,
+        // tx_errors @16, rx_errors @24 (u32), rx_missed @28 (u16),
+        // rx_multicast @56 (u32), tx_underrun @62 (u16).
+        let mut b = [0u8; 64];
+        b[0] = 5;
+        b[8] = 7;
+        b[24] = 2;
+        b[28] = 3;
+        b[56] = 9;
+        b[62] = 1;
+        let t = mac::Tally::from_bytes(&b);
+        if t.tx_packets != 5
+            || t.rx_packets != 7
+            || t.rx_errors != 2
+            || t.rx_missed != 3
+            || t.rx_multicast != 9
+            || t.tx_underrun != 1
+        {
+            return TestResult::Fail("tally layout mismatch");
+        }
+        // A command that never completes is reported, not hung.
+        let mut stuck = crate::features::RegLog::new();
+        // SAFETY: RegLog.
+        if unsafe { mac::do_counters(&mut stuck, 0x1000, mac::COUNTER_RESET) } {
+            return TestResult::Fail("tally reported completion with the command stuck");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_tally_counters);
 }

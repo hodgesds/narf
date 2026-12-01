@@ -457,6 +457,8 @@ pub struct RtlNic {
     tx_epoch: AtomicU64,
     /// RX descriptor ring DMA buffer (`RING_LEN * 16` bytes).
     rx_ring: DmaBuffer,
+    /// The tally-counter dump buffer (`tp->counters`, 64 bytes).
+    counters: DmaBuffer,
     /// One DMA buffer per RX descriptor. Kept alive for the lifetime
     /// of the driver — descriptor `i` always points at `rx_pool[i]`.
     rx_pool: alloc::vec::Vec<DmaBuffer>,
@@ -487,6 +489,8 @@ pub struct RtlNic {
     rx_mode: IrqSafeSpinLock<crate::rtl8168::mac::RxMode>,
     /// Set once the asynchronous open (`rtl8169_up`) has completed.
     up: AtomicBool,
+    /// `tp->tc_offset.inited`: the tally counters were reset at open.
+    counters_inited: AtomicBool,
     /// `netdev_warn_once` latch for "ASPM disabled on Tx timeout".
     aspm_off_logged: AtomicBool,
     /// Pause / Asym_Pause still advertised: `rtl_jumbo_config` drops
@@ -643,10 +647,12 @@ impl RtlNic {
             );
         }
 
+        let counters = alloc_coherent(64, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?;
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
 
         let rtl = Arc::new(Self {
+            counters,
             mmio,
             tx_ring,
             tx_pool,
@@ -673,6 +679,7 @@ impl RtlNic {
             aspm_manageable: AtomicBool::new(aspm_manageable),
             rx_mode: IrqSafeSpinLock::new(default_rx_mode(ver)),
             up: AtomicBool::new(false),
+            counters_inited: AtomicBool::new(false),
             aspm_off_logged: AtomicBool::new(false),
             pause_adv: AtomicBool::new(true),
             pump_halves: IrqSafeSpinLock::new(Some((rx_prod, tx_cons))),
@@ -819,6 +826,18 @@ impl RtlNic {
             }
         }
         self.reset_work().await?;
+        // rtl8169_init_counter_offsets: VER_19+ reset the tally counters
+        // at first open.
+        if ver >= 19 && !self.counters_inited.swap(true, Ordering::AcqRel) {
+            // SAFETY: as above; `counters` is a coherent 64-byte buffer.
+            let _ = unsafe {
+                crate::rtl8168::mac::do_counters(
+                    &mut regs,
+                    self.counters.dma_addr().raw(),
+                    crate::rtl8168::mac::COUNTER_RESET,
+                )
+            };
+        }
         // phy_start: autoneg with phylib's advertisement.
         if gphy {
             self.config_aneg();
@@ -933,6 +952,37 @@ impl RtlNic {
             let on = gphy::eee_active(adv, lp, sample.speed_mbps.unwrap_or(0), full);
             crate::rtl8168::mac::enable_tx_lpi(&mut regs, ver, on);
         }
+    }
+
+    /// `rtl8169_update_counters` (r8169_main.c:1928): dump the hardware
+    /// tally counters — only while the receiver is enabled and the chip
+    /// answers ("Some chips are unable to dump tally counters when the
+    /// receiver is disabled. If 0xff chip may be in a PCI power-save
+    /// state."). `None` when no dump was taken.
+    pub fn tally(&self) -> Option<crate::rtl8168::mac::Tally> {
+        // SAFETY: identity-mapped MMIO.
+        let cmd = unsafe { self.mmio.read8(REG_CR) };
+        if cmd & CR_RE == 0 || cmd == 0xff {
+            return None;
+        }
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2; `counters` is coherent.
+        let ok = unsafe {
+            crate::rtl8168::mac::do_counters(
+                &mut regs,
+                self.counters.dma_addr().raw(),
+                crate::rtl8168::mac::COUNTER_DUMP,
+            )
+        };
+        if !ok {
+            return None;
+        }
+        let mut b = [0u8; 64];
+        // SAFETY: coherent 64-byte buffer the chip just wrote.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.counters.cpu_ptr::<u8>(), b.as_mut_ptr(), 64)
+        };
+        Some(crate::rtl8168::mac::Tally::from_bytes(&b))
     }
 
     /// The bound interrupt vector, if MSI-X came up.
@@ -2604,6 +2654,7 @@ mod tests {
             let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
             let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
             let device = RtlNic {
+                counters: alloc_coherent(64, DomainId::DRIVER_0).unwrap(),
                 mmio: csr,
                 tx_ring,
                 tx_pool,
@@ -2630,6 +2681,7 @@ mod tests {
                 aspm_manageable: AtomicBool::new(false),
                 rx_mode: IrqSafeSpinLock::new(super::default_rx_mode(0)),
                 up: AtomicBool::new(true),
+                counters_inited: AtomicBool::new(false),
                 aspm_off_logged: AtomicBool::new(false),
                 pause_adv: AtomicBool::new(true),
                 pump_halves: IrqSafeSpinLock::new(None),
