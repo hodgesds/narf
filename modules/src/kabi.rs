@@ -1132,6 +1132,194 @@ kernel_abi! {
         narf_bus::module_netif_rx(owner, dev, ifindex, frame)
     }
 
+    /// Copy the kernel's name of this module's interface (`eth%d` as
+    /// registered) into `out` and write its length through `out_len`.
+    /// `-ENOBUFS` with the needed length when `cap` is short; `-EINVAL` for a
+    /// foreign ifindex.
+    ///
+    /// # Safety
+    /// `out` names `cap` writable bytes (or is null with `cap == 0`);
+    /// `out_len` names writable `usize` storage.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_name(dev: u64, ifindex: u32, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
+        if out_len.is_null() || (out.is_null() && cap != 0) {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        let name = match crate::kabi_net::netif_name(owner, dev, ifindex) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        // SAFETY: non-null; the module promises writable storage.
+        unsafe { out_len.write(name.len()) };
+        if name.len() > cap {
+            return -105;
+        }
+        // SAFETY: `out` names `cap >= name.len()` writable bytes.
+        unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), out, name.len()) };
+        0
+    }
+
+    /// [`narf_netif_rx`] with the skb fields the driver's RX clean set:
+    /// `queue` (`skb_record_rx_queue`, `u32::MAX` none), `vlan` (bit 16 a
+    /// hardware-stripped tag, low 16 bits its TCI), `csum` (bit 0 / bit 1
+    /// the L3 / L4 verdict, bits 4..7 the `CHECKSUM_UNNECESSARY` level + 1,
+    /// bits 16..31 `gro_segs`), `hash` and `hash_type` (`skb_set_hash`: 0
+    /// none, 1 L2, 2 L3, 3 L4) and the hardware timestamp (`u64::MAX`
+    /// none). The frame is borrowed for the call, as for `narf_netif_rx`.
+    ///
+    /// # Safety
+    /// `frame` names `len` writable bytes for the duration of the call.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_rx_meta(
+        dev: u64,
+        ifindex: u32,
+        frame: *mut u8,
+        len: usize,
+        queue: u32,
+        vlan: u32,
+        csum: u32,
+        hash: u32,
+        hash_type: u32,
+        timestamp_ns: u64,
+    ) -> i32 {
+        if frame.is_null() || len == 0 || len > u16::MAX as usize {
+            return -22;
+        }
+        // SAFETY: the module promises this writable range; the stack borrows
+        // it only synchronously.
+        let frame = unsafe { core::slice::from_raw_parts_mut(frame, len) };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_net::netif_rx_meta(owner, dev, ifindex, frame, queue, vlan, csum, hash, hash_type, timestamp_ns)
+    }
+
+    /// Publish carrier with the link facts `ethtool` reports: speed in
+    /// Mbit/s (0 unknown) and duplex (0 unknown, 1 half, 2 full).
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_link_info(dev: u64, ifindex: u32, carrier: u32, speed_mbps: u32, duplex: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_net::set_link_info(owner, dev, ifindex, carrier, speed_mbps, duplex)
+    }
+
+    /// Advertise the frame-contract offloads: `flags` bit 0 TX checksum,
+    /// bit 1 RX checksum, bit 2 VLAN insertion, and the largest TSO frame.
+    /// TX offloads need [`narf_netif_set_tx_meta_callback`] first
+    /// (`-EOPNOTSUPP` otherwise).
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_offloads(dev: u64, ifindex: u32, flags: u32, max_tso_bytes: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_net::set_offloads(owner, dev, ifindex, flags, max_tso_bytes)
+    }
+
+    /// Publish the driver's own `NETIF_F_*` bits (`hw_features`,
+    /// `features`) outside the frame contract, for `ethtool -k`.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_hw_features(dev: u64, ifindex: u32, hw_features: u64, features: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_net::set_hw_features(owner, dev, ifindex, hw_features, features)
+    }
+
+    /// Set the interface's administrative state (`IFF_UP`) from the driver:
+    /// a `dev_open` / `dev_close` it runs itself, or a failed open taken
+    /// back down. `up` must be 0 or 1.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_admin(dev: u64, ifindex: u32, up: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_net::set_admin(owner, dev, ifindex, up)
+    }
+
+    /// Replace the interface's transmit callback with
+    /// `extern "C" fn(dev, frame, len, meta: u64) -> i32`, which also
+    /// receives the frame's offload requests (`meta`: bits 0..1 L4
+    /// checksum 0 none / 1 TCP / 2 UDP / 3 SCTP, bit 2 `more`, bits 16..31
+    /// TSO MSS, bit 32 a VLAN tag to insert, bits 48..63 its TCI).
+    ///
+    /// # Safety
+    /// `callback` has that signature and stays mapped until device teardown.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_tx_meta_callback(dev: u64, ifindex: u32, callback: usize) -> i32 {
+        if callback == 0 {
+            return -22;
+        }
+        // SAFETY: the module supplies the documented C callback address and
+        // device teardown removes it before its text is unmapped.
+        let callback: narf_bus::ModuleTxMetaFn = unsafe { core::mem::transmute(callback) };
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::driver_match::module_netif_set_tx_meta_callback(owner, dev, ifindex, callback)
+    }
+
+    /// `num_online_cpus()`.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    fn narf_cpu_count() -> u32 {
+        narf_lib::smp::online_count()
+    }
+
+    /// `smp_processor_id()` of the calling upcall.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    fn narf_current_cpu() -> u32 {
+        narf_lib::percpu::current_cpu() as u32
+    }
+
+    /// Register the module's `dev_pm_ops` for its PCI function behind the
+    /// PCI bus PM layer: `callback(cookie, phase)` (1 suspend, 2 resume,
+    /// 3 freeze, 4 thaw, 5 poweroff, 6 restore; 0 success, `-EBUSY` busy)
+    /// runs in the module's domain from the system PM path. Named after
+    /// interface `ifindex` (0: none). `-EBUSY` when already registered.
+    ///
+    /// # Safety
+    /// `callback` is an `extern "C" fn(u64, u32) -> i32` that stays mapped
+    /// until the registration is withdrawn (unload withdraws it).
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_pm_register(dev: u64, ifindex: u32, callback: usize, cookie: u64) -> i32 {
+        if callback == 0 {
+            return -22;
+        }
+        // SAFETY: the module supplies the documented C callback address; the
+        // context-retirement hook withdraws it before module text goes.
+        let callback: crate::kabi_net::ModulePmFn = unsafe { core::mem::transmute(callback) };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_net::pm_register(owner, dev, ifindex, callback, cookie)
+    }
+
+    /// One PCI PM operation on the registered function: `op` 1
+    /// `pci_set_power_state(arg: 0 D0 .. 3 D3hot, 4 D3cold)`, 2
+    /// `pci_restore_state`, 3 `pci_wake_from_d3(arg)`, 4
+    /// `device_set_wakeup_enable(arg)`, 5 `pci_save_state`.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_pm_op(dev: u64, op: u32, arg: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_net::pm_op(owner, dev, op, arg)
+    }
+
+    /// Withdraw [`narf_pci_pm_register`]'s registration.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_pm_unregister(dev: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_net::pm_unregister(owner, dev)
+    }
+
     /// Administrative state of this module's own device/interface, as one
     /// flags word: bit 0 link-up, bit 1 carrier, bit 2 radiotap link layer.
     /// A module's service pass reads it to learn admin-UP/DOWN — the

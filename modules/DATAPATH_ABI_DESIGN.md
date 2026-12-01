@@ -807,3 +807,53 @@ state-record and config-read bounds, refusal without a device context, and
 and an NRGD regulatory record that parses back to the installed domain. There is still no
 general config-space write. Existing exports keep their signatures and
 semantics.
+
+## Full-driver netdev: offloads, RX metadata, link facts and PCI PM
+
+The copy-mode interface of Stage 4 carries bytes only. A full Ethernet
+driver built as a module (`drivers/net/aqc1xx`, the whole Linux atlantic
+driver) needs the rest of what its built-in build hands `narf_net` and the
+PCI bus PM layer. The exports below (`modules/src/kabi.rs`, kernel side in
+`modules/src/kabi_net.rs`) add it, each naming the interface by
+`(dev, ifindex)` and re-validating the device authority, with values as
+flat integers:
+
+```
+narf_netif_name(dev, ifindex, out, cap, out_len) -> i32
+narf_netif_rx_meta(dev, ifindex, frame, len, queue, vlan, csum, hash, hash_type, timestamp_ns) -> i32
+narf_netif_set_link_info(dev, ifindex, carrier, speed_mbps, duplex) -> i32
+narf_netif_set_tx_meta_callback(dev, ifindex, callback) -> i32
+narf_netif_set_offloads(dev, ifindex, flags, max_tso_bytes) -> i32
+narf_netif_set_hw_features(dev, ifindex, hw_features, features) -> i32
+narf_netif_set_admin(dev, ifindex, up) -> i32
+narf_cpu_count() -> u32
+narf_current_cpu() -> u32
+narf_pci_pm_register(dev, ifindex, callback, cookie) -> i32
+narf_pci_pm_op(dev, op, arg) -> i32
+narf_pci_pm_unregister(dev) -> i32
+```
+
+- **TX offloads.** `narf_netif_set_tx_meta_callback` switches the
+  interface's bus TX callback to `ModuleTxCallback::WithMeta`; the bus
+  bridge then passes each frame's `TxMeta` packed into a `u64`
+  (`narf_bus::driver_match::pack_module_tx_meta`) instead of refusing
+  non-plain metadata. Only then may `narf_netif_set_offloads` advertise TX
+  checksum, TSO or VLAN insertion (`-EOPNOTSUPP` before), so the stack never
+  hands a module a frame whose offload it cannot see.
+- **RX metadata** decodes to `narf_net::RxMeta` and enters
+  `narf_net::iface::on_rx_frame_meta` with the recorded queue, so GRO,
+  checksum skipping and hash consumers see what the driver set.
+- **PCI PM.** `narf_pci_pm_register` builds the kernel's `PciDevPm` for
+  the module's function and registers a `DevicePmOps` proxy behind
+  `narf_power::pci_pm::register_pci_driver_pm`; each phase enters the
+  module through the callback gate. `narf_pci_pm_op` reaches the same
+  `PciDevPm` (power state, save / restore, PME, wakeup enable). The device
+  context's retirement (failed probe, unload) withdraws the registration,
+  so system PM never calls unmapped module text.
+
+Still Rust-only: `NicControl` (ethtool), `DeviceControl` (MAC / MTU /
+rx-mode from the stack), the `Interface` registry and its frame rings,
+`TxBackpressure`, the bypass classifier (XDP), `narf_time::phc`
+(PHC), `narf_net::macsec`, the hwmon registry and the PCI shutdown / remove
+upcalls. Each is a trait object or `repr(Rust)` request family; carrying it
+needs a C marshalling of every operation.

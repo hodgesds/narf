@@ -610,11 +610,38 @@ pub type ModuleTxFn = extern "C" fn(frame: *const u8, len: usize) -> i32;
 /// Transmit callback that receives the device token it was registered against.
 pub type ModuleTxCtxFn = extern "C" fn(dev_token: u64, frame: *const u8, len: usize) -> i32;
 
+/// Transmit callback that also receives the frame's offload requests
+/// ([`pack_module_tx_meta`]): installed by `narf_netif_set_tx_meta_callback`
+/// for an interface that advertises TX offloads.
+pub type ModuleTxMetaFn =
+    extern "C" fn(dev_token: u64, frame: *const u8, len: usize, meta: u64) -> i32;
+
 /// Legacy and device-aware callbacks share the same lifecycle/domain gate.
+/// `WithMeta` carries the packed `TxMeta` of the frame being sent (0 in
+/// the stored registration).
 #[derive(Clone, Copy, Debug)]
 pub enum ModuleTxCallback {
     Legacy(ModuleTxFn),
     WithDevice(ModuleTxCtxFn),
+    WithMeta(ModuleTxMetaFn, u64),
+}
+
+/// A `TxMeta` as the `u64` a [`ModuleTxMetaFn`] receives: bits 0..1 the L4
+/// checksum (0 none, 1 TCP, 2 UDP, 3 SCTP), bit 2 `more`, bits 16..31 the
+/// TSO MSS (0 none), bit 32 a VLAN tag to insert, bits 48..63 its TCI.
+pub fn pack_module_tx_meta(meta: &narf_net::TxMeta) -> u64 {
+    let csum = match meta.csum_l4 {
+        None => 0u64,
+        Some(narf_net::L4CsumKind::Tcp) => 1,
+        Some(narf_net::L4CsumKind::Udp) => 2,
+        Some(narf_net::L4CsumKind::Sctp) => 3,
+    };
+    let mut packed = csum | (u64::from(meta.more) << 2);
+    packed |= u64::from(meta.tso_mss.unwrap_or(0)) << 16;
+    if let Some(tci) = meta.vlan_tag {
+        packed |= (1 << 32) | (u64::from(tci) << 48);
+    }
+    packed
 }
 
 /// Domain/lifecycle gate for network-stack transmit callbacks.
@@ -2328,16 +2355,21 @@ pub fn module_spawn_poller(owner: u64, token: u64, callback: ModuleCallbackFn, c
 }
 
 fn module_net_tx_bridge(token: u64, frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
-    // The first module ABI advertises no offloads. Receiving non-plain metadata
-    // would mean the net registry and module contract drifted.
-    if meta != narf_net::TxMeta::plain() {
-        return Err(());
-    }
     let (owner, cap, callback) = {
         let g = DEVICE_CTXS.lock();
         let ctx = g.iter().find(|ctx| ctx.token == token).ok_or(())?;
         let iface = ctx.net_iface.as_ref().ok_or(())?;
         (ctx.owner, ctx.cap, iface.tx_callback)
+    };
+    // Only a meta-aware callback can honour offload requests; for the plain
+    // callbacks the interface advertises none, so non-plain metadata would
+    // mean the net registry and module contract drifted.
+    let callback = match callback {
+        ModuleTxCallback::WithMeta(f, _) => {
+            ModuleTxCallback::WithMeta(f, pack_module_tx_meta(&meta))
+        }
+        other if meta == narf_net::TxMeta::plain() => other,
+        _ => return Err(()),
     };
     if cap.invoke(DeviceOp(|| ())).is_err() {
         return Err(());
@@ -2452,6 +2484,56 @@ fn module_netif_register_inner(
         tx_callback,
     });
     Ok(ifindex)
+}
+
+/// Switch this module interface's transmit callback to a
+/// [`ModuleTxMetaFn`], so frames reach the module with their offload
+/// requests. `-ENODEV` / `-EINVAL` for a foreign device or ifindex.
+pub fn module_netif_set_tx_meta_callback(
+    owner: u64,
+    token: u64,
+    ifindex: u32,
+    callback: ModuleTxMetaFn,
+) -> i32 {
+    let mut g = DEVICE_CTXS.lock();
+    let Some(ctx) = g.iter_mut().find(|c| c.owner == owner && c.token == token) else {
+        return -19;
+    };
+    if ctx.cap.invoke(DeviceOp(|| ())).is_err() {
+        return -19;
+    }
+    match ctx.net_iface.as_mut().filter(|i| i.ifindex == ifindex) {
+        Some(iface) => {
+            iface.tx_callback = ModuleTxCallback::WithMeta(callback, 0);
+            0
+        }
+        None => -22,
+    }
+}
+
+/// Whether this module interface transmits through a [`ModuleTxMetaFn`].
+pub fn module_netif_tx_meta(owner: u64, token: u64, ifindex: u32) -> bool {
+    DEVICE_CTXS
+        .lock()
+        .iter()
+        .find(|c| c.owner == owner && c.token == token)
+        .and_then(|c| c.net_iface.as_ref())
+        .is_some_and(|i| {
+            i.ifindex == ifindex && matches!(i.tx_callback, ModuleTxCallback::WithMeta(..))
+        })
+}
+
+/// The PCI function and live device authority behind a module probe token,
+/// for kernel-side services the module asks to act on its device (the PCI
+/// bus PM layer of `narf_pci_pm_*`). `None` for a foreign or retired token.
+pub fn module_pci_device(owner: u64, token: u64) -> Option<(BusDevice, Cap<BusDeviceCap, Write>)> {
+    let (device, cap) = {
+        let g = DEVICE_CTXS.lock();
+        let ctx = g.iter().find(|c| c.owner == owner && c.token == token)?;
+        (ctx.device, ctx.cap)
+    };
+    cap.invoke(DeviceOp(|| ())).ok()?;
+    Some((device, cap))
 }
 
 /// The name of the netdev module `owner` registered on device `token`, if

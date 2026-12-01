@@ -212,6 +212,18 @@ So the surface is small and grows deliberately. Today:
 | `narf_netif_register` | `(u64, *const u8, usize, *mut u32) -> i32` | register a copy-mode Ethernet interface and TX callback; requires `NetIface` |
 | `narf_netif_register_with_context` | `(u64, *const u8, usize, *mut u32) -> i32` | TX callback receives `(dev_token, frame, len)`; use for multiple devices per module; requires `NetIface` |
 | `narf_netif_rx` | `(u64, u32, *mut u8, usize) -> i32` | synchronously deliver copied RX bytes to the registered interface |
+| `narf_netif_name` | `(u64, u32, *mut u8, usize, *mut usize) -> i32` | the kernel's name of this module's interface (`eth%d`); `-105` with the needed length when short; requires `NetIface` |
+| `narf_netif_rx_meta` | `(u64, u32, *mut u8, usize, u32, u32, u32, u32, u32, u64) -> i32` | `narf_netif_rx` with the skb fields: queue (`u32::MAX` none), VLAN (bit 16 a stripped tag, low 16 its TCI), checksum (bit 0 L3, bit 1 L4, bits 4..7 `CHECKSUM_UNNECESSARY` level + 1, bits 16..31 `gro_segs`), hash, hash type (0 none, 1 L2, 2 L3, 3 L4), timestamp (`u64::MAX` none); requires `NetIface` |
+| `narf_netif_set_link_info` | `(u64, u32, u32, u32, u32) -> i32` | carrier (0/1) with speed in Mbit/s (0 unknown) and duplex (0 unknown, 1 half, 2 full); requires `NetIface` |
+| `narf_netif_set_tx_meta_callback` | `(u64, u32, usize) -> i32` | replace the TX callback with `extern "C" fn(dev, frame, len, meta: u64) -> i32`; `meta` bits 0..1 L4 checksum (0 none, 1 TCP, 2 UDP, 3 SCTP), bit 2 `more`, 16..31 TSO MSS, bit 32 VLAN insert, 48..63 its TCI; requires `NetIface` |
+| `narf_netif_set_offloads` | `(u64, u32, u32, u32) -> i32` | advertise the frame-contract offloads: flags bit 0 TX checksum, bit 1 RX checksum, bit 2 VLAN insert, and the largest TSO frame; TX offloads need the meta callback first (`-95`); requires `NetIface` |
+| `narf_netif_set_hw_features` | `(u64, u32, u64, u64) -> i32` | the driver's own `NETIF_F_*` `hw_features` / `features` outside the frame contract (`ethtool -k`); requires `NetIface` |
+| `narf_netif_set_admin` | `(u64, u32, u32) -> i32` | set `IFF_UP` from the driver (its own `dev_open` / `dev_close`, a failed open going back down); requires `NetIface` |
+| `narf_cpu_count` | `() -> u32` | `num_online_cpus()` |
+| `narf_current_cpu` | `() -> u32` | `smp_processor_id()` of the calling upcall |
+| `narf_pci_pm_register` | `(u64, u32, usize, u64) -> i32` | the module's `dev_pm_ops` behind the PCI bus PM layer: `extern "C" fn(cookie, phase) -> i32` with phase 1 suspend, 2 resume, 3 freeze, 4 thaw, 5 poweroff, 6 restore (0 ok, `-16` busy); named after interface `ifindex` (0 none); withdrawn at unload; requires `BusDevice` |
+| `narf_pci_pm_op` | `(u64, u32, u32) -> i32` | on the registered function: 1 `pci_set_power_state(arg: 0 D0 .. 3 D3hot, 4 D3cold)`, 2 `pci_restore_state`, 3 `pci_wake_from_d3(arg)`, 4 `device_set_wakeup_enable(arg)`, 5 `pci_save_state`; requires `BusDevice` |
+| `narf_pci_pm_unregister` | `(u64) -> i32` | withdraw `narf_pci_pm_register`; requires `BusDevice` |
 | `narf_usb_config_descriptor` | `(u64, *mut u8, usize, *mut usize) -> i32` | copy the probed configuration descriptor; `-105` with the required length when short; requires `BusDevice` |
 | `narf_usb_configure` | `(u64, *const u8, usize, usize, u64, *mut u64) -> i32` | configure endpoints by address (attributes come from the descriptor); returns a request id |
 | `narf_usb_control` | `(u64, *const u8, *const u8, usize, usize, u64, *mut u64) -> i32` | 8-byte SETUP + OUT data (or `len = 0` for IN); `SET_ADDRESS` refused |
@@ -412,6 +424,18 @@ are uninhabited enums, so shared PCI-only branches compile and are provably
 unreachable. A USB function's heartbeat and netdev come from
 `narf_usb_spawn_poller` and `narf_usb_netif_*` (the bus-context exports
 refuse USB tokens). `modules/e2e/rtw88` loads it.
+
+`drivers/net/aqc1xx` (`aqc1xx.ko`, the whole Aquantia/Marvell Atlantic
+driver for every `aq_pci_tbl` id) keeps the platform in one place: an OS
+facade `src/os/` whose built-in backend re-exports the kernel crates under
+their own names and whose module backend (`src/os/module/`) provides the
+same names over the KABI. The Linux-ported files import those names from
+`crate::os` only, so both builds compile the same text. Its module
+interface transmits through `narf_netif_set_tx_meta_callback` (checksum,
+TSO and VLAN requests reach the driver), receives through
+`narf_netif_rx_meta`, and registers its `dev_pm_ops` with
+`narf_pci_pm_register`; frameworks no export reaches (PHC, MACsec, hwmon)
+are built as Linux builds the driver with those options off.
 
 `drivers/wireless/iwlwifi` takes the same split for a driver whose files name
 the kernel crates directly. Its `src/iwlwifi/module/kernel.rs` defines

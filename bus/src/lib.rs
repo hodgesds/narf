@@ -98,7 +98,7 @@ pub use driver_match::{
     set_module_wireless_event_call_gate, set_probe_log, set_probe_log_hook,
     shutdown_bound as shutdown_bound_pci_devices, unregister_module_pci_drivers, MatchKind,
     ModuleCallbackCallGate, ModuleCallbackFn, ModuleContextRetiredHook, ModuleProbeCallGate,
-    ModuleProbeFn, ModuleTxCallGate, ModuleTxCallback, ModuleTxCtxFn, ModuleTxFn,
+    ModuleProbeFn, ModuleTxCallGate, ModuleTxCallback, ModuleTxCtxFn, ModuleTxFn, ModuleTxMetaFn,
     ModuleWirelessEventCallGate, ModuleWirelessEventFn, PciMatch, PciProbeFn, PciRemoveFn,
     PciShutdownFn, ProbeError, SystemState,
 };

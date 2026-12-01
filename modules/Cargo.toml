@@ -40,6 +40,9 @@ narf-crypto       = { path = "../crypto" }
 narf-wireless     = { path = "../wireless" }
 # `narf_usb_netif_*`: USB Wi-Fi station interfaces.
 narf-net          = { path = "../net" }
+# `narf_pci_pm_*`: a module PCI driver's `dev_pm_ops` behind the PCI bus
+# PM layer (`narf_power::pci_pm`).
+narf-power        = { path = "../power" }
 # `modules/e2e/rtw88`: the USB module match table the rtw88 `.ko` fills.
 narf-drivers-usb  = { path = "../drivers/usb" }
 # `narf_smbios_read`: the firmware SMBIOS table, for drivers whose board data
