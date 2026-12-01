@@ -335,7 +335,11 @@ offers a frame to a stopped queue (`netif_xmit_frozen_or_stopped`);
 `PACKET_QDISC_BYPASS` frames skip the qdisc and are refused on a stopped
 queue (`__dev_direct_xmit`). A queue the driver replaced has its qdisc reset
 the next time it runs. `qdisc_len()`, `qdisc_drops()` and
-`qdisc_requeues()` report `qlen`, `drops` and `requeues`.
+`qdisc_requeues()` report `qlen`, `drops` and `requeues`. `deactivate()` /
+`activate()` are `dev_deactivate` / `dev_activate` (`noop_qdisc` while
+deactivated: a frame offered is dropped and counted in `tx_dropped`, and
+the sender sees success, `NET_XMIT_CN`; what waited is dropped); a queue
+starts active.
 
 `TxQueue::stopped_too_long(now, threshold)` lets the driver's periodic task
 report a queue that stays stopped; igc logs one rate-limited line after a
@@ -361,7 +365,15 @@ size changes; `aq_nic_xmit` stops it before the map once
 `avail <= AQ_CFG_SKB_FRAGS_MAX` (32) and `aq_vec_poll` wakes it after the
 clean once `avail > AQ_CFG_RESTART_DESC_THRES` (64), counting
 `queue_restarts`; the vector's poll runs the wake pass. `try_xmit_copy`
-copies into a frame that carries the charge until the clean.
+copies into a frame that carries the charge until the clean. It sets
+`tx_uses_picked_queue`, so every frame goes to the queue the stack picked
+(`tx_select_queue_skb` is `netdev_pick_tx` → `skb_tx_hash` with
+`skb->priority` and a recorded RX queue), and `try_xmit_requeue` hands a
+`NETDEV_TX_BUSY` frame back. A registered device's queues each get a
+zero-copy pool (`txds / (AQ_CFG_SKB_FRAGS_MAX + 1)` buffers of 64 KiB,
+published with `enable_zero_copy_tx_context` when the queues start); the
+clean returns a pool buffer to its ring's pool. Carrier on / off call
+`TxQueue::activate` / `deactivate` (`dev_activate` / `dev_deactivate`).
 
 Not implemented: the adaptive per-queue byte limit of
 `lib/dynamic_queue_limits.c` (BQL). `sent`/`completed` already carry the

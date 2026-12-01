@@ -35,8 +35,6 @@ use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
 // The kernel services, through the OS facade (`crate::os`).
 use crate::os::{narf_driver_runtime, narf_io, narf_ipc, narf_lib, narf_net, narf_scheduler};
 
-use crate::os::{narf_driver_runtime, narf_ipc, narf_lib, narf_net, narf_scheduler};
-
 use crate::hw::{
     netif_f, AqResult, AqStats, NicError, AQ_CFG_RX_FRAME_MAX, AQ_CFG_SKB_FRAGS_MAX,
     AQ_CFG_TXDS_DEF, AQ_HW_QUEUES, AQ_NIC_PTP_DPATH_UP, ETH_FCS_LEN, ETH_HLEN, IFF_ALLMULTI,

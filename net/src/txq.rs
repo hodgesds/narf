@@ -254,6 +254,9 @@ pub struct TxQueue {
     lists: IrqSafeSpinLock<WakeLists>,
     /// The queue's `pfifo_fast` qdisc.
     qdisc: IrqSafeSpinLock<QdiscState>,
+    /// `dev_activate` / `dev_deactivate`: while deactivated the queue's qdisc
+    /// is `noop_qdisc`.
+    active: AtomicBool,
     /// `qdisc_qlen`, readable without the lock.
     qlen: AtomicU32,
     /// `qdisc_run_begin` / `qdisc_run_end`: one runner at a time.
@@ -289,6 +292,7 @@ impl TxQueue {
             long_stop_seen: AtomicU64::new(0),
             lists: IrqSafeSpinLock::new(WakeLists::default()),
             qdisc: IrqSafeSpinLock::new(QdiscState::default()),
+            active: AtomicBool::new(true),
             qlen: AtomicU32::new(0),
             qdisc_running: AtomicBool::new(false),
             qdisc_drops: AtomicU64::new(0),
@@ -470,6 +474,24 @@ impl TxQueue {
     }
 
     // ── qdisc (`pfifo_fast`) ────────────────────────────────────────
+
+    /// Driver / core: `dev_deactivate_queue` + `dev_reset_queue` (carrier
+    /// lost, device closed): the queue's qdisc becomes `noop_qdisc`, which
+    /// drops every frame offered (`noop_enqueue`: `tx_dropped`,
+    /// `NET_XMIT_CN`), and what waited in it is dropped (`qdisc_reset`).
+    pub fn deactivate(&self) {
+        self.active.store(false, Ordering::SeqCst);
+        self.qdisc_purge(None);
+    }
+    /// Driver / core: `dev_activate` (carrier back on an open device): the
+    /// queue's `pfifo_fast` qdisc is attached again, empty.
+    pub fn activate(&self) {
+        self.active.store(true, Ordering::SeqCst);
+    }
+    /// Whether the queue has its qdisc (not `noop_qdisc`).
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
 
     /// `qdisc_qlen`: frames waiting in the queue's qdisc, requeued ones
     /// included.

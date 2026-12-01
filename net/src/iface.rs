@@ -2787,6 +2787,17 @@ impl NetIfaceSnapshot {
             return self.hook_xmit(skb, meta, protocol, origin.get());
         };
         let len = skb.bytes().len();
+        if !txq.is_active() {
+            // `noop_enqueue`: dropped, `tx_dropped`, `NET_XMIT_CN` (which
+            // senders count as sent).
+            if let TxSkb::Owned(frame) = skb {
+                self.tx_return(frame);
+            }
+            with_stats_mut(&self.name, |stats| {
+                stats.tx_drop = stats.tx_drop.saturating_add(1);
+            });
+            return Ok(());
+        }
         let qdisc_skb = |frame: crate::Frame| crate::txq::QdiscSkb {
             frame,
             meta,
