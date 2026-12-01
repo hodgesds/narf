@@ -374,8 +374,12 @@ fn smoke_module_block_retire_token_is_per_device() -> TestResult {
         return TestResult::Fail("could not register the test disks");
     }
     // The bus reports a retired context through the hook the module
-    // subsystem installs at boot (installed again here; it is idempotent).
-    narf_bus::set_module_context_retired_hook(super::retire_token);
+    // subsystem installs at boot (`install_bus_call_gate`), installed again
+    // here. It must be that same hook: one that retires only disks would
+    // stay installed for every later smoke, whose context teardown would
+    // then leave its netdev adapters, XDP devices and data-path state
+    // behind (a later `eth<N>` of the same name then fails to publish).
+    narf_bus::set_module_context_retired_hook(crate::module_context_retired);
     narf_bus::module_context_retired(OWNER, TOKEN);
     let first_gone = disk_named("mblkr0").is_none()
         && !narf_block::block_devices()
