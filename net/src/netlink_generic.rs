@@ -21,6 +21,8 @@ const NLMSG_HDRLEN: usize = 16;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 const NLM_F_MULTI: u16 = 2;
+/// `NLM_F_DUMP_INTR`: the dump was inconsistent due to a sequence change.
+const NLM_F_DUMP_INTR: u16 = 0x10;
 const NLM_F_ACK: u16 = 4;
 const NLM_F_CAPPED: u16 = 0x100;
 const NLM_F_ACK_TLVS: u16 = 0x200;
@@ -138,6 +140,163 @@ type EventSink = fn(net_ns_id: u64, group: u32, message: &[u8]);
 type UnicastSink = fn(net_ns_id: u64, portid: u32, message: &[u8]) -> bool;
 /// A `NETLINK_URELEASE` notifier: a bound generic-netlink socket closed.
 pub type ReleaseNotifier = fn(net_ns_id: u64, portid: u32);
+/// `struct netlink_callback`: what a family's dumpit keeps between the
+/// passes of one dump (`cb->args`), and the consistency check's sequence
+/// numbers (`cb->seq`, set by the dumpit to its generation; `cb->prev_seq`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetlinkCallback {
+    pub args: [u64; 6],
+    pub seq: u32,
+    prev_seq: u32,
+}
+
+impl NetlinkCallback {
+    /// `nl_dump_check_consistent`: whether the message now going out
+    /// carries `NLM_F_DUMP_INTR` (the generation moved since the last
+    /// checked message of this dump).
+    fn check_consistent(&mut self) -> bool {
+        let intr = self.prev_seq != 0 && self.seq != self.prev_seq;
+        self.prev_seq = self.seq;
+        intr
+    }
+}
+
+/// `SKB_WITH_OVERHEAD(32768)`: the size of a dump skb once the socket has
+/// received with a large buffer (`netlink_dump`'s `max_recvmsg_len`,
+/// capped there), as iproute2's sockets have by the time they dump.
+const DUMP_SKB_SIZE: usize = 32768 - 320;
+static DUMP_SKB_LIMIT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(DUMP_SKB_SIZE);
+
+/// One pass of a dump: the skb `netlink_dump` hands the dumpit.
+#[derive(Debug)]
+pub struct DumpSkb {
+    room: usize,
+    used: usize,
+    msgs: Vec<(GenlReply, bool)>,
+}
+
+impl DumpSkb {
+    fn new() -> Self {
+        Self {
+            room: DUMP_SKB_LIMIT.load(core::sync::atomic::Ordering::Relaxed),
+            used: 0,
+            msgs: Vec::new(),
+        }
+    }
+
+    /// `genlmsg_put` .. `genlmsg_end`, with `genl_dump_check_consistent`
+    /// when `check`: `false` (the dumpit's -EMSGSIZE, `genlmsg_cancel`)
+    /// when the message does not fit what is left of this skb.
+    pub fn put(&mut self, cb: &mut NetlinkCallback, reply: GenlReply, check: bool) -> bool {
+        let len = align(NLMSG_HDRLEN + 4 + reply.attrs.len());
+        if self.used + len > self.room {
+            return false;
+        }
+        let intr = check && cb.check_consistent();
+        self.used += len;
+        self.msgs.push((reply, intr));
+        true
+    }
+
+    /// `skb->len`: what a dumpit returns; 0 ends the dump.
+    pub fn len(&self) -> usize {
+        self.used
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.used == 0
+    }
+}
+
+/// A family's dumpit for one command (`genl_ops.dumpit`), run once per
+/// dump skb until a pass adds nothing (`netlink_dump`). An error ends the
+/// dump, in its `NLMSG_DONE`.
+pub type DumpHandler =
+    fn(u8, &[u8], &mut DumpSkb, &mut NetlinkCallback, RequestContext<'_>) -> Result<(), i32>;
+
+static DUMP_HANDLERS: IrqSafeSpinLock<Vec<(u16, u8, DumpHandler)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// Run `command`'s dumps of family `id` through `handler`, one pass per
+/// dump skb, instead of the family's handler. `false` when the family is
+/// not registered or the command already has one.
+pub fn register_dump_handler(id: u16, command: u8, handler: DumpHandler) -> bool {
+    if !FAMILIES.lock().iter().any(|family| family.id == id) {
+        return false;
+    }
+    let mut handlers = DUMP_HANDLERS.lock();
+    if handlers.iter().any(|(f, c, _)| *f == id && *c == command) {
+        return false;
+    }
+    handlers.push((id, command, handler));
+    true
+}
+
+/// Run between two passes of a dump (tests that change the dumped state
+/// while a dump is in progress, as another CPU may).
+#[cfg(any(test, feature = "kernel-test"))]
+static BETWEEN_PASSES: IrqSafeSpinLock<Option<fn()>> = IrqSafeSpinLock::new(None);
+
+/// Set the dump skb size and the between-passes hook (tests); `None`
+/// restores the defaults.
+#[cfg(any(test, feature = "kernel-test"))]
+#[doc(hidden)]
+pub fn __dump_test_knobs(skb_size: Option<usize>, between: Option<fn()>) {
+    DUMP_SKB_LIMIT.store(
+        skb_size.unwrap_or(DUMP_SKB_SIZE),
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    *BETWEEN_PASSES.lock() = between;
+}
+
+/// `netlink_dump` driving `dumpit` pass by pass: each message carries
+/// `NLM_F_MULTI` (and `NLM_F_DUMP_INTR` when its consistency check said
+/// so); `NLMSG_DONE` carries the dumpit's errno (`dump_done_errno`) and
+/// its own `nl_dump_check_consistent`.
+fn run_dump(
+    family: &GenlFamily,
+    dumpit: DumpHandler,
+    command: u8,
+    attrs: &[u8],
+    seq: u32,
+    context: RequestContext<'_>,
+) -> Vec<Vec<u8>> {
+    let mut cb = NetlinkCallback::default();
+    let mut out = Vec::new();
+    let mut errno = 0i32;
+    loop {
+        let mut skb = DumpSkb::new();
+        let r = dumpit(command, attrs, &mut skb, &mut cb, context);
+        let empty = skb.is_empty();
+        for (reply, intr) in skb.msgs {
+            let mut body = vec![reply.command, family.version, 0, 0];
+            body.extend_from_slice(&reply.attrs);
+            let flags = NLM_F_MULTI | if intr { NLM_F_DUMP_INTR } else { 0 };
+            out.push(frame(family.id, flags, seq, &body));
+        }
+        if let Err(e) = r {
+            errno = e;
+            break;
+        }
+        if empty {
+            break;
+        }
+        #[cfg(any(test, feature = "kernel-test"))]
+        if let Some(hook) = *BETWEEN_PASSES.lock() {
+            hook();
+        }
+    }
+    let flags = NLM_F_MULTI
+        | if cb.check_consistent() {
+            NLM_F_DUMP_INTR
+        } else {
+            0
+        };
+    out.push(frame(NLMSG_DONE, flags, seq, &(-errno).to_ne_bytes()));
+    out
+}
+
 static CONTEXT_HANDLERS: IrqSafeSpinLock<Vec<(u16, ContextHandler)>> =
     IrqSafeSpinLock::new(Vec::new());
 static EVENT_SINK: IrqSafeSpinLock<Option<EventSink>> = IrqSafeSpinLock::new(None);
@@ -529,6 +688,15 @@ fn build_one(
             ack_cookie: Some(&cookie),
             ..context
         };
+        let dumpit = DUMP_HANDLERS
+            .lock()
+            .iter()
+            .find(|(f, c, _)| dump && *f == kind && *c == command)
+            .map(|(_, _, h)| *h);
+        if let Some(dumpit) = dumpit {
+            let attrs = &request[NLMSG_HDRLEN + 4..];
+            return Ok(run_dump(&family, dumpit, command, attrs, seq, context));
+        }
         let contextual = CONTEXT_HANDLERS
             .lock()
             .iter()

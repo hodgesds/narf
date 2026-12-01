@@ -30,25 +30,58 @@
 //!   plus the egress map's PCP; the real device inserts it in hardware when
 //!   it offers `NETIF_F_HW_VLAN_CTAG_TX` for an 802.1Q device
 //!   (`OffloadCapabilities::vlan_insert`, `TxMeta::vlan_tag`), else the tag
-//!   is pushed into the frame (`__vlan_hwaccel_push_inside`).
+//!   is pushed into the frame (`__vlan_hwaccel_push_inside`). A frame that
+//!   already carries the tag in-band (no `REORDER_HDR`) has it popped into
+//!   the hardware tag when the real device can insert it.
+//! * The offloads (`vlan_dev_fix_features` over the real device's
+//!   `vlan_features`, [`set_vlan_features`]); what the real device cannot do
+//!   on a tagged frame `validate_xmit_skb` does in software.
 //! * `vlan_dev_open` (`-ENETDOWN` while the real device is down, unless
 //!   `LOOSE_BINDING`), `vlan_dev_stop`, `vlan_dev_change_mtu` (`-ERANGE`
 //!   above the real MTU), `vlan_dev_set_mac_address`, the receive-mode
 //!   hooks (promiscuity, allmulti and address lists follow to the real
 //!   device while up).
+//! * `vlan_ioctl_handler` (vconfig's `SIOCSIFVLAN` / `SIOCGIFVLAN`):
+//!   `ADD_VLAN_CMD` names the device by the namespace's name type
+//!   (`register_vlan_device`), and the other commands delete, query and
+//!   change it.
+//! * `vlanproc.c`: `/proc/net/vlan/config` (`vlan_seq_show`) and one
+//!   `/proc/net/vlan/<dev>` per device (`vlandev_seq_show`), through hooks
+//!   the procfs owner installs ([`install_proc_hooks`]).
+//! * `vlan_ethtool_ops` and `vlan_hwtstamp_get` / `_set`: link settings,
+//!   timestamping capabilities and hardware timestamping configuration are
+//!   the real device's; drvinfo is "802.1Q VLAN Support" "1.8", firmware
+//!   "N/A".
 //! * `vlan_device_event` / `vlan_dev_work` on the real device: up/down
 //!   brings non-loose VLAN devices up/down, carrier follows
 //!   (`netif_stacked_transfer_operstate`), an MTU below a VLAN device's
 //!   shrinks it, an address change syncs (`vlan_sync_address`), and
 //!   unregistering the real device unregisters its VLAN devices.
 //!
-//! LINUX-GAP: GVRP/MVRP flags are stored and reported but no GARP/MRP
-//! applicant runs; `skb->priority` is not carried on NARF's transmit path,
-//! so the egress map is applied to priority 0; frames a packet socket sends
-//! on the VLAN device without `REORDER_HDR` are tagged like any other (Linux
-//! builds the tag in `vlan_dev_hard_header`).
+//! * GVRP / MVRP (`vlan_gvrp.c`, `vlan_mvrp.c`): the first VLAN device on
+//!   a real device starts its GARP and MRP applicants ([`garp`], [`mrp`]),
+//!   the last one stops them; a VLAN device with `GVRP` / `MVRP` declares
+//!   its VID when it opens (and when the flag is set while it runs) and
+//!   withdraws it when the flag is cleared or the device is deleted.
+//!
+//! * `vlan_dev_hard_header` ([`dev_hard_header`]): without `REORDER_HDR`
+//!   the tag is part of the header the stack (and a `SOCK_DGRAM` packet
+//!   socket) builds on the VLAN device, so the device's own taps see it.
+//!
+//! The egress map applies to `skb->priority` (`TxSkbInfo::priority`, the
+//! device's send hook installed with `iface::set_send_info`), which with the
+//! RX queue stays on the frame through the real device.
 
 extern crate alloc;
+
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "vlan_w5_tests.rs"]
+mod w5_tests;
+
+#[path = "vlan_garp.rs"]
+pub mod garp;
+#[path = "vlan_mrp.rs"]
+pub mod mrp;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -348,6 +381,89 @@ fn find_dev(real_ifindex: u32, proto: u16, vid: u16) -> Option<Vlan> {
         .cloned()
 }
 
+/// `vlan_gvrp_request_join`: 802.1Q VLANs only.
+fn gvrp_request_join(v: &Vlan) {
+    if v.proto == ETH_P_8021Q {
+        let _ = garp::garp_request_join(v.real_ifindex, &v.vid.to_be_bytes(), garp::GVRP_ATTR_VID);
+    }
+}
+/// `vlan_gvrp_request_leave`.
+fn gvrp_request_leave(v: &Vlan) {
+    if v.proto == ETH_P_8021Q {
+        garp::garp_request_leave(v.real_ifindex, &v.vid.to_be_bytes(), garp::GVRP_ATTR_VID);
+    }
+}
+/// `vlan_mvrp_request_join`.
+fn mvrp_request_join(v: &Vlan) {
+    if v.proto == ETH_P_8021Q {
+        let _ = mrp::mrp_request_join(v.real_ifindex, &v.vid.to_be_bytes(), mrp::MVRP_ATTR_VID);
+    }
+}
+/// `vlan_mvrp_request_leave`.
+fn mvrp_request_leave(v: &Vlan) {
+    if v.proto == ETH_P_8021Q {
+        mrp::mrp_request_leave(v.real_ifindex, &v.vid.to_be_bytes(), mrp::MVRP_ATTR_VID);
+    }
+}
+
+/// `register_vlan_dev`'s first-device step: `vlan_gvrp_init_applicant`
+/// then `vlan_mvrp_init_applicant` (the GVRP one undone if MRP fails).
+fn init_applicants(real_ifindex: u32) -> Result<(), i32> {
+    garp::garp_init_applicant(real_ifindex)?;
+    if let Err(e) = mrp::mrp_init_applicant(real_ifindex) {
+        garp::garp_uninit_applicant(real_ifindex);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// `unregister_vlan_dev`'s last-device step: `vlan_mvrp_uninit_applicant`
+/// then `vlan_gvrp_uninit_applicant`.
+fn uninit_applicants(real_ifindex: u32) {
+    mrp::mrp_uninit_applicant(real_ifindex);
+    garp::garp_uninit_applicant(real_ifindex);
+}
+
+/// `unregister_vlan_dev` for `v`, which already left the VLAN list:
+/// MVRP / GVRP leave, `netdev_upper_dev_unlink(real_dev, dev)`, the device
+/// goes (`unregister_netdevice_queue`), the applicants with the real
+/// device's last VLAN device, then the VID (`vlan_vid_del`). `gone_dev` /
+/// `gone_real` are the last snapshots of the VLAN device / the real device
+/// when the registry already dropped it (`NETDEV_UNREGISTER`); a real
+/// device that is gone keeps no VID to release.
+fn unregister_vlan_dev(
+    v: &Vlan,
+    gone_dev: Option<&NetIfaceSnapshot>,
+    gone_real: Option<&NetIfaceSnapshot>,
+) {
+    // NETDEV_UNREGISTER → `__vlan_device_event` → `vlan_proc_rem_dev`.
+    proc_rem_dev(&v.name);
+    if v.flags & VLAN_FLAG_MVRP != 0 {
+        mvrp_request_leave(v);
+    }
+    if v.flags & VLAN_FLAG_GVRP != 0 {
+        gvrp_request_leave(v);
+    }
+    let real = gone_real
+        .cloned()
+        .or_else(|| iface::lookup_ifindex(v.real_ifindex));
+    let dev = gone_dev.cloned().or_else(|| iface::lookup(&v.name));
+    if let (Some(real), Some(dev)) = (real.as_ref(), dev.as_ref()) {
+        crate::netdev_adj::netdev_upper_dev_unlink(real, dev);
+    }
+    if gone_dev.is_none() {
+        iface::unregister(&v.name);
+    }
+    if on_real(v.real_ifindex).is_empty() {
+        uninit_applicants(v.real_ifindex);
+    }
+    if gone_real.is_none() {
+        if let Some(real) = real {
+            let _ = iface::vlan_vid_del(&real.name, v.proto, v.vid);
+        }
+    }
+}
+
 /// `vlan_newlink` + `register_vlan_dev` + `vlan_dev_init`.
 fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     let data = data.map(parse_data).transpose()?.unwrap_or_default();
@@ -375,8 +491,13 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         return Err(EEXIST);
     }
     // `rtnl_create_link`: `dev_validate_mtu` against the VLAN device's own
-    // bounds (0 .. ETH_MAX_MTU), then `vlan_newlink` against the real MTU.
-    let max_mtu = real.mtu;
+    // bounds (0 .. ETH_MAX_MTU), then `vlan_newlink` against the real MTU,
+    // less a tag on a device that `netif_reduces_vlan_mtu` (MACsec).
+    let max_mtu = if crate::macsec::dev::netif_is_macsec(&real.name) {
+        real.mtu.saturating_sub(VLAN_HLEN as u32)
+    } else {
+        real.mtu
+    };
     let mtu = match req.mtu {
         None => max_mtu,
         Some(mtu) if mtu > 0xffff => return Err(EINVAL),
@@ -393,8 +514,44 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         // `snprintf(ifname, IFNAMSIZ, "%s%%d", ops->kind)`.
         None => String::from("vlan%d"),
     };
-    if !pattern.contains("%d") && iface::lookup(&pattern).is_some() {
+    let name_user = req.ifname.is_some();
+    register_vlan_device_common(
+        &real,
+        proto,
+        vid,
+        &pattern,
+        req.address,
+        mtu,
+        name_user,
+        &data,
+        req.ifindex,
+    )
+}
+
+/// `alloc_netdev` + `register_vlan_dev` (+ `vlan_dev_init`) for both
+/// creation paths: rtnetlink's `vlan_newlink` and the ioctl's
+/// `register_vlan_device`. `pattern` is the name or a `%d` pattern,
+/// `address` an `IFLA_ADDRESS` (else the real device's, stolen).
+#[allow(clippy::too_many_arguments)]
+fn register_vlan_device_common(
+    real: &NetIfaceSnapshot,
+    proto: u16,
+    vid: u16,
+    pattern: &str,
+    address: Option<[u8; 6]>,
+    mtu: u32,
+    name_user: bool,
+    data: &VlanData,
+    ifindex: u32,
+) -> Result<String, i32> {
+    // `register_netdevice` → `dev_get_valid_name`: a name with no `%` that
+    // exists is -EEXIST.
+    if !pattern.contains('%') && iface::lookup(pattern).is_some() {
         return Err(EEXIST);
+    }
+    // NETDEV_REGISTER → `vlan_proc_add_dev` refuses the name "config".
+    if pattern == "config" {
+        return Err(EINVAL);
     }
     let mut v = Vlan {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -408,35 +565,54 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         real_dev_addr: real.mac,
         synced: RxMode::default(),
     };
-    apply_changes(&mut v, &data)?;
+    apply_changes(&mut v, data)?;
     ensure_notifier();
-    // `register_vlan_dev`: the VID on the real device first.
+    // `register_vlan_dev`: the VID on the real device first, then the
+    // GARP / MRP applicants when this is its first VLAN device.
     iface::vlan_vid_add(&real.name, proto, vid)?;
-    let (mac, stolen) = match req.address {
+    if on_real(real.ifindex).is_empty() {
+        if let Err(e) = init_applicants(real.ifindex) {
+            let _ = iface::vlan_vid_del(&real.name, proto, vid);
+            return Err(e);
+        }
+    }
+    let (mac, stolen) = match address {
         Some(addr) => (addr, false),
         None => (real.mac, true),
     };
     // `register_netdevice` (with the requested ifindex); a failure drops the
-    // VID again (`out_uninit_mvrp` → `out_vid_del`).
-    let name = iface::try_register_with_context(
-        &pattern,
-        mac,
-        v.id,
-        vlan_dev_hard_start_xmit,
-        req.ifindex,
-    )
-    .inspect_err(|_| {
+    // applicants of a first device and the VID again (`out_uninit_mvrp`,
+    // `out_uninit_gvrp`, `out_vid_del`).
+    let undo = || {
+        if on_real(real.ifindex).is_empty() {
+            uninit_applicants(real.ifindex);
+        }
         let _ = iface::vlan_vid_del(&real.name, proto, vid);
-    })?;
+    };
+    let name = iface::try_register_with_context(pattern, mac, v.id, vlan_dev_xmit_ctx, ifindex)
+        .inspect_err(|_| undo())?;
+    // `ndo_start_xmit` with the skb's fields (`skb->priority` for the
+    // egress map).
+    iface::set_send_info(&name, v.id, vlan_dev_hard_start_xmit);
+    // `dev_net_set(new_dev, net)`: the real device's namespace (the
+    // request's, where it was looked up). NARF registers in the initial one,
+    // so the device moves before anything else knows it.
+    if real.net_ns_id != 0 {
+        if let Err(e) = iface::dev_change_net_namespace(&name, real.net_ns_id) {
+            iface::unregister(&name);
+            undo();
+            return Err(e);
+        }
+    }
     // `register_vlan_dev`: `netdev_upper_dev_link(real_dev, dev)` after
-    // `register_netdevice`; a failure unregisters the device and drops the
-    // VID (`out_unregister_netdev`, `out_vid_del`).
+    // `register_netdevice`; a failure unregisters the device
+    // (`out_unregister_netdev`) and unwinds as above.
     let linked = iface::lookup(&name)
         .ok_or(ENODEV)
-        .and_then(|dev| crate::netdev_adj::netdev_upper_dev_link(&real, &dev));
+        .and_then(|dev| crate::netdev_adj::netdev_upper_dev_link(real, &dev));
     if let Err(e) = linked {
         iface::unregister(&name);
-        let _ = iface::vlan_vid_del(&real.name, proto, vid);
+        undo();
         return Err(e);
     }
     v.name = name.clone();
@@ -445,14 +621,17 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         // `NET_ADDR_STOLEN` (2) from the real device, `NET_ADDR_SET` (3)
         // from IFLA_ADDRESS; `NET_NAME_USER` (3) for a given name.
         e.addr_assign_type = if stolen { 2 } else { 3 };
-        if req.ifname.is_some() {
+        if name_user {
             e.name_assign_type = 3;
         }
         e.dev_id = real.dev_id;
         e.netdev_group = 0;
     });
+    // `vlan_ethtool_get_drvinfo`: driver, version, fw_version "N/A", no
+    // bus info.
     iface::set_driver_info(&name, VLAN_DRIVER, Some(VLAN_DRIVER_VERSION), String::new());
-    iface::set_offloads(&name, vlan_offloads(&real, proto));
+    iface::set_driver_fw_version(&name, String::from("N/A"));
+    iface::set_offloads(&name, vlan_offloads(real, proto));
     {
         let mut g = VLANS.lock();
         g.push(v);
@@ -462,26 +641,154 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     iface::set_ndo_open_stop(&name, vlan_open_stop);
     // `vlan_dev_init` starts with carrier off; `register_vlan_dev` then
     // transfers the real device's operstate.
-    transfer_operstate(&name, &real);
+    transfer_operstate(&name, real);
+    // NETDEV_REGISTER → `__vlan_device_event` → `vlan_proc_add_dev`.
+    proc_add_dev(&name);
     Ok(name)
 }
 
-/// The VLAN device's frame-ring offloads (`vlan_dev_fix_features` over
-/// the real device's `vlan_features`): checksum and TSO pass through when
-/// the real device inserts the tag in hardware, which leaves the frame it
-/// sees laid out as the stack built it. Without that, the tag goes into
-/// the frame and the stack resolves those offloads in software.
-/// LINUX-GAP: Linux keeps `real_dev->vlan_features` either way (drivers
-/// parse in-frame tags); NARF drivers are not required to.
-fn vlan_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::OffloadCapabilities {
-    if proto == ETH_P_8021Q && real.offloads.vlan_insert {
-        crate::OffloadCapabilities {
-            vlan_insert: false,
-            ..real.offloads
-        }
-    } else {
-        crate::OffloadCapabilities::default()
+// ── `vlan_features` ────────────────────────────────────────────────
+
+/// `NETIF_F_CSUM_MASK` and the TSO pair NARF's frame contract has one
+/// capability for (`NETIF_F_TSO | NETIF_F_TSO6`).
+pub const NETIF_F_CSUM_MASK: u64 = (1 << 1) | (1 << 3) | (1 << 4);
+pub const NETIF_F_TSO_BOTH: u64 = (1 << 16) | (1 << 20);
+
+/// `dev->vlan_features` the drivers published, by ifindex.
+static VLAN_FEATURES: IrqSafeSpinLock<Vec<(u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Publish interface `name`'s `dev->vlan_features` (`NETIF_F_*_BIT`
+/// numbering): the offloads its transmit path performs on a frame that
+/// carries one VLAN tag, whether in [`crate::TxMeta::vlan_tag`] or in the
+/// frame (`netif_skb_features` keeps `vlan_features` for any tagged skb;
+/// the driver finds the network header past an in-frame tag, as Atlantic's
+/// `skb_network_offset` use does). A driver that publishes none is taken to
+/// offload tagged frames only when it inserts the tag itself, with the
+/// offloads it has; the VLAN devices on `name` re-derive their features.
+/// `false` when `name` is not registered.
+pub fn set_vlan_features(name: &str, features: u64) -> bool {
+    let Some(dev) = iface::lookup(name) else {
+        return false;
+    };
+    // The notifier forgets the entry with the device.
+    ensure_notifier();
+    {
+        let mut g = VLAN_FEATURES.lock();
+        g.retain(|(i, _)| *i != dev.ifindex);
+        g.push((dev.ifindex, features));
     }
+    real_dev_features_event(name);
+    true
+}
+
+/// `dev->vlan_features` of `ifindex` as published, `None` when its driver
+/// published none.
+pub fn vlan_features(ifindex: u32) -> Option<u64> {
+    VLAN_FEATURES
+        .lock()
+        .iter()
+        .find(|(i, _)| *i == ifindex)
+        .map(|(_, f)| *f)
+}
+
+/// The frame-contract offloads `real` performs on a frame tagged with
+/// `proto`: `netif_skb_features` for a tagged skb (`features &
+/// (vlan_features | NETIF_F_HW_VLAN_*_TX)`), TSO only with checksum
+/// (`netdev_fix_features`). Without published `vlan_features`, the real
+/// device's own offloads when it inserts the tag (802.1Q with
+/// `NETIF_F_HW_VLAN_CTAG_TX`), else none.
+fn tagged_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::OffloadCapabilities {
+    let hw_tag = proto == ETH_P_8021Q && real.offloads.vlan_insert;
+    let vf = match vlan_features(real.ifindex) {
+        Some(vf) => vf,
+        None if hw_tag => NETIF_F_CSUM_MASK | NETIF_F_TSO_BOTH,
+        None => 0,
+    };
+    let csum = real.offloads.tx_checksum && vf & NETIF_F_CSUM_MASK != 0;
+    let tso = csum && vf & NETIF_F_TSO_BOTH == NETIF_F_TSO_BOTH;
+    crate::OffloadCapabilities {
+        tx_checksum: csum,
+        rx_checksum: false,
+        max_tso_bytes: if tso { real.offloads.max_tso_bytes } else { 0 },
+        vlan_insert: false,
+    }
+}
+
+/// The VLAN device's frame-contract offloads: `vlan_dev_init`'s
+/// `hw_features` (`NETIF_F_HW_CSUM`, `NETIF_F_GSO_SOFTWARE`, ... but no
+/// `NETIF_F_RXCSUM` or tag insertion) through `vlan_dev_fix_features`
+/// (`netdev_intersect_features(real_dev->vlan_features | NETIF_F_RXCSUM,
+/// real_dev->features)`), with `netif_inherit_tso_max`.
+/// LINUX-GAP: Linux keeps `NETIF_F_GSO_SOFTWARE` on the VLAN device and
+/// segments in `validate_xmit_skb` of a real device that cannot; NARF's
+/// stack segments for a device without TSO, so the VLAN device has TSO
+/// only when the real device does it on tagged frames.
+fn vlan_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::OffloadCapabilities {
+    tagged_offloads(real, proto)
+}
+
+/// `validate_xmit_skb`'s software fallbacks on the real device, for a
+/// frame whose `meta` asks for an offload `allowed` lacks (the features
+/// changed after the stack built it): `skb_gso_segment` of a TSO frame,
+/// `skb_checksum_help` of a checksum-offload one. The frames to send, or
+/// `None` to send `frame` as it is.
+fn sw_fallback(
+    frame: &[u8],
+    meta: &crate::TxMeta,
+    allowed: &crate::OffloadCapabilities,
+) -> Option<Result<Vec<Vec<u8>>, ()>> {
+    if let Some(mss) = meta.tso_mss {
+        if allowed.max_tso_bytes == 0 {
+            let segs = match frame.get(12..14) {
+                Some([0x86, 0xdd]) => crate::gso::segment_ipv6_tcp(frame, usize::from(mss)),
+                _ => crate::gso::segment_ipv4_tcp(frame, usize::from(mss)),
+            };
+            return Some(match segs {
+                // A payload within one MSS comes back as it was, with the
+                // checksum seed still in it.
+                Some(v) if v.len() == 1 && v[0].as_slice() == frame => {
+                    checksum_help(frame, crate::L4CsumKind::Tcp).map(|f| alloc::vec![f])
+                }
+                Some(v) => Ok(v),
+                None => Err(()),
+            });
+        }
+        return None;
+    }
+    let kind = meta.csum_l4?;
+    if allowed.tx_checksum {
+        return None;
+    }
+    Some(checksum_help(frame, kind).map(|f| alloc::vec![f]))
+}
+
+/// `skb_checksum_help`: complete the L4 checksum whose pseudo-header
+/// seed the stack left in place. SCTP's CRC32c has no fallback here.
+fn checksum_help(frame: &[u8], kind: crate::L4CsumKind) -> Result<Vec<u8>, ()> {
+    let eth = crate::pkt::ETH_HDR_LEN;
+    let (l4, proto) = match frame.get(12..14).ok_or(())? {
+        [0x08, 0x00] => {
+            let ihl = usize::from(frame.get(eth).ok_or(())? & 0x0f) * 4;
+            (eth + ihl, *frame.get(eth + 9).ok_or(())?)
+        }
+        [0x86, 0xdd] => (eth + 40, *frame.get(eth + 6).ok_or(())?),
+        _ => return Err(()),
+    };
+    let field = match (kind, proto) {
+        (crate::L4CsumKind::Tcp, crate::pkt::IP_PROTO_TCP) => l4 + 16,
+        (crate::L4CsumKind::Udp, crate::pkt::IP_PROTO_UDP) => l4 + 6,
+        _ => return Err(()),
+    };
+    if frame.len() < field + 2 {
+        return Err(());
+    }
+    let mut out = frame.to_vec();
+    let mut csum = crate::pkt::ip_checksum(&out[l4..]);
+    if proto == crate::pkt::IP_PROTO_UDP && csum == 0 {
+        csum = 0xffff;
+    }
+    out[field..field + 2].copy_from_slice(&csum.to_be_bytes());
+    Ok(out)
 }
 
 /// `netif_stacked_transfer_operstate(real, vlan)` unless `BRIDGE_BINDING`:
@@ -503,9 +810,38 @@ fn transfer_operstate(name: &str, real: &NetIfaceSnapshot) {
 /// `vlan_changelink`.
 fn vlan_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
     let data = data.map(parse_data).transpose()?.unwrap_or_default();
-    let mut g = VLANS.lock();
-    let v = g.iter_mut().find(|v| v.name == name).ok_or(ENODEV)?;
-    apply_changes(v, &data)
+    let (old, new) = {
+        let mut g = VLANS.lock();
+        let v = g.iter_mut().find(|v| v.name == name).ok_or(ENODEV)?;
+        let old = v.clone();
+        apply_changes(v, &data)?;
+        (old, v.clone())
+    };
+    flags_changed(&old, &new);
+    Ok(())
+}
+
+/// The tail of `vlan_dev_change_flags`: on a running device, a `GVRP` /
+/// `MVRP` flag that changed joins or leaves.
+fn flags_changed(old: &Vlan, new: &Vlan) {
+    if !iface::lookup(&new.name).is_some_and(|d| d.link_up) {
+        return;
+    }
+    let changed = old.flags ^ new.flags;
+    if changed & VLAN_FLAG_GVRP != 0 {
+        if new.flags & VLAN_FLAG_GVRP != 0 {
+            gvrp_request_join(new);
+        } else {
+            gvrp_request_leave(new);
+        }
+    }
+    if changed & VLAN_FLAG_MVRP != 0 {
+        if new.flags & VLAN_FLAG_MVRP != 0 {
+            mvrp_request_join(new);
+        } else {
+            mvrp_request_leave(new);
+        }
+    }
 }
 
 /// `vlan_dellink` → `unregister_vlan_dev`: the device leaves the registry
@@ -523,16 +859,7 @@ fn vlan_dellink(name: &str) -> Result<(), i32> {
         // `unregister_netdevice` closes it first (`vlan_dev_stop`).
         stop(&v);
     }
-    let real = iface::lookup_ifindex(v.real_ifindex);
-    // `unregister_vlan_dev`: `netdev_upper_dev_unlink(real_dev, dev)`, then
-    // `unregister_netdevice_queue`.
-    if let (Some(real), Some(dev)) = (real.as_ref(), iface::lookup(name)) {
-        crate::netdev_adj::netdev_upper_dev_unlink(real, &dev);
-    }
-    iface::unregister(name);
-    if let Some(real) = real {
-        let _ = iface::vlan_vid_del(&real.name, v.proto, v.vid);
-    }
+    unregister_vlan_dev(&v, None, None);
     Ok(())
 }
 
@@ -671,6 +998,53 @@ pub fn vlan_do_receive(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> VlanRx {
     VlanRx::Steered(Box::new(vdev))
 }
 
+/// The 802 layer's `dev_add_pack` handlers, after the packet sockets'
+/// (`deliver_ptype_list_skb`): MRP's `ETH_P_MVRP` (`mrp_rcv`) and LLC's
+/// `ETH_P_802_2` (`llc_rcv` → `stp_pdu_rcv` → `garp_pdu_rcv`). Only real
+/// devices with VLAN devices have applicants.
+pub(crate) fn ptype_base_rcv(dev: &NetIfaceSnapshot, skb: &RxSkb<'_>) {
+    if !active() {
+        return;
+    }
+    match skb.protocol {
+        mrp::ETH_P_MVRP => {
+            if let Some(pdu) = skb.frame.get(skb.net_off..) {
+                mrp::mrp_rcv(dev, skb.pkt_type, pdu);
+            }
+        }
+        crate::raw_sock::ETH_P_802_2 => {
+            garp::stp_llc_rcv(dev, skb.pkt_type, &skb.frame, skb.net_off)
+        }
+        _ => {}
+    }
+}
+
+/// `vlan_dev_hard_header` (the VLAN device's `header_ops->create`) for a
+/// frame the stack built on `dev` with a plain Ethernet header: a VLAN
+/// device without `REORDER_HDR` puts its tag in the header (the VID and
+/// the egress map's PCP for `priority`, the type after it; `skb->protocol`
+/// becomes the VLAN protocol), so its own taps and qdisc see it tagged.
+/// `None`: `dev` is not such a device, the frame stays as it is.
+pub(crate) fn dev_hard_header(
+    dev: &NetIfaceSnapshot,
+    frame: &[u8],
+    priority: u32,
+) -> Option<Vec<u8>> {
+    if !active() || frame.len() < crate::pkt::ETH_HDR_LEN {
+        return None;
+    }
+    let (cookie, send) = dev.send_context()?;
+    if send != vlan_dev_hard_start_xmit as usize {
+        return None;
+    }
+    let v = VLANS.lock().iter().find(|v| v.id == cookie).cloned()?;
+    if v.flags & VLAN_FLAG_REORDER_HDR != 0 {
+        return None;
+    }
+    let tci = v.vid | egress_qos_mask(&v, priority);
+    Some(insert_tag(frame, v.proto, tci))
+}
+
 /// `vlan_insert_tag`: a `(tpid, tci)` tag after the MAC addresses.
 fn insert_tag(frame: &[u8], tpid: u16, tci: u16) -> Vec<u8> {
     let mut v = Vec::with_capacity(frame.len() + VLAN_HLEN);
@@ -682,9 +1056,22 @@ fn insert_tag(frame: &[u8], tpid: u16, tci: u16) -> Vec<u8> {
     v
 }
 
-/// `vlan_dev_hard_start_xmit`, then `dev_queue_xmit` on the real device
-/// with `validate_xmit_vlan`.
-fn vlan_dev_hard_start_xmit(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
+/// The registration-time context hook: a send that carries no skb fields
+/// (the device's [`vlan_dev_hard_start_xmit`] replaces it at once).
+fn vlan_dev_xmit_ctx(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
+    vlan_dev_hard_start_xmit(cookie, frame, meta, iface::TxSkbInfo::default())
+}
+
+/// `vlan_dev_hard_start_xmit` (the device's send hook with the skb fields,
+/// [`iface::set_send_info`]), then `dev_queue_xmit` on the real device with
+/// `validate_xmit_vlan`; `skb->priority` and the recorded queue stay on the
+/// skb.
+fn vlan_dev_hard_start_xmit(
+    cookie: u64,
+    frame: &[u8],
+    meta: crate::TxMeta,
+    info: iface::TxSkbInfo,
+) -> Result<(), ()> {
     let v = VLANS
         .lock()
         .iter()
@@ -695,32 +1082,96 @@ fn vlan_dev_hard_start_xmit(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> R
     if frame.len() < crate::pkt::ETH_HDR_LEN {
         return Err(());
     }
-    // "Handle non-VLAN frames if they are sent to us": a frame that does not
-    // already carry this device's tag gets it as a hardware-style tag.
-    let in_frame = u16::from_be_bytes([frame[12], frame[13]]);
-    if v.flags & VLAN_FLAG_REORDER_HDR == 0 && in_frame == v.proto {
-        return real.xmit_meta(frame, meta);
-    }
-    let tci = v.vid | egress_qos_mask(&v, 0);
     // `vlan_hw_offload_capable`: 802.1Q needs NETIF_F_HW_VLAN_CTAG_TX (the
     // frame-ring contract has no STAG insertion).
-    if v.proto == ETH_P_8021Q && real.offloads.vlan_insert {
-        let meta = crate::TxMeta {
-            vlan_tag: Some(tci),
-            ..meta
-        };
-        return real.xmit_meta(frame, meta);
+    let hw_capable = v.proto == ETH_P_8021Q && real.offloads.vlan_insert;
+    // `netif_skb_features` of the tagged skb on the real device; what it
+    // lacks `validate_xmit_skb` does in software.
+    let allowed = tagged_offloads(&real, v.proto);
+    let in_frame = u16::from_be_bytes([frame[12], frame[13]]);
+    if v.flags & VLAN_FLAG_REORDER_HDR == 0 && in_frame == v.proto {
+        // The frame carries its outer tag in-band (`vlan_dev_hard_header`
+        // or the sender). "Let the real device insert it: some NICs can
+        // not offload checksum or TSO for frames carrying an in-band tag."
+        // A frame shorter than `VLAN_ETH_HLEN + 2`, or one already
+        // carrying a hardware-style tag, goes unchanged.
+        if hw_capable && meta.vlan_tag.is_none() && frame.len() >= crate::pkt::ETH_HDR_LEN + 6 {
+            let tci = u16::from_be_bytes([frame[14], frame[15]]);
+            let popped = pop_tag(frame);
+            return xmit_tagged(&real, &popped, meta, info, Some(tci), &allowed);
+        }
+        return xmit_tagged(&real, frame, meta, info, None, &allowed);
     }
-    // `__vlan_hwaccel_push_inside`. The device advertises no checksum / TSO
-    // offloads in this case, so `meta` carries none.
-    let tagged = insert_tag(frame, v.proto, tci);
-    real.xmit_meta(
-        &tagged,
-        crate::TxMeta {
-            vlan_tag: None,
-            ..meta
-        },
-    )
+    // `vlan_dev_get_egress_qos_mask(dev, skb->priority)`.
+    let tci = v.vid | egress_qos_mask(&v, info.priority);
+    if hw_capable {
+        return xmit_tagged(&real, frame, meta, info, Some(tci), &allowed);
+    }
+    // `validate_xmit_vlan` → `__vlan_hwaccel_push_inside`.
+    let (resolved, meta) = match sw_fallback(frame, &meta, &allowed) {
+        None => (alloc::vec![frame.to_vec()], meta),
+        Some(r) => (
+            r?,
+            crate::TxMeta {
+                more: meta.more,
+                ..crate::TxMeta::plain()
+            },
+        ),
+    };
+    let mut result = Ok(());
+    for f in &resolved {
+        let tagged = insert_tag(f, v.proto, tci);
+        result = result.and(real.xmit_meta_info(
+            &tagged,
+            crate::TxMeta {
+                vlan_tag: None,
+                ..meta
+            },
+            info,
+        ));
+    }
+    result
+}
+
+/// `dev_queue_xmit` on the real device of a frame (untagged, the tag in
+/// `hw_tag`; or tagged in-band, `hw_tag` `None`), with `validate_xmit_skb`'s
+/// software fallback for the offloads `allowed` lacks.
+fn xmit_tagged(
+    real: &NetIfaceSnapshot,
+    frame: &[u8],
+    meta: crate::TxMeta,
+    info: iface::TxSkbInfo,
+    hw_tag: Option<u16>,
+    allowed: &crate::OffloadCapabilities,
+) -> Result<(), ()> {
+    let Some(resolved) = sw_fallback(frame, &meta, allowed) else {
+        return real.xmit_meta_info(
+            frame,
+            crate::TxMeta {
+                vlan_tag: hw_tag.or(meta.vlan_tag),
+                ..meta
+            },
+            info,
+        );
+    };
+    let plain = crate::TxMeta {
+        vlan_tag: hw_tag.or(meta.vlan_tag),
+        more: meta.more,
+        ..crate::TxMeta::plain()
+    };
+    let mut result = Ok(());
+    for f in resolved? {
+        result = result.and(real.xmit_meta_info(&f, plain, info));
+    }
+    result
+}
+
+/// `__skb_vlan_pop`: the outer in-frame tag out of `frame`.
+fn pop_tag(frame: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(frame.len() - VLAN_HLEN);
+    v.extend_from_slice(&frame[..12]);
+    v.extend_from_slice(&frame[12 + VLAN_HLEN..]);
+    v
 }
 
 /// `ndo_open` (`vlan_dev_open`, before IFF_UP is set: its `-ENETDOWN` is
@@ -769,6 +1220,12 @@ fn open(v: &Vlan) {
         let _ = iface::dev_hw_addr_add(real.net_ns_id, real.ifindex, dev.mac, true);
     }
     set_real_dev_addr(&v.name, real.mac);
+    if v.flags & VLAN_FLAG_GVRP != 0 {
+        gvrp_request_join(v);
+    }
+    if v.flags & VLAN_FLAG_MVRP != 0 {
+        mvrp_request_join(v);
+    }
     // `dev_open` → `dev_set_rx_mode` → `vlan_dev_set_rx_mode`: the address
     // lists only. Promiscuity / allmulti set while down are not passed on
     // (`vlan_dev_change_rx_flags` acts only while IFF_UP).
@@ -868,6 +1325,9 @@ struct VlanControl {
 }
 
 impl iface::DeviceControl for VlanControl {
+    fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
+        Some(self)
+    }
     fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {
         let Some((real_ifindex, _, _, _)) = vlan_dev_info(&self.name) else {
             return Err(ENODEV);
@@ -905,6 +1365,57 @@ impl iface::DeviceControl for VlanControl {
             sync_mode(&self.name, &real, want);
         }
         Ok(())
+    }
+}
+
+impl VlanControl {
+    /// `vlan_dev_priv(dev)->real_dev`'s name.
+    fn real_name(&self) -> Result<String, i32> {
+        let (real_ifindex, _, _, _) = vlan_dev_info(&self.name).ok_or(ENODEV)?;
+        Ok(iface::lookup_ifindex(real_ifindex).ok_or(ENODEV)?.name)
+    }
+}
+
+/// `vlan_ethtool_ops` (`get_link_ksettings`, `get_ts_info`; `get_drvinfo`
+/// is the driver info set at creation, `get_link` the core's
+/// `ethtool_op_get_link`) and the `ndo_hwtstamp_get` / `_set` of
+/// `vlan_netdev_ops`. Every other ethtool op is absent (-EOPNOTSUPP).
+impl crate::nic::NicControl for VlanControl {
+    /// `vlan_ethtool_get_link_ksettings`: `__ethtool_get_link_ksettings`
+    /// of the real device.
+    fn link_ksettings(&self) -> crate::nic::Result<crate::nic::LinkKsettings> {
+        crate::nic::with_control(&self.real_name()?, |d| d.link_ksettings())
+    }
+    /// `vlan_ethtool_get_ts_info`: `ethtool_get_ts_info_by_layer` of the
+    /// real device (its driver's, or `ethtool_op_get_ts_info`'s software
+    /// capabilities when it has none).
+    fn timestamp_info(&self) -> (u32, u32, u32) {
+        let default = ((1 << 1) | (1 << 3) | (1 << 4), 1, 1);
+        self.real_name()
+            .and_then(|real| crate::nic::with_control(&real, |d| Ok(d.timestamp_info())))
+            .unwrap_or(default)
+    }
+    fn clock_index(&self) -> i32 {
+        self.real_name()
+            .and_then(|real| crate::nic::with_control(&real, |d| Ok(d.clock_index())))
+            .unwrap_or(-1)
+    }
+    /// `vlan_hwtstamp_get`: `generic_hwtstamp_get_lower(real_dev, cfg)`.
+    fn hwtstamp_get(&self) -> crate::nic::Result<crate::nic::HwTstampConfig> {
+        crate::nic::hwtstamp_get(&self.real_name()?)
+    }
+    /// `vlan_hwtstamp_set`: -EOPNOTSUPP across namespaces, else
+    /// `generic_hwtstamp_set_lower(real_dev, cfg)`.
+    fn hwtstamp_set(
+        &self,
+        c: crate::nic::HwTstampConfig,
+    ) -> crate::nic::Result<crate::nic::HwTstampConfig> {
+        let real = self.real_name()?;
+        let ns = |n: &str| iface::lookup(n).map(|d| d.net_ns_id);
+        if ns(&self.name) != ns(&real) {
+            return Err(EOPNOTSUPP);
+        }
+        crate::nic::hwtstamp_set(&real, c)
     }
 }
 
@@ -1020,10 +1531,7 @@ pub(crate) fn real_dev_unregister(real: &NetIfaceSnapshot) {
             g.retain(|x| x.id != v.id);
             NR_VLANS.store(g.len(), Ordering::Release);
         }
-        if let Some(dev) = iface::lookup(&v.name) {
-            crate::netdev_adj::netdev_upper_dev_unlink(real, &dev);
-        }
-        iface::unregister(&v.name);
+        unregister_vlan_dev(&v, None, Some(real));
     }
 }
 
@@ -1043,19 +1551,36 @@ pub(crate) fn dev_unregistered(dev: &NetIfaceSnapshot) {
         NR_VLANS.store(g.len(), Ordering::Release);
         v
     };
-    if let Some(real) = iface::lookup_ifindex(v.real_ifindex) {
-        crate::netdev_adj::netdev_upper_dev_unlink(&real, dev);
-        let _ = iface::vlan_vid_del(&real.name, v.proto, v.vid);
-    }
+    unregister_vlan_dev(&v, Some(dev), None);
 }
 
 /// `vlan_device_event` / `vlan_dev_work` for a VLAN device's real device
 /// and for VLAN devices themselves, on the netdev notifier chain.
 fn vlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
+    // NETDEV_UNREGISTER of a device still registered is a namespace move
+    // (`dev->reg_state != NETREG_UNREGISTERING`).
+    let moving =
+        event == nn::NETDEV_UNREGISTER && iface::lookup_ifindex(info.dev.ifindex).is_some();
+    if event == nn::NETDEV_UNREGISTER && !moving {
+        VLAN_FEATURES.lock().retain(|(i, _)| *i != info.dev.ifindex);
+    }
     if !active() {
         return nn::NOTIFY_DONE;
     }
     let name = info.dev.name.as_str();
+    // `__vlan_device_event` of a VLAN device that moves: its
+    // `/proc/net/vlan` file goes with NETDEV_UNREGISTER and comes back with
+    // NETDEV_REGISTER; "twiddle thumbs on netns device moves" for the rest.
+    if moving {
+        if is_vlan_dev(name) {
+            proc_rem_dev(name);
+        }
+        return nn::NOTIFY_DONE;
+    }
+    if event == nn::NETDEV_REGISTER && is_vlan_dev(name) {
+        proc_add_dev(name);
+        return nn::NOTIFY_DONE;
+    }
     match event {
         nn::NETDEV_UP | nn::NETDEV_DOWN => real_dev_link_event(name),
         nn::NETDEV_CHANGE => real_dev_carrier_event(name),
@@ -1095,6 +1620,337 @@ fn real_dev_features_event(name: &str) {
     for v in on_real(real.ifindex) {
         iface::set_offloads(&v.name, vlan_offloads(&real, v.proto));
     }
+}
+
+// ── vconfig ioctls (`vlan_ioctl_handler`) ──────────────────────────
+
+/// `enum vlan_ioctl_cmds` (include/uapi/linux/if_vlan.h).
+pub const ADD_VLAN_CMD: i32 = 0;
+pub const DEL_VLAN_CMD: i32 = 1;
+pub const SET_VLAN_INGRESS_PRIORITY_CMD: i32 = 2;
+pub const SET_VLAN_EGRESS_PRIORITY_CMD: i32 = 3;
+pub const GET_VLAN_INGRESS_PRIORITY_CMD: i32 = 4;
+pub const GET_VLAN_EGRESS_PRIORITY_CMD: i32 = 5;
+pub const SET_VLAN_NAME_TYPE_CMD: i32 = 6;
+pub const SET_VLAN_FLAG_CMD: i32 = 7;
+pub const GET_VLAN_REALDEV_NAME_CMD: i32 = 8;
+pub const GET_VLAN_VID_CMD: i32 = 9;
+/// `enum vlan_name_types`.
+pub const VLAN_NAME_TYPE_PLUS_VID: u32 = 0;
+pub const VLAN_NAME_TYPE_RAW_PLUS_VID: u32 = 1;
+pub const VLAN_NAME_TYPE_PLUS_VID_NO_PAD: u32 = 2;
+pub const VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD: u32 = 3;
+const VLAN_NAME_TYPE_HIGHEST: u32 = 4;
+/// `sizeof(struct vlan_ioctl_args)`: `int cmd`, `char device1[24]`, the
+/// 24-byte union (`device2`, `VID`, `skb_priority`, `name_type`,
+/// `bind_type`, `flag`), `short vlan_qos`, padded to 4.
+pub const VLAN_IOCTL_ARGS_LEN: usize = 56;
+const IFNAMSIZ: usize = 16;
+const EPERM: i32 = 1;
+
+/// `vlan_net->name_type` per network namespace
+/// (`VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD` until set, `vlan_init_net`).
+static NAME_TYPES: IrqSafeSpinLock<Vec<(u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
+
+fn name_type(net_ns_id: u64) -> u32 {
+    NAME_TYPES
+        .lock()
+        .iter()
+        .find(|(ns, _)| *ns == net_ns_id)
+        .map_or(VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD, |(_, t)| *t)
+}
+
+fn set_name_type(net_ns_id: u64, t: u32) {
+    let mut g = NAME_TYPES.lock();
+    match g.iter_mut().find(|(ns, _)| *ns == net_ns_id) {
+        Some(slot) => slot.1 = t,
+        None => g.push((net_ns_id, t)),
+    }
+}
+
+/// `snprintf(name, IFNAMSIZ, ...)`: at most `IFNAMSIZ - 1` bytes.
+fn ifnamsiz(mut name: String) -> String {
+    name.truncate(IFNAMSIZ - 1);
+    name
+}
+
+/// `register_vlan_device`: an 802.1Q VLAN device on `real` named by the
+/// namespace's name type, `REORDER_HDR`, the real device's MTU and
+/// address (`NET_NAME_UNKNOWN`).
+fn register_vlan_device(real: &NetIfaceSnapshot, vid: u16) -> Result<(), i32> {
+    if vid >= VLAN_VID_MASK {
+        return Err(ERANGE);
+    }
+    // `vlan_check_real_dev`.
+    if real.hatype() != crate::raw_sock::ARPHRD_ETHER {
+        return Err(EOPNOTSUPP);
+    }
+    if find_dev(real.ifindex, ETH_P_8021Q, vid).is_some() {
+        return Err(EEXIST);
+    }
+    let name = ifnamsiz(match name_type(real.net_ns_id) {
+        // eth1.0005
+        VLAN_NAME_TYPE_RAW_PLUS_VID => alloc::format!("{}.{:04}", real.name, vid),
+        // vlan5
+        VLAN_NAME_TYPE_PLUS_VID_NO_PAD => alloc::format!("vlan{vid}"),
+        // eth0.5
+        VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD => alloc::format!("{}.{vid}", real.name),
+        // vlan0005
+        _ => alloc::format!("vlan{vid:04}"),
+    });
+    register_vlan_device_common(
+        real,
+        ETH_P_8021Q,
+        vid,
+        &name,
+        None,
+        real.mtu,
+        false,
+        &VlanData::default(),
+        0,
+    )
+    .map(drop)
+}
+
+/// The NUL-terminated string at `b` (`args.device1[23] = 0` first).
+fn c_str(b: &[u8]) -> &str {
+    let end = b.iter().position(|c| *c == 0).unwrap_or(b.len());
+    core::str::from_utf8(&b[..end]).unwrap_or("")
+}
+
+/// `vlan_ioctl_handler` (`SIOCGIFVLAN` / `SIOCSIFVLAN`) on the
+/// `struct vlan_ioctl_args` copied from the caller, in namespace
+/// `net_ns_id`; `net_admin` is `ns_capable(net->user_ns, CAP_NET_ADMIN)`.
+/// `Ok(true)`: copy `args` back (`GET_VLAN_REALDEV_NAME_CMD`,
+/// `GET_VLAN_VID_CMD`). The device is looked up before the capability
+/// check, as in Linux.
+pub fn vlan_ioctl_handler(
+    net_ns_id: u64,
+    args: &mut [u8; VLAN_IOCTL_ARGS_LEN],
+    net_admin: bool,
+) -> Result<bool, i32> {
+    // "Null terminate this sucker, just in case."
+    args[4 + 23] = 0;
+    args[28 + 23] = 0;
+    let cmd = i32::from_ne_bytes(args[0..4].try_into().unwrap());
+    let u32_at = |a: &[u8; VLAN_IOCTL_ARGS_LEN]| u32::from_ne_bytes(a[28..32].try_into().unwrap());
+    let vlan_qos = i16::from_ne_bytes([args[52], args[53]]);
+    let device1 = String::from(c_str(&args[4..28]));
+    let dev = match cmd {
+        SET_VLAN_INGRESS_PRIORITY_CMD
+        | SET_VLAN_EGRESS_PRIORITY_CMD
+        | SET_VLAN_FLAG_CMD
+        | ADD_VLAN_CMD
+        | DEL_VLAN_CMD
+        | GET_VLAN_REALDEV_NAME_CMD
+        | GET_VLAN_VID_CMD => {
+            let dev = iface::lookup_in(net_ns_id, &device1).ok_or(ENODEV)?;
+            if cmd != ADD_VLAN_CMD && !is_vlan_dev(&dev.name) {
+                return Err(EINVAL);
+            }
+            Some(dev)
+        }
+        _ => None,
+    };
+    let admin = || if net_admin { Ok(()) } else { Err(EPERM) };
+    match (cmd, dev) {
+        (SET_VLAN_INGRESS_PRIORITY_CMD, Some(dev)) => {
+            admin()?;
+            let mut g = VLANS.lock();
+            if let Some(v) = g.iter_mut().find(|v| v.name == dev.name) {
+                set_ingress_priority(v, u32_at(args), vlan_qos as u16 as u32);
+            }
+            Ok(false)
+        }
+        (SET_VLAN_EGRESS_PRIORITY_CMD, Some(dev)) => {
+            admin()?;
+            let mut g = VLANS.lock();
+            if let Some(v) = g.iter_mut().find(|v| v.name == dev.name) {
+                set_egress_priority(v, u32_at(args), vlan_qos as u16 as u32);
+            }
+            Ok(false)
+        }
+        (SET_VLAN_FLAG_CMD, Some(dev)) => {
+            admin()?;
+            // `vlan_dev_change_flags(dev, vlan_qos ? u.flag : 0, u.flag)`.
+            let flag = u32_at(args);
+            let data = VlanData {
+                flags: Some((if vlan_qos != 0 { flag } else { 0 }, flag)),
+                ..VlanData::default()
+            };
+            let (old, new) = {
+                let mut g = VLANS.lock();
+                let v = g.iter_mut().find(|v| v.name == dev.name).ok_or(ENODEV)?;
+                let old = v.clone();
+                apply_changes(v, &data)?;
+                (old, v.clone())
+            };
+            flags_changed(&old, &new);
+            Ok(false)
+        }
+        (SET_VLAN_NAME_TYPE_CMD, _) => {
+            admin()?;
+            let t = u32_at(args);
+            if t >= VLAN_NAME_TYPE_HIGHEST {
+                return Err(EINVAL);
+            }
+            set_name_type(net_ns_id, t);
+            Ok(false)
+        }
+        (ADD_VLAN_CMD, Some(dev)) => {
+            admin()?;
+            register_vlan_device(&dev, u32_at(args) as u16).map(|()| false)
+        }
+        (DEL_VLAN_CMD, Some(dev)) => {
+            admin()?;
+            // `unregister_vlan_dev(dev, NULL)`.
+            let _ = vlan_dellink(&dev.name);
+            Ok(false)
+        }
+        (GET_VLAN_REALDEV_NAME_CMD, Some(dev)) => {
+            // `vlan_dev_get_realdev_name`: `strscpy_pad` into device2.
+            let real = vlan_dev_info(&dev.name)
+                .and_then(|(r, _, _, _)| iface::lookup_ifindex(r))
+                .map(|r| r.name)
+                .unwrap_or_default();
+            args[28..52].fill(0);
+            let n = real.len().min(23);
+            args[28..28 + n].copy_from_slice(&real.as_bytes()[..n]);
+            Ok(true)
+        }
+        (GET_VLAN_VID_CMD, Some(dev)) => {
+            let vid = vlan_dev_info(&dev.name).map_or(0, |(_, vid, _, _)| vid);
+            args[28..32].copy_from_slice(&i32::from(vid).to_ne_bytes());
+            Ok(true)
+        }
+        _ => Err(EOPNOTSUPP),
+    }
+}
+
+// ── /proc/net/vlan (`vlanproc.c`) ───────────────────────────────────
+
+/// `vlan_name_type_str`.
+const VLAN_NAME_TYPE_STR: [&str; 4] = [
+    "VLAN_NAME_TYPE_PLUS_VID",
+    "VLAN_NAME_TYPE_RAW_PLUS_VID",
+    "VLAN_NAME_TYPE_PLUS_VID_NO_PAD",
+    "VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD",
+];
+
+/// The hooks that add and remove `/proc/net/vlan/<dev>`
+/// (`vlan_proc_add_dev` / `vlan_proc_rem_dev`); the procfs owner installs
+/// them ([`install_proc_hooks`]).
+static PROC_HOOKS: IrqSafeSpinLock<Option<(fn(&str), fn(&str))>> = IrqSafeSpinLock::new(None);
+
+/// Install the `/proc/net/vlan/<dev>` add / remove hooks, and add the
+/// files of the VLAN devices that already exist.
+pub fn install_proc_hooks(add: fn(&str), remove: fn(&str)) {
+    *PROC_HOOKS.lock() = Some((add, remove));
+    let names: Vec<String> = VLANS.lock().iter().map(|v| v.name.clone()).collect();
+    for name in names {
+        add(&name);
+    }
+}
+
+fn proc_add_dev(name: &str) {
+    let hooks = *PROC_HOOKS.lock();
+    if let Some((add, _)) = hooks {
+        add(name);
+    }
+}
+
+fn proc_rem_dev(name: &str) {
+    let hooks = *PROC_HOOKS.lock();
+    if let Some((_, remove)) = hooks {
+        remove(name);
+    }
+}
+
+/// `vlan_seq_show` over `vlan_seq_ops`: `/proc/net/vlan/config` of
+/// namespace `net_ns_id`, its VLAN devices by ifindex.
+pub fn proc_config_show(net_ns_id: u64) -> String {
+    use core::fmt::Write;
+    let mut out = String::from("VLAN Dev name\t | VLAN ID\n");
+    let t = name_type(net_ns_id);
+    let _ = writeln!(
+        out,
+        "Name-Type: {}",
+        VLAN_NAME_TYPE_STR
+            .get(t as usize)
+            .copied()
+            .unwrap_or("UNKNOWN")
+    );
+    let mut devs: Vec<(u32, String, u16, String)> = VLANS
+        .lock()
+        .iter()
+        .map(|v| (v.name.clone(), v.vid, v.real_ifindex))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .filter_map(|(name, vid, real)| {
+            let dev = iface::lookup(&name).filter(|d| d.net_ns_id == net_ns_id)?;
+            let real = iface::lookup_ifindex(real)?.name;
+            Some((dev.ifindex, name, vid, real))
+        })
+        .collect();
+    devs.sort_by_key(|d| d.0);
+    for (_, name, vid, real) in devs {
+        let _ = writeln!(out, "{name:<15}| {vid}  | {real}");
+    }
+    out
+}
+
+/// `vlandev_seq_show`: `/proc/net/vlan/<dev>`. `priv_flags` is
+/// `IFF_802_1Q_VLAN | IFF_UNICAST_FLT | IFF_NO_QUEUE` (`vlan_setup`,
+/// which also drops `IFF_TX_SKB_SHARING` and `netif_keep_dst`'s
+/// `IFF_XMIT_DST_RELEASE{,_PERM}`).
+pub fn proc_dev_show(name: &str) -> String {
+    use core::fmt::Write;
+    let Some(v) = VLANS.lock().iter().find(|v| v.name == name).cloned() else {
+        return String::new();
+    };
+    let Some(dev) = iface::lookup(name) else {
+        return String::new();
+    };
+    let real = iface::lookup_ifindex(v.real_ifindex)
+        .map(|r| r.name)
+        .unwrap_or_default();
+    const PRIV_FLAGS: u32 = 1 | (1 << 12) | (1 << 19);
+    let s = &dev.stats;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}  VID: {}\t REORDER_HDR: {}  dev->priv_flags: {:x}",
+        name,
+        v.vid,
+        v.flags & 1,
+        PRIV_FLAGS
+    );
+    let row = |out: &mut String, what: &str, n: u64| {
+        let _ = writeln!(out, "{what:>30} {n:>12}");
+    };
+    row(&mut out, "total frames received", s.rx_packets);
+    row(&mut out, "total bytes received", s.rx_bytes);
+    row(&mut out, "Broadcast/Multicast Rcvd", s.rx_multicast);
+    out.push('\n');
+    row(&mut out, "total frames transmitted", s.tx_packets);
+    row(&mut out, "total bytes transmitted", s.tx_bytes);
+    let _ = write!(out, "Device: {real}");
+    let m = &v.ingress_priority_map;
+    let _ = write!(
+        out,
+        "\nINGRESS priority mappings: 0:{}  1:{}  2:{}  3:{}  4:{}  5:{}  6:{} 7:{}\n",
+        m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]
+    );
+    out.push_str(" EGRESS priority mappings: ");
+    for bucket in 0..16u32 {
+        for (prio, qos) in v.egress.iter().rev() {
+            if prio & 0xf == bucket {
+                let _ = write!(out, "{}:{} ", prio, (qos >> 13) & 0x7);
+            }
+        }
+    }
+    out.push('\n');
+    out
 }
 
 /// Every VLAN device, for tests.

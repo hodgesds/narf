@@ -594,6 +594,11 @@ pub fn register_netdev(nic: &Arc<AqNic>) -> AqResult {
     };
     let name = nic.ndev.ifname.get();
     narf_net::iface::set_offloads(name, aq_ndev_offloads(hw_features));
+    // `ndev->vlan_features` (`aq_nic_ndev_init`): the offloads for tagged
+    // frames; `aq_nic_map_skb` finds the network header past an in-frame
+    // tag (`skb_network_offset`).
+    let vlan_features = nic.lock().ndev.vlan_features;
+    narf_net::vlan::set_vlan_features(name, crate::ethtool::netif_features_from_aq(vlan_features));
     let _ = narf_net::iface::set_hw_features(
         name,
         hw_features & !AQ_CONTRACT_FEATURES,

@@ -376,8 +376,14 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   `rx_handler`: SecTAG validation, replay window, validation modes,
   `macsec_post_decrypt`, `handle_not_macsec`, the `nosci` path) and the
   counters Linux keeps (per-SA / per-SC / per-SecY, `tstats` packets and
-  bytes, `rx_dropped` / `tx_dropped` / `rx_errors`). Devices live in the
-  initial namespace; `iface::unregister` of a lower device deletes its
+  bytes, `rx_dropped` / `tx_dropped` / `rx_errors`). A device is created
+  in the sender's namespace on a real device of that namespace; the genl
+  family reaches and dumps only the sender's namespace's devices; a
+  changelink that reaches the real device's driver across namespaces is
+  `EPERM` (`macsec_changelink_check_netns`; NARF's link ops carry no
+  sender credentials, so CAP_NET_ADMIN there is never assumed); a lower
+  device moved to another namespace takes its MACsec devices with it.
+  `iface::unregister` of a lower device deletes its
   MACsec devices (`macsec_notify(NETDEV_UNREGISTER)`), and `macsec_notify`
   on the netdev notifier chain stacks the lower device's carrier
   (NETDEV_UP / DOWN / CHANGE, `netif_stacked_transfer_operstate`), lowers
@@ -393,16 +399,36 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   `add/upd/del_txsa` and `get_dev/tx_sc/tx_sa/rx_sc/rx_sa_stats` (filling
   the zeroed `&mut *Stats` they are handed and returning `Result<()>`;
   partial stats alongside an error are allowed; the core drops the
-  error), plus `rx_uses_md_dst` (default false), each taking a
+  error), plus `rx_uses_md_dst` (default false; a driver that sets it
+  marks each frame it decrypted with `macsec::netif_receive_with_md_dst(sci,
+  || receive)`, the `METADATA_MACSEC` dst, and only marked frames are
+  diverted, to the SecY with that RX SC), each taking a
   `MacsecContext { iface, offload, secy, rx_sc, sa: SaContext {
   update_pn, assoc_num, key, rx_sa, tx_sa }, live }`. Every op defaults to
   -EOPNOTSUPP (Linux treats a *missing* op as success). Ops run under the
   MACsec configuration lock (`rtnl_lock`), never under a SecY lock, in
   `drivers/net/macsec.c`'s order (`macsec_add_dev` / `macsec_upd_*`;
   `mdo_del_secy` before `mdo_dev_stop` on delete). `set_macsec_offload /
-  macsec_offload` keep a per-interface registry (= `macsec_ops` +
-  `NETIF_F_HW_MACSEC`); `clear_macsec_offload` withdraws it without
-  running an op (a driver may call it under its own lock).
+  macsec_offload` keep a per-interface registry (= `macsec_ops`);
+  `clear_macsec_offload` withdraws it without running an op (a driver may
+  call it under its own lock). `offload mac` also needs
+  `NETIF_F_HW_MACSEC` (bit 58, `macsec_check_offload`): while active when
+  the driver lists it in its `hw_features`, else fixed on while the ops
+  are registered; `offload phy` is -EOPNOTSUPP (no PHY layer).
+  *Features* (`macsec_dev_init`, `macsec_fix_features`): the driver-owned
+  bits follow the lower device's (`MACSEC_FEATURES`: the CTAG / STAG
+  filters; offloaded, `MACSEC_OFFLOAD_FEATURES`: + LRO, RXHASH); an
+  offloaded SecY takes the lower checksum offloads and TSO with its
+  `max_tso_bytes` (`macsec_inherit_tso_max`), never tag insertion; a
+  software one none. The device's `NicControl` is `macsec_fix_features`
+  and `macsec_vlan_rx_add_vid` / `_kill_vid` (an offloaded SecY registers a
+  VLAN's VID on the lower device); `macsec_update_offload` drops the VLAN
+  filters before switching off and pushes them after switching on, rolling
+  back on a push error; deleting an offloaded SecY releases its VLANs' VIDs
+  below. *Receive*: a decrypted frame goes through the device's GRO
+  (`gro_cells_receive`; GRO on from creation), clones and frames an offload
+  decrypted through `__netif_rx` / `RX_HANDLER_ANOTHER`, all with the RX
+  queue, hash and timestamp kept and, decrypted, `CHECKSUM_NONE`.
   *Live SecY*: `SecY` (sci, netdev name + `ifindex`, mac, key/icv length,
   validate_frames, xpn, `operational()`, protect_frames,
   replay_protect/window, `TxSc { active, encoding_sa, encrypt, send_sci,
@@ -426,7 +452,9 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   -EEXIST, duplicate SecY SCI -EBUSY, taken name -EEXIST, unknown SC/SA
   -ENODEV, rollback on a driver error. Framework hooks it added:
   `iface::netdev_rx_handler_register` / `_unregister` / `netdev_rx_handler`
-  (`RxHandlerResult::{Consumed, Pass(window)}`, run after the packet taps),
+  (`NetdevRxHandler = fn(&NetIfaceSnapshot, &mut [u8], &RxMeta,
+  Option<u16> /* skb_get_rx_queue */) -> RxHandlerResult`,
+  `RxHandlerResult::{Consumed, Pass(window)}`, run after the packet taps),
   `iface::set_sw_netstats` + `dev_sw_netstats_rx_add` / `_tx_add`,
   `iface::note_tx_dropped` / `note_rx_errors`, and
   `netlink_route::link_ops` (`RtnlLinkOps`, `rtnl_link_register`,
@@ -1285,9 +1313,11 @@ device type"), needs CAP_NET_ADMIN over the namespace (`EPERM` for a
 handle delegated for one interface), runs `newlink`, then
 `rtnl_configure_link`'s IFF_UP; a device that fails to open is removed with
 `dellink` and the open's errno returned. `RTM_DELLINK` finds the device by
-ifindex or `IFLA_IFNAME` (unknown: `ENODEV`; neither: `EINVAL`; only
-`IFLA_GROUP`: `EOPNOTSUPP`, LINUX-GAP) and calls its kind's `dellink`
-(`EOPNOTSUPP` without one). Link dumps carry `IFLA_LINK` (when it differs
+ifindex or `IFLA_IFNAME` (unknown: `ENODEV`; neither: `EINVAL`) and calls
+its kind's `dellink` (`EOPNOTSUPP` without one); with only `IFLA_GROUP` it
+deletes every device of that group in the namespace (`rtnl_group_dellink`:
+group 0 `EPERM`, a member without `dellink` `EOPNOTSUPP` before any goes,
+no member `ENODEV`). Link dumps carry `IFLA_LINK` (when it differs
 from the device) and `IFLA_LINKINFO { IFLA_INFO_KIND, IFLA_INFO_DATA }`
 (`rtnl_link_fill`) for a device with link ops, and an `IFLA_LINKINFO` kind
 in a dump request filters to that kind's devices with
@@ -1405,7 +1435,17 @@ Subsystems may register additional generic-netlink families by stable ID and
 name, with immutable operation/group descriptors and a request callback.
 Duplicate IDs or names are rejected. Family callbacks return attribute streams;
 the netlink core owns generic headers, multipart termination, acknowledgements,
-and sequence/sender fields.
+and sequence/sender fields. `register_dump_handler(id, command, dumpit)`
+runs that command's dumps as `netlink_dump` does: `dumpit(command, attrs,
+&mut DumpSkb, &mut NetlinkCallback, context)` once per dump skb
+(`SKB_WITH_OVERHEAD(32768)` bytes; `DumpSkb::put` refuses a message that
+does not fit, `-EMSGSIZE`) until a pass adds nothing, keeping its position
+in `NetlinkCallback::args`; `put(.., check = true)` is
+`genl_dump_check_consistent` against `NetlinkCallback::seq` (the family's
+generation), marking the message, and then `NLMSG_DONE`, `NLM_F_DUMP_INTR`
+when the generation moved between passes; a dumpit error ends the dump in
+`NLMSG_DONE` (`dump_done_errno`). The MACsec family's `GET_TXSC` dump uses
+it (`macsec_dump_txsc`, `macsec_generation`).
 Generic control errors honor `NETLINK_CAP_ACK` and `NETLINK_EXT_ACK` with the
 same capped echo and diagnostic-TLV rules as rtnetlink.
 
@@ -2483,11 +2523,17 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
   same `(link, protocol, VID)` `EEXIST`, `IFLA_MTU` above the link's MTU
   `EINVAL`. The device starts down with `REORDER_HDR`, the link's MTU and
   (without `IFLA_ADDRESS`) its address (`NET_ADDR_STOLEN`), the default
-  name `vlan%d`, driver info "802.1Q VLAN Support" 1.8, and the link's
-  carrier / dormant / testing state; `iface::vlan_vid_add` registers its VID
-  on the link first. Its frame-ring offloads are the link's checksum / TSO
-  offloads when the link inserts 802.1Q tags in hardware, else none
-  (LINUX-GAP: Linux keeps `vlan_features`).
+  name `vlan%d`, driver info "802.1Q VLAN Support" 1.8 (firmware "N/A"),
+  and the link's carrier / dormant / testing state; `iface::vlan_vid_add` registers its VID
+  on the link first. Its frame-ring offloads (`vlan_dev_fix_features`) are
+  the link's checksum / TSO offloads for tagged frames: those its
+  `dev->vlan_features` allow, which a driver publishes with
+  `vlan::set_vlan_features(name, NETIF_F_* bits)` when its transmit path
+  finds the network header past an in-frame tag; without that, the link's
+  own offloads when it inserts 802.1Q tags in hardware, else none. Never
+  `NETIF_F_RXCSUM` or tag insertion; TSO only with checksum and with the
+  link's `max_tso_bytes` (`netif_inherit_tso_max`; LINUX-GAP: no
+  `NETIF_F_GSO_SOFTWARE` on the VLAN device, the stack segments instead).
 - Receive (`vlan::vlan_do_receive`, called by the receive core for a
   present tag and again after a stripped priority tag): the device for
   `(skb->dev, proto, VID)` takes the frame (`another_round`: generic XDP and
@@ -2499,10 +2545,15 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
   multicast and the bytes past the MAC header. Protocol-specific packet
   hooks bound to the link still see the frame (`orig_dev`).
 - Transmit (the device's send hook, `vlan_dev_hard_start_xmit` +
-  `validate_xmit_vlan`): TCI = VID | the egress map's PCP for priority 0
-  (LINUX-GAP: no `skb->priority` on NARF's transmit path); 802.1Q on a link
+  `validate_xmit_vlan`, installed with `iface::set_send_info`): TCI = VID |
+  the egress map's PCP for `skb->priority` (`TxSkbInfo::priority`), which
+  goes on to the link with the recorded queue; 802.1Q on a link
   with `OffloadCapabilities::vlan_insert` passes it in `TxMeta::vlan_tag`,
-  otherwise the tag is pushed into the frame with the device's protocol.
+  otherwise the tag is pushed into the frame with the device's protocol. A
+  frame already carrying the device's tag in-band (no `REORDER_HDR`) has it
+  popped into `TxMeta::vlan_tag` when the link inserts tags. An offload the
+  link cannot do on the tagged frame is done in software first
+  (`validate_xmit_skb`: TSO segmented, the L4 checksum completed).
 - Open / stop: opening needs the link up unless `LOOSE_BINDING`
   (the device's `ndo_open` → `vlan::vlan_dev_open_check`, `ENETDOWN`);
   an address other than the link's joins its unicast list while up; address
@@ -2519,16 +2570,40 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
   address change runs `vlan_sync_address`; unregistering the link
   unregisters its VLAN devices. `RTM_DELLINK` of a VLAN device closes it,
   unregisters it and deletes its VID from the link.
-- `vlan::upper_devs(dev)` / `netdev_has_any_upper_dev(dev)`: the VLAN
-  devices on `dev` (`netdev_for_each_upper_dev_rcu`).
+- The device is an upper device of the link (`netdev_adj`).
+- ethtool (`vlan_ethtool_ops`) and timestamping: the device's `NicControl`
+  answers `link_ksettings`, `timestamp_info` / `clock_index`,
+  `hwtstamp_get` / `hwtstamp_set` (-EOPNOTSUPP across namespaces) with the
+  link's driver; every other op -EOPNOTSUPP.
+- GVRP / MVRP (`vlan::garp`, `vlan::mrp`: `net/802/garp.c`,
+  `net/802/mrp.c`): the first VLAN device on a link starts its GARP and MRP
+  applicants (group `01:80:c2:00:00:21` joined, join timer below 200 ms,
+  MRP periodic timer 1 s), the last one stops them after a final transmit
+  opportunity. A device with `GVRP` / `MVRP` declares its VID on open and
+  when the flag is set while it runs, and withdraws it when the flag is
+  cleared or the device is deleted (802.1Q only). PDUs are Linux's (GARP in
+  LLC UI frames, MRP `ETH_P_MVRP` VectorAttributes); received ones
+  (`vlan::ptype_base_rcv`, after the packet sockets) drive the applicant.
+- vconfig (`vlan::vlan_ioctl_handler(net_ns_id, &mut [u8;
+  VLAN_IOCTL_ARGS_LEN], net_admin) -> Result<copy_back, errno>`, from
+  `SIOCGIFVLAN` / `SIOCSIFVLAN` on any socket): `ADD_VLAN_CMD` names the
+  device by the namespace's name type (default `<dev>.<vid>`), `DEL`,
+  `SET_VLAN_{INGRESS,EGRESS}_PRIORITY`, `SET_VLAN_FLAG`,
+  `SET_VLAN_NAME_TYPE`, `GET_VLAN_REALDEV_NAME`, `GET_VLAN_VID`; ENODEV
+  before EPERM, -EOPNOTSUPP otherwise.
+- `/proc/net/vlan/config` (`vlan::proc_config_show(net_ns_id)`) and
+  `/proc/net/vlan/<dev>` (`vlan::proc_dev_show(name)`), mode 0600; the
+  procfs owner installs the per-device hooks with
+  `vlan::install_proc_hooks(add, remove)`.
 - `ip -d link show`: `vlan_fill_info` (`IFLA_VLAN_PROTOCOL`, `IFLA_VLAN_ID`,
   `IFLA_VLAN_FLAGS {flags, ~0}` when non-zero, the QoS nests) and
   `IFLA_LINK`.
 
-LINUX-GAP: GVRP / MVRP flags are kept and reported, no GARP / MRP
-applicant runs; NARF has no `vlan_dev_hard_header`, so with `REORDER_HDR`
-off transmitted frames are tagged in the send hook and the device's own
-outgoing taps see them untagged.
+Without `REORDER_HDR` the tag is part of the link header the stack (and a
+`SOCK_DGRAM` packet socket) builds on the device (`vlan_dev_hard_header`,
+`vlan::dev_hard_header`, run from `NetIfaceSnapshot::xmit_*` for a frame of
+no packet socket): the device's own taps and qdisc see it tagged, with the
+egress map's PCP for `skb->priority`.
 
 ### Receive pumps in softirq context (`napi`)
 

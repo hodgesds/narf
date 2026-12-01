@@ -3053,6 +3053,17 @@ impl NetIfaceSnapshot {
     pub fn takes_tx_timing(&self) -> bool {
         self.send_frame_context.is_some()
     }
+    /// The cookie of a context send hook ([`register_with_context`],
+    /// [`set_send_info`]) and the hook's address, which tells its owner its
+    /// own devices (`dev->netdev_ops`).
+    pub(crate) fn send_context(&self) -> Option<(u64, usize)> {
+        match self.driver_send {
+            SendDispatch::Context { cookie, send } => Some((cookie, send as usize)),
+            SendDispatch::ContextInfo { cookie, send } => Some((cookie, send as usize)),
+            SendDispatch::Plain(_) => None,
+        }
+    }
+
     /// `dev->type`: `ARPHRD_LOOPBACK` for `lo`, `ARPHRD_ETHER` otherwise.
     #[must_use]
     pub fn hatype(&self) -> u16 {
@@ -3147,6 +3158,20 @@ impl NetIfaceSnapshot {
         if self.link_layer != LinkLayer::Ethernet {
             return Err(());
         }
+        // `dev->header_ops->create` of a device whose stack-built frames
+        // need another link header than Ethernet's (`vlan_dev_hard_header`).
+        // A packet socket's frame arrives with its header built.
+        let rebuilt;
+        let (frame, protocol) = match origin.get() {
+            None => match crate::vlan::dev_hard_header(self, frame, info.priority) {
+                Some(f) => {
+                    rebuilt = f;
+                    (&rebuilt[..], crate::raw_sock::tx_protocol(&rebuilt))
+                }
+                None => (frame, protocol),
+            },
+            Some(_) => (frame, protocol),
+        };
         if let Some(driver) = self.tx_backpressure.clone() {
             return self.dev_queue_xmit(&driver, TxSkb::Lent(frame), meta, info, protocol, origin);
         }
@@ -4661,8 +4686,10 @@ pub enum RxHandlerResult {
 }
 
 /// `rx_handler_func_t`: sees every frame the device receives, after the
-/// packet taps (`__netif_receive_skb_core`).
-pub type NetdevRxHandler = fn(&NetIfaceSnapshot, &mut [u8], &crate::RxMeta) -> RxHandlerResult;
+/// packet taps (`__netif_receive_skb_core`), with the skb's metadata and
+/// recorded RX queue (`skb_get_rx_queue`, `None` when not recorded).
+pub type NetdevRxHandler =
+    fn(&NetIfaceSnapshot, &mut [u8], &crate::RxMeta, Option<u16>) -> RxHandlerResult;
 
 static RX_HANDLERS: IrqSafeSpinLock<Vec<(String, NetdevRxHandler)>> =
     IrqSafeSpinLock::new(Vec::new());
@@ -4709,9 +4736,10 @@ pub(crate) fn run_rx_handler(
     dev: &NetIfaceSnapshot,
     frame: &mut [u8],
     meta: &crate::RxMeta,
+    queue: Option<u16>,
 ) -> RxHandlerResult {
     match netdev_rx_handler(&dev.name) {
-        Some(handler) => handler(dev, frame, meta),
+        Some(handler) => handler(dev, frame, meta, queue),
         None => RxHandlerResult::Pass(None),
     }
 }

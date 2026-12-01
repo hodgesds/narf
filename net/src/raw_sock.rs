@@ -1000,7 +1000,13 @@ impl PacketSock {
             };
             frame.extend_from_slice(&h_proto.to_be_bytes());
             frame.extend_from_slice(data);
-            frame
+            // `header_ops->create` of a VLAN device (`vlan_dev_hard_header`).
+            match crate::iface::by_index_in(self.net_ns_id, dev.ifindex)
+                .and_then(|d| crate::vlan::dev_hard_header(&d, &frame, priority))
+            {
+                Some(tagged) => tagged,
+                None => frame,
+            }
         } else {
             // `dev_validate_header`: an Ethernet frame needs its whole
             // 14-byte header (`min_header_len == hard_header_len`).

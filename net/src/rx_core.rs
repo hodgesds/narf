@@ -242,8 +242,9 @@ fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
         return true;
     }
     let meta = skb.meta;
+    let queue = skb.queue;
     let frame = skb.frame.to_mut();
-    match crate::iface::run_rx_handler(dev, frame, &meta) {
+    match crate::iface::run_rx_handler(dev, frame, &meta, queue) {
         crate::iface::RxHandlerResult::Consumed => false,
         crate::iface::RxHandlerResult::Pass(Some((start, end))) if start <= end => {
             let end = end.min(frame.len());
@@ -432,6 +433,11 @@ fn receive_core(
     let here = steered.as_deref().or(orig);
     if let Some(here) = here {
         crate::raw_sock::deliver_ptype_base(here, orig.unwrap_or(here), &skb);
+        // The kernel's own `ptype_base` handlers of the 802 layer (MRP,
+        // LLC/STP for GARP).
+        if stack {
+            crate::vlan::ptype_base_rcv(here, &skb);
+        }
     }
     if stack {
         let (deliver_name, deliver_ns) = match steered.as_deref() {
