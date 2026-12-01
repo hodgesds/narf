@@ -1659,6 +1659,466 @@ pub mod mac {
         (unsafe { regs.read32(EPHYAR) } & EPHYAR_DATA_MASK) as u16
     }
 
+    // ── Reset, OOB hand-over, DASH (r8169_main.c:1459-1593,
+    //    2666-2759, 5359-5530) ─────────────────────────────────────
+
+    /// `rtl_hw_reset` (r8169_main.c:2671): `CmdReset`, then up to
+    /// 100 x 100 µs for it to self-clear. Returns whether it cleared
+    /// (Linux only logs a timeout; callers here decide).
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn hw_reset<R: RegFile>(regs: &mut R) -> bool {
+        // SAFETY: forwarded contract.
+        unsafe { regs.write8(CHIP_CMD, CMD_RESET) };
+        let r = &*regs;
+        // SAFETY: as above.
+        features::wait_us(100, 100, || unsafe { r.read8(CHIP_CMD) } & CMD_RESET == 0)
+    }
+
+    /// `rtl8169_irq_mask_and_ack` (r8169_main.c:1664): mask, ack all,
+    /// commit. The 8168 port is 16 bits wide.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn irq_mask_and_ack<R: RegFile>(regs: &mut R) {
+        // SAFETY: forwarded contract.
+        unsafe {
+            regs.write16(INTR_MASK, 0);
+            regs.write16(INTR_STATUS, 0xffff);
+            pci_commit(regs);
+        }
+    }
+
+    /// `rtl_init_rxcfg` (r8169_main.c:2589), restricted to the 8168
+    /// family this driver binds (the 8125 arms live in the 8125
+    /// drivers).
+    pub const fn init_rxcfg_value(ver: u32) -> u32 {
+        match ver {
+            2..=6 | 10..=17 => RX_FIFO_THRESH | RX_DMA_BURST,
+            18..=24 | 34..=36 | 38 => RX128_INT_EN | RX_MULTI_EN | RX_DMA_BURST,
+            40..=52 => RX128_INT_EN | RX_MULTI_EN | RX_DMA_BURST | RX_EARLY_OFF,
+            _ => RX128_INT_EN | RX_DMA_BURST,
+        }
+    }
+
+    /// Program [`init_rxcfg_value`].
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn init_rxcfg<R: RegFile>(regs: &mut R, ver: u32) {
+        // SAFETY: forwarded contract.
+        unsafe { regs.write32(RX_CONFIG, init_rxcfg_value(ver)) };
+    }
+
+    /// `rtl_wait_txrx_fifo_empty` (r8169_main.c:2729), 8168 arm:
+    /// VER_40..52 wait for `TXCFG_EMPTY`, then for MCU `RXTX_EMPTY`,
+    /// each up to 42 x 100 µs. Returns whether both drained.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn wait_txrx_fifo_empty<R: RegFile>(regs: &mut R, ver: u32) -> bool {
+        if !(40..=52).contains(&ver) {
+            return true;
+        }
+        let r = &*regs;
+        // SAFETY: forwarded contract.
+        let tx = features::wait_us(
+            100,
+            42,
+            || unsafe { r.read32(TX_CONFIG) } & TXCFG_EMPTY != 0,
+        );
+        // SAFETY: as above.
+        let rx = features::wait_us(100, 42, || {
+            (unsafe { r.read8(MCU) } & MCU_RXTX_EMPTY) == MCU_RXTX_EMPTY
+        });
+        tx && rx
+    }
+
+    /// `rtl_enable_rxdvgate` (r8169_main.c:2754): gate RXDV, wait 2 ms,
+    /// drain the FIFOs.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn enable_rxdvgate<R: RegFile>(regs: &mut R, ver: u32) {
+        // SAFETY: forwarded contract.
+        unsafe { mod32(regs, MISC, 0, MISC_RXDV_GATED_EN) };
+        delay_us(2000);
+        // SAFETY: as above.
+        let _ = unsafe { wait_txrx_fifo_empty(regs, ver) };
+    }
+
+    /// `rtl_disable_rxdvgate` (r8169_main.c:2749).
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn disable_rxdvgate<R: RegFile>(regs: &mut R) {
+        // SAFETY: forwarded contract.
+        unsafe { mod32(regs, MISC, MISC_RXDV_GATED_EN, 0) };
+    }
+
+    /// Linux `rtl_loop_wait(tp, c, us, n, high)` (r8169_main.c:893)
+    /// as a future: check `cond`, then sleep `us` on the timer wheel,
+    /// at most `n` times — the same window, but the CPU is free while
+    /// it waits (AGENTS.md sync -> async bridge rules: no busy spin on
+    /// a register). Returns whether `cond` held.
+    pub async fn poll_async(us: u64, n: u32, mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..n {
+            if cond() {
+                return true;
+            }
+            narf_time::sleep(core::time::Duration::from_micros(us)).await;
+        }
+        false
+    }
+
+    /// `rtl_ocp_tx_cond`'s window in `rtl8168ep_stop_cmac`:
+    /// `rtl_loop_wait_high(tp, &rtl_ocp_tx_cond, 50000, 2000)` —
+    /// 2000 checks, 50 ms apart (r8169_main.c:1481).
+    pub const STOP_CMAC_POLL: (u64, u32) = (50_000, 2000);
+
+    /// `rtl8168ep_stop_cmac` (r8169_main.c:1478): stop the DASH CMAC —
+    /// clear IBCR2 bit 0, wait (Linux's window, [`STOP_CMAC_POLL`],
+    /// asynchronously) for IBISR0 bit 5, acknowledge it, clear IBCR0
+    /// bit 0. `window` is `(interval_us, checks)`; the driver passes
+    /// [`STOP_CMAC_POLL`]. Returns whether bit 5 rose (Linux only
+    /// logs a timeout and carries on, as this does).
+    ///
+    /// # Safety
+    /// The caller owns the register window for the whole future.
+    pub async unsafe fn stop_cmac_8168ep<R: RegFile>(regs: &mut R, window: (u64, u32)) -> bool {
+        // SAFETY: forwarded contract.
+        unsafe { mod8(regs, IBCR2, 0x01, 0) };
+        let done = {
+            let r = &*regs;
+            // SAFETY: as above.
+            poll_async(
+                window.0,
+                window.1,
+                || unsafe { r.read8(IBISR0) } & 0x20 != 0,
+            )
+            .await
+        };
+        // SAFETY: as above.
+        unsafe {
+            mod8(regs, IBISR0, 0, 0x20);
+            mod8(regs, IBCR0, 0x01, 0);
+        }
+        done
+    }
+
+    /// `r8168g_wait_ll_share_fifo_ready` (r8169_main.c:5364): MCU
+    /// `LINK_LIST_RDY`, up to 42 x 100 µs.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn wait_ll_share_fifo_ready<R: RegFile>(regs: &mut R) -> bool {
+        let r = &*regs;
+        // SAFETY: forwarded contract.
+        features::wait_us(100, 42, || unsafe { r.read8(MCU) } & MCU_LINK_LIST_RDY != 0)
+    }
+
+    /// `rtl_hw_init_8168g` (r8169_main.c:5486): the 8168g+ hand-over
+    /// from the OOB firmware to the host driver — RXDV gate + FIFO
+    /// drain, TE/RE off, `msleep(1)`, clear MCU `NOW_IS_OOB`, MAC-OCP
+    /// 0xe8de bit 14 clear (wait link list), bit 15 set (wait again).
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn hw_init_8168g<R: RegFile>(regs: &mut R, ver: u32) {
+        // SAFETY: forwarded contract.
+        unsafe {
+            enable_rxdvgate(regs, ver);
+            mod8(regs, CHIP_CMD, CMD_TX_ENB | CMD_RX_ENB, 0);
+        }
+        delay_us(1000);
+        // SAFETY: as above.
+        unsafe {
+            mod8(regs, MCU, MCU_NOW_IS_OOB, 0);
+            mac_ocp_modify(regs, 0xe8de, 1 << 14, 0);
+            let _ = wait_ll_share_fifo_ready(regs);
+            mac_ocp_modify(regs, 0xe8de, 0, 1 << 15);
+            let _ = wait_ll_share_fifo_ready(regs);
+        }
+    }
+
+    /// `rtl_hw_initialize` (r8169_main.c:5518), 8168 arms: VER_51..52
+    /// stop the CMAC first (`cmac_window`, see [`stop_cmac_8168ep`]),
+    /// then VER_40..52 run `rtl_hw_init_8168g`.
+    ///
+    /// # Safety
+    /// The caller owns the register window for the whole future.
+    pub async unsafe fn hw_initialize<R: RegFile>(regs: &mut R, ver: u32, cmac_window: (u64, u32)) {
+        match ver {
+            51..=52 => {
+                // SAFETY: forwarded contract.
+                let _ = unsafe { stop_cmac_8168ep(regs, cmac_window) }.await;
+                // SAFETY: as above.
+                unsafe { hw_init_8168g(regs, ver) };
+            }
+            // SAFETY: forwarded contract.
+            40..=48 => unsafe { hw_init_8168g(regs, ver) },
+            _ => {}
+        }
+    }
+
+    /// `enum rtl_dash_type`.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum DashType {
+        /// No DASH controller.
+        None,
+        /// 8168dp-style DASH (VER_28, VER_31).
+        Dp,
+        /// 8168ep-style DASH (VER_51, VER_52).
+        Ep,
+    }
+
+    /// `rtl_get_dash_type` (r8169_main.c:1576), 8168 arms.
+    pub const fn dash_type(ver: u32) -> DashType {
+        match ver {
+            28 | 31 => DashType::Dp,
+            51..=52 => DashType::Ep,
+            _ => DashType::None,
+        }
+    }
+
+    /// ERIAR command bits for the 8168ep OOB window: the OOB type,
+    /// plus `r8168fp_adjust_ocp_cmd`'s `0xf70 << 18` on VER_52
+    /// (r8169_main.c:1035).
+    pub const fn oob_cmd(ver: u32) -> u32 {
+        if ver == 52 {
+            features::ERI_TYPE_OOB | (0xf70 << 18)
+        } else {
+            features::ERI_TYPE_OOB
+        }
+    }
+
+    /// `r8168ep_ocp_read` (r8169_main.c:1423).
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn ep_ocp_read<R: RegFile>(regs: &mut R, ver: u32, reg: u32) -> u32 {
+        // SAFETY: forwarded contract.
+        unsafe { features::eri_read_type(regs, reg, oob_cmd(ver)) }
+    }
+
+    /// `r8168ep_ocp_write` (r8169_main.c:1436).
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn ep_ocp_write<R: RegFile>(regs: &mut R, ver: u32, mask: u8, reg: u32, data: u32) {
+        let mask = ((mask as u32) & 0x0f) << features::ERI_MASK_SHIFT;
+        // SAFETY: forwarded contract.
+        unsafe { features::eri_write_type(regs, reg, mask, data, oob_cmd(ver)) }
+    }
+
+    /// `OOB_CMD_DRIVER_START`.
+    pub const OOB_CMD_DRIVER_START: u32 = 0x05;
+    /// `OOB_CMD_DRIVER_STOP`.
+    pub const OOB_CMD_DRIVER_STOP: u32 = 0x06;
+
+    /// `rtl_dash_is_enabled` (r8169_main.c:1563): on EP, OOB 0x128
+    /// bit 0 (`r8168ep_check_dash`).
+    ///
+    /// LINUX-GAP: the DP flavour (`r8168dp_check_dash` over OCPAR,
+    /// VER_28/31) is not ported and reads as disabled.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn dash_enabled<R: RegFile>(regs: &mut R, ver: u32, ty: DashType) -> bool {
+        match ty {
+            // SAFETY: forwarded contract.
+            DashType::Ep => (unsafe { ep_ocp_read(regs, ver, 0x128) } & 1) != 0,
+            DashType::Dp | DashType::None => false,
+        }
+    }
+
+    /// `rtl8168ep_driver_start` (r8169_main.c:1493): tell the OOB
+    /// firmware the host driver runs — OOB 0x180 = DRIVER_START, OOB
+    /// 0x30 |= 1, and only with DASH enabled wait (30 x 10 ms) for
+    /// OOB 0x124 bit 0. `rtl8168_driver_start` dispatches here for EP;
+    /// LINUX-GAP: the DP flavour is not ported (no-op).
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn driver_start<R: RegFile>(regs: &mut R, ver: u32, ty: DashType, enabled: bool) {
+        if ty != DashType::Ep {
+            return;
+        }
+        // SAFETY: forwarded contract.
+        unsafe {
+            ep_ocp_write(regs, ver, 0x01, 0x180, OOB_CMD_DRIVER_START);
+            let v = ep_ocp_read(regs, ver, 0x30);
+            ep_ocp_write(regs, ver, 0x01, 0x30, v | 0x01);
+        }
+        if enabled {
+            // SAFETY: as above.
+            let _ = features::wait_us(
+                10_000,
+                30,
+                || unsafe { ep_ocp_read(regs, ver, 0x124) } & 1 != 0,
+            );
+        }
+    }
+
+    /// `rtl8168ep_driver_stop` (r8169_main.c:1525): stop the CMAC,
+    /// OOB 0x180 = DRIVER_STOP, OOB 0x30 |= 1, and with DASH enabled
+    /// wait (10 x 10 ms) for OOB 0x124 bit 0 to drop. LINUX-GAP: DP
+    /// not ported (no-op).
+    ///
+    /// # Safety
+    /// The caller owns the register window for the whole future.
+    pub async unsafe fn driver_stop<R: RegFile>(
+        regs: &mut R,
+        ver: u32,
+        ty: DashType,
+        enabled: bool,
+        cmac_window: (u64, u32),
+    ) {
+        if ty != DashType::Ep {
+            return;
+        }
+        // SAFETY: forwarded contract.
+        let _ = unsafe { stop_cmac_8168ep(regs, cmac_window) }.await;
+        // SAFETY: as above.
+        unsafe {
+            ep_ocp_write(regs, ver, 0x01, 0x180, OOB_CMD_DRIVER_STOP);
+            let v = ep_ocp_read(regs, ver, 0x30);
+            ep_ocp_write(regs, ver, 0x01, 0x30, v | 0x01);
+        }
+        if enabled {
+            // SAFETY: as above.
+            let _ = features::wait_us(
+                10_000,
+                10,
+                || unsafe { ep_ocp_read(regs, ver, 0x124) } & 1 == 0,
+            );
+        }
+    }
+
+    /// `rtl_set_d3_pll_down` (r8169_main.c:1595), 8168 arms.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn set_d3_pll_down<R: RegFile>(regs: &mut R, ver: u32, enable: bool) {
+        match ver {
+            2..=24 | 28 | 31 | 38 => {}
+            // SAFETY: forwarded contract.
+            _ => unsafe {
+                mod_reg8_cond(regs, PMCH, D3HOT_NO_PLL_DOWN, true);
+                mod_reg8_cond(regs, PMCH, D3COLD_NO_PLL_DOWN, !enable);
+            },
+        }
+    }
+
+    // ── MAC address (r8169_main.c:2559-2573, 5343-5584) ──────────
+
+    /// `is_valid_ether_addr`: not multicast, not all-zero.
+    pub const fn is_valid_ether_addr(mac: [u8; 6]) -> bool {
+        mac[0] & 1 == 0
+            && !(mac[0] == 0
+                && mac[1] == 0
+                && mac[2] == 0
+                && mac[3] == 0
+                && mac[4] == 0
+                && mac[5] == 0)
+    }
+
+    /// `rtl_read_mac_address` (r8169_main.c:5343), 8168 arm: evl-up
+    /// chips other than VER_34 keep the permanent address in ERI
+    /// 0xe0 / 0xe4. `None` for chips without that copy.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn read_mac_address<R: RegFile>(regs: &mut R, ver: u32) -> Option<[u8; 6]> {
+        if !is_8168evl_up(ver) || ver == 34 {
+            return None;
+        }
+        // SAFETY: forwarded contract.
+        let lo = unsafe { features::eri_read(regs, 0xe0) }.to_le_bytes();
+        // SAFETY: as above.
+        let hi = unsafe { features::eri_read(regs, 0xe4) }.to_le_bytes();
+        Some([lo[0], lo[1], lo[2], lo[3], hi[0], hi[1]])
+    }
+
+    /// `rtl_read_mac_from_reg(tp, mac, MAC0)`.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn read_mac0<R: RegFile>(regs: &R) -> [u8; 6] {
+        let mut mac = [0u8; 6];
+        for (i, b) in mac.iter_mut().enumerate() {
+            // SAFETY: forwarded contract.
+            *b = unsafe { regs.read8(MAC0 + i as u64) };
+        }
+        mac
+    }
+
+    /// `rtl_init_mac_address` (r8169_main.c:5559) without the
+    /// platform (device-tree) source NARF does not have: the ERI copy
+    /// if valid, else MAC0 if valid, else `random()` (`eth_random_addr`).
+    /// Returns the address and whether it is random; the caller
+    /// programs it with [`rar_set`].
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn init_mac_address<R: RegFile>(
+        regs: &mut R,
+        ver: u32,
+        random: impl FnOnce() -> [u8; 6],
+    ) -> ([u8; 6], bool) {
+        // SAFETY: forwarded contract.
+        if let Some(mac) = unsafe { read_mac_address(regs, ver) } {
+            if is_valid_ether_addr(mac) {
+                return (mac, false);
+            }
+        }
+        // SAFETY: as above.
+        let mac = unsafe { read_mac0(regs) };
+        if is_valid_ether_addr(mac) {
+            return (mac, false);
+        }
+        (random(), true)
+    }
+
+    /// `eth_random_addr`'s shape (locally administered, unicast) over
+    /// caller-supplied entropy. LINUX-GAP: Linux draws the bytes from
+    /// `get_random_bytes`; this crate has no CSPRNG dependency, so the
+    /// driver feeds it the cycle counter — enough for a fallback that
+    /// exists only to avoid publishing an all-zero/multicast address.
+    pub const fn random_ether_addr(entropy: u64) -> [u8; 6] {
+        let b = entropy.to_le_bytes();
+        [(b[0] & 0xfe) | 0x02, b[1], b[2], b[3], b[4], b[5]]
+    }
+
+    /// `rtl_rar_set` (r8169_main.c:2559): under the config unlock,
+    /// MAC4 = le16(addr[4..6]), commit, MAC0 = le32(addr[0..4]),
+    /// commit, plus the VER_34 ERI copy (`rtl_rar_exgmac_set`).
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn rar_set<R: RegFile>(regs: &mut R, ver: u32, addr: [u8; 6]) {
+        let lo = u32::from_le_bytes([addr[0], addr[1], addr[2], addr[3]]);
+        let hi = u16::from_le_bytes([addr[4], addr[5]]) as u32;
+        // SAFETY: forwarded contract.
+        unsafe {
+            regs.write8(CFG9346, CFG9346_UNLOCK);
+            regs.write32(MAC4, hi);
+            pci_commit(regs);
+            regs.write32(MAC0, lo);
+            pci_commit(regs);
+            if ver == 34 {
+                let lo16 = u16::from_le_bytes([addr[0], addr[1]]) as u32;
+                let mid = u32::from_le_bytes([addr[2], addr[3], addr[4], addr[5]]);
+                features::eri_write(regs, 0xe0, features::ERI_MASK_1111, lo);
+                features::eri_write(regs, 0xe4, features::ERI_MASK_1111, hi);
+                features::eri_write(regs, 0xf0, features::ERI_MASK_1111, lo16 << 16);
+                features::eri_write(regs, 0xf4, features::ERI_MASK_1111, mid);
+            }
+            regs.write8(CFG9346, CFG9346_LOCK);
+        }
+    }
+
     /// One `struct ephy_info` row: `(offset, mask, bits)`.
     pub type EphyInfo = (u32, u16, u16);
 
@@ -2076,4 +2536,238 @@ mod mac_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_eri_oob_type);
+
+    /// A window that fails fast in negative tests (Linux's is 100 s).
+    const QUICK: (u64, u32) = (10, 3);
+
+    fn smoke_r8169_ver51_oob_handover() -> TestResult {
+        // Power-on state a firmware owner can leave: TX/RX enabled,
+        // MCU.NOW_IS_OOB set, MAC-OCP 0xe8de bit 14 set.
+        let mut f = Fake8168::new(0x502);
+        f.preset(0x37, 1, 0x0c);
+        f.preset(0xd3, 1, 0x80);
+        f.set_mac_ocp(0xe8de, 0x4000);
+        // SAFETY: register model, no hardware.
+        narf_scheduler::block_on_spin(unsafe {
+            mac::hw_initialize(&mut f, 51, mac::STOP_CMAC_POLL)
+        });
+        // rtl8168ep_stop_cmac (r8169_main.c:1478): IBCR2 bit 0 cleared,
+        // IBISR0 |= 0x20, IBCR0 bit 0 cleared, in that order, all before
+        // rtl_hw_init_8168g's MISC write.
+        let ibcr2 = f.position(Access::Bar(0xf9, 1, 0x00));
+        let ibisr0 = f.position(Access::Bar(0xfb, 1, 0x20));
+        let ibcr0 = f.position(Access::Bar(0xf8, 1, 0x00));
+        let misc = f.position(Access::Bar(0xf0, 4, 1 << 19));
+        if misc.is_none() || !(ibcr2 < ibisr0 && ibisr0 < ibcr0 && ibcr0 < misc) {
+            return TestResult::Fail(
+                "VER_51 hw_initialize did not stop the CMAC before the 8168g init",
+            );
+        }
+        // rtl_hw_init_8168g (r8169_main.c:5486): RXDV gate on (MISC bit
+        // 19), ChipCmd &= ~(TxEnb|RxEnb), MCU &= ~NOW_IS_OOB (bit 7),
+        // 0xe8de bit 14 cleared then bit 15 set.
+        let cmd = f.position(Access::Bar(0x37, 1, 0x00));
+        if cmd.is_none() || cmd < misc {
+            return TestResult::Fail("VER_51 hw_init_8168g did not stop TX/RX after the RXDV gate");
+        }
+        let mcu = f.matching(|a| matches!(a, Access::Bar(0xd3, 1, _)));
+        if mcu.len() != 1 || matches!(mcu[0], Access::Bar(_, _, v) if v & 0x80 != 0) {
+            return TestResult::Fail("VER_51 hw_init_8168g did not clear MCU.NOW_IS_OOB");
+        }
+        let e8de = f.matching(|a| matches!(a, Access::MacOcp(0xe8de, _)));
+        if e8de
+            != [
+                Access::MacOcp(0xe8de, 0x0000),
+                Access::MacOcp(0xe8de, 0x8000),
+            ]
+        {
+            return TestResult::Fail("VER_51 0xe8de handshake is not bit14-clear then bit15-set");
+        }
+        if f.position(e8de[0]) < f.position(mcu[0]) {
+            return TestResult::Fail("VER_51 0xe8de handshake ran before the OOB exit");
+        }
+        // The RXDV gate stays on: Linux opens it only in
+        // rtl_hw_start_8168ep.
+        if f.peek(0xf0, 4) & (1 << 19) == 0 {
+            return TestResult::Fail("VER_51 hw_initialize left the RXDV gate open");
+        }
+        // A CMAC that never acknowledges times out (bounded) and the
+        // hand-over still completes, as in Linux.
+        let mut slow = Fake8168::new(0x502);
+        slow.cmac_done = false;
+        // SAFETY: register model.
+        let acked =
+            narf_scheduler::block_on_spin(unsafe { mac::stop_cmac_8168ep(&mut slow, QUICK) });
+        if acked || slow.position(Access::Bar(0xf8, 1, 0x00)).is_none() {
+            return TestResult::Fail("stop_cmac timeout did not finish the IBCR0 write");
+        }
+        // Negative: VER_46 runs the 8168g init but no CMAC stop; VER_34
+        // runs neither.
+        let mut h = Fake8168::new(0x541);
+        // SAFETY: register model.
+        narf_scheduler::block_on_spin(unsafe { mac::hw_initialize(&mut h, 46, QUICK) });
+        if h.position(Access::Bar(0xf9, 1, 0x00)).is_some()
+            || h.matching(|a| matches!(a, Access::MacOcp(0xe8de, _))).len() != 2
+        {
+            return TestResult::Fail("VER_46 hw_initialize is not the 8168g init alone");
+        }
+        let mut e = Fake8168::new(0x2c8);
+        // SAFETY: register model.
+        narf_scheduler::block_on_spin(unsafe { mac::hw_initialize(&mut e, 34, QUICK) });
+        if !e.log.is_empty() {
+            return TestResult::Fail("VER_34 hw_initialize touched the chip");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_ver51_oob_handover);
+
+    fn smoke_r8169_ver51_dash_and_driver_start() -> TestResult {
+        use mac::DashType;
+        // rtl_get_dash_type: VER_51/52 EP, VER_28/31 DP, else none.
+        if mac::dash_type(51) != DashType::Ep
+            || mac::dash_type(52) != DashType::Ep
+            || mac::dash_type(28) != DashType::Dp
+            || mac::dash_type(46) != DashType::None
+        {
+            return TestResult::Fail("rtl_get_dash_type table mismatch");
+        }
+        let mut f = Fake8168::new(0x502);
+        // DASH disabled (the 21ME): OOB 0x128 bit 0 clear.
+        // SAFETY: register model, no hardware.
+        if unsafe { mac::dash_enabled(&mut f, 51, DashType::Ep) } {
+            return TestResult::Fail("DASH reported enabled with OOB 0x128 bit 0 clear");
+        }
+        f.set_eri(2, 0x128, 0x1);
+        // SAFETY: as above.
+        if !unsafe { mac::dash_enabled(&mut f, 51, DashType::Ep) } {
+            return TestResult::Fail("DASH reported disabled with OOB 0x128 bit 0 set");
+        }
+        // rtl8168ep_driver_start (r8169_main.c:1493): OOB 0x180 =
+        // DRIVER_START (0x05) through byte mask 0x1, then OOB 0x30 |= 1.
+        let mut f = Fake8168::new(0x502);
+        f.set_eri(2, 0x30, 0x0000_0040);
+        // SAFETY: as above.
+        unsafe { mac::driver_start(&mut f, 51, DashType::Ep, false) };
+        let w = f.matching(|a| matches!(a, Access::Eri(..)));
+        if w != [
+            Access::Eri(2, 0x180, 0x1, 0x05),
+            Access::Eri(2, 0x30, 0x1, 0x41),
+        ] {
+            return TestResult::Fail("VER_51 driver_start is not Linux's two OOB writes");
+        }
+        // rtl8168ep_driver_stop: CMAC stop first, then DRIVER_STOP (0x06).
+        let mut f = Fake8168::new(0x502);
+        // SAFETY: as above.
+        narf_scheduler::block_on_spin(unsafe {
+            mac::driver_stop(&mut f, 51, DashType::Ep, false, mac::STOP_CMAC_POLL)
+        });
+        let stop = f.position(Access::Eri(2, 0x180, 0x1, 0x06));
+        if stop.is_none() || f.position(Access::Bar(0xf8, 1, 0x00)) > stop {
+            return TestResult::Fail(
+                "VER_51 driver_stop did not stop the CMAC then send DRIVER_STOP",
+            );
+        }
+        // VER_52 OOB commands carry r8168fp_adjust_ocp_cmd's 0xf70 << 18.
+        if mac::oob_cmd(52) != (0x2 << 16) | (0xf70 << 18) || mac::oob_cmd(51) != 0x2 << 16 {
+            return TestResult::Fail("OOB command type bits mismatch");
+        }
+        // Negative: a non-DASH chip is never touched.
+        let mut n = Fake8168::new(0x541);
+        // SAFETY: as above.
+        unsafe { mac::driver_start(&mut n, 46, mac::dash_type(46), false) };
+        if !n.log.is_empty() {
+            return TestResult::Fail("driver_start touched a non-DASH chip");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_ver51_dash_and_driver_start);
+
+    fn smoke_r8169_ver51_mac_address_and_reset() -> TestResult {
+        // rtl_read_mac_address: VER_51 prefers ERI 0xe0 / 0xe4.
+        let mut f = Fake8168::new(0x502);
+        f.set_eri(0, 0xe0, u32::from_le_bytes([0x00, 0x2b, 0x67, 0x11]));
+        f.set_eri(0, 0xe4, u32::from_le_bytes([0x22, 0x33, 0, 0]));
+        for (i, b) in [0x02u8, 0, 0, 0, 0, 0x01].iter().enumerate() {
+            f.preset(i as u64, 1, *b as u32);
+        }
+        // SAFETY: register model, no hardware.
+        let (mac, random) = unsafe { mac::init_mac_address(&mut f, 51, || [0x02; 6]) };
+        if mac != [0x00, 0x2b, 0x67, 0x11, 0x22, 0x33] || random {
+            return TestResult::Fail("VER_51 MAC did not come from the ERI backup copy");
+        }
+        // rtl_rar_set: unlock, MAC4 (le16 of bytes 4..6), MAC0 (le32),
+        // lock (r8169_main.c:2559-2573).
+        // SAFETY: as above.
+        unsafe { mac::rar_set(&mut f, 51, mac) };
+        let rar = f.matching(|a| {
+            matches!(
+                a,
+                Access::Bar(0x50, 1, _) | Access::Bar(0x00, 4, _) | Access::Bar(0x04, 4, _)
+            )
+        });
+        if rar
+            != [
+                Access::Bar(0x50, 1, 0xc0),
+                Access::Bar(0x04, 4, 0x3322),
+                Access::Bar(0x00, 4, 0x1167_2b00),
+                Access::Bar(0x50, 1, 0x00),
+            ]
+        {
+            return TestResult::Fail("rtl_rar_set write order/values mismatch");
+        }
+        // An invalid (zero) ERI copy falls back to MAC0; an invalid
+        // (multicast) MAC0 falls back to random.
+        let mut g = Fake8168::new(0x502);
+        for (i, b) in [0x02u8, 0x11, 0x22, 0x33, 0x44, 0x55].iter().enumerate() {
+            g.preset(i as u64, 1, *b as u32);
+        }
+        // SAFETY: as above.
+        let (mac, random) = unsafe { mac::init_mac_address(&mut g, 51, || [0x02; 6]) };
+        if mac != [0x02, 0x11, 0x22, 0x33, 0x44, 0x55] || random {
+            return TestResult::Fail("zero ERI copy did not fall back to MAC0");
+        }
+        let mut h = Fake8168::new(0x502);
+        h.preset(0, 1, 0x01);
+        // SAFETY: as above.
+        let (mac, random) = unsafe { mac::init_mac_address(&mut h, 51, || [0x06, 1, 2, 3, 4, 5]) };
+        if mac != [0x06, 1, 2, 3, 4, 5] || !random {
+            return TestResult::Fail("invalid MAC0 did not fall back to a random address");
+        }
+        let r = mac::random_ether_addr(u64::MAX);
+        if r[0] & 0x01 != 0 || r[0] & 0x02 == 0 {
+            return TestResult::Fail("random MAC is not locally administered unicast");
+        }
+        // rtl_hw_reset: CmdReset, wait for the self-clear.
+        // SAFETY: as above.
+        if !unsafe { mac::hw_reset(&mut f) } {
+            return TestResult::Fail("hw_reset reported a stuck reset on a clearing chip");
+        }
+        let mut stuck = crate::features::RegLog::new();
+        // SAFETY: RegLog, no hardware.
+        if unsafe { mac::hw_reset(&mut stuck) } {
+            return TestResult::Fail("hw_reset reported success with CmdReset stuck");
+        }
+        // rtl_init_rxcfg: VER_51 = RX128_INT_EN | RX_MULTI_EN |
+        // RX_DMA_BURST | RX_EARLY_OFF = 0x8000|0x4000|0x0700|0x0800, no
+        // bit 13 (r8169_main.c:2601-2603); VER_34 has no RX_EARLY_OFF.
+        if mac::init_rxcfg_value(51) != 0x0000_cf00 || mac::init_rxcfg_value(34) != 0x0000_c700 {
+            return TestResult::Fail("rtl_init_rxcfg value mismatch");
+        }
+        // rtl_set_d3_pll_down on VER_51: PMCH bit 6 always set, bit 7
+        // set only when !enable.
+        let mut p = Fake8168::new(0x502);
+        p.preset(0x6f, 1, 0x80);
+        // SAFETY: as above.
+        unsafe { mac::set_d3_pll_down(&mut p, 51, true) };
+        if p.peek(0x6f, 1) != 0x40 {
+            return TestResult::Fail("D3 PLL down(true) is not D3HOT_NO_PLL_DOWN only");
+        }
+        // SAFETY: as above.
+        unsafe { mac::set_d3_pll_down(&mut p, 51, false) };
+        if p.peek(0x6f, 1) != 0xc0 {
+            return TestResult::Fail("D3 PLL down(false) did not set D3COLD_NO_PLL_DOWN");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_ver51_mac_address_and_reset);
 }
