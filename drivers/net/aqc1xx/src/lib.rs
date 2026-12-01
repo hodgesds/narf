@@ -93,6 +93,9 @@ mod w3_txmap_tests;
 mod w3_ctl2_tests;
 
 #[cfg(feature = "builtin")]
+mod w3_macsec_tests;
+
+#[cfg(feature = "builtin")]
 pub mod aqc100;
 
 #[cfg(feature = "builtin")]

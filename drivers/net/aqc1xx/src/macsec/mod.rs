@@ -44,7 +44,7 @@ pub(crate) mod macsec_struct;
 pub(crate) mod mss_egress_registers;
 pub(crate) mod mss_ingress_registers;
 
-mod tests;
+pub(crate) mod tests;
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
