@@ -227,13 +227,36 @@ fn smoke_aqc_w2_pm_ops_behind_pci_bus_layer() -> TestResult {
     };
     let ops: Arc<dyn DevicePmOps> = Arc::new(crate::pci::AqPmOps(Arc::downgrade(&f.nic)));
     let layer = PciSystemPm::new(pm.clone(), ops);
+    // The PM core's order for one device: normal, late, noirq callbacks;
+    // resume noirq, early, normal (Linux dpm_suspend_start/end,
+    // dpm_resume_start/end).
+    let suspend = |l: &PciSystemPm| {
+        l.suspend()
+            .and_then(|()| l.suspend_late())
+            .and_then(|()| l.suspend_noirq())
+    };
+    let resume = |l: &PciSystemPm| {
+        l.resume_noirq()
+            .and_then(|()| l.resume_early())
+            .and_then(|()| l.resume())
+    };
+    let freeze = |l: &PciSystemPm| {
+        l.freeze()
+            .and_then(|()| l.freeze_late())
+            .and_then(|()| l.freeze_noirq())
+    };
+    let thaw = |l: &PciSystemPm| {
+        l.thaw_noirq()
+            .and_then(|()| l.thaw_early())
+            .and_then(|()| l.thaw())
+    };
     // Suspend with WoL enabled: aq_pm_suspend_poweroff, then the bus
     // layer's pci_save_state + pci_prepare_to_sleep (PME on, D3hot). The
     // driver saves nothing itself.
     f.nic.lock().hw.cfg.wol = WAKE_MAGIC;
     let _ = crate::pci::device_set_wakeup_enable(&f.nic, true);
     FW_LOG.lock().clear();
-    if layer.suspend().is_err()
+    if suspend(&layer).is_err()
         || f.nic.lock().power_state != crate::hw::AQ_HW_POWER_STATE_D3
         || f.io.taken()
             != [
@@ -251,7 +274,7 @@ fn smoke_aqc_w2_pm_ops_behind_pci_bus_layer() -> TestResult {
     // pci_pme_restore keeps PME_En: 0x0100), pci_pm_resume's
     // pci_enable_wake(D0, false) (0x8000), then atl_resume_common:
     // pci_set_power_state(D0) is a no-op and pci_restore_state runs again.
-    if layer.resume().is_err()
+    if resume(&layer).is_err()
         || f.io.taken()
             != [
                 Op::Write(0x0000),
@@ -268,9 +291,9 @@ fn smoke_aqc_w2_pm_ops_behind_pci_bus_layer() -> TestResult {
     }
     // Freeze / thaw: a save, no D-state change; thaw_noirq restores, then
     // atl_resume_common restores again.
-    if layer.freeze().is_err()
+    if freeze(&layer).is_err()
         || f.io.taken() != [Op::Save]
-        || layer.thaw().is_err()
+        || thaw(&layer).is_err()
         || f.io.taken() != [Op::Restore, Op::Restore]
     {
         return TestResult::Fail("freeze/thaw differ from pci_pm_freeze_noirq / pci_pm_thaw_noirq");

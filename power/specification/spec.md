@@ -321,6 +321,16 @@ pub trait DevicePmOps: Send + Sync {
     fn thaw(&self) -> Result<(), DevicePmError> { self.resume() }       // PMSG_THAW
     fn poweroff(&self) -> Result<(), DevicePmError> { self.suspend() }  // PMSG_HIBERNATE
     fn restore(&self) -> Result<(), DevicePmError> { self.resume() }    // PMSG_RESTORE
+    // dpm_suspend_late / dpm_suspend_noirq / dpm_resume_noirq / dpm_resume_early:
+    fn suspend_late(&self) -> Result<(), DevicePmError> { Ok(()) }
+    fn suspend_noirq(&self) -> Result<(), DevicePmError> { Ok(()) }
+    fn resume_noirq(&self) -> Result<(), DevicePmError> { Ok(()) }
+    fn resume_early(&self) -> Result<(), DevicePmError> { Ok(()) }
+    // SET_LATE_/NOIRQ_SYSTEM_SLEEP_PM_OPS defaults:
+    fn freeze_late / poweroff_late { self.suspend_late() }
+    fn freeze_noirq / poweroff_noirq { self.suspend_noirq() }
+    fn thaw_noirq / restore_noirq { self.resume_noirq() }
+    fn thaw_early / restore_early { self.resume_early() }
 }
 pub struct HibernationFns { pub freeze: PmFn, pub thaw: PmFn, pub poweroff: PmFn, pub restore: PmFn }
 pub fn register_device_pm(name: &str, suspend: PmFn, resume: PmFn);
@@ -340,8 +350,19 @@ The hibernation callbacks default as `SET_SYSTEM_SLEEP_PM_OPS` sets them,
 for trait implementations and plain registrations alike: freeze and
 poweroff run the suspend, thaw and restore the resume. A
 `register_device_pm_hibernation` set replaces them; amdgpu's thaw, for
-one, resumes only while recovering. No failure stops a fan-out; the
-report counts them.
+one, resumes only while recovering.
+
+Each fan-out is Linux's three phases over every registered device: suspend
+side `dpm_suspend` (normal callback, reverse registration order), then
+`dpm_suspend_late`, then `dpm_suspend_noirq`; resume side `dpm_resume_noirq`,
+`dpm_resume_early`, then `dpm_resume` (forward). A failing normal callback
+does not stop its pass (the report lists every device) but skips the late
+and noirq passes; a failing late or noirq callback stops that pass and
+resumes the devices it already did (`dpm_resume_early` / `dpm_resume_noirq`).
+A device's late / noirq resume runs only after its late / noirq suspend
+succeeded (`is_late_suspended` / `is_noirq_suspended`); the normal resume
+runs for every registered device. A report has one outcome per device: the
+first error of any of its phases.
 
 `system_pm::AsyncSystemPm` is the interrupt-live bracket around the
 synchronous `device_pm::DevicePmOps` fan-out. Registration is parent → child;
@@ -1466,19 +1487,24 @@ positive "not done", or a negative errno). `pci_restore_state` writes the
 last snapshot whenever one exists, as 7.4 does, and clears `state_saved`.
 
 `PciSystemPm` is what `register_pci_driver_pm` puts in the `device_pm`
-registry. Each callback is the PCI layer's normal and noirq phase in one
-step, around the driver's callback:
-- suspend / poweroff: `state_saved` and `skip_bus_pm` cleared, driver
-  callback (an error ends the callback), then `pci_save_state` unless the
-  driver saved, and `pci_prepare_to_sleep` (`pci_target_state` from the PM
-  capability and `device_may_wakeup`, `pci_enable_wake`, the D-state with
-  its 10 ms settle; wake undone if that fails). Suspend then marks a D0
-  function's state unknown.
-- resume / restore: `pci_pm_default_resume_early` (power up: PMCSR 0 plus
-  the settle, state read back, restore, `pci_pme_restore`), the standard
+registry: Linux's `pci_dev_pm_ops`, one callback per phase, around the
+driver's callback of the same phase:
+- suspend / poweroff: `state_saved` and `skip_bus_pm` cleared, the driver.
+  suspend_late / poweroff_late: the driver. suspend_noirq / poweroff_noirq:
+  the driver (an error ends the callback; a driver that left the function
+  in a low-power state unsaved skips the bus layer), then `pci_save_state`
+  unless the driver saved, and `pci_prepare_to_sleep` (`pci_target_state`,
+  `pci_enable_wake`, the D-state with its 10 ms settle; wake undone if that
+  fails); suspend_noirq then marks a D0 function's state unknown.
+- resume_noirq / restore_noirq: `pci_pm_default_resume_early` (power up:
+  PMCSR 0 plus the settle, state read back, restore, `pci_pme_restore`),
+  then the driver. resume_early: the driver. resume / restore: the standard
   config again if still saved, `pci_enable_wake(D0, false)`, then the driver.
-- freeze: driver, then save unless the driver did; no D-state change.
-- thaw: power up, restore, then the driver.
+- freeze: `state_saved` cleared, the driver; freeze_noirq: the driver, then
+  save unless the driver did; no D-state change.
+- thaw_noirq: power up, restore, the driver; thaw: the driver.
+- `pci_dev_pm_ops` has no freeze_late, thaw_early or restore_early: those
+  phases call nothing.
 
 `platform_pci_set_wakeup` is the optional `PciPlatformWake`; without one it
 succeeds, as Linux's `acpi_pci_wakeup` does with no wake-capable ACPI

@@ -16,10 +16,10 @@
 //!
 //! [`PciSystemPm`] wraps a driver's [`DevicePmOps`] the way `pci_bus_type.pm`
 //! wraps `dev_pm_ops`; [`register_pci_driver_pm`] puts it in the
-//! [`crate::device_pm`] registry. That fan-out makes one pass per
-//! transition, so each callback runs the driver's callback and then this
-//! device's noirq phase (Linux runs every device's `suspend` before any
-//! device's `suspend_noirq`).
+//! [`crate::device_pm`] registry, whose fan-out runs every device's normal
+//! callback, then every device's late one, then every device's noirq one
+//! (Linux `dpm_suspend` / `dpm_suspend_late` / `dpm_suspend_noirq`), and the
+//! reverse on resume.
 //!
 //! Not modelled, each a no-op here: runtime-PM interplay in the sleep
 //! callbacks (`pm_runtime_resume`, smart-suspend, direct-complete), PTM,
@@ -712,75 +712,134 @@ impl PciSystemPm {
         &self.pci
     }
 
-    /// `pci_pm_suspend` then `pci_pm_suspend_noirq`.
-    fn suspend_common(&self, driver: impl FnOnce() -> Result<(), DevicePmError>) -> PmResult {
-        let pci = &self.pci;
-        pci.skip_bus_pm.store(false, Ordering::Release);
-        pci.state_saved.store(false, Ordering::Release);
-        driver()?;
-        if pci.pci_pm_suspend_noirq_common() {
-            return Ok(());
-        }
-        pci.pci_pm_set_unknown_state();
-        Ok(())
+    /// The driver's noirq callback returned with the state unsaved and the
+    /// function in a low-power state of its own choosing: Linux warns ("State
+    /// of device not saved") and skips the bus layer (`goto Fixup`).
+    fn driver_left_low_power(&self) -> bool {
+        !self.pci.state_saved()
+            && !matches!(self.pci.current_state(), PciState::D0 | PciState::Unknown)
     }
 }
 
 type PmResult = Result<(), DevicePmError>;
 
+/// Linux `pci_dev_pm_ops`. The PM core runs every device's normal callback,
+/// then every device's late one, then every device's noirq one
+/// ([`crate::device_pm`]); resume runs noirq, early, normal. `pci_dev_pm_ops`
+/// has no `freeze_late`, `thaw_early` or `restore_early`, so those phases
+/// call nothing, the driver's included.
 impl DevicePmOps for PciSystemPm {
-    /// `pci_pm_suspend` (driver `.suspend`) + `pci_pm_suspend_noirq`
-    /// (`pci_save_state` unless the driver saved, `pci_prepare_to_sleep`,
-    /// state marked unknown).
+    /// `pci_pm_suspend`: `skip_bus_pm` cleared, `state_saved` cleared (the
+    /// device is runtime-resumed first in Linux), then the driver's
+    /// `.suspend`.
     fn suspend(&self) -> PmResult {
-        self.suspend_common(|| self.driver.suspend())
+        self.pci.skip_bus_pm.store(false, Ordering::Release);
+        self.pci.state_saved.store(false, Ordering::Release);
+        self.driver.suspend()
     }
-    /// `pci_pm_resume_noirq` (`pci_pm_default_resume_early`: D0, restore,
-    /// `pci_pme_restore`) + `pci_pm_resume` (wake off, driver `.resume`).
+    /// `pci_pm_suspend_late` (`pm_generic_suspend_late`).
+    fn suspend_late(&self) -> PmResult {
+        self.driver.suspend_late()
+    }
+    /// `pci_pm_suspend_noirq`: the driver's `.suspend_noirq`, then
+    /// `pci_pm_suspend_noirq_common` (`pci_save_state` unless the driver
+    /// saved, `pci_prepare_to_sleep`) and the state marked unknown.
+    fn suspend_noirq(&self) -> PmResult {
+        self.driver.suspend_noirq()?;
+        if self.driver_left_low_power() || self.pci.pci_pm_suspend_noirq_common() {
+            return Ok(());
+        }
+        self.pci.pci_pm_set_unknown_state();
+        Ok(())
+    }
+    /// `pci_pm_resume_noirq`: `pci_pm_default_resume_early` (D0, restore,
+    /// `pci_pme_restore`), then the driver's `.resume_noirq`.
+    fn resume_noirq(&self) -> PmResult {
+        self.pci.pci_pm_default_resume_early();
+        self.driver.resume_noirq()
+    }
+    /// `pci_pm_resume_early` (`pm_generic_resume_early`).
+    fn resume_early(&self) -> PmResult {
+        self.driver.resume_early()
+    }
+    /// `pci_pm_resume`: the standard config again if it is still saved (the
+    /// suspend error path), `pci_pm_default_resume` (wake off), then the
+    /// driver's `.resume`.
     fn resume(&self) -> PmResult {
         let pci = &self.pci;
-        pci.pci_pm_default_resume_early();
         if pci.state_saved() {
             pci.pci_restore_standard_config();
         }
         pci.pci_pm_default_resume();
         self.driver.resume()
     }
-    /// `pci_pm_freeze` (driver `.freeze`) + `pci_pm_freeze_noirq` (save
-    /// unless the driver did, state unknown; no D-state change).
+    /// `pci_pm_freeze`: `state_saved` cleared, the driver's `.freeze`.
     fn freeze(&self) -> PmResult {
-        let pci = &self.pci;
-        pci.state_saved.store(false, Ordering::Release);
-        self.driver.freeze()?;
-        if !pci.state_saved() {
-            pci.pci_save_state();
-        }
-        pci.pci_pm_set_unknown_state();
+        self.pci.state_saved.store(false, Ordering::Release);
+        self.driver.freeze()
+    }
+    /// No `pci_pm_freeze_late`.
+    fn freeze_late(&self) -> PmResult {
         Ok(())
     }
-    /// `pci_pm_thaw_noirq` (D0 and restore) + `pci_pm_thaw` (driver
-    /// `.thaw`).
+    /// `pci_pm_freeze_noirq`: the driver's `.freeze_noirq`, save unless the
+    /// driver did, state unknown; no D-state change.
+    fn freeze_noirq(&self) -> PmResult {
+        self.driver.freeze_noirq()?;
+        if !self.pci.state_saved() {
+            self.pci.pci_save_state();
+        }
+        self.pci.pci_pm_set_unknown_state();
+        Ok(())
+    }
+    /// `pci_pm_thaw_noirq`: D0 and restore, then the driver's `.thaw_noirq`.
+    fn thaw_noirq(&self) -> PmResult {
+        self.pci.pci_pm_power_up_and_verify_state();
+        self.pci.pci_restore_state();
+        self.driver.thaw_noirq()
+    }
+    /// No `pci_pm_thaw_early`.
+    fn thaw_early(&self) -> PmResult {
+        Ok(())
+    }
+    /// `pci_pm_thaw`: the driver's `.thaw`.
     fn thaw(&self) -> PmResult {
-        let pci = &self.pci;
-        pci.pci_pm_power_up_and_verify_state();
-        pci.pci_restore_state();
         self.driver.thaw()
     }
-    /// `pci_pm_poweroff` (driver `.poweroff`) + `pci_pm_poweroff_noirq`
-    /// (as suspend_noirq, without marking the state unknown).
+    /// `pci_pm_poweroff`: as `pci_pm_suspend`, with the driver's
+    /// `.poweroff`.
     fn poweroff(&self) -> PmResult {
-        let pci = &self.pci;
-        pci.skip_bus_pm.store(false, Ordering::Release);
-        pci.state_saved.store(false, Ordering::Release);
-        self.driver.poweroff()?;
-        let _ = pci.pci_pm_suspend_noirq_common();
+        self.pci.skip_bus_pm.store(false, Ordering::Release);
+        self.pci.state_saved.store(false, Ordering::Release);
+        self.driver.poweroff()
+    }
+    /// `pci_pm_poweroff_late` (`pm_generic_poweroff_late`).
+    fn poweroff_late(&self) -> PmResult {
+        self.driver.poweroff_late()
+    }
+    /// `pci_pm_poweroff_noirq`: as `pci_pm_suspend_noirq`, without marking
+    /// the state unknown.
+    fn poweroff_noirq(&self) -> PmResult {
+        self.driver.poweroff_noirq()?;
+        if !self.driver_left_low_power() {
+            let _ = self.pci.pci_pm_suspend_noirq_common();
+        }
         Ok(())
     }
-    /// `pci_pm_restore_noirq` (`pci_pm_default_resume_early`) +
-    /// `pci_pm_restore` (wake off, driver `.restore`).
+    /// `pci_pm_restore_noirq`: `pci_pm_default_resume_early`, then the
+    /// driver's `.restore_noirq`.
+    fn restore_noirq(&self) -> PmResult {
+        self.pci.pci_pm_default_resume_early();
+        self.driver.restore_noirq()
+    }
+    /// No `pci_pm_restore_early`.
+    fn restore_early(&self) -> PmResult {
+        Ok(())
+    }
+    /// `pci_pm_restore`: the standard config if still saved, wake off, then
+    /// the driver's `.restore`.
     fn restore(&self) -> PmResult {
         let pci = &self.pci;
-        pci.pci_pm_default_resume_early();
         if pci.state_saved() {
             pci.pci_restore_standard_config();
         }

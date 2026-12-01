@@ -159,10 +159,53 @@ impl Drop for Fixture {
     }
 }
 
+/// One device's three phases in the PM core's order (`dpm_suspend`,
+/// `dpm_suspend_late`, `dpm_suspend_noirq`; resume `dpm_resume_noirq`,
+/// `dpm_resume_early`, `dpm_resume`): a failing phase ends the sequence.
+fn suspend3(l: &PciSystemPm) -> Result<(), DevicePmError> {
+    l.suspend()?;
+    l.suspend_late()?;
+    l.suspend_noirq()
+}
+fn resume3(l: &PciSystemPm) -> Result<(), DevicePmError> {
+    l.resume_noirq()?;
+    l.resume_early()?;
+    l.resume()
+}
+fn freeze3(l: &PciSystemPm) -> Result<(), DevicePmError> {
+    l.freeze()?;
+    l.freeze_late()?;
+    l.freeze_noirq()
+}
+fn thaw3(l: &PciSystemPm) -> Result<(), DevicePmError> {
+    l.thaw_noirq()?;
+    l.thaw_early()?;
+    l.thaw()
+}
+fn poweroff3(l: &PciSystemPm) -> Result<(), DevicePmError> {
+    l.poweroff()?;
+    l.poweroff_late()?;
+    l.poweroff_noirq()
+}
+fn restore3(l: &PciSystemPm) -> Result<(), DevicePmError> {
+    l.restore_noirq()?;
+    l.restore_early()?;
+    l.restore()
+}
+
 /// PM capability version 3 with `pme_support`, PMCSR `pmcsr`.
 fn fixture(slot: u8, pmc: Option<u16>, pmcsr: u16, platform: bool) -> Fixture {
+    fixture_with_log(
+        slot,
+        pmc,
+        pmcsr,
+        platform,
+        Arc::new(IrqSafeSpinLock::new(Vec::new())),
+    )
+}
+
+fn fixture_with_log(slot: u8, pmc: Option<u16>, pmcsr: u16, platform: bool, log: Log) -> Fixture {
     let cap = Cap::<BusDeviceCap, Write>::bootstrap();
-    let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
     let model = Arc::new(Model {
         pmc,
         pmcsr: IrqSafeSpinLock::new(pmcsr),
@@ -210,7 +253,7 @@ fn smoke_power_pci_pm_suspend_resume_without_wake() -> TestResult {
     }
     // pci_pm_suspend + _noirq: driver, pci_save_state, pci_prepare_to_sleep
     // with no wakeup (target D3hot, wake already off), D3hot + 10 ms.
-    if f.layer.suspend().is_err()
+    if suspend3(&f.layer).is_err()
         || taken(&f.log)
             != [
                 Op::Driver("suspend"),
@@ -225,7 +268,7 @@ fn smoke_power_pci_pm_suspend_resume_without_wake() -> TestResult {
     }
     // pci_pm_resume_noirq: pci_power_up (PMCSR 0 + 10 ms), restore,
     // pci_pme_restore (PME off, status acked); pci_pm_resume: driver.
-    if f.layer.resume().is_err()
+    if resume3(&f.layer).is_err()
         || taken(&f.log)
             != [
                 Op::Write(0x0000),
@@ -251,7 +294,7 @@ fn smoke_power_pci_pm_suspend_resume_with_wake() -> TestResult {
     }
     // pci_prepare_to_sleep with wakeup: target D3hot (deepest PME state),
     // pci_enable_wake: PME on (0x8100) then the platform; D3hot keeps PME_En.
-    if f.layer.suspend().is_err()
+    if suspend3(&f.layer).is_err()
         || taken(&f.log)
             != [
                 Op::Driver("suspend"),
@@ -268,7 +311,7 @@ fn smoke_power_pci_pm_suspend_resume_with_wake() -> TestResult {
     // Resume: power up, restore, pci_pme_restore keeps PME_En (0x0100),
     // then pci_pm_default_resume's pci_enable_wake(D0, false): platform
     // first, then PME off.
-    if f.layer.resume().is_err()
+    if resume3(&f.layer).is_err()
         || taken(&f.log)
             != [
                 Op::Write(0x0000),
@@ -291,14 +334,14 @@ fn smoke_power_pci_pm_freeze_thaw_driver_save_and_errors() -> TestResult {
     let f = fixture(3, Some(pmc(0b01001)), 0x0000, false);
     let _ = taken(&f.log);
     // pci_pm_freeze + _noirq: save, no D-state change.
-    if f.layer.freeze().is_err()
+    if freeze3(&f.layer).is_err()
         || taken(&f.log) != [Op::Driver("freeze"), Op::Save]
         || f.pci.current_state() != PciState::Unknown
     {
         return TestResult::Fail("freeze differs from pci_pm_freeze_noirq");
     }
     // pci_pm_thaw_noirq: already D0, restore; then the driver.
-    if f.layer.thaw().is_err()
+    if thaw3(&f.layer).is_err()
         || taken(&f.log) != [Op::Restore, Op::Driver("thaw")]
         || f.pci.current_state() != PciState::D0
     {
@@ -306,26 +349,26 @@ fn smoke_power_pci_pm_freeze_thaw_driver_save_and_errors() -> TestResult {
     }
     // A driver that saved the state itself keeps the function in D0.
     f.driver.mode.store(SAVES, Ordering::Release);
-    if f.layer.suspend().is_err()
+    if suspend3(&f.layer).is_err()
         || taken(&f.log) != [Op::Driver("suspend"), Op::Save]
         || f.pci.current_state() != PciState::Unknown
     {
         return TestResult::Fail("a driver-saved function must skip pci_prepare_to_sleep");
     }
-    let _ = f.layer.resume();
+    let _ = resume3(&f.layer);
     let _ = taken(&f.log);
     // A failing driver callback stops the bus layer.
     f.driver.mode.store(BUSY, Ordering::Release);
-    if f.layer.suspend() != Err(DevicePmError::Busy)
+    if suspend3(&f.layer) != Err(DevicePmError::Busy)
         || taken(&f.log) != [Op::Driver("suspend")]
-        || f.layer.poweroff() != Err(DevicePmError::Busy)
+        || poweroff3(&f.layer) != Err(DevicePmError::Busy)
         || taken(&f.log) != [Op::Driver("poweroff")]
     {
         return TestResult::Fail("a driver error must skip the noirq phase");
     }
     f.driver.mode.store(OK, Ordering::Release);
     // pci_pm_poweroff + _noirq: as suspend_noirq without the unknown state.
-    if f.layer.poweroff().is_err()
+    if poweroff3(&f.layer).is_err()
         || taken(&f.log)
             != [
                 Op::Driver("poweroff"),
@@ -337,7 +380,7 @@ fn smoke_power_pci_pm_freeze_thaw_driver_save_and_errors() -> TestResult {
     {
         return TestResult::Fail("poweroff differs from pci_pm_poweroff_noirq");
     }
-    if f.layer.restore().is_err()
+    if restore3(&f.layer).is_err()
         || taken(&f.log)
             != [
                 Op::Write(0x0000),
@@ -436,9 +479,9 @@ fn smoke_power_pci_pm_without_pm_capability() -> TestResult {
         return TestResult::Fail("a function without PM must stay in D0, not wakeup-capable");
     }
     // pci_target_state is D0, so the function stays where it is.
-    if f.layer.suspend().is_err()
+    if suspend3(&f.layer).is_err()
         || taken(&f.log) != [Op::Driver("suspend"), Op::Save]
-        || f.layer.resume().is_err()
+        || resume3(&f.layer).is_err()
         || taken(&f.log) != [Op::Restore, Op::Driver("resume")]
         || f.pci.current_state() != PciState::D0
     {
@@ -450,3 +493,58 @@ fn smoke_power_pci_pm_without_pm_capability() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power", smoke_power_pci_pm_without_pm_capability);
+
+fn smoke_power_pci_pm_every_suspend_before_any_noirq() -> TestResult {
+    // Two functions behind the PCI bus layer in the device_pm registry:
+    // Linux's dpm_suspend runs both drivers' .suspend before
+    // dpm_suspend_noirq saves either function or moves it to D3hot, and
+    // dpm_resume_noirq powers both up before either driver's .resume.
+    let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+    let a = fixture_with_log(30, Some(pmc(0b01001)), 0x0000, false, log.clone());
+    let b = fixture_with_log(31, Some(pmc(0b01001)), 0x0000, false, log.clone());
+    let _isolated = crate::device_pm::__test_isolate_registry();
+    for (name, f) in [("pci-a", &a), ("pci-b", &b)] {
+        let ops: Arc<dyn DevicePmOps> = f.driver.clone();
+        crate::device_pm::register_device_pm_ops(
+            name,
+            Arc::new(PciSystemPm::new(f.pci.clone(), ops)),
+        );
+    }
+    let _ = taken(&log);
+    if !crate::device_pm::suspend_all_devices().ok()
+        || taken(&log)
+            != [
+                Op::Driver("suspend"),
+                Op::Driver("suspend"),
+                Op::Save,
+                Op::Write(0x0003),
+                Op::Delay(10_000),
+                Op::Save,
+                Op::Write(0x0003),
+                Op::Delay(10_000),
+            ]
+    {
+        return TestResult::Fail("dpm_suspend must finish before dpm_suspend_noirq");
+    }
+    if !crate::device_pm::resume_all_devices().ok()
+        || taken(&log)
+            != [
+                Op::Write(0x0000),
+                Op::Delay(10_000),
+                Op::Restore,
+                Op::Write(0x8000),
+                Op::Write(0x0000),
+                Op::Delay(10_000),
+                Op::Restore,
+                Op::Write(0x8000),
+                Op::Driver("resume"),
+                Op::Driver("resume"),
+            ]
+        || a.pci.current_state() != PciState::D0
+        || b.pci.current_state() != PciState::D0
+    {
+        return TestResult::Fail("dpm_resume_noirq must finish before dpm_resume");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power", smoke_power_pci_pm_every_suspend_before_any_noirq);
