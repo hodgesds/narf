@@ -7,15 +7,16 @@
 //! (`pin_config` + `verify`) and `enable` — and pushes external timestamp
 //! events into the registry with [`clock_event`] (Linux `ptp_clock_event`).
 //! The registry owns what the Linux PTP core owns: the live pin table
-//! (`ptp_set_pinfunc`) and one event queue per open descriptor
-//! (`ptp_open` / `ptp_read`).
+//! (`ptp_set_pinfunc`), one event queue per open descriptor
+//! (`ptp_open` / `ptp_read`) and the dialed frequency
+//! (`ptp->dialed_frequency`, see [`ClockHandle::adjtime`]).
 extern crate alloc;
 use alloc::{
     collections::VecDeque,
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Linux `struct ptp_clock_time` (the `reserved` word is not kept).
@@ -129,8 +130,8 @@ pub struct ExtTsEvent {
     pub flags: u32,
 }
 
-/// Linux `struct ptp_clock_caps` (cross-timestamping and phase adjust are
-/// not modelled and read 0).
+/// Linux `struct ptp_clock_caps` (cross-timestamping is not modelled and
+/// reads 0).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClockCaps {
     pub max_adj: u32,
@@ -138,6 +139,10 @@ pub struct ClockCaps {
     pub n_per_out: u32,
     pub pps: bool,
     pub n_pins: u32,
+    /// `adjust_phase`: the clock has `adjphase` + `getmaxphase`.
+    pub adjust_phase: bool,
+    /// `max_phase_adj` (ns), 0 without `adjust_phase`.
+    pub max_phase_adj: i32,
 }
 
 /// Linux `scaled_ppm_to_ppb`: `(1 + ppm) * 125 >> 13`.
@@ -172,6 +177,22 @@ const KTIME_SEC_MAX: i64 = i64::MAX / NSEC_PER_SEC;
 /// `TIME_SETTOD_SEC_MAX` (`KTIME_SEC_MAX - TIME_UPTIME_SEC_MAX`).
 const TIME_SETTOD_SEC_MAX: i64 = KTIME_SEC_MAX - 30 * 365 * 24 * 3600;
 
+/// Linux `ptp_clock_adjtime` for a clock found by pointer: the registry
+/// state of the registered clock `clock` is (an open descriptor holds a
+/// [`ClockHandle`] and uses [`ClockHandle::adjtime`] instead); a clock
+/// that was never registered (or is unregistered) has a fresh, zero
+/// dialed frequency (`kzalloc` in `ptp_clock_register`) for this call.
+pub fn clock_adjtime(clock: &dyn HardwareClock, tx: &mut PhcTimex) -> Result<(), i32> {
+    let state = CLOCKS.lock().iter().flatten().find_map(|(c, state)| {
+        core::ptr::addr_eq(Arc::as_ptr(c), clock as *const dyn HardwareClock)
+            .then(|| state.clone())
+    });
+    match state {
+        Some(state) => ptp_clock_adjtime(clock, &state.dialed_frequency, tx),
+        None => ptp_clock_adjtime(clock, &AtomicI64::new(0), tx),
+    }
+}
+
 /// Linux `ptp_clock_adjtime` (the `posix_clock_operations.clock_adjtime`
 /// of every PHC), after `pc_clock_adjtime`'s descriptor checks:
 ///
@@ -181,15 +202,23 @@ const TIME_SETTOD_SEC_MAX: i64 = KTIME_SEC_MAX - 30 * 365 * 24 * 3600;
 ///   -EINVAL); then `adjtime(delta)` — the clock's frequency is kept.
 /// - else `ADJ_FREQUENCY`: a `freq` whose `(1 + freq) * 125` overflows,
 ///   or whose `scaled_ppm_to_ppb` is beyond `±max_adj`, is -ERANGE;
-///   then `adjfine(freq)`.
-/// - else `ADJ_OFFSET`: `adjphase`, which no NARF clock has: -EOPNOTSUPP.
-/// - else no modes: read back the dialed frequency into `freq`.
+///   then `adjfine(freq)`, and on success `freq` becomes the dialed
+///   frequency (`ptp->dialed_frequency`).
+/// - else `ADJ_OFFSET`: with `adjphase`, the `s32` offset (µs scaled to
+///   ns unless `ADJ_NANO`, both in `s32` arithmetic) must lie within
+///   `±getmaxphase()` (-ERANGE), then `adjphase(offset)`; without it
+///   -EOPNOTSUPP.
+/// - else no modes: `freq` reads back the dialed frequency exactly as it
+///   was last set (0 until the first successful `ADJ_FREQUENCY`).
 /// - any other modes: -EOPNOTSUPP.
 ///
 /// Other mode bits ride along unread. NARF has no virtual clocks, so the
-/// free-running (-EBUSY) check never fires, and the dialed frequency is
-/// the clock's [`HardwareClock::frequency_ppb`] in scaled ppm.
-pub fn clock_adjtime(clock: &dyn HardwareClock, tx: &mut PhcTimex) -> Result<(), i32> {
+/// free-running (-EBUSY) check never fires.
+fn ptp_clock_adjtime(
+    clock: &dyn HardwareClock,
+    dialed_frequency: &AtomicI64,
+    tx: &mut PhcTimex,
+) -> Result<(), i32> {
     const EINVAL: i32 = 22;
     const ERANGE: i32 = 34;
     const EOPNOTSUPP: i32 = 95;
@@ -233,11 +262,24 @@ pub fn clock_adjtime(clock: &dyn HardwareClock, tx: &mut PhcTimex) -> Result<(),
         if ppb > max_adj || ppb < -max_adj {
             return Err(ERANGE);
         }
-        clock.adjfine(tx.freq)
+        clock.adjfine(tx.freq)?;
+        dialed_frequency.store(tx.freq, Ordering::Relaxed);
+        Ok(())
     } else if tx.modes & ADJ_OFFSET != 0 {
-        Err(EOPNOTSUPP)
+        let Some(max_phase_adj) = clock.max_phase_adj() else {
+            return Err(EOPNOTSUPP);
+        };
+        // `s32 offset = tx->offset; offset *= NSEC_PER_USEC;`
+        let mut offset = tx.offset as i32;
+        if tx.modes & ADJ_NANO == 0 {
+            offset = offset.wrapping_mul(1000);
+        }
+        if offset > max_phase_adj || offset < max_phase_adj.wrapping_neg() {
+            return Err(ERANGE);
+        }
+        clock.adjphase(offset)
     } else if tx.modes == 0 {
-        tx.freq = i64::from(clock.frequency_ppb()) * 65536 / 1000;
+        tx.freq = dialed_frequency.load(Ordering::Relaxed);
         Ok(())
     } else {
         Err(EOPNOTSUPP)
@@ -260,6 +302,20 @@ pub trait HardwareClock: core::fmt::Debug + Send + Sync {
     fn adjfine(&self, scaled_ppm: i64) -> Result<(), i32> {
         let ppb = i32::try_from((i128::from(scaled_ppm) * 1000) / 65536).map_err(|_| 22)?;
         self.adjust(0, ppb)
+    }
+    /// `ptp_clock_info.getmaxphase()` of a clock that has `adjphase`:
+    /// the largest phase offset (ns) `adjphase` accepts. `None` (the
+    /// default) is a clock without `adjphase` / `getmaxphase` (igc,
+    /// Atlantic): `ADJ_OFFSET` is -EOPNOTSUPP and GETCAPS reports
+    /// `adjust_phase` 0.
+    fn max_phase_adj(&self) -> Option<i32> {
+        None
+    }
+    /// `ptp_clock_info.adjphase(phase)`: hand a phase offset (ns, already
+    /// within `±max_phase_adj`) to the clock's internal servo. Only called
+    /// when [`max_phase_adj`](Self::max_phase_adj) is `Some`.
+    fn adjphase(&self, _phase: i32) -> Result<(), i32> {
+        Err(95)
     }
     /// `ptp_clock_info.n_ext_ts`: external timestamp channels.
     fn n_ext_ts(&self) -> u32 {
@@ -378,6 +434,9 @@ impl EventQueue {
 struct ClockState {
     pins: IrqSafeSpinLock<Vec<PinDesc>>,
     queues: IrqSafeSpinLock<Vec<Weak<EventQueue>>>,
+    /// `ptp->dialed_frequency`: the `freq` of the last successful
+    /// `ADJ_FREQUENCY` (scaled ppm), 0 at registration.
+    dialed_frequency: AtomicI64,
 }
 
 type Entry = (Arc<dyn HardwareClock>, Arc<ClockState>);
@@ -387,6 +446,7 @@ pub fn register(clock: Arc<dyn HardwareClock>) -> u32 {
     let state = Arc::new(ClockState {
         pins: IrqSafeSpinLock::new(clock.pin_config()),
         queues: IrqSafeSpinLock::new(Vec::new()),
+        dialed_frequency: AtomicI64::new(0),
     });
     let mut clocks = CLOCKS.lock();
     if let Some(i) = clocks.iter().position(Option::is_none) {
@@ -525,13 +585,24 @@ impl ClockHandle {
     }
     /// `ptp_clock_getcaps`.
     pub fn caps(&self) -> ClockCaps {
+        let max_phase_adj = self.clock.max_phase_adj();
         ClockCaps {
             max_adj: self.clock.max_adjust_ppb(),
             n_ext_ts: self.clock.n_ext_ts(),
             n_per_out: self.clock.n_per_out(),
             pps: self.clock.pps(),
             n_pins: self.state.pins.lock().len() as u32,
+            adjust_phase: max_phase_adj.is_some(),
+            max_phase_adj: max_phase_adj.unwrap_or(0),
         }
+    }
+    /// Linux `ptp_clock_adjtime` on this registered clock (see
+    /// [`clock_adjtime`]'s rules): `ADJ_FREQUENCY` records the dialed
+    /// frequency in the registry state, a modes-0 read returns it
+    /// exactly (`ptp->dialed_frequency`), even after the clock was
+    /// unregistered while this descriptor stayed open.
+    pub fn adjtime(&self, tx: &mut PhcTimex) -> Result<(), i32> {
+        ptp_clock_adjtime(&*self.clock, &self.state.dialed_frequency, tx)
     }
     /// Linux `ptp_open`: a fresh event queue, every channel selected.
     /// Dropping the queue unsubscribes it.
@@ -736,17 +807,20 @@ mod tests {
         }
     }
 
-    /// Linux `ptp_clock_adjtime`, case by case. The boundaries are
-    /// `scaled_ppm_to_ppb` (`(1 + freq) * 125 >> 13`) against `max_adj`
-    /// 1000: freq 65600 → 1000, 65601 → 1001; -65536 → -1000, -65601 →
-    /// -1001; `i64::MAX / 125` overflows `(1 + freq) * 125`.
+    /// Linux `ptp_clock_adjtime`, case by case, on a registered clock
+    /// (the dialed frequency lives in the registry state). The boundaries
+    /// are `scaled_ppm_to_ppb` (`(1 + freq) * 125 >> 13`) against
+    /// `max_adj` 1000: freq 65600 → 1000, 65601 → 1001; -65536 → -1000,
+    /// -65601 → -1001; `i64::MAX / 125` overflows `(1 + freq) * 125`.
     fn smoke_phc_clock_adjtime_follows_ptp_clock_adjtime() -> TestResult {
-        let c = Rec {
+        let c = Arc::new(Rec {
             ns: AtomicU64::new(5_000_000_000),
             ppb: core::sync::atomic::AtomicI32::new(0),
             adjusts: IrqSafeSpinLock::new(Vec::new()),
             fines: IrqSafeSpinLock::new(Vec::new()),
-        };
+        });
+        let index = register(c.clone());
+        let h = open(index).unwrap();
         let run = |modes: u32, freq: i64, sec: i64, usec: i64| {
             let mut tx = PhcTimex {
                 modes,
@@ -755,7 +829,7 @@ mod tests {
                 time_usec: usec,
                 ..PhcTimex::default()
             };
-            (clock_adjtime(&c, &mut tx), tx.freq)
+            (h.adjtime(&mut tx), tx.freq)
         };
         let result = (|| {
             // ADJ_FREQUENCY: adjfine(freq) within max_adj, -ERANGE beyond
@@ -791,7 +865,8 @@ mod tests {
             if !c.adjusts.lock().is_empty() || c.fines.lock().len() != 2 {
                 return Err("a refused mode reached the clock");
             }
-            // modes 0: the dialed frequency back in freq (-1000 ppb).
+            // modes 0: the last successfully dialed freq (-65536), not
+            // the refused ones after it.
             if run(0, 7, 0, 0) != (Ok(()), -65_536) {
                 return Err("modes-0 read wrong");
             }
@@ -822,14 +897,125 @@ mod tests {
             {
                 return Err("ADJ_SETOFFSET past a valid time not -EINVAL");
             }
+            // `ptp->dialed_frequency` is the freq as set, not a ppb round
+            // trip: 7 scaled ppm is 0 ppb, and reads back as 7.
+            if run(ADJ_FREQUENCY, 7, 0, 0).0 != Ok(()) || run(0, 0, 0, 0) != (Ok(()), 7) {
+                return Err("modes-0 read is not the exact dialed frequency");
+            }
+            // The handle keeps the state after unregistration; a clock
+            // the registry does not know starts from 0.
+            let fresh = Rec {
+                ns: AtomicU64::new(0),
+                ppb: core::sync::atomic::AtomicI32::new(-1000),
+                adjusts: IrqSafeSpinLock::new(Vec::new()),
+                fines: IrqSafeSpinLock::new(Vec::new()),
+            };
+            let mut tx = PhcTimex::default();
+            if clock_adjtime(&fresh, &mut tx) != Ok(()) || tx.freq != 0 {
+                return Err("an unregistered clock reports a dialed frequency");
+            }
+            let mut tx = PhcTimex::default();
+            if clock_adjtime(&*c, &mut tx) != Ok(()) || tx.freq != 7 {
+                return Err("clock_adjtime did not find the registered clock's state");
+            }
+            unregister(index);
+            if run(0, 0, 0, 0) != (Ok(()), 7) {
+                return Err("dialed frequency lost on unregistration");
+            }
             Ok(())
         })();
+        unregister(index);
         match result {
             Ok(()) => TestResult::Pass,
             Err(e) => TestResult::Fail(e),
         }
     }
     kernel_test_in!("time", smoke_phc_clock_adjtime_follows_ptp_clock_adjtime);
+
+    /// A clock with `adjphase` / `getmaxphase` (max 1000 ns), for
+    /// `ADJ_OFFSET` and GETCAPS `adjust_phase` / `max_phase_adj`.
+    #[derive(Debug)]
+    struct Phase(IrqSafeSpinLock<Vec<i32>>);
+    impl HardwareClock for Phase {
+        fn read_ns(&self) -> Result<u64, i32> {
+            Ok(0)
+        }
+        fn set_ns(&self, _: u64) -> Result<(), i32> {
+            Ok(())
+        }
+        fn adjust(&self, _: i64, _: i32) -> Result<(), i32> {
+            Ok(())
+        }
+        fn max_adjust_ppb(&self) -> u32 {
+            1000
+        }
+        fn max_phase_adj(&self) -> Option<i32> {
+            Some(1000)
+        }
+        fn adjphase(&self, phase: i32) -> Result<(), i32> {
+            self.0.lock().push(phase);
+            Ok(())
+        }
+    }
+
+    /// Linux `ptp_clock_adjtime` `ADJ_OFFSET`: `s32 offset = tx->offset`,
+    /// scaled by NSEC_PER_USEC unless `ADJ_NANO` (s32 arithmetic), refused
+    /// with -ERANGE beyond `±getmaxphase()`, else `adjphase(offset)`;
+    /// `ptp_clock_getcaps` reports `adjust_phase` and `max_phase_adj`. A
+    /// clock without `adjphase` keeps -EOPNOTSUPP and `adjust_phase` 0.
+    fn smoke_phc_adjtime_offset_reaches_adjphase() -> TestResult {
+        let c = Arc::new(Phase(IrqSafeSpinLock::new(Vec::new())));
+        let index = register(c.clone());
+        let h = open(index).unwrap();
+        let run = |modes: u32, offset: i64| {
+            let mut tx = PhcTimex {
+                modes,
+                offset,
+                ..PhcTimex::default()
+            };
+            h.adjtime(&mut tx)
+        };
+        let phase_caps = h.caps();
+        let plain = register(Arc::new(Clock(AtomicU64::new(0))));
+        let plain_caps = caps(plain);
+        let mut tx = PhcTimex {
+            modes: ADJ_OFFSET,
+            offset: 1,
+            ..PhcTimex::default()
+        };
+        let plain_offset = open(plain).unwrap().adjtime(&mut tx);
+        unregister(plain);
+        let result = (|| {
+            if !phase_caps.adjust_phase
+                || phase_caps.max_phase_adj != 1000
+                || plain_caps.is_none_or(|p| p.adjust_phase || p.max_phase_adj != 0)
+                || plain_offset != Err(95)
+            {
+                return Err("GETCAPS adjust_phase / ADJ_OFFSET without adjphase wrong");
+            }
+            if run(ADJ_OFFSET, 1) != Ok(())
+                || run(ADJ_OFFSET, 2) != Err(34)
+                || run(ADJ_OFFSET | ADJ_NANO, -1000) != Ok(())
+                || run(ADJ_OFFSET | ADJ_NANO, -1001) != Err(34)
+                // `s32 offset = tx->offset`: the high bits drop.
+                || run(ADJ_OFFSET | ADJ_NANO, (1i64 << 32) + 5) != Ok(())
+                // 4294968 µs * 1000 wraps an s32 to 704 ns.
+                || run(ADJ_OFFSET, 4_294_968) != Ok(())
+            {
+                return Err("ADJ_OFFSET range / s32 arithmetic wrong");
+            }
+            if *c.0.lock() != [1000, -1000, 5, 4_294_968i32.wrapping_mul(1000)] {
+                return Err("adjphase did not get the ns offset");
+            }
+            Ok(())
+        })();
+        unregister(index);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("time", smoke_phc_adjtime_offset_reaches_adjphase);
 
     /// Atlantic-shaped auxiliary functions (`aq_ptp_gpio_init`): two
     /// PEROUT pins locked to channels 0/1 and one EXTTS pin on channel 0;

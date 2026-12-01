@@ -172,6 +172,9 @@ impl FileOps for PtpFile {
     fn hardware_clock(&self) -> Option<Arc<dyn narf_time::phc::HardwareClock>> {
         Some(self.clock.clone())
     }
+    fn ptp_clock(&self) -> Option<narf_time::phc::ClockHandle> {
+        self.handle.as_ref().map(|(h, _)| h.clone())
+    }
     fn ioctl_user<'a>(
         &'a self,
         cmd: u32,
@@ -214,6 +217,10 @@ impl FileOps for PtpFile {
                     out[12..16].copy_from_slice(&caps.n_per_out.to_ne_bytes());
                     out[16..20].copy_from_slice(&i32::from(caps.pps).to_ne_bytes());
                     out[20..24].copy_from_slice(&caps.n_pins.to_ne_bytes());
+                    // cross_timestamping (24) stays 0; adjust_phase (28)
+                    // and max_phase_adj (32).
+                    out[28..32].copy_from_slice(&i32::from(caps.adjust_phase).to_ne_bytes());
+                    out[32..36].copy_from_slice(&caps.max_phase_adj.to_ne_bytes());
                     user.write(arg, &out)?;
                     Ok(0)
                 }

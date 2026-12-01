@@ -1367,6 +1367,12 @@ pub trait FileOps: Send + Sync {
     fn hardware_clock(&self) -> Option<Arc<dyn narf_time::phc::HardwareClock>> {
         None
     }
+    /// The registered PHC behind a dynamic clock fd with its registry
+    /// state (Linux `struct ptp_clock`: the dialed frequency
+    /// `clock_adjtime` reads back). `None` for every other file.
+    fn ptp_clock(&self) -> Option<narf_time::phc::ClockHandle> {
+        None
+    }
     /// Read up to `buf.len()` bytes starting at `offset`. Short reads
     /// (returning `< buf.len()`) signify EOF on Stage-3 in-memory
     /// FSes; Stage 4 disk-backed FSes may also short-read on a torn

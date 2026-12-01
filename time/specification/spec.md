@@ -67,14 +67,23 @@ has a default, so existing clocks are unchanged):
   frequency_ppb())` (the frequency is kept, as `ops->adjtime` keeps it).
   Else `ADJ_FREQUENCY`: a `freq` whose `(1 + freq) * 125` overflows or
   whose `scaled_ppm_to_ppb` exceeds `±max_adjust_ppb()` is -ERANGE (the
-  driver is not called), else `adjfine(freq)`. Else `ADJ_OFFSET` is
-  -EOPNOTSUPP (no `adjphase`). Modes 0 return the dialed frequency
-  (`frequency_ppb()` in scaled ppm) in `freq`; any other modes are
-  -EOPNOTSUPP. Other mode bits are ignored, as in Linux. The userspace
-  `clock_adjtime` handler for dynamic clock ids applies
+  driver is not called), else `adjfine(freq)`, and on success `freq` is
+  the registry's dialed frequency (`ptp->dialed_frequency`). Else
+  `ADJ_OFFSET`: without `max_phase_adj()` (`adjphase` / `getmaxphase`,
+  default `None`) -EOPNOTSUPP; with it the `s32` offset (µs × 1000 unless
+  `ADJ_NANO`, `s32` arithmetic) beyond `±max_phase_adj` is -ERANGE, else
+  `adjphase(offset)`. Modes 0 return the dialed frequency exactly as last
+  set (0 at registration) in `freq`; any other modes are -EOPNOTSUPP.
+  Other mode bits are ignored, as in Linux. `ClockHandle::adjtime(&mut
+  PhcTimex)` runs it against the handle's registry state (kept while the
+  descriptor is open); the free `clock_adjtime` finds a registered clock's
+  state by pointer and gives an unknown clock a zero dialed frequency.
+  GETCAPS reports `adjust_phase` / `max_phase_adj` (`ClockCaps`). The
+  userspace `clock_adjtime` handler for dynamic clock ids applies
   `pc_clock_adjtime`'s writable-descriptor check (-EACCES for modes ≠ 0)
-  and NARF's CAP_SYS_TIME check, calls it, and copies the timex back with
-  only `freq` updated.
+  and NARF's CAP_SYS_TIME check, calls it on the fd's `ClockHandle`
+  (`FileOps::ptp_clock`), and copies the timex back with only `freq`
+  updated.
 - Capabilities `n_ext_ts()`, `n_per_out()`, `pps()`,
   `supported_extts_flags()`, `supported_perout_flags()`, the initial pin
   table `pin_config() -> Vec<PinDesc>` (`n_pins` = its length; the registry

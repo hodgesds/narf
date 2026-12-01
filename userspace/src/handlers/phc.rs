@@ -6,6 +6,20 @@ fn dynamic(id: i32) -> bool {
     id < 0 && id & 7 == 3
 }
 pub(crate) fn clock(id: i32, write: bool) -> Result<Arc<dyn narf_time::phc::HardwareClock>, i64> {
+    clock_desc(id, write).map(|(clock, _)| clock)
+}
+/// Linux `get_clock_desc`: the clock behind a dynamic clock fd, with its
+/// registry state (`struct ptp_clock`) when it is a `/dev/ptp<N>` fd.
+fn clock_desc(
+    id: i32,
+    write: bool,
+) -> Result<
+    (
+        Arc<dyn narf_time::phc::HardwareClock>,
+        Option<narf_time::phc::ClockHandle>,
+    ),
+    i64,
+> {
     let fd = (!(id >> 3)) as u32;
     let (ops, flags) = crate::fd::with_table(current_task_id(), |t| {
         t.get(fd)
@@ -16,7 +30,8 @@ pub(crate) fn clock(id: i32, write: bool) -> Result<Arc<dyn narf_time::phc::Hard
     if write && flags & 3 == 0 {
         return Err(EACCES);
     }
-    ops.hardware_clock().ok_or(EINVAL)
+    let clock = ops.hardware_clock().ok_or(EINVAL)?;
+    Ok((clock, ops.ptp_clock()))
 }
 /// `time32`: the caller is the i386 `clock_gettime32`, whose output is an
 /// 8-byte `struct old_timespec32` (`put_old_timespec32`).
@@ -104,12 +119,13 @@ pub(super) fn adjtime(id: i32, ptr: u64) -> Option<i64> {
             let modes = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
             // `pc_clock_adjtime`: a descriptor not open for writing may
             // only read (modes 0).
-            let clock = clock(id, modes != 0)?;
+            let (clock, ptp) = clock_desc(id, modes != 0)?;
             if modes != 0 && !capable(CAP_SYS_TIME) {
                 return Err(EPERM);
             }
-            // `ptp_clock_adjtime`: the modes, `max_adj` and the offset
-            // checks are the PHC core's.
+            // `ptp_clock_adjtime`: the modes, `max_adj`, the offset and
+            // phase checks are the PHC core's; the `/dev/ptp<N>` fd's
+            // registry state carries `ptp->dialed_frequency`.
             let mut tx = narf_time::phc::PhcTimex {
                 modes,
                 offset: timex_i64(&bytes, TIMEX_OFF_OFFSET),
@@ -117,9 +133,13 @@ pub(super) fn adjtime(id: i32, ptr: u64) -> Option<i64> {
                 time_sec: timex_i64(&bytes, TIMEX_OFF_TIME_SEC),
                 time_usec: timex_i64(&bytes, TIMEX_OFF_TIME_USEC),
             };
-            narf_time::phc::clock_adjtime(&*clock, &mut tx).map_err(|e| -i64::from(e))?;
+            match ptp {
+                Some(ptp) => ptp.adjtime(&mut tx),
+                None => narf_time::phc::clock_adjtime(&*clock, &mut tx),
+            }
+            .map_err(|e| -i64::from(e))?;
             // Linux copies the timex back as the core left it: only a
-            // modes-0 read changes `freq` (the dialed frequency).
+            // modes-0 read changes `freq` (the exact dialed frequency).
             timex_put_i64(&mut bytes, TIMEX_OFF_FREQ, tx.freq);
             // SAFETY: guarded copy validates the output timex after driver success.
             unsafe { copy_to_user(ptr, &bytes) }.map_err(|_| EFAULT)?;

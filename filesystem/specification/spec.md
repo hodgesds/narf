@@ -71,8 +71,11 @@ REMOVE notifications and removes discovery links. Refresh preserves existing
 kobject identity and emits no duplicate ADD notifications.
 
 `FileOps::hardware_clock()` optionally returns the retained precision-clock
-interface for a dynamic clock fd. `devfs_ptp` publishes registered `/dev/ptpN`
-nodes (0600), PHC capability ioctls and bounded system/device offset sampling
+interface for a dynamic clock fd, and `FileOps::ptp_clock()` its
+`narf_time::phc::ClockHandle` (the registry state `clock_adjtime` needs:
+the dialed frequency). `devfs_ptp` publishes registered `/dev/ptpN`
+nodes (0600), PHC capability ioctls (GETCAPS with `adjust_phase` /
+`max_phase_adj`) and bounded system/device offset sampling
 (old and v2 layouts, at most 25 samples). Ioctl size/direction are validated;
 user access uses `IoctlContext`. Open descriptors retain their clock object
 across registry removal/index reuse. Driver removal determines whether that
