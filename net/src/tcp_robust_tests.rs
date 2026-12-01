@@ -2034,8 +2034,12 @@ kernel_test_in!(
 
 /// Three things at once: the sender is re-entered from inside the device's
 /// transmit (one pumper at a time, or the stream reorders), a pure ACK is
-/// owed while the data queue is stopped (it must not wait behind the data),
-/// and the FIN attaches to a final segment that is refused and re-offered.
+/// owed while the data queue is stopped, and the FIN attaches to a final
+/// segment that is refused and re-offered. The ACK waits in the stopped
+/// queue's qdisc as in Linux (`__dev_xmit_skb` → `pfifo_fast_enqueue`, never
+/// `dev_hard_start_xmit` on a stopped queue) and leaves at the wake
+/// (`net_tx_action` → `qdisc_run`): it is neither lost nor sent around the
+/// queue through the ordinary hook.
 fn smoke_tx_backpressure_keeps_order_acks_flowing_and_one_fin() -> TestResult {
     let local = [10, 98, 0, 1];
     let (nic, id, peer) = backpressure_conn("txbp4", local, 7_925);
@@ -2050,6 +2054,7 @@ fn smoke_tx_backpressure_keeps_order_acks_flowing_and_one_fin() -> TestResult {
     }
     // Two full segments from the peer call for an immediate ACK.
     let _ = drain();
+    let queued = nic.queue.qdisc_len();
     for i in 0..2u32 {
         inject(Seg {
             src: peer,
@@ -2064,11 +2069,14 @@ fn smoke_tx_backpressure_keeps_order_acks_flowing_and_one_fin() -> TestResult {
             payload: &[0x41; 1000],
         });
     }
-    if !drain()
+    if drain()
         .iter()
         .any(|f| frame_payload_len(f) == 0 && frame_flags(f) & FLAG_ACK != 0)
     {
-        return TestResult::Fail("a pure ACK waited behind the stopped data queue");
+        return TestResult::Fail("a pure ACK went around the stopped queue");
+    }
+    if nic.queue.qdisc_len() <= queued {
+        return TestResult::Fail("the pure ACK was not queued in the stopped queue's qdisc");
     }
     // Unread data would turn the close into a reset.
     let mut sink = vec![0u8; 4096];
@@ -2091,6 +2099,15 @@ fn smoke_tx_backpressure_keeps_order_acks_flowing_and_one_fin() -> TestResult {
     let last_has_fin = wire.last().is_some_and(|f| frame_flags(f) & FLAG_FIN != 0);
     if fins != 1 || !last_has_fin {
         return TestResult::Fail("the FIN was not sent exactly once, after the data");
+    }
+    let acked = (0x20000u32 + 2000).to_be_bytes();
+    if !wire.iter().any(|f| {
+        frame_payload_len(f) == 0
+            && frame_flags(f) & FLAG_ACK != 0
+            && f[TCP_OFF + 8..TCP_OFF + 12] == acked
+    }) || nic.queue.qdisc_len() != 0
+    {
+        return TestResult::Fail("the queued ACK did not leave the qdisc at the wake");
     }
     TestResult::Pass
 }

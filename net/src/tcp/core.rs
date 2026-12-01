@@ -593,6 +593,12 @@ fn emit_tcb_frame_on(
         crate::tcp_stack::neigh_output_on(net_ns_id, &device, nexthop, len, cont);
         return Ok(());
     }
+    // `netif_xmit_frozen_or_stopped`: a stopped queue is not offered the
+    // frame; the connection waits for its wake.
+    if queued.is_some_and(|(_, bind)| bind.account.queue().is_stopped()) {
+        discard(frame);
+        return Err(TxRefusal::Busy);
+    }
     match (frame, queued) {
         (TxFrame::Dma(mut f), Some((driver, bind))) => {
             if charge {

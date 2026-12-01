@@ -1640,14 +1640,21 @@ On such an egress `tcp::core::pump_send` sends one segment at a time:
   refused 64 times in a row, a connection waiting a second for its queue, a
   queue stopped for a second, and a frame copied because its pool was empty.
 
-Traffic that is not new TCP data uses the interface's ordinary send hook
-whether or not the queue is stopped. If the device refuses it there: a pure
-ACK stays owed and is retried from the delayed-ACK timer (`__tcp_send_ack`'s
-fallback); an RTO retransmission is retried after
-`min(RTO, TCP_RESOURCE_PROBE_INTERVAL)`; SYN, FIN and fast retransmissions
-are covered by their retransmission timers; RST and non-TCP frames are
-dropped and counted. Linux holds all of these in the qdisc instead; there is
-no qdisc here.
+A stopped queue is not offered the segment at all
+(`netif_xmit_frozen_or_stopped`): the stack answers `Busy` itself.
+
+Traffic that is not new TCP data goes through the queue's qdisc
+(`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3): with the
+queue stopped it waits there and leaves at the wake, ahead of the waiting
+connections. With the queue running it uses the interface's ordinary send
+hook (or, for a driver with `tx_uses_picked_queue`, `try_xmit_copy` /
+`try_xmit_requeue` on the picked queue). If the device refuses it there and
+has not stopped its queue: a pure ACK stays owed and is retried from the
+delayed-ACK timer (`__tcp_send_ack`'s fallback); an RTO retransmission is
+retried after `min(RTO, TCP_RESOURCE_PROBE_INTERVAL)`; SYN, FIN and fast
+retransmissions are covered by their retransmission timers; RST and non-TCP
+frames are dropped and counted. A refusal from a driver that stopped its
+queue is requeued in the qdisc (`dev_requeue_skb`).
 
 ### Transmit watchdog (`watchdog`, Linux `dev_watchdog` / `ndo_tx_timeout`)
 

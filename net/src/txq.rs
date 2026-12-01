@@ -35,15 +35,25 @@
 //! `sent`/`completed`, and still runs the wake pass.
 //!
 //! A frame offered through [`TxBackpressure::try_xmit`] is refused while the
-//! queue is stopped. Frames sent through the interface's ordinary transmit
-//! hook (pure ACKs, SYN/FIN/RST, retransmissions, every other protocol) are
-//! accepted while descriptors remain. That is not a guaranteed reserve: a
-//! queue stops after a post that leaves fewer than `max_frame_descs` free,
-//! so what is left for them is anywhere from nothing to one descriptor less
-//! than a worst-case frame. The ordinary hook also ignores the stopped
-//! flag, so traffic through it at or above the link's rate can hold the
-//! ring below the wake threshold and keep waiting TCP data out; Linux
-//! arbitrates the two in the qdisc, which this stack does not have.
+//! queue is stopped; the stack does not call the driver then
+//! (`netif_xmit_frozen_or_stopped`).
+//!
+//! # Qdisc
+//!
+//! Every other frame for a device with this contract (pure ACKs, SYN/FIN/RST,
+//! retransmissions, UDP, ICMP, ARP, packet sockets, forwarding) goes through
+//! the queue's qdisc, Linux's default `pfifo_fast` under `mq`
+//! (`net/sched/sch_generic.c`): `__dev_xmit_skb` sends a frame straight to
+//! the driver when the queue runs and its qdisc is empty (`TCQ_F_CAN_BYPASS`),
+//! and otherwise enqueues it in one of three bands by `skb->priority`
+//! (`prio2band`, each band `tx_queue_len` deep, a full band drops:
+//! `NET_XMIT_DROP`). A frame the driver refuses as busy is put back at the
+//! head (`dev_requeue_skb`) and the queue scheduled (`__netif_schedule`).
+//! The wake pass ([`TxQueue::run_wakeups`], `net_tx_action`) runs the qdisc
+//! first (`qdisc_run` → `qdisc_restart` → `sch_direct_xmit`, stopping at a
+//! stopped queue) and only then resumes waiting connections, so frames
+//! leave in the order they were sent. Nothing reaches the driver while its
+//! queue is stopped.
 //!
 //! [`stats`] counts the conditions that should not last: a queue stopped
 //! for more than a second, a connection waiting that long, a sender refused
@@ -54,7 +64,9 @@
 //! and packet counts `netdev_tx_sent_queue`/`netdev_tx_completed_queue`
 //! take, so it can be added here without touching a driver.
 
-use alloc::sync::Arc;
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -106,6 +118,99 @@ pub trait TxBackpressure: core::fmt::Debug + Send + Sync {
         meta: crate::TxMeta,
         charge: Option<TxCharge>,
     ) -> Result<(), TxRefusal>;
+    /// `netdev_core_pick_tx` for a frame with the skb fields the stack
+    /// knows: `skb->priority` and the recorded RX queue of a forwarded
+    /// frame (`skb_get_rx_queue`). The default ignores both.
+    fn tx_select_queue_skb(&self, frame: &[u8], skb: TxSkbInfo) -> u16 {
+        let _ = skb;
+        self.tx_select_queue(frame)
+    }
+    /// `dev_hard_start_xmit` from the qdisc: as [`Self::try_xmit`], but a
+    /// [`TxRefusal::Busy`] hands the frame back so the qdisc can requeue it
+    /// (`dev_requeue_skb`). The default calls `try_xmit`, which consumes the
+    /// frame on every outcome, so a busy frame is lost (`None`).
+    fn try_xmit_requeue(
+        &self,
+        q: u16,
+        frame: crate::Frame,
+        meta: crate::TxMeta,
+    ) -> Result<(), (TxRefusal, Option<crate::Frame>)> {
+        self.try_xmit(q, frame, meta).map_err(|r| (r, None))
+    }
+    /// Whether every frame is sent on the queue the stack picks: the
+    /// qdisc's direct path uses [`Self::try_xmit_requeue`] /
+    /// [`Self::try_xmit_copy`] on the picked queue (Linux's
+    /// `skb->queue_mapping` reaching `ndo_start_xmit`). `false` (the
+    /// default) keeps the interface's ordinary send hooks for a frame that
+    /// finds its queue running, and the driver picks the queue again.
+    fn tx_uses_picked_queue(&self) -> bool {
+        false
+    }
+}
+
+/// The skb fields queue selection reads besides the frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TxSkbInfo {
+    /// `skb->priority` (`SO_PRIORITY`, `IP_TOS` via `rt_tos2priority`).
+    pub priority: u32,
+    /// `skb_get_rx_queue`: the RX queue a forwarded frame was received on
+    /// (`skb_record_rx_queue`), `None` when not recorded.
+    pub rx_queue: Option<u16>,
+}
+
+/// `TC_PRIO_MAX`.
+pub const TC_PRIO_MAX: u32 = 15;
+/// `PFIFO_FAST_BANDS`.
+pub const PFIFO_FAST_BANDS: usize = 3;
+/// `sch_generic.c` `prio2band`: the `pfifo_fast` band of `skb->priority &
+/// TC_PRIO_MAX`; band 0 is served first.
+pub const PRIO2BAND: [u8; TC_PRIO_MAX as usize + 1] =
+    [1, 2, 2, 2, 1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+
+/// One frame in a queue's qdisc: the skb with what `dev_hard_start_xmit`
+/// needs to send it later.
+#[derive(Debug)]
+pub(crate) struct QdiscSkb {
+    pub(crate) frame: crate::Frame,
+    pub(crate) meta: crate::TxMeta,
+    pub(crate) priority: u32,
+    /// `skb->protocol` for the taps.
+    pub(crate) protocol: u16,
+    /// The sending packet socket, skipped by its own tap (`skb_loop_sk`).
+    pub(crate) origin: Option<Weak<crate::raw_sock::PacketSock>>,
+}
+
+/// The device a qdisc transmits on (`qdisc_dev`), looked up again on every
+/// run so a device that went away or replaced the queue is noticed.
+#[derive(Clone, Debug)]
+struct QdiscDev {
+    net_ns_id: u64,
+    name: String,
+    queue: u16,
+}
+
+#[derive(Debug, Default)]
+struct QdiscState {
+    /// `q->gso_skb`: frames the driver refused, sent first.
+    requeued: VecDeque<QdiscSkb>,
+    bands: [VecDeque<QdiscSkb>; PFIFO_FAST_BANDS],
+    dev: Option<QdiscDev>,
+}
+
+impl QdiscState {
+    fn dequeue(&mut self) -> Option<QdiscSkb> {
+        if let Some(skb) = self.requeued.pop_front() {
+            return Some(skb);
+        }
+        self.bands.iter_mut().find_map(VecDeque::pop_front)
+    }
+    fn take_all(&mut self) -> Vec<QdiscSkb> {
+        let mut out: Vec<QdiscSkb> = self.requeued.drain(..).collect();
+        for band in &mut self.bands {
+            out.extend(band.drain(..));
+        }
+        out
+    }
 }
 
 #[derive(Debug, Default)]
@@ -135,6 +240,14 @@ pub struct TxQueue {
     long_stops: AtomicU64,
     long_stop_seen: AtomicU64,
     lists: IrqSafeSpinLock<WakeLists>,
+    /// The queue's `pfifo_fast` qdisc.
+    qdisc: IrqSafeSpinLock<QdiscState>,
+    /// `qdisc_qlen`, readable without the lock.
+    qlen: AtomicU32,
+    /// `qdisc_run_begin` / `qdisc_run_end`: one runner at a time.
+    qdisc_running: AtomicBool,
+    qdisc_drops: AtomicU64,
+    qdisc_requeues: AtomicU64,
 }
 
 impl TxQueue {
@@ -163,6 +276,11 @@ impl TxQueue {
             long_stops: AtomicU64::new(0),
             long_stop_seen: AtomicU64::new(0),
             lists: IrqSafeSpinLock::new(WakeLists::default()),
+            qdisc: IrqSafeSpinLock::new(QdiscState::default()),
+            qlen: AtomicU32::new(0),
+            qdisc_running: AtomicBool::new(false),
+            qdisc_drops: AtomicU64::new(0),
+            qdisc_requeues: AtomicU64::new(0),
         })
     }
 
@@ -301,11 +419,13 @@ impl TxQueue {
 
     /// Driver: the wake pass. Call from the completion context after a
     /// reclaim batch, and from a periodic task, with no queue lock held: it
-    /// resumes connections, which transmit.
+    /// runs the qdisc (`net_tx_action` → `qdisc_run`), then resumes
+    /// connections, which transmit. Returns the connections resumed.
     pub fn run_wakeups(&self) -> usize {
         if !self.wake_pending.swap(false, Ordering::SeqCst) {
             return 0;
         }
+        self.qdisc_run();
         let (tsq, waiters) = {
             let mut lists = self.lists.lock();
             let tsq = core::mem::take(&mut lists.tsq);
@@ -337,6 +457,171 @@ impl TxQueue {
         self.is_stopped()
     }
 
+    // ── qdisc (`pfifo_fast`) ────────────────────────────────────────
+
+    /// `qdisc_qlen`: frames waiting in the queue's qdisc, requeued ones
+    /// included.
+    pub fn qdisc_len(&self) -> u32 {
+        self.qlen.load(Ordering::SeqCst)
+    }
+    /// Frames the qdisc dropped (`qdisc_qstats_drop`): a full band, or a
+    /// device that went away or replaced the queue while they waited
+    /// (`qdisc_reset`).
+    pub fn qdisc_drops(&self) -> u64 {
+        self.qdisc_drops.load(Ordering::Relaxed)
+    }
+    /// Frames the driver refused and the qdisc put back (`qstats.requeues`).
+    pub fn qdisc_requeues(&self) -> u64 {
+        self.qdisc_requeues.load(Ordering::Relaxed)
+    }
+
+    fn note_dev(state: &mut QdiscState, dev: &crate::iface::NetIfaceSnapshot, queue: u16) {
+        let stale = state
+            .dev
+            .as_ref()
+            .is_none_or(|d| d.queue != queue || d.net_ns_id != dev.net_ns_id || d.name != dev.name);
+        if stale {
+            state.dev = Some(QdiscDev {
+                net_ns_id: dev.net_ns_id,
+                name: dev.name.clone(),
+                queue,
+            });
+        }
+    }
+
+    /// `pfifo_fast_enqueue`: the frame joins band `prio2band[priority &
+    /// TC_PRIO_MAX]`; a band already holding `limit` frames (the device's
+    /// `tx_queue_len`) gives it back (`qdisc_drop`, `NET_XMIT_DROP`).
+    pub(crate) fn qdisc_enqueue(
+        &self,
+        dev: &crate::iface::NetIfaceSnapshot,
+        queue: u16,
+        skb: QdiscSkb,
+        limit: u32,
+    ) -> Result<(), QdiscSkb> {
+        let band = usize::from(PRIO2BAND[(skb.priority & TC_PRIO_MAX) as usize]);
+        let mut state = self.qdisc.lock();
+        if state.bands[band].len() >= limit as usize {
+            drop(state);
+            self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
+            return Err(skb);
+        }
+        Self::note_dev(&mut state, dev, queue);
+        state.bands[band].push_back(skb);
+        self.qlen.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// `dev_requeue_skb`: a frame the driver refused goes back ahead of the
+    /// bands (`q->gso_skb`) and the queue is scheduled (`__netif_schedule`):
+    /// the next wake pass, or the next frame enqueued, sends it.
+    pub(crate) fn qdisc_requeue(
+        &self,
+        dev: &crate::iface::NetIfaceSnapshot,
+        queue: u16,
+        skb: QdiscSkb,
+    ) {
+        {
+            let mut state = self.qdisc.lock();
+            Self::note_dev(&mut state, dev, queue);
+            state.requeued.push_back(skb);
+        }
+        self.qlen.fetch_add(1, Ordering::SeqCst);
+        self.qdisc_requeues.fetch_add(1, Ordering::Relaxed);
+        self.wake_pending.store(true, Ordering::SeqCst);
+    }
+
+    fn qdisc_dequeue(&self) -> Option<QdiscSkb> {
+        let skb = self.qdisc.lock().dequeue()?;
+        self.qlen.fetch_sub(1, Ordering::SeqCst);
+        Some(skb)
+    }
+
+    /// `qdisc_reset`: every waiting frame is dropped; pool buffers go back
+    /// to the pools they came from when the device is still there.
+    fn qdisc_purge(&self, dev: Option<&crate::iface::NetIfaceSnapshot>) {
+        let frames = self.qdisc.lock().take_all();
+        if frames.is_empty() {
+            return;
+        }
+        self.qlen.fetch_sub(frames.len() as u32, Ordering::SeqCst);
+        self.qdisc_drops
+            .fetch_add(frames.len() as u64, Ordering::Relaxed);
+        for skb in frames {
+            match dev {
+                Some(dev) => dev.tx_return(skb.frame),
+                None => drop(skb),
+            }
+        }
+    }
+
+    /// `qdisc_run` → `__qdisc_run` → `qdisc_restart` → `sch_direct_xmit`:
+    /// hand the qdisc's frames to the driver while the queue runs. One
+    /// runner at a time (`qdisc_run_begin`); a frame enqueued while another
+    /// ran is sent by it (`qdisc_run_end` re-checks). A busy refusal
+    /// requeues the frame and ends the run until the next wake. A device
+    /// that went away, or no longer uses this queue, has the qdisc reset.
+    pub(crate) fn qdisc_run(&self) {
+        self.qdisc_run_with(None);
+    }
+
+    /// [`Self::qdisc_run`] from a sender that holds the device's snapshot
+    /// (no registry lookup).
+    pub(crate) fn qdisc_run_on(&self, dev: &crate::iface::NetIfaceSnapshot) {
+        self.qdisc_run_with(Some(dev));
+    }
+
+    fn qdisc_run_with(&self, dev: Option<&crate::iface::NetIfaceSnapshot>) {
+        loop {
+            if self.qdisc_len() == 0 || self.is_stopped() {
+                return;
+            }
+            if self.qdisc_running.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let busy = self.qdisc_restart(dev);
+            self.qdisc_running.store(false, Ordering::SeqCst);
+            if busy {
+                return;
+            }
+        }
+    }
+
+    /// One `qdisc_run_begin` .. `qdisc_run_end` pass. True when the driver
+    /// refused a frame as busy.
+    fn qdisc_restart(&self, held: Option<&crate::iface::NetIfaceSnapshot>) -> bool {
+        let Some(dev) = self.qdisc.lock().dev.clone() else {
+            return false;
+        };
+        let snap = match held {
+            Some(s) if s.net_ns_id == dev.net_ns_id && s.name == dev.name => Some(s.clone()),
+            _ => crate::iface::lookup_in(dev.net_ns_id, &dev.name),
+        };
+        let driver = snap.as_ref().and_then(|s| s.tx_backpressure().cloned());
+        let current = driver
+            .as_ref()
+            .and_then(|d| d.tx_queue(dev.queue))
+            .is_some_and(|q| core::ptr::eq(Arc::as_ptr(&q), self));
+        let (Some(snap), Some(driver), true) = (snap.as_ref(), driver, current) else {
+            self.qdisc_purge(snap.as_ref());
+            return false;
+        };
+        while !self.is_stopped() {
+            let Some(skb) = self.qdisc_dequeue() else {
+                return false;
+            };
+            match snap.qdisc_xmit(&*driver, dev.queue, skb) {
+                QdiscXmit::Sent | QdiscXmit::Dropped => {}
+                QdiscXmit::Busy(Some(skb)) => {
+                    self.qdisc_requeue(snap, dev.queue, skb);
+                    return true;
+                }
+                QdiscXmit::Busy(None) => return true,
+            }
+        }
+        false
+    }
+
     fn tsq_ready(&self, id: u32) {
         self.lists.lock().tsq.push(id);
         self.wake_pending.store(true, Ordering::SeqCst);
@@ -346,6 +631,15 @@ impl TxQueue {
     pub(crate) fn waiter_count(&self) -> usize {
         self.lists.lock().waiters.len()
     }
+}
+
+/// What `dev_hard_start_xmit` did with a frame from the qdisc.
+#[derive(Debug)]
+pub(crate) enum QdiscXmit {
+    Sent,
+    Dropped,
+    /// `NETDEV_TX_BUSY`; the frame when the driver handed it back.
+    Busy(Option<QdiscSkb>),
 }
 
 /// One connection's bytes in a device queue: Linux `sk->sk_wmem_alloc` as
@@ -692,3 +986,7 @@ mod tests {
     }
     kernel_test_in!("net/txq", tsq_limit_follows_linux_rule);
 }
+
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "txq_qdisc_tests.rs"]
+mod qdisc_tests;

@@ -911,7 +911,7 @@ impl PacketSock {
                 queue,
             });
             if snap
-                .xmit_frame_from(owned, crate::TxMeta::plain(), Some(self), bypass)
+                .xmit_frame_sock(owned, crate::iface::TxSkbInfo::default(), self, bypass)
                 .is_err()
             {
                 if let Some(cookie) = cookie {
@@ -926,7 +926,7 @@ impl PacketSock {
             // `NET_XMIT_DROP` → -ENOBUFS.
             snap.xmit_direct(&frame).map_err(|()| errno::ENOBUFS)?;
         } else {
-            snap.xmit_from(&frame, protocol, Some(self))
+            snap.xmit_from_sock(&frame, protocol, crate::iface::TxSkbInfo::default(), self)
                 .map_err(|()| errno::ENOBUFS)?;
         }
         Ok(len)
@@ -979,7 +979,7 @@ impl PacketSock {
         };
         // Legacy packet_sendmsg_spkt deliberately ignores dev_queue_xmit's
         // return value; only modern packet_snd maps NET_XMIT_DROP to ENOBUFS.
-        let _ = snap.xmit_from(data, proto, Some(self));
+        let _ = snap.xmit_from_sock(data, proto, crate::iface::TxSkbInfo::default(), self);
         Ok(len)
     }
 }
