@@ -122,6 +122,9 @@ struct FragBuf {
     /// the invoking packet quoted by the Time Exceeded error when
     /// this reassembly times out.
     invoking: Vec<u8>,
+    /// A queued fragment was not `CHECKSUM_UNNECESSARY`, so the
+    /// reassembled datagram is `CHECKSUM_NONE` (`inet_frag_reasm_finish`).
+    csum_none: bool,
 }
 
 /// A reassembly abandoned by the 60 s timeout whose sender is owed a
@@ -179,6 +182,32 @@ pub fn process_fragment_at(
     fragment_payload: &[u8],
     invoking_packet: &[u8],
 ) -> (Option<(u8, Vec<u8>)>, Vec<ExpiredReassembly>) {
+    let (done, expired) = process_fragment_csum_at(
+        now_ns,
+        src,
+        dst,
+        frag_hdr,
+        fragment_payload,
+        invoking_packet,
+        false,
+    );
+    (done.map(|(nh, body, _)| (nh, body)), expired)
+}
+
+/// [`process_fragment_at`] for a fragment whose skb is
+/// `CHECKSUM_UNNECESSARY` (`csum_unnecessary`). The completed reassembly
+/// also says whether it keeps `CHECKSUM_UNNECESSARY`: only when every
+/// fragment had it (`ip6_frag_reasm` → `inet_frag_reasm_finish`).
+#[doc(hidden)]
+pub fn process_fragment_csum_at(
+    now_ns: u64,
+    src: [u8; 16],
+    dst: [u8; 16],
+    frag_hdr: &[u8],
+    fragment_payload: &[u8],
+    invoking_packet: &[u8],
+    csum_unnecessary: bool,
+) -> (Option<(u8, Vec<u8>, bool)>, Vec<ExpiredReassembly>) {
     if frag_hdr.len() < 8 {
         return (None, Vec::new());
     }
@@ -274,6 +303,7 @@ pub fn process_fragment_at(
         }
     }
     buf.pieces.push((frag_offset, fragment_payload.to_vec()));
+    buf.csum_none |= !csum_unnecessary;
     if !more {
         buf.total = Some(end);
     }
@@ -299,8 +329,9 @@ pub fn process_fragment_at(
         return (None, expired);
     }
     let nh = buf.nh;
+    let csum_unnecessary = !buf.csum_none;
     g.remove(&key);
-    (Some((nh, assembled)), expired)
+    (Some((nh, assembled, csum_unnecessary)), expired)
 }
 
 /// Addressing and L4 payload for an outbound IPv6 frame.
@@ -1601,8 +1632,9 @@ pub fn rx_frame(iface: &str, frame_after_eth: &[u8]) -> bool {
 
 /// [`rx_frame`] for a packet whose driver set `CHECKSUM_UNNECESSARY`
 /// (`csum_unnecessary`): `tcp_v6_rcv`, `udp6_csum_init` and `icmpv6_rcv`
-/// skip their checksum (`skb_csum_unnecessary`). A reassembled datagram is
-/// verified regardless.
+/// skip their checksum (`skb_csum_unnecessary`). A reassembled datagram
+/// skips it only when every fragment was `CHECKSUM_UNNECESSARY`
+/// (`inet_frag_reasm_finish`).
 pub fn rx_frame_csum(iface: &str, frame_after_eth: &[u8], csum_unnecessary: bool) -> bool {
     rx_frame_l2_at_csum(
         iface,
@@ -1656,13 +1688,14 @@ fn rx_frame_l2_at_csum(
             return false;
         }
         let frag_payload = &payload[8..];
-        let (assembled, expired) = process_fragment_at(
+        let (assembled, expired) = process_fragment_csum_at(
             now_ns,
             ip.src_ip,
             ip.dst_ip,
             &payload[..8],
             frag_payload,
             frame_after_eth,
+            csum_unnecessary,
         );
         // #1727(c): Time Exceeded code 1 for each reassembly that
         // timed out (Linux `ip6_expire_frag_queue`). Each goes
@@ -1684,7 +1717,7 @@ fn rx_frame_l2_at_csum(
                 );
             }
         }
-        let (next_nh, body) = match assembled {
+        let (next_nh, body, reasm_csum_unnecessary) = match assembled {
             Some(t) => t,
             None => return true, // got the fragment, waiting for more
         };
@@ -1709,7 +1742,7 @@ fn rx_frame_l2_at_csum(
             Icmp6ErrorCtx {
                 invoking: &invoking,
                 l2_dst,
-                csum_unnecessary: false,
+                csum_unnecessary: reasm_csum_unnecessary,
             },
         );
     }

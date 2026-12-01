@@ -151,6 +151,20 @@ struct Queue {
     mem: usize,
     /// `q->timer`: fires `ip_expire` `ipfrag_time` after creation.
     timer: FragTimerHandle,
+    /// A queued fragment arrived without `CHECKSUM_UNNECESSARY`: the
+    /// reassembled datagram is `CHECKSUM_NONE` (`inet_frag_reasm_finish`:
+    /// `head->ip_summed != fp->ip_summed` sets `CHECKSUM_NONE`).
+    csum_none: bool,
+}
+
+/// A datagram [`ip_defrag_csum`] completed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reassembled {
+    /// The IPv4 datagram, header included.
+    pub packet: Vec<u8>,
+    /// `skb->ip_summed == CHECKSUM_UNNECESSARY` on the reassembled skb:
+    /// every fragment arrived with it.
+    pub csum_unnecessary: bool,
 }
 
 /// A queue's expiry timer (`inet_frag_queue::timer`). It names its queue by
@@ -355,14 +369,41 @@ fn queue_insert(runs: &mut Vec<Run>, offset: usize, end: usize, data: &[u8]) -> 
 /// `None` while the datagram is incomplete or when the fragment was dropped
 /// (`ip_defrag` returning nonzero — the skb is consumed either way).
 pub fn ip_defrag(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> Option<Vec<u8>> {
+    ip_defrag_csum(net_ns_id, iface_in, packet, false).map(|r| r.packet)
+}
+
+/// [`ip_defrag`] for a fragment whose skb is `CHECKSUM_UNNECESSARY`
+/// (`csum_unnecessary`) or `CHECKSUM_NONE`. The reassembled datagram keeps
+/// `CHECKSUM_UNNECESSARY` only when every fragment had it: `ip_frag_queue`
+/// leaves an UNNECESSARY skb alone even when it trims it to a multiple of
+/// 8, and `inet_frag_reasm_finish` drops the head to `CHECKSUM_NONE` at the
+/// first fragment whose `ip_summed` differs.
+pub fn ip_defrag_csum(
+    net_ns_id: u64,
+    iface_in: &str,
+    packet: &[u8],
+    csum_unnecessary: bool,
+) -> Option<Reassembled> {
     let now = narf_scheduler::narf_time::monotonic_ns();
-    ip_defrag_at(now, net_ns_id, iface_in, packet)
+    ip_defrag_at_csum(now, net_ns_id, iface_in, packet, csum_unnecessary)
 }
 
 /// [`ip_defrag`] with an explicit clock, so the timeout can be exercised
 /// deterministically.
 #[doc(hidden)]
 pub fn ip_defrag_at(now_ns: u64, net_ns_id: u64, iface_in: &str, packet: &[u8]) -> Option<Vec<u8>> {
+    ip_defrag_at_csum(now_ns, net_ns_id, iface_in, packet, false).map(|r| r.packet)
+}
+
+/// [`ip_defrag_csum`] with an explicit clock.
+#[doc(hidden)]
+pub fn ip_defrag_at_csum(
+    now_ns: u64,
+    net_ns_id: u64,
+    iface_in: &str,
+    packet: &[u8],
+    csum_unnecessary: bool,
+) -> Option<Reassembled> {
     let (hdr, payload) = split(packet)?;
     let key = FragKey {
         saddr: [hdr[12], hdr[13], hdr[14], hdr[15]],
@@ -399,11 +440,12 @@ pub fn ip_defrag_at(now_ns: u64, net_ns_id: u64, iface_in: &str, packet: &[u8]) 
             created_ns: now_ns,
             mem: qsize,
             timer: FragTimerHandle::armed(net_ns_id, key),
+            csum_none: false,
         });
         dir.mem += qsize;
         QUEUE_COUNT.fetch_add(1, Ordering::Relaxed);
     }
-    frag_queue(dir, key, iface_in, hdr, payload)
+    frag_queue(dir, key, iface_in, hdr, payload, csum_unnecessary)
 }
 
 /// Split a validated IPv4 packet into header and (Total-Length-trimmed)
@@ -427,7 +469,8 @@ fn frag_queue(
     iface_in: &str,
     hdr: &[u8],
     payload: &[u8],
-) -> Option<Vec<u8>> {
+    csum_unnecessary: bool,
+) -> Option<Reassembled> {
     let ihl = hdr.len();
     let tos = hdr[1];
     let frag_word = u16::from_be_bytes([hdr[6], hdr[7]]);
@@ -485,6 +528,7 @@ fn frag_queue(
     }
     q.meat += data.len();
     q.ecn |= ecn;
+    q.csum_none |= !csum_unnecessary;
     let charge = ihl + data.len() + SKB_TRUESIZE_OVERHEAD;
     q.mem += charge;
     dir.mem += charge;
@@ -541,7 +585,10 @@ fn frag_queue(
     let cs = ip_checksum(&out[..head_ihl]);
     out[10..12].copy_from_slice(&cs.to_be_bytes());
     dir.stats.oks += 1;
-    Some(out)
+    Some(Reassembled {
+        packet: out,
+        csum_unnecessary: !q.csum_none,
+    })
 }
 
 /// One expired queue that owes the sender an ICMP error.

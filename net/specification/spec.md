@@ -1551,9 +1551,14 @@ fragment's length is truncated to a multiple of 8, and a datagram longer
 than 65535 bytes fails. Over `IPFRAG_HIGH_THRESH` (4 MiB per namespace) every
 fragment is refused. A queue older than `IPFRAG_TIME_NS` (30 s) is freed by
 `ip_fragment::tick` from the net timer pump, sending ICMP Time Exceeded code 1
-quoting the first fragment when offset 0 had arrived. The reassembled
-datagram's transport checksum is verified in software over the whole
-payload. `ip_fragment::stats_in(ns)` returns the ReasmReqds / ReasmOKs /
+quoting the first fragment when offset 0 had arrived.
+`ip_fragment::ip_defrag_csum(ns, iface, packet, csum_unnecessary) ->
+Option<Reassembled { packet, csum_unnecessary }>` carries each fragment's
+checksum state: as in `inet_frag_reasm_finish`, the datagram keeps
+`CHECKSUM_UNNECESSARY` only when every queued fragment had it, else its
+transport checksum is verified in software over the whole payload. IPv6
+reassembly (`ipv6_stack::process_fragment_csum_at`) follows the same rule.
+`ip_fragment::stats_in(ns)` returns the ReasmReqds / ReasmOKs /
 ReasmFails / ReasmTimeout counters `/proc/net/snmp` reports.
 
 Procfs network snapshot hooks accept the namespace ID selected when the file
