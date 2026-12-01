@@ -4163,6 +4163,69 @@ mod tests {
     }
     kernel_test_in!("net/ethtool", smoke_ethtool_per_op_gets_and_set_channels);
 
+    /// `ethtool_set_channels`' busy-queue check (`netdev_queue_busy` →
+    /// `xsk_get_pool_from_qid`): counts that drop a queue an AF_XDP socket
+    /// is bound to — copy mode (a claim) or zero copy (a native
+    /// reservation) — are -EINVAL without a `set_channels`; dropping other
+    /// queues, or adding queues, is not.
+    fn smoke_ethtool_set_channels_xsk_busy() -> TestResult {
+        use crate::bypass::{classifier, FlowKey, XdpSocket};
+        let name = Interface(crate::iface::register("xsk-ch%d", [2, 9, 9, 9, 8, 6], send));
+        let m = Arc::new(GetOps {
+            settings_calls: core::sync::atomic::AtomicU32::new(0),
+            wol: IrqSafeSpinLock::new(WolInfo::default()),
+            channels: IrqSafeSpinLock::new(Channels {
+                max_combined: 8,
+                combined_count: 6,
+                ..Channels::default()
+            }),
+            rules: IrqSafeSpinLock::new(Vec::new()),
+            calls: IrqSafeSpinLock::new(Vec::new()),
+        });
+        crate::iface::set_device_control(&name.0, m.clone());
+        let Ok(umem) = crate::bypass::Umem::register(8192, 2048) else {
+            return TestResult::Skip("Umem::register NoMemory (no DMA in test env)");
+        };
+        let run = |combined: u32| {
+            let mut b = alloc::vec![0u8; 36];
+            put(&mut b, 0, 0x3d);
+            put(&mut b, 32, combined);
+            crate::ethtool::execute(&name.0, &mut b)
+        };
+        let take = || core::mem::take(&mut *m.calls.lock());
+        // No other test's claims (an unbound claim blocks a reservation).
+        crate::bypass::__reset_for_test();
+        let copy = XdpSocket::create(umem.clone());
+        if copy
+            .socket
+            .bind(alloc::string::String::from(&*name.0), 3)
+            .is_err()
+        {
+            return TestResult::Fail("copy-mode bind failed");
+        }
+        let Ok(seq) = classifier::register_flow(FlowKey::default(), copy.socket.clone()) else {
+            return TestResult::Fail("register_flow failed");
+        };
+        let held = run(3) == Err(22) && take().is_empty();
+        let others = run(4).is_ok() && take() == ["set_channels"];
+        let grow = run(7).is_ok() && take() == ["set_channels"];
+        classifier::unregister_flow(seq);
+        if !held || !others || !grow {
+            return TestResult::Fail("SCHANNELS ignored a copy-mode AF_XDP queue");
+        }
+        let zc = XdpSocket::create(umem);
+        if classifier::reserve_native(&name.0, 5, zc.socket.clone()).is_err() {
+            return TestResult::Fail("native reservation failed");
+        }
+        let held = run(5) == Err(22) && take().is_empty();
+        classifier::release_native(&name.0, 5);
+        if !held || run(5).is_err() || take() != ["set_channels"] {
+            return TestResult::Fail("SCHANNELS ignored a zero-copy AF_XDP queue");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ethtool", smoke_ethtool_set_channels_xsk_busy);
+
     /// The netlink set paths' `mod` logic: LINKMODES_SET
     /// (`ethnl_update_linkmodes` + `ethnl_auto_linkmodes`), DEBUG_SET,
     /// PRIVFLAGS_SET and WOL_SET (`ethnl_set_wol` with SOPASS).

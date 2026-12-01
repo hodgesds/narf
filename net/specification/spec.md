@@ -210,9 +210,13 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   unchanged counts return 0, counts above the maxima or no RX / TX
   channel -EINVAL, `ethtool_check_max_channel` (the RX count must exceed
   the highest ring of the user-configured RSS table and of every
-  non-drop ntuple rule) -EINVAL, then `set_channels(Channels)` (default
-  `igc_ethtool_set_channels` over `set_settings`). Busy-queue checks
-  (`netdev_queue_busy` for AF_XDP) are not modelled.
+  non-drop ntuple rule) -EINVAL, `netdev_queue_busy` for every RX / TX
+  queue the new counts drop (an AF_XDP socket bound there, copy mode or
+  zero copy: `bypass::classifier::xsk_queue_bound(iface, queue)`, Linux
+  `xsk_get_pool_from_qid`; NARF has no queue leasing or memory providers)
+  -EINVAL, then `set_channels(Channels)` (default
+  `igc_ethtool_set_channels` over `set_settings`). Netlink CHANNELS_SET
+  reaches the same path.
 - **`bounds() -> SettingsBounds`**: max queues, rx/tx `RingBounds`
   (min/max/multiple, `clamp` = Linux `ALIGN(min(max(n,min),max),mult)`),
   coalesce max, RSS key and indirection lengths, link / forced-link modes,

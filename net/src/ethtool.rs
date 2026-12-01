@@ -859,10 +859,12 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
             driver.set_ringparam(ring)
         }
         0x3d => {
-            // `ethtool_set_channels`: `get_channels` (-EOPNOTSUPP
-            // without); unchanged counts return 0; counts above the
-            // maxima or no RX / TX channel are -EINVAL; then
-            // `ethtool_check_max_channel`; then `set_channels`.
+            // `ethtool_set_channels` (and `ethnl_set_channels`, which
+            // reaches here): `get_channels` (-EOPNOTSUPP without);
+            // unchanged counts return 0; counts above the maxima or no
+            // RX / TX channel are -EINVAL; then `ethtool_check_max_channel`;
+            // then a queue being disabled that AF_XDP holds is -EINVAL;
+            // then `set_channels`.
             let curr = driver.channels()?;
             let ch = nic::Channels {
                 rx_count: get(b, 20),
@@ -889,6 +891,22 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
                 return Err(22);
             }
             ethtool_check_max_channel(name, driver, &ch)?;
+            // Disabling channels: no queue the new counts drop may be
+            // busy (`netdev_queue_busy`, RX then TX).
+            let busy = |from: u32, to: u32, kind: QueueType| {
+                (u64::from(from)..u64::from(to)).any(|i| netdev_queue_busy(name, i as u32, kind))
+            };
+            if busy(
+                ch.combined_count.saturating_add(ch.rx_count),
+                curr.combined_count.saturating_add(curr.rx_count),
+                QueueType::Rx,
+            ) || busy(
+                ch.combined_count.saturating_add(ch.tx_count),
+                curr.combined_count.saturating_add(curr.tx_count),
+                QueueType::Tx,
+            ) {
+                return Err(22);
+            }
             driver.set_channels(ch)
         }
         0x13 => driver.set_pauseparam(Pause {
@@ -998,6 +1016,24 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
         }
         _ => Err(95),
     }
+}
+
+/// Linux `enum netdev_queue_type`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueType {
+    Rx,
+    Tx,
+}
+
+/// Linux `netdev_queue_busy(dev, idx, type)` (`net/core/netdev_queues.c`):
+/// an AF_XDP socket's pool is registered at queue `idx`
+/// (`xsk_get_pool_from_qid`), for either type; an RX queue is also busy
+/// while leased (`netif_rxq_is_leased`) or bound to a memory provider
+/// (`netif_rxq_has_mp`), neither of which NARF has.
+fn netdev_queue_busy(name: &str, idx: u32, kind: QueueType) -> bool {
+    // The RX-only lease / memory-provider checks have nothing to find.
+    let _ = kind;
+    crate::bypass::classifier::xsk_queue_bound(name, idx)
 }
 
 /// Linux `ethtool_check_max_channel`: the new RX count
