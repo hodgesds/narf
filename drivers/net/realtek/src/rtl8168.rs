@@ -2119,6 +2119,529 @@ pub mod mac {
         }
     }
 
+    // ── PCIe ASPM / LTR / L1-exit (r8169_main.c:2875-3180) ───────
+
+    /// `CSIDR` — CSI data.
+    pub const CSIDR: u64 = 0x64;
+    /// `CSIAR` — CSI address/command.
+    pub const CSIAR: u64 = 0x68;
+    /// `CSIAR_FLAG` / `CSIAR_WRITE_CMD`.
+    pub const CSIAR_FLAG: u32 = 0x8000_0000;
+    /// `CSIAR_BYTE_ENABLE`.
+    pub const CSIAR_BYTE_ENABLE: u32 = 0x0000_f000;
+    /// `CSIAR_ADDR_MASK`.
+    pub const CSIAR_ADDR_MASK: u32 = 0x0000_0fff;
+
+    /// `rtl_csi_write` (r8169_main.c:2875) for PCI function `func`.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn csi_write<R: RegFile>(regs: &mut R, func: u32, addr: u32, value: u32) {
+        // SAFETY: forwarded contract.
+        unsafe {
+            regs.write32(CSIDR, value);
+            regs.write32(
+                CSIAR,
+                CSIAR_FLAG | (addr & CSIAR_ADDR_MASK) | CSIAR_BYTE_ENABLE | func << 16,
+            );
+        }
+        let r = &*regs;
+        // SAFETY: as above.
+        let _ = features::wait_us(10, 100, || unsafe { r.read32(CSIAR) } & CSIAR_FLAG == 0);
+    }
+
+    /// `rtl_csi_read` (r8169_main.c:2887): `!0` on timeout.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn csi_read<R: RegFile>(regs: &mut R, func: u32, addr: u32) -> u32 {
+        // SAFETY: forwarded contract.
+        unsafe {
+            regs.write32(
+                CSIAR,
+                (addr & CSIAR_ADDR_MASK) | func << 16 | CSIAR_BYTE_ENABLE,
+            )
+        };
+        let r = &*regs;
+        // SAFETY: as above.
+        if features::wait_us(10, 100, || unsafe { r.read32(CSIAR) } & CSIAR_FLAG != 0) {
+            // SAFETY: as above.
+            unsafe { regs.read32(CSIDR) }
+        } else {
+            !0
+        }
+    }
+
+    /// `rtl_set_def_aspm_entry_latency` (r8169_main.c:2950): config
+    /// byte 0x070f = 0x27 (L0s 7 us, L1 16 us). Linux tries a native
+    /// extended-config write first and falls back to CSI
+    /// (`rtl_csi_mod(tp, 0x070c, 0xff000000, 0x27 << 24)`); NARF's bus
+    /// layer exposes no driver write to extended config space, so this
+    /// always takes Linux's CSI fallback — the same byte lands either
+    /// way.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn set_def_aspm_entry_latency<R: RegFile>(regs: &mut R, func: u32) {
+        // SAFETY: forwarded contract.
+        let v = unsafe { csi_read(regs, func, 0x070c) };
+        // SAFETY: as above.
+        unsafe { csi_write(regs, func, 0x070c, (v & !0xff00_0000) | (0x27 << 24)) };
+    }
+
+    /// `rtl_enable_exit_l1` (r8169_main.c:2994), 8168 arms: which
+    /// events (rxdv, ltr_msg, txdma_poll, xadm, pktavi, txpla) trigger
+    /// an ASPM L1 exit.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn enable_exit_l1<R: RegFile>(regs: &mut R, ver: u32) {
+        // SAFETY: forwarded contract.
+        unsafe {
+            match ver {
+                34..=36 => features::eri_set_bits(regs, 0xd4, 0x1f00),
+                37..=38 => features::eri_set_bits(regs, 0xd4, 0x0c00),
+                40..=52 => mac_ocp_modify(regs, 0xc0ac, 0, 0x1f80),
+                _ => {}
+            }
+        }
+    }
+
+    /// `rtl_disable_exit_l1` (r8169_main.c:3019), 8168 arms.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn disable_exit_l1<R: RegFile>(regs: &mut R, ver: u32) {
+        // SAFETY: forwarded contract.
+        unsafe {
+            match ver {
+                34..=38 => features::eri_clear_bits(regs, 0xd4, 0x1f00),
+                40..=52 => mac_ocp_modify(regs, 0xc0ac, 0x1f80, 0),
+                _ => {}
+            }
+        }
+    }
+
+    /// `rtl_enable_ltr` (r8169_main.c:3033), 8168 arms (VER_46..48 and
+    /// VER_52 fall through into the VER_51 arm), then the shared
+    /// "chip can trigger LTR" lock. Other versions program nothing.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn enable_ltr<R: RegFile>(regs: &mut R, ver: u32) {
+        if !matches!(ver, 46..=48 | 51 | 52) {
+            return;
+        }
+        // SAFETY: forwarded contract (every access below).
+        unsafe {
+            if ver != 51 {
+                // ALDPS_LTR (0xe0a2) |= ALDPS_LTR_EN; COMBO_LTR_EXTEND
+                // (0xb6) |= COMBO_LTR_EXTEND_EN.
+                mac_ocp_modify(regs, 0xe0a2, 0x0000, 0x0001);
+                mod8(regs, 0xb6, 0, 0x01);
+            }
+            // LTR_SNOOP (0xe034) |= LTR_SNOOP_EN (bits 15:14).
+            mac_ocp_modify(regs, 0xe034, 0x0000, 0xc000);
+            mac_ocp_write(regs, 0xe02c, 0x1880);
+            mac_ocp_write(regs, 0xe02e, 0x4880);
+            mac_ocp_write(regs, 0xcdd8, 0x9003);
+            mac_ocp_write(regs, 0xcdda, 0x9003);
+            mac_ocp_write(regs, 0xcddc, 0x9003);
+            mac_ocp_write(regs, 0xcdd2, 0x883c);
+            mac_ocp_write(regs, 0xcdd4, 0x8c12);
+            mac_ocp_write(regs, 0xcdd6, 0x9003);
+            // LTR_OBFF_LOCK (0xe032): bits 1:0 = LTR_OBFF_LOCK_EN.
+            mac_ocp_modify(regs, 0xe032, 0x0003, 0x0001);
+        }
+    }
+
+    /// `rtl_hw_aspm_clkreq_enable` (r8169_main.c:3119), 8168 arms.
+    /// `enable` turns chip-side ASPM (`Config5.ASPM_en`), CLKREQ
+    /// (`Config2.ClkReqEn`) and LTR on only when the OS can manage the
+    /// link's ASPM (`aspm_manageable`); otherwise — and for
+    /// `enable == false` — it turns them off. VER_42/43 never enable.
+    /// Versions below VER_32 are untouched.
+    ///
+    /// # Safety
+    /// The caller owns the register window and has unlocked Cfg9346.
+    pub unsafe fn aspm_clkreq_enable<R: RegFile>(
+        regs: &mut R,
+        ver: u32,
+        enable: bool,
+        aspm_manageable: bool,
+    ) {
+        if ver < 32 {
+            return;
+        }
+        // SAFETY: forwarded contract (every access below).
+        unsafe {
+            if enable && aspm_manageable {
+                if ver == 42 || ver == 43 {
+                    return;
+                }
+                mod8(regs, CONFIG5, 0, CONFIG5_ASPM_EN);
+                mod8(regs, CONFIG2, 0, CONFIG2_CLKREQ_EN);
+                enable_ltr(regs, ver);
+                if (46..=48).contains(&ver) {
+                    // Reset the ephy tx/rx disable timer; chip can
+                    // trigger L1.2.
+                    mac_ocp_modify(regs, 0xe094, 0xff00, 0);
+                    mac_ocp_modify(regs, 0xe092, 0x00ff, 1 << 2);
+                }
+            } else {
+                if (46..=48).contains(&ver) {
+                    mac_ocp_modify(regs, 0xe092, 0x00ff, 0);
+                }
+                mod8(regs, CONFIG2, CONFIG2_CLKREQ_EN, 0);
+                mod8(regs, CONFIG5, CONFIG5_ASPM_EN, 0);
+            }
+        }
+    }
+
+    /// `rtl_aspm_is_safe` (r8169_main.c:5586): the system vendor tested
+    /// ASPM L1.2 when MAC-OCP 0xc0b2 bits 3:0 are non-zero (VER_46+).
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn aspm_is_safe<R: RegFile>(regs: &mut R, ver: u32) -> bool {
+        // SAFETY: forwarded contract.
+        ver >= 46 && (unsafe { mac_ocp_read(regs, 0xc0b2) } & 0xf) != 0
+    }
+
+    // ── hw_start (r8169_main.c:3609-3652, 4066-4122) ─────────────
+
+    /// `e_info_8168ep_3` (r8169_main.c:3636-3641).
+    pub const E_INFO_8168EP_3: [EphyInfo; 4] = [
+        (0x00, 0x0000, 0x0080),
+        (0x0d, 0x0100, 0x0200),
+        (0x19, 0x8021, 0x0000),
+        (0x1e, 0x0000, 0x2000),
+    ];
+
+    /// `EarlySize` — MaxTxPacketSize on evl-up parts.
+    pub const MTPS_EARLY_SIZE: u8 = 0x27;
+    /// `TxPacketMax` (`8064 >> 7`) — MaxTxPacketSize on older 8168s.
+    pub const MTPS_TX_PACKET_MAX: u8 = (8064 >> 7) as u8;
+    /// `R8169_RX_BUF_SIZE + 1` — `rtl_set_rx_max_size` ("Low hurts.
+    /// Let's disable the filtering.", r8169_main.c:2794).
+    pub const RX_MAX_SIZE_VALUE: u16 = 16384;
+
+    /// `rtl_reset_packet_filter` (r8169_main.c:1613).
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn reset_packet_filter<R: RegFile>(regs: &mut R) {
+        // SAFETY: forwarded contract.
+        unsafe {
+            features::eri_clear_bits(regs, 0xdc, 1 << 0);
+            features::eri_set_bits(regs, 0xdc, 1 << 0);
+        }
+    }
+
+    /// `rtl_hw_start_8168ep` (r8169_main.c:3609).
+    ///
+    /// # Safety
+    /// The caller owns the register window for the whole future.
+    pub async unsafe fn hw_start_8168ep<R: RegFile>(
+        regs: &mut R,
+        func: u32,
+        cmac_window: (u64, u32),
+    ) {
+        use features::{
+            eri_write, ERI_MASK_0001 as M0001, ERI_MASK_0011 as M0011, ERI_MASK_1111 as M1111,
+        };
+        // SAFETY: forwarded contract.
+        let _ = unsafe { stop_cmac_8168ep(regs, cmac_window) }.await;
+        // SAFETY: as above (every access below).
+        unsafe {
+            // rtl_set_fifo_size(tp, 0x08, 0x10, 0x02, 0x06).
+            eri_write(regs, 0xc8, M1111, (0x08 << 16) | 0x02);
+            eri_write(regs, 0xe8, M1111, (0x10 << 16) | 0x06);
+            // rtl8168g_set_pause_thresholds(tp, 0x2f, 0x5f).
+            eri_write(regs, 0xcc, M0001, 0x2f);
+            eri_write(regs, 0xd0, M0001, 0x5f);
+            set_def_aspm_entry_latency(regs, func);
+            reset_packet_filter(regs);
+            eri_write(regs, 0x5f0, M0011, 0x4f87);
+            disable_rxdvgate(regs);
+            eri_write(regs, 0xc0, M0011, 0x0000);
+            eri_write(regs, 0xb8, M0011, 0x0000);
+            features::eri_w0w1(regs, 0x2fc, 0x01, 0x06);
+            mod8(regs, DLLPR, DLLPR_TX_10M_PS_EN, 0);
+            // rtl_pcie_state_l2l3_disable.
+            mod8(regs, CONFIG3, CONFIG3_RDY_TO_L23, 0);
+        }
+    }
+
+    /// `rtl_hw_start_8168ep_3` (r8169_main.c:3634): the VER_51 entry of
+    /// Linux's `rtl_hw_config` table.
+    ///
+    /// # Safety
+    /// The caller owns the register window for the whole future.
+    pub async unsafe fn hw_start_8168ep_3<R: RegFile>(
+        regs: &mut R,
+        func: u32,
+        cmac_window: (u64, u32),
+    ) {
+        // SAFETY: forwarded contract.
+        unsafe { ephy_init(regs, &E_INFO_8168EP_3) };
+        // SAFETY: as above.
+        unsafe { hw_start_8168ep(regs, func, cmac_window) }.await;
+        // SAFETY: as above.
+        unsafe {
+            mod8(regs, DLLPR, DLLPR_PFM_EN, 0);
+            mod8(regs, MISC_1, MISC_1_PFM_D3COLD_EN, 0);
+            mac_ocp_modify(regs, 0xd3e2, 0x0fff, 0x0271);
+            mac_ocp_modify(regs, 0xd3e4, 0x00ff, 0x0000);
+            mac_ocp_modify(regs, 0xe860, 0x0000, 0x0080);
+        }
+    }
+
+    /// Software state `rtl_hw_start` reads off `tp`.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct HwStart {
+        /// MAC version.
+        pub ver: u32,
+        /// PCI function number (CSI accesses carry it).
+        pub func: u32,
+        /// `tp->cp_cmd`.
+        pub cp_cmd: u16,
+        /// `tp->aspm_manageable`.
+        pub aspm_manageable: bool,
+        /// `dev->mtu`.
+        pub mtu: u32,
+        /// TX descriptor ring bus address.
+        pub tx_ring: u64,
+        /// RX descriptor ring bus address.
+        pub rx_ring: u64,
+        /// Receive filter (`rtl_set_rx_mode`).
+        pub rx_mode: RxMode,
+        /// `tp->irq_mask` (0 keeps every source masked).
+        pub irq_mask: u16,
+        /// `rtl8168ep_stop_cmac` poll window ([`STOP_CMAC_POLL`]).
+        pub cmac_window: (u64, u32),
+    }
+
+    /// LINUX-GAP marker: whether `rtl_hw_config` has a ported table for
+    /// `ver`. Only VER_51 (`rtl_hw_start_8168ep_3`) is ported; every
+    /// other 8168 revision runs `rtl_hw_start` without its per-revision
+    /// table, as NARF did before.
+    pub const fn hw_config_ported(ver: u32) -> bool {
+        ver == 51
+    }
+
+    /// `rtl_hw_start` (r8169_main.c:4097) with `rtl_hw_start_8168`
+    /// (:4066) for the 8168 family: ASPM/CLKREQ off around the EPHY
+    /// work, C+ command, EEE TX-idle timer, MaxTxPacketSize, the
+    /// per-revision table, interrupt coalescing off, L1-exit events,
+    /// ASPM/CLKREQ/LTR back on when manageable, RxMaxSize, descriptor
+    /// bases (high dword first), jumbo Config bits, TX/RX enable, then
+    /// RxConfig, TxConfig, the accept-error bits, the receive filter and
+    /// the interrupt mask — Linux's order.
+    ///
+    /// LINUX-GAP: `rtl_jumbo_config`'s `pcie_set_readrq` is not
+    /// programmed (NARF's bus layer owns Device Control); its pause
+    /// withdrawal in jumbo mode lives in the PHY autoneg program.
+    ///
+    /// # Safety
+    /// The caller owns the register window for the whole future, and
+    /// the descriptor rings it names are allocated and primed.
+    pub async unsafe fn hw_start<R: RegFile>(regs: &mut R, cfg: &HwStart) {
+        let ver = cfg.ver;
+        // SAFETY: forwarded contract (every access below).
+        unsafe {
+            regs.write8(CFG9346, CFG9346_UNLOCK);
+            aspm_clkreq_enable(regs, ver, false, cfg.aspm_manageable);
+            regs.write16(CPLUS_CMD, cfg.cp_cmd);
+            // rtl_set_eee_txidle_timer: VER_46/48 only on the 8168.
+            if ver == 46 || ver == 48 {
+                mac_ocp_write(regs, 0xe048, (cfg.mtu + 14 + 0x20) as u16);
+            }
+            // rtl_hw_start_8168.
+            regs.write8(
+                MAX_TX_PACKET_SIZE,
+                if is_8168evl_up(ver) {
+                    MTPS_EARLY_SIZE
+                } else {
+                    MTPS_TX_PACKET_MAX
+                },
+            );
+        }
+        if ver == 51 {
+            // SAFETY: as above.
+            unsafe { hw_start_8168ep_3(regs, cfg.func, cfg.cmac_window) }.await;
+        }
+        // SAFETY: as above.
+        unsafe {
+            regs.write16(INTR_MITIGATE, 0x0000);
+            enable_exit_l1(regs, ver);
+            aspm_clkreq_enable(regs, ver, true, cfg.aspm_manageable);
+            regs.write16(RX_MAX_SIZE, RX_MAX_SIZE_VALUE);
+            // rtl_set_rx_tx_desc_registers: high dword first.
+            regs.write32(TX_DESC_HI, (cfg.tx_ring >> 32) as u32);
+            regs.write32(TX_DESC_LO, cfg.tx_ring as u32);
+            regs.write32(RX_DESC_HI, (cfg.rx_ring >> 32) as u32);
+            regs.write32(RX_DESC_LO, cfg.rx_ring as u32);
+            regs.write8(CFG9346, CFG9346_LOCK);
+            // rtl_jumbo_config: Config bits under the unlock, plus the
+            // VER_31..33 MaxTxPacketSize override.
+            let jumbo = cfg.mtu > 1500;
+            regs.write8(CFG9346, CFG9346_UNLOCK);
+            features::apply_jumbo_config(regs, ver, jumbo);
+            if let Some(mtps) = features::jumbo_config(ver, jumbo).mtps_override {
+                regs.write8(MAX_TX_PACKET_SIZE, mtps);
+            }
+            regs.write8(CFG9346, CFG9346_LOCK);
+            pci_commit(regs);
+            regs.write8(CHIP_CMD, CMD_TX_ENB | CMD_RX_ENB);
+            init_rxcfg(regs, ver);
+            // rtl_set_tx_config_registers.
+            regs.write32(TX_CONFIG, tx_config_value(ver));
+            // rtl_set_rx_config_features without NETIF_F_RXALL.
+            mod32(regs, RX_CONFIG, RX_CONFIG_ACCEPT_ERR_MASK, 0);
+            set_rx_mode(regs, ver, &cfg.rx_mode);
+            regs.write16(INTR_MASK, cfg.irq_mask);
+        }
+    }
+
+    /// `rtl_set_tx_config_registers` (r8169_main.c:2783).
+    pub const fn tx_config_value(ver: u32) -> u32 {
+        TX_DMA_BURST
+            | TX_IFG
+            | if is_8168evl_up(ver) {
+                TXCFG_AUTO_FIFO
+            } else {
+                0
+            }
+    }
+
+    // ── Receive filter (r8169_main.c:2830-2868) ──────────────────
+
+    /// The receive filter `rtl_set_rx_mode` programs: the accept bits
+    /// for `RxConfig` and the 64-bit multicast hash (`MAR0+4`, `MAR0`).
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct RxMode {
+        /// `RxConfig` accept bits (`RX_CONFIG_ACCEPT_OK_MASK` field).
+        pub accept: u32,
+        /// `MAR0 + 0` dword.
+        pub mar0: u32,
+        /// `MAR0 + 4` dword.
+        pub mar4: u32,
+    }
+
+    /// `ether_crc` (`bitrev32(crc32_le(~0, addr, 6))`) — the CRC
+    /// Linux's `eth_hw_addr_crc` feeds the multicast hash.
+    pub const fn ether_crc(addr: &[u8; 6]) -> u32 {
+        let mut crc: u32 = !0;
+        let mut i = 0;
+        while i < 6 {
+            crc ^= addr[i] as u32;
+            let mut b = 0;
+            while b < 8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+                b += 1;
+            }
+            i += 1;
+        }
+        crc.reverse_bits()
+    }
+
+    /// `rtl_set_rx_mode`'s filter computation for `ver`: promiscuous
+    /// adds `AcceptAllPhys`; all-multicast (or VER_35) keeps the
+    /// all-ones hash; an empty list drops `AcceptMulticast`; otherwise
+    /// each address sets hash bit `ether_crc >> 26`, and on VER > 06
+    /// the two dwords are swapped and byte-swapped.
+    pub fn rx_mode(ver: u32, promisc: bool, allmulti: bool, multicast: &[[u8; 6]]) -> RxMode {
+        let mut accept = ACCEPT_BROADCAST | ACCEPT_MY_PHYS | ACCEPT_MULTICAST;
+        let mut mc = [0xffff_ffffu32, 0xffff_ffff];
+        if promisc {
+            accept |= ACCEPT_ALL_PHYS;
+        } else if allmulti || ver == 35 {
+            // Accept all multicasts.
+        } else if multicast.is_empty() {
+            accept &= !ACCEPT_MULTICAST;
+        } else {
+            mc = [0, 0];
+            for addr in multicast {
+                let bit = ether_crc(addr) >> 26;
+                mc[(bit >> 5) as usize] |= 1 << (bit & 31);
+            }
+            if ver > 6 {
+                mc = [mc[1].swap_bytes(), mc[0].swap_bytes()];
+            }
+        }
+        RxMode {
+            accept,
+            mar0: mc[0],
+            mar4: mc[1],
+        }
+    }
+
+    /// Program an [`RxMode`]: `MAR0+4`, `MAR0`, then the accept bits
+    /// into `RxConfig` (Linux's write order).
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn set_rx_mode<R: RegFile>(regs: &mut R, _ver: u32, mode: &RxMode) {
+        // SAFETY: forwarded contract.
+        unsafe {
+            regs.write32(MAR0 + 4, mode.mar4);
+            regs.write32(MAR0, mode.mar0);
+            mod32(regs, RX_CONFIG, RX_CONFIG_ACCEPT_OK_MASK, mode.accept);
+        }
+    }
+
+    // ── Cleanup (r8169_main.c:2703, 4262-4297) ───────────────────
+
+    /// `rtl_rx_close` (r8169_main.c:2703): clear every accept bit.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn rx_close<R: RegFile>(regs: &mut R) {
+        // SAFETY: forwarded contract.
+        unsafe { mod32(regs, RX_CONFIG, RX_CONFIG_ACCEPT_MASK, 0) };
+    }
+
+    /// The hardware half of `rtl8169_cleanup` (r8169_main.c:4262): mask
+    /// and ack interrupts, close RX, quiesce the DMA engines the way
+    /// this version needs, then `rtl_hw_reset`. Returns whether the
+    /// reset self-cleared. (The ring/queue half is the driver's.)
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn cleanup<R: RegFile>(regs: &mut R, ver: u32) -> bool {
+        // SAFETY: forwarded contract (every access below).
+        unsafe {
+            irq_mask_and_ack(regs);
+            rx_close(regs);
+            match ver {
+                28 | 31 => {
+                    let r = &*regs;
+                    // rtl_npq_cond low, 2000 x 20 us.
+                    let _ = features::wait_us(20, 2000, || r.read8(TX_POLL) & 0x40 == 0);
+                }
+                34..=38 => {
+                    mod8(regs, CHIP_CMD, 0, CMD_STOP_REQ);
+                    let r = &*regs;
+                    let _ = features::wait_us(100, 666, || r.read32(TX_CONFIG) & TXCFG_EMPTY != 0);
+                }
+                40..=52 => {
+                    enable_rxdvgate(regs, ver);
+                    delay_us(2000);
+                }
+                _ => {
+                    mod8(regs, CHIP_CMD, 0, CMD_STOP_REQ);
+                    delay_us(100);
+                }
+            }
+            hw_reset(regs)
+        }
+    }
+
     /// One `struct ephy_info` row: `(offset, mask, bits)`.
     pub type EphyInfo = (u32, u16, u16);
 
@@ -2166,6 +2689,8 @@ pub(crate) mod fake {
         Ephy(u32, u16),
         /// A PHY-OCP write `(addr, data)`.
         PhyOcp(u32, u16),
+        /// A CSI write `(addr, data)`.
+        Csi(u32, u32),
         /// A `CmdReset` the model performed.
         ChipReset,
     }
@@ -2178,6 +2703,7 @@ pub(crate) mod fake {
         phy_ocp: Vec<(u32, u16)>,
         eri: Vec<((u32, u32), u32)>,
         ephy: [u16; 32],
+        csi: Vec<(u32, u32)>,
         /// TxConfig XID bits (read-only on silicon).
         pub xid_bits: u32,
         /// When false, MCU never reports LINK_LIST_RDY / RXTX_EMPTY
@@ -2199,6 +2725,7 @@ pub(crate) mod fake {
                 phy_ocp: Vec::new(),
                 eri: Vec::new(),
                 ephy: [0; 32],
+                csi: Vec::new(),
                 xid_bits: (xid & 0xfcf) << 20,
                 fifo_ready: true,
                 cmac_done: true,
@@ -2268,6 +2795,21 @@ pub(crate) mod fake {
         /// Preset an ERI dword without logging.
         pub fn set_eri(&mut self, ty: u32, addr: u32, val: u32) {
             self.eri.push(((ty, addr), val));
+        }
+
+        /// CSI (PCI config via the chip) dword at `addr`.
+        pub fn csi(&self, addr: u32) -> u32 {
+            self.csi
+                .iter()
+                .rev()
+                .find(|(a, _)| *a == addr)
+                .map(|(_, v)| *v)
+                .unwrap_or(0)
+        }
+
+        /// Preset a CSI dword without logging.
+        pub fn set_csi(&mut self, addr: u32, val: u32) {
+            self.csi.push((addr, val));
         }
 
         /// EPHY word `reg`.
@@ -2359,6 +2901,21 @@ pub(crate) mod fake {
                     } else {
                         let data = self.ephy[reg as usize] as u32;
                         self.store(off, 4, 0x8000_0000 | (reg << 16) | data);
+                    }
+                }
+                // CSIAR: bit 31 write flag, 11:0 address, function at
+                // bit 16 (r8169_main.c:299-303, 2875-2895).
+                (0x68, 4) => {
+                    let addr = value & 0xfff;
+                    if value & 0x8000_0000 != 0 {
+                        let data = self.raw(0x64, 4);
+                        self.csi.push((addr, data));
+                        self.log.push(Access::Csi(addr, data));
+                        self.store(off, 4, value & !0x8000_0000);
+                    } else {
+                        let data = self.csi(addr);
+                        self.store(0x64, 4, data);
+                        self.store(off, 4, value | 0x8000_0000);
                     }
                 }
                 // OCPDR (MAC OCP): bit 31 write, address at bit 15.
@@ -2770,4 +3327,334 @@ mod mac_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_ver51_mac_address_and_reset);
+
+    /// Run `rtl_hw_start` for VER_51 on a fresh model, with the EPHY /
+    /// config words a 21ME could hold before the table runs.
+    fn run_ver51_hw_start(aspm_manageable: bool) -> Fake8168 {
+        let mut f = Fake8168::new(0x502);
+        f.set_ephy(0x00, 0x0001);
+        f.set_ephy(0x0d, 0x0100);
+        f.set_ephy(0x19, 0x8021);
+        f.set_ephy(0x1e, 0x0000);
+        f.set_csi(0x070c, 0x1100_0000);
+        f.set_eri(0, 0x2fc, 0x0000_0006);
+        f.preset(0x53, 1, 0x80); // Config2.ClkReqEn on from firmware
+        f.preset(0x56, 1, 0x01); // Config5.ASPM_en on from firmware
+        f.preset(0x54, 1, 0x02); // Config3.Rdy_to_L23
+        f.preset(0xd0, 1, 0xc0); // DLLPR PFM_EN | TX_10M_PS_EN
+        f.preset(0xf2, 1, 0x40); // MISC_1 PFM_D3COLD_EN
+        f.preset(0xf0, 4, 1 << 19); // MISC RXDV gate left on
+        f.set_mac_ocp(0xd3e2, 0xf000);
+        let cfg = mac::HwStart {
+            ver: 51,
+            func: 0,
+            cp_cmd: 0x2020,
+            aspm_manageable,
+            mtu: 1500,
+            tx_ring: 0x0000_0001_2345_6000,
+            rx_ring: 0x0000_0002_3456_7000,
+            rx_mode: mac::rx_mode(51, false, true, &[]),
+            irq_mask: 0x003f,
+            cmac_window: mac::STOP_CMAC_POLL,
+        };
+        // SAFETY: register model, no hardware.
+        narf_scheduler::block_on_spin(unsafe { mac::hw_start(&mut f, &cfg) });
+        f
+    }
+
+    fn smoke_r8169_ver51_hw_start_sequence() -> TestResult {
+        let f = run_ver51_hw_start(true);
+        let at = |a: Access| f.position(a);
+        // rtl_hw_start: Cfg9346 unlock, ASPM/CLKREQ off before any EPHY
+        // access, C+ command = cp_cmd, MaxTxPacketSize = EarlySize 0x27
+        // (rtl_hw_start_8168, r8169_main.c:4068).
+        let unlock = at(Access::Bar(0x50, 1, 0xc0));
+        let clk_off = at(Access::Bar(0x53, 1, 0x00));
+        let aspm_off = at(Access::Bar(0x56, 1, 0x00));
+        let first_ephy = f.log.iter().position(|a| matches!(a, Access::Ephy(..)));
+        if unlock != Some(0) || clk_off.is_none() || aspm_off.is_none() || first_ephy < aspm_off {
+            return TestResult::Fail(
+                "VER_51 hw_start did not unlock and drop ASPM/CLKREQ before the EPHY table",
+            );
+        }
+        if at(Access::Bar(0xe0, 2, 0x2020)).is_none() || at(Access::Bar(0xec, 1, 0x27)).is_none() {
+            return TestResult::Fail("VER_51 hw_start C+CR / MaxTxPacketSize mismatch");
+        }
+        // e_info_8168ep_3 (r8169_main.c:3636): 0x00 |= 0x0080,
+        // 0x0d: clear 0x0100 set 0x0200, 0x19: clear 0x8021,
+        // 0x1e |= 0x2000.
+        let ephy = f.matching(|a| matches!(a, Access::Ephy(..)));
+        if ephy
+            != [
+                Access::Ephy(0x00, 0x0081),
+                Access::Ephy(0x0d, 0x0200),
+                Access::Ephy(0x19, 0x0000),
+                Access::Ephy(0x1e, 0x2000),
+            ]
+        {
+            return TestResult::Fail("VER_51 ePHY table writes mismatch");
+        }
+        // rtl_hw_start_8168ep (r8169_main.c:3609), ERI writes in order:
+        // FIFO sizes, pause thresholds, packet-filter reset (0xdc bit 0
+        // clear then set), 0x5f0, 0xc0, 0xb8, 0x2fc w0w1.
+        let eri = f.matching(|a| matches!(a, Access::Eri(0, ..)));
+        let want = [
+            Access::Eri(0, 0xc8, 0xf, 0x0008_0002),
+            Access::Eri(0, 0xe8, 0xf, 0x0010_0006),
+            Access::Eri(0, 0xcc, 0x1, 0x0000_002f),
+            Access::Eri(0, 0xd0, 0x1, 0x0000_005f),
+            Access::Eri(0, 0xdc, 0xf, 0x0000_0000),
+            Access::Eri(0, 0xdc, 0xf, 0x0000_0001),
+            Access::Eri(0, 0x5f0, 0x3, 0x0000_4f87),
+            Access::Eri(0, 0xc0, 0x3, 0x0000_0000),
+            Access::Eri(0, 0xb8, 0x3, 0x0000_0000),
+            Access::Eri(0, 0x2fc, 0xf, 0x0000_0001),
+        ];
+        if eri != want {
+            return TestResult::Fail("VER_51 rtl_hw_start_8168ep ERI writes mismatch");
+        }
+        // ASPM entry latency: config 0x070f = 0x27 via CSI 0x070c.
+        if f.csi(0x070c) != 0x2700_0000 {
+            return TestResult::Fail("VER_51 ASPM entry latency is not 0x27");
+        }
+        // RXDV gate opened (rtl_disable_rxdvgate), after the 0x5f0 write.
+        let rxdv = at(Access::Bar(0xf0, 4, 0));
+        if rxdv.is_none() || rxdv < at(want[6]) || rxdv > at(want[7]) {
+            return TestResult::Fail(
+                "VER_51 hw_start did not open the RXDV gate between 0x5f0 and 0xc0",
+            );
+        }
+        // DLLPR: TX_10M_PS_EN then PFM_EN cleared; Config3.Rdy_to_L23
+        // cleared; MISC_1.PFM_D3COLD_EN cleared.
+        if f.peek(0xd0, 1) != 0x00 || f.peek(0x54, 1) & 0x02 != 0 || f.peek(0xf2, 1) != 0 {
+            return TestResult::Fail("VER_51 DLLPR / Config3 / MISC_1 power bits not cleared");
+        }
+        // MAC-OCP: 0xd3e2 (mask 0x0fff) = 0x0271, 0xd3e4 low byte 0,
+        // 0xe860 |= 0x0080, 0xc0ac |= 0x1f80 (rtl_enable_exit_l1).
+        if f.mac_ocp(0xd3e2) != 0xf271 || f.mac_ocp(0xe860) != 0x0080 || f.mac_ocp(0xc0ac) != 0x1f80
+        {
+            return TestResult::Fail("VER_51 MAC-OCP d3e2/e860/c0ac mismatch");
+        }
+        // Manageable ASPM: ASPM_en, ClkReqEn back on, VER_51 LTR arm:
+        // e034 |= 0xc000, e02c/e02e, cdd8/cdda/cddc = 0x9003, cdd2 =
+        // 0x883c, cdd4 = 0x8c12, cdd6 = 0x9003, e032 bits 1:0 = 01.
+        if f.peek(0x56, 1) & 0x01 == 0 || f.peek(0x53, 1) & 0x80 == 0 {
+            return TestResult::Fail("VER_51 manageable ASPM did not re-enable ASPM_en/ClkReqEn");
+        }
+        for (addr, val) in [
+            (0xe034u32, 0xc000u16),
+            (0xe02c, 0x1880),
+            (0xe02e, 0x4880),
+            (0xcdd8, 0x9003),
+            (0xcdda, 0x9003),
+            (0xcddc, 0x9003),
+            (0xcdd2, 0x883c),
+            (0xcdd4, 0x8c12),
+            (0xcdd6, 0x9003),
+            (0xe032, 0x0001),
+        ] {
+            if f.mac_ocp(addr) != val {
+                return TestResult::Fail("VER_51 LTR programming mismatch");
+            }
+        }
+        if f.mac_ocp(0xe0a2) != 0 {
+            return TestResult::Fail("VER_51 set ALDPS_LTR (that is the VER_46/48/52 arm)");
+        }
+        // IntrMitigate 0, RxMaxSize 16384, descriptor bases high first.
+        let d = [
+            at(Access::Bar(0x24, 4, 0x0000_0001)),
+            at(Access::Bar(0x20, 4, 0x2345_6000)),
+            at(Access::Bar(0xe8, 4, 0x0000_0002)),
+            at(Access::Bar(0xe4, 4, 0x3456_7000)),
+        ];
+        if at(Access::Bar(0xe2, 2, 0)).is_none() || at(Access::Bar(0xda, 2, 16384)).is_none() {
+            return TestResult::Fail("VER_51 IntrMitigate / RxMaxSize mismatch");
+        }
+        if d.iter().any(|p| p.is_none()) || !(d[0] < d[1] && d[1] < d[2] && d[2] < d[3]) {
+            return TestResult::Fail(
+                "VER_51 descriptor bases not written high-then-low, TX then RX",
+            );
+        }
+        // ChipCmd TE|RE after the bases, then RxConfig = rtl_init_rxcfg
+        // (0xcf00) | accept, TxConfig = DMA burst | IFG | AUTO_FIFO
+        // (0x0300_0780), then MAR and IntrMask.
+        let te_re = at(Access::Bar(0x37, 1, 0x0c));
+        if te_re.is_none() || te_re < d[3] {
+            return TestResult::Fail("VER_51 TX/RX enabled before the descriptor bases");
+        }
+        if f.peek(0x44, 4) != 0x0000_cf00 | 0x0e || at(Access::Bar(0x40, 4, 0x0300_0780)).is_none()
+        {
+            return TestResult::Fail("VER_51 RxConfig / TxConfig values mismatch");
+        }
+        if at(Access::Bar(0x44, 4, 0x0000_cf00)) < te_re {
+            return TestResult::Fail("VER_51 RxConfig written before TX/RX enable");
+        }
+        if f.peek(0x08, 4) != 0xffff_ffff
+            || f.peek(0x0c, 4) != 0xffff_ffff
+            || f.peek(0x3c, 2) != 0x003f
+        {
+            return TestResult::Fail("VER_51 MAR / IntrMask mismatch");
+        }
+        // The RXDV gate ends open.
+        if f.peek(0xf0, 4) & (1 << 19) != 0 {
+            return TestResult::Fail("VER_51 hw_start left the RXDV gate closed");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_ver51_hw_start_sequence);
+
+    fn smoke_r8169_hw_start_aspm_unmanageable_and_other_versions() -> TestResult {
+        // Not manageable: rtl_hw_aspm_clkreq_enable(true) falls to its
+        // disable arm — ASPM_en / ClkReqEn stay off, no LTR writes.
+        let f = run_ver51_hw_start(false);
+        if f.peek(0x56, 1) & 0x01 != 0 || f.peek(0x53, 1) & 0x80 != 0 {
+            return TestResult::Fail("unmanageable ASPM re-enabled ASPM_en/ClkReqEn");
+        }
+        if f.matching(|a| matches!(a, Access::MacOcp(0xcdd2, _))).len() != 0 {
+            return TestResult::Fail("unmanageable ASPM programmed LTR");
+        }
+        // The L1-exit events are set either way.
+        if f.mac_ocp(0xc0ac) != 0x1f80 {
+            return TestResult::Fail("L1-exit events not set without ASPM management");
+        }
+        // VER_46 (8168h): no 8168ep table (not ported, LINUX-GAP), still
+        // EarlySize, AUTO_FIFO, RX_EARLY_OFF.
+        let mut h = Fake8168::new(0x541);
+        let cfg = mac::HwStart {
+            ver: 46,
+            func: 0,
+            cp_cmd: 0x2020,
+            aspm_manageable: false,
+            mtu: 1500,
+            tx_ring: 0x1000,
+            rx_ring: 0x2000,
+            rx_mode: mac::rx_mode(46, false, true, &[]),
+            irq_mask: 0,
+            cmac_window: (10, 3),
+        };
+        // SAFETY: register model.
+        narf_scheduler::block_on_spin(unsafe { mac::hw_start(&mut h, &cfg) });
+        if !h
+            .matching(|a| matches!(a, Access::Ephy(..) | Access::Eri(..)))
+            .is_empty()
+        {
+            return TestResult::Fail("VER_46 ran the VER_51 table");
+        }
+        if h.position(Access::Bar(0xec, 1, 0x27)).is_none() || h.peek(0x40, 4) & 0x80 == 0 {
+            return TestResult::Fail("VER_46 MaxTxPacketSize / AUTO_FIFO mismatch");
+        }
+        // rtl_set_eee_txidle_timer on VER_46: MAC-OCP 0xe048 = mtu + 14 + 0x20.
+        if h.mac_ocp(0xe048) != 1500 + 14 + 0x20 {
+            return TestResult::Fail("VER_46 EEE TX idle timer mismatch");
+        }
+        if mac::hw_config_ported(46) || !mac::hw_config_ported(51) {
+            return TestResult::Fail("hw_config port marker mismatch");
+        }
+        // Pre-evl 8168 (VER_25): TxPacketMax 0x3f, no AUTO_FIFO.
+        if mac::tx_config_value(25) != 0x0300_0700 || mac::tx_config_value(51) != 0x0300_0780 {
+            return TestResult::Fail("rtl_set_tx_config_registers value mismatch");
+        }
+        if mac::MTPS_TX_PACKET_MAX != 0x3f {
+            return TestResult::Fail("TxPacketMax is not 8064 >> 7");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/r8169",
+        smoke_r8169_hw_start_aspm_unmanageable_and_other_versions
+    );
+
+    fn smoke_r8169_rx_mode_hash() -> TestResult {
+        // Default: broadcast | my-phys | multicast, all-ones hash.
+        let all = mac::rx_mode(51, false, true, &[]);
+        if all.accept != 0x0e || all.mar0 != !0 || all.mar4 != !0 {
+            return TestResult::Fail("allmulti rx_mode mismatch");
+        }
+        // Promiscuous adds AcceptAllPhys (0x01).
+        if mac::rx_mode(51, true, false, &[]).accept != 0x0f {
+            return TestResult::Fail("promisc rx_mode did not add AcceptAllPhys");
+        }
+        // Empty list, no allmulti: AcceptMulticast dropped, hash left
+        // all-ones (Linux leaves mc_filter at its initial value).
+        let none = mac::rx_mode(51, false, false, &[]);
+        if none.accept != 0x0a || none.mar0 != !0 {
+            return TestResult::Fail("empty multicast list rx_mode mismatch");
+        }
+        // Hash: ether_crc(33:33:00:00:00:01) = 0xf99baaba (bit 62),
+        // ether_crc(01:00:5e:00:00:fb) = 0x3f7b3b21 (bit 15). Raw filter
+        // [0x0000_8000, 0x4000_0000]; VER > 06 swaps + byte-swaps:
+        // MAR0 = swab32(0x4000_0000) = 0x40, MAR4 = swab32(0x8000) =
+        // 0x0080_0000 (values from Linux's ether_crc definition).
+        if mac::ether_crc(&[0x33, 0x33, 0, 0, 0, 1]) != 0xf99b_aaba {
+            return TestResult::Fail("ether_crc mismatch");
+        }
+        let list = [[0x33, 0x33, 0, 0, 0, 1], [0x01, 0x00, 0x5e, 0, 0, 0xfb]];
+        let h = mac::rx_mode(51, false, false, &list);
+        if h.accept != 0x0e || h.mar0 != 0x0000_0040 || h.mar4 != 0x0080_0000 {
+            return TestResult::Fail("VER_51 multicast hash mismatch");
+        }
+        // VER_06 (8169): no swap.
+        let old = mac::rx_mode(6, false, false, &list);
+        if old.mar0 != 0x0000_8000 || old.mar4 != 0x4000_0000 {
+            return TestResult::Fail("VER_06 multicast hash must not be swapped");
+        }
+        // VER_35 always accepts all multicast.
+        if mac::rx_mode(35, false, false, &list).mar0 != !0 {
+            return TestResult::Fail("VER_35 must accept all multicast");
+        }
+        // Programming order: MAR0+4, MAR0, RxConfig accept field only.
+        let mut f = Fake8168::new(0x502);
+        f.preset(0x44, 4, 0x0000_cf3f);
+        // SAFETY: register model.
+        unsafe { mac::set_rx_mode(&mut f, 51, &h) };
+        if f.log
+            != [
+                Access::Bar(0x0c, 4, 0x0080_0000),
+                Access::Bar(0x08, 4, 0x0000_0040),
+                Access::Bar(0x44, 4, 0x0000_cf3e),
+            ]
+        {
+            return TestResult::Fail("rtl_set_rx_mode write order mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_rx_mode_hash);
+
+    fn smoke_r8169_ver51_cleanup() -> TestResult {
+        // rtl8169_cleanup VER_40..LAST arm: mask+ack, RX close, RXDV gate
+        // (+ FIFO drain), then CmdReset.
+        let mut f = Fake8168::new(0x502);
+        f.preset(0x44, 4, 0x0000_cf0e);
+        f.preset(0x37, 1, 0x0c);
+        // SAFETY: register model.
+        if !unsafe { mac::cleanup(&mut f, 51) } {
+            return TestResult::Fail("VER_51 cleanup reset did not clear");
+        }
+        let seq = [
+            f.position(Access::Bar(0x3c, 2, 0)),
+            f.position(Access::Bar(0x3e, 2, 0xffff)),
+            f.position(Access::Bar(0x44, 4, 0x0000_cf00)),
+            f.position(Access::Bar(0xf0, 4, 1 << 19)),
+            f.position(Access::ChipReset),
+        ];
+        if seq.iter().any(|p| p.is_none()) || seq.windows(2).any(|w| w[0] > w[1]) {
+            return TestResult::Fail(
+                "VER_51 cleanup order is not mask, ack, rx_close, rxdv gate, reset",
+            );
+        }
+        if f.position(Access::Bar(0x37, 1, 0x00)).is_some() {
+            return TestResult::Fail("VER_51 cleanup wrote ChipCmd = 0 (Linux never does)");
+        }
+        // VER_34..38 arm uses StopReq instead of the RXDV gate.
+        let mut e = Fake8168::new(0x2c8);
+        // SAFETY: register model.
+        let _ = unsafe { mac::cleanup(&mut e, 34) };
+        if e.position(Access::Bar(0xf0, 4, 1 << 19)).is_some()
+            || e.position(Access::Bar(0x37, 1, 0x80)).is_none()
+        {
+            return TestResult::Fail("VER_34 cleanup is not the StopReq arm");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_ver51_cleanup);
 }
