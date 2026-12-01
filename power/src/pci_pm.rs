@@ -34,14 +34,23 @@
 //! `pm_runtime_suspended` and `pm_request_resume` real and arms PME for
 //! runtime wake (`pci_dev_run_wake`, `pci_finish_runtime_suspend`).
 //!
+//! Every `PciDevPm` is known by address, so the `bus->self` walks work for
+//! functions that have one: `pci_no_d1d2` (own or parent bridge quirk,
+//! [`PciDevPm::set_no_d1d2`]), `PCI_DEV_FLAGS_NO_D3`
+//! ([`PciDevPm::set_no_d3`]), a function left in D0 setting its parent
+//! bridge's `skip_bus_pm`, and a bridge's D3cold putting every function
+//! below it in D3cold (`__pci_bus_set_current_state`). A D3hot exit without
+//! No_Soft_Reset waits for the function (`pci_dev_wait`, the Command
+//! register path).
+//!
 //! Not modelled, each a no-op here: runtime-PM interplay in the sleep
-//! callbacks (`pm_runtime_resume`, smart-suspend, direct-complete), PTM,
-//! legacy PCI PM, fixups, `pci_no_d1d2` and the `PCI_DEV_FLAGS_NO_D3`
-//! quirk, `pci_dev_wait` after a D3hot exit, bridges (their `skip_bus_pm`,
-//! `__pci_bus_set_current_state` after a bridge's D3cold, the poll list's
-//! bridge `pm_runtime_get_if_active`), `pci_restore_bars` (the saved
-//! header carries the BARs), and the PCIe / PCI-X parts of
-//! `pci_save_state`. `pm_suspend_no_platform()` is taken as false.
+//! callbacks (`pm_runtime_resume`, smart-suspend, direct-complete: the
+//! `device_pm` fan-out has no prepare / complete phase), PTM, legacy PCI
+//! PM, the poll list's bridge `pm_runtime_get_if_active`, Configuration
+//! RRS Software Visibility and link retraining in `pci_dev_wait`,
+//! `pci_restore_bars` (the saved header carries the BARs), and the PCIe /
+//! PCI-X parts of `pci_save_state`. `pm_suspend_no_platform()` is taken as
+//! false.
 
 extern crate alloc;
 
@@ -61,6 +70,7 @@ use crate::device_pm::{DevicePmError, DevicePmOps};
 
 /// `-EIO`, `-ENODEV`, `-EINVAL`.
 const EIO: i32 = 5;
+const ENOTTY: i32 = 25;
 const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
 
@@ -112,6 +122,11 @@ pub trait PciSleepIo: Send + Sync {
     /// The PCI PM transition delays. Sleep callbacks run with interrupts
     /// gated, so this is a bounded wait, never a scheduler sleep.
     fn delay_us(&self, us: u64);
+    /// The Command register (`pci_dev_wait` polls it until it is not
+    /// all-ones, `PCI_POSSIBLE_ERROR`). Models answer "ready".
+    fn read_command(&self) -> u32 {
+        0
+    }
 }
 
 /// The platform half of PCI PM: Linux's `platform_pci_*` wrappers in
@@ -247,6 +262,26 @@ impl PciSleepIo for EcamSleepIo {
         let deadline = narf_time::Deadline::after_ms(us.div_ceil(1000));
         let _ = narf_scheduler::responsive_spin_until(|| false, deadline);
     }
+    fn read_command(&self) -> u32 {
+        narf_bus::pci::read_config32(&self.cap, &self.device, 0x04).unwrap_or(u32::MAX)
+    }
+}
+
+/// `PCIE_RESET_READY_POLL_MS`: how long `pci_dev_wait` waits for a function
+/// to answer config requests after a reset.
+pub const PCIE_RESET_READY_POLL_MS: u64 = 60_000;
+
+/// Every `PciDevPm`, for the `bus->self` / subordinate-bus walks
+/// (`pci_no_d1d2`, `skip_bus_pm`, `__pci_bus_set_current_state`).
+static PCI_DEVS: IrqSafeSpinLock<Vec<Weak<PciDevPm>>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The `PciDevPm` of `device`, if one exists.
+fn pci_dev_of(device: &BusDevice) -> Option<Arc<PciDevPm>> {
+    PCI_DEVS
+        .lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|d| d.device.addr == device.addr)
 }
 
 /// `PME_TIMEOUT`: how long between PME checks (ms).
@@ -348,6 +383,10 @@ pub struct PciDevPm {
     current: IrqSafeSpinLock<PciState>,
     /// `pme_poll`: PME is polled (`pci_pme_list_scan`) while enabled.
     pme_poll: AtomicBool,
+    /// `no_d1d2` (a quirk: D1 / D2 must not be used).
+    no_d1d2: AtomicBool,
+    /// `dev_flags & PCI_DEV_FLAGS_NO_D3` (a quirk: never D3).
+    no_d3: AtomicBool,
     /// `d3cold_allowed` (sysfs `d3cold_allowed`, default on).
     d3cold_allowed: AtomicBool,
     /// `pm_runtime_suspended(&dev->dev)`, as a fixture reports it.
@@ -392,10 +431,16 @@ impl PciDevPm {
         platform: Option<Arc<dyn PciPlatformWake>>,
         power_manageable: bool,
     ) -> Arc<Self> {
+        // pci_pm_init: D1 / D2 support only without pci_no_d1d2 (here the
+        // parent bridge's; the function's own quirk is set afterwards and
+        // then gates the transitions).
+        let no_d1d2 = narf_bus::pci::upstream_bridge(&device)
+            .and_then(|b| pci_dev_of(&b))
+            .is_some_and(|b| b.no_d1d2.load(Ordering::Acquire));
         let caps = io.pmc().filter(|pmc| pmc & 7 <= 3).map(|pmc| Caps {
             pme_support: ((pmc >> 11) & 0x1f) as u8,
-            d1: pmc & (1 << 9) != 0,
-            d2: pmc & (1 << 10) != 0,
+            d1: !no_d1d2 && pmc & (1 << 9) != 0,
+            d2: !no_d1d2 && pmc & (1 << 10) != 0,
         });
         let dev = Arc::new_cyclic(|me| Self {
             me: me.clone(),
@@ -410,14 +455,68 @@ impl PciDevPm {
             skip_bus_pm: AtomicBool::new(false),
             current: IrqSafeSpinLock::new(PciState::Unknown),
             pme_poll: AtomicBool::new(false),
+            no_d1d2: AtomicBool::new(false),
+            no_d3: AtomicBool::new(false),
             d3cold_allowed: AtomicBool::new(true),
             runtime_suspended: AtomicBool::new(false),
             runtime: IrqSafeSpinLock::new(None),
             resume_request: IrqSafeSpinLock::new(None),
         });
+        {
+            let mut devs = PCI_DEVS.lock();
+            devs.retain(|d| d.strong_count() > 0);
+            devs.push(Arc::downgrade(&dev));
+        }
         dev.pci_pm_init();
         dev.pci_acpi_setup();
         dev
+    }
+
+    /// `pci_upstream_bridge(dev)`'s `PciDevPm` (`dev->bus->self`).
+    fn upstream(&self) -> Option<Arc<PciDevPm>> {
+        narf_bus::pci::upstream_bridge(&self.device).and_then(|b| pci_dev_of(&b))
+    }
+
+    /// `pci_no_d1d2(dev)`: the function's or its parent bridge's `no_d1d2`.
+    pub fn pci_no_d1d2(&self) -> bool {
+        self.no_d1d2.load(Ordering::Acquire)
+            || self
+                .upstream()
+                .is_some_and(|b| b.no_d1d2.load(Ordering::Acquire))
+    }
+
+    /// Quirk: `dev->no_d1d2 = 1` (`quirk_no_pm_reset`-style fixups run before
+    /// `pci_pm_init`; later it only affects transitions and the children).
+    pub fn set_no_d1d2(&self, on: bool) {
+        self.no_d1d2.store(on, Ordering::Release);
+    }
+
+    /// Quirk: `dev->dev_flags |= PCI_DEV_FLAGS_NO_D3`.
+    pub fn set_no_d3(&self, on: bool) {
+        self.no_d3.store(on, Ordering::Release);
+    }
+
+    /// `dev->skip_bus_pm`.
+    pub fn skip_bus_pm(&self) -> bool {
+        self.skip_bus_pm.load(Ordering::Acquire)
+    }
+
+    /// `pci_dev_wait(dev, reset_type, timeout)` without Configuration RRS
+    /// Software Visibility: the Command register is read until it is not
+    /// all-ones, sleeping 1, 2, 4 … ms; `-ENOTTY` once the delay passed
+    /// `timeout_ms`.
+    pub fn pci_dev_wait(&self, timeout_ms: u64) -> i32 {
+        let mut delay = 1u64;
+        loop {
+            if self.io.read_command() != u32::MAX {
+                return 0;
+            }
+            if delay > timeout_ms {
+                return -ENOTTY;
+            }
+            self.io.delay_us(delay * 1000);
+            delay *= 2;
+        }
     }
 
     /// `pci_acpi_setup`'s wake half (after `pci_pm_init`, at device add):
@@ -494,6 +593,7 @@ impl PciDevPm {
     /// read back (`pci_update_current_state(dev, PCI_D0)`).
     fn pci_pm_init(&self) {
         self.wakeup_prepared.store(false, Ordering::Release);
+
         if self.caps.is_some_and(|c| c.pme_support != 0) {
             self.pme_poll.store(true, Ordering::Release);
             let _ = narf_bus::wakeup::device_set_wakeup_capable(&self.cap, &self.device, true);
@@ -871,6 +971,7 @@ impl PciDevPm {
                 .and_then(|p| p.choose_state(self.device_may_wakeup(), d3cold))
             {
                 None | Some(PciState::Unknown) => PciState::D3Hot,
+                Some(PciState::D1 | PciState::D2) if self.pci_no_d1d2() => PciState::D3Hot,
                 Some(state) => state,
             };
         }
@@ -936,7 +1037,17 @@ impl PciDevPm {
         if state != PciState::D0 {
             self.io.write_pmcsr(0);
             match state {
-                PciState::D3Hot => self.io.delay_us(PCI_PM_D3HOT_WAIT_US),
+                PciState::D3Hot => {
+                    self.io.delay_us(PCI_PM_D3HOT_WAIT_US);
+                    // D3hot -> D0uninitialized: the function reset itself
+                    // and may need more time to answer config requests.
+                    if pmcsr & PCI_PM_CTRL_NO_SOFT_RESET == 0
+                        && self.pci_dev_wait(PCIE_RESET_READY_POLL_MS) != 0
+                    {
+                        self.set_current(PciState::D3Cold);
+                        return -EIO;
+                    }
+                }
                 PciState::D2 => self.io.delay_us(PCI_PM_D2_DELAY_US),
                 _ => {}
             }
@@ -1001,11 +1112,20 @@ impl PciDevPm {
     /// function without a PM capability in D0); a successful one is 0.
     pub fn pci_set_power_state(&self, state: PciState) -> i32 {
         let state = state.min(PciState::D3Cold);
+        // The device or its parent bridge does not support PCI PM D1 / D2:
+        // anything but D0 is ignored.
+        if matches!(state, PciState::D1 | PciState::D2) && self.pci_no_d1d2() {
+            return 0;
+        }
         if self.current_state() == state {
             return 0;
         }
         if state == PciState::D0 {
             return self.pci_set_full_power_state();
+        }
+        // Quirked not to be put into D3 (PCI_DEV_FLAGS_NO_D3).
+        if state >= PciState::D3Hot && self.no_d3.load(Ordering::Acquire) {
+            return 0;
         }
         let native = if state == PciState::D3Cold {
             PciState::D3Hot
@@ -1016,7 +1136,33 @@ impl PciDevPm {
         if self.pci_platform_power_transition(state) != 0 {
             return error;
         }
+        // Powering off a bridge may power off the whole hierarchy
+        // (__pci_bus_set_current_state(dev->subordinate, PCI_D3cold)).
+        if state == PciState::D3Cold && self.current_state() == PciState::D3Cold {
+            self.pci_bus_set_current_state(PciState::D3Cold);
+        }
         0
+    }
+
+    /// `__pci_bus_set_current_state(dev->subordinate, state)`: every
+    /// function below this bridge (its secondary through subordinate buses)
+    /// takes `state`.
+    fn pci_bus_set_current_state(&self, state: PciState) {
+        let Some((secondary, subordinate)) = narf_bus::pci::bridge_bus_range(&self.device) else {
+            return;
+        };
+        let narf_bus::BusKind::Pcie { addr: me, .. } = self.device.kind else {
+            return;
+        };
+        let devs: Vec<Arc<PciDevPm>> = PCI_DEVS.lock().iter().filter_map(Weak::upgrade).collect();
+        for d in devs {
+            let narf_bus::BusKind::Pcie { addr, .. } = d.device.kind else {
+                continue;
+            };
+            if addr.segment == me.segment && (secondary..=subordinate).contains(&addr.bus) {
+                d.set_current(state);
+            }
+        }
     }
 
     /// `pci_pm_power_up_and_verify_state`.
@@ -1072,6 +1218,11 @@ impl PciDevPm {
         }
         if self.current_state() == PciState::D0 {
             self.skip_bus_pm.store(true, Ordering::Release);
+            // PCI PM r1.2 table 6-1: a bridge must stay in D0 while any
+            // device below it is in D0, so the parent skips bus PM too.
+            if let Some(bridge) = self.upstream() {
+                bridge.skip_bus_pm.store(true, Ordering::Release);
+            }
         }
         false
     }

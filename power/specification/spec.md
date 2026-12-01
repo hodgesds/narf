@@ -1614,10 +1614,20 @@ transition fails) and runtime resume `pci_runtime_resume_wake`
 (`__pci_enable_wake(dev, D0, false)`); `note_runtime_state` keeps
 `current_state` in step. New: `set_runtime_pm`, `pm_runtime_suspended`,
 `pm_request_resume`, `pci_dev_run_wake`, `pci_acpi_wake_dev`.
-Not modelled: runtime-PM
-interplay, PTM, `pci_dev_wait`, bridges' `skip_bus_pm` and D3cold
-hierarchy, the poll list's bridge check, `pci_restore_bars`, and the PCIe
-parts of `pci_save_state`.
+Every `PciDevPm` is registered by address for the `bus->self` walks:
+`pci_no_d1d2()` (own `set_no_d1d2` quirk or the parent bridge's; D1/D2
+support masked at `pci_pm_init`, D1/D2 requests ignored, a platform D1/D2
+choice becomes D3hot), `set_no_d3` (`PCI_DEV_FLAGS_NO_D3`: D3 requests
+ignored), a function left in D0 by `suspend_noirq` sets its parent bridge's
+`skip_bus_pm`, and a bridge entering D3cold marks every function on its
+secondary..subordinate buses D3cold (`__pci_bus_set_current_state`). A D3hot
+exit without No_Soft_Reset runs `pci_dev_wait(PCIE_RESET_READY_POLL_MS)`
+(Command register until not all-ones, 1/2/4… ms, `-ENOTTY`; failure leaves
+the function D3cold and `pci_power_up` `-EIO`); `PciSleepIo::read_command`
+defaults to ready. Not modelled: direct-complete / smart-suspend (no
+prepare / complete phase in `device_pm`), PTM, RRS Software Visibility and
+link retraining in `pci_dev_wait`, the poll list's bridge check,
+`pci_restore_bars`, and the PCIe parts of `pci_save_state`.
 
 ### 3.6 System transitions
 
