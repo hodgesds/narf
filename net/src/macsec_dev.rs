@@ -440,8 +440,7 @@ fn newlink_locked(
     };
     let mtu = real
         .mtu
-        .checked_sub(u32::from(icv_len) + macsec_extra_len(true) as u32)
-        .unwrap_or(0);
+        .saturating_sub(u32::from(icv_len) + macsec_extra_len(true) as u32);
     let handler = crate::iface::netdev_rx_handler(&real.name);
     if handler.is_some_and(|h| h as usize != macsec_handle_frame as usize) {
         return Err(EBUSY);
@@ -2403,11 +2402,8 @@ fn macsec_post_decrypt(
     let tci = frame[ETH_HLEN];
     let mut g = rx_sa.pn_lock();
     let lower = *g as u32;
-    let lowest_pn = if lower >= secy.replay_window {
-        lower - secy.replay_window
-    } else {
-        0
-    };
+    // `lower >= replay_window ? lower - replay_window : 0`.
+    let lowest_pn = lower.saturating_sub(secy.replay_window);
     // Replay check again (IEEE 802.1AE-2006 figure 10-5).
     if secy.replay_protect && pn < lowest_pn && (!secy.xpn || pn_same_half(pn, lowest_pn)) {
         drop(g);

@@ -158,11 +158,11 @@ fn parse_raw(
         let mut next = None;
         while at + addrsize + intsize < count {
             let mut matches = true;
-            for i in 0..addrsize {
-                matches &= cell(raw, at + i)? == addr[i] & mask(i);
+            for (i, &a) in addr.iter().enumerate().take(addrsize) {
+                matches &= cell(raw, at + i)? == a & mask(i);
             }
-            for i in 0..intsize {
-                matches &= cell(raw, at + addrsize + i)? == spec[i] & mask(addrsize + i);
+            for (i, &s) in spec.iter().enumerate().take(intsize) {
+                matches &= cell(raw, at + addrsize + i)? == s & mask(addrsize + i);
             }
             let phandle = cell(raw, at + addrsize + intsize)?;
             let parent = by_phandle(blob, phandle)?;

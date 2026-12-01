@@ -129,6 +129,9 @@ pub trait TxBackpressure: core::fmt::Debug + Send + Sync {
     /// [`TxRefusal::Busy`] hands the frame back so the qdisc can requeue it
     /// (`dev_requeue_skb`). The default calls `try_xmit`, which consumes the
     /// frame on every outcome, so a busy frame is lost (`None`).
+    // The refused frame is handed back by value (Linux keeps the skb for
+    // `dev_requeue_skb`); boxing it would allocate on the busy path.
+    #[allow(clippy::result_large_err)]
     fn try_xmit_requeue(
         &self,
         q: u16,
@@ -526,6 +529,8 @@ impl TxQueue {
     /// `pfifo_fast_enqueue`: the frame joins band `prio2band[priority &
     /// TC_PRIO_MAX]`; a band already holding `limit` frames (the device's
     /// `tx_queue_len`) gives it back (`qdisc_drop`, `NET_XMIT_DROP`).
+    // The refused frame comes back by value, as the caller owns the drop.
+    #[allow(clippy::result_large_err)]
     pub(crate) fn qdisc_enqueue(
         &self,
         dev: &crate::iface::NetIfaceSnapshot,
@@ -668,6 +673,9 @@ impl TxQueue {
 }
 
 /// What `dev_hard_start_xmit` did with a frame from the qdisc.
+// `Busy` carries the frame back by value for the requeue (no allocation on
+// the busy path).
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum QdiscXmit {
     Sent,

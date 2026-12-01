@@ -26,16 +26,23 @@ pub struct LinkReq<'a> {
     pub net_ns_id: u64,
 }
 
+/// `ops->validate` with the kind's `IFLA_INFO_DATA` policy parse.
+pub type LinkValidateFn = fn(&LinkReq<'_>, Option<&[u8]>) -> Result<(), i32>;
+/// `ops->newlink`: returns the new device's name.
+pub type LinkNewFn = fn(&LinkReq<'_>, Option<&[u8]>) -> Result<String, i32>;
+/// `ops->changelink(dev, tb, data)`.
+pub type LinkChangeFn = fn(&str, Option<&[u8]>) -> Result<(), i32>;
+
 /// One link kind.
 #[derive(Debug)]
 pub struct RtnlLinkOps {
     pub kind: &'static str,
     /// The `IFLA_INFO_DATA` policy parse and `ops->validate(tb, data)`.
-    pub validate: fn(&LinkReq<'_>, Option<&[u8]>) -> Result<(), i32>,
+    pub validate: LinkValidateFn,
     /// `rtnl_newlink_create` → `ops->newlink`: the new device's name.
-    pub newlink: fn(&LinkReq<'_>, Option<&[u8]>) -> Result<String, i32>,
+    pub newlink: LinkNewFn,
     /// `ops->changelink(dev, tb, data)`.
-    pub changelink: Option<fn(&str, Option<&[u8]>) -> Result<(), i32>>,
+    pub changelink: Option<LinkChangeFn>,
     /// `ops->dellink(dev)` + `unregister_netdevice`.
     pub dellink: Option<fn(&str) -> Result<(), i32>>,
     /// `dev->rtnl_link_ops == ops`.
