@@ -1335,8 +1335,11 @@ fn validate(opcode: u32, request: &[u8]) -> Result<(), i32> {
     }
 }
 
-/// Decode `CONTROL_PORT_RX`: `(src, proto, unencrypted, pdu)`.
-fn decode_control_port_rx(request: &[u8]) -> Result<([u8; 6], u16, bool, &[u8]), i32> {
+/// A decoded `CONTROL_PORT_RX`: `(src, proto, unencrypted, pdu)`.
+type ControlPortRx<'a> = ([u8; 6], u16, bool, &'a [u8]);
+
+/// Decode `CONTROL_PORT_RX`.
+fn decode_control_port_rx(request: &[u8]) -> Result<ControlPortRx<'_>, i32> {
     if request.len() < 10 || request[8] > 1 || request[9] != 0 {
         return Err(-22);
     }

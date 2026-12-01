@@ -3223,9 +3223,11 @@ impl<B: MhiBus> MhiController<B> {
         // handshake, so each of the two polls below would run its full
         // `timeout_ms` on every crash recovery. ath11k collected the RDDM
         // image before this power-down path runs.
-        if !pm::in_fatal_state(self.pm_state)
-            && !(self.rddm_image.is_some() && self.get_exec_env() == MhiEe::RDDM)
-        {
+        // Linux tests the fatal state first, so a fatal device's EXECENV
+        // register is never read.
+        let fatal = pm::in_fatal_state(self.pm_state);
+        let in_rddm = !fatal && self.rddm_image.is_some() && self.get_exec_env() == MhiEe::RDDM;
+        if !fatal && !in_rddm {
             self.set_mhi_state(MhiState::RESET);
             let t = self.params.timeout_ms;
             if self

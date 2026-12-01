@@ -513,20 +513,18 @@ impl Dp {
         // software Michael MIC before reinjection. The MIC stays in the
         // reinjected MPDU, before its ICV / FCS: raw undecapsulation strips
         // it as `RX_FLAG_MMIC_STRIPPED` when the REO hands the MPDU back.
-        if first_enc == enc::TKIP_MIC {
-            if self.verify_tkip_mic(pi, &first).is_none() {
-                // ath11k_dp_rx_h_verify_tkip_mic's mic_fail (dp_rx.c:
-                // 3303-3315): the MPDU goes to mac80211 with
-                // RX_FLAG_MMIC_ERROR, whose michael_mic_verify reports
-                // cfg80211_michael_mic_failure for addr2 and drops it.
-                // Fragments are never group-addressed (`frag_h_mpdu`
-                // refuses them), so the key type is pairwise.
-                let peer_id = self.peer_rx.peers[pi].peer_id;
-                if let Some(peer) = self.peer_by_id(peer_id).copied() {
-                    self.record_mic_failure(peer, false);
-                }
-                return None;
+        if first_enc == enc::TKIP_MIC && self.verify_tkip_mic(pi, &first).is_none() {
+            // ath11k_dp_rx_h_verify_tkip_mic's mic_fail (dp_rx.c:
+            // 3303-3315): the MPDU goes to mac80211 with
+            // RX_FLAG_MMIC_ERROR, whose michael_mic_verify reports
+            // cfg80211_michael_mic_failure for addr2 and drops it.
+            // Fragments are never group-addressed (`frag_h_mpdu`
+            // refuses them), so the key type is pairwise.
+            let peer_id = self.peer_rx.peers[pi].peer_id;
+            if let Some(peer) = self.peer_by_id(peer_id).copied() {
+                self.record_mic_failure(peer, false);
             }
+            return None;
         }
         Some(first)
     }

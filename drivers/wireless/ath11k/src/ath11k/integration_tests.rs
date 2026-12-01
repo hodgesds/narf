@@ -6263,7 +6263,8 @@ fn smoke_ath11k_int_rx_ba_admit_table() -> TestResult {
     const DECLINED: u16 = 37;
     const INVALID_QOS: u16 = 38;
     // (tid, policy, buf, ht, he) → result.
-    let cases: [((u16, u16, u16, bool, bool), Result<u16, u16>); 11] = [
+    type Case = ((u16, u16, u16, bool, bool), Result<u16, u16>);
+    let cases: [Case; 11] = [
         ((0, 1, 64, true, false), Ok(64)),
         ((0, 1, 65, true, false), Err(INVALID_QOS)),
         ((0, 1, 0, true, false), Ok(64)),

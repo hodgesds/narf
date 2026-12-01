@@ -939,7 +939,9 @@ fn smoke_ath11k_core_reg_seed_is_linux_default() -> TestResult {
     // accepted event becomes default_regd (966-980), later ones new_regd.
     const PASS: u32 = 0;
     const ALPHA2_NOT_FOUND: u32 = 1;
-    let cases: [(Vec<Vec<u8>>, Option<(u32, [u8; 2])>, &str); 6] = [
+    // (events in arrival order, expected default regd (phy, alpha2), label).
+    type Case = (Vec<Vec<u8>>, Option<(u32, [u8; 2])>, &'static str);
+    let cases: [Case; 6] = [
         (
             vec![
                 reg_ext_event_for(PASS, 0, *b"DE"),

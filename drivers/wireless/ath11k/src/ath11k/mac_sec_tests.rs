@@ -910,7 +910,7 @@ fn last_key_frame(w: &Shared, kck: &[u8], ver: u16) -> Option<(u16, u64, bool)> 
     let g = w.lock();
     let (_, pdu) = frame::parse_eapol_eth(g.eth_tx.last()?)?;
     let k = KeyFrame::decode(&pdu[4..], 16)?;
-    let ok = mic(ver, kck, &pdu)[..] == pdu[EAPOL_MIC_OFFSET..EAPOL_MIC_OFFSET + 16];
+    let ok = mic(ver, kck, pdu)[..] == pdu[EAPOL_MIC_OFFSET..EAPOL_MIC_OFFSET + 16];
     Some((k.key_information, k.replay_counter, ok))
 }
 
