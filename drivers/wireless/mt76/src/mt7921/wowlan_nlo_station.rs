@@ -149,12 +149,19 @@ impl Plan {
 }
 
 impl<B: Backend> Session<B> {
+    /// Program and enable the network-list offload. `ies` are the probe
+    /// IEs of an MT7925 request: the scheduled scan's, none for WoWLAN
+    /// net-detect (mt7925_connac_mcu_set_wow_ctrl passes empty scan IEs).
     pub(in crate::mt7921::firmware_transport) async fn program_wow_nlo(
         &mut self,
         plan: &Plan,
         config: &NetDetectConfig,
+        ies: &[u8],
     ) -> Result<(), Error> {
         plan.current(&self.backend)?;
+        if self.firmware.connac3 {
+            return self.program_connac3_nlo(plan, config, ies).await;
+        }
         if let Some(active) = &plan.active {
             let mut rows = Vec::new();
             if let Some(operating) = plan.operating {
@@ -216,14 +223,7 @@ impl<B: Backend> Session<B> {
             },
         };
         plan.current(&self.backend)?;
-        self.notify(
-            Command::Ce {
-                id: 0x0f,
-                query: false,
-            },
-            &domain,
-        )
-        .await?;
+        self.set_channel_domain(&domain).await?;
         let address = config
             .random_mac
             .map(|random| {
@@ -260,6 +260,60 @@ impl<B: Backend> Session<B> {
         // Both CE commands are no-reply in Linux; their actual native DMA
         // receipts precede the ordered acknowledged WOW_CTRL START. Do not
         // invent separate firmware acknowledgements for these requests.
+        plan.current(&self.backend)
+    }
+
+    /// MT7925: mt7925_mcu_sched_scan_req then mt7925_mcu_sched_scan_enable,
+    /// both UNI SCAN_REQ commands that wait for their response. An active
+    /// plan first grants its probe channels the way the MT7925 foreground
+    /// scan does (UNI SET_POWER_LIMIT rows, then the UNI channel domain).
+    async fn program_connac3_nlo(
+        &mut self,
+        plan: &Plan,
+        config: &NetDetectConfig,
+        ies: &[u8],
+    ) -> Result<(), Error> {
+        let paths = plan.info.capabilities.phy.spatial_streams;
+        if let Some(active) = &plan.active {
+            let mut rows: Vec<_> = plan
+                .operating
+                .into_iter()
+                .chain(active.permissions.iter().map(|(_, permission)| *permission))
+                .collect();
+            rows.sort_by_key(|p| p.band().map(|b| b.scan_tag()));
+            for (i, &permission) in rows.iter().enumerate() {
+                plan.current(&self.backend)?;
+                let last = rows
+                    .get(i + 1)
+                    .is_none_or(|next| permission.band() != next.band());
+                self.set_channel_power(permission, paths, last).await?;
+            }
+        }
+        let domain = match plan.operating {
+            Some(operating) => associated::associated_domain(
+                plan.info,
+                operating,
+                plan.active.as_ref(),
+                &plan.ids,
+                plan.six,
+            )?,
+            None => match plan.active.as_ref() {
+                Some(active) => active.domain(&plan.ids),
+                None if plan.six => passive_domain_6ghz(plan.info),
+                None => passive_domain(plan.info),
+            },
+        };
+        plan.current(&self.backend)?;
+        self.set_channel_domain(&domain).await?;
+        let sequence = self.scan_seq % 127 + 1;
+        let vif = self.station.link.vif().index();
+        let body = connac3::sched_request(sequence, vif, config, &plan.channels, ies)?;
+        plan.current(&self.backend)?;
+        self.scan_seq = sequence;
+        self.exchange(connac3::SCAN, &body).await?;
+        plan.current(&self.backend)?;
+        self.exchange(connac3::SCAN, &connac3::sched_enable(true))
+            .await?;
         plan.current(&self.backend)
     }
 }

@@ -177,7 +177,7 @@ impl<B: Backend> Session<B> {
             .await?;
         }
         if let (Some(plan), Some(config)) = (self.wow_nlo.clone(), config.net_detect.as_ref()) {
-            self.program_wow_nlo(&plan, config).await?;
+            self.program_wow_nlo(&plan, config, &[]).await?;
         }
         self.wow_exchange(
             Command::Unified {

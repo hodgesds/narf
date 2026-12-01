@@ -300,6 +300,124 @@ fn decode(packet: &[u8]) -> Result<super::NativeRx<'_>, Reason> {
     })
 }
 
+/// `enum UNI_SCAN_*` tags of the scheduled scan request.
+const UNI_SCAN_SCHED_REQ: u16 = 3;
+const UNI_SCAN_SCHED_ENABLE: u16 = 4;
+const UNI_SCAN_SSID: u16 = 10;
+const UNI_SCAN_CHANNEL: u16 = 12;
+const UNI_SCAN_IE: u16 = 13;
+const UNI_SCAN_SSID_MATCH_SETS: u16 = 15;
+/// `UNI_EVENT_SCAN_DONE_NLO`: a scheduled scan cycle has results.
+const UNI_EVENT_SCAN_DONE_NLO: u16 = 3;
+
+/// mt7925_mcu_sched_scan_req: one UNI SCAN_REQ carrying `scan_sched_req`,
+/// `scan_ssid_tlv`, `scan_sched_ssid_match_sets` and `scan_chan_info_tlv`,
+/// then one `scan_ie_tlv` per band (mt7925_mcu_build_scan_ie_tlv). Unlike
+/// the CONNAC2 request it names no random address: SCAN_FUNC_RANDOM_MAC
+/// lets the firmware pick one.
+pub(super) fn sched_request(
+    sequence: u8,
+    vif: u8,
+    config: &narf_wireless::NetDetectConfig,
+    channels: &[(channel::Band, u8)],
+    ies: &[u8],
+) -> Result<Vec<u8>, Error> {
+    use crate::mt7921::wowlan_nlo;
+    wowlan_nlo::validate_with(config, wowlan_nlo::SCHED_LIMITS)?;
+    validate_scan_probe_ies(ies)?;
+    if sequence == 0
+        || sequence > 127
+        || channels.is_empty()
+        || channels.len() > 64
+        || channels
+            .iter()
+            .any(|&(band, number)| channel::frequency_in(band, number).is_none())
+    {
+        return Err(Error::Bounds);
+    }
+    let mut body = vec![sequence | (BAND_IDX << 7), vif, 0, 0];
+    // version, stop_on_match, intervals_num, scan_func, intervals[10]
+    let req = tlv(&mut body, UNI_SCAN_SCHED_REQ, 28);
+    req[0] = 1;
+    req[2] = config.plans.len() as u8;
+    req[3] = u8::from(config.random_mac.is_some()); // SCAN_FUNC_RANDOM_MAC
+    for (plan, slot) in config.plans.iter().zip(req[4..].chunks_exact_mut(2)) {
+        slot.copy_from_slice(&(plan.interval_secs as u16).to_le_bytes());
+    }
+    // ssid_type BIT(2): the specified SSIDs and the wildcard SSID.
+    let list = tlv(&mut body, UNI_SCAN_SSID, 368);
+    list[0] = 1 << 2;
+    list[1] = config.probe_ssids.len() as u8;
+    for (ssid, entry) in config
+        .probe_ssids
+        .iter()
+        .zip(list[4..].chunks_exact_mut(36))
+    {
+        entry[..4].copy_from_slice(&(ssid.len() as u32).to_le_bytes());
+        entry[4..4 + ssid.len()].copy_from_slice(ssid);
+    }
+    let sets = tlv(&mut body, UNI_SCAN_SSID_MATCH_SETS, 648);
+    sets[0] = config.matches.len() as u8;
+    for (one, entry) in config.matches.iter().zip(sets[4..].chunks_exact_mut(40)) {
+        entry[..4].copy_from_slice(
+            &one.rssi_threshold_dbm
+                .unwrap_or(-300) // NL80211_SCAN_RSSI_THOLD_OFF
+                .to_le_bytes(),
+        );
+        entry[4..4 + one.ssid.len()].copy_from_slice(&one.ssid);
+        entry[36] = one.ssid.len() as u8;
+    }
+    // cfg80211 always fills the channel list, so channel_type is 4.
+    let list = tlv(&mut body, UNI_SCAN_CHANNEL, 136);
+    list[0] = 4;
+    list[1] = channels.len() as u8;
+    let mut bands = [false; 3];
+    for (&(band, number), entry) in channels.iter().zip(list[4..].chunks_exact_mut(2)) {
+        let tag = band.scan_tag();
+        bands[usize::from(tag - 1)] = true;
+        entry.copy_from_slice(&[tag, number]);
+    }
+    if !ies.is_empty() {
+        for (i, present) in bands.iter().enumerate() {
+            if *present {
+                let ie = tlv(&mut body, UNI_SCAN_IE, 8 + ies.len());
+                ie[..2].copy_from_slice(&(ies.len() as u16).to_le_bytes());
+                ie[2] = i as u8 + 1;
+                ie[4..].copy_from_slice(ies);
+            }
+        }
+    }
+    Ok(body)
+}
+
+/// mt7925_mcu_sched_scan_enable: `scan_sched_enable.active` is the inverse
+/// of `enable`, under a zero sequence and BSS index.
+pub(super) fn sched_enable(enable: bool) -> [u8; 12] {
+    let mut body = [0; 12];
+    body[4..6].copy_from_slice(&UNI_SCAN_SCHED_ENABLE.to_le_bytes());
+    body[6..8].copy_from_slice(&8u16.to_le_bytes());
+    body[8] = u8::from(!enable);
+    body
+}
+
+/// mt7925_scan_work: a UNI SCAN_DONE event with the NLO TLV reports a
+/// scheduled scan's results (`ieee80211_sched_scan_results`). It carries no
+/// request sequence.
+pub(super) fn sched_done(body: &[u8]) -> Result<bool, Error> {
+    let mut tlvs = body.get(4..).ok_or(Error::MalformedEvent)?;
+    let mut nlo = false;
+    while !tlvs.is_empty() {
+        let header = tlvs.get(..4).ok_or(Error::MalformedEvent)?;
+        let len = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        if !(4..=tlvs.len()).contains(&len) {
+            return Err(Error::MalformedEvent);
+        }
+        nlo |= u16::from_le_bytes([header[0], header[1]]) == UNI_EVENT_SCAN_DONE_NLO;
+        tlvs = &tlvs[len..];
+    }
+    Ok(nlo)
+}
+
 #[cfg(feature = "builtin")]
 mod tests {
     use super::*;
