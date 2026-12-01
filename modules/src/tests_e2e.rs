@@ -2498,6 +2498,74 @@ fn e2e_wired_module_images() -> TestResult {
 }
 kernel_test_in!("modules/e2e/wired", e2e_wired_module_images);
 
+/// The `aq_pci_tbl` ids `aqc1xx.ko` registers (Linux `aq_pci_func.c`).
+const AQC1XX_PCI_IDS: [u16; 25] = [
+    0x0001, 0xD100, 0xD107, 0xD108, 0xD109, 0x00B1, 0x07B1, 0x08B1, 0x09B1, 0x11B1, 0x12B1, 0x80B1,
+    0x87B1, 0x88B1, 0x89B1, 0x91B1, 0x92B1, 0x00C0, 0x94C0, 0x93C0, 0x04C0, 0x14C0, 0x12C0, 0x34C0,
+    0x11C0,
+];
+
+/// The real `aqc1xx.ko` (`narf-drivers-net-aqc1xx --features module`: the
+/// whole Atlantic driver, both register backends, over the module backend
+/// of its OS facade). QEMU has no Atlantic NIC, so this loads the image,
+/// resolves every import (including the netdev / PM exports it needs),
+/// checks the 25 `aq_pci_tbl` rows, lets one probe decline a token it does
+/// not own, and unloads.
+fn e2e_aqc1xx_module_registration() -> TestResult {
+    use narf_bus::driver_match::{__module_thunk_for_test, count};
+    const VENDOR: u16 = 0x1D6A;
+    let Some(initramfs) = narf_initramfs::staged() else {
+        return TestResult::Skip("kernel booted without a test initramfs");
+    };
+    let Some((_, staged)) = initramfs
+        .iter_files()
+        .find(|(name, _)| *name == "lib/modules/test-fixtures/aqc1xx.ko.lz4")
+    else {
+        return TestResult::Fail("aqc1xx module fixture absent from staged initramfs");
+    };
+    fresh_state(0);
+    let abi = crate::symbols::compute_abi_hash();
+    crate::symbols::set_kernel_abi(abi);
+    let Some(image) = stamp_fixture_abi(staged, abi) else {
+        return TestResult::Fail("aqc1xx module has no ABI placeholder");
+    };
+    let before = count();
+    let Ok(module) = sys_init_module_with_params(&image, "domain=driver2") else {
+        return TestResult::Fail("aqc1xx module relocation or init failed");
+    };
+    let live =
+        module.name() == "aqc1xx" && *module.state.lock() == crate::lifecycle::ModuleState::Live;
+    let rows = count() == before + AQC1XX_PCI_IDS.len();
+    let ids = AQC1XX_PCI_IDS
+        .iter()
+        .all(|&id| __module_thunk_for_test(VENDOR, id).is_some());
+    // A token with no device context: the probe's identity read fails and
+    // the function is offered on (`-ENODEV`).
+    let declined = __module_thunk_for_test(VENDOR, 0x04C0).is_some_and(|probe| probe(0, 0) == -19);
+    drop(module);
+    if sys_delete_module("aqc1xx").is_err() {
+        return TestResult::Fail("aqc1xx module unload failed");
+    }
+    if !live {
+        return TestResult::Fail("aqc1xx module name or state mismatch");
+    }
+    if !rows || !ids {
+        return TestResult::Fail("aqc1xx module did not register every aq_pci_tbl id");
+    }
+    if !declined {
+        return TestResult::Fail("aqc1xx probe did not decline a foreign token");
+    }
+    if count() != before
+        || AQC1XX_PCI_IDS
+            .iter()
+            .any(|&id| __module_thunk_for_test(VENDOR, id).is_some())
+    {
+        return TestResult::Fail("aqc1xx module unload left a PCI match");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e/aqc1xx", e2e_aqc1xx_module_registration);
+
 fn e2e_module_carrier_ownership() -> TestResult {
     use narf_bus::driver_match::*;
     const OWNER: u64 = 0xffff_fff0;

@@ -69,10 +69,11 @@ path = "drivers/net/vmxnet3"
 tags = ["drivers/net/vmxnet3"]
 
 # The aqc1xx directory registers its tests as drivers/net/aqc113 and
-# drivers/net/aqc100 (the hw_atl family fixtures).
+# drivers/net/aqc100 (the hw_atl family fixtures); its `.ko` is loaded by
+# modules/e2e/aqc1xx.
 [[leaf]]
 path = "drivers/net/aqc1xx"
-tags = ["drivers/net/aqc113", "drivers/net/aqc100"]
+tags = ["drivers/net/aqc113", "drivers/net/aqc100", "modules/e2e/aqc1xx"]
 
 [[leaf]]
 path = "drivers/net/atheros"

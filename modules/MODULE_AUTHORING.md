@@ -436,6 +436,7 @@ TSO and VLAN requests reach the driver), receives through
 `narf_netif_rx_meta`, and registers its `dev_pm_ops` with
 `narf_pci_pm_register`; frameworks no export reaches (PHC, MACsec, hwmon)
 are built as Linux builds the driver with those options off.
+`modules/e2e/aqc1xx` loads it.
 
 `drivers/wireless/iwlwifi` takes the same split for a driver whose files name
 the kernel crates directly. Its `src/iwlwifi/module/kernel.rs` defines
