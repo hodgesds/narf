@@ -1854,8 +1854,8 @@ pub mod mac {
             42,
             || unsafe { r.read32(TX_CONFIG) } & TXCFG_EMPTY != 0,
         );
-        // SAFETY: as above.
         let rx = features::wait_us(100, 42, || {
+            // SAFETY: as above.
             (unsafe { r.read8(MCU) } & MCU_RXTX_EMPTY) == MCU_RXTX_EMPTY
         });
         tx && rx
@@ -1917,12 +1917,10 @@ pub mod mac {
         unsafe { mod8(regs, IBCR2, 0x01, 0) };
         let done = {
             let r = &*regs;
-            // SAFETY: as above.
-            poll_async(
-                window.0,
-                window.1,
-                || unsafe { r.read8(IBISR0) } & 0x20 != 0,
-            )
+            poll_async(window.0, window.1, || {
+                // SAFETY: as above.
+                (unsafe { r.read8(IBISR0) } & 0x20) != 0
+            })
             .await
         };
         // SAFETY: as above.
@@ -2814,8 +2812,8 @@ pub mod mac {
             regs.write32(COUNTER_ADDR_LOW, lo | cmd);
         }
         let r = &*regs;
-        // SAFETY: as above.
         features::wait_us(10, 1000, || {
+            // SAFETY: as above.
             (unsafe { r.read32(COUNTER_ADDR_LOW) } & (COUNTER_RESET | COUNTER_DUMP)) == 0
         })
     }
@@ -4112,7 +4110,10 @@ mod mac_tests {
         if f.peek(0x56, 1) & 0x01 != 0 || f.peek(0x53, 1) & 0x80 != 0 {
             return TestResult::Fail("unmanageable ASPM re-enabled ASPM_en/ClkReqEn");
         }
-        if f.matching(|a| matches!(a, Access::MacOcp(0xcdd2, _))).len() != 0 {
+        if !f
+            .matching(|a| matches!(a, Access::MacOcp(0xcdd2, _)))
+            .is_empty()
+        {
             return TestResult::Fail("unmanageable ASPM programmed LTR");
         }
         // The L1-exit events are set either way.
