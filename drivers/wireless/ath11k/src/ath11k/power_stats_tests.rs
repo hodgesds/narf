@@ -326,3 +326,34 @@ kernel_test_in!(
     "drivers/wireless/ath11k/integration",
     smoke_ath11k_wowlan_suspend_failure_falls_back_cold
 );
+
+/// `ath11k_pdev_ctl_failsafe_check_event` (wmi.c:8316-8339): a pdev-wide
+/// diagnostic consumed once by the runtime; a non-zero status (firmware
+/// capped TX power at 10 dBm, no CTL entry in the BDF) is warned about.
+fn smoke_ath11k_int_ctl_failsafe_check_event() -> TestResult {
+    check(|| {
+        let u = rig(HwRev::Wcn6855Hw21)?;
+        let failsafe = |status: u32| wmi_event(0x401d, &[tlv(0x2fa, &le(&[0, status]))]);
+        u.dev.st.borrow_mut().world.events.push_back(failsafe(1));
+        pump(&u, 2);
+        {
+            let rt = run!(u.shared.lock());
+            ensure!(
+                rt.stats.ctl_failsafe_events == 1 && rt.stats.ctl_failsafe_status == 1,
+                "failsafe status 1 recorded"
+            );
+        }
+        u.dev.st.borrow_mut().world.events.push_back(failsafe(0));
+        pump(&u, 2);
+        let rt = run!(u.shared.lock());
+        ensure!(
+            rt.stats.ctl_failsafe_events == 2 && rt.stats.ctl_failsafe_status == 0,
+            "status 0: the BDF CTL entry is used"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k/integration",
+    smoke_ath11k_int_ctl_failsafe_check_event
+);

@@ -491,13 +491,17 @@ credits, frame }` out.
   (device MAC), REG_CHAN_LIST_CC[_EXT], 11D_NEW_COUNTRY,
   VDEV_START_RESP, VDEV_STOPPED, VDEV/PEER_DELETE_RESP,
   PEER_ASSOC_CONF, INSTALL_KEY_COMPLETE, GTK_OFFLOAD_STATUS,
-  WOW_WAKEUP_HOST, PEER_STA_KICKOUT, SCAN, MGMT_RX (+ `rx_status()`),
-  MGMT_TX_COMPLETION, ROAM, PDEV_TEMPERATURE, PDEV_BSS_CHAN_INFO,
-  PDEV_DFS_RADAR_DETECTION, OBSS_COLOR_COLLISION_DETECTION,
-  TWT_ADD_DIALOG; UPDATE_STATS goes to `fw_stats::decode`. Everything
-  else is `WmiEvent::Unhandled` and dropped — CHAN_INFO,
-  PDEV_CSA_SWITCH_COUNT_STATUS, OFFLOAD_BCN_TX_STATUS, P2P_NOA,
-  PDEV_CTL_FAILSAFE_CHECK, PEER_STA_PS_STATECHG among them. Where
+  WOW_WAKEUP_HOST (completes without its info TLV, as Linux does),
+  PEER_STA_KICKOUT, SCAN, MGMT_RX (+ `rx_status()`),
+  MGMT_TX_COMPLETION, ROAM, PDEV_TEMPERATURE, PDEV_CTL_FAILSAFE_CHECK,
+  PDEV_BSS_CHAN_INFO, PDEV_DFS_RADAR_DETECTION,
+  OBSS_COLOR_COLLISION_DETECTION, TWT_ADD_DIALOG; UPDATE_STATS goes to
+  `fw_stats::decode`. The runtime consumes PDEV_CTL_FAILSAFE_CHECK
+  itself (`ath11k_pdev_ctl_failsafe_check_event`:
+  `RtStats::ctl_failsafe_*`, a warning when firmware capped TX power at
+  10 dBm). Everything else is `WmiEvent::Unhandled` and dropped —
+  CHAN_INFO, PDEV_CSA_SWITCH_COUNT_STATUS, OFFLOAD_BCN_TX_STATUS,
+  P2P_NOA, PEER_STA_PS_STATECHG among them. Where
   Linux reads past a TLV unchecked, NARF rejects ("NARF-stricter" in
   the source).
 

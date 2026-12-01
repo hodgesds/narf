@@ -5132,6 +5132,29 @@ pub fn decode_pdev_temperature(payload: &[u8]) -> Result<PdevTemperature, WmiErr
     })
 }
 
+/// `struct wmi_pdev_ctl_failsafe_chk_event`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CtlFailsafeCheck {
+    pub pdev_id: u32,
+    /// Non-zero: the scanned frequency has no CTL (conformance test limit)
+    /// entry in the BDF and firmware caps TX power at 10 dBm.
+    pub ctl_failsafe_status: u32,
+}
+
+/// `ath11k_pdev_ctl_failsafe_check_event` (wmi.c:8316-8339). The TLV's
+/// policy min-len (`sizeof(struct wmi_pdev_ctl_failsafe_chk_event)` = 8)
+/// is applied by the TLV walk; a missing TLV is an error (Linux warns
+/// "failed to fetch pdev ctl failsafe check ev").
+pub fn decode_ctl_failsafe_check(payload: &[u8]) -> Result<CtlFailsafeCheck, WmiError> {
+    let tb = TlvTable::parse(payload)?;
+    let v = tb.need(WMI_TAG_PDEV_CTL_FAILSAFE_CHECK_EVENT)?.value;
+    need_len(v, 8, "pdev ctl failsafe check: short TLV")?;
+    Ok(CtlFailsafeCheck {
+        pdev_id: rd32(v, 0),
+        ctl_failsafe_status: rd32(v, 4),
+    })
+}
+
 /// `struct wmi_pdev_bss_chan_info_event`, whose 64-bit counters are in
 /// firmware clock ticks. The MAC layer converts them to cfg80211 milliseconds
 /// using ath11k's WCN6855 counter frequency.
@@ -5373,6 +5396,7 @@ pub enum WmiEvent<'a> {
     MgmtTxCompl(MgmtTxCompl),
     Roam(RoamEvent),
     PdevTemperature(PdevTemperature),
+    CtlFailsafeCheck(CtlFailsafeCheck),
     PdevBssChanInfo(PdevBssChanInfo),
     DfsRadarDetected(DfsRadarDetected),
     ObssColorCollision(ObssColorCollisionEvent),
@@ -5410,6 +5434,9 @@ pub fn decode_event(frame: &[u8]) -> Result<WmiEvent<'_>, WmiError> {
         WMI_MGMT_TX_COMPLETION_EVENTID => WmiEvent::MgmtTxCompl(decode_mgmt_tx_compl(p)?),
         WMI_ROAM_EVENTID => WmiEvent::Roam(decode_roam(p)?),
         WMI_PDEV_TEMPERATURE_EVENTID => WmiEvent::PdevTemperature(decode_pdev_temperature(p)?),
+        WMI_PDEV_CTL_FAILSAFE_CHECK_EVENTID => {
+            WmiEvent::CtlFailsafeCheck(decode_ctl_failsafe_check(p)?)
+        }
         WMI_PDEV_BSS_CHAN_INFO_EVENTID => WmiEvent::PdevBssChanInfo(decode_pdev_bss_chan_info(p)?),
         WMI_PDEV_DFS_RADAR_DETECTION_EVENTID => {
             WmiEvent::DfsRadarDetected(decode_dfs_radar_detected(p)?)

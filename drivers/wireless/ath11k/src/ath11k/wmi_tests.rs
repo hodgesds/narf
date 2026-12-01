@@ -2607,6 +2607,37 @@ fn smoke_ath11k_wmi_small_event_decodes() -> TestResult {
         Ok(WmiEvent::PdevTemperature(t)) => ensure!(t.temp == -5, "temperature"),
         _ => return TestResult::Fail("temperature"),
     }
+    // PDEV_CTL_FAILSAFE_CHECK (0x401d): struct wmi_pdev_ctl_failsafe_chk_event
+    // {pdev_id, ctl_failsafe_status}, policy min-len 8 (wmi.c:143).
+    match decode_event(&one(
+        WMI_PDEV_CTL_FAILSAFE_CHECK_EVENTID,
+        WMI_TAG_PDEV_CTL_FAILSAFE_CHECK_EVENT,
+        &[1, 1],
+    )) {
+        Ok(WmiEvent::CtlFailsafeCheck(c)) => ensure!(
+            c.pdev_id == 1 && c.ctl_failsafe_status == 1,
+            "ctl failsafe check"
+        ),
+        _ => return TestResult::Fail("ctl failsafe check"),
+    }
+    ensure!(
+        decode_event(&one(
+            WMI_PDEV_CTL_FAILSAFE_CHECK_EVENTID,
+            WMI_TAG_PDEV_CTL_FAILSAFE_CHECK_EVENT,
+            &[1]
+        ))
+        .is_err(),
+        "4-byte ctl failsafe TLV below the policy min-len"
+    );
+    ensure!(
+        decode_event(&one(
+            WMI_PDEV_CTL_FAILSAFE_CHECK_EVENTID,
+            WMI_TAG_PDEV_TEMPERATURE_EVENT,
+            &[1, 1]
+        ))
+        .is_err(),
+        "ctl failsafe TLV missing"
+    );
     // Negatives: missing TLV (EPROTO) / short TLV (policy or stricter).
     ensure!(
         decode_event(&one(WMI_SCAN_EVENTID, WMI_TAG_ROAM_EVENT, &[0, 0, 0]))

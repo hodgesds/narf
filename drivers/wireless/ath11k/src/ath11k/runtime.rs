@@ -955,6 +955,10 @@ pub struct RtStats {
     /// the vdev's monitor queue.
     pub mon_rx_unrouted: u32,
     pub mon_rx_queue_full: u32,
+    /// `WMI_PDEV_CTL_FAILSAFE_CHECK_EVENTID` reports, and the last
+    /// `ctl_failsafe_status` (non-zero = TX power capped at 10 dBm).
+    pub ctl_failsafe_events: u32,
+    pub ctl_failsafe_status: u32,
 }
 
 /// `ath11k_core_reset`'s bookkeeping (`fail_cont_count`,
@@ -2500,6 +2504,20 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 continue;
             }
             let decoded = wmi::decode_event(&frame);
+            if let Ok(wmi::WmiEvent::CtlFailsafeCheck(ev)) = &decoded {
+                // `ath11k_pdev_ctl_failsafe_check_event`: a pdev-wide
+                // diagnostic only. Firmware maxes TX power out at 10 dBm
+                // when the scanned frequency has no CTL entry in the BDF.
+                self.stats.ctl_failsafe_events += 1;
+                self.stats.ctl_failsafe_status = ev.ctl_failsafe_status;
+                if ev.ctl_failsafe_status != 0 {
+                    log(format_args!(
+                        "pdev ctl failsafe failure status {}",
+                        ev.ctl_failsafe_status
+                    ));
+                }
+                continue;
+            }
             if let Ok(wmi::WmiEvent::DfsRadarDetected(ev)) = &decoded {
                 // `ath11k_wmi_pdev_dfs_radar_detected_event` runs once per
                 // report, before mac80211 sees it on any vdev.
