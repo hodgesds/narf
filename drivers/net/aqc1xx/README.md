@@ -50,8 +50,10 @@ values come from the Linux sources (several lanes compiled the Linux code with g
   WoL arms the endpoint's PME and, when the firmware has a wake-capable
   companion on the path, its `_PRW` GPE, `_DSW` and wake power resources;
   `aq_pci_shutdown`'s `pci_wake_from_d3` before power-off leaves that GPE
-  in the S5 wake mask. The rings are allocated against the function's DMA
-  device.
+  in the S5 wake mask. The rings, the RX data pages, the TX pool buffers and
+  the copies of lent TX frames are allocated against the function's DMA
+  device (`dma_alloc_coherent`: its coherent mask, its pool when it is not
+  coherent); RX pages stay coherent instead of streaming-mapped.
 - TX maps the frames the stack builds in place: each `netdev_queue` has a
   zero-copy pool of 64 KiB (`GSO_LEGACY_MAX_SIZE`) buffers, one per
   worst-case frame its ring holds (`txds / 33`), registered when a
