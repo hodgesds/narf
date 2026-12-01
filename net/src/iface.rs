@@ -1074,7 +1074,7 @@ pub(crate) fn swap_net_sysfs_hook(hook: usize) -> usize {
     NET_SYSFS_HOOK.swap(hook, Ordering::AcqRel)
 }
 
-fn net_sysfs_notify(event: NetSysfsEvent<'_>) {
+pub(crate) fn net_sysfs_notify(event: NetSysfsEvent<'_>) {
     let v = NET_SYSFS_HOOK.load(Ordering::Acquire);
     if v == 0 {
         return;
@@ -2192,8 +2192,62 @@ pub fn lookup_in(net_ns_id: u64, name: &str) -> Option<NetIfaceSnapshot> {
 }
 
 /// Move an interface between network namespaces. Callers must gate this with
-/// the interface's live `AdminHandle`; this primitive only changes ownership.
+/// the interface's live `AdminHandle`; this primitive only changes ownership
+/// ([`dev_change_net_namespace`]); the tests' form.
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn set_net_ns(name: &str, net_ns_id: u64) -> bool {
+    dev_change_net_namespace(name, net_ns_id).is_ok()
+}
+
+/// Linux `__dev_change_net_namespace(dev, net, NULL, 0)`: -EINVAL for a
+/// namespace-local device (`netns_immutable`: `lo`), nothing for the same
+/// namespace; else the "mini version of register_netdevice /
+/// unregister_netdevice": a running device is closed (`netif_close`:
+/// NETDEV_GOING_DOWN, `ndo_stop`, NETDEV_DOWN), NETDEV_UNREGISTER is raised
+/// in the old namespace, the unicast and multicast lists are flushed
+/// (`dev_uc_flush` / `dev_mc_flush`), the device moves, and NETDEV_REGISTER
+/// is raised in the new one. NARF names and ifindexes are unique across
+/// namespaces, so neither a name clash (-EEXIST) nor an ifindex clash
+/// (re-numbering) can arise. `Err(19)` when `name` is not registered.
+pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    const EINVAL: i32 = 22;
+    let dev = lookup(name).ok_or(19)?;
+    if dev.name == "lo" {
+        return Err(EINVAL);
+    }
+    if dev.net_ns_id == net_ns_id {
+        return Ok(());
+    }
+    // "If device is running close it first."
+    if dev.link_up {
+        let _ = admin::apply_name(name, admin::Change::Link(false));
+    }
+    // "Notify protocols, that we are about to destroy this device."
+    if let Some(closed) = lookup(name) {
+        nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, &closed);
+    }
+    let _ = configure_device(
+        |e| e.name == name,
+        |e| {
+            e.hw_addrs.clear();
+            Ok(())
+        },
+    );
+    if !move_net_ns(name, net_ns_id) {
+        return Err(19);
+    }
+    // "Notify protocols, that a new device appeared."
+    if let Some(moved) = lookup(name) {
+        nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &moved);
+    }
+    Ok(())
+}
+
+/// The namespace switch of [`dev_change_net_namespace`] (and of a released
+/// namespace's devices): ownership, identities, routes and the per-device
+/// state the old namespace held.
+fn move_net_ns(name: &str, net_ns_id: u64) -> bool {
     let _capture = monitor::PUBLISH.lock();
     let mut g = IFACES.lock();
     let Some(entry) = g

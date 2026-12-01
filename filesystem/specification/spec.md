@@ -2276,11 +2276,16 @@ state. The remaining standard `net_class_attrs` identity/state files and the
 complete `statistics/` group read the central interface registry's live
 metadata and counters; no compatibility-only speed, duplex, carrier, or
 zero-filled statistics snapshot is synthesized. Once the network stack's
-`sysfs::install_net_rx_queue_hooks(NetRxQueueHooks { count, show, store })`
-is installed (which re-publishes every device), each device also has
-`queues/rx-<n>/rps_cpus` and `rps_flow_cnt` for `n < count(dev)` (Linux
+`sysfs::install_net_rx_queue_hooks(NetRxQueueHooks { count, show, store,
+added })` is installed (which re-publishes every device), each device also
+has `queues/rx-<n>/rps_cpus` and `rps_flow_cnt` for `n < count(dev)` (Linux
 `rx_queue_default_groups`), read and written through the hooks; a store's
-errno maps to `EPERM`, `ENOMEM`, `ENODEV` or `EINVAL`. Ethernet
+errno maps to `EPERM`, `ENOMEM`, `ENODEV`, `ERANGE`, `EOVERFLOW` or
+`EINVAL`. Each re-publication (`sync_net_iface`) follows the count as
+`net_rx_queue_update_kobjects` does: `rx-<n>` directories past it are
+removed, new ones created with `added(dev, n)` run for each
+(`rx_queue_add_kobject` → `rx_queue_default_mask`); other `queues/`
+entries are not touched. Ethernet
 interfaces have no `dev_t` and therefore no per-interface devfs node (Linux
 also controls them through sockets, ioctl, and rtnetlink); `/dev/net/tun` is
 reserved for a future implemented TUN/TAP backend and is not synthesized as an

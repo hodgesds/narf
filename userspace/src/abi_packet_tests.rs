@@ -3030,3 +3030,147 @@ fn smoke_abi_af_xdp_user_umem_and_mmap_rings() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_af_xdp_user_umem_and_mmap_rings);
+
+/// A `BPF_PROG_TYPE_SOCKET_FILTER` program in NARF's socket-filter context
+/// (word 2 is `__sk_buff.protocol`): keep 20 bytes of IPv4, drop the rest.
+fn ip_snap20_socket_filter() -> [u8; 48] {
+    let mut p = [0u8; 48];
+    let mut put = |i: usize, code: u8, dst: u8, src: u8, off: i16, imm: i32| {
+        let at = i * 8;
+        p[at] = code;
+        p[at + 1] = (src << 4) | dst;
+        p[at + 2..at + 4].copy_from_slice(&off.to_le_bytes());
+        p[at + 4..at + 8].copy_from_slice(&imm.to_le_bytes());
+    };
+    let htons_ip = i32::from(u16::from_ne_bytes(ETH_P_IP.to_be_bytes()));
+    put(0, 0x79, 2, 1, 16, 0); // r2 = ctx->protocol
+    put(1, 0x55, 2, 0, 2, htons_ip); // if r2 != htons(ETH_P_IP) goto drop
+    put(2, 0xb7, 0, 0, 0, 20); // r0 = 20
+    put(3, 0x95, 0, 0, 0, 0); // exit
+    put(4, 0xb7, 0, 0, 0, 0); // drop: r0 = 0
+    put(5, 0x95, 0, 0, 0, 0); // exit
+    p
+}
+
+/// `BPF_PROG_LOAD` of `insns` as program type `prog_type`; the fd.
+fn bpf_load(prog_type: u32, insns: &[u8]) -> Result<u64, &'static str> {
+    let mut attr = [0u8; 144];
+    attr[0..4].copy_from_slice(&prog_type.to_ne_bytes());
+    attr[4..8].copy_from_slice(&((insns.len() / 8) as u32).to_ne_bytes());
+    attr[8..16].copy_from_slice(&(insns.as_ptr() as u64).to_ne_bytes());
+    let license = b"GPL\0";
+    attr[16..24].copy_from_slice(&(license.as_ptr() as u64).to_ne_bytes());
+    match call(Syscall::Bpf.raw(), a2(5, attr.as_ptr() as u64, 144)) {
+        Some(fd) if fd >= 0 => Ok(fd as u64),
+        _ => Err("BPF_PROG_LOAD failed"),
+    }
+}
+
+/// `BPF_PROG_LOAD` of a `BPF_PROG_TYPE_SOCKET_FILTER`, `SO_ATTACH_BPF`
+/// (`sk_attach_bpf`: the fd must name a socket filter — `EBADF` for no fd,
+/// `EINVAL` for another type or a value that is not a u32; the program's
+/// return is the snap length, 0 drops; `SO_DETACH_FILTER` removes it), and
+/// `PACKET_FANOUT_DATA` for an EBPF fanout group (`fanout_set_data_ebpf`).
+/// `BPF_PROG_TEST_RUN` (`bpf_prog_test_run_skb`) runs it from the network
+/// header and returns the frame with a zeroed Ethernet header.
+fn smoke_abi_packet_attach_bpf() -> TestResult {
+    const SO_ATTACH_BPF: u64 = 50;
+    const PACKET_FANOUT_DATA: u64 = 22;
+    const PACKET_FANOUT_EBPF: u16 = 7;
+    with_setup(|| {
+        let ifindex = nic(true)?;
+        let prog = bpf_load(1, &ip_snap20_socket_filter())?;
+        let mut tracing_insns = [0u8; 16];
+        tracing_insns[0] = 0xb7;
+        tracing_insns[8] = 0x95;
+        let tracing = bpf_load(26, &tracing_insns)?;
+        let fd = open_packet(SOCK_DGRAM, ETH_P_ALL)?;
+        bind_ll(fd, ETH_P_ALL, ifindex)?;
+        let attach = |p: u64| setsockopt(fd, SOL_SOCKET, SO_ATTACH_BPF, &(p as u32).to_ne_bytes());
+        expect(
+            attach(tracing) == Some(EINVAL),
+            "a tracing program is EINVAL",
+        )?;
+        expect(attach(9999) == Some(EBADF), "a closed fd is EBADF")?;
+        expect(
+            setsockopt(fd, SOL_SOCKET, SO_ATTACH_BPF, &[0u8; 2]) == Some(EINVAL),
+            "a short value is EINVAL",
+        )?;
+        expect(attach(prog) == Some(0), "attach the socket filter")?;
+        let ip = dhcp_reply(68, 2, 0x5555_0001);
+        inject(&eth([0xff; 6], PEER_MAC, ETH_P_IP, &ip));
+        inject(&eth([0xff; 6], PEER_MAC, ETH_P_ARP, &[0u8; 28]));
+        let mut buf = [0u8; 600];
+        let (r, _, _) = recvfrom(fd, &mut buf, MSG_DONTWAIT);
+        expect(r == Some(20), "the program's return is the snap length")?;
+        expect(
+            buf[..20] == ip[..20],
+            "the kept bytes start at the network header",
+        )?;
+        expect(
+            recvfrom(fd, &mut buf, MSG_DONTWAIT).0 == Some(EAGAIN),
+            "the ARP frame was dropped by the program",
+        )?;
+        expect(
+            setsockopt(fd, SOL_SOCKET, SO_DETACH_FILTER, &0i32.to_ne_bytes()) == Some(0),
+            "detach",
+        )?;
+        expect(
+            setsockopt(fd, SOL_SOCKET, SO_DETACH_FILTER, &0i32.to_ne_bytes()) == Some(ENOENT),
+            "the eBPF filter is gone",
+        )?;
+
+        let member = open_packet(SOCK_RAW, ETH_P_ALL)?;
+        bind_ll(member, ETH_P_ALL, ifindex)?;
+        let args = (0x4242u32) | (u32::from(PACKET_FANOUT_EBPF) << 16);
+        expect(
+            set_int(member, SOL_PACKET, PACKET_FANOUT, args as i32) == Some(0),
+            "join an EBPF fanout group",
+        )?;
+        expect(
+            setsockopt(
+                member,
+                SOL_PACKET,
+                PACKET_FANOUT_DATA,
+                &(tracing as u32).to_ne_bytes(),
+            ) == Some(EINVAL),
+            "PACKET_FANOUT_DATA with a tracing program is EINVAL",
+        )?;
+        expect(
+            setsockopt(
+                member,
+                SOL_PACKET,
+                PACKET_FANOUT_DATA,
+                &(prog as u32).to_ne_bytes(),
+            ) == Some(0),
+            "PACKET_FANOUT_DATA takes the socket filter",
+        )?;
+
+        let frame = eth([0x02, 0, 0, 0, 0, 9], PEER_MAC, ETH_P_IP, &ip);
+        let mut out = alloc::vec![0xaau8; frame.len()];
+        let mut attr = [0u8; 80];
+        attr[0..4].copy_from_slice(&(prog as u32).to_ne_bytes());
+        attr[8..12].copy_from_slice(&(frame.len() as u32).to_ne_bytes());
+        attr[12..16].copy_from_slice(&(out.len() as u32).to_ne_bytes());
+        attr[16..24].copy_from_slice(&(frame.as_ptr() as u64).to_ne_bytes());
+        attr[24..32].copy_from_slice(&(out.as_mut_ptr() as u64).to_ne_bytes());
+        attr[32..36].copy_from_slice(&1u32.to_ne_bytes());
+        let r = call(Syscall::Bpf.raw(), a2(10, attr.as_ptr() as u64, 80));
+        let retval = u32::from_ne_bytes([attr[4], attr[5], attr[6], attr[7]]);
+        expect(
+            r == Some(0) && retval == 20,
+            "BPF_PROG_TEST_RUN ran the socket filter",
+        )?;
+        expect(
+            out[..14] == [0u8; 14] && out[14..] == frame[14..],
+            "the test-run output has a zeroed Ethernet header",
+        )?;
+        close(member);
+        close(fd);
+        close(prog);
+        close(tracing);
+        nic_down();
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/packet", smoke_abi_packet_attach_bpf);
