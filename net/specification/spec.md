@@ -1762,10 +1762,24 @@ history) with the `tp_all` / `tp_huge` / `tp_failed` counts of
 send no ICMP on expiry; the datagram keeps the first fragment's MAC header
 and loses its hash). `FLAG_IGNORE_OUTGOING` keeps an `ETH_P_ALL` group off
 transmitted frames, which also skip the sender's own group. getsockopt
-`PACKET_FANOUT` reads `id | type << 16 | flags << 24`. LINUX-GAP:
-`PACKET_FANOUT_EBPF` groups are created but `PACKET_FANOUT_DATA` for them is
-`EINVAL` (NARF has no `BPF_PROG_TYPE_SOCKET_FILTER` programs); NARF has no
-packet rings, so room is the socket queue's only.
+`PACKET_FANOUT` reads `id | type << 16 | flags << 24`. `EBPF` picks the
+member by the return of the `BPF_PROG_TYPE_SOCKET_FILTER` program given by
+`PACKET_FANOUT_DATA` (`PacketSock::fanout_set_data_ebpf`, a u32 fd;
+`fanout_demux_bpf` runs it from the network header; member 0 without one).
+LINUX-GAP: NARF has no packet rings, so room is the socket queue's only.
+
+Socket filters: `sk->sk_filter` is `raw_sock::SkFilter` — `Classic`
+(`SO_ATTACH_FILTER`, `cbpf`) or `Ebpf(Arc<dyn SkFilterProg>)`
+(`SO_ATTACH_BPF`, `sk_attach_bpf`: a u32 fd naming a
+`BPF_PROG_TYPE_SOCKET_FILTER` program, `EBADF` / `EINVAL` from
+`bpf_prog_get_type`, `EPERM` while `SO_LOCK_FILTER` holds); attaching one
+replaces the other and `SO_DETACH_FILTER` removes either.
+`PacketSock::set_sk_filter`; `run_filter` hands an eBPF program a
+`raw_sock::SkFilterSkb` (`data` from the socket's data offset, protocol,
+packet type, ifindex) and its return is the snap length, 0 dropping.
+LINUX-GAP: other socket families keep an attached filter but do not run it
+on receive (`sk_filter` in `tcp_v4_rcv` / `udp_queue_rcv_skb`), as for
+classic filters.
 
 Monitor capture takes a separate `raw_sock::monitor_receive` path from the
 current `MonitorRxToken` publisher. It uses `ETH_P_802_2`, `PACKET_OTHERHOST`,

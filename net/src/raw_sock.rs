@@ -110,6 +110,36 @@ pub mod errno {
     pub const EOVERFLOW: i32 = 75;
 }
 
+/// What a `BPF_PROG_TYPE_SOCKET_FILTER` program runs on: `skb->data ..
+/// skb->len` as the hook sees it (from the MAC header for a `SOCK_RAW`
+/// packet socket, from the network header for `SOCK_DGRAM` and for a
+/// fanout group's demux), `skb->protocol` (host order), `skb->pkt_type`
+/// and `skb->dev->ifindex`.
+#[derive(Clone, Copy, Debug)]
+pub struct SkFilterSkb<'a> {
+    pub data: &'a [u8],
+    pub protocol: u16,
+    pub pkt_type: u8,
+    pub ifindex: u32,
+}
+
+/// An eBPF socket filter program (`BPF_PROG_TYPE_SOCKET_FILTER`), as
+/// `SO_ATTACH_BPF` and `PACKET_FANOUT_DATA` take it. `narf-bpf` implements
+/// it for its programs; this crate cannot depend on that one.
+pub trait SkFilterProg: Send + Sync + core::fmt::Debug {
+    /// `bpf_prog_run_clear_cb(prog, skb)`: the program's 32-bit return (a
+    /// program that could not run answers 0).
+    fn run(&self, skb: &SkFilterSkb<'_>) -> u32;
+}
+
+/// `sk->sk_filter`: a classic program (`SO_ATTACH_FILTER`) or an eBPF one
+/// (`SO_ATTACH_BPF`).
+#[derive(Clone, Debug)]
+pub enum SkFilter {
+    Classic(Arc<cbpf::Program>),
+    Ebpf(Arc<dyn SkFilterProg>),
+}
+
 /// Readiness bits (`POLLIN` / `POLLOUT` / `POLLERR`).
 pub const POLL_IN: u32 = 0x0001;
 pub const POLL_OUT: u32 = 0x0004;
@@ -249,7 +279,7 @@ struct Inner {
     /// When the hook was last registered ([`next_hook_seq`]): `dev_add_pack`
     /// puts it at the head of its list, so later hooks run first.
     hook_seq: u64,
-    filter: Option<Arc<cbpf::Program>>,
+    filter: Option<SkFilter>,
     queue: VecDeque<PacketRecord>,
     timestamp_queue: VecDeque<PacketRecord>,
     /// `sk_rmem_alloc`.
@@ -495,8 +525,14 @@ impl PacketSock {
         }
     }
 
-    /// Install (or with `None`, remove) the socket filter `run_filter` uses.
+    /// Install (or with `None`, remove) the classic socket filter
+    /// `run_filter` uses.
     pub fn set_filter(&self, filter: Option<Arc<cbpf::Program>>) {
+        self.set_sk_filter(filter.map(SkFilter::Classic));
+    }
+
+    /// Install (or with `None`, remove) `sk->sk_filter`, classic or eBPF.
+    pub fn set_sk_filter(&self, filter: Option<SkFilter>) {
         self.inner.lock().filter = filter;
     }
 
@@ -678,7 +714,16 @@ impl PacketSock {
         };
         let mut snaplen = len;
         if let Some(filter) = &g.filter {
-            let res = cbpf::run(filter, &view) as usize;
+            // `run_filter` → `bpf_prog_run_clear_cb(filter->prog, skb)`.
+            let res = match filter {
+                SkFilter::Classic(prog) => cbpf::run(prog, &view),
+                SkFilter::Ebpf(prog) => prog.run(&SkFilterSkb {
+                    data: &skb.frame[data_off..],
+                    protocol: skb.protocol,
+                    pkt_type: skb.pkt_type,
+                    ifindex: dev.ifindex,
+                }),
+            } as usize;
             if res == 0 {
                 return;
             }
@@ -1180,6 +1225,16 @@ impl Skb<'_> {
         }
         proto
     }
+}
+
+/// [`eth_skb_pkt_type`] for callers outside the crate (`BPF_PROG_TEST_RUN`'s
+/// `eth_type_trans` on the loopback device).
+#[must_use]
+pub fn eth_skb_pkt_type_for(frame: &[u8], dev_addr: [u8; 6], hatype: u16) -> u8 {
+    if frame.len() < 6 {
+        return PACKET_HOST;
+    }
+    eth_skb_pkt_type(frame, dev_addr, hatype)
 }
 
 /// `eth_skb_pkt_type` for a device with address `dev_addr` and type
@@ -1883,6 +1938,8 @@ struct FanoutState {
     sk_ref: u32,
     /// `f->bpf_prog` (CBPF mode).
     prog: Option<Arc<cbpf::Program>>,
+    /// `f->bpf_prog` (EBPF mode).
+    ebpf: Option<Arc<dyn SkFilterProg>>,
 }
 
 impl Fanout {
@@ -2052,11 +2109,16 @@ fn packet_rcv_fanout(
     hook_dev: u32,
     skb: &Skb<'_>,
 ) {
-    let (arr, prog): (Vec<Arc<PacketSock>>, Option<Arc<cbpf::Program>>) = {
+    let (arr, prog, ebpf): (
+        Vec<Arc<PacketSock>>,
+        Option<Arc<cbpf::Program>>,
+        Option<Arc<dyn SkFilterProg>>,
+    ) = {
         let st = f.state.lock();
         (
             st.arr.iter().filter_map(Weak::upgrade).collect(),
             st.prog.clone(),
+            st.ebpf.clone(),
         )
     };
     let num = arr.len();
@@ -2100,7 +2162,21 @@ fn packet_rcv_fanout(
         // `skb_get_queue_mapping`: the recorded RX queue + 1.
         PACKET_FANOUT_QM => usize::from(skb.queue_mapping) % num,
         PACKET_FANOUT_ROLLOVER => fanout_demux_rollover(&arr, skb, 0, false, truesize),
-        PACKET_FANOUT_CBPF | PACKET_FANOUT_EBPF => match &prog {
+        // `fanout_demux_bpf`: the program sees the skb from its network
+        // header, as the hook got it.
+        PACKET_FANOUT_EBPF => match &ebpf {
+            Some(prog) => {
+                let view = SkFilterSkb {
+                    data: &skb.frame[skb.net_off..],
+                    protocol: skb.protocol,
+                    pkt_type: skb.pkt_type,
+                    ifindex: dev.ifindex,
+                };
+                (prog.run(&view) % n) as usize
+            }
+            None => 0,
+        },
+        PACKET_FANOUT_CBPF => match &prog {
             Some(prog) => {
                 let view = cbpf::SkbView {
                     frame: skb.frame,
@@ -2281,6 +2357,21 @@ impl PacketSock {
         match f.kind {
             PACKET_FANOUT_CBPF => {
                 f.state.lock().prog = Some(prog);
+                Ok(())
+            }
+            _ => Err(errno::EINVAL),
+        }
+    }
+
+    /// setsockopt `PACKET_FANOUT_DATA` for a `PACKET_FANOUT_EBPF` group
+    /// (`fanout_set_data_ebpf`, after `bpf_prog_get_type(fd,
+    /// BPF_PROG_TYPE_SOCKET_FILTER)`): the eBPF program that picks the
+    /// member. `-EINVAL` without a group or for another mode.
+    pub fn fanout_set_data_ebpf(&self, prog: Arc<dyn SkFilterProg>) -> Result<(), i32> {
+        let f = self.inner.lock().fanout.clone().ok_or(errno::EINVAL)?;
+        match f.kind {
+            PACKET_FANOUT_EBPF => {
+                f.state.lock().ebpf = Some(prog);
                 Ok(())
             }
             _ => Err(errno::EINVAL),
