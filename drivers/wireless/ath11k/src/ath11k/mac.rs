@@ -1387,17 +1387,22 @@ pub struct DfsEvent {
     pub netdev: bool,
 }
 
-/// One converted `WMI_PDEV_BSS_CHAN_INFO_EVENTID` snapshot. This is held by
-/// the physical runtime rather than an individual vdev because firmware's
-/// counter block belongs to the WCN6855 pdev.
+/// One channel's `ar->survey[]` entry: a converted
+/// `WMI_PDEV_BSS_CHAN_INFO_EVENTID` snapshot or a scan's
+/// `WMI_CHAN_INFO_EVENTID` START_RESP. This is held by the physical runtime
+/// rather than an individual vdev because firmware's counter block belongs
+/// to the WCN6855 pdev.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BssSurvey {
     pub frequency_mhz: u32,
     pub noise_dbm: i8,
     pub time_ms: u64,
     pub time_busy_ms: u64,
-    pub time_rx_ms: u64,
-    pub time_tx_ms: u64,
+    /// `SURVEY_INFO_TIME_RX` / `_TX`: only the operating channel's
+    /// PDEV_BSS_CHAN_INFO carries them; a scan's CHAN_INFO START_RESP
+    /// clears the entry (`memset`) and fills noise, time and busy only.
+    pub time_rx_ms: Option<u64>,
+    pub time_tx_ms: Option<u64>,
 }
 
 /// Deferred `cfg80211_obss_color_collision_notify` input.  mac80211 sends
@@ -4265,10 +4270,11 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     noise_dbm: info.noise_floor as i8,
                     time_ms: info.total_ticks / COUNTER_TICKS_PER_MS,
                     time_busy_ms: info.busy_ticks / COUNTER_TICKS_PER_MS,
-                    time_rx_ms: info.rx_bss_ticks / COUNTER_TICKS_PER_MS,
-                    time_tx_ms: info.tx_ticks / COUNTER_TICKS_PER_MS,
+                    time_rx_ms: Some(info.rx_bss_ticks / COUNTER_TICKS_PER_MS),
+                    time_tx_ms: Some(info.tx_ticks / COUNTER_TICKS_PER_MS),
                 });
             }
+            WmiEvent::ChanInfo(info) => self.chan_info_event(&info),
             // `ar->dfs_block_radar_events` is radio-wide debug state; the
             // runtime records every report once in its `RadarDiagnostics`.
             WmiEvent::DfsRadarDetected(radar) if !self.dp.radar_events_blocked() => {
@@ -4820,6 +4826,39 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             Width::W80 => contains(def.center_freq1, 30),
             Width::W160 => contains(def.center_freq1, 70),
             Width::W80P80 => contains(def.center_freq1, 30) || contains(def.center_freq2, 30),
+        }
+    }
+
+    /// `ath11k_chan_info_event` (wmi.c:7945-8017): the per-channel survey
+    /// a scan reports. END_RESP only closes the report; outside a running
+    /// or aborting scan, or for a frequency that is not one of the wiphy's
+    /// channels (`freq_to_idx` out of `ar->survey`), the event is ignored.
+    /// START_RESP replaces the channel's survey with noise, time and busy
+    /// time; a non-zero `mac_clk_mhz` overrides `IPQ8074_CC_FREQ_HERTZ`.
+    fn chan_info_event(&mut self, info: &ChanInfo) {
+        if info.cmd_flags == WMI_CHAN_INFO_END_RESP {
+            return;
+        }
+        if !matches!(self.scan.state, ScanState::Running | ScanState::Aborting) {
+            return;
+        }
+        if self.wiphy.get(info.freq).is_none() {
+            return;
+        }
+        let ticks_per_ms = if info.mac_clk_mhz != 0 {
+            u64::from(info.mac_clk_mhz) * 1000
+        } else {
+            320_000
+        };
+        if info.cmd_flags == WMI_CHAN_INFO_START_RESP {
+            self.pending.bss_survey.push(BssSurvey {
+                frequency_mhz: info.freq,
+                noise_dbm: info.noise_floor as i8,
+                time_ms: u64::from(info.cycle_count) / ticks_per_ms,
+                time_busy_ms: u64::from(info.rx_clear_count) / ticks_per_ms,
+                time_rx_ms: None,
+                time_tx_ms: None,
+            });
         }
     }
 

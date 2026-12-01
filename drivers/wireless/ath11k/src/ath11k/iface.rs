@@ -3757,8 +3757,8 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
                     in_use: in_use.contains(&frequency_mhz),
                     time_ms: sample.map(|sample| sample.time_ms),
                     time_busy_ms: sample.map(|sample| sample.time_busy_ms),
-                    time_rx_ms: sample.map(|sample| sample.time_rx_ms),
-                    time_tx_ms: sample.map(|sample| sample.time_tx_ms),
+                    time_rx_ms: sample.and_then(|sample| sample.time_rx_ms),
+                    time_tx_ms: sample.and_then(|sample| sample.time_tx_ms),
                 }
             })
             .collect()

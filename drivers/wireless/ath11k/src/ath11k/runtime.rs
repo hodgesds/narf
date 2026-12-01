@@ -2577,6 +2577,8 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 Ok(wmi::WmiEvent::GtkOffloadStatus(event)) => Some(event.vdev_id),
                 Ok(wmi::WmiEvent::WowWakeup(event)) => Some(event.vdev_id),
                 Ok(wmi::WmiEvent::Scan(event)) => Some(event.vdev_id),
+                // `ath11k_mac_get_ar_by_vdev_id`: the scanning vdev's MAC.
+                Ok(wmi::WmiEvent::ChanInfo(event)) => Some(event.vdev_id),
                 Ok(wmi::WmiEvent::Roam(event)) => Some(event.vdev_id),
                 Ok(wmi::WmiEvent::TwtAddDialog(event)) => Some(event.vdev_id),
                 Ok(wmi::WmiEvent::MgmtTxCompl(event)) => self

@@ -396,6 +396,9 @@ pub(super) struct World {
     pub(super) pn: Vec<(u32, bool, bool)>,
     /// `(start, tid, buf_size, ssn)` per ampdu_action.
     pub(super) ampdu: Vec<(bool, u8, u16, u16)>,
+    /// Further WMI events the firmware sends during each scan, after the
+    /// beacons and before COMPLETED (CHAN_INFO, ...).
+    pub(super) scan_events: Vec<Vec<u8>>,
 }
 
 type Shared = Arc<IrqSafeSpinLock<World>>;
@@ -466,6 +469,7 @@ impl World {
                     .unwrap();
                     self.events.push_back(mgmt_rx_event(*ch, *snr, freq, 0, f));
                 }
+                self.events.extend(self.scan_events.iter().cloned());
                 if cfg.scan_completed {
                     self.events.push_back(scan_ev(
                         scan_event::COMPLETED,
@@ -4078,6 +4082,89 @@ fn smoke_ath11k_mac_single_pdev_ignores_event_pdev_id() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_mac_single_pdev_ignores_event_pdev_id
+);
+
+/// `struct wmi_chan_info_event`: err_code, freq, cmd_flags, noise_floor,
+/// rx_clear_count, cycle_count, six unused counters, mac_clk_mhz, vdev_id.
+fn chan_info_ev(freq: u32, flags: u32, noise: i32, rx_clear: u32, cycle: u32, clk: u32) -> Vec<u8> {
+    event(
+        WMI_CHAN_INFO_EVENTID,
+        &[tlv(
+            WMI_TAG_CHAN_INFO_EVENT,
+            &le(&[
+                0,
+                freq,
+                flags,
+                noise as u32,
+                rx_clear,
+                cycle,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                clk,
+                0,
+            ]),
+        )],
+    )
+}
+
+/// `ath11k_chan_info_event` (wmi.c:7945-8017): during a scan, START_RESP
+/// (cmd_flags 0) sets the channel's survey noise, time = cycle_count /
+/// cc and busy = rx_clear_count / cc with cc = IPQ8074_CC_FREQ_HERTZ
+/// (320 000) or mac_clk_mhz * 1000; it carries no RX/TX time. END_RESP
+/// (1), a frequency outside the wiphy, and any report outside a running
+/// scan are ignored.
+fn smoke_ath11k_mac_chan_info_scan_survey() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        let _ = m.take_bss_survey();
+        // No scan running (ATH11K_SCAN_IDLE): "without a scan request".
+        w.lock()
+            .events
+            .push_back(chan_info_ev(2437, 0, -96, 320_000, 640_000, 0));
+        block(m.poll());
+        ensure!(m.take_bss_survey().is_empty(), "idle: ignored");
+        w.lock().scan_events = vec![
+            chan_info_ev(2437, 0, -96, 320_000, 640_000, 0),
+            chan_info_ev(2412, 0, -92, 160_000, 800_000, 80),
+            chan_info_ev(2462, 1, -90, 1, 1, 0),
+            chan_info_ev(4000, 0, -90, 320_000, 640_000, 0),
+        ];
+        ensure!(
+            block(m.hw_scan(&[], &[2412, 2437, 2462], None, false)).is_ok(),
+            "scan"
+        );
+        let got = m.take_bss_survey();
+        ensure!(
+            got == [
+                BssSurvey {
+                    frequency_mhz: 2437,
+                    noise_dbm: -96,
+                    time_ms: 2,
+                    time_busy_ms: 1,
+                    time_rx_ms: None,
+                    time_tx_ms: None,
+                },
+                BssSurvey {
+                    frequency_mhz: 2412,
+                    noise_dbm: -92,
+                    time_ms: 10,
+                    time_busy_ms: 2,
+                    time_rx_ms: None,
+                    time_tx_ms: None,
+                },
+            ],
+            "START_RESP surveys only, mac_clk_mhz override"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_chan_info_scan_survey
 );
 
 fn smoke_ath11k_mac_connect_negatives() -> TestResult {

@@ -5193,6 +5193,46 @@ pub fn decode_pdev_temperature(payload: &[u8]) -> Result<PdevTemperature, WmiErr
     })
 }
 
+/// `WMI_CHAN_INFO_START_RESP` / `_END_RESP` (`cmd_flags`).
+pub const WMI_CHAN_INFO_START_RESP: u32 = 0;
+pub const WMI_CHAN_INFO_END_RESP: u32 = 1;
+
+/// The `struct wmi_chan_info_event` fields `ath11k_chan_info_event` uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChanInfo {
+    pub err_code: u32,
+    pub freq: u32,
+    pub cmd_flags: u32,
+    pub noise_floor: i32,
+    pub rx_clear_count: u32,
+    pub cycle_count: u32,
+    /// Non-zero overrides `ab->cc_freq_hz` (kHz-per-ms ticks ×1000).
+    pub mac_clk_mhz: u32,
+    pub vdev_id: u32,
+}
+
+/// `ath11k_pull_chan_info_ev` (wmi.c): `struct wmi_chan_info_event`
+/// {err_code, freq, cmd_flags, noise_floor, rx_clear_count, cycle_count,
+/// chan_tx_pwr_range, chan_tx_pwr_tp, rx_frame_count,
+/// my_bss_rx_cycle_count, rx_11b_mode_data_duration, tx_frame_cnt,
+/// mac_clk_mhz, vdev_id}; the policy min-len is its 56 bytes. A missing
+/// TLV is `-EPROTO` there.
+pub fn decode_chan_info(payload: &[u8]) -> Result<ChanInfo, WmiError> {
+    let tb = TlvTable::parse(payload)?;
+    let v = tb.need(WMI_TAG_CHAN_INFO_EVENT)?.value;
+    need_len(v, 56, "chan info: short TLV")?;
+    Ok(ChanInfo {
+        err_code: rd32(v, 0),
+        freq: rd32(v, 4),
+        cmd_flags: rd32(v, 8),
+        noise_floor: rd32(v, 12) as i32,
+        rx_clear_count: rd32(v, 16),
+        cycle_count: rd32(v, 20),
+        mac_clk_mhz: rd32(v, 48),
+        vdev_id: rd32(v, 52),
+    })
+}
+
 /// `struct wmi_pdev_ctl_failsafe_chk_event`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CtlFailsafeCheck {
@@ -5458,6 +5498,7 @@ pub enum WmiEvent<'a> {
     Roam(RoamEvent),
     PdevTemperature(PdevTemperature),
     CtlFailsafeCheck(CtlFailsafeCheck),
+    ChanInfo(ChanInfo),
     PdevBssChanInfo(PdevBssChanInfo),
     DfsRadarDetected(DfsRadarDetected),
     ObssColorCollision(ObssColorCollisionEvent),
@@ -5498,6 +5539,7 @@ pub fn decode_event(frame: &[u8]) -> Result<WmiEvent<'_>, WmiError> {
         WMI_PDEV_CTL_FAILSAFE_CHECK_EVENTID => {
             WmiEvent::CtlFailsafeCheck(decode_ctl_failsafe_check(p)?)
         }
+        WMI_CHAN_INFO_EVENTID => WmiEvent::ChanInfo(decode_chan_info(p)?),
         WMI_PDEV_BSS_CHAN_INFO_EVENTID => WmiEvent::PdevBssChanInfo(decode_pdev_bss_chan_info(p)?),
         WMI_PDEV_DFS_RADAR_DETECTION_EVENTID => {
             WmiEvent::DfsRadarDetected(decode_dfs_radar_detected(p)?)

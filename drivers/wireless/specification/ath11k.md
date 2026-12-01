@@ -945,6 +945,11 @@ firmware counters are divided by the target's 320,000 ticks/ms exactly as
 times plus the noise floor.  The ordered runtime worker owns that request;
 the public dump path exposes the most recent complete sample rather than
 blocking a generic-netlink syscall for Linux's three-second WMI wait.
+During a scan, `WMI_CHAN_INFO_EVENTID` START_RESP (`ath11k_chan_info_event`)
+replaces each scanned channel's sample with noise, total and busy time
+(`mac_clk_mhz * 1000` ticks/ms when non-zero, else 320,000) and no RX/TX
+time; END_RESP, reports outside a running/aborting scan and frequencies
+outside the wiphy are ignored.
 `configure_antenna` / `set_antenna` preserve Linux ath11k's
 `cfg_{tx,rx}_chainmask`: an accepted `SET_WIPHY` pair rebuilds local
 HT/VHT/HE stream maps, programs `WMI_PDEV_PARAM_{TX,RX}_CHAIN_MASK` once on
