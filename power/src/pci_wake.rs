@@ -25,6 +25,23 @@ use crate::Power;
 pub(super) static AUTHORITY: IrqSafeSpinLock<Option<Cap<Power, Grant>>> =
     IrqSafeSpinLock::new(None);
 static QUARANTINED: IrqSafeSpinLock<Vec<Owned>> = IrqSafeSpinLock::new(Vec::new());
+/// Armed owners retained for an S5 wake ([`PciWake::keep_armed_through_poweroff`]).
+static POWEROFF_ARMED: IrqSafeSpinLock<Vec<Owned>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Number of wake routes kept armed for power-off.
+pub fn poweroff_armed_count() -> usize {
+    POWEROFF_ARMED.lock().len()
+}
+
+/// Hand every route kept for power-off back (fixtures that did not power
+/// off), each still armed.
+#[cfg(feature = "wake-test")]
+pub fn __test_take_poweroff_armed() -> Vec<PciWake> {
+    core::mem::take(&mut *POWEROFF_ARMED.lock())
+        .into_iter()
+        .map(|owned| PciWake { owned: Some(owned) })
+        .collect()
+}
 static GPE_HITS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -69,6 +86,7 @@ impl SleepState {
             Self::S0Idle => 0,
             Self::S3 => 3,
             Self::S4 => 4,
+            Self::S5 => 5,
         }
     }
 }
@@ -519,6 +537,23 @@ impl PciWake {
 
     pub fn armed(&self) -> bool {
         self.owned.as_ref().is_some_and(|owned| owned.ready)
+    }
+
+    /// Keep an armed route ([`Self::arm`] with [`SleepState::S5`]) live
+    /// through [`crate::system::power_off`]: the owner is retained without
+    /// cleanup, so its PME enable, `_DSW` and GPE lease survive, and the
+    /// lease stays in the wake mask that `acpi_hw_legacy_sleep` enables
+    /// before SLP_EN (Linux: `__pci_enable_wake` in the driver's
+    /// `.shutdown`, then `acpi_power_off_prepare`). A route that is not
+    /// armed is handed back.
+    pub fn keep_armed_through_poweroff(mut self) -> Result<(), Self> {
+        if !self.armed() {
+            return Err(self);
+        }
+        if let Some(owned) = self.owned.take() {
+            POWEROFF_ARMED.lock().push(owned);
+        }
+        Ok(())
     }
 
     /// Retain actual ownership without hardware I/O when a device's power

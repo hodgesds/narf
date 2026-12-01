@@ -198,6 +198,14 @@ fn snapshot_and_write(
     tpm: Option<&TpmAnchor>,
 ) -> Result<(), HibernateError> {
     let mut prealloc = snapshot::preallocate().map_err(HibernateError::Snapshot)?;
+    // `platform_begin` (`acpi_hibernation_begin`): with the ACPI platform
+    // ops (HIBERNATION_PLATFORM), S4 is the ACPI target from the freeze
+    // until `platform_end` after the thaw.
+    let mode = crate::system::default_hibernation_mode();
+    let platform = mode == crate::system::HibernationMode::Platform;
+    let acpi = platform.then(|| {
+        crate::acpi_device_pm::AcpiPmTransition::begin(crate::acpi_device_pm::ACPI_STATE_S4)
+    });
     if !device_pm::freeze_all_devices().ok() {
         device_pm::set_hibernate_recovering(true);
         let _ = device_pm::thaw_all_devices();
@@ -281,6 +289,8 @@ fn snapshot_and_write(
     // Thaw for the write. amdgpu and the like stay frozen while not
     // recovering, as Linux's thaw leaves them.
     let _ = device_pm::thaw_all_devices();
+    // `platform_end`: the image is written with the target back at S0.
+    drop(acpi);
     // The image is written on the boot CPU alone; the others stay stopped
     // until the power-down.
     if let Err(e) = write_image(file, tpm, &prealloc, &record) {
@@ -297,8 +307,10 @@ fn snapshot_and_write(
     // hibernation back (`-EBUSY`), any other failure resumes the devices
     // (`dpm_resume_end(PMSG_RESTORE)`) and falls through to the shutdown
     // power-off, since the image on disk is valid.
-    let mode = crate::system::default_hibernation_mode();
     if crate::system::hibernation_runs_poweroff(mode) {
+        // hibernation_platform_enter: `hibernation_ops->begin` again.
+        let _acpi =
+            crate::acpi_device_pm::AcpiPmTransition::begin(crate::acpi_device_pm::ACPI_STATE_S4);
         let report = device_pm::poweroff_all_devices();
         if !report.ok() {
             if report

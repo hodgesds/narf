@@ -327,3 +327,116 @@ fn native_wake_owner() -> TestResult {
         .map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("power/pci_wake", native_wake_owner);
+
+/// S5 wake route: a `_PRW` reaching S5 admits `SleepState::S5`, `_DSW`
+/// sees (1, 5, 3), and the owner kept for power-off leaves its GPE in the
+/// wake mask that `acpi_hw_legacy_sleep` enables alone before SLP_EN
+/// (Linux: the driver's `.shutdown` arms wake, then
+/// `acpi_power_off_prepare` / `acpi_enter_sleep_state(S5)`).
+fn native_s5_route_stays_armed_through_power_off() -> Result<(), &'static str> {
+    let _restore = Restore {
+        authority: *AUTHORITY.lock(),
+        devices: narf_bus::registry::devices(),
+        sci: narf_acpi::sci_vector(),
+    };
+    // SAFETY: serialized fixture owning namespace and OpRegion tables.
+    let _namespace = unsafe { narf_aml::__test_namespace_scope() };
+    let mut port = b"RP01\x08_ADR\x0c\x00\x00\x01\x00".to_vec();
+    for name in [b"ENAB", b"SLPS", b"DSTA"] {
+        port.push(0x08);
+        port.extend_from_slice(name);
+        port.push(0);
+    }
+    port.extend_from_slice(b"\x08_PRW");
+    port.extend_from_slice(&package(&[0x12], &[2, 0x0a, 70, 0x0a, 5]));
+    let method = b"_DSW\x03\x70\x68ENAB\x70\x69SLPS\x70\x6aDSTA".to_vec();
+    port.extend_from_slice(&package(&[0x14], &method));
+    let port = package(&[0x5b, 0x82], &port);
+    let mut root = b"ZWK0\x08_HID\x0dPNP0A08\x00\x08_SEG\x0b\x32\x7f\x08_BBN\x00".to_vec();
+    root.extend_from_slice(&port);
+    narf_aml::__parse_body_for_test(&package(&[0x5b, 0x82], &root), "\\")
+        .map_err(|_| "S5 AML fixture parse")?;
+    let bridge = Config::new();
+    let endpoint = Config::new();
+    // SAFETY: the owned config windows outlive the scoped ECAM guard.
+    let _ecam = unsafe {
+        narf_bus::ecam::__test_windows(&[
+            (bridge.physical, bridge.pointer, 4096),
+            (endpoint.physical, endpoint.pointer, 4096),
+        ])
+    };
+    bridge.put(0x0c, 1 << 16);
+    bridge.put(0x18, 0x0003_0300);
+    endpoint.put(0x04, 0x0010_0000);
+    endpoint.put(0x34, 0x80);
+    endpoint.put(0x80, 0x4803_0001);
+    endpoint.put(0x84, 0xa55a_0000);
+    let child = device(&endpoint, 3, 0);
+    narf_bus::registry::install(vec![device(&bridge, 0, 1), child]);
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    install_authority(&crate::bootstrap_power_authority()).map_err(|_| "platform grant refused")?;
+    narf_acpi::record_sci_vector(0x67);
+    let mut bytes = [0, 0, 0x20, 0]; // GPE 69 runtime-enabled
+    let block = narf_acpi::GpeBlockInfo {
+        address: 0x700,
+        byte_count: 4,
+        base_gsi: 64,
+        address_space: 1,
+        bit_offset: 0,
+        access_size: 1,
+    };
+    // SAFETY: scoped byte-register model; no live production lease.
+    let registers = unsafe { narf_acpi::gpe_wake::__test_registers(block, &mut bytes) }
+        .map_err(|_| "GPE fixture could not be installed")?;
+    narf_acpi::enable_gpe(69);
+    let mut owner = PciWake::discover(&cap, child).map_err(|_| "S5 route rejected")?;
+    owner
+        .admits(SleepState::S5, WakeState::D3Hot)
+        .map_err(|_| "a _PRW reaching S5 must admit S5")?;
+    owner
+        .arm(SleepState::S5, WakeState::D3Hot)
+        .map_err(|_| "S5 arm failed")?;
+    if value("ENAB")? != 1 || value("SLPS")? != 5 || value("DSTA")? != 3 {
+        return Err("_DSW must see (1, 5, 3) for S5");
+    }
+    if owner.keep_armed_through_poweroff().is_err() || poweroff_armed_count() != 1 {
+        return Err("an armed S5 route must be kept");
+    }
+    // Nothing cleaned up: PME_En, _DSW and the GPE lease all survive.
+    if endpoint.get(0x84) & 0x100 == 0
+        || value("ENAB")? != 1
+        || !narf_acpi::gpe_wake::in_wake_mask(70)
+        || narf_acpi::gpe_wake::in_wake_mask(69)
+    {
+        return Err("the kept route lost its PME, _DSW or wake mask");
+    }
+    // acpi_power_off_prepare's acpi_disable_all_gpes, then
+    // acpi_hw_legacy_sleep's wake-only enable: GPE 70 alone.
+    narf_acpi::gpe_wake::disable_all_gpes();
+    narf_acpi::gpe_wake::enable_all_wakeup_gpes();
+    if registers.byte(2) != 0x40 {
+        return Err("only the kept S5 route's GPE may be enabled before SLP_EN");
+    }
+    narf_acpi::gpe_wake::enable_all_runtime_gpes();
+    let mut kept = __test_take_poweroff_armed();
+    let Some(mut owner) = kept.pop() else {
+        return Err("kept route not retained");
+    };
+    if !owner.armed() || owner.disarm().is_err() || value("ENAB")? != 0 {
+        return Err("a kept route must still clean up when power-off did not happen");
+    }
+    // An unarmed route is handed back.
+    let idle = PciWake::discover(&cap, child).map_err(|_| "idle reprobe failed")?;
+    if idle.keep_armed_through_poweroff().is_ok() || poweroff_armed_count() != 0 {
+        return Err("an unarmed route must not be kept");
+    }
+    drop(owner);
+    drop(registers);
+    Ok(())
+}
+
+fn native_s5_wake_route() -> TestResult {
+    native_s5_route_stays_armed_through_power_off()
+        .map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("power/pci_wake", native_s5_wake_route);

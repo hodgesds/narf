@@ -293,7 +293,7 @@ pub trait AsyncSystemPm: Send + Sync {
     fn prepare_suspend_target(&self, target: SystemSleepState) -> SystemPmFuture<'_>;
     fn resume_from_suspend(&self) -> SystemPmFuture<'_>;
 }
-pub enum SystemSleepState { S0Idle, S3, S4 }
+pub enum SystemSleepState { S0Idle, S3, S4, S5 }   // S5: wake routes kept through power-off
 pub fn register_async_system_pm(name: &str, ops: Arc<dyn AsyncSystemPm>);
 pub async fn prepare_async_system_pm_for(target: SystemSleepState) -> AsyncSystemPmTransition;
 pub async fn suspend_async(cap: &Cap<Power, Invoke>) -> Result<(), SuspendError>;
@@ -523,6 +523,12 @@ normal device generation. `quarantined_count()` exposes the retained failures.
 caller's synchronous Drop cannot settle an outstanding device-power
 transition. It retains the same endpoint/GPE/capability ownership and returns
 no cleanup receipt; it cannot grant a new owner or release the route.
+`keep_armed_through_poweroff(self) -> Result<(), Self>` retains an armed owner
+(typically `arm(SleepState::S5, ..)`, whose `_DSW` sees sleep state 5 and
+which `_PRW` must reach S5 to admit) without cleanup for `power_off`: its PME
+enable, `_DSW` and GPE lease survive, and the lease stays in the wake mask
+`acpi_hw_legacy_sleep` enables alone before SLP_EN. An unarmed owner is handed
+back; `poweroff_armed_count()` reports the kept owners.
 Observed evidence remains attached to the owner through rollback and repeated
 cleanup; only a new arm starts a new observation cycle.
 PME observations are retained independently of the terminal disable result.
@@ -1491,6 +1497,11 @@ namespace device on first use (`_PS0`/`_PR0` power manageable, `_PRx`/`_PSx`
 states, D3cold when `_PR0` and `_PR3` are populated, `_PRW` GPE / sleep
 state / reference-counted power resources sorted by resource order, then
 `_DSW(0,0,0)`) and initializes its power state as `acpi_bus_attach` does.
+`acpi_target_system_state()` is S3 while `suspend` runs its device phases
+(x86_64, `acpi_suspend_begin` … `acpi_pm_end`), S4 during a platform-mode
+hibernation's freeze/snapshot/thaw and again for its poweroff phase
+(`acpi_hibernation_begin`, `hibernation_platform_enter`), and S0 otherwise
+(s2idle and power-off included, as in Linux).
 Not modelled: runtime-PM
 interplay, PTM, the PME poll list, platform D-states (D3cold enters
 D3hot), `pci_dev_wait`, bridges' `skip_bus_pm`, `pci_restore_bars`, and
@@ -1503,8 +1514,13 @@ pub fn reboot() -> !;
 pub fn power_off() -> !;
 ```
 
-On x86_64, `power_off` evaluates `\_S5_` and writes the firmware-provided
-SLP_TYPa/b values to PM1 control with SLP_EN. Sleep types are opaque
+On x86_64, `power_off` runs `acpi_power_off_prepare` after the device
+shutdown (`acpi_enable_wakeup_devices(S5)`: the wake mask of every ACPI device
+whose wakeup power a driver prepared and whose `_PRW` reaches S5; `\_PTS(5)`;
+`\_SST(0)`; every GPE disabled), then `acpi_power_off`: interrupts off and
+`acpi_hw_legacy_sleep` (WAK_STS and all status cleared, only the wake GPEs
+enabled, then SLP_TYP and SLP_TYP | SLP_EN). It evaluates `\_S5_` and writes the
+firmware-provided SLP_TYPa/b values to PM1 control. Sleep types are opaque
 platform encodings: `(0, 0)` is valid and must not be replaced merely because
 it is zero. A legacy `(5, 0)` fallback is used only when `_S5` cannot be
 evaluated. PM1 writes preserve every non-sleep control bit. On aarch64,

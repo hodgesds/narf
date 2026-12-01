@@ -172,6 +172,11 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
         PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
         return Err(error.into());
     }
+    // acpi_suspend_begin: ACPI S3 is the target while the devices suspend
+    // (PCI chooses D-states and arms wake for it) until acpi_pm_end.
+    #[cfg(target_arch = "x86_64")]
+    let _acpi =
+        crate::acpi_device_pm::AcpiPmTransition::begin(crate::acpi_device_pm::ACPI_STATE_S3);
     PHASE.store(SuspendPhase::QuiescingDrivers as u8, Ordering::Release);
     // Finish the fan-out so every driver gets a chance to quiesce, but never
     // power off with an outstanding DMA/mailbox transaction. Roll back partial

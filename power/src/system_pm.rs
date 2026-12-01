@@ -41,6 +41,13 @@ pub enum SystemSleepState {
     /// image write: either way the device may have lost power and must be
     /// rebuilt from what preparation saved. No coordinator enters S4 yet.
     S4,
+    /// Soft power-off (`ACPI_STATE_S5`): the target of a wake route that
+    /// stays armed through [`crate::system::power_off`]
+    /// (`crate::pci_wake::PciWake::keep_armed_through_poweroff`). Power is
+    /// lost as in S4, but nothing is resumed: the next boot starts fresh.
+    /// No coordinator prepares asynchronous system PM for it (Linux's
+    /// `kernel_power_off` runs `device_shutdown`, not the sleep callbacks).
+    S5,
 }
 
 /// A driver phase that must run outside the interrupt-gated
