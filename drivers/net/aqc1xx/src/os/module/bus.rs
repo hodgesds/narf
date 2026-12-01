@@ -183,7 +183,13 @@ pub mod narf_io {
 
         /// The buffer of kernel frame `handle` of device `dev`: `len` bytes
         /// at CPU address `cpu`, device address `bus` (the frame record).
-        pub(crate) fn kernel_frame(dev: u64, handle: u64, cpu: usize, bus: u64, len: usize) -> Self {
+        pub(crate) fn kernel_frame(
+            dev: u64,
+            handle: u64,
+            cpu: usize,
+            bus: u64,
+            len: usize,
+        ) -> Self {
             Self {
                 dev,
                 handle,

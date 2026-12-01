@@ -569,19 +569,24 @@ fn smoke_kabi_macsec_offload_through_channel() -> TestResult {
         )
         .is_ok();
     let stats = dev.tx_sa_stats(0);
+    // Each `MACSEC_SEEN` read is its own statement: a guard taken inside the
+    // `checks` initializer would live to the end of that `let` and the next
+    // `MACSEC_SEEN.lock()` in it would spin forever.
+    let saw_add_secy = MACSEC_SEEN
+        .lock()
+        .iter()
+        .any(|s| s.0 == macsec_abi::MACSEC_OP_ADD_SECY && s.2 == sci);
+    let saw_add_txsa = MACSEC_SEEN
+        .lock()
+        .iter()
+        .any(|s| s.0 == macsec_abi::MACSEC_OP_ADD_TXSA && s.3 == 16 && s.1 == live);
     let checks = [
         set[0],
         set[1],
         live != 0,
-        MACSEC_SEEN
-            .lock()
-            .iter()
-            .any(|s| s.0 == macsec_abi::MACSEC_OP_ADD_SECY && s.2 == sci),
+        saw_add_secy,
         added,
-        MACSEC_SEEN
-            .lock()
-            .iter()
-            .any(|s| s.0 == macsec_abi::MACSEC_OP_ADD_TXSA && s.3 == 16 && s.1 == live),
+        saw_add_txsa,
         stats.is_ok_and(|s| s.out_pkts_protected == 5 && s.out_pkts_encrypted == 6),
         secy_state(OWNER, TOKEN, live) & macsec_abi::SECY_DEAD == 0,
         secy_state(OWNER + 1, TOKEN, live) == macsec_abi::SECY_DEAD,
@@ -601,11 +606,11 @@ fn smoke_kabi_macsec_offload_through_channel() -> TestResult {
             .is_some_and(|sa| !sa.active()),
     ];
     drop(dev);
-    let dead = secy_state(OWNER, TOKEN, live) == macsec_abi::SECY_DEAD
-        && MACSEC_SEEN
-            .lock()
-            .iter()
-            .any(|s| s.0 == macsec_abi::MACSEC_OP_DEL_SECY);
+    let saw_del_secy = MACSEC_SEEN
+        .lock()
+        .iter()
+        .any(|s| s.0 == macsec_abi::MACSEC_OP_DEL_SECY);
+    let dead = secy_state(OWNER, TOKEN, live) == macsec_abi::SECY_DEAD && saw_del_secy;
     let cleared =
         clear_offload(OWNER, TOKEN, ifindex) == 0 && clear_offload(OWNER, TOKEN, ifindex) == ENOENT;
     narf_bus::driver_match::__remove_module_device_for_test(TOKEN);

@@ -548,6 +548,9 @@ impl PciWake {
     /// before SLP_EN (Linux: `__pci_enable_wake` in the driver's
     /// `.shutdown`, then `acpi_power_off_prepare`). A route that is not
     /// armed is handed back.
+    // A refused hand-over gives the arming back by value (once, at power-off),
+    // so the caller keeps ownership; boxing would allocate on that path.
+    #[allow(clippy::result_large_err)]
     pub fn keep_armed_through_poweroff(mut self) -> Result<(), Self> {
         if !self.armed() {
             return Err(self);

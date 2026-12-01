@@ -1290,7 +1290,7 @@ impl BpfProg {
             return self.run_atomic_inner_with_region(ctx, 2, Some(&mut **hard), None);
         }
         let len = hard.len() as u64;
-        let (outcome, final_ctx) = self.run_xdp_buff_interp(ctx, &mut **hard, frags)?;
+        let (outcome, final_ctx) = self.run_xdp_buff_interp(ctx, hard, frags)?;
         if let Outcome::Returned(_) = outcome {
             let (d, e) = (final_ctx[0], final_ctx[1]);
             // The intrinsics only move these within the buffer.
