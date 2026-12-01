@@ -1413,6 +1413,15 @@ impl RtlNic {
     /// separate drivers). Pause capabilities need phylink,
     /// which NARF does not have; PCIe read-request size is
     /// never programmed in-tree.
+    /// `rtl_jumbo_config`'s `pcie_set_readrq(tp->pci_dev, readrq)`
+    /// (r8169_main.c:2622-2655): 4096 bytes, or 512 with a jumbo MTU on
+    /// VER_17..26, on every GMII-capable (all 8168) PCIe chip.
+    fn program_readrq(&self, jumbo: bool) {
+        if let Some((cap, device)) = &self.bus {
+            let _ = narf_bus::pci_express::set_readrq(cap, device, readrq_for(self.ver(), jumbo));
+        }
+    }
+
     fn program_mtu(&self, program: crate::features::MtuProgram) {
         // SAFETY: probe-time controller owns the BAR exclusively;
         // the hook runs on that same controller.
@@ -1429,6 +1438,7 @@ impl RtlNic {
             }
             self.mmio.write8(REG_9346CR, EEM_NORMAL);
         }
+        self.program_readrq(program.jumbo);
         // "Chip doesn't support pause in jumbo mode": withdraw Pause /
         // Asym_Pause and restart autoneg (rtl_jumbo_config,
         // r8169_main.c:2652-2661). Linux never re-adds them.
@@ -1662,6 +1672,8 @@ impl RtlNic {
         let cfg = self.hw_start_cfg();
         // SAFETY: as above; the rings named in `cfg` are primed.
         unsafe { crate::rtl8168::mac::hw_start(&mut regs, &cfg) }.await;
+        // rtl_hw_start → rtl_jumbo_config → pcie_set_readrq.
+        self.program_readrq(cfg.mtu > 1500);
         crate::publish::publish_link(self.ifname(), r8169_link_sample(self.phy_status()));
         Ok(())
     }
@@ -2040,6 +2052,16 @@ fn pci_function(device: &BusDevice) -> u32 {
     match device.addr {
         narf_bus::BusAddr::Pcie(a) => a.function as u32,
         narf_bus::BusAddr::Mmio(_) => 0,
+    }
+}
+
+/// The Max_Read_Request_Size `rtl_jumbo_config` asks for: 512 bytes
+/// with a jumbo MTU on VER_17..26, 4096 otherwise (r8169_main.c:2625).
+const fn readrq_for(ver: u32, jumbo: bool) -> u32 {
+    if jumbo && ver >= 17 && ver <= 26 {
+        512
+    } else {
+        4096
     }
 }
 
@@ -3104,6 +3126,28 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_irq_type_order);
+
+    fn smoke_r8169_readrq_policy() -> TestResult {
+        // rtl_jumbo_config: readrq = 4096, or 512 when jumbo on
+        // VER_17..26 (r8169_main.c:2625-2629).
+        if super::readrq_for(51, false) != 4096 || super::readrq_for(51, true) != 4096 {
+            return TestResult::Fail("VER_51 MRRS must be 4096 at every MTU");
+        }
+        if super::readrq_for(17, true) != 512 || super::readrq_for(26, true) != 512 {
+            return TestResult::Fail("VER_17..26 jumbo MRRS must be 512");
+        }
+        if super::readrq_for(26, false) != 4096 || super::readrq_for(28, true) != 4096 {
+            return TestResult::Fail("MRRS 512 must apply to jumbo VER_17..26 only");
+        }
+        // The encoding Linux writes for those sizes.
+        if narf_bus::pci_express::readrq_field(4096) != Some(0x5000)
+            || narf_bus::pci_express::readrq_field(512) != Some(0x2000)
+        {
+            return TestResult::Fail("MRRS encoding mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_readrq_policy);
 
     /// Hand RX slot `slot` back to the host with `status` (OWN clear)
     /// and `len` payload bytes `0, 1, 2, ...` in its buffer.

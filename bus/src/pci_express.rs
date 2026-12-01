@@ -228,6 +228,61 @@ pub fn clear_and_set_link_control(
     Ok(cur)
 }
 
+/// Max_Read_Request_Size field of Device Control (bits 14:12) — Linux
+/// `PCI_EXP_DEVCTL_READRQ`.
+pub const DEVCTL_READRQ: u16 = 0x7000;
+
+/// Read-modify-write Device Control (PCIe cap + 0x08): clear `clear`,
+/// then set `set`. Returns the value *before* the write — Linux
+/// `pcie_capability_clear_and_set_word(dev, PCI_EXP_DEVCTL, clear,
+/// set)`. Unlike [`set_device_control`] (OR only) this can lower a
+/// field, e.g. the Max_Read_Request_Size encoding.
+pub fn clear_and_set_device_control(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    clear: u16,
+    set: u16,
+) -> Result<u16, PcieCapError> {
+    cap.check_live()?;
+    let cfg_phys = pcie_cfg_phys(device)?;
+    // SAFETY: cap-list walker bounded.
+    let off = unsafe { pci_cap::find_cap(device, PCIE_CAP_ID) }
+        .map_err(|_| PcieCapError::NotPcie)?
+        .ok_or(PcieCapError::NotExpress)?;
+    // SAFETY: off + 0x8 < 0x100; aligned 16-bit access.
+    let cur = unsafe { cfg_read16(cfg_phys, off + 0x8) };
+    // SAFETY: same window.
+    unsafe {
+        cfg_write16(cfg_phys, off + 0x8, link_control_update(cur, clear, set));
+    }
+    Ok(cur)
+}
+
+/// The Device Control `READRQ` field value Linux's `pcie_set_readrq`
+/// (drivers/pci/pci.c) programs for a request size of `rq` bytes:
+/// `(ffs(rq) - 8) << 12`, or `None` (Linux `-EINVAL`) unless `rq` is a
+/// power of two in 128..=4096. (The `PCIE_BUS_PERFORMANCE` MPS clamp and
+/// the `no_inc_mrrs` host-bridge check are Linux bus-policy options NARF
+/// does not have.)
+pub const fn readrq_field(rq: u32) -> Option<u16> {
+    if rq < 128 || rq > 4096 || !rq.is_power_of_two() {
+        return None;
+    }
+    Some(((rq.trailing_zeros() - 7) as u16) << 12)
+}
+
+/// `pcie_set_readrq`: program Max_Read_Request_Size to `rq` bytes.
+/// `Err(None)` for an invalid size (Linux `-EINVAL`); otherwise the
+/// [`clear_and_set_device_control`] result.
+pub fn set_readrq(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    rq: u32,
+) -> Result<u16, Option<PcieCapError>> {
+    let field = readrq_field(rq).ok_or(None)?;
+    clear_and_set_device_control(cap, device, DEVCTL_READRQ, field).map_err(Some)
+}
+
 /// Pure half of [`clear_and_set_link_control`].
 pub const fn link_control_update(cur: u16, clear: u16, set: u16) -> u16 {
     (cur & !clear) | set
