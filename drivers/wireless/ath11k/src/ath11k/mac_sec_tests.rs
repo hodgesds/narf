@@ -1368,3 +1368,47 @@ kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_sec_disable_key_lengths
 );
+
+/// The autoconnect's BSS choice for a PMK (`ath11k.ssid=` +
+/// `ath11k.psk=`): RSN (WPA2) and WPA1 BSSes alike, the strongest wins —
+/// wpa_supplicant's default `proto=WPA RSN` network matches either
+/// (`wpa_supplicant_ssid_bss_match`) and ranks WPA-capable BSSes together
+/// (`wpa_scan_result_compar`); WEP, WPA3-only and Open stay out, and a
+/// WPA1 BSS is not picked without a key.
+fn smoke_ath11k_sec_autoconnect_picks_wpa1() -> TestResult {
+    use narf_wireless::scan::BssSecurity;
+    use narf_wireless::BssInfo;
+    run(|| {
+        let b = |last: u8, rssi: i8, security: BssSecurity| BssInfo {
+            bssid: [2, 0, 0, 0, 0, last],
+            ssid: SSID.to_vec(),
+            frequency_mhz: 2437,
+            channel: 6,
+            rssi,
+            security,
+        };
+        let pick = |list: &[BssInfo], key: bool| {
+            super::super::autoconnect::pick(list, SSID, key).map(|x| x.bssid[5])
+        };
+        let list = [
+            b(1, -70, BssSecurity::Wpa2),
+            b(2, -40, BssSecurity::Wpa),
+            b(3, -20, BssSecurity::Wep),
+            b(4, -10, BssSecurity::Wpa3),
+        ];
+        ensure!(pick(&list, true) == Some(2), "stronger WPA1 over WPA2");
+        ensure!(pick(&list[..1], true) == Some(1), "WPA2 alone");
+        ensure!(
+            pick(&list[2..], true).is_none(),
+            "WEP / WPA3-only refused for a PMK"
+        );
+        ensure!(pick(&list[1..2], false).is_none(), "WPA1 needs a key");
+        let open = [b(5, -60, BssSecurity::Open), b(2, -40, BssSecurity::Wpa)];
+        ensure!(pick(&open, false) == Some(5), "Open without a key");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_sec_autoconnect_picks_wpa1
+);

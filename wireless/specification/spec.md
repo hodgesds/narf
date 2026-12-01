@@ -1579,8 +1579,11 @@ the state becomes active.
 For nl80211 scans, a nonempty nested SSID list requests active scanning;
 empty SSID entries are wildcard probes and can coexist with directed SSIDs.
 `CONNECT` accepts an SSID with optional BSSID/frequency constraints. It selects
-the strongest matching Open/WPA2 BSS from the cache, or performs a bounded
-scan first, rechecking the request's authority before association.
+the strongest matching BSS from the cache — Open for no key; for a PSK an RSN
+(WPA2) or WPA1 BSS, as wpa_supplicant's default `proto=WPA RSN` network matches
+either (`wpa_supplicant_ssid_bss_match`; cfg80211's own lookup checks only the
+privacy bit); WPA3 for SAE — or performs a bounded scan first, rechecking the
+request's authority before association.
 
 ### 3.2 Wireless Capabilities
 

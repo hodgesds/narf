@@ -175,12 +175,15 @@ pub fn parse_with(
 }
 
 /// The strongest BSS advertising `ssid` with the security the key
-/// fits (WPA2 for a PMK, Open without one).
+/// fits: for a PMK an RSN (WPA2) or WPA1 BSS — wpa_supplicant's default
+/// network block has `proto=WPA RSN`, and `wpa_supplicant_ssid_bss_match`
+/// accepts a PSK BSS by either element, ranking WPA-capable BSSes alike
+/// (`wpa_scan_result_compar`) — Open without one.
 pub fn pick(bss: &[BssInfo], ssid: &[u8], wpa2: bool) -> Option<BssInfo> {
     bss.iter()
         .filter(|b| b.ssid == ssid)
         .filter(|b| match b.security {
-            BssSecurity::Wpa2 => wpa2,
+            BssSecurity::Wpa2 | BssSecurity::Wpa => wpa2,
             BssSecurity::Open => !wpa2,
             _ => false,
         })

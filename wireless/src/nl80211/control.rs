@@ -4963,7 +4963,15 @@ fn select_bss<'a>(
                 && frequency_mhz.is_none_or(|freq| freq == b.frequency_mhz)
                 && match akm {
                     Akm::Open => matches!(b.security, crate::scan::BssSecurity::Open),
-                    Akm::Psk => matches!(b.security, crate::scan::BssSecurity::Wpa2),
+                    // wpa_supplicant's default network block is
+                    // `proto=WPA RSN`: `wpa_supplicant_ssid_bss_match`
+                    // takes a PSK BSS by its RSN or its WPA1 element, and
+                    // cfg80211's CONNECT itself only matches the privacy
+                    // bit (`cfg80211_get_bss(.., IEEE80211_PRIVACY(..))`).
+                    Akm::Psk => matches!(
+                        b.security,
+                        crate::scan::BssSecurity::Wpa2 | crate::scan::BssSecurity::Wpa
+                    ),
                     Akm::Sae => matches!(b.security, crate::scan::BssSecurity::Wpa3),
                     Akm::Rsn => !matches!(b.security, crate::scan::BssSecurity::Open),
                 }

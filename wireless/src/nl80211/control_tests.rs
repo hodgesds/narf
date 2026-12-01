@@ -677,6 +677,31 @@ fn smoke_nl80211_active_scan_and_ssid_connect() -> TestResult {
     {
         return TestResult::Fail("connect selection ignored security/BSSID/channel filters");
     }
+    // WPA1 (vendor element only): a PSK connect selects it, as
+    // wpa_supplicant's default `proto=WPA RSN` network does; WEP / WPA3
+    // stay out of a PSK connect and WPA1 out of SAE / Open ones.
+    let mut wpa1 = list[0].clone();
+    wpa1.bssid = [8; 6];
+    wpa1.rssi = -20;
+    wpa1.security = crate::scan::BssSecurity::Wpa;
+    let mut wep = wpa1.clone();
+    wep.bssid = [10; 6];
+    wep.rssi = -5;
+    wep.security = crate::scan::BssSecurity::Wep;
+    let mut wpa3 = wep.clone();
+    wpa3.bssid = [12; 6];
+    wpa3.security = crate::scan::BssSecurity::Wpa3;
+    let mixed = [list[1].clone(), wpa1, wep, wpa3];
+    let pick2 = |akm| select_bss(mixed.iter(), b"home", None, None, akm).map(|b| b.bssid);
+    if pick2(Akm::Psk) != Some([8; 6]) {
+        return TestResult::Fail("PSK connect did not select the stronger WPA1 BSS");
+    }
+    if select_bss(mixed[1..2].iter(), b"home", None, None, Akm::Sae).is_some()
+        || select_bss(mixed[1..2].iter(), b"home", None, None, Akm::Open).is_some()
+        || select_bss(mixed[2..].iter(), b"home", None, None, Akm::Psk).is_some()
+    {
+        return TestResult::Fail("WPA1 / WEP / WPA3 crossed the PSK / SAE / Open filters");
+    }
     TestResult::Pass
 }
 kernel_test_in!(
