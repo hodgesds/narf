@@ -1318,6 +1318,76 @@ kernel_test_in!(
     smoke_bridge_uevents_and_late_cooling_hand_off
 );
 
+/// Linux `hwmon_notify_event`: the attribute name comes from the type's
+/// template and `hwmon_attr_base` (`temp1_alarm`, `in0_input`, `pwm2`, a
+/// chip attribute without a number), an unknown device or an attribute past
+/// the template table is -EINVAL, and a published device gets a KOBJ_CHANGE
+/// uevent with `NAME=<attribute>` (a device the bridge has not published
+/// yet has no node to notify).
+fn smoke_bridge_notify_event_change_uevent() -> TestResult {
+    use crate::notify::{hwmon_attr_name, hwmon_notify_event, HwmonSensorType as T};
+    use crate::registry::{self, HwmonId};
+    use alloc::sync::Arc;
+    use narf_filesystem::uevent::{UeventAction, UeventReader};
+    let names = [
+        (hwmon_attr_name(T::Temp, 13, 0), Some("temp1_alarm")),
+        (hwmon_attr_name(T::Temp, 1, 2), Some("temp3_input")),
+        (hwmon_attr_name(T::In, 1, 0), Some("in0_input")),
+        (hwmon_attr_name(T::Pwm, 0, 1), Some("pwm2")),
+        (hwmon_attr_name(T::Chip, 6, 5), Some("alarms")),
+        (
+            hwmon_attr_name(T::Intrusion, 0, 0),
+            Some("intrusion0_alarm"),
+        ),
+        (hwmon_attr_name(T::Fan, 13, 0), None),
+    ];
+    if names.iter().any(|(got, want)| got.as_deref() != *want) {
+        return TestResult::Fail("hwmon attribute names are not Linux's templates");
+    }
+    narf_filesystem::sysfs::__reset_for_test();
+    registry::__reset_devices_for_test();
+    let mut events = UeventReader::new();
+    let id = registry::register_device(Arc::new(FakeTempDevice {
+        name: "fakenotify",
+        tdie: Some(40_000),
+        tpackage: None,
+    }));
+    let early = hwmon_notify_event(id, T::Temp, 13, 0);
+    let early_events = events.drain(8);
+    crate::sysfs_bridge::populate_hwmon_class();
+    let _ = events.drain(8);
+    let ok = hwmon_notify_event(id, T::Temp, 13, 0);
+    let changed = events.drain(8);
+    let unknown = hwmon_notify_event(HwmonId(9), T::Temp, 13, 0);
+    let past = hwmon_notify_event(id, T::Temp, 28, 0);
+    let none = events.drain(8);
+    registry::__reset_devices_for_test();
+    if early != Ok(()) || !early_events.is_empty() {
+        return TestResult::Fail("an unpublished device emitted a change uevent");
+    }
+    if ok != Ok(())
+        || changed.len() != 1
+        || changed[0].action != UeventAction::Change
+        || changed[0].devpath != "/class/hwmon/hwmon0"
+        || changed[0].subsystem != "hwmon"
+        || changed[0]
+            .extras
+            .first()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            != Some(("NAME", "temp1_alarm"))
+    {
+        return TestResult::Fail("hwmon_notify_event did not emit KOBJ_CHANGE NAME=temp1_alarm");
+    }
+    if unknown != Err(22) || past != Err(22) || !none.is_empty() {
+        return TestResult::Fail("hwmon_notify_event accepted a bad device or attribute");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/hwmon/bridge",
+    smoke_bridge_notify_event_change_uevent
+);
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod dell_smm_tests {
     use crate::dell_smm::{DellSmm, SMM_MOCK};

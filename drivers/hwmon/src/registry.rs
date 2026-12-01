@@ -143,6 +143,15 @@ pub fn sensors() -> Vec<RegisteredSensor> {
         .collect()
 }
 
+/// The live device registered under `id`.
+pub fn device(id: HwmonId) -> Option<Device> {
+    DEVICE_REGISTRY
+        .lock()
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, d)| d.clone())
+}
+
 /// Returns clones of all live device Arcs, in registration order.
 ///
 /// The registry lock is held only for the duration of the clone.

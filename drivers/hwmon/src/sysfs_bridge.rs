@@ -207,6 +207,14 @@ pub(crate) fn publish_device(id: HwmonId, dev: Arc<dyn HwmonDevice + Send + Sync
     populate_one_device(class_register("hwmon"), id.0 as usize, dev);
 }
 
+/// The published `hwmon<id>` node, if the bridge made one.
+pub(crate) fn device_kobject(id: HwmonId) -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+    narf_filesystem::sysfs::sysfs_root()
+        .get_child("class")?
+        .get_child("hwmon")?
+        .get_child(&format!("hwmon{}", id.0))
+}
+
 /// Linux `hwmon_device_unregister` → `device_unregister` → `device_del`:
 /// the KOBJ_REMOVE uevent, then the `hwmon<id>` node goes (its attribute
 /// closures, and with them the device references they hold, go with it).

@@ -548,9 +548,14 @@ registration), KOBJ_REMOVE before `unregister_device` removes it
 controllable fan as a `narf_power::thermal::CoolingDevice`; a device
 registered after it hands its fans over at registration, and
 `unregister_device` takes them back (`unregister_cooling_device`, Linux
-`thermal_cooling_device_unregister`). Not modelled: `hwmon_notify_event`
-(KOBJ_CHANGE `NAME=<attr>`) and the OF thermal zones of
-`hwmon_thermal_register_sensors`.
+`thermal_cooling_device_unregister`).
+`notify::hwmon_notify_event(HwmonId, HwmonSensorType, attr, channel)` is
+Linux `hwmon_notify_event`: the attribute is the type's template
+(`attr` is the `hwmon_<type>_*` index, numbered from `hwmon_attr_base`),
+-EINVAL for an unknown device or attribute; a published node gets
+`sysfs_notify` on the attribute and a KOBJ_CHANGE uevent with
+`NAME=<attribute>` (`filesystem::sysfs::kobject_emit_uevent_env`). Not
+modelled: the OF thermal zones of `hwmon_thermal_register_sensors`.
 
 ## 4. ABI versioning
 

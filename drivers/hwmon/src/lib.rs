@@ -31,6 +31,7 @@ pub mod it87;
 pub mod jc42;
 pub mod k10temp;
 pub mod nct6775;
+pub mod notify;
 pub mod power_providers;
 pub mod registry;
 pub mod spd5118;

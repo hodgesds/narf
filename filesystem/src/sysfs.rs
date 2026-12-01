@@ -945,6 +945,14 @@ pub fn kobject_emit_uevent(kobj: &Kobject, action: UeventAction) {
     kobject_emit_uevent_synth(kobj, action, None);
 }
 
+/// Linux `kobject_uevent_env(kobj, action, envp_ext)`: [`kobject_emit_uevent`]
+/// with extra `KEY=VALUE` variables, added before the device's own (as
+/// `envp_ext` precedes `uevent_ops->uevent`), e.g. `hwmon_notify_event`'s
+/// `NAME=<attribute>` on a KOBJ_CHANGE.
+pub fn kobject_emit_uevent_env(kobj: &Kobject, action: UeventAction, env: &[(&str, &str)]) {
+    kobject_emit_uevent_extra(kobj, action, None, env);
+}
+
 /// Like [`kobject_emit_uevent`] but folds a synthetic-event `SYNTH_UUID` into
 /// the broadcast when the triggering write carried one (see
 /// [`uevent_synth_uuid_from_write`]).
@@ -952,6 +960,15 @@ pub(crate) fn kobject_emit_uevent_synth(
     kobj: &Kobject,
     action: UeventAction,
     synth_uuid: Option<&str>,
+) {
+    kobject_emit_uevent_extra(kobj, action, synth_uuid, &[]);
+}
+
+fn kobject_emit_uevent_extra(
+    kobj: &Kobject,
+    action: UeventAction,
+    synth_uuid: Option<&str>,
+    env: &[(&str, &str)],
 ) {
     // DEVPATH is relative to the sysfs mount: udev/udevd read `/sys$DEVPATH`,
     // so it must NOT carry the `/sys` prefix (else they look up
@@ -981,7 +998,10 @@ pub(crate) fn kobject_emit_uevent_synth(
     // the broadcast as extras, so udevd + the input_id builtin get the
     // full property set without re-reading sysfs. Drop the mandatory trio
     // (we set those from the env) to avoid duplicates.
-    let mut extras: alloc::vec::Vec<(String, String)> = alloc::vec::Vec::new();
+    let mut extras: alloc::vec::Vec<(String, String)> = env
+        .iter()
+        .map(|(k, v)| (String::from(*k), String::from(*v)))
+        .collect();
     if let Some(text) = kobj.attr_show("uevent") {
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
