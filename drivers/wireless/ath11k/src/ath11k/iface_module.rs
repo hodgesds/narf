@@ -166,8 +166,9 @@ pub struct ModuleNetdev {
     /// `wdev->ps` as nl80211 last set it (`SET_POWER_SAVE`); on by default
     /// (`WIPHY_FLAG_PS_ON_BY_DEFAULT`). A rebuilt MAC starts from it.
     power_save: AtomicBool,
-    /// The last scan's networks, for a `CONNECT` without a BSSID.
-    last_scan: IrqSafeSpinLock<Vec<BssInfo>>,
+    /// The last scan's networks and when it completed (monotonic ms), for
+    /// a `CONNECT` without a BSSID.
+    last_scan: IrqSafeSpinLock<(Vec<BssInfo>, u64)>,
 }
 
 /// The one radio (WCN6855 has one pdev). Callbacks find it here.
@@ -326,7 +327,8 @@ impl ModuleNetdev {
         };
         lease.complete();
         if let Ok(list) = &result {
-            *self.last_scan.lock() = list.clone();
+            let now = platform::time::monotonic_ns() / 1_000_000;
+            *self.last_scan.lock() = (list.clone(), now);
         }
         result
     }
@@ -385,31 +387,81 @@ impl ModuleNetdev {
         r
     }
 
-    /// A `CONNECT` that left the BSS to the driver (all-zero BSSID): the
-    /// strongest matching network of the last scan
-    /// (`cfg80211_get_bss` in `cfg80211_sme_get_conn_ies`).
-    fn resolve_bss(&self, mut req: AssociateRequest) -> Option<AssociateRequest> {
+    /// A `CONNECT` that left the BSS to the driver (all-zero BSSID, or no
+    /// frequency): cfg80211's `cfg80211_get_conn_bss` over the module's
+    /// last scan when it is fresh enough, else after a scan for the SSID
+    /// (`cfg80211_conn_scan`), restricted to the requested frequency when
+    /// one was given ([`super::ko_policy::select_bss`]). A BSSID with no
+    /// frequency takes the frequency it was last seen on.
+    async fn resolve_bss(&self, mut req: AssociateRequest) -> Option<AssociateRequest> {
         if req.bssid != [0; 6] && req.frequency_mhz != 0 {
             return Some(req);
         }
-        let wpa2 = !matches!(req.security, SecurityConfig::Open);
-        let scan = self.last_scan.lock();
-        let bss = if req.bssid != [0; 6] {
-            scan.iter()
-                .find(|b| b.bssid == req.bssid)
-                .map(|b| (b.bssid, b.frequency_mhz))
-        } else if matches!(req.security, SecurityConfig::Wpa3 { .. }) {
-            scan.iter()
-                .filter(|b| b.ssid == req.ssid && matches!(b.security, BssSecurity::Wpa3))
-                .max_by_key(|b| b.rssi)
-                .map(|b| (b.bssid, b.frequency_mhz))
-        } else {
-            super::autoconnect::pick(&scan, &req.ssid, wpa2).map(|b| (b.bssid, b.frequency_mhz))
-        }?;
+        let pick = |scan: &[BssInfo], req: &AssociateRequest| -> Option<([u8; 6], u32)> {
+            if req.bssid != [0; 6] {
+                return scan
+                    .iter()
+                    .find(|b| b.bssid == req.bssid)
+                    .map(|b| (b.bssid, b.frequency_mhz));
+            }
+            let security = match req.security {
+                SecurityConfig::Open => super::ko_policy::ConnSecurity::Open,
+                SecurityConfig::Wpa3 { .. } => super::ko_policy::ConnSecurity::Sae,
+                _ => super::ko_policy::ConnSecurity::Psk,
+            };
+            super::ko_policy::select_bss(scan, &req.ssid, req.frequency_mhz, security, |b| {
+                self.offers_sae(b.bssid)
+            })
+        };
+        let fresh = {
+            let (scan, at_ms) = &*self.last_scan.lock();
+            let age = (platform::time::monotonic_ns() / 1_000_000).saturating_sub(*at_ms);
+            (age <= super::ko_policy::SCAN_RESULT_EXPIRE_MS)
+                .then(|| pick(scan, &req))
+                .flatten()
+        };
+        let bss = match fresh {
+            Some(bss) => bss,
+            None => {
+                // cfg80211_conn_scan: the SSID, on the one channel when given.
+                let scan = ScanRequest {
+                    ssids: alloc::vec![req.ssid.clone()],
+                    frequencies_mhz: if req.frequency_mhz != 0 {
+                        alloc::vec![req.frequency_mhz]
+                    } else {
+                        Vec::new()
+                    },
+                    channels: Vec::new(),
+                    active: true,
+                    random_mac: None,
+                    colocated_6ghz: false,
+                    duration_tu: None,
+                    duration_mandatory: false,
+                    extra_ies: Vec::new(),
+                };
+                let results = self.scan(scan).await.ok()?;
+                pick(&results, &req)?
+            }
+        };
         req.bssid = bss.0;
         req.frequency_mhz = bss.1;
         req.channel = frame::freq_to_channel(bss.1);
         Some(req)
+    }
+
+    /// Whether the scanned BSS's RSNE offers SAE (AKM 8).
+    fn offers_sae(&self, bssid: [u8; 6]) -> bool {
+        let Some(ies) = super::autoconnect::KernelConnect::scan_information_elements(self, bssid)
+        else {
+            return false;
+        };
+        super::mac_frame::find_elem(&ies, super::mac_frame::eid::RSN)
+            .and_then(narf_wireless::rsn::RsnIe::decode_body)
+            .is_some_and(|r| {
+                r.akms.contains(&narf_wireless::rsn::Suite::standard(
+                    narf_wireless::rsn::AKM_SAE,
+                ))
+            })
     }
 
     /// Deliver received frames to the stack (`narf_netif_rx`).
@@ -826,7 +878,7 @@ extern "C" fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
             };
             platform::spawn(async move {
                 let (bssid, frequency) = (req.bssid, req.frequency_mhz);
-                let result = match dev.resolve_bss(req) {
+                let result = match dev.resolve_bss(req).await {
                     Some(req) => dev.associate_kernel(req).await,
                     None => Err(WirelessError::InvalidArgs),
                 };
@@ -1137,7 +1189,7 @@ pub fn register_pci_module(
         tx_bell: super::ko_policy::Doorbell::new(),
         scan_abort: super::ko_policy::Doorbell::new(),
         power_save: AtomicBool::new(true),
-        last_scan: IrqSafeSpinLock::new(Vec::new()),
+        last_scan: IrqSafeSpinLock::new((Vec::new(), 0)),
     });
     let rc = dev.report(wifi::OP_REGISTER_WIPHY, &wiphy);
     if rc != 0 {

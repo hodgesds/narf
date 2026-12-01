@@ -261,3 +261,71 @@ kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_ko_scan_abort_races_the_scan
 );
+
+fn bss(
+    bssid: u8,
+    ssid: &[u8],
+    freq: u32,
+    rssi: i8,
+    security: narf_wireless::scan::BssSecurity,
+) -> narf_wireless::BssInfo {
+    narf_wireless::BssInfo {
+        bssid: [0x02, 0, 0, 0, 0, bssid],
+        ssid: ssid.to_vec(),
+        frequency_mhz: freq,
+        channel: 0,
+        rssi,
+        security,
+    }
+}
+
+/// `CONNECT` without a BSSID (audit M-2), against cfg80211's
+/// `__cfg80211_get_bss` filters: SSID, the requested channel, the security
+/// the in-driver SME will run (a WPA2/WPA3 transition AP serves SAE).
+fn smoke_ath11k_ko_select_bss() -> TestResult {
+    use narf_wireless::scan::BssSecurity::*;
+    run_test(|| {
+        let scan = [
+            bss(1, b"lab", 2437, -40, Wpa2),
+            bss(2, b"narf", 2437, -70, Wpa2),
+            bss(3, b"narf", 5180, -50, Wpa2),
+            bss(4, b"narf", 5955, -45, Wpa3),
+            bss(5, b"narf", 2412, -30, Open),
+        ];
+        // Only bssid 3 offers SAE among the WPA2-classified entries.
+        let sae = |b: &narf_wireless::BssInfo| b.bssid[5] == 3;
+        let id = |r: Option<([u8; 6], u32)>| r.map(|(b, f)| (b[5], f));
+        ensure!(
+            id(select_bss(&scan, b"narf", 0, ConnSecurity::Psk, sae)) == Some((3, 5180)),
+            "PSK: strongest WPA2 match, never the SAE-only or open BSS"
+        );
+        ensure!(
+            id(select_bss(&scan, b"narf", 0, ConnSecurity::Sae, sae)) == Some((4, 5955)),
+            "SAE: strongest of SAE-only and transition"
+        );
+        ensure!(
+            id(select_bss(&scan, b"narf", 5180, ConnSecurity::Sae, sae)) == Some((3, 5180)),
+            "SAE on 5180 takes the transition AP there"
+        );
+        ensure!(
+            id(select_bss(&scan, b"narf", 2437, ConnSecurity::Psk, sae)) == Some((2, 2437)),
+            "requested channel restricts the match"
+        );
+        ensure!(
+            id(select_bss(&scan, b"narf", 0, ConnSecurity::Open, sae)) == Some((5, 2412)),
+            "open connect takes the open BSS"
+        );
+        ensure!(
+            select_bss(&scan, b"narf", 2437, ConnSecurity::Sae, sae).is_none(),
+            "no SAE BSS on 2437"
+        );
+        ensure!(
+            select_bss(&scan, b"none", 0, ConnSecurity::Psk, sae).is_none(),
+            "unknown SSID matched"
+        );
+        // net/wireless/scan.c:78: 30 * HZ.
+        ensure!(SCAN_RESULT_EXPIRE_MS == 30_000, "scan result expiry");
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_ko_select_bss);

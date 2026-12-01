@@ -292,3 +292,58 @@ pub fn decode_scan_request(b: &[u8]) -> Option<narf_wireless::ScanRequest> {
         extra_ies,
     })
 }
+
+/// `IEEE80211_SCAN_RESULT_EXPIRE` (net/wireless/scan.c:78): a cached BSS
+/// older than this is not used for a connection.
+pub const SCAN_RESULT_EXPIRE_MS: u64 = 30_000;
+
+/// What a `CONNECT` without a BSSID needs from a BSS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnSecurity {
+    /// No privacy.
+    Open,
+    /// The in-driver WPA2 4-way handshake: an RSN BSS with a PSK AKM.
+    Psk,
+    /// The in-driver SAE: a BSS whose RSNE offers AKM 8, transition mode
+    /// included.
+    Sae,
+}
+
+/// The BSS a `CONNECT` without a BSSID uses: cfg80211's
+/// `cfg80211_get_conn_bss` → `__cfg80211_get_bss` (scan.c:1599-1648)
+/// matches the SSID and the requested privacy, the channel when one was
+/// given, and skips results older than [`SCAN_RESULT_EXPIRE_MS`]. With no
+/// match, cfg80211 scans for the SSID first (`cfg80211_conn_scan`,
+/// sme.c), which the caller does when this returns `None` over a fresh
+/// scan.
+///
+/// The module's supplicant runs the handshake itself, as a FullMAC
+/// firmware does, so the security filter is finer than cfg80211's privacy
+/// bit: the BSS must offer the AKM the in-driver SME will run.
+/// `offers_sae` reports AKM 8 from the BSS's RSNE.
+///
+/// LINUX-GAP: among several matches `__cfg80211_get_bss` returns the first
+/// in its list (insertion order). The module takes the strongest, which
+/// is what the in-driver SME's firmware-style selection did before.
+pub fn select_bss(
+    scan: &[narf_wireless::BssInfo],
+    ssid: &[u8],
+    frequency_mhz: u32,
+    security: ConnSecurity,
+    offers_sae: impl Fn(&narf_wireless::BssInfo) -> bool,
+) -> Option<([u8; 6], u32)> {
+    use narf_wireless::scan::BssSecurity;
+    scan.iter()
+        .filter(|b| b.ssid == ssid)
+        .filter(|b| frequency_mhz == 0 || b.frequency_mhz == frequency_mhz)
+        .filter(|b| match security {
+            ConnSecurity::Open => matches!(b.security, BssSecurity::Open),
+            ConnSecurity::Psk => matches!(b.security, BssSecurity::Wpa2),
+            ConnSecurity::Sae => {
+                matches!(b.security, BssSecurity::Wpa3)
+                    || (matches!(b.security, BssSecurity::Wpa2) && offers_sae(b))
+            }
+        })
+        .max_by_key(|b| b.rssi)
+        .map(|b| (b.bssid, b.frequency_mhz))
+}

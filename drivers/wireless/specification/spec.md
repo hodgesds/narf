@@ -1889,7 +1889,12 @@ feature off).
       flight, and its lease has the runtime loop stop the firmware scan
       (`ath11k_scan_abort`);
     - connect: open, in-driver PSK, or in-driver SAE. A `CONNECT` without
-      a BSSID resolves to the strongest matching network of the last scan.
+      a BSSID runs cfg80211's `cfg80211_get_conn_bss`. It matches the SSID,
+      the requested frequency, and the AKM the in-driver SME runs (a
+      transition AP serves SAE), over a scan no older than 30 s
+      (`IEEE80211_SCAN_RESULT_EXPIRE`). Otherwise it first scans for the
+      SSID (`cfg80211_conn_scan`). Among several matches the strongest
+      wins (LINUX-GAP: cfg80211 takes the first).
     - disconnect;
     - link-loss reports from the MAC poll;
     - power save: `FLAG_POWER_SAVE`, with `SET_POWER_SAVE` running the
