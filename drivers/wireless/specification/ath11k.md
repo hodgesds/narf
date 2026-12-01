@@ -1505,11 +1505,19 @@ step starts with `Rt::service()`:
 3. every DP group with rings: `dp.service_srng(grp, 64)` (re-polled
    while it uses the whole budget, ≤ 8 rounds), work on a group whose MSI
    did not fire is counted (`dp_polled_without_irq`, the poll
-   fallback); RX MSDUs are classified (unicast not to us dropped,
-   multicast echo of our SA dropped, EAPOL → `eapol_rx` only to our
-   address or the PAE group address 01-80-C2-00-00-03 as
-   `ieee80211_frame_allowed` (`rx_dropped_eapol_da` otherwise), data →
-   `data_rx` only while authorized), `reo_status` → `dp.reo_status_handler`, TX
+   fallback); RX MSDUs are classified (the station found again as
+   `ath11k_dp_rx_h_find_peer`: `Dp::rx_find_peer` by a non-zero peer id,
+   else by the MPDU's addr2, so WBM `DESC_ADDR_ZERO` MSDUs are delivered;
+   unicast not to us dropped, multicast echo of our SA dropped; a
+   Protected MPDU the hardware did not decrypt dropped
+   (`ieee80211_rx_h_decrypt`, `rx_dropped_undecrypted`); EAPOL →
+   `eapol_rx` only to our address or the PAE group address
+   01-80-C2-00-00-03 as `ieee80211_frame_allowed` (`rx_dropped_eapol_da`
+   otherwise), whatever its protection; data → `data_rx` only while
+   authorized and, as `ieee80211_drop_unencrypted`, never unprotected and
+   undecrypted while the AP's PTK (unicast addr1) or a GTK is installed
+   (`rx_dropped_unencrypted`); an AP vdev applies the same gates with the
+   client's PTK and its own GTK), `reo_status` → `dp.reo_status_handler`, TX
    completions to the TX status (buffers freed in the DP);
 4. `dp.service_shadow_timers`, the 10 ms monitor-status reap timer
    (armed by `mon_status_default(true)`), `qmi.service()` on the MHI

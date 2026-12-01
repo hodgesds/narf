@@ -47,7 +47,7 @@ use super::dp_ring::{
     enc, DpHwParams, DpRingSizes, DpServiceOutput, Idr, MichaelMicFailure, RxMsdu, RxPpduStats,
     TxEncap, TxMeta, VifTx, RX_PPDU_MAX_CHAINS,
 };
-use super::dp_ring::{Dp, DpPeer, ETH_HLEN, ETH_P_PAE};
+use super::dp_ring::{Dp, DpPeer, RxHdr, ETH_HLEN, ETH_P_PAE};
 use super::hal::{DmaMem, TransportError};
 use super::htt::{self, HttPpduRate, HttPpduStats, HttTarget, HTT_TARGET_VERSION_TIMEOUT_MS};
 use super::hw::{MsiConfig, RingMask, ATH11K_EXT_IRQ_GRP_NUM_MAX};
@@ -300,6 +300,32 @@ fn ppdu_chain_rssi_dbm(raw: u8) -> Option<i8> {
     const ATH11K_DEFAULT_NOISE_FLOOR_DBM: i8 = wmi::ATH11K_DEFAULT_NOISE_FLOOR as i8;
     let signal = raw as i8;
     (!matches!(signal, 0 | -1 | ATH11K_DEFAULT_NOISE_FLOOR_DBM | i8::MIN)).then_some(signal)
+}
+
+/// `ieee80211_rx_h_decrypt` (net/mac80211/rx.c:2005-2240) for a received
+/// data MSDU: a Protected frame without `RX_FLAG_DECRYPTED` is decrypted in
+/// software with `rx->key` or dropped (`RX_DROP_U_UNPROTECTED` /
+/// `_NO_KEY_ID` without one; "either the frame has been decrypted or will
+/// be dropped"). `ath11k_dp_rx_h_mpdu` (drivers/net/wireless/ath/ath11k/
+/// dp_rx.c:2265-2280) sets `RX_FLAG_DECRYPTED` only for a cipher-bearing
+/// peer with no MPDU error and decrypt status OK. NARF has no software
+/// data decryption, so every such frame is dropped. EAPOL is not exempt:
+/// this handler runs before `ieee80211_frame_allowed`.
+pub(super) fn rx_undecrypted(hdr: &RxHdr, decrypted: bool) -> bool {
+    hdr.protected() && !decrypted
+}
+
+/// `ieee80211_drop_unencrypted` (rx.c:2514-2533) from
+/// `ieee80211_frame_allowed` (rx.c:2695-2715), after the control-port
+/// (EAPOL) exemption the caller applies: a data frame neither decrypted by
+/// the hardware nor Protected is dropped when `rx->key` is set. For an
+/// unprotected frame `ieee80211_rx_h_decrypt` sets it to the sender's PTK
+/// when addr1 is unicast (rx.c:2068-2075), else to any installed GTK
+/// (rx.c:2112-2142) — so unicast plaintext without a PTK is still refused
+/// once a GTK exists, and group plaintext only once a GTK exists.
+pub(super) fn rx_unencrypted_with_key(hdr: &RxHdr, decrypted: bool, ptk: bool, gtk: bool) -> bool {
+    let key = (!hdr.group_addressed() && ptk) || gtk;
+    !decrypted && !hdr.protected() && key
 }
 
 /// Decode an RX MSDU descriptor's PHY fields as `ath11k_dp_rx_h_rate` does.
@@ -880,6 +906,12 @@ pub struct RtStats {
     /// EAPOL to neither our address nor the PAE group address
     /// (`ieee80211_frame_allowed`).
     pub rx_dropped_eapol_da: u32,
+    /// A Protected MPDU the hardware did not decrypt
+    /// (`ieee80211_rx_h_decrypt`; NARF has no software data decryption).
+    pub rx_dropped_undecrypted: u32,
+    /// Unprotected data while a key for it is installed
+    /// (`ieee80211_drop_unencrypted` → `RX_DROP_U_PORT_CONTROL`).
+    pub rx_dropped_unencrypted: u32,
     pub rx_dropped_short: u32,
     pub rx_queue_full: u32,
     pub tx_data: u32,
@@ -1451,22 +1483,31 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         }
     }
 
-    /// Deliver one decapsulated AP/GO MSDU. Any known associated client may
-    /// send EAPOL while its controlled port is closed; other traffic requires
-    /// that client's authorization. Unlike station RX, an AP accepts an
-    /// arbitrary Ethernet destination so bridging/routing can decide whether
-    /// the frame stays local or leaves another interface.
+    /// Deliver one decapsulated AP/GO MSDU (mac80211's AP RX:
+    /// `ieee80211_rx_h_decrypt`, then `ieee80211_frame_allowed`). Any known
+    /// associated client may send EAPOL to our address or the PAE group
+    /// address while its controlled port is closed and whatever its
+    /// protection; other traffic requires that client's authorization and,
+    /// once a key exists for it, hardware decryption. Unlike station RX,
+    /// an AP accepts an arbitrary Ethernet destination for data so
+    /// bridging/routing can decide whether the frame stays local or leaves
+    /// another interface.
     fn rx_ap_msdu(&mut self, vdev_id: u32, peer: DpPeer, m: RxMsdu) {
-        let csum_ok = m.csum_ok;
-        let f = m.frame;
+        let RxMsdu {
+            frame: f,
+            hdr,
+            decrypted,
+            csum_ok,
+            ..
+        } = m;
         if f.len() < ETH_HLEN {
             self.stats.rx_dropped_short += 1;
             return;
         }
-        let Some((bssid, authorized)) = self.vdev(vdev_id).and_then(|vdev| {
+        let Some((bssid, authorized, ptk, gtk)) = self.vdev(vdev_id).and_then(|vdev| {
             let ap = vdev.ap.as_ref().filter(|ap| ap.vdev_id == vdev_id)?;
             let station = ap.peers.iter().find(|station| station.addr == peer.addr)?;
-            Some((ap.bssid, station.authorized))
+            Some((ap.bssid, station.authorized, station.ptk, ap.gtk_installed))
         }) else {
             self.stats.rx_dropped_not_ours += 1;
             return;
@@ -1477,9 +1518,25 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             self.stats.rx_dropped_echo += 1;
             return;
         }
+        if rx_undecrypted(&hdr, decrypted) {
+            self.stats.rx_dropped_undecrypted += 1;
+            return;
+        }
         let eapol = u16::from_be_bytes([f[12], f[13]]) == ETH_P_PAE;
-        if !eapol && !authorized {
+        if eapol {
+            // ieee80211_frame_allowed: `ieee80211_is_our_addr` (the AP's
+            // vif address is its BSSID) or the PAE group address.
+            if f[0..6] != bssid && f[0..6] != PAE_GROUP_ADDR {
+                self.stats.rx_dropped_eapol_da += 1;
+                return;
+            }
+        } else if !authorized {
             self.stats.rx_dropped_unauth += 1;
+            return;
+        } else if rx_unencrypted_with_key(&hdr, decrypted, ptk, gtk) {
+            // rx->key: the client's PTK for unicast addr1, else the AP's
+            // GTK (`rx->link->gtk[]`).
+            self.stats.rx_dropped_unencrypted += 1;
             return;
         }
         let index = vdev_id as usize;
@@ -1508,10 +1565,12 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
     }
 
     /// Classify one delivered MSDU (mac80211 RX for a station:
-    /// `ieee80211_accept_frame`, `ieee80211_data_to_8023`'s echo check,
-    /// `ieee80211_frame_allowed` — EAPOL only to our address or the PAE
-    /// group address, whatever its protection; everything else through
-    /// `ieee80211_802_1x_port_control` — then
+    /// `ieee80211_accept_frame`, `ieee80211_rx_h_decrypt` (a Protected
+    /// frame the hardware did not decrypt is dropped),
+    /// `ieee80211_data_to_8023`'s echo check, `ieee80211_frame_allowed` —
+    /// EAPOL only to our address or the PAE group address, whatever its
+    /// protection; everything else through `ieee80211_802_1x_port_control`
+    /// and `ieee80211_drop_unencrypted` — then
     /// `ieee80211_deliver_skb_to_local_stack`: the control port protocol
     /// goes to the supplicant (`control_port_over_nl80211`), the rest to
     /// the stack). Which EAPOL source the supplicant accepts is its own
@@ -1530,10 +1589,14 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             self.rx_ap_msdu(vdev_id, peer, m);
             return;
         }
-        let csum_ok = m.csum_ok;
-        let decrypted = m.decrypted;
-        let rate_info = m.rate_info;
-        let f = m.frame;
+        let RxMsdu {
+            frame: f,
+            hdr,
+            decrypted,
+            csum_ok,
+            rate_info,
+            ..
+        } = m;
         if f.len() < ETH_HLEN {
             self.stats.rx_dropped_short += 1;
             return;
@@ -1543,6 +1606,19 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             self.stats.rx_dropped_not_ours += 1;
             return;
         }
+        // mac80211's `rx->key` candidates: the AP's PTK (`sta->ptk[]`) and
+        // the vif's GTK (`link->gtk[]`), which ath11k installs on the BSS
+        // peer.
+        let bss = self.vdevs[index].link.bss;
+        let ptk = self.vdevs[index].link.ptk && bss == Some(peer.addr);
+        let gtk = bss
+            .and_then(|bss| {
+                self.dp
+                    .peers
+                    .iter()
+                    .find(|p| p.vdev_id == peer.vdev_id && p.addr == bss)
+            })
+            .is_some_and(|p| self.dp.group_rx_key_installed(p.peer_id));
         let vdev = &mut self.vdevs[index];
         let own = vdev.link.own;
         let (da, sa) = (&f[0..6], &f[6..12]);
@@ -1561,6 +1637,10 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         if vdev.link.bss == Some(peer.addr) {
             vdev.link.last_rx_rate = Some(rate_info);
         }
+        if rx_undecrypted(&hdr, decrypted) {
+            self.stats.rx_dropped_undecrypted += 1;
+            return;
+        }
         if u16::from_be_bytes([f[12], f[13]]) == ETH_P_PAE {
             if da != own && da != PAE_GROUP_ADDR {
                 self.stats.rx_dropped_eapol_da += 1;
@@ -1571,15 +1651,17 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 vdev.link.eapol_rx.pop_front();
             }
             vdev.link.eapol_rx.push_back((f, decrypted));
-        } else if vdev.link.authorized {
+        } else if !vdev.link.authorized {
+            self.stats.rx_dropped_unauth += 1;
+        } else if rx_unencrypted_with_key(&hdr, decrypted, ptk, gtk) {
+            self.stats.rx_dropped_unencrypted += 1;
+        } else {
             if vdev.link.data_rx.len() >= RX_QUEUE_MAX {
                 self.stats.rx_queue_full += 1;
                 return;
             }
             self.stats.rx_data += 1;
             vdev.link.data_rx.push_back((f, csum_ok));
-        } else {
-            self.stats.rx_dropped_unauth += 1;
         }
     }
 

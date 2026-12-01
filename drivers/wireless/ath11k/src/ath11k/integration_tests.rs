@@ -457,6 +457,12 @@ struct DevState {
     rx_attn1: u32,
     /// `rx_msdu_start.info3` of every modelled AP MSDU.
     rx_rate_info: u32,
+    /// `rx_attention.info2` decrypt status of every modelled AP MSDU
+    /// (`enum rx_desc_decrypt_status_code`; 0 = OK, the default).
+    rx_decrypt_status: u32,
+    /// The AP sends its MSDUs Protected: `hdr_status` holds the received
+    /// header with Protected set and a CCMP header (Key ID 0).
+    rx_protected: bool,
     /// How the device releases transmitted MSDUs on WBM2SW0.
     tx_rel: TxRel,
     /// WBM `hal_tx_rate_stats.info0` written for each TQM completion.
@@ -506,6 +512,8 @@ impl Dev {
                 mute_dp_irq: false,
                 rx_attn1: 0,
                 rx_rate_info: 2 << 8 | 1 << 24,
+                rx_decrypt_status: 0,
+                rx_protected: false,
                 tx_rel: TxRel::default(),
                 tx_rate_stats: 0x1234_5671,
                 peers: Vec::new(),
@@ -773,6 +781,13 @@ impl Dev {
             let mut d = good_rxd(msdu.len(), 1);
             d.attn1 = st.rx_attn1;
             d.rate_info = st.rx_rate_info;
+            d.decrypt_status = st.rx_decrypt_status;
+            if st.rx_protected {
+                let mut h = msdu[..24].to_vec();
+                h[1] |= 0x40; // IEEE80211_FCTL_PROTECTED
+                h.extend_from_slice(&[1, 0, 0, 0x20, 0, 0, 0, 0]); // CCMP, PN 1
+                d.hdr_status = h;
+            }
             let mut buf = if self.revision == HwRev::Qca6390Hw20 {
                 qca_rx_desc_bytes(&d)
             } else {
@@ -1989,6 +2004,257 @@ fn smoke_ath11k_int_rx_err_path_peer_by_addr2() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_int_rx_err_path_peer_by_addr2
+);
+
+/// mac80211's protection gates on a WPA2 station once the 4-way and group
+/// handshakes installed the PTK and GTK, from RX descriptor to the stack.
+/// ath11k marks an MPDU `RX_FLAG_DECRYPTED` only for a keyed peer, no
+/// attention error and decrypt status OK (dp_rx.c:2265-2280);
+/// `ieee80211_rx_h_decrypt` drops a Protected frame without it (no
+/// software decryption here), `ieee80211_drop_unencrypted` drops unprotected
+/// data while `rx->key` exists — the AP's PTK for a unicast addr1, the GTK
+/// for a group addr1 — and `ieee80211_frame_allowed` lets EAPOL through
+/// whatever its protection (net/mac80211/rx.c:2005-2240, 2514-2533,
+/// 2695-2715).
+fn smoke_ath11k_int_rx_drop_unencrypted() -> TestResult {
+    use super::mac_frame as frame;
+    // enum rx_desc_decrypt_status_code (rx_desc.h:80-87).
+    const OK: u32 = 0;
+    const UNPROTECTED_FRAME: u32 = 1;
+    const KEY_INVALID: u32 = 3;
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        connect(&u)?;
+        let base = {
+            let g = run!(u.shared.lock());
+            ensure!(
+                g.vdev(0).unwrap().link.ptk && g.dp.group_rx_key_installed(AP_PEER_ID),
+                "PTK and GTK installed"
+            );
+            g.stats
+        };
+        RX_SEEN.lock().clear();
+        let send = |status: u32, protected: bool, f: Vec<u8>| {
+            let mut st = u.dev.st.borrow_mut();
+            st.rx_decrypt_status = status;
+            st.rx_protected = protected;
+            st.rx_queue.push_back(f);
+            drop(st);
+            pump(&u, 3);
+        };
+        // Protected and decrypted by the hardware: delivered.
+        let good = ipv4_frame(&OWN, &GW, 0, &[1]);
+        send(OK, true, good.clone());
+        ensure!(
+            *RX_SEEN.lock() == [good.clone()],
+            "decrypted data delivered"
+        );
+        // Plaintext under the AP's address, unicast (PTK) and broadcast
+        // (GTK): dropped, never reach the stack.
+        send(UNPROTECTED_FRAME, false, ipv4_frame(&OWN, &GW, 0, &[2]));
+        send(
+            UNPROTECTED_FRAME,
+            false,
+            ipv4_frame(&[0xff; 6], &GW, 0, &[3]),
+        );
+        // Protected, but the hardware did not decrypt it (no attention
+        // error bit, so the DP's DECRYPT drop does not apply): dropped.
+        send(KEY_INVALID, true, ipv4_frame(&OWN, &GW, 0, &[4]));
+        ensure!(
+            RX_SEEN.lock().len() == 1,
+            "only the decrypted frame delivered"
+        );
+        {
+            let g = run!(u.shared.lock());
+            ensure!(
+                g.stats.rx_dropped_unencrypted == base.rx_dropped_unencrypted + 2,
+                "plaintext unicast and group data dropped"
+            );
+            ensure!(
+                g.stats.rx_dropped_undecrypted == base.rx_dropped_undecrypted + 1,
+                "undecrypted Protected frame dropped"
+            );
+            ensure!(
+                g.stats.rx_data == base.rx_data + 1,
+                "one data frame accepted"
+            );
+        }
+        // Plaintext EAPOL to us after the handshake: allowed (control
+        // port exemption, as for the unprotected initial 4-way handshake).
+        send(
+            UNPROTECTED_FRAME,
+            false,
+            frame::eapol_eth(&OWN, &BSSID, &[0x02, 0x03, 0x00, 0x00]),
+        );
+        let g = run!(u.shared.lock());
+        ensure!(
+            g.stats.rx_eapol == base.rx_eapol + 1
+                && g.stats.rx_dropped_unencrypted == base.rx_dropped_unencrypted + 2,
+            "plaintext EAPOL reaches the supplicant"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_rx_drop_unencrypted
+);
+
+/// The same gates on a beaconing AP vdev (`rx_ap_msdu`): EAPOL from a
+/// client before its port opens and in plaintext after keys; EAPOL only to
+/// the AP's address or the PAE group address; unprotected data refused once
+/// the client's PTK or the AP's GTK is installed; Protected data the
+/// hardware did not decrypt refused (net/mac80211/rx.c:2005-2240,
+/// 2514-2533, 2695-2715).
+fn smoke_ath11k_int_ap_rx_drop_unencrypted() -> TestResult {
+    use super::dp_ring::{RxHdr, RxMsdu};
+    use super::mac_frame as frame;
+    use super::runtime::SyncOp;
+    const AP: [u8; 6] = [0x02, 0, 0, 0, 0x01, 0x01];
+    const CLIENT: [u8; 6] = [0x02, 0, 0, 0, 0, 0xdd];
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        for op in [
+            SyncOp::VdevTxAttach {
+                vdev_id: 1,
+                addr: AP,
+                ap: true,
+            },
+            SyncOp::ApStarted {
+                vdev_id: 1,
+                bssid: AP,
+                privacy: true,
+            },
+            SyncOp::ApStationAdded {
+                vdev_id: 1,
+                addr: CLIENT,
+                wme: false,
+            },
+        ] {
+            u.shared.push_op(op);
+        }
+        let mut g = run!(u.shared.lock());
+        ensure!(g.vdev(1).is_some_and(|v| v.ap.is_some()), "AP vdev 1");
+        // HTT PEER_MAP v1: the client on vdev 1 as peer 7.
+        let m = [0x0007_0103u32, 0x0000_0002, 0x0000_dd00];
+        let mb: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
+        ensure!(
+            matches!(
+                g.dp.htt_t2h_msg_handler(&mb),
+                Ok(htt::HttT2h::PeerMap { peer_id: 7, .. })
+            ),
+            "client mapped"
+        );
+        // ToDS from the client: addr1 = the AP (BSSID).
+        let msdu = |frame: Vec<u8>, protected: bool, decrypted: bool| RxMsdu {
+            frame,
+            peer_id: 7,
+            addr2: Some(CLIENT),
+            hdr: RxHdr {
+                fc: 0x0108 | if protected { 0x4000 } else { 0 },
+                addr1: AP,
+                seq_ctrl: 0,
+            },
+            is_first_msdu: true,
+            is_last_msdu: true,
+            decrypted,
+            ..Default::default()
+        };
+        let eapol = |da: &[u8; 6]| frame::eapol_eth(da, &CLIENT, &[0x02, 0x03, 0x00, 0x00]);
+        let data = |b: u8| ipv4_frame(&GW, &CLIENT, 0, &[b]);
+        let base = g.stats;
+        // Before authorization: EAPOL to the AP and to the PAE group
+        // address pass; to another group address it is dropped; data is
+        // refused by port control.
+        g.rx_msdu(msdu(eapol(&AP), false, false));
+        g.rx_msdu(msdu(eapol(&super::runtime::PAE_GROUP_ADDR), false, false));
+        g.rx_msdu(msdu(eapol(&[0xff; 6]), false, false));
+        g.rx_msdu(msdu(data(1), false, false));
+        ensure!(
+            g.stats.rx_eapol == base.rx_eapol + 2
+                && g.stats.rx_dropped_eapol_da == base.rx_dropped_eapol_da + 1
+                && g.stats.rx_dropped_unauth == base.rx_dropped_unauth + 1,
+            "EAPOL to us / PAE group only; data needs the open port"
+        );
+        // Authorized, no key (an open AP): plaintext data is accepted.
+        g.vdevs[1].ap.as_mut().unwrap().peers[0].authorized = true;
+        g.rx_msdu(msdu(data(2), false, false));
+        ensure!(g.stats.rx_data == base.rx_data + 1, "no key: plaintext");
+        // GTK only: unicast plaintext is refused too (rx->key = GTK).
+        g.vdevs[1].ap.as_mut().unwrap().gtk_installed = true;
+        g.rx_msdu(msdu(data(3), false, false));
+        ensure!(
+            g.stats.rx_dropped_unencrypted == base.rx_dropped_unencrypted + 1,
+            "GTK: plaintext unicast dropped"
+        );
+        // PTK + GTK: plaintext data dropped, undecrypted Protected data
+        // dropped, decrypted data and plaintext EAPOL accepted.
+        g.vdevs[1].ap.as_mut().unwrap().peers[0].ptk = true;
+        let queued = g.vdev(1).unwrap().link.data_rx.len();
+        g.rx_msdu(msdu(data(4), false, false));
+        g.rx_msdu(msdu(data(5), true, false));
+        g.rx_msdu(msdu(data(6), true, true));
+        g.rx_msdu(msdu(eapol(&AP), false, false));
+        ensure!(
+            g.stats.rx_dropped_unencrypted == base.rx_dropped_unencrypted + 2
+                && g.stats.rx_dropped_undecrypted == base.rx_dropped_undecrypted + 1,
+            "plaintext and undecrypted data dropped after keys"
+        );
+        ensure!(
+            g.stats.rx_data == base.rx_data + 2
+                && g.stats.rx_eapol == base.rx_eapol + 3
+                && g.vdev(1).unwrap().link.data_rx.len() == queued + 2,
+            "decrypted data and plaintext EAPOL delivered"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_ap_rx_drop_unencrypted
+);
+
+/// `ieee80211_drop_unencrypted`'s `rx->key` (net/mac80211/rx.c:2068-2075,
+/// 2112-2142) and `ieee80211_rx_h_decrypt`'s drop, as a truth table: the
+/// PTK protects unicast addr1 only, a GTK every unprotected data frame;
+/// decrypted frames always pass; Protected frames pass only decrypted.
+fn smoke_ath11k_int_rx_key_gate_table() -> TestResult {
+    use super::dp_ring::RxHdr;
+    use super::runtime::{rx_undecrypted, rx_unencrypted_with_key};
+    let uni = RxHdr {
+        fc: 0x0208,
+        addr1: OWN,
+        seq_ctrl: 0,
+    };
+    let grp = RxHdr {
+        addr1: [0xff; 6],
+        ..uni
+    };
+    let prot = RxHdr { fc: 0x4208, ..uni };
+    // (hdr, decrypted, ptk, gtk) → dropped as unencrypted.
+    let cases = [
+        (uni, false, false, false, false),
+        (uni, false, true, false, true),
+        (uni, false, false, true, true),
+        (grp, false, true, false, false),
+        (grp, false, false, true, true),
+        (uni, true, true, true, false),
+        (grp, true, true, true, false),
+        (prot, false, true, true, false),
+    ];
+    for (h, decrypted, ptk, gtk, want) in cases {
+        if rx_unencrypted_with_key(&h, decrypted, ptk, gtk) != want {
+            return TestResult::Fail("drop_unencrypted truth table");
+        }
+    }
+    if !rx_undecrypted(&prot, false) || rx_undecrypted(&prot, true) || rx_undecrypted(&uni, false) {
+        return TestResult::Fail("rx_h_decrypt: Protected frames need RX_FLAG_DECRYPTED");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_rx_key_gate_table
 );
 
 /// The AP's Group Key message 1/2 (hostapd field order: RSN descriptor,

@@ -364,6 +364,8 @@ pub const IEEE80211_FTYPE_DATA: u16 = 0x0008;
 pub const IEEE80211_STYPE_QOS_DATA: u16 = 0x0080;
 pub const IEEE80211_FCTL_TODS: u16 = 0x0100;
 pub const IEEE80211_FCTL_FROMDS: u16 = 0x0200;
+pub const IEEE80211_FCTL_RETRY: u16 = 0x0800;
+pub const IEEE80211_FCTL_PROTECTED: u16 = 0x4000;
 pub const IEEE80211_FCTL_ORDER: u16 = 0x8000;
 pub const IEEE80211_QOS_CTL_LEN: usize = 2;
 pub const IEEE80211_QOS_CTL_TID_MASK: u32 = 0x000f;
@@ -1054,6 +1056,79 @@ pub struct TxCompletion {
     pub len: u32,
 }
 
+/// The fields of the 802.11 header Linux hands mac80211 with an MSDU
+/// (`ath11k_dp_rx_h_undecap`, dp_rx.c:1950-2195) that mac80211's RX
+/// handlers test after NARF has already converted the frame to Ethernet:
+/// a native-wifi first MSDU (and an Ethernet-decapped one) carries the
+/// received header (`first_hdr` = `hdr_status`) with its DA rewritten from
+/// the decapped frame (`ieee80211_get_DA`: addr1 unless ToDS); a later
+/// native-wifi A-MSDU subframe carries its own decapped header; a raw MPDU
+/// the header it starts with. `fc` keeps Protected as received:
+/// `ath11k_dp_rx_h_mpdu` clears it only for a decrypted unicast MPDU, which
+/// it also marks `RX_FLAG_DECRYPTED` ([`RxMsdu::decrypted`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RxHdr {
+    pub fc: u16,
+    pub addr1: [u8; 6],
+    pub seq_ctrl: u16,
+}
+
+impl RxHdr {
+    /// `ieee80211_has_protected`.
+    pub fn protected(&self) -> bool {
+        self.fc & IEEE80211_FCTL_PROTECTED != 0
+    }
+
+    /// `is_multicast_ether_addr(hdr->addr1)`.
+    pub fn group_addressed(&self) -> bool {
+        self.addr1[0] & 1 != 0
+    }
+
+    /// `ieee80211_has_a4`.
+    pub fn has_a4(&self) -> bool {
+        self.fc & (IEEE80211_FCTL_TODS | IEEE80211_FCTL_FROMDS)
+            == IEEE80211_FCTL_TODS | IEEE80211_FCTL_FROMDS
+    }
+
+    fn parse(h: &[u8]) -> RxHdr {
+        let b = |o: usize| h.get(o).copied().unwrap_or(0);
+        let mut addr1 = [0u8; 6];
+        for (i, a) in addr1.iter_mut().enumerate() {
+            *a = b(4 + i);
+        }
+        RxHdr {
+            fc: u16::from_le_bytes([b(0), b(1)]),
+            addr1,
+            seq_ctrl: u16::from_le_bytes([b(22), b(23)]),
+        }
+    }
+
+    /// The header view of one MSDU (see [`RxHdr`]). NARF programs
+    /// native-wifi decap on WCN6855; the Ethernet-decap arm follows
+    /// `ath11k_dp_rx_h_undecap_eth`, which Linux uses for EAPOL and
+    /// decrypted group frames.
+    pub fn of_msdu(rxd: &RxDescriptor, payload: &[u8], decap_ty: u8, first_msdu: bool) -> RxHdr {
+        match decap_ty {
+            decap::RAW => RxHdr::parse(payload),
+            decap::NATIVE_WIFI if !first_msdu => RxHdr::parse(payload),
+            _ => {
+                let mut h = RxHdr::parse(rxd.hdr_status());
+                let da = if decap_ty == decap::NATIVE_WIFI {
+                    ieee80211_da_sa(payload).map(|(da, _)| da)
+                } else {
+                    payload.get(..6).and_then(|d| d.try_into().ok())
+                };
+                if h.fc & IEEE80211_FCTL_TODS == 0 {
+                    if let Some(da) = da {
+                        h.addr1 = da;
+                    }
+                }
+                h
+            }
+        }
+    }
+}
+
 /// A delivered MSDU.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RxMsdu {
@@ -1068,6 +1143,9 @@ pub struct RxMsdu {
     /// `rx_mpdu_start.addr2` when `MAC_ADDR2_VALID`
     /// (`ath11k_dp_rxdesc_mpdu_start_addr2`).
     pub addr2: Option<[u8; 6]>,
+    /// The 802.11 header fields mac80211 would receive with this MSDU
+    /// ([`RxHdr`]): its Protected bit as received, and its receiver address.
+    pub hdr: RxHdr,
     pub tid: u8,
     pub seq_no: u16,
     pub is_first_msdu: bool,
@@ -2564,6 +2642,13 @@ impl Dp {
         }
     }
 
+    /// A group key is installed for `peer_id` (mac80211's `link->gtk[]`
+    /// of a station vif: ath11k installs a station's group keys on its BSS
+    /// peer, `ath11k_mac_op_set_key`).
+    pub fn group_rx_key_installed(&self, peer_id: u16) -> bool {
+        self.group_rx_keys.iter().any(|key| key.peer_id == peer_id)
+    }
+
     /// The installed group key's replay counter for `queue`.
     pub fn group_rx_counter(&self, peer_id: u16, key_idx: u8, queue: usize) -> Option<u64> {
         self.group_rx_keys
@@ -3374,6 +3459,7 @@ impl Dp {
             == 0;
 
         let decap_ty = rxd.decap_type();
+        let hdr = RxHdr::of_msdu(rxd, &payload, decap_ty, skb.is_first_msdu);
         // ath11k leaves a raw, hardware-decrypted TKIP MPDU's Michael MIC
         // for mac80211. NARF decapsulates straight to Ethernet, so it must
         // verify and remove it here. Fragmented raw MPDUs take the matching
@@ -3422,6 +3508,7 @@ impl Dp {
             mac_id: skb.mac_id,
             peer_id,
             addr2,
+            hdr,
             tid: skb.tid,
             seq_no,
             is_first_msdu: skb.is_first_msdu,
