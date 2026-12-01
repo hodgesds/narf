@@ -2701,11 +2701,15 @@ pub(crate) fn native_redirect(
                 classifier::count_xdp_tx_drop();
             }
         }
+        // xdp_do_redirect + xdp_do_flush (Linux `igc_xdp_run_prog`): the
+        // target needs native `ndo_xdp_xmit` (`__xdp_enqueue`: -EOPNOTSUPP
+        // without NETDEV_XDP_ACT_NDO_XMIT), never its ordinary send hook.
         XdpAction::Redirect { ifindex } => {
-            if narf_net::iface::send_on_ifindex(ifindex, bytes).is_err() {
+            if classifier::xdp_redirect(ifindex, bytes).is_err() {
                 classifier::count_xdp_tx_drop();
             }
         }
+        // dev_map_enqueue_multi: the ports that pass is_valid_dst.
         XdpAction::Broadcast => {
             let mut ports = [0u32; classifier::MAX_XDP_BROADCAST_PORTS];
             let (n, exclude) = classifier::take_xdp_broadcast(&mut ports);
@@ -2714,10 +2718,9 @@ pub(crate) fn native_redirect(
             } else {
                 None
             };
-            for &port in &ports[..n] {
-                if Some(port) != ingress && narf_net::iface::send_on_ifindex(port, bytes).is_err() {
-                    classifier::count_xdp_tx_drop();
-                }
+            let frame = classifier::XdpFrame::linear(bytes);
+            for t in classifier::xdp_do_redirect_multi(&ports[..n], ingress, bytes.len(), false) {
+                classifier::xdp_do_flush(&t, core::slice::from_ref(&frame));
             }
         }
         XdpAction::Drop | XdpAction::Aborted => {}

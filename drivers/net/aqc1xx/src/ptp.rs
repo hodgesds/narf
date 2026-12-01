@@ -1184,10 +1184,6 @@ fn aq_ptp_xmit_inner<'a>(
     skb: crate::nic::AqSkb<'a>,
     cookie: Option<u64>,
 ) -> Result<(), (NicError, Option<crate::nic::AqSkb<'a>>)> {
-}
-
-}
-
     let ops = nic.aq_hw_ops;
     let AqNicInner { hw, aq_ptp, .. } = nic;
     let Some(ptp) = aq_ptp.as_mut() else {

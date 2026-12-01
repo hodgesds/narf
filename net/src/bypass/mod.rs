@@ -105,6 +105,8 @@ pub mod daemon_attach;
 pub mod poll_mode;
 pub mod umem;
 pub mod xdp;
+pub mod xdp_buff;
+pub mod xdp_dev;
 
 pub use classifier::{
     attach_daemon, classify, detach_daemon, is_daemon_attached, register_flow, unregister_flow,

@@ -15,7 +15,18 @@ use crate::os::narf_scheduler;
 
 use crate::hw::{AqHw, AqNicCfg, AqResult, HwOp, HwOps, AQ_HW_QUEUES};
 use crate::nic::AqNic;
-use crate::ring::{AqRing, AqRingParam, AqRxFrame, AtlRingType};
+use crate::ring::{AqRing, AqRingParam, AqRxFrame, AqXdpCtx, AqXdpOut, AtlRingType};
+
+/// What the NAPI poll hands the XDP receive path from outside the NIC lock:
+/// the netdev name (the program's interface), which frames the ring
+/// consumers copy, and where redirects / copies queue for after the lock.
+#[derive(Debug)]
+pub struct AqXdpEnv<'a> {
+    pub iface: &'a str,
+    pub mirror_all: bool,
+    pub mirror_queues: u64,
+    pub out: &'a mut AqXdpOut,
+}
 
 /// `AQ_VEC_TX_ID`.
 pub const AQ_VEC_TX_ID: usize = 0;
@@ -72,6 +83,30 @@ impl AqVec {
         aq_ring_tx: &mut [TxRingRef; AQ_HW_QUEUES],
         xdp_prog: bool,
     ) -> AqResult {
+        self.ring_alloc_inner(idx, cfg, aq_ring_tx, xdp_prog, None)
+    }
+
+    /// [`AqVec::ring_alloc`] with the device's XDP program, which each RX
+    /// ring keeps (`aq_ring_rx_alloc`: `self->xdp_prog = aq_nic->xdp_prog`).
+    pub fn ring_alloc_xdp(
+        &mut self,
+        idx: u32,
+        cfg: &AqNicCfg,
+        aq_ring_tx: &mut [TxRingRef; AQ_HW_QUEUES],
+        xdp_prog: Option<crate::nic::AqXdpProg>,
+    ) -> AqResult {
+        let layout = xdp_prog.is_some();
+        self.ring_alloc_inner(idx, cfg, aq_ring_tx, layout, xdp_prog)
+    }
+
+    fn ring_alloc_inner(
+        &mut self,
+        idx: u32,
+        cfg: &AqNicCfg,
+        aq_ring_tx: &mut [TxRingRef; AQ_HW_QUEUES],
+        xdp_layout: bool,
+        xdp_prog: Option<crate::nic::AqXdpProg>,
+    ) -> AqResult {
         for tc in 0..u32::from(cfg.tcs) {
             let idx_ring = cfg.tcvec2ring(tc, idx);
             let tx = match AqRing::tx_alloc(idx_ring, cfg) {
@@ -87,7 +122,10 @@ impl AqVec {
             }
             // xdp_rxq_info_reg / _reg_mem_model(MEM_TYPE_PAGE_SHARED):
             // NARF has no XDP rxq registry; the page model is the ring's.
-            let rx = match AqRing::rx_alloc(idx_ring, cfg, xdp_prog) {
+            let rx = match match xdp_prog.clone() {
+                Some(p) => AqRing::rx_alloc_xdp(idx_ring, cfg, Some(p)),
+                None => AqRing::rx_alloc(idx_ring, cfg, xdp_layout),
+            } {
                 Ok(r) => r,
                 Err(e) => {
                     self.ring_free();
@@ -180,6 +218,22 @@ impl AqVec {
         xdp: bool,
         out: &mut Vec<AqRxFrame>,
     ) -> i32 {
+        self.poll_xdp(ops, hw, budget, xdp, out, None)
+    }
+
+    /// [`AqVec::poll`] with the XDP receive context: each RX ring's
+    /// program runs inside the clean loop (`aq_xdp_run_prog`), XDP_TX goes
+    /// out the same-index TX ring of this vector (`aq_ring_tx[rx_ring->idx]`),
+    /// and redirects and the ring consumer's copies queue in `env`.
+    pub fn poll_xdp(
+        &mut self,
+        ops: &dyn HwOps,
+        hw: &mut AqHw,
+        budget: i32,
+        xdp: bool,
+        out: &mut Vec<AqRxFrame>,
+        mut env: Option<&mut AqXdpEnv<'_>>,
+    ) -> i32 {
         let mut work_done = 0i32;
         let mut was_tx_cleaned = true;
         let features = hw.cfg.features;
@@ -189,7 +243,10 @@ impl AqVec {
             if let Some(rx) = self.rx.get_mut(tc) {
                 rx.stats.rx.polls += 1;
             }
-            let tx = &mut self.tx[tc];
+            let Self {
+                tx: txs, rx: rxs, ..
+            } = self;
+            let tx = &mut txs[tc];
             if ops.supports(HwOp::RingTxHeadUpdate) && ops.hw_ring_tx_head_update(hw, tx).is_err() {
                 break;
             }
@@ -197,7 +254,7 @@ impl AqVec {
                 was_tx_cleaned = tx.tx_clean();
                 tx.update_queue_state();
             }
-            let Some(rx) = self.rx.get_mut(tc) else {
+            let Some(rx) = rxs.get_mut(tc) else {
                 break;
             };
             if ops.hw_ring_rx_receive(hw, rx).is_err() {
@@ -207,10 +264,27 @@ impl AqVec {
                 let remaining = budget - work_done;
                 // AQ_NIC_RING2QMAP(aq_nic, ring->idx).
                 let qmap = rx.idx / ring_per_tc * aq_vecs + rx.idx % ring_per_tc;
-                if rx
-                    .rx_clean(features, &mut work_done, remaining, xdp, qmap as u16, out)
-                    .is_err()
-                {
+                let mut ctx = env.as_deref_mut().map(|e| AqXdpCtx {
+                    iface: e.iface,
+                    tx: Some(&mut *tx),
+                    ops,
+                    mirror_all: e.mirror_all,
+                    mirror_queues: e.mirror_queues,
+                    out: &mut *e.out,
+                });
+                let r = rx.rx_clean_ts(
+                    features,
+                    &mut work_done,
+                    remaining,
+                    xdp,
+                    qmap as u16,
+                    out,
+                    None,
+                    ctx.as_mut(),
+                    Some(&mut *hw),
+                );
+                drop(ctx);
+                if r.is_err() {
                     break;
                 }
                 let sw_tail_old = rx.sw_tail;

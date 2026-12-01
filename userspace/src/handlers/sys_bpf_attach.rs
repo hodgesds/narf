@@ -191,6 +191,21 @@ fn prog_from_fd(fd: u32) -> Result<Arc<BpfProg>, i64> {
         .ok_or(-EINVAL)
 }
 
+/// `bpf_prog_get_type_dev(fd, BPF_PROG_TYPE_XDP, ..)` for netlink
+/// `IFLA_XDP_FD` / `IFLA_XDP_EXPECTED_FD` (`dev_change_xdp_fd`), installed as
+/// net's `XdpProgFdResolver`: `-EBADF` for an fd that names nothing,
+/// `-EINVAL` for one that is not an XDP program.
+pub(crate) fn xdp_prog_fd_resolver(
+    fd: i32,
+) -> Result<Arc<dyn narf_net::bypass::classifier::XdpProgram>, i32> {
+    let fd = u32::try_from(fd).map_err(|_| -(EBADF as i32))?;
+    let prog = prog_from_fd(fd).map_err(|e| e as i32)?;
+    if prog.linux_prog_type() != Some(BPF_PROG_TYPE_XDP) {
+        return Err(-(EINVAL as i32));
+    }
+    narf_bpf::attach_xdp::as_xdp_program(prog).map_err(|_| -(EINVAL as i32))
+}
+
 /// Recover a link from a file descriptor.
 fn link_from_fd(fd: u32) -> Result<Arc<BpfLink>, i64> {
     let ops = match fd::with_table(current_task_id(), |t| t.get(fd).map(|e| e.ops.clone())) {
@@ -300,7 +315,9 @@ fn errno(e: LinkError) -> i64 {
         LinkError::Busy => -EBUSY,
         LinkError::TableFull => -ENOSPC,
         LinkError::NotAttached => -ENOENT,
-        LinkError::ProgMismatch => -EINVAL,
+        // Only an XDP link reaches it: `bpf_xdp_link_update` answers an
+        // `old_prog` the link does not hold with -EPERM.
+        LinkError::ProgMismatch => -EPERM,
         LinkError::NoAtomicReplace => -ENOTSUP,
         LinkError::Refused => -EINVAL,
         LinkError::Driver(errno) => -i64::from(errno),
@@ -374,11 +391,14 @@ pub(crate) fn bpf_link_create(attr_uptr: u64, size: usize) -> i64 {
     if size < LC_FLAGS + 4 {
         return -EINVAL;
     }
-    // No `BPF_LINK_CREATE` flag NARF understands. Every one Linux defines
+    // `link_create.flags`: for an XDP link they are the link's `XDP_FLAGS_*`
+    // (`bpf_xdp_link_attach`: `link->flags`), which `dev_xdp_attach`
+    // validates (mode bits only, one of them). Every other flag Linux defines
     // selects behaviour of an attach type NARF does not have (perf-event
     // cookies, kprobe-multi return probes, tcx ordering), so silently ignoring
     // one would change what the caller thinks it installed.
-    if u32_at(&attr, LC_FLAGS) != 0 {
+    let flags = u32_at(&attr, LC_FLAGS);
+    if flags != 0 && u32_at(&attr, LC_ATTACH_TYPE) != BPF_XDP {
         return -EINVAL;
     }
     // An iterator link is not a hook attachment — it binds a program to a target
@@ -398,7 +418,11 @@ pub(crate) fn bpf_link_create(attr_uptr: u64, size: usize) -> i64 {
     if !hook_type_matches(&target, &prog) {
         return -EINVAL;
     }
-    let bpf_link = match BpfLink::create(link_caps(), target, prog) {
+    let created = match target {
+        LinkTarget::Xdp(iface) => BpfLink::create_xdp(link_caps(), iface, prog, flags),
+        t => BpfLink::create(link_caps(), t, prog),
+    };
+    let bpf_link = match created {
         Ok(l) => l,
         Err(e) => return errno(e),
     };

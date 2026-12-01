@@ -514,23 +514,29 @@ impl crate::bypass::classifier::XdpProgram for PassProg {
     }
 }
 
-/// A native-XDP driver that records `ndo_bpf` / `ndo_xdp_xmit` calls.
+/// A native-XDP driver that records `ndo_bpf` (as the program's
+/// `xdp_has_frags`, `None` for a detach) and `ndo_xdp_xmit` calls.
 struct RecDev {
-    setups: IrqSafeSpinLock<Vec<Option<crate::bypass::classifier::XdpProgInfo>>>,
+    setups: IrqSafeSpinLock<Vec<Option<bool>>>,
     xmits: IrqSafeSpinLock<Vec<(Vec<u8>, u32)>>,
     refuse: core::sync::atomic::AtomicI32,
     xmit: bool,
+    features: u64,
 }
 
 impl crate::bypass::classifier::XdpDevice for RecDev {
     fn xdp_setup(&self, prog: Option<crate::bypass::classifier::XdpProgInfo>) -> Result<(), i32> {
-        self.setups.lock().push(prog);
+        self.setups.lock().push(prog.map(|p| p.has_frags));
         match self.refuse.load(core::sync::atomic::Ordering::Relaxed) {
             0 => Ok(()),
             e => Err(e),
         }
     }
-    fn xdp_xmit(&self, frames: &[&[u8]], flags: u32) -> Result<u32, i32> {
+    fn xdp_xmit(
+        &self,
+        frames: &[crate::bypass::classifier::XdpFrame<'_>],
+        flags: u32,
+    ) -> Result<u32, i32> {
         if !self.xmit {
             return Err(95);
         }
@@ -540,25 +546,35 @@ impl crate::bypass::classifier::XdpDevice for RecDev {
         }
         Ok(frames.len() as u32)
     }
+    fn xdp_features(&self) -> u64 {
+        self.features
+    }
 }
 
 fn rec_dev(xmit: bool) -> alloc::sync::Arc<RecDev> {
+    use crate::bypass::classifier::{NETDEV_XDP_ACT_BASIC, NETDEV_XDP_ACT_NDO_XMIT};
     alloc::sync::Arc::new(RecDev {
         setups: IrqSafeSpinLock::new(Vec::new()),
         xmits: IrqSafeSpinLock::new(Vec::new()),
         refuse: core::sync::atomic::AtomicI32::new(0),
         xmit,
+        features: if xmit {
+            NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_NDO_XMIT
+        } else {
+            NETDEV_XDP_ACT_BASIC
+        },
     })
 }
 
 /// `dev_xdp_install` → `ndo_bpf(XDP_SETUP_PROG)`: the driver sees each
 /// attach (with `xdp_has_frags`) before it takes effect and each detach; a
-/// refusal returns its errno and leaves the old state; registering a
-/// driver replays an attached program, unregistering takes it off.
+/// refusal returns its errno and leaves the old state; a replacement driver
+/// is handed the native program; `unregister_netdevice` →
+/// `dev_xdp_uninstall` takes it off and leaves no program on the interface.
 fn smoke_rx_meta_xdp_setup_notifies_driver() -> TestResult {
     use crate::bypass::classifier::{
-        install_xdp, register_xdp_device, remove_xdp, unregister_xdp_device, xdp_attached,
-        ClassifyError, XdpProgInfo,
+        dev_xdp_prog, install_xdp, register_xdp_device, remove_xdp, unregister_xdp_device,
+        xdp_attached, ClassifyError, XdpMode,
     };
     use alloc::boxed::Box;
     use narf_capabilities::{Cap, Grant};
@@ -569,8 +585,8 @@ fn smoke_rx_meta_xdp_setup_notifies_driver() -> TestResult {
     if register_xdp_device(IFACE, dev.clone()).is_err() || !dev.setups.lock().is_empty() {
         return TestResult::Fail("registering with no program called ndo_bpf");
     }
-    let single = Some(XdpProgInfo { has_frags: false });
-    let frags = Some(XdpProgInfo { has_frags: true });
+    let single = Some(false);
+    let frags = Some(true);
     let mut r = TestResult::Pass;
     if install_xdp(
         &cap,
@@ -592,7 +608,7 @@ fn smoke_rx_meta_xdp_setup_notifies_driver() -> TestResult {
     );
     if r == TestResult::Pass
         && (refused != Err(ClassifyError::Device(95))
-            || crate::bypass::classifier::xdp_prog_info(IFACE) != single)
+            || dev_xdp_prog(IFACE, XdpMode::Drv).map(|p| p.xdp_has_frags()) != single)
     {
         r = TestResult::Fail("a refused program replaced the old one");
     }
@@ -605,18 +621,19 @@ fn smoke_rx_meta_xdp_setup_notifies_driver() -> TestResult {
     if r == TestResult::Pass && dev.setups.lock()[1..] != [frags, frags] {
         r = TestResult::Fail("xdp_has_frags did not reach ndo_bpf");
     }
-    // Re-registering replays the attached program; detach sends NULL.
+    // A replacement driver is handed the native program; detach sends NULL.
     let again = rec_dev(true);
     let _ = register_xdp_device(IFACE, again.clone());
     if r == TestResult::Pass && *again.setups.lock() != [frags] {
-        r = TestResult::Fail("registering did not replay the attached program");
+        r = TestResult::Fail("a replacement driver was not handed the native program");
     }
     if r == TestResult::Pass
         && (remove_xdp(&cap, IFACE) != Ok(true) || again.setups.lock()[1..] != [None])
     {
         r = TestResult::Fail("detach did not reach ndo_bpf with NULL");
     }
-    // Unregistering with a program attached takes it off the driver.
+    // dev_xdp_uninstall: the driver sees NULL and the interface keeps
+    // nothing.
     let _ = install_xdp(
         &cap,
         alloc::string::String::from(IFACE),
@@ -626,7 +643,12 @@ fn smoke_rx_meta_xdp_setup_notifies_driver() -> TestResult {
     if r == TestResult::Pass && again.setups.lock()[2..] != [single, None] {
         r = TestResult::Fail("unregister did not detach the program from the driver");
     }
-    let _ = remove_xdp(&cap, IFACE);
+    if r == TestResult::Pass && xdp_attached(IFACE) {
+        r = TestResult::Fail("dev_xdp_uninstall left a program on the interface");
+    }
+    if r == TestResult::Pass && remove_xdp(&cap, IFACE) != Ok(false) {
+        r = TestResult::Fail("a detach after dev_xdp_uninstall removed something");
+    }
     if r == TestResult::Pass && again.setups.lock().len() != 4 {
         r = TestResult::Fail("an unregistered driver was still notified");
     }
@@ -635,13 +657,18 @@ fn smoke_rx_meta_xdp_setup_notifies_driver() -> TestResult {
 }
 kernel_test_in!("net/rx-meta", smoke_rx_meta_xdp_setup_notifies_driver);
 
-/// `xdp_do_redirect` into a native-XDP device: `ndo_xdp_xmit` with
-/// `XDP_XMIT_FLUSH`; refused while the target is down, past MTU +
-/// `ETH_HLEN` + `VLAN_HLEN`, or with no `ndo_xdp_xmit`; a target without a
-/// native driver gets its ordinary send hook.
+/// `xdp_do_redirect` (`bpf_redirect`) into a device: `__xdp_enqueue` needs
+/// `NETDEV_XDP_ACT_NDO_XMIT` in the target's `xdp_features` (`-EOPNOTSUPP`
+/// otherwise — a device without a native XDP driver has none, so its send
+/// hook is never used), `_NDO_XMIT_SG` for a multi-buffer frame, then
+/// `xdp_ok_fwd_dev` (`-ENETDOWN` while down, `-EMSGSIZE` past MTU +
+/// `ETH_HLEN` + `VLAN_HLEN`); an unknown ifindex is `-EINVAL`
+/// (`__xdp_do_redirect_frame`); `xdp_do_flush` calls `ndo_xdp_xmit` with
+/// `XDP_XMIT_FLUSH`.
 fn smoke_rx_meta_xdp_redirect_uses_ndo_xdp_xmit() -> TestResult {
     use crate::bypass::classifier::{
-        register_xdp_device, unregister_xdp_device, xdp_redirect, XDP_XMIT_FLUSH,
+        register_xdp_device, unregister_xdp_device, xdp_redirect, xdp_redirect_frame, XdpFrame,
+        XDP_XMIT_FLUSH,
     };
     setup();
     let Some(ifindex) = iface::ifindex_of(IFACE) else {
@@ -654,6 +681,11 @@ fn smoke_rx_meta_xdp_redirect_uses_ndo_xdp_xmit() -> TestResult {
     let ok = xdp_redirect(ifindex, &frame);
     let fits = xdp_redirect(ifindex, &alloc::vec![0u8; mtu + 18]);
     let too_long = xdp_redirect(ifindex, &alloc::vec![0u8; mtu + 19]);
+    let tail = [0u8; 8];
+    let mut sg = XdpFrame::linear(&frame);
+    sg.frags[0] = &tail;
+    sg.nr_frags = 1;
+    let no_sg = xdp_redirect_frame(ifindex, &sg);
     iface::set_link_state(IFACE, false);
     let down = xdp_redirect(ifindex, &frame);
     iface::set_link_state(IFACE, true);
@@ -664,27 +696,34 @@ fn smoke_rx_meta_xdp_redirect_uses_ndo_xdp_xmit() -> TestResult {
     let unsupported = xdp_redirect(ifindex, &frame);
     unregister_xdp_device(IFACE);
     TX.lock().clear();
-    let fallback = xdp_redirect(ifindex, &frame);
+    let no_driver = xdp_redirect(ifindex, &frame);
     let via_send = TX.lock().contains(&frame);
+    let unknown = xdp_redirect(0x7fff_fff0, &frame);
     iface::set_link_state(IFACE, false);
     let xmits = dev.xmits.lock();
     if ok.is_err() || xmits.first() != Some(&(frame.clone(), XDP_XMIT_FLUSH)) {
         return TestResult::Fail("redirect did not reach ndo_xdp_xmit with XDP_XMIT_FLUSH");
     }
-    if fits.is_err() || too_long.is_ok() || xmits.len() != 2 {
+    if fits.is_err() || too_long != Err(-90) || xmits.len() != 2 {
         return TestResult::Fail("xdp_ok_fwd_dev's MTU + ETH_HLEN + VLAN_HLEN bound wrong");
     }
-    if down.is_ok() {
-        return TestResult::Fail("redirect into a down device succeeded");
+    if no_sg != Err(-95) {
+        return TestResult::Fail("a multi-buffer frame went to a device without NDO_XMIT_SG");
+    }
+    if down != Err(-100) {
+        return TestResult::Fail("redirect into a down device was not -ENETDOWN");
     }
     if sent_to_hook {
         return TestResult::Fail("a native redirect went out the send hook");
     }
-    if unsupported.is_ok() {
-        return TestResult::Fail("redirect into a device without ndo_xdp_xmit succeeded");
+    if unsupported != Err(-95) {
+        return TestResult::Fail("redirect into a device without NDO_XMIT was not -EOPNOTSUPP");
     }
-    if fallback.is_err() || !via_send {
-        return TestResult::Fail("a device without a native driver lost the send-hook path");
+    if no_driver != Err(-95) || via_send {
+        return TestResult::Fail("redirect into a device without ndo_xdp_xmit was not -EOPNOTSUPP");
+    }
+    if unknown != Err(-22) {
+        return TestResult::Fail("redirect to an unknown ifindex was not -EINVAL");
     }
     TestResult::Pass
 }

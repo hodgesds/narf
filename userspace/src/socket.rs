@@ -7179,6 +7179,10 @@ impl SocketFile {
                 }
                 let dest_portid = self.ensure_netlink_portid();
                 let sent = buf.len() as u64;
+                // `IFLA_XDP_FD` names a program fd of this task.
+                narf_net::bypass::xdp_dev::install_prog_fd_resolver(
+                    crate::handlers::xdp_prog_fd_resolver,
+                );
                 let admin = self.netlink_admin.lock().clone();
                 let mut msgs = match narf_net::netlink_route::build_replies_with_options_in(
                     self.net_ns_id(),

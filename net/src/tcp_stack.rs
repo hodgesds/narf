@@ -584,8 +584,11 @@ fn rx_handler_with(
         // stashed. An unknown ifindex or a driver error drops the frame (a
         // redirect to a down/absent device is a drop in Linux too) and is
         // counted.
+        // `xdp_do_generic_redirect`: an unknown ifindex is -EINVAL, then
+        // `xdp_ok_fwd_dev` (target down, past MTU + 18), then
+        // `generic_xdp_tx` through the target's ordinary transmit.
         crate::bypass::classifier::Verdict::Redirect { ifindex } => {
-            if iface::send_on_ifindex(ifindex, &frame[..len]).is_err() {
+            if crate::bypass::classifier::xdp_do_generic_redirect(ifindex, &frame[..len]).is_err() {
                 crate::bypass::classifier::count_xdp_tx_drop();
             }
             return;
@@ -604,14 +607,13 @@ fn rx_handler_with(
             } else {
                 None
             };
-            for &ifindex in &ports[..n] {
-                if Some(ifindex) == ingress {
-                    continue;
-                }
-                if iface::send_on_ifindex(ifindex, &frame[..len]).is_err() {
-                    crate::bypass::classifier::count_xdp_tx_drop();
-                }
-            }
+            // `dev_map_redirect_multi`: ports failing `xdp_ok_fwd_dev` are
+            // skipped.
+            crate::bypass::classifier::xdp_do_generic_redirect_multi(
+                &ports[..n],
+                ingress,
+                &frame[..len],
+            );
             return;
         }
         crate::bypass::classifier::Verdict::PassThrough => {}

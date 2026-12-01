@@ -108,6 +108,16 @@ pub const IFLA_LINKMODE: u16 = 17;
 pub const IFLA_STATS64: u16 = 23;
 pub const IFLA_GROUP: u16 = 27;
 pub const IFLA_CARRIER: u16 = 33;
+/// `IFLA_XDP` and its nested `IFLA_XDP_*`.
+pub const IFLA_XDP: u16 = 43;
+pub const IFLA_XDP_FD: u16 = 1;
+pub const IFLA_XDP_ATTACHED: u16 = 2;
+pub const IFLA_XDP_FLAGS: u16 = 3;
+pub const IFLA_XDP_PROG_ID: u16 = 4;
+pub const IFLA_XDP_DRV_PROG_ID: u16 = 5;
+pub const IFLA_XDP_SKB_PROG_ID: u16 = 6;
+pub const IFLA_XDP_HW_PROG_ID: u16 = 7;
+pub const IFLA_XDP_EXPECTED_FD: u16 = 8;
 pub const IF_OPER_UP: u8 = 6;
 pub const IF_OPER_DOWN: u8 = 2;
 
@@ -397,8 +407,106 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32) -> Vec<u8> {
     // `rtnl_fill_link_ifindex` + `rtnl_link_fill` for a device of a link
     // kind (MACsec): IFLA_LINK and IFLA_LINKINFO.
     body.extend_from_slice(&link_ops::fill_link(&link.name, link.ifindex));
+    push_rtattr(&mut body, IFLA_XDP, &rtnl_xdp_fill(&link.name));
 
     frame_message(RTM_NEWLINK, NLM_F_MULTI, seq, pid, &body)
+}
+
+/// `rtnl_xdp_fill`: the per-mode program ids present (`rtnl_xdp_report_one`
+/// for SKB, DRV, HW, in that order), `IFLA_XDP_ATTACHED`, and
+/// `IFLA_XDP_PROG_ID` unless several modes hold programs.
+pub(crate) fn rtnl_xdp_fill(iface: &str) -> Vec<u8> {
+    let (mode, ids) = crate::bypass::classifier::rtnl_xdp_attached(iface);
+    let mut nest = Vec::new();
+    let mut prog_id = 0u32;
+    for (id, attr) in [
+        (ids[0], IFLA_XDP_SKB_PROG_ID),
+        (ids[1], IFLA_XDP_DRV_PROG_ID),
+        (ids[2], IFLA_XDP_HW_PROG_ID),
+    ] {
+        if id != 0 {
+            prog_id = id;
+            push_rtattr(&mut nest, attr, &id.to_ne_bytes());
+        }
+    }
+    push_rtattr(&mut nest, IFLA_XDP_ATTACHED, &[mode]);
+    if prog_id != 0 && mode != crate::bypass::classifier::XDP_ATTACHED_MULTI {
+        push_rtattr(&mut nest, IFLA_XDP_PROG_ID, &prog_id.to_ne_bytes());
+    }
+    nest
+}
+
+/// `do_setlink`'s `IFLA_XDP` arm: `IFLA_XDP_ATTACHED` / `IFLA_XDP_PROG_ID`
+/// are read-only (`-EINVAL`); `IFLA_XDP_FLAGS` must stay within
+/// `XDP_FLAGS_MASK` with at most one mode bit (`-EINVAL`); with
+/// `IFLA_XDP_FD`, `XDP_FLAGS_REPLACE` needs `IFLA_XDP_EXPECTED_FD`
+/// (`-EINVAL`), and `dev_change_xdp_fd` attaches (fd ≥ 0) or detaches.
+pub(crate) fn setlink_xdp(iface: &str, nest: &[u8]) -> Result<(), i32> {
+    const ERANGE: i32 = 34;
+    use crate::bypass::classifier::{XDP_FLAGS_MASK, XDP_FLAGS_MODES, XDP_FLAGS_REPLACE};
+    let mut fd = None;
+    let mut expected = None;
+    let mut flags = 0u32;
+    let mut read_only = false;
+    let mut flags_attr = None;
+    for_each_nla(nest, |kind, payload| {
+        let word = || -> Result<[u8; 4], i32> {
+            // ifla_xdp_policy (NLA_S32 / NLA_U32): shorter is -ERANGE.
+            payload
+                .get(..4)
+                .and_then(|b| b.try_into().ok())
+                .ok_or(ERANGE)
+        };
+        match kind {
+            IFLA_XDP_FD => fd = Some(i32::from_ne_bytes(word()?)),
+            IFLA_XDP_EXPECTED_FD => expected = Some(i32::from_ne_bytes(word()?)),
+            IFLA_XDP_FLAGS => flags_attr = Some(u32::from_ne_bytes(word()?)),
+            IFLA_XDP_ATTACHED => {
+                if payload.is_empty() {
+                    return Err(ERANGE);
+                }
+                read_only = true;
+            }
+            IFLA_XDP_PROG_ID => {
+                word()?;
+                read_only = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    if read_only {
+        return Err(EINVAL);
+    }
+    if let Some(f) = flags_attr {
+        if f & !XDP_FLAGS_MASK != 0 || (f & XDP_FLAGS_MODES).count_ones() > 1 {
+            return Err(EINVAL);
+        }
+        flags = f;
+    }
+    let Some(fd) = fd else {
+        return Ok(());
+    };
+    let mut expected_fd = -1;
+    if flags & XDP_FLAGS_REPLACE != 0 {
+        expected_fd = expected.ok_or(EINVAL)?;
+    }
+    // dev_change_xdp_fd.
+    let new = if fd >= 0 {
+        Some(crate::bypass::xdp_dev::resolve_prog_fd(fd).map_err(|e| -e)?)
+    } else {
+        None
+    };
+    let old = if expected_fd >= 0 {
+        Some(crate::bypass::xdp_dev::resolve_prog_fd(expected_fd).map_err(|e| -e)?)
+    } else {
+        None
+    };
+    crate::bypass::xdp_dev::dev_change_xdp_fd(iface, new, old, flags).map_err(|e| match e {
+        crate::bypass::classifier::ClassifyError::Attach { errno, .. }
+        | crate::bypass::classifier::ClassifyError::Device(errno) => errno.abs(),
+        _ => EINVAL,
+    })
 }
 
 fn clear_multipart(message: &mut [u8]) {
@@ -2476,6 +2584,9 @@ fn apply_mutation(
                 admin
                     .set_mac(mac.try_into().map_err(|_| EINVAL)?)
                     .map_err(link_admin_errno)?;
+            }
+            if let Some(xdp) = find_attr(request, 16, IFLA_XDP) {
+                setlink_xdp(admin.iface_name(), xdp)?;
             }
             Ok(())
         }

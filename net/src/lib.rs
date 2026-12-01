@@ -103,6 +103,7 @@ pub mod napi;
 pub mod native_emission;
 pub mod netdev_notifier;
 pub mod netdev_printk;
+pub mod netdev_genl;
 pub mod netfilter;
 pub mod netlink_audit;
 pub mod netlink_diag;
@@ -190,6 +191,8 @@ mod txpool_queue_tests;
 mod udp_gso_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod watchdog_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod xdp_tests;
 
 use alloc::boxed::Box;
 use alloc::string::String;

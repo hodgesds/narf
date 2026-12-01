@@ -719,7 +719,7 @@ impl BpfProg {
                 uses_xdp_adjust = v
                     .kfunc_calls
                     .iter()
-                    .any(|c| crate::kfuncs::is_xdp_adjust(c.id));
+                    .any(|c| crate::kfuncs::is_xdp_intrinsic(c.id));
                 subprogs = v.subprogs;
                 typed_load_sites = v.typed_load_sites;
                 v.max_stack_bytes.max(1)
@@ -1259,6 +1259,81 @@ impl BpfProg {
         let copy = out_len.min(frame.len());
         frame[..copy].copy_from_slice(&stage.bytes_mut()[off..off + copy]);
         Some((outcome, copy))
+    }
+
+    /// Run on a driver-built `xdp_buff` (`bpf_prog_run_xdp(prog, xdp)`): the
+    /// context's `data` / `data_end` point into the head buffer, which keeps
+    /// its real headroom and tailroom, and the intrinsics see the buffer's
+    /// frags. A program that calls an XDP intrinsic runs interpreted with
+    /// Linux's `xdp_buff` bounds and leaves its final `[data, data_end)` (and
+    /// trimmed or grown frags) in `xdp`; any other program runs as
+    /// [`Self::run_xdp`] does, over the same memory. `None` for a program
+    /// that is not an atomic XDP program. A trap leaves `data` / `data_end`
+    /// as they were.
+    pub fn run_xdp_buff(
+        &self,
+        xdp: &mut narf_net::bypass::xdp_buff::XdpBuff<'_>,
+    ) -> Option<Outcome> {
+        if self.linux_prog_type != Some(BPF_PROG_TYPE_XDP) || self.context != Context::Atomic {
+            return None;
+        }
+        let narf_net::bypass::xdp_buff::XdpBuff {
+            hard,
+            data,
+            data_end,
+            frags,
+            ..
+        } = xdp;
+        let base = hard.as_ptr() as u64;
+        let ctx = [base + *data as u64, base + *data_end as u64, 0, 0];
+        if !self.uses_xdp_adjust {
+            return self.run_atomic_inner_with_region(ctx, 2, Some(&mut **hard), None);
+        }
+        let len = hard.len() as u64;
+        let (outcome, final_ctx) = self.run_xdp_buff_interp(ctx, &mut **hard, frags)?;
+        if let Outcome::Returned(_) = outcome {
+            let (d, e) = (final_ctx[0], final_ctx[1]);
+            // The intrinsics only move these within the buffer.
+            if d >= base && e >= d && e - base <= len {
+                *data = (d - base) as usize;
+                *data_end = (e - base) as usize;
+            }
+        }
+        Some(outcome)
+    }
+
+    /// [`Self::run_xdp_staged_interp`] over a driver's `xdp_buff`: the head
+    /// buffer is the packet region and `frags` the intrinsics' frags.
+    fn run_xdp_buff_interp(
+        &self,
+        ctx: [u64; MAX_CTX_WORDS],
+        region: &mut [u8],
+        frags: &mut narf_net::bypass::xdp_buff::XdpFrags<'_>,
+    ) -> Option<(Outcome, [u64; MAX_CTX_WORDS])> {
+        let _confined = crate::domain::enter();
+        let frame = self.acquire_atomic_frame()?;
+        let registry = crate::kfunc::registry()?;
+        let mut vm = Vm::new(
+            crate::interp::VmProgram {
+                insns: &self.insns,
+                subprogs: &self.subprogs,
+                context: self.context,
+                fuel: self.initial_fuel,
+                maps: &self.maps,
+            },
+            ctx,
+            2,
+            frame,
+            registry,
+        )
+        .with_arenas(self.arenas())
+        .with_map_indices(&self.map_indices)
+        .with_packet_region(region)
+        .with_xdp_buff(frags);
+        let stats_start = crate::stats::run_start();
+        let outcome = crate::interp::drive(vm.run());
+        self.record(outcome, stats_start);
+        Some((outcome, vm.context_words()))
     }
 
     /// Interpret a staged XDP program, returning the verdict and the final

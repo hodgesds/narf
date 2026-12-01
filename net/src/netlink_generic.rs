@@ -471,6 +471,7 @@ fn build_one(
 ) -> Result<Vec<Vec<u8>>, ()> {
     crate::ethtool::ensure_genl_registered();
     crate::macsec::genl::ensure_registered();
+    crate::netdev_genl::ensure_registered();
     if request.len() < NLMSG_HDRLEN + 4 {
         return Err(());
     }

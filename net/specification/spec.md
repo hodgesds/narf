@@ -409,29 +409,66 @@ queue-local recycling. `Frame::tx_timing` carries an optional hardware timestamp
 cookie, PHC launch time and queue; `RxMeta::timestamp_ns` carries the hardware
 receive time. SCTP CRC32c is a separate L4 checksum kind; unsupported drivers
 reject it. Native RX dispatch runs XDP once and carries packet timestamps to
-AF_PACKET. A driver that runs the program itself (native XDP) asks
-`bypass::classifier::xdp_attached(iface)` where Linux tests `dev->xdp_prog`
-(ring layout, XDP receive path, per-queue XDP counters); it is lock-free while
-no program is attached anywhere. A native-XDP driver registers its
-`ndo_bpf` / `ndo_xdp_xmit` with
-`bypass::classifier::register_xdp_device(iface, Arc<dyn XdpDevice>) ->
-Result<(), i32>` (an attached program is replayed to it) and
-`unregister_xdp_device(iface)` (an attached program is taken off it first,
-`dev_xdp_uninstall`). `install_xdp` / `remove_xdp` call
-`XdpDevice::xdp_setup(Option<XdpProgInfo>)` (`dev_xdp_install` →
-`ndo_bpf(XDP_SETUP_PROG)`) before the change takes effect, with no
-classifier lock held; a driver errno comes back as
-`ClassifyError::Device(errno)` (`bpf(2)` returns it) and the previous
-program stays. `XdpProgInfo::has_frags` is `XdpProgram::xdp_has_frags()`
-(`prog->aux->xdp_has_frags`, default false; BPF programs take it from
-`BPF_F_XDP_HAS_FRAGS` in `prog_flags`). `classifier::xdp_redirect(ifindex,
-frame)` is a native driver's `xdp_do_redirect` + `xdp_do_flush` for a
-`bpf_redirect` target: a target with an `XdpDevice` gets
-`xdp_xmit(&[frame], XDP_XMIT_FLUSH)` (refused while down, past MTU +
-`ETH_HLEN` + `VLAN_HLEN`, or without `ndo_xdp_xmit`; frames the driver did
-not take count as XDP send drops); a target without one gets its ordinary
-send hook. The stack's own (generic XDP) redirect keeps the ordinary
-transmit, as Linux's `generic_xdp_tx` does. Packet timestamp requests remain bound to their sending socket and
+AF_PACKET.
+
+**XDP attach (`bypass::xdp_dev`, re-exported by `bypass::classifier`).** Every
+interface has Linux's three slots (`dev->xdp_state[XDP_MODE_SKB/DRV/HW]`), each
+holding a program or a BPF link's program (`Arc<dyn XdpProgram>`;
+`XdpProgram::id()` is `prog->aux->id`, the identity `XDP_FLAGS_REPLACE` and
+`IFLA_XDP_PROG_ID` use). `dev_change_xdp_fd(iface, prog, expected, flags)`,
+`dev_xdp_attach_link(iface, link_id, prog, flags)`, `dev_xdp_detach_link` and
+`bpf_xdp_link_update` are `dev_xdp_attach` / `dev_xdp_install` with Linux's
+flag rules, order and errnos (`ClassifyError::Attach { errno, msg }` for the
+core's refusals, `ClassifyError::Device(errno)` for the driver's):
+`XDP_FLAGS_{UPDATE_IF_NOEXIST,SKB_MODE,DRV_MODE,HW_MODE,REPLACE}`; the default
+mode is native when the interface registered an `XdpDevice` (`ndo_bpf`), else
+generic; native and generic are exclusive (`-EEXIST`); native / offload
+without a driver is `-EOPNOTSUPP`; links and programs do not replace each
+other (`-EBUSY`). All of it, and `register_xdp_device` /
+`unregister_xdp_device`, runs under `xdp_rtnl_lock()` (a sleep-pump spin, never
+an IRQ-masking lock), held across `ndo_bpf`. `install_xdp` / `remove_xdp`
+(`install_xdp_flags`, `remove_xdp_flags`, `install_xdp_link`,
+`remove_xdp_link`, `update_xdp_link`) are the capability-checked entries.
+Only the generic slot runs in the stack (`classify` → `run_xdp`, no lock held
+during the run, IRQs masked); a native program is the driver's, which calls
+`bpf_prog_run_xdp(prog, iface, &mut XdpBuff)` (`XdpProgram::run_buff`, counted
+like `run_xdp`) and keeps the `XdpProgInfo::prog` it was handed — rings may run
+a replaced program until they are reallocated, as Linux's `rx_ring->xdp_prog`.
+A driver registers `register_xdp_device(iface, Arc<dyn XdpDevice>)`
+(`xdp_setup`, `xdp_setup_hw` (default `-EINVAL`), `xdp_xmit(&[XdpFrame],
+flags)`, `xdp_features()` → `NETDEV_XDP_ACT_*`, default 0); a native program
+still recorded for the name is replayed to a replacement driver, and
+`unregister_xdp_device` is `dev_xdp_uninstall` (every slot cleared, links
+auto-detached). `rtnl_xdp_attached(iface)` feeds `IFLA_XDP`; rtnetlink
+`RTM_SETLINK` takes `IFLA_XDP` (`IFLA_XDP_FD` / `_EXPECTED_FD` / `_FLAGS`,
+resolved through the syscall layer's `install_prog_fd_resolver`) and
+`RTM_NEWLINK` reports it (`rtnl_xdp_fill`). The `netdev` generic-netlink
+family (`netdev_genl`, id 0x1A, groups `mgmt` 40 / `page-pool` 41) answers
+`NETDEV_CMD_DEV_GET` do/dump (`netdev_nl_dev_fill`) and sends
+`NETDEV_CMD_DEV_CHANGE_NTF` when a driver's `xdp_features` appear.
+
+**`xdp_buff` (`bypass::xdp_buff`).** `XdpBuff { hard, data, data_end, frags }`
+is `struct xdp_buff` over the driver's buffer (`hard.len()` = `frame_sz`, the
+`skb_shared_info` tailroom still reserved for `xdp_data_hard_end`) with
+`skb_shared_info` frags (`XdpFrags`, `xdp_buff_has_frags`, `rxq->frag_size`).
+`xdp_adjust_head` / `xdp_adjust_tail` / `xdp_load_bytes` / `xdp_store_bytes` /
+`xdp_buff_len` are `net/core/filter.c`'s helpers (frag shrink / grow,
+`bpf_xdp_pointer` checks) over the parts, shared with `narf-bpf`'s
+interpreter; `XdpFrame` is `struct xdp_frame` for `ndo_xdp_xmit`.
+
+**Redirect.** `xdp_do_redirect(ifindex, len, has_frags) -> Result<XdpRedirectTarget,
+i32>` is `xdp_do_redirect` for a `bpf_redirect` target: `-EINVAL` for an
+unknown ifindex, then `__xdp_enqueue` — `-EOPNOTSUPP` without
+`NETDEV_XDP_ACT_NDO_XMIT` in the target's `xdp_features` (a device without an
+`XdpDevice` has none; its send hook is never used) or without
+`_NDO_XMIT_SG` for a multi-buffer frame, then `xdp_ok_fwd_dev` (`-ENETDOWN`,
+`-EMSGSIZE` past MTU + `ETH_HLEN` + `VLAN_HLEN`); `xdp_do_flush(target,
+frames)` is `bq_xmit_all` (frames the driver did not take count as XDP send
+drops); `xdp_redirect` / `xdp_redirect_frame` do both; `xdp_do_redirect_multi`
+is `dev_map_enqueue_multi` (`is_valid_dst` ports only). The stack's own
+(generic XDP) redirect is `xdp_do_generic_redirect` (`-EINVAL`, `xdp_ok_fwd_dev`,
+then the target's ordinary transmit, as Linux's `generic_xdp_tx` does).
+ Packet timestamp requests remain bound to their sending socket and
 interface; completion/error reports wake its error queue.
 
 `Umem::frame_bytes` returns a CPU read guard that excludes DMA for its lifetime.

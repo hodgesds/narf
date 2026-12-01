@@ -197,6 +197,9 @@ pub enum ClassifyError {
     /// The interface's driver refused the program change (`ndo_bpf`
     /// `XDP_SETUP_PROG` returned this errno); the previous program stays.
     Device(i32),
+    /// `dev_xdp_attach` refused the request (`errno` negative-free, e.g. 16
+    /// for `-EBUSY`) with the extack message Linux sets.
+    Attach { errno: i32, msg: &'static str },
 }
 
 /// The capability kind an XDP attach/detach requires.
@@ -310,9 +313,8 @@ pub enum Verdict {
     /// XDP_DROP semantics when XSK FILL is starved.
     Dropped,
     /// `XDP_TX`: retransmit the (possibly-rewritten) frame back out the ingress
-    /// interface. The caller sends after the `XDP_PROGS` lock is released —
-    /// [`run_xdp`] deliberately does not transmit while it holds the lock with
-    /// IRQs masked.
+    /// interface. The caller sends after the program returned —
+    /// [`run_xdp`] deliberately does not transmit with IRQs masked.
     Transmit,
     /// `XDP_REDIRECT`: send the (possibly-rewritten) frame out the interface
     /// named by `ifindex`. Same as [`Verdict::Transmit`] but out a
@@ -387,133 +389,40 @@ pub trait XdpProgram: Send + Sync + 'static {
     fn xdp_has_frags(&self) -> bool {
         false
     }
-}
-
-// ── Native XDP devices (`ndo_bpf` / `ndo_xdp_xmit`) ─────────────────
-
-/// `XDP_XMIT_FLUSH`: the transmit is the last of a bulk (`xdp_do_flush`).
-pub const XDP_XMIT_FLUSH: u32 = 1;
-
-/// What `ndo_bpf(XDP_SETUP_PROG)` tells a driver about the program that is
-/// about to take effect (`struct bpf_prog` as drivers read it).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct XdpProgInfo {
-    /// `prog->aux->xdp_has_frags`.
-    pub has_frags: bool,
-}
-
-/// A driver that runs XDP itself (Linux: `ndo_bpf` and `ndo_xdp_xmit` in
-/// its `net_device_ops`). Registered per interface with
-/// [`register_xdp_device`]; its frames then reach the stack through the
-/// native receive entries only, so the stack never runs the program again.
-pub trait XdpDevice: Send + Sync {
-    /// `ndo_bpf(XDP_SETUP_PROG)`: `prog` is the program about to take
-    /// effect on the interface (`None`: detach). `Err(errno)` refuses the
-    /// change and the classifier keeps the previous program
-    /// (`dev_xdp_install` returns the driver's error). Called with no
-    /// classifier lock held; the driver serialises itself (Linux: rtnl).
-    fn xdp_setup(&self, prog: Option<XdpProgInfo>) -> Result<(), i32>;
-    /// `ndo_xdp_xmit(dev, n, frames, flags)`: transmit frames a program
-    /// redirected into this device; `flags` carries [`XDP_XMIT_FLUSH`].
-    /// Returns how many frames the driver took (the caller drops the rest),
-    /// or an errno for none. The default has no `ndo_xdp_xmit`
-    /// (`-EOPNOTSUPP`).
-    fn xdp_xmit(&self, frames: &[&[u8]], flags: u32) -> Result<u32, i32> {
-        let _ = (frames, flags);
-        Err(95)
+    /// `prog->aux->id` (0: none), the identity `XDP_FLAGS_REPLACE` and
+    /// `IFLA_XDP_PROG_ID` use.
+    fn id(&self) -> u32 {
+        0
+    }
+    /// `bpf_prog_run_xdp(prog, xdp)` on a driver-built `xdp_buff`: the
+    /// program sees `[data, data_end)` with the head buffer's headroom and
+    /// tailroom, and a frags-capable program sees the frags (see
+    /// [`super::xdp_buff`]); it leaves `data` / `data_end` / the frags as
+    /// the verdict applies to. The default runs [`Self::run`] over the linear
+    /// part, which can only trim the tail.
+    fn run_buff(&self, iface: &str, xdp: &mut super::xdp_buff::XdpBuff<'_>) -> XdpAction {
+        let (act, len) = self.run(iface, xdp.linear_mut());
+        xdp.data_end = xdp.data + len.min(xdp.linear_len());
+        act
     }
 }
 
-type XdpDeviceSlot = (String, Arc<dyn XdpDevice>);
-static XDP_DEVICES: IrqSafeSpinLock<Vec<XdpDeviceSlot>> = IrqSafeSpinLock::new(Vec::new());
+// ── Native XDP devices, attach modes, redirect (`xdp_dev`) ──────────
 
-fn xdp_device(iface: &str) -> Option<Arc<dyn XdpDevice>> {
-    XDP_DEVICES
-        .lock()
-        .iter()
-        .find(|(n, _)| n == iface)
-        .map(|(_, d)| d.clone())
-}
-
-/// The program attached to `iface`, as `ndo_bpf` describes it.
-pub fn xdp_prog_info(iface: &str) -> Option<XdpProgInfo> {
-    if !XDP_ANY.load(Ordering::Relaxed) {
-        return None;
-    }
-    XDP_PROGS
-        .lock()
-        .iter()
-        .find(|(n, _)| n == iface)
-        .map(|(_, p)| XdpProgInfo {
-            has_frags: p.xdp_has_frags(),
-        })
-}
-
-/// Register `iface`'s native XDP driver (Linux: a netdev whose ops have
-/// `ndo_bpf`), replacing an earlier one. A program already attached to the
-/// name is handed to it at once (`ndo_bpf(XDP_SETUP_PROG)`), and its
-/// result returned.
-pub fn register_xdp_device(iface: &str, dev: Arc<dyn XdpDevice>) -> Result<(), i32> {
-    {
-        let mut g = XDP_DEVICES.lock();
-        g.retain(|(n, _)| n != iface);
-        g.push((String::from(iface), dev.clone()));
-    }
-    match xdp_prog_info(iface) {
-        Some(info) => dev.xdp_setup(Some(info)),
-        None => Ok(()),
-    }
-}
-
-/// Forget `iface`'s native XDP driver (`unregister_netdevice` →
-/// `dev_xdp_uninstall`: an attached program is taken off it with
-/// `ndo_bpf(XDP_SETUP_PROG, NULL)` first). The program itself stays with
-/// its owner.
-pub fn unregister_xdp_device(iface: &str) {
-    let dev = {
-        let mut g = XDP_DEVICES.lock();
-        let dev = g.iter().find(|(n, _)| n == iface).map(|(_, d)| d.clone());
-        g.retain(|(n, _)| n != iface);
-        dev
-    };
-    if let Some(dev) = dev {
-        if xdp_prog_info(iface).is_some() {
-            let _ = dev.xdp_setup(None);
-        }
-    }
-}
-
-/// `VLAN_HLEN` + `ETH_HLEN`, `xdp_ok_fwd_dev`'s allowance over the MTU.
-const XDP_FWD_OVERHEAD: usize = 4 + 14;
-
-/// `xdp_do_redirect` + `xdp_do_flush` for a native-XDP driver's frame that
-/// a program redirected to interface `ifindex` (`bpf_redirect`). A target
-/// with a native XDP driver gets it through `ndo_xdp_xmit`
-/// (`__xdp_enqueue`: refused while the target is down, `-ENETDOWN`, or
-/// longer than its MTU + `ETH_HLEN` + `VLAN_HLEN`, `-EMSGSIZE`, or with no
-/// `ndo_xdp_xmit`, `-EOPNOTSUPP`); once queued the redirect has succeeded,
-/// and frames the driver did not take are dropped (`bq_xmit_all`) and
-/// counted as send failures. A target without a native driver gets the
-/// frame through its ordinary send hook (NARF: Linux refuses those).
-pub fn xdp_redirect(ifindex: u32, frame: &[u8]) -> Result<(), ()> {
-    let Some(target) = crate::iface::lookup_ifindex(ifindex) else {
-        return Err(());
-    };
-    let Some(dev) = xdp_device(&target.name) else {
-        return crate::iface::send_on_ifindex(ifindex, frame);
-    };
-    if !target.link_up || frame.len() > target.mtu as usize + XDP_FWD_OVERHEAD {
-        return Err(());
-    }
-    match dev.xdp_xmit(&[frame], XDP_XMIT_FLUSH) {
-        Err(95) => Err(()),
-        Ok(sent) if sent >= 1 => Ok(()),
-        _ => {
-            count_xdp_tx_drop();
-            Ok(())
-        }
-    }
-}
+pub use super::xdp_buff::{NoFrags, XdpBuff, XdpFrag, XdpFragOps, XdpFrags, XdpFrame};
+pub use super::xdp_dev::{
+    dev_change_xdp_fd, dev_xdp_attach_link, dev_xdp_detach_link, dev_xdp_mode, dev_xdp_prog,
+    dev_xdp_prog_count, dev_xdp_prog_id, register_xdp_device, rtnl_xdp_attached, same_prog,
+    unregister_xdp_device, xdp_device, xdp_do_flush, xdp_do_generic_redirect,
+    xdp_do_generic_redirect_multi, xdp_do_redirect, xdp_do_redirect_multi, xdp_features,
+    xdp_ok_fwd_dev, xdp_redirect, xdp_redirect_frame, xdp_rtnl_lock, XdpAttachReq, XdpDevice,
+    XdpMode, XdpProgInfo, XdpRedirectTarget, NETDEV_XDP_ACT_BASIC, NETDEV_XDP_ACT_HW_OFFLOAD,
+    NETDEV_XDP_ACT_MASK, NETDEV_XDP_ACT_NDO_XMIT, NETDEV_XDP_ACT_NDO_XMIT_SG,
+    NETDEV_XDP_ACT_REDIRECT, NETDEV_XDP_ACT_RX_SG, NETDEV_XDP_ACT_XSK_ZEROCOPY, XDP_ATTACHED_DRV,
+    XDP_ATTACHED_HW, XDP_ATTACHED_MULTI, XDP_ATTACHED_NONE, XDP_ATTACHED_SKB, XDP_FLAGS_DRV_MODE,
+    XDP_FLAGS_HW_MODE, XDP_FLAGS_MASK, XDP_FLAGS_MODES, XDP_FLAGS_REPLACE, XDP_FLAGS_SKB_MODE,
+    XDP_FLAGS_UPDATE_IF_NOEXIST, XDP_XMIT_FLUSH,
+};
 
 /// What an [`XdpProgram`] decided.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -543,17 +452,11 @@ pub enum XdpAction {
     /// out to every port a devmap named. The port list and the exclude-ingress
     /// flag were staged into this CPU's buffer by [`stage_xdp_broadcast`]; the
     /// caller drains them with [`take_xdp_broadcast`] and sends after the
-    /// `XDP_PROGS` lock is released, like the other retransmit verdicts.
+    /// program returned, like the other retransmit verdicts.
     Broadcast,
 }
 
-type XdpSlot = (alloc::string::String, alloc::boxed::Box<dyn XdpProgram>);
-static XDP_PROGS: IrqSafeSpinLock<Vec<XdpSlot>> = IrqSafeSpinLock::new(Vec::new());
 static XDP_ABORTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// Whether *any* program is attached, so the RX path can skip the lock
-/// entirely when none is. Relaxed: a frame racing an attach may take either
-/// answer, which is the same latitude the daemon and flow tables already have.
-static XDP_ANY: AtomicBool = AtomicBool::new(false);
 static XDP_DROPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Frames a program asked to retransmit (`XDP_TX` + `XDP_REDIRECT`). Counted at
 /// the *decision*, so a subsequent driver send failure does not un-count it —
@@ -581,7 +484,7 @@ pub const MAX_XDP_BROADCAST_PORTS: usize = 16;
 
 /// Per-CPU staging for a pending `BPF_F_BROADCAST`: the devmap ports and the
 /// exclude-ingress flag. Written by [`stage_xdp_broadcast`] while the BPF side
-/// holds `XDP_PROGS` (IRQs masked), drained by [`take_xdp_broadcast`] in the
+/// runs the program (IRQs masked), drained by [`take_xdp_broadcast`] in the
 /// same `rx_handler` call on the same CPU — the same discipline as the BPF-side
 /// redirect slot, and safe because NARF drains RX one frame at a time in a
 /// cooperative poll loop rather than by nested `rx_handler` re-entry.
@@ -596,7 +499,7 @@ const XDP_BCAST_EXCLUDE_INGRESS_BIT: u32 = 1 << 16;
 
 /// Stage the ports a `BPF_F_BROADCAST` will fan out to on this CPU, plus whether
 /// to skip the ingress iface. Called by the BPF `attach_xdp` bridge while it
-/// holds `XDP_PROGS`; [`take_xdp_broadcast`] reads it back in the same
+/// runs the program; [`take_xdp_broadcast`] reads it back in the same
 /// `rx_handler` call.
 pub fn stage_xdp_broadcast(ports: &[u32], exclude_ingress: bool) {
     let cpu = narf_lib::percpu::current_cpu();
@@ -626,56 +529,104 @@ pub fn take_xdp_broadcast(out: &mut [u32]) -> (usize, bool) {
     (n, meta & XDP_BCAST_EXCLUDE_INGRESS_BIT != 0)
 }
 
-/// Attach `prog` to `iface`, replacing any program already there.
+/// Attach `prog` to `iface` in the default mode (`dev_change_xdp_fd` with
+/// no flags: native when the interface has an [`XdpDevice`], else generic),
+/// replacing a program already in that mode.
 ///
 /// # Errors
 ///
-/// [`ClassifyError::CapRevoked`] if the capability is not live.
+/// [`ClassifyError::CapRevoked`] if the capability is not live; otherwise
+/// `dev_xdp_attach`'s refusal ([`ClassifyError::Attach`],
+/// [`ClassifyError::Device`]).
 pub fn install_xdp<M: CapType>(
     cap: &Cap<M, Grant>,
     iface: alloc::string::String,
     prog: alloc::boxed::Box<dyn XdpProgram>,
 ) -> Result<(), ClassifyError> {
-    require_attach_cap::<M>()?;
-    cap.check_live().map_err(|_| ClassifyError::CapRevoked)?;
-    // `dev_xdp_install` → `ndo_bpf(XDP_SETUP_PROG)` before the program
-    // takes effect; the driver's error refuses it.
-    if let Some(dev) = xdp_device(&iface) {
-        let info = XdpProgInfo {
-            has_frags: prog.xdp_has_frags(),
-        };
-        dev.xdp_setup(Some(info)).map_err(ClassifyError::Device)?;
-    }
-    let mut g = XDP_PROGS.lock();
-    g.retain(|(n, _)| *n != iface);
-    g.push((iface, prog));
-    XDP_ANY.store(true, Ordering::Release);
-    Ok(())
+    install_xdp_flags(cap, &iface, Arc::from(prog), None, 0)
 }
 
-/// Whether a program is attached to `iface` — what a native-XDP driver
-/// reads where Linux tests `dev->xdp_prog` (ring layout, the XDP receive
-/// path, its per-queue XDP counters). Lock-free when nothing is attached.
+/// `dev_change_xdp_fd(dev, extack, fd, expected_fd, flags)` with `prog` as
+/// the new program and `expected` as `old_prog` (see
+/// [`super::xdp_dev::dev_change_xdp_fd`]), after the capability checks.
+pub fn install_xdp_flags<M: CapType>(
+    cap: &Cap<M, Grant>,
+    iface: &str,
+    prog: Arc<dyn XdpProgram>,
+    expected: Option<Arc<dyn XdpProgram>>,
+    flags: u32,
+) -> Result<(), ClassifyError> {
+    require_attach_cap::<M>()?;
+    cap.check_live().map_err(|_| ClassifyError::CapRevoked)?;
+    dev_change_xdp_fd(iface, Some(prog), expected, flags)
+}
+
+/// Whether any mode holds a program on `iface` (`dev_xdp_prog_count`).
 pub fn xdp_attached(iface: &str) -> bool {
-    XDP_ANY.load(Ordering::Relaxed) && XDP_PROGS.lock().iter().any(|(n, _)| n == iface)
+    dev_xdp_prog_count(iface) != 0
 }
 
-/// Detach any program on `iface`. Returns whether one was removed.
+/// Detach the program in `iface`'s default mode (`dev_change_xdp_fd` with
+/// fd -1 and no flags). Returns whether one was removed.
 pub fn remove_xdp<M: CapType>(cap: &Cap<M, Grant>, iface: &str) -> Result<bool, ClassifyError> {
+    remove_xdp_flags(cap, iface, None, 0)
+}
+
+/// `dev_change_xdp_fd(dev, extack, -1, expected_fd, flags)`: detach the
+/// program in the mode `flags` names. Returns whether one was removed.
+pub fn remove_xdp_flags<M: CapType>(
+    cap: &Cap<M, Grant>,
+    iface: &str,
+    expected: Option<Arc<dyn XdpProgram>>,
+    flags: u32,
+) -> Result<bool, ClassifyError> {
     require_attach_cap::<M>()?;
     cap.check_live().map_err(|_| ClassifyError::CapRevoked)?;
-    // `ndo_bpf(XDP_SETUP_PROG, NULL)` for an attached program; a driver
-    // error keeps it recorded, as `dev_xdp_attach` does.
-    if xdp_prog_info(iface).is_some() {
-        if let Some(dev) = xdp_device(iface) {
-            dev.xdp_setup(None).map_err(ClassifyError::Device)?;
-        }
-    }
-    let mut g = XDP_PROGS.lock();
-    let before = g.len();
-    g.retain(|(n, _)| n != iface);
-    XDP_ANY.store(!g.is_empty(), Ordering::Release);
-    Ok(g.len() != before)
+    let mode = dev_xdp_mode(iface, flags);
+    let had = dev_xdp_prog(iface, mode).is_some();
+    dev_change_xdp_fd(iface, None, expected, flags)?;
+    Ok(had && dev_xdp_prog(iface, mode).is_none())
+}
+
+/// `bpf_xdp_link_attach` → `dev_xdp_attach_link` for BPF link `link_id`
+/// (`flags`: the link's `XDP_FLAGS_*`, modes only), after the capability
+/// checks.
+pub fn install_xdp_link<M: CapType>(
+    cap: &Cap<M, Grant>,
+    iface: &str,
+    link_id: u64,
+    prog: Arc<dyn XdpProgram>,
+    flags: u32,
+) -> Result<(), ClassifyError> {
+    require_attach_cap::<M>()?;
+    cap.check_live().map_err(|_| ClassifyError::CapRevoked)?;
+    dev_xdp_attach_link(iface, link_id, prog, flags)
+}
+
+/// `bpf_xdp_link_release` → `dev_xdp_detach_link`, after the capability
+/// checks.
+pub fn remove_xdp_link<M: CapType>(
+    cap: &Cap<M, Grant>,
+    iface: &str,
+    link_id: u64,
+    flags: u32,
+) -> Result<(), ClassifyError> {
+    require_attach_cap::<M>()?;
+    cap.check_live().map_err(|_| ClassifyError::CapRevoked)?;
+    dev_xdp_detach_link(iface, link_id, flags)
+}
+
+/// `bpf_xdp_link_update` for BPF link `link_id`, after the capability
+/// checks.
+pub fn update_xdp_link<M: CapType>(
+    cap: &Cap<M, Grant>,
+    iface: &str,
+    link_id: u64,
+    prog: Arc<dyn XdpProgram>,
+) -> Result<(), ClassifyError> {
+    require_attach_cap::<M>()?;
+    cap.check_live().map_err(|_| ClassifyError::CapRevoked)?;
+    super::xdp_dev::bpf_xdp_link_update(iface, link_id, prog)
 }
 
 /// (drops, aborts) attributed to XDP programs.
@@ -717,48 +668,48 @@ pub fn xdp_broadcasts() -> u64 {
     XDP_BROADCASTS.load(Ordering::Relaxed)
 }
 
-/// Run the attached program, if any.
+/// Run the interface's generic (`XDP_MODE_SKB`) program, if any — the
+/// `dev->xdp_prog` `do_xdp_generic` runs. A native (`XDP_MODE_DRV`) program
+/// is its driver's to run ([`bpf_prog_run_xdp`]), never the stack's.
 ///
-/// **The program runs while `XDP_PROGS` is held**, and with interrupts masked
-/// for that duration — `IrqSafeSpinLock` masks them for the guard's lifetime.
-/// An earlier version of this doc claimed the opposite of the body three lines
-/// below it, which is worse than no comment.
-///
-/// Two consequences, both real:
-///
-/// * A program that reached back into this module would deadlock on a
-///   non-reentrant lock. Safe only because the kfunc set is closed and audited
-///   and contains nothing that does — switch to `Arc` (the change
-///   `tracing::dispatch::fire` made) *before* widening it, not after.
-/// * Fuel bounds a program's *work*, not its *time*. With interrupts masked,
-///   a frame can spend up to `DEFAULT_FUEL` interpreted instructions with IRQs
-///   off. That is a latency characteristic of attaching a program at all, not
-///   something this function can fix; recorded in `bpf/specification/spec.md`
-///   §8 rather than left for someone to discover from a jitter graph.
+/// The program runs with interrupts masked and no classifier lock held (the
+/// slot hands out an `Arc`, the change `tracing::dispatch::fire` made), so a
+/// program reaching back into this module cannot deadlock on it. Fuel bounds
+/// a program's *work*, not its *time*: with interrupts masked, a frame can
+/// spend up to `DEFAULT_FUEL` interpreted instructions with IRQs off — a
+/// latency characteristic of attaching a program at all, recorded in
+/// `bpf/specification/spec.md` §8.
 pub fn run_xdp(iface: &str, frame: &mut [u8]) -> (XdpAction, usize) {
     // Fast path for the overwhelmingly common case: nothing attached. Without
     // this, every RX frame paid an IRQ-save, a `lock cmpxchg`, and a linear
-    // `String == &str` scan before the existing daemon and flow-table locks —
-    // roughly a third more locking on the bypass path for a feature that is
-    // off. `POLL_MODE` next door already uses this shape.
-    if !XDP_ANY.load(Ordering::Relaxed) {
+    // `String == &str` scan before the existing daemon and flow-table locks.
+    let Some(prog) = super::xdp_dev::generic_prog(iface) else {
         return (XdpAction::Pass, frame.len());
-    }
-    // The program runs while `XDP_PROGS` is held. That is a deliberate,
-    // recorded limitation rather than an oversight: `Box<dyn XdpProgram>` is
-    // not clonable, so releasing the lock first would need an `Arc` — exactly
-    // the change `tracing::dispatch::fire` made for the same reason. It is safe
-    // only because the kfunc set a program can reach is closed and audited and
-    // contains nothing that re-enters this module. If that ever stops being
-    // true, this deadlocks on a non-reentrant lock, so switch to `Arc` before
-    // widening the kfunc set rather than after.
-    let (action, len) = {
-        let g = XDP_PROGS.lock();
-        match g.iter().find(|(n, _)| n == iface) {
-            Some((_, p)) => p.run(iface, frame),
-            None => return (XdpAction::Pass, frame.len()),
-        }
     };
+    // The program runs with IRQs masked (the per-CPU redirect / staging slots
+    // in `narf-bpf` rely on it) but with no classifier lock held: the slot
+    // hands out an `Arc`, so a program reaching back into this module cannot
+    // deadlock on it.
+    let (action, len) = narf_lib::sync::without_interrupts(|| prog.run(iface, frame));
+    count_action(action);
+    // A resizing program can only deliver up to the caller frame's length; the
+    // run path already bounds the copy-back, so this is belt to that brace.
+    (action, len.min(frame.len()))
+}
+
+/// `bpf_prog_run_xdp(prog, xdp)` for a native driver's `xdp_buff`
+/// ([`XdpProgram::run_buff`]) with IRQs masked, counted like [`run_xdp`].
+pub fn bpf_prog_run_xdp(
+    prog: &Arc<dyn XdpProgram>,
+    iface: &str,
+    xdp: &mut XdpBuff<'_>,
+) -> XdpAction {
+    let action = narf_lib::sync::without_interrupts(|| prog.run_buff(iface, xdp));
+    count_action(action);
+    action
+}
+
+fn count_action(action: XdpAction) {
     match action {
         XdpAction::Drop => {
             XDP_DROPS.fetch_add(1, Ordering::Relaxed);
@@ -777,9 +728,6 @@ pub fn run_xdp(iface: &str, frame: &mut [u8]) -> (XdpAction, usize) {
         }
         XdpAction::Pass => {}
     }
-    // A resizing program can only deliver up to the caller frame's length; the
-    // run path already bounds the copy-back, so this is belt to that brace.
-    (action, len.min(frame.len()))
 }
 
 /// Classify an inbound L2 frame originating from `iface_name`.
@@ -808,7 +756,7 @@ pub fn classify_on(iface_name: &str, frame: &mut [u8], queue: Option<u16>) -> (V
     let len = match run_xdp(iface_name, &mut *frame) {
         (XdpAction::Drop | XdpAction::Aborted, _) => return (Verdict::Dropped, 0),
         // Retransmit verdicts return to the caller unconsumed by the bypass
-        // table: the caller sends the frame after `XDP_PROGS` is released, so
+        // table: the caller sends the frame after the program returned, so
         // no transmit happens with IRQs masked. The frame does NOT continue to
         // the daemon/flow table or the kernel stack.
         (XdpAction::Tx, len) => return (Verdict::Transmit, len),

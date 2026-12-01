@@ -400,6 +400,12 @@ where
     /// path can write it and the driver sees the mutation before it retransmits
     /// (`XDP_TX`) or forwards (`XDP_REDIRECT`) the frame.
     packet_region: Option<&'a mut [u8]>,
+    /// The frags of a driver-built `xdp_buff` (`skb_shared_info`), when the
+    /// program runs on one ([`Vm::with_xdp_buff`]): the packet region is then
+    /// `[data_hard_start, data_hard_start + frame_sz)` and the XDP intrinsics
+    /// apply Linux's `xdp_buff` bounds (`net::bypass::xdp_buff`) instead of
+    /// the staged buffer's.
+    xdp_frags: Option<&'a mut (dyn narf_net::bypass::xdp_buff::XdpFragOps + 'a)>,
     /// The live tracing wrapper a typed-probe program reads its declared fields
     /// from, paired with the certified typed-load sites the verifier proved.
     ///
@@ -427,10 +433,11 @@ where
 }
 
 // SAFETY: a `Vm<HeapStack>` owns its movable stack, and every borrowed program
-// input is immutable or uniquely borrowed and Send. The sole non-Send field
-// shape is `typed_probe`; it is always `None` for this specialization because
-// `with_typed_probe` exists only for `Vm<StackFrame>`. Fields are private, so
-// no caller can violate that construction invariant.
+// input is immutable or uniquely borrowed and Send. The non-Send field shapes
+// are `typed_probe` and `xdp_frags`; both are always `None` for this
+// specialization because `with_typed_probe` and `with_xdp_buff` exist only
+// for `Vm<StackFrame>`. Fields are private, so no caller can violate that
+// construction invariant.
 unsafe impl Send for Vm<'_, HeapStack> {}
 
 impl<S: VmStack> core::fmt::Debug for Vm<'_, S> {
@@ -484,6 +491,7 @@ impl<'a, S: VmStack> Vm<'a, S> {
             maps,
             map_indices: &[],
             packet_region: None,
+            xdp_frags: None,
             typed_probe: None,
             reserve_map: None,
             reserve_len: 0,
@@ -743,6 +751,91 @@ impl<'a, S: VmStack> Vm<'a, S> {
         }
         self.ctx[1] = new_end;
         0
+    }
+
+    /// Dispatch an XDP interpreter intrinsic (`kfuncs::is_xdp_intrinsic`):
+    /// R2.. carry its arguments (R1 is the synthetic context pointer).
+    fn xdp_intrinsic(&mut self, at: u32, id: i32) -> Result<u64, Trap> {
+        const EINVAL: i64 = -22;
+        let delta = self.regs[2] as i32;
+        if self.xdp_frags.is_none() {
+            // A staged (or bare) frame: NARF's staged-buffer bounds for the
+            // adjust calls, and a linear frame for the accessors.
+            if id == crate::kfuncs::XDP_ADJUST_HEAD_ID {
+                return Ok(self.xdp_adjust_head(delta));
+            }
+            if id == crate::kfuncs::XDP_ADJUST_TAIL_ID {
+                return Ok(self.xdp_adjust_tail(delta));
+            }
+        }
+        let Some(region) = self.packet_region.as_deref_mut() else {
+            return Ok(EINVAL as u64);
+        };
+        let base = region.as_ptr() as u64;
+        let (Some(data), Some(data_end)) = (
+            self.ctx[0].checked_sub(base).map(|v| v as usize),
+            self.ctx[1].checked_sub(base).map(|v| v as usize),
+        ) else {
+            return Ok(EINVAL as u64);
+        };
+        if data > data_end || data_end > region.len() {
+            return Ok(EINVAL as u64);
+        }
+        let mut none = narf_net::bypass::xdp_buff::NoFrags;
+        let frags: &mut dyn narf_net::bypass::xdp_buff::XdpFragOps =
+            match self.xdp_frags.as_deref_mut() {
+                Some(f) => f,
+                None => &mut none,
+            };
+        use narf_net::bypass::xdp_buff as xb;
+        let r: i64 = if id == crate::kfuncs::XDP_ADJUST_HEAD_ID {
+            let mut d = data;
+            let r = xb::xdp_adjust_head(&mut d, data_end, delta);
+            self.ctx[0] = base + d as u64;
+            i64::from(r)
+        } else if id == crate::kfuncs::XDP_ADJUST_TAIL_ID {
+            let mut e = data_end;
+            let r = xb::xdp_adjust_tail(region, data, &mut e, frags, delta);
+            self.ctx[1] = base + e as u64;
+            i64::from(r)
+        } else if id == crate::kfuncs::XDP_GET_BUFF_LEN_ID {
+            xb::xdp_buff_len(data, data_end, frags) as i64
+        } else {
+            // load / store: R2 offset, R3 a stack buffer, R4 its length.
+            let offset = self.regs[2] as u32;
+            let (buf, len) = (self.regs[3], self.regs[4]);
+            let ulen = usize::try_from(len).unwrap_or(usize::MAX);
+            let Some((lo, hi)) = (if ulen == 0 {
+                Some((0, 0))
+            } else {
+                self.stack_range(buf, ulen)
+            }) else {
+                return Err(Trap::BadAccess {
+                    at,
+                    addr: buf,
+                    len: ulen,
+                });
+            };
+            let region = self.packet_region.as_deref_mut().ok_or(Trap::BadAccess {
+                at,
+                addr: buf,
+                len: ulen,
+            })?;
+            let mut none = narf_net::bypass::xdp_buff::NoFrags;
+            let frags: &mut dyn narf_net::bypass::xdp_buff::XdpFragOps =
+                match self.xdp_frags.as_deref_mut() {
+                    Some(f) => f,
+                    None => &mut none,
+                };
+            let stack = &mut self.stack.bytes_mut()[lo..hi];
+            let r = if id == crate::kfuncs::XDP_LOAD_BYTES_ID {
+                xb::xdp_load_bytes(region, data, data_end, frags, offset, stack)
+            } else {
+                xb::xdp_store_bytes(region, data, data_end, frags, offset, stack)
+            };
+            i64::from(r)
+        };
+        Ok(r as u64)
     }
 
     /// The address a map handle carries.
@@ -1614,13 +1707,8 @@ impl<'a, S: VmStack> Vm<'a, S> {
         // this is the only backend that runs them. `delta` arrives in R2 as a
         // sign-extended 32-bit value; R1 is the (synthetic) context pointer,
         // which the intrinsic does not dereference.
-        if crate::kfuncs::is_xdp_adjust(id) {
-            let delta = self.regs[2] as i32;
-            self.regs[0] = if id == crate::kfuncs::XDP_ADJUST_HEAD_ID {
-                self.xdp_adjust_head(delta)
-            } else {
-                self.xdp_adjust_tail(delta)
-            };
+        if crate::kfuncs::is_xdp_intrinsic(id) {
+            self.regs[0] = self.xdp_intrinsic(at, id)?;
             self.regs[1..6].fill(0);
             return Ok(());
         }
@@ -1747,6 +1835,21 @@ impl<'a> Vm<'a, StackFrame<'a>> {
         sites: &'a [TypedLoadSite],
     ) -> Self {
         self.typed_probe = Some(TypedProbe { wrapper, sites });
+        self
+    }
+
+    /// Run on a driver-built `xdp_buff`: the packet region (bound with
+    /// [`Vm::with_packet_region`]) is the head buffer from
+    /// `data_hard_start`, and `frags` its `skb_shared_info` frags. The XDP
+    /// intrinsics then follow Linux's `xdp_buff` helpers
+    /// (`bpf_xdp_adjust_head` / `_tail` bounds and `-EINVAL`, the frags of
+    /// `bpf_xdp_get_buff_len` / `_load_bytes` / `_store_bytes`).
+    #[must_use]
+    pub fn with_xdp_buff(
+        mut self,
+        frags: &'a mut (dyn narf_net::bypass::xdp_buff::XdpFragOps + 'a),
+    ) -> Self {
+        self.xdp_frags = Some(frags);
         self
     }
 }

@@ -174,6 +174,13 @@ pub const XDP_ADJUST_HEAD_ID: i32 = fnv1a32_nonzero("bpf_xdp_adjust_head") as i3
 /// The kfunc id of `bpf_xdp_adjust_tail`.
 pub const XDP_ADJUST_TAIL_ID: i32 = fnv1a32_nonzero("bpf_xdp_adjust_tail") as i32;
 
+/// The kfunc id of `bpf_xdp_get_buff_len`.
+pub const XDP_GET_BUFF_LEN_ID: i32 = fnv1a32_nonzero("bpf_xdp_get_buff_len") as i32;
+/// The kfunc id of `bpf_xdp_load_bytes`.
+pub const XDP_LOAD_BYTES_ID: i32 = fnv1a32_nonzero("bpf_xdp_load_bytes") as i32;
+/// The kfunc id of `bpf_xdp_store_bytes`.
+pub const XDP_STORE_BYTES_ID: i32 = fnv1a32_nonzero("bpf_xdp_store_bytes") as i32;
+
 /// Whether `id` names one of the XDP frame-resizing interpreter intrinsics.
 ///
 /// Both `bpf_xdp_adjust_head`/`_tail` move the packet window inside the VM's
@@ -183,6 +190,19 @@ pub const XDP_ADJUST_TAIL_ID: i32 = fnv1a32_nonzero("bpf_xdp_adjust_tail") as i3
 #[must_use]
 pub fn is_xdp_adjust(id: i32) -> bool {
     id == XDP_ADJUST_HEAD_ID || id == XDP_ADJUST_TAIL_ID
+}
+
+/// Whether `id` names any XDP interpreter intrinsic: the two adjust calls
+/// and the multi-buffer accessors `bpf_xdp_get_buff_len`,
+/// `bpf_xdp_load_bytes` and `bpf_xdp_store_bytes`, which reach the
+/// `xdp_buff`'s frags (`skb_shared_info`) — state only the interpreter holds.
+/// The JIT refuses a program that calls one.
+#[must_use]
+pub fn is_xdp_intrinsic(id: i32) -> bool {
+    is_xdp_adjust(id)
+        || id == XDP_GET_BUFF_LEN_ID
+        || id == XDP_LOAD_BYTES_ID
+        || id == XDP_STORE_BYTES_ID
 }
 
 /// The `call` immediate for [`narf_yield`].
@@ -302,6 +322,44 @@ crate::kfunc! {
     pub fn bpf_xdp_adjust_tail(ctx: crate::types::XdpCtx, delta: i32) -> i64 {
         let _ = (ctx, delta);
         -12 // -ENOMEM
+    }
+
+    /// `bpf_xdp_get_buff_len(ctx)`: the frame's length including its frags
+    /// (`xdp_get_buff_len`). Interpreter intrinsic, as
+    /// [`bpf_xdp_adjust_head`]; this body never runs.
+    #[context(Atomic)]
+    pub fn bpf_xdp_get_buff_len(ctx: crate::types::XdpCtx) -> i64 {
+        let _ = ctx;
+        0
+    }
+
+    /// `bpf_xdp_load_bytes(ctx, offset, buf, len)`: copy `len` bytes at
+    /// `offset` of the frame — linear part and frags — into `buf`; `-EFAULT`
+    /// past 0xffff, `-EINVAL` past `xdp_get_buff_len`. Interpreter intrinsic;
+    /// this body never runs.
+    #[context(Atomic)]
+    pub fn bpf_xdp_load_bytes(
+        ctx: crate::types::XdpCtx,
+        offset: u32,
+        buf: &mut [u8],
+        _len: u64,
+    ) -> i64 {
+        let _ = (ctx, offset, buf);
+        -22 // -EINVAL
+    }
+
+    /// `bpf_xdp_store_bytes(ctx, offset, buf, len)`: as
+    /// [`bpf_xdp_load_bytes`], into the frame. Interpreter intrinsic; this
+    /// body never runs.
+    #[context(Atomic)]
+    pub fn bpf_xdp_store_bytes(
+        ctx: crate::types::XdpCtx,
+        offset: u32,
+        buf: &[u8],
+        _len: u64,
+    ) -> i64 {
+        let _ = (ctx, offset, buf);
+        -22 // -EINVAL
     }
 
     /// Copy one declared field from the current typed tracing object.
