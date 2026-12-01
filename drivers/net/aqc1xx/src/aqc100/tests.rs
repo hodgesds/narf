@@ -51,8 +51,12 @@ const FAKE_MPI_CONTROL: u64 = 0x368;
 const FAKE_MPI_STATE_1X: u64 = 0x36C;
 const FAKE_MPI_STATE_2X: u64 = 0x370;
 const FAKE_UCP_0X370: u64 = 0x370;
+/// FW 1.x efuse address; in FW 2.x the same address is
+/// `HW_ATL_FW2X_MPI_STATE2_ADDR`.
 const FAKE_EFUSE_1X: u64 = 0x374;
 const FAKE_EFUSE_2X: u64 = 0x364;
+/// `HW_ATL_FW2X_MPI_CONTROL2_ADDR` (FW 1.x: the MPI state word).
+const FAKE_MPI_CONTROL2_2X: u64 = 0x36C;
 const FAKE_MBOX_ADDR: u64 = 0x360;
 const FAKE_BOOT_EXIT_CODE: u64 = 0x388;
 const FAKE_DAISY_CHAIN: u64 = 0x704;
@@ -216,7 +220,18 @@ impl RegIo for FakeRegs {
             FAKE_MIF_VAL => *self.mif_val.lock(),
             FAKE_MPI_RPC_ADDR => self.rpc_addr,
             FAKE_MBOX_ADDR => self.mbox_addr,
-            FAKE_EFUSE_1X => self.efuse_addr,
+            FAKE_EFUSE_1X => {
+                if self.fw2x_mode {
+                    // FW 2.x: 0x374 is MPI_STATE2, where the firmware
+                    // acknowledges the MPI_CONTROL2 requests it handled
+                    // (Linux polls it for the statistics, temperature,
+                    // FW-request and link-drop bits). The fake handles
+                    // every request at once, so it mirrors control2.
+                    self.bank_read(FAKE_MPI_CONTROL2_2X)
+                } else {
+                    self.efuse_addr
+                }
+            }
             FAKE_EFUSE_2X => self.efuse_addr,
             FAKE_MPI_STATE_1X => {
                 if self.fw2x_mode {
@@ -808,9 +823,11 @@ fn smoke_aqc100_fake_bringup_fw2x_b1() -> TestResult {
     kt_assert_eq!(fw.name(), "aq_fw_2x_ops");
     kt_assert_eq!(hw.mbox_addr, 0x0010_0000);
     kt_assert_eq!(hw.rpc_addr, 0x0020_0000);
-    // FW2x: MPI_CONTROL carries the rate mask, CONTROL2 the FC bits.
+    // FW2x: MPI_CONTROL carries the rate mask, CONTROL2 the FC bits
+    // (PAUSE | ASYM_PAUSE from set_state(MPI_INIT), fc FULL) plus
+    // CAPS_HI_STATISTICS (bit 30), toggled by hw_init's update_stats.
     kt_assert_eq!(fake.observed(FAKE_MPI_CONTROL), 0xF20);
-    kt_assert_eq!(fake.observed(0x36C), 0x18);
+    kt_assert_eq!(fake.observed(0x36C), 0x4000_0018);
     kt_assert!(fw.update_link_status(&mut hw).is_ok());
     kt_assert_eq!(hw.aq_link_status.mbps, 2500);
     kt_assert_eq!(fake.observed(0x7040), 0x10000);
