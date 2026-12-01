@@ -38,6 +38,9 @@ const SOCKADDR_IN6_LEN: usize = 28;
 /// `IPV6_RECVERR` / `SOL_IPV6`.
 const IPV6_RECVERR: i32 = 25;
 const SOL_IPV6: i32 = 41;
+/// The bound the error queue keeps to when the socket's options are locked
+/// and its receive buffer size cannot be read (4 MiB).
+const MAX_ERR_RMEM: usize = 4 * 1024 * 1024;
 /// `IP_RECVERR` / `SOL_IP`.
 const IP_RECVERR: i32 = 11;
 const SOL_IP: i32 = 0;
@@ -437,7 +440,13 @@ impl ts::ErrQueue for SocketFile {
             };
         }
         let truesize = skb.truesize();
-        let rcvbuf = self.options.lock().rcvbuf as usize;
+        // A report can come from a send made with the options locked: do not
+        // wait for them. Without the receive buffer size, a fixed bound
+        // stands in.
+        let rcvbuf = self
+            .options
+            .try_lock()
+            .map_or(MAX_ERR_RMEM, |o| o.rcvbuf as usize);
         {
             let mut q = self.inet_err_queue.lock();
             let rmem = self.err_rmem.load(Ordering::Acquire);
