@@ -766,7 +766,12 @@ kernel_test_in!("modules/kabi", smoke_kabi_data_try_xmit_copy_charge_crosses);
 /// module's coherent buffer becomes the consumer's frame in place (same CPU
 /// address, the payload window kept) and leaves the module's DMA table; a
 /// window past the buffer, a ring nobody took or a handle already given
-/// leave the buffer where it was.
+/// leave the buffer where it was. "The buffer" is what
+/// `narf_dma_alloc_mapped` reserved and reported (`out_len`, a power-of-two
+/// page count, so a 256-byte request owns a whole page), not the request.
+/// The smoke retires its own adapter rather than relying on the bus's
+/// retired-context hook, so it leaves no registry entry behind for a later
+/// smoke that gets the same `eth<N>` name.
 fn smoke_kabi_data_ring_rx_hands_over_module_buffer() -> TestResult {
     use crate::kabi_data_rx::*;
     const TOKEN: u64 = 0xffff_ff37;
@@ -782,6 +787,7 @@ fn smoke_kabi_data_ring_rx_hands_over_module_buffer() -> TestResult {
     match publish_rings(OWNER, TOKEN, ifindex, dom) {
         0 => {}
         EOPNOTSUPP => {
+            retire_token(OWNER, TOKEN);
             narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
             return TestResult::Skip("no trusted net registry authority");
         }
@@ -790,10 +796,14 @@ fn smoke_kabi_data_ring_rx_hands_over_module_buffer() -> TestResult {
     let dma = narf_bus::driver_match::module_dma_alloc_mapped(OWNER, TOKEN, 256, 64, dom);
     let other = narf_bus::driver_match::module_dma_alloc_mapped(OWNER, TOKEN, 256, 64, dom);
     let (Ok(dma), Ok(other)) = (dma, other) else {
+        retire_token(OWNER, TOKEN);
         narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
         return TestResult::Skip("no DMA memory for the fixture");
     };
-    // SAFETY: the fixture's own fresh 256-byte buffer.
+    // A window that starts inside the reserved buffer and runs 44 bytes
+    // past its end.
+    let past_end = other.len as u32 - 6;
+    // SAFETY: the fixture's own fresh buffer of at least 256 bytes.
     unsafe {
         for i in 0..64usize {
             *((dma.cpu + i) as *mut u8) = i as u8;
@@ -815,7 +825,7 @@ fn smoke_kabi_data_ring_rx_hands_over_module_buffer() -> TestResult {
             RING_ALL,
             TOKEN,
             other.handle,
-            250,
+            past_end,
             50,
             1,
             meta,
@@ -842,7 +852,10 @@ fn smoke_kabi_data_ring_rx_hands_over_module_buffer() -> TestResult {
             && f.payload()[0] == 4
             && f.rx_meta().rx_hash == 0x77
     }));
+    retire_token(OWNER, TOKEN);
+    results.push(reg.with_interface(&name, |_| ()).is_none());
     narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+    drop(all);
     if fail_at("ring-dma", &results).is_some() {
         return TestResult::Fail("the module's mirror buffer was not handed over in place");
     }
