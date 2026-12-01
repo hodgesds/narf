@@ -674,6 +674,8 @@ pub struct VirtioNetPci {
     guest_offloads: u64,
     /// `rq->xdp_prog` (`virtnet_xdp_set`): the native XDP program.
     xdp_prog: XdpProgSlot,
+    /// The per-queue XDP counters (`virtnet_rq_stats` / `virtnet_sq_stats`).
+    pub(crate) xdp_stats: VirtnetXdpStats,
     /// `dev->xdp_features` ([`virtnet_xdp_features`]), read lock-free by a
     /// redirect into this device (`__xdp_enqueue`).
     xdp_features: AtomicU64,
@@ -1851,6 +1853,7 @@ impl VirtioNetPci {
                 0
             },
             xdp_prog: XdpProgSlot::new(),
+            xdp_stats: VirtnetXdpStats::new(),
             xdp_features: AtomicU64::new(virtnet_xdp_features(want_mrg, false)),
             mrg_rxbuf: want_mrg,
             ctrl_qidx,
@@ -4520,20 +4523,50 @@ pub(crate) const VIRTNET_XDP_MAX_SZ: u32 = (4096
     - skb_data_align(XDP_PACKET_HEADROOM + narf_net::bypass::xdp_buff::XDP_SKB_SHARED_INFO_SIZE)
     - ETH_HDR_LEN) as u32;
 
+/// One queue pair's XDP counters, as `virtnet_rq_stats` (`xdp_packets`,
+/// `xdp_tx`, `xdp_redirects`, `xdp_drops`) and `virtnet_sq_stats` (`xdp_tx`,
+/// `xdp_tx_drops`) keep them — `ethtool -S`'s `rx_queue_%u_xdp_*` /
+/// `tx_queue_%u_xdp_tx*`.
+#[derive(Debug, Default)]
+pub(crate) struct VirtnetXdpQueueStats {
+    pub rx_xdp_packets: AtomicU64,
+    pub rx_xdp_tx: AtomicU64,
+    pub rx_xdp_redirects: AtomicU64,
+    pub rx_xdp_drops: AtomicU64,
+    pub tx_xdp_tx: AtomicU64,
+    pub tx_xdp_tx_drops: AtomicU64,
+}
+
+/// Every queue pair's XDP counters.
+#[derive(Debug)]
+pub(crate) struct VirtnetXdpStats(pub [VirtnetXdpQueueStats; MAX_QUEUE_PAIRS as usize]);
+
+impl VirtnetXdpStats {
+    pub(crate) fn new() -> Self {
+        Self(core::array::from_fn(|_| VirtnetXdpQueueStats::default()))
+    }
+
+    /// Pair `q`'s counters (pair 0 past the last).
+    pub(crate) fn q(&self, q: usize) -> &VirtnetXdpQueueStats {
+        self.0.get(q).unwrap_or(&self.0[0])
+    }
+}
+
 /// `dev->xdp_features`: `virtnet_probe` sets `NETDEV_XDP_ACT_BASIC |
 /// NETDEV_XDP_ACT_REDIRECT | NETDEV_XDP_ACT_XSK_ZEROCOPY`, plus
 /// `NETDEV_XDP_ACT_RX_SG` with mergeable buffers; the first program adds
 /// `NETDEV_XDP_ACT_NDO_XMIT | _NDO_XMIT_SG`
 /// (`xdp_features_set_redirect_target(dev, true)`) and its removal clears
-/// them. NARF's virtio-net has no AF_XDP zero-copy (Linux
-/// `virtnet_xsk_pool_setup`; `bind_xsk` refuses), so `_XSK_ZEROCOPY` is not
-/// claimed.
+/// them. `_XSK_ZEROCOPY` is claimed as Linux's probe claims it; NARF's
+/// virtio-net has no AF_XDP zero-copy behind it (Linux
+/// `virtnet_xsk_pool_setup`; `bind_xsk` refuses), so a zero-copy bind fails
+/// and the socket falls back to copy mode.
 pub(crate) const fn virtnet_xdp_features(mrg_rxbuf: bool, redirect_target: bool) -> u64 {
     use narf_net::bypass::classifier::{
         NETDEV_XDP_ACT_BASIC, NETDEV_XDP_ACT_NDO_XMIT, NETDEV_XDP_ACT_NDO_XMIT_SG,
-        NETDEV_XDP_ACT_REDIRECT, NETDEV_XDP_ACT_RX_SG,
+        NETDEV_XDP_ACT_REDIRECT, NETDEV_XDP_ACT_RX_SG, NETDEV_XDP_ACT_XSK_ZEROCOPY,
     };
-    let mut f = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT;
+    let mut f = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT | NETDEV_XDP_ACT_XSK_ZEROCOPY;
     if mrg_rxbuf {
         f |= NETDEV_XDP_ACT_RX_SG;
     }
@@ -4766,6 +4799,12 @@ impl VirtioNetPci {
             }
             nxmit += 1;
         }
+        // virtnet_xdp_xmit: `xdp_tx += n`, `xdp_tx_drops += n - nxmit`.
+        let st = self.xdp_stats.q(pair);
+        st.tx_xdp_tx
+            .fetch_add(frames.len() as u64, Ordering::Relaxed);
+        st.tx_xdp_tx_drops
+            .fetch_add((frames.len() - nxmit as usize) as u64, Ordering::Relaxed);
         if flags & narf_net::bypass::classifier::XDP_XMIT_FLUSH != 0 {
             self.tx_kick_on(pair);
         }
@@ -4803,9 +4842,42 @@ impl VirtioNetPci {
         };
         let (action, len) = classifier::bpf_prog_run_xdp_slice(prog, name, frame);
         let frame = &mut frame[..len];
+        // virtnet_xdp_handler: `xdp_packets` per run, `xdp_tx` /
+        // `xdp_redirects` per verdict, and the caller's `xdp_drops` for every
+        // XDP_DROP it returns.
+        let st = self.xdp_stats.q(queue as usize);
+        st.rx_xdp_packets.fetch_add(1, Ordering::Relaxed);
+        let bump = |c: &AtomicU64| {
+            c.fetch_add(1, Ordering::Relaxed);
+        };
         match action {
-            XdpAction::Pass | XdpAction::RedirectCpu { .. } => {
+            XdpAction::Tx => bump(&st.rx_xdp_tx),
+            XdpAction::Redirect { .. }
+            | XdpAction::RedirectCpu { .. }
+            | XdpAction::RedirectXsk { .. }
+            | XdpAction::Broadcast => bump(&st.rx_xdp_redirects),
+            XdpAction::Drop | XdpAction::Aborted => bump(&st.rx_xdp_drops),
+            XdpAction::Pass => {}
+        }
+        match action {
+            XdpAction::Pass => {
                 narf_net::iface::on_rx_frame_from(name, frame);
+                false
+            }
+            // cpu_map_enqueue: the CPU's cpumap thread builds the skb
+            // (`__xdp_build_skb_from_frame`). The RX buffer has no XDP
+            // headroom to convert in place, so the xdp_frame is a copy; a
+            // failure is XDP_DROP.
+            XdpAction::RedirectCpu { cpu } => {
+                let dev_rx = narf_net::iface::ifindex_of(name).unwrap_or(0);
+                let queued = classifier::xdp_frame_copy(&XdpFrame::linear(frame), dev_rx)
+                    .ok_or(-12)
+                    .and_then(|f| classifier::cpu_map_enqueue(cpu, f));
+                if queued.is_err() {
+                    classifier::count_xdp_tx_drop();
+                    narf_net::iface::note_rx_drop(name, 1);
+                    bump(&st.rx_xdp_drops);
+                }
                 false
             }
             // virtnet_xdp_xmit(dev, 1, &xdpf, 0): none taken returns the
@@ -4820,6 +4892,7 @@ impl VirtioNetPci {
                 Err(_) => {
                     classifier::count_xdp_tx_drop();
                     narf_net::iface::note_rx_drop(name, 1);
+                    bump(&st.rx_xdp_drops);
                     false
                 }
             },
@@ -4829,6 +4902,7 @@ impl VirtioNetPci {
                 if classifier::xdp_redirect(ifindex, frame).is_err() {
                     classifier::count_xdp_tx_drop();
                     narf_net::iface::note_rx_drop(name, 1);
+                    bump(&st.rx_xdp_drops);
                 }
                 false
             }
@@ -4838,6 +4912,7 @@ impl VirtioNetPci {
                 if classifier::xsk_rcv(id, name, queue, frame).is_err() {
                     classifier::count_xdp_tx_drop();
                     narf_net::iface::note_rx_drop(name, 1);
+                    bump(&st.rx_xdp_drops);
                 }
                 false
             }
@@ -5122,6 +5197,7 @@ mod tx_tests {
                 has_ctrl_guest_offloads: false,
                 guest_offloads: 0,
                 xdp_prog: XdpProgSlot::new(),
+                xdp_stats: VirtnetXdpStats::new(),
                 xdp_features: AtomicU64::new(virtnet_xdp_features(false, false)),
                 mrg_rxbuf: false,
                 ctrl_qidx: 4,
@@ -6237,6 +6313,7 @@ mod tx_tests {
                     0
                 },
                 xdp_prog: XdpProgSlot::new(),
+                xdp_stats: VirtnetXdpStats::new(),
                 xdp_features: AtomicU64::new(virtnet_xdp_features(false, false)),
                 mrg_rxbuf: false,
                 has_rss: false,
@@ -7164,9 +7241,9 @@ mod tx_tests {
             if VIRTNET_XDP_MAX_SZ != 3506 {
                 return Err("max_sz is not PAGE_SIZE - SKB_DATA_ALIGN(256 + 320) - ETH_HLEN");
             }
-            if virtnet_xdp_features(false, false) != 0x03
-                || virtnet_xdp_features(true, false) != 0x23
-                || virtnet_xdp_features(true, true) != 0x67
+            if virtnet_xdp_features(false, false) != 0x0b
+                || virtnet_xdp_features(true, false) != 0x2b
+                || virtnet_xdp_features(true, true) != 0x6f
             {
                 return Err("xdp_features differ from virtnet_probe / set_redirect_target");
             }
@@ -7183,7 +7260,7 @@ mod tx_tests {
                 return Err("a single-buffer program was accepted above max_sz");
             }
             if fx.dev.xdp_prog.get().is_some()
-                || fx.dev.xdp_features.load(Ordering::Acquire) != 0x03
+                || fx.dev.xdp_features.load(Ordering::Acquire) != 0x0b
             {
                 return Err("a refused program changed the device");
             }
@@ -7191,13 +7268,13 @@ mod tx_tests {
                 .dev
                 .xdp_set(Some(xdp_info(XdpAction::Pass, true)))
                 .is_err()
-                || fx.dev.xdp_features.load(Ordering::Acquire) != 0x47
+                || fx.dev.xdp_features.load(Ordering::Acquire) != 0x4f
             {
                 return Err("a frags-aware program did not make the device a redirect target");
             }
             if fx.dev.xdp_set(None).is_err()
                 || fx.dev.xdp_prog.get().is_some()
-                || fx.dev.xdp_features.load(Ordering::Acquire) != 0x03
+                || fx.dev.xdp_features.load(Ordering::Acquire) != 0x0b
             {
                 return Err("removing the program left it or its redirect features");
             }
@@ -7239,6 +7316,13 @@ mod tx_tests {
             let before = unsafe { core::ptr::read_volatile(avail.add(1)) };
             if fx.dev.xdp_xmit(&[frame, frame], XDP_XMIT_FLUSH) != Ok(2) {
                 return Err("ndo_xdp_xmit did not take both frames");
+            }
+            // virtnet_xdp_xmit: sq xdp_tx += n, xdp_tx_drops += n - nxmit.
+            let sq = fx.dev.xdp_stats.q(pair);
+            if sq.tx_xdp_tx.load(Ordering::Relaxed) != 2
+                || sq.tx_xdp_tx_drops.load(Ordering::Relaxed) != 0
+            {
+                return Err("the send queue's XDP counters differ from virtnet_xdp_xmit");
             }
             // SAFETY: as above; indices are masked to QSIZE.
             let after = unsafe { core::ptr::read_volatile(avail.add(1)) };
@@ -7286,6 +7370,7 @@ mod tx_tests {
             hdr_flags: u8,
             action: XdpAction,
             expect: (u64, u64, u64),
+            xdp: (u64, u64),
         ) -> Result<(), &'static str> {
             let fixture = RxFixture::new(12, false, hdr_flags)?;
             drop(
@@ -7326,12 +7411,27 @@ mod tx_tests {
             if got != expect {
                 return Err("an XDP verdict was not delivered or counted as Linux does");
             }
+            // virtnet_rq_stats: xdp_packets per program run, xdp_drops per
+            // XDP_DROP (none for a frame dropped before the program).
+            let rq = fixture.dev.xdp_stats.q(0);
+            if (
+                rq.rx_xdp_packets.load(Ordering::Relaxed),
+                rq.rx_xdp_drops.load(Ordering::Relaxed),
+            ) != xdp
+            {
+                return Err("the RX queue's XDP counters differ from virtnet_xdp_handler");
+            }
             Ok(())
         }
         let run = || -> Result<(), &'static str> {
-            run_case(0, XdpAction::Pass, (1, 0, 0))?;
-            run_case(0, XdpAction::Drop, (0, 1, 1))?;
-            run_case(VIRTIO_NET_HDR_F_NEEDS_CSUM, XdpAction::Pass, (0, 1, 0))?;
+            run_case(0, XdpAction::Pass, (1, 0, 0), (1, 0))?;
+            run_case(0, XdpAction::Drop, (0, 1, 1), (1, 1))?;
+            run_case(
+                VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                XdpAction::Pass,
+                (0, 1, 0),
+                (0, 0),
+            )?;
             Ok(())
         };
         match run() {
