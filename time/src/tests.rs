@@ -9,6 +9,8 @@
 //! the verification mega-lib (or should move into a scheduler-side
 //! `tests.rs`).
 
+extern crate alloc;
+
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 fn smoke_monotonic_advances() -> TestResult {
@@ -1213,23 +1215,55 @@ fn smoke_ntp_frequency_and_slew_steer_the_clock_rate() -> TestResult {
         tx
     };
 
+    // Discriminator for #2654 (clock trio): the old failure strings carry
+    // no measured value, so a still-failing run cannot tell "steering is a
+    // no-op" (ppm ~0 with rate/mult unset) from a wrong-scale or reader
+    // defect. Report the measured ppm plus the live steer state: rate()
+    // is what set_rate last installed, params().mult the live multiplier,
+    // and the raw pair the counter scale it was derived from. Same
+    // Box::leak pattern as the timer-pump discriminator (#2659).
+    fn fail_rate(what: &str, ppm: i64) -> TestResult {
+        let p = crate::steer::params();
+        let (raw_mult, raw_shift) = crate::wall::cyc_to_ns_mult_shift();
+        let msg = alloc::format!(
+            "{} (measured {} ppm, steer rate {} ns/s<<32, mult {} shift {}, raw mult {} shift {})",
+            what,
+            ppm,
+            crate::steer::rate(),
+            p.mult,
+            p.shift,
+            raw_mult,
+            raw_shift
+        );
+        TestResult::Fail(alloc::boxed::Box::leak(msg.into_boxed_str()))
+    }
+
     ntp::__test_reset();
     wall::__test_reset();
     let result = (|| {
         let _ = set(ADJ_FREQUENCY, 250 << 16, 0, 0);
-        if !(230..=270).contains(&wall_rate_ppm(WINDOW_NS)) {
-            return TestResult::Fail("ADJ_FREQUENCY +250 ppm did not run the clock 250 ppm fast");
+        let ppm = wall_rate_ppm(WINDOW_NS);
+        if !(230..=270).contains(&ppm) {
+            return fail_rate(
+                "ADJ_FREQUENCY +250 ppm did not run the clock 250 ppm fast",
+                ppm,
+            );
         }
         let tx = set(ADJ_FREQUENCY, 600 << 16, 0, 0);
         if tx.freq != 500 << 16 {
             return TestResult::Fail("ADJ_FREQUENCY +600 ppm must read back as the 500 ppm limit");
         }
-        if !(480..=520).contains(&wall_rate_ppm(WINDOW_NS)) {
-            return TestResult::Fail("a frequency clamped to 500 ppm must steer 500 ppm");
+        let ppm = wall_rate_ppm(WINDOW_NS);
+        if !(480..=520).contains(&ppm) {
+            return fail_rate("a frequency clamped to 500 ppm must steer 500 ppm", ppm);
         }
         let _ = set(ADJ_FREQUENCY, 0, 0, 0);
-        if wall_rate_ppm(WINDOW_NS).abs() > 20 {
-            return TestResult::Fail("frequency 0 must return the clock to the counter's rate");
+        let ppm = wall_rate_ppm(WINDOW_NS);
+        if ppm.abs() > 20 {
+            return fail_rate(
+                "frequency 0 must return the clock to the counter's rate",
+                ppm,
+            );
         }
         // Slew only: PLL on, then a +50 ms phase (µs units).
         let _ = set(ADJ_STATUS, 0, 0, STA_PLL);
@@ -1241,8 +1275,9 @@ fn smoke_ntp_frequency_and_slew_steer_the_clock_rate() -> TestResult {
         }
         // One chunk is 3125 ppm; a live tick crossing a second boundary
         // mid-measurement may already apply the next, 2930 ppm.
-        if !(2_700..=3_300).contains(&wall_rate_ppm(WINDOW_NS)) {
-            return TestResult::Fail("a 50 ms slew did not run the clock ~3125 ppm fast");
+        let ppm = wall_rate_ppm(WINDOW_NS);
+        if !(2_700..=3_300).contains(&ppm) {
+            return fail_rate("a 50 ms slew did not run the clock ~3125 ppm fast", ppm);
         }
         TestResult::Pass
     })();

@@ -2630,12 +2630,25 @@ fn smoke_abi_time_ntp_frequency_steers_monotonic_not_raw() -> TestResult {
                     "ADJ_FREQUENCY +500 ppm did not steer CLOCK_REALTIME",
                 ),
             ] {
-                if !(480..=520).contains(&clock_rate_ppm(clock, &raw)?) {
-                    return Err(what);
+                // Discriminator for #2654: report the measured rate, so
+                // the next failure tells a no-op steer (ppm ~0) from a
+                // wrong-scale one. Same Box::leak pattern as the
+                // timer-pump discriminator (#2659).
+                let ppm = clock_rate_ppm(clock, &raw)?;
+                if !(480..=520).contains(&ppm) {
+                    let msg = alloc::format!("{} (measured {} ppm)", what, ppm);
+                    let s: &'static str = alloc::boxed::Box::leak(msg.into_boxed_str());
+                    return Err(s);
                 }
             }
-            if clock_rate_ppm(CLOCK_MONOTONIC_RAW, &kernel)?.abs() > 20 {
-                return Err("CLOCK_MONOTONIC_RAW must keep the counter's rate");
+            let ppm = clock_rate_ppm(CLOCK_MONOTONIC_RAW, &kernel)?;
+            if ppm.abs() > 20 {
+                let msg = alloc::format!(
+                    "CLOCK_MONOTONIC_RAW must keep the counter's rate (measured {} ppm)",
+                    ppm
+                );
+                let s: &'static str = alloc::boxed::Box::leak(msg.into_boxed_str());
+                return Err(s);
             }
             Ok(())
         })();
@@ -2644,8 +2657,14 @@ fn smoke_abi_time_ntp_frequency_steers_monotonic_not_raw() -> TestResult {
         if restored.is_none() {
             return Err("restoring frequency 0 failed");
         }
-        if clock_rate_ppm(CLOCK_MONOTONIC, &raw)?.abs() > 20 {
-            return Err("frequency 0 must return CLOCK_MONOTONIC to the counter's rate");
+        let ppm = clock_rate_ppm(CLOCK_MONOTONIC, &raw)?;
+        if ppm.abs() > 20 {
+            let msg = alloc::format!(
+                "frequency 0 must return CLOCK_MONOTONIC to the counter's rate (measured {} ppm)",
+                ppm
+            );
+            let s: &'static str = alloc::boxed::Box::leak(msg.into_boxed_str());
+            return Err(s);
         }
         Ok(())
     })

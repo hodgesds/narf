@@ -344,7 +344,16 @@ mod tests {
             };
             let want = u64::from(raw_mult) + u64::from(raw_mult) / 2000;
             if u64::from(mult).abs_diff(want) > 2 {
-                return Err("the vvar multiplier is not the +500 ppm steered one");
+                // Discriminator for #2654: report the published mult
+                // against the steered one, so the next failure tells a
+                // never-steered page (mult == raw) from a wrong-scale one.
+                let msg = alloc::format!(
+                    "the vvar multiplier is not the +500 ppm steered one (page mult {}, want {})",
+                    mult,
+                    want
+                );
+                let s: &'static str = alloc::boxed::Box::leak(msg.into_boxed_str());
+                return Err(s);
             }
             if vraw_mult != raw_mult || vraw_shift != raw_shift {
                 return Err("the vvar raw scale is not the counter's");
@@ -361,10 +370,40 @@ mod tests {
             let vdso_mono = base_ns + ((since * u128::from(mult)) >> shift) as u64;
             let vdso_raw = ((u128::from(cyc) * u128::from(vraw_mult)) >> vraw_shift) as u64;
             if vdso_mono.abs_diff(mono) > 2_000 {
-                return Err("the vDSO's CLOCK_MONOTONIC disagrees with the kernel's");
+                // Discriminator for #2654: the mult check above passed,
+                // so the page carries the steered multiplier — the
+                // disagreement must come from the anchor. Report the
+                // divergence plus the page anchor against the live steer
+                // params, so the next failure pins a stale page vs a
+                // live-anchor move between the two reads.
+                let live = narf_time::steer::params();
+                let msg = alloc::format!(
+                    "the vDSO's CLOCK_MONOTONIC disagrees with the kernel's (vdso {} vs kernel {} ns, diff {} ns; page mult {} shift {} cycle_last {} base_ns {}; live mult {} shift {} cycle_last {} base_ns {} rate {})",
+                    vdso_mono,
+                    mono,
+                    vdso_mono as i128 - mono as i128,
+                    mult,
+                    shift,
+                    cycle_last,
+                    base_ns,
+                    live.mult,
+                    live.shift,
+                    live.cycle_last,
+                    live.base_ns,
+                    narf_time::steer::rate()
+                );
+                let s: &'static str = alloc::boxed::Box::leak(msg.into_boxed_str());
+                return Err(s);
             }
             if vdso_raw.abs_diff(raw) > 2_000 {
-                return Err("the vDSO's CLOCK_MONOTONIC_RAW disagrees with the kernel's");
+                let msg = alloc::format!(
+                    "the vDSO's CLOCK_MONOTONIC_RAW disagrees with the kernel's (vdso {} vs kernel {} ns, diff {} ns)",
+                    vdso_raw,
+                    raw,
+                    vdso_raw as i128 - raw as i128
+                );
+                let s: &'static str = alloc::boxed::Box::leak(msg.into_boxed_str());
+                return Err(s);
             }
             Ok(())
         })();
