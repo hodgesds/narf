@@ -437,22 +437,39 @@ credits, frame }` out.
   (compiler-evaluated); re-exported by `wmi`.
 - Encoders return `WmiCmd { cmd_id, buf }` byte-identical to the
   Linux builder's `skb->data`; `WmiCmd::frame()` adds `wmi_cmd_hdr`.
-  INIT (`TargetResourceConfig::qca6390`, host mem chunks, hw mode),
-  SET_HW_MODE, PDEV_SET_PARAM / SET_REGDOMAIN / GET_TEMPERATURE /
-  BSS_CHAN_INFO_REQUEST,
+  INIT (`TargetResourceConfig::qca6390` / `::ipq8074`, host mem chunks,
+  hw mode), SET_HW_MODE, PDEV_SET_PARAM / SET_REGDOMAIN /
+  GET_TEMPERATURE / BSS_CHAN_INFO_REQUEST / LRO_CONFIG /
+  DFS_PHYERR_OFFLOAD_ENABLE, PDEV_SET_BIOS_SAR_TABLE / _GEO_TABLE,
   SET_CURRENT_COUNTRY, SET_INIT_COUNTRY, 11D_SCAN_START/STOP,
+  SCAN_PROB_REQ_OUI,
   VDEV_CREATE/DELETE/START/RESTART/UP/STOP/DOWN/SET_PARAM/INSTALL_KEY,
-  PEER_CREATE/DELETE/SET_PARAM/ASSOC, START_SCAN (+
+  VDEV_SET_TPC_POWER, VDEV_SET_WMM_PARAMS, PEER_CREATE/DELETE/SET_PARAM/
+  ASSOC, PEER_REORDER_QUEUE_SETUP/REMOVE, AP_PS_PEER_PARAM, START_SCAN (+
   `ScanReqParams::start_scan_init`), STOP_SCAN, SCAN_CHAN_LIST
-  (split by `max_msg_len`), MGMT_TX_SEND, STA_POWERSAVE_MODE/PARAM.
+  (split by `max_msg_len`), MGMT_TX_SEND, STA_POWERSAVE_MODE/PARAM,
+  TWT enable/disable/add/del/pause/resume dialog, the AP templates
+  (BCN_TMPL, PRB_TMPL, FILS discovery, P2P GO beacon IE), OBSS SPR / SRG
+  and non-SRG bitmaps / BSS-colour change and collision config, the
+  WoW / host-sleep set (GTK_OFFLOAD, NLO config start/stop, ARP/NS
+  offload, WOW enable / host wakeup / wakeup event / add-del pattern, HW
+  data filter, STA keepalive), and the debug UNIT_TEST /
+  DFS_SIMULATE_RADAR. SET_INIT_COUNTRY and PDEV_SET_REGDOMAIN have no
+  caller: WCN6855 has `current_cc_support`, so Linux uses
+  SET_CURRENT_COUNTRY only.
 - Decoders: `tlv_iter` / `TlvTable` (`ath11k_wmi_tlv_iter` +
   `wmi_tlv_policies[]`), `decode_event` → `WmiEvent`; SERVICE_READY,
   SERVICE_AVAILABLE (`ServiceMap`), SERVICE_READY_EXT/EXT2, READY
-  (device MAC), REG_CHAN_LIST_CC[_EXT], VDEV_START_RESP,
-  VDEV_STOPPED, VDEV/PEER_DELETE_RESP, PEER_ASSOC_CONF,
-  INSTALL_KEY_COMPLETE, PEER_STA_KICKOUT, SCAN, MGMT_RX (+
-  `rx_status()`), MGMT_TX_COMPLETION, ROAM, PDEV_TEMPERATURE,
-  PDEV_BSS_CHAN_INFO. Where
+  (device MAC), REG_CHAN_LIST_CC[_EXT], 11D_NEW_COUNTRY,
+  VDEV_START_RESP, VDEV_STOPPED, VDEV/PEER_DELETE_RESP,
+  PEER_ASSOC_CONF, INSTALL_KEY_COMPLETE, GTK_OFFLOAD_STATUS,
+  WOW_WAKEUP_HOST, PEER_STA_KICKOUT, SCAN, MGMT_RX (+ `rx_status()`),
+  MGMT_TX_COMPLETION, ROAM, PDEV_TEMPERATURE, PDEV_BSS_CHAN_INFO,
+  PDEV_DFS_RADAR_DETECTION, OBSS_COLOR_COLLISION_DETECTION,
+  TWT_ADD_DIALOG; UPDATE_STATS goes to `fw_stats::decode`. Everything
+  else is `WmiEvent::Unhandled` and dropped — CHAN_INFO,
+  PDEV_CSA_SWITCH_COUNT_STATUS, OFFLOAD_BCN_TX_STATUS, P2P_NOA,
+  PDEV_CTL_FAILSAFE_CHECK, PEER_STA_PS_STATECHG among them. Where
   Linux reads past a TLV unchecked, NARF rejects ("NARF-stricter" in
   the source).
 
@@ -858,7 +875,10 @@ Vec<BssInfo>` / `hw_scan(ssids, freqs, random_mac, colocated_6ghz)`
 BSS table), `associate(&AssociateRequest)` / `connect`, `disassociate()`,
 `poll() -> Option<LinkLoss>` (dispatch events: kickout, beacon miss →
 3 s deadline → up to two 500 ms requested-status Null / QoS Null probes;
-an ACK cancels the deadline, two no-ACK results cause connection loss;
+an ACK cancels the deadline, two no-ACK results cause connection loss —
+this is NARF's policy, not Linux's: ath11k probes at once through
+`ieee80211_beacon_loss` and its `connection_loss_work` disconnects 3 s
+after the miss unless a beacon arrives, ACKed probes or not;
 deauth / disassoc RX, 11d new country, regulatory updates — a new
 regd reaches the wiphy at once, and on a started pdev its
 WMI_SCAN_CHAN_LIST waits, as `ath11k_regd_update_chan_list_work` does,
