@@ -143,6 +143,9 @@ pub struct AqNicInner {
     /// `xdp_prog`: the attached XDP program, set by `ndo_bpf`
     /// (`netdev::aq_xdp_setup`); rings take it when they are allocated.
     pub xdp_prog: Option<AqXdpProg>,
+    /// `self->ndev`'s name for the `netdev_*` messages: the same slot as
+    /// [`AqNdev::ifname`] (shared, so it reads the published name).
+    pub ifname: Arc<crate::publish::IfName>,
 }
 
 impl core::fmt::Debug for AqNicInner {
@@ -384,7 +387,14 @@ impl AqNicInner {
             macsec_cfg: None,
             aq_hw_rx_fltrs: AqHwRxFltrs::default(),
             xdp_prog: None,
+            ifname: Arc::new(crate::publish::IfName::new()),
         }
+    }
+
+    /// `netdev_name(self->ndev)` for `netdev_info` / `netdev_warn` /
+    /// `netdev_err` (`""` before `register_netdev` published a name).
+    pub fn ndev_name(&self) -> &'static str {
+        self.ifname.get()
     }
 
     /// `aq_nic_get_cfg`.
@@ -566,6 +576,7 @@ impl AqNicInner {
             return Err(NicError::NotSupported);
         }
         if val > 15 {
+            narf_net::netdev_err!(self.ndev_name(), "downshift counter should be <= 15");
             return Err(NicError::Invalid);
         }
         self.hw.cfg.downshift_counter = val;
@@ -579,6 +590,11 @@ impl AqNicInner {
             return Err(NicError::NotSupported);
         }
         if val > 0 && val != AQ_HW_MEDIA_DETECT_CNT as i32 {
+            narf_net::netdev_err!(
+                self.ndev_name(),
+                "EDPD on this device could have only fixed value of {}",
+                AQ_HW_MEDIA_DETECT_CNT
+            );
             return Err(NicError::Invalid);
         }
         let r = fw.set_media_detect(&mut self.hw, val != 0);
@@ -646,6 +662,13 @@ impl AqNicInner {
 
         let ops = self.aq_hw_ops;
         if self.link_status.mbps != self.hw.aq_link_status.mbps {
+            narf_net::netdev_info!(
+                self.ndev_name(),
+                "{}: link change old {} new {}",
+                crate::hw::AQ_CFG_DRV_NAME,
+                self.link_status.mbps,
+                self.hw.aq_link_status.mbps
+            );
             let _ = self.aq_nic_update_interrupt_moderation_settings();
             if self.aq_ptp.is_some() {
                 // AQC113 TSG needs >= 100 Mbit/s full duplex.
@@ -984,6 +1007,12 @@ impl AqNicInner {
             return Err(NicError::Invalid);
         }
         self.hw.cfg.tc_max_rate[tc as usize] = if max_rate != 0 && max_rate < 10 {
+            narf_net::netdev_warn!(
+                self.ndev_name(),
+                "Setting {} to the minimum usable value of {}Mbps.",
+                "max rate",
+                10
+            );
             10
         } else {
             max_rate
@@ -1003,6 +1032,12 @@ impl AqNicInner {
             cfg.tc_min_rate_msk &= !(1 << tc);
         }
         cfg.tc_min_rate[tc as usize] = if min_rate != 0 && min_rate < 20 {
+            narf_net::netdev_warn!(
+                self.ifname.get(),
+                "Setting {} to the minimum usable value of {}Mbps.",
+                "min rate",
+                20
+            );
             20
         } else {
             min_rate
@@ -1054,12 +1089,15 @@ impl AqNic {
         pdev: Option<AqPciDev>,
         irqvecs: u32,
     ) -> Self {
+        let ndev = AqNdev::new();
+        let mut inner = AqNicInner::new(hw, board.ops, irqvecs);
+        inner.ifname = ndev.ifname.clone();
         Self {
             flags: AtomicU32::new(0),
             aq_hw_ops: board.ops,
             board,
-            inner: IrqSafeSpinLock::new(AqNicInner::new(hw, board.ops, irqvecs)),
-            ndev: AqNdev::new(),
+            inner: IrqSafeSpinLock::new(inner),
+            ndev,
             pdev,
             service_gen: AtomicU32::new(0),
             poll_gen: AtomicU32::new(0),
@@ -1194,7 +1232,7 @@ impl AqNic {
                     if is_valid_ether_addr(&addr) && aq_nic_is_valid_ether_addr(&addr) {
                         addr
                     } else {
-                        // "MAC is invalid, will use random."
+                        narf_net::netdev_warn!(g.ndev_name(), "MAC is invalid, will use random.");
                         eth_random_addr()
                     }
                 }
@@ -1867,6 +1905,13 @@ impl AqNic {
             }
             cfg.is_qos = tcs != 0;
             cfg.is_ptp = u32::from(cfg.tcs) <= AQ_HW_PTP_TC;
+            if !cfg.is_ptp {
+                narf_net::netdev_warn!(
+                    g.ndev_name(),
+                    "{}",
+                    "PTP is auto disabled due to requested TC count."
+                );
+            }
             // netdev_set_num_tc.
             g.ndev.num_tc = g.hw.cfg.tcs;
             // Changing the number of TCs might change the number of vectors.

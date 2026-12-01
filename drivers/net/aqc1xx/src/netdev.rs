@@ -92,8 +92,9 @@ pub struct AqNdevStats {
 
 /// The shared part of `struct net_device`.
 pub struct AqNdev {
-    /// The published `eth%d` name.
-    pub ifname: crate::publish::IfName,
+    /// The published `eth%d` name (shared with `AqNicInner::ifname`, so
+    /// the messages under the NIC lock name the interface).
+    pub ifname: Arc<crate::publish::IfName>,
     /// `netif_carrier_ok`; the lock also serialises publication.
     carrier: IrqSafeSpinLock<bool>,
     /// `netif_running`.
@@ -154,7 +155,7 @@ impl AqNdev {
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
         Self {
-            ifname: crate::publish::IfName::new(),
+            ifname: Arc::new(crate::publish::IfName::new()),
             carrier: IrqSafeSpinLock::new(false),
             running: AtomicBool::new(false),
             tx_enabled: AtomicBool::new(false),

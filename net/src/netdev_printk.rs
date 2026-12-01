@@ -108,19 +108,43 @@ pub fn netdev_debug_enabled() -> bool {
 /// address (`dev_driver_string(parent)`, `dev_name(parent)`), else
 /// `"<name>"`.
 pub fn netdev_prefix(name: &str) -> alloc::string::String {
+    // `netdev_name` + `netdev_reg_state`: a device without a name (or
+    // still the `eth%d` template) is not registered yet.
+    if name.is_empty() || name.contains('%') {
+        return alloc::string::String::from(UNNAMED_UNINITIALIZED);
+    }
     match crate::iface::driver_info(name) {
         Some((driver, _, bus)) if !bus.is_empty() => alloc::format!("{driver} {bus} {name}"),
         _ => alloc::string::String::from(name),
     }
 }
 
+/// `netdev_name(dev)` (`"(unnamed net_device)"`) and `netdev_reg_state(dev)`
+/// (`" (uninitialized)"`) of a device before `register_netdevice` named it.
+pub const UNNAMED_UNINITIALIZED: &str = "(unnamed net_device) (uninitialized)";
+
 /// Linux `netdev_printk(level, dev, fmt, ...)`. `Level::Debug` prints only
 /// while [`set_netdev_debug`] is on.
 pub fn netdev_printk(level: Level, name: &str, args: core::fmt::Arguments<'_>) {
+    use core::fmt::Write as _;
+    use narf_console::PriorityWriter as P;
     if level == Level::Debug && !netdev_debug_enabled() {
         return;
     }
-    narf_console::klog!("{}: {}", netdev_prefix(name), args);
+    // `dev_printk_emit(level[1] - '0', ...)`: the record carries the
+    // `KERN_*` level (`dmesg` shows it; `console_loglevel` filters only the
+    // physical console).
+    let prefix = netdev_prefix(name);
+    let _ = match level {
+        Level::Emerg => writeln!(P::<0>, "{prefix}: {args}"),
+        Level::Alert => writeln!(P::<1>, "{prefix}: {args}"),
+        Level::Crit => writeln!(P::<2>, "{prefix}: {args}"),
+        Level::Err => writeln!(P::<3>, "{prefix}: {args}"),
+        Level::Warning => writeln!(P::<4>, "{prefix}: {args}"),
+        Level::Notice => writeln!(P::<5>, "{prefix}: {args}"),
+        Level::Info => writeln!(P::<6>, "{prefix}: {args}"),
+        Level::Debug => writeln!(P::<7>, "{prefix}: {args}"),
+    };
 }
 
 /// Linux `netdev_err(dev, fmt, ...)`.

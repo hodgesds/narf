@@ -289,6 +289,10 @@ static DRIVER_INFO: SpinLock<Vec<(String, &'static str, String)>> = SpinLock::ne
 /// `netdev_printk`'s prefix: `"{driver} {bus} {name}"` once the driver
 /// info is published, else the name (the kernel's `netdev_prefix`).
 pub(crate) fn netdev_prefix(name: &str) -> String {
+    // `netdev_name` + `netdev_reg_state` before registration.
+    if name.is_empty() || name.contains('%') {
+        return String::from("(unnamed net_device) (uninitialized)");
+    }
     match DRIVER_INFO.lock().iter().find(|(n, ..)| n == name) {
         Some((_, driver, bus)) if !bus.is_empty() => alloc::format!("{driver} {bus} {name}"),
         _ => String::from(name),
@@ -308,6 +312,7 @@ macro_rules! netdev_info {
 }
 pub(crate) use netdev_info;
 pub(crate) use netdev_info as netdev_err;
+pub(crate) use netdev_info as netdev_warn;
 
 /// `narf_net::iface::set_driver_info` (`narf_netif_set_driver_info`).
 pub fn set_driver_info(

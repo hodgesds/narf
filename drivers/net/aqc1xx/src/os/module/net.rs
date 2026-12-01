@@ -211,8 +211,8 @@ pub mod narf_net {
     /// `ctl.rs`).
     pub(crate) use super::super::ctl_nic as nic;
 
-    /// `netdev_info!` / `netdev_err!` (`netdev_printk`).
-    pub(crate) use super::super::ctl::{netdev_err, netdev_info};
+    /// `netdev_info!` / `netdev_warn!` / `netdev_err!` (`netdev_printk`).
+    pub(crate) use super::super::ctl::{netdev_err, netdev_info, netdev_warn};
 
     /// `narf_net::macsec`: the offload behind the kernel's MACsec core
     /// (`ctl_macsec.rs`).
