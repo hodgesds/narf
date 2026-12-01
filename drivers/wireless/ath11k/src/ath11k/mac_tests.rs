@@ -4814,6 +4814,120 @@ fn smoke_ath11k_mac_link_loss() -> TestResult {
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_link_loss);
 
+/// A beacon frame from [`beacon`] with its TIM's DTIM period replaced.
+fn beacon_dtim(bssid: &[u8; 6], dtim_period: u8) -> Vec<u8> {
+    let mut b = beacon(bssid, SSID, 6, false);
+    let tim = b
+        .windows(4)
+        .position(|w| w == [0x05, 0x04, 0x00, 0x01])
+        .unwrap();
+    b[tim + 3] = dtim_period;
+    b
+}
+
+/// `ieee80211_rx_mgmt_beacon`'s first-beacon branch (net/mac80211/mlme.c:
+/// 7736-7746). A BSS known only from a probe response associates with
+/// `have_beacon` false (mlme.c:9592-9601, no `cbss->beacon_ies`), so
+/// `ieee80211_powersave_allowed` refuses PS (mlme.c:3419-3421) and no
+/// `BSS_CHANGED_BEACON_INFO` is sent at association (mlme.c:3988-3993).
+/// The first associated beacon sets `dtim_period = elems->dtim_period ?: 1`,
+/// runs `ieee80211_recalc_ps_vif` (→ `BSS_CHANGED_PS` →
+/// `ath11k_mac_vif_setup_ps`) and then `BSS_CHANGED_BEACON_INFO` →
+/// `WMI_VDEV_PARAM_DTIM_PERIOD` (ath11k mac.c:3584-3599).
+fn smoke_ath11k_mac_first_beacon_ps() -> TestResult {
+    run(|| {
+        let reg = us_reg(false);
+        let mut pr = beacon(&BSSID, SSID, 6, false);
+        pr[0] = 0x50; // Probe Response
+        pr[4..10].copy_from_slice(&OWN);
+        let c = FwCfg {
+            beacons: vec![(6, 50, pr)],
+            ..Default::default()
+        };
+        let (mut m, w) = started_mac(default_caps(), Some(&reg), c);
+        block(m.hw_scan(&[], &[2437], None, false)).unwrap();
+        ensure!(
+            m.bss_table()
+                .iter()
+                .any(|b| b.bssid == BSSID && b.beacon_ies.is_none()),
+            "BSS known from a probe response only"
+        );
+        take_sent(&w);
+        ensure!(block(m.connect(&open_req())).is_ok(), "open connect");
+        let sent = take_sent(&w);
+        ensure!(
+            !sent.iter().any(|c| c.cmd_id == WMI_STA_POWERSAVE_MODE_CMDID
+                || c.cmd_id == WMI_STA_POWERSAVE_PARAM_CMDID),
+            "no PS before a beacon (ieee80211_powersave_allowed)"
+        );
+        ensure!(
+            !sent
+                .iter()
+                .any(|c| *c == vdev(WMI_VDEV_PARAM_DTIM_PERIOD, 1)),
+            "no DTIM period before BSS_CHANGED_BEACON_INFO"
+        );
+        ensure!(m.vif().is_some_and(|v| !v.ps), "CAM after association");
+        // A beacon from another BSS is not ours.
+        let other = [0x02, 0x55, 0x55, 0x55, 0x55, 0x55];
+        w.lock()
+            .events
+            .push_back(mgmt_rx_event(6, 50, 2437, 0, &beacon_dtim(&other, 2)));
+        ensure!(block(m.poll()).is_none(), "foreign beacon");
+        ensure!(take_sent(&w).is_empty(), "foreign beacon programs nothing");
+        // The AP's first beacon, DTIM period 3.
+        w.lock()
+            .events
+            .push_back(mgmt_rx_event(6, 50, 2437, 0, &beacon_dtim(&BSSID, 3)));
+        ensure!(block(m.poll()).is_none(), "first beacon");
+        let mut want = ps_on();
+        want.push(vdev(WMI_VDEV_PARAM_DTIM_PERIOD, 3));
+        ensure!(
+            same_cmds(&take_sent(&w), &want),
+            "BSS_CHANGED_PS (setup_ps), then BEACON_INFO (DTIM 3)"
+        );
+        ensure!(
+            m.vif().is_some_and(|v| v.ps && v.dtim_period == 3),
+            "PS on, DTIM 3"
+        );
+        // Later beacons are not first beacons.
+        w.lock()
+            .events
+            .push_back(mgmt_rx_event(6, 50, 2437, 0, &beacon_dtim(&BSSID, 3)));
+        ensure!(block(m.poll()).is_none(), "second beacon");
+        ensure!(take_sent(&w).is_empty(), "no repeated PS / DTIM");
+
+        // A bogus first beacon with DTIM period 0 programs 1 ("a few bogus
+        // AP send dtim_period = 0"), and with power save off by the user
+        // (`!mgd->powersave`) only the DTIM period is sent.
+        let c = FwCfg {
+            beacons: vec![(6, 50, {
+                let mut pr = beacon(&BSSID, SSID, 6, false);
+                pr[0] = 0x50;
+                pr[4..10].copy_from_slice(&OWN);
+                pr
+            })],
+            ..Default::default()
+        };
+        let (mut m, w) = started_mac(default_caps(), Some(&reg), c);
+        block(m.hw_scan(&[], &[2437], None, false)).unwrap();
+        block(m.set_power_save(false));
+        take_sent(&w);
+        ensure!(block(m.connect(&open_req())).is_ok(), "open connect");
+        take_sent(&w);
+        w.lock()
+            .events
+            .push_back(mgmt_rx_event(6, 50, 2437, 0, &beacon_dtim(&BSSID, 0)));
+        ensure!(block(m.poll()).is_none(), "first beacon, PS off");
+        ensure!(
+            same_cmds(&take_sent(&w), &[vdev(WMI_VDEV_PARAM_DTIM_PERIOD, 1)]),
+            "DTIM 0 → 1, no PS when the user disabled it"
+        );
+        ensure!(m.vif().is_some_and(|v| !v.ps), "still CAM");
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_first_beacon_ps);
+
 /// `ieee80211_sta_process_chanswitch` through ath11k's live-vdev restart:
 /// a mode-1 beacon CSA closes data immediately, waits `(count - 1)` TBTTs,
 /// sends `WMI_VDEV_RESTART_REQUEST`, and only releases data after a beacon on

@@ -957,6 +957,12 @@ WMI_SCAN_CHAN_LIST waits, as `ath11k_regd_update_chan_list_work` does,
 for a non-IDLE 11d scan (at most `ATH11K_SCAN_TIMEOUT_HZ` = 20 s, then
 11d is forced IDLE) and for a running hw scan),
 `handle_event(frame)`, `connected_bssid()`.
+Station power save follows `ieee80211_powersave_allowed`: firmware PS
+(`ath11k_mac_vif_setup_ps`) is enabled once the AP is authorized and a
+beacon has been seen — from the cfg80211 BSS's beacon IEs at association,
+or on the first associated beacon, which also programs
+`WMI_VDEV_PARAM_DTIM_PERIOD` (`elems->dtim_period ?: 1`), as
+`ieee80211_rx_mgmt_beacon`'s `!have_beacon` branch does.
 `set_cqm_rssi(Option<CqmRssiConfig>)` retains mac80211's software CQM policy:
 no ath11k WMI command is required because this profile does not filter
 associated AP beacons. It exposes CQM_RSSI_LIST and uses their four-sample

@@ -1545,6 +1545,10 @@ struct Pending {
     /// `ieee80211_mgd_probe_ap(sdata, true)` →
     /// `ieee80211_cqm_beacon_loss_notify` for a beacon miss.
     cqm_beacon_loss: bool,
+    /// The associated AP's first beacon arrived (`!have_beacon` in
+    /// `ieee80211_rx_mgmt_beacon`): its DTIM period (`?: 1`) waits for the
+    /// deferred `ieee80211_recalc_ps_vif` + `BSS_CHANGED_BEACON_INFO`.
+    first_beacon_dtim: Option<u32>,
     /// Software CQM RSSI threshold crossings from associated-AP beacons.
     cqm_rssi: Vec<CqmRssiEvent>,
     /// Pdev-wide BSS channel-counter samples. The runtime drains these into
@@ -5428,6 +5432,36 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
     }
 
+    /// The associated AP's first beacon (`ieee80211_rx_mgmt_beacon`,
+    /// net/mac80211/mlme.c:7736-7746): `ieee80211_recalc_ps_vif` →
+    /// `BSS_CHANGED_PS` → `ath11k_mac_vif_setup_ps` now that
+    /// `ieee80211_powersave_allowed` can see `have_beacon`, then
+    /// `BSS_CHANGED_BEACON_INFO` → `WMI_VDEV_PARAM_DTIM_PERIOD` (ath11k
+    /// mac.c:3584-3599). Without it a station whose BSS entry came from a
+    /// probe response only stays in CAM for the whole association.
+    async fn station_first_beacon(&mut self) {
+        let Some(dtim) = self.pending.first_beacon_dtim.take() else {
+            return;
+        };
+        if !self
+            .link
+            .as_ref()
+            .is_some_and(|l| l.assoc && l.loss.is_none())
+        {
+            return;
+        }
+        let Some(vdev_id) = self.vif.as_ref().map(|v| v.vdev_id) else {
+            return;
+        };
+        if !self.vif.as_ref().is_some_and(|v| v.ps) {
+            self.setup_ps().await;
+        }
+        self.vif.as_mut().unwrap().dtim_period = dtim;
+        let _ = self
+            .vdev_param(vdev_id, WMI_VDEV_PARAM_DTIM_PERIOD, dtim)
+            .await;
+    }
+
     /// Send probe responses queued by management RX. `tx_mgmt_nowait` leaves
     /// the target descriptor live until the ordinary completion drain, which
     /// is exactly the mac80211 AP response ownership model.
@@ -5455,6 +5489,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
         self.process_back().await;
         self.mfp_deferred().await;
+        self.station_first_beacon().await;
         self.finish_channel_switch().await;
         self.finish_ap_channel_switch().await;
         self.finish_ap_color_change().await;
@@ -9617,6 +9652,15 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                             // beacon IEs before CSA/TPE consumers inspect it.
                             l.conn_loss_deadline = None;
                             l.connection_poll = false;
+                            if l.assoc && !l.have_beacon {
+                                // "If we haven't had a beacon before, tell the
+                                // driver about the DTIM period" and
+                                // re-evaluate power save (mlme.c:7736-7746);
+                                // "a few bogus AP send dtim_period = 0 or no
+                                // TIM IE".
+                                let dtim = ies.tim.map_or(0, |(_, period)| period).max(1);
+                                self.pending.first_beacon_dtim = Some(dtim as u32);
+                            }
                             l.have_beacon = true;
                             l.last_signal = Some(st.signal);
                             l.bss.capability = b.capability;
@@ -10717,10 +10761,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             authorized: false,
             ptk_installed: false,
             gtk_idx: None,
-            have_beacon: bss
-                .beacon_ies
-                .as_deref()
-                .is_some_and(|b| frame::find_elem(b, eid::TIM).is_some()),
+            // ieee80211_mgd_assoc / ieee80211_assoc_success
+            // (mlme.c:9592-9601, 6462-6468): any beacon IEs in the cfg80211
+            // BSS mean `have_beacon`; a missing TIM only gives DTIM 1.
+            have_beacon: bss.beacon_ies.is_some(),
             conn_loss_deadline: None,
             connection_poll: false,
             loss: None,
@@ -10746,6 +10790,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             }),
         });
         self.mfp = MfpState::default();
+        self.pending.first_beacon_dtim = None;
         // ── ieee80211_prep_connection ──
         // ieee80211_link_use_channel → ath11k_mac_op_assign_vif_chanctx
         self.vif.as_mut().unwrap().chanctx = Some(def);
@@ -11804,9 +11849,11 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             r
         };
         let vdev_id = self.vif.as_ref().unwrap().vdev_id;
-        // BSS_CHANGED_BEACON_INFO (have_beacon) → DTIM period
+        // BSS_CHANGED_BEACON_INFO (have_beacon) → DTIM period, from the
+        // BSS's beacon IEs as refreshed by any beacon since the scan.
         if l.have_beacon {
-            let dtim = bss
+            let dtim = l
+                .bss
                 .beacon_ies
                 .as_deref()
                 .and_then(|b| frame::find_elem(b, eid::TIM))
