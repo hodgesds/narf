@@ -713,6 +713,33 @@ pub fn p2pdma::map_type(provider: &BusDevice, client: &BusDevice) -> narf_io::p2
 These reads are passive fabric metadata taken without the peers' device
 capabilities, like `pci::upstream_bridge_commands`; nothing changes ACS.
 
+### 3.15 PCI driver shutdown
+
+```rust
+/// Linux `system_state` at `device_shutdown()`.
+pub enum SystemState { Restart, PowerOff }
+/// Linux `pci_driver::shutdown`.
+pub type PciShutdownFn = fn(device: BusDevice, cap: Cap<BusDeviceCap, Write>, state: SystemState);
+/// Companion registry keyed by match name (like `register_remove`).
+pub fn register_pci_shutdown(name: &'static str, shutdown: PciShutdownFn);
+/// `device_shutdown()` for bound PCI functions; returns the hooks run.
+pub fn shutdown_bound_pci_devices(authority: &Cap<BusRegistryCap, Grant>,
+                                  state: SystemState) -> Result<usize, CapError>;
+```
+
+`shutdown_bound_pci_devices` walks the recorded bindings (§9.6) newest
+first — Linux shuts devices down in reverse probe order — and invokes each
+bound match's shutdown hook with the bound device, a freshly minted
+`Cap<BusDeviceCap, Write>` (the probe mint) and the target state, which
+Linux drivers read from the `system_state` global (a halt powers off in
+NARF, so it reports `PowerOff`). A match without a hook is skipped (no
+`drv->shutdown`); bindings stay recorded. Bindings and hooks are copied
+out first, so no bus lock is held while a driver runs; hooks must be
+bounded and must not sleep on the scheduler. `PciMatch` itself carries no
+shutdown field, so existing match literals are untouched. The walk is run
+by `narf_power::system::reboot` / `power_off` after the legacy
+`register_shutdown_hook` list (`power/` §3.6).
+
 ## 4. Invariants & safety properties
 
 - The device registry is read-mostly and uses RCU for lookups.

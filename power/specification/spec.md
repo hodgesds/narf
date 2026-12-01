@@ -1394,6 +1394,10 @@ Before the platform call every transition runs `system::before_transition()`
 — Linux `kernel_shutdown_prepare` / `kernel_restart_prepare`: (1) the
 persistent-log flush; (2) the device shutdown hooks (`register_shutdown_hook`,
 reverse registration order; NVMe Flush + CC.SHN), NARF's `device_shutdown()`.
+`reboot` / `power_off` then run `system::pci_device_shutdown(state)`, the
+bound PCI drivers' `shutdown` callbacks (`bus/` §3.15, newest binding first,
+`SystemState::Restart` / `PowerOff`); `before_transition` itself still runs
+only the hook list.
 **No filesystem sync**: Linux `reboot(2)` "doesn't sync: do that yourself
 before calling this" — userspace (systemd-shutdown, the `reboot` binary, the
 in-tree shell's `reboot` / `poweroff` builtins) syncs and unmounts or remounts

@@ -217,6 +217,40 @@ pub fn register_remove(name: &'static str, remove: PciRemoveFn) {
     }
 }
 
+/// What the system is going down to when [`shutdown_bound`] runs —
+/// Linux's `system_state` at `device_shutdown()` (`SYSTEM_RESTART` /
+/// `SYSTEM_POWER_OFF`; NARF powers off on `SYSTEM_HALT`, so a halt
+/// reports `PowerOff`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SystemState {
+    Restart,
+    PowerOff,
+}
+
+/// Driver shutdown signature — Linux `pci_driver::shutdown`, run once
+/// per bound function before the platform resets or powers off. The
+/// driver receives the device it bound at probe time, a freshly minted
+/// authority cap and the target [`SystemState`] (Linux drivers read the
+/// `system_state` global). It quiesces DMA and may arm wake; it must be
+/// bounded and must not sleep on the scheduler.
+pub type PciShutdownFn = fn(device: BusDevice, cap: Cap<BusDeviceCap, Write>, state: SystemState);
+
+/// Shutdown hooks, keyed by match `name` like [`register_remove`]'s
+/// companion registry. A match without one is shut down as a no-op
+/// (Linux `pci_device_shutdown` with no `drv->shutdown`).
+static SHUTDOWN_FNS: IrqSafeSpinLock<Vec<(&'static str, PciShutdownFn)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// Register (or replace) the shutdown hook for match `name`.
+pub fn register_shutdown(name: &'static str, shutdown: PciShutdownFn) {
+    let mut g = SHUTDOWN_FNS.lock();
+    if let Some(pos) = g.iter().position(|e| e.0 == name) {
+        g[pos] = (name, shutdown);
+    } else {
+        g.push((name, shutdown));
+    }
+}
+
 /// One device a successful probe bound: the device as discovered
 /// plus the name of the match that claimed it. Recorded by
 /// `probe_all` so a later detach can route the remove hook to the
@@ -301,6 +335,35 @@ pub fn detach(authority: &Cap<BusRegistryCap, Grant>, addr: BusAddr) -> Result<b
         }
     }
     Ok(true)
+}
+
+/// `device_shutdown()` for bound PCI functions: every recorded binding,
+/// newest first (Linux shuts devices down in reverse probe order),
+/// whose match registered a shutdown hook has it invoked with the bound
+/// device, a freshly minted `Cap<BusDeviceCap, Write>` (the same mint
+/// as probing) and `state`. Bindings stay recorded. The binding list and
+/// the hook table are copied out first, so no bus lock is held while a
+/// driver runs. Returns the number of hooks run; a device the registry
+/// no longer offers is skipped. Cap-gated on the registry authority.
+pub fn shutdown_bound(
+    authority: &Cap<BusRegistryCap, Grant>,
+    state: SystemState,
+) -> Result<usize, CapError> {
+    authority.check_live()?;
+    let bound: Vec<(BusDevice, &'static str)> =
+        BOUND.lock().iter().map(|b| (b.device, b.name)).collect();
+    let hooks = SHUTDOWN_FNS.lock().clone();
+    let mut ran = 0;
+    for (device, name) in bound.into_iter().rev() {
+        let Some(&(_, shutdown)) = hooks.iter().find(|e| e.0 == name) else {
+            continue;
+        };
+        if let Ok((_handle, cap)) = claim_device_cap(authority, device.addr) {
+            shutdown(device, cap, state);
+            ran += 1;
+        }
+    }
+    Ok(ran)
 }
 
 /// Walk every device in the bus registry and bind a driver to it.
@@ -3035,6 +3098,7 @@ pub fn __reset_for_test() {
     MODULE_THUNKS.lock().clear();
     INTERNED_NAMES.lock().clear();
     REMOVE_FNS.lock().clear();
+    SHUTDOWN_FNS.lock().clear();
     BOUND.lock().clear();
     MONITOR_TOKENS.lock().clear();
 }

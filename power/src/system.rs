@@ -85,6 +85,17 @@ pub fn before_transition() {
     run_shutdown_hooks();
 }
 
+/// The bound PCI drivers' `shutdown` callbacks — Linux `device_shutdown`
+/// → `pci_device_shutdown` → `drv->shutdown` with `system_state` set to
+/// the transition's target — newest binding first, after
+/// [`before_transition`]'s shutdown hooks. Run by [`reboot`] /
+/// [`power_off`] only (not by `before_transition`, whose contract the
+/// hook-order tests pin).
+pub fn pci_device_shutdown(state: narf_bus::SystemState) {
+    let authority = narf_bus::bootstrap_registry_authority();
+    let _ = narf_bus::shutdown_bound_pci_devices(&authority, state);
+}
+
 /// Set by the first reboot / power-off to start; the transition runs once.
 static TRANSITION_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -151,6 +162,7 @@ pub fn reboot() -> ! {
     // Final persistent-log flush, then device shutdown (NVMe Flush + CC.SHN,
     // ...). No sync: see [`before_transition`].
     before_transition();
+    pci_device_shutdown(narf_bus::SystemState::Restart);
     // SAFETY: both reboot mechanisms hard-reset the platform —
     // they can't safely return.
     // SAFETY: Valid memory or trusted environment
@@ -182,6 +194,7 @@ pub fn reboot() -> ! {
 pub fn power_off() -> ! {
     begin_transition("power-off");
     before_transition();
+    pci_device_shutdown(narf_bus::SystemState::PowerOff);
     let (slp_typ_a, slp_typ_b) = select_s5_sleep_types(narf_aml::evaluate_s5());
     // SAFETY: enters S5 — the platform powers off; this call
     // is documented to never return.
@@ -263,6 +276,7 @@ pub fn hibernation_power_down(mode: HibernationMode) -> ! {
 pub fn reboot() -> ! {
     begin_transition("reboot");
     before_transition();
+    pci_device_shutdown(narf_bus::SystemState::Restart);
     // QEMU/KVM use HVC while bare-metal firmware commonly uses SMC. The
     // architecture PSCI layer owns that selection and the SMCCC clobber set.
     let _ = narf_arch::aarch64::psci::system_reset();
@@ -274,6 +288,7 @@ pub fn reboot() -> ! {
 pub fn power_off() -> ! {
     begin_transition("power-off");
     before_transition();
+    pci_device_shutdown(narf_bus::SystemState::PowerOff);
     let _ = narf_arch::aarch64::psci::system_off();
     narf_arch::halt_forever();
 }

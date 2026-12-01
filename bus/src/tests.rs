@@ -3211,6 +3211,97 @@ fn smoke_pci_detach_runs_remove_hook() -> TestResult {
 }
 kernel_test_in!("bus", smoke_pci_detach_runs_remove_hook);
 
+// ── Shutdown hooks (bus spec §9.6a) ──────────────────────────────
+//
+// `shutdown_bound` is `device_shutdown()` for bound PCI functions:
+// newest binding first, each match's registered shutdown hook with the
+// bound device and the target system state; hookless matches are
+// skipped and every binding stays recorded.
+
+/// `(bus << 8) | device` of each shutdown-hook call, in call order, with
+/// the state in bit 16 (1 = power-off).
+static SHUTDOWN_LOG: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<u32>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+fn shut_hook(
+    device: crate::BusDevice,
+    _cap: narf_capabilities::Cap<crate::registry::BusDeviceCap, narf_capabilities::Write>,
+    state: crate::driver_match::SystemState,
+) {
+    if let crate::addr::BusAddr::Pcie(a) = device.addr {
+        let off = u32::from(state == crate::driver_match::SystemState::PowerOff) << 16;
+        SHUTDOWN_LOG
+            .lock()
+            .push(off | ((a.bus as u32) << 8) | a.device as u32);
+    }
+}
+
+fn smoke_pci_shutdown_bound_runs_hooks_newest_first() -> TestResult {
+    use crate::driver_match::{
+        __reset_for_test, bound_count, probe_all, register_shutdown, shutdown_bound, MatchKind,
+        PciMatch, SystemState,
+    };
+    use crate::registry::{bootstrap_registry_authority, install};
+
+    let _restore = RegistryRestore::capture();
+    __reset_for_test();
+    SHUTDOWN_LOG.lock().clear();
+    let dev = |bus: u8, device: u16| {
+        let addr = crate::addr::PcieAddr::new(0, bus, 0, 0);
+        crate::BusDevice {
+            addr: crate::addr::BusAddr::Pcie(addr),
+            id: crate::DeviceId {
+                vendor: 0x1B36,
+                device,
+                class: 0x020000,
+                subsystem_vendor: 0,
+                subsystem_id: 0,
+            },
+            kind: crate::BusKind::Pcie {
+                addr,
+                cfg_phys: narf_memory::PhysAddr::new(0),
+            },
+        }
+    };
+    for (name, device) in [("shut-a", 0x0021), ("shut-b", 0x0022), ("shut-none", 0x0023)] {
+        crate::driver_match::register(PciMatch {
+            name,
+            kind: MatchKind::VendorDevice {
+                vendor: 0x1B36,
+                device,
+            },
+            probe: arb_bind_probe,
+        });
+    }
+    register_shutdown("shut-a", shut_hook);
+    register_shutdown("shut-b", shut_hook);
+    // Bound in registry order: 0x71 (a), 0x72 (b), 0x73 (no hook).
+    install(alloc::vec![dev(0x71, 0x0021), dev(0x72, 0x0022), dev(0x73, 0x0023)]);
+    let authority = bootstrap_registry_authority();
+    if probe_all(&authority) != Ok(3) {
+        return TestResult::Fail("probe_all did not bind the three synthetic devices");
+    }
+    match shutdown_bound(&authority, SystemState::PowerOff) {
+        Ok(2) => {}
+        _ => return TestResult::Fail("shutdown_bound did not run exactly the two hooks"),
+    }
+    if *SHUTDOWN_LOG.lock() != [0x1_7200, 0x1_7100] {
+        return TestResult::Fail("hooks not run newest binding first with POWER_OFF");
+    }
+    if bound_count() != 3 {
+        return TestResult::Fail("shutdown dropped a binding");
+    }
+    SHUTDOWN_LOG.lock().clear();
+    if shutdown_bound(&authority, SystemState::Restart) != Ok(2)
+        || *SHUTDOWN_LOG.lock() != [0x7200, 0x7100]
+    {
+        return TestResult::Fail("restart did not pass SYSTEM_RESTART");
+    }
+    __reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!("bus", smoke_pci_shutdown_bound_runs_hooks_newest_first);
+
 // ---------------------------------------------------------------------------
 // VMD child-binding fixture (issue #933). The real shape this
 // mirrors: the Intel VMD bridge sits in the boot-time device list;
