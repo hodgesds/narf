@@ -39,10 +39,12 @@ use crate::HwmonDevice;
 /// their fans over themselves.
 static COOLING_READY: AtomicBool = AtomicBool::new(false);
 
+/// One hwmon device's handed-over cooling devices.
+type HandedFans = (HwmonId, Vec<Arc<dyn CoolingDevice>>);
+
 /// The cooling devices handed over per hwmon device, for
 /// `thermal_cooling_device_unregister` when it goes away.
-static HANDED: IrqSafeSpinLock<Vec<(HwmonId, Vec<Arc<dyn CoolingDevice>>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static HANDED: IrqSafeSpinLock<Vec<HandedFans>> = IrqSafeSpinLock::new(Vec::new());
 
 /// A [`CoolingDevice`] backed by one controllable hwmon fan channel.
 ///
