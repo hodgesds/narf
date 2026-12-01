@@ -1369,22 +1369,39 @@ impl AqNic {
         self.service_gen.fetch_add(1, Ordering::AcqRel);
         crate::netdev::netif_carrier_off(self);
 
-        let mut g = self.lock();
-        let ops = g.aq_hw_ops;
-        let _ = ops.hw_irq_disable(&mut g.hw, u64::from(AQ_CFG_IRQ_MASK));
-        if g.hw.cfg.is_polling {
-            self.poll_gen.fetch_add(1, Ordering::AcqRel);
-        } else {
-            crate::pci::aq_pci_func_free_irqs(self, &mut g);
-        }
-        crate::ptp::aq_ptp_irq_free(self, &g);
-        {
+        let napis: Vec<Arc<crate::vec::AqNapi>> = {
+            let mut g = self.lock();
+            let ops = g.aq_hw_ops;
+            let _ = ops.hw_irq_disable(&mut g.hw, u64::from(AQ_CFG_IRQ_MASK));
+            if g.hw.cfg.is_polling {
+                self.poll_gen.fetch_add(1, Ordering::AcqRel);
+            } else {
+                crate::pci::aq_pci_func_free_irqs(self, &mut g);
+            }
+            crate::ptp::aq_ptp_irq_free(self, &g);
             let AqNicInner { aq_vec, hw, .. } = &mut *g;
             for v in aq_vec.iter_mut() {
                 v.stop(ops, hw);
             }
+            aq_vec.iter().map(|v| v.napi.clone()).collect()
+        };
+        // aq_vec_stop's napi_disable waits for a poll in flight; that pass
+        // takes the NIC lock, so the wait runs without it. napi_hash_del.
+        for napi in &napis {
+            napi.napi_disable_sync();
+            narf_net::netdev_genl::napi_del(napi.napi_id.swap(0, Ordering::AcqRel));
         }
-        crate::ptp::aq_ptp_ring_stop(&mut g);
+        let ptp = {
+            let mut g = self.lock();
+            crate::ptp::aq_ptp_ring_stop(&mut g);
+            g.aq_ptp.as_ref().map(|p| p.napi.clone())
+        };
+        if let Some(napi) = ptp {
+            napi.napi_disable_sync();
+            narf_net::netdev_genl::napi_del(napi.napi_id.swap(0, Ordering::AcqRel));
+        }
+        let mut g = self.lock();
+        let ops = g.aq_hw_ops;
         ops.hw_stop(&mut g.hw)
     }
 
@@ -1560,24 +1577,68 @@ impl AqNic {
             let vecs: Vec<_> = g
                 .aq_vec
                 .iter()
-                .map(|v| (v.napi.clone(), v.napi.generation()))
+                .map(|v| (v.napi.clone(), v.napi.generation(), v.aq_ring_param.cpu))
                 .collect();
             (vecs, crate::ptp::aq_ptp_napi(&g))
         };
-        for (i, (napi, gen)) in vecs.into_iter().enumerate() {
+        let ifname = self.ifname();
+        let online = narf_lib::smp::online_count().max(1);
+        for (i, (napi, gen, cpu)) in vecs.into_iter().enumerate() {
+            // napi_enable → napi_hash_add: the instance's napi_id.
+            napi.napi_id
+                .store(narf_net::netdev_genl::napi_add(ifname), Ordering::Release);
+            // The vector's interrupt is steered to `aq_ring_param.cpu`
+            // (`irq_set_affinity_hint(.., affinity_mask)`, ignored for a CPU
+            // that is not online), and NAPI polls on the CPU that took it.
+            let cpu = if cpu < online { cpu } else { 0 };
             let nic = self.clone();
-            narf_scheduler::spawn(async move {
-                crate::vec::aq_napi_poll_task(napi, gen, || nic.aq_vec_napi_poll_work(i)).await;
-            });
+            let n = napi.clone();
+            let deferral = narf_net::napi::rx_deferral_spec(cpu);
+            let has_deferral = deferral.is_some();
+            narf_scheduler::spawn_with_spec(
+                async move {
+                    crate::vec::aq_napi_poll_task(n, gen, has_deferral, || {
+                        nic.aq_vec_napi_poll_work(i)
+                    })
+                    .await;
+                },
+                narf_net::napi::rx_pump_spec(cpu),
+            );
+            if let Some(spec) = deferral {
+                let nic = self.clone();
+                narf_scheduler::spawn_with_spec(
+                    async move {
+                        crate::vec::aq_napi_deferral_task(napi, gen, || {
+                            nic.aq_vec_napi_poll_work(i)
+                        })
+                        .await;
+                    },
+                    spec,
+                );
+            }
         }
         if let Some((napi, gen)) = ptp {
+            // aq_ptp_ring_start's napi_enable → napi_hash_add.
+            napi.napi_id
+                .store(narf_net::netdev_genl::napi_add(ifname), Ordering::Release);
             let nic = self.clone();
+            let n = napi.clone();
+            let deferral = narf_net::napi::rx_deferral_spec(0).is_some();
             narf_scheduler::spawn(async move {
-                crate::vec::aq_napi_poll_task(napi, gen, || {
+                crate::vec::aq_napi_poll_task(n, gen, deferral, || {
                     crate::ptp::aq_ptp_napi_poll_work(&nic)
                 })
                 .await;
             });
+            if deferral {
+                let nic = self.clone();
+                narf_scheduler::spawn(async move {
+                    crate::vec::aq_napi_deferral_task(napi, gen, || {
+                        crate::ptp::aq_ptp_napi_poll_work(&nic)
+                    })
+                    .await;
+                });
+            }
         }
     }
 
@@ -1597,7 +1658,7 @@ impl AqNic {
             (false, 0)
         };
         let iface = self.ndev.ifname.get();
-        let work_done = {
+        let pass = {
             let mut g = self.lock();
             let ops = g.aq_hw_ops;
             let AqNicInner { aq_vec, hw, .. } = &mut *g;
@@ -1610,13 +1671,22 @@ impl AqNic {
                 mirror_queues,
                 out: &mut xout,
             };
-            v.poll_xdp(ops, hw, AQ_NAPI_BUDGET, xdp, &mut frames, Some(&mut env))
+            v.poll_clean(ops, hw, AQ_NAPI_BUDGET, xdp, &mut frames, Some(&mut env))
         };
         // TX: the queues the clean woke, and senders whose bytes completed.
         crate::netdev::aq_ndev_tx_wakeups(self, idx);
+        // Linux runs xdp_do_flush and napi_gro_receive inside the clean,
+        // before the refill: the stack gets the frames (and lets go of their
+        // pages) first, so the refill reuses what it freed.
         crate::netdev::aq_ndev_xdp_finish(self, xout);
         crate::netdev::aq_ndev_rx(self, frames);
-        work_done
+        let mut g = self.lock();
+        let ops = g.aq_hw_ops;
+        let AqNicInner { aq_vec, hw, .. } = &mut *g;
+        match aq_vec.get_mut(idx) {
+            Some(v) => v.poll_refill(ops, hw, AQ_NAPI_BUDGET, pass),
+            None => pass.work_done,
+        }
     }
 
     // ── TX ──────────────────────────────────────────────────────────

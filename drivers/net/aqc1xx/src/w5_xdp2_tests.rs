@@ -622,3 +622,90 @@ kernel_test_in!(
     "drivers/net/aqc113",
     smoke_aqc_w5_xdp2_cpumap_enqueues_frame
 );
+
+// ── NAPI ────────────────────────────────────────────────────────────
+
+/// `aq_vec_poll`'s order: the clean hands each skb to the stack
+/// (`napi_gro_receive`) before `aq_ring_rx_fill` runs, so frames the stack
+/// already let go of leave their pages to the ring — the refill reuses them
+/// (`pg_reuses`) rather than flipping. [`AqVec::poll_clean`] /
+/// [`AqVec::poll_refill`] split the pass there; a frame still held at the
+/// refill flips its page.
+fn smoke_aqc_w5_xdp2_refill_after_delivery_reuses_pages() -> TestResult {
+    let mut hw = b0_hw();
+    let mut results = Vec::new();
+    for hold in [false, true] {
+        let c = cfg(8);
+        let mut v = crate::vec::AqVec::alloc(0, &c);
+        let (Some(tx), Some(rx)) = (crate::w3_xdp_tests::tx_ring(8), xdp_rx_ring(8, None)) else {
+            return TestResult::Fail("ring alloc failed");
+        };
+        v.tx.push(tx);
+        v.rx.push(rx);
+        if !receive_singles(&mut v.rx[0], &mut hw, 4, 100) {
+            return TestResult::Fail("rx_receive did not take four frames");
+        }
+        let _ = v.napi.napi_enable();
+        let _ = v.napi.napi_schedule();
+        let mut out = Vec::new();
+        let pass = v.poll_clean(
+            crate::w3_xdp_tests::ops(),
+            &mut hw,
+            64,
+            false,
+            &mut out,
+            None,
+        );
+        let held = if hold {
+            core::mem::take(&mut out)
+        } else {
+            Vec::new()
+        };
+        drop(out);
+        let wd = v.poll_refill(crate::w3_xdp_tests::ops(), &mut hw, 64, pass);
+        let s = v.rx[0].stats.rx;
+        results.push((
+            wd,
+            pass.refill,
+            s.pg_reuses,
+            s.pg_flips,
+            v.napi.is_scheduled(),
+        ));
+        drop(held);
+        v.napi.napi_disable();
+    }
+    if results[0] != (4, 1, 3, 0, false) {
+        return TestResult::Fail("delivered frames did not leave their pages to the refill");
+    }
+    if results[1] != (4, 1, 0, 3, false) {
+        return TestResult::Fail("frames held across the refill did not flip their pages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_w5_xdp2_refill_after_delivery_reuses_pages
+);
+
+/// `napi_disable`: once it began no new pass starts (`poll_begin` refused),
+/// and its wait (`napi_disable_sync`) returns once the pass in flight
+/// ended.
+fn smoke_aqc_w5_xdp2_napi_disable_waits_for_pass() -> TestResult {
+    let n = crate::vec::AqNapi::new();
+    let _ = n.napi_enable();
+    if !n.poll_begin() {
+        return TestResult::Fail("an enabled instance refused a pass");
+    }
+    n.napi_disable();
+    if n.poll_begin() {
+        n.poll_end();
+        return TestResult::Fail("a pass started after napi_disable");
+    }
+    n.poll_end();
+    n.napi_disable_sync();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_w5_xdp2_napi_disable_waits_for_pass
+);

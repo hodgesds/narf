@@ -19,6 +19,18 @@ pub mod narf_scheduler {
         TaskId
     }
 
+    /// `TaskSpec`: the module executor has no placement or class.
+    #[derive(Copy, Clone, Debug, Default)]
+    pub struct TaskSpec;
+
+    /// `spawn_with_spec`: [`spawn`], the spec ignored.
+    pub fn spawn_with_spec<F: Future<Output = ()> + Send + 'static>(
+        f: F,
+        _spec: TaskSpec,
+    ) -> TaskId {
+        spawn(f)
+    }
+
     /// `yield_now`.
     pub fn yield_now() -> narf_module_rt::time::YieldNow {
         narf_module_rt::time::yield_now()

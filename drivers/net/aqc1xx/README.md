@@ -87,7 +87,11 @@ values come from the Linux sources (several lanes compiled the Linux code with g
   returns it), and an `xdp_frame` another device hands over is mapped in place
   (`aq_xdp_xmit_frames`; a lent one is still copied). Rings keep the program
   they were allocated with. Vectors and the
-  PTP ring are NAPI instances: the ISR schedules, a poll task polls.
+  PTP ring are NAPI instances: the ISR schedules, a poll task polls — a
+  vector's pinned to the CPU its interrupt is steered to (`aq_ring_param.cpu`),
+  ahead of that CPU's tasks, with a normal-class deferral task as `ksoftirqd`;
+  `napi_disable` waits for a pass in flight (outside the NIC lock), and a pass
+  delivers its frames before the refill, as Linux's clean does.
 - The interface registers down; `aq_ndev_open` / `aq_ndev_close` run on
   admin up / down from the driver's admin worker (NARF's open/stop hook
   must not block its caller), not synchronously in `dev_open`.
