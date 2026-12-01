@@ -476,6 +476,8 @@ pub struct RtlNic {
     rx_mode: IrqSafeSpinLock<crate::rtl8168::mac::RxMode>,
     /// Set once the asynchronous open (`rtl8169_up`) has completed.
     up: AtomicBool,
+    /// `netdev_warn_once` latch for "ASPM disabled on Tx timeout".
+    aspm_off_logged: AtomicBool,
     /// Pause / Asym_Pause still advertised: `rtl_jumbo_config` drops
     /// them for good once the MTU goes jumbo.
     pause_adv: AtomicBool,
@@ -660,6 +662,7 @@ impl RtlNic {
             aspm_manageable: AtomicBool::new(aspm_manageable),
             rx_mode: IrqSafeSpinLock::new(default_rx_mode(ver)),
             up: AtomicBool::new(false),
+            aspm_off_logged: AtomicBool::new(false),
             pause_adv: AtomicBool::new(true),
             pump_halves: IrqSafeSpinLock::new(Some((rx_prod, tx_cons))),
             self_ref: IrqSafeSpinLock::new(None),
@@ -1093,6 +1096,11 @@ impl RtlNic {
         if self.suspended.load(Ordering::Acquire) {
             return None;
         }
+        // `napi_disable` in `rtl8169_cleanup`: the RX path stays off the
+        // ring while a reset rewrites it, and before open completes.
+        if self.recovering.load(Ordering::Acquire) || !self.is_up() {
+            return None;
+        }
         let mut head_g = self.rx_head.lock();
         for _ in 0..RING_LEN {
             let slot = (*head_g) as usize % RING_LEN;
@@ -1413,6 +1421,38 @@ impl RtlNic {
         result
     }
 
+    /// `rtl_task`'s TX-timeout arm (r8169_main.c:4876-4897): a chip
+    /// whose TxConfig reads all-ones is not accessible — Linux resets the
+    /// secondary bus to revive it; otherwise ASPM L0s and L1 are
+    /// disabled on the link ("ASPM compatibility issues are a typical
+    /// reason for tx timeouts") and the full reset runs.
+    ///
+    /// LINUX-GAP: NARF has no `pci_reset_bus`; a dead chip is logged and
+    /// left alone instead of reset into a powered-off function.
+    pub async fn tx_timeout_work(&self) {
+        // SAFETY: identity-mapped MMIO.
+        if device_gone_txcfg(unsafe { self.mmio.read32(REG_TCR) }) {
+            log_line(format_args!(
+                "  r8169: TX timeout on an inaccessible chip; no bus reset"
+            ));
+            return;
+        }
+        if let Some((cap, device)) = &self.bus {
+            if narf_bus::pci_express::clear_and_set_link_control(
+                cap,
+                device,
+                TX_TIMEOUT_ASPM_OFF,
+                0,
+            )
+            .is_ok()
+                && !self.aspm_off_logged.swap(true, Ordering::AcqRel)
+            {
+                log_line(format_args!("  r8169: ASPM disabled on Tx timeout"));
+            }
+        }
+        let _ = self.recover().await;
+    }
+
     /// `rtl_reset_work` (r8169_main.c:4299): `rtl8169_cleanup` (mask +
     /// ack, RX close, RXDV gate + FIFO drain, `rtl_hw_reset`), clear
     /// the TX ring and cursors, re-arm every RX descriptor, then the
@@ -1709,7 +1749,11 @@ fn r8169_send_frame(cookie: u64, frame: &[u8], meta: narf_net::TxMeta) -> Result
 /// directly (issue #790) — unlike the multigig family, no rate
 /// hides behind the 1000M bit and no PHY read is needed.
 fn r8169_link_sample(status: u8) -> crate::publish::LinkSample {
-    if status & PHYSTAT_LINKSTS == 0 {
+    // An all-ones read is a function in D3cold / surprise-removed, not a
+    // 1000 Mb/s full-duplex link: TBI_Enable (bit 7) never reads 1 on
+    // these copper parts (Linux's 0xff "PCI power-save state" guard,
+    // `rtl8169_update_counters`, r8169_main.c:1929-1935).
+    if status == 0xff || status & PHYSTAT_LINKSTS == 0 {
         return crate::publish::LinkSample::DOWN;
     }
     let speed_mbps = if status & PHYSTAT_1000BPSF != 0 {
@@ -1891,6 +1935,16 @@ type PumpHalves = (Producer<Frame, RX_RING_N>, Consumer<Frame, TX_RING_N>);
 /// `PCI_EXP_LNKCTL_ASPM_L1` — Link Control bit 1.
 const LNKCTL_ASPM_L1: u16 = 0x0002;
 
+/// `PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_L0S` as Link Control bits 1:0,
+/// what `rtl_task` disables on a TX timeout.
+const TX_TIMEOUT_ASPM_OFF: u16 = 0x0003;
+
+/// A TxConfig read of all-ones: the function no longer answers (Linux
+/// `rtl_task`'s `RTL_R32(tp, TxConfig) == ~0`, `rtl_init_one`'s `-EIO`).
+const fn device_gone_txcfg(txcfg: u32) -> bool {
+    txcfg == u32::MAX
+}
+
 /// `tp->irq_mask` (`rtl_set_irq_mask`, r8169_main.c:5314): RxOK |
 /// RxErr | TxOK | TxErr | LinkChg.
 const IRQ_MASK: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0020;
@@ -2014,7 +2068,7 @@ impl narf_net::watchdog::NetdevWatchdog for RtlNic {
         let me = self.self_ref.lock().as_ref().and_then(|w| w.upgrade());
         if let Some(nic) = me {
             narf_scheduler::spawn(async move {
-                let _ = nic.recover().await;
+                nic.tx_timeout_work().await;
             });
         }
     }
@@ -2497,6 +2551,7 @@ mod tests {
                 aspm_manageable: AtomicBool::new(false),
                 rx_mode: IrqSafeSpinLock::new(super::default_rx_mode(0)),
                 up: AtomicBool::new(true),
+                aspm_off_logged: AtomicBool::new(false),
                 pause_adv: AtomicBool::new(true),
                 pump_halves: IrqSafeSpinLock::new(None),
                 self_ref: IrqSafeSpinLock::new(None),
@@ -2825,4 +2880,35 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_set_mac_and_rx_filter);
+
+    fn smoke_r8169_device_gone_and_timeout_policy() -> TestResult {
+        // All-ones PHYStatus is a dead function, not a 1G link.
+        if super::r8169_link_sample(0xff) != crate::publish::LinkSample::DOWN {
+            return TestResult::Fail("r8169 all-ones PHYStatus read as link up");
+        }
+        if !super::device_gone_txcfg(u32::MAX) || super::device_gone_txcfg(0x0300_0780) {
+            return TestResult::Fail("r8169 TxConfig device-gone rule mismatch");
+        }
+        // rtl_task disables PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_L0S.
+        if super::TX_TIMEOUT_ASPM_OFF != 0x0003 {
+            return TestResult::Fail("r8169 TX-timeout ASPM mask mismatch");
+        }
+        // The RX path stays off the ring while a reset owns it.
+        let fixture = TxTimeoutFixture::new();
+        let d = &fixture.device;
+        fixture_rx_complete(d, 0, (1 << 29) | (1 << 28) | 64, 64);
+        d.recovering.store(true, Ordering::Release);
+        if d.receive_with_meta().is_some() {
+            return TestResult::Fail("r8169 RX consumed the ring during a reset");
+        }
+        d.recovering.store(false, Ordering::Release);
+        if d.receive_with_meta().is_none() {
+            return TestResult::Fail("r8169 RX did not resume after the reset");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/r8169",
+        smoke_r8169_device_gone_and_timeout_policy
+    );
 }
