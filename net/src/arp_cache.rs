@@ -514,10 +514,9 @@ pub fn send_gratuitous_arp(iface_name: &str, addr: [u8; 4]) {
         None => return,
     };
     // A GARP is an ARP request with TPA == SPA (sender answers for itself).
-    let mut frame = [0u8; 60];
-    if let Some(n) = pkt::build_arp_request(&mut frame, snap.mac, addr, addr) {
-        let _ = snap.xmit(&frame[..n]);
-    }
+    let _ = crate::tcp_stack::arp_xmit(&snap, |frame| {
+        pkt::build_arp_request(frame, snap.mac, addr, addr)
+    });
 }
 
 /// RX path: called when an ARP reply arrives on `iface_name`. Updates the

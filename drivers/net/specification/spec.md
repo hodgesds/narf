@@ -288,7 +288,8 @@ The driver supplies, per device:
 | `tx_uses_picked_queue()` | `true`: a frame that finds its queue running goes to `try_xmit_requeue` / `try_xmit_copy` on the queue the stack picked (`skb->queue_mapping`); default `false`: the ordinary send hooks, which pick again |
 
 and creates one `TxQueue::new(TxQueueGeometry { ring_len, max_frame_descs })`
-per ring, from the ring's real length and the most descriptors one frame can
+per ring (`TxQueue::with_bql(..)` when its Linux original reports bytes to
+byte queue limits, as igc does), from the ring's real length and the most descriptors one frame can
 consume on that device (Linux `DESC_NEEDED`). The stop threshold is
 `max_frame_descs` free descriptors and the wake threshold twice that
 (`netif_txq_maybe_stop` / `netif_txq_completed_wake`, igc
@@ -304,6 +305,18 @@ The driver then calls, on that `TxQueue`:
 | `completed(pkts, bytes, free)` | once per reclaim batch | `netif_txq_completed_wake` |
 | `run_wakeups()` | from the completion context after a reclaim batch and from a periodic task, holding no queue lock | `__netif_schedule` / `tcp_tsq_handler` |
 | `reset()` | after a ring reset discarded its frames | `netdev_tx_reset_queue` |
+| `netdev_tx_sent_queue(bytes)` | a frame posted outside `sent` that Linux reports to BQL (igc's XSK frames, the launch-time filler) | `netdev_tx_sent_queue` |
+
+On a `with_bql` queue `sent` and `completed` also feed its `struct dql`
+(`narf_net::dql::Dql`, `lib/dynamic_queue_limits.c`): a frame that leaves
+`dql_avail` negative stops the queue for the stack
+(`__QUEUE_STATE_STACK_XOFF`; `TxQueue::xmit_stopped()` is
+`netif_xmit_stopped`, `is_stopped()` stays the driver's
+`netif_tx_queue_stopped`), and the completion that gives room back clears it
+and schedules the wake pass. `reset` clears it and `dql_reset`s. Every queue
+exposes its `dql()` as `/sys/class/net/<dev>/queues/tx-<n>/byte_queue_limits/`
+(`hold_time`, `inflight`, `limit`, `limit_max`, `limit_min`, `stall_cnt`,
+`stall_max`, `stall_thrs`); the qdisc bulks up to `dql_avail` bytes.
 
 A driver whose Linux original stops and wakes the queue itself, at its own
 thresholds, calls `stop()` and `wake()` where Linux calls them instead of
@@ -322,15 +335,24 @@ charge for the frame the driver builds.
 
 Every frame that is not new TCP data goes through the queue's qdisc
 (`TxQueue`, Linux's default `pfifo_fast` under `mq`): the stack picks the
-queue (`tx_select_queue_skb`); a running queue with an empty qdisc sends at
-once (`TCQ_F_CAN_BYPASS`); a stopped queue, or one with frames waiting,
-enqueues the frame in band `PRIO2BAND[priority & 15]` (three bands,
-`tx_queue_len` frames each, a full band drops: `NET_XMIT_DROP`). A busy
-refusal requeues the frame ahead of the bands (`dev_requeue_skb`): a
+queue (`tx_select_queue_skb`); an empty qdisc whose run the sender takes
+sends at once (`TCQ_F_NOLOCK`: `nolock_qdisc_is_empty` + `qdisc_run_begin`,
+`TCQ_F_CAN_BYPASS`); otherwise the frame is enqueued in band
+`PRIO2BAND[priority & 15]` (three bands, `tx_queue_len` frames each, a full
+band drops: `NET_XMIT_DROP`). A busy refusal, or a bypassing frame that
+finds the queue stopped, is requeued at the head (`dev_requeue_skb`): a
 `try_xmit_requeue` that hands it back, or an ordinary-hook refusal from a
 driver that stopped its queue. `run_wakeups` runs the qdisc first
-(`net_tx_action` → `qdisc_run`, one runner at a time, stopping at a stopped
-queue or a busy refusal) and then resumes waiting connections. No send path
+(`qdisc_run`, one runner at a time, stopping at a stopped queue or a busy
+refusal) and then resumes waiting connections. What a run cannot finish —
+a busy refusal on a queue the driver did not stop, a contended run, the
+`dev_tx_weight` quota (`txq::DEV_TX_WEIGHT`, 64 frames) spent — sets
+`__QDISC_STATE_MISSED`, and `qdisc_run_end` schedules the qdisc
+(`TxQueue::netif_schedule`, `__netif_schedule`) on the CPU's output queue;
+`txq::net_tx_action(cpu)`, a work on that CPU's `system_highpri_wq` pool
+(NARF's `NET_TX_SOFTIRQ`), runs it again. A stopped queue is marked
+draining instead (`qdisc_maybe_clear_missed`) and runs at the driver's
+wake. A deactivated queue is never scheduled. No send path
 offers a frame to a stopped queue (`netif_xmit_frozen_or_stopped`);
 `PACKET_QDISC_BYPASS` frames skip the qdisc and are refused on a stopped
 queue (`__dev_direct_xmit`). A queue the driver replaced has its qdisc reset
@@ -339,7 +361,30 @@ the next time it runs. `qdisc_len()`, `qdisc_drops()` and
 `activate()` are `dev_deactivate` / `dev_activate` (`noop_qdisc` while
 deactivated: a frame offered is dropped and counted in `tx_dropped`, and
 the sender sees success, `NET_XMIT_CN`; what waited is dropped); a queue
-starts active.
+starts active. The core's link watch drives them for every device with the
+contract: a carrier change the driver reports (`iface::set_link_metadata*`)
+on an up device is `linkwatch_do_dev` (`txq::dev_activate` with carrier,
+`txq::dev_deactivate` without, before NETDEV_CHANGE), `dev_close`
+deactivates after NETDEV_GOING_DOWN, `dev_open` activates if the device has
+carrier, and `set_tx_backpressure` on an up device gives the new queues the
+device's state. A driver that never reported carrier counts as having it
+(`NetIfaceEntry::carrier_known`). A driver need not call them itself.
+
+`tc qdisc` (rtnetlink `RTM_NEWQDISC` / `RTM_DELQDISC` / `RTM_GETQDISC` dumps,
+`net/src/netlink_route/tc.rs`, `sch_api.c`'s `__tc_modify_qdisc` /
+`__tc_get_qdisc` / `tc_fill_qdisc`) shows and changes these qdiscs: a
+multi-queue device's root `mq` (handle 0 by default; `txq::root_qdisc`)
+with each queue's qdisc in class `<mq>:<n + 1>`, a single-queue device's
+queue qdisc at the root. Kinds: `pfifo_fast`, `pfifo` (`limit`, default
+`tx_queue_len`), `noqueue` (root only; never queues: a stopped queue or a
+down device drops), and `mq` (root of a multi-queue device). Deleting a
+class's qdisc leaves `noop_qdisc` there; deleting the root restores the
+default tree. A root `pfifo` / `pfifo_fast` on a multi-queue device (one
+qdisc shared by every queue) is `-EOPNOTSUPP`. Each queue reports its kind,
+handle, limit and `qdisc_stats()` (bytes / packets that left it, qlen,
+backlog, drops, requeues). `IFLA_TXQLEN` in `RTM_SETLINK`
+(`iface::change_tx_queue_len`, `netif_change_tx_queue_len`) resizes the
+`pfifo_fast` bands; `IFLA_QDISC` is the root's kind.
 
 `TxQueue::stopped_too_long(now, threshold)` lets the driver's periodic task
 report a queue that stays stopped; igc logs one rate-limited line after a

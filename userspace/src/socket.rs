@@ -1075,6 +1075,8 @@ pub struct SocketFile {
     send_udp_gso: IrqSafeSpinLock<BTreeMap<u64, Result<u16, i64>>>,
     /// Per-task `SCM_TXTIME` hardware launch time (`u64` nanoseconds).
     send_txtime: IrqSafeSpinLock<BTreeMap<u64, u64>>,
+    /// This task's in-flight `sendmsg` `SO_PRIORITY` cmsg.
+    send_priority: IrqSafeSpinLock<BTreeMap<u64, u32>>,
     /// `sk_shutdown`: `RCV_SHUTDOWN` / `SEND_SHUTDOWN` bits set by
     /// shutdown(2). Read by the AF_INET datagram path.
     sk_shutdown: AtomicU8,
@@ -2302,6 +2304,7 @@ impl SocketFile {
             send_pktinfo: IrqSafeSpinLock::new(BTreeMap::new()),
             send_udp_gso: IrqSafeSpinLock::new(BTreeMap::new()),
             send_txtime: IrqSafeSpinLock::new(BTreeMap::new()),
+            send_priority: IrqSafeSpinLock::new(BTreeMap::new()),
             sk_shutdown: AtomicU8::new(0),
             sk_rxhash: core::sync::atomic::AtomicU32::new(0),
             net_ns_id: core::sync::atomic::AtomicU64::new(net_ns_id),
@@ -3521,6 +3524,26 @@ impl SocketFile {
         self.send_txtime
             .lock()
             .insert(crate::handlers::current_task_id(), txtime);
+    }
+
+    /// Stash this task's in-flight `sendmsg` `SO_PRIORITY` cmsg.
+    pub(crate) fn stash_send_priority(&self, priority: u32) {
+        self.send_priority
+            .lock()
+            .insert(crate::handlers::current_task_id(), priority);
+    }
+
+    /// `sockc.priority` for this send: the `SO_PRIORITY` cmsg, else
+    /// `sk_priority` (`sockcm_init` / `ipcm_init_sk`).
+    pub(crate) fn send_priority(&self) -> u32 {
+        self.take_send_priority()
+            .unwrap_or_else(|| self.options.lock().ext.priority)
+    }
+
+    pub(crate) fn take_send_priority(&self) -> Option<u32> {
+        self.send_priority
+            .lock()
+            .remove(&crate::handlers::current_task_id())
     }
 
     pub(crate) fn take_send_txtime(&self) -> Option<u64> {
@@ -9119,6 +9142,9 @@ impl SocketFile {
                 // A connected ping socket numbers its datagrams from
                 // `inet_id` (`ip_select_ident_segs` keys on `inet_daddr`).
                 let connected = self.icmp_echo.lock().peer.is_some();
+                // `ping_v4_sendmsg`: `ipc.sockc.priority` (`sk_priority` or
+                // the `SO_PRIORITY` cmsg), taken before the options lock.
+                let priority = self.send_priority();
                 // `ping_v4_sendmsg`: `ipc.oif = sk_bound_dev_if`, else
                 // IP_UNICAST_IF; the source is the bound address.
                 let opts = {
@@ -9132,6 +9158,7 @@ impl SocketFile {
                         } else {
                             o.ext.ip_uc_index
                         },
+                        priority,
                     }
                 };
                 match narf_net::icmp_sock::icmp_echo_send_with(
@@ -9559,13 +9586,14 @@ impl SocketFile {
                     } else {
                         64
                     };
-                    match narf_net::ipv6_stack::send_icmp6_in(
+                    match narf_net::ipv6_stack::send_icmp6_prio_in(
                         net_ns_id,
                         &iface_name,
                         source,
                         dest.0,
                         buf,
                         hop_limit,
+                        self.send_priority(),
                     ) {
                         Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
                             SocketOpResult::Ok(buf.len() as u64)

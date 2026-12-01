@@ -1536,6 +1536,8 @@ pub fn init_per_task_state() {
     crate::rps_files::install();
     // `/proc/net/vlan` (8021q's `vlan_proc_init`); same reasoning.
     crate::vlan_files::install();
+    // `queues/tx-<n>/byte_queue_limits/*` and `net.core.dev_weight*`.
+    crate::txq_files::install();
     narf_filesystem::procfs::net::register_table("net/unix", crate::socket::proc_sockets::render_unix);
     // `/proc/narf/tasks`: scheduler tasks `/proc` does not list, and what
     // they still hold (see `narf_tasks_report`).
