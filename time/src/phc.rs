@@ -145,6 +145,105 @@ pub const fn scaled_ppm_to_ppb(scaled_ppm: i64) -> i64 {
     ((1 + scaled_ppm) * 125) >> 13
 }
 
+/// `ADJ_*` mode bits (`include/uapi/linux/timex.h`) [`clock_adjtime`] reads.
+pub const ADJ_OFFSET: u32 = 0x0001;
+pub const ADJ_FREQUENCY: u32 = 0x0002;
+pub const ADJ_SETOFFSET: u32 = 0x0100;
+pub const ADJ_NANO: u32 = 0x2000;
+
+/// The `struct __kernel_timex` fields Linux `ptp_clock_adjtime` reads and
+/// writes; the caller copies the rest of the user's timex back unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhcTimex {
+    pub modes: u32,
+    /// `offset` (`ADJ_OFFSET`, µs, or ns with `ADJ_NANO`).
+    pub offset: i64,
+    /// `freq`: scaled ppm (ppm with a 16-bit fraction).
+    pub freq: i64,
+    /// `time.tv_sec` (`ADJ_SETOFFSET`).
+    pub time_sec: i64,
+    /// `time.tv_usec`: µs, or ns with `ADJ_NANO`.
+    pub time_usec: i64,
+}
+
+const NSEC_PER_SEC: i64 = 1_000_000_000;
+/// `KTIME_SEC_MAX` (`KTIME_MAX / NSEC_PER_SEC`).
+const KTIME_SEC_MAX: i64 = i64::MAX / NSEC_PER_SEC;
+/// `TIME_SETTOD_SEC_MAX` (`KTIME_SEC_MAX - TIME_UPTIME_SEC_MAX`).
+const TIME_SETTOD_SEC_MAX: i64 = KTIME_SEC_MAX - 30 * 365 * 24 * 3600;
+
+/// Linux `ptp_clock_adjtime` (the `posix_clock_operations.clock_adjtime`
+/// of every PHC), after `pc_clock_adjtime`'s descriptor checks:
+///
+/// - `ADJ_SETOFFSET`: the offset (`time`, its sub-second part in µs unless
+///   `ADJ_NANO`) must be below a second (-EINVAL) and leave the clock a
+///   valid settod time (`timespec64_valid_settod` of now + offset,
+///   -EINVAL); then `adjtime(delta)` — the clock's frequency is kept.
+/// - else `ADJ_FREQUENCY`: a `freq` whose `(1 + freq) * 125` overflows,
+///   or whose `scaled_ppm_to_ppb` is beyond `±max_adj`, is -ERANGE;
+///   then `adjfine(freq)`.
+/// - else `ADJ_OFFSET`: `adjphase`, which no NARF clock has: -EOPNOTSUPP.
+/// - else no modes: read back the dialed frequency into `freq`.
+/// - any other modes: -EOPNOTSUPP.
+///
+/// Other mode bits ride along unread. NARF has no virtual clocks, so the
+/// free-running (-EBUSY) check never fires, and the dialed frequency is
+/// the clock's [`HardwareClock::frequency_ppb`] in scaled ppm.
+pub fn clock_adjtime(clock: &dyn HardwareClock, tx: &mut PhcTimex) -> Result<(), i32> {
+    const EINVAL: i32 = 22;
+    const ERANGE: i32 = 34;
+    const EOPNOTSUPP: i32 = 95;
+    if tx.modes & ADJ_SETOFFSET != 0 {
+        let sec = tx.time_sec;
+        let mut nsec = tx.time_usec;
+        if tx.modes & ADJ_NANO == 0 {
+            nsec = nsec.wrapping_mul(1000);
+        }
+        if nsec as u64 >= NSEC_PER_SEC as u64 {
+            return Err(EINVAL);
+        }
+        // Make sure the offset is valid: now + offset must be a valid
+        // settod time.
+        let now = i128::from(clock.read_ns()?);
+        let sum = now + i128::from(sec) * i128::from(NSEC_PER_SEC) + i128::from(nsec);
+        if sum < 0 || sum / i128::from(NSEC_PER_SEC) >= i128::from(TIME_SETTOD_SEC_MAX) {
+            return Err(EINVAL);
+        }
+        // ktime_set(ts.tv_sec, ts.tv_nsec).
+        let delta = if sec >= KTIME_SEC_MAX {
+            i64::MAX
+        } else {
+            sec.wrapping_mul(NSEC_PER_SEC).wrapping_add(nsec)
+        };
+        clock.adjust(delta, clock.frequency_ppb())
+    } else if tx.modes & ADJ_FREQUENCY != 0 {
+        // scaled_ppm_to_ppb() multiplies (1 + freq) by 125 in s64; reject
+        // a freq large enough to overflow that, which would otherwise wrap
+        // the result back into the max_adj range.
+        if tx
+            .freq
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(125))
+            .is_none()
+        {
+            return Err(ERANGE);
+        }
+        let ppb = scaled_ppm_to_ppb(tx.freq);
+        let max_adj = i64::from(clock.max_adjust_ppb());
+        if ppb > max_adj || ppb < -max_adj {
+            return Err(ERANGE);
+        }
+        clock.adjfine(tx.freq)
+    } else if tx.modes & ADJ_OFFSET != 0 {
+        Err(EOPNOTSUPP)
+    } else if tx.modes == 0 {
+        tx.freq = i64::from(clock.frequency_ppb()) * 65536 / 1000;
+        Ok(())
+    } else {
+        Err(EOPNOTSUPP)
+    }
+}
+
 pub trait HardwareClock: core::fmt::Debug + Send + Sync {
     fn read_ns(&self) -> Result<u64, i32>;
     fn set_ns(&self, ns: u64) -> Result<(), i32>;
@@ -597,6 +696,140 @@ mod tests {
         }
     }
     kernel_test_in!("time", smoke_phc_unregister_preserves_open_reference);
+
+    /// A clock that records what `clock_adjtime` asked of it: the last
+    /// `adjust(delta, ppb)` and `adjfine(scaled_ppm)`, `max_adj` 1000.
+    #[derive(Debug)]
+    struct Rec {
+        ns: AtomicU64,
+        ppb: core::sync::atomic::AtomicI32,
+        adjusts: IrqSafeSpinLock<Vec<(i64, i32)>>,
+        fines: IrqSafeSpinLock<Vec<i64>>,
+    }
+    impl HardwareClock for Rec {
+        fn read_ns(&self) -> Result<u64, i32> {
+            Ok(self.ns.load(Ordering::Relaxed))
+        }
+        fn set_ns(&self, v: u64) -> Result<(), i32> {
+            self.ns.store(v, Ordering::Relaxed);
+            Ok(())
+        }
+        fn adjust(&self, d: i64, p: i32) -> Result<(), i32> {
+            self.adjusts.lock().push((d, p));
+            self.ns.store(
+                (self.ns.load(Ordering::Relaxed) as i64 + d) as u64,
+                Ordering::Relaxed,
+            );
+            Ok(())
+        }
+        fn frequency_ppb(&self) -> i32 {
+            self.ppb.load(Ordering::Relaxed)
+        }
+        fn max_adjust_ppb(&self) -> u32 {
+            1000
+        }
+        fn adjfine(&self, scaled_ppm: i64) -> Result<(), i32> {
+            self.fines.lock().push(scaled_ppm);
+            self.ppb
+                .store(scaled_ppm_to_ppb(scaled_ppm) as i32, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// Linux `ptp_clock_adjtime`, case by case. The boundaries are
+    /// `scaled_ppm_to_ppb` (`(1 + freq) * 125 >> 13`) against `max_adj`
+    /// 1000: freq 65600 → 1000, 65601 → 1001; -65536 → -1000, -65601 →
+    /// -1001; `i64::MAX / 125` overflows `(1 + freq) * 125`.
+    fn smoke_phc_clock_adjtime_follows_ptp_clock_adjtime() -> TestResult {
+        let c = Rec {
+            ns: AtomicU64::new(5_000_000_000),
+            ppb: core::sync::atomic::AtomicI32::new(0),
+            adjusts: IrqSafeSpinLock::new(Vec::new()),
+            fines: IrqSafeSpinLock::new(Vec::new()),
+        };
+        let run = |modes: u32, freq: i64, sec: i64, usec: i64| {
+            let mut tx = PhcTimex {
+                modes,
+                freq,
+                time_sec: sec,
+                time_usec: usec,
+                ..PhcTimex::default()
+            };
+            (clock_adjtime(&c, &mut tx), tx.freq)
+        };
+        let result = (|| {
+            // ADJ_FREQUENCY: adjfine(freq) within max_adj, -ERANGE beyond
+            // (the driver is not called).
+            if run(ADJ_FREQUENCY, 65_600, 0, 0) != (Ok(()), 65_600)
+                || run(ADJ_FREQUENCY, -65_536, 0, 0).0 != Ok(())
+                || *c.fines.lock() != [65_600, -65_536]
+            {
+                return Err("in-range ADJ_FREQUENCY did not reach adjfine");
+            }
+            if run(ADJ_FREQUENCY, 65_601, 0, 0).0 != Err(34)
+                || run(ADJ_FREQUENCY, -65_601, 0, 0).0 != Err(34)
+                || run(ADJ_FREQUENCY, i64::MAX / 125, 0, 0).0 != Err(34)
+                || run(ADJ_FREQUENCY, i64::MAX, 0, 0).0 != Err(34)
+                || c.fines.lock().len() != 2
+            {
+                return Err("ADJ_FREQUENCY beyond max_adj not -ERANGE");
+            }
+            // Modes without SETOFFSET / FREQUENCY / OFFSET: -EOPNOTSUPP,
+            // and nothing reaches the clock. ADJ_OFFSET needs adjphase.
+            for modes in [
+                ADJ_NANO,
+                0x1000,
+                0x0010,
+                0x0004,
+                ADJ_OFFSET,
+                ADJ_OFFSET | ADJ_NANO,
+            ] {
+                if run(modes, 0, 0, 0).0 != Err(95) {
+                    return Err("modes-only clock_adjtime not -EOPNOTSUPP");
+                }
+            }
+            if !c.adjusts.lock().is_empty() || c.fines.lock().len() != 2 {
+                return Err("a refused mode reached the clock");
+            }
+            // modes 0: the dialed frequency back in freq (-1000 ppb).
+            if run(0, 7, 0, 0) != (Ok(()), -65_536) {
+                return Err("modes-0 read wrong");
+            }
+            // ADJ_SETOFFSET: sub-second part < 1 s, µs unless ADJ_NANO;
+            // the frequency is not touched, even with ADJ_FREQUENCY set.
+            if run(ADJ_SETOFFSET, 0, 0, 1_000_000).0 != Err(22)
+                || run(ADJ_SETOFFSET, 0, 0, -1).0 != Err(22)
+                || run(ADJ_SETOFFSET | ADJ_NANO, 0, 0, 1_000_000_000).0 != Err(22)
+            {
+                return Err("ADJ_SETOFFSET sub-second bound wrong");
+            }
+            if run(ADJ_SETOFFSET | ADJ_FREQUENCY | 0x0010, 65_536, 1, 500).0 != Ok(())
+                || run(ADJ_SETOFFSET | ADJ_NANO, 0, -2, 999_999_999).0 != Ok(())
+            {
+                return Err("valid ADJ_SETOFFSET refused");
+            }
+            if *c.adjusts.lock() != [(1_000_500_000, -1000), (-1_000_000_001, -1000)]
+                || c.fines.lock().len() != 2
+            {
+                return Err("ADJ_SETOFFSET did not apply adjtime only");
+            }
+            // now (5.000499999 s) + offset must stay a valid settod time.
+            let now = c.ns.load(Ordering::Relaxed) as i64;
+            if now != 5_000_499_999
+                || run(ADJ_SETOFFSET | ADJ_NANO, 0, -6, 0).0 != Err(22)
+                || run(ADJ_SETOFFSET, 0, TIME_SETTOD_SEC_MAX, 0).0 != Err(22)
+                || c.adjusts.lock().len() != 2
+            {
+                return Err("ADJ_SETOFFSET past a valid time not -EINVAL");
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("time", smoke_phc_clock_adjtime_follows_ptp_clock_adjtime);
 
     /// Atlantic-shaped auxiliary functions (`aq_ptp_gpio_init`): two
     /// PEROUT pins locked to channels 0/1 and one EXTTS pin on channel 0;

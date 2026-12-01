@@ -55,9 +55,26 @@ PHC auxiliary functions mirror Linux `struct ptp_clock_info` (every method
 has a default, so existing clocks are unchanged):
 
 - `adjfine(scaled_ppm)` — frequency in `timex.freq` units; the default
-  maps onto `adjust(0, scaled_ppm * 1000 / 65536)`. `clock_adjtime`
-  ADJ_FREQUENCY without ADJ_SETOFFSET calls it (`ptp_clock_adjtime`);
+  maps onto `adjust(0, scaled_ppm * 1000 / 65536)`.
   `scaled_ppm_to_ppb` is Linux's conversion.
+- `phc::clock_adjtime(&dyn HardwareClock, &mut PhcTimex) -> Result<(),
+  errno>` is Linux `ptp_clock_adjtime`; `PhcTimex` carries the timex
+  `modes`, `offset`, `freq`, `time.tv_sec` and `time.tv_usec`
+  (`ADJ_OFFSET`, `ADJ_FREQUENCY`, `ADJ_SETOFFSET`, `ADJ_NANO` are
+  exported). `ADJ_SETOFFSET` first: a sub-second part of a second or more
+  (µs unless `ADJ_NANO`) or an offset that leaves now + offset outside
+  `timespec64_valid_settod` is -EINVAL, else `adjust(delta,
+  frequency_ppb())` (the frequency is kept, as `ops->adjtime` keeps it).
+  Else `ADJ_FREQUENCY`: a `freq` whose `(1 + freq) * 125` overflows or
+  whose `scaled_ppm_to_ppb` exceeds `±max_adjust_ppb()` is -ERANGE (the
+  driver is not called), else `adjfine(freq)`. Else `ADJ_OFFSET` is
+  -EOPNOTSUPP (no `adjphase`). Modes 0 return the dialed frequency
+  (`frequency_ppb()` in scaled ppm) in `freq`; any other modes are
+  -EOPNOTSUPP. Other mode bits are ignored, as in Linux. The userspace
+  `clock_adjtime` handler for dynamic clock ids applies
+  `pc_clock_adjtime`'s writable-descriptor check (-EACCES for modes ≠ 0)
+  and NARF's CAP_SYS_TIME check, calls it, and copies the timex back with
+  only `freq` updated.
 - Capabilities `n_ext_ts()`, `n_per_out()`, `pps()`,
   `supported_extts_flags()`, `supported_perout_flags()`, the initial pin
   table `pin_config() -> Vec<PinDesc>` (`n_pins` = its length; the registry

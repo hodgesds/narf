@@ -1,6 +1,6 @@
 //! Linux dynamic CLOCKFD dispatch for precision hardware clock descriptors.
 use super::*;
-use crate::errno::wire::{EACCES, EFAULT, EINVAL, EOPNOTSUPP, EPERM};
+use crate::errno::wire::{EACCES, EFAULT, EINVAL, EPERM};
 use alloc::sync::Arc;
 fn dynamic(id: i32) -> bool {
     id < 0 && id & 7 == 3
@@ -102,46 +102,25 @@ pub(super) fn adjtime(id: i32, ptr: u64) -> Option<i64> {
             // SAFETY: Linux reads the complete timex before resolving the clock.
             unsafe { copy_from_user(&mut bytes, ptr) }.map_err(|_| EFAULT)?;
             let modes = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+            // `pc_clock_adjtime`: a descriptor not open for writing may
+            // only read (modes 0).
             let clock = clock(id, modes != 0)?;
             if modes != 0 && !capable(CAP_SYS_TIME) {
                 return Err(EPERM);
             }
-            if modes & !(0x100 | 2 | 0x2000 | 0x1000) != 0 {
-                return Err(EOPNOTSUPP);
-            }
-            let mut delta = 0i64;
-            if modes & 0x100 != 0 {
-                let sec = timex_i64(&bytes, TIMEX_OFF_TIME_SEC);
-                let sub = timex_i64(&bytes, TIMEX_OFF_TIME_USEC);
-                let nano = modes & 0x2000 != 0;
-                if !(0..if nano { 1_000_000_000 } else { 1_000_000 }).contains(&sub) {
-                    return Err(EINVAL);
-                }
-                delta = sec
-                    .checked_mul(1_000_000_000)
-                    .and_then(|v| v.checked_add(sub * if nano { 1 } else { 1000 }))
-                    .ok_or(EINVAL)?;
-            }
-            let ppb = if modes & 2 != 0 {
-                let freq = timex_i64(&bytes, TIMEX_OFF_FREQ);
-                i32::try_from((freq as i128 * 1000) / 65536).map_err(|_| EINVAL)?
-            } else {
-                clock.frequency_ppb()
+            // `ptp_clock_adjtime`: the modes, `max_adj` and the offset
+            // checks are the PHC core's.
+            let mut tx = narf_time::phc::PhcTimex {
+                modes,
+                offset: timex_i64(&bytes, TIMEX_OFF_OFFSET),
+                freq: timex_i64(&bytes, TIMEX_OFF_FREQ),
+                time_sec: timex_i64(&bytes, TIMEX_OFF_TIME_SEC),
+                time_usec: timex_i64(&bytes, TIMEX_OFF_TIME_USEC),
             };
-            if modes & 0x100 == 0 && modes & 2 != 0 {
-                // Linux `ptp_clock_adjtime`: ADJ_FREQUENCY without
-                // ADJ_SETOFFSET is `adjfine(timex.freq)` (scaled ppm).
-                clock
-                    .adjfine(timex_i64(&bytes, TIMEX_OFF_FREQ))
-                    .map_err(|e| -i64::from(e))?;
-            } else if modes != 0 {
-                clock.adjust(delta, ppb).map_err(|e| -i64::from(e))?;
-            }
-            timex_put_i64(
-                &mut bytes,
-                TIMEX_OFF_FREQ,
-                i64::from(clock.frequency_ppb()) * 65536 / 1000,
-            );
+            narf_time::phc::clock_adjtime(&*clock, &mut tx).map_err(|e| -i64::from(e))?;
+            // Linux copies the timex back as the core left it: only a
+            // modes-0 read changes `freq` (the dialed frequency).
+            timex_put_i64(&mut bytes, TIMEX_OFF_FREQ, tx.freq);
             // SAFETY: guarded copy validates the output timex after driver success.
             unsafe { copy_to_user(ptr, &bytes) }.map_err(|_| EFAULT)?;
             Ok::<i64, i64>(0)
