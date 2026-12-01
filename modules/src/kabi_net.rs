@@ -527,8 +527,15 @@ kernel_test_in!("modules/kabi", smoke_kabi_net_rx_meta_decodes_flat_fields);
 
 /// The netdev exports act only on the caller's own device and interface;
 /// TX offloads need the meta-aware transmit callback.
+///
+/// The fixture device belongs to the kernel's own id: the configuration
+/// callback is reached through the module call gate, which enters a
+/// callback only for a live module or calls the kernel's straight through.
+/// An unregistered owner id would be refused there (`-ENODEV`), so the
+/// stack's dispatch could never reach the callback. The foreign-owner
+/// checks use `OWNER + 1`, which owns no device context.
 fn smoke_kabi_net_exports_check_owner_and_tx_meta() -> TestResult {
-    const OWNER: u64 = 0xffff_ff20;
+    const OWNER: u64 = crate::symbols::KERNEL_MODULE_ID.0;
     const TOKEN: u64 = 0xffff_ff21;
     extern "C" fn tx_meta(_dev: u64, _frame: *const u8, _len: usize, _meta: u64) -> i32 {
         0
