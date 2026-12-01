@@ -11,6 +11,9 @@
 
 #![allow(dead_code)]
 
+// The kernel services, through the OS facade (`crate::os`).
+use crate::os::{narf_scheduler, narf_time};
+
 use crate::hw::{
     AqHw, AqResult, FwOp, FwOps, FwState, NicError, RegIo, AQ_HW_LOOPBACK_PHYEXT_SYS,
     AQ_HW_LOOPBACK_PHYINT_SYS, AQ_NIC_FC_FULL, AQ_NIC_FC_RX, AQ_NIC_FC_TX, AQ_NIC_RATE_100M,

@@ -32,6 +32,9 @@ pub mod ring;
 pub mod rss;
 pub mod tc;
 
+// The kernel services, through the OS facade (`crate::os`).
+use crate::os::{narf_scheduler, narf_time};
+
 use crate::hw::{read_reg, write_reg};
 use crate::hw::{
     AqHw, AqHwCaps, AqResult, AqRssParameters, AqRxFilterL2, AqRxFilterL3l4, AqRxFilterVlan,

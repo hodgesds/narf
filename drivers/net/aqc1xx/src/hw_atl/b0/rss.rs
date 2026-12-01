@@ -7,6 +7,9 @@
 
 #![allow(dead_code)]
 
+// The kernel services, through the OS facade (`crate::os`).
+use crate::os::{narf_scheduler, narf_time};
+
 use crate::hw::{AqHw, AqNicCfg, AqResult, AqRssParameters, AqTcMode, NicError, RegIo};
 use crate::hw_atl::b0_internal::{HW_ATL_B0_RSS_REDIRECTION_BITS, HW_ATL_B0_RSS_REDIRECTION_MAX};
 use crate::hw_atl::llh;

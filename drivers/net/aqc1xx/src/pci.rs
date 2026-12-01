@@ -28,6 +28,10 @@ use crate::os::{
     narf_lib, narf_power, narf_scheduler, narf_time,
 };
 
+#[cfg(target_arch = "x86_64")]
+use crate::os::{narf_acpi, narf_aml};
+};
+
 use crate::hw::{
     netif_f, AqHw, AqHwCaps, AqMmio, AqResult, HwOps, NicError, RegIo,
     AQ_CFG_INTERRUPT_MODERATION_AUTO, AQ_CFG_VECS_DEF, AQ_DEVICE_ID_0001, AQ_DEVICE_ID_AQC100,

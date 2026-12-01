@@ -52,6 +52,9 @@ use narf_net::bypass::xdp_buff::XDP_MAX_FRAGS;
 // The kernel services, through the OS facade (`crate::os`).
 use crate::os::{narf_driver_runtime, narf_io, narf_net};
 
+// The kernel services, through the OS facade (`crate::os`).
+use crate::os::{narf_driver_runtime, narf_net};
+
 use crate::hw::{
     netif_f, AqNicCfg, AqResult, NicError, AQ_CFG_RESTART_DESC_THRES, AQ_CFG_RX_FRAME_MAX,
     AQ_CFG_RX_HDR_SIZE, AQ_CFG_RX_REFILL_THRES, AQ_CFG_SKB_FRAGS_MAX, AQ_CFG_TX_CLEAN_BUDGET,

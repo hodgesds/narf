@@ -14,6 +14,9 @@
 //!
 //! Owner in wave 1: lane filt.
 
+// The kernel services, through the OS facade (`crate::os`).
+use crate::os::{narf_scheduler, narf_time};
+
 use crate::hw::RegIo;
 use crate::hw::{
     AqHw, AqHwPriv, AqResult, AqRxFilterL2, AqRxFilterL3l4, AqRxFilterVlan, NicError, AQ_HW_MC_MAX,

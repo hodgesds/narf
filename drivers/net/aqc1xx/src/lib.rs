@@ -22,6 +22,11 @@ pub use narf_drivers_net_core::*;
 
 mod regio;
 
+// The kernel services every Linux-ported file reaches, through the OS
+// facade (`os/`).
+#[cfg(feature = "builtin")]
+mod os;
+
 #[cfg(feature = "builtin")]
 mod hw;
 

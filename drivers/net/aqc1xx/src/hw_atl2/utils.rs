@@ -6,6 +6,9 @@
 
 #![allow(dead_code)]
 
+// The kernel services, through the OS facade (`crate::os`).
+use crate::os::{narf_scheduler, narf_time};
+
 use crate::hw::{AqHw, AqHwCaps, AqResult, FwOps, NicError, RegIo, ATL_HW_CHIP_ANTIGUA};
 use crate::hw_atl::utils::hw_atl_utils_ver_match;
 use crate::hw_atl2::fw::{hw_atl2_utils_get_fw_version, AQ_A2_FW_OPS};

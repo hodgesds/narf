@@ -10,6 +10,9 @@
 
 use alloc::vec::Vec;
 
+// The kernel services, through the OS facade (`crate::os`).
+use crate::os::narf_scheduler;
+
 use crate::hw::{AqHw, AqNicCfg, AqResult, HwOp, HwOps, AQ_HW_QUEUES};
 use crate::nic::AqNic;
 use crate::ring::{AqRing, AqRingParam, AqRxFrame, AtlRingType};
