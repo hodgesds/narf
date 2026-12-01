@@ -608,8 +608,9 @@ fn smoke_aqc_fw2x_control_words() -> TestResult {
     kt_assert!(fw.renegotiate(&mut hw).is_ok());
     kt_assert_eq!(fake.reg(MPI_CONTROL2), 0x8000_0000);
 
-    // Flow control: FULL and RX → PAUSE | ASYM (bits 3, 4), TX → ASYM.
-    for (req, want) in [(3u32, 0x18u32), (1, 0x18), (2, 0x10), (0, 0)] {
+    // Flow control: FULL (3) and RX (2) → PAUSE | ASYM (bits 3, 4),
+    // TX (1) → ASYM (`enum aq_fc_mode`: OFF 0, TX 1, RX 2, FULL 3).
+    for (req, want) in [(3u32, 0x18u32), (2, 0x18), (1, 0x10), (0, 0)] {
         fake.set_reg(MPI_CONTROL2, 0);
         hw.cfg.fc.req = req;
         kt_assert!(fw.set_flow_control(&mut hw).is_ok());
