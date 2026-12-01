@@ -2010,9 +2010,10 @@ frame arrived with, outermost first). In Linux's order:
 - `skb_vlan_untag` (`rx_core::skb_vlan_untag`) for an `ETH_P_8021Q` /
   `ETH_P_8021AD` protocol and no tag present: the tag moves out of the bytes
   (the MAC addresses move up), the protocol is the encapsulated one
-  (`vlan_set_encap_proto`: below `ETH_P_802_3_MIN`, `ETH_P_802_3` for an
-  `ff ff` payload, else `ETH_P_802_2`). A frame shorter than `net_off +
-  VLAN_HLEN + 2` is freed before any hook sees it.
+  (`vlan_set_encap_proto`: below `ETH_P_802_3_MIN` it is `ETH_P_802_2`;
+  Linux 7.4 has no raw-IPX case here or in `eth_type_trans`). A frame
+  shorter than `net_off + VLAN_HLEN` (`pskb_may_pull(skb, VLAN_HLEN)`) is
+  freed before any hook sees it.
 - The `ptype_all` taps (`raw_sock::deliver_ptype_all`).
 - `check_vlan_id` for a tag nothing claimed: a non-zero VID is
   `PACKET_OTHERHOST` (`RxSkb::vlan_otherhost`); VID 0 over another tag

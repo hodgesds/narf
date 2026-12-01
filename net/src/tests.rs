@@ -9114,11 +9114,19 @@ fn smoke_packet_eth_p_all_and_ethertype_hooks() -> TestResult {
 kernel_test_in!("net/raw", smoke_packet_eth_p_all_and_ethertype_hooks);
 
 /// A frame may advertise 802.1Q in the Ethernet type field but end before
-/// the four-byte VLAN header. Linux leaves that malformed skb deliverable to
-/// an ETH_P_ALL packet hook; a SOCK_DGRAM receiver must not index beyond the
-/// linear data while deriving auxdata for it.
+/// the four-byte VLAN header.
+///
+/// On receive Linux never shows it to a tap: `__netif_receive_skb_core`
+/// (net/core/dev.c) runs `skb_vlan_untag` for an `eth_type_vlan` protocol
+/// before the `ptype_all` loop, and `skb_vlan_untag` (net/core/skbuff.c)
+/// frees the skb when `pskb_may_pull(skb, VLAN_HLEN)` fails. A frame that
+/// holds the whole tag and nothing after it is untagged and tapped, the tag
+/// in auxdata. The bounded read happens on transmit: `dev_queue_xmit_nit`
+/// does not untag, so a SOCK_DGRAM receiver derives the auxdata TCI with
+/// `vlan_get_tci` (net/packet/af_packet.c), whose `skb_header_pointer`
+/// answers 0 for a truncated tag rather than reading past the frame.
 fn smoke_packet_short_vlan_frame_is_bounded() -> TestResult {
-    use crate::raw_sock::{ETH_P_8021Q, ETH_P_ALL, SOCK_DGRAM};
+    use crate::raw_sock::{ETH_P_8021Q, ETH_P_ALL, PACKET_OUTGOING, SOCK_DGRAM};
     let name = crate::iface::register("nrfv%d", [0x02, 0, 0, 0, 0xbf, 1], |_, _| Ok(()));
     crate::iface::set_link_state(&name, true);
     let Some(dev) = crate::iface::lookup(&name) else {
@@ -9126,17 +9134,37 @@ fn smoke_packet_short_vlan_frame_is_bounded() -> TestResult {
     };
     let tap = packet_open(SOCK_DGRAM, ETH_P_ALL);
     let _ = tap.bind(None, dev.ifindex as i32, 0);
-    let mut frame = [0u8; 14];
-    frame[12..14].copy_from_slice(&ETH_P_8021Q.to_be_bytes());
-    crate::raw_sock::netif_receive(&dev, &frame);
-    let got = tap.recv(false);
+    let mut short = [0u8; 14];
+    short[12..14].copy_from_slice(&ETH_P_8021Q.to_be_bytes());
+    crate::raw_sock::netif_receive(&dev, &short);
+    let rx_short = tap.recv(false);
+    // 14 + 4: TCI 0x2005, encapsulated IPv4, no payload.
+    let mut bare = [0u8; 18];
+    bare[12..14].copy_from_slice(&ETH_P_8021Q.to_be_bytes());
+    bare[14..16].copy_from_slice(&0x2005u16.to_be_bytes());
+    bare[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+    crate::raw_sock::netif_receive(&dev, &bare);
+    let rx_bare = tap.recv(false);
+    let _ = dev.xmit(&short);
+    let tx_short = tap.recv(false);
     tap.release();
     crate::iface::set_link_state(&name, false);
-    match got {
-        Ok(record) if record.data.is_empty() && record.vlan == Some((0, ETH_P_8021Q)) => {
+    if rx_short.is_ok() {
+        return TestResult::Fail("a frame shorter than its tag must be freed before the taps");
+    }
+    match rx_bare {
+        Ok(record) if record.data.is_empty() && record.vlan == Some((0x2005, ETH_P_8021Q)) => {}
+        _ => return TestResult::Fail("a frame holding the whole tag must be tapped untagged"),
+    }
+    match tx_short {
+        Ok(record)
+            if record.pkttype == PACKET_OUTGOING
+                && record.data.is_empty()
+                && record.vlan == Some((0, ETH_P_8021Q)) =>
+        {
             TestResult::Pass
         }
-        _ => TestResult::Fail("short VLAN frame must be delivered with a bounded zero TCI"),
+        _ => TestResult::Fail("a short sent VLAN frame must be tapped with TCI 0"),
     }
 }
 kernel_test_in!("net/raw", smoke_packet_short_vlan_frame_is_bounded);

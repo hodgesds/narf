@@ -27,7 +27,7 @@ use alloc::vec::Vec;
 
 use crate::iface::NetIfaceSnapshot;
 use crate::pkt::ETH_HDR_LEN;
-use crate::raw_sock::{eth_type_vlan, ETH_P_802_2, ETH_P_802_3, ETH_P_802_3_MIN};
+use crate::raw_sock::{eth_type_vlan, ETH_P_802_2, ETH_P_802_3_MIN};
 
 /// `VLAN_HLEN`: one 802.1Q tag.
 pub const VLAN_HLEN: usize = 4;
@@ -146,18 +146,16 @@ impl<'a> RxSkb<'a> {
 }
 
 /// `eth_type_trans`'s protocol (and `vlan_set_encap_proto`'s): the type
-/// field at `type_at`, or for an 802.3 length `ETH_P_802_3` when the
-/// payload starts `ff ff` (Novell raw IPX) and `ETH_P_802_2` otherwise.
+/// field at `type_at`, or `ETH_P_802_2` for an 802.3 length ("No
+/// ethertype: this is an 802.2 LLC frame"). Linux 7.4 no longer looks
+/// for Novell's raw-IPX `ff ff` in either function.
 pub fn eth_proto(frame: &[u8], type_at: usize) -> u16 {
     let Some(ty) = frame.get(type_at..type_at + 2) else {
         return 0;
     };
     let ty = u16::from_be_bytes([ty[0], ty[1]]);
     if ty >= ETH_P_802_3_MIN {
-        return ty;
-    }
-    if frame.get(type_at + 2..type_at + 4) == Some(&[0xff, 0xff][..]) {
-        ETH_P_802_3
+        ty
     } else {
         ETH_P_802_2
     }
@@ -168,14 +166,15 @@ pub fn eth_proto(frame: &[u8], type_at: usize) -> u16 {
 /// tag at the network header becomes `skb->vlan_all`, the protocol is the
 /// encapsulated one (`vlan_set_encap_proto`) and the tag leaves the bytes
 /// (`skb_reorder_vlan_header`: the MAC addresses move up by `VLAN_HLEN`).
-/// `false` when the frame is shorter than `VLAN_HLEN + 2` past its network
-/// header (`pskb_may_pull` failing): Linux frees the skb.
+/// `false` when the frame is shorter than `VLAN_HLEN` past its network
+/// header (`pskb_may_pull(skb, VLAN_HLEN)` failing): Linux frees the skb,
+/// and `__netif_receive_skb_core` runs this before the `ptype_all` taps.
 pub fn skb_vlan_untag(skb: &mut RxSkb<'_>) -> bool {
     if skb.vlan.is_some() {
         return true;
     }
     let off = skb.net_off;
-    if skb.frame.len() < off + VLAN_HLEN + 2 || off < 2 {
+    if skb.frame.len() < off + VLAN_HLEN || off < 2 {
         return false;
     }
     let tci = u16::from_be_bytes([skb.frame[off], skb.frame[off + 1]]);

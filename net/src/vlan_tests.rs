@@ -7,7 +7,7 @@
 //!   VID with no VLAN device is `PACKET_OTHERHOST` (`ip_rcv_core` drops it
 //!   and counts `rx_otherhost_dropped`), priority tags nest at most
 //!   `VLAN_MAX_DEPTH` (8) deep, and a frame too short to hold the tag
-//!   (`pskb_may_pull(skb, VLAN_HLEN + 2)`) is freed before the taps.
+//!   (`pskb_may_pull(skb, VLAN_HLEN)`) is freed before the taps.
 
 #![allow(dead_code)]
 
@@ -222,8 +222,10 @@ fn smoke_vlan_priority_tag_depth_limit() -> TestResult {
 kernel_test_in!("net/vlan", smoke_vlan_priority_tag_depth_limit);
 
 /// Taps see the untagged frame with the tag in auxdata on the bytes path,
-/// as on the hardware path; a tagged frame too short to hold the tag plus
-/// the encapsulated type reaches nobody (`skb_vlan_untag` frees it).
+/// as on the hardware path. `skb_vlan_untag` pulls `VLAN_HLEN`: a frame
+/// that ends right after the encapsulated type is still untagged and
+/// tapped, one that ends inside the tag reaches nobody (it is freed before
+/// the `ptype_all` taps).
 fn smoke_vlan_bytes_path_taps_and_short_tag() -> TestResult {
     setup();
     let Some(ifindex) = iface::ifindex_of(IFACE) else {
@@ -244,9 +246,13 @@ fn smoke_vlan_bytes_path_taps_and_short_tag() -> TestResult {
     let mut f = tagged(&plain, 0x8100, 0x3064);
     crate::tcp_stack::rx_handler(IFACE, &mut f);
     let seen = incoming(&tap);
-    // 14 + 4 + 1: the tag fits, its encapsulated type does not.
+    // 14 + 4: the tag and its encapsulated type, no payload.
+    let mut bare = tagged(&plain[..14], 0x8100, 0x0001);
+    crate::tcp_stack::rx_handler(IFACE, &mut bare);
+    let seen_bare = incoming(&tap);
+    // 14 + 3: the frame ends inside the tag.
     let mut short = tagged(&plain[..14], 0x8100, 0x0001);
-    short.push(0x08);
+    short.truncate(17);
     crate::tcp_stack::rx_handler(IFACE, &mut short);
     let seen_short = incoming(&tap);
     tap.release();
@@ -255,6 +261,10 @@ fn smoke_vlan_bytes_path_taps_and_short_tag() -> TestResult {
         Some(r) if r.vlan == Some((0x3064, 0x8100)) && r.data == plain => {}
         Some(_) => return TestResult::Fail("the tap did not see the untagged frame + tag"),
         None => return TestResult::Fail("the tap saw nothing"),
+    }
+    match seen_bare.first() {
+        Some(r) if r.vlan == Some((0x0001, 0x8100)) && r.data == plain[..14] => {}
+        _ => return TestResult::Fail("a frame holding the whole tag must be untagged and tapped"),
     }
     if !seen_short.is_empty() {
         return TestResult::Fail("a truncated tag was delivered to the tap");
