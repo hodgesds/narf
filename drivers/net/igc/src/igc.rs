@@ -2455,13 +2455,9 @@ fn rx_napi_poll(
             // the stack never runs for this driver's frames.
             let (action, mut frame) = match xdp.as_ref() {
                 Some(prog) => igc_xdp_run_prog(prog, name, frame),
-                None => {
-                    let mut frame = frame;
-                    let (action, len) =
-                        narf_net::bypass::classifier::run_xdp(name, frame.payload_mut());
-                    frame.truncate(len as u32);
-                    (action, frame)
-                }
+                None => xdp_run_on_frame(frame, |bytes| {
+                    narf_net::bypass::classifier::run_xdp(name, bytes)
+                }),
             };
             if action == XdpAction::Tx {
                 // The transmit completion recycles it.
@@ -2901,15 +2897,34 @@ impl core::fmt::Debug for XdpProgSlot {
 /// buffers start the frame at the DMA address (or after the timestamp
 /// header) with no XDP headroom, so the program runs over the frame through
 /// the slice entry, whose staging buffer gives a resizing program headroom
-/// and tailroom. The packet is the frame's first `len` bytes afterwards.
+/// and tailroom. The packet is the frame's first `len` bytes afterwards,
+/// with the descriptor's receive metadata kept ([`xdp_run_on_frame`]).
 pub(crate) fn igc_xdp_run_prog(
     prog: &Arc<dyn XdpProgram>,
     name: &str,
-    mut frame: Frame,
+    frame: Frame,
 ) -> (narf_net::bypass::classifier::XdpAction, Frame) {
-    let (action, len) =
-        narf_net::bypass::classifier::bpf_prog_run_xdp_slice(prog, name, frame.payload_mut());
+    xdp_run_on_frame(frame, |bytes| {
+        narf_net::bypass::classifier::bpf_prog_run_xdp_slice(prog, name, bytes)
+    })
+}
+
+/// Run an XDP program over a received frame's bytes and keep the frame's
+/// first `len` bytes. The receive metadata outlives the run, as in Linux
+/// `igc_clean_rx_irq`: the program runs before the skb exists, and on
+/// `XDP_PASS` `igc_construct_skb` attaches the timestamp header
+/// (`ctx.rx_ts`) and `igc_process_skb_fields` the descriptor's hash,
+/// checksum and VLAN; a generic (`XDP_MODE_SKB`) program runs on an skb
+/// that already carries them. `Frame::payload_mut` resets the metadata, so
+/// it is saved around the run.
+fn xdp_run_on_frame(
+    mut frame: Frame,
+    run: impl FnOnce(&mut [u8]) -> (narf_net::bypass::classifier::XdpAction, usize),
+) -> (narf_net::bypass::classifier::XdpAction, Frame) {
+    let meta = frame.rx_meta();
+    let (action, len) = run(frame.payload_mut());
     frame.truncate(len as u32);
+    frame.set_rx_meta(meta);
     (action, frame)
 }
 

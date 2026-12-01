@@ -3879,6 +3879,8 @@ kernel_test_in!("drivers/net/igc", smoke_igc_xdp_features_and_tx_ring);
 
 /// `__igc_xdp_run_prog`: the native program decides on the received frame,
 /// which keeps its receive metadata and takes the length the program left.
+/// Linux `igc_clean_rx_irq` attaches the timestamp (`ctx.rx_ts`) and the
+/// descriptor's fields (`igc_process_skb_fields`) after the program ran.
 fn smoke_igc_native_xdp_run_prog() -> TestResult {
     use narf_net::bypass::classifier::{self, XdpAction, XdpProgram};
     let pass: alloc::sync::Arc<dyn XdpProgram> =
@@ -3887,14 +3889,17 @@ fn smoke_igc_native_xdp_run_prog() -> TestResult {
     let mut frame = dma_frame(&bytes);
     frame.set_rx_meta(narf_net::RxMeta {
         rx_hash: 0x1234,
+        timestamp_ns: Some(77),
         ..narf_net::RxMeta::default()
     });
     let (action, frame) = crate::igc::igc_xdp_run_prog(&pass, "igc-xdp-run", frame);
     check!(
-        action == XdpAction::Pass
-            && frame.payload() == &bytes[..bytes.len() - 4]
-            && frame.rx_meta().rx_hash == 0x1234,
+        action == XdpAction::Pass && frame.payload() == &bytes[..bytes.len() - 4],
         "the native program's verdict or length was not applied to the frame"
+    );
+    check!(
+        frame.rx_meta().rx_hash == 0x1234 && frame.rx_meta().timestamp_ns == Some(77),
+        "the native program run dropped the frame's receive hash or timestamp"
     );
     let drop: alloc::sync::Arc<dyn XdpProgram> =
         alloc::sync::Arc::new(FixedXdp(XdpAction::Drop, 0));
