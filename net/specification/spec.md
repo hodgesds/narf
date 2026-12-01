@@ -1671,6 +1671,11 @@ through `txq::rt_tos2priority` (`__ip_sock_set_tos`). A forwarded packet
 (`ip_forward::try_forward_from(.., rx_queue)`) carries the RX queue the
 driver recorded (`skb_record_rx_queue` → `skb_tx_hash`'s
 `skb_get_rx_queue`) and `rt_tos2priority(iph->tos)` (`ip_forward`).
+A UDP datagram that leaves as one frame (no GSO segmentation, no
+fragmentation, a resolved neighbour) is built straight into a buffer of its
+queue's zero-copy pool (`NetIfaceSnapshot::tx_acquire_ipv4_proto`, the pool
+of the queue the driver picks for the flow) and sent owned
+(`xmit_frame_info`), as TCP segments are; anything else is built in memory.
 
 Traffic that is not new TCP data goes through the queue's qdisc
 (`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3): with the

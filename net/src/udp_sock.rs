@@ -763,10 +763,47 @@ fn udp_send_inner(
 
     let ip_total = IPV4_HDR_LEN + udp_len;
     let frame_len = ETH_HDR_LEN + ip_total;
-    let mut frame = alloc::vec![0u8; frame_len];
+    let info = iface::TxSkbInfo {
+        priority: options.priority,
+        rx_queue: None,
+    };
+    // A datagram that leaves as one frame — no GSO segmentation, no
+    // fragmentation, no neighbour to wait for — is built straight into a
+    // buffer of its queue's zero-copy pool when the device has one, and the
+    // driver maps it where it lies (Linux builds the skb, the driver
+    // `dma_map_single`s it). Anything else is built in memory.
+    let mut pooled = if !segment
+        && !matches!(pending_neighbor, Some(Err(_)))
+        && ip_total <= mtu as usize
+        && iface.zero_copy_tx()
+    {
+        iface.tx_acquire_ipv4_proto(
+            frame_len,
+            IP_PROTO_UDP,
+            src_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+            info,
+        )
+    } else {
+        None
+    };
+    let mut built = Vec::new();
+    let frame: &mut [u8] = match pooled.as_mut() {
+        Some(f) => {
+            let bytes = f.payload_mut();
+            bytes.fill(0);
+            bytes
+        }
+        None => {
+            built = alloc::vec![0u8; frame_len];
+            &mut built
+        }
+    };
 
     // Ethernet header.
-    write_eth_header(&mut frame, dst_mac, iface.mac, ETHERTYPE_IPV4);
+    write_eth_header(frame, dst_mac, iface.mac, ETHERTYPE_IPV4);
     // IPv4 header.
     write_ipv4_header(
         &mut frame[ETH_HDR_LEN..],
@@ -827,8 +864,23 @@ fn udp_send_inner(
     if crate::tcp_stack::nf_tx_filter_in(net_ns_id, &iface.name, &mut frame[ETH_HDR_LEN..])
         != crate::netfilter::Verdict::Accept
     {
+        if let Some(f) = pooled {
+            iface.tx_return(f);
+        }
         return Ok(payload.len());
     }
+    if let Some(f) = pooled {
+        if !crate::ip_output::needs_fragment(f.payload(), ETH_HDR_LEN, mtu) {
+            return match iface.xmit_frame_info(f, crate::TxMeta::plain(), info) {
+                Ok(()) => Ok(payload.len()),
+                Err(()) => Err(UdpError::NoInterface),
+            };
+        }
+        // A netfilter mangle grew it past the MTU: fragment from memory.
+        built = f.payload().to_vec();
+        iface.tx_return(f);
+    }
+    let frame = built;
     let ignore_df = crate::ip_output::ip_sk_ignore_df(ip_pmtudisc);
     // LOCAL_OUT / POST_ROUTING saw the whole GSO datagram; the device path
     // (`validate_xmit_skb` → `__udp_gso_segment`) splits it afterwards.
@@ -886,10 +938,6 @@ fn udp_send_inner(
         }
         return Ok(payload.len());
     }
-    let info = iface::TxSkbInfo {
-        priority: options.priority,
-        rx_queue: None,
-    };
     for frame in &out_frames {
         match crate::ip_output::ip_finish_output(
             net_ns_id,

@@ -46,6 +46,9 @@ struct QdiscNic {
     /// Every `netdev_core_pick_tx` the stack asked for, with its frame's
     /// IP protocol (0 for a non-IPv4 frame).
     picks: IrqSafeSpinLock<Vec<(u8, TxSkbInfo)>>,
+    /// `(buffer length, lent)` of every frame offered: owned frames keep
+    /// their DMA buffer, lent ones (`try_xmit_copy`) have none.
+    offered: IrqSafeSpinLock<Vec<(usize, bool)>>,
 }
 
 impl QdiscNic {
@@ -60,6 +63,7 @@ impl QdiscNic {
             hand_back: AtomicBool::new(true),
             picked: AtomicBool::new(false),
             picks: IrqSafeSpinLock::new(Vec::new()),
+            offered: IrqSafeSpinLock::new(Vec::new()),
         })
     }
     fn q(&self) -> Arc<TxQueue> {
@@ -111,6 +115,7 @@ impl TxBackpressure for QdiscNic {
         _: crate::TxMeta,
         _: Option<TxCharge>,
     ) -> Result<(), TxRefusal> {
+        self.offered.lock().push((0, true));
         self.take(frame)
     }
     fn try_xmit_requeue(
@@ -119,6 +124,7 @@ impl TxBackpressure for QdiscNic {
         frame: crate::Frame,
         _: crate::TxMeta,
     ) -> Result<(), (TxRefusal, Option<crate::Frame>)> {
+        self.offered.lock().push((frame.buf().len(), false));
         match self.take(frame.payload()) {
             Ok(()) => Ok(()),
             Err(r) if self.hand_back.load(Ordering::SeqCst) => Err((r, Some(frame))),
@@ -493,3 +499,45 @@ fn tx_skb_forward_keeps_rx_queue_and_tos_priority() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tx-skb", tx_skb_forward_keeps_rx_queue_and_tos_priority);
+
+fn no_owned(_: crate::Frame, _: crate::TxMeta) -> Result<(), ()> {
+    Err(())
+}
+
+/// A datagram that leaves as one frame is built in a buffer of its queue's
+/// zero-copy pool and offered owned (Linux builds the skb and the driver
+/// maps it), not lent for the driver to copy.
+fn tx_skb_udp_datagram_built_in_the_pool() -> TestResult {
+    let (nic, name) = skb_router();
+    nic.picked.store(true, Ordering::SeqCst);
+    let pool = Arc::new(narf_io::pool::DmaPool::new(
+        4096,
+        narf_lib::id::DomainId::DRIVER_0,
+        4,
+    ));
+    let _ = pool.prefill(4);
+    iface::enable_zero_copy_tx_pools(&name, no_owned, alloc::vec![pool.clone()], 0);
+    let sent = crate::udp_sock::udp_send_from(
+        0,
+        5001,
+        crate::udp_sock::SocketAddrV4::new(SKB_PEER, 9),
+        &[0x77; 300],
+        &crate::udp_sock::UdpOptions::default(),
+        None,
+    );
+    let offered = nic.offered.lock().clone();
+    let posted = nic.posted.lock().last().cloned();
+    iface::unregister(&name);
+    kt_assert_eq!(sent, Ok(300));
+    kt_assert_eq!(
+        offered,
+        alloc::vec![(4096, false)],
+        "not offered from the pool"
+    );
+    kt_assert!(
+        posted.is_some_and(|f| f.len() == 14 + 20 + 8 + 300 && f[23] == 17),
+        "the datagram did not reach the driver"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("net/tx-skb", tx_skb_udp_datagram_built_in_the_pool);
