@@ -383,6 +383,60 @@ pub fn aq_ndev_start_xmit(nic: &AqNic, frame: &[u8], meta: &TxMeta) -> AqResult 
     nic.aq_nic_xmit(frame, meta)
 }
 
+/// `aq_ndev_hwtstamp_set` (lane ptp): `-EOPNOTSUPP` without PTP;
+/// `tx_type` OFF / ON only and the PTPv2 filters only (`-ERANGE`
+/// otherwise), every L2 / L4 / SYNC / DELAY_REQ variant coerced to
+/// `HWTSTAMP_FILTER_PTP_V2_EVENT`; then `aq_ptp_hwtstamp_config_set`.
+/// Returns the configuration in force.
+pub fn aq_ndev_hwtstamp_set(
+    nic: &AqNic,
+    mut config: narf_net::nic::HwTstampConfig,
+) -> AqResult<narf_net::nic::HwTstampConfig> {
+    use narf_net::nic::{
+        HWTSTAMP_FILTER_NONE, HWTSTAMP_FILTER_PTP_V2_DELAY_REQ, HWTSTAMP_FILTER_PTP_V2_EVENT,
+        HWTSTAMP_FILTER_PTP_V2_L2_DELAY_REQ, HWTSTAMP_FILTER_PTP_V2_L2_EVENT,
+        HWTSTAMP_FILTER_PTP_V2_L2_SYNC, HWTSTAMP_FILTER_PTP_V2_L4_DELAY_REQ,
+        HWTSTAMP_FILTER_PTP_V2_L4_EVENT, HWTSTAMP_FILTER_PTP_V2_L4_SYNC,
+        HWTSTAMP_FILTER_PTP_V2_SYNC, HWTSTAMP_TX_OFF, HWTSTAMP_TX_ON,
+    };
+    let mut g = nic.lock();
+    if g.aq_ptp.is_none() {
+        return Err(NicError::NotSupported);
+    }
+
+    match config.tx_type {
+        HWTSTAMP_TX_OFF | HWTSTAMP_TX_ON => {}
+        _ => return Err(NicError::Range),
+    }
+
+    match config.rx_filter {
+        HWTSTAMP_FILTER_PTP_V2_L4_EVENT
+        | HWTSTAMP_FILTER_PTP_V2_L4_SYNC
+        | HWTSTAMP_FILTER_PTP_V2_L4_DELAY_REQ
+        | HWTSTAMP_FILTER_PTP_V2_L2_EVENT
+        | HWTSTAMP_FILTER_PTP_V2_L2_SYNC
+        | HWTSTAMP_FILTER_PTP_V2_L2_DELAY_REQ
+        | HWTSTAMP_FILTER_PTP_V2_SYNC
+        | HWTSTAMP_FILTER_PTP_V2_DELAY_REQ => {
+            config.rx_filter = HWTSTAMP_FILTER_PTP_V2_EVENT;
+        }
+        HWTSTAMP_FILTER_PTP_V2_EVENT | HWTSTAMP_FILTER_NONE => {}
+        _ => return Err(NicError::Range),
+    }
+
+    crate::ptp::aq_ptp_hwtstamp_config_set(&mut g, &nic.flags, &config)?;
+    Ok(config)
+}
+
+/// `aq_ndev_hwtstamp_get` (lane ptp): `-EOPNOTSUPP` without PTP.
+pub fn aq_ndev_hwtstamp_get(nic: &AqNic) -> AqResult<narf_net::nic::HwTstampConfig> {
+    let g = nic.lock();
+    let Some(ptp) = g.aq_ptp.as_ref() else {
+        return Err(NicError::NotSupported);
+    };
+    Ok(crate::ptp::aq_ptp_hwtstamp_config_get(ptp))
+}
+
 /// `aq_ndev_change_mtu`: the frame size (`new_mtu + ETH_HLEN`) to the
 /// config, then `ndev->mtu`. (No XDP programs in NARF, so the
 /// single-buffer XDP check never fires.)
