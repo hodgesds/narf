@@ -1668,6 +1668,12 @@ pub struct Mac<P: WmiPort, D: DataPort> {
     /// A `WMI_WOW_ENABLE_CMDID` that received HTC's suspend-complete ACK.
     /// The netdev owns the ACK wait, then marks this MAC state.
     wow_armed: bool,
+    /// The station association was replayed by
+    /// [`Mac::restore_station_recovery`] and not yet dropped by
+    /// [`Mac::hw_restart_disconnect`]: `ieee80211_hw_restart_disconnect`
+    /// can only mark a vif `ieee80211_reconfig` reconfigured, never one
+    /// associated afresh after the restart.
+    restart_replayed: bool,
     /// A successfully submitted WMI network-list-offload configuration.  It
     /// must be stopped before the next WoW setup or normal resume, even if
     /// the retained cfg80211 configuration remains unchanged.
@@ -1920,6 +1926,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             wowlan_config: None,
             arp_ns_offload: ArpNsOffload::default(),
             wow_armed: false,
+            restart_replayed: false,
             nlo_armed: false,
             cqm_rssi: None,
         }
@@ -2770,6 +2777,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         crate::ath11k::platform::diag::set_wifi_stage(
             crate::ath11k::platform::diag::WifiStage::Connected,
         );
+        self.restart_replayed = true;
         Ok(())
     }
 
@@ -2792,9 +2800,11 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     /// ([`super::runtime::Shared::reconfig_complete`]). Returns the
     /// disconnect to report (`cfg80211_tx_mlme_mgmt` / DISCONNECT), or
     /// `None` when nothing was torn down: an AP-class part, a vif that is
-    /// not an up station, or no association (`ifmgd->associated`).
+    /// not an up station, no association (`ifmgd->associated`), or an
+    /// association made afresh after the restart rather than replayed by
+    /// [`Mac::restore_station_recovery`].
     pub async fn hw_restart_disconnect(&mut self) -> Option<Disconnect> {
-        if !self.cfg.support_fw_mac_sequence {
+        if !core::mem::take(&mut self.restart_replayed) || !self.cfg.support_fw_mac_sequence {
             return None;
         }
         let vif = self.vif.as_ref()?;
@@ -12117,6 +12127,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.sup = None;
         self.mfp = MfpState::default();
         self.ext_keys = ext::ExtKeys::default();
+        self.restart_replayed = false;
     }
 
     /// `ath11k_mac_vdev_stop`.

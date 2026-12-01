@@ -3597,7 +3597,10 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
     ///    rebuilt MAC and report a returned disconnect to the SME (carrier
     ///    off + DISCONNECT, then reconnect). On WCN6855
     ///    (`support_fw_mac_sequence`) an associated station never survives
-    ///    a firmware restart.
+    ///    a firmware restart. It acts only on an association step 2
+    ///    replayed with `restore_station_recovery`; a build that skips the
+    ///    replay reports the station's loss (reason 1, locally generated)
+    ///    itself.
     ///
     /// On `Err` the device is dead (parked): report the link loss and stop.
     pub async fn recover_device(

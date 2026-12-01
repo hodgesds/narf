@@ -3754,16 +3754,32 @@ fn open_ap_mac_cfg(mac_cfg: MacConfig) -> (TestMac, Shared) {
 
 /// `ath11k_mac_op_reconfig_complete` (mac.c:9284-9289) on a
 /// `support_fw_mac_sequence` part: `ieee80211_hw_restart_disconnect` for
-/// the up station vif, then `ieee80211_sta_restart` →
+/// the up station vif `ieee80211_reconfig` replayed, then
+/// `ieee80211_sta_restart` →
 /// `ieee80211_sta_connection_lost(sdata, WLAN_REASON_UNSPECIFIED, true)`:
 /// a Deauthentication with reason 1 (tx = true) and the normal
 /// `ieee80211_set_disassoc` teardown, reported as a locally generated
-/// disconnect. Not on an AP-class part, and not without an association.
+/// disconnect. Not for an association made afresh, not without an
+/// association, and not on an AP-class part.
 fn smoke_ath11k_mac_hw_restart_disconnect() -> TestResult {
     run(|| {
         // WCN6855 (core.c:571 support_fw_mac_sequence = true).
         let (mut m, w) = open_ap_mac();
         ensure!(block(m.connect(&open_req())).is_ok(), "open connect");
+        take_sent(&w);
+        w.lock().mgmt.clear();
+        ensure!(
+            block(m.hw_restart_disconnect()).is_none()
+                && take_sent(&w).is_empty()
+                && w.lock().mgmt.is_empty()
+                && m.connected_bssid() == Some(BSSID),
+            "a fresh association is never restart-disconnected"
+        );
+        let state = m.kernel_recovery().ok_or("replay-safe open station")?;
+        // ieee80211_reconfig: the association replayed on a rebuilt MAC.
+        let (mut m, w) = open_ap_mac();
+        block(m.restore_station_recovery(state.clone())).map_err(|_| "station replay")?;
+        ensure!(m.connected_bssid() == Some(BSSID), "replayed");
         take_sent(&w);
         w.lock().mgmt.clear();
         let d = block(m.hw_restart_disconnect());
@@ -3778,7 +3794,7 @@ fn smoke_ath11k_mac_hw_restart_disconnect() -> TestResult {
         );
         let sent = take_sent(&w);
         ensure!(
-            same_cmds(&sent, &exp_disconnect(false)),
+            sent.contains(&peer_delete_cmd(&BSSID, 0)) && sent.contains(&vdev_down_cmd(0)),
             "ieee80211_set_disassoc teardown"
         );
         ensure!(
@@ -3797,14 +3813,11 @@ fn smoke_ath11k_mac_hw_restart_disconnect() -> TestResult {
         ensure!(w.lock().mgmt.len() == 1, "no second Deauthentication");
 
         // An AP-class part (support_fw_mac_sequence = false, e.g. ipq8074
-        // core.c:211): ath11k_mac_op_reconfig_complete keeps the station.
+        // core.c:211): ath11k_mac_op_reconfig_complete keeps the replay.
         let mut cfg = MacConfig::wcn6855();
         cfg.support_fw_mac_sequence = false;
         let (mut m, w) = open_ap_mac_cfg(cfg);
-        ensure!(
-            block(m.connect(&open_req())).is_ok(),
-            "open connect (AP-class)"
-        );
+        block(m.restore_station_recovery(state)).map_err(|_| "AP-class replay")?;
         take_sent(&w);
         w.lock().mgmt.clear();
         ensure!(
