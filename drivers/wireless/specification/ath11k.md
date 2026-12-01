@@ -216,9 +216,11 @@ them.
   (LINUX-GAP; the SoC global reset stops the device). The built-in driver
   never unbinds, so `.remove` has no counterpart.
   `pci::load_firmware` retries within `FW_WAIT_MS` until trusted loader
-  authority, the MHI AMSS image (`firmware-2.bin` or `amss.bin`), companion
-  `m3.bin` (when not embedded in `firmware-2.bin`) and signed `board-2.bin` or
-  `board.bin` are present before MHI power-up begins.
+  authority and the MHI AMSS image (`firmware-2.bin`'s AMSS IE or
+  `amss.bin`) are present before MHI power-up begins — all
+  `ath11k_mhi_register` needs; `m3.bin` and the (signed) board data are
+  requested by the QMI handshake when Linux requests them (FW_MEM_READY,
+  BDF download).
 - `pci::NativeIo` retains the exact original BusDevice/PCI cap/BAR binding through
   `MhiStart`, `Bar0Mhi` and `core::Bar0`. MHI direct accesses and CE/DP ChipIo
   accesses execute inside current `Cap::invoke`; complete width/alignment bounds

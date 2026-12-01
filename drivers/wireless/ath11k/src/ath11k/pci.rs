@@ -789,14 +789,6 @@ fn request_fw(
     request_file(loader, fw_dir, file, false)
 }
 
-fn request_board_fw(
-    loader: &crate::ath11k::platform::firmware::Loader,
-    fw_dir: &str,
-    file: &str,
-) -> Result<(), i32> {
-    request_file(loader, fw_dir, file, true).map(|_| ())
-}
-
 fn try_load_firmware_bundle(
     auth: &crate::ath11k::platform::firmware::Loader,
     fw_dir: &str,
@@ -824,30 +816,19 @@ fn try_load_firmware_bundle(
             false,
         ),
     };
-    if api.m3().is_none() {
-        let m3 = request_fw(auth, fw_dir, super::board::ATH11K_M3_FILE)
-            .map_err(|e| (super::board::ATH11K_M3_FILE, e))?;
-        if m3.is_empty() {
-            return Err((super::board::ATH11K_M3_FILE, wlfw::EINVAL));
-        }
-    }
-    match request_board_fw(auth, fw_dir, super::board::ATH11K_BOARD_API2_FILE) {
-        Ok(()) => {}
-        Err(wlfw::ENOENT) => {
-            request_board_fw(auth, fw_dir, super::board::ATH11K_DEFAULT_BOARD_FILE)
-                .map_err(|e| (super::board::ATH11K_DEFAULT_BOARD_FILE, e))?;
-        }
-        Err(e) => return Err((super::board::ATH11K_BOARD_API2_FILE, e)),
-    }
+    // Nothing else is needed before MHI starts: `m3.bin` is requested at
+    // FW_MEM_READY (`ath11k_qmi_m3_load`, qmi.c:2512-2544) and the board
+    // data at BDF download (`ath11k_core_fetch_bdf`, core.c:1829), where the
+    // WLFW handshake loads them (and enforces the board signer rule).
     Ok((img, api, from_api2))
 }
 
 /// The MHI image and `ab->fw`: `ath11k_fw_pre_init` (`firmware-2.bin`;
 /// `ath11k_core_pre_init` runs it before `ath11k_mhi_register`), then the
 /// image `ath11k_mhi_register` picks — the container's AMSS IE when it is
-/// non-empty, else `request_firmware(ath11k/<fw_dir>/amss.bin)`. Companion
-/// `m3.bin` and signed `board-2.bin`/`board.bin` are checked together before
-/// MHI power-up so partial staging does not boot AMSS without QMI assets.
+/// non-empty, else `request_firmware(ath11k/<fw_dir>/amss.bin)`. That is all
+/// MHI power-up needs (mhi.c:333-352); `m3.bin` and the board data are the
+/// QMI handshake's, loaded when Linux loads them.
 async fn load_firmware(fw_dir: &str) -> Result<(alloc::vec::Vec<u8>, FwApi), MhiError> {
     use core::fmt::Write as _;
     let start = crate::ath11k::platform::time::monotonic_ns() / 1_000_000;
@@ -1837,40 +1818,15 @@ mod native_authority_tests {
             true,
         )
         .unwrap();
-        if try_load_firmware_bundle(&read, dir, &mut reported)
-            != Err((crate::ath11k::board::ATH11K_M3_FILE, wlfw::ENOENT))
-        {
-            return TestResult::Fail("ath11k bundle admitted amss.bin before m3.bin was staged");
-        }
-        crate::firmware_asset::tests::install(
-            &write,
-            "ath11k/narf-staged-bundle/m3.bin",
-            b"inert-m3",
-            true,
-        )
-        .unwrap();
-        if try_load_firmware_bundle(&read, dir, &mut reported)
-            != Err((
-                crate::ath11k::board::ATH11K_DEFAULT_BOARD_FILE,
-                wlfw::ENOENT,
-            ))
-        {
-            return TestResult::Fail(
-                "ath11k bundle admitted amss.bin + m3.bin before board data was staged",
-            );
-        }
-        crate::firmware_asset::tests::install(
-            &write,
-            "ath11k/narf-staged-bundle/board-2.bin",
-            b"inert-board",
-            true,
-        )
-        .unwrap();
+        // ath11k_mhi_register / mhi_fw_load_handler need only the AMSS image
+        // (mhi.c:333-352); m3.bin (qmi.c:2512) and the board data
+        // (core.c:1829) are requested later by the QMI handshake, so their
+        // absence must not hold MHI back.
         if !matches!(
             try_load_firmware_bundle(&read, dir, &mut reported),
             Ok((ref bytes, ref api, false)) if bytes == b"inert-amss" && api.api_version == 1
         ) {
-            return TestResult::Fail("complete staged ath11k bundle was not admitted");
+            return TestResult::Fail("amss.bin alone was not admitted for MHI power-up");
         }
         TestResult::Pass
     }
