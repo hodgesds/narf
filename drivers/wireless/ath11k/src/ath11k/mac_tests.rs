@@ -4011,6 +4011,75 @@ kernel_test_in!(
     smoke_ath11k_mac_wow_nlo_rejected_still_suspends
 );
 
+/// `struct wmi_pdev_bss_chan_info_event` (wmi.h): freq, noise_floor, then
+/// the rx_clear / cycle / tx / rx / rx_bss 64-bit counters as low/high
+/// pairs, then pdev_id.
+fn bss_chan_info_ev(pdev_id: u32) -> Vec<u8> {
+    event(
+        WMI_PDEV_BSS_CHAN_INFO_EVENTID,
+        &[tlv(
+            WMI_TAG_PDEV_BSS_CHAN_INFO_EVENT,
+            &le(&[
+                2437,
+                (-95i32) as u32,
+                320_000,
+                0,
+                640_000,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                pdev_id,
+            ]),
+        )],
+    )
+}
+
+/// `ath11k_pdev_bss_chan_info_event` → `ath11k_mac_get_ar_by_pdev_id`:
+/// with `single_pdev_only` (WCN6855) the event belongs to the one radio
+/// whatever pdev id firmware echoes; on a multi-pdev part a foreign pdev
+/// id is dropped ("invalid pdev id"). 640 000 / 320 000 ticks at the
+/// 320 kHz-per-ms counter are 2 ms total, 1 ms busy.
+fn smoke_ath11k_mac_single_pdev_ignores_event_pdev_id() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        w.lock().events.push_back(bss_chan_info_ev(PDEV + 1));
+        block(m.poll());
+        let got = m.take_bss_survey();
+        ensure!(
+            got.len() == 1
+                && got[0].frequency_mhz == 2437
+                && got[0].noise_dbm == -95
+                && got[0].time_ms == 2
+                && got[0].time_busy_ms == 1,
+            "single-pdev: survey kept despite a foreign pdev id"
+        );
+        let mut cfg = MacConfig::wcn6855();
+        cfg.single_pdev_only = false;
+        let (mut m, w) = open_ap_mac_cfg(cfg);
+        w.lock().events.push_back(bss_chan_info_ev(PDEV + 1));
+        block(m.poll());
+        ensure!(
+            m.take_bss_survey().is_empty(),
+            "multi-pdev: foreign pdev id dropped"
+        );
+        w.lock().events.push_back(bss_chan_info_ev(PDEV));
+        block(m.poll());
+        ensure!(
+            m.take_bss_survey().len() == 1,
+            "multi-pdev: own pdev id kept"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_single_pdev_ignores_event_pdev_id
+);
+
 fn smoke_ath11k_mac_connect_negatives() -> TestResult {
     run(|| {
         // VDEV_START_RESP with a failure status.

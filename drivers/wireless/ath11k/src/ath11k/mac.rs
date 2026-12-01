@@ -4255,7 +4255,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     l.conn_loss_deadline = Some(now + timeout::CONNECTION_LOSS as u64);
                 }
             }
-            WmiEvent::PdevBssChanInfo(info) if info.pdev_id == self.caps.pdev_id => {
+            WmiEvent::PdevBssChanInfo(info) if self.pdev_event_ours(info.pdev_id) => {
                 // `IPQ8074_CC_FREQ_HERTZ` is also ath11k's default for this
                 // target's counter unit (ticks per millisecond). Linux's
                 // BSS survey path intentionally reports BSS RX, not total RX.
@@ -4823,12 +4823,20 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
     }
 
+    /// `ath11k_mac_get_ar_by_pdev_id` (mac.c) for a pdev-addressed event:
+    /// a `single_pdev_only` part has one radio and takes the event whatever
+    /// `pdev_id` firmware put in it; otherwise the pdev id selects the
+    /// radio.
+    fn pdev_event_ours(&self, pdev_id: u32) -> bool {
+        self.cfg.single_pdev_only || pdev_id == self.caps.pdev_id
+    }
+
     /// `ieee80211_radar_detected` → `cfg80211_radar_event`: transition the
     /// active context to NOP, cancel CAC, and hold AP data until hostapd
     /// selects a different legal channel.  The NOP timer is regulatory, not
     /// firmware-requested, so it remains host-owned.
     fn dfs_radar_detected(&mut self, radar: &DfsRadarDetected) {
-        if radar.pdev_id != self.caps.pdev_id {
+        if !self.pdev_event_ours(radar.pdev_id) {
             return;
         }
         let Some(def) = self.vif.as_ref().and_then(|vif| vif.chanctx) else {
