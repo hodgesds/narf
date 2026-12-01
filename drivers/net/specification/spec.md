@@ -785,8 +785,9 @@ frame itself and builds its descriptors from the shared builders.
   `rtl8169_up` / `rtl_shutdown`. The `DeviceControl` hook programs
   MTU, the station address (`rtl_rar_set`) and the receive filter
   (`rtl_set_rx_mode`). LINUX-GAPs: all-multicast is forced because
-  the stack does not register its own groups; no MSI/INTx fallback
-  (polled at 1 ms); no ethtool WoL/stats/EEE surface; no runtime PM;
+  the stack does not register its own groups; interrupts try MSI-X
+  then MSI (Linux order) but there is no INTx routing (polled at 1 ms
+  without either); no ethtool WoL/stats/EEE surface; no runtime PM;
   no `pci_reset_bus`; the per-revision `rtl_hw_config` table is
   ported for VER_51 only.
 - **RSS (RTL8127 only).** Linux enables RSS only on VER_80.

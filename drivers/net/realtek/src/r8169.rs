@@ -532,6 +532,8 @@ pub struct RtlNic {
     /// Live MSI-X table — kept alive so the device's MSI-X enable
     /// stays sticky.
     msix: IrqSafeSpinLock<Option<narf_bus::MsixTable>>,
+    /// Live MSI configuration when MSI-X was unavailable.
+    msi: IrqSafeSpinLock<Option<narf_bus::msi::MsiConfig>>,
     /// PCI address of the function this instance drives. Probe
     /// refuses a second bind of the same address (issue #795): two
     /// `RtlNic`s for one chip would drive one set of rings.
@@ -692,6 +694,7 @@ impl RtlNic {
             suspended: AtomicBool::new(false),
             irq_vector: IrqSafeSpinLock::new(None),
             msix: IrqSafeSpinLock::new(None),
+            msi: IrqSafeSpinLock::new(None),
             addr: device.addr,
             ifname: crate::publish::IfName::new(),
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
@@ -913,11 +916,31 @@ impl RtlNic {
         compiler_fence(Ordering::SeqCst);
     }
 
-    /// `rtl_alloc_irq` (r8169_main.c:5322): one vector, MSI-X preferred.
-    /// Wires table entry 0 to this CPU. LINUX-GAP: Linux falls back to
-    /// MSI, then INTx; NARF's pump falls back to a 1 ms polled cadence
-    /// when MSI-X cannot be enabled.
+    /// `rtl_alloc_irq` (r8169_main.c:5322): one vector, trying the
+    /// interrupt types Linux allows for this version in Linux's order
+    /// (`pci_alloc_irq_vectors(.., PCI_IRQ_ALL_TYPES)`: MSI-X, then MSI,
+    /// then INTx; VER_02..17 are INTx-only), wired to this CPU.
+    ///
+    /// LINUX-GAP: NARF's bus layer has no PCI INTx routing for drivers,
+    /// so an INTx-only chip (or a failed MSI-X + MSI) leaves the pump on
+    /// its 1 ms polled cadence.
     fn alloc_irq(&self) -> Result<u8, NicError> {
+        for kind in irq_kinds(self.ver()) {
+            let r = match kind {
+                IrqKind::MsiX => self.alloc_msix(),
+                IrqKind::Msi => self.alloc_msi(),
+                IrqKind::Intx => Err(NicError::MsixSetup),
+            };
+            if let Ok(v) = r {
+                *self.irq_vector.lock() = Some(v);
+                return Ok(v);
+            }
+        }
+        Err(NicError::MsixSetup)
+    }
+
+    /// One MSI-X vector: table entry 0 to this CPU.
+    fn alloc_msix(&self) -> Result<u8, NicError> {
         let (cap, device) = self.bus.as_ref().ok_or(NicError::MsixSetup)?;
         let mut table = narf_bus::enable_msix(cap, device).map_err(|_| NicError::MsixSetup)?;
         let v = narf_interrupts::vector::alloc().map_err(|_| NicError::MsixSetup)?;
@@ -928,8 +951,23 @@ impl RtlNic {
         unsafe { table.program_vector(0, target_apic, v) }.map_err(|_| NicError::MsixSetup)?;
         // SAFETY: same.
         unsafe { table.enable() }.map_err(|_| NicError::MsixSetup)?;
-        *self.irq_vector.lock() = Some(v);
         *self.msix.lock() = Some(table);
+        Ok(v)
+    }
+
+    /// One MSI vector to this CPU (`pci_enable_msi` shape).
+    fn alloc_msi(&self) -> Result<u8, NicError> {
+        let (cap, device) = self.bus.as_ref().ok_or(NicError::MsixSetup)?;
+        let mut cfg = narf_bus::msi::enable_msi(cap, device, 1).map_err(|_| NicError::MsixSetup)?;
+        let v = narf_interrupts::vector::alloc().map_err(|_| NicError::MsixSetup)?;
+        // SAFETY: x2APIC is online by Stage-4 boot.
+        let target_apic = unsafe { narf_interrupts::current_cpu_target_id() };
+        // SAFETY: probe's cap grants exclusive config authority.
+        unsafe { narf_bus::msi::program_msi(&mut cfg, target_apic, v) }
+            .map_err(|_| NicError::MsixSetup)?;
+        // SAFETY: same.
+        unsafe { narf_bus::msi::enable(&cfg) }.map_err(|_| NicError::MsixSetup)?;
+        *self.msi.lock() = Some(cfg);
         Ok(v)
     }
 
@@ -2005,6 +2043,24 @@ fn pci_function(device: &BusDevice) -> u32 {
     }
 }
 
+/// PCI interrupt types, in `pci_alloc_irq_vectors`' preference order.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum IrqKind {
+    MsiX,
+    Msi,
+    Intx,
+}
+
+/// The interrupt types `rtl_alloc_irq` (r8169_main.c:5322-5340) allows
+/// for a MAC version: `PCI_IRQ_INTX` on VER_02..17, `PCI_IRQ_ALL_TYPES`
+/// (MSI-X, MSI, INTx) otherwise.
+fn irq_kinds(ver: u32) -> &'static [IrqKind] {
+    match ver {
+        2..=17 => &[IrqKind::Intx],
+        _ => &[IrqKind::MsiX, IrqKind::Msi, IrqKind::Intx],
+    }
+}
+
 /// The two pump channel halves `bring_up` creates.
 type PumpHalves = (Producer<Frame, RX_RING_N>, Consumer<Frame, TX_RING_N>);
 
@@ -2130,7 +2186,8 @@ async fn r8169_napi_pump(device: Arc<RtlNic>, mut rx_prod: Producer<Frame, RX_RI
                 }
             }
             None => {
-                // LINUX-GAP polled fallback (no MSI-X): 1 ms cadence.
+                // LINUX-GAP polled fallback (no MSI-X / MSI; NARF has no
+                // driver INTx routing): 1 ms cadence.
                 narf_time::sleep_ms(1).await;
                 resample = true;
             }
@@ -2694,6 +2751,7 @@ mod tests {
                 suspended: AtomicBool::new(false),
                 irq_vector: IrqSafeSpinLock::new(None),
                 msix: IrqSafeSpinLock::new(None),
+                msi: IrqSafeSpinLock::new(None),
                 // Fixture-owned MMIO backing is this instance's address;
                 // no second fixture shares it, so the probe-time
                 // duplicate-bind refusal can never fire here.
@@ -3025,6 +3083,27 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_open_policy_constants);
+
+    fn smoke_r8169_irq_type_order() -> TestResult {
+        use super::IrqKind;
+        // rtl_alloc_irq: VER_51 may use any type, MSI-X first, then MSI,
+        // then INTx (PCI_IRQ_ALL_TYPES).
+        if super::irq_kinds(51) != [IrqKind::MsiX, IrqKind::Msi, IrqKind::Intx] {
+            return TestResult::Fail("VER_51 IRQ type order is not MSI-X, MSI, INTx");
+        }
+        // VER_02..17 are INTx-only (no MSI attempt).
+        if super::irq_kinds(17) != [IrqKind::Intx] || super::irq_kinds(4) != [IrqKind::Intx] {
+            return TestResult::Fail("pre-VER_18 chips must be INTx-only");
+        }
+        // Without bus authority (the fixtures) no interrupt type comes up
+        // and the pump stays on its polled fallback.
+        let fixture = TxTimeoutFixture::new();
+        if fixture.device.alloc_irq().is_ok() || fixture.device.irq_vector().is_some() {
+            return TestResult::Fail("IRQ allocated without bus authority");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_irq_type_order);
 
     /// Hand RX slot `slot` back to the host with `status` (OWN clear)
     /// and `len` payload bytes `0, 1, 2, ...` in its buffer.
