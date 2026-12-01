@@ -15,6 +15,7 @@
 //! collection). [`crate::vector::free`] drops the descriptor with the
 //! vector, as `irq_free_descs` does.
 
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Why an affinity call was refused.
@@ -296,7 +297,8 @@ pub fn irq_set_affinity_hint(vector: u8, mask: Option<u64>) -> Result<(), Affini
 }
 
 /// `irq_get_affinity_mask(irq)` / `/proc/irq/N/smp_affinity`: the mask set
-/// by [`irq_set_affinity`], every CPU (`irq_default_affinity`) before.
+/// by [`irq_set_affinity`], the `irq_default_affinity` the descriptor was
+/// allocated with before, every CPU for a free vector.
 pub fn irq_get_affinity(vector: u8) -> u64 {
     DESCS.lock().descs[usize::from(vector)]
         .affinity
@@ -309,6 +311,90 @@ pub fn irq_effective_cpu(vector: u8) -> Option<usize> {
     DESCS.lock().descs[usize::from(vector)]
         .effective
         .map(usize::from)
+}
+
+/// `irq_default_affinity`: the mask a new descriptor starts with
+/// (`desc_smp_init`), every CPU until `/proc/irq/default_smp_affinity` is
+/// written.
+static DEFAULT_AFFINITY: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// `irq_default_affinity`.
+pub fn irq_default_affinity() -> u64 {
+    DEFAULT_AFFINITY.load(Ordering::Acquire)
+}
+
+/// `default_affinity_write`: at least one online CPU must stay targeted
+/// (`-EINVAL` otherwise).
+pub fn set_irq_default_affinity(mask: u64) -> Result<(), AffinityError> {
+    if mask & narf_lib::smp::online_bitmap() == 0 {
+        return Err(AffinityError::NoOnlineCpu);
+    }
+    DEFAULT_AFFINITY.store(mask, Ordering::Release);
+    Ok(())
+}
+
+/// `irq_can_set_affinity_usr(irq)`: an allocated vector whose chip can move
+/// it (`__irq_can_set_affinity`; NARF has no managed or `IRQF_NOBALANCING`
+/// vectors).
+pub fn irq_can_set_affinity_usr(vector: u8) -> bool {
+    crate::vector::is_allocated(vector)
+        && DESCS.lock().descs[usize::from(vector)].retarget.is_some()
+}
+
+/// `desc_smp_init(desc, node, NULL)` for a freshly allocated vector: its
+/// affinity starts as `irq_default_affinity`.
+pub(crate) fn desc_init(vector: u8) {
+    let default = irq_default_affinity();
+    DESCS.lock().descs[usize::from(vector)].affinity = Some(default);
+}
+
+/// `/proc/irq/<n>/` (`register_irq_proc` / `unregister_irq_proc`), which
+/// procfs installs at `init_irq_proc` time. Zero until then.
+static PROC_REGISTER: AtomicUsize = AtomicUsize::new(0);
+static PROC_UNREGISTER: AtomicUsize = AtomicUsize::new(0);
+/// Vectors whose `/proc/irq/<n>` exists (`desc->dir`).
+static PROC_DIRS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `init_irq_proc`: install procfs's `register_irq_proc` /
+/// `unregister_irq_proc` and register every descriptor that already
+/// exists. From then on [`crate::vector`] registers each new descriptor and
+/// unregisters it when freed.
+pub fn set_irq_proc_hooks(register: fn(u8), unregister: fn(u8)) {
+    PROC_REGISTER.store(register as usize, Ordering::Release);
+    PROC_UNREGISTER.store(unregister as usize, Ordering::Release);
+    for v in 0..=u8::MAX {
+        if crate::vector::allocatable(v) && crate::vector::is_allocated(v) {
+            register_irq_proc(v);
+        }
+    }
+}
+
+/// `register_irq_proc(irq, desc)`: once per descriptor (`if (desc->dir)
+/// return`).
+pub(crate) fn register_irq_proc(vector: u8) {
+    let f = PROC_REGISTER.load(Ordering::Acquire);
+    if f == 0 {
+        return;
+    }
+    let (w, bit) = (usize::from(vector >> 6), 1u64 << (vector & 63));
+    if PROC_DIRS[w].fetch_or(bit, Ordering::AcqRel) & bit != 0 {
+        return;
+    }
+    // SAFETY: only `set_irq_proc_hooks` stores this cell, from a `fn(u8)`.
+    let f: fn(u8) = unsafe { core::mem::transmute(f) };
+    f(vector);
+}
+
+/// `unregister_irq_proc(irq, desc)`: only a registered directory.
+pub(crate) fn unregister_irq_proc(vector: u8) {
+    let f = PROC_UNREGISTER.load(Ordering::Acquire);
+    let (w, bit) = (usize::from(vector >> 6), 1u64 << (vector & 63));
+    if f == 0 || PROC_DIRS[w].fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
+        return;
+    }
+    // SAFETY: only `set_irq_proc_hooks` stores this cell, from a `fn(u8)`.
+    let f: fn(u8) = unsafe { core::mem::transmute(f) };
+    f(vector);
 }
 
 /// The vector's descriptor goes away with it.

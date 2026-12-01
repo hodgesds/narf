@@ -258,6 +258,16 @@ pub fn affinity::irq_effective_cpu(vector: u8) -> Option<usize>;
 /// Linux irq_matrix (kernel/irq/matrix.c): device vectors per effective CPU.
 pub const affinity::MATRIX_ALLOC_SIZE: u16;
 pub fn affinity::irq_matrix_allocated(cpu: usize) -> u16;
+/// irq_default_affinity (desc_smp_init copies it into each new vector) and
+/// /proc/irq/default_smp_affinity's write (-EINVAL without an online CPU).
+pub fn affinity::irq_default_affinity() -> u64;
+pub fn affinity::set_irq_default_affinity(mask: u64) -> Result<(), AffinityError>;
+pub fn affinity::irq_can_set_affinity_usr(vector: u8) -> bool;
+/// init_irq_proc: procfs's register_irq_proc / unregister_irq_proc, called
+/// for every allocated vector now and by vector alloc / free from then on.
+pub fn affinity::set_irq_proc_hooks(register: fn(u8), unregister: fn(u8));
+/// /proc/irq/N/spurious: irq_count, irqs_unhandled, last_unhandled (cycles).
+pub fn dispatch::spurious_stats(vector: u8) -> dispatch::SpuriousStats;
 pub fn its_core::cmd_movi(devid: u32, event: u32, icid: u16) -> Cmd;
 pub unsafe fn aarch64::its::move_event(device_id: u32, event_id: u32, cpu: usize) -> Result<(), ItsError>;
 pub fn aarch64::gic::gicr_phys(cpu_index: u32) -> u64;
@@ -282,8 +292,11 @@ drops the descriptor (hint, affinity, chip). The MSI-X chip
 (entry masked around the write) and issues ITS `MOVI` + `SYNC` on aarch64;
 the first move to an AP brings that CPU's redistributor up for LPIs (shared
 property table, own pending table) and maps collection `cpu` to it (MAPC,
-INVALL, SYNC). There is no `/proc/irq` directory to drive it from user
-space.
+INVALL, SYNC). User space drives it through `/proc/irq/<n>/smp_affinity{,_list}`
+(`filesystem/` §3.16): a vector's directory comes with its allocation
+(Linux creates it at `__setup_irq`, but NARF drivers wait on vectors without
+an `irqaction`) and goes at `vector::free`, which also restores
+`irq_default_affinity` for the next owner.
 
 `of_irq::pci_intx(blob, domain, bus, devfn, pin) -> Option<OfIrq>` is
 Linux `of_irq_parse_pci` + `of_irq_parse_raw` for a root-bus function (the
