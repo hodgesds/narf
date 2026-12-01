@@ -209,6 +209,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_msix_claim` | `(u64, *mut u16) -> i32` | allocate/program one kernel IRQ vector |
 | `narf_irq_set_handler` | `(u64, u16, usize, u64) -> i32` | attach `extern "C" fn(u64) -> i32`; callback runs in task context |
 | `narf_spawn_poller` | `(u64, usize, u64) -> i32` | immediate then 1-ms task-context callback; non-zero return retires it |
+| `narf_register_device_pm` | `(u64, usize, u64) -> i32` | system suspend/resume and shutdown callback `extern "C" fn(cookie, event, arg) -> i32` (see [System sleep and shutdown](#system-sleep-and-shutdown)); `-22` null callback, `-19` not this module's live device, `-16` already registered; requires `BusDevice` |
 | `narf_netif_register` | `(u64, *const u8, usize, *mut u32) -> i32` | register a copy-mode Ethernet interface and TX callback; requires `NetIface` |
 | `narf_netif_register_with_context` | `(u64, *const u8, usize, *mut u32) -> i32` | TX callback receives `(dev_token, frame, len)`; use for multiple devices per module; requires `NetIface` |
 | `narf_netif_rx` | `(u64, u32, *mut u8, usize) -> i32` | synchronously deliver copied RX bytes to the registered interface |
@@ -860,6 +861,32 @@ contexts, disks and interfaces before unmapping the image.
     `parameters/<p>`, `sections/<sec>`).
   * `/sys/kernel/abi_hash` (planned) — the kernel ABI hash a
     module's `kernel_abi=` must match.
+
+## System sleep and shutdown
+
+A device that must survive system sleep, or be put in reset on reboot,
+registers one callback with `narf_register_device_pm(dev, callback, cookie)`
+(Linux `dev_pm_ops` `.suspend` / `.resume` and `pci_driver::shutdown`). The
+kernel enters it through the module call gate, in task context, as
+`callback(cookie, event, arg)`:
+
+| `event` | When | `arg` | Return |
+|---|---|---|---|
+| 1 suspend | async system-PM prepare, before device interrupts are gated | 0 suspend-to-idle, 3 S3, 4 S4 | 0 done, 1 still running, or `-errno` |
+| 2 resume | after the synchronous device resume restored the transport | 0 | as suspend |
+| 3 shutdown | reboot / power-off | 0 | ignored |
+
+Suspend and resume are polled. Start the work on the module's executor on
+the first call and return 1. The kernel calls again about every millisecond,
+up to 120 s (Linux's `DPM_WATCHDOG_TIMEOUT` default), while the device's
+IRQ and poller upcalls keep running. Return the work's result when it ends.
+At suspend, `-16`, `-11` or `-110` abort the transition as retryable and any
+other error as a driver failure. After a failed suspend the kernel does not
+call resume for this device, so leave it working. Shutdown runs with the
+system otherwise idle: drive your executor yourself (as `narf_module_exit`
+does) until the device is in reset, within a fixed budget. The registration
+goes inert when the device context is retired. `ath11k.ko` is the first
+user (`drivers/wireless/ath11k/src/ath11k/iface_module.rs`).
 
 ## Live DMA rings and unload
 

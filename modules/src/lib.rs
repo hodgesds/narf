@@ -56,6 +56,7 @@ pub mod lifecycle;
 pub mod loader;
 pub mod manifest;
 pub mod module_block;
+pub mod module_pm;
 pub mod params;
 pub mod plt;
 pub mod proc_modules;
@@ -257,7 +258,8 @@ fn install_bus_call_gate() {
 }
 
 /// A module device context (bus or USB) went away: retire every sink tied
-/// to it — module disks, and USB Wi-Fi interfaces and pollers.
+/// to it — module disks, USB Wi-Fi interfaces and pollers, and device PM
+/// registrations.
 fn module_context_retired(owner: u64, token: u64) {
     module_block::retire_token(owner, token);
     usb_wifi::retire_token(owner, token);
@@ -266,6 +268,7 @@ fn module_context_retired(owner: u64, token: u64) {
     kabi_ptp::retire_token(owner, token);
     kabi_macsec::retire_token(owner, token);
     kabi_data::retire_token(owner, token);
+    module_pm::retire_token(owner, token);
 }
 
 /// Per-name registry of loaded modules. Acts as the single source

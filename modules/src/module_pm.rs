@@ -1,0 +1,497 @@
+//! System sleep and shutdown for module-owned devices.
+//!
+//! A built-in driver takes part in system PM by registering an
+//! [`narf_power::system_pm::AsyncSystemPm`] object (the interrupt-driven
+//! half of Linux's `struct dev_pm_ops` `.suspend` / `.resume`) and in
+//! reboot / power-off with [`narf_power::system::register_shutdown_hook`]
+//! (Linux `struct pci_driver::shutdown`). Neither crosses the KABI: a trait
+//! object is `repr(Rust)` and a shutdown hook is a no-argument kernel
+//! function. `narf_register_device_pm` therefore takes one C callback per
+//! module device, and this module adapts it to both registries.
+//!
+//! The callback is `extern "C" fn(cookie: u64, event: u32, arg: u32) -> i32`
+//! and is always entered through the module call gate, in task context:
+//!
+//! | event | when | `arg` | return |
+//! |---|---|---|---|
+//! | [`event::SUSPEND`] | async system-PM prepare, before the synchronous device fan-out gates interrupts | [`target`] code | 0 done, [`IN_PROGRESS`] call again, or a negative errno |
+//! | [`event::RESUME`] | async system-PM resume, after the synchronous fan-out restored the transport | 0 | as SUSPEND |
+//! | [`event::SHUTDOWN`] | reboot / power-off, after the persistent-log flush | 0 | ignored |
+//!
+//! A module's suspend work is asynchronous (firmware exchanges, MHI state
+//! changes) and runs on the module's own executor, so SUSPEND and RESUME
+//! are polled: the first call starts the work, and the kernel calls again
+//! about every millisecond while the callback returns [`IN_PROGRESS`].
+//! Between calls the device's interrupt and poller upcalls keep running,
+//! because async preparation happens before the synchronous fan-out gates
+//! interrupts. SHUTDOWN is synchronous and bounded: the system is otherwise
+//! idle, so the module drives its own executor until its device is quiet.
+//!
+//! The kernel bounds each SUSPEND or RESUME at [`PHASE_BUDGET_MS`]. That is
+//! Linux's `CONFIG_DPM_WATCHDOG_TIMEOUT` default (kernel/power/Kconfig).
+//! Linux panics when its watchdog fires. NARF fails the phase instead, so
+//! a stuck module aborts the suspend rather than hanging the machine.
+//!
+//! A registration lives as long as the device context. When the context is
+//! retired (unplug, declined reprobe, unload), the entry goes inert: a
+//! later system transition skips it, and a reload's registration replaces
+//! it under the same name.
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_power::device_pm::DevicePmError;
+use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture, SystemSleepState};
+
+/// The module's device PM callback.
+pub type ModulePmFn = extern "C" fn(cookie: u64, event: u32, arg: u32) -> i32;
+
+/// Callback events.
+pub mod event {
+    /// Prepare for system sleep; `arg` is a [`super::target`] code.
+    pub const SUSPEND: u32 = 1;
+    /// Undo a completed SUSPEND.
+    pub const RESUME: u32 = 2;
+    /// Reboot or power-off: put the device in reset (Linux `.shutdown`).
+    pub const SHUTDOWN: u32 = 3;
+}
+
+/// SUSPEND's `arg`: the transition the coordinator is entering
+/// ([`SystemSleepState`]; ACPI numbering, as `_DSW` uses it).
+pub mod target {
+    /// Suspend-to-idle.
+    pub const S0_IDLE: u32 = 0;
+    /// Suspend-to-RAM.
+    pub const S3: u32 = 3;
+    /// Hibernation.
+    pub const S4: u32 = 4;
+}
+
+/// SUSPEND / RESUME return: started or still running; call again.
+pub const IN_PROGRESS: i32 = 1;
+
+/// Upper bound on one SUSPEND or RESUME (Linux `DPM_WATCHDOG_TIMEOUT`
+/// default, 120 s).
+pub const PHASE_BUDGET_MS: u64 = 120_000;
+
+const EINVAL: i32 = -22;
+const ENODEV: i32 = -19;
+const EBUSY: i32 = -16;
+const EAGAIN: i32 = -11;
+const ETIMEDOUT: i32 = -110;
+
+/// The [`target`] code for a coordinator target. `None` for S5: soft
+/// power-off is not a sleep target. Linux's `kernel_power_off` runs
+/// `device_shutdown` (this KABI's [`event::SHUTDOWN`]), never the sleep
+/// callbacks, and no NARF coordinator prepares asynchronous system PM for S5
+/// (`narf_power::system_pm::SystemSleepState::S5`).
+pub fn target_code(state: SystemSleepState) -> Option<u32> {
+    match state {
+        SystemSleepState::S0Idle => Some(target::S0_IDLE),
+        SystemSleepState::S3 => Some(target::S3),
+        SystemSleepState::S4 => Some(target::S4),
+        SystemSleepState::S5 => None,
+    }
+}
+
+/// One module device's registration.
+pub struct ModuleDevicePm {
+    owner: u64,
+    token: u64,
+    callback: ModulePmFn,
+    cookie: u64,
+    retired: AtomicBool,
+}
+
+impl core::fmt::Debug for ModuleDevicePm {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ModuleDevicePm")
+            .field("owner", &self.owner)
+            .field("token", &self.token)
+            .field("retired", &self.retired.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+/// How a phase ended, before it is mapped to a [`DevicePmError`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhaseEnd {
+    /// The callback returned 0, or the registration is inert.
+    Done,
+    /// The callback returned this negative errno.
+    Failed(i32),
+    /// [`PHASE_BUDGET_MS`] passed with the callback still in progress.
+    TimedOut,
+}
+
+impl ModuleDevicePm {
+    /// A registration for `(owner, token)`. Publication into the system
+    /// registries is separate ([`publish`]) so tests can drive the object
+    /// without making it part of real transitions.
+    pub fn new(owner: u64, token: u64, callback: ModulePmFn, cookie: u64) -> Arc<Self> {
+        Arc::new(Self {
+            owner,
+            token,
+            callback,
+            cookie,
+            retired: AtomicBool::new(false),
+        })
+    }
+
+    /// The device context is gone: every later call is skipped.
+    pub fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    fn call(&self, ev: u32, arg: u32) -> i32 {
+        let (callback, cookie) = (self.callback, self.cookie);
+        crate::call_in_module_context(self.owner, || callback(cookie, ev, arg))
+    }
+
+    /// Run one SUSPEND or RESUME to its end, polling the callback while it
+    /// reports [`IN_PROGRESS`]. A module that is no longer Live (the gate
+    /// refuses with `-ENODEV`) is being unloaded and has nothing left to
+    /// suspend or resume.
+    pub async fn run_phase(&self, ev: u32, arg: u32, budget_ms: u64) -> PhaseEnd {
+        let deadline =
+            narf_time::monotonic_ns().saturating_add(budget_ms.saturating_mul(1_000_000));
+        loop {
+            if self.is_retired() {
+                return PhaseEnd::Done;
+            }
+            match self.call(ev, arg) {
+                0 | ENODEV => return PhaseEnd::Done,
+                IN_PROGRESS => {}
+                rc if rc < 0 => return PhaseEnd::Failed(rc),
+                // Positive values other than IN_PROGRESS are not part of the
+                // contract; a module that returns one is broken.
+                _ => return PhaseEnd::Failed(EINVAL),
+            }
+            if narf_time::monotonic_ns() >= deadline {
+                return PhaseEnd::TimedOut;
+            }
+            narf_time::sleep_ms(1).await;
+        }
+    }
+
+    /// SHUTDOWN, once. The module bounds its own work.
+    pub fn shutdown(&self) {
+        if !self.is_retired() {
+            let _ = self.call(event::SHUTDOWN, 0);
+        }
+    }
+
+    fn name(&self) -> String {
+        format!("module-pm:{:#x}", self.token)
+    }
+}
+
+/// A SUSPEND end as the coordinator's error: the retryable errnos the
+/// built-in drivers map to `Busy` (`-EBUSY`, `-EAGAIN`, `-ETIMEDOUT`) and a
+/// timeout abort the transition as busy; anything else is a driver error.
+pub fn suspend_result(end: PhaseEnd) -> Result<(), DevicePmError> {
+    match end {
+        PhaseEnd::Done => Ok(()),
+        PhaseEnd::Failed(EBUSY | EAGAIN | ETIMEDOUT) | PhaseEnd::TimedOut => {
+            Err(DevicePmError::Busy)
+        }
+        PhaseEnd::Failed(_) => Err(DevicePmError::DriverError),
+    }
+}
+
+/// A RESUME end as the coordinator's error.
+pub fn resume_result(end: PhaseEnd) -> Result<(), DevicePmError> {
+    match end {
+        PhaseEnd::Done => Ok(()),
+        PhaseEnd::Failed(_) | PhaseEnd::TimedOut => Err(DevicePmError::DriverError),
+    }
+}
+
+fn warn(entry: &ModuleDevicePm, what: &str, end: PhaseEnd) {
+    if end != PhaseEnd::Done {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  modules: device {:#x} (module {}) {what} failed: {:?}",
+            entry.token,
+            entry.owner,
+            end
+        );
+    }
+}
+
+impl AsyncSystemPm for ModuleDevicePm {
+    fn prepare_suspend<'a>(&'a self) -> SystemPmFuture<'a> {
+        self.prepare_suspend_target(SystemSleepState::S3)
+    }
+
+    fn prepare_suspend_target<'a>(&'a self, state: SystemSleepState) -> SystemPmFuture<'a> {
+        Box::pin(async move {
+            // S5 is not a sleep target: refuse before the module sees it.
+            let Some(code) = target_code(state) else {
+                return Err(DevicePmError::NotImplemented);
+            };
+            let end = self.run_phase(event::SUSPEND, code, PHASE_BUDGET_MS).await;
+            warn(self, "suspend", end);
+            suspend_result(end)
+        })
+    }
+
+    fn resume_from_suspend<'a>(&'a self) -> SystemPmFuture<'a> {
+        Box::pin(async move {
+            let end = self.run_phase(event::RESUME, 0, PHASE_BUDGET_MS).await;
+            warn(self, "resume", end);
+            resume_result(end)
+        })
+    }
+}
+
+/// Live registrations, in registration order (shutdown runs them reversed,
+/// like the kernel's own hooks).
+static ENTRIES: IrqSafeSpinLock<Vec<Arc<ModuleDevicePm>>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The kernel shutdown hook that fans SHUTDOWN out to module devices.
+fn shutdown_all() {
+    let entries = ENTRIES.lock().clone();
+    for entry in entries.iter().rev() {
+        entry.shutdown();
+    }
+}
+
+/// Publish a registration: system PM by name (a reload replaces the
+/// retired entry of the same device), the shutdown fan-out, and the one
+/// kernel shutdown hook that drives it. `-EBUSY` when the device already
+/// has a live registration.
+pub fn publish(entry: Arc<ModuleDevicePm>) -> i32 {
+    {
+        let mut entries = ENTRIES.lock();
+        if entries
+            .iter()
+            .any(|e| e.token == entry.token && !e.is_retired())
+        {
+            return EBUSY;
+        }
+        entries.retain(|e| e.token != entry.token);
+        entries.push(entry.clone());
+    }
+    narf_power::system::register_shutdown_hook("module-devices", shutdown_all);
+    let ops: Arc<dyn AsyncSystemPm> = entry.clone();
+    narf_power::system_pm::register_async_system_pm(&entry.name(), ops);
+    0
+}
+
+/// `narf_register_device_pm`: validate and publish.
+pub fn register(owner: u64, token: u64, callback: usize, cookie: u64) -> i32 {
+    if callback == 0 {
+        return EINVAL;
+    }
+    if !narf_bus::module_device_live(owner, token) {
+        return ENODEV;
+    }
+    // SAFETY: the module promises a `ModulePmFn` address in its own text,
+    // mapped until its device context is retired (which retires the entry
+    // before unload unmaps the text).
+    let callback: ModulePmFn = unsafe { core::mem::transmute(callback) };
+    publish(ModuleDevicePm::new(owner, token, callback, cookie))
+}
+
+/// A module device context was retired: its registration goes inert.
+pub fn retire_token(owner: u64, token: u64) {
+    let mut entries = ENTRIES.lock();
+    entries.retain(|e| {
+        let ours = e.owner == owner && e.token == token;
+        if ours {
+            e.retire();
+        }
+        !ours
+    });
+}
+
+/// Live registrations (diagnostics and tests).
+pub fn registered_count() -> usize {
+    ENTRIES.lock().iter().filter(|e| !e.is_retired()).count()
+}
+
+mod tests {
+    //! The adapter against a kernel-resident callback (the kernel owner
+    //! bypasses the gate's module lookup, so no `.ko` is needed) and the
+    //! export's refusals. Expected values come from the contract above and
+    //! from the built-in mapping in `ath11k`'s `AsyncSystemPm` (EBUSY /
+    //! ETIMEDOUT → Busy, else DriverError).
+    use super::*;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    /// What the callback returns after `PENDING` in-progress calls.
+    static RESULT: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+    static PENDING: AtomicU32 = AtomicU32::new(0);
+
+    extern "C" fn callback(cookie: u64, ev: u32, arg: u32) -> i32 {
+        let n = CALLS.fetch_add(1, Ordering::AcqRel);
+        LAST.store(
+            (ev << 16) | arg | ((cookie as u32 & 0xff) << 24),
+            Ordering::Release,
+        );
+        if n < PENDING.load(Ordering::Acquire) {
+            IN_PROGRESS
+        } else {
+            RESULT.load(Ordering::Acquire)
+        }
+    }
+
+    fn reset(pending: u32, result: i32) {
+        CALLS.store(0, Ordering::Release);
+        LAST.store(0, Ordering::Release);
+        PENDING.store(pending, Ordering::Release);
+        RESULT.store(result, Ordering::Release);
+    }
+
+    fn entry(token: u64) -> Arc<ModuleDevicePm> {
+        ModuleDevicePm::new(crate::symbols::KERNEL_MODULE_ID.0, token, callback, 0x5a)
+    }
+
+    fn phase(e: &ModuleDevicePm, ev: u32, arg: u32, budget_ms: u64) -> PhaseEnd {
+        narf_scheduler::block_on_spin(e.run_phase(ev, arg, budget_ms))
+    }
+
+    fn smoke_kabi_device_pm_phase_polls_until_done() -> TestResult {
+        let e = entry(0x7e57_0001);
+        // Two in-progress answers, then done: three calls, S3's ACPI code.
+        reset(2, 0);
+        let end = phase(&e, event::SUSPEND, target::S3, 1_000);
+        if end != PhaseEnd::Done || CALLS.load(Ordering::Acquire) != 3 {
+            return TestResult::Fail("suspend not polled until the callback finished");
+        }
+        if LAST.load(Ordering::Acquire) != (0x5a << 24) | (event::SUSPEND << 16) | 3 {
+            return TestResult::Fail("callback missed its cookie, event or S3 target");
+        }
+        // s2idle is target 0 and S4 is 4 (ACPI _DSW numbering).
+        if target_code(SystemSleepState::S0Idle) != Some(0)
+            || target_code(SystemSleepState::S3) != Some(3)
+            || target_code(SystemSleepState::S4) != Some(4)
+        {
+            return TestResult::Fail("target codes are not the ACPI sleep-state numbers");
+        }
+        // S5 (soft power-off) is SHUTDOWN's business, never a SUSPEND target.
+        if target_code(SystemSleepState::S5).is_some() {
+            return TestResult::Fail("S5 must not map to a SUSPEND target");
+        }
+        // Resume carries no argument.
+        reset(0, 0);
+        if phase(&e, event::RESUME, 0, 1_000) != PhaseEnd::Done
+            || LAST.load(Ordering::Acquire) != (0x5a << 24) | (event::RESUME << 16)
+        {
+            return TestResult::Fail("resume not delivered once with arg 0");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("modules/kabi", smoke_kabi_device_pm_phase_polls_until_done);
+
+    fn smoke_kabi_device_pm_errors_and_budget() -> TestResult {
+        let e = entry(0x7e57_0002);
+        // Retryable suspend errnos abort as Busy; others are driver errors.
+        for (rc, want) in [
+            (-16, Err(DevicePmError::Busy)),
+            (-11, Err(DevicePmError::Busy)),
+            (-110, Err(DevicePmError::Busy)),
+            (-5, Err(DevicePmError::DriverError)),
+        ] {
+            reset(0, rc);
+            if suspend_result(phase(&e, event::SUSPEND, 3, 1_000)) != want {
+                return TestResult::Fail("suspend errno mapped wrongly");
+            }
+        }
+        // Any failed resume is a driver error, -EBUSY included.
+        reset(0, -16);
+        if resume_result(phase(&e, event::RESUME, 0, 1_000)) != Err(DevicePmError::DriverError) {
+            return TestResult::Fail("failed resume not a driver error");
+        }
+        // A positive value other than IN_PROGRESS breaks the contract.
+        reset(0, 2);
+        if phase(&e, event::SUSPEND, 3, 1_000) != PhaseEnd::Failed(-22) {
+            return TestResult::Fail("out-of-contract return accepted");
+        }
+        // A callback that never finishes runs out of budget, as busy.
+        reset(u32::MAX, 0);
+        let end = phase(&e, event::SUSPEND, 3, 0);
+        if end != PhaseEnd::TimedOut || suspend_result(end) != Err(DevicePmError::Busy) {
+            return TestResult::Fail("endless suspend not bounded");
+        }
+        // The gate's -ENODEV (module unloading) ends the phase cleanly.
+        reset(0, -19);
+        if phase(&e, event::SUSPEND, 3, 1_000) != PhaseEnd::Done {
+            return TestResult::Fail("unloading module failed the transition");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("modules/kabi", smoke_kabi_device_pm_errors_and_budget);
+
+    fn smoke_kabi_device_pm_retire_and_publish() -> TestResult {
+        const TOKEN: u64 = 0x7e57_0003;
+        let e = entry(TOKEN);
+        // Shutdown is delivered once, synchronously.
+        reset(0, 0);
+        e.shutdown();
+        if CALLS.load(Ordering::Acquire) != 1
+            || LAST.load(Ordering::Acquire) != (0x5a << 24) | (event::SHUTDOWN << 16)
+        {
+            return TestResult::Fail("shutdown not delivered once");
+        }
+        // One live registration per device.
+        let before = registered_count();
+        if publish(e.clone()) != 0 || registered_count() != before + 1 {
+            return TestResult::Fail("first registration refused");
+        }
+        if publish(entry(TOKEN)) != -16 {
+            return TestResult::Fail("second live registration accepted");
+        }
+        // Retiring the context makes it inert and frees the slot.
+        retire_token(crate::symbols::KERNEL_MODULE_ID.0, TOKEN);
+        if !e.is_retired() || registered_count() != before {
+            return TestResult::Fail("retired registration still live");
+        }
+        reset(0, 0);
+        e.shutdown();
+        let suspended = phase(&e, event::SUSPEND, 3, 1_000);
+        if CALLS.load(Ordering::Acquire) != 0 || suspended != PhaseEnd::Done {
+            return TestResult::Fail("retired registration still called");
+        }
+        // A reload re-registers the same device.
+        let again = entry(TOKEN);
+        if publish(again.clone()) != 0 {
+            return TestResult::Fail("re-registration after retirement refused");
+        }
+        retire_token(crate::symbols::KERNEL_MODULE_ID.0, TOKEN);
+        TestResult::Pass
+    }
+    kernel_test_in!("modules/kabi", smoke_kabi_device_pm_retire_and_publish);
+
+    fn smoke_kabi_device_pm_export_refusals() -> TestResult {
+        // SAFETY: invalid inputs; nothing is called or dereferenced.
+        let null = unsafe { crate::kabi::narf_register_device_pm(0x7e57_0004, 0, 0) };
+        // SAFETY: a valid callback address for a token with no context.
+        let orphan =
+            unsafe { crate::kabi::narf_register_device_pm(0x7e57_0004, callback as usize, 0) };
+        if null != -22 {
+            return TestResult::Fail("null callback not -EINVAL");
+        }
+        if orphan != -19 {
+            return TestResult::Fail("device with no context not -ENODEV");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("modules/kabi", smoke_kabi_device_pm_export_refusals);
+}

@@ -149,6 +149,10 @@ narf_irq_set_handler(dev, vector: u16, cb: usize, cookie: u64) -> i32
 narf_spawn_poller(dev, cb: usize, cookie: u64) -> i32
   // in-tree shim spawns a Future that waits on the device's IRQ/a tick and calls cb (trampolined)
   // cb is the address of extern "C" fn(u64) -> i32; non-zero retires the pump
+narf_register_device_pm(dev, cb: usize, cookie: u64) -> i32
+  // cb is extern "C" fn(cookie: u64, event: u32, arg: u32) -> i32: system
+  // suspend (1, arg = 0/3/4 target) and resume (2), polled while cb returns 1,
+  // and shutdown (3, synchronous). See modules/src/module_pm.rs.
 ```
 
 **Stage 4 — netif registration + the e1000.ko proof**
