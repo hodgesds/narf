@@ -770,6 +770,14 @@ fn smoke_aqc107_macsec_stats_counter_mapping() -> TestResult {
     let r = (|| {
         let mut s = setup_secys(&nic, &fake, &name, false)?;
         fake.st.lock().counters = true;
+        // Stale next PNs in the live SecY: the stats ops below write the
+        // hardware's back (`tx_sa->next_pn` / `rx_sa->next_pn`).
+        if !narf_net::macsec::macsec_tx_sa_set_next_pn(&name, "macsec0", 0, 999)
+            || !narf_net::macsec::macsec_rx_sa_set_next_pn(&name, "macsec0", peer(), 0, 999)
+            || s.s0.secy().tx_sc.sa[0].as_ref().map(|a| a.next_pn) != Some(999)
+        {
+            return Err("write-back registry missed macsec0");
+        }
 
         let d = s.s0.dev_stats();
         let got = [
@@ -825,6 +833,17 @@ fn smoke_aqc107_macsec_stats_counter_mapping() -> TestResult {
         ];
         if got != ORACLE_RXSA.1 {
             return Err("mdo_get_rx_sa_stats mapping differs from Linux");
+        }
+        {
+            let y = s.s0.secy();
+            if y.tx_sc.sa[0].as_ref().map(|a| a.next_pn) != Some(ORACLE_TXSA.3)
+                || y.rx_sc(peer())
+                    .and_then(|sc| sc.sa[0].as_ref())
+                    .map(|a| a.next_pn)
+                    != Some(ORACLE_RXSA.2)
+            {
+                return Err("next PN not written back into the live SecY");
+            }
         }
 
         let mut g = nic.lock();
@@ -896,7 +915,10 @@ fn smoke_aqc107_macsec_sa_expiry_pn_wrap() -> TestResult {
         Err(e) => return TestResult::Fail(e),
     };
     let r = (|| {
-        let s = setup_secys(&nic, &fake, &name, false)?;
+        let mut s = setup_secys(&nic, &fake, &name, false)?;
+        if !s.s0.secy().operational {
+            return Err("macsec0 not operational after setup");
+        }
         {
             let mut st = fake.st.lock();
             // SA 0 (TX SC 0, AN 0) and SA 23 (an idle TX SC) expired.
@@ -932,6 +954,14 @@ fn smoke_aqc107_macsec_sa_expiry_pn_wrap() -> TestResult {
             let s0 = cfg.sw_secy(Some("macsec0")).ok_or("macsec0 copy")?;
             if s0.tx_sa[0].map(|a| a.active) != Some(false) {
                 return Err("macsec_pn_wrapped did not deactivate the SA");
+            }
+        }
+        // __macsec_pn_wrapped in the live SecY: the SA inactive and, as
+        // macsec0 protects frames, the SecY no longer operational.
+        {
+            let y = s.s0.secy();
+            if y.tx_sc.sa[0].as_ref().map(|a| a.active) != Some(false) || y.operational {
+                return Err("macsec_pn_wrapped did not reach the live SecY");
             }
         }
         // The next link-up re-apply writes the SA as not valid.

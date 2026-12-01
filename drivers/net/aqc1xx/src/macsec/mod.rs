@@ -36,10 +36,15 @@
 //!   `link_status.mbps != 0`: the value Linux's carrier has there.
 //! * **Write-backs into the SecY.** Linux's `get_tx_sa_stats` /
 //!   `get_rx_sa_stats` store the hardware next PN into the SA, and the
-//!   expiry worker calls `macsec_pn_wrapped`. NARF's offload contract
-//!   has no way back into the SecY, so both update only the driver's
+//!   expiry worker calls `macsec_pn_wrapped`. Both update the driver's
 //!   copy (which later re-applies use, as Linux's re-apply reads the
-//!   SA).
+//!   SA) and the live SecY, through
+//!   `narf_net::macsec::macsec_{tx,rx}_sa_set_next_pn` /
+//!   `macsec_pn_wrapped` (SecY named by the offloading interface and
+//!   `sw_secy`).
+//! * **Stats.** Each `aq_mdo_get_*_stats` fills the zeroed
+//!   `ctx->stats.*` it is handed and may leave it partly filled when it
+//!   fails, as in Linux; the core shows it either way.
 
 #![allow(dead_code, non_upper_case_globals)]
 
@@ -1387,27 +1392,29 @@ fn aq_mdo_del_rxsa(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssRes
 fn aq_mdo_get_dev_stats(
     nic: &mut AqMacsecNic<'_>,
     _ctx: &MacsecContext<'_>,
-) -> MssResult<DevStats> {
+    out: &mut DevStats,
+) -> MssResult {
     let _ = aq_get_macsec_common_stats(nic.hw, &mut nic.cfg.stats);
     let stats = &nic.cfg.stats;
 
-    Ok(DevStats {
-        out_pkts_untagged: stats.out.untagged_pkts,
-        in_pkts_untagged: stats.r#in.untagged_pkts,
-        out_pkts_too_long: stats.out.too_long,
-        in_pkts_no_tag: stats.r#in.notag_pkts,
-        in_pkts_bad_tag: stats.r#in.bad_tag_pkts,
-        in_pkts_unknown_sci: stats.r#in.unknown_sci_pkts,
-        in_pkts_no_sci: stats.r#in.no_sci_pkts,
-        in_pkts_overrun: 0,
-    })
+    out.out_pkts_untagged = stats.out.untagged_pkts;
+    out.in_pkts_untagged = stats.r#in.untagged_pkts;
+    out.out_pkts_too_long = stats.out.too_long;
+    out.in_pkts_no_tag = stats.r#in.notag_pkts;
+    out.in_pkts_bad_tag = stats.r#in.bad_tag_pkts;
+    out.in_pkts_unknown_sci = stats.r#in.unknown_sci_pkts;
+    out.in_pkts_no_sci = stats.r#in.no_sci_pkts;
+    out.in_pkts_overrun = 0;
+
+    Ok(())
 }
 
 /// `aq_mdo_get_tx_sc_stats` (a counter read failure is ignored).
 fn aq_mdo_get_tx_sc_stats(
     nic: &mut AqMacsecNic<'_>,
     ctx: &MacsecContext<'_>,
-) -> MssResult<TxScStats> {
+    out: &mut TxScStats,
+) -> MssResult {
     let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, Some(&ctx.secy.netdev));
     if txsc_idx < 0 {
         return Err(ENOENT);
@@ -1417,21 +1424,23 @@ fn aq_mdo_get_tx_sc_stats(
     let _ = aq_get_txsc_stats(nic.hw, aq_txsc.hw_sc_idx, &mut aq_txsc.stats);
     let stats = &aq_txsc.stats;
 
-    Ok(TxScStats {
-        out_pkts_protected: stats.sc_protected_pkts,
-        out_pkts_encrypted: stats.sc_encrypted_pkts,
-        out_octets_protected: stats.sc_protected_octets,
-        out_octets_encrypted: stats.sc_encrypted_octets,
-    })
+    out.out_pkts_protected = stats.sc_protected_pkts;
+    out.out_pkts_encrypted = stats.sc_encrypted_pkts;
+    out.out_octets_protected = stats.sc_protected_octets;
+    out.out_octets_encrypted = stats.sc_encrypted_octets;
+
+    Ok(())
 }
 
 /// `aq_mdo_get_tx_sa_stats`: the SA counters (truncated to the `__u32`
-/// fields), then the hardware next PN into the SA (NARF: the driver's
-/// copy of it).
+/// fields), then — when it reads — the hardware next PN into the SA
+/// (`tx_sa->next_pn = next_pn`: the driver's copy and the live SecY);
+/// a next-PN read failure is returned with the counters filled.
 fn aq_mdo_get_tx_sa_stats(
     nic: &mut AqMacsecNic<'_>,
     ctx: &MacsecContext<'_>,
-) -> MssResult<TxSaStats> {
+    out: &mut TxSaStats,
+) -> MssResult {
     let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, Some(&ctx.secy.netdev));
     if txsc_idx < 0 {
         return Err(EINVAL);
@@ -1446,33 +1455,35 @@ fn aq_mdo_get_tx_sa_stats(
     let stats = &mut aq_txsc.tx_sa_stats[an];
     aq_get_txsa_stats(nic.hw, sa_idx, stats)?;
 
-    let out = TxSaStats {
-        out_pkts_protected: stats.sa_protected_pkts as u32,
-        out_pkts_encrypted: stats.sa_encrypted_pkts as u32,
-    };
+    out.out_pkts_protected = stats.sa_protected_pkts as u32;
+    out.out_pkts_encrypted = stats.sa_encrypted_pkts as u32;
 
     let secy = aq_txsc.sw_secy.clone();
     let mut next_pn = 0u32;
-    aq_get_txsa_next_pn(nic.hw, sa_idx, &mut next_pn)?;
-    if let Some(Some(sa)) = secy.and_then(|n| nic.cfg.tx_sa_slot(&n, an)) {
-        sa.next_pn = u64::from(next_pn);
+    let ret = aq_get_txsa_next_pn(nic.hw, sa_idx, &mut next_pn);
+    if let (Ok(()), Some(name)) = (ret, secy) {
+        if let Some(Some(sa)) = nic.cfg.tx_sa_slot(&name, an) {
+            sa.next_pn = u64::from(next_pn);
+        }
+        narf_net::macsec::macsec_tx_sa_set_next_pn(ctx.iface, &name, an as u8, u64::from(next_pn));
     }
 
-    Ok(out)
+    ret
 }
 
-/// `aq_mdo_get_rx_sc_stats`: sums over the SC's busy SAs (a read
-/// failure stops the sum and is returned).
+/// `aq_mdo_get_rx_sc_stats`: sums over the SC's busy SAs; a read
+/// failure stops the sum and is returned with what was summed so far.
 fn aq_mdo_get_rx_sc_stats(
     nic: &mut AqMacsecNic<'_>,
     ctx: &MacsecContext<'_>,
-) -> MssResult<RxScStats> {
+    out: &mut RxScStats,
+) -> MssResult {
     let rxsc_idx = aq_get_rxsc_idx_from_rxsc(nic.cfg, ctx_rx(ctx));
     if rxsc_idx < 0 {
         return Err(ENOENT);
     }
 
-    let mut out = RxScStats::default();
+    let mut ret = Ok(());
     let aq_rxsc = &mut nic.cfg.aq_rxsc[rxsc_idx as usize];
     for i in 0..MACSEC_NUM_AN {
         if !test_bit(i as u32, aq_rxsc.rx_sa_idx_busy) {
@@ -1481,7 +1492,10 @@ fn aq_mdo_get_rx_sc_stats(
 
         let stats = &mut aq_rxsc.rx_sa_stats[i];
         let sa_idx = aq_rxsc.hw_sc_idx | i as u32;
-        aq_get_rxsa_stats(nic.hw, sa_idx, stats)?;
+        ret = aq_get_rxsa_stats(nic.hw, sa_idx, stats);
+        if ret.is_err() {
+            break;
+        }
 
         out.in_octets_validated += stats.validated_octets;
         out.in_octets_decrypted += stats.decrypted_octets;
@@ -1495,14 +1509,16 @@ fn aq_mdo_get_rx_sc_stats(
         out.in_pkts_unused_sa += stats.unused_sa;
     }
 
-    Ok(out)
+    ret
 }
 
-/// `aq_mdo_get_rx_sa_stats`.
+/// `aq_mdo_get_rx_sa_stats`: as [`aq_mdo_get_tx_sa_stats`] for an RX SA
+/// (`rx_sa->next_pn = next_pn`).
 fn aq_mdo_get_rx_sa_stats(
     nic: &mut AqMacsecNic<'_>,
     ctx: &MacsecContext<'_>,
-) -> MssResult<RxSaStats> {
+    out: &mut RxSaStats,
+) -> MssResult {
     let rxsc_idx = aq_get_rxsc_idx_from_rxsc(nic.cfg, ctx_rx(ctx));
     if rxsc_idx < 0 {
         return Err(EINVAL);
@@ -1517,24 +1533,29 @@ fn aq_mdo_get_rx_sa_stats(
     let sa_idx = aq_rxsc.hw_sc_idx | an as u32;
     aq_get_rxsa_stats(nic.hw, sa_idx, stats)?;
 
-    let out = RxSaStats {
-        in_pkts_ok: stats.ok_pkts as u32,
-        in_pkts_invalid: stats.invalid_pkts as u32,
-        in_pkts_not_valid: stats.not_valid_pkts as u32,
-        in_pkts_not_using_sa: stats.not_using_sa as u32,
-        in_pkts_unused_sa: stats.unused_sa as u32,
-    };
+    out.in_pkts_ok = stats.ok_pkts as u32;
+    out.in_pkts_invalid = stats.invalid_pkts as u32;
+    out.in_pkts_not_valid = stats.not_valid_pkts as u32;
+    out.in_pkts_not_using_sa = stats.not_using_sa as u32;
+    out.in_pkts_unused_sa = stats.unused_sa as u32;
 
     let (secy, sci) = (aq_rxsc.sw_secy.clone(), aq_rxsc.sw_rxsc);
     let mut next_pn = 0u32;
-    aq_get_rxsa_next_pn(nic.hw, sa_idx, &mut next_pn)?;
-    if let (Some(n), Some(sci)) = (secy, sci) {
+    let ret = aq_get_rxsa_next_pn(nic.hw, sa_idx, &mut next_pn);
+    if let (Ok(()), Some(n), Some(sci)) = (ret, secy, sci) {
         if let Some(Some(sa)) = nic.cfg.rx_sa_slot(&n, sci, an) {
             sa.next_pn = u64::from(next_pn);
         }
+        narf_net::macsec::macsec_rx_sa_set_next_pn(
+            ctx.iface,
+            &n,
+            sci,
+            an as u8,
+            u64::from(next_pn),
+        );
     }
 
-    Ok(out)
+    ret
 }
 
 /// `apply_txsc_cfg`: nothing while the SecY's device is down; else the
@@ -1708,9 +1729,10 @@ fn aq_sc_idx_from_sa_idx(sc_sa: u32, sa_idx: i32) -> i32 {
 }
 
 /// `aq_check_txsa_expiration`: for each expired egress SA of a busy,
-/// running TX SC, `macsec_pn_wrapped` (NARF: the SA goes inactive in the
-/// driver's copy — the stack has no PN-wrap hook), then write the
-/// expired bits back to clear them.
+/// running TX SC, `macsec_pn_wrapped` (the SA goes inactive in the
+/// driver's copy and, through `narf_net::macsec::macsec_pn_wrapped`, in
+/// the live SecY, which also stops being operational while it protects
+/// frames), then write the expired bits back to clear them.
 fn aq_check_txsa_expiration(nic: &mut AqMacsecNic<'_>) {
     let mut egress_sa_expired = 0u32;
     let mut egress_sa_threshold_expired = 0u32;
@@ -1754,6 +1776,9 @@ fn aq_check_txsa_expiration(nic: &mut AqMacsecNic<'_>) {
         // macsec_pn_wrapped(secy, tx_sa): the SA stops being active.
         if let Some(Some(tx_sa)) = nic.cfg.tx_sa_slot(&secy, usize::from(an)) {
             tx_sa.active = false;
+        }
+        if let Some(iface) = nic.cfg.iface {
+            narf_net::macsec::macsec_pn_wrapped(iface, &secy, an);
         }
     }
 
@@ -2033,8 +2058,7 @@ impl MacsecOffload for AqMacsecOps {
         ctx: &MacsecContext<'_>,
         out: &mut DevStats,
     ) -> narf_net::macsec::Result<()> {
-        *out = self.aq_locked_mdo(ctx, |m| aq_mdo_get_dev_stats(m, ctx))?;
-        Ok(())
+        self.aq_locked_mdo(ctx, |m| aq_mdo_get_dev_stats(m, ctx, out))
     }
 
     /// `aq_locked_mdo_get_tx_sc_stats`.
@@ -2043,8 +2067,7 @@ impl MacsecOffload for AqMacsecOps {
         ctx: &MacsecContext<'_>,
         out: &mut TxScStats,
     ) -> narf_net::macsec::Result<()> {
-        *out = self.aq_locked_mdo(ctx, |m| aq_mdo_get_tx_sc_stats(m, ctx))?;
-        Ok(())
+        self.aq_locked_mdo(ctx, |m| aq_mdo_get_tx_sc_stats(m, ctx, out))
     }
 
     /// `aq_locked_mdo_get_tx_sa_stats`.
@@ -2053,8 +2076,7 @@ impl MacsecOffload for AqMacsecOps {
         ctx: &MacsecContext<'_>,
         out: &mut TxSaStats,
     ) -> narf_net::macsec::Result<()> {
-        *out = self.aq_locked_mdo(ctx, |m| aq_mdo_get_tx_sa_stats(m, ctx))?;
-        Ok(())
+        self.aq_locked_mdo(ctx, |m| aq_mdo_get_tx_sa_stats(m, ctx, out))
     }
 
     /// `aq_locked_mdo_get_rx_sc_stats`.
@@ -2063,8 +2085,7 @@ impl MacsecOffload for AqMacsecOps {
         ctx: &MacsecContext<'_>,
         out: &mut RxScStats,
     ) -> narf_net::macsec::Result<()> {
-        *out = self.aq_locked_mdo(ctx, |m| aq_mdo_get_rx_sc_stats(m, ctx))?;
-        Ok(())
+        self.aq_locked_mdo(ctx, |m| aq_mdo_get_rx_sc_stats(m, ctx, out))
     }
 
     /// `aq_locked_mdo_get_rx_sa_stats`.
@@ -2073,8 +2094,7 @@ impl MacsecOffload for AqMacsecOps {
         ctx: &MacsecContext<'_>,
         out: &mut RxSaStats,
     ) -> narf_net::macsec::Result<()> {
-        *out = self.aq_locked_mdo(ctx, |m| aq_mdo_get_rx_sa_stats(m, ctx))?;
-        Ok(())
+        self.aq_locked_mdo(ctx, |m| aq_mdo_get_rx_sa_stats(m, ctx, out))
     }
 }
 
