@@ -173,7 +173,8 @@ fn secys_on(real_dev: &str) -> Vec<Arc<MacsecDev>> {
         .cloned()
         .collect()
 }
-/// Every MACsec device (the genl dump's `for_each_netdev`).
+/// Every MACsec device, in creation order (tests).
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn all() -> Vec<Arc<MacsecDev>> {
     DEVS.lock().clone()
 }
@@ -2110,7 +2111,8 @@ fn count_tx(dev: &MacsecDev, ok: bool, len: usize) {
     }
 }
 
-/// [`macsec_start_xmit_info`] of a frame with no skb fields.
+/// [`macsec_start_xmit_info`] of a frame with no skb fields (tests).
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn macsec_start_xmit(
     dev: &Arc<MacsecDev>,
     frame: &[u8],
