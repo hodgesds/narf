@@ -1775,16 +1775,14 @@ impl<'a, S: VmStack> Vm<'a, S> {
                 .contains(narf_bpf_verifier::ArgFlags::SIZED_BY_NEXT)
             {
                 args.get(k + 1).copied().unwrap_or(0)
-            } else if let Some(n) = fixed {
-                // `&mut MaybeUninit<T>`: `size_of::<T>()`, as the descriptor
-                // states (`ArgFlags::fixed_size`).
-                n
             } else {
-                // No declared length. `check_mem_arg` rejects this shape
-                // outright, so this arm is unreachable; the narrowest thing
-                // to admit is a single byte, so that reaching it cannot
-                // silently skip the bounds check.
-                1
+                // `&mut MaybeUninit<T>`: `size_of::<T>()`, as the descriptor
+                // states (`ArgFlags::fixed_size`). With no declared length
+                // `check_mem_arg` rejects the shape outright, so the fallback
+                // is unreachable; the narrowest thing to admit is a single
+                // byte, so that reaching it cannot silently skip the bounds
+                // check.
+                fixed.unwrap_or(1)
             };
             let (lo, hi) = self
                 .stack_range(synthetic, usize::try_from(len).unwrap_or(usize::MAX))
