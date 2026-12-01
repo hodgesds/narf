@@ -10,6 +10,10 @@ impl SocketFile {
         let on = val != 0;
         // sk_setsockopt's lockless switch.
         let r = match name {
+            // `sock_set_timestamping`.
+            SO_TIMESTAMPING_OLD | SO_TIMESTAMPING_NEW => {
+                return Some(self.set_so_timestamping(name, value));
+            }
             SO_PRIORITY => {
                 if (0..=6).contains(&val) || net_raw_or_admin() {
                     self.options.lock().ext.priority = val as u32;
@@ -437,10 +441,9 @@ impl SocketFile {
                 raw[4..8].copy_from_slice(&o.ext.txtime_flags.to_ne_bytes());
                 put_bytes(buf, &raw)
             }
+            // `lv = sizeof(struct so_timestamping)`.
             SO_TIMESTAMPING_OLD | SO_TIMESTAMPING_NEW => {
-                let mut value = [0u8; 8];
-                value[..4].copy_from_slice(&o.timestamping_flags.to_ne_bytes());
-                put_bytes(buf, &value)
+                put_bytes(buf, &self.get_so_timestamping(name))
             }
             SO_BINDTOIFINDEX => put_int(buf, o.bindtodevice_index as i32),
             SO_BUF_LOCK => put_int(buf, o.ext.buf_lock),

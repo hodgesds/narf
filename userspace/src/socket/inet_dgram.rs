@@ -614,6 +614,9 @@ pub(super) fn deliver_wire(
         tos: meta.tos,
         gso_size: 0,
         tstamp_ns: super::rx_tstamp_now_ns(),
+        hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
+        // Ethernet + IPv4 + UDP headers and the payload.
+        pkt_len: (14 + 20 + 8 + payload.len()) as u32,
     };
     if super::sockopt::is_multicast_v4(daddr) {
         // `ip_route_input_mc` accepts a group only when the arrival device
@@ -1094,6 +1097,11 @@ impl SocketFile {
             None => local_addr,
         };
 
+        // `ip_setup_cork` → `sock_tx_timestamp` with the send's `sockc`
+        // (`ip_cmsg_send`), and the key `__ip_append_data` takes.
+        let sockc = self.send_sockc();
+        let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
+
         // A local destination is looped back in-process; everything else
         // leaves on the wire.
         let dest_local = dest.0.to_be_bytes()[0] == 127
@@ -1124,6 +1132,8 @@ impl SocketFile {
                 tos: ip_tos.min(255) as u8,
                 gso_size: 0,
                 tstamp_ns: super::rx_tstamp_now_ns(),
+                hwtstamp_ns: None,
+                pkt_len: 0,
             };
             // A broadcast route's output (`ip_mc_output`,
             // `net/ipv4/ip_output.c:413`) loops a clone back to this host,
@@ -1168,15 +1178,27 @@ impl SocketFile {
                 no_check_tx: no_check,
                 // `ip_setup_cork`: `cork->priority = sk->sk_priority`.
                 priority,
+                tstamp: tstamp.clone(),
                 ..Default::default()
             };
             let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);
             // A connected socket numbers its datagrams from `inet_id`
             // (`ip_select_ident_segs` keys on `inet_daddr`).
             let inet_id = connected.map(|_| &self.inet_id);
-            return match narf_net::udp_sock::udp_send_from(
-                ns, local_port, dst, buf, &udp_opts, inet_id,
-            ) {
+            let sent =
+                narf_net::udp_sock::udp_send_from(ns, local_port, dst, buf, &udp_opts, inet_id);
+            if let (Err(e), Some(req)) = (&sent, tstamp) {
+                // Failed before `__ip_append_data` queued the datagram: the
+                // key goes back (`hold_tskey`).
+                if !matches!(
+                    e,
+                    narf_net::udp_sock::UdpError::QueueFull
+                        | narf_net::udp_sock::UdpError::NetworkUnreachable
+                ) {
+                    req.abort(&sockc);
+                }
+            }
+            return match sent {
                 Ok(n) => SocketOpResult::Ok(n as u64),
                 Err(narf_net::udp_sock::UdpError::NoBroadcastPermission) => {
                     SocketOpResult::Err(SockError::Access)
@@ -1230,6 +1252,8 @@ impl SocketFile {
                     tos: ip_tos.min(255) as u8,
                     gso_size: 0,
                     tstamp_ns: super::rx_tstamp_now_ns(),
+                    hwtstamp_ns: None,
+                    pkt_len: 0,
                 };
                 enqueue_local(
                     &d,
@@ -1258,6 +1282,17 @@ impl SocketFile {
                     narf_net::readiness::notify(0);
                 }
             }
+        }
+        // The datagram went through `lo`, which stamps it at once.
+        if let Some(req) = tstamp {
+            let flow = super::tstamp::LoopbackFlow::V4 {
+                src: from,
+                sport: local_port,
+                dst: dest.0,
+                dport: dest.1,
+            };
+            let frame = super::tstamp::loopback_frame(flow, narf_net::pkt::IP_PROTO_UDP, 0, buf);
+            super::tstamp::loopback_xmit_tstamps(&req, &frame);
         }
         SocketOpResult::Ok(buf.len() as u64)
     }
@@ -1380,6 +1415,9 @@ impl SocketFile {
             None => local_addr,
         };
         let via_lo = egress == super::sockopt::LOOPBACK_IFINDEX;
+        // `ip_setup_cork` / `__ip_append_data`: the send's timestamp request.
+        let sockc = self.send_sockc();
+        let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
         // `ip_mc_output`'s looped copy arrives on the egress device with the
         // multicast TTL; spec_dst routes back to the sender's own address.
         let rx = super::Inet4RxInfo {
@@ -1391,6 +1429,8 @@ impl SocketFile {
             tos: ip_tos.min(255) as u8,
             gso_size: 0,
             tstamp_ns: super::rx_tstamp_now_ns(),
+            hwtstamp_ns: None,
+            pkt_len: 0,
         };
         if (via_lo || mc_loop) && super::sockopt::host_joined_v4(ns, egress, dest.0) {
             let targets = {
@@ -1418,6 +1458,19 @@ impl SocketFile {
         }
         // "Multicasts with ttl 0 must not go beyond the host" (ip_mc_output).
         if via_lo || mc_ttl == 0 {
+            // Sent through `lo` itself; a TTL-0 datagram's only copy is the
+            // looped clone, which no device stamps.
+            if let (true, Some(req)) = (via_lo, tstamp) {
+                let flow = super::tstamp::LoopbackFlow::V4 {
+                    src: from,
+                    sport: local_port,
+                    dst: dest.0,
+                    dport: dest.1,
+                };
+                let frame =
+                    super::tstamp::loopback_frame(flow, narf_net::pkt::IP_PROTO_UDP, 0, buf);
+                super::tstamp::loopback_xmit_tstamps(&req, &frame);
+            }
             return SocketOpResult::Ok(buf.len() as u64);
         }
         let udp_opts = narf_net::udp_sock::UdpOptions {
@@ -1431,6 +1484,7 @@ impl SocketFile {
             gso_size,
             no_check_tx: no_check,
             priority,
+            tstamp,
             ..Default::default()
         };
         let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);
@@ -1471,19 +1525,7 @@ impl SocketFile {
         // empty queue is EAGAIN (the syscall layer treats errqueue as
         // non-blocking).
         if flags & MSG_ERRQUEUE != 0 {
-            let Some(ext) = self.pop_inet_err() else {
-                return SocketOpResult::Err(SockError::WouldBlock);
-            };
-            self.stash_inet_err_ancillary(ext);
-            // The errored datagram's payload is not retained; the error is
-            // carried entirely by the cmsg. `msg_name` is the errored
-            // datagram's destination address and port
-            // (`ipv4_datagram_support_addr` holds for ICMP and LOCAL).
-            let peer = Some(make_sockaddr_in(
-                u32::from_be_bytes(ext.name_ip),
-                ext.name_port,
-            ));
-            return SocketOpResult::Received { n: 0, peer };
+            return self.inet_recv_error(buf);
         }
         // `__skb_recv_udp` reports a pending socket error before looking at
         // the queue (`net/ipv4/udp.c:1729`).
