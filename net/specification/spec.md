@@ -282,10 +282,12 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
 - **MACsec offload** (`net::macsec`, Linux `include/net/macsec.h`):
   `MacsecOffload` is `struct macsec_ops` — `dev_open/dev_stop`,
   `add/upd/del_secy`, `add/upd/del_rxsc`, `add/upd/del_rxsa`,
-  `add/upd/del_txsa` and `get_dev/tx_sc/tx_sa/rx_sc/rx_sa_stats` (returning
-  `DevStats`, `TxScStats`, `TxSaStats`, `RxScStats`, `RxSaStats`, the Linux
-  stat structs), each taking a `MacsecContext { iface, offload, secy,
-  rx_sc, sa: SaContext { update_pn, assoc_num, key, rx_sa, tx_sa } }`.
+  `add/upd/del_txsa` and `get_dev/tx_sc/tx_sa/rx_sc/rx_sa_stats` (filling
+  the zeroed `&mut DevStats` / `TxScStats` / `TxSaStats` / `RxScStats` /
+  `RxSaStats` they are handed — Linux's `ctx->stats.*` — and returning
+  `Result<()>`; partial stats alongside an error are allowed), each taking
+  a `MacsecContext { iface, offload, secy, rx_sc, sa: SaContext {
+  update_pn, assoc_num, key, rx_sa, tx_sa } }`.
   `SecY` carries sci, mac, key/icv length, validate_frames, xpn,
   operational, protect_frames, replay_protect/window, `TxSc { active,
   encoding_sa, encrypt, send_sci, end_station, scb, sa[4] }` and the `RxSc
@@ -304,6 +306,21 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   duplicate RX SCI -EEXIST, unknown SC/SA -ENODEV; the SA reaches
   `mdo_add_*sa` (with its key) before it joins the tree, the active
   encoding SA sets `operational`, and updates roll back on a driver error.
+  Stats: `dev_stats()` / `tx_sc_stats()` return the stats as the driver
+  left them and `tx_sa_stats(an)` / `rx_sc_stats(sci)` / `rx_sa_stats(sci,
+  an)` do so for an existing SA / SC (-ENODEV otherwise): the op's error
+  is dropped, as Linux's `get_*_stats` ignore `macsec_offload()`'s return.
+  **Write-back** (Linux drivers write into the live `struct macsec_secy`):
+  `macsec_tx_sa_set_next_pn(iface, secy, an, pn)` /
+  `macsec_rx_sa_set_next_pn(iface, secy, sci, an, pn)` (`tx_sa->next_pn` /
+  `rx_sa->next_pn` from `mdo_get_*_sa_stats`) and `macsec_pn_wrapped(iface,
+  secy, an)` (the SA goes inactive and, with `protect_frames`, the SecY
+  non-operational) name the SecY by offloading interface and
+  `SecY::netdev`, return `false` for no live SecY, and may be called from
+  inside an op or from driver context (an interrupt / service task). The
+  next `OffloadedSecY` call applies them (every method, and `secy(&mut
+  self)`, which is why the accessors take `&mut self`); a report made
+  inside an op is visible when the op returns.
 
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside

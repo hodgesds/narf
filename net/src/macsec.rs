@@ -11,6 +11,14 @@
 //! with the same request validation, so the offload is reachable from
 //! in-kernel callers and tests today.
 //!
+//! An offload reports into a live SecY the way Linux drivers write into
+//! `struct macsec_secy`: [`macsec_tx_sa_set_next_pn`] /
+//! [`macsec_rx_sa_set_next_pn`] (`tx_sa->next_pn = ...` from
+//! `mdo_get_{tx,rx}_sa_stats`) and [`macsec_pn_wrapped`]. The SecY is named
+//! by its offloading interface and MACsec device name; the next
+//! [`OffloadedSecY`] call applies what was reported (its SecY is lent to
+//! the ops, so a report made during an op lands right after it returns).
+//!
 //! Keys are [`SaKey`]s: zeroed on drop, never printed by `Debug`.
 use alloc::{string::String, sync::Arc, vec::Vec};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -279,7 +287,10 @@ pub struct RxSaStats {
 /// to -EOPNOTSUPP; note Linux `macsec_offload()` treats a *missing* op as
 /// success, so a driver that wants that returns `Ok(())` explicitly. Ops
 /// run without NARF locks held; the driver serializes against itself
-/// (Atlantic `aq_locked_mdo_*` take `macsec_mutex`).
+/// (Atlantic `aq_locked_mdo_*` take `macsec_mutex`). The stats ops fill
+/// the zeroed `ctx->stats.*` struct they are handed and may leave it
+/// partly filled when they fail; the core shows it either way (Linux
+/// `get_*_stats` ignore `macsec_offload()`'s return).
 pub trait MacsecOffload: core::fmt::Debug + Send + Sync {
     fn dev_open(&self, _: &MacsecContext<'_>) -> Result<()> {
         Err(95)
@@ -323,19 +334,19 @@ pub trait MacsecOffload: core::fmt::Debug + Send + Sync {
     fn del_txsa(&self, _: &MacsecContext<'_>) -> Result<()> {
         Err(95)
     }
-    fn get_dev_stats(&self, _: &MacsecContext<'_>) -> Result<DevStats> {
+    fn get_dev_stats(&self, _: &MacsecContext<'_>, _: &mut DevStats) -> Result<()> {
         Err(95)
     }
-    fn get_tx_sc_stats(&self, _: &MacsecContext<'_>) -> Result<TxScStats> {
+    fn get_tx_sc_stats(&self, _: &MacsecContext<'_>, _: &mut TxScStats) -> Result<()> {
         Err(95)
     }
-    fn get_tx_sa_stats(&self, _: &MacsecContext<'_>) -> Result<TxSaStats> {
+    fn get_tx_sa_stats(&self, _: &MacsecContext<'_>, _: &mut TxSaStats) -> Result<()> {
         Err(95)
     }
-    fn get_rx_sc_stats(&self, _: &MacsecContext<'_>) -> Result<RxScStats> {
+    fn get_rx_sc_stats(&self, _: &MacsecContext<'_>, _: &mut RxScStats) -> Result<()> {
         Err(95)
     }
-    fn get_rx_sa_stats(&self, _: &MacsecContext<'_>) -> Result<RxSaStats> {
+    fn get_rx_sa_stats(&self, _: &MacsecContext<'_>, _: &mut RxSaStats) -> Result<()> {
         Err(95)
     }
 }
@@ -373,6 +384,71 @@ pub fn clear_macsec_offload(iface: &str) -> bool {
     reg.len() != before
 }
 
+/// What offloads reported into one live SecY since its last
+/// [`OffloadedSecY`] call (coalesced per SA; applied in this order: next
+/// PNs, then PN wraps).
+#[derive(Debug, Default)]
+struct WriteBack {
+    tx_next_pn: [Option<u64>; MACSEC_NUM_AN],
+    rx_next_pn: Vec<(Sci, u8, u64)>,
+    /// Bit `an`: `macsec_pn_wrapped` on TX SA `an`.
+    tx_pn_wrapped: u8,
+}
+/// A live offloaded SecY's identity and its pending write-backs.
+#[derive(Debug)]
+struct LiveSecY {
+    iface: String,
+    secy: String,
+    pending: IrqSafeSpinLock<WriteBack>,
+}
+static LIVE: IrqSafeSpinLock<Vec<Arc<LiveSecY>>> = IrqSafeSpinLock::new(Vec::new());
+
+fn with_live(iface: &str, secy: &str, an: u8, f: impl FnOnce(&mut WriteBack)) -> bool {
+    if usize::from(an) >= MACSEC_NUM_AN {
+        return false;
+    }
+    let live = LIVE
+        .lock()
+        .iter()
+        .find(|l| l.iface == iface && l.secy == secy)
+        .cloned();
+    match live {
+        Some(l) => {
+            f(&mut l.pending.lock());
+            true
+        }
+        None => false,
+    }
+}
+
+/// Linux `tx_sa->next_pn = next_pn` (under `tx_sa->lock`), as an offload's
+/// `mdo_get_tx_sa_stats` does (Atlantic `aq_mdo_get_tx_sa_stats`): the
+/// next PN of TX SA `an` of SecY `secy` (its MACsec device name,
+/// `SecY::netdev`) offloaded on `iface`. `false` when no such live SecY
+/// exists or `an` is out of range; an absent SA ignores it.
+pub fn macsec_tx_sa_set_next_pn(iface: &str, secy: &str, an: u8, next_pn: u64) -> bool {
+    with_live(iface, secy, an, |w| {
+        w.tx_next_pn[usize::from(an)] = Some(next_pn)
+    })
+}
+
+/// Linux `rx_sa->next_pn = next_pn` from `mdo_get_rx_sa_stats` (Atlantic
+/// `aq_mdo_get_rx_sa_stats`) for RX SA `an` of RX SC `sci`.
+pub fn macsec_rx_sa_set_next_pn(iface: &str, secy: &str, sci: Sci, an: u8, next_pn: u64) -> bool {
+    with_live(iface, secy, an, |w| {
+        w.rx_next_pn.retain(|(s, a, _)| !(*s == sci && *a == an));
+        w.rx_next_pn.push((sci, an, next_pn));
+    })
+}
+
+/// Linux `macsec_pn_wrapped(secy, tx_sa)` (Atlantic
+/// `aq_check_txsa_expiration`): TX SA `an` stops being active and, while
+/// the SecY protects frames, the SecY stops being operational
+/// (`__macsec_pn_wrapped`).
+pub fn macsec_pn_wrapped(iface: &str, secy: &str, an: u8) -> bool {
+    with_live(iface, secy, an, |w| w.tx_pn_wrapped |= 1 << an)
+}
+
 /// The software half of an offloaded MACsec device: the SecY tree plus the
 /// offload it was created on. Each method ports the matching
 /// `drivers/net/macsec.c` request (validation, `mdo_*` call order,
@@ -383,6 +459,8 @@ pub struct OffloadedSecY {
     ops: Arc<dyn MacsecOffload>,
     secy: SecY,
     live: bool,
+    /// This SecY's entry in the write-back registry.
+    reports: Arc<LiveSecY>,
 }
 
 /// Packet-number width: 32 bits without XPN (`MACSEC_DEFAULT_PN_LEN`).
@@ -422,15 +500,55 @@ impl OffloadedSecY {
         {
             return Err(22);
         }
+        let reports = Arc::new(LiveSecY {
+            iface: String::from(iface),
+            secy: secy.netdev.clone(),
+            pending: IrqSafeSpinLock::new(WriteBack::default()),
+        });
         let mut this = Self {
             iface: String::from(iface),
             ops,
             secy,
             live: false,
+            reports,
         };
         this.ops.add_secy(&this.ctx(None, SaContext::default()))?;
         this.live = true;
+        LIVE.lock().push(this.reports.clone());
         Ok(this)
+    }
+    /// Apply what offloads reported since the last call (the live SecY
+    /// Linux drivers write into directly).
+    fn absorb(&mut self) {
+        let w = core::mem::take(&mut *self.reports.pending.lock());
+        for (an, pn) in w.tx_next_pn.iter().enumerate() {
+            if let (Some(pn), Some(sa)) = (pn, self.secy.tx_sc.sa[an].as_mut()) {
+                sa.next_pn = *pn;
+            }
+        }
+        for (sci, an, pn) in w.rx_next_pn {
+            if let Some(sa) = self
+                .secy
+                .rx_sc
+                .iter_mut()
+                .find(|sc| sc.sci == sci)
+                .and_then(|sc| sc.sa[usize::from(an)].as_mut())
+            {
+                sa.next_pn = pn;
+            }
+        }
+        for an in 0..MACSEC_NUM_AN {
+            if w.tx_pn_wrapped & (1 << an) == 0 {
+                continue;
+            }
+            // `__macsec_pn_wrapped`.
+            if let Some(sa) = self.secy.tx_sc.sa[an].as_mut() {
+                sa.active = false;
+                if self.secy.protect_frames {
+                    self.secy.operational = false;
+                }
+            }
+        }
     }
     fn ctx<'a>(&'a self, rx_sc: Option<&'a RxSc>, sa: SaContext<'a>) -> MacsecContext<'a> {
         MacsecContext {
@@ -441,21 +559,29 @@ impl OffloadedSecY {
             sa,
         }
     }
-    pub fn secy(&self) -> &SecY {
+    /// The SecY with every reported write-back applied.
+    pub fn secy(&mut self) -> &SecY {
+        self.absorb();
         &self.secy
     }
     /// `macsec_dev_open`: `mdo_dev_open`.
-    pub fn open(&self) -> Result<()> {
-        self.ops.dev_open(&self.ctx(None, SaContext::default()))
+    pub fn open(&mut self) -> Result<()> {
+        self.absorb();
+        let r = self.ops.dev_open(&self.ctx(None, SaContext::default()));
+        self.absorb();
+        r
     }
     /// `macsec_dev_stop`: `mdo_dev_stop`, errors ignored.
-    pub fn stop(&self) {
+    pub fn stop(&mut self) {
+        self.absorb();
         let _ = self.ops.dev_stop(&self.ctx(None, SaContext::default()));
+        self.absorb();
     }
     /// `macsec_changelink` / `macsec_set_mac_address`: change the SecY's
     /// configuration (its SC/SA tree, `n_rx_sc` and `operational` are
     /// kept), then `mdo_upd_secy`; a driver error restores the old SecY.
     pub fn update_secy(&mut self, change: impl FnOnce(&mut SecY)) -> Result<()> {
+        self.absorb();
         let old = self.secy.clone();
         change(&mut self.secy);
         self.secy.tx_sc.sa = old.tx_sc.sa.clone();
@@ -476,6 +602,7 @@ impl OffloadedSecY {
     /// unless `active == Some(false)`) is offered to `mdo_add_rxsc` and
     /// removed again on error.
     pub fn add_rxsc(&mut self, sci: Sci, active: Option<bool>) -> Result<()> {
+        self.absorb();
         if self.secy.rx_sc(sci).is_some() {
             return Err(17);
         }
@@ -510,6 +637,7 @@ impl OffloadedSecY {
     /// `macsec_upd_rxsc`: change `active`, then `mdo_upd_rxsc`, restoring
     /// on error. -ENODEV for an unknown SCI.
     pub fn upd_rxsc(&mut self, sci: Sci, active: Option<bool>) -> Result<()> {
+        self.absorb();
         let i = self.rx_index(sci)?;
         let was = self.secy.rx_sc[i].active;
         let n = self.secy.n_rx_sc;
@@ -530,6 +658,7 @@ impl OffloadedSecY {
     }
     /// `macsec_del_rxsc`: `mdo_del_rxsc`, then the channel and its SAs go.
     pub fn del_rxsc(&mut self, sci: Sci) -> Result<()> {
+        self.absorb();
         let i = self.rx_index(sci)?;
         self.ops
             .del_rxsc(&self.ctx(Some(&self.secy.rx_sc[i]), SaContext::default()))?;
@@ -562,6 +691,7 @@ impl OffloadedSecY {
     /// next PN defaults to 1 and the SA starts inactive (`init_rx_sa`).
     /// `mdo_add_rxsa` sees the SA and key before it joins the channel.
     pub fn add_rxsa(&mut self, sci: Sci, an: u8, key: &[u8], p: SaParams) -> Result<()> {
+        self.absorb();
         let an_i = check_an(an)?;
         let i = self.rx_index(sci)?;
         let (id, key_bytes, ssci) = self.sa_key(key, &p)?;
@@ -596,6 +726,7 @@ impl OffloadedSecY {
         pn: Option<u64>,
         active: Option<bool>,
     ) -> Result<()> {
+        self.absorb();
         let an_i = check_an(an)?;
         let i = self.rx_index(sci)?;
         check_pn(&self.secy, pn)?;
@@ -626,6 +757,7 @@ impl OffloadedSecY {
     }
     /// `macsec_del_rxsa`: -EBUSY while the SA is active.
     pub fn del_rxsa(&mut self, sci: Sci, an: u8) -> Result<()> {
+        self.absorb();
         let an_i = check_an(an)?;
         let i = self.rx_index(sci)?;
         let sc = &self.secy.rx_sc[i];
@@ -648,6 +780,7 @@ impl OffloadedSecY {
     /// After `mdo_add_txsa` the SecY becomes operational when this is the
     /// active encoding SA.
     pub fn add_txsa(&mut self, an: u8, key: &[u8], p: SaParams) -> Result<()> {
+        self.absorb();
         let an_i = check_an(an)?;
         if p.pn.is_none() {
             return Err(22);
@@ -681,6 +814,7 @@ impl OffloadedSecY {
     /// `macsec_upd_txsa`: PN / active, the encoding SA drives
     /// `operational`, then `mdo_upd_txsa`; all restored on error.
     pub fn upd_txsa(&mut self, an: u8, pn: Option<u64>, active: Option<bool>) -> Result<()> {
+        self.absorb();
         let an_i = check_an(an)?;
         check_pn(&self.secy, pn)?;
         let old = self.secy.tx_sc.sa[an_i].clone().ok_or(19)?;
@@ -714,6 +848,7 @@ impl OffloadedSecY {
     }
     /// `macsec_del_txsa`: -EBUSY while the SA is active.
     pub fn del_txsa(&mut self, an: u8) -> Result<()> {
+        self.absorb();
         let an_i = check_an(an)?;
         let sa = self.secy.tx_sc.sa[an_i].as_ref().ok_or(19)?;
         if sa.active {
@@ -730,46 +865,79 @@ impl OffloadedSecY {
         self.secy.tx_sc.sa[an_i] = None;
         Ok(())
     }
-    /// `get_secy_stats`.
-    pub fn dev_stats(&self) -> Result<DevStats> {
-        self.ops
-            .get_dev_stats(&self.ctx(None, SaContext::default()))
+    /// `get_secy_stats`: the zeroed stats as the driver left them; the
+    /// op's error is dropped, as `macsec_offload()`'s return is in Linux.
+    pub fn dev_stats(&mut self) -> DevStats {
+        self.absorb();
+        let mut sum = DevStats::default();
+        let _ = self
+            .ops
+            .get_dev_stats(&self.ctx(None, SaContext::default()), &mut sum);
+        self.absorb();
+        sum
     }
-    /// `get_tx_sc_stats`.
-    pub fn tx_sc_stats(&self) -> Result<TxScStats> {
-        self.ops
-            .get_tx_sc_stats(&self.ctx(None, SaContext::default()))
+    /// `get_tx_sc_stats` (driver error dropped, see [`Self::dev_stats`]).
+    pub fn tx_sc_stats(&mut self) -> TxScStats {
+        self.absorb();
+        let mut sum = TxScStats::default();
+        let _ = self
+            .ops
+            .get_tx_sc_stats(&self.ctx(None, SaContext::default()), &mut sum);
+        self.absorb();
+        sum
     }
-    /// `get_tx_sa_stats`.
-    pub fn tx_sa_stats(&self, an: u8) -> Result<TxSaStats> {
+    /// `get_tx_sa_stats` for an existing SA (-ENODEV otherwise); driver
+    /// error dropped. A next PN the op reports is in the SA afterwards.
+    pub fn tx_sa_stats(&mut self, an: u8) -> Result<TxSaStats> {
+        self.absorb();
         let sa = self.secy.tx_sc.sa[check_an(an)?].as_ref().ok_or(19)?;
-        self.ops.get_tx_sa_stats(&self.ctx(
-            None,
-            SaContext {
-                assoc_num: an,
-                tx_sa: Some(sa),
-                ..SaContext::default()
-            },
-        ))
+        let mut sum = TxSaStats::default();
+        let _ = self.ops.get_tx_sa_stats(
+            &self.ctx(
+                None,
+                SaContext {
+                    assoc_num: an,
+                    tx_sa: Some(sa),
+                    ..SaContext::default()
+                },
+            ),
+            &mut sum,
+        );
+        self.absorb();
+        Ok(sum)
     }
-    /// `get_rx_sc_stats`.
-    pub fn rx_sc_stats(&self, sci: Sci) -> Result<RxScStats> {
+    /// `get_rx_sc_stats` for a known SCI (-ENODEV otherwise); driver
+    /// error dropped.
+    pub fn rx_sc_stats(&mut self, sci: Sci) -> Result<RxScStats> {
+        self.absorb();
         let sc = &self.secy.rx_sc[self.rx_index(sci)?];
-        self.ops
-            .get_rx_sc_stats(&self.ctx(Some(sc), SaContext::default()))
+        let mut sum = RxScStats::default();
+        let _ = self
+            .ops
+            .get_rx_sc_stats(&self.ctx(Some(sc), SaContext::default()), &mut sum);
+        self.absorb();
+        Ok(sum)
     }
-    /// `get_rx_sa_stats`.
-    pub fn rx_sa_stats(&self, sci: Sci, an: u8) -> Result<RxSaStats> {
+    /// `get_rx_sa_stats` for an existing SA (-ENODEV otherwise); driver
+    /// error dropped. A next PN the op reports is in the SA afterwards.
+    pub fn rx_sa_stats(&mut self, sci: Sci, an: u8) -> Result<RxSaStats> {
+        self.absorb();
         let sc = &self.secy.rx_sc[self.rx_index(sci)?];
         let sa = sc.sa[check_an(an)?].as_ref().ok_or(19)?;
-        self.ops.get_rx_sa_stats(&self.ctx(
-            Some(sc),
-            SaContext {
-                assoc_num: an,
-                rx_sa: Some(sa),
-                ..SaContext::default()
-            },
-        ))
+        let mut sum = RxSaStats::default();
+        let _ = self.ops.get_rx_sa_stats(
+            &self.ctx(
+                Some(sc),
+                SaContext {
+                    assoc_num: an,
+                    rx_sa: Some(sa),
+                    ..SaContext::default()
+                },
+            ),
+            &mut sum,
+        );
+        self.absorb();
+        Ok(sum)
     }
     /// `macsec_dellink` / offload off: `mdo_del_secy` (errors ignored, as
     /// `macsec_del_dev` does). Dropping the handle does the same.
@@ -778,6 +946,7 @@ impl OffloadedSecY {
     }
     fn release(&mut self) {
         if core::mem::replace(&mut self.live, false) {
+            LIVE.lock().retain(|l| !Arc::ptr_eq(l, &self.reports));
             let _ = self.ops.del_secy(&self.ctx(None, SaContext::default()));
         }
     }
@@ -857,11 +1026,17 @@ mod tests {
             }
             self.log("upd_txsa", c)
         }
-        fn get_tx_sa_stats(&self, c: &MacsecContext<'_>) -> Result<TxSaStats> {
-            Ok(TxSaStats {
-                out_pkts_protected: c.sa.tx_sa.map_or(0, |s| s.next_pn as u32),
-                out_pkts_encrypted: 0,
-            })
+        /// Reports the SA's PN as a counter, then (like
+        /// `aq_mdo_get_tx_sa_stats`) a hardware next PN of PN + 10 and
+        /// fails afterwards when `fail` is set (partial stats + error).
+        fn get_tx_sa_stats(&self, c: &MacsecContext<'_>, out: &mut TxSaStats) -> Result<()> {
+            let pn = c.sa.tx_sa.map_or(0, |s| s.next_pn);
+            out.out_pkts_protected = pn as u32;
+            macsec_tx_sa_set_next_pn(c.iface, &c.secy.netdev, c.sa.assoc_num, pn + 10);
+            if self.fail.load(core::sync::atomic::Ordering::Relaxed) {
+                return Err(5);
+            }
+            Ok(())
         }
     }
     fn send(_: &[u8], _: crate::TxMeta) -> core::result::Result<(), ()> {
@@ -947,10 +1122,20 @@ mod tests {
             if s.upd_txsa(0, Some(100), Some(false)).is_err()
                 || s.secy().operational
                 || s.tx_sa_stats(0).map(|st| st.out_pkts_protected) != Ok(100)
+                || s.secy().tx_sc.sa[0].as_ref().map(|t| t.next_pn) != Some(110)
             {
-                return Err("upd_txsa / stats wrong");
+                return Err("upd_txsa / stats / next PN write-back wrong");
             }
-            if s.dev_stats().err() != Some(95) || s.open().is_err() || s.del_txsa(0).is_err() {
+            // A failing op still shows its partial stats and its next PN.
+            rec.fail.store(true, core::sync::atomic::Ordering::Relaxed);
+            let partial = s.tx_sa_stats(0).map(|st| st.out_pkts_protected);
+            rec.fail.store(false, core::sync::atomic::Ordering::Relaxed);
+            if partial != Ok(110) || s.secy().tx_sc.sa[0].as_ref().map(|t| t.next_pn) != Some(120) {
+                return Err("partial stats / write-back lost on a driver error");
+            }
+            // `get_secy_stats`: a missing / failing op leaves the zeroed
+            // stats, which Linux reports (macsec_offload's return dropped).
+            if s.dev_stats() != DevStats::default() || s.open().is_err() || s.del_txsa(0).is_err() {
                 return Err("default op / open / del_txsa wrong");
             }
             // XPN SAs need SSCI and salt.
@@ -993,4 +1178,85 @@ mod tests {
         }
     }
     kernel_test_in!("net", smoke_macsec_offload_ops_follow_linux_order);
+
+    /// What an offload writes back into the live SecY: Linux
+    /// `tx_sa->next_pn` / `rx_sa->next_pn` (`mdo_get_*_sa_stats`) and
+    /// `macsec_pn_wrapped` (`__macsec_pn_wrapped`: the SA goes inactive,
+    /// the SecY non-operational while it protects frames). Reports for an
+    /// unknown or destroyed SecY are refused.
+    fn smoke_macsec_offload_write_back() -> TestResult {
+        let name = crate::iface::register("macsec-wb%d", [2, 9, 9, 9, 9, 7], send);
+        let rec = Arc::new(Recorder {
+            calls: IrqSafeSpinLock::new(Vec::new()),
+            fail: core::sync::atomic::AtomicBool::new(false),
+        });
+        let result = (|| {
+            if !set_macsec_offload(&name, rec.clone()) {
+                return Err("offload not registered");
+            }
+            let mut s = OffloadedSecY::create(&name, SecY::new("macsec9", [2, 9, 9, 9, 9, 7]))
+                .map_err(|_| "create failed")?;
+            let key = [0x24u8; 16];
+            let p = SaParams {
+                pn: Some(5),
+                active: Some(true),
+                ..SaParams::default()
+            };
+            let peer = make_sci([2, 0, 0, 0, 0, 2], 1);
+            if s.add_txsa(0, &key, p).is_err()
+                || s.add_rxsc(peer, None).is_err()
+                || s.add_rxsa(peer, 1, &key, p).is_err()
+                || !s.secy().operational
+            {
+                return Err("setup failed");
+            }
+            if !macsec_tx_sa_set_next_pn(&name, "macsec9", 0, 40)
+                || !macsec_rx_sa_set_next_pn(&name, "macsec9", peer, 1, 77)
+                || macsec_tx_sa_set_next_pn(&name, "macsec8", 0, 1)
+                || macsec_tx_sa_set_next_pn(&name, "macsec9", 4, 1)
+            {
+                return Err("write-back registry wrong");
+            }
+            let y = s.secy();
+            if y.tx_sc.sa[0].as_ref().map(|t| t.next_pn) != Some(40)
+                || y.rx_sc(peer)
+                    .and_then(|sc| sc.sa[1].as_ref())
+                    .map(|a| a.next_pn)
+                    != Some(77)
+            {
+                return Err("next PN not written back");
+            }
+            // protect_frames (macsec_newlink default): !oper.
+            if !macsec_pn_wrapped(&name, "macsec9", 0) {
+                return Err("pn_wrapped refused");
+            }
+            let y = s.secy();
+            if y.tx_sc.sa[0].as_ref().map(|t| t.active) != Some(false) || y.operational {
+                return Err("macsec_pn_wrapped did not deactivate / clear operational");
+            }
+            // Without protect_frames the SecY stays operational.
+            if s.upd_txsa(0, Some(1), Some(true)).is_err()
+                || s.update_secy(|y| y.protect_frames = false).is_err()
+                || !s.secy().operational
+                || !macsec_pn_wrapped(&name, "macsec9", 0)
+            {
+                return Err("re-activate failed");
+            }
+            let y = s.secy();
+            if y.tx_sc.sa[0].as_ref().map(|t| t.active) != Some(false) || !y.operational {
+                return Err("pn_wrapped cleared operational without protect_frames");
+            }
+            s.destroy();
+            if macsec_pn_wrapped(&name, "macsec9", 0) {
+                return Err("write-back accepted for a destroyed SecY");
+            }
+            Ok(())
+        })();
+        crate::iface::unregister(&name);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("net", smoke_macsec_offload_write_back);
 }

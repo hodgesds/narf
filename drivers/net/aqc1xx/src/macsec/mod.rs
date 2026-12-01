@@ -2028,28 +2028,53 @@ impl MacsecOffload for AqMacsecOps {
     }
 
     /// `aq_locked_mdo_get_dev_stats`.
-    fn get_dev_stats(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<DevStats> {
-        self.aq_locked_mdo(ctx, |m| aq_mdo_get_dev_stats(m, ctx))
+    fn get_dev_stats(
+        &self,
+        ctx: &MacsecContext<'_>,
+        out: &mut DevStats,
+    ) -> narf_net::macsec::Result<()> {
+        *out = self.aq_locked_mdo(ctx, |m| aq_mdo_get_dev_stats(m, ctx))?;
+        Ok(())
     }
 
     /// `aq_locked_mdo_get_tx_sc_stats`.
-    fn get_tx_sc_stats(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<TxScStats> {
-        self.aq_locked_mdo(ctx, |m| aq_mdo_get_tx_sc_stats(m, ctx))
+    fn get_tx_sc_stats(
+        &self,
+        ctx: &MacsecContext<'_>,
+        out: &mut TxScStats,
+    ) -> narf_net::macsec::Result<()> {
+        *out = self.aq_locked_mdo(ctx, |m| aq_mdo_get_tx_sc_stats(m, ctx))?;
+        Ok(())
     }
 
     /// `aq_locked_mdo_get_tx_sa_stats`.
-    fn get_tx_sa_stats(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<TxSaStats> {
-        self.aq_locked_mdo(ctx, |m| aq_mdo_get_tx_sa_stats(m, ctx))
+    fn get_tx_sa_stats(
+        &self,
+        ctx: &MacsecContext<'_>,
+        out: &mut TxSaStats,
+    ) -> narf_net::macsec::Result<()> {
+        *out = self.aq_locked_mdo(ctx, |m| aq_mdo_get_tx_sa_stats(m, ctx))?;
+        Ok(())
     }
 
     /// `aq_locked_mdo_get_rx_sc_stats`.
-    fn get_rx_sc_stats(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<RxScStats> {
-        self.aq_locked_mdo(ctx, |m| aq_mdo_get_rx_sc_stats(m, ctx))
+    fn get_rx_sc_stats(
+        &self,
+        ctx: &MacsecContext<'_>,
+        out: &mut RxScStats,
+    ) -> narf_net::macsec::Result<()> {
+        *out = self.aq_locked_mdo(ctx, |m| aq_mdo_get_rx_sc_stats(m, ctx))?;
+        Ok(())
     }
 
     /// `aq_locked_mdo_get_rx_sa_stats`.
-    fn get_rx_sa_stats(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<RxSaStats> {
-        self.aq_locked_mdo(ctx, |m| aq_mdo_get_rx_sa_stats(m, ctx))
+    fn get_rx_sa_stats(
+        &self,
+        ctx: &MacsecContext<'_>,
+        out: &mut RxSaStats,
+    ) -> narf_net::macsec::Result<()> {
+        *out = self.aq_locked_mdo(ctx, |m| aq_mdo_get_rx_sa_stats(m, ctx))?;
+        Ok(())
     }
 }
 

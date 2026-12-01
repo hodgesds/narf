@@ -768,10 +768,10 @@ fn smoke_aqc107_macsec_stats_counter_mapping() -> TestResult {
         Err(e) => return TestResult::Fail(e),
     };
     let r = (|| {
-        let s = setup_secys(&nic, &fake, &name, false)?;
+        let mut s = setup_secys(&nic, &fake, &name, false)?;
         fake.st.lock().counters = true;
 
-        let d = s.s0.dev_stats().map_err(|_| "dev stats")?;
+        let d = s.s0.dev_stats();
         let got = [
             d.out_pkts_untagged,
             d.in_pkts_untagged,
@@ -785,7 +785,7 @@ fn smoke_aqc107_macsec_stats_counter_mapping() -> TestResult {
         if ORACLE_DEV.0 != 0 || got != ORACLE_DEV.1 {
             return Err("mdo_get_dev_stats mapping differs from Linux");
         }
-        let t = s.s0.tx_sc_stats().map_err(|_| "tx sc stats")?;
+        let t = s.s0.tx_sc_stats();
         let got = [
             t.out_pkts_protected,
             t.out_pkts_encrypted,
