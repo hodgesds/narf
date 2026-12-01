@@ -240,6 +240,10 @@ impl AqNdev {
 /// (TCP segments, UDP datagrams, the qdisc's copies) and `aq_nic_map_skb`
 /// maps them in place; with all of them in flight it builds in memory and
 /// the driver copies (`try_xmit_copy`).
+/// Buffers a TX queue's zero-copy pool starts with; it grows to
+/// [`aq_tx_pool_bufs`] on demand.
+pub const AQ_TX_POOL_INITIAL: usize = 8;
+
 pub fn aq_tx_pool_bufs(txds: u32) -> usize {
     ((txds / (AQ_CFG_SKB_FRAGS_MAX + 1)) as usize).max(1)
 }
@@ -470,7 +474,10 @@ pub(crate) fn aq_ndev_alloc_tx_pools(nic: &AqNic) {
             DomainId::DRIVER_0,
             n,
         ));
-        let _ = pool.prefill(n);
+        // The pool starts small and the stack grows it up to `n` when the
+        // traffic needs it (`narf_net::txq::tx_pool_grow`), as Linux
+        // allocates skbs only when frames are built.
+        let _ = pool.prefill(n.min(AQ_TX_POOL_INITIAL));
         if let Some(slot) = nic.ndev.tx_pools.lock().get_mut(q) {
             *slot = Some((size, pool));
         }

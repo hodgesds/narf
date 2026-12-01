@@ -50,9 +50,10 @@ values come from the Linux sources (several lanes compiled the Linux code with g
   in the S5 wake mask. The rings are allocated against the function's DMA
   device.
 - TX maps the frames the stack builds in place: each `netdev_queue` has a
-  zero-copy pool of 64 KiB (`GSO_LEGACY_MAX_SIZE`) buffers, one per
-  worst-case frame its ring holds (`txds / 33`), registered when a
-  registered device's queues start. TCP segments, UDP datagrams and the
+  zero-copy pool of 64 KiB (`GSO_LEGACY_MAX_SIZE`) buffers, registered when a
+  registered device's queues start with `AQ_TX_POOL_INITIAL` (8) buffers and
+  grown by the stack when it runs dry (`narf_net::txq::tx_pool_grow`) up to one
+  per worst-case frame its ring holds (`txds / 33`). TCP segments, UDP datagrams and the
   qdisc's copies are built in them and `aq_nic_map_skb` maps them where they
   lie; the clean returns the buffer to the ring's pool. A frame a sender
   lends (`try_xmit_copy`) is copied into a pool buffer, or into a coherent
