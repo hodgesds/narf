@@ -2140,6 +2140,14 @@ fn ap_vdev_with_client(u: &Up) -> R {
     }
     let mut g = run!(u.shared.lock());
     ensure!(g.vdev(1).is_some_and(|v| v.ap.is_some()), "AP vdev 1");
+    // ath11k_dp_update_vdev_search: an AP vdev searches ADDRX / DEFAULT.
+    ensure!(
+        g.vdev(1)
+            .and_then(|v| v.link.vif)
+            .is_some_and(|vif| vif.hal_addr_search_flags == dp_ring::HAL_TX_ADDRX_EN
+                && vif.search_type == dp_ring::HAL_TX_ADDR_SEARCH_DEFAULT),
+        "AP vif search flags"
+    );
     let m = [0x0007_0103u32, 0x0000_0002, 0x0000_dd00];
     let mb: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
     ensure!(

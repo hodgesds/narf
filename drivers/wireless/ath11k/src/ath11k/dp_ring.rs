@@ -922,17 +922,33 @@ pub struct VifTx {
 
 impl VifTx {
     /// Linux `ath11k_dp_vdev_tx_attach` + `ath11k_dp_update_vdev_search`
-    /// for a station vdev.
+    /// (dp.c:970-1011) for a station vdev (`WMI_VDEV_TYPE_STA`).
     pub fn attach(vdev_id: u8, pdev_id: u8, htt_peer_map_v2: bool) -> VifTx {
-        let mut tcl_metadata = field_prep(HTT_TCL_META_DATA_TYPE, 1)
-            | field_prep(HTT_TCL_META_DATA_VDEV_ID, vdev_id as u32)
-            | field_prep(HTT_TCL_META_DATA_PDEV_ID, pdev_id as u32);
-        tcl_metadata &= !HTT_TCL_META_DATA_VALID_HTT;
         let (flags, search) = if htt_peer_map_v2 {
             (HAL_TX_ADDRX_EN, HAL_TX_ADDR_SEARCH_INDEX)
         } else {
             (HAL_TX_ADDRY_EN, HAL_TX_ADDR_SEARCH_DEFAULT)
         };
+        Self::with_search(vdev_id, pdev_id, flags, search)
+    }
+
+    /// The same for an AP / P2P GO vdev (`WMI_VDEV_TYPE_AP`; IBSS takes
+    /// the same arm): `HAL_TX_ADDRX_EN`, `HAL_TX_ADDR_SEARCH_DEFAULT`
+    /// whatever the peer-map version.
+    pub fn attach_ap(vdev_id: u8, pdev_id: u8) -> VifTx {
+        Self::with_search(
+            vdev_id,
+            pdev_id,
+            HAL_TX_ADDRX_EN,
+            HAL_TX_ADDR_SEARCH_DEFAULT,
+        )
+    }
+
+    fn with_search(vdev_id: u8, pdev_id: u8, flags: u16, search: u8) -> VifTx {
+        let mut tcl_metadata = field_prep(HTT_TCL_META_DATA_TYPE, 1)
+            | field_prep(HTT_TCL_META_DATA_VDEV_ID, vdev_id as u32)
+            | field_prep(HTT_TCL_META_DATA_PDEV_ID, pdev_id as u32);
+        tcl_metadata &= !HTT_TCL_META_DATA_VALID_HTT;
         VifTx {
             vdev_id,
             tcl_metadata: tcl_metadata as u16,

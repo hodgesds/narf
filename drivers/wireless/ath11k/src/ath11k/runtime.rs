@@ -1232,7 +1232,11 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 let Some(vdev) = self.vdev_mut(vdev_id) else {
                     return;
                 };
-                vdev.link.vif = Some(VifTx::attach(vdev_id as u8, 0, htt_peer_map_v2));
+                vdev.link.vif = Some(if ap {
+                    VifTx::attach_ap(vdev_id as u8, 0)
+                } else {
+                    VifTx::attach(vdev_id as u8, 0, htt_peer_map_v2)
+                });
                 vdev.link.own = addr;
                 vdev.ap_configured = ap;
                 vdev.ap = None;

@@ -2085,6 +2085,43 @@ fn smoke_ath11k_dp_tx_desc_golden() -> TestResult {
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_dp_tx_desc_golden);
 
+/// `ath11k_dp_update_vdev_search` (dp.c:970-993): an AP / GO vdev uses
+/// `HAL_TX_ADDRX_EN` with `HAL_TX_ADDR_SEARCH_DEFAULT` whatever the peer
+/// map version; a station uses ADDRY / DEFAULT with peer map v1 and
+/// ADDRX / INDEX with v2. The TCL descriptor carries them (INFO0 bits
+/// 14-15 / 13).
+fn smoke_ath11k_dp_tx_ap_search_flags() -> TestResult {
+    let ap = VifTx::attach_ap(1, 0);
+    check!(
+        ap.hal_addr_search_flags == HAL_TX_ADDRX_EN
+            && ap.search_type == HAL_TX_ADDR_SEARCH_DEFAULT
+            && ap.tcl_metadata == (1 | 1 << 2),
+        "AP vif: ADDRX_EN, SEARCH_DEFAULT, TYPE 1 | vdev 1"
+    );
+    let v2 = VifTx::attach(0, 0, true);
+    check!(
+        v2.hal_addr_search_flags == HAL_TX_ADDRX_EN && v2.search_type == HAL_TX_ADDR_SEARCH_INDEX,
+        "STA vif with peer map v2: ADDRX_EN, SEARCH_INDEX"
+    );
+    let mut r = rig(SMALL);
+    let frame = eth_frame(0x0800, &[0x5a; 46]);
+    r.dp.tx(&mut r.hal, &r.io, &ap, &eth_meta(), &frame, 0)
+        .expect("tx");
+    let mut tcl = umac_src(&r.io, TCL1_R0, TCL1_HP);
+    let w = tcl.consume(&r.io).expect("TCL entry");
+    // ENCAP ETHERNET (2) << 2 | ADDR_EN ADDRX (1) << 14 | CMD_NUM
+    // (tcl_metadata 5) << 16
+    check!(
+        w[3] == 0x0005_4008,
+        "TCL INFO0 with ADDRX_EN for the AP vif"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_tx_ap_search_flags
+);
+
 fn smoke_ath11k_dp_tx_native_wifi() -> TestResult {
     let mut r = rig(SMALL);
     let vif = VifTx::attach(0, 0, false);
