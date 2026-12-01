@@ -140,3 +140,73 @@ kernel_test_in!(
     "acpi/gpe_wake",
     native_wake_gpe_retains_shared_runtime_enables_and_failed_readback_owner
 );
+
+/// ACPICA `acpi_enable_gpe` / `acpi_disable_gpe` reference counting, the
+/// wake mask and the whole-block rewrites of `acpi_hw_legacy_sleep`.
+#[cfg(target_arch = "x86_64")]
+fn acpi_gpe_references_wake_mask_and_block_rewrites() -> TestResult {
+    let block = GpeBlockInfo {
+        address: 0x700,
+        byte_count: 4,
+        base_gsi: 64,
+        address_space: 1,
+        bit_offset: 0,
+        access_size: 1,
+    };
+    // GPE 66 has a stale status.
+    let mut bytes = [0x04, 0, 0, 0];
+    // SAFETY: serialized smoke owning the scoped register model.
+    let registers = match unsafe { __test_registers(block, &mut bytes) } {
+        Ok(model) => model,
+        Err(_) => return TestResult::Fail("GPE byte model registration failed"),
+    };
+    // First reference: stale status cleared, enable set; the second is a
+    // count only.
+    if acpi_enable_gpe(66).is_err()
+        || registers.byte(0) != 0
+        || registers.byte(2) != 0x04
+        || acpi_enable_gpe(66).is_err()
+        || runtime_refs(66) != 2
+    {
+        return TestResult::Fail("acpi_ev_add_gpe_reference differs from ACPICA");
+    }
+    if acpi_disable_gpe(66).is_err()
+        || registers.byte(2) != 0x04
+        || acpi_disable_gpe(66).is_err()
+        || registers.byte(2) != 0
+        || acpi_disable_gpe(66) != Err(WakeGpeError::Stale)
+    {
+        return TestResult::Fail("acpi_ev_remove_gpe_reference differs from ACPICA");
+    }
+    if acpi_enable_gpe(200) != Err(WakeGpeError::Unsupported) {
+        return TestResult::Fail("a GPE outside the block must be refused");
+    }
+    // GPE 70 may wake, GPE 65 runs: disable_all clears both enables and
+    // the status; the wake set brings back 70 only, the runtime set 65.
+    if acpi_set_gpe_wake_mask(70, true).is_err() || !in_wake_mask(70) {
+        return TestResult::Fail("wake mask not recorded");
+    }
+    super::super::enable_gpe(65);
+    if registers.byte(2) != 0x02 {
+        return TestResult::Fail("runtime enable missing");
+    }
+    disable_all_gpes();
+    if registers.byte(2) != 0 || registers.byte(3) != 0 {
+        return TestResult::Fail("acpi_hw_disable_all_gpes left an enable");
+    }
+    enable_all_wakeup_gpes();
+    if registers.byte(2) != 0x40 || registers.byte(3) != 0 {
+        return TestResult::Fail("acpi_hw_enable_all_wakeup_gpes differs from ACPICA");
+    }
+    enable_all_runtime_gpes();
+    if registers.byte(2) != 0x02 {
+        return TestResult::Fail("acpi_hw_enable_all_runtime_gpes differs from ACPICA");
+    }
+    drop(registers);
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "acpi/gpe_wake",
+    acpi_gpe_references_wake_mask_and_block_rewrites
+);
