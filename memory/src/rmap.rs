@@ -1099,9 +1099,9 @@ mod tests {
     use super::{
         __reset_for_test, add, add_multi, add_reserved, add_reserved_multi, for_each_owner,
         for_each_tracked_frame, move_owner, owner_count, release_reserved_owner_slots, remove,
-        remove_without_shrink, shard, try_prepare_owner_slots, try_prepare_owner_slots_multi,
-        try_reserve_owner_slots, Owner, OwnerList, Owners, RmapTable,
-        RETAINED_EMPTY_KEYS_PER_SHARD, RMAP,
+        remove_batch, remove_without_shrink, shard, try_prepare_owner_slots,
+        try_prepare_owner_slots_multi, try_reserve_owner_slots, Owner, OwnerList, Owners,
+        RmapTable, RETAINED_EMPTY_KEYS_PER_SHARD, RMAP,
     };
     use crate::{PhysAddr, VirtAddr};
     use alloc::vec::Vec;
@@ -1495,6 +1495,58 @@ mod tests {
         result
     }
     kernel_test_in!("memory/rmap", smoke_rmap_add_multi_matches_add);
+
+    /// A batch remove drops exactly what the same single removes would:
+    /// every listed owner, a duplicate entry once, the null frame skipped,
+    /// and an unknown owner a no-op — with other frames untouched.
+    fn smoke_rmap_remove_batch_matches_remove() -> TestResult {
+        __reset_for_test();
+        let root = PhysAddr::new(0x1000);
+        let base = 0x60_0000u64;
+        let result = (|| {
+            let mut entries = Vec::new();
+            for index in 0..70u64 {
+                entries.push((
+                    PhysAddr::new(base + (index << 12)),
+                    root,
+                    VirtAddr::new(0x8000_0000 + (index << 12)),
+                ));
+            }
+            // A frame the batch must leave alone.
+            let untouched = PhysAddr::new(base + (70 << 12));
+            add(untouched, root, VirtAddr::new(0x9000_0000));
+            // Duplicate owner: batch-adding it once is idempotent, and
+            // batch-removing it once drops it.
+            entries.push(entries[3]);
+            // Null frame: skipped by both batch calls.
+            entries.push((PhysAddr::new(0), root, VirtAddr::new(0x7000_0000)));
+            add_multi(&entries);
+            // An owner removed singly first proves the batch does not
+            // resurrect it when it meets the entry again.
+            remove(entries[5].0, root, entries[5].2);
+            if owner_count(entries[5].0) != 0 {
+                return TestResult::Fail("single remove did not drop its owner");
+            }
+            remove_batch(&entries);
+            let dropped =
+                (0..70u64).all(|index| owner_count(PhysAddr::new(base + (index << 12))) == 0);
+            if !dropped || owner_count(PhysAddr::new(0)) != 0 {
+                return TestResult::Fail("batch rmap remove left owners behind");
+            }
+            if owner_count(untouched) != 1 {
+                return TestResult::Fail("batch rmap remove touched an unrelated frame");
+            }
+            // A second identical batch is a no-op.
+            remove_batch(&entries);
+            if owner_count(untouched) != 1 {
+                return TestResult::Fail("repeated batch rmap remove touched an unrelated frame");
+            }
+            TestResult::Pass
+        })();
+        __reset_for_test();
+        result
+    }
+    kernel_test_in!("memory/rmap", smoke_rmap_remove_batch_matches_remove);
 
     fn smoke_rmap_frames_independent() -> TestResult {
         __reset_for_test();

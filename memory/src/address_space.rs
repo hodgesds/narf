@@ -373,6 +373,18 @@ fn release_rmap_alias_reservations(sorted_phys: &[PhysAddr]) {
     }
 }
 
+/// Reserve rmap owner slots for a shared-mremap Duplicate alias, one
+/// reservation per distinct frame with a count for its duplicates.
+///
+/// No shard-grouped batch counterpart is warranted here: the sort +
+/// distinct-frame grouping already collapses the per-leaf factor, so this
+/// takes one shard lock per distinct frame rather than one per alias leaf,
+/// and the per-frame reservation carries the duplicate count in a single
+/// call. A batched reserve would only collapse distinct frames that happen
+/// to share one of the 64 shards, and it would need cross-shard failure
+/// rollback (the prefix release below) duplicated in the rmap layer for a
+/// single one-shot setup caller. The per-leaf commit that follows already
+/// uses `add_reserved_multi`.
 fn reserve_rmap_alias_slots(sorted_phys: &mut [PhysAddr]) -> Result<(), ()> {
     sorted_phys.sort_unstable_by_key(|phys| phys.raw());
     let mut first = 0;
@@ -10355,6 +10367,17 @@ impl AddressSpace {
                             crate::mmu_notifier::MmuNotifierEvent::Clear,
                         );
                     }
+                    // Evicted to swap → no longer resident here; drop their
+                    // rmaps as one batch (one shard lock per touched shard
+                    // instead of one per victim) once every victim's slot
+                    // is cleared and marked Swapped. The regions lock is
+                    // held across the whole callback and the swap primitive
+                    // frees no frame until the callback returns, so the
+                    // deferred removal is invisible to every other path.
+                    // Best-effort: if the batch vector cannot be allocated,
+                    // fall back to the per-victim remove.
+                    let mut rmap_batch = Vec::new();
+                    let batched = rmap_batch.try_reserve_exact(resolved.len()).is_ok();
                     for ((victim, phys), _) in
                         resolved.iter().zip(keep.iter()).filter(|(_, keep)| !**keep)
                     {
@@ -10379,9 +10402,15 @@ impl AddressSpace {
                         // backing write, invisible to the insert/remove
                         // accounting primitives).
                         table.acct.resident_pages = table.acct.resident_pages.saturating_sub(1);
-                        // Evicted to swap → no longer resident here; drop its rmap.
-                        crate::rmap::remove(*phys, self.root, VirtAddr::new(va));
+                        if batched {
+                            rmap_batch.push((*phys, self.root, VirtAddr::new(va)));
+                        } else {
+                            crate::rmap::remove(*phys, self.root, VirtAddr::new(va));
+                        }
                         table.swap_pages.insert(va, SwapPageState::Swapped);
+                    }
+                    if batched {
+                        crate::rmap::remove_batch(&rmap_batch);
                     }
                 },
             )
@@ -13912,7 +13941,15 @@ impl AddressSpace {
                     // old scalar path so every installed leaf gains its rmap entry
                     // and `AlreadyMapped` remains idempotent. Fresh fork children
                     // stay on the all-batched fast path; only error/re-materialize
-                    // cases pay the repeated walks.
+                    // cases pay the repeated walks. The rmap commit is batched
+                    // like the fast path below — one lock hold per touched shard
+                    // instead of one per leaf — and flushed before any error
+                    // return so the installed prefix keeps its owners; the
+                    // entries vector is best-effort and falls back to the
+                    // per-leaf add if it cannot be allocated.
+                    let mut entries = Vec::new();
+                    let batched = entries.try_reserve_exact(slice.len()).is_ok();
+                    let mut failed = None;
                     for (index, &p) in slice.iter().enumerate() {
                         if p.raw() == 0 {
                             continue;
@@ -13928,16 +13965,31 @@ impl AddressSpace {
                         // batched attempt above.
                         match unsafe { map_4kb(self.root, v, p, flags) } {
                             Ok(()) | Err(MapError::AlreadyMapped) => {
-                                crate::rmap::add(p, self.root, v)
+                                if batched {
+                                    entries.push((p, self.root, v));
+                                } else {
+                                    crate::rmap::add(p, self.root, v);
+                                }
                             }
                             Err(MapError::EncounteredHugePage) => {
-                                return Err(AddressSpaceError::Overlap);
+                                failed = Some(AddressSpaceError::Overlap);
+                                break;
                             }
                             Err(MapError::NonCanonical) => {
-                                return Err(AddressSpaceError::OutOfRange);
+                                failed = Some(AddressSpaceError::OutOfRange);
+                                break;
                             }
-                            Err(_) => return Err(AddressSpaceError::Overlap),
+                            Err(_) => {
+                                failed = Some(AddressSpaceError::Overlap);
+                                break;
+                            }
                         }
+                    }
+                    if batched {
+                        crate::rmap::add_multi(&entries);
+                    }
+                    if let Some(error) = failed {
+                        return Err(error);
                     }
                     continue;
                 }
@@ -14044,6 +14096,13 @@ impl AddressSpace {
                     // helper's partial-progress/error path. This records rmaps for
                     // an installed prefix and keeps repeat materialization
                     // idempotent without penalising a fresh child address space.
+                    // The rmap commit is batched like the fast path below and
+                    // flushed before any error return so the installed prefix
+                    // keeps its owners; the entries vector is best-effort and
+                    // falls back to the per-leaf add if it cannot be allocated.
+                    let mut entries = Vec::new();
+                    let batched = entries.try_reserve_exact(slice.len()).is_ok();
+                    let mut failed = None;
                     for (index, &p) in slice.iter().enumerate() {
                         if p.raw() == 0 {
                             continue;
@@ -14059,13 +14118,27 @@ impl AddressSpace {
                         // batched attempt above.
                         match unsafe { map_4kb(self.root, v, p, flags) } {
                             Ok(()) | Err(MapError::AlreadyMapped) => {
-                                crate::rmap::add(p, self.root, v)
+                                if batched {
+                                    entries.push((p, self.root, v));
+                                } else {
+                                    crate::rmap::add(p, self.root, v);
+                                }
                             }
                             Err(MapError::NonCanonical) => {
-                                return Err(AddressSpaceError::OutOfRange);
+                                failed = Some(AddressSpaceError::OutOfRange);
+                                break;
                             }
-                            Err(_) => return Err(AddressSpaceError::Overlap),
+                            Err(_) => {
+                                failed = Some(AddressSpaceError::Overlap);
+                                break;
+                            }
                         }
+                    }
+                    if batched {
+                        crate::rmap::add_multi(&entries);
+                    }
+                    if let Some(error) = failed {
+                        return Err(error);
                     }
                     continue;
                 }

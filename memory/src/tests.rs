@@ -2902,6 +2902,66 @@ fn smoke_memory_address_space_materialize() -> TestResult {
 }
 kernel_test_in!("memory", smoke_memory_address_space_materialize);
 
+/// A repeat `materialize()` takes the error-recovery path of
+/// `materialize_window` (the batched install fails `AlreadyMapped` on the
+/// first present leaf) and must leave exactly one rmap owner per frame —
+/// the scalar recovery now commits through `add_multi`, which is idempotent
+/// per owner, so neither a double-count nor a lost owner may appear.
+fn smoke_memory_rematerialize_keeps_single_rmap_owner() -> TestResult {
+    use crate::{AddressSpace, Region, RegionPerms, VirtAddr};
+
+    // SAFETY: the operation upholds its documented invariant (see surrounding context).
+    let a = match unsafe { AddressSpace::new_for_user() } {
+        Ok(a) => a,
+        Err(_) => return TestResult::Skip("new_for_user failed (allocator drained?)"),
+    };
+    let vbase = 0x0000_0080_0000_0000u64; // 512 GiB, as in the materialize smoke.
+    let mut frames = alloc::vec::Vec::new();
+    for _ in 0..4 {
+        match crate::alloc_frame() {
+            Ok(f) => frames.push(f.start_address()),
+            Err(_) => return TestResult::Skip("frame allocator drained"),
+        }
+    }
+    if a.map_region(Region {
+        base: VirtAddr::new(vbase),
+        len: 0x4000,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        phys: frames.clone().into(),
+    })
+    .is_err()
+    {
+        return TestResult::Fail("map region failed for rematerialize fixture");
+    }
+    // SAFETY: the operation upholds its documented invariant (see surrounding context).
+    if unsafe { a.materialize() }.is_err() {
+        return TestResult::Fail("materialize failed on fresh user root");
+    }
+    let single_owner = |a: &AddressSpace| {
+        frames.iter().enumerate().all(|(index, &phys)| {
+            crate::rmap::owner_count(phys) == 1
+                && crate::rmap::contains_owner(
+                    phys,
+                    a.root,
+                    VirtAddr::new(vbase + ((index as u64) << 12)),
+                )
+        })
+    };
+    if !single_owner(&a) {
+        return TestResult::Fail("first materialize miscounted rmap owners");
+    }
+    // Idempotent second call — exercises the batched error-recovery commit.
+    // SAFETY: the operation upholds its documented invariant (see surrounding context).
+    if unsafe { a.materialize() }.is_err() {
+        return TestResult::Fail("second materialize should be idempotent");
+    }
+    if !single_owner(&a) {
+        return TestResult::Fail("rematerialize changed rmap owner counts");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_memory_rematerialize_keeps_single_rmap_owner);
+
 /// Per-arch `translate(root, virt)` shim so address-space tests
 /// stay portable. x86_64 lives in `x86_64::paging`, aarch64 in
 /// `aarch64::paging`; both export the same signature.
