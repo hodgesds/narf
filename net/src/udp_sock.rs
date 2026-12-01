@@ -2039,6 +2039,24 @@ fn smoke_udp_close_frees_port() -> TestResult {
 }
 kernel_test_in!("net/udp", smoke_udp_close_frees_port);
 
+/// A smoke's interface, removed with its addresses when the smoke returns.
+/// A device left behind keeps its IPv4 address local to the namespace, so
+/// a later smoke whose peer uses that address sees it as a local sender:
+/// `arp_process` → `ip_route_input_noref` → `fib_validate_source` refuses
+/// it and the peer's ARP requests go unanswered.
+struct TestIface {
+    name: &'static str,
+    addrs: &'static [([u8; 4], u8)],
+}
+impl Drop for TestIface {
+    fn drop(&mut self) {
+        for &(addr, prefix_len) in self.addrs {
+            iface::del_addr(self.name, addr, prefix_len);
+        }
+        iface::unregister(self.name);
+    }
+}
+
 /// Broadcast classification (`RTCF_BROADCAST`): the limited broadcast and a
 /// local subnet's `prefix | ~mask` (`fib_add_ifaddr`,
 /// `net/ipv4/fib_frontend.c:1147`) — not a host address that merely ends in
@@ -2046,6 +2064,10 @@ kernel_test_in!("net/udp", smoke_udp_close_frees_port);
 fn smoke_udp_broadcast_classification() -> TestResult {
     const IFACE: &str = "udpbc0";
     iface::register(IFACE, [0x02, 0, 0, 0, 0xBC, 0], |_, _| Ok(()));
+    let _iface = TestIface {
+        name: IFACE,
+        addrs: &[([10, 91, 0, 2], 16), ([10, 92, 0, 0], 31)],
+    };
     iface::add_addr(IFACE, [10, 91, 0, 2], 16);
     iface::add_addr(IFACE, [10, 92, 0, 0], 31);
     let checks = [
@@ -2095,6 +2117,10 @@ fn smoke_udp_send_wire_frame_is_well_formed() -> TestResult {
     const PEER: [u8; 4] = [10, 93, 0, 9];
     const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x93, 9];
     iface::register(IFACE, [0x02, 0, 0, 0, 0x93, 2], wire_capture_send);
+    let _iface = TestIface {
+        name: IFACE,
+        addrs: &[(LOCAL, 24)],
+    };
     iface::set_iface_ipv4(IFACE, LOCAL, LOCAL);
     iface::add_addr(IFACE, LOCAL, 24);
     crate::arp_cache::insert(IFACE, PEER, PEER_MAC);
@@ -2158,6 +2184,10 @@ fn smoke_udp_pmtudisc_controls_df() -> TestResult {
     const PEER: [u8; 4] = [10, 94, 0, 9];
     const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x94, 9];
     iface::register(IFACE, [0x02, 0, 0, 0, 0x94, 2], wire_capture_send);
+    let _iface = TestIface {
+        name: IFACE,
+        addrs: &[(LOCAL, 24)],
+    };
     iface::set_iface_ipv4(IFACE, LOCAL, LOCAL);
     iface::add_addr(IFACE, LOCAL, 24);
     crate::arp_cache::insert(IFACE, PEER, PEER_MAC);
@@ -2216,6 +2246,10 @@ fn smoke_udp_ip_src_override() -> TestResult {
     const PEER: [u8; 4] = [10, 95, 0, 9];
     const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x95, 9];
     iface::register(IFACE, [0x02, 0, 0, 0, 0x95, 2], wire_capture_send);
+    let _iface = TestIface {
+        name: IFACE,
+        addrs: &[(LOCAL, 24)],
+    };
     iface::set_iface_ipv4(IFACE, LOCAL, LOCAL);
     iface::add_addr(IFACE, LOCAL, 24);
     crate::arp_cache::insert(IFACE, PEER, PEER_MAC);
