@@ -325,8 +325,34 @@ fn mt7925_lifecycle() -> Result<(), &'static str> {
     if *enable != expected_enable[..] {
         return Err("scan_sched_enable: tag 4, active = !enable");
     }
-    if body.len() != 4 + 28 + 368 + 648 + 136 + 11
-        || body[0] & 0x7f == 0
+    // __ieee80211_request_sched_scan_start: one scan IE TLV per wiphy
+    // sband, each with mac80211's Probe Request elements and the userspace
+    // Extended Capabilities spliced in after HT (ieee80211_put_preq_ies_band).
+    let mut band_ies = Vec::new();
+    let mut rest = body.get(1184..).ok_or("no scan IE TLV")?;
+    while let Some(header) = rest.get(..8) {
+        let len = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        let ies_len = usize::from(u16::from_le_bytes([header[4], header[5]]));
+        if header[..2] != [13, 0] || len != 8 + ies_len || len > rest.len() {
+            return Err("scan_ie_tlv header");
+        }
+        band_ies.push((header[6], &rest[8..len]));
+        rest = &rest[len..];
+    }
+    let Some(&(1, two)) = band_ies.first() else {
+        return Err("no 2.4 GHz scan IE TLV");
+    };
+    if !rest.is_empty()
+        || two.get(..16) != Some(&[1, 8, 2, 4, 11, 22, 12, 18, 24, 36, 50, 4, 48, 72, 96, 108][..])
+        || two.get(16) != Some(&45)
+        || !two.ends_with(&[127, 1, 4])
+        || band_ies
+            .iter()
+            .any(|&(band, ies)| band != 1 && ies.get(..2) != Some(&[1, 8][..]))
+    {
+        return Err("mac80211 per-band Probe Request elements");
+    }
+    if body[0] & 0x7f == 0
         || body[4..8] != [3, 0, 28, 0]
         || body[8] != 1
         || body[10] != 1
@@ -343,7 +369,6 @@ fn mt7925_lifecycle() -> Result<(), &'static str> {
         || body[1048..1052] != [12, 0, 136, 0]
         || body[1052..1054] != [4, 2]
         || body[1056..1060] != [1, 1, 1, 6]
-        || body[1184..1195] != [13, 0, 11, 0, 3, 0, 1, 0, 127, 1, 4]
     {
         return Err("mt7925_mcu_sched_scan_req TLV layout");
     }

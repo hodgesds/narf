@@ -70,10 +70,9 @@ fn ie_split(ies: &[u8], ids: &[(u8, Option<u8>)], offset: usize) -> usize {
 /// Supported Rates and Extended Supported Rates of the mt76 sband
 /// (`mt76_rates`, the 5/6 GHz sbands without the four CCK rates), the
 /// capability elements, and the userspace elements spliced in mac80211's
-/// order. Linux mt7925 sends only this per-band part
-/// (`mt7925_mcu_build_scan_ie_tlv` drops `common_ies`); the remaining
-/// userspace elements are kept here at the end, as mt7921's
-/// `mt76_connac_mcu_hw_scan` (whole `sreq->ie`) and NARF before this did.
+/// order. Linux mt7925 sends only this per-band part:
+/// `mt7925_mcu_build_scan_ie_tlv` never sends `common_ies`, the userspace
+/// elements left after the before-HE split.
 ///
 /// Without these the firmware's Probe Requests carried no Supported Rates
 /// element, which an AP may ignore (hostapd `handle_probe_req`: "without
@@ -130,8 +129,6 @@ fn preq_band_ies(tag: u8, caps: ProbeCaps, ies: &[u8]) -> Vec<u8> {
     // before_he: EXT FILS_REQ_PARAMS, AP_CSN.
     let next = ie_split(ies, &[(255, Some(2)), (239, None)], offset);
     out.extend_from_slice(&ies[offset..next]);
-    offset = next;
-    out.extend_from_slice(&ies[offset..]);
     out
 }
 
@@ -182,9 +179,10 @@ pub(super) fn request(
     if let Some(address) = random {
         misc[..6].copy_from_slice(&address);
     }
-    if !ssids.is_empty() {
+    {
         // mt7925_mcu_build_scan_ie_tlv: one UNI_SCAN_IE per band scanned,
-        // each carrying that band's mac80211 Probe Request elements.
+        // each carrying that band's mac80211 Probe Request elements, which
+        // ieee80211_prep_hw_scan builds for passive scans as well.
         let band_ies: Vec<(u8, Vec<u8>)> = bands
             .iter()
             .enumerate()
@@ -439,17 +437,21 @@ const UNI_EVENT_SCAN_DONE_NLO: u16 = 3;
 /// `scan_ssid_tlv`, `scan_sched_ssid_match_sets` and `scan_chan_info_tlv`,
 /// then one `scan_ie_tlv` per band (mt7925_mcu_build_scan_ie_tlv). Unlike
 /// the CONNAC2 request it names no random address: SCAN_FUNC_RANDOM_MAC
-/// lets the firmware pick one.
+/// lets the firmware pick one. `probe` holds the wiphy's capabilities and
+/// sbands (`[2.4, 5, 6 GHz]`): __ieee80211_request_sched_scan_start builds
+/// the Probe Request elements of every sband, with the request's userspace
+/// IEs spliced in. WoWLAN net-detect passes none
+/// (mt7925_connac_mcu_set_wow_ctrl's empty `ieee80211_scan_ies`).
 pub(super) fn sched_request(
     sequence: u8,
     vif: u8,
     config: &narf_wireless::NetDetectConfig,
     channels: &[(channel::Band, u8)],
-    ies: &[u8],
+    probe: Option<(ProbeCaps, [bool; 3])>,
 ) -> Result<Vec<u8>, Error> {
     use crate::mt7921::wowlan_nlo;
     wowlan_nlo::validate_with(config, wowlan_nlo::SCHED_LIMITS)?;
-    validate_scan_probe_ies(ies)?;
+    validate_scan_probe_ies(&config.probe_ies)?;
     if sequence == 0
         || sequence > 127
         || channels.is_empty()
@@ -496,20 +498,22 @@ pub(super) fn sched_request(
     let list = tlv(&mut body, UNI_SCAN_CHANNEL, 136);
     list[0] = 4;
     list[1] = channels.len() as u8;
-    let mut bands = [false; 3];
     for (&(band, number), entry) in channels.iter().zip(list[4..].chunks_exact_mut(2)) {
-        let tag = band.scan_tag();
-        bands[usize::from(tag - 1)] = true;
-        entry.copy_from_slice(&[tag, number]);
+        entry.copy_from_slice(&[band.scan_tag(), number]);
     }
-    if !ies.is_empty() {
-        for (i, present) in bands.iter().enumerate() {
-            if *present {
-                let ie = tlv(&mut body, UNI_SCAN_IE, 8 + ies.len());
-                ie[..2].copy_from_slice(&(ies.len() as u16).to_le_bytes());
-                ie[2] = i as u8 + 1;
-                ie[4..].copy_from_slice(ies);
+    if let Some((caps, bands)) = probe {
+        for (i, _) in bands.iter().enumerate().filter(|(_, &present)| present) {
+            let tag = i as u8 + 1;
+            let ies = preq_band_ies(tag, caps, &config.probe_ies);
+            // mt7925_mcu_build_scan_ie_tlv stops at a band whose elements
+            // exceed sizeof(struct scan_ie_tlv) + MT76_CONNAC_SCAN_IE_LEN.
+            if ies.len() > 8 + usize::from(MAX_SCAN_IE_LEN) {
+                break;
             }
+            let ie = tlv(&mut body, UNI_SCAN_IE, 8 + ies.len());
+            ie[..2].copy_from_slice(&(ies.len() as u16).to_le_bytes());
+            ie[2] = tag;
+            ie[4..].copy_from_slice(&ies);
         }
     }
     Ok(body)

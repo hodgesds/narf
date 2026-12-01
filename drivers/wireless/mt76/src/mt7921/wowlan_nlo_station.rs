@@ -149,18 +149,19 @@ impl Plan {
 }
 
 impl<B: Backend> Session<B> {
-    /// Program and enable the network-list offload. `ies` are the probe
-    /// IEs of an MT7925 request: the scheduled scan's, none for WoWLAN
-    /// net-detect (mt7925_connac_mcu_set_wow_ctrl passes empty scan IEs).
+    /// Program and enable the network-list offload. `probe_ies` is whether
+    /// an MT7925 request carries mac80211's Probe Request elements: a
+    /// scheduled scan's do, WoWLAN net-detect's do not
+    /// (mt7925_connac_mcu_set_wow_ctrl passes empty scan IEs).
     pub(in crate::mt7921::firmware_transport) async fn program_wow_nlo(
         &mut self,
         plan: &Plan,
         config: &NetDetectConfig,
-        ies: &[u8],
+        probe_ies: bool,
     ) -> Result<(), Error> {
         plan.current(&self.backend)?;
         if self.firmware.connac3 {
-            return self.program_connac3_nlo(plan, config, ies).await;
+            return self.program_connac3_nlo(plan, config, probe_ies).await;
         }
         if let Some(active) = &plan.active {
             let mut rows = Vec::new();
@@ -271,7 +272,7 @@ impl<B: Backend> Session<B> {
         &mut self,
         plan: &Plan,
         config: &NetDetectConfig,
-        ies: &[u8],
+        probe_ies: bool,
     ) -> Result<(), Error> {
         let paths = plan.info.capabilities.phy.spatial_streams;
         if let Some(active) = &plan.active {
@@ -307,7 +308,16 @@ impl<B: Backend> Session<B> {
         self.set_channel_domain(&domain).await?;
         let sequence = self.scan_seq % 127 + 1;
         let vif = self.station.link.vif().index();
-        let body = connac3::sched_request(sequence, vif, config, &plan.channels, ies)?;
+        let info = plan.info;
+        let probe = probe_ies.then(|| {
+            let bands = [channel::Band::Ghz2, channel::Band::Ghz5]
+                .map(|band| info.capabilities.phy.bands & band.capability() != 0);
+            (
+                connac3::ProbeCaps::of(info),
+                [bands[0], bands[1], crate::mt7921::six_ghz::qualified(info)],
+            )
+        });
+        let body = connac3::sched_request(sequence, vif, config, &plan.channels, probe)?;
         plan.current(&self.backend)?;
         self.scan_seq = sequence;
         self.exchange(connac3::SCAN, &body).await?;

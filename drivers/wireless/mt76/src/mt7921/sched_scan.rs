@@ -82,7 +82,7 @@ impl<B: Backend> Session<B> {
             if setup {
                 self.scan_setup(info).await?;
             }
-            self.program_wow_nlo(&plan, config, &config.probe_ies).await
+            self.program_wow_nlo(&plan, config, true).await
         }
         .await;
         match result {

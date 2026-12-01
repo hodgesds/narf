@@ -745,7 +745,11 @@ fn mt7925_foreground_scan_delivers_bss_and_orders_unified_commands() -> TestResu
     let request = &frames[4].1[48..];
     if domain[8..10] != [2, 0]
         || domain[16..].chunks_exact(8).any(|e| e[4..] != [2, 0, 0, 0])
-        || request.len() != 556
+        // ieee80211_prep_hw_scan builds the band elements for a passive
+        // scan as well: a scan IE TLV per band follows MISC.
+        || request.get(556..558) != Some(&[13, 0][..])
+        || request[562] != 1
+        || request[564..566] != [1, 8]
         || request[..11] != [0x81, 0, 0, 0, 1, 0, 20, 0, 0, 0, 32]
         || request[24..30] != [10, 0, 0x70, 1, 1, 0]
         || request[392..402] != [11, 0, 16, 0, 255, 255, 255, 255, 255, 255]
@@ -801,19 +805,17 @@ fn mt7925_foreground_scan_delivers_bss_and_orders_unified_commands() -> TestResu
     // mt7925_mcu_build_scan_ie_tlv: the 2.4 GHz UNI_SCAN_IE carries
     // mac80211's band elements (ieee80211_put_preq_ies_band: Supported and
     // Extended Supported Rates of mt76_rates, HT Capabilities when the sband
-    // has HT), then the userspace vendor element.
+    // has HT). The userspace vendor element falls in mac80211's
+    // `common_ies`, which mt7925 never sends.
     let ie = &req[556..];
     let rates = [1, 8, 2, 4, 11, 22, 12, 18, 24, 36, 50, 4, 48, 72, 96, 108];
     let body = ie.get(8..).unwrap_or_default();
-    let ht = body
-        .get(rates.len()..body.len().saturating_sub(5))
-        .unwrap_or_default();
+    let ht = body.get(rates.len()..).unwrap_or_default();
     if ie.get(..2) != Some(&[13, 0][..])
         || usize::from(u16::from_le_bytes([ie[2], ie[3]])) != ie.len()
         || usize::from(u16::from_le_bytes([ie[4], ie[5]])) != body.len()
         || ie[6] != 1
         || !body.starts_with(&rates)
-        || !body.ends_with(&[221, 3, 1, 2, 3])
         || !(ht.is_empty() || ht.len() == 28 && ht[..2] == [45, 26])
     {
         return TestResult::Fail("MT7925 probe request elements");
@@ -821,7 +823,8 @@ fn mt7925_foreground_scan_delivers_bss_and_orders_unified_commands() -> TestResu
 
     // Both bands: one UNI_SCAN_IE each, the userspace elements spliced in
     // mac80211's order (Request before Extended Supported Rates, Extended
-    // Capabilities before VHT, the vendor element last); no 5 GHz CCK rates.
+    // Capabilities before VHT; the vendor element is a common IE and is
+    // not sent); no 5 GHz CCK rates.
     let before = session.backend.frames.len();
     let user = [10, 1, 0, 127, 2, 0, 0, 221, 3, 1, 2, 3];
     let opts = ScanOptions {
@@ -869,12 +872,12 @@ fn mt7925_foreground_scan_delivers_bss_and_orders_unified_commands() -> TestResu
         &[1, 8, 2, 4, 11, 22, 12, 18, 24, 36][..],
         &[10, 1, 0],
         &[50, 4, 48, 72, 96, 108],
-        &[127, 2, 0, 0, 221, 3, 1, 2, 3],
+        &[127, 2, 0, 0],
     ]
     .concat();
     let five: Vec<u8> = [
         &[1, 8, 12, 18, 24, 36, 48, 72, 96, 108][..],
-        &[10, 1, 0, 127, 2, 0, 0, 221, 3, 1, 2, 3],
+        &[10, 1, 0, 127, 2, 0, 0],
     ]
     .concat();
     let ids = |ies: &[u8]| {
