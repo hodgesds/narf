@@ -1,6 +1,6 @@
 //! Linux dynamic CLOCKFD dispatch for precision hardware clock descriptors.
 use super::*;
-use crate::errno::wire::{EACCES, EFAULT, EINVAL, EPERM};
+use crate::errno::wire::{EACCES, EFAULT, EINVAL};
 use alloc::sync::Arc;
 fn dynamic(id: i32) -> bool {
     id < 0 && id & 7 == 3
@@ -79,28 +79,31 @@ pub(super) fn getres(id: i32, ptr: u64) -> Option<i64> {
         .unwrap_or_else(|e| e),
     )
 }
+/// `KTIME_SEC_MAX` (`KTIME_MAX / NSEC_PER_SEC`).
+const KTIME_SEC_MAX: u64 = (i64::MAX / 1_000_000_000) as u64;
+/// Linux `clock_settime` on a dynamic clock: the syscall's
+/// `get_timespec64` (-EFAULT), then `pc_clock_settime`
+/// (kernel/time/posix-clock.c): `timespec64_valid_strict` (-EINVAL for
+/// sec < 0, nsec outside [0, NSEC_PER_SEC) or sec >= KTIME_SEC_MAX),
+/// `get_clock_desc` (-EINVAL), a descriptor without FMODE_WRITE -EACCES,
+/// then the clock. The posix-clock layer has no capability check: the fd
+/// mode is the authority.
 pub(super) fn settime(id: i32, ptr: u64) -> Option<i64> {
     if !dynamic(id) {
         return None;
     }
     Some(
         (|| {
-            let clock = clock(id, true)?;
             let mut bytes = [0u8; 16];
             // SAFETY: guarded user copy validates the input timespec.
             unsafe { copy_from_user(&mut bytes, ptr) }.map_err(|_| EFAULT)?;
             let sec = i64::from_ne_bytes(bytes[..8].try_into().unwrap());
             let ns = i64::from_ne_bytes(bytes[8..].try_into().unwrap());
-            if sec < 0 || !(0..1_000_000_000).contains(&ns) {
+            if sec < 0 || !(0..1_000_000_000).contains(&ns) || sec as u64 >= KTIME_SEC_MAX {
                 return Err(EINVAL);
             }
-            if !capable(CAP_SYS_TIME) {
-                return Err(EPERM);
-            }
-            let time = (sec as u64)
-                .checked_mul(1_000_000_000)
-                .and_then(|v| v.checked_add(ns as u64))
-                .ok_or(EINVAL)?;
+            let clock = clock(id, true)?;
+            let time = (sec as u64) * 1_000_000_000 + ns as u64;
             clock.set_ns(time).map_err(|e| -i64::from(e))?;
             Ok::<i64, i64>(0)
         })()
@@ -117,12 +120,11 @@ pub(super) fn adjtime(id: i32, ptr: u64) -> Option<i64> {
             // SAFETY: Linux reads the complete timex before resolving the clock.
             unsafe { copy_from_user(&mut bytes, ptr) }.map_err(|_| EFAULT)?;
             let modes = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
-            // `pc_clock_adjtime`: a descriptor not open for writing may
-            // only read (modes 0).
+            // `pc_clock_adjtime` (kernel/time/posix-clock.c): a
+            // descriptor not open for writing may only read (modes 0,
+            // -EACCES otherwise); no capability check, the fd mode is the
+            // authority.
             let (clock, ptp) = clock_desc(id, modes != 0)?;
-            if modes != 0 && !capable(CAP_SYS_TIME) {
-                return Err(EPERM);
-            }
             // `ptp_clock_adjtime`: the modes, `max_adj`, the offset and
             // phase checks are the PHC core's; the `/dev/ptp<N>` fd's
             // registry state carries `ptp->dialed_frequency`.

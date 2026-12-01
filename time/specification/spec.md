@@ -80,8 +80,8 @@ has a default, so existing clocks are unchanged):
   state by pointer and gives an unknown clock a zero dialed frequency.
   GETCAPS reports `adjust_phase` / `max_phase_adj` (`ClockCaps`). The
   userspace `clock_adjtime` handler for dynamic clock ids applies
-  `pc_clock_adjtime`'s writable-descriptor check (-EACCES for modes ≠ 0)
-  and NARF's CAP_SYS_TIME check, calls it on the fd's `ClockHandle`
+  `pc_clock_adjtime`'s writable-descriptor check (-EACCES for modes ≠ 0;
+  no capability check, as Linux), calls it on the fd's `ClockHandle`
   (`FileOps::ptp_clock`), and copies the timex back with only `freq`
   updated.
 - Capabilities `n_ext_ts()`, `n_per_out()`, `pps()`,

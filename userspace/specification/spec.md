@@ -91,9 +91,12 @@ TX `MSG_ERRQUEUE` records (`SCM_TIMESTAMPING`, `PACKET_TX_TIMESTAMP`), preservin
 error-queue readiness and Linux cmsg layouts.
 
 Dynamic CLOCKFD ids resolve the open file's `hardware_clock` interface for
-clock_gettime/getres/settime/adjtime. Writes require a writable description and
-`CAP_SYS_TIME`; offsets/times/frequency modes are validated and copied through
-guarded user access. The PHC is independent of system time. `SO_TXTIME` and
+clock_gettime/getres/settime/adjtime. As Linux `kernel/time/posix-clock.c`,
+the descriptor mode is the only authority (no `CAP_SYS_TIME`):
+`pc_clock_settime` validates the timespec (`timespec64_valid_strict`,
+-EINVAL) before it requires a writable description (-EACCES), and
+`pc_clock_adjtime` requires one only for modes ≠ 0; offsets/times/frequency
+modes are validated and copied through guarded user access. The PHC is independent of system time. `SO_TXTIME` and
 `SCM_TXTIME` propagate hardware launch times (and `SO_PRIORITY` queue selection)
 onto outbound `AF_PACKET` frames. `AF_XDP` (44) and `AF_BYPASS` (45) expose
 UMEM/ring setup through `SOL_XDP` (including user-page `XDP_UMEM_REG`,

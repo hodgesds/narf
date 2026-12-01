@@ -2437,6 +2437,11 @@ fn smoke_abi_time_timer_getoverrun_is_routed() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_time_timer_getoverrun_is_routed);
 
+/// Dynamic (PHC) clock fds as Linux `kernel/time/posix-clock.c`: the fd
+/// mode is the only authority — `pc_clock_settime` checks
+/// `timespec64_valid_strict` (-EINVAL), then FMODE_WRITE (-EACCES);
+/// `pc_clock_adjtime` refuses modes != 0 without FMODE_WRITE (-EACCES).
+/// Neither checks CAP_SYS_TIME (unlike CLOCK_REALTIME).
 fn smoke_abi_time_precision_clock_fd_and_permissions() -> TestResult {
     use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
     #[derive(Debug)]
@@ -2505,17 +2510,20 @@ fn smoke_abi_time_precision_clock_fd_and_permissions() -> TestResult {
             return Err("dynamic clock fd did not read hardware time");
         }
         let input = [9u64, 456];
+        // No capabilities at all: a writable descriptor is enough.
         crate::handlers::__test_set_caps(FAKE_TASK, 0, 0);
-        if call(Syscall::ClockSetTime.raw(), a1(id, input.as_ptr() as u64)) != Some(EPERM)
-            || clock.ns.load(Ordering::Relaxed) != 7_000_000_123
-        {
-            return Err("PHC settime bypassed CAP_SYS_TIME");
-        }
-        crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
         if call(Syscall::ClockSetTime.raw(), a1(id, input.as_ptr() as u64)) != Some(0)
             || clock.ns.load(Ordering::Relaxed) != 9_000_000_456
         {
-            return Err("PHC settime failed");
+            return Err("PHC settime on a writable fd needed more than the fd mode");
+        }
+        // `timespec64_valid_strict`: sec >= KTIME_SEC_MAX is -EINVAL.
+        let ktime_sec_max = (i64::MAX / 1_000_000_000) as u64;
+        let huge = [ktime_sec_max, 0];
+        if call(Syscall::ClockSetTime.raw(), a1(id, huge.as_ptr() as u64)) != Some(EINVAL)
+            || clock.ns.load(Ordering::Relaxed) != 9_000_000_456
+        {
+            return Err("PHC settime accepted sec >= KTIME_SEC_MAX");
         }
         let ro = crate::fd::install(
             FAKE_TASK,
@@ -2531,6 +2539,16 @@ fn smoke_abi_time_precision_clock_fd_and_permissions() -> TestResult {
         if call(Syscall::ClockSetTime.raw(), a1(roid, input.as_ptr() as u64)) != Some(EACCES) {
             return Err("read-only PHC descriptor allowed settime");
         }
+        // The timespec is validated before the descriptor's mode.
+        let bad_nsec = [1u64, 1_000_000_000];
+        if call(Syscall::ClockSetTime.raw(), a1(roid, bad_nsec.as_ptr() as u64)) != Some(EINVAL)
+            || call(Syscall::ClockSetTime.raw(), a1(roid, huge.as_ptr() as u64)) != Some(EINVAL)
+        {
+            return Err("read-only fd + invalid timespec not -EINVAL");
+        }
+        // adjtime, still without capabilities: ADJ_FREQUENCY on the
+        // writable fd, -EACCES on the read-only one, and a modes-0 read
+        // (any fd) returns the dialed frequency exactly.
         let mut tx = [0u64; 26];
         tx[0] = 2;
         tx[2] = 65536;
@@ -2539,6 +2557,16 @@ fn smoke_abi_time_precision_clock_fd_and_permissions() -> TestResult {
         {
             return Err("PHC scaled frequency conversion wrong");
         }
+        if call(Syscall::ClockAdjtime.raw(), a1(roid, tx.as_mut_ptr() as u64)) != Some(EACCES) {
+            return Err("read-only PHC descriptor allowed ADJ_FREQUENCY");
+        }
+        let mut read = [0u64; 26];
+        if call(Syscall::ClockAdjtime.raw(), a1(roid, read.as_mut_ptr() as u64)) != Some(0)
+            || read[2] != 65536
+        {
+            return Err("modes-0 PHC read did not return the dialed frequency");
+        }
+        crate::handlers::__test_set_caps(FAKE_TASK, u64::MAX, u64::MAX);
         clock.alive.store(false, Ordering::Release);
         narf_time::phc::unregister(index);
         if call(Syscall::ClockGetTime.raw(), a1(id, ts.as_mut_ptr() as u64)) != Some(-19) {
