@@ -661,6 +661,12 @@ fn smoke_vlan_hard_header_reorder_hdr_off() -> TestResult {
         let r = (|| {
             let mut a = args(vlan::SET_VLAN_EGRESS_PRIORITY_CMD, &v, 3, 5);
             vlan::vlan_ioctl_handler(0, &mut a, true).map_err(|_| "egress map")?;
+            // The device's tap needs it up: `packet_do_bind` on a down
+            // device registers no hook (ENETDOWN), and `__dev_queue_xmit`
+            // hands a down device's frames to no tap (`dev_queue_xmit_nit`).
+            if !set_up(&v) {
+                return Err("VLAN device did not come up");
+            }
             let ifindex = iface::ifindex_of(&v).ok_or("ifindex")?;
             let tap = PacketSock::create(0, SOCK_RAW, 0, 212_992);
             let _ = tap.bind(None, ifindex as i32, ETH_P_ALL.to_be());
