@@ -769,7 +769,11 @@ kernel_test_in!("net/ip_fragment", smoke_ipfrag_not_for_us_not_reassembled);
 
 // ── Checksum state across reassembly ───────────────────────────────────────
 
-/// `rx` with the driver's `CHECKSUM_UNNECESSARY` (or without it).
+/// `rx` with the driver's `CHECKSUM_UNNECESSARY` (or without it). Like
+/// `rx`, this calls the stack's entry directly: `iface::on_rx_frame_meta`
+/// only reaches it once `tcp_stack::init` installed the metadata handler,
+/// and without one the frame takes the bytes-only entry and the driver's
+/// verdict is lost.
 fn rx_csum(packet: &[u8], unnecessary: bool) {
     let mut f = vec![0u8; ETH_HDR_LEN + packet.len()];
     write_eth_header(&mut f, MAC, PEER_MAC, ETHERTYPE_IPV4);
@@ -778,7 +782,7 @@ fn rx_csum(packet: &[u8], unnecessary: bool) {
     if unnecessary {
         meta.incr_checksum_unnecessary();
     }
-    crate::iface::on_rx_frame_meta(IFACE, &mut f, &meta, None);
+    crate::tcp_stack::rx_handler_meta(None, IFACE, &mut f, &meta, None, false);
 }
 
 /// `inet_frag_reasm_finish`: the reassembled skb keeps
