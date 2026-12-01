@@ -281,3 +281,20 @@ kernel_test_in!(
     "drivers/net/aqc113",
     smoke_aqc_w2_pm_ops_behind_pci_bus_layer
 );
+
+fn smoke_aqc_w2_pm_dma_mask_64() -> TestResult {
+    // aq_pci_func_init: dma_set_mask_and_coherent(DMA_BIT_MASK(64)) on a
+    // PCI function that starts at pci_setup_device's 32-bit masks.
+    let mut dma = narf_io::DmaDevice::coherent().with_pci_default_masks();
+    if dma.dma_mask() != 0xffff_ffff || dma.coherent_dma_mask() != 0xffff_ffff {
+        return TestResult::Fail("a PCI function must start at DMA_BIT_MASK(32)");
+    }
+    if crate::pci::aq_pci_dma_set_mask(&mut dma).is_err()
+        || dma.dma_mask() != u64::MAX
+        || dma.coherent_dma_mask() != u64::MAX
+    {
+        return TestResult::Fail("aq_pci_func_init must set both masks to 64 bits");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_w2_pm_dma_mask_64);
