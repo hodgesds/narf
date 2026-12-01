@@ -24,6 +24,25 @@ pub(crate) trait RegIo {
         u64::from(lo) | (u64::from(hi) << 32)
     }
 
+    /// 64-bit write (`writeq` on `op64bit` parts). The default is
+    /// `lo_hi_writeq`: the low word first.
+    fn write64(&self, offset: u64, value: u64) {
+        self.write32(offset, value as u32);
+        self.write32(offset + 4, (value >> 32) as u32);
+    }
+
+    /// `aq_hw_read_reg64` as the llh layer calls it ([`read_reg64`]). A
+    /// plain register window has no `op64bit` capability, so the default
+    /// is `lo_hi_readq`; `AqHw` overrides it with Linux's caps test.
+    fn aq_read_reg64(&self, addr: u32) -> u64 {
+        lo_hi_read_reg64(self, addr)
+    }
+
+    /// `aq_hw_write_reg64` as the llh layer calls it ([`write_reg64`]).
+    fn aq_write_reg64(&self, addr: u32, val: u64) {
+        lo_hi_write_reg64(self, addr, val);
+    }
+
     /// Read-modify-write of a bitfield: set the masked bits to
     /// `value` (already shifted into place).
     fn rmw32(&self, offset: u64, mask: u32, value: u32) {
@@ -75,6 +94,11 @@ pub(crate) fn write_reg<R: RegIo + ?Sized>(r: &R, addr: u32, val: u32) {
 
 /// `aq_hw_read_reg64` on a non-`op64bit` part (`lo_hi_readq`).
 pub(crate) fn read_reg64<R: RegIo + ?Sized>(r: &R, addr: u32) -> u64 {
+    r.aq_read_reg64(addr)
+}
+
+/// `lo_hi_readq`: two 32-bit reads, low word first.
+pub(crate) fn lo_hi_read_reg64<R: RegIo + ?Sized>(r: &R, addr: u32) -> u64 {
     let lo = r.read32(u64::from(addr));
     let hi = r.read32(u64::from(addr) + 4);
     u64::from(lo) | (u64::from(hi) << 32)
@@ -82,6 +106,11 @@ pub(crate) fn read_reg64<R: RegIo + ?Sized>(r: &R, addr: u32) -> u64 {
 
 /// `aq_hw_write_reg64` on a non-`op64bit` part (`lo_hi_writeq`).
 pub(crate) fn write_reg64<R: RegIo + ?Sized>(r: &R, addr: u32, val: u64) {
+    r.aq_write_reg64(addr, val);
+}
+
+/// `lo_hi_writeq`: two 32-bit writes, low word first.
+pub(crate) fn lo_hi_write_reg64<R: RegIo + ?Sized>(r: &R, addr: u32, val: u64) {
     r.write32(u64::from(addr), val as u32);
     r.write32(u64::from(addr) + 4, (val >> 32) as u32);
 }

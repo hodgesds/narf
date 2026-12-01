@@ -189,6 +189,11 @@ impl RegIo for MmioRegion {
         // SAFETY: identity-mapped MMIO; the caller owns the BAR.
         unsafe { MmioRegion::read64(self, offset) }
     }
+
+    fn write64(&self, offset: u64, value: u64) {
+        // SAFETY: identity-mapped MMIO; the caller owns the BAR.
+        unsafe { MmioRegion::write64(self, offset, value) }
+    }
 }
 
 /// The live register window: Linux's `aq_hw->mmio` (`ioremap` of the
@@ -212,6 +217,9 @@ impl RegIo for AqMmio {
     }
     fn read64(&self, offset: u64) -> u64 {
         RegIo::read64(&self.0, offset)
+    }
+    fn write64(&self, offset: u64, value: u64) {
+        RegIo::write64(&self.0, offset, value)
     }
 }
 
@@ -709,18 +717,30 @@ impl AqHw {
     }
 
     /// `aq_hw_read_reg64`: `readq` on `op64bit` parts, else
-    /// `lo_hi_readq`.
+    /// `lo_hi_readq`; an all-ones value whose `hw_alive_check_addr` reads
+    /// all-ones marks the device unplugged.
     pub fn read_reg64(&self, addr: u32) -> u64 {
-        if self.caps().op64bit {
+        let value = if self.caps().op64bit {
             self.mmio.read64(u64::from(addr))
         } else {
-            read_reg64(self, addr)
+            crate::regio::lo_hi_read_reg64(&*self.mmio, addr)
+        };
+        if value == u64::MAX
+            && self.mmio.read32(u64::from(self.caps().hw_alive_check_addr)) == u32::MAX
+        {
+            self.flags_set(AQ_HW_FLAG_ERR_UNPLUG);
         }
+        value
     }
 
-    /// `aq_hw_write_reg64` (`lo_hi_writeq`).
+    /// `aq_hw_write_reg64`: `writeq` on `op64bit` parts, else
+    /// `lo_hi_writeq`.
     pub fn write_reg64(&self, addr: u32, val: u64) {
-        write_reg64(self, addr, val);
+        if self.caps().op64bit {
+            self.mmio.write64(u64::from(addr), val);
+        } else {
+            crate::regio::lo_hi_write_reg64(&*self.mmio, addr, val);
+        }
     }
 }
 
@@ -740,6 +760,16 @@ impl RegIo for AqHw {
 
     fn write32(&self, offset: u64, value: u32) {
         self.mmio.write32(offset, value);
+    }
+
+    // The llh layer's `aq_hw_read_reg64` / `aq_hw_write_reg64` calls
+    // (`hw_atl2_tsg_clock_read`, the GPIO event TS, the DMA stats
+    // counters) take the caps test above.
+    fn aq_read_reg64(&self, addr: u32) -> u64 {
+        AqHw::read_reg64(self, addr)
+    }
+    fn aq_write_reg64(&self, addr: u32, val: u64) {
+        AqHw::write_reg64(self, addr, val);
     }
 }
 
