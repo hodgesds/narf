@@ -177,6 +177,10 @@ pub(super) trait Namespace {
     fn devices(&self) -> Vec<String>;
     fn exists(&self, path: &str) -> bool;
     fn object(&self, path: &str) -> Result<Option<Value>, WakeError>;
+    /// Run method `path` with `args` (`_SRS`): `Ok(false)` when absent.
+    fn execute(&self, _path: &str, _args: &[Value]) -> Result<bool, WakeError> {
+        Ok(false)
+    }
 }
 
 pub(super) struct Aml;
@@ -198,6 +202,15 @@ impl Namespace for Aml {
         }
         narf_aml::eval::strict::evaluate_object(path, &[])
             .map(Some)
+            .map_err(|_| WakeError::Firmware)
+    }
+
+    fn execute(&self, path: &str, args: &[Value]) -> Result<bool, WakeError> {
+        if narf_aml::find_node(path).is_none() {
+            return Ok(false);
+        }
+        narf_aml::eval::strict::evaluate_method(path, args)
+            .map(|_| true)
             .map_err(|_| WakeError::Firmware)
     }
 }

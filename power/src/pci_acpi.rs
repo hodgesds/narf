@@ -54,6 +54,9 @@ impl Namespace for FwNamespace<'_> {
     fn object(&self, path: &str) -> Result<Option<Value>, WakeError> {
         self.0.evaluate(path).map_err(|_| WakeError::Firmware)
     }
+    fn execute(&self, path: &str, args: &[Value]) -> Result<bool, WakeError> {
+        self.0.execute(path, args).map_err(|_| WakeError::Firmware)
+    }
 }
 
 /// One PCI function's ACPI platform.
@@ -560,10 +563,236 @@ fn prt_rows(ns: &impl Namespace, owner: &str) -> Vec<PrtRow> {
         .collect()
 }
 
+// ── drivers/acpi/pci_link.c ────────────────────────────────────────
+
+/// `PIRQ_PENALTY_*`.
+const PIRQ_PENALTY_PCI_POSSIBLE: u32 = 16 * 16;
+const PIRQ_PENALTY_PCI_USING: u32 = 16 * 16 * 16;
+const PIRQ_PENALTY_ISA_TYPICAL: u32 = 16 * 16 * 16 * 16;
+const PIRQ_PENALTY_ISA_USED: u32 = 16 * 16 * 16 * 16 * 16;
+const PIRQ_PENALTY_ISA_ALWAYS: u32 = 16 * 16 * 16 * 16 * 16 * 16;
+/// `acpi_isa_irq_penalty[]`'s initial values (IRQ 0..15).
+const ISA_PENALTY: [u32; 16] = [
+    PIRQ_PENALTY_ISA_ALWAYS,
+    PIRQ_PENALTY_ISA_ALWAYS,
+    PIRQ_PENALTY_ISA_ALWAYS,
+    PIRQ_PENALTY_ISA_TYPICAL,
+    PIRQ_PENALTY_ISA_TYPICAL,
+    PIRQ_PENALTY_ISA_TYPICAL,
+    PIRQ_PENALTY_ISA_TYPICAL,
+    PIRQ_PENALTY_ISA_TYPICAL,
+    PIRQ_PENALTY_ISA_TYPICAL,
+    0,
+    0,
+    0,
+    PIRQ_PENALTY_ISA_USED,
+    PIRQ_PENALTY_ISA_USED,
+    PIRQ_PENALTY_ISA_USED,
+    PIRQ_PENALTY_ISA_USED,
+];
+
+/// `struct acpi_pci_link`'s IRQ state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Link {
+    path: String,
+    /// `irq.possible` (`_PRS`), in firmware order.
+    possible: Vec<u32>,
+    /// `irq.active` (0: none).
+    active: u32,
+    /// `irq.resource_type`: an Extended IRQ descriptor (else a small IRQ).
+    extended: bool,
+    /// `irq.triggering` / `irq.polarity` from `_PRS`.
+    level: bool,
+    active_low: bool,
+    initialized: bool,
+}
+
+/// `acpi_link_list` and `acpi_isa_irq_penalty[]`.
+struct Links {
+    links: Vec<Link>,
+    isa_penalty: [u32; 16],
+}
+
+static LINKS: IrqSafeSpinLock<Links> = IrqSafeSpinLock::new(Links {
+    links: Vec::new(),
+    isa_penalty: ISA_PENALTY,
+});
+
+impl Links {
+    /// `acpi_irq_pci_sharing_penalty(irq)`.
+    fn sharing_penalty(&self, irq: u32) -> u32 {
+        let mut penalty = 0;
+        for link in &self.links {
+            if link.active != 0 && link.active == irq {
+                penalty += PIRQ_PENALTY_PCI_USING;
+            }
+            for &p in &link.possible {
+                if p == irq {
+                    penalty += PIRQ_PENALTY_PCI_POSSIBLE / link.possible.len() as u32;
+                }
+            }
+        }
+        penalty
+    }
+
+    /// `acpi_irq_get_penalty(irq)` (the SCI's own penalty is 0 for a
+    /// level, active-low SCI, which is the common case).
+    fn penalty(&self, irq: u32) -> u32 {
+        match self.isa_penalty.get(irq as usize) {
+            Some(&p) => p,
+            None => self.sharing_penalty(irq),
+        }
+    }
+}
+
+/// The IRQs one resource template offers (`acpi_pci_link_check_possible`:
+/// the first IRQ or Extended IRQ descriptor) with its sense and type.
+fn link_possible(
+    items: &[narf_aml::resource::ResourceItem],
+) -> Option<(Vec<u32>, bool, bool, bool)> {
+    items.iter().find_map(|item| match item {
+        narf_aml::resource::ResourceItem::Irq { mask, flags } => {
+            // Without the information byte: edge, active high.
+            let level = flags.is_some_and(|f| f & 0x01 == 0);
+            let active_low = flags.is_some_and(|f| f & 0x08 != 0);
+            let irqs = (0..16)
+                .filter(|i| mask & (1 << i) != 0)
+                .collect::<Vec<u32>>();
+            Some((irqs, false, level, active_low))
+        }
+        narf_aml::resource::ResourceItem::ExtendedIrq { flags, gsis } => {
+            Some((gsis.clone(), true, flags & 0x02 == 0, flags & 0x04 != 0))
+        }
+        _ => None,
+    })
+}
+
+/// `acpi_pci_link_set(link, irq)`'s `_SRS` buffer: one IRQ (with
+/// information byte) or Extended IRQ descriptor for `irq` with the link's
+/// sense, shared when level-triggered, then an End Tag.
+fn link_srs_buffer(link: &Link, irq: u32) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if link.extended {
+        // Large item 0x09, length 6: flags (consumer, HE, LL, shared),
+        // table length 1, the interrupt.
+        let flags = 0x01
+            | if link.level { 0 } else { 0x02 }
+            | if link.active_low { 0x04 } else { 0 }
+            | if link.level { 0x08 } else { 0 };
+        buf.extend_from_slice(&[0x89, 6, 0, flags, 1]);
+        buf.extend_from_slice(&irq.to_le_bytes());
+    } else {
+        // Small item IRQ with information byte (0x23): mask, then
+        // HE (bit 0), LL (bit 3), shared (bit 4).
+        let mask = 1u16.checked_shl(irq).unwrap_or(0);
+        let info = if link.level { 0 } else { 0x01 }
+            | if link.active_low { 0x08 } else { 0 }
+            | if link.level { 0x10 } else { 0 };
+        buf.extend_from_slice(&[0x23, mask as u8, (mask >> 8) as u8, info]);
+    }
+    // End Tag with a zero checksum (ACPICA accepts 0 as "no checksum").
+    buf.extend_from_slice(&[0x79, 0]);
+    buf
+}
+
+/// The current IRQ of a link (`acpi_pci_link_get_current`): 0 for none.
+fn link_current(ns: &impl Namespace, path: &str) -> u32 {
+    link_irq(ns, path).map_or(0, |irq| irq.gsi)
+}
+
+/// `acpi_pci_link_allocate(link)` for the link at `path` (added to
+/// `acpi_link_list` from its `_PRS` the first time): a current IRQ not in
+/// `_PRS` is forgotten; the current one, else the last possible, is the
+/// start, and (`acpi_irq_balance`, the IOAPIC default) the possible IRQ
+/// with the lowest penalty, searched from the end, wins; one with
+/// `PIRQ_PENALTY_ISA_ALWAYS` is `-ENODEV`. `acpi_pci_link_set` then runs
+/// `_SRS` and reads `_CRS` back, trusting the IRQ it set when the firmware
+/// reports another. Returns the link's IRQ with its `_PRS` sense.
+fn acpi_pci_link_allocate(ns: &impl Namespace, path: &str) -> Option<PciIrq> {
+    let mut links = LINKS.lock();
+    if !links.links.iter().any(|l| l.path == path) {
+        // acpi_pci_link_add: _PRS, then _CRS.
+        let Ok(Some(Value::Buffer(prs))) = ns.object(&alloc::format!("{path}._PRS")) else {
+            return None;
+        };
+        let items = narf_aml::resource::decode_resource_template(&prs).ok()?;
+        let (possible, extended, level, active_low) = link_possible(&items)?;
+        if possible.is_empty() {
+            return None;
+        }
+        let active = link_current(ns, path);
+        links.links.push(Link {
+            path: String::from(path),
+            possible,
+            active,
+            extended,
+            level,
+            active_low,
+            initialized: false,
+        });
+    }
+    let i = links.links.iter().position(|l| l.path == path)?;
+    let link = links.links[i].clone();
+    let sense = |irq: u32| PciIrq {
+        gsi: irq,
+        level: link.level,
+        active_low: link.active_low,
+    };
+    if link.initialized {
+        return (link.active != 0).then(|| sense(link.active));
+    }
+    let mut active = link.active;
+    if !link.possible.contains(&active) {
+        active = 0;
+    }
+    let mut irq = if active != 0 {
+        active
+    } else {
+        *link.possible.last()?
+    };
+    for &p in link.possible.iter().rev() {
+        if links.penalty(irq) > links.penalty(p) {
+            irq = p;
+        }
+    }
+    if links.penalty(irq) >= PIRQ_PENALTY_ISA_ALWAYS {
+        return None;
+    }
+    // acpi_pci_link_set: _SRS, _STA, _CRS read back.
+    let buffer = link_srs_buffer(&link, irq);
+    drop(links);
+    if ns.execute(&alloc::format!("{path}._SRS"), &[Value::Buffer(buffer)]) != Ok(true) {
+        return None;
+    }
+    // "BIOS reported IRQ %d, using IRQ %d": the IRQ set wins.
+    let _ = link_current(ns, path);
+    let mut links = LINKS.lock();
+    let l = links.links.iter_mut().find(|l| l.path == path)?;
+    l.active = irq;
+    l.initialized = true;
+    if (irq as usize) < 16 {
+        links.isa_penalty[irq as usize] += PIRQ_PENALTY_PCI_USING;
+    }
+    Some(sense(irq))
+}
+
+/// Forget every link (fixtures whose namespace ends).
+#[doc(hidden)]
+pub fn __test_reset_links() {
+    let mut links = LINKS.lock();
+    links.links.clear();
+    links.isa_penalty = ISA_PENALTY;
+}
+
 /// `acpi_pci_link_get_current` (`_CRS` of the link device): the current
-/// IRQ and its sense (`acpi_pci_link_check_current`). A link with no IRQ
-/// set up would need `acpi_pci_link_allocate` (`_PRS` + `_SRS`), which is
-/// not done here.
+/// IRQ and its sense (`acpi_pci_link_check_current`); a link without one
+/// is allocated from `_PRS` with `_SRS` ([`acpi_pci_link_allocate`]).
+fn link_irq_or_allocate(ns: &impl Namespace, link: &str) -> Option<PciIrq> {
+    link_irq(ns, link).or_else(|| acpi_pci_link_allocate(ns, link))
+}
+
+/// `acpi_pci_link_get_current` (`_CRS` of the link device): the current
+/// IRQ and its sense (`acpi_pci_link_check_current`).
 fn link_irq(ns: &impl Namespace, link: &str) -> Option<PciIrq> {
     let Ok(Some(Value::Buffer(crs))) = ns.object(&alloc::format!("{link}._CRS")) else {
         return None;
@@ -619,7 +848,7 @@ pub(crate) fn irq_lookup(
                         level: true,
                         active_low: true,
                     }),
-                    Some(link) => link_irq(ns, &link),
+                    Some(link) => link_irq_or_allocate(ns, &link),
                 };
             }
         }

@@ -1483,7 +1483,10 @@ pub fn acpi_target_system_state() -> u8;
 // narf_power::pci_acpi — drivers/acpi/pci_irq.c
 pub struct PciIrq { pub gsi: u32, pub level: bool, pub active_low: bool }
 pub fn acpi_pci_irq_lookup(endpoint: &Cap<BusDeviceCap, Write>, device: BusDevice,
-                           pin: u8) -> Option<PciIrq>;   // _PRT walk + link _CRS
+                           pin: u8) -> Option<PciIrq>;   // _PRT walk + link _CRS,
+    // else acpi_pci_link_allocate: _PRS, penalties (acpi_isa_irq_penalty,
+    // acpi_irq_pci_sharing_penalty), _SRS of an IRQ / Extended IRQ
+    // descriptor in the _PRS sense (shared when level), kept per link
 pub fn acpi_pm_start(state: u8);  pub fn acpi_pm_end();
 pub struct AcpiPmTransition;          // begin(state) .. Drop = acpi_pm_end
 pub struct PciDevPm;                    // struct pci_dev's PM fields
