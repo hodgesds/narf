@@ -2762,9 +2762,14 @@ impl NetIfaceSnapshot {
             crate::raw_sock::tx_protocol(frame.payload()),
             None,
         );
+        crate::sock_tstamp::tstamp_sched(&frame);
+        let tstamp = frame.tx_tstamp().cloned();
         let result = driver.try_xmit(q, frame, meta);
         if result != Err(crate::txq::TxRefusal::Busy) {
             record_tx_result_dev(self, len, result.is_ok());
+        }
+        if let (Ok(()), Some(tstamp)) = (result, tstamp) {
+            tstamp.tx_handed_off();
         }
         result
     }
@@ -2998,6 +3003,10 @@ impl NetIfaceSnapshot {
         if frame.tx_timing() != crate::TxTiming::default() && self.send_frame_context.is_none() {
             return Err(());
         }
+        if !bypass {
+            // `__dev_queue_xmit`: `SCM_TSTAMP_SCHED` before the qdisc.
+            crate::sock_tstamp::tstamp_sched(&frame);
+        }
         if let Some(driver) = self.tx_backpressure.clone() {
             let protocol = crate::raw_sock::tx_protocol(frame.payload());
             return if bypass {
@@ -3022,14 +3031,27 @@ impl NetIfaceSnapshot {
     /// The owned-frame send hook, or the copy hook when the interface has
     /// none.
     fn owned_hook(&self, frame: crate::Frame, meta: crate::TxMeta) -> Result<(), ()> {
-        if let Some((cookie, send)) = self.send_frame_context {
+        let tstamp = frame.tx_tstamp().cloned();
+        let result = if let Some((cookie, send)) = self.send_frame_context {
             send(cookie, frame, meta)
         } else {
             match self.send_frame {
                 Some(send_frame) => send_frame(frame, meta),
                 None => self.driver_send.call(frame.payload(), meta),
             }
+        };
+        // The driver's `skb_tx_timestamp`, for a hook that did not make it.
+        if let (Ok(()), Some(tstamp)) = (result, tstamp) {
+            tstamp.tx_handed_off();
         }
+        result
+    }
+    /// Whether the owned-frame hook takes [`crate::TxTiming`] (a hardware
+    /// timestamp cookie, a launch time): [`Self::xmit_frame`] refuses a timed
+    /// frame otherwise.
+    #[must_use]
+    pub fn takes_tx_timing(&self) -> bool {
+        self.send_frame_context.is_some()
     }
     /// `dev->type`: `ARPHRD_LOOPBACK` for `lo`, `ARPHRD_ETHER` otherwise.
     #[must_use]
@@ -3308,7 +3330,14 @@ impl NetIfaceSnapshot {
                     }
                     Err(crate::txq::TxRefusal::Dropped) => (false, None),
                 },
-                TxSkb::Owned(frame) => match driver.try_xmit_requeue(q, frame, meta) {
+                TxSkb::Owned(frame) => match {
+                    // The driver's `skb_tx_timestamp`, for one that did not
+                    // make it.
+                    let tstamp = frame.tx_tstamp().cloned();
+                    driver
+                        .try_xmit_requeue(q, frame, meta)
+                        .inspect(|()| tstamp.iter().for_each(|t| t.tx_handed_off()))
+                } {
                     Ok(()) => (true, None),
                     Err((crate::txq::TxRefusal::Busy, Some(frame))) => (false, Some(frame)),
                     Err((_, frame)) => {
@@ -3413,11 +3442,17 @@ impl NetIfaceSnapshot {
             }
             Some(_) if driver.tx_uses_picked_queue() => match skb {
                 TxSkb::Lent(bytes) => driver.try_xmit_copy(q, bytes, meta, None).map_err(drop),
-                TxSkb::Owned(frame) => driver.try_xmit_requeue(q, frame, meta).map_err(|(_, f)| {
-                    if let Some(f) = f {
-                        self.tx_return(f);
-                    }
-                }),
+                TxSkb::Owned(frame) => {
+                    let tstamp = frame.tx_tstamp().cloned();
+                    driver
+                        .try_xmit_requeue(q, frame, meta)
+                        .map(|()| tstamp.iter().for_each(|t| t.tx_handed_off()))
+                        .map_err(|(_, f)| {
+                            if let Some(f) = f {
+                                self.tx_return(f);
+                            }
+                        })
+                }
             },
             _ => match skb {
                 TxSkb::Lent(bytes) => self.driver_send.call(bytes, meta),
@@ -3465,8 +3500,12 @@ impl NetIfaceSnapshot {
         let sender = origin.as_ref().and_then(alloc::sync::Weak::upgrade);
         crate::raw_sock::dev_queue_xmit_nit(self, frame.payload(), protocol, sender.as_deref());
         let len = frame.len() as usize;
+        let tstamp = frame.tx_tstamp().cloned();
         match driver.try_xmit_requeue(queue, frame, meta) {
             Ok(()) => {
+                if let Some(tstamp) = tstamp {
+                    tstamp.tx_handed_off();
+                }
                 record_tx_result_dev(self, len, true);
                 crate::txq::QdiscXmit::Sent
             }

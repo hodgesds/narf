@@ -392,6 +392,18 @@ fn xmit_ipv6(
     traffic_class: u8,
     info: crate::iface::TxSkbInfo,
 ) -> Result<(), ()> {
+    xmit_ipv6_tstamped(iface, spec, traffic_class, info, None)
+}
+
+/// [`xmit_ipv6`] with the packet's `SO_TIMESTAMPING` request, which the
+/// frame carries ([`crate::sock_tstamp::xmit_buf_tstamped`]).
+fn xmit_ipv6_tstamped(
+    iface: &crate::iface::NetIfaceSnapshot,
+    spec: Ipv6FrameSpec<'_>,
+    traffic_class: u8,
+    info: crate::iface::TxSkbInfo,
+    tstamp: Option<&crate::sock_tstamp::TxReq>,
+) -> Result<(), ()> {
     let len = ETH_HDR_LEN + IPV6_HDR_LEN + spec.body.len();
     let (sport, dport) = if spec.next_header == NEXT_HEADER_UDP && spec.body.len() >= 4 {
         (
@@ -406,7 +418,7 @@ fn xmit_ipv6(
     let mut frame = iface.tx_buf(len, &probe, info);
     build_frame_into(&mut frame, spec);
     apply_tclass(&mut frame, traffic_class);
-    frame.xmit(iface, crate::TxMeta::plain(), info)
+    crate::sock_tstamp::xmit_buf_tstamped(iface, frame, crate::TxMeta::plain(), info, tstamp)
 }
 
 pub fn build_frame(out: &mut Vec<u8>, spec: Ipv6FrameSpec<'_>) -> usize {
@@ -479,6 +491,8 @@ struct PendingUdp6 {
     mtu: u32,
     may_fragment: bool,
     priority: u32,
+    /// The datagram's `SO_TIMESTAMPING` request, on its first segment.
+    tstamp: Option<crate::sock_tstamp::TxReq>,
 }
 
 const MAX_PENDING_UDP6_PACKETS: usize = 256;
@@ -545,6 +559,7 @@ pub fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16], m
             packet.mtu,
             packet.may_fragment,
             packet.priority,
+            packet.tstamp.as_ref(),
         );
     }
     for packet in ready_icmp6 {
@@ -584,6 +599,7 @@ pub fn __pending_udp6_test_insert(net_ns_id: u64, iface: &str, neighbor: [u8; 16
         mtu: 1280,
         may_fragment: false,
         priority: 0,
+        tstamp: None,
     })
     .is_ok()
 }
@@ -681,6 +697,44 @@ pub fn send_udp(
     mtu_discover: u32,
     dontfrag: bool,
     tx: Udp6TxOpts,
+) -> Result<usize, Udp6SendError> {
+    send_udp_tstamped(
+        net_ns_id,
+        source,
+        source_port,
+        destination,
+        destination_port,
+        payload,
+        bound_ifindex,
+        hop_limit,
+        traffic_class,
+        socket_mtu,
+        mtu_discover,
+        dontfrag,
+        tx,
+        None,
+    )
+}
+
+/// [`send_udp`] with the datagram's `SO_TIMESTAMPING` request (`ip6_setup_cork`
+/// → `cork->base.tx_flags`, the key `__ip6_append_data` took): it rides the
+/// datagram's first skb — its first fragment, its first GSO segment.
+#[allow(clippy::too_many_arguments)]
+pub fn send_udp_tstamped(
+    net_ns_id: u64,
+    source: Option<[u8; 16]>,
+    source_port: u16,
+    destination: [u8; 16],
+    destination_port: u16,
+    payload: &[u8],
+    bound_ifindex: u32,
+    hop_limit: u8,
+    traffic_class: u8,
+    socket_mtu: Option<u32>,
+    mtu_discover: u32,
+    dontfrag: bool,
+    tx: Udp6TxOpts,
+    tstamp: Option<crate::sock_tstamp::TxReq>,
 ) -> Result<usize, Udp6SendError> {
     let scoped_iface = if bound_ifindex == 0 {
         None
@@ -783,7 +837,7 @@ pub fn send_udp(
     {
         mac
     } else {
-        for udp in udps {
+        for (i, udp) in udps.into_iter().enumerate() {
             queue_udp6(PendingUdp6 {
                 net_ns_id,
                 iface: iface_name.clone(),
@@ -796,12 +850,14 @@ pub fn send_udp(
                 mtu: path_mtu,
                 may_fragment,
                 priority: tx.priority,
+                tstamp: tstamp.clone().filter(|_| i == 0),
             })?;
         }
         start_neighbor_resolution(net_ns_id, &iface_name, source, neighbor_ip);
         return Ok(payload.len());
     };
 
+    let mut tstamp = tstamp.as_ref();
     for udp in &udps {
         emit_udp6(
             &iface,
@@ -814,6 +870,7 @@ pub fn send_udp(
             path_mtu,
             may_fragment,
             tx.priority,
+            tstamp.take(),
         )?;
     }
     Ok(payload.len())
@@ -843,13 +900,14 @@ fn emit_udp6(
     mtu: u32,
     may_fragment: bool,
     priority: u32,
+    mut tstamp: Option<&crate::sock_tstamp::TxReq>,
 ) -> Result<(), Udp6SendError> {
     let info = crate::iface::TxSkbInfo {
         priority,
         rx_queue: None,
     };
     if IPV6_HDR_LEN + udp.len() <= mtu as usize {
-        return xmit_ipv6(
+        return xmit_ipv6_tstamped(
             iface,
             Ipv6FrameSpec {
                 src_mac: iface.mac,
@@ -862,6 +920,7 @@ fn emit_udp6(
             },
             traffic_class,
             info,
+            tstamp,
         )
         .map_err(|_| Udp6SendError::DeviceFailure);
     }
@@ -884,9 +943,14 @@ fn emit_udp6(
             },
         );
         apply_tclass(&mut frame, traffic_class);
-        iface
-            .xmit_meta_info(&frame, crate::TxMeta::plain(), info)
-            .map_err(|_| Udp6SendError::DeviceFailure)?;
+        crate::sock_tstamp::xmit_tstamped(
+            iface,
+            &frame,
+            crate::TxMeta::plain(),
+            info,
+            tstamp.take(),
+        )
+        .map_err(|_| Udp6SendError::DeviceFailure)?;
     }
     Ok(())
 }

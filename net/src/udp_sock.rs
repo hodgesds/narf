@@ -104,6 +104,10 @@ pub struct UdpOptions {
     /// `__ip_make_skb`), copied to every fragment (`ip_copy_metadata`) and
     /// GSO segment.
     pub priority: u32,
+    /// The datagram's `SO_TIMESTAMPING` request (`ip_setup_cork` →
+    /// `cork->tx_flags`, the key `__ip_append_data` took). Linux puts it on
+    /// the datagram's first skb: the first fragment, the first GSO segment.
+    pub tstamp: Option<crate::sock_tstamp::TxReq>,
 }
 
 impl Default for UdpOptions {
@@ -123,6 +127,7 @@ impl Default for UdpOptions {
             gso_size: 0,
             no_check_tx: false,
             priority: 0,
+            tstamp: None,
         }
     }
 }
@@ -412,6 +417,8 @@ struct PendingUdp4 {
     frame: Vec<u8>,
     /// `skb->priority`.
     priority: u32,
+    /// The datagram's timestamp request, on its first frame.
+    tstamp: Option<crate::sock_tstamp::TxReq>,
 }
 
 const MAX_PENDING_UDP4_PACKETS: usize = 256;
@@ -461,7 +468,13 @@ pub(crate) fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8;
             priority: packet.priority,
             rx_queue: None,
         };
-        let _ = iface.xmit_meta_info(&packet.frame, crate::TxMeta::plain(), info);
+        let _ = crate::sock_tstamp::xmit_tstamped(
+            &iface,
+            &packet.frame,
+            crate::TxMeta::plain(),
+            info,
+            packet.tstamp.as_ref(),
+        );
     }
 }
 
@@ -880,8 +893,11 @@ fn udp_send_inner(
         }
         return Ok(payload.len());
     }
-    if let Some(f) = pooled {
+    if let Some(mut f) = pooled {
         if !crate::ip_output::needs_fragment(f.payload(), ETH_HDR_LEN, mtu) {
+            if let Some(req) = &options.tstamp {
+                crate::sock_tstamp::attach_tstamp(&iface, &mut f, req);
+            }
             return match iface.xmit_frame_info(f, crate::TxMeta::plain(), info) {
                 Ok(()) => Ok(payload.len()),
                 Err(()) => Err(UdpError::NoInterface),
@@ -925,12 +941,14 @@ fn udp_send_inner(
         queue_udp4(
             frames
                 .into_iter()
-                .map(|frame| PendingUdp4 {
+                .enumerate()
+                .map(|(i, frame)| PendingUdp4 {
                     net_ns_id,
                     iface: iface.name.clone(),
                     neighbor,
                     frame,
                     priority: options.priority,
+                    tstamp: options.tstamp.clone().filter(|_| i == 0),
                 })
                 .collect(),
         )?;
@@ -949,6 +967,8 @@ fn udp_send_inner(
         }
         return Ok(payload.len());
     }
+    // The timestamp request rides the datagram's first frame.
+    let mut tstamp = options.tstamp.as_ref();
     for frame in &out_frames {
         match crate::ip_output::ip_finish_output(
             net_ns_id,
@@ -956,7 +976,15 @@ fn udp_send_inner(
             ETH_HDR_LEN,
             mtu,
             ignore_df,
-            |f| iface.xmit_meta_info(f, crate::TxMeta::plain(), info),
+            |f| {
+                crate::sock_tstamp::xmit_tstamped(
+                    &iface,
+                    f,
+                    crate::TxMeta::plain(),
+                    info,
+                    tstamp.take(),
+                )
+            },
         ) {
             Ok(()) => {}
             Err(crate::ip_output::OutputError::MsgSize) => return Err(UdpError::MsgTooLong),

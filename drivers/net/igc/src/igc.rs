@@ -1248,12 +1248,18 @@ impl Igc {
     }
     /// The launch-time / timestamp options of a frame for ring `q`:
     /// everything else `submit_frame_on` decides before the frame is posted.
+    /// The descriptor options for a frame on ring `q`, and whether its
+    /// hardware timestamp was taken. `igc_xmit_frame_ring`: with
+    /// `IGC_RING_FLAG_TX_HWTSTAMP` and `SKBTX_HW_TSTAMP`,
+    /// `igc_request_tx_tstamp` claims a timestamp register; a frame that
+    /// finds none free, or TX timestamping off, still leaves, unstamped
+    /// (`tx_hwtstamp_skipped` counts the busy case).
     fn tx_options(
         &self,
         q: usize,
         backpressure: bool,
         timing: narf_net::TxTiming,
-    ) -> Result<crate::queue::TxOptions, IgcError> {
+    ) -> Result<(crate::queue::TxOptions, bool), IgcError> {
         let mut options = crate::queue::TxOptions {
             backpressure,
             ..Default::default()
@@ -1265,16 +1271,21 @@ impl Igc {
             };
             options.launch = Some(self.schedule.lock().launch(q, time, now)?);
         }
+        let mut stamped = false;
         if let Some(cookie) = timing.timestamp_cookie {
-            options.command = self
+            if let Ok(command) = self
                 .ptp
                 .lock()
-                .reserve(q, cookie, narf_time::monotonic_ns())?;
-            // The timestamp is collected by maintenance, which now runs on
-            // its fast clock until it is delivered.
-            self.kick_maintenance();
+                .reserve(q, cookie, narf_time::monotonic_ns())
+            {
+                options.command = command;
+                stamped = true;
+                // The timestamp is collected by maintenance, which now runs
+                // on its fast clock until it is delivered.
+                self.kick_maintenance();
+            }
         }
-        Ok(options)
+        Ok((options, stamped))
     }
     fn submit_frame_on(
         &self,
@@ -1322,21 +1333,16 @@ impl Igc {
                 return Err((error, None));
             }
         };
-        let options = match self.tx_options(q, queue.is_some(), timing) {
+        let (options, stamped) = match self.tx_options(q, queue.is_some(), timing) {
             Ok(options) => options,
             Err(error) => {
                 self.give_back(frame);
                 return Err((error, None));
             }
         };
-        // The reserved cookie is delivered (or failed) by maintenance after
-        // the frame completes: the request outlives the frame.
-        if let Some(tstamp) = frame
-            .tx_tstamp()
-            .filter(|_| timing.timestamp_cookie.is_some())
-        {
-            tstamp.keep();
-        }
+        // This reference keeps the request alive across the post, however
+        // fast the frame completes.
+        let tstamp = frame.tx_tstamp().cloned();
         let result = match self.queues.get(q) {
             Some(queue) => {
                 queue.post_options_requeue(&self.hw, q, frame, meta, self.mtu(), options)
@@ -1346,12 +1352,29 @@ impl Igc {
                 Err((IgcError::QueueTooSmall, None))
             }
         };
-        if let Err((error, _)) = &result {
-            if timing.timestamp_cookie.is_some() {
-                self.ptp.lock().pending[q] = None;
+        match &result {
+            Err((error, _)) => {
+                if stamped {
+                    self.ptp.lock().pending[q] = None;
+                }
+                if *error != IgcError::TxBusy {
+                    self.queues.note_tx_rejected(q);
+                }
             }
-            if *error != IgcError::TxBusy {
-                self.queues.note_tx_rejected(q);
+            Ok(()) => {
+                if let Some(tstamp) = tstamp {
+                    if stamped {
+                        // `skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS`:
+                        // maintenance delivers (or fails) the reserved cookie
+                        // after the frame completes, so the request outlives
+                        // the frame.
+                        tstamp.set_in_progress();
+                        tstamp.keep();
+                    }
+                    // `igc_tx_map`: `skb_tx_timestamp(skb)` once the
+                    // descriptors are written.
+                    tstamp.skb_tx_timestamp();
+                }
             }
         }
         result

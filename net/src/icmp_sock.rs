@@ -99,6 +99,10 @@ pub struct EchoRxMeta {
     pub tos: u8,
     pub ifindex: u32,
     pub dst: [u8; 4],
+    /// `skb->tstamp` (CLOCK_REALTIME nanoseconds) and the driver's
+    /// `skb_hwtstamps`, set when the reply is queued (`sock_recv_cmsgs`).
+    pub tstamp_ns: i64,
+    pub hwtstamp_ns: Option<u64>,
 }
 
 /// The per-send routing inputs `ping_v4_sendmsg` takes from the socket.
@@ -349,6 +353,23 @@ pub fn icmp_echo_send_with(
     inet_id: Option<&core::sync::atomic::AtomicU16>,
     opts: EchoSendOpts,
 ) -> Result<(), IcmpError2> {
+    icmp_echo_send_tstamped(sock, target, seq, payload, pmtudisc, inet_id, opts, None)
+}
+
+/// [`icmp_echo_send_with`] with the request's `SO_TIMESTAMPING` request
+/// (`ip_setup_cork` → `cork->tx_flags`, the key `__ip_append_data` took),
+/// which rides its first fragment.
+#[allow(clippy::too_many_arguments)]
+pub fn icmp_echo_send_tstamped(
+    sock: &Arc<IcmpEchoSocket>,
+    target: [u8; 4],
+    seq: u16,
+    payload: &[u8],
+    pmtudisc: i32,
+    inet_id: Option<&core::sync::atomic::AtomicU16>,
+    opts: EchoSendOpts,
+    tstamp: Option<crate::sock_tstamp::TxReq>,
+) -> Result<(), IcmpError2> {
     // `ping_v4_sendmsg`: `len > 0xFFFF` → -EMSGSIZE before any routing work;
     // `len` is the whole ICMP message, echo header included.
     let icmp_len = 8 + payload.len(); // 8-byte ICMP echo header
@@ -488,16 +509,26 @@ pub fn icmp_echo_send_with(
         let ignore_df = crate::ip_output::ip_sk_ignore_df(pmtudisc);
         let len = frame.len();
         let on_device = (opts.oif != 0).then(|| iface.name.clone());
+        let tstamp = tstamp.clone();
         let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {
                 frame[..6].copy_from_slice(&mac);
+                let mut tstamp = tstamp.as_ref();
                 let _ = crate::ip_output::ip_finish_output(
                     net_ns_id,
                     &frame,
                     ETH_HDR_LEN,
                     mtu,
                     ignore_df,
-                    |f| iface.xmit_meta_info(f, crate::TxMeta::plain(), info),
+                    |f| {
+                        crate::sock_tstamp::xmit_tstamped(
+                            &iface,
+                            f,
+                            crate::TxMeta::plain(),
+                            info,
+                            tstamp.take(),
+                        )
+                    },
                 );
             }
         });
@@ -508,20 +539,35 @@ pub fn icmp_echo_send_with(
         return Ok(());
     }
     // `ip_finish_output`: a request that fits leaves as it was built (a
-    // pool frame owned); a larger one is fragmented from memory.
+    // pool frame owned); a larger one is fragmented from memory. The
+    // timestamp request rides the first fragment.
     let sent = if !crate::ip_output::needs_fragment(&frame, ETH_HDR_LEN, mtu) {
-        frame
-            .xmit(&iface, crate::TxMeta::plain(), info)
-            .map_err(|()| crate::ip_output::OutputError::Output)
+        crate::sock_tstamp::xmit_buf_tstamped(
+            &iface,
+            frame,
+            crate::TxMeta::plain(),
+            info,
+            tstamp.as_ref(),
+        )
+        .map_err(|()| crate::ip_output::OutputError::Output)
     } else {
         let frame = frame.into_vec(&iface);
+        let mut tstamp = tstamp.as_ref();
         crate::ip_output::ip_finish_output(
             sock.net_ns_id,
             &frame,
             ETH_HDR_LEN,
             mtu,
             crate::ip_output::ip_sk_ignore_df(pmtudisc),
-            |f| iface.xmit_meta_info(f, crate::TxMeta::plain(), info),
+            |f| {
+                crate::sock_tstamp::xmit_tstamped(
+                    &iface,
+                    f,
+                    crate::TxMeta::plain(),
+                    info,
+                    tstamp.take(),
+                )
+            },
         )
     };
     if let Err(e) = sent {
@@ -910,7 +956,11 @@ fn handle_echo_reply(net_ns_id: u64, _src_ip: [u8; 4], icmp_body: &[u8], meta: E
             if entry.seq == seq && entry.reply.is_none() {
                 entry.reply = payload.take();
                 entry.recv_ns = recv_ns;
-                entry.rx = Some(meta);
+                entry.rx = Some(EchoRxMeta {
+                    tstamp_ns: crate::sock_tstamp::now_real_ns(),
+                    hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),
+                    ..meta
+                });
                 delivered = true;
                 break;
             }
