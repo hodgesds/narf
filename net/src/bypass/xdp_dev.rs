@@ -882,6 +882,45 @@ pub fn xdpf_clone(xdpf: &XdpFrameBuf) -> Option<XdpFrameBuf> {
     })
 }
 
+/// An owned `xdp_frame` holding a copy of a frame a driver lent
+/// (`xdp_convert_zc_to_xdp_frame`'s shape: a fresh order-0 page, the data
+/// after `XDP_PACKET_HEADROOM`, frags linearised), for a driver whose receive
+/// buffer cannot become an `xdp_frame` in place. `None` when the frame does
+/// not fit the page or no page is free.
+pub fn xdp_frame_copy(frame: &XdpFrame<'_>, dev_rx: u32) -> Option<XdpFrameBuf> {
+    const HEADROOM: usize = 256;
+    let len = frame.len();
+    if HEADROOM + len > SKB_WITH_OVERHEAD_PAGE {
+        return None;
+    }
+    let page = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0).ok()?;
+    let base = page.cpu_mut_ptr_at::<u8>(0);
+    let mut at = HEADROOM;
+    for part in core::iter::once(frame.data).chain(frame.frags().iter().copied()) {
+        // SAFETY: `HEADROOM + len` bytes fit the fresh page, which nothing
+        // else references.
+        unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), base.add(at), part.len()) };
+        at += part.len();
+    }
+    let data = XdpFrameSeg {
+        cpu: base as usize + HEADROOM,
+        dma: page.dma_addr().raw() + HEADROOM as u64,
+        len: len as u32,
+    };
+    // SAFETY: the data and its headroom lie in `page`, which the frame owns.
+    Some(unsafe {
+        XdpFrameBuf::from_clone(
+            data,
+            (HEADROOM - super::xdp_buff::XDP_FRAME_SIZE) as u32,
+            0,
+            4096,
+            XdpMemType::PageOrder0,
+            dev_rx,
+            alloc::boxed::Box::new(page),
+        )
+    })
+}
+
 /// `dev_map_enqueue_multi`'s frame hand-out over the targets
 /// [`xdp_do_redirect_multi`] kept: every target but the last gets a clone
 /// (`dev_map_enqueue_clone`: `-EOPNOTSUPP` for a frame with frags, which

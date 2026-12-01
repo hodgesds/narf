@@ -62,6 +62,10 @@ pub const ACT_TX: i64 = 3;
 pub const ACT_REDIRECT: i64 = 4;
 pub const ACT_REDIRECT_CPU: i64 = 5;
 pub const ACT_BROADCAST: i64 = 6;
+/// A cpumap redirect the kernel already completed: a copy of the module's
+/// frame went to the CPU's cpumap queue (`cpu_map_enqueue`); bits 32..63
+/// carry the positive errno, 0 for success.
+pub const ACT_REDIRECT_CPU_DONE: i64 = 8;
 /// An XSK map redirect the kernel already completed on the module's buffer
 /// (`__xsk_map_redirect` → `xsk_rcv`, copy mode): bits 32..63 carry the
 /// positive errno, 0 for success.
@@ -357,6 +361,20 @@ pub unsafe fn xdp_run(owner: u64, h: u64, hard: &mut [u8], rec: &mut [u64]) -> i
         }
         _ => None,
     };
+    // A cpumap redirect: the module lends its buffer, so the frame the CPU's
+    // thread gets is a copy.
+    let cpumap = match act {
+        XdpAction::RedirectCpu { cpu } => {
+            let dev_rx = narf_net::iface::ifindex_of(&iface).unwrap_or(0);
+            let r = xb.check_convert_to_frame().and_then(|()| {
+                classifier::xdp_frame_copy(&xb.as_frame(), dev_rx)
+                    .ok_or(-12)
+                    .and_then(|f| classifier::cpu_map_enqueue(cpu, f))
+            });
+            Some(r.err().map_or(0, |e| i64::from(e.unsigned_abs())))
+        }
+        _ => None,
+    };
     rec[0] = xb.data as u64;
     rec[1] = xb.data_end as u64;
     rec[5] = xb.data_meta as u64;
@@ -366,9 +384,10 @@ pub unsafe fn xdp_run(owner: u64, h: u64, hard: &mut [u8], rec: &mut [u64]) -> i
     for (i, f) in xb.frags.frags.iter().enumerate() {
         rec[RUN_HDR_WORDS + i * RUN_FRAG_WORDS + 2] = u64::from(f.size);
     }
-    match xsk {
-        Some(errno) => ACT_REDIRECT_XSK | (errno << 32),
-        None => encode_action(act),
+    match (xsk, cpumap) {
+        (Some(errno), _) => ACT_REDIRECT_XSK | (errno << 32),
+        (_, Some(errno)) => ACT_REDIRECT_CPU_DONE | (errno << 32),
+        _ => encode_action(act),
     }
 }
 

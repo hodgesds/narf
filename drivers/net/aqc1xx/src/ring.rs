@@ -1493,15 +1493,27 @@ impl AqRing {
                 }
                 None
             }
-            XdpAction::RedirectCpu { .. } => {
-                if !converts {
-                    self.stats.rx.xdp_aborted += 1;
-                    return None;
+            XdpAction::RedirectCpu { cpu } => {
+                // __xdp_do_redirect_frame: xdp_convert_buff_to_frame
+                // (-EOVERFLOW), then cpu_map_enqueue — the frame and its
+                // pages go to CPU `cpu`, whose cpumap thread builds the skb
+                // (`__xdp_build_skb_from_frame`: no driver fields).
+                let info = XdpFrameInfo {
+                    dev_rx: narf_net::iface::ifindex_of(ctx.iface).unwrap_or(0),
+                    ..info
+                };
+                let r = if converts {
+                    frame
+                        .into_xdp_frame(info)
+                        .and_then(|f| classifier::cpu_map_enqueue(cpu, f))
+                } else {
+                    Err(-75)
+                };
+                match r {
+                    Ok(()) => self.stats.rx.xdp_redirect += 1,
+                    Err(_) => self.stats.rx.xdp_aborted += 1,
                 }
-                // cpu_map_enqueue: the CPU's stack builds its own skb.
-                self.stats.rx.xdp_redirect += 1;
-                frame.meta = narf_net::RxMeta::default();
-                Some((frame, false))
+                None
             }
             XdpAction::Broadcast => {
                 let mut ports = [0u32; classifier::MAX_XDP_BROADCAST_PORTS];

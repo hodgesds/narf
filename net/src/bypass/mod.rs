@@ -101,6 +101,7 @@
 //! - `linux/Documentation/networking/af_xdp.rst` — overall model.
 
 pub mod classifier;
+pub mod cpumap;
 pub mod daemon_attach;
 pub mod poll_mode;
 pub mod umem;

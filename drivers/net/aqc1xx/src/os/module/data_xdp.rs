@@ -256,6 +256,17 @@ pub mod bypass {
                 )
             })
         }
+        /// `cpu_map_enqueue`: the kernel already queued a copy of the frame
+        /// inside `narf_xdp_run` (verdict 8, `cpu` its result); the module's
+        /// own frame goes back here.
+        pub fn cpu_map_enqueue(cpu: u32, xdpf: XdpFrameBuf) -> Result<(), i32> {
+            drop(xdpf);
+            if cpu == 0 {
+                Ok(())
+            } else {
+                Err(-(cpu as i32))
+            }
+        }
         /// `__xsk_map_redirect` → `xsk_rcv`: the kernel already ran it on
         /// the module's buffer inside `narf_xdp_run` (the frame is copied
         /// while the module lends it); this reports that result.
@@ -288,6 +299,8 @@ pub mod bypass {
                 ffi::ACT_REDIRECT_CPU => XdpAction::RedirectCpu { cpu: target },
                 ffi::ACT_BROADCAST => XdpAction::Broadcast,
                 ffi::ACT_REDIRECT_XSK => XdpAction::RedirectXsk { id: target },
+                // `cpu` carries the result of the enqueue the kernel made.
+                ffi::ACT_REDIRECT_CPU_DONE => XdpAction::RedirectCpu { cpu: target },
                 _ => XdpAction::Aborted,
             }
         }

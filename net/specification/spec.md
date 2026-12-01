@@ -473,6 +473,17 @@ carry it for the slice entry. `XdpDevice::xdp_rx_metadata_features()`
 program's device: `dev_xdp_install` refuses it on another device ("Program
 bound to different device") and in generic mode (`-EINVAL`).
 
+**cpumap (`bypass::cpumap`).** `cpu_map_enqueue(cpu, XdpFrameBuf)` is a
+native driver's cpumap redirect: the frame (`-EINVAL` for a CPU past the
+online ones) joins CPU `cpu`'s queue (`CPU_MAP_QSIZE` frames; a full queue
+returns the frame and counts a drop), and that CPU's cpumap thread — a
+normal-class task bound to the CPU — builds the skb from the frame
+(`__xdp_build_skb_from_frame`: the receiving device, no checksum verdict,
+RX hash, RX queue, VLAN tag or timestamp; the metadata is not carried) and
+passes it to the stack. `xdp_frame_copy` builds an owned frame from a lent
+one for a driver whose buffers have no XDP headroom. A generic program's
+cpumap redirect still continues on the local stack with the skb's fields.
+
 **XSK map (`bypass::xsk`).** An XSK map slot names an AF_XDP socket by its
 map id (`xsk_map_id`, resolved by `xsk_by_id` while the socket is open);
 `XdpAction::RedirectXsk { id }` is `XDP_REDIRECT` into one, and the receiver

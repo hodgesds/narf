@@ -426,9 +426,11 @@ pub trait XdpProgram: Send + Sync + 'static {
 
 // ── Native XDP devices, attach modes, redirect (`xdp_dev`) ──────────
 
+pub use super::cpumap::cpu_map_enqueue;
 pub use super::xdp_buff::{
     NoFrags, XdpBuff, XdpFrag, XdpFragOps, XdpFrags, XdpFrame, XdpMetaVal, XdpRxMeta,
 };
+pub use super::xdp_dev::xdp_frame_copy;
 pub use super::xdp_dev::{
     dev_change_xdp_fd, dev_xdp_attach_link, dev_xdp_detach_link, dev_xdp_mode, dev_xdp_prog,
     dev_xdp_prog_count, dev_xdp_prog_id, register_xdp_device, rtnl_xdp_attached, same_prog,

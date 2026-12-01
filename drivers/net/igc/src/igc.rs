@@ -2481,7 +2481,10 @@ fn rx_napi_poll(
             }
             let timestamp = frame.rx_meta().timestamp_ns;
             match action {
-                XdpAction::Pass | XdpAction::RedirectCpu { .. } => {
+                // A generic program's cpumap redirect keeps the skb (and its
+                // fields), delivered here: NARF's stack does not steer it.
+                XdpAction::Pass => batch.receive(frame.payload_mut(), timestamp),
+                XdpAction::RedirectCpu { .. } if xdp.is_none() => {
                     batch.receive(frame.payload_mut(), timestamp)
                 }
                 _ => native_redirect(
@@ -2791,6 +2794,18 @@ pub(crate) fn native_redirect(
 ) {
     use narf_net::bypass::classifier::{self, XdpAction};
     match action {
+        // cpu_map_enqueue of the converted frame: the CPU's cpumap thread
+        // builds the skb without the driver's fields. NARF's igc buffers have
+        // no XDP headroom to convert in place, so the xdp_frame is a copy.
+        XdpAction::RedirectCpu { cpu } if native => {
+            let dev_rx = narf_net::iface::ifindex_of(name).unwrap_or(0);
+            let queued = classifier::xdp_frame_copy(&classifier::XdpFrame::linear(bytes), dev_rx)
+                .ok_or(-12)
+                .and_then(|f| classifier::cpu_map_enqueue(cpu, f));
+            if queued.is_err() {
+                classifier::count_xdp_tx_drop();
+            }
+        }
         XdpAction::Pass | XdpAction::RedirectCpu { .. } => {
             narf_net::iface::on_native_rx_timestamped(name, bytes, timestamp)
         }

@@ -547,3 +547,78 @@ kernel_test_in!(
     "drivers/net/aqc113",
     smoke_aqc_w5_xdp2_xsk_redirect_copies_into_umem
 );
+
+// ── cpumap ──────────────────────────────────────────────────────────
+
+/// XDP_REDIRECT into a cpumap on Atlantic: `xdp_convert_buff_to_frame` +
+/// `cpu_map_enqueue` — the frame and its RX page reference go to the CPU's
+/// queue (`xdp_redirect`), and that CPU's thread builds the skb
+/// (`__xdp_build_skb_from_frame`) and returns the frame, which releases the
+/// page. A CPU past the online ones is `-EINVAL` (`xdp_aborted`).
+fn smoke_aqc_w5_xdp2_cpumap_enqueues_frame() -> TestResult {
+    use narf_net::bypass::cpumap;
+    cpumap::__set_inline_for_test(true);
+    let name = narf_net::iface::register("aqw5cm%d", [0x02, 0, 0, 0, 0x7c, 1], refuse_send);
+    let result = (|| {
+        let mut hw = b0_hw();
+        let mut run = |cpu: u32| {
+            let prog = ActProg::new(XdpAction::RedirectCpu { cpu }, false);
+            let mut r = xdp_rx_ring(8, Some(as_prog(&prog)))?;
+            if !receive_singles(&mut r, &mut hw, 1, 64) {
+                return None;
+            }
+            let mut out = Vec::new();
+            let mut xout = AqXdpOut::default();
+            let mut ctx = crate::ring::AqXdpCtx {
+                iface: &name,
+                tx: None,
+                ops: crate::w3_xdp_tests::ops(),
+                mirror_all: false,
+                mirror_queues: 0,
+                out: &mut xout,
+            };
+            let mut wd = 0;
+            let _ = r.rx_clean_ts(
+                0,
+                &mut wd,
+                64,
+                true,
+                0,
+                &mut out,
+                None,
+                Some(&mut ctx),
+                Some(&mut hw),
+            );
+            Some(r)
+        };
+        let before = cpumap::__queued(0);
+        let Some(r) = run(0) else {
+            return TestResult::Fail("ring setup failed");
+        };
+        let queued = cpumap::__queued(0) - before;
+        let held = r.rxdata[0].page_ref_count();
+        let ran = cpumap::__drain_for_test(0);
+        let back = r.rxdata[0].page_ref_count();
+        if r.stats.rx.xdp_redirect != 1 || queued != 1 || held != 2 {
+            return TestResult::Fail("the frame did not go to CPU 0's queue with its page");
+        }
+        if ran < 1 || back != 1 {
+            return TestResult::Fail("the cpumap thread did not return the frame");
+        }
+        let Some(bad) = run(4095) else {
+            return TestResult::Fail("ring setup failed");
+        };
+        if bad.stats.rx.xdp_aborted != 1 || bad.rxdata[0].page_ref_count() != 1 {
+            return TestResult::Fail("an offline CPU was not -EINVAL");
+        }
+        TestResult::Pass
+    })();
+    let _ = cpumap::__drain_for_test(0);
+    cpumap::__set_inline_for_test(false);
+    let _ = narf_net::iface::unregister(&name);
+    result
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_w5_xdp2_cpumap_enqueues_frame
+);
