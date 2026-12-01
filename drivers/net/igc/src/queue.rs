@@ -1130,21 +1130,48 @@ impl Queue {
                         bytes[14..16].copy_from_slice(&wb.vlan.to_be_bytes());
                         len += 4;
                     }
-                    let (action, n) = match xdp {
-                        // `__igc_xdp_run_prog` on the UMEM buffer, with
-                        // `igc_xdp_metadata_ops` over this descriptor.
-                        Some(prog) => narf_net::bypass::classifier::bpf_prog_run_xdp_slice_meta(
-                            prog,
-                            *self.owner.lock(),
-                            &mut bytes[..len],
-                            &crate::igc::igc_xdp_rx_meta(wb.hash, (wb.info & 0xF) as u8, None),
-                        ),
-                        None => narf_net::bypass::classifier::run_xdp(
-                            *self.owner.lock(),
-                            &mut bytes[..len],
-                        ),
+                    let Some(prog) = xdp else {
+                        // igc_get_xsk_pool: without a native program the
+                        // ring has no XSK pool (Linux configures it with page
+                        // buffers), so the frame is the stack's, which runs
+                        // the generic program; the UMEM chunk is reused,
+                        // never published.
+                        match self.rx_pool.try_acquire() {
+                            Some(buf) => {
+                                // SAFETY: `buf` is a fresh pool buffer of
+                                // BUFFER bytes and `len <= BUFFER`.
+                                unsafe {
+                                    ptr::copy_nonoverlapping(
+                                        bytes.as_ptr(),
+                                        buf.cpu_mut_ptr_at::<u8>(0),
+                                        len,
+                                    );
+                                }
+                                let mut frame =
+                                    Frame::with_offset_on_queue(buf, 0, len as u32, q as u16);
+                                frame.set_rx_meta(rx_metadata(status, wb.hash));
+                                frames.push(frame);
+                            }
+                            None => {
+                                rx.alloc_failed += 1;
+                                drops += 1;
+                            }
+                        }
+                        rx.recycled.push_back(lease);
+                        self.refill_rx(&mut rx, slot);
+                        rx.head = (slot + 1) % self.rx_count;
+                        consumed += 1;
+                        continue;
                     };
-                    native.push((lease, socket, n, action));
+                    // `__igc_xdp_run_prog` on the UMEM buffer, with
+                    // `igc_xdp_metadata_ops` over this descriptor.
+                    let (action, n) = narf_net::bypass::classifier::bpf_prog_run_xdp_slice_meta(
+                        prog,
+                        *self.owner.lock(),
+                        &mut bytes[..len],
+                        &crate::igc::igc_xdp_rx_meta(wb.hash, (wb.info & 0xF) as u8, None),
+                    );
+                    native.push((lease, socket, n, action, status, wb.hash));
                     rx.packets += 1;
                     rx.bytes += n as u64;
                 } else {
@@ -1304,22 +1331,48 @@ impl Queue {
         rx.packets += frames.len() as u64;
         rx.bytes += frames.iter().map(|f| u64::from(f.len())).sum::<u64>();
         drop(rx);
-        for (mut lease, socket, len, action) in native {
+        for (mut lease, socket, len, action, status, hash) in native {
             use narf_net::bypass::classifier::XdpAction;
-            // xsk_rcv on a zero-copy queue (`MEM_TYPE_XSK_BUFF_POOL`) into
-            // this queue's own socket: xsk_rcv_zc publishes the UMEM buffer
-            // itself, as the bound queue's frames are published here.
-            let action = match action {
+            match action {
+                // igc_construct_skb_zc: XDP_PASS copies the frame into an
+                // skb for the stack; the UMEM buffer goes back
+                // (`xsk_buff_free`).
+                XdpAction::Pass => {
+                    match self.rx_pool.try_acquire() {
+                        Some(buf) => {
+                            // SAFETY: completed unique lease, CPU owned until
+                            // it is recycled below; `len <= BUFFER`.
+                            let bytes = unsafe { lease.bytes_mut(len) };
+                            // SAFETY: fresh pool buffer of BUFFER bytes.
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    bytes.as_ptr(),
+                                    buf.cpu_mut_ptr_at::<u8>(0),
+                                    len,
+                                );
+                            }
+                            let mut frame =
+                                Frame::with_offset_on_queue(buf, 0, len as u32, q as u16);
+                            frame.set_rx_meta(rx_metadata(status, hash));
+                            frames.push(frame);
+                        }
+                        None => {
+                            self.rx.lock().alloc_failed += 1;
+                            drops += 1;
+                        }
+                    }
+                    let mut rx = self.rx.lock();
+                    if rx.xsk.as_ref().is_some_and(|s| Arc::ptr_eq(s, &socket)) {
+                        rx.recycled.push_back(lease);
+                    }
+                }
+                // xsk_rcv on a zero-copy queue (`MEM_TYPE_XSK_BUFF_POOL`) into
+                // this queue's own socket: xsk_rcv_zc publishes the UMEM
+                // buffer itself.
                 XdpAction::RedirectXsk { id }
                     if narf_net::bypass::xsk::xsk_by_id(id)
                         .is_some_and(|s| Arc::ptr_eq(&s, &socket)) =>
                 {
-                    XdpAction::Pass
-                }
-                a => a,
-            };
-            match action {
-                XdpAction::Pass => {
                     let slot = UmemSlot {
                         frame_idx: lease.index(),
                         len: len as u32,

@@ -2288,8 +2288,17 @@ fn smoke_igc_xsk_direct_dma_completion_and_duplicate_fill() -> TestResult {
         a.address == umem.desc().base_phys && b.address == umem.desc().base_phys + 4096,
         "duplicate FILL aliased active DMA"
     );
+    // igc_clean_rx_irq_zc: the native program redirects into the queue's
+    // socket (xsk_rcv_zc), which gets the UMEM buffer itself.
+    let to_socket: alloc::sync::Arc<dyn narf_net::bypass::classifier::XdpProgram> =
+        alloc::sync::Arc::new(FixedXdp(
+            narf_net::bypass::classifier::XdpAction::RedirectXsk {
+                id: narf_net::bypass::xsk::xsk_map_id(&parts.socket),
+            },
+            0,
+        ));
     inject(&q, 0, &tcp4(0), 3, 0, 0);
-    let (f, d) = q.receive(&m, 0, 1500, 1);
+    let (f, d) = q.receive_xdp(&m, 0, 1500, 1, Some(&to_socket));
     let slot = UmemSlot::unpack(parts.rx_cons.try_recv().unwrap().unwrap());
     check!(
         f.is_empty() && d == 0 && slot.frame_idx == 0 && slot.len == 54,
@@ -2391,8 +2400,17 @@ fn smoke_igc_xsk_rx_backpressure_recycles_unpublished_buffer() -> TestResult {
             })
             .unwrap();
     }
+    // The native program redirects into the queue's socket, whose RX ring
+    // is full (xsk_rcv_zc: -ENOBUFS).
+    let to_socket: alloc::sync::Arc<dyn narf_net::bypass::classifier::XdpProgram> =
+        alloc::sync::Arc::new(FixedXdp(
+            narf_net::bypass::classifier::XdpAction::RedirectXsk {
+                id: narf_net::bypass::xsk::xsk_map_id(&parts.socket),
+            },
+            0,
+        ));
     inject(&q, 0, &tcp4(0), 3, 0, 0);
-    let (frames, drops) = q.receive(&m, 0, 1500, 1);
+    let (frames, drops) = q.receive_xdp(&m, 0, 1500, 1, Some(&to_socket));
     check!(
         frames.is_empty() && drops == 1 && umem.lease(0).is_err(),
         "RX backpressure lost the unpublished UMEM frame"
@@ -3915,8 +3933,11 @@ kernel_test_in!("drivers/net/igc", smoke_igc_native_xdp_run_prog);
 
 /// `igc_clean_rx_irq_zc` → `__igc_xdp_run_prog`: an AF_XDP queue runs the
 /// device's native program on each frame in its UMEM buffer. XDP_DROP keeps
-/// the buffer from the socket; XDP_PASS hands it over at the length the
-/// program left.
+/// the buffer from the socket; XDP_PASS copies the frame to the stack
+/// (`igc_construct_skb_zc`) at the length the program left; a redirect into
+/// the queue's socket hands the buffer over (`xsk_rcv_zc`). Without a
+/// native program the queue has no XSK pool (`igc_get_xsk_pool`): the frame
+/// is the stack's and the socket gets nothing.
 fn smoke_igc_xsk_queue_runs_native_program() -> TestResult {
     use narf_net::bypass::classifier::{XdpAction, XdpProgram};
     use narf_net::bypass::{
@@ -3927,7 +3948,7 @@ fn smoke_igc_xsk_queue_runs_native_program() -> TestResult {
     let q = Queue::new().unwrap();
     let umem = Umem::register(4096 * 4, 4096).unwrap();
     let mut parts = XdpSocket::create(umem.clone());
-    for frame_idx in 0..2 {
+    for frame_idx in 0..4 {
         parts
             .fill_prod
             .try_send(UmemSlot { frame_idx, len: 0 }.pack())
@@ -3950,14 +3971,64 @@ fn smoke_igc_xsk_queue_runs_native_program() -> TestResult {
         alloc::sync::Arc::new(FixedXdp(XdpAction::Pass, 4));
     inject(&q, 1, &tcp4(0), 3, 0, 0);
     let (frames, drops) = q.receive_xdp(&m, 0, 1500, 1, Some(&pass));
+    check!(
+        frames.len() == 1
+            && frames[0].len() == 50
+            && drops == 0
+            && parts.rx_cons.try_recv().unwrap().is_none(),
+        "the native program's XDP_PASS did not reach the stack at its length"
+    );
+    let redirect: alloc::sync::Arc<dyn XdpProgram> = alloc::sync::Arc::new(FixedXdp(
+        XdpAction::RedirectXsk {
+            id: narf_net::bypass::xsk::xsk_map_id(&parts.socket),
+        },
+        4,
+    ));
+    inject(&q, 2, &tcp4(0), 3, 0, 0);
+    let (frames, drops) = q.receive_xdp(&m, 0, 1500, 1, Some(&redirect));
     let slot = parts.rx_cons.try_recv().unwrap().map(UmemSlot::unpack);
     check!(
-        frames.is_empty() && drops == 0 && slot.is_some_and(|s| s.frame_idx == 1 && s.len == 50),
-        "the native program's XDP_PASS did not reach the socket at its length"
+        frames.is_empty() && drops == 0 && slot.is_some_and(|s| s.len == 50),
+        "a redirect into the queue's socket did not hand its buffer over"
+    );
+    // No native program: the frame is the stack's, the socket gets nothing.
+    inject(&q, 3, &tcp4(0), 3, 0, 0);
+    let (frames, _) = q.receive(&m, 0, 1500, 1);
+    check!(
+        frames.len() == 1 && parts.rx_cons.try_recv().unwrap().is_none(),
+        "a queue without a native program published to its socket"
     );
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/igc", smoke_igc_xsk_queue_runs_native_program);
+
+/// `igc_xdp_metadata_ops` (igc_main.c): `igc_xdp_rx_hash` reports the RSS
+/// hash and `igc_xdp_rss_type[igc_rss_type(rx_desc)]` (type 1, TCP over
+/// IPv4, is `XDP_RSS_TYPE_L4_IPV4_TCP`; 10..15 are reserved,
+/// `XDP_RSS_TYPE_NONE`), `igc_xdp_rx_timestamp` the inline timestamp or
+/// `-ENODATA`; there is no `xmo_rx_vlan_tag`, and the device reports
+/// `TIMESTAMP | HASH`.
+fn smoke_igc_xdp_metadata_ops() -> TestResult {
+    use narf_net::bypass::xdp_buff::{XdpMetaVal, XDP_RSS_TYPE_L4_IPV4_TCP, XDP_RSS_TYPE_NONE};
+    let m = crate::igc::igc_xdp_rx_meta(0xabcd, 1, Some(9));
+    check!(
+        m.hash == XdpMetaVal::Value((0xabcd, XDP_RSS_TYPE_L4_IPV4_TCP))
+            && m.timestamp == XdpMetaVal::Value(9)
+            && m.vlan_tag == XdpMetaVal::Unsupported,
+        "igc_xdp_metadata_ops answers differ from Linux"
+    );
+    let r = crate::igc::igc_xdp_rx_meta(1, 12, None);
+    check!(
+        r.hash == XdpMetaVal::Value((1, XDP_RSS_TYPE_NONE)) && r.timestamp == XdpMetaVal::NoData,
+        "a reserved RSS type / missing timestamp was not NONE / -ENODATA"
+    );
+    check!(
+        m.features() == 3,
+        "igc's metadata features are not TIMESTAMP | HASH"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/igc", smoke_igc_xdp_metadata_ops);
 
 /// A native program's redirect needs the target's `ndo_xdp_xmit`
 /// (`__xdp_enqueue`: `-EOPNOTSUPP` without `NETDEV_XDP_ACT_NDO_XMIT`); a
