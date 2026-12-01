@@ -179,8 +179,10 @@ pub trait Hif {
 /// ([`QmiFw::service`]), in Linux's terms.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FwNotice {
-    /// `ath11k_mhi_op_status_cb` queued `reset_work` (MHI_CB_EE_RDDM, or
-    /// MHI_CB_SYS_ERROR, spec §8): `ath11k_core_reset`.
+    /// `ath11k_mhi_op_status_cb` queued `reset_work` (MHI_CB_EE_RDDM):
+    /// `ath11k_core_reset`. `Reset(SysError)` is NARF's stand-in for the MHI
+    /// core's own SYS_ERR recovery on a controller without an RDDM image
+    /// (`MhiController::sys_err_handler`).
     Reset(MhiNotify),
     /// `ATH11K_QMI_EVENT_SERVER_EXIT`: CRASH_FLUSH + RECOVERY and
     /// `ath11k_core_pre_reconfigure_recovery`; the firmware announces

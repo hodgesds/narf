@@ -817,19 +817,15 @@ impl<B: MhiBus> MhiController<B> {
     }
 
     /// `mhi_cntrl->status_cb(mhi_cntrl, cb)` = ath11k's
-    /// `ath11k_mhi_op_status_cb`: EE_RDDM is the crash notification for
-    /// ath11k's RDDM-capable PCI controller and queues `reset_work` unless
-    /// the previous reason was EE_RDDM too ("do not queue again for
-    /// consecutive RDDM event"). SYS_ERROR is retained for the generic
-    /// no-RDDM controller fallback.
+    /// `ath11k_mhi_op_status_cb` (mhi.c:263-294): only EE_RDDM queues
+    /// `reset_work`, and not when the previous reason was EE_RDDM too ("do
+    /// not queue again for consecutive RDDM event"). SYS_ERROR is only
+    /// logged: the MHI core owns that recovery ([`Self::sys_err_handler`]).
     fn status_cb(&mut self, cb: MhiNotify) {
         self.bus.notify(cb);
         match cb {
             MhiNotify::SysError => {
                 mlog!(self, "firmware crashed: MHI_CB_SYS_ERROR");
-                if self.pre_cb != Some(MhiNotify::SysError) {
-                    self.reset_request.get_or_insert(cb);
-                }
             }
             MhiNotify::EeRddm => {
                 mlog!(self, "firmware crashed: MHI_CB_EE_RDDM");
@@ -1513,9 +1509,11 @@ impl<B: MhiBus> MhiController<B> {
         }
     }
 
-    /// `mhi_pm_sys_err_handler`. Without an RDDM image Linux queues
-    /// `DEV_ST_TRANSITION_SYS_ERR` (recovery); bring-up instead stops
-    /// here and reports.
+    /// `mhi_pm_sys_err_handler` (pm.c:784-795). Without an RDDM image Linux
+    /// queues `DEV_ST_TRANSITION_SYS_ERR`, whose `mhi_pm_sys_error_transition`
+    /// first tells the controller driver (`status_cb(MHI_CB_SYS_ERROR)`, which
+    /// ath11k only logs) and then resets and reboots the device itself;
+    /// bring-up instead stops here and reports.
     fn sys_err_handler(&mut self, ee: MhiEe) {
         if self.rddm_image.is_some() {
             // This is Linux's `mhi_pm_sys_err_handler` fast path for an
@@ -1532,7 +1530,16 @@ impl<B: MhiBus> MhiController<B> {
             }
             return;
         }
+        // mhi_pm_sys_error_transition's first step (pm.c:613).
         self.status_cb(MhiNotify::SysError);
+        // LINUX-GAP: `mhi_pm_sys_error_transition`'s own MHI RESET + device
+        // re-boot is not ported. NARF asks for the same outcome through
+        // ath11k's reset path instead (power cycle + QMI rerun, the request
+        // the runtime takes as `FwNotice::Reset(SysError)`). Reached only
+        // without an RDDM image (its allocation failed); WCN6855 normally has
+        // one and recovers through EE_RDDM above. Once per SYS_ERR_DETECT
+        // entry: the PM transition table refuses a second one.
+        self.reset_request.get_or_insert(MhiNotify::SysError);
         let st = self.read_reg(0, MHISTATUS);
         mlog!(
             self,
@@ -3201,6 +3208,13 @@ impl<B: MhiBus> MhiController<B> {
         self.rddm_image
             .as_ref()
             .map(|t| (t.last().unwrap().dma(), t.len() - 1))
+    }
+
+    /// Test-only: drop the RDDM image, as a failed `mhi_alloc_bhie_table`
+    /// at power-up leaves the controller.
+    #[cfg(feature = "kernel-test")]
+    pub fn __drop_rddm_image_for_test(&mut self) {
+        self.rddm_image = None;
     }
 
     pub fn dev_wake_count(&self) -> i32 {

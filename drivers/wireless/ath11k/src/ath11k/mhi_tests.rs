@@ -2461,6 +2461,74 @@ kernel_test_in!(
     smoke_mhi_runtime_crash_requests_reset
 );
 
+/// A controller without an RDDM image (its allocation failed at power-up,
+/// init.c:1155-1157). Linux: `mhi_pm_sys_err_handler` queues the MHI core's
+/// SYS_ERR transition, which calls `status_cb(MHI_CB_SYS_ERROR)` — ath11k only
+/// logs it (mhi.c:274-276) — and the intvec RDDM arm does nothing without an
+/// image (main.c:510-517).
+fn smoke_mhi_sys_error_without_rddm_image() -> TestResult {
+    let syserr = (0xff << 8) | MHISTATUS_SYSERR_MASK;
+    // The control — with an RDDM image SYS_ERR neither calls back nor asks
+    // for a reset (pm.c:788-792, "Controller supports RDDM, skip SYS_ERROR").
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    raise_intvec(&h, syserr, MhiEe::AMSS);
+    h.service();
+    check!(
+        !h.bus.d.borrow().notes.contains(&MhiNotify::SysError) && h.take_reset_request().is_none(),
+        "RDDM-capable controller: SYS_ERR waits for RDDM"
+    );
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    h.__drop_rddm_image_for_test();
+    raise_intvec(&h, syserr, MhiEe::AMSS);
+    h.service();
+    check!(h.pm_state == pm::SYS_ERR_DETECT, "SYS_ERR_DETECT");
+    check!(
+        h.bus.d.borrow().notes.contains(&MhiNotify::SysError)
+            && h.bus.logged("firmware crashed: MHI_CB_SYS_ERROR"),
+        "no-RDDM SYS_ERR reports MHI_CB_SYS_ERROR"
+    );
+    // LINUX-GAP: Linux's MHI core resets and re-boots the device itself
+    // (mhi_pm_sys_error_transition); NARF hands the same recovery to
+    // ath11k's reset path.
+    check!(
+        h.take_reset_request() == Some(MhiNotify::SysError),
+        "no-RDDM SYS_ERR asks for the MHI-core recovery stand-in"
+    );
+    raise_intvec(&h, syserr, MhiEe::AMSS);
+    h.service();
+    check!(
+        h.take_reset_request().is_none(),
+        "one recovery per SYS_ERR_DETECT entry"
+    );
+    // The intvec with the EE already RDDM but no RDDM image: nothing.
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    h.__drop_rddm_image_for_test();
+    raise_intvec(&h, syserr, MhiEe::RDDM);
+    h.service();
+    check!(
+        !h.bus.d.borrow().notes.contains(&MhiNotify::EeRddm),
+        "no MHI_CB_EE_RDDM without an RDDM image"
+    );
+    check!(
+        h.take_reset_request().is_none() && h.ee != MhiEe::RDDM,
+        "intvec RDDM without an image queues nothing"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_mhi_sys_error_without_rddm_image
+);
+
 // ── power cycle (ath11k_core_reset) ──────────────────────────────
 
 fn smoke_mhi_power_cycle_reboots_firmware() -> TestResult {

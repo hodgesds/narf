@@ -109,7 +109,11 @@ completions) and IPCR. `status_cb` is ath11k's
 while `mhi_is_active`, or the RDDM EE event) queues `reset_work` unless
 the previous reason was EE_RDDM. An RDDM-capable controller does not
 reset on the earlier SYS_ERROR indication: it waits for the RDDM event,
-including a second interrupt that races the PM-state transition. Before
+including a second interrupt that races the PM-state transition. SYS_ERROR
+itself is only logged by `status_cb`, as ath11k does; without an RDDM image
+(its allocation failed) the MHI core's `mhi_pm_sys_error_transition` would
+reset and re-boot the device, which NARF does not port and replaces with an
+ath11k reset request (`FwNotice::Reset(SysError)`, LINUX-GAP). Before
 the reset, `MhiController::collect_rddm` waits for `BHIE_RXVECSTATUS`,
 copies the device-written segments into `RddmSnapshot`, then moves it to
 the physical radio's `FirmwareCrashDump` retrieval slot before recovery;
@@ -1893,7 +1897,7 @@ restart; detail 1, 3 caps).
 `ath11k_core_post_reconfigure_recovery`):
 
 1. Detection, in `Rt::service` from `QmiFw::service`: MHI EE_RDDM /
-   SYS_ERROR (`FwNotice::Reset`), SERVER_EXIT, FW_INIT_DONE / FW_READY
+   SYS_ERROR without an RDDM image (`FwNotice::Reset`), SERVER_EXIT, FW_INIT_DONE / FW_READY
    while registered (`Restart`). `Rt::fw_notify`: a reset passes
    `ath11k_core_reset`'s gate first (`fail_cont_count` ≥ 5, or ≥ 3 inside
    `reset_fail_timeout` (20 s) → declined, RECOVERY_LIMIT); then
