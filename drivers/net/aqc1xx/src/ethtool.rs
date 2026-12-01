@@ -28,4 +28,79 @@ impl narf_net::nic::NicControl for AqNetIf {
     fn permanent_mac(&self) -> narf_net::nic::Result<[u8; 6]> {
         Ok(self.nic.lock().ndev.perm_addr)
     }
+
+    // ── lane ptp: get_ts_info + the ndo_hwtstamp_{get,set} hooks ────
+    fn timestamp_info(&self) -> (u32, u32, u32) {
+        let i = aq_ethtool_get_ts_info(&self.nic);
+        (i.so_timestamping, i.tx_types, i.rx_filters)
+    }
+    fn clock_index(&self) -> i32 {
+        aq_ethtool_get_ts_info(&self.nic).phc_index
+    }
+    fn hwtstamp_get(&self) -> narf_net::nic::Result<narf_net::nic::HwTstampConfig> {
+        crate::netdev::aq_ndev_hwtstamp_get(&self.nic).map_err(crate::hw::NicError::errno)
+    }
+    fn hwtstamp_set(
+        &self,
+        c: narf_net::nic::HwTstampConfig,
+    ) -> narf_net::nic::Result<narf_net::nic::HwTstampConfig> {
+        crate::netdev::aq_ndev_hwtstamp_set(&self.nic, c).map_err(crate::hw::NicError::errno)
+    }
+}
+
+/// `struct kernel_ethtool_ts_info` (the fields Atlantic fills).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct AqTsInfo {
+    pub so_timestamping: u32,
+    pub phc_index: i32,
+    pub tx_types: u32,
+    pub rx_filters: u32,
+}
+
+// `SOF_TIMESTAMPING_*` (uapi `linux/net_tstamp.h`).
+const SOF_TIMESTAMPING_TX_HARDWARE: u32 = 1 << 0;
+const SOF_TIMESTAMPING_TX_SOFTWARE: u32 = 1 << 1;
+const SOF_TIMESTAMPING_RX_HARDWARE: u32 = 1 << 2;
+const SOF_TIMESTAMPING_RX_SOFTWARE: u32 = 1 << 3;
+const SOF_TIMESTAMPING_SOFTWARE: u32 = 1 << 4;
+const SOF_TIMESTAMPING_RAW_HARDWARE: u32 = 1 << 6;
+
+/// `aq_ethtool_get_ts_info` (lane ptp): `ethtool_op_get_ts_info`'s
+/// software timestamping, plus — with PTP — hardware TX / RX / raw
+/// timestamps, TX OFF / ON, the NONE / PTPv2 L4 / L2 / any-layer EVENT
+/// filters, and the PHC index.
+pub fn aq_ethtool_get_ts_info(nic: &crate::nic::AqNic) -> AqTsInfo {
+    use narf_net::nic::{
+        HWTSTAMP_FILTER_NONE, HWTSTAMP_FILTER_PTP_V2_EVENT, HWTSTAMP_FILTER_PTP_V2_L2_EVENT,
+        HWTSTAMP_FILTER_PTP_V2_L4_EVENT, HWTSTAMP_TX_OFF, HWTSTAMP_TX_ON,
+    };
+    // ethtool_op_get_ts_info
+    let mut info = AqTsInfo {
+        so_timestamping: SOF_TIMESTAMPING_TX_SOFTWARE
+            | SOF_TIMESTAMPING_RX_SOFTWARE
+            | SOF_TIMESTAMPING_SOFTWARE,
+        phc_index: -1,
+        tx_types: 0,
+        rx_filters: 0,
+    };
+
+    let g = nic.lock();
+    let Some(ptp) = g.aq_ptp.as_ref() else {
+        return info;
+    };
+
+    info.so_timestamping |=
+        SOF_TIMESTAMPING_TX_HARDWARE | SOF_TIMESTAMPING_RX_HARDWARE | SOF_TIMESTAMPING_RAW_HARDWARE;
+
+    info.tx_types = (1 << HWTSTAMP_TX_OFF) | (1 << HWTSTAMP_TX_ON);
+
+    info.rx_filters = 1 << HWTSTAMP_FILTER_NONE;
+
+    info.rx_filters |= (1 << HWTSTAMP_FILTER_PTP_V2_L4_EVENT)
+        | (1 << HWTSTAMP_FILTER_PTP_V2_L2_EVENT)
+        | (1 << HWTSTAMP_FILTER_PTP_V2_EVENT);
+
+    info.phc_index = crate::ptp::aq_ptp_get_ptp_clock(ptp).map_or(-1, |i| i as i32);
+
+    info
 }
