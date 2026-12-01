@@ -240,6 +240,20 @@ pub trait DataPort {
     }
     /// Transmit an 802.3 frame (EAPOL; the DP encapsulates it).
     fn send_eth(&self, frame: &[u8]) -> impl Future<Output = Result<(), i32>> + Send;
+    /// The in-kernel supplicant's EAPOL transmit: wpa_supplicant
+    /// `wpa_ether_send` → `nl80211_tx_control_port` →
+    /// `ieee80211_tx_control_port`, with `no_encrypt` =
+    /// `NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT` →
+    /// `IEEE80211_TX_INTFL_DONT_ENCRYPT`: the frame never takes a key that
+    /// is installed after it was queued. Ports without a data path (pure
+    /// codec tests) ignore the flag.
+    fn send_eapol(
+        &self,
+        frame: &[u8],
+        _no_encrypt: bool,
+    ) -> impl Future<Output = Result<(), i32>> + Send {
+        self.send_eth(frame)
+    }
     /// `ieee80211_mgd_probe_ap`: transmit a directed Null / QoS Null
     /// frame and wait for its requested TX status. An ACK proves the AP
     /// is still reachable after a beacon-miss indication.

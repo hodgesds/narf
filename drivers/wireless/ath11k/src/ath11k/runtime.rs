@@ -4683,6 +4683,14 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> DataPort for Port<Io, Irq, Q> {
             .unwrap_or(Err(EIO))
     }
 
+    async fn send_eapol(&self, frame: &[u8], no_encrypt: bool) -> Result<(), i32> {
+        // ieee80211_tx_control_port(.., IEEE80211_TX_INTFL_DONT_ENCRYPT):
+        // the Protected decision is taken now, not when the TXQ drains.
+        self.0
+            .tx_control_port_for(self.1, frame.to_vec(), no_encrypt)
+            .await
+    }
+
     async fn probe_ap(&self, timeout_ms: u32) -> Result<TxStatus, i32> {
         self.0.probe_ap_for(self.1, timeout_ms).await
     }

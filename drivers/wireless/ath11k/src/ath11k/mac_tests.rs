@@ -393,6 +393,8 @@ pub(super) struct World {
     pub(super) send_fail: Vec<(WmiCmd, i32)>,
     pub(super) rng_calls: u32,
     pub(super) eth_tx: Vec<Vec<u8>>,
+    /// `DataPort::send_eapol`'s DONT_ENCRYPT flag, per supplicant frame.
+    pub(super) eapol_no_encrypt: Vec<bool>,
     pub(super) ap: Ap,
     pub(super) dp_calls: Vec<&'static str>,
     pub(super) authorized: Option<bool>,
@@ -922,6 +924,16 @@ impl DataPort for FakeDp {
     }
     fn send_eth(&self, f: &[u8]) -> impl Future<Output = Result<(), i32>> + Send {
         self.0.lock().on_eth(f);
+        core::future::ready(Ok(()))
+    }
+    fn send_eapol(
+        &self,
+        f: &[u8],
+        no_encrypt: bool,
+    ) -> impl Future<Output = Result<(), i32>> + Send {
+        let mut w = self.0.lock();
+        w.eapol_no_encrypt.push(no_encrypt);
+        w.on_eth(f);
         core::future::ready(Ok(()))
     }
     fn probe_ap(

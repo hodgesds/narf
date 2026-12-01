@@ -765,13 +765,19 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             match result {
                 Ok(EapolRx::Pairwise1(m2)) => {
                     let f = frame::eapol_eth(&aa, &own, &m2.reply);
-                    if let Err(e) = self.dp.send_eth(&f).await {
+                    let clear = self.eapol_no_encrypt();
+                    if let Err(e) = self.dp.send_eapol(&f, clear).await {
                         return fail(step::EAPOL_PROTO, 2, e, "4-way (M2 TX)");
                     }
                 }
                 Ok(EapolRx::Pairwise3(m3)) => {
+                    // 4/4 is queued before the PTK it completes is
+                    // installed; without DONT_ENCRYPT a TXQ that drains
+                    // after the install would encrypt it under a key the
+                    // AP does not have yet.
                     let f = frame::eapol_eth(&aa, &own, &m3.reply);
-                    if let Err(e) = self.dp.send_eth(&f).await {
+                    let clear = self.eapol_no_encrypt();
+                    if let Err(e) = self.dp.send_eapol(&f, clear).await {
                         return fail(step::EAPOL_PROTO, 6, e, "4-way (M4 TX)");
                     }
                     if let Some(tk) = m3.tk.as_ref() {
@@ -820,7 +826,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                         sup.group_keys_installed(Some(&g.key), None);
                     }
                     let f = frame::eapol_eth(&aa, &own, &g1.reply);
-                    if let Err(e) = self.dp.send_eth(&f).await {
+                    let clear = self.eapol_no_encrypt();
+                    if let Err(e) = self.dp.send_eapol(&f, clear).await {
                         return fail(step::EAPOL_GTK, 0x300, e, "WPA1 group (2/2 TX)");
                     }
                     self.sup = Some(sup);
@@ -899,7 +906,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 Ok(EapolRx::Pairwise1(m2)) => {
                     // wpa_supplicant_send_2_of_4 ("goto failed" on a TX error).
                     let f = frame::eapol_eth(&aa, &own, &m2.reply);
-                    if self.dp.send_eth(&f).await.is_err() {
+                    let clear = self.eapol_no_encrypt();
+                    if self.dp.send_eapol(&f, clear).await.is_err() {
                         self.supplicant_deauth(step::PTK_REKEY, 1);
                         return;
                     }
@@ -969,9 +977,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     }
                 }
             }
+            let clear = self.eapol_no_encrypt();
             if self
                 .dp
-                .send_eth(&frame::eapol_eth(&aa, &own, &m1.reply))
+                .send_eapol(&frame::eapol_eth(&aa, &own, &m1.reply), clear)
                 .await
                 .is_err()
             {
@@ -1002,9 +1011,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         m3: &narf_wireless::eapol::PairwiseM3,
     ) -> Result<(), u32> {
         let own = self.caps.mac_addr;
+        let clear = self.eapol_no_encrypt();
         if self
             .dp
-            .send_eth(&frame::eapol_eth(&aa, &own, &m3.reply))
+            .send_eapol(&frame::eapol_eth(&aa, &own, &m3.reply), clear)
             .await
             .is_err()
         {
@@ -1077,6 +1087,18 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             }
         }
         Ok(())
+    }
+
+    /// `wpa_ether_send`'s `!encrypt`: no pairwise key in the firmware yet
+    /// (`wpa_sm_has_ptk_installed`), so the frame goes out unprotected
+    /// whatever is installed by the time the TXQ drains — message 2/4 and,
+    /// the case that matters, 4/4 of the first handshake. Once a PTK is in,
+    /// EAPOL is protected with it, a PTK rekey's 4/4 included (sent under
+    /// the old key before the replacement, [`Self::ptk_rekey`]); whether
+    /// wpa_supplicant clears its `ptk.installed` for that rekey 4/4 (its
+    /// TPTK copy) is not verified here.
+    fn eapol_no_encrypt(&self) -> bool {
+        !self.link.as_ref().is_some_and(|l| l.ptk_installed)
     }
 
     /// The association's negotiated BIP suite (BIP-CMAC-128 without one).

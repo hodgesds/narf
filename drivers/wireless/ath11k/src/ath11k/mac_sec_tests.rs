@@ -856,3 +856,50 @@ fn smoke_ath11k_sec_pmf_bip_gmac256() -> TestResult {
     })
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_sec_pmf_bip_gmac256);
+
+/// SEC-6: the supplicant's EAPOL goes out as wpa_supplicant's
+/// `wpa_ether_send` sends it over the nl80211 control port —
+/// `NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT` while no PTK is installed
+/// (`!wpa_sm_has_ptk_installed`) — so 4/4, queued before the PTK it
+/// completes is installed, can never be encrypted with it; once the PTK
+/// is in, EAPOL (here the WPA1 Group 2/2) is protected.
+fn smoke_ath11k_sec_eapol_no_encrypt() -> TestResult {
+    run(|| {
+        // WPA2-PSK through the built-in CCMP authenticator: M2, M4.
+        let (mut m, w) = scanned_mac(FwCfg {
+            eapol: true,
+            ..Default::default()
+        });
+        ensure!(block(m.connect(&wpa2_req())).is_ok(), "WPA2 connect");
+        ensure!(
+            w.lock().eapol_no_encrypt == [true, true],
+            "2/4 and 4/4 with DONT_ENCRYPT"
+        );
+        // WPA1: M2, M4 unprotected; Group 2/2 after the PTK protected.
+        let ap_wpa = wpa::wpa_ie(Cipher::Tkip, Cipher::Tkip).unwrap();
+        let (mut m, w) = scanned_with(
+            &ap_wpa,
+            Auth {
+                proto: Proto::Wpa,
+                pairwise: Cipher::Tkip,
+                group: Cipher::Tkip,
+                m3_ies: ap_wpa.clone(),
+                sta_ie: ap_wpa.clone(),
+                gtk: tkip_gtk(),
+                bad_m3_mic: false,
+                ptk: None,
+                m2_ok: false,
+                m4_ok: false,
+                g2_ok: false,
+                igtk: None,
+            },
+        );
+        ensure!(block(m.connect(&wpa2_req())).is_ok(), "WPA1 connect");
+        ensure!(
+            w.lock().eapol_no_encrypt == [true, true, false],
+            "4/4 clear, 2/2 under the PTK"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_sec_eapol_no_encrypt);

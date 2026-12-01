@@ -904,6 +904,12 @@ timeout)` (HTT PEER_MAP / UNMAP), `peer_setup` / `peer_cleanup`,
 Michael direction for a hardware-decrypted, fragmented pairwise TKIP MPDU),
 `send_eth(frame)` / `recv_eapol(timeout)` (EAPOL as 802.3,
 `ETH_P_PAE`, with whether the MPDU was decrypted),
+`send_eapol(frame, no_encrypt)` (the in-kernel supplicant's EAPOL over the
+control port, `IEEE80211_TX_INTFL_DONT_ENCRYPT` decided at enqueue: set
+while no PTK is installed, as wpa_supplicant's `wpa_ether_send`, so 4/4 of
+the first handshake is never encrypted with the PTK installed right after
+it; the runtime uses `tx_control_port_for`, a codec port defaults to
+`send_eth`),
 `probe_ap(timeout)` (a requested-status directed Null / QoS Null
 connection probe), `flush_tx()` (`ieee80211_flush_queues(.., false)`),
   `set_authorized(addr, on)` (port control for data),
