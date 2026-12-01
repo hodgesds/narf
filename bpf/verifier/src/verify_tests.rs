@@ -2057,6 +2057,155 @@ fn a_bounded_length_makes_the_same_argument_safe() {
     .expect("an unsigned upper bound is exactly what the region check needs");
 }
 
+// ── Fixed-size memory arguments ─────────────────────────────────────
+
+/// `&mut MaybeUninit<u32>`: Linux's `MEM_FIXED_SIZE` pointer to a scalar,
+/// as `bpf_xdp_metadata_rx_hash(ctx, u32 *hash, enum .. *rss_type)` takes.
+const OUT_U32: ArgDesc = ArgDesc {
+    kind: TypeKind::Ptr {
+        kind: PtrKind::Mem,
+        key: TypeKey::NONE,
+    },
+    domain: ValidityDomain::NonPreemptible,
+    flags: ArgFlags::UNINIT.with(ArgFlags::fixed_size(4)),
+};
+static OUT_U32_PAIR: &[ArgDesc] = &[OUT_U32, OUT_U32];
+/// A four-byte region the callee reads.
+static IN_U32: &[ArgDesc] = &[ArgDesc {
+    kind: TypeKind::Ptr {
+        kind: PtrKind::Mem,
+        key: TypeKey::NONE,
+    },
+    domain: ValidityDomain::NonPreemptible,
+    flags: ArgFlags::fixed_size(4),
+}];
+
+#[test]
+fn fixed_size_out_arguments_initialise_their_stack_slots() {
+    // The `&hash, &rss_type` pair: two u32 slots the callee fills, read back
+    // after the call without the program having written them.
+    let k = [kfunc(
+        "rx_hash",
+        OUT_U32_PAIR,
+        ArgDesc::VOID,
+        Context::Atomic,
+    )];
+    check_full(
+        &[
+            movr(1, 10),
+            alu(AluOp::Sub, 1, 8),
+            movr(2, 10),
+            alu(AluOp::Sub, 2, 4),
+            call(0),
+            ldx(Size::W, 0, 10, -8),
+            ldx(Size::W, 3, 10, -4),
+            alur(AluOp::Add, 0, 3),
+            EXIT,
+        ],
+        &[],
+        &k,
+        Context::Atomic,
+    )
+    .expect("the callee initialised both fixed-size slots");
+}
+
+#[test]
+fn a_fixed_size_argument_is_bounded_by_its_size() {
+    // A u32 at fp-0 would run past the top of the frame.
+    let k = [kfunc(
+        "rx_hash",
+        OUT_U32_PAIR,
+        ArgDesc::VOID,
+        Context::Atomic,
+    )];
+    let e = check_full(
+        &[
+            movr(1, 10),
+            movr(2, 10),
+            alu(AluOp::Sub, 2, 4),
+            call(0),
+            mov(0, 0),
+            EXIT,
+        ],
+        &[],
+        &k,
+        Context::Atomic,
+    )
+    .unwrap_err();
+    assert_eq!(e, VerifyError::OutOfBounds { at: 3 });
+}
+
+#[test]
+fn a_misaligned_fixed_size_argument_is_rejected() {
+    // fp-6 is not four-byte aligned; the kfunc would get a misaligned
+    // `&mut MaybeUninit<u32>`.
+    let k = [kfunc(
+        "rx_hash",
+        OUT_U32_PAIR,
+        ArgDesc::VOID,
+        Context::Atomic,
+    )];
+    let e = check_full(
+        &[
+            movr(1, 10),
+            alu(AluOp::Sub, 1, 6),
+            movr(2, 10),
+            alu(AluOp::Sub, 2, 4),
+            call(0),
+            mov(0, 0),
+            EXIT,
+        ],
+        &[],
+        &k,
+        Context::Atomic,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(e, VerifyError::KfuncSignature { at: 4, arg: 0, .. }),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_fixed_size_argument_must_be_a_stack_slot() {
+    // The context tuple is bounded memory, but the runtime hands a kfunc
+    // only the program's stack as a fixed-size region.
+    static CTX: &[ArgDesc] = &[ArgDesc::SCALAR64];
+    let k = [kfunc("read", IN_U32, ArgDesc::VOID, Context::Atomic)];
+    let e = check_full(&[call(0), mov(0, 0), EXIT], CTX, &k, Context::Atomic).unwrap_err();
+    assert!(
+        matches!(e, VerifyError::KfuncSignature { at: 0, arg: 0, .. }),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_fixed_size_read_argument_requires_initialised_bytes() {
+    let k = [kfunc("read", IN_U32, ArgDesc::VOID, Context::Atomic)];
+    let e = check_full(
+        &[movr(1, 10), alu(AluOp::Sub, 1, 8), call(0), mov(0, 0), EXIT],
+        &[],
+        &k,
+        Context::Atomic,
+    )
+    .unwrap_err();
+    assert_eq!(e, VerifyError::UninitStack { at: 2, off: -8 });
+    check_full(
+        &[
+            st(Size::W, 10, -8, 7),
+            movr(1, 10),
+            alu(AluOp::Sub, 1, 8),
+            call(0),
+            mov(0, 0),
+            EXIT,
+        ],
+        &[],
+        &k,
+        Context::Atomic,
+    )
+    .expect("the four bytes were written first");
+}
+
 // ── Fault sites: objects and arenas ─────────────────────────────────
 
 #[test]

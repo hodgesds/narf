@@ -334,6 +334,62 @@ fn rejects_sized_region_without_a_following_length() {
 }
 
 #[test]
+fn a_fixed_size_belongs_to_an_unsized_byte_region() {
+    // The encoding: 1..=255 bytes, nothing otherwise.
+    assert_eq!(ArgFlags::fixed_size(4).fixed_len(), Some(4));
+    assert_eq!(ArgFlags::fixed_size(255).fixed_len(), Some(255));
+    assert_eq!(ArgFlags::fixed_size(0), ArgFlags::NONE);
+    assert_eq!(ArgFlags::fixed_size(256), ArgFlags::NONE);
+    assert_eq!(
+        ArgFlags::UNINIT.with(ArgFlags::fixed_size(8)).fixed_len(),
+        Some(8)
+    );
+    assert_eq!(ArgFlags::UNINIT.fixed_len(), None);
+
+    // `&mut MaybeUninit<u32>`.
+    static OUT: &[ArgDesc] = &[ArgDesc {
+        kind: TypeKind::Ptr {
+            kind: PtrKind::Mem,
+            key: TypeKey::NONE,
+        },
+        domain: ValidityDomain::NonPreemptible,
+        flags: ArgFlags::UNINIT.with(ArgFlags::fixed_size(4)),
+    }];
+    assert_eq!(desc(OUT, ArgDesc::VOID, Context::Atomic).validate(), Ok(()));
+
+    // A region sized twice.
+    static SIZED_TWICE: &[ArgDesc] = &[
+        ArgDesc {
+            kind: TypeKind::Ptr {
+                kind: PtrKind::Mem,
+                key: TypeKey::NONE,
+            },
+            domain: ValidityDomain::Static,
+            flags: ArgFlags::SIZED_BY_NEXT.with(ArgFlags::fixed_size(4)),
+        },
+        ArgDesc::SCALAR64,
+    ];
+    assert_eq!(
+        desc(SIZED_TWICE, ArgDesc::VOID, Context::Atomic).validate(),
+        Err(KfuncError::FixedSizeOnWrongType(0))
+    );
+
+    // A size on something that is not a byte region.
+    static ON_A_SCALAR: &[ArgDesc] = &[ArgDesc {
+        kind: TypeKind::Scalar {
+            bits: 32,
+            signed: false,
+        },
+        domain: ValidityDomain::Static,
+        flags: ArgFlags::fixed_size(4),
+    }];
+    assert_eq!(
+        desc(ON_A_SCALAR, ArgDesc::VOID, Context::Atomic).validate(),
+        Err(KfuncError::FixedSizeOnWrongType(0))
+    );
+}
+
+#[test]
 fn accepts_sized_region_with_a_following_length() {
     static ARGS: &[ArgDesc] = &[
         ArgDesc {

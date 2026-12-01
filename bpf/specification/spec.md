@@ -90,7 +90,7 @@ bpf-bench`.
 | `Rcu<'g, T>` | QSBR-domain; dies at an await | `KF_RCU` / `MEM_RCU` |
 | `SleepableRcu<'g, T>` | survives awaits; needs `Cap<SleepableReader>` | `KF_RCU_PROTECTED` |
 | `&[u8]` | pointer + length pair | `__sz` |
-| `&mut MaybeUninit<T>` | callee initialises | `__uninit` |
+| `&mut MaybeUninit<T>` | callee initialises `size_of::<T>()` bytes (`ArgFlags::fixed_size`): a naturally aligned stack slot | `__uninit` on a pointer to a scalar (`MEM_FIXED_SIZE`) |
 | `ArenaPtr<T>` | arena-space pointer | `KF_ARENA_ARG*` |
 | `Const<N>` | verified constant | `__k` |
 | `Guard<'_, L>` | typed critical-section guard; structurally linear through `PtrKind::LockGuard`, independently sleep-unsafe through `NonPreemptible`, and `!Send` in kernel Rust | `bpf_spin_lock` |
@@ -523,7 +523,10 @@ metadata kfuncs `bpf_xdp_metadata_rx_timestamp(ctx, &u64)`,
 `bpf_xdp_metadata_rx_vlan_tag(ctx, &__be16, &u16)` return the receiving
 driver's `xdp_metadata_ops` answer (`net::bypass::xdp_buff::XdpRxMeta`,
 handed in by `run_xdp_buff` / `run_xdp_meta`): 0 with the outputs written,
-`-ENODATA`, or `-EOPNOTSUPP` without the op. They take a read-only context
+`-ENODATA`, or `-EOPNOTSUPP` without the op. The outputs are
+`&mut MaybeUninit<T>` stack slots (Linux's `MEM_FIXED_SIZE` pointers; Linux
+also accepts packet or map memory there, NARF the stack only). They take a
+read-only context
 (`XdpMdCtx`), so the verifier keeps proven packet bounds across them, and a
 program calling one must be device-bound: `LoadMetadata::xdp_dev_bound_ifindex`
 (`BPF_F_XDP_DEV_BOUND_ONLY` with `prog_ifindex`, `bpf_prog_dev_bound_init`),
