@@ -367,7 +367,9 @@ tables.
   table `firmware/smbios` retained at boot; empty = `-ENODATA`),
   `build_board2` (test fixtures). `pci::wlfw_bring_up` passes
   `check_smbios().bdf_ext` into `WlfwConfig::pci`, so the full board
-  name carries `,variant=<v>` exactly as `__ath11k_core_create_board_name`.
+  name carries `,variant=<v>` exactly as `__ath11k_core_create_board_name`,
+  and `check_smbios().alpha2` into `core::pci_start` as the core's
+  `new_alpha2` (`ab->new_alpha2`).
 - `pci::request_fw` and `wlfw::NarfFirmware` use current registry/blob invocation
   to make bounded owned payload copies before parsing or download. `FwBlob` owns
   its copied bytes and original source cap; `AsRef` returns that owned storage
@@ -1783,10 +1785,17 @@ QCN9074, so the AP-class parts start the vdev at
 `assign_vif_chanctx` (not at station association), never enable
 idle or station power save, and the two DP fields come from
 `DpHwParams`. `MacConfig::wcn6855()` is `for_hw(Wcn6855Hw20, 2, true)`.
-`current_cc_support` is recorded but has no reader yet: NARF has no
-user regulatory hint or resume `ath11k_reg_set_cc` path, and the 11d
-new-country event only arrives on firmware with the 11d offload
-service. It returns every
+With `current_cc_support`, `Mac::new` sends WMI_SET_CURRENT_COUNTRY
+for `MacConfig::alpha2` from its first `poll`: `start_pci` sets it to the
+core's SMBIOS `new_alpha2` (`ath11k_mac_register`, mac.c:10672-10678,
+sent when `new_alpha2[0] != 0`), and `Mac::config()` hands a rebuilt MAC
+(recovery, cold resume) the current `ar->alpha2` — SMBIOS or 11d-learned
+— when both bytes are set (`ath11k_mac_op_reconfig_complete`,
+`ath11k_core_resume_default`). Only the radio's root MAC (vdev slot 0)
+sends it; a virtual vdev sends none. A firmware that refuses the
+country (the 21ME does) answers with a failed-status REG event, which
+only warns. NARF has no user regulatory hint path; Linux's needs
+`CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS`, off by default. It returns every
 registered MAC. Failures latch their layer's step; the runtime is
 returned unregistered and kept alive by the caller (`AHB_RUNTIME`),
 since the firmware owns the core's memory until teardown.
@@ -2384,7 +2393,8 @@ RF acceptance must come from real platform inputs, never this inventory.
   (`narf_firmware_smbios::boot_table`, found by the `dmi-scan`
   `Stage::Core` initcall before `pci-probe-all`) with Linux's rules:
   type 0xF8, `hdr->length == 9` exactly, cc flag ISO/WW sets
-  `new_alpha2` per structure (decoded, not yet applied), `bdf_enabled`,
+  `new_alpha2` per structure (applied at registration, see §3.9),
+  `bdf_enabled`,
   first string starts `BDF_`, the first `min(strlen, 32)` bytes are
   printable ASCII, `strscpy` into 32 bytes (an over-long suffix is kept
   truncated to 31, as Linux leaves it), first structure that sets a

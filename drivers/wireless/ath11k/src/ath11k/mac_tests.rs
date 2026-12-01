@@ -968,18 +968,21 @@ impl DataPort for FakeDp {
 type TestMac = Mac<FakeWmi, FakeDp>;
 
 fn new_mac(c: DeviceCaps, reg: Option<&RegInfo>, cfg: FwCfg) -> (TestMac, Shared) {
+    new_mac_cfg(c, reg, MacConfig::wcn6855(), cfg)
+}
+
+fn new_mac_cfg(
+    c: DeviceCaps,
+    reg: Option<&RegInfo>,
+    mc: MacConfig,
+    cfg: FwCfg,
+) -> (TestMac, Shared) {
     let w: Shared = Arc::new(IrqSafeSpinLock::new(World {
         cfg: Some(cfg),
         next_desc: 1,
         ..Default::default()
     }));
-    let m = Mac::new(
-        FakeWmi(w.clone()),
-        FakeDp(w.clone()),
-        c,
-        MacConfig::wcn6855(),
-        reg,
-    );
+    let m = Mac::new(FakeWmi(w.clone()), FakeDp(w.clone()), c, mc, reg);
     (m, w)
 }
 
@@ -4380,6 +4383,145 @@ fn smoke_ath11k_mac_reg_rejected_country_not_latched() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_mac_reg_rejected_country_not_latched
+);
+
+/// REG-02 / A6: `ath11k_mac_register` (mac.c:10672-10678) sends the
+/// SMBIOS country (`ab->new_alpha2`, core.c:1407-1424) with
+/// WMI_SET_CURRENT_COUNTRY when `current_cc_support`, and keeps it as
+/// `ar->alpha2`. On the 21ME the firmware answers with a failed-status
+/// REG event (Linux's "Failed to set the requested Country regulatory
+/// setting"): the BDF regd stays, nothing else happens.
+fn smoke_ath11k_mac_smbios_country_at_registration() -> TestResult {
+    run(|| {
+        let us = us_reg(false);
+        let ca = MacConfig::wcn6855().with_country(Some(*b"CA"));
+        let ((first, rejected, regd, alpha2), err, _) = latched(|| {
+            let (mut m, w) = new_mac_cfg(default_caps(), Some(&us), ca, FwCfg::default());
+            let _ = block(m.poll());
+            let first = take_sent(&w);
+            w.lock().events.push_back(reg_cc_event(1, 0, *b"CA"));
+            w.lock().events.push_back(reg_cc_event(1, 1, *b"CA"));
+            let _ = block(m.poll());
+            (first, take_sent(&w), m.regd().alpha2, m.config().alpha2)
+        });
+        ensure!(
+            first == [set_current_country_cmd(PDEV, *b"CA\0")],
+            "registration sends the SMBIOS country"
+        );
+        ensure!(
+            rejected.is_empty() && regd == *b"US" && err == 0,
+            "firmware rejection: BDF regd kept, nothing sent, not latched"
+        );
+        ensure!(alpha2 == Some(*b"CA"), "ar->alpha2 = new_alpha2");
+        // Accepted instead: the reply is a new regd (intersected with the
+        // default, reg.c:932-939) and a started pdev gets its channel list.
+        let (mut m, w) = new_mac_cfg(default_caps(), Some(&us), ca, FwCfg::default());
+        block(m.start()).unwrap();
+        take_sent(&w);
+        w.lock().events.push_back(reg_cc_event(0, 0, *b"CA"));
+        let _ = block(m.poll());
+        let sent = take_sent(&w);
+        ensure!(
+            sent.first() == Some(&set_current_country_cmd(PDEV, *b"CA\0")),
+            "country sent first"
+        );
+        ensure!(
+            m.regd().alpha2 == *b"CA" && sent[1..] == chan_list_cmds(&m)[..],
+            "accepted country: new regd and channel list"
+        );
+        // Negative: no country, a zero first byte, no current_cc_support,
+        // or a virtual vdev (slot 1) send nothing.
+        let no_cc = MacConfig {
+            current_cc_support: false,
+            ..MacConfig::wcn6855()
+        };
+        for (mc, label) in [
+            (MacConfig::wcn6855(), "no SMBIOS country"),
+            (
+                MacConfig::wcn6855().with_country(Some([0, b'A'])),
+                "new_alpha2[0] == 0",
+            ),
+            (no_cc.with_country(Some(*b"CA")), "no current_cc_support"),
+            (ca.with_vdev(1), "virtual vdev"),
+        ] {
+            let (mut m, w) = new_mac_cfg(default_caps(), Some(&us), mc, FwCfg::default());
+            let _ = block(m.poll());
+            if !take_sent(&w).is_empty() {
+                return Err(label);
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_smbios_country_at_registration
+);
+
+/// A17 / REG-03: a rebuilt MAC (firmware recovery, cold resume) re-sends
+/// the current `ar->alpha2` when both bytes are set
+/// (`ath11k_mac_op_reconfig_complete`, mac.c:9265-9267;
+/// `ath11k_core_resume_default`, core.c:1322-1329) — the SMBIOS one, or
+/// the one 11d learned since (`ath11k_update_11d`, core.c:2391-2414).
+fn smoke_ath11k_mac_country_resent_after_rebuild() -> TestResult {
+    run(|| {
+        let us = us_reg(false);
+        let ca = MacConfig::wcn6855().with_country(Some(*b"CA"));
+        let (mut m, w) = new_mac_cfg(default_caps(), Some(&us), ca, FwCfg::default());
+        let _ = block(m.poll());
+        take_sent(&w);
+        let (mut r, w2) = new_mac_cfg(default_caps(), Some(&us), m.config(), FwCfg::default());
+        let _ = block(r.poll());
+        ensure!(
+            take_sent(&w2) == [set_current_country_cmd(PDEV, *b"CA\0")],
+            "rebuild re-sends the SMBIOS country"
+        );
+        // 11d learns DE: the rebuild carries DE.
+        let cc = u32::from_le_bytes([b'D', b'E', 0, 0]);
+        w.lock().events.push_back(event(
+            WMI_11D_NEW_COUNTRY_EVENTID,
+            &[tlv(WMI_TAG_11D_NEW_COUNTRY_EVENT, &le(&[cc]))],
+        ));
+        let _ = block(m.poll());
+        ensure!(
+            take_sent(&w) == [set_current_country_cmd(PDEV, *b"DE\0")],
+            "11d country sent"
+        );
+        ensure!(
+            m.config().alpha2 == Some(*b"DE"),
+            "ar->alpha2 = 11d country"
+        );
+        let (mut r, w3) = new_mac_cfg(default_caps(), Some(&us), m.config(), FwCfg::default());
+        let _ = block(r.poll());
+        ensure!(
+            take_sent(&w3) == [set_current_country_cmd(PDEV, *b"DE\0")],
+            "rebuild re-sends the 11d country"
+        );
+        // Negative: no country yet → no resend; a registration country
+        // with a zero second byte is sent once (Linux tests only
+        // new_alpha2[0]) but not re-sent (both bytes needed).
+        let (m, _) = new_mac(default_caps(), Some(&us), FwCfg::default());
+        ensure!(
+            m.config().alpha2.is_none(),
+            "no ar->alpha2, nothing to re-send"
+        );
+        let half = MacConfig::wcn6855().with_country(Some([b'U', 0]));
+        let (mut m, w) = new_mac_cfg(default_caps(), Some(&us), half, FwCfg::default());
+        let _ = block(m.poll());
+        ensure!(
+            take_sent(&w) == [set_current_country_cmd(PDEV, [b'U', 0, 0])],
+            "new_alpha2[0] alone is enough at registration"
+        );
+        ensure!(
+            m.config().alpha2.is_none(),
+            "resume / reconfig need both bytes"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_country_resent_after_rebuild
 );
 
 /// Unused helper kept for symmetry with the wiphy type in signatures.

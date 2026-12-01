@@ -657,6 +657,11 @@ pub struct Ath11kCore<H: Hif, Q: QmiFw> {
     /// per-phy duplicate events never replace it; every event is still
     /// queued for the MAC.
     pub reg_info: Option<Box<RegInfo>>,
+    /// `ab->new_alpha2` as `ath11k_mac_register` reads it: the SMBIOS
+    /// type-0xF8 country (`ath11k_core_check_cc_code_bdfext`, core.c:
+    /// 1407-1424; ISO code, or "00" for world-wide). Set by
+    /// [`pci_start`]; the 11d-learned code lives in the MAC (`ar->alpha2`).
+    pub new_alpha2: Option<[u8; 2]>,
     /// `seen::*`.
     pub seen: u32,
     service_ready_done: bool,
@@ -746,6 +751,7 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
             ready: None,
             mac_addr: None,
             reg_info: None,
+            new_alpha2: None,
             seen: 0,
             service_ready_done: false,
             unified_ready_done: false,
@@ -1650,8 +1656,9 @@ pub fn core_failure() -> Option<TransportError> {
 /// The PCI side of `ath11k_core_qmi_firmware_ready`, run by the MHI task
 /// after FW_READY: the probe-time CE setup Linux does in
 /// `ath11k_pci_probe` (`ath11k_hal_srng_init`, `ath11k_ce_alloc_pipes`,
-/// `ath11k_pcic_config_irq`), then the core bring-up.
-pub async fn pci_start(w: super::pci::Wlfw) {
+/// `ath11k_pcic_config_irq`), then the core bring-up. `smbios_alpha2` is
+/// the country `ath11k_core_check_smbios` found (`ab->new_alpha2`).
+pub async fn pci_start(w: super::pci::Wlfw, smbios_alpha2: Option<[u8; 2]>) {
     let dev = super::pci::with_controller(|d| {
         (
             d.params,
@@ -1713,6 +1720,7 @@ pub async fn pci_start(w: super::pci::Wlfw) {
             return;
         }
     };
+    core.new_alpha2 = smbios_alpha2;
     let mut hooks = super::runtime::DpHooks::new(
         super::dp_ring::DpHwParams::for_rev(params.hw_rev),
         params.hw_rev as u32,

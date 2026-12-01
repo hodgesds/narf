@@ -636,6 +636,11 @@ pub struct MacConfig {
     /// `hw_params.supports_monitor` (IPQ8074, IPQ6018, QCN9074): Linux
     /// removes `NL80211_IFTYPE_MONITOR` from the wiphy otherwise.
     pub supports_monitor: bool,
+    /// The country [`Mac::new`] applies with WMI_SET_CURRENT_COUNTRY
+    /// (`ath11k_reg_set_cc`): `ab->new_alpha2` (SMBIOS) at
+    /// `ath11k_mac_register`; on a recovery / cold-resume rebuild the old
+    /// MAC's `ar->alpha2` ([`Mac::config`]). `None` = nothing to send.
+    pub alpha2: Option<[u8; 2]>,
 }
 
 impl MacConfig {
@@ -687,7 +692,14 @@ impl MacConfig {
                 rev,
                 HwRev::Ipq8074 | HwRev::Ipq6018Hw10 | HwRev::Qcn9074Hw10
             ),
+            alpha2: None,
         }
+    }
+
+    /// The country to apply when the MAC is built ([`Self::alpha2`]).
+    pub const fn with_country(mut self, alpha2: Option<[u8; 2]>) -> Self {
+        self.alpha2 = alpha2;
+        self
     }
 }
 
@@ -1426,7 +1438,9 @@ struct Pending {
     /// Block Ack action frames from the AP (`ieee80211_rx_h_action` →
     /// the interface work queue).
     back_rx: VecDeque<Vec<u8>>,
-    /// `ab->new_alpha2` waiting for `ath11k_update_11d`.
+    /// A country waiting for `ath11k_reg_set_cc`: `ab->new_alpha2` for
+    /// `ath11k_update_11d`, or the registration / rebuild country
+    /// ([`MacConfig::alpha2`]).
     new_alpha2: Option<[u8; 2]>,
     /// `ath11k_regd_update_work` queued (new regd → chan list).
     regd_update: bool,
@@ -1791,6 +1805,23 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             }
         }
         wiphy.apply_regd(&reg.current());
+        // ath11k_mac_register (mac.c:10672-10678): with current_cc_support
+        // and `ab->new_alpha2[0]` set, `ar->alpha2 = new_alpha2` and
+        // `ath11k_reg_set_cc`. A rebuilt MAC gets the old `ar->alpha2`
+        // here, which `ath11k_core_resume_default` (core.c:1322-1329) and
+        // `ath11k_mac_op_reconfig_complete` (mac.c:9265-9267) re-send.
+        // That is per `ar` (radio): only the radio's root MAC, vdev slot 0,
+        // sends it — a virtual vdev (`ath11k_mac_op_add_interface`) sends
+        // no country. The command goes out from the first `poll`; the
+        // firmware's answer is an ordinary REG event (a rejection only
+        // warns).
+        let country = cfg
+            .alpha2
+            .filter(|cc| cfg.current_cc_support && cfg.vdev_id == 0 && cc[0] != 0);
+        let pending = Pending {
+            new_alpha2: country,
+            ..Pending::default()
+        };
         let max = caps.hw_max_tx_power;
         let cfg_tx_chain_mask = caps.pdev.tx_chain_mask;
         let cfg_rx_chain_mask = caps.pdev.rx_chain_mask;
@@ -1821,14 +1852,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 roc: None,
             },
             bss: Vec::new(),
-            pending: Pending::default(),
+            pending,
             txpower_limit_2g: max,
             txpower_limit_5g: max,
             reg_6ghz_ap_type: WMI_REG_INDOOR_AP,
             state_11d: State11d::Idle,
             vdev_id_11d: None,
             regdom_set_by_user: false,
-            alpha2: [0; 2],
+            alpha2: country.unwrap_or([0; 2]),
             hw_rate_code: 0,
             link: None,
             mlme_target: None,
@@ -1886,9 +1917,13 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.disconnect.take()
     }
 
-    /// The configuration the layer was built with (a restart reuses it).
+    /// The configuration the layer was built with (a restart reuses it),
+    /// carrying the current `ar->alpha2` as [`MacConfig::alpha2`]: Linux
+    /// re-sends it after a firmware restart and a cold resume when both
+    /// bytes are set (mac.c:9265-9267, core.c:1322-1329).
     pub fn config(&self) -> MacConfig {
-        self.cfg
+        let current = (self.alpha2[0] != 0 && self.alpha2[1] != 0).then_some(self.alpha2);
+        self.cfg.with_country(current)
     }
 
     /// The radio this MAC instance drives (`ar->pdev->pdev_id`): the
@@ -5116,11 +5151,13 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.flush_ap_probe_responses().await;
         self.finish_dfs_timers();
         if let Some(cc) = self.pending.new_alpha2.take() {
+            // ath11k_update_11d / ath11k_reg_set_cc: `ar->alpha2`, then
+            // WMI_SET_CURRENT_COUNTRY. Linux only warns on a send failure;
+            // NARF reports it (the firmware's refusal comes later, as a
+            // failed-status REG event, and only warns).
             self.alpha2 = cc;
             let c = set_current_country_cmd(self.caps.pdev_id, [cc[0], cc[1], 0]);
-            let _ = self
-                .cmd(c, step::SCAN_11D, 0, "11d set current country")
-                .await;
+            let _ = self.cmd(c, step::SCAN_11D, 0, "set current country").await;
         }
         // ath11k_regd_update_chan_list_work waits for a running hw scan
         // before sending; keep the update queued until then.

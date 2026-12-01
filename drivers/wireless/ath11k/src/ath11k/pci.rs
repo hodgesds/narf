@@ -1037,7 +1037,8 @@ async fn wlfw_bring_up(ctrl: MhiController<Bar0Mhi>, s: MhiStart, api: FwApi) {
     // A module has no Devicetree view; PCI Wi-Fi on x86 laptops has none.
     #[cfg(feature = "module")]
     let dt: Option<super::board::DtFacts> = None;
-    let bdf_ext = super::board::bdf_ext(super::board::check_smbios().bdf_ext, dt.as_ref());
+    let smbios = super::board::check_smbios();
+    let bdf_ext = super::board::bdf_ext(smbios.bdf_ext, dt.as_ref());
     let Some(cfg) = WlfwConfig::pci(
         s.hw_rev,
         s.vendor,
@@ -1089,7 +1090,7 @@ async fn wlfw_bring_up(ctrl: MhiController<Bar0Mhi>, s: MhiStart, api: FwApi) {
                 st.bad_frames
             );
             // Linux: ath11k_core_qmi_firmware_ready.
-            super::core::pci_start(w).await;
+            super::core::pci_start(w, smbios.alpha2).await;
         }
         Err(e) => {
             // The QMI owner has handed target-memory DMA to firmware by this

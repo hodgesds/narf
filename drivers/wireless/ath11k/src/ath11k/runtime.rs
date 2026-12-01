@@ -4611,12 +4611,14 @@ pub async fn start_pci(core: super::core::PciCore, dp: Dp) {
     // `ar`), in allocation order, each on its own global vdev slot.
     // The single-pdev path is exactly the old one: pdev 0, vdev slot 0,
     // and a caps failure strands the runtime. Each MAC takes the chip's
-    // own `ath11k_hw_params` policy ([`super::mac::MacConfig::for_hw`]).
+    // own `ath11k_hw_params` policy ([`super::mac::MacConfig::for_hw`])
+    // and the SMBIOS country `ath11k_mac_register` sets (`ab->new_alpha2`).
     let hw_cfg = super::mac::MacConfig::for_hw(
         rt.dp.cfg.hw.hw_rev,
         rt.dp.cfg.num_rxdma_per_pdev,
         rt.dp.cfg.single_pdev_only,
-    );
+    )
+    .with_country(rt.core.new_alpha2);
     let (single, radios) = match rt.pdev_radios() {
         Ok(r) => r,
         Err(e) => {
