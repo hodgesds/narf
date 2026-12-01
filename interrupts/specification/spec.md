@@ -243,7 +243,7 @@ pub fn vector::free(vector: u8) -> Result<(), VectorError>;
 pub fn affinity::irq_update_affinity_hint(vector: u8, mask: Option<u64>)
     -> Result<(), affinity::AffinityError>;
 pub fn affinity::affinity_hint(vector: u8) -> Option<u64>;
-pub enum affinity::AffinityError { NoVector, NotSettable, NoOnlineCpu, Chip }
+pub enum affinity::AffinityError { NoVector, NotSettable, NoOnlineCpu, Chip, NoSpace }
 /// The MSI chip's irq_set_affinity for one vector, installed by whoever
 /// programmed its message (narf_bus::msix for every MSI-X entry).
 pub struct affinity::Retarget { kind: &'static str,
@@ -255,6 +255,9 @@ pub fn affinity::irq_set_affinity_and_hint(vector: u8, mask: Option<u64>) -> Res
 pub fn affinity::irq_set_affinity_hint(vector: u8, mask: Option<u64>) -> Result<(), AffinityError>;
 pub fn affinity::irq_get_affinity(vector: u8) -> u64;        // u64::MAX = default
 pub fn affinity::irq_effective_cpu(vector: u8) -> Option<usize>;
+/// Linux irq_matrix (kernel/irq/matrix.c): device vectors per effective CPU.
+pub const affinity::MATRIX_ALLOC_SIZE: u16;
+pub fn affinity::irq_matrix_allocated(cpu: usize) -> u16;
 pub fn its_core::cmd_movi(devid: u32, event: u32, icid: u16) -> Cmd;
 pub unsafe fn aarch64::its::move_event(device_id: u32, event_id: u32, cpu: usize) -> Result<(), ItsError>;
 pub fn aarch64::gic::gicr_phys(cpu_index: u32) -> u64;
@@ -263,10 +266,15 @@ pub fn aarch64::gic::gicr_phys(cpu_index: u32) -> u64;
 A hint only records the driver's preference, as Linux's does
 (`irq_update_affinity_hint`). `irq_set_affinity` is `__irq_set_affinity(irq,
 mask, false)`: `-EINVAL` for a free vector, one without a `Retarget` chip
-(`!irq_can_set_affinity`) or a mask with no online CPU; otherwise the chip
-moves the vector to the first online CPU of the mask (Linux's vector matrix
-picks the least-loaded one), `-EIO` if it cannot, and the mask becomes the
-affinity. `irq_set_affinity_and_hint` (and the deprecated
+(`!irq_can_set_affinity`) or a mask with no online CPU; otherwise the CPU
+comes from the vector matrix, which counts every vector with a chip hook
+against its effective CPU: x86_64 `assign_vector_locked` keeps a vector whose
+CPU is online and in the mask, else `irq_matrix_alloc` /
+`matrix_find_best_cpu` picks the CPU with the most free vectors (lowest on a
+tie, `-ENOSPC` when none has one); aarch64 `its_set_affinity` uncounts the
+event and picks the least-loaded CPU (`cpumask_pick_least_loaded`, lowest on
+a tie), moving only when that differs. The chip moves the vector there under
+the descriptor lock, `-EIO` if it cannot, and the mask becomes the affinity. `irq_set_affinity_and_hint` (and the deprecated
 `irq_set_affinity_hint`) records the hint and applies a non-`None` mask,
 ignoring its result as `__irq_apply_affinity_hint` does. `vector::free`
 drops the descriptor (hint, affinity, chip). The MSI-X chip

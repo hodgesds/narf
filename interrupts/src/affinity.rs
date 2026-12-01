@@ -30,6 +30,9 @@ pub enum AffinityError {
     NoOnlineCpu,
     /// The chip failed to move it (`-EIO`).
     Chip,
+    /// No CPU of the mask has a free vector (`irq_matrix_alloc`:
+    /// `-ENOSPC`).
+    NoSpace,
 }
 
 impl AffinityError {
@@ -37,6 +40,7 @@ impl AffinityError {
     pub const fn errno(self) -> i32 {
         match self {
             AffinityError::Chip => 5,
+            AffinityError::NoSpace => 28,
             _ => 22,
         }
     }
@@ -85,59 +89,192 @@ struct Desc {
     effective: Option<u16>,
 }
 
-static DESCS: IrqSafeSpinLock<[Desc; 256]> = IrqSafeSpinLock::new(
-    [Desc {
+/// The per-CPU half of Linux's `struct irq_matrix` (`kernel/irq/matrix.c`
+/// `struct cpumap`): how many device vectors each CPU is the effective
+/// target of (`cm->allocated`; on aarch64 the ITS's `cpu_lpi_count`
+/// `unmanaged` count, kept the same way). NARF's vectors are global — the
+/// same IDT slot / LPI on every CPU — so only the count, not a per-CPU
+/// bitmap, is kept; `available` is [`MATRIX_ALLOC_SIZE`] minus it.
+struct Matrix {
+    descs: [Desc; 256],
+    allocated: [u16; 64],
+}
+
+static DESCS: IrqSafeSpinLock<Matrix> = IrqSafeSpinLock::new(Matrix {
+    descs: [Desc {
         retarget: None,
         affinity: None,
         effective: None,
     }; 256],
-);
+    allocated: [0; 64],
+});
 
-/// Install the chip hook that moves `vector` (its MSI-X entry was just
-/// programmed for `cpu`, the vector's effective CPU).
-pub fn set_retarget(vector: u8, retarget: Retarget, cpu: usize) {
-    let mut descs = DESCS.lock();
-    let d = &mut descs[usize::from(vector)];
-    d.retarget = Some(retarget);
-    d.effective = u16::try_from(cpu).ok();
+/// `irq_matrix_alloc_init`'s `matrix_bits - ...`: the device vectors one CPU
+/// can hold (`m->alloc_end - m->alloc_start`, x86 `FIRST_EXTERNAL_VECTOR`
+/// .. `FIRST_SYSTEM_VECTOR` without the system vectors in between).
+pub const MATRIX_ALLOC_SIZE: u16 = {
+    let mut n = 0u16;
+    let mut v = crate::vector::ALLOC_BASE as u16;
+    while v <= crate::vector::ALLOC_MAX as u16 {
+        if crate::vector::allocatable(v as u8) {
+            n += 1;
+        }
+        v += 1;
+    }
+    n
+};
+
+impl Matrix {
+    /// Move `vector`'s accounting to `cpu` (`irq_matrix_free` on the old
+    /// CPU, `irq_matrix_assign` / `cm->allocated++` on the new one).
+    fn set_effective(&mut self, vector: u8, cpu: Option<usize>) {
+        let d = &mut self.descs[usize::from(vector)];
+        if let Some(old) = d.effective {
+            if let Some(n) = self.allocated.get_mut(usize::from(old)) {
+                *n = n.saturating_sub(1);
+            }
+        }
+        d.effective = cpu.and_then(|c| u16::try_from(c).ok());
+        if let Some(new) = d.effective {
+            if let Some(n) = self.allocated.get_mut(usize::from(new)) {
+                *n = n.saturating_add(1);
+            }
+        }
+    }
 }
 
-/// Drop `vector`'s chip hook (its entry was torn down).
+/// `matrix_find_best_cpu(m, msk)`: the CPU of `msk` (already narrowed to the
+/// online CPUs) with the most available vectors, the lowest-numbered on a
+/// tie (`cm->available <= maxavl` skips equals); a CPU with none available
+/// is never chosen.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn find_best_cpu(allocated: &[u16; 64], msk: u64) -> Option<usize> {
+    let mut best = None;
+    let mut maxavl = 0u16;
+    for (cpu, &n) in allocated.iter().enumerate() {
+        if msk & (1 << cpu) == 0 {
+            continue;
+        }
+        let avl = MATRIX_ALLOC_SIZE.saturating_sub(n);
+        if avl <= maxavl {
+            continue;
+        }
+        best = Some(cpu);
+        maxavl = avl;
+    }
+    best
+}
+
+/// `cpumask_pick_least_loaded(d, msk)` (`irq-gic-v3-its.c`): the CPU of
+/// `msk` with the fewest LPIs (`its_read_lpi_count`), the lowest-numbered on
+/// a tie.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+fn pick_least_loaded(counts: &[u16; 64], msk: u64) -> Option<usize> {
+    let mut best = None;
+    let mut count = u32::MAX;
+    for (cpu, &n) in counts.iter().enumerate() {
+        if msk & (1 << cpu) == 0 {
+            continue;
+        }
+        if u32::from(n) < count {
+            best = Some(cpu);
+            count = u32::from(n);
+        }
+    }
+    best
+}
+
+/// `irq_matrix_allocated(vector_matrix)` for one CPU: the device vectors
+/// delivered to `cpu`.
+pub fn irq_matrix_allocated(cpu: usize) -> u16 {
+    DESCS.lock().allocated.get(cpu).copied().unwrap_or(0)
+}
+
+/// Install the chip hook that moves `vector` (its MSI-X entry was just
+/// programmed for `cpu`, the vector's effective CPU, which the vector
+/// matrix now counts against `cpu`).
+pub fn set_retarget(vector: u8, retarget: Retarget, cpu: usize) {
+    let mut m = DESCS.lock();
+    m.descs[usize::from(vector)].retarget = Some(retarget);
+    m.set_effective(vector, Some(cpu));
+}
+
+/// Drop `vector`'s chip hook (its entry was torn down); the matrix stops
+/// counting it (`irq_matrix_free`).
 pub fn clear_retarget(vector: u8) {
-    let mut descs = DESCS.lock();
-    let d = &mut descs[usize::from(vector)];
-    d.retarget = None;
-    d.effective = None;
+    let mut m = DESCS.lock();
+    m.descs[usize::from(vector)].retarget = None;
+    m.set_effective(vector, None);
+}
+
+/// The chip's CPU choice for a move of `vector` to the online CPUs
+/// `usable`; `Ok(None)` keeps the current target.
+///
+/// x86_64 `apic_set_affinity` → `assign_vector_locked`: a vector whose
+/// current CPU is online and in the mask stays where it is; otherwise
+/// `irq_matrix_alloc` picks the CPU with the most available vectors
+/// (`matrix_find_best_cpu`), `-ENOSPC` when none has one.
+///
+/// aarch64 `its_set_affinity` → `its_select_cpu`: the event's own LPI is
+/// uncounted first (`its_dec_lpi_count`), then the least-loaded CPU of the
+/// mask is picked (`cpumask_pick_least_loaded`, lowest on a tie), so a
+/// vector can move off a CPU that is in the mask; the same CPU means no
+/// MOVI.
+fn choose_cpu(m: &Matrix, vector: u8, usable: u64) -> Result<Option<usize>, AffinityError> {
+    let current = m.descs[usize::from(vector)].effective.map(usize::from);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut counts = m.allocated;
+        if let Some(n) = current.and_then(|c| counts.get_mut(c)) {
+            *n = n.saturating_sub(1);
+        }
+        let cpu = pick_least_loaded(&counts, usable).ok_or(AffinityError::NoOnlineCpu)?;
+        Ok((Some(cpu) != current).then_some(cpu))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        if let Some(c) = current {
+            if c < 64 && usable & (1 << c) != 0 {
+                return Ok(None);
+            }
+        }
+        find_best_cpu(&m.allocated, usable)
+            .map(Some)
+            .ok_or(AffinityError::NoSpace)
+    }
 }
 
 /// `irq_set_affinity(irq, cpumask)` (`__irq_set_affinity(irq, mask, false)`
 /// → `irq_set_affinity_locked` → `irq_do_set_affinity`): the mask is
-/// narrowed to the online CPUs, the chip moves the vector to one of them
-/// (the first; Linux's x86 vector matrix picks the least-loaded CPU of the
-/// mask, which is the same CPU while no other vector competes), and the
-/// mask becomes the vector's affinity. `-EINVAL` for a free vector, one
-/// whose chip cannot set affinity, or a mask with no online CPU; `-EIO`
-/// when the chip fails.
+/// narrowed to the online CPUs, the chip picks one of them from the vector
+/// matrix ([`choose_cpu`]: x86 keeps a CPU already in the mask, else the one
+/// with the most free vectors; the ITS the least-loaded) and moves the
+/// vector there, and the mask becomes the vector's affinity. `-EINVAL` for a
+/// free vector, one whose chip cannot set affinity, or a mask with no online
+/// CPU; `-ENOSPC` when no CPU of the mask has a free vector; `-EIO` when the
+/// chip fails.
 pub fn irq_set_affinity(vector: u8, mask: u64) -> Result<(), AffinityError> {
     if !crate::vector::is_allocated(vector) {
         return Err(AffinityError::NoVector);
     }
-    let retarget = DESCS.lock()[usize::from(vector)]
-        .retarget
-        .ok_or(AffinityError::NotSettable)?;
     let online = narf_lib::smp::online_bitmap();
     let usable = mask & online;
+    // One descriptor lock across choice, move and accounting, as
+    // `irq_set_affinity_locked` holds `desc->lock` (and x86 `vector_lock`).
+    let mut m = DESCS.lock();
+    let retarget = m.descs[usize::from(vector)]
+        .retarget
+        .ok_or(AffinityError::NotSettable)?;
     if usable == 0 {
         return Err(AffinityError::NoOnlineCpu);
     }
-    let cpu = usable.trailing_zeros() as usize;
-    if !(retarget.retarget)(retarget.cookie, vector, cpu) {
-        return Err(AffinityError::Chip);
+    if let Some(cpu) = choose_cpu(&m, vector, usable)? {
+        if !(retarget.retarget)(retarget.cookie, vector, cpu) {
+            return Err(AffinityError::Chip);
+        }
+        m.set_effective(vector, Some(cpu));
     }
-    let mut descs = DESCS.lock();
-    let d = &mut descs[usize::from(vector)];
-    d.affinity = Some(mask);
-    d.effective = u16::try_from(cpu).ok();
+    m.descs[usize::from(vector)].affinity = Some(mask);
     Ok(())
 }
 
@@ -161,7 +298,7 @@ pub fn irq_set_affinity_hint(vector: u8, mask: Option<u64>) -> Result<(), Affini
 /// `irq_get_affinity_mask(irq)` / `/proc/irq/N/smp_affinity`: the mask set
 /// by [`irq_set_affinity`], every CPU (`irq_default_affinity`) before.
 pub fn irq_get_affinity(vector: u8) -> u64 {
-    DESCS.lock()[usize::from(vector)]
+    DESCS.lock().descs[usize::from(vector)]
         .affinity
         .unwrap_or(u64::MAX)
 }
@@ -169,13 +306,17 @@ pub fn irq_get_affinity(vector: u8) -> u64 {
 /// `irq_data_get_effective_affinity_mask`'s CPU: where the vector is
 /// delivered, if a chip hook recorded it.
 pub fn irq_effective_cpu(vector: u8) -> Option<usize> {
-    DESCS.lock()[usize::from(vector)].effective.map(usize::from)
+    DESCS.lock().descs[usize::from(vector)]
+        .effective
+        .map(usize::from)
 }
 
 /// The vector's descriptor goes away with it.
 pub(crate) fn forget(vector: u8) {
     HINTS.lock()[usize::from(vector)] = None;
-    DESCS.lock()[usize::from(vector)] = Desc::default();
+    let mut m = DESCS.lock();
+    m.set_effective(vector, None);
+    m.descs[usize::from(vector)] = Desc::default();
 }
 
 fn smoke_interrupts_affinity_hint_follows_the_vector() -> narf_kernel_test::TestResult {
@@ -238,6 +379,7 @@ fn smoke_interrupts_set_affinity_moves_through_the_chip() -> narf_kernel_test::T
         if irq_set_affinity(v, 1) != Err(AffinityError::NotSettable) {
             return Err("a vector without a chip must refuse affinity");
         }
+        // Programmed for CPU 63, which is never online here.
         set_retarget(
             v,
             Retarget {
@@ -245,9 +387,9 @@ fn smoke_interrupts_set_affinity_moves_through_the_chip() -> narf_kernel_test::T
                 retarget: chip,
                 cookie: 0x51,
             },
-            0,
+            63,
         );
-        if irq_get_affinity(v) != u64::MAX || irq_effective_cpu(v) != Some(0) {
+        if irq_get_affinity(v) != u64::MAX || irq_effective_cpu(v) != Some(63) {
             return Err("a fresh descriptor has the default affinity");
         }
         // CPU 0 (the BSP) is online: the chip moves the vector there.
@@ -258,6 +400,15 @@ fn smoke_interrupts_set_affinity_moves_through_the_chip() -> narf_kernel_test::T
             || irq_effective_cpu(v) != Some(0)
         {
             return Err("irq_do_set_affinity must narrow to online CPUs and call the chip");
+        }
+        // Already on CPU 0, which the new mask holds: assign_vector_locked
+        // keeps the vector there and its_set_affinity sends no MOVI.
+        MOVED.store(0, Ordering::Release);
+        if irq_set_affinity(v, 1).is_err()
+            || MOVED.load(Ordering::Acquire) != 0
+            || irq_get_affinity(v) != 1
+        {
+            return Err("a vector already on a CPU of the mask must not move");
         }
         if irq_set_affinity(v, 1 << 63) != Err(AffinityError::NoOnlineCpu) {
             return Err("a mask without an online CPU is -EINVAL");
@@ -277,7 +428,7 @@ fn smoke_interrupts_set_affinity_moves_through_the_chip() -> narf_kernel_test::T
                 retarget: chip,
                 cookie: 0xbad,
             },
-            0,
+            63,
         );
         if irq_set_affinity(v, 1) != Err(AffinityError::Chip)
             || AffinityError::Chip.errno() != 5
@@ -299,4 +450,66 @@ fn smoke_interrupts_set_affinity_moves_through_the_chip() -> narf_kernel_test::T
 narf_kernel_test::kernel_test_in!(
     "interrupts",
     smoke_interrupts_set_affinity_moves_through_the_chip
+);
+
+/// The vector matrix's CPU choice, on synthetic per-CPU counts: Linux
+/// `matrix_find_best_cpu` (most available, lowest CPU on a tie, never a CPU
+/// with nothing free) and the ITS's `cpumask_pick_least_loaded` (fewest
+/// LPIs, lowest on a tie); then the accounting of one vector as it is
+/// assigned, moved and freed.
+fn smoke_interrupts_matrix_picks_the_least_loaded_cpu() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    fn chip(_: u64, _: u8, _: usize) -> bool {
+        true
+    }
+    let mut counts = [0u16; 64];
+    counts[0] = 3;
+    counts[1] = 1;
+    counts[2] = 1;
+    counts[3] = MATRIX_ALLOC_SIZE;
+    if find_best_cpu(&counts, 0b1111) != Some(1) {
+        return TestResult::Fail("matrix_find_best_cpu: most available, lowest on a tie");
+    }
+    if find_best_cpu(&counts, 0b1001) != Some(0) || find_best_cpu(&counts, 0b1000).is_some() {
+        return TestResult::Fail("matrix_find_best_cpu never picks a full CPU");
+    }
+    if find_best_cpu(&counts, 0).is_some() {
+        return TestResult::Fail("an empty mask has no best CPU");
+    }
+    if pick_least_loaded(&counts, 0b0111) != Some(1)
+        || pick_least_loaded(&counts, 0b1001) != Some(0)
+        || pick_least_loaded(&counts, 0).is_some()
+    {
+        return TestResult::Fail("cpumask_pick_least_loaded: fewest, lowest on a tie");
+    }
+    let Ok(v) = crate::vector::alloc() else {
+        return TestResult::Skip("no free vector");
+    };
+    let before = (irq_matrix_allocated(0), irq_matrix_allocated(62));
+    set_retarget(
+        v,
+        Retarget {
+            kind: "test",
+            retarget: chip,
+            cookie: 0,
+        },
+        62,
+    );
+    let assigned = (irq_matrix_allocated(0), irq_matrix_allocated(62));
+    let moved = irq_set_affinity(v, 1).is_ok();
+    let after_move = (irq_matrix_allocated(0), irq_matrix_allocated(62));
+    let _ = crate::vector::free(v);
+    let freed = (irq_matrix_allocated(0), irq_matrix_allocated(62));
+    if assigned != (before.0, before.1 + 1)
+        || !moved
+        || after_move != (before.0 + 1, before.1)
+        || freed != before
+    {
+        return TestResult::Fail("irq_matrix accounting must follow the effective CPU");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "interrupts",
+    smoke_interrupts_matrix_picks_the_least_loaded_cpu
 );
