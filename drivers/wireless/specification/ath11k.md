@@ -678,6 +678,14 @@ never replace it),
   `htt_send(payload)`, `take_htt`, `wait_htt(timeout)`. Queued events
   are `WmiRx { id, frame }` (`frame` keeps `wmi_cmd_hdr`, so
   `wmi::decode_event(&frame)` applies); queues hold 512, oldest dropped.
+  The runtime then routes them (`Rt::route_wmi_events`) into one queue per
+  vdev, 128 deep (`MAX_PENDING_WMI_EVENTS`), oldest dropped: vdev-tagged
+  replies go to their vdev, pdev-wide ones (MGMT_RX, regulatory, DFS) to
+  every vdev; UPDATE_STATS, PDEV_TEMPERATURE and PDEV_CTL_FAILSAFE_CHECK
+  are consumed by the runtime itself. LINUX-GAP: `ath11k_wmi_tlv_op_rx`
+  dispatches synchronously and never drops; a reply here is lost only if
+  more than 128 events reach its vdev's queue before that MAC polls (a
+  dense scan while another vdev sits idle).
 - WMI RX is `ath11k_wmi_tlv_op_rx`: SERVICE_READY / AVAILABLE / EXT /
   EXT2 / READY / REG_CHAN_LIST update the core (REG is queued too);
   everything else is queued. HTC frames for an endpoint nobody owns, and
