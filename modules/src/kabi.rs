@@ -1260,6 +1260,27 @@ kernel_abi! {
         narf_bus::driver_match::module_netif_set_tx_meta_callback(owner, dev, ifindex, callback)
     }
 
+    /// Make the module's `extern "C" fn(cookie, mac, mtu, flags, addrs, n)
+    /// -> i32` the interface's device control: the stack's MAC, MTU and
+    /// rx-mode (bit 0 promiscuous, bit 1 all-multicast, and `n` 8-byte
+    /// address records: MAC, 1 unicast / 0 multicast, pad) reach it in the
+    /// module's domain (`ndo_set_mac_address`, `ndo_change_mtu`,
+    /// `ndo_set_rx_mode`). A negative return fails the change.
+    ///
+    /// # Safety
+    /// `callback` has that signature and stays mapped until device teardown
+    /// (the interface, and with it the hook, goes with the context).
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_config_callback(dev: u64, ifindex: u32, callback: usize, cookie: u64) -> i32 {
+        if callback == 0 {
+            return -22;
+        }
+        // SAFETY: the module supplies the documented C callback address.
+        let callback: crate::kabi_net::ModuleConfigFn = unsafe { core::mem::transmute(callback) };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_net::set_config_callback(owner, dev, ifindex, callback, cookie)
+    }
+
     /// `num_online_cpus()`.
     ///
     /// # Safety

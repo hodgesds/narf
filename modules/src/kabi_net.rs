@@ -2,6 +2,7 @@
 //! `narf_netif_name`, `narf_netif_rx_meta`, `narf_netif_set_link_info`,
 //! `narf_netif_set_offloads`, `narf_netif_set_hw_features`,
 //! `narf_netif_set_admin`, `narf_netif_set_tx_meta_callback`,
+//! `narf_netif_set_config_callback`,
 //! `narf_cpu_count`, `narf_current_cpu`, `narf_pci_pm_register`,
 //! `narf_pci_pm_op`, `narf_pci_pm_unregister`).
 //!
@@ -215,6 +216,83 @@ pub(crate) fn set_admin(owner: u64, dev: u64, ifindex: u32, up: u32) -> i32 {
         Err(e) => return e,
     };
     if narf_net::iface::set_link_state(&name, up != 0) {
+        0
+    } else {
+        ENODEV
+    }
+}
+
+// ── device configuration from the stack ─────────────────────────────
+
+/// `narf_netif_set_config_callback`'s callback: the address, MTU, rx-mode
+/// flags ([`CONFIG_PROMISC`], [`CONFIG_ALLMULTI`]) and the `n` address
+/// records (8 bytes each: MAC, 1 = unicast / 0 = multicast, pad) the stack
+/// wants. 0 or a negative errno.
+pub type ModuleConfigFn = extern "C" fn(
+    cookie: u64,
+    mac: *const u8,
+    mtu: u32,
+    flags: u32,
+    addrs: *const u8,
+    n: usize,
+) -> i32;
+
+pub const CONFIG_PROMISC: u32 = 1 << 0;
+pub const CONFIG_ALLMULTI: u32 = 1 << 1;
+/// Bytes per address record.
+pub const CONFIG_ADDR_LEN: usize = 8;
+
+/// The module's `ndo_set_mac_address` / `ndo_change_mtu` /
+/// `ndo_set_rx_mode` as the interface's `DeviceControl`.
+#[derive(Debug)]
+struct ModuleDeviceControl {
+    owner: u64,
+    callback: ModuleConfigFn,
+    cookie: u64,
+}
+
+impl narf_net::iface::DeviceControl for ModuleDeviceControl {
+    fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
+        let mut addrs = Vec::with_capacity(config.addresses.len() * CONFIG_ADDR_LEN);
+        for a in &config.addresses {
+            addrs.extend_from_slice(&a.addr);
+            addrs.push(u8::from(a.unicast));
+            addrs.push(0);
+        }
+        let flags = (u32::from(config.promiscuous) * CONFIG_PROMISC)
+            | (u32::from(config.all_multicast) * CONFIG_ALLMULTI);
+        let (callback, cookie, mac, mtu) = (self.callback, self.cookie, config.mac, config.mtu);
+        let n = config.addresses.len();
+        let rc = crate::call_in_module_context(self.owner, || {
+            callback(cookie, mac.as_ptr(), mtu, flags, addrs.as_ptr(), n)
+        });
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc.saturating_neg())
+        }
+    }
+}
+
+/// Install the module's configuration callback as the interface's
+/// `DeviceControl` (no ethtool ops: `nic()` stays `None`).
+pub(crate) fn set_config_callback(
+    owner: u64,
+    dev: u64,
+    ifindex: u32,
+    callback: ModuleConfigFn,
+    cookie: u64,
+) -> i32 {
+    let name = match netif_name(owner, dev, ifindex) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let ops = Arc::new(ModuleDeviceControl {
+        owner,
+        callback,
+        cookie,
+    });
+    if narf_net::iface::set_device_control(&name, ops) {
         0
     } else {
         ENODEV
@@ -452,6 +530,56 @@ fn smoke_kabi_net_exports_check_owner_and_tx_meta() -> TestResult {
     extern "C" fn tx_meta(_dev: u64, _frame: *const u8, _len: usize, _meta: u64) -> i32 {
         0
     }
+    static SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    /// Records cookie, MTU, flags and the first record's kind; refuses an
+    /// MTU of 9000 with `-EINVAL`.
+    extern "C" fn config(
+        cookie: u64,
+        mac: *const u8,
+        mtu: u32,
+        flags: u32,
+        addrs: *const u8,
+        n: usize,
+    ) -> i32 {
+        if mtu == 9000 {
+            return -22;
+        }
+        // SAFETY: the kernel lends six MAC bytes and `n` records.
+        let (m0, unicast) = unsafe { (*mac, if n > 0 { *addrs.add(6) } else { 2 }) };
+        let v = cookie
+            | (u64::from(mtu) << 8)
+            | (u64::from(flags) << 32)
+            | (u64::from(unicast) << 40)
+            | (u64::from(m0) << 48);
+        SEEN.store(v, core::sync::atomic::Ordering::SeqCst);
+        0
+    }
+    // The stack's DeviceControl dispatch: a configure of the module's
+    // interface reaches the callback with the flat values.
+    fn configure_through_stack(name: &str) -> bool {
+        let ok_cfg = narf_net::iface::DeviceConfig {
+            mac: [2, 0, 0, 0, 0x20, 1],
+            mtu: 1500,
+            promiscuous: false,
+            all_multicast: true,
+            addresses: alloc::vec![narf_net::iface::HwAddr {
+                addr: [0x33, 0x33, 0, 0, 0, 1],
+                unicast: false,
+                refcount: 1,
+            }],
+        };
+        let Some(ops) = narf_net::iface::device_control(name) else {
+            return false;
+        };
+        let first = ops.configure(&ok_cfg).is_ok()
+            && SEEN.load(core::sync::atomic::Ordering::SeqCst)
+                == 7 | (1500 << 8) | (u64::from(CONFIG_ALLMULTI) << 32) | (2u64 << 48);
+        let refused = ops.configure(&narf_net::iface::DeviceConfig {
+            mtu: 9000,
+            ..ok_cfg
+        }) == Err(22);
+        first && refused && ops.nic().is_none()
+    }
     let Some((name, ifindex)) = narf_bus::driver_match::__install_module_netif_for_test(
         OWNER,
         TOKEN,
@@ -496,6 +624,9 @@ fn smoke_kabi_net_exports_check_owner_and_tx_meta() -> TestResult {
         ) == 0,
         set_hw_features(OWNER + 1, TOKEN, ifindex, 1, 1) == ENODEV,
         set_admin(OWNER, TOKEN, ifindex, 2) == EINVAL,
+        set_config_callback(OWNER + 1, TOKEN, ifindex, config, 7) == ENODEV,
+        set_config_callback(OWNER, TOKEN, ifindex, config, 7) == 0,
+        configure_through_stack(&name),
         pm_op(OWNER, TOKEN, PM_OP_SAVE_STATE, 0) == ENODEV,
         pm_unregister(OWNER, TOKEN) == ENODEV,
     ];

@@ -826,6 +826,7 @@ narf_netif_set_tx_meta_callback(dev, ifindex, callback) -> i32
 narf_netif_set_offloads(dev, ifindex, flags, max_tso_bytes) -> i32
 narf_netif_set_hw_features(dev, ifindex, hw_features, features) -> i32
 narf_netif_set_admin(dev, ifindex, up) -> i32
+narf_netif_set_config_callback(dev, ifindex, callback, cookie) -> i32
 narf_cpu_count() -> u32
 narf_current_cpu() -> u32
 narf_pci_pm_register(dev, ifindex, callback, cookie) -> i32
@@ -840,6 +841,11 @@ narf_pci_pm_unregister(dev) -> i32
   non-plain metadata. Only then may `narf_netif_set_offloads` advertise TX
   checksum, TSO or VLAN insertion (`-EOPNOTSUPP` before), so the stack never
   hands a module a frame whose offload it cannot see.
+- **Device configuration.** `narf_netif_set_config_callback` installs a
+  `DeviceControl` proxy, so the stack's MAC, MTU and rx-mode changes
+  (`ndo_set_mac_address`, `ndo_change_mtu`, `ndo_set_rx_mode` with the
+  unicast / multicast lists) enter the module through the callback gate.
+  Its `nic()` stays `None`: ethtool is not carried.
 - **RX metadata** decodes to `narf_net::RxMeta` and enters
   `narf_net::iface::on_rx_frame_meta` with the recorded queue, so GRO,
   checksum skipping and hash consumers see what the driver set.
@@ -851,8 +857,7 @@ narf_pci_pm_unregister(dev) -> i32
   context's retirement (failed probe, unload) withdraws the registration,
   so system PM never calls unmapped module text.
 
-Still Rust-only: `NicControl` (ethtool), `DeviceControl` (MAC / MTU /
-rx-mode from the stack), the `Interface` registry and its frame rings,
+Still Rust-only: `NicControl` (ethtool), the `Interface` registry and its frame rings,
 `TxBackpressure`, the bypass classifier (XDP), `narf_time::phc`
 (PHC), `narf_net::macsec`, the hwmon registry and the PCI shutdown / remove
 upcalls. Each is a trait object or `repr(Rust)` request family; carrying it

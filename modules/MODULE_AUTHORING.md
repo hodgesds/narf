@@ -219,6 +219,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_netif_set_offloads` | `(u64, u32, u32, u32) -> i32` | advertise the frame-contract offloads: flags bit 0 TX checksum, bit 1 RX checksum, bit 2 VLAN insert, and the largest TSO frame; TX offloads need the meta callback first (`-95`); requires `NetIface` |
 | `narf_netif_set_hw_features` | `(u64, u32, u64, u64) -> i32` | the driver's own `NETIF_F_*` `hw_features` / `features` outside the frame contract (`ethtool -k`); requires `NetIface` |
 | `narf_netif_set_admin` | `(u64, u32, u32) -> i32` | set `IFF_UP` from the driver (its own `dev_open` / `dev_close`, a failed open going back down); requires `NetIface` |
+| `narf_netif_set_config_callback` | `(u64, u32, usize, u64) -> i32` | the interface's device control: `extern "C" fn(cookie, mac, mtu, flags, addrs, n) -> i32` gets the stack's MAC, MTU and rx-mode (bit 0 promiscuous, bit 1 all-multicast; `n` 8-byte records: MAC, 1 unicast / 0 multicast, pad); a negative return fails the change; requires `NetIface` |
 | `narf_cpu_count` | `() -> u32` | `num_online_cpus()` |
 | `narf_current_cpu` | `() -> u32` | `smp_processor_id()` of the calling upcall |
 | `narf_pci_pm_register` | `(u64, u32, usize, u64) -> i32` | the module's `dev_pm_ops` behind the PCI bus PM layer: `extern "C" fn(cookie, phase) -> i32` with phase 1 suspend, 2 resume, 3 freeze, 4 thaw, 5 poweroff, 6 restore (0 ok, `-16` busy); named after interface `ifindex` (0 none); withdrawn at unload; requires `BusDevice` |
