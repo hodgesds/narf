@@ -1062,6 +1062,7 @@ narf_pci_intx_pin(dev, out_pin) -> i32
 narf_pci_intx_route(dev, out_line, out_flags) -> i32
 narf_pci_intx_bind(dev, callback, cookie, out_vector) -> i32
 narf_pci_intx_unmask(dev) -> i32
+narf_pci_intx_set_wake(dev, on) -> i32
 narf_pci_intx_release(dev) -> i32
 narf_mmio_read64(dev, bar, off, out) -> i32
 narf_mmio_write64(dev, bar, off, value) -> i32

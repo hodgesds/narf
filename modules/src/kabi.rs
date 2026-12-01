@@ -3549,6 +3549,18 @@ kernel_abi! {
         crate::kabi_ctl::intx_unmask(owner, dev)
     }
 
+    /// `enable_irq_wake` / `disable_irq_wake` (`on` 1 / 0) for the bound
+    /// INTx line. `-ENOENT` without one, `-ENXIO` when the interrupt
+    /// controller cannot route a wake.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_intx_set_wake(dev: u64, on: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_ctl::intx_set_wake(owner, dev, on != 0)
+    }
+
     /// Release the bound INTx line (masked, handler removed, vector freed).
     ///
     /// # Safety

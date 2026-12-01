@@ -1313,6 +1313,35 @@ pub mod narf_interrupts {
             pub fn unmask(&self) {
                 self.0.unmask()
             }
+
+            /// Linux `enable_irq_wake` / `disable_irq_wake` for this line
+            /// (`narf_pci_intx_set_wake`).
+            pub fn set_wake(&self, on: bool) -> Result<(), super::wake::WakeError> {
+                self.0.set_wake(on).map_err(|e| match e {
+                    -22 => super::wake::WakeError::InvalidVector,
+                    _ => super::wake::WakeError::Unsupported,
+                })
+            }
+
+            pub fn wake_armed(&self) -> bool {
+                self.0.wake_armed()
+            }
+        }
+    }
+
+    /// `narf_interrupts::wake`: why a line cannot be a wake source.
+    pub mod wake {
+        /// `WakeError`.
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub enum WakeError {
+            /// The interrupt controller cannot route a wake.
+            Unsupported,
+            /// Not a wake-capable vector.
+            InvalidVector,
+            /// Wake depth would overflow.
+            Overflow,
+            /// A disable without a matching enable.
+            Unbalanced,
         }
     }
 }

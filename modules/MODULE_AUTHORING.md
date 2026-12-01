@@ -275,6 +275,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_pci_intx_route` | `(u64, *mut u32, *mut u32) -> i32` | `pdev->irq`: the IOAPIC GSI (`_PRT`) or GIC SPI (`interrupt-map`, pin swizzled to the root bus) with flags bit 0 level, bit 1 active-low, bit 2 GIC; `-2` no pin, `-6` no route; requires `BusDevice` |
 | `narf_pci_intx_bind` | `(u64, usize, u64, *mut u16) -> i32` | bind the routed INTx as a masked oneshot line; `extern "C" fn(cookie) -> i32` runs after each delivery, as `narf_irq_set_handler`'s; stores the kernel vector; `-16` shared / bound, `-6` no level route; requires `BusDevice` |
 | `narf_pci_intx_unmask` | `(u64) -> i32` | re-enable the line once the handler cleared its source; requires `BusDevice` |
+| `narf_pci_intx_set_wake` | `(u64, u32) -> i32` | `enable_irq_wake` / `disable_irq_wake` (`on` 1 / 0) for the bound INTx line; `-2` none bound, `-6` no wake routing; requires `BusDevice` |
 | `narf_pci_intx_release` | `(u64) -> i32` | `free_irq` for the INTx line (also at teardown); requires `BusDevice` |
 | `narf_usb_config_descriptor` | `(u64, *mut u8, usize, *mut usize) -> i32` | copy the probed configuration descriptor; `-105` with the required length when short; requires `BusDevice` |
 | `narf_usb_configure` | `(u64, *const u8, usize, usize, u64, *mut u64) -> i32` | configure endpoints by address (attributes come from the descriptor); returns a request id |

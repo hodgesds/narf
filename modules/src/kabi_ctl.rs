@@ -1055,6 +1055,25 @@ pub(crate) fn intx_unmask(owner: u64, dev: u64) -> i32 {
     }
 }
 
+/// `irq_set_irq_wake(pdev->irq, on)` (`enable_irq_wake` /
+/// `disable_irq_wake`) for the bound INTx line (`oneshot::Line::set_wake`,
+/// one wake user per line): an armed line stays unmasked across the
+/// system-PM owner's suspend window, and its delivery there is a system
+/// wakeup. `-ENOENT` without a bound line, `-ENXIO` when the interrupt
+/// controller cannot route a wake (no `irq_set_wake`), `-EINVAL` for a
+/// vector that is no wake source.
+pub(crate) fn intx_set_wake(owner: u64, dev: u64, on: bool) -> i32 {
+    let g = INTX.lock();
+    let Some(r) = g.iter().find(|r| r.owner == owner && r.dev == dev) else {
+        return ENOENT;
+    };
+    match r.line.set_wake(on) {
+        Ok(()) => 0,
+        Err(narf_interrupts::wake::WakeError::Unsupported) => ENXIO,
+        Err(_) => EINVAL,
+    }
+}
+
 /// `free_irq` + `pci_free_irq_vectors` for the INTx line: masked, handler
 /// removed, vector freed (`Line`'s drop).
 pub(crate) fn intx_release(owner: u64, dev: u64) -> i32 {
@@ -1551,6 +1570,9 @@ fn smoke_kabi_ctl_pci_remove_upcall() -> TestResult {
         !module_remove(OWNER, TOKEN + 1),
         !module_remove(OWNER + 1, TOKEN),
         module_remove(OWNER, TOKEN) && REMOVE_SEEN.load(Ordering::SeqCst) == 5,
+        // No INTx line on the MMIO fixture: nothing to arm.
+        intx_set_wake(OWNER, TOKEN, true) == ENOENT,
+        intx_set_wake(OWNER, TOKEN, false) == ENOENT,
         // Removed once: the registration is gone.
         !module_remove(OWNER, TOKEN) && REMOVE_SEEN.load(Ordering::SeqCst) == 5,
         pci_register_remove(OWNER, TOKEN, remove, 7) == 0,

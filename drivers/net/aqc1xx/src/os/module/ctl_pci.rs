@@ -157,6 +157,8 @@ fn route_owner(line: u32, gic: bool) -> Option<u64> {
 pub struct IntxLine {
     token: u64,
     v: u8,
+    /// `set_wake(true)` took effect.
+    wake: core::sync::atomic::AtomicBool,
 }
 
 impl IntxLine {
@@ -167,6 +169,23 @@ impl IntxLine {
     pub fn unmask(&self) {
         // SAFETY: plain value; the KABI validates the token.
         let _ = unsafe { ffi::narf_pci_intx_unmask(self.token) };
+    }
+    /// `enable_irq_wake` / `disable_irq_wake` for the line
+    /// (`narf_pci_intx_set_wake`): the kernel's `-ENXIO` is an interrupt
+    /// controller without wake routing, `-EINVAL` a vector that is no wake
+    /// source.
+    pub fn set_wake(&self, on: bool) -> Result<(), i32> {
+        // SAFETY: plain values; the KABI validates the token.
+        let r = unsafe { ffi::narf_pci_intx_set_wake(self.token, u32::from(on)) };
+        if r == 0 {
+            self.wake.store(on, core::sync::atomic::Ordering::Release);
+            Ok(())
+        } else {
+            Err(r)
+        }
+    }
+    pub fn wake_armed(&self) -> bool {
+        self.wake.load(core::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -199,7 +218,11 @@ pub(crate) fn intx_bind(line: u32, gic: bool) -> Result<IntxLine, ()> {
         let _ = rt::vec_free(v);
         return Err(());
     }
-    Ok(IntxLine { token, v })
+    Ok(IntxLine {
+        token,
+        v,
+        wake: core::sync::atomic::AtomicBool::new(false),
+    })
 }
 
 // ── shutdown ────────────────────────────────────────────────────────

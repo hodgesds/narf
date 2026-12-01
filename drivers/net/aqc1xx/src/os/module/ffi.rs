@@ -139,6 +139,7 @@ unsafe extern "C" {
     pub fn narf_pci_intx_route(dev: u64, out_line: *mut u32, out_flags: *mut u32) -> i32;
     pub fn narf_pci_intx_bind(dev: u64, callback: usize, cookie: u64, out_vector: *mut u16) -> i32;
     pub fn narf_pci_intx_unmask(dev: u64) -> i32;
+    pub fn narf_pci_intx_set_wake(dev: u64, on: u32) -> i32;
     pub fn narf_pci_intx_release(dev: u64) -> i32;
 
     pub fn narf_phc_register(
