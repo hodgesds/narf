@@ -101,6 +101,7 @@ pub mod macsec;
 pub mod mqtt;
 pub mod napi;
 pub mod native_emission;
+pub mod netdev_adj;
 pub mod netdev_genl;
 pub mod netdev_notifier;
 pub mod netdev_printk;
@@ -133,6 +134,7 @@ pub mod resolv_conf;
 pub mod route;
 pub mod rps;
 pub mod rss;
+pub mod rtnl;
 pub mod rx_core;
 // The scaling harness reads the slab counters, so it follows the feature
 // that pulls `narf-memory` in rather than `cfg(test)`.

@@ -102,6 +102,7 @@ pub const IFLA_BROADCAST: u16 = 2;
 pub const IFLA_IFNAME: u16 = 3;
 pub const IFLA_MTU: u16 = 4;
 pub const IFLA_LINK: u16 = 5;
+pub const IFLA_MASTER: u16 = 10;
 pub const IFLA_PROTINFO: u16 = 12;
 pub const IFLA_MAP: u16 = 14;
 pub const IFLA_LINKINFO: u16 = 18;
@@ -411,6 +412,10 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32) -> Vec<u8> {
     push_rtattr(&mut body, IFLA_GROUP, &link.netdev_group.to_ne_bytes());
     push_rtattr(&mut body, IFLA_CARRIER, &[u8::from(link.carrier)]);
     push_rtattr(&mut body, IFLA_STATS64, &link_stats64(link.stats.as_ref()));
+    // `put_master_ifindex`: the master upper device (`netdev_master_upper_dev_get`).
+    if let Some(master) = crate::netdev_adj::netdev_master_upper_dev_get(link.ifindex) {
+        push_rtattr(&mut body, IFLA_MASTER, &master.to_ne_bytes());
+    }
     // `rtnl_fill_link_ifindex` + `rtnl_link_fill` for a device of a link
     // kind (MACsec): IFLA_LINK and IFLA_LINKINFO.
     body.extend_from_slice(&link_ops::fill_link(&link.name, link.ifindex));
@@ -2561,6 +2566,11 @@ fn apply_mutation(
                 mtu: find_attr(request, 16, IFLA_MTU)
                     .and_then(|raw| <[u8; 4]>::try_from(raw.get(..4)?).ok())
                     .map(u32::from_ne_bytes),
+                // Negative indexes are refused by `resolve_link` below.
+                ifindex: request[20..24]
+                    .try_into()
+                    .map(i32::from_ne_bytes)
+                    .map_or(0, |i| i.max(0) as u32),
             };
             if let Some(ops) = ops {
                 let _ = link_ops::take_extack();

@@ -335,8 +335,8 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   device — rtnl link kind `macsec` (`IFLA_MACSEC_*` with
   `macsec_rtnl_policy`, `macsec_validate_attr`, `macsec_newlink` /
   `macsec_changelink` / `macsec_dellink`, `macsec_fill_info` + `IFLA_LINK`
-  in dumps), `ndo_open` / `ndo_stop` through `iface::set_open_stop` (a
-  failed open brings the interface back down), MTU / MAC / rx-flags /
+  in dumps), `ndo_open` / `ndo_stop` through `iface::set_ndo_open_stop` (a
+  failed open is the `ip link set up` error), MTU / MAC / rx-flags /
   address-list sync through `DeviceControl` (`macsec_change_mtu` -ERANGE,
   `macsec_set_mac_address`, `macsec_dev_change_rx_flags`,
   `macsec_dev_set_rx_mode`), the software datapath (`macsec_start_xmit` /
@@ -532,6 +532,15 @@ pub fn register_with_context(
     cookie: u64,
     send: SendCtxFn,
 ) -> String;
+pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32)
+    -> Result<String, i32>;
+pub fn try_register_with_context(
+    name: &str,
+    mac: [u8; 6],
+    cookie: u64,
+    send: SendCtxFn,
+    ifindex: u32,
+) -> Result<String, i32>;
 pub fn reserve_ethernet_name(mac: [u8; 6]) -> &'static str;
 pub fn unregister(name: &str) -> bool;
 pub fn retire_for_rebind(name: &str) -> bool;
@@ -548,6 +557,14 @@ even if a different port probes first. Names use canonical decimal indices.
 The first valid mapping for a name or MAC wins. A duplicate hardware MAC
 falls back to an available unpinned name if the mapped name is occupied.
 Explicit driver names and rebind reservations keep their existing semantics.
+
+The `try_` forms are `register_netdevice` with its result: a non-zero
+`ifindex` is the index the device must get (`dev_index_reserve`: -EBUSY when
+any device, in any namespace, holds it, -EINVAL above `INT_MAX`; NARF keeps
+ifindexes unique across namespaces), and a NETDEV_REGISTER notifier's errno
+unregisters the new device again (`unregister_netdevice_queue`, so listeners
+see NETDEV_UNREGISTER) and is returned. The infallible forms behave the same
+but return the name either way. Allocated ifindexes skip indexes in use.
 
 `register_with_context` stores only an opaque cookie and a permanent in-tree
 trampoline. It never stores module text directly. A snapshot may outlive
@@ -824,7 +841,16 @@ transition, with the registry lock released and before NETDEV_UP / NETDEV_DOWN.
 The hook runs in the caller's context and must not block, so an asynchronous
 open completes in the driver's own task, which brings the interface back down
 with `set_link_state(name, false)` if it fails (Linux `dev_open` fails
-synchronously and never sets `IFF_UP`). Common ingress and
+synchronously and never sets `IFF_UP`). A driver whose open can finish
+synchronously installs `iface::set_ndo_open_stop(name, hook: fn(&str, bool)
+-> Result<(), i32>)` instead (or implements `OpenStopTarget::open`): an open
+(`try_set_link_state(name, true)` -> `Result<(), i32>`, `AdminHandle::set_link`)
+of a down device first raises NETDEV_PRE_UP (a notifier errno vetoes), then
+runs the hook's open before `IFF_UP` is committed; its errno is returned and
+the device stays down; its stop runs after NETDEV_GOING_DOWN.
+`AdminHandle::set_link(true)` checks the handle's authority, then
+`netif_device_present` (`NicControl::device_present`, -ENODEV), before any
+of that. VLAN and MACsec devices use this hook. Common ingress and
 egress paths update packet/byte/multicast/drop counters once, and procfs,
 sysfs, and rtnetlink consume the same snapshots rather than constructing
 compatibility-only values.
@@ -1120,7 +1146,8 @@ Link kinds (`netlink_route::link_ops::RtnlLinkOps`, Linux `rtnl_link_ops`;
 built in: `macsec`, `vlan`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
 `IFLA_INFO_KIND` selects the ops (`rtnl_link_ops_get`) and their `validate`
 runs on the request (`link_ops::LinkReq`: `IFLA_IFNAME`, `IFLA_LINK`,
-`IFLA_ADDRESS` as a MAC and as given (`address_raw`), `IFLA_MTU`, plus
+`IFLA_ADDRESS` as a MAC and as given (`address_raw`), `IFLA_MTU`, the
+header's `ifi_index` (`ifindex`, the index a created device must get), plus
 `IFLA_INFO_DATA`) before the device lookup; a failing op's
 `link_ops::set_extack` text becomes the extended ACK.
 `IFLA_INFO_DATA` for an existing device goes to its own kind's
@@ -1137,7 +1164,9 @@ from the device) and `IFLA_LINKINFO { IFLA_INFO_KIND, IFLA_INFO_DATA }`
 (`rtnl_link_fill`) for a device with link ops, and an `IFLA_LINKINFO` kind
 in a dump request filters to that kind's devices with
 `NLM_F_DUMP_FILTERED` (`linkinfo_to_kind_ops`; an unknown kind does not
-filter). LINUX-GAP: a requested ifindex on create is not honoured.
+filter). A created device gets the request's `ifi_index` when it is
+non-zero (`rtnl_newlink_create`: `dev->ifindex = ifm->ifi_index`; the kinds
+register with `try_register_with_context`).
 
 Interface identity follows Linux `register_netdevice`. `lo` is ifindex 1;
 every other device takes the next unused ifindex when it registers
@@ -1388,7 +1417,8 @@ family is -ENOENT, no such socket (or a full queue) -ECONNREFUSED.
 `netdev_notifier` is Linux's `netdev_chain`: `register_netdevice_notifier` /
 `unregister_netdevice_notifier` (and the `_net` per-namespace variants) take a
 `&'static NotifierBlock { notifier_call(event, &NetdevNotifierInfo { dev,
-old_mtu }), priority }` — highest priority first, -EEXIST twice, -ENOENT when
+old_mtu, upper }), priority }` (`NetdevNotifierInfo::new(dev)` for the plain
+info) — highest priority first, -EEXIST twice, -ENOENT when
 absent; registration replays NETDEV_REGISTER (+ NETDEV_UP) for every existing
 device, rolling back on a failing REGISTER, and unregistration synthesizes
 NETDEV_GOING_DOWN / NETDEV_DOWN / NETDEV_UNREGISTER. `call_netdevice_notifiers`
@@ -1399,10 +1429,53 @@ NETDEV_UP (admin transitions; also before NETDEV_UNREGISTER for an up device
 being unregistered), NETDEV_CHANGE (carrier change while up), NETDEV_CHANGEMTU
 (with the old MTU; not for an unchanged MTU), NETDEV_CHANGEADDR (every MAC set)
 and NETDEV_FEAT_CHANGE (an active-feature change from SFEATURES / FEATURES_SET
-/ `set_hw_features` / `set_offloads`). Blocks run with no registry lock held,
-after the in-tree `packet_notifier` and 8021q hooks. Not raised: the `PRE_*`
-veto events, NETDEV_CHANGENAME, and namespace moves / driver rebinds
+/ `set_hw_features` / `set_offloads`). The veto events: NETDEV_PRE_UP before a
+down device's `ndo_open`, NETDEV_PRECHANGEMTU before an MTU change and
+NETDEV_PRE_CHANGEADDR (`NetdevNotifierInfo::new_addr` = the address being
+set) before a MAC set; a notifier's errno is returned by
+`try_set_link_state` / `try_set_mtu` / `try_set_mac` and the
+`AdminHandle::set_link` / `set_mtu` / `set_mac` paths, and nothing changes.
+MTU and MAC changes follow `netif_set_mtu_ext` / `netif_set_mac_address`:
+`netif_device_present` (`iface::netif_device_present`) first (-ENODEV), an
+unchanged MTU does nothing, an unchanged MAC skips the driver but still
+raises NETDEV_CHANGEADDR, and a NETDEV_CHANGEMTU errno puts the old MTU back
+and raises NETDEV_CHANGEMTU again with the refused MTU as the old one. Blocks
+run with no registry lock held, after the in-tree `packet_notifier` and 8021q
+hooks. Not raised: NETDEV_CHANGENAME (NARF has no rename) and driver rebinds
 (`retire_for_rebind`), which keep the registration.
+
+`rtnl` is Linux's `rtnl_mutex`: `rtnl_lock()` returns a `!Send`
+`RtnlGuard` (`rtnl_unlock` on drop), with `rtnl_trylock`,
+`rtnl_is_locked`, `rtnl_is_held` (`lockdep_rtnl_is_held`) and
+`assert_rtnl` (`ASSERT_RTNL`). It masks no interrupts, so driver ops may
+wait on hardware under it; a waiter yields its stackful task
+(`cooperative_yield`) or runs the sleep pumps, and the holder keeps
+`sleep_pumps::block_nested()` for the hold. It is re-entrant for its owner
+(the current task, else the CPU), and must not be taken under an
+`IrqSafeSpinLock` or from an interrupt handler. The MACsec core
+(`macsec::dev::rtnl_lock`) uses it.
+
+`netdev_adj` is Linux's `dev->adj_list`, keyed by ifindex:
+`netdev_upper_dev_link(dev, upper)` / `netdev_master_upper_dev_link` /
+`netdev_upper_dev_unlink` take the two `NetIfaceSnapshot`s and run under
+`rtnl_lock`, with `__netdev_upper_dev_link`'s errnos (-EBUSY self or loop,
+-EMLINK past `MAX_NEST_DEV` = 8 by `lower_level + upper_level`, -EEXIST for
+an upper already reachable, -EEXIST / -EBUSY for a second master) and
+NETDEV_PRECHANGEUPPER / NETDEV_CHANGEUPPER carrying `ChangeUpperInfo {
+upper_dev, master, linking }` (either refuses a link; the second rolls it
+back; unlink notifies both and cannot fail). The master link is first on the
+upper list; a repeated insert counts `ref_nr`. Queries by ifindex:
+`netdev_has_upper_dev` (= `_all_rcu`, the whole upper stack, as Linux's
+implementation), `netdev_has_any_upper_dev`, `netdev_has_any_lower_dev`,
+`netdev_master_upper_dev_get`, `netdev_upper_devs` / `netdev_lower_devs`
+(immediate, list order), `netdev_upper_adjacent`, `netdev_levels`, and the
+walkers `netdev_walk_all_upper_dev` / `netdev_walk_all_lower_dev(dev, f)`
+(Linux's depth-first loop, which calls `f` again on an intermediate device
+when it backtracks; a non-zero return stops). `iface::unregister` drops any
+links the NETDEV_UNREGISTER listeners left (Linux WARNs). RTM_NEWLINK
+carries IFLA_MASTER, and the link dump's IFLA_MASTER filter follows
+`link_master_filtered`. Not modelled: the `upper_*` / `lower_*` / `master`
+sysfs links.
 
 `register_release_notifier` / `notify_release(net_ns_id, portid)` model the
 `NETLINK_URELEASE` notifier chain: the socket layer calls `notify_release`
@@ -2128,7 +2201,7 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
   with `OffloadCapabilities::vlan_insert` passes it in `TxMeta::vlan_tag`,
   otherwise the tag is pushed into the frame with the device's protocol.
 - Open / stop: opening needs the link up unless `LOOSE_BINDING`
-  (`AdminHandle::set_link` → `vlan::vlan_dev_open_check`, `ENETDOWN`);
+  (the device's `ndo_open` → `vlan::vlan_dev_open_check`, `ENETDOWN`);
   an address other than the link's joins its unicast list while up; address
   lists follow to the link while up, promiscuity / allmulti changes made
   while up too (`vlan_dev_change_rx_flags`); stop takes the lists off and

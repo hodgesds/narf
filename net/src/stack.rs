@@ -236,12 +236,22 @@ impl AdminHandle {
         if self.iface_name == "lo" && up {
             return Ok(());
         }
-        // `vlan_dev_open`: -ENETDOWN while a VLAN device's real device is
-        // down (unless LOOSE_BINDING).
         if up {
-            crate::vlan::vlan_dev_open_check(&self.iface_name).map_err(AdminError::DeviceError)?;
+            // `__dev_open` for this handle, after its authority over the
+            // device is checked: `netif_device_present` (-ENODEV), then
+            // NETDEV_PRE_UP and the driver's fallible `ndo_open`; their
+            // errno is the request's and IFF_UP stays clear.
+            self.authorize_interface(&self.iface_name, self.net_ns_id()?)?;
+            if crate::nic::with_control(&self.iface_name, |d| Ok(d.device_present())) == Ok(false) {
+                return Err(AdminError::DeviceError(19));
+            }
+            crate::iface::admin::dev_pre_open(&self.iface_name).map_err(AdminError::DeviceError)?;
         }
-        crate::iface::admin::apply(self, crate::iface::admin::Change::Link(up))
+        let r = crate::iface::admin::apply(self, crate::iface::admin::Change::Link(up));
+        if up && r.is_err() {
+            crate::iface::admin::dev_pre_open_undo(&self.iface_name);
+        }
+        r
     }
 
     /// Transfer this interface to a network namespace. The interface-bound
@@ -258,6 +268,16 @@ impl AdminHandle {
         if !(68..=65_535).contains(&mtu) {
             return Err(AdminError::InvalidMtu);
         }
+        // `netif_set_mtu_ext` for this handle, after its authority is
+        // checked: nothing for an unchanged MTU, else
+        // `netif_device_present` (-ENODEV) and NETDEV_PRECHANGEMTU.
+        if let Some(dev) = crate::iface::lookup(&self.iface_name).filter(|d| d.mtu != mtu) {
+            self.authorize_interface(&self.iface_name, self.net_ns_id()?)?;
+            crate::iface::netif_pre_changemtu(&dev).map_err(|e| match e {
+                19 => AdminError::NoIface,
+                e => AdminError::DeviceError(e),
+            })?;
+        }
         crate::iface::admin::apply(self, crate::iface::admin::Change::Mtu(mtu))
     }
 
@@ -265,6 +285,15 @@ impl AdminHandle {
         self.check_live()?;
         if mac[0] & 1 != 0 || mac == [0; 6] {
             return Err(AdminError::InvalidMac);
+        }
+        // `netif_set_mac_address` for this handle, after its authority is
+        // checked: `netif_device_present` (-ENODEV), NETDEV_PRE_CHANGEADDR.
+        if let Some(dev) = crate::iface::lookup(&self.iface_name) {
+            self.authorize_interface(&self.iface_name, self.net_ns_id()?)?;
+            crate::iface::netif_pre_changeaddr(&dev, mac).map_err(|e| match e {
+                19 => AdminError::NoIface,
+                e => AdminError::DeviceError(e),
+            })?;
         }
         crate::iface::admin::apply(self, crate::iface::admin::Change::Mac(mac))
     }
