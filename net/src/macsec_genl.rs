@@ -336,6 +336,11 @@ pub fn ensure_registered() {
         handler: no_context_handler,
     }) {
         let _ = crate::netlink_generic::register_context_handler(MACSEC_GENL_ID, handle);
+        let _ = crate::netlink_generic::register_dump_handler(
+            MACSEC_GENL_ID,
+            MACSEC_CMD_GET_TXSC,
+            macsec_dump_txsc,
+        );
     }
 }
 
@@ -438,11 +443,12 @@ fn sa_request<'a>(tb_sa: &[Option<&'a [u8]>; MACSEC_SA_ATTR_MAX + 1]) -> SaReque
     }
 }
 
-/// The family's handler: the `macsec_*` doit / dumpit of `command`.
+/// The family's handler: the `macsec_*` doit of `command` (the
+/// `GET_TXSC` dump is [`macsec_dump_txsc`], a dump handler).
 fn handle(
     command: u8,
     raw: &[u8],
-    dump: bool,
+    _dump: bool,
     ctx: RequestContext<'_>,
 ) -> core::result::Result<Vec<GenlReply>, i32> {
     // genl_family_rcv_msg_attrs_parse (GENL_DONT_VALIDATE_STRICT).
@@ -450,7 +456,6 @@ fn handle(
     let ifindex = attrs[usize::from(MACSEC_ATTR_IFINDEX)];
     let none = || Ok(Vec::new());
     match command {
-        MACSEC_CMD_GET_TXSC if dump => Ok(macsec_dump_txsc(&ctx)),
         MACSEC_CMD_ADD_RXSC => {
             ifindex.ok_or(EINVAL)?;
             let rx = parse_rxsc_config(&attrs)?;
@@ -738,16 +743,39 @@ fn dump_secy(dev: &Arc<MacsecDev>) -> core::result::Result<GenlReply, i32> {
     })
 }
 
-/// `macsec_dump_txsc`: every MACsec device of the sender's namespace.
-fn macsec_dump_txsc(ctx: &RequestContext<'_>) -> Vec<GenlReply> {
-    if ctx.net_ns_id != 0 {
-        return Vec::new();
-    }
+/// `macsec_dump_txsc`: from `cb->args[0]` (a position among the
+/// namespace's devices, `for_each_netdev`), one `dump_secy` message per
+/// MACsec device while they fit this skb; `cb->seq` is `macsec_generation`,
+/// so a device added or removed between two passes marks the next message
+/// `NLM_F_DUMP_INTR` (`genl_dump_check_consistent`).
+fn macsec_dump_txsc(
+    _: u8,
+    _: &[u8],
+    skb: &mut crate::netlink_generic::DumpSkb,
+    cb: &mut crate::netlink_generic::NetlinkCallback,
+    ctx: RequestContext<'_>,
+) -> core::result::Result<(), i32> {
+    let dev_idx = cb.args[0];
+    let mut d = 0u64;
     let _rtnl = dev::rtnl_lock();
-    dev::all()
-        .iter()
-        .filter_map(|d| dump_secy(d).ok())
-        .collect()
+    cb.seq = dev::generation();
+    for netdev in crate::iface::snapshot_all_in(ctx.net_ns_id) {
+        if d >= dev_idx {
+            if let Some(m) = dev::by_ifindex(netdev.ifindex) {
+                // `dump_secy(...) < 0` → `goto done`: this device starts
+                // the next pass.
+                let Ok(msg) = dump_secy(&m) else {
+                    break;
+                };
+                if !skb.put(cb, msg, true) {
+                    break;
+                }
+            }
+        }
+        d += 1;
+    }
+    cb.args[0] = d;
+    Ok(())
 }
 
 // ── rtnl link kind codec ────────────────────────────────────────────

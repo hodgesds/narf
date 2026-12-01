@@ -6,6 +6,7 @@
 //! `macsec_vlan_rx_kill_vid`, `macsec_finalize_skb` (`CHECKSUM_NONE`) and
 //! `gro_cells_receive`.
 use super::dev::{self, LinkData, MacsecDev, NewLink, PnAttr, SaRequest};
+use super::genl::*;
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -443,3 +444,128 @@ fn smoke_macsec_metadata_dst_diverts() -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/macsec", smoke_macsec_metadata_dst_diverts);
+
+fn genl_in(net_ns_id: u64, cmd: u8, attrs: &[u8], dump: bool) -> Vec<Vec<u8>> {
+    super::genl::ensure_registered();
+    let mut p = alloc::vec![cmd, MACSEC_GENL_VERSION, 0, 0];
+    p.extend_from_slice(attrs);
+    let flags: u16 = 1 | if dump { 0x300 } else { 4 };
+    let mut m = Vec::new();
+    m.extend_from_slice(&((16 + p.len()) as u32).to_ne_bytes());
+    m.extend_from_slice(&MACSEC_GENL_ID.to_ne_bytes());
+    m.extend_from_slice(&flags.to_ne_bytes());
+    m.extend_from_slice(&9u32.to_ne_bytes());
+    m.extend_from_slice(&0u32.to_ne_bytes());
+    m.extend_from_slice(&p);
+    crate::netlink_generic::build_replies_with_context(
+        &m,
+        Default::default(),
+        crate::netlink_generic::RequestContext {
+            net_ns_id,
+            init_net_admin: true,
+            net_admin: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_or_default()
+}
+
+/// The `MACSEC_ATTR_IFINDEX` and nlmsg flags of each `GET_TXSC` dump
+/// message, and the flags of its `NLMSG_DONE`.
+fn dumped(replies: &[Vec<u8>]) -> (Vec<(u32, u16)>, Option<u16>) {
+    let mut msgs = Vec::new();
+    let mut done = None;
+    for r in replies {
+        let kind = u16::from_ne_bytes([r[4], r[5]]);
+        let flags = u16::from_ne_bytes([r[6], r[7]]);
+        if kind == 3 {
+            done = Some(flags);
+        } else if kind == MACSEC_GENL_ID && r.len() >= 28 {
+            // nlmsghdr, genlmsghdr, then MACSEC_ATTR_IFINDEX first.
+            let ifindex = u32::from_ne_bytes([r[24], r[25], r[26], r[27]]);
+            msgs.push((ifindex, flags));
+        }
+    }
+    (msgs, done)
+}
+
+fn bump_generation() {
+    // A device created and deleted between two passes moves
+    // `macsec_generation` (`macsec_newlink`, `macsec_dellink`).
+    if let Some(d) = dev::all().first() {
+        if let Some(real) = crate::iface::lookup(&d.real_dev) {
+            if let Ok(n) = dev::macsec_newlink(
+                &NewLink {
+                    name: Some("msw5x"),
+                    link: Some(real.ifindex),
+                    address: Some([2, 0x5e, 5, 0, 0x77, 1]),
+                    net_ns_id: 0,
+                },
+                Some(&LinkData {
+                    port: Some(77),
+                    ..LinkData::default()
+                }),
+            ) {
+                if let Some(x) = dev::by_name(&n) {
+                    dev::macsec_dellink(&x);
+                }
+            }
+        }
+    }
+}
+
+/// `macsec_dump_txsc` over several dump skbs: every SecY once, in device
+/// order, resuming at `cb->args[0]`; nothing marked while the generation
+/// holds; a change between two passes marks the next message and
+/// `NLMSG_DONE` with `NLM_F_DUMP_INTR` (`genl_dump_check_consistent`,
+/// `nl_dump_check_consistent`).
+fn smoke_macsec_genl_dump_continues() -> TestResult {
+    const NLM_F_MULTI: u16 = 2;
+    const NLM_F_DUMP_INTR: u16 = 0x10;
+    let lower = Lower::new(0x5E55, [2, 0x5e, 5, 0, 0, 6], CTAG_FILTER, CTAG_FILTER);
+    let r = (|| {
+        let mut devs = Vec::new();
+        for port in 1..=3u16 {
+            let d = newlink(
+                &lower,
+                LinkData {
+                    port: Some(port),
+                    ..LinkData::default()
+                },
+            )
+            .map_err(|_| "newlink")?;
+            devs.push(d);
+        }
+        let r = (|| {
+            let want: Vec<u32> = dev::all().iter().map(|d| d.ifindex).collect();
+            // One SecY message per skb.
+            crate::netlink_generic::__dump_test_knobs(Some(400), None);
+            let (msgs, done) = dumped(&genl_in(0, MACSEC_CMD_GET_TXSC, &[], true));
+            let ids: Vec<u32> = msgs.iter().map(|m| m.0).collect();
+            if ids != want || msgs.iter().any(|m| m.1 != NLM_F_MULTI) || done != Some(NLM_F_MULTI) {
+                return Err("a multi-skb dump differs from a single one");
+            }
+            crate::netlink_generic::__dump_test_knobs(Some(400), Some(bump_generation));
+            let (msgs, done) = dumped(&genl_in(0, MACSEC_CMD_GET_TXSC, &[], true));
+            crate::netlink_generic::__dump_test_knobs(None, None);
+            let flags: Vec<u16> = msgs.iter().map(|m| m.1).collect();
+            let intr = NLM_F_MULTI | NLM_F_DUMP_INTR;
+            if msgs.len() != want.len()
+                || flags[0] != NLM_F_MULTI
+                || flags[1..].iter().any(|f| *f != intr)
+                || done != Some(intr)
+            {
+                return Err("a generation change between passes was not flagged");
+            }
+            Ok(())
+        })();
+        crate::netlink_generic::__dump_test_knobs(None, None);
+        for d in devs {
+            dev::macsec_dellink(&d);
+        }
+        r
+    })();
+    drop(lower);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/macsec", smoke_macsec_genl_dump_continues);

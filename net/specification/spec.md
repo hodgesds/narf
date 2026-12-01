@@ -1282,7 +1282,17 @@ Subsystems may register additional generic-netlink families by stable ID and
 name, with immutable operation/group descriptors and a request callback.
 Duplicate IDs or names are rejected. Family callbacks return attribute streams;
 the netlink core owns generic headers, multipart termination, acknowledgements,
-and sequence/sender fields.
+and sequence/sender fields. `register_dump_handler(id, command, dumpit)`
+runs that command's dumps as `netlink_dump` does: `dumpit(command, attrs,
+&mut DumpSkb, &mut NetlinkCallback, context)` once per dump skb
+(`SKB_WITH_OVERHEAD(32768)` bytes; `DumpSkb::put` refuses a message that
+does not fit, `-EMSGSIZE`) until a pass adds nothing, keeping its position
+in `NetlinkCallback::args`; `put(.., check = true)` is
+`genl_dump_check_consistent` against `NetlinkCallback::seq` (the family's
+generation), marking the message, and then `NLMSG_DONE`, `NLM_F_DUMP_INTR`
+when the generation moved between passes; a dumpit error ends the dump in
+`NLMSG_DONE` (`dump_done_errno`). The MACsec family's `GET_TXSC` dump uses
+it (`macsec_dump_txsc`, `macsec_generation`).
 Generic control errors honor `NETLINK_CAP_ACK` and `NETLINK_EXT_ACK` with the
 same capped echo and diagnostic-TLV rules as rtnetlink.
 
