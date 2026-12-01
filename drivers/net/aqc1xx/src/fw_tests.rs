@@ -37,8 +37,8 @@ const B1_MBOX_DATA: u64 = 0x328;
 const B1_MBOX_CTRL: u64 = 0x32C;
 const RPC_CONTROL: u64 = 0x338;
 const RPC_STATE: u64 = 0x33C;
-const MPI_CONTROL: u64 = 0x368;
-const MPI_CONTROL2: u64 = 0x36C;
+pub(crate) const MPI_CONTROL: u64 = 0x368;
+pub(crate) const MPI_CONTROL2: u64 = 0x36C;
 const MPI_STATE: u64 = 0x370;
 const MPI_STATE2: u64 = 0x374;
 const FW3X_EXT_CONTROL: u64 = 0x378;
@@ -67,7 +67,7 @@ const SH_OUT: u64 = 0x13000;
 const HOST_FINISHED_WRITE: u64 = 0xE00;
 
 /// Mailbox / RPC / settings bases the fake firmware reports.
-const MBOX: u32 = 0x0010_0000;
+pub(crate) const MBOX: u32 = 0x0010_0000;
 const RPC: u32 = 0x0020_0000;
 const SETTINGS: u32 = 0x0030_0000;
 
@@ -94,7 +94,7 @@ struct SmbState {
 /// a firmware that answers RPC posts and echoes MPI toggles, an SFP
 /// EEPROM behind both the firmware SMBus request and SMBus0, a Clause-45
 /// PHY on MDIO, the AFE temperature sensor and the A2 shared buffer.
-struct FwFake {
+pub(crate) struct FwFake {
     regs: IrqSafeSpinLock<BTreeMap<u64, u32>>,
     writes: IrqSafeSpinLock<Vec<(u64, u32)>>,
     mem: IrqSafeSpinLock<BTreeMap<u32, u32>>,
@@ -124,7 +124,7 @@ struct FwFake {
 }
 
 impl FwFake {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut eeprom = vec![0u8; 512];
         for (i, b) in eeprom.iter_mut().enumerate() {
             *b = if i < 256 {
@@ -157,11 +157,11 @@ impl FwFake {
         }
     }
 
-    fn reg(&self, off: u64) -> u32 {
+    pub(crate) fn reg(&self, off: u64) -> u32 {
         self.regs.lock().get(&off).copied().unwrap_or(0)
     }
 
-    fn set_reg(&self, off: u64, v: u32) {
+    pub(crate) fn set_reg(&self, off: u64, v: u32) {
         self.regs.lock().insert(off, v);
     }
 
@@ -169,12 +169,12 @@ impl FwFake {
         self.mem.lock().get(&a).copied().unwrap_or(0)
     }
 
-    fn set_mem(&self, a: u32, v: u32) {
+    pub(crate) fn set_mem(&self, a: u32, v: u32) {
         self.mem.lock().insert(a, v);
     }
 
     /// Every value written to `off`, in order.
-    fn writes_to(&self, off: u64) -> Vec<u32> {
+    pub(crate) fn writes_to(&self, off: u64) -> Vec<u32> {
         self.writes
             .lock()
             .iter()
@@ -183,7 +183,7 @@ impl FwFake {
             .collect()
     }
 
-    fn clear_writes(&self) {
+    pub(crate) fn clear_writes(&self) {
         self.writes.lock().clear();
     }
 
@@ -1079,7 +1079,7 @@ kernel_test_in!(
 
 /// An `AqNetIf` for the board at PCI device `did` over `fake`, with
 /// FW 2.x bound.
-fn fake_netif(fake: &Arc<FwFake>, did: u16) -> Option<AqNetIf> {
+pub(crate) fn fake_netif(fake: &Arc<FwFake>, did: u16) -> Option<AqNetIf> {
     let regs: Arc<dyn RegIo + Send + Sync> = fake.clone();
     let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, did, 0)?;
     let nic = Arc::new(AqNic::new(board, AqHw::new(regs, board.caps), None, 1));
