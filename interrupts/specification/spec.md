@@ -446,7 +446,8 @@ architecture.
 **System wake arming** (`wake`, Linux `enable_irq_wake`/`disable_irq_wake`,
 `kernel/irq/manage.c::irq_set_irq_wake`, `kernel/irq/pm.c`).
 `wake::enable_irq_wake(vector)` / `disable_irq_wake(vector)` keep a per-vector
-wake depth (`Err(InvalidVector)` below 32, `Err(Unbalanced)` for a disable
+wake depth (`Err(InvalidVector)` for an x86_64 exception vector below 32;
+every aarch64 slot, LPI or SPI, is an interrupt; `Err(Unbalanced)` for a disable
 without an enable, `Err(Unsupported)` on an architecture without a backend).
 Both in-tree controllers are `IRQCHIP_SKIP_SET_WAKE` in Linux (IO-APIC,
 GICv3), so arming programs no controller state. `armed_vectors()` is the

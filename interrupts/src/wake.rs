@@ -28,7 +28,8 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 pub enum WakeError {
     /// The interrupt controller cannot route a wake (no in-tree backend).
     Unsupported,
-    /// Exceptions (vectors below 32) are never wake sources.
+    /// Not an interrupt (Linux `irq_set_irq_wake`'s `-EINVAL` for an IRQ
+    /// without a descriptor): on x86_64, a CPU exception vector (below 32).
     InvalidVector,
     /// Wake depth would overflow.
     Overflow,
@@ -48,9 +49,19 @@ fn controller_supported() -> bool {
     cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
 }
 
+/// Whether `vector` names an interrupt, the `irq_desc` that Linux
+/// `irq_set_irq_wake` looks up (`-EINVAL` without one). On x86_64 the
+/// vector is the IDT slot, and 0-31 are CPU exceptions, never interrupts.
+/// On aarch64 every slot is a logical IRQ: an ITS LPI is
+/// `LPI_BASE + slot` and an SPI dispatches on its INTID's low byte, so
+/// `vector::alloc` hands out 0-31 as well.
+const fn is_interrupt(vector: u8) -> bool {
+    !cfg!(target_arch = "x86_64") || vector >= 32
+}
+
 /// Linux `enable_irq_wake`: count one more wake user of `vector`.
 pub fn enable_irq_wake(vector: u8) -> Result<(), WakeError> {
-    if vector < 32 {
+    if !is_interrupt(vector) {
         return Err(WakeError::InvalidVector);
     }
     if !controller_supported() {
@@ -66,7 +77,7 @@ pub fn enable_irq_wake(vector: u8) -> Result<(), WakeError> {
 
 /// Linux `disable_irq_wake`: drop one wake user of `vector`.
 pub fn disable_irq_wake(vector: u8) -> Result<(), WakeError> {
-    if vector < 32 {
+    if !is_interrupt(vector) {
         return Err(WakeError::InvalidVector);
     }
     DEPTH[usize::from(vector)]

@@ -189,11 +189,15 @@ mod tests {
         out
     }
 
-    /// `nvmem_shift_read_buffer_in_place` as Linux: a 12-bit field at bit 4
-    /// of `0xab 0xcd` is `0xbc 0x0d`; a byte-aligned field at bit 8 moves
-    /// down; leftover high bits are cleared. `of_get_mac_address_nvmem` is
-    /// -ENOENT without a `mac-address` cell and -EPROBE_DEFER for a cell of
-    /// a provider NARF does not register (an EEPROM, not `nvmem-rmem`).
+    /// `nvmem_shift_read_buffer_in_place` as Linux (`drivers/nvmem/core.c`),
+    /// whose bit order is little-endian: byte 0 holds bits 0-7 of the
+    /// cell. A 12-bit field at bit 4 of `0xab 0xcd` (0xcdab) is 0xcda, so
+    /// `0xda 0x0c`; a byte-aligned field at bit 8 moves down a byte and the
+    /// byte left over is zeroed; a field at bit 12 shifts by a byte and four
+    /// bits and its two spare bytes are zeroed; leftover high bits of the
+    /// last byte are cleared. `of_get_mac_address_nvmem` is -ENOENT without
+    /// a `mac-address` cell and -EPROBE_DEFER for a cell of a provider NARF
+    /// does not register (an EEPROM, not `nvmem-rmem`).
     fn smoke_of_net_nvmem_cell_and_errors() -> TestResult {
         let mut a = [0xab, 0xcd];
         super::nvmem_shift_read_buffer_in_place(&mut a, 2, 4, 12);
@@ -201,7 +205,9 @@ mod tests {
         super::nvmem_shift_read_buffer_in_place(&mut b, 3, 8, 16);
         let mut c = [0xff];
         super::nvmem_shift_read_buffer_in_place(&mut c, 1, 0, 5);
-        if a != [0xbc, 0x0d] || b != [0x22, 0x33, 0x00] || c != [0x1f] {
+        let mut d = [0xab, 0xcd, 0xef];
+        super::nvmem_shift_read_buffer_in_place(&mut d, 3, 12, 8);
+        if a != [0xda, 0x0c] || b != [0x22, 0x33, 0x00] || c != [0x1f] || d != [0xfc, 0, 0] {
             return TestResult::Fail("nvmem_shift_read_buffer_in_place is not Linux's");
         }
         let (ph, reg) = (5u32.to_be_bytes(), [0u8, 0, 0, 0, 0, 0, 0, 6]);
