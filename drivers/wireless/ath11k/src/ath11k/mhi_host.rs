@@ -75,12 +75,14 @@
 extern crate alloc;
 
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
 
 use crate::ath11k::platform::dma::DmaBuffer;
 use crate::ath11k::platform::dma::DomainId;
+use crate::ath11k::platform::IrqSafeSpinLock;
 
 use super::mhi::*;
 
@@ -250,6 +252,178 @@ pub enum HifPower {
     /// `register_window = 0`, `ath11k_pci_sw_reset(ab, true)`,
     /// `ath11k_pci_aspm_disable`, `ath11k_pci_msi_enable`.
     Up,
+}
+
+/// The fields of the MHI device-wake vote (see [`DevWake`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct WakeVote {
+    /// `mhi_cntrl->dev_wake`: outstanding votes.
+    pub dev_wake: i32,
+    /// `mhi_cntrl->wake_set`: DEV_WAKE doorbell last written 1.
+    pub wake_set: bool,
+    /// `mhi_cntrl->wake_db`: BAR0 offset of channel doorbell
+    /// `MHI_DEV_WAKE_DB` (set by `mhi_init_mmio`).
+    pub wake_db: u32,
+    /// `mhi_cntrl->pm_state`, as the wake rules test it (kept equal to
+    /// [`MhiController::pm_state`]).
+    pub pm_state: u32,
+    /// `mhi_cntrl->timeout_ms`.
+    pub timeout_ms: u32,
+}
+
+/// The MHI device-wake vote. Linux keeps `dev_wake`, `wake_set` and
+/// `wake_db` in `struct mhi_controller` (under `wlock`) and tests them
+/// against `pm_state` (`mhi_assert_dev_wake` / `mhi_deassert_dev_wake`,
+/// pm.c:1061-1119). ath11k's register accessors vote on the same fields
+/// from outside the MHI code: `ath11k_pcic_read32` / `write32` bracket every
+/// access at or above `ATH11K_PCI_ACCESS_ALWAYS_OFF` with
+/// `ath11k_pci_bus_wake_up` / `_release` = `mhi_device_get_sync` /
+/// `mhi_device_put` (pcic.c:175-228, pci.c:45-56). The controller therefore
+/// keeps the vote here and lends the bus owner a handle
+/// ([`MhiController::dev_wake_handle`]).
+pub struct DevWake {
+    vote: IrqSafeSpinLock<WakeVote>,
+}
+
+impl fmt::Debug for DevWake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("DevWake").field(&self.vote()).finish()
+    }
+}
+
+impl DevWake {
+    fn new(timeout_ms: u32) -> Self {
+        DevWake {
+            vote: IrqSafeSpinLock::new(WakeVote {
+                pm_state: pm::DISABLE,
+                timeout_ms,
+                ..WakeVote::default()
+            }),
+        }
+    }
+
+    /// Test-only: a free-standing vote in a given state.
+    #[cfg(feature = "kernel-test")]
+    pub fn __for_test(vote: WakeVote) -> Self {
+        DevWake {
+            vote: IrqSafeSpinLock::new(vote),
+        }
+    }
+
+    /// A snapshot of the vote.
+    pub fn vote(&self) -> WakeVote {
+        *self.vote.lock()
+    }
+
+    fn update(&self, f: impl FnOnce(&mut WakeVote)) {
+        f(&mut self.vote.lock())
+    }
+
+    /// `mhi_write_db(mhi_cntrl, mhi_cntrl->wake_db, val)`: upper half
+    /// first, then lower.
+    fn write_db(bus: &impl MhiBus, db_addr: u32, val: u64) {
+        bus.write32(db_addr + 4, (val >> 32) as u32);
+        bus.write32(db_addr, val as u32);
+    }
+
+    /// `mhi_assert_dev_wake` (`wake_get`, pm.c:1061-1092). The doorbell
+    /// write happens under the vote's lock, as Linux writes it under `wlock`.
+    pub fn assert(&self, bus: &impl MhiBus, force: bool) {
+        let mut v = self.vote.lock();
+        if force {
+            v.dev_wake += 1;
+            if pm::wake_db_force_set_valid(v.pm_state) && !v.wake_set {
+                Self::write_db(bus, v.wake_db, 1);
+                v.wake_set = true;
+            }
+        } else {
+            // "If resources are already requested, then just increment
+            // the wake count value and return"
+            if v.dev_wake != 0 {
+                v.dev_wake += 1;
+                return;
+            }
+            v.dev_wake += 1;
+            if v.dev_wake == 1 && pm::wake_db_set_valid(v.pm_state) && !v.wake_set {
+                Self::write_db(bus, v.wake_db, 1);
+                v.wake_set = true;
+            }
+        }
+    }
+
+    /// `mhi_deassert_dev_wake` (`wake_put`, pm.c:1094-1119).
+    pub fn deassert(&self, bus: &impl MhiBus, override_: bool) {
+        let mut v = self.vote.lock();
+        // "Only continue if there is a single resource, else just
+        // decrement and return"
+        if v.dev_wake != 1 {
+            v.dev_wake -= 1;
+            return;
+        }
+        v.dev_wake -= 1;
+        if v.dev_wake == 0 && pm::wake_db_clear_valid(v.pm_state) && !override_ && v.wake_set {
+            Self::write_db(bus, v.wake_db, 0);
+            v.wake_set = false;
+        }
+    }
+
+    /// `mhi_device_get_sync` → `__mhi_device_get_sync` (pm.c:1031-1059,
+    /// 1323-1333) for a caller outside the controller's owner — ath11k's
+    /// register accessors. `Err` = Linux's `-EIO`: the vote is not held and
+    /// the caller must not [`Self::device_put`].
+    ///
+    /// Linux waits (up to `timeout_ms`) on `state_event` for the host
+    /// `pm_state` to read M0, which its event worker sets when the device
+    /// reports M0. The register accessor is synchronous and that worker is
+    /// the controller owner's, so in M2 — the state the DEV_WAKE doorbell
+    /// moves the device out of — this observes the device's own
+    /// `MHISTATUS.MHISTATE` instead (an always-accessible register below
+    /// 0xFE0), sampled every `delay_ms(1)` for up to `timeout_ms`; the
+    /// controller's next service pass processes the M0 state change.
+    /// LINUX-GAP: in any other non-M0 state (DISABLE, POR, M3 — NARF has no
+    /// runtime PM, so no `mhi_trigger_resume`) nothing can move the host to
+    /// M0 during a synchronous access, and this fails at once where Linux
+    /// would fail after the timeout.
+    pub fn device_get_sync(
+        &self,
+        bus: &impl MhiBus,
+        delay_ms: impl Fn(u32),
+    ) -> Result<(), MhiError> {
+        let WakeVote {
+            pm_state,
+            timeout_ms,
+            ..
+        } = self.vote();
+        if pm::in_error_state(pm_state) {
+            return Err(MhiError::new(step::M0_TIMEOUT, pm_state, errno::EIO));
+        }
+        self.assert(bus, true);
+        if pm_state == pm::M0 {
+            return Ok(());
+        }
+        if pm_state == pm::M2 {
+            let mut waited = 0u32;
+            loop {
+                let state = field_get(MHISTATUS_MHISTATE_MASK, bus.read32(MHISTATUS));
+                if MhiState(state) == MhiState::M0 {
+                    return Ok(());
+                }
+                if waited >= timeout_ms {
+                    break;
+                }
+                delay_ms(1);
+                waited += 1;
+            }
+        }
+        self.deassert(bus, false);
+        Err(MhiError::new(step::M0_TIMEOUT, pm_state, errno::EIO))
+    }
+
+    /// `mhi_device_put` (pm.c:1335-1347; no runtime PM, so no
+    /// `mhi_trigger_resume`).
+    pub fn device_put(&self, bus: &impl MhiBus) {
+        self.deassert(bus, false);
+    }
 }
 
 /// `mhi_controller` fields ath11k fills in `ath11k_mhi_register` /
@@ -579,9 +753,9 @@ pub struct MhiController<B: MhiBus> {
     cmd_ring: Option<Ring>,
     bhi: u32,
     bhie: u32,
-    wake_db: u32,
-    wake_set: bool,
-    dev_wake: i32,
+    /// `dev_wake` / `wake_set` / `wake_db`, shared with the bus owner's
+    /// register accessors.
+    wake: Arc<DevWake>,
     pending_pkts: i32,
     pub pm_state: u32,
     pub dev_state: MhiState,
@@ -765,9 +939,7 @@ impl<B: MhiBus> MhiController<B> {
             cmd_ring: None,
             bhi: 0,
             bhie: 0,
-            wake_db: 0,
-            wake_set: false,
-            dev_wake: 0,
+            wake: Arc::new(DevWake::new(params.timeout_ms)),
             pending_pkts: 0,
             pm_state: pm::DISABLE,
             dev_state: MhiState::RESET,
@@ -906,8 +1078,14 @@ impl<B: MhiBus> MhiController<B> {
     }
     /// `mhi_tryset_pm_state`.
     fn tryset_pm_state(&mut self, to: u32) -> u32 {
-        self.pm_state = pm::tryset(self.pm_state, to);
+        self.set_pm_state(pm::tryset(self.pm_state, to));
         self.pm_state
+    }
+
+    /// `mhi_cntrl->pm_state = state`, mirrored into the wake vote.
+    fn set_pm_state(&mut self, state: u32) {
+        self.pm_state = state;
+        self.wake.update(|v| v.pm_state = state);
     }
 
     /// `mhi_poll_reg_field`: `timeout_ms * 1000 / delayus` reads,
@@ -967,7 +1145,7 @@ impl<B: MhiBus> MhiController<B> {
 
     /// `mhi_init_dev_ctxt`.
     fn init_dev_ctxt(&mut self) -> Result<(), MhiError> {
-        self.dev_wake = 0;
+        self.wake.update(|v| v.dev_wake = 0);
         self.pending_pkts = 0;
         let mask = self.mask();
         let chan_ctxt = Dma::alloc(CTXT_SIZE * self.max_chan as usize, mask)?;
@@ -1283,8 +1461,10 @@ impl<B: MhiBus> MhiController<B> {
             mlog!(self, "CHDB offset: {:#x} is out of range: {:#x}", val, lim);
             return Err(MhiError::new(step::CHDB_RANGE, val, errno::ERANGE));
         }
-        self.wake_db = val + 8 * MHI_DEV_WAKE_DB;
-        self.wake_set = false;
+        self.wake.update(|v| {
+            v.wake_db = val + 8 * MHI_DEV_WAKE_DB;
+            v.wake_set = false;
+        });
         for ch in self.chans.iter_mut() {
             ch.db_addr = val;
             if let Some(r) = ch.tre_ring.as_mut() {
@@ -1377,40 +1557,18 @@ impl<B: MhiBus> MhiController<B> {
 
     /// `mhi_assert_dev_wake` (`wake_get`).
     fn wake_get(&mut self, force: bool) {
-        if force {
-            self.dev_wake += 1;
-            if pm::wake_db_force_set_valid(self.pm_state) && !self.wake_set {
-                self.write_db(self.wake_db, 1);
-                self.wake_set = true;
-            }
-        } else {
-            if self.dev_wake != 0 {
-                self.dev_wake += 1;
-                return;
-            }
-            self.dev_wake += 1;
-            if self.dev_wake == 1 && pm::wake_db_set_valid(self.pm_state) && !self.wake_set {
-                self.write_db(self.wake_db, 1);
-                self.wake_set = true;
-            }
-        }
+        self.wake.assert(&self.bus, force);
     }
 
     /// `mhi_deassert_dev_wake` (`wake_put`).
     fn wake_put(&mut self, override_: bool) {
-        if self.dev_wake != 1 {
-            self.dev_wake -= 1;
-            return;
-        }
-        self.dev_wake -= 1;
-        if self.dev_wake == 0
-            && pm::wake_db_clear_valid(self.pm_state)
-            && !override_
-            && self.wake_set
-        {
-            self.write_db(self.wake_db, 0);
-            self.wake_set = false;
-        }
+        self.wake.deassert(&self.bus, override_);
+    }
+
+    /// The device-wake vote, for the bus owner's register accessors
+    /// (`ath11k_pci_bus_wake_up` / `_release`).
+    pub fn dev_wake_handle(&self) -> Arc<DevWake> {
+        self.wake.clone()
     }
 
     /// `__mhi_device_get_sync`.
@@ -1913,7 +2071,7 @@ impl<B: MhiBus> MhiController<B> {
         if state == pm::M2 {
             self.set_mhi_state(MhiState::M2);
             self.dev_state = MhiState::M2;
-            if self.pending_pkts != 0 || self.dev_wake != 0 {
+            if self.pending_pkts != 0 || self.wake.vote().dev_wake != 0 {
                 self.wake_get(true);
                 self.wake_put(true);
             } else {
@@ -2024,7 +2182,7 @@ impl<B: MhiBus> MhiController<B> {
             ee = self.get_exec_env();
         }
         if !ee.in_mission_mode() {
-            self.pm_state = pm::LD_ERR_FATAL_DETECT;
+            self.set_pm_state(pm::LD_ERR_FATAL_DETECT);
             mlog!(
                 self,
                 "mhi: mission mode transition in EE {} ({:#x})",
@@ -2360,9 +2518,9 @@ impl<B: MhiBus> MhiController<B> {
     /// `mhi_async_power_up` (IRQ enabling is the glue's job).
     pub async fn async_power_up(&mut self) -> Result<(), MhiError> {
         mlog!(self, "mhi: requested to power ON");
-        self.pm_state = pm::DISABLE;
+        self.set_pm_state(pm::DISABLE);
         self.write_reg(self.bhi, BHI_INTVEC, 0);
-        self.pm_state = pm::POR;
+        self.set_pm_state(pm::POR);
         self.ee = MhiEe::MAX;
         let current_ee = self.get_exec_env();
         if !current_ee.power_up_capable() {
@@ -2372,7 +2530,7 @@ impl<B: MhiBus> MhiController<B> {
                 current_ee.name(),
                 current_ee.0
             );
-            self.pm_state = pm::DISABLE;
+            self.set_pm_state(pm::DISABLE);
             return Err(self.fail(MhiError::new(
                 step::POWER_UP_BAD_EE,
                 current_ee.0,
@@ -2394,7 +2552,7 @@ impl<B: MhiBus> MhiController<B> {
                 .await
             {
                 mlog!(self, "mhi: failed to reset MHI due to syserr state");
-                self.pm_state = pm::DISABLE;
+                self.set_pm_state(pm::DISABLE);
                 return Err(self.fail(MhiError::new(
                     step::SYSERR_RESET_TIMEOUT,
                     v,
@@ -2894,10 +3052,11 @@ impl<B: MhiBus> MhiController<B> {
                 errno::EIO,
             ));
         }
-        if self.dev_wake != 0 || self.pending_pkts != 0 {
+        let dev_wake = self.wake.vote().dev_wake;
+        if dev_wake != 0 || self.pending_pkts != 0 {
             return Err(MhiError::new(
                 step::PM_TRANSITION,
-                ((self.dev_wake << 16) | self.pending_pkts) as u32,
+                ((dev_wake << 16) | self.pending_pkts) as u32,
                 errno::EBUSY,
             ));
         }
@@ -2916,10 +3075,11 @@ impl<B: MhiBus> MhiController<B> {
         if !awake || pm::in_error_state(self.pm_state) {
             return Err(MhiError::new(step::M0_TIMEOUT, self.pm_state, errno::EIO));
         }
-        if self.dev_wake != 0 || self.pending_pkts != 0 {
+        let dev_wake = self.wake.vote().dev_wake;
+        if dev_wake != 0 || self.pending_pkts != 0 {
             return Err(MhiError::new(
                 step::PM_TRANSITION,
-                ((self.dev_wake << 16) | self.pending_pkts) as u32,
+                ((dev_wake << 16) | self.pending_pkts) as u32,
                 errno::EBUSY,
             ));
         }
@@ -3004,7 +3164,7 @@ impl<B: MhiBus> MhiController<B> {
                     pm::name(pm::SHUTDOWN_PROCESS),
                     pm::name(cur)
                 );
-                self.pm_state = pm::LD_ERR_FATAL_DETECT;
+                self.set_pm_state(pm::LD_ERR_FATAL_DETECT);
             }
             // "mark device inactive to avoid any further host processing"
             self.ee = MhiEe::DISABLE_TRANSITION;
@@ -3141,8 +3301,10 @@ impl<B: MhiBus> MhiController<B> {
         self.bhi = 0;
         self.bhie = 0;
         self.deinit_dev_ctxt();
-        self.wake_set = false;
-        self.dev_wake = 0;
+        self.wake.update(|v| {
+            v.wake_set = false;
+            v.dev_wake = 0;
+        });
         self.pending_pkts = 0;
         self.failure = None;
         self.transitions.clear();
@@ -3218,7 +3380,7 @@ impl<B: MhiBus> MhiController<B> {
     }
 
     pub fn dev_wake_count(&self) -> i32 {
-        self.dev_wake
+        self.wake.vote().dev_wake
     }
 
     pub fn pending_transitions(&self) -> usize {

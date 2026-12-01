@@ -165,6 +165,9 @@ struct Dev {
     hif: Vec<HifPower>,
     /// BHI downloads seen.
     bhi_loads: u32,
+    /// A DEV_WAKE doorbell of 1 while MHISTATUS reads M2 brings the device
+    /// back to M0 and posts the M0 state change (WCN6855 leaving M2).
+    wake_exits_m2: bool,
 }
 
 struct FakeMhi {
@@ -421,6 +424,17 @@ impl FakeMhi {
             let db = v as u64 | ((Self::reg(d, off + 4) as u64) << 32);
             if ch == MHI_DEV_WAKE_DB {
                 d.wake_writes.push(db);
+                let st = Self::reg(d, MHISTATUS);
+                if db == 1
+                    && d.wake_exits_m2
+                    && field_get(MHISTATUS_MHISTATE_MASK, st) == MhiState::M2.0
+                {
+                    d.regs.insert(
+                        MHISTATUS,
+                        (st & !MHISTATUS_MHISTATE_MASK) | (MhiState::M0.0 << 8),
+                    );
+                    self.post(d, 0, MhiRingElement::state_change_event(MhiState::M0.0));
+                }
             } else {
                 d.chan_db.insert(ch, db);
                 if ch == 20 && b.ul_auto_complete {
@@ -2527,6 +2541,195 @@ fn smoke_mhi_sys_error_without_rddm_image() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_mhi_sys_error_without_rddm_image
+);
+
+// ── ath11k register access wake (ath11k_pcic_read32 / write32) ────
+
+/// The fake device's MHISTATUS with MHISTATE = `state`, READY kept.
+fn set_mhistate(h: &Host, state: MhiState) {
+    let d = &mut *h.bus.d.borrow_mut();
+    let st = FakeMhi::reg(d, MHISTATUS);
+    d.regs
+        .insert(MHISTATUS, (st & !MHISTATUS_MHISTATE_MASK) | (state.0 << 8));
+}
+
+/// `ath11k_pcic_read32` / `write32` (pcic.c:175-228) with WCN6855's
+/// `ath11k_pci_ops_qca6390`: after `ATH11K_FLAG_DEVICE_INIT_DONE`, an access
+/// at or above `ATH11K_PCI_ACCESS_ALWAYS_OFF` (0xFE0, pcic.h:24-28) is
+/// bracketed by `mhi_device_get_sync` / `mhi_device_put` (pci.c:45-56):
+/// DEV_WAKE doorbell 1 (upper half then lower, `mhi_write_db`), the wait
+/// for M0, the access, doorbell 0. Below 0xFE0, or before INIT_DONE, the
+/// access is bare; in an MHI error state the wakeup fails with -EIO, the
+/// access still happens and nothing is released.
+fn smoke_ath11k_pcic_access_wakes_device_above_always_off() -> TestResult {
+    use super::pci::{pcic_access, ATH11K_PCI_ACCESS_ALWAYS_OFF};
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    check!(ATH11K_PCI_ACCESS_ALWAYS_OFF == 0xfe0, "4K - 32");
+    let wake_db = CHDB + 8 * MHI_DEV_WAKE_DB;
+    let wake = h.dev_wake_handle();
+    check!(
+        wake.vote().wake_db == wake_db,
+        "vote carries mhi_init_mmio's wake_db"
+    );
+    // The device idles: M1 → host M2 (mhi_pm_m1_transition), and the
+    // device reports M2 until DEV_WAKE is rung.
+    h.bus
+        .post_ctrl(MhiRingElement::state_change_event(MhiState::M1.0));
+    h.service();
+    check!(h.pm_state == pm::M2, "host in M2");
+    check!(wake.vote().pm_state == pm::M2, "vote mirrors pm_state");
+    set_mhistate(&h, MhiState::M2);
+    h.bus.d.borrow_mut().wake_exits_m2 = true;
+    let delays = core::cell::Cell::new(0u32);
+    let delay = |ms: u32| delays.set(delays.get() + ms);
+
+    // Below 0xFE0 after INIT_DONE: no doorbell, no MHISTATUS read.
+    let rung = h.bus.d.borrow().wake_writes.len();
+    let n = h.bus.ops().len();
+    let _ = pcic_access(true, Some(&*wake), 0xfdc, &h.bus, delay, || {
+        h.bus.read32(0xfdc)
+    });
+    check!(
+        h.bus.ops()[n..] == [Op::R(0xfdc, 0)],
+        "an access below 0xFE0 must not wake the device"
+    );
+    // At 0x1000 before INIT_DONE: bare as well.
+    let n = h.bus.ops().len();
+    let _ = pcic_access(false, Some(&*wake), 0x1000, &h.bus, delay, || {
+        h.bus.read32(0x1000)
+    });
+    check!(
+        h.bus.ops()[n..] == [Op::R(0x1000, 0)],
+        "no wake before DEVICE_INIT_DONE"
+    );
+    check!(
+        h.bus.d.borrow().wake_writes.len() == rung,
+        "no doorbell so far"
+    );
+
+    // At 0xFE0 after INIT_DONE, host M2: wake first.
+    let n = h.bus.ops().len();
+    pcic_access(true, Some(&*wake), 0xfe0, &h.bus, delay, || {
+        h.bus.write32(0xfe0, 0x55)
+    });
+    let ops = h.bus.ops()[n..].to_vec();
+    let m0 = FakeMhi::reg(&h.bus.d.borrow(), MHISTATUS);
+    check!(
+        field_get(MHISTATUS_MHISTATE_MASK, m0) == MhiState::M0.0,
+        "the doorbell brought the device to M0"
+    );
+    check!(
+        ops == [
+            Op::W(wake_db + 4, 0),
+            Op::W(wake_db, 1),
+            Op::R(MHISTATUS, m0),
+            Op::W(0xfe0, 0x55),
+            Op::W(wake_db + 4, 0),
+            Op::W(wake_db, 0),
+        ],
+        "M2: DEV_WAKE 1, device in M0, access, DEV_WAKE 0"
+    );
+    check!(delays.get() == 0, "the device answered at once");
+    check!(
+        h.dev_wake_count() == 0 && !wake.vote().wake_set,
+        "vote released"
+    );
+    // The controller's next pass processes the device's M0 state change.
+    h.service();
+    check!(h.pm_state == pm::M0, "host follows the device to M0");
+    // Host M0: no wait (the condition already holds), still bracketed.
+    let n = h.bus.ops().len();
+    let _ = pcic_access(true, Some(&*wake), 0x1_0000, &h.bus, delay, || {
+        h.bus.read32(0x1_0000)
+    });
+    check!(
+        h.bus.ops()[n..]
+            == [
+                Op::W(wake_db + 4, 0),
+                Op::W(wake_db, 1),
+                Op::R(0x1_0000, 0),
+                Op::W(wake_db + 4, 0),
+                Op::W(wake_db, 0),
+            ],
+        "M0: DEV_WAKE 1, access, DEV_WAKE 0"
+    );
+    check!(h.dev_wake_count() == 0, "M0 vote released");
+
+    // A device that never leaves M2: Linux's timeout_ms bound, then -EIO —
+    // the access still happens, the vote taken for it is dropped, and no
+    // release follows the access.
+    h.bus
+        .post_ctrl(MhiRingElement::state_change_event(MhiState::M1.0));
+    h.service();
+    check!(h.pm_state == pm::M2, "host in M2 again");
+    set_mhistate(&h, MhiState::M2);
+    h.bus.d.borrow_mut().wake_exits_m2 = false;
+    delays.set(0);
+    let r = wake.device_get_sync(&h.bus, delay);
+    check!(
+        matches!(
+            r,
+            Err(MhiError {
+                errno: errno::EIO,
+                ..
+            })
+        ),
+        "a device stuck in M2 fails the wakeup with -EIO"
+    );
+    check!(
+        delays.get() == h.params().timeout_ms,
+        "waited mhi_cntrl->timeout_ms"
+    );
+    check!(h.dev_wake_count() == 0, "failed wakeup leaves no vote");
+    let n = h.bus.ops().len();
+    let _ = pcic_access(
+        true,
+        Some(&*wake),
+        0x2000,
+        &h.bus,
+        |_| {},
+        || h.bus.read32(0x2000),
+    );
+    let ops = h.bus.ops()[n..].to_vec();
+    check!(
+        ops.first() == Some(&Op::W(wake_db + 4, 0))
+            && ops.contains(&Op::R(0x2000, 0))
+            && ops.last() == Some(&Op::R(0x2000, 0)),
+        "failed wakeup: the access still happens, no release after it"
+    );
+
+    // MHI error state: -EIO before any doorbell; bare access.
+    raise_intvec(&h, (0xff << 8) | MHISTATUS_SYSERR_MASK, MhiEe::AMSS);
+    h.service();
+    check!(h.pm_state == pm::SYS_ERR_DETECT, "SYS_ERR_DETECT");
+    let n = h.bus.ops().len();
+    let _ = pcic_access(
+        true,
+        Some(&*wake),
+        0x2000,
+        &h.bus,
+        |_| {},
+        || h.bus.read32(0x2000),
+    );
+    check!(
+        h.bus.ops()[n..] == [Op::R(0x2000, 0)],
+        "error state: no doorbell, the access goes ahead"
+    );
+    // A part without `ops->wakeup` (QCN9074): no vote handed out.
+    check!(
+        super::pci::pci_ops_have_wakeup(super::hw::ATH11K_DEV_WCN6855)
+            && super::pci::pci_ops_have_wakeup(super::hw::ATH11K_DEV_QCA6390)
+            && !super::pci::pci_ops_have_wakeup(super::hw::ATH11K_DEV_QCN9074),
+        "ath11k_pci_ops_qca6390 for QCA6390/WCN6855 only"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_pcic_access_wakes_device_above_always_off
 );
 
 // ── power cycle (ath11k_core_reset) ──────────────────────────────

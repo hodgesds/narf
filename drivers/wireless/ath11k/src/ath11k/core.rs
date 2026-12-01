@@ -1561,7 +1561,8 @@ pub struct CeHif<Io: ChipIo, Irq: CeIrq> {
     pub ce: Ce,
     pub io: Io,
     pub irq: Irq,
-    /// Runs first in `start` (`ath11k_pci_start`: ASPM restore).
+    /// Runs first in `start` (`ath11k_pci_start`: ASPM restore, then
+    /// `ATH11K_FLAG_DEVICE_INIT_DONE`).
     pub on_start: fn(),
     pub clock: fn() -> u64,
 }
@@ -1726,7 +1727,7 @@ pub async fn pci_start(w: super::pci::Wlfw, smbios_alpha2: Option<[u8; 2]>) {
         ce,
         io: Bar0(mmio),
         irq: MsiCeIrq,
-        on_start: super::pci::aspm_restore,
+        on_start: super::pci::hif_start,
         clock: ce::monotonic_ms,
     };
     let mut core = match Ath11kCore::new(hif, w, cfg) {

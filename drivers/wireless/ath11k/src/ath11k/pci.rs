@@ -64,7 +64,7 @@ use super::hw::{self, refine_hw_rev, ChipInfo, HwParams, HwRev, MSI_CONFIG_ONE, 
 use super::hw::{name_for, ALL_DEV_IDS};
 use super::mhi::{self, ATH11K_AMSS_FILE};
 use super::mhi_host::{
-    self, ControllerParams, HifPower, MhiBus, MhiController, MhiError, MhiNotify,
+    self, ControllerParams, DevWake, HifPower, MhiBus, MhiController, MhiError, MhiNotify,
 };
 use super::power::{self, ChipIo, PowerUpReport};
 use super::wlfw::{self, WlfwConfig};
@@ -283,15 +283,81 @@ impl NativeIo {
         });
     }
 }
-/// The device's currently authorized BAR0 as a [`ChipIo`].
+/// `ATH11K_PCI_ACCESS_ALWAYS_OFF` (pcic.h:24-28): "BAR0 + 4k is always
+/// accessible, and no need to force wakeup. 4K - 32 = 0xFE0".
+pub const ATH11K_PCI_ACCESS_ALWAYS_OFF: u32 = 0xFE0;
+
+/// `ATH11K_FLAG_DEVICE_INIT_DONE`: set by `ath11k_pcic_start` (pcic.c:764,
+/// [`hif_start`]), cleared by `ath11k_pci_power_up` (pci.c:820) and
+/// `ath11k_pci_power_down` after `ath11k_mhi_stop` (pci.c:854) —
+/// [`HifPower::Up`] / [`HifPower::Reset`].
+static DEVICE_INIT_DONE: AtomicBool = AtomicBool::new(false);
+
+/// `ab_pci->mhi_ctrl`'s device-wake vote for `ath11k_pci_bus_wake_up` /
+/// `_release` (pci.c:45-56). `None` without a controller, and on a part
+/// whose `ath11k_pci_ops` has no `wakeup` (QCN9074, pci.c:147-153).
+static MHI_WAKE: IrqSafeSpinLock<Option<alloc::sync::Arc<DevWake>>> = IrqSafeSpinLock::new(None);
+
+/// `ab->pci.ops->wakeup` is set: `ath11k_pci_ops_qca6390`, which
+/// `ath11k_pci_probe` registers for QCA6390 and WCN6855 (pci.c:139-145,
+/// 994-1026); QCN9074's ops have none.
+pub fn pci_ops_have_wakeup(device_id: u16) -> bool {
+    matches!(device_id, hw::ATH11K_DEV_QCA6390 | hw::ATH11K_DEV_WCN6855)
+}
+
+/// `ath11k_pcic_read32` / `ath11k_pcic_write32`'s wake bracket
+/// (pcic.c:175-228): "for offset beyond BAR + 4K - 32, may need to wakeup
+/// the device to access". Once `DEVICE_INIT_DONE` is set, an access at or
+/// above [`ATH11K_PCI_ACCESS_ALWAYS_OFF`] is preceded by `wakeup`
+/// (`mhi_device_get_sync`) and, if that succeeded, followed by `release`
+/// (`mhi_device_put`); a failed wakeup still performs the access. `bus`
+/// reaches the MHI registers (the DEV_WAKE doorbell, MHISTATUS).
+pub fn pcic_access<B: MhiBus, R>(
+    init_done: bool,
+    wake: Option<&DevWake>,
+    offset: u32,
+    bus: &B,
+    delay_ms: impl Fn(u32),
+    access: impl FnOnce() -> R,
+) -> R {
+    let wake = wake.filter(|_| init_done && offset >= ATH11K_PCI_ACCESS_ALWAYS_OFF);
+    let held = wake.is_some_and(|w| w.device_get_sync(bus, delay_ms).is_ok());
+    let value = access();
+    if let (Some(w), true) = (wake, held) {
+        w.device_put(bus);
+    }
+    value
+}
+
+/// The device's currently authorized BAR0 as a [`ChipIo`]: Linux's
+/// `ath11k_pcic_read32` / `ath11k_pcic_write32` (window selection plus the
+/// device wake, [`pcic_access`]), in both builds.
 #[derive(Debug)]
 pub struct Bar0Io<'a>(pub &'a NativeIo);
+impl Bar0Io<'_> {
+    fn pcic<R>(&self, offset: u32, access: impl FnOnce() -> R) -> R {
+        // The common case — every shadow / ring-pointer access below 0xFE0
+        // and everything before `ath11k_pcic_start` — never takes the lock.
+        if offset < ATH11K_PCI_ACCESS_ALWAYS_OFF || !DEVICE_INIT_DONE.load(Ordering::Acquire) {
+            return access();
+        }
+        let wake = MHI_WAKE.lock().clone();
+        pcic_access(
+            true,
+            wake.as_deref(),
+            offset,
+            &Bar0Mhi { io: *self.0 },
+            crate::ath11k::platform::delay_ms,
+            access,
+        )
+    }
+}
 impl ChipIo for Bar0Io<'_> {
     fn read32(&self, offset: u32) -> u32 {
-        self.0.read(offset, false)
+        self.pcic(offset, || self.0.read(offset, false))
     }
     fn write32(&self, offset: u32, value: u32) {
-        self.0.write(offset, value, false)
+        self.pcic(offset, || self.0.write(offset, value, false))
     }
     fn delay_ms(&self, ms: u32) {
         crate::ath11k::platform::delay_ms(ms);
@@ -492,11 +558,13 @@ impl MhiBus for Bar0Mhi {
             }
             // clear_bit(DEVICE_INIT_DONE) + ath11k_pci_sw_reset(ab, false).
             HifPower::Reset => {
+                DEVICE_INIT_DONE.store(false, Ordering::Release);
                 let _ = power::sw_reset(&io, false, None);
             }
             // ath11k_pci_power_up up to ath11k_mhi_start.
             HifPower::Up => {
                 *WINDOW.lock() = 0;
+                DEVICE_INIT_DONE.store(false, Ordering::Release);
                 let l1ss = with_controller(|d| d.params.fix_l1ss).flatten();
                 let report = power::sw_reset(&io, true, l1ss.as_ref());
                 if let Some(reg) = report.l1ss_failed_reg {
@@ -658,6 +726,16 @@ fn msi_set(enable: bool) {
         });
         let _ = r;
     });
+}
+
+/// `ath11k_pci_start` (pci.c:882-897) — the CE HIF's `on_start`: the ASPM
+/// half ([`aspm_restore`]), then `ath11k_pcic_start`'s
+/// `set_bit(ATH11K_FLAG_DEVICE_INIT_DONE)` (pcic.c:764) ahead of the CE
+/// interrupt enable and RX post the HIF does next. From here register
+/// accesses at or above 0xFE0 wake the device ([`Bar0Io`]).
+pub fn hif_start() {
+    aspm_restore();
+    DEVICE_INIT_DONE.store(true, Ordering::Release);
 }
 
 /// `ath11k_pci_start`'s ASPM half: `ath11k_pci_aspm_restore`, except
@@ -886,6 +964,9 @@ async fn mhi_bring_up(s: MhiStart) -> Result<(MhiController<Bar0Mhi>, FwApi), Mh
     let (fw, api) = load_firmware(s.fw_dir).await?;
     let params = ControllerParams::ath11k(s.io.mmio.len.min(u32::MAX as u64) as u32, s.nr_irqs);
     let mut ctrl = MhiController::new(Bar0Mhi { io: s.io }, cfg, params)?;
+    if pci_ops_have_wakeup(s.device) {
+        *MHI_WAKE.lock() = Some(ctrl.dev_wake_handle());
+    }
     let result: Result<(), MhiError> = async {
         ctrl.prepare_for_power_up()?;
         let (bhi, bhie) = ctrl.bhi_offsets();
@@ -953,6 +1034,8 @@ fn abort_unowned_mhi_bring_up(s: MhiStart) {
 }
 
 fn reset_mhi_task_state() {
+    DEVICE_INIT_DONE.store(false, Ordering::Release);
+    *MHI_WAKE.lock() = None;
     MHI_UP.store(false, Ordering::Release);
     MHI_IRQ_PENDING.store(0, Ordering::Release);
     *MHI_WAKER.lock() = None;
@@ -1635,6 +1718,8 @@ pub fn with_controller<R>(f: impl FnOnce(&Ath11kDevice) -> R) -> Option<R> {
 pub fn __reset_for_test() {
     *CONTROLLER.lock() = None;
     *WINDOW.lock() = u32::MAX;
+    DEVICE_INIT_DONE.store(false, Ordering::Release);
+    *MHI_WAKE.lock() = None;
 }
 
 #[cfg(feature = "kernel-test")]
@@ -1761,5 +1846,95 @@ mod native_authority_tests {
     kernel_test_in!(
         "drivers/wireless/ath11k/pci",
         smoke_ath11k_same_current_pci_cap_fences_mhi_ce_dp_and_probe
+    );
+
+    /// The production accessors (`Bar0Io`, and `core::Bar0` over it) are
+    /// Linux's `ath11k_pcic_read32` / `write32` (pcic.c:175-228): once
+    /// `hif_start` set `ATH11K_FLAG_DEVICE_INIT_DONE` (pcic.c:764), an
+    /// access at or above 0xFE0 rings the MHI DEV_WAKE doorbell around itself
+    /// (`mhi_write_db`: the upper half is written first, so a sentinel there
+    /// shows the doorbell was rung); below 0xFE0, before INIT_DONE, or after
+    /// `__reset_for_test` it does not.
+    fn smoke_ath11k_bar0_wakes_device_after_init_done() -> TestResult {
+        use super::super::mhi::pm;
+        let mut words = alloc::vec![0u32; 0x100000 / 4];
+        let address = narf_bus::PcieAddr::new(0xfffe, 0xfc, 0x1c, 0);
+        let device = BusDevice {
+            addr: narf_bus::BusAddr::Pcie(address),
+            id: narf_bus::DeviceId {
+                vendor: QCOM_VENDOR,
+                device: 0x1103,
+                subsystem_vendor: QCOM_VENDOR,
+                subsystem_id: 0xffff,
+                class: 0x028000,
+            },
+            kind: narf_bus::BusKind::Pcie {
+                addr: address,
+                cfg_phys: narf_memory::PhysAddr::new(0),
+            },
+        };
+        let io = NativeIo {
+            static_window: None,
+            device,
+            cap: Cap::<BusDeviceCap, Write>::bootstrap(),
+            mmio: MmioRegion {
+                phys: narf_memory::PhysAddr::new(0),
+                virt: words.as_mut_ptr() as u64,
+                len: 0x100000,
+                kind: narf_bus::BarKind::Mmio32 {
+                    prefetchable: false,
+                },
+            },
+        };
+        __reset_for_test();
+        // mhi_init_mmio's wake_db (CHDB + 8 * MHI_DEV_WAKE_DB) for CHDB 0x800.
+        let wake_db = 0x800 + 8 * super::super::mhi::MHI_DEV_WAKE_DB;
+        let upper = (wake_db + 4) as usize / 4;
+        let vote = alloc::sync::Arc::new(DevWake::__for_test(mhi_host::WakeVote {
+            pm_state: pm::M0,
+            wake_db,
+            timeout_ms: 20,
+            ..mhi_host::WakeVote::default()
+        }));
+        *MHI_WAKE.lock() = Some(vote.clone());
+        words[upper] = 0xdead_beef;
+        let bar = Bar0Io(&io);
+        let _ = bar.read32(0x1000);
+        if words[upper] != 0xdead_beef {
+            return TestResult::Fail("woke the device before DEVICE_INIT_DONE");
+        }
+        hif_start();
+        let _ = bar.read32(ATH11K_PCI_ACCESS_ALWAYS_OFF - 4);
+        if words[upper] != 0xdead_beef {
+            return TestResult::Fail("an access below 0xFE0 woke the device");
+        }
+        bar.write32(ATH11K_PCI_ACCESS_ALWAYS_OFF, 0x1234_5678);
+        if words[upper] != 0 || words[ATH11K_PCI_ACCESS_ALWAYS_OFF as usize / 4] != 0x1234_5678 {
+            return TestResult::Fail("a write at 0xFE0 after INIT_DONE did not wake the device");
+        }
+        let v = vote.vote();
+        if v.dev_wake != 0 || v.wake_set || words[wake_db as usize / 4] != 0 {
+            return TestResult::Fail("the access did not release its wake vote");
+        }
+        // The CE/DP accessor goes through the same bracket.
+        words[upper] = 0xdead_beef;
+        let _ = ChipIo::read32(&super::super::core::Bar0(io), 0x2000);
+        if words[upper] != 0 {
+            return TestResult::Fail("core::Bar0 skipped the device wake");
+        }
+        // INIT_DONE cleared (as power up / power down do): bare again.
+        __reset_for_test();
+        words[upper] = 0xdead_beef;
+        *MHI_WAKE.lock() = Some(vote);
+        let _ = bar.read32(0x2000);
+        __reset_for_test();
+        if words[upper] != 0xdead_beef {
+            return TestResult::Fail("woke the device after DEVICE_INIT_DONE was cleared");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/wireless/ath11k/pci",
+        smoke_ath11k_bar0_wakes_device_after_init_done
     );
 }

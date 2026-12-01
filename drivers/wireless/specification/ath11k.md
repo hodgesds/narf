@@ -221,12 +221,22 @@ them.
   is no fresh/fake bus grant at the MHI→core→runtime handoff.
 - `pci::{read32, write32}` are unsafe Linux-equivalent raw register primitives;
   production MHI/CE/DP adapters call them only under the retained current cap.
+- `pci::Bar0Io` (and `core::Bar0` over it) is `ath11k_pcic_read32` /
+  `write32` in both builds: once `pci::hif_start` has set
+  `ATH11K_FLAG_DEVICE_INIT_DONE` (cleared again by `HifPower::Up` /
+  `HifPower::Reset`), an access at or above `pci::ATH11K_PCI_ACCESS_ALWAYS_OFF`
+  (0xFE0) is bracketed by `ath11k_pci_bus_wake_up` / `_release`
+  (`pci::pcic_access` → `mhi_host::DevWake::{device_get_sync, device_put}`,
+  the controller's shared DEV_WAKE vote from
+  `MhiController::dev_wake_handle`, handed out only for parts whose
+  `ath11k_pci_ops` have `wakeup`: `pci::pci_ops_have_wakeup`). MHI's own
+  register accesses (`Bar0Mhi`) stay bare, as `ath11k_mhi_op_read_reg`.
 - `pci::{is_probed, with_controller}` — bound-device inspection.
 - `pci::mhi_ready` — MHI reached mission mode with IPCR running.
 - After FW_READY the MHI task hands the [`wlfw::Wlfw`] session (owns
   the MHI controller, target memory, M3 image) to
-  `core::pci_start` (§3.6); `pci::aspm_restore` is its
-  `ath11k_pci_start` ASPM step.
+  `core::pci_start` (§3.6); `pci::hif_start` is its `ath11k_pci_start`
+  (`pci::aspm_restore`, then DEVICE_INIT_DONE).
 - `mhi_host::MhiController::{queue_ul, take_dl, poll, wait_and_poll}`
   — IPCR UL send (`mhi_queue_skb(…, MHI_EOT)`) / DL receive.
 - `mhi_host::MhiController::{collect_rddm, rddm_snapshot,
@@ -607,7 +617,7 @@ never replace it),
   which HTC RX runs on the delivering endpoint's `ul_pipe` after
   `ep_rx_complete`, reaping CE4 on every HTT T2H message as htc.c:407-410),
   async `wait(ms)`, `now_ms`. `CeHif<Io, Irq>` is the real
-  one over `Ce` (`on_start` = `pci::aspm_restore`); `Bar0` is BAR0 as an
+  one over `Ce` (`on_start` = `pci::hif_start`); `Bar0` is BAR0 as an
   owned `ChipIo`.
 - `QmiFw` — `firmware_start(mode, shadow)` / `firmware_stop()` (wlan_mode
   OFF); implemented by `wlfw::Wlfw`. All four future-returning methods
@@ -2514,10 +2524,16 @@ RF acceptance must come from real platform inputs, never this inventory.
   setup and a missing shadow slot; CE interrupts are not masked in the
   handler (MSI is edge; Linux's `disable_irq_nosync` → tasklet →
   `enable_irq` becomes pending bits + task wake); the RX replenish
-  retry is 50 ms (Linux: 50 jiffies). Register reads ≥ `0xFE0` after
-  `DEVICE_INIT_DONE` would need `mhi_device_get_sync` on Linux
-  (`ath11k_pci_bus_wake_up`); HAL/CE only touch such registers during
-  ring setup, before that flag, and the shadow registers are below it.
+  retry is 50 ms (Linux: 50 jiffies). Register accesses ≥ `0xFE0` after
+  `DEVICE_INIT_DONE` wake the device as Linux's `ath11k_pci_bus_wake_up`
+  does (§3 `pci::Bar0Io`) — the REO destination ring setup after service
+  ready is the bring-up case; the shadow registers the hot path writes are
+  below 0xFE0. Deliberate difference: the accessor is synchronous and cannot
+  run the MHI event worker, so in host M2 it waits (≤ `timeout_ms`, 1 ms
+  steps) for the device's own `MHISTATUS` to read M0 rather than for the
+  host `pm_state`, which the controller's next service pass updates; in
+  DISABLE / POR / M3 (no runtime PM in NARF) the wakeup fails at once with
+  `-EIO` where Linux would time out.
 - CE ↔ HTC wiring (decided, `core.rs`): RX by the pipe's `recv_cb`
   (HTC handler for CE1/CE2, HTT T2H straight from CE5); TX on the
   endpoint's `ul_pipe` with `transfer_id = eid`, credits reverted when
