@@ -473,16 +473,53 @@ pub(crate) fn aq_fw2x_get_link_capabilities(hw: &mut AqHw) -> u32 {
     mbox_dword(hw, MBOX_INFO_CAPS_LO).unwrap_or(0)
 }
 
-/// `aq_fw2x_send_macsec_req(hw, req, response)`.
-// PORT(macsec): the CAPS_LO_MACSEC check, the request upload, the
-// 0x368 CAPS_LO_MACSEC toggle + wait and the response download (lane
-// macsec owns this body).
-pub(crate) fn aq_fw2x_send_macsec_req(
-    _hw: &mut AqHw,
-    _req: &[u8],
-    _response: &mut [u8],
-) -> AqResult {
-    Err(NicError::NotSupported)
+/// `aq_fw2x_send_macsec_req(hw, req, response)`: `-EOPNOTSUPP` without
+/// `CAPS_LO_MACSEC`; the request dwords into the firmware config area,
+/// toggle `CAPS_LO_MACSEC` in MPI control `0x368`, wait (10 ms) for the
+/// state word (`-EIO` on timeout), then the response from `rpc + 4`.
+///
+/// Like Linux, the wait compares the whole toggled control word with the
+/// state's MACsec bit alone, so it ends at the first read in practice.
+pub(crate) fn aq_fw2x_send_macsec_req(hw: &mut AqHw, req: &[u8], response: &mut [u8]) -> AqResult {
+    if req.is_empty() || response.is_empty() {
+        return Err(NicError::Invalid);
+    }
+
+    let caps_lo = aq_fw2x_get_link_capabilities(hw);
+    if caps_lo & (1 << crate::hw_atl::utils_defs::CAPS_LO_MACSEC) == 0 {
+        return Err(NicError::NotSupported);
+    }
+
+    // Write macsec request to cfg memory
+    let dword_cnt = req.len().div_ceil(4);
+    let mut words = alloc::vec![0u32; dword_cnt];
+    for (i, b) in req.iter().enumerate() {
+        words[i / 4] |= u32::from(*b) << ((i % 4) * 8);
+    }
+    hw_atl_write_fwcfg_dwords(hw, &words)?;
+
+    // Toggle 0x368.CAPS_LO_MACSEC bit
+    let mut low_req = hw.read32(REG_FW2X_MPI_CONTROL);
+    low_req ^= crate::hw_atl::utils_defs::HW_ATL_FW2X_CAP_MACSEC;
+    hw.write32(REG_FW2X_MPI_CONTROL, low_req);
+
+    // Wait FW to report back
+    readx_poll_timeout(
+        || aq_fw2x_state_get(hw),
+        |low_status| low_req != (low_status & (1 << crate::hw_atl::utils_defs::CAPS_LO_MACSEC)),
+        10_000,
+    )
+    .map_err(|_| NicError::Io)?;
+
+    // Read status of write operation
+    let offset = hw.rpc_addr.wrapping_add(4);
+    let mut resp = alloc::vec![0u32; response.len() / 4];
+    let b1 = is_b1(hw);
+    let r = hw_atl_utils_fw_downld_dwords(hw, offset, &mut resp, b1);
+    for (i, w) in resp.iter().enumerate() {
+        response[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    r
 }
 
 /// `aq_fw2x_read_module_eeprom`: `-EOPNOTSUPP` without
