@@ -687,3 +687,56 @@ fn smoke_power_acpi_wake_irq_and_no_power_off() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/acpi", smoke_power_acpi_wake_irq_and_no_power_off);
+
+/// `acpi_add_pm_notifier` + `acpi_pm_notify_handler` (only
+/// `ACPI_NOTIFY_DEVICE_WAKE` runs the context) and ACPICA's implicit notify
+/// of a GPE without a method to every device whose `_PRW` names it.
+fn smoke_power_acpi_wake_notify_and_implicit_notify() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static RAN: AtomicU32 = AtomicU32::new(0);
+    RAN.store(0, Ordering::Release);
+    let model = Model::new(
+        &[
+            (RP, Obj::Device),
+            (
+                "\\_SB.PCI0.RP01._PRW",
+                pkg(&[Value::Integer(0x0d), Value::Integer(4)]),
+            ),
+        ],
+        &[],
+    );
+    let pm = AcpiPm::new(model);
+    let Some(dev) = pm.device(RP) else {
+        return TestResult::Fail("device lookup failed");
+    };
+    if pm.acpi_pm_notify(RP, ACPI_NOTIFY_DEVICE_WAKE) {
+        return TestResult::Fail("no notifier, no wakeup context");
+    }
+    pm.acpi_add_pm_notifier(
+        &dev,
+        Arc::new(|| {
+            RAN.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+    if pm.acpi_pm_notify(RP, 0x80) || RAN.load(Ordering::Acquire) != 0 {
+        return TestResult::Fail("only ACPI_NOTIFY_DEVICE_WAKE runs the context");
+    }
+    if !pm.acpi_pm_notify(RP, ACPI_NOTIFY_DEVICE_WAKE) || RAN.load(Ordering::Acquire) != 1 {
+        return TestResult::Fail("a wake notify runs the context");
+    }
+    if !pm.acpi_ev_implicit_notify(0x0d)
+        || RAN.load(Ordering::Acquire) != 2
+        || pm.acpi_ev_implicit_notify(0x0e)
+    {
+        return TestResult::Fail("implicit notify reaches the GPE's _PRW devices only");
+    }
+    pm.acpi_remove_pm_notifier(&dev);
+    if pm.acpi_pm_notify(RP, ACPI_NOTIFY_DEVICE_WAKE) || RAN.load(Ordering::Acquire) != 2 {
+        return TestResult::Fail("acpi_remove_pm_notifier must drop the context");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/acpi",
+    smoke_power_acpi_wake_notify_and_implicit_notify
+);

@@ -205,10 +205,17 @@ struct DevState {
     state: u8,
 }
 
+/// `adev->wakeup.context.func` (`struct acpi_device_wakeup_context`): what
+/// a wake notify runs for the physical device (PCI: `pci_acpi_wake_dev`).
+pub type WakeNotify = Arc<dyn Fn() + Send + Sync>;
+
 /// One `struct acpi_device`'s PM state.
 pub struct AcpiDevice {
     path: String,
     state: IrqSafeSpinLock<DevState>,
+    /// `wakeup.flags.notifier_present` + `wakeup.context.func`
+    /// (`acpi_add_pm_notifier`).
+    notifier: IrqSafeSpinLock<Option<WakeNotify>>,
 }
 
 impl fmt::Debug for AcpiDevice {
@@ -431,6 +438,7 @@ impl AcpiPm {
         let dev = AcpiDevice {
             path: String::from(path),
             state: IrqSafeSpinLock::new(state),
+            notifier: IrqSafeSpinLock::new(None),
         };
         self.acpi_bus_get_power_flags(&dev);
         self.acpi_bus_get_wakeup_device_flags(&dev);
@@ -1441,6 +1449,84 @@ impl AcpiPm {
         self.acpi_device_wakeup_enable(dev, acpi_target_system_state())
     }
 
+    // ── device_pm.c: wake notifications ───────────────────────────────
+
+    /// Whether this is the machine's namespace ([`Self::firmware`]), whose
+    /// devices' notifications come from the AML interpreter.
+    fn is_firmware(&self) -> bool {
+        FIRMWARE.get().is_some_and(|f| core::ptr::eq(self, &**f))
+    }
+
+    /// `acpi_add_pm_notifier(adev, dev, func)`: the device's system notify
+    /// handler (`acpi_install_notify_handler(.., acpi_pm_notify_handler)`,
+    /// an AML `Notify` handler for the firmware's namespace) with `func` as
+    /// its wakeup context. `-EEXIST`-free: a second call replaces `func`
+    /// and keeps the one handler.
+    pub fn acpi_add_pm_notifier(&self, adev: &AcpiDevice, func: WakeNotify) {
+        let fresh = adev.notifier.lock().replace(func).is_none();
+        if fresh && self.is_firmware() {
+            narf_aml::sync::register_notify_handler(adev.path(), acpi_pm_notify_handler);
+        }
+    }
+
+    /// `acpi_remove_pm_notifier(adev)`.
+    pub fn acpi_remove_pm_notifier(&self, adev: &AcpiDevice) {
+        if adev.notifier.lock().take().is_some() && self.is_firmware() {
+            let _ = narf_aml::sync::unregister_notify_handler(adev.path(), acpi_pm_notify_handler);
+        }
+    }
+
+    /// `acpi_pm_notify_handler(handle, val)` for the device at `path`:
+    /// only `ACPI_NOTIFY_DEVICE_WAKE` (2), and only with a notifier, runs
+    /// the wakeup context. (`pm_wakeup_ws_event(adev->wakeup.ws, ..)` has
+    /// no target: NARF keeps no wakeup source for ACPI devices.) Returns
+    /// whether a context ran.
+    pub fn acpi_pm_notify(&self, path: &str, value: u64) -> bool {
+        if value != ACPI_NOTIFY_DEVICE_WAKE {
+            return false;
+        }
+        let Some(adev) = self.devices.lock().iter().find(|d| d.path == path).cloned() else {
+            return false;
+        };
+        let func = adev.notifier.lock().clone();
+        match func {
+            Some(func) => {
+                func();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// ACPICA's implicit notify for `gpe` (`ACPI_GPE_DISPATCH_NOTIFY`,
+    /// set up by `acpi_setup_gpe_for_wake` for a GPE without a `_Lxx` /
+    /// `_Exx` method): `ACPI_NOTIFY_DEVICE_WAKE` to every device on the
+    /// GPE's notify list, i.e. every scanned device whose valid `_PRW`
+    /// names this FADT GPE (`acpi_ev_asynch_execute_gpe_method`). Returns
+    /// whether the GPE has such devices (ACPICA disables a GPE that has
+    /// neither a method nor a notify list).
+    pub fn acpi_ev_implicit_notify(&self, gpe: u32) -> bool {
+        let targets: Vec<String> = self
+            .devices
+            .lock()
+            .iter()
+            .filter(|d| {
+                d.wakeup()
+                    .is_some_and(|w| w.valid && w.gpe_device.is_none() && w.gpe == gpe)
+            })
+            .map(|d| d.path.clone())
+            .collect();
+        for path in &targets {
+            if self.is_firmware() {
+                // The OS notify handlers (acpi_pm_notify_handler among them).
+                narf_aml::sync::dispatch_notify(path, ACPI_NOTIFY_DEVICE_WAKE);
+            } else {
+                self.acpi_pm_notify(path, ACPI_NOTIFY_DEVICE_WAKE);
+            }
+        }
+        !targets.is_empty()
+    }
+
     // ── wakeup.c / sleep.c ────────────────────────────────────────────
 
     fn wakeup_devices(&self, sleep_state: u8) -> Vec<(Arc<AcpiDevice>, u32)> {
@@ -1505,6 +1591,27 @@ impl AcpiPm {
         let _ = self.acpi_sleep_prepare(ACPI_STATE_S5);
         self.fw.disable_all_gpes();
     }
+}
+
+/// `ACPI_NOTIFY_DEVICE_WAKE`.
+pub const ACPI_NOTIFY_DEVICE_WAKE: u64 = 2;
+
+/// `acpi_pm_notify_handler` as the AML `Notify` handler of the firmware
+/// namespace's devices.
+fn acpi_pm_notify_handler(target: &str, value: u64) {
+    if let Some(pm) = FIRMWARE.get() {
+        pm.acpi_pm_notify(target, value);
+    }
+}
+
+/// ACPICA's implicit notify for an SCI's GPE without a `_Lxx` / `_Exx`
+/// method (the platform's GPE dispatch calls this): see
+/// [`AcpiPm::acpi_ev_implicit_notify`]. `false` before any ACPI device was
+/// scanned.
+pub fn acpi_ev_implicit_notify(gpe: u32) -> bool {
+    FIRMWARE
+        .get()
+        .is_some_and(|pm| pm.acpi_ev_implicit_notify(gpe))
 }
 
 /// `acpi_power_off`: `acpi_enter_sleep_state(ACPI_STATE_S5)` with the

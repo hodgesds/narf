@@ -612,3 +612,48 @@ fn smoke_power_pci_pme_poll_list_scan() -> TestResult {
     }
 }
 kernel_test_in!("power", smoke_power_pci_pme_poll_list_scan);
+
+/// `pci_acpi_wake_dev` (the ACPI wake notify's context for a PCI
+/// function): PME polling ends, a latched PME_Status is cleared with
+/// PME_En (`pci_check_pme_status`), then `pci_wakeup_event` and
+/// `pm_request_resume`; in D3cold only the event and the resume.
+fn smoke_power_pci_acpi_wake_dev() -> TestResult {
+    use core::sync::atomic::AtomicU32;
+    super::__test_hold_pme_work(true);
+    let f = fixture(33, Some(pmc(0b01001)), 0x0000, false);
+    static RESUMES: AtomicU32 = AtomicU32::new(0);
+    RESUMES.store(0, Ordering::Release);
+    f.pci.set_resume_request(Some(Arc::new(|| {
+        RESUMES.fetch_add(1, Ordering::AcqRel);
+    })));
+    let r = (|| {
+        let _ = narf_bus::wakeup::device_set_wakeup_enable(&f.cap, f.pci.device(), true);
+        f.pci.pci_pme_active(true);
+        let _ = taken(&f.log);
+        *f.model.pmcsr.lock() = 0x8103;
+        f.pci.pci_acpi_wake_dev();
+        let events = narf_bus::wakeup::wakeup_stats(f.pci.device()).map(|s| s.event_count);
+        if f.pci.pme_poll()
+            || taken(&f.log) != [Op::Write(0x8003)]
+            || RESUMES.load(Ordering::Acquire) != 1
+            || events != Some(1)
+        {
+            return Err("pci_acpi_wake_dev differs from Linux");
+        }
+        // Nothing latched: still a wakeup event and a resume request.
+        f.pci.pci_acpi_wake_dev();
+        if !taken(&f.log).is_empty() || RESUMES.load(Ordering::Acquire) != 2 {
+            return Err("a wake notify without PME_Status still requests resume");
+        }
+        Ok(())
+    })();
+    f.pci.pci_pme_active(false);
+    f.pci.set_resume_request(None);
+    let _ = narf_bus::wakeup::device_set_wakeup_enable(&f.cap, f.pci.device(), false);
+    super::__test_hold_pme_work(false);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("power", smoke_power_pci_acpi_wake_dev);

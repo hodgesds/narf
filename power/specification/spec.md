@@ -1463,6 +1463,10 @@ impl AcpiPm {
     pub fn acpi_device_power_remove_dependent(&self, adev, key: u64);
     pub fn dependent_count(&self, resource: &str) -> usize;
     pub fn acpi_turn_off_unused_power_resources(&self);   // only after acpi_bus_scan
+    pub fn acpi_add_pm_notifier(&self, adev, func: WakeNotify);  // + AML Notify handler
+    pub fn acpi_remove_pm_notifier(&self, adev);
+    pub fn acpi_pm_notify(&self, path, value) -> bool;      // acpi_pm_notify_handler
+    pub fn acpi_ev_implicit_notify(&self, gpe: u32) -> bool; // ACPI_GPE_DISPATCH_NOTIFY
     pub fn acpi_bus_scan(&self);                          // acpi_scan_init's PM part
 }
 pub type DependentResume = Arc<dyn Fn() + Send + Sync>;  // pm_request_resume
@@ -1559,7 +1563,16 @@ pm_request_resume`, the runtime-PM owner's request). `acpi_turn_off_unused_
 power_resources` (reverse registration order, on and unreferenced → `_OFF`)
 acts only after `acpi_bus_scan` scanned every namespace device, since NARF
 scans on demand; `acpi_pm_end` then runs it too. The DMI quirk list that
-skips it is not ported.
+skips it is not ported. `pci_acpi_setup` also adds the companion's PM
+notifier (`PciPlatformWake::add_pm_notifier`, `acpi_add_pm_notifier` with
+`pci_acpi_wake_dev`): an AML `Notify(dev, 2)` reaches `acpi_pm_notify_handler`
+through `narf_aml::sync::register_notify_handler`, and an SCI GPE without
+`_Lxx`/`_Exx` notifies every scanned device whose valid `_PRW` names it
+(`acpi_device_pm::acpi_ev_implicit_notify`, called by the platform's GPE
+dispatch). `PciDevPm::pci_acpi_wake_dev` ends PME polling, clears a latched
+PME_Status (not in D3cold), reports `pm_wakeup_event(dev, 100)` and calls
+`pm_request_resume`. No wakeup source exists for ACPI devices, so
+`pm_wakeup_ws_event(adev->wakeup.ws, ..)` has no target.
 `acpi_target_system_state()` is S3 while `suspend` runs its device phases
 (x86_64, `acpi_suspend_begin` … `acpi_pm_end`), S4 during a platform-mode
 hibernation's freeze/snapshot/thaw and again for its poweroff phase

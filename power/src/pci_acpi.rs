@@ -300,6 +300,20 @@ impl PciPlatformWake for AcpiPciPlatform {
         }
     }
 
+    /// `pci_acpi_add_pm_notifier`: the companion's wake notify runs `func`.
+    fn add_pm_notifier(&self, func: crate::acpi_device_pm::WakeNotify) {
+        if let Some(adev) = self.companion.as_ref() {
+            self.with_power((), || self.pm.acpi_add_pm_notifier(adev, func));
+        }
+    }
+
+    /// `pci_acpi_remove_pm_notifier`.
+    fn remove_pm_notifier(&self) {
+        if let Some(adev) = self.companion.as_ref() {
+            self.with_power((), || self.pm.acpi_remove_pm_notifier(adev));
+        }
+    }
+
     /// `acpi_pci_choose_state`: the deepest state ACPI allows for the
     /// system's target state, up to D3cold when it is allowed; `None` is
     /// `PCI_POWER_ERROR`.
@@ -339,6 +353,8 @@ pub struct DeferredAcpiPciPlatform {
     resolved: IrqSafeSpinLock<Option<Option<Arc<AcpiPciPlatform>>>>,
     /// `pci_acpi_setup`'s power-resource dependent, added at resolution.
     dependent: IrqSafeSpinLock<Option<(u64, crate::acpi_device_pm::DependentResume)>>,
+    /// `pci_acpi_setup`'s PM notifier, added at resolution.
+    notifier: IrqSafeSpinLock<Option<crate::acpi_device_pm::WakeNotify>>,
 }
 
 impl fmt::Debug for DeferredAcpiPciPlatform {
@@ -360,6 +376,7 @@ impl DeferredAcpiPciPlatform {
             device,
             resolved: IrqSafeSpinLock::new(None),
             dependent: IrqSafeSpinLock::new(None),
+            notifier: IrqSafeSpinLock::new(None),
         });
         if pci_wake::delegated_authority().is_ok() {
             let _ = me.resolve();
@@ -396,8 +413,13 @@ impl DeferredAcpiPciPlatform {
             }
             *resolved = Some(platform.clone());
         }
-        // pci_acpi_setup: a companion that can wake makes the function
-        // wakeup-capable, and its wakeup starts disabled.
+        // pci_acpi_setup: the PM notifier for any companion; a companion
+        // that can wake makes the function wakeup-capable, and its wakeup
+        // starts disabled.
+        let notifier = self.notifier.lock().clone();
+        if let (Some(p), Some(func)) = (platform.as_ref(), notifier) {
+            p.add_pm_notifier(func);
+        }
         if let Some(p) = platform.as_ref().filter(|p| p.wakeup_valid()) {
             let _ = narf_bus::wakeup::device_set_wakeup_capable(&self.cap, &self.device, true);
             p.set_wakeup(false);
@@ -467,6 +489,20 @@ impl PciPlatformWake for DeferredAcpiPciPlatform {
         let resolved = self.resolved.lock().clone();
         if let Some(Some(p)) = resolved {
             p.power_remove_dependent(key);
+        }
+    }
+    fn add_pm_notifier(&self, func: crate::acpi_device_pm::WakeNotify) {
+        *self.notifier.lock() = Some(func.clone());
+        let resolved = self.resolved.lock().clone();
+        if let Some(Some(p)) = resolved {
+            p.add_pm_notifier(func);
+        }
+    }
+    fn remove_pm_notifier(&self) {
+        *self.notifier.lock() = None;
+        let resolved = self.resolved.lock().clone();
+        if let Some(Some(p)) = resolved {
+            p.remove_pm_notifier();
         }
     }
 }

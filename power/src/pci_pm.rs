@@ -152,6 +152,12 @@ pub trait PciPlatformWake: Send + Sync {
     fn power_add_dependent(&self, _key: u64, _resume: crate::acpi_device_pm::DependentResume) {}
     /// `pci_acpi_cleanup`'s `acpi_device_power_remove_dependent`.
     fn power_remove_dependent(&self, _key: u64) {}
+    /// `pci_acpi_add_pm_notifier(adev, pci_dev)` (`acpi_add_pm_notifier(adev,
+    /// &pci_dev->dev, pci_acpi_wake_dev)`): `func` runs when the companion
+    /// gets a wake notification.
+    fn add_pm_notifier(&self, _func: crate::acpi_device_pm::WakeNotify) {}
+    /// `pci_acpi_remove_pm_notifier(adev)`.
+    fn remove_pm_notifier(&self) {}
 }
 
 /// ECAM-backed [`PciSleepIo`]: PMC/PMCSR through `narf_bus::pci::pme`, the
@@ -414,6 +420,13 @@ impl PciDevPm {
         let Some(platform) = self.platform.as_ref() else {
             return;
         };
+        // pci_acpi_add_pm_notifier: pci_acpi_wake_dev on a wake notify.
+        let me = self.me.clone();
+        platform.add_pm_notifier(Arc::new(move || {
+            if let Some(dev) = me.upgrade() {
+                dev.pci_acpi_wake_dev();
+            }
+        }));
         // acpi_device_power_add_dependent: the platform adds it once its
         // companion is known to wake (a deferred platform when it resolves).
         let me = self.me.clone();
@@ -430,6 +443,28 @@ impl PciDevPm {
         }
         let _ = narf_bus::wakeup::device_set_wakeup_capable(&self.cap, &self.device, true);
         platform.set_wakeup(false);
+    }
+
+    /// `pci_acpi_wake_dev(context)`: the companion got a wake notification
+    /// (its `_PRW` GPE fired, or AML did `Notify(dev, 2)`). PME polling is
+    /// no longer needed; a function in D3cold only reports the wakeup and
+    /// asks to resume; otherwise a set PME_Status is cleared first
+    /// (`pci_check_pme_status`). Then `pci_wakeup_event` (`pm_wakeup_event(
+    /// dev, 100)`) and `pm_request_resume`. (`pci_pme_wakeup_bus` of a
+    /// bridge's subordinate bus has nothing to walk: NARF keeps no bus tree
+    /// of `PciDevPm`s.)
+    pub fn pci_acpi_wake_dev(&self) {
+        self.pme_poll.store(false, Ordering::Release);
+        if self.current_state() == PciState::D3Cold {
+            narf_bus::wakeup::pm_wakeup_event(&self.device, 100);
+            self.pm_request_resume();
+            return;
+        }
+        if self.pme_support() != 0 {
+            let _ = self.pci_check_pme_status();
+        }
+        narf_bus::wakeup::pm_wakeup_event(&self.device, 100);
+        self.pm_request_resume();
     }
 
     /// This function's identity as a power-resource dependent.
