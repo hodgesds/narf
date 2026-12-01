@@ -284,3 +284,203 @@ kernel_test_in!(
     "drivers/net/aqc113",
     smoke_aqc_w3_txmap_carrier_activates_qdiscs
 );
+
+// ── timestamps: skb_tx_timestamp, aq_ptp_xmit mapping the frame ─────
+
+/// The fixture NIC the timestamp tests' interface sends through.
+static TSTAMP_NIC: IrqSafeSpinLock<Option<Arc<AqNic>>> = IrqSafeSpinLock::new(None);
+
+/// The interface's owned-frame hook: `dev_hard_start_xmit` →
+/// `aq_ndev_start_xmit` on the fixture NIC.
+fn tstamp_tx(_: u64, frame: Frame, meta: TxMeta) -> Result<(), ()> {
+    let nic = TSTAMP_NIC.lock().clone().ok_or(())?;
+    crate::netdev::aq_ndev_start_xmit_frame(&nic, frame, &meta).map_err(|_| ())
+}
+
+fn tstamp_copy(_: &[u8], _: TxMeta) -> Result<(), ()> {
+    Err(())
+}
+
+/// An Antigua NIC with the PTP datapath up and its PTP rings started, its
+/// name an interface whose owned-frame hook is `aq_ndev_start_xmit`, and a
+/// packet socket bound there with `SO_TIMESTAMPING` `tsflags`.
+fn tstamp_setup(
+    regs: &Arc<Regs>,
+) -> Option<(
+    Arc<AqNic>,
+    alloc::string::String,
+    Arc<narf_net::raw_sock::PacketSock>,
+)> {
+    let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x04C0, 0)?;
+    let r: Arc<dyn RegIo + Send + Sync> = regs.clone();
+    let mut hw = AqHw::new(r, board.caps);
+    hw.chip_features = 0x0800_0000; // ATL_HW_CHIP_ANTIGUA
+    let nic = Arc::new(AqNic::new(board, hw, None, 2));
+    nic.disable_timer_tasks();
+    {
+        let mut g = nic.lock();
+        g.aq_nic_cfg_start(AQ_HW_IRQ_MSIX, 1, (0xFFFF, 0, 0), false);
+        g.hw.cfg.rxds = 16;
+        g.hw.cfg.txds = 512;
+        let cfg = g.hw.cfg.clone();
+        let ops = g.aq_hw_ops;
+        g.aq_vec = (0..cfg.vecs).map(|i| AqVec::alloc(i, &cfg)).collect();
+        let AqNicInner {
+            aq_vec,
+            aq_ring_tx,
+            hw,
+            ndev,
+            ..
+        } = &mut *g;
+        for (i, v) in aq_vec.iter_mut().enumerate() {
+            v.ring_alloc(i as u32, &cfg, aq_ring_tx, false).ok()?;
+            let _ = v.init(ops, hw);
+        }
+        ndev.real_num_tx_queues = aq_vec.len() as u32;
+        ndev.real_num_rx_queues = ndev.real_num_tx_queues;
+        crate::ptp::aq_ptp_init(&mut g, 1, Arc::downgrade(&nic)).ok()?;
+        crate::ptp::aq_ptp_ring_alloc(&mut g).ok()?;
+        crate::ptp::aq_ptp_ring_init(&mut g).ok()?;
+        crate::ptp::aq_ptp_ring_start(&mut g).ok()?;
+    }
+    nic.flags_set(crate::hw::AQ_NIC_PTP_DPATH_UP);
+    crate::netdev::netif_tx_start_all_queues(&nic);
+    let name = narf_net::iface::register("aqtstamp%d", [2, 0, 0, 0, 0, 0x31], tstamp_copy);
+    narf_net::iface::set_link_state(&name, true);
+    let ifindex = narf_net::iface::lookup(&name)?.ifindex;
+    narf_net::iface::enable_zero_copy_tx_context(&name, 0, tstamp_tx, Vec::new(), 0, true);
+    nic.ndev.ifname.set(name.clone());
+    *TSTAMP_NIC.lock() = Some(nic.clone());
+    let socket =
+        narf_net::raw_sock::PacketSock::create(0, narf_net::raw_sock::SOCK_RAW, 0, 212_992);
+    socket.bind(None, ifindex as i32, 0x88f7u16.to_be()).ok()?;
+    Some((nic, name, socket))
+}
+
+fn tstamp_teardown(name: &str, socket: &Arc<narf_net::raw_sock::PacketSock>) {
+    socket.release();
+    narf_net::iface::unregister(name);
+    *TSTAMP_NIC.lock() = None;
+}
+
+/// A 60-byte frame of `ethertype` from the fixture's MAC.
+fn tstamp_frame(ethertype: u16) -> [u8; 60] {
+    let mut f = [0u8; 60];
+    f[..6].copy_from_slice(&[1, 0x1B, 0x19, 0, 0, 0]);
+    f[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 0x31]);
+    f[12..14].copy_from_slice(&ethertype.to_be_bytes());
+    f
+}
+
+/// `aq_nic_xmit` → `skb_tx_timestamp`: a non-PTP frame with
+/// `SOF_TIMESTAMPING_TX_SOFTWARE` gets its software timestamp on the
+/// error queue; with only `TX_HARDWARE` nothing comes back (no PTP ring)
+/// and nothing stays pending.
+fn smoke_aqc_w3_txmap_software_tx_timestamp() -> TestResult {
+    use narf_net::raw_sock::{SOF_TIMESTAMPING_TX_HARDWARE, SOF_TIMESTAMPING_TX_SOFTWARE};
+    let regs = Regs::new();
+    let Some((nic, name, socket)) = tstamp_setup(&regs) else {
+        return TestResult::Fail("fixture");
+    };
+    let bytes = tstamp_frame(0x88b5);
+    let sw = socket.sendmsg_tsflags(&bytes, None, SOF_TIMESTAMPING_TX_SOFTWARE, None, 0);
+    let sw_rec = socket.recv_timestamp();
+    let posted = ring0(&nic, |r| r.sw_tail);
+    let hw = socket.sendmsg_tsflags(&bytes, None, SOF_TIMESTAMPING_TX_HARDWARE, None, 0);
+    let hw_rec = socket.recv_timestamp();
+    tstamp_teardown(&name, &socket);
+    kt_assert_eq!(sw, Ok(60));
+    let Ok(rec) = sw_rec else {
+        return TestResult::Fail("no software timestamp from aq_nic_xmit");
+    };
+    kt_assert_eq!(rec.hardware_ns, None);
+    kt_assert_eq!(rec.timestamp_error, Some(42));
+    kt_assert!(rec.data == bytes);
+    kt_assert_eq!(posted, Some(1), "the frame did not reach the data ring");
+    kt_assert_eq!(hw, Ok(60));
+    kt_assert!(
+        hw_rec.is_err(),
+        "a non-PTP frame reported a hardware timestamp"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_w3_txmap_software_tx_timestamp
+);
+
+/// `aq_ptp_xmit` maps the owned PTP frame in place (the PTP ring's EOP
+/// slot holds the frame, the descriptor points into its buffer), marks the
+/// request `SKBTX_IN_PROGRESS` so the software timestamp is suppressed
+/// without `OPT_TX_SWHW`, and the hardware timestamp written back reaches
+/// the socket through the skb ring's reference (`aq_ptp_tx_hwtstamp` →
+/// `skb_tstamp_tx`) after the frame was cleaned.
+fn smoke_aqc_w3_txmap_ptp_xmit_maps_and_stamps() -> TestResult {
+    use narf_net::raw_sock::{SOF_TIMESTAMPING_TX_HARDWARE, SOF_TIMESTAMPING_TX_SOFTWARE};
+    /// `HW_ATL_TDM_DESCDHD_ADR(PTP ring 8)` / `HW_ATL_TDM_DESCDTDR_ADR`.
+    const PTP_TX_HEAD: u64 = 0x7C0C + 8 * 0x40;
+    let regs = Regs::new();
+    let Some((nic, name, socket)) = tstamp_setup(&regs) else {
+        return TestResult::Fail("fixture");
+    };
+    let bytes = tstamp_frame(0x88F7);
+    let flags = SOF_TIMESTAMPING_TX_HARDWARE | SOF_TIMESTAMPING_TX_SOFTWARE;
+    let sent = socket.sendmsg_tsflags(&bytes, None, flags, None, 0);
+    let early = socket.recv_timestamp();
+    let mapped = {
+        let g = nic.lock();
+        g.aq_ptp.as_ref().and_then(|p| p.ptp_tx.as_ref()).map(|tx| {
+            let frame_slot = matches!(
+                tx.tx_bufs.first(),
+                Some(Some(crate::ring::AqTxBuf {
+                    data: crate::ring::AqTxData::Frame(_),
+                    ..
+                }))
+            );
+            (
+                frame_slot,
+                tx.buff_ring[0].request_ts,
+                tx.copy_from_slot(0, 60),
+            )
+        })
+    };
+    // The hardware sends it and writes the timestamp back.
+    if let Some(tx) = nic.lock().aq_ptp.as_ref().and_then(|p| p.ptp_tx.as_ref()) {
+        tx.write_desc(0, [0x3456_789A, 0x12, (1 << 3) | (1 << 20), 0]);
+    }
+    regs.set(PTP_TX_HEAD, 1);
+    let d = {
+        let mut g = nic.lock();
+        let mut out = Vec::new();
+        crate::ptp::aq_ptp_poll(&mut g, 64, &mut out);
+        crate::ptp::aq_ptp_take_deliveries(&mut g)
+    };
+    let got = d.tx_tstamps.first().map(|&(_, ns)| ns);
+    crate::ptp::aq_ptp_deliver(&nic, d);
+    let late = socket.recv_timestamp();
+    tstamp_teardown(&name, &socket);
+    kt_assert_eq!(sent, Ok(60));
+    kt_assert!(
+        early.is_err(),
+        "SKBTX_IN_PROGRESS did not suppress the software stamp"
+    );
+    let Some((frame_slot, request_ts, on_wire)) = mapped else {
+        return TestResult::Fail("no PTP TX ring");
+    };
+    kt_assert!(
+        frame_slot,
+        "aq_ptp_xmit copied instead of mapping the frame"
+    );
+    kt_assert!(request_ts, "the descriptor timestamp was not requested");
+    kt_assert!(on_wire == bytes.to_vec());
+    kt_assert!(got.is_some(), "no timestamp was taken");
+    let Ok(rec) = late else {
+        return TestResult::Fail("the hardware timestamp did not reach the socket");
+    };
+    kt_assert_eq!(rec.hardware_ns, got);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_w3_txmap_ptp_xmit_maps_and_stamps
+);
