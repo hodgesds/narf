@@ -495,6 +495,8 @@ struct FakeHif {
     fail_init_pipes: bool,
     /// CE refuses sends on this pipe (`-ENOBUFS`).
     fail_send_pipe: Option<u8>,
+    /// `poll_send_completed` calls, in order.
+    send_polls: Vec<u8>,
 }
 
 impl FakeHif {
@@ -506,6 +508,7 @@ impl FakeHif {
             now: 0,
             fail_init_pipes: false,
             fail_send_pipe: None,
+            send_polls: Vec::new(),
         }
     }
     fn collect(&mut self) {
@@ -557,6 +560,9 @@ impl Hif for FakeHif {
         self.trace.lock().push(Ev::PollAll);
         self.fw.on_poll();
         self.collect();
+    }
+    fn poll_send_completed(&mut self, pipe: u8) {
+        self.send_polls.push(pipe);
     }
     async fn wait(&mut self, ms: u32) {
         self.now += ms as u64;
@@ -1407,6 +1413,68 @@ kernel_test_in!(
     smoke_ath11k_core_unexpected_traffic
 );
 
+/// `ath11k_htc_rx_completion_handler` (htc.c:405-410): after an endpoint's
+/// `ep_rx_complete`, "poll tx completion for interrupt disabled CE's" on
+/// that endpoint's `ul_pipe_id` — CE4 for HTT, CE3 for WMI (a no-op there:
+/// CE3 interrupts). Endpoint-0 control traffic and dropped frames return
+/// before that call; CE5 HTT never passes through HTC.
+fn smoke_ath11k_core_htc_rx_reaps_ul_pipe() -> TestResult {
+    let (mut core, trace) = fake_core(Script::default());
+    let mut h = hooks(&trace);
+    let (r, _, _, _) = bring_up(&mut core, &mut h);
+    ensure!(r.is_ok(), "bring-up succeeds");
+    ensure!(
+        core.hif.send_polls.contains(&4),
+        "HTT VERSION_CONF over HTC reaps CE4"
+    );
+    ensure!(
+        core.hif.send_polls.contains(&3),
+        "WMI events over HTC poll their CE3 ul pipe"
+    );
+    // One frame per endpoint, then the negatives.
+    core.hif.send_polls.clear();
+    core.hif
+        .rx
+        .push_back((CTRL_DL, htc::target_frame(HTT_EID, &[9, 0, 0, 0], &[])));
+    core.drain_rx();
+    ensure!(
+        core.hif.send_polls == [4],
+        "HTT T2H delivery must reap the HTT ul pipe (CE4)"
+    );
+    ensure!(core.take_htt() == Some(vec![9, 0, 0, 0]), "HTT delivered");
+    core.hif.send_polls.clear();
+    let temp = event(
+        wmi::WMI_PDEV_TEMPERATURE_EVENTID,
+        &[tlv(wmi::WMI_TAG_PDEV_TEMPERATURE_EVENT, &le(&[45, 0]))],
+    );
+    core.hif
+        .rx
+        .push_back((WMI_DL, htc::target_frame(WMI_EID, &temp, &[])));
+    core.drain_rx();
+    ensure!(
+        core.hif.send_polls == [3],
+        "WMI delivery polls the WMI ul pipe"
+    );
+    core.hif.send_polls.clear();
+    core.hif
+        .rx
+        .push_back((CTRL_DL, htc::target_frame(5, &[1, 2, 3, 4], &[])));
+    core.hif
+        .rx
+        .push_back((CTRL_DL, htc::target_frame(0, &htc::ready_msg(1, 1, 1), &[])));
+    core.hif.rx.push_back((5, vec![0xaa, 0xbb]));
+    core.drain_rx();
+    ensure!(
+        core.hif.send_polls.is_empty(),
+        "unrouted, endpoint-0 and CE5 frames must not poll a send pipe"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_core_htc_rx_reaps_ul_pipe
+);
+
 fn smoke_ath11k_core_early_failures() -> TestResult {
     // QMI firmware_start fails (wlan_cfg): Linux returns without
     // firmware_stop; the wlfw step is latched as is.
@@ -1616,6 +1684,12 @@ fn core_over_real_ce(revision: HwRev) -> TestResult {
     ensure!(
         core.hif.ce.pipe(2).unwrap().stats.rx_completed == 7,
         "7 WMI events on CE2 (SR, AVAIL, EXT, EXT2, READY, REG, HW_MODE resp)"
+    );
+    // htc.c:407-410: the HTT reply's delivery reaps the interrupt-less CE4
+    // the VERSION_REQ went out on, well below ATH11K_CE_USAGE_THRESHOLD.
+    ensure!(
+        core.hif.ce.pipe(4).unwrap().stats.tx_completed == 1,
+        "HTT RX reaps the CE4 send"
     );
     TestResult::Pass
 }

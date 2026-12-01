@@ -603,7 +603,10 @@ never replace it),
 - `Hif` — `shadow_reg_v2`, `init_pipes`, `start` (`ath11k_hif_start`),
   `stop`, `send(pipe, frame, transfer_id = eid)`, `take_rx`,
   `recv_kind(pipe)` (the CE's `recv_cb`: HTC, or HTT T2H for CE5),
-  `poll_all`, async `wait(ms)`, `now_ms`. `CeHif<Io, Irq>` is the real
+  `poll_all`, `poll_send_completed(pipe)` (`ath11k_ce_poll_send_completed`,
+  which HTC RX runs on the delivering endpoint's `ul_pipe` after
+  `ep_rx_complete`, reaping CE4 on every HTT T2H message as htc.c:407-410),
+  async `wait(ms)`, `now_ms`. `CeHif<Io, Irq>` is the real
   one over `Ce` (`on_start` = `pci::aspm_restore`); `Bar0` is BAR0 as an
   owned `ChipIo`.
 - `QmiFw` — `firmware_start(mode, shadow)` / `firmware_stop()` (wlan_mode

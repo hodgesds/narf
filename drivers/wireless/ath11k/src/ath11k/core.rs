@@ -169,6 +169,9 @@ pub trait Hif {
     /// `ath11k_ce_per_engine_service` on every CE
     /// (`ath11k_htc_wait_target`'s fallback).
     fn poll_all(&mut self);
+    /// `ath11k_ce_poll_send_completed(ab, pipe)`: reap a `CE_ATTR_DIS_INTR`
+    /// source pipe (a no-op on an interrupt-driven one).
+    fn poll_send_completed(&mut self, pipe: u8);
     /// Wait up to `ms` for a CE interrupt, then service the CEs.
     fn wait(&mut self, ms: u32) -> impl Future<Output = ()>;
     /// Monotonic milliseconds.
@@ -823,15 +826,24 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
             // `ath11k_wow_wakeup` completion.
             HtcRxKind::WakeupFromSuspend => {}
             HtcRxKind::Deliver { eid, range } => {
-                if self.wmi_ep.map(|e| e.eid) == Some(eid)
-                    || self.wmi_pdev_eps.iter().any(|e| e.eid == eid)
-                {
+                let wmi = self
+                    .wmi_ep
+                    .filter(|e| e.eid == eid)
+                    .or_else(|| self.wmi_pdev_eps.iter().copied().find(|e| e.eid == eid));
+                let ul_pipe = if let Some(ep) = wmi {
                     self.wmi_rx(&buf[range]);
-                } else if self.htt_ep.map(|e| e.eid) == Some(eid) {
+                    ep.ul_pipe
+                } else if let Some(ep) = self.htt_ep.filter(|e| e.eid == eid) {
                     self.push_htt(buf[range].to_vec());
+                    ep.ul_pipe
                 } else {
                     self.stats.rx_unrouted += 1;
-                }
+                    return;
+                };
+                // "poll tx completion for interrupt disabled CE's"
+                // (htc.c:407-410), after `ep_rx_complete`: for HTT that
+                // reaps CE4, which raises no interrupt of its own.
+                self.hif.poll_send_completed(ul_pipe);
             }
             HtcRxKind::UnsolicitedControl(id) => {
                 self.stats.htc_unsolicited += 1;
@@ -1583,6 +1595,9 @@ impl<Io: ChipIo, Irq: CeIrq> Hif for CeHif<Io, Irq> {
         for i in 0..self.ce.ce_count() as u32 {
             self.ce.per_engine_service(&self.io, i);
         }
+    }
+    fn poll_send_completed(&mut self, pipe: u8) {
+        self.ce.poll_send_completed(pipe as u32);
     }
     async fn wait(&mut self, ms: u32) {
         self.ce.wait_and_service(&self.io, &self.irq, ms).await;
