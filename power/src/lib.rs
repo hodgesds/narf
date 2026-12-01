@@ -37,6 +37,7 @@ pub mod lps0;
 pub mod monitor;
 pub mod orderly;
 pub mod pci_firmware;
+pub mod pci_pm;
 pub mod pci_wake;
 pub mod psci;
 pub mod runtime_pm;

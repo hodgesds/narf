@@ -1374,6 +1374,67 @@ shared node per upstream bridge, which is active and forbidden like an
 unbound Linux bridge. The older `DeviceRuntimePm` registry above remains
 the bare suspend/resume fan-out without usage counting.
 
+### 3.5a PCI bus layer of system sleep
+
+```rust
+// narf_power::pci_pm — Linux pci_bus_type.pm (drivers/pci/pci-driver.c)
+pub enum PciState { D0, D1, D2, D3Hot, D3Cold, Unknown }   // pci_power_t order
+pub trait PciSleepIo: Send + Sync { pmc, read_pmcsr, write_pmcsr, save_state,
+                                    restore_state, delay_us }
+pub struct EcamSleepIo;                 // bus::pci::pme registers, type-0 header + enabled MSI
+pub trait PciPlatformWake: Send + Sync { fn set_wakeup(&self, enable: bool) -> i32; }
+pub struct PciDevPm;                    // struct pci_dev's PM fields
+impl PciDevPm {
+    pub fn new(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<Self>;  // + pci_pm_init
+    pub fn with_io(cap, device, io, platform, power_manageable) -> Arc<Self>;
+    pub fn pci_save_state(&self) -> i32;
+    pub fn pci_restore_state(&self);
+    pub fn pci_set_power_state(&self, state: PciState) -> i32;
+    pub fn pci_enable_wake(&self, state: PciState, enable: bool) -> i32;
+    pub fn pci_wake_from_d3(&self, enable: bool) -> i32;
+    pub fn pci_prepare_to_sleep(&self) -> i32;
+    pub fn pci_target_state(&self, wakeup: bool) -> PciState;
+    pub fn pci_pme_active(&self, enable: bool);
+    pub fn pci_pme_restore(&self);
+    pub fn pci_update_current_state(&self, state: PciState);
+    pub fn pci_pm_power_up_and_verify_state(&self);
+    // current_state, state_saved, wakeup_prepared, pme_support, device_may_wakeup
+}
+pub struct PciSystemPm;                 // DevicePmOps around a driver's DevicePmOps
+pub fn register_pci_driver_pm(name: &str, pci: Arc<PciDevPm>,
+                              driver: Arc<dyn DevicePmOps>) -> Arc<PciSystemPm>;
+```
+
+`PciDevPm::new` reads PMC once (`pm_cap`, `pme_support`, D1/D2) and runs
+`pci_pm_init`'s tail: a PME-capable function becomes wakeup-capable
+(`bus/` §3.16) with PME off, a function found outside D0 is powered up,
+and `current_state` is read back. Helpers return Linux's int (0, a
+positive "not done", or a negative errno). `pci_restore_state` writes the
+last snapshot whenever one exists, as 7.4 does, and clears `state_saved`.
+
+`PciSystemPm` is what `register_pci_driver_pm` puts in the `device_pm`
+registry. Each callback is the PCI layer's normal and noirq phase in one
+step, around the driver's callback:
+- suspend / poweroff: `state_saved` and `skip_bus_pm` cleared, driver
+  callback (an error ends the callback), then `pci_save_state` unless the
+  driver saved, and `pci_prepare_to_sleep` (`pci_target_state` from the PM
+  capability and `device_may_wakeup`, `pci_enable_wake`, the D-state with
+  its 10 ms settle; wake undone if that fails). Suspend then marks a D0
+  function's state unknown.
+- resume / restore: `pci_pm_default_resume_early` (power up: PMCSR 0 plus
+  the settle, state read back, restore, `pci_pme_restore`), the standard
+  config again if still saved, `pci_enable_wake(D0, false)`, then the driver.
+- freeze: driver, then save unless the driver did; no D-state change.
+- thaw: power up, restore, then the driver.
+
+`platform_pci_set_wakeup` is the optional `PciPlatformWake`; without one it
+succeeds, as Linux's `acpi_pci_wakeup` does with no wake-capable ACPI
+device on the path. The bus has no wake GPE owner for it yet (the
+firmware-route owner is §3.3b `PciWake`). Not modelled: runtime-PM
+interplay, PTM, the PME poll list, platform D-states (D3cold enters
+D3hot), `pci_dev_wait`, bridges' `skip_bus_pm`, `pci_restore_bars`, and
+the PCIe / MSI-X parts of `pci_save_state`.
+
 ### 3.6 System transitions
 
 ```rust
