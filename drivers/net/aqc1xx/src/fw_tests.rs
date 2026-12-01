@@ -1106,7 +1106,7 @@ fn smoke_aqc_ethtool_link_pause_wol_eee() -> TestResult {
     {
         let mut g = nif.nic.lock();
         g.hw.aq_link_status.lp_link_speed_msk = (1 << 3) | (1 << 4); // 1G | 100M
-        g.hw.aq_link_status.lp_flow_control = 1; // RX
+        g.hw.aq_link_status.lp_flow_control = 2; // AQ_NIC_FC_RX
         g.hw.cfg.fc.cur = 0;
     }
     let ks = match nif.link_ksettings() {
@@ -1114,7 +1114,8 @@ fn smoke_aqc_ethtool_link_pause_wol_eee() -> TestResult {
         Err(_) => return TestResult::Fail("link_ksettings"),
     };
     // 10000baseT 12, 5000 48, 2500 47, 1000 5, 100 3, Autoneg 6, TP 7,
-    // Pause 13, Asym 14.
+    // Pause 13, Asym 14. The partner's RX pause gives Pause (FC_RX) and
+    // Asym_Pause (FC_TX xor FC_RX).
     let rates: u64 = (1 << 12) | (1 << 48) | (1 << 47) | (1 << 5) | (1 << 3);
     kt_assert_eq!(
         ks.supported,
@@ -1151,7 +1152,8 @@ fn smoke_aqc_ethtool_link_pause_wol_eee() -> TestResult {
     t.pause.tx = false;
     fake.set_reg(MPI_CONTROL2, 0);
     kt_assert!(nif.set_settings(t.clone()).is_ok());
-    kt_assert_eq!(nif.nic.lock().hw.cfg.fc.req, 1);
+    // FULL with AQ_NIC_FC_TX (1) cleared: AQ_NIC_FC_RX (2).
+    kt_assert_eq!(nif.nic.lock().hw.cfg.fc.req, 2);
     kt_assert_eq!(fake.reg(MPI_CONTROL2), 0x18);
     t.pause.autoneg = true;
     kt_assert_eq!(nif.set_settings(t), Err(95));
