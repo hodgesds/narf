@@ -358,10 +358,6 @@ kernel_test_in!(
     smoke_ath11k_int_ctl_failsafe_check_event
 );
 
-/// `struct wmi_pdev_temperature_event` {temp (°C), pdev_id}.
-fn temperature_event(temp: i32, pdev: u32) -> Vec<u8> {
-    wmi_event(0x4008, &[tlv(0x157, &le(&[temp as u32, pdev]))])
-}
 fn sent(u: &Up, cmd_id: u32) -> Vec<WmiCmd> {
     u.dev
         .st
@@ -385,18 +381,16 @@ fn smoke_ath11k_int_thermal_temperature_and_throttling() -> TestResult {
     check(|| {
         let u = rig(HwRev::Wcn6855Hw21)?;
         let pdev = run!(u.netdev.mac.lock()).pdev_id();
-        u.dev
-            .st
-            .borrow_mut()
-            .world
-            .events
-            .push_back(temperature_event(45, pdev + 1));
+        // The firmware answers the command (never before it reaches the
+        // target), echoing a foreign pdev id.
+        u.dev.st.borrow_mut().world.temperature = Some((45, pdev + 1));
         let r = run!(u.shared.read_temperature_millic(pdev));
         ensure!(r == Ok(45_000), "45 C reported as 45000 m°C");
         ensure!(
             sent(&u, 0x4010) == [super::super::wmi::pdev_get_temperature_cmd(pdev)],
             "one PDEV_GET_TEMPERATURE"
         );
+        u.dev.st.borrow_mut().world.temperature = None;
         let t0 = NOW.load(Ordering::Relaxed);
         let r = run!(u.shared.read_temperature_millic(pdev));
         ensure!(
@@ -408,12 +402,17 @@ fn smoke_ath11k_int_thermal_temperature_and_throttling() -> TestResult {
                 && run!(u.shared.thermal_throttle_state()) == 50,
             "throttle state 50 recorded"
         );
+        // wmi_send returns once the command is on the CE ring; let the
+        // device model consume it before reading what it saw.
+        u.dev.step();
         ensure!(
             sent(&u, 0x1d017) == [super::super::wmi::therm_throt_set_conf_cmd(pdev, 50)],
             "THERM_THROT_SET_CONF sent"
         );
+        let refused = run!(u.shared.set_thermal_throttling(pdev, 101));
+        u.dev.step();
         ensure!(
-            run!(u.shared.set_thermal_throttling(pdev, 101)) == Err(runtime::EINVAL)
+            refused == Err(runtime::EINVAL)
                 && run!(u.shared.thermal_throttle_state()) == 50
                 && sent(&u, 0x1d017).len() == 1,
             "101 > ATH11K_THERMAL_THROTTLE_MAX: -EINVAL, nothing sent"

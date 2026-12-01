@@ -411,6 +411,9 @@ pub(super) struct World {
     /// Further WMI events the firmware sends during each scan, after the
     /// beacons and before COMPLETED (CHAN_INFO, ...).
     pub(super) scan_events: Vec<Vec<u8>>,
+    /// `(°C, pdev_id)` the firmware answers each PDEV_GET_TEMPERATURE with
+    /// (`WMI_PDEV_TEMPERATURE_EVENTID`); `None` = no answer.
+    pub(super) temperature: Option<(i32, u32)>,
 }
 
 type Shared = Arc<IrqSafeSpinLock<World>>;
@@ -502,6 +505,18 @@ impl World {
                         &[tlv(
                             WMI_TAG_VDEV_START_RESPONSE_EVENT,
                             &le(&[w(1), 0, 0, st, 3, 0, 0, 2, 2, 30]),
+                        )],
+                    ));
+                }
+            }
+            WMI_PDEV_GET_TEMPERATURE_CMDID => {
+                if let Some((temp, pdev_id)) = self.temperature {
+                    // struct wmi_pdev_temperature_event {temp, pdev_id}.
+                    self.events.push_back(event(
+                        WMI_PDEV_TEMPERATURE_EVENTID,
+                        &[tlv(
+                            WMI_TAG_PDEV_TEMPERATURE_EVENT,
+                            &le(&[temp as u32, pdev_id]),
                         )],
                     ));
                 }
