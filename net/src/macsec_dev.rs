@@ -528,6 +528,7 @@ fn newlink_locked(
     ensure_notifier();
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     let name = crate::iface::try_register_with_context(pattern, mac, token, macsec_xmit, ifindex)?;
+    crate::iface::set_send_info(&name, token, macsec_xmit_info);
     let ifindex = crate::iface::ifindex_of(&name).ok_or(ENOMEM)?;
     crate::iface::set_sw_netstats(&name, true);
     // `gro_cells_init`, and `register_netdevice`'s `NETIF_F_SOFT_FEATURES`
@@ -2009,8 +2010,21 @@ pub(crate) fn link_info(dev: &MacsecDev) -> (OffloadKind, u32) {
 
 // ── transmit ────────────────────────────────────────────────────────
 
-/// The interface's send hook: `ndo_start_xmit` = `macsec_start_xmit`.
+/// The registration-time context hook, for a send that carries no skb
+/// fields ([`macsec_xmit_info`] replaces it at once).
 fn macsec_xmit(token: u64, frame: &[u8], meta: crate::TxMeta) -> core::result::Result<(), ()> {
+    macsec_xmit_info(token, frame, meta, crate::iface::TxSkbInfo::default())
+}
+
+/// The interface's send hook with the skb fields
+/// ([`crate::iface::set_send_info`]): `ndo_start_xmit` =
+/// `macsec_start_xmit`.
+fn macsec_xmit_info(
+    token: u64,
+    frame: &[u8],
+    meta: crate::TxMeta,
+    info: crate::iface::TxSkbInfo,
+) -> core::result::Result<(), ()> {
     let ifindex = TOKENS
         .lock()
         .iter()
@@ -2019,13 +2033,19 @@ fn macsec_xmit(token: u64, frame: &[u8], meta: crate::TxMeta) -> core::result::R
     let Some(dev) = ifindex.and_then(by_ifindex) else {
         return Err(());
     };
-    macsec_start_xmit(&dev, frame, meta)
+    macsec_start_xmit_info(&dev, frame, meta, info)
 }
 
-/// `dev_queue_xmit` on the lower device.
-fn xmit_real(dev: &MacsecDev, frame: &[u8], meta: crate::TxMeta) -> core::result::Result<(), ()> {
+/// `dev_queue_xmit` on the lower device; `skb->priority` and the recorded
+/// queue stay on the skb (`skb->dev = macsec->real_dev`).
+fn xmit_real(
+    dev: &MacsecDev,
+    frame: &[u8],
+    meta: crate::TxMeta,
+    info: crate::iface::TxSkbInfo,
+) -> core::result::Result<(), ()> {
     match crate::iface::lookup_ifindex(dev.real_ifindex) {
-        Some(real) => real.xmit_meta(frame, meta),
+        Some(real) => real.xmit_meta_info(frame, meta, info),
         None => Err(()),
     }
 }
@@ -2037,17 +2057,30 @@ fn count_tx(dev: &MacsecDev, ok: bool, len: usize) {
     }
 }
 
-/// `macsec_start_xmit`. A frame MACsec itself drops is
-/// `NETDEV_TX_OK` with `tx_dropped` counted.
+/// [`macsec_start_xmit_info`] of a frame with no skb fields.
 pub(crate) fn macsec_start_xmit(
     dev: &Arc<MacsecDev>,
     frame: &[u8],
     meta: crate::TxMeta,
 ) -> core::result::Result<(), ()> {
+    macsec_start_xmit_info(dev, frame, meta, crate::iface::TxSkbInfo::default())
+}
+
+/// `macsec_start_xmit`. A frame MACsec itself drops is
+/// `NETDEV_TX_OK` with `tx_dropped` counted. `info` (`skb->priority`,
+/// `skb_get_rx_queue`) goes on to the lower device with the frame.
+pub(crate) fn macsec_start_xmit_info(
+    dev: &Arc<MacsecDev>,
+    frame: &[u8],
+    meta: crate::TxMeta,
+    info: crate::iface::TxSkbInfo,
+) -> core::result::Result<(), ()> {
     if dev.is_offloaded() {
-        // The METADATA_MACSEC dst and PHY tag insertion have no NARF
-        // consumer; the device classifies by the SecY's address.
-        return xmit_real(dev, frame, meta);
+        // LINUX-GAP: the METADATA_MACSEC dst (`secy->tx_sc.md_dst`) has no
+        // NARF carrier that survives the lower device's qdisc, and PHY tag
+        // insertion no PHY layer; the device classifies by the SecY's
+        // address.
+        return xmit_real(dev, frame, meta, info);
     }
     let (protect, operational) = {
         let s = dev.secy.lock();
@@ -2056,7 +2089,7 @@ pub(crate) fn macsec_start_xmit(
     // 10.5
     if !protect {
         add64(&dev.stats.out_pkts_untagged, 1);
-        let r = xmit_real(dev, frame, meta);
+        let r = xmit_real(dev, frame, meta, info);
         count_tx(dev, r.is_ok(), frame.len());
         return r;
     }
@@ -2081,6 +2114,7 @@ pub(crate) fn macsec_start_xmit(
             more: meta.more,
             ..crate::TxMeta::plain()
         },
+        info,
     );
     count_tx(dev, r.is_ok(), len);
     r

@@ -18,6 +18,20 @@ fn quiet_send(_: u64, _: &[u8], _: crate::TxMeta) -> core::result::Result<(), ()
     Ok(())
 }
 
+static LOWER_INFO: IrqSafeSpinLock<Vec<(u64, crate::iface::TxSkbInfo)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// The lower device's send hook with the skb fields.
+fn info_send(
+    cookie: u64,
+    _: &[u8],
+    _: crate::TxMeta,
+    info: crate::iface::TxSkbInfo,
+) -> core::result::Result<(), ()> {
+    LOWER_INFO.lock().push((cookie, info));
+    Ok(())
+}
+
 /// A lower device's `ndo_vlan_rx_add_vid` / `kill_vid`, recorded; `fail`
 /// refuses one VID.
 #[derive(Debug)]
@@ -82,6 +96,7 @@ impl Lower {
     /// driver-owned `hw_features` / `features`.
     fn new(cookie: u64, mac: [u8; 6], hw: u64, features: u64) -> Self {
         let name = crate::iface::register_with_context("msw5l%d", mac, cookie, quiet_send);
+        crate::iface::set_send_info(&name, cookie, info_send);
         crate::iface::set_mtu(&name, 1500);
         crate::iface::set_link_metadata(&name, true, None, None);
         let ctl = Arc::new(VidLog {
@@ -569,3 +584,49 @@ fn smoke_macsec_genl_dump_continues() -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/macsec", smoke_macsec_genl_dump_continues);
+
+/// `macsec_start_xmit` keeps the skb: `skb->priority` and the recorded
+/// queue reach the lower device with the frame, protected or not.
+fn smoke_macsec_tx_keeps_priority_and_queue() -> TestResult {
+    let lower = Lower::new(0x5E57, [2, 0x5e, 5, 0, 0, 8], CTAG_FILTER, CTAG_FILTER);
+    let r = (|| {
+        let d = newlink(
+            &lower,
+            LinkData {
+                protect: Some(false),
+                ..LinkData::default()
+            },
+        )
+        .map_err(|_| "newlink")?;
+        let r = (|| {
+            dev::dev_change_up(&d, true).map_err(|_| "open")?;
+            LOWER_INFO.lock().clear();
+            let mut frame = alloc::vec![0xffu8; 6];
+            frame.extend_from_slice(&[2, 0x5e, 5, 0, 0, 8]);
+            frame.extend_from_slice(&0x88b5u16.to_be_bytes());
+            frame.extend_from_slice(&[0x5a; 50]);
+            let info = crate::iface::TxSkbInfo {
+                priority: 6,
+                rx_queue: Some(1),
+            };
+            let ndev = crate::iface::lookup(&d.name).ok_or("dev")?;
+            ndev.xmit_meta_info(&frame, crate::TxMeta::plain(), info)
+                .map_err(|_| "xmit")?;
+            let seen: Vec<_> = LOWER_INFO
+                .lock()
+                .iter()
+                .filter(|(c, _)| *c == 0x5E57)
+                .map(|(_, i)| *i)
+                .collect();
+            if seen != [info] {
+                return Err("skb->priority / the queue did not reach the lower device");
+            }
+            Ok(())
+        })();
+        dev::macsec_dellink(&d);
+        r
+    })();
+    drop(lower);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/macsec", smoke_macsec_tx_keeps_priority_and_queue);
