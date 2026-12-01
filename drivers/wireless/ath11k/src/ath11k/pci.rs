@@ -1216,6 +1216,36 @@ pub fn register_pci_driver() {
 }
 
 #[cfg(feature = "builtin")]
+/// `ath11k_pci_shutdown` (pci.c:1207-1214) as a reboot / power-off hook
+/// (`narf_power::system::register_shutdown_hook`, Linux `device_shutdown` →
+/// `pci_device_shutdown`): NARF's `PciMatch` carries only `probe`, and the
+/// built-in driver never unbinds, so `.remove` has no counterpart.
+fn shutdown_hook() {
+    if let Some(io) = with_controller(|d| d.native) {
+        pci_power_down_for_shutdown(io);
+    }
+}
+
+#[cfg(feature = "builtin")]
+/// `ath11k_pci_power_down(ab, false)` (pci.c:842-856) for [`shutdown_hook`]:
+/// ASPM restore, force wake, MSI off ([`HifPower::Down`]), then
+/// `clear_bit(DEVICE_INIT_DONE)` + `ath11k_pci_sw_reset(ab, false)`
+/// ([`HifPower::Reset`]).
+///
+/// LINUX-GAP: `ath11k_mhi_stop` between the two (`mhi_power_down` +
+/// `mhi_unprepare_after_power_down`) is not run. The controller belongs to
+/// the runtime task and its power-down is asynchronous, while a shutdown
+/// hook is synchronous and must not sleep on the scheduler. The SoC global
+/// reset in `sw_reset` stops the device (and its DMA) outright and ends with
+/// `ath11k_mhi_set_mhictrl_reset`; only the MHI RESET handshake and the
+/// host-side ring bookkeeping, both moot at reboot, are skipped.
+fn pci_power_down_for_shutdown(io: NativeIo) {
+    let bus = Bar0Mhi { io };
+    bus.hif_power(HifPower::Down);
+    bus.hif_power(HifPower::Reset);
+}
+
+#[cfg(feature = "builtin")]
 /// Probe entry called by `narf-bus::driver_match` when one of our
 /// vendor/device pairs surfaces.
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
@@ -1390,6 +1420,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         });
     }
     *CONTROLLER.lock() = Some(dev);
+    narf_power::system::register_shutdown_hook("ath11k", shutdown_hook);
     match start {
         Some(s) => {
             crate::ath11k::platform::spawn(mhi_task(s));
@@ -1936,5 +1967,67 @@ mod native_authority_tests {
     kernel_test_in!(
         "drivers/wireless/ath11k/pci",
         smoke_ath11k_bar0_wakes_device_after_init_done
+    );
+
+    /// `ath11k_pci_shutdown` → `ath11k_pci_power_down(ab, false)`
+    /// (pci.c:842-856, 1207-1214): force wake (`PCIE_SOC_WAKE_PCIE_LOCAL_REG`
+    /// = 1, pci.c:370-374), DEVICE_INIT_DONE cleared, then `sw_reset(false)`
+    /// ending in `MHICTRL = RESET` (mhi.c:150-158). With no bound device the
+    /// hook touches nothing.
+    fn smoke_ath11k_pci_shutdown_powers_down() -> TestResult {
+        use super::super::mhi::{MHICTRL, MHICTRL_RESET_MASK};
+        let mut words = alloc::vec![0u32; 0x100000 / 4];
+        let address = narf_bus::PcieAddr::new(0xfffe, 0xfc, 0x1d, 0);
+        let device = BusDevice {
+            addr: narf_bus::BusAddr::Pcie(address),
+            id: narf_bus::DeviceId {
+                vendor: QCOM_VENDOR,
+                device: 0x1103,
+                subsystem_vendor: QCOM_VENDOR,
+                subsystem_id: 0xffff,
+                class: 0x028000,
+            },
+            kind: narf_bus::BusKind::Pcie {
+                addr: address,
+                cfg_phys: narf_memory::PhysAddr::new(0),
+            },
+        };
+        let io = NativeIo {
+            static_window: None,
+            device,
+            cap: Cap::<BusDeviceCap, Write>::bootstrap(),
+            mmio: MmioRegion {
+                phys: narf_memory::PhysAddr::new(0),
+                virt: words.as_mut_ptr() as u64,
+                len: 0x100000,
+                kind: narf_bus::BarKind::Mmio32 {
+                    prefetchable: false,
+                },
+            },
+        };
+        __reset_for_test();
+        // Unbound: nothing to power down.
+        shutdown_hook();
+        if words.iter().any(|&w| w != 0) {
+            return TestResult::Fail("shutdown hook touched an unbound device");
+        }
+        hif_start();
+        pci_power_down_for_shutdown(io);
+        let wake = power::PCIE_SOC_WAKE_PCIE_LOCAL_REG as usize / 4;
+        if words[wake] != 1 {
+            return TestResult::Fail("shutdown did not force-wake the SoC");
+        }
+        if words[MHICTRL as usize / 4] & MHICTRL_RESET_MASK == 0 {
+            return TestResult::Fail("shutdown did not end in MHICTRL.RESET (sw_reset)");
+        }
+        if DEVICE_INIT_DONE.load(Ordering::Acquire) {
+            return TestResult::Fail("shutdown left DEVICE_INIT_DONE set");
+        }
+        __reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/wireless/ath11k/pci",
+        smoke_ath11k_pci_shutdown_powers_down
     );
 }

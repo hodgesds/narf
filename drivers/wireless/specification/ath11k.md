@@ -207,7 +207,14 @@ of access to physical hardware; the WCN6855 acceptance plan does not close
 them.
 
 - `register()` — registers the three Linux PCI ids.
-- `pci::probe` — identify, power up, spawn the MHI bring-up task.
+- `pci::probe` — identify, power up, spawn the MHI bring-up task; it
+  registers the `ath11k` reboot / power-off hook
+  (`narf_power::system::register_shutdown_hook`), Linux's
+  `ath11k_pci_shutdown` → `ath11k_pci_power_down(ab, false)`: ASPM restore,
+  force wake, MSI off, DEVICE_INIT_DONE cleared, `sw_reset(false)`. The MHI
+  state teardown between them is not run from that synchronous hook
+  (LINUX-GAP; the SoC global reset stops the device). The built-in driver
+  never unbinds, so `.remove` has no counterpart.
   `pci::load_firmware` retries within `FW_WAIT_MS` until trusted loader
   authority, the MHI AMSS image (`firmware-2.bin` or `amss.bin`), companion
   `m3.bin` (when not embedded in `firmware-2.bin`) and signed `board-2.bin` or
