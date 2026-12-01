@@ -39,12 +39,13 @@ use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, Ordering};
 
+use crate::os::{narf_console, narf_net, narf_scheduler, narf_time};
 use narf_net::nic::{
-    FlowHeader, FlowRule, FlowSpec, HwTstampConfig, Ip4Header, Ip6Header, HWTSTAMP_FILTER_ALL,
-    HWTSTAMP_FILTER_NONE, HWTSTAMP_FILTER_PTP_V1_L4_DELAY_REQ, HWTSTAMP_FILTER_PTP_V1_L4_EVENT,
-    HWTSTAMP_FILTER_PTP_V1_L4_SYNC, HWTSTAMP_FILTER_PTP_V2_DELAY_REQ, HWTSTAMP_FILTER_PTP_V2_EVENT,
+    HwTstampConfig, HWTSTAMP_FILTER_ALL, HWTSTAMP_FILTER_NONE, HWTSTAMP_FILTER_PTP_V1_L4_DELAY_REQ,
+    HWTSTAMP_FILTER_PTP_V1_L4_EVENT, HWTSTAMP_FILTER_PTP_V1_L4_SYNC,
+    HWTSTAMP_FILTER_PTP_V2_DELAY_REQ, HWTSTAMP_FILTER_PTP_V2_EVENT,
     HWTSTAMP_FILTER_PTP_V2_L2_DELAY_REQ, HWTSTAMP_FILTER_PTP_V2_L2_EVENT,
     HWTSTAMP_FILTER_PTP_V2_L2_SYNC, HWTSTAMP_FILTER_PTP_V2_L4_DELAY_REQ,
     HWTSTAMP_FILTER_PTP_V2_L4_EVENT, HWTSTAMP_FILTER_PTP_V2_L4_SYNC, HWTSTAMP_FILTER_PTP_V2_SYNC,
@@ -52,6 +53,7 @@ use narf_net::nic::{
 };
 use narf_time::phc::{ClockEvent, ClockRequest, HardwareClock, PerOutRequest, PinDesc};
 
+use crate::filters::{aq_set_data_fl3l4, EthtoolRxFlowSpec};
 use crate::hw::{
     AqResult, AqRxFilterL2, AqRxFilterL3l4, AqRxFilterType, AqTcMode, FwOp, HwOp, NicError,
     AQ_CFG_SKB_FRAGS_MAX, AQ_HW_PTP_AVAILABLE, AQ_HW_PTP_DISABLE, AQ_HW_PTP_IRQS,
@@ -144,6 +146,10 @@ pub struct PtpSkb {
 #[derive(Clone, Debug, Default)]
 pub struct PtpSkbRing {
     pub buff: Vec<Option<PtpSkb>>,
+    /// The reference each queued skb holds on its sender's timestamp
+    /// request (`skb_get(skb)` in `aq_ptp_skb_put`): dropped with the entry
+    /// (`dev_kfree_skb_any`), handed on with the timestamp.
+    pub holds: Vec<Option<Arc<narf_net::raw_sock::TxTstamp>>>,
     pub size: u32,
     pub head: u32,
     pub tail: u32,
@@ -152,6 +158,15 @@ pub struct PtpSkbRing {
 impl PtpSkbRing {
     /// `__aq_ptp_skb_put` / `aq_ptp_skb_put`: `-ENOMEM` when full.
     pub fn put(&mut self, skb: PtpSkb) -> AqResult {
+        self.put_held(skb, None)
+    }
+
+    /// [`Self::put`] keeping `hold`, the skb's timestamp request.
+    pub fn put_held(
+        &mut self,
+        skb: PtpSkb,
+        hold: Option<Arc<narf_net::raw_sock::TxTstamp>>,
+    ) -> AqResult {
         if self.size == 0 {
             return Err(NicError::NoMemory);
         }
@@ -160,18 +175,30 @@ impl PtpSkbRing {
             return Err(NicError::NoMemory);
         }
         self.buff[self.head as usize] = Some(skb);
+        if let Some(slot) = self.holds.get_mut(self.head as usize) {
+            *slot = hold;
+        }
         self.head = next_head;
         Ok(())
     }
 
     /// `__aq_ptp_skb_get` / `aq_ptp_skb_get`.
     pub fn get(&mut self) -> Option<PtpSkb> {
+        self.get_held().map(|(skb, _)| skb)
+    }
+
+    /// [`Self::get`] with the skb's timestamp request.
+    pub fn get_held(&mut self) -> Option<(PtpSkb, Option<Arc<narf_net::raw_sock::TxTstamp>>)> {
         if self.tail == self.head {
             return None;
         }
         let skb = self.buff[self.tail as usize].take();
+        let hold = self
+            .holds
+            .get_mut(self.tail as usize)
+            .and_then(Option::take);
         self.tail = (self.tail + 1) % self.size;
-        skb
+        skb.map(|skb| (skb, hold))
     }
 
     /// `aq_ptp_skb_buf_len`.
@@ -189,7 +216,13 @@ impl PtpSkbRing {
         buff.try_reserve_exact(size as usize)
             .map_err(|_| NicError::NoMemory)?;
         buff.resize(size as usize, None);
+        let mut holds = Vec::new();
+        holds
+            .try_reserve_exact(size as usize)
+            .map_err(|_| NicError::NoMemory)?;
+        holds.resize(size as usize, None);
         self.buff = buff;
+        self.holds = holds;
         self.size = size;
         self.head = 0;
         self.tail = 0;
@@ -206,6 +239,7 @@ impl PtpSkbRing {
         if !self.buff.is_empty() {
             self.clean();
             self.buff = Vec::new();
+            self.holds = Vec::new();
         }
     }
 }
@@ -263,6 +297,9 @@ pub struct AqPtp {
     pub idx_ptp_vector: u32,
     /// `napi` enabled (`napi_enable` / `napi_disable`).
     pub napi_enabled: bool,
+    /// `napi` (`netif_napi_add(.., aq_ptp_poll)`): `aq_ptp_isr` schedules
+    /// it, its poll task polls.
+    pub napi: Arc<crate::vec::AqNapi>,
     pub ptp_tx: Option<AqRing>,
     pub ptp_rx: Option<AqRing>,
     pub hwts_rx: Option<AqRing>,
@@ -281,12 +318,13 @@ pub struct AqPtp {
     /// NARF: `(cookie, ns)` TX timestamps for `skb_tstamp_tx`, delivered
     /// once the NIC lock is released.
     pub tx_tstamps: Vec<(u64, u64)>,
+    /// The skbs' timestamp requests, kept until the timestamps are
+    /// delivered (the skb `aq_ptp_tx_hwtstamp` frees after
+    /// `skb_tstamp_tx`).
+    pub tx_tstamp_holds: Vec<Arc<narf_net::raw_sock::TxTstamp>>,
     /// NARF: `ptp_clock_event` events, delivered once the NIC lock is
     /// released.
     pub clock_events: Vec<ClockEvent>,
-    /// NARF: `request_irq` / `free_irq` state of the PTP vector.
-    pub irq_requested: bool,
-    pub irq_gen: u32,
 }
 
 /// Undelivered TX timestamps / events kept at most (a consumer that
@@ -576,7 +614,7 @@ pub fn aq_ptp_tx_hwtstamp(nic: &mut AqNicInner, timestamp: u64) {
     let Some(ptp) = nic.aq_ptp.as_mut() else {
         return;
     };
-    let Some(skb) = ptp.skb_ring.get() else {
+    let Some((skb, hold)) = ptp.skb_ring.get_held() else {
         netdev_msg("err", format_args!("have timestamp but tx_queues empty"));
         return;
     };
@@ -585,75 +623,60 @@ pub fn aq_ptp_tx_hwtstamp(nic: &mut AqNicInner, timestamp: u64) {
         let ts = timestamp.wrapping_add(ptp.offset_egress as i64 as u64);
         if ptp.tx_tstamps.len() < AQ_PTP_PENDING_MAX {
             ptp.tx_tstamps.push((cookie, ts));
+            ptp.tx_tstamp_holds.extend(hold);
         }
     }
 
     aq_ptp_tx_timeout_update(ptp);
 }
 
-/// `aq_ptp_fill_udpv4_mc`: UDP to port `PTP_EV_PORT` at IPv4 `mc_addr`.
-fn aq_ptp_fill_udpv4_mc(rx_queue: u16, mc_addr: u32) -> FlowRule {
-    FlowRule {
-        queue: rx_queue,
-        spec: Some(FlowSpec {
-            flow_type: UDP_V4_FLOW,
-            value: FlowHeader::Ip4(Ip4Header {
-                dst: mc_addr.to_be_bytes(),
-                dst_port: PTP_EV_PORT,
-                ..Ip4Header::default()
-            }),
-            mask: FlowHeader::Ip4(Ip4Header {
-                dst: [0xff; 4],
-                dst_port: 0xffff,
-                ..Ip4Header::default()
-            }),
-            ext: Default::default(),
-            ext_mask: Default::default(),
-        }),
-        ..FlowRule::default()
-    }
+// `struct ethtool_tcpip4_spec` / `ethtool_tcpip6_spec` byte offsets in
+// the raw `ethtool_flow_union` (`h_u` / `m_u`).
+const IP4_DST: usize = 4;
+const IP4_PDST: usize = 10;
+const IP6_DST: usize = 16;
+const IP6_PDST: usize = 34;
+
+/// `aq_ptp_fill_udpv4_mc(fsp, rx_queue, mc_addr)`: UDP to port
+/// `PTP_EV_PORT` at IPv4 `mc_addr` (host order), to `rx_queue`.
+fn aq_ptp_fill_udpv4_mc(fsp: &mut EthtoolRxFlowSpec, rx_queue: u16, mc_addr: u32) {
+    *fsp = EthtoolRxFlowSpec::ZERO;
+    fsp.ring_cookie = u64::from(rx_queue);
+    fsp.flow_type = UDP_V4_FLOW;
+    fsp.h_u[IP4_PDST..IP4_PDST + 2].copy_from_slice(&PTP_EV_PORT.to_be_bytes());
+    fsp.m_u[IP4_PDST..IP4_PDST + 2].copy_from_slice(&0xffffu16.to_be_bytes());
+    fsp.h_u[IP4_DST..IP4_DST + 4].copy_from_slice(&mc_addr.to_be_bytes());
+    fsp.m_u[IP4_DST..IP4_DST + 4].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
 }
 
-/// `aq_ptp_fill_udpv6_mc`: UDP to port `PTP_EV_PORT` at an IPv6
-/// address given by its first and last 32-bit words (host order).
+/// `aq_ptp_fill_udpv6_mc(fsp, rx_queue, ip6dst_hi, ip6dst_hi_mask,
+/// ip6dst_lo, ip6dst_lo_mask)`: UDP to port `PTP_EV_PORT` at the IPv6
+/// address whose first / last 32-bit words (host order) are given.
 fn aq_ptp_fill_udpv6_mc(
+    fsp: &mut EthtoolRxFlowSpec,
     rx_queue: u16,
     ip6dst_hi: u32,
     ip6dst_hi_mask: u32,
     ip6dst_lo: u32,
     ip6dst_lo_mask: u32,
-) -> FlowRule {
-    let words = |hi: u32, lo: u32| {
-        let mut a = [0u8; 16];
-        a[0..4].copy_from_slice(&hi.to_be_bytes());
-        a[12..16].copy_from_slice(&lo.to_be_bytes());
-        a
-    };
-    FlowRule {
-        queue: rx_queue,
-        spec: Some(FlowSpec {
-            flow_type: UDP_V6_FLOW,
-            value: FlowHeader::Ip6(Ip6Header {
-                dst: words(ip6dst_hi, ip6dst_lo),
-                dst_port: PTP_EV_PORT,
-                ..Ip6Header::default()
-            }),
-            mask: FlowHeader::Ip6(Ip6Header {
-                dst: words(ip6dst_hi_mask, ip6dst_lo_mask),
-                dst_port: 0xffff,
-                ..Ip6Header::default()
-            }),
-            ext: Default::default(),
-            ext_mask: Default::default(),
-        }),
-        ..FlowRule::default()
-    }
+) {
+    *fsp = EthtoolRxFlowSpec::ZERO;
+    fsp.ring_cookie = u64::from(rx_queue);
+    fsp.flow_type = UDP_V6_FLOW;
+    fsp.h_u[IP6_PDST..IP6_PDST + 2].copy_from_slice(&PTP_EV_PORT.to_be_bytes());
+    fsp.m_u[IP6_PDST..IP6_PDST + 2].copy_from_slice(&0xffffu16.to_be_bytes());
+    // ip6dst[0]
+    fsp.h_u[IP6_DST..IP6_DST + 4].copy_from_slice(&ip6dst_hi.to_be_bytes());
+    fsp.m_u[IP6_DST..IP6_DST + 4].copy_from_slice(&ip6dst_hi_mask.to_be_bytes());
+    // ip6dst[3]
+    fsp.h_u[IP6_DST + 12..IP6_DST + 16].copy_from_slice(&ip6dst_lo.to_be_bytes());
+    fsp.m_u[IP6_DST + 12..IP6_DST + 16].copy_from_slice(&ip6dst_lo_mask.to_be_bytes());
 }
 
 /// `aq_ptp_add_a2_filter`: the next reserved UDP filter from `fsp`.
-fn aq_ptp_add_a2_filter(ptp: &mut AqPtp, fsp: &FlowRule, flt_idx: &mut usize) {
+fn aq_ptp_add_a2_filter(ptp: &mut AqPtp, fsp: &EthtoolRxFlowSpec, flt_idx: &mut usize) {
     let location = ptp.udp_filter[*flt_idx].location;
-    let _ = crate::filters::aq_set_data_fl3l4(
+    let _ = aq_set_data_fl3l4(
         fsp,
         &mut ptp.udp_filter[*flt_idx],
         i32::from(location),
@@ -674,6 +697,8 @@ pub fn aq_ptp_dpath_enable(nic: &mut AqNicInner, enable_flags: u32, rx_queue: u1
     let Some(ptp) = aq_ptp.as_mut() else {
         return Err(NicError::NoDevice);
     };
+    // `struct ethtool_rxnfc cmd = { 0 }`: one zeroed flow spec.
+    let mut fsp = EthtoolRxFlowSpec::ZERO;
     let mut err: AqResult = Ok(());
     let mut flt_idx = 0usize;
 
@@ -687,25 +712,12 @@ pub fn aq_ptp_dpath_enable(nic: &mut AqNicInner, enable_flags: u32, rx_queue: u1
         }
         if enable_flags & AQ_HW_PTP_L4_ENABLE != 0 {
             if ptp.a1_ptp {
-                let fsp = FlowRule {
-                    queue: rx_queue,
-                    spec: Some(FlowSpec {
-                        flow_type: UDP_V4_FLOW,
-                        value: FlowHeader::Ip4(Ip4Header {
-                            dst_port: PTP_EV_PORT,
-                            ..Ip4Header::default()
-                        }),
-                        mask: FlowHeader::Ip4(Ip4Header {
-                            dst_port: 0xffff,
-                            ..Ip4Header::default()
-                        }),
-                        ext: Default::default(),
-                        ext_mask: Default::default(),
-                    }),
-                    ..FlowRule::default()
-                };
+                fsp.ring_cookie = u64::from(rx_queue);
+                fsp.flow_type = UDP_V4_FLOW;
+                fsp.h_u[IP4_PDST..IP4_PDST + 2].copy_from_slice(&PTP_EV_PORT.to_be_bytes());
+                fsp.m_u[IP4_PDST..IP4_PDST + 2].copy_from_slice(&0xffffu16.to_be_bytes());
                 let location = ptp.udp_filter[flt_idx].location;
-                err = crate::filters::aq_set_data_fl3l4(
+                err = aq_set_data_fl3l4(
                     &fsp,
                     &mut ptp.udp_filter[flt_idx],
                     i32::from(location),
@@ -715,10 +727,11 @@ pub fn aq_ptp_dpath_enable(nic: &mut AqNicInner, enable_flags: u32, rx_queue: u1
                     flt_idx += 1;
                 }
             } else {
-                let fsp = aq_ptp_fill_udpv4_mc(rx_queue, PTP_IPV4_MC_ADDR1);
+                aq_ptp_fill_udpv4_mc(&mut fsp, rx_queue, PTP_IPV4_MC_ADDR1);
                 aq_ptp_add_a2_filter(ptp, &fsp, &mut flt_idx);
 
-                let fsp = aq_ptp_fill_udpv6_mc(
+                aq_ptp_fill_udpv6_mc(
+                    &mut fsp,
                     rx_queue,
                     PTP_IPV6_MC_ADDR20 << 16,
                     0xffff_0000,
@@ -727,7 +740,8 @@ pub fn aq_ptp_dpath_enable(nic: &mut AqNicInner, enable_flags: u32, rx_queue: u1
                 );
                 aq_ptp_add_a2_filter(ptp, &fsp, &mut flt_idx);
 
-                let fsp = aq_ptp_fill_udpv6_mc(
+                aq_ptp_fill_udpv6_mc(
+                    &mut fsp,
                     rx_queue,
                     PTP_IPV6_MC_ADDR10 << 16,
                     0xffff_0000,
@@ -736,7 +750,7 @@ pub fn aq_ptp_dpath_enable(nic: &mut AqNicInner, enable_flags: u32, rx_queue: u1
                 );
                 aq_ptp_add_a2_filter(ptp, &fsp, &mut flt_idx);
 
-                let fsp = aq_ptp_fill_udpv4_mc(rx_queue, PTP_IPV4_MC_ADDR2);
+                aq_ptp_fill_udpv4_mc(&mut fsp, rx_queue, PTP_IPV4_MC_ADDR2);
                 aq_ptp_add_a2_filter(ptp, &fsp, &mut flt_idx);
             }
         }
@@ -810,13 +824,9 @@ pub fn aq_ptp_parse_rx_filters(rx_filter: u32) -> u32 {
 
 /// `aq_ptp_hwtstamp_config_set(aq_ptp, config)`: reprogram the PTP
 /// filters when the RX filter changed (`-EREMOTEIO` when that fails),
-/// raise or drop `AQ_NIC_PTP_DPATH_UP` in `nic_flags` (`aq_nic->flags`),
-/// keep the config.
-pub fn aq_ptp_hwtstamp_config_set(
-    nic: &mut AqNicInner,
-    nic_flags: &AtomicU32,
-    config: &HwTstampConfig,
-) -> AqResult {
+/// raise or drop `AQ_NIC_PTP_DPATH_UP` in `aq_ptp->aq_nic->flags` (the
+/// owner), keep the config.
+pub fn aq_ptp_hwtstamp_config_set(nic: &mut AqNicInner, config: &HwTstampConfig) -> AqResult {
     let ptp_en_flags = aq_ptp_parse_rx_filters(config.rx_filter);
     let Some(ptp) = nic.aq_ptp.as_ref() else {
         return Err(NicError::NotSupported);
@@ -832,13 +842,14 @@ pub fn aq_ptp_hwtstamp_config_set(
         return Err(NicError::RemoteIo);
     }
 
-    if ptp_en_flags != AQ_HW_PTP_DISABLE {
-        nic_flags.fetch_or(AQ_NIC_PTP_DPATH_UP, Ordering::AcqRel);
-    } else {
-        nic_flags.fetch_and(!AQ_NIC_PTP_DPATH_UP, Ordering::AcqRel);
-    }
-
     if let Some(ptp) = nic.aq_ptp.as_mut() {
+        if let Some(aq_nic) = ptp.owner.upgrade() {
+            if ptp_en_flags != AQ_HW_PTP_DISABLE {
+                aq_nic.flags_set(AQ_NIC_PTP_DPATH_UP);
+            } else {
+                aq_nic.flags_clear(AQ_NIC_PTP_DPATH_UP);
+            }
+        }
         ptp.hwtstamp_config = *config;
     }
     Ok(())
@@ -877,6 +888,18 @@ pub fn aq_ptp_extract_ts(nic: &mut AqNicInner, p: &[u8], ts: &mut u64) -> u16 {
 /// interrupt is re-enabled. RX frames land in `out`. Returns
 /// `work_done`.
 pub fn aq_ptp_poll(nic: &mut AqNicInner, budget: i32, out: &mut Vec<AqRxFrame>) -> i32 {
+    aq_ptp_poll_xdp(nic, budget, out, None)
+}
+
+/// [`aq_ptp_poll`] with the XDP receive context: the PTP RX ring's program
+/// runs inside the clean (`__aq_ring_xdp_clean`), XDP_TX going out
+/// `aq_ring_tx[ptp_rx->idx]` (none at that index: `NETDEV_TX_BUSY`).
+pub fn aq_ptp_poll_xdp(
+    nic: &mut AqNicInner,
+    budget: i32,
+    out: &mut Vec<AqRxFrame>,
+    env: Option<&mut crate::vec::AqXdpEnv<'_>>,
+) -> i32 {
     let ops = nic.aq_hw_ops;
     let mut was_cleaned = false;
     let mut work_done = 0i32;
@@ -938,15 +961,55 @@ pub fn aq_ptp_poll(nic: &mut AqNicInner, budget: i32, out: &mut Vec<AqRxFrame>) 
 
         if rx.sw_head != rx.hw_head {
             let features = nic.hw.cfg.features;
-            let mut extract = |p: &[u8]| {
+            // aq_xdp_locking_key: the XDP receive path while any Atlantic
+            // device has a program; the PTP ring records queue 0.
+            let xdp = crate::netdev::aq_xdp_locking_key();
+            let AqNicInner {
+                hw,
+                aq_ptp,
+                aq_vec,
+                aq_ring_tx,
+                ..
+            } = &mut *nic;
+            let ptp_state = aq_ptp.as_deref();
+            let mut extract = |hw: &mut crate::hw::AqHw, p: &[u8]| {
+                // aq_ptp_extract_ts.
+                let mut timestamp = 0u64;
+                let ret = ops.rx_extract_ts(hw, p, &mut timestamp);
                 let mut ts = 0u64;
-                let n = aq_ptp_extract_ts(nic, p, &mut ts);
-                (n, ts)
+                if ret > 0 {
+                    if let Some(ptp) = ptp_state {
+                        ts = aq_ptp_rx_hwtstamp(ptp, timestamp);
+                    }
+                }
+                (ret, ts)
             };
-            if rx
-                .rx_clean_ts(features, &mut work_done, budget, out, Some(&mut extract))
-                .is_err()
-            {
+            // aq_nic->aq_ring_tx[rx_ring->idx] for XDP_TX.
+            let tx = aq_ring_tx
+                .get(rx.idx as usize)
+                .copied()
+                .flatten()
+                .and_then(|(v, t)| aq_vec.get_mut(v as usize)?.tx.get_mut(t as usize));
+            let mut ctx = env.map(|e| crate::ring::AqXdpCtx {
+                iface: e.iface,
+                tx,
+                ops,
+                mirror_all: e.mirror_all,
+                mirror_queues: e.mirror_queues,
+                out: &mut *e.out,
+            });
+            let r = rx.rx_clean_ts(
+                features,
+                &mut work_done,
+                budget,
+                xdp,
+                0,
+                out,
+                Some(&mut extract),
+                ctx.as_mut(),
+                Some(hw),
+            );
+            if r.is_err() {
                 break 'exit;
             }
 
@@ -968,7 +1031,9 @@ pub fn aq_ptp_poll(nic: &mut AqNicInner, budget: i32, out: &mut Vec<AqRxFrame>) 
         }
 
         if work_done < budget {
-            // napi_complete_done
+            if let Some(ptp) = nic.aq_ptp.as_ref() {
+                ptp.napi.napi_complete_done();
+            }
             let _ = ops.hw_irq_enable(&mut nic.hw, 1u64 << vec_idx);
         }
     }
@@ -985,6 +1050,8 @@ pub fn aq_ptp_poll(nic: &mut AqNicInner, budget: i32, out: &mut Vec<AqRxFrame>) 
 #[derive(Debug, Default)]
 pub struct AqPtpDeliveries {
     pub tx_tstamps: Vec<(u64, u64)>,
+    /// The requests [`Self::tx_tstamps`] answer, released after delivery.
+    pub tx_tstamp_holds: Vec<Arc<narf_net::raw_sock::TxTstamp>>,
     pub clock_events: Vec<ClockEvent>,
     pub ptp_clock: Option<u32>,
 }
@@ -994,6 +1061,7 @@ pub fn aq_ptp_take_deliveries(nic: &mut AqNicInner) -> AqPtpDeliveries {
     match nic.aq_ptp.as_mut() {
         Some(ptp) => AqPtpDeliveries {
             tx_tstamps: core::mem::take(&mut ptp.tx_tstamps),
+            tx_tstamp_holds: core::mem::take(&mut ptp.tx_tstamp_holds),
             clock_events: core::mem::take(&mut ptp.clock_events),
             ptp_clock: ptp.ptp_clock,
         },
@@ -1023,23 +1091,63 @@ pub fn aq_ptp_deliver(nic: &AqNic, d: AqPtpDeliveries) {
     }
 }
 
-/// `aq_ptp_isr` → `napi_schedule` → `aq_ptp_poll`: one PTP-vector
-/// interrupt, then the RX frames go up and the timestamps out.
-pub fn aq_ptp_isr(nic: &AqNic) {
+/// One `aq_ptp_poll` NAPI pass: poll under the lock, then the
+/// timestamps and the RX frames go out with it released. `true` when
+/// the pass used its whole budget (NAPI polls again).
+fn aq_ptp_napi_poll(nic: &AqNic) -> bool {
+    aq_ptp_napi_poll_work(nic) >= AQ_NAPI_BUDGET
+}
+
+/// [`aq_ptp_napi_poll`]'s `work_done` (the PTP NAPI poll task's pass).
+pub(crate) fn aq_ptp_napi_poll_work(nic: &AqNic) -> i32 {
     let mut frames = Vec::new();
-    let d = {
+    let xdp = crate::netdev::aq_xdp_locking_key();
+    let mut xout = crate::ring::AqXdpOut::default();
+    let (mirror_all, mirror_queues) = if xdp {
+        crate::netdev::aq_ndev_mirror_mask(nic)
+    } else {
+        (false, 0)
+    };
+    let iface = nic.ndev.ifname.get();
+    let (work_done, d) = {
         let mut g = nic.lock();
         let Some(ptp) = g.aq_ptp.as_ref() else {
-            return;
+            return 0;
         };
         if !ptp.napi_enabled {
-            return;
+            return 0;
         }
-        aq_ptp_poll(&mut g, AQ_NAPI_BUDGET, &mut frames);
-        aq_ptp_take_deliveries(&mut g)
+        let mut env = crate::vec::AqXdpEnv {
+            iface,
+            mirror_all,
+            mirror_queues,
+            out: &mut xout,
+        };
+        let w = aq_ptp_poll_xdp(&mut g, AQ_NAPI_BUDGET, &mut frames, Some(&mut env));
+        (w, aq_ptp_take_deliveries(&mut g))
     };
     aq_ptp_deliver(nic, d);
+    crate::netdev::aq_ndev_xdp_finish(nic, xout);
     crate::netdev::aq_ndev_rx(nic, frames);
+    work_done
+}
+
+/// `aq_ptp_isr` → `napi_schedule(&aq_ptp->napi)`: the PTP NAPI poll task
+/// polls (`aq_ptp_poll` passes until one completes under budget and
+/// re-enables the PTP vector); the interrupt thread does not.
+pub fn aq_ptp_isr(nic: &Arc<AqNic>) {
+    let napi = nic.lock().aq_ptp.as_ref().map(|p| p.napi.clone());
+    if let Some(napi) = napi {
+        napi.napi_schedule();
+    }
+}
+
+/// The PTP NAPI instance and its generation, for its poll task (after
+/// `aq_ptp_ring_start`'s `napi_enable`).
+pub(crate) fn aq_ptp_napi(nic: &AqNicInner) -> Option<(Arc<crate::vec::AqNapi>, u32)> {
+    let ptp = nic.aq_ptp.as_ref()?;
+    ptp.napi_enabled
+        .then(|| (ptp.napi.clone(), ptp.napi.generation()))
 }
 
 /// `aq_ptp_xmit(aq_nic, skb)`: queue `frame` on the PTP TX ring. A
@@ -1047,18 +1155,48 @@ pub fn aq_ptp_isr(nic: &AqNic) {
 /// full skb ring is `NETDEV_TX_BUSY` (`TxRingFull`). `cookie` is the
 /// stack's hardware-timestamp request (`SKBTX_HW_TSTAMP`).
 pub fn aq_ptp_xmit(nic: &mut AqNicInner, frame: &[u8], cookie: Option<u64>) -> AqResult {
+    aq_ptp_xmit_inner(nic, crate::nic::AqSkb::Lent(frame), cookie).map_err(|(e, _)| e)
+}
+
+/// `aq_ptp_xmit(aq_nic, skb)` for the skb `aq_ndev_start_xmit` hands it:
+/// an owned frame is mapped where it lies (`aq_nic_map_skb` on the PTP
+/// ring), a lent one copied. Its `SKBTX_HW_TSTAMP` is the frame's
+/// `TxTiming::timestamp_cookie`; the skb ring keeps a reference on the
+/// sender's request (`skb_get`), which is marked `SKBTX_IN_PROGRESS`
+/// before `skb_tx_timestamp`. `NETDEV_TX_BUSY` (a full skb ring, a failed
+/// map) hands the skb back.
+// NETDEV_TX_BUSY hands the skb back by value for the qdisc's requeue
+// (`dev_requeue_skb`); boxing it would allocate on the busy path.
+#[allow(clippy::result_large_err)]
+pub fn aq_ptp_xmit_skb<'a>(
+    nic: &mut AqNicInner,
+    skb: crate::nic::AqSkb<'a>,
+) -> Result<(), (NicError, Option<crate::nic::AqSkb<'a>>)> {
+    let cookie = skb.timestamp_cookie();
+    aq_ptp_xmit_inner(nic, skb, cookie)
+}
+
+// NETDEV_TX_BUSY hands the skb back by value for the qdisc's requeue
+// (`dev_requeue_skb`); boxing it would allocate on the busy path.
+#[allow(clippy::result_large_err)]
+fn aq_ptp_xmit_inner<'a>(
+    nic: &mut AqNicInner,
+    skb: crate::nic::AqSkb<'a>,
+    cookie: Option<u64>,
+) -> Result<(), (NicError, Option<crate::nic::AqSkb<'a>>)> {
     let ops = nic.aq_hw_ops;
     let AqNicInner { hw, aq_ptp, .. } = nic;
     let Some(ptp) = aq_ptp.as_mut() else {
-        return Err(NicError::NotSupported);
+        return Err((NicError::NotSupported, None));
     };
 
-    if frame.is_empty() {
+    let len = skb.bytes().len();
+    if len == 0 {
         return Ok(());
     }
 
     let Some(mut ring) = ptp.ptp_tx.take() else {
-        return Err(NicError::NotSupported);
+        return Err((NicError::NotSupported, None));
     };
 
     let res = 'exit: {
@@ -1070,24 +1208,42 @@ pub fn aq_ptp_xmit(nic: &mut AqNicInner, frame: &[u8], cookie: Option<u64>) -> A
             break 'exit Ok(());
         }
 
+        let hold = skb.tx_tstamp().cloned();
         if ptp
             .skb_ring
-            .put(PtpSkb {
-                cookie,
-                len: frame.len() as u32,
-            })
+            .put_held(
+                PtpSkb {
+                    cookie,
+                    len: len as u32,
+                },
+                hold.clone(),
+            )
             .is_err()
         {
             netdev_msg("err", format_args!("SKB Ring is overflow ({})!", ring.size));
-            break 'exit Err(NicError::TxRingFull);
+            break 'exit Err((NicError::TxRingFull, Some(skb)));
         }
         // skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS;
+        if let Some(h) = &hold {
+            h.set_in_progress();
+        }
         let now = now_ns();
         aq_ptp_tx_timeout_start(ptp, now);
-        // skb_tx_timestamp: NARF keeps no software TX timestamp here.
+        // skb_tx_timestamp(skb).
+        if let Some(h) = &hold {
+            h.skb_tx_timestamp();
+        }
 
         let dx = ring.sw_tail;
-        let frags = AqNic::aq_nic_map_skb(&mut ring, frame);
+        let frags = match crate::nic::aq_nic_map_skb_from(
+            &hw.cfg,
+            &mut ring,
+            skb,
+            &narf_net::TxMeta::plain(),
+        ) {
+            Ok(frags) => frags,
+            Err(skb) => break 'exit Err((NicError::TxRingFull, Some(skb))),
+        };
 
         if frags != 0 {
             // The SKBTX_IN_PROGRESS tail of `aq_nic_map_skb`: request
@@ -1096,7 +1252,8 @@ pub fn aq_ptp_xmit(nic: &mut AqNicInner, frame: &[u8], cookie: Option<u64>) -> A
             {
                 let clk_sel = ops.hw_get_clk_sel(hw) as i32;
                 if clk_sel >= 0 {
-                    let eop = usize::from(ring.buff_ring[dx as usize].eop_index);
+                    // The frame's last descriptor is its EOP.
+                    let eop = ((dx + frags - 1) % ring.size) as usize;
                     if let Some(b) = ring.buff_ring.get_mut(eop) {
                         b.request_ts = true;
                         b.clk_sel = clk_sel as u8;
@@ -1107,11 +1264,11 @@ pub fn aq_ptp_xmit(nic: &mut AqNicInner, frame: &[u8], cookie: Option<u64>) -> A
             let err = ops.hw_ring_tx_xmit(hw, &mut ring, frags);
             if err.is_ok() {
                 ring.stats.tx.packets += 1;
-                ring.stats.tx.bytes += frame.len() as u64;
+                ring.stats.tx.bytes += len as u64;
             }
-            err
+            err.map_err(|e| (e, None))
         } else {
-            Err(NicError::TxRingFull)
+            Err((NicError::TxRingFull, None))
         }
     };
 
@@ -1129,48 +1286,31 @@ pub fn aq_ptp_service_task(nic: &mut AqNicInner) {
 
 /// `aq_ptp_irq_alloc`: `request_irq` on MSI-X / MSI vector
 /// `idx_ptp_vector` for [`aq_ptp_isr`]; `-EINVAL` without one.
-pub fn aq_ptp_irq_alloc(nic: &mut AqNicInner) -> AqResult {
-    let Some(ptp) = nic.aq_ptp.as_mut() else {
+pub fn aq_ptp_irq_alloc(nic: &Arc<AqNic>) -> AqResult {
+    let Some(idx_ptp_vector) = nic.lock().aq_ptp.as_ref().map(|p| p.idx_ptp_vector) else {
         return Ok(());
     };
-    let Some(owner) = ptp.owner.upgrade() else {
-        return Err(NicError::Invalid);
-    };
-    let vector = owner
+    let msi = nic
         .pdev
         .as_ref()
-        .and_then(|p| p.vectors.lock().get(ptp.idx_ptp_vector as usize).copied());
-    let Some(v) = vector else {
+        .is_some_and(|p| p.pci_irq_vector(idx_ptp_vector).is_some());
+    if !msi {
         return Err(NicError::Invalid);
-    };
-    ptp.irq_gen = ptp.irq_gen.wrapping_add(1);
-    ptp.irq_requested = true;
-    let gen = ptp.irq_gen;
-    narf_scheduler::spawn(async move {
-        loop {
-            narf_driver_runtime::wait_for_irq(v).await;
-            let live = owner
-                .lock()
-                .aq_ptp
-                .as_ref()
-                .is_some_and(|p| p.irq_requested && p.irq_gen == gen);
-            if !live {
-                break;
-            }
-            aq_ptp_isr(&owner);
-        }
-    });
-    Ok(())
+    }
+    crate::pci::request_irq(
+        nic,
+        idx_ptp_vector,
+        crate::pci::AqIrqHandler::Nic(aq_ptp_isr),
+    )
 }
 
-/// `aq_ptp_irq_free`: `free_irq` (the vector task exits on its next
-/// wake).
-pub fn aq_ptp_irq_free(nic: &mut AqNicInner) {
-    let Some(ptp) = nic.aq_ptp.as_mut() else {
+/// `aq_ptp_irq_free`: `free_irq` of the PTP vector (its task exits on
+/// its next wake).
+pub fn aq_ptp_irq_free(nic: &AqNic, inner: &AqNicInner) {
+    let Some(ptp) = inner.aq_ptp.as_ref() else {
         return;
     };
-    ptp.irq_requested = false;
-    ptp.irq_gen = ptp.irq_gen.wrapping_add(1);
+    crate::pci::free_irq(nic, ptp.idx_ptp_vector);
 }
 
 // ── rings ───────────────────────────────────────────────────────────
@@ -1243,6 +1383,7 @@ pub fn aq_ptp_ring_start(nic: &mut AqNicInner) -> AqResult {
     }
 
     ptp.napi_enabled = true;
+    ptp.napi.napi_enable();
     Ok(())
 }
 
@@ -1268,6 +1409,7 @@ pub fn aq_ptp_ring_stop(nic: &mut AqNicInner) {
     }
 
     ptp.napi_enabled = false;
+    ptp.napi.napi_disable();
 }
 
 /// `aq_ptp_ring_deinit`: clean the TX ring (timestamps still owed are
@@ -1309,6 +1451,7 @@ pub fn aq_ptp_ring_deinit(nic: &mut AqNicInner) {
 /// entries), and the PTP vector's ring parameters. Failures free what
 /// was allocated.
 pub fn aq_ptp_ring_alloc(nic: &mut AqNicInner) -> AqResult {
+    let xdp_prog = nic.xdp_prog.clone();
     let AqNicInner { hw, aq_ptp, .. } = nic;
     let Some(ptp) = aq_ptp.as_mut() else {
         return Ok(());
@@ -1320,7 +1463,7 @@ pub fn aq_ptp_ring_alloc(nic: &mut AqNicInner) -> AqResult {
     tx.is_ptp = true;
 
     let rx_ring_idx = aq_ptp_ring_idx(cfg.tc_mode);
-    let mut rx = match AqRing::rx_alloc(rx_ring_idx, cfg) {
+    let mut rx = match AqRing::rx_alloc_xdp(rx_ring_idx, cfg, xdp_prog) {
         Ok(r) => r,
         Err(e) => {
             tx.free();
@@ -1331,7 +1474,8 @@ pub fn aq_ptp_ring_alloc(nic: &mut AqNicInner) -> AqResult {
 
     let mut hwts = None;
     if ptp.a1_ptp {
-        match crate::ring::aq_ring_hwts_rx_alloc(
+        match crate::ring::aq_ring_hwts_rx_alloc_on(
+            crate::ring::ring_dev(cfg),
             PTP_HWST_RING_IDX,
             cfg.rxds,
             u32::from(cfg.aq_hw_caps.rxd_size),
@@ -1559,7 +1703,7 @@ pub fn aq_ptp_init(nic: &mut AqNicInner, idx_ptp_vec: u32, owner: Weak<AqNic>) -
 
     let mut mbox = Box::new(hw_atl_utils_mbox::ZERO);
     if a1_ptp {
-        crate::hw_atl::utils::hw_atl_utils_mpi_read_stats(&mut nic.hw, &mut mbox);
+        *mbox = crate::hw_atl::utils::hw_atl_utils_mpi_read_stats(&nic.hw);
         let caps_ex = mbox.info.caps_ex;
         if caps_ex & (1 << CAPS_EX_PHY_PTP_EN) == 0 {
             nic.aq_ptp = None;
@@ -1605,7 +1749,7 @@ pub fn aq_ptp_init(nic: &mut AqNicInner, idx_ptp_vec: u32, owner: Weak<AqNic>) -
     ptp.offset_egress = 0;
     ptp.offset_ingress = 0;
 
-    // netif_napi_add: the PTP vector's poll is `aq_ptp_isr`.
+    // netif_napi_add: `ptp.napi` (AqPtp::default), polled by its task.
 
     ptp.idx_ptp_vector = idx_ptp_vec;
 
@@ -1912,7 +2056,11 @@ pub struct AqPtpClock {
     n_ext_ts: u32,
     n_per_out: u32,
     pins: Vec<PinDesc>,
-    /// `ptp->dialed_frequency`, as ppb.
+    /// The last dialed frequency as ppb (`frequency_ppb`). The exact
+    /// `ptp->dialed_frequency` a modes-0 `clock_adjtime` reads back is the
+    /// PTP core's (`narf_time::phc` registry state); Atlantic has no
+    /// `.adjphase` / `.getmaxphase`, so ADJ_OFFSET stays -EOPNOTSUPP there
+    /// (the `HardwareClock` defaults).
     dialed_ppb: AtomicI32,
 }
 
@@ -1977,18 +2125,4 @@ impl HardwareClock for AqPtpClock {
     fn verify(&self, pin: u32, func: u32, chan: u32) -> Result<(), i32> {
         aq_ptp_verify(&self.pins, pin, func, chan)
     }
-}
-/// `aq_ptp_hwtstamp_config_get(aq_ptp, config)`: the stored
-/// `kernel_hwtstamp_config` (`aq_ndev_hwtstamp_get`).
-// PORT(ptp): stub added by fw — returns the zeroed config until the
-// aq_ptp_s state exists.
-pub fn aq_ptp_hwtstamp_config_get(_nic: &AqNicInner) -> narf_net::nic::HwTstampConfig {
-    narf_net::nic::HwTstampConfig::default()
-}
-/// `ptp_clock_index(aq_ptp_get_ptp_clock(aq_ptp))`: the NARF PHC index
-/// of the registered clock (`aq_ethtool_get_ts_info`'s `phc_index`),
-/// `None` before one is registered.
-// PORT(ptp): stub added by fw.
-pub fn aq_ptp_get_ptp_clock(_aq_ptp: &AqPtp) -> Option<u32> {
-    None
 }

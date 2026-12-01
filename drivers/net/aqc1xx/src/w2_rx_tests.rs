@@ -231,6 +231,7 @@ fn frame_with(bytes: &[u8], meta: RxMeta, queue: u16) -> Option<AqRxFrame> {
         queue,
         ring_idx: u32::from(queue),
         xdp: false,
+        xdp_prog: false,
         cso_err: false,
     })
 }
@@ -374,3 +375,230 @@ fn smoke_aqc_w2_rx_per_queue_rings() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc_w2_rx_per_queue_rings);
+
+// ── XDP: ndo_bpf (aq_xdp_setup) and ndo_xdp_xmit (aq_xdp_xmit) ──────
+
+/// A stand-in for `narf_bpf::prog::BpfAttach` (the attach authority).
+struct TestAttach;
+impl narf_capabilities::CapType for TestAttach {
+    const KIND: narf_capabilities::CapKind = narf_capabilities::CapKind::BpfAttach;
+}
+
+/// A program that passes everything; `.0` is `xdp_has_frags`.
+struct PassProg(bool);
+impl narf_net::bypass::classifier::XdpProgram for PassProg {
+    fn name(&self) -> &str {
+        "w2-rx-pass"
+    }
+    fn run(
+        &self,
+        _iface: &str,
+        frame: &mut [u8],
+    ) -> (narf_net::bypass::classifier::XdpAction, usize) {
+        (narf_net::bypass::classifier::XdpAction::Pass, frame.len())
+    }
+    fn xdp_has_frags(&self) -> bool {
+        self.0
+    }
+}
+
+fn attach(
+    cap: &narf_capabilities::Cap<TestAttach, narf_capabilities::Grant>,
+    name: &str,
+    frags: bool,
+) -> Result<(), narf_net::bypass::classifier::ClassifyError> {
+    narf_net::bypass::classifier::install_xdp(
+        cap,
+        alloc::string::String::from(name),
+        alloc::boxed::Box::new(PassProg(frags)),
+    )
+}
+
+/// `aq_xdp_setup` reached through `ndo_bpf`: a single-buffer program is
+/// `-EOPNOTSUPP` above `AQ_CFG_RX_FRAME_MAX`, a frags-capable one is
+/// taken; a single-buffer one at MTU 1500 turns LRO off in
+/// `ndev->features`; the program arms the MTU (`aq_ndev_change_mtu`) and
+/// LRO (`aq_ndev_fix_features`) interlocks; `aq_xdp_locking_key` counts
+/// devices with a program; detach and `unregister_netdev` take it off.
+fn smoke_aqc_w2_rx_xdp_setup_via_ndo_bpf() -> TestResult {
+    use crate::netdev::{aq_ndev_change_mtu, aq_ndev_fix_features, aq_xdp_locking_count};
+    use crate::nic::AqXdpProg;
+    use narf_net::bypass::classifier::{remove_xdp, unregister_xdp_device, ClassifyError};
+    let (nic, name) = published_nic("aqw2xd%d");
+    crate::netdev::aq_xdp_register(&nic);
+    let cap = narf_capabilities::Cap::<TestAttach, narf_capabilities::Grant>::bootstrap();
+    {
+        let mut g = nic.lock();
+        g.ndev.mtu = 9000;
+        g.ndev.max_mtu = 16334;
+        g.ndev.features |= netif_f::LRO | netif_f::RXCSUM;
+    }
+    let key = aq_xdp_locking_count();
+    let lro = |nic: &crate::nic::AqNic| nic.lock().ndev.features & netif_f::LRO != 0;
+    let prog = |nic: &crate::nic::AqNic| nic.lock().xdp_prog;
+    let mut r = TestResult::Pass;
+    let fail = |r: &mut TestResult, why: &'static str| {
+        if *r == TestResult::Pass {
+            *r = TestResult::Fail(why);
+        }
+    };
+    // "prog does not support XDP frags".
+    if attach(&cap, &name, false) != Err(ClassifyError::Device(95))
+        || prog(&nic).is_some()
+        || narf_net::bypass::classifier::xdp_attached(&name)
+    {
+        fail(&mut r, "a single-buffer program was taken at MTU 9000");
+    }
+    if attach(&cap, &name, true).is_err()
+        || prog(&nic) != Some(AqXdpProg { has_frags: true })
+        || !lro(&nic)
+        || aq_xdp_locking_count() != key + 1
+    {
+        fail(&mut r, "a frags-capable program was not set up at MTU 9000");
+    }
+    // Replace with a single-buffer program at MTU 1500: LRO goes, the key
+    // stays (one device).
+    nic.lock().ndev.mtu = 1500;
+    if attach(&cap, &name, false).is_err()
+        || prog(&nic) != Some(AqXdpProg { has_frags: false })
+        || lro(&nic)
+        || aq_xdp_locking_count() != key + 1
+    {
+        fail(&mut r, "a single-buffer program did not turn LRO off");
+    }
+    if aq_ndev_change_mtu(&nic, 9000) != Err(crate::hw::NicError::NotSupported) {
+        fail(
+            &mut r,
+            "MTU 9000 under a single-buffer program was not -EOPNOTSUPP",
+        );
+    }
+    if aq_ndev_fix_features(&nic, netif_f::LRO | netif_f::RXCSUM) & netif_f::LRO != 0 {
+        fail(
+            &mut r,
+            "fix_features kept LRO under a single-buffer program",
+        );
+    }
+    if remove_xdp(&cap, &name) != Ok(true) || prog(&nic).is_some() || aq_xdp_locking_count() != key
+    {
+        fail(&mut r, "detach did not reach aq_xdp_setup(NULL)");
+    }
+    let _ = attach(&cap, &name, true);
+    unregister_xdp_device(&name);
+    if prog(&nic).is_some() || aq_xdp_locking_count() != key {
+        fail(&mut r, "unregister left the program on the device");
+    }
+    let _ = remove_xdp(&cap, &name);
+    narf_net::iface::set_link_state(&name, false);
+    let _ = narf_net::iface::unregister(&name);
+    r
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_w2_rx_xdp_setup_via_ndo_bpf);
+
+/// One vector with its TC-0 TX + RX ring (hardware queue 0), initialised.
+fn with_rings(nic: &crate::nic::AqNic) -> bool {
+    let mut g = nic.lock();
+    g.hw.cfg.vecs = 1;
+    g.hw.cfg.tcs = 1;
+    g.hw.cfg.txds = 64;
+    g.hw.cfg.rxds = 64;
+    let cfg = g.hw.cfg.clone();
+    let ops = g.aq_hw_ops;
+    let mut v = crate::vec::AqVec::alloc(0, &cfg);
+    let crate::nic::AqNicInner { aq_ring_tx, hw, .. } = &mut *g;
+    if v.ring_alloc(0, &cfg, aq_ring_tx, false).is_err() || v.init(ops, hw).is_err() {
+        return false;
+    }
+    g.aq_vec.clear();
+    g.aq_vec.push(v);
+    true
+}
+
+/// `xdp_do_redirect` into an Atlantic device is `aq_xdp_xmit`: the frame
+/// goes on the TC-0 ring of vector `cpu % vecs` (`aq_nic_xmit_xdpf`), not
+/// through the send hook (which refuses here); with no TX ring the driver
+/// takes nothing and the frame is dropped after a successful redirect
+/// (`bq_xmit_all`).
+fn smoke_aqc_w2_rx_xdp_xmit_via_redirect() -> TestResult {
+    let (nic, name) = published_nic("aqw2xx%d");
+    crate::netdev::aq_xdp_register(&nic);
+    let Some(ifindex) = narf_net::iface::ifindex_of(&name) else {
+        return TestResult::Fail("no ifindex");
+    };
+    let frame = eth_ipv4([0x02, 0, 0, 0, 0x77, 0x09], 64);
+    let (_, drops) = narf_net::bypass::classifier::xdp_tx_stats();
+    let no_ring = narf_net::bypass::classifier::xdp_redirect(ifindex, &frame);
+    let (_, drops_after) = narf_net::bypass::classifier::xdp_tx_stats();
+    let rings = with_rings(&nic);
+    let tail0 = nic.with_ring0(true, |r| r.sw_tail);
+    let sent = narf_net::bypass::classifier::xdp_redirect(ifindex, &frame);
+    let tail1 = nic.with_ring0(true, |r| r.sw_tail);
+    narf_net::bypass::classifier::unregister_xdp_device(&name);
+    narf_net::iface::set_link_state(&name, false);
+    let _ = narf_net::iface::unregister(&name);
+    if no_ring.is_err() || drops_after != drops + 1 {
+        return TestResult::Fail("a frame the driver could not take was not a counted drop");
+    }
+    if !rings {
+        return TestResult::Fail("TX ring setup failed");
+    }
+    if sent.is_err() || tail0.map(|t| t + 1) != tail1 {
+        return TestResult::Fail("aq_xdp_xmit did not put the frame on the TC-0 ring");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_w2_rx_xdp_xmit_via_redirect);
+
+/// `aq_xdp_run_prog` per frame: a ring without a program only builds the
+/// skb (no XDP counter); a multi-buffer frame under a single-buffer
+/// program is ABORTED; a linear one runs the program (PASS here).
+fn smoke_aqc_w2_rx_xdp_run_prog_per_ring() -> TestResult {
+    let (nic, name) = published_nic("aqw2xr%d");
+    if !with_rings(&nic) {
+        return TestResult::Fail("ring setup failed");
+    }
+    nic.lock().xdp_prog = Some(crate::nic::AqXdpProg { has_frags: false });
+    let bytes = eth_ipv4([0x02, 0, 0, 0, 0x77, 0x01], 100);
+    let mk = |ring_prog: bool, chain: bool| {
+        let mut f = frame_with(&bytes, RxMeta::default(), 0)?;
+        f.ring_idx = 0;
+        f.xdp = true;
+        f.xdp_prog = ring_prog;
+        if chain {
+            let page = crate::ring::AqPage::alloc(0)?;
+            page.write(0, &[0u8; 40]);
+            f.frags.push(crate::ring::AqRxFrag {
+                page,
+                off: 0,
+                len: 40,
+            });
+        }
+        Some(f)
+    };
+    let (Some(multi), Some(no_prog), Some(linear)) =
+        (mk(true, true), mk(false, false), mk(true, false))
+    else {
+        return TestResult::Fail("page alloc failed");
+    };
+    crate::netdev::aq_ndev_rx(&nic, alloc::vec![multi]);
+    let after_multi = nic.lock().aq_vec[0].rx[0].stats.rx;
+    crate::netdev::aq_ndev_rx(&nic, alloc::vec![no_prog]);
+    let after_none = nic.lock().aq_vec[0].rx[0].stats.rx;
+    crate::netdev::aq_ndev_rx(&nic, alloc::vec![linear]);
+    let after_linear = nic.lock().aq_vec[0].rx[0].stats.rx;
+    nic.lock().xdp_prog = None;
+    narf_net::iface::set_link_state(&name, false);
+    let _ = narf_net::iface::unregister(&name);
+    if after_multi.xdp_aborted != 1 || after_multi.xdp_pass != 0 {
+        return TestResult::Fail(
+            "a multi-buffer frame under a single-buffer program was not ABORTED",
+        );
+    }
+    if after_none.xdp_pass != 0 || after_none.xdp_aborted != 1 {
+        return TestResult::Fail("a ring without a program counted an XDP verdict");
+    }
+    if after_linear.xdp_pass != 1 {
+        return TestResult::Fail("a linear frame under the program was not PASS");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_w2_rx_xdp_run_prog_per_ring);
