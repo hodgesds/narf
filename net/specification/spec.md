@@ -449,8 +449,16 @@ auto-detached). `rtnl_xdp_attached(iface)` feeds `IFLA_XDP`; rtnetlink
 resolved through the syscall layer's `install_prog_fd_resolver`) and
 `RTM_NEWLINK` reports it (`rtnl_xdp_fill`). The `netdev` generic-netlink
 family (`netdev_genl`, id 0x1A, groups `mgmt` 40 / `page-pool` 41) answers
-`NETDEV_CMD_DEV_GET` do/dump (`netdev_nl_dev_fill`) and sends
-`NETDEV_CMD_DEV_CHANGE_NTF` when a driver's `xdp_features` appear.
+`NETDEV_CMD_DEV_GET` do/dump (`netdev_nl_dev_fill`), sends
+`DEV_ADD_NTF` / `DEV_DEL_NTF` from the netdev notifier and
+`DEV_CHANGE_NTF` when a driver's `xdp_features` change, answers
+`NAPI_GET` / `NAPI_SET` for the NAPI instances drivers register
+(`napi_add` / `napi_del` / `netif_napi_set_irq`, ids from `MIN_NAPI_ID`;
+the config is stored), `QUEUE_GET` for each running device's queues
+(`netif_queue_set_napi`, the `XSK` nest for a zero-copy socket), and
+`QSTATS_GET` / `PAGE_POOL_GET` / `PAGE_POOL_STATS_GET` for drivers without
+`netdev_stat_ops` or page pools; `BIND_RX` / `BIND_TX` / `QUEUE_CREATE`
+check their attributes and device, then refuse (`-EOPNOTSUPP`).
 
 **`xdp_buff` (`bypass::xdp_buff`).** `XdpBuff { hard, data, data_end, frags }`
 is `struct xdp_buff` over the driver's buffer (`hard.len()` = `frame_sz`, the

@@ -4,14 +4,27 @@
 //! `NETDEV_CMD_DEV_GET` (do and dump) reports each device's ifindex and
 //! `xdp_features` (`NETDEV_XDP_ACT_*`, what a native-XDP driver advertises
 //! through [`crate::bypass::classifier::XdpDevice::xdp_features`]), its XDP
-//! RX-metadata kfunc set and its XSK TX-metadata features (none in NARF:
-//! no driver has `xdp_metadata_ops` / `xsk_tx_metadata_ops`), and
+//! RX-metadata kfunc set (`xdp_metadata_ops`), its XSK TX-metadata features
+//! (none in NARF: no driver has `xsk_tx_metadata_ops`), and
 //! `xdp_zc_max_segs` for a device with `NETDEV_XDP_ACT_XSK_ZEROCOPY`
-//! (`netdev_nl_dev_fill`). The family's other commands (page pools,
-//! queues, NAPI instances, qstats, devmem bindings) are not registered, so
-//! generic netlink answers them `-EOPNOTSUPP`.
+//! (`netdev_nl_dev_fill`). `DEV_ADD_NTF` / `DEV_DEL_NTF` / `DEV_CHANGE_NTF`
+//! go to the `mgmt` group from the netdev notifier
+//! (`netdev_genl_netdevice_event`).
+//!
+//! `NETDEV_CMD_NAPI_GET` / `NAPI_SET` report and configure the NAPI
+//! instances drivers register ([`napi_add`], `netif_napi_add`);
+//! `NETDEV_CMD_QUEUE_GET` reports each running device's RX and TX queues
+//! with their NAPI ([`netif_queue_set_napi`]) and a bound AF_XDP zero-copy
+//! socket; `NETDEV_CMD_QSTATS_GET` and the page-pool commands answer for
+//! NARF's drivers, which have no `netdev_stat_ops` and no page pools; the
+//! devmem / queue-lease commands (`BIND_RX`, `BIND_TX`, `QUEUE_CREATE`) check
+//! their attributes and device, then refuse (`-EOPNOTSUPP`).
 
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::netlink_generic::{
     GenlFamily, GenlMulticastGroup, GenlOperation, GenlReply, RequestContext,
@@ -25,11 +38,66 @@ pub const NETDEV_FAMILY_NAME: &str = "netdev";
 /// `NETDEV_FAMILY_VERSION`.
 pub const NETDEV_FAMILY_VERSION: u8 = 1;
 
-/// `NETDEV_CMD_DEV_GET` .. `NETDEV_CMD_DEV_CHANGE_NTF`.
+/// `enum netdev_cmd` (`include/uapi/linux/netdev.h`).
 pub const NETDEV_CMD_DEV_GET: u8 = 1;
 pub const NETDEV_CMD_DEV_ADD_NTF: u8 = 2;
 pub const NETDEV_CMD_DEV_DEL_NTF: u8 = 3;
 pub const NETDEV_CMD_DEV_CHANGE_NTF: u8 = 4;
+pub const NETDEV_CMD_PAGE_POOL_GET: u8 = 5;
+pub const NETDEV_CMD_PAGE_POOL_ADD_NTF: u8 = 6;
+pub const NETDEV_CMD_PAGE_POOL_DEL_NTF: u8 = 7;
+pub const NETDEV_CMD_PAGE_POOL_CHANGE_NTF: u8 = 8;
+pub const NETDEV_CMD_PAGE_POOL_STATS_GET: u8 = 9;
+pub const NETDEV_CMD_QUEUE_GET: u8 = 10;
+pub const NETDEV_CMD_NAPI_GET: u8 = 11;
+pub const NETDEV_CMD_QSTATS_GET: u8 = 12;
+pub const NETDEV_CMD_BIND_RX: u8 = 13;
+pub const NETDEV_CMD_NAPI_SET: u8 = 14;
+pub const NETDEV_CMD_BIND_TX: u8 = 15;
+pub const NETDEV_CMD_QUEUE_CREATE: u8 = 16;
+
+/// `enum netdev_a_page_pool` / `_page_pool_stats`.
+pub const NETDEV_A_PAGE_POOL_ID: u16 = 1;
+pub const NETDEV_A_PAGE_POOL_STATS_INFO: u16 = 1;
+
+/// `enum netdev_a_napi`.
+pub const NETDEV_A_NAPI_IFINDEX: u16 = 1;
+pub const NETDEV_A_NAPI_ID: u16 = 2;
+pub const NETDEV_A_NAPI_IRQ: u16 = 3;
+pub const NETDEV_A_NAPI_PID: u16 = 4;
+pub const NETDEV_A_NAPI_DEFER_HARD_IRQS: u16 = 5;
+pub const NETDEV_A_NAPI_GRO_FLUSH_TIMEOUT: u16 = 6;
+pub const NETDEV_A_NAPI_IRQ_SUSPEND_TIMEOUT: u16 = 7;
+pub const NETDEV_A_NAPI_THREADED: u16 = 8;
+
+/// `enum netdev_a_queue`.
+pub const NETDEV_A_QUEUE_ID: u16 = 1;
+pub const NETDEV_A_QUEUE_IFINDEX: u16 = 2;
+pub const NETDEV_A_QUEUE_TYPE: u16 = 3;
+pub const NETDEV_A_QUEUE_NAPI_ID: u16 = 4;
+pub const NETDEV_A_QUEUE_DMABUF: u16 = 5;
+pub const NETDEV_A_QUEUE_IO_URING: u16 = 6;
+pub const NETDEV_A_QUEUE_XSK: u16 = 7;
+pub const NETDEV_A_QUEUE_LEASE: u16 = 8;
+
+/// `enum netdev_queue_type`.
+pub const NETDEV_QUEUE_TYPE_RX: u32 = 0;
+pub const NETDEV_QUEUE_TYPE_TX: u32 = 1;
+
+/// `enum netdev_a_qstats` (the keys) and `NETDEV_QSTATS_SCOPE_QUEUE`.
+pub const NETDEV_A_QSTATS_IFINDEX: u16 = 1;
+pub const NETDEV_A_QSTATS_SCOPE: u16 = 4;
+pub const NETDEV_QSTATS_SCOPE_QUEUE: u64 = 1;
+
+/// `enum netdev_a_dmabuf`.
+pub const NETDEV_A_DMABUF_IFINDEX: u16 = 1;
+pub const NETDEV_A_DMABUF_QUEUES: u16 = 2;
+pub const NETDEV_A_DMABUF_FD: u16 = 3;
+pub const NETDEV_A_DMABUF_ID: u16 = 4;
+pub const NETDEV_A_DMABUF_RX_PAGE_SIZE: u16 = 5;
+
+/// `NLA_F_NESTED`.
+const NLA_F_NESTED: u16 = 1 << 15;
 
 /// `enum netdev_a_dev`.
 pub const NETDEV_A_DEV_IFINDEX: u16 = 1;
@@ -47,17 +115,59 @@ pub const NETDEV_NLGRP_PAGE_POOL: u32 = 41;
 const GENL_CMD_CAP_DO: u32 = 1 << 1;
 const GENL_CMD_CAP_DUMP: u32 = 1 << 2;
 
+const ENOENT: i32 = 2;
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
 const ERANGE: i32 = 34;
 const EOPNOTSUPP: i32 = 95;
 
-/// `netdev_nl_ops`: `NETDEV_CMD_DEV_GET` has a do and a dump split op, which
-/// `CTRL_CMD_GETFAMILY` reports as one op with both capability bits.
-static NETDEV_OPS: &[GenlOperation] = &[GenlOperation {
-    command: NETDEV_CMD_DEV_GET,
-    flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
-}];
+const ADMIN: u32 = crate::netlink_generic::GENL_ADMIN_PERM;
+
+/// `netdev_nl_ops` (`netdev-genl-gen.c`): the do and dump split ops, as
+/// `CTRL_CMD_GETFAMILY` reports them; `BIND_RX`, `NAPI_SET`, `BIND_TX` and
+/// `QUEUE_CREATE` need `CAP_NET_ADMIN`.
+static NETDEV_OPS: &[GenlOperation] = &[
+    GenlOperation {
+        command: NETDEV_CMD_DEV_GET,
+        flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
+    },
+    GenlOperation {
+        command: NETDEV_CMD_PAGE_POOL_GET,
+        flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
+    },
+    GenlOperation {
+        command: NETDEV_CMD_PAGE_POOL_STATS_GET,
+        flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
+    },
+    GenlOperation {
+        command: NETDEV_CMD_QUEUE_GET,
+        flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
+    },
+    GenlOperation {
+        command: NETDEV_CMD_NAPI_GET,
+        flags: GENL_CMD_CAP_DO | GENL_CMD_CAP_DUMP,
+    },
+    GenlOperation {
+        command: NETDEV_CMD_QSTATS_GET,
+        flags: GENL_CMD_CAP_DUMP,
+    },
+    GenlOperation {
+        command: NETDEV_CMD_BIND_RX,
+        flags: GENL_CMD_CAP_DO | ADMIN,
+    },
+    GenlOperation {
+        command: NETDEV_CMD_NAPI_SET,
+        flags: GENL_CMD_CAP_DO | ADMIN,
+    },
+    GenlOperation {
+        command: NETDEV_CMD_BIND_TX,
+        flags: GENL_CMD_CAP_DO,
+    },
+    GenlOperation {
+        command: NETDEV_CMD_QUEUE_CREATE,
+        flags: GENL_CMD_CAP_DO | ADMIN,
+    },
+];
 
 /// `netdev_nl_mcgrps`.
 static NETDEV_GROUPS: &[GenlMulticastGroup] = &[
@@ -87,6 +197,8 @@ pub fn ensure_registered() {
         handler: unsupported,
     }) {
         let _ = crate::netlink_generic::register_context_handler(GENL_ID_NETDEV, handle);
+        // netdev_genl_init: register_netdevice_notifier(&netdev_genl_nb).
+        let _ = crate::netdev_notifier::register_netdevice_notifier(&NETDEV_GENL_NB);
     }
 }
 
@@ -188,19 +300,35 @@ fn find_attr(attrs: &[u8], kind: u16) -> Option<&[u8]> {
     None
 }
 
-/// `netdev_nl_dev_get_doit` / `netdev_nl_dev_get_dumpit`. The do needs
-/// `NETDEV_A_DEV_IFINDEX` (`GENL_REQ_ATTR_CHECK`: `-EINVAL`), a u32
-/// (`-EINVAL` for another length under strict validation) of at least 1
-/// (`NLA_POLICY_MIN`: `-ERANGE`), naming a device (`-ENODEV`).
+/// The family's ops ([`NETDEV_OPS`]); a command without one is
+/// `-EOPNOTSUPP`.
 pub(crate) fn handle(
     command: u8,
     attrs: &[u8],
     dump: bool,
     ctx: RequestContext<'_>,
 ) -> Result<Vec<GenlReply>, i32> {
-    if command != NETDEV_CMD_DEV_GET {
-        return Err(EOPNOTSUPP);
+    match command {
+        NETDEV_CMD_DEV_GET => dev_get(attrs, dump, ctx),
+        NETDEV_CMD_PAGE_POOL_GET | NETDEV_CMD_PAGE_POOL_STATS_GET => {
+            page_pool_get(command, attrs, dump)
+        }
+        NETDEV_CMD_QUEUE_GET => queue_get(attrs, dump, ctx.net_ns_id),
+        NETDEV_CMD_NAPI_GET => napi_get(attrs, dump, ctx.net_ns_id),
+        NETDEV_CMD_QSTATS_GET if dump => qstats_get(attrs, ctx.net_ns_id),
+        NETDEV_CMD_NAPI_SET if !dump => napi_set(attrs, ctx.net_ns_id),
+        NETDEV_CMD_BIND_RX | NETDEV_CMD_BIND_TX | NETDEV_CMD_QUEUE_CREATE if !dump => {
+            devmem(command, attrs, ctx.net_ns_id)
+        }
+        _ => Err(EOPNOTSUPP),
     }
+}
+
+/// `netdev_nl_dev_get_doit` / `netdev_nl_dev_get_dumpit`. The do needs
+/// `NETDEV_A_DEV_IFINDEX` (`GENL_REQ_ATTR_CHECK`: `-EINVAL`), a u32
+/// (`-EINVAL` for another length under strict validation) of at least 1
+/// (`NLA_POLICY_MIN`: `-ERANGE`), naming a device (`-ENODEV`).
+fn dev_get(attrs: &[u8], dump: bool, ctx: RequestContext<'_>) -> Result<Vec<GenlReply>, i32> {
     let devs = devices(ctx.net_ns_id);
     if dump {
         return Ok(devs
@@ -241,4 +369,456 @@ pub fn notify_xdp_feat_change(name: &str) {
             attrs: dev_fill(&info),
         },
     );
+}
+
+// ── NAPI instances (`netif_napi_add`, `napi_hash_add`) ──────────────
+
+/// `MIN_NAPI_ID`: ids below are sender-CPU hints (`NR_CPUS + 1`).
+pub const MIN_NAPI_ID: u32 = narf_lib::percpu::MAX_CPUS as u32 + 1;
+
+/// One NAPI instance as `netdev_nl_napi_fill_one` reports it, with its
+/// `napi_config` (`NETDEV_CMD_NAPI_SET`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NapiInfo {
+    pub napi_id: u32,
+    pub ifname: String,
+    /// `napi->irq` (`netif_napi_set_irq`); `None` is `-1`.
+    pub irq: Option<u32>,
+    /// `napi_get_threaded`.
+    pub threaded: u8,
+    pub defer_hard_irqs: u32,
+    pub gro_flush_timeout: u64,
+    pub irq_suspend_timeout: u64,
+}
+
+static NAPIS: IrqSafeSpinLock<Vec<NapiInfo>> = IrqSafeSpinLock::new(Vec::new());
+static NEXT_NAPI_ID: AtomicU32 = AtomicU32::new(MIN_NAPI_ID);
+
+/// `netif_napi_add` + `napi_hash_add` for a NAPI instance of `ifname`: its
+/// `napi_id` (from `MIN_NAPI_ID`, never reused while the counter lasts).
+/// Instances list newest first, as `netdev->napi_list` without an index.
+pub fn napi_add(ifname: &str) -> u32 {
+    let id = NEXT_NAPI_ID.fetch_add(1, Ordering::Relaxed);
+    NAPIS.lock().insert(
+        0,
+        NapiInfo {
+            napi_id: id,
+            ifname: String::from(ifname),
+            irq: None,
+            threaded: 0,
+            defer_hard_irqs: 0,
+            gro_flush_timeout: 0,
+            irq_suspend_timeout: 0,
+        },
+    );
+    id
+}
+
+/// `napi_hash_del` / `__netif_napi_del`.
+pub fn napi_del(napi_id: u32) {
+    NAPIS.lock().retain(|n| n.napi_id != napi_id);
+    QUEUE_NAPI.lock().retain(|q| q.3 != napi_id);
+}
+
+/// `netif_napi_set_irq`.
+pub fn netif_napi_set_irq(napi_id: u32, irq: Option<u32>) {
+    if let Some(n) = NAPIS.lock().iter_mut().find(|n| n.napi_id == napi_id) {
+        n.irq = irq;
+    }
+}
+
+/// A NAPI instance by id (`netdev_napi_by_id`).
+pub fn napi_by_id(napi_id: u32) -> Option<NapiInfo> {
+    NAPIS.lock().iter().find(|n| n.napi_id == napi_id).cloned()
+}
+
+/// `(ifname, queue type, queue index, napi id)` set by
+/// `netif_queue_set_napi`.
+static QUEUE_NAPI: IrqSafeSpinLock<Vec<(String, u32, u32, u32)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// `netif_queue_set_napi(dev, queue_index, type, napi)`; `None` clears it.
+pub fn netif_queue_set_napi(ifname: &str, queue: u32, qtype: u32, napi_id: Option<u32>) {
+    let mut g = QUEUE_NAPI.lock();
+    g.retain(|q| !(q.0 == ifname && q.1 == qtype && q.2 == queue));
+    if let Some(id) = napi_id {
+        g.push((String::from(ifname), qtype, queue, id));
+    }
+}
+
+fn queue_napi(ifname: &str, qtype: u32, queue: u32) -> Option<u32> {
+    QUEUE_NAPI
+        .lock()
+        .iter()
+        .find(|q| q.0 == ifname && q.1 == qtype && q.2 == queue)
+        .map(|q| q.3)
+}
+
+// ── attributes ──────────────────────────────────────────────────────
+
+fn put_u32(a: &mut Vec<u8>, t: u16, v: u32) {
+    push_nla(a, t, &v.to_ne_bytes());
+}
+
+/// `nla_put_uint`: a u32 when the value fits, else a u64.
+fn put_uint(a: &mut Vec<u8>, t: u16, v: u64) {
+    match u32::try_from(v) {
+        Ok(v) => push_nla(a, t, &v.to_ne_bytes()),
+        Err(_) => push_nla(a, t, &v.to_ne_bytes()),
+    }
+}
+
+/// An `NLA_U32` attribute: `-EINVAL` for another length.
+fn attr_u32(attrs: &[u8], t: u16) -> Result<Option<u32>, i32> {
+    match find_attr(attrs, t) {
+        None => Ok(None),
+        Some(raw) => Ok(Some(u32::from_ne_bytes(
+            raw.try_into().map_err(|_| EINVAL)?,
+        ))),
+    }
+}
+
+/// An `NLA_UINT` attribute (4 or 8 bytes).
+fn attr_uint(attrs: &[u8], t: u16) -> Result<Option<u64>, i32> {
+    match find_attr(attrs, t) {
+        None => Ok(None),
+        Some(raw) => match raw.len() {
+            4 => Ok(Some(u64::from(u32::from_ne_bytes(
+                raw.try_into().unwrap_or([0; 4]),
+            )))),
+            8 => Ok(Some(u64::from_ne_bytes(raw.try_into().unwrap_or([0; 8])))),
+            _ => Err(EINVAL),
+        },
+    }
+}
+
+fn reply(command: u8, attrs: Vec<u8>) -> GenlReply {
+    GenlReply { command, attrs }
+}
+
+/// The device `ifindex` names in `net_ns_id` (`netdev_get_by_index`).
+fn device(net_ns_id: u64, ifindex: u32) -> Option<crate::iface::NetIfaceSnapshot> {
+    crate::iface::snapshot_all_in(net_ns_id)
+        .into_iter()
+        .find(|d| d.ifindex == ifindex)
+}
+
+// ── NETDEV_CMD_NAPI_GET / NAPI_SET ──────────────────────────────────
+
+/// `netdev_nl_napi_fill_one`: nothing for a device that is not up
+/// (`napi->dev->up`); else id, ifindex, the IRQ when set, threaded, the PID
+/// of a threaded instance (none: NARF's NAPI threads are not tasks a PID
+/// names), defer-hard-irqs, irq-suspend-timeout, gro-flush-timeout.
+fn napi_fill(n: &NapiInfo) -> Option<Vec<u8>> {
+    let dev = crate::iface::lookup(&n.ifname)?;
+    if !dev.link_up {
+        return None;
+    }
+    let mut a = Vec::new();
+    put_u32(&mut a, NETDEV_A_NAPI_ID, n.napi_id);
+    put_u32(&mut a, NETDEV_A_NAPI_IFINDEX, dev.ifindex);
+    if let Some(irq) = n.irq {
+        put_u32(&mut a, NETDEV_A_NAPI_IRQ, irq);
+    }
+    put_uint(&mut a, NETDEV_A_NAPI_THREADED, u64::from(n.threaded));
+    push_nla(
+        &mut a,
+        NETDEV_A_NAPI_DEFER_HARD_IRQS,
+        &(n.defer_hard_irqs as i32).to_ne_bytes(),
+    );
+    put_uint(
+        &mut a,
+        NETDEV_A_NAPI_IRQ_SUSPEND_TIMEOUT,
+        n.irq_suspend_timeout,
+    );
+    put_uint(&mut a, NETDEV_A_NAPI_GRO_FLUSH_TIMEOUT, n.gro_flush_timeout);
+    Some(a)
+}
+
+/// `netdev_nl_napi_get_doit` / `_dumpit`: the do needs `NETDEV_A_NAPI_ID`
+/// (`-EINVAL`) naming an instance in the namespace (`-ENOENT`); the dump
+/// lists every device's instances, or one device's with
+/// `NETDEV_A_NAPI_IFINDEX` (`-ENODEV` for none).
+fn napi_get(attrs: &[u8], dump: bool, net_ns_id: u64) -> Result<Vec<GenlReply>, i32> {
+    let napis = NAPIS.lock().clone();
+    let in_ns =
+        |n: &NapiInfo| crate::iface::lookup(&n.ifname).is_some_and(|d| d.net_ns_id == net_ns_id);
+    if !dump {
+        let id = attr_u32(attrs, NETDEV_A_NAPI_ID)?.ok_or(EINVAL)?;
+        let n = napis
+            .iter()
+            .find(|n| n.napi_id == id && in_ns(n))
+            .ok_or(ENOENT)?;
+        // A NAPI of a device that is down fills nothing.
+        return Ok(napi_fill(n)
+            .map(|a| alloc::vec![reply(NETDEV_CMD_NAPI_GET, a)])
+            .unwrap_or_default());
+    }
+    let filter = attr_u32(attrs, NETDEV_A_NAPI_IFINDEX)?;
+    let only = match filter {
+        Some(i) => Some(device(net_ns_id, i).ok_or(ENODEV)?.name),
+        None => None,
+    };
+    let mut devs = crate::iface::snapshot_all_in(net_ns_id);
+    devs.sort_by_key(|d| d.ifindex);
+    let mut out = Vec::new();
+    for d in devs {
+        if only.as_ref().is_some_and(|o| *o != d.name) {
+            continue;
+        }
+        for n in napis.iter().filter(|n| n.ifname == d.name) {
+            if let Some(a) = napi_fill(n) {
+                out.push(reply(NETDEV_CMD_NAPI_GET, a));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `netdev_nl_napi_set_doit` → `netdev_nl_napi_set_config`: `-EINVAL`
+/// without `NETDEV_A_NAPI_ID`, `-ENOENT` for no such instance; threaded
+/// (`NLA_POLICY_MAX(NLA_UINT, 2)`), defer-hard-irqs (`0..=S32_MAX`),
+/// irq-suspend-timeout and gro-flush-timeout are stored in the instance's
+/// config.
+fn napi_set(attrs: &[u8], net_ns_id: u64) -> Result<Vec<GenlReply>, i32> {
+    let id = attr_u32(attrs, NETDEV_A_NAPI_ID)?.ok_or(EINVAL)?;
+    let threaded = attr_uint(attrs, NETDEV_A_NAPI_THREADED)?;
+    if threaded.is_some_and(|t| t > 2) {
+        return Err(EINVAL);
+    }
+    let defer = attr_u32(attrs, NETDEV_A_NAPI_DEFER_HARD_IRQS)?;
+    if defer.is_some_and(|d| d > i32::MAX as u32) {
+        return Err(ERANGE);
+    }
+    let suspend = attr_uint(attrs, NETDEV_A_NAPI_IRQ_SUSPEND_TIMEOUT)?;
+    let gro = attr_uint(attrs, NETDEV_A_NAPI_GRO_FLUSH_TIMEOUT)?;
+    let mut g = NAPIS.lock();
+    let n = g
+        .iter_mut()
+        .find(|n| {
+            n.napi_id == id
+                && crate::iface::lookup(&n.ifname).is_some_and(|d| d.net_ns_id == net_ns_id)
+        })
+        .ok_or(ENOENT)?;
+    if let Some(t) = threaded {
+        n.threaded = t as u8;
+    }
+    if let Some(d) = defer {
+        n.defer_hard_irqs = d;
+    }
+    if let Some(s) = suspend {
+        n.irq_suspend_timeout = s;
+    }
+    if let Some(t) = gro {
+        n.gro_flush_timeout = t;
+    }
+    Ok(Vec::new())
+}
+
+// ── NETDEV_CMD_QUEUE_GET ────────────────────────────────────────────
+
+/// `netdev_nl_queue_fill_one`: id, type, ifindex, the queue's NAPI id
+/// (`netif_queue_set_napi`), and an empty `NETDEV_A_QUEUE_XSK` nest for a
+/// queue an AF_XDP zero-copy socket is bound to (`rxq->pool` / `txq->pool`).
+fn queue_fill(d: &crate::iface::NetIfaceSnapshot, q: u32, qtype: u32) -> Vec<u8> {
+    let mut a = Vec::new();
+    put_u32(&mut a, NETDEV_A_QUEUE_ID, q);
+    put_u32(&mut a, NETDEV_A_QUEUE_TYPE, qtype);
+    put_u32(&mut a, NETDEV_A_QUEUE_IFINDEX, d.ifindex);
+    if let Some(id) = queue_napi(&d.name, qtype, q) {
+        put_u32(&mut a, NETDEV_A_QUEUE_NAPI_ID, id);
+    }
+    if crate::bypass::classifier::native_queue_bound(&d.name, q) {
+        // nla_put_empty_nest.
+        push_nla(&mut a, NETDEV_A_QUEUE_XSK | NLA_F_NESTED, &[]);
+    }
+    a
+}
+
+/// The device's queue counts (`real_num_rx_queues`, `real_num_tx_queues`:
+/// NARF's NICs have combined channels).
+fn queue_counts(d: &crate::iface::NetIfaceSnapshot) -> (u32, u32) {
+    let n = u32::from(crate::rps::real_num_rx_queues(&d.name));
+    (n, n)
+}
+
+/// `netdev_nl_queue_get_doit` / `_dumpit`: the do needs the queue id, type
+/// and ifindex (`-EINVAL`), a device (`-ENODEV`) that is running and a
+/// queue below its real count (`netdev_nl_queue_validate`: `-EINVAL`); the
+/// dump lists each running device's RX then TX queues, or one device's
+/// with `NETDEV_A_QUEUE_IFINDEX`.
+fn queue_get(attrs: &[u8], dump: bool, net_ns_id: u64) -> Result<Vec<GenlReply>, i32> {
+    if !dump {
+        let q = attr_u32(attrs, NETDEV_A_QUEUE_ID)?.ok_or(EINVAL)?;
+        let qtype = attr_u32(attrs, NETDEV_A_QUEUE_TYPE)?.ok_or(EINVAL)?;
+        let ifindex = attr_u32(attrs, NETDEV_A_QUEUE_IFINDEX)?.ok_or(EINVAL)?;
+        if qtype > NETDEV_QUEUE_TYPE_TX {
+            return Err(EINVAL);
+        }
+        let d = device(net_ns_id, ifindex).ok_or(ENODEV)?;
+        if !d.link_up {
+            return Err(ENOENT);
+        }
+        let (rx, tx) = queue_counts(&d);
+        let max = if qtype == NETDEV_QUEUE_TYPE_RX {
+            rx
+        } else {
+            tx
+        };
+        if q >= max {
+            return Err(EINVAL);
+        }
+        return Ok(alloc::vec![reply(
+            NETDEV_CMD_QUEUE_GET,
+            queue_fill(&d, q, qtype)
+        )]);
+    }
+    let filter = attr_u32(attrs, NETDEV_A_QUEUE_IFINDEX)?;
+    let mut devs = crate::iface::snapshot_all_in(net_ns_id);
+    if let Some(i) = filter {
+        devs.retain(|d| d.ifindex == i);
+        if devs.is_empty() {
+            return Err(ENODEV);
+        }
+    }
+    devs.sort_by_key(|d| d.ifindex);
+    let mut out = Vec::new();
+    for d in devs.iter().filter(|d| d.link_up) {
+        let (rx, tx) = queue_counts(d);
+        for q in 0..rx {
+            out.push(reply(
+                NETDEV_CMD_QUEUE_GET,
+                queue_fill(d, q, NETDEV_QUEUE_TYPE_RX),
+            ));
+        }
+        for q in 0..tx {
+            out.push(reply(
+                NETDEV_CMD_QUEUE_GET,
+                queue_fill(d, q, NETDEV_QUEUE_TYPE_TX),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+// ── QSTATS, page pools, devmem ──────────────────────────────────────
+
+/// `netdev_nl_qstats_get_dumpit`: `NETDEV_A_QSTATS_SCOPE` past
+/// `NETDEV_QSTATS_SCOPE_QUEUE` is `-EINVAL` (`NLA_POLICY_MASK`), an unknown
+/// `NETDEV_A_QSTATS_IFINDEX` `-ENODEV`; a device without `netdev_stat_ops`
+/// contributes nothing, and no NARF driver has them.
+fn qstats_get(attrs: &[u8], net_ns_id: u64) -> Result<Vec<GenlReply>, i32> {
+    if attr_uint(attrs, NETDEV_A_QSTATS_SCOPE)?.is_some_and(|s| s & !NETDEV_QSTATS_SCOPE_QUEUE != 0)
+    {
+        return Err(EINVAL);
+    }
+    if let Some(i) = attr_u32(attrs, NETDEV_A_QSTATS_IFINDEX)? {
+        device(net_ns_id, i).ok_or(ENODEV)?;
+    }
+    Ok(Vec::new())
+}
+
+/// `netdev_nl_page_pool_get_doit` / `_dumpit` and the stats ones: NARF's
+/// drivers keep no page pools (`page_pool_create`), so a do with an id is
+/// `-ENOENT` (`-EINVAL` without one) and a dump is empty.
+fn page_pool_get(command: u8, attrs: &[u8], dump: bool) -> Result<Vec<GenlReply>, i32> {
+    if dump {
+        return Ok(Vec::new());
+    }
+    let key = if command == NETDEV_CMD_PAGE_POOL_GET {
+        NETDEV_A_PAGE_POOL_ID
+    } else {
+        NETDEV_A_PAGE_POOL_STATS_INFO
+    };
+    find_attr(attrs, key).ok_or(EINVAL)?;
+    Err(ENOENT)
+}
+
+/// `netdev_nl_bind_rx_doit` / `_bind_tx_doit` / `_queue_create_doit`: the
+/// required attributes (`-EINVAL`), the device (`-ENODEV`), then devmem /
+/// queue leasing, which needs `queue_mgmt_ops` / `netmem_tx` no NARF driver
+/// has (`-EOPNOTSUPP`).
+fn devmem(command: u8, attrs: &[u8], net_ns_id: u64) -> Result<Vec<GenlReply>, i32> {
+    let ifindex = match command {
+        NETDEV_CMD_BIND_RX => {
+            let i = attr_u32(attrs, NETDEV_A_DEV_IFINDEX)?.ok_or(EINVAL)?;
+            find_attr(attrs, NETDEV_A_DMABUF_FD).ok_or(EINVAL)?;
+            find_attr(attrs, NETDEV_A_DMABUF_QUEUES).ok_or(EINVAL)?;
+            if let Some(sz) = attr_u32(attrs, NETDEV_A_DMABUF_RX_PAGE_SIZE)? {
+                if !sz.is_power_of_two() {
+                    return Err(EINVAL);
+                }
+            }
+            i
+        }
+        NETDEV_CMD_BIND_TX => {
+            let i = attr_u32(attrs, NETDEV_A_DEV_IFINDEX)?.ok_or(EINVAL)?;
+            find_attr(attrs, NETDEV_A_DMABUF_FD).ok_or(EINVAL)?;
+            i
+        }
+        _ => {
+            let i = attr_u32(attrs, NETDEV_A_QUEUE_IFINDEX)?.ok_or(EINVAL)?;
+            let qtype = attr_u32(attrs, NETDEV_A_QUEUE_TYPE)?.ok_or(EINVAL)?;
+            find_attr(attrs, NETDEV_A_QUEUE_LEASE).ok_or(EINVAL)?;
+            if qtype != NETDEV_QUEUE_TYPE_RX {
+                return Err(EINVAL);
+            }
+            i
+        }
+    };
+    device(net_ns_id, ifindex).ok_or(ENODEV)?;
+    Err(EOPNOTSUPP)
+}
+
+// ── DEV_ADD_NTF / DEV_DEL_NTF (`netdev_genl_netdevice_event`) ───────
+
+fn notify(dev: &crate::iface::NetIfaceSnapshot, command: u8) {
+    let info = dev_info(&dev.name, dev.ifindex);
+    crate::netlink_generic::publish_event(
+        GENL_ID_NETDEV,
+        NETDEV_NLGRP_MGMT,
+        dev.net_ns_id,
+        GenlReply {
+            command,
+            attrs: dev_fill(&info),
+        },
+    );
+}
+
+/// `netdev_genl_netdevice_event`: `NETDEV_REGISTER` is `DEV_ADD_NTF`,
+/// `NETDEV_UNREGISTER` `DEV_DEL_NTF` (and the device's NAPI instances go),
+/// `NETDEV_XDP_FEAT_CHANGE` `DEV_CHANGE_NTF`, to the `mgmt` group.
+fn netdevice_event(event: u32, info: &crate::netdev_notifier::NetdevNotifierInfo<'_>) -> i32 {
+    use crate::netdev_notifier::{NETDEV_REGISTER, NETDEV_UNREGISTER, NETDEV_XDP_FEAT_CHANGE};
+    match event {
+        NETDEV_REGISTER => notify(info.dev, NETDEV_CMD_DEV_ADD_NTF),
+        NETDEV_UNREGISTER => {
+            notify(info.dev, NETDEV_CMD_DEV_DEL_NTF);
+            let name = info.dev.name.clone();
+            let gone: Vec<u32> = NAPIS
+                .lock()
+                .iter()
+                .filter(|n| n.ifname == name)
+                .map(|n| n.napi_id)
+                .collect();
+            for id in gone {
+                napi_del(id);
+            }
+        }
+        NETDEV_XDP_FEAT_CHANGE => notify(info.dev, NETDEV_CMD_DEV_CHANGE_NTF),
+        _ => {}
+    }
+    crate::netdev_notifier::NOTIFY_OK
+}
+
+static NETDEV_GENL_NB: crate::netdev_notifier::NotifierBlock =
+    crate::netdev_notifier::NotifierBlock {
+        notifier_call: netdevice_event,
+        priority: 0,
+    };
+
+/// Test-only: forget the NAPI instances and queue mappings.
+#[doc(hidden)]
+pub fn __reset_for_test() {
+    NAPIS.lock().clear();
+    QUEUE_NAPI.lock().clear();
 }

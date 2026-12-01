@@ -158,6 +158,15 @@ pub fn reserve_native(
     native.push((String::from(iface), queue, socket));
     Ok(())
 }
+/// Whether an AF_XDP zero-copy socket holds queue `queue` of `iface`
+/// (`rxq->pool` / `txq->pool`).
+pub fn native_queue_bound(iface: &str, queue: u32) -> bool {
+    NATIVE_QUEUES
+        .lock()
+        .iter()
+        .any(|(n, q, s)| n == iface && *q == queue && !s.is_closed())
+}
+
 pub fn release_native(iface: &str, queue: u32) {
     NATIVE_QUEUES
         .lock()
