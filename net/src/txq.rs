@@ -1278,8 +1278,8 @@ pub fn __set_tx_action_inline_for_test(on: bool) {
 #[cfg(any(test, feature = "kernel-test"))]
 pub fn __net_tx_action_for_test() -> usize {
     let mut ran = 0;
-    for cpu in 0..MAX_CPUS {
-        ran += OUTPUT_QUEUES[cpu].list.lock().len();
+    for (cpu, queue) in OUTPUT_QUEUES.iter().enumerate().take(MAX_CPUS) {
+        ran += queue.list.lock().len();
         net_tx_action(cpu);
     }
     ran

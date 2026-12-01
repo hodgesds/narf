@@ -100,6 +100,8 @@ enum MrpEvent {
 
 /// `enum mrp_tx_action`.
 #[derive(Clone, Copy, PartialEq, Eq)]
+// The names are Linux's `MRP_TX_ACTION_S_*` table entries.
+#[allow(clippy::enum_variant_names)]
 enum TxAction {
     SNew,
     SJoinIn,

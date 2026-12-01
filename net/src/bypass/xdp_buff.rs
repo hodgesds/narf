@@ -85,20 +85,15 @@ pub const XDP_RSS_TYPE_L4_IPV6_TCP_EX: u32 = XDP_RSS_TYPE_L4_IPV6_TCP | XDP_RSS_
 pub const XDP_RSS_TYPE_L4_IPV6_UDP_EX: u32 = XDP_RSS_TYPE_L4_IPV6_UDP | XDP_RSS_L3_DYNHDR;
 
 /// One `xdp_metadata_ops` answer for a frame.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum XdpMetaVal<T> {
     /// The driver has no such op: the kfunc's default, `-EOPNOTSUPP`.
+    #[default]
     Unsupported,
     /// The op ran and found nothing for this frame: `-ENODATA`.
     NoData,
     /// The op's result.
     Value(T),
-}
-
-impl<T> Default for XdpMetaVal<T> {
-    fn default() -> Self {
-        XdpMetaVal::Unsupported
-    }
 }
 
 impl<T: Copy> XdpMetaVal<T> {

@@ -3286,7 +3286,7 @@ impl NetIfaceSnapshot {
             // "Retest nolock_qdisc_is_empty() within the protection of
             // q->seqlock to protect from racing with requeuing."
             if !txq.nolock_qdisc_is_empty() {
-                let rc = self.qdisc_enqueue(&txq, q, skb, len, |f| qdisc_skb(f));
+                let rc = self.qdisc_enqueue(&txq, q, skb, len, qdisc_skb);
                 txq.qdisc_run_locked(Some(self));
                 txq.qdisc_run_end();
                 return rc;
@@ -3330,7 +3330,7 @@ impl NetIfaceSnapshot {
             txq.qdisc_run_end();
             return rc;
         }
-        let rc = self.qdisc_enqueue(&txq, q, skb, len, |f| qdisc_skb(f));
+        let rc = self.qdisc_enqueue(&txq, q, skb, len, qdisc_skb);
         txq.qdisc_run_on(self);
         rc
     }
@@ -3355,23 +3355,24 @@ impl NetIfaceSnapshot {
                     }
                     Err(crate::txq::TxRefusal::Dropped) => (false, None),
                 },
-                TxSkb::Owned(frame) => match {
+                TxSkb::Owned(frame) => {
                     // The driver's `skb_tx_timestamp`, for one that did not
                     // make it.
                     let tstamp = frame.tx_tstamp().cloned();
-                    driver
+                    let sent = driver
                         .try_xmit_requeue(q, frame, meta)
-                        .inspect(|()| tstamp.iter().for_each(|t| t.tx_handed_off()))
-                } {
-                    Ok(()) => (true, None),
-                    Err((crate::txq::TxRefusal::Busy, Some(frame))) => (false, Some(frame)),
-                    Err((_, frame)) => {
-                        if let Some(frame) = frame {
-                            self.tx_return(frame);
+                        .inspect(|()| tstamp.iter().for_each(|t| t.tx_handed_off()));
+                    match sent {
+                        Ok(()) => (true, None),
+                        Err((crate::txq::TxRefusal::Busy, Some(frame))) => (false, Some(frame)),
+                        Err((_, frame)) => {
+                            if let Some(frame) = frame {
+                                self.tx_return(frame);
+                            }
+                            (false, None)
                         }
-                        (false, None)
                     }
-                },
+                }
             }
         } else {
             match skb {

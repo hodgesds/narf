@@ -2012,6 +2012,13 @@ fn fanout_demux_rollover(
     idx
 }
 
+/// A fanout group's members and its classic / eBPF demux programs.
+type FanoutView = (
+    Vec<Arc<PacketSock>>,
+    Option<Arc<cbpf::Program>>,
+    Option<Arc<dyn SkFilterProg>>,
+);
+
 /// `packet_rcv_fanout`: pick one member of `f` for the frame and run its
 /// `packet_rcv`.
 fn packet_rcv_fanout(
@@ -2021,11 +2028,7 @@ fn packet_rcv_fanout(
     hook_dev: u32,
     skb: &Skb<'_>,
 ) {
-    let (arr, prog, ebpf): (
-        Vec<Arc<PacketSock>>,
-        Option<Arc<cbpf::Program>>,
-        Option<Arc<dyn SkFilterProg>>,
-    ) = {
+    let (arr, prog, ebpf): FanoutView = {
         let st = f.state.lock();
         (
             st.arr.iter().filter_map(Weak::upgrade).collect(),

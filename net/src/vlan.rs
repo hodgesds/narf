@@ -1840,7 +1840,9 @@ const VLAN_NAME_TYPE_STR: [&str; 4] = [
 /// The hooks that add and remove `/proc/net/vlan/<dev>`
 /// (`vlan_proc_add_dev` / `vlan_proc_rem_dev`); the procfs owner installs
 /// them ([`install_proc_hooks`]).
-static PROC_HOOKS: IrqSafeSpinLock<Option<(fn(&str), fn(&str))>> = IrqSafeSpinLock::new(None);
+/// `(register, unregister)` for a VLAN device's `/proc/net/vlan/<dev>` file.
+type ProcHooks = (fn(&str), fn(&str));
+static PROC_HOOKS: IrqSafeSpinLock<Option<ProcHooks>> = IrqSafeSpinLock::new(None);
 
 /// Install the `/proc/net/vlan/<dev>` add / remove hooks, and add the
 /// files of the VLAN devices that already exist.

@@ -1021,7 +1021,7 @@ fn its_populate_rdist_walks_every_region() -> TestResult {
     let frames = [
         (0x1000_0000u64, (0x1u64 << 32) | c::GICR_TYPER_LAST),
         (0x2000_0000, 0x100u64 << 32),
-        (0x2002_0000, (0x0u64 << 32) | c::GICR_TYPER_LAST),
+        (0x2002_0000, c::GICR_TYPER_LAST),
     ];
     let read = |pa: u64| frames.iter().find(|f| f.0 == pa).map(|f| f.1);
     let regions = [(0x1000_0000, 0x2_0000), (0x2000_0000, 0x4_0000)];

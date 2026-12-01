@@ -1264,7 +1264,7 @@ fn vlan_filter_info(dev: &MacsecDev, proto: u16, push: bool) -> Result<()> {
     } else {
         NETIF_F_HW_VLAN_STAG_FILTER
     };
-    if !crate::iface::active_features(&dev.name).is_some_and(|a| a & bit != 0) {
+    if crate::iface::active_features(&dev.name).is_none_or(|a| a & bit == 0) {
         return Ok(());
     }
     crate::iface::vlan_filter_sync(&dev.name, proto, push)

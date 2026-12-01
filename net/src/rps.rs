@@ -1216,11 +1216,14 @@ pub fn softnet_stat(cpu: usize) -> (u64, u64, u64) {
 pub fn render_softnet_stat() -> String {
     use core::fmt::Write as _;
     let mut out = String::new();
-    for cpu in 0..(nr_cpu_ids() as usize).min(MAX_CPUS) {
+    for (cpu, b) in BACKLOGS
+        .iter()
+        .enumerate()
+        .take((nr_cpu_ids() as usize).min(MAX_CPUS))
+    {
         if !cpu_online(cpu as u32) {
             continue;
         }
-        let b = &BACKLOGS[cpu];
         let input = b.queue.lock().len() as u32;
         let process = 0u32;
         let flow_limit = b.flow_limit.lock().as_ref().map_or(0, |fl| fl.count);

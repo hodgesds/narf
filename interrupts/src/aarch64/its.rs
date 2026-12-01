@@ -415,7 +415,10 @@ unsafe fn acpi_tables(rsdp: PhysAddr, fw: &mut GicFirmware) {
 /// regions, explicit stride and the ACPI GICC frames, for
 /// `gic::populate_rdist`. `None` before discovery or when firmware described
 /// no redistributor.
-pub(crate) fn firmware_rdists() -> Option<(Vec<(u64, u64)>, Option<u64>, Vec<(u32, u64)>)> {
+/// `(regions, stride, (affinity, base) per GICC)` from firmware.
+pub(crate) type FirmwareRdists = (Vec<(u64, u64)>, Option<u64>, Vec<(u32, u64)>);
+
+pub(crate) fn firmware_rdists() -> Option<FirmwareRdists> {
     match FIRMWARE.lock().as_ref() {
         Some(fw) if !fw.rd_regions.is_empty() || !fw.gicc_rd.is_empty() => {
             Some((fw.rd_regions.clone(), fw.rd_stride, fw.gicc_rd.clone()))

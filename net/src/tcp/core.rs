@@ -2677,15 +2677,15 @@ pub fn recv_errno(id: u32, buf: &mut [u8]) -> Result<usize, i32> {
     recv_errno_flags(id, buf, false, None)
 }
 
+/// Bytes read and, when the socket asked for it, the segment's
+/// `(software ns, hardware ns)` receive stamp.
+pub type RecvTstamp = (usize, Option<(i64, Option<u64>)>);
+
 /// [`recv_errno`] / [`recv_peek_errno`] that also returns the receive
 /// timestamps of the last segment the read copied from
 /// (`tcp_update_recv_tstamps`: `skb->tstamp` and the hardware stamp), for
 /// `tcp_recv_timestamp`.
-pub fn recv_errno_tstamp(
-    id: u32,
-    buf: &mut [u8],
-    peek: bool,
-) -> Result<(usize, Option<(i64, Option<u64>)>), i32> {
+pub fn recv_errno_tstamp(id: u32, buf: &mut [u8], peek: bool) -> Result<RecvTstamp, i32> {
     let mut stamp = None;
     let n = recv_errno_flags(id, buf, peek, Some(&mut stamp))?;
     Ok((n, stamp))

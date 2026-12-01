@@ -3244,6 +3244,10 @@ pub fn build_replies_with_options_in(
     build_replies_and_notifications_in(net_ns_id, datagram, admin, options).map(|(r, _)| r)
 }
 
+/// The unicast replies and the `(multicast group, message)` notifications
+/// a request produced.
+pub type RepliesAndNotifications = (Vec<Vec<u8>>, Vec<(u32, Vec<u8>)>);
+
 /// [`build_replies_with_options_in`] together with the multicast
 /// notifications of the mutations that succeeded, as
 /// `(legacy group mask, message)` in request order. A link mutation's
@@ -3258,7 +3262,7 @@ pub fn build_replies_and_notifications_in(
     datagram: &[u8],
     admin: Option<&crate::AdminHandle>,
     options: ReplyOptions,
-) -> Result<(Vec<Vec<u8>>, Vec<(u32, Vec<u8>)>), ()> {
+) -> Result<RepliesAndNotifications, ()> {
     let admin = admin.filter(|admin| admin.net_ns_id() == Ok(net_ns_id));
     let mut offset = 0usize;
     let mut replies = Vec::new();
