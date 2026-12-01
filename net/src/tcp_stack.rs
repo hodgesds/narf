@@ -642,16 +642,20 @@ fn rx_handler_with(
 /// (`deliver_ptype_list_skb` reaching `arp_rcv` / `ip_rcv` / `ipv6_rcv`)
 /// for a frame the receive core finished with (software GRO ran before it,
 /// in [`crate::gro::napi_gro_receive`]). `iface_name` is the ingress the
-/// handlers see.
+/// handlers see; `otherhost` that the frame is `PACKET_OTHERHOST` (by its
+/// destination MAC or `check_vlan_id`).
 pub(crate) fn l3_receive(
     iface_name: Option<&str>,
     net_ns_id: u64,
     skb: &crate::rx_core::RxSkb<'_>,
+    otherhost: bool,
 ) {
-    // `check_vlan_id` made it `PACKET_OTHERHOST`: `ip_rcv_core` and
-    // `ipv6_rcv` drop it and count `rx_otherhost_dropped`
-    // (`dev_core_stats_rx_otherhost_dropped_inc`); `arp_rcv` drops it.
-    if skb.vlan_otherhost {
+    // "When the interface is in promisc. mode, drop all the crap that it
+    // receives, do not try to analyse it": `ip_rcv_core` and `ipv6_rcv`
+    // drop a `PACKET_OTHERHOST` frame and count `rx_otherhost_dropped`
+    // (`dev_core_stats_rx_otherhost_dropped_inc`); `arp_rcv` drops it
+    // silently. The packet taps already saw it.
+    if otherhost {
         if matches!(skb.protocol, ETHERTYPE_IPV4 | ETHERTYPE_IPV6) {
             if let Some(name) = iface_name {
                 iface::note_rx_otherhost_dropped(name, 1);

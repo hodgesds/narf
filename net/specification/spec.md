@@ -2061,10 +2061,12 @@ and the recorded queue. In Linux's order:
 - The protocol-specific hooks (`raw_sock::deliver_ptype_base(dev, orig,
   skb)`: unbound hooks, hooks bound to `orig_dev` and to `skb->dev`;
   `PACKET_ORIGDEV` reports `orig_dev` as `sll_ifindex`).
-- `tcp_stack::l3_receive`: a VLAN `PACKET_OTHERHOST` frame is dropped by
-  ARP, IPv4 and IPv6, the latter two counting `rx_otherhost_dropped`
-  (`iface::note_rx_otherhost_dropped`); a destination MAC other than the
-  device's own is not checked by NARF's L3 (unchanged). Then the
+- `tcp_stack::l3_receive`: a `PACKET_OTHERHOST` frame — from
+  `check_vlan_id`, or from `eth_type_trans` (a unicast destination other
+  than the address of the device it is delivered on; a legacy unnamed
+  ingress and `lo` are not checked) — is dropped by ARP, IPv4 and IPv6,
+  the latter two counting `rx_otherhost_dropped`
+  (`iface::note_rx_otherhost_dropped`), after the taps saw it. Then the
   protocol handler for `protocol` over `frame[net_off..]`.
 
 ### Receive packet / flow steering (`rps`)

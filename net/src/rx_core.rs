@@ -16,7 +16,8 @@
 //! 3. runs the `ptype_all` taps (AF_PACKET `ETH_P_ALL` sockets);
 //! 4. resolves a tag that no VLAN device claims (`check_vlan_id`): a
 //!    non-zero VID makes the frame `PACKET_OTHERHOST`, which `ip_rcv_core`,
-//!    `ipv6_rcv` and `arp_rcv` drop; a priority tag (VID 0) is cleared and,
+//!    `ipv6_rcv` and `arp_rcv` drop (as they drop a frame `eth_type_trans`
+//!    found addressed to another host); a priority tag (VID 0) is cleared and,
 //!    when another tag follows, that one is examined in turn, at most
 //!    `VLAN_MAX_DEPTH` deep;
 //! 5. delivers to the protocol-specific hooks (`ptype_base` and the
@@ -61,9 +62,8 @@ pub struct RxSkb<'a> {
     /// `skb_record_rx_queue`; `None` when not recorded.
     pub queue: Option<u16>,
     /// `check_vlan_id` found a tag with a non-zero VID that no VLAN device
-    /// claimed: `PACKET_OTHERHOST` from the VLAN layer. Only this mark
-    /// drops the frame in the protocol handlers; a destination MAC that is
-    /// not the device's own does not (NARF's L3 never checked it).
+    /// claimed: `PACKET_OTHERHOST` from the VLAN layer, whatever device the
+    /// packet type was computed against.
     pub vlan_otherhost: bool,
     /// `skb->priority`: set from a VLAN device's ingress priority map
     /// (`vlan_get_ingress_priority`), else 0.
@@ -434,11 +434,29 @@ fn receive_core(
         crate::raw_sock::deliver_ptype_base(here, orig.unwrap_or(here), &skb);
     }
     if stack {
-        match steered.as_deref() {
-            Some(vdev) => {
-                crate::tcp_stack::l3_receive(Some(vdev.name.as_str()), vdev.net_ns_id, &skb)
-            }
-            None => crate::tcp_stack::l3_receive(name, net_ns_id, &skb),
-        }
+        let (deliver_name, deliver_ns) = match steered.as_deref() {
+            Some(vdev) => (Some(vdev.name.as_str()), vdev.net_ns_id),
+            None => (name, net_ns_id),
+        };
+        let otherhost = skb.vlan_otherhost || otherhost_by_mac(here, deliver_name, &skb);
+        crate::tcp_stack::l3_receive(deliver_name, deliver_ns, &skb, otherhost);
     }
+}
+
+/// `eth_type_trans` made the frame `PACKET_OTHERHOST` (a unicast destination
+/// other than the device's address, `vlan_do_receive` having found no VLAN
+/// device of that address either), which `ip_rcv_core`, `ipv6_rcv` and
+/// `arp_rcv` drop. Only a packet type computed against the device the frame
+/// is delivered on counts: a legacy caller that named no device, or named
+/// one that is not registered, is classified against the primary NIC for
+/// the taps only. NARF's loopback carries whatever next-hop address the
+/// neighbour code produced rather than Linux's `NUD_NOARP` `dev_addr`
+/// (all zeros, always `PACKET_HOST`), so `lo` is not checked.
+fn otherhost_by_mac(here: Option<&NetIfaceSnapshot>, name: Option<&str>, skb: &RxSkb<'_>) -> bool {
+    skb.pkt_type == crate::raw_sock::PACKET_OTHERHOST
+        && here.is_some_and(|dev| {
+            Some(dev.name.as_str()) == name
+                && dev.hatype() != crate::raw_sock::ARPHRD_LOOPBACK
+                && dev.link_layer == crate::iface::LinkLayer::Ethernet
+        })
 }
