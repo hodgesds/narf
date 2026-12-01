@@ -42,8 +42,8 @@
 //! `fixed_bdf_addr` window of `load_file_target_mem`
 //! ([`DmaAllocator::iomem_write`]) are ported ([`WlfwConfig::ahb`]).
 //! Not ported: `ath11k_qmi_fwreset_from_cold_boot`, FTM
-//! mode. During the first bring-up a SERVER_EXIT ends the handshake with
-//! an error (Linux waits for the server to return).
+//! mode. A SERVER_EXIT waits for the server to return, in the first
+//! bring-up as in a recovery (qmi.c:3234-3240).
 //!
 //! Where Linux waits for an indication with no timeout (server
 //! arrival, REQUEST_MEM, FW_MEM_READY, FW_READY) or stalls silently
@@ -82,7 +82,10 @@ pub mod step {
     pub const NO_FW_AUTHORITY: u32 = 40;
     /// The WLFW service never appeared (detail = QRTR HELLO seen).
     pub const SERVER_TIMEOUT: u32 = 41;
-    /// The WLFW server left (DEL_SERVER / BYE) mid-handshake.
+    /// The WLFW server left (DEL_SERVER / BYE) mid-handshake. No longer
+    /// latched — the handshake waits for the server to return, as Linux
+    /// does, and fails `SERVER_TIMEOUT` if it does not — but the code stays
+    /// reserved so the panel's step numbers do not move.
     pub const SERVER_EXIT: u32 = 42;
     pub const IND_REGISTER: u32 = 43;
     pub const HOST_CAP: u32 = 44;
@@ -1334,13 +1337,13 @@ impl<P: QrtrPipe, F: FirmwareLoader, A: DmaAllocator> Wlfw<P, F, A> {
                 self.event_server_arrive().await?;
             }
             WlfwEvent::ServerExit => {
-                // Linux sets CRASH_FLUSH | RECOVERY; in a recovery the
-                // event work then waits for the server to come back.
-                if self.recovering {
-                    self.phase = Phase::Server;
-                    return Ok(false);
-                }
-                return Err(WlfwError::new(step::SERVER_EXIT, self.phase as u32, 104));
+                // ATH11K_QMI_EVENT_SERVER_EXIT (qmi.c:3234-3240): Linux sets
+                // CRASH_FLUSH | RECOVERY (+ pre_reconfigure_recovery, which
+                // before registration has no pdev to act on) and the event
+                // work goes on, waiting for the server to come back — in the
+                // first bring-up as in a recovery.
+                self.phase = Phase::Server;
+                return Ok(false);
             }
             WlfwEvent::RequestMem => {
                 self.respond_fw_mem_request().await?;

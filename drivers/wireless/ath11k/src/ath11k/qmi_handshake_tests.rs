@@ -1926,11 +1926,40 @@ fn smoke_wlfw_m3_and_server_exit() -> TestResult {
             e.step == step::M3_ALLOC && e.detail == 0x50_0000 && e.errno == ENOMEM,
             "M3_ALLOC"
         );
-        // Server goes away after host_cap.
+        // DEL_SERVER during the first bring-up: Linux's event work only sets
+        // CRASH_FLUSH | RECOVERY (pre_reconfigure_recovery has no pdev yet)
+        // and goes on with the queued events (qmi.c:3234-3240) — it does not
+        // fail the handshake. This server keeps answering, so FW_READY.
         let mut s = Script::wcn6855();
         s.overrides = vec![(QMI_WLANFW_HOST_CAP_REQ_V01, 0, Reply::ThenDelServer)];
-        let (e, _) = fail_with(s)?;
-        ensure!(e.step == step::SERVER_EXIT, "DEL_SERVER → SERVER_EXIT");
+        let mut w = wlfw(s, standard_files(&elf_blob(100, 1), &[3; 9], &[1; 8]));
+        ensure!(
+            block(w.run_to_fw_ready()).is_ok(),
+            "a first-boot SERVER_EXIT must not end the handshake"
+        );
+        ensure!(
+            w.client
+                .pipe
+                .logs
+                .borrow()
+                .iter()
+                .any(|l| l.contains("wifi fw del server")),
+            "the SERVER_EXIT was seen"
+        );
+        // The server leaves for good (after m3_info, no FW_READY): the
+        // handshake waits for it to return, bounded by NARF's server wait.
+        let mut s = Script::wcn6855();
+        s.overrides = vec![(QMI_WLANFW_M3_INFO_REQ_V01, 0, Reply::ThenDelServer)];
+        s.fw_ready = false;
+        let (e, w) = fail_with(s)?;
+        ensure!(
+            e.step == step::SERVER_TIMEOUT && e.errno == ETIMEDOUT,
+            "a server that never returns ends in SERVER_TIMEOUT, not SERVER_EXIT"
+        );
+        ensure!(
+            w.client.pipe.now >= u64::from(w.cfg.ind_timeout_ms),
+            "the server was waited for"
+        );
         Ok(())
     })
 }

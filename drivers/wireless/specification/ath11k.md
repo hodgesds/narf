@@ -2515,8 +2515,9 @@ RF acceptance must come from real platform inputs, never this inventory.
   the station/AP contract, and NARF deliberately boots only
   `ATH11K_FIRMWARE_MODE_NORMAL` (as `ath11k_pci_probe` does by default);
   a factory-test port would need an nl80211 TESTMODE surface in the shared
-  wireless crate first. During the first bring-up a
-  SERVER_EXIT still ends the handshake (Linux waits for the server).
+  wireless crate first. A SERVER_EXIT during the first bring-up waits for
+  the server to return, as Linux's event work does (bounded like every
+  handshake wait: no return within 30 s is SERVER_TIMEOUT).
 - Late QMI events (decided): after REGISTERED, FW_READY takes the restart
   path like FW_INIT_DONE (Linux re-runs `ath11k_core_qmi_firmware_ready`
   directly, over live rings); handshake events that arrive with no
