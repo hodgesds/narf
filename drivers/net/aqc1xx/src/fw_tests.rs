@@ -1298,7 +1298,8 @@ fn smoke_aqc_ethtool_device_ops() -> TestResult {
     let regs = nif.registers().unwrap_or_default();
     kt_assert_eq!(regs.len(), 88);
     kt_assert_eq!(regs[0], 0x1234);
-    kt_assert_eq!(nif.registers_version(), 0);
+    // aq_nic_get_regs: `regs->version = 1`.
+    kt_assert_eq!(nif.registers_version(), 1);
 
     // Bounds and caps.
     let b = nif.bounds();
