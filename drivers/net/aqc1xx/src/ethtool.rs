@@ -930,8 +930,10 @@ pub fn aq_ethtool_init(nic: &Arc<AqNic>) {
         let mut g = nic.lock();
         let mut hw = netif_features_from_aq(g.ndev.hw_features) & DRIVER_FEATURE_BITS;
         let mut active = netif_features_from_aq(g.ndev.features) & DRIVER_FEATURE_BITS;
+        // `aq_macsec_init` sets `NETIF_F_HW_MACSEC` in `features` only
+        // (not `hw_features`): it is not user-toggleable.
+        hw &= !(1 << NETIF_F_HW_MACSEC_BIT);
         if g.macsec_cfg.is_some() {
-            hw |= 1 << NETIF_F_HW_MACSEC_BIT;
             active |= 1 << NETIF_F_HW_MACSEC_BIT;
         }
         (g.aq_nic_get_fw_version(), hw, active)
@@ -1010,8 +1012,9 @@ pub fn aq_validate_mqprio_opt(nic: &AqNicInner, mqprio: &Mqprio, num_tc: u32) ->
 /// `aq_ndo_setup_tc(TC_SETUP_QDISC_MQPRIO)`: validate, set the per-TC
 /// max / min rates (bytes/s → Mbit/s), then `aq_nic_setup_tc_mqprio`
 /// with the first eight priorities of the map. The qdisc's queue view
-/// becomes the netdev's TC queues (`netdev_set_tc_queue` in
-/// `aq_nic_start`; zeroed by `netdev_set_num_tc` while down).
+/// is the netdev's view: `num_tc` (`netdev_set_num_tc` in
+/// `aq_nic_setup_tc_mqprio`) and `tc_to_txq` as `aq_nic_start` last set it
+/// (`netdev_set_tc_queue`; `netdev_set_num_tc` does not clear it in 7.4).
 pub fn aq_ndo_setup_tc_mqprio(nic: &Arc<AqNic>, mqprio: &mut Mqprio) -> AqResult {
     let has_min_rate = mqprio.flags & narf_net::nic::TC_MQPRIO_F_MIN_RATE != 0;
     let has_max_rate = mqprio.flags & narf_net::nic::TC_MQPRIO_F_MAX_RATE != 0;
@@ -1034,10 +1037,9 @@ pub fn aq_ndo_setup_tc_mqprio(nic: &Arc<AqNic>, mqprio: &mut Mqprio) -> AqResult
     map.copy_from_slice(&mqprio.prio_tc_map[..8]);
     nic.aq_nic_setup_tc_mqprio(num_tc, Some(map))?;
 
-    let running = crate::netdev::netif_running(nic);
     let g = nic.lock();
     for i in 0..mqprio.count.len() {
-        let (count, offset) = if running && i < usize::from(g.hw.cfg.tcs) && num_tc != 0 {
+        let (count, offset) = if i < usize::from(g.ndev.num_tc) && num_tc != 0 {
             g.ndev.tc_queue.get(i).copied().unwrap_or((0, 0))
         } else {
             (0, 0)
