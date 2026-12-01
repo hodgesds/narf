@@ -1413,12 +1413,19 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     *CONTROLLER.lock() = Some(dev);
     narf_power::system::register_shutdown_hook("ath11k", shutdown_hook);
     match start {
-        Some(s) => {
-            crate::ath11k::platform::spawn(mhi_task(s));
-        }
+        Some(s) => spawn_mhi_task(s),
         None => diag::latch_wifi_error(mhi_host::step::BAD_CONFIG, 0),
     }
     Ok(())
+}
+
+/// Out of line and boxed: the MHI → WLFW → core bring-up future is about
+/// 21 KiB, and spawning it by value put all of it on `probe`'s stack frame
+/// (`build/frame-budget.txt`). `Box::pin` builds it in the heap.
+#[cfg(feature = "builtin")]
+#[inline(never)]
+fn spawn_mhi_task(s: MhiStart) {
+    crate::ath11k::platform::spawn(alloc::boxed::Box::pin(mhi_task(s)));
 }
 
 #[cfg(feature = "builtin")]
@@ -1428,9 +1435,6 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 /// parked (no decode, no mastering, INTx off) until `map_bar_control` and
 /// the post-reset bus-master step enable what they own. The module build
 /// gets the same from `narf_pci_prepare_probe`.
-// Not inlined: `probe`'s stack frame is budgeted (`build/frame-budget.txt`),
-// and this one-shot config-space step needs none of its state.
-#[inline(never)]
 fn pci_enable_device(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>) -> Result<(), ProbeError> {
     narf_bus::pci::prepare_memory_probe(cap, device)
         .map(|_| ())
