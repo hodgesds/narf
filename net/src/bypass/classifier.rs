@@ -709,6 +709,21 @@ pub fn bpf_prog_run_xdp(
     action
 }
 
+/// `bpf_prog_run_xdp(prog, xdp)` for a native driver whose receive buffer
+/// has no XDP headroom: the program runs over the frame slice
+/// ([`XdpProgram::run`], where a resizing program gets the staging buffer's
+/// headroom and tailroom) with IRQs masked, counted like [`run_xdp`]. The
+/// packet is `frame[..len]` afterwards.
+pub fn bpf_prog_run_xdp_slice(
+    prog: &Arc<dyn XdpProgram>,
+    iface: &str,
+    frame: &mut [u8],
+) -> (XdpAction, usize) {
+    let (action, len) = narf_lib::sync::without_interrupts(|| prog.run(iface, frame));
+    count_action(action);
+    (action, len.min(frame.len()))
+}
+
 fn count_action(action: XdpAction) {
     match action {
         XdpAction::Drop => {

@@ -168,6 +168,9 @@ impl Igc {
         if index >= 0 {
             narf_time::phc::unregister(index as u32);
         }
+        // `unregister_netdev` → `dev_xdp_uninstall`, then `free_netdev`.
+        narf_net::bypass::classifier::unregister_xdp_device(self.name());
+        self.xdp_release();
         narf_net::registry().unregister(self.name());
         narf_net::iface::unregister(self.name());
         narf_power::device_pm::unregister_device_pm(self.name());

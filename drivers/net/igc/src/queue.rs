@@ -1045,6 +1045,20 @@ impl Queue {
         mtu: u32,
         budget: usize,
     ) -> (Vec<Frame>, u64) {
+        self.receive_xdp(r, q, mtu, budget, None)
+    }
+    /// [`Self::receive`] with the device's native XDP program
+    /// (`adapter->xdp_prog`), which an AF_XDP-bound queue runs on each
+    /// frame in its UMEM buffer (`igc_clean_rx_irq_zc` →
+    /// `__igc_xdp_run_prog`). `None` runs the interface's generic program.
+    pub(crate) fn receive_xdp(
+        &self,
+        r: &impl Registers,
+        q: usize,
+        mtu: u32,
+        budget: usize,
+        xdp: Option<&Arc<dyn narf_net::bypass::classifier::XdpProgram>>,
+    ) -> (Vec<Frame>, u64) {
         let mut rx = self.rx.lock();
         let mut frames = Vec::new();
         let mut native = Vec::new();
@@ -1104,10 +1118,18 @@ impl Queue {
                         bytes[14..16].copy_from_slice(&wb.vlan.to_be_bytes());
                         len += 4;
                     }
-                    let (action, n) = narf_net::bypass::classifier::run_xdp(
-                        *self.owner.lock(),
-                        &mut bytes[..len],
-                    );
+                    let (action, n) = match xdp {
+                        // `__igc_xdp_run_prog` on the UMEM buffer.
+                        Some(prog) => narf_net::bypass::classifier::bpf_prog_run_xdp_slice(
+                            prog,
+                            *self.owner.lock(),
+                            &mut bytes[..len],
+                        ),
+                        None => narf_net::bypass::classifier::run_xdp(
+                            *self.owner.lock(),
+                            &mut bytes[..len],
+                        ),
+                    };
                     native.push((lease, socket, n, action));
                     rx.packets += 1;
                     rx.bytes += n as u64;
@@ -1290,7 +1312,13 @@ impl Queue {
                     }
                     // SAFETY: completed unique lease remains CPU owned until dispatch ends.
                     let bytes = unsafe { lease.bytes_mut(len) };
-                    super::igc::native_redirect(*self.owner.lock(), bytes, other, None);
+                    super::igc::native_redirect(
+                        *self.owner.lock(),
+                        bytes,
+                        other,
+                        None,
+                        xdp.is_some(),
+                    );
                     let mut rx = self.rx.lock();
                     if rx.xsk.as_ref().is_some_and(|s| Arc::ptr_eq(s, &socket)) {
                         rx.recycled.push_back(lease);

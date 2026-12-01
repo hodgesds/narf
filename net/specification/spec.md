@@ -434,7 +434,10 @@ an IRQ-masking lock), held across `ndo_bpf`. `install_xdp` / `remove_xdp`
 Only the generic slot runs in the stack (`classify` → `run_xdp`, no lock held
 during the run, IRQs masked); a native program is the driver's, which calls
 `bpf_prog_run_xdp(prog, iface, &mut XdpBuff)` (`XdpProgram::run_buff`, counted
-like `run_xdp`) and keeps the `XdpProgInfo::prog` it was handed — rings may run
+like `run_xdp`) — or, when its receive buffers have no XDP headroom,
+`bpf_prog_run_xdp_slice(prog, iface, &mut [u8]) -> (XdpAction, len)`
+(`XdpProgram::run` over the frame, the staging buffer's headroom for a resizing
+program, counted the same) — and keeps the `XdpProgInfo::prog` it was handed — rings may run
 a replaced program until they are reallocated, as Linux's `rx_ring->xdp_prog`.
 A driver registers `register_xdp_device(iface, Arc<dyn XdpDevice>)`
 (`xdp_setup`, `xdp_setup_hw` (default `-EINVAL`), `xdp_xmit(&[XdpFrame],
