@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 
 /// The encoding's version; bump on any record or op change.
-pub const CTL_ABI_VERSION: u32 = 1;
+pub const CTL_ABI_VERSION: u32 = 2;
 
 /// The largest reply the kernel makes room for (a register dump, the
 /// statistics strings or a module EEPROM fit far below it).
@@ -447,6 +447,8 @@ pub struct CLinkKsettings {
     pub autoneg: u8,
     pub has_speed: u8,
     pub duplex: u8,
+    /// `ksettings->lanes`.
+    pub lanes: u32,
 }
 
 /// `LinkKsettingsSet`.
@@ -465,6 +467,8 @@ pub struct CLinkKsettingsSet {
     pub eth_tp_mdix: u8,
     pub eth_tp_mdix_ctrl: u8,
     pub legacy: u8,
+    /// `ksettings->lanes`.
+    pub lanes: u32,
 }
 
 /// `WolInfo`.
@@ -667,8 +671,8 @@ pod!(
     CModuleInfo = 8,
     CRingBounds = 12,
     CSettingsBounds = 52,
-    CLinkKsettings = 56,
-    CLinkKsettingsSet = 60,
+    CLinkKsettings = 60,
+    CLinkKsettingsSet = 64,
     CWolInfo = 16,
     CRingParamInfo = 32,
     CRingParam = 16,
@@ -908,6 +912,7 @@ impl CLinkKsettings {
                 Some(false) => 0,
                 None => 0xff,
             },
+            lanes: k.lanes,
         }
     }
     pub fn to_nic(&self) -> n::LinkKsettings {
@@ -923,6 +928,7 @@ impl CLinkKsettings {
                 1 => Some(true),
                 _ => None,
             },
+            lanes: self.lanes,
         }
     }
 }
@@ -942,6 +948,7 @@ impl CLinkKsettingsSet {
             eth_tp_mdix: k.eth_tp_mdix,
             eth_tp_mdix_ctrl: k.eth_tp_mdix_ctrl,
             legacy: b(k.legacy),
+            lanes: k.lanes,
         }
     }
     pub fn to_nic(&self) -> n::LinkKsettingsSet {
@@ -958,6 +965,7 @@ impl CLinkKsettingsSet {
             advertising: mask_from_words(self.advertising),
             lp_advertising: mask_from_words(self.lp_advertising),
             legacy: self.legacy != 0,
+            lanes: self.lanes,
         }
     }
 }

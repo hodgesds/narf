@@ -139,6 +139,10 @@ pub struct LinkKsettings {
     pub speed_mbps: Option<u32>,
     /// `None` reports `DUPLEX_UNKNOWN`; `Some(true)` is full duplex.
     pub full_duplex: Option<bool>,
+    /// `ksettings->lanes` (0: not reported). Netlink LINKMODES_GET reports
+    /// it only for a driver with [`NicControl::cap_link_lanes_supported`]
+    /// (`linkmodes_prepare_data`); LINKMODES_SET starts from it.
+    pub lanes: u32,
 }
 
 /// Linux `PORT_TP`.
@@ -180,6 +184,12 @@ pub struct LinkKsettingsSet {
     pub lp_advertising: u128,
     /// The request came from legacy ETHTOOL_SSET.
     pub legacy: bool,
+    /// `ksettings->lanes`: 0 from the ioctls (their `struct
+    /// ethtool_link_settings` has no lanes); netlink LINKMODES_SET sends
+    /// the driver's reported lanes with `ETHTOOL_A_LINKMODES_LANES` applied
+    /// (`ethnl_update_linkmodes`: 0 again when autoneg is off and no LANES
+    /// came).
+    pub lanes: u32,
 }
 
 /// Linux `struct ethtool_wolinfo` as `set_wol` gets it.
@@ -987,6 +997,13 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     /// does.
     fn link_ksettings(&self) -> Result<LinkKsettings> {
         Err(95)
+    }
+    /// Linux `ethtool_ops.cap_link_lanes_supported`: the driver reports
+    /// and accepts `ksettings->lanes`. Without it netlink LINKMODES_GET
+    /// reports no lanes and LINKMODES_SET refuses LANES while autoneg is
+    /// off (-EOPNOTSUPP). Default: not supported (as for Atlantic, igc).
+    fn cap_link_lanes_supported(&self) -> bool {
+        false
     }
     /// Linux `ethtool_ops.set_link_ksettings`: ETHTOOL_SSET /
     /// SLINKSETTINGS / netlink LINKMODES_SET, called on every request
@@ -2066,6 +2083,61 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/ethtool", smoke_ethtool_rxfh_gets_and_user_size);
+
+    /// What a failed RSS get has already copied out on the ioctl path
+    /// (`ethtool::execute_ioctl`): `ethtool_get_rxfh` writes `struct
+    /// ethtool_rxfh` with the device's sizes (128 entries, a 40-byte key)
+    /// before its size -EINVAL — also for a size no device has, whose
+    /// request is just the header — but nothing for the reserved-field
+    /// -EINVAL or the RSS-context -EOPNOTSUPP before it;
+    /// `ethtool_get_rxfh_indir` writes the size word before its
+    /// short-table -EINVAL.
+    fn smoke_ethtool_rxfh_error_write_back() -> TestResult {
+        let (name, _m) = setup();
+        let ioctl = |b: &mut [u8]| crate::ethtool::execute_ioctl(&name.0, b);
+        let rssh = |n: u32, k: u32, entries: usize| {
+            let mut b = alloc::vec![0u8; 24 + entries * 4 + k as usize];
+            put(&mut b, 0, 0x46);
+            put(&mut b, 8, n);
+            put(&mut b, 12, k);
+            b
+        };
+        let mut short = rssh(64, 0, 64);
+        if ioctl(&mut short) != Err((22, 24)) || get(&short, 8) != 128 || get(&short, 12) != 40 {
+            return TestResult::Fail("GRSSH size -EINVAL did not report the device sizes");
+        }
+        let mut nochange = rssh(u32::MAX, 0, 0);
+        if ioctl(&mut nochange) != Err((22, 24)) || get(&nochange, 8) != 128 {
+            return TestResult::Fail("GRSSH NO_CHANGE did not report the device sizes");
+        }
+        let mut huge = rssh(1 << 20, 0, 0);
+        if crate::ethtool::request_size(&huge) != Ok(24)
+            || ioctl(&mut huge) != Err((22, 24))
+            || get(&huge, 8) != 128
+            || get(&huge, 12) != 40
+        {
+            return TestResult::Fail("GRSSH oversized request not a header-only -EINVAL");
+        }
+        let mut rsvd = rssh(64, 0, 64);
+        put(&mut rsvd, 20, 1);
+        let mut ctx = rssh(64, 0, 64);
+        put(&mut ctx, 4, 1);
+        if ioctl(&mut rsvd) != Err((22, 0)) || ioctl(&mut ctx) != Err((95, 0)) {
+            return TestResult::Fail("GRSSH copied out before its early checks");
+        }
+        let mut full = rssh(128, 40, 128);
+        if ioctl(&mut full) != Ok(0) {
+            return TestResult::Fail("GRSSH with the device sizes failed");
+        }
+        let mut indir = alloc::vec![0u8; 8 + 16 * 4];
+        put(&mut indir, 0, 0x38);
+        put(&mut indir, 4, 16);
+        if ioctl(&mut indir) != Err((22, 8)) || get(&indir, 4) != 128 {
+            return TestResult::Fail("GRXFHINDIR short table did not report the size");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ethtool", smoke_ethtool_rxfh_error_write_back);
     fn smoke_umem_dma_lease_revocation_and_duplicates() -> TestResult {
         let umem = crate::bypass::umem::Umem::register(4096, 2048).unwrap();
         let read = umem.frame_bytes(0).unwrap();
@@ -2387,6 +2459,7 @@ mod tests {
                 autoneg: true,
                 speed_mbps: Some(10000),
                 full_duplex: Some(true),
+                lanes: 0,
             })
         }
         fn eee_status(&self) -> Result<EeeStatus> {
@@ -4108,6 +4181,69 @@ mod tests {
     }
     kernel_test_in!("net/ethtool", smoke_ethtool_per_op_gets_and_set_channels);
 
+    /// `ethtool_set_channels`' busy-queue check (`netdev_queue_busy` →
+    /// `xsk_get_pool_from_qid`): counts that drop a queue an AF_XDP socket
+    /// is bound to — copy mode (a claim) or zero copy (a native
+    /// reservation) — are -EINVAL without a `set_channels`; dropping other
+    /// queues, or adding queues, is not.
+    fn smoke_ethtool_set_channels_xsk_busy() -> TestResult {
+        use crate::bypass::{classifier, FlowKey, XdpSocket};
+        let name = Interface(crate::iface::register("xsk-ch%d", [2, 9, 9, 9, 8, 6], send));
+        let m = Arc::new(GetOps {
+            settings_calls: core::sync::atomic::AtomicU32::new(0),
+            wol: IrqSafeSpinLock::new(WolInfo::default()),
+            channels: IrqSafeSpinLock::new(Channels {
+                max_combined: 8,
+                combined_count: 6,
+                ..Channels::default()
+            }),
+            rules: IrqSafeSpinLock::new(Vec::new()),
+            calls: IrqSafeSpinLock::new(Vec::new()),
+        });
+        crate::iface::set_device_control(&name.0, m.clone());
+        let Ok(umem) = crate::bypass::Umem::register(8192, 2048) else {
+            return TestResult::Skip("Umem::register NoMemory (no DMA in test env)");
+        };
+        let run = |combined: u32| {
+            let mut b = alloc::vec![0u8; 36];
+            put(&mut b, 0, 0x3d);
+            put(&mut b, 32, combined);
+            crate::ethtool::execute(&name.0, &mut b)
+        };
+        let take = || core::mem::take(&mut *m.calls.lock());
+        // No other test's claims (an unbound claim blocks a reservation).
+        crate::bypass::__reset_for_test();
+        let copy = XdpSocket::create(umem.clone());
+        if copy
+            .socket
+            .bind(alloc::string::String::from(&*name.0), 3)
+            .is_err()
+        {
+            return TestResult::Fail("copy-mode bind failed");
+        }
+        let Ok(seq) = classifier::register_flow(FlowKey::default(), copy.socket.clone()) else {
+            return TestResult::Fail("register_flow failed");
+        };
+        let held = run(3) == Err(22) && take().is_empty();
+        let others = run(4).is_ok() && take() == ["set_channels"];
+        let grow = run(7).is_ok() && take() == ["set_channels"];
+        classifier::unregister_flow(seq);
+        if !held || !others || !grow {
+            return TestResult::Fail("SCHANNELS ignored a copy-mode AF_XDP queue");
+        }
+        let zc = XdpSocket::create(umem);
+        if classifier::reserve_native(&name.0, 5, zc.socket.clone()).is_err() {
+            return TestResult::Fail("native reservation failed");
+        }
+        let held = run(5) == Err(22) && take().is_empty();
+        classifier::release_native(&name.0, 5);
+        if !held || run(5).is_err() || take() != ["set_channels"] {
+            return TestResult::Fail("SCHANNELS ignored a zero-copy AF_XDP queue");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ethtool", smoke_ethtool_set_channels_xsk_busy);
+
     /// The netlink set paths' `mod` logic: LINKMODES_SET
     /// (`ethnl_update_linkmodes` + `ethnl_auto_linkmodes`), DEBUG_SET,
     /// PRIVFLAGS_SET and WOL_SET (`ethnl_set_wol` with SOPASS).
@@ -4119,6 +4255,8 @@ mod tests {
         wol: IrqSafeSpinLock<WolInfo>,
         links: IrqSafeSpinLock<Vec<LinkKsettingsSet>>,
         calls: IrqSafeSpinLock<Vec<&'static str>>,
+        /// `cap_link_lanes_supported`.
+        lanes_cap: bool,
     }
     impl crate::iface::DeviceControl for NlSets {
         fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
@@ -4138,8 +4276,12 @@ mod tests {
             cur.autoneg = ks.autoneg != 0;
             cur.speed_mbps = Some(ks.speed);
             cur.full_duplex = Some(ks.duplex == DUPLEX_FULL);
+            cur.lanes = ks.lanes;
             self.links.lock().push(*ks);
             Ok(())
+        }
+        fn cap_link_lanes_supported(&self) -> bool {
+            self.lanes_cap
         }
         fn msglevel(&self) -> Result<u32> {
             Ok(*self.msglevel.lock())
@@ -4169,6 +4311,105 @@ mod tests {
             Ok(())
         }
     }
+    /// `ksettings->lanes` through netlink LINKMODES (`net/ethtool/
+    /// linkmodes.c`): LINKMODES_GET reports LANES only for a driver with
+    /// `cap_link_lanes_supported` and a nonzero count
+    /// (`linkmodes_prepare_data`, `linkmodes_fill_reply`); LINKMODES_SET
+    /// sends the driver's lanes with LANES applied, takes LANES with
+    /// autoneg off from such a driver, makes no call when LANES repeats
+    /// the current count, and zeroes the count when autoneg goes off
+    /// without LANES (`ethnl_update_linkmodes`). The ioctl SLINKSETTINGS
+    /// always sends 0 (`struct ethtool_link_settings` has no lanes).
+    fn smoke_ethtool_netlink_linkmodes_lanes() -> TestResult {
+        let name = Interface(crate::iface::register(
+            "nl-lane%d",
+            [2, 9, 9, 9, 7, 6],
+            send,
+        ));
+        let modes: u128 = (1 << 5) | (1 << ETHTOOL_LINK_MODE_AUTONEG);
+        let mk = |lanes_cap: bool| {
+            Arc::new(NlSets {
+                ks: IrqSafeSpinLock::new(LinkKsettings {
+                    supported: modes,
+                    advertising: modes,
+                    autoneg: true,
+                    speed_mbps: Some(1000),
+                    full_duplex: Some(true),
+                    lanes: 4,
+                    ..LinkKsettings::default()
+                }),
+                msglevel: IrqSafeSpinLock::new(0),
+                pflags: IrqSafeSpinLock::new(0),
+                wol: IrqSafeSpinLock::new(WolInfo::default()),
+                links: IrqSafeSpinLock::new(Vec::new()),
+                calls: IrqSafeSpinLock::new(Vec::new()),
+                lanes_cap,
+            })
+        };
+        let get_lanes = || {
+            let r =
+                crate::ethtool::handle_genl(4, &eth_request(&name.0), false, eth_context(true, 0))
+                    .ok()?;
+            find_nla(&r.first()?.attrs, 9).map(|p| u32::from_ne_bytes(p.try_into().unwrap()))
+        };
+        let nl = |attrs: &[(u16, &[u8])]| {
+            let mut r = eth_request(&name.0);
+            for (k, p) in attrs {
+                nla(&mut r, *k, p);
+            }
+            crate::ethtool::handle_genl(5, &r, false, eth_context(true, 0)).map(|_| ())
+        };
+        let plain = mk(false);
+        crate::iface::set_device_control(&name.0, plain.clone());
+        if get_lanes().is_some() {
+            return TestResult::Fail("LINKMODES_GET reported lanes without the capability");
+        }
+        let m = mk(true);
+        crate::iface::set_device_control(&name.0, m.clone());
+        let links = || core::mem::take(&mut *m.links.lock());
+        if get_lanes() != Some(4) {
+            return TestResult::Fail("LINKMODES_GET did not report the driver's lanes");
+        }
+        let one = 1u32.to_ne_bytes();
+        let speed = 1000u32.to_ne_bytes();
+        // SPEED alone keeps the driver's 4 lanes in the request.
+        if nl(&[(5, &speed), (6, &[DUPLEX_HALF])]).is_err()
+            || links().iter().map(|l| l.lanes).collect::<Vec<_>>() != [4]
+        {
+            return TestResult::Fail("LINKMODES_SET dropped the driver's lanes");
+        }
+        // Autoneg off + LANES 1 from a lanes-capable driver; LANES 1 again
+        // changes nothing; autoneg stays off without LANES: 0 lanes.
+        if nl(&[(2, &[0]), (9, &one)]).is_err()
+            || links()
+                .iter()
+                .map(|l| (l.autoneg, l.lanes))
+                .collect::<Vec<_>>()
+                != [(0, 1)]
+            || nl(&[(9, &one)]).is_err()
+            || !links().is_empty()
+            || nl(&[(5, &speed)]).is_err()
+            || links().iter().map(|l| l.lanes).collect::<Vec<_>>() != [0]
+        {
+            return TestResult::Fail("LINKMODES_SET lanes update wrong");
+        }
+        // SLINKSETTINGS: lanes 0 whatever the driver reports.
+        m.ks.lock().lanes = 2;
+        let mut glink = alloc::vec![0u8; 48 + 3 * 16];
+        put(&mut glink, 0, 0x4c);
+        glink[15] = ETHTOOL_LINK_MODE_MASK_NU32 as u8;
+        if crate::ethtool::execute(&name.0, &mut glink).is_err() {
+            return TestResult::Fail("GLINKSETTINGS failed");
+        }
+        put(&mut glink, 0, 0x4d);
+        if crate::ethtool::execute(&name.0, &mut glink).is_err()
+            || links().iter().map(|l| l.lanes).collect::<Vec<_>>() != [0]
+        {
+            return TestResult::Fail("SLINKSETTINGS carried lanes");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ethtool", smoke_ethtool_netlink_linkmodes_lanes);
     fn smoke_ethtool_netlink_sets_mod_and_auto_linkmodes() -> TestResult {
         let name = Interface(crate::iface::register("nl-set%d", [2, 9, 9, 9, 7, 5], send));
         // 10/100/1000 half + full, 2500baseT, Autoneg, TP; advertising all
@@ -4193,6 +4434,7 @@ mod tests {
             }),
             links: IrqSafeSpinLock::new(Vec::new()),
             calls: IrqSafeSpinLock::new(Vec::new()),
+            lanes_cap: false,
         });
         crate::iface::set_device_control(&name.0, m.clone());
         let nl = |cmd: u8, attrs: &[(u16, &[u8])]| {
@@ -4227,10 +4469,14 @@ mod tests {
         {
             return TestResult::Fail("ethnl_auto_linkmodes for SPEED + DUPLEX wrong");
         }
-        // LANES 1 (autoneg on): every 1-lane BASE-T mode, all speeds; it
-        // always counts as a change.
+        // LANES 1 (autoneg on): every 1-lane BASE-T mode, all speeds, and
+        // `ksettings->lanes` 0 → 1 (`ethnl_update_u32`) reaches the driver.
         if nl(5, &[(9, &1u32.to_ne_bytes())]).is_err()
-            || links().iter().map(|l| l.advertising).collect::<Vec<_>>() != [speeds | specials]
+            || links()
+                .iter()
+                .map(|l| (l.advertising, l.lanes))
+                .collect::<Vec<_>>()
+                != [(speeds | specials, 1)]
         {
             return TestResult::Fail("ethnl_auto_linkmodes for LANES wrong");
         }
@@ -4248,10 +4494,12 @@ mod tests {
         }
         let hundred = 100u32.to_ne_bytes();
         let l = (nl(5, &[(2, &[0]), (5, &hundred)]), links());
+        // Autoneg off without LANES clears the reported lane count.
         if l.0.is_err()
             || l.1.len() != 1
             || l.1[0].autoneg != 0
             || l.1[0].speed != 100
+            || l.1[0].lanes != 0
             || l.1[0].advertising != speeds | specials
             || nl(5, &[(2, &[2])]).is_err()
             || links().first().map(|l| l.autoneg) != Some(2)

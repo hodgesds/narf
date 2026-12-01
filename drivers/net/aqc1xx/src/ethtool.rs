@@ -421,6 +421,9 @@ pub fn aq_ethtool_get_link_ksettings(nic: &AqNic) -> LinkKsettings {
             AqDuplex::Half => Some(false),
             AqDuplex::Unknown => None,
         },
+        // `aq_ethtool_ops` has no `cap_link_lanes_supported`; the lanes
+        // stay 0 (not reported).
+        lanes: 0,
     }
 }
 

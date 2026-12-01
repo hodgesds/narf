@@ -45,6 +45,10 @@ fn emit(s: &mut Vec<u8>, strings: &mut Vec<u8>, node: &Node<'_>) {
 }
 
 fn build(children: Vec<Node<'_>>) -> Vec<u8> {
+    build_with_root(Vec::new(), children)
+}
+
+fn build_with_root<'a>(props: Vec<(&'a str, Vec<u8>)>, children: Vec<Node<'a>>) -> Vec<u8> {
     let mut s = Vec::new();
     let mut strings = Vec::new();
     emit(
@@ -52,7 +56,7 @@ fn build(children: Vec<Node<'_>>) -> Vec<u8> {
         &mut strings,
         &Node {
             name: "",
-            props: Vec::new(),
+            props,
             children,
         },
     );
@@ -193,4 +197,128 @@ fn smoke_interrupts_of_irq_pci_intx_single_and_multi_hop() -> TestResult {
 kernel_test_in!(
     "interrupts",
     smoke_interrupts_of_irq_pci_intx_single_and_multi_hop
+);
+
+/// `of_irq_parse_one` and the rest of `of_irq_parse_raw`: `interrupts` with
+/// the interrupt parent found by climbing to the root's `interrupt-parent`
+/// (`of_irq_find_parent`), `interrupts-extended`, a controller whose
+/// `interrupt-map` takes precedence, the XOR mask compare, an unavailable
+/// map parent, and a PCI function's own devicetree node
+/// (`of_irq_parse_pci`).
+fn smoke_interrupts_of_irq_parse_one_and_parent_climbing() -> TestResult {
+    use super::{of_irq_parse_one, NodeId};
+    const MUX: u32 = 3;
+    const OFF: u32 = 4;
+    let dev = |name: &'static str, props: Vec<(&'static str, Vec<u8>)>| Node {
+        name,
+        props,
+        children: Vec::new(),
+    };
+    let soc = Node {
+        name: "soc",
+        props: alloc::vec![
+            ("#address-cells", cells(&[1])),
+            ("#size-cells", cells(&[1]))
+        ],
+        children: alloc::vec![
+            // No interrupt-parent anywhere below the root: climb to it.
+            dev(
+                "uart@1000",
+                alloc::vec![
+                    ("reg", cells(&[0x1000, 0x100])),
+                    ("interrupts", cells(&[0, 9, 4]))
+                ]
+            ),
+            dev(
+                "dma@2000",
+                alloc::vec![
+                    ("reg", cells(&[0x2000, 0x100])),
+                    (
+                        "interrupts-extended",
+                        cells(&[GIC, 0, 10, 4, GIC, 0, 11, 1])
+                    ),
+                ]
+            ),
+            // A controller with an interrupt-map: the map wins (not an
+            // of_irq_imap_abusers compatible).
+            dev(
+                "mux@3000",
+                alloc::vec![
+                    ("interrupt-controller", Vec::new()),
+                    ("#interrupt-cells", cells(&[1])),
+                    ("#address-cells", cells(&[0])),
+                    ("interrupt-map-mask", cells(&[0xf])),
+                    (
+                        "interrupt-map",
+                        cells(&[2, OFF, 0, 0xf2, GIC, 0, 0, 0, 12, 4])
+                    ),
+                    ("phandle", cells(&[MUX])),
+                ]
+            ),
+            dev(
+                "off-intc",
+                alloc::vec![
+                    ("interrupt-controller", Vec::new()),
+                    ("#interrupt-cells", cells(&[1])),
+                    ("status", b"disabled\0".to_vec()),
+                    ("phandle", cells(&[OFF])),
+                ]
+            ),
+            dev(
+                "muxed@4000",
+                alloc::vec![
+                    ("reg", cells(&[0x4000, 0x100])),
+                    ("interrupt-parent", cells(&[MUX])),
+                    ("interrupts", cells(&[2])),
+                ]
+            ),
+        ],
+    };
+    let root_props = alloc::vec![("interrupt-parent", cells(&[GIC]))];
+    let blob = build_with_root(root_props, alloc::vec![gic(), soc]);
+    let parse = |path: &[&str], index| {
+        NodeId::by_path(&blob, path)
+            .and_then(|n| of_irq_parse_one(&blob, n, index))
+            .as_ref()
+            .and_then(gic_spi)
+    };
+    if parse(&["soc", "uart@1000"], 0) != Some((41, true)) {
+        return TestResult::Fail("interrupts must use the root's interrupt-parent");
+    }
+    if parse(&["soc", "dma@2000"], 1) != Some((43, false))
+        || parse(&["soc", "dma@2000"], 0) != Some((42, true))
+        || parse(&["soc", "dma@2000"], 2).is_some()
+    {
+        return TestResult::Fail("interrupts-extended entry index differs from Linux");
+    }
+    // The mux's first entry targets a disabled controller: skipped; the
+    // second (XOR-masked, the entry's high bits outside 0xf) matches.
+    if parse(&["soc", "muxed@4000"], 0) != Some((44, true)) {
+        return TestResult::Fail("a controller's interrupt-map must take precedence");
+    }
+
+    // A PCI function with its own node: of_irq_parse_one(dn, 0) first.
+    let fn_node = dev(
+        "ethernet@2,0",
+        alloc::vec![
+            ("reg", cells(&[0x1000, 0, 0, 0, 0])),
+            ("interrupts-extended", cells(&[GIC, 0, 30, 4])),
+        ],
+    );
+    let mut b = bridge(&[0x10_0000, 0, 0, 1, GIC, 0, 0, 0, 3, 4]);
+    b.children.push(fn_node);
+    let pci = build(alloc::vec![gic(), b]);
+    if pci_intx(&pci, 0, 0, 0x10, 1).as_ref().and_then(gic_spi) != Some((62, true)) {
+        return TestResult::Fail("a PCI function's own node must be parsed first");
+    }
+    // A function without a node falls back to the host bridge map, whose
+    // entry carries bus bits the mask drops (match ^ entry) & mask.
+    if pci_intx(&pci, 0, 0, 0x00, 1).as_ref().and_then(gic_spi) != Some((35, true)) {
+        return TestResult::Fail("interrupt-map compare is (match ^ entry) & mask");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "interrupts",
+    smoke_interrupts_of_irq_parse_one_and_parent_climbing
 );

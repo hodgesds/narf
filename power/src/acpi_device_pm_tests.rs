@@ -462,3 +462,281 @@ kernel_test_in!(
     "power/acpi",
     smoke_power_acpi_power_off_prepare_sets_wake_mask_then_disables_gpes
 );
+
+/// A `_PRW` whose first element is `{GPE block device, index}`
+/// (`acpi_bus_extract_wakeup_device_power_package`): the wakeup is
+/// extracted (block device, index, sleep state, resources — the on but
+/// unreferenced resource is turned off by `acpi_power_wakeup_list_init`)
+/// and `_DSW(0, 0, 0)` runs, but `acpi_setup_gpe_for_wake` finds no block
+/// installed on the device (`acpi_ev_get_gpe_event_info`), so the device
+/// cannot wake and nothing reaches the FADT GPE of the same number.
+fn smoke_power_acpi_prw_gpe_block_device_is_not_wake_capable() -> TestResult {
+    let model = Model::new(
+        &[
+            (RP, Obj::Device),
+            (
+                "\\_SB.PCI0.RP01._PRW",
+                pkg(&[
+                    Value::Package(alloc::vec![path("\\_SB.GPE1"), Value::Integer(5)]),
+                    Value::Integer(3),
+                    path("\\_SB.PR01"),
+                ]),
+            ),
+            ("\\_SB.PCI0.RP01._DSW", Obj::Method),
+            ("\\_SB.PR01._STA", int(1)),
+            ("\\_SB.PR01._ON", Obj::Method),
+            ("\\_SB.PR01._OFF", Obj::Method),
+        ],
+        &[("\\_SB.PR01", 3, 0)],
+    );
+    let pm = AcpiPm::new(model.clone());
+    let Some(dev) = pm.device(RP) else {
+        return TestResult::Fail("device lookup failed");
+    };
+    if model.taken()
+        != [
+            exec("\\_SB.PR01._OFF", &[]),
+            exec("\\_SB.PCI0.RP01._DSW", &[0, 0, 0]),
+        ]
+    {
+        return TestResult::Fail("a block-device _PRW still inits resources and runs _DSW");
+    }
+    let Some(w) = dev.wakeup() else {
+        return TestResult::Fail("a block-device _PRW must be extracted");
+    };
+    if w.valid
+        || w.gpe_device.as_deref() != Some("\\_SB.GPE1")
+        || w.gpe != 5
+        || w.sleep_state != 3
+        || w.resources != ["\\_SB.PR01"]
+        || dev.can_wakeup()
+    {
+        return TestResult::Fail("block-device _PRW extraction differs from Linux");
+    }
+    let _target = Target;
+    acpi_pm_start(ACPI_STATE_S3);
+    if pm.acpi_pm_set_device_wakeup(Some(&dev), true) != -22 || !model.taken().is_empty() {
+        return TestResult::Fail("a device that cannot wake refuses wakeup (-EINVAL)");
+    }
+    pm.acpi_enable_wakeup_devices(ACPI_STATE_S3);
+    if !model.taken().is_empty() {
+        return TestResult::Fail("no wake mask for a GPE block device's GPE");
+    }
+    // A malformed block reference is not extracted at all.
+    let bad = Model::new(
+        &[
+            (RP, Obj::Device),
+            (
+                "\\_SB.PCI0.RP01._PRW",
+                pkg(&[
+                    Value::Package(alloc::vec![path("\\_SB.GPE1")]),
+                    Value::Integer(3),
+                ]),
+            ),
+        ],
+        &[],
+    );
+    let pm = AcpiPm::new(bad);
+    if pm.device(RP).and_then(|d| d.wakeup()).is_some() {
+        return TestResult::Fail("a one-element GPE block package is invalid");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/acpi",
+    smoke_power_acpi_prw_gpe_block_device_is_not_wake_capable
+);
+
+/// Power-resource dependents (`acpi_device_power_add_dependent`,
+/// `__acpi_power_on`'s `pm_request_resume` of every dependent when there
+/// is more than one) and `acpi_turn_off_unused_power_resources`, which acts
+/// only once the whole namespace has been scanned (`acpi_scan_init`).
+fn smoke_power_acpi_power_resource_dependents_and_unused() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static A: AtomicU32 = AtomicU32::new(0);
+    static B: AtomicU32 = AtomicU32::new(0);
+    A.store(0, Ordering::Release);
+    B.store(0, Ordering::Release);
+    let pr01 = || pkg(&[path("\\_SB.PR01")]);
+    let model = Model::new(
+        &[
+            ("\\_SB.DEVA", Obj::Device),
+            ("\\_SB.DEVA._PR0", pr01()),
+            ("\\_SB.DEVB", Obj::Device),
+            ("\\_SB.DEVB._PR0", pr01()),
+            ("\\_SB.DEVC", Obj::Device),
+            ("\\_SB.DEVC._PR0", pr01()),
+            ("\\_SB.DEVC._PR3", pkg(&[path("\\_SB.PR02")])),
+            ("\\_SB.PR01._STA", int(1)),
+            ("\\_SB.PR01._ON", Obj::Method),
+            ("\\_SB.PR01._OFF", Obj::Method),
+            ("\\_SB.PR02._STA", int(1)),
+            ("\\_SB.PR02._ON", Obj::Method),
+            ("\\_SB.PR02._OFF", Obj::Method),
+        ],
+        &[("\\_SB.PR01", 0, 0), ("\\_SB.PR02", 0, 1)],
+    );
+    let pm = AcpiPm::new(model.clone());
+    let (Some(a), Some(b), Some(c)) = (
+        pm.device("\\_SB.DEVA"),
+        pm.device("\\_SB.DEVB"),
+        pm.device("\\_SB.DEVC"),
+    ) else {
+        return TestResult::Fail("device lookup failed");
+    };
+    let _ = model.taken();
+    // Dependents of _PR0's resources, each once.
+    pm.acpi_device_power_add_dependent(
+        &a,
+        1,
+        Arc::new(|| {
+            A.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+    pm.acpi_device_power_add_dependent(
+        &b,
+        2,
+        Arc::new(|| {
+            B.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+    pm.acpi_device_power_add_dependent(&b, 2, Arc::new(|| {}));
+    if pm.dependent_count("\\_SB.PR01") != 2 || pm.dependent_count("\\_SB.PR02") != 0 {
+        return TestResult::Fail("dependents join every _PR0 resource once");
+    }
+    // PR02 is on with no reference, but not every device is scanned yet.
+    pm.acpi_turn_off_unused_power_resources();
+    if !model.taken().is_empty() {
+        return TestResult::Fail("unused resources stay on until the namespace is scanned");
+    }
+    pm.acpi_bus_scan();
+    if model.taken() != [exec("\\_SB.PR02._OFF", &[])]
+        || pm.resource("\\_SB.PR01").map(|r| r.ref_count) != Some(3)
+    {
+        return TestResult::Fail("acpi_turn_off_unused_power_resources differs from Linux");
+    }
+    // All three leave D0: PR01 goes off with its last reference.
+    for d in [&a, &b, &c] {
+        if pm.acpi_device_set_power(d, ACPI_STATE_D3_HOT) != 0 {
+            return TestResult::Fail("D3hot transition failed");
+        }
+    }
+    let _ = model.taken();
+    // PR01 back on: two dependents, so both are asked to resume.
+    if pm.acpi_device_set_power(&a, ACPI_STATE_D0) != 0
+        || A.load(Ordering::Acquire) != 1
+        || B.load(Ordering::Acquire) != 1
+    {
+        return TestResult::Fail("__acpi_power_on must pm_request_resume every dependent");
+    }
+    // With a single dependent left, turning on resumes nobody.
+    pm.acpi_device_power_remove_dependent(&b, 2);
+    if pm.acpi_device_set_power(&a, ACPI_STATE_D3_HOT) != 0
+        || pm.acpi_device_set_power(&a, ACPI_STATE_D0) != 0
+        || A.load(Ordering::Acquire) != 1
+        || pm.dependent_count("\\_SB.PR01") != 1
+    {
+        return TestResult::Fail("a singular dependent list resumes nobody");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/acpi",
+    smoke_power_acpi_power_resource_dependents_and_unused
+);
+
+/// `acpi_dev_pm_get_state` at S0 with a wake IRQ (`dev->power.wakeirq`:
+/// `_S0W` decides without a `_PRW` GPE) and `acpi_pm_device_sleep_state`'s
+/// PM QoS `NO_POWER_OFF` cap at D2.
+fn smoke_power_acpi_wake_irq_and_no_power_off() -> TestResult {
+    let model = Model::new(
+        &[
+            ("\\_SB.I2C0.TPD0", Obj::Device),
+            ("\\_SB.I2C0.TPD0._PS0", Obj::Method),
+            ("\\_SB.I2C0.TPD0._PS3", Obj::Method),
+            ("\\_SB.I2C0.TPD0._S0W", int(3)),
+        ],
+        &[],
+    );
+    let pm = AcpiPm::new(model);
+    let Some(dev) = pm.device("\\_SB.I2C0.TPD0") else {
+        return TestResult::Fail("device lookup failed");
+    };
+    let _target = Target;
+    acpi_pm_end();
+    // No _PRW and no wake IRQ: nothing to wake with, D3cold is the limit.
+    if pm.acpi_dev_pm_get_state_irq(&dev, true, false, ACPI_STATE_S0) != Ok((0, 4)) {
+        return TestResult::Fail("without a wake source _S0W is not consulted");
+    }
+    // A wake IRQ of a device that may wake: _S0W (D3hot) is the deepest.
+    if pm.acpi_dev_pm_get_state_irq(&dev, true, true, ACPI_STATE_S0) != Ok((0, 3))
+        || pm.acpi_dev_pm_get_state_irq(&dev, false, true, ACPI_STATE_S0) != Ok((0, 4))
+    {
+        return TestResult::Fail("a wake IRQ makes _S0W decide when the device may wake");
+    }
+    if pm.acpi_pm_device_sleep_state_qos(&dev, true, true, false, ACPI_STATE_D3_COLD) != 3 {
+        return TestResult::Fail("acpi_pm_device_sleep_state with a wake IRQ differs");
+    }
+    // PM_QOS_FLAG_NO_POWER_OFF: d_max_in becomes D2; with no D1/D2 the
+    // walk down ends at d_min.
+    if pm.acpi_pm_device_sleep_state_qos(&dev, true, true, true, ACPI_STATE_D3_COLD) != 0
+        || pm.acpi_pm_device_sleep_state_qos(&dev, true, true, true, ACPI_STATE_D1) != 0
+    {
+        return TestResult::Fail("NO_POWER_OFF must cap d_max_in at D2");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/acpi", smoke_power_acpi_wake_irq_and_no_power_off);
+
+/// `acpi_add_pm_notifier` + `acpi_pm_notify_handler` (only
+/// `ACPI_NOTIFY_DEVICE_WAKE` runs the context) and ACPICA's implicit notify
+/// of a GPE without a method to every device whose `_PRW` names it.
+fn smoke_power_acpi_wake_notify_and_implicit_notify() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static RAN: AtomicU32 = AtomicU32::new(0);
+    RAN.store(0, Ordering::Release);
+    let model = Model::new(
+        &[
+            (RP, Obj::Device),
+            (
+                "\\_SB.PCI0.RP01._PRW",
+                pkg(&[Value::Integer(0x0d), Value::Integer(4)]),
+            ),
+        ],
+        &[],
+    );
+    let pm = AcpiPm::new(model);
+    let Some(dev) = pm.device(RP) else {
+        return TestResult::Fail("device lookup failed");
+    };
+    if pm.acpi_pm_notify(RP, ACPI_NOTIFY_DEVICE_WAKE) {
+        return TestResult::Fail("no notifier, no wakeup context");
+    }
+    pm.acpi_add_pm_notifier(
+        &dev,
+        Arc::new(|| {
+            RAN.fetch_add(1, Ordering::AcqRel);
+        }),
+    );
+    if pm.acpi_pm_notify(RP, 0x80) || RAN.load(Ordering::Acquire) != 0 {
+        return TestResult::Fail("only ACPI_NOTIFY_DEVICE_WAKE runs the context");
+    }
+    if !pm.acpi_pm_notify(RP, ACPI_NOTIFY_DEVICE_WAKE) || RAN.load(Ordering::Acquire) != 1 {
+        return TestResult::Fail("a wake notify runs the context");
+    }
+    if !pm.acpi_ev_implicit_notify(0x0d)
+        || RAN.load(Ordering::Acquire) != 2
+        || pm.acpi_ev_implicit_notify(0x0e)
+    {
+        return TestResult::Fail("implicit notify reaches the GPE's _PRW devices only");
+    }
+    pm.acpi_remove_pm_notifier(&dev);
+    if pm.acpi_pm_notify(RP, ACPI_NOTIFY_DEVICE_WAKE) || RAN.load(Ordering::Acquire) != 2 {
+        return TestResult::Fail("acpi_remove_pm_notifier must drop the context");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/acpi",
+    smoke_power_acpi_wake_notify_and_implicit_notify
+);

@@ -133,11 +133,14 @@ unsafe extern "C" {
     ) -> i32;
     pub fn narf_hwmon_unregister(dev: u64, id: u32) -> i32;
     pub fn narf_pci_register_shutdown(dev: u64, callback: usize, cookie: u64) -> i32;
+    pub fn narf_pci_register_remove(dev: u64, callback: usize, cookie: u64) -> i32;
     pub fn narf_pci_of_node_props(dev: u64, out: *mut u8, cap: usize, out_len: *mut usize) -> i32;
+    pub fn narf_pci_of_mac_nvmem(dev: u64, out: *mut u8) -> i32;
     pub fn narf_pci_intx_pin(dev: u64, out_pin: *mut u8) -> i32;
     pub fn narf_pci_intx_route(dev: u64, out_line: *mut u32, out_flags: *mut u32) -> i32;
     pub fn narf_pci_intx_bind(dev: u64, callback: usize, cookie: u64, out_vector: *mut u16) -> i32;
     pub fn narf_pci_intx_unmask(dev: u64) -> i32;
+    pub fn narf_pci_intx_set_wake(dev: u64, on: u32) -> i32;
     pub fn narf_pci_intx_release(dev: u64) -> i32;
 
     pub fn narf_phc_register(
@@ -176,6 +179,7 @@ unsafe extern "C" {
         sci: u64,
         an: u32,
         pn: u64,
+        sa_id: u64,
     ) -> i32;
     pub fn narf_macsec_pn_wrapped(dev: u64, handle: u64, an: u32) -> i32;
 }

@@ -243,7 +243,7 @@ pub fn vector::free(vector: u8) -> Result<(), VectorError>;
 pub fn affinity::irq_update_affinity_hint(vector: u8, mask: Option<u64>)
     -> Result<(), affinity::AffinityError>;
 pub fn affinity::affinity_hint(vector: u8) -> Option<u64>;
-pub enum affinity::AffinityError { NoVector, NotSettable, NoOnlineCpu, Chip }
+pub enum affinity::AffinityError { NoVector, NotSettable, NoOnlineCpu, Chip, NoSpace }
 /// The MSI chip's irq_set_affinity for one vector, installed by whoever
 /// programmed its message (narf_bus::msix for every MSI-X entry).
 pub struct affinity::Retarget { kind: &'static str,
@@ -255,18 +255,41 @@ pub fn affinity::irq_set_affinity_and_hint(vector: u8, mask: Option<u64>) -> Res
 pub fn affinity::irq_set_affinity_hint(vector: u8, mask: Option<u64>) -> Result<(), AffinityError>;
 pub fn affinity::irq_get_affinity(vector: u8) -> u64;        // u64::MAX = default
 pub fn affinity::irq_effective_cpu(vector: u8) -> Option<usize>;
+/// Linux irq_matrix (kernel/irq/matrix.c): device vectors per effective CPU.
+pub const affinity::MATRIX_ALLOC_SIZE: u16;
+pub fn affinity::irq_matrix_allocated(cpu: usize) -> u16;
+/// irq_default_affinity (desc_smp_init copies it into each new vector) and
+/// /proc/irq/default_smp_affinity's write (-EINVAL without an online CPU).
+pub fn affinity::irq_default_affinity() -> u64;
+pub fn affinity::set_irq_default_affinity(mask: u64) -> Result<(), AffinityError>;
+pub fn affinity::irq_can_set_affinity_usr(vector: u8) -> bool;
+/// init_irq_proc: procfs's register_irq_proc / unregister_irq_proc, called
+/// for every allocated vector now and by vector alloc / free from then on.
+pub fn affinity::set_irq_proc_hooks(register: fn(u8), unregister: fn(u8));
+/// /proc/irq/N/spurious: irq_count, irqs_unhandled, last_unhandled (cycles).
+pub fn dispatch::spurious_stats(vector: u8) -> dispatch::SpuriousStats;
 pub fn its_core::cmd_movi(devid: u32, event: u32, icid: u16) -> Cmd;
 pub unsafe fn aarch64::its::move_event(device_id: u32, event_id: u32, cpu: usize) -> Result<(), ItsError>;
-pub fn aarch64::gic::gicr_phys(cpu_index: u32) -> u64;
+pub fn aarch64::gic::gicr_phys(cpu_index: u32) -> u64; // the populate_rdist frame
+/// gic_iterate_rdists(__gic_populate_rdist): the frame whose GICR_TYPER
+/// affinity is `aff`, over regions (or, without any, the ACPI GICC frames).
+pub fn its_fw::populate_rdist(regions: &[(u64, u64)], stride: Option<u64>,
+    gicc_rd: &[(u32, u64)], aff: u32, read_typer: impl FnMut(u64) -> Option<u64>)
+    -> Option<(u64, u64)>;
 ```
 
 A hint only records the driver's preference, as Linux's does
 (`irq_update_affinity_hint`). `irq_set_affinity` is `__irq_set_affinity(irq,
 mask, false)`: `-EINVAL` for a free vector, one without a `Retarget` chip
-(`!irq_can_set_affinity`) or a mask with no online CPU; otherwise the chip
-moves the vector to the first online CPU of the mask (Linux's vector matrix
-picks the least-loaded one), `-EIO` if it cannot, and the mask becomes the
-affinity. `irq_set_affinity_and_hint` (and the deprecated
+(`!irq_can_set_affinity`) or a mask with no online CPU; otherwise the CPU
+comes from the vector matrix, which counts every vector with a chip hook
+against its effective CPU: x86_64 `assign_vector_locked` keeps a vector whose
+CPU is online and in the mask, else `irq_matrix_alloc` /
+`matrix_find_best_cpu` picks the CPU with the most free vectors (lowest on a
+tie, `-ENOSPC` when none has one); aarch64 `its_set_affinity` uncounts the
+event and picks the least-loaded CPU (`cpumask_pick_least_loaded`, lowest on
+a tie), moving only when that differs. The chip moves the vector there under
+the descriptor lock, `-EIO` if it cannot, and the mask becomes the affinity. `irq_set_affinity_and_hint` (and the deprecated
 `irq_set_affinity_hint`) records the hint and applies a non-`None` mask,
 ignoring its result as `__irq_apply_affinity_hint` does. `vector::free`
 drops the descriptor (hint, affinity, chip). The MSI-X chip
@@ -274,17 +297,49 @@ drops the descriptor (hint, affinity, chip). The MSI-X chip
 (entry masked around the write) and issues ITS `MOVI` + `SYNC` on aarch64;
 the first move to an AP brings that CPU's redistributor up for LPIs (shared
 property table, own pending table) and maps collection `cpu` to it (MAPC,
-INVALL, SYNC). There is no `/proc/irq` directory to drive it from user
-space.
+INVALL, SYNC). User space drives it through `/proc/irq/<n>/smp_affinity{,_list}`
+(`filesystem/` §3.16): a vector's directory comes with its allocation
+(Linux creates it at `__setup_irq`, but NARF drivers wait on vectors without
+an `irqaction`) and goes at `vector::free`, which also restores
+`irq_default_affinity` for the next owner.
+
+`shared_intx::SharedLine` is a shared legacy line's descriptor (Linux
+`request_irq(.., IRQF_SHARED)` without `IRQF_ONESHOT`, `__setup_irq`'s shared
+path): `SharedLine::get_gsi(gsi, Trigger { level, active_low })` (x86_64) /
+`get_spi(intid, Trigger)` (aarch64) joins the descriptor another holder has
+(same trigger and polarity, else `Error::Mismatch`; an exclusive
+`oneshot::Line` owner or a live route outside the registry is `Error::Busy`,
+both -EBUSY) or allocates the vector and routes the line masked.
+`request_irq(name, cookie, handler)` adds a hard-IRQ action to the vector's
+chain (the first one unmasks the line, `irq_startup`); each action checks its
+own device, quiesces it and returns `Handled`, or returns `None`, which the
+dispatcher's `note_interrupt` judges. `free_irq(name, cookie)` removes it and
+synchronizes (the last one masks the line); the last `SharedLine` dropped
+frees the vector. `oneshot::Line` claims its source exclusively in the same
+registry.
 
 `of_irq::pci_intx(blob, domain, bus, devfn, pin) -> Option<OfIrq>` is
-Linux `of_irq_parse_pci` + `of_irq_parse_raw` for a root-bus function (the
-caller swizzles a function behind bridges to its root port): the host
-bridge's `interrupt-map` is entered with `<bus << 16 | devfn << 8, 0, 0>` and
-`<pin>` under `interrupt-map-mask`, and every further nexus (a node with
-`#interrupt-cells` and `interrupt-map` but no `interrupt-controller`; its
-`#address-cells` defaulting to 2, a parent's to 0) is followed, at most 8
-hops, to the controller; `OfIrq { controller, args, count }`.
+Linux `of_irq_parse_pci` for a root-bus function (the caller swizzles a
+function behind bridges to its root port): a devicetree node of the function
+(a host-bridge child whose `reg` devfn matches) is parsed with
+`of_irq_parse_one(dn, 0)` first; otherwise the function's own
+`interrupt-map` (pin swizzled by its slot) or the host bridge's is entered
+with `<bus << 16 | devfn << 8, 0, 0>` and `<pin>`.
+`of_irq::of_irq_parse_one(blob, NodeId, index)` (with
+`of_irq::NodeId::by_path(blob, &[segments])`) takes `interrupts-extended`
+entry `index`, else `interrupts` sized by the `#interrupt-cells` of
+`of_irq_find_parent` (`interrupt-parent`, else the DT parent, climbed to a
+node with `#interrupt-cells`, the root included), and runs
+`of_irq_parse_raw`: the cursor's `#address-cells` comes from it or the
+nearest ancestor (2 without); an `interrupt-controller` without a map (or an
+`of_irq_imap_abusers` one) ends the walk, a map-less node climbs
+`of_irq_find_parent`, map entries match `!((match ^ entry) & mask)` and need
+an available parent with `#interrupt-cells` (its `#address-cells` defaults
+to 0), an entry to self ends the walk, at most 16 hops.
+`OfIrq { controller, args, count }`, `controller` being the final node's
+phandle (0 if it has none). `interrupt-map-pass-thru` is not part of Linux's
+interrupt-map parsing and is ignored. `narf_firmware_fdt::root_props(blob)`
+gives the root node's properties.
 `of_irq::is_gic(blob, phandle)` checks the controller's compatible,
 `of_irq::gic_spi(&OfIrq) -> Option<(intid, level)>` decodes a GIC SPI
 specifier (flags 1 edge, 4 level). `oneshot::Line::bind_spi_trigger(intid,
@@ -547,10 +602,17 @@ local timer, IPIs and the other fixed vectors are never judged.
 - ITS bring-up follows Linux `irq-gic-v3-its.c` (`its_alloc_tables`,
   `its_setup_baser`, `its_cpu_init_lpis`, `its_create_device`); DeviceIDs
   follow `iort_node_map_id` / `of_map_id`. Indirect (two-level) tables,
-  multiple ITSes, per-CPU collections and vLPIs are not implemented; the
-  per-CPU redistributor frame is found as `reg[1] + cpu * stride` from the
-  devicetree (not yet by `GICR_TYPER` affinity), and the ITS keeps its own
-  firmware discovery. Validated on QEMU and against register models only.
+  multiple ITSes and vLPIs are not implemented. Each CPU's redistributor
+  frame is found by `GICR_TYPER` affinity (`gic::populate_rdist`, Linux
+  `gic_populate_rdist` / `gic_iterate_rdists`, through
+  `its_fw::populate_rdist`): every firmware region (ACPI MADT GICR
+  structures, else the GICC frames; devicetree `reg[1..]` with
+  `#redistributor-regions` and `redistributor-stride`) once the ITS
+  discovery has read them, the devicetree's first region before that (the
+  BSP at `init_bsp`, read physically). The BSP resolves an AP with the MPIDR
+  it hands PSCI `CPU_ON`; the AP re-resolves with its own `MPIDR_EL1` when
+  that differs. No match keeps `reg[1] + cpu * stride`. Validated on QEMU and
+  against register models only.
 - User-mode delivery: no direct UIPI equivalent; closest is FIQ or
   explicit event-register polling by the driver task.
 
@@ -743,9 +805,9 @@ the rest of the cap bundle.
 - **GIC discovery residue (aarch64).** Resolved for the common case:
   the GIC version and windows come from the devicetree and GICv2 is a
   full backend (§3, §5). Still open: `ranges` translation for a GIC
-  behind a non-identity bus, ACPI MADT GICD/GICC-driven selection,
-  redistributor lookup by `GICR_TYPER` affinity on multi-cluster v3
-  silicon, and GICv2m MSI frames for PCIe on IPQ parts.
+  behind a non-identity bus, ACPI MADT GICD/GICC-driven selection of the
+  distributor and the BSP's redistributor (APs already use the MADT), and
+  GICv2m MSI frames for PCIe on IPQ parts.
 
 - **aarch64 PCI INTx behind bridges.** `firmware/fdt::pci::intx_route`
   resolves root-bus functions only; bridge swizzle and nested

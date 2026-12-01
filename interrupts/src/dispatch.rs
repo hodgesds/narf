@@ -769,6 +769,26 @@ impl SpuriousState {
     }
 }
 
+/// `/proc/irq/<n>/spurious` (`irq_spurious_proc_show`): `desc->irq_count`,
+/// `desc->irqs_unhandled` and `desc->last_unhandled` (here the cycle counter
+/// of the last unhandled delivery, 0 for none).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpuriousStats {
+    pub irq_count: u32,
+    pub irqs_unhandled: u32,
+    pub last_unhandled_cycles: u64,
+}
+
+/// The unhandled-IRQ detector's state of `vector`.
+pub fn spurious_stats(vector: u8) -> SpuriousStats {
+    let st = &SLOTS[usize::from(vector)].unhandled;
+    SpuriousStats {
+        irq_count: st.irq_count.load(Ordering::Relaxed),
+        irqs_unhandled: st.irqs_unhandled.load(Ordering::Relaxed),
+        last_unhandled_cycles: st.last_unhandled.load(Ordering::Relaxed),
+    }
+}
+
 impl Default for SpuriousState {
     fn default() -> Self {
         Self::new()

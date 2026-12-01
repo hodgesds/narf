@@ -28,6 +28,8 @@ narf-drivers-platform = { path = "../platform" }
 narf-drivers-i2c  = { path = "../i2c" }
 narf-block        = { path = "../../block" }
 narf-scheduler    = { path = "../../scheduler" }
+narf-firmware-fdt = { path = "../../firmware/fdt" }
+narf-time         = { path = "../../time" }
 async-trait       = "0.1"
 
 [features]

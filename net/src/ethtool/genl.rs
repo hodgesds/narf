@@ -819,6 +819,9 @@ fn one(
                     }
                 }
                 let mut b = wire(name, 0x4c)?;
+                // `netif_get_link_ksettings`' `ksettings->lanes` and the
+                // driver's `cap_link_lanes_supported`.
+                let (cur_lanes, lanes_cap) = link_lanes(name)?;
                 if set {
                     // `ethnl_update_linkmodes`. The device reports
                     // MASTER_SLAVE_CFG_UNSUPPORTED (NARF models no
@@ -833,15 +836,24 @@ fn one(
                         b[11] = v;
                     }
                     let autoneg = b[11] != 0;
-                    // No NARF driver sets `cap_link_lanes_supported`:
-                    // LANES with autoneg off is -EOPNOTSUPP; with autoneg
-                    // on it changes `ksettings->lanes` (0 = not reported),
-                    // which `set_link_ksettings` does not carry.
-                    let lanes_mod = match lanes {
-                        Some(_) if !autoneg => return Err(95),
-                        Some(_) => true,
-                        None => false,
-                    };
+                    // LANES with autoneg off needs
+                    // `cap_link_lanes_supported` (-EOPNOTSUPP); without
+                    // LANES, autoneg off clears a reported lane count.
+                    // Then `ethnl_update_u32(&ksettings->lanes, ..)`.
+                    let mut new_lanes = cur_lanes;
+                    let mut lanes_mod = false;
+                    match lanes {
+                        Some(_) if !autoneg && !lanes_cap => return Err(95),
+                        Some(l) => {
+                            lanes_mod = l != new_lanes;
+                            new_lanes = l;
+                        }
+                        None if !autoneg && new_lanes != 0 => {
+                            new_lanes = 0;
+                            lanes_mod = true;
+                        }
+                        None => {}
+                    }
                     if let Some(p) = attrs[3] {
                         let (v, m) = parse_bitset(p, global_strings(9).unwrap())?;
                         let old = link_mask_get(&b, LINK_ADVERTISING_AT);
@@ -868,13 +880,20 @@ fn one(
                     // (`!mod`), no `set_link_ksettings`.
                     if b != current || lanes_mod {
                         put(&mut b, 0, 0x4d);
-                        execute(name, &mut b)?;
+                        set_link_ksettings_netlink(name, &b, new_lanes)?;
                         ethtool_notify(name, ETHTOOL_MSG_LINKMODES_NTF);
                     }
                 } else {
                     push_nla(&mut out, 2, &[b[11]]);
                     push_nla(&mut out, 5, &b[4..8]);
                     push_nla(&mut out, 6, &[b[8]]);
+                    // `linkmodes_fill_reply`: LANES when nonzero, which
+                    // `linkmodes_prepare_data` keeps only for a driver with
+                    // `cap_link_lanes_supported`.
+                    let lanes = if lanes_cap { cur_lanes } else { 0 };
+                    if lanes != 0 {
+                        push_nla(&mut out, 9, &lanes.to_ne_bytes());
+                    }
                     let supported = link_mask_get(&b, LINK_SUPPORTED_AT);
                     let adv = link_mask_get(&b, LINK_ADVERTISING_AT);
                     let peer = link_mask_get(&b, LINK_LP_ADVERTISING_AT);

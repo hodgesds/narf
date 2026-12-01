@@ -13,9 +13,11 @@
 //!
 //! Only an exclusive line is supported: masking a line shared with handlers
 //! that clear their device synchronously would stall them until this owner
-//! unmasks. A live (unmasked) IOAPIC route or an already reserved GIC SPI
-//! slot therefore refuses with [`Error::Shared`], and the caller keeps
-//! polling. Backends: x86_64 IOAPIC GSI ([`Line::bind_exclusive`]) and
+//! unmasks. A live (unmasked) IOAPIC route, an already reserved GIC SPI
+//! slot, or a line a [`crate::shared_intx::SharedLine`] holds therefore
+//! refuses with [`Error::Shared`] (`__setup_irq`: `IRQF_ONESHOT` must match
+//! across sharers); a shared line takes `IRQF_SHARED` users without
+//! `IRQF_ONESHOT`. Backends: x86_64 IOAPIC GSI ([`Line::bind_exclusive`]) and
 //! aarch64 GIC SPI ([`Line::bind_spi`], e.g. a PCI INTx resolved through the
 //! host bridge's devicetree `interrupt-map`). On the GIC, EOI also
 //! deactivates (EOImode 0), so a level SPI masked before EOI stays pending
@@ -152,6 +154,10 @@ impl Line {
                 return Err(Error::Shared);
             }
             let vector = crate::vector::alloc().map_err(|_| Error::NoVector)?;
+            if crate::shared_intx::claim_exclusive(gsi, vector).is_err() {
+                let _ = crate::vector::free(vector);
+                return Err(Error::Shared);
+            }
             let state = Arc::new(State {
                 source: gsi,
                 notify,
@@ -170,6 +176,7 @@ impl Line {
             } {
                 dispatch::remove_handler(vector, name, cookie);
                 dispatch::synchronize_irq(vector);
+                crate::shared_intx::release_exclusive(gsi);
                 let _ = crate::vector::free(vector);
                 return Err(Error::Route);
             }
@@ -219,6 +226,10 @@ impl Line {
             }
             let vector = gic::spi_vector(intid);
             crate::vector::reserve(vector).map_err(|_| Error::Shared)?;
+            if crate::shared_intx::claim_exclusive(intid, vector).is_err() {
+                let _ = crate::vector::free(vector);
+                return Err(Error::Shared);
+            }
             let state = Arc::new(State {
                 source: intid,
                 notify,
@@ -235,6 +246,7 @@ impl Line {
             // configure_spi enables the line; mask before the handler exists.
             if gic::configure_spi(intid, trigger).is_err() || gic::mask_spi(intid).is_err() {
                 let _ = gic::mask_spi(intid);
+                crate::shared_intx::release_exclusive(intid);
                 let _ = crate::vector::free(vector);
                 return Err(Error::Route);
             }
@@ -319,6 +331,7 @@ impl Drop for Line {
         let cookie = Arc::as_ptr(&self.state) as u64;
         dispatch::remove_handler(self.vector, self.name, cookie);
         dispatch::synchronize_irq(self.vector);
+        crate::shared_intx::release_exclusive(self.state.source);
         let _ = crate::vector::free(self.vector);
     }
 }

@@ -18,12 +18,24 @@
 //!
 //! Return values are Linux's: 0 or a negative errno.
 //!
-//! Not modelled: GPE block devices (a `_PRW` whose first element is a
-//! package names a GPE device; only FADT GPE0/GPE1 numbers are accepted, so
-//! such a device cannot wake), power-resource dependents (`pm_request_resume`
-//! of other users when a shared resource turns on), `_IRC` / `_DSC`, PM QoS
-//! `NO_POWER_OFF`, wake IRQs (`dev->power.wakeirq`) and
-//! `acpi_turn_off_unused_power_resources`. The ACPI device's own
+//! A `_PRW` whose first element is a package names a GPE block device
+//! (`wakeup.gpe_device`); as in Linux 7.4, where `acpi_install_gpe_block`
+//! has no caller, no ACPI0006 block is ever installed, so ACPICA's
+//! `acpi_ev_get_gpe_event_info` finds none and such a device is not
+//! wake-capable (its `_PRW` resources and `_DSW` are still handled).
+//!
+//! A device's `_PR0` resources carry its dependents
+//! ([`AcpiPm::acpi_device_power_add_dependent`]): turning a resource with
+//! more than one dependent on asks each of them to runtime-resume
+//! (`pm_request_resume`). [`AcpiPm::acpi_turn_off_unused_power_resources`]
+//! turns off every resource that is on with no reference; it needs every
+//! namespace device's references counted, so it acts only after
+//! [`AcpiPm::acpi_bus_scan`] scanned the whole namespace (Linux's
+//! `acpi_scan_init`, which NARF's on-demand scan does not run at boot), and
+//! then also from [`acpi_pm_end`]. PM QoS `NO_POWER_OFF` and the device's
+//! wake IRQ come in through [`AcpiPm::acpi_pm_device_sleep_state_qos`]. Not
+//! modelled: `_IRC` / `_DSC` and the `dmi_leave_unused_power_resources_on`
+//! quirk table (no DMI matching). The ACPI device's own
 //! `device_may_wakeup(&adev->dev)` is false (no ACPI-device sysfs), so
 //! [`AcpiPm::acpi_enable_wakeup_devices`] only sets the wake masks of devices
 //! whose wakeup power a driver prepared, as Linux does for PCI companions.
@@ -87,6 +99,14 @@ pub trait AcpiFirmware: Send + Sync {
     fn power_resource(&self, path: &str) -> Option<(u8, u16)>;
     /// `acpi_setup_gpe_for_wake`: whether the GPE exists.
     fn setup_gpe_for_wake(&self, gpe: u32) -> bool;
+    /// `acpi_setup_gpe_for_wake(dev, gpe_device, gpe)` for a GPE of a GPE
+    /// block device. ACPICA looks up the block attached to `gpe_device`
+    /// (`acpi_ev_get_gpe_event_info`); only `acpi_install_gpe_block`
+    /// attaches one and Linux has no caller of it, so the default is
+    /// `AE_BAD_PARAMETER` (false).
+    fn setup_block_gpe_for_wake(&self, _gpe_device: &str, _gpe: u32) -> bool {
+        false
+    }
     /// `acpi_enable_gpe` (one runtime reference).
     fn enable_gpe(&self, gpe: u32) -> bool;
     /// `acpi_disable_gpe`.
@@ -159,6 +179,9 @@ struct PowerState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceWakeup {
     pub valid: bool,
+    /// `gpe_device`: the GPE block device a package `_PRW` names (`None`:
+    /// the FADT GPE blocks).
+    pub gpe_device: Option<String>,
     pub gpe: u32,
     pub sleep_state: u8,
     pub resources: Vec<String>,
@@ -182,10 +205,17 @@ struct DevState {
     state: u8,
 }
 
+/// `adev->wakeup.context.func` (`struct acpi_device_wakeup_context`): what
+/// a wake notify runs for the physical device (PCI: `pci_acpi_wake_dev`).
+pub type WakeNotify = Arc<dyn Fn() + Send + Sync>;
+
 /// One `struct acpi_device`'s PM state.
 pub struct AcpiDevice {
     path: String,
     state: IrqSafeSpinLock<DevState>,
+    /// `wakeup.flags.notifier_present` + `wakeup.context.func`
+    /// (`acpi_add_pm_notifier`).
+    notifier: IrqSafeSpinLock<Option<WakeNotify>>,
 }
 
 impl fmt::Debug for AcpiDevice {
@@ -252,11 +282,26 @@ pub struct PowerResource {
     pub state: u8,
 }
 
+/// `pm_request_resume(dep->dev)` of one power-resource dependent.
+pub type DependentResume = Arc<dyn Fn() + Send + Sync>;
+
+/// `struct acpi_power_dependent_device`: the dependent (`key`, the
+/// device's identity) of one resource (`path`).
+struct Dependent {
+    resource: String,
+    key: u64,
+    resume: DependentResume,
+}
+
 /// The ACPI PM state of one firmware namespace.
 pub struct AcpiPm {
     fw: Arc<dyn AcpiFirmware>,
     devices: IrqSafeSpinLock<Vec<Arc<AcpiDevice>>>,
     resources: IrqSafeSpinLock<Vec<PowerResource>>,
+    /// Every resource's `dependents` list, in add order.
+    dependents: IrqSafeSpinLock<Vec<Dependent>>,
+    /// [`AcpiPm::acpi_bus_scan`] has scanned the whole namespace.
+    scanned_all: core::sync::atomic::AtomicBool,
 }
 
 impl fmt::Debug for AcpiPm {
@@ -283,9 +328,13 @@ pub fn acpi_pm_start(state: u8) {
     TARGET_SLEEP_STATE.store(state, Ordering::Release);
 }
 
-/// `acpi_pm_end`: the transition is over (or failed); the target is S0
-/// again.
+/// `acpi_pm_end`: the transition is over (or failed): unused power
+/// resources are turned off (`acpi_turn_off_unused_power_resources`, once
+/// the namespace was fully scanned) and the target is S0 again.
 pub fn acpi_pm_end() {
+    if let Some(pm) = FIRMWARE.get() {
+        pm.acpi_turn_off_unused_power_resources();
+    }
     TARGET_SLEEP_STATE.store(ACPI_STATE_S0, Ordering::Release);
 }
 
@@ -327,6 +376,8 @@ impl AcpiPm {
             fw,
             devices: IrqSafeSpinLock::new(Vec::new()),
             resources: IrqSafeSpinLock::new(Vec::new()),
+            dependents: IrqSafeSpinLock::new(Vec::new()),
+            scanned_all: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -387,6 +438,7 @@ impl AcpiPm {
         let dev = AcpiDevice {
             path: String::from(path),
             state: IrqSafeSpinLock::new(state),
+            notifier: IrqSafeSpinLock::new(None),
         };
         self.acpi_bus_get_power_flags(&dev);
         self.acpi_bus_get_wakeup_device_flags(&dev);
@@ -450,7 +502,10 @@ impl AcpiPm {
         if wakeup.sleep_state == ACPI_STATE_S5 && self.is_button(dev) {
             wakeup.sleep_state = ACPI_STATE_S4;
         }
-        wakeup.valid = self.fw.setup_gpe_for_wake(wakeup.gpe);
+        wakeup.valid = match wakeup.gpe_device.as_deref() {
+            None => self.fw.setup_gpe_for_wake(wakeup.gpe),
+            Some(block) => self.fw.setup_block_gpe_for_wake(block, wakeup.gpe),
+        };
         wakeup.prepare_count = 0;
         dev.state.lock().wakeup = Some(wakeup);
         let _ = self.acpi_device_sleep_wake(dev, 0, 0, 0);
@@ -476,9 +531,21 @@ impl AcpiPm {
         if items.len() < 2 {
             return None;
         }
-        // A package names a GPE block device: not supported here.
-        let Value::Integer(gpe) = items[0] else {
-            return None;
+        // A package names a GPE block device and the GPE index in it
+        // (`<reference, integer>`, at least two elements); an integer is a
+        // GPE of the FADT blocks.
+        let (gpe_device, gpe) = match &items[0] {
+            Value::Package(block) => {
+                if block.len() < 2 {
+                    return None;
+                }
+                let (Value::String(device), Value::Integer(gpe)) = (&block[0], &block[1]) else {
+                    return None;
+                };
+                (Some(device.clone()), *gpe as u32)
+            }
+            Value::Integer(gpe) => (None, *gpe as u32),
+            _ => return None,
         };
         let Value::Integer(sleep_state) = items[1] else {
             return None;
@@ -486,7 +553,8 @@ impl AcpiPm {
         let resources = self.acpi_extract_power_resources(&items, 2).ok()?;
         let mut wakeup = DeviceWakeup {
             valid: false,
-            gpe: u32::try_from(gpe).ok()?,
+            gpe_device,
+            gpe,
             sleep_state: u8::try_from(sleep_state).unwrap_or(u8::MAX),
             resources,
             prepare_count: 0,
@@ -614,14 +682,120 @@ impl AcpiPm {
         system_level
     }
 
-    /// `__acpi_power_on`: `_ON`, state on, or unknown and `-ENODEV`.
+    /// `__acpi_power_on`: `_ON`, state on, or unknown and `-ENODEV`. With
+    /// more than one dependent, each is asked to runtime-resume so its
+    /// driver can re-initialize the hardware that just got power back.
     fn __acpi_power_on(&self, path: &str) -> i32 {
         if self.fw.execute(&format!("{path}._ON"), &[]) != Ok(true) {
             self.set_resource(path, |r| r.state = ACPI_STATE_UNKNOWN);
             return -ENODEV;
         }
         self.set_resource(path, |r| r.state = RES_ON);
+        let resumes: Vec<DependentResume> = self
+            .dependents
+            .lock()
+            .iter()
+            .filter(|d| d.resource == path)
+            .map(|d| d.resume.clone())
+            .collect();
+        if resumes.len() > 1 {
+            for resume in resumes {
+                resume();
+            }
+        }
         0
+    }
+
+    /// `acpi_device_power_add_dependent(adev, dev)`: `key` (the dependent
+    /// device) joins the dependents of every `_PR0` resource of a
+    /// power-manageable `adev`, once each; nothing without `_PR0`. 0.
+    pub fn acpi_device_power_add_dependent(
+        &self,
+        adev: &AcpiDevice,
+        key: u64,
+        resume: DependentResume,
+    ) -> i32 {
+        let (manageable, list) = {
+            let s = adev.state.lock();
+            (
+                s.manageable,
+                s.states[usize::from(ACPI_STATE_D0)].resources.clone(),
+            )
+        };
+        if !manageable {
+            return 0;
+        }
+        let mut deps = self.dependents.lock();
+        for path in list {
+            if deps.iter().any(|d| d.resource == path && d.key == key) {
+                continue;
+            }
+            deps.push(Dependent {
+                resource: path,
+                key,
+                resume: resume.clone(),
+            });
+        }
+        0
+    }
+
+    /// `acpi_device_power_remove_dependent(adev, dev)`.
+    pub fn acpi_device_power_remove_dependent(&self, adev: &AcpiDevice, key: u64) {
+        let (manageable, list) = {
+            let s = adev.state.lock();
+            (
+                s.manageable,
+                s.states[usize::from(ACPI_STATE_D0)].resources.clone(),
+            )
+        };
+        if !manageable {
+            return;
+        }
+        self.dependents
+            .lock()
+            .retain(|d| !(d.key == key && list.contains(&d.resource)));
+    }
+
+    /// The dependents of resource `path` (diagnostics, tests).
+    pub fn dependent_count(&self, path: &str) -> usize {
+        self.dependents
+            .lock()
+            .iter()
+            .filter(|d| d.resource == path)
+            .count()
+    }
+
+    /// `acpi_turn_off_unused_power_resources`: in reverse registration
+    /// order, every resource that is on with no reference is turned off
+    /// (`__acpi_power_off`). Only once [`Self::acpi_bus_scan`] counted every
+    /// device's references; before that a resource of a device not yet
+    /// scanned would look unused.
+    pub fn acpi_turn_off_unused_power_resources(&self) {
+        if !self.scanned_all.load(Ordering::Acquire) {
+            return;
+        }
+        let unused: Vec<String> = self
+            .resources
+            .lock()
+            .iter()
+            .rev()
+            .filter(|r| r.ref_count == 0 && r.state == RES_ON)
+            .map(|r| r.path.clone())
+            .collect();
+        for path in unused {
+            let _ = self.__acpi_power_off(&path);
+        }
+    }
+
+    /// `acpi_bus_scan(ACPI_ROOT_OBJECT)`'s PM part for every namespace
+    /// device (`acpi_add_single_object` + `acpi_bus_init_power`), then, as
+    /// `acpi_scan_init` ends, `acpi_turn_off_unused_power_resources`.
+    pub fn acpi_bus_scan(&self) {
+        for path in self.fw.devices() {
+            let _ = self.device(&path);
+        }
+        self.scanned_all.store(true, Ordering::Release);
+        self.acpi_turn_off_unused_power_resources();
     }
 
     /// `__acpi_power_off`: `_OFF`, state off, or unknown and `-ENODEV`.
@@ -972,11 +1146,24 @@ impl AcpiPm {
     }
 
     /// `acpi_dev_pm_get_state(dev, adev, target_state, &d_min, &d_max)`:
-    /// `may_wakeup` is `device_may_wakeup(dev)` of the physical device.
+    /// `may_wakeup` is `device_may_wakeup(dev)` of the physical device and
+    /// `wake_irq` whether it has a wake IRQ (`dev->power.wakeirq`), which
+    /// at S0 makes `_S0W` decide even without a `_PRW` GPE.
     pub fn acpi_dev_pm_get_state(
         &self,
         dev: &AcpiDevice,
         may_wakeup: bool,
+        target_state: u8,
+    ) -> Result<(u8, u8), i32> {
+        self.acpi_dev_pm_get_state_irq(dev, may_wakeup, false, target_state)
+    }
+
+    /// [`Self::acpi_dev_pm_get_state`] with the device's wake IRQ.
+    pub fn acpi_dev_pm_get_state_irq(
+        &self,
+        dev: &AcpiDevice,
+        may_wakeup: bool,
+        wake_irq: bool,
         target_state: u8,
     ) -> Result<(u8, u8), i32> {
         let mut d_min = ACPI_STATE_D0;
@@ -1012,6 +1199,10 @@ impl AcpiPm {
                 && wakeup_info
                     .as_ref()
                     .is_some_and(|w| w.valid && w.sleep_state >= target_state);
+        } else if may_wakeup && wake_irq {
+            // ExclusiveAndWake / SharedAndWake IRQs are managed by the PM
+            // core (dev_pm_set_wake_irq); _S0W gives their wake D-state.
+            wakeup = true;
         } else {
             wakeup = wakeup_info.as_ref().is_some_and(|w| w.valid);
         }
@@ -1045,14 +1236,38 @@ impl AcpiPm {
         may_wakeup: bool,
         d_max_in: u8,
     ) -> i32 {
+        self.acpi_pm_device_sleep_state_qos(dev, may_wakeup, false, false, d_max_in)
+    }
+
+    /// [`Self::acpi_pm_device_sleep_state`] with the physical device's wake
+    /// IRQ and PM QoS: `no_power_off` (`dev_pm_qos_flags(dev,
+    /// PM_QOS_FLAG_NO_POWER_OFF) == PM_QOS_FLAGS_ALL`) caps a `d_max_in`
+    /// deeper than D2 at D2.
+    pub fn acpi_pm_device_sleep_state_qos(
+        &self,
+        dev: &AcpiDevice,
+        may_wakeup: bool,
+        wake_irq: bool,
+        no_power_off: bool,
+        d_max_in: u8,
+    ) -> i32 {
         if d_max_in > ACPI_STATE_D3_COLD {
             return -EINVAL;
         }
-        let (d_min, mut d_max) =
-            match self.acpi_dev_pm_get_state(dev, may_wakeup, acpi_target_system_state()) {
-                Ok(range) => range,
-                Err(e) => return e,
-            };
+        let d_max_in = if d_max_in > ACPI_STATE_D2 && no_power_off {
+            ACPI_STATE_D2
+        } else {
+            d_max_in
+        };
+        let (d_min, mut d_max) = match self.acpi_dev_pm_get_state_irq(
+            dev,
+            may_wakeup,
+            wake_irq,
+            acpi_target_system_state(),
+        ) {
+            Ok(range) => range,
+            Err(e) => return e,
+        };
         if d_max_in < d_min {
             return -EINVAL;
         }
@@ -1176,7 +1391,12 @@ impl AcpiPm {
             let _ = self.acpi_disable_wakeup_device_power(dev);
         }
         let error = self.acpi_enable_wakeup_device_power(dev, target_state);
-        let Some(gpe) = dev.wakeup().map(|w| w.gpe) else {
+        // A GPE block device's GPE is never installed (see the module doc).
+        let Some(gpe) = dev
+            .wakeup()
+            .filter(|w| w.gpe_device.is_none())
+            .map(|w| w.gpe)
+        else {
             return error;
         };
         if error != 0 {
@@ -1229,6 +1449,84 @@ impl AcpiPm {
         self.acpi_device_wakeup_enable(dev, acpi_target_system_state())
     }
 
+    // ── device_pm.c: wake notifications ───────────────────────────────
+
+    /// Whether this is the machine's namespace ([`Self::firmware`]), whose
+    /// devices' notifications come from the AML interpreter.
+    fn is_firmware(&self) -> bool {
+        FIRMWARE.get().is_some_and(|f| core::ptr::eq(self, &**f))
+    }
+
+    /// `acpi_add_pm_notifier(adev, dev, func)`: the device's system notify
+    /// handler (`acpi_install_notify_handler(.., acpi_pm_notify_handler)`,
+    /// an AML `Notify` handler for the firmware's namespace) with `func` as
+    /// its wakeup context. `-EEXIST`-free: a second call replaces `func`
+    /// and keeps the one handler.
+    pub fn acpi_add_pm_notifier(&self, adev: &AcpiDevice, func: WakeNotify) {
+        let fresh = adev.notifier.lock().replace(func).is_none();
+        if fresh && self.is_firmware() {
+            narf_aml::sync::register_notify_handler(adev.path(), acpi_pm_notify_handler);
+        }
+    }
+
+    /// `acpi_remove_pm_notifier(adev)`.
+    pub fn acpi_remove_pm_notifier(&self, adev: &AcpiDevice) {
+        if adev.notifier.lock().take().is_some() && self.is_firmware() {
+            let _ = narf_aml::sync::unregister_notify_handler(adev.path(), acpi_pm_notify_handler);
+        }
+    }
+
+    /// `acpi_pm_notify_handler(handle, val)` for the device at `path`:
+    /// only `ACPI_NOTIFY_DEVICE_WAKE` (2), and only with a notifier, runs
+    /// the wakeup context. (`pm_wakeup_ws_event(adev->wakeup.ws, ..)` has
+    /// no target: NARF keeps no wakeup source for ACPI devices.) Returns
+    /// whether a context ran.
+    pub fn acpi_pm_notify(&self, path: &str, value: u64) -> bool {
+        if value != ACPI_NOTIFY_DEVICE_WAKE {
+            return false;
+        }
+        let Some(adev) = self.devices.lock().iter().find(|d| d.path == path).cloned() else {
+            return false;
+        };
+        let func = adev.notifier.lock().clone();
+        match func {
+            Some(func) => {
+                func();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// ACPICA's implicit notify for `gpe` (`ACPI_GPE_DISPATCH_NOTIFY`,
+    /// set up by `acpi_setup_gpe_for_wake` for a GPE without a `_Lxx` /
+    /// `_Exx` method): `ACPI_NOTIFY_DEVICE_WAKE` to every device on the
+    /// GPE's notify list, i.e. every scanned device whose valid `_PRW`
+    /// names this FADT GPE (`acpi_ev_asynch_execute_gpe_method`). Returns
+    /// whether the GPE has such devices (ACPICA disables a GPE that has
+    /// neither a method nor a notify list).
+    pub fn acpi_ev_implicit_notify(&self, gpe: u32) -> bool {
+        let targets: Vec<String> = self
+            .devices
+            .lock()
+            .iter()
+            .filter(|d| {
+                d.wakeup()
+                    .is_some_and(|w| w.valid && w.gpe_device.is_none() && w.gpe == gpe)
+            })
+            .map(|d| d.path.clone())
+            .collect();
+        for path in &targets {
+            if self.is_firmware() {
+                // The OS notify handlers (acpi_pm_notify_handler among them).
+                narf_aml::sync::dispatch_notify(path, ACPI_NOTIFY_DEVICE_WAKE);
+            } else {
+                self.acpi_pm_notify(path, ACPI_NOTIFY_DEVICE_WAKE);
+            }
+        }
+        !targets.is_empty()
+    }
+
     // ── wakeup.c / sleep.c ────────────────────────────────────────────
 
     fn wakeup_devices(&self, sleep_state: u8) -> Vec<(Arc<AcpiDevice>, u32)> {
@@ -1237,7 +1535,10 @@ impl AcpiPm {
             .into_iter()
             .filter_map(|d| {
                 let w = d.wakeup()?;
-                (w.valid && sleep_state <= w.sleep_state && w.prepare_count > 0)
+                (w.valid
+                    && w.gpe_device.is_none()
+                    && sleep_state <= w.sleep_state
+                    && w.prepare_count > 0)
                     .then_some((d, w.gpe))
             })
             .collect()
@@ -1290,6 +1591,48 @@ impl AcpiPm {
         let _ = self.acpi_sleep_prepare(ACPI_STATE_S5);
         self.fw.disable_all_gpes();
     }
+}
+
+/// `ACPI_NOTIFY_DEVICE_WAKE`.
+pub const ACPI_NOTIFY_DEVICE_WAKE: u64 = 2;
+
+/// `acpi_pm_notify_handler` as the AML `Notify` handler of the firmware
+/// namespace's devices.
+fn acpi_pm_notify_handler(target: &str, value: u64) {
+    if let Some(pm) = FIRMWARE.get() {
+        pm.acpi_pm_notify(target, value);
+    }
+}
+
+/// The machine namespace's ACPI device at `path` if it has been scanned
+/// already (no scan is started; `None` before [`AcpiPm::firmware`] exists).
+pub fn cached_firmware_device(path: &str) -> Option<Arc<AcpiDevice>> {
+    FIRMWARE
+        .get()?
+        .devices
+        .lock()
+        .iter()
+        .find(|d| d.path == path)
+        .cloned()
+}
+
+/// Drop the machine namespace's cached ACPI device at `path` (fixtures
+/// whose scoped namespace ends).
+#[doc(hidden)]
+pub fn __test_forget_firmware_device(path: &str) {
+    if let Some(pm) = FIRMWARE.get() {
+        pm.devices.lock().retain(|d| d.path != path);
+    }
+}
+
+/// ACPICA's implicit notify for an SCI's GPE without a `_Lxx` / `_Exx`
+/// method (the platform's GPE dispatch calls this): see
+/// [`AcpiPm::acpi_ev_implicit_notify`]. `false` before any ACPI device was
+/// scanned.
+pub fn acpi_ev_implicit_notify(gpe: u32) -> bool {
+    FIRMWARE
+        .get()
+        .is_some_and(|pm| pm.acpi_ev_implicit_notify(gpe))
 }
 
 /// `acpi_power_off`: `acpi_enter_sleep_state(ACPI_STATE_S5)` with the
