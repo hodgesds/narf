@@ -269,11 +269,32 @@ them.
   closed, `-ESHUTDOWN` / last value across a crash, `-ETIMEDOUT`) and the
   cooling device's get/set state (0..=100 % data-TX off through
   `WMI_THERM_THROT_SET_CONF_CMDID`, `-EINVAL` above 100, recorded only
-  while the radio is closed). Not yet published: NARF's hwmon
-  `HwmonDevice::read_temp` is synchronous and lives in a crate ath11k does
-  not depend on, and `power::thermal` cooling devices are all driven by
-  the system governor, whereas Linux leaves ath11k's cooling device
-  unbound on x86 (state 0).
+  while the radio is closed). Not yet published to hwmon / thermal sysfs
+  (Linux `ath11k_thermal_register`: hwmon `ath11k_hwmon` `temp1_input` and
+  the `ath11k_thermal` cooling device, max state 100). Design, deferred
+  (≈350–450 lines over ath11k, `drivers/hwmon`, `power`):
+  - Sensor: an `Ath11kHwmon` (`name` "ath11k_hwmon", label `temp1`)
+    implementing `narf_drivers_hwmon::HwmonDevice`, built-in only (the
+    module has no hwmon KABI; optional dependency under `builtin`, no
+    crate cycle). `read_temp` runs in a synchronous sysfs show, possibly
+    inside an executor poll where `block_on` panics (AGENTS.md bridge
+    rules), so it cannot wait for WMI: like GET_SURVEY and the TX-power
+    readback it returns the last `Rt::thermal` sample (×1000) and sets a
+    request flag the runtime worker services with `read_temperature_millic`.
+    LINUX-GAP: the first read is absent and later reads are one sample old
+    (Linux reads live and waits up to 5 s; `-ENETDOWN` maps to absent).
+  - Registration: `drivers/hwmon` builds `/sys/class/hwmon` once at
+    `Stage::Late` (`populate_hwmon_class`), before ath11k's asynchronous
+    MHI/QMI bring-up finishes, so it needs a late-registration entry that
+    populates the next `hwmonN` when the class already exists.
+  - Cooling device: not `power::thermal::register_cooling_device` (its
+    `StepPolicy` drives every registered device on any zone crossing,
+    while Linux leaves ath11k's device unbound on x86, state 0). A
+    sysfs-only `/sys/class/thermal/cooling_deviceN` node instead:
+    `power::sysfs_bridge::register_cooling_device_sysfs` is read-only and
+    takes a caller-chosen index today, so it needs index allocation and a
+    `cur_state` store that validates 0..=100 (`-EINVAL`) and queues
+    `set_thermal_throttling` on the runtime worker.
 - `mhi_host::MhiController::{system_suspend, system_resume_force,
   power_down_for_system_suspend}` — Linux MHI M3 WoW transport handoff and
   the separate normal-suspend power-off half.
