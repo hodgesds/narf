@@ -480,8 +480,19 @@ auto-detached). `rtnl_xdp_attached(iface)` feeds `IFLA_XDP`; rtnetlink
 resolved through the syscall layer's `install_prog_fd_resolver`) and
 `RTM_NEWLINK` reports it (`rtnl_xdp_fill`). The `netdev` generic-netlink
 family (`netdev_genl`, id 0x1A, groups `mgmt` 40 / `page-pool` 41) answers
-`NETDEV_CMD_DEV_GET` do/dump (`netdev_nl_dev_fill`) and sends
-`NETDEV_CMD_DEV_CHANGE_NTF` when a driver's `xdp_features` appear.
+`NETDEV_CMD_DEV_GET` do/dump (`netdev_nl_dev_fill`), sends
+`DEV_ADD_NTF` / `DEV_DEL_NTF` from the netdev notifier and
+`DEV_CHANGE_NTF` when a driver's `xdp_features` change, answers
+`NAPI_GET` / `NAPI_SET` for the NAPI instances drivers register
+(`napi_add` / `napi_del` / `netif_napi_set_irq`, ids from `MIN_NAPI_ID`;
+the config is stored), `QUEUE_GET` for each running device's queues
+(`netif_queue_set_napi`, the `XSK` nest for a zero-copy socket), and
+`QSTATS_GET` / `PAGE_POOL_GET` / `PAGE_POOL_STATS_GET` for drivers without
+`netdev_stat_ops` or page pools; `BIND_RX` / `BIND_TX` / `QUEUE_CREATE`
+check their attributes and device, then refuse (`-EOPNOTSUPP`). Every
+interface's XDP state is cleared at its unregistration (`dev_xdp_uninstall`
+from the `NETDEV_UNREGISTER` notifier), with or without an `ndo_bpf`
+driver.
 
 **`xdp_buff` (`bypass::xdp_buff`).** `XdpBuff { hard, data, data_end, frags }`
 is `struct xdp_buff` over the driver's buffer (`hard.len()` = `frame_sz`, the
@@ -491,6 +502,55 @@ is `struct xdp_buff` over the driver's buffer (`hard.len()` = `frame_sz`, the
 `xdp_buff_len` are `net/core/filter.c`'s helpers (frag shrink / grow,
 `bpf_xdp_pointer` checks) over the parts, shared with `narf-bpf`'s
 interpreter; `XdpFrame` is `struct xdp_frame` for `ndo_xdp_xmit`.
+
+`XdpBuff::data_meta` is `xdp->data_meta` (`XdpBuff::prepare(.., meta_valid)`;
+`XdpBuff::new` prepares without metadata room, `data_meta = data + 1`),
+`xdp_adjust_meta` is `bpf_xdp_adjust_meta`, and `XdpBuff::rx_meta`
+(`XdpRxMeta`: `XdpMetaVal` per op — unsupported, no data, or the value) is the
+receiving driver's `xdp_metadata_ops` answer for the frame, which the BPF
+metadata kfuncs return; `bpf_prog_run_xdp_slice_meta` / `XdpProgram::run_meta`
+carry it for the slice entry. `XdpDevice::xdp_rx_metadata_features()`
+(`NETDEV_XDP_RX_METADATA_*`) and `xdp_zc_max_segs()` (default 1) feed
+`NETDEV_CMD_DEV_GET`. `XdpProgram::dev_bound_ifindex()` is a device-bound
+program's device: `dev_xdp_install` refuses it on another device ("Program
+bound to different device") and in generic mode (`-EINVAL`).
+
+**cpumap (`bypass::cpumap`).** `cpu_map_enqueue(cpu, XdpFrameBuf)` is a
+native driver's cpumap redirect: the frame (`-EINVAL` for a CPU past the
+online ones) joins CPU `cpu`'s queue (`CPU_MAP_QSIZE` frames; a full queue
+returns the frame and counts a drop), and that CPU's cpumap thread — a
+normal-class task bound to the CPU — builds the skb from the frame
+(`__xdp_build_skb_from_frame`: the receiving device, no checksum verdict,
+RX hash, RX queue, VLAN tag or timestamp; the metadata is not carried) and
+passes it to the stack. `xdp_frame_copy` builds an owned frame from a lent
+one for a driver whose buffers have no XDP headroom. A generic program's
+cpumap redirect still continues on the local stack with the skb's fields.
+
+**XSK map (`bypass::xsk`).** An XSK map slot names an AF_XDP socket by its
+map id (`xsk_map_id`, resolved by `xsk_by_id` while the socket is open);
+`XdpAction::RedirectXsk { id }` is `XDP_REDIRECT` into one, and the receiver
+calls `xsk_rcv(id, iface, queue, bytes)` — `__xsk_map_redirect` → `xsk_rcv`
+in copy mode: `xsk_rcv_check` (`-ENXIO` unbound, `-EINVAL` another device or
+queue, `-ENOSPC` past a chunk), a FILL chunk (`-ENOMEM`), the copy, the RX
+descriptor (`-ENOBUFS`); `xsk_generic_rcv` for the stack's generic XDP. A
+zero-copy queue publishes its own UMEM buffer to its bound socket instead.
+
+**Owned `xdp_frame` (`bypass::xdp_frame`).** `XdpFrame<'_>` is a frame lent
+for one `ndo_xdp_xmit` call (the target copies). `XdpFrameBuf` is the frame
+handed over: `XdpFrameBuf::from_parts(data, frags, XdpFrameInfo, mem_type,
+mem)` is `xdp_convert_buff_to_frame` / `xdp_update_frame_from_buff` (`-ENOSPC`
+when the headroom less the metadata cannot hold `sizeof(struct xdp_frame)`)
+over segments (`XdpFrameSeg { cpu, dma, len }`, the receiving device's DMA
+address, mapped as is by a target in the shared DMA space) whose memory `mem`
+owns; dropping the frame is `xdp_return_frame` (`__xdp_return` by
+`XdpMemType`). `XdpDevice::xdp_xmit_frames(Vec<XdpFrameBuf>, flags) ->
+Result<u32, i32>` is `ndo_xdp_xmit` with the frames handed over (a driver
+keeps each frame it took until its TX clean; the default lends them to
+`xdp_xmit` and returns them all); `xdp_do_flush_frames(target, frames)` is
+`bq_xmit_all` for them (frames not taken are returned and counted as XDP send
+drops); `xdp_enqueue_multi_frames(targets, frame)` is `dev_map_enqueue_multi`'s
+hand-out (`xdpf_clone` for all but the last target, `-EOPNOTSUPP` for a frame
+with frags, `-ENOMEM`); `xdpf_clone` copies into a fresh order-0 page.
 
 **Redirect.** `xdp_do_redirect(ifindex, len, has_frags) -> Result<XdpRedirectTarget,
 i32>` is `xdp_do_redirect` for a `bpf_redirect` target: `-EINVAL` for an

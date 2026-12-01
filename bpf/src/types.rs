@@ -985,6 +985,35 @@ unsafe impl BpfType for XdpCtx {
     }
 }
 
+/// The XDP context for a kfunc that only reads the frame's metadata
+/// (`bpf_xdp_metadata_rx_*`): as [`XdpCtx`], `READONLY`, so the verifier
+/// keeps the proven packet bounds across the call — Linux's metadata kfuncs
+/// leave `data` / `data_end` where they were.
+#[derive(Copy, Clone, Debug)]
+pub struct XdpMdCtx(u64);
+
+// SAFETY: as `XdpCtx`; never dereferenced, the interpreter intercepts every
+// kfunc that takes one.
+unsafe impl BpfType for XdpMdCtx {
+    const DESC: ArgDesc = ArgDesc {
+        kind: TypeKind::Ptr {
+            kind: PtrKind::Ctx,
+            key: TypeKey::NONE,
+        },
+        domain: ValidityDomain::NonPreemptible,
+        flags: ArgFlags::READONLY,
+    };
+    const LEGAL_IN_RET: bool = false;
+    #[inline]
+    unsafe fn from_raw(raw: u64, _next: u64) -> Self {
+        Self(raw)
+    }
+    #[inline]
+    fn into_raw(self) -> u64 {
+        self.0
+    }
+}
+
 // ── flag-carrying wrappers ──────────────────────────────────────────
 
 /// A value the verifier has proved constant. Linux spells it `__k`.

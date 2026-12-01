@@ -102,7 +102,11 @@ const PL_LOG_BUF: usize = 32;
 const PL_PROG_FLAGS: usize = 44;
 /// `BPF_F_XDP_HAS_FRAGS`: the XDP program handles multi-buffer frames.
 const BPF_F_XDP_HAS_FRAGS: u32 = 1 << 5;
+/// `BPF_F_XDP_DEV_BOUND_ONLY`: bind the program to `prog_ifindex` without
+/// offloading it (the metadata kfuncs need this).
+const BPF_F_XDP_DEV_BOUND_ONLY: u32 = 1 << 6;
 const PL_PROG_NAME: usize = 48;
+const PL_PROG_IFINDEX: usize = 64;
 const PL_FD_ARRAY: usize = 120;
 const PL_LOG_TRUE_SIZE: usize = 140;
 const PL_FD_ARRAY_CNT: usize = 148;
@@ -498,6 +502,42 @@ fn task_fd_query(attr_uptr: u64, size: usize) -> i64 {
     0
 }
 
+/// `bpf_prog_dev_bound_init` for a load with `prog_ifindex` (`dev_bound =
+/// !!attr->prog_ifindex`): an XDP program only (`SCHED_CLS` has no NARF
+/// hook), flags within `BPF_F_XDP_DEV_BOUND_ONLY | BPF_F_XDP_HAS_FRAGS`, frags
+/// only with `DEV_BOUND_ONLY`, a device of that ifindex (`-EINVAL`) with
+/// `ndo_bpf` (`bpf_dev_offload_check`: `-EOPNOTSUPP`); without
+/// `DEV_BOUND_ONLY` the program asks to be offloaded, and no NARF device is
+/// an offload device (`ondev->offdev`: `-EINVAL`). Returns the ifindex the
+/// program is bound to.
+fn prog_dev_bound_init(prog_type: u32, prog_flags: u32, ifindex: u32) -> Result<u32, i64> {
+    if prog_type != BPF_PROG_TYPE_XDP {
+        return Err(-EINVAL);
+    }
+    if prog_flags & !(BPF_F_XDP_DEV_BOUND_ONLY | BPF_F_XDP_HAS_FRAGS) != 0 {
+        return Err(-EINVAL);
+    }
+    // Frags are allowed only if program is dev-bound-only, but not if it is
+    // requesting bpf offload.
+    if prog_flags & BPF_F_XDP_HAS_FRAGS != 0 && prog_flags & BPF_F_XDP_DEV_BOUND_ONLY == 0 {
+        return Err(-EINVAL);
+    }
+    let Some(dev) = narf_net::iface::snapshot_all()
+        .into_iter()
+        .find(|nic| nic.ifindex == ifindex)
+    else {
+        return Err(-EINVAL);
+    };
+    if narf_net::bypass::classifier::xdp_device(&dev.name).is_none() {
+        // ENOTSUP == EOPNOTSUPP.
+        return Err(-ENOTSUP);
+    }
+    if prog_flags & BPF_F_XDP_DEV_BOUND_ONLY == 0 {
+        return Err(-EINVAL);
+    }
+    Ok(ifindex)
+}
+
 fn prog_load(attr_uptr: u64, size: usize) -> i64 {
     let attr = match read_attr(attr_uptr, size) {
         Ok(a) => a,
@@ -579,6 +619,20 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
         Err(e) => return e,
     };
 
+    // prog->aux->dev_bound = !!attr->prog_ifindex; bpf_prog_dev_bound_init.
+    let prog_ifindex = if size >= PL_PROG_IFINDEX + 4 {
+        u32_at(&attr, PL_PROG_IFINDEX)
+    } else {
+        0
+    };
+    let xdp_dev_bound_ifindex = if prog_ifindex != 0 {
+        match prog_dev_bound_init(prog_type, u32_at(&attr, PL_PROG_FLAGS), prog_ifindex) {
+            Ok(i) => i,
+            Err(e) => return e,
+        }
+    } else {
+        0
+    };
     let load_result = BpfProg::load_with_metadata(
         load_cap(),
         LoadRequest {
@@ -595,6 +649,7 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             linux_prog_type: Some(prog_type),
             // `prog->aux->xdp_has_frags = attr->prog_flags & BPF_F_XDP_HAS_FRAGS`.
             xdp_has_frags: u32_at(&attr, PL_PROG_FLAGS) & BPF_F_XDP_HAS_FRAGS != 0,
+            xdp_dev_bound_ifindex,
         },
     );
     let prog = match load_result {
@@ -1249,6 +1304,10 @@ fn map_lookup_elem(attr_uptr: u64, size: usize) -> i64 {
         Ok(a) => a,
         Err(e) => return e,
     };
+    // xsk_map_lookup_elem_sys_only.
+    if a.map.attr().kind == MapKind::XskMap {
+        return -ENOTSUP;
+    }
     // The syscall view: for a per-CPU kind this is every CPU's slot, so the
     // caller's buffer is `cpus * round_up(value_size, 8)` bytes. Linux requires
     // exactly the same and the man page says so; getting it wrong here would
@@ -1264,6 +1323,65 @@ fn map_lookup_elem(attr_uptr: u64, size: usize) -> i64 {
     }
 }
 
+/// `BPF_ANY` / `BPF_NOEXIST` / `BPF_EXIST`.
+const BPF_NOEXIST: u64 = 1;
+const BPF_EXIST: u64 = 2;
+
+/// The AF_XDP socket an fd names (`sockfd_lookup`: `-EBADF`, `-ENOTSOCK`;
+/// another family `-EOPNOTSUPP`; no RX ring yet `-ENOBUFS`).
+fn xsk_from_fd(fd: u32) -> Result<alloc::sync::Arc<narf_net::bypass::xdp::XdpSocket>, i64> {
+    let ops = match fd::with_table(current_task_id(), |t| t.get(fd).map(|e| e.ops.clone())) {
+        Some(Some(o)) => o,
+        _ => return Err(-EBADF),
+    };
+    let Some(sock) = ops
+        .as_any()
+        .and_then(|a| a.downcast_ref::<crate::socket::SocketFile>())
+    else {
+        // ENOTSOCK.
+        return Err(-88);
+    };
+    sock.xsk_kernel_socket()
+}
+
+/// `xsk_map_update_elem`: `-EINVAL` for flags past `BPF_EXIST`, `-E2BIG`
+/// past `max_entries`, the socket from the value's fd, then the slot rules —
+/// the same socket again is 0, `BPF_NOEXIST` over a socket `-EEXIST`,
+/// `BPF_EXIST` over none `-ENOENT`. The slot stores the socket's map id.
+fn xsk_map_update(a: &ElemArgs, value: &[u8]) -> i64 {
+    if a.flags > BPF_EXIST {
+        return -EINVAL;
+    }
+    let i = u32::from_le_bytes(a.key[..4].try_into().unwrap_or([0; 4]));
+    if i >= a.map.attr().max_entries {
+        return -E2BIG;
+    }
+    let fd = u32::from_le_bytes(value[..4].try_into().unwrap_or([0; 4]));
+    let xs = match xsk_from_fd(fd) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let id = narf_net::bypass::xsk::xsk_map_id(&xs);
+    let old = a.map.xskmap_lookup(i);
+    if old == Some(id) {
+        return 0;
+    }
+    if old.is_some() && a.flags == BPF_NOEXIST {
+        return -EEXIST;
+    }
+    if old.is_none() && a.flags == BPF_EXIST {
+        return -ENOENT;
+    }
+    let write = match a.map.begin_sys_write() {
+        Ok(w) => w,
+        Err(e) => return -(i64::from(e.errno())),
+    };
+    match write.update(&a.key, &id.to_le_bytes(), 0) {
+        Ok(()) => 0,
+        Err(e) => -(i64::from(e.errno())),
+    }
+}
+
 fn map_update_elem(attr_uptr: u64, size: usize) -> i64 {
     let a = match elem_args(attr_uptr, size, true, false, true) {
         Ok(a) => a,
@@ -1274,6 +1392,9 @@ fn map_update_elem(attr_uptr: u64, size: usize) -> i64 {
         Ok(v) => v,
         Err(e) => return -(e as i64),
     };
+    if a.map.attr().kind == MapKind::XskMap {
+        return xsk_map_update(&a, &value);
+    }
     let write = match a.map.begin_sys_write() {
         Ok(w) => w,
         Err(e) => return -(i64::from(e.errno())),
@@ -1293,6 +1414,18 @@ fn map_delete_elem(attr_uptr: u64, size: usize) -> i64 {
         Ok(w) => w,
         Err(e) => return -(i64::from(e.errno())),
     };
+    // xsk_map_delete_elem: `-EINVAL` past `max_entries`, else the slot
+    // empties.
+    if a.map.attr().kind == MapKind::XskMap {
+        let i = u32::from_le_bytes(a.key[..4].try_into().unwrap_or([0; 4]));
+        if i >= a.map.attr().max_entries {
+            return -EINVAL;
+        }
+        return match write.update(&a.key, &0u32.to_le_bytes(), 0) {
+            Ok(()) => 0,
+            Err(e) => -(i64::from(e.errno())),
+        };
+    }
     match write.delete(&a.key) {
         Ok(()) => 0,
         Err(e) => -(i64::from(e.errno())),

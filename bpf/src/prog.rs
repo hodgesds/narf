@@ -90,7 +90,20 @@ const XDP_PACKET_KEY: narf_bpf_verifier::TypeKey = narf_bpf_verifier::TypeKey(
     narf_bpf_verifier::kfunc::fnv1a32_nonzero("narf_bpf::xdp_packet"),
 );
 
-const XDP_CTX: [narf_bpf_verifier::ArgDesc; 2] = [
+/// The metadata area `[data_meta, data)` of `struct xdp_md` — a region of
+/// its own, bounded by its own end word, as Linux's `PTR_TO_PACKET_META` is
+/// bounded by `data`.
+const XDP_META_KEY: narf_bpf_verifier::TypeKey = narf_bpf_verifier::TypeKey(
+    narf_bpf_verifier::kfunc::fnv1a32_nonzero("narf_bpf::xdp_meta"),
+);
+
+/// The XDP context words: `data`, `data_end`, `data_meta` and the metadata
+/// area's end (`data` again — NARF's verifier bounds a region by a paired
+/// end word, so the metadata gets its own). Linux's `struct xdp_md` puts
+/// `data_meta` third; the fourth word is NARF's.
+const XDP_CTX_WORDS: usize = 4;
+
+const XDP_CTX: [narf_bpf_verifier::ArgDesc; XDP_CTX_WORDS] = [
     // `data` — the packet's writable base. No `READONLY`: a store through a
     // derived data pointer is admitted, and the verifier bounds it against
     // `data_end` exactly as it does a load (`fixpoint::access` checks the same
@@ -118,6 +131,26 @@ const XDP_CTX: [narf_bpf_verifier::ArgDesc; 2] = [
         domain: narf_bpf_verifier::ValidityDomain::NonPreemptible,
         flags: narf_bpf_verifier::ArgFlags::READONLY,
     },
+    // `data_meta` — writable, bounded by the next word as `data` is by
+    // `data_end`. Past its end (`data + 1`) when the buffer has no metadata
+    // room, so no access is ever proven there.
+    narf_bpf_verifier::ArgDesc {
+        kind: narf_bpf_verifier::TypeKind::Ptr {
+            kind: narf_bpf_verifier::PtrKind::Mem,
+            key: XDP_META_KEY,
+        },
+        domain: narf_bpf_verifier::ValidityDomain::NonPreemptible,
+        flags: narf_bpf_verifier::ArgFlags::NONE,
+    },
+    // The metadata area's exclusive end (`data`).
+    narf_bpf_verifier::ArgDesc {
+        kind: narf_bpf_verifier::TypeKind::Ptr {
+            kind: narf_bpf_verifier::PtrKind::MemEnd,
+            key: XDP_META_KEY,
+        },
+        domain: narf_bpf_verifier::ValidityDomain::NonPreemptible,
+        flags: narf_bpf_verifier::ArgFlags::READONLY,
+    },
 ];
 
 /// Why loading failed.
@@ -140,6 +173,10 @@ pub enum LoadError {
     TypedProbeTooLarge,
     /// XDP frames are borrowed only for an atomic classifier callback.
     XdpRequiresAtomic,
+    /// A `bpf_xdp_metadata_rx_*` call in a program that is not device-bound
+    /// (`bpf_dev_bound_kfunc_check`: "metadata kfuncs require device-bound
+    /// program", `-EINVAL`).
+    MetadataKfuncNotDevBound,
     /// A socket filter runs atomically on a read-only packet: it must be
     /// atomic and may not call the XDP packet intrinsics (Linux's
     /// `sk_filter_func_proto` offers no XDP helper, so the verifier rejects
@@ -220,6 +257,9 @@ pub struct BpfProg {
     linux_prog_type: Option<u32>,
     /// `prog->aux->xdp_has_frags`: loaded with `BPF_F_XDP_HAS_FRAGS`.
     xdp_has_frags: bool,
+    /// `prog->aux->offload->netdev->ifindex` of a device-bound program
+    /// (`prog_ifindex` with `BPF_F_XDP_DEV_BOUND_ONLY`); 0 for none.
+    xdp_dev_bound_ifindex: u32,
     /// The validated instruction image. Verification does not rewrite
     /// instructions — lowering happens once, in the JIT (spec §1.7).
     insns: Vec<Insn>,
@@ -325,6 +365,10 @@ pub struct LoadMetadata {
     pub linux_prog_type: Option<u32>,
     /// `BPF_F_XDP_HAS_FRAGS` in `prog_flags` (`prog->aux->xdp_has_frags`).
     pub xdp_has_frags: bool,
+    /// The device a `BPF_F_XDP_DEV_BOUND_ONLY` program is bound to
+    /// (`prog_ifindex`, `bpf_prog_dev_bound_init`); 0 for none. Only a
+    /// device-bound program may call the `bpf_xdp_metadata_rx_*` kfuncs.
+    pub xdp_dev_bound_ifindex: u32,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -453,6 +497,7 @@ impl BpfProg {
                 created_by_uid: 0,
                 linux_prog_type: None,
                 xdp_has_frags: false,
+                xdp_dev_bound_ifindex: 0,
             },
         )
     }
@@ -766,6 +811,14 @@ impl BpfProg {
                     .kfunc_calls
                     .iter()
                     .any(|c| crate::kfuncs::is_xdp_intrinsic(c.id));
+                // bpf_dev_bound_kfunc_check.
+                if metadata.xdp_dev_bound_ifindex == 0
+                    && v.kfunc_calls
+                        .iter()
+                        .any(|c| crate::kfuncs::is_xdp_metadata(c.id))
+                {
+                    return Err(LoadError::MetadataKfuncNotDevBound);
+                }
                 if sk_filter && uses_xdp_adjust {
                     return Err(LoadError::SocketFilterContext);
                 }
@@ -809,6 +862,7 @@ impl BpfProg {
             created_by_uid: metadata.created_by_uid,
             linux_prog_type: metadata.linux_prog_type,
             xdp_has_frags: metadata.xdp_has_frags,
+            xdp_dev_bound_ifindex: metadata.xdp_dev_bound_ifindex,
             insns: req.insns,
             context: req.context,
             struct_ops,
@@ -954,6 +1008,13 @@ impl BpfProg {
     #[must_use]
     pub const fn xdp_has_frags(&self) -> bool {
         self.xdp_has_frags
+    }
+
+    /// The ifindex a device-bound program is bound to (0: none).
+    #[inline]
+    #[must_use]
+    pub const fn xdp_dev_bound_ifindex(&self) -> u32 {
+        self.xdp_dev_bound_ifindex
     }
 
     /// The map named by this file descriptor, or `None`.
@@ -1226,20 +1287,29 @@ impl BpfProg {
     /// runs against `frame` directly with no staging copy, so the common RX path
     /// is untouched.
     pub fn run_xdp(&self, frame: &mut [u8]) -> Option<(Outcome, usize)> {
+        self.run_xdp_meta(frame, None)
+    }
+
+    /// [`Self::run_xdp`] with the receiving driver's `xdp_metadata_ops`
+    /// answers (`bpf_xdp_metadata_rx_*`). The frame's metadata area starts
+    /// empty and valid (`data_meta = data`), as the generic path prepares
+    /// its `xdp_buff` (`bpf_prog_run_generic_xdp`: `meta_valid = true`).
+    pub fn run_xdp_meta(
+        &self,
+        frame: &mut [u8],
+        meta: Option<&narf_net::bypass::xdp_buff::XdpRxMeta>,
+    ) -> Option<(Outcome, usize)> {
         if self.linux_prog_type != Some(BPF_PROG_TYPE_XDP) || self.context != Context::Atomic {
             return None;
         }
         if self.uses_xdp_adjust {
-            return self.run_xdp_staged(frame);
+            return self.run_xdp_staged(frame, meta);
         }
         let range = frame.as_ptr_range();
         let len = frame.len();
-        let outcome = self.run_atomic_inner_with_region(
-            [range.start as u64, range.end as u64, 0, 0],
-            2,
-            Some(frame),
-            None,
-        )?;
+        let (s, e) = (range.start as u64, range.end as u64);
+        let outcome =
+            self.run_atomic_inner_with_region([s, e, s, s], XDP_CTX_WORDS, Some(frame), None)?;
         Some((outcome, len))
     }
 
@@ -1282,19 +1352,20 @@ impl BpfProg {
     /// into `frame`, truncated to `frame.len()` — the delivery/retransmit ceiling
     /// — and its length returned. Always interpreted: the JIT refuses a program
     /// that calls an adjust intrinsic.
-    fn run_xdp_staged(&self, frame: &mut [u8]) -> Option<(Outcome, usize)> {
+    fn run_xdp_staged(
+        &self,
+        frame: &mut [u8],
+        meta: Option<&narf_net::bypass::xdp_buff::XdpRxMeta>,
+    ) -> Option<(Outcome, usize)> {
         // Larger than a staged buffer fits: deliver it unresized rather than
-        // truncating. The program still runs against the frame directly; any
-        // adjust it attempts finds no headroom/tailroom and returns `-ENOMEM`.
+        // truncating. The program runs interpreted against the frame
+        // directly, whose `xdp_buff` has no headroom or tailroom: an adjust
+        // gets Linux's `-EINVAL`.
         if frame.len() > XDP_STAGE_PACKET_MAX {
             let range = frame.as_ptr_range();
             let len = frame.len();
-            let outcome = self.run_atomic_inner_with_region(
-                [range.start as u64, range.end as u64, 0, 0],
-                2,
-                Some(frame),
-                None,
-            )?;
+            let (s, e) = (range.start as u64, range.end as u64);
+            let (outcome, _) = self.run_xdp_staged_interp([s, e, s, s], frame, meta)?;
             return Some((outcome, len));
         }
         // Claim this CPU's staging buffer. An XDP program runs with IRQs masked
@@ -1324,7 +1395,7 @@ impl BpfProg {
         // reports the final context words back, from which the effective packet
         // window is recovered.
         let (outcome, final_ctx) =
-            self.run_xdp_staged_interp([data, data_end, 0, 0], stage.bytes_mut())?;
+            self.run_xdp_staged_interp([data, data_end, data, data], stage.bytes_mut(), meta)?;
 
         // The effective packet is `[data, data_end)` the program left behind.
         // The intrinsics only ever move these within `[base, base + STAGE_LEN]`,
@@ -1362,22 +1433,32 @@ impl BpfProg {
             hard,
             data,
             data_end,
+            data_meta,
             frags,
+            rx_meta,
             ..
         } = xdp;
         let base = hard.as_ptr() as u64;
-        let ctx = [base + *data as u64, base + *data_end as u64, 0, 0];
+        let ctx = [
+            base + *data as u64,
+            base + *data_end as u64,
+            base + *data_meta as u64,
+            base + *data as u64,
+        ];
         if !self.uses_xdp_adjust {
-            return self.run_atomic_inner_with_region(ctx, 2, Some(&mut **hard), None);
+            return self.run_atomic_inner_with_region(ctx, XDP_CTX_WORDS, Some(&mut **hard), None);
         }
         let len = hard.len() as u64;
-        let (outcome, final_ctx) = self.run_xdp_buff_interp(ctx, hard, frags)?;
+        let meta = *rx_meta;
+        let (outcome, final_ctx) = self.run_xdp_buff_interp(ctx, hard, frags, &meta)?;
         if let Outcome::Returned(_) = outcome {
-            let (d, e) = (final_ctx[0], final_ctx[1]);
-            // The intrinsics only move these within the buffer.
-            if d >= base && e >= d && e - base <= len {
+            let (d, e, m) = (final_ctx[0], final_ctx[1], final_ctx[2]);
+            // The intrinsics only move these within the buffer (`data_meta`
+            // one past `data` when it is invalid).
+            if d >= base && e >= d && e - base <= len && m >= base && m - base <= len {
                 *data = (d - base) as usize;
                 *data_end = (e - base) as usize;
+                *data_meta = (m - base) as usize;
             }
         }
         Some(outcome)
@@ -1390,6 +1471,7 @@ impl BpfProg {
         ctx: [u64; MAX_CTX_WORDS],
         region: &mut [u8],
         frags: &mut narf_net::bypass::xdp_buff::XdpFrags<'_>,
+        meta: &narf_net::bypass::xdp_buff::XdpRxMeta,
     ) -> Option<(Outcome, [u64; MAX_CTX_WORDS])> {
         let _confined = crate::domain::enter();
         let frame = self.acquire_atomic_frame()?;
@@ -1403,14 +1485,15 @@ impl BpfProg {
                 maps: &self.maps,
             },
             ctx,
-            2,
+            XDP_CTX_WORDS,
             frame,
             registry,
         )
         .with_arenas(self.arenas())
         .with_map_indices(&self.map_indices)
         .with_packet_region(region)
-        .with_xdp_buff(frags);
+        .with_xdp_buff(frags)
+        .with_xdp_meta(Some(*meta));
         let stats_start = crate::stats::run_start();
         let outcome = crate::interp::drive(vm.run());
         self.record(outcome, stats_start);
@@ -1428,6 +1511,7 @@ impl BpfProg {
         &self,
         ctx: [u64; MAX_CTX_WORDS],
         region: &mut [u8],
+        meta: Option<&narf_net::bypass::xdp_buff::XdpRxMeta>,
     ) -> Option<(Outcome, [u64; MAX_CTX_WORDS])> {
         let _confined = crate::domain::enter();
         let frame = self.acquire_atomic_frame()?;
@@ -1441,13 +1525,14 @@ impl BpfProg {
                 maps: &self.maps,
             },
             ctx,
-            2,
+            XDP_CTX_WORDS,
             frame,
             registry,
         )
         .with_arenas(self.arenas())
         .with_map_indices(&self.map_indices)
-        .with_packet_region(region);
+        .with_packet_region(region)
+        .with_xdp_meta(meta.copied());
         let stats_start = crate::stats::run_start();
         let outcome = crate::interp::drive(vm.run());
         self.record(outcome, stats_start);
@@ -1461,13 +1546,9 @@ impl BpfProg {
             return None;
         }
         let range = frame.as_ptr_range();
+        let (s, e) = (range.start as u64, range.end as u64);
         let _confined = crate::domain::enter();
-        self.run_atomic_interpreted_inner(
-            [range.start as u64, range.end as u64, 0, 0],
-            2,
-            Some(frame),
-            None,
-        )
+        self.run_atomic_interpreted_inner([s, e, s, s], XDP_CTX_WORDS, Some(frame), None)
     }
 
     /// Run against the live wrapper supplied by synchronous typed dispatch.

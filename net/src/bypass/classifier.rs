@@ -158,6 +158,15 @@ pub fn reserve_native(
     native.push((String::from(iface), queue, socket));
     Ok(())
 }
+/// Whether an AF_XDP zero-copy socket holds queue `queue` of `iface`
+/// (`rxq->pool` / `txq->pool`).
+pub fn native_queue_bound(iface: &str, queue: u32) -> bool {
+    NATIVE_QUEUES
+        .lock()
+        .iter()
+        .any(|(n, q, s)| n == iface && *q == queue && !s.is_closed())
+}
+
 pub fn release_native(iface: &str, queue: u32) {
     NATIVE_QUEUES
         .lock()
@@ -413,6 +422,23 @@ pub trait XdpProgram: Send + Sync + 'static {
     fn id(&self) -> u32 {
         0
     }
+    /// `prog->aux->offload->netdev->ifindex` of a device-bound program
+    /// (`BPF_F_XDP_DEV_BOUND_ONLY` with `prog_ifindex`, `bpf_prog_is_dev_bound`);
+    /// 0 for a program bound to no device.
+    fn dev_bound_ifindex(&self) -> u32 {
+        0
+    }
+    /// [`Self::run`] with the receiving driver's `xdp_metadata_ops` answers for
+    /// the frame (`bpf_xdp_metadata_rx_*`). The default ignores them.
+    fn run_meta(
+        &self,
+        iface: &str,
+        frame: &mut [u8],
+        meta: &super::xdp_buff::XdpRxMeta,
+    ) -> (XdpAction, usize) {
+        let _ = meta;
+        self.run(iface, frame)
+    }
     /// `bpf_prog_run_xdp(prog, xdp)` on a driver-built `xdp_buff`: the
     /// program sees `[data, data_end)` with the head buffer's headroom and
     /// tailroom, and a frags-capable program sees the frags (see
@@ -428,13 +454,18 @@ pub trait XdpProgram: Send + Sync + 'static {
 
 // ── Native XDP devices, attach modes, redirect (`xdp_dev`) ──────────
 
-pub use super::xdp_buff::{NoFrags, XdpBuff, XdpFrag, XdpFragOps, XdpFrags, XdpFrame};
+pub use super::cpumap::cpu_map_enqueue;
+pub use super::xdp_buff::{
+    NoFrags, XdpBuff, XdpFrag, XdpFragOps, XdpFrags, XdpFrame, XdpMetaVal, XdpRxMeta,
+};
+pub use super::xdp_dev::xdp_frame_copy;
 pub use super::xdp_dev::{
     dev_change_xdp_fd, dev_xdp_attach_link, dev_xdp_detach_link, dev_xdp_mode, dev_xdp_prog,
     dev_xdp_prog_count, dev_xdp_prog_id, register_xdp_device, rtnl_xdp_attached, same_prog,
-    unregister_xdp_device, xdp_device, xdp_do_flush, xdp_do_generic_redirect,
-    xdp_do_generic_redirect_multi, xdp_do_redirect, xdp_do_redirect_multi, xdp_features,
-    xdp_ok_fwd_dev, xdp_redirect, xdp_redirect_frame, xdp_rtnl_lock, XdpAttachReq, XdpDevice,
+    unregister_xdp_device, xdp_device, xdp_do_flush, xdp_do_flush_frames, xdp_do_generic_redirect,
+    xdp_do_generic_redirect_multi, xdp_do_redirect, xdp_do_redirect_multi,
+    xdp_enqueue_multi_frames, xdp_features, xdp_ok_fwd_dev, xdp_redirect, xdp_redirect_frame,
+    xdp_rtnl_lock, xdp_rx_metadata_features, xdp_zc_max_segs, xdpf_clone, XdpAttachReq, XdpDevice,
     XdpMode, XdpProgInfo, XdpRedirectTarget, NETDEV_XDP_ACT_BASIC, NETDEV_XDP_ACT_HW_OFFLOAD,
     NETDEV_XDP_ACT_MASK, NETDEV_XDP_ACT_NDO_XMIT, NETDEV_XDP_ACT_NDO_XMIT_SG,
     NETDEV_XDP_ACT_REDIRECT, NETDEV_XDP_ACT_RX_SG, NETDEV_XDP_ACT_XSK_ZEROCOPY, XDP_ATTACHED_DRV,
@@ -442,6 +473,8 @@ pub use super::xdp_dev::{
     XDP_FLAGS_HW_MODE, XDP_FLAGS_MASK, XDP_FLAGS_MODES, XDP_FLAGS_REPLACE, XDP_FLAGS_SKB_MODE,
     XDP_FLAGS_UPDATE_IF_NOEXIST, XDP_XMIT_FLUSH,
 };
+pub use super::xdp_frame::{XdpFrameBuf, XdpFrameInfo, XdpFrameSeg, XdpMemType};
+pub use super::xsk::xsk_rcv;
 
 /// What an [`XdpProgram`] decided.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -467,6 +500,11 @@ pub enum XdpAction {
     /// exactly as `Pass` does — and `cpu` is carried for fidelity/diagnostics.
     /// Cross-CPU steering is the documented degradation.
     RedirectCpu { cpu: u32 },
+    /// `XDP_REDIRECT` into an XSK map: hand the frame to the AF_XDP socket
+    /// the slot named (`__xsk_map_redirect`), by its map id
+    /// ([`super::xsk::xsk_by_id`]); the receiver calls
+    /// [`super::xsk::xsk_rcv`].
+    RedirectXsk { id: u32 },
     /// `XDP_REDIRECT` with `BPF_F_BROADCAST`: fan the (possibly-rewritten) frame
     /// out to every port a devmap named. The port list and the exclude-ingress
     /// flag were staged into this CPU's buffer by [`stage_xdp_broadcast`]; the
@@ -743,6 +781,20 @@ pub fn bpf_prog_run_xdp_slice(
     (action, len.min(frame.len()))
 }
 
+/// [`bpf_prog_run_xdp_slice`] with the driver's `xdp_metadata_ops` answers for
+/// the frame ([`XdpProgram::run_meta`]), for a device-bound program's
+/// `bpf_xdp_metadata_rx_*` kfuncs.
+pub fn bpf_prog_run_xdp_slice_meta(
+    prog: &Arc<dyn XdpProgram>,
+    iface: &str,
+    frame: &mut [u8],
+    meta: &super::xdp_buff::XdpRxMeta,
+) -> (XdpAction, usize) {
+    let (action, len) = narf_lib::sync::without_interrupts(|| prog.run_meta(iface, frame, meta));
+    count_action(action);
+    (action, len.min(frame.len()))
+}
+
 fn count_action(action: XdpAction) {
     match action {
         XdpAction::Drop => {
@@ -751,7 +803,7 @@ fn count_action(action: XdpAction) {
         XdpAction::Aborted => {
             XDP_ABORTS.fetch_add(1, Ordering::Relaxed);
         }
-        XdpAction::Tx | XdpAction::Redirect { .. } => {
+        XdpAction::Tx | XdpAction::Redirect { .. } | XdpAction::RedirectXsk { .. } => {
             XDP_TXS.fetch_add(1, Ordering::Relaxed);
         }
         XdpAction::RedirectCpu { .. } => {
@@ -799,6 +851,18 @@ pub fn classify_on(iface_name: &str, frame: &mut [u8], queue: Option<u16>) -> (V
         // the same deferral `Transmit`/`Redirect` use; the ports are already
         // staged for the caller to drain.
         (XdpAction::Broadcast, len) => return (Verdict::Broadcast, len),
+        // xdp_do_generic_redirect → __xsk_map_redirect → xsk_generic_rcv: the
+        // skb is copied into the socket's UMEM; a refusal is a drop.
+        (XdpAction::RedirectXsk { id }, len) => {
+            let q = queue.map_or(0, u32::from);
+            return match super::xsk::xsk_generic_rcv(id, iface_name, q, &frame[..len]) {
+                Ok(()) => (Verdict::Consumed, len),
+                Err(_) => {
+                    count_xdp_tx_drop();
+                    (Verdict::Dropped, 0)
+                }
+            };
+        }
         // A cpumap redirect delivers to the local stack — the running CPU is the
         // only RX-processing context — so it continues down this function exactly
         // as `Pass` does, over the possibly-resized `frame[..len]`.

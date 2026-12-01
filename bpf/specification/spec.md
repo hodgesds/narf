@@ -468,7 +468,8 @@ of NARF's kernel type authority.
 
 ### 3.15 Dynamically bounded XDP packet reads
 
-`BPF_PROG_TYPE_XDP` programs are verified for an atomic two-word hook context:
+`BPF_PROG_TYPE_XDP` programs are verified for an atomic four-word hook context
+(the metadata words below):
 word 0 is a read-only `PtrKind::Mem` packet `data` pointer and word 1 is its
 exclusive `PtrKind::MemEnd` `data_end`. Both descriptors carry the same
 non-zero `TypeKey`, used here as a dynamic-region identity rather than a Rust
@@ -495,7 +496,40 @@ short output receives its prefix and the actual size with `ENOSPC`.
 `BpfProg::run_xdp_buff(&mut XdpBuff)` runs a program on a native driver's
 `xdp_buff` in place: `data` / `data_end` point into the head buffer (real
 headroom and tailroom), and `bpf_xdp_adjust_head` / `_tail` follow Linux's
-`xdp_buff` bounds (`-EINVAL`; the staged generic path keeps its `-ENOMEM`).
+`xdp_buff` bounds (`-EINVAL`), on the staged generic buffer and a bare frame
+too.
+
+`BPF_MAP_TYPE_XSKMAP` (`MapKind::XskMap`, array storage, 4-byte key and
+value) holds AF_XDP sockets by `narf_net::bypass::xsk` map id:
+`BPF_MAP_UPDATE_ELEM` takes the socket fd (`xsk_map_update_elem`: `-EBADF` /
+`-ENOTSOCK`, `-EOPNOTSUPP` for another family, `-ENOBUFS` without an RX
+ring, the `BPF_NOEXIST` / `BPF_EXIST` slot rules), a syscall lookup is
+`-EOPNOTSUPP` (`xsk_map_lookup_elem_sys_only`), delete empties the slot, and
+`bpf_redirect_map(xsks, key, flags)` arms `RedirectTarget::Xsk(id)` for a
+live socket or returns the fallback action (`__xsk_map_lookup_elem` miss).
+
+The XDP context has four words: `data`, `data_end`, `data_meta` (a writable
+`PtrKind::Mem` of its own key) and the metadata area's exclusive end (`data`
+again, `PtrKind::MemEnd` of that key) — Linux's `struct xdp_md` has
+`data_meta` third and bounds it by `data`; the fourth word is NARF's, as its
+verifier bounds a region by a paired end. A buffer prepared without metadata
+room (`xdp_prepare_buff(.., false)`) has `data_meta = data + 1`, so no access
+is ever proven there. `bpf_xdp_adjust_meta(ctx, delta)` is Linux's
+(`-ENOTSUPP` 524 without room, `-EINVAL` below `sizeof(struct xdp_frame)` or
+past `data`, `-EACCES` for a length not a multiple of 4 or above 255), and
+`bpf_xdp_adjust_head` moves the metadata with `data`. The device-bound
+metadata kfuncs `bpf_xdp_metadata_rx_timestamp(ctx, &u64)`,
+`bpf_xdp_metadata_rx_hash(ctx, &u32, &u32)` and
+`bpf_xdp_metadata_rx_vlan_tag(ctx, &__be16, &u16)` return the receiving
+driver's `xdp_metadata_ops` answer (`net::bypass::xdp_buff::XdpRxMeta`,
+handed in by `run_xdp_buff` / `run_xdp_meta`): 0 with the outputs written,
+`-ENODATA`, or `-EOPNOTSUPP` without the op. They take a read-only context
+(`XdpMdCtx`), so the verifier keeps proven packet bounds across them, and a
+program calling one must be device-bound: `LoadMetadata::xdp_dev_bound_ifindex`
+(`BPF_F_XDP_DEV_BOUND_ONLY` with `prog_ifindex`, `bpf_prog_dev_bound_init`),
+else `LoadError::MetadataKfuncNotDevBound` (`-EINVAL`, "metadata kfuncs
+require device-bound program"). A device-bound program attaches only to its
+device and never in generic mode (`-EINVAL`).
 `bpf_xdp_get_buff_len(ctx)`, `bpf_xdp_load_bytes(ctx, off, buf, len)` and
 `bpf_xdp_store_bytes(ctx, off, buf, len)` are interpreter intrinsics
 (`kfuncs::is_xdp_intrinsic`; the JIT refuses a program calling one) over the

@@ -121,6 +121,29 @@ pub struct LinkCaps {
     pub probe_install: &'static Cap<ProbeHandlerInstall, Grant>,
 }
 
+/// What a claim is keyed by: a probe by id; an XDP target by the device's
+/// ifindex while the name is registered (`bpf_xdp_link->dev`, a device and
+/// not a name — a device re-registered under the same name is another
+/// device, which a stale link from the old one must not keep claimed), else
+/// by the name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClaimKey {
+    Probe(u32),
+    XdpDev(u32),
+    XdpName(String),
+}
+
+/// The key `target` claims under now.
+fn claim_key(target: &LinkTarget) -> ClaimKey {
+    match target {
+        LinkTarget::Probe(id) => ClaimKey::Probe(*id),
+        LinkTarget::Xdp(name) => match narf_net::iface::ifindex_of(name) {
+            Some(ifindex) => ClaimKey::XdpDev(ifindex),
+            None => ClaimKey::XdpName(name.clone()),
+        },
+    }
+}
+
 /// Who holds the single claim on a target.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Owner {
@@ -149,13 +172,13 @@ static NEXT_LINK_ID: AtomicU32 = AtomicU32::new(1);
 ///
 /// So a detach *marks* its entry instead of removing it. The entry keeps
 /// refusing [`claim`] for the whole teardown and is removed only afterwards.
-static OWNERS: IrqSafeSpinLock<Vec<(LinkTarget, Owner, bool, u32)>> =
+static OWNERS: IrqSafeSpinLock<Vec<(ClaimKey, Owner, bool, u32)>> =
     IrqSafeSpinLock::new(Vec::new());
 
 /// Take the claim on `target` for `owner`, recording the id of the program it
 /// attaches so `BPF_PROG_QUERY` can name it. `false` if it is already claimed —
 /// including by an entry whose detach is still in flight.
-fn claim(target: &LinkTarget, owner: Owner, prog_id: u32) -> bool {
+fn claim(target: &ClaimKey, owner: Owner, prog_id: u32) -> bool {
     let mut g = OWNERS.lock();
     if g.iter().any(|(t, _, _, _)| t == target) {
         return false;
@@ -170,7 +193,7 @@ fn claim(target: &LinkTarget, owner: Owner, prog_id: u32) -> bool {
 /// serialises two concurrent detaches of the same target.
 ///
 /// Every caller must pair this with [`finish_unclaim`] once the hook is down.
-fn begin_unclaim(target: &LinkTarget, owner: Owner) -> bool {
+fn begin_unclaim(target: &ClaimKey, owner: Owner) -> bool {
     let mut g = OWNERS.lock();
     for (t, o, detaching, _) in g.iter_mut() {
         if t == target && *o == owner && !*detaching {
@@ -182,7 +205,7 @@ fn begin_unclaim(target: &LinkTarget, owner: Owner) -> bool {
 }
 
 /// Remove the entry [`begin_unclaim`] marked, releasing `target`.
-fn finish_unclaim(target: &LinkTarget) {
+fn finish_unclaim(target: &ClaimKey) {
     let mut g = OWNERS.lock();
     g.retain(|(t, _, detaching, _)| !(t == target && *detaching));
 }
@@ -193,7 +216,7 @@ fn finish_unclaim(target: &LinkTarget) {
 /// installed, so there is no tear-down for the target to stay reserved across
 /// and the two-phase dance would be noise. Anything that *did* attach must use
 /// [`begin_unclaim`] / [`finish_unclaim`].
-fn release_claim(target: &LinkTarget, owner: Owner) {
+fn release_claim(target: &ClaimKey, owner: Owner) {
     let mut g = OWNERS.lock();
     g.retain(|(t, o, _, _)| !(t == target && *o == owner));
 }
@@ -202,16 +225,17 @@ fn release_claim(target: &LinkTarget, owner: Owner) {
 /// (or a detach is in flight). This is what `BPF_PROG_QUERY` reports.
 #[must_use]
 pub fn attached_prog_id(target: &LinkTarget) -> Option<u32> {
+    let target = claim_key(target);
     OWNERS
         .lock()
         .iter()
-        .find(|(t, _, detaching, _)| t == target && !*detaching)
+        .find(|(t, _, detaching, _)| *t == target && !*detaching)
         .map(|(_, _, _, id)| *id)
 }
 
 /// Update the recorded program id after a link swaps its program in place, so
 /// `BPF_PROG_QUERY` keeps naming the *current* one.
-fn set_attached_prog_id(target: &LinkTarget, prog_id: u32) {
+fn set_attached_prog_id(target: &ClaimKey, prog_id: u32) {
     for entry in OWNERS.lock().iter_mut() {
         if entry.0 == *target && !entry.2 {
             entry.3 = prog_id;
@@ -222,7 +246,8 @@ fn set_attached_prog_id(target: &LinkTarget, prog_id: u32) {
 /// Whether anything reached through `bpf(2)` is attached to `target`.
 #[must_use]
 pub fn is_claimed(target: &LinkTarget) -> bool {
-    OWNERS.lock().iter().any(|(t, _, _, _)| t == target)
+    let target = claim_key(target);
+    OWNERS.lock().iter().any(|(t, _, _, _)| *t == target)
 }
 
 impl From<AttachError> for LinkError {
@@ -275,11 +300,12 @@ pub fn prog_attach(
     caps.attach
         .check_live()
         .map_err(|_| LinkError::AuthorityRevoked)?;
-    if !claim(target, Owner::Prog, prog.id) {
+    let key = claim_key(target);
+    if !claim(&key, Owner::Prog, prog.id) {
         return Err(LinkError::Busy);
     }
     if let Err(e) = do_attach(&caps, target, prog, None) {
-        release_claim(target, Owner::Prog);
+        release_claim(&key, Owner::Prog);
         return Err(e);
     }
     Ok(())
@@ -301,7 +327,8 @@ pub fn prog_detach(caps: LinkCaps, target: &LinkTarget) -> Result<(), LinkError>
     // only one can mark the entry, and the loser reports `Busy` (the target is
     // occupied by a tear-down) rather than racing into `do_detach` and removing
     // whatever had been attached in between.
-    if !begin_unclaim(target, Owner::Prog) {
+    let key = claim_key(target);
+    if !begin_unclaim(&key, Owner::Prog) {
         return Err(if is_claimed(target) {
             LinkError::Busy
         } else {
@@ -309,7 +336,7 @@ pub fn prog_detach(caps: LinkCaps, target: &LinkTarget) -> Result<(), LinkError>
         });
     }
     let r = do_detach(&caps, target, None);
-    finish_unclaim(target);
+    finish_unclaim(&key);
     r
 }
 
@@ -374,6 +401,9 @@ enum LinkMetadata {
 pub struct BpfLink {
     id: u32,
     target: LinkTarget,
+    /// The key the link claimed under (an XDP link: the device's ifindex
+    /// at attach, `bpf_xdp_link->dev`).
+    claim: ClaimKey,
     metadata: LinkMetadata,
     caps: LinkCaps,
     /// `bpf_xdp_link->flags`: the `XDP_FLAGS_*` mode bits an XDP link was
@@ -475,16 +505,18 @@ impl BpfLink {
             .check_live()
             .map_err(|_| LinkError::AuthorityRevoked)?;
         let id = NEXT_LINK_ID.fetch_add(1, Ordering::Relaxed);
-        if !claim(&target, Owner::Link(id), prog.id) {
+        let key = claim_key(&target);
+        if !claim(&key, Owner::Link(id), prog.id) {
             return Err(LinkError::Busy);
         }
         if let Err(e) = do_attach(&caps, &target, Arc::clone(&prog), Some((id, xdp_flags))) {
-            release_claim(&target, Owner::Link(id));
+            release_claim(&key, Owner::Link(id));
             return Err(e);
         }
         let link = Arc::new(Self {
             id,
             target,
+            claim: key,
             metadata,
             caps,
             xdp_flags,
@@ -562,10 +594,17 @@ impl BpfLink {
         // (`dev_xdp_uninstall`). Holding the claim instead would strand the
         // target in `bpf(2)` too, since `self.prog` is already taken and a
         // second `detach` now reports `NotAttached`.
-        let held = begin_unclaim(&self.target, Owner::Link(self.id));
-        let r = do_detach(&self.caps, &self.target, self.xdp_link());
+        let held = begin_unclaim(&self.claim, Owner::Link(self.id));
+        // bpf_xdp_link_release: a link whose device unregistered
+        // (`xdp_link->dev == NULL`; its name may now be another device's)
+        // has nothing left to detach — `dev_xdp_uninstall` did it.
+        let r = if claim_key(&self.target) == self.claim {
+            do_detach(&self.caps, &self.target, self.xdp_link())
+        } else {
+            Ok(())
+        };
         if held {
-            finish_unclaim(&self.target);
+            finish_unclaim(&self.claim);
         }
         // Explicit, and after the lock is released: dropping the last `Arc` to
         // a program frees its image, and doing that under an IRQ-masked
@@ -598,6 +637,10 @@ impl BpfLink {
             // LINUX-GAP: `BPF_LINK_UPDATE` on a tracing link. See above.
             return Err(LinkError::NoAtomicReplace);
         };
+        // bpf_xdp_link_update: -ENOLINK once the device went away.
+        if claim_key(&self.target) != self.claim {
+            return Err(LinkError::Driver(67));
+        }
         let mut slot = self.prog.lock();
         let Some(cur) = slot.as_ref() else {
             return Err(LinkError::NotAttached);
@@ -610,7 +653,7 @@ impl BpfLink {
         // bpf_xdp_link_update: the link's slot takes the new program.
         crate::attach_xdp::update_link(self.caps.attach, iface, self.id, Arc::clone(&new_prog))?;
         // Keep `BPF_PROG_QUERY` naming the program now on the hook.
-        set_attached_prog_id(&self.target, new_prog.id);
+        set_attached_prog_id(&self.claim, new_prog.id);
         let old = slot.replace(new_prog);
         drop(slot);
         // As in `detach`: the old program's last reference may die here.
@@ -1127,6 +1170,48 @@ mod smokes {
     }
     kernel_test_in!("bpf", smoke_bpf_link_drop_detaches_xdp);
 
+    /// An XDP link claims its device, not its name (`bpf_xdp_link->dev`):
+    /// once the device unregisters (`dev_xdp_uninstall` auto-detaches the
+    /// link) a device registered again under the same name is another device,
+    /// which a new link may claim while the stale one is still open; closing
+    /// the stale link then leaves the new one attached.
+    fn smoke_bpf_link_xdp_claim_follows_the_device() -> TestResult {
+        const IFACE: &str = "bpf-link-reg0";
+        fn no_send(_: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
+            Ok(())
+        }
+        let (Some(a), Some(b)) = (ret_xdp_prog("linkreg_a", 1), ret_xdp_prog("linkreg_b", 2))
+        else {
+            return TestResult::Fail("load rejected an XDP program");
+        };
+        let _ = narf_net::iface::register(IFACE, [0x02, 0, 0, 0, 0x5e, 1], no_send);
+        let old = match BpfLink::create(caps(), LinkTarget::Xdp(String::from(IFACE)), a) {
+            Ok(l) => l,
+            Err(_) => {
+                let _ = narf_net::iface::unregister(IFACE);
+                return TestResult::Fail("the first link was refused");
+            }
+        };
+        let _ = narf_net::iface::unregister(IFACE);
+        let _ = narf_net::iface::register(IFACE, [0x02, 0, 0, 0, 0x5e, 1], no_send);
+        let new = BpfLink::create(caps(), LinkTarget::Xdp(String::from(IFACE)), b);
+        drop(old);
+        let attached = narf_net::bypass::classifier::xdp_attached(IFACE);
+        let r = match new {
+            Err(_) => TestResult::Fail("the re-registered device stayed claimed by a stale link"),
+            Ok(_) if !attached => {
+                TestResult::Fail("closing the stale link detached the new device's link")
+            }
+            Ok(new) => {
+                drop(new);
+                TestResult::Pass
+            }
+        };
+        let _ = narf_net::iface::unregister(IFACE);
+        r
+    }
+    kernel_test_in!("bpf", smoke_bpf_link_xdp_claim_follows_the_device);
+
     /// `XDP_TX` and `XDP_REDIRECT` surface as retransmit verdicts through the
     /// real `classify()` entry point — the same path a NIC's RX takes.
     ///
@@ -1553,7 +1638,7 @@ mod smokes {
     /// from a test, so this asserts the property that closes it — the claim
     /// outlives the tear-down — against the table directly.
     fn smoke_bpf_link_detach_keeps_the_target_claimed_until_the_hook_is_down() -> TestResult {
-        let target = LinkTarget::Xdp(String::from("narf-detach-race-probe"));
+        let target = claim_key(&LinkTarget::Xdp(String::from("narf-detach-race-probe")));
         let owner = Owner::Link(u32::MAX);
         let racer = Owner::Link(u32::MAX - 1);
 
@@ -1572,7 +1657,7 @@ mod smokes {
                 "a create claimed the target while a detach was still tearing the hook down",
             );
         }
-        if !is_claimed(&target) {
+        if !OWNERS.lock().iter().any(|(t, _, _, _)| *t == target) {
             finish_unclaim(&target);
             return TestResult::Fail("a target being detached did not report as claimed");
         }
@@ -1583,7 +1668,7 @@ mod smokes {
         }
 
         finish_unclaim(&target);
-        if is_claimed(&target) {
+        if OWNERS.lock().iter().any(|(t, _, _, _)| *t == target) {
             return TestResult::Fail("the claim outlived the detach that completed");
         }
         if !claim(&target, racer, 2) {

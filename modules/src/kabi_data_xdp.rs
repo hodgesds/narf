@@ -62,11 +62,21 @@ pub const ACT_TX: i64 = 3;
 pub const ACT_REDIRECT: i64 = 4;
 pub const ACT_REDIRECT_CPU: i64 = 5;
 pub const ACT_BROADCAST: i64 = 6;
+/// A cpumap redirect the kernel already completed: a copy of the module's
+/// frame went to the CPU's cpumap queue (`cpu_map_enqueue`); bits 32..63
+/// carry the positive errno, 0 for success.
+pub const ACT_REDIRECT_CPU_DONE: i64 = 8;
+/// An XSK map redirect the kernel already completed on the module's buffer
+/// (`__xsk_map_redirect` → `xsk_rcv`, copy mode): bits 32..63 carry the
+/// positive errno, 0 for success.
+pub const ACT_REDIRECT_XSK: i64 = 7;
 
 /// [`xdp_run`]'s record: `data`, `data_end`, `queue_index`, flags (bit 0
-/// `xdp_buff_has_frags`, bits 32..63 `rxq->frag_size`), `nr_frags`, then per
-/// frag its buffer address, buffer length (as far as it may grow) and size.
-pub const RUN_HDR_WORDS: usize = 5;
+/// `xdp_buff_has_frags`, bits 32..63 `rxq->frag_size`), `nr_frags`,
+/// `data_meta` (`data + 1` for a buffer prepared without metadata room,
+/// `xdp_prepare_buff(.., meta_valid = false)`), then per frag its buffer
+/// address, buffer length (as far as it may grow) and size.
+pub const RUN_HDR_WORDS: usize = 6;
 pub const RUN_FRAG_WORDS: usize = 3;
 
 /// A program attached to a module interface.
@@ -269,6 +279,8 @@ fn encode_action(act: XdpAction) -> i64 {
         XdpAction::Redirect { ifindex } => ACT_REDIRECT | (i64::from(ifindex) << 32),
         XdpAction::RedirectCpu { cpu } => ACT_REDIRECT_CPU | (i64::from(cpu) << 32),
         XdpAction::Broadcast => ACT_BROADCAST,
+        // Completed by `xdp_run` before it returns.
+        XdpAction::RedirectXsk { .. } => ACT_REDIRECT_XSK,
     }
 }
 
@@ -296,8 +308,10 @@ pub unsafe fn xdp_run(owner: u64, h: u64, hard: &mut [u8], rec: &mut [u64]) -> i
     }
     let (data, data_end) = (rec[0] as usize, rec[1] as usize);
     let nr = rec[4] as usize;
+    let data_meta = rec[5] as usize;
     if data > data_end
         || data_end > hard.len()
+        || data_meta > data + 1
         || nr > XDP_MAX_FRAGS
         || rec.len() < RUN_HDR_WORDS + nr * RUN_FRAG_WORDS
     {
@@ -321,23 +335,60 @@ pub unsafe fn xdp_run(owner: u64, h: u64, hard: &mut [u8], rec: &mut [u64]) -> i
             size: size as u32,
         });
     }
+    // A module driver has no `xdp_metadata_ops` (no KABI carries them): the
+    // `bpf_xdp_metadata_rx_*` kfuncs answer `-EOPNOTSUPP`, as for Atlantic in
+    // Linux.
     let mut xb = XdpBuff {
         hard,
         data,
         data_end,
+        data_meta,
         frags,
         queue_index: rec[2] as u32,
+        rx_meta: classifier::XdpRxMeta::default(),
     };
     let act = classifier::bpf_prog_run_xdp(&prog, &iface, &mut xb);
+    // xdp_do_redirect into an XSK map: the socket copies the frame now, while
+    // the module still lends its buffer (`__xsk_rcv`).
+    let xsk = match act {
+        XdpAction::RedirectXsk { id } => {
+            let r = if xb.has_frags() {
+                classifier::xsk_rcv(id, &iface, xb.queue_index, &xb.to_vec())
+            } else {
+                classifier::xsk_rcv(id, &iface, xb.queue_index, xb.linear())
+            };
+            Some(r.err().map_or(0, |e| i64::from(e.unsigned_abs())))
+        }
+        _ => None,
+    };
+    // A cpumap redirect: the module lends its buffer, so the frame the CPU's
+    // thread gets is a copy.
+    let cpumap = match act {
+        XdpAction::RedirectCpu { cpu } => {
+            let dev_rx = narf_net::iface::ifindex_of(&iface).unwrap_or(0);
+            let r = xb.check_convert_to_frame().and_then(|()| {
+                classifier::xdp_frame_copy(&xb.as_frame(), dev_rx)
+                    .ok_or(-12)
+                    .and_then(|f| classifier::cpu_map_enqueue(cpu, f))
+            });
+            Some(r.err().map_or(0, |e| i64::from(e.unsigned_abs())))
+        }
+        _ => None,
+    };
     rec[0] = xb.data as u64;
     rec[1] = xb.data_end as u64;
+    rec[5] = xb.data_meta as u64;
     rec[3] = (rec[3] & !1) | u64::from(xb.frags.has_frags);
     let left = xb.frags.frags.len();
     rec[4] = left as u64;
     for (i, f) in xb.frags.frags.iter().enumerate() {
         rec[RUN_HDR_WORDS + i * RUN_FRAG_WORDS + 2] = u64::from(f.size);
     }
-    encode_action(act)
+    match (xsk, cpumap) {
+        (Some(errno), _) => ACT_REDIRECT_XSK | (errno << 32),
+        (_, Some(errno)) => ACT_REDIRECT_CPU_DONE | (errno << 32),
+        _ => encode_action(act),
+    }
 }
 
 /// `take_xdp_broadcast`: the devmap ports the last program staged on this

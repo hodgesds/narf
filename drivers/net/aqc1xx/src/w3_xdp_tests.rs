@@ -24,7 +24,7 @@ use crate::ring::{AqRing, AqRxFrame, AqTxData, AqXdpCtx, AqXdpOut, AtlRingType};
 // ── fixtures ────────────────────────────────────────────────────────
 
 /// A register file that reads 0 and drops writes.
-struct NullRegs;
+pub(crate) struct NullRegs;
 
 impl RegIo for NullRegs {
     fn read32(&self, _off: u64) -> u32 {
@@ -33,16 +33,16 @@ impl RegIo for NullRegs {
     fn write32(&self, _off: u64, _value: u32) {}
 }
 
-fn b0_hw() -> AqHw {
+pub(crate) fn b0_hw() -> AqHw {
     let regs: Arc<dyn RegIo + Send + Sync> = Arc::new(NullRegs);
     AqHw::new(regs, &HW_ATL_B0_CAPS_AQC107)
 }
 
-fn ops() -> &'static dyn HwOps {
+pub(crate) fn ops() -> &'static dyn HwOps {
     &crate::hw_atl::b0::HW_ATL_OPS_B0
 }
 
-fn cfg(ds: u32) -> AqNicCfg {
+pub(crate) fn cfg(ds: u32) -> AqNicCfg {
     let mut cfg = AqNicCfg::new(&HW_ATL_B0_CAPS_AQC107);
     cfg.rxds = ds;
     cfg.txds = ds;
@@ -51,28 +51,28 @@ fn cfg(ds: u32) -> AqNicCfg {
 
 /// An RX ring of `ds` descriptors allocated with `prog` (the XDP page
 /// layout when there is one), initialised and filled.
-fn xdp_rx_ring(ds: u32, prog: Option<Arc<dyn XdpProgram>>) -> Option<AqRing> {
+pub(crate) fn xdp_rx_ring(ds: u32, prog: Option<Arc<dyn XdpProgram>>) -> Option<AqRing> {
     let mut r = AqRing::rx_alloc_xdp(0, &cfg(ds), prog).ok()?;
     r.init(AtlRingType::Rx);
     r.rx_fill().ok()?;
     Some(r)
 }
 
-fn tx_ring(ds: u32) -> Option<AqRing> {
+pub(crate) fn tx_ring(ds: u32) -> Option<AqRing> {
     let mut t = AqRing::tx_alloc(0, &cfg(ds)).ok()?;
     t.init(AtlRingType::Tx);
     Some(t)
 }
 
 /// Slot `i`'s B0 writeback: status (DD 0x1, EOP 0x2) | pkt_len << 16.
-fn wb(r: &AqRing, i: u32, status: u32, pkt_len: u32) {
+pub(crate) fn wb(r: &AqRing, i: u32, status: u32, pkt_len: u32) {
     r.write_desc_dword(i, 0, 0);
     r.write_desc_dword(i, 1, 0);
     r.write_desc_dword(i, 3, 0);
     r.write_desc_dword(i, 2, status | (pkt_len << 16));
 }
 
-fn fill_window(r: &AqRing, i: u32, byte: u8, len: usize) {
+pub(crate) fn fill_window(r: &AqRing, i: u32, byte: u8, len: usize) {
     if let Some(p) = r.rxdata[i as usize].page.as_ref() {
         p.write(r.rxdata[i as usize].pg_off, &alloc::vec![byte; len]);
     }
@@ -80,7 +80,7 @@ fn fill_window(r: &AqRing, i: u32, byte: u8, len: usize) {
 
 /// `count` single-buffer frames of `len` bytes in slots 0.., the rest not
 /// done; `hw_ring_rx_receive` takes them.
-fn receive_singles(r: &mut AqRing, hw: &mut AqHw, count: u32, len: u32) -> bool {
+pub(crate) fn receive_singles(r: &mut AqRing, hw: &mut AqHw, count: u32, len: u32) -> bool {
     for i in 0..r.size {
         if i < count {
             wb(r, i, 0x3, len);
@@ -94,7 +94,7 @@ fn receive_singles(r: &mut AqRing, hw: &mut AqHw, count: u32, len: u32) -> bool 
 
 /// A program that applies `bpf_xdp_adjust_head` / `_tail` deltas to the
 /// `xdp_buff` and returns `act`; it records what it saw.
-struct ActProg {
+pub(crate) struct ActProg {
     act: XdpAction,
     frags: bool,
     head: i32,
@@ -103,10 +103,10 @@ struct ActProg {
 }
 
 impl ActProg {
-    fn new(act: XdpAction, frags: bool) -> Arc<Self> {
+    pub(crate) fn new(act: XdpAction, frags: bool) -> Arc<Self> {
         Self::adjusting(act, frags, 0, 0)
     }
-    fn adjusting(act: XdpAction, frags: bool, head: i32, tail: i32) -> Arc<Self> {
+    pub(crate) fn adjusting(act: XdpAction, frags: bool, head: i32, tail: i32) -> Arc<Self> {
         Arc::new(Self {
             act,
             frags,
@@ -141,13 +141,13 @@ impl XdpProgram for ActProg {
     }
 }
 
-fn as_prog(p: &Arc<ActProg>) -> Arc<dyn XdpProgram> {
+pub(crate) fn as_prog(p: &Arc<ActProg>) -> Arc<dyn XdpProgram> {
     p.clone()
 }
 
 /// Run the XDP clean over the ring with an XDP context (`tx` as the
 /// same-index TX ring).
-fn xdp_clean(
+pub(crate) fn xdp_clean(
     r: &mut AqRing,
     hw: &mut AqHw,
     tx: Option<&mut AqRing>,
@@ -409,7 +409,7 @@ impl XdpDevice for XmitDev {
     }
 }
 
-fn refuse_send(_: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
+pub(crate) fn refuse_send(_: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
     Err(())
 }
 
@@ -461,15 +461,18 @@ fn smoke_aqc_w3_xdp_redirect_counts_and_queues() -> TestResult {
                 result = TestResult::Fail("the redirect was not queued with its page");
                 break;
             }
-            for q in &xout.redirects {
-                let f = q.frame.as_xdp_frame();
-                for t in &q.targets {
-                    classifier::xdp_do_flush(t, core::slice::from_ref(&f));
-                }
+            for q in core::mem::take(&mut xout.redirects) {
+                classifier::xdp_do_flush_frames(&q.target, alloc::vec![q.frame]);
             }
             let got = dev.got.lock();
             if got.len() != 1 || got[0].len() != 100 || got[0][0] != 0x40 {
                 result = TestResult::Fail("xdp_do_flush did not reach ndo_xdp_xmit");
+                break;
+            }
+            // The lending target copied; the xdp_frame went back
+            // (xdp_return_frame), taking its page reference with it.
+            if r.rxdata[0].page_ref_count() != 1 {
+                result = TestResult::Fail("the flushed xdp_frame kept its page");
                 break;
             }
         }
@@ -488,7 +491,7 @@ kernel_test_in!(
 
 // ── the ring keeps its program ──────────────────────────────────────
 
-fn published_nic(template: &str) -> (Arc<crate::nic::AqNic>, alloc::string::String) {
+pub(crate) fn published_nic(template: &str) -> (Arc<crate::nic::AqNic>, alloc::string::String) {
     let regs: Arc<dyn RegIo + Send + Sync> = Arc::new(NullRegs);
     let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x04C0, 0).expect("AQC113 board");
     let nic = Arc::new(crate::nic::AqNic::new(
@@ -657,7 +660,10 @@ fn smoke_aqc_w3_xdp_xmit_sg() -> TestResult {
             t.copy_from_slot(2, 600),
         )
     });
-    let _ = nic.with_ring0(true, |t| t.queue_stop());
+    // aq_ring_update_queue_state wakes a stopped queue that has more than
+    // AQ_CFG_RESTART_DESC_THRES descriptors free and stops one with no more
+    // than AQ_CFG_SKB_FRAGS_MAX: leave 13 free so the queue stops.
+    let _ = nic.with_ring0(true, |t| t.sw_tail = t.sw_head + 50);
     let busy = nic.aq_xdp_xmit(core::slice::from_ref(&x));
     narf_net::iface::set_link_state(&name, false);
     let _ = narf_net::iface::unregister(&name);

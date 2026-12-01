@@ -137,6 +137,10 @@ struct Rx {
     /// Frames dropped because no RX buffer was ready to re-arm their slot
     /// (Linux `rx_queue_%u_alloc_failed`): the stack held every spare.
     alloc_failed: u64,
+    /// The RSS type (`igc_rss_type(rx_desc)`) of each frame the last clean
+    /// under a native program returned, in order: what `igc_xdp_rx_hash`
+    /// reads off the descriptor behind the `xdp_buff`.
+    xdp_rss: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -324,6 +328,7 @@ impl Queue {
                 drops: 0,
                 csum_err: 0,
                 alloc_failed: 0,
+                xdp_rss: Vec::new(),
             }),
         };
         // SAFETY: newly allocated queues have never been exposed to the device.
@@ -1045,6 +1050,12 @@ impl Queue {
     }
 
     /// Budget counts descriptors, including corrupt and incomplete packets.
+    /// The RSS types of the frames the last clean under a native program
+    /// returned ([`Self::receive_xdp`]), in frame order.
+    pub(crate) fn take_xdp_rss(&self) -> Vec<u8> {
+        core::mem::take(&mut self.rx.lock().xdp_rss)
+    }
+
     pub(crate) fn receive(
         &self,
         r: &impl Registers,
@@ -1067,6 +1078,7 @@ impl Queue {
         xdp: Option<&Arc<dyn narf_net::bypass::classifier::XdpProgram>>,
     ) -> (Vec<Frame>, u64) {
         let mut rx = self.rx.lock();
+        rx.xdp_rss.clear();
         let mut frames = Vec::new();
         let mut native = Vec::new();
         let mut drops = 0;
@@ -1125,19 +1137,48 @@ impl Queue {
                         bytes[14..16].copy_from_slice(&wb.vlan.to_be_bytes());
                         len += 4;
                     }
-                    let (action, n) = match xdp {
-                        // `__igc_xdp_run_prog` on the UMEM buffer.
-                        Some(prog) => narf_net::bypass::classifier::bpf_prog_run_xdp_slice(
-                            prog,
-                            *self.owner.lock(),
-                            &mut bytes[..len],
-                        ),
-                        None => narf_net::bypass::classifier::run_xdp(
-                            *self.owner.lock(),
-                            &mut bytes[..len],
-                        ),
+                    let Some(prog) = xdp else {
+                        // igc_get_xsk_pool: without a native program the
+                        // ring has no XSK pool (Linux configures it with page
+                        // buffers), so the frame is the stack's, which runs
+                        // the generic program; the UMEM chunk is reused,
+                        // never published.
+                        match self.rx_pool.try_acquire() {
+                            Some(buf) => {
+                                // SAFETY: `buf` is a fresh pool buffer of
+                                // BUFFER bytes and `len <= BUFFER`.
+                                unsafe {
+                                    ptr::copy_nonoverlapping(
+                                        bytes.as_ptr(),
+                                        buf.cpu_mut_ptr_at::<u8>(0),
+                                        len,
+                                    );
+                                }
+                                let mut frame =
+                                    Frame::with_offset_on_queue(buf, 0, len as u32, q as u16);
+                                frame.set_rx_meta(rx_metadata(status, wb.hash));
+                                frames.push(frame);
+                            }
+                            None => {
+                                rx.alloc_failed += 1;
+                                drops += 1;
+                            }
+                        }
+                        rx.recycled.push_back(lease);
+                        self.refill_rx(&mut rx, slot);
+                        rx.head = (slot + 1) % self.rx_count;
+                        consumed += 1;
+                        continue;
                     };
-                    native.push((lease, socket, n, action));
+                    // `__igc_xdp_run_prog` on the UMEM buffer, with
+                    // `igc_xdp_metadata_ops` over this descriptor.
+                    let (action, n) = narf_net::bypass::classifier::bpf_prog_run_xdp_slice_meta(
+                        prog,
+                        *self.owner.lock(),
+                        &mut bytes[..len],
+                        &crate::igc::igc_xdp_rx_meta(wb.hash, (wb.info & 0xF) as u8, None),
+                    );
+                    native.push((lease, socket, n, action, status, wb.hash));
                     rx.packets += 1;
                     rx.bytes += n as u64;
                 } else {
@@ -1200,6 +1241,9 @@ impl Queue {
                             .map(|t| t.saturating_sub(super::ptp::rx_latency(r.read(8))));
                         frame.set_rx_meta(metadata);
                         if valid_received(&frame, mtu) {
+                            if xdp.is_some() {
+                                rx.xdp_rss.push((wb.info & 0xF) as u8);
+                            }
                             frames.push(frame);
                         } else {
                             rx.dropping = true;
@@ -1245,6 +1289,9 @@ impl Queue {
                                     .timestamp
                                     .map(|t| t.saturating_sub(super::ptp::rx_latency(r.read(8))));
                                 frame.set_rx_meta(metadata);
+                                if xdp.is_some() {
+                                    rx.xdp_rss.push((wb.info & 0xF) as u8);
+                                }
                                 frames.push(frame);
                             } else {
                                 rx.dropping = true;
@@ -1291,10 +1338,48 @@ impl Queue {
         rx.packets += frames.len() as u64;
         rx.bytes += frames.iter().map(|f| u64::from(f.len())).sum::<u64>();
         drop(rx);
-        for (mut lease, socket, len, action) in native {
+        for (mut lease, socket, len, action, status, hash) in native {
             use narf_net::bypass::classifier::XdpAction;
             match action {
+                // igc_construct_skb_zc: XDP_PASS copies the frame into an
+                // skb for the stack; the UMEM buffer goes back
+                // (`xsk_buff_free`).
                 XdpAction::Pass => {
+                    match self.rx_pool.try_acquire() {
+                        Some(buf) => {
+                            // SAFETY: completed unique lease, CPU owned until
+                            // it is recycled below; `len <= BUFFER`.
+                            let bytes = unsafe { lease.bytes_mut(len) };
+                            // SAFETY: fresh pool buffer of BUFFER bytes.
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    bytes.as_ptr(),
+                                    buf.cpu_mut_ptr_at::<u8>(0),
+                                    len,
+                                );
+                            }
+                            let mut frame =
+                                Frame::with_offset_on_queue(buf, 0, len as u32, q as u16);
+                            frame.set_rx_meta(rx_metadata(status, hash));
+                            frames.push(frame);
+                        }
+                        None => {
+                            self.rx.lock().alloc_failed += 1;
+                            drops += 1;
+                        }
+                    }
+                    let mut rx = self.rx.lock();
+                    if rx.xsk.as_ref().is_some_and(|s| Arc::ptr_eq(s, &socket)) {
+                        rx.recycled.push_back(lease);
+                    }
+                }
+                // xsk_rcv on a zero-copy queue (`MEM_TYPE_XSK_BUFF_POOL`) into
+                // this queue's own socket: xsk_rcv_zc publishes the UMEM
+                // buffer itself.
+                XdpAction::RedirectXsk { id }
+                    if narf_net::bypass::xsk::xsk_by_id(id)
+                        .is_some_and(|s| Arc::ptr_eq(&s, &socket)) =>
+                {
                     let slot = UmemSlot {
                         frame_idx: lease.index(),
                         len: len as u32,
@@ -1325,6 +1410,7 @@ impl Queue {
                         other,
                         None,
                         xdp.is_some(),
+                        q as u32,
                     );
                     let mut rx = self.rx.lock();
                     if rx.xsk.as_ref().is_some_and(|s| Arc::ptr_eq(s, &socket)) {

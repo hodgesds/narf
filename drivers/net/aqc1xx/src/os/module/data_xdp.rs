@@ -22,6 +22,7 @@ use super::data_ffi as ffi;
 /// `narf_net::bypass`.
 pub mod bypass {
     pub(crate) use super::super::net_xdp_buff as xdp_buff;
+    pub(crate) use super::super::net_xdp_frame as xdp_frame;
 
     /// `narf_net::bypass::classifier`.
     pub mod classifier {
@@ -30,6 +31,7 @@ pub mod bypass {
 
         use super::xdp_buff::XDP_MAX_FRAGS;
         pub(crate) use super::xdp_buff::{XdpBuff, XdpFrame};
+        pub(crate) use super::xdp_frame::{XdpFrameBuf, XdpFrameInfo, XdpFrameSeg, XdpMemType};
 
         use super::super::super::data_ffi as ffi;
 
@@ -52,8 +54,17 @@ pub mod bypass {
             Drop,
             Aborted,
             Tx,
-            Redirect { ifindex: u32 },
-            RedirectCpu { cpu: u32 },
+            Redirect {
+                ifindex: u32,
+            },
+            RedirectCpu {
+                cpu: u32,
+            },
+            /// An XSK map redirect the kernel completed inside
+            /// `narf_xdp_run` (`id` is its positive errno, 0: received).
+            RedirectXsk {
+                id: u32,
+            },
             Broadcast,
         }
 
@@ -92,6 +103,13 @@ pub mod bypass {
             fn xdp_xmit(&self, frames: &[XdpFrame<'_>], flags: u32) -> Result<u32, i32> {
                 let _ = (frames, flags);
                 Err(95)
+            }
+            /// The kernel lends frames to a module device (`XDP_OP_XMIT`),
+            /// so this is reached only through the driver's own type; it
+            /// lends them on to [`Self::xdp_xmit`].
+            fn xdp_xmit_frames(&self, frames: Vec<XdpFrameBuf>, flags: u32) -> Result<u32, i32> {
+                let views: Vec<XdpFrame<'_>> = frames.iter().map(XdpFrameBuf::view).collect();
+                self.xdp_xmit(&views, flags)
             }
             fn xdp_features(&self) -> u64 {
                 0
@@ -176,6 +194,89 @@ pub mod bypass {
             // SAFETY: `rec` and the frames it names are live for the call.
             let _ = unsafe { ffi::narf_xdp_flush(target.handle, rec.as_ptr(), rec.len()) };
         }
+        /// `xdp_do_flush` for frames the driver handed over: the module
+        /// lends them to the kernel (`narf_xdp_flush`, the target copies)
+        /// and returns them afterwards — the module's RX pages never leave
+        /// the module.
+        pub fn xdp_do_flush_frames(target: &XdpRedirectTarget, frames: Vec<XdpFrameBuf>) {
+            let views: Vec<XdpFrame<'_>> = frames.iter().map(XdpFrameBuf::view).collect();
+            xdp_do_flush(target, &views);
+        }
+        /// `dev_map_enqueue_multi`'s hand-out, as the kernel's: n - 1
+        /// `xdpf_clone`s (`-EOPNOTSUPP` with frags, `-ENOMEM`), the frame
+        /// last. A module clone is a heap copy: frames leave the module only
+        /// lent.
+        pub fn xdp_enqueue_multi_frames(
+            targets: Vec<XdpRedirectTarget>,
+            frame: XdpFrameBuf,
+        ) -> (Vec<(XdpRedirectTarget, XdpFrameBuf)>, Result<(), i32>) {
+            let mut out = Vec::with_capacity(targets.len());
+            let mut it = targets.into_iter().peekable();
+            while let Some(t) = it.next() {
+                if it.peek().is_none() {
+                    out.push((t, frame));
+                    return (out, Ok(()));
+                }
+                if frame.has_frags() {
+                    return (out, Err(-95));
+                }
+                let Some(c) = clone(&frame) else {
+                    return (out, Err(-12));
+                };
+                out.push((t, c));
+            }
+            (out, Ok(()))
+        }
+        /// `xdpf_clone` into a module page (`SKB_WITH_OVERHEAD(PAGE_SIZE)`
+        /// at most).
+        fn clone(f: &XdpFrameBuf) -> Option<XdpFrameBuf> {
+            let src = f.hard_start_and_data();
+            if src.len() > 4096 - super::xdp_buff::XDP_SKB_SHARED_INFO_SIZE {
+                return None;
+            }
+            let mut page = alloc::vec![0u8; 4096].into_boxed_slice();
+            page[..src.len()].copy_from_slice(src);
+            let headroom = src.len() - f.data_seg().len as usize;
+            let data = XdpFrameSeg {
+                cpu: page.as_ptr() as usize + headroom,
+                dma: 0,
+                len: f.data_seg().len,
+            };
+            // SAFETY: `data` and its headroom lie in `page`, which moves
+            // (its heap block staying put) into the frame.
+            Some(unsafe {
+                XdpFrameBuf::from_clone(
+                    data,
+                    f.headroom,
+                    f.metasize,
+                    4096,
+                    XdpMemType::PageOrder0,
+                    f.dev_rx,
+                    alloc::boxed::Box::new(page),
+                )
+            })
+        }
+        /// `cpu_map_enqueue`: the kernel already queued a copy of the frame
+        /// inside `narf_xdp_run` (verdict 8, `cpu` its result); the module's
+        /// own frame goes back here.
+        pub fn cpu_map_enqueue(cpu: u32, xdpf: XdpFrameBuf) -> Result<(), i32> {
+            drop(xdpf);
+            if cpu == 0 {
+                Ok(())
+            } else {
+                Err(-(cpu as i32))
+            }
+        }
+        /// `__xsk_map_redirect` → `xsk_rcv`: the kernel already ran it on
+        /// the module's buffer inside `narf_xdp_run` (the frame is copied
+        /// while the module lends it); this reports that result.
+        pub fn xsk_rcv(id: u32, _iface: &str, _queue: u32, _data: &[u8]) -> Result<(), i32> {
+            if id == 0 {
+                Ok(())
+            } else {
+                Err(-(id as i32))
+            }
+        }
         /// `take_xdp_broadcast`: the ports the last program staged on this
         /// CPU and its exclude-ingress flag.
         pub fn take_xdp_broadcast(ports: &mut [u32]) -> (usize, bool) {
@@ -197,6 +298,9 @@ pub mod bypass {
                 ffi::ACT_REDIRECT => XdpAction::Redirect { ifindex: target },
                 ffi::ACT_REDIRECT_CPU => XdpAction::RedirectCpu { cpu: target },
                 ffi::ACT_BROADCAST => XdpAction::Broadcast,
+                ffi::ACT_REDIRECT_XSK => XdpAction::RedirectXsk { id: target },
+                // `cpu` carries the result of the enqueue the kernel made.
+                ffi::ACT_REDIRECT_CPU_DONE => XdpAction::RedirectCpu { cpu: target },
                 _ => XdpAction::Aborted,
             }
         }
@@ -252,6 +356,7 @@ impl XdpProgram for ModuleXdpProg {
         rec[2] = u64::from(xdp.queue_index);
         rec[3] = u64::from(xdp.frags.has_frags) | (u64::from(xdp.frags.frag_size) << 32);
         rec[4] = nr as u64;
+        rec[5] = xdp.data_meta as u64;
         for (i, f) in xdp.frags.frags.iter_mut().take(nr).enumerate() {
             let w = ffi::RUN_HDR_WORDS + i * ffi::RUN_FRAG_WORDS;
             rec[w] = f.buf.as_mut_ptr() as u64;
@@ -275,6 +380,7 @@ impl XdpProgram for ModuleXdpProg {
         }
         xdp.data = (rec[0] as usize).min(xdp.hard.len());
         xdp.data_end = (rec[1] as usize).clamp(xdp.data, xdp.hard.len());
+        xdp.data_meta = (rec[5] as usize).min(xdp.data + 1);
         xdp.frags.has_frags = rec[3] & 1 != 0;
         let left = (rec[4] as usize).min(nr);
         xdp.frags.frags.truncate(left);

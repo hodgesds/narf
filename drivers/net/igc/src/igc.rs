@@ -2427,6 +2427,11 @@ fn rx_napi_poll(
         _ => (Vec::new(), 0),
     };
     drop(op);
+    // The descriptors' RSS types behind a native program's frames.
+    let rss = match (xdp.as_ref(), queue.as_ref()) {
+        (Some(_), Some(queue)) => queue.take_xdp_rss(),
+        _ => Vec::new(),
+    };
     // Bounded by the poll's budget.
     let processed = (frames.len() as u64 + drops) as u32;
     if !frames.is_empty() {
@@ -2445,7 +2450,7 @@ fn rx_napi_poll(
         // The ring whose XDP_TX descriptors wait for this clean's single
         // tail write (`igc_finalize_xdp`).
         let mut xdp_tx = None;
-        for frame in frames {
+        for (i, frame) in frames.into_iter().enumerate() {
             use narf_net::bypass::classifier::XdpAction;
             crate::publish::mirror_rx(&frame, mirrored, |f| {
                 let _ = producer.lock().try_send(f);
@@ -2454,7 +2459,9 @@ fn rx_napi_poll(
             // else the interface's generic (`XDP_MODE_SKB`) program, which
             // the stack never runs for this driver's frames.
             let (action, mut frame) = match xdp.as_ref() {
-                Some(prog) => igc_xdp_run_prog(prog, name, frame),
+                Some(prog) => {
+                    igc_xdp_run_prog_rss(prog, name, frame, rss.get(i).copied().unwrap_or(0))
+                }
                 None => xdp_run_on_frame(frame, |bytes| {
                     narf_net::bypass::classifier::run_xdp(name, bytes)
                 }),
@@ -2474,10 +2481,20 @@ fn rx_napi_poll(
             }
             let timestamp = frame.rx_meta().timestamp_ns;
             match action {
-                XdpAction::Pass | XdpAction::RedirectCpu { .. } => {
+                // A generic program's cpumap redirect keeps the skb (and its
+                // fields), delivered here: NARF's stack does not steer it.
+                XdpAction::Pass => batch.receive(frame.payload_mut(), timestamp),
+                XdpAction::RedirectCpu { .. } if xdp.is_none() => {
                     batch.receive(frame.payload_mut(), timestamp)
                 }
-                _ => native_redirect(name, frame.payload_mut(), action, timestamp, xdp.is_some()),
+                _ => native_redirect(
+                    name,
+                    frame.payload_mut(),
+                    action,
+                    timestamp,
+                    xdp.is_some(),
+                    q as u32,
+                ),
             }
             // Dispatch copied what it keeps, so the buffer re-arms a slot on
             // a later poll instead of going back to the page allocator
@@ -2773,9 +2790,22 @@ pub(crate) fn native_redirect(
     action: narf_net::bypass::classifier::XdpAction,
     timestamp: Option<u64>,
     native: bool,
+    queue: u32,
 ) {
     use narf_net::bypass::classifier::{self, XdpAction};
     match action {
+        // cpu_map_enqueue of the converted frame: the CPU's cpumap thread
+        // builds the skb without the driver's fields. NARF's igc buffers have
+        // no XDP headroom to convert in place, so the xdp_frame is a copy.
+        XdpAction::RedirectCpu { cpu } if native => {
+            let dev_rx = narf_net::iface::ifindex_of(name).unwrap_or(0);
+            let queued = classifier::xdp_frame_copy(&classifier::XdpFrame::linear(bytes), dev_rx)
+                .ok_or(-12)
+                .and_then(|f| classifier::cpu_map_enqueue(cpu, f));
+            if queued.is_err() {
+                classifier::count_xdp_tx_drop();
+            }
+        }
         XdpAction::Pass | XdpAction::RedirectCpu { .. } => {
             narf_net::iface::on_native_rx_timestamped(name, bytes, timestamp)
         }
@@ -2816,6 +2846,13 @@ pub(crate) fn native_redirect(
             let frame = classifier::XdpFrame::linear(bytes);
             for t in classifier::xdp_do_redirect_multi(&ports[..n], ingress, bytes.len(), false) {
                 classifier::xdp_do_flush(&t, core::slice::from_ref(&frame));
+            }
+        }
+        // __xsk_map_redirect → xsk_rcv (copy mode) for a frame on the
+        // page path, xsk_generic_rcv for the stack's; a refusal is a drop.
+        XdpAction::RedirectXsk { id } => {
+            if classifier::xsk_rcv(id, name, queue, bytes).is_err() {
+                classifier::count_xdp_tx_drop();
             }
         }
         XdpAction::Drop | XdpAction::Aborted => {}
@@ -2904,9 +2941,65 @@ pub(crate) fn igc_xdp_run_prog(
     name: &str,
     frame: Frame,
 ) -> (narf_net::bypass::classifier::XdpAction, Frame) {
+    igc_xdp_run_prog_rss(prog, name, frame, 0)
+}
+
+/// [`igc_xdp_run_prog`] for a frame whose descriptor reported RSS type
+/// `rss` (`igc_rss_type`): the program's `bpf_xdp_metadata_rx_*` calls reach
+/// `igc_xdp_metadata_ops` ([`igc_xdp_rx_meta`]).
+pub(crate) fn igc_xdp_run_prog_rss(
+    prog: &Arc<dyn XdpProgram>,
+    name: &str,
+    frame: Frame,
+    rss: u8,
+) -> (narf_net::bypass::classifier::XdpAction, Frame) {
+    let m = frame.rx_meta();
+    let meta = igc_xdp_rx_meta(m.rx_hash, rss, m.timestamp_ns);
     xdp_run_on_frame(frame, |bytes| {
-        narf_net::bypass::classifier::bpf_prog_run_xdp_slice(prog, name, bytes)
+        narf_net::bypass::classifier::bpf_prog_run_xdp_slice_meta(prog, name, bytes, &meta)
     })
+}
+
+/// `igc_xdp_rss_type[IGC_RSS_TYPE_MAX_TABLE]`: the descriptor's RSS type as
+/// `enum xdp_rss_hash_type` (types 10..15 are reserved: `XDP_RSS_TYPE_NONE`).
+pub(crate) const IGC_XDP_RSS_TYPE: [u32; 16] = {
+    use narf_net::bypass::xdp_buff::*;
+    [
+        XDP_RSS_TYPE_L2,
+        XDP_RSS_TYPE_L4_IPV4_TCP,
+        XDP_RSS_TYPE_L3_IPV4,
+        XDP_RSS_TYPE_L4_IPV6_TCP,
+        XDP_RSS_TYPE_L3_IPV6_EX,
+        XDP_RSS_TYPE_L3_IPV6,
+        XDP_RSS_TYPE_L4_IPV6_TCP_EX,
+        XDP_RSS_TYPE_L4_IPV4_UDP,
+        XDP_RSS_TYPE_L4_IPV6_UDP,
+        XDP_RSS_TYPE_L4_IPV6_UDP_EX,
+        XDP_RSS_TYPE_NONE,
+        XDP_RSS_TYPE_NONE,
+        XDP_RSS_TYPE_NONE,
+        XDP_RSS_TYPE_NONE,
+        XDP_RSS_TYPE_NONE,
+        XDP_RSS_TYPE_NONE,
+    ]
+};
+
+/// `igc_xdp_metadata_ops` for one descriptor: `igc_xdp_rx_hash` (the RSS
+/// hash and `igc_xdp_rss_type[igc_rss_type(rx_desc)]`; NARF's igc always has
+/// `NETIF_F_RXHASH` on) and `igc_xdp_rx_timestamp` (the inline timestamp
+/// header, `-ENODATA` without `IGC_RXDADV_STAT_TSIP`); igc has no
+/// `xmo_rx_vlan_tag` (`-EOPNOTSUPP`).
+pub(crate) fn igc_xdp_rx_meta(
+    hash: u32,
+    rss: u8,
+    timestamp_ns: Option<u64>,
+) -> narf_net::bypass::xdp_buff::XdpRxMeta {
+    use narf_net::bypass::xdp_buff::{XdpMetaVal, XdpRxMeta};
+    XdpRxMeta {
+        hash: XdpMetaVal::Value((hash, IGC_XDP_RSS_TYPE[usize::from(rss & 0xF)])),
+        timestamp: timestamp_ns.map_or(XdpMetaVal::NoData, XdpMetaVal::Value),
+        vlan_tag: XdpMetaVal::Unsupported,
+    }
 }
 
 /// Run an XDP program over a received frame's bytes and keep the frame's
@@ -3096,5 +3189,11 @@ impl narf_net::bypass::classifier::XdpDevice for IgcXdp {
         self.0
             .upgrade()
             .map_or(0, |igc| igc.xdp_features.load(Ordering::Acquire))
+    }
+    /// `netdev->xdp_metadata_ops = &igc_xdp_metadata_ops`: `xmo_rx_hash` and
+    /// `xmo_rx_timestamp`.
+    fn xdp_rx_metadata_features(&self) -> u64 {
+        narf_net::bypass::xdp_buff::NETDEV_XDP_RX_METADATA_TIMESTAMP
+            | narf_net::bypass::xdp_buff::NETDEV_XDP_RX_METADATA_HASH
     }
 }

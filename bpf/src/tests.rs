@@ -180,6 +180,23 @@ fn jgt_reg(dst: u8, src: u8, off: i16) -> Decoded {
         off,
     }
 }
+fn jne_reg(dst: u8, src: u8, off: i16) -> Decoded {
+    Decoded::JumpCond {
+        wide: true,
+        op: CondOp::Ne,
+        dst: r(dst),
+        src: Source::Reg(r(src)),
+        off,
+    }
+}
+fn st_w(dst: u8, off: i16, v: i32) -> Decoded {
+    Decoded::Store {
+        size: Size::W,
+        dst: r(dst),
+        off,
+        src: Source::Imm(v),
+    }
+}
 fn jeq_imm(dst: u8, v: i32, off: i16) -> Decoded {
     Decoded::JumpCond {
         wide: true,
@@ -250,6 +267,31 @@ fn load_xdp(
     insns: Vec<Insn>,
 ) -> Result<alloc::sync::Arc<BpfProg>, crate::prog::LoadError> {
     load_xdp_with_maps(name, insns, alloc::vec::Vec::new())
+}
+
+/// An XDP program bound to device `ifindex` (`BPF_F_XDP_DEV_BOUND_ONLY`
+/// with `prog_ifindex`).
+fn load_xdp_dev_bound(
+    name: &str,
+    insns: Vec<Insn>,
+    ifindex: u32,
+) -> Result<alloc::sync::Arc<BpfProg>, crate::prog::LoadError> {
+    BpfProg::load_with_metadata(
+        load_cap(),
+        LoadRequest {
+            name: alloc::string::String::from(name),
+            insns,
+            context: Context::Atomic,
+            maps: alloc::vec::Vec::new(),
+            map_indices: alloc::vec::Vec::new(),
+            load_references: alloc::vec::Vec::new(),
+        },
+        crate::prog::LoadMetadata {
+            linux_prog_type: Some(crate::prog::BPF_PROG_TYPE_XDP),
+            xdp_dev_bound_ifindex: ifindex,
+            ..crate::prog::LoadMetadata::default()
+        },
+    )
 }
 
 fn load_xdp_with_maps(
@@ -3332,7 +3374,7 @@ kernel_test_in!("bpf", smoke_bpf_xdp_adjust_tail_trims);
 fn smoke_bpf_xdp_adjust_head_grows_within_headroom() -> TestResult {
     // A negative delta grows the head, prepending headroom: `data -= 32`. The
     // staged buffer has 256 bytes of headroom, so the kfunc succeeds (returns 0)
-    // rather than -ENOMEM — the branch below turns that into XDP_PASS. Delivery
+    // rather than -EINVAL — the branch below turns that into XDP_PASS. Delivery
     // is bounded by the caller frame's capacity, so a grow beyond 64 bytes cannot
     // lengthen this 64-byte frame; the observable effect is the *content* shift:
     // the delivered window now begins 32 bytes earlier in the staged buffer, so
@@ -3342,7 +3384,7 @@ fn smoke_bpf_xdp_adjust_head_grows_within_headroom() -> TestResult {
         mov_reg(6, 1),
         mov_reg(1, 6),
         mov_imm(2, -32),
-        call("bpf_xdp_adjust_head"), // r0 = 0 on success, -ENOMEM otherwise
+        call("bpf_xdp_adjust_head"), // r0 = 0 on success, -EINVAL otherwise
         jne_imm(0, 0, 1),            // if status != 0, skip the PASS store (leave r0 nonzero)
         mov_imm(0, 2),               // XDP_PASS
         EXIT,
@@ -3367,16 +3409,17 @@ fn smoke_bpf_xdp_adjust_head_grows_within_headroom() -> TestResult {
 }
 kernel_test_in!("bpf", smoke_bpf_xdp_adjust_head_grows_within_headroom);
 
-fn smoke_bpf_xdp_adjust_head_grow_past_headroom_enomem() -> TestResult {
+fn smoke_bpf_xdp_adjust_head_grow_past_headroom_einval() -> TestResult {
     // A grow larger than the staged headroom (256 bytes) has nowhere to go:
-    // `bpf_xdp_adjust_head` returns -ENOMEM and leaves `data` unmoved, so the
-    // delivered window is unchanged. The program returns the kfunc's status,
-    // which the test reads as a negative value; the length stays the original.
+    // `bpf_xdp_adjust_head` returns Linux's -EINVAL (`data < data_start`,
+    // net/core/filter.c) and leaves `data` unmoved, so the delivered window is
+    // unchanged. (NARF's staged path used to answer -ENOMEM.) The program
+    // returns the kfunc's status; the length stays the original.
     let insns = asm(&[
         mov_reg(6, 1),
         mov_reg(1, 6),
         mov_imm(2, -9999),
-        call("bpf_xdp_adjust_head"), // r0 = -ENOMEM (no room)
+        call("bpf_xdp_adjust_head"), // r0 = -EINVAL (no room)
         EXIT,                        // return the status verbatim
     ]);
     let Ok(prog) = load_xdp("xdp-adj-nomem", insns) else {
@@ -3384,17 +3427,150 @@ fn smoke_bpf_xdp_adjust_head_grow_past_headroom_enomem() -> TestResult {
     };
     let mut frame = [0u8; 64];
     match prog.run_xdp(&mut frame) {
-        // -ENOMEM is -12, which the u64 return carries as its two's-complement.
-        Some((Outcome::Returned(v), len)) if v == (-12i64) as u64 && len == 64 => {}
+        // -EINVAL is -22, which the u64 return carries as its two's-complement.
+        Some((Outcome::Returned(v), len)) if v == (-22i64) as u64 && len == 64 => {}
         _ => {
             return TestResult::Fail(
-                "a grow past headroom did not return -ENOMEM with data unmoved",
+                "a grow past headroom did not return -EINVAL with data unmoved",
             )
         }
     }
     TestResult::Pass
 }
-kernel_test_in!("bpf", smoke_bpf_xdp_adjust_head_grow_past_headroom_enomem);
+kernel_test_in!("bpf", smoke_bpf_xdp_adjust_head_grow_past_headroom_einval);
+
+/// `bpf_xdp_adjust_meta` (net/core/filter.c): on a buffer prepared without
+/// metadata room (`xdp_prepare_buff(.., false)`, Atlantic's) it is
+/// `-ENOTSUPP` (524); with room, `-4` opens four bytes the program writes
+/// through `data_meta` once it proved `data_meta + 4 <= data`, an
+/// unaligned length is `-EACCES` and one past `sizeof(struct xdp_frame)`
+/// `-EINVAL`; `bpf_xdp_adjust_head` then moves the metadata with `data`.
+fn smoke_bpf_xdp_adjust_meta() -> TestResult {
+    // Every failed check exits with the status it saw (index 25).
+    let insns = asm(&[
+        mov_reg(6, 1),
+        // adjust_meta(ctx, -3): an unaligned length is -EACCES.
+        mov_imm(2, -3),
+        call("bpf_xdp_adjust_meta"),
+        mov_imm(7, -13),
+        jne_reg(0, 7, 20),
+        // adjust_meta(ctx, -4).
+        mov_reg(1, 6),
+        mov_imm(2, -4),
+        call("bpf_xdp_adjust_meta"),
+        jne_imm(0, 0, 16),
+        ldx(2, 6, 16), // data_meta
+        ldx(3, 6, 24), // its end (data)
+        mov_reg(4, 2),
+        alu_imm(AluOp::Add, 4, 4),
+        jgt_reg(4, 3, 11),
+        st_w(2, 0, 0x5eed),
+        // adjust_head(ctx, +14): the metadata follows data.
+        mov_reg(1, 6),
+        mov_imm(2, 14),
+        call("bpf_xdp_adjust_head"),
+        jne_imm(0, 0, 6),
+        // adjust_meta(ctx, -260): below xdp_frame_end is -EINVAL.
+        mov_reg(1, 6),
+        mov_imm(2, -260),
+        call("bpf_xdp_adjust_meta"),
+        mov_imm(7, -22),
+        jne_reg(0, 7, 1),
+        mov_imm(0, 2),
+        EXIT,
+    ]);
+    let Ok(prog) = load_xdp("xdp-meta", insns) else {
+        return TestResult::Fail("load rejected an adjust_meta program");
+    };
+    // No metadata room: -ENOTSUPP straight away (the -EACCES check never ran).
+    let mut hard = alloc::vec![0u8; 256 + 60 + 320];
+    let mut xb = narf_net::bypass::xdp_buff::XdpBuff::new(&mut hard, 256, 60);
+    let none = prog.run_xdp_buff(&mut xb);
+    if none != Some(Outcome::Returned((-524i64) as u64)) {
+        return TestResult::Fail("adjust_meta without metadata room was not -ENOTSUPP");
+    }
+    let mut hard = alloc::vec![0u8; 256 + 60 + 320];
+    let mut xb = narf_net::bypass::xdp_buff::XdpBuff::prepare(&mut hard, 256, 60, true);
+    let out = prog.run_xdp_buff(&mut xb);
+    let (data, meta, size) = (xb.data, xb.data_meta, xb.metasize());
+    drop(xb);
+    if out != Some(Outcome::Returned(2)) {
+        return TestResult::Fail("adjust_meta's bounds were not Linux's");
+    }
+    if data != 270 || meta != 266 || size != 4 {
+        return TestResult::Fail("adjust_head did not carry the metadata with data");
+    }
+    if hard[266..270] != 0x5eedu32.to_le_bytes() {
+        return TestResult::Fail("the metadata was not moved with data");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bpf", smoke_bpf_xdp_adjust_meta);
+
+/// The device-bound metadata kfuncs (`bpf_dev_bound_kfunc_check`): a program
+/// that is not device-bound is refused at load; a bound one reads the
+/// driver's `xdp_metadata_ops` answer (`bpf_xdp_metadata_rx_hash`: 0 with
+/// hash and type), `-ENODATA` for a frame without one and `-EOPNOTSUPP` on a
+/// driver without the op. A metadata kfunc keeps the proven packet bounds
+/// (its context argument is read-only), so the program reads `data[0]`
+/// after the call without a fresh comparison.
+fn smoke_bpf_xdp_metadata_kfuncs() -> TestResult {
+    use narf_net::bypass::xdp_buff::{XdpMetaVal, XdpRxMeta};
+    let items = [
+        mov_reg(6, 1),
+        ldx(7, 6, 0),
+        ldx(8, 6, 8),
+        mov_reg(4, 7),
+        alu_imm(AluOp::Add, 4, 1),
+        jgt_reg(4, 8, 13),
+        mov_reg(1, 6),
+        mov_reg(2, 10),
+        alu_imm(AluOp::Add, 2, -8),
+        mov_reg(3, 10),
+        alu_imm(AluOp::Add, 3, -4),
+        call("bpf_xdp_metadata_rx_hash"),
+        jne_imm(0, 0, 5),
+        // r0 = hash + rss_type + data[0]
+        ldx_size(Size::W, 0, 10, -8),
+        ldx_size(Size::W, 3, 10, -4),
+        alu_reg(AluOp::Add, 0, 3),
+        ldx_size(Size::B, 3, 7, 0),
+        alu_reg(AluOp::Add, 0, 3),
+        EXIT,
+        mov_imm(0, 0),
+        EXIT,
+    ];
+    if load_xdp("xdp-md-unbound", asm(&items)).is_ok() {
+        return TestResult::Fail("a metadata kfunc loaded without a bound device");
+    }
+    let Ok(prog) = load_xdp_dev_bound("xdp-md", asm(&items), 7) else {
+        return TestResult::Fail("a device-bound metadata program was refused");
+    };
+    let run = |meta: XdpRxMeta| {
+        let mut frame = [0u8; 64];
+        frame[0] = 9;
+        prog.run_xdp_meta(&mut frame, Some(&meta)).map(|(o, _)| o)
+    };
+    let hit = run(XdpRxMeta {
+        hash: XdpMetaVal::Value((1000, 0x19)),
+        ..XdpRxMeta::default()
+    });
+    let nodata = run(XdpRxMeta {
+        hash: XdpMetaVal::NoData,
+        ..XdpRxMeta::default()
+    });
+    let unsupported = run(XdpRxMeta::default());
+    if hit != Some(Outcome::Returned(1000 + 0x19 + 9)) {
+        return TestResult::Fail("bpf_xdp_metadata_rx_hash did not return the driver's hash");
+    }
+    if nodata != Some(Outcome::Returned((-61i64) as u64))
+        || unsupported != Some(Outcome::Returned((-95i64) as u64))
+    {
+        return TestResult::Fail("-ENODATA / -EOPNOTSUPP not as xdp_metadata_ops");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bpf", smoke_bpf_xdp_metadata_kfuncs);
 
 /// `bpf_prog_run_xdp` on a driver's multi-buffer `xdp_buff`
 /// (`BpfProg::run_xdp_buff`): `bpf_xdp_get_buff_len` counts the frags
@@ -5270,6 +5446,44 @@ fn smoke_bpf_cpumap_shape_and_target() -> TestResult {
     })
 }
 kernel_test_in!("bpf", smoke_bpf_cpumap_shape_and_target);
+
+/// `BPF_MAP_TYPE_XSKMAP` (17, `xsk_map_alloc`: 4-byte key and value): a
+/// slot holds an AF_XDP socket's map id, `__xsk_map_lookup_elem` misses an
+/// empty slot, a slot past `max_entries` and a socket that closed
+/// (`xsk_delete_from_maps`).
+fn smoke_bpf_xskmap_lookup() -> TestResult {
+    checked(|| {
+        if MapKind::from_linux(17) != Some(MapKind::XskMap) {
+            return Err("BPF_MAP_TYPE_XSKMAP did not decode to XskMap");
+        }
+        if mk(MapKind::XskMap, 4, 8, 4).is_ok() {
+            return Err("an xskmap with a non-4-byte value was accepted");
+        }
+        let m = mk(MapKind::XskMap, 4, 4, 4).map_err(|_| "XskMap create failed")?;
+        let umem =
+            narf_net::bypass::Umem::register(4096, 2048).map_err(|_| "no UMEM in this env")?;
+        let parts = narf_net::bypass::XdpSocket::create(umem);
+        let id = narf_net::bypass::xsk::xsk_map_id(&parts.socket);
+        if id == 0 || narf_net::bypass::xsk::xsk_map_id(&parts.socket) != id {
+            return Err("a socket's map id is not stable");
+        }
+        m.ops()
+            .update(&k32(1), &id.to_le_bytes(), BPF_ANY)
+            .map_err(|_| "XskMap update rejected")?;
+        if m.xskmap_lookup(1) != Some(id)
+            || m.xskmap_lookup(0).is_some()
+            || m.xskmap_lookup(9).is_some()
+        {
+            return Err("xskmap lookup did not follow the slots");
+        }
+        parts.socket.close();
+        if m.xskmap_lookup(1).is_some() {
+            return Err("a closed socket stayed a redirect target");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bpf", smoke_bpf_xskmap_lookup);
 
 fn smoke_bpf_redirect_map_cpumap_arms_local_delivery() -> TestResult {
     use crate::kfuncs::{clear_xdp_redirect_target, take_xdp_redirect_target, RedirectTarget};

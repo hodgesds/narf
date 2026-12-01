@@ -1013,9 +1013,10 @@ the module's `xdp_features` and `extern "C" fn(dev, op, a, b, c) -> i64`:
 `narf_xdp_run` is `bpf_prog_run_xdp` over module memory: the kernel builds
 the `xdp_buff` from `hard` (`data_hard_start` .. `frame_sz`) and an in/out
 record — `data`, `data_end`, `queue_index`, frags flag with
-`rxq->frag_size`, `nr_frags`, then per frag address, reach and size — runs
-the program there, and writes back the window, frags flag, frag count and
-sizes with the verdict (low byte; the redirect ifindex or cpumap CPU in bits
+`rxq->frag_size`, `nr_frags`, `data_meta` (`data + 1` for a buffer
+prepared without metadata room, as Atlantic's is), then per frag address,
+reach and size — runs the program there, and writes back the window,
+`data_meta`, frags flag, frag count and sizes with the verdict (low byte; the redirect ifindex or cpumap CPU in bits
 32..63). The program sees the interface it was attached to, never a name the
 module supplies. `narf_xdp_redirect` / `narf_xdp_flush` /
 `narf_xdp_target_release` are `xdp_do_redirect` (the checks and errnos of
@@ -1025,9 +1026,13 @@ staging.
 
 ### Not carried
 
-- **An owned frame between devices.** `ndo_xdp_xmit` and a redirect lend
-  bytes for the call, as the kernel's own XDP path does (no refcounted
-  `xdp_frame` with a return path exists in-tree either).
+- **An owned frame between devices.** The kernel has an owned `xdp_frame`
+  (`bypass::xdp_frame::XdpFrameBuf`, returned when dropped), but frames still
+  cross the KABI lent for the call: `ndo_xdp_xmit` into a module and a
+  module's redirect copy at the receiving side. Handing one over would need
+  the module's page references released from wherever the target's TX
+  clean runs (an upcall into module context from any CPU), which no export
+  provides.
 - **A pool buffer for a lent frame.** The module's pool has no
   `try_acquire`, so the driver's `try_xmit_copy` copies a lent frame into
   a coherent buffer of its own (the built-in driver uses the queue's pool
