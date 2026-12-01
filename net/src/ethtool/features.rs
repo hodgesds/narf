@@ -150,7 +150,8 @@ pub(crate) fn snapshot(name: &str) -> nic::Result<(u64, u64, u64)> {
 /// wanted bits, resolve them, run the driver's `ndo_fix_features` and,
 /// when the result differs from the active set, `ndo_set_features(new,
 /// changed)`. A driver error leaves the active set unchanged (the caller
-/// sees the WISH flag, as in Linux). A HW_VLAN_{C,S}TAG_FILTER flip then
+/// sees the WISH flag for the requested bits, as in Linux). A
+/// HW_VLAN_{C,S}TAG_FILTER flip then
 /// pushes / drops the registered VLAN ids (`vlan_get_rx_ctag_filter_info`
 /// / `vlan_drop_rx_ctag_filter_info`). No lock is held across driver code.
 pub(super) fn update(name: &str, valid: u64, requested: u64) -> nic::Result<u32> {
@@ -186,7 +187,12 @@ pub(super) fn update(name: &str, valid: u64, requested: u64) -> nic::Result<u32>
             }
         }
     }
-    Ok(u32::from(valid & !hw != 0) | (u32::from(wanted != current) << 1))
+    // ETHTOOL_F_UNSUPPORTED for bits outside hw_features; ETHTOOL_F_WISH
+    // only for the bits this request named, as Linux's
+    // `(dev->wanted_features ^ dev->features) & valid` with `valid` already
+    // narrowed to hw_features. An older wish that fix_features still holds
+    // back (LRO while RXCSUM is off) is not reported again.
+    Ok(u32::from(valid & !hw != 0) | (u32::from((wanted ^ current) & valid & hw != 0) << 1))
 }
 pub(super) fn legacy(name: &str, b: &mut [u8]) -> nic::Result<Option<u32>> {
     let cmd = get(b, 0);

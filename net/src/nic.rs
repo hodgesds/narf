@@ -1671,8 +1671,12 @@ mod tests {
         put(&mut set, 0, 0x3b);
         put(&mut set, 4, 2);
         put(&mut set, 8, 8);
-        if crate::ethtool::execute_with_result(&name.0, &mut set) != Ok(2) {
-            return TestResult::Fail("checksum/TSO dependency did not report WISH");
+        // TX checksum off also drops TSO (checked below), but Linux's
+        // ethtool_set_features reports WISH only for the requested bits:
+        // `(wanted_features ^ features) & valid` is 0 here, so the result
+        // is 0, not ETHTOOL_F_WISH.
+        if crate::ethtool::execute_with_result(&name.0, &mut set) != Ok(0) {
+            return TestResult::Fail("checksum-off request reported a WISH for unrequested TSO");
         }
         crate::iface::set_offloads(&name.0, caps); // reset must preserve policy
         let e = crate::iface::lookup(&name.0).unwrap();
@@ -2508,10 +2512,17 @@ mod tests {
         {
             return TestResult::Fail("LRO enable did not reach set_features");
         }
-        // RXCSUM off: fix_features drops LRO too; LRO stays wanted (WISH).
-        if sfeatures(F_RXCSUM, 0) != Ok(2)
+        // RXCSUM off: fix_features drops LRO too; LRO stays wanted. The
+        // request named only RXCSUM, which was applied, so Linux's
+        // `(wanted_features ^ features) & valid` reports no WISH.
+        let mut g = alloc::vec![0; 40];
+        put(&mut g, 0, 0x3a);
+        put(&mut g, 4, 2);
+        if sfeatures(F_RXCSUM, 0) != Ok(0)
             || m.sets.lock().last().map(|s| s.1) != Some(F_RXCSUM | F_LRO)
             || active() & (F_LRO | F_RXCSUM) != 0
+            || crate::ethtool::execute(&name.0, &mut g).is_err()
+            || get(&g, 12) & (F_LRO as u32) == 0
         {
             return TestResult::Fail("fix_features / changed mask wrong");
         }
