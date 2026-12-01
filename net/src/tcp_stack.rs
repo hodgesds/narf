@@ -48,8 +48,8 @@ pub use crate::tcp::core::{
     TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_MAXSEG, TCP_NODELAY, TCP_NOTSENT_LOWAT, TCP_QUICKACK,
     TCP_SYNCNT, TCP_THIN_DUPACK, TCP_THIN_LINEAR_TIMEOUTS, TCP_USER_TIMEOUT,
 };
-pub use crate::tcp::state_machine::{DropCause, Shutdown, TcpState};
 pub use crate::tcp::core::{recv_errno_tstamp, send_errno_sockc, set_rx_tstamp, tskey_base};
+pub use crate::tcp::state_machine::{DropCause, Shutdown, TcpState};
 
 // ── ARP legacy cache (kept for compat with non-TCP callers) ─────
 
@@ -635,7 +635,21 @@ fn rx_handler_with(
             looked_up.as_ref()
         }
     };
+    // `netif_receive_skb_internal` → `skb_defer_rx_timestamp`: a PHY
+    // timestamper may hold a PTP frame and hand it back stamped.
+    if crate::sock_tstamp::skb_defer_rx_timestamp(bypass_iface, frame, meta) {
+        return;
+    }
     crate::rx_core::netif_receive_skb(tap_dev, _iface_name, net_ns_id, frame, meta, queue);
+}
+
+/// `netif_rx` for a frame a PHY timestamper deferred
+/// (`skb_complete_rx_timestamp`): it continues where
+/// `skb_defer_rx_timestamp` stopped it.
+pub(crate) fn phy_rx_reinject(name: &str, frame: &mut [u8], meta: &crate::RxMeta) {
+    let dev = iface::lookup(name);
+    let net_ns_id = dev.as_ref().map_or(0, |d| d.net_ns_id);
+    crate::rx_core::netif_receive_skb(dev.as_ref(), Some(name), net_ns_id, frame, meta, None);
 }
 
 /// The protocol handlers' half of `__netif_receive_skb_core`
@@ -678,6 +692,9 @@ pub(crate) fn l3_receive(
     if rfs {
         crate::rps::set_current_rx_hash(skb.meta.rx_hash);
     }
+    // `skb_hwtstamps(skb)` while the handlers run, for the sockets that
+    // queue the frame (`sock_recv_timestamp`, `tcp_recv_timestamp`).
+    let _hwtstamp = crate::sock_tstamp::RxTstampScope::enter(skb.meta.timestamp_ns);
     let name = iface_name.unwrap_or("");
     if dev.is_some_and(|dev| dev.software_gro)
         && !name.is_empty()
@@ -1180,6 +1197,7 @@ fn local_deliver_finish(net_ns_id: u64, iface_in: &str, body: &[u8], csum_verifi
                 tos,
                 ifindex: iface::ifindex_of(iface_in).unwrap_or(0),
                 dst: ip.dst_ip,
+                ..Default::default()
             },
             csum_verified,
         ),
@@ -1301,6 +1319,7 @@ pub fn init() {
     iface::install_native_rx_handler(rx_handler_native);
     iface::install_native_rx_resolved_handler(rx_handler_native_resolved);
     iface::install_rx_meta_handler(rx_handler_meta);
+    crate::sock_tstamp::install_rx_reinject(phy_rx_reinject);
     // Register default netfilter hooks: conntrack at PRE_ROUTING &
     // LOCAL_OUT, filter at all five points, NAT at PRE_ROUTING /
     // POST_ROUTING. Idempotent — calling twice double-registers, so

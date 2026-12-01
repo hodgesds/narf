@@ -99,6 +99,10 @@ pub struct EchoRxMeta {
     pub tos: u8,
     pub ifindex: u32,
     pub dst: [u8; 4],
+    /// `skb->tstamp` (CLOCK_REALTIME nanoseconds) and the driver's
+    /// `skb_hwtstamps`, set when the reply is queued (`sock_recv_cmsgs`).
+    pub tstamp_ns: i64,
+    pub hwtstamp_ns: Option<u64>,
 }
 
 /// The per-send routing inputs `ping_v4_sendmsg` takes from the socket.
@@ -908,7 +912,11 @@ fn handle_echo_reply(net_ns_id: u64, _src_ip: [u8; 4], icmp_body: &[u8], meta: E
             if entry.seq == seq && entry.reply.is_none() {
                 entry.reply = payload.take();
                 entry.recv_ns = recv_ns;
-                entry.rx = Some(meta);
+                entry.rx = Some(EchoRxMeta {
+                    tstamp_ns: crate::sock_tstamp::now_real_ns(),
+                    hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),
+                    ..meta
+                });
                 delivered = true;
                 break;
             }
