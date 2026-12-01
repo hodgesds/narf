@@ -421,3 +421,39 @@ kernel_test_in!(
     "power/acpi",
     smoke_power_acpi_pci_irq_lookup_walks_bridges_and_links
 );
+
+/// A function probed before the platform delegated its Power grant has no
+/// ACPI platform yet: it behaves as `acpi_pci_disabled` and waits for the
+/// grant (`resolve_pending`).
+fn smoke_power_acpi_pci_platform_waits_for_the_power_grant() -> TestResult {
+    use super::{pending_count, DeferredAcpiPciPlatform};
+    use crate::pci_pm::PciState;
+    let saved = crate::pci_wake::AUTHORITY.lock().take();
+    let before = pending_count();
+    let p = DeferredAcpiPciPlatform::new(Cap::<BusDeviceCap, Write>::bootstrap(), device(9, 0));
+    let r = if p.resolved()
+        || pending_count() != before + 1
+        || p.set_wakeup(true) != 0
+        || p.wakeup_valid()
+        || p.power_manageable()
+        || p.get_power_state() != PciState::Unknown
+        || p.set_power_state(PciState::D3Cold) != -19
+    {
+        Err("a function without the grant must have no ACPI platform yet")
+    } else {
+        Ok(())
+    };
+    drop(p);
+    *crate::pci_wake::AUTHORITY.lock() = saved;
+    if pending_count() != before {
+        return TestResult::Fail("a dropped function must leave the pending list");
+    }
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/acpi",
+    smoke_power_acpi_pci_platform_waits_for_the_power_grant
+);

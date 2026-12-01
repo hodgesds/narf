@@ -354,13 +354,14 @@ impl fmt::Debug for PciDevPm {
 impl PciDevPm {
     /// The function's PM state over ECAM, initialised as `pci_pm_init` and
     /// `pci_acpi_setup` do, with its ACPI platform when the firmware has
-    /// one for it ([`crate::pci_acpi::AcpiPciPlatform::new`]).
+    /// one for it ([`crate::pci_acpi::DeferredAcpiPciPlatform`]: resolved
+    /// now, or once the platform's Power grant is installed).
     pub fn new(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<Self> {
         let io: Arc<dyn PciSleepIo> = Arc::new(EcamSleepIo::new(cap, device));
         let bridge = narf_bus::pci::bridge_bus_range(&device).is_some();
-        let platform = crate::pci_acpi::AcpiPciPlatform::new(&cap, device)
-            .map(|p| p as Arc<dyn PciPlatformWake>);
-        Self::with_io(cap, device, io, platform, !bridge)
+        let platform: Arc<dyn PciPlatformWake> =
+            crate::pci_acpi::DeferredAcpiPciPlatform::new(cap, device);
+        Self::with_io(cap, device, io, Some(platform), !bridge)
     }
 
     /// [`Self::new`] over an explicit [`PciSleepIo`] and platform wake

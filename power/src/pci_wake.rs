@@ -159,6 +159,8 @@ pub fn install_authority(cap: &Cap<Power, Grant>) -> Result<(), WakeError> {
     cap.invoke(PowerOp(|| {
         *AUTHORITY.lock() = Some(*cap);
     }))?;
+    // PCI functions probed before the grant get their ACPI platform now.
+    crate::pci_acpi::resolve_pending();
     Ok(())
 }
 

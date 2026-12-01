@@ -1512,9 +1512,15 @@ driver's callback of the same phase:
 
 `platform_pci_set_wakeup` is the optional `PciPlatformWake`; without one it
 succeeds, as Linux's `acpi_pci_wakeup` does with no wake-capable ACPI
-device on the path. `PciDevPm::new` uses `AcpiPciPlatform::new` when the
-delegated Power grant (§3.3b) is installed and an ACPI PCI root covers the
-function: its companion and those of the upstream bridges and host bridge
+device on the path. `PciDevPm::new` uses a `DeferredAcpiPciPlatform`
+(`new(cap, device) -> Arc<Self>`, `resolved()`, `resolve_pending()`,
+`pending_count()`): `AcpiPciPlatform::new` as soon as the delegated Power
+grant (§3.3b) is installed — at once, or from `install_authority` for a
+driver that probed before the platform's `Stage::Late` composition (Linux
+sets the companion up at device add), which then also runs
+`pci_acpi_setup`'s wake half — and no ACPI platform until then.
+`AcpiPciPlatform` needs an ACPI PCI root covering the function: its
+companion and those of the upstream bridges and host bridge
 are matched once by `_SEG`/`_BBN`/`_ADR`; `set_wakeup` is `acpi_pci_wakeup`
 (the companion's `acpi_pm_set_device_wakeup` when it can wake, else the
 nearest upstream one, `acpi_pci_propagate_wakeup`), i.e.

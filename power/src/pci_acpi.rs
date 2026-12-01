@@ -18,9 +18,11 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
+
+use narf_lib::sync::IrqSafeSpinLock;
 
 use narf_aml::Value;
 use narf_bus::{BusDevice, BusDeviceCap};
@@ -294,6 +296,132 @@ impl PciPlatformWake for AcpiPciPlatform {
             .ok()
             .map(acpi_to_pci)
             .filter(|s| *s != PciState::Unknown)
+    }
+}
+
+// ── Functions probed before the platform's Power grant ───────────────
+
+/// The ACPI platform of a function whose driver probed before the platform
+/// delegated its Power grant (platform composition installs it at
+/// `Stage::Late`, after device probe; Linux sets the companion up at device
+/// add). It resolves when the grant is installed ([`resolve_pending`], run
+/// by `pci_wake::install_authority`) or at its first use after that, and
+/// then runs `pci_acpi_setup`'s wake half; until then it behaves as no
+/// ACPI platform.
+pub struct DeferredAcpiPciPlatform {
+    cap: Cap<BusDeviceCap, Write>,
+    device: BusDevice,
+    /// `None` until resolved; then the platform, if the firmware has one.
+    resolved: IrqSafeSpinLock<Option<Option<Arc<AcpiPciPlatform>>>>,
+}
+
+impl fmt::Debug for DeferredAcpiPciPlatform {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeferredAcpiPciPlatform")
+            .field("device", &self.device)
+            .field("resolved", &self.resolved.lock().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+static PENDING: IrqSafeSpinLock<Vec<Weak<DeferredAcpiPciPlatform>>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+impl DeferredAcpiPciPlatform {
+    pub fn new(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<Self> {
+        let me = Arc::new(Self {
+            cap,
+            device,
+            resolved: IrqSafeSpinLock::new(None),
+        });
+        if pci_wake::delegated_authority().is_ok() {
+            let _ = me.resolve();
+        } else {
+            let mut pending = PENDING.lock();
+            pending.retain(|p| p.strong_count() > 0);
+            pending.push(Arc::downgrade(&me));
+        }
+        me
+    }
+
+    /// Whether the platform has been resolved (with or without a
+    /// companion).
+    pub fn resolved(&self) -> bool {
+        self.resolved.lock().is_some()
+    }
+
+    fn get(&self) -> Option<Arc<AcpiPciPlatform>> {
+        if let Some(p) = self.resolved.lock().as_ref() {
+            return p.clone();
+        }
+        self.resolve()
+    }
+
+    fn resolve(&self) -> Option<Arc<AcpiPciPlatform>> {
+        if pci_wake::delegated_authority().is_err() {
+            return None;
+        }
+        let platform = AcpiPciPlatform::new(&self.cap, self.device);
+        {
+            let mut resolved = self.resolved.lock();
+            if let Some(existing) = resolved.as_ref() {
+                return existing.clone();
+            }
+            *resolved = Some(platform.clone());
+        }
+        // pci_acpi_setup: a companion that can wake makes the function
+        // wakeup-capable, and its wakeup starts disabled.
+        if let Some(p) = platform.as_ref().filter(|p| p.wakeup_valid()) {
+            let _ = narf_bus::wakeup::device_set_wakeup_capable(&self.cap, &self.device, true);
+            p.set_wakeup(false);
+        }
+        platform
+    }
+}
+
+/// Resolve every function that probed before the Power grant (called once
+/// the grant is installed).
+pub fn resolve_pending() {
+    let pending = core::mem::take(&mut *PENDING.lock());
+    for p in pending.iter().filter_map(Weak::upgrade) {
+        let _ = p.get();
+    }
+}
+
+/// Functions still waiting for the Power grant.
+pub fn pending_count() -> usize {
+    PENDING
+        .lock()
+        .iter()
+        .filter(|p| p.strong_count() > 0)
+        .count()
+}
+
+impl PciPlatformWake for DeferredAcpiPciPlatform {
+    fn set_wakeup(&self, enable: bool) -> i32 {
+        self.get().map_or(0, |p| p.set_wakeup(enable))
+    }
+    fn wakeup_valid(&self) -> bool {
+        self.get().is_some_and(|p| p.wakeup_valid())
+    }
+    fn power_manageable(&self) -> bool {
+        self.get().is_some_and(|p| p.power_manageable())
+    }
+    fn set_power_state(&self, state: PciState) -> i32 {
+        self.get().map_or(-ENODEV, |p| p.set_power_state(state))
+    }
+    fn get_power_state(&self) -> PciState {
+        self.get()
+            .map_or(PciState::Unknown, |p| p.get_power_state())
+    }
+    fn refresh_power_state(&self) {
+        if let Some(p) = self.get() {
+            p.refresh_power_state();
+        }
+    }
+    fn choose_state(&self, may_wakeup: bool, d3cold_allowed: bool) -> Option<PciState> {
+        self.get()
+            .and_then(|p| p.choose_state(may_wakeup, d3cold_allowed))
     }
 }
 
