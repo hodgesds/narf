@@ -419,7 +419,9 @@ fn kill_vid(n: &mut AqNicInner, vid: u16) -> i32 {
 
 /// `hw_atl_b0_hw_packet_filter_set` for every (`IFF_*` combination, `is_vlan_force_promisc`,
 /// DMA-network loopback): `0x5100`, `0x5280`, `0x5250`, `0x5270`, unicast-enable mask.
-const PF_B0: [(u32, bool, bool, u32, u32, u32, u32, u64); 64] = [
+/// (`IFF_*`, vlan force promisc, DMA-net loopback, 0x5100, 0x5280, 0x5250, 0x5270, uc mask).
+type PfB0Row = (u32, bool, bool, u32, u32, u32, u32, u64);
+const PF_B0: [PfB0Row; 64] = [
     (0, false, false, 0x0, 0x0, 0x0, 0x0, 0x6),
     (0, false, true, 0x8, 0x2, 0x0, 0x0, 0x6),
     (0, true, false, 0x0, 0x2, 0x0, 0x0, 0x6),
@@ -505,7 +507,9 @@ const PF_A0: [(u32, u32, u32, bool, u32, u64); 16] = [
     (15, 0x9, 0x80000000, true, 0x0, 0x6),
 ];
 /// `hw_atl2_hw_packet_filter_set`: the B0 registers plus ART records 40 and 41 (tag, mask, action).
-const PF_A2: [(u32, bool, u32, u32, u32, u32, u64, [u32; 6]); 32] = [
+/// (`IFF_*`, vlan force promisc, B0 registers…, uc mask, ART records 40/41).
+type PfA2Row = (u32, bool, u32, u32, u32, u32, u64, [u32; 6]);
+const PF_A2: [PfA2Row; 32] = [
     (
         0,
         false,

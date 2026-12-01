@@ -1945,7 +1945,7 @@ fn get_egress_sa_counters(
     if sa_index >= NUMROWS_EGRESSSARECORD {
         return Err(EINVAL);
     }
-    get_raw_egress_record(hw, &mut packed_record, 4, 3, sa_index * 8 + 0)?;
+    get_raw_egress_record(hw, &mut packed_record, 4, 3, sa_index * 8)?;
     counters.sa_hit_drop_redirect[0] =
         u32::from(packed_record[0]) | (u32::from(packed_record[1]) << 16);
     counters.sa_hit_drop_redirect[1] =
@@ -1985,7 +1985,7 @@ fn get_egress_common_counters(
     counters: &mut aq_mss_egress_common_counters,
 ) -> MssResult {
     let mut packed_record = [0u16; 4];
-    get_raw_egress_record(hw, &mut packed_record, 4, 3, 256 + 0)?;
+    get_raw_egress_record(hw, &mut packed_record, 4, 3, 256)?;
     counters.ctl_pkt[0] = u32::from(packed_record[0]) | (u32::from(packed_record[1]) << 16);
     counters.ctl_pkt[1] = u32::from(packed_record[2]) | (u32::from(packed_record[3]) << 16);
     get_raw_egress_record(hw, &mut packed_record, 4, 3, 256 + 1)?;
@@ -2028,7 +2028,7 @@ fn get_ingress_sa_counters(
     if sa_index >= NUMROWS_INGRESSSARECORD {
         return Err(EINVAL);
     }
-    get_raw_ingress_record(hw, &mut packed_record, 4, 6, sa_index * 12 + 0)?;
+    get_raw_ingress_record(hw, &mut packed_record, 4, 6, sa_index * 12)?;
     counters.untagged_hit_pkts[0] =
         u32::from(packed_record[0]) | (u32::from(packed_record[1]) << 16);
     counters.untagged_hit_pkts[1] =
@@ -2092,7 +2092,7 @@ fn get_ingress_common_counters(
     counters: &mut aq_mss_ingress_common_counters,
 ) -> MssResult {
     let mut packed_record = [0u16; 4];
-    get_raw_ingress_record(hw, &mut packed_record, 4, 6, 385 + 0)?;
+    get_raw_ingress_record(hw, &mut packed_record, 4, 6, 385)?;
     counters.ctl_pkts[0] = u32::from(packed_record[0]) | (u32::from(packed_record[1]) << 16);
     counters.ctl_pkts[1] = u32::from(packed_record[2]) | (u32::from(packed_record[3]) << 16);
     get_raw_ingress_record(hw, &mut packed_record, 4, 6, 385 + 1)?;

@@ -1504,6 +1504,8 @@ fn smoke_aqc_life_of_get_mac_address() -> TestResult {
     let mcast: &[u8] = &[0x01, 0x00, 0x5e, 0x00, 0x00, 0x01];
     let zero: &[u8] = &[0; 6];
     let pick = |props: &[(&'static str, &'static [u8])]| of_get_mac_address(props.iter().copied());
+    // (DT properties, expected MAC) — one row per `of_get_mac_address` case.
+    #[allow(clippy::type_complexity)]
     let cases: [(&[(&str, &[u8])], Option<&[u8]>); 7] = [
         (
             &[("mac-address", good), ("local-mac-address", other)],

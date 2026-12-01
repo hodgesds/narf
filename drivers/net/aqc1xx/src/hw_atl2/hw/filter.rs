@@ -667,7 +667,6 @@ pub fn hw_atl2_hw_fl3l4_set(hw: &mut AqHw, data: &AqRxFilterL3l4) -> AqResult {
 fn fl2_set(hw: &AqHw, p: &mut hw_atl2_priv, data: &AqRxFilterL2) -> AqResult {
     let mut mask = HW_ATL2_RPF_TAG_ET_MASK;
     let mut req_tag = 0u32;
-    let action: u16;
 
     let location = p.etype_filter_base_index + u32::from(data.location);
 
@@ -679,16 +678,16 @@ fn fl2_set(hw: &AqHw, p: &mut hw_atl2_priv, data: &AqRxFilterL2) -> AqResult {
         mask |= HW_ATL2_RPF_TAG_PCP_MASK;
     }
 
-    if data.queue < 0 {
+    let action = if data.queue < 0 {
         llh::rpf_etht_flr_act_set(hw, 0, location);
         llh::rpf_etht_rx_queue_en_set(hw, 0, location);
-        action = HW_ATL2_ACTION_DROP as u16;
+        HW_ATL2_ACTION_DROP as u16
     } else {
         llh::rpf_etht_flr_act_set(hw, 1, location);
         llh::rpf_etht_rx_queue_en_set(hw, 1, location);
         llh::rpf_etht_rx_queue_set(hw, data.queue as u32, location);
-        action = HW_ATL2_ACTION_ASSIGN_QUEUE(data.queue as u32) as u16;
-    }
+        HW_ATL2_ACTION_ASSIGN_QUEUE(data.queue as u32) as u16
+    };
 
     let tag = hw_atl2_filter_tag_get(&mut p.etype_policy, p.etype_filter_tag_top as i32, action)?;
 

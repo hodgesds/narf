@@ -162,7 +162,7 @@ impl AqVec {
 
     /// `aq_vec_poll` (the NAPI poll, minus `napi_complete_done`): for
     /// each tc, TX head update + clean + queue state, RX receive + clean
-    /// + refill. Frames land in `out`. An op error ends the walk (Linux
+    /// and refill. Frames land in `out`. An op error ends the walk (Linux
     /// `goto err_exit`) but the pass still completes: a TX ring cleaned
     /// only up to its budget claims the whole budget, and under budget
     /// the vector's interrupt is re-enabled

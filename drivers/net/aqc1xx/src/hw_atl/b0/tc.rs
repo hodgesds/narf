@@ -140,14 +140,17 @@ pub fn hw_atl_b0_hw_init_tx_tc_rate_limit(hw: &mut AqHw) -> AqResult {
 
     // First, calculate weights where min_rate is specified.
     if num_min_rated_tcs != 0 {
-        for tc in 0..tcs as usize {
-            let min_rate = hw.cfg.tc_min_rate[tc];
+        for (weight, &min_rate) in tc_weight
+            .iter_mut()
+            .zip(hw.cfg.tc_min_rate.iter())
+            .take(tcs as usize)
+        {
             if min_rate == 0 {
-                tc_weight[tc] = 0;
+                *weight = 0;
                 continue;
             }
-            tc_weight[tc] = tc_min_rate_weight(link_speed, min_rate, max_weight);
-            sum_weight += tc_weight[tc];
+            *weight = tc_min_rate_weight(link_speed, min_rate, max_weight);
+            sum_weight += *weight;
         }
     }
 

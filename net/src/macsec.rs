@@ -793,10 +793,13 @@ mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    /// Records each op as `(name, assoc_num, key length, rx SCI)`.
+    /// One recorded op: `(name, assoc_num, key length, rx SCI)`.
+    type OpRecord = (&'static str, u8, usize, Option<Sci>);
+
+    /// Records each op as an [`OpRecord`].
     #[derive(Debug)]
     struct Recorder {
-        calls: IrqSafeSpinLock<Vec<(&'static str, u8, usize, Option<Sci>)>>,
+        calls: IrqSafeSpinLock<Vec<OpRecord>>,
         fail: core::sync::atomic::AtomicBool,
     }
     impl Recorder {

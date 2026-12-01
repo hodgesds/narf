@@ -257,7 +257,7 @@ impl RegIo for FwFake {
             RPC_CONTROL => {
                 self.set_reg(off, v);
                 let len = v >> 16;
-                let words = ((len + 3) / 4).min(22);
+                let words = len.div_ceil(4).min(22);
                 let posted = (0..words).map(|i| self.mem(RPC + i * 4)).collect();
                 self.rpc_log.lock().push((v, posted));
                 let resp = {

@@ -787,13 +787,13 @@ pub(crate) struct aq_mss_ingress_sa_counters {
     pub(crate) delayed_pkts: [u32; 2],
     /// For this SC, the number of packets with the following condition:
     /// - the matched row in the Ingress SC Lookup table has
-    /// replay_protect=0 or
+    ///   replay_protect=0 or
     /// - the matched row in the Ingress SC Lookup table has
-    /// replay_protect=1 and the packet is not encrypted and the
-    /// integrity check has failed or
+    ///   replay_protect=1 and the packet is not encrypted and the
+    ///   integrity check has failed or
     /// - the matched row in the Ingress SC Lookup table has
-    /// replay_protect=1 and the packet is encrypted and integrity
-    /// check has failed.
+    ///   replay_protect=1 and the packet is encrypted and integrity
+    ///   check has failed.
     pub(crate) unchecked_pkts: [u32; 2],
     /// The number of octets of plaintext recovered from received
     /// packets that were integrity protected but not encrypted.

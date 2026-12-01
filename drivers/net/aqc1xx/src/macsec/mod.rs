@@ -742,7 +742,7 @@ fn aq_set_txsc(nic: &mut AqMacsecNic<'_>, txsc_idx: usize) -> MssResult {
     }
     // The C bit is clear if and only if the Secure Data is exactly the
     // same as the User Data and the ICV is 16 octets long.
-    if !(secy.icv_len == 16 && !secy.encrypt) {
+    if secy.icv_len != 16 || secy.encrypt {
         sc_rec.tci |= 1 << 0;
     }
 
@@ -932,10 +932,12 @@ fn aq_update_txsa(
     let next_pn = tx_sa.next_pn as u32; // next_pn_halves.lower
     let sa_idx = sc_idx | an;
 
-    let mut sa_rec = aq_mss_egress_sa_record::default();
-    sa_rec.valid = u32::from(tx_sa.active);
-    sa_rec.fresh = 1;
-    sa_rec.next_pn = next_pn;
+    let sa_rec = aq_mss_egress_sa_record {
+        valid: u32::from(tx_sa.active),
+        fresh: 1,
+        next_pn,
+        ..Default::default()
+    };
 
     aq_mss_set_egress_sa_record(hw, &sa_rec, sa_idx as u16)?;
 
@@ -1034,8 +1036,10 @@ fn aq_clear_txsa(
     }
 
     if clear_type & AQ_CLEAR_HW != 0 && (nic.carrier_ok)() {
-        let mut sa_rec = aq_mss_egress_sa_record::default();
-        sa_rec.fresh = 1;
+        let sa_rec = aq_mss_egress_sa_record {
+            fresh: 1,
+            ..Default::default()
+        };
 
         aq_mss_set_egress_sa_record(nic.hw, &sa_rec, sa_idx as u16)?;
 
@@ -1088,9 +1092,11 @@ fn aq_set_rxsc(nic: &mut AqMacsecNic<'_>, rxsc_idx: u32) -> MssResult {
         secy.replay_window,
     );
 
-    let mut pre_class_record = aq_mss_ingress_preclass_record::default();
-    pre_class_record.sci = sci_to_rec(rx_sci);
-    pre_class_record.sci_mask = 0xff;
+    let mut pre_class_record = aq_mss_ingress_preclass_record {
+        sci: sci_to_rec(rx_sci),
+        sci_mask: 0xff,
+        ..Default::default()
+    };
     // match all MACSEC ethertype packets
     pre_class_record.eth_type = ETH_P_MACSEC;
     pre_class_record.eth_type_mask = 0x3;
@@ -1112,8 +1118,10 @@ fn aq_set_rxsc(nic: &mut AqMacsecNic<'_>, rxsc_idx: u32) -> MssResult {
 
     aq_mss_set_ingress_preclass_record(nic.hw, &pre_class_record, (2 * rxsc_idx) as u16)?;
 
-    let mut sc_record = aq_mss_ingress_sc_record::default();
-    sc_record.validate_frames = aq_rxsc_validate_frames(validate_frames);
+    let mut sc_record = aq_mss_ingress_sc_record {
+        validate_frames: aq_rxsc_validate_frames(validate_frames),
+        ..Default::default()
+    };
     if replay_protect {
         sc_record.replay_protect = 1;
         sc_record.anti_replay_window = replay_window;
@@ -1237,10 +1245,12 @@ fn aq_update_rxsa(
     let next_pn = rx_sa.next_pn as u32; // next_pn_halves.lower
     let sa_idx = sc_idx | an;
 
-    let mut sa_record = aq_mss_ingress_sa_record::default();
-    sa_record.valid = u32::from(rx_sa.active);
-    sa_record.fresh = 1;
-    sa_record.next_pn = next_pn;
+    let sa_record = aq_mss_ingress_sa_record {
+        valid: u32::from(rx_sa.active),
+        fresh: 1,
+        next_pn,
+        ..Default::default()
+    };
 
     aq_mss_set_ingress_sa_record(hw, &sa_record, sa_idx as u16)?;
 
@@ -1345,8 +1355,10 @@ fn aq_clear_rxsa(
 
     if clear_type & AQ_CLEAR_HW != 0 && (nic.carrier_ok)() {
         let sa_key_record = aq_mss_ingress_sakey_record::default();
-        let mut sa_record = aq_mss_ingress_sa_record::default();
-        sa_record.fresh = 1;
+        let sa_record = aq_mss_ingress_sa_record {
+            fresh: 1,
+            ..Default::default()
+        };
         aq_mss_set_ingress_sa_record(nic.hw, &sa_record, sa_idx as u16)?;
 
         return aq_mss_set_ingress_sakey_record(nic.hw, &sa_key_record, sa_idx as u16);
