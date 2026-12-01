@@ -498,6 +498,33 @@ pub const SO_PASSCRED: u32 = 16;
 pub const SO_PEERCRED: u32 = 17;
 pub const SO_BINDTODEVICE: u32 = 25;
 pub const SO_ATTACH_FILTER: u32 = 26;
+pub const SO_ATTACH_BPF: u32 = 50;
+
+/// `bpf_prog_get_type(fd, prog_type)`: the program behind `fd` in the
+/// calling task's table — `EBADF` for no such fd, `EINVAL` for an fd that is
+/// not a program or a program of another type (positive errno).
+pub(crate) fn bpf_prog_get_type(
+    fd: u32,
+    prog_type: u32,
+) -> Result<Arc<narf_bpf::prog::BpfProg>, i32> {
+    let ops = match crate::fd::with_table(crate::handlers::current_task_id(), |t| {
+        t.get(fd).map(|e| e.ops.clone())
+    }) {
+        Some(Some(o)) => o,
+        _ => return Err(errno::EBADF as i32),
+    };
+    let Some(file) = ops
+        .as_any()
+        .and_then(|a| a.downcast_ref::<narf_bpf::prog::ProgFile>())
+    else {
+        return Err(errno::EINVAL as i32);
+    };
+    let prog = file.prog();
+    if prog.linux_prog_type() != Some(prog_type) {
+        return Err(errno::EINVAL as i32);
+    }
+    Ok(prog)
+}
 pub const SO_TIMESTAMP_OLD: u32 = 29;
 pub const SO_ACCEPTCONN: u32 = 30;
 pub const SO_SNDBUFFORCE: u32 = 32;
@@ -1070,6 +1097,10 @@ pub struct SocketFile {
     /// `sk_shutdown`: `RCV_SHUTDOWN` / `SEND_SHUTDOWN` bits set by
     /// shutdown(2). Read by the AF_INET datagram path.
     sk_shutdown: AtomicU8,
+    /// `sk->sk_rxhash` of a connected AF_INET / AF_INET6 datagram socket:
+    /// the hash of the last datagram it queued (`sock_rps_save_rxhash`),
+    /// which `recvmsg` records for RFS (`sock_rps_record_flow`).
+    sk_rxhash: core::sync::atomic::AtomicU32,
     /// Network-namespace id this socket belongs to (0 = host/default
     /// netns). Stamped by `sys_socket` from the creator's net-ns at
     /// socket() time. Keys AF_INET bind tables and selects namespace-scoped
@@ -1314,6 +1345,9 @@ pub struct SockOptions {
     /// retaining the image preserves attachment lifetime and rejects malformed
     /// programs instead of silently accepting arbitrary data.
     pub classic_filter: Option<Vec<u8>>,
+    /// The `BPF_PROG_TYPE_SOCKET_FILTER` program `SO_ATTACH_BPF` attached.
+    /// `sk->sk_filter` is one slot: attaching either kind replaces the other.
+    pub bpf_filter: Option<Arc<narf_bpf::prog::BpfProg>>,
     // TCP
     pub tcp_nodelay: bool,
     pub tcp_keepidle: u32,
@@ -1372,6 +1406,7 @@ impl Default for SockOptions {
             timestamp_enabled: false,
             timestamp_ns: false,
             classic_filter: None,
+            bpf_filter: None,
             tcp_nodelay: false,
             tcp_keepidle: 7200,
             tcp_keepintvl: 75,
@@ -2295,6 +2330,7 @@ impl SocketFile {
             send_udp_gso: IrqSafeSpinLock::new(BTreeMap::new()),
             send_txtime: IrqSafeSpinLock::new(BTreeMap::new()),
             sk_shutdown: AtomicU8::new(0),
+            sk_rxhash: core::sync::atomic::AtomicU32::new(0),
             net_ns_id: core::sync::atomic::AtomicU64::new(net_ns_id),
             icmp_echo: IrqSafeSpinLock::new(IcmpEchoState::default()),
             bound_unix_path: IrqSafeSpinLock::new(None),
@@ -2560,7 +2596,7 @@ impl SocketFile {
                 // SAFETY: codec bounds every variable-length request to 64 KiB.
                 unsafe { crate::handlers::copy_from_user(&mut request, data) }
                     .map_err(|_| FsError::BadAddress)?;
-                let result = narf_net::ethtool::execute_with_result(name, &mut request)
+                let result = narf_net::ethtool::dev_ethtool(name, &mut request)
                     .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?;
                 // SAFETY: output occupies the same bounded user buffer.
                 unsafe { crate::handlers::copy_to_user(data, &request) }
@@ -7218,25 +7254,23 @@ impl SocketFile {
                     crate::handlers::xdp_prog_fd_resolver,
                 );
                 let admin = self.netlink_admin.lock().clone();
-                let mut msgs = match narf_net::netlink_route::build_replies_with_options_in(
-                    self.net_ns_id(),
-                    buf,
-                    admin.as_ref(),
-                    narf_net::netlink_route::ReplyOptions {
-                        ext_ack: self.netlink_ext_ack.load(Ordering::Acquire),
-                        cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
-                        strict_check: self.netlink_strict_check.load(Ordering::Acquire),
-                        net_admin: self.netlink_net_admin(),
-                    },
-                ) {
-                    Ok(msgs) => msgs,
-                    Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
-                };
-                let notifications = narf_net::netlink_route::successful_mutation_notifications_in(
-                    self.net_ns_id(),
-                    buf,
-                    &msgs,
-                );
+                // Replies and the multicasts of the mutations that succeeded,
+                // link messages built from the devices themselves.
+                let (mut msgs, notifications) =
+                    match narf_net::netlink_route::build_replies_and_notifications_in(
+                        self.net_ns_id(),
+                        buf,
+                        admin.as_ref(),
+                        narf_net::netlink_route::ReplyOptions {
+                            ext_ack: self.netlink_ext_ack.load(Ordering::Acquire),
+                            cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
+                            strict_check: self.netlink_strict_check.load(Ordering::Acquire),
+                            net_admin: self.netlink_net_admin(),
+                        },
+                    ) {
+                        Ok(out) => out,
+                        Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
+                    };
                 Self::stamp_netlink_reply_portid(&mut msgs, dest_portid);
                 let reply_count = msgs.len();
                 {
@@ -8140,6 +8174,29 @@ impl SocketFile {
                 return SocketOpResult::Err(SockError::PermDenied);
             }
             o.classic_filter = Some(program);
+            o.bpf_filter = None;
+            return SocketOpResult::Ok(0);
+        }
+        if level == SOL_SOCKET && name == SO_ATTACH_BPF {
+            // `sk_setsockopt`: an option value shorter than an int is
+            // -EINVAL, and `SO_ATTACH_BPF` takes exactly a u32 fd.
+            if value.len() != 4 {
+                return SocketOpResult::Err(SockError::InvalidArg);
+            }
+            // `sk_attach_bpf` → `__get_bpf`: a locked filter is -EPERM
+            // before the fd is looked at.
+            if self.options.lock().ext.filter_locked {
+                return SocketOpResult::Err(SockError::PermDenied);
+            }
+            let fd = u32::from_ne_bytes([value[0], value[1], value[2], value[3]]);
+            let prog = match bpf_prog_get_type(fd, narf_bpf::prog::BPF_PROG_TYPE_SOCKET_FILTER) {
+                Ok(prog) => prog,
+                Err(e) => return SocketOpResult::Err(SockError::Stack(e)),
+            };
+            // `__sk_attach_prog`: the new filter replaces the old one.
+            let mut o = self.options.lock();
+            o.bpf_filter = Some(prog);
+            o.classic_filter = None;
             return SocketOpResult::Ok(0);
         }
         // `do_ipv6_setsockopt(IPV6_V6ONLY)` rejects a short integer and any

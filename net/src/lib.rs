@@ -101,6 +101,7 @@ pub mod macsec;
 pub mod mqtt;
 pub mod napi;
 pub mod native_emission;
+pub mod netdev_adj;
 pub mod netdev_genl;
 pub mod netdev_notifier;
 pub mod netdev_printk;
@@ -133,6 +134,7 @@ pub mod resolv_conf;
 pub mod route;
 pub mod rps;
 pub mod rss;
+pub mod rtnl;
 pub mod rx_core;
 pub mod sock_tstamp;
 // The scaling harness reads the slab counters, so it follows the feature
@@ -171,6 +173,8 @@ mod e2e_tests;
 mod errno_linux_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod fanout_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod gro_rx_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ip_fragment_tests;
 #[cfg(any(test, feature = "kernel-test"))]

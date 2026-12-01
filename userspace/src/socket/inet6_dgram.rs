@@ -1021,6 +1021,7 @@ impl SocketFile {
         if flags & MSG_ERRQUEUE != 0 {
             return self.inet_recv_error(buf);
         }
+        self.udp_record_flow();
         if let Some(e) = self.take_pending_error() {
             return SocketOpResult::Err(e);
         }
@@ -1115,6 +1116,7 @@ pub(super) fn deliver_wire(
                 .unwrap_or_default()
         };
         for t in &targets {
+            t.udp_save_rxhash();
             enqueue6(
                 t,
                 DgramPacket6 {
@@ -1147,6 +1149,7 @@ pub(super) fn deliver_wire(
     let Some(target) = target else {
         return false;
     };
+    target.udp_save_rxhash();
     let mut state = target.state.lock();
     let SocketState::Inet6Dgram { inbox, rmem, .. } = &mut *state else {
         return false;

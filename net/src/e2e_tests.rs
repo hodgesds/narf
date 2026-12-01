@@ -1885,7 +1885,10 @@ const CSUM_LOCAL_IP: [u8; 4] = [10, 0, 8, 1];
 fn csum_syn(port: u16) -> Vec<u8> {
     build_tcp_frame(TcpFrameSpec {
         src_mac: [0x02, 0, 0, 0, 0, 0x08],
-        dst_mac: [0x02, 0, 0, 0, 0, 0x08],
+        // `full_reset`'s interface address: a frame to any other unicast
+        // MAC is `PACKET_OTHERHOST`, which `ip_rcv_core` drops before the
+        // checksums the smoke counts.
+        dst_mac: [0x02, 0, 0, 0, 0, 0x05],
         src_ip: CSUM_LOCAL_IP,
         dst_ip: CSUM_LOCAL_IP,
         src_port: 55801,

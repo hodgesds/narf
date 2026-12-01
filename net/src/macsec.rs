@@ -690,9 +690,9 @@ pub fn clear_macsec_offload(iface: &str) -> bool {
 /// (`macsec_notify`: the MACsec devices on `name` are deleted, calling
 /// their offload's `mdo_del_secy`; a MACsec device itself leaves the
 /// core), then the offload registered on `name` goes.
-pub(crate) fn netdev_unregister(name: &str) {
-    dev::netdev_unregistered(name);
-    clear_macsec_offload(name);
+pub(crate) fn netdev_unregister(gone: &crate::iface::NetIfaceSnapshot) {
+    dev::netdev_unregistered(gone);
+    clear_macsec_offload(&gone.name);
 }
 
 /// The live SecY of one MACsec device (Linux `struct macsec_secy *`
