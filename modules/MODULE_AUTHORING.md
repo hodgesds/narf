@@ -225,6 +225,30 @@ So the surface is small and grows deliberately. Today:
 | `narf_pci_pm_register` | `(u64, u32, usize, u64) -> i32` | the module's `dev_pm_ops` behind the PCI bus PM layer: `extern "C" fn(cookie, phase) -> i32` with phase 1 suspend, 2 resume, 3 freeze, 4 thaw, 5 poweroff, 6 restore (0 ok, `-16` busy); named after interface `ifindex` (0 none); withdrawn at unload; requires `BusDevice` |
 | `narf_pci_pm_op` | `(u64, u32, u32) -> i32` | on the registered function: 1 `pci_set_power_state(arg: 0 D0 .. 3 D3hot, 4 D3cold)`, 2 `pci_restore_state`, 3 `pci_wake_from_d3(arg)`, 4 `device_set_wakeup_enable(arg)`, 5 `pci_save_state`; requires `BusDevice` |
 | `narf_pci_pm_unregister` | `(u64) -> i32` | withdraw `narf_pci_pm_register`; requires `BusDevice` |
+| `narf_mmio_read64` | `(u64, u64, u64, *mut u64) -> i32` | one 8-byte-aligned 64-bit register read (`readq`); `-22` for a bad handle, offset or alignment |
+| `narf_mmio_write64` | `(u64, u64, u64, u64) -> i32` | one 8-byte-aligned 64-bit register write (`writeq`) |
+| `narf_netif_set_ethtool_callback` | `(u64, u32, u32, usize, u64, *const u8, usize) -> i32` | the interface's ethtool ops (and the ndo hooks routed through `NicControl`): an op channel (see "Control plane" below) of encoding `version`, with its `ETH_SS_PRIV_FLAGS` names NUL-terminated back to back; `-71` for another version; requires `NetIface` |
+| `narf_netif_set_driver_info` | `(u64, u32, *const u8, usize) -> i32` | `ETHTOOL_GDRVINFO`'s `driver\0version\0bus_info` (empty version = none); requires `NetIface` |
+| `narf_netif_set_fw_version` | `(u64, u32, *const u8, usize) -> i32` | `ETHTOOL_GDRVINFO`'s firmware version; requires `NetIface` |
+| `narf_hwmon_register` | `(u64, *const u8, usize, u32, usize, u64, *mut u32) -> i32` | `hwmon_device_register_with_info`: name, description and channels (labels with visibility, fixed now as in Linux; `encode_hwmon_info`), readings through an op channel; stores the `hwmon<N>` id; requires `BusDevice` |
+| `narf_hwmon_unregister` | `(u64, u32) -> i32` | `hwmon_device_unregister`; requires `BusDevice` |
+| `narf_phc_register` | `(u64, *const u8, usize, u32, usize, u64, *mut u32) -> i32` | `ptp_clock_register`: `ptp_clock_info`'s static half and pins (`encode_phc_info`), ops through an op channel; stores the `/dev/ptpN` index; requires `BusDevice` |
+| `narf_phc_unregister` | `(u64, u32) -> i32` | `ptp_clock_unregister`; open descriptors keep a clock whose ops answer `-19`; requires `BusDevice` |
+| `narf_phc_clock_event` | `(u64, u32, u32, u32, u64) -> i32` | `ptp_clock_event` on the module's own clock: kind 0 EXTTS (value = ns), 1 EXTOFF (value = `i64` offset), 2 PPS, on a channel; requires `BusDevice` |
+| `narf_wall_time` | `(*mut i64, *mut u32) -> i32` | `ktime_get_real_ts64`: seconds and nanoseconds since the epoch |
+| `narf_macsec_set_offload` | `(u64, u32, u32, usize, u64) -> i32` | `netdev->macsec_ops`: every `mdo_*` with its encoded `macsec_context` through an op channel; requires `NetIface` |
+| `narf_macsec_clear_offload` | `(u64, u32) -> i32` | withdraw the offload; requires `NetIface` |
+| `narf_macsec_secy_get` | `(u64, u64, *mut u8, usize, *mut usize) -> i32` | a view of the live SecY behind a context's handle, encoded like a context's SecY; `-2` once deleted, `-105` with the length when short; requires `NetIface` |
+| `narf_macsec_secy_state` | `(u64, u64, *mut u32) -> i32` | bit 0 the SecY's device runs, bit 1 it was deleted (an unknown handle is); requires `NetIface` |
+| `narf_macsec_sa_set_next_pn` | `(u64, u64, u32, u64, u32, u64) -> i32` | `sa->next_pn = pn` on the live SA (`rx` 1: RX SA `an` of channel `sci`; 0: TX SA `an`); requires `NetIface` |
+| `narf_macsec_pn_wrapped` | `(u64, u64, u32) -> i32` | `macsec_pn_wrapped(secy, tx_sa[an])` on the live SecY; requires `NetIface` |
+| `narf_pci_register_shutdown` | `(u64, usize, u64) -> i32` | `pci_driver.shutdown`: `extern "C" fn(cookie, state) -> i32` (0 restart, 1 power-off) from `device_shutdown()`, newest probe first; requires `BusDevice` |
+| `narf_pci_of_node_props` | `(u64, *mut u8, usize, *mut usize) -> i32` | the function's Devicetree node properties (records: `u32` name length, `u32` value length, name, value); `-19` without a Devicetree or node, `-105` with the length when short; requires `BusDevice` |
+| `narf_pci_intx_pin` | `(u64, *mut u8) -> i32` | `PCI_INTERRUPT_PIN` (0 none, 1..=4); requires `BusDevice` |
+| `narf_pci_intx_route` | `(u64, *mut u32, *mut u32) -> i32` | `pdev->irq`: the IOAPIC GSI (`_PRT`) or GIC SPI (`interrupt-map`, pin swizzled to the root bus) with flags bit 0 level, bit 1 active-low, bit 2 GIC; `-2` no pin, `-6` no route; requires `BusDevice` |
+| `narf_pci_intx_bind` | `(u64, usize, u64, *mut u16) -> i32` | bind the routed INTx as a masked oneshot line; `extern "C" fn(cookie) -> i32` runs after each delivery, as `narf_irq_set_handler`'s; stores the kernel vector; `-16` shared / bound, `-6` no level route; requires `BusDevice` |
+| `narf_pci_intx_unmask` | `(u64) -> i32` | re-enable the line once the handler cleared its source; requires `BusDevice` |
+| `narf_pci_intx_release` | `(u64) -> i32` | `free_irq` for the INTx line (also at teardown); requires `BusDevice` |
 | `narf_usb_config_descriptor` | `(u64, *mut u8, usize, *mut usize) -> i32` | copy the probed configuration descriptor; `-105` with the required length when short; requires `BusDevice` |
 | `narf_usb_configure` | `(u64, *const u8, usize, usize, u64, *mut u64) -> i32` | configure endpoints by address (attributes come from the descriptor); returns a request id |
 | `narf_usb_control` | `(u64, *const u8, *const u8, usize, usize, u64, *mut u64) -> i32` | 8-byte SETUP + OUT data (or `len = 0` for IN); `SET_ADDRESS` refused |
@@ -435,9 +459,11 @@ same names over the KABI. The Linux-ported files import those names from
 interface transmits through `narf_netif_set_tx_meta_callback` (checksum,
 TSO and VLAN requests reach the driver), receives through
 `narf_netif_rx_meta`, and registers its `dev_pm_ops` with
-`narf_pci_pm_register`; frameworks no export reaches (PHC, MACsec, hwmon)
-are built as Linux builds the driver with those options off.
-`modules/e2e/aqc1xx` loads it.
+`narf_pci_pm_register`. Its control plane crosses through op channels:
+ethtool (`narf_netif_set_ethtool_callback`, hooked under the facade's
+`set_device_control`), hwmon, the PHC and the MACsec offload, plus the
+shutdown upcall, the Devicetree MAC, the routed INTx line and 64-bit MMIO
+(see "Control plane" below). `modules/e2e/aqc1xx` loads it.
 
 `drivers/wireless/iwlwifi` takes the same split for a driver whose files name
 the kernel crates directly. Its `src/iwlwifi/module/kernel.rs` defines
@@ -448,6 +474,55 @@ shadows the absent extern crates; the built-in build is untouched. Roles the
 module does not carry are uninhabited types under the shared code's names
 (`module/absent.rs`), so that code compiles unchanged and the unreachable
 paths are proven so by the type checker. `modules/e2e/iwlwifi` loads it.
+
+## Control plane: op channels
+
+A kernel object with many methods (an interface's `NicControl`, a
+`HwmonDevice`, a `HardwareClock`, a `MacsecOffload`) crosses as one **op
+channel**: the module registers one
+`extern "C" fn(cookie: u64, op: u32, req: *const u8, req_len: usize,
+reply: *mut u8, reply_cap: usize, out_len: *mut usize) -> i32` with the
+encoding's version (`CTL_ABI_VERSION`; another version is `-EPROTO`),
+and the kernel's adapter (`kabi_ctl.rs`, `kabi_ptp.rs`, `kabi_macsec.rs`)
+implements the trait by calling it, one op per method, in the module's
+domain through the call gate.
+
+- `op` is an `ETH_OP_*`, `HWMON_OP_*`, `PHC_OP_*` or `MACSEC_OP_*` code;
+  `req` is the op's `#[repr(C)]` request record (plus a variable tail where
+  the op says so), lent for the call.
+- The module writes the reply to `reply`, its length to `*out_len`, and
+  returns 0, or returns a negative errno. A reply longer than `reply_cap`
+  returns `-ENOBUFS` with the length needed; the kernel calls again with
+  that much room (up to 1 MiB).
+- The records and op codes are `modules/src/kabi_ctl_abi.rs` (the
+  plumbing, ethtool, hwmon), `kabi_ptp_abi.rs` and `kabi_macsec_abi.rs`: plain C
+  structs, explicit padding, every size asserted at compile time, `u8` for
+  `bool`, a `has_*` byte for `Option`, `u128` link-mode masks as four `u32`
+  words (least significant first). The file is kernel-free and names its
+  type universe through its mount point (`super::nic`, `super::rss`,
+  `super::phc`, `super::macsec`), so a Rust module compiles the kernel's
+  own source (`#[path]`) against its mirror types and the two sides cannot
+  drift; a C module follows the same layouts.
+- Static facts cross once, at registration, where Linux fixes them too:
+  the private-flag names, a hwmon device's channels and their visibility,
+  `ptp_clock_info`'s counts, flags and pin table. The kernel never calls a
+  module from inside one of the module's own export calls.
+- A method the module does not carry runs the kernel trait's default on
+  top of the forwarded ones, exactly as for a built-in driver. A failed
+  call (the module is going) answers what the trait's default would; a
+  non-`Result` method that cannot be answered says the device is absent.
+- Everything is keyed by `(owner, dev)`. The device context's retirement
+  withdraws the ethtool ops, hwmon devices, clocks (open `/dev/ptpN`
+  descriptors keep a clock whose ops answer `-ENODEV`), MACsec offloads and
+  SecY handles, the shutdown callback and the INTx line.
+
+MACsec keeps the kernel's SecY objects in the kernel. A context carries
+the SecY as a view (its SAs' next PN and `active` as they were), its live
+SecY as a handle id, and an SA is named `(handle, direction, SCI, AN)`:
+the driver's later reads (`netif_running`, `is_dead`, a fresh view) and
+writes (the SA stats ops' PN write-back, `macsec_pn_wrapped`) are
+`narf_macsec_secy_*` / `_sa_set_next_pn` / `_pn_wrapped` calls on the live
+objects.
 
 ## Lifecycle symbols
 

@@ -2529,6 +2529,27 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
     let Some(image) = stamp_fixture_abi(staged, abi) else {
         return TestResult::Fail("aqc1xx module has no ABI placeholder");
     };
+    // The control plane the module links against: a load that relocates
+    // resolved each against KSYMTAB with its signature CRC. (Driving them
+    // needs an Atlantic function: the in-kernel smokes in `modules/kabi`
+    // run the same channels with a fixture device.)
+    const CONTROL_PLANE: [&[u8]; 12] = [
+        b"narf_netif_set_ethtool_callback",
+        b"narf_netif_set_driver_info",
+        b"narf_netif_set_fw_version",
+        b"narf_hwmon_register",
+        b"narf_phc_register",
+        b"narf_phc_clock_event",
+        b"narf_macsec_set_offload",
+        b"narf_macsec_secy_get",
+        b"narf_pci_register_shutdown",
+        b"narf_pci_of_node_props",
+        b"narf_pci_intx_bind",
+        b"narf_mmio_read64",
+    ];
+    let imports = CONTROL_PLANE
+        .iter()
+        .all(|name| image.windows(name.len()).any(|w| w == *name));
     let before = count();
     let Ok(module) = sys_init_module_with_params(&image, "domain=driver2") else {
         return TestResult::Fail("aqc1xx module relocation or init failed");
@@ -2548,6 +2569,9 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
     }
     if !live {
         return TestResult::Fail("aqc1xx module name or state mismatch");
+    }
+    if !imports {
+        return TestResult::Fail("aqc1xx module does not import the control-plane exports");
     }
     if !rows || !ids {
         return TestResult::Fail("aqc1xx module did not register every aq_pci_tbl id");

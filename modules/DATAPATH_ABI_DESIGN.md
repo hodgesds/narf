@@ -845,7 +845,8 @@ narf_pci_pm_unregister(dev) -> i32
   `DeviceControl` proxy, so the stack's MAC, MTU and rx-mode changes
   (`ndo_set_mac_address`, `ndo_change_mtu`, `ndo_set_rx_mode` with the
   unicast / multicast lists) enter the module through the callback gate.
-  Its `nic()` stays `None`: ethtool is not carried.
+  Its `nic()` is the module's ethtool ops once
+  `narf_netif_set_ethtool_callback` gave it some (below), in either order.
 - **RX metadata** decodes to `narf_net::RxMeta` and enters
   `narf_net::iface::on_rx_frame_meta` with the recorded queue, so GRO,
   checksum skipping and hash consumers see what the driver set.
@@ -857,8 +858,99 @@ narf_pci_pm_unregister(dev) -> i32
   context's retirement (failed probe, unload) withdraws the registration,
   so system PM never calls unmapped module text.
 
-Still Rust-only: `NicControl` (ethtool), the `Interface` registry and its frame rings,
-`TxBackpressure`, the bypass classifier (XDP), `narf_time::phc`
-(PHC), `narf_net::macsec`, the hwmon registry and the PCI shutdown / remove
-upcalls. Each is a trait object or `repr(Rust)` request family; carrying it
-needs a C marshalling of every operation.
+Still Rust-only after this section: the `Interface` registry and its frame
+rings, `TxBackpressure` and the bypass classifier (XDP) — the datapath —
+and the PCI remove upcall (module exit removes every function). The
+control plane crosses as op channels, next section.
+
+## Control plane: op channels and PCI platform services
+
+`NicControl`, `HwmonDevice`, `narf_time::phc::HardwareClock` and
+`narf_net::macsec::MacsecOffload` are trait objects with request families
+of `repr(Rust)` types. Each crosses as one **op channel**: a single module
+callback per object, `fn(cookie, op, req, req_len, reply, reply_cap,
+out_len) -> i32`, whose requests and replies are versioned `#[repr(C)]`
+records (`modules/src/kabi_ctl_abi.rs` with the plumbing, ethtool and hwmon,
+`kabi_ptp_abi.rs`, `kabi_macsec_abi.rs`; `CTL_ABI_VERSION`). The kernel side
+(`kabi_ctl.rs`, `kabi_ptp.rs`, `kabi_macsec.rs`) is an adapter that
+implements the kernel trait by calling the channel, so the stack, the PTP
+chardev and the MACsec core see an ordinary driver object.
+
+```
+narf_netif_set_ethtool_callback(dev, ifindex, version, callback, cookie, priv_names, priv_len) -> i32
+narf_netif_set_driver_info(dev, ifindex, info, len) -> i32
+narf_netif_set_fw_version(dev, ifindex, fw, len) -> i32
+narf_hwmon_register(dev, info, len, version, callback, cookie, out_id) -> i32
+narf_hwmon_unregister(dev, id) -> i32
+narf_phc_register(dev, info, len, version, callback, cookie, out_index) -> i32
+narf_phc_unregister(dev, index) -> i32
+narf_phc_clock_event(dev, index, kind, channel, value) -> i32
+narf_wall_time(out_secs, out_nanos) -> i32
+narf_macsec_set_offload(dev, ifindex, version, callback, cookie) -> i32
+narf_macsec_clear_offload(dev, ifindex) -> i32
+narf_macsec_secy_get(dev, handle, out, cap, out_len) -> i32
+narf_macsec_secy_state(dev, handle, out_flags) -> i32
+narf_macsec_sa_set_next_pn(dev, handle, rx, sci, an, pn) -> i32
+narf_macsec_pn_wrapped(dev, handle, an) -> i32
+narf_pci_register_shutdown(dev, callback, cookie) -> i32
+narf_pci_of_node_props(dev, out, cap, out_len) -> i32
+narf_pci_intx_pin(dev, out_pin) -> i32
+narf_pci_intx_route(dev, out_line, out_flags) -> i32
+narf_pci_intx_bind(dev, callback, cookie, out_vector) -> i32
+narf_pci_intx_unmask(dev) -> i32
+narf_pci_intx_release(dev) -> i32
+narf_mmio_read64(dev, bar, off, out) -> i32
+narf_mmio_write64(dev, bar, off, value) -> i32
+```
+
+- **Why records, not flat arguments.** The flat-argument rule exists
+  because a struct pointer's signature CRC covers only the struct's name.
+  An op channel carries an explicit encoding version instead, checked at
+  registration, every record's size is asserted at compile time, and the
+  record file is compiled by the kernel and the Rust module alike, so the
+  two layouts are one source. Variable parts (strings, register dumps,
+  flow-rule lists, a SecY's SC list) follow their header record.
+- **Ethtool.** One op per `NicControl` method a driver overrides
+  (`ETH_OP_*`: settings, per-op gets and sets, link ksettings with
+  125-bit masks, WoL, rings, pause, EEE, coalesce, RSS, statistics with
+  their strings, registers, module EEPROM, PHY tunables, phys-id,
+  timestamping config, mqprio, flow rules, features, VLAN filters,
+  presence). The adapter runs the trait's default for every other method.
+  Private-flag names cross at registration (`&'static` in the trait).
+  `DeviceControl` keeps both halves: `kabi_net`'s configuration callback
+  and the ethtool ops, whichever is installed first.
+- **hwmon.** The channels and their visibility are the registration's
+  (Linux builds a hwmon device's attributes once); readings are calls.
+- **PHC.** `ptp_clock_info`'s static half (`max_adj`, the channel and pin
+  counts, pins, supported flags, `getmaxphase`) is the registration's, as
+  `ptp_clock_register` copies it; gettime / settime / adjtime / adjfine /
+  adjphase / enable / verify are calls; `ptp_clock_event` is an export.
+  The registry entry is the kernel's (pins, event queues, dialed
+  frequency). Hardware timestamps are the datapath's: RX ones ride
+  `narf_netif_rx_meta`, TX ones the per-frame timestamp request and its
+  completion (`kabi_data*.rs`).
+- **MACsec.** The kernel's SecY, SC and SA objects never cross. Each
+  `mdo_*` gets its `macsec_context` encoded: the interface, offload kind,
+  `update_pn`, AN, key, the op's RX SC and SA / TX SA, and the SecY view
+  (TX SC flags and four SA slots, each RX SC with four). The live SecY is a
+  per-module handle id (one id per SecY; a deleted SecY's id answers
+  dead), and a view's SA is named `(handle, direction, SCI, AN)`, so the
+  driver's later reads and its PN write-back / `macsec_pn_wrapped` act on
+  the live objects. The SA stats ops reply their record even when they
+  fail, as Linux shows `ctx->stats` either way.
+- **PCI platform services.** A module sees neither the bridges above its
+  function nor the firmware tables, so the kernel answers for the token's
+  function, as Linux's PCI core computes `pdev->irq` and `of_node` for a
+  driver: the Devicetree node's properties (`platform_get_ethdev_address`
+  runs the driver's own `of_get_mac_address` over them), the interrupt
+  pin, the routed INTx (`_PRT` on x86_64; the swizzle to the root bus and
+  every `interrupt-map` nexus on aarch64), bound as a masked oneshot line
+  whose deliveries reach a task-context callback like a claimed MSI-X
+  vector's. `pci_driver.shutdown` runs from the bus's `device_shutdown`
+  walk through `narf_bus::driver_match::set_module_shutdown_hook` (a
+  module-bound function no longer falls through to a built-in hook of the
+  same match name). 64-bit MMIO is one access each way.
+- **Lifetime.** Everything is keyed by `(owner, dev)` and withdrawn when
+  the device context retires; an adapter whose context is gone answers
+  `-ENODEV` without calling the module, and the kernel never calls a
+  module from inside one of the module's own export calls.
