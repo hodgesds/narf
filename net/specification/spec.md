@@ -1404,6 +1404,17 @@ after the in-tree `packet_notifier` and 8021q hooks. Not raised: the `PRE_*`
 veto events, NETDEV_CHANGENAME, and namespace moves / driver rebinds
 (`retire_for_rebind`), which keep the registration.
 
+`rtnl` is Linux's `rtnl_mutex`: `rtnl_lock()` returns a `!Send`
+`RtnlGuard` (`rtnl_unlock` on drop), with `rtnl_trylock`,
+`rtnl_is_locked`, `rtnl_is_held` (`lockdep_rtnl_is_held`) and
+`assert_rtnl` (`ASSERT_RTNL`). It masks no interrupts, so driver ops may
+wait on hardware under it; a waiter yields its stackful task
+(`cooperative_yield`) or runs the sleep pumps, and the holder keeps
+`sleep_pumps::block_nested()` for the hold. It is re-entrant for its owner
+(the current task, else the CPU), and must not be taken under an
+`IrqSafeSpinLock` or from an interrupt handler. The MACsec core
+(`macsec::dev::rtnl_lock`) uses it.
+
 `register_release_notifier` / `notify_release(net_ns_id, portid)` model the
 `NETLINK_URELEASE` notifier chain: the socket layer calls `notify_release`
 when a `NETLINK_GENERIC` socket that holds a port id is released, and every

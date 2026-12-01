@@ -1,0 +1,213 @@
+//! The routing-netlink lock — Linux `rtnl_lock()` / `rtnl_unlock()` /
+//! `rtnl_trylock()` / `rtnl_is_locked()` / `lockdep_rtnl_is_held()` /
+//! `ASSERT_RTNL()` (`net/core/rtnetlink.c`).
+//!
+//! Linux's `rtnl_mutex` is a sleeping mutex: its holder may run driver ops
+//! that sleep (firmware mailboxes, `ndo_open`, MACsec offload calls) and
+//! every other configuration path waits for it. NARF's stand-in keeps those
+//! two properties without masking interrupts:
+//!
+//! * The lock is an owner word (no `IrqSafeSpinLock`), so interrupts keep
+//!   the holder's state while it is held: a driver op under it may wait for
+//!   an IRQ or tick the sleep pumps. It must not be taken with an
+//!   `IrqSafeSpinLock` held, nor from an interrupt handler (Linux forbids
+//!   both: `might_sleep()` in `mutex_lock`).
+//! * A waiter spins briefly, then yields its stackful task to the executor
+//!   (`cooperative_yield`), so a holder descheduled on the same CPU runs and
+//!   releases it — the waiter "sleeps" as a mutex waiter does. Where there
+//!   is no task to yield (boot, the test harness), it runs the sleep pumps
+//!   and services masked-spin work instead.
+//! * The holder takes `sleep_pumps::block_nested()` for as long as it holds
+//!   the lock (AGENTS.md "Sync → async bridge"): a sync wait inside a driver
+//!   op then runs only the IO/timer pumps on this CPU, never a nested
+//!   executor step that could poll a contender on top of the holder's stack.
+//!
+//! Unlike Linux's mutex it is re-entrant for its owner. NARF's configuration
+//! paths nest (a MACsec device's `ndo_set_rx_mode` running from
+//! `iface::unregister` under the outer `macsec_dellink`, a stacked MACsec
+//! device's open), where Linux holds one `rtnl_lock` across the whole call
+//! chain; re-entrancy is that one hold. The owner is the current task, or
+//! the CPU for a context outside any task (boot initcalls, the test
+//! harness); an interrupt taken by the holder's CPU counts as the holder.
+
+use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// The owner holding the lock; 0 while it is free.
+static OWNER: AtomicU64 = AtomicU64::new(0);
+/// The owner's nesting depth (written only by the owner).
+static DEPTH: AtomicU32 = AtomicU32::new(0);
+/// Acquisitions that found the lock held by another owner.
+static CONTENDED: AtomicU64 = AtomicU64::new(0);
+
+/// Owner ids of contexts outside any task carry this bit (task ids count
+/// up from 1 and never reach it).
+const CPU_OWNER: u64 = 1 << 63;
+
+/// The identity [`rtnl_lock`] records: the polling task, else the CPU.
+fn current_owner() -> u64 {
+    let task = narf_scheduler::current_task_id().raw();
+    if task != 0 {
+        task
+    } else {
+        CPU_OWNER | narf_lib::percpu::current_cpu() as u64
+    }
+}
+
+/// A held [`rtnl_lock`]. Not `Send`: an `async fn` that keeps it across
+/// an `.await` cannot be spawned (the same compile-time guard
+/// `IrqSafeSpinLockGuard` gives), since another task could then take a lock
+/// its owner word says this task holds.
+#[must_use = "dropping the guard releases rtnl_lock"]
+#[derive(Debug)]
+pub struct RtnlGuard {
+    /// The outermost acquisition's nested-poll block (`None` when nested).
+    _nested: Option<narf_scheduler::sleep_pumps::NestedBlock>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for RtnlGuard {
+    /// `rtnl_unlock()`: the last nested release frees the lock.
+    fn drop(&mut self) {
+        if DEPTH.fetch_sub(1, Ordering::AcqRel) == 1 {
+            OWNER.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Take the lock for `owner` if it is free or already `owner`'s.
+fn try_acquire(owner: u64) -> Option<RtnlGuard> {
+    if OWNER.load(Ordering::Acquire) == owner {
+        DEPTH.fetch_add(1, Ordering::AcqRel);
+        return Some(RtnlGuard {
+            _nested: None,
+            _not_send: PhantomData,
+        });
+    }
+    OWNER
+        .compare_exchange(0, owner, Ordering::Acquire, Ordering::Relaxed)
+        .ok()?;
+    DEPTH.store(1, Ordering::Release);
+    Some(RtnlGuard {
+        _nested: Some(narf_scheduler::sleep_pumps::block_nested()),
+        _not_send: PhantomData,
+    })
+}
+
+/// Linux `rtnl_lock()`: wait until the lock is this owner's. Re-entrant
+/// for the owner that holds it (see the module docs).
+pub fn rtnl_lock() -> RtnlGuard {
+    let owner = current_owner();
+    if let Some(guard) = try_acquire(owner) {
+        return guard;
+    }
+    CONTENDED.fetch_add(1, Ordering::Relaxed);
+    loop {
+        // A short plain spin first: most configuration paths hold the lock
+        // only for a few register writes.
+        for _ in 0..64 {
+            if let Some(guard) = try_acquire(owner) {
+                return guard;
+            }
+            core::hint::spin_loop();
+        }
+        // Still held: the holder may be a descheduled task homed on this
+        // CPU. Yield so it runs and releases (`mutex_lock`'s sleep); with
+        // nothing to yield, keep the pumps and masked-spin work going.
+        if !narf_scheduler::cooperative_yield() {
+            if !narf_lib::context::in_irq() {
+                narf_scheduler::sleep_pumps::run();
+            }
+            narf_lib::sync::service_masked_spin();
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Linux `rtnl_trylock()`: the lock if no other owner holds it.
+pub fn rtnl_trylock() -> Option<RtnlGuard> {
+    try_acquire(current_owner())
+}
+
+/// Linux `rtnl_is_locked()`: whether any owner holds the lock.
+pub fn rtnl_is_locked() -> bool {
+    OWNER.load(Ordering::Acquire) != 0
+}
+
+/// Linux `lockdep_rtnl_is_held()`: whether the current owner holds it.
+pub fn rtnl_is_held() -> bool {
+    OWNER.load(Ordering::Acquire) == current_owner()
+}
+
+/// Linux `ASSERT_RTNL()`: a debug assertion that the caller holds the lock.
+#[track_caller]
+pub fn assert_rtnl() {
+    debug_assert!(rtnl_is_held(), "RTNL: assertion failed");
+}
+
+/// Acquisitions that had to wait for another owner (diagnostics).
+pub fn rtnl_contended() -> u64 {
+    CONTENDED.load(Ordering::Relaxed)
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// An owner id no real context uses, standing in for another task.
+    const OTHER: u64 = CPU_OWNER - 7;
+
+    /// Linux `rtnl_lock` / `rtnl_trylock` / `rtnl_is_locked` semantics on
+    /// the NARF lock: one owner at a time, re-entrant for that owner, the
+    /// holder's CPU blocked from nested executor polls until the last
+    /// release.
+    fn smoke_rtnl_lock_owner_reentrancy_and_nested_block() -> TestResult {
+        if rtnl_is_locked() {
+            return TestResult::Fail("rtnl held at test start");
+        }
+        let nested_before = narf_scheduler::sleep_pumps::nested_blocked();
+        let outer = rtnl_lock();
+        if !rtnl_is_locked() || !rtnl_is_held() {
+            return TestResult::Fail("rtnl_lock did not take the lock");
+        }
+        if !narf_scheduler::sleep_pumps::nested_blocked() {
+            return TestResult::Fail("holder's CPU not blocked from nested polls");
+        }
+        // Re-entrant for the owner; another owner is refused.
+        let inner = rtnl_lock();
+        let tried = rtnl_trylock();
+        if tried.is_none() || try_acquire(OTHER).is_some() {
+            return TestResult::Fail("owner not re-entrant or another owner admitted");
+        }
+        drop(tried);
+        drop(inner);
+        if !rtnl_is_held() || try_acquire(OTHER).is_some() {
+            return TestResult::Fail("a nested release freed the lock");
+        }
+        drop(outer);
+        if rtnl_is_locked() {
+            return TestResult::Fail("last release left the lock held");
+        }
+        if narf_scheduler::sleep_pumps::nested_blocked() != nested_before {
+            return TestResult::Fail("nested-poll block outlived the lock");
+        }
+        // Held by another owner: trylock fails, the holder is not "me".
+        let Some(other) = try_acquire(OTHER) else {
+            return TestResult::Fail("free lock refused another owner");
+        };
+        if rtnl_trylock().is_some() || rtnl_is_held() || !rtnl_is_locked() {
+            drop(other);
+            return TestResult::Fail("another owner's hold not exclusive");
+        }
+        drop(other);
+        if rtnl_is_locked() {
+            return TestResult::Fail("other owner's release left the lock held");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/rtnl",
+        smoke_rtnl_lock_owner_reentrancy_and_nested_block
+    );
+}

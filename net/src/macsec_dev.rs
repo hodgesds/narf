@@ -12,8 +12,8 @@
 //!
 //! ## NARF shape
 //!
-//! * `rtnl_lock` is [`RTNL`]: every configuration path holds it while it
-//!   changes a SecY and calls the offload. The SecY tree itself sits under
+//! * `rtnl_lock` is [`crate::rtnl::rtnl_lock`]: every configuration path
+//!   holds it while it changes a SecY and calls the offload. The SecY tree itself sits under
 //!   its device's leaf lock (`MacsecDev::secy`), which the datapath and
 //!   offloads take only briefly and never across a call out.
 //! * GCM runs synchronously (`crypto_aead_encrypt` never returns
@@ -31,35 +31,12 @@
 //!   PHY without ops) and the cross-namespace checks (devices live in the
 //!   initial namespace).
 use super::*;
-use core::sync::atomic::{AtomicU8, AtomicUsize};
+use core::sync::atomic::AtomicU8;
 
-/// The MACsec core's `rtnl_lock()`.
-static RTNL: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
-/// The CPU holding [`RTNL`] (`usize::MAX`: none). The lock masks IRQs, so
-/// a holder never migrates and a nested configuration path on the same
-/// CPU (a MACsec device stacked on another, `iface::unregister` running
-/// `macsec_notify`) is the holder itself.
-static RTNL_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
-
-/// A held [`RTNL`] (`None`: this CPU already held it).
-pub(crate) struct Rtnl(Option<narf_lib::sync::IrqSafeSpinLockGuard<'static, ()>>);
-impl Drop for Rtnl {
-    fn drop(&mut self) {
-        if self.0.is_some() {
-            RTNL_CPU.store(usize::MAX, Ordering::Release);
-        }
-    }
-}
-/// `rtnl_lock()`.
-pub(crate) fn rtnl_lock() -> Rtnl {
-    let cpu = narf_lib::percpu::current_cpu();
-    if RTNL_CPU.load(Ordering::Acquire) == cpu {
-        return Rtnl(None);
-    }
-    let g = RTNL.lock();
-    RTNL_CPU.store(cpu, Ordering::Release);
-    Rtnl(Some(g))
-}
+/// The MACsec core's `rtnl_lock()`: the shared [`crate::rtnl`] lock, which
+/// does not mask interrupts, so the offload ops and `iface` calls made
+/// under it may wait on the hardware.
+pub(crate) use crate::rtnl::rtnl_lock;
 
 /// `MACSEC_TAG_LEN`: the SecTAG without the optional SCI.
 pub const MACSEC_TAG_LEN: usize = 6;
