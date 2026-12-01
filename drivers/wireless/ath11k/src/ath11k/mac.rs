@@ -749,6 +749,9 @@ pub mod timeout {
 
 /// `ATH11K_SCAN_11D_INTERVAL`.
 pub const ATH11K_SCAN_11D_INTERVAL: u32 = 600_000;
+/// `ATH11K_SCAN_TIMEOUT_HZ` (core.h:64, `20 * HZ`): the channel-list
+/// work's wait for a running 11d scan.
+pub const ATH11K_SCAN_TIMEOUT_MS: u64 = 20_000;
 /// `WMI_STA_PS_PARAM_INACTIVITY_TIME` value mac80211 asks for
 /// (`conf->dynamic_ps_timeout` = 100 ms by default).
 pub const DYNAMIC_PS_TIMEOUT: u32 = 100;
@@ -1442,8 +1445,12 @@ struct Pending {
     /// `ath11k_update_11d`, or the registration / rebuild country
     /// ([`MacConfig::alpha2`]).
     new_alpha2: Option<[u8; 2]>,
-    /// `ath11k_regd_update_work` queued (new regd → chan list).
+    /// `ath11k_regd_update_work` queued (new regd → wiphy → chan list).
     regd_update: bool,
+    /// `ath11k_regd_update_chan_list_work` queued by the driver-initiated
+    /// notifier while started: the 11d-wait deadline (ms) before the
+    /// WMI_SCAN_CHAN_LIST goes out.
+    chan_list_update: Option<u64>,
     /// A trusted CSA/ECSA received from the associated AP, waiting for its
     /// advertised TBTT-relative deadline.
     channel_switch: Option<ChannelSwitchPending>,
@@ -5172,13 +5179,29 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 let _ = self.cmd(c, step::SCAN_11D, 0, "set current country").await;
             }
         }
-        // ath11k_regd_update_chan_list_work waits for a running hw scan
-        // before sending; keep the update queued until then.
-        if self.pending.regd_update && self.scan.state == ScanState::Idle {
+        // ath11k_regd_update_work → regulatory_set_wiphy_regd: the wiphy
+        // takes the regd at once; the driver-initiated notifier queues the
+        // channel-list work only while ATH11K_STATE_ON (reg.c:57-66).
+        if self.pending.regd_update {
             self.pending.regd_update = false;
             self.wiphy.apply_regd(&self.reg.current());
-            if self.started {
-                let _ = self.send_chan_list().await;
+            if self.started && self.pending.chan_list_update.is_none() {
+                self.pending.chan_list_update = Some(now.saturating_add(ATH11K_SCAN_TIMEOUT_MS));
+            }
+        }
+        // ath11k_regd_update_chan_list_work (reg.c:798-842): wait for a
+        // running 11d scan to complete, at most ATH11K_SCAN_TIMEOUT_HZ
+        // (then the 11d state is forced IDLE), and for a running hw scan;
+        // then send.
+        if let Some(deadline) = self.pending.chan_list_update {
+            if self.state_11d != State11d::Idle && now >= deadline {
+                self.state_11d = State11d::Idle;
+            }
+            if self.state_11d == State11d::Idle && self.scan.state == ScanState::Idle {
+                self.pending.chan_list_update = None;
+                if self.started {
+                    let _ = self.send_chan_list().await;
+                }
             }
         }
     }

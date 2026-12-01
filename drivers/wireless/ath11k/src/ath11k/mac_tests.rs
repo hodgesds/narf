@@ -4651,6 +4651,60 @@ kernel_test_in!(
     smoke_ath11k_mac_11d_country_sent_once_per_radio
 );
 
+/// REG-07: `ath11k_regd_update_chan_list_work` (reg.c:798-842) holds a
+/// regd-driven WMI_SCAN_CHAN_LIST while an 11d scan is not IDLE, for at
+/// most ATH11K_SCAN_TIMEOUT_HZ (20 s, core.h:64), then forces 11d IDLE
+/// and sends; the wiphy itself takes the regd at once
+/// (`regulatory_set_wiphy_regd` in `ath11k_regd_update`). An 11d
+/// completion (11D_NEW_COUNTRY) releases it early.
+fn smoke_ath11k_mac_reg_chan_list_waits_for_11d() -> TestResult {
+    run(|| {
+        let us = us_reg(false);
+        let no_list = |s: &[WmiCmd]| s.iter().all(|c| c.cmd_id != WMI_SCAN_CHAN_LIST_CMDID);
+        let (mut m, w) = started_mac(default_caps(), Some(&us), FwCfg::default());
+        ensure!(
+            m.state_11d() == State11d::Preparing,
+            "11D_OFFLOAD: 11d PREPARING after add_interface"
+        );
+        w.lock().events.push_back(reg_cc_event(0, 0, *b"DE"));
+        let _ = block(m.poll());
+        ensure!(
+            m.regd().alpha2 == *b"DE",
+            "wiphy takes the new regd at once"
+        );
+        ensure!(no_list(&take_sent(&w)), "no channel list while 11d runs");
+        w.lock().now += ATH11K_SCAN_TIMEOUT_MS - 1;
+        let _ = block(m.poll());
+        ensure!(no_list(&take_sent(&w)), "still waiting just before 20 s");
+        w.lock().now += 1;
+        let _ = block(m.poll());
+        ensure!(m.state_11d() == State11d::Idle, "timeout forces 11d IDLE");
+        ensure!(
+            take_sent(&w) == chan_list_cmds(&m),
+            "channel list sent at the timeout"
+        );
+        // The 11d scan completing releases the list at once.
+        let (mut m, w) = started_mac(default_caps(), Some(&us), FwCfg::default());
+        w.lock().events.push_back(reg_cc_event(0, 0, *b"DE"));
+        let _ = block(m.poll());
+        ensure!(no_list(&take_sent(&w)), "waiting for 11d");
+        let cc = u32::from_le_bytes([b'D', b'E', 0, 0]);
+        w.lock().events.push_back(event(
+            WMI_11D_NEW_COUNTRY_EVENTID,
+            &[tlv(WMI_TAG_11D_NEW_COUNTRY_EVENT, &le(&[cc]))],
+        ));
+        let _ = block(m.poll());
+        let mut exp = vec![set_current_country_cmd(PDEV, *b"DE\0")];
+        exp.extend(chan_list_cmds(&m));
+        ensure!(take_sent(&w) == exp, "11d completion: country, then list");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_reg_chan_list_waits_for_11d
+);
+
 /// Unused helper kept for symmetry with the wiphy type in signatures.
 fn _wiphy_type(_: &Wiphy) {}
 

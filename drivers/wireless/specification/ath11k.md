@@ -859,7 +859,11 @@ BSS table), `associate(&AssociateRequest)` / `connect`, `disassociate()`,
 `poll() -> Option<LinkLoss>` (dispatch events: kickout, beacon miss →
 3 s deadline → up to two 500 ms requested-status Null / QoS Null probes;
 an ACK cancels the deadline, two no-ACK results cause connection loss;
-deauth / disassoc RX, 11d new country, regulatory updates),
+deauth / disassoc RX, 11d new country, regulatory updates — a new
+regd reaches the wiphy at once, and on a started pdev its
+WMI_SCAN_CHAN_LIST waits, as `ath11k_regd_update_chan_list_work` does,
+for a non-IDLE 11d scan (at most `ATH11K_SCAN_TIMEOUT_HZ` = 20 s, then
+11d is forced IDLE) and for a running hw scan),
 `handle_event(frame)`, `connected_bssid()`.
 `set_cqm_rssi(Option<CqmRssiConfig>)` retains mac80211's software CQM policy:
 no ath11k WMI command is required because this profile does not filter
