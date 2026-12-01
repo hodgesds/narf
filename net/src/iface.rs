@@ -1545,8 +1545,8 @@ pub fn unregister(name: &str) -> bool {
         // state of the device's RX queues goes with it.
         if let Some(old) = old.as_ref() {
             crate::rps::remove_device(old.ifindex);
+            crate::macsec::netdev_unregister(old);
         }
-        crate::macsec::netdev_unregister(name);
         crate::ipv4::remove_interface_binding(name);
         crate::udp_sock::remove_interface(name);
         crate::arp_cache::remove_interface_pending(name);

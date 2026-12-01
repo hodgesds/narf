@@ -156,23 +156,6 @@ pub fn vlan_dev_info(name: &str) -> Option<(u32, u16, u16, u32)> {
         .map(|v| (v.real_ifindex, v.vid, v.proto, v.flags))
 }
 
-/// `netdev_for_each_upper_dev_rcu(dev, ...)`: the VLAN devices stacked on
-/// `name` (its only upper devices in NARF).
-pub fn upper_devs(name: &str) -> Vec<String> {
-    if !active() {
-        return Vec::new();
-    }
-    let Some(real) = iface::lookup(name) else {
-        return Vec::new();
-    };
-    on_real(real.ifindex).into_iter().map(|v| v.name).collect()
-}
-
-/// `netdev_has_any_upper_dev`.
-pub fn netdev_has_any_upper_dev(name: &str) -> bool {
-    !upper_devs(name).is_empty()
-}
-
 /// The parsed `IFLA_INFO_DATA` of a `vlan` link (`vlan_policy`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VlanData {
@@ -434,6 +417,17 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         None => (real.mac, true),
     };
     let name = iface::register_with_context(&pattern, mac, v.id, vlan_dev_hard_start_xmit);
+    // `register_vlan_dev`: `netdev_upper_dev_link(real_dev, dev)` after
+    // `register_netdevice`; a failure unregisters the device and drops the
+    // VID (`out_unregister_netdev`, `out_vid_del`).
+    let linked = iface::lookup(&name)
+        .ok_or(ENODEV)
+        .and_then(|dev| crate::netdev_adj::netdev_upper_dev_link(&real, &dev));
+    if let Err(e) = linked {
+        iface::unregister(&name);
+        let _ = iface::vlan_vid_del(&real.name, proto, vid);
+        return Err(e);
+    }
     v.name = name.clone();
     let _ = iface::try_set_mtu(&name, mtu);
     let _ = iface::with_features(&name, |e| {
@@ -518,8 +512,14 @@ fn vlan_dellink(name: &str) -> Result<(), i32> {
         // `unregister_netdevice` closes it first (`vlan_dev_stop`).
         stop(&v);
     }
+    let real = iface::lookup_ifindex(v.real_ifindex);
+    // `unregister_vlan_dev`: `netdev_upper_dev_unlink(real_dev, dev)`, then
+    // `unregister_netdevice_queue`.
+    if let (Some(real), Some(dev)) = (real.as_ref(), iface::lookup(name)) {
+        crate::netdev_adj::netdev_upper_dev_unlink(real, &dev);
+    }
     iface::unregister(name);
-    if let Some(real) = iface::lookup_ifindex(v.real_ifindex) {
+    if let Some(real) = real {
         let _ = iface::vlan_vid_del(&real.name, v.proto, v.vid);
     }
     Ok(())
@@ -995,28 +995,33 @@ pub(crate) fn real_dev_addr_event(name: &str) {
     }
 }
 
-/// `vlan_device_event` NETDEV_UNREGISTER of the real device `ifindex`:
-/// its VLAN devices are unregistered with it.
-pub(crate) fn real_dev_unregister(ifindex: u32) {
-    for v in on_real(ifindex) {
+/// `vlan_device_event` NETDEV_UNREGISTER of the real device `real` (already
+/// out of the registry): its VLAN devices are unregistered with it
+/// (`unregister_vlan_dev`: unlinked from it first).
+pub(crate) fn real_dev_unregister(real: &NetIfaceSnapshot) {
+    for v in on_real(real.ifindex) {
         {
             let mut g = VLANS.lock();
             g.retain(|x| x.id != v.id);
             NR_VLANS.store(g.len(), Ordering::Release);
+        }
+        if let Some(dev) = iface::lookup(&v.name) {
+            crate::netdev_adj::netdev_upper_dev_unlink(real, &dev);
         }
         iface::unregister(&v.name);
     }
 }
 
 /// A VLAN device left the registry by another path (`iface::unregister`):
-/// forget it and release its VID.
-pub(crate) fn dev_unregistered(name: &str) {
+/// forget it, unlink it from the real device and release its VID. `dev` is
+/// its last snapshot.
+pub(crate) fn dev_unregistered(dev: &NetIfaceSnapshot) {
     if !active() {
         return;
     }
     let v = {
         let mut g = VLANS.lock();
-        let Some(i) = g.iter().position(|v| v.name == name) else {
+        let Some(i) = g.iter().position(|v| v.name == dev.name) else {
             return;
         };
         let v = g.remove(i);
@@ -1024,6 +1029,7 @@ pub(crate) fn dev_unregistered(name: &str) {
         v
     };
     if let Some(real) = iface::lookup_ifindex(v.real_ifindex) {
+        crate::netdev_adj::netdev_upper_dev_unlink(&real, dev);
         let _ = iface::vlan_vid_del(&real.name, v.proto, v.vid);
     }
 }
@@ -1042,8 +1048,8 @@ fn vlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
         nn::NETDEV_CHANGEADDR => real_dev_addr_event(name),
         nn::NETDEV_FEAT_CHANGE => real_dev_features_event(name),
         nn::NETDEV_UNREGISTER => {
-            dev_unregistered(name);
-            real_dev_unregister(info.dev.ifindex);
+            dev_unregistered(info.dev);
+            real_dev_unregister(info.dev);
         }
         _ => {}
     }

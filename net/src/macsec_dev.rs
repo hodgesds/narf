@@ -23,9 +23,11 @@
 //!   a frame "delivered on the MACsec port" is received again on the
 //!   MACsec device ([`crate::iface::on_rx_frame_from`], Linux
 //!   `RX_HANDLER_ANOTHER` / `__netif_rx` / `gro_cells_receive`).
-//! * Linux-only pieces with no NARF counterpart: `netdev_upper_dev_link`,
-//!   the VLAN filter hand-over of `macsec_update_offload`
-//!   (`vlan_{get,drop}_rx_*_filter_info`), the TSO limit inheritance, the
+//! * The device is an upper device of the lower one
+//!   ([`crate::netdev_adj::netdev_upper_dev_link`]).
+//! * Linux-only pieces with no NARF counterpart: the VLAN filter hand-over
+//!   of `macsec_update_offload` (`vlan_{get,drop}_rx_*_filter_info`), the
+//!   TSO limit inheritance, the
 //!   `METADATA_MACSEC` dst (no driver here sets `rx_uses_md_dst`), the PHY
 //!   offload (`phydev->macsec_ops`; `offload phy` is -EOPNOTSUPP as for a
 //!   PHY without ops) and the cross-namespace checks (devices live in the
@@ -478,6 +480,15 @@ fn newlink_locked(
     let ifindex = crate::iface::ifindex_of(&name).ok_or(ENOMEM)?;
     crate::iface::set_sw_netstats(&name, true);
     crate::iface::set_mtu(&name, mtu);
+    // `netdev_upper_dev_link(real_dev, dev)` right after
+    // `register_netdevice`; a failure unregisters the device.
+    let linked = crate::iface::lookup(&name)
+        .ok_or(ENOMEM)
+        .and_then(|me| crate::netdev_adj::netdev_upper_dev_link(real, &me));
+    if let Err(e) = linked {
+        crate::iface::unregister(&name);
+        return Err(e);
+    }
     secy.netdev = name.clone();
     secy.ifindex = ifindex;
     let dev = Arc::new(MacsecDev {
@@ -536,11 +547,27 @@ fn newlink_locked(
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static TOKENS: IrqSafeSpinLock<Vec<(u64, u32)>> = IrqSafeSpinLock::new(Vec::new());
 
-/// `unregister_netdevice` of a device that never joined the list.
+/// `unregister_netdevice` of a device that never joined the list (after
+/// `macsec_newlink`'s `unlink:` label).
 fn unregister_locked(dev: &Arc<MacsecDev>) {
     dev.dead.store(true, Ordering::Release);
     TOKENS.lock().retain(|(_, i)| *i != dev.ifindex);
+    macsec_unlink(dev, None);
     crate::iface::unregister(&dev.name);
+}
+
+/// `netdev_upper_dev_unlink(real_dev, dev)`. `gone` is the last snapshot of
+/// a device `iface::unregister` already took out of the registry: the
+/// lower device or this one.
+fn macsec_unlink(dev: &MacsecDev, gone: Option<&crate::iface::NetIfaceSnapshot>) {
+    let find = |ifindex: u32| {
+        gone.filter(|g| g.ifindex == ifindex)
+            .cloned()
+            .or_else(|| crate::iface::lookup_ifindex(ifindex))
+    };
+    if let (Some(real), Some(me)) = (find(dev.real_ifindex), find(dev.ifindex)) {
+        crate::netdev_adj::netdev_upper_dev_unlink(&real, &me);
+    }
 }
 
 /// `netdev_update_features` / `macsec_fix_features`: an offloaded device
@@ -678,10 +705,11 @@ fn changelink_locked(
 /// queued `unregister_netdevice` and its `dev_close`).
 pub(crate) fn macsec_dellink(dev: &Arc<MacsecDev>) {
     let _rtnl = rtnl_lock();
-    common_dellink_locked(dev);
+    common_dellink_locked(dev, None);
 }
 
-fn common_dellink_locked(dev: &Arc<MacsecDev>) {
+/// `macsec_common_dellink`; `gone` as for [`macsec_unlink`].
+fn common_dellink_locked(dev: &Arc<MacsecDev>, gone: Option<&crate::iface::NetIfaceSnapshot>) {
     if dev.dead.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -707,6 +735,7 @@ fn common_dellink_locked(dev: &Arc<MacsecDev>) {
         macsec_dev_stop_locked(dev);
     }
     TOKENS.lock().retain(|(_, i)| *i != dev.ifindex);
+    macsec_unlink(dev, gone);
     crate::iface::unregister(&dev.name);
     if secys_on(&dev.real_dev).is_empty() {
         crate::iface::netdev_rx_handler_unregister(&dev.real_dev);
@@ -737,16 +766,17 @@ fn free_rx_sc(sc: &RxSc) {
 /// `macsec_notify(NETDEV_UNREGISTER)`, run by `iface::unregister` for
 /// every interface: a lower device takes its MACsec devices with it; a
 /// MACsec device unregistered directly leaves the core.
-pub(crate) fn netdev_unregistered(name: &str) {
-    for dev in secys_on(name) {
+pub(crate) fn netdev_unregistered(gone: &crate::iface::NetIfaceSnapshot) {
+    for dev in secys_on(&gone.name) {
         let _rtnl = rtnl_lock();
-        common_dellink_locked(&dev);
+        common_dellink_locked(&dev, Some(gone));
     }
-    if let Some(dev) = by_name(name) {
+    if let Some(dev) = by_name(&gone.name) {
         let _rtnl = rtnl_lock();
         if !dev.dead.swap(true, Ordering::AcqRel) {
             DEVS.lock().retain(|d| !Arc::ptr_eq(d, &dev));
             macsec_del_dev(&dev);
+            macsec_unlink(&dev, Some(gone));
             GENERATION.fetch_add(1, Ordering::AcqRel);
             if secys_on(&dev.real_dev).is_empty() {
                 crate::iface::netdev_rx_handler_unregister(&dev.real_dev);

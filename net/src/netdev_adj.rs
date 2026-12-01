@@ -652,4 +652,108 @@ mod tests {
         }
     }
     kernel_test_in!("net/netdev-adj", smoke_netdev_adjacency_follows_linux);
+
+    struct Prog;
+    impl crate::bypass::classifier::XdpProgram for Prog {
+        fn name(&self) -> &str {
+            "adj-test"
+        }
+        fn run(&self, _: &str, frame: &mut [u8]) -> (crate::bypass::classifier::XdpAction, usize) {
+            (crate::bypass::classifier::XdpAction::Pass, frame.len())
+        }
+        fn id(&self) -> u32 {
+            0xad7
+        }
+    }
+
+    fn xdp(iface: &str, on: bool) -> i32 {
+        use crate::bypass::classifier::{ClassifyError, XDP_FLAGS_SKB_MODE};
+        let prog: Option<alloc::sync::Arc<dyn crate::bypass::classifier::XdpProgram>> =
+            on.then(|| alloc::sync::Arc::new(Prog) as _);
+        match crate::bypass::classifier::dev_change_xdp_fd(iface, prog, None, XDP_FLAGS_SKB_MODE) {
+            Ok(()) => 0,
+            Err(ClassifyError::Attach { errno, .. }) | Err(ClassifyError::Device(errno)) => errno,
+            Err(_) => -1,
+        }
+    }
+
+    /// VLAN (`register_vlan_dev` / `unregister_vlan_dev`) and MACsec
+    /// (`macsec_newlink` / `macsec_common_dellink`) devices are upper devices
+    /// of their real device, unlinked when they go (with it, or alone), and
+    /// `dev_xdp_attach` refuses a program under an upper device that has
+    /// one ("Cannot attach when an upper device already has a program",
+    /// -EEXIST).
+    fn smoke_vlan_macsec_xdp_on_the_device_graph() -> TestResult {
+        use crate::netlink_route::link_ops::{rtnl_link_ops_get, LinkReq};
+        let real = crate::iface::register("adjreal%d", [2, 0x41, 0x52, 0, 0, 1], send);
+        let mut vlan = Vec::new();
+        let result = (|| -> core::result::Result<(), &'static str> {
+            let r = crate::iface::lookup(&real).ok_or("real")?;
+            let vlan_ops = rtnl_link_ops_get("vlan").ok_or("vlan kind")?;
+            let macsec_ops = rtnl_link_ops_get("macsec").ok_or("macsec kind")?;
+            let vid = |id: u16| {
+                let mut data = alloc::vec![6, 0, 1, 0];
+                data.extend_from_slice(&id.to_ne_bytes());
+                data.extend_from_slice(&[0, 0]);
+                data
+            };
+            let req = |name: &'static str| LinkReq {
+                ifname: Some(name),
+                link: Some(r.ifindex),
+                ..LinkReq::default()
+            };
+            vlan.push((vlan_ops.newlink)(&req("adjvlan7"), Some(&vid(7))).map_err(|_| "vlan 7")?);
+            let macsec = (macsec_ops.newlink)(&req("adjmacsec0"), None).map_err(|_| "macsec")?;
+            let index = |n: &str| crate::iface::ifindex_of(n).unwrap_or(0);
+            let (v7, m) = (index(&vlan[0]), index(&macsec));
+            if netdev_upper_devs(r.ifindex) != [v7, m]
+                || netdev_lower_devs(v7) != [r.ifindex]
+                || netdev_lower_devs(m) != [r.ifindex]
+                || netdev_levels(r.ifindex) != (2, 1)
+            {
+                return Err("VLAN / MACsec devices not upper devices of the real one");
+            }
+            if xdp(&vlan[0], true) != 0 {
+                return Err("generic XDP on the VLAN device refused");
+            }
+            if xdp(&real, true) != EEXIST {
+                return Err("XDP under an upper device's program not -EEXIST");
+            }
+            if xdp(&vlan[0], false) != 0 || xdp(&real, true) != 0 || xdp(&real, false) != 0 {
+                return Err("XDP attach / detach after the upper's program went failed");
+            }
+            (vlan_ops.dellink.ok_or("vlan dellink")?)(&vlan[0]).map_err(|_| "vlan del")?;
+            if netdev_upper_devs(r.ifindex) != [m] || netdev_has_any_lower_dev(v7) {
+                return Err("VLAN dellink did not unlink");
+            }
+            vlan.clear();
+            vlan.push((vlan_ops.newlink)(&req("adjvlan8"), Some(&vid(8))).map_err(|_| "vlan 8")?);
+            let v8 = index(&vlan[0]);
+            // The real device takes its VLAN and MACsec devices with it.
+            crate::iface::unregister(&real);
+            if crate::iface::lookup(&vlan[0]).is_some() || crate::iface::lookup(&macsec).is_some() {
+                return Err("upper devices outlived the real device");
+            }
+            if [r.ifindex, v8, m]
+                .iter()
+                .any(|d| netdev_has_any_upper_dev(*d) || netdev_has_any_lower_dev(*d))
+            {
+                return Err("links outlived the devices");
+            }
+            Ok(())
+        })();
+        for v in &vlan {
+            let _ = xdp(v, false);
+            if let Some(ops) = rtnl_link_ops_get("vlan").and_then(|o| o.dellink) {
+                let _ = ops(v);
+            }
+        }
+        let _ = xdp(&real, false);
+        crate::iface::unregister(&real);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("net/netdev-adj", smoke_vlan_macsec_xdp_on_the_device_graph);
 }
