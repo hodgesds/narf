@@ -193,7 +193,10 @@ impl SocketFile {
                 if o.ext.filter_locked {
                     return Some(EPERM_R);
                 }
-                if o.classic_filter.take().is_none() {
+                // `sk_detach_filter`: either kind of `sk_filter` goes.
+                let classic = o.classic_filter.take().is_some();
+                let bpf = o.bpf_filter.take().is_some();
+                if !classic && !bpf {
                     return Some(SocketOpResult::Err(SockError::NoEntry));
                 }
                 OK
