@@ -1119,6 +1119,44 @@ fn smoke_ath11k_wmi_wow_golden() -> TestResult {
             && arp_ns_cmd.buf[232..244] == le(&[0x0012_0050, 0x007d_004c, 3])[..],
         "ARP/NS offload ARP and extended NS arrays"
     );
+    // One IPv6 address: ath11k_wmi_fill_ns_offload (wmi.c:9743-9766)
+    // still copies the vif MAC into the unused second tuple and sets
+    // WMI_NSOL_FLAGS_MAC_VALID (BIT(1)) without WMI_NSOL_FLAGS_VALID; its
+    // address slots stay zero. Disabling writes no flags or MAC at all.
+    let one = ArpNsOffload {
+        ipv4: Vec::new(),
+        ipv6: vec![arp_ns.ipv6[0]],
+        mac_addr: arp_ns.mac_addr,
+    };
+    let Ok(c) = arp_ns_offload_cmd(2, &one, true) else {
+        return TestResult::Fail("ARP/NS offload rejected one address");
+    };
+    ensure!(
+        c.buf[100..108] == le(&[0x007d_004c, 2])[..],
+        "unused NS tuple: MAC_VALID only"
+    );
+    ensure!(
+        c.buf[108..172].iter().all(|&b| b == 0),
+        "unused NS tuple: zero addresses"
+    );
+    ensure!(
+        c.buf[172..180] == [0, 3, 0x7f, 1, 2, 3, 0, 0],
+        "unused NS tuple: vif MAC copied"
+    );
+    ensure!(
+        c.buf[24..28] == le(&[3])[..] && c.buf[92..100] == [0, 3, 0x7f, 1, 2, 3, 0, 0],
+        "used NS tuple: VALID | MAC_VALID with the MAC"
+    );
+    let Ok(off) = arp_ns_offload_cmd(2, &one, false) else {
+        return TestResult::Fail("ARP/NS offload disable rejected");
+    };
+    ensure!(
+        off.buf[24..28] == le(&[0])[..]
+            && off.buf[104..108] == le(&[0])[..]
+            && off.buf[92..100].iter().all(|&b| b == 0)
+            && off.buf[172..180].iter().all(|&b| b == 0),
+        "disable: no flags, no MAC"
+    );
     let wake = decode_wow_wakeup(&le(&[0x0031_0010, 2, 0, 10, 0]));
     ensure!(
         wake == Ok(WowWakeup {

@@ -3369,15 +3369,24 @@ pub fn arp_ns_offload_cmd(
             let valid = enable && target.is_some();
             let mac_valid = enable && offload.mac_addr != [0; 6];
             w.u32((valid as u32) | ((mac_valid as u32) << 1));
-            if let Some(target) = target.filter(|_| enable) {
-                w.bytes(&target);
-                w.zeros(16); // `target_ipaddr[1]`, not used by ath11k.
-                w.bytes(&solicited_node_multicast(target));
-                w.zeros(16); // remote IPv6
-                w.mac(&offload.mac_addr);
-            } else {
+            if !enable {
                 w.zeros(WMI_NS_OFFLOAD_TUPLE_SIZE - 8);
+                continue;
             }
+            match target {
+                Some(target) => {
+                    w.bytes(&target);
+                    w.zeros(16); // `target_ipaddr[1]`, not used by ath11k.
+                    w.bytes(&solicited_node_multicast(target));
+                }
+                // `ath11k_wmi_fill_ns_offload` (wmi.c:9743-9766) copies the
+                // memset-zero address slots of an unused tuple too.
+                None => w.zeros(48),
+            }
+            w.zeros(16); // remote IPv6
+                         // ...and the vif address into every tuple when enabling, with
+                         // MAC_VALID, whether or not the tuple itself is valid.
+            w.mac(&offload.mac_addr);
         }
     };
     put_ns(0, WMI_MAX_NS_OFFLOADS, &mut w);
