@@ -1878,6 +1878,15 @@ pub fn note_rx_drop(name: &str, n: u64) {
     });
 }
 
+/// Record `n` frames the protocol handlers dropped as `PACKET_OTHERHOST`
+/// (`dev_core_stats_rx_otherhost_dropped_inc`, from `ip_rcv_core` and
+/// `ip6_rcv_core`): Linux's `rx_otherhost_dropped`.
+pub fn note_rx_otherhost_dropped(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.rx_otherhost_dropped = stats.rx_otherhost_dropped.saturating_add(n);
+    });
+}
+
 /// Record `n` frames lost to a hardware receive-FIFO overrun — the device ran
 /// out of posted descriptors and dropped frames before the driver could
 /// service them. Mirrors Linux `rx_over_errors` + `rx_fifo_errors` (and counts

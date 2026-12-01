@@ -132,6 +132,7 @@ pub mod readiness;
 pub mod resolv_conf;
 pub mod route;
 pub mod rss;
+pub mod rx_core;
 // The scaling harness reads the slab counters, so it follows the feature
 // that pulls `narf-memory` in rather than `cfg(test)`.
 #[cfg(feature = "kernel-test")]
@@ -189,6 +190,8 @@ mod tls_client_tests;
 mod txpool_queue_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod udp_gso_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod vlan_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod watchdog_tests;
 #[cfg(any(test, feature = "kernel-test"))]

@@ -145,16 +145,6 @@ impl NetDev {
         }
     }
 
-    /// `dev->broadcast`: `ether_setup` sets all-ones; `loopback_setup`
-    /// leaves it zeroed.
-    fn broadcast(&self) -> [u8; 6] {
-        if self.hatype == ARPHRD_LOOPBACK {
-            [0; 6]
-        } else {
-            [0xff; 6]
-        }
-    }
-
     /// `dev->addr_len`: `ETH_ALEN` for both Ethernet and loopback.
     #[must_use]
     pub fn addr_len(&self) -> usize {
@@ -607,7 +597,11 @@ impl PacketSock {
 
     /// `packet_rcv` (and, for `SOCK_PACKET`, `packet_rcv_spkt` +
     /// `sock_queue_rcv_skb`) for one hook match.
-    fn rcv(&self, dev: &NetDev, skb: &Skb<'_>) {
+    /// `packet_rcv` / `packet_rcv_spkt` for a frame on `dev` (`skb->dev`)
+    /// that arrived on `orig_ifindex` (`orig_dev`), found through the hook
+    /// list of device `hook_dev` (the hook's own binding, or `dev` for an
+    /// unbound hook).
+    fn rcv(&self, dev: &NetDev, orig_ifindex: u32, hook_dev: u32, skb: &Skb<'_>) {
         // `skb->pkt_type == PACKET_LOOPBACK` never occurs: NARF has no
         // multicast loopback path that would mark it.
         let spkt = self.sock_type == SOCK_PACKET;
@@ -622,9 +616,10 @@ impl PacketSock {
         let len = skb.frame.len().saturating_sub(data_off);
         let mut g = self.inner.lock();
         if !g.running
-            || g.bound_dev.is_some_and(|index| index != dev.ifindex)
-            || g.bound_generation
-                .is_some_and(|generation| generation != dev.packet_generation)
+            || g.bound_dev.is_some_and(|index| index != hook_dev)
+            || (hook_dev == dev.ifindex
+                && g.bound_generation
+                    .is_some_and(|generation| generation != dev.packet_generation))
         {
             return;
         }
@@ -696,10 +691,17 @@ impl PacketSock {
         };
         let wall = narf_scheduler::narf_time::now_wall();
         let charge = snaplen + SKB_TRUESIZE_OVERHEAD;
+        // `sll->sll_ifindex`: `orig_dev` under PACKET_ORIGDEV, else
+        // `skb->dev` (`packet_rcv`).
+        let ifindex = if g.opts.origdev && !spkt {
+            orig_ifindex
+        } else {
+            dev.ifindex
+        };
         let record = PacketRecord {
             data,
             origlen: if spkt { 0 } else { len as u32 },
-            ifindex: dev.ifindex,
+            ifindex,
             hatype: dev.hatype,
             pkttype: skb.pkt_type,
             halen: if dev.hatype == ARPHRD_IEEE80211_RADIOTAP {
@@ -1123,28 +1125,19 @@ impl Skb<'_> {
     }
 }
 
-/// `eth_type_trans`'s protocol: the type field, or for an 802.3 length the
-/// `ETH_P_802_3` / `ETH_P_802_2` guess from the first two payload bytes.
-fn eth_proto(frame: &[u8], type_at: usize) -> u16 {
-    let ty = u16::from_be_bytes([frame[type_at], frame[type_at + 1]]);
-    if ty >= ETH_P_802_3_MIN {
-        return ty;
-    }
-    let sap = frame.get(type_at + 2..type_at + 4);
-    if sap == Some(&[0xff, 0xff][..]) {
-        ETH_P_802_3
-    } else {
-        ETH_P_802_2
-    }
-}
-
-/// `eth_skb_pkt_type`.
-fn eth_pkt_type(frame: &[u8], dev: &NetDev) -> u8 {
+/// `eth_skb_pkt_type` for a device with address `dev_addr` and type
+/// `hatype`.
+pub(crate) fn eth_skb_pkt_type(frame: &[u8], dev_addr: [u8; 6], hatype: u16) -> u8 {
     let dest = &frame[0..6];
-    if dest == dev.dev_addr {
+    if dest == dev_addr {
         PACKET_HOST
     } else if dest[0] & 1 != 0 {
-        if dest == dev.broadcast() {
+        let broadcast = if hatype == ARPHRD_LOOPBACK {
+            [0; 6]
+        } else {
+            [0xff; 6]
+        };
+        if dest == broadcast {
             PACKET_BROADCAST
         } else {
             PACKET_MULTICAST
@@ -1154,29 +1147,22 @@ fn eth_pkt_type(frame: &[u8], dev: &NetDev) -> u8 {
     }
 }
 
-/// `skb_vlan_untag`: split the outer tag off `frame`, returning the
-/// untagged frame, `(tci, tpid)` and the encapsulated protocol.
-fn vlan_untag(frame: &[u8], tpid: u16) -> Option<(Vec<u8>, (u16, u16), u16)> {
-    if frame.len() < ETH_HDR_LEN + VLAN_HLEN {
-        return None;
-    }
-    let tci = u16::from_be_bytes([frame[14], frame[15]]);
-    let proto = eth_proto(frame, 16);
-    let mut untagged = Vec::with_capacity(frame.len() - VLAN_HLEN);
-    untagged.extend_from_slice(&frame[..12]);
-    untagged.extend_from_slice(&frame[16..]);
-    Some((untagged, (tci, tpid), proto))
-}
-
 /// Snapshot the hooks that match `(dev, protocol)` in `net_ns_id`.
 fn hooks(net_ns_id: u64, ifindex: u32, matches: impl Fn(u16) -> bool) -> Vec<Arc<PacketSock>> {
+    hooks_on(net_ns_id, &[ifindex], matches)
+}
+
+/// The hooks that match `protocol` and are either unbound or bound to one
+/// of `devs` (`ptype_head`: an unbound hook is on the namespace list, a
+/// bound one on its device's list).
+fn hooks_on(net_ns_id: u64, devs: &[u32], matches: impl Fn(u16) -> bool) -> Vec<Arc<PacketSock>> {
     SKLIST
         .lock()
         .iter()
         .filter(|s| s.net_ns_id == net_ns_id)
         .filter(|s| {
             let g = s.inner.lock();
-            g.running && g.bound_dev.is_none_or(|d| d == ifindex) && matches(g.num)
+            g.running && g.bound_dev.is_none_or(|d| devs.contains(&d)) && matches(g.num)
         })
         .cloned()
         .collect()
@@ -1206,7 +1192,7 @@ pub(crate) fn monitor_receive(dev: &NetIfaceSnapshot, frame: &[u8]) {
     for sock in hooks(dev.net_ns_id, dev.ifindex, |num| {
         num == ETH_P_ALL || num == ETH_P_802_2
     }) {
-        sock.rcv(&dev, &skb);
+        sock.rcv(&dev, dev.ifindex, dev.ifindex, &skb);
     }
 }
 
@@ -1227,96 +1213,76 @@ pub fn netif_receive_timestamped(dev: &NetIfaceSnapshot, frame: &[u8], timestamp
 /// [`netif_receive_timestamped`] with the driver's receive metadata: a
 /// hardware-stripped tag is already `skb->vlan_tci` (`skb_vlan_untag`
 /// leaves it alone), the hash, checksum verdict and recorded RX queue
-/// (`queue`, `skb_record_rx_queue`) ride on the skb the hooks see.
+/// (`queue`, `skb_record_rx_queue`) ride on the skb the hooks see. The
+/// receive core ([`crate::rx_core`]) runs without the stack's protocol
+/// handlers.
 pub fn netif_receive_meta(
     dev: &NetIfaceSnapshot,
     frame: &[u8],
     meta: &crate::RxMeta,
     queue: Option<u16>,
 ) {
-    let timestamp = meta.timestamp_ns;
-    let queue_mapping = queue.map_or(0, |q| q.wrapping_add(1));
-    if dev.link_layer != crate::iface::LinkLayer::Ethernet
-        || RUNNING.load(Ordering::Acquire) == 0
-        || frame.len() < ETH_HDR_LEN
-    {
+    crate::rx_core::netif_receive_hooks(dev, frame, meta, queue);
+}
+
+/// The packet-hook view of the receive core's skb.
+fn hook_skb<'a>(skb: &'a crate::rx_core::RxSkb<'_>) -> Skb<'a> {
+    Skb {
+        hardware_ns: skb.meta.timestamp_ns,
+        frame: &skb.frame,
+        net_off: skb.net_off,
+        protocol: skb.protocol,
+        pkt_type: skb.pkt_type,
+        vlan: skb.vlan,
+        queue_mapping: skb.queue.map_or(0, |q| q.wrapping_add(1)),
+        hash: skb.meta.rx_hash,
+        csum_unnecessary: skb.meta.csum_unnecessary(),
+    }
+}
+
+/// Whether `dev` takes part in packet-socket delivery at all: an Ethernet
+/// device that is running (`enqueue_to_backlog`: a device that is not
+/// running delivers nothing), with some hook registered.
+fn hooks_live(dev: &NetIfaceSnapshot) -> bool {
+    dev.link_layer == crate::iface::LinkLayer::Ethernet
+        && RUNNING.load(Ordering::Acquire) != 0
+        && dev.link_up
+}
+
+/// `__netif_receive_skb_core`'s `ptype_all` walk for one round: the
+/// namespace's unbound `ETH_P_ALL` hooks, then `dev`'s own.
+pub(crate) fn deliver_ptype_all(dev: &NetIfaceSnapshot, skb: &crate::rx_core::RxSkb<'_>) {
+    if !hooks_live(dev) || skb.frame.len() < ETH_HDR_LEN {
         return;
     }
-    let dev = NetDev::from_snapshot(dev);
-    // `enqueue_to_backlog`: a device that is not running delivers nothing.
-    if !dev.up {
+    let net_dev = NetDev::from_snapshot(dev);
+    let view = hook_skb(skb);
+    for sock in hooks(net_dev.net_ns_id, net_dev.ifindex, |num| num == ETH_P_ALL) {
+        sock.rcv(&net_dev, dev.ifindex, dev.ifindex, &view);
+    }
+}
+
+/// `deliver_ptype_list_skb` over `ptype_base[protocol]`, the namespace's
+/// specific list, `orig_dev->ptype_specific` and, for a frame another
+/// device took over (a VLAN device), `skb->dev->ptype_specific`. `dev` is
+/// `skb->dev`, `orig` the device the frame arrived on.
+pub(crate) fn deliver_ptype_base(
+    dev: &NetIfaceSnapshot,
+    orig: &NetIfaceSnapshot,
+    skb: &crate::rx_core::RxSkb<'_>,
+) {
+    if !hooks_live(dev) || skb.frame.len() < ETH_HDR_LEN {
         return;
     }
-    let pkt_type = eth_pkt_type(frame, &dev);
-    let mut protocol = eth_proto(frame, 12);
-    // `if (eth_type_vlan(skb->protocol)) skb = skb_vlan_untag(skb);` —
-    // which returns at once when the driver already put a tag
-    // (`__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), tci)`).
-    let mut owned: Option<Vec<u8>> = None;
-    let mut vlan = meta.vlan_tag.map(|tci| (tci, ETH_P_8021Q));
-    if vlan.is_none() && eth_type_vlan(protocol) {
-        if let Some((untagged, tag, inner)) = vlan_untag(frame, protocol) {
-            owned = Some(untagged);
-            vlan = Some(tag);
-            protocol = inner;
-        }
-    }
-    let ns = dev.net_ns_id;
-    // `ptype_all` (global, then the device's own list).
-    {
-        let bytes = owned.as_deref().unwrap_or(frame);
-        let skb = Skb {
-            hardware_ns: timestamp,
-            frame: bytes,
-            net_off: ETH_HDR_LEN,
-            protocol,
-            pkt_type,
-            vlan,
-            queue_mapping,
-            hash: meta.rx_hash,
-            csum_unnecessary: meta.csum_unnecessary(),
-        };
-        for sock in hooks(ns, dev.ifindex, |num| num == ETH_P_ALL) {
-            sock.rcv(&dev, &skb);
-        }
-    }
-    // No VLAN device claims a tag: `check_vlan_id`. A non-zero VID makes the
-    // frame PACKET_OTHERHOST; a priority tag (VID 0) over another tag is
-    // stripped and the inner tag examined in turn.
-    let mut pkt_type = pkt_type;
-    while let Some((tci, _)) = vlan {
-        if tci & 0x0fff != 0 {
-            pkt_type = PACKET_OTHERHOST;
-            vlan = None;
-        } else if eth_type_vlan(protocol) {
-            let bytes = owned.clone().unwrap_or_else(|| frame.to_vec());
-            match vlan_untag(&bytes, protocol) {
-                Some((untagged, tag, inner)) => {
-                    owned = Some(untagged);
-                    vlan = Some(tag);
-                    protocol = inner;
-                }
-                None => vlan = None,
-            }
-        } else {
-            vlan = None;
-        }
-    }
-    let bytes = owned.as_deref().unwrap_or(frame);
-    let skb = Skb {
-        hardware_ns: timestamp,
-        frame: bytes,
-        net_off: ETH_HDR_LEN,
-        protocol,
-        pkt_type,
-        vlan: None,
-        queue_mapping,
-        hash: meta.rx_hash,
-        csum_unnecessary: meta.csum_unnecessary(),
-    };
-    // `ptype_base[protocol]` plus the device's specific list.
-    for sock in hooks(ns, dev.ifindex, |num| num == protocol && num != ETH_P_ALL) {
-        sock.rcv(&dev, &skb);
+    let net_dev = NetDev::from_snapshot(dev);
+    let view = hook_skb(skb);
+    let protocol = skb.protocol;
+    let devs = [dev.ifindex, orig.ifindex];
+    for sock in hooks_on(net_dev.net_ns_id, &devs, |num| {
+        num == protocol && num != ETH_P_ALL
+    }) {
+        let hook_dev = sock.inner.lock().bound_dev.unwrap_or(dev.ifindex);
+        sock.rcv(&net_dev, orig.ifindex, hook_dev, &view);
     }
 }
 
@@ -1370,7 +1336,7 @@ pub fn dev_queue_xmit_nit(
         if sock.inner.lock().opts.ignore_outgoing {
             continue;
         }
-        sock.rcv(&dev, &skb);
+        sock.rcv(&dev, dev.ifindex, dev.ifindex, &skb);
     }
 }
 

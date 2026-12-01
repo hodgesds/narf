@@ -709,9 +709,8 @@ another queue of the interface does not take the frame, `xsk_rcv_check`;
 without re-parsing the frame, `SKF_AD_QUEUE` reads `queue + 1`
 (`skb->queue_mapping`), `SKF_AD_RXHASH` reads `rx_hash`, and
 `PACKET_AUXDATA` reports `TP_STATUS_CSUM_VALID` under
-`CHECKSUM_UNNECESSARY`; a hardware tag with a non-zero VID is
-`PACKET_OTHERHOST` (no VLAN devices: ARP / IPv4 / IPv6 drop it) and a
-priority tag (VID 0) is cleared; `CHECKSUM_UNNECESSARY` skips the TCP, UDP
+`CHECKSUM_UNNECESSARY`; tags go through the receive core (`rx_core`,
+below) like in-frame ones; `CHECKSUM_UNNECESSARY` skips the TCP, UDP
 and ICMP checksums over IPv4 and IPv6 (`ipv6_stack::rx_frame_csum`,
 `icmp_sock::on_icmp_rx_csum`; the IPv4 header checksum is always verified,
 `ip_rcv_core`); a frame with a hardware tag skips software GRO.
@@ -1923,6 +1922,39 @@ wrap or revive an earlier identity. Observing an epoch grants no capability or
 frame admission. Ordinary Ethernet link, carrier, routing and send behavior is
 unchanged. Native asynchronous wireless controls use this fence so a namespace
 away/back or DOWN/UP cycle cannot revive a prior socket/mode operation.
+
+### Receive core (`rx_core`, Linux `__netif_receive_skb_core`)
+
+Every frame whose XDP verdict was PASS, from the bytes-only and the
+metadata entries alike, goes through `rx_core::netif_receive_skb(dev, name,
+net_ns_id, frame, meta, queue)`; `raw_sock::netif_receive*` run the same
+core without the stack's protocol handlers (`rx_core::netif_receive_hooks`).
+`rx_core::RxSkb` is the skb it passes on: the frame from the MAC header,
+`net_off`, `protocol`, `pkt_type`, the present tag `vlan` (`(tci, tpid)`),
+the driver's `RxMeta`, the recorded queue, and `wire_tags` (every tag the
+frame arrived with, outermost first). In Linux's order:
+
+- `eth_type_trans` (`rx_core::eth_proto`, `raw_sock::eth_skb_pkt_type`);
+  a hardware-stripped tag is `skb->vlan_all` with `ETH_P_8021Q`.
+- `skb_vlan_untag` (`rx_core::skb_vlan_untag`) for an `ETH_P_8021Q` /
+  `ETH_P_8021AD` protocol and no tag present: the tag moves out of the bytes
+  (the MAC addresses move up), the protocol is the encapsulated one
+  (`vlan_set_encap_proto`: below `ETH_P_802_3_MIN`, `ETH_P_802_3` for an
+  `ff ff` payload, else `ETH_P_802_2`). A frame shorter than `net_off +
+  VLAN_HLEN + 2` is freed before any hook sees it.
+- The `ptype_all` taps (`raw_sock::deliver_ptype_all`).
+- `check_vlan_id` for a tag nothing claimed: a non-zero VID is
+  `PACKET_OTHERHOST` (`RxSkb::vlan_otherhost`); VID 0 over another tag
+  strips the priority tag and examines the inner one, at most
+  `VLAN_MAX_DEPTH` (8) deep (deeper is dropped); the tag is then cleared.
+- The protocol-specific hooks (`raw_sock::deliver_ptype_base(dev, orig,
+  skb)`: unbound hooks, hooks bound to `orig_dev` and to `skb->dev`;
+  `PACKET_ORIGDEV` reports `orig_dev` as `sll_ifindex`).
+- `tcp_stack::l3_receive`: a VLAN `PACKET_OTHERHOST` frame is dropped by
+  ARP, IPv4 and IPv6, the latter two counting `rx_otherhost_dropped`
+  (`iface::note_rx_otherhost_dropped`); a destination MAC other than the
+  device's own is not checked by NARF's L3 (unchanged). Then GRO or the
+  protocol handler for `protocol` over `frame[net_off..]`.
 
 ### Receive pumps in softirq context (`napi`)
 
