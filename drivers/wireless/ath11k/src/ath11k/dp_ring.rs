@@ -835,6 +835,10 @@ pub struct DpPeer {
     /// for cfg80211's later `NL80211_ATTR_KEY_IDX` notification.
     pub ucast_key_idx: Option<u8>,
     pub mcast_key_idx: Option<u8>,
+    /// mac80211's `sta->last_seq_ctrl[]` (`IEEE80211_NUM_TIDS + 1`
+    /// entries, `cpu_to_le16(USHRT_MAX)` at `sta_info_alloc`): the
+    /// duplicate filter for MSDUs the REO did not validate.
+    pub last_seq_ctrl: [u16; 17],
 }
 
 /// A locally detected TKIP Michael MIC failure for cfg80211. Linux's
@@ -876,6 +880,9 @@ pub struct DpStats {
     /// Group-addressed MPDUs refused by the host PN/TSC check (replay,
     /// unknown Key ID or malformed IV; `dp_group_pn`).
     pub rx_group_replay: u32,
+    /// mac80211's `RX_DROP_U_DUP` on the WBM error path
+    /// (`ieee80211_rx_h_check_dup`).
+    pub rx_dup: u32,
     pub rx_delivered: u32,
     pub rx_buf_alloc_fail: u32,
     /// Fragments refused by `ath11k_dp_rx_frag_h_mpdu` (freed, link
@@ -1110,7 +1117,13 @@ impl RxHdr {
     pub fn of_msdu(rxd: &RxDescriptor, payload: &[u8], decap_ty: u8, first_msdu: bool) -> RxHdr {
         match decap_ty {
             decap::RAW => RxHdr::parse(payload),
-            decap::NATIVE_WIFI if !first_msdu => RxHdr::parse(payload),
+            decap::NATIVE_WIFI if !first_msdu => {
+                // "Rebuild qos header if this is a middle/last msdu": QoS
+                // data, Order cleared (its HT Control was stripped).
+                let mut h = RxHdr::parse(payload);
+                h.fc = (h.fc | IEEE80211_STYPE_QOS_DATA) & !IEEE80211_FCTL_ORDER;
+                h
+            }
             _ => {
                 let mut h = RxHdr::parse(rxd.hdr_status());
                 let da = if decap_ty == decap::NATIVE_WIFI {
@@ -1617,6 +1630,8 @@ pub enum RxDrop {
     Decrypt,
     /// mac80211's group-key `RX_DROP_U_REPLAY` / no-key drop.
     GroupReplay,
+    /// mac80211's `RX_DROP_U_DUP` (a retried MPDU already received).
+    Dup,
 }
 
 /// `ath11k_dp_rx_h_attn_mpdu_err`.
@@ -2538,6 +2553,7 @@ impl Dp {
                         sec_type_grp: enc::OPEN,
                         ucast_key_idx: None,
                         mcast_key_idx: None,
+                        last_seq_ctrl: [u16::MAX; 17],
                     });
                 }
             }
@@ -3298,6 +3314,7 @@ impl Dp {
             RxDrop::Mic => s.rx_mic_err += 1,
             RxDrop::Decrypt => s.rx_decrypt_err += 1,
             RxDrop::GroupReplay => s.rx_group_replay += 1,
+            RxDrop::Dup => s.rx_dup += 1,
         }
     }
 
@@ -3751,7 +3768,10 @@ impl Dp {
                         *c += 1;
                     }
                     if skb.err_code == reo::ERROR_CODE_DESC_ADDR_ZERO {
-                        self.h_null_q_desc(skb, &mut list)
+                        match self.h_null_q_desc(skb, &mut list) {
+                            Ok(Some(m)) if self.rx_check_dup(&m) => Err(RxDrop::Dup),
+                            r => r,
+                        }
                     } else {
                         Ok(None)
                     }
@@ -3779,6 +3799,39 @@ impl Dp {
             }
         }
         (total, out)
+    }
+
+    /// mac80211 `ieee80211_rx_h_check_dup` (net/mac80211/rx.c:1519-1570)
+    /// for an MSDU delivered from the WBM error path. Only
+    /// `ath11k_dp_rx_process_msdu` sets `RX_FLAG_DUP_VALIDATED`
+    /// (dp_rx.c:2579), so frames that bypassed the REO queue are filtered
+    /// here, against the sender's `last_seq_ctrl[seqno_idx]` (the TID for
+    /// QoS data, else `IEEE80211_NUM_TIDS`): a Retry frame repeating the
+    /// last sequence control is a duplicate; any other updates it (ath11k
+    /// never sets `RX_FLAG_AMSDU_MORE` on this path). No station or a
+    /// group-addressed addr1 (no MLD here) is not filtered. `true` = drop.
+    fn rx_check_dup(&mut self, m: &RxMsdu) -> bool {
+        if m.hdr.group_addressed() {
+            return false;
+        }
+        let Some(peer_id) = self.rx_find_peer(m.peer_id, m.addr2).map(|p| p.peer_id) else {
+            return false;
+        };
+        let Some(peer) = self.peers.iter_mut().find(|p| p.peer_id == peer_id) else {
+            return false;
+        };
+        // ieee80211_parse_qos: the QoS Control TID, which the MPDU start
+        // carries as `rxcb->tid`.
+        let idx = if m.hdr.fc & IEEE80211_STYPE_QOS_DATA != 0 {
+            (m.tid as usize) & 0xf
+        } else {
+            16
+        };
+        if m.hdr.fc & IEEE80211_FCTL_RETRY != 0 && peer.last_seq_ctrl[idx] == m.hdr.seq_ctrl {
+            return true;
+        }
+        peer.last_seq_ctrl[idx] = m.hdr.seq_ctrl;
+        false
     }
 
     /// Linux `ath11k_dp_rx_h_null_q_desc` (dp_rx.c:3952-4013, +

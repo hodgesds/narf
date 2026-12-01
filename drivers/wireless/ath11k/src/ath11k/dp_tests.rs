@@ -1627,6 +1627,142 @@ kernel_test_in!(
     smoke_ath11k_dp_rx_wbm_null_q_desc_peer_by_addr2
 );
 
+/// mac80211 `ieee80211_rx_h_check_dup` (net/mac80211/rx.c:1519-1570) for
+/// MSDUs that bypassed the REO (WBM `DESC_ADDR_ZERO`): only
+/// `ath11k_dp_rx_process_msdu` marks `RX_FLAG_DUP_VALIDATED`
+/// (dp_rx.c:2579). A Retry MPDU repeating the sender's last sequence
+/// control for its TID (or the non-QoS counter, index 16) is dropped;
+/// other TIDs, group-addressed frames and REO-delivered frames are not
+/// filtered; `last_seq_ctrl` starts at 0xffff.
+fn smoke_ath11k_dp_rx_wbm_null_q_desc_dup() -> TestResult {
+    let mut r = rig(SMALL);
+    // HTT PEER_MAP v1: the AP as peer 3 on vdev 0.
+    let m = [0x0003_0003u32, 0x0000_0002, 0x0000_aa00];
+    let mb: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
+    check!(r.dp.htt_t2h_msg_handler(&mb).is_ok(), "peer map");
+    check!(
+        r.dp.peer_by_id(3)
+            .is_some_and(|p| p.last_seq_ctrl == [0xffff; 17]),
+        "sta_info_alloc: last_seq_ctrl = USHRT_MAX"
+    );
+    let mut refill = lmac(&r.msgs[0]);
+    let mut rel = umac_dst(&r.io, WBM2SW3_R0, WBM2SW3_TP);
+    let mut reo = umac_dst(&r.io, REO2SW1_R0, REO2SW1_TP);
+    let unicast = nwifi_msdu(0x0800, &[7; 12]);
+    let mut group = unicast.clone();
+    group[4..10].copy_from_slice(&[0xff; 6]);
+    // The received header (`hdr_status`): FromDS data, QoS or not, Retry
+    // on request, sequence control `sc`, QoS TID `tid`.
+    let hdr = |qos: bool, retry: bool, sc: u16, tid: u8| {
+        let mut h = vec![
+            if qos { 0x88 } else { 0x08 },
+            0x02 | if retry { 0x08 } else { 0 },
+        ];
+        h.extend_from_slice(&[0, 0]);
+        h.extend_from_slice(&STA);
+        h.extend_from_slice(&BSSID);
+        h.extend_from_slice(&SRC);
+        h.extend_from_slice(&sc.to_le_bytes());
+        if qos {
+            h.extend_from_slice(&[tid, 0]);
+        }
+        h
+    };
+    let rxd = |h: Vec<u8>, tid: u8| {
+        let mut d = good_rxd(unicast.len(), 1);
+        d.addr2 = Some(BSSID);
+        d.tid = tid as u32;
+        d.hdr_status = h;
+        d
+    };
+    let mut wbm = |r: &mut Rig, refill: &mut DevRing, d: &Rxd, msdu: &[u8]| -> usize {
+        let (pa, c) = fw_take(&r.io, refill);
+        let mut b = rx_desc_bytes(d);
+        b.extend_from_slice(msdu);
+        phys_write(pa, &b);
+        assert!(rel.produce(&r.io, &wbm_rx_err(pa, c, 4, 2, 0, 0)));
+        r.dp.rx_process_wbm_err(&mut r.hal, &r.io, 64).1.len()
+    };
+    let sc = 0x0100; // sequence 16, fragment 0
+    check!(
+        wbm(
+            &mut r,
+            &mut refill,
+            &rxd(hdr(true, false, sc, 5), 5),
+            &unicast
+        ) == 1,
+        "TID 5, first copy"
+    );
+    check!(
+        wbm(
+            &mut r,
+            &mut refill,
+            &rxd(hdr(true, true, sc, 5), 5),
+            &unicast
+        ) == 0
+            && r.dp.stats.rx_dup == 1,
+        "TID 5 retry of the same sequence control: duplicate"
+    );
+    check!(
+        wbm(
+            &mut r,
+            &mut refill,
+            &rxd(hdr(true, true, sc, 6), 6),
+            &unicast
+        ) == 1,
+        "TID 6 has its own counter"
+    );
+    check!(
+        wbm(
+            &mut r,
+            &mut refill,
+            &rxd(hdr(true, true, sc + 0x10, 5), 5),
+            &unicast
+        ) == 1,
+        "TID 5 retry of a new sequence: delivered"
+    );
+    check!(
+        wbm(
+            &mut r,
+            &mut refill,
+            &rxd(hdr(false, true, sc, 0), 0),
+            &unicast
+        ) == 1
+            && wbm(
+                &mut r,
+                &mut refill,
+                &rxd(hdr(false, true, sc, 0), 0),
+                &unicast
+            ) == 0
+            && r.dp.stats.rx_dup == 2,
+        "non-QoS: index IEEE80211_NUM_TIDS, retry repeat dropped"
+    );
+    check!(
+        r.dp.peer_by_id(3)
+            .map(|p| (p.last_seq_ctrl[5], p.last_seq_ctrl[16]))
+            == Some((sc + 0x10, sc)),
+        "last_seq_ctrl per seqno_idx"
+    );
+    check!(
+        wbm(&mut r, &mut refill, &rxd(hdr(true, true, sc, 5), 5), &group) == 1
+            && wbm(&mut r, &mut refill, &rxd(hdr(true, true, sc, 5), 5), &group) == 1,
+        "group-addressed addr1: not filtered"
+    );
+    // The REO path is RX_FLAG_DUP_VALIDATED: never filtered here.
+    let d = rxd(hdr(true, true, sc + 0x10, 5), 5);
+    deliver(&r.io, &mut refill, &mut reo, &d, &unicast);
+    let (_, rx) = r.dp.process_rx(&mut r.hal, &r.io, 0, 64);
+    check!(
+        rx.len() == 1 && r.dp.stats.rx_dup == 2,
+        "REO path not filtered"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_rx_wbm_null_q_desc_dup
+);
+
 /// Firmware side: take a link descriptor from the WBM idle list and fill
 /// it as an MSDU link (`struct hal_rx_msdu_link`) naming `cookies`.
 fn fill_link_desc(io: &RecIo, idle: &mut DevRing, cookies: &[u32], mgr: u32) -> [u32; 2] {
