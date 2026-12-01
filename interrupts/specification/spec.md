@@ -304,13 +304,27 @@ an `irqaction`) and goes at `vector::free`, which also restores
 `irq_default_affinity` for the next owner.
 
 `of_irq::pci_intx(blob, domain, bus, devfn, pin) -> Option<OfIrq>` is
-Linux `of_irq_parse_pci` + `of_irq_parse_raw` for a root-bus function (the
-caller swizzles a function behind bridges to its root port): the host
-bridge's `interrupt-map` is entered with `<bus << 16 | devfn << 8, 0, 0>` and
-`<pin>` under `interrupt-map-mask`, and every further nexus (a node with
-`#interrupt-cells` and `interrupt-map` but no `interrupt-controller`; its
-`#address-cells` defaulting to 2, a parent's to 0) is followed, at most 8
-hops, to the controller; `OfIrq { controller, args, count }`.
+Linux `of_irq_parse_pci` for a root-bus function (the caller swizzles a
+function behind bridges to its root port): a devicetree node of the function
+(a host-bridge child whose `reg` devfn matches) is parsed with
+`of_irq_parse_one(dn, 0)` first; otherwise the function's own
+`interrupt-map` (pin swizzled by its slot) or the host bridge's is entered
+with `<bus << 16 | devfn << 8, 0, 0>` and `<pin>`.
+`of_irq::of_irq_parse_one(blob, NodeId, index)` (with
+`of_irq::NodeId::by_path(blob, &[segments])`) takes `interrupts-extended`
+entry `index`, else `interrupts` sized by the `#interrupt-cells` of
+`of_irq_find_parent` (`interrupt-parent`, else the DT parent, climbed to a
+node with `#interrupt-cells`, the root included), and runs
+`of_irq_parse_raw`: the cursor's `#address-cells` comes from it or the
+nearest ancestor (2 without); an `interrupt-controller` without a map (or an
+`of_irq_imap_abusers` one) ends the walk, a map-less node climbs
+`of_irq_find_parent`, map entries match `!((match ^ entry) & mask)` and need
+an available parent with `#interrupt-cells` (its `#address-cells` defaults
+to 0), an entry to self ends the walk, at most 16 hops.
+`OfIrq { controller, args, count }`, `controller` being the final node's
+phandle (0 if it has none). `interrupt-map-pass-thru` is not part of Linux's
+interrupt-map parsing and is ignored. `narf_firmware_fdt::root_props(blob)`
+gives the root node's properties.
 `of_irq::is_gic(blob, phandle)` checks the controller's compatible,
 `of_irq::gic_spi(&OfIrq) -> Option<(intid, level)>` decodes a GIC SPI
 specifier (flags 1 edge, 4 level). `oneshot::Line::bind_spi_trigger(intid,
