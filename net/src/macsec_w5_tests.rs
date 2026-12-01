@@ -1,0 +1,273 @@
+//! MACsec kernel tests for the netdev-feature, VLAN-filter and receive
+//! paths ported in wave 5 (group `net/macsec`). Expected values follow
+//! `drivers/net/macsec.c`: `macsec_check_offload` (`NETIF_F_HW_MACSEC`),
+//! `macsec_fix_features` / `MACSEC_FEATURES`, `macsec_update_offload`'s
+//! VLAN filter hand-over and `macsec_vlan_rx_add_vid` /
+//! `macsec_vlan_rx_kill_vid`.
+use super::dev::{self, LinkData, MacsecDev, NewLink};
+use super::*;
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+const CTAG_FILTER: u64 = 1 << 9;
+const HW_MACSEC: u64 = 1 << 58;
+const LRO: u64 = 1 << 15;
+
+fn quiet_send(_: u64, _: &[u8], _: crate::TxMeta) -> core::result::Result<(), ()> {
+    Ok(())
+}
+
+/// A lower device's `ndo_vlan_rx_add_vid` / `kill_vid`, recorded; `fail`
+/// refuses one VID.
+#[derive(Debug)]
+struct VidLog {
+    calls: IrqSafeSpinLock<Vec<(bool, u16, u16)>>,
+    fail: AtomicU32,
+}
+impl crate::iface::DeviceControl for VidLog {
+    fn configure(&self, _: &crate::iface::DeviceConfig) -> core::result::Result<(), i32> {
+        Ok(())
+    }
+    fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
+        Some(self)
+    }
+}
+impl crate::nic::NicControl for VidLog {
+    fn vlan_rx_add_vid(&self, proto: u16, vid: u16) -> Result<()> {
+        if u32::from(vid) == self.fail.load(Ordering::Relaxed) {
+            return Err(5);
+        }
+        self.calls.lock().push((true, proto, vid));
+        Ok(())
+    }
+    fn vlan_rx_kill_vid(&self, proto: u16, vid: u16) -> Result<()> {
+        self.calls.lock().push((false, proto, vid));
+        Ok(())
+    }
+}
+impl VidLog {
+    fn take(&self) -> Vec<(bool, u16, u16)> {
+        core::mem::take(&mut *self.calls.lock())
+    }
+}
+
+/// An offload that accepts every op.
+#[derive(Debug, Default)]
+struct Accept;
+impl MacsecOffload for Accept {
+    fn dev_open(&self, _: &MacsecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn dev_stop(&self, _: &MacsecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn add_secy(&self, _: &MacsecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn upd_secy(&self, _: &MacsecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn del_secy(&self, _: &MacsecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+}
+
+struct Lower {
+    name: String,
+    ctl: Arc<VidLog>,
+}
+impl Lower {
+    /// A lower Ethernet device with a CTAG filter and the given
+    /// driver-owned `hw_features` / `features`.
+    fn new(cookie: u64, mac: [u8; 6], hw: u64, features: u64) -> Self {
+        let name = crate::iface::register_with_context("msw5l%d", mac, cookie, quiet_send);
+        crate::iface::set_mtu(&name, 1500);
+        crate::iface::set_link_metadata(&name, true, None, None);
+        let ctl = Arc::new(VidLog {
+            calls: IrqSafeSpinLock::new(Vec::new()),
+            fail: AtomicU32::new(u32::MAX),
+        });
+        crate::iface::set_device_control(&name, ctl.clone());
+        crate::iface::set_offloads(
+            &name,
+            crate::OffloadCapabilities {
+                tx_checksum: true,
+                rx_checksum: true,
+                max_tso_bytes: 32_768,
+                vlan_insert: true,
+            },
+        );
+        crate::iface::set_hw_features(&name, hw, features);
+        Self { name, ctl }
+    }
+    fn ifindex(&self) -> u32 {
+        crate::iface::ifindex_of(&self.name).unwrap_or(0)
+    }
+}
+impl Drop for Lower {
+    fn drop(&mut self) {
+        clear_macsec_offload(&self.name);
+        crate::iface::unregister(&self.name);
+    }
+}
+
+fn newlink(lower: &Lower, data: LinkData) -> Result<Arc<MacsecDev>> {
+    let name = dev::macsec_newlink(
+        &NewLink {
+            name: None,
+            link: Some(lower.ifindex()),
+            address: None,
+            net_ns_id: 0,
+        },
+        Some(&data),
+    )?;
+    dev::by_name(&name).ok_or(19)
+}
+
+fn offload(kind: OffloadKind) -> LinkData {
+    LinkData {
+        offload: Some(kind as u8),
+        ..LinkData::default()
+    }
+}
+
+/// `macsec_check_offload` needs `NETIF_F_HW_MACSEC`: a driver that makes
+/// it toggleable and has it off gets -EOPNOTSUPP for `offload mac`; with
+/// it on, or with it fixed on (set in `features` only, as Atlantic), the
+/// offload binds. `macsec_fix_features`: the MACsec device takes the
+/// lower `MACSEC_FEATURES` (the CTAG filter), an offloaded one also
+/// `MACSEC_OFFLOAD_FEATURES` (LRO) and the lower checksum / TSO offloads
+/// with its `tso_max_size` (`netif_inherit_tso_max`), never tag insertion.
+fn smoke_macsec_hw_macsec_feature_and_fix_features() -> TestResult {
+    let r = (|| {
+        let toggle = Lower::new(
+            0x5E50,
+            [2, 0x5e, 5, 0, 0, 1],
+            HW_MACSEC | CTAG_FILTER | LRO,
+            CTAG_FILTER | LRO,
+        );
+        set_macsec_offload(&toggle.name, Arc::new(Accept));
+        if newlink(&toggle, offload(OffloadKind::Mac)).err() != Some(95) {
+            return Err("offload mac accepted with NETIF_F_HW_MACSEC off");
+        }
+        crate::iface::set_hw_features(
+            &toggle.name,
+            HW_MACSEC | CTAG_FILTER | LRO,
+            HW_MACSEC | CTAG_FILTER | LRO,
+        );
+        let on = newlink(&toggle, offload(OffloadKind::Mac)).map_err(|_| "offload mac refused")?;
+        let snap = crate::iface::lookup(&on.name).ok_or("macsec dev")?;
+        let feats = crate::iface::active_features(&on.name).unwrap_or(0);
+        let ok = snap.offloads.tx_checksum
+            && snap.offloads.max_tso_bytes == 32_768
+            && !snap.offloads.vlan_insert
+            && feats & CTAG_FILTER != 0
+            && feats & LRO != 0
+            && feats & HW_MACSEC == 0;
+        dev::macsec_dellink(&on);
+        if !ok {
+            return Err("offloaded MACsec features differ from macsec_fix_features");
+        }
+        let sw = newlink(&toggle, LinkData::default()).map_err(|_| "software newlink")?;
+        let snap = crate::iface::lookup(&sw.name).ok_or("macsec dev")?;
+        let feats = crate::iface::active_features(&sw.name).unwrap_or(0);
+        let ok = snap.offloads == crate::OffloadCapabilities::default()
+            && feats & CTAG_FILTER != 0
+            && feats & LRO == 0;
+        dev::macsec_dellink(&sw);
+        if !ok {
+            return Err("software MACsec features differ from MACSEC_FEATURES");
+        }
+        // Fixed on: the bit is not in hw_features.
+        let fixed = Lower::new(0x5E51, [2, 0x5e, 5, 0, 0, 2], CTAG_FILTER, CTAG_FILTER);
+        set_macsec_offload(&fixed.name, Arc::new(Accept));
+        let d = newlink(&fixed, offload(OffloadKind::Mac))
+            .map_err(|_| "fixed-on NETIF_F_HW_MACSEC refused")?;
+        dev::macsec_dellink(&d);
+        if newlink(&fixed, offload(OffloadKind::Phy)).err() != Some(95) {
+            return Err("offload phy accepted without phydev->macsec_ops");
+        }
+        Ok(())
+    })();
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "net/macsec",
+    smoke_macsec_hw_macsec_feature_and_fix_features
+);
+
+fn vlan_on(name: &str, vid: u16) -> core::result::Result<String, i32> {
+    let ifindex = crate::iface::ifindex_of(name).ok_or(19)?;
+    let mut data = Vec::new();
+    data.extend_from_slice(&6u16.to_ne_bytes());
+    data.extend_from_slice(&crate::vlan::IFLA_VLAN_ID.to_ne_bytes());
+    data.extend_from_slice(&vid.to_ne_bytes());
+    data.extend_from_slice(&[0, 0]);
+    let req = crate::netlink_route::link_ops::LinkReq {
+        link: Some(ifindex),
+        ..Default::default()
+    };
+    (crate::vlan::VLAN_LINK_OPS.newlink)(&req, Some(&data))
+}
+
+/// `macsec_vlan_rx_add_vid` / `kill_vid` and the hand-over in
+/// `macsec_update_offload`: a VLAN on a software SecY leaves the lower
+/// device's filter alone; switching to `offload mac` pushes its VID
+/// (`vlan_get_rx_ctag_filter_info`), switching off drops it first; a
+/// failed push rolls the offload back (`mdo_del_secy`, offload off) and
+/// returns the error; deleting the VLAN on an offloaded SecY kills it.
+fn smoke_macsec_vlan_filter_handover() -> TestResult {
+    let lower = Lower::new(
+        0x5E52,
+        [2, 0x5e, 5, 0, 0, 3],
+        HW_MACSEC | CTAG_FILTER,
+        HW_MACSEC | CTAG_FILTER,
+    );
+    set_macsec_offload(&lower.name, Arc::new(Accept));
+    let r = (|| {
+        let d = newlink(&lower, LinkData::default()).map_err(|_| "newlink")?;
+        let r = (|| {
+            let v = vlan_on(&d.name, 100).map_err(|_| "vlan on macsec")?;
+            let q = crate::iface::ETH_P_8021Q;
+            if lower.ctl.take().contains(&(true, q, 100)) {
+                return Err("software SecY passed the VID down");
+            }
+            dev::macsec_upd_offload(&d, OffloadKind::Mac as u8).map_err(|_| "offload on")?;
+            if !lower.ctl.take().contains(&(true, q, 100))
+                || !crate::iface::vlan_vids(&lower.name).contains(&(q, 100))
+            {
+                return Err("VID not pushed when offload turned on");
+            }
+            dev::macsec_upd_offload(&d, OffloadKind::Off as u8).map_err(|_| "offload off")?;
+            if !lower.ctl.take().contains(&(false, q, 100))
+                || crate::iface::vlan_vids(&lower.name).contains(&(q, 100))
+            {
+                return Err("VID not dropped when offload turned off");
+            }
+            lower.ctl.fail.store(100, Ordering::Relaxed);
+            let e = dev::macsec_upd_offload(&d, OffloadKind::Mac as u8);
+            lower.ctl.fail.store(u32::MAX, Ordering::Relaxed);
+            if e != Err(5) || d.offload() != OffloadKind::Off {
+                return Err("failed VID push not rolled back");
+            }
+            dev::macsec_upd_offload(&d, OffloadKind::Mac as u8).map_err(|_| "offload on again")?;
+            lower.ctl.take();
+            let _ = (crate::vlan::VLAN_LINK_OPS.dellink.ok_or("dellink")?)(&v);
+            if !lower.ctl.take().contains(&(false, q, 100)) {
+                return Err("deleting the VLAN did not kill its VID below");
+            }
+            // A VLAN still on an offloaded SecY that is deleted.
+            let _ = vlan_on(&d.name, 200).map_err(|_| "second vlan")?;
+            Ok(())
+        })();
+        dev::macsec_dellink(&d);
+        let q = crate::iface::ETH_P_8021Q;
+        if r.is_ok() && crate::iface::vlan_vids(&lower.name).contains(&(q, 200)) {
+            return Err("deleted SecY left its VLAN's VID on the lower device");
+        }
+        r
+    })();
+    lower.ctl.fail.store(u32::MAX, Ordering::Relaxed);
+    drop(lower);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/macsec", smoke_macsec_vlan_filter_handover);

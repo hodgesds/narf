@@ -38,6 +38,9 @@ pub mod genl;
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "macsec_tests.rs"]
 mod tests;
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "macsec_w5_tests.rs"]
+mod w5_tests;
 
 pub type Result<T> = core::result::Result<T, i32>;
 
@@ -655,7 +658,10 @@ type Registry = Vec<(String, Arc<dyn MacsecOffload>)>;
 static OFFLOADS: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Vec::new());
 
 /// Install `ops` as interface `iface`'s MAC-level MACsec offload (Linux
-/// `netdev->macsec_ops` + `NETIF_F_HW_MACSEC`). Replaces an earlier one;
+/// `netdev->macsec_ops`). `NETIF_F_HW_MACSEC` is the driver's feature bit:
+/// toggleable when the driver lists it in its `hw_features`
+/// ([`crate::iface::set_hw_features`]), else fixed on while the ops are
+/// registered (`macsec_check_offload` checks both). Replaces an earlier one;
 /// `false` when `iface` is not registered. Unregistering the interface
 /// drops it.
 pub fn set_macsec_offload(iface: &str, ops: Arc<dyn MacsecOffload>) -> bool {

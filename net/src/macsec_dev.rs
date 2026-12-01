@@ -137,6 +137,10 @@ pub struct MacsecDev {
     /// `netif_running(dev)` (`__LINK_STATE_START`).
     running: AtomicBool,
     pub(crate) dead: AtomicBool,
+    /// The VLAN ids registered on this device left the lower device when
+    /// it was deleted ([`common_dellink_locked`]); a later
+    /// `ndo_vlan_rx_kill_vid` has nothing to release.
+    vids_released: AtomicBool,
     /// `macsec->secy`.
     pub(crate) secy: IrqSafeSpinLock<SecY>,
     stats: SecyCounters,
@@ -194,12 +198,45 @@ pub fn netif_is_macsec(name: &str) -> bool {
 
 // ── offload binding ─────────────────────────────────────────────────
 
-/// `macsec_check_offload`: MAC offload needs the lower device's
-/// `macsec_ops` (+ `NETIF_F_HW_MACSEC`, which registering stands for);
-/// NARF has no PHY-level MACsec ops.
+// `netdev_features_t` bits (`NETIF_F_*_BIT`) the MACsec device looks at.
+const NETIF_F_SG: u64 = 1 << 0;
+const NETIF_F_HIGHDMA: u64 = 1 << 5;
+const NETIF_F_FRAGLIST: u64 = 1 << 6;
+const NETIF_F_HW_VLAN_CTAG_FILTER: u64 = 1 << 9;
+const NETIF_F_LRO: u64 = 1 << 15;
+const NETIF_F_RXHASH: u64 = 1 << 39;
+const NETIF_F_HW_VLAN_STAG_FILTER: u64 = 1 << 47;
+const NETIF_F_HW_MACSEC: u64 = 1 << 58;
+/// `MACSEC_FEATURES`, the driver-owned part (the checksum / TSO / GRO
+/// bits are the frame contract's, see [`netdev_update_features`]).
+const MACSEC_FEATURES: u64 = NETIF_F_SG
+    | NETIF_F_HIGHDMA
+    | NETIF_F_FRAGLIST
+    | NETIF_F_HW_VLAN_STAG_FILTER
+    | NETIF_F_HW_VLAN_CTAG_FILTER;
+/// `MACSEC_OFFLOAD_FEATURES`, the driver-owned part.
+const MACSEC_OFFLOAD_FEATURES: u64 = MACSEC_FEATURES | NETIF_F_LRO | NETIF_F_RXHASH;
+
+/// `real_dev->features & NETIF_F_HW_MACSEC`. A driver that makes the bit
+/// toggleable (in its `hw_features`, [`crate::iface::set_hw_features`])
+/// has it while it is active (`ethtool -K <dev> macsec-hw-offload`). One
+/// that sets it in `features` only, fixed on (Atlantic's
+/// `aq_macsec_init`), has it whenever its ops are registered: NARF's
+/// feature set has no fixed-on driver bit, so [`set_macsec_offload`]
+/// stands for it there.
+fn netif_f_hw_macsec(real_dev: &str) -> bool {
+    crate::iface::with_features(real_dev, |e| {
+        e.driver_hw_features & NETIF_F_HW_MACSEC == 0 || e.driver_features & NETIF_F_HW_MACSEC != 0
+    })
+    .unwrap_or(false)
+}
+
+/// `macsec_check_offload`: MAC offload needs `NETIF_F_HW_MACSEC` and the
+/// lower device's `macsec_ops`; PHY offload needs `phydev->macsec_ops`,
+/// which NARF (no PHY layer) never has.
 fn macsec_check_offload(offload: OffloadKind, real_dev: &str) -> bool {
     match offload {
-        OffloadKind::Mac => macsec_offload(real_dev).is_some(),
+        OffloadKind::Mac => netif_f_hw_macsec(real_dev) && macsec_offload(real_dev).is_some(),
         _ => false,
     }
 }
@@ -511,6 +548,7 @@ fn newlink_locked(
         offload: AtomicU8::new(offload as u8),
         running: AtomicBool::new(false),
         dead: AtomicBool::new(false),
+        vids_released: AtomicBool::new(false),
         secy: IrqSafeSpinLock::new(secy),
         stats: SecyCounters::default(),
         rx_mode: IrqSafeSpinLock::new(RxMode {
@@ -542,12 +580,7 @@ fn newlink_locked(
     DEVS.lock().push(dev.clone());
     netdev_update_features(&dev);
     crate::iface::set_open_stop(&name, macsec_open_stop);
-    crate::iface::set_device_control(
-        &name,
-        Arc::new(MacsecControl {
-            ifindex: dev.ifindex,
-        }),
-    );
+    crate::iface::set_device_control(&name, Arc::new(MacsecControl { dev: dev.clone() }));
     // netif_stacked_transfer_operstate.
     crate::iface::set_link_metadata(&name, real.carrier, None, None);
     GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -566,17 +599,44 @@ fn unregister_locked(dev: &Arc<MacsecDev>) {
     crate::iface::unregister(&dev.name);
 }
 
-/// `netdev_update_features` / `macsec_fix_features`: an offloaded device
-/// passes the lower device's checksum / TSO / VLAN offloads through, a
-/// software one offers none (the stack finishes every frame before it is
-/// encrypted).
+/// `macsec_inherit_tso_max` + `netdev_update_features` /
+/// `macsec_fix_features`. The frame contract: an offloaded device takes
+/// the lower device's checksum offloads and its TSO with the lower
+/// `tso_max_size` (`netif_inherit_tso_max`; `MACSEC_OFFLOAD_FEATURES`
+/// has `NETIF_F_CSUM_MASK`, `NETIF_F_RXCSUM` and `NETIF_F_GSO_SOFTWARE`
+/// but no `NETIF_F_HW_VLAN_*_TX`, so no tag insertion); a software one has
+/// none (no `NETIF_F_CSUM_MASK`, so `netdev_fix_features` drops its TSO
+/// too, and the stack finishes every frame before it is encrypted). The
+/// driver-owned bits: `hw_features = real_dev->hw_features &
+/// MACSEC_OFFLOAD_FEATURES` (`macsec_dev_init`), `features &=
+/// real_dev->features & (MACSEC_OFFLOAD_FEATURES or MACSEC_FEATURES)`.
 fn netdev_update_features(dev: &MacsecDev) {
-    let offloads = if dev.is_offloaded() {
-        crate::iface::lookup(&dev.real_dev).map_or_else(Default::default, |r| r.offloads)
+    let Some(real) = crate::iface::lookup(&dev.real_dev) else {
+        return;
+    };
+    let offloaded = dev.is_offloaded();
+    let offloads = if offloaded {
+        crate::OffloadCapabilities {
+            vlan_insert: false,
+            ..real.offloads
+        }
     } else {
         crate::OffloadCapabilities::default()
     };
+    let (real_hw, real_active) =
+        crate::iface::with_features(&dev.real_dev, |e| (e.driver_hw_features, e.driver_features))
+            .unwrap_or((0, 0));
+    let mask = if offloaded {
+        MACSEC_OFFLOAD_FEATURES
+    } else {
+        MACSEC_FEATURES
+    };
     crate::iface::set_offloads(&dev.name, offloads);
+    let _ = crate::iface::set_hw_features(
+        &dev.name,
+        real_hw & MACSEC_OFFLOAD_FEATURES,
+        real_active & mask,
+    );
 }
 
 // ── changelink / dellink ────────────────────────────────────────────
@@ -729,10 +789,33 @@ fn common_dellink_locked(dev: &Arc<MacsecDev>) {
     if dev.running.swap(false, Ordering::AcqRel) {
         macsec_dev_stop_locked(dev);
     }
+    // The VLAN devices on this one go with it (its NETDEV_UNREGISTER),
+    // each releasing its VID, which an offloaded SecY releases on the
+    // lower device (`macsec_vlan_rx_kill_vid`). NARF drops the device from
+    // the registry before that notification, so the VIDs are released
+    // here, once.
+    release_vids(dev);
     TOKENS.lock().retain(|(_, i)| *i != dev.ifindex);
     crate::iface::unregister(&dev.name);
     if secys_on(&dev.real_dev).is_empty() {
         crate::iface::netdev_rx_handler_unregister(&dev.real_dev);
+    }
+}
+
+/// The VLAN ids registered on a MACsec device leave its lower device
+/// (`macsec_vlan_rx_kill_vid` for each, while still offloaded).
+fn release_vids(dev: &MacsecDev) {
+    if dev.is_offloaded() && !dev.vids_released.swap(true, Ordering::AcqRel) {
+        for (proto, vid) in crate::iface::vlan_vids(&dev.name) {
+            let bit = if proto == crate::iface::ETH_P_8021Q {
+                NETIF_F_HW_VLAN_CTAG_FILTER
+            } else {
+                NETIF_F_HW_VLAN_STAG_FILTER
+            };
+            if crate::iface::active_features(&dev.name).is_some_and(|a| a & bit != 0) {
+                let _ = crate::iface::vlan_vid_del(&dev.real_dev, proto, vid);
+            }
+        }
     }
 }
 
@@ -828,6 +911,7 @@ fn macsec_notify(event: u32, info: &crate::netdev_notifier::NetdevNotifierInfo<'
                 }
             }
         }
+        // `macsec_inherit_tso_max` + `netdev_update_features`.
         nn::NETDEV_FEAT_CHANGE => {
             for d in secys_on(&real.name) {
                 netdev_update_features(&d);
@@ -979,14 +1063,24 @@ fn macsec_dev_stop_locked(dev: &Arc<MacsecDev>) {
 
 /// The device-control hook: `macsec_change_mtu`,
 /// `macsec_set_mac_address`, `macsec_dev_change_rx_flags` and
-/// `macsec_dev_set_rx_mode`, by what changed.
+/// `macsec_dev_set_rx_mode`, by what changed; and the `net_device_ops`
+/// the core calls through [`crate::nic::NicControl`]: `macsec_fix_features`,
+/// `macsec_vlan_rx_add_vid` / `macsec_vlan_rx_kill_vid`. It holds the
+/// device (`netdev_priv`), which outlives its place in the core's list
+/// for as long as the netdev does.
 #[derive(Debug)]
 struct MacsecControl {
-    ifindex: u32,
+    dev: Arc<MacsecDev>,
 }
 impl crate::iface::DeviceControl for MacsecControl {
+    fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
+        Some(self)
+    }
     fn configure(&self, c: &crate::iface::DeviceConfig) -> core::result::Result<(), i32> {
-        let dev = by_ifindex(self.ifindex).ok_or(ENODEV)?;
+        if self.dev.dead.load(Ordering::Acquire) {
+            return Err(ENODEV);
+        }
+        let dev = self.dev.clone();
         let _rtnl = rtnl_lock();
         let (mtu, mac, promisc, allmulti) = {
             let m = dev.rx_mode.lock();
@@ -1025,6 +1119,76 @@ impl crate::iface::DeviceControl for MacsecControl {
         }
         Ok(())
     }
+}
+
+// Full `netdev_features_t` bits `macsec_fix_features` keeps besides the
+// lower device's: `NETIF_F_GSO_SOFTWARE` (TSO, TSO_ECN, TSO_MANGLEID,
+// TSO6, GSO_SCTP, GSO_UDP_L4, GSO_FRAGLIST, GSO_ACCECN) and
+// `NETIF_F_SOFT_FEATURES` (GSO, GRO); and what `MACSEC_OFFLOAD_FEATURES`
+// adds in the frame-contract bits (`NETIF_F_CSUM_MASK`, `NETIF_F_RXCSUM`).
+const NETIF_F_GSO_SOFTWARE: u64 =
+    (1 << 16) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 30) | (1 << 33) | (1 << 34) | (1 << 35);
+const NETIF_F_SOFT_FEATURES: u64 = (1 << 11) | (1 << 14);
+const NETIF_F_CSUM_MASK: u64 = (1 << 1) | (1 << 3) | (1 << 4);
+const NETIF_F_RXCSUM: u64 = 1 << 40;
+
+impl crate::nic::NicControl for MacsecControl {
+    /// `macsec_fix_features`: `features &= (real_dev->features & mask) |
+    /// NETIF_F_GSO_SOFTWARE | NETIF_F_SOFT_FEATURES`, `mask` being
+    /// `MACSEC_OFFLOAD_FEATURES` for an offloaded SecY, else
+    /// `MACSEC_FEATURES`.
+    fn fix_features(&self, features: u64) -> u64 {
+        let real = crate::iface::active_features(&self.dev.real_dev).unwrap_or(0);
+        let mask = if self.dev.is_offloaded() {
+            MACSEC_OFFLOAD_FEATURES
+                | NETIF_F_GSO_SOFTWARE
+                | NETIF_F_SOFT_FEATURES
+                | NETIF_F_CSUM_MASK
+                | NETIF_F_RXCSUM
+        } else {
+            MACSEC_FEATURES
+        };
+        features & ((real & mask) | NETIF_F_GSO_SOFTWARE | NETIF_F_SOFT_FEATURES)
+    }
+    /// `macsec_vlan_rx_add_vid`: an offloaded SecY registers the VID on
+    /// the lower device (`vlan_vid_add(macsec->real_dev, ...)`); a
+    /// software one has nothing to do.
+    fn vlan_rx_add_vid(&self, proto: u16, vid: u16) -> Result<()> {
+        if !self.dev.is_offloaded() {
+            return Ok(());
+        }
+        if self.dev.dead.load(Ordering::Acquire) {
+            return Err(ENODEV);
+        }
+        crate::iface::vlan_vid_add(&self.dev.real_dev, proto, vid)
+    }
+    /// `macsec_vlan_rx_kill_vid`.
+    fn vlan_rx_kill_vid(&self, proto: u16, vid: u16) -> Result<()> {
+        if !self.dev.is_offloaded() || self.dev.vids_released.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _ = crate::iface::vlan_vid_del(&self.dev.real_dev, proto, vid);
+        Ok(())
+    }
+}
+
+/// `vlan_get_rx_{c,s}tag_filter_info(dev)` (`push`) /
+/// `vlan_drop_rx_{c,s}tag_filter_info(dev)` on the MACsec device: the
+/// NETDEV_{C,S}VLAN_FILTER_{PUSH,DROP}_INFO notification, whose
+/// `vlan_filter_push_vids` / `vlan_filter_drop_vids` hand every VID
+/// registered on `dev` through `vlan_add_rx_filter_info` /
+/// `vlan_kill_rx_filter_info`, which do nothing while `dev` does not
+/// filter `proto` (`vlan_hw_filter_capable`).
+fn vlan_filter_info(dev: &MacsecDev, proto: u16, push: bool) -> Result<()> {
+    let bit = if proto == crate::iface::ETH_P_8021Q {
+        NETIF_F_HW_VLAN_CTAG_FILTER
+    } else {
+        NETIF_F_HW_VLAN_STAG_FILTER
+    };
+    if !crate::iface::active_features(&dev.name).is_some_and(|a| a & bit != 0) {
+        return Ok(());
+    }
+    crate::iface::vlan_filter_sync(&dev.name, proto, push)
 }
 
 /// `macsec_change_mtu`: -ERANGE past the lower MTU minus the ICV and the
@@ -1150,7 +1314,29 @@ fn macsec_update_offload(dev: &Arc<MacsecDev>, offload: OffloadKind) -> Result<(
             ops.add_secy(ctx)
         }
     })?;
+    // "Remove VLAN filters when disabling offload."
+    if offload == OffloadKind::Off {
+        let _ = vlan_filter_info(dev, crate::iface::ETH_P_8021Q, false);
+        let _ = vlan_filter_info(dev, crate::iface::ETH_P_8021AD, false);
+    }
     dev.offload.store(offload as u8, Ordering::Release);
+    // "Add VLAN filters when enabling offload."
+    if prev == OffloadKind::Off {
+        let pushed = vlan_filter_info(dev, crate::iface::ETH_P_8021Q, true).and_then(|()| {
+            vlan_filter_info(dev, crate::iface::ETH_P_8021AD, true).inspect_err(|_| {
+                let _ = vlan_filter_info(dev, crate::iface::ETH_P_8021Q, false);
+            })
+        });
+        if let Err(e) = pushed {
+            // rollback_offload: `mdo_del_secy` with the new mode's ops.
+            dev.offload.store(prev as u8, Ordering::Release);
+            let _ = offload_call(dev, target, &secy, None, SaContext::default(), |ctx| {
+                ops.del_secy(ctx)
+            });
+            return Err(e);
+        }
+    }
+    // `macsec_inherit_tso_max` + `netdev_update_features`.
     netdev_update_features(dev);
     Ok(())
 }
