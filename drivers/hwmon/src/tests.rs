@@ -1161,6 +1161,78 @@ kernel_test_in!("drivers/hwmon/jc42", smoke_jc42_temp_decode);
 
 // ── dell_smm ──────────────────────────────────────────────────────────
 
+// ── Late registration / unregister (hwmon_device_register_with_info) ──
+
+/// Linux `hwmon_device_register_with_info` works whenever a driver calls
+/// it and `hwmon_device_unregister` removes the class device and frees
+/// its `hwmon_ida` id (`ida_alloc` hands out the lowest free id). A device
+/// registered after the bridge ran gets `hwmon<id>` at once; an
+/// unregistered one loses its node, its registry entry and the snapshot
+/// registered with it, and its number is reused.
+fn smoke_bridge_late_registration_and_unregister() -> TestResult {
+    use crate::registry::{self, HwmonId, RegisteredSensor};
+    use alloc::sync::Arc;
+    narf_filesystem::sysfs::__reset_for_test();
+    registry::__reset_devices_for_test();
+    let dev = |name: &'static str| {
+        Arc::new(FakeTempDevice {
+            name,
+            tdie: Some(41_000),
+            tpackage: None,
+        })
+    };
+    let node = |n: &str| {
+        narf_filesystem::sysfs::sysfs_root()
+            .get_child("class")
+            .and_then(|c| c.get_child("hwmon"))
+            .and_then(|h| h.get_child(n))
+    };
+    let early = registry::register_device(dev("early"));
+    if early != HwmonId(0) || node("hwmon0").is_some() {
+        return TestResult::Fail("registration before the bridge published a node");
+    }
+    crate::sysfs_bridge::populate_hwmon_class();
+    let late = registry::hwmon_device_register_with_info(
+        RegisteredSensor {
+            name: "late",
+            description: "late",
+            bus_loc: "",
+        },
+        dev("late"),
+    );
+    match node("hwmon1") {
+        Some(k)
+            if late == HwmonId(1)
+                && k.attr_show("name").as_deref() == Some("late\n")
+                && k.attr_show("temp1_input").as_deref() == Some("41000\n") => {}
+        _ => return TestResult::Fail("late registration got no hwmon1 node"),
+    }
+    let snapshots = registry::count();
+    if !registry::unregister_device(late)
+        || node("hwmon1").is_some()
+        || registry::device_count() != 1
+        || registry::count() != snapshots - 1
+        || registry::unregister_device(late)
+    {
+        return TestResult::Fail("unregister left the device, its node or its snapshot");
+    }
+    if !registry::unregister_device(early) || node("hwmon0").is_some() {
+        return TestResult::Fail("unregister of a bridge-published device left hwmon0");
+    }
+    // ida_alloc: the freed id 0 comes back first.
+    let again = registry::register_device(dev("again"));
+    let reused = node("hwmon0").and_then(|k| k.attr_show("name"));
+    registry::__reset_devices_for_test();
+    if again != HwmonId(0) || reused.as_deref() != Some("again\n") {
+        return TestResult::Fail("freed hwmon id not reused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/hwmon/bridge",
+    smoke_bridge_late_registration_and_unregister
+);
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod dell_smm_tests {
     use crate::dell_smm::{DellSmm, SMM_MOCK};

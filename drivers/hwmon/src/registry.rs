@@ -6,19 +6,23 @@
 //!    diagnostics (name / description / bus_loc).  Drivers push here during
 //!    `Stage::Subsys` probe.
 //!
-//! 2. [`DEVICE_REGISTRY`] — live `Arc<dyn HwmonDevice>` objects.  Drivers
-//!    push here alongside the snapshot so the sysfs bridge (Stage::Late)
-//!    can manufacture `AttrShow` closures that call through to live hardware.
+//! 2. [`DEVICE_REGISTRY`] — live `Arc<dyn HwmonDevice>` objects, each with
+//!    its [`HwmonId`] (Linux `hwmon_ida`: the lowest free id, the `N` of
+//!    `/sys/class/hwmon/hwmon<N>`). The sysfs bridge (Stage::Late) publishes
+//!    every device registered before it ran; a device registered after
+//!    that is published by [`register_device`] itself, and
+//!    [`unregister_device`] removes the device, its node and its id, as
+//!    Linux `hwmon_device_register_with_info` / `hwmon_device_unregister`
+//!    do at any time.
 //!
-//! Thread-safety: registration happens at Stage::Subsys (single-threaded
-//! kernel init), reads can occur from any context after that.
-//! `IrqSafeSpinLock<Vec<_>>` is the simplest correct approach; the
-//! vectors are small (< 16 entries on a typical laptop).
+//! Thread-safety: `IrqSafeSpinLock<Vec<_>>` (the vectors are small, < 16
+//! entries on a typical laptop). No lock is held across sysfs work.
 
 extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Maximum number of sensor label strings per device kept in the
@@ -37,21 +41,85 @@ pub struct RegisteredSensor {
     pub bus_loc: &'static str,
 }
 
-static REGISTRY: IrqSafeSpinLock<Vec<RegisteredSensor>> = IrqSafeSpinLock::new(Vec::new());
+/// A registered device's id (Linux `hwmon_ida`): the `N` of
+/// `/sys/class/hwmon/hwmon<N>`, freed by [`unregister_device`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HwmonId(pub u32);
 
-static DEVICE_REGISTRY: IrqSafeSpinLock<Vec<Arc<dyn crate::HwmonDevice + Send + Sync>>> =
+type Device = Arc<dyn crate::HwmonDevice + Send + Sync>;
+
+/// Snapshots, tagged with the device id when registered together with
+/// one ([`hwmon_device_register_with_info`]).
+static REGISTRY: IrqSafeSpinLock<Vec<(Option<HwmonId>, RegisteredSensor)>> =
     IrqSafeSpinLock::new(Vec::new());
+
+static DEVICE_REGISTRY: IrqSafeSpinLock<Vec<(HwmonId, Device)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The sysfs bridge has run: later registrations publish themselves.
+static BRIDGE_READY: AtomicBool = AtomicBool::new(false);
 
 /// Register a hwmon device snapshot. Called from driver probe paths.
 pub fn register(sensor: RegisteredSensor) {
-    REGISTRY.lock().push(sensor);
+    REGISTRY.lock().push((None, sensor));
 }
 
-/// Register a live hwmon device object. Called from driver probe paths
-/// alongside `register()` so the sysfs bridge can attach `AttrShow`
-/// closures that call through to the driver.
-pub fn register_device(dev: Arc<dyn crate::HwmonDevice + Send + Sync>) {
-    DEVICE_REGISTRY.lock().push(dev);
+/// Register a live hwmon device object (Linux
+/// `hwmon_device_register_with_info`): it gets the lowest free id; once
+/// the sysfs bridge has run, its `/sys/class/hwmon/hwmon<id>` node is
+/// created here.
+pub fn register_device(dev: Arc<dyn crate::HwmonDevice + Send + Sync>) -> HwmonId {
+    let id = {
+        let mut g = DEVICE_REGISTRY.lock();
+        let id = (0u32..)
+            .find(|n| !g.iter().any(|(id, _)| id.0 == *n))
+            .unwrap_or(u32::MAX);
+        g.push((HwmonId(id), dev.clone()));
+        HwmonId(id)
+    };
+    // Pairs with `mark_bridge_ready`: either the bridge's snapshot
+    // includes this device or this call sees the flag.
+    if BRIDGE_READY.load(Ordering::SeqCst) {
+        crate::sysfs_bridge::publish_device(id, dev);
+    }
+    id
+}
+
+/// [`register`] + [`register_device`] under one id, so
+/// [`unregister_device`] removes the snapshot too (Linux
+/// `hwmon_device_register_with_info(dev, name, ...)`: the name belongs
+/// to the hwmon device).
+pub fn hwmon_device_register_with_info(
+    sensor: RegisteredSensor,
+    dev: Arc<dyn crate::HwmonDevice + Send + Sync>,
+) -> HwmonId {
+    let id = register_device(dev);
+    REGISTRY.lock().push((Some(id), sensor));
+    id
+}
+
+/// Linux `hwmon_device_unregister`: drop the device and the snapshot
+/// registered with it, remove `/sys/class/hwmon/hwmon<id>` if the bridge
+/// published it, and free the id. `false` for an unknown id.
+pub fn unregister_device(id: HwmonId) -> bool {
+    let removed = {
+        let mut g = DEVICE_REGISTRY.lock();
+        let before = g.len();
+        g.retain(|(i, _)| *i != id);
+        g.len() != before
+    };
+    if !removed {
+        return false;
+    }
+    REGISTRY.lock().retain(|(i, _)| *i != Some(id));
+    if BRIDGE_READY.load(Ordering::SeqCst) {
+        crate::sysfs_bridge::unpublish_device(id);
+    }
+    true
+}
+
+/// The bridge is about to publish the registry (`populate_hwmon_class`).
+pub(crate) fn mark_bridge_ready() {
+    BRIDGE_READY.store(true, Ordering::SeqCst);
 }
 
 /// Returns a snapshot of all registered hwmon devices. The returned
@@ -63,7 +131,7 @@ pub fn sensors() -> Vec<RegisteredSensor> {
     // reconstruct the entries manually.
     let g = REGISTRY.lock();
     g.iter()
-        .map(|s| RegisteredSensor {
+        .map(|(_, s)| RegisteredSensor {
             name: s.name,
             description: s.description,
             bus_loc: s.bus_loc,
@@ -71,11 +139,20 @@ pub fn sensors() -> Vec<RegisteredSensor> {
         .collect()
 }
 
-/// Returns clones of all live device Arcs.
+/// Returns clones of all live device Arcs, in registration order.
 ///
 /// The registry lock is held only for the duration of the clone.
 /// Used by the sysfs bridge (Stage::Late) to build `AttrShow` closures.
 pub fn devices() -> Vec<Arc<dyn crate::HwmonDevice + Send + Sync>> {
+    DEVICE_REGISTRY
+        .lock()
+        .iter()
+        .map(|(_, d)| d.clone())
+        .collect()
+}
+
+/// Every live device with its id, in registration order.
+pub fn devices_with_ids() -> Vec<(HwmonId, Arc<dyn crate::HwmonDevice + Send + Sync>)> {
     DEVICE_REGISTRY.lock().clone()
 }
 
@@ -89,9 +166,11 @@ pub fn device_count() -> usize {
     DEVICE_REGISTRY.lock().len()
 }
 
-/// Clear both device registries. TEST USE ONLY.
+/// Clear both device registries and forget that the bridge ran (the next
+/// registrations wait for `populate_hwmon_class` again). TEST USE ONLY.
 #[doc(hidden)]
 pub fn __reset_devices_for_test() {
     REGISTRY.lock().clear();
     DEVICE_REGISTRY.lock().clear();
+    BRIDGE_READY.store(false, Ordering::SeqCst);
 }

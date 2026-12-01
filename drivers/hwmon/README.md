@@ -36,7 +36,11 @@ The drivers probe through NARF's driver and bus machinery rather than appearing
 by magic: hwmon registers its probes as `Stage::Subsys` initcalls (PCI for
 k10temp, ISA/Super-I/O port probes for nct6775 and it87, MSR and SMM paths for
 the x86-only CPU and platform drivers), and the sysfs bridge runs as a later
-stage once every driver has had its chance to probe. Several drivers are
+stage once every driver has had its chance to probe. A device registered
+after that (a NIC's sensors, a hot-plugged function) gets its
+`/sys/class/hwmon/hwmon<N>` node at registration, and
+`registry::unregister_device` removes it, as Linux
+`hwmon_device_register_with_info` / `hwmon_device_unregister` do. Several drivers are
 compiled only for `x86_64`, matching where the hardware exists. Firmware
 discovery leans on SMBIOS and AML (ACPI) to identify platform-specific
 controllers.
