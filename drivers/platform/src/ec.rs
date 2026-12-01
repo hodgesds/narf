@@ -559,7 +559,9 @@ fn handle_gpe(gpe_num: u32) {
     } else {
         narf_aml::eval::evaluate_method(&e_path, &[]).is_ok()
     };
-    if !l_ok && !e_ok {
+    // No method: ACPICA's implicit notify (Notify(dev, 2) to the devices
+    // whose _PRW names this GPE) claims it; otherwise it is unclaimed.
+    if !l_ok && !e_ok && !narf_power::acpi_device_pm::acpi_ev_implicit_notify(gpe_num) {
         notify(PlatformEvent::UnclaimedGpe(gpe_num));
     }
 }
