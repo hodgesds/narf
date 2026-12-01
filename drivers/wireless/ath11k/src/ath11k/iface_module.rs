@@ -37,8 +37,14 @@
 //! - **power save** — nl80211 `SET_POWER_SAVE` arrives as the host's
 //!   `SET_POWER_SAVE` and runs the MAC's `set_power_save`.
 //!
+//! - **userspace supplicant** — a `CONNECT` with `SECURITY_EXTERNAL`
+//!   associates without the in-driver handshake; wpa_supplicant's keys,
+//!   port authorization and EAPOL arrive as `ADD_KEY` / `DEL_KEY` /
+//!   `SET_AUTHORIZED` / `CONTROL_PORT_TX` and received EAPOL goes back as
+//!   `CONTROL_PORT_RX` (or up the netdev), so WPA2/WPA3-Enterprise works.
+//!
 //! Not carried yet (built-in only): AP/P2P/monitor, WoW, checksum offload
-//! and the userspace SME.
+//! and the frame-level userspace MLME (AUTHENTICATE/ASSOCIATE).
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -121,12 +127,37 @@ mod wifi {
     pub const FLAG_REPORTS_DISCONNECT: u8 = 0x04;
     pub const FLAG_SCAN_RANDOM_MAC: u8 = 0x08;
     pub const FLAG_POWER_SAVE: u8 = 0x10;
+    pub const FLAG_EXTERNAL_SME: u8 = 0x20;
     pub const EVENT_SET_POWER_SAVE: u32 = 0x07;
+    pub const EVENT_ADD_KEY: u32 = 0x08;
+    pub const EVENT_DEL_KEY: u32 = 0x09;
+    pub const EVENT_SET_AUTHORIZED: u32 = 0x0a;
+    pub const EVENT_CONTROL_PORT_TX: u32 = 0x0b;
+    pub const OP_CONTROL_PORT_RX: u32 = 0x06;
+    pub const SECURITY_EXTERNAL: u8 = 3;
     pub const SECURITY_OPEN: u8 = 0;
     pub const SECURITY_PSK: u8 = 1;
     pub const SECURITY_SAE: u8 = 2;
     /// IEEE 802.11 status: unspecified failure.
     pub const STATUS_UNSPECIFIED_FAILURE: u16 = 1;
+}
+
+/// A userspace-supplicant operation, queued by its event and applied in
+/// order by the runtime loop (the built-in netdev's `ExtOp`, station
+/// subset).
+enum ExtOp {
+    AddKey(narf_wireless::KeyParams),
+    DelKey {
+        idx: u8,
+        pairwise: bool,
+    },
+    Authorize(bool),
+    /// A control-port 802.3 frame; `no_encrypt` =
+    /// `IEEE80211_TX_INTFL_DONT_ENCRYPT`.
+    Tx {
+        eth: Vec<u8>,
+        no_encrypt: bool,
+    },
 }
 
 /// Frames the TX pump hands the TXQs per runtime step (`NAPI_POLL_WEIGHT`).
@@ -166,6 +197,13 @@ pub struct ModuleNetdev {
     /// `wdev->ps` as nl80211 last set it (`SET_POWER_SAVE`); on by default
     /// (`WIPHY_FLAG_PS_ON_BY_DEFAULT`). A rebuilt MAC starts from it.
     power_save: AtomicBool,
+    /// The userspace supplicant's keys and control port, for the
+    /// synchronous checks of its `ADD_KEY` / `DEL_KEY` / `SET_AUTHORIZED`
+    /// / `CONTROL_PORT_TX` events.
+    sme: IrqSafeSpinLock<super::ko_policy::ext_sme::StationSme>,
+    /// Those operations, applied in order by the runtime loop (the
+    /// built-in netdev's `ext_ops`).
+    ext_ops: IrqSafeSpinLock<VecDeque<ExtOp>>,
     /// The last scan's networks and when it completed (monotonic ms), for
     /// a `CONNECT` without a BSSID.
     last_scan: IrqSafeSpinLock<(Vec<BssInfo>, u64)>,
@@ -247,8 +285,11 @@ impl ModuleNetdev {
         platform::diag::set_wifi_stage(platform::diag::WifiStage::Connected);
     }
 
-    /// Carrier off (`ieee80211_set_disassoc`), reporting why.
+    /// Carrier off (`ieee80211_set_disassoc`), reporting why. The
+    /// association's keys and queued key/port operations go with it.
     fn link_down(&self, why: Option<Disconnect>) {
+        self.ext_ops.lock().clear();
+        self.sme.lock().reset(None);
         let was = self.up.swap(false, Ordering::AcqRel);
         self.bssid.store(0, Ordering::Release);
         self.frequency.store(0, Ordering::Release);
@@ -333,13 +374,12 @@ impl ModuleNetdev {
         result
     }
 
-    /// Associate with the in-driver SME (the built-in `associate_from`
-    /// with a kernel origin): WPA2-PSK from a PMK or WPA3-SAE from a
-    /// password run inside the driver.
+    /// Associate (the built-in `associate_from`): WPA2-PSK from a PMK or
+    /// WPA3-SAE from a password run inside the driver, or — for a userspace
+    /// supplicant (`SecurityConfig::External`, 802.1X / FT / OWE) — the
+    /// association alone, with the port closed until userspace authorizes
+    /// it and its keys arriving as `ADD_KEY` (cfg80211 SME + mac80211).
     pub async fn associate_kernel(&self, req: AssociateRequest) -> Result<(), WirelessError> {
-        if matches!(req.security, SecurityConfig::External(_)) {
-            return Err(WirelessError::NotSupported);
-        }
         if self.shared.is_dead() || self.dead.load(Ordering::Acquire) {
             return Err(WirelessError::HardwareError);
         }
@@ -353,6 +393,13 @@ impl ModuleNetdev {
         else {
             return Err(WirelessError::Busy);
         };
+        // A new association has no keys; its control port is what this
+        // CONNECT configured (`cfg80211_crypto_settings`).
+        self.ext_ops.lock().clear();
+        self.sme.lock().reset(match &req.security {
+            SecurityConfig::External(ext) => Some(ext.control_port),
+            _ => None,
+        });
         let result = m.associate(&req).await;
         let bssid = m.connected_bssid();
         drop(m);
@@ -476,6 +523,56 @@ impl ModuleNetdev {
         n
     }
 
+    /// The userspace supplicant's queued operations, in order (the
+    /// built-in `run_ext_ops`, station subset): keys, port authorization
+    /// and control-port frames, built and protected by the key state at
+    /// this point.
+    async fn run_ext_ops(&self, m: &mut PciMac) {
+        loop {
+            let Some(op) = self.ext_ops.lock().pop_front() else {
+                return;
+            };
+            match op {
+                ExtOp::AddKey(k) => {
+                    let _ = m.ext_add_key(&k).await;
+                }
+                ExtOp::DelKey { idx, pairwise } => {
+                    let _ = m.ext_del_key(idx, pairwise).await;
+                }
+                ExtOp::Authorize(on) => {
+                    let _ = m.ext_set_authorized(on).await;
+                }
+                ExtOp::Tx { eth, no_encrypt } => {
+                    let _ = self
+                        .shared
+                        .tx_control_port_for(self.vdev_id, eth, no_encrypt)
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Received control-port frames: to nl80211's connection owner through
+    /// the host (`cfg80211_rx_control_port`), or up the netdev (PF_PACKET
+    /// on ETH_P_PAE) — the built-in `deliver_control_port`.
+    fn deliver_control_port(&self, frames: Vec<super::mac::ext::ControlPortRx>) {
+        let mut up = Vec::new();
+        for f in frames {
+            if f.over_nl80211 {
+                if let Some(rec) =
+                    super::ko_policy::ext_sme::encode_control_port_rx(&f.eth, f.decrypted)
+                {
+                    let _ = self.report(wifi::OP_CONTROL_PORT_RX, &rec);
+                }
+            } else {
+                up.push((f.eth, false));
+            }
+        }
+        if !up.is_empty() {
+            self.deliver(up);
+        }
+    }
+
     /// One pass of the runtime loop (the built-in `service_once`, station
     /// subset): RX delivery, firmware notices, MAC housekeeping, link loss.
     pub async fn service_once(&self) -> usize {
@@ -492,7 +589,12 @@ impl ModuleNetdev {
             return n;
         }
         if let Some(mut m) = self.mac.try_lock() {
+            self.run_ext_ops(&mut m).await;
             let loss = m.poll().await;
+            let ctrl = m.take_control_port_rx();
+            if !ctrl.is_empty() {
+                self.deliver_control_port(ctrl);
+            }
             let linked = m.connected_bssid();
             let scan_idle = m.scan_state() == super::mac::ScanState::Idle;
             let why = if linked.is_none() {
@@ -915,6 +1017,58 @@ extern "C" fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
         // `ieee80211_recalc_ps_vif` (BSS_CHANGED_PS →
         // `ath11k_mac_vif_setup_ps`): the MAC applies it once associated
         // and authorized, and turns it off at once.
+        wifi::EVENT_ADD_KEY => {
+            let Some(key) = super::ko_policy::ext_sme::decode_add_key(&bytes) else {
+                return -22;
+            };
+            let ap = dev.connected();
+            if let Err(errno) = dev.sme.lock().add_key(ap, &key) {
+                return -errno;
+            }
+            dev.ext_ops.lock().push_back(ExtOp::AddKey(key));
+            0
+        }
+        wifi::EVENT_DEL_KEY => {
+            let Some((idx, pairwise, peer)) = super::ko_policy::ext_sme::decode_del_key(&bytes)
+            else {
+                return -22;
+            };
+            let ap = dev.connected();
+            if let Err(errno) = dev.sme.lock().del_key(ap, idx, pairwise, peer) {
+                return -errno;
+            }
+            dev.ext_ops
+                .lock()
+                .push_back(ExtOp::DelKey { idx, pairwise });
+            0
+        }
+        wifi::EVENT_SET_AUTHORIZED => {
+            let Some((peer, on)) = super::ko_policy::ext_sme::decode_authorized(&bytes) else {
+                return -22;
+            };
+            if let Err(errno) = dev.sme.lock().authorize(dev.connected(), peer) {
+                return -errno;
+            }
+            dev.ext_ops.lock().push_back(ExtOp::Authorize(on));
+            0
+        }
+        wifi::EVENT_CONTROL_PORT_TX => {
+            let Some((dest, proto, no_encrypt, pdu)) =
+                super::ko_policy::ext_sme::decode_control_port_tx(&bytes)
+            else {
+                return -22;
+            };
+            if let Err(errno) = dev.sme.lock().control_port_tx(proto) {
+                return -errno;
+            }
+            let mut eth = Vec::with_capacity(14 + pdu.len());
+            eth.extend_from_slice(&dest);
+            eth.extend_from_slice(&dev.mac_addr);
+            eth.extend_from_slice(&proto.to_be_bytes());
+            eth.extend_from_slice(pdu);
+            dev.ext_ops.lock().push_back(ExtOp::Tx { eth, no_encrypt });
+            0
+        }
         wifi::EVENT_SET_POWER_SAVE => {
             let Some(&enabled) = bytes.first() else {
                 return -22;
@@ -1029,6 +1183,9 @@ fn decode_connect(b: &[u8]) -> Option<AssociateRequest> {
         wifi::SECURITY_SAE => SecurityConfig::Wpa3 {
             password: secret.to_vec(),
         },
+        wifi::SECURITY_EXTERNAL => {
+            SecurityConfig::External(super::ko_policy::ext_sme::decode_external_security(secret)?)
+        }
         _ => return None,
     };
     Some(AssociateRequest {
@@ -1102,10 +1259,13 @@ fn encode_register_wiphy(ifindex: u32, mac_addr: [u8; 6], m: &PciMac) -> Vec<u8>
     // `ath11k_mac_register` sets SUPPORTS_PS / SUPPORTS_DYNAMIC_PS
     // (mac.c:10508-10509); station power save itself is gated on
     // `supports_sta_ps`, true for WCN6855.
+    // The userspace supplicant path the built-in netdev carries through
+    // `mac/ext.rs` (`supports_external_supplicant`).
     let mut flags = wifi::FLAG_PSK_OFFLOAD
         | wifi::FLAG_SAE_OFFLOAD
         | wifi::FLAG_REPORTS_DISCONNECT
-        | wifi::FLAG_POWER_SAVE;
+        | wifi::FLAG_POWER_SAVE
+        | wifi::FLAG_EXTERNAL_SME;
     // `ath11k_mac_register`: NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR when the
     // firmware has WMI_TLV_SERVICE_SPOOF_MAC_SUPPORT.
     if m.supports_scan_random_mac() {
@@ -1189,6 +1349,8 @@ pub fn register_pci_module(
         tx_bell: super::ko_policy::Doorbell::new(),
         scan_abort: super::ko_policy::Doorbell::new(),
         power_save: AtomicBool::new(true),
+        sme: IrqSafeSpinLock::new(super::ko_policy::ext_sme::StationSme::default()),
+        ext_ops: IrqSafeSpinLock::new(VecDeque::new()),
         last_scan: IrqSafeSpinLock::new((Vec::new(), 0)),
     });
     let rc = dev.report(wifi::OP_REGISTER_WIPHY, &wiphy);

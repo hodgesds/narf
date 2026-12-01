@@ -1615,9 +1615,23 @@ copy-mode host services").
   `DISCONNECTED`; an unsolicited disconnect is reported through
   `nl80211::notify_disconnect`. Close reports the disconnect and the
   interface removal and unpublishes the shell.
-- **Not carried (version 2).** A userspace SME (`SecurityConfig::External`:
-  AUTHENTICATE/ASSOCIATE, control-port EAPOL, key installation) is refused;
-  so are AP/P2P/monitor roles and station statistics. Those are a later
+- **Userspace supplicant.** A module that sets `FLAG_EXTERNAL_SME` (0x20)
+  takes a `CONNECT` with `SECURITY_EXTERNAL` (3). Its secret is
+  `use_mfp | privacy | control_port | no_encrypt | over_nl80211 |
+  no_preauth | ethertype u16`, and its IEs are userspace's. The shell
+  reports `supports_external_supplicant`, so nl80211 offers NEW_KEY,
+  DEL_KEY, SET_STATION, CONTROL_PORT_FRAME and
+  `CONTROL_PORT_OVER_NL80211`. These reach the module as events:
+  `ADD_KEY` 0x08, `DEL_KEY` 0x09, `SET_AUTHORIZED` 0x0a and
+  `CONTROL_PORT_TX` 0x0b. The callback's return is the synchronous
+  mac80211 errno; the module applies the operation in order. Received
+  EAPOL comes back as `CONTROL_PORT_RX` (opcode 0x06), passed on with
+  `nl80211::rx_control_port`. This is the cfg80211 SME + mac80211 split
+  for a connect-based driver: WPA2/WPA3-Enterprise, FT and OWE run in
+  wpa_supplicant.
+- **Not carried (version 2).** The frame-level userspace MLME
+  (AUTHENTICATE/ASSOCIATE) is refused; so are AP/P2P/monitor roles and
+  station statistics. Those are a later
   protocol version. Station power save is carried for a module that sets
   `FLAG_POWER_SAVE` (0x10). For it, nl80211 `SET/GET_POWER_SAVE` work with
   the default on, and a change arrives as `SET_POWER_SAVE` (event 0x07,
@@ -1879,7 +1893,8 @@ feature off).
   - The netif bridge names the netdev `wlan%d`.
   - `REGISTER_WIPHY` (§4.1) advertises the radio's enabled channels,
     HT/VHT/HE, eight cipher suites and `PSK_OFFLOAD | SAE_OFFLOAD |
-    REPORTS_DISCONNECT`.
+    REPORTS_DISCONNECT | POWER_SAVE | EXTERNAL_SME`, plus
+    `SCAN_RANDOM_MAC` when the firmware has spoofed-MAC scans.
   - The station subset runs over the same `Shared` runtime and `Mac` the
     built-in netdev drives:
     - scan, with the radio-wide scan lease. It carries the host's
@@ -1897,6 +1912,13 @@ feature off).
       wins (LINUX-GAP: cfg80211 takes the first).
     - disconnect;
     - link-loss reports from the MAC poll;
+    - userspace supplicant: `FLAG_EXTERNAL_SME`. A `SECURITY_EXTERNAL`
+      connect associates with the in-driver handshake off. The key,
+      authorization and control-port events are checked as the built-in
+      netdev checks them (`ko_policy::ext_sme::StationSme`) and applied in
+      order by the runtime loop (`Mac::ext_add_key` / `ext_del_key` /
+      `ext_set_authorized`, `tx_control_port_for`). Received EAPOL goes to
+      the host or up the netdev, per `over_nl80211`;
     - power save: `FLAG_POWER_SAVE`, with `SET_POWER_SAVE` running the
       MAC's `set_power_save` (`ieee80211_set_power_mgmt`). A MAC rebuilt
       by recovery or resume starts from the last setting.
@@ -1942,7 +1964,7 @@ feature off).
   - AP, P2P and monitor roles, and virtual interfaces.
   - WoW (suspend always takes the cold cycle).
   - Checksum offload.
-  - The userspace SME (`SecurityConfig::External`).
+  - The frame-level userspace MLME (AUTHENTICATE/ASSOCIATE).
 - **Proof.** `modules/e2e/ath11k` loads the real `.ko` on both
   architectures. It checks that the relocations resolve, init runs, the
   parameters are declared and a load argument applies, exactly the WCN6855

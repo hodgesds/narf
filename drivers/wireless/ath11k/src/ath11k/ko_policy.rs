@@ -347,3 +347,207 @@ pub fn select_bss(
         .max_by_key(|b| b.rssi)
         .map(|b| (b.bssid, b.frequency_mhz))
 }
+
+/// The userspace-supplicant (`SecurityConfig::External`) half of the WIFI
+/// host's `FLAG_EXTERNAL_SME` (`wireless/src/module_host.rs`): the event
+/// records and the synchronous checks the built-in netdev makes before it
+/// queues a key, port or control-port operation (mac80211's errors before
+/// `drv_set_key` / `sta_info_move_state` / `ieee80211_tx_control_port`).
+/// Errnos are positive, as the runtime reports them.
+pub mod ext_sme {
+    use narf_wireless::{ControlPort, ExternalSecurity, KeyParams};
+
+    const ENOENT: i32 = 2;
+    const EINVAL: i32 = 22;
+    const EOPNOTSUPP: i32 = 95;
+
+    fn flag(b: u8) -> Option<bool> {
+        (b <= 1).then_some(b == 1)
+    }
+
+    fn mac(b: &[u8]) -> [u8; 6] {
+        let mut m = [0u8; 6];
+        m.copy_from_slice(&b[..6]);
+        m
+    }
+
+    /// `SECURITY_EXTERNAL`'s 8-byte secret.
+    pub fn decode_external_security(b: &[u8]) -> Option<ExternalSecurity> {
+        if b.len() != 8 {
+            return None;
+        }
+        Some(ExternalSecurity {
+            use_mfp: flag(b[0])?,
+            privacy: flag(b[1])?,
+            control_port: ControlPort {
+                enabled: flag(b[2])?,
+                no_encrypt: flag(b[3])?,
+                over_nl80211: flag(b[4])?,
+                no_preauth: flag(b[5])?,
+                ethertype: u16::from_le_bytes([b[6], b[7]]),
+            },
+        })
+    }
+
+    /// `ADD_KEY`.
+    pub fn decode_add_key(b: &[u8]) -> Option<KeyParams> {
+        if b.len() < 16 {
+            return None;
+        }
+        let (key_len, seq_len) = (usize::from(b[14]), usize::from(b[15]));
+        if b.len() != 16 + key_len + seq_len {
+            return None;
+        }
+        Some(KeyParams {
+            idx: b[0],
+            pairwise: flag(b[1])?,
+            peer: flag(b[2])?.then(|| mac(&b[8..14])),
+            default_mgmt: flag(b[3])?,
+            cipher: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            key: b[16..16 + key_len].to_vec(),
+            seq: b[16 + key_len..].to_vec(),
+        })
+    }
+
+    /// `DEL_KEY`: `(idx, pairwise, peer)`.
+    pub fn decode_del_key(b: &[u8]) -> Option<(u8, bool, Option<[u8; 6]>)> {
+        if b.len() != 10 || b[3] != 0 {
+            return None;
+        }
+        Some((b[0], flag(b[1])?, flag(b[2])?.then(|| mac(&b[4..10]))))
+    }
+
+    /// `SET_AUTHORIZED`: `(peer, authorized)`.
+    pub fn decode_authorized(b: &[u8]) -> Option<([u8; 6], bool)> {
+        if b.len() != 8 || b[7] != 0 {
+            return None;
+        }
+        Some((mac(b), flag(b[6])?))
+    }
+
+    /// `CONTROL_PORT_TX`: `(dest, proto, no_encrypt, pdu)`.
+    pub fn decode_control_port_tx(b: &[u8]) -> Option<([u8; 6], u16, bool, &[u8])> {
+        if b.len() < 10 || b[9] != 0 {
+            return None;
+        }
+        Some((
+            mac(b),
+            u16::from_be_bytes([b[6], b[7]]),
+            flag(b[8])?,
+            &b[10..],
+        ))
+    }
+
+    /// `CONTROL_PORT_RX` for the host: `src | proto (BE) | unencrypted |
+    /// reserved | pdu`, from the received 802.3 frame.
+    pub fn encode_control_port_rx(eth: &[u8], decrypted: bool) -> Option<alloc::vec::Vec<u8>> {
+        if eth.len() < 14 {
+            return None;
+        }
+        let mut out = alloc::vec::Vec::with_capacity(eth.len() - 4);
+        out.extend_from_slice(&eth[6..12]);
+        out.extend_from_slice(&eth[12..14]);
+        out.push(u8::from(!decrypted));
+        out.push(0);
+        out.extend_from_slice(&eth[14..]);
+        Some(out)
+    }
+
+    /// The station's installed keys and control port, as the built-in
+    /// netdev keeps them for its synchronous checks (`KeyBook`,
+    /// `ctrl_port`).
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct StationSme {
+        ptk: bool,
+        group: [bool; 6],
+        /// `(control_port_ethertype, no_encrypt)` of the association.
+        port: Option<(u16, bool)>,
+    }
+
+    impl StationSme {
+        /// A new association (or none): no keys; `port` from its CONNECT.
+        pub fn reset(&mut self, port: Option<ControlPort>) {
+            *self = StationSme {
+                port: port.map(|p| (p.ethertype, p.no_encrypt)),
+                ..StationSme::default()
+            };
+        }
+
+        /// `ieee80211_add_key` for a station: a pairwise key needs the AP
+        /// as peer, any key an associated AP (`-ENOENT`), and a cipher the
+        /// radio has (`-EOPNOTSUPP`).
+        pub fn add_key(&mut self, ap: Option<[u8; 6]>, key: &KeyParams) -> Result<(), i32> {
+            if key.pairwise && (ap.is_none() || key.peer != ap) {
+                return Err(ENOENT);
+            }
+            if ap.is_none() {
+                return Err(ENOENT);
+            }
+            match key.cipher {
+                narf_wireless::CIPHER_SUITE_TKIP
+                | narf_wireless::CIPHER_SUITE_CCMP
+                | narf_wireless::CIPHER_SUITE_CCMP_256
+                | narf_wireless::CIPHER_SUITE_GCMP
+                | narf_wireless::CIPHER_SUITE_GCMP_256
+                | narf_wireless::CIPHER_SUITE_AES_CMAC
+                | narf_wireless::CIPHER_SUITE_BIP_CMAC_256
+                | narf_wireless::CIPHER_SUITE_BIP_GMAC_128
+                | narf_wireless::CIPHER_SUITE_BIP_GMAC_256 => {}
+                _ => return Err(EOPNOTSUPP),
+            }
+            if key.pairwise {
+                self.ptk = true;
+            } else if let Some(slot) = self.group.get_mut(usize::from(key.idx)) {
+                *slot = true;
+            }
+            Ok(())
+        }
+
+        /// `ieee80211_del_key`: `-ENOENT` for a key that is not installed.
+        pub fn del_key(
+            &mut self,
+            ap: Option<[u8; 6]>,
+            idx: u8,
+            pairwise: bool,
+            peer: Option<[u8; 6]>,
+        ) -> Result<(), i32> {
+            if pairwise && (ap.is_none() || peer != ap) {
+                return Err(ENOENT);
+            }
+            let slot = if pairwise {
+                Some(&mut self.ptk)
+            } else {
+                self.group.get_mut(usize::from(idx))
+            };
+            match slot {
+                Some(s) if *s => {
+                    *s = false;
+                    Ok(())
+                }
+                _ => Err(ENOENT),
+            }
+        }
+
+        /// SET_STATION AUTHORIZED: only for the AP we are associated with.
+        pub fn authorize(&self, ap: Option<[u8; 6]>, peer: [u8; 6]) -> Result<(), i32> {
+            if ap != Some(peer) {
+                return Err(ENOENT);
+            }
+            Ok(())
+        }
+
+        /// `ieee80211_tx_control_port`: "Only accept CONTROL_PORT_PROTOCOL
+        /// configured in CONNECT/ASSOCIATE or Pre-Authentication"
+        /// (`-EINVAL`).
+        pub fn control_port_tx(&self, proto: u16) -> Result<(), i32> {
+            match self.port {
+                Some((ethertype, _))
+                    if proto == ethertype || proto == narf_wireless::ETH_P_PREAUTH =>
+                {
+                    Ok(())
+                }
+                _ => Err(EINVAL),
+            }
+        }
+    }
+}

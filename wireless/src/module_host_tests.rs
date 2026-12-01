@@ -882,6 +882,125 @@ kernel_test_in!(
     smoke_module_host_power_save_follows_the_flag
 );
 
+/// The userspace-supplicant surface (audit SEC-2): only with
+/// `FLAG_EXTERNAL_SME` does the shell report `supports_external_supplicant`
+/// and turn NEW_KEY / DEL_KEY / SET_STATION / CONTROL_PORT_FRAME into
+/// module events, mapping the module's refusal to the positive errno
+/// nl80211 returns. `CONTROL_PORT_RX` is refused on a wiphy without it and
+/// validated on the wire.
+fn smoke_module_host_external_sme_follows_the_flag() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let with_ext = register_request(
+        f.ifindex,
+        f.mac,
+        0x1,
+        0x1,
+        FLAG_REPORTS_DISCONNECT | FLAG_EXTERNAL_SME,
+        4,
+        &[crate::CIPHER_SUITE_CCMP, crate::CIPHER_SUITE_AES_CMAC],
+        &[(2412, &[1, 6, 11])],
+    );
+    if report(f.id, OP_REGISTER_WIPHY, &with_ext) != 0 {
+        return TestResult::Fail("REGISTER_WIPHY with FLAG_EXTERNAL_SME refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("external-SME shell not published");
+    };
+    if !shell.supports_external_supplicant() {
+        return TestResult::Fail("external supplicant not advertised");
+    }
+    let key = crate::KeyParams {
+        idx: 1,
+        pairwise: false,
+        peer: None,
+        cipher: crate::CIPHER_SUITE_CCMP,
+        key: alloc::vec![0x22; 16],
+        seq: alloc::vec![0; 6],
+        default_mgmt: false,
+    };
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    // idx 1 | pairwise 0 | has_peer 0 | default_mgmt 0 | cipher 4 | peer 6
+    // | key_len | seq_len = 16, then key 16, seq 6.
+    if shell.add_key(key.clone()).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_ADD_KEY)
+        || LAST_LEN.load(Ordering::Acquire) != 16 + 16 + 6
+    {
+        return TestResult::Fail("NEW_KEY did not reach the module");
+    }
+    if shell
+        .set_port_authorized([0x02, 1, 2, 3, 4, 5], true)
+        .is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_SET_AUTHORIZED)
+        || LAST_LEN.load(Ordering::Acquire) != 8
+    {
+        return TestResult::Fail("SET_STATION AUTHORIZED did not reach the module");
+    }
+    if shell
+        .tx_control_port(
+            [0x02, 1, 2, 3, 4, 5],
+            0x888e,
+            alloc::vec![1, 3, 0, 0],
+            false,
+        )
+        .is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_CONTROL_PORT_TX)
+        || LAST_LEN.load(Ordering::Acquire) != 10 + 4
+    {
+        return TestResult::Fail("CONTROL_PORT_FRAME did not reach the module");
+    }
+    if shell.del_key(1, false, None).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_DEL_KEY)
+        || LAST_LEN.load(Ordering::Acquire) != 10
+    {
+        return TestResult::Fail("DEL_KEY did not reach the module");
+    }
+    // A module refusal (-ENOENT) reaches nl80211 as ENOENT.
+    if event_errno(-2) != Err(2) || event_errno(0) != Ok(()) {
+        return TestResult::Fail("module errno not mapped to nl80211's");
+    }
+    // CONTROL_PORT_RX: malformed records refused before any delivery.
+    if report(f.id, OP_CONTROL_PORT_RX, &[0u8; 9]) != -22
+        || report(
+            f.id,
+            OP_CONTROL_PORT_RX,
+            &[0, 0, 0, 0, 0, 0, 0x88, 0x8e, 2, 0],
+        ) != -22
+    {
+        return TestResult::Fail("malformed CONTROL_PORT_RX accepted");
+    }
+    // A wiphy without the flag: no external supplicant, no events.
+    let Some(g) = scripted_fixture(3) else {
+        return TestResult::Fail("second fixture install failed");
+    };
+    let Some(plain) = register(&g) else {
+        return TestResult::Fail("REGISTER_WIPHY without the flag failed");
+    };
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    if plain.supports_external_supplicant()
+        || plain.add_key(key) != Err(crate::EOPNOTSUPP)
+        || plain.set_port_authorized([0x02, 1, 2, 3, 4, 5], true) != Err(crate::EOPNOTSUPP)
+        || CALLBACK_CALLS.load(Ordering::Acquire) != 0
+    {
+        return TestResult::Fail("external SME offered without FLAG_EXTERNAL_SME");
+    }
+    if report(
+        g.id,
+        OP_CONTROL_PORT_RX,
+        &[0, 0, 0, 0, 0, 0, 0x88, 0x8e, 0, 0, 1],
+    ) != -95
+    {
+        return TestResult::Fail("CONTROL_PORT_RX accepted without FLAG_EXTERNAL_SME");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_external_sme_follows_the_flag
+);
+
 fn smoke_module_host_shell_refusal_disconnect_and_unsupported() -> TestResult {
     narf_scheduler::__reset_queues_for_test();
     let Some(f) = scripted_fixture(2) else {

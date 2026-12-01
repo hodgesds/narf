@@ -329,3 +329,177 @@ fn smoke_ath11k_ko_select_bss() -> TestResult {
     })
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_ko_select_bss);
+
+/// The userspace-supplicant records (audit SEC-2) round-trip from the WIFI
+/// host's encoders (`narf_wireless::module_host`) through the module's
+/// decoders, so the two sides of `FLAG_EXTERNAL_SME` agree byte for byte.
+fn smoke_ath11k_ko_external_sme_wire() -> TestResult {
+    use narf_wireless::module_host as host;
+    use narf_wireless::{
+        AssociateRequest, ControlPort, ExternalSecurity, KeyParams, SecurityConfig,
+    };
+    run_test(|| {
+        let ext = ExternalSecurity {
+            use_mfp: true,
+            privacy: true,
+            control_port: ControlPort {
+                enabled: true,
+                ethertype: 0x888e,
+                no_encrypt: true,
+                over_nl80211: true,
+                no_preauth: false,
+            },
+        };
+        let rec = host::encode_external_security(&ext);
+        ensure!(
+            ext_sme::decode_external_security(&rec) == Some(ext),
+            "external security record"
+        );
+        // Not a 0/1 flag: refused.
+        let mut bad = rec;
+        bad[0] = 2;
+        ensure!(
+            ext_sme::decode_external_security(&bad).is_none(),
+            "flag 2 accepted"
+        );
+        // A whole CONNECT: the host refuses External without the flag and
+        // carries it with FLAG_EXTERNAL_SME as SECURITY_EXTERNAL (3).
+        let req = AssociateRequest {
+            bssid: [0x02, 1, 2, 3, 4, 5],
+            ssid: b"corp".to_vec(),
+            frequency_mhz: 5180,
+            channel: 36,
+            security: SecurityConfig::External(ext),
+            ie: alloc::vec![0x30, 0x02, 0x01, 0x00],
+        };
+        ensure!(
+            host::encode_connect(&req, host::FLAG_PSK_OFFLOAD | host::FLAG_SAE_OFFLOAD).is_err(),
+            "External sent to a module without FLAG_EXTERNAL_SME"
+        );
+        let connect = host::encode_connect(&req, host::FLAG_EXTERNAL_SME)
+            .map_err(|_| "External CONNECT refused with the flag")?;
+        ensure!(connect[6] == host::SECURITY_EXTERNAL, "security selector");
+        ensure!(connect[connect.len() - 8..] == rec, "secret is the record");
+        // ADD_KEY: a CCMP PTK with its RSC.
+        let key = KeyParams {
+            idx: 0,
+            pairwise: true,
+            peer: Some([0x02, 1, 2, 3, 4, 5]),
+            cipher: narf_wireless::CIPHER_SUITE_CCMP,
+            key: alloc::vec![0x11; 16],
+            seq: alloc::vec![1, 0, 0, 0, 0, 0],
+            default_mgmt: false,
+        };
+        let add = host::encode_add_key(&key).map_err(|_| "ADD_KEY refused")?;
+        ensure!(
+            ext_sme::decode_add_key(&add) == Some(key.clone()),
+            "ADD_KEY round trip"
+        );
+        ensure!(
+            ext_sme::decode_add_key(&add[..add.len() - 1]).is_none(),
+            "short ADD_KEY"
+        );
+        // CONTROL_PORT_RX from a received EAPOL frame: src, BE proto,
+        // unencrypted = !decrypted, then the PDU.
+        let mut eth = alloc::vec![0x02, 0, 0, 0, 0, 9, 0x02, 1, 2, 3, 4, 5, 0x88, 0x8e];
+        eth.extend_from_slice(&[1, 3, 0, 4]);
+        let rx = ext_sme::encode_control_port_rx(&eth, false).ok_or("rx record")?;
+        ensure!(
+            rx == [0x02, 1, 2, 3, 4, 5, 0x88, 0x8e, 1, 0, 1, 3, 0, 4],
+            "CONTROL_PORT_RX layout"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_ko_external_sme_wire);
+
+/// The synchronous checks before a key, port or control-port operation is
+/// queued, against mac80211's errors (`ieee80211_add_key` /
+/// `ieee80211_del_key` / `sta_info_get_bss`: -ENOENT (2); an unsupported
+/// cipher: -EOPNOTSUPP (95); `ieee80211_tx_control_port`'s protocol check:
+/// -EINVAL (22)).
+fn smoke_ath11k_ko_external_sme_checks() -> TestResult {
+    use narf_wireless::{ControlPort, KeyParams};
+    run_test(|| {
+        let ap = [0x02, 1, 2, 3, 4, 5];
+        let other = [0x02, 9, 9, 9, 9, 9];
+        let key = |pairwise, peer, cipher, idx| KeyParams {
+            idx,
+            pairwise,
+            peer,
+            cipher,
+            key: alloc::vec![0; 16],
+            seq: alloc::vec::Vec::new(),
+            default_mgmt: false,
+        };
+        let ccmp = narf_wireless::CIPHER_SUITE_CCMP;
+        let mut sme = ext_sme::StationSme::default();
+        sme.reset(Some(ControlPort {
+            enabled: true,
+            ethertype: 0x888e,
+            no_encrypt: true,
+            over_nl80211: true,
+            no_preauth: false,
+        }));
+        ensure!(
+            sme.add_key(None, &key(false, None, ccmp, 1)) == Err(2),
+            "key before assoc"
+        );
+        ensure!(
+            sme.add_key(Some(ap), &key(true, Some(other), ccmp, 0)) == Err(2),
+            "PTK for another peer"
+        );
+        // WLAN_CIPHER_SUITE_WEP40 (00-0F-AC:1) is not on WCN6855's list.
+        ensure!(
+            sme.add_key(Some(ap), &key(false, None, 0x000f_ac01, 1)) == Err(95),
+            "WEP accepted"
+        );
+        ensure!(
+            sme.add_key(Some(ap), &key(true, Some(ap), ccmp, 0)).is_ok(),
+            "PTK"
+        );
+        ensure!(
+            sme.add_key(Some(ap), &key(false, None, ccmp, 1)).is_ok(),
+            "GTK 1"
+        );
+        ensure!(
+            sme.del_key(Some(ap), 2, false, None) == Err(2),
+            "absent GTK 2 deleted"
+        );
+        ensure!(
+            sme.del_key(Some(ap), 1, false, None).is_ok(),
+            "GTK 1 delete"
+        );
+        ensure!(
+            sme.del_key(Some(ap), 1, false, None) == Err(2),
+            "GTK 1 deleted twice"
+        );
+        ensure!(
+            sme.del_key(Some(ap), 0, true, Some(ap)).is_ok(),
+            "PTK delete"
+        );
+        ensure!(
+            sme.authorize(Some(ap), other) == Err(2),
+            "authorize another peer"
+        );
+        ensure!(sme.authorize(Some(ap), ap).is_ok(), "authorize the AP");
+        ensure!(sme.control_port_tx(0x888e).is_ok(), "EAPOL");
+        // ETH_P_PREAUTH (0x88c7) is always allowed; IPv4 is not.
+        ensure!(sme.control_port_tx(0x88c7).is_ok(), "pre-authentication");
+        ensure!(
+            sme.control_port_tx(0x0800) == Err(22),
+            "IPv4 over the control port"
+        );
+        // Without an external association there is no control port.
+        sme.reset(None);
+        ensure!(
+            sme.control_port_tx(0x888e) == Err(22),
+            "control port without CONNECT"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_ko_external_sme_checks
+);
