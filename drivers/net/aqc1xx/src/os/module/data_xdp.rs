@@ -22,6 +22,7 @@ use super::data_ffi as ffi;
 /// `narf_net::bypass`.
 pub mod bypass {
     pub(crate) use super::super::net_xdp_buff as xdp_buff;
+    pub(crate) use super::super::net_xdp_frame as xdp_frame;
 
     /// `narf_net::bypass::classifier`.
     pub mod classifier {
@@ -30,6 +31,7 @@ pub mod bypass {
 
         use super::xdp_buff::XDP_MAX_FRAGS;
         pub(crate) use super::xdp_buff::{XdpBuff, XdpFrame};
+        pub(crate) use super::xdp_frame::{XdpFrameBuf, XdpFrameInfo, XdpFrameSeg, XdpMemType};
 
         use super::super::super::data_ffi as ffi;
 
@@ -92,6 +94,13 @@ pub mod bypass {
             fn xdp_xmit(&self, frames: &[XdpFrame<'_>], flags: u32) -> Result<u32, i32> {
                 let _ = (frames, flags);
                 Err(95)
+            }
+            /// The kernel lends frames to a module device (`XDP_OP_XMIT`),
+            /// so this is reached only through the driver's own type; it
+            /// lends them on to [`Self::xdp_xmit`].
+            fn xdp_xmit_frames(&self, frames: Vec<XdpFrameBuf>, flags: u32) -> Result<u32, i32> {
+                let views: Vec<XdpFrame<'_>> = frames.iter().map(XdpFrameBuf::view).collect();
+                self.xdp_xmit(&views, flags)
             }
             fn xdp_features(&self) -> u64 {
                 0
@@ -175,6 +184,68 @@ pub mod bypass {
             let rec = super::super::encode_frames(frames);
             // SAFETY: `rec` and the frames it names are live for the call.
             let _ = unsafe { ffi::narf_xdp_flush(target.handle, rec.as_ptr(), rec.len()) };
+        }
+        /// `xdp_do_flush` for frames the driver handed over: the module
+        /// lends them to the kernel (`narf_xdp_flush`, the target copies)
+        /// and returns them afterwards — the module's RX pages never leave
+        /// the module.
+        pub fn xdp_do_flush_frames(target: &XdpRedirectTarget, frames: Vec<XdpFrameBuf>) {
+            let views: Vec<XdpFrame<'_>> = frames.iter().map(XdpFrameBuf::view).collect();
+            xdp_do_flush(target, &views);
+        }
+        /// `dev_map_enqueue_multi`'s hand-out, as the kernel's: n - 1
+        /// `xdpf_clone`s (`-EOPNOTSUPP` with frags, `-ENOMEM`), the frame
+        /// last. A module clone is a heap copy: frames leave the module only
+        /// lent.
+        pub fn xdp_enqueue_multi_frames(
+            targets: Vec<XdpRedirectTarget>,
+            frame: XdpFrameBuf,
+        ) -> (Vec<(XdpRedirectTarget, XdpFrameBuf)>, Result<(), i32>) {
+            let mut out = Vec::with_capacity(targets.len());
+            let mut it = targets.into_iter().peekable();
+            while let Some(t) = it.next() {
+                if it.peek().is_none() {
+                    out.push((t, frame));
+                    return (out, Ok(()));
+                }
+                if frame.has_frags() {
+                    return (out, Err(-95));
+                }
+                let Some(c) = clone(&frame) else {
+                    return (out, Err(-12));
+                };
+                out.push((t, c));
+            }
+            (out, Ok(()))
+        }
+        /// `xdpf_clone` into a module page (`SKB_WITH_OVERHEAD(PAGE_SIZE)`
+        /// at most).
+        fn clone(f: &XdpFrameBuf) -> Option<XdpFrameBuf> {
+            let src = f.hard_start_and_data();
+            if src.len() > 4096 - super::xdp_buff::XDP_SKB_SHARED_INFO_SIZE {
+                return None;
+            }
+            let mut page = alloc::vec![0u8; 4096].into_boxed_slice();
+            page[..src.len()].copy_from_slice(src);
+            let headroom = src.len() - f.data_seg().len as usize;
+            let data = XdpFrameSeg {
+                cpu: page.as_ptr() as usize + headroom,
+                dma: 0,
+                len: f.data_seg().len,
+            };
+            // SAFETY: `data` and its headroom lie in `page`, which moves
+            // (its heap block staying put) into the frame.
+            Some(unsafe {
+                XdpFrameBuf::from_clone(
+                    data,
+                    f.headroom,
+                    f.metasize,
+                    4096,
+                    XdpMemType::PageOrder0,
+                    f.dev_rx,
+                    alloc::boxed::Box::new(page),
+                )
+            })
         }
         /// `take_xdp_broadcast`: the ports the last program staged on this
         /// CPU and its exclude-ingress flag.

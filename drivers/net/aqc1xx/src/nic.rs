@@ -1773,6 +1773,87 @@ impl AqNic {
         Ok(())
     }
 
+    /// `aq_nic_xmit_xdpf(aq_nic, tx_ring, xdpf)` for a frame handed over
+    /// (`ndo_xdp_xmit` of an `xdp_frame` another device converted): busy
+    /// beyond `AQ_CFG_SKB_FRAGS_MAX` descriptors or on a stopped queue
+    /// (`aq_ring_update_queue_state` first), else `aq_nic_map_xdp` over the
+    /// frame's own memory at its DMA addresses — no copy — and
+    /// `hw_ring_tx_xmit`. The TX ring holds the frame until
+    /// `aq_ring_tx_clean` returns it (`xdp_return_frame_rx_napi`); a busy
+    /// frame comes back to the caller.
+    pub fn aq_nic_xmit_xdpf_frame(
+        &self,
+        ring_idx: u32,
+        xdpf: narf_net::bypass::classifier::XdpFrameBuf,
+    ) -> Result<(), narf_net::bypass::classifier::XdpFrameBuf> {
+        let frags = 1 + xdpf.frag_segs().len() as u32;
+        if frags > AQ_CFG_SKB_FRAGS_MAX || xdpf.is_empty() {
+            return Err(xdpf);
+        }
+        let mut g = self.lock();
+        let Some((v, t)) = g.aq_ring_tx.get(ring_idx as usize).copied().flatten() else {
+            return Err(xdpf);
+        };
+        let ops = g.aq_hw_ops;
+        let AqNicInner { aq_vec, hw, .. } = &mut *g;
+        let Some(ring) = aq_vec
+            .get_mut(v as usize)
+            .and_then(|v| v.tx.get_mut(t as usize))
+        else {
+            return Err(xdpf);
+        };
+        ring.update_queue_state();
+        // Above status update may stop the queue. Check this.
+        if ring.queue_stopped() {
+            return Err(xdpf);
+        }
+        let mut segs = [(0u64, 0u32); 1 + narf_net::bypass::xdp_buff::XDP_MAX_FRAGS];
+        for (seg, f) in segs
+            .iter_mut()
+            .zip(core::iter::once(xdpf.data_seg()).chain(xdpf.frag_segs().iter().copied()))
+        {
+            *seg = (f.dma, f.len);
+        }
+        let total = xdpf.len() as u32;
+        let n = aq_nic_map_xdp(
+            ring,
+            &segs[..frags as usize],
+            crate::ring::AqTxData::XdpFrame(xdpf),
+            total,
+        );
+        if n == 0 {
+            return Ok(());
+        }
+        let _ = ops.hw_ring_tx_xmit(hw, ring, n);
+        Ok(())
+    }
+
+    /// `aq_xdp_xmit` for frames handed over: each on the TC-0 ring of
+    /// vector `cpu % vecs` ([`Self::aq_nic_xmit_xdpf_frame`]); a busy frame
+    /// is returned (dropped) here. Returns `num_frames - drop`, as Linux
+    /// does (whose caller then frees the *last* `drop` frames — here the
+    /// driver already gave back exactly the ones it did not take).
+    pub fn aq_xdp_xmit_frames(
+        &self,
+        frames: Vec<narf_net::bypass::classifier::XdpFrameBuf>,
+    ) -> u32 {
+        let cpu = narf_lib::percpu::current_cpu() as u32;
+        let idx = {
+            let g = self.lock();
+            let cfg = &g.hw.cfg;
+            cfg.tcvec2ring(0, cpu % cfg.vecs.max(1))
+        };
+        let n = frames.len() as u32;
+        let mut drop = 0u32;
+        for f in frames {
+            if let Err(busy) = self.aq_nic_xmit_xdpf_frame(idx, f) {
+                busy.xdp_return_frame();
+                drop += 1;
+            }
+        }
+        n - drop
+    }
+
     /// `aq_xdp_xmit` (`ndo_xdp_xmit`, reached through the bypass
     /// classifier's `xdp_do_flush`): every frame on the TC-0 ring of
     /// vector `cpu % vecs`; returns the frames taken (those not

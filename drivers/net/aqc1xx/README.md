@@ -83,7 +83,10 @@ values come from the Linux sources (several lanes compiled the Linux code with g
   clean loop on the `xdp_buff` in place (head window with headroom, frags of a
   chained frame for a frags-capable program); XDP_TX maps the RX pages on the
   same-index TX ring (no copy), a redirect queues for `xdp_do_flush` after the
-  NIC lock. Rings keep the program they were allocated with. Vectors and the
+  NIC lock as an owned `xdp_frame` over the RX pages (no copy; the target
+  returns it), and an `xdp_frame` another device hands over is mapped in place
+  (`aq_xdp_xmit_frames`; a lent one is still copied). Rings keep the program
+  they were allocated with. Vectors and the
   PTP ring are NAPI instances: the ISR schedules, a poll task polls.
 - The interface registers down; `aq_ndev_open` / `aq_ndev_close` run on
   admin up / down from the driver's admin worker (NARF's open/stop hook

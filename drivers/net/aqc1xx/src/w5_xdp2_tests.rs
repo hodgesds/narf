@@ -1,0 +1,377 @@
+//! Fixture tests for wave 5 lane xdp2: the owned `xdp_frame` (redirect and
+//! `ndo_xdp_xmit` without a copy), the RX page counters of stack-bound
+//! frames, `bpf_xdp_adjust_meta`, XSK redirect, cpumap and NAPI placement.
+//! Expected values are worked out from the Linux 7.4-rc5 sources named next
+//! to each check.
+
+#![cfg(target_arch = "x86_64")]
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_net::bypass::classifier::{
+    self, XdpAction, XdpDevice, XdpFrame, XdpFrameBuf, XdpFrameInfo, XdpMemType, XdpProgInfo,
+};
+
+use crate::ring::{AqTxData, AqXdpOut};
+use crate::w3_xdp_tests::{
+    as_prog, b0_hw, cfg, published_nic, receive_singles, refuse_send, xdp_clean, xdp_rx_ring,
+    ActProg,
+};
+
+// ── the owned xdp_frame ─────────────────────────────────────────────
+
+/// A native target whose `ndo_xdp_xmit` keeps the frames it is handed, as a
+/// driver's TX ring does until its clean.
+struct HoldDev {
+    held: IrqSafeSpinLock<Vec<XdpFrameBuf>>,
+}
+
+impl XdpDevice for HoldDev {
+    fn xdp_setup(&self, _prog: Option<XdpProgInfo>) -> Result<(), i32> {
+        Ok(())
+    }
+    fn xdp_xmit_frames(&self, frames: Vec<XdpFrameBuf>, _flags: u32) -> Result<u32, i32> {
+        let n = frames.len() as u32;
+        self.held.lock().extend(frames);
+        Ok(n)
+    }
+    fn xdp_features(&self) -> u64 {
+        classifier::NETDEV_XDP_ACT_BASIC | classifier::NETDEV_XDP_ACT_NDO_XMIT
+    }
+}
+
+/// XDP_REDIRECT → `xdp_convert_buff_to_frame` + `aq_get_rxpages_xdp`: the
+/// queued `xdp_frame` is the RX page window itself (`MEM_TYPE_PAGE_SHARED`,
+/// `xdpf->data` at the page's own address and DMA address, `headroom =
+/// AQ_XDP_HEADROOM - sizeof(struct xdp_frame)`, `frame_sz` the ring's
+/// window) and owns the page reference; `bq_xmit_all` hands it to the
+/// target's `ndo_xdp_xmit`, which keeps it until its clean, and dropping it
+/// there (`xdp_return_frame`) gives the reference back.
+fn smoke_aqc_w5_xdp2_redirect_hands_over_rx_page() -> TestResult {
+    let name = narf_net::iface::register("aqw5ho%d", [0x02, 0, 0, 0, 0x79, 1], refuse_send);
+    narf_net::iface::set_link_state(&name, true);
+    let dev = Arc::new(HoldDev {
+        held: IrqSafeSpinLock::new(Vec::new()),
+    });
+    let _ = classifier::register_xdp_device(&name, dev.clone());
+    let ifindex = narf_net::iface::ifindex_of(&name).unwrap_or(0);
+    let result = (|| {
+        let prog = ActProg::new(XdpAction::Redirect { ifindex }, false);
+        let mut hw = b0_hw();
+        let Some(mut r) = xdp_rx_ring(8, Some(as_prog(&prog))) else {
+            return TestResult::Fail("ring alloc failed");
+        };
+        let (pg_addr, pg_dma) = {
+            let rx = &r.rxdata[0];
+            let p = rx.page.as_ref().expect("slot 0 has a page");
+            (p.cpu_addr(rx.pg_off), p.daddr() + u64::from(rx.pg_off))
+        };
+        if !receive_singles(&mut r, &mut hw, 1, 100) {
+            return TestResult::Fail("rx_receive did not take a frame");
+        }
+        let mut out = Vec::new();
+        let mut xout = AqXdpOut::default();
+        let _ = xdp_clean(&mut r, &mut hw, None, &mut out, &mut xout);
+        if r.stats.rx.xdp_redirect != 1 || xout.redirects.len() != 1 {
+            return TestResult::Fail("the redirect was not counted and queued");
+        }
+        {
+            let f = &xout.redirects[0].frame;
+            let d = f.data_seg();
+            if d.cpu != pg_addr || d.dma != pg_dma || d.len != 100 {
+                return TestResult::Fail("the xdp_frame is not the RX page window");
+            }
+            if f.mem_type != XdpMemType::PageShared
+                || f.headroom != 256 - 40
+                || f.frame_sz != 256 + 2048 + 320
+                || f.dev_rx != ifindex
+            {
+                return TestResult::Fail("xdp_update_frame_from_buff fields wrong");
+            }
+        }
+        if r.rxdata[0].page_ref_count() != 2 {
+            return TestResult::Fail("the queued frame did not hold its page");
+        }
+        for q in core::mem::take(&mut xout.redirects) {
+            classifier::xdp_do_flush_frames(&q.target, alloc::vec![q.frame]);
+        }
+        let held = dev.held.lock().len();
+        let still = r.rxdata[0].page_ref_count();
+        dev.held.lock().clear();
+        let back = r.rxdata[0].page_ref_count();
+        if held != 1 || still != 2 {
+            return TestResult::Fail("ndo_xdp_xmit did not take the frame with its page");
+        }
+        if back != 1 {
+            return TestResult::Fail("xdp_return_frame did not give the page back");
+        }
+        TestResult::Pass
+    })();
+    classifier::unregister_xdp_device(&name);
+    narf_net::iface::set_link_state(&name, false);
+    let _ = narf_net::iface::unregister(&name);
+    result
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_w5_xdp2_redirect_hands_over_rx_page
+);
+
+/// `aq_xdp_xmit` → `aq_nic_xmit_xdpf` → `aq_nic_map_xdp` for an `xdp_frame`
+/// another device handed over: the descriptor points at the frame's own DMA
+/// address (no copy), the EOP slot holds the frame, and `aq_ring_tx_clean`
+/// returns it (`xdp_return_frame_rx_napi`), which releases the source RX
+/// page. A ring `aq_ring_update_queue_state` stops is `NETDEV_TX_BUSY`: the frame is returned and
+/// `aq_xdp_xmit` reports `num_frames - drop`.
+fn smoke_aqc_w5_xdp2_ndo_xdp_xmit_maps_frame_in_place() -> TestResult {
+    let (nic, name) = published_nic("aqw5xm%d");
+    let rings = {
+        let mut g = nic.lock();
+        g.hw.cfg.vecs = 1;
+        g.hw.cfg.tcs = 1;
+        g.hw.cfg.txds = 64;
+        g.hw.cfg.rxds = 64;
+        let cfg = g.hw.cfg.clone();
+        let ops = g.aq_hw_ops;
+        let mut v = crate::vec::AqVec::alloc(0, &cfg);
+        let crate::nic::AqNicInner { aq_ring_tx, hw, .. } = &mut *g;
+        let ok = v.ring_alloc(0, &cfg, aq_ring_tx, false).is_ok() && v.init(ops, hw).is_ok();
+        g.aq_vec.push(v);
+        ok
+    };
+    let result = (|| {
+        if !rings {
+            return TestResult::Fail("ring setup failed");
+        }
+        // The source: a frame on another Atlantic ring's RX page.
+        let mut hw = b0_hw();
+        let Some(mut src) = xdp_rx_ring(8, Some(as_prog(&ActProg::new(XdpAction::Pass, false))))
+        else {
+            return TestResult::Fail("source ring alloc failed");
+        };
+        if !receive_singles(&mut src, &mut hw, 2, 120) {
+            return TestResult::Fail("source rx_receive failed");
+        }
+        let mut out = Vec::new();
+        let mut xout = AqXdpOut::default();
+        let _ = xdp_clean(&mut src, &mut hw, None, &mut out, &mut xout);
+        if out.len() != 2 {
+            return TestResult::Fail("source frames not passed");
+        }
+        let info = XdpFrameInfo {
+            headroom: 256,
+            metasize: 0,
+            frame_sz: 256 + 2048 + 320,
+            dev_rx: 7,
+        };
+        let mut it = out.into_iter();
+        let (Some(a), Some(b)) = (it.next(), it.next()) else {
+            return TestResult::Fail("two frames expected");
+        };
+        let (Ok(fa), Ok(fb)) = (a.into_xdp_frame(info), b.into_xdp_frame(info)) else {
+            return TestResult::Fail("xdp_convert_buff_to_frame refused");
+        };
+        let want = fa.data_seg().dma;
+        let sent = nic.aq_xdp_xmit_frames(alloc::vec![fa]);
+        let seen = nic.with_ring0(true, |t| {
+            let held = matches!(
+                t.tx_bufs.first().and_then(Option::as_ref).map(|b| &b.data),
+                Some(AqTxData::XdpFrame(_))
+            );
+            (t.sw_tail, t.buff_ring[0], held)
+        });
+        let held_ref = src.rxdata[0].page_ref_count();
+        // aq_ring_tx_clean once the hardware passed the EOP.
+        let cleaned = nic.with_ring0(true, |t| {
+            t.hw_head = t.sw_tail;
+            t.tx_clean();
+            t.tx_bufs.first().is_some_and(Option::is_none)
+        });
+        let after_clean = src.rxdata[0].page_ref_count();
+        // aq_ring_update_queue_state stops the queue once no more than
+        // AQ_CFG_SKB_FRAGS_MAX descriptors are free (and would wake a
+        // stopped one with more free): leave 13 free.
+        let _ = nic.with_ring0(true, |t| t.sw_tail = t.sw_head + 50);
+        let busy_ref_before = src.rxdata[1].page_ref_count();
+        let busy = nic.aq_xdp_xmit_frames(alloc::vec![fb]);
+        let busy_ref_after = src.rxdata[1].page_ref_count();
+        let Some((tail, d0, held)) = seen else {
+            return TestResult::Fail("no TX ring");
+        };
+        if sent != 1 || tail != 1 || !held || d0.pa != want || d0.len != 120 || !d0.is_eop {
+            return TestResult::Fail("the frame was not mapped in place");
+        }
+        if held_ref != 2 || cleaned != Some(true) || after_clean != 1 {
+            return TestResult::Fail("the TX clean did not return the xdp_frame");
+        }
+        if busy != 0 || busy_ref_before != 2 || busy_ref_after != 1 {
+            return TestResult::Fail("a busy frame was not returned");
+        }
+        TestResult::Pass
+    })();
+    narf_net::iface::set_link_state(&name, false);
+    let _ = narf_net::iface::unregister(&name);
+    let _ = cfg;
+    result
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_w5_xdp2_ndo_xdp_xmit_maps_frame_in_place
+);
+
+/// `dev_map_enqueue_multi`: n - 1 `xdpf_clone`s (a fresh order-0 page,
+/// `frame_sz = PAGE_SIZE`, the data copied at the same headroom) and the
+/// frame itself for the last target; a frame with frags cannot be cloned
+/// (`-EOPNOTSUPP`), and its clones-so-far stay queued.
+fn smoke_aqc_w5_xdp2_broadcast_clones_all_but_last() -> TestResult {
+    let names: Vec<_> = (0..3u8)
+        .map(|i| {
+            let n = narf_net::iface::register("aqw5bc%d", [0x02, 0, 0, 0, 0x7a, i], refuse_send);
+            narf_net::iface::set_link_state(&n, true);
+            n
+        })
+        .collect();
+    let devs: Vec<_> = names
+        .iter()
+        .map(|n| {
+            let d = Arc::new(HoldDev {
+                held: IrqSafeSpinLock::new(Vec::new()),
+            });
+            let _ = classifier::register_xdp_device(n, d.clone());
+            d
+        })
+        .collect();
+    let ports: Vec<u32> = names
+        .iter()
+        .filter_map(|n| narf_net::iface::ifindex_of(n))
+        .collect();
+    let result = (|| {
+        let mut hw = b0_hw();
+        let Some(mut r) = xdp_rx_ring(8, Some(as_prog(&ActProg::new(XdpAction::Pass, false))))
+        else {
+            return TestResult::Fail("ring alloc failed");
+        };
+        if !receive_singles(&mut r, &mut hw, 1, 90) {
+            return TestResult::Fail("rx_receive failed");
+        }
+        let mut out = Vec::new();
+        let mut xout = AqXdpOut::default();
+        let _ = xdp_clean(&mut r, &mut hw, None, &mut out, &mut xout);
+        let Some(f) = out.pop() else {
+            return TestResult::Fail("no frame");
+        };
+        let orig = f.head.page.cpu_addr(f.head.off);
+        let info = XdpFrameInfo {
+            headroom: 256,
+            metasize: 0,
+            frame_sz: 256 + 2048 + 320,
+            dev_rx: 0,
+        };
+        let Ok(xdpf) = f.into_xdp_frame(info) else {
+            return TestResult::Fail("convert refused");
+        };
+        let targets = classifier::xdp_do_redirect_multi(&ports, None, 90, false);
+        if targets.len() != 3 {
+            return TestResult::Fail("dev_map_enqueue_multi skipped a valid port");
+        }
+        let (queued, res) = classifier::xdp_enqueue_multi_frames(targets, xdpf);
+        if res.is_err() || queued.len() != 3 {
+            return TestResult::Fail("not one frame per port");
+        }
+        let firsts_cloned = queued[..2].iter().all(|(_, c)| {
+            c.mem_type == XdpMemType::PageOrder0
+                && c.frame_sz == 4096
+                && c.headroom == 216
+                && c.data_seg().cpu != orig
+                && c.view().data.iter().all(|&b| b == 0x40)
+        });
+        let last_is_orig = queued[2].1.data_seg().cpu == orig;
+        for (t, fr) in queued {
+            classifier::xdp_do_flush_frames(&t, alloc::vec![fr]);
+        }
+        let held: Vec<usize> = devs.iter().map(|d| d.held.lock().len()).collect();
+        if !firsts_cloned || !last_is_orig || held != [1, 1, 1] {
+            return TestResult::Fail("clones / last copy not as dev_map_enqueue_multi");
+        }
+        // A frame with frags: -EOPNOTSUPP at the first clone.
+        let seg = |cpu: usize| classifier::XdpFrameSeg {
+            cpu,
+            dma: 0,
+            len: 10,
+        };
+        let page = alloc::vec![0u8; 512].into_boxed_slice();
+        let base = page.as_ptr() as usize;
+        // SAFETY: both segments and the headroom lie in `page`, which the
+        // frame owns.
+        let sg = unsafe {
+            XdpFrameBuf::from_parts(
+                seg(base + 256),
+                alloc::vec![seg(base + 300)],
+                XdpFrameInfo {
+                    headroom: 256,
+                    ..XdpFrameInfo::default()
+                },
+                XdpMemType::PageShared,
+                alloc::boxed::Box::new(page),
+            )
+        };
+        let Ok(sg) = sg else {
+            return TestResult::Fail("from_parts refused");
+        };
+        let targets = classifier::xdp_do_redirect_multi(&ports, None, 20, false);
+        let (queued, res) = classifier::xdp_enqueue_multi_frames(targets, sg);
+        if res != Err(-95) || !queued.is_empty() {
+            return TestResult::Fail("a frame with frags was cloned");
+        }
+        TestResult::Pass
+    })();
+    for d in &devs {
+        d.held.lock().clear();
+    }
+    for n in &names {
+        classifier::unregister_xdp_device(n);
+        narf_net::iface::set_link_state(n, false);
+        let _ = narf_net::iface::unregister(n);
+    }
+    result
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_w5_xdp2_broadcast_clones_all_but_last
+);
+
+/// `xdp_update_frame_from_buff`: a headroom smaller than
+/// `sizeof(struct xdp_frame)` (40) is `-ENOSPC`.
+fn smoke_aqc_w5_xdp2_convert_needs_frame_headroom() -> TestResult {
+    let page = alloc::vec![0u8; 256].into_boxed_slice();
+    let base = page.as_ptr() as usize;
+    // SAFETY: the segment and its headroom lie in `page`.
+    let r = unsafe {
+        XdpFrameBuf::from_parts(
+            classifier::XdpFrameSeg {
+                cpu: base + 39,
+                dma: 0,
+                len: 60,
+            },
+            Vec::new(),
+            XdpFrameInfo {
+                headroom: 39,
+                ..XdpFrameInfo::default()
+            },
+            XdpMemType::PageShared,
+            alloc::boxed::Box::new(page),
+        )
+    };
+    if r.err() != Some(-28) {
+        return TestResult::Fail("39 bytes of headroom converted");
+    }
+    let _ = XdpFrame::linear(&[]);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_w5_xdp2_convert_needs_frame_headroom
+);

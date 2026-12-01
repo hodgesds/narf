@@ -92,6 +92,9 @@ mod w3_macsec_tests;
 mod w3_xdp_tests;
 
 #[cfg(feature = "builtin")]
+mod w5_xdp2_tests;
+
+#[cfg(feature = "builtin")]
 pub mod aqc100;
 
 #[cfg(feature = "builtin")]
