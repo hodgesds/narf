@@ -302,6 +302,16 @@ The driver then calls, on that `TxQueue`:
 | `run_wakeups()` | from the completion context after a reclaim batch and from a periodic task, holding no queue lock | `__netif_schedule` / `tcp_tsq_handler` |
 | `reset()` | after a ring reset discarded its frames | `netdev_tx_reset_queue` |
 
+A driver whose Linux original stops and wakes the queue itself, at its own
+thresholds, calls `stop()` and `wake()` where Linux calls them instead of
+`sent` / `completed` (the geometry's thresholds are then unused), and still
+runs the wake pass:
+
+| Call | When | Linux |
+| --- | --- | --- |
+| `stop()` | the driver's stop decision; idempotent, counts nothing | `netif_tx_stop_queue` |
+| `wake() -> bool` | the driver's wake decision; `true` (and one `restarts` count, the wake pass scheduled) only when the queue was stopped | `netif_tx_wake_queue` (after `__netif_subqueue_stopped`) |
+
 A frame larger than an empty ring (`!fits_empty_ring(descs)`) must be an
 error, never `Busy`. A frame sent through the ordinary send hook is accepted
 while descriptors remain: the descriptors below the stop threshold are the

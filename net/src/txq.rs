@@ -28,6 +28,12 @@
 //!   [`TxQueue::run_wakeups`];
 //! * after a ring reset calls [`TxQueue::reset`].
 //!
+//! A driver whose Linux original stops and wakes its queues at its own
+//! thresholds (`netif_tx_stop_queue` / `netif_tx_wake_queue` called
+//! directly, e.g. Atlantic's `aq_ring_update_queue_state`) calls
+//! [`TxQueue::stop`] and [`TxQueue::wake`] where Linux does instead of
+//! `sent`/`completed`, and still runs the wake pass.
+//!
 //! A frame offered through [`TxBackpressure::try_xmit`] is refused while the
 //! queue is stopped. Frames sent through the interface's ordinary transmit
 //! hook (pure ACKs, SYN/FIN/RST, retransmissions, every other protocol) are
@@ -210,6 +216,28 @@ impl TxQueue {
     pub fn refused(&self) {
         self.busy.fetch_add(1, Ordering::Relaxed);
         self.mark_stopped();
+    }
+
+    /// Driver: `netif_tx_stop_queue`, for a driver whose Linux original
+    /// makes the stop decision itself (its own threshold, tested where it
+    /// tests it) instead of through [`Self::sent`]. Idempotent; counts
+    /// nothing. The wake must come from [`Self::wake`].
+    pub fn stop(&self) {
+        self.mark_stopped();
+    }
+
+    /// Driver: `netif_tx_wake_queue` — restart the queue and schedule the
+    /// wake pass ([`Self::run_wakeups`]). Returns whether the queue was
+    /// stopped (`__netif_subqueue_stopped` before the wake), which a Linux
+    /// driver that counts its own restarts tests; only a stopped queue
+    /// counts in [`Self::restarts`]. A running queue is left alone.
+    pub fn wake(&self) -> bool {
+        if !self.stopped.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        self.restarts.fetch_add(1, Ordering::Relaxed);
+        self.wake_pending.store(true, Ordering::SeqCst);
+        true
     }
 
     fn mark_stopped(&self) {
@@ -575,6 +603,37 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/txq", txq_waiters_survive_every_wake_interleaving);
+
+    /// A driver that decides its own stops (`netif_tx_stop_queue` /
+    /// `netif_tx_wake_queue`): `stop` counts neither a refusal nor a
+    /// restart, `wake` restarts only a stopped queue, counts it once and
+    /// hands the waiters to the wake pass; a waiter that registers after
+    /// the wake is told to retry.
+    fn txq_driver_stop_and_wake() -> TestResult {
+        let q = TxQueue::new(geometry(512, 33));
+        let a = TxAccount::new(0xfff0_0004, q.clone());
+        let b = TxAccount::new(0xfff0_0005, q.clone());
+        kt_assert!(!q.wake(), "a running queue reported a wake");
+        kt_assert_eq!(q.restarts(), 0);
+        kt_assert_eq!(q.run_wakeups(), 0, "a no-op wake scheduled the pass");
+        q.stop();
+        q.stop();
+        kt_assert!(q.is_stopped());
+        kt_assert_eq!(q.busy(), 0, "a driver stop counted as a refusal");
+        kt_assert!(q.wait(&a), "stopped queue told its waiter to retry");
+        kt_assert!(q.wake(), "a stopped queue's wake not reported");
+        kt_assert!(!q.is_stopped());
+        kt_assert_eq!(q.restarts(), 1);
+        kt_assert!(!q.wake(), "second wake counted");
+        kt_assert_eq!(q.restarts(), 1);
+        kt_assert!(!q.wait(&b), "a waiter after the wake was parked");
+        kt_assert_eq!(q.run_wakeups(), 2);
+        kt_assert_eq!(q.waiter_count(), 0);
+        // Byte accounting is untouched by stop/wake.
+        kt_assert_eq!(q.inflight_bytes(), 0);
+        TestResult::Pass
+    }
+    kernel_test_in!("net/txq", txq_driver_stop_and_wake);
 
     fn tsq_charge_returns_on_drop_and_wakes_only_the_throttled() -> TestResult {
         let q = TxQueue::new(geometry(256, 20));
