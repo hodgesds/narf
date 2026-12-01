@@ -748,8 +748,24 @@ feeding that interface flushes the current CPU's GRO table at poll completion.
 Enabling one interface never changes receive semantics for another interface;
 `NetIfaceSnapshot::software_gro` records the selected state.
 
+`gro::napi_gro_receive(dev, name, net_ns_id, frame, meta, queue)` is where
+every received frame whose XDP verdict was PASS enters the stack
+(`napi_gro_receive` → `dev_gro_receive`), before RPS and the receive core:
+the AF_PACKET taps see merged frames, as on Linux. GRO is skipped
+(`netif_elide_gro`) without `software_gro`, with a generic XDP program on
+the device (`xdp_dev::generic_prog`), on loopback and for an unnamed legacy
+ingress. Held flows sit in `GRO_HASH_BUCKETS` (8) buckets by `hash & 7`, at
+most `MAX_GRO_SKBS` (8) each (the bucket's oldest is evicted,
+`gro_flush_oldest`); `gro::gro_flush()` (also `tcp_stack::gro_flush()`)
+drains this CPU's node bucket by bucket, oldest first (`__gro_flush`).
+Released frames go to `rx_core::netif_receive_skb` with the first segment's
+`RxMeta`, `CHECKSUM_UNNECESSARY` (`skb_gro_incr_csum_unnecessary`) and
+`gro_segs`; a frame GRO validated but did not hold is delivered
+`CHECKSUM_UNNECESSARY` too.
+
 The coalescer follows Linux's merge rules (`inet_gro_receive`,
-`tcp4_gro_receive`, `tcp_gro_receive`). `gro::Gro::offer_skb(&GroSkb, frame,
+`ipv6_gro_receive`, `vlan_gro_receive`, `tcp4_gro_receive`,
+`tcp6_gro_receive`, `tcp_gro_receive`). `gro::Gro::offer_skb(&GroSkb, frame,
 flushed)` takes the flow identity `gro_list_prepare` compares besides the
 headers: the delivering interface and namespace, the tags the frame arrived
 with (`rx_core::TagTrail`: the hardware `vlan_all` and the in-frame headers
@@ -759,16 +775,27 @@ header up to `net_off` (`compare_ether_header`; a VLAN device without
 the driver's `CHECKSUM_UNNECESSARY` (`csum_cnt` non-zero): the TCP checksum
 is then not summed (`skb_gro_checksum_validate` is skipped), the IPv4
 header still is. Released frames (`gro::Released`) carry their own
-interface, namespace and network offset. Only an unfragmented IPv4 segment
-without IP options, whose total length matches the frame (no Ethernet
-padding) and whose IPv4 and TCP checksums verify, is eligible; anything else
-is delivered unchanged, after any segments held for its flow. A segment joins
-a held flow only when it continues the sequence, is no larger than the flow's
-first segment (its MSS), and matches the held header in every other field:
-TCP flags except PSH, ACK, window, all option bytes (timestamps included),
-TTL, TOS, DF, and a fixed or per-segment-incrementing IP ID. PSH, a short
-segment, or the size ceiling ends the batch. SYN/FIN/RST/URG, pure ACKs and
-segments without ACK are never held; they flush their flow first.
+interface, namespace and network offset. Eligible are an unfragmented IPv4
+segment without IP options whose total length matches the frame (no
+Ethernet padding) and whose IPv4 and TCP checksums verify, and an IPv6
+segment whose payload length matches the frame, behind at most 12
+hop-by-hop / routing / destination-options headers
+(`ipv6_gro_pull_exthdrs`), whose TCP checksum verifies; anything else is
+delivered unchanged, after any segments held for its flow. IPv6 flows are
+told apart by version and flow label, next header and the extension-header
+bytes (`ipv6_gro_receive`'s `same_flow`). A segment joins a held flow only
+when it continues the sequence, is no larger than the flow's first segment
+(its MSS), keeps the merged packet under `GRO_LEGACY_MAX_SIZE` (65536) from
+its network header (`skb_gro_receive`), and matches the held header in
+every other field: TCP flags except PSH, ACK, window, all option bytes
+(timestamps included), and for IPv4 TTL, TOS, DF and a fixed or
+per-segment-incrementing IP ID (`inet_gro_flush`), for IPv6 the traffic
+class and hop limit (`ipv6_gro_flush`). PSH or a short segment ends the
+batch. SYN/FIN/RST/URG, pure ACKs and segments without ACK are never held;
+they flush their flow first. A merged segment carries a full TCP checksum
+(LINUX-GAP: `tcp_gro_complete` leaves `CHECKSUM_PARTIAL`'s pseudo-header
+sum); its auxdata status is `TP_STATUS_CSUMNOTREADY` as for Linux's
+`CHECKSUM_PARTIAL` skb.
 
 ### 3.2a Software checksum primitives
 
@@ -1713,6 +1740,12 @@ maps a driver/qdisc drop to packet-socket `ENOBUFS`, while legacy
 `packet_sendmsg_spkt` ignores it as Linux does. XDP `XDP_TX`/redirect
 (`send_on`, `send_on_ifindex`) bypass the taps as in Linux. `set_link_state`
 and `set_net_ns` raise `netdev_event` (`NETDEV_UP`/`DOWN`/`UNREGISTER`).
+Hook order is Linux's: a hook registered (`dev_add_pack`: socket creation,
+bind, `NETDEV_UP`, a fanout group's first member) goes to the head of its
+list, so each list runs newest first, sockets and fanout groups
+interleaved; `ptype_all` walks the namespace's unbound hooks then the
+device's, the protocol hooks the namespace's, then `orig_dev`'s, then
+`skb->dev`'s (`__netif_receive_skb_core`, `dev_queue_xmit_nit`).
 `iface::by_index_in`, `dev_set_promiscuity`, `dev_set_allmulti`,
 `dev_hw_addr_add`/`del` model `dev_get_by_index`, the promiscuity/allmulti
 reference counts (`NetIfaceSnapshot::promisc`/`allmulti`) and the device
@@ -1745,10 +1778,24 @@ history) with the `tp_all` / `tp_huge` / `tp_failed` counts of
 send no ICMP on expiry; the datagram keeps the first fragment's MAC header
 and loses its hash). `FLAG_IGNORE_OUTGOING` keeps an `ETH_P_ALL` group off
 transmitted frames, which also skip the sender's own group. getsockopt
-`PACKET_FANOUT` reads `id | type << 16 | flags << 24`. LINUX-GAP:
-`PACKET_FANOUT_EBPF` groups are created but `PACKET_FANOUT_DATA` for them is
-`EINVAL` (NARF has no `BPF_PROG_TYPE_SOCKET_FILTER` programs); NARF has no
-packet rings, so room is the socket queue's only.
+`PACKET_FANOUT` reads `id | type << 16 | flags << 24`. `EBPF` picks the
+member by the return of the `BPF_PROG_TYPE_SOCKET_FILTER` program given by
+`PACKET_FANOUT_DATA` (`PacketSock::fanout_set_data_ebpf`, a u32 fd;
+`fanout_demux_bpf` runs it from the network header; member 0 without one).
+LINUX-GAP: NARF has no packet rings, so room is the socket queue's only.
+
+Socket filters: `sk->sk_filter` is `raw_sock::SkFilter` — `Classic`
+(`SO_ATTACH_FILTER`, `cbpf`) or `Ebpf(Arc<dyn SkFilterProg>)`
+(`SO_ATTACH_BPF`, `sk_attach_bpf`: a u32 fd naming a
+`BPF_PROG_TYPE_SOCKET_FILTER` program, `EBADF` / `EINVAL` from
+`bpf_prog_get_type`, `EPERM` while `SO_LOCK_FILTER` holds); attaching one
+replaces the other and `SO_DETACH_FILTER` removes either.
+`PacketSock::set_sk_filter`; `run_filter` hands an eBPF program a
+`raw_sock::SkFilterSkb` (`data` from the socket's data offset, protocol,
+packet type, ifindex) and its return is the snap length, 0 dropping.
+LINUX-GAP: other socket families keep an attached filter but do not run it
+on receive (`sk_filter` in `tcp_v4_rcv` / `udp_queue_rcv_skb`), as for
+classic filters.
 
 Monitor capture takes a separate `raw_sock::monitor_receive` path from the
 current `MonitorRxToken` publisher. It uses `ETH_P_802_2`, `PACKET_OTHERHOST`,
@@ -1830,12 +1877,11 @@ it preserves the partial byte count and the `SO_SNDTIMEO`/`SO_RCVTIMEO`
 deadline across each readiness park, returning a partial count after progress
 when a signal or timeout ends the loop.
 
-The opt-in software GRO path coalesces contiguous Ethernet/IPv4/TCP data up to
-65,000 payload bytes per flow and flushes at a driver's RX-poll completion.
-Plain 20-byte TCP headers and Linux's established-flow NOP/NOP/timestamp
-layout are eligible. A timestamped merge retains the first sequence number
-and newest ACK, window, flags, TSval, and TSecr; other option layouts and all
-control, urgent, fragmented, out-of-order, or non-IPv4 traffic bypass GRO.
+The opt-in software GRO path coalesces contiguous Ethernet/IPv4 or IPv6/TCP
+data while the merged packet stays under 64 KiB from its network header and
+flushes at a driver's RX-poll completion. Any TCP option layout is eligible
+when every segment carries the same option bytes; control, urgent,
+fragmented, out-of-order, or non-IP traffic bypasses GRO.
 
 TCP socket buffers start at 256 KiB and autotune as Linux does. Receive:
 `tcp_rcv_space_adjust`/`tcp_rcvbuf_grow` run on every read; once per receiver
@@ -2015,13 +2061,14 @@ away/back or DOWN/UP cycle cannot revive a prior socket/mode operation.
 ### Receive core (`rx_core`, Linux `__netif_receive_skb_core`)
 
 Every frame whose XDP verdict was PASS, from the bytes-only and the
-metadata entries alike, goes through `rx_core::netif_receive_skb(dev, name,
-net_ns_id, frame, meta, queue)`; `raw_sock::netif_receive*` run the same
-core without the stack's protocol handlers (`rx_core::netif_receive_hooks`).
-`rx_core::RxSkb` is the skb it passes on: the frame from the MAC header,
-`net_off`, `protocol`, `pkt_type`, the present tag `vlan` (`(tci, tpid)`),
-the driver's `RxMeta`, the recorded queue, and `wire_tags` (every tag the
-frame arrived with, outermost first). In Linux's order:
+metadata entries alike, goes through software GRO
+(`gro::napi_gro_receive`) and then, merged or not,
+`rx_core::netif_receive_skb(dev, name, net_ns_id, frame, meta, queue)`;
+`raw_sock::netif_receive*` run the same core without the stack's protocol
+handlers (`rx_core::netif_receive_hooks`). `rx_core::RxSkb` is the skb it
+passes on: the frame from the MAC header, `net_off`, `protocol`,
+`pkt_type`, the present tag `vlan` (`(tci, tpid)`), the driver's `RxMeta`
+and the recorded queue. In Linux's order:
 
 - `eth_type_trans` (`rx_core::eth_proto`, `raw_sock::eth_skb_pkt_type`);
   a hardware-stripped tag is `skb->vlan_all` with `ETH_P_8021Q`.
@@ -2044,10 +2091,12 @@ frame arrived with, outermost first). In Linux's order:
 - The protocol-specific hooks (`raw_sock::deliver_ptype_base(dev, orig,
   skb)`: unbound hooks, hooks bound to `orig_dev` and to `skb->dev`;
   `PACKET_ORIGDEV` reports `orig_dev` as `sll_ifindex`).
-- `tcp_stack::l3_receive`: a VLAN `PACKET_OTHERHOST` frame is dropped by
-  ARP, IPv4 and IPv6, the latter two counting `rx_otherhost_dropped`
-  (`iface::note_rx_otherhost_dropped`); a destination MAC other than the
-  device's own is not checked by NARF's L3 (unchanged). Then GRO or the
+- `tcp_stack::l3_receive`: a `PACKET_OTHERHOST` frame — from
+  `check_vlan_id`, or from `eth_type_trans` (a unicast destination other
+  than the address of the device it is delivered on; a legacy unnamed
+  ingress and `lo` are not checked) — is dropped by ARP, IPv4 and IPv6,
+  the latter two counting `rx_otherhost_dropped`
+  (`iface::note_rx_otherhost_dropped`), after the taps saw it. Then the
   protocol handler for `protocol` over `frame[net_off..]`.
 
 ### Receive packet / flow steering (`rps`)
@@ -2061,7 +2110,8 @@ that CPU's backlog (`enqueue_to_backlog`: dropped with the device's
 it with the receive-pump spec (`napi::rx_pump_spec`), spawned on first use
 and woken when its queue turns non-empty (`napi_schedule_rps`);
 `process_backlog` runs `rx_core::netif_receive_skb_core` (the core
-without RPS) in `DEFAULT_BUDGET` polls and flushes that CPU's GRO.
+without RPS) in `DEFAULT_BUDGET` polls. GRO ran before steering, on the
+receiving CPU, so a backlog carries merged frames.
 
 - `get_rps_cpu`: the recorded RX queue (none: queue 0); no map and no flow
   table for it → no steering; `rps::skb_get_hash` (a driver L4 hash as
@@ -2086,22 +2136,67 @@ without RPS) in `DEFAULT_BUDGET` polls and flushes that CPU's GRO.
   connected TCB (`sock_rps_save_rxhash`, from the receive core's per-CPU
   current hash) and `recv` on an ESTABLISHED connection records the flow
   for the calling CPU (`inet_recvmsg` → `sock_rps_record_flow`).
-- `rps::softnet_stat(cpu)`: processed, dropped, received_rps.
+- `rps::softnet_stat(cpu)`: processed, dropped, received_rps;
+  `rps::render_softnet_stat()` is `softnet_seq_show` (a line per online
+  CPU, fifteen `%08x` columns: processed — every `__netif_receive_skb_core`
+  round on the CPU, `rps::note_processed` —, dropped, `time_squeeze` (0),
+  four retired fastroute counters and `cpu_collision` (0), received_rps —
+  the IPIs `napi_schedule_rps` sends to another CPU's empty backlog —,
+  the flow-limit count, the backlog length, the CPU, the input and process
+  queue lengths; NARF has no separate process queue, so that one is 0).
+- `skb_flow_limit` in `enqueue_to_backlog`: with a table for the
+  enqueueing CPU (`rps::store_flow_limit_cpu_bitmap` /
+  `show_flow_limit_cpu_bitmap`, `flow_limit_cpu_sysctl`;
+  `rps::set_flow_limit_table_len` / `flow_limit_table_len`,
+  `flow_limit_table_len_sysctl`, a power of two or `EINVAL`, default 4096,
+  read when a table is allocated) and the target backlog at least half
+  full, a flow holding more than 64 of the last 128 `FLOW_LIMIT_HISTORY`
+  slots is dropped (`cpu_backlog_drop`). A frame for a device that is not
+  running drops without counting on the CPU (`bad_dev`).
+- `rps_default_mask` per namespace (`rps::show_rps_default_mask(ns)` /
+  `store_rps_default_mask(ns, text)`, `rps_default_mask_sysctl`; no
+  isolated CPUs, so `rps_cpumask_housekeeping` keeps the mask):
+  `rps::rx_queue_default_mask(ns, ifindex, queue)` gives a queue created
+  afterwards the mask as its map when it is not empty
+  (`rx_queue_add_kobject` → `rx_queue_default_mask`; sysfs calls it for
+  every `queues/rx-<n>` it creates).
+- `rps::netif_set_real_num_rx_queues(name, old, new)`: the queues past
+  `new` lose their map and flow table (`rx_queue_release`) and sysfs
+  re-publishes the device (`NetSysfsEvent::Updated`), adding or removing
+  `queues/rx-<n>`; `ETHTOOL_SCHANNELS` (ioctl and netlink) calls it after
+  a successful `set_channels`, and a driver that changes its RX queue count
+  otherwise calls it where Linux calls `netif_set_real_num_rx_queues`.
 
 Files (installed by `narf-userspace` at `init_per_task_state` over
 `narf_filesystem::sysfs::install_net_rx_queue_hooks` and `register_sysctl`):
 `/sys/class/net/<dev>/queues/rx-<n>/rps_cpus` and `rps_flow_cnt` for
 `n < real_num_rx_queues` (`rps::real_num_rx_queues`: the driver's channel
-count, else 1; stores need CAP_NET_ADMIN, `EPERM`), and
-`/proc/sys/net/core/rps_sock_flow_entries`.
+count, else 1; stores need CAP_NET_ADMIN, `EPERM`; `EOVERFLOW` and `ERANGE`
+reach `write(2)` unchanged), `/proc/sys/net/core/rps_sock_flow_entries`,
+`rps_default_mask` (the caller's namespace), `flow_limit_cpu_bitmap`,
+`flow_limit_table_len`, and `/proc/net/softnet_stat`.
 
-LINUX-GAP: accelerated RFS (`ndo_rx_flow_steer`), `skb_flow_limit`,
-`rps_default_mask`, `/proc/net/softnet_stat` and UDP `sk_rxhash` are not
-implemented; NARF's software GRO runs in the protocol stage, so with RPS it
-runs on the backlog CPU (Linux merges on the receiving CPU before steering);
-the `queues/rx-<n>` directories are
-built when the device is published and do not follow a later channel
-change.
+- Accelerated RFS (`CONFIG_RFS_ACCEL`): a driver registers
+  `rps::RxFlowSteer` (`rx_cpu_rmap_lookup` = `cpu_rmap_lookup_index`,
+  `ndo_rx_flow_steer`) with `rps::netif_set_rx_flow_steer(ifindex, ..)`.
+  When RFS switches a flow to a CPU (`set_rps_cpu`) for a frame with a
+  recorded queue on a device with `NETIF_F_NTUPLE` active, and the CPU's
+  queue differs and has a flow table whose entry for the hash holds no
+  active filter of another flow (`rps_flow_is_active`: fewer than `10 <<
+  log` packets processed since), the driver is asked to steer the flow
+  there; on success the entry of that queue's table takes the filter id
+  and hash and becomes the flow's entry. `rps::rps_may_expire_flow(ifindex,
+  rxq, flow_id, filter_id)` tells a driver whether a filter may go.
+
+- UDP: `__udp_queue_rcv_skb` / `__udpv6_queue_rcv_skb` save the frame's
+  hash in a connected socket's `sk_rxhash` (`udp_sock::sock_rps_save_rxhash`
+  with `rps::current_rx_hash()`; in-kernel `UdpSocket::sk_rxhash` and the
+  userspace datagram sockets), and `recvmsg` on a connected socket records
+  it for the calling CPU (`inet_recvmsg` / `inet6_recvmsg` →
+  `sock_rps_record_flow`; not for `MSG_ERRQUEUE`).
+
+LINUX-GAP: `net.core.netdev_max_backlog` is not wired to
+`NETDEV_MAX_BACKLOG`.
 
 ### VLAN devices (`vlan`, Linux `net/8021q`)
 
