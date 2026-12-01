@@ -881,6 +881,20 @@ impl<'a, T, const N: usize> Iterator for SmallBufIter<'a, T, N> {
     }
 }
 
+/// Outcome of [`EpollInstance::ctl_mod`], mirroring Linux `ep_modify`'s
+/// `-ENOENT` / `-EINVAL` distinction: a missing interest (or one watching a
+/// different file) is ENOENT, while a MOD of a registration created with
+/// `EPOLLEXCLUSIVE` is EINVAL — the exclusive flag is fixed at ADD time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CtlModOutcome {
+    /// The registration was updated.
+    Applied,
+    /// No interest for this fd (or it watches a different file).
+    NotFound,
+    /// The stored registration was created with `EPOLLEXCLUSIVE`.
+    Exclusive,
+}
+
 impl EpollInstance {
     fn list_ready(&self, registration: &Arc<EpollRegistration>) -> bool {
         self.ready.lock().list(registration)
@@ -1171,11 +1185,11 @@ impl EpollInstance {
         events: u32,
         data: u64,
         epfd_file: &Arc<dyn FileOps>,
-    ) -> bool {
+    ) -> CtlModOutcome {
         let (registration, old_sub_id, new_sub_id) = {
             let g = self.inner.lock();
             let Some(item) = g.interest.get(&fd) else {
-                return false; // ENOENT
+                return CtlModOutcome::NotFound; // ENOENT
             };
             let same_file = item
                 .registration
@@ -1183,10 +1197,17 @@ impl EpollInstance {
                 .upgrade()
                 .is_some_and(|watched| Arc::ptr_eq(&watched, file));
             if !same_file {
-                return false;
+                return CtlModOutcome::NotFound;
             }
             let registration = Arc::clone(&item.registration);
             let mut state = item.registration.state.lock();
+            // Linux `ep_modify` refuses to modify a registration created
+            // with EPOLLEXCLUSIVE (-EINVAL): the exclusive flag is fixed at
+            // ADD time. Check the STORED events before overwriting them,
+            // under the same lock that guards the update.
+            if (state.events & EPOLLEXCLUSIVE) != 0 {
+                return CtlModOutcome::Exclusive;
+            }
             let old_sub_id = registration.sub_id.load(Ordering::Relaxed);
             let new_sub_id = next_sub_id();
             registration.set_events(&mut state, events);
@@ -1207,7 +1228,7 @@ impl EpollInstance {
         // and re-seed the ready-list, so a still-ready fd fires a fresh edge —
         // dbus-broker's queued-reply flush depends on this MOD-rearm.
         self.arm_item_persistent(&registration, file, epfd_file, new_sub_id, events);
-        true
+        CtlModOutcome::Applied
     }
 
     /// Per-interest-fd EPOLLET edge state for the unbounded-park diagnostic.
@@ -2325,6 +2346,15 @@ pub fn sys_epoll_ctl(ctx: &mut dyn TrapContext) {
     match op {
         EPOLL_CTL_ADD => {
             let (events, data) = event.expect("ADD imported its event above");
+            // Linux `do_epoll_ctl` rejects EPOLLEXCLUSIVE on an epoll target
+            // (-EINVAL: nested exclusive wakeups are not supported). Without
+            // this, the registration is accepted and never removed by the
+            // caller, so a later ADD of the same fd spuriously reports
+            // EEXIST — the stress-ng epoll-unix failure.
+            if (events & EPOLLEXCLUSIVE) != 0 && as_epoll(&target_ops).is_some() {
+                ctx.set_return(to_ret(EINVAL));
+                return;
+            }
             // Nested-epoll hardening, mirroring Linux ep_loop_check:
             // refuse an ADD that would make this epoll reachable from
             // itself (a cycle turns the recursive readiness poll into
@@ -2344,10 +2374,17 @@ pub fn sys_epoll_ctl(ctx: &mut dyn TrapContext) {
         }
         EPOLL_CTL_MOD => {
             let (events, data) = event.expect("MOD imported its event above");
-            if instance.ctl_mod(tfd, &target_ops, events, data, &ops) {
-                ctx.set_return(SyscallReturn::ok(0));
-            } else {
-                ctx.set_return(to_ret(ENOENT));
+            // Linux `do_epoll_ctl` rejects EPOLLEXCLUSIVE on MOD (-EINVAL):
+            // the exclusive flag is fixed at ADD time and cannot be added
+            // or removed by a later MOD.
+            if (events & EPOLLEXCLUSIVE) != 0 {
+                ctx.set_return(to_ret(EINVAL));
+                return;
+            }
+            match instance.ctl_mod(tfd, &target_ops, events, data, &ops) {
+                CtlModOutcome::Applied => ctx.set_return(SyscallReturn::ok(0)),
+                CtlModOutcome::NotFound => ctx.set_return(to_ret(ENOENT)),
+                CtlModOutcome::Exclusive => ctx.set_return(to_ret(EINVAL)),
             }
         }
         EPOLL_CTL_DEL => {
@@ -3426,7 +3463,7 @@ mod tests {
         if file.readiness.waiter_count() != 1 {
             return TestResult::Fail("CTL_ADD must install one persistent waiter");
         }
-        if !ep.ctl_mod(FD, &file_ops, EPOLLOUT, 2, &ep_ops) {
+        if ep.ctl_mod(FD, &file_ops, EPOLLOUT, 2, &ep_ops) != CtlModOutcome::Applied {
             return TestResult::Fail("CTL_MOD failed");
         }
         if registration.sub_id.load(Ordering::Acquire) == first_id
@@ -3581,7 +3618,7 @@ mod tests {
         if !ep.inner.lock().interest.contains_key(&FD) {
             return TestResult::Fail("CTL_ADD must insert the interest record");
         }
-        if !ep.ctl_mod(FD, &file_ops, EPOLLOUT, 0x22, &ep_ops) {
+        if ep.ctl_mod(FD, &file_ops, EPOLLOUT, 0x22, &ep_ops) != CtlModOutcome::Applied {
             return TestResult::Fail("CTL_MOD failed");
         }
         if !ep.inner.lock().interest.contains_key(&FD) {

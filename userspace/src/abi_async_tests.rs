@@ -424,6 +424,11 @@ kernel_test_in!("syscall_abi/async", smoke_abi_async_epoll_create_cloexec);
 // ════════════════════════════════════════════════════════════════════
 
 const EPOLL_CTL_ADD: u64 = 1;
+const EPOLL_CTL_DEL: u64 = 2;
+const EPOLL_CTL_MOD: u64 = 3;
+const EPOLLIN_EV: u32 = 0x1;
+const EPOLLET_EV: u32 = 1 << 31;
+const EPOLLEXCLUSIVE_EV: u32 = 1 << 28;
 
 fn smoke_abi_async_epoll_ctl_pos() -> TestResult {
     with_setup(|| {
@@ -489,6 +494,134 @@ fn smoke_abi_async_epoll_ctl_close_reuse() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/async", smoke_abi_async_epoll_ctl_close_reuse);
+
+/// `EPOLLEXCLUSIVE` on an epoll target must be `-EINVAL` (Linux
+/// `do_epoll_ctl` rejects nested exclusive wakeups). NARF used to accept
+/// the ADD, leaving a registration the caller never removes — so the next
+/// `test_eloop()` ADD of the same fd spuriously returned `EEXIST`, the
+/// stress-ng epoll-unix failure. This mirrors that sequence: an eloop
+/// ADD/DEL pass, an exclusive ADD, then the eloop re-ADD.
+fn smoke_abi_async_epoll_exclusive_epoll_target_pollutes() -> TestResult {
+    with_setup(|| {
+        let epfd = call(Syscall::EpollCreate.raw(), a0(0))
+            .filter(|fd| *fd >= 0)
+            .ok_or("epoll_create1 failed")? as u64;
+        let efd2 = call(Syscall::EpollCreate.raw(), a0(0))
+            .filter(|fd| *fd >= 0)
+            .ok_or("second epoll_create1 failed")? as u64;
+        // test_eloop() pass: ADD then DEL, edge-triggered interest.
+        let mut ev = [0u8; 12];
+        ev[0..4].copy_from_slice(&(EPOLLIN_EV | EPOLLET_EV).to_ne_bytes());
+        if call(
+            Syscall::EpollCtl.raw(),
+            a3(epfd, EPOLL_CTL_ADD, efd2, ev.as_ptr() as u64),
+        ) != Some(0)
+        {
+            return Err("eloop ADD of an epoll target failed");
+        }
+        if call(
+            Syscall::EpollCtl.raw(),
+            a3(epfd, EPOLL_CTL_DEL, efd2, ev.as_ptr() as u64),
+        ) != Some(0)
+        {
+            return Err("eloop DEL of an epoll target failed");
+        }
+        // test_epoll_exclusive(): ADD the same target with EPOLLEXCLUSIVE.
+        // Capture the result but do NOT assert it yet: the re-ADD below is
+        // asserted first, so a pre-fix CI failure names the reported
+        // symptom (EEXIST) instead of the exclusive ADD itself.
+        ev[0..4].copy_from_slice(&(EPOLLIN_EV | EPOLLET_EV | EPOLLEXCLUSIVE_EV).to_ne_bytes());
+        let exclusive = call(
+            Syscall::EpollCtl.raw(),
+            a3(epfd, EPOLL_CTL_ADD, efd2, ev.as_ptr() as u64),
+        );
+        // Next test_eloop() ADD of the same fd: EEXIST pre-fix, 0 post-fix.
+        ev[0..4].copy_from_slice(&(EPOLLIN_EV | EPOLLET_EV).to_ne_bytes());
+        if call(
+            Syscall::EpollCtl.raw(),
+            a3(epfd, EPOLL_CTL_ADD, efd2, ev.as_ptr() as u64),
+        ) != Some(0)
+        {
+            return Err("epoll_ctl(ADD) after an exclusive ADD returned EEXIST");
+        }
+        if exclusive != Some(EINVAL) {
+            return Err("epoll_ctl(ADD EPOLLEXCLUSIVE of an epoll target) must be -EINVAL");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/async",
+    smoke_abi_async_epoll_exclusive_epoll_target_pollutes
+);
+
+/// MOD of an `EPOLLEXCLUSIVE` registration — and MOD carrying the
+/// `EPOLLEXCLUSIVE` bit itself — must both be `-EINVAL` (Linux
+/// `do_epoll_ctl` / `ep_modify`). The rejected MODs must leave the
+/// registration intact, so DEL + re-ADD still work afterwards.
+fn smoke_abi_async_epoll_exclusive_mod_einval() -> TestResult {
+    with_setup(|| {
+        let epfd = call(Syscall::EpollCreate.raw(), a0(0))
+            .filter(|fd| *fd >= 0)
+            .ok_or("epoll_create1 failed")? as u64;
+        let target = call(
+            Syscall::Signalfd.raw(),
+            a3((-1i64) as u64, 0, 8, crate::fd::O_CLOEXEC as u64),
+        )
+        .filter(|fd| *fd >= 0)
+        .ok_or("signalfd failed")? as u64;
+        // ADD with EPOLLEXCLUSIVE on a non-epoll target is legal.
+        let mut ev = [0u8; 12];
+        ev[0..4].copy_from_slice(&(EPOLLIN_EV | EPOLLEXCLUSIVE_EV).to_ne_bytes());
+        if call(
+            Syscall::EpollCtl.raw(),
+            a3(epfd, EPOLL_CTL_ADD, target, ev.as_ptr() as u64),
+        ) != Some(0)
+        {
+            return Err("epoll_ctl(ADD EPOLLEXCLUSIVE signalfd) failed");
+        }
+        // MOD dropping the flag must be -EINVAL: the flag is fixed at ADD.
+        ev[0..4].copy_from_slice(&EPOLLIN_EV.to_ne_bytes());
+        if call(
+            Syscall::EpollCtl.raw(),
+            a3(epfd, EPOLL_CTL_MOD, target, ev.as_ptr() as u64),
+        ) != Some(EINVAL)
+        {
+            return Err("epoll_ctl(MOD of an exclusive registration) must be -EINVAL");
+        }
+        // MOD carrying the flag must be -EINVAL as well.
+        ev[0..4].copy_from_slice(&(EPOLLIN_EV | EPOLLEXCLUSIVE_EV).to_ne_bytes());
+        if call(
+            Syscall::EpollCtl.raw(),
+            a3(epfd, EPOLL_CTL_MOD, target, ev.as_ptr() as u64),
+        ) != Some(EINVAL)
+        {
+            return Err("epoll_ctl(MOD with EPOLLEXCLUSIVE) must be -EINVAL");
+        }
+        // The rejected MODs left the registration intact: DEL works, and a
+        // plain re-ADD succeeds.
+        if call(
+            Syscall::EpollCtl.raw(),
+            a3(epfd, EPOLL_CTL_DEL, target, ev.as_ptr() as u64),
+        ) != Some(0)
+        {
+            return Err("epoll_ctl(DEL) after rejected MODs failed");
+        }
+        ev[0..4].copy_from_slice(&EPOLLIN_EV.to_ne_bytes());
+        if call(
+            Syscall::EpollCtl.raw(),
+            a3(epfd, EPOLL_CTL_ADD, target, ev.as_ptr() as u64),
+        ) != Some(0)
+        {
+            return Err("epoll_ctl(re-ADD) after DEL failed");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/async",
+    smoke_abi_async_epoll_exclusive_mod_einval
+);
 
 fn smoke_abi_async_epoll_ctl_neg() -> TestResult {
     with_setup(|| {
