@@ -1938,6 +1938,59 @@ fn smoke_ath11k_int_eapol_filter() -> TestResult {
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_eapol_filter);
 
+/// `ath11k_dp_rx_deliver_msdu` looks the station up again with
+/// `ath11k_dp_rx_h_find_peer` (dp_rx.c:2208-2227, :2457): peer id when
+/// non-zero, else the MPDU's addr2. An MSDU from the WBM `DESC_ADDR_ZERO`
+/// path (a TID without a REO queue) carries no peer id: it reaches the
+/// stack when addr2 is the AP, is dropped without addr2 (mac80211 has no
+/// station for it), and is never attributed to a peer that owns id 0.
+fn smoke_ath11k_int_rx_err_path_peer_by_addr2() -> TestResult {
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        connect(&u)?;
+        let mut g = run!(u.shared.lock());
+        // Another peer on the station's vdev that owns id 0 (HTT PEER_MAP v1).
+        let m = [0x0000_0003u32, 0x0000_0002, 0x0000_cc00];
+        let mb: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
+        ensure!(
+            matches!(
+                g.dp.htt_t2h_msg_handler(&mb),
+                Ok(htt::HttT2h::PeerMap { peer_id: 0, .. })
+            ),
+            "peer 0 mapped"
+        );
+        let null_q = |addr2: Option<[u8; 6]>| dp_ring::RxMsdu {
+            frame: ipv4_frame(&OWN, &GW, 0, &[3, 1]),
+            peer_id: 0,
+            addr2,
+            is_first_msdu: true,
+            is_last_msdu: true,
+            decrypted: true,
+            from_err_path: true,
+            ..Default::default()
+        };
+        let before = g.stats;
+        let queued = g.vdev(0).unwrap().link.data_rx.len();
+        g.rx_msdu(null_q(Some(BSSID)));
+        ensure!(
+            g.stats.rx_data == before.rx_data + 1
+                && g.vdev(0).unwrap().link.data_rx.len() == queued + 1,
+            "addr2 = AP: delivered to the station's stack"
+        );
+        g.rx_msdu(null_q(None));
+        ensure!(
+            g.stats.rx_dropped_not_ours == before.rx_dropped_not_ours + 1
+                && g.stats.rx_data == before.rx_data + 1,
+            "no peer id, no addr2: no station, dropped (not peer 0's)"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_rx_err_path_peer_by_addr2
+);
+
 /// The AP's Group Key message 1/2 (hostapd field order: RSN descriptor,
 /// Key Info `ki`, replay counter `rc`, Key RSC, the GTK KDE for `idx`
 /// AES-wrapped with the PTK's KEK, HMAC-SHA1-128 MIC with its KCK), as

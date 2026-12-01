@@ -1537,6 +1537,96 @@ kernel_test_in!(
     smoke_ath11k_dp_rx_wbm_err_null_q_desc
 );
 
+/// Linux `ath11k_dp_rx_h_find_peer` (dp_rx.c:2208-2227): the WBM
+/// `DESC_ADDR_ZERO` path has no `rxcb->peer_id` (0), so the sender is the
+/// peer whose address is the MPDU start's valid addr2 — for the cipher
+/// (`peer->sec_type`) and again in `ath11k_dp_rx_deliver_msdu`
+/// (dp_rx.c:2457). A zero id is never looked up, so a peer that owns id 0
+/// is not chosen for a frame that merely lacks an id.
+fn smoke_ath11k_dp_rx_wbm_null_q_desc_peer_by_addr2() -> TestResult {
+    const OTHER: [u8; 6] = [0x02, 0, 0, 0, 0, 0xcc];
+    let mut r = rig(SMALL);
+    // HTT PEER_MAP v1 (type 3, vdev 0): the AP as peer 3, another
+    // address as peer 0.
+    for m in [
+        [0x0003_0003u32, 0x0000_0002, 0x0000_aa00],
+        [0x0000_0003u32, 0x0000_0002, 0x0000_cc00],
+    ] {
+        let mb: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
+        check!(
+            matches!(
+                r.dp.htt_t2h_msg_handler(&mb),
+                Ok(htt::HttT2h::PeerMap { .. })
+            ),
+            "peer map"
+        );
+    }
+    check!(
+        r.dp.set_peer_sec_type(3, enc::CCMP_128, enc::CCMP_128),
+        "AP keys"
+    );
+    let mut refill = lmac(&r.msgs[0]);
+    let mut rel = umac_dst(&r.io, WBM2SW3_R0, WBM2SW3_TP);
+    let msdu = nwifi_msdu(0x0800, &[7; 12]);
+    let mut put = |r: &Rig, refill: &mut DevRing, d: &Rxd| {
+        let (pa, c) = fw_take(&r.io, refill);
+        let mut b = rx_desc_bytes(d);
+        b.extend_from_slice(&msdu);
+        phys_write(pa, &b);
+        // SW1_BM, REO, ERR_DETECTED, DESC_ADDR_ZERO.
+        assert!(rel.produce(&r.io, &wbm_rx_err(pa, c, 4, 2, 0, 0)));
+    };
+    let mut d = good_rxd(msdu.len(), 1);
+    d.addr2 = Some(BSSID);
+    put(&r, &mut refill, &d);
+    d.addr2 = None;
+    put(&r, &mut refill, &d);
+    let (_, rx) = r.dp.rx_process_wbm_err(&mut r.hal, &r.io, 64);
+    check!(rx.len() == 2, "both null-queue MSDUs delivered by the DP");
+    check!(
+        rx[0].peer_id == 0 && rx[0].addr2 == Some(BSSID) && rx[0].from_err_path,
+        "no rxcb->peer_id on the WBM path; addr2 carried"
+    );
+    check!(
+        r.dp.rx_find_peer(rx[0].peer_id, rx[0].addr2)
+            .map(|p| p.peer_id)
+            == Some(3),
+        "sender found by addr2, not as the peer owning id 0"
+    );
+    check!(
+        rx[0].decrypted,
+        "the addr2 peer's cipher applies (CCMP, decrypt status OK)"
+    );
+    check!(
+        rx[1].addr2.is_none() && r.dp.rx_find_peer(rx[1].peer_id, rx[1].addr2).is_none(),
+        "without addr2 there is no peer (id 0 is not looked up)"
+    );
+    check!(
+        !rx[1].decrypted,
+        "no peer: mpdu_start enctype (not valid → OPEN)"
+    );
+    // A non-zero id is looked up first; one that names no peer falls back
+    // to addr2; peer 0 is reachable only by its address.
+    check!(
+        r.dp.rx_find_peer(3, Some(OTHER)).map(|p| p.peer_id) == Some(3),
+        "mapped id wins over addr2"
+    );
+    check!(
+        r.dp.rx_find_peer(9, Some(BSSID)).map(|p| p.peer_id) == Some(3),
+        "unknown id: addr2"
+    );
+    check!(
+        r.dp.rx_find_peer(0, Some(OTHER)).map(|p| p.peer_id) == Some(0),
+        "peer 0 by its address"
+    );
+    check!(r.dp.rx_find_peer(9, None).is_none(), "unknown id, no addr2");
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_rx_wbm_null_q_desc_peer_by_addr2
+);
+
 /// Firmware side: take a link descriptor from the WBM idle list and fill
 /// it as an MSDU link (`struct hal_rx_msdu_link`) naming `cookies`.
 fn fill_link_desc(io: &RecIo, idle: &mut DevRing, cookies: &[u32], mgr: u32) -> [u32; 2] {

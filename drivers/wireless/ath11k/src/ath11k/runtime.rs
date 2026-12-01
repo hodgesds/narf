@@ -47,7 +47,7 @@ use super::dp_ring::{
     enc, DpHwParams, DpRingSizes, DpServiceOutput, Idr, MichaelMicFailure, RxMsdu, RxPpduStats,
     TxEncap, TxMeta, VifTx, RX_PPDU_MAX_CHAINS,
 };
-use super::dp_ring::{Dp, ETH_HLEN, ETH_P_PAE};
+use super::dp_ring::{Dp, DpPeer, ETH_HLEN, ETH_P_PAE};
 use super::hal::{DmaMem, TransportError};
 use super::htt::{self, HttPpduRate, HttPpduStats, HttTarget, HTT_TARGET_VERSION_TIMEOUT_MS};
 use super::hw::{MsiConfig, RingMask, ATH11K_EXT_IRQ_GRP_NUM_MAX};
@@ -1456,18 +1456,13 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
     /// that client's authorization. Unlike station RX, an AP accepts an
     /// arbitrary Ethernet destination so bridging/routing can decide whether
     /// the frame stays local or leaves another interface.
-    fn rx_ap_msdu(&mut self, vdev_id: u32, m: RxMsdu) {
+    fn rx_ap_msdu(&mut self, vdev_id: u32, peer: DpPeer, m: RxMsdu) {
         let csum_ok = m.csum_ok;
-        let peer_id = m.peer_id;
         let f = m.frame;
         if f.len() < ETH_HLEN {
             self.stats.rx_dropped_short += 1;
             return;
         }
-        let Some(peer) = self.dp.peer_by_id(peer_id).copied() else {
-            self.stats.rx_dropped_not_ours += 1;
-            return;
-        };
         let Some((bssid, authorized)) = self.vdev(vdev_id).and_then(|vdev| {
             let ap = vdev.ap.as_ref().filter(|ap| ap.vdev_id == vdev_id)?;
             let station = ap.peers.iter().find(|station| station.addr == peer.addr)?;
@@ -1521,15 +1516,18 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
     /// goes to the supplicant (`control_port_over_nl80211`), the rest to
     /// the stack). Which EAPOL source the supplicant accepts is its own
     /// rule (wpa_supplicant's `last_eapol_matches_bssid`; `mac.rs`).
-    fn rx_msdu(&mut self, m: RxMsdu) {
-        let peer_id = m.peer_id;
-        let Some(peer) = self.dp.peer_by_id(peer_id).copied() else {
+    pub(super) fn rx_msdu(&mut self, m: RxMsdu) {
+        // ath11k_dp_rx_deliver_msdu: `ath11k_dp_rx_h_find_peer` again
+        // (peer id, else addr2) for the station mac80211 receives on. A
+        // WBM `DESC_ADDR_ZERO` MSDU has no peer id and is found by addr2;
+        // without a station mac80211 drops the data frame.
+        let Some(peer) = self.dp.rx_find_peer(m.peer_id, m.addr2).copied() else {
             self.stats.rx_dropped_not_ours += 1;
             return;
         };
         let vdev_id = peer.vdev_id as u32;
         if self.vdev(vdev_id).is_some_and(|vdev| vdev.ap.is_some()) {
-            self.rx_ap_msdu(vdev_id, m);
+            self.rx_ap_msdu(vdev_id, peer, m);
             return;
         }
         let csum_ok = m.csum_ok;

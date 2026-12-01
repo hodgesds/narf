@@ -41,7 +41,9 @@
 //! [`super::dp_peer`] (state in [`Dp::peer_rx`]); until a peer's queues
 //! are set up, its unicast frames arrive through the WBM error path as
 //! `REO_DEST_RING_ERROR_CODE_DESC_ADDR_ZERO`, which Linux and NARF both
-//! deliver.
+//! deliver: that path has no `rxcb->peer_id`, so the sender is found again
+//! by the MPDU start's addr2 ([`Dp::rx_find_peer`], Linux
+//! `ath11k_dp_rx_h_find_peer`).
 //!
 //! WCN6855's Linux `hw_params` has `supports_monitor = false` (mac80211
 //! removes monitor iftype after registration), so it has no monitor
@@ -1053,12 +1055,19 @@ pub struct TxCompletion {
 }
 
 /// A delivered MSDU.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RxMsdu {
     /// Ethernet II frame (DA, SA, ethertype, payload).
     pub frame: Vec<u8>,
     pub mac_id: u8,
+    /// `rxcb->peer_id`: the REO destination ring's peer (the MPDU start's
+    /// `sw_peer_id` for a group-addressed MPDU); 0 when the ring did not
+    /// supply one (the WBM error path). Resolve the sender with
+    /// [`Dp::rx_find_peer`], never with this id alone.
     pub peer_id: u16,
+    /// `rx_mpdu_start.addr2` when `MAC_ADDR2_VALID`
+    /// (`ath11k_dp_rxdesc_mpdu_start_addr2`).
+    pub addr2: Option<[u8; 6]>,
     pub tid: u8,
     pub seq_no: u16,
     pub is_first_msdu: bool,
@@ -2476,6 +2485,22 @@ impl Dp {
         self.peers.iter().find(|p| p.peer_id == peer_id)
     }
 
+    /// Linux `ath11k_dp_rx_h_find_peer` (dp_rx.c:2208-2227), used by
+    /// `ath11k_dp_rx_h_mpdu` and again by `ath11k_dp_rx_deliver_msdu`
+    /// (dp_rx.c:2457) for the station it hands mac80211: a non-zero
+    /// `rxcb->peer_id` is looked up first; when it is 0 (the WBM
+    /// `DESC_ADDR_ZERO` path) or names no peer, the MPDU start's valid
+    /// addr2 finds the peer by address (`ath11k_peer_find_by_addr`).
+    pub fn rx_find_peer(&self, peer_id: u16, addr2: Option<[u8; 6]>) -> Option<&DpPeer> {
+        if peer_id != 0 {
+            if let Some(peer) = self.peer_by_id(peer_id) {
+                return Some(peer);
+            }
+        }
+        let addr2 = addr2?;
+        self.peers.iter().find(|p| p.addr == addr2)
+    }
+
     /// Set a peer's cipher (the key-install path's `peer->sec_type` /
     /// `sec_type_grp`).
     pub fn set_peer_sec_type(&mut self, peer_id: u16, ucast: u32, mcast: u32) -> bool {
@@ -3296,19 +3321,9 @@ impl Dp {
             seq_no = rxd.mpdu_start_seq_no();
         }
 
-        // ath11k_dp_rx_h_find_peer
-        let mut peer = if peer_id != 0 {
-            self.peer_by_id(peer_id).copied()
-        } else {
-            None
-        };
-        if peer.is_none() {
-            let v = rxd.mpdu_info1();
-            if v & RX_MPDU_START_INFO1_MAC_ADDR2_VALID != 0 {
-                let a2 = rxd.addr2();
-                peer = self.peers.iter().find(|p| p.addr == a2).copied();
-            }
-        }
+        let addr2 =
+            (rxd.mpdu_info1() & RX_MPDU_START_INFO1_MAC_ADDR2_VALID != 0).then(|| rxd.addr2());
+        let peer = self.rx_find_peer(peer_id, addr2).copied();
         let enctype = match peer {
             Some(p) => {
                 if is_mcbc {
@@ -3371,7 +3386,7 @@ impl Dp {
             && skb.is_last_msdu
             && !skb.is_frag
         {
-            let Some(key) = self.tkip_rx_mic_key(peer_id) else {
+            let Some(key) = peer.and_then(|p| self.tkip_rx_mic_key(p.peer_id)) else {
                 if let Some(peer) = peer {
                     self.record_mic_failure(peer, is_mcbc);
                 }
@@ -3406,6 +3421,7 @@ impl Dp {
             frame,
             mac_id: skb.mac_id,
             peer_id,
+            addr2,
             tid: skb.tid,
             seq_no,
             is_first_msdu: skb.is_first_msdu,
