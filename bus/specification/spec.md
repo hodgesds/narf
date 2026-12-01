@@ -708,8 +708,10 @@ pub unsafe fn dma::pci_from_dt(blob: &[u8], domain: u16, devfns: Option<&[u8]>,
                                default_coherent: bool) -> Result<DmaDevice, IoError>;
 ```
 
-x86_64 is always coherent with no pools (Linux x86 `dev_is_dma_coherent`
-is constant true). aarch64 PCI functions take their host bridge node's
+A PCI function's `DmaDevice` starts with Linux's PCI default masks,
+`DMA_BIT_MASK(32)` for both (`pci_setup_device`), until its driver calls
+`dma_set_mask_and_coherent` (`io/` §3). x86_64 is always coherent with no
+pools (Linux x86 `dev_is_dma_coherent` is constant true). aarch64 PCI functions take their host bridge node's
 `of_dma_is_coherent` (non-coherent by default and for an unresolved
 `dma-mem` interconnect parent), the function node's `memory-region[0]`
 `shared-dma-pool` as device pool, and — non-coherent without one — the
