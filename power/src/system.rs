@@ -236,6 +236,15 @@ pub fn default_hibernation_mode() -> HibernationMode {
     hibernation_mode(narf_aml::evaluate_s4())
 }
 
+/// Whether `power_down()` in `mode` first runs the devices' poweroff
+/// callbacks: only `HIBERNATION_PLATFORM` does (`hibernation_platform_enter`
+/// → `dpm_suspend_start(PMSG_HIBERNATE)`); `HIBERNATION_SHUTDOWN` is
+/// `kernel_power_off`, whose `device_shutdown` runs the shutdown callbacks
+/// of the thawed devices instead.
+pub fn hibernation_runs_poweroff(mode: HibernationMode) -> bool {
+    mode == HibernationMode::Platform
+}
+
 /// `power_down()` once the image is on disk. Never returns.
 ///
 /// - **Platform:** `hibernation_platform_enter`'s ACPI half: `\_PTS(4)`, then
@@ -243,7 +252,9 @@ pub fn default_hibernation_mode() -> HibernationMode {
 ///   The console is flushed, but no shutdown hook runs: the devices are
 ///   already powered off. If the platform does not power down, this falls
 ///   through to S5, as `power_down` does.
-/// - **Shutdown:** [`power_off`], with its device shutdown.
+/// - **Shutdown:** [`power_off`] (`kernel_power_off`), with its device
+///   shutdown: the hook list and the bound PCI drivers' `shutdown`
+///   callbacks (`pci_device_shutdown`) on the thawed devices.
 pub fn hibernation_power_down(mode: HibernationMode) -> ! {
     match mode {
         #[cfg(target_arch = "x86_64")]

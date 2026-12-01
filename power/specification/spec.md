@@ -1505,6 +1505,7 @@ pub enum HibernationMode { Platform, Shutdown }             // hibernation_mode,
 pub fn hibernation_mode(s4: Option<(u8, u8)>) -> HibernationMode;
 pub fn default_hibernation_mode() -> HibernationMode;       // narf_aml::evaluate_s4()
 pub fn hibernation_power_down(mode: HibernationMode) -> !;  // power_down()
+pub fn hibernation_runs_poweroff(mode: HibernationMode) -> bool; // Platform only
 // narf_aml
 pub fn evaluate_s4() -> Option<(u8, u8)>;                    // \_S4_ SLP_TYPa/b, as evaluate_s5
 ```
@@ -1519,8 +1520,16 @@ then), which is x86_64 only. Otherwise it is `Shutdown`.
   run the devices' poweroff callbacks, so no shutdown hook runs; only the
   console is flushed. A platform that does not power down falls through to
   S5, as `power_down` does.
-- **`Shutdown`:** `power_off()` with its device shutdown, the devices
-  thawed. aarch64 always takes this, so PSCI `SYSTEM_OFF`.
+- **`Shutdown`:** `power_off()` (`kernel_power_off`) with its device
+  shutdown, the devices thawed: the shutdown hooks and the bound PCI
+  drivers' `shutdown` callbacks run, the poweroff callbacks do not
+  (`hibernation_runs_poweroff` is false). aarch64 always takes this, so
+  PSCI `SYSTEM_OFF`.
+
+The hibernation entry runs the poweroff fan-out only for `Platform`. A
+`Busy` poweroff callback rolls the hibernation back (Linux `-EBUSY`); any
+other failure restores the devices and powers off through `Shutdown`, as
+`power_down` falls through when `hibernation_platform_enter` fails.
 
 The wake from S4 is a cold boot. The image's restore belongs to the
 resume environment (`power/research/s4-hibernation-plan.md`, lane 8).
