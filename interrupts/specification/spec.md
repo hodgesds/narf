@@ -236,7 +236,19 @@ pub fn vector::alloc() -> Result<u8, VectorError>;
 pub fn vector::alloc_block(n: u8) -> Result<u8, VectorError>;
 pub fn vector::alloc_block_aligned(n: u8, align: u8) -> Result<u8, VectorError>;
 pub fn vector::free(vector: u8) -> Result<(), VectorError>;
+
+/// Linux `irq_update_affinity_hint`: `desc->affinity_hint` per allocated
+/// vector, a `u64` CPU mask (CPU n = bit n). `NoVector` (-EINVAL) for a
+/// vector nobody allocated; `vector::free` drops the hint.
+pub fn affinity::irq_update_affinity_hint(vector: u8, mask: Option<u64>)
+    -> Result<(), affinity::AffinityError>;
+pub fn affinity::affinity_hint(vector: u8) -> Option<u64>;
+pub enum affinity::AffinityError { NoVector }
 ```
+
+A hint only records the driver's preference, as Linux's does; it never
+retargets the interrupt (`irq_set_affinity_and_hint`'s `__irq_set_affinity`
+is not provided). The MSI / MSI-X owner programs its own target CPU.
 
 SPI contract (aarch64). `configure_spi` disables the INTID, clears its
 pending state, sets priority 0xA0, programs `GICD_ICFGR` (edge/level),
