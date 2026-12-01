@@ -594,6 +594,16 @@ fn register_vlan_device_common(
     // `ndo_start_xmit` with the skb's fields (`skb->priority` for the
     // egress map).
     iface::set_send_info(&name, v.id, vlan_dev_hard_start_xmit);
+    // `dev_net_set(new_dev, net)`: the real device's namespace (the
+    // request's, where it was looked up). NARF registers in the initial one,
+    // so the device moves before anything else knows it.
+    if real.net_ns_id != 0 {
+        if let Err(e) = iface::dev_change_net_namespace(&name, real.net_ns_id) {
+            iface::unregister(&name);
+            undo();
+            return Err(e);
+        }
+    }
     // `register_vlan_dev`: `netdev_upper_dev_link(real_dev, dev)` after
     // `register_netdevice`; a failure unregisters the device
     // (`out_unregister_netdev`) and unwinds as above.
@@ -1547,13 +1557,30 @@ pub(crate) fn dev_unregistered(dev: &NetIfaceSnapshot) {
 /// `vlan_device_event` / `vlan_dev_work` for a VLAN device's real device
 /// and for VLAN devices themselves, on the netdev notifier chain.
 fn vlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
-    if event == nn::NETDEV_UNREGISTER {
+    // NETDEV_UNREGISTER of a device still registered is a namespace move
+    // (`dev->reg_state != NETREG_UNREGISTERING`).
+    let moving =
+        event == nn::NETDEV_UNREGISTER && iface::lookup_ifindex(info.dev.ifindex).is_some();
+    if event == nn::NETDEV_UNREGISTER && !moving {
         VLAN_FEATURES.lock().retain(|(i, _)| *i != info.dev.ifindex);
     }
     if !active() {
         return nn::NOTIFY_DONE;
     }
     let name = info.dev.name.as_str();
+    // `__vlan_device_event` of a VLAN device that moves: its
+    // `/proc/net/vlan` file goes with NETDEV_UNREGISTER and comes back with
+    // NETDEV_REGISTER; "twiddle thumbs on netns device moves" for the rest.
+    if moving {
+        if is_vlan_dev(name) {
+            proc_rem_dev(name);
+        }
+        return nn::NOTIFY_DONE;
+    }
+    if event == nn::NETDEV_REGISTER && is_vlan_dev(name) {
+        proc_add_dev(name);
+        return nn::NOTIFY_DONE;
+    }
     match event {
         nn::NETDEV_UP | nn::NETDEV_DOWN => real_dev_link_event(name),
         nn::NETDEV_CHANGE => real_dev_carrier_event(name),

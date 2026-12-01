@@ -401,7 +401,7 @@ fn parse_rxsc_config<'a>(
 }
 
 /// `get_dev_from_nl`: -ENODEV for an ifindex that is no MACsec device of
-/// the sender's namespace (NARF's MACsec devices are in the initial one).
+/// the sender's namespace.
 /// A sender authorised only by a delegated interface handle reaches the
 /// device that handle names.
 fn get_dev_from_nl(
@@ -409,9 +409,8 @@ fn get_dev_from_nl(
     ctx: &RequestContext<'_>,
 ) -> core::result::Result<Arc<MacsecDev>, i32> {
     let ifindex = get_u32(attrs[usize::from(MACSEC_ATTR_IFINDEX)].ok_or(EINVAL)?);
-    if ctx.net_ns_id != 0 {
-        return Err(ENODEV);
-    }
+    // `__dev_get_by_index(genl_info_net(info), ifindex)`.
+    crate::iface::by_index_in(ctx.net_ns_id, ifindex).ok_or(ENODEV)?;
     let dev = dev::by_ifindex(ifindex).ok_or(ENODEV)?;
     if !ctx.capable && ctx.admin.is_none_or(|a| a.iface_name() != dev.name) {
         return Err(EPERM);

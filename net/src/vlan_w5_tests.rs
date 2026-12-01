@@ -834,3 +834,42 @@ fn smoke_vlan_egress_map_uses_skb_priority() -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/vlan", smoke_vlan_egress_map_uses_skb_priority);
+
+/// Namespace moves (`vlan_device_event` "twiddle thumbs on netns device
+/// moves"): a VLAN device created through a real device of another
+/// namespace lives there; moving the VLAN device keeps it a VLAN device
+/// with its `/proc/net/vlan` file back (`__vlan_device_event`); moving the
+/// real device leaves its VLAN devices alone.
+fn smoke_vlan_netns_moves() -> TestResult {
+    const NS: u64 = 0x5e5e_0002;
+    let real = Real::new(0x7b09);
+    let r = (|| {
+        iface::dev_change_net_namespace(&real.name, NS).map_err(|_| "move real")?;
+        let mut data = Vec::new();
+        put(&mut data, vlan::IFLA_VLAN_ID, &40u16.to_ne_bytes());
+        let req = crate::netlink_route::link_ops::LinkReq {
+            ifname: Some("vw5n.40"),
+            link: Some(real.ifindex()),
+            net_ns_id: NS,
+            ..Default::default()
+        };
+        let v = (vlan::VLAN_LINK_OPS.newlink)(&req, Some(&data)).map_err(|_| "newlink in NS")?;
+        let r = (|| {
+            if iface::lookup(&v).map(|d| d.net_ns_id) != Some(NS) {
+                return Err("VLAN device not in its real device's namespace");
+            }
+            iface::dev_change_net_namespace(&v, 0).map_err(|_| "move vlan")?;
+            iface::dev_change_net_namespace(&real.name, 0).map_err(|_| "move real back")?;
+            if !vlan::is_vlan_dev(&v) || vlan::proc_dev_show(&v).is_empty() {
+                return Err("a moved VLAN device or its real device lost it");
+            }
+            Ok(())
+        })();
+        del_vlan(&v);
+        r
+    })();
+    let _ = iface::dev_change_net_namespace(&real.name, 0);
+    drop(real);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/vlan", smoke_vlan_netns_moves);

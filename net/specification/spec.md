@@ -360,8 +360,14 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   `rx_handler`: SecTAG validation, replay window, validation modes,
   `macsec_post_decrypt`, `handle_not_macsec`, the `nosci` path) and the
   counters Linux keeps (per-SA / per-SC / per-SecY, `tstats` packets and
-  bytes, `rx_dropped` / `tx_dropped` / `rx_errors`). Devices live in the
-  initial namespace; `iface::unregister` of a lower device deletes its
+  bytes, `rx_dropped` / `tx_dropped` / `rx_errors`). A device is created
+  in the sender's namespace on a real device of that namespace; the genl
+  family reaches and dumps only the sender's namespace's devices; a
+  changelink that reaches the real device's driver across namespaces is
+  `EPERM` (`macsec_changelink_check_netns`; NARF's link ops carry no
+  sender credentials, so CAP_NET_ADMIN there is never assumed); a lower
+  device moved to another namespace takes its MACsec devices with it.
+  `iface::unregister` of a lower device deletes its
   MACsec devices (`macsec_notify(NETDEV_UNREGISTER)`), and `macsec_notify`
   on the netdev notifier chain stacks the lower device's carrier
   (NETDEV_UP / DOWN / CHANGE, `netif_stacked_transfer_operstate`), lowers

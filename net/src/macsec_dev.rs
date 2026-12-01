@@ -31,8 +31,18 @@
 //! * Linux-only pieces with no NARF counterpart: the transmit side of the
 //!   `METADATA_MACSEC` dst (no driver here reads it), the PHY
 //!   offload (`phydev->macsec_ops`; `offload phy` is -EOPNOTSUPP as for a
-//!   PHY without ops) and the cross-namespace checks (devices live in the
-//!   initial namespace).
+//!   PHY without ops).
+//! * Namespaces: a device is created in the sender's namespace with a real
+//!   device of that namespace (NARF requests have no IFLA_LINK_NETNSID);
+//!   the genl family reaches only the sender's namespace's devices; a real
+//!   device moved to another namespace takes its MACsec devices with it
+//!   (`macsec_notify(NETDEV_UNREGISTER)`); a changelink that reaches the
+//!   real device's driver across namespaces is refused
+//!   (`macsec_changelink_check_netns`). LINUX-GAP: the rtnl link ops carry
+//!   no sender credentials, so CAP_NET_ADMIN over the real device's
+//!   namespace is never assumed (`rtnl_dev_link_net_capable` would allow
+//!   it); a device created in another namespace is registered in the
+//!   initial one and moved (NETDEV_UNREGISTER / NETDEV_REGISTER there).
 use super::*;
 use core::sync::atomic::AtomicU8;
 
@@ -404,11 +414,9 @@ pub(crate) fn macsec_newlink_at(
     data: Option<&LinkData>,
     ifindex: u32,
 ) -> Result<String> {
-    if req.net_ns_id != 0 {
-        // LINUX-GAP: MACsec devices are created in the initial namespace
-        // only.
-        return Err(EOPNOTSUPP);
-    }
+    // `real_dev = __dev_get_by_index(link_net, ...)`: NARF requests carry
+    // no IFLA_LINK_NETNSID, so `link_net` is the sender's namespace, where
+    // the new device is created too.
     let link = req.link.ok_or(EINVAL)?;
     let real = crate::iface::by_index_in(req.net_ns_id, link).ok_or(ENODEV)?;
     let offload = data
@@ -529,6 +537,15 @@ fn newlink_locked(
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     let name = crate::iface::try_register_with_context(pattern, mac, token, macsec_xmit, ifindex)?;
     crate::iface::set_send_info(&name, token, macsec_xmit_info);
+    // `dev_net_set(dev, net)` before `register_netdevice`: the real
+    // device's namespace. NARF registers in the initial one, so the device
+    // moves before anything else knows it.
+    if real.net_ns_id != 0 {
+        if let Err(e) = crate::iface::dev_change_net_namespace(&name, real.net_ns_id) {
+            crate::iface::unregister(&name);
+            return Err(e);
+        }
+    }
     let ifindex = crate::iface::ifindex_of(&name).ok_or(ENOMEM)?;
     crate::iface::set_sw_netstats(&name, true);
     // `gro_cells_init`, and `register_netdevice`'s `NETIF_F_SOFT_FEATURES`
@@ -668,6 +685,7 @@ pub(crate) fn macsec_changelink(dev: &Arc<MacsecDev>, data: Option<&LinkData>) -
     let Some(data) = data else {
         return Ok(());
     };
+    macsec_changelink_check_netns(dev, data, |_| false)?;
     if data.cipher_suite.is_some()
         || data.icv_len.is_some()
         || data.sci.is_some()
@@ -681,6 +699,31 @@ pub(crate) fn macsec_changelink(dev: &Arc<MacsecDev>, data: Option<&LinkData>) -
         |secy| macsec_changelink_common(secy, data),
         data.offload,
     )
+}
+
+/// `macsec_changelink_check_netns`: a change that reaches the real
+/// device's driver (any change of an offloaded SecY, or one of the offload
+/// state) needs CAP_NET_ADMIN over the real device's namespace when that is
+/// not the MACsec device's (`rtnl_dev_link_net_capable`); `capable_in`
+/// answers for a namespace. -EPERM otherwise.
+fn macsec_changelink_check_netns(
+    dev: &MacsecDev,
+    data: &LinkData,
+    capable_in: impl Fn(u64) -> bool,
+) -> Result<()> {
+    let reaches_real_dev = dev.is_offloaded()
+        || data
+            .offload
+            .is_some_and(|o| OffloadKind::from_u8(o) != Some(dev.offload()));
+    let ns = |i: u32| crate::iface::lookup_ifindex(i).map(|d| d.net_ns_id);
+    let (mine, real) = (ns(dev.ifindex), ns(dev.real_ifindex));
+    if !reaches_real_dev || mine == real || real.is_some_and(&capable_in) {
+        return Ok(());
+    }
+    crate::netlink_route::link_ops::set_extack(
+        "Changing a MACsec device whose real device is in another network namespace requires CAP_NET_ADMIN in that namespace",
+    );
+    Err(crate::netlink_route::EPERM)
 }
 
 /// [`super::OffloadedSecY::update_secy`]: `macsec_changelink` with the
@@ -925,6 +968,16 @@ fn macsec_notify(event: u32, info: &crate::netdev_notifier::NetdevNotifierInfo<'
         nn::NETDEV_DOWN | nn::NETDEV_UP | nn::NETDEV_CHANGE => {
             for d in secys_on(&real.name) {
                 crate::iface::set_link_metadata(&d.name, real.carrier, None, None);
+            }
+        }
+        // NETDEV_UNREGISTER of a lower device that is still registered:
+        // `dev_change_net_namespace` moving it. macsec_notify has no
+        // `reg_state` check, so its MACsec devices are deleted as for an
+        // unregister (an unregister proper is [`netdev_unregistered`]).
+        nn::NETDEV_UNREGISTER if crate::iface::lookup_ifindex(real.ifindex).is_some() => {
+            for d in secys_on(&real.name) {
+                let _rtnl = rtnl_lock();
+                common_dellink_locked(&d, None);
             }
         }
         nn::NETDEV_CHANGEMTU => {

@@ -630,3 +630,107 @@ fn smoke_macsec_tx_keeps_priority_and_queue() -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/macsec", smoke_macsec_tx_keeps_priority_and_queue);
+
+/// The first `NLMSG_ERROR`'s errno (0: ACK), `None` without one.
+fn ack(replies: &[Vec<u8>]) -> Option<i32> {
+    replies.iter().find_map(|r| {
+        (r.len() >= 20 && u16::from_ne_bytes([r[4], r[5]]) == 2)
+            .then(|| -i32::from_ne_bytes([r[16], r[17], r[18], r[19]]))
+    })
+}
+
+fn mk_in(lower: &Lower, ns: u64, offload: OffloadKind, port: u16) -> Result<String> {
+    dev::macsec_newlink(
+        &NewLink {
+            name: None,
+            link: Some(lower.ifindex()),
+            address: None,
+            net_ns_id: ns,
+        },
+        Some(&LinkData {
+            offload: Some(offload as u8),
+            port: Some(port),
+            ..LinkData::default()
+        }),
+    )
+}
+
+/// Namespaces: a MACsec device is created in the sender's namespace on a
+/// real device of that namespace; the genl family reaches it only from
+/// there (`get_dev_from_nl`'s `__dev_get_by_index(net, ...)`) and dumps
+/// only that namespace's devices; a real device that moves takes its
+/// MACsec devices with it (`macsec_notify(NETDEV_UNREGISTER)`);
+/// `macsec_changelink_check_netns`: with the MACsec device moved away from
+/// its real device, a change that reaches the real device's driver is
+/// -EPERM, a local one of a software SecY is not.
+fn smoke_macsec_netns() -> TestResult {
+    const NS: u64 = 0x5e5e_0001;
+    let lower = Lower::new(0x5E56, [2, 0x5e, 5, 0, 0, 7], CTAG_FILTER, CTAG_FILTER);
+    set_macsec_offload(&lower.name, Arc::new(Accept));
+    let r = (|| {
+        crate::iface::dev_change_net_namespace(&lower.name, NS).map_err(|_| "move lower")?;
+        let sw = mk_in(&lower, NS, OffloadKind::Off, 1).map_err(|_| "newlink in NS")?;
+        let swd = dev::by_name(&sw).ok_or("sw")?;
+        if crate::iface::lookup(&sw).map(|d| d.net_ns_id) != Some(NS) {
+            return Err("MACsec device not in the sender's namespace");
+        }
+        let mut a = super::genl::Attrs::default();
+        a.u32(MACSEC_ATTR_IFINDEX, swd.ifindex);
+        let mut rx = super::genl::Attrs::default();
+        rx.sci(MACSEC_RXSC_ATTR_SCI, make_sci([2, 0, 0, 0, 0, 3], 1));
+        a.nest(MACSEC_ATTR_RXSC_CONFIG, rx);
+        if ack(&genl_in(0, MACSEC_CMD_ADD_RXSC, &a.0, false)) != Some(19)
+            || ack(&genl_in(NS, MACSEC_CMD_ADD_RXSC, &a.0, false)) != Some(0)
+        {
+            return Err("genl reached a device outside the sender's namespace");
+        }
+        let (in_ns, _) = dumped(&genl_in(NS, MACSEC_CMD_GET_TXSC, &[], true));
+        let (in_init, _) = dumped(&genl_in(0, MACSEC_CMD_GET_TXSC, &[], true));
+        let has = |m: &[(u32, u16)], i: u32| m.iter().any(|x| x.0 == i);
+        if !has(&in_ns, swd.ifindex) || has(&in_init, swd.ifindex) {
+            return Err("the dump crossed namespaces");
+        }
+        // The real device moves back: its MACsec device goes.
+        crate::iface::dev_change_net_namespace(&lower.name, 0).map_err(|_| "move back")?;
+        if dev::by_name(&sw).is_some() || crate::iface::lookup(&sw).is_some() {
+            return Err("a moved real device kept its MACsec device");
+        }
+        // MACsec devices moved away from their real device.
+        let sw = mk_in(&lower, 0, OffloadKind::Off, 2).map_err(|_| "sw")?;
+        let hw = mk_in(&lower, 0, OffloadKind::Mac, 3).map_err(|_| "hw")?;
+        let r = (|| {
+            let (swd, hwd) = (
+                dev::by_name(&sw).ok_or("sw")?,
+                dev::by_name(&hw).ok_or("hw")?,
+            );
+            for n in [&sw, &hw] {
+                crate::iface::dev_change_net_namespace(n, NS).map_err(|_| "move macsec")?;
+            }
+            let local = LinkData {
+                encrypt: Some(true),
+                ..LinkData::default()
+            };
+            let to_hw = LinkData {
+                offload: Some(OffloadKind::Mac as u8),
+                ..LinkData::default()
+            };
+            if dev::macsec_changelink(&swd, Some(&local)).is_err()
+                || dev::macsec_changelink(&swd, Some(&to_hw)) != Err(1)
+                || dev::macsec_changelink(&hwd, Some(&local)) != Err(1)
+            {
+                return Err("macsec_changelink_check_netns differs");
+            }
+            Ok(())
+        })();
+        for n in [&sw, &hw] {
+            if let Some(d) = dev::by_name(n) {
+                dev::macsec_dellink(&d);
+            }
+        }
+        r
+    })();
+    let _ = crate::iface::dev_change_net_namespace(&lower.name, 0);
+    drop(lower);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/macsec", smoke_macsec_netns);
