@@ -499,6 +499,15 @@ headroom and tailroom), and `bpf_xdp_adjust_head` / `_tail` follow Linux's
 `xdp_buff` bounds (`-EINVAL`), on the staged generic buffer and a bare frame
 too.
 
+`BPF_MAP_TYPE_XSKMAP` (`MapKind::XskMap`, array storage, 4-byte key and
+value) holds AF_XDP sockets by `narf_net::bypass::xsk` map id:
+`BPF_MAP_UPDATE_ELEM` takes the socket fd (`xsk_map_update_elem`: `-EBADF` /
+`-ENOTSOCK`, `-EOPNOTSUPP` for another family, `-ENOBUFS` without an RX
+ring, the `BPF_NOEXIST` / `BPF_EXIST` slot rules), a syscall lookup is
+`-EOPNOTSUPP` (`xsk_map_lookup_elem_sys_only`), delete empties the slot, and
+`bpf_redirect_map(xsks, key, flags)` arms `RedirectTarget::Xsk(id)` for a
+live socket or returns the fallback action (`__xsk_map_lookup_elem` miss).
+
 The XDP context has four words: `data`, `data_end`, `data_meta` (a writable
 `PtrKind::Mem` of its own key) and the metadata area's exclusive end (`data`
 again, `PtrKind::MemEnd` of that key) — Linux's `struct xdp_md` has

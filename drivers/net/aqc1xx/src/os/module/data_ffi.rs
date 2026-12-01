@@ -159,6 +159,7 @@ pub const ACT_TX: i64 = 3;
 pub const ACT_REDIRECT: i64 = 4;
 pub const ACT_REDIRECT_CPU: i64 = 5;
 pub const ACT_BROADCAST: i64 = 6;
+pub const ACT_REDIRECT_XSK: i64 = 7;
 /// `data`, `data_end`, queue, flags, `nr_frags`, `data_meta`.
 pub const RUN_HDR_WORDS: usize = 6;
 pub const RUN_FRAG_WORDS: usize = 3;

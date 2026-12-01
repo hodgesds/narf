@@ -3973,6 +3973,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                                         buf.as_mut_slice(),
                                         rx_hdr_len,
                                         end,
+                                        pair_idx as u32,
                                     )
                                 })
                                 .unwrap_or(false);
@@ -4440,6 +4441,7 @@ impl VirtioNetPci {
                             buf.as_mut_slice(),
                             rx_hdr_len,
                             end,
+                            pair_idx as u32,
                         ) {
                             self.xdp_tx_kick();
                         }
@@ -4787,6 +4789,7 @@ impl VirtioNetPci {
         buf: &mut [u8],
         rx_hdr_len: usize,
         end: usize,
+        queue: u32,
     ) -> bool {
         use narf_net::bypass::classifier::{self, XdpAction};
         let flags = buf.first().copied().unwrap_or(0);
@@ -4824,6 +4827,15 @@ impl VirtioNetPci {
             // `ndo_xdp_xmit` (`__xdp_enqueue`); a failure is XDP_DROP.
             XdpAction::Redirect { ifindex } => {
                 if classifier::xdp_redirect(ifindex, frame).is_err() {
+                    classifier::count_xdp_tx_drop();
+                    narf_net::iface::note_rx_drop(name, 1);
+                }
+                false
+            }
+            // xdp_do_redirect into an XSK map: __xsk_map_redirect →
+            // xsk_rcv (copy mode); a failure is XDP_DROP.
+            XdpAction::RedirectXsk { id } => {
+                if classifier::xsk_rcv(id, name, queue, frame).is_err() {
                     classifier::count_xdp_tx_drop();
                     narf_net::iface::note_rx_drop(name, 1);
                 }

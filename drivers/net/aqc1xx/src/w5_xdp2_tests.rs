@@ -430,3 +430,120 @@ fn smoke_aqc_w5_xdp2_no_metadata_room() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc_w5_xdp2_no_metadata_room);
+
+// ── XSK map redirect ────────────────────────────────────────────────
+
+/// XDP_REDIRECT into an XSK map on Atlantic → `__xsk_map_redirect` →
+/// `xsk_rcv` (copy mode, the pages are `MEM_TYPE_PAGE_SHARED`): a socket
+/// bound to the interface and the frame's queue gets the frame copied into
+/// a FILL chunk and its descriptor on the RX ring (`xdp_redirect`); the RX
+/// page keeps no extra reference (`xdp_return_buff`). Another queue is
+/// `xsk_rcv_check`'s `-EINVAL` and an empty FILL ring `-ENOMEM` with
+/// `rx_dropped` — both `xdp_aborted`.
+fn smoke_aqc_w5_xdp2_xsk_redirect_copies_into_umem() -> TestResult {
+    let name = narf_net::iface::register("aqw5xk%d", [0x02, 0, 0, 0, 0x7b, 1], refuse_send);
+    let result = (|| {
+        let Ok(umem) = narf_net::bypass::Umem::register(8192, 2048) else {
+            return TestResult::Skip("Umem::register NoMemory");
+        };
+        let mut parts = narf_net::bypass::XdpSocket::create(umem);
+        if parts.socket.bind(name.clone(), 0).is_err() {
+            return TestResult::Fail("bind failed");
+        }
+        let _ = parts.fill_prod.try_send(
+            narf_net::bypass::UmemSlot {
+                frame_idx: 2,
+                len: 0,
+            }
+            .pack(),
+        );
+        let id = narf_net::bypass::xsk::xsk_map_id(&parts.socket);
+        let mut hw = b0_hw();
+        let run = |hw: &mut crate::hw::AqHw, queue: u16| {
+            let prog = ActProg::new(XdpAction::RedirectXsk { id }, false);
+            let mut r = xdp_rx_ring(8, Some(as_prog(&prog)))?;
+            if !receive_singles(&mut r, hw, 1, 100) {
+                return None;
+            }
+            let mut out = Vec::new();
+            let mut xout = AqXdpOut::default();
+            let mut ctx = crate::ring::AqXdpCtx {
+                iface: &name,
+                tx: None,
+                ops: crate::w3_xdp_tests::ops(),
+                mirror_all: false,
+                mirror_queues: 0,
+                out: &mut xout,
+            };
+            let mut wd = 0;
+            let _ = r.rx_clean_ts(
+                0,
+                &mut wd,
+                64,
+                true,
+                queue,
+                &mut out,
+                None,
+                Some(&mut ctx),
+                Some(hw),
+            );
+            Some((
+                r.stats.rx.xdp_redirect,
+                r.stats.rx.xdp_aborted,
+                r.rxdata[0].page_ref_count(),
+            ))
+        };
+        let Some(ok) = run(&mut hw, 0) else {
+            return TestResult::Fail("ring setup failed");
+        };
+        let got = parts
+            .rx_cons
+            .try_recv()
+            .ok()
+            .flatten()
+            .map(narf_net::bypass::UmemSlot::unpack);
+        if ok != (1, 0, 1)
+            || got
+                != Some(narf_net::bypass::UmemSlot {
+                    frame_idx: 2,
+                    len: 100,
+                })
+        {
+            return TestResult::Fail("the frame did not land in the socket's FILL chunk");
+        }
+        let bytes = parts
+            .socket
+            .umem()
+            .frame_bytes(2)
+            .map(|b| b[..100].to_vec());
+        if bytes.is_none_or(|b| b.iter().any(|&v| v != 0x40)) {
+            return TestResult::Fail("the UMEM chunk does not hold the frame");
+        }
+        let _ = parts.fill_prod.try_send(
+            narf_net::bypass::UmemSlot {
+                frame_idx: 3,
+                len: 0,
+            }
+            .pack(),
+        );
+        // Another queue: xsk_dev_queue_valid fails.
+        if run(&mut hw, 1).map(|r| (r.0, r.1)) != Some((0, 1)) {
+            return TestResult::Fail("a frame of another queue was received");
+        }
+        // The FILL chunk is still there for queue 0, then FILL is empty.
+        let _ = run(&mut hw, 0);
+        let dropped = parts.socket.statistics().rx_dropped;
+        if run(&mut hw, 0).map(|r| (r.0, r.1)) != Some((0, 1))
+            || parts.socket.statistics().rx_dropped != dropped + 1
+        {
+            return TestResult::Fail("an empty FILL ring was not -ENOMEM with rx_dropped");
+        }
+        TestResult::Pass
+    })();
+    let _ = narf_net::iface::unregister(&name);
+    result
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_w5_xdp2_xsk_redirect_copies_into_umem
+);

@@ -444,6 +444,7 @@ pub use super::xdp_dev::{
     XDP_FLAGS_UPDATE_IF_NOEXIST, XDP_XMIT_FLUSH,
 };
 pub use super::xdp_frame::{XdpFrameBuf, XdpFrameInfo, XdpFrameSeg, XdpMemType};
+pub use super::xsk::xsk_rcv;
 
 /// What an [`XdpProgram`] decided.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -469,6 +470,11 @@ pub enum XdpAction {
     /// exactly as `Pass` does — and `cpu` is carried for fidelity/diagnostics.
     /// Cross-CPU steering is the documented degradation.
     RedirectCpu { cpu: u32 },
+    /// `XDP_REDIRECT` into an XSK map: hand the frame to the AF_XDP socket
+    /// the slot named (`__xsk_map_redirect`), by its map id
+    /// ([`super::xsk::xsk_by_id`]); the receiver calls
+    /// [`super::xsk::xsk_rcv`].
+    RedirectXsk { id: u32 },
     /// `XDP_REDIRECT` with `BPF_F_BROADCAST`: fan the (possibly-rewritten) frame
     /// out to every port a devmap named. The port list and the exclude-ingress
     /// flag were staged into this CPU's buffer by [`stage_xdp_broadcast`]; the
@@ -767,7 +773,7 @@ fn count_action(action: XdpAction) {
         XdpAction::Aborted => {
             XDP_ABORTS.fetch_add(1, Ordering::Relaxed);
         }
-        XdpAction::Tx | XdpAction::Redirect { .. } => {
+        XdpAction::Tx | XdpAction::Redirect { .. } | XdpAction::RedirectXsk { .. } => {
             XDP_TXS.fetch_add(1, Ordering::Relaxed);
         }
         XdpAction::RedirectCpu { .. } => {
@@ -815,6 +821,18 @@ pub fn classify_on(iface_name: &str, frame: &mut [u8], queue: Option<u16>) -> (V
         // the same deferral `Transmit`/`Redirect` use; the ports are already
         // staged for the caller to drain.
         (XdpAction::Broadcast, len) => return (Verdict::Broadcast, len),
+        // xdp_do_generic_redirect → __xsk_map_redirect → xsk_generic_rcv: the
+        // skb is copied into the socket's UMEM; a refusal is a drop.
+        (XdpAction::RedirectXsk { id }, len) => {
+            let q = queue.map_or(0, u32::from);
+            return match super::xsk::xsk_generic_rcv(id, iface_name, q, &frame[..len]) {
+                Ok(()) => (Verdict::Consumed, len),
+                Err(_) => {
+                    count_xdp_tx_drop();
+                    (Verdict::Dropped, 0)
+                }
+            };
+        }
         // A cpumap redirect delivers to the local stack — the running CPU is the
         // only RX-processing context — so it continues down this function exactly
         // as `Pass` does, over the possibly-resized `frame[..len]`.

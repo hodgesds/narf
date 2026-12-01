@@ -62,6 +62,10 @@ pub const ACT_TX: i64 = 3;
 pub const ACT_REDIRECT: i64 = 4;
 pub const ACT_REDIRECT_CPU: i64 = 5;
 pub const ACT_BROADCAST: i64 = 6;
+/// An XSK map redirect the kernel already completed on the module's buffer
+/// (`__xsk_map_redirect` → `xsk_rcv`, copy mode): bits 32..63 carry the
+/// positive errno, 0 for success.
+pub const ACT_REDIRECT_XSK: i64 = 7;
 
 /// [`xdp_run`]'s record: `data`, `data_end`, `queue_index`, flags (bit 0
 /// `xdp_buff_has_frags`, bits 32..63 `rxq->frag_size`), `nr_frags`,
@@ -271,6 +275,8 @@ fn encode_action(act: XdpAction) -> i64 {
         XdpAction::Redirect { ifindex } => ACT_REDIRECT | (i64::from(ifindex) << 32),
         XdpAction::RedirectCpu { cpu } => ACT_REDIRECT_CPU | (i64::from(cpu) << 32),
         XdpAction::Broadcast => ACT_BROADCAST,
+        // Completed by `xdp_run` before it returns.
+        XdpAction::RedirectXsk { .. } => ACT_REDIRECT_XSK,
     }
 }
 
@@ -338,6 +344,19 @@ pub unsafe fn xdp_run(owner: u64, h: u64, hard: &mut [u8], rec: &mut [u64]) -> i
         rx_meta: classifier::XdpRxMeta::default(),
     };
     let act = classifier::bpf_prog_run_xdp(&prog, &iface, &mut xb);
+    // xdp_do_redirect into an XSK map: the socket copies the frame now, while
+    // the module still lends its buffer (`__xsk_rcv`).
+    let xsk = match act {
+        XdpAction::RedirectXsk { id } => {
+            let r = if xb.has_frags() {
+                classifier::xsk_rcv(id, &iface, xb.queue_index, &xb.to_vec())
+            } else {
+                classifier::xsk_rcv(id, &iface, xb.queue_index, xb.linear())
+            };
+            Some(r.err().map_or(0, |e| i64::from(e.unsigned_abs())))
+        }
+        _ => None,
+    };
     rec[0] = xb.data as u64;
     rec[1] = xb.data_end as u64;
     rec[5] = xb.data_meta as u64;
@@ -347,7 +366,10 @@ pub unsafe fn xdp_run(owner: u64, h: u64, hard: &mut [u8], rec: &mut [u64]) -> i
     for (i, f) in xb.frags.frags.iter().enumerate() {
         rec[RUN_HDR_WORDS + i * RUN_FRAG_WORDS + 2] = u64::from(f.size);
     }
-    encode_action(act)
+    match xsk {
+        Some(errno) => ACT_REDIRECT_XSK | (errno << 32),
+        None => encode_action(act),
+    }
 }
 
 /// `take_xdp_broadcast`: the devmap ports the last program staged on this

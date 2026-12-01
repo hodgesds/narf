@@ -38,6 +38,9 @@ pub enum RedirectTarget {
     /// (`BPF_F_EXCLUDE_INGRESS`), which the sender resolves since only it knows
     /// the ingress iface.
     Broadcast { n: u32, exclude_ingress: bool },
+    /// Hand the frame to an AF_XDP socket — an XSK map `bpf_redirect_map`;
+    /// the value is the socket's map id (`narf_net::bypass::xsk`).
+    Xsk(u32),
 }
 
 /// The most interface indices a single `BPF_F_BROADCAST` fans out to. A devmap
@@ -52,6 +55,7 @@ pub const MAX_BROADCAST_PORTS: usize = 16;
 const REDIRECT_KIND_IFACE: u64 = 1;
 const REDIRECT_KIND_CPU: u64 = 2;
 const REDIRECT_KIND_BROADCAST: u64 = 3;
+const REDIRECT_KIND_XSK: u64 = 4;
 /// Bit in the broadcast slot's value half marking `BPF_F_EXCLUDE_INGRESS`; the
 /// low 16 bits below it hold the staged port count.
 const BROADCAST_EXCLUDE_INGRESS_BIT: u32 = 1 << 16;
@@ -96,6 +100,7 @@ pub fn take_xdp_redirect_target() -> Option<RedirectTarget> {
             n: value & 0xFFFF,
             exclude_ingress: value & BROADCAST_EXCLUDE_INGRESS_BIT != 0,
         }),
+        REDIRECT_KIND_XSK => Some(RedirectTarget::Xsk(value)),
         // 0 (no request) — or an impossible tag, which we fail closed on.
         _ => None,
     }
@@ -128,6 +133,15 @@ pub fn set_xdp_redirect_cpu(cpu: u32) {
         (REDIRECT_KIND_CPU << 32) | u64::from(cpu),
         Ordering::Relaxed,
     );
+}
+
+/// Arm the AF_XDP socket with map id `id` as this CPU's pending redirect
+/// target — the write an XSK map `bpf_redirect_map` makes
+/// (`ri->tgt_value = xs`, `ri->map_type = BPF_MAP_TYPE_XSKMAP`). Same slot
+/// and masking discipline as [`set_xdp_redirect_iface`].
+pub fn set_xdp_redirect_xsk(id: u32) {
+    XDP_REDIRECT_TARGET[current_cpu()]
+        .store((REDIRECT_KIND_XSK << 32) | u64::from(id), Ordering::Relaxed);
 }
 
 /// Arm a broadcast fan-out over `ports` — the write a

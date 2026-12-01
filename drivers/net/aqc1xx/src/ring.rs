@@ -1477,6 +1477,22 @@ impl AqRing {
                 }
                 None
             }
+            XdpAction::RedirectXsk { id } => {
+                // __xdp_do_redirect_xsk → __xsk_map_redirect → xsk_rcv: copy
+                // mode (Atlantic's pages are MEM_TYPE_PAGE_SHARED), then
+                // xdp_return_buff — the frame's page references go here.
+                let q = u32::from(frame.queue);
+                let r = if frame.is_linear() {
+                    classifier::xsk_rcv(id, ctx.iface, q, frame.as_xdp_frame().data)
+                } else {
+                    classifier::xsk_rcv(id, ctx.iface, q, &frame.to_vec())
+                };
+                match r {
+                    Ok(()) => self.stats.rx.xdp_redirect += 1,
+                    Err(_) => self.stats.rx.xdp_aborted += 1,
+                }
+                None
+            }
             XdpAction::RedirectCpu { .. } => {
                 if !converts {
                     self.stats.rx.xdp_aborted += 1;

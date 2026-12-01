@@ -86,6 +86,7 @@ impl BpfXdp {
                     XdpAction::Redirect { ifindex }
                 }
                 Some(crate::kfuncs::RedirectTarget::Cpu(cpu)) => XdpAction::RedirectCpu { cpu },
+                Some(crate::kfuncs::RedirectTarget::Xsk(id)) => XdpAction::RedirectXsk { id },
                 Some(crate::kfuncs::RedirectTarget::Broadcast { n, exclude_ingress }) => {
                     let mut ports = [0u32; crate::kfuncs::MAX_BROADCAST_PORTS];
                     let n = (n as usize).min(ports.len());
@@ -203,6 +204,10 @@ impl BpfXdp {
                         // NARF's single RX-processing context is local delivery.
                         Some(crate::kfuncs::RedirectTarget::Cpu(cpu)) => {
                             XdpAction::RedirectCpu { cpu }
+                        }
+                        // An XSK map redirect: the socket's map id.
+                        Some(crate::kfuncs::RedirectTarget::Xsk(id)) => {
+                            XdpAction::RedirectXsk { id }
                         }
                         // A devmap broadcast: copy the staged ports out of the
                         // BPF-side buffer and hand them to the net classifier,

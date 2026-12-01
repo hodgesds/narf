@@ -54,8 +54,17 @@ pub mod bypass {
             Drop,
             Aborted,
             Tx,
-            Redirect { ifindex: u32 },
-            RedirectCpu { cpu: u32 },
+            Redirect {
+                ifindex: u32,
+            },
+            RedirectCpu {
+                cpu: u32,
+            },
+            /// An XSK map redirect the kernel completed inside
+            /// `narf_xdp_run` (`id` is its positive errno, 0: received).
+            RedirectXsk {
+                id: u32,
+            },
             Broadcast,
         }
 
@@ -247,6 +256,16 @@ pub mod bypass {
                 )
             })
         }
+        /// `__xsk_map_redirect` → `xsk_rcv`: the kernel already ran it on
+        /// the module's buffer inside `narf_xdp_run` (the frame is copied
+        /// while the module lends it); this reports that result.
+        pub fn xsk_rcv(id: u32, _iface: &str, _queue: u32, _data: &[u8]) -> Result<(), i32> {
+            if id == 0 {
+                Ok(())
+            } else {
+                Err(-(id as i32))
+            }
+        }
         /// `take_xdp_broadcast`: the ports the last program staged on this
         /// CPU and its exclude-ingress flag.
         pub fn take_xdp_broadcast(ports: &mut [u32]) -> (usize, bool) {
@@ -268,6 +287,7 @@ pub mod bypass {
                 ffi::ACT_REDIRECT => XdpAction::Redirect { ifindex: target },
                 ffi::ACT_REDIRECT_CPU => XdpAction::RedirectCpu { cpu: target },
                 ffi::ACT_BROADCAST => XdpAction::Broadcast,
+                ffi::ACT_REDIRECT_XSK => XdpAction::RedirectXsk { id: target },
                 _ => XdpAction::Aborted,
             }
         }

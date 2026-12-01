@@ -3983,12 +3983,12 @@ fn smoke_igc_xdp_redirect_native_and_generic() -> TestResult {
     let mut bytes = tcp4(0);
     let (_, tx_drops) = classifier::xdp_tx_stats();
     let redirect = XdpAction::Redirect { ifindex };
-    crate::igc::native_redirect("igc-xdp-src", &mut bytes, redirect, None, true);
+    crate::igc::native_redirect("igc-xdp-src", &mut bytes, redirect, None, true, 0);
     let native = (
         SENT.load(Ordering::Relaxed),
         classifier::xdp_tx_stats().1 - tx_drops,
     );
-    crate::igc::native_redirect("igc-xdp-src", &mut bytes, redirect, None, false);
+    crate::igc::native_redirect("igc-xdp-src", &mut bytes, redirect, None, false, 0);
     let generic = SENT.load(Ordering::Relaxed);
     let _ = narf_net::iface::unregister(NAME);
     check!(

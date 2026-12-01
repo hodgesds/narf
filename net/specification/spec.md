@@ -473,6 +473,15 @@ carry it for the slice entry. `XdpDevice::xdp_rx_metadata_features()`
 program's device: `dev_xdp_install` refuses it on another device ("Program
 bound to different device") and in generic mode (`-EINVAL`).
 
+**XSK map (`bypass::xsk`).** An XSK map slot names an AF_XDP socket by its
+map id (`xsk_map_id`, resolved by `xsk_by_id` while the socket is open);
+`XdpAction::RedirectXsk { id }` is `XDP_REDIRECT` into one, and the receiver
+calls `xsk_rcv(id, iface, queue, bytes)` — `__xsk_map_redirect` → `xsk_rcv`
+in copy mode: `xsk_rcv_check` (`-ENXIO` unbound, `-EINVAL` another device or
+queue, `-ENOSPC` past a chunk), a FILL chunk (`-ENOMEM`), the copy, the RX
+descriptor (`-ENOBUFS`); `xsk_generic_rcv` for the stack's generic XDP. A
+zero-copy queue publishes its own UMEM buffer to its bound socket instead.
+
 **Owned `xdp_frame` (`bypass::xdp_frame`).** `XdpFrame<'_>` is a frame lent
 for one `ndo_xdp_xmit` call (the target copies). `XdpFrameBuf` is the frame
 handed over: `XdpFrameBuf::from_parts(data, frags, XdpFrameInfo, mem_type,

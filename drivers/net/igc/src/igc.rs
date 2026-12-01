@@ -2484,7 +2484,14 @@ fn rx_napi_poll(
                 XdpAction::Pass | XdpAction::RedirectCpu { .. } => {
                     batch.receive(frame.payload_mut(), timestamp)
                 }
-                _ => native_redirect(name, frame.payload_mut(), action, timestamp, xdp.is_some()),
+                _ => native_redirect(
+                    name,
+                    frame.payload_mut(),
+                    action,
+                    timestamp,
+                    xdp.is_some(),
+                    q as u32,
+                ),
             }
             // Dispatch copied what it keeps, so the buffer re-arms a slot on
             // a later poll instead of going back to the page allocator
@@ -2780,6 +2787,7 @@ pub(crate) fn native_redirect(
     action: narf_net::bypass::classifier::XdpAction,
     timestamp: Option<u64>,
     native: bool,
+    queue: u32,
 ) {
     use narf_net::bypass::classifier::{self, XdpAction};
     match action {
@@ -2823,6 +2831,13 @@ pub(crate) fn native_redirect(
             let frame = classifier::XdpFrame::linear(bytes);
             for t in classifier::xdp_do_redirect_multi(&ports[..n], ingress, bytes.len(), false) {
                 classifier::xdp_do_flush(&t, core::slice::from_ref(&frame));
+            }
+        }
+        // __xsk_map_redirect → xsk_rcv (copy mode) for a frame on the
+        // page path, xsk_generic_rcv for the stack's; a refusal is a drop.
+        XdpAction::RedirectXsk { id } => {
+            if classifier::xsk_rcv(id, name, queue, bytes).is_err() {
+                classifier::count_xdp_tx_drop();
             }
         }
         XdpAction::Drop | XdpAction::Aborted => {}

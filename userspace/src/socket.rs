@@ -15198,3 +15198,17 @@ kernel_test_in!(
     "userspace/socket",
     smoke_socket_inet6_raw_icmp6_filter_and_loopback
 );
+
+impl SocketFile {
+    /// The kernel AF_XDP socket behind an `AF_XDP` fd once its rings exist
+    /// (`xs->rx`): what `xsk_map_update_elem` stores. `Err(EOPNOTSUPP)` for
+    /// another family, `Err(ENOBUFS)` without the rings.
+    pub(crate) fn xsk_kernel_socket(&self) -> Result<Arc<narf_net::bypass::xdp::XdpSocket>, i64> {
+        let state = match &*self.state.lock() {
+            SocketState::Bypass { state } => state.clone(),
+            _ => return Err(-95),
+        };
+        let parts = state.kernel_parts.lock();
+        parts.as_ref().map(|p| p.socket.clone()).ok_or(-105)
+    }
+}

@@ -5447,6 +5447,44 @@ fn smoke_bpf_cpumap_shape_and_target() -> TestResult {
 }
 kernel_test_in!("bpf", smoke_bpf_cpumap_shape_and_target);
 
+/// `BPF_MAP_TYPE_XSKMAP` (17, `xsk_map_alloc`: 4-byte key and value): a
+/// slot holds an AF_XDP socket's map id, `__xsk_map_lookup_elem` misses an
+/// empty slot, a slot past `max_entries` and a socket that closed
+/// (`xsk_delete_from_maps`).
+fn smoke_bpf_xskmap_lookup() -> TestResult {
+    checked(|| {
+        if MapKind::from_linux(17) != Some(MapKind::XskMap) {
+            return Err("BPF_MAP_TYPE_XSKMAP did not decode to XskMap");
+        }
+        if mk(MapKind::XskMap, 4, 8, 4).is_ok() {
+            return Err("an xskmap with a non-4-byte value was accepted");
+        }
+        let m = mk(MapKind::XskMap, 4, 4, 4).map_err(|_| "XskMap create failed")?;
+        let umem =
+            narf_net::bypass::Umem::register(4096, 2048).map_err(|_| "no UMEM in this env")?;
+        let parts = narf_net::bypass::XdpSocket::create(umem);
+        let id = narf_net::bypass::xsk::xsk_map_id(&parts.socket);
+        if id == 0 || narf_net::bypass::xsk::xsk_map_id(&parts.socket) != id {
+            return Err("a socket's map id is not stable");
+        }
+        m.ops()
+            .update(&k32(1), &id.to_le_bytes(), BPF_ANY)
+            .map_err(|_| "XskMap update rejected")?;
+        if m.xskmap_lookup(1) != Some(id)
+            || m.xskmap_lookup(0).is_some()
+            || m.xskmap_lookup(9).is_some()
+        {
+            return Err("xskmap lookup did not follow the slots");
+        }
+        parts.socket.close();
+        if m.xskmap_lookup(1).is_some() {
+            return Err("a closed socket stayed a redirect target");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bpf", smoke_bpf_xskmap_lookup);
+
 fn smoke_bpf_redirect_map_cpumap_arms_local_delivery() -> TestResult {
     use crate::kfuncs::{clear_xdp_redirect_target, take_xdp_redirect_target, RedirectTarget};
     checked(|| {

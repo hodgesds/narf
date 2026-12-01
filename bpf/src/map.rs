@@ -106,6 +106,10 @@ pub enum MapKind {
     /// local delivery — see [`crate::kfuncs::RedirectTarget::Cpu`].
     /// `BPF_MAP_TYPE_CPUMAP`.
     CpuMap = 16,
+    /// Dense `u32`-keyed table of AF_XDP sockets (`BPF_MAP_TYPE_XSKMAP`):
+    /// each 4-byte value is a socket's map id (`narf_net::bypass::xsk`, 0:
+    /// empty), written by `BPF_MAP_UPDATE_ELEM` from a socket fd.
+    XskMap = 17,
 }
 
 impl MapKind {
@@ -119,6 +123,7 @@ impl MapKind {
             6 => Some(MapKind::PerCpuArray),
             14 => Some(MapKind::DevMap),
             16 => Some(MapKind::CpuMap),
+            17 => Some(MapKind::XskMap),
             27 => Some(MapKind::RingBuf),
             _ => None,
         }
@@ -140,7 +145,11 @@ impl MapKind {
     pub const fn is_array(self) -> bool {
         matches!(
             self,
-            MapKind::Array | MapKind::PerCpuArray | MapKind::DevMap | MapKind::CpuMap
+            MapKind::Array
+                | MapKind::PerCpuArray
+                | MapKind::DevMap
+                | MapKind::CpuMap
+                | MapKind::XskMap
         )
     }
 
@@ -165,7 +174,14 @@ impl MapKind {
     #[inline]
     #[must_use]
     pub const fn is_redirect_map(self) -> bool {
-        self.is_devmap() || self.is_cpumap()
+        self.is_devmap() || self.is_cpumap() || self.is_xskmap()
+    }
+
+    /// Whether values name AF_XDP sockets — [`MapKind::XskMap`].
+    #[inline]
+    #[must_use]
+    pub const fn is_xskmap(self) -> bool {
+        matches!(self, MapKind::XskMap)
     }
 }
 
@@ -1233,9 +1249,11 @@ impl BpfMap {
         let built = match attr.kind {
             // A devmap/cpumap is dense-`u32`-keyed storage of a 4-byte field —
             // the array backend verbatim (single value per key).
-            MapKind::Array | MapKind::PerCpuArray | MapKind::DevMap | MapKind::CpuMap => {
-                ArrayMap::new(attr).map(MapImpl::Array)
-            }
+            MapKind::Array
+            | MapKind::PerCpuArray
+            | MapKind::DevMap
+            | MapKind::CpuMap
+            | MapKind::XskMap => ArrayMap::new(attr).map(MapImpl::Array),
             MapKind::Hash | MapKind::PerCpuHash => HashMap::new(attr).map(MapImpl::Hash),
             // Frame-backed, and its own cgroup accountant (see
             // `footprint_bytes`): fallible if the frames cannot be allocated.
@@ -1337,6 +1355,20 @@ impl BpfMap {
             key += 1;
         }
         n
+    }
+
+    /// The AF_XDP socket map id at `key` (`__xsk_map_lookup_elem`), `None`
+    /// for a miss: not an XSK map, `key` past `max_entries`, an empty slot,
+    /// or a socket that closed since (`xsk_delete_from_maps`).
+    #[must_use]
+    pub fn xskmap_lookup(&self, key: u32) -> Option<u32> {
+        if !self.attr().kind.is_xskmap() {
+            return None;
+        }
+        let mut out = [0u8; 4];
+        self.ops().lookup_local(&key.to_le_bytes(), &mut out).ok()?;
+        let id = u32::from_le_bytes(out);
+        narf_net::bypass::xsk::xsk_by_id(id).map(|_| id)
     }
 
     /// Whether CPU `key` is a live `bpf_redirect_map` target in this cpumap.
@@ -1930,6 +1962,15 @@ crate::kfunc! {
                 XDP_REDIRECT
             } else {
                 flags
+            }
+        } else if kind.is_xskmap() {
+            // xsk_map_redirect → __bpf_xdp_redirect_map(.., __xsk_map_lookup_elem).
+            match map.xskmap_lookup(key) {
+                Some(id) => {
+                    crate::kfuncs::set_xdp_redirect_xsk(id);
+                    XDP_REDIRECT
+                }
+                None => flags,
             }
         } else {
             // Not a redirect map — Linux rejects this at load; NARF at runtime.

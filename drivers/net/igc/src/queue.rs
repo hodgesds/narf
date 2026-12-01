@@ -1306,6 +1306,18 @@ impl Queue {
         drop(rx);
         for (mut lease, socket, len, action) in native {
             use narf_net::bypass::classifier::XdpAction;
+            // xsk_rcv on a zero-copy queue (`MEM_TYPE_XSK_BUFF_POOL`) into
+            // this queue's own socket: xsk_rcv_zc publishes the UMEM buffer
+            // itself, as the bound queue's frames are published here.
+            let action = match action {
+                XdpAction::RedirectXsk { id }
+                    if narf_net::bypass::xsk::xsk_by_id(id)
+                        .is_some_and(|s| Arc::ptr_eq(&s, &socket)) =>
+                {
+                    XdpAction::Pass
+                }
+                a => a,
+            };
             match action {
                 XdpAction::Pass => {
                     let slot = UmemSlot {
@@ -1338,6 +1350,7 @@ impl Queue {
                         other,
                         None,
                         xdp.is_some(),
+                        q as u32,
                     );
                     let mut rx = self.rx.lock();
                     if rx.xsk.as_ref().is_some_and(|s| Arc::ptr_eq(s, &socket)) {
