@@ -262,3 +262,55 @@ fn smoke_vlan_bytes_path_taps_and_short_tag() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/vlan", smoke_vlan_bytes_path_taps_and_short_tag);
+
+/// Through the stack with software GRO on: the driver's
+/// `CHECKSUM_UNNECESSARY` is honoured on the GRO path (a SYN whose TCP
+/// checksum field is wrong is answered), a frame without it is still
+/// summed and dropped, and a hardware priority tag reaches TCP through GRO.
+fn smoke_vlan_gro_path_honours_driver_verdict() -> TestResult {
+    const PORT: u16 = 24113;
+    setup();
+    if !iface::set_software_gro(IFACE, true) {
+        return TestResult::Fail("could not enable software GRO");
+    }
+    if crate::tcp::core::listen(LOCAL_IP, PORT, 8).is_err() {
+        return TestResult::Fail("listen failed");
+    }
+    let off = ETH_HDR_LEN + IPV4_HDR_LEN;
+    let bad = |sport| {
+        let mut f = syn(sport, PORT);
+        f[off + 16] ^= 0x5a;
+        f
+    };
+    let mut unnecessary = crate::RxMeta::default();
+    unnecessary.incr_checksum_unnecessary();
+    let mut f = bad(41031);
+    iface::on_rx_frame_meta(IFACE, &mut f, &unnecessary, None);
+    crate::tcp_stack::gro_flush();
+    let trusted = answered(41031);
+    let mut f = bad(41032);
+    crate::tcp_stack::rx_handler(IFACE, &mut f);
+    crate::tcp_stack::gro_flush();
+    let summed = answered(41032);
+    let mut f = bad(41033);
+    let tagged_meta = crate::RxMeta {
+        vlan_tag: Some(0x6000),
+        ..unnecessary
+    };
+    iface::on_rx_frame_meta(IFACE, &mut f, &tagged_meta, None);
+    crate::tcp_stack::gro_flush();
+    let tagged = answered(41033);
+    let _ = iface::set_software_gro(IFACE, false);
+    iface::set_link_state(IFACE, false);
+    if !trusted {
+        return TestResult::Fail("GRO re-verified a CHECKSUM_UNNECESSARY segment");
+    }
+    if summed {
+        return TestResult::Fail("GRO let a bad checksum through without a driver verdict");
+    }
+    if !tagged {
+        return TestResult::Fail("a priority-tagged frame did not reach TCP through GRO");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/gro", smoke_vlan_gro_path_honours_driver_verdict);

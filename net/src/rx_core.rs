@@ -77,6 +77,15 @@ pub struct TagTrail {
 }
 
 impl TagTrail {
+    /// The trail of `tags`, outermost first (at most `VLAN_MAX_DEPTH + 1`).
+    pub fn from_tags(tags: &[(u16, u16)]) -> Self {
+        let mut trail = Self::default();
+        for tag in tags {
+            trail.push(*tag);
+        }
+        trail
+    }
+
     fn push(&mut self, tag: (u16, u16)) {
         if let Some(slot) = self.tags.get_mut(usize::from(self.len)) {
             *slot = tag;

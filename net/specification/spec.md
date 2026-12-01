@@ -713,9 +713,8 @@ without re-parsing the frame, `SKF_AD_QUEUE` reads `queue + 1`
 below) like in-frame ones; `CHECKSUM_UNNECESSARY` skips the TCP, UDP
 and ICMP checksums over IPv4 and IPv6 (`ipv6_stack::rx_frame_csum`,
 `icmp_sock::on_icmp_rx_csum`; the IPv4 header checksum is always verified,
-`ip_rcv_core`); a frame with a hardware tag skips software GRO.
-`csum_level` and the hash type have no NARF consumer yet (no tunnel
-decapsulation, RPS or packet fanout).
+`ip_rcv_core`); software GRO keys tagged frames by their tags and takes
+the driver's `CHECKSUM_UNNECESSARY` (below).
 
 Software GRO is an explicit per-interface receive property:
 
@@ -729,7 +728,17 @@ Enabling one interface never changes receive semantics for another interface;
 `NetIfaceSnapshot::software_gro` records the selected state.
 
 The coalescer follows Linux's merge rules (`inet_gro_receive`,
-`tcp4_gro_receive`, `tcp_gro_receive`). Only an unfragmented IPv4 segment
+`tcp4_gro_receive`, `tcp_gro_receive`). `gro::Gro::offer_skb(&GroSkb, frame,
+flushed)` takes the flow identity `gro_list_prepare` compares besides the
+headers: the delivering interface and namespace, the tags the frame arrived
+with (`rx_core::TagTrail`: the hardware `vlan_all` and the in-frame headers
+`vlan_gro_receive` compares, whole TCIs), `skb_get_hash_raw`, and the MAC
+header up to `net_off` (`compare_ether_header`; a VLAN device without
+`REORDER_HDR` delivers an 18-byte MAC header). `GroSkb::csum_unnecessary` is
+the driver's `CHECKSUM_UNNECESSARY` (`csum_cnt` non-zero): the TCP checksum
+is then not summed (`skb_gro_checksum_validate` is skipped), the IPv4
+header still is. Released frames (`gro::Released`) carry their own
+interface, namespace and network offset. Only an unfragmented IPv4 segment
 without IP options, whose total length matches the frame (no Ethernet
 padding) and whose IPv4 and TCP checksums verify, is eligible; anything else
 is delivered unchanged, after any segments held for its flow. A segment joins
