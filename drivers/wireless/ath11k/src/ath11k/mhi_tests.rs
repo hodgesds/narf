@@ -1263,6 +1263,24 @@ fn smoke_mhi_init_dev_ctxt_matches_linux() -> TestResult {
         w[9] == (BHIE + BHIE_RXVECSIZE_OFFS, segments * 16),
         "RXVECSIZE = segments * 16"
     );
+    // mhi_alloc_bhie_table (boot.c:385-391): `DIV_ROUND_UP(0x420000,
+    // 512 KiB)` = 9 data segments, each a full `seg_len` — the last one too —
+    // and mhi_rddm_prepare advertises `mhi_buf->len` for each (boot.c:32-35).
+    check!(segments == 9, "RDDM_DUMP_SIZE spans nine 512 KiB segments");
+    check!(
+        h.rddm_table() == Some((vec_addr, 9)),
+        "RDDM table is the programmed vector"
+    );
+    for k in 0..u64::from(segments) {
+        check!(
+            phys_rd64(vec_addr + k * 16 + 8) == ATH11K_SEG_LEN as u64,
+            "every RDDM vector entry is a full 512 KiB segment"
+        );
+        check!(
+            phys_rd64(vec_addr + k * 16) != 0,
+            "every RDDM vector entry has a DMA address"
+        );
+    }
     check!(
         w[10] == (BHIE + BHIE_RXVECDB_OFFS, RDDM_SEQ),
         "RXVECDB = random sequence ID"
@@ -1334,6 +1352,47 @@ fn smoke_mhi_prepare_rejects_bad_offsets() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_mhi_prepare_rejects_bad_offsets
+);
+
+/// `mhi_prepare_for_power_up` (init.c:1146-1166): a failed RDDM table
+/// allocation is ignored — power-up goes on with the device contexts and no
+/// RDDM image, and nothing is published through BHIe RX beyond the cleared
+/// POR registers.
+fn smoke_mhi_rddm_alloc_failure_is_not_fatal() -> TestResult {
+    // A segment length no single coherent buffer can satisfy (> 4 MiB)
+    // fails only the RDDM table: prepare touches no other `seg_len` buffer.
+    let mut p = ControllerParams::ath11k(REG_LEN, 3);
+    p.seg_len = 8 << 20;
+    let mut h = MhiController::new(
+        FakeMhi::new(Behaviour::default()),
+        &ATH11K_MHI_CONFIG_QCA6390,
+        p,
+    )
+    .unwrap();
+    check!(
+        h.prepare_for_power_up().is_ok(),
+        "RDDM allocation failure must not fail prepare_for_power_up"
+    );
+    check!(h.rddm_table().is_none(), "no RDDM image");
+    check!(h.ctxt_addrs().is_some(), "device contexts kept");
+    let w = h.bus.writes();
+    let cleared: Vec<(u32, u32)> = (0x60..=0x78).step_by(4).map(|o| (BHIE + o, 0)).collect();
+    check!(
+        w == cleared,
+        "only the BHIe RX registers are cleared; no RDDM vector published"
+    );
+    // The control: the default segment length gets the table.
+    let mut h = host(Behaviour::default());
+    check!(h.prepare_for_power_up().is_ok(), "prepare");
+    check!(
+        h.rddm_table().map(|(_, n)| n) == Some(9),
+        "default RDDM image allocated"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_mhi_rddm_alloc_failure_is_not_fatal
 );
 
 // ── full boot ────────────────────────────────────────────────────
@@ -2631,6 +2690,12 @@ fn smoke_mhi_entropy_failure_precedes_image_and_rddm_publication() -> TestResult
                         || r == BHIE + BHIE_RXVECSIZE_OFFS
                         || r == BHIE + BHIE_RXVECDB_OFFS)),
                 "failed RDDM entropy published receive vector"
+            );
+            // A failed mhi_rddm_prepare frees the table and leaves through
+            // error_reg_offset → mhi_deinit_dev_ctxt (init.c:1158-1175).
+            check!(
+                h.rddm_table().is_none() && h.ctxt_addrs().is_none(),
+                "failed RDDM prepare must free the table and the contexts"
             );
         }
         if failed_sample <= 2 {

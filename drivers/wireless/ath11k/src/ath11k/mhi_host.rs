@@ -46,8 +46,8 @@
 //! `ath11k_mhi_op_status_cb` policy ([`MhiController::take_reset_request`])
 //! turns a crash into a request for `ath11k_core_reset`.
 //!
-//! The controller allocates and programs ath11k's 4.125 MiB RDDM image on
-//! every power-up.  A mission-mode crash first reaches RDDM; the runtime
+//! The controller allocates and programs ath11k's RDDM image (`RDDM_DUMP_SIZE`
+//! in whole 512 KiB segments, 4.5 MiB) on every power-up.  A mission-mode crash first reaches RDDM; the runtime
 //! copies that host-DMA image before invoking ath11k's normal radio reset.
 //! The generic no-RDDM MHI-core SYS_ERR recovery
 //! (`mhi_pm_sys_error_transition`) remains outside this driver: WCN6855
@@ -332,8 +332,8 @@ pub struct MhiStats {
 pub struct RddmSnapshot {
     /// Controller monotonic time when BHIe reported transfer completion.
     pub captured_at_ms: u64,
-    /// The concatenated 512 KiB RDDM segments, exactly
-    /// `ATH11K_RDDM_DUMP_SIZE` bytes for ath11k PCI parts.
+    /// The concatenated 512 KiB RDDM data segments: `RDDM_DUMP_SIZE`
+    /// rounded up to whole segments (9 × 512 KiB for ath11k PCI parts).
     pub bytes: Vec<u8>,
 }
 
@@ -1089,7 +1089,29 @@ impl<B: MhiBus> MhiController<B> {
             self.write_reg(self.bhie, off, 0);
             off += 4;
         }
-        self.prepare_rddm()?;
+        // `mhi_alloc_bhie_table(..., rddm_size)`'s failure is ignored
+        // (init.c:1155-1157): power-up goes on without an RDDM image, and a
+        // later SYS_ERR then takes the no-RDDM path. The table survives power
+        // cycles here, so only a missing one is allocated.
+        if self.rddm_image.is_none() {
+            match self.build_rddm_table() {
+                Ok(table) => self.rddm_image = Some(table),
+                Err(e) => mlog!(
+                    self,
+                    "mhi: no RDDM image: step {} detail {:#x} (-{})",
+                    e.step,
+                    e.detail,
+                    e.errno
+                ),
+            }
+        }
+        // A failed `mhi_rddm_prepare` frees the table and leaves through
+        // `error_reg_offset` (init.c:1158-1166): the device contexts go too.
+        if let Err(e) = self.prepare_rddm() {
+            self.rddm_image = None;
+            self.deinit_dev_ctxt();
+            return Err(self.fail(e));
+        }
         Ok(())
     }
 
@@ -1103,8 +1125,12 @@ impl<B: MhiBus> MhiController<B> {
         self.cmd_ctxt = None;
     }
 
-    /// `mhi_alloc_bhie_table(..., rddm_size)`: device-written data buffers
-    /// followed by the BHIe vector table which describes them.
+    /// `mhi_alloc_bhie_table(..., rddm_size)` (boot.c:369-416): device-written
+    /// data buffers followed by the BHIe vector table which describes them.
+    /// Every data segment is a full `seg_len` (boot.c:390 `vec_size =
+    /// seg_size`), the last one included: for ath11k's 0x420000-byte
+    /// `RDDM_DUMP_SIZE` that is 9 × 512 KiB = 4.5 MiB of receive space, not
+    /// the 4.125 MiB the size names.
     fn build_rddm_table(&self) -> Result<Vec<Dma>, MhiError> {
         let seg_len = self.params.seg_len;
         if seg_len == 0 {
@@ -1116,32 +1142,27 @@ impl<B: MhiBus> MhiController<B> {
         }
         let data_segments = (ATH11K_RDDM_DUMP_SIZE as usize).div_ceil(seg_len);
         let mut table = Vec::with_capacity(data_segments + 1);
-        let mut remaining = ATH11K_RDDM_DUMP_SIZE as usize;
         for _ in 0..data_segments {
-            let len = remaining.min(seg_len);
-            table.push(Dma::alloc(len, self.mask())?);
-            remaining -= len;
+            table.push(Dma::alloc(seg_len, self.mask())?);
         }
         let vector_len = data_segments * core::mem::size_of::<BhiVecEntry>();
         table.push(Dma::alloc(vector_len, self.mask())?);
         let vector = table.last().expect("RDDM vector follows data segments");
+        // `mhi_rddm_prepare` (boot.c:32-35): `bhi_vec->size = mhi_buf->len`.
         for (index, segment) in table[..data_segments].iter().enumerate() {
             vector.wr64(index * 16, segment.dma());
-            vector.wr64(index * 16 + 8, segment.len() as u64);
+            vector.wr64(index * 16 + 8, seg_len as u64);
         }
         Ok(table)
     }
 
     /// `mhi_rddm_prepare`: publish the RDDM vector table through BHIe RX.
+    /// Nothing to publish without an RDDM image.
     fn prepare_rddm(&mut self) -> Result<(), MhiError> {
-        if self.rddm_image.is_none() {
-            self.rddm_image = Some(self.build_rddm_table()?);
-        }
         let (vector_addr, data_segments) = {
-            let table = self
-                .rddm_image
-                .as_ref()
-                .expect("RDDM table was just allocated");
+            let Some(table) = self.rddm_image.as_ref() else {
+                return Ok(());
+            };
             let vector = table.last().expect("RDDM vector follows data segments");
             (vector.dma(), table.len() - 1)
         };
@@ -1165,7 +1186,7 @@ impl<B: MhiBus> MhiController<B> {
         mlog!(
             self,
             "mhi: RDDM {} bytes in {} segments, sequence ID {}",
-            ATH11K_RDDM_DUMP_SIZE,
+            data_segments * self.params.seg_len,
             data_segments,
             sequence_id
         );
@@ -1202,14 +1223,13 @@ impl<B: MhiBus> MhiController<B> {
             .as_ref()
             .expect("RDDM table was checked above");
         let data_segments = table.len() - 1;
+        let len = data_segments * self.params.seg_len;
         let mut bytes = Vec::new();
         bytes
-            .try_reserve_exact(ATH11K_RDDM_DUMP_SIZE as usize)
-            .map_err(|_| {
-                MhiError::new(step::NO_DMA_MEMORY, ATH11K_RDDM_DUMP_SIZE, errno::ENOMEM)
-            })?;
+            .try_reserve_exact(len)
+            .map_err(|_| MhiError::new(step::NO_DMA_MEMORY, len as u32, errno::ENOMEM))?;
         for segment in &table[..data_segments] {
-            bytes.extend_from_slice(segment.bytes());
+            bytes.extend_from_slice(&segment.bytes()[..self.params.seg_len]);
         }
         self.stats.rddm_captures = self.stats.rddm_captures.saturating_add(1);
         self.stats.rddm_bytes = bytes.len().min(u32::MAX as usize) as u32;
@@ -1217,11 +1237,7 @@ impl<B: MhiBus> MhiController<B> {
             captured_at_ms: self.bus.now_ms(),
             bytes,
         });
-        mlog!(
-            self,
-            "mhi: captured {}-byte RDDM image",
-            ATH11K_RDDM_DUMP_SIZE
-        );
+        mlog!(self, "mhi: captured {}-byte RDDM image", len);
         Ok(())
     }
 
@@ -1482,8 +1498,8 @@ impl<B: MhiBus> MhiController<B> {
         match ee {
             MhiEe::RDDM => {
                 // "proceed if power down is not already in progress"
-                // (ath11k sets rddm_size, so Linux has an RDDM image).
-                if self.is_active() {
+                // (main.c:510-517; without an RDDM image nothing happens).
+                if self.rddm_image.is_some() && self.is_active() {
                     self.status_cb(MhiNotify::EeRddm);
                     self.ee = ee;
                 }
@@ -3177,6 +3193,14 @@ impl<B: MhiBus> MhiController<B> {
     /// BAR0 offsets of the BHI / BHIe blocks.
     pub fn bhi_offsets(&self) -> (u32, u32) {
         (self.bhi, self.bhie)
+    }
+
+    /// The RDDM receive table: `(vector table DMA address, data segment
+    /// count)`, or `None` without an RDDM image.
+    pub fn rddm_table(&self) -> Option<(u64, usize)> {
+        self.rddm_image
+            .as_ref()
+            .map(|t| (t.last().unwrap().dma(), t.len() - 1))
     }
 
     pub fn dev_wake_count(&self) -> i32 {

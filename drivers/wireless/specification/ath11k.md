@@ -89,8 +89,10 @@ MSI bits, sleep, time, randomness): context arrays + rings in DMA32
 memory, `mhi_init_mmio`, `mhi_async_power_up` / `mhi_sync_power_up`,
 FBC download (BHI of the first `sbl_size` bytes, then a BHIe vector
 table for the image, skipping the SBL if a second ELF header
-follows it), and ath11k's `RDDM_DUMP_SIZE` BHIe RX table (4.125 MiB in
-512 KiB DMA32 segments), READY → M0 → SBL → AMSS, event-ring processing, the
+follows it), and ath11k's `RDDM_DUMP_SIZE` BHIe RX table (0x420000
+rounded up to nine full 512 KiB DMA32 segments, 4.5 MiB, as
+`mhi_alloc_bhie_table`; an allocation failure leaves power-up without an RDDM
+image, as Linux), READY → M0 → SBL → AMSS, event-ring processing, the
 command ring and `mhi_prepare_for_transfer` with QRTR's buffer policy
 (63 pre-posted 8 KiB DL buffers, recycled on completion). Timeouts are
 `MHI_TIMEOUT_DEFAULT_MS` = 20 s (`ath11k_mhi_start` overrides the
