@@ -1512,7 +1512,11 @@ step starts with `Rt::service()`:
    fallback); RX MSDUs are classified (the station found again as
    `ath11k_dp_rx_h_find_peer`: `Dp::rx_find_peer` by a non-zero peer id,
    else by the MPDU's addr2, so WBM `DESC_ADDR_ZERO` MSDUs are delivered;
-   unicast not to us dropped, multicast echo of our SA dropped; a
+   as `ieee80211_accept_frame` / `__ieee80211_data_to_8023` (header fields
+   from `dp_ring::RxHdr`): a unicast addr1 not ours dropped, ToDS-only and
+   four-address frames without `use_4addr` dropped (a `use_4addr` station
+   takes a three-address frame not to its address only as EAPOL), a FromDS
+   group echo of our SA dropped, RFC 1042 SNAP kept for AARP / IPX; a
    Protected MPDU the hardware did not decrypt dropped
    (`ieee80211_rx_h_decrypt`, `rx_dropped_undecrypted`); EAPOL →
    `eapol_rx` only to our address or the PAE group address

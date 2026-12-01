@@ -1533,8 +1533,16 @@ pub fn ieee80211_da_sa(hdr: &[u8]) -> Option<([u8; 6], [u8; 6])> {
     Some((da, sa))
 }
 
-/// 802.11 (native-wifi decap) → Ethernet II: DA / SA from the header,
-/// ethertype from an RFC 1042 / bridge-tunnel SNAP header; without SNAP
+/// `ETH_P_AARP` / `ETH_P_IPX`: kept in their RFC 1042 SNAP
+/// (`ieee80211_get_8023_tunnel_proto`).
+pub const ETH_P_AARP: u16 = 0x80f3;
+pub const ETH_P_IPX: u16 = 0x8137;
+
+/// 802.11 (native-wifi decap) → Ethernet II as cfg80211's
+/// `ieee80211_data_to_8023_exthdr` (net/wireless/util.c:572-650): DA / SA
+/// from the header; an RFC 1042 SNAP (except for AARP and IPX, which keep
+/// it) or a bridge-tunnel SNAP gives the ethertype
+/// (`ieee80211_get_8023_tunnel_proto`, util.c:512-525); anything else is
 /// an 802.3 length frame.
 pub fn nwifi_to_eth(msdu: &[u8]) -> Option<Vec<u8>> {
     if msdu.len() < 2 {
@@ -1550,9 +1558,12 @@ pub fn nwifi_to_eth(msdu: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(ETH_HLEN + payload.len());
     out.extend_from_slice(&da);
     out.extend_from_slice(&sa);
-    if payload.len() >= 8
-        && (payload[..6] == RFC1042_HEADER || payload[..6] == BRIDGE_TUNNEL_HEADER)
-    {
+    let tunnel = payload.len() >= 8 && {
+        let proto = u16::from_be_bytes([payload[6], payload[7]]);
+        (payload[..6] == RFC1042_HEADER && proto != ETH_P_AARP && proto != ETH_P_IPX)
+            || payload[..6] == BRIDGE_TUNNEL_HEADER
+    };
+    if tunnel {
         out.extend_from_slice(&payload[6..8]);
         out.extend_from_slice(&payload[8..]);
     } else {

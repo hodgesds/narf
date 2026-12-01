@@ -47,7 +47,9 @@ use super::dp_ring::{
     enc, DpHwParams, DpRingSizes, DpServiceOutput, Idr, MichaelMicFailure, RxMsdu, RxPpduStats,
     TxEncap, TxMeta, VifTx, RX_PPDU_MAX_CHAINS,
 };
-use super::dp_ring::{Dp, DpPeer, RxHdr, ETH_HLEN, ETH_P_PAE};
+use super::dp_ring::{
+    Dp, DpPeer, RxHdr, ETH_HLEN, ETH_P_PAE, IEEE80211_FCTL_FROMDS, IEEE80211_FCTL_TODS,
+};
 use super::hal::{DmaMem, TransportError};
 use super::htt::{self, HttPpduRate, HttPpduStats, HttTarget, HTT_TARGET_VERSION_TIMEOUT_MS};
 use super::hw::{MsiConfig, RingMask, ATH11K_EXT_IRQ_GRP_NUM_MAX};
@@ -912,6 +914,15 @@ pub struct RtStats {
     /// Unprotected data while a key for it is installed
     /// (`ieee80211_drop_unencrypted` → `RX_DROP_U_PORT_CONTROL`).
     pub rx_dropped_unencrypted: u32,
+    /// A four-address frame without `use_4addr`, or on an AP
+    /// (`RX_DROP_U_UNEXPECTED_STA_4ADDR` / `_UNEXPECTED_4ADDR`).
+    pub rx_dropped_4addr: u32,
+    /// ToDS / FromDS not valid for the interface type
+    /// (`ieee80211_data_to_8023_exthdr` → `RX_DROP_U_INVALID_8023`).
+    pub rx_dropped_invalid_8023: u32,
+    /// A `use_4addr` station's three-address frame not to its address that
+    /// is not EAPOL (`RX_DROP_U_NOT_PORT_CONTROL`).
+    pub rx_dropped_not_port_control: u32,
     pub rx_dropped_short: u32,
     pub rx_queue_full: u32,
     pub tx_data: u32,
@@ -1512,6 +1523,23 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             self.stats.rx_dropped_not_ours += 1;
             return;
         };
+        // ieee80211_rx_h_data: a four-address frame on an AP is
+        // RX_DROP_U_UNEXPECTED_4ADDR (hostapd's unexpected-4addr event is
+        // not modelled: NARF has no WDS AP).
+        if hdr.has_a4() {
+            self.stats.rx_dropped_4addr += 1;
+            return;
+        }
+        // ieee80211_accept_frame / ieee80211_data_to_8023_exthdr (AP):
+        // client data is ToDS, to our BSSID (or broadcast).
+        if hdr.fc & (IEEE80211_FCTL_TODS | IEEE80211_FCTL_FROMDS) != IEEE80211_FCTL_TODS {
+            self.stats.rx_dropped_invalid_8023 += 1;
+            return;
+        }
+        if hdr.addr1 != bssid && hdr.addr1 != [0xff; 6] {
+            self.stats.rx_dropped_not_ours += 1;
+            return;
+        }
         // A locally transmitted group frame can return through the receive
         // path. Never hand that echo to the bridge again.
         if f[6..12] == bssid {
@@ -1622,14 +1650,36 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         let vdev = &mut self.vdevs[index];
         let own = vdev.link.own;
         let (da, sa) = (&f[0..6], &f[6..12]);
-        if is_multicast(da) && sa == own {
-            // Our own group frame relayed by the AP.
-            self.stats.rx_dropped_echo += 1;
-            return;
-        }
-        if !is_multicast(da) && da != own {
+        // ieee80211_accept_frame (STATION): a group addr1, else our address.
+        if !hdr.group_addressed() && hdr.addr1 != own {
             self.stats.rx_dropped_not_ours += 1;
             return;
+        }
+        // __ieee80211_data_to_8023: four-address frames only with
+        // `use_4addr` (else RX_DROP_U_UNEXPECTED_STA_4ADDR); a
+        // `use_4addr` station takes a three-address frame not addressed
+        // to it only as the control port protocol.
+        let mut port_control_only = false;
+        if vdev.link.four_addr != hdr.has_a4() {
+            if !vdev.link.four_addr {
+                self.stats.rx_dropped_4addr += 1;
+                return;
+            }
+            port_control_only = hdr.addr1 != own;
+        }
+        // ieee80211_data_to_8023_exthdr (STATION): ToDS alone is an AP's
+        // frame; FromDS group frames from our own SA are our transmissions
+        // relayed back by the AP.
+        match hdr.fc & (IEEE80211_FCTL_TODS | IEEE80211_FCTL_FROMDS) {
+            IEEE80211_FCTL_TODS => {
+                self.stats.rx_dropped_invalid_8023 += 1;
+                return;
+            }
+            IEEE80211_FCTL_FROMDS if is_multicast(da) && sa == own => {
+                self.stats.rx_dropped_echo += 1;
+                return;
+            }
+            _ => {}
         }
         // `ath11k_dp_rx_h_rate` receives PHY data with every fast-RX
         // descriptor. Keep it only for the BSS peer after the local-address
@@ -1641,7 +1691,13 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             self.stats.rx_dropped_undecrypted += 1;
             return;
         }
-        if u16::from_be_bytes([f[12], f[13]]) == ETH_P_PAE {
+        let eapol = u16::from_be_bytes([f[12], f[13]]) == ETH_P_PAE;
+        if port_control_only && !eapol {
+            // RX_DROP_U_NOT_PORT_CONTROL
+            self.stats.rx_dropped_not_port_control += 1;
+            return;
+        }
+        if eapol {
             if da != own && da != PAE_GROUP_ADDR {
                 self.stats.rx_dropped_eapol_da += 1;
                 return;

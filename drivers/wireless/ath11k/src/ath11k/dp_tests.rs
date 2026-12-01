@@ -2526,12 +2526,27 @@ fn smoke_ath11k_dp_decap_helpers() -> TestResult {
         e[12..14] == [0, 5] && e[14..] == [0x42, 0x42, 3, 1, 2],
         "802.3 length frame"
     );
-    // Bridge-tunnel SNAP
+    // Bridge-tunnel SNAP (stripped for every ethertype, AARP included)
     let mut bt = nwifi_msdu(0x80f3, &[1]);
     bt[29] = 0xf8;
     check!(
         nwifi_to_eth(&bt).unwrap() == eth_frame(0x80f3, &[1]),
         "bridge tunnel"
+    );
+    // ieee80211_get_8023_tunnel_proto: RFC 1042 with AARP (0x80f3) or IPX
+    // (0x8137) keeps its SNAP — an 802.3 length frame of SNAP + payload.
+    for proto in [0x80f3u16, 0x8137] {
+        let e = nwifi_to_eth(&nwifi_msdu(proto, &[1, 2])).unwrap();
+        let mut want = STA.to_vec();
+        want.extend_from_slice(&SRC);
+        want.extend_from_slice(&[0, 10, 0xaa, 0xaa, 0x03, 0, 0, 0]);
+        want.extend_from_slice(&proto.to_be_bytes());
+        want.extend_from_slice(&[1, 2]);
+        check!(e == want, "RFC 1042 AARP / IPX stays 802.3");
+    }
+    check!(
+        nwifi_to_eth(&nwifi_msdu(0x0806, &[1])).unwrap() == eth_frame(0x0806, &[1]),
+        "RFC 1042 ARP stripped"
     );
     // 802.3 + RFC1042 → Ethernet II
     let mut l = Vec::new();
@@ -3418,6 +3433,8 @@ pub(super) fn qca_rx_desc_bytes(d: &Rxd) -> Vec<u8> {
     if let Some(addr) = d.addr2 {
         b[198..204].copy_from_slice(&addr);
     }
+    // hdr_status @ 264 (`struct hal_rx_desc_ipq8074`).
+    b[264..264 + d.hdr_status.len()].copy_from_slice(&d.hdr_status);
     b
 }
 fn qca_frag_desc(len: usize, seq: u32, mcbc: bool) -> Vec<u8> {

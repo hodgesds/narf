@@ -782,11 +782,11 @@ impl Dev {
             d.attn1 = st.rx_attn1;
             d.rate_info = st.rx_rate_info;
             d.decrypt_status = st.rx_decrypt_status;
+            // hdr_status: the received 802.11 header (+ IV when Protected).
+            d.hdr_status = msdu[..24].to_vec();
             if st.rx_protected {
-                let mut h = msdu[..24].to_vec();
-                h[1] |= 0x40; // IEEE80211_FCTL_PROTECTED
-                h.extend_from_slice(&[1, 0, 0, 0x20, 0, 0, 0, 0]); // CCMP, PN 1
-                d.hdr_status = h;
+                d.hdr_status[1] |= 0x40; // IEEE80211_FCTL_PROTECTED
+                d.hdr_status.extend_from_slice(&[1, 0, 0, 0x20, 0, 0, 0, 0]); // CCMP, PN 1
             }
             let mut buf = if self.revision == HwRev::Qca6390Hw20 {
                 qca_rx_desc_bytes(&d)
@@ -1978,6 +1978,12 @@ fn smoke_ath11k_int_rx_err_path_peer_by_addr2() -> TestResult {
             frame: ipv4_frame(&OWN, &GW, 0, &[3, 1]),
             peer_id: 0,
             addr2,
+            // FromDS | Protected, addr1 = us.
+            hdr: dp_ring::RxHdr {
+                fc: 0x4208,
+                addr1: OWN,
+                seq_ctrl: 0,
+            },
             is_first_msdu: true,
             is_last_msdu: true,
             decrypted: true,
@@ -2106,45 +2112,55 @@ kernel_test_in!(
 /// the client's PTK or the AP's GTK is installed; Protected data the
 /// hardware did not decrypt refused (net/mac80211/rx.c:2005-2240,
 /// 2514-2533, 2695-2715).
+/// The AP vdev of the AP RX tests: vdev 1 beaconing as `TEST_AP` with
+/// `TEST_CLIENT` associated (runtime ops as the MAC layer issues them) and
+/// HTT-mapped as peer 7 (PEER_MAP v1).
+const TEST_AP: [u8; 6] = [0x02, 0, 0, 0, 0x01, 0x01];
+const TEST_CLIENT: [u8; 6] = [0x02, 0, 0, 0, 0, 0xdd];
+fn ap_vdev_with_client(u: &Up) -> R {
+    use super::runtime::SyncOp;
+    for op in [
+        SyncOp::VdevTxAttach {
+            vdev_id: 1,
+            addr: TEST_AP,
+            ap: true,
+        },
+        SyncOp::ApStarted {
+            vdev_id: 1,
+            bssid: TEST_AP,
+            privacy: true,
+        },
+        SyncOp::ApStationAdded {
+            vdev_id: 1,
+            addr: TEST_CLIENT,
+            wme: false,
+        },
+    ] {
+        u.shared.push_op(op);
+    }
+    let mut g = run!(u.shared.lock());
+    ensure!(g.vdev(1).is_some_and(|v| v.ap.is_some()), "AP vdev 1");
+    let m = [0x0007_0103u32, 0x0000_0002, 0x0000_dd00];
+    let mb: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
+    ensure!(
+        matches!(
+            g.dp.htt_t2h_msg_handler(&mb),
+            Ok(htt::HttT2h::PeerMap { peer_id: 7, .. })
+        ),
+        "client mapped"
+    );
+    Ok(())
+}
+
 fn smoke_ath11k_int_ap_rx_drop_unencrypted() -> TestResult {
     use super::dp_ring::{RxHdr, RxMsdu};
     use super::mac_frame as frame;
-    use super::runtime::SyncOp;
-    const AP: [u8; 6] = [0x02, 0, 0, 0, 0x01, 0x01];
-    const CLIENT: [u8; 6] = [0x02, 0, 0, 0, 0, 0xdd];
+    const AP: [u8; 6] = TEST_AP;
+    const CLIENT: [u8; 6] = TEST_CLIENT;
     check(|| {
         let u = up(wpa2_cfg())?;
-        for op in [
-            SyncOp::VdevTxAttach {
-                vdev_id: 1,
-                addr: AP,
-                ap: true,
-            },
-            SyncOp::ApStarted {
-                vdev_id: 1,
-                bssid: AP,
-                privacy: true,
-            },
-            SyncOp::ApStationAdded {
-                vdev_id: 1,
-                addr: CLIENT,
-                wme: false,
-            },
-        ] {
-            u.shared.push_op(op);
-        }
+        ap_vdev_with_client(&u)?;
         let mut g = run!(u.shared.lock());
-        ensure!(g.vdev(1).is_some_and(|v| v.ap.is_some()), "AP vdev 1");
-        // HTT PEER_MAP v1: the client on vdev 1 as peer 7.
-        let m = [0x0007_0103u32, 0x0000_0002, 0x0000_dd00];
-        let mb: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
-        ensure!(
-            matches!(
-                g.dp.htt_t2h_msg_handler(&mb),
-                Ok(htt::HttT2h::PeerMap { peer_id: 7, .. })
-            ),
-            "client mapped"
-        );
         // ToDS from the client: addr1 = the AP (BSSID).
         let msdu = |frame: Vec<u8>, protected: bool, decrypted: bool| RxMsdu {
             frame,
@@ -2213,6 +2229,157 @@ kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_int_ap_rx_drop_unencrypted
 );
+
+/// mac80211's header rules for a station's data MSDU
+/// (`ieee80211_accept_frame`, net/mac80211/rx.c:4477-4496;
+/// `__ieee80211_data_to_8023`, rx.c:2625-2661;
+/// `ieee80211_data_to_8023_exthdr`, net/wireless/util.c:572-631):
+/// addr1 must be a group address or ours; ToDS alone is invalid; a
+/// four-address frame needs `use_4addr`, which in turn admits a
+/// three-address frame not to our address only as EAPOL; a FromDS group
+/// frame from our SA is our own echo.
+fn smoke_ath11k_int_rx_hdr_sanity() -> TestResult {
+    use super::dp_ring::{RxHdr, RxMsdu};
+    use super::mac_frame as frame;
+    const NODS: u16 = 0x0008;
+    const TODS: u16 = 0x0108;
+    const FROMDS: u16 = 0x0208;
+    const A4: u16 = 0x0308;
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        connect(&u)?;
+        let mut g = run!(u.shared.lock());
+        // Decrypted (Protected) MSDUs from the AP.
+        let msdu = |frame: Vec<u8>, fc: u16, addr1: [u8; 6]| RxMsdu {
+            frame,
+            peer_id: AP_PEER_ID,
+            addr2: Some(BSSID),
+            hdr: RxHdr {
+                fc: fc | 0x4000,
+                addr1,
+                seq_ctrl: 0,
+            },
+            is_first_msdu: true,
+            is_last_msdu: true,
+            decrypted: true,
+            ..Default::default()
+        };
+        let data = |da: &[u8; 6], b: u8| ipv4_frame(da, &GW, 0, &[b]);
+        let bridged = [0x02, 0x99, 0, 0, 0, 0x01];
+        let base = g.stats;
+        g.rx_msdu(msdu(data(&OWN, 1), FROMDS, OWN));
+        g.rx_msdu(msdu(data(&OWN, 2), NODS, OWN));
+        ensure!(
+            g.stats.rx_data == base.rx_data + 2,
+            "FromDS and no-DS frames to us delivered"
+        );
+        g.rx_msdu(msdu(data(&OWN, 3), TODS, OWN));
+        ensure!(
+            g.stats.rx_dropped_invalid_8023 == base.rx_dropped_invalid_8023 + 1,
+            "ToDS alone: RX_DROP_U_INVALID_8023"
+        );
+        g.rx_msdu(msdu(data(&OWN, 4), FROMDS, GW));
+        ensure!(
+            g.stats.rx_dropped_not_ours == base.rx_dropped_not_ours + 1,
+            "unicast addr1 not ours: not accepted"
+        );
+        g.rx_msdu(msdu(data(&bridged, 5), A4, OWN));
+        ensure!(
+            g.stats.rx_dropped_4addr == base.rx_dropped_4addr + 1,
+            "four-address frame without use_4addr"
+        );
+        g.rx_msdu(msdu(
+            ipv4_frame(&[0xff; 6], &OWN, 0, &[6]),
+            FROMDS,
+            [0xff; 6],
+        ));
+        ensure!(
+            g.stats.rx_dropped_echo == base.rx_dropped_echo + 1,
+            "FromDS group frame from our SA: echo"
+        );
+        ensure!(
+            g.stats.rx_data == base.rx_data + 2,
+            "none of those reached the stack"
+        );
+        // use_4addr (`sdata->u.mgd.use_4addr`).
+        g.vdevs[0].link.four_addr = true;
+        g.rx_msdu(msdu(data(&bridged, 7), A4, OWN));
+        ensure!(
+            g.stats.rx_data == base.rx_data + 3,
+            "four-address frame for a bridged DA delivered"
+        );
+        g.rx_msdu(msdu(data(&[0xff; 6], 8), FROMDS, [0xff; 6]));
+        ensure!(
+            g.stats.rx_dropped_not_port_control == base.rx_dropped_not_port_control + 1,
+            "three-address group data: RX_DROP_U_NOT_PORT_CONTROL"
+        );
+        let pae = super::runtime::PAE_GROUP_ADDR;
+        g.rx_msdu(msdu(
+            frame::eapol_eth(&pae, &BSSID, &[0x02, 0x03, 0x00, 0x00]),
+            FROMDS,
+            pae,
+        ));
+        ensure!(
+            g.stats.rx_eapol == base.rx_eapol + 1,
+            "three-address EAPOL still the control port"
+        );
+        g.rx_msdu(msdu(data(&OWN, 9), FROMDS, OWN));
+        ensure!(
+            g.stats.rx_data == base.rx_data + 4,
+            "three-address frame to our address delivered"
+        );
+        g.vdevs[0].link.four_addr = false;
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_rx_hdr_sanity);
+
+/// The AP side of the same rules (`ieee80211_rx_h_data`, rx.c:3279-3288;
+/// `ieee80211_accept_frame` / `ieee80211_data_to_8023_exthdr` for an AP):
+/// a four-address frame is `RX_DROP_U_UNEXPECTED_4ADDR`; client data is
+/// ToDS to our BSSID.
+fn smoke_ath11k_int_ap_rx_hdr_sanity() -> TestResult {
+    use super::dp_ring::{RxHdr, RxMsdu};
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        ap_vdev_with_client(&u)?;
+        let mut g = run!(u.shared.lock());
+        g.vdevs[1].ap.as_mut().unwrap().peers[0].authorized = true;
+        let msdu = |fc: u16, addr1: [u8; 6], b: u8| RxMsdu {
+            frame: ipv4_frame(&GW, &TEST_CLIENT, 0, &[b]),
+            peer_id: 7,
+            addr2: Some(TEST_CLIENT),
+            hdr: RxHdr {
+                fc,
+                addr1,
+                seq_ctrl: 0,
+            },
+            is_first_msdu: true,
+            is_last_msdu: true,
+            ..Default::default()
+        };
+        let base = g.stats;
+        g.rx_msdu(msdu(0x0108, TEST_AP, 1));
+        g.rx_msdu(msdu(0x0108, [0xff; 6], 2));
+        ensure!(
+            g.stats.rx_data == base.rx_data + 2,
+            "ToDS to our BSSID / broadcast delivered"
+        );
+        g.rx_msdu(msdu(0x0308, TEST_AP, 3));
+        g.rx_msdu(msdu(0x0208, TEST_AP, 4));
+        g.rx_msdu(msdu(0x0008, TEST_AP, 5));
+        g.rx_msdu(msdu(0x0108, GW, 6));
+        ensure!(
+            g.stats.rx_dropped_4addr == base.rx_dropped_4addr + 1
+                && g.stats.rx_dropped_invalid_8023 == base.rx_dropped_invalid_8023 + 2
+                && g.stats.rx_dropped_not_ours == base.rx_dropped_not_ours + 1
+                && g.stats.rx_data == base.rx_data + 2,
+            "four-address, FromDS / no-DS and foreign-BSSID frames dropped"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_ap_rx_hdr_sanity);
 
 /// `ieee80211_drop_unencrypted`'s `rx->key` (net/mac80211/rx.c:2068-2075,
 /// 2112-2142) and `ieee80211_rx_h_decrypt`'s drop, as a truth table: the
