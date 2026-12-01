@@ -418,6 +418,9 @@ pub struct RtlNic {
     rx_mode: IrqSafeSpinLock<crate::rtl8168::mac::RxMode>,
     /// Set once the asynchronous open (`rtl8169_up`) has completed.
     up: AtomicBool,
+    /// Pause / Asym_Pause still advertised: `rtl_jumbo_config` drops
+    /// them for good once the MTU goes jumbo.
+    pause_adv: AtomicBool,
     /// The pump channel halves, handed to the pumps when open completes.
     pump_halves: IrqSafeSpinLock<Option<PumpHalves>>,
     /// Weak self-reference, so `&self` callbacks (the TX watchdog) can
@@ -595,6 +598,7 @@ impl RtlNic {
             aspm_manageable: AtomicBool::new(aspm_manageable),
             rx_mode: IrqSafeSpinLock::new(default_rx_mode(ver)),
             up: AtomicBool::new(false),
+            pause_adv: AtomicBool::new(true),
             pump_halves: IrqSafeSpinLock::new(Some((rx_prod, tx_cons))),
             self_ref: IrqSafeSpinLock::new(None),
             mac_version,
@@ -692,6 +696,17 @@ impl RtlNic {
             )
             .map_err(|_| NicError::DeviceGone)?;
         }
+        // phy_init_hw is a no-op for the rtlgen PHY (no soft_reset /
+        // config_init op); phy_resume powers it up (BMCR.PDOWN clear +
+        // rtlgen_resume's 20 ms). Linux's probe and close leave the PHY
+        // suspended, so a warm reboot can hand it over powered down.
+        let gphy = ver >= 40;
+        if gphy {
+            // SAFETY: as above.
+            if let Err(e) = unsafe { crate::rtl8168::gphy::resume(&mut regs) }.await {
+                log_line(format_args!("  r8169: PHY resume failed: {:?}", e));
+            }
+        }
         // rtl8169_init_phy: the per-revision PHY table. A failed step is
         // logged, not fatal (the registers it reached stay programmed).
         if let Err(e) = crate::rtl8168::configure_phy_8168(&self.mmio, self.mac_version, self.txcfg)
@@ -701,9 +716,38 @@ impl RtlNic {
                 e
             ));
         }
+        if gphy {
+            // ... then genphy_soft_reset so the table takes effect.
+            // SAFETY: as above.
+            if let Err(e) = unsafe { crate::rtl8168::gphy::soft_reset(&mut regs) }.await {
+                log_line(format_args!("  r8169: PHY soft reset failed: {:?}", e));
+            }
+        }
         self.reset_work().await?;
+        // phy_start: autoneg with phylib's advertisement.
+        if gphy {
+            self.config_aneg();
+        }
         self.up.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// `phy_start_aneg` for this chip's PHY (VER_40+, OCP window):
+    /// EEE per `rtl_supports_eee`, pause unless withdrawn for jumbo.
+    /// LINUX-GAP: pre-VER_40 PHYs (PHYAR / 8168dp windows) keep the
+    /// advertisement firmware left, as before.
+    fn config_aneg(&self) {
+        if self.ver() < 40 {
+            return;
+        }
+        let eee = crate::features::eee_supported(self.ver());
+        let pause = self.pause_adv.load(Ordering::Acquire);
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2; PHY access is serialised
+        // by its callers (open, MTU change, resume).
+        if let Err(e) = unsafe { crate::rtl8168::gphy::config_aneg(&mut regs, eee, pause) } {
+            log_line(format_args!("  r8169: PHY autoneg setup failed: {:?}", e));
+        }
     }
 
     /// The `rtl_hw_start` configuration for the current software state.
@@ -1081,6 +1125,12 @@ impl RtlNic {
             }
             self.mmio.write8(REG_9346CR, EEM_NORMAL);
         }
+        // "Chip doesn't support pause in jumbo mode": withdraw Pause /
+        // Asym_Pause and restart autoneg (rtl_jumbo_config,
+        // r8169_main.c:2652-2661). Linux never re-adds them.
+        if program.jumbo && self.pause_adv.swap(false, Ordering::AcqRel) {
+            self.config_aneg();
+        }
     }
 
     /// Largest frame this chip may transmit: its jumbo tagged
@@ -1297,10 +1347,25 @@ impl RtlNic {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
-        let phy = crate::phy_access::PhyAccess::new(&self.mmio);
-        if let Ok(bmcr) = phy.phyar_read(crate::phy_access::MII_BMCR_REG) {
-            if let Some(word) = crate::phy_access::bmcr_restart_value(bmcr) {
-                let _ = phy.phyar_write(crate::phy_access::MII_BMCR_REG, word);
+        // VER_40+ PHYs are reached only through the OCP window, as in
+        // Linux (rtl_writephy); older chips keep the PHYAR path.
+        if self.ver() >= 40 {
+            let mut regs = crate::features::MmioRegs(&self.mmio);
+            // SAFETY: this controller owns BAR2.
+            unsafe {
+                use crate::rtl8168::gphy;
+                if let Ok(bmcr) = gphy::read(&mut regs, gphy::MII_BMCR) {
+                    if let Some(word) = crate::phy_access::bmcr_restart_value(bmcr) {
+                        let _ = gphy::write(&mut regs, gphy::MII_BMCR, word);
+                    }
+                }
+            }
+        } else {
+            let phy = crate::phy_access::PhyAccess::new(&self.mmio);
+            if let Ok(bmcr) = phy.phyar_read(crate::phy_access::MII_BMCR_REG) {
+                if let Some(word) = crate::phy_access::bmcr_restart_value(bmcr) {
+                    let _ = phy.phyar_write(crate::phy_access::MII_BMCR_REG, word);
+                }
             }
         }
         crate::pm::resume_plan(
@@ -2250,6 +2315,7 @@ mod tests {
                 aspm_manageable: AtomicBool::new(false),
                 rx_mode: IrqSafeSpinLock::new(super::default_rx_mode(0)),
                 up: AtomicBool::new(true),
+                pause_adv: AtomicBool::new(true),
                 pump_halves: IrqSafeSpinLock::new(None),
                 self_ref: IrqSafeSpinLock::new(None),
                 mac_version: None,

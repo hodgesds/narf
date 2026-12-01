@@ -30,26 +30,31 @@
 //!
 //! ## Two windows onto the same register file
 //!
-//! Linux's `phy_*` ops all travel the PHYAR Clause-22 window
-//! (BAR2 0x60), where the page is PHY state selected by writing
-//! register 0x1F. NARF's OCP window (BAR2 0xB8) reaches the *same*
-//! registers by absolute `(page, reg)` address — but only for
-//! registers at or above 0x10 in a non-zero page (page 0 takes any
-//! register). So each Linux op becomes:
+//! Linux's `rtl_writephy` / `rtl_readphy` (r8169_main.c:1364-1388)
+//! pick the window by MAC version: before VER_40 every `phy_*` op
+//! travels the PHYAR Clause-22 window (BAR2 0x60), where the page is
+//! PHY state selected by writing register 0x1F; from VER_40 on they
+//! travel only the GPHY_OCP window (BAR2 0xB8, `r8168g_mdio_*`), where
+//! register 0x1F is a *software* page that only changes the OCP base,
+//! and PHYAR is never touched. The OCP window reaches each register by
+//! absolute `(page, reg)` address — but only for registers at or above
+//! 0x10 in a non-zero page (page 0 takes any register). So each Linux
+//! op becomes:
 //!
 //! - an OCP step ([`PhyStep::Ocp`]) when its `(page, reg)` is
 //!   OCP-expressible, or
 //! - a PHYAR step ([`PhyStep::Write`] / [`PhyStep::Modify`] /
 //!   [`PhyStep::PagedWrite`] / [`PhyStep::PagedModify`]) when it
 //!   is not — page-5 registers 0x05/0x06, and low registers in a
-//!   non-zero page.
+//!   non-zero page. Only pre-VER_40 tables contain these.
 //!
 //! Page-select writes (`phy_write(0x1F, X)`) are emitted as
-//! [`PhyStep::Select`] steps so the PHYAR page register always
-//! holds the page the following PHYAR steps assume; OCP steps
-//! ignore it. The executor tracks the page in software, starting
-//! from an explicit page-0 select, so every function starts and
-//! ends with the page register at 0 — the same invariant Linux's
+//! [`PhyStep::Select`] steps. Before VER_40 they write PHYAR so the
+//! PHY's page register holds the page the following PHYAR steps
+//! assume; from VER_40 on the executor is OCP-only and a select only
+//! moves its software tracker, exactly as `r8168g_mdio_write` does.
+//! The tracker starts at an explicit page-0 select, so every function
+//! starts and ends with the page at 0 — the same invariant Linux's
 //! sequences maintain (each ends with a select back to page 0,
 //! directly or through a restore).
 //!
@@ -67,6 +72,7 @@ use core::fmt::Write as _;
 
 use narf_bus::MmioRegion;
 
+use crate::features::RegFile;
 use crate::phy_access::{PhyAccess, PhyConfigEntry, PhyConfigKind, PhyError};
 
 // ── Step model ────────────────────────────────────────────────────
@@ -203,47 +209,140 @@ const fn ep(ext: u16, reg: u16, mask: u16, val: u16) -> PhyStep {
 // ── Executor ──────────────────────────────────────────────────────
 
 /// Runs [`PhyStep`] lists against one controller, tracking the
-/// PHYAR page register in software. The tracker starts at 0 and
+/// PHY page in software. The tracker starts at 0 and
 /// [`configure_phy_8168`] selects page 0 first, so the tracker's
-/// value always equals the hardware page register: OCP steps
+/// value always equals the page the PHYAR steps assume: OCP steps
 /// never touch it, and every select goes through [`Self::select`]
 /// (directly, or via the save/restore helpers).
-struct Seq<'a> {
-    access: PhyAccess<'a>,
+///
+/// On VER_40 and later the executor is OCP-only, as Linux's
+/// `rtl_writephy` / `rtl_readphy` are there (r8169_main.c:1364-1388:
+/// `r8168g_mdio_*`, where register 0x1f is a *software* page,
+/// :1244-1258): a select only moves the tracker and no PHYAR (0x60)
+/// transaction is ever issued; a PHYAR-only step on such a chip is a
+/// table error. Before VER_40 every select and PHYAR step travels the
+/// PHYAR window, with Linux's completion handshake.
+struct Seq<'a, R: RegFile> {
+    regs: &'a mut R,
+    /// The BAR for the firmware interpreter and EFUSE reads (`None`
+    /// in register-model fixtures, whose tables need neither).
+    mmio: Option<&'a MmioRegion>,
     page: u16,
+    ocp_only: bool,
 }
 
-impl<'a> Seq<'a> {
-    fn new(mmio: &'a MmioRegion) -> Self {
+impl<'a, R: RegFile> Seq<'a, R> {
+    fn new(regs: &'a mut R, mmio: Option<&'a MmioRegion>, ver: u32) -> Self {
         Self {
-            access: PhyAccess::new(mmio),
+            regs,
+            mmio,
             page: 0,
+            ocp_only: ver >= 40,
         }
     }
 
     fn select(&mut self, page: u16) -> Result<(), PhyError> {
-        self.access.phyar_write(0x1F, page)?;
+        if !self.ocp_only {
+            // SAFETY: the caller of `configure_phy_8168` owns the BAR.
+            unsafe { gphy::phyar_write(self.regs, 0x1F, page) }?;
+        }
         self.page = page;
         Ok(())
+    }
+
+    fn phyar_write(&mut self, reg: u16, val: u16) -> Result<(), PhyError> {
+        if self.ocp_only {
+            return Err(PhyError::BadPagedRegister(reg));
+        }
+        // SAFETY: as in `select`.
+        unsafe { gphy::phyar_write(self.regs, reg, val) }
+    }
+
+    fn phyar_read(&mut self, reg: u16) -> Result<u16, PhyError> {
+        if self.ocp_only {
+            return Err(PhyError::BadPagedRegister(reg));
+        }
+        // SAFETY: as in `select`.
+        unsafe { gphy::phyar_read(self.regs, reg) }
+    }
+
+    fn phyar_modify(&mut self, reg: u16, mask: u16, val: u16) -> Result<(), PhyError> {
+        let cur = self.phyar_read(reg)?;
+        self.phyar_write(reg, (cur & !mask) | val)
+    }
+
+    fn apply(&mut self, e: PhyConfigEntry) -> Result<(), PhyError> {
+        // SAFETY: as in `select` (every OCP access below).
+        unsafe {
+            match e.kind {
+                PhyConfigKind::ModifyPaged => gphy::ocp_modify(
+                    self.regs,
+                    PhyAccess::paged_addr(e.page, e.reg)?,
+                    e.mask,
+                    e.val,
+                ),
+                PhyConfigKind::WritePaged => {
+                    gphy::ocp_write(self.regs, PhyAccess::paged_addr(e.page, e.reg)?, e.val)
+                }
+                PhyConfigKind::R8168gParam => {
+                    // `r8168g_phy_param`: page 0x0a43 reg 0x13 = parm,
+                    // modify reg 0x14.
+                    let sel = PhyAccess::paged_addr(
+                        crate::phy_access::R8168G_PARAM_PAGE,
+                        crate::phy_access::R8168G_PARAM_SEL_REG,
+                    )?;
+                    gphy::ocp_write(self.regs, sel, e.page)?;
+                    let addr = PhyAccess::paged_addr(crate::phy_access::R8168G_PARAM_PAGE, e.reg)?;
+                    gphy::ocp_modify(self.regs, addr, e.mask, e.val)
+                }
+                PhyConfigKind::Rtl8125Param => {
+                    gphy::ocp_write(self.regs, crate::phy_access::RTL8125_PARAM_SEL_ADDR, e.page)?;
+                    gphy::ocp_modify(self.regs, e.reg as u32, e.mask, e.val)
+                }
+            }
+        }
+    }
+
+    fn firmware(&mut self, txcfg: u32) {
+        if let Some(mmio) = self.mmio {
+            load_8168_firmware(&mut PhyAccess::new(mmio), txcfg);
+        }
+    }
+
+    fn mac_ocp_write(&mut self, addr: u32, val: u16) -> Result<(), PhyError> {
+        if !crate::phy_access::ocp_addr_ok(addr) {
+            return Err(PhyError::BadOcpAddress(addr));
+        }
+        // SAFETY: as in `select`.
+        unsafe { mac::mac_ocp_write(self.regs, addr, val) };
+        Ok(())
+    }
+
+    fn mac_ocp_read(&mut self, addr: u32) -> Result<u16, PhyError> {
+        if !crate::phy_access::ocp_addr_ok(addr) {
+            return Err(PhyError::BadOcpAddress(addr));
+        }
+        // SAFETY: as in `select`.
+        Ok(unsafe { mac::mac_ocp_read(self.regs, addr) })
     }
 
     fn run(&mut self, steps: &[PhyStep], txcfg: u32) -> Result<(), PhyError> {
         for step in steps {
             match *step {
                 PhyStep::Ocp(e) => {
-                    self.access.apply_entry(e)?;
+                    self.apply(e)?;
                 }
                 PhyStep::Select(page) => self.select(page)?,
                 PhyStep::Write { reg, val } => {
-                    self.access.phyar_write(reg, val)?;
+                    self.phyar_write(reg, val)?;
                 }
                 PhyStep::Modify { reg, mask, val } => {
-                    self.access.phyar_modify(reg, mask, val)?;
+                    self.phyar_modify(reg, mask, val)?;
                 }
                 PhyStep::PagedWrite { page, reg, val } => {
                     let prev = self.page;
                     self.select(page)?;
-                    self.access.phyar_write(reg, val)?;
+                    self.phyar_write(reg, val)?;
                     self.select(prev)?;
                 }
                 PhyStep::PagedModify {
@@ -254,14 +353,14 @@ impl<'a> Seq<'a> {
                 } => {
                     let prev = self.page;
                     self.select(page)?;
-                    self.access.phyar_modify(reg, mask, val)?;
+                    self.phyar_modify(reg, mask, val)?;
                     self.select(prev)?;
                 }
                 PhyStep::DParam { parm, mask, val } => {
                     let prev = self.page;
                     self.select(5)?;
-                    self.access.phyar_write(0x05, parm)?;
-                    self.access.phyar_modify(0x06, mask, val)?;
+                    self.phyar_write(0x05, parm)?;
+                    self.phyar_modify(0x06, mask, val)?;
                     self.select(prev)?;
                 }
                 PhyStep::ExtPage {
@@ -272,34 +371,35 @@ impl<'a> Seq<'a> {
                 } => {
                     let prev = self.page;
                     self.select(7)?;
-                    self.access.phyar_write(0x1E, ext)?;
-                    self.access.phyar_modify(reg, mask, val)?;
+                    self.phyar_write(0x1E, ext)?;
+                    self.phyar_modify(reg, mask, val)?;
                     self.select(prev)?;
                 }
                 PhyStep::MmdAnEeeAdvClear => {
                     // Clause-45 write via Clause-22 MMD access
                     // registers, at the current page (0 in the
                     // only table that uses this step).
-                    self.access.phyar_write(0x0D, MDIO_MMD_AN)?;
-                    self.access.phyar_write(0x0E, MDIO_AN_EEE_ADV)?;
-                    self.access.phyar_write(0x0D, 0x4000 | MDIO_MMD_AN)?;
-                    self.access.phyar_write(0x0E, 0)?;
+                    self.phyar_write(0x0D, MDIO_MMD_AN)?;
+                    self.phyar_write(0x0E, MDIO_AN_EEE_ADV)?;
+                    self.phyar_write(0x0D, 0x4000 | MDIO_MMD_AN)?;
+                    self.phyar_write(0x0E, 0)?;
                 }
-                PhyStep::Firmware => load_8168_firmware(&mut self.access, txcfg),
+                PhyStep::Firmware => self.firmware(txcfg),
             }
         }
         Ok(())
     }
 
     /// PHYAR read in the currently selected page.
-    fn read(&self, reg: u16) -> Result<u16, PhyError> {
-        self.access.phyar_read(reg)
+    fn read(&mut self, reg: u16) -> Result<u16, PhyError> {
+        self.phyar_read(reg)
     }
 
     /// OCP read of one paged register (Linux `phy_read_paged`).
-    fn read_paged(&self, page: u16, reg: u16) -> Result<u16, PhyError> {
+    fn read_paged(&mut self, page: u16, reg: u16) -> Result<u16, PhyError> {
         let addr = PhyAccess::paged_addr(page, reg)?;
-        self.access.phy_ocp_read(addr)
+        // SAFETY: as in `select`.
+        unsafe { gphy::ocp_read(self.regs, addr) }
     }
 }
 
@@ -827,7 +927,7 @@ const D1_BATCH: &[PhyStep] = &[
 // `rtl8168d_1_common`: a paged write, a param, then — only when
 // the low byte of page-2 register 0x0D is not already 0x6C —
 // eight writes stepping that register's low byte 0x65..0x6C.
-fn d_1_common(seq: &mut Seq, txcfg: u32) -> Result<(), PhyError> {
+fn d_1_common<R: RegFile>(seq: &mut Seq<'_, R>, txcfg: u32) -> Result<(), PhyError> {
     seq.run(
         &[pwr(0x0002, 0x05, 0x669a), dp(0x8330, 0xffff, 0x669a)],
         txcfg,
@@ -839,7 +939,7 @@ fn d_1_common(seq: &mut Seq, txcfg: u32) -> Result<(), PhyError> {
         for set in [
             0x0065, 0x0066, 0x0067, 0x0068, 0x0069, 0x006a, 0x006b, 0x006c,
         ] {
-            seq.access.phyar_write(0x0d, base | set)?;
+            seq.phyar_write(0x0d, base | set)?;
         }
     }
     Ok(())
@@ -849,12 +949,16 @@ fn d_1_common(seq: &mut Seq, txcfg: u32) -> Result<(), PhyError> {
 // (after selecting the param 0x001B); load firmware only when
 // it equals `expected`, otherwise warn. The page register is
 // left at 0 either way.
-fn apply_firmware_cond(seq: &mut Seq, expected: u16, txcfg: u32) -> Result<(), PhyError> {
+fn apply_firmware_cond<R: RegFile>(
+    seq: &mut Seq<'_, R>,
+    expected: u16,
+    txcfg: u32,
+) -> Result<(), PhyError> {
     seq.run(&[sel(0x0005), wr(0x05, 0x001b)], txcfg)?;
     let reg_val = seq.read(0x06)?;
     seq.select(0)?;
     if reg_val == expected {
-        load_8168_firmware(&mut seq.access, txcfg);
+        seq.firmware(txcfg);
     } else {
         let _ = writeln!(
             narf_console::Writer,
@@ -866,7 +970,11 @@ fn apply_firmware_cond(seq: &mut Seq, expected: u16, txcfg: u32) -> Result<(), P
 }
 
 // RTL8168d/8111d step 1 (VER 25).
-fn config_d_1(seq: &mut Seq, mmio: &MmioRegion, txcfg: u32) -> Result<(), PhyError> {
+fn config_d_1<R: RegFile>(
+    seq: &mut Seq<'_, R>,
+    mmio: Option<&MmioRegion>,
+    txcfg: u32,
+) -> Result<(), PhyError> {
     seq.run(D1_BATCH, txcfg)?;
     seq.run(
         &[
@@ -876,7 +984,7 @@ fn config_d_1(seq: &mut Seq, mmio: &MmioRegion, txcfg: u32) -> Result<(), PhyErr
         ],
         txcfg,
     )?;
-    if efuse_read(mmio, 0x01) == 0xb1 {
+    if mmio.map(|m| efuse_read(m, 0x01)) == Some(0xb1) {
         d_1_common(seq, txcfg)?;
     } else {
         seq.run(
@@ -900,9 +1008,13 @@ fn config_d_1(seq: &mut Seq, mmio: &MmioRegion, txcfg: u32) -> Result<(), PhyErr
 }
 
 // RTL8168d/8111d step 2 (VER 26).
-fn config_d_2(seq: &mut Seq, mmio: &MmioRegion, txcfg: u32) -> Result<(), PhyError> {
+fn config_d_2<R: RegFile>(
+    seq: &mut Seq<'_, R>,
+    mmio: Option<&MmioRegion>,
+    txcfg: u32,
+) -> Result<(), PhyError> {
     seq.run(D1_BATCH, txcfg)?;
-    if efuse_read(mmio, 0x01) == 0xb1 {
+    if mmio.map(|m| efuse_read(m, 0x01)) == Some(0xb1) {
         d_1_common(seq, txcfg)?;
     } else {
         seq.run(
@@ -943,7 +1055,7 @@ const G1_SWR: &[PhyStep] = &[
 // off page 0x0a46, auto-speed-down, 10M/ALDPS adjust, EEE
 // auto-fallback, UC LPF param, RGMII modify, the SWR block,
 // ALDPS disable, and the G EEE helper.
-fn config_g_1(seq: &mut Seq, txcfg: u32) -> Result<(), PhyError> {
+fn config_g_1<R: RegFile>(seq: &mut Seq<'_, R>, txcfg: u32) -> Result<(), PhyError> {
     seq.run(&[PhyStep::Firmware], txcfg)?;
     let v = seq.read_paged(0x0a46, 0x10)?;
     seq.run(
@@ -979,7 +1091,7 @@ fn config_g_1(seq: &mut Seq, txcfg: u32) -> Result<(), PhyError> {
 // 0xFFFF), the rlen block (TX LPF corner from page 0x0bcd
 // register 0x16's low nibble), two disables, ALDPS disable, and
 // the G EEE helper.
-fn config_h_2(seq: &mut Seq, txcfg: u32) -> Result<(), PhyError> {
+fn config_h_2<R: RegFile>(seq: &mut Seq<'_, R>, txcfg: u32) -> Result<(), PhyError> {
     seq.run(&[PhyStep::Firmware], txcfg)?;
     seq.run(
         &[
@@ -990,9 +1102,9 @@ fn config_h_2(seq: &mut Seq, txcfg: u32) -> Result<(), PhyError> {
         txcfg,
     )?;
     seq.run(G_ENABLE_10M, txcfg)?;
-    seq.access.mac_ocp_write(0xdd02, 0x807d)?;
-    let data1 = seq.access.mac_ocp_read(0xdd02)?;
-    let data2 = seq.access.mac_ocp_read(0xdd00)?;
+    seq.mac_ocp_write(0xdd02, 0x807d)?;
+    let data1 = seq.mac_ocp_read(0xdd02)?;
+    let data2 = seq.mac_ocp_read(0xdd00)?;
     let mut ioffset = (data2 >> 1) & 0x7ff8;
     ioffset |= data2 & 0x0007;
     if data1 & 0x0080 != 0 {
@@ -1101,7 +1213,21 @@ pub fn configure_phy_8168(
         );
         return Ok(());
     };
-    let mut seq = Seq::new(mmio);
+    let mut regs = crate::features::MmioRegs(mmio);
+    run_phy_program(&mut regs, Some(mmio), ver, rev, txcfg)
+}
+
+/// Run revision `rev`'s program for MAC version `ver` over `regs`
+/// (the driver's BAR, or a register model). `mmio` carries the BAR
+/// for the firmware interpreter and EFUSE reads.
+fn run_phy_program<R: RegFile>(
+    regs: &mut R,
+    mmio: Option<&MmioRegion>,
+    ver: u32,
+    rev: Revision,
+    txcfg: u32,
+) -> Result<(), PhyError> {
+    let mut seq = Seq::new(regs, mmio, ver);
     // Establish the page-0 invariant the tracker assumes.
     seq.select(0)?;
     match rev {
@@ -2660,6 +2786,355 @@ pub mod mac {
     }
 }
 
+/// The internal GPHY of the 8168 family, over [`crate::features::RegFile`].
+///
+/// Linux reaches it through `rtl_writephy` / `rtl_readphy`
+/// (r8169_main.c:1364-1388): the GPHY_OCP window (0xb8) on VER_40 and
+/// later, where page 0 register `r` is OCP `0xa400 + 2r`, and the PHYAR
+/// Clause-22 window (0x60) before that. phylib then drives the PHY
+/// through the "Generic FE-GE Realtek PHY" driver
+/// (drivers/net/phy/realtek/realtek_main.c:2246: genphy suspend, and
+/// `rtlgen_resume`). The bring-up sequences below are what
+/// `rtl8169_up` + phylib perform on this PHY, register by register.
+pub mod gphy {
+    use crate::features::{self, RegFile};
+    use crate::phy_access::{ocp_addr_ok, PhyError, OCP_STD_PHY_BASE};
+
+    /// `GPHY_OCP`.
+    const GPHY_OCP: u64 = 0xb8;
+    /// `PHYAR`.
+    const PHYAR: u64 = 0x60;
+    /// Flag bit of both windows.
+    const FLAG: u32 = 0x8000_0000;
+
+    /// `r8168_phy_ocp_write` (r8169_main.c:1111): command, then up to
+    /// 10 x 25 µs for the flag to drop.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn ocp_write<R: RegFile>(
+        regs: &mut R,
+        addr: u32,
+        data: u16,
+    ) -> Result<(), PhyError> {
+        if !ocp_addr_ok(addr) {
+            return Err(PhyError::BadOcpAddress(addr));
+        }
+        // SAFETY: forwarded contract.
+        unsafe { regs.write32(GPHY_OCP, FLAG | (addr << 15) | data as u32) };
+        let r = &*regs;
+        // SAFETY: as above.
+        if features::wait_us(25, 10, || unsafe { r.read32(GPHY_OCP) } & FLAG == 0) {
+            Ok(())
+        } else {
+            Err(PhyError::OcpTimeout)
+        }
+    }
+
+    /// `r8168_phy_ocp_read` (r8169_main.c:1121): command, then up to
+    /// 10 x 25 µs for the flag to rise.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn ocp_read<R: RegFile>(regs: &mut R, addr: u32) -> Result<u16, PhyError> {
+        if !ocp_addr_ok(addr) {
+            return Err(PhyError::BadOcpAddress(addr));
+        }
+        // SAFETY: forwarded contract.
+        unsafe { regs.write32(GPHY_OCP, addr << 15) };
+        let r = &*regs;
+        // SAFETY: as above.
+        if !features::wait_us(25, 10, || unsafe { r.read32(GPHY_OCP) } & FLAG != 0) {
+            return Err(PhyError::OcpTimeout);
+        }
+        // SAFETY: as above.
+        Ok(unsafe { regs.read32(GPHY_OCP) } as u16)
+    }
+
+    /// OCP read-modify-write: `(cur & !mask) | set`.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn ocp_modify<R: RegFile>(
+        regs: &mut R,
+        addr: u32,
+        mask: u16,
+        set: u16,
+    ) -> Result<(), PhyError> {
+        // SAFETY: forwarded contract.
+        let cur = unsafe { ocp_read(regs, addr) }?;
+        // SAFETY: as above.
+        unsafe { ocp_write(regs, addr, (cur & !mask) | set) }
+    }
+
+    /// `r8169_mdio_write` (r8169_main.c:1291): command, up to 20 x 25 µs
+    /// for the flag to drop, then the mandated 20 µs ("a 20us delay is
+    /// required after write complete indication").
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn phyar_write<R: RegFile>(
+        regs: &mut R,
+        reg: u16,
+        val: u16,
+    ) -> Result<(), PhyError> {
+        // SAFETY: forwarded contract.
+        unsafe { regs.write32(PHYAR, FLAG | ((reg as u32 & 0x1f) << 16) | val as u32) };
+        let r = &*regs;
+        // SAFETY: as above.
+        let _ = features::wait_us(25, 20, || unsafe { r.read32(PHYAR) } & FLAG == 0);
+        super::mac::delay_us(20);
+        Ok(())
+    }
+
+    /// `r8169_mdio_read` (r8169_main.c:1303): command, up to 20 x 25 µs
+    /// for the flag to rise, data, then 20 µs.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn phyar_read<R: RegFile>(regs: &mut R, reg: u16) -> Result<u16, PhyError> {
+        // SAFETY: forwarded contract.
+        unsafe { regs.write32(PHYAR, (reg as u32 & 0x1f) << 16) };
+        let r = &*regs;
+        // SAFETY: as above.
+        let ok = features::wait_us(25, 20, || unsafe { r.read32(PHYAR) } & FLAG != 0);
+        // SAFETY: as above.
+        let data = unsafe { regs.read32(PHYAR) } as u16;
+        super::mac::delay_us(20);
+        if ok {
+            Ok(data)
+        } else {
+            Err(PhyError::PhyarTimeout)
+        }
+    }
+
+    /// Page-0 Clause-22 register `reg` through OCP (`r8168g_mdio_read`
+    /// with `ocp_base == OCP_STD_PHY_BASE`).
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn read<R: RegFile>(regs: &mut R, reg: u16) -> Result<u16, PhyError> {
+        // SAFETY: forwarded contract.
+        unsafe { ocp_read(regs, OCP_STD_PHY_BASE as u32 + reg as u32 * 2) }
+    }
+
+    /// Page-0 Clause-22 write through OCP.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn write<R: RegFile>(regs: &mut R, reg: u16, val: u16) -> Result<(), PhyError> {
+        // SAFETY: forwarded contract.
+        unsafe { ocp_write(regs, OCP_STD_PHY_BASE as u32 + reg as u32 * 2, val) }
+    }
+
+    /// `phy_modify_changed`: `(cur & !mask) | set`, written only when
+    /// it changes; returns whether it changed.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn modify_changed<R: RegFile>(
+        regs: &mut R,
+        reg: u16,
+        mask: u16,
+        set: u16,
+    ) -> Result<bool, PhyError> {
+        // SAFETY: forwarded contract.
+        let cur = unsafe { read(regs, reg) }?;
+        let new = (cur & !mask) | set;
+        if new == cur {
+            return Ok(false);
+        }
+        // SAFETY: as above.
+        unsafe { write(regs, reg, new) }?;
+        Ok(true)
+    }
+
+    // IEEE 802.3 Clause 22 registers and bits (include/uapi/linux/mii.h).
+    /// `MII_BMCR`.
+    pub const MII_BMCR: u16 = 0x00;
+    /// `MII_BMSR`.
+    pub const MII_BMSR: u16 = 0x01;
+    /// `MII_ADVERTISE`.
+    pub const MII_ADVERTISE: u16 = 0x04;
+    /// `MII_CTRL1000`.
+    pub const MII_CTRL1000: u16 = 0x09;
+    /// `MII_ESTATUS`.
+    pub const MII_ESTATUS: u16 = 0x0f;
+    /// `BMCR_RESET`.
+    pub const BMCR_RESET: u16 = 0x8000;
+    /// `BMCR_ANENABLE`.
+    pub const BMCR_ANENABLE: u16 = 0x1000;
+    /// `BMCR_PDOWN`.
+    pub const BMCR_PDOWN: u16 = 0x0800;
+    /// `BMCR_ISOLATE`.
+    pub const BMCR_ISOLATE: u16 = 0x0400;
+    /// `BMCR_ANRESTART`.
+    pub const BMCR_ANRESTART: u16 = 0x0200;
+    /// `BMSR_ESTATEN`.
+    pub const BMSR_ESTATEN: u16 = 0x0100;
+
+    /// The OCP address of the emulated AN MMD EEE advertisement
+    /// (`RTL_MDIO_AN_EEE_ADV`, realtek_main.c:188): page 0xa5d reg 0x10.
+    pub const OCP_EEE_ADV: u32 = 0xa5d0;
+    /// The OCP address of the emulated PCS EEE abilities
+    /// (`RTL_MDIO_PCS_EEE_ABLE`, realtek_main.c): page 0xa5c reg 0x12.
+    pub const OCP_EEE_ABLE: u32 = 0xa5c4;
+    /// `MDIO_EEE_100TX | MDIO_EEE_1000T`.
+    pub const EEE_100TX_1000T: u16 = 0x0002 | 0x0004;
+    /// The field `genphy_c45_an_config_eee_aneg` modifies:
+    /// `MDIO_EEE_100TX | 1000T | 10GT | 1000KX | 10GKX4 | 10GKR`.
+    pub const EEE_ADV_FIELD: u16 = 0x007e;
+
+    /// `genphy_resume` (clear `BMCR_PDOWN`) followed by
+    /// `rtlgen_resume`'s 20 ms settle ("Internal PHY's from RTL8168h up
+    /// may not be instantly ready", realtek_main.c:1921-1929).
+    ///
+    /// # Safety
+    /// The caller owns the register window for the whole future.
+    pub async unsafe fn resume<R: RegFile>(regs: &mut R) -> Result<(), PhyError> {
+        // SAFETY: forwarded contract.
+        let _ = unsafe { modify_changed(regs, MII_BMCR, BMCR_PDOWN, 0) }?;
+        narf_time::sleep_ms(20).await;
+        Ok(())
+    }
+
+    /// `genphy_soft_reset` with autoneg enabled (phy_device.c): BMCR =
+    /// (BMCR & !ISOLATE) | RESET | ANRESTART, then `phy_poll_reset`
+    /// (BMCR.RESET clear within 600 ms, checked every 50 ms, then 1 ms).
+    /// Run after the PHY table, as `rtl8169_init_phy` does
+    /// (r8169_main.c:2556), so the new parameters take effect.
+    ///
+    /// # Safety
+    /// The caller owns the register window for the whole future.
+    pub async unsafe fn soft_reset<R: RegFile>(regs: &mut R) -> Result<(), PhyError> {
+        // SAFETY: forwarded contract.
+        let cur = unsafe { read(regs, MII_BMCR) }?;
+        // SAFETY: as above.
+        unsafe {
+            write(
+                regs,
+                MII_BMCR,
+                (cur & !BMCR_ISOLATE) | BMCR_RESET | BMCR_ANRESTART,
+            )
+        }?;
+        let mut cleared = false;
+        for _ in 0..13 {
+            // SAFETY: as above.
+            if unsafe { read(regs, MII_BMCR) }? & BMCR_RESET == 0 {
+                cleared = true;
+                break;
+            }
+            narf_time::sleep_ms(50).await;
+        }
+        if !cleared {
+            return Err(PhyError::OcpTimeout);
+        }
+        narf_time::sleep_ms(1).await;
+        Ok(())
+    }
+
+    /// The advertisement phylib programs for this PHY: what BMSR /
+    /// ESTATUS report supported (`genphy_read_abilities`), plus
+    /// Pause | Asym_Pause (`phy_support_asym_pause`, r8169_main.c:5473)
+    /// while `pause`: the driver drops pause once the MTU goes jumbo
+    /// ("Chip doesn't support pause in jumbo mode", `rtl_jumbo_config`,
+    /// :2652) and, like Linux, never re-adds it. Returns `(ADVERTISE,
+    /// CTRL1000)` field values.
+    pub const fn advertisement(bmsr: u16, estatus: u16, pause: bool) -> (u16, Option<u16>) {
+        let mut adv = 0u16;
+        if bmsr & 0x0800 != 0 {
+            adv |= 0x0020; // 10baseT half
+        }
+        if bmsr & 0x1000 != 0 {
+            adv |= 0x0040; // 10baseT full
+        }
+        if bmsr & 0x2000 != 0 {
+            adv |= 0x0080; // 100baseTX half
+        }
+        if bmsr & 0x4000 != 0 {
+            adv |= 0x0100; // 100baseTX full
+        }
+        if pause {
+            adv |= 0x0400 | 0x0800; // ADVERTISE_PAUSE_CAP | _ASYM
+        }
+        let gbit = if bmsr & BMSR_ESTATEN != 0 {
+            let mut g = 0u16;
+            if estatus & 0x1000 != 0 {
+                g |= 0x0100; // ADVERTISE_1000HALF
+            }
+            if estatus & 0x2000 != 0 {
+                g |= 0x0200; // ADVERTISE_1000FULL
+            }
+            Some(g)
+        } else {
+            None
+        };
+        (adv, gbit)
+    }
+
+    /// `phy_start` → `genphy_config_aneg` → `__genphy_config_aneg`
+    /// (phy_device.c) for this PHY with autoneg on:
+    /// `genphy_c45_an_config_eee_aneg` (EEE advertisement — on the
+    /// emulated 7.60 at OCP 0xa5d0, modifying [`EEE_ADV_FIELD`] to the
+    /// PHY's EEE abilities ∩ 100TX/1000T when `eee`, to 0 otherwise),
+    /// `genphy_config_advert` (ADVERTISE mask 0x0fe0, CTRL1000 mask
+    /// 0x0300), then restart autoneg when anything changed or autoneg
+    /// was off / the PHY isolated (`genphy_check_and_restart_aneg`).
+    /// Returns whether autoneg was restarted.
+    ///
+    /// Not transcribed: this Linux tree's `rtlgen_write_mmd`
+    /// (realtek_main.c:1202) passes `RTL_MDIO_AN_EEE_ADV` as the *value*
+    /// and the MMD register number as the address — an argument swap;
+    /// the intended write (the value to 0xa5d0) is what lands here. Only
+    /// 7.60 is touched: the 1G `rtlgen` PHY maps no EEE ADV2.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn config_aneg<R: RegFile>(
+        regs: &mut R,
+        eee: bool,
+        pause: bool,
+    ) -> Result<bool, PhyError> {
+        let mut changed = false;
+        // SAFETY: forwarded contract (every access below).
+        unsafe {
+            let target = if eee {
+                ocp_read(regs, OCP_EEE_ABLE)? & EEE_100TX_1000T
+            } else {
+                0
+            };
+            let cur = ocp_read(regs, OCP_EEE_ADV)?;
+            let new = (cur & !EEE_ADV_FIELD) | target;
+            if new != cur {
+                ocp_write(regs, OCP_EEE_ADV, new)?;
+                changed = true;
+            }
+            let bmsr = read(regs, MII_BMSR)?;
+            let estatus = if bmsr & BMSR_ESTATEN != 0 {
+                read(regs, MII_ESTATUS)?
+            } else {
+                0
+            };
+            let (adv, gbit) = advertisement(bmsr, estatus, pause);
+            changed |= modify_changed(regs, MII_ADVERTISE, 0x0fe0, adv)?;
+            if let Some(g) = gbit {
+                changed |= modify_changed(regs, MII_CTRL1000, 0x0300, g)?;
+            }
+            let bmcr = read(regs, MII_BMCR)?;
+            let restart = changed || bmcr & BMCR_ANENABLE == 0 || bmcr & BMCR_ISOLATE != 0;
+            if restart {
+                // genphy_restart_aneg.
+                write(
+                    regs,
+                    MII_BMCR,
+                    (bmcr & !BMCR_ISOLATE) | BMCR_ANENABLE | BMCR_ANRESTART,
+                )?;
+            }
+            Ok(restart)
+        }
+    }
+}
+
 /// A synchronous RTL8168 register model for the MAC-side fixtures.
 ///
 /// Built from Linux's description of the windows the driver talks
@@ -2780,6 +3255,11 @@ pub(crate) mod fake {
                 .find(|(a, _)| *a == addr)
                 .map(|(_, v)| *v)
                 .unwrap_or(0)
+        }
+
+        /// Preset a PHY-OCP word without logging.
+        pub fn set_phy_ocp(&mut self, addr: u32, val: u16) {
+            self.phy_ocp.push((addr, val));
         }
 
         /// ERI dword at `(type, addr)` (0 if never written).
@@ -2935,7 +3415,14 @@ pub(crate) mod fake {
                 (0xb8, 4) => {
                     let addr = (value >> 15) & 0xffff;
                     if value & 0x8000_0000 != 0 {
-                        self.phy_ocp.push((addr, value as u16));
+                        // BMCR (OCP 0xa400) bit 15 self-clears (IEEE
+                        // 802.3 22.2.4.1.1).
+                        let stored = if addr == 0xa400 {
+                            value as u16 & !0x8000
+                        } else {
+                            value as u16
+                        };
+                        self.phy_ocp.push((addr, stored));
                         self.log.push(Access::PhyOcp(addr, value as u16));
                         self.store(off, 4, value & !0x8000_0000);
                     } else {
@@ -3657,4 +4144,132 @@ mod mac_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_ver51_cleanup);
+
+    fn smoke_r8169_ver51_phy_table_is_ocp_only() -> TestResult {
+        let mut f = Fake8168::new(0x502);
+        let txcfg = 0x502 << 20;
+        if super::run_phy_program(&mut f, None, 51, super::Revision::Ep2, txcfg).is_err() {
+            return TestResult::Fail("VER_51 PHY table failed on the register model");
+        }
+        // Linux never touches PHYAR on VER_40+ (rtl_writephy,
+        // r8169_main.c:1364-1374): register 0x1f is a software page.
+        if f.log.iter().any(|a| matches!(a, Access::Bar(0x60, ..))) {
+            return TestResult::Fail("VER_51 PHY table issued a PHYAR transaction");
+        }
+        // Force-PWM block (rtl8168ep_2_hw_phy_config): page 0x0bcd reg
+        // 0x14 -> OCP 0xbcd8, page 0x0bc8 reg 0x12 -> OCP 0xbc84
+        // (r8168g_mdio_write: (page << 4) + (reg - 0x10) * 2).
+        let pwm =
+            f.matching(|a| matches!(a, Access::PhyOcp(0xbcd8, _) | Access::PhyOcp(0xbc84, _)));
+        if pwm
+            != [
+                Access::PhyOcp(0xbcd8, 0x5065),
+                Access::PhyOcp(0xbcd8, 0xd065),
+                Access::PhyOcp(0xbc84, 0x00ed),
+                Access::PhyOcp(0xbcd8, 0x1065),
+                Access::PhyOcp(0xbcd8, 0x9065),
+                Access::PhyOcp(0xbcd8, 0x1065),
+            ]
+        {
+            return TestResult::Fail("VER_51 force-PWM block mismatch");
+        }
+        // rtl8168g_disable_aldps then rtl8168g_config_eee_phy end the
+        // table: OCP 0xa430 bit 2 cleared, 0xa432 bit 4 set.
+        if f.phy_ocp(0xa430) & 0x0004 != 0 || f.phy_ocp(0xa432) & 0x0010 == 0 {
+            return TestResult::Fail("VER_51 ALDPS/EEE tail mismatch");
+        }
+        // Negative: a PHYAR-only step on an OCP-only chip is refused
+        // rather than sent.
+        let mut g = Fake8168::new(0x502);
+        {
+            let mut seq = super::Seq::new(&mut g, None, 51);
+            if seq.run(&[super::wr(0x05, 0x1234)], txcfg).is_ok() {
+                return TestResult::Fail("OCP-only executor accepted a PHYAR step");
+            }
+        }
+        if g.log.iter().any(|a| matches!(a, Access::Bar(0x60, ..))) {
+            return TestResult::Fail("OCP-only executor wrote PHYAR");
+        }
+        // Pre-VER_40 chips still select pages through PHYAR (with
+        // Linux's write handshake: the model never clears the flag, so
+        // the write is bounded, not hung).
+        let mut h = Fake8168::new(0x3c0);
+        {
+            let mut seq = super::Seq::new(&mut h, None, 19);
+            if seq.select(2).is_err() {
+                return TestResult::Fail("pre-VER_40 page select failed");
+            }
+        }
+        if h.position(Access::Bar(0x60, 4, 0x801f_0002)).is_none() {
+            return TestResult::Fail("pre-VER_40 page select did not use PHYAR");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_ver51_phy_table_is_ocp_only);
+
+    fn smoke_r8169_gphy_resume_reset_aneg() -> TestResult {
+        use super::gphy;
+        let mut f = Fake8168::new(0x502);
+        // A PHY left powered down (BMCR.PDOWN | ANENABLE), BMSR with
+        // 10/100 HD/FD + ESTATEN, ESTATUS 1000T FD only, ADVERTISE /
+        // CTRL1000 zero, EEE abilities 100TX | 1000T, EEE ADV zero.
+        f.set_phy_ocp(0xa400, 0x1800);
+        f.set_phy_ocp(0xa402, 0x7909);
+        f.set_phy_ocp(0xa41e, 0x2000);
+        f.set_phy_ocp(0xa5c4, 0x0006);
+        // SAFETY: register model, no hardware.
+        unsafe {
+            if narf_scheduler::block_on_spin(gphy::resume(&mut f)).is_err() {
+                return TestResult::Fail("gphy resume failed");
+            }
+            // genphy_resume: BMCR &= ~BMCR_PDOWN (0x0800).
+            if f.phy_ocp(0xa400) != 0x1000 {
+                return TestResult::Fail("PHY resume did not clear BMCR.PDOWN");
+            }
+            if narf_scheduler::block_on_spin(gphy::soft_reset(&mut f)).is_err() {
+                return TestResult::Fail("gphy soft reset failed");
+            }
+            // genphy_soft_reset: BMCR_RESET | BMCR_ANRESTART on top.
+            if f.position(Access::PhyOcp(0xa400, 0x1000 | 0x8000 | 0x0200))
+                .is_none()
+            {
+                return TestResult::Fail("PHY soft reset is not BMCR |= RESET | ANRESTART");
+            }
+            if gphy::config_aneg(&mut f, true, true) != Ok(true) {
+                return TestResult::Fail("config_aneg did not restart autoneg after changes");
+            }
+        }
+        // ADVERTISE = 10H|10F|100H|100F|PAUSE|ASYM = 0x0de0; CTRL1000 =
+        // 1000FULL (0x0200); EEE ADV = 100TX|1000T (0x0006).
+        if f.phy_ocp(0xa408) != 0x0de0 || f.phy_ocp(0xa412) != 0x0200 || f.phy_ocp(0xa5d0) != 0x0006
+        {
+            return TestResult::Fail("autoneg advertisement mismatch");
+        }
+        // Nothing changed on a second pass with autoneg on: no restart.
+        f.set_phy_ocp(0xa400, 0x1000);
+        // SAFETY: as above.
+        if unsafe { gphy::config_aneg(&mut f, true, true) } != Ok(false) {
+            return TestResult::Fail("config_aneg restarted autoneg with nothing changed");
+        }
+        // Jumbo (pause withdrawn, rtl_jumbo_config): pause bits cleared,
+        // restart.
+        // SAFETY: as above.
+        if unsafe { gphy::config_aneg(&mut f, true, false) } != Ok(true)
+            || f.phy_ocp(0xa408) != 0x01e0
+        {
+            return TestResult::Fail("jumbo advertisement did not drop pause");
+        }
+        // No EEE support: EEE ADV cleared to 0.
+        // SAFETY: as above.
+        let _ = unsafe { gphy::config_aneg(&mut f, false, false) };
+        if f.phy_ocp(0xa5d0) != 0 {
+            return TestResult::Fail("EEE advertisement not cleared without EEE");
+        }
+        // EEE ADV2 (0xa6d4) is never written on this 1G PHY.
+        if f.log.iter().any(|a| matches!(a, Access::PhyOcp(0xa6d4, _))) {
+            return TestResult::Fail("1G PHY wrote EEE ADV2");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_gphy_resume_reset_aneg);
 }
