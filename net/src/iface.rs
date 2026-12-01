@@ -40,17 +40,30 @@ pub type SendFn = fn(&[u8], crate::TxMeta) -> Result<(), ()>;
 /// independently unloadable module/device instances.
 pub type SendCtxFn = fn(u64, &[u8], crate::TxMeta) -> Result<(), ()>;
 
+/// Send hook that also receives the skb fields the stack carries with the
+/// frame (`skb->priority`, the recorded RX queue): what an upper device
+/// whose `ndo_start_xmit` reads them needs (the VLAN egress priority map,
+/// MACsec passing them to the real device). Installed with
+/// [`set_send_info`].
+pub type SendInfoCtxFn = fn(u64, &[u8], crate::TxMeta, TxSkbInfo) -> Result<(), ()>;
+
 #[derive(Copy, Clone, Debug)]
 enum SendDispatch {
     Plain(SendFn),
     Context { cookie: u64, send: SendCtxFn },
+    ContextInfo { cookie: u64, send: SendInfoCtxFn },
 }
 
 impl SendDispatch {
     fn call(self, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
+        self.call_info(frame, meta, TxSkbInfo::default())
+    }
+    /// `ndo_start_xmit` with the skb's fields; the plain hooks ignore them.
+    fn call_info(self, frame: &[u8], meta: crate::TxMeta, info: TxSkbInfo) -> Result<(), ()> {
         match self {
             Self::Plain(send) => send(frame, meta),
             Self::Context { cookie, send } => send(cookie, frame, meta),
+            Self::ContextInfo { cookie, send } => send(cookie, frame, meta, info),
         }
     }
 }
@@ -182,6 +195,8 @@ pub struct NetIfaceEntry {
     monitor_epoch: u64,
     pub send: SendFn,
     send_context: Option<(u64, SendCtxFn)>,
+    /// [`SendInfoCtxFn`] hook, preferred over the others when set.
+    send_info: Option<(u64, SendInfoCtxFn)>,
     /// The interface's primary IPv4 address (the stack's source address),
     /// `0.0.0.0` while it has none. [`add_addr`] / [`del_addr`] keep it on
     /// the first address configured, as Linux's primary `ifa_list` entry.
@@ -1410,6 +1425,7 @@ fn register_inner(
         }),
         send,
         send_context,
+        send_info: None,
         ipv4,
         gateway,
         mtu,
@@ -1951,10 +1967,29 @@ pub fn note_rx_crc_error(name: &str, n: u64) {
 }
 
 fn send_dispatch(entry: &NetIfaceEntry) -> SendDispatch {
+    if let Some((cookie, send)) = entry.send_info {
+        return SendDispatch::ContextInfo { cookie, send };
+    }
     match entry.send_context {
         Some((cookie, send)) => SendDispatch::Context { cookie, send },
         None => SendDispatch::Plain(entry.send),
     }
+}
+
+/// Install a send hook that receives the skb fields ([`SendInfoCtxFn`])
+/// on the registered interface `name`; from then on every lent frame
+/// reaches it with the sender's `skb->priority` and recorded RX queue.
+/// Re-registration clears it, as it does the context hook.
+pub fn set_send_info(name: &str, cookie: u64, send: SendInfoCtxFn) -> bool {
+    let mut g = IFACES.lock();
+    let Some(e) = g
+        .as_mut()
+        .and_then(|v| v.iter_mut().find(|e| e.name == name))
+    else {
+        return false;
+    };
+    e.send_info = Some((cookie, send));
+    true
 }
 
 /// Send a complete Ethernet frame out the interface named `iface_name`.
@@ -2306,6 +2341,7 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         monitor_epoch: 0,
         send: context_send_placeholder,
         send_context: Some((net_ns_id, namespace_loopback_send)),
+        send_info: None,
         ipv4: [0; 4],
         gateway: [0; 4],
         // `gen_lo_setup(dev, (64 * 1024), ...)`.
@@ -2898,7 +2934,7 @@ impl NetIfaceSnapshot {
             return self.dev_queue_xmit(&driver, TxSkb::Lent(frame), meta, info, protocol, origin);
         }
         crate::raw_sock::dev_queue_xmit_nit(self, frame, protocol, origin.get());
-        let result = self.driver_send.call(frame, meta);
+        let result = self.driver_send.call_info(frame, meta, info);
         record_tx_result_dev(self, frame.len(), result.is_ok());
         result
     }
@@ -2917,7 +2953,9 @@ impl NetIfaceSnapshot {
         if let Some(driver) = self.tx_backpressure.clone() {
             return self.dev_direct_xmit(&driver, TxSkb::Lent(frame), crate::TxMeta::plain(), info);
         }
-        let result = self.driver_send.call(frame, crate::TxMeta::plain());
+        let result = self
+            .driver_send
+            .call_info(frame, crate::TxMeta::plain(), info);
         record_tx_result_dev(self, frame.len(), result.is_ok());
         result
     }

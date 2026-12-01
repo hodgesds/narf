@@ -1444,3 +1444,43 @@ fn tx_skb_udp_datagram_built_in_the_pool() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tx-skb", tx_skb_udp_datagram_built_in_the_pool);
+
+/// What the info-carrying hook saw.
+static INFO_SEEN: IrqSafeSpinLock<Vec<TxSkbInfo>> = IrqSafeSpinLock::new(Vec::new());
+
+fn ctx_hook(_: u64, _: &[u8], _: crate::TxMeta) -> Result<(), ()> {
+    Ok(())
+}
+
+fn info_hook(cookie: u64, _: &[u8], _: crate::TxMeta, info: TxSkbInfo) -> Result<(), ()> {
+    if cookie == 0x5eed {
+        INFO_SEEN.lock().push(info);
+    }
+    Ok(())
+}
+
+/// A device whose `ndo_start_xmit` reads the skb's fields (an upper device:
+/// the VLAN egress map, MACsec) gets `skb->priority` and the recorded RX
+/// queue with every frame through its info hook (`iface::set_send_info`);
+/// a send without them carries the defaults.
+fn tx_skb_info_reaches_the_send_hook() -> TestResult {
+    INFO_SEEN.lock().clear();
+    let name = iface::register_with_context("txinfo%d", [2, 0, 0, 0, 0, 4], 0x5eed, ctx_hook);
+    let installed = iface::set_send_info(&name, 0x5eed, info_hook);
+    let dev = iface::lookup(&name).expect("registered");
+    let info = TxSkbInfo {
+        priority: 5,
+        rx_queue: Some(2),
+    };
+    let r = [
+        dev.xmit_meta_info(&frame(1), crate::TxMeta::plain(), info),
+        dev.xmit(&frame(2)),
+    ];
+    let seen = INFO_SEEN.lock().clone();
+    iface::unregister(&name);
+    kt_assert!(installed);
+    kt_assert_eq!(r, [Ok(()), Ok(())]);
+    kt_assert_eq!(seen, alloc::vec![info, TxSkbInfo::default()]);
+    TestResult::Pass
+}
+kernel_test_in!("net/tx-skb", tx_skb_info_reaches_the_send_hook);

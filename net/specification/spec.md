@@ -1871,7 +1871,11 @@ A stopped queue is not offered the segment at all
 
 Every send carries the skb fields queue selection and the qdisc read,
 `iface::TxSkbInfo { priority, rx_queue }` (`NetIfaceSnapshot::xmit_meta_info`
-/ `xmit_frame_info`; the plain `xmit*` calls pass the default):
+/ `xmit_frame_info`; the plain `xmit*` calls pass the default). A device
+whose `ndo_start_xmit` reads them (an upper device: the VLAN egress map,
+MACsec) installs an `iface::SendInfoCtxFn` hook with
+`iface::set_send_info(name, cookie, hook)`, which then receives them with
+every lent frame:
 `skb->priority` is `sk->sk_priority` — `tcp::core::set_priority(id, prio)`
 (and `ConnectOptions::priority` for the SYN, a passive child inheriting its
 listener's), `udp_sock::UdpOptions::priority`, the packet socket's
