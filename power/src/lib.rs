@@ -20,6 +20,7 @@
 extern crate alloc;
 
 pub mod ac;
+pub mod acpi_device_pm;
 pub mod acpi_thermal;
 pub mod battery;
 pub mod button;
@@ -36,6 +37,7 @@ pub mod laptop_state;
 pub mod lps0;
 pub mod monitor;
 pub mod orderly;
+pub mod pci_acpi;
 pub mod pci_firmware;
 pub mod pci_pm;
 pub mod pci_wake;

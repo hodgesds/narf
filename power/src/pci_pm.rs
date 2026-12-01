@@ -47,8 +47,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::device_pm::{DevicePmError, DevicePmOps};
 
-/// `-EIO`, `-EINVAL`.
+/// `-EIO`, `-ENODEV`, `-EINVAL`.
 const EIO: i32 = 5;
+const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
 
 /// PMCSR bits (`include/uapi/linux/pci_regs.h`).
@@ -101,12 +102,41 @@ pub trait PciSleepIo: Send + Sync {
     fn delay_us(&self, us: u64);
 }
 
-/// `platform_pci_set_wakeup` (Linux `acpi_pci_wakeup`: the `_PRW` GPE and
-/// `_DSW`). Without one the layer behaves as Linux does when no ACPI
-/// device on the path can wake (or ACPI is off): success.
+/// The platform half of PCI PM: Linux's `platform_pci_*` wrappers in
+/// `drivers/pci/pci.c`, backed by ACPI (`drivers/pci/pci-acpi.c`,
+/// [`crate::pci_acpi::AcpiPciPlatform`]). Without one the layer behaves as
+/// Linux does with `acpi_pci_disabled` (or no ACPI companion): wake setup
+/// succeeds, nothing is power-manageable, and the defaults below hold.
 pub trait PciPlatformWake: Send + Sync {
-    /// 0 or a negative errno.
+    /// `platform_pci_set_wakeup` (`acpi_pci_wakeup`: `_PRW` GPE, `_DSW`,
+    /// wake power resources). 0 or a negative errno.
     fn set_wakeup(&self, enable: bool) -> i32;
+    /// `pci_acpi_setup`'s wake half: the companion's
+    /// `adev->wakeup.flags.valid`, which makes the function wakeup-capable.
+    fn wakeup_valid(&self) -> bool {
+        false
+    }
+    /// `platform_pci_power_manageable` (`acpi_pci_power_manageable`).
+    fn power_manageable(&self) -> bool {
+        false
+    }
+    /// `platform_pci_set_power_state` (`acpi_pci_set_power_state`): 0 or a
+    /// negative errno; `-ENODEV` without a companion.
+    fn set_power_state(&self, _state: PciState) -> i32 {
+        -ENODEV
+    }
+    /// `platform_pci_get_power_state` (`acpi_pci_get_power_state`).
+    fn get_power_state(&self) -> PciState {
+        PciState::Unknown
+    }
+    /// `platform_pci_refresh_power_state`.
+    fn refresh_power_state(&self) {}
+    /// `platform_pci_choose_state` (`acpi_pci_choose_state`) for a device
+    /// that may wake (`device_may_wakeup`) and may enter D3cold
+    /// (`d3cold_allowed && !no_d3cold`); `None` is `PCI_POWER_ERROR`.
+    fn choose_state(&self, _may_wakeup: bool, _d3cold_allowed: bool) -> Option<PciState> {
+        None
+    }
 }
 
 /// ECAM-backed [`PciSleepIo`]: PMC/PMCSR through `narf_bus::pci::pme`, the
@@ -216,11 +246,15 @@ impl fmt::Debug for PciDevPm {
 }
 
 impl PciDevPm {
-    /// The function's PM state over ECAM, initialised as `pci_pm_init` does.
+    /// The function's PM state over ECAM, initialised as `pci_pm_init` and
+    /// `pci_acpi_setup` do, with its ACPI platform when the firmware has
+    /// one for it ([`crate::pci_acpi::AcpiPciPlatform::new`]).
     pub fn new(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<Self> {
         let io: Arc<dyn PciSleepIo> = Arc::new(EcamSleepIo::new(cap, device));
         let bridge = narf_bus::pci::bridge_bus_range(&device).is_some();
-        Self::with_io(cap, device, io, None, !bridge)
+        let platform = crate::pci_acpi::AcpiPciPlatform::new(&cap, device)
+            .map(|p| p as Arc<dyn PciPlatformWake>);
+        Self::with_io(cap, device, io, platform, !bridge)
     }
 
     /// [`Self::new`] over an explicit [`PciSleepIo`] and platform wake
@@ -250,7 +284,22 @@ impl PciDevPm {
             current: IrqSafeSpinLock::new(PciState::Unknown),
         });
         dev.pci_pm_init();
+        dev.pci_acpi_setup();
         dev
+    }
+
+    /// `pci_acpi_setup`'s wake half (after `pci_pm_init`, at device add):
+    /// a companion that can wake makes the function wakeup-capable, and
+    /// its wakeup is disabled (`acpi_pci_wakeup(pci_dev, false)`).
+    fn pci_acpi_setup(&self) {
+        let Some(platform) = self.platform.as_ref() else {
+            return;
+        };
+        if !platform.wakeup_valid() {
+            return;
+        }
+        let _ = narf_bus::wakeup::device_set_wakeup_capable(&self.cap, &self.device, true);
+        platform.set_wakeup(false);
     }
 
     /// `pci_pm_init` after the capability walk: a PME-capable function

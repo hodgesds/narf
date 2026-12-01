@@ -1386,7 +1386,50 @@ pub enum PciState { D0, D1, D2, D3Hot, D3Cold, Unknown }   // pci_power_t order
 pub trait PciSleepIo: Send + Sync { pmc, read_pmcsr, write_pmcsr, save_state,
                                     restore_state, delay_us }
 pub struct EcamSleepIo;                 // bus::pci::pme registers, type-0 header + enabled MSI
-pub trait PciPlatformWake: Send + Sync { fn set_wakeup(&self, enable: bool) -> i32; }
+pub trait PciPlatformWake: Send + Sync {   // platform_pci_* (drivers/pci/pci.c)
+    fn set_wakeup(&self, enable: bool) -> i32;                  // acpi_pci_wakeup
+    fn wakeup_valid(&self) -> bool { false }                    // pci_acpi_setup
+    fn power_manageable(&self) -> bool { false }
+    fn set_power_state(&self, state: PciState) -> i32 { -ENODEV }
+    fn get_power_state(&self) -> PciState { PciState::Unknown }
+    fn refresh_power_state(&self) {}
+    fn choose_state(&self, may_wakeup: bool, d3cold_allowed: bool) -> Option<PciState> { None }
+}
+// narf_power::pci_acpi — drivers/pci/pci-acpi.c
+pub struct AcpiPciPlatform;             // impl PciPlatformWake
+impl AcpiPciPlatform {
+    pub fn new(endpoint: &Cap<BusDeviceCap, Write>, device: BusDevice) -> Option<Arc<Self>>;
+    pub fn with_pm(pm: Arc<AcpiPm>, platform: Cap<Power, Grant>, device: BusDevice,
+                   segment: u16, root_bus: u8, hops: &[u8]) -> Option<Arc<Self>>;
+    pub fn companion(&self) -> Option<&Arc<AcpiDevice>>;
+}
+// narf_power::acpi_device_pm — drivers/acpi/{power,device_pm,wakeup,scan,sleep}.c
+pub trait AcpiFirmware: Send + Sync { devices, exists, evaluate, execute, power_resource,
+    setup_gpe_for_wake, enable_gpe, disable_gpe, set_gpe_wake_mask, disable_all_gpes }
+pub struct Firmware;                    // strict AML + narf_acpi::gpe_wake
+pub struct AcpiPm;                      // struct acpi_device PM state + power resources
+impl AcpiPm {
+    pub fn new(fw: Arc<dyn AcpiFirmware>) -> Self;
+    pub fn firmware() -> Arc<AcpiPm>;
+    pub fn device(&self, path: &str) -> Option<Arc<AcpiDevice>>;  // scan + acpi_bus_init_power
+    pub fn acpi_device_sleep_wake(&self, dev, enable, sleep_state, dev_state) -> i32;
+    pub fn acpi_enable_wakeup_device_power(&self, dev, sleep_state) -> i32;
+    pub fn acpi_disable_wakeup_device_power(&self, dev) -> i32;
+    pub fn acpi_device_wakeup_enable(&self, dev, target_state) -> i32;  // __acpi_device_wakeup_enable
+    pub fn acpi_device_wakeup_disable(&self, dev);
+    pub fn acpi_pm_set_device_wakeup(&self, dev: Option<&AcpiDevice>, enable: bool) -> i32;
+    pub fn acpi_device_get_power / acpi_device_set_power / acpi_bus_init_power /
+           acpi_device_update_power;
+    pub fn acpi_dev_pm_get_state(&self, dev, may_wakeup, target) -> Result<(u8, u8), i32>;
+    pub fn acpi_pm_device_sleep_state(&self, dev, may_wakeup, d_max_in) -> i32;
+    pub fn acpi_enable_wakeup_devices / acpi_disable_wakeup_devices(&self, sleep_state);
+    pub fn acpi_enter_sleep_state_prep / acpi_sleep_prepare(&self, sleep_state) -> i32;
+    pub fn acpi_power_off_prepare(&self);
+}
+pub unsafe fn acpi_power_off(slp_typ_a: u8, slp_typ_b: u8);   // x86_64
+pub fn acpi_target_system_state() -> u8;
+pub fn acpi_pm_start(state: u8);  pub fn acpi_pm_end();
+pub struct AcpiPmTransition;          // begin(state) .. Drop = acpi_pm_end
 pub struct PciDevPm;                    // struct pci_dev's PM fields
 impl PciDevPm {
     pub fn new(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<Self>;  // + pci_pm_init
@@ -1433,8 +1476,22 @@ step, around the driver's callback:
 
 `platform_pci_set_wakeup` is the optional `PciPlatformWake`; without one it
 succeeds, as Linux's `acpi_pci_wakeup` does with no wake-capable ACPI
-device on the path. The bus has no wake GPE owner for it yet (the
-firmware-route owner is §3.3b `PciWake`). Not modelled: runtime-PM
+device on the path. `PciDevPm::new` uses `AcpiPciPlatform::new` when the
+delegated Power grant (§3.3b) is installed and an ACPI PCI root covers the
+function: its companion and those of the upstream bridges and host bridge
+are matched once by `_SEG`/`_BBN`/`_ADR`; `set_wakeup` is `acpi_pci_wakeup`
+(the companion's `acpi_pm_set_device_wakeup` when it can wake, else the
+nearest upstream one, `acpi_pci_propagate_wakeup`), i.e.
+`__acpi_device_wakeup_enable(adev, acpi_target_system_state())`: wake power
+resources on, `_DSW(1, target, 3)` (else `_PSW(1)`), one `acpi_enable_gpe`
+reference; the disable runs the GPE disable, `_DSW(0, 0, 0)` and the
+resources off. After `pci_pm_init`, `pci_acpi_setup` makes a function whose
+companion can wake wakeup-capable and disables its wakeup. `AcpiPm` scans a
+namespace device on first use (`_PS0`/`_PR0` power manageable, `_PRx`/`_PSx`
+states, D3cold when `_PR0` and `_PR3` are populated, `_PRW` GPE / sleep
+state / reference-counted power resources sorted by resource order, then
+`_DSW(0,0,0)`) and initializes its power state as `acpi_bus_attach` does.
+Not modelled: runtime-PM
 interplay, PTM, the PME poll list, platform D-states (D3cold enters
 D3hot), `pci_dev_wait`, bridges' `skip_bus_pm`, `pci_restore_bars`, and
 the PCIe / MSI-X parts of `pci_save_state`.
