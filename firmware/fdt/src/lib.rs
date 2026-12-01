@@ -519,7 +519,12 @@ pub fn root_props(blob: &[u8]) -> Option<PropIter<'_>> {
         return None;
     }
     // The root's name is empty: one NUL, padded to 4 bytes.
-    let name_end = cur + 4 + blob.get(cur + 4..struct_end)?.iter().position(|&b| b == 0)?;
+    let name_end = cur
+        + 4
+        + blob
+            .get(cur + 4..struct_end)?
+            .iter()
+            .position(|&b| b == 0)?;
     Some(PropIter {
         blob,
         cur: (name_end + 1 + 3) & !3,

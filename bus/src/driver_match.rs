@@ -1749,7 +1749,9 @@ pub fn module_dma_take(
     min_len: usize,
 ) -> Option<narf_io::DmaBuffer> {
     let mut g = DEVICE_CTXS.lock();
-    let ctx = g.iter_mut().find(|c| c.owner == owner && c.token == token)?;
+    let ctx = g
+        .iter_mut()
+        .find(|c| c.owner == owner && c.token == token)?;
     ctx.cap.invoke(DeviceOp(|| ())).ok()?;
     let idx = usize::try_from(handle.checked_sub(1)?).ok()?;
     let slot = ctx.dmabufs.get_mut(idx)?;

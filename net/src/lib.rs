@@ -139,6 +139,7 @@ pub mod rx_core;
 pub mod sock_tstamp;
 // The scaling harness reads the slab counters, so it follows the feature
 // that pulls `narf-memory` in rather than `cfg(test)`.
+pub mod dql;
 #[cfg(feature = "kernel-test")]
 mod scale_bench;
 pub mod sntp;
@@ -150,7 +151,6 @@ pub mod tls;
 pub mod tls_client;
 pub mod tls_x25519;
 pub mod tls_x509;
-pub mod dql;
 pub mod txq;
 pub mod udp_gso;
 pub mod udp_sock;

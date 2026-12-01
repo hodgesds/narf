@@ -2618,13 +2618,14 @@ impl SocketFile {
                         // `ethtool_get_rxfh` / `ethtool_get_rxfh_indir`
                         // copy the sizes out before failing; a fault there
                         // is their -EFAULT.
-                        // SAFETY: the prefix lies in the same bounded user
-                        // buffer the request was copied from.
-                        if copied != 0
-                            && unsafe { crate::handlers::copy_to_user(data, &request[..copied]) }
-                                .is_err()
-                        {
-                            return Err(FsError::BadAddress);
+                        if copied != 0 {
+                            // SAFETY: the prefix lies in the same bounded user
+                            // buffer the request was copied from.
+                            let wrote =
+                                unsafe { crate::handlers::copy_to_user(data, &request[..copied]) };
+                            if wrote.is_err() {
+                                return Err(FsError::BadAddress);
+                            }
                         }
                         return Err(map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)));
                     }

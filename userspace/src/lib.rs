@@ -89,8 +89,6 @@ pub mod process;
 pub mod ptrace;
 mod rlimit;
 mod rps_files;
-mod txq_files;
-mod vlan_files;
 pub mod seccomp;
 pub mod select;
 pub mod socket;
@@ -98,6 +96,8 @@ pub mod syscall;
 pub mod sysvipc;
 pub mod task;
 pub mod timer_slack;
+mod txq_files;
+mod vlan_files;
 
 /// `/proc/sys/kernel/{sem,msgmax,msgmnb,msgmni,shmmax,shmall,shmmni,
 /// shm_rmid_forced}` — read one key of the calling task's IPC namespace
