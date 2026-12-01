@@ -217,9 +217,15 @@ const MACSEC_OFFLOAD_FEATURES: u64 = MACSEC_FEATURES | NETIF_F_LRO | NETIF_F_RXH
 /// stands for it there.
 fn netif_f_hw_macsec(real_dev: &str) -> bool {
     crate::iface::with_features(real_dev, |e| {
-        e.driver_hw_features & NETIF_F_HW_MACSEC == 0 || e.driver_features & NETIF_F_HW_MACSEC != 0
+        hw_macsec_on(e.driver_hw_features, e.driver_features)
     })
     .unwrap_or(false)
+}
+
+/// [`netif_f_hw_macsec`] of the lower device's feature words
+/// (`hw_features`, `features`).
+fn hw_macsec_on(hw_features: u64, features: u64) -> bool {
+    hw_features & NETIF_F_HW_MACSEC == 0 || features & NETIF_F_HW_MACSEC != 0
 }
 
 /// `macsec_check_offload`: MAC offload needs `NETIF_F_HW_MACSEC` and the
@@ -245,6 +251,26 @@ fn macsec_get_ops(dev: &MacsecDev) -> Option<Arc<dyn MacsecOffload>> {
         return None;
     }
     get_ops_for(offload, &dev.real_dev)
+}
+/// [`macsec_get_ops`] while the lower device's NETDEV_UNREGISTER runs
+/// (`gone`, its snapshot). Linux's `macsec_check_offload` reads
+/// `macsec->real_dev->features` of the device being unregistered, which
+/// `unlist_netdevice` already took off the lists; NARF's registry has
+/// dropped its entry too, so the snapshot's feature words answer.
+fn macsec_get_ops_in(
+    dev: &MacsecDev,
+    gone: Option<&crate::iface::NetIfaceSnapshot>,
+) -> Option<Arc<dyn MacsecOffload>> {
+    let Some(real) = gone.filter(|g| g.ifindex == dev.real_ifindex && g.name == dev.real_dev)
+    else {
+        return macsec_get_ops(dev);
+    };
+    match dev.offload() {
+        OffloadKind::Mac if hw_macsec_on(real.driver_hw_features, real.driver_features) => {
+            macsec_offload(&dev.real_dev)
+        }
+        _ => None,
+    }
 }
 
 /// Build the `struct macsec_context` of one op and run it
@@ -836,7 +862,7 @@ fn common_dellink_locked(dev: &Arc<MacsecDev>, gone: Option<&crate::iface::NetIf
         return;
     }
     if dev.is_offloaded() {
-        if let Some(ops) = macsec_get_ops(dev) {
+        if let Some(ops) = macsec_get_ops_in(dev, gone) {
             let secy = view(dev);
             let _ = offload_call(
                 dev,
@@ -854,7 +880,7 @@ fn common_dellink_locked(dev: &Arc<MacsecDev>, gone: Option<&crate::iface::NetIf
     // unregister_netdevice_many: `dev_close` (→ `macsec_dev_stop`) of a
     // running device, after `mdo_del_secy`.
     if dev.running.swap(false, Ordering::AcqRel) {
-        macsec_dev_stop_locked(dev);
+        macsec_dev_stop_locked(dev, gone);
     }
     // The VLAN devices on this one go with it (its NETDEV_UNREGISTER),
     // each releasing its VID, which an offloaded SecY releases on the
@@ -1033,7 +1059,7 @@ fn set_running(dev: &Arc<MacsecDev>, up: bool) -> Result<()> {
         r
     } else {
         if dev.running.swap(false, Ordering::AcqRel) {
-            macsec_dev_stop_locked(dev);
+            macsec_dev_stop_locked(dev, None);
         }
         Ok(())
     }
@@ -1104,11 +1130,12 @@ fn macsec_dev_open_locked(dev: &Arc<MacsecDev>) -> Result<()> {
     Ok(())
 }
 
-/// `macsec_dev_stop`.
-fn macsec_dev_stop_locked(dev: &Arc<MacsecDev>) {
+/// `macsec_dev_stop`; `gone` is the lower device while its
+/// NETDEV_UNREGISTER closes this one ([`macsec_get_ops_in`]).
+fn macsec_dev_stop_locked(dev: &Arc<MacsecDev>, gone: Option<&crate::iface::NetIfaceSnapshot>) {
     crate::iface::set_link_metadata(&dev.name, false, None, None);
     if dev.is_offloaded() {
-        if let Some(ops) = macsec_get_ops(dev) {
+        if let Some(ops) = macsec_get_ops_in(dev, gone) {
             let secy = view(dev);
             let _ = offload_call(
                 dev,

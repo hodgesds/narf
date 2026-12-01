@@ -2709,6 +2709,13 @@ pub struct NetIfaceSnapshot {
     /// Offloads this interface's send path honors; the stack requests them
     /// via [`crate::TxMeta`] rather than computing in software.
     pub offloads: crate::OffloadCapabilities,
+    /// The driver's toggleable and active feature bits (Linux
+    /// `dev->hw_features` / `dev->features`), mirrored from the entry, so a
+    /// NETDEV_UNREGISTER listener reads them from the device being
+    /// unregistered after it left the registry (`unlist_netdevice` runs
+    /// before the notifier in `unregister_netdevice_many_notify`).
+    pub(crate) driver_hw_features: u64,
+    pub(crate) driver_features: u64,
     /// Whether ingress on this interface uses software GRO.
     pub software_gro: bool,
     /// Zero-copy TX hook, mirrored from the entry. `Some` ⇒ the stack may hand
@@ -3744,6 +3751,8 @@ fn snapshot(entry: &NetIfaceEntry) -> NetIfaceSnapshot {
         stats: stats_of(entry),
         rx_counters: entry.rx_counters.clone(),
         offloads: entry.offloads,
+        driver_hw_features: entry.driver_hw_features,
+        driver_features: entry.driver_features,
         software_gro: entry.software_gro,
         send_frame: entry.send_frame,
         send_frame_context: entry.send_frame_context,
