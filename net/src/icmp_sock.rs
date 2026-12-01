@@ -346,6 +346,23 @@ pub fn icmp_echo_send_with(
     inet_id: Option<&core::sync::atomic::AtomicU16>,
     opts: EchoSendOpts,
 ) -> Result<(), IcmpError2> {
+    icmp_echo_send_tstamped(sock, target, seq, payload, pmtudisc, inet_id, opts, None)
+}
+
+/// [`icmp_echo_send_with`] with the request's `SO_TIMESTAMPING` request
+/// (`ip_setup_cork` → `cork->tx_flags`, the key `__ip_append_data` took),
+/// which rides its first fragment.
+#[allow(clippy::too_many_arguments)]
+pub fn icmp_echo_send_tstamped(
+    sock: &Arc<IcmpEchoSocket>,
+    target: [u8; 4],
+    seq: u16,
+    payload: &[u8],
+    pmtudisc: i32,
+    inet_id: Option<&core::sync::atomic::AtomicU16>,
+    opts: EchoSendOpts,
+    tstamp: Option<crate::sock_tstamp::TxReq>,
+) -> Result<(), IcmpError2> {
     // `ping_v4_sendmsg`: `len > 0xFFFF` → -EMSGSIZE before any routing work;
     // `len` is the whole ICMP message, echo header included.
     let icmp_len = 8 + payload.len(); // 8-byte ICMP echo header
@@ -472,16 +489,26 @@ pub fn icmp_echo_send_with(
         let ignore_df = crate::ip_output::ip_sk_ignore_df(pmtudisc);
         let len = frame.len();
         let on_device = (opts.oif != 0).then(|| iface.name.clone());
+        let tstamp = tstamp.clone();
         let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {
                 frame[..6].copy_from_slice(&mac);
+                let mut tstamp = tstamp.as_ref();
                 let _ = crate::ip_output::ip_finish_output(
                     net_ns_id,
                     &frame,
                     ETH_HDR_LEN,
                     mtu,
                     ignore_df,
-                    |f| iface.xmit(f),
+                    |f| {
+                        crate::sock_tstamp::xmit_tstamped(
+                            &iface,
+                            f,
+                            crate::TxMeta::plain(),
+                            crate::iface::TxSkbInfo::default(),
+                            tstamp.take(),
+                        )
+                    },
                 );
             }
         });
@@ -491,14 +518,24 @@ pub fn icmp_echo_send_with(
         }
         return Ok(());
     }
-    // `ip_finish_output`: fragments a request larger than the MTU.
+    // `ip_finish_output`: fragments a request larger than the MTU; the
+    // timestamp request rides the first fragment.
+    let mut tstamp = tstamp.as_ref();
     let sent = crate::ip_output::ip_finish_output(
         sock.net_ns_id,
         &frame,
         ETH_HDR_LEN,
         mtu,
         crate::ip_output::ip_sk_ignore_df(pmtudisc),
-        |f| iface.xmit(f),
+        |f| {
+            crate::sock_tstamp::xmit_tstamped(
+                &iface,
+                f,
+                crate::TxMeta::plain(),
+                crate::iface::TxSkbInfo::default(),
+                tstamp.take(),
+            )
+        },
     );
     if let Err(e) = sent {
         // Keep a reply if hardware reported failure after transmitting; only

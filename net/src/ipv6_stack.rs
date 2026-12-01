@@ -421,6 +421,8 @@ struct PendingUdp6 {
     udp: Vec<u8>,
     mtu: u32,
     may_fragment: bool,
+    /// The datagram's `SO_TIMESTAMPING` request, on its first segment.
+    tstamp: Option<crate::sock_tstamp::TxReq>,
 }
 
 const MAX_PENDING_UDP6_PACKETS: usize = 256;
@@ -486,6 +488,7 @@ pub fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16], m
             &packet.udp,
             packet.mtu,
             packet.may_fragment,
+            packet.tstamp.as_ref(),
         );
     }
     for packet in ready_icmp6 {
@@ -523,6 +526,7 @@ pub fn __pending_udp6_test_insert(net_ns_id: u64, iface: &str, neighbor: [u8; 16
         udp: alloc::vec![0; 8],
         mtu: 1280,
         may_fragment: false,
+        tstamp: None,
     })
     .is_ok()
 }
@@ -619,6 +623,44 @@ pub fn send_udp(
     mtu_discover: u32,
     dontfrag: bool,
     tx: Udp6TxOpts,
+) -> Result<usize, Udp6SendError> {
+    send_udp_tstamped(
+        net_ns_id,
+        source,
+        source_port,
+        destination,
+        destination_port,
+        payload,
+        bound_ifindex,
+        hop_limit,
+        traffic_class,
+        socket_mtu,
+        mtu_discover,
+        dontfrag,
+        tx,
+        None,
+    )
+}
+
+/// [`send_udp`] with the datagram's `SO_TIMESTAMPING` request (`ip6_setup_cork`
+/// → `cork->base.tx_flags`, the key `__ip6_append_data` took): it rides the
+/// datagram's first skb — its first fragment, its first GSO segment.
+#[allow(clippy::too_many_arguments)]
+pub fn send_udp_tstamped(
+    net_ns_id: u64,
+    source: Option<[u8; 16]>,
+    source_port: u16,
+    destination: [u8; 16],
+    destination_port: u16,
+    payload: &[u8],
+    bound_ifindex: u32,
+    hop_limit: u8,
+    traffic_class: u8,
+    socket_mtu: Option<u32>,
+    mtu_discover: u32,
+    dontfrag: bool,
+    tx: Udp6TxOpts,
+    tstamp: Option<crate::sock_tstamp::TxReq>,
 ) -> Result<usize, Udp6SendError> {
     let scoped_iface = if bound_ifindex == 0 {
         None
@@ -721,7 +763,7 @@ pub fn send_udp(
     {
         mac
     } else {
-        for udp in udps {
+        for (i, udp) in udps.into_iter().enumerate() {
             queue_udp6(PendingUdp6 {
                 net_ns_id,
                 iface: iface_name.clone(),
@@ -733,12 +775,14 @@ pub fn send_udp(
                 udp,
                 mtu: path_mtu,
                 may_fragment,
+                tstamp: tstamp.clone().filter(|_| i == 0),
             })?;
         }
         start_neighbor_resolution(net_ns_id, &iface_name, source, neighbor_ip);
         return Ok(payload.len());
     };
 
+    let mut tstamp = tstamp.as_ref();
     for udp in &udps {
         emit_udp6(
             &iface,
@@ -750,6 +794,7 @@ pub fn send_udp(
             udp,
             path_mtu,
             may_fragment,
+            tstamp.take(),
         )?;
     }
     Ok(payload.len())
@@ -778,6 +823,7 @@ fn emit_udp6(
     udp: &[u8],
     mtu: u32,
     may_fragment: bool,
+    mut tstamp: Option<&crate::sock_tstamp::TxReq>,
 ) -> Result<(), Udp6SendError> {
     if IPV6_HDR_LEN + udp.len() <= mtu as usize {
         let mut frame = Vec::new();
@@ -794,7 +840,14 @@ fn emit_udp6(
             },
         );
         apply_tclass(&mut frame, traffic_class);
-        return iface.xmit(&frame).map_err(|_| Udp6SendError::DeviceFailure);
+        return crate::sock_tstamp::xmit_tstamped(
+            iface,
+            &frame,
+            crate::TxMeta::plain(),
+            crate::iface::TxSkbInfo::default(),
+            tstamp,
+        )
+        .map_err(|_| Udp6SendError::DeviceFailure);
     }
     if !may_fragment || mtu as usize <= IPV6_HDR_LEN + 8 {
         return Err(Udp6SendError::MessageTooLong);
@@ -815,9 +868,14 @@ fn emit_udp6(
             },
         );
         apply_tclass(&mut frame, traffic_class);
-        iface
-            .xmit(&frame)
-            .map_err(|_| Udp6SendError::DeviceFailure)?;
+        crate::sock_tstamp::xmit_tstamped(
+            iface,
+            &frame,
+            crate::TxMeta::plain(),
+            crate::iface::TxSkbInfo::default(),
+            tstamp.take(),
+        )
+        .map_err(|_| Udp6SendError::DeviceFailure)?;
     }
     Ok(())
 }
