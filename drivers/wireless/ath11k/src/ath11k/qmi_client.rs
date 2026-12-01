@@ -119,6 +119,16 @@ pub trait QrtrPipe {
             super::mhi_host::errno::ENODEV,
         )))
     }
+    /// `ath11k_hif_power_up` alone, after a system-suspend power-down (the
+    /// firmware boots again; the endpoint waits for HELLO). The default
+    /// cannot.
+    fn power_up(&mut self) -> impl Future<Output = Result<(), MhiError>> + Send {
+        core::future::ready(Err(MhiError::new(
+            super::mhi_host::step::BAD_CONFIG,
+            0xfffe,
+            super::mhi_host::errno::ENODEV,
+        )))
+    }
 }
 
 impl<B: MhiBus + Send> QrtrPipe for MhiController<B> {
@@ -160,6 +170,9 @@ impl<B: MhiBus + Send> QrtrPipe for MhiController<B> {
     }
     fn power_cycle(&mut self) -> impl Future<Output = Result<(), MhiError>> + Send {
         MhiController::power_cycle(self)
+    }
+    fn power_up(&mut self) -> impl Future<Output = Result<(), MhiError>> + Send {
+        MhiController::power_up(self)
     }
 }
 

@@ -2774,6 +2774,64 @@ kernel_test_in!(
     smoke_ath11k_pcic_access_wakes_device_above_always_off
 );
 
+/// Non-WoW system suspend / resume (`ath11k_core_suspend_late` →
+/// `ath11k_hif_power_down(ab, true)`, `ath11k_core_resume_early` →
+/// `ath11k_hif_power_up`, core.c:1265-1303): resume powers up only — no
+/// second force-wake / MHI power-down / `sw_reset(false)` before
+/// `ath11k_pci_power_up`.
+fn smoke_mhi_cold_resume_powers_up_only() -> TestResult {
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    run(h.power_down_for_system_suspend());
+    check!(
+        h.bus.d.borrow().hif == [HifPower::Down, HifPower::Reset],
+        "suspend_late: power-down half"
+    );
+    check!(h.pm_state == pm::DISABLE, "MHI disabled across suspend");
+    let loads = h.bus.d.borrow().bhi_loads;
+    let w0 = h.bus.writes().len();
+    let r = run(h.power_up());
+    check!(
+        r.is_ok(),
+        "resume_early power-up reaches mission mode with IPCR"
+    );
+    check!(
+        h.bus.d.borrow().hif == [HifPower::Down, HifPower::Reset, HifPower::Up],
+        "resume_early: only ath11k_pci_power_up, no second power-down / reset"
+    );
+    check!(
+        h.bus.d.borrow().bhi_loads == loads + 1,
+        "firmware downloaded again"
+    );
+    let w = h.bus.writes();
+    check!(
+        !w[w0..]
+            .iter()
+            .any(|&(a, v)| a == MHICTRL && v & MHICTRL_RESET_MASK != 0),
+        "no MHI RESET handshake on the way up"
+    );
+    check!(
+        h.ee.in_mission_mode()
+            && h.channel_state(20) == Some(ch_state::ENABLED)
+            && h.channel_state(21) == Some(ch_state::ENABLED),
+        "mission mode, IPCR started"
+    );
+    // The crash-recovery path still runs both halves (ath11k_core_reset).
+    h.bus.d.borrow_mut().hif.clear();
+    check!(run(h.power_cycle()).is_ok(), "power cycle");
+    check!(
+        h.bus.d.borrow().hif == [HifPower::Down, HifPower::Reset, HifPower::Up],
+        "ath11k_core_reset: power-down + power-up"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_mhi_cold_resume_powers_up_only
+);
+
 // ── coredump tables (ath11k_pci_coredump_download) ───────────────
 
 /// `ath11k_pci_coredump_download` (pci.c:745-777) copies every entry of

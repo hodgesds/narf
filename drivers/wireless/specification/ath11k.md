@@ -138,8 +138,10 @@ already moved to the radio dump slot);
 `prepare_for_power_up` + `sync_power_up` (the kept image downloaded
 again) + IPCR (`QrtrPipe::power_cycle`). `system_suspend`/`system_resume_force`
 implement the WCN6855 M3 WoW transport transition; ordinary system suspend
-uses `power_down_for_system_suspend` then the existing QMI/DP reconstruction
-after resume. The generic no-RDDM MHI-core SYS_ERR recovery
+uses `power_down_for_system_suspend` (`ath11k_core_suspend_late`), then on
+resume `power_up` only (`ath11k_core_resume_early`: `HifPower::Up` +
+`prepare_for_power_up` + `sync_power_up` + IPCR, no second power-down) and the
+existing QMI/DP reconstruction. The generic no-RDDM MHI-core SYS_ERR recovery
 (`mhi_pm_sys_error_transition`) is not used for WCN6855, whose allocated
 RDDM image takes the ath11k reset path.
 
@@ -720,7 +722,10 @@ never replace it),
   RDDM, remote-memory, pageable and M3 TLVs (the device-coredump retrieval
   surface). `QmiFw::recover(power_cycle)` (default unsupported;
   `Wlfw`: `QrtrPipe::power_cycle` + `endpoint_reset` when asked, then
-  `run_to_fw_restart`). `Ath11kCore::into_parts()` gives the
+  `run_to_fw_restart`); `QmiFw::resume_power_up()` is the non-WoW resume's
+  firmware half (`ath11k_core_resume_early` → `ath11k_hif_power_up` only;
+  `Wlfw`: `QrtrPipe::power_up` = `MhiController::power_up` + `endpoint_reset`
+  + `run_to_fw_restart`; default: `recover(true)`). `Ath11kCore::into_parts()` gives the
   HIF, QMI session and config back for a restart (`ath11k_wmi_detach`;
   HTC / WMI state dropped, rebuilt by `Ath11kCore::new`).
 - Steps (`core::step`, 120–139): UNSUPPORTED 120, NO_DEVICE 121,

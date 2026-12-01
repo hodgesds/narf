@@ -3685,7 +3685,9 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
             self.rebuild_after_transport_reset(
                 move |qmi: &mut Q| {
                     alloc::boxed::Box::pin(async move {
-                        qmi.recover(true).await.map(|()| None).map_err(|e| {
+                        // ath11k_core_resume_early: hif power-up only; the
+                        // power-down ran in system_hif_power_down.
+                        qmi.resume_power_up().await.map(|()| None).map_err(|e| {
                             TransportError::new(
                                 step::RECOVERY_FW,
                                 (e.step & 0xffff) << 16 | (e.detail & 0xffff),

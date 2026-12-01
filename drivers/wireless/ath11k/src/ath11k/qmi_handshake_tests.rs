@@ -425,6 +425,14 @@ impl QrtrPipe for FakePipe {
         self.logs.borrow_mut().push(String::from("power cycle"));
         core::future::ready(Ok(()))
     }
+    fn power_up(&mut self) -> impl Future<Output = Result<(), super::mhi_host::MhiError>> + Send {
+        // Powered down by the suspend half; the firmware boots and says
+        // HELLO.
+        let s = self.fw.s.clone();
+        self.fw = FakeFw::new(s);
+        self.logs.borrow_mut().push(String::from("power up"));
+        core::future::ready(Ok(()))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -2448,6 +2456,45 @@ fn smoke_wlfw_recover_with_power_cycle() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_wlfw_recover_with_power_cycle
+);
+
+/// `ath11k_core_resume_early` → `ath11k_hif_power_up` (core.c:1285-1303):
+/// the cold-resume firmware half powers up only, then reruns the handshake on
+/// the new endpoint; a failed handshake still reports its step.
+fn smoke_wlfw_resume_power_up_skips_power_down() -> TestResult {
+    run_test(|| {
+        use super::core::QmiFw;
+        let (board, regdb, m3) = (elf_blob(100, 1), [3u8; 9], [1u8; 8]);
+        let (mut w, info) = ready_wlfw(&board, &regdb, &m3)?;
+        let next = w.client.next_txn_id();
+        block(QmiFw::resume_power_up(&mut w)).map_err(|_| "resume power-up")?;
+        let logs = w.client.pipe.logs.borrow().clone();
+        ensure!(
+            logs.iter().any(|l| l == "power up") && !logs.iter().any(|l| l == "power cycle"),
+            "resume powers up without a power cycle"
+        );
+        let want = expected_sequence_from(
+            next,
+            1,
+            &info.target_mem,
+            &regdb,
+            &board,
+            0xff,
+            info.m3_addr,
+            8,
+        );
+        ensure!(w.client.pipe.fw.reqs == want, "handshake on the new boot");
+        w.client.pipe.fw.s.overrides = vec![(QMI_WLANFW_HOST_CAP_REQ_V01, 0, Reply::Fail(3))];
+        let e = block(QmiFw::resume_power_up(&mut w))
+            .err()
+            .ok_or("host_cap refused")?;
+        ensure!(e.step == step::HOST_CAP, "HOST_CAP step");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_wlfw_resume_power_up_skips_power_down
 );
 
 // ── Devicetree board variant / fixed memory region ────────────────

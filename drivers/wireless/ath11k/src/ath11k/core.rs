@@ -322,6 +322,13 @@ pub trait QmiFw {
     ) -> impl Future<Output = Result<(), WlfwError>> + Send {
         async { Err(WlfwError::new(wlfw::step::UNSUPPORTED, 1, EOPNOTSUPP)) }
     }
+    /// The firmware half of a non-WoW system resume:
+    /// `ath11k_core_resume_early` → `ath11k_hif_power_up` only (the
+    /// power-down ran in `ath11k_core_suspend_late`), then the QMI event work
+    /// as in [`Self::recover`]. The default is the full power-cycle recovery.
+    fn resume_power_up(&mut self) -> impl Future<Output = Result<(), WlfwError>> + Send {
+        self.recover(true)
+    }
 }
 
 impl<P, F, A> QmiFw for wlfw::Wlfw<P, F, A>
@@ -418,6 +425,16 @@ where
             // qcom_mhi_qrtr_remove + qcom_mhi_qrtr_probe.
             self.endpoint_reset();
         }
+        self.run_to_fw_restart().await
+    }
+    async fn resume_power_up(&mut self) -> Result<(), WlfwError> {
+        self.client
+            .pipe
+            .power_up()
+            .await
+            .map_err(|e| WlfwError::new(e.step, e.detail, e.errno))?;
+        // qcom_mhi_qrtr_probe on the new MHI device.
+        self.endpoint_reset();
         self.run_to_fw_restart().await
     }
 }

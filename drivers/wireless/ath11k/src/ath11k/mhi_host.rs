@@ -3342,6 +3342,16 @@ impl<B: MhiBus> MhiController<B> {
         self.bus.hif_power(HifPower::Down);
         self.power_down().await;
         self.bus.hif_power(HifPower::Reset);
+        self.power_up().await
+    }
+
+    /// `ath11k_hif_power_up` alone — `ath11k_pci_power_up` (window 0,
+    /// `sw_reset(true)`, ASPM off, MSI on: [`HifPower::Up`]) +
+    /// `ath11k_mhi_start` — then the QRTR client's `mhi_prepare_for_transfer`
+    /// on IPCR. `ath11k_core_resume_early` (core.c:1285-1303) runs only this:
+    /// the power-down half already ran in `ath11k_core_suspend_late`
+    /// ([`Self::power_down_for_system_suspend`]).
+    pub async fn power_up(&mut self) -> Result<(), MhiError> {
         self.bus.hif_power(HifPower::Up);
         self.prepare_for_power_up()?;
         self.sync_power_up().await?;
