@@ -404,13 +404,22 @@ pub fn driver_fw_version(name: &str) -> Option<String> {
 /// TSO / VLAN offload; the stack then requests them via [`crate::TxMeta`]
 /// instead of doing the work in software.
 pub fn set_offloads(name: &str, offloads: crate::OffloadCapabilities) {
-    if let Some(entry) = IFACES
+    let changed = IFACES
         .lock()
         .as_mut()
         .and_then(|ifaces| ifaces.iter_mut().find(|entry| entry.name == name))
-    {
-        entry.offload_hardware = offloads;
-        crate::ethtool::features::apply(entry);
+        .and_then(|entry| {
+            let before = crate::ethtool::features::active_bits(entry);
+            entry.offload_hardware = offloads;
+            crate::ethtool::features::apply(entry);
+            (crate::ethtool::features::active_bits(entry) != before).then(|| snapshot(entry))
+        });
+    // `netdev_update_features` → `netdev_features_change`.
+    if let Some(dev) = changed {
+        crate::netdev_notifier::call_netdevice_notifiers(
+            crate::netdev_notifier::NETDEV_FEAT_CHANGE,
+            &dev,
+        );
     }
 }
 
@@ -471,9 +480,19 @@ pub fn set_hw_features(name: &str, hw_features: u64, features: u64) -> bool {
     else {
         return false;
     };
+    let before = crate::ethtool::features::active_bits(entry);
     entry.driver_hw_features = hw_features;
     entry.driver_features = features & hw_features;
     crate::ethtool::features::apply(entry);
+    let changed = (crate::ethtool::features::active_bits(entry) != before).then(|| snapshot(entry));
+    drop(g);
+    // `netdev_update_features` → `netdev_features_change`.
+    if let Some(dev) = changed {
+        crate::netdev_notifier::call_netdevice_notifiers(
+            crate::netdev_notifier::NETDEV_FEAT_CHANGE,
+            &dev,
+        );
+    }
     true
 }
 
@@ -1454,6 +1473,13 @@ fn register_inner(
         tx_backpressure: None,
         tx_headroom: old.as_ref().map_or(0, |old| old.tx_headroom),
     });
+    // `register_netdevice` → NETDEV_REGISTER for a new device (a re-probe
+    // or rebind of a known one keeps its registration).
+    let registered = if old.is_none() {
+        v.last().map(snapshot)
+    } else {
+        None
+    };
     drop(g);
     if let Some(old) = old.as_ref() {
         monitor::invalidate(&snapshot(old));
@@ -1471,6 +1497,12 @@ fn register_inner(
     // this lock.
     dev_conf_register(&name);
     net_sysfs_notify(NetSysfsEvent::Added(&name));
+    if let Some(dev) = registered {
+        crate::netdev_notifier::call_netdevice_notifiers(
+            crate::netdev_notifier::NETDEV_REGISTER,
+            &dev,
+        );
+    }
     name
 }
 
@@ -1510,6 +1542,17 @@ pub fn unregister(name: &str) -> bool {
         crate::arp_cache::remove_interface_pending(name);
         crate::tcp_stack::neigh_del_timers_on(name);
         net_sysfs_notify(NetSysfsEvent::Removed(name));
+        // `unregister_netdevice_many_notify`: an up device is closed
+        // first (`dev_close_many`: NETDEV_GOING_DOWN, NETDEV_DOWN), then
+        // NETDEV_UNREGISTER.
+        if let Some(dev) = old.as_ref() {
+            use crate::netdev_notifier as nn;
+            if dev.link_up {
+                nn::call_netdevice_notifiers(nn::NETDEV_GOING_DOWN, dev);
+                nn::call_netdevice_notifiers(nn::NETDEV_DOWN, dev);
+            }
+            nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, dev);
+        }
     }
     removed
 }
@@ -1635,6 +1678,16 @@ pub fn proc_dev_counters_in(net_ns_id: u64) -> Vec<IfaceCounterSnapshot> {
 /// the synthetic loopback the responder always prepends).
 pub fn snapshot_all() -> Vec<NetIfaceSnapshot> {
     snapshot_all_in(0)
+}
+
+/// Every interface of every network namespace, in registration order
+/// (`for_each_net` + `for_each_netdev`, for the netdev notifier replay).
+pub fn snapshot_every_namespace() -> Vec<NetIfaceSnapshot> {
+    IFACES
+        .lock()
+        .as_ref()
+        .map(|v| v.iter().map(snapshot).collect())
+        .unwrap_or_default()
 }
 
 pub fn snapshot_all_in(net_ns_id: u64) -> Vec<NetIfaceSnapshot> {
@@ -3339,7 +3392,10 @@ pub fn set_link_metadata(
     else {
         return false;
     };
-    update_link_metadata(entry, carrier, speed_mbps, duplex);
+    let changed = update_link_metadata(entry, carrier, speed_mbps, duplex);
+    drop(guard);
+    drop(_capture);
+    notify_state_change(changed);
     true
 }
 
@@ -3366,7 +3422,10 @@ pub fn set_link_metadata_for(
     }) else {
         return false;
     };
-    update_link_metadata(entry, carrier, speed_mbps, duplex);
+    let changed = update_link_metadata(entry, carrier, speed_mbps, duplex);
+    drop(guard);
+    drop(_capture);
+    notify_state_change(changed);
     true
 }
 
@@ -3410,7 +3469,10 @@ pub fn withdraw_link_metadata_for(expected: &NetIfaceSnapshot) -> bool {
     }) else {
         return false;
     };
-    update_link_metadata(entry, false, None, None);
+    let changed = update_link_metadata(entry, false, None, None);
+    drop(guard);
+    drop(_capture);
+    notify_state_change(changed);
     true
 }
 
@@ -3519,12 +3581,15 @@ pub(crate) fn registration_owner_matches(
     }
 }
 
+/// Returns the device for a NETDEV_CHANGE when the carrier changed while
+/// the device is up (`linkwatch_do_dev` → `netif_state_change`).
 fn update_link_metadata(
     entry: &mut NetIfaceEntry,
     carrier: bool,
     speed_mbps: Option<u32>,
     duplex: Option<LinkDuplex>,
-) {
+) -> Option<NetIfaceSnapshot> {
+    let changed = entry.carrier != carrier;
     if entry.carrier != carrier {
         entry.carrier = carrier;
         entry.carrier_changes = entry.carrier_changes.saturating_add(1);
@@ -3536,6 +3601,17 @@ fn update_link_metadata(
     }
     entry.speed_mbps = carrier.then_some(speed_mbps).flatten();
     entry.duplex = carrier.then_some(duplex).flatten();
+    (changed && entry.link_up).then(|| snapshot(entry))
+}
+
+/// NETDEV_CHANGE for a carrier change [`update_link_metadata`] reported.
+fn notify_state_change(dev: Option<NetIfaceSnapshot>) {
+    if let Some(dev) = dev {
+        crate::netdev_notifier::call_netdevice_notifiers(
+            crate::netdev_notifier::NETDEV_CHANGE,
+            &dev,
+        );
+    }
 }
 
 fn update_link_media(
@@ -3576,13 +3652,26 @@ pub fn set_mtu(name: &str, mtu: u32) -> bool {
 
 /// Hardware-aware MTU mutation, preserving the driver's Linux errno.
 pub fn try_set_mtu(name: &str, mtu: u32) -> Result<(), i32> {
+    let old_mtu = lookup(name).map(|d| d.mtu);
     configure_device(
         |e| e.name == name,
         |e| {
             e.mtu = mtu;
             Ok(())
         },
-    )
+    )?;
+    // `netif_set_mtu_ext`: NETDEV_CHANGEMTU with the old MTU (an
+    // unchanged MTU returns before anything happens).
+    if let (Some(old), Some(dev)) = (old_mtu, lookup(name)) {
+        if old != mtu {
+            crate::netdev_notifier::call_netdevice_notifiers_mtu(
+                crate::netdev_notifier::NETDEV_CHANGEMTU,
+                &dev,
+                old,
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn set_mac(name: &str, mac: [u8; 6]) -> bool {
@@ -3601,7 +3690,14 @@ pub fn try_set_mac(name: &str, mac: [u8; 6]) -> Result<(), i32> {
             e.addr_assign_type = 3;
             Ok(())
         },
-    )
+    )?;
+    // `netif_set_mac_address`: NETDEV_CHANGEADDR after every successful
+    // set.
+    crate::netdev_notifier::call_netdevice_notifiers_by_name(
+        crate::netdev_notifier::NETDEV_CHANGEADDR,
+        name,
+    );
+    Ok(())
 }
 
 /// Replace the IPv4 / gateway pair on the primary iface (boot-time

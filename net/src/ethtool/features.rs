@@ -162,9 +162,9 @@ pub(crate) fn snapshot(name: &str) -> nic::Result<(u64, u64, u64)> {
 /// flip then pushes / drops the registered VLAN ids
 /// (`vlan_get_rx_ctag_filter_info` / `vlan_drop_rx_ctag_filter_info`); a
 /// failed push has unwound itself and, as in Linux, the new features stay
-/// committed (`__netdev_update_features` then returns 0, which only
-/// suppresses the NETDEV_FEAT_CHANGE notification NARF does not have).
-/// No lock is held across driver code.
+/// committed. An active-set change raises NETDEV_FEAT_CHANGE (as the
+/// ethtool core does after the command). No lock is held across driver
+/// code.
 pub(super) fn update(name: &str, valid: u64, requested: u64) -> nic::Result<u32> {
     if valid & NEVER_CHANGE != 0 {
         return Err(22);
@@ -213,6 +213,14 @@ pub(super) fn update(name: &str, valid: u64, requested: u64) -> nic::Result<u32>
                 }
             }
         }
+    }
+    // `__dev_ethtool` / `ethnl_set_features`: an active-feature change
+    // is NETDEV_FEAT_CHANGE (`netdev_features_change`).
+    if current != old {
+        crate::netdev_notifier::call_netdevice_notifiers_by_name(
+            crate::netdev_notifier::NETDEV_FEAT_CHANGE,
+            name,
+        );
     }
     // ETHTOOL_F_UNSUPPORTED for bits outside hw_features; ETHTOOL_F_WISH
     // only for the bits this request named, as Linux's

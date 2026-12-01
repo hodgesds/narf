@@ -119,6 +119,9 @@ pub(crate) struct Effects {
     /// IFACES, Registry or PUBLISH lock held.
     device: Option<Change>,
     native: Vec<crate::native_emission::Retirement>,
+    /// A registry-only MTU / MAC change: NETDEV_CHANGEMTU (with the old
+    /// MTU) / NETDEV_CHANGEADDR for the netdev notifier chain.
+    netdev: Option<(u32, NetIfaceSnapshot, Option<u32>)>,
 }
 struct LinkEffect {
     event: OpenStopEvent,
@@ -132,8 +135,15 @@ impl Effects {
         }
     }
     fn notify(self) {
+        use crate::netdev_notifier as nn;
         for native in self.native {
             native.notify();
+        }
+        if let Some((event, dev, old_mtu)) = self.netdev {
+            nn::call_netdevice_notifiers_info(
+                event,
+                &nn::NetdevNotifierInfo { dev: &dev, old_mtu },
+            );
         }
         let Some(LinkEffect {
             event,
@@ -143,6 +153,10 @@ impl Effects {
         else {
             return;
         };
+        // `__dev_close_many`: NETDEV_GOING_DOWN before `ndo_stop`.
+        if !event.up() && event.current() {
+            nn::call_netdevice_notifiers(nn::NETDEV_GOING_DOWN, &event.snapshot);
+        }
         // Neither IFACES, Registry nor PUBLISH is held over driver code.
         if let Some(target) = target {
             target.transition(event.clone());
@@ -172,6 +186,16 @@ impl Effects {
         drop(_publish);
         if current {
             super::vlan_link_event(event.name(), event.up());
+            // `__dev_open` → NETDEV_UP / `__dev_close_many` → NETDEV_DOWN,
+            // after the in-tree listeners above.
+            nn::call_netdevice_notifiers(
+                if event.up() {
+                    nn::NETDEV_UP
+                } else {
+                    nn::NETDEV_DOWN
+                },
+                &event.snapshot,
+            );
         }
     }
 }
@@ -194,13 +218,24 @@ pub(crate) fn mutate(name: &str, binding: Binding, change: Change) -> Option<Eff
         retired_capture: None,
         device: None,
         native: Vec::new(),
+        netdev: None,
     };
     if entry.control.is_some() && matches!(change, Change::Mtu(_) | Change::Mac(_)) {
         effects.device = Some(change);
         return Some(effects);
     }
     match change {
-        Change::Mtu(mtu) => entry.mtu = mtu,
+        Change::Mtu(mtu) => {
+            let old = entry.mtu;
+            entry.mtu = mtu;
+            if old != mtu {
+                effects.netdev = Some((
+                    crate::netdev_notifier::NETDEV_CHANGEMTU,
+                    snapshot(entry),
+                    Some(old),
+                ));
+            }
+        }
         Change::Mac(mac) => {
             if entry.mac != mac {
                 if entry.link_layer == LinkLayer::Ieee80211Radiotap {
@@ -216,6 +251,11 @@ pub(crate) fn mutate(name: &str, binding: Binding, change: Change) -> Option<Eff
             }
             entry.mac = mac;
             entry.addr_assign_type = 3;
+            effects.netdev = Some((
+                crate::netdev_notifier::NETDEV_CHANGEADDR,
+                snapshot(entry),
+                None,
+            ));
         }
         Change::Link(up) => {
             if entry.link_up != up {

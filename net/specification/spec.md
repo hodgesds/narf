@@ -1282,6 +1282,25 @@ path; callers recover lost scan notifications by querying cached results.
 installed unicast sink queues the message (`nlmsg_pid` 0, no group) on the
 `NETLINK_GENERIC` socket of that namespace bound to `portid`; an unknown
 family is -ENOENT, no such socket (or a full queue) -ECONNREFUSED.
+`netdev_notifier` is Linux's `netdev_chain`: `register_netdevice_notifier` /
+`unregister_netdevice_notifier` (and the `_net` per-namespace variants) take a
+`&'static NotifierBlock { notifier_call(event, &NetdevNotifierInfo { dev,
+old_mtu }), priority }` — highest priority first, -EEXIST twice, -ENOENT when
+absent; registration replays NETDEV_REGISTER (+ NETDEV_UP) for every existing
+device, rolling back on a failing REGISTER, and unregistration synthesizes
+NETDEV_GOING_DOWN / NETDEV_DOWN / NETDEV_UNREGISTER. `call_netdevice_notifiers`
+runs the namespace chain, then the global one, until a `NOTIFY_STOP_MASK`
+result (`notifier_from_errno` / `notifier_to_errno`). The registry raises
+NETDEV_REGISTER (new registration), NETDEV_GOING_DOWN + NETDEV_DOWN /
+NETDEV_UP (admin transitions; also before NETDEV_UNREGISTER for an up device
+being unregistered), NETDEV_CHANGE (carrier change while up), NETDEV_CHANGEMTU
+(with the old MTU; not for an unchanged MTU), NETDEV_CHANGEADDR (every MAC set)
+and NETDEV_FEAT_CHANGE (an active-feature change from SFEATURES / FEATURES_SET
+/ `set_hw_features` / `set_offloads`). Blocks run with no registry lock held,
+after the in-tree `packet_notifier` and 8021q hooks. Not raised: the `PRE_*`
+veto events, NETDEV_CHANGENAME, and namespace moves / driver rebinds
+(`retire_for_rebind`), which keep the registration.
+
 `register_release_notifier` / `notify_release(net_ns_id, portid)` model the
 `NETLINK_URELEASE` notifier chain: the socket layer calls `notify_release`
 when a `NETLINK_GENERIC` socket that holds a port id is released, and every
