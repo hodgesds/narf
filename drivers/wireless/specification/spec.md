@@ -1876,7 +1876,10 @@ feature off).
       a BSSID resolves to the strongest matching network of the last scan.
     - disconnect;
     - link-loss reports from the MAC poll.
-  - RX goes through `narf_netif_rx`; TX is queued into the per-AC TXQs.
+  - RX goes through `narf_netif_rx`; TX is queued into the per-AC TXQs
+    by a pump that parks on a doorbell the netif TX callback rings, so an
+    idle pump arms no timer. A queued frame waits at most for the
+    executor's next upcall: the 1 ms poller, or any IRQ.
 - **Firmware crash recovery.** A transport notice (MHI `EE_RDDM` /
   `SYS_ERROR` reset, QMI `SERVER_EXIT`, `FW_INIT_DONE` restart) runs the
   shared runtime's `Shared::recover_device` (Linux `ath11k_core_reset` /

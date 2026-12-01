@@ -153,6 +153,8 @@ pub struct ModuleNetdev {
     /// it (`ieee80211_reconfig` for an interface still IFF_UP).
     reopen: AtomicBool,
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
+    /// Rung by [`tx_callback`] (and on teardown) for the parked TX pump.
+    tx_bell: super::ko_policy::Doorbell,
     /// The last scan's networks, for a `CONNECT` without a BSSID.
     last_scan: IrqSafeSpinLock<Vec<BssInfo>>,
 }
@@ -508,6 +510,7 @@ impl ModuleNetdev {
             "{why}; the radio is down until the module is reloaded"
         ));
         self.dead.store(true, Ordering::Release);
+        self.tx_bell.ring();
         let bssid = self.connected().unwrap_or([0; 6]);
         self.link_down(super::ko_policy::restart_disconnect(true, bssid));
     }
@@ -666,6 +669,8 @@ impl ModuleNetdev {
     /// the device up and only the register reset is left.
     async fn power_down(&self, deinit: bool) -> bool {
         self.dead.store(true, Ordering::Release);
+        // The parked TX pump sees `dead` and ends.
+        self.tx_bell.ring();
         if self.shared.is_dead() {
             return false;
         }
@@ -701,7 +706,10 @@ impl ModuleNetdev {
         }
     }
 
-    /// The TX pump: frames the stack queued → the runtime's per-AC TXQs.
+    /// The TX pump: frames the stack queued → the runtime's per-AC TXQs,
+    /// at most [`TX_BATCH`] per step. With nothing queued it parks on the
+    /// doorbell [`tx_callback`] rings (dp audit F12: it used to re-arm a
+    /// 1 ms sleep forever).
     async fn tx_pump(self: Arc<Self>) {
         loop {
             if self.dead.load(Ordering::Acquire) {
@@ -713,8 +721,7 @@ impl ModuleNetdev {
                 q.drain(..n).map(|f| (f, false, false)).collect()
             };
             if batch.is_empty() {
-                platform::time::SleepUntil::new(platform::time::Deadline::after_ms(1).as_instant())
-                    .await;
+                self.tx_bell.wait().await;
                 continue;
             }
             if !self.link_up() {
@@ -767,6 +774,8 @@ extern "C" fn tx_callback(_dev: u64, frame: *const u8, len: usize) -> i32 {
         return ENOBUFS;
     }
     q.push_back(bytes);
+    drop(q);
+    dev.tx_bell.ring();
     0
 }
 
@@ -1101,6 +1110,7 @@ pub fn register_pci_module(
         suspended: AtomicBool::new(false),
         reopen: AtomicBool::new(false),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
+        tx_bell: super::ko_policy::Doorbell::new(),
         last_scan: IrqSafeSpinLock::new(Vec::new()),
     });
     let rc = dev.report(wifi::OP_REGISTER_WIPHY, &wiphy);

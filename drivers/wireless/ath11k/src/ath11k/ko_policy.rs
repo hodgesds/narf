@@ -110,3 +110,70 @@ impl Default for PolledPm {
         Self::new()
     }
 }
+
+/// The module TX pump's wakeup. Built in, `ieee80211_subif_start_xmit`
+/// queues a frame and mac80211's `wake_tx_queue` → `drv_tx` runs at once
+/// (dp_tx.c). A module's stack callback cannot run the transmit (it is
+/// async and the callback is synchronous), so it rings this doorbell and
+/// the pump, parked on [`Doorbell::wait`] while its queue is empty, runs at
+/// the executor's next pass instead of re-arming a 1 ms timer forever.
+#[derive(Debug)]
+pub struct Doorbell {
+    rung: core::sync::atomic::AtomicBool,
+    waker: crate::ath11k::platform::IrqSafeSpinLock<Option<core::task::Waker>>,
+}
+
+impl Doorbell {
+    pub const fn new() -> Self {
+        Self {
+            rung: core::sync::atomic::AtomicBool::new(false),
+            waker: crate::ath11k::platform::IrqSafeSpinLock::new(None),
+        }
+    }
+
+    /// Work arrived: wake the waiter (or let the next wait return at once).
+    pub fn ring(&self) {
+        self.rung.store(true, core::sync::atomic::Ordering::Release);
+        let waker = self.waker.lock().take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Completes once [`Self::ring`] was called after the previous wait.
+    pub fn wait(&self) -> DoorbellWait<'_> {
+        DoorbellWait(self)
+    }
+}
+
+impl Default for Doorbell {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// [`Doorbell::wait`]'s future.
+#[derive(Debug)]
+#[must_use = "futures do nothing unless polled"]
+pub struct DoorbellWait<'a>(&'a Doorbell);
+
+impl core::future::Future for DoorbellWait<'_> {
+    type Output = ();
+    fn poll(
+        self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<()> {
+        use core::sync::atomic::Ordering;
+        let bell = self.0;
+        if bell.rung.swap(false, Ordering::AcqRel) {
+            return core::task::Poll::Ready(());
+        }
+        *bell.waker.lock() = Some(cx.waker().clone());
+        // A ring between the swap and the store either saw no waker and
+        // left the bit, or took the waker we just stored.
+        if bell.rung.swap(false, Ordering::AcqRel) {
+            return core::task::Poll::Ready(());
+        }
+        core::task::Poll::Pending
+    }
+}
