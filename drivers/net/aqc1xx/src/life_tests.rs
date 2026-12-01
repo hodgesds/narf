@@ -675,12 +675,17 @@ impl RegIo for A2Dev {
 /// An AQC113 `AqNic` over `dev` (no PCI function, no tasks, 64-slot
 /// rings), after `aq_nic_cfg_start` + `aq_nic_ndev_init`.
 fn a2_nic(dev: &Arc<A2Dev>) -> Arc<crate::nic::AqNic> {
+    a2_nic_parts(dev, None)
+}
+
+/// [`a2_nic`] with a PCI function (`pdev`).
+fn a2_nic_parts(dev: &Arc<A2Dev>, pdev: Option<crate::pci::AqPciDev>) -> Arc<crate::nic::AqNic> {
     let regs: Arc<dyn RegIo + Send + Sync> = dev.clone();
     let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x04C0, 0).expect("AQC113 board");
     let nic = Arc::new(crate::nic::AqNic::new(
         board,
         AqHw::new(regs, board.caps),
-        None,
+        pdev,
         1,
     ));
     nic.disable_timer_tasks();
@@ -1285,32 +1290,10 @@ kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_pm_ops_adapter);
 
 // ── shutdown (aq_pci_shutdown → aq_nic_shutdown) ───────────────────
 
-fn smoke_aqc_life_pci_wake_from_d3_plan() -> TestResult {
-    use crate::pci::{pci_wake_plan, PciWakePlan};
-    use narf_bus::pci::pme::WakeState;
-    // PMC.PME_Support bits (PCI PM spec / pci_regs.h PCI_PM_CAP_PME_*):
-    // D0 bit 0, D3hot bit 3, D3cold bit 4. pci_wake_from_d3 targets
-    // D3cold when PME from D3cold is supported, else D3hot;
-    // pci_enable_wake refuses enabling without device_may_wakeup;
-    // __pci_enable_wake activates PME when capable from the target or
-    // D3cold; disabling always deactivates.
-    let cases = [
-        (0x18, true, true, PciWakePlan::Arm(WakeState::D3Cold)),
-        (0x10, true, true, PciWakePlan::Arm(WakeState::D3Cold)),
-        (0x08, true, true, PciWakePlan::Arm(WakeState::D3Hot)),
-        (0x01, true, true, PciWakePlan::NotCapable),
-        (0x18, true, false, PciWakePlan::NotAllowed),
-        (0x18, false, false, PciWakePlan::Disarm),
-        (0x00, false, true, PciWakePlan::Disarm),
-    ];
-    for (pme, enable, may, want) in cases {
-        if pci_wake_plan(pme, enable, may) != want {
-            return TestResult::Fail("pci_wake_from_d3 decision differs from Linux");
-        }
-    }
-    TestResult::Pass
-}
-kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_pci_wake_from_d3_plan);
+// `pci_wake_from_d3` itself is the PCI core's (`narf_power::pci_pm`); the
+// driver-side wiring fixtures are in `w2_pm_tests.rs`.
+#[path = "w2_pm_tests.rs"]
+mod w2_pm;
 
 fn smoke_aqc_life_shutdown() -> TestResult {
     use core::sync::atomic::Ordering;
