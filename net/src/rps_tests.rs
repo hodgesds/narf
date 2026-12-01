@@ -561,3 +561,91 @@ fn smoke_rps_channel_change_releases_queues() -> TestResult {
     })
 }
 kernel_test_in!("net/rps", smoke_rps_channel_change_releases_queues);
+
+/// A driver with accelerated RFS: every CPU's nearest RX queue is `rmap`;
+/// each `ndo_rx_flow_steer` is recorded and answers filter 7.
+struct Steer {
+    rmap: u16,
+    calls: narf_lib::sync::IrqSafeSpinLock<Vec<(u16, u32)>>,
+}
+impl rps::RxFlowSteer for Steer {
+    fn rx_cpu_rmap_lookup(&self, _cpu: u32) -> u16 {
+        self.rmap
+    }
+    fn ndo_rx_flow_steer(
+        &self,
+        _skb: &crate::rx_core::RxSkb<'_>,
+        rxq_index: u16,
+        flow_id: u32,
+    ) -> Result<u16, i32> {
+        self.calls.lock().push((rxq_index, flow_id));
+        Ok(7)
+    }
+}
+
+/// `set_rps_cpu` with `CONFIG_RFS_ACCEL`: once RFS moves a flow to a CPU, a
+/// driver with `rx_cpu_rmap`, `ndo_rx_flow_steer` and `NETIF_F_NTUPLE` is
+/// asked to steer it to the RX queue nearest that CPU, and the flow's entry
+/// moves to that queue's table with the filter id and hash
+/// (`rps_may_expire_flow` keeps an active one). Nothing is asked without
+/// `NETIF_F_NTUPLE`, for a frame already on that queue, or one whose queue
+/// was not recorded.
+fn smoke_rfs_accel_steers_to_the_cpus_queue() -> TestResult {
+    isolated(|ifindex| {
+        let Some(dev) = iface::lookup(IFACE) else {
+            return TestResult::Fail("no device");
+        };
+        let me = this_cpu();
+        let _ = rps::set_sock_flow_entries(256);
+        let _ = rps::store_rps_flow_cnt(ifindex, 0, "64");
+        let _ = rps::store_rps_flow_cnt(ifindex, 1, "64");
+        let steer = alloc::sync::Arc::new(Steer {
+            rmap: 1,
+            calls: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+        });
+        rps::netif_set_rx_flow_steer(ifindex, Some(steer.clone()));
+        let f = tcp_frame(PEER_IP, LOCAL_IP, 40031, 80);
+        let meta = |hash| crate::RxMeta {
+            rx_hash: hash,
+            rx_hash_type: crate::RxHashType::L4,
+            ..crate::RxMeta::default()
+        };
+        let run = |hash, queue| {
+            rps::sock_rps_record_flow_hash(hash);
+            rps::get_rps_cpu(&dev, &mut skb_of(&f, &meta(hash), queue))
+        };
+        let r = (|| {
+            if run(0x0011_0000, Some(0)).map(|t| t.cpu) != Some(me)
+                || !steer.calls.lock().is_empty()
+            {
+                return TestResult::Fail("a filter was asked for without NETIF_F_NTUPLE");
+            }
+            iface::set_hw_features(IFACE, 1 << 38, 1 << 38);
+            let Some(t) = run(0x0022_0000, Some(0)) else {
+                return TestResult::Fail("RFS did not steer the flow");
+            };
+            let Some((queue, flow_id)) = t.__flow() else {
+                return TestResult::Fail("the RFS target has no flow entry");
+            };
+            if t.cpu != me || queue != 1 || *steer.calls.lock() != [(1, flow_id as u32)] {
+                return TestResult::Fail("ndo_rx_flow_steer was not asked for the CPU's queue");
+            }
+            if rps::rps_may_expire_flow(ifindex, 1, flow_id as u32, 7)
+                || !rps::rps_may_expire_flow(ifindex, 1, flow_id as u32, 8)
+            {
+                return TestResult::Fail("rps_may_expire_flow does not keep the active filter");
+            }
+            steer.calls.lock().clear();
+            if run(0x0033_0000, Some(1)).is_none()
+                || run(0x0044_0000, None).is_none()
+                || !steer.calls.lock().is_empty()
+            {
+                return TestResult::Fail("a filter was asked for a frame already on its queue");
+            }
+            TestResult::Pass
+        })();
+        iface::set_hw_features(IFACE, 0, 0);
+        r
+    })
+}
+kernel_test_in!("net/rps", smoke_rfs_accel_steers_to_the_cpus_queue);

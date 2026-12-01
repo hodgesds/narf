@@ -28,6 +28,11 @@
 //! * [`skb_flow_limit`]: with `flow_limit_cpu_bitmap` set for the enqueueing
 //!   CPU, a flow holding more than half of the last `FLOW_LIMIT_HISTORY`
 //!   enqueues is dropped once the target backlog is half full.
+//! * Accelerated RFS (`CONFIG_RFS_ACCEL`): a driver that registers
+//!   [`RxFlowSteer`] (`dev->rx_cpu_rmap` + `ndo_rx_flow_steer`) and has
+//!   `NETIF_F_NTUPLE` on gets a hardware filter steering a flow to the RX
+//!   queue nearest the CPU RFS picked (`set_rps_cpu`), and expires filters
+//!   with [`rps_may_expire_flow`].
 //! * `rps_default_mask` (per namespace) seeds the map of every RX queue
 //!   created afterwards ([`rx_queue_default_mask`], `rx_queue_add_kobject`);
 //!   [`netif_set_real_num_rx_queues`] drops the state of queues a channel
@@ -264,11 +269,27 @@ pub fn skb_get_hash_symmetric(frame: &[u8], net_off: usize, protocol: u16) -> u3
 
 // ── Tables ──────────────────────────────────────────────────────────────
 
-/// `struct rps_dev_flow` (without `filter`: no accelerated RFS).
+/// `RPS_NO_FILTER`: no hardware filter steers the flow.
+pub const RPS_NO_FILTER: u16 = 0xffff;
+
+/// `struct rps_dev_flow`.
 #[derive(Clone, Copy, Debug)]
 struct RpsDevFlow {
     cpu: u32,
+    /// The accelerated-RFS filter id `ndo_rx_flow_steer` returned.
+    filter: u16,
     last_qtail: u32,
+    /// The flow's hash while a filter is installed (`CONFIG_RFS_ACCEL`).
+    hash: u32,
+}
+
+impl RpsDevFlow {
+    const EMPTY: Self = Self {
+        cpu: RPS_NO_CPU,
+        filter: RPS_NO_FILTER,
+        last_qtail: 0,
+        hash: 0,
+    };
 }
 
 /// `struct netdev_rx_queue`'s RPS half.
@@ -426,13 +447,7 @@ pub fn store_rps_flow_cnt(ifindex: u32, queue: u16, buf: &str) -> Result<(), i32
         if mask > (i32::MAX as u64 / 8 - 1) {
             return Err(EINVAL);
         }
-        Some(alloc::vec![
-            RpsDevFlow {
-                cpu: RPS_NO_CPU,
-                last_qtail: 0,
-            };
-            (mask + 1) as usize
-        ])
+        Some(alloc::vec![RpsDevFlow::EMPTY; (mask + 1) as usize])
     };
     QUEUES.lock().entry((ifindex, queue)).or_default().flows = table;
     Ok(())
@@ -630,11 +645,174 @@ static INPUT_QUEUE_HEAD: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; M
 static INPUT_QUEUE_TAIL: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 
 /// Where [`get_rps_cpu`] sent a frame: the CPU and, for RFS, the flow
-/// table slot whose `last_qtail` the enqueue updates (`*rflowp`).
+/// table entry (RX queue, slot) whose `last_qtail` the enqueue updates
+/// (`*rflowp`; accelerated RFS may have moved it to another queue's table).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RpsTarget {
     pub cpu: u32,
-    flow: Option<usize>,
+    flow: Option<(u16, usize)>,
+}
+
+impl RpsTarget {
+    /// The `(rx queue, slot)` of the RFS flow entry, for tests.
+    #[doc(hidden)]
+    pub fn __flow(&self) -> Option<(u16, usize)> {
+        self.flow
+    }
+}
+
+// ── Accelerated RFS (`CONFIG_RFS_ACCEL`) ────────────────────────────────
+
+/// A driver's accelerated-RFS hooks.
+pub trait RxFlowSteer: Send + Sync {
+    /// `cpu_rmap_lookup_index(dev->rx_cpu_rmap, cpu)`: the RX queue whose
+    /// interrupt is nearest `cpu`.
+    fn rx_cpu_rmap_lookup(&self, cpu: u32) -> u16;
+    /// `ndo_rx_flow_steer(dev, skb, rxq_index, flow_id)`: install (or move) a
+    /// hardware filter sending the flow of `skb` to RX queue `rxq_index`;
+    /// the filter id, or the negative errno the driver returned.
+    fn ndo_rx_flow_steer(
+        &self,
+        skb: &crate::rx_core::RxSkb<'_>,
+        rxq_index: u16,
+        flow_id: u32,
+    ) -> Result<u16, i32>;
+}
+
+/// `dev->rx_cpu_rmap` / `netdev_ops->ndo_rx_flow_steer` by ifindex.
+static FLOW_STEER: IrqSafeSpinLock<BTreeMap<u32, alloc::sync::Arc<dyn RxFlowSteer>>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+
+/// Register (or with `None` remove, `free_irq_cpu_rmap`) the accelerated-RFS
+/// hooks of device `ifindex`.
+pub fn netif_set_rx_flow_steer(ifindex: u32, steer: Option<alloc::sync::Arc<dyn RxFlowSteer>>) {
+    let mut g = FLOW_STEER.lock();
+    match steer {
+        Some(s) => {
+            g.insert(ifindex, s);
+        }
+        None => {
+            g.remove(&ifindex);
+        }
+    }
+}
+
+/// `NETIF_F_NTUPLE_BIT`.
+const NETIF_F_NTUPLE: u64 = 1 << 38;
+
+/// `rps_flow_is_active`: the CPU of the entry processed fewer than `10 <<
+/// log` packets since the flow's last one.
+fn rps_flow_is_active(rflow: &RpsDevFlow, log: u32, cpu: u32) -> bool {
+    if cpu >= nr_cpu_ids() || cpu as usize >= MAX_CPUS {
+        return false;
+    }
+    let head = INPUT_QUEUE_HEAD[cpu as usize].load(Ordering::Acquire);
+    (head.wrapping_sub(rflow.last_qtail) as i32) < (10i32 << log)
+}
+
+/// `rps_may_expire_flow`: whether the driver may remove filter `filter_id`
+/// it installed for `flow_id` on RX queue `rxq_index` of `ifindex` — true
+/// unless the entry still holds that filter and its flow is active.
+pub fn rps_may_expire_flow(ifindex: u32, rxq_index: u16, flow_id: u32, filter_id: u16) -> bool {
+    let g = QUEUES.lock();
+    let Some(flows) = g.get(&(ifindex, rxq_index)).and_then(|q| q.flows.as_ref()) else {
+        return true;
+    };
+    let log = flows.len().trailing_zeros();
+    match flows.get(flow_id as usize) {
+        Some(rflow) => !(rflow.filter == filter_id && rps_flow_is_active(rflow, log, rflow.cpu)),
+        None => true,
+    }
+}
+
+/// `set_rps_cpu`: the flow `hash` now goes to `next_cpu`. With accelerated
+/// RFS the driver is asked to steer it to the RX queue nearest that CPU
+/// (the entry moves to that queue's table); the entry's `last_qtail` is the
+/// CPU's current queue head. Returns the entry used (`rflow`).
+fn set_rps_cpu(
+    dev: &NetIfaceSnapshot,
+    skb: &crate::rx_core::RxSkb<'_>,
+    rflow: (u16, usize),
+    next_cpu: u32,
+    hash: u32,
+) -> (u16, usize) {
+    let ifindex = dev.ifindex;
+    let mut rflow = rflow;
+    if next_cpu < nr_cpu_ids() && (next_cpu as usize) < MAX_CPUS {
+        if let Some(moved) = rfs_accel_steer(dev, skb, rflow, next_cpu, hash) {
+            rflow = moved;
+        }
+        // `rps_input_queue_tail_save(&rflow->last_qtail, head)`.
+        let head = INPUT_QUEUE_HEAD[next_cpu as usize].load(Ordering::Acquire);
+        let _ = flow_entry(&mut QUEUES.lock(), ifindex, rflow, |f| f.last_qtail = head);
+    }
+    let _ = flow_entry(&mut QUEUES.lock(), ifindex, rflow, |f| f.cpu = next_cpu);
+    rflow
+}
+
+/// Run `body` on flow entry `(queue, slot)` of `ifindex` if it exists.
+fn flow_entry(
+    g: &mut BTreeMap<(u32, u16), RxQueue>,
+    ifindex: u32,
+    (queue, slot): (u16, usize),
+    body: impl FnOnce(&mut RpsDevFlow),
+) -> Option<()> {
+    let f = g
+        .get_mut(&(ifindex, queue))
+        .and_then(|q| q.flows.as_mut())
+        .and_then(|flows| flows.get_mut(slot))?;
+    body(f);
+    Some(())
+}
+
+/// `set_rps_cpu`'s `CONFIG_RFS_ACCEL` block: `None` when the flow stays
+/// where it is (no recorded queue, no `rx_cpu_rmap`, `NETIF_F_NTUPLE` off,
+/// already on the right queue, no flow table there, an active filter of
+/// another flow or for the same CPU, or the driver refused).
+fn rfs_accel_steer(
+    dev: &NetIfaceSnapshot,
+    skb: &crate::rx_core::RxSkb<'_>,
+    rflow: (u16, usize),
+    next_cpu: u32,
+    hash: u32,
+) -> Option<(u16, usize)> {
+    let rxq = skb.queue?;
+    let steer = FLOW_STEER.lock().get(&dev.ifindex).cloned()?;
+    if crate::iface::active_features(&dev.name).unwrap_or(0) & NETIF_F_NTUPLE == 0 {
+        return None;
+    }
+    let rxq_index = steer.rx_cpu_rmap_lookup(next_cpu);
+    if rxq_index == rxq {
+        return None;
+    }
+    let (flow_id, tmp, log) = {
+        let g = QUEUES.lock();
+        let flows = g.get(&(dev.ifindex, rxq_index))?.flows.as_ref()?;
+        let log = flows.len().trailing_zeros();
+        let flow_id = hash_32(hash, log) as usize;
+        (flow_id, flows[flow_id], log)
+    };
+    if tmp.filter != RPS_NO_FILTER
+        && rps_flow_is_active(&tmp, log, tmp.cpu)
+        && (hash != tmp.hash || next_cpu == tmp.cpu)
+    {
+        return None;
+    }
+    // The driver runs without the table lock held.
+    let rc = steer
+        .ndo_rx_flow_steer(skb, rxq_index, flow_id as u32)
+        .ok()?;
+    let mut g = QUEUES.lock();
+    let _ = flow_entry(&mut g, dev.ifindex, (rxq_index, flow_id), |f| {
+        f.filter = rc;
+        f.hash = hash;
+    });
+    let _ = flow_entry(&mut g, dev.ifindex, rflow, |old| {
+        if old.filter == rc {
+            old.filter = RPS_NO_FILTER;
+        }
+    });
+    Some((rxq_index, flow_id))
 }
 
 /// `get_rps_cpu` for `skb` received on `dev`. `None` = no steering
@@ -675,14 +853,17 @@ pub fn get_rps_cpu(
             let cpu_mask = rps_cpu_mask();
             if (ident ^ hash) & !cpu_mask == 0 {
                 let next_cpu = ident & cpu_mask;
-                let mut g = QUEUES.lock();
-                if let Some(flows) = g
-                    .get_mut(&(dev.ifindex, index))
-                    .and_then(|q| q.flows.as_mut())
-                {
-                    let log = flows.len().trailing_zeros();
-                    let slot = hash_32(hash, log) as usize;
-                    let mut tcpu = flows[slot].cpu;
+                let current = QUEUES
+                    .lock()
+                    .get(&(dev.ifindex, index))
+                    .and_then(|q| q.flows.as_ref())
+                    .map(|flows| {
+                        let slot = hash_32(hash, flows.len().trailing_zeros()) as usize;
+                        (slot, flows[slot])
+                    });
+                if let Some((slot, entry)) = current {
+                    let mut tcpu = entry.cpu;
+                    let mut rflow = (index, slot);
                     // Switch to the CPU that last read the flow once the old
                     // CPU is unset, offline, or has dequeued past this
                     // flow's last packet (in-order delivery).
@@ -691,22 +872,17 @@ pub fn get_rps_cpu(
                             || !cpu_online(tcpu)
                             || (INPUT_QUEUE_HEAD[tcpu as usize]
                                 .load(Ordering::Acquire)
-                                .wrapping_sub(flows[slot].last_qtail)
+                                .wrapping_sub(entry.last_qtail)
                                 as i32)
                                 >= 0)
                     {
                         tcpu = next_cpu;
-                        // `set_rps_cpu`.
-                        if next_cpu < nr_cpu_ids() {
-                            flows[slot].last_qtail =
-                                INPUT_QUEUE_HEAD[next_cpu as usize].load(Ordering::Acquire);
-                        }
-                        flows[slot].cpu = next_cpu;
+                        rflow = set_rps_cpu(dev, skb, rflow, next_cpu, hash);
                     }
                     if tcpu < nr_cpu_ids() && cpu_online(tcpu) {
                         return Some(RpsTarget {
                             cpu: tcpu,
-                            flow: Some(slot),
+                            flow: Some(rflow),
                         });
                     }
                 }
@@ -877,7 +1053,7 @@ static INLINE_FOR_TEST: AtomicBool = AtomicBool::new(false);
 /// past `netdev_max_backlog` or [`skb_flow_limit`] drops the flow (counted
 /// on the CPU, `cpu_backlog_drop`), or the device is not running
 /// (`bad_dev`); every drop counts in the device's `rx_dropped`.
-fn enqueue_to_backlog(target: RpsTarget, skb: BacklogSkb, flow: Option<(u32, u16)>) -> bool {
+fn enqueue_to_backlog(target: RpsTarget, skb: BacklogSkb, ifindex: u32) -> bool {
     let cpu = target.cpu as usize;
     let b = &BACKLOGS[cpu];
     let qlen = b.queue.lock().len();
@@ -905,16 +1081,9 @@ fn enqueue_to_backlog(target: RpsTarget, skb: BacklogSkb, flow: Option<(u32, u16
         .fetch_add(1, Ordering::AcqRel)
         .wrapping_add(1);
     drop(q);
-    if let (Some(slot), Some((ifindex, index))) = (target.flow, flow) {
-        if let Some(flows) = QUEUES
-            .lock()
-            .get_mut(&(ifindex, index))
-            .and_then(|q| q.flows.as_mut())
-        {
-            if let Some(f) = flows.get_mut(slot) {
-                f.last_qtail = tail;
-            }
-        }
+    // `rps_input_queue_tail_save(qtail, tail)` into `*rflowp`.
+    if let Some(rflow) = target.flow {
+        let _ = flow_entry(&mut QUEUES.lock(), ifindex, rflow, |f| f.last_qtail = tail);
     }
     if was_empty {
         // `napi_schedule_rps`: another CPU's backlog is kicked by an IPI
@@ -1002,7 +1171,6 @@ pub fn steer(
     let Some(target) = get_rps_cpu(dev, skb) else {
         return false;
     };
-    let index = skb.queue.unwrap_or(0);
     let backlog = BacklogSkb {
         dev: dev.clone(),
         name: name.map(String::from),
@@ -1011,7 +1179,7 @@ pub fn steer(
         meta: skb.meta,
         queue: skb.queue,
     };
-    enqueue_to_backlog(target, backlog, Some((dev.ifindex, index)));
+    enqueue_to_backlog(target, backlog, dev.ifindex);
     true
 }
 
@@ -1108,8 +1276,8 @@ pub fn __backlog_len(cpu: usize) -> usize {
     BACKLOGS.get(cpu).map_or(0, |b| b.queue.lock().len())
 }
 
-/// Tests: drop every map and table, the default masks and the flow
-/// limits.
+/// Tests: drop every map and table, the default masks, the flow limits
+/// and the accelerated-RFS hooks.
 #[doc(hidden)]
 pub fn __reset_for_test() {
     QUEUES.lock().clear();
@@ -1117,6 +1285,7 @@ pub fn __reset_for_test() {
     RPS_NEEDED.store(0, Ordering::Release);
     RFS_NEEDED.store(false, Ordering::Release);
     DEFAULT_MASK.lock().clear();
+    FLOW_STEER.lock().clear();
     FLOW_LIMIT_TABLE_LEN.store(1 << 12, Ordering::Relaxed);
     for b in &BACKLOGS {
         b.queue.lock().clear();

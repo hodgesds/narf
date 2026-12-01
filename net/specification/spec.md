@@ -2144,9 +2144,20 @@ reach `write(2)` unchanged), `/proc/sys/net/core/rps_sock_flow_entries`,
 `rps_default_mask` (the caller's namespace), `flow_limit_cpu_bitmap`,
 `flow_limit_table_len`, and `/proc/net/softnet_stat`.
 
-LINUX-GAP: accelerated RFS (`ndo_rx_flow_steer`) and UDP `sk_rxhash` are
-not implemented; `net.core.netdev_max_backlog` is not wired to
-`NETDEV_MAX_BACKLOG`.
+- Accelerated RFS (`CONFIG_RFS_ACCEL`): a driver registers
+  `rps::RxFlowSteer` (`rx_cpu_rmap_lookup` = `cpu_rmap_lookup_index`,
+  `ndo_rx_flow_steer`) with `rps::netif_set_rx_flow_steer(ifindex, ..)`.
+  When RFS switches a flow to a CPU (`set_rps_cpu`) for a frame with a
+  recorded queue on a device with `NETIF_F_NTUPLE` active, and the CPU's
+  queue differs and has a flow table whose entry for the hash holds no
+  active filter of another flow (`rps_flow_is_active`: fewer than `10 <<
+  log` packets processed since), the driver is asked to steer the flow
+  there; on success the entry of that queue's table takes the filter id
+  and hash and becomes the flow's entry. `rps::rps_may_expire_flow(ifindex,
+  rxq, flow_id, filter_id)` tells a driver whether a filter may go.
+
+LINUX-GAP: UDP `sk_rxhash` is not implemented;
+`net.core.netdev_max_backlog` is not wired to `NETDEV_MAX_BACKLOG`.
 
 ### VLAN devices (`vlan`, Linux `net/8021q`)
 
