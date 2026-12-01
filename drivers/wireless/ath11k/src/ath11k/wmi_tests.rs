@@ -1870,6 +1870,19 @@ fn smoke_ath11k_wmi_service_ready_decode() -> TestResult {
         ),
         "short fixed rejected"
     );
+    // ath11k_wmi_tlv_svc_rdy_parse stores the caps as the walk meets their
+    // TLV; a short bitmap after them fails the walk but leaves them.
+    let mut fixed = vec![0u8; 128];
+    fixed[36..40].copy_from_slice(&2u32.to_le_bytes()); // num_rf_chains
+    let ev = cat(&[
+        tlv(WMI_TAG_SERVICE_READY_EVENT, &fixed),
+        tlv(WMI_TAG_ARRAY_UINT32, &le(&[0xf; 31])),
+    ]);
+    let (sr, r) = decode_service_ready_partial(&ev);
+    ensure!(
+        r.is_err() && sr.caps.is_some_and(|c| c.num_rf_chains == 2) && !sr.bitmap_seen,
+        "partial walk keeps the caps, not the bitmap"
+    );
     TestResult::Pass
 }
 kernel_test_in!(
@@ -2175,6 +2188,12 @@ fn smoke_ath11k_wmi_service_ready_ext_negative() -> TestResult {
         &tlv(WMI_TAG_DMA_RING_CAPABILITIES, &le(&[1, 2, 0, 0, 0])),
     );
     ensure!(decode_service_ready_ext2(&p).is_err(), "bad module id");
+    // ...but not once SERVICE_READY_EXT supplied the caps (`num_db_cap`):
+    // "Already processed, so ignoring dma ring caps" precedes the check.
+    ensure!(
+        decode_service_ready_ext2_for(&p, true).is_ok(),
+        "already processed: module id not checked"
+    );
     let p = tlv(WMI_TAG_ARRAY_STRUCT, &tlv(WMI_TAG_CHANNEL, &[0; 20]));
     ensure!(decode_service_ready_ext2(&p).is_err(), "wrong dma tag");
     let p = tlv(

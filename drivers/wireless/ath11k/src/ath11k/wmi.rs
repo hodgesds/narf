@@ -3821,8 +3821,18 @@ pub struct ServiceReady {
 /// The first `ARRAY_UINT32` must hold `WMI_SERVICE_BM_SIZE` words or
 /// the event fails with `-EINVAL`; later ones are ignored.
 pub fn decode_service_ready(payload: &[u8]) -> Result<ServiceReady, WmiError> {
+    let (out, result) = decode_service_ready_partial(payload);
+    result.map(|()| out)
+}
+
+/// [`decode_service_ready`] keeping what the TLV walk stored before a
+/// failure, as `ath11k_wmi_tlv_svc_rdy_parse` does: the target caps of a
+/// SERVICE_READY_EVENT TLV are pulled into `ab->target_caps` as the walk
+/// meets it, so a later short bitmap or bad TLV leaves them in place
+/// (and the bitmap uncopied). Linux only warns about the failure.
+pub fn decode_service_ready_partial(payload: &[u8]) -> (ServiceReady, Result<(), WmiError>) {
     let mut out = ServiceReady::default();
-    tlv_iter(payload, |t| {
+    let result = tlv_iter(payload, |t| {
         match t.tag {
             WMI_TAG_SERVICE_READY_EVENT => {
                 let v = t.value;
@@ -3866,8 +3876,8 @@ pub fn decode_service_ready(payload: &[u8]) -> Result<ServiceReady, WmiError> {
             _ => {}
         }
         Ok(())
-    })?;
-    Ok(out)
+    });
+    (out, result)
 }
 
 /// `ath11k_service_available_event` (`ath11k_wmi_tlv_services_parser`):
@@ -4132,8 +4142,11 @@ fn phy_map_len(mut map: u32) -> u32 {
     n
 }
 
-/// `ath11k_wmi_tlv_dma_ring_caps`.
-fn parse_dma_ring_caps(v: &[u8]) -> Result<Vec<DmaRingCap>, WmiError> {
+/// `ath11k_wmi_tlv_dma_ring_caps`. `already_processed` is
+/// `ab->num_db_cap != 0` (SERVICE_READY_EXT supplied the caps): Linux then
+/// returns "Already processed, so ignoring dma ring caps" after the TLV
+/// walk and before the module-id check, so an invalid id is not an error.
+fn parse_dma_ring_caps(v: &[u8], already_processed: bool) -> Result<Vec<DmaRingCap>, WmiError> {
     let mut caps = Vec::new();
     tlv_iter(v, |t| {
         if t.tag != WMI_TAG_DMA_RING_CAPABILITIES {
@@ -4143,7 +4156,7 @@ fn parse_dma_ring_caps(v: &[u8]) -> Result<Vec<DmaRingCap>, WmiError> {
         // without checking each element's length.
         need_len(t.value, 20, "dma ring cap: short element")?;
         let module_id = rd32(t.value, 4);
-        if module_id >= WMI_DIRECT_BUF_MAX {
+        if module_id >= WMI_DIRECT_BUF_MAX && !already_processed {
             return Err(WmiError::Invalid("dma ring cap: module id"));
         }
         let pdev = rd32(t.value, 0);
@@ -4473,7 +4486,7 @@ pub fn decode_service_ready_ext(
                 } else if !p.oem_dma_done {
                     p.oem_dma_done = true;
                 } else if !p.dma_done {
-                    p.out.dma_ring_caps = parse_dma_ring_caps(v)?;
+                    p.out.dma_ring_caps = parse_dma_ring_caps(v, false)?;
                     p.dma_done = true;
                 }
             }
@@ -4487,10 +4500,21 @@ pub fn decode_service_ready_ext(
 /// `ath11k_service_ready_ext2_event`: DMA ring caps from the first
 /// `ARRAY_STRUCT` (Linux ignores them if ext already delivered some).
 pub fn decode_service_ready_ext2(payload: &[u8]) -> Result<Vec<DmaRingCap>, WmiError> {
+    decode_service_ready_ext2_for(payload, false)
+}
+
+/// [`decode_service_ready_ext2`] when SERVICE_READY_EXT may already have
+/// supplied the DMA ring caps (`have_db_caps` = `ab->num_db_cap != 0`):
+/// the ignored EXT2 caps are not validated (`ath11k_wmi_tlv_dma_ring_caps`'s
+/// "Already processed" return precedes the module-id check).
+pub fn decode_service_ready_ext2_for(
+    payload: &[u8],
+    have_db_caps: bool,
+) -> Result<Vec<DmaRingCap>, WmiError> {
     let mut caps = None;
     tlv_iter(payload, |t| {
         if t.tag == WMI_TAG_ARRAY_STRUCT && caps.is_none() {
-            caps = Some(parse_dma_ring_caps(t.value)?);
+            caps = Some(parse_dma_ring_caps(t.value, have_db_caps)?);
         }
         Ok(())
     })?;

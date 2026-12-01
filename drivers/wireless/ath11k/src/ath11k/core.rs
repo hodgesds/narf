@@ -893,28 +893,36 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
         };
         self.stats.wmi_events += 1;
         match id {
-            wmi::WMI_SERVICE_READY_EVENTID => match wmi::decode_service_ready(p) {
-                Ok(sr) => {
-                    if let Some(c) = sr.caps {
-                        self.target_caps = c;
-                    }
+            wmi::WMI_SERVICE_READY_EVENTID => {
+                // `ath11k_service_ready_event`: what the TLV walk stored
+                // before a failure (target caps, the bitmap) stays, the
+                // failure is only warned about, and bring-up goes on: the
+                // `service_ready` completion belongs to SERVICE_READY_EXT /
+                // EXT2.
+                let (sr, result) = wmi::decode_service_ready_partial(p);
+                if let Some(c) = sr.caps {
+                    self.target_caps = c;
                     self.fw_build_vers = sr.fw_build_vers;
-                    // ath11k_wmi_service_bitmap_copy: set_bit into svc_map.
+                }
+                // ath11k_wmi_service_bitmap_copy: set_bit into svc_map.
+                if sr.bitmap_seen {
                     for s in 0..wmi::WMI_MAX_SERVICE {
                         if sr.svc_map.test(s) {
                             self.svc_map.set(s);
                         }
                     }
-                    self.seen |= seen::SERVICE_READY;
                 }
-                // `ath11k_service_ready_event` (wmi.c:601-617): "failed to
-                // parse tlv", and bring-up goes on without these caps /
-                // services — SERVICE_READY completes nothing; EXT / EXT2 do.
-                Err(e) => {
-                    self.stats.wmi_bad_events += 1;
-                    log(format_args!("wmi: failed to parse tlv -{}", e.errno()));
+                match result {
+                    Ok(()) => self.seen |= seen::SERVICE_READY,
+                    Err(e) => {
+                        self.stats.wmi_bad_events += 1;
+                        log(format_args!(
+                            "wmi: failed to parse service ready tlv: {:?}",
+                            e
+                        ));
+                    }
                 }
-            },
+            }
             wmi::WMI_SERVICE_AVAILABLE_EVENTID => {
                 // Linux warns on a parse error; segments already
                 // applied stay applied.
@@ -950,18 +958,20 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
                     Err(e) => self.fail_decode(wmi_decode_error(id, e)),
                 }
             }
-            wmi::WMI_SERVICE_READY_EXT2_EVENTID => match wmi::decode_service_ready_ext2(p) {
-                Ok(caps) => {
-                    // ath11k_wmi_tlv_dma_ring_caps: "Already processed,
-                    // so ignoring dma ring caps".
-                    if self.dma_ring_caps.is_empty() {
-                        self.dma_ring_caps = caps;
+            wmi::WMI_SERVICE_READY_EXT2_EVENTID => {
+                match wmi::decode_service_ready_ext2_for(p, !self.dma_ring_caps.is_empty()) {
+                    Ok(caps) => {
+                        // ath11k_wmi_tlv_dma_ring_caps: "Already processed,
+                        // so ignoring dma ring caps".
+                        if self.dma_ring_caps.is_empty() {
+                            self.dma_ring_caps = caps;
+                        }
+                        self.seen |= seen::SERVICE_READY_EXT2;
+                        self.service_ready_done = true;
                     }
-                    self.seen |= seen::SERVICE_READY_EXT2;
-                    self.service_ready_done = true;
+                    Err(e) => self.fail_decode(wmi_decode_error(id, e)),
                 }
-                Err(e) => self.fail_decode(wmi_decode_error(id, e)),
-            },
+            }
             wmi::WMI_READY_EVENTID => match wmi::decode_ready(p) {
                 Ok(r) => {
                     self.mac_addr = Some(r.mac_addr);

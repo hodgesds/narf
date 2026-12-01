@@ -1311,6 +1311,74 @@ kernel_test_in!(
     smoke_ath11k_core_service_ready_failures
 );
 
+/// `ath11k_service_ready_event` only warns on a parse failure (the
+/// `service_ready` completion belongs to EXT/EXT2), keeping what the TLV
+/// walk stored: a short bitmap after the fixed caps leaves the caps and
+/// skips the bitmap, and bring-up completes. An EXT2 DMA ring cap with an
+/// invalid module id is ignored once EXT supplied the caps
+/// (`ath11k_wmi_tlv_dma_ring_caps`: "Already processed").
+fn smoke_ath11k_core_bring_up_decode_leniency() -> TestResult {
+    let short_bitmap = event(
+        wmi::WMI_SERVICE_READY_EVENTID,
+        &[
+            tlv(wmi::WMI_TAG_SERVICE_READY_EVENT, &service_ready_fixed(2)),
+            tlv(wmi::WMI_TAG_ARRAY_UINT32, &le(&[0b0101; 31])),
+        ],
+    );
+    let mut ext = le(&[wmi::WMI_SERVICE_READY_EXT_EVENTID]);
+    ext.extend_from_slice(&svc_rdy_ext_payload());
+    // module_id 5 >= WMI_DIRECT_BUF_MAX (2).
+    let bad_ext2 = event(
+        wmi::WMI_SERVICE_READY_EXT2_EVENTID,
+        &[tlv(
+            wmi::WMI_TAG_ARRAY_STRUCT,
+            &tlv(wmi::WMI_TAG_DMA_RING_CAPABILITIES, &le(&[1, 5, 8, 1024, 8])),
+        )],
+    );
+    let frames = [
+        short_bitmap,
+        service_available_event(true, true),
+        ext,
+        bad_ext2,
+    ]
+    .into_iter()
+    .map(|ev| (WMI_DL, htc::target_frame(WMI_EID, &ev, &[])))
+    .collect();
+    let (mut core, trace) = fake_core(Script {
+        svc_ready: false,
+        extra: frames,
+        ..Script::default()
+    });
+    let mut h = hooks(&trace);
+    let (r, err, _, _) = bring_up(&mut core, &mut h);
+    ensure!(r.is_ok() && err == 0, "bring-up completes");
+    ensure!(
+        core.target_caps.num_rf_chains == 2 && core.fw_build_vers == 0x0100_0042,
+        "caps from before the failure kept"
+    );
+    ensure!(
+        !core.svc_map.test(0) && !core.svc_map.test(2),
+        "short bitmap not copied"
+    );
+    ensure!(
+        core.svc_map.test(wmi::WMI_TLV_SERVICE_EXT2_MSG),
+        "SERVICE_AVAILABLE still applied"
+    );
+    ensure!(
+        core.dma_ring_caps.len() == 1 && core.dma_ring_caps[0].min_buf_sz == 2048,
+        "EXT caps kept; EXT2's invalid ones ignored"
+    );
+    ensure!(
+        core.stats.wmi_bad_events == 1 && core.seen & seen::SERVICE_READY == 0,
+        "the SERVICE_READY failure counted, not marked seen"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_core_bring_up_decode_leniency
+);
+
 fn smoke_ath11k_core_ready_failures() -> TestResult {
     match expect_fail(
         Script {
@@ -1328,6 +1396,11 @@ fn smoke_ath11k_core_ready_failures() -> TestResult {
         }
         Err(m) => return TestResult::Fail(m),
     }
+    // LINUX-GAP: `ath11k_wmi_tlv_rdy_parse` ignores a READY event without
+    // its READY_EVENT TLV and `ath11k_ready_event` still completes
+    // `unified_ready`, leaving an all-zero `ab->mac_addr`. NARF refuses the
+    // bring-up instead of registering a netdev with a zero MAC; well-formed
+    // firmware always sends the TLV.
     match expect_fail(
         Script {
             ready_missing_tlv: true,
