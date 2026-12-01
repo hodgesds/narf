@@ -1107,6 +1107,18 @@ pub mod narf_bus {
     }
 
     /// `narf_bus::dma`.
+    /// `narf_bus::of_net`: the kernel reads the node's NVMEM cell.
+    pub mod of_net {
+        use super::super::super::ctl_pci::{self, PropIter};
+        use super::super::narf_firmware_fdt::Fdt;
+
+        /// `of_get_mac_address_nvmem` (`narf_pci_of_mac_nvmem` for the
+        /// function `props` belongs to); positive errnos, as built in.
+        pub fn of_get_mac_address_nvmem(_blob: Fdt, props: PropIter<'_>) -> Result<[u8; 6], i32> {
+            ctl_pci::of_mac_nvmem(props.token()).map_err(|e| -e)
+        }
+    }
+
     pub mod dma {
         use super::{BusDevice, DmaDevice};
 
@@ -1597,7 +1609,7 @@ pub mod narf_firmware_fdt {
         F: FnMut(u32, PropIter<'_>, u32),
     {
         if let Some(props) = ctl_pci::of_node_props(devfns.token) {
-            f(0, PropIter::new(&props), 0);
+            f(0, PropIter::new(&props, devfns.token), 0);
         }
     }
 

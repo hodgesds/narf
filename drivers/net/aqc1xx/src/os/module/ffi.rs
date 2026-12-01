@@ -135,6 +135,7 @@ unsafe extern "C" {
     pub fn narf_pci_register_shutdown(dev: u64, callback: usize, cookie: u64) -> i32;
     pub fn narf_pci_register_remove(dev: u64, callback: usize, cookie: u64) -> i32;
     pub fn narf_pci_of_node_props(dev: u64, out: *mut u8, cap: usize, out_len: *mut usize) -> i32;
+    pub fn narf_pci_of_mac_nvmem(dev: u64, out: *mut u8) -> i32;
     pub fn narf_pci_intx_pin(dev: u64, out_pin: *mut u8) -> i32;
     pub fn narf_pci_intx_route(dev: u64, out_line: *mut u32, out_flags: *mut u32) -> i32;
     pub fn narf_pci_intx_bind(dev: u64, callback: usize, cookie: u64, out_vector: *mut u16) -> i32;

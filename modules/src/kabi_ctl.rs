@@ -885,6 +885,27 @@ pub(crate) fn pci_of_node_props(owner: u64, dev: u64) -> Result<Vec<u8>, i32> {
     }
 }
 
+/// `of_get_mac_address_nvmem` for the function's Devicetree node: the
+/// node's `mac-address` NVMEM cell (`narf_bus::of_net`). `-ENODEV` without
+/// a Devicetree or node, else that function's negative errno.
+pub(crate) fn pci_of_mac_nvmem(owner: u64, dev: u64) -> Result<[u8; 6], i32> {
+    const MAX_DTB_SIZE: usize = 2 * 1024 * 1024;
+    let (device, _) = narf_bus::driver_match::module_pci_device(owner, dev).ok_or(ENODEV)?;
+    let narf_bus::BusKind::Pcie { addr, .. } = device.kind else {
+        return Err(ENODEV);
+    };
+    let devfns = narf_bus::pci::devfn_path(&device).ok_or(ENODEV)?;
+    let phys = narf_bus::boot_dtb().ok_or(ENODEV)?;
+    // SAFETY: as in `pci_of_node_props`.
+    let blob =
+        unsafe { narf_firmware_fdt::discover(phys.raw() as usize, MAX_DTB_SIZE) }.ok_or(ENODEV)?;
+    let mut out = Err(ENODEV);
+    narf_firmware_fdt::for_pci_function(blob, addr.segment, &devfns, |_, props, _| {
+        out = narf_bus::of_net::of_get_mac_address_nvmem(blob, props).map_err(|e| -e);
+    });
+    out
+}
+
 // ── legacy INTx ─────────────────────────────────────────────────────
 
 /// `narf_pci_intx_route`'s flags.
@@ -1527,6 +1548,7 @@ fn smoke_kabi_ctl_pci_platform() -> TestResult {
             && SHUTDOWN_SEEN.load(Ordering::SeqCst) == ((3 << 8) | SHUTDOWN_POWER_OFF),
         // The fixture is an MMIO function: no PCI node, pin or route.
         pci_of_node_props(OWNER, TOKEN) == Err(ENODEV),
+        pci_of_mac_nvmem(OWNER, TOKEN) == Err(ENODEV),
         intx_route(OWNER, TOKEN).is_err(),
         intx_unmask(OWNER, TOKEN) == ENOENT,
         intx_release(OWNER, TOKEN) == ENOENT,

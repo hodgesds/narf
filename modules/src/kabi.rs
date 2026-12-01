@@ -3438,6 +3438,30 @@ kernel_abi! {
         crate::kabi_ctl::pci_register_remove(owner, dev, callback, cookie)
     }
 
+    /// `of_get_mac_address_nvmem` for the function's Devicetree node: the
+    /// node's `mac-address` NVMEM cell, 6 bytes into `out`. `-ENODEV`
+    /// without a Devicetree or node, `-ENOENT` without the cell,
+    /// `-EPROBE_DEFER` for a provider the kernel does not register,
+    /// `-EINVAL` for a cell that is no valid unicast address.
+    ///
+    /// # Safety
+    /// `out` names 6 writable bytes.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_of_mac_nvmem(dev: u64, out: *mut u8) -> i32 {
+        if out.is_null() {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        match crate::kabi_ctl::pci_of_mac_nvmem(owner, dev) {
+            Ok(mac) => {
+                // SAFETY: non-null (checked); the module promises 6 bytes.
+                unsafe { core::ptr::copy_nonoverlapping(mac.as_ptr(), out, 6) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
     /// The properties of the function's Devicetree node into `out`
     /// (records: `u32` name length, `u32` value length, name, value);
     /// the length in `out_len`. `-ENODEV` without a Devicetree or node,
