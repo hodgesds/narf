@@ -5576,6 +5576,140 @@ kernel_test_in!(
     smoke_ath11k_mac_beacon_erp_tracking
 );
 
+/// `ath11k_mac_op_sta_rc_update` → `ath11k_sta_rc_update_wk` (ath11k
+/// mac.c:4992-5100, 5314-5352) driven by the AP's HT Notify Channel Width
+/// (net/mac80211/rx.c:3681-3694 → ht.c:607-643), VHT Operating Mode
+/// Notification action (rx.c:3717-3735 → vht.c:647-720) and the Operating
+/// Mode Notification element in its beacons (mlme.c). `arsta->bw` starts at
+/// 0 (kzalloc), so the first narrowing to 20 MHz is a "downgrade"
+/// (`bw > bw_prev` false): CHWIDTH then PHYMODE; a widening sends PHYMODE
+/// then CHWIDTH; an NSS change follows with WMI_PEER_NSS.
+fn smoke_ath11k_mac_sta_rc_update() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        take_sent(&w);
+        ensure!(
+            m.link()
+                .is_some_and(|l| l.sta.bandwidth == Some(StaBw::Bw40) && l.sta.rx_nss == 2),
+            "HT40, two streams at association"
+        );
+        let action = |body: &[u8]| {
+            let mut f = frame::mgmt_hdr(frame::stype::ACTION, &OWN, &BSSID, &BSSID);
+            f.extend_from_slice(body);
+            f
+        };
+        let rx = |m: &mut TestMac, w: &Shared, f: Vec<u8>| {
+            w.lock().events.push_back(mgmt_rx_event(6, 50, 2437, 0, &f));
+            let _ = block(m.poll());
+            take_sent(w)
+        };
+        let p = |param: u32, v: u32| peer_set_param_cmd(&BSSID, 0, param, v);
+        // WLAN_CATEGORY_HT (7), WLAN_HT_ACTION_NOTIFY_CHANWIDTH (0), 20 MHz.
+        let sent = rx(&mut m, &w, action(&[7, 0, 0]));
+        ensure!(
+            same_cmds(
+                &sent,
+                &[
+                    p(peer_param::CHWIDTH, 0),
+                    p(peer_param::PHYMODE, phy_mode::MODE_11NG_HT20),
+                ]
+            ),
+            "Notify Channel Width 20: CHWIDTH then PHYMODE"
+        );
+        ensure!(
+            m.link()
+                .is_some_and(|l| l.sta.bandwidth == Some(StaBw::Bw20)),
+            "sta bandwidth 20"
+        );
+        // IEEE80211_HT_CHANWIDTH_ANY: back to the 40 MHz capability.
+        let sent = rx(&mut m, &w, action(&[7, 0, 1]));
+        ensure!(
+            same_cmds(
+                &sent,
+                &[
+                    p(peer_param::PHYMODE, phy_mode::MODE_11NG_HT40),
+                    p(peer_param::CHWIDTH, 1),
+                ]
+            ),
+            "widening: PHYMODE then CHWIDTH"
+        );
+        ensure!(
+            rx(&mut m, &w, action(&[7, 0, 1])).is_empty(),
+            "no change, no update"
+        );
+        ensure!(
+            rx(&mut m, &w, action(&[7, 0, 2])).is_empty(),
+            "invalid chanwidth"
+        );
+        ensure!(
+            rx(&mut m, &w, action(&[7, 0])).is_empty(),
+            "truncated action"
+        );
+        // WLAN_HT_ACTION_SMPS is handled only by an AP.
+        ensure!(
+            rx(&mut m, &w, action(&[7, 1, 0])).is_empty(),
+            "SM PS ignored"
+        );
+        // From another station: not the AP's sta_info.
+        let mut foreign = action(&[7, 0, 0]);
+        foreign[10..16].copy_from_slice(&[0x02, 0x77, 0x77, 0x77, 0x77, 0x77]);
+        ensure!(rx(&mut m, &w, foreign).is_empty(), "foreign SA ignored");
+        // WLAN_CATEGORY_VHT (21), WLAN_VHT_ACTION_OPMODE_NOTIF (2):
+        // 20 MHz, 1 stream.
+        let sent = rx(&mut m, &w, action(&[21, 2, 0x00]));
+        ensure!(
+            same_cmds(
+                &sent,
+                &[
+                    p(peer_param::CHWIDTH, 0),
+                    p(peer_param::PHYMODE, phy_mode::MODE_11NG_HT20),
+                    p(peer_param::NSS, 1),
+                ]
+            ),
+            "opmode 20 MHz / 1 SS: CHWIDTH, PHYMODE, NSS"
+        );
+        // RX NSS type beamforming: "ignore - no support for BF yet".
+        ensure!(
+            rx(&mut m, &w, action(&[21, 2, 0x81])).is_empty(),
+            "BF NSS ignored"
+        );
+        // 4 streams exceed capa_nss (2): the NSS is ignored, 40 MHz applies.
+        let sent = rx(&mut m, &w, action(&[21, 2, 0x31]));
+        ensure!(
+            same_cmds(
+                &sent,
+                &[
+                    p(peer_param::PHYMODE, phy_mode::MODE_11NG_HT40),
+                    p(peer_param::CHWIDTH, 1),
+                ]
+            ),
+            "NSS above capability ignored"
+        );
+        ensure!(
+            m.link().is_some_and(|l| l.sta.rx_nss == 1),
+            "rx_nss kept at 1"
+        );
+        // The Operating Mode Notification element in a beacon: 20 MHz, 2 SS.
+        let b = beacon_with(0, &[199, 1, 0x10]);
+        let sent = rx(&mut m, &w, b.clone());
+        ensure!(
+            same_cmds(
+                &sent,
+                &[
+                    p(peer_param::CHWIDTH, 0),
+                    p(peer_param::PHYMODE, phy_mode::MODE_11NG_HT20),
+                    p(peer_param::NSS, 2),
+                ]
+            ),
+            "beacon opmode element"
+        );
+        ensure!(rx(&mut m, &w, b).is_empty(), "same beacon, no update");
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_sta_rc_update);
+
 /// `ieee80211_sta_process_chanswitch` through ath11k's live-vdev restart:
 /// a mode-1 beacon CSA closes data immediately, waits `(count - 1)` TBTTs,
 /// sends `WMI_VDEV_RESTART_REQUEST`, and only releases data after a beacon on

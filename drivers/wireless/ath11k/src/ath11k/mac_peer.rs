@@ -1052,10 +1052,10 @@ pub fn sta_vht_cap(
     v
 }
 
-/// `ieee80211_sta_cap_rx_bw` → `ieee80211_sta_cur_vht_bw` (min with the
-/// channel width).
-pub fn sta_bandwidth(ht: &StaHtCap, v: &StaVhtCap, def: &ChanDef) -> StaBw {
-    let cap = if v.vht_supported {
+/// `ieee80211_sta_cap_rx_bw` without HE: the widest bandwidth the AP's
+/// (intersected) VHT / HT capabilities allow.
+pub fn sta_cap_bw(ht: &StaHtCap, v: &StaVhtCap) -> StaBw {
+    if v.vht_supported {
         if v.cap & vht::SUPP_CHAN_WIDTH_MASK != 0 {
             StaBw::Bw160
         } else {
@@ -1065,15 +1065,23 @@ pub fn sta_bandwidth(ht: &StaHtCap, v: &StaVhtCap, def: &ChanDef) -> StaBw {
         StaBw::Bw40
     } else {
         StaBw::Bw20
-    };
-    let chan = match def.width {
+    }
+}
+
+/// `ieee80211_chan_width_to_rx_bw`.
+pub const fn chan_width_rx_bw(width: Width) -> StaBw {
+    match width {
         Width::W20NoHt | Width::W20 => StaBw::Bw20,
         Width::W40 => StaBw::Bw40,
         Width::W80 => StaBw::Bw80,
-        Width::W80P80 => StaBw::Bw160,
-        Width::W160 => StaBw::Bw160,
-    };
-    cap.min(chan)
+        Width::W80P80 | Width::W160 => StaBw::Bw160,
+    }
+}
+
+/// `ieee80211_sta_cap_rx_bw` → `ieee80211_sta_cur_vht_bw` (min with the
+/// channel width).
+pub fn sta_bandwidth(ht: &StaHtCap, v: &StaVhtCap, def: &ChanDef) -> StaBw {
+    sta_cap_bw(ht, v).min(chan_width_rx_bw(def.width))
 }
 
 /// `ieee80211_sta_init_nss` (no HE / EHT, no op-mode notification).

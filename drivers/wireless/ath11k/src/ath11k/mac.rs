@@ -818,6 +818,12 @@ pub const WMI_VDEV_PREAMBLE_LONG: u32 = 1;
 pub const WMI_VDEV_PREAMBLE_SHORT: u32 = 2;
 /// `WMI_ROAM_REASON_BEACON_MISS`.
 pub const WMI_ROAM_REASON_BEACON_MISS: u32 = 2;
+/// `WLAN_CATEGORY_HT` / `WLAN_CATEGORY_VHT`.
+pub const WLAN_CATEGORY_HT: u8 = 7;
+pub const WLAN_CATEGORY_VHT: u8 = 21;
+/// `IEEE80211_RC_BW_CHANGED` / `IEEE80211_RC_NSS_CHANGED`.
+const RC_BW_CHANGED: u32 = 1 << 1;
+const RC_NSS_CHANGED: u32 = 1 << 4;
 /// `WMI_PEER_SET_DEFAULT_ROUTING` etc. live in `wmi::peer_param`.
 pub const RTS_THRESHOLD_OFF: u32 = u32::MAX;
 
@@ -1290,6 +1296,19 @@ pub struct Link {
     /// (`ieee80211_handle_pwr_constr`); `None` is
     /// `IEEE80211_UNSET_POWER_LEVEL`.
     pub ap_power_level: Option<i32>,
+    /// `ieee80211_sta_cap_rx_bw` of the AP at association.
+    pub sta_cap_bw: peer::StaBw,
+    /// `link_sta->cur_max_bandwidth` from Notify Channel Width / Operating
+    /// Mode Notification; `None` leaves the capability in force.
+    pub cur_max_bandwidth: Option<peer::StaBw>,
+    /// `link_sta->capa_nss` (the association-time RX NSS).
+    pub capa_nss: u8,
+    /// `link_sta->op_mode_nss` (`None` = 0, never notified).
+    pub op_mode_nss: Option<u8>,
+    /// `arsta->bw` / `arsta->bw_prev` (WMI_PEER_CHWIDTH_*), zero-initialised
+    /// like the kzalloc'ed `ath11k_sta`.
+    pub rc_bw: u32,
+    pub rc_bw_prev: u32,
     pub loss: Option<LinkLoss>,
     /// `ieee80211_mgd_assoc`'s `uapsd` / `wmm` decisions.
     pub wmm: bool,
@@ -1569,6 +1588,8 @@ struct Pending {
     /// associated beacon (`ieee80211_handle_bss_capability`), waiting for
     /// the deferred `ath11k_mac_bss_info_changed` writes.
     station_erp: (bool, bool, bool),
+    /// `IEEE80211_RC_*_CHANGED` bits waiting for `ath11k_sta_rc_update_wk`.
+    station_rc_changed: u32,
     /// Software CQM RSSI threshold crossings from associated-AP beacons.
     cqm_rssi: Vec<CqmRssiEvent>,
     /// Pdev-wide BSS channel-counter samples. The runtime drains these into
@@ -5575,6 +5596,191 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             self.bss_erp_changed(cts, slot, preamble).await;
         }
         self.station_txpower_deferred().await;
+        self.station_rc_update().await;
+    }
+
+    /// `ieee80211_rx_h_action` / `ieee80211_iface_process_skb` for the
+    /// AP's HT and VHT actions (net/mac80211/rx.c:3619-3742,
+    /// iface.c:1600-1650). The caller checked SA = BSSID and DA = us.
+    fn rc_action_rx(&mut self, f: &[u8]) {
+        const WLAN_HT_ACTION_NOTIFY_CHANWIDTH: u8 = 0;
+        const WLAN_VHT_ACTION_OPMODE_NOTIF: u8 = 2;
+        let category = f[frame::MGMT_HDR_LEN];
+        let Some(l) = self.link.as_mut().filter(|l| l.assoc) else {
+            return;
+        };
+        let changed = if category == WLAN_CATEGORY_HT {
+            // "reject HT action frames from stations not supporting HT or
+            // not HE Capable"; then action + chanwidth must be present.
+            if !l.sta.ht_cap.ht_supported && l.he.is_none()
+                || f.len() < frame::IEEE80211_MIN_ACTION_SIZE + 2
+            {
+                return;
+            }
+            // WLAN_HT_ACTION_SMPS is AP-only ("goto handled" for a
+            // station); other HT actions are invalid.
+            if f[frame::MGMT_HDR_LEN + 1] != WLAN_HT_ACTION_NOTIFY_CHANWIDTH {
+                return;
+            }
+            // The chanwidth byte: rx.c reads it within the 2-byte minimum
+            // only for SMPS; NOTIFY_CHANWIDTH's ht_notify_cw.chanwidth is
+            // the byte after the action code.
+            let Some(&chanwidth) = f.get(frame::MGMT_HDR_LEN + 2) else {
+                return;
+            };
+            // IEEE80211_HT_CHANWIDTH_20MHZ (0) / _ANY (1); "If it doesn't
+            // support 40 MHz it can't change ...".
+            if chanwidth > 1 || l.sta.ht_cap.cap & peer::ht::SUP_WIDTH_20_40 == 0 {
+                return;
+            }
+            // ieee80211_ht_handle_chanwidth_notif (ht.c:607-643).
+            l.cur_max_bandwidth = Some(if chanwidth == 0 {
+                peer::StaBw::Bw20
+            } else {
+                l.sta_cap_bw
+            });
+            Self::sta_recalc_bw(l)
+        } else {
+            // WLAN_CATEGORY_VHT: action code, then the operating mode.
+            if f.len() < frame::IEEE80211_MIN_ACTION_SIZE + 2
+                || f[frame::MGMT_HDR_LEN + 1] != WLAN_VHT_ACTION_OPMODE_NOTIF
+            {
+                return;
+            }
+            let Some(&opmode) = f.get(frame::MGMT_HDR_LEN + 2) else {
+                return;
+            };
+            Self::vht_handle_opmode(l, opmode)
+        };
+        self.pending.station_rc_changed |= changed;
+    }
+
+    /// `ieee80211_sta_cur_vht_bw` → `link_sta->pub->bandwidth`: the AP's
+    /// capability, `cur_max_bandwidth` and the operating channel width, and
+    /// `ath11k_mac_op_sta_rc_update`'s `IEEE80211_RC_BW_CHANGED` bookkeeping
+    /// (`arsta->bw_prev = arsta->bw; arsta->bw =
+    /// ath11k_mac_ieee80211_sta_bw_to_wmi`, mac.c:5238-5264, 5314-5352).
+    fn sta_recalc_bw(l: &mut Link) -> u32 {
+        let mut bw = l.sta_cap_bw.min(peer::chan_width_rx_bw(l.def.width));
+        if let Some(max) = l.cur_max_bandwidth {
+            bw = bw.min(max);
+        }
+        if l.sta.bandwidth == Some(bw) {
+            return 0;
+        }
+        l.sta.bandwidth = Some(bw);
+        l.rc_bw_prev = l.rc_bw;
+        // WMI_PEER_CHWIDTH_20MHZ / 40 / 80 / 160 (wmi.h:2195-2198).
+        l.rc_bw = match bw {
+            peer::StaBw::Bw20 => 0,
+            peer::StaBw::Bw40 => 1,
+            peer::StaBw::Bw80 => 2,
+            peer::StaBw::Bw160 => 3,
+        };
+        RC_BW_CHANGED
+    }
+
+    /// `__ieee80211_vht_handle_opmode` (net/mac80211/vht.c:647-720).
+    fn vht_handle_opmode(l: &mut Link, opmode: u8) -> u32 {
+        // IEEE80211_OPMODE_NOTIF_*.
+        const CHANWIDTH_MASK: u8 = 0x03;
+        const BW_160_80P80: u8 = 0x04;
+        const RX_NSS_MASK: u8 = 0x70;
+        const RX_NSS_TYPE_BF: u8 = 0x80;
+        // "ignore - no support for BF yet"
+        if opmode & RX_NSS_TYPE_BF != 0 {
+            return 0;
+        }
+        let mut changed = 0;
+        let nss = ((opmode & RX_NSS_MASK) >> 4) + 1;
+        // "Ignore NSS change to invalid %d" above capa_nss.
+        if l.op_mode_nss != Some(nss) && nss <= l.capa_nss {
+            l.op_mode_nss = Some(nss);
+            if nss != l.sta.rx_nss {
+                l.sta.rx_nss = nss;
+                changed |= RC_NSS_CHANGED;
+            }
+        }
+        l.cur_max_bandwidth = Some(match opmode & CHANWIDTH_MASK {
+            0 => peer::StaBw::Bw20,
+            1 => peer::StaBw::Bw40,
+            2 if opmode & BW_160_80P80 != 0 => peer::StaBw::Bw160,
+            2 => peer::StaBw::Bw80,
+            // IEEE80211_OPMODE_NOTIF_CHANWIDTH_160MHZ (legacy).
+            _ => peer::StaBw::Bw160,
+        });
+        changed | Self::sta_recalc_bw(l)
+    }
+
+    /// `ath11k_sta_rc_update_wk` (ath11k mac.c:4992-5100) for the BSS peer:
+    /// a bandwidth increase sends `WMI_PEER_PHYMODE` then `WMI_PEER_CHWIDTH`,
+    /// a decrease the reverse (a failed first command skips the rest, as
+    /// its `goto err_rc_bw_changed`); then `WMI_PEER_NSS` with
+    /// `max(1, rx_nss)` capped by the bitrate mask's `ath11k_mac_max_nss`.
+    async fn station_rc_update(&mut self) {
+        let changed = core::mem::take(&mut self.pending.station_rc_changed);
+        if changed == 0 {
+            return;
+        }
+        let Some(l) = self.link.clone().filter(|l| l.assoc && l.peer_created) else {
+            return;
+        };
+        let Some(vdev_id) = self.vif.as_ref().map(|v| v.vdev_id) else {
+            return;
+        };
+        let addr = l.bss.bssid;
+        if changed & RC_BW_CHANGED != 0 {
+            // ath11k_peer_assoc_h_phymode with the updated bandwidth.
+            let phymode = peer::peer_assoc_prepare(&peer::PeerAssocInput {
+                he: l.he.as_ref(),
+                vdev_id,
+                aid: self.vif.as_ref().map_or(0, |v| v.aid),
+                assoc_capability: l.assoc_capability,
+                listen_interval: self.cfg.listen_interval as u32,
+                nss_ratio_info: self.caps.pdev.nss_ratio_info,
+                def: l.def,
+                sta: &l.sta,
+                rsn: l.rsn.is_some(),
+                wpa: false,
+            })
+            .peer_phymode;
+            let order = if l.rc_bw > l.rc_bw_prev {
+                [
+                    (peer_param::PHYMODE, phymode),
+                    (peer_param::CHWIDTH, l.rc_bw),
+                ]
+            } else {
+                [
+                    (peer_param::CHWIDTH, l.rc_bw),
+                    (peer_param::PHYMODE, phymode),
+                ]
+            };
+            for (i, (param, value)) in order.into_iter().enumerate() {
+                let c = peer_set_param_cmd(&addr, vdev_id, param, value);
+                let sent = self
+                    .cmd(c, step::PEER_ASSOC, 0x100 | param, "sta rc update")
+                    .await;
+                if sent.is_err() && i == 0 {
+                    return;
+                }
+            }
+        }
+        if changed & RC_NSS_CHANGED != 0 {
+            let selection = self.bitrate_mask.band(nl80211_band(l.def.band));
+            let mut nss = (l.sta.rx_nss as u32).max(1);
+            if let Some(max) = peer::tx_bitrate_max_nss(selection) {
+                nss = nss.min(max);
+            }
+            let c = peer_set_param_cmd(&addr, vdev_id, peer_param::NSS, nss);
+            let _ = self
+                .cmd(
+                    c,
+                    step::PEER_ASSOC,
+                    0x100 | peer_param::NSS,
+                    "sta rc update nss",
+                )
+                .await;
+        }
     }
 
     /// `BSS_CHANGED_TXPOWER` after `ieee80211_handle_pwr_constr` changed the
@@ -9833,6 +10039,15 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                                         erp_changed.2 = true;
                                     }
                                 }
+                                // ieee80211_rx_mgmt_beacon: "if
+                                // (elems->opmode_notif)
+                                // ieee80211_vht_handle_opmode" (mlme.c).
+                                if let Some(&opmode) = frame::find_elem(b.ies, eid::OPMODE_NOTIF)
+                                    .and_then(|d| d.first())
+                                {
+                                    self.pending.station_rc_changed |=
+                                        Self::vht_handle_opmode(l, opmode);
+                                }
                                 // ieee80211_rx_mgmt_beacon →
                                 // ieee80211_handle_pwr_constr on the
                                 // operating channel; no advertised level
@@ -9938,6 +10153,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     } else {
                         self.queue_channel_switch(&ies, false);
                     }
+                    return;
+                }
+                if matches!(f[frame::MGMT_HDR_LEN], WLAN_CATEGORY_HT | WLAN_CATEGORY_VHT) {
+                    self.rc_action_rx(f);
                     return;
                 }
                 if f[frame::MGMT_HDR_LEN] == frame::WLAN_CATEGORY_SPECTRUM_MGMT
@@ -11027,6 +11246,12 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             conn_loss_deadline: None,
             connection_poll: false,
             ap_power_level: None,
+            sta_cap_bw: peer::StaBw::Bw20,
+            cur_max_bandwidth: None,
+            capa_nss: 0,
+            op_mode_nss: None,
+            rc_bw: 0,
+            rc_bw_prev: 0,
             loss: None,
             wmm: ies.wmm_used,
             wmm_last_param_set: None,
@@ -11053,6 +11278,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.pending.first_beacon_dtim = None;
         self.pending.station_erp = (false, false, false);
         self.pending.station_txpower = false;
+        self.pending.station_rc_changed = 0;
         // ── ieee80211_prep_connection ──
         // ieee80211_link_use_channel → ath11k_mac_op_assign_vif_chanctx
         self.vif.as_mut().unwrap().chanctx = Some(def);
@@ -12000,6 +12226,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
         sta.bandwidth = Some(peer::sta_bandwidth(&sta.ht_cap, &sta.vht_cap, &l.def));
         sta.rx_nss = peer::sta_rx_nss(&sta.ht_cap, &sta.vht_cap);
+        let mut sta_cap_bw = peer::sta_cap_bw(&sta.ht_cap, &sta.vht_cap);
         // ieee80211_assoc_config_link: ieee80211_he_cap_ie_to_sta_he_cap
         // when the response has HE operation + capabilities.
         let mut ap_he = None;
@@ -12031,6 +12258,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             };
             sta.bandwidth = Some(cap_bw.min(chan_bw));
             sta.rx_nss = sta.rx_nss.max(he::he_rx_nss(&cap)).max(1);
+            sta_cap_bw = cap_bw;
             ap_he = Some(peer::ApHe {
                 cap,
                 oper_params: o.params,
@@ -12044,6 +12272,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         {
             let lk = self.link.as_mut().unwrap();
             lk.sta = sta;
+            lk.sta_cap_bw = sta_cap_bw;
+            lk.capa_nss = sta.rx_nss;
             lk.he = ap_he.clone();
             lk.assoc = true;
             lk.basic_rates = if basic != 0 { basic } else { lk.basic_rates };

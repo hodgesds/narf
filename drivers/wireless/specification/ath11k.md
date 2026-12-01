@@ -967,6 +967,15 @@ Each associated beacon also re-runs `ieee80211_handle_bss_capability`
 (ERP Use_Protection / Barker_Preamble, Short Preamble / Short Slot
 capability), so a changed value re-programs `WMI_VDEV_PARAM_PROTECTION_MODE`,
 `SLOT_TIME` and `PREAMBLE` in ath11k's order.
+The AP's HT Notify Channel Width and VHT Operating Mode Notification
+actions, and the Operating Mode Notification element in its beacons,
+update the AP station's bandwidth (`ieee80211_sta_cur_vht_bw`: capability,
+`cur_max_bandwidth`, channel width) and RX NSS (bounded by the
+association-time NSS) and run `ath11k_sta_rc_update_wk`'s
+`WMI_PEER_PHYMODE` / `WMI_PEER_CHWIDTH` (widening: PHYMODE first) and
+`WMI_PEER_NSS` writes. SM-PS actions are AP-only in mac80211 and ignored.
+Not ported yet: `ieee80211_config_bw`, i.e. following a change of the AP's
+HT/VHT/HE operation width in beacons with a channel-context change.
 Station TX power follows `__ieee80211_recalc_txpower`: the operating
 channel's maximum, capped by the AP level `ieee80211_handle_pwr_constr`
 derives from each associated beacon (Country-element channel power minus
