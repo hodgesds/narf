@@ -173,6 +173,11 @@ pub fn attr_u32(req: &[u8], attr: (usize, usize)) -> u32 {
     read_u32(req, attr.0)
 }
 
+/// `nla_data` / `nla_len` of a parsed attribute.
+fn attr_payload(req: &[u8], attr: (usize, usize)) -> &[u8] {
+    req.get(attr.0..attr.0 + attr.1).unwrap_or(&[])
+}
+
 /// `validate_nla`.
 fn validate_nla(
     req: &[u8],
@@ -829,6 +834,7 @@ fn valid_dump_ifinfo_req(d: &mut Dump<'_>) -> Result<Tb, i32> {
 fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
     let mut flags = 0;
     let mut master_idx = 0i32;
+    let mut kind_ops: Option<&'static str> = None;
     match valid_dump_ifinfo_req(d) {
         Err(err) if d.strict => return Err(err),
         Err(_) => {} // non-strict: `goto walk_entries`
@@ -844,9 +850,16 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
                     }
                     IFLA_EXT_MASK => {}
                     IFLA_MASTER => master_idx = attr_u32(d.req, attr) as i32,
-                    // `linkinfo_to_kind_ops`: NARF registers no rtnl_link_ops
-                    // kinds, so the lookup never yields a kind filter.
-                    IFLA_LINKINFO => {}
+                    // `linkinfo_to_kind_ops`: a registered kind filters the
+                    // dump to its devices; an unknown one does not filter.
+                    IFLA_LINKINFO => {
+                        let raw = attr_payload(d.req, attr);
+                        kind_ops = super::link_ops::parse_linkinfo(raw)
+                            .ok()
+                            .and_then(|(kind, _)| kind)
+                            .and_then(super::link_ops::rtnl_link_ops_get)
+                            .map(|ops| ops.kind);
+                    }
                     _ => {
                         if d.strict {
                             d.extack.set("Unsupported attribute in link dump request");
@@ -855,7 +868,7 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
                     }
                 }
             }
-            if master_idx != 0 {
+            if master_idx != 0 || kind_ops.is_some() {
                 flags |= NLM_F_DUMP_FILTERED;
             }
         }
@@ -865,6 +878,10 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
         // `link_master_filtered`: no NARF device has a master, so only the
         // "no master" selector (-1) matches.
         if master_idx != 0 && master_idx != -1 {
+            continue;
+        }
+        // `link_kind_filtered`.
+        if kind_ops.is_some_and(|kind| link.kind != Some(kind)) {
             continue;
         }
         d.push(build_newlink(link, d.seq, 0), flags);

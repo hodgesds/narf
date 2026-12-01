@@ -1092,6 +1092,16 @@ pub trait IoctlContext: Sync {
         Err(FsError::Unsupported)
     }
     fn nonblocking(&self) -> bool;
+    /// Linux `file->f_mode & FMODE_WRITE` for the descriptor the ioctl
+    /// arrived on (e.g. `ptp_ioctl` refuses EXTTS / PEROUT / PPS / pin
+    /// changes on a read-only fd with -EACCES). Fail-closed default.
+    fn writable(&self) -> bool {
+        false
+    }
+    /// Linux `capable(cap)` for the calling task. Fail-closed default.
+    fn capable(&self, _cap: u32) -> bool {
+        false
+    }
     /// GUP-style lifetime holds on `pages` resident pages from `address` in
     /// the calling process: every page is faulted in and, when `writable`,
     /// its private COW copy is resolved first, so the pins name the frames
@@ -1355,6 +1365,12 @@ pub struct ReadOptions {
 pub trait FileOps: Send + Sync {
     /// Retained PHC identity for dynamic clock fds; ordinary files have none.
     fn hardware_clock(&self) -> Option<Arc<dyn narf_time::phc::HardwareClock>> {
+        None
+    }
+    /// The registered PHC behind a dynamic clock fd with its registry
+    /// state (Linux `struct ptp_clock`: the dialed frequency
+    /// `clock_adjtime` reads back). `None` for every other file.
+    fn ptp_clock(&self) -> Option<narf_time::phc::ClockHandle> {
         None
     }
     /// Read up to `buf.len()` bytes starting at `offset`. Short reads

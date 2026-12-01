@@ -47,6 +47,23 @@ existing behavior and reject unsupported GAS geometry.
 The `kernel-test` feature supplies scoped RAM/W1C register fixtures. These
 install no SCI, firmware route or Power grant and are absent from production.
 
+ACPI device wakeup (`narf_power::acpi_device_pm`) uses ACPICA's reference
+model on the same slots: `acpi_enable_gpe(number)` / `acpi_disable_gpe(number)`
+keep a runtime reference count (`runtime_count`, at most 255; `Busy` is
+`AE_LIMIT`, `Stale` a disable with no reference); the first reference clears a
+stale status of a GPE that was off and sets its enable bit, the last clears it
+unless a runtime enable or a lease still needs it. `acpi_set_gpe_wake_mask`
+sets `enable_for_wake`. A lease is both a runtime and a wake enable; a lease
+release keeps the bit while a reference is held. `disable_all_gpes`
+(`acpi_hw_disable_all_gpes`: every enable byte 0, every status byte cleared),
+`enable_all_wakeup_gpes` (wake mask only), `enable_all_runtime_gpes` and
+`clear_all_gpe_status` rewrite whole blocks from the slots. `runtime_refs` and
+`in_wake_mask` report a slot. `acpi_hw_legacy_sleep(slp_typ_a, slp_typ_b)`
+(x86_64, unsafe: `_PTS` ran) clears WAK_STS, disables every GPE, clears all
+ACPI status (`clear_acpi_status`: PM1 `PM1_STS_ALL_FIXED` and every GPE),
+enables the wake GPEs only, then writes PM1 control twice (SLP_TYP, then
+SLP_TYP | SLP_EN), as ACPICA does before a sleep state.
+
 ## 4. Invariants
 
 One wake lease owns a GPE at a time. Register read/modify/write preserves

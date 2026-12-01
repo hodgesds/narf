@@ -44,7 +44,14 @@ pub mod domain;
 pub mod elf;
 pub mod got;
 pub mod kabi;
+pub mod kabi_ctl;
+pub mod kabi_data;
+pub mod kabi_data_rx;
+pub mod kabi_data_xdp;
+pub mod kabi_macsec;
+pub mod kabi_net;
 pub mod kabi_platform;
+pub mod kabi_ptp;
 pub mod lifecycle;
 pub mod loader;
 pub mod manifest;
@@ -219,6 +226,9 @@ fn module_tx_call_gate(
         narf_bus::ModuleTxCallback::WithDevice(callback) => {
             callback(token, frame.as_ptr(), frame.len())
         }
+        narf_bus::ModuleTxCallback::WithMeta(callback, meta) => {
+            callback(token, frame.as_ptr(), frame.len(), meta)
+        }
     })
 }
 
@@ -243,6 +253,7 @@ fn install_bus_call_gate() {
     narf_bus::set_module_tx_call_gate(module_tx_call_gate);
     narf_bus::set_module_wireless_event_call_gate(module_wireless_event_call_gate);
     narf_bus::set_module_context_retired_hook(module_context_retired);
+    narf_bus::driver_match::set_module_shutdown_hook(kabi_ctl::module_shutdown);
 }
 
 /// A module device context (bus or USB) went away: retire every sink tied
@@ -250,6 +261,11 @@ fn install_bus_call_gate() {
 fn module_context_retired(owner: u64, token: u64) {
     module_block::retire_token(owner, token);
     usb_wifi::retire_token(owner, token);
+    kabi_net::retire_token(owner, token);
+    kabi_ctl::retire_token(owner, token);
+    kabi_ptp::retire_token(owner, token);
+    kabi_macsec::retire_token(owner, token);
+    kabi_data::retire_token(owner, token);
 }
 
 /// Per-name registry of loaded modules. Acts as the single source

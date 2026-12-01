@@ -28,6 +28,7 @@ impl AsyncSystemPm for TargetDriver {
                     SystemSleepState::S0Idle => 1,
                     SystemSleepState::S3 => 3,
                     SystemSleepState::S4 => 4,
+                    SystemSleepState::S5 => 5,
                 },
                 Ordering::Release,
             );
@@ -111,6 +112,7 @@ fn actual_sleep_target_preserves_prepare_resume_order_and_legacy_callbacks() -> 
             SystemSleepState::S0Idle => 1,
             SystemSleepState::S3 => 3,
             SystemSleepState::S4 => 4,
+            SystemSleepState::S5 => 5,
         };
         if !transition.succeeded()
             || observed.load(Ordering::Acquire) != expected_target

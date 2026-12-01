@@ -48,6 +48,7 @@ const TPACKET_V3: i32 = 2;
 pub const TP_STATUS_USER: u32 = 1 << 0;
 pub const TP_STATUS_VLAN_VALID: u32 = 1 << 4;
 pub const TP_STATUS_VLAN_TPID_VALID: u32 = 1 << 6;
+pub const TP_STATUS_CSUM_VALID: u32 = 1 << 7;
 
 /// `sizeof(struct packet_mreq)` and `sizeof(struct packet_mreq_max)`.
 const PACKET_MREQ_LEN: usize = 16;
@@ -178,17 +179,15 @@ impl SocketFile {
                     raw.extend_from_slice(&a.body);
                     raw
                 });
-                let (timestamp, prio) = {
+                let (tsflags, prio) = {
                     let opts = self.options.lock();
-                    (opts.timestamping_flags & 1 != 0, opts.ext.priority)
+                    (opts.timestamping_flags, opts.ext.priority)
                 };
                 let txtime = self.take_send_txtime();
-                let queue = if (timestamp || txtime.is_some()) && prio != 0 {
-                    u16::try_from(prio).ok()
-                } else {
-                    None
-                };
-                match sock.sendmsg_timed(buf, name.as_deref(), timestamp, txtime, queue) {
+                // `packet_snd`: `sock_tx_timestamp` from the socket's
+                // `SO_TIMESTAMPING` flags, `skb->priority = sockc.priority`
+                // on every frame.
+                match sock.sendmsg_tsflags(buf, name.as_deref(), tsflags, txtime, prio) {
                     Ok(n) => SocketOpResult::Ok(n as u64),
                     Err(e) => sock_err(e),
                 }
@@ -223,6 +222,10 @@ impl SocketFile {
         buf[..copied].copy_from_slice(&record.data[..copied]);
         let auxdata = (flags & MSG_ERRQUEUE == 0 && sock.with_opts(|o| o.auxdata)).then(|| {
             let mut status = TP_STATUS_USER;
+            // `packet_recvmsg`: a received skb with `CHECKSUM_UNNECESSARY`.
+            if record.csum_valid {
+                status |= TP_STATUS_CSUM_VALID;
+            }
             let (tci, tpid) = match record.vlan {
                 Some(v) => {
                     status |= TP_STATUS_VLAN_VALID | TP_STATUS_VLAN_TPID_VALID;
@@ -333,15 +336,75 @@ impl SocketFile {
                 }
             }
             // LINUX-GAP: PACKET_RX_RING / PACKET_TX_RING (PACKET_MMAP,
-            // `packet_set_ring`) and PACKET_FANOUT / PACKET_FANOUT_DATA
-            // (`fanout_add`) are not implemented. Refused with -ENOPROTOOPT,
-            // what a kernel without the option answers, so a caller such as
-            // libpcap falls back or fails visibly instead of waiting on a ring
-            // that is never filled. Docs: packet(7), Documentation/networking/
-            // packet_mmap.rst.
-            PACKET_RX_RING | PACKET_TX_RING | PACKET_FANOUT | PACKET_FANOUT_DATA => {
-                SocketOpResult::Err(SockError::NoProtoOpt)
+            // `packet_set_ring`) are not implemented. Refused with
+            // -ENOPROTOOPT, what a kernel without the option answers, so a
+            // caller such as libpcap falls back or fails visibly instead of
+            // waiting on a ring that is never filled. Docs: packet(7),
+            // Documentation/networking/packet_mmap.rst.
+            PACKET_RX_RING | PACKET_TX_RING => SocketOpResult::Err(SockError::NoProtoOpt),
+            // `fanout_add`: an int (`id | type_flags << 16`) or a `struct
+            // fanout_args { u16 id; u16 type_flags; u32 max_num_members; }`.
+            PACKET_FANOUT => {
+                if value.len() != 4 && value.len() != 8 {
+                    return SocketOpResult::Err(SockError::InvalidArg);
+                }
+                let id = u16::from_ne_bytes([value[0], value[1]]);
+                let type_flags = u16::from_ne_bytes([value[2], value[3]]);
+                let max = if value.len() == 8 {
+                    u32::from_ne_bytes([value[4], value[5], value[6], value[7]])
+                } else {
+                    0
+                };
+                match sock.fanout_add(type_flags, id, max) {
+                    Ok(()) => SocketOpResult::Ok(0),
+                    Err(e) => sock_err(e),
+                }
             }
+            // `fanout_set_data`: `-EINVAL` without a group or for a mode
+            // without data.
+            PACKET_FANOUT_DATA => match sock.fanout_kind() {
+                Some(packet::PACKET_FANOUT_CBPF) => {
+                    // `fanout_set_data_cbpf`: SOCK_FILTER_LOCKED, then
+                    // `copy_bpf_fprog_from_user` + `bpf_prog_create_from_user`.
+                    if self.options.lock().ext.filter_locked {
+                        return SocketOpResult::Err(SockError::Stack(1));
+                    }
+                    if value.len() != 16 {
+                        return SocketOpResult::Err(SockError::InvalidArg);
+                    }
+                    let count = usize::from(u16::from_ne_bytes([value[0], value[1]]));
+                    if count == 0 || count > 4096 {
+                        return SocketOpResult::Err(SockError::InvalidArg);
+                    }
+                    let filter_ptr = u64::from_ne_bytes(value[8..16].try_into().unwrap_or([0; 8]));
+                    let mut program = alloc::vec![0u8; count * 8];
+                    // SAFETY: `filter_ptr` came from the userspace sock_fprog;
+                    // the guarded copy maps a bad pointer to EFAULT.
+                    if unsafe { crate::handlers::copy_from_user(&mut program, filter_ptr) }.is_err()
+                    {
+                        return SocketOpResult::Err(SockError::Stack(crate::errno::EFAULT as i32));
+                    }
+                    let Some(prog) = narf_net::cbpf::Program::from_bytes(&program) else {
+                        return SocketOpResult::Err(SockError::InvalidArg);
+                    };
+                    match sock.fanout_set_data_cbpf(alloc::sync::Arc::new(prog)) {
+                        Ok(()) => SocketOpResult::Ok(0),
+                        Err(e) => sock_err(e),
+                    }
+                }
+                Some(packet::PACKET_FANOUT_EBPF) => {
+                    // `fanout_set_data_ebpf`. LINUX-GAP: NARF has no
+                    // BPF_PROG_TYPE_SOCKET_FILTER programs, so no fd can name
+                    // one and `bpf_prog_get_type` fails as for a program of
+                    // another type (-EINVAL; a closed fd's -EBADF is not told
+                    // apart).
+                    if self.options.lock().ext.filter_locked {
+                        return SocketOpResult::Err(SockError::Stack(1));
+                    }
+                    SocketOpResult::Err(SockError::InvalidArg)
+                }
+                _ => SocketOpResult::Err(SockError::InvalidArg),
+            },
             PACKET_COPY_THRESH => match int_exact(value) {
                 Ok(v) => set(&|o| o.copy_thresh = v),
                 Err(e) => SocketOpResult::Err(e),
@@ -365,8 +428,8 @@ impl SocketFile {
                 Err(e) => SocketOpResult::Err(e),
             },
             PACKET_ORIGDEV => match int_at_least(value) {
-                // NARF has no stacked devices (bonding, team, VLAN), so the
-                // original device is always the receiving one.
+                // `sll_ifindex` is then `orig_dev` (the real device under a
+                // VLAN device) rather than `skb->dev`.
                 Ok(v) => set(&|o| o.origdev = v != 0),
                 Err(e) => SocketOpResult::Err(e),
             },
@@ -478,12 +541,21 @@ impl SocketFile {
             PACKET_RESERVE => put_int(buf, opts.tp_reserve as i32),
             PACKET_LOSS => put_int(buf, i32::from(opts.tp_loss)),
             PACKET_TIMESTAMP => put_int(buf, opts.tp_tstamp),
-            // A socket can never join a fanout group (setsockopt LINUX-GAP),
-            // so it reports none.
-            PACKET_FANOUT => put_int(buf, 0),
+            // `id | type << 16 | flags << 24`, 0 without a group.
+            PACKET_FANOUT => put_int(buf, sock.fanout_info() as i32),
             PACKET_IGNORE_OUTGOING => put_int(buf, i32::from(opts.ignore_outgoing)),
-            // `if (!po->rollover) return -EINVAL;` — no fanout, no rollover.
-            PACKET_ROLLOVER_STATS => SocketOpResult::Err(SockError::InvalidArg),
+            // `struct tpacket_rollover_stats { u64 tp_all, tp_huge,
+            // tp_failed; }`; `if (!po->rollover) return -EINVAL;`.
+            PACKET_ROLLOVER_STATS => match sock.rollover_stats() {
+                Ok((all, huge, failed)) => {
+                    let mut v = [0u8; 24];
+                    v[0..8].copy_from_slice(&all.to_ne_bytes());
+                    v[8..16].copy_from_slice(&huge.to_ne_bytes());
+                    v[16..24].copy_from_slice(&failed.to_ne_bytes());
+                    put_bytes(buf, &v)
+                }
+                Err(e) => sock_err(e),
+            },
             PACKET_TX_HAS_OFF => put_int(buf, i32::from(opts.tx_has_off)),
             PACKET_QDISC_BYPASS => put_int(buf, i32::from(opts.qdisc_bypass)),
             _ => SocketOpResult::Err(SockError::NoProtoOpt),

@@ -100,6 +100,9 @@ pub enum LinkError {
     NoAtomicReplace,
     /// The hook refused for a reason with no more specific variant.
     Refused,
+    /// The interface's driver refused the XDP program with this errno
+    /// (`ndo_bpf` `XDP_SETUP_PROG`, returned as-is by `dev_xdp_attach`).
+    Driver(i32),
 }
 
 /// The capabilities a link needs for the whole of its life.
@@ -240,6 +243,9 @@ impl From<ClassifyError> for LinkError {
             ClassifyError::CapRevoked => LinkError::AuthorityRevoked,
             ClassifyError::WrongContext => LinkError::ContextMismatch,
             ClassifyError::AlreadyAttached => LinkError::Busy,
+            ClassifyError::Device(errno) => LinkError::Driver(errno),
+            // `dev_xdp_attach`'s own refusals carry Linux's errno.
+            ClassifyError::Attach { errno, .. } => LinkError::Driver(errno),
             // `WrongCapKind` cannot arise from this module — every call site
             // passes a `Cap<BpfAttach, _>`, and the kind is part of that type.
             // It still needs an arm, and lumping it with the rest is right:
@@ -272,7 +278,7 @@ pub fn prog_attach(
     if !claim(target, Owner::Prog, prog.id) {
         return Err(LinkError::Busy);
     }
-    if let Err(e) = do_attach(&caps, target, prog) {
+    if let Err(e) = do_attach(&caps, target, prog, None) {
         release_claim(target, Owner::Prog);
         return Err(e);
     }
@@ -302,31 +308,52 @@ pub fn prog_detach(caps: LinkCaps, target: &LinkTarget) -> Result<(), LinkError>
             LinkError::NotAttached
         });
     }
-    let r = do_detach(&caps, target);
+    let r = do_detach(&caps, target, None);
     finish_unclaim(target);
     r
 }
 
-fn do_attach(caps: &LinkCaps, target: &LinkTarget, prog: Arc<BpfProg>) -> Result<(), LinkError> {
+/// A BPF link's identity on an XDP target: its id and `XDP_FLAGS_*`
+/// (`bpf_xdp_link`); `None` for a bare `BPF_PROG_ATTACH`.
+type XdpLinkOf = Option<(u32, u32)>;
+
+fn do_attach(
+    caps: &LinkCaps,
+    target: &LinkTarget,
+    prog: Arc<BpfProg>,
+    link: XdpLinkOf,
+) -> Result<(), LinkError> {
     match target {
         LinkTarget::Probe(id) => {
             crate::attach::attach_probe(caps.attach, caps.probe_install, *id, prog)
                 .map_err(LinkError::from)
         }
-        LinkTarget::Xdp(iface) => {
-            crate::attach_xdp::attach(caps.attach, iface.clone(), prog).map_err(LinkError::from)
-        }
+        LinkTarget::Xdp(iface) => match link {
+            // bpf_xdp_link_attach → dev_xdp_attach_link.
+            Some((id, flags)) => {
+                crate::attach_xdp::attach_link(caps.attach, iface, id, prog, flags)
+                    .map_err(LinkError::from)
+            }
+            None => {
+                crate::attach_xdp::attach(caps.attach, iface.clone(), prog).map_err(LinkError::from)
+            }
+        },
     }
 }
 
-fn do_detach(caps: &LinkCaps, target: &LinkTarget) -> Result<(), LinkError> {
+fn do_detach(caps: &LinkCaps, target: &LinkTarget, link: XdpLinkOf) -> Result<(), LinkError> {
     match target {
         LinkTarget::Probe(id) => {
             crate::attach::detach_probe(caps.probe_install, *id).map_err(LinkError::from)
         }
-        LinkTarget::Xdp(iface) => crate::attach_xdp::detach(caps.attach, iface)
-            .map(|_| ())
-            .map_err(LinkError::from),
+        LinkTarget::Xdp(iface) => match link {
+            // bpf_xdp_link_release → dev_xdp_detach_link.
+            Some((id, flags)) => crate::attach_xdp::detach_link(caps.attach, iface, id, flags)
+                .map_err(LinkError::from),
+            None => crate::attach_xdp::detach(caps.attach, iface)
+                .map(|_| ())
+                .map_err(LinkError::from),
+        },
     }
 }
 
@@ -349,6 +376,9 @@ pub struct BpfLink {
     target: LinkTarget,
     metadata: LinkMetadata,
     caps: LinkCaps,
+    /// `bpf_xdp_link->flags`: the `XDP_FLAGS_*` mode bits an XDP link was
+    /// created with (`link_create.flags`); 0 for any other link.
+    xdp_flags: u32,
     /// The attached program, and the "still attached" flag in one: `take()`ing
     /// it under the lock is the single point that decides which caller performs
     /// the detach, so a concurrent `BPF_LINK_DETACH` and `close(2)` cannot both
@@ -369,7 +399,41 @@ impl BpfLink {
         target: LinkTarget,
         prog: Arc<BpfProg>,
     ) -> Result<Arc<Self>, LinkError> {
-        Self::create_inner(caps, target, LinkMetadata::Standard, prog)
+        Self::create_inner(caps, target, LinkMetadata::Standard, prog, 0)
+    }
+
+    /// [`Self::create`] for an XDP target with the link's `XDP_FLAGS_*`
+    /// (`bpf_xdp_link_attach`: `link->flags = attr->link_create.flags`,
+    /// which `dev_xdp_attach` restricts to the mode bits).
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Self::create`], plus `dev_xdp_attach`'s
+    /// refusals as [`LinkError::Driver`].
+    pub fn create_xdp(
+        caps: LinkCaps,
+        iface: String,
+        prog: Arc<BpfProg>,
+        flags: u32,
+    ) -> Result<Arc<Self>, LinkError> {
+        Self::create_inner(
+            caps,
+            LinkTarget::Xdp(iface),
+            LinkMetadata::Standard,
+            prog,
+            flags,
+        )
+    }
+
+    /// `bpf_xdp_link->flags` (0 for a non-XDP link).
+    #[must_use]
+    pub fn xdp_flags(&self) -> u32 {
+        self.xdp_flags
+    }
+
+    /// This link as `do_attach` / `do_detach` name it on an XDP target.
+    fn xdp_link(&self) -> XdpLinkOf {
+        Some((self.id, self.xdp_flags))
     }
 
     /// Attach `prog` to a registered raw tracepoint and retain its Linux-visible
@@ -393,6 +457,7 @@ impl BpfLink {
             LinkTarget::Probe(probe_id),
             LinkMetadata::RawTracepoint { name, cookie },
             prog,
+            0,
         )
     }
 
@@ -401,6 +466,7 @@ impl BpfLink {
         target: LinkTarget,
         metadata: LinkMetadata,
         prog: Arc<BpfProg>,
+        xdp_flags: u32,
     ) -> Result<Arc<Self>, LinkError> {
         // Checked here as well as inside the attach adapters: the claim below
         // must not be taken (and then have to be unwound) on behalf of an
@@ -412,7 +478,7 @@ impl BpfLink {
         if !claim(&target, Owner::Link(id), prog.id) {
             return Err(LinkError::Busy);
         }
-        if let Err(e) = do_attach(&caps, &target, Arc::clone(&prog)) {
+        if let Err(e) = do_attach(&caps, &target, Arc::clone(&prog), Some((id, xdp_flags))) {
             release_claim(&target, Owner::Link(id));
             return Err(e);
         }
@@ -421,6 +487,7 @@ impl BpfLink {
             target,
             metadata,
             caps,
+            xdp_flags,
             prog: IrqSafeSpinLock::new(Some(prog)),
         });
         // Registered only once the attach has actually happened, and only from
@@ -488,13 +555,15 @@ impl BpfLink {
         // The claim is *marked*, not dropped, so the target stays unclaimable
         // for the whole tear-down — see [`OWNERS`] for the fail-open XDP race
         // that releasing it here opened. Released after `do_detach` regardless
-        // of the result: on `AuthorityRevoked` the hook stays installed, but
-        // `install_xdp` replaces rather than refuses, so a later attach both
-        // reclaims the target and drops the stranded program. Holding the claim
-        // instead would strand it permanently, since `self.prog` is already
-        // taken and a second `detach` now reports `NotAttached`.
+        // of the result: on `AuthorityRevoked` the hook stays installed. A
+        // probe or plain XDP program is replaced by a later attach; an XDP
+        // *link's* slot refuses replacement (`dev_xdp_attach`: "Can't replace
+        // active BPF XDP link", -EBUSY) until the device unregisters
+        // (`dev_xdp_uninstall`). Holding the claim instead would strand the
+        // target in `bpf(2)` too, since `self.prog` is already taken and a
+        // second `detach` now reports `NotAttached`.
         let held = begin_unclaim(&self.target, Owner::Link(self.id));
-        let r = do_detach(&self.caps, &self.target);
+        let r = do_detach(&self.caps, &self.target, self.xdp_link());
         if held {
             finish_unclaim(&self.target);
         }
@@ -538,7 +607,8 @@ impl BpfLink {
                 return Err(LinkError::ProgMismatch);
             }
         }
-        crate::attach_xdp::attach(self.caps.attach, iface.clone(), Arc::clone(&new_prog))?;
+        // bpf_xdp_link_update: the link's slot takes the new program.
+        crate::attach_xdp::update_link(self.caps.attach, iface, self.id, Arc::clone(&new_prog))?;
         // Keep `BPF_PROG_QUERY` naming the program now on the hook.
         set_attached_prog_id(&self.target, new_prog.id);
         let old = slot.replace(new_prog);

@@ -1,0 +1,362 @@
+//! Device wakeup flags: Linux `drivers/base/power/wakeup.c`
+//! (`device_set_wakeup_capable`, `device_wakeup_enable`,
+//! `device_wakeup_disable`, `device_set_wakeup_enable`) and
+//! `include/linux/pm_wakeup.h` (`device_can_wakeup`, `device_may_wakeup`,
+//! `device_init_wakeup`).
+//!
+//! Per bus device (keyed by [`BusAddr`]) this keeps Linux's
+//! `dev->power.can_wakeup` and the attached wakeup source
+//! (`dev->power.wakeup`) with its statistics ([`WakeupStats`],
+//! [`pm_wakeup_event`]), and serves the device's `power/wakeup*` sysfs
+//! attributes ([`wakeup_show`], [`wakeup_store`], `dpm_sysfs_wakeup_change`
+//! through [`set_sysfs_hook`]). There is no `/sys/class/wakeup` class.
+//! The PCI core sets `can_wakeup` from the PM capability
+//! ([`crate::pci::pme::pm_init`]); a driver's ethtool WoL op enables it
+//! (`aq_ethtool_set_wol` → `device_set_wakeup_enable`); the PCI PM layer
+//! reads [`device_may_wakeup`] when it chooses the sleep state and arms
+//! PME (`pci_prepare_to_sleep`, `pci_enable_wake`).
+//!
+//! Changing a flag needs the device's current `Cap<BusDeviceCap, Write>`
+//! (the same caller-ownership contract as config space, `bus/` §3.4);
+//! reading one needs nothing.
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+
+use narf_capabilities::{Cap, Write};
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::addr::BusAddr;
+use crate::device::BusDevice;
+use crate::registry::BusDeviceCap;
+
+/// Errors of the wakeup-enable calls, with Linux's errno.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum WakeupError {
+    /// `-EINVAL`: the device is not wakeup-capable.
+    NotCapable,
+    /// `-EEXIST`: a wakeup source is already attached
+    /// (`device_wakeup_attach`).
+    Exists,
+    /// The device capability was revoked.
+    AuthorityRevoked,
+}
+
+impl WakeupError {
+    /// The positive errno Linux returns.
+    pub const fn errno(self) -> i32 {
+        match self {
+            WakeupError::NotCapable => 22,
+            WakeupError::Exists => 17,
+            WakeupError::AuthorityRevoked => 1,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct Flags {
+    can_wakeup: bool,
+    wakeup: bool,
+    /// The attached source's statistics (reset with the source).
+    stats: WakeupStats,
+}
+
+static TABLE: IrqSafeSpinLock<Vec<(BusAddr, Flags)>> = IrqSafeSpinLock::new(Vec::new());
+
+fn flags(device: &BusDevice) -> Flags {
+    TABLE
+        .lock()
+        .iter()
+        .find(|(addr, _)| *addr == device.addr)
+        .map(|(_, f)| *f)
+        .unwrap_or_default()
+}
+
+/// Apply `f` to `device`'s flags; an entry with both flags clear is
+/// dropped, so a device that never became capable leaves no entry.
+fn update<R>(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    f: impl FnOnce(&mut Flags) -> R,
+) -> Result<R, WakeupError> {
+    cap.check_live()
+        .map_err(|_| WakeupError::AuthorityRevoked)?;
+    let mut table = TABLE.lock();
+    let index = match table.iter().position(|(addr, _)| *addr == device.addr) {
+        Some(i) => i,
+        None => {
+            table.push((device.addr, Flags::default()));
+            table.len() - 1
+        }
+    };
+    let result = f(&mut table[index].1);
+    if table[index].1 == Flags::default() {
+        table.swap_remove(index);
+    }
+    Ok(result)
+}
+
+/// `device_set_wakeup_capable(dev, capable)`. Clearing the capability
+/// leaves an attached source in place (Linux only drops the sysfs
+/// attributes), so [`device_may_wakeup`] turns false until it is set again.
+pub fn device_set_wakeup_capable(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    capable: bool,
+) -> Result<(), WakeupError> {
+    let changed = update(cap, device, |f| {
+        let changed = f.can_wakeup != capable;
+        f.can_wakeup = capable;
+        changed
+    })?;
+    // wakeup_sysfs_add / wakeup_sysfs_remove.
+    if changed {
+        let hook = *SYSFS_HOOK.lock();
+        if let Some(hook) = hook {
+            hook(device, capable);
+        }
+    }
+    Ok(())
+}
+
+/// `device_wakeup_enable(dev)`: `-EINVAL` unless the device is
+/// wakeup-capable, `-EEXIST` when a source is already attached.
+pub fn device_wakeup_enable(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+) -> Result<(), WakeupError> {
+    update(cap, device, |f| {
+        if !f.can_wakeup {
+            return Err(WakeupError::NotCapable);
+        }
+        if f.wakeup {
+            return Err(WakeupError::Exists);
+        }
+        // wakeup_source_register + device_wakeup_attach: a fresh source.
+        f.wakeup = true;
+        f.stats = WakeupStats::default();
+        Ok(())
+    })?
+}
+
+/// `device_wakeup_disable(dev)`: detach the source; nothing on a device
+/// that is not wakeup-capable.
+pub fn device_wakeup_disable(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+) -> Result<(), WakeupError> {
+    update(cap, device, |f| {
+        if f.can_wakeup {
+            // device_wakeup_detach + wakeup_source_unregister.
+            f.wakeup = false;
+            f.stats = WakeupStats::default();
+        }
+    })
+}
+
+/// `device_set_wakeup_enable(dev, enable)`: [`device_wakeup_enable`] or
+/// [`device_wakeup_disable`] (which always succeeds).
+pub fn device_set_wakeup_enable(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    enable: bool,
+) -> Result<(), WakeupError> {
+    if enable {
+        return device_wakeup_enable(cap, device);
+    }
+    device_wakeup_disable(cap, device)
+}
+
+/// `device_init_wakeup(dev, enable)`: capable + enabled, or disabled +
+/// not capable.
+pub fn device_init_wakeup(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    enable: bool,
+) -> Result<(), WakeupError> {
+    if enable {
+        device_set_wakeup_capable(cap, device, true)?;
+        return device_wakeup_enable(cap, device);
+    }
+    device_wakeup_disable(cap, device)?;
+    device_set_wakeup_capable(cap, device, false)
+}
+
+/// `device_can_wakeup(dev)`: `dev->power.can_wakeup`.
+pub fn device_can_wakeup(device: &BusDevice) -> bool {
+    flags(device).can_wakeup
+}
+
+/// `device_may_wakeup(dev)`: wakeup-capable and a source attached.
+pub fn device_may_wakeup(device: &BusDevice) -> bool {
+    let f = flags(device);
+    f.can_wakeup && f.wakeup
+}
+
+// ── Wakeup source statistics ────────────────────────────────────────
+
+/// `struct wakeup_source`'s statistics (`drivers/base/power/wakeup.c`),
+/// attached while the device may wake (`device_wakeup_attach`). Times are
+/// monotonic nanoseconds; the `pm_wakeup_timer_fn` expiry is evaluated
+/// lazily, at the next event or read.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct WakeupStats {
+    pub event_count: u64,
+    pub active_count: u64,
+    pub relax_count: u64,
+    pub expire_count: u64,
+    pub wakeup_count: u64,
+    pub active: bool,
+    /// `total_time`, `max_time`, `last_time` (ns).
+    pub total_time_ns: u64,
+    pub max_time_ns: u64,
+    pub last_time_ns: u64,
+    /// `timer_expires` (ns, 0 = no timer).
+    pub timer_expires_ns: u64,
+}
+
+impl WakeupStats {
+    /// `wakeup_source_activate`.
+    fn activate(&mut self, now: u64) {
+        self.active = true;
+        self.active_count += 1;
+        self.last_time_ns = now;
+    }
+    /// `wakeup_source_deactivate`.
+    fn deactivate(&mut self, now: u64) {
+        self.relax_count += 1;
+        if self.relax_count != self.active_count {
+            self.relax_count -= 1;
+            return;
+        }
+        self.active = false;
+        let duration = now.saturating_sub(self.last_time_ns);
+        self.total_time_ns += duration;
+        self.max_time_ns = self.max_time_ns.max(duration);
+        self.last_time_ns = now;
+        self.timer_expires_ns = 0;
+    }
+    /// `pm_wakeup_timer_fn`, had its timer fired by `now`.
+    fn expire(&mut self, now: u64) {
+        if self.active && self.timer_expires_ns != 0 && now >= self.timer_expires_ns {
+            self.deactivate(self.timer_expires_ns.max(self.last_time_ns));
+            self.expire_count += 1;
+        }
+    }
+}
+
+/// `events_check_enabled`: set while a sleep transition counts wakeup
+/// events (`pm_save_wakeup_count`).
+static EVENTS_CHECK_ENABLED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// `pm_save_wakeup_count` / `pm_wakeup_clear`: whether events count as
+/// wakeups (`wakeup_count`).
+pub fn set_events_check_enabled(enabled: bool) {
+    EVENTS_CHECK_ENABLED.store(enabled, core::sync::atomic::Ordering::Release);
+}
+
+fn now_ns() -> u64 {
+    narf_time::wall::monotonic_ns()
+}
+
+/// `pm_wakeup_event(dev, msec)` (`pm_wakeup_dev_event(dev, msec, false)` →
+/// `pm_wakeup_ws_event`): an event on the device's wakeup source, which
+/// stays active for `msec` (0: deactivated at once). Nothing without a
+/// source (the device may not wake).
+pub fn pm_wakeup_event(device: &BusDevice, msec: u32) {
+    let now = now_ns();
+    let mut table = TABLE.lock();
+    let Some((_, flags)) = table.iter_mut().find(|(addr, _)| *addr == device.addr) else {
+        return;
+    };
+    if !flags.wakeup {
+        return;
+    }
+    let ws = &mut flags.stats;
+    ws.expire(now);
+    // wakeup_source_report_event
+    ws.event_count += 1;
+    if EVENTS_CHECK_ENABLED.load(core::sync::atomic::Ordering::Acquire) {
+        ws.wakeup_count += 1;
+    }
+    if !ws.active {
+        ws.activate(now);
+    }
+    if msec == 0 {
+        ws.deactivate(now);
+        return;
+    }
+    let expires = now.saturating_add(u64::from(msec) * 1_000_000).max(1);
+    if ws.timer_expires_ns == 0 || expires > ws.timer_expires_ns {
+        ws.timer_expires_ns = expires;
+    }
+}
+
+/// The device's wakeup source statistics (`dev->power.wakeup`), `None`
+/// without one.
+pub fn wakeup_stats(device: &BusDevice) -> Option<WakeupStats> {
+    let now = now_ns();
+    let mut table = TABLE.lock();
+    let (_, flags) = table.iter_mut().find(|(addr, _)| *addr == device.addr)?;
+    if !flags.wakeup {
+        return None;
+    }
+    flags.stats.expire(now);
+    Some(flags.stats)
+}
+
+/// `power/wakeup` (`wakeup_show`): `enabled` / `disabled` for a
+/// wakeup-capable device, an empty line otherwise.
+pub fn wakeup_show(device: &BusDevice) -> alloc::string::String {
+    let f = flags(device);
+    let s = if !f.can_wakeup {
+        ""
+    } else if f.wakeup {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    alloc::format!("{s}\n")
+}
+
+/// `power/wakeup` writes (`wakeup_store`): `-EINVAL` unless the device can
+/// wake and the text is `enabled` or `disabled` (`sysfs_streq`: one
+/// trailing newline allowed); then `device_set_wakeup_enable`, whose
+/// result Linux ignores. The bus registry's own authority stands in for
+/// the file's root-only mode.
+pub fn wakeup_store(device: &BusDevice, buf: &[u8]) -> Result<(), WakeupError> {
+    if !device_can_wakeup(device) {
+        return Err(WakeupError::NotCapable);
+    }
+    let text = buf.strip_suffix(b"\n").unwrap_or(buf);
+    let enable = match text {
+        b"enabled" => true,
+        b"disabled" => false,
+        _ => return Err(WakeupError::NotCapable),
+    };
+    let authority = crate::registry::bootstrap_registry_authority();
+    let (_, cap) = crate::registry::claim_device_cap(&authority, device.addr)
+        .map_err(|_| WakeupError::AuthorityRevoked)?;
+    let _ = device_set_wakeup_enable(&cap, device, enable);
+    Ok(())
+}
+
+/// `dpm_sysfs_wakeup_change`: called with the device and its new
+/// `can_wakeup` whenever that changes, so sysfs merges or removes the
+/// wakeup attribute group.
+pub type SysfsHook = fn(&BusDevice, bool);
+
+static SYSFS_HOOK: IrqSafeSpinLock<Option<SysfsHook>> = IrqSafeSpinLock::new(None);
+
+/// Install the sysfs side of `dpm_sysfs_wakeup_change`.
+pub fn set_sysfs_hook(hook: SysfsHook) {
+    *SYSFS_HOOK.lock() = Some(hook);
+}
+
+/// Swap the sysfs hook (fixtures observing `dpm_sysfs_wakeup_change`).
+#[doc(hidden)]
+pub fn __test_swap_sysfs_hook(hook: Option<SysfsHook>) -> Option<SysfsHook> {
+    core::mem::replace(&mut *SYSFS_HOOK.lock(), hook)
+}

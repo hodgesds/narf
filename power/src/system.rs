@@ -85,6 +85,17 @@ pub fn before_transition() {
     run_shutdown_hooks();
 }
 
+/// The bound PCI drivers' `shutdown` callbacks — Linux `device_shutdown`
+/// → `pci_device_shutdown` → `drv->shutdown` with `system_state` set to
+/// the transition's target — newest binding first, after
+/// [`before_transition`]'s shutdown hooks. Run by [`reboot`] /
+/// [`power_off`] only (not by `before_transition`, whose contract the
+/// hook-order tests pin).
+pub fn pci_device_shutdown(state: narf_bus::SystemState) {
+    let authority = narf_bus::bootstrap_registry_authority();
+    let _ = narf_bus::shutdown_bound_pci_devices(&authority, state);
+}
+
 /// Set by the first reboot / power-off to start; the transition runs once.
 static TRANSITION_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -151,6 +162,7 @@ pub fn reboot() -> ! {
     // Final persistent-log flush, then device shutdown (NVMe Flush + CC.SHN,
     // ...). No sync: see [`before_transition`].
     before_transition();
+    pci_device_shutdown(narf_bus::SystemState::Restart);
     // SAFETY: both reboot mechanisms hard-reset the platform —
     // they can't safely return.
     // SAFETY: Valid memory or trusted environment
@@ -172,22 +184,28 @@ pub fn reboot() -> ! {
 }
 
 /// Power off the system via ACPI S5 — Linux `kernel_power_off`: device
-/// shutdown, then the platform call; no filesystem sync (see
-/// [`before_transition`]). Reads `\_S5` from the AML
-/// namespace for the SLP_TYPa / SLP_TYPb pair and uses that pair verbatim:
-/// SLP_TYP is a platform-specific encoding, and zero is valid for S5 on QEMU
-/// q35. Falls back to the legacy values only when `_S5` is unavailable.
-/// Never returns on success.
+/// shutdown, `do_kernel_power_off_prepare` (`acpi_power_off_prepare`:
+/// `acpi_enable_wakeup_devices(S5)`, `\_PTS(5)`, `\_SST`, every GPE
+/// disabled), then `acpi_power_off` (`acpi_enter_sleep_state(S5)`: only the
+/// wake GPEs enabled, then SLP_TYP and SLP_EN); no filesystem sync (see
+/// [`before_transition`]). A driver's `.shutdown` arming wake
+/// (`pci_wake_from_d3`, [`crate::pci_wake::PciWake::keep_armed_through_poweroff`])
+/// leaves its GPE in that wake mask. Reads `\_S5` from the AML namespace
+/// for the SLP_TYPa / SLP_TYPb pair and uses that pair verbatim: SLP_TYP is
+/// a platform-specific encoding, and zero is valid for S5 on QEMU q35.
+/// Falls back to the legacy values only when `_S5` is unavailable. Never
+/// returns on success.
 #[cfg(target_arch = "x86_64")]
 pub fn power_off() -> ! {
     begin_transition("power-off");
     before_transition();
+    pci_device_shutdown(narf_bus::SystemState::PowerOff);
+    crate::acpi_device_pm::AcpiPm::firmware().acpi_power_off_prepare();
     let (slp_typ_a, slp_typ_b) = select_s5_sleep_types(narf_aml::evaluate_s5());
-    // SAFETY: enters S5 — the platform powers off; this call
-    // is documented to never return.
-    // SAFETY: Valid memory or trusted environment
+    // SAFETY: enters S5 — the platform powers off; acpi_power_off_prepare
+    // ran above.
     unsafe {
-        narf_acpi::shutdown_via_pm1(slp_typ_a, slp_typ_b);
+        crate::acpi_device_pm::acpi_power_off(slp_typ_a, slp_typ_b);
     }
     // Some firmware needs PMx_CNT writes mirrored after a brief
     // pause; spin briefly then halt if power didn't drop.
@@ -223,14 +241,28 @@ pub fn default_hibernation_mode() -> HibernationMode {
     hibernation_mode(narf_aml::evaluate_s4())
 }
 
+/// Whether `power_down()` in `mode` first runs the devices' poweroff
+/// callbacks: only `HIBERNATION_PLATFORM` does (`hibernation_platform_enter`
+/// → `dpm_suspend_start(PMSG_HIBERNATE)`); `HIBERNATION_SHUTDOWN` is
+/// `kernel_power_off`, whose `device_shutdown` runs the shutdown callbacks
+/// of the thawed devices instead.
+pub fn hibernation_runs_poweroff(mode: HibernationMode) -> bool {
+    mode == HibernationMode::Platform
+}
+
 /// `power_down()` once the image is on disk. Never returns.
 ///
-/// - **Platform:** `hibernation_platform_enter`'s ACPI half: `\_PTS(4)`, then
-///   S4's SLP_TYP and SLP_EN in PM1 (`acpi_enter_sleep_state(ACPI_STATE_S4)`).
-///   The console is flushed, but no shutdown hook runs: the devices are
-///   already powered off. If the platform does not power down, this falls
-///   through to S5, as `power_down` does.
-/// - **Shutdown:** [`power_off`], with its device shutdown.
+/// - **Platform:** `hibernation_platform_enter`'s ACPI half: `acpi_pm_prepare`
+///   (`acpi_sleep_prepare(S4)`: the S4 wake devices' GPEs in the wake mask,
+///   `\_PTS(4)`, `\_SST`), then `acpi_hibernation_enter`
+///   (`acpi_enter_sleep_state(ACPI_STATE_S4)`: wake GPEs only, then S4's
+///   SLP_TYP and SLP_EN in PM1). The console is flushed, but no shutdown
+///   hook runs: the devices are already powered off. If the platform does
+///   not power down, this falls through to S5 (`acpi_power_off_prepare` +
+///   `acpi_power_off`), as `power_down` does.
+/// - **Shutdown:** [`power_off`] (`kernel_power_off`), with its device
+///   shutdown: the hook list and the bound PCI drivers' `shutdown`
+///   callbacks (`pci_device_shutdown`) on the thawed devices.
 pub fn hibernation_power_down(mode: HibernationMode) -> ! {
     match mode {
         #[cfg(target_arch = "x86_64")]
@@ -238,18 +270,24 @@ pub fn hibernation_power_down(mode: HibernationMode) -> ! {
             if let Some((slp_typ_a, slp_typ_b)) = narf_aml::evaluate_s4() {
                 begin_transition("hibernate");
                 narf_console::run_persist_hook(None);
-                let _ = narf_aml::eval::evaluate_method("\\_PTS", &[narf_aml::Value::Integer(4)]);
+                let acpi = crate::acpi_device_pm::AcpiPm::firmware();
+                crate::acpi_device_pm::acpi_pm_start(crate::acpi_device_pm::ACPI_STATE_S4);
+                let _ = acpi.acpi_sleep_prepare(crate::acpi_device_pm::ACPI_STATE_S4);
                 // SAFETY: `\_PTS(4)` ran, the image is on disk and the
                 // devices are powered off; S4 does not return.
-                unsafe { narf_acpi::pm1_enter_sleep(slp_typ_a, slp_typ_b) };
+                unsafe {
+                    narf_arch::disable_interrupts();
+                    narf_acpi::acpi_hw_legacy_sleep(slp_typ_a, slp_typ_b);
+                }
                 for _ in 0..10_000_000 {
                     core::hint::spin_loop();
                 }
                 // power_down's fallthrough to HIBERNATION_SHUTDOWN. The
-                // transition is already claimed, so S5 is written directly.
+                // transition is already claimed, so S5 is entered directly.
+                acpi.acpi_power_off_prepare();
                 let (s5_a, s5_b) = select_s5_sleep_types(narf_aml::evaluate_s5());
                 // SAFETY: as above; S5 does not return either.
-                unsafe { narf_acpi::shutdown_via_pm1(s5_a, s5_b) };
+                unsafe { crate::acpi_device_pm::acpi_power_off(s5_a, s5_b) };
                 narf_arch::halt_forever();
             }
             power_off()
@@ -263,6 +301,7 @@ pub fn hibernation_power_down(mode: HibernationMode) -> ! {
 pub fn reboot() -> ! {
     begin_transition("reboot");
     before_transition();
+    pci_device_shutdown(narf_bus::SystemState::Restart);
     // QEMU/KVM use HVC while bare-metal firmware commonly uses SMC. The
     // architecture PSCI layer owns that selection and the SMCCC clobber set.
     let _ = narf_arch::aarch64::psci::system_reset();
@@ -274,6 +313,7 @@ pub fn reboot() -> ! {
 pub fn power_off() -> ! {
     begin_transition("power-off");
     before_transition();
+    pci_device_shutdown(narf_bus::SystemState::PowerOff);
     let _ = narf_arch::aarch64::psci::system_off();
     narf_arch::halt_forever();
 }

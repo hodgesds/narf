@@ -50,12 +50,54 @@ struct FlowKey {
     dst_port: u16,
 }
 
+/// What Linux compares besides the IP and TCP headers before two frames
+/// can be one flow (`gro_list_prepare`), plus the frame's checksum state.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GroSkb<'a> {
+    /// `skb->dev`: the interface the frame is delivered on.
+    pub iface: &'a str,
+    /// The namespace of `iface`.
+    pub net_ns_id: u64,
+    /// `p->vlan_all ^ skb->vlan_all` and the in-frame tags
+    /// `vlan_gro_receive` compares (`compare_vlan_header`), outermost first.
+    pub tags: crate::rx_core::TagTrail,
+    /// `skb_get_hash_raw`: frames whose hashes differ are never one flow.
+    pub hash: u32,
+    /// `skb_network_offset`: the MAC header (`compare_ether_header` over
+    /// `frame[..net_off]`) ends here and the IPv4 header starts.
+    pub net_off: usize,
+    /// `skb_record_rx_queue`: kept on the merged frame (`skb_get_rx_queue`
+    /// survives GRO), from its first segment.
+    pub queue: Option<u16>,
+    /// `skb->ip_summed == CHECKSUM_UNNECESSARY` from the driver:
+    /// `NAPI_GRO_CB(skb)->csum_cnt` is non-zero, so `tcp4_gro_receive`'s
+    /// `skb_gro_checksum_validate` does not sum the TCP checksum. The IPv4
+    /// header is summed regardless (`inet_gro_receive`).
+    pub csum_unnecessary: bool,
+}
+
+impl GroSkb<'_> {
+    fn same_l2(&self, h: &Held, frame: &[u8]) -> bool {
+        h.iface == self.iface
+            && h.net_ns_id == self.net_ns_id
+            && h.tags == self.tags
+            && h.hash == self.hash
+            && h.net_off == self.net_off
+            && h.frame.get(..self.net_off) == frame.get(..self.net_off)
+    }
+}
+
 #[derive(Debug)]
 struct Held {
-    /// Ingress interface the held frames arrived on; a flushed frame is
-    /// dispatched back to this iface (the per-CPU table may interleave ifaces
-    /// via the busy-wait drain fan-out, so flows are tagged, not assumed).
+    /// Interface the held frames are delivered on; a flushed frame is
+    /// dispatched back to it (the per-CPU table may interleave ifaces via the
+    /// busy-wait drain fan-out, so flows are tagged, not assumed).
     iface: String,
+    net_ns_id: u64,
+    tags: crate::rx_core::TagTrail,
+    hash: u32,
+    queue: Option<u16>,
+    net_off: usize,
     key: FlowKey,
     frame: Vec<u8>,
     tcp_off: usize,
@@ -78,15 +120,28 @@ pub enum Disposition {
     /// GRO kept (a copy of) the frame; a later offer or `flush` releases it.
     Held,
     /// The caller delivers the frame it offered, unchanged, after the frames
-    /// `offer` flushed. `verified` is true when GRO already validated its IPv4
-    /// header and TCP checksums (Linux's `CHECKSUM_UNNECESSARY`), so the stack
-    /// need not sum it again.
+    /// `offer` flushed. `verified` is true when GRO validated its IPv4 header
+    /// and either summed its TCP checksum or the driver had
+    /// (`CHECKSUM_UNNECESSARY`), so the stack need not sum it again.
     Deliver { verified: bool },
 }
 
-/// A frame GRO releases from its table: `(ingress iface, frame)`. Every
-/// released frame passed GRO's IPv4 and TCP checksum validation.
-pub type Released = (String, Vec<u8>);
+/// A frame GRO releases from its table. Its IPv4 header passed GRO's check
+/// and its TCP checksum GRO's (or the driver's) validation.
+#[derive(Debug)]
+pub struct Released {
+    /// The interface the frame is delivered on.
+    pub iface: String,
+    pub net_ns_id: u64,
+    /// The frame from its MAC header.
+    pub frame: Vec<u8>,
+    /// Where the IPv4 header starts.
+    pub net_off: usize,
+    /// `skb->hash` of the first segment.
+    pub hash: u32,
+    /// The RX queue the first segment recorded.
+    pub queue: Option<u16>,
+}
 
 /// Per-RX-queue GRO coalescer. Create one per RX pump; `offer` each frame and
 /// `flush` at poll-complete.
@@ -106,8 +161,7 @@ struct Parsed {
     ip_id: u16,
 }
 
-fn parse_ipv4_tcp(frame: &[u8]) -> Option<Parsed> {
-    let eth = ETH_HDR_LEN;
+fn parse_ipv4_tcp(frame: &[u8], eth: usize, csum_unnecessary: bool) -> Option<Parsed> {
     if frame.len() < eth + IPV4_HDR_LEN {
         return None;
     }
@@ -143,7 +197,10 @@ fn parse_ipv4_tcp(frame: &[u8]) -> Option<Parsed> {
     // `skb_gro_checksum_validate`: only a segment whose TCP checksum verifies
     // may be merged. `finalize` writes a fresh checksum over the merged frame,
     // so merging an unverified segment would turn corruption into valid data.
-    if ipv4_pseudo_checksum(src, dst, &frame[tcp_off..]) != 0 {
+    // Under the driver's `CHECKSUM_UNNECESSARY` the sum is not taken
+    // (`__skb_gro_checksum_validate_needed` is false while `csum_cnt` is
+    // non-zero): Linux trusts the device.
+    if !csum_unnecessary && ipv4_pseudo_checksum(src, dst, &frame[tcp_off..]) != 0 {
         return None;
     }
     Some(Parsed {
@@ -163,8 +220,7 @@ fn parse_ipv4_tcp(frame: &[u8]) -> Option<Parsed> {
 }
 
 /// The TCP/IPv4 flow an ineligible frame belongs to, if it has one at all.
-fn flow_key_of(frame: &[u8]) -> Option<FlowKey> {
-    let eth = ETH_HDR_LEN;
+fn flow_key_of(frame: &[u8], eth: usize) -> Option<FlowKey> {
     if frame.len() < eth + IPV4_HDR_LEN || frame[eth] >> 4 != 4 || frame[eth + 9] != IP_PROTO_TCP {
         return None;
     }
@@ -183,7 +239,7 @@ fn flow_key_of(frame: &[u8]) -> Option<FlowKey> {
 /// `tcp_gro_receive` + `inet_gro_flush`: may segment `p` (in `frame`) join
 /// the held flow `h`? Everything but the sequence-advancing fields must match.
 fn can_merge(h: &Held, frame: &[u8], p: &Parsed) -> bool {
-    let eth = ETH_HDR_LEN;
+    let eth = h.net_off;
     let held = &h.frame;
     let (ht, pt) = (h.tcp_off, p.tcp_off);
     // TCP: contiguous sequence; identical header length, flags (but PSH),
@@ -220,25 +276,31 @@ fn can_merge(h: &Held, frame: &[u8], p: &Parsed) -> bool {
 }
 
 /// Recompute the coalesced frame's IPv4 total-length / header checksum and the
-/// TCP checksum, and return `(ingress iface, frame)` for delivery to the stack.
+/// TCP checksum, and return it for delivery to the stack.
 fn finalize(mut h: Held) -> Released {
-    if h.segs == 1 {
-        // Nothing was merged: deliver the segment exactly as received.
-        return (h.iface, h.frame);
+    if h.segs > 1 {
+        let eth = h.net_off;
+        let ip_total = (h.frame.len() - eth) as u16;
+        h.frame[eth + 2..eth + 4].copy_from_slice(&ip_total.to_be_bytes());
+        h.frame[eth + 10] = 0;
+        h.frame[eth + 11] = 0;
+        set_ipv4_checksum(&mut h.frame[eth..eth + IPV4_HDR_LEN]);
+        let src: [u8; 4] = h.frame[eth + 12..eth + 16].try_into().unwrap();
+        let dst: [u8; 4] = h.frame[eth + 16..eth + 20].try_into().unwrap();
+        h.frame[h.tcp_off + 16] = 0;
+        h.frame[h.tcp_off + 17] = 0;
+        let cs = ipv4_pseudo_checksum(src, dst, &h.frame[h.tcp_off..]);
+        h.frame[h.tcp_off + 16..h.tcp_off + 18].copy_from_slice(&cs.to_be_bytes());
     }
-    let eth = ETH_HDR_LEN;
-    let ip_total = (h.frame.len() - eth) as u16;
-    h.frame[eth + 2..eth + 4].copy_from_slice(&ip_total.to_be_bytes());
-    h.frame[eth + 10] = 0;
-    h.frame[eth + 11] = 0;
-    set_ipv4_checksum(&mut h.frame[eth..eth + IPV4_HDR_LEN]);
-    let src: [u8; 4] = h.frame[eth + 12..eth + 16].try_into().unwrap();
-    let dst: [u8; 4] = h.frame[eth + 16..eth + 20].try_into().unwrap();
-    h.frame[h.tcp_off + 16] = 0;
-    h.frame[h.tcp_off + 17] = 0;
-    let cs = ipv4_pseudo_checksum(src, dst, &h.frame[h.tcp_off..]);
-    h.frame[h.tcp_off + 16..h.tcp_off + 18].copy_from_slice(&cs.to_be_bytes());
-    (h.iface, h.frame)
+    // A single segment (nothing merged) is delivered exactly as received.
+    Released {
+        iface: h.iface,
+        net_ns_id: h.net_ns_id,
+        frame: h.frame,
+        net_off: h.net_off,
+        hash: h.hash,
+        queue: h.queue,
+    }
 }
 
 impl Gro {
@@ -246,22 +308,40 @@ impl Gro {
         Self { held: Vec::new() }
     }
 
-    /// Offer one received frame from ingress interface `iface`.
+    /// Offer one untagged Ethernet frame, without a driver checksum verdict,
+    /// from ingress interface `iface` in the initial namespace (see
+    /// [`Self::offer_skb`]).
+    pub fn offer(&mut self, iface: &str, frame: &[u8], flushed: &mut Vec<Released>) -> Disposition {
+        let skb = GroSkb {
+            iface,
+            net_off: ETH_HDR_LEN,
+            ..GroSkb::default()
+        };
+        self.offer_skb(&skb, frame, flushed)
+    }
+
+    /// Offer one received frame (`dev_gro_receive`).
     ///
     /// Flows this frame forces out are appended to `flushed`, which the caller
     /// delivers first. The frame itself is either held (GRO copies it) or
     /// returned to the caller to deliver as-is — so a frame GRO does not hold,
     /// the common case for anything but bulk TCP data, is never copied and
     /// allocates nothing.
-    pub fn offer(&mut self, iface: &str, frame: &[u8], flushed: &mut Vec<Released>) -> Disposition {
-        let Some(p) = parse_ipv4_tcp(frame) else {
+    pub fn offer_skb(
+        &mut self,
+        skb: &GroSkb<'_>,
+        frame: &[u8],
+        flushed: &mut Vec<Released>,
+    ) -> Disposition {
+        let eth = skb.net_off;
+        let Some(p) = parse_ipv4_tcp(frame, eth, skb.csum_unnecessary) else {
             // Not an eligible segment: deliver as-is, after any segments held
             // for its flow so the stack still sees the flow in order.
-            if let Some(key) = flow_key_of(frame) {
+            if let Some(key) = flow_key_of(frame, eth) {
                 if let Some(i) = self
                     .held
                     .iter()
-                    .position(|h| h.key == key && h.iface == iface)
+                    .position(|h| h.key == key && skb.same_l2(h, frame))
                 {
                     flushed.push(finalize(self.held.remove(i)));
                 }
@@ -271,7 +351,7 @@ impl Gro {
         let held_idx = self
             .held
             .iter()
-            .position(|h| h.key == p.key && h.iface == iface);
+            .position(|h| h.key == p.key && skb.same_l2(h, frame));
         // A control/urgent segment, a pure ACK, or one without ACK is never
         // coalesced: it flushes any held flow for its key, then is delivered
         // itself, in order.
@@ -307,14 +387,14 @@ impl Gro {
             flushed.push(finalize(self.held.remove(i)));
         }
 
-        self.start(iface, frame, p, flushed)
+        self.start(skb, frame, p, flushed)
     }
 
     /// Begin holding a new flow, or deliver immediately when pushed. Evicts the
     /// oldest held flow if the table is full.
     fn start(
         &mut self,
-        iface: &str,
+        skb: &GroSkb<'_>,
         frame: &[u8],
         p: Parsed,
         flushed: &mut Vec<Released>,
@@ -327,7 +407,12 @@ impl Gro {
         }
         let next_seq = p.seq.wrapping_add(p.payload_len as u32);
         self.held.push(Held {
-            iface: String::from(iface),
+            iface: String::from(skb.iface),
+            net_ns_id: skb.net_ns_id,
+            tags: skb.tags,
+            hash: skb.hash,
+            queue: skb.queue,
+            net_off: skb.net_off,
             key: p.key,
             frame: frame.to_vec(),
             tcp_off: p.tcp_off,
@@ -365,7 +450,14 @@ mod gro_tests {
     fn offer_all(gro: &mut Gro, iface: &str, frame: Vec<u8>) -> Vec<Released> {
         let mut out = Vec::new();
         if let Disposition::Deliver { .. } = gro.offer(iface, &frame, &mut out) {
-            out.push((String::from(iface), frame));
+            out.push(Released {
+                iface: String::from(iface),
+                net_ns_id: 0,
+                frame,
+                net_off: ETH_HDR_LEN,
+                hash: 0,
+                queue: None,
+            });
         }
         out
     }
@@ -453,10 +545,10 @@ mod gro_tests {
         if flushed.len() != 1 || gro.pending() {
             return TestResult::Fail("short segment did not flush one merged frame");
         }
-        if flushed[0].0 != "eth0" {
+        if flushed[0].iface != "eth0" {
             return TestResult::Fail("flushed frame lost its ingress iface tag");
         }
-        let f = &flushed[0].1;
+        let f = &flushed[0].frame;
         // Coalesced payload = 250 bytes, seq = first, valid checksums.
         let payload = &f[tcp_off + TCP_HDR_MIN..];
         if payload.len() != 250 {
@@ -514,7 +606,7 @@ mod gro_tests {
         if out.len() != 1 || gro.pending() {
             return TestResult::Fail("timestamped PSH did not flush one coalesced frame");
         }
-        let frame = &out[0].1;
+        let frame = &out[0].frame;
         if frame[tcp_off + 12] >> 4 != 8
             || frame[tcp_off + 13] & FLAG_PSH == 0
             || u32::from_be_bytes(frame[tcp_off + 8..tcp_off + 12].try_into().unwrap()) != 50
@@ -629,7 +721,7 @@ mod gro_tests {
         }
         let flushed = gro.flush();
         let tcp_off = ETH_HDR_LEN + IPV4_HDR_LEN;
-        if flushed.len() != 1 || flushed[0].1.len() - tcp_off - 32 != 200 {
+        if flushed.len() != 1 || flushed[0].frame.len() - tcp_off - 32 != 200 {
             return TestResult::Fail("identical timestamped segments lost payload");
         }
         TestResult::Pass
@@ -652,8 +744,8 @@ mod gro_tests {
         // The held segment goes first (flow order), then the corrupted one
         // exactly as received.
         if out.len() != 2
-            || out[0].1.len() != ETH_HDR_LEN + IPV4_HDR_LEN + TCP_HDR_MIN + 100
-            || out[1].1 != corrupt
+            || out[0].frame.len() != ETH_HDR_LEN + IPV4_HDR_LEN + TCP_HDR_MIN + 100
+            || out[1].frame != corrupt
             || gro.pending()
         {
             return TestResult::Fail("a corrupted segment was merged or reordered");
@@ -672,7 +764,7 @@ mod gro_tests {
         padded.extend_from_slice(&[0u8; 6]);
         let mut gro = Gro::new();
         let out = offer_all(&mut gro, "eth0", padded.clone());
-        if out.len() != 1 || out[0].1 != padded || gro.pending() {
+        if out.len() != 1 || out[0].frame != padded || gro.pending() {
             return TestResult::Fail("a padded frame was held for coalescing");
         }
         TestResult::Pass
@@ -697,7 +789,7 @@ mod gro_tests {
             return TestResult::Fail("a short segment did not end the batch");
         }
         let tcp_off = ETH_HDR_LEN + IPV4_HDR_LEN;
-        if out[0].1.len() - tcp_off - TCP_HDR_MIN != 140 {
+        if out[0].frame.len() - tcp_off - TCP_HDR_MIN != 140 {
             return TestResult::Fail("the short segment was not merged before the flush");
         }
         TestResult::Pass
@@ -755,4 +847,232 @@ mod gro_tests {
         TestResult::Pass
     }
     kernel_test_in!("net/gro", smoke_gro_disposition_reports_verification);
+
+    /// Offer through [`Gro::offer_skb`] and collect what the caller
+    /// delivers, the offered frame last unless it was held.
+    fn offer_with(gro: &mut Gro, skb: &GroSkb<'_>, frame: Vec<u8>) -> Vec<Released> {
+        let mut out = Vec::new();
+        if let Disposition::Deliver { .. } = gro.offer_skb(skb, &frame, &mut out) {
+            out.push(Released {
+                iface: String::from(skb.iface),
+                net_ns_id: skb.net_ns_id,
+                frame,
+                net_off: skb.net_off,
+                hash: skb.hash,
+                queue: skb.queue,
+            });
+        }
+        out
+    }
+
+    fn eth0() -> GroSkb<'static> {
+        GroSkb {
+            iface: "eth0",
+            net_off: ETH_HDR_LEN,
+            ..GroSkb::default()
+        }
+    }
+
+    /// `gro_list_prepare`: frames whose `vlan_all` (or in-frame VLAN
+    /// headers) differ are not the same flow; the same tag merges.
+    fn smoke_gro_vlan_tags_key_the_flow() -> TestResult {
+        use crate::rx_core::TagTrail;
+        let src = [10, 0, 0, 5];
+        let dst = [10, 0, 0, 9];
+        let vid100 = GroSkb {
+            tags: TagTrail::from_tags(&[(0x0064, 0x8100)]),
+            ..eth0()
+        };
+        let vid200 = GroSkb {
+            tags: TagTrail::from_tags(&[(0x00c8, 0x8100)]),
+            ..eth0()
+        };
+        let pcp = GroSkb {
+            tags: TagTrail::from_tags(&[(0x2064, 0x8100)]),
+            ..eth0()
+        };
+        let mut gro = Gro::new();
+        if !offer_with(
+            &mut gro,
+            &vid100,
+            seg(src, dst, 1000, FLAG_ACK, &[1u8; 100]),
+        )
+        .is_empty()
+            || !offer_with(
+                &mut gro,
+                &vid100,
+                seg(src, dst, 1100, FLAG_ACK, &[2u8; 100]),
+            )
+            .is_empty()
+        {
+            return TestResult::Fail("two segments with the same tag were not merged");
+        }
+        // The same 5-tuple and sequence on VID 200, and on VID 100 with
+        // another PCP (`vlan_all` covers the whole TCI): new flows.
+        if !offer_with(
+            &mut gro,
+            &vid200,
+            seg(src, dst, 1200, FLAG_ACK, &[3u8; 100]),
+        )
+        .is_empty()
+            || !offer_with(&mut gro, &pcp, seg(src, dst, 1200, FLAG_ACK, &[3u8; 100])).is_empty()
+        {
+            return TestResult::Fail("a segment on another VLAN flushed or joined the flow");
+        }
+        let flushed = gro.flush();
+        if flushed.len() != 3 {
+            return TestResult::Fail("flows on different VLANs were merged");
+        }
+        let tcp_off = ETH_HDR_LEN + IPV4_HDR_LEN;
+        if flushed[0].frame.len() - tcp_off - TCP_HDR_MIN != 200 {
+            return TestResult::Fail("the VID 100 flow lost payload");
+        }
+        // Untagged vs tagged: different flows too.
+        let _ = offer_with(
+            &mut gro,
+            &eth0(),
+            seg(src, dst, 1000, FLAG_ACK, &[1u8; 100]),
+        );
+        let _ = offer_with(
+            &mut gro,
+            &vid100,
+            seg(src, dst, 1100, FLAG_ACK, &[2u8; 100]),
+        );
+        if gro.flush().len() != 2 {
+            return TestResult::Fail("a tagged and an untagged segment were merged");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/gro", smoke_gro_vlan_tags_key_the_flow);
+
+    /// `gro_list_prepare` also compares `skb_get_hash_raw` and the MAC
+    /// header (`compare_ether_header`).
+    fn smoke_gro_hash_and_mac_header_key_the_flow() -> TestResult {
+        let src = [10, 0, 0, 5];
+        let dst = [10, 0, 0, 9];
+        let hashed = GroSkb {
+            hash: 0x1234_5678,
+            ..eth0()
+        };
+        let mut gro = Gro::new();
+        let _ = offer_with(
+            &mut gro,
+            &hashed,
+            seg(src, dst, 1000, FLAG_ACK, &[1u8; 100]),
+        );
+        let _ = offer_with(
+            &mut gro,
+            &eth0(),
+            seg(src, dst, 1100, FLAG_ACK, &[2u8; 100]),
+        );
+        if gro.flush().len() != 2 {
+            return TestResult::Fail("segments with different hashes were merged");
+        }
+        let mut other_mac = seg(src, dst, 1100, FLAG_ACK, &[2u8; 100]);
+        other_mac[6] = 0x02;
+        let _ = offer_with(
+            &mut gro,
+            &eth0(),
+            seg(src, dst, 1000, FLAG_ACK, &[1u8; 100]),
+        );
+        let _ = offer_with(&mut gro, &eth0(), other_mac);
+        if gro.flush().len() != 2 {
+            return TestResult::Fail("segments from different source MACs were merged");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/gro", smoke_gro_hash_and_mac_header_key_the_flow);
+
+    /// `tcp4_gro_receive` under the driver's `CHECKSUM_UNNECESSARY`
+    /// (`csum_cnt` non-zero): the TCP checksum is not summed, so a segment
+    /// the device vouched for merges even when its checksum field is wrong,
+    /// and the coalesced frame gets a fresh checksum (`tcp_gro_complete`).
+    /// The IPv4 header is still summed (`inet_gro_receive`).
+    fn smoke_gro_honours_checksum_unnecessary() -> TestResult {
+        let src = [10, 0, 0, 5];
+        let dst = [10, 0, 0, 9];
+        let tcp_off = ETH_HDR_LEN + IPV4_HDR_LEN;
+        let trusted = GroSkb {
+            csum_unnecessary: true,
+            ..eth0()
+        };
+        let bad_tcp = |seq, b| {
+            let mut f = seg(src, dst, seq, FLAG_ACK, &[b; 100]);
+            f[tcp_off + 16] ^= 0x5a;
+            f
+        };
+        let mut gro = Gro::new();
+        let mut out = Vec::new();
+        if gro.offer_skb(&trusted, &bad_tcp(1000, 1), &mut out) != Disposition::Held
+            || gro.offer_skb(&trusted, &bad_tcp(1100, 2), &mut out) != Disposition::Held
+        {
+            return TestResult::Fail("CHECKSUM_UNNECESSARY segments were re-verified");
+        }
+        let flushed = gro.flush();
+        if flushed.len() != 1
+            || ipv4_pseudo_checksum(src, dst, &flushed[0].frame[tcp_off..]) != 0
+            || flushed[0].frame.len() - tcp_off - TCP_HDR_MIN != 200
+        {
+            return TestResult::Fail("trusted segments were not merged with a fresh checksum");
+        }
+        // Without the verdict the same segment is summed and passed on.
+        if gro.offer_skb(&eth0(), &bad_tcp(2000, 3), &mut out)
+            != (Disposition::Deliver { verified: false })
+        {
+            return TestResult::Fail("an unverified bad segment was held");
+        }
+        // A bad IPv4 header is never trusted.
+        let mut bad_ip = seg(src, dst, 3000, FLAG_ACK, &[4u8; 100]);
+        bad_ip[ETH_HDR_LEN + 10] ^= 0x5a;
+        if gro.offer_skb(&trusted, &bad_ip, &mut out) != (Disposition::Deliver { verified: false })
+        {
+            return TestResult::Fail("a bad IPv4 header passed GRO under CHECKSUM_UNNECESSARY");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/gro", smoke_gro_honours_checksum_unnecessary);
+
+    /// A VLAN device without `REORDER_HDR` keeps the tag in the frame: the
+    /// MAC header is 18 bytes and GRO merges at that network offset.
+    fn smoke_gro_merges_at_network_offset() -> TestResult {
+        let src = [10, 0, 0, 5];
+        let dst = [10, 0, 0, 9];
+        let tag = |f: Vec<u8>| {
+            let mut v = Vec::with_capacity(f.len() + 4);
+            v.extend_from_slice(&f[..12]);
+            v.extend_from_slice(&[0x81, 0x00, 0x00, 0x64]);
+            v.extend_from_slice(&f[12..]);
+            v
+        };
+        let inner = GroSkb {
+            net_off: ETH_HDR_LEN + 4,
+            tags: crate::rx_core::TagTrail::from_tags(&[(0x0064, 0x8100)]),
+            ..eth0()
+        };
+        let mut gro = Gro::new();
+        let _ = offer_with(
+            &mut gro,
+            &inner,
+            tag(seg(src, dst, 1000, FLAG_ACK, &[1u8; 100])),
+        );
+        let out = offer_with(
+            &mut gro,
+            &inner,
+            tag(seg(src, dst, 1100, FLAG_ACK, &[2u8; 50])),
+        );
+        if out.len() != 1 || out[0].net_off != 18 {
+            return TestResult::Fail("segments behind an in-frame tag were not merged");
+        }
+        let f = &out[0].frame;
+        let ip_total = u16::from_be_bytes([f[18 + 2], f[18 + 3]]) as usize;
+        if ip_total != IPV4_HDR_LEN + TCP_HDR_MIN + 150
+            || ip_checksum(&f[18..18 + IPV4_HDR_LEN]) != 0
+            || ipv4_pseudo_checksum(src, dst, &f[18 + IPV4_HDR_LEN..]) != 0
+            || f[12..16] != [0x81, 0x00, 0x00, 0x64]
+        {
+            return TestResult::Fail("the merged frame's headers are wrong at offset 18");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/gro", smoke_gro_merges_at_network_offset);
 }

@@ -556,7 +556,7 @@ pub fn try_compile(
     // (`kfuncs::is_xdp_adjust`).
     if v.kfunc_calls
         .iter()
-        .any(|c| crate::kfuncs::is_xdp_adjust(c.id))
+        .any(|c| crate::kfuncs::is_xdp_intrinsic(c.id))
     {
         return Err(JitSkip::Unsupported);
     }

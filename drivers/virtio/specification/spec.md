@@ -78,6 +78,19 @@ memory-window ownership and do not use this control-register path.
   Copy-path TX buffer acquisition reclaims completed descriptors before
   reporting an empty pool, allowing the stack's copy fallback to recover even
   after its zero-copy pool is exhausted.
+- The primary virtio-net interface is a native XDP device
+  (`register_xdp_device`): `virtnet_xdp_set` refuses a program with
+  `-EOPNOTSUPP` while a GUEST_* receive offload is on without
+  `VIRTIO_NET_F_CTRL_GUEST_OFFLOADS` (negotiated when offered with
+  `F_CTRL_VQ`), and a single-buffer program with `-EINVAL` above an MTU of
+  `PAGE_SIZE - SKB_DATA_ALIGN(XDP_PACKET_HEADROOM + skb_shared_info) -
+  ETH_HLEN` (3506). The first program turns the guest offloads off
+  (`VIRTIO_NET_CTRL_GUEST_OFFLOADS_SET`, the GUEST_CSUM RX verdict follows
+  it) and adds `NDO_XMIT | NDO_XMIT_SG` to `xdp_features` (`BASIC |
+  REDIRECT`, `RX_SG` with mergeable buffers; no `XSK_ZEROCOPY`). Every RX
+  forwarder of the primary runs the program before the stack; XDP_TX and
+  `ndo_xdp_xmit` (`-ENXIO` without a program) share the CPU's queue pair
+  (Linux's locked mode: no extra XDP queue pairs are brought up).
 - The primary virtio-net interface opts into the kernel stack's
   per-interface software GRO stage. Every RX forwarder of the primary
   controller feeds GRO through the synchronous tap and flushes the current

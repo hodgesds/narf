@@ -3,15 +3,34 @@
 //! Drivers register a `(name, suspend_fn, resume_fn)` triple at
 //! probe time. The S3 phase machinery fans out:
 //!
-//! - **`suspend_all_devices`** — calls every registered `suspend_fn`
-//!   in **reverse** registration order. Reverse so dependents
-//!   (e.g. a USB hub driver) quiesce before the controller they
-//!   depend on (xHCI). This matches Linux's device-tree teardown
-//!   order.
+//! - **`suspend_all_devices`** — Linux `dpm_suspend_start` +
+//!   `dpm_suspend_end`: every registered `suspend` in **reverse**
+//!   registration order (`dpm_suspend`), then every `suspend_late`
+//!   (`dpm_suspend_late`), then every `suspend_noirq`
+//!   (`dpm_suspend_noirq`). Reverse so dependents (e.g. a USB hub driver)
+//!   quiesce before the controller they depend on (xHCI). This matches
+//!   Linux's device-tree teardown order.
 //!
-//! - **`resume_all_devices`** — calls every `resume_fn` in
-//!   **forward** registration order. Controllers come up before
-//!   the devices that hang off them.
+//! - **`resume_all_devices`** — `dpm_resume_start` + `dpm_resume_end`:
+//!   every `resume_noirq` (`dpm_resume_noirq`), then every `resume_early`
+//!   (`dpm_resume_early`), then every `resume` (`dpm_resume`), each in
+//!   **forward** registration order. Controllers come up before the
+//!   devices that hang off them.
+//!
+//! The hibernation fan-outs have the same three phases (freeze /
+//! freeze_late / freeze_noirq, thaw_noirq / thaw_early / thaw, poweroff /
+//! poweroff_late / poweroff_noirq, restore_noirq / restore_early /
+//! restore).
+//!
+//! As in Linux, a device's late / noirq resume callback runs only if its
+//! late / noirq suspend callback ran and succeeded (`is_late_suspended`,
+//! `is_noirq_suspended`); a failing late / noirq phase stops at that device
+//! and resumes the devices it already did (`dpm_suspend_late`'s
+//! `dpm_resume_early`, `dpm_suspend_noirq`'s `dpm_resume_noirq`); a
+//! failing `suspend` pass skips the late and noirq phases. Unlike Linux,
+//! the normal `suspend` pass does not stop at the first failure (every
+//! device gets its callback so the report is complete), and the normal
+//! `resume` pass runs for every registered device.
 //!
 //! Each handler is a `fn() -> Result<(), DeviceSuspendError>`.
 //! Handlers run on the boot CPU with interrupts already gated
@@ -70,6 +89,58 @@ pub trait DevicePmOps: Send + Sync {
     fn restore(&self) -> Result<(), DevicePmError> {
         self.resume()
     }
+    /// `.suspend_late` (`dpm_suspend_late`): after every device's
+    /// `suspend`, reverse order.
+    fn suspend_late(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    /// `.suspend_noirq` (`dpm_suspend_noirq`): after every device's
+    /// `suspend_late`, reverse order.
+    fn suspend_noirq(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    /// `.resume_noirq` (`dpm_resume_noirq`): before any `resume_early`,
+    /// forward order.
+    fn resume_noirq(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    /// `.resume_early` (`dpm_resume_early`): before any `resume`.
+    fn resume_early(&self) -> Result<(), DevicePmError> {
+        Ok(())
+    }
+    /// `.freeze_late`; `SET_LATE_SYSTEM_SLEEP_PM_OPS` sets it to
+    /// `suspend_late`, as the defaults below follow.
+    fn freeze_late(&self) -> Result<(), DevicePmError> {
+        self.suspend_late()
+    }
+    /// `.freeze_noirq` (`SET_NOIRQ_SYSTEM_SLEEP_PM_OPS`: `suspend_noirq`).
+    fn freeze_noirq(&self) -> Result<(), DevicePmError> {
+        self.suspend_noirq()
+    }
+    /// `.thaw_noirq` (`resume_noirq`).
+    fn thaw_noirq(&self) -> Result<(), DevicePmError> {
+        self.resume_noirq()
+    }
+    /// `.thaw_early` (`resume_early`).
+    fn thaw_early(&self) -> Result<(), DevicePmError> {
+        self.resume_early()
+    }
+    /// `.poweroff_late` (`suspend_late`).
+    fn poweroff_late(&self) -> Result<(), DevicePmError> {
+        self.suspend_late()
+    }
+    /// `.poweroff_noirq` (`suspend_noirq`).
+    fn poweroff_noirq(&self) -> Result<(), DevicePmError> {
+        self.suspend_noirq()
+    }
+    /// `.restore_noirq` (`resume_noirq`).
+    fn restore_noirq(&self) -> Result<(), DevicePmError> {
+        self.resume_noirq()
+    }
+    /// `.restore_early` (`resume_early`).
+    fn restore_early(&self) -> Result<(), DevicePmError> {
+        self.resume_early()
+    }
 }
 /// The hibernation callbacks of a function-pointer registration
 /// ([`register_device_pm_hibernation`]); without them, a
@@ -91,13 +162,47 @@ enum Phase {
     Thaw,
     Poweroff,
     Restore,
+    SuspendLate,
+    SuspendNoirq,
+    ResumeNoirq,
+    ResumeEarly,
+    FreezeLate,
+    FreezeNoirq,
+    ThawNoirq,
+    ThawEarly,
+    PoweroffLate,
+    PoweroffNoirq,
+    RestoreNoirq,
+    RestoreEarly,
 }
-impl Phase {
-    /// Quiescing phases run children before parents.
-    fn reverse(self) -> bool {
-        matches!(self, Phase::Suspend | Phase::Freeze | Phase::Poweroff)
-    }
+
+/// The three phases of one transition (`pm_message_t`): the suspend side
+/// (normal, late, noirq) and the resume side (noirq, early, normal).
+#[derive(Clone, Copy, Debug)]
+struct Transition {
+    suspend: [Phase; 3],
+    resume: [Phase; 3],
 }
+
+/// `PMSG_SUSPEND` / `PMSG_RESUME`.
+const SLEEP: Transition = Transition {
+    suspend: [Phase::Suspend, Phase::SuspendLate, Phase::SuspendNoirq],
+    resume: [Phase::ResumeNoirq, Phase::ResumeEarly, Phase::Resume],
+};
+/// `PMSG_FREEZE` / `PMSG_THAW` (`PMSG_RECOVER`).
+const FREEZE: Transition = Transition {
+    suspend: [Phase::Freeze, Phase::FreezeLate, Phase::FreezeNoirq],
+    resume: [Phase::ThawNoirq, Phase::ThawEarly, Phase::Thaw],
+};
+/// `PMSG_HIBERNATE` / `PMSG_RESTORE`.
+const HIBERNATE: Transition = Transition {
+    suspend: [Phase::Poweroff, Phase::PoweroffLate, Phase::PoweroffNoirq],
+    resume: [Phase::RestoreNoirq, Phase::RestoreEarly, Phase::Restore],
+};
+
+/// `dev->power.is_late_suspended` / `is_noirq_suspended`.
+const LATE: u8 = 1 << 0;
+const NOIRQ: u8 = 1 << 1;
 
 /// Error variants returned from a `DevicePmOps` callback. Alias
 /// of [`DeviceSuspendError`] kept distinct so trait impls don't
@@ -120,6 +225,9 @@ pub struct DevicePmEntry {
     pub ops: Option<Arc<dyn DevicePmOps>>,
     /// The fn-pointer form's hibernation callbacks, if it has its own.
     pub hibernation: Option<HibernationFns>,
+    /// `dev->power.is_late_suspended` / `is_noirq_suspended`, shared by
+    /// every snapshot of this registration.
+    phases: Arc<core::sync::atomic::AtomicU8>,
 }
 impl DevicePmEntry {
     fn run(&self, phase: Phase) -> Result<(), DeviceSuspendError> {
@@ -131,6 +239,18 @@ impl DevicePmEntry {
                 Phase::Thaw => ops.thaw(),
                 Phase::Poweroff => ops.poweroff(),
                 Phase::Restore => ops.restore(),
+                Phase::SuspendLate => ops.suspend_late(),
+                Phase::SuspendNoirq => ops.suspend_noirq(),
+                Phase::ResumeNoirq => ops.resume_noirq(),
+                Phase::ResumeEarly => ops.resume_early(),
+                Phase::FreezeLate => ops.freeze_late(),
+                Phase::FreezeNoirq => ops.freeze_noirq(),
+                Phase::ThawNoirq => ops.thaw_noirq(),
+                Phase::ThawEarly => ops.thaw_early(),
+                Phase::PoweroffLate => ops.poweroff_late(),
+                Phase::PoweroffNoirq => ops.poweroff_noirq(),
+                Phase::RestoreNoirq => ops.restore_noirq(),
+                Phase::RestoreEarly => ops.restore_early(),
             };
         }
         let h = self.hibernation;
@@ -141,6 +261,20 @@ impl DevicePmEntry {
             Phase::Thaw => h.map_or(self.resume, |h| h.thaw)(),
             Phase::Poweroff => h.map_or(self.suspend, |h| h.poweroff)(),
             Phase::Restore => h.map_or(self.resume, |h| h.restore)(),
+            // A fn-pointer registration has no late / noirq callbacks.
+            _ => Ok(()),
+        }
+    }
+    fn flags(&self) -> u8 {
+        self.phases.load(core::sync::atomic::Ordering::Acquire)
+    }
+    fn set(&self, bit: u8, on: bool) {
+        if on {
+            self.phases
+                .fetch_or(bit, core::sync::atomic::Ordering::AcqRel);
+        } else {
+            self.phases
+                .fetch_and(!bit, core::sync::atomic::Ordering::AcqRel);
         }
     }
 }
@@ -187,6 +321,7 @@ pub fn register_device_pm(name: &str, suspend: PmFn, resume: PmFn) {
         resume,
         ops: None,
         hibernation: None,
+        phases: Default::default(),
     });
 }
 /// [`register_device_pm`] with the driver's own hibernation callbacks
@@ -203,6 +338,7 @@ pub fn register_device_pm_hibernation(
         resume,
         ops: None,
         hibernation: Some(hibernation),
+        phases: Default::default(),
     });
 }
 fn register_entry(entry: DevicePmEntry) {
@@ -239,6 +375,7 @@ pub fn register_device_pm_ops(name: &str, ops: Arc<dyn DevicePmOps>) {
         resume: unreachable_resume,
         ops: Some(ops),
         hibernation: None,
+        phases: Default::default(),
     };
     if let Some(slot) = g.iter_mut().find(|e| e.name == name) {
         *slot = entry;
@@ -293,56 +430,138 @@ impl FanoutReport {
     }
 }
 
-/// Call every registered suspend handler in **reverse**
-/// registration order. One device's failure doesn't abort the
-/// chain — we want partial progress so resume can roll back as
-/// much as possible.
+/// `dpm_suspend_start(PMSG_SUSPEND)` + `dpm_suspend_end(PMSG_SUSPEND)`:
+/// every `suspend` in **reverse** registration order, then every
+/// `suspend_late`, then every `suspend_noirq`. One device's failing
+/// `suspend` doesn't abort that pass — we want partial progress so resume
+/// can roll back as much as possible — but it skips the late and noirq
+/// passes, as Linux's `dpm_suspend_start` error does.
 pub fn suspend_all_devices() -> FanoutReport {
-    fan_out(Phase::Suspend)
+    suspend_transition(SLEEP)
 }
-/// `dpm_suspend(PMSG_FREEZE)` before the hibernation snapshot, in reverse
-/// registration order.
+/// `dpm_suspend(PMSG_FREEZE)` + `dpm_suspend_end(PMSG_FREEZE)` before the
+/// hibernation snapshot, in reverse registration order.
 pub fn freeze_all_devices() -> FanoutReport {
-    fan_out(Phase::Freeze)
+    suspend_transition(FREEZE)
 }
-/// `dpm_resume(PMSG_THAW)` after the snapshot, or after a failed image
-/// with [`set_hibernate_recovering`] set, in forward order.
+/// `dpm_resume_start(PMSG_THAW)` + `dpm_resume(PMSG_THAW)` after the
+/// snapshot, or after a failed image with [`set_hibernate_recovering`] set,
+/// in forward order.
 pub fn thaw_all_devices() -> FanoutReport {
-    fan_out(Phase::Thaw)
+    resume_transition(FREEZE)
 }
-/// `dpm_suspend_start(PMSG_HIBERNATE)` before the platform's S4 entry, in
-/// reverse order.
+/// `dpm_suspend_start(PMSG_HIBERNATE)` + `dpm_suspend_end` before the
+/// platform's S4 entry, in reverse order.
 pub fn poweroff_all_devices() -> FanoutReport {
-    fan_out(Phase::Poweroff)
+    suspend_transition(HIBERNATE)
 }
-/// `dpm_resume(PMSG_RESTORE)` in the restored image, in forward order.
+/// `dpm_resume_start(PMSG_RESTORE)` + `dpm_resume(PMSG_RESTORE)` in the
+/// restored image, in forward order.
 pub fn restore_all_devices() -> FanoutReport {
-    fan_out(Phase::Restore)
+    resume_transition(HIBERNATE)
 }
-/// One pass over a registry snapshot; no failure stops it.
-fn fan_out(phase: Phase) -> FanoutReport {
-    let snap = REGISTRY.lock().clone();
-    let mut outcomes = Vec::with_capacity(snap.len());
-    let mut failure_count = 0;
-    let mut run = |entry: &DevicePmEntry| {
+
+/// Record `result` for `entry`: the first error of any phase is the
+/// device's outcome.
+fn note(report: &mut FanoutReport, entry: &DevicePmEntry, result: Result<(), DeviceSuspendError>) {
+    if let Some(o) = report.outcomes.iter_mut().find(|o| o.name == entry.name) {
+        if o.result.is_ok() && result.is_err() {
+            o.result = result;
+            report.failure_count += 1;
+        }
+        return;
+    }
+    if result.is_err() {
+        report.failure_count += 1;
+    }
+    report.outcomes.push(DeviceFanoutOutcome {
+        name: entry.name.clone(),
+        result,
+    });
+}
+
+/// `dpm_resume_noirq` / `dpm_resume_early` for the devices whose matching
+/// suspend phase completed: forward order, flag cleared, errors reported
+/// but not stopping the pass.
+fn resume_flagged(snap: &[DevicePmEntry], phase: Phase, bit: u8, report: &mut FanoutReport) {
+    for entry in snap.iter().filter(|e| e.flags() & bit != 0) {
+        entry.set(bit, false);
+        let result = entry.run(phase);
+        note(report, entry, result);
+    }
+}
+
+/// `dpm_suspend_late` / `dpm_suspend_noirq`: reverse order over the devices
+/// that `eligible` admits, stopping at the first failure. `true` when every
+/// device succeeded.
+fn suspend_phase(
+    snap: &[DevicePmEntry],
+    phase: Phase,
+    bit: u8,
+    eligible: u8,
+    report: &mut FanoutReport,
+) -> bool {
+    for entry in snap.iter().rev() {
+        if eligible != 0 && entry.flags() & eligible == 0 {
+            continue;
+        }
         let result = entry.run(phase);
         if result.is_err() {
-            failure_count += 1;
+            note(report, entry, result);
+            return false;
         }
-        outcomes.push(DeviceFanoutOutcome {
-            name: entry.name.clone(),
-            result,
-        });
+        entry.set(bit, true);
+    }
+    true
+}
+
+fn suspend_transition(t: Transition) -> FanoutReport {
+    let snap = REGISTRY.lock().clone();
+    let mut report = FanoutReport {
+        outcomes: Vec::with_capacity(snap.len()),
+        failure_count: 0,
     };
-    if phase.reverse() {
-        snap.iter().rev().for_each(&mut run);
-    } else {
-        snap.iter().for_each(&mut run);
+    // dpm_suspend: every device, children first; a stale flag from an
+    // earlier, interrupted transition is cleared.
+    for entry in snap.iter().rev() {
+        entry.set(LATE | NOIRQ, false);
+        let result = entry.run(t.suspend[0]);
+        note(&mut report, entry, result);
     }
-    FanoutReport {
-        outcomes,
-        failure_count,
+    if !report.ok() {
+        return report;
     }
+    // dpm_suspend_late, then dpm_suspend_noirq. A failing late phase
+    // resumes the late-suspended devices (dpm_resume_early); a failing noirq
+    // phase resumes the noirq-suspended (dpm_resume_noirq), then the late
+    // ones.
+    if !suspend_phase(&snap, t.suspend[1], LATE, 0, &mut report) {
+        resume_flagged(&snap, t.resume[1], LATE, &mut report);
+        return report;
+    }
+    if !suspend_phase(&snap, t.suspend[2], NOIRQ, LATE, &mut report) {
+        resume_flagged(&snap, t.resume[0], NOIRQ, &mut report);
+        resume_flagged(&snap, t.resume[1], LATE, &mut report);
+        return report;
+    }
+    report
+}
+
+fn resume_transition(t: Transition) -> FanoutReport {
+    let snap = REGISTRY.lock().clone();
+    let mut report = FanoutReport {
+        outcomes: Vec::with_capacity(snap.len()),
+        failure_count: 0,
+    };
+    // dpm_resume_start: dpm_resume_noirq, then dpm_resume_early.
+    resume_flagged(&snap, t.resume[0], NOIRQ, &mut report);
+    resume_flagged(&snap, t.resume[1], LATE, &mut report);
+    // dpm_resume: every registered device, parents first.
+    for entry in snap.iter() {
+        let result = entry.run(t.resume[2]);
+        note(&mut report, entry, result);
+    }
+    report
 }
 
 /// `pm_hibernate_is_recovering`: a thaw after the snapshot or the image
@@ -355,10 +574,12 @@ pub fn hibernate_is_recovering() -> bool {
     RECOVERING.load(core::sync::atomic::Ordering::Acquire)
 }
 
-/// Call every registered resume handler in **forward**
-/// registration order.
+/// `dpm_resume_start(PMSG_RESUME)` + `dpm_resume_end(PMSG_RESUME)`: every
+/// `resume_noirq` (of the devices whose `suspend_noirq` ran), then every
+/// `resume_early` (whose `suspend_late` ran), then every registered
+/// device's `resume`, each in **forward** registration order.
 pub fn resume_all_devices() -> FanoutReport {
-    fan_out(Phase::Resume)
+    resume_transition(SLEEP)
 }
 
 #[doc(hidden)]
@@ -386,6 +607,121 @@ impl Drop for TestRegistryGuard {
         drop(fixtures);
     }
 }
+
+/// Linux `dpm_suspend` → `dpm_suspend_late` → `dpm_suspend_noirq` and
+/// `dpm_resume_noirq` → `dpm_resume_early` → `dpm_resume` across two
+/// devices, the noirq unwind of a failing `suspend_noirq`, and the late /
+/// noirq resume running only for devices whose matching suspend ran.
+fn smoke_device_pm_phases_run_across_all_devices() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    type Log = Arc<IrqSafeSpinLock<Vec<(&'static str, &'static str)>>>;
+    struct Dev {
+        name: &'static str,
+        log: Log,
+        fail_noirq: bool,
+    }
+    impl Dev {
+        fn note(&self, phase: &'static str) -> Result<(), DevicePmError> {
+            self.log.lock().push((self.name, phase));
+            Ok(())
+        }
+    }
+    impl DevicePmOps for Dev {
+        fn suspend(&self) -> Result<(), DevicePmError> {
+            self.note("suspend")
+        }
+        fn resume(&self) -> Result<(), DevicePmError> {
+            self.note("resume")
+        }
+        fn suspend_late(&self) -> Result<(), DevicePmError> {
+            self.note("suspend_late")
+        }
+        fn suspend_noirq(&self) -> Result<(), DevicePmError> {
+            self.note("suspend_noirq")?;
+            if self.fail_noirq {
+                return Err(DevicePmError::Busy);
+            }
+            Ok(())
+        }
+        fn resume_noirq(&self) -> Result<(), DevicePmError> {
+            self.note("resume_noirq")
+        }
+        fn resume_early(&self) -> Result<(), DevicePmError> {
+            self.note("resume_early")
+        }
+    }
+    let _isolated = __test_isolate_registry();
+    let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+    let dev = |name, fail_noirq| {
+        Arc::new(Dev {
+            name,
+            log: log.clone(),
+            fail_noirq,
+        })
+    };
+    register_device_pm_ops("parent", dev("parent", false));
+    register_device_pm_ops("child", dev("child", false));
+    if !suspend_all_devices().ok()
+        || core::mem::take(&mut *log.lock())
+            != [
+                ("child", "suspend"),
+                ("parent", "suspend"),
+                ("child", "suspend_late"),
+                ("parent", "suspend_late"),
+                ("child", "suspend_noirq"),
+                ("parent", "suspend_noirq"),
+            ]
+    {
+        return TestResult::Fail("suspend phases differ from dpm_suspend_start/end");
+    }
+    if !resume_all_devices().ok()
+        || core::mem::take(&mut *log.lock())
+            != [
+                ("parent", "resume_noirq"),
+                ("child", "resume_noirq"),
+                ("parent", "resume_early"),
+                ("child", "resume_early"),
+                ("parent", "resume"),
+                ("child", "resume"),
+            ]
+    {
+        return TestResult::Fail("resume phases differ from dpm_resume_start/end");
+    }
+    // The parent's suspend_noirq fails: dpm_suspend_noirq resumes the
+    // child's noirq, then dpm_suspend_end resumes both early phases.
+    register_device_pm_ops("parent", dev("parent", true));
+    let report = suspend_all_devices();
+    if report.failure_count != 1
+        || report
+            .outcomes
+            .iter()
+            .find(|o| o.name == "parent")
+            .map(|o| o.result)
+            != Some(Err(DevicePmError::Busy))
+        || core::mem::take(&mut *log.lock())
+            != [
+                ("child", "suspend"),
+                ("parent", "suspend"),
+                ("child", "suspend_late"),
+                ("parent", "suspend_late"),
+                ("child", "suspend_noirq"),
+                ("parent", "suspend_noirq"),
+                ("child", "resume_noirq"),
+                ("parent", "resume_early"),
+                ("child", "resume_early"),
+            ]
+    {
+        return TestResult::Fail("a failing suspend_noirq must unwind as dpm_suspend_end does");
+    }
+    // The caller's dpm_resume_end: nothing late or noirq is left.
+    if !resume_all_devices().ok()
+        || core::mem::take(&mut *log.lock()) != [("parent", "resume"), ("child", "resume")]
+    {
+        return TestResult::Fail("after the unwind only the normal resume may run");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("power", smoke_device_pm_phases_run_across_all_devices);
 
 fn smoke_device_pm_unregister_drops_outside_registry_lock() -> narf_kernel_test::TestResult {
     use core::sync::atomic::{AtomicBool, Ordering};

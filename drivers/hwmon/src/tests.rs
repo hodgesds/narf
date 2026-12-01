@@ -1161,6 +1161,162 @@ kernel_test_in!("drivers/hwmon/jc42", smoke_jc42_temp_decode);
 
 // ── dell_smm ──────────────────────────────────────────────────────────
 
+// ── Late registration / unregister (hwmon_device_register_with_info) ──
+
+/// Linux `hwmon_device_register_with_info` works whenever a driver calls
+/// it and `hwmon_device_unregister` removes the class device and frees
+/// its `hwmon_ida` id (`ida_alloc` hands out the lowest free id). A device
+/// registered after the bridge ran gets `hwmon<id>` at once; an
+/// unregistered one loses its node, its registry entry and the snapshot
+/// registered with it, and its number is reused.
+fn smoke_bridge_late_registration_and_unregister() -> TestResult {
+    use crate::registry::{self, HwmonId, RegisteredSensor};
+    use alloc::sync::Arc;
+    narf_filesystem::sysfs::__reset_for_test();
+    registry::__reset_devices_for_test();
+    let dev = |name: &'static str| {
+        Arc::new(FakeTempDevice {
+            name,
+            tdie: Some(41_000),
+            tpackage: None,
+        })
+    };
+    let node = |n: &str| {
+        narf_filesystem::sysfs::sysfs_root()
+            .get_child("class")
+            .and_then(|c| c.get_child("hwmon"))
+            .and_then(|h| h.get_child(n))
+    };
+    let early = registry::register_device(dev("early"));
+    if early != HwmonId(0) || node("hwmon0").is_some() {
+        return TestResult::Fail("registration before the bridge published a node");
+    }
+    crate::sysfs_bridge::populate_hwmon_class();
+    let late = registry::hwmon_device_register_with_info(
+        RegisteredSensor {
+            name: "late",
+            description: "late",
+            bus_loc: "",
+        },
+        dev("late"),
+    );
+    match node("hwmon1") {
+        Some(k)
+            if late == HwmonId(1)
+                && k.attr_show("name").as_deref() == Some("late\n")
+                && k.attr_show("temp1_input").as_deref() == Some("41000\n") => {}
+        _ => return TestResult::Fail("late registration got no hwmon1 node"),
+    }
+    let snapshots = registry::count();
+    if !registry::unregister_device(late)
+        || node("hwmon1").is_some()
+        || registry::device_count() != 1
+        || registry::count() != snapshots - 1
+        || registry::unregister_device(late)
+    {
+        return TestResult::Fail("unregister left the device, its node or its snapshot");
+    }
+    if !registry::unregister_device(early) || node("hwmon0").is_some() {
+        return TestResult::Fail("unregister of a bridge-published device left hwmon0");
+    }
+    // ida_alloc: the freed id 0 comes back first.
+    let again = registry::register_device(dev("again"));
+    let reused = node("hwmon0").and_then(|k| k.attr_show("name"));
+    registry::__reset_devices_for_test();
+    if again != HwmonId(0) || reused.as_deref() != Some("again\n") {
+        return TestResult::Fail("freed hwmon id not reused");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/hwmon/bridge",
+    smoke_bridge_late_registration_and_unregister
+);
+
+/// Linux `hwmon_device_register_with_info` → `device_add`: every class
+/// device announces itself with a KOBJ_ADD uevent once its attributes
+/// exist (`SUBSYSTEM=hwmon`, `DEVPATH` of `hwmon<N>`), and
+/// `hwmon_device_unregister` → `device_del` with KOBJ_REMOVE — for a
+/// device the Stage::Late bridge publishes and for one registered after
+/// it alike. The thermal hand-off follows the same lifetime: a fan
+/// registered after `register_hwmon_cooling_devices` ran is driven by
+/// the governor at once, and an unregistered one no longer is
+/// (`thermal_cooling_device_unregister`).
+fn smoke_bridge_uevents_and_late_cooling_hand_off() -> TestResult {
+    use crate::registry::{self, HwmonId};
+    use alloc::sync::Arc;
+    use core::sync::atomic::Ordering;
+    use narf_filesystem::uevent::{UeventAction, UeventReader};
+    narf_filesystem::sysfs::__reset_for_test();
+    registry::__reset_devices_for_test();
+    narf_power::thermal::init();
+    let mut events = UeventReader::new();
+    let early = Arc::new(FakeControlDevice::new());
+    let early_id = registry::register_device(early.clone());
+    if early_id != HwmonId(0) || !events.drain(8).is_empty() {
+        registry::__reset_devices_for_test();
+        return TestResult::Fail("a device before the bridge announced itself");
+    }
+    crate::sysfs_bridge::populate_hwmon_class();
+    let added = events.drain(8);
+    if added.len() != 1
+        || added[0].action != UeventAction::Add
+        || added[0].devpath != "/class/hwmon/hwmon0"
+        || added[0].subsystem != "hwmon"
+    {
+        registry::__reset_devices_for_test();
+        return TestResult::Fail("bridge publication did not emit KOBJ_ADD for hwmon0");
+    }
+    crate::cooling::register_hwmon_cooling_devices();
+    let late = Arc::new(FakeControlDevice::new());
+    let late_id = registry::register_device(late.clone());
+    let added = events.drain(8);
+    let level = narf_power::thermal::set_cooling_level(66);
+    let result = (|| {
+        if late_id != HwmonId(1)
+            || added.len() != 1
+            || added[0].action != UeventAction::Add
+            || added[0].devpath != "/class/hwmon/hwmon1"
+            || added[0].subsystem != "hwmon"
+        {
+            return Err("late registration did not emit KOBJ_ADD for hwmon1");
+        }
+        if level.is_err()
+            || early.duty.load(Ordering::SeqCst) != 66
+            || late.duty.load(Ordering::SeqCst) != 66
+        {
+            return Err("a fan registered after Stage::Late was not handed to the governor");
+        }
+        if !registry::unregister_device(late_id) {
+            return Err("unregister failed");
+        }
+        let removed = events.drain(8);
+        if removed.len() != 1
+            || removed[0].action != UeventAction::Remove
+            || removed[0].devpath != "/class/hwmon/hwmon1"
+        {
+            return Err("unregister did not emit KOBJ_REMOVE for hwmon1");
+        }
+        if narf_power::thermal::set_cooling_level(77).is_err()
+            || early.duty.load(Ordering::SeqCst) != 77
+            || late.duty.load(Ordering::SeqCst) != 66
+        {
+            return Err("the governor still drives an unregistered device's fan");
+        }
+        Ok(())
+    })();
+    registry::__reset_devices_for_test();
+    narf_power::thermal::init();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "drivers/hwmon/bridge",
+    smoke_bridge_uevents_and_late_cooling_hand_off
+);
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod dell_smm_tests {
     use crate::dell_smm::{DellSmm, SMM_MOCK};

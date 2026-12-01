@@ -293,3 +293,57 @@ fn smoke_io_reserved_pool_maps_normal_nc() -> TestResult {
 }
 #[cfg(target_arch = "aarch64")]
 kernel_test_in!("io/ncdma", smoke_io_reserved_pool_maps_normal_nc);
+
+/// Linux `dma_set_mask_and_coherent` / `dma_supported` (dma-direct) and
+/// the PCI default masks of `pci_setup_device`.
+fn smoke_io_dma_device_masks() -> TestResult {
+    use crate::{dma_alloc_coherent, dma_bit_mask};
+    if dma_bit_mask(64) != u64::MAX
+        || dma_bit_mask(32) != 0xffff_ffff
+        || dma_bit_mask(24) != 0x00ff_ffff
+    {
+        return TestResult::Fail("DMA_BIT_MASK differs from Linux");
+    }
+    let plain = DmaDevice::coherent();
+    if plain.dma_mask() != u64::MAX || plain.coherent_dma_mask() != u64::MAX {
+        return TestResult::Fail("a device-less DmaDevice must keep all-ones masks");
+    }
+    let mut pci = DmaDevice::coherent().with_pci_default_masks();
+    if pci.dma_mask() != dma_bit_mask(32) || pci.coherent_dma_mask() != dma_bit_mask(32) {
+        return TestResult::Fail("PCI functions start at DMA_BIT_MASK(32)");
+    }
+    // atlantic: dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64)).
+    if pci.dma_set_mask_and_coherent(dma_bit_mask(64)).is_err()
+        || pci.dma_mask() != u64::MAX
+        || pci.coherent_dma_mask() != u64::MAX
+    {
+        return TestResult::Fail("a 64-bit mask must be accepted for both masks");
+    }
+    // Below the DMA zone the direct mapping cannot serve the device:
+    // -EIO, both masks unchanged.
+    if pci.dma_set_mask_and_coherent(dma_bit_mask(16)) != Err(IoError::MaskUnsupported)
+        || pci.dma_mask() != u64::MAX
+        || pci.coherent_dma_mask() != u64::MAX
+    {
+        return TestResult::Fail("an unsupported mask must be -EIO and leave the masks");
+    }
+    let zone_ok = cfg!(target_arch = "x86_64");
+    if pci.dma_set_coherent_mask(dma_bit_mask(24)).is_ok() != zone_ok {
+        return TestResult::Fail("the ZONE_DMA limit differs from Linux");
+    }
+    if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain {
+        return TestResult::Pass;
+    }
+    // dma_alloc_coherent honours the coherent mask.
+    let mut low = DmaDevice::coherent();
+    if low.dma_set_mask_and_coherent(dma_bit_mask(32)).is_err() {
+        return TestResult::Fail("a 32-bit mask must be accepted");
+    }
+    match dma_alloc_coherent(&low, PAGE, DomainId::DRIVER_0) {
+        Ok(buf) if buf.dma_addr().raw() + (PAGE as u64 - 1) <= dma_bit_mask(32) => TestResult::Pass,
+        Ok(_) => TestResult::Fail("dma_alloc_coherent ignored the coherent mask"),
+        Err(IoError::NoMemory) => TestResult::Skip("no RAM below 4 GiB"),
+        Err(_) => TestResult::Fail("dma_alloc_coherent failed"),
+    }
+}
+kernel_test_in!("io/ncdma", smoke_io_dma_device_masks);

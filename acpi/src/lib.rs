@@ -2292,6 +2292,72 @@ fn pm1_sleep_control_value(current: u16, slp_typ: u8) -> u16 {
     (current & !(SLP_TYP_MASK | SLP_EN)) | ((slp_typ as u16 & 0x7) << 10) | SLP_EN
 }
 
+/// ACPICA `ACPI_BITMASK_ALL_FIXED_STATUS`: every W1C fixed-event status
+/// bit of PM1 (timer, bus master, global lock, power / sleep button, RTC,
+/// wake).
+pub const PM1_STS_ALL_FIXED: u16 = PM1_STS_TMR
+    | PM1_STS_BM
+    | PM1_STS_GBL
+    | PM1_STS_PWRBTN
+    | PM1_STS_SLPBTN
+    | PM1_STS_RTC
+    | PM1_STS_WAK;
+
+/// ACPICA `acpi_hw_clear_acpi_status`: every PM1 fixed status bit and
+/// every GPE status bit cleared.
+#[cfg(target_arch = "x86_64")]
+pub fn clear_acpi_status() {
+    pm1_status_clear(PM1_STS_ALL_FIXED);
+    gpe_wake::clear_all_gpe_status();
+}
+
+/// ACPICA `acpi_hw_legacy_sleep` (`acpi_enter_sleep_state`): clear
+/// WAK_STS, disable every GPE ([`gpe_wake::disable_all_gpes`]), clear all
+/// ACPI status, enable only the wake GPEs
+/// ([`gpe_wake::enable_all_wakeup_gpes`]), then PM1 control in two
+/// writes: SLP_TYP first, then SLP_TYP | SLP_EN ("to workaround poorly
+/// implemented hardware").
+///
+/// # Safety
+/// As [`pm1_enter_sleep`]: `_PTS(state)` ran and nothing that must
+/// survive is left unsaved. Interrupts are disabled by the caller.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn acpi_hw_legacy_sleep(slp_typ_a: u8, slp_typ_b: u8) {
+    pm1_status_clear(PM1_STS_WAK);
+    gpe_wake::disable_all_gpes();
+    clear_acpi_status();
+    gpe_wake::enable_all_wakeup_gpes();
+    let pm = match fadt_pm() {
+        Some(p) => p,
+        None => return,
+    };
+    const SLP_EN: u16 = 0x2000;
+    for (port, typ) in [(pm.pm1a_cnt, slp_typ_a), (pm.pm1b_cnt, slp_typ_b)] {
+        if port == 0 {
+            continue;
+        }
+        // SAFETY: PM1x_CNT_BLK address from a checksummed FADT; caller
+        // prepared the sleep state (ACPI 6.5 §16.1).
+        unsafe {
+            let port = port as u16;
+            let current = narf_arch::x86_64::io_port::inw(port);
+            let typ_only = pm1_sleep_control_value(current, typ) & !SLP_EN;
+            narf_arch::x86_64::io_port::outw(port, typ_only);
+        }
+    }
+    for (port, typ) in [(pm.pm1a_cnt, slp_typ_a), (pm.pm1b_cnt, slp_typ_b)] {
+        if port == 0 {
+            continue;
+        }
+        // SAFETY: as above; write #2 sets SLP_EN with the same SLP_TYP.
+        unsafe {
+            let port = port as u16;
+            let current = narf_arch::x86_64::io_port::inw(port);
+            narf_arch::x86_64::io_port::outw(port, pm1_sleep_control_value(current, typ));
+        }
+    }
+}
+
 /// PM1 enable register bit positions (mirror PM1_STS_*; ACPI 6.5
 /// §4.8.3.1.2). Setting the corresponding enable bit gates SCI
 /// generation on the matching status bit.

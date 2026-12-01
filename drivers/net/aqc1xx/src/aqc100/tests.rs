@@ -1,30 +1,40 @@
 #![cfg(target_arch = "x86_64")]
-//! Fixture tests for the AQC1xx older-generations (hw_atl) driver.
+//! Fixture tests for the AQC1xx older generations (`hw_atl`).
 //!
 //! The fake here carries its own `FAKE_*` literals transcribed from the
 //! Linux atlantic sources (`drivers/net/ethernet/aquantia/atlantic/`,
-//! torvalds/linux @ 4dce97c6c265544342e716e62fd24bbb232590c5), independent of
-//! the driver constants, so a shared transcription error cannot hide
-//! behind both sides. The fake models a device conversation, not the
-//! driver: register writes have side effects (MIF download steps, MPI
-//! state transitions, RBL/FLB boot paths, the A0 register-reset dance).
+//! 7.4-rc5), independent of the driver constants, so a shared
+//! transcription error cannot hide behind both sides. The fake models a
+//! device conversation, not the driver: register writes have side
+//! effects (MIF download steps, MPI state transitions, RBL/FLB boot
+//! paths, the A0 register-reset dance).
 //!
-//! Pure tests assert hand-computed literals. Conversation tests assert
-//! the exact register values the bring-up sequence leaves behind.
-//!
-//! Assertions are panic-free (`kt_assert!` / `kt_assert_eq!`): the test
-//! kernel cannot unwind, so a panicking smoke would take the whole run
-//! down and silently skip every test after it.
+//! The conversation tests drive the real `hw_atl_ops_b0` /
+//! `hw_atl_ops_a0` and `aq_fw_1x_ops` / `aq_fw_2x_ops` through an
+//! `AqHw` over the fake. Assertions are panic-free (`kt_assert!` /
+//! `kt_assert_eq!`).
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, kt_assert_ne, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use super::*;
-
-use crate::aqc113::RegIo as _;
-use crate::aqc113::{reg_rpf_uc_ctl, reg_rpf_uc_daflsw, reg_rx_dma_tail};
+use crate::hw::{AqHw, AqHwCaps, FwOps, HwOps, RegIo};
+use crate::hw_atl::a0::{sample_a0_wb, HW_ATL_OPS_A0, REG_TX_DMA_DEBUG_CTL};
+use crate::hw_atl::b0::ring::{
+    program_rings, set_rx_tail, start_hw, RxCsumResult, RxDecode, RxdWb,
+};
+use crate::hw_atl::b0::{
+    reg_rpf_uc_ctl, reg_rpf_uc_daflsw, reg_rx_dma_ctl, reg_rx_dma_head_ptr, reg_rx_dma_stat,
+    reg_rx_dma_tail, HW_ATL_OPS_B0, REG_GEN_IRQ_MAP_BASE, REG_IRQ_GLB_CTL, REG_ITR_IAMRLSW,
+    REG_PCI_REG_CONTROL6, REG_RPB_RX_BUF, REG_RPF2_CTL, REG_RX_FLR_RSS_CONTROL1, REG_TPO2_CTL,
+    REG_TX_DMA_TOTAL_REQ_LIMIT,
+};
+use crate::hw_atl::fw2x::fw2x_state_to_mbps;
+use crate::hw_atl::utils::*;
+use crate::nic::AqNicInner;
 
 // ---------------------------------------------------------------------------
 // Fake device (Linux-literal register model)
@@ -41,8 +51,12 @@ const FAKE_MPI_CONTROL: u64 = 0x368;
 const FAKE_MPI_STATE_1X: u64 = 0x36C;
 const FAKE_MPI_STATE_2X: u64 = 0x370;
 const FAKE_UCP_0X370: u64 = 0x370;
+/// FW 1.x efuse address; in FW 2.x the same address is
+/// `HW_ATL_FW2X_MPI_STATE2_ADDR`.
 const FAKE_EFUSE_1X: u64 = 0x374;
 const FAKE_EFUSE_2X: u64 = 0x364;
+/// `HW_ATL_FW2X_MPI_CONTROL2_ADDR` (FW 1.x: the MPI state word).
+const FAKE_MPI_CONTROL2_2X: u64 = 0x36C;
 const FAKE_MBOX_ADDR: u64 = 0x360;
 const FAKE_BOOT_EXIT_CODE: u64 = 0x388;
 const FAKE_DAISY_CHAIN: u64 = 0x704;
@@ -61,26 +75,26 @@ enum FakeBoot {
 }
 
 struct FakeRegs {
-    bank: RefCell<Vec<(u64, u32)>>,
-    log: RefCell<Vec<(u64, u32)>>,
-    mif_mem: RefCell<Vec<(u32, u32)>>,
-    mif_addr: RefCell<u32>,
-    mif_val: RefCell<u32>,
-    mif_cmd: RefCell<u32>,
+    bank: IrqSafeSpinLock<Vec<(u64, u32)>>,
+    log: IrqSafeSpinLock<Vec<(u64, u32)>>,
+    mif_mem: IrqSafeSpinLock<Vec<(u32, u32)>>,
+    mif_addr: IrqSafeSpinLock<u32>,
+    mif_val: IrqSafeSpinLock<u32>,
+    mif_cmd: IrqSafeSpinLock<u32>,
     fw_version: u32,
     mif_id: u32,
     mbox_addr: u32,
     rpc_addr: u32,
     efuse_addr: u32,
     /// FW1x MPI state word (0x36C): low byte state, bits[23:16] HAL speed.
-    mpi_state: RefCell<u32>,
+    mpi_state: IrqSafeSpinLock<u32>,
     /// FW2x MPI state word (0x370): FW2X_RATE_* bits.
-    mpi_state_2x: RefCell<u32>,
+    mpi_state_2x: IrqSafeSpinLock<u32>,
     /// HAL speed code the fake firmware reports after MPI_INIT (FW1x).
     negotiated_hal: u32,
-    ucp370: RefCell<u32>,
+    ucp370: IrqSafeSpinLock<u32>,
     boot: FakeBoot,
-    daisy: RefCell<bool>,
+    daisy: IrqSafeSpinLock<bool>,
     /// When set, MPI_CONTROL writes never move the MPI state (DEINIT hangs).
     mpi_state_frozen: bool,
     /// When set, MIF downloads never complete.
@@ -95,23 +109,23 @@ impl FakeRegs {
 
     fn with_boot(boot: FakeBoot) -> Self {
         let fake = Self {
-            bank: RefCell::new(Vec::new()),
-            log: RefCell::new(Vec::new()),
-            mif_mem: RefCell::new(Vec::new()),
-            mif_addr: RefCell::new(0),
-            mif_val: RefCell::new(0),
-            mif_cmd: RefCell::new(0),
+            bank: IrqSafeSpinLock::new(Vec::new()),
+            log: IrqSafeSpinLock::new(Vec::new()),
+            mif_mem: IrqSafeSpinLock::new(Vec::new()),
+            mif_addr: IrqSafeSpinLock::new(0),
+            mif_val: IrqSafeSpinLock::new(0),
+            mif_cmd: IrqSafeSpinLock::new(0),
             fw_version: 0x01050006,
             mif_id: 0x0000000A,
             mbox_addr: 0x0010_0000,
             rpc_addr: 0x0020_0000,
             efuse_addr: 0x0000_1000,
-            mpi_state: RefCell::new(0),
-            mpi_state_2x: RefCell::new(0),
+            mpi_state: IrqSafeSpinLock::new(0),
+            mpi_state_2x: IrqSafeSpinLock::new(0),
             negotiated_hal: 8,
-            ucp370: RefCell::new(0x12345678),
+            ucp370: IrqSafeSpinLock::new(0x12345678),
             boot,
-            daisy: RefCell::new(false),
+            daisy: IrqSafeSpinLock::new(false),
             mpi_state_frozen: false,
             mif_stuck: false,
             fw2x_mode: false,
@@ -125,7 +139,7 @@ impl FakeRegs {
 
     fn mif_read(&self, addr: u32) -> u32 {
         self.mif_mem
-            .borrow()
+            .lock()
             .iter()
             .find(|(a, _)| *a == addr)
             .map(|(_, v)| *v)
@@ -133,7 +147,7 @@ impl FakeRegs {
     }
 
     fn mif_write(&self, addr: u32, value: u32) {
-        let mut mem = self.mif_mem.borrow_mut();
+        let mut mem = self.mif_mem.lock();
         if let Some(slot) = mem.iter_mut().find(|(a, _)| *a == addr) {
             slot.1 = value;
         } else {
@@ -159,7 +173,7 @@ impl FakeRegs {
 
     fn bank_read(&self, off: u64) -> u32 {
         self.bank
-            .borrow()
+            .lock()
             .iter()
             .rev()
             .find(|(a, _)| *a == off)
@@ -168,7 +182,7 @@ impl FakeRegs {
     }
 
     fn bank_write(&self, off: u64, value: u32) {
-        let mut bank = self.bank.borrow_mut();
+        let mut bank = self.bank.lock();
         if let Some(slot) = bank.iter_mut().rev().find(|(a, _)| *a == off) {
             slot.1 = value;
         } else {
@@ -182,13 +196,13 @@ impl FakeRegs {
 
     fn logged(&self, off: u64, value: u32) -> bool {
         self.log
-            .borrow()
+            .lock()
             .iter()
             .any(|(a, v)| *a == off && *v == value)
     }
 
     fn logged_any(&self, off: u64) -> bool {
-        self.log.borrow().iter().any(|(a, _)| *a == off)
+        self.log.lock().iter().any(|(a, _)| *a == off)
     }
 
     fn set_fw2x(&mut self) {
@@ -201,25 +215,36 @@ impl RegIo for FakeRegs {
         match off {
             FAKE_FW_VER => self.fw_version,
             FAKE_MIF_ID => self.mif_id,
-            FAKE_MIF_CMD => *self.mif_cmd.borrow(),
-            FAKE_MIF_ADDR => *self.mif_addr.borrow(),
-            FAKE_MIF_VAL => *self.mif_val.borrow(),
+            FAKE_MIF_CMD => *self.mif_cmd.lock(),
+            FAKE_MIF_ADDR => *self.mif_addr.lock(),
+            FAKE_MIF_VAL => *self.mif_val.lock(),
             FAKE_MPI_RPC_ADDR => self.rpc_addr,
             FAKE_MBOX_ADDR => self.mbox_addr,
-            FAKE_EFUSE_1X => self.efuse_addr,
+            FAKE_EFUSE_1X => {
+                if self.fw2x_mode {
+                    // FW 2.x: 0x374 is MPI_STATE2, where the firmware
+                    // acknowledges the MPI_CONTROL2 requests it handled
+                    // (Linux polls it for the statistics, temperature,
+                    // FW-request and link-drop bits). The fake handles
+                    // every request at once, so it mirrors control2.
+                    self.bank_read(FAKE_MPI_CONTROL2_2X)
+                } else {
+                    self.efuse_addr
+                }
+            }
             FAKE_EFUSE_2X => self.efuse_addr,
             FAKE_MPI_STATE_1X => {
                 if self.fw2x_mode {
                     self.bank_read(off)
                 } else {
-                    *self.mpi_state.borrow()
+                    *self.mpi_state.lock()
                 }
             }
             FAKE_MPI_STATE_2X => {
                 if self.fw2x_mode {
-                    *self.mpi_state_2x.borrow()
+                    *self.mpi_state_2x.lock()
                 } else {
-                    *self.ucp370.borrow()
+                    *self.ucp370.lock()
                 }
             }
             FAKE_BOOT_EXIT_CODE => match self.boot {
@@ -229,7 +254,7 @@ impl RegIo for FakeRegs {
             FAKE_DAISY_CHAIN => match self.boot {
                 FakeBoot::Neither => 0x06000000,
                 FakeBoot::Flb => {
-                    if *self.daisy.borrow() {
+                    if *self.daisy.lock() {
                         0x10
                     } else {
                         0
@@ -243,25 +268,25 @@ impl RegIo for FakeRegs {
     }
 
     fn write32(&self, off: u64, value: u32) {
-        self.log.borrow_mut().push((off, value));
+        self.log.lock().push((off, value));
         match off {
-            FAKE_MIF_ADDR => *self.mif_addr.borrow_mut() = value,
+            FAKE_MIF_ADDR => *self.mif_addr.lock() = value,
             FAKE_MIF_CMD => {
-                *self.mif_cmd.borrow_mut() = value;
+                *self.mif_cmd.lock() = value;
                 if value & FAKE_MIF_CMD_START != 0 && !self.mif_stuck {
                     // One download step: the firmware loads MIF_VAL from the
                     // device memory at MIF_ADDR, advances MIF_ADDR by 4 and
                     // clears the busy bit. The mailbox transaction id at
                     // mbox_addr + 4 advances on every host read, modelling
                     // the firmware processing the mailbox continuously.
-                    let a = *self.mif_addr.borrow();
+                    let a = *self.mif_addr.lock();
                     let v = self.mif_read(a);
                     if a == self.mbox_addr.wrapping_add(4) {
                         self.mif_write(a, v.wrapping_add(1));
                     }
-                    *self.mif_val.borrow_mut() = v;
-                    *self.mif_addr.borrow_mut() = a.wrapping_add(4);
-                    *self.mif_cmd.borrow_mut() = 0;
+                    *self.mif_val.lock() = v;
+                    *self.mif_addr.lock() = a.wrapping_add(4);
+                    *self.mif_cmd.lock() = 0;
                 }
             }
             FAKE_MPI_CONTROL => {
@@ -269,21 +294,21 @@ impl RegIo for FakeRegs {
                 if !self.fw2x_mode && !self.mpi_state_frozen {
                     let state = value & 0xFF;
                     if state == 2 {
-                        *self.mpi_state.borrow_mut() = (self.negotiated_hal << 16) | 2;
+                        *self.mpi_state.lock() = (self.negotiated_hal << 16) | 2;
                     } else {
-                        let cur = *self.mpi_state.borrow();
-                        *self.mpi_state.borrow_mut() = (cur & !0xFF) | state;
+                        let cur = *self.mpi_state.lock();
+                        *self.mpi_state.lock() = (cur & !0xFF) | state;
                     }
                 }
             }
             FAKE_UCP_0X370 => {
                 if !self.fw2x_mode {
-                    *self.ucp370.borrow_mut() = value;
+                    *self.ucp370.lock() = value;
                 }
             }
             0x404 => {
                 if value == 0x180E0 && self.boot == FakeBoot::Flb {
-                    *self.daisy.borrow_mut() = true;
+                    *self.daisy.lock() = true;
                 }
             }
             FAKE_GLB_SOFT_RES => {
@@ -299,6 +324,18 @@ impl RegIo for FakeRegs {
             _ => self.bank_write(off, value),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pure decode / constant tests
+
+/// An `aq_hw_s` over `fake` with `caps` and the `aq_nic_cfg_start`
+/// defaults for one CPU / one MSI-X vector.
+fn fake_hw(fake: &Arc<FakeRegs>, caps: &'static AqHwCaps) -> AqHw {
+    let regs: Arc<dyn RegIo + Send + Sync> = fake.clone();
+    let mut inner = AqNicInner::new(AqHw::new(regs, caps), &HW_ATL_OPS_B0, 1);
+    inner.aq_nic_cfg_start(3, 1, (0xFFFF, 0, 0), false);
+    inner.hw
 }
 
 // ---------------------------------------------------------------------------
@@ -345,23 +382,23 @@ fn smoke_aqc100_name_and_speed_for_known_ids() -> TestResult {
     kt_assert_eq!(name_for(0x0001), "aqc107");
     kt_assert_eq!(name_for(0xFFFF), "aqc100");
     // B1 caps: aqc100 10G|5G|2G5|1G|100M = 0x1F; aqc108 0x1E; aqc109 0x1C.
-    kt_assert_eq!(speed_mask_for(0x00B1, Backend::B1), 0x1F);
-    kt_assert_eq!(speed_mask_for(0x07B1, Backend::B1), 0x1F);
-    kt_assert_eq!(speed_mask_for(0x08B1, Backend::B1), 0x1E);
-    kt_assert_eq!(speed_mask_for(0x09B1, Backend::B1), 0x1C);
-    kt_assert_eq!(speed_mask_for(0x11B1, Backend::B1), 0x1E);
-    kt_assert_eq!(speed_mask_for(0x12B1, Backend::B1), 0x1C);
-    kt_assert_eq!(speed_mask_for(0x87B1, Backend::B1), 0x1F);
-    kt_assert_eq!(speed_mask_for(0x92B1, Backend::B1), 0x1C);
+    kt_assert_eq!(speed_mask_for(0x00B1, 0), 0x1F);
+    kt_assert_eq!(speed_mask_for(0x07B1, 0), 0x1F);
+    kt_assert_eq!(speed_mask_for(0x08B1, 0), 0x1E);
+    kt_assert_eq!(speed_mask_for(0x09B1, 0), 0x1C);
+    kt_assert_eq!(speed_mask_for(0x11B1, 0), 0x1E);
+    kt_assert_eq!(speed_mask_for(0x12B1, 0), 0x1C);
+    kt_assert_eq!(speed_mask_for(0x87B1, 0), 0x1F);
+    kt_assert_eq!(speed_mask_for(0x92B1, 0), 0x1C);
     // A0 caps differ only for aqc100: no 10G (0x1E, not 0x1F).
-    kt_assert_eq!(speed_mask_for(0xD100, Backend::A0), 0x1E);
-    kt_assert_eq!(speed_mask_for(0xD107, Backend::A0), 0x1F);
-    kt_assert_eq!(speed_mask_for(0xD108, Backend::A0), 0x1E);
-    kt_assert_eq!(speed_mask_for(0xD109, Backend::A0), 0x1C);
-    kt_assert_eq!(speed_mask_for(0x0001, Backend::A0), 0x1F);
+    kt_assert_eq!(speed_mask_for(0xD100, 1), 0x1E);
+    kt_assert_eq!(speed_mask_for(0xD107, 1), 0x1F);
+    kt_assert_eq!(speed_mask_for(0xD108, 1), 0x1E);
+    kt_assert_eq!(speed_mask_for(0xD109, 1), 0x1C);
+    kt_assert_eq!(speed_mask_for(0x0001, 1), 0x1F);
     // B0 caps match B1 caps.
-    kt_assert_eq!(speed_mask_for(0xD100, Backend::B0), 0x1F);
-    kt_assert_eq!(speed_mask_for(0xD109, Backend::B0), 0x1C);
+    kt_assert_eq!(speed_mask_for(0xD100, 2), 0x1F);
+    kt_assert_eq!(speed_mask_for(0xD109, 2), 0x1C);
     TestResult::Pass
 }
 kernel_test_in!(
@@ -370,50 +407,35 @@ kernel_test_in!(
 );
 
 fn smoke_aqc100_fw_gen_for_version() -> TestResult {
-    kt_assert_eq!(fw_gen_for(0x01050006), Some(FwGen::Fw1x));
-    kt_assert_eq!(fw_gen_for(0x01060000), Some(FwGen::Fw1x));
-    kt_assert_eq!(fw_gen_for(0x01050005), None);
-    kt_assert_eq!(fw_gen_for(0x02000000), Some(FwGen::Fw2x));
-    kt_assert_eq!(fw_gen_for(0x03010026), Some(FwGen::Fw2x));
-    kt_assert_eq!(fw_gen_for(0x04000000), Some(FwGen::Fw2x));
-    kt_assert_eq!(fw_gen_for(0), None);
-    kt_assert_eq!(fw_gen_for(0x05000000), None);
+    // hw_atl_utils_initfw: hw_atl_utils_ver_match against
+    // HW_ATL_FW_VER_1X 0x01050006 / 2X 0x02000000 / 3X / 4X.
+    let ops = |v: u32| fw_ops_for_version(v).map(|o| o.name());
+    kt_assert_eq!(ops(0x01050006), Some("aq_fw_1x_ops"));
+    kt_assert_eq!(ops(0x01060000), Some("aq_fw_1x_ops"));
+    kt_assert_eq!(ops(0x01050005), None);
+    kt_assert_eq!(ops(0x02000000), Some("aq_fw_2x_ops"));
+    kt_assert_eq!(ops(0x03010026), Some("aq_fw_2x_ops"));
+    kt_assert_eq!(ops(0x04000000), Some("aq_fw_2x_ops"));
+    kt_assert_eq!(ops(0), None);
+    kt_assert_eq!(ops(0x05000000), None);
+    kt_assert!(hw_atl_utils_ver_match(0x01050006, 0x01050006));
+    kt_assert!(!hw_atl_utils_ver_match(0x02000000, 0x01FFFFFF));
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc100", smoke_aqc100_fw_gen_for_version);
 
 fn smoke_aqc100_chip_features() -> TestResult {
-    kt_assert_eq!(
-        chip_features(0x00000001),
-        Some(ChipFeatures {
-            backend: Backend::A0,
-            tpo2: false,
-            rpf2: false,
-        })
-    );
-    kt_assert_eq!(
-        chip_features(0x00000002),
-        Some(ChipFeatures {
-            backend: Backend::B0,
-            tpo2: true,
-            rpf2: true,
-        })
-    );
-    kt_assert_eq!(
-        chip_features(0x0000000A),
-        Some(ChipFeatures {
-            backend: Backend::B1,
-            tpo2: true,
-            rpf2: true,
-        })
-    );
-    kt_assert_eq!(chip_features(0x00000003), None);
-    kt_assert_eq!(chip_features(0x00000000), None);
-    // The low nibble alone selects the backend (upper bits ignored).
-    kt_assert_eq!(
-        chip_features(0xDEAD_BEEA).map(|f| f.backend),
-        Some(Backend::B1)
-    );
+    // hw_atl_utils_hw_chip_features_init: ATLANTIC 0x00800000 always;
+    // rev 1: A0 0x01000000 | MPI_AQ 0x10 | MIPS 0x1; rev 2: B0
+    // 0x02000000 | MPI_AQ | MIPS | TPO2 0x2 | RPF2 0x4; rev 0xA: B1
+    // 0x04000000 | the same.
+    kt_assert_eq!(hw_atl_utils_hw_chip_features(0x1), 0x0180_0011);
+    kt_assert_eq!(hw_atl_utils_hw_chip_features(0x2), 0x0280_0017);
+    kt_assert_eq!(hw_atl_utils_hw_chip_features(0xA), 0x0480_0017);
+    kt_assert_eq!(hw_atl_utils_hw_chip_features(0x3), 0x0080_0000);
+    kt_assert_eq!(hw_atl_utils_hw_chip_features(0x0), 0x0080_0000);
+    // Only the low nibble of the low byte selects the revision.
+    kt_assert_eq!(hw_atl_utils_hw_chip_features(0xDEAD_BEEA), 0x0480_0017);
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc100", smoke_aqc100_chip_features);
@@ -460,37 +482,39 @@ fn smoke_aqc100_fw2x_rate_mask() -> TestResult {
 kernel_test_in!("drivers/net/aqc100", smoke_aqc100_fw2x_rate_mask);
 
 fn smoke_aqc100_link_status_decode() -> TestResult {
-    // FW1x: MPI_STATE 0x36C low byte = state, bits[23:16] = HAL speed code.
-    let st = |speed: u32, state: u32| (speed << 16) | state;
+    // FW1x hw_atl_utils_mpi_get_link_status: speed = state >> 16 as a
+    // HAL_ATLANTIC_RATE_* code; an unknown code is -EBUSY.
+    kt_assert_eq!(hal_rate_to_mbps(1), Some(10000));
+    kt_assert_eq!(hal_rate_to_mbps(2), Some(5000));
+    kt_assert_eq!(hal_rate_to_mbps(4), Some(5000));
+    kt_assert_eq!(hal_rate_to_mbps(8), Some(2500));
+    kt_assert_eq!(hal_rate_to_mbps(16), Some(1000));
+    kt_assert_eq!(hal_rate_to_mbps(32), Some(100));
+    kt_assert_eq!(hal_rate_to_mbps(0), Some(0));
+    kt_assert_eq!(hal_rate_to_mbps(64), None);
+    // FW2x aq_fw2x_update_link_status: highest rate wins.
+    kt_assert_eq!(fw2x_state_to_mbps(0x800), 10000);
+    kt_assert_eq!(fw2x_state_to_mbps(0x400), 5000);
+    kt_assert_eq!(fw2x_state_to_mbps(0x200), 2500);
+    kt_assert_eq!(fw2x_state_to_mbps(0x100), 1000);
+    kt_assert_eq!(fw2x_state_to_mbps(0x020), 100);
+    kt_assert_eq!(fw2x_state_to_mbps(0xF20), 10000);
+    kt_assert_eq!(fw2x_state_to_mbps(0x220), 2500);
+    kt_assert_eq!(fw2x_state_to_mbps(0x0), 0);
+    // The op itself: a DEINIT state with a valid speed code still reads
+    // up (Linux never looks at the state field); 64 is -EBUSY and the
+    // previous status stands.
+    let fake = Arc::new(FakeRegs::new());
+    let mut hw = fake_hw(&fake, &crate::pci::HW_ATL_B0_CAPS_AQC107);
+    *fake.mpi_state.lock() = 1 << 16;
+    kt_assert!(AQ_FW_1X_OPS.update_link_status(&mut hw).is_ok());
+    kt_assert_eq!(hw.aq_link_status.mbps, 10000);
+    *fake.mpi_state.lock() = (64 << 16) | 2;
     kt_assert_eq!(
-        link_status_1x_decode(st(1, 2)),
-        LinkStatus {
-            carrier: true,
-            mbps: 10000,
-            full_duplex: true,
-        }
+        AQ_FW_1X_OPS.update_link_status(&mut hw),
+        Err(NicError::Busy)
     );
-    kt_assert_eq!(link_status_1x_decode(st(2, 2)).mbps, 5000);
-    kt_assert_eq!(link_status_1x_decode(st(4, 2)).mbps, 5000);
-    kt_assert_eq!(link_status_1x_decode(st(8, 2)).mbps, 2500);
-    kt_assert_eq!(link_status_1x_decode(st(16, 2)).mbps, 1000);
-    kt_assert_eq!(link_status_1x_decode(st(32, 2)).mbps, 100);
-    kt_assert!(!link_status_1x_decode(st(0, 2)).carrier);
-    kt_assert!(!link_status_1x_decode(st(64, 2)).carrier);
-    // Linux decodes the speed field only (`hw_atl_utils_mpi_get_link_status`
-    // never looks at the state field; the caller treats mbps != 0 as
-    // carrier) — a DEINIT state with a valid speed code still reads up.
-    kt_assert!(link_status_1x_decode(st(1, 0)).carrier);
-    kt_assert_eq!(link_status_1x_decode(st(1, 0)).mbps, 10000);
-    // FW2x: rate bits in MPI_STATE 0x370, priority 10G > 5G > 2G5 > 1G > 100M.
-    kt_assert_eq!(link_status_2x_decode(0x800).mbps, 10000);
-    kt_assert_eq!(link_status_2x_decode(0x400).mbps, 5000);
-    kt_assert_eq!(link_status_2x_decode(0x200).mbps, 2500);
-    kt_assert_eq!(link_status_2x_decode(0x100).mbps, 1000);
-    kt_assert_eq!(link_status_2x_decode(0x020).mbps, 100);
-    kt_assert_eq!(link_status_2x_decode(0xF20).mbps, 10000);
-    kt_assert_eq!(link_status_2x_decode(0x220).mbps, 2500);
-    kt_assert!(!link_status_2x_decode(0x0).carrier);
+    kt_assert_eq!(hw.aq_link_status.mbps, 10000);
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc100", smoke_aqc100_link_status_decode);
@@ -690,92 +714,77 @@ fn smoke_aqc100_sample_a0_completion() -> TestResult {
 kernel_test_in!("drivers/net/aqc100", smoke_aqc100_sample_a0_completion);
 
 // ---------------------------------------------------------------------------
-// Conversation tests: simulated device bring-up
+// Conversation tests: hw_atl_ops_* + aq_fw_*_ops over the fake
 // ---------------------------------------------------------------------------
 
-/// Drive the FW1x B1 bring-up sequence against the fake, asserting the
-/// register values the sequence leaves behind. MAC 52:54:00:AB:CD:EF is
-/// preloaded in the fake efuse memory.
-fn fake_bringup_fw1x_b1(fake: &FakeRegs) -> TestResult {
-    let version = match soft_reset(fake) {
-        Ok(v) => v,
-        Err(_) => return TestResult::Fail("soft_reset"),
-    };
-    kt_assert_eq!(version, 0x01050006);
-    let features = match chip_features(fake.read32(FAKE_MIF_ID)) {
-        Some(f) => f,
-        None => return TestResult::Fail("chip features"),
-    };
-    kt_assert_eq!(features.backend, Backend::B1);
-    kt_assert_eq!(fw_gen_for(version), Some(FwGen::Fw1x));
-    let (mbox, rpc) = match fw_mpi_init(fake, FwGen::Fw1x) {
-        Ok(p) => p,
-        Err(_) => return TestResult::Fail("fw_mpi_init"),
-    };
-    kt_assert_eq!(mbox, 0x0010_0000);
-    kt_assert_eq!(rpc, 0x0020_0000);
-    let mac = match get_mac_permanent(fake, FwGen::Fw1x, true) {
-        Ok(m) => m,
-        Err(_) => return TestResult::Fail("get_mac_permanent"),
-    };
-    kt_assert_eq!(mac, [0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF]);
-    if hw_reset(fake, Backend::B1, mbox, FwGen::Fw1x).is_err() {
-        return TestResult::Fail("hw_reset");
+/// `aq_nic_hw_prepare` + `get_mac_permanent` + `aq_nic_init`'s
+/// `hw_reset` / `hw_init` for `ops` against the fake.
+fn fake_bringup(
+    fake: &Arc<FakeRegs>,
+    ops: &dyn HwOps,
+    caps: &'static AqHwCaps,
+) -> Result<(AqHw, &'static dyn FwOps), &'static str> {
+    let mut hw = fake_hw(fake, caps);
+    ops.hw_soft_reset(&mut hw).map_err(|_| "hw_soft_reset")?;
+    let fw = ops.hw_prepare(&mut hw).map_err(|_| "hw_prepare")?;
+    let mac = fw
+        .get_mac_permanent(&mut hw)
+        .map_err(|_| "get_mac_permanent")?;
+    if mac != [0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF] {
+        return Err("permanent MAC wrong");
     }
-    if hw_init(fake, features, FwGen::Fw1x, mac, 0x1F).is_err() {
-        return TestResult::Fail("hw_init");
-    }
-    TestResult::Pass
+    ops.hw_reset(&mut hw).map_err(|_| "hw_reset")?;
+    ops.hw_init(&mut hw, &mac).map_err(|_| "hw_init")?;
+    Ok((hw, fw))
 }
 
 fn smoke_aqc100_fake_bringup_fw1x_b1() -> TestResult {
-    let fake = FakeRegs::new();
+    let fake = Arc::new(FakeRegs::new());
     fake.preload_efuse_mac([0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF]);
-    let r = fake_bringup_fw1x_b1(&fake);
-    if !matches!(r, TestResult::Pass) {
-        return r;
-    }
-
+    let (mut hw, fw) = match fake_bringup(&fake, &HW_ATL_OPS_B0, &crate::pci::HW_ATL_B0_CAPS_AQC107)
+    {
+        Ok(x) => x,
+        Err(e) => return TestResult::Fail(e),
+    };
+    kt_assert_eq!(fw.name(), "aq_fw_1x_ops");
+    kt_assert_eq!(hw.fw_ver_actual, 0x01050006);
+    kt_assert_eq!(hw.chip_features, 0x0480_0017);
+    kt_assert_eq!(hw.mbox_addr, 0x0010_0000);
+    kt_assert_eq!(hw.rpc_addr, 0x0020_0000);
     // MPI_CONTROL: speed mask 0x1F << 16, state INIT (2).
     kt_assert_eq!(fake.observed(FAKE_MPI_CONTROL), 0x001F0002);
     // The fake firmware negotiated 2G5 (HAL code 8) on MPI_INIT.
-    kt_assert_eq!(read_link_status(&fake, FwGen::Fw1x).mbps, 2500);
-    kt_assert!(read_link_status(&fake, FwGen::Fw1x).carrier);
+    kt_assert!(fw.update_link_status(&mut hw).is_ok());
+    kt_assert_eq!(hw.aq_link_status.mbps, 2500);
     // TPO2 / RPF2 chip features are wired.
     kt_assert_eq!(fake.observed(0x7040), 0x10000);
     kt_assert_eq!(fake.observed(0x5040), 0xF0000);
-    // RX flow control mode = 1 (bits [5:4] of 0x5700).
+    // RX flow control mode = 1 (bits [5:4] of 0x5700), RSS off.
     kt_assert_eq!(fake.observed(0x5700) & 0x30, 0x10);
     kt_assert_eq!(fake.observed(0x54C0), 0);
     // Unicast filters: only filter 0 enabled; every filter acts HOST.
-    // (Filter 0's control word is overwritten by mac_addr_set below.)
     kt_assert_eq!(fake.observed(reg_rpf_uc_ctl(1)), 0x00010000);
     kt_assert_eq!(fake.observed(reg_rpf_uc_ctl(32)), 0x00010000);
     // MAC filter words at filter 0, with NO tag field (hw_atl2-only).
     kt_assert_eq!(fake.observed(reg_rpf_uc_daflsw(0)), 0x00ABCDEF);
     kt_assert_eq!(fake.observed(reg_rpf_uc_ctl(0)), 0x80015254);
-    // Multicast masks, VLAN TPIDs, VLAN control (B1 = 0xE).
     kt_assert_eq!(fake.observed(0x5270), 0);
     kt_assert_eq!(fake.observed(0x5250), 0x10FFF);
     kt_assert_eq!(fake.observed(0x5284), 0x88A88100);
     kt_assert_eq!(fake.observed(0x5280), 0xE);
-    // Writeback interrupts enabled.
     kt_assert_eq!(fake.observed(0x5A30), 0x4);
     kt_assert_eq!(fake.observed(0x7B40), 0x2);
-    // Broadcast action HOST + threshold 0xFFFF.
     kt_assert_eq!(fake.observed(0x5100), 0xFFFF1000);
-    // PCI control 6 MRRS + TX DMA request limit.
     kt_assert_eq!(fake.observed(0x1014), 0x404);
     kt_assert_eq!(fake.observed(0x7B20), 24);
-    // Interrupts: single-vector GLB, auto-mask all ones, B1 gen map.
     kt_assert_eq!(fake.observed(0x2300), 0x20000022);
     kt_assert_eq!(fake.observed(0x2090), 0xFFFF_FFFF);
     kt_assert_eq!(fake.observed(0x2180), 0x88880000);
 
-    // Rings: program, pre-fill, tail, start.
+    // Rings (aq_vec_init for vector 0) + start.
     let tx_base: u64 = 0x0000_1000_0000;
     let rx_base: u64 = 0x0000_2000_0000;
-    program_rings(&fake, tx_base, rx_base);
+    program_rings(&*fake, tx_base, rx_base, 256);
     kt_assert_eq!(fake.observed(0x7C00), tx_base as u32);
     kt_assert_eq!(fake.observed(0x7C04), (tx_base >> 32) as u32);
     kt_assert_eq!(fake.observed(0x5B00), rx_base as u32);
@@ -785,13 +794,16 @@ fn smoke_aqc100_fake_bringup_fw1x_b1() -> TestResult {
     kt_assert_eq!(fake.observed(0x7C10), 0);
     kt_assert_eq!(fake.observed(0x5B18), 2);
     kt_assert_eq!(fake.observed(0x2100), 0x80008000);
-    set_rx_tail(&fake, 255);
+    set_rx_tail(&*fake, 0, 255);
     kt_assert_eq!(fake.observed(reg_rx_dma_tail(0)), 255);
-    start_hw(&fake);
+    start_hw(&*fake);
     kt_assert_eq!(fake.observed(0x7C08), 0x80000100);
     kt_assert_eq!(fake.observed(0x5B08), 0x80000100);
     kt_assert_eq!(fake.observed(0x5700) & 0x1, 0x1);
     kt_assert_eq!(fake.observed(0x7900) & 0x1, 0x1);
+    // hw_atl_fw1x_deinit: speed 0 then MPI_DEINIT (dirty wake set).
+    kt_assert!(fw.deinit(&mut hw).is_ok());
+    kt_assert_eq!(fake.observed(FAKE_MPI_CONTROL), 0x0200_0000);
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc100", smoke_aqc100_fake_bringup_fw1x_b1);
@@ -800,49 +812,33 @@ fn smoke_aqc100_fake_bringup_fw2x_b1() -> TestResult {
     let mut fake = FakeRegs::new();
     fake.set_fw2x();
     fake.fw_version = 0x02000005;
-    fake.mpi_state_2x = RefCell::new(0x200); // Firmware reports 2G5.
+    fake.mpi_state_2x = IrqSafeSpinLock::new(0x200); // Firmware reports 2G5.
     fake.preload_efuse_mac([0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF]);
-
-    let version = match soft_reset(&fake) {
-        Ok(v) => v,
-        Err(_) => return TestResult::Fail("soft_reset"),
+    let fake = Arc::new(fake);
+    let (mut hw, fw) = match fake_bringup(&fake, &HW_ATL_OPS_B0, &crate::pci::HW_ATL_B0_CAPS_AQC107)
+    {
+        Ok(x) => x,
+        Err(e) => return TestResult::Fail(e),
     };
-    kt_assert_eq!(fw_gen_for(version), Some(FwGen::Fw2x));
-    let features = match chip_features(fake.read32(FAKE_MIF_ID)) {
-        Some(f) => f,
-        None => return TestResult::Fail("chip features"),
-    };
-    kt_assert_eq!(features.backend, Backend::B1);
-    let (mbox, rpc) = match fw_mpi_init(&fake, FwGen::Fw2x) {
-        Ok(p) => p,
-        Err(_) => return TestResult::Fail("fw_mpi_init"),
-    };
-    kt_assert_eq!(mbox, 0x0010_0000);
-    kt_assert_eq!(rpc, 0x0020_0000);
-    let mac = match get_mac_permanent(&fake, FwGen::Fw2x, true) {
-        Ok(m) => m,
-        Err(_) => return TestResult::Fail("get_mac_permanent"),
-    };
-    kt_assert_eq!(mac, [0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF]);
-    if hw_reset(&fake, Backend::B1, mbox, FwGen::Fw2x).is_err() {
-        return TestResult::Fail("hw_reset");
-    }
-    if hw_init(&fake, features, FwGen::Fw2x, mac, 0x1F).is_err() {
-        return TestResult::Fail("hw_init");
-    }
-
-    // FW2x: MPI_CONTROL carries the rate mask, CONTROL2 the FC bits.
+    kt_assert_eq!(fw.name(), "aq_fw_2x_ops");
+    kt_assert_eq!(hw.mbox_addr, 0x0010_0000);
+    kt_assert_eq!(hw.rpc_addr, 0x0020_0000);
+    // FW2x: MPI_CONTROL carries the rate mask, CONTROL2 the FC bits
+    // (PAUSE | ASYM_PAUSE from set_state(MPI_INIT), fc FULL) plus
+    // CAPS_HI_STATISTICS (bit 30), toggled by hw_init's update_stats.
     kt_assert_eq!(fake.observed(FAKE_MPI_CONTROL), 0xF20);
-    kt_assert_eq!(fake.observed(0x36C), 0x18);
-    kt_assert_eq!(fake.observed(0x36C) & (1 << 22), 0); // LINK_DROP cleared.
-    kt_assert_eq!(read_link_status(&fake, FwGen::Fw2x).mbps, 2500);
-    kt_assert!(read_link_status(&fake, FwGen::Fw2x).carrier);
-    // Shared B1 register writes still land.
+    kt_assert_eq!(fake.observed(0x36C), 0x4000_0018);
+    kt_assert!(fw.update_link_status(&mut hw).is_ok());
+    kt_assert_eq!(hw.aq_link_status.mbps, 2500);
     kt_assert_eq!(fake.observed(0x7040), 0x10000);
     kt_assert_eq!(fake.observed(0x5040), 0xF0000);
     kt_assert_eq!(fake.observed(0x5280), 0xE);
     kt_assert_eq!(fake.observed(0x1014), 0x404);
     kt_assert_eq!(fake.observed(0x7B20), 24);
+    // aq_fw2x_deinit: rate mask 0, LINK_DROP (bit 22) raised.
+    kt_assert!(fw.deinit(&mut hw).is_ok());
+    kt_assert_eq!(fake.observed(FAKE_MPI_CONTROL), 0);
+    kt_assert_eq!(fake.observed(0x36C) & (1 << 22), 1 << 22);
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc100", smoke_aqc100_fake_bringup_fw2x_b1);
@@ -852,49 +848,27 @@ fn smoke_aqc100_fake_bringup_a0() -> TestResult {
     fake.fw_version = 0x01050006;
     fake.mif_id = 0x00000001;
     fake.preload_efuse_mac([0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF]);
-
-    let version = match soft_reset(&fake) {
-        Ok(v) => v,
-        Err(_) => return TestResult::Fail("soft_reset"),
+    let fake = Arc::new(fake);
+    let (hw, _fw) = match fake_bringup(&fake, &HW_ATL_OPS_A0, &crate::pci::HW_ATL_A0_CAPS_AQC107) {
+        Ok(x) => x,
+        Err(e) => return TestResult::Fail(e),
     };
-    kt_assert_eq!(version, 0x01050006);
-    let features = match chip_features(fake.read32(FAKE_MIF_ID)) {
-        Some(f) => f,
-        None => return TestResult::Fail("chip features"),
-    };
-    kt_assert_eq!(features.backend, Backend::A0);
-    let (mbox, _) = match fw_mpi_init(&fake, FwGen::Fw1x) {
-        Ok(p) => p,
-        Err(_) => return TestResult::Fail("fw_mpi_init"),
-    };
-    let mac = match get_mac_permanent(&fake, FwGen::Fw1x, true) {
-        Ok(m) => m,
-        Err(_) => return TestResult::Fail("get_mac_permanent"),
-    };
-    if hw_reset(&fake, Backend::A0, mbox, FwGen::Fw1x).is_err() {
-        return TestResult::Fail("hw_reset");
-    }
-    if hw_init(&fake, features, FwGen::Fw1x, mac, 0x1F).is_err() {
-        return TestResult::Fail("hw_init");
-    }
-
+    kt_assert_eq!(hw.chip_features, 0x0180_0011);
     // A0 TX DMA debug ctl writes: 0x800000b8 then 0xb8.
     kt_assert!(fake.logged(0x8920, 0x800000B8));
     kt_assert!(fake.logged(0x8920, 0x000000B8));
-    // A0 interrupts use the all-8s generation map.
+    // A0 interrupts use the all-8s general map.
     kt_assert_eq!(fake.observed(0x2180), 0x88888888);
-    // A0: no 0x7040 feature bit, no 0x5040 write, VLAN ctl 0x2.
+    // A0: 0x7040 zero, no 0x5040 write, VLAN ctl 0x2.
     kt_assert_eq!(fake.observed(0x7040), 0);
     kt_assert!(!fake.logged_any(0x5040));
     kt_assert_eq!(fake.observed(0x5280), 0x2);
     // A0 writes neither PCI_CONTROL6 nor the TX DMA request limit.
     kt_assert!(!fake.logged_any(0x1014));
     kt_assert!(!fake.logged_any(0x7B20));
-    // Shared RX path still lands.
     kt_assert_eq!(fake.observed(0x54C0), 0);
     kt_assert_eq!(fake.observed(reg_rpf_uc_ctl(0)), 0x80015254);
     kt_assert_eq!(fake.observed(0x5284), 0x88A88100);
-    kt_assert_eq!(read_link_status(&fake, FwGen::Fw1x).mbps, 2500);
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc100", smoke_aqc100_fake_bringup_a0);
@@ -902,69 +876,84 @@ kernel_test_in!("drivers/net/aqc100", smoke_aqc100_fake_bringup_a0);
 fn smoke_aqc100_fake_rbl_boot() -> TestResult {
     // ROM boot with a valid exit code boots through the RBL path.
     let fake = FakeRegs::with_boot(FakeBoot::Rbl(0x0001));
-    fake.preload_efuse_mac([0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF]);
-    if soft_reset(&fake).is_err() {
-        return TestResult::Fail("rbl soft_reset");
-    }
+    kt_assert!(soft_reset_regs(&fake).is_ok());
     kt_assert!(fake.logged(FAKE_BOOT_EXIT_CODE, FAKE_BOOT_MARKER));
-    // The bring-up helper reads the permanent MAC from efuse, so the
-    // second fake needs the same preload as the first — without it the
-    // efuse reads return 0 and get_mac_permanent falls back.
-    let bringup = FakeRegs::with_boot(FakeBoot::Rbl(0x0001));
-    bringup.preload_efuse_mac([0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF]);
-    let r = fake_bringup_fw1x_b1(&bringup);
-    if !matches!(r, TestResult::Pass) {
-        return r;
-    }
-
+    let fake = Arc::new(FakeRegs::with_boot(FakeBoot::Rbl(0x0001)));
+    fake.preload_efuse_mac([0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF]);
+    let (hw, _) = match fake_bringup(&fake, &HW_ATL_OPS_B0, &crate::pci::HW_ATL_B0_CAPS_AQC107) {
+        Ok(x) => x,
+        Err(e) => return TestResult::Fail(e),
+    };
+    kt_assert!(hw.rbl_enabled);
     // ROM boot with exit code 0xF1A7 means no firmware was detected.
     let fake = FakeRegs::with_boot(FakeBoot::Rbl(0xF1A7));
-    kt_assert!(matches!(soft_reset(&fake), Err(NicError::NoFirmware)));
+    kt_assert!(matches!(soft_reset_regs(&fake), Err(NicError::NoFirmware)));
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc100", smoke_aqc100_fake_rbl_boot);
 
 fn smoke_aqc100_fake_boot_failures() -> TestResult {
-    // Neither RBL nor FLB: the tight entry loop exhausts and errors.
+    // Neither RBL nor FLB: "Neither RBL nor FLB firmware started",
+    // -EOPNOTSUPP.
     let fake = FakeRegs::with_boot(FakeBoot::Neither);
-    kt_assert!(matches!(soft_reset(&fake), Err(NicError::Other(_))));
+    kt_assert!(matches!(
+        soft_reset_regs(&fake),
+        Err(NicError::NotSupported)
+    ));
 
-    // FW1x DEINIT never completes: the 10ms poll times out.
-    // The fake boots at MPI state DEINIT (0), so the poll would
-    // pass immediately unless the state starts elsewhere — park
-    // it at INIT so the frozen transition has to time out.
+    // FW1x DEINIT never lands: the 10 ms poll times out. Park the MPI
+    // state at INIT so the frozen transition has to time out.
     let mut fake = FakeRegs::new();
     fake.mpi_state_frozen = true;
-    *fake.mpi_state.borrow_mut() = MPI_INIT;
-    kt_assert!(matches!(soft_reset(&fake), Err(NicError::FwTimeout)));
+    *fake.mpi_state.lock() = 2;
+    kt_assert!(matches!(soft_reset_regs(&fake), Err(NicError::FwTimeout)));
 
-    // MIF downloads never complete: FW2x MAC fetch fails, FW1x falls back.
+    // An unknown firmware generation: initfw refuses (-EOPNOTSUPP).
+    let mut fake = FakeRegs::new();
+    fake.fw_version = 0x0500_0000;
+    let fake = Arc::new(fake);
+    let mut hw = fake_hw(&fake, &crate::pci::HW_ATL_B0_CAPS_AQC107);
+    kt_assert!(matches!(
+        HW_ATL_OPS_B0.hw_prepare(&mut hw),
+        Err(NicError::NotSupported)
+    ));
+
+    // MIF downloads never complete: the FW2x MAC fetch fails, FW1x
+    // falls back to 30:0E:E3:00:XX:XX.
     let mut fake = FakeRegs::new();
     fake.set_fw2x();
     fake.fw_version = 0x02000005;
     fake.mif_stuck = true;
+    let fake = Arc::new(fake);
+    let mut hw = fake_hw(&fake, &crate::pci::HW_ATL_B0_CAPS_AQC107);
+    hw.chip_features = hw_atl_utils_hw_chip_features(0xA);
     kt_assert!(matches!(
-        get_mac_permanent(&fake, FwGen::Fw2x, true),
+        crate::hw_atl::fw2x::AQ_FW_2X_OPS.get_mac_permanent(&mut hw),
         Err(NicError::FwTimeout)
     ));
     let mut fake = FakeRegs::new();
     fake.mif_stuck = true;
-    *fake.ucp370.borrow_mut() = 0x0000_ABCD;
-    let mac = match get_mac_permanent(&fake, FwGen::Fw1x, true) {
+    *fake.ucp370.lock() = 0x0000_ABCD;
+    let fake = Arc::new(fake);
+    let mut hw = fake_hw(&fake, &crate::pci::HW_ATL_B0_CAPS_AQC107);
+    hw.chip_features = hw_atl_utils_hw_chip_features(0xA);
+    let mac = match AQ_FW_1X_OPS.get_mac_permanent(&mut hw) {
         Ok(m) => m,
         Err(_) => return TestResult::Fail("fallback mac"),
     };
     kt_assert_eq!(mac, [0x30, 0x0E, 0xE3, 0x00, 0xAB, 0xCD]);
 
     // UCP 0x370 zero seeds a fresh value satisfying the seed mask.
-    let fake = FakeRegs::new();
-    *fake.ucp370.borrow_mut() = 0;
+    let fake = Arc::new(FakeRegs::new());
+    *fake.ucp370.lock() = 0;
     fake.preload_efuse_mac([0, 0, 0, 0, 0, 0]);
-    let mac = match get_mac_permanent(&fake, FwGen::Fw1x, true) {
+    let mut hw = fake_hw(&fake, &crate::pci::HW_ATL_B0_CAPS_AQC107);
+    hw.chip_features = hw_atl_utils_hw_chip_features(0xA);
+    let mac = match AQ_FW_1X_OPS.get_mac_permanent(&mut hw) {
         Ok(m) => m,
         Err(_) => return TestResult::Fail("seeded mac"),
     };
-    let seed = *fake.ucp370.borrow();
+    let seed = *fake.ucp370.lock();
     kt_assert_ne!(seed, 0);
     kt_assert_eq!(seed & 0x02020202, 0x02020202);
     kt_assert_eq!(seed & 0x01010101, 0);
@@ -973,290 +962,96 @@ fn smoke_aqc100_fake_boot_failures() -> TestResult {
 }
 kernel_test_in!("drivers/net/aqc100", smoke_aqc100_fake_boot_failures);
 
+fn smoke_aqc100_board_table() -> TestResult {
+    // aq_pci_probe_get_hw_by_id: D-series rev 1 → hw_atl_ops_a0,
+    // rev 2 → hw_atl_ops_b0, B1 parts any revision → hw_atl_ops_b1
+    // (= b0); an unknown revision of a D-series part matches nothing.
+    let b =
+        |d: u16, r: u32| crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, d, r).map(|b| b.ops.name());
+    kt_assert_eq!(b(0xD107, 1), Some("hw_atl_ops_a0"));
+    kt_assert_eq!(b(0xD107, 2), Some("hw_atl_ops_b0"));
+    kt_assert_eq!(b(0xD107, 3), None);
+    kt_assert_eq!(b(0x07B1, 0x7F), Some("hw_atl_ops_b0"));
+    kt_assert_eq!(b(0x04C0, 0), Some("hw_atl2_ops"));
+    kt_assert!(crate::pci::aq_pci_probe_get_hw_by_id(0x8086, 0x07B1, 0).is_none());
+    // Caps: A0 MTU 9014 / 4 MSI-X / 1 TC; B0 16352 / 8 / 8, 88 regs;
+    // A2 16352, op64bit, 72 regs, priv 1000 bytes; AQC111/112 quirk.
+    let a0 = &crate::pci::HW_ATL_A0_CAPS_AQC107;
+    kt_assert_eq!(
+        (a0.mtu, a0.msix_irqs, a0.tcs_max, a0.txds_min),
+        (9014, 4, 1, 40)
+    );
+    let b0 = &crate::pci::HW_ATL_B0_CAPS_AQC111;
+    kt_assert_eq!(
+        (
+            b0.mtu,
+            b0.msix_irqs,
+            b0.tcs_max,
+            b0.mac_regs_count,
+            b0.quirks
+        ),
+        (16352, 8, 8, 88, 1)
+    );
+    kt_assert_eq!(crate::pci::HW_ATL_B0_CAPS_AQC100.media_type, 2);
+    let a2 = &crate::pci::HW_ATL2_CAPS_AQC113;
+    kt_assert_eq!(
+        (a2.mtu, a2.op64bit, a2.mac_regs_count, a2.priv_data_len),
+        (16352, true, 72, 1000)
+    );
+    kt_assert_eq!(
+        (a2.rxds_max, a2.rxds_min, a2.hw_alive_check_addr),
+        (8184, 40, 0x10)
+    );
+    kt_assert_eq!(crate::pci::AQ_PCI_TBL.len(), 25);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc100", smoke_aqc100_board_table);
+
 // ---------------------------------------------------------------------------
-// Multi-instance cookie dispatch
+// Multi-instance cookie dispatch (no-silicon branch in CI)
 // ---------------------------------------------------------------------------
 
-// Same shape as `smoke_aqc113_multi_instance_cookie_dispatch` in
-// `drivers/net/aqc1xx/src/aqc113/tests.rs`: two AQC devices probe,
-// both register in the `CONTROLLERS` vec; a transmit on the second
-// device routes to the second instance (not the first); removing
-// one device leaves the other functional. The QEMU test VM has no
-// AQC silicon, so only the no-silicon branch runs in CI; the live
-// branch runs on real hardware with one or two AQC NICs.
-//
-// Routing is proven by the posted frame itself, not by the send
-// result: `transmit` copies the frame into the slot buffer and
-// advances `tx_head` when the descriptor is posted, before the
-// 250 ms DD-writeback poll, so a link-down device still shows the
-// post on the right instance even when the poll times out — and a
-// concurrent stack frame on another port cannot fake the addressed
-// port's slot bytes.
 fn smoke_aqc100_multi_instance_cookie_dispatch() -> TestResult {
-    use narf_bus::driver_match::__reset_for_test;
     use narf_bus::x86_64::ECAM_DEFAULT_BASE;
-    use narf_bus::{bootstrap_registry_authority, devices, probe_all_pci, BusKind};
-    // SAFETY: the kernel-test runner executes post-boot, so the memory
-    // map and allocator are online; `ECAM_DEFAULT_BASE` is the standard
-    // MMCONFIG window and the enumerator only reads 4-byte config words,
-    // rejecting all-1s for unpopulated slots.
+    use narf_bus::{devices, BusKind};
+    // SAFETY: the kernel-test runner executes post-boot; the enumerator
+    // only reads config words of the standard MMCONFIG window.
     let _ = unsafe { narf_bus::init(ECAM_DEFAULT_BASE) };
-    let devs = devices();
-    let aqc_addrs: Vec<narf_bus::BusAddr> = devs
+    let n = devices()
         .iter()
         .filter(|d| {
             matches!(&d.kind, BusKind::Pcie { .. })
-                && d.id.vendor == AQC_VENDOR
+                && d.id.vendor == 0x1D6A
                 && ALL_DEV_IDS.contains(&d.id.device)
         })
-        .map(|d| d.addr)
-        .collect();
-    let n = aqc_addrs.len();
+        .count();
     if n == 0 {
-        kt_assert_eq!(
-            instance_count(),
-            0,
-            "instance_count != 0 with no aqc100 silicon"
-        );
+        kt_assert_eq!(instance_count(), 0);
         kt_assert!(controller(0).is_none());
-        kt_assert!(controller(usize::MAX).is_none());
         kt_assert!(!is_probed());
-        kt_assert!(with_controller(0, |c| c.mac).is_none());
-        kt_assert!(with_controller_mut(0, |_| ()).is_none());
-        // Detach is a no-op without silicon — must not panic, and
-        // must not conjure an instance.
+        kt_assert!(with_controller(0, |c| c.ifname()).is_none());
         aqc100_detach(0);
         aqc100_detach(usize::MAX);
-        kt_assert_eq!(
-            instance_count(),
-            0,
-            "detach conjured an instance with no silicon"
-        );
-        // Cookie dispatch without a controller fails instead of
-        // resolving to a first (nonexistent) instance.
+        kt_assert_eq!(instance_count(), 0);
         let frame = [0u8; 64];
         kt_assert!(aqc100_send_frame(0, &frame, narf_net::TxMeta::plain()).is_err());
-        kt_assert!(aqc100_send_frame(1, &frame, narf_net::TxMeta::plain()).is_err());
-        kt_assert!(narf_net::iface::send_on("eth999", &frame).is_err());
         return TestResult::Pass;
     }
-    __reset_for_test();
+    // Live silicon: the aqc113 smoke exercises the shared probe /
+    // routing / remove path; here only the family view is checked.
+    narf_bus::driver_match::__reset_for_test();
     register_pci_driver();
-    let authority = bootstrap_registry_authority();
-    kt_assert!(probe_all_pci(&authority).is_ok(), "probe_all_pci");
-    kt_assert!(is_probed(), "aqc100 not probed");
-    kt_assert_eq!(
-        instance_count(),
-        n,
-        "instance_count != enumerated AQC device count after probe"
-    );
-    kt_assert!(controller(n).is_none());
-    kt_assert!(controller(usize::MAX).is_none());
-    // One distinct published name per controller, each resolvable,
-    // each bound to the PCI address it was probed at.
-    let mut names: Vec<&str> = Vec::new();
-    let mut ctrls: Vec<alloc::sync::Arc<Aqc100Nic>> = Vec::new();
-    for (i, addr) in aqc_addrs.iter().enumerate().take(n) {
-        let ctrl = match controller(i) {
-            Some(c) => c,
-            None => return TestResult::Fail("controller(i) None after probe"),
-        };
-        kt_assert_eq!(
-            ctrl.addr,
-            *addr,
-            "controller(i) bound to the wrong PCI address"
-        );
-        let name = ctrl.ifname();
-        kt_assert!(!name.is_empty(), "published name empty after probe");
-        kt_assert!(
-            !names.contains(&name),
-            "two controllers share one published name"
-        );
-        kt_assert!(
-            narf_net::iface::lookup(name).is_some(),
-            "iface not published under its name"
-        );
-        names.push(name);
-        ctrls.push(ctrl);
-    }
-    // Re-probe keeps the same Arcs (same-function dedup by PCI addr).
-    let authority = bootstrap_registry_authority();
-    let _ = probe_all_pci(&authority);
-    kt_assert_eq!(
-        instance_count(),
-        n,
-        "instance_count changed across re-probe"
-    );
-    for (i, ctrl) in ctrls.iter().enumerate().take(n) {
-        let after = match controller(i) {
-            Some(c) => c,
-            None => return TestResult::Fail("controller(i) vanished across re-probe"),
-        };
-        kt_assert!(
-            alloc::sync::Arc::as_ptr(&after) == alloc::sync::Arc::as_ptr(ctrl),
-            "re-probe replaced controller(i)"
-        );
-    }
-    // Registry adapter borrows the NIC's own rings (first port):
-    // querying them must not take the consumer/producer out of the
-    // NIC's ring.
-    let ring_ptr =
-        narf_net::registry().with_interface(names[0], |i| i.rx_ring() as *const _ as usize);
-    kt_assert_eq!(
-        ring_ptr,
-        Some(&ctrls[0].rx_ipc_ring as *const _ as usize),
-        "adapter rx_ring is not the NIC's own ring"
-    );
-    kt_assert!(
-        ctrls[0].rx_ipc_ring.lock().is_none(),
-        "querying rx_ring took the NIC's RX ring"
-    );
-    let tx_ptr =
-        narf_net::registry().with_interface(names[0], |i| i.tx_ring() as *const _ as usize);
-    kt_assert_eq!(
-        tx_ptr,
-        Some(&ctrls[0].tx_ipc_ring as *const _ as usize),
-        "adapter tx_ring is not the NIC's own ring"
-    );
-    kt_assert!(
-        ctrls[0].tx_ipc_ring.lock().is_none(),
-        "querying tx_ring took the NIC's TX ring"
-    );
-    // Send routing: a frame addressed to port i lands in port i's
-    // TX slot buffer and no other port's next slot. The frame is
-    // distinctive (broadcast dst, locally-administered src, 0xFFFF
-    // ethertype) so no background frame can fake it.
-    let mut frame = [0u8; 64];
-    frame[..6].fill(0xFF);
-    frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x01]);
-    frame[12] = 0xFF;
-    frame[13] = 0xFF;
-    for (i, name) in names.iter().enumerate().take(n) {
-        let heads: Vec<u32> = ctrls.iter().map(|c| *c.tx_head.lock()).collect();
-        let _ = narf_net::iface::send_on(name, &frame);
-        for (j, c) in ctrls.iter().enumerate() {
-            let slot = (heads[j] as usize) % RING_LEN;
-            let posted = slot_matches_frame(c, slot, &frame);
-            if j == i {
-                kt_assert!(
-                    posted,
-                    "send_on did not post the frame to the addressed port's TX ring"
-                );
-                kt_assert_ne!(
-                    *c.tx_head.lock(),
-                    heads[j],
-                    "send_on left the addressed port's TX head unmoved"
-                );
-            } else {
-                kt_assert!(
-                    !posted,
-                    "send_on posted the frame to a port other than the addressed one"
-                );
-            }
-        }
-    }
-    if n >= 2 {
-        // Direct cookie dispatch: cookie 1 resolves to the second
-        // instance, never the first.
-        let heads: Vec<u32> = ctrls.iter().map(|c| *c.tx_head.lock()).collect();
-        let _ = aqc100_send_frame(1, &frame, narf_net::TxMeta::plain());
-        kt_assert!(
-            slot_matches_frame(&ctrls[1], (heads[1] as usize) % RING_LEN, &frame),
-            "cookie-1 send did not post to the second controller"
-        );
-        kt_assert!(
-            !slot_matches_frame(&ctrls[0], (heads[0] as usize) % RING_LEN, &frame),
-            "cookie-1 send posted to the first controller"
-        );
-    }
-    // Removing one device leaves the other functional: detach port
-    // 0, then port 1 (when present) still carries traffic and the
-    // detached port's cookie no longer resolves.
+    let _ = narf_bus::probe_all_pci(&narf_bus::bootstrap_registry_authority());
+    kt_assert_eq!(instance_count(), n);
+    let names: Vec<&str> = (0..n)
+        .filter_map(|i| controller(i).map(|c| c.ifname()))
+        .collect();
+    kt_assert_eq!(names.len(), n);
     aqc100_detach(0);
-    kt_assert_eq!(
-        instance_count(),
-        n - 1,
-        "instance_count did not drop after detach(0)"
-    );
-    kt_assert!(
-        controller(0).is_none(),
-        "controller(0) still live after detach(0)"
-    );
-    kt_assert!(
-        with_controller(0, |c| c.mac).is_none(),
-        "with_controller(0) still resolves after detach(0)"
-    );
-    // Detach is idempotent.
-    aqc100_detach(0);
-    kt_assert_eq!(
-        instance_count(),
-        n - 1,
-        "second detach(0) changed instance_count"
-    );
-    if n >= 2 {
-        let survivor = match controller(1) {
-            Some(c) => c,
-            None => return TestResult::Fail("controller(1) lost after detach(0)"),
-        };
-        kt_assert!(
-            alloc::sync::Arc::as_ptr(&survivor) == alloc::sync::Arc::as_ptr(&ctrls[1]),
-            "detach(0) replaced controller(1)"
-        );
-        let head = *survivor.tx_head.lock();
-        let _ = narf_net::iface::send_on(names[1], &frame);
-        kt_assert!(
-            slot_matches_frame(&survivor, (head as usize) % RING_LEN, &frame),
-            "surviving port stopped transmitting after detach(0)"
-        );
-        kt_assert!(
-            aqc100_send_frame(0, &frame, narf_net::TxMeta::plain()).is_err(),
-            "detached cookie 0 still transmits"
-        );
-    }
-    // Hot re-bind: a detached entry does not block re-probe of its
-    // address, so a fresh probe reclaims the function (at a new
-    // cookie — the vec never shrinks) while the survivor keeps its
-    // own cookie and Arc.
-    let authority = bootstrap_registry_authority();
-    let _ = probe_all_pci(&authority);
-    kt_assert_eq!(
-        instance_count(),
-        n,
-        "instance_count did not recover after re-probe"
-    );
-    if n >= 2 {
-        let after = match controller(1) {
-            Some(c) => c,
-            None => return TestResult::Fail("controller(1) vanished across re-bind"),
-        };
-        kt_assert!(
-            alloc::sync::Arc::as_ptr(&after) == alloc::sync::Arc::as_ptr(&ctrls[1]),
-            "re-bind replaced the surviving controller(1)"
-        );
-    }
+    kt_assert_eq!(instance_count(), n - 1);
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/net/aqc100",
     smoke_aqc100_multi_instance_cookie_dispatch
 );
-
-/// True when the TX slot buffer `slot` of `ctrl` currently holds
-/// the first 14 bytes of `frame` — the routing proof for
-/// [`smoke_aqc100_multi_instance_cookie_dispatch`]: `transmit`
-/// copies the frame into the slot buffer before posting the
-/// descriptor, so the bytes land exactly on the instance that was
-/// addressed.
-fn slot_matches_frame(ctrl: &Aqc100Nic, slot: usize, frame: &[u8]) -> bool {
-    for (k, expected) in frame[..14].iter().enumerate() {
-        // SAFETY: `slot` is reduced mod `RING_LEN` by the caller, so it
-        // indexes a live TX pool buffer; `k < 14`, so the read stays
-        // within the frame prefix; the reads are volatile, as in the
-        // driver's own receive path.
-        let b = unsafe { core::ptr::read_volatile(ctrl.tx_pool[slot].cpu_ptr_at::<u8>(k as u64)) };
-        if b != *expected {
-            return false;
-        }
-    }
-    true
-}

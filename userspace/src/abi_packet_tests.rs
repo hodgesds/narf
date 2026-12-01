@@ -45,6 +45,7 @@ const PACKET_HDRLEN: u64 = 11;
 const PACKET_TX_RING: u64 = 13;
 const PACKET_VNET_HDR: u64 = 15;
 const PACKET_FANOUT: u64 = 18;
+const PACKET_ROLLOVER_STATS: u64 = 21;
 const PACKET_QDISC_BYPASS: u64 = 20;
 const PACKET_IGNORE_OUTGOING: u64 = 23;
 const PACKET_MR_MULTICAST: u16 = 0;
@@ -1549,8 +1550,8 @@ kernel_test_in!(
 /// ENOPROTOOPT (SOCK_PACKET has no handlers: EOPNOTSUPP); fixed-size int
 /// options demand exactly sizeof(int); PACKET_VERSION accepts V1..V3;
 /// PACKET_HDRLEN reads the version from optval; PACKET_IGNORE_OUTGOING
-/// accepts 0/1. The unimplemented ring/fanout/vnet options are refused with
-/// ENOPROTOOPT (LINUX-GAP).
+/// accepts 0/1; PACKET_FANOUT joins a group. The unimplemented ring/vnet
+/// options are refused with ENOPROTOOPT (LINUX-GAP).
 fn smoke_abi_packet_sockopts() -> TestResult {
     with_setup(|| {
         let fd = open_packet(SOCK_DGRAM, ETH_P_IP)?;
@@ -1642,13 +1643,29 @@ fn smoke_abi_packet_sockopts() -> TestResult {
                 "ring gap",
             )?;
         }
-        expect(
-            set_int(raw, SOL_PACKET, PACKET_FANOUT, 1) == Some(ENOPROTOOPT),
-            "fanout gap",
-        )?;
+        // `fanout_add`: an int is `id | type_flags << 16` (group 1, HASH);
+        // getsockopt reads `id | type << 16 | flags << 24` back; joining
+        // twice is -EALREADY; a HASH group has no rollover stats.
         expect(
             get_int(raw, SOL_PACKET, PACKET_FANOUT)? == 0,
-            "no fanout group",
+            "no fanout group yet",
+        )?;
+        expect(
+            set_int(raw, SOL_PACKET, PACKET_FANOUT, 1) == Some(0),
+            "PACKET_FANOUT joins group 1",
+        )?;
+        expect(
+            get_int(raw, SOL_PACKET, PACKET_FANOUT)? == 1,
+            "PACKET_FANOUT reads the group back",
+        )?;
+        expect(
+            set_int(raw, SOL_PACKET, PACKET_FANOUT, 1) == Some(EALREADY),
+            "a second PACKET_FANOUT is EALREADY",
+        )?;
+        let mut stats = [0u8; 24];
+        expect(
+            getsockopt(raw, SOL_PACKET, PACKET_ROLLOVER_STATS, &mut stats).0 == Some(EINVAL),
+            "no rollover stats without rollover",
         )?;
         let spkt = open_packet(SOCK_PACKET, ETH_P_ALL)?;
         expect(
@@ -2469,9 +2486,13 @@ fn smoke_abi_ethtool_carrier_and_feature_status() -> TestResult {
                 "GLINK must require administrative up and carrier",
             )?;
         }
-        let mut features = [0u8; 16];
+        // struct ethtool_sfeatures: cmd, size, then `size` blocks of
+        // {valid, requested}. Linux's ethtool_set_features requires
+        // size == ETHTOOL_DEV_FEATURE_WORDS (2) and returns -EINVAL
+        // otherwise; the second block is left zero.
+        let mut features = [0u8; 24];
         features[..4].copy_from_slice(&0x3bu32.to_ne_bytes());
-        features[4..8].copy_from_slice(&1u32.to_ne_bytes());
+        features[4..8].copy_from_slice(&2u32.to_ne_bytes());
         features[8..12].copy_from_slice(&1u32.to_ne_bytes());
         features[12..16].copy_from_slice(&1u32.to_ne_bytes());
         ifr[16..24].copy_from_slice(&(features.as_mut_ptr() as u64).to_ne_bytes());

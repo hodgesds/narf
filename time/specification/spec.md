@@ -51,6 +51,65 @@ to a subsequently registered clock. Device drivers own register locking,
 clock continuity over reset and rejection after removal. PHCs are separate
 from the system wall/monotonic clocks; syscall authority is checked by userspace.
 
+PHC auxiliary functions mirror Linux `struct ptp_clock_info` (every method
+has a default, so existing clocks are unchanged):
+
+- `adjfine(scaled_ppm)` — frequency in `timex.freq` units; the default
+  maps onto `adjust(0, scaled_ppm * 1000 / 65536)`.
+  `scaled_ppm_to_ppb` is Linux's conversion.
+- `phc::clock_adjtime(&dyn HardwareClock, &mut PhcTimex) -> Result<(),
+  errno>` is Linux `ptp_clock_adjtime`; `PhcTimex` carries the timex
+  `modes`, `offset`, `freq`, `time.tv_sec` and `time.tv_usec`
+  (`ADJ_OFFSET`, `ADJ_FREQUENCY`, `ADJ_SETOFFSET`, `ADJ_NANO` are
+  exported). `ADJ_SETOFFSET` first: a sub-second part of a second or more
+  (µs unless `ADJ_NANO`) or an offset that leaves now + offset outside
+  `timespec64_valid_settod` is -EINVAL, else `adjust(delta,
+  frequency_ppb())` (the frequency is kept, as `ops->adjtime` keeps it).
+  Else `ADJ_FREQUENCY`: a `freq` whose `(1 + freq) * 125` overflows or
+  whose `scaled_ppm_to_ppb` exceeds `±max_adjust_ppb()` is -ERANGE (the
+  driver is not called), else `adjfine(freq)`, and on success `freq` is
+  the registry's dialed frequency (`ptp->dialed_frequency`). Else
+  `ADJ_OFFSET`: without `max_phase_adj()` (`adjphase` / `getmaxphase`,
+  default `None`) -EOPNOTSUPP; with it the `s32` offset (µs × 1000 unless
+  `ADJ_NANO`, `s32` arithmetic) beyond `±max_phase_adj` is -ERANGE, else
+  `adjphase(offset)`. Modes 0 return the dialed frequency exactly as last
+  set (0 at registration) in `freq`; any other modes are -EOPNOTSUPP.
+  Other mode bits are ignored, as in Linux. `ClockHandle::adjtime(&mut
+  PhcTimex)` runs it against the handle's registry state (kept while the
+  descriptor is open); the free `clock_adjtime` finds a registered clock's
+  state by pointer and gives an unknown clock a zero dialed frequency.
+  GETCAPS reports `adjust_phase` / `max_phase_adj` (`ClockCaps`). The
+  userspace `clock_adjtime` handler for dynamic clock ids applies
+  `pc_clock_adjtime`'s writable-descriptor check (-EACCES for modes ≠ 0;
+  no capability check, as Linux), calls it on the fd's `ClockHandle`
+  (`FileOps::ptp_clock`), and copies the timex back with only `freq`
+  updated.
+- Capabilities `n_ext_ts()`, `n_per_out()`, `pps()`,
+  `supported_extts_flags()`, `supported_perout_flags()`, the initial pin
+  table `pin_config() -> Vec<PinDesc>` (`n_pins` = its length; the registry
+  owns the live table), `enable(&ClockRequest, on)` for
+  `ClockRequest::{ExtTs {index, flags}, PerOut(PerOutRequest {index, flags,
+  start|phase, period, on}), Pps}`, and `verify(pin, func, chan)`.
+- `phc::open(index) -> ClockHandle` binds a descriptor to the clock and its
+  registry state: `caps()`, `extts_request(v2, index, flags, rsv)`,
+  `perout_request(v2, request, rsv_nonzero)`, `enable_pps(on)`,
+  `pin_get(pin)`, `pin_set(pin, func, chan)` port `ptp_chardev.c`
+  (`ptp_extts_request` flag/strictness rules, `ptp_perout_request` v1/v2
+  and duty-cycle/phase -ERANGE checks, `ptp_set_pinfunc` holder hand-over
+  with `verify` refusal → -EOPNOTSUPP), and `subscribe()` returns a
+  per-descriptor `EventQueue` (`ptp_open`; channel mask
+  `mask_clear_all` / `mask_enable`, 127 queued events, oldest dropped).
+- Drivers report events with `phc::clock_event(index, ClockEvent::{ExtTs
+  {index, timestamp_ns}, ExtOff {index, offset_ns}, Pps})`
+  (`ptp_clock_event`); `unregister` marks queues defunct and wakes readers.
+
+`/dev/ptpN` (filesystem `devfs_ptp`) serves GETCAPS(2) with the aux counts,
+EXTTS_REQUEST(2), PEROUT_REQUEST(2), ENABLE_PPS(2) (CAP_SYS_TIME),
+PIN_GETFUNC(2), PIN_SETFUNC(2), MASK_CLEAR_ALL, MASK_EN_SINGLE and a
+blocking `read(2)` of `struct ptp_extts_event`s; mutating requests need a
+writable descriptor (`IoctlContext::writable`, -EACCES). There is no PPS
+subsystem: PPS events are accepted and dropped.
+
 
 ### 3.1 Clocks
 

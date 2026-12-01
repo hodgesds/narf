@@ -6352,6 +6352,8 @@ fn run_boot(args: &BuildArgs, gate_exit: bool, timeout_secs: u64) -> Result<Boot
             ("narf-drivers-gpu-intel", "intel_gpu", "Intel GPU"),
             ("narf-drivers-net-realtek", "realtek", "RTL8125 module"),
             ("narf-drivers-net-mlx4", "mlx4", "ConnectX-3 module"),
+            // The whole Atlantic driver (AQC1xx) over the KABI.
+            ("narf-drivers-net-aqc1xx", "aqc1xx", "AQC1xx module"),
             // WCN6855 over the KABI.
             ("narf-drivers-wireless-ath11k", "ath11k", "ath11k"),
             // MT7921/MT7922 over the KABI.

@@ -2010,6 +2010,8 @@ fn smoke_igc_flow_filters_and_validation() -> TestResult {
             user_data: None,
             user_mask: None,
             default_queue: false,
+            spec: None,
+            drop: false,
         },
         FlowRule {
             location: 1,
@@ -2023,6 +2025,8 @@ fn smoke_igc_flow_filters_and_validation() -> TestResult {
             user_data: None,
             user_mask: None,
             default_queue: false,
+            spec: None,
+            drop: false,
         },
         FlowRule {
             location: 2,
@@ -2036,6 +2040,8 @@ fn smoke_igc_flow_filters_and_validation() -> TestResult {
             user_data: None,
             user_mask: None,
             default_queue: false,
+            spec: None,
+            drop: false,
         },
     ];
     crate::traffic::validate_flows(&rules, 4, 0).unwrap();
@@ -2075,6 +2081,8 @@ fn smoke_igc_flow_filters_gap14() -> TestResult {
             user_data: None,
             user_mask: None,
             default_queue: false,
+            spec: None,
+            drop: false,
         }
     }
     let m = Model::new();
@@ -3153,6 +3161,86 @@ kernel_test_in!(
     smoke_igc_refused_frame_returns_its_buffer_to_the_pool
 );
 
+/// Linux `igc_xmit_frame_ring` returns `NETDEV_TX_BUSY` from
+/// `igc_maybe_stop_tx` before `igc_tso` / `igc_tx_csum` touch the skb, and
+/// `dev_requeue_skb` keeps it at the head of the qdisc. A frame refused as
+/// busy therefore comes back to the requeue path byte for byte, still
+/// charged to its connection and not counted as rejected, and posts once
+/// the queue wakes.
+fn smoke_igc_busy_frame_is_handed_back_for_requeue() -> TestResult {
+    // Planning leaves the frame alone; the header writes are what prepare adds.
+    let original = tcp4(3000);
+    let Ok(plan) = TxPlan::plan(&original, TxMeta::with_tso(1460), 0, 1500) else {
+        return TestResult::Fail("a valid TSO frame was not planned");
+    };
+    let mut planned = original.clone();
+    plan.write_headers(&mut planned);
+    let mut prepared = original.clone();
+    check!(
+        TxPlan::prepare(&mut prepared, TxMeta::with_tso(1460), 0, 1500).is_ok()
+            && planned == prepared
+            && planned != original,
+        "plan + write_headers differ from prepare"
+    );
+
+    let q = Queue::new_sized(64, 64).unwrap();
+    let m = Model::new();
+    let account = narf_net::txq::TxAccount::new(0xfff1_0003, q.txq().clone());
+    let aware = crate::queue::TxOptions {
+        backpressure: true,
+        ..Default::default()
+    };
+    let mut posted = 0usize;
+    while q
+        .post_options(&m, 0, dma_frame(&tcp4(0)), TxMeta::plain(), 1500, aware)
+        .is_ok()
+    {
+        posted += 1;
+        check!(posted < 64, "the queue never pushed back");
+    }
+    check!(q.txq().is_stopped(), "the queue did not stop");
+    let mut frame = dma_frame(&original);
+    let len = frame.len();
+    frame.set_tx_charge(account.charge(len));
+    let back = match q.post_options_requeue(&m, 0, frame, TxMeta::with_tso(1460), 1500, aware) {
+        Err((IgcError::TxBusy, Some(frame))) => frame,
+        Err((IgcError::TxBusy, None)) => {
+            return TestResult::Fail("a busy frame was consumed instead of handed back")
+        }
+        _ => return TestResult::Fail("a stopped queue took a backpressured frame"),
+    };
+    check!(
+        back.payload() == &original[..],
+        "a busy frame came back with its headers rewritten"
+    );
+    check!(
+        account.queued() == len,
+        "a busy frame lost its connection's charge"
+    );
+    check!(
+        q.statistics()[3] == 0,
+        "a frame refused as busy was counted as rejected"
+    );
+    for slot in 0..posted {
+        complete_tx(&q, slot);
+    }
+    check!(
+        q.reclaim() == posted && !q.txq().is_stopped(),
+        "the drained ring stayed stopped"
+    );
+    check!(
+        q.post_options_requeue(&m, 0, back, TxMeta::with_tso(1460), 1500, aware)
+            .is_ok()
+            && q.statistics()[3] == 0,
+        "the requeued frame was refused after the wake"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/igc",
+    smoke_igc_busy_frame_is_handed_back_for_requeue
+);
+
 fn smoke_igc_txpool_rejected_frames_return_their_buffers() -> TestResult {
     // A refused frame's buffer goes back to its pool; a rejected one (a
     // closed traffic gate, a full ring for a sender that does not honour
@@ -3525,7 +3613,7 @@ fn smoke_igc_softirq_pump_runs_like_napi() -> TestResult {
     let handoff = narf_net::napi::SoftirqHandoff::new();
     let run = narf_net::napi::softirq_run(
         || {
-            let (frames, _) = crate::igc::napi_clean(&q, &m, 1, 1500);
+            let (frames, _) = crate::igc::napi_clean(&q, &m, 1, 1500, None);
             let n = frames.len() as u32;
             for frame in frames {
                 q.recycle(frame.into_parts().0);
@@ -3745,3 +3833,172 @@ kernel_test_in!(
     "drivers/net/igc-rx-locks",
     smoke_igc_rx_mirror_check_takes_no_global_lock
 );
+
+// ── native XDP (igc_xdp.c; igc_main.c `igc_bpf` / `igc_xdp_xmit`) ──────
+
+/// A program with a fixed verdict that trims `.1` bytes off the tail.
+struct FixedXdp(narf_net::bypass::classifier::XdpAction, usize);
+
+impl narf_net::bypass::classifier::XdpProgram for FixedXdp {
+    fn name(&self) -> &str {
+        "igc-xdp-fixed"
+    }
+    fn run(
+        &self,
+        _iface: &str,
+        frame: &mut [u8],
+    ) -> (narf_net::bypass::classifier::XdpAction, usize) {
+        (self.0, frame.len().saturating_sub(self.1))
+    }
+}
+
+/// Linux `igc_probe` sets `xdp_features` to `NETDEV_XDP_ACT_BASIC |
+/// NETDEV_XDP_ACT_REDIRECT | NETDEV_XDP_ACT_XSK_ZEROCOPY`, and
+/// `igc_xdp_set_prog` adds `NETDEV_XDP_ACT_NDO_XMIT | _NDO_XMIT_SG`
+/// (`xdp_features_set_redirect_target(dev, true)`) while a program is
+/// installed. `igc_get_tx_ring` folds the CPU into the transmit queues.
+fn smoke_igc_xdp_features_and_tx_ring() -> TestResult {
+    check!(
+        crate::igc::igc_xdp_features(false) == 0x0b,
+        "igc_probe's xdp_features are not BASIC|REDIRECT|XSK_ZEROCOPY"
+    );
+    check!(
+        crate::igc::igc_xdp_features(true) == 0x4f,
+        "an installed program did not add NDO_XMIT|NDO_XMIT_SG"
+    );
+    check!(
+        crate::igc::igc_get_tx_ring(0, 4) == 0
+            && crate::igc::igc_get_tx_ring(5, 4) == 1
+            && crate::igc::igc_get_tx_ring(7, 4) == 3
+            && crate::igc::igc_get_tx_ring(3, 0) == 0,
+        "igc_get_tx_ring did not fold the CPU into the queues"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/igc", smoke_igc_xdp_features_and_tx_ring);
+
+/// `__igc_xdp_run_prog`: the native program decides on the received frame,
+/// which keeps its receive metadata and takes the length the program left.
+/// Linux `igc_clean_rx_irq` attaches the timestamp (`ctx.rx_ts`) and the
+/// descriptor's fields (`igc_process_skb_fields`) after the program ran.
+fn smoke_igc_native_xdp_run_prog() -> TestResult {
+    use narf_net::bypass::classifier::{self, XdpAction, XdpProgram};
+    let pass: alloc::sync::Arc<dyn XdpProgram> =
+        alloc::sync::Arc::new(FixedXdp(XdpAction::Pass, 4));
+    let bytes = tcp4(10);
+    let mut frame = dma_frame(&bytes);
+    frame.set_rx_meta(narf_net::RxMeta {
+        rx_hash: 0x1234,
+        timestamp_ns: Some(77),
+        ..narf_net::RxMeta::default()
+    });
+    let (action, frame) = crate::igc::igc_xdp_run_prog(&pass, "igc-xdp-run", frame);
+    check!(
+        action == XdpAction::Pass && frame.payload() == &bytes[..bytes.len() - 4],
+        "the native program's verdict or length was not applied to the frame"
+    );
+    check!(
+        frame.rx_meta().rx_hash == 0x1234 && frame.rx_meta().timestamp_ns == Some(77),
+        "the native program run dropped the frame's receive hash or timestamp"
+    );
+    let drop: alloc::sync::Arc<dyn XdpProgram> =
+        alloc::sync::Arc::new(FixedXdp(XdpAction::Drop, 0));
+    let (drops, _) = classifier::xdp_stats();
+    let (action, _) = crate::igc::igc_xdp_run_prog(&drop, "igc-xdp-run", dma_frame(&bytes));
+    check!(
+        action == XdpAction::Drop && classifier::xdp_stats().0 == drops + 1,
+        "a native XDP_DROP was not counted"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/igc", smoke_igc_native_xdp_run_prog);
+
+/// `igc_clean_rx_irq_zc` → `__igc_xdp_run_prog`: an AF_XDP queue runs the
+/// device's native program on each frame in its UMEM buffer. XDP_DROP keeps
+/// the buffer from the socket; XDP_PASS hands it over at the length the
+/// program left.
+fn smoke_igc_xsk_queue_runs_native_program() -> TestResult {
+    use narf_net::bypass::classifier::{XdpAction, XdpProgram};
+    use narf_net::bypass::{
+        umem::Umem,
+        xdp::{UmemSlot, XdpSocket},
+    };
+    let m = Model::new();
+    let q = Queue::new().unwrap();
+    let umem = Umem::register(4096 * 4, 4096).unwrap();
+    let mut parts = XdpSocket::create(umem.clone());
+    for frame_idx in 0..2 {
+        parts
+            .fill_prod
+            .try_send(UmemSlot { frame_idx, len: 0 }.pack())
+            .unwrap();
+    }
+    // SAFETY: new queues have never reached hardware.
+    unsafe {
+        q.bind_xsk(Some(parts.socket.clone()));
+        q.reset_after_quiesce();
+    }
+    let drop: alloc::sync::Arc<dyn XdpProgram> =
+        alloc::sync::Arc::new(FixedXdp(XdpAction::Drop, 0));
+    inject(&q, 0, &tcp4(0), 3, 0, 0);
+    let (frames, drops) = q.receive_xdp(&m, 0, 1500, 1, Some(&drop));
+    check!(
+        frames.is_empty() && drops == 1 && parts.rx_cons.try_recv().unwrap().is_none(),
+        "a frame the native program dropped reached the socket"
+    );
+    let pass: alloc::sync::Arc<dyn XdpProgram> =
+        alloc::sync::Arc::new(FixedXdp(XdpAction::Pass, 4));
+    inject(&q, 1, &tcp4(0), 3, 0, 0);
+    let (frames, drops) = q.receive_xdp(&m, 0, 1500, 1, Some(&pass));
+    let slot = parts.rx_cons.try_recv().unwrap().map(UmemSlot::unpack);
+    check!(
+        frames.is_empty() && drops == 0 && slot.is_some_and(|s| s.frame_idx == 1 && s.len == 50),
+        "the native program's XDP_PASS did not reach the socket at its length"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/igc", smoke_igc_xsk_queue_runs_native_program);
+
+/// A native program's redirect needs the target's `ndo_xdp_xmit`
+/// (`__xdp_enqueue`: `-EOPNOTSUPP` without `NETDEV_XDP_ACT_NDO_XMIT`); a
+/// generic program's goes out the target's ordinary transmit
+/// (`xdp_do_generic_redirect` → `generic_xdp_tx`).
+fn smoke_igc_xdp_redirect_native_and_generic() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_net::bypass::classifier::{self, XdpAction};
+    static SENT: AtomicU32 = AtomicU32::new(0);
+    fn count(_: &[u8], _: TxMeta) -> Result<(), ()> {
+        SENT.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    const NAME: &str = "igc-xdp-redir0";
+    let name = narf_net::iface::register(NAME, [2, 0, 0, 0, 0, 13], count);
+    check!(name == NAME, "the test interface was renamed");
+    narf_net::iface::set_link_state(NAME, true);
+    let Some(ifindex) = narf_net::iface::ifindex_of(NAME) else {
+        let _ = narf_net::iface::unregister(NAME);
+        return TestResult::Fail("the test interface has no ifindex");
+    };
+    SENT.store(0, Ordering::Relaxed);
+    let mut bytes = tcp4(0);
+    let (_, tx_drops) = classifier::xdp_tx_stats();
+    let redirect = XdpAction::Redirect { ifindex };
+    crate::igc::native_redirect("igc-xdp-src", &mut bytes, redirect, None, true);
+    let native = (
+        SENT.load(Ordering::Relaxed),
+        classifier::xdp_tx_stats().1 - tx_drops,
+    );
+    crate::igc::native_redirect("igc-xdp-src", &mut bytes, redirect, None, false);
+    let generic = SENT.load(Ordering::Relaxed);
+    let _ = narf_net::iface::unregister(NAME);
+    check!(
+        native == (0, 1),
+        "a native redirect used a target without ndo_xdp_xmit"
+    );
+    check!(
+        generic == 1,
+        "a generic redirect did not use the target's ordinary transmit"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/igc", smoke_igc_xdp_redirect_native_and_generic);

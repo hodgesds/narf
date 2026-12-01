@@ -71,8 +71,11 @@ REMOVE notifications and removes discovery links. Refresh preserves existing
 kobject identity and emits no duplicate ADD notifications.
 
 `FileOps::hardware_clock()` optionally returns the retained precision-clock
-interface for a dynamic clock fd. `devfs_ptp` publishes registered `/dev/ptpN`
-nodes (0600), PHC capability ioctls and bounded system/device offset sampling
+interface for a dynamic clock fd, and `FileOps::ptp_clock()` its
+`narf_time::phc::ClockHandle` (the registry state `clock_adjtime` needs:
+the dialed frequency). `devfs_ptp` publishes registered `/dev/ptpN`
+nodes (0600), PHC capability ioctls (GETCAPS with `adjust_phase` /
+`max_phase_adj`) and bounded system/device offset sampling
 (old and v2 layouts, at most 25 samples). Ioctl size/direction are validated;
 user access uses `IoctlContext`. Open descriptors retain their clock object
 across registry removal/index reuse. Driver removal determines whether that
@@ -2246,6 +2249,15 @@ probing binds anything, so the binding projection is re-published from
 a `Stage::Late` initcall (`sysfs-pci-driver-bindings`) and again at the
 end of every `populate_pci_devices` run; both are idempotent. No
 `numa_node` file is published: no per-device NUMA mapping exists.
+A wakeup-capable function gets Linux's `pm_wakeup_attr_group` in its
+`power/` directory (`pm_wakeup_attr_group(kobj, device, capable)`):
+`wakeup` (read-write, `bus/` §3.16) and `wakeup_count`,
+`wakeup_active_count`, `wakeup_abort_count` (which, as in Linux, shows
+`wakeup_count`), `wakeup_expire_count`, `wakeup_active`,
+`wakeup_total_time_ms`, `wakeup_max_time_ms`, `wakeup_last_time_ms`, each an
+empty line without a wakeup source. `populate_pci_devices` installs the bus
+hook that merges or removes the group when the capability changes later
+(`kobject_remove_attr` removes a text attribute).
 `/sys/class/net/<dev>` is a discovery symlink. They are populated from the network stack's interface list after the
 NIC drivers have probed and the cross-crate snapshot hook plus loopback device
 are installed. That completed projection begins or extends the bounded udev
@@ -2263,7 +2275,12 @@ snapshot's `NetIfaceInfo::promisc`/`allmulti` report a non-zero
 state. The remaining standard `net_class_attrs` identity/state files and the
 complete `statistics/` group read the central interface registry's live
 metadata and counters; no compatibility-only speed, duplex, carrier, or
-zero-filled statistics snapshot is synthesized. Ethernet
+zero-filled statistics snapshot is synthesized. Once the network stack's
+`sysfs::install_net_rx_queue_hooks(NetRxQueueHooks { count, show, store })`
+is installed (which re-publishes every device), each device also has
+`queues/rx-<n>/rps_cpus` and `rps_flow_cnt` for `n < count(dev)` (Linux
+`rx_queue_default_groups`), read and written through the hooks; a store's
+errno maps to `EPERM`, `ENOMEM`, `ENODEV` or `EINVAL`. Ethernet
 interfaces have no `dev_t` and therefore no per-interface devfs node (Linux
 also controls them through sockets, ioctl, and rtnetlink); `/dev/net/tun` is
 reserved for a future implemented TUN/TAP backend and is not synthesized as an

@@ -9,10 +9,12 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_io::pool::DmaPool;
 use narf_lib::sync::IrqSafeSpinLock;
+
+pub use crate::txq::TxSkbInfo;
 
 #[path = "iface_admin.rs"]
 pub(crate) mod admin;
@@ -284,6 +286,22 @@ pub struct NetIfaceEntry {
     pub(crate) offload_hardware: crate::OffloadCapabilities,
     pub(crate) feature_wanted: Option<u64>,
     pub(crate) gro_supported: bool,
+    /// Driver-owned toggleable feature bits (Linux `hw_features` beyond
+    /// the frame-contract offloads; `NETIF_F_*_BIT` numbering), published
+    /// with [`set_hw_features`].
+    pub(crate) driver_hw_features: u64,
+    /// The active subset of `driver_hw_features` (Linux `dev->features`).
+    pub(crate) driver_features: u64,
+    /// Linux `dev->ethtool->rss_indir_user_size`: the user-set entries of
+    /// the default RSS indirection table, 0 while it is the driver's
+    /// default (`netif_is_rxfh_configured`), see `ethtool`.
+    pub(crate) rss_indir_user_size: u32,
+    /// Registered VLAN ids (Linux `vlan_info` vid list): `(proto, vid,
+    /// refcount)`, see [`vlan_vid_add`].
+    pub(crate) vlan_vids: Vec<(u16, u16, u32)>,
+    /// The offloaded root `mqprio` qdisc and its handle (Linux
+    /// `mqprio_sched`), see [`mqprio`].
+    pub(crate) mqprio: Option<alloc::boxed::Box<(crate::nic::Mqprio, u32)>>,
     /// Whether this interface opts into the kernel stack's software GRO stage.
     /// This is deliberately per-interface: one GRO-capable driver must not
     /// change receive semantics for another driver's poll loop.
@@ -308,6 +326,10 @@ pub struct NetIfaceEntry {
     /// (virtio-net's 12-byte header). 0 for a device that DMAs from offset 0
     /// (e1000). [`tx_acquire`] returns a `Frame` whose payload starts after it.
     pub tx_headroom: usize,
+    /// The device counts its own packets and bytes (Linux
+    /// `NETDEV_PCPU_STAT_TSTATS`: `dev_sw_netstats_{rx,tx}_add`), so the
+    /// core's per-frame accounting skips it ([`set_sw_netstats`]).
+    pub(crate) sw_netstats: bool,
 }
 
 impl NetIfaceEntry {
@@ -386,13 +408,22 @@ pub fn driver_fw_version(name: &str) -> Option<String> {
 /// TSO / VLAN offload; the stack then requests them via [`crate::TxMeta`]
 /// instead of doing the work in software.
 pub fn set_offloads(name: &str, offloads: crate::OffloadCapabilities) {
-    if let Some(entry) = IFACES
+    let changed = IFACES
         .lock()
         .as_mut()
         .and_then(|ifaces| ifaces.iter_mut().find(|entry| entry.name == name))
-    {
-        entry.offload_hardware = offloads;
-        crate::ethtool::features::apply(entry);
+        .and_then(|entry| {
+            let before = crate::ethtool::features::active_bits(entry);
+            entry.offload_hardware = offloads;
+            crate::ethtool::features::apply(entry);
+            (crate::ethtool::features::active_bits(entry) != before).then(|| snapshot(entry))
+        });
+    // `netdev_update_features` → `netdev_features_change`.
+    if let Some(dev) = changed {
+        crate::netdev_notifier::call_netdevice_notifiers(
+            crate::netdev_notifier::NETDEV_FEAT_CHANGE,
+            &dev,
+        );
     }
 }
 
@@ -434,6 +465,243 @@ pub fn set_software_gro(name: &str, enabled: bool) -> bool {
         }
     }
     true
+}
+
+/// Publish a driver's toggleable feature bits (Linux probe-time
+/// `ndev->hw_features`) and the initially active subset (`ndev->features`),
+/// in `NETIF_F_*_BIT` numbering (the ethtool feature-string index). The
+/// frame-contract offloads (checksum, VLAN insert, TSO, GRO) keep coming
+/// from [`set_offloads`] / [`set_software_gro`]; bits here add the
+/// driver-only features (LRO, RXHASH, NTUPLE, HW_VLAN_CTAG_FILTER/RX,
+/// HW_TC, MACSEC, ...). Changes then reach the driver through
+/// `NicControl::fix_features` / `set_features`. Returns `false` when `name`
+/// is not registered.
+pub fn set_hw_features(name: &str, hw_features: u64, features: u64) -> bool {
+    let mut g = IFACES.lock();
+    let Some(entry) = g
+        .as_mut()
+        .and_then(|ifaces| ifaces.iter_mut().find(|entry| entry.name == name))
+    else {
+        return false;
+    };
+    let before = crate::ethtool::features::active_bits(entry);
+    entry.driver_hw_features = hw_features;
+    entry.driver_features = features & hw_features;
+    crate::ethtool::features::apply(entry);
+    let changed = (crate::ethtool::features::active_bits(entry) != before).then(|| snapshot(entry));
+    drop(g);
+    // `netdev_update_features` → `netdev_features_change`.
+    if let Some(dev) = changed {
+        crate::netdev_notifier::call_netdevice_notifiers(
+            crate::netdev_notifier::NETDEV_FEAT_CHANGE,
+            &dev,
+        );
+    }
+    true
+}
+
+/// The active feature bitmap (Linux `dev->features`, first 64 bits).
+pub fn active_features(name: &str) -> Option<u64> {
+    crate::ethtool::features::snapshot(name)
+        .ok()
+        .map(|(_, _, a)| a)
+}
+
+/// The offloaded root `mqprio` qdisc on `name` (the configuration the
+/// driver accepted in `NicControl::setup_tc_mqprio`) and its handle.
+pub fn mqprio(name: &str) -> Option<(crate::nic::Mqprio, u32)> {
+    IFACES
+        .lock()
+        .as_ref()
+        .and_then(|v| v.iter().find(|e| e.name == name))
+        .and_then(|e| e.mqprio.as_deref().copied())
+}
+pub(crate) fn set_mqprio(name: &str, value: Option<(crate::nic::Mqprio, u32)>) -> bool {
+    let mut g = IFACES.lock();
+    let Some(entry) = g
+        .as_mut()
+        .and_then(|v| v.iter_mut().find(|e| e.name == name))
+    else {
+        return false;
+    };
+    entry.mqprio = value.map(alloc::boxed::Box::new);
+    true
+}
+
+/// Linux `ETH_P_8021Q` / `ETH_P_8021AD` VLAN protocols.
+pub const ETH_P_8021Q: u16 = 0x8100;
+pub const ETH_P_8021AD: u16 = 0x88a8;
+
+/// Linux `vlan_hw_filter_capable`: the device filters `proto` in hardware
+/// now (`NETIF_F_HW_VLAN_CTAG_FILTER` bit 9 / `STAG_FILTER` bit 47 active).
+fn vlan_filter_active(active: u64, proto: u16) -> bool {
+    match proto {
+        ETH_P_8021Q => active & (1 << 9) != 0,
+        ETH_P_8021AD => active & (1 << 47) != 0,
+        _ => false,
+    }
+}
+
+/// Linux `vlan_add_rx_filter_info`: nothing to do while the device does
+/// not filter `proto` in hardware (`vlan_hw_filter_capable`, here
+/// `filter`); -ENODEV while it is not present (`netif_device_present`,
+/// [`crate::nic::NicControl::device_present`]); else
+/// `ndo_vlan_rx_add_vid`.
+fn vlan_add_rx_filter_info(name: &str, filter: bool, proto: u16, vid: u16) -> Result<(), i32> {
+    if !filter {
+        return Ok(());
+    }
+    crate::nic::with_control(name, |d| {
+        if !d.device_present() {
+            return Err(19);
+        }
+        d.vlan_rx_add_vid(proto, vid)
+    })
+}
+
+/// Linux `vlan_kill_rx_filter_info`: as [`vlan_add_rx_filter_info`] for
+/// `ndo_vlan_rx_kill_vid`.
+fn vlan_kill_rx_filter_info(name: &str, filter: bool, proto: u16, vid: u16) -> Result<(), i32> {
+    if !filter {
+        return Ok(());
+    }
+    crate::nic::with_control(name, |d| {
+        if !d.device_present() {
+            return Err(19);
+        }
+        d.vlan_rx_kill_vid(proto, vid)
+    })
+}
+
+/// Linux `vlan_vid_add(dev, proto, vid)`: register VLAN membership. The
+/// first reference to a `(proto, vid)` runs `vlan_add_rx_filter_info`
+/// (the driver's `NicControl::vlan_rx_add_vid` when the matching filter
+/// feature is active, -ENODEV while the device is not present); its error
+/// is returned and nothing is recorded. Later references only count.
+/// NARF has no 802.1Q sub-interfaces yet, so the in-tree callers are the
+/// admin up/down path (VID 0, as the 8021q module does on NETDEV_UP /
+/// NETDEV_DOWN) and in-kernel users; a future VLAN device calls this on
+/// creation. -EINVAL for `vid >= 4096`, -ENODEV for an unknown interface.
+pub fn vlan_vid_add(name: &str, proto: u16, vid: u16) -> Result<(), i32> {
+    if vid >= 4096 {
+        return Err(22);
+    }
+    let filter = {
+        let mut g = IFACES.lock();
+        let entry = g
+            .as_mut()
+            .and_then(|v| v.iter_mut().find(|e| e.name == name))
+            .ok_or(19)?;
+        if let Some(slot) = entry
+            .vlan_vids
+            .iter_mut()
+            .find(|(p, v, _)| *p == proto && *v == vid)
+        {
+            slot.2 += 1;
+            return Ok(());
+        }
+        vlan_filter_active(crate::ethtool::features::active_bits(entry), proto)
+    };
+    vlan_add_rx_filter_info(name, filter, proto, vid)?;
+    let mut g = IFACES.lock();
+    let entry = g
+        .as_mut()
+        .and_then(|v| v.iter_mut().find(|e| e.name == name))
+        .ok_or(19)?;
+    match entry
+        .vlan_vids
+        .iter_mut()
+        .find(|(p, v, _)| *p == proto && *v == vid)
+    {
+        Some(slot) => slot.2 += 1,
+        None => entry.vlan_vids.push((proto, vid, 1)),
+    }
+    Ok(())
+}
+
+/// Linux `vlan_vid_del`: drop one reference; the last one runs
+/// `vlan_kill_rx_filter_info` (the driver's `NicControl::vlan_rx_kill_vid`
+/// while the filter feature is active and the device present; its error
+/// is not propagated, as in `__vlan_vid_del`) and forgets the VID.
+/// -ENOENT when the `(proto, vid)` is not registered (Linux returns
+/// silently).
+pub fn vlan_vid_del(name: &str, proto: u16, vid: u16) -> Result<(), i32> {
+    let filter = {
+        let mut g = IFACES.lock();
+        let entry = g
+            .as_mut()
+            .and_then(|v| v.iter_mut().find(|e| e.name == name))
+            .ok_or(19)?;
+        let i = entry
+            .vlan_vids
+            .iter()
+            .position(|(p, v, _)| *p == proto && *v == vid)
+            .ok_or(2)?;
+        entry.vlan_vids[i].2 -= 1;
+        if entry.vlan_vids[i].2 != 0 {
+            return Ok(());
+        }
+        entry.vlan_vids.remove(i);
+        vlan_filter_active(crate::ethtool::features::active_bits(entry), proto)
+    };
+    let _ = vlan_kill_rx_filter_info(name, filter, proto, vid);
+    Ok(())
+}
+
+/// The registered `(proto, vid)` pairs, in registration order (Linux's
+/// `vlan_info->vid_list` is the reverse: `__vlan_vid_add` puts each new
+/// VID at its head with `list_add`).
+pub fn vlan_vids(name: &str) -> Vec<(u16, u16)> {
+    IFACES
+        .lock()
+        .as_ref()
+        .and_then(|v| v.iter().find(|e| e.name == name))
+        .map(|e| e.vlan_vids.iter().map(|(p, v, _)| (*p, *v)).collect())
+        .unwrap_or_default()
+}
+
+/// Linux `vlan_get_rx_{c,s}tag_filter_info` / `vlan_drop_rx_*_filter_info`
+/// (`vlan_filter_push_vids` / `vlan_filter_drop_vids`), walking `vid_list`
+/// from its head, newest VID first. After the filter feature for `proto`
+/// turned on, each VID goes through `vlan_add_rx_filter_info`; the first
+/// error kills the VIDs already pushed, most recent first
+/// (`list_for_each_entry_continue_reverse`), and is returned. After it
+/// turned off, each goes through `vlan_kill_rx_filter_info`, errors
+/// ignored. Membership itself is unchanged.
+pub(crate) fn vlan_filter_sync(name: &str, proto: u16, on: bool) -> Result<(), i32> {
+    let vids: Vec<u16> = vlan_vids(name)
+        .into_iter()
+        .rev()
+        .filter(|(p, _)| *p == proto)
+        .map(|(_, v)| v)
+        .collect();
+    if !on {
+        for vid in vids {
+            let _ = vlan_kill_rx_filter_info(name, true, proto, vid);
+        }
+        return Ok(());
+    }
+    for (i, vid) in vids.iter().enumerate() {
+        if let Err(e) = vlan_add_rx_filter_info(name, true, proto, *vid) {
+            for pushed in vids[..i].iter().rev() {
+                let _ = vlan_kill_rx_filter_info(name, true, proto, *pushed);
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// 8021q `vlan_device_event` NETDEV_UP / NETDEV_DOWN: VID 0 joins a
+/// CTAG-filtering device's table when it comes up and leaves on down.
+pub(crate) fn vlan_link_event(name: &str, up: bool) {
+    if up {
+        if active_features(name).is_some_and(|a| vlan_filter_active(a, ETH_P_8021Q)) {
+            let _ = vlan_vid_add(name, ETH_P_8021Q, 0);
+        }
+    } else if vlan_vids(name).contains(&(ETH_P_8021Q, 0)) {
+        let _ = vlan_vid_del(name, ETH_P_8021Q, 0);
+    }
 }
 
 pub(crate) fn with_features<T>(
@@ -1191,6 +1459,13 @@ fn register_inner(
             .map_or_else(Default::default, |old| old.offload_hardware),
         feature_wanted: old.as_ref().and_then(|old| old.feature_wanted),
         gro_supported: old.as_ref().is_some_and(|old| old.gro_supported),
+        driver_hw_features: old.as_ref().map_or(0, |old| old.driver_hw_features),
+        driver_features: old.as_ref().map_or(0, |old| old.driver_features),
+        rss_indir_user_size: old.as_ref().map_or(0, |old| old.rss_indir_user_size),
+        vlan_vids: old
+            .as_ref()
+            .map_or_else(Vec::new, |old| old.vlan_vids.clone()),
+        mqprio: None,
         software_gro: old.as_ref().is_some_and(|old| old.software_gro),
         // A re-probe preserves any zero-copy TX opt-in (hook + pool + headroom)
         // so the stack keeps the same recycling pool across a driver reset.
@@ -1201,7 +1476,15 @@ fn register_inner(
         // installs its own.
         tx_backpressure: None,
         tx_headroom: old.as_ref().map_or(0, |old| old.tx_headroom),
+        sw_netstats: false,
     });
+    // `register_netdevice` → NETDEV_REGISTER for a new device (a re-probe
+    // or rebind of a known one keeps its registration).
+    let registered = if old.is_none() {
+        v.last().map(snapshot)
+    } else {
+        None
+    };
     drop(g);
     if let Some(old) = old.as_ref() {
         monitor::invalidate(&snapshot(old));
@@ -1219,6 +1502,12 @@ fn register_inner(
     // this lock.
     dev_conf_register(&name);
     net_sysfs_notify(NetSysfsEvent::Added(&name));
+    if let Some(dev) = registered {
+        crate::netdev_notifier::call_netdevice_notifiers(
+            crate::netdev_notifier::NETDEV_REGISTER,
+            &dev,
+        );
+    }
     name
 }
 
@@ -1252,11 +1541,28 @@ pub fn unregister(name: &str) -> bool {
         retirement.notify();
     }
     if removed {
+        // 8021q's VLAN devices follow the chain's NETDEV_UNREGISTER; RPS
+        // state of the device's RX queues goes with it.
+        if let Some(old) = old.as_ref() {
+            crate::rps::remove_device(old.ifindex);
+        }
+        crate::macsec::netdev_unregister(name);
         crate::ipv4::remove_interface_binding(name);
         crate::udp_sock::remove_interface(name);
         crate::arp_cache::remove_interface_pending(name);
         crate::tcp_stack::neigh_del_timers_on(name);
         net_sysfs_notify(NetSysfsEvent::Removed(name));
+        // `unregister_netdevice_many_notify`: an up device is closed
+        // first (`dev_close_many`: NETDEV_GOING_DOWN, NETDEV_DOWN), then
+        // NETDEV_UNREGISTER.
+        if let Some(dev) = old.as_ref() {
+            use crate::netdev_notifier as nn;
+            if dev.link_up {
+                nn::call_netdevice_notifiers(nn::NETDEV_GOING_DOWN, dev);
+                nn::call_netdevice_notifiers(nn::NETDEV_DOWN, dev);
+            }
+            nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, dev);
+        }
     }
     removed
 }
@@ -1384,6 +1690,16 @@ pub fn snapshot_all() -> Vec<NetIfaceSnapshot> {
     snapshot_all_in(0)
 }
 
+/// Every interface of every network namespace, in registration order
+/// (`for_each_net` + `for_each_netdev`, for the netdev notifier replay).
+pub fn snapshot_every_namespace() -> Vec<NetIfaceSnapshot> {
+    IFACES
+        .lock()
+        .as_ref()
+        .map(|v| v.iter().map(snapshot).collect())
+        .unwrap_or_default()
+}
+
 pub fn snapshot_all_in(net_ns_id: u64) -> Vec<NetIfaceSnapshot> {
     let g = IFACES.lock();
     let v = match g.as_ref() {
@@ -1454,8 +1770,68 @@ fn with_stats_mut(name: &str, update: impl FnOnce(&mut IfaceCounterSnapshot)) {
     }
 }
 
+/// The core's per-frame accounting: skipped for a device that counts its
+/// own packets ([`set_sw_netstats`]).
+fn with_core_stats_mut(name: &str, update: impl FnOnce(&mut IfaceCounterSnapshot)) {
+    let mut guard = IFACES.lock_counters();
+    if let Some(entry) = guard
+        .as_mut()
+        .and_then(|entries| entries.iter_mut().find(|entry| entry.name == name))
+    {
+        if !entry.sw_netstats {
+            update(&mut entry.stats);
+        }
+    }
+}
+
+/// Mark `name` as counting its own RX/TX packets and bytes (Linux
+/// `dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS`, a stacked device such
+/// as MACsec): the transmit result and receive entry no longer count
+/// them, [`dev_sw_netstats_rx_add`] / [`dev_sw_netstats_tx_add`] do.
+pub fn set_sw_netstats(name: &str, on: bool) -> bool {
+    let mut guard = IFACES.lock();
+    let Some(entry) = guard
+        .as_mut()
+        .and_then(|entries| entries.iter_mut().find(|entry| entry.name == name))
+    else {
+        return false;
+    };
+    entry.sw_netstats = on;
+    true
+}
+
+/// Linux `dev_sw_netstats_rx_add(dev, len)`.
+pub fn dev_sw_netstats_rx_add(name: &str, len: usize) {
+    with_stats_mut(name, |stats| {
+        stats.rx_packets = stats.rx_packets.saturating_add(1);
+        stats.rx_bytes = stats.rx_bytes.saturating_add(len as u64);
+    });
+}
+
+/// Linux `dev_sw_netstats_tx_add(dev, packets, len)`.
+pub fn dev_sw_netstats_tx_add(name: &str, packets: u64, len: usize) {
+    with_stats_mut(name, |stats| {
+        stats.tx_packets = stats.tx_packets.saturating_add(packets);
+        stats.tx_bytes = stats.tx_bytes.saturating_add(len as u64);
+    });
+}
+
+/// `DEV_STATS_ADD(dev, tx_dropped, n)`.
+pub fn note_tx_dropped(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.tx_drop = stats.tx_drop.saturating_add(n);
+    });
+}
+
+/// `DEV_STATS_ADD(dev, rx_errors, n)`.
+pub fn note_rx_errors(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.rx_errs = stats.rx_errs.saturating_add(n);
+    });
+}
+
 fn record_tx_result(name: &str, bytes: usize, success: bool) {
-    with_stats_mut(name, |stats| apply_tx_result(stats, bytes, success));
+    with_core_stats_mut(name, |stats| apply_tx_result(stats, bytes, success));
 }
 
 fn apply_tx_result(stats: &mut IfaceCounterSnapshot, bytes: usize, success: bool) {
@@ -1481,7 +1857,7 @@ fn record_tx_result_dev(dev: &NetIfaceSnapshot, bytes: usize, success: bool) {
 }
 
 fn record_rx_frame(name: &str, frame: &[u8]) {
-    with_stats_mut(name, |stats| {
+    with_core_stats_mut(name, |stats| {
         stats.rx_packets = stats.rx_packets.saturating_add(1);
         stats.rx_bytes = stats.rx_bytes.saturating_add(frame.len() as u64);
         // Linux's multicast counter excludes the all-ones broadcast address.
@@ -1504,6 +1880,28 @@ fn record_rx_nohandler(name: &str) {
 pub fn note_rx_drop(name: &str, n: u64) {
     with_stats_mut(name, |stats| {
         stats.rx_drop = stats.rx_drop.saturating_add(n);
+    });
+}
+
+/// Count one received frame of `bytes` bytes (multicast when `multicast`)
+/// on `name` outside a driver's batch: a VLAN device's `vlan_do_receive`
+/// counts `skb->len` past the MAC header.
+pub(crate) fn note_rx_frame(name: &str, bytes: u64, multicast: bool) {
+    with_stats_mut(name, |stats| {
+        stats.rx_packets = stats.rx_packets.saturating_add(1);
+        stats.rx_bytes = stats.rx_bytes.saturating_add(bytes);
+        if multicast {
+            stats.rx_multicast = stats.rx_multicast.saturating_add(1);
+        }
+    });
+}
+
+/// Record `n` frames the protocol handlers dropped as `PACKET_OTHERHOST`
+/// (`dev_core_stats_rx_otherhost_dropped_inc`, from `ip_rcv_core` and
+/// `ip6_rcv_core`): Linux's `rx_otherhost_dropped`.
+pub fn note_rx_otherhost_dropped(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.rx_otherhost_dropped = stats.rx_otherhost_dropped.saturating_add(n);
     });
 }
 
@@ -1606,6 +2004,16 @@ pub fn send_on_ifindex(ifindex: u32, frame: &[u8]) -> Result<(), ()> {
 /// name. Used by XDP `BPF_F_EXCLUDE_INGRESS` to skip the ingress iface in a
 /// broadcast fan-out.
 #[must_use]
+/// The interface whose ifindex is `ifindex`, in any namespace (as
+/// [`send_on_ifindex`] resolves a redirect target).
+pub fn lookup_ifindex(ifindex: u32) -> Option<NetIfaceSnapshot> {
+    let g = IFACES.lock();
+    g.as_ref()?
+        .iter()
+        .find(|e| e.ifindex == ifindex)
+        .map(snapshot)
+}
+
 pub fn ifindex_of(iface_name: &str) -> Option<u32> {
     if iface_name == "lo" {
         return Some(1);
@@ -1938,12 +2346,18 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         offload_hardware: Default::default(),
         feature_wanted: None,
         gro_supported: false,
+        driver_hw_features: 0,
+        driver_features: 0,
+        rss_indir_user_size: 0,
+        vlan_vids: Vec::new(),
+        mqprio: None,
         software_gro: false,
         send_frame: None,
         tx_backpressure: None,
         send_frame_context: None,
         tx_pools: None,
         tx_headroom: 0,
+        sw_netstats: false,
     }
 }
 
@@ -2070,6 +2484,17 @@ pub struct NetIfaceSnapshot {
     tx_backpressure: Option<Arc<dyn crate::txq::TxBackpressure>>,
 }
 
+/// The IPv4 5-tuple a zero-copy transmit picks its queue's pool by
+/// ([`NetIfaceSnapshot::tx_acquire_ipv4_proto`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ipv4Flow {
+    pub proto: u8,
+    pub src: [u8; 4],
+    pub dst: [u8; 4],
+    pub src_port: u16,
+    pub dst_port: u16,
+}
+
 impl NetIfaceSnapshot {
     /// The driver's transmit-queue contract, if it implements one.
     pub fn tx_backpressure(&self) -> Option<&Arc<dyn crate::txq::TxBackpressure>> {
@@ -2147,6 +2572,7 @@ impl NetIfaceSnapshot {
     /// the pools the stack's own hash named ran dry. Without a contract,
     /// affinity-enabled drivers use the same symmetric 4-tuple mapping as
     /// their regular TX path and all others the round-robin selection.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn tx_acquire_ipv4_flow(
         &self,
         len: usize,
@@ -2154,18 +2580,39 @@ impl NetIfaceSnapshot {
         dst: [u8; 4],
         src_port: u16,
         dst_port: u16,
+        info: TxSkbInfo,
     ) -> Option<crate::Frame> {
+        let flow = Ipv4Flow {
+            proto: crate::pkt::IP_PROTO_TCP,
+            src,
+            dst,
+            src_port,
+            dst_port,
+        };
+        self.tx_acquire_ipv4_proto(len, flow, info)
+    }
+
+    /// [`Self::tx_acquire_ipv4_flow`] for an IPv4 `flow` of any protocol
+    /// (UDP builds its datagrams here): the pool of the queue the driver
+    /// picks for the flow and `info` (`netdev_core_pick_tx`).
+    pub(crate) fn tx_acquire_ipv4_proto(
+        &self,
+        len: usize,
+        flow: Ipv4Flow,
+        info: TxSkbInfo,
+    ) -> Option<crate::Frame> {
+        let Ipv4Flow {
+            proto,
+            src,
+            dst,
+            src_port,
+            dst_port,
+        } = flow;
         let pools = self.tx_pools.as_ref()?;
         let selected = match self.tx_backpressure.as_ref() {
             Some(driver) => {
-                let probe = crate::rss::flow_probe_ipv4(
-                    src,
-                    dst,
-                    crate::pkt::IP_PROTO_TCP,
-                    src_port,
-                    dst_port,
-                );
-                pools.acquire_pool_on(usize::from(driver.tx_select_queue(&probe)))?
+                let probe = crate::rss::flow_probe_ipv4(src, dst, proto, src_port, dst_port);
+                pools.acquire_pool_on(usize::from(driver.tx_select_queue_skb(&probe, info)))?
             }
             None => pools.acquire_ipv4_flow(src, dst, src_port, dst_port)?,
         };
@@ -2181,6 +2628,7 @@ impl NetIfaceSnapshot {
         dst: [u8; 16],
         src_port: u16,
         dst_port: u16,
+        info: TxSkbInfo,
     ) -> Option<crate::Frame> {
         let pools = self.tx_pools.as_ref()?;
         let selected = match self.tx_backpressure.as_ref() {
@@ -2192,7 +2640,7 @@ impl NetIfaceSnapshot {
                     src_port,
                     dst_port,
                 );
-                pools.acquire_pool_on(usize::from(driver.tx_select_queue(&probe)))?
+                pools.acquire_pool_on(usize::from(driver.tx_select_queue_skb(&probe, info)))?
             }
             None => pools.acquire_pool()?,
         };
@@ -2248,9 +2696,20 @@ impl NetIfaceSnapshot {
     /// outgoing tap (like [`Self::xmit_meta`]) then hands ownership to the
     /// driver's zero-copy hook, which DMAs the buffer and recycles it. Falls
     /// back to a slice copy through the classic send fn if the iface somehow
-    /// lost its hook between acquire and xmit.
+    /// lost its hook between acquire and xmit. A device with a transmit-queue
+    /// contract takes it through its queue's qdisc ([`Self::dev_queue_xmit`]).
     pub fn xmit_frame(&self, frame: crate::Frame, meta: crate::TxMeta) -> Result<(), ()> {
-        self.xmit_frame_from(frame, meta, None, false)
+        self.xmit_owned(frame, meta, TxSkbInfo::default(), TxOrigin::None, false)
+    }
+    /// [`Self::xmit_frame`] with the skb fields queue selection and the
+    /// qdisc read (`skb->priority`, the recorded RX queue).
+    pub fn xmit_frame_info(
+        &self,
+        frame: crate::Frame,
+        meta: crate::TxMeta,
+        info: TxSkbInfo,
+    ) -> Result<(), ()> {
+        self.xmit_owned(frame, meta, info, TxOrigin::None, false)
     }
     pub fn xmit_frame_from(
         &self,
@@ -2259,11 +2718,47 @@ impl NetIfaceSnapshot {
         origin: Option<&crate::raw_sock::PacketSock>,
         bypass: bool,
     ) -> Result<(), ()> {
+        let origin = origin.map_or(TxOrigin::None, TxOrigin::Ref);
+        self.xmit_owned(frame, meta, TxSkbInfo::default(), origin, bypass)
+    }
+    /// A packet socket's owned frame (`packet_snd` → `dev_queue_xmit`, or
+    /// `packet_direct_xmit` with `bypass`), with `skb->priority`.
+    pub(crate) fn xmit_frame_sock(
+        &self,
+        frame: crate::Frame,
+        info: TxSkbInfo,
+        origin: &Arc<crate::raw_sock::PacketSock>,
+        bypass: bool,
+    ) -> Result<(), ()> {
+        self.xmit_owned(
+            frame,
+            crate::TxMeta::plain(),
+            info,
+            TxOrigin::Sock(origin),
+            bypass,
+        )
+    }
+    fn xmit_owned(
+        &self,
+        frame: crate::Frame,
+        meta: crate::TxMeta,
+        info: TxSkbInfo,
+        origin: TxOrigin<'_>,
+        bypass: bool,
+    ) -> Result<(), ()> {
         if self.link_layer != LinkLayer::Ethernet {
             return Err(());
         }
         if frame.tx_timing() != crate::TxTiming::default() && self.send_frame_context.is_none() {
             return Err(());
+        }
+        if let Some(driver) = self.tx_backpressure.clone() {
+            let protocol = crate::raw_sock::tx_protocol(frame.payload());
+            return if bypass {
+                self.dev_direct_xmit(&driver, TxSkb::Owned(frame), meta, info)
+            } else {
+                self.dev_queue_xmit(&driver, TxSkb::Owned(frame), meta, info, protocol, origin)
+            };
         }
         let len = frame.len() as usize;
         if !bypass {
@@ -2271,19 +2766,24 @@ impl NetIfaceSnapshot {
                 self,
                 frame.payload(),
                 crate::raw_sock::tx_protocol(frame.payload()),
-                origin,
+                origin.get(),
             );
         }
-        let result = if let Some((cookie, send)) = self.send_frame_context {
+        let result = self.owned_hook(frame, meta);
+        record_tx_result_dev(self, len, result.is_ok());
+        result
+    }
+    /// The owned-frame send hook, or the copy hook when the interface has
+    /// none.
+    fn owned_hook(&self, frame: crate::Frame, meta: crate::TxMeta) -> Result<(), ()> {
+        if let Some((cookie, send)) = self.send_frame_context {
             send(cookie, frame, meta)
         } else {
             match self.send_frame {
                 Some(send_frame) => send_frame(frame, meta),
                 None => self.driver_send.call(frame.payload(), meta),
             }
-        };
-        record_tx_result_dev(self, len, result.is_ok());
-        result
+        }
     }
     /// `dev->type`: `ARPHRD_LOOPBACK` for `lo`, `ARPHRD_ETHER` otherwise.
     #[must_use]
@@ -2309,13 +2809,25 @@ impl NetIfaceSnapshot {
     /// only when [`Self::offloads`] advertises support; otherwise it hands a
     /// fully-formed frame and [`crate::TxMeta::plain`].
     pub fn xmit_meta(&self, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
-        if self.link_layer != LinkLayer::Ethernet {
-            return Err(());
-        }
-        crate::raw_sock::dev_queue_xmit_nit(self, frame, crate::raw_sock::tx_protocol(frame), None);
-        let result = self.driver_send.call(frame, meta);
-        record_tx_result_dev(self, frame.len(), result.is_ok());
-        result
+        self.xmit_meta_info(frame, meta, TxSkbInfo::default())
+    }
+
+    /// As [`Self::xmit_meta`] with the skb fields queue selection and the
+    /// qdisc read (`skb->priority`, the recorded RX queue of a forwarded
+    /// frame).
+    pub fn xmit_meta_info(
+        &self,
+        frame: &[u8],
+        meta: crate::TxMeta,
+        info: TxSkbInfo,
+    ) -> Result<(), ()> {
+        self.xmit_lent(
+            frame,
+            meta,
+            info,
+            crate::raw_sock::tx_protocol(frame),
+            TxOrigin::None,
+        )
     }
 
     /// `dev_queue_xmit` for a frame a packet socket built: `protocol` is
@@ -2328,11 +2840,50 @@ impl NetIfaceSnapshot {
         protocol: u16,
         origin: Option<&crate::raw_sock::PacketSock>,
     ) -> Result<(), ()> {
+        let origin = origin.map_or(TxOrigin::None, TxOrigin::Ref);
+        self.xmit_lent(
+            frame,
+            crate::TxMeta::plain(),
+            TxSkbInfo::default(),
+            protocol,
+            origin,
+        )
+    }
+
+    /// [`Self::xmit_from`] for a packet socket's frame with its
+    /// `skb->priority`.
+    pub(crate) fn xmit_from_sock(
+        &self,
+        frame: &[u8],
+        protocol: u16,
+        info: TxSkbInfo,
+        origin: &Arc<crate::raw_sock::PacketSock>,
+    ) -> Result<(), ()> {
+        self.xmit_lent(
+            frame,
+            crate::TxMeta::plain(),
+            info,
+            protocol,
+            TxOrigin::Sock(origin),
+        )
+    }
+
+    fn xmit_lent(
+        &self,
+        frame: &[u8],
+        meta: crate::TxMeta,
+        info: TxSkbInfo,
+        protocol: u16,
+        origin: TxOrigin<'_>,
+    ) -> Result<(), ()> {
         if self.link_layer != LinkLayer::Ethernet {
             return Err(());
         }
-        crate::raw_sock::dev_queue_xmit_nit(self, frame, protocol, origin);
-        let result = self.driver_send.call(frame, crate::TxMeta::plain());
+        if let Some(driver) = self.tx_backpressure.clone() {
+            return self.dev_queue_xmit(&driver, TxSkb::Lent(frame), meta, info, protocol, origin);
+        }
+        crate::raw_sock::dev_queue_xmit_nit(self, frame, protocol, origin.get());
+        let result = self.driver_send.call(frame, meta);
         record_tx_result_dev(self, frame.len(), result.is_ok());
         result
     }
@@ -2340,12 +2891,287 @@ impl NetIfaceSnapshot {
     /// `dev_direct_xmit`: hand the frame straight to the driver, with no
     /// packet taps (`PACKET_QDISC_BYPASS`).
     pub fn xmit_direct(&self, frame: &[u8]) -> Result<(), ()> {
+        self.xmit_direct_info(frame, TxSkbInfo::default())
+    }
+
+    /// [`Self::xmit_direct`] with `skb->priority`.
+    pub(crate) fn xmit_direct_info(&self, frame: &[u8], info: TxSkbInfo) -> Result<(), ()> {
         if self.link_layer != LinkLayer::Ethernet {
             return Err(());
+        }
+        if let Some(driver) = self.tx_backpressure.clone() {
+            return self.dev_direct_xmit(&driver, TxSkb::Lent(frame), crate::TxMeta::plain(), info);
         }
         let result = self.driver_send.call(frame, crate::TxMeta::plain());
         record_tx_result_dev(self, frame.len(), result.is_ok());
         result
+    }
+
+    // ── the qdisc layer (devices with a transmit-queue contract) ──────
+
+    /// The frame the qdisc keeps: an owned frame as it is; a lent one
+    /// copied into a buffer of queue `queue`'s zero-copy pool when it has
+    /// one free, else into a coherent buffer (the skb Linux allocated).
+    fn qdisc_frame(&self, skb: TxSkb<'_>, queue: u16) -> Option<crate::Frame> {
+        match skb {
+            TxSkb::Owned(frame) => Some(frame),
+            TxSkb::Lent(bytes) => {
+                if let Some(mut frame) = self.tx_acquire_on_queue(bytes.len(), queue) {
+                    frame.payload_mut().copy_from_slice(bytes);
+                    return Some(frame);
+                }
+                let mut buf =
+                    narf_io::alloc_coherent(bytes.len().max(1), narf_lib::id::DomainId::DRIVER_0)
+                        .ok()?;
+                buf.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+                Some(crate::Frame::new(buf, bytes.len() as u32))
+            }
+        }
+    }
+
+    /// `__dev_queue_xmit` for a device with a transmit-queue contract:
+    /// `netdev_core_pick_tx` ([`crate::txq::TxBackpressure::tx_select_queue_skb`]),
+    /// then `__dev_xmit_skb` on that queue's qdisc. A running queue with an
+    /// empty qdisc sends the frame at once (`TCQ_F_CAN_BYPASS` →
+    /// `sch_direct_xmit`); a busy refusal requeues it (`dev_requeue_skb`).
+    /// A stopped queue, or one with frames waiting, enqueues it
+    /// (`pfifo_fast_enqueue`, `tx_queue_len` per band); a full band drops it
+    /// (`NET_XMIT_DROP`, `Err`). Taps see a frame each time the driver is
+    /// offered it (`dev_hard_start_xmit` → `dev_queue_xmit_nit`).
+    fn dev_queue_xmit(
+        &self,
+        driver: &Arc<dyn crate::txq::TxBackpressure>,
+        skb: TxSkb<'_>,
+        meta: crate::TxMeta,
+        info: TxSkbInfo,
+        protocol: u16,
+        origin: TxOrigin<'_>,
+    ) -> Result<(), ()> {
+        let q = driver.tx_select_queue_skb(skb.bytes(), info);
+        let Some(txq) = driver.tx_queue(q) else {
+            // No such queue: the hooks pick their own.
+            return self.hook_xmit(skb, meta, protocol, origin.get());
+        };
+        let len = skb.bytes().len();
+        if !txq.is_active() {
+            // `noop_enqueue`: dropped, `tx_dropped`, `NET_XMIT_CN` (which
+            // senders count as sent).
+            if let TxSkb::Owned(frame) = skb {
+                self.tx_return(frame);
+            }
+            with_stats_mut(&self.name, |stats| {
+                stats.tx_drop = stats.tx_drop.saturating_add(1);
+            });
+            return Ok(());
+        }
+        let qdisc_skb = |frame: crate::Frame| crate::txq::QdiscSkb {
+            frame,
+            meta,
+            priority: info.priority,
+            protocol,
+            origin: origin.weak(),
+        };
+        if !txq.is_stopped() && txq.qdisc_len() == 0 {
+            crate::raw_sock::dev_queue_xmit_nit(self, skb.bytes(), protocol, origin.get());
+            let (sent, requeue) = if driver.tx_uses_picked_queue() {
+                match skb {
+                    TxSkb::Lent(bytes) => match driver.try_xmit_copy(q, bytes, meta, None) {
+                        Ok(()) => (true, None),
+                        Err(crate::txq::TxRefusal::Busy) => {
+                            (false, self.qdisc_frame(TxSkb::Lent(bytes), q))
+                        }
+                        Err(crate::txq::TxRefusal::Dropped) => (false, None),
+                    },
+                    TxSkb::Owned(frame) => match driver.try_xmit_requeue(q, frame, meta) {
+                        Ok(()) => (true, None),
+                        Err((crate::txq::TxRefusal::Busy, Some(frame))) => (false, Some(frame)),
+                        Err((_, frame)) => {
+                            if let Some(frame) = frame {
+                                self.tx_return(frame);
+                            }
+                            (false, None)
+                        }
+                    },
+                }
+            } else {
+                match skb {
+                    TxSkb::Lent(bytes) => match self.driver_send.call(bytes, meta) {
+                        Ok(()) => (true, None),
+                        // A driver that stopped its queue refusing the
+                        // frame answered `NETDEV_TX_BUSY`.
+                        Err(()) if txq.is_stopped() => {
+                            (false, self.qdisc_frame(TxSkb::Lent(bytes), q))
+                        }
+                        Err(()) => (false, None),
+                    },
+                    TxSkb::Owned(frame) => (self.owned_hook(frame, meta).is_ok(), None),
+                }
+            };
+            if let Some(frame) = requeue {
+                txq.qdisc_requeue(self, q, qdisc_skb(frame));
+                return Ok(());
+            }
+            record_tx_result_dev(self, len, sent);
+            return if sent { Ok(()) } else { Err(()) };
+        }
+        let Some(frame) = self.qdisc_frame(skb, q) else {
+            record_tx_result_dev(self, len, false);
+            return Err(());
+        };
+        match txq.qdisc_enqueue(self, q, qdisc_skb(frame), self.tx_queue_len) {
+            Ok(()) => {
+                txq.qdisc_run_on(self);
+                Ok(())
+            }
+            Err(skb) => {
+                self.tx_return(skb.frame);
+                Err(())
+            }
+        }
+    }
+
+    /// `__dev_direct_xmit` (`PACKET_QDISC_BYPASS`): no qdisc and no taps; a
+    /// stopped queue takes nothing (`netif_xmit_frozen_or_drv_stopped`) and
+    /// a refused frame is freed (`NET_XMIT_DROP`, `Err`).
+    fn dev_direct_xmit(
+        &self,
+        driver: &Arc<dyn crate::txq::TxBackpressure>,
+        skb: TxSkb<'_>,
+        meta: crate::TxMeta,
+        info: TxSkbInfo,
+    ) -> Result<(), ()> {
+        let len = skb.bytes().len();
+        let q = driver.tx_select_queue_skb(skb.bytes(), info);
+        let result = match driver.tx_queue(q) {
+            Some(txq) if txq.is_stopped() => {
+                if let TxSkb::Owned(frame) = skb {
+                    self.tx_return(frame);
+                }
+                Err(())
+            }
+            Some(_) if driver.tx_uses_picked_queue() => match skb {
+                TxSkb::Lent(bytes) => driver.try_xmit_copy(q, bytes, meta, None).map_err(drop),
+                TxSkb::Owned(frame) => driver.try_xmit_requeue(q, frame, meta).map_err(|(_, f)| {
+                    if let Some(f) = f {
+                        self.tx_return(f);
+                    }
+                }),
+            },
+            _ => match skb {
+                TxSkb::Lent(bytes) => self.driver_send.call(bytes, meta),
+                TxSkb::Owned(frame) => self.owned_hook(frame, meta),
+            },
+        };
+        record_tx_result_dev(self, len, result.is_ok());
+        result
+    }
+
+    /// The interface's own hooks, for a device whose contract has no queue
+    /// for the frame.
+    fn hook_xmit(
+        &self,
+        skb: TxSkb<'_>,
+        meta: crate::TxMeta,
+        protocol: u16,
+        origin: Option<&crate::raw_sock::PacketSock>,
+    ) -> Result<(), ()> {
+        crate::raw_sock::dev_queue_xmit_nit(self, skb.bytes(), protocol, origin);
+        let len = skb.bytes().len();
+        let result = match skb {
+            TxSkb::Lent(bytes) => self.driver_send.call(bytes, meta),
+            TxSkb::Owned(frame) => self.owned_hook(frame, meta),
+        };
+        record_tx_result_dev(self, len, result.is_ok());
+        result
+    }
+
+    /// `dev_hard_start_xmit` for a frame the qdisc dequeued: the taps see
+    /// it, then the driver is offered it on `queue`.
+    pub(crate) fn qdisc_xmit(
+        &self,
+        driver: &dyn crate::txq::TxBackpressure,
+        queue: u16,
+        skb: crate::txq::QdiscSkb,
+    ) -> crate::txq::QdiscXmit {
+        let crate::txq::QdiscSkb {
+            frame,
+            meta,
+            priority,
+            protocol,
+            origin,
+        } = skb;
+        let sender = origin.as_ref().and_then(alloc::sync::Weak::upgrade);
+        crate::raw_sock::dev_queue_xmit_nit(self, frame.payload(), protocol, sender.as_deref());
+        let len = frame.len() as usize;
+        match driver.try_xmit_requeue(queue, frame, meta) {
+            Ok(()) => {
+                record_tx_result_dev(self, len, true);
+                crate::txq::QdiscXmit::Sent
+            }
+            Err((crate::txq::TxRefusal::Busy, Some(frame))) => {
+                crate::txq::QdiscXmit::Busy(Some(crate::txq::QdiscSkb {
+                    frame,
+                    meta,
+                    priority,
+                    protocol,
+                    origin,
+                }))
+            }
+            Err((crate::txq::TxRefusal::Busy, None)) => {
+                record_tx_result_dev(self, len, false);
+                crate::txq::QdiscXmit::Busy(None)
+            }
+            Err((crate::txq::TxRefusal::Dropped, frame)) => {
+                if let Some(frame) = frame {
+                    self.tx_return(frame);
+                }
+                record_tx_result_dev(self, len, false);
+                crate::txq::QdiscXmit::Dropped
+            }
+        }
+    }
+}
+
+/// The skb `__dev_queue_xmit` takes: lent by a sender that built it in
+/// memory, or owned (a pool or DMA buffer).
+enum TxSkb<'a> {
+    Lent(&'a [u8]),
+    Owned(crate::Frame),
+}
+
+impl TxSkb<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            TxSkb::Lent(bytes) => bytes,
+            TxSkb::Owned(frame) => frame.payload(),
+        }
+    }
+}
+
+/// The packet socket that sent a frame (`skb->sk` for `skb_loop_sk`).
+#[derive(Clone, Copy)]
+enum TxOrigin<'a> {
+    None,
+    Ref(&'a crate::raw_sock::PacketSock),
+    Sock(&'a Arc<crate::raw_sock::PacketSock>),
+}
+
+impl<'a> TxOrigin<'a> {
+    fn get(self) -> Option<&'a crate::raw_sock::PacketSock> {
+        match self {
+            TxOrigin::None => None,
+            TxOrigin::Ref(sock) => Some(sock),
+            TxOrigin::Sock(sock) => Some(sock),
+        }
+    }
+    /// What a frame waiting in the qdisc keeps of its sender. Only an
+    /// owning reference can be kept; a borrowed sender's own tap may then
+    /// see its frame when the qdisc sends it.
+    fn weak(self) -> Option<alloc::sync::Weak<crate::raw_sock::PacketSock>> {
+        match self {
+            TxOrigin::Sock(sock) => Some(Arc::downgrade(sock)),
+            _ => None,
+        }
     }
 }
 
@@ -2673,7 +3499,10 @@ pub fn set_link_metadata(
     else {
         return false;
     };
-    update_link_metadata(entry, carrier, speed_mbps, duplex);
+    let changed = update_link_metadata(entry, carrier, speed_mbps, duplex);
+    drop(guard);
+    drop(_capture);
+    notify_state_change(changed);
     true
 }
 
@@ -2700,7 +3529,10 @@ pub fn set_link_metadata_for(
     }) else {
         return false;
     };
-    update_link_metadata(entry, carrier, speed_mbps, duplex);
+    let changed = update_link_metadata(entry, carrier, speed_mbps, duplex);
+    drop(guard);
+    drop(_capture);
+    notify_state_change(changed);
     true
 }
 
@@ -2744,7 +3576,10 @@ pub fn withdraw_link_metadata_for(expected: &NetIfaceSnapshot) -> bool {
     }) else {
         return false;
     };
-    update_link_metadata(entry, false, None, None);
+    let changed = update_link_metadata(entry, false, None, None);
+    drop(guard);
+    drop(_capture);
+    notify_state_change(changed);
     true
 }
 
@@ -2853,12 +3688,15 @@ pub(crate) fn registration_owner_matches(
     }
 }
 
+/// Returns the device for a NETDEV_CHANGE when the carrier changed while
+/// the device is up (`linkwatch_do_dev` → `netif_state_change`).
 fn update_link_metadata(
     entry: &mut NetIfaceEntry,
     carrier: bool,
     speed_mbps: Option<u32>,
     duplex: Option<LinkDuplex>,
-) {
+) -> Option<NetIfaceSnapshot> {
+    let changed = entry.carrier != carrier;
     if entry.carrier != carrier {
         entry.carrier = carrier;
         entry.carrier_changes = entry.carrier_changes.saturating_add(1);
@@ -2870,6 +3708,17 @@ fn update_link_metadata(
     }
     entry.speed_mbps = carrier.then_some(speed_mbps).flatten();
     entry.duplex = carrier.then_some(duplex).flatten();
+    (changed && entry.link_up).then(|| snapshot(entry))
+}
+
+/// NETDEV_CHANGE for a carrier change [`update_link_metadata`] reported.
+fn notify_state_change(dev: Option<NetIfaceSnapshot>) {
+    if let Some(dev) = dev {
+        crate::netdev_notifier::call_netdevice_notifiers(
+            crate::netdev_notifier::NETDEV_CHANGE,
+            &dev,
+        );
+    }
 }
 
 fn update_link_media(
@@ -2910,13 +3759,26 @@ pub fn set_mtu(name: &str, mtu: u32) -> bool {
 
 /// Hardware-aware MTU mutation, preserving the driver's Linux errno.
 pub fn try_set_mtu(name: &str, mtu: u32) -> Result<(), i32> {
+    let old_mtu = lookup(name).map(|d| d.mtu);
     configure_device(
         |e| e.name == name,
         |e| {
             e.mtu = mtu;
             Ok(())
         },
-    )
+    )?;
+    // `netif_set_mtu_ext`: NETDEV_CHANGEMTU with the old MTU (an
+    // unchanged MTU returns before anything happens).
+    if let (Some(old), Some(dev)) = (old_mtu, lookup(name)) {
+        if old != mtu {
+            crate::netdev_notifier::call_netdevice_notifiers_mtu(
+                crate::netdev_notifier::NETDEV_CHANGEMTU,
+                &dev,
+                old,
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn set_mac(name: &str, mac: [u8; 6]) -> bool {
@@ -2935,7 +3797,14 @@ pub fn try_set_mac(name: &str, mac: [u8; 6]) -> Result<(), i32> {
             e.addr_assign_type = 3;
             Ok(())
         },
-    )
+    )?;
+    // `netif_set_mac_address`: NETDEV_CHANGEADDR after every successful
+    // set.
+    crate::netdev_notifier::call_netdevice_notifiers_by_name(
+        crate::netdev_notifier::NETDEV_CHANGEADDR,
+        name,
+    );
+    Ok(())
 }
 
 /// Replace the IPv4 / gateway pair on the primary iface (boot-time
@@ -3140,6 +4009,76 @@ pub fn set_gateway(iface_name: &str, gateway: [u8; 4]) {
     });
 }
 
+// ── Per-device rx_handler ───────────────────────────────────────
+
+/// Linux `rx_handler_result_t` as a handler returns it. `Another` is the
+/// handler re-delivering the frame on its own device (it calls
+/// [`on_rx_frame_from`] with that device) and then answering `Consumed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RxHandlerResult {
+    /// `RX_HANDLER_CONSUMED`: the frame stops here.
+    Consumed,
+    /// `RX_HANDLER_PASS`: the device's own stack goes on with the frame,
+    /// or with the `start..end` window of it the handler left there.
+    Pass(Option<(usize, usize)>),
+}
+
+/// `rx_handler_func_t`: sees every frame the device receives, after the
+/// packet taps (`__netif_receive_skb_core`).
+pub type NetdevRxHandler = fn(&NetIfaceSnapshot, &mut [u8], &crate::RxMeta) -> RxHandlerResult;
+
+static RX_HANDLERS: IrqSafeSpinLock<Vec<(String, NetdevRxHandler)>> =
+    IrqSafeSpinLock::new(Vec::new());
+static ANY_RX_HANDLER: AtomicBool = AtomicBool::new(false);
+
+/// Linux `netdev_rx_handler_register(dev, handler, data)`: -EBUSY when
+/// the device already has another handler; registering the same handler
+/// again is a no-op (the caller keeps its own per-device data).
+pub fn netdev_rx_handler_register(name: &str, handler: NetdevRxHandler) -> Result<(), i32> {
+    let mut handlers = RX_HANDLERS.lock();
+    if let Some((_, h)) = handlers.iter().find(|(n, _)| n == name) {
+        return if *h as usize == handler as usize {
+            Ok(())
+        } else {
+            Err(16)
+        };
+    }
+    handlers.push((String::from(name), handler));
+    ANY_RX_HANDLER.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Linux `netdev_rx_handler_unregister`.
+pub fn netdev_rx_handler_unregister(name: &str) {
+    let mut handlers = RX_HANDLERS.lock();
+    handlers.retain(|(n, _)| n != name);
+    ANY_RX_HANDLER.store(!handlers.is_empty(), Ordering::Release);
+}
+
+/// `rcu_dereference(dev->rx_handler)`.
+pub fn netdev_rx_handler(name: &str) -> Option<NetdevRxHandler> {
+    if !ANY_RX_HANDLER.load(Ordering::Acquire) {
+        return None;
+    }
+    RX_HANDLERS
+        .lock()
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, h)| *h)
+}
+
+/// Run `dev`'s rx_handler, if it has one (`__netif_receive_skb_core`).
+pub(crate) fn run_rx_handler(
+    dev: &NetIfaceSnapshot,
+    frame: &mut [u8],
+    meta: &crate::RxMeta,
+) -> RxHandlerResult {
+    match netdev_rx_handler(&dev.name) {
+        Some(handler) => handler(dev, frame, meta),
+        None => RxHandlerResult::Pass(None),
+    }
+}
+
 // ── RX dispatch hook ────────────────────────────────────────────
 //
 // Drivers call `on_rx_frame(bytes)` from their RX-pump task; we
@@ -3322,6 +4261,113 @@ impl RxBatch<'_> {
         let handler: ResolvedRxHandler = unsafe { core::mem::transmute(handler) };
         handler(dev, frame, timestamp);
     }
+
+    /// [`Self::receive`] with the driver's receive metadata and recorded
+    /// RX queue (see [`on_native_rx_meta`]).
+    pub fn receive_meta(&mut self, frame: &mut [u8], meta: &crate::RxMeta, queue: Option<u16>) {
+        let handler = RX_META_HANDLER.load(Ordering::Acquire);
+        if handler == 0 {
+            return with_tag_reinserted(frame, meta, |bytes| {
+                self.receive(bytes, meta.timestamp_ns)
+            });
+        }
+        let Some(dev) = self.dev.as_ref() else {
+            let Some(name) = self.unknown.as_deref().filter(|n| !n.is_empty()) else {
+                return;
+            };
+            return on_native_rx_meta(name, frame, meta, queue);
+        };
+        let dev = dev.get();
+        self.packets += 1;
+        self.bytes += frame.len() as u64;
+        if frame.len() >= 6 && frame[0] & 1 != 0 && frame[..6] != [0xff; 6] {
+            self.multicast += 1;
+        }
+        // SAFETY: the pointer was installed with the RxMetaHandler signature.
+        let handler: RxMetaHandler = unsafe { core::mem::transmute(handler) };
+        handler(Some(dev), dev.name.as_str(), frame, meta, queue, true);
+    }
+}
+
+/// The stack's receive entry with the driver's metadata (Linux: the
+/// `sk_buff` fields a driver sets before `napi_gro_receive`): the ingress
+/// device when the caller resolved it, its name, the frame, the
+/// [`crate::RxMeta`] (stripped VLAN tag = `__vlan_hwaccel_put_tag`,
+/// checksum verdict = `skb->ip_summed` / `csum_level`, hash =
+/// `skb_set_hash`, hardware timestamp), the recorded RX queue
+/// (`skb_record_rx_queue`; `None` = not recorded) and whether the driver
+/// already ran XDP (native).
+type RxMetaHandler =
+    fn(Option<&NetIfaceSnapshot>, &str, &mut [u8], &crate::RxMeta, Option<u16>, bool);
+
+static RX_META_HANDLER: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the stack's metadata receive handler (`tcp_stack::init`).
+/// [`install_rx_handler`] replaces only the bytes-only entry's handler.
+pub fn install_rx_meta_handler(h: RxMetaHandler) {
+    RX_META_HANDLER.store(h as usize, Ordering::Release);
+}
+
+/// With no metadata handler installed, a frame whose tag the hardware
+/// stripped reaches the bytes-only entry with the tag back in place.
+fn with_tag_reinserted<R>(
+    frame: &mut [u8],
+    meta: &crate::RxMeta,
+    body: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    match meta.vlan_tag {
+        Some(tci) => {
+            let mut tagged = crate::vlan_reinsert(frame, tci);
+            body(&mut tagged)
+        }
+        None => body(frame),
+    }
+}
+
+/// `napi_gro_receive` with the skb metadata, for a driver that runs no XDP
+/// itself: the stack runs the interface's XDP program (generic XDP) and
+/// the software claims, then the protocol handlers. The frame is the
+/// wire bytes without a tag the hardware stripped (`meta.vlan_tag`). An
+/// unpublished (empty) name delivers nothing, as `publish::deliver_rx`.
+pub fn on_rx_frame_meta(name: &str, frame: &mut [u8], meta: &crate::RxMeta, queue: Option<u16>) {
+    rx_meta_by_name(name, frame, meta, queue, false)
+}
+
+/// [`on_rx_frame_meta`] for a frame whose native XDP action was PASS (the
+/// driver ran the program; the stack runs only the software claims).
+pub fn on_native_rx_meta(name: &str, frame: &mut [u8], meta: &crate::RxMeta, queue: Option<u16>) {
+    rx_meta_by_name(name, frame, meta, queue, true)
+}
+
+fn rx_meta_by_name(
+    name: &str,
+    frame: &mut [u8],
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+    native: bool,
+) {
+    if name.is_empty() {
+        return;
+    }
+    let handler = RX_META_HANDLER.load(Ordering::Acquire);
+    if handler == 0 {
+        return with_tag_reinserted(frame, meta, |bytes| {
+            if native {
+                on_native_rx_timestamped(name, bytes, meta.timestamp_ns)
+            } else {
+                on_rx_frame_from(name, bytes)
+            }
+        });
+    }
+    if monitor::HAS_MONITOR.load(Ordering::Acquire)
+        && lookup(name).is_some_and(|entry| entry.link_layer != LinkLayer::Ethernet)
+    {
+        return;
+    }
+    record_rx_frame(name, frame);
+    // SAFETY: the pointer was installed with the RxMetaHandler signature.
+    let handler: RxMetaHandler = unsafe { core::mem::transmute(handler) };
+    handler(None, name, frame, meta, queue, native);
 }
 
 impl Drop for RxBatch<'_> {
@@ -3633,19 +4679,21 @@ mod zc_tx_tests {
             Some(snapshot) => snapshot,
             None => return TestResult::Fail("flow-affine interface lookup failed"),
         };
-        let first = match snapshot.tx_acquire_ipv4_flow(64, src, dst, sport, dport) {
-            Some(frame) => frame,
-            None => return TestResult::Fail("first flow-affine acquire failed"),
-        };
+        let first =
+            match snapshot.tx_acquire_ipv4_flow(64, src, dst, sport, dport, TxSkbInfo::default()) {
+                Some(frame) => frame,
+                None => return TestResult::Fail("first flow-affine acquire failed"),
+            };
         let (buf, _off, _len, queue) = first.into_parts_with_offset_and_queue();
         if queue != expected {
             return TestResult::Fail("flow-affine acquire chose a different TX queue");
         }
         tx_release_on(&name, queue, buf);
-        let second = match snapshot.tx_acquire_ipv4_flow(64, src, dst, sport, dport) {
-            Some(frame) => frame,
-            None => return TestResult::Fail("second flow-affine acquire failed"),
-        };
+        let second =
+            match snapshot.tx_acquire_ipv4_flow(64, src, dst, sport, dport, TxSkbInfo::default()) {
+                Some(frame) => frame,
+                None => return TestResult::Fail("second flow-affine acquire failed"),
+            };
         if second.queue() != expected {
             return TestResult::Fail("same TCP flow did not stay on one TX queue");
         }

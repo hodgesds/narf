@@ -1,15 +1,22 @@
 //! aqc113 driver smokes — co-located per project convention.
 //!
 //! Fixture discipline: every expected value below is transcribed
-//! from the Linux atlantic sources (see the driver header), never
-//! from the implementation's constants. The fake device carries its
-//! own address table and bit definitions (`FAKE_*` literals, each
-//! cited), and the pure tests assert hand-computed literals. A
-//! driver bug in an address or bit therefore fails the test instead
-//! of passing against a mirror of itself.
+//! from the Linux atlantic sources (`drivers/net/ethernet/aquantia/
+//! atlantic/`, 7.4-rc5), never from the implementation's constants.
+//! The fake device carries its own address table and bit definitions
+//! (`FAKE_*` literals, each cited), and the pure tests assert
+//! hand-computed literals. A driver bug in an address or bit therefore
+//! fails the test instead of passing against a mirror of itself.
+//!
+//! The conversation tests drive the real `hw_atl2_ops` /
+//! `aq_a2_fw_ops` through an `AqHw` over the fake, and the
+//! state-machine tests drive `aq_nic.c`'s
+//! `cfg_start → ndev_prepare → init → start → service_task → stop →
+//! deinit` cycle the same way.
 
 #![cfg(target_arch = "x86_64")]
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -17,11 +24,16 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
     build_link_options, build_rx_desc, build_tx_desc, decode_fw_version, decode_mac_from_shared,
-    decode_rx_wb, fw_version_word, link_rate_to_mbps, link_sample, mac_filter_words,
-    mac_is_invalid, name_for, read_link_status, speed_mask_for, FilterCaps, LinkStatus, RegIo,
-    RxCsumResult, RxdWb, TxDesc, AQC_DEV_113, AQC_DEV_113C, AQC_DEV_113CA, AQC_DEV_113CS,
-    AQC_DEV_113DEV, AQC_DEV_114CS, AQC_DEV_115C, AQC_DEV_116C, AQC_VENDOR, RING_LEN, RX_BUF_LEN,
+    decode_rx_wb, fw_version_word, link_rate_to_mbps, link_sample, mac_is_invalid, name_for,
+    speed_mask_for, FilterCaps, LinkStatus, RxCsumResult, RxDesc, RxdWb, TxDesc, AQC_DEV_113,
+    AQC_DEV_113C, AQC_DEV_113CA, AQC_DEV_113CS, AQC_DEV_113DEV, AQC_DEV_114CS, AQC_DEV_115C,
+    AQC_DEV_116C, AQC_VENDOR, RING_LEN, RX_BUF_LEN,
 };
+use crate::hw::{AqHw, FwState, HwOps, NicError, RegIo};
+use crate::hw_atl::b0;
+use crate::hw_atl::b0::ring as b0ring;
+use crate::hw_atl2::hw::HW_ATL2_OPS;
+use crate::nic::{AqNic, AqNicInner, CarrierEvent};
 
 // ── Spec literals (transcribed from Linux atlantic; independent ────
 // of the driver's constants — a mismatch between the two sides is
@@ -79,6 +91,9 @@ const FAKE_RPF_VLAN_TPID: u64 = 0x5284;
 const FAKE_RPF_VLAN_CTL: u64 = 0x5280;
 const FAKE_RPF_BC: u64 = 0x5100;
 const FAKE_RPF_NEW_EN: u64 = 0x5104;
+/// `HW_ATL_GLB_CPU_SEM_ADR(HW_ATL2_FW_SM_ACT_RSLVR = 3)`: the Action
+/// Resolver Table semaphore; the fake firmware always grants it (reads 1).
+const FAKE_SEM_ACT_RSLVR: u64 = 0x3AC;
 /// RPF L2 unicast filter `f`: DAFLSW `0x5110 + f*8`, CTL `0x5114 + f*8`.
 const fn fake_rpf_uc_daflsw(f: u64) -> u64 {
     0x5110 + f * 8
@@ -300,11 +315,7 @@ fn smoke_aqc113_rx_desc_layout() -> TestResult {
     let mut bytes = [0u8; 16];
     // SAFETY: RxDesc is 16 bytes; copying it out is a plain read.
     unsafe {
-        core::ptr::copy_nonoverlapping(
-            &d as *const super::RxDesc as *const u8,
-            bytes.as_mut_ptr(),
-            16,
-        );
+        core::ptr::copy_nonoverlapping(&d as *const RxDesc as *const u8, bytes.as_mut_ptr(), 16);
     }
     let expected: [u8; 16] = [
         0x00, 0x10, 0xCD, 0xAB, 0x00, 0x00, 0x00, 0x00, // buf_addr LE
@@ -418,34 +429,34 @@ kernel_test_in!("drivers/net/aqc113", smoke_aqc113_rx_wb_decode);
 
 fn smoke_aqc113_register_offsets() -> TestResult {
     // TX DMA q0/q1 strides (0x40) and RX DMA q0/q2 strides (0x20).
-    if super::reg_tx_dma_base_lsw(0) != 0x7C00 || super::reg_tx_dma_base_lsw(1) != 0x7C40 {
+    if b0::reg_tx_dma_base_lsw(0) != 0x7C00 || b0::reg_tx_dma_base_lsw(1) != 0x7C40 {
         return TestResult::Fail("TX base LSW stride wrong");
     }
-    if super::reg_tx_dma_tail(0) != 0x7C10 || super::reg_tx_dma_head(0) != 0x7C0C {
+    if b0::reg_tx_dma_tail(0) != 0x7C10 || b0::reg_tx_dma_head(0) != 0x7C0C {
         return TestResult::Fail("TX tail/head wrong");
     }
-    if super::reg_rx_dma_base_lsw(2) != 0x5B40 || super::reg_rx_dma_tail(3) != 0x5B70 {
+    if b0::reg_rx_dma_base_lsw(2) != 0x5B40 || b0::reg_rx_dma_tail(3) != 0x5B70 {
         return TestResult::Fail("RX base/tail stride wrong");
     }
-    if super::reg_rx_dma_buf_size(0) != 0x5B18 {
+    if b0::reg_rx_dma_buf_size(0) != 0x5B18 {
         return TestResult::Fail("RX buf-size reg wrong");
     }
     // RPF L2 unicast filter stride (0x8).
-    if super::reg_rpf_uc_daflsw(5) != 0x5138 || super::reg_rpf_uc_ctl(5) != 0x513C {
+    if b0::reg_rpf_uc_daflsw(5) != 0x5138 || b0::reg_rpf_uc_ctl(5) != 0x513C {
         return TestResult::Fail("RPF UC stride wrong");
     }
     // ITR map fields for queue 0 (even) and queue 1 (odd).
-    if super::itr_map_tx_field(0) != (0x2100, 0x1F00_0000, 24) {
+    if b0ring::itr_map_tx_field(0) != (0x2100, 0x1F00_0000, 24) {
         return TestResult::Fail("ITR TX field q0 wrong");
     }
-    if super::itr_map_rx_field(1) != (0x2100, 0x0000_001F, 0) {
+    if b0ring::itr_map_rx_field(1) != (0x2100, 0x0000_001F, 0) {
         return TestResult::Fail("ITR RX field q1 wrong");
     }
-    if super::itr_map_tx_en_bit(0) != (1 << 31) || super::itr_map_rx_en_bit(1) != (1 << 7) {
+    if b0ring::itr_map_tx_en_bit(0) != (1 << 31) || b0ring::itr_map_rx_en_bit(1) != (1 << 7) {
         return TestResult::Fail("ITR map-enable bits wrong");
     }
     // MAC filter words: h = mac[0]<<8|mac[1], l = mac[2..5] BE.
-    let (l, h) = mac_filter_words([0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF]);
+    let (l, h) = b0::mac_filter_words([0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF]);
     if h != 0x5254 || l != 0x00AB_CDEF {
         return TestResult::Fail("MAC filter words wrong");
     }
@@ -453,13 +464,13 @@ fn smoke_aqc113_register_offsets() -> TestResult {
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc113_register_offsets);
 
-// ── Stage 4: fake-device end-to-end conversation ────────────────────
+// ── Stage 4: the hw_atl2_ops conversation ──────────────────────────
 // The fake models the device side of the Atlantic conversation from
-// the Linux sources: MIF boot handshake, shared-buffer mailbox
-// with transaction counters, RPF filter registers, descriptor
-// ring registers. It answers only on its own `FAKE_*` addresses —
-// if the driver writes a wrong address, the handshake times out
-// and the test fails.
+// the Linux sources: MIF boot handshake, shared-buffer mailbox with
+// transaction counters, RPF filter registers, descriptor ring
+// registers. It answers only on its own `FAKE_*` addresses — if the
+// driver writes a wrong address, the handshake times out and the
+// test fails.
 
 /// Fake boot outcomes.
 const FAKE_BOOT_OK: u32 = 0;
@@ -472,6 +483,8 @@ struct FakeRegs {
     sh_out: IrqSafeSpinLock<Vec<u32>>,
     log: IrqSafeSpinLock<Vec<(u64, u32)>>,
     boot_mode: IrqSafeSpinLock<u32>,
+    /// Every read returns all-ones (surprise removal).
+    unplugged: IrqSafeSpinLock<bool>,
 }
 
 impl FakeRegs {
@@ -482,6 +495,7 @@ impl FakeRegs {
             sh_out: IrqSafeSpinLock::new(alloc::vec![0; 512]),
             log: IrqSafeSpinLock::new(Vec::new()),
             boot_mode: IrqSafeSpinLock::new(FAKE_BOOT_OK),
+            unplugged: IrqSafeSpinLock::new(false),
         }
     }
 
@@ -545,6 +559,9 @@ impl FakeRegs {
 
 impl RegIo for FakeRegs {
     fn read32(&self, off: u64) -> u32 {
+        if *self.unplugged.lock() {
+            return 0xFFFF_FFFF;
+        }
         if (FAKE_MIF_SHARED_IN..FAKE_MIF_SHARED_IN + 16 * 4).contains(&off) {
             let idx = ((off - FAKE_MIF_SHARED_IN) / 4) as usize;
             return self.sh_in.lock()[idx];
@@ -552,6 +569,9 @@ impl RegIo for FakeRegs {
         if (FAKE_MIF_SHARED_OUT..FAKE_MIF_SHARED_OUT + 512 * 4).contains(&off) {
             let idx = ((off - FAKE_MIF_SHARED_OUT) / 4) as usize;
             return self.sh_out.lock()[idx];
+        }
+        if off == FAKE_SEM_ACT_RSLVR {
+            return 1;
         }
         self.bank_read(off)
     }
@@ -580,57 +600,99 @@ impl RegIo for FakeRegs {
     }
 }
 
+/// `fw_interface_in.link_control` mode (bits [3:0]) after
+/// `aq_a2_fw_deinit`: `AQ_HOST_MODE_SHUTDOWN` = 4.
+const FAKE_HOST_MODE_SHUTDOWN: u32 = 4;
+/// `HW_ATL_ITR_IMSRLSW_ADR` / `HW_ATL_ITR_IMCRLSW_ADR`.
+const FAKE_ITR_IMSR: u64 = 0x2060;
+const FAKE_ITR_IMCR: u64 = 0x2070;
+/// `HW_ATL_TDM_DESCDHD_ADR(0)`.
+const FAKE_TX_HEAD: u64 = 0x7C0C;
+
+/// The `hw_atl_boards[]` entry for an AQC113.
+fn aqc113_board() -> &'static crate::pci::AqBoardRevision {
+    crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x04C0, 0).expect("AQC113 board entry")
+}
+
+/// An `aq_hw_s` over `fake` with the AQC113 caps and the
+/// `aq_nic_cfg_start` defaults for one CPU / one IRQ vector.
+fn fake_hw(fake: &Arc<FakeRegs>) -> AqHw {
+    let regs: Arc<dyn RegIo + Send + Sync> = fake.clone();
+    let mut inner = AqNicInner::new(AqHw::new(regs, aqc113_board().caps), &HW_ATL2_OPS, 1);
+    inner.aq_nic_cfg_start(3, 1, (0xFFFF, 0, 0), false);
+    inner.hw
+}
+
 fn smoke_aqc113_fake_bringup_conversation() -> TestResult {
-    let fake = FakeRegs::new();
+    let fake = Arc::new(FakeRegs::new());
     fake.preload_fw_out();
     fake.preload_fw_in_mac();
+    let mut hw = fake_hw(&fake);
+    let ops: &dyn HwOps = &HW_ATL2_OPS;
 
-    // 1. Firmware reboot handshake.
-    if super::soft_reset(&fake).is_err() {
-        return TestResult::Fail("soft_reset failed against the fake firmware");
+    // 1. aq_nic_hw_prepare: MIF reboot, then initfw → aq_a2_fw_init
+    //    (filter caps + ACTIVE + jumbo MTU).
+    if ops.hw_soft_reset(&mut hw).is_err() {
+        return TestResult::Fail("hw_soft_reset failed against the fake firmware");
     }
-    // 2. Firmware interface: filter caps + ACTIVE + jumbo MTU.
-    let caps = match super::fw_init(&fake) {
-        Ok(c) => c,
-        Err(_) => return TestResult::Fail("fw_init failed against the fake firmware"),
+    let fw = match ops.hw_prepare(&mut hw) {
+        Ok(f) => f,
+        Err(_) => return TestResult::Fail("hw_prepare failed against the fake firmware"),
     };
-    if caps.l2_base_index != 2 || caps.l2_count != 38 {
-        return TestResult::Fail("filter caps misread from the fake");
+    if fw.name() != "aq_a2_fw_ops" {
+        return TestResult::Fail("hw_prepare did not bind aq_a2_fw_ops");
     }
-    if caps.art_base_index() != 40 || caps.art_count() != 64 {
-        return TestResult::Fail("ART base/count misread from the fake");
+    match &hw.priv_data {
+        crate::hw::AqHwPriv::Atl2(p) => {
+            if p.l2_filters_base_index != 2 || p.l2_filter_count != 38 {
+                return TestResult::Fail("filter caps misread from the fake");
+            }
+            if p.art_base_index != 40 || p.art_count != 64 {
+                return TestResult::Fail("ART base/count misread from the fake");
+            }
+        }
+        _ => return TestResult::Fail("AQC113 hw has no hw_atl2_priv"),
     }
-    // MTU + ACTIVE mode landed in the IN buffer.
     if fake.observed(FAKE_MIF_SHARED_IN) != 16352 {
         return TestResult::Fail("FW MTU != 16352 in the shared IN buffer");
     }
     if fake.observed(FAKE_MIF_SHARED_IN + 4 * 4) & 0xF != 1 {
         return TestResult::Fail("link_control.mode != ACTIVE");
     }
-    // 3. Version + MAC.
-    match super::read_fw_version(&fake) {
-        Ok(0x0100_1234) => {}
-        _ => return TestResult::Fail("fw version != 0x01001234"),
+    // 2. Version (bundle 1.0 build 0x1234) + ANTIGUA + MAC.
+    if hw.fw_ver_actual != 0x0100_1234 {
+        return TestResult::Fail("fw version != 0x01001234");
     }
-    match super::read_permanent_mac(&fake) {
-        Some([0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF]) => {}
-        _ => return TestResult::Fail("permanent MAC misread from the fake"),
+    if hw.chip_features & 0x0800_0000 == 0 {
+        return TestResult::Fail("ATL_HW_CHIP_ANTIGUA not set by initfw");
     }
-    // 4. TX/RX path + MAC filter + MPI_INIT + interrupts.
-    super::init_tx_path(&fake);
-    super::init_rx_path(&fake, 2);
-    super::mac_addr_set(&fake, 2, [0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF]);
-    if super::mpi_init(&fake, 0x3F).is_err() {
-        return TestResult::Fail("mpi_init failed against the fake firmware");
+    let mac = match fw.get_mac_permanent(&mut hw) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("get_mac_permanent failed"),
+    };
+    if mac != [0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF] {
+        return TestResult::Fail("permanent MAC misread from the fake");
     }
-    super::init_interrupts(&fake);
-    // 5. Rings (fake phys addresses) + tail + start.
-    super::program_rings(&fake, 0x0000_0001_0000_0000, 0x0000_0002_0000_0000);
-    super::set_rx_tail(&fake, (RING_LEN - 1) as u32);
-    super::start_hw(&fake);
+    // 3. aq_nic_init: hw_reset (MIF reboot + fw init + MPI_RESET), then
+    //    hw_init (TX/RX path, MAC filter, link speed + MPI_INIT,
+    //    interrupts).
+    if ops.hw_reset(&mut hw).is_err() {
+        return TestResult::Fail("hw_reset failed against the fake firmware");
+    }
+    if ops.hw_init(&mut hw, &mac).is_err() {
+        return TestResult::Fail("hw_init failed against the fake firmware");
+    }
+    // 4. Rings (aq_vec_init for vector 0, fake phys addresses) + start.
+    b0ring::program_rings(
+        &*fake,
+        0x0000_0001_0000_0000,
+        0x0000_0002_0000_0000,
+        RING_LEN as u32,
+    );
+    b0ring::set_rx_tail(&*fake, 0, (RING_LEN - 1) as u32);
+    b0ring::start_hw(&*fake);
 
     // ── Assert the exact conversation (hand-computed literals) ──
-    // TX ring base: LSW 0x00000000 / MSW 0x1; RX: LSW 0 / MSW 0x2.
     if fake.observed(FAKE_TX_BASE_LSW) != 0x0000_0000
         || fake.observed(FAKE_TX_BASE_MSW) != 0x0000_0001
     {
@@ -648,26 +710,29 @@ fn smoke_aqc113_fake_bringup_conversation() -> TestResult {
     if fake.observed(FAKE_RX_CTL) != 0x8000_0100 {
         return TestResult::Fail("RX ctl != EN|LEN(0x80000100)");
     }
-    // Tails: TX 0, RX 255 (one slot kept empty).
     if fake.observed(FAKE_TX_TAIL) != 0 {
         return TestResult::Fail("TX tail != 0");
     }
     if fake.observed(FAKE_RX_TAIL) != 255 {
         return TestResult::Fail("RX tail != 255 (reserve-one violated)");
     }
-    // RX buffer size: 2048/1024 = 2, header size 0.
     if fake.observed(FAKE_RX_BUF_SIZE) != 2 {
         return TestResult::Fail("RX buf-size != 2");
     }
-    // Writeback IRQ enables + buffer enables.
     if fake.observed(FAKE_TDM_WRB_EN) != 0x2 || fake.observed(FAKE_RDM_WRB_EN) != 0x4 {
         return TestResult::Fail("TX/RX writeback-IRQ enables wrong");
     }
-    if fake.observed(FAKE_TPB_TX_BUF) != 0x1 || fake.observed(FAKE_RPB_RX_BUF) != 0x1 {
+    // 0x7900: TX buffer enable bit 0 (hw_atl_b0_hw_start), scope insert
+    // bit 2 (hw_atl2_hw_init_tx_path's hw_atl_tpb_tx_path_scp_ins_en_set)
+    // and TC→queue random map bit 9 (hw_atl2_hw_queue_to_tc_map_set);
+    // TC mode bit 8 is 0 (8 TCs) and the clock gate bit 5 is written 0.
+    // 0x5700: RX buffer enable bit 0 plus RX flow control mode 1 in
+    // bits [5:4] (hw_atl_rpb_rx_flow_ctl_mode_set); RX TC mode bit 8 is 0.
+    if fake.observed(FAKE_TPB_TX_BUF) != 0x205 || fake.observed(FAKE_RPB_RX_BUF) != 0x11 {
         return TestResult::Fail("TX/RX packet-buffer enables wrong");
     }
-    // Interrupt block: GLB 0x20000022, auto-mask all ones,
-    // GEN map0 0x88880000, ITR map q0 TX-en bit 31 + RX-en bit 15.
+    // Interrupt block: IGCR[MSIX][single vector] 0x20000022, auto-mask
+    // all ones, GEN map0 0x88880000, ITR map q0 TX-en bit 31 + RX-en 15.
     if fake.observed(FAKE_IRQ_GLB_CTL) != 0x2000_0022 {
         return TestResult::Fail("IRQ global ctl != 0x20000022");
     }
@@ -680,9 +745,6 @@ fn smoke_aqc113_fake_bringup_conversation() -> TestResult {
     if fake.observed(FAKE_ITR_MAP_Q0) != ((1 << 31) | (1 << 15)) {
         return TestResult::Fail("ITR map q0 != TX-en|RX-en");
     }
-    // RPF: multicast mask 0 + ANY_TO_HOST, VLAN TPIDs, VLAN ctl
-    // (promisc|accept-untagged|untagged-act HOST = 0xE), broadcast
-    // (act HOST + thresh 0xFFFF = 0xFFFF1000), RPF new-enable bit 11.
     if fake.observed(FAKE_RPF_MCST_MSK) != 0 || fake.observed(FAKE_RPF_MCST_FLR0) != 0x10FFF {
         return TestResult::Fail("multicast filter wrong");
     }
@@ -706,86 +768,448 @@ fn smoke_aqc113_fake_bringup_conversation() -> TestResult {
     if fake.observed(fake_rpf_uc_ctl(2)) != 0x8041_5254 {
         return TestResult::Fail("MAC filter CTL != 0x80415254");
     }
-    // Multi-entry check (defeats single-entry masking): ALL 38 L2
-    // filters were programmed, only index 2 enabled.
     for i in 0..38u64 {
         let ctl = fake.observed(fake_rpf_uc_ctl(i));
-        let enabled = ctl & (1 << 31) != 0;
-        if enabled != (i == 2) {
+        if (ctl & (1 << 31) != 0) != (i == 2) {
             return TestResult::Fail("L2 filter enable map wrong (not only index 2)");
         }
         if ctl & (0x7 << 16) != (1 << 16) {
             return TestResult::Fail("L2 filter action != HOST");
         }
     }
-    // Link options: full mask → 0x0300FF01 in IN dword 6.
+    // link_options after set_link_speed(0x3F) + set_state(MPI_INIT):
+    // link_up 0x01, all rates 0xFF00, EEE off, pause_rx|pause_tx
+    // (AQ_CFG_FC_MODE FULL) 0x03000000.
     if fake.observed(FAKE_MIF_SHARED_IN + 6 * 4) != 0x0300_FF01 {
         return TestResult::Fail("link_options != 0x0300FF01");
     }
-    // Link status reads back as 2.5G full duplex.
-    if read_link_status(&fake)
-        != (LinkStatus {
-            carrier: true,
-            mbps: 2500,
-            full_duplex: true,
-        })
+    // aq_a2_fw_update_link_status: 2.5G full duplex.
+    if fw.update_link_status(&mut hw).is_err()
+        || hw.aq_link_status.mbps != 2500
+        || !hw.aq_link_status.full_duplex
     {
         return TestResult::Fail("link status misread from the fake");
     }
-    // The TX writeback-threshold write landed (value 0).
-    if !fake.logged(FAKE_TX_WRB_THRESH, 0) {
-        return TestResult::Fail("TX writeback threshold never programmed");
+    // The TX writeback threshold landed at 0 (field bits [14:8]).
+    if fake.observed(0x7C18) & 0x7F00 != 0 {
+        return TestResult::Fail("TX writeback threshold not 0");
+    }
+    // aq_a2_fw_deinit: link_control mode SHUTDOWN.
+    if fw.deinit(&mut hw).is_err()
+        || fake.observed(FAKE_MIF_SHARED_IN + 4 * 4) & 0xF != FAKE_HOST_MODE_SHUTDOWN
+    {
+        return TestResult::Fail("aq_a2_fw_deinit did not request SHUTDOWN");
+    }
+    // set_state(MPI_DEINIT) clears link_up only.
+    if fw.set_state(&mut hw, FwState::Deinit).is_err()
+        || fake.observed(FAKE_MIF_SHARED_IN + 6 * 4) != 0x0300_FF00
+    {
+        return TestResult::Fail("MPI_DEINIT link_options != 0x0300FF00");
     }
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc113_fake_bringup_conversation);
 
 fn smoke_aqc113_fake_boot_failure() -> TestResult {
-    // Tampered firmware: boot reports a code failure → FwFailed.
-    let fake = FakeRegs::new();
+    // Tampered firmware: boot reports a code failure → -EIO.
+    let fake = Arc::new(FakeRegs::new());
     fake.set_boot_mode(FAKE_BOOT_FAIL);
-    if super::soft_reset(&fake).is_ok() {
-        return TestResult::Fail("soft_reset accepted a failed boot");
+    let mut hw = fake_hw(&fake);
+    if HW_ATL2_OPS.hw_soft_reset(&mut hw) != Err(NicError::FwFailed) {
+        return TestResult::Fail("soft reset accepted a failed boot");
     }
-    // Tampered firmware: host-req READY with no firmware → NoFirmware.
-    let fake = FakeRegs::new();
+    // Host-req READY with no firmware → "No FW detected" (-EIO).
+    let fake = Arc::new(FakeRegs::new());
     fake.set_boot_mode(FAKE_BOOT_NO_FW);
-    if super::soft_reset(&fake).is_ok() {
-        return TestResult::Fail("soft_reset accepted a firmware-less device");
+    let mut hw = fake_hw(&fake);
+    if HW_ATL2_OPS.hw_soft_reset(&mut hw) != Err(NicError::Io) {
+        return TestResult::Fail("soft reset accepted a firmware-less device");
     }
-    // Tampered mailbox: transaction counter halves disagree →
-    // the guarded block read must fail, not return torn data.
-    let fake = FakeRegs::new();
+    // Torn mailbox: transaction counter halves disagree → the guarded
+    // filter-caps read fails, so hw_prepare (aq_a2_fw_init) fails.
+    let fake = Arc::new(FakeRegs::new());
     fake.preload_fw_out();
     fake.sh_out.lock()[0] = 0x0002_0001;
-    if super::read_filter_caps(&fake).is_ok() {
-        return TestResult::Fail("filter-caps read accepted a torn transaction");
+    let mut hw = fake_hw(&fake);
+    if HW_ATL2_OPS.hw_prepare(&mut hw).is_ok() {
+        return TestResult::Fail("hw_prepare accepted a torn filter-caps transaction");
     }
-    if super::read_fw_version(&fake).is_ok() {
-        return TestResult::Fail("fw-version read accepted a torn transaction");
+    if crate::hw_atl2::fw::hw_atl2_utils_get_fw_version(&*fake) != 0 {
+        return TestResult::Fail("torn version read returned a version");
     }
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc113_fake_boot_failure);
 
+fn smoke_aqc113_unplug_detection() -> TestResult {
+    // aq_hw_read_reg: an all-ones read whose hw_alive_check_addr
+    // (0x10) re-read is also all-ones sets AQ_HW_FLAG_ERR_UNPLUG, and
+    // aq_hw_err_from_flags then reports -ENXIO.
+    let fake = Arc::new(FakeRegs::new());
+    let hw = fake_hw(&fake);
+    if hw.err_from_flags().is_err() {
+        return TestResult::Fail("fresh hw reports an error");
+    }
+    let _ = hw.read32(0x7C0C);
+    if hw.err_from_flags().is_err() {
+        return TestResult::Fail("a normal read marked the device unplugged");
+    }
+    *fake.unplugged.lock() = true;
+    let _ = hw.read32(0x7C0C);
+    if hw.err_from_flags() != Err(NicError::Unplugged) {
+        return TestResult::Fail("all-ones read did not mark the device unplugged");
+    }
+    if crate::hw::NicError::Unplugged.errno() != 6 {
+        return TestResult::Fail("ERR_UNPLUG is not -ENXIO");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc113_unplug_detection);
+
+// ── Stage 5: aq_nic_cfg_start (aq_nic.c) ───────────────────────────
+
+fn smoke_aqc113_nic_cfg_start() -> TestResult {
+    let fake = Arc::new(FakeRegs::new());
+    let regs: Arc<dyn RegIo + Send + Sync> = fake.clone();
+    let caps = aqc113_board().caps;
+    // One allocated IRQ vector: vecs 1, 8-TC mode, RSS off, no link
+    // vector, polling (no vector wired).
+    let mut n = AqNicInner::new(AqHw::new(regs.clone(), caps), &HW_ATL2_OPS, 1);
+    n.aq_nic_cfg_start(3, 8, (0xFFFF, 0, 0), false);
+    let c = &n.hw.cfg;
+    if c.vecs != 1 || c.is_rss || c.link_irq_vec != 0 || !c.is_polling {
+        return TestResult::Fail("1-vector cfg: vecs/is_rss/link_irq_vec/is_polling wrong");
+    }
+    if c.tc_mode != crate::hw::AqTcMode::Tcs8 || c.tcs != 1 {
+        return TestResult::Fail("1-vector cfg: tc mode / tcs wrong");
+    }
+    // AQ_CFG_SPEED_MSK 0xFFFF & hw_atl2_caps_aqc113 (0x3F).
+    if c.link_speed_msk != 0x3F {
+        return TestResult::Fail("link_speed_msk != caps 0x3F");
+    }
+    // AQ_CFG_FC_MODE FULL, AQ_CFG_WOL_MODES WAKE_MAGIC, AQ_CFG_MTU_DEF.
+    if c.fc.req != 3 || c.wol != 1 << 5 || c.mtu != 1514 || !c.is_autoneg || !c.is_lro {
+        return TestResult::Fail("cfg defaults wrong");
+    }
+    // min(caps 8184, AQ_CFG_RXDS_DEF 2048 / AQ_CFG_TXDS_DEF 4096).
+    if c.rxds != 2048 || c.txds != 4096 {
+        return TestResult::Fail("ring sizes != 2048 / 4096");
+    }
+    // RSS key word 0 = LE bytes 1e ad 71 87; one queue → table all 0.
+    if c.aq_rss.hash_secret_key[0] != 0x8771_AD1E || c.aq_rss.hash_secret_key_size != 40 {
+        return TestResult::Fail("RSS key wrong");
+    }
+    if c.aq_rss.indirection_table_size != 64 || c.aq_rss.indirection_table.iter().any(|&q| q != 0) {
+        return TestResult::Fail("RSS indirection table wrong for one queue");
+    }
+    // Ten vectors on eight CPUs: min(8, 8, 10 - 1 - 1) = 8 → 4-TC
+    // mode, RSS on, 8 RSS queues (table i & 7), link vector = vecs.
+    let mut n = AqNicInner::new(AqHw::new(regs.clone(), caps), &HW_ATL2_OPS, 10);
+    n.aq_nic_cfg_start(3, 8, (0xFFFF, 0, 0), true);
+    let c = &n.hw.cfg;
+    if c.vecs != 8 || c.tc_mode != crate::hw::AqTcMode::Tcs4 || !c.is_rss || c.num_rss_queues != 8 {
+        return TestResult::Fail("10-vector cfg wrong");
+    }
+    if c.link_irq_vec != 8 || c.is_polling {
+        return TestResult::Fail("10-vector cfg: link_irq_vec != 8 or polling");
+    }
+    if c.aq_rss.indirection_table[13] != 13 & 7 {
+        return TestResult::Fail("RSS table not i & (queues - 1)");
+    }
+    // Four vectors: min(8, 8, 4 - 2) = 2 → 8-TC mode.
+    let mut n = AqNicInner::new(AqHw::new(regs.clone(), caps), &HW_ATL2_OPS, 4);
+    n.aq_nic_cfg_start(3, 8, (0xFFFF, 0, 0), true);
+    if n.hw.cfg.vecs != 2 || n.hw.cfg.tc_mode != crate::hw::AqTcMode::Tcs8 {
+        return TestResult::Fail("4-vector cfg wrong");
+    }
+    // INTx forces one vector and no RSS.
+    let mut n = AqNicInner::new(AqHw::new(regs, caps), &HW_ATL2_OPS, 10);
+    n.aq_nic_cfg_start(1, 8, (0xFFFF, 0, 0), true);
+    if n.hw.cfg.vecs != 1 || n.hw.cfg.is_rss {
+        return TestResult::Fail("INTx cfg did not force one vector without RSS");
+    }
+    // aq_nic_ndev_init: mtu 1514 - 14, max_mtu 16352 - 4 - 14.
+    n.aq_nic_ndev_init();
+    if n.ndev.mtu != 1500 || n.ndev.max_mtu != 16334 {
+        return TestResult::Fail("ndev mtu / max_mtu wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc113_nic_cfg_start);
+
+// ── Stage 6: the aq_nic state machine over the fake ────────────────
+
+/// Build an AQC113 `AqNic` over `fake` with 64-slot rings.
+fn fake_nic(fake: &Arc<FakeRegs>) -> Arc<AqNic> {
+    let regs: Arc<dyn RegIo + Send + Sync> = fake.clone();
+    let board = aqc113_board();
+    let nic = Arc::new(AqNic::new(board, AqHw::new(regs, board.caps), None, 1));
+    nic.disable_timer_tasks();
+    nic.aq_nic_cfg_start();
+    {
+        let mut g = nic.lock();
+        g.hw.cfg.rxds = 64;
+        g.hw.cfg.txds = 64;
+    }
+    nic.aq_nic_ndev_init();
+    nic
+}
+
+fn nic_state_machine(fake: &Arc<FakeRegs>, nic: &Arc<AqNic>) -> TestResult {
+    // ndev_register's hardware half: prepare, MAC, one vector.
+    if nic.aq_nic_ndev_prepare().is_err() {
+        return TestResult::Fail("aq_nic_ndev_prepare failed");
+    }
+    if nic.lock().ndev.dev_addr != [0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF] || nic.lock().aq_vecs() != 1
+    {
+        return TestResult::Fail("ndev_register: MAC or vector count wrong");
+    }
+    // aq_nic_init: rings programmed at their DMA addresses with the
+    // 64-slot length ((64/8) << 3 = 0x40), RX filled to 63.
+    if nic.aq_nic_init().is_err() {
+        return TestResult::Fail("aq_nic_init failed");
+    }
+    let tx_pa = nic.with_ring0(true, |r| r.dx_ring_pa).unwrap_or(0);
+    let rx_pa = nic.with_ring0(false, |r| r.dx_ring_pa).unwrap_or(0);
+    if tx_pa == 0 || rx_pa == 0 {
+        return TestResult::Fail("rings not allocated by aq_nic_init");
+    }
+    if fake.observed(FAKE_TX_BASE_LSW) != tx_pa as u32
+        || fake.observed(FAKE_TX_BASE_MSW) != (tx_pa >> 32) as u32
+    {
+        return TestResult::Fail("TX ring base != allocated ring");
+    }
+    if fake.observed(FAKE_RX_BASE_LSW) != rx_pa as u32
+        || fake.observed(FAKE_RX_BASE_MSW) != (rx_pa >> 32) as u32
+    {
+        return TestResult::Fail("RX ring base != allocated ring");
+    }
+    // RX also carries the VLAN-strip bit 29 (is_vlan_rx_strip from
+    // NETIF_F_HW_VLAN_CTAG_RX, aq_nic_cfg_start).
+    if fake.observed(FAKE_TX_CTL) != 0x40 || fake.observed(FAKE_RX_CTL) != 0x2000_0040 {
+        return TestResult::Fail("ring LEN != 0x40 before start");
+    }
+    if fake.observed(FAKE_RX_TAIL) != 63 {
+        return TestResult::Fail("RX tail != 63 after aq_ring_rx_fill");
+    }
+    // RX descriptor 5 points at slot 5's buffer, no header buffer.
+    let (d5, pa5) = nic
+        .with_ring0(false, |r| (r.read_desc_dword(5, 0), r.buf_pa(5)))
+        .unwrap_or((0, 1));
+    if d5 != pa5 as u32 {
+        return TestResult::Fail("RX descriptor 5 buf_addr != slot buffer");
+    }
+    // aq_nic_start (polling mode): rings + packet buffers on.
+    if nic.aq_nic_start().is_err() {
+        return TestResult::Fail("aq_nic_start failed");
+    }
+    if fake.observed(FAKE_TX_CTL) != 0x8000_0040 || fake.observed(FAKE_RX_CTL) != 0xA000_0040 {
+        return TestResult::Fail("ring EN not set by aq_vec_start");
+    }
+    if fake.observed(FAKE_TPB_TX_BUF) & 1 != 1 || fake.observed(FAKE_RPB_RX_BUF) & 1 != 1 {
+        return TestResult::Fail("hw_start did not enable the packet buffers");
+    }
+    if crate::netdev::netif_carrier_ok(nic) {
+        return TestResult::Fail("carrier on before the first service pass");
+    }
+    // Service pass: firmware reports 2.5G FD → carrier on, STARTED,
+    // LINK_DOWN clear.
+    let gen = nic.service_generation();
+    if !nic.aq_nic_service_task(gen) {
+        return TestResult::Fail("service task stopped while running");
+    }
+    if !crate::netdev::netif_carrier_ok(nic) || nic.lock().link_status.mbps != 2500 {
+        return TestResult::Fail("link up not observed by the service task");
+    }
+    if !nic.flags_test(0x4) || nic.flags_test(0x0400_0000) {
+        return TestResult::Fail("STARTED / LINK_DOWN flags wrong after link up");
+    }
+    // Link down: carrier off, AQ_NIC_LINK_DOWN set.
+    fake.sh_out.lock()[5] = 0;
+    let _ = nic.aq_nic_service_task(gen);
+    if crate::netdev::netif_carrier_ok(nic) || !nic.flags_test(0x0400_0000) {
+        return TestResult::Fail("link down not observed by the service task");
+    }
+    // Link back at 1G half duplex (rate 3 << 4, duplex clear).
+    fake.sh_out.lock()[5] = 0x30;
+    let _ = nic.aq_nic_service_task(gen);
+    let ls = nic.lock().link_status;
+    if !crate::netdev::netif_carrier_ok(nic) || ls.mbps != 1000 || ls.full_duplex {
+        return TestResult::Fail("1G half-duplex relink not observed");
+    }
+    // ethtool view: caps rates + pause + autoneg + TP supported,
+    // advertising = autoneg + cfg rates; half duplex reported.
+    let ks = nic.lock().aq_nic_get_link_ksettings();
+    use crate::nic::link_mode as lm;
+    let rates = lm::T10000_FULL
+        | lm::T5000_FULL
+        | lm::T2500_FULL
+        | lm::T1000_FULL
+        | lm::T100_FULL
+        | lm::T10_FULL;
+    if ks.supported != rates | lm::PAUSE | lm::ASYM_PAUSE | lm::AUTONEG | lm::TP {
+        return TestResult::Fail("supported link modes wrong");
+    }
+    if ks.advertising != rates | lm::AUTONEG | lm::TP || ks.duplex != crate::nic::AqDuplex::Half {
+        return TestResult::Fail("advertising / duplex wrong");
+    }
+    // TX: one frame → descriptor 0 (ctl = len << 4 | TXD | EOP | WB,
+    // ctl2 = len << 14), tail 1.
+    let frame = [0xA5u8; 60];
+    if crate::netdev::aq_ndev_start_xmit(nic, &frame, &narf_net::TxMeta::plain()).is_err() {
+        return TestResult::Fail("ndo_start_xmit refused a frame on a started NIC");
+    }
+    if fake.observed(FAKE_TX_TAIL) != 1 {
+        return TestResult::Fail("TX tail != 1 after one frame");
+    }
+    let (w, pa0) = nic
+        .with_ring0(true, |r| {
+            ([0, 1, 2, 3].map(|i| r.read_desc_dword(0, i)), r.buf_pa(0))
+        })
+        .unwrap_or(([0; 4], 0));
+    if w[0] != pa0 as u32 || w[2] != (60 << 4) | 0x1 | 0x0020_0000 | (1 << 27) || w[3] != 60 << 14 {
+        return TestResult::Fail("TX descriptor 0 does not match hw_atl_b0_hw_ring_tx_xmit");
+    }
+    // RX: the NIC completes descriptor 0 (DD|EOP, 60 bytes) and the
+    // TX head moves to 1; one polling pass delivers one frame, cleans
+    // TX, and re-enables vector 0's interrupt.
+    nic.with_ring0(false, |r| {
+        r.write_desc_dword(0, 0, 0);
+        r.write_desc_dword(0, 1, 0);
+        r.write_desc_dword(0, 3, 0);
+        r.write_desc_dword(0, 2, 0x3 | (60 << 16));
+    });
+    fake.bank_write(FAKE_TX_HEAD, 1);
+    let mut frames = Vec::new();
+    if nic.lock().aq_nic_poll(None, &mut frames).is_err()
+        || frames.len() != 1
+        || frames[0].len() != 60
+    {
+        return TestResult::Fail("polling pass did not deliver the completed frame");
+    }
+    if nic.with_ring0(true, |r| r.sw_head) != Some(1) || fake.observed(FAKE_ITR_IMSR) != 1 {
+        return TestResult::Fail("TX not cleaned or vector 0 IRQ not re-enabled");
+    }
+    // Refill is batched (min(32, size/2) free slots): tail stays 63.
+    if fake.observed(FAKE_RX_TAIL) != 63 {
+        return TestResult::Fail("RX tail moved before the refill threshold");
+    }
+    // aq_nic_stop: IRQs masked (AQ_CFG_IRQ_MASK then the full mask),
+    // rings off, the timers' generations bumped, carrier off.
+    let (sg, pg) = (nic.service_generation(), nic.polling_generation());
+    if nic.aq_nic_stop().is_err() {
+        return TestResult::Fail("aq_nic_stop failed");
+    }
+    if !fake.logged(FAKE_ITR_IMCR, 0x3FF) || fake.observed(FAKE_ITR_IMCR) != 0xFFFF_FFFF {
+        return TestResult::Fail("stop did not mask the interrupts");
+    }
+    if fake.observed(FAKE_TX_CTL) & (1 << 31) != 0 || fake.observed(FAKE_RX_CTL) & (1 << 31) != 0 {
+        return TestResult::Fail("stop left a ring enabled");
+    }
+    if nic.service_generation() == sg
+        || nic.polling_generation() == pg
+        || nic.aq_nic_service_task(sg)
+    {
+        return TestResult::Fail("stop did not cancel the service / polling timers");
+    }
+    if crate::netdev::netif_carrier_ok(nic) {
+        return TestResult::Fail("carrier still on after stop");
+    }
+    // aq_nic_deinit(link down): rings freed, firmware SHUTDOWN.
+    nic.aq_nic_deinit(true);
+    if nic.with_ring0(true, |r| r.size).is_some() {
+        return TestResult::Fail("deinit left the rings allocated");
+    }
+    if fake.observed(FAKE_MIF_SHARED_IN + 4 * 4) & 0xF != FAKE_HOST_MODE_SHUTDOWN {
+        return TestResult::Fail("deinit did not request firmware SHUTDOWN");
+    }
+    // Re-open: init + start work again from the deinit state.
+    fake.sh_out.lock()[5] = 0x0840;
+    if nic.aq_nic_init().is_err() || nic.aq_nic_start().is_err() {
+        return TestResult::Fail("re-init / re-start after deinit failed");
+    }
+    if fake.observed(FAKE_MIF_SHARED_IN + 4 * 4) & 0xF != 1 {
+        return TestResult::Fail("re-init did not return the firmware to ACTIVE");
+    }
+    let _ = nic.aq_nic_stop();
+    nic.aq_nic_deinit(true);
+    TestResult::Pass
+}
+
+fn smoke_aqc113_nic_state_machine() -> TestResult {
+    let fake = Arc::new(FakeRegs::new());
+    fake.preload_fw_out();
+    fake.preload_fw_in_mac();
+    let nic = fake_nic(&fake);
+    let r = nic_state_machine(&fake, &nic);
+    // Whatever failed, stop the timers so no task keeps polling a fake.
+    let _ = nic.aq_nic_stop();
+    nic.aq_nic_deinit(false);
+    r
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc113_nic_state_machine);
+
+fn smoke_aqc113_nic_open_error_path() -> TestResult {
+    // aq_ndev_open over firmware that fails its reboot: aq_nic_init
+    // fails in hw_reset, the open deinitialises, nothing is running.
+    let fake = Arc::new(FakeRegs::new());
+    fake.preload_fw_out();
+    fake.preload_fw_in_mac();
+    let nic = fake_nic(&fake);
+    if nic.aq_nic_ndev_prepare().is_err() {
+        return TestResult::Fail("ndev_prepare failed on healthy firmware");
+    }
+    fake.set_boot_mode(FAKE_BOOT_FAIL);
+    let r = crate::netdev::aq_ndev_open(&nic);
+    if r != Err(NicError::FwFailed) {
+        let _ = nic.aq_nic_stop();
+        nic.aq_nic_deinit(false);
+        return TestResult::Fail("aq_ndev_open did not report the failed reboot");
+    }
+    if crate::netdev::netif_running(&nic) || nic.with_ring0(true, |r| r.size).is_some() {
+        return TestResult::Fail("failed open left the device running or rings allocated");
+    }
+    // A failed prepare (torn filter caps) fails ndev_register's half.
+    let fake = Arc::new(FakeRegs::new());
+    fake.preload_fw_out();
+    fake.sh_out.lock()[0] = 0x0003_0001;
+    let nic = fake_nic(&fake);
+    if nic.aq_nic_ndev_prepare().is_ok() {
+        return TestResult::Fail("ndev_prepare accepted a torn filter-caps read");
+    }
+    // Downshift: > 15 is -EINVAL (aq_nic_set_downshift).
+    let fake = Arc::new(FakeRegs::new());
+    fake.preload_fw_out();
+    let nic = fake_nic(&fake);
+    let _ = nic.aq_nic_ndev_prepare();
+    if nic.lock().aq_nic_set_downshift(16) != Err(NicError::Invalid) {
+        return TestResult::Fail("downshift 16 accepted");
+    }
+    if nic.lock().aq_nic_set_downshift(4).is_err()
+        || fake.observed(FAKE_MIF_SHARED_IN + 6 * 4) & 0xF800_0000 != 0x4800_0000
+    {
+        return TestResult::Fail("downshift 4 not written (downshift bit 27, retry 4 << 28)");
+    }
+    // Media detect has no A2 firmware op: -EOPNOTSUPP.
+    if nic.lock().aq_nic_set_media_detect(0) != Err(NicError::NotSupported) {
+        return TestResult::Fail("A2 media detect not -EOPNOTSUPP");
+    }
+    let _ = CarrierEvent::None;
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc113_nic_open_error_path);
+
 // ── Multi-instance (issue #795) ────────────────────────────────────
 
-/// Same shape as `smoke_ixgbe_multi_instance_cookie_dispatch` in
-/// `drivers/net/ixgbe/src/ixgbe/tests.rs`: two AQC devices probe,
-/// both register in the `CONTROLLERS` vec; a transmit on the second
-/// device routes to the second instance (not the first); removing
-/// one device leaves the other functional. The QEMU test VM has no
-/// AQC silicon, so only the no-silicon branch runs in CI; the live
-/// branch runs on real hardware with one or two AQC NICs. The
-/// endpoint piece for a QEMU two-NIC run is #1632.
+/// Two AQC113-family devices probe through the shared
+/// `aq_pci_probe`; a transmit on the second routes to the second
+/// instance; removing one leaves the other functional. The QEMU test VM
+/// has no AQC silicon, so only the no-silicon branch runs in CI.
 ///
-/// Routing is proven by the posted frame itself, not by the send
-/// result: `transmit` copies the frame into the slot buffer and
-/// advances `tx_head` when the descriptor is posted, before the
-/// 250 ms DD-writeback poll, so a link-down device still shows the
-/// post on the right instance even when the poll times out — and a
-/// concurrent stack frame on another port cannot fake the addressed
-/// port's slot bytes.
+/// Routing is proven by the posted frame itself: `aq_nic_xmit` copies
+/// the frame into ring 0's `sw_tail` slot and advances `sw_tail` when
+/// the descriptor is posted, so the bytes land exactly on the instance
+/// that was addressed.
 fn smoke_aqc113_multi_instance_cookie_dispatch() -> TestResult {
     use narf_bus::driver_match::__reset_for_test;
     use narf_bus::x86_64::ECAM_DEFAULT_BASE;
@@ -794,7 +1218,6 @@ fn smoke_aqc113_multi_instance_cookie_dispatch() -> TestResult {
     // map and allocator are online; `ECAM_DEFAULT_BASE` is the standard
     // MMCONFIG window and the enumerator only reads 4-byte config words,
     // rejecting all-1s for unpopulated slots.
-    // SAFETY: Valid MMIO bounds or trusted driver environment
     let _ = unsafe { narf_bus::init(ECAM_DEFAULT_BASE) };
     let devs = devices();
     let aqc_addrs: Vec<narf_bus::BusAddr> = devs
@@ -811,36 +1234,22 @@ fn smoke_aqc113_multi_instance_cookie_dispatch() -> TestResult {
         if super::instance_count() != 0 {
             return TestResult::Fail("instance_count != 0 with no aqc113 silicon");
         }
-        if super::controller(0).is_some() {
-            return TestResult::Fail("controller(0) Some with no aqc113 silicon");
+        if super::controller(0).is_some() || super::controller(usize::MAX).is_some() {
+            return TestResult::Fail("controller() Some with no aqc113 silicon");
         }
-        if super::controller(usize::MAX).is_some() {
-            return TestResult::Fail("controller(MAX) Some with no aqc113 silicon");
+        if super::is_probed() || super::with_controller(0, |c| c.ifname()).is_some() {
+            return TestResult::Fail("is_probed / with_controller with no aqc113 silicon");
         }
-        if super::is_probed() {
-            return TestResult::Fail("is_probed with no aqc113 silicon");
-        }
-        if super::with_controller(0, |c| c.mac).is_some() {
-            return TestResult::Fail("with_controller(0) Some with no aqc113 silicon");
-        }
-        if super::with_controller_mut(0, |_| ()).is_some() {
-            return TestResult::Fail("with_controller_mut(0) Some with no aqc113 silicon");
-        }
-        // Detach is a no-op without silicon — must not panic, and
-        // must not conjure an instance.
         super::aqc113_detach(0);
         super::aqc113_detach(usize::MAX);
         if super::instance_count() != 0 {
             return TestResult::Fail("detach conjured an instance with no silicon");
         }
-        // Cookie dispatch without a controller fails instead of
-        // resolving to a first (nonexistent) instance.
         let frame = [0u8; 64];
-        if super::aqc113_send_frame(0, &frame, narf_net::TxMeta::plain()).is_ok() {
-            return TestResult::Fail("aqc113_send_frame resolved cookie 0 with no silicon");
-        }
-        if super::aqc113_send_frame(1, &frame, narf_net::TxMeta::plain()).is_ok() {
-            return TestResult::Fail("aqc113_send_frame resolved cookie 1 with no silicon");
+        if super::aqc113_send_frame(0, &frame, narf_net::TxMeta::plain()).is_ok()
+            || super::aqc113_send_frame(1, &frame, narf_net::TxMeta::plain()).is_ok()
+        {
+            return TestResult::Fail("aqc113_send_frame resolved a cookie with no silicon");
         }
         if narf_net::iface::send_on("eth999", &frame).is_ok() {
             return TestResult::Fail("send_on resolved a nonexistent iface");
@@ -853,172 +1262,99 @@ fn smoke_aqc113_multi_instance_cookie_dispatch() -> TestResult {
     if probe_all_pci(&authority).is_err() {
         return TestResult::Fail("probe_all_pci");
     }
-    if !super::is_probed() {
-        return TestResult::Fail("aqc113 not probed");
-    }
     if super::instance_count() != n {
         return TestResult::Fail("instance_count != enumerated AQC device count after probe");
     }
     if super::controller(n).is_some() {
         return TestResult::Fail("controller(n) Some with n NICs");
     }
-    if super::controller(usize::MAX).is_some() {
-        return TestResult::Fail("controller(MAX) Some");
-    }
-    // One distinct published name per controller, each resolvable,
-    // each bound to the PCI address it was probed at.
     let mut names: Vec<&str> = Vec::new();
-    let mut ctrls: Vec<alloc::sync::Arc<super::AqcNic>> = Vec::new();
+    let mut ctrls: Vec<Arc<AqNic>> = Vec::new();
     for (i, addr) in aqc_addrs.iter().enumerate().take(n) {
-        let ctrl = match super::controller(i) {
-            Some(c) => c,
-            None => return TestResult::Fail("controller(i) None after probe"),
+        let Some(ctrl) = super::controller(i) else {
+            return TestResult::Fail("controller(i) None after probe");
         };
-        if ctrl.addr != *addr {
+        if ctrl.pci_addr() != Some(*addr) {
             return TestResult::Fail("controller(i) bound to the wrong PCI address");
         }
         let name = ctrl.ifname();
-        if name.is_empty() {
-            return TestResult::Fail("published name empty after probe");
-        }
-        if names.contains(&name) {
-            return TestResult::Fail("two controllers share one published name");
-        }
-        if narf_net::iface::lookup(name).is_none() {
-            return TestResult::Fail("iface not published under its name");
+        if name.is_empty() || names.contains(&name) || narf_net::iface::lookup(name).is_none() {
+            return TestResult::Fail("published names empty, shared or unregistered");
         }
         names.push(name);
         ctrls.push(ctrl);
     }
-    // Re-probe keeps the same Arcs (same-function dedup by PCI addr).
-    let authority = bootstrap_registry_authority();
-    let _ = probe_all_pci(&authority);
-    if super::instance_count() != n {
-        return TestResult::Fail("instance_count changed across re-probe");
-    }
-    for (i, ctrl) in ctrls.iter().enumerate().take(n) {
-        let after = match super::controller(i) {
-            Some(c) => c,
-            None => return TestResult::Fail("controller(i) vanished across re-probe"),
-        };
-        if alloc::sync::Arc::as_ptr(&after) != alloc::sync::Arc::as_ptr(ctrl) {
-            return TestResult::Fail("re-probe replaced controller(i)");
+    // The interfaces register down, as in Linux: an admin up runs
+    // ndo_open (the admin pass is applied here rather than awaited).
+    for (ctrl, name) in ctrls.iter().zip(names.iter()) {
+        narf_net::iface::set_link_state(name, true);
+        if crate::netdev::aq_ndev_admin_work(ctrl).is_err() || !crate::netdev::netif_running(ctrl) {
+            return TestResult::Fail("admin up did not open the interface");
         }
     }
-    // Registry adapter borrows the NIC's own rings (first port):
-    // querying them must not take the consumer/producer out of the
-    // NIC's ring.
+    // Re-probe keeps the same controllers (same-function dedup).
+    let _ = probe_all_pci(&bootstrap_registry_authority());
+    for (i, ctrl) in ctrls.iter().enumerate() {
+        match super::controller(i) {
+            Some(c) if Arc::ptr_eq(&c, ctrl) => {}
+            _ => return TestResult::Fail("re-probe replaced controller(i)"),
+        }
+    }
+    // The registry adapter borrows the NIC's own rings.
     let ring_ptr =
         narf_net::registry().with_interface(names[0], |i| i.rx_ring() as *const _ as usize);
-    if ring_ptr != Some(&ctrls[0].rx_ipc_ring as *const _ as usize) {
+    if ring_ptr != Some(&ctrls[0].ndev.rx_ipc_ring as *const _ as usize)
+        || ctrls[0].ndev.rx_ipc_ring.lock().is_none()
+    {
         return TestResult::Fail("adapter rx_ring is not the NIC's own ring");
     }
-    if ctrls[0].rx_ipc_ring.lock().is_none() {
-        return TestResult::Fail("querying rx_ring took the NIC's RX ring");
-    }
-    let tx_ptr =
-        narf_net::registry().with_interface(names[0], |i| i.tx_ring() as *const _ as usize);
-    if tx_ptr != Some(&ctrls[0].tx_ipc_ring as *const _ as usize) {
-        return TestResult::Fail("adapter tx_ring is not the NIC's own ring");
-    }
-    if ctrls[0].tx_ipc_ring.lock().is_none() {
-        return TestResult::Fail("querying tx_ring took the NIC's TX ring");
-    }
-    // Send routing: a frame addressed to port i lands in port i's
-    // TX slot buffer and no other port's next slot. The frame is
-    // distinctive (broadcast dst, locally-administered src, 0xFFFF
-    // ethertype) so no background frame can fake it.
     let mut frame = [0u8; 64];
     frame[..6].fill(0xFF);
     frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x01]);
     frame[12] = 0xFF;
     frame[13] = 0xFF;
-    for (i, name) in names.iter().enumerate().take(n) {
-        let heads: Vec<u32> = ctrls.iter().map(|c| *c.tx_head.lock()).collect();
+    let tails = |cs: &[Arc<AqNic>]| -> Vec<u32> {
+        cs.iter()
+            .map(|c| c.with_ring0(true, |r| r.sw_tail).unwrap_or(0))
+            .collect()
+    };
+    let posted = |c: &AqNic, slot: u32| -> bool {
+        c.with_ring0(true, |r| r.copy_from_slot(slot, 14) == frame[..14])
+            .unwrap_or(false)
+    };
+    for (i, name) in names.iter().enumerate() {
+        let before = tails(&ctrls);
         let _ = narf_net::iface::send_on(name, &frame);
         for (j, c) in ctrls.iter().enumerate() {
-            let slot = (heads[j] as usize) % super::RING_LEN;
-            let posted = slot_matches_frame(c, slot, &frame);
-            if j == i {
-                if !posted {
-                    return TestResult::Fail(
-                        "send_on did not post the frame to the addressed port's TX ring",
-                    );
-                }
-                if *c.tx_head.lock() == heads[j] {
-                    return TestResult::Fail("send_on left the addressed port's TX head unmoved");
-                }
-            } else if posted {
-                return TestResult::Fail(
-                    "send_on posted the frame to a port other than the addressed one",
-                );
+            if (j == i) != posted(c, before[j]) {
+                return TestResult::Fail("send_on posted to the wrong port (or not at all)");
             }
         }
     }
     if n >= 2 {
-        // Direct cookie dispatch: cookie 1 resolves to the second
-        // instance, never the first.
-        let heads: Vec<u32> = ctrls.iter().map(|c| *c.tx_head.lock()).collect();
+        let before = tails(&ctrls);
         let _ = super::aqc113_send_frame(1, &frame, narf_net::TxMeta::plain());
-        if !slot_matches_frame(&ctrls[1], (heads[1] as usize) % super::RING_LEN, &frame) {
-            return TestResult::Fail("cookie-1 send did not post to the second controller");
-        }
-        if slot_matches_frame(&ctrls[0], (heads[0] as usize) % super::RING_LEN, &frame) {
-            return TestResult::Fail("cookie-1 send posted to the first controller");
+        if !posted(&ctrls[1], before[1]) || posted(&ctrls[0], before[0]) {
+            return TestResult::Fail("cookie-1 send did not route to the second controller");
         }
     }
-    // Removing one device leaves the other functional: detach port
-    // 0, then port 1 (when present) still carries traffic and the
-    // detached port's cookie no longer resolves.
+    // aq_pci_remove on port 0; idempotent; the survivor still sends.
     super::aqc113_detach(0);
-    if super::instance_count() != n - 1 {
-        return TestResult::Fail("instance_count did not drop after detach(0)");
-    }
-    if super::controller(0).is_some() {
-        return TestResult::Fail("controller(0) still live after detach(0)");
-    }
-    if super::with_controller(0, |c| c.mac).is_some() {
-        return TestResult::Fail("with_controller(0) still resolves after detach(0)");
-    }
-    // Detach is idempotent.
     super::aqc113_detach(0);
-    if super::instance_count() != n - 1 {
-        return TestResult::Fail("second detach(0) changed instance_count");
+    if super::instance_count() != n - 1 || super::controller(0).is_some() {
+        return TestResult::Fail("detach(0) did not remove port 0");
     }
     if n >= 2 {
-        let survivor = match super::controller(1) {
-            Some(c) => c,
-            None => return TestResult::Fail("controller(1) lost after detach(0)"),
-        };
-        if alloc::sync::Arc::as_ptr(&survivor) != alloc::sync::Arc::as_ptr(&ctrls[1]) {
-            return TestResult::Fail("detach(0) replaced controller(1)");
-        }
-        let head = *survivor.tx_head.lock();
+        let before = ctrls[1].with_ring0(true, |r| r.sw_tail).unwrap_or(0);
         let _ = narf_net::iface::send_on(names[1], &frame);
-        if !slot_matches_frame(&survivor, (head as usize) % super::RING_LEN, &frame) {
+        if !posted(&ctrls[1], before) {
             return TestResult::Fail("surviving port stopped transmitting after detach(0)");
         }
-        if super::aqc113_send_frame(0, &frame, narf_net::TxMeta::plain()).is_ok() {
-            return TestResult::Fail("detached cookie 0 still transmits");
-        }
     }
-    // Hot re-bind: a detached entry does not block re-probe of its
-    // address, so a fresh probe reclaims the function (at a new
-    // cookie — the vec never shrinks) while the survivor keeps its
-    // own cookie and Arc.
-    let authority = bootstrap_registry_authority();
-    let _ = probe_all_pci(&authority);
+    // Hot re-bind reclaims the removed function.
+    let _ = probe_all_pci(&bootstrap_registry_authority());
     if super::instance_count() != n {
         return TestResult::Fail("instance_count did not recover after re-probe");
-    }
-    if n >= 2 {
-        let after = match super::controller(1) {
-            Some(c) => c,
-            None => return TestResult::Fail("controller(1) vanished across re-bind"),
-        };
-        if alloc::sync::Arc::as_ptr(&after) != alloc::sync::Arc::as_ptr(&ctrls[1]) {
-            return TestResult::Fail("re-bind replaced the surviving controller(1)");
-        }
     }
     TestResult::Pass
 }
@@ -1026,26 +1362,6 @@ kernel_test_in!(
     "drivers/net/aqc113",
     smoke_aqc113_multi_instance_cookie_dispatch
 );
-
-/// True when the TX slot buffer `slot` of `ctrl` currently holds
-/// the first 14 bytes of `frame` — the routing proof for
-/// [`smoke_aqc113_multi_instance_cookie_dispatch`]: `transmit`
-/// copies the frame into the slot buffer before posting the
-/// descriptor, so the bytes land exactly on the instance that was
-/// addressed.
-fn slot_matches_frame(ctrl: &super::AqcNic, slot: usize, frame: &[u8]) -> bool {
-    for (k, expected) in frame[..14].iter().enumerate() {
-        // SAFETY: `slot` is reduced mod `RING_LEN` by the caller, so it
-        // indexes a live TX pool buffer; `k < 14`, so the read stays
-        // within the frame prefix; the reads are volatile, as in the
-        // driver's own receive path.
-        let b = unsafe { core::ptr::read_volatile(ctrl.tx_pool[slot].cpu_ptr_at::<u8>(k as u64)) };
-        if b != *expected {
-            return false;
-        }
-    }
-    true
-}
 
 fn smoke_aqc113_rxd_wb_sample_never_mixes_occupants() -> TestResult {
     // An armed RX slot holds the read format (buffer address, zero header

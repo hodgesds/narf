@@ -1027,7 +1027,7 @@ impl SocketFile {
                 src_override,
             );
         }
-        let (dev, broadcast, ip_ttl, ip_tos, ip_pmtudisc, no_check) = {
+        let (dev, broadcast, ip_ttl, ip_tos, ip_pmtudisc, no_check, priority) = {
             let o = self.options.lock();
             (
                 if cmsg_oif != 0 {
@@ -1040,6 +1040,7 @@ impl SocketFile {
                 o.ip_tos,
                 o.ext.ip_pmtudisc,
                 o.ext.no_check,
+                o.ext.priority,
             )
         };
         // Route lookup: no route → ENETUNREACH (`net/ipv4/udp.c:1238-1244`);
@@ -1165,6 +1166,8 @@ impl SocketFile {
                 sndbuf: narf_net::udp_sock::UDP_MAX_PAYLOAD,
                 gso_size,
                 no_check_tx: no_check,
+                // `ip_setup_cork`: `cork->priority = sk->sk_priority`.
+                priority,
                 ..Default::default()
             };
             let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);
@@ -1329,7 +1332,7 @@ impl SocketFile {
         src_override: Option<u32>,
     ) -> SocketOpResult {
         let ns = self.net_ns_id();
-        let (egress, mc_loop, mc_ttl, ip_tos, ip_pmtudisc, no_check) = {
+        let (egress, mc_loop, mc_ttl, ip_tos, ip_pmtudisc, no_check, priority) = {
             let o = self.options.lock();
             (
                 if cmsg_oif != 0 {
@@ -1342,6 +1345,7 @@ impl SocketFile {
                 o.ip_tos,
                 o.ext.ip_pmtudisc,
                 o.ext.no_check,
+                o.ext.priority,
             )
         };
         let Some(egress) = egress else {
@@ -1426,6 +1430,7 @@ impl SocketFile {
             sndbuf: narf_net::udp_sock::UDP_MAX_PAYLOAD,
             gso_size,
             no_check_tx: no_check,
+            priority,
             ..Default::default()
         };
         let dst = narf_net::udp_sock::SocketAddrV4::new(dest.0.to_be_bytes(), dest.1);

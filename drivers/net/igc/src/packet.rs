@@ -12,6 +12,22 @@ pub(crate) struct TxPlan {
     pub context: Option<AdvTxCtxtDesc>,
     pub command: u32,
     pub info: u32,
+    /// The header fields `igc_tso` / `igc_tx_csum` rewrite, applied by
+    /// [`TxPlan::write_headers`] once the frame is certain to be posted.
+    seed: Option<HeaderSeed>,
+}
+
+/// The checksum seed and header fields an offloaded frame needs rewritten
+/// before the device reads it.
+#[derive(Clone, Copy, Debug)]
+struct HeaderSeed {
+    mac: usize,
+    transport: usize,
+    csum: usize,
+    sum: u16,
+    sctp: bool,
+    ipv4: bool,
+    tso: bool,
 }
 
 fn invalid() -> IgcError {
@@ -22,12 +38,23 @@ fn word(b: &[u8], i: usize) -> u16 {
 }
 
 impl TxPlan {
+    /// [`TxPlan::plan`] followed by [`TxPlan::write_headers`].
     pub(crate) fn prepare(
         b: &mut [u8],
         meta: TxMeta,
-        _queue: usize,
+        queue: usize,
         mtu: u32,
     ) -> Result<Self, IgcError> {
+        let plan = Self::plan(b, meta, queue, mtu)?;
+        plan.write_headers(b);
+        Ok(plan)
+    }
+
+    /// Validate the frame and build its descriptors without touching it, so
+    /// a frame refused as busy goes back to the qdisc untouched (Linux
+    /// `igc_xmit_frame_ring` returns `NETDEV_TX_BUSY` from
+    /// `igc_maybe_stop_tx` before `igc_tso` edits the headers).
+    pub(crate) fn plan(b: &[u8], meta: TxMeta, _queue: usize, mtu: u32) -> Result<Self, IgcError> {
         if b.len() < 14 || b.len() > MAX_TSO {
             return Err(invalid());
         }
@@ -57,6 +84,7 @@ impl TxPlan {
             command |= 1 << 30;
         }
         let mut info = (b.len() as u32) << 14;
+        let mut seed = None;
         if meta.csum_l4.is_some() || meta.tso_mss.is_some() {
             let (ip, protocol, addresses) = match ethertype {
                 0x0800 => {
@@ -139,17 +167,17 @@ impl TxPlan {
                 sum = (sum & 0xffff) + (sum >> 16);
             }
             let csum = transport + if tcp { 16 } else { 6 };
-            if sctp {
-                b[transport + 8..transport + 12].fill(0);
-            } else {
-                b[csum..csum + 2].copy_from_slice(&(sum as u16).to_be_bytes());
-            }
             let ipv4 = ethertype == 0x0800;
-            if ipv4 {
-                b[mac + 10..mac + 12].fill(0);
-            }
+            seed = Some(HeaderSeed {
+                mac,
+                transport,
+                csum,
+                sum: sum as u16,
+                sctp,
+                ipv4,
+                tso: meta.tso_mss.is_some(),
+            });
             if meta.tso_mss.is_some() {
-                b[mac + if ipv4 { 2 } else { 4 }..mac + if ipv4 { 4 } else { 6 }].fill(0);
                 command |= 1 << 31;
                 info = ((b.len() - header) as u32) << 14;
             }
@@ -175,7 +203,30 @@ impl TxPlan {
             context,
             command,
             info,
+            seed,
         })
+    }
+
+    /// Write the checksum seed and the header fields the plan needs: the
+    /// L4 pseudo-header sum (SCTP: a zeroed CRC), a zeroed IPv4 header
+    /// checksum, and for TSO a zeroed IP length. `b` is the frame
+    /// [`TxPlan::plan`] validated.
+    pub(crate) fn write_headers(&self, b: &mut [u8]) {
+        let Some(s) = self.seed else {
+            return;
+        };
+        if s.sctp {
+            b[s.transport + 8..s.transport + 12].fill(0);
+        } else {
+            b[s.csum..s.csum + 2].copy_from_slice(&s.sum.to_be_bytes());
+        }
+        if s.ipv4 {
+            b[s.mac + 10..s.mac + 12].fill(0);
+        }
+        if s.tso {
+            let at = s.mac + if s.ipv4 { 2 } else { 4 };
+            b[at..at + 2].fill(0);
+        }
     }
 }
 
@@ -188,5 +239,6 @@ pub(crate) fn rx_metadata(status: u32, hash: u32) -> RxMeta {
         vlan_tag: None,
         gro_segs: 1,
         rx_hash: hash,
+        ..RxMeta::default()
     }
 }

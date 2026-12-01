@@ -489,7 +489,7 @@ impl Context {
                     let count = usize::from(cursor.byte()?);
                     let mut values = Vec::with_capacity(count);
                     for _ in 0..count {
-                        values.push(self.arg(cursor, frame)?);
+                        values.push(self.package_element(cursor, frame)?);
                     }
                     if cursor.pos != end {
                         return Err(Error::Bounds);
@@ -563,6 +563,39 @@ impl Context {
             }
             _ => Err(Error::Unsupported),
         }
+    }
+}
+
+impl Context {
+    /// One `PackageElement` (`DataRefObject | NameString`). A NameString
+    /// naming a PowerResource, Device, Processor or ThermalZone is an
+    /// object reference (ACPICA `ACPI_TYPE_LOCAL_REFERENCE`, e.g. the power
+    /// resources of `_PRW` / `_PRx`), returned as the object's absolute
+    /// path in a `Value::String`; such objects have no value to evaluate.
+    /// Other names keep their evaluated value.
+    fn package_element(
+        &mut self,
+        cursor: &mut Cursor<'_>,
+        frame: &mut Frame,
+    ) -> Result<Value, Error> {
+        let lead = *cursor.bytes.get(cursor.pos).ok_or(Error::Bounds)?;
+        if super::is_name_lead(lead) {
+            let start = cursor.pos;
+            if let Ok(node) = Self::name(cursor, &frame.scope) {
+                if matches!(
+                    node.kind,
+                    NodeKind::PowerResource
+                        | NodeKind::Device
+                        | NodeKind::Processor
+                        | NodeKind::ThermalZone
+                ) {
+                    self.step()?;
+                    return Ok(Value::String(node.path));
+                }
+            }
+            cursor.pos = start;
+        }
+        self.arg(cursor, frame)
     }
 }
 

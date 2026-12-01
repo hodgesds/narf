@@ -1,0 +1,450 @@
+//! The protocol-independent receive core: Linux `__netif_receive_skb_core`
+//! (net/core/dev.c), the part of the receive path between the XDP hook
+//! and the protocol handlers.
+//!
+//! Every Ethernet frame the stack receives, by bytes or with driver
+//! metadata, comes through [`netif_receive_skb`] once its XDP verdict was
+//! PASS. In Linux's order it:
+//!
+//! 1. sets `skb->protocol` and `skb->pkt_type` (`eth_type_trans`);
+//! 2. splits an in-frame 802.1Q / 802.1ad tag into `skb->vlan_all`
+//!    (`skb_vlan_untag`) unless the driver already put a stripped tag
+//!    there (`__vlan_hwaccel_put_tag`), so a bytes-only driver and a
+//!    tag-stripping one hand the rest of the stack the same skb;
+//! 3. runs the `ptype_all` taps (AF_PACKET `ETH_P_ALL` sockets);
+//! 4. resolves a tag that no VLAN device claims (`check_vlan_id`): a
+//!    non-zero VID makes the frame `PACKET_OTHERHOST`, which `ip_rcv_core`,
+//!    `ipv6_rcv` and `arp_rcv` drop; a priority tag (VID 0) is cleared and,
+//!    when another tag follows, that one is examined in turn, at most
+//!    `VLAN_MAX_DEPTH` deep;
+//! 5. delivers to the protocol-specific hooks (`ptype_base` and the
+//!    device lists), then to the stack's ARP / IPv4 / IPv6 handlers.
+
+extern crate alloc;
+
+use alloc::borrow::Cow;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+use crate::iface::NetIfaceSnapshot;
+use crate::pkt::ETH_HDR_LEN;
+use crate::raw_sock::{eth_type_vlan, ETH_P_802_2, ETH_P_802_3_MIN};
+
+/// `VLAN_HLEN`: one 802.1Q tag.
+pub const VLAN_HLEN: usize = 4;
+/// `VLAN_MAX_DEPTH` (include/linux/if_vlan.h): the deepest stack of
+/// priority tags `__netif_receive_skb_core` strips.
+pub const VLAN_MAX_DEPTH: usize = 8;
+/// `VLAN_VID_MASK`.
+pub const VLAN_VID_MASK: u16 = 0x0fff;
+
+/// The `sk_buff` the receive core hands from stage to stage.
+#[derive(Clone, Debug)]
+pub struct RxSkb<'a> {
+    /// The frame from its MAC header. A tag `skb_vlan_untag` split off is
+    /// no longer in these bytes (`skb_reorder_vlan_header`).
+    pub frame: Cow<'a, [u8]>,
+    /// `skb_network_offset` from the MAC header.
+    pub net_off: usize,
+    /// `skb->protocol`, host order.
+    pub protocol: u16,
+    /// `skb->pkt_type`.
+    pub pkt_type: u8,
+    /// `skb->vlan_proto` / `skb->vlan_tci` while a tag is present
+    /// (`skb_vlan_tag_present`): `(tci, tpid)`.
+    pub vlan: Option<(u16, u16)>,
+    /// The other fields the driver set: hash, checksum verdict, hardware
+    /// timestamp.
+    pub meta: crate::RxMeta,
+    /// `skb_record_rx_queue`; `None` when not recorded.
+    pub queue: Option<u16>,
+    /// `check_vlan_id` found a tag with a non-zero VID that no VLAN device
+    /// claimed: `PACKET_OTHERHOST` from the VLAN layer. Only this mark
+    /// drops the frame in the protocol handlers; a destination MAC that is
+    /// not the device's own does not (NARF's L3 never checked it).
+    pub vlan_otherhost: bool,
+    /// `skb->priority`: set from a VLAN device's ingress priority map
+    /// (`vlan_get_ingress_priority`), else 0.
+    pub priority: u32,
+    /// Every tag the frame carried when it arrived, outermost first: the
+    /// hardware-stripped one (`skb->vlan_all` at `napi_gro_receive`) and the
+    /// in-frame ones (`vlan_gro_receive`'s headers). GRO keeps flows whose
+    /// tags differ apart.
+    pub wire_tags: TagTrail,
+}
+
+/// The tags a frame arrived with (see [`RxSkb::wire_tags`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TagTrail {
+    tags: [(u16, u16); VLAN_MAX_DEPTH + 1],
+    len: u8,
+}
+
+impl TagTrail {
+    /// The trail of `tags`, outermost first (at most `VLAN_MAX_DEPTH + 1`).
+    pub fn from_tags(tags: &[(u16, u16)]) -> Self {
+        let mut trail = Self::default();
+        for tag in tags {
+            trail.push(*tag);
+        }
+        trail
+    }
+
+    fn push(&mut self, tag: (u16, u16)) {
+        if let Some(slot) = self.tags.get_mut(usize::from(self.len)) {
+            *slot = tag;
+            self.len += 1;
+        }
+    }
+
+    /// Whether the frame arrived untagged.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The tags, outermost first, as `(tci, tpid)`.
+    pub fn as_slice(&self) -> &[(u16, u16)] {
+        &self.tags[..usize::from(self.len)]
+    }
+}
+
+impl<'a> RxSkb<'a> {
+    /// `eth_type_trans` for `frame` received on `dev` (no device: the frame
+    /// counts as addressed to this host).
+    pub fn eth_type_trans(
+        frame: &'a [u8],
+        dev: Option<&NetIfaceSnapshot>,
+        meta: &crate::RxMeta,
+        queue: Option<u16>,
+    ) -> Self {
+        let pkt_type = dev.map_or(crate::raw_sock::PACKET_HOST, |dev| {
+            crate::raw_sock::eth_skb_pkt_type(frame, dev.mac, dev.hatype())
+        });
+        // `__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), tci)`.
+        let vlan = meta.vlan_tag.map(|tci| (tci, crate::raw_sock::ETH_P_8021Q));
+        let mut wire_tags = TagTrail::default();
+        if let Some(tag) = vlan {
+            wire_tags.push(tag);
+        }
+        Self {
+            frame: Cow::Borrowed(frame),
+            net_off: ETH_HDR_LEN,
+            protocol: eth_proto(frame, 12),
+            pkt_type,
+            vlan,
+            meta: *meta,
+            queue,
+            vlan_otherhost: false,
+            priority: 0,
+            wire_tags,
+        }
+    }
+
+    /// The network-layer bytes (`skb_network_header` onward).
+    pub fn network(&self) -> &[u8] {
+        self.frame.get(self.net_off..).unwrap_or(&[])
+    }
+}
+
+/// `eth_type_trans`'s protocol (and `vlan_set_encap_proto`'s): the type
+/// field at `type_at`, or `ETH_P_802_2` for an 802.3 length ("No
+/// ethertype: this is an 802.2 LLC frame"). Linux 7.4 no longer looks
+/// for Novell's raw-IPX `ff ff` in either function.
+pub fn eth_proto(frame: &[u8], type_at: usize) -> u16 {
+    let Some(ty) = frame.get(type_at..type_at + 2) else {
+        return 0;
+    };
+    let ty = u16::from_be_bytes([ty[0], ty[1]]);
+    if ty >= ETH_P_802_3_MIN {
+        ty
+    } else {
+        ETH_P_802_2
+    }
+}
+
+/// `skb_vlan_untag`. A tag already present (a hardware-stripped one, or
+/// one split off before) is left for later and the call succeeds. Else the
+/// tag at the network header becomes `skb->vlan_all`, the protocol is the
+/// encapsulated one (`vlan_set_encap_proto`) and the tag leaves the bytes
+/// (`skb_reorder_vlan_header`: the MAC addresses move up by `VLAN_HLEN`).
+/// `false` when the frame is shorter than `VLAN_HLEN` past its network
+/// header (`pskb_may_pull(skb, VLAN_HLEN)` failing): Linux frees the skb,
+/// and `__netif_receive_skb_core` runs this before the `ptype_all` taps.
+pub fn skb_vlan_untag(skb: &mut RxSkb<'_>) -> bool {
+    if skb.vlan.is_some() {
+        return true;
+    }
+    let off = skb.net_off;
+    if skb.frame.len() < off + VLAN_HLEN || off < 2 {
+        return false;
+    }
+    let tci = u16::from_be_bytes([skb.frame[off], skb.frame[off + 1]]);
+    skb.vlan = Some((tci, skb.protocol));
+    skb.wire_tags.push((tci, skb.protocol));
+    skb.protocol = eth_proto(&skb.frame, off + 2);
+    // The type field in front of the tag and the TCI go; what was the
+    // encapsulated type now ends the MAC header.
+    let mut untagged = Vec::with_capacity(skb.frame.len() - VLAN_HLEN);
+    untagged.extend_from_slice(&skb.frame[..off - 2]);
+    untagged.extend_from_slice(&skb.frame[off + 2..]);
+    skb.frame = Cow::Owned(untagged);
+    true
+}
+
+/// What a stage of the receive core decided.
+enum Next {
+    /// Go on with the next stage on the same device.
+    Continue,
+    /// The frame is freed.
+    Drop,
+    /// A VLAN device took the frame (`skb->dev` changed): `another_round`.
+    Steered(Box<NetIfaceSnapshot>),
+}
+
+/// `__netif_receive_skb_core` → `check_vlan_id` for a tag nothing claimed
+/// on `dev`. A priority tag over another tag is stripped and the inner tag
+/// offered to `vlan_do_receive` before it is examined in turn.
+fn check_vlan_id(dev: Option<&NetIfaceSnapshot>, skb: &mut RxSkb<'_>) -> Next {
+    let mut priority_tag_depth = 1;
+    while let Some((tci, _)) = skb.vlan {
+        if tci & VLAN_VID_MASK != 0 {
+            // "Vlan id is non 0 and vlan_do_receive() above couldn't find
+            // vlan device."
+            skb.pkt_type = crate::raw_sock::PACKET_OTHERHOST;
+            skb.vlan_otherhost = true;
+        } else if eth_type_vlan(skb.protocol) {
+            // An 802.1p priority tag over another tag: strip it and look
+            // at the inner one.
+            if priority_tag_depth >= VLAN_MAX_DEPTH {
+                return Next::Drop;
+            }
+            priority_tag_depth += 1;
+            skb.vlan = None;
+            if !skb_vlan_untag(skb) {
+                return Next::Drop;
+            }
+            // "After stripping off 802.1P header with vlan 0 vlan dev is
+            // found for inner header."
+            if let Some(dev) = dev {
+                match crate::vlan::vlan_do_receive(dev, skb) {
+                    crate::vlan::VlanRx::Steered(vdev) => return Next::Steered(vdev),
+                    crate::vlan::VlanRx::Dropped => return Next::Drop,
+                    crate::vlan::VlanRx::NotFound => {}
+                }
+            }
+            continue;
+        }
+        // `__vlan_hwaccel_clear_tag`: the PCP is ignored.
+        skb.vlan = None;
+    }
+    Next::Continue
+}
+
+/// `skb->dev->rx_handler`: `false` when it consumed the frame
+/// (`RX_HANDLER_CONSUMED`; `RX_HANDLER_ANOTHER` re-delivers on its own device
+/// and answers consumed). A handler that left a window of the frame
+/// (`RX_HANDLER_PASS` after decapsulation) hands that window on as the frame.
+fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
+    if crate::iface::netdev_rx_handler(&dev.name).is_none() {
+        return true;
+    }
+    let meta = skb.meta;
+    let frame = skb.frame.to_mut();
+    match crate::iface::run_rx_handler(dev, frame, &meta) {
+        crate::iface::RxHandlerResult::Consumed => false,
+        crate::iface::RxHandlerResult::Pass(Some((start, end))) if start <= end => {
+            let end = end.min(frame.len());
+            let start = start.min(end);
+            let window = frame[start..end].to_vec();
+            skb.protocol = eth_proto(&window, 12);
+            skb.net_off = ETH_HDR_LEN;
+            skb.frame = Cow::Owned(window);
+            skb.frame.len() >= ETH_HDR_LEN
+        }
+        crate::iface::RxHandlerResult::Pass(_) => true,
+    }
+}
+
+/// `do_xdp_generic` for the device a VLAN device took the frame over to
+/// (the receive core's `another_round`): the device's generic XDP program
+/// and bypass claims run on the untagged frame. `false` when the verdict
+/// was anything but PASS; a transmit verdict sends on that device (a VLAN
+/// device tags it), as the stack's first round does.
+fn generic_xdp(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
+    use crate::bypass::classifier::{self, Verdict};
+    let frame = skb.frame.to_mut();
+    let (verdict, len) = classifier::classify_on(&dev.name, frame, skb.queue);
+    let len = len.min(frame.len());
+    match verdict {
+        Verdict::PassThrough => {
+            frame.truncate(len);
+            true
+        }
+        Verdict::Consumed | Verdict::Dropped => false,
+        Verdict::Transmit => {
+            if crate::iface::send_on(&dev.name, &frame[..len]).is_err() {
+                classifier::count_xdp_tx_drop();
+            }
+            false
+        }
+        // `xdp_do_generic_redirect`, as on the first round.
+        Verdict::Redirect { ifindex } => {
+            if classifier::xdp_do_generic_redirect(ifindex, &frame[..len]).is_err() {
+                classifier::count_xdp_tx_drop();
+            }
+            false
+        }
+        Verdict::Broadcast => {
+            let mut ports = [0u32; classifier::MAX_XDP_BROADCAST_PORTS];
+            let (n, exclude_ingress) = classifier::take_xdp_broadcast(&mut ports);
+            let ingress = exclude_ingress.then_some(dev.ifindex);
+            classifier::xdp_do_generic_redirect_multi(&ports[..n], ingress, &frame[..len]);
+            false
+        }
+    }
+}
+
+/// `netif_receive_skb` for a frame whose XDP verdict was PASS: the receive
+/// core, then the protocol handlers. `dev` is the ingress device (`None`
+/// for a legacy caller that named none: no taps then), `name` the name the
+/// stack's handlers see as ingress, `net_ns_id` its namespace.
+/// With RPS configured for the frame's RX queue the frame goes to the
+/// chosen CPU's backlog instead (`netif_receive_skb_internal` →
+/// `get_rps_cpu` → `enqueue_to_backlog`, [`crate::rps`]).
+pub fn netif_receive_skb(
+    dev: Option<&NetIfaceSnapshot>,
+    name: Option<&str>,
+    net_ns_id: u64,
+    frame: &[u8],
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+) {
+    receive_core(dev, name, net_ns_id, frame, meta, queue, Entry::Rps);
+}
+
+/// `__netif_receive_skb`: [`netif_receive_skb`] without RPS, for a frame a
+/// CPU's backlog delivers (`process_backlog`).
+pub fn netif_receive_skb_core(
+    dev: Option<&NetIfaceSnapshot>,
+    name: Option<&str>,
+    net_ns_id: u64,
+    frame: &[u8],
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+) {
+    receive_core(dev, name, net_ns_id, frame, meta, queue, Entry::Stack);
+}
+
+/// Which entry the receive core runs for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    /// `netif_receive_skb_internal`: RPS, then the core and the stack.
+    Rps,
+    /// `__netif_receive_skb`: the core and the stack.
+    Stack,
+    /// The packet hooks only (`raw_sock::netif_receive`).
+    Hooks,
+}
+
+/// The packet-socket half of [`netif_receive_skb`]: taps and
+/// protocol-specific hooks only, no stack delivery
+/// (`raw_sock::netif_receive`).
+pub fn netif_receive_hooks(
+    dev: &NetIfaceSnapshot,
+    frame: &[u8],
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+) {
+    receive_core(
+        Some(dev),
+        Some(dev.name.as_str()),
+        dev.net_ns_id,
+        frame,
+        meta,
+        queue,
+        Entry::Hooks,
+    );
+}
+
+fn receive_core(
+    dev: Option<&NetIfaceSnapshot>,
+    name: Option<&str>,
+    net_ns_id: u64,
+    frame: &[u8],
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+    entry: Entry,
+) {
+    if frame.len() < ETH_HDR_LEN {
+        return;
+    }
+    let orig = dev;
+    let mut skb = RxSkb::eth_type_trans(frame, dev, meta, queue);
+    if entry == Entry::Rps {
+        if let Some(dev) = dev {
+            if crate::rps::steer(dev, name, net_ns_id, &mut skb) {
+                return;
+            }
+        }
+    }
+    let stack = entry != Entry::Hooks;
+    // `skb->dev` once a VLAN device took the frame over.
+    let mut steered: Option<Box<NetIfaceSnapshot>> = None;
+    loop {
+        // `another_round`.
+        let next = {
+            let here = steered.as_deref().or(orig);
+            if let Some(vdev) = steered.as_deref() {
+                if !generic_xdp(vdev, &mut skb) {
+                    return;
+                }
+            }
+            if eth_type_vlan(skb.protocol) && !skb_vlan_untag(&mut skb) {
+                return;
+            }
+            if let Some(here) = here {
+                crate::raw_sock::deliver_ptype_all(here, &skb);
+            }
+            let mut next = Next::Continue;
+            if skb.vlan.is_some() {
+                if let Some(here) = here {
+                    next = match crate::vlan::vlan_do_receive(here, &mut skb) {
+                        crate::vlan::VlanRx::Steered(vdev) => Next::Steered(vdev),
+                        crate::vlan::VlanRx::Dropped => Next::Drop,
+                        crate::vlan::VlanRx::NotFound => Next::Continue,
+                    };
+                }
+            }
+            // `dev->rx_handler` (MACsec's `macsec_handle_frame`): after
+            // `vlan_do_receive`, before `check_vlan_id`.
+            if matches!(next, Next::Continue) {
+                if let Some(here) = here {
+                    if !run_rx_handler(here, &mut skb) {
+                        return;
+                    }
+                }
+            }
+            if matches!(next, Next::Continue) && skb.vlan.is_some() {
+                next = check_vlan_id(here, &mut skb);
+            }
+            next
+        };
+        match next {
+            Next::Continue => break,
+            Next::Drop => return,
+            Next::Steered(vdev) => steered = Some(vdev),
+        }
+    }
+    let here = steered.as_deref().or(orig);
+    if let Some(here) = here {
+        crate::raw_sock::deliver_ptype_base(here, orig.unwrap_or(here), &skb);
+    }
+    if stack {
+        match steered.as_deref() {
+            Some(vdev) => {
+                crate::tcp_stack::l3_receive(orig, Some(vdev.name.as_str()), vdev.net_ns_id, &skb)
+            }
+            None => crate::tcp_stack::l3_receive(orig, name, net_ns_id, &skb),
+        }
+    }
+}

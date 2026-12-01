@@ -766,3 +766,126 @@ fn smoke_ipfrag_not_for_us_not_reassembled() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/ip_fragment", smoke_ipfrag_not_for_us_not_reassembled);
+
+// ── Checksum state across reassembly ───────────────────────────────────────
+
+/// `rx` with the driver's `CHECKSUM_UNNECESSARY` (or without it). Like
+/// `rx`, this calls the stack's entry directly: `iface::on_rx_frame_meta`
+/// only reaches it once `tcp_stack::init` installed the metadata handler,
+/// and without one the frame takes the bytes-only entry and the driver's
+/// verdict is lost.
+fn rx_csum(packet: &[u8], unnecessary: bool) {
+    let mut f = vec![0u8; ETH_HDR_LEN + packet.len()];
+    write_eth_header(&mut f, MAC, PEER_MAC, ETHERTYPE_IPV4);
+    f[ETH_HDR_LEN..].copy_from_slice(packet);
+    let mut meta = crate::RxMeta::default();
+    if unnecessary {
+        meta.incr_checksum_unnecessary();
+    }
+    crate::tcp_stack::rx_handler_meta(None, IFACE, &mut f, &meta, None, false);
+}
+
+/// `inet_frag_reasm_finish`: the reassembled skb keeps
+/// `CHECKSUM_UNNECESSARY` when every fragment had it, so `udp4_csum_init`
+/// skips the checksum (a corrupted datagram is delivered, as Linux does
+/// for a device that vouched for each fragment); one fragment without it
+/// makes the datagram `CHECKSUM_NONE` and the bad checksum drops it.
+fn smoke_ipfrag_checksum_unnecessary_kept_when_all_agree() -> TestResult {
+    reset();
+    let payload = pattern(1000);
+    let mut dg = udp(5000, 39120, &payload);
+    dg[700] ^= 0x5A;
+    let frags = [
+        piece(IP_PROTO_UDP, 0x1020, &dg, 0, 504),
+        piece(IP_PROTO_UDP, 0x1020, &dg, 504, 504),
+    ];
+    let Ok(sock) = udp_bind(
+        SocketAddrV4::new([0, 0, 0, 0], 39120),
+        UdpOptions::default(),
+    ) else {
+        return TestResult::Fail("bind failed");
+    };
+    let mut buf = vec![0u8; 70_000];
+    let mut count = || {
+        let mut n = 0;
+        while udp_recv(&sock, &mut buf).is_ok() {
+            n += 1;
+        }
+        n
+    };
+    rx_csum(&frags[0], true);
+    rx_csum(&frags[1], true);
+    let all = count();
+    let mixed: Vec<Vec<u8>> = [
+        piece(IP_PROTO_UDP, 0x1021, &dg, 0, 504),
+        piece(IP_PROTO_UDP, 0x1021, &dg, 504, 504),
+    ]
+    .into();
+    rx_csum(&mixed[0], true);
+    rx_csum(&mixed[1], false);
+    let one_none = count();
+    udp_close(&sock);
+    if all != 1 {
+        return TestResult::Fail("all-UNNECESSARY fragments lost CHECKSUM_UNNECESSARY");
+    }
+    if one_none != 0 {
+        return TestResult::Fail("a CHECKSUM_NONE fragment left the datagram UNNECESSARY");
+    }
+    if stats_in(0).oks != 2 {
+        return TestResult::Fail("IP reassembly itself should have succeeded twice");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/ip_fragment",
+    smoke_ipfrag_checksum_unnecessary_kept_when_all_agree
+);
+
+/// The same rule for both reassemblers, read off their results directly:
+/// IPv4 `ip_defrag_csum` and IPv6 `process_fragment_csum_at`.
+fn smoke_ipfrag_reassembly_checksum_state_both_families() -> TestResult {
+    reset();
+    let dg = udp(5000, 39121, &pattern(64));
+    let a = piece(IP_PROTO_UDP, 0x1022, &dg, 0, 40);
+    let b = piece(IP_PROTO_UDP, 0x1022, &dg, 40, 40);
+    let _ = ip_fragment::ip_defrag_csum(0, IFACE, &a, true);
+    let r = ip_fragment::ip_defrag_csum(0, IFACE, &b, true);
+    if !r.as_ref().is_some_and(|r| r.csum_unnecessary) {
+        return TestResult::Fail("IPv4: all-UNNECESSARY reassembly lost the state");
+    }
+    let a = piece(IP_PROTO_UDP, 0x1023, &dg, 0, 40);
+    let b = piece(IP_PROTO_UDP, 0x1023, &dg, 40, 40);
+    let _ = ip_fragment::ip_defrag_csum(0, IFACE, &b, false);
+    let r = ip_fragment::ip_defrag_csum(0, IFACE, &a, true);
+    if r.as_ref().is_none_or(|r| r.csum_unnecessary) {
+        return TestResult::Fail("IPv4: a CHECKSUM_NONE fragment was ignored");
+    }
+    crate::ipv6_stack::__reset_for_test();
+    let (s, d) = (
+        [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+        [0xff; 16],
+    );
+    let hdr = |off: u16, more: bool, id: u32| {
+        let mut h = [0u8; 8];
+        h[0] = 17;
+        h[2..4].copy_from_slice(&(off | u16::from(more)).to_be_bytes());
+        h[4..8].copy_from_slice(&id.to_be_bytes());
+        h
+    };
+    use crate::ipv6_stack::process_fragment_csum_at;
+    let _ = process_fragment_csum_at(1, s, d, &hdr(0, true, 9), &[1u8; 16], &[], true);
+    let (done, _) = process_fragment_csum_at(2, s, d, &hdr(16, false, 9), &[2u8; 8], &[], true);
+    if !done.is_some_and(|(_, body, unnecessary)| body.len() == 24 && unnecessary) {
+        return TestResult::Fail("IPv6: all-UNNECESSARY reassembly lost the state");
+    }
+    let _ = process_fragment_csum_at(3, s, d, &hdr(0, true, 10), &[1u8; 16], &[], false);
+    let (done, _) = process_fragment_csum_at(4, s, d, &hdr(16, false, 10), &[2u8; 8], &[], true);
+    if done.is_none_or(|(_, _, unnecessary)| unnecessary) {
+        return TestResult::Fail("IPv6: a CHECKSUM_NONE fragment was ignored");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/ip_fragment",
+    smoke_ipfrag_reassembly_checksum_state_both_families
+);

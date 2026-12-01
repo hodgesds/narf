@@ -65,6 +65,7 @@ pub mod registry;
 pub mod sriov;
 pub mod vmd_domain;
 pub mod vmd_irq;
+pub mod wakeup;
 
 pub use acpi_notify::{AcpiNotify, NotifyEvent, NotifyKind};
 
@@ -91,13 +92,15 @@ pub use driver_match::{
     module_netif_register_with_context, module_netif_rx, module_netif_set_link_layer,
     module_pci_enable, module_pci_prepare_probe, module_spawn_poller, probe_all as probe_all_pci,
     register as register_pci_driver, register_module_pci_driver,
-    register_remove as register_pci_remove, registered as registered_pci_drivers,
-    set_module_callback_call_gate, set_module_context_retired_hook, set_module_probe_call_gate,
-    set_module_tx_call_gate, set_module_wireless_event_call_gate, set_probe_log,
-    set_probe_log_hook, unregister_module_pci_drivers, MatchKind, ModuleCallbackCallGate,
-    ModuleCallbackFn, ModuleContextRetiredHook, ModuleProbeCallGate, ModuleProbeFn,
-    ModuleTxCallGate, ModuleTxCallback, ModuleTxCtxFn, ModuleTxFn, ModuleWirelessEventCallGate,
-    ModuleWirelessEventFn, PciMatch, PciProbeFn, PciRemoveFn, ProbeError,
+    register_remove as register_pci_remove, register_shutdown as register_pci_shutdown,
+    registered as registered_pci_drivers, set_module_callback_call_gate,
+    set_module_context_retired_hook, set_module_probe_call_gate, set_module_tx_call_gate,
+    set_module_wireless_event_call_gate, set_probe_log, set_probe_log_hook,
+    shutdown_bound as shutdown_bound_pci_devices, unregister_module_pci_drivers, MatchKind,
+    ModuleCallbackCallGate, ModuleCallbackFn, ModuleContextRetiredHook, ModuleProbeCallGate,
+    ModuleProbeFn, ModuleTxCallGate, ModuleTxCallback, ModuleTxCtxFn, ModuleTxFn, ModuleTxMetaFn,
+    ModuleWirelessEventCallGate, ModuleWirelessEventFn, PciMatch, PciProbeFn, PciRemoveFn,
+    PciShutdownFn, ProbeError, SystemState,
 };
 pub use dt_match::{
     bound as bound_dt_nodes, probe_all as probe_all_dt, probe_blob as probe_dt_blob,

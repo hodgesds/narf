@@ -348,6 +348,9 @@ struct Namespace {
     /// `method_body.0` is an offset into this Vec when the node
     /// was registered from `walk_aml_table`.
     aml: Vec<u8>,
+    /// `PowerResource(name, SystemLevel, ResourceOrder)` declarations:
+    /// `(path, system_level, resource_order)`.
+    power_resources: Vec<(String, u8, u16)>,
 }
 
 impl Namespace {
@@ -373,7 +376,20 @@ pub(crate) static NAMESPACE: IrqSafeSpinLock<Namespace> = IrqSafeSpinLock::new(N
     nodes: Vec::new(),
     integer_width: None,
     aml: Vec::new(),
+    power_resources: Vec::new(),
 });
+
+/// `PowerResource(name, SystemLevel, ResourceOrder)` of `path`: Linux
+/// `acpi_power_resource.system_level` / `.order` (`acpi_add_power_resource`
+/// reads them from the object's `acpi_object_power_resource`).
+pub fn power_resource_info(path: &str) -> Option<(u8, u16)> {
+    NAMESPACE
+        .lock()
+        .power_resources
+        .iter()
+        .find(|(p, _, _)| p == path)
+        .map(|(_, level, order)| (*level, *order))
+}
 
 /// Snapshot of a slice of the stored AML byte stream. Returns the
 /// number of bytes copied. Out of range → 0.
@@ -1071,6 +1087,7 @@ pub unsafe fn parse_namespace(rsdp_phys: PhysAddr) -> Result<u32, AmlError> {
         // store cap (SEC-F2) on legitimate tables.
         g.aml.clear();
         g.integer_width = None;
+        g.power_resources.clear();
     }
 
     // SAFETY: caller assertion.
@@ -1713,7 +1730,14 @@ fn parse_term_list_inner(
                         let name = read_name_string(p, parent)?;
                         let path = full_path(name, parent);
                         // SystemLevel(1) + ResourceOrder(2) = 3 bytes.
+                        let at = p.pos;
                         p.skip(3)?;
+                        let level = p.buf[at];
+                        let order = u16::from_le_bytes([p.buf[at + 1], p.buf[at + 2]]);
+                        NAMESPACE
+                            .lock()
+                            .power_resources
+                            .push((path.clone(), level, order));
                         push_node(AmlNode {
                             path: path.clone(),
                             kind: NodeKind::PowerResource,
@@ -2456,6 +2480,7 @@ pub fn __reset_for_test() {
     g.nodes.clear();
     g.aml.clear();
     g.integer_width = None;
+    g.power_resources.clear();
 }
 
 /// Test entry: parse a synthetic AML body (no SDT header) under the

@@ -99,6 +99,11 @@ pub struct UdpOptions {
     /// `sk_no_check_tx` (`SO_NO_CHECK`): transmit with a zero UDP checksum
     /// (`udp_send_skb`'s CHECKSUM_NONE branch). A GSO send refuses it.
     pub no_check_tx: bool,
+    /// `sk->sk_priority` (`SO_PRIORITY`, `IP_TOS` via `rt_tos2priority`):
+    /// the datagram's `skb->priority` (`ip_setup_cork` → `cork->priority`,
+    /// `__ip_make_skb`), copied to every fragment (`ip_copy_metadata`) and
+    /// GSO segment.
+    pub priority: u32,
 }
 
 impl Default for UdpOptions {
@@ -117,6 +122,7 @@ impl Default for UdpOptions {
             ip_src_override: None,
             gso_size: 0,
             no_check_tx: false,
+            priority: 0,
         }
     }
 }
@@ -392,6 +398,8 @@ struct PendingUdp4 {
     iface: String,
     neighbor: [u8; 4],
     frame: Vec<u8>,
+    /// `skb->priority`.
+    priority: u32,
 }
 
 const MAX_PENDING_UDP4_PACKETS: usize = 256;
@@ -437,7 +445,11 @@ pub(crate) fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8;
     };
     for mut packet in ready {
         packet.frame[..6].copy_from_slice(&mac);
-        let _ = iface.xmit(&packet.frame);
+        let info = iface::TxSkbInfo {
+            priority: packet.priority,
+            rx_queue: None,
+        };
+        let _ = iface.xmit_meta_info(&packet.frame, crate::TxMeta::plain(), info);
     }
 }
 
@@ -751,10 +763,46 @@ fn udp_send_inner(
 
     let ip_total = IPV4_HDR_LEN + udp_len;
     let frame_len = ETH_HDR_LEN + ip_total;
-    let mut frame = alloc::vec![0u8; frame_len];
+    let info = iface::TxSkbInfo {
+        priority: options.priority,
+        rx_queue: None,
+    };
+    // A datagram that leaves as one frame — no GSO segmentation, no
+    // fragmentation, no neighbour to wait for — is built straight into a
+    // buffer of its queue's zero-copy pool when the device has one, and the
+    // driver maps it where it lies (Linux builds the skb, the driver
+    // `dma_map_single`s it). Anything else is built in memory.
+    let mut pooled = if !segment
+        && !matches!(pending_neighbor, Some(Err(_)))
+        && ip_total <= mtu as usize
+        && iface.zero_copy_tx()
+    {
+        let flow = crate::iface::Ipv4Flow {
+            proto: IP_PROTO_UDP,
+            src: src_ip,
+            dst: dst_ip,
+            src_port,
+            dst_port,
+        };
+        iface.tx_acquire_ipv4_proto(frame_len, flow, info)
+    } else {
+        None
+    };
+    let mut built = Vec::new();
+    let frame: &mut [u8] = match pooled.as_mut() {
+        Some(f) => {
+            let bytes = f.payload_mut();
+            bytes.fill(0);
+            bytes
+        }
+        None => {
+            built = alloc::vec![0u8; frame_len];
+            &mut built
+        }
+    };
 
     // Ethernet header.
-    write_eth_header(&mut frame, dst_mac, iface.mac, ETHERTYPE_IPV4);
+    write_eth_header(frame, dst_mac, iface.mac, ETHERTYPE_IPV4);
     // IPv4 header.
     write_ipv4_header(
         &mut frame[ETH_HDR_LEN..],
@@ -815,8 +863,23 @@ fn udp_send_inner(
     if crate::tcp_stack::nf_tx_filter_in(net_ns_id, &iface.name, &mut frame[ETH_HDR_LEN..])
         != crate::netfilter::Verdict::Accept
     {
+        if let Some(f) = pooled {
+            iface.tx_return(f);
+        }
         return Ok(payload.len());
     }
+    if let Some(f) = pooled {
+        if !crate::ip_output::needs_fragment(f.payload(), ETH_HDR_LEN, mtu) {
+            return match iface.xmit_frame_info(f, crate::TxMeta::plain(), info) {
+                Ok(()) => Ok(payload.len()),
+                Err(()) => Err(UdpError::NoInterface),
+            };
+        }
+        // A netfilter mangle grew it past the MTU: fragment from memory.
+        built = f.payload().to_vec();
+        iface.tx_return(f);
+    }
+    let frame = built;
     let ignore_df = crate::ip_output::ip_sk_ignore_df(ip_pmtudisc);
     // LOCAL_OUT / POST_ROUTING saw the whole GSO datagram; the device path
     // (`validate_xmit_skb` → `__udp_gso_segment`) splits it afterwards.
@@ -855,6 +918,7 @@ fn udp_send_inner(
                     iface: iface.name.clone(),
                     neighbor,
                     frame,
+                    priority: options.priority,
                 })
                 .collect(),
         )?;
@@ -880,7 +944,7 @@ fn udp_send_inner(
             ETH_HDR_LEN,
             mtu,
             ignore_df,
-            |f| iface.xmit(f),
+            |f| iface.xmit_meta_info(f, crate::TxMeta::plain(), info),
         ) {
             Ok(()) => {}
             Err(crate::ip_output::OutputError::MsgSize) => return Err(UdpError::MsgTooLong),

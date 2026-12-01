@@ -1,0 +1,596 @@
+//! The network device notifier chain — Linux `netdev_chain`
+//! (`net/core/dev.c`: `register_netdevice_notifier`,
+//! `unregister_netdevice_notifier`, `register_netdevice_notifier_net`,
+//! `call_netdevice_notifiers`; `kernel/notifier.c` for the chain itself).
+//!
+//! A [`NotifierBlock`] is a `'static` callback with a priority; blocks run
+//! highest priority first, in registration order within a priority, and a
+//! return value with [`NOTIFY_STOP_MASK`] ends the walk
+//! (`notifier_call_chain`). Per-namespace blocks
+//! ([`register_netdevice_notifier_net`]) run before the global ones, as
+//! `call_netdevice_notifiers_info` does.
+//!
+//! The events the interface registry raises (`NETDEV_*` values are
+//! Linux's `enum netdev_cmd`):
+//!
+//! | event | raised by |
+//! |---|---|
+//! | `NETDEV_REGISTER` | a new registration (`register_netdevice`) |
+//! | `NETDEV_GOING_DOWN`, `NETDEV_DOWN` | an `IFF_UP` → down transition (`__dev_close_many`), and an up device's unregistration |
+//! | `NETDEV_UP` | a down → `IFF_UP` transition (`__dev_open`) |
+//! | `NETDEV_UNREGISTER` | `unregister` (`unregister_netdevice_many_notify`) |
+//! | `NETDEV_CHANGE` | a carrier change while up (`linkwatch_do_dev` → `netif_state_change`) |
+//! | `NETDEV_CHANGEMTU` | an MTU change (`netif_set_mtu_ext`), with the old MTU |
+//! | `NETDEV_CHANGEADDR` | a MAC change (`netif_set_mac_address`) |
+//! | `NETDEV_FEAT_CHANGE` | an active-feature change (`netdev_features_change` from ethtool SFEATURES / FEATURES_SET and `netdev_update_features`) |
+//!
+//! The in-tree listeners NARF had before the chain (`raw_sock`'s
+//! `packet_notifier`, the 8021q VID-0 hook) keep their fixed place in
+//! those paths; the chain runs after them. Notifiers run with no registry
+//! lock held; NARF has no rtnl, so a notifier must tolerate a device that
+//! changed again (or went away) before it runs, and must not block.
+//! Registration replays `NETDEV_REGISTER` (+ `NETDEV_UP` for up devices)
+//! for every existing device and unregistration synthesizes
+//! `NETDEV_GOING_DOWN` / `NETDEV_DOWN` / `NETDEV_UNREGISTER`, so a
+//! listener sees a consistent device list (Linux has no boot-phase
+//! exemption here: the registry exists before any notifier).
+//!
+//! Return values of `NETDEV_REGISTER` / the `PRE_*` events cannot veto in
+//! NARF: registration and the admin paths have no failure return for a
+//! notifier, so their result is only used for the registration rollback
+//! of [`register_netdevice_notifier`].
+
+use crate::iface::NetIfaceSnapshot;
+use alloc::vec::Vec;
+use narf_lib::sync::IrqSafeSpinLock;
+
+// `enum netdev_cmd` (include/linux/netdevice.h).
+pub const NETDEV_UP: u32 = 1;
+pub const NETDEV_DOWN: u32 = 2;
+pub const NETDEV_REBOOT: u32 = 3;
+pub const NETDEV_CHANGE: u32 = 4;
+pub const NETDEV_REGISTER: u32 = 5;
+pub const NETDEV_UNREGISTER: u32 = 6;
+pub const NETDEV_CHANGEMTU: u32 = 7;
+pub const NETDEV_CHANGEADDR: u32 = 8;
+pub const NETDEV_PRE_CHANGEADDR: u32 = 9;
+pub const NETDEV_GOING_DOWN: u32 = 10;
+pub const NETDEV_CHANGENAME: u32 = 11;
+pub const NETDEV_FEAT_CHANGE: u32 = 12;
+pub const NETDEV_BONDING_FAILOVER: u32 = 13;
+pub const NETDEV_PRE_UP: u32 = 14;
+pub const NETDEV_PRE_TYPE_CHANGE: u32 = 15;
+pub const NETDEV_POST_TYPE_CHANGE: u32 = 16;
+pub const NETDEV_POST_INIT: u32 = 17;
+pub const NETDEV_PRE_UNINIT: u32 = 18;
+pub const NETDEV_RELEASE: u32 = 19;
+pub const NETDEV_NOTIFY_PEERS: u32 = 20;
+pub const NETDEV_JOIN: u32 = 21;
+pub const NETDEV_CHANGEUPPER: u32 = 22;
+pub const NETDEV_RESEND_IGMP: u32 = 23;
+pub const NETDEV_PRECHANGEMTU: u32 = 24;
+pub const NETDEV_CHANGEINFODATA: u32 = 25;
+pub const NETDEV_BONDING_INFO: u32 = 26;
+pub const NETDEV_PRECHANGEUPPER: u32 = 27;
+pub const NETDEV_CHANGELOWERSTATE: u32 = 28;
+pub const NETDEV_UDP_TUNNEL_PUSH_INFO: u32 = 29;
+pub const NETDEV_UDP_TUNNEL_DROP_INFO: u32 = 30;
+pub const NETDEV_CHANGE_TX_QUEUE_LEN: u32 = 31;
+pub const NETDEV_CVLAN_FILTER_PUSH_INFO: u32 = 32;
+pub const NETDEV_CVLAN_FILTER_DROP_INFO: u32 = 33;
+pub const NETDEV_SVLAN_FILTER_PUSH_INFO: u32 = 34;
+pub const NETDEV_SVLAN_FILTER_DROP_INFO: u32 = 35;
+pub const NETDEV_OFFLOAD_XSTATS_ENABLE: u32 = 36;
+pub const NETDEV_OFFLOAD_XSTATS_DISABLE: u32 = 37;
+pub const NETDEV_OFFLOAD_XSTATS_REPORT_USED: u32 = 38;
+pub const NETDEV_OFFLOAD_XSTATS_REPORT_DELTA: u32 = 39;
+pub const NETDEV_XDP_FEAT_CHANGE: u32 = 40;
+
+/// Linux `netdev_cmd_to_name`.
+pub const fn netdev_cmd_to_name(cmd: u32) -> &'static str {
+    match cmd {
+        NETDEV_UP => "NETDEV_UP",
+        NETDEV_DOWN => "NETDEV_DOWN",
+        NETDEV_REBOOT => "NETDEV_REBOOT",
+        NETDEV_CHANGE => "NETDEV_CHANGE",
+        NETDEV_REGISTER => "NETDEV_REGISTER",
+        NETDEV_UNREGISTER => "NETDEV_UNREGISTER",
+        NETDEV_CHANGEMTU => "NETDEV_CHANGEMTU",
+        NETDEV_CHANGEADDR => "NETDEV_CHANGEADDR",
+        NETDEV_PRE_CHANGEADDR => "NETDEV_PRE_CHANGEADDR",
+        NETDEV_GOING_DOWN => "NETDEV_GOING_DOWN",
+        NETDEV_CHANGENAME => "NETDEV_CHANGENAME",
+        NETDEV_FEAT_CHANGE => "NETDEV_FEAT_CHANGE",
+        NETDEV_BONDING_FAILOVER => "NETDEV_BONDING_FAILOVER",
+        NETDEV_PRE_UP => "NETDEV_PRE_UP",
+        NETDEV_PRE_TYPE_CHANGE => "NETDEV_PRE_TYPE_CHANGE",
+        NETDEV_POST_TYPE_CHANGE => "NETDEV_POST_TYPE_CHANGE",
+        NETDEV_POST_INIT => "NETDEV_POST_INIT",
+        NETDEV_PRE_UNINIT => "NETDEV_PRE_UNINIT",
+        NETDEV_RELEASE => "NETDEV_RELEASE",
+        NETDEV_NOTIFY_PEERS => "NETDEV_NOTIFY_PEERS",
+        NETDEV_JOIN => "NETDEV_JOIN",
+        NETDEV_CHANGEUPPER => "NETDEV_CHANGEUPPER",
+        NETDEV_RESEND_IGMP => "NETDEV_RESEND_IGMP",
+        NETDEV_PRECHANGEMTU => "NETDEV_PRECHANGEMTU",
+        NETDEV_CHANGEINFODATA => "NETDEV_CHANGEINFODATA",
+        NETDEV_BONDING_INFO => "NETDEV_BONDING_INFO",
+        NETDEV_PRECHANGEUPPER => "NETDEV_PRECHANGEUPPER",
+        NETDEV_CHANGELOWERSTATE => "NETDEV_CHANGELOWERSTATE",
+        NETDEV_UDP_TUNNEL_PUSH_INFO => "NETDEV_UDP_TUNNEL_PUSH_INFO",
+        NETDEV_UDP_TUNNEL_DROP_INFO => "NETDEV_UDP_TUNNEL_DROP_INFO",
+        NETDEV_CHANGE_TX_QUEUE_LEN => "NETDEV_CHANGE_TX_QUEUE_LEN",
+        NETDEV_CVLAN_FILTER_PUSH_INFO => "NETDEV_CVLAN_FILTER_PUSH_INFO",
+        NETDEV_CVLAN_FILTER_DROP_INFO => "NETDEV_CVLAN_FILTER_DROP_INFO",
+        NETDEV_SVLAN_FILTER_PUSH_INFO => "NETDEV_SVLAN_FILTER_PUSH_INFO",
+        NETDEV_SVLAN_FILTER_DROP_INFO => "NETDEV_SVLAN_FILTER_DROP_INFO",
+        NETDEV_OFFLOAD_XSTATS_ENABLE => "NETDEV_OFFLOAD_XSTATS_ENABLE",
+        NETDEV_OFFLOAD_XSTATS_DISABLE => "NETDEV_OFFLOAD_XSTATS_DISABLE",
+        NETDEV_OFFLOAD_XSTATS_REPORT_USED => "NETDEV_OFFLOAD_XSTATS_REPORT_USED",
+        NETDEV_OFFLOAD_XSTATS_REPORT_DELTA => "NETDEV_OFFLOAD_XSTATS_REPORT_DELTA",
+        NETDEV_XDP_FEAT_CHANGE => "NETDEV_XDP_FEAT_CHANGE",
+        _ => "UNKNOWN_NETDEV_EVENT",
+    }
+}
+
+// `include/linux/notifier.h`.
+pub const NOTIFY_DONE: i32 = 0x0000;
+pub const NOTIFY_OK: i32 = 0x0001;
+pub const NOTIFY_STOP_MASK: i32 = 0x8000;
+pub const NOTIFY_BAD: i32 = NOTIFY_STOP_MASK | 0x0002;
+pub const NOTIFY_STOP: i32 = NOTIFY_OK | NOTIFY_STOP_MASK;
+
+/// Linux `notifier_from_errno` (`err` is a negative errno or 0).
+pub const fn notifier_from_errno(err: i32) -> i32 {
+    if err != 0 {
+        NOTIFY_STOP_MASK | (NOTIFY_OK - err)
+    } else {
+        NOTIFY_OK
+    }
+}
+
+/// Linux `notifier_to_errno`: the negative errno a notifier encoded, or 0.
+pub const fn notifier_to_errno(ret: i32) -> i32 {
+    let ret = ret & !NOTIFY_STOP_MASK;
+    if ret > NOTIFY_OK {
+        NOTIFY_OK - ret
+    } else {
+        0
+    }
+}
+
+/// Linux `struct netdev_notifier_info` (+ the `_info_ext` MTU): the
+/// device as it was when the event was raised.
+#[derive(Clone, Copy, Debug)]
+pub struct NetdevNotifierInfo<'a> {
+    pub dev: &'a NetIfaceSnapshot,
+    /// `NETDEV_CHANGEMTU`: the MTU before the change
+    /// (`call_netdevice_notifiers_mtu`'s `info.ext.mtu`).
+    pub old_mtu: Option<u32>,
+}
+
+/// Linux `struct notifier_block`: `notifier_call(event, info)` returns a
+/// `NOTIFY_*` value (or [`notifier_from_errno`]).
+#[derive(Debug)]
+pub struct NotifierBlock {
+    pub notifier_call: fn(event: u32, info: &NetdevNotifierInfo<'_>) -> i32,
+    /// Higher runs first (`notifier_chain_register`).
+    pub priority: i32,
+}
+
+/// One registered block: `None` is the global `netdev_chain`, `Some(ns)`
+/// that namespace's `net->netdev_chain`.
+type Link = (Option<u64>, &'static NotifierBlock);
+
+static CHAIN: IrqSafeSpinLock<Vec<Link>> = IrqSafeSpinLock::new(Vec::new());
+
+const EEXIST: i32 = 17;
+const ENOENT: i32 = 2;
+
+/// Linux `notifier_chain_register`: before the first block of lower
+/// priority; the same block twice is -EEXIST.
+fn chain_register(ns: Option<u64>, nb: &'static NotifierBlock) -> Result<(), i32> {
+    let mut chain = CHAIN.lock();
+    if chain.iter().any(|(n, b)| *n == ns && core::ptr::eq(*b, nb)) {
+        return Err(EEXIST);
+    }
+    let at = chain
+        .iter()
+        .position(|(n, b)| *n == ns && nb.priority > b.priority)
+        .unwrap_or(chain.len());
+    chain.insert(at, (ns, nb));
+    Ok(())
+}
+
+/// Linux `notifier_chain_unregister`: -ENOENT when absent.
+fn chain_unregister(ns: Option<u64>, nb: &'static NotifierBlock) -> Result<(), i32> {
+    let mut chain = CHAIN.lock();
+    let at = chain
+        .iter()
+        .position(|(n, b)| *n == ns && core::ptr::eq(*b, nb))
+        .ok_or(ENOENT)?;
+    chain.remove(at);
+    Ok(())
+}
+
+/// Linux `call_netdevice_notifier`: one block, one event.
+fn call_one(nb: &NotifierBlock, event: u32, dev: &NetIfaceSnapshot) -> i32 {
+    (nb.notifier_call)(event, &NetdevNotifierInfo { dev, old_mtu: None })
+}
+
+/// Linux `call_netdevice_register_notifiers`: `NETDEV_REGISTER`, then
+/// `NETDEV_UP` for an up device. Returns the REGISTER errno.
+fn replay_register(nb: &NotifierBlock, dev: &NetIfaceSnapshot) -> i32 {
+    let err = notifier_to_errno(call_one(nb, NETDEV_REGISTER, dev));
+    if err != 0 {
+        return err;
+    }
+    if dev.link_up {
+        call_one(nb, NETDEV_UP, dev);
+    }
+    0
+}
+
+/// Linux `call_netdevice_unregister_notifiers`: `NETDEV_GOING_DOWN` +
+/// `NETDEV_DOWN` for an up device, then `NETDEV_UNREGISTER`.
+fn replay_unregister(nb: &NotifierBlock, dev: &NetIfaceSnapshot) {
+    if dev.link_up {
+        call_one(nb, NETDEV_GOING_DOWN, dev);
+        call_one(nb, NETDEV_DOWN, dev);
+    }
+    call_one(nb, NETDEV_UNREGISTER, dev);
+}
+
+/// The devices a block of `ns` sees (`for_each_net` + `for_each_netdev`).
+fn devices(ns: Option<u64>) -> Vec<NetIfaceSnapshot> {
+    let mut all = crate::iface::snapshot_every_namespace();
+    if let Some(ns) = ns {
+        all.retain(|d| d.net_ns_id == ns);
+    }
+    all
+}
+
+fn register_in(ns: Option<u64>, nb: &'static NotifierBlock) -> Result<(), i32> {
+    chain_register(ns, nb)?;
+    let devs = devices(ns);
+    for (i, dev) in devs.iter().enumerate() {
+        let err = replay_register(nb, dev);
+        if err != 0 {
+            // rollback: `for_each_netdev_continue_reverse` from the
+            // device before the failed one.
+            for done in devs[..i].iter().rev() {
+                replay_unregister(nb, done);
+            }
+            let _ = chain_unregister(ns, nb);
+            return Err(-err);
+        }
+    }
+    Ok(())
+}
+
+fn unregister_in(ns: Option<u64>, nb: &'static NotifierBlock) -> Result<(), i32> {
+    chain_unregister(ns, nb)?;
+    for dev in devices(ns) {
+        replay_unregister(nb, &dev);
+    }
+    Ok(())
+}
+
+/// Linux `register_netdevice_notifier`: add `nb` to the global chain and
+/// replay `NETDEV_REGISTER` (+ `NETDEV_UP`) for every existing device; a
+/// replayed REGISTER that fails rolls the earlier devices back (DOWN /
+/// UNREGISTER) and removes `nb` again. `Err` carries the positive errno
+/// (`EEXIST` for a block already registered).
+pub fn register_netdevice_notifier(nb: &'static NotifierBlock) -> Result<(), i32> {
+    register_in(None, nb)
+}
+
+/// Linux `unregister_netdevice_notifier`: remove `nb` and synthesize
+/// `NETDEV_GOING_DOWN` / `NETDEV_DOWN` / `NETDEV_UNREGISTER` for every
+/// device to it. `Err(ENOENT)` when it was not registered.
+pub fn unregister_netdevice_notifier(nb: &'static NotifierBlock) -> Result<(), i32> {
+    unregister_in(None, nb)
+}
+
+/// Linux `register_netdevice_notifier_net`: `nb` sees only the devices
+/// and events of network namespace `net_ns_id`, before the global chain.
+pub fn register_netdevice_notifier_net(
+    net_ns_id: u64,
+    nb: &'static NotifierBlock,
+) -> Result<(), i32> {
+    register_in(Some(net_ns_id), nb)
+}
+
+/// Linux `unregister_netdevice_notifier_net`.
+pub fn unregister_netdevice_notifier_net(
+    net_ns_id: u64,
+    nb: &'static NotifierBlock,
+) -> Result<(), i32> {
+    unregister_in(Some(net_ns_id), nb)
+}
+
+/// Linux `call_netdevice_notifiers_info`: the device namespace's chain,
+/// then (unless a block stopped it) the global one; returns the last
+/// block's value (`NOTIFY_DONE` for an empty chain). No lock is held
+/// while a block runs.
+pub fn call_netdevice_notifiers_info(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
+    let blocks: Vec<Link> = {
+        let chain = CHAIN.lock();
+        if chain.is_empty() {
+            return NOTIFY_DONE;
+        }
+        let ns = info.dev.net_ns_id;
+        chain
+            .iter()
+            .filter(|(n, _)| *n == Some(ns))
+            .chain(chain.iter().filter(|(n, _)| n.is_none()))
+            .copied()
+            .collect()
+    };
+    let mut ret = NOTIFY_DONE;
+    let mut ns_part = true;
+    for (n, nb) in blocks {
+        if ns_part && n.is_none() {
+            ns_part = false;
+            // `if (ret & NOTIFY_STOP_MASK) return ret;` between chains.
+            if ret & NOTIFY_STOP_MASK != 0 {
+                return ret;
+            }
+        }
+        ret = (nb.notifier_call)(event, info);
+        if ret & NOTIFY_STOP_MASK != 0 {
+            if n.is_some() {
+                return ret;
+            }
+            break;
+        }
+    }
+    ret
+}
+
+/// Linux `call_netdevice_notifiers(val, dev)`.
+pub fn call_netdevice_notifiers(event: u32, dev: &NetIfaceSnapshot) -> i32 {
+    call_netdevice_notifiers_info(event, &NetdevNotifierInfo { dev, old_mtu: None })
+}
+
+/// Linux `call_netdevice_notifiers_mtu(val, dev, old_mtu)`.
+pub fn call_netdevice_notifiers_mtu(event: u32, dev: &NetIfaceSnapshot, old_mtu: u32) -> i32 {
+    call_netdevice_notifiers_info(
+        event,
+        &NetdevNotifierInfo {
+            dev,
+            old_mtu: Some(old_mtu),
+        },
+    )
+}
+
+/// [`call_netdevice_notifiers`] for the device currently named `name`
+/// (nothing when it is gone).
+pub fn call_netdevice_notifiers_by_name(event: u32, name: &str) -> i32 {
+    match crate::iface::lookup(name) {
+        Some(dev) => call_netdevice_notifiers(event, &dev),
+        None => NOTIFY_DONE,
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    type Seen = (char, u32, String, Option<u32>);
+    static LOG: IrqSafeSpinLock<Vec<Seen>> = IrqSafeSpinLock::new(Vec::new());
+    const PREFIX: &str = "nbtest";
+    const STOP_EVENT: u32 = 99;
+    fn record(tag: char, event: u32, info: &NetdevNotifierInfo<'_>) {
+        if info.dev.name.starts_with(PREFIX) {
+            LOG.lock()
+                .push((tag, event, info.dev.name.clone(), info.old_mtu));
+        }
+    }
+    fn a_call(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
+        record('a', event, info);
+        NOTIFY_DONE
+    }
+    fn b_call(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
+        record('b', event, info);
+        if event == STOP_EVENT {
+            NOTIFY_STOP
+        } else {
+            NOTIFY_OK
+        }
+    }
+    /// Refuses the registration replay of the device named `nbtest-veto…`.
+    fn veto_call(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
+        record('v', event, info);
+        if event == NETDEV_REGISTER && info.dev.name.starts_with("nbtestveto") {
+            notifier_from_errno(-16)
+        } else {
+            NOTIFY_DONE
+        }
+    }
+    static A: NotifierBlock = NotifierBlock {
+        notifier_call: a_call,
+        priority: 0,
+    };
+    static B: NotifierBlock = NotifierBlock {
+        notifier_call: b_call,
+        priority: 10,
+    };
+    static VETO: NotifierBlock = NotifierBlock {
+        notifier_call: veto_call,
+        priority: 0,
+    };
+    fn take() -> Vec<Seen> {
+        core::mem::take(&mut *LOG.lock())
+    }
+    fn send(_: &[u8], _: crate::TxMeta) -> core::result::Result<(), ()> {
+        Ok(())
+    }
+    fn ev(tag: char, event: u32, name: &str, mtu: Option<u32>) -> Seen {
+        (tag, event, String::from(name), mtu)
+    }
+
+    /// Linux `register_netdevice_notifier` / `call_netdevice_notifiers`
+    /// semantics and the events the interface registry raises.
+    fn smoke_netdev_notifier_chain_follows_linux() -> TestResult {
+        let result = (|| {
+            take();
+            if notifier_to_errno(notifier_from_errno(-16)) != -16
+                || notifier_to_errno(NOTIFY_OK) != 0
+                || notifier_to_errno(NOTIFY_STOP) != 0
+                || netdev_cmd_to_name(NETDEV_FEAT_CHANGE) != "NETDEV_FEAT_CHANGE"
+            {
+                return Err("notifier errno helpers wrong");
+            }
+            let dev = crate::iface::register("nbtest%d", [2, 0x4e, 0x42, 0, 0, 1], send);
+            crate::iface::set_link_state(&dev, true);
+            // The replay: REGISTER + UP for the existing up device.
+            register_netdevice_notifier(&A).map_err(|_| "register A")?;
+            if register_netdevice_notifier(&A) != Err(17) {
+                return Err("double registration not -EEXIST");
+            }
+            if take()
+                != [
+                    ev('a', NETDEV_REGISTER, &dev, None),
+                    ev('a', NETDEV_UP, &dev, None),
+                ]
+            {
+                return Err("registration replay wrong");
+            }
+            // B (priority 10) runs before A.
+            register_netdevice_notifier(&B).map_err(|_| "register B")?;
+            take();
+            crate::iface::set_link_state(&dev, false);
+            if take()
+                != [
+                    ev('b', NETDEV_GOING_DOWN, &dev, None),
+                    ev('a', NETDEV_GOING_DOWN, &dev, None),
+                    ev('b', NETDEV_DOWN, &dev, None),
+                    ev('a', NETDEV_DOWN, &dev, None),
+                ]
+            {
+                return Err("IFF_UP -> down not GOING_DOWN then DOWN by priority");
+            }
+            crate::iface::set_link_state(&dev, true);
+            if take()
+                != [
+                    ev('b', NETDEV_UP, &dev, None),
+                    ev('a', NETDEV_UP, &dev, None),
+                ]
+            {
+                return Err("down -> IFF_UP not NETDEV_UP");
+            }
+            // NOTIFY_STOP ends the walk.
+            if call_netdevice_notifiers_by_name(STOP_EVENT, &dev) != NOTIFY_STOP
+                || take() != [ev('b', STOP_EVENT, &dev, None)]
+            {
+                return Err("NOTIFY_STOP did not stop the chain");
+            }
+            unregister_netdevice_notifier(&B).map_err(|_| "unregister B")?;
+            if unregister_netdevice_notifier(&B) != Err(2) {
+                return Err("second unregister not -ENOENT");
+            }
+            if take()
+                != [
+                    ev('b', NETDEV_GOING_DOWN, &dev, None),
+                    ev('b', NETDEV_DOWN, &dev, None),
+                    ev('b', NETDEV_UNREGISTER, &dev, None),
+                ]
+            {
+                return Err("unregistration did not synthesize DOWN / UNREGISTER");
+            }
+            // CHANGEMTU with the old MTU; an unchanged MTU is silent.
+            let old_mtu = crate::iface::lookup(&dev).map(|d| d.mtu).ok_or("lookup")?;
+            crate::iface::set_mtu(&dev, old_mtu - 100);
+            crate::iface::set_mtu(&dev, old_mtu - 100);
+            if take() != [ev('a', NETDEV_CHANGEMTU, &dev, Some(old_mtu))] {
+                return Err("NETDEV_CHANGEMTU wrong");
+            }
+            crate::iface::set_mac(&dev, [2, 0x4e, 0x42, 0, 0, 2]);
+            if take() != [ev('a', NETDEV_CHANGEADDR, &dev, None)] {
+                return Err("NETDEV_CHANGEADDR missing");
+            }
+            // A carrier change while up is NETDEV_CHANGE, once.
+            crate::iface::set_link_metadata(&dev, true, Some(1000), None);
+            crate::iface::set_link_metadata(&dev, true, Some(1000), None);
+            if take() != [ev('a', NETDEV_CHANGE, &dev, None)] {
+                return Err("carrier change not NETDEV_CHANGE");
+            }
+            // A driver feature change is NETDEV_FEAT_CHANGE.
+            crate::iface::set_hw_features(&dev, 1 << 39, 1 << 39);
+            crate::iface::set_hw_features(&dev, 1 << 39, 1 << 39);
+            if take() != [ev('a', NETDEV_FEAT_CHANGE, &dev, None)] {
+                return Err("feature change not NETDEV_FEAT_CHANGE");
+            }
+            // A failing replay rolls back and leaves the block out.
+            let veto = crate::iface::register("nbtestveto%d", [2, 0x4e, 0x42, 0, 0, 3], send);
+            take();
+            if register_netdevice_notifier(&VETO) != Err(16) {
+                crate::iface::unregister(&veto);
+                return Err("vetoed replay not -EBUSY");
+            }
+            let seen = take();
+            let of = |n: &str| -> Vec<u32> {
+                seen.iter()
+                    .filter(|s| s.0 == 'v' && s.2 == n)
+                    .map(|s| s.1)
+                    .collect()
+            };
+            // The earlier up device: REGISTER, UP, then the rollback
+            // (`call_netdevice_unregister_notifiers`); the vetoing one only
+            // its REGISTER.
+            if of(&dev)
+                != [
+                    NETDEV_REGISTER,
+                    NETDEV_UP,
+                    NETDEV_GOING_DOWN,
+                    NETDEV_DOWN,
+                    NETDEV_UNREGISTER,
+                ]
+                || of(&veto) != [NETDEV_REGISTER]
+            {
+                crate::iface::unregister(&veto);
+                return Err("vetoed replay did not roll back");
+            }
+            crate::iface::unregister(&veto);
+            take();
+            if call_netdevice_notifiers_by_name(NETDEV_CHANGE, &dev) != NOTIFY_DONE
+                || take().iter().any(|s| s.0 == 'v')
+            {
+                return Err("a vetoed block stayed registered");
+            }
+            // unregister of an up device: GOING_DOWN, DOWN, UNREGISTER;
+            // a new registration: REGISTER.
+            crate::iface::unregister(&dev);
+            if take()
+                != [
+                    ev('a', NETDEV_GOING_DOWN, &dev, None),
+                    ev('a', NETDEV_DOWN, &dev, None),
+                    ev('a', NETDEV_UNREGISTER, &dev, None),
+                ]
+            {
+                return Err("unregister of an up device wrong");
+            }
+            let again = crate::iface::register("nbtest%d", [2, 0x4e, 0x42, 0, 0, 4], send);
+            let seen = take();
+            crate::iface::unregister(&again);
+            if seen != [ev('a', NETDEV_REGISTER, &again, None)] {
+                return Err("registration not NETDEV_REGISTER");
+            }
+            Ok(())
+        })();
+        let _ = unregister_netdevice_notifier(&A);
+        let _ = unregister_netdevice_notifier(&B);
+        take();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "net/netdev-notifier",
+        smoke_netdev_notifier_chain_follows_linux
+    );
+}

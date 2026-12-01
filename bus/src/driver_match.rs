@@ -217,6 +217,40 @@ pub fn register_remove(name: &'static str, remove: PciRemoveFn) {
     }
 }
 
+/// What the system is going down to when [`shutdown_bound`] runs —
+/// Linux's `system_state` at `device_shutdown()` (`SYSTEM_RESTART` /
+/// `SYSTEM_POWER_OFF`; NARF powers off on `SYSTEM_HALT`, so a halt
+/// reports `PowerOff`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SystemState {
+    Restart,
+    PowerOff,
+}
+
+/// Driver shutdown signature — Linux `pci_driver::shutdown`, run once
+/// per bound function before the platform resets or powers off. The
+/// driver receives the device it bound at probe time, a freshly minted
+/// authority cap and the target [`SystemState`] (Linux drivers read the
+/// `system_state` global). It quiesces DMA and may arm wake; it must be
+/// bounded and must not sleep on the scheduler.
+pub type PciShutdownFn = fn(device: BusDevice, cap: Cap<BusDeviceCap, Write>, state: SystemState);
+
+/// Shutdown hooks, keyed by match `name` like [`register_remove`]'s
+/// companion registry. A match without one is shut down as a no-op
+/// (Linux `pci_device_shutdown` with no `drv->shutdown`).
+static SHUTDOWN_FNS: IrqSafeSpinLock<Vec<(&'static str, PciShutdownFn)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// Register (or replace) the shutdown hook for match `name`.
+pub fn register_shutdown(name: &'static str, shutdown: PciShutdownFn) {
+    let mut g = SHUTDOWN_FNS.lock();
+    if let Some(pos) = g.iter().position(|e| e.0 == name) {
+        g[pos] = (name, shutdown);
+    } else {
+        g.push((name, shutdown));
+    }
+}
+
 /// One device a successful probe bound: the device as discovered
 /// plus the name of the match that claimed it. Recorded by
 /// `probe_all` so a later detach can route the remove hook to the
@@ -301,6 +335,43 @@ pub fn detach(authority: &Cap<BusRegistryCap, Grant>, addr: BusAddr) -> Result<b
         }
     }
     Ok(true)
+}
+
+/// `device_shutdown()` for bound PCI functions: every recorded binding,
+/// newest first (Linux shuts devices down in reverse probe order),
+/// whose match registered a shutdown hook has it invoked with the bound
+/// device, a freshly minted `Cap<BusDeviceCap, Write>` (the same mint
+/// as probing) and `state`. Bindings stay recorded. The binding list and
+/// the hook table are copied out first, so no bus lock is held while a
+/// driver runs. Returns the number of hooks run; a device the registry
+/// no longer offers is skipped. Cap-gated on the registry authority.
+pub fn shutdown_bound(
+    authority: &Cap<BusRegistryCap, Grant>,
+    state: SystemState,
+) -> Result<usize, CapError> {
+    authority.check_live()?;
+    let bound: Vec<(BusDevice, &'static str)> =
+        BOUND.lock().iter().map(|b| (b.device, b.name)).collect();
+    let hooks = SHUTDOWN_FNS.lock().clone();
+    let mut ran = 0;
+    for (device, name) in bound.into_iter().rev() {
+        // A module-bound function runs the module's own shutdown callback
+        // (the match name may be shared with a built-in driver's hook).
+        if let Some((owner, token)) = module_context_at(device.addr) {
+            if call_module_shutdown(owner, token, state) {
+                ran += 1;
+            }
+            continue;
+        }
+        let Some(&(_, shutdown)) = hooks.iter().find(|e| e.0 == name) else {
+            continue;
+        };
+        if let Ok((_handle, cap)) = claim_device_cap(authority, device.addr) {
+            shutdown(device, cap, state);
+            ran += 1;
+        }
+    }
+    Ok(ran)
 }
 
 /// Walk every device in the bus registry and bind a driver to it.
@@ -547,11 +618,38 @@ pub type ModuleTxFn = extern "C" fn(frame: *const u8, len: usize) -> i32;
 /// Transmit callback that receives the device token it was registered against.
 pub type ModuleTxCtxFn = extern "C" fn(dev_token: u64, frame: *const u8, len: usize) -> i32;
 
+/// Transmit callback that also receives the frame's offload requests
+/// ([`pack_module_tx_meta`]): installed by `narf_netif_set_tx_meta_callback`
+/// for an interface that advertises TX offloads.
+pub type ModuleTxMetaFn =
+    extern "C" fn(dev_token: u64, frame: *const u8, len: usize, meta: u64) -> i32;
+
 /// Legacy and device-aware callbacks share the same lifecycle/domain gate.
+/// `WithMeta` carries the packed `TxMeta` of the frame being sent (0 in
+/// the stored registration).
 #[derive(Clone, Copy, Debug)]
 pub enum ModuleTxCallback {
     Legacy(ModuleTxFn),
     WithDevice(ModuleTxCtxFn),
+    WithMeta(ModuleTxMetaFn, u64),
+}
+
+/// A `TxMeta` as the `u64` a [`ModuleTxMetaFn`] receives: bits 0..1 the L4
+/// checksum (0 none, 1 TCP, 2 UDP, 3 SCTP), bit 2 `more`, bits 16..31 the
+/// TSO MSS (0 none), bit 32 a VLAN tag to insert, bits 48..63 its TCI.
+pub fn pack_module_tx_meta(meta: &narf_net::TxMeta) -> u64 {
+    let csum = match meta.csum_l4 {
+        None => 0u64,
+        Some(narf_net::L4CsumKind::Tcp) => 1,
+        Some(narf_net::L4CsumKind::Udp) => 2,
+        Some(narf_net::L4CsumKind::Sctp) => 3,
+    };
+    let mut packed = csum | (u64::from(meta.more) << 2);
+    packed |= u64::from(meta.tso_mss.unwrap_or(0)) << 16;
+    if let Some(tci) = meta.vlan_tag {
+        packed |= (1 << 32) | (u64::from(tci) << 48);
+    }
+    packed
 }
 
 /// Domain/lifecycle gate for network-stack transmit callbacks.
@@ -632,6 +730,40 @@ static MODULE_CONTEXT_RETIRED_HOOK: core::sync::atomic::AtomicUsize =
 /// Install the module-context retirement hook (the module subsystem does).
 pub fn set_module_context_retired_hook(hook: ModuleContextRetiredHook) {
     MODULE_CONTEXT_RETIRED_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// `pci_driver.shutdown` of a module-bound function: told `(owner, token)`
+/// and the target state by [`shutdown_bound`]; `true` when the module had
+/// a shutdown callback for it. Runs outside every context lock.
+pub type ModuleShutdownHook = fn(owner: u64, token: u64, state: SystemState) -> bool;
+
+static MODULE_SHUTDOWN_HOOK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Install the module shutdown hook (the module subsystem does).
+pub fn set_module_shutdown_hook(hook: ModuleShutdownHook) {
+    MODULE_SHUTDOWN_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// The module context bound to `addr`, as `(owner, token)`.
+fn module_context_at(addr: BusAddr) -> Option<(u64, u64)> {
+    DEVICE_CTXS
+        .lock()
+        .iter()
+        .find(|c| c.device.addr == addr)
+        .map(|c| (c.owner, c.token))
+}
+
+/// Run the module shutdown hook for a module-bound function.
+fn call_module_shutdown(owner: u64, token: u64, state: SystemState) -> bool {
+    let hook = MODULE_SHUTDOWN_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if hook == 0 {
+        return false;
+    }
+    // SAFETY: only `set_module_shutdown_hook` stores here, and it stores a
+    // `ModuleShutdownHook` address.
+    let hook: ModuleShutdownHook = unsafe { core::mem::transmute(hook) };
+    hook(owner, token, state)
 }
 
 /// Report a retired module device context to the installed hook, if any.
@@ -1365,6 +1497,30 @@ pub fn module_mmio_write16(owner: u64, token: u64, handle: u64, off: u64, val: u
         }
         // SAFETY: aligned, bounds-checked against the mapped region length.
         unsafe { region.write16(off, val) };
+        0
+    })
+    .unwrap_or(-22)
+}
+
+/// Read a naturally aligned 64-bit register as one access (`readq`).
+/// Reached from `narf_mmio_read64`. `None` on a bad token/handle/offset.
+pub fn module_mmio_read64(owner: u64, token: u64, handle: u64, off: u64) -> Option<u64> {
+    with_bar(owner, token, handle, |region| {
+        // SAFETY: aligned, bounds-checked against the mapped region length.
+        sized_access_ok(region, off, 8).then(|| unsafe { region.read64(off) })
+    })
+    .flatten()
+}
+
+/// Write a naturally aligned 64-bit register as one access (`writeq`).
+/// Reached from `narf_mmio_write64`. 0 or `-EINVAL`.
+pub fn module_mmio_write64(owner: u64, token: u64, handle: u64, off: u64, val: u64) -> i32 {
+    with_bar(owner, token, handle, |region| {
+        if !sized_access_ok(region, off, 8) {
+            return -22;
+        }
+        // SAFETY: aligned, bounds-checked against the mapped region length.
+        unsafe { region.write64(off, val) };
         0
     })
     .unwrap_or(-22)
@@ -2265,16 +2421,21 @@ pub fn module_spawn_poller(owner: u64, token: u64, callback: ModuleCallbackFn, c
 }
 
 fn module_net_tx_bridge(token: u64, frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
-    // The first module ABI advertises no offloads. Receiving non-plain metadata
-    // would mean the net registry and module contract drifted.
-    if meta != narf_net::TxMeta::plain() {
-        return Err(());
-    }
     let (owner, cap, callback) = {
         let g = DEVICE_CTXS.lock();
         let ctx = g.iter().find(|ctx| ctx.token == token).ok_or(())?;
         let iface = ctx.net_iface.as_ref().ok_or(())?;
         (ctx.owner, ctx.cap, iface.tx_callback)
+    };
+    // Only a meta-aware callback can honour offload requests; for the plain
+    // callbacks the interface advertises none, so non-plain metadata would
+    // mean the net registry and module contract drifted.
+    let callback = match callback {
+        ModuleTxCallback::WithMeta(f, _) => {
+            ModuleTxCallback::WithMeta(f, pack_module_tx_meta(&meta))
+        }
+        other if meta == narf_net::TxMeta::plain() => other,
+        _ => return Err(()),
     };
     if cap.invoke(DeviceOp(|| ())).is_err() {
         return Err(());
@@ -2389,6 +2550,56 @@ fn module_netif_register_inner(
         tx_callback,
     });
     Ok(ifindex)
+}
+
+/// Switch this module interface's transmit callback to a
+/// [`ModuleTxMetaFn`], so frames reach the module with their offload
+/// requests. `-ENODEV` / `-EINVAL` for a foreign device or ifindex.
+pub fn module_netif_set_tx_meta_callback(
+    owner: u64,
+    token: u64,
+    ifindex: u32,
+    callback: ModuleTxMetaFn,
+) -> i32 {
+    let mut g = DEVICE_CTXS.lock();
+    let Some(ctx) = g.iter_mut().find(|c| c.owner == owner && c.token == token) else {
+        return -19;
+    };
+    if ctx.cap.invoke(DeviceOp(|| ())).is_err() {
+        return -19;
+    }
+    match ctx.net_iface.as_mut().filter(|i| i.ifindex == ifindex) {
+        Some(iface) => {
+            iface.tx_callback = ModuleTxCallback::WithMeta(callback, 0);
+            0
+        }
+        None => -22,
+    }
+}
+
+/// Whether this module interface transmits through a [`ModuleTxMetaFn`].
+pub fn module_netif_tx_meta(owner: u64, token: u64, ifindex: u32) -> bool {
+    DEVICE_CTXS
+        .lock()
+        .iter()
+        .find(|c| c.owner == owner && c.token == token)
+        .and_then(|c| c.net_iface.as_ref())
+        .is_some_and(|i| {
+            i.ifindex == ifindex && matches!(i.tx_callback, ModuleTxCallback::WithMeta(..))
+        })
+}
+
+/// The PCI function and live device authority behind a module probe token,
+/// for kernel-side services the module asks to act on its device (the PCI
+/// bus PM layer of `narf_pci_pm_*`). `None` for a foreign or retired token.
+pub fn module_pci_device(owner: u64, token: u64) -> Option<(BusDevice, Cap<BusDeviceCap, Write>)> {
+    let (device, cap) = {
+        let g = DEVICE_CTXS.lock();
+        let ctx = g.iter().find(|c| c.owner == owner && c.token == token)?;
+        (ctx.device, ctx.cap)
+    };
+    cap.invoke(DeviceOp(|| ())).ok()?;
+    Some((device, cap))
 }
 
 /// The name of the netdev module `owner` registered on device `token`, if
@@ -3035,6 +3246,7 @@ pub fn __reset_for_test() {
     MODULE_THUNKS.lock().clear();
     INTERNED_NAMES.lock().clear();
     REMOVE_FNS.lock().clear();
+    SHUTDOWN_FNS.lock().clear();
     BOUND.lock().clear();
     MONITOR_TOKENS.lock().clear();
 }

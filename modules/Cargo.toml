@@ -40,11 +40,24 @@ narf-crypto       = { path = "../crypto" }
 narf-wireless     = { path = "../wireless" }
 # `narf_usb_netif_*`: USB Wi-Fi station interfaces.
 narf-net          = { path = "../net" }
+# The module netdev datapath (`kabi_data*.rs`): kernel TX pools and the
+# registry adapter's frame rings.
+narf-io           = { path = "../io" }
+narf-ipc          = { path = "../ipc" }
+# `narf_pci_pm_*`: a module PCI driver's `dev_pm_ops` behind the PCI bus
+# PM layer (`narf_power::pci_pm`).
+narf-power        = { path = "../power" }
 # `modules/e2e/rtw88`: the USB module match table the rtw88 `.ko` fills.
 narf-drivers-usb  = { path = "../drivers/usb" }
 # `narf_smbios_read`: the firmware SMBIOS table, for drivers whose board data
 # is keyed on an OEM structure (ath11k's type-0xF8 BDF variant).
 narf-firmware-smbios = { path = "../firmware/smbios" }
+# Control plane (`kabi_ctl.rs`, aqc1xx.ko): a module's hwmon devices
+# (`narf_hwmon_*`), its function's Devicetree node (`narf_pci_of_node_props`)
+# and its oneshot INTx line (`narf_pci_intx_*`).
+narf-drivers-hwmon = { path = "../drivers/hwmon" }
+narf-firmware-fdt = { path = "../firmware/fdt" }
+narf-interrupts   = { path = "../interrupts" }
 
 [lints]
 workspace = true

@@ -97,9 +97,13 @@ pub mod ip_output;
 pub mod ipv4;
 pub mod ipv6;
 pub mod ipv6_stack;
+pub mod macsec;
 pub mod mqtt;
 pub mod napi;
 pub mod native_emission;
+pub mod netdev_genl;
+pub mod netdev_notifier;
+pub mod netdev_printk;
 pub mod netfilter;
 pub mod netlink_audit;
 pub mod netlink_diag;
@@ -127,7 +131,9 @@ pub mod raw_sock;
 pub mod readiness;
 pub mod resolv_conf;
 pub mod route;
+pub mod rps;
 pub mod rss;
+pub mod rx_core;
 // The scaling harness reads the slab counters, so it follows the feature
 // that pulls `narf-memory` in rather than `cfg(test)`.
 #[cfg(feature = "kernel-test")]
@@ -144,6 +150,7 @@ pub mod tls_x509;
 pub mod txq;
 pub mod udp_gso;
 pub mod udp_sock;
+pub mod vlan;
 pub mod watchdog;
 pub mod wireguard;
 pub mod ws;
@@ -162,6 +169,8 @@ mod e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod errno_linux_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod fanout_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod ip_fragment_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ip_output_tests;
@@ -169,6 +178,10 @@ mod ip_output_tests;
 mod ipv6_e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod protocol_coverage_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod rps_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod rx_meta_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tcp_e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -184,7 +197,11 @@ mod txpool_queue_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod udp_gso_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod vlan_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod watchdog_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod xdp_tests;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -242,6 +259,10 @@ pub struct Frame {
     /// The sending connection's share of its device-queue bytes
     /// (`skb->destructor = tcp_wfree`): returned when the frame is destroyed.
     tx_charge: Option<txq::TxCharge>,
+    /// The sender's transmit-timestamp request (`SKBTX_HW_TSTAMP` /
+    /// `SKBTX_SW_TSTAMP`), which lives as long as this frame or a driver's
+    /// reference to it ([`raw_sock::TxTstamp`]).
+    tx_tstamp: Option<alloc::sync::Arc<raw_sock::TxTstamp>>,
 }
 
 // `Frame` carries a `DmaBuffer` whose backing storage is referenced
@@ -275,6 +296,7 @@ impl Frame {
             tx_meta: TxMeta::plain(),
             rx_meta: RxMeta::default(),
             tx_charge: None,
+            tx_tstamp: None,
         }
     }
 
@@ -307,6 +329,7 @@ impl Frame {
             tx_meta: TxMeta::plain(),
             rx_meta: RxMeta::default(),
             tx_charge: None,
+            tx_tstamp: None,
         }
     }
 
@@ -314,6 +337,29 @@ impl Frame {
     #[inline]
     pub fn set_tx_charge(&mut self, charge: txq::TxCharge) {
         self.tx_charge = Some(charge);
+    }
+
+    /// Attach the sender's transmit-timestamp request (the packet socket
+    /// layer does, `sock_tx_timestamp`).
+    #[inline]
+    pub fn set_tx_tstamp(&mut self, tstamp: alloc::sync::Arc<raw_sock::TxTstamp>) {
+        self.tx_tstamp = Some(tstamp);
+    }
+
+    /// The frame's transmit-timestamp request, if its sender made one. A
+    /// driver that delivers the hardware timestamp after it has freed the
+    /// frame keeps a clone (Linux `skb_get` for the timestamp) or calls
+    /// [`raw_sock::TxTstamp::keep`].
+    #[inline]
+    pub fn tx_tstamp(&self) -> Option<&alloc::sync::Arc<raw_sock::TxTstamp>> {
+        self.tx_tstamp.as_ref()
+    }
+
+    /// `skb_tx_timestamp`: call where the Linux driver does, just before
+    /// the frame goes to the hardware ([`raw_sock::skb_tx_timestamp`]).
+    #[inline]
+    pub fn skb_tx_timestamp(&self) {
+        raw_sock::skb_tx_timestamp(self);
     }
 
     #[inline]
@@ -560,6 +606,19 @@ pub trait Interface: Send + Sync {
     /// the boot CPU with no dedicated vector (the single-queue case).
     fn queue_affinity(&self, _q: u16) -> crate::rss::QueueAffinity {
         crate::rss::QueueAffinity::default()
+    }
+    /// RX queue `q`'s own consumer half (Linux: one NAPI context per
+    /// vector, each skb tagged by `skb_record_rx_queue`). A consumer that
+    /// takes it receives queue `q`'s frames, each with [`Frame::queue`] =
+    /// `q`, and those frames no longer go to [`Interface::rx_ring`]; every
+    /// queue whose ring was not taken keeps publishing on `rx_ring`, so its
+    /// consumers are unchanged. `None` — the default — when the device has
+    /// no per-queue publication or `q` is not one of its RX queues.
+    fn rx_queue_ring(
+        &self,
+        _q: u16,
+    ) -> Option<&IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>> {
+        None
     }
 }
 
@@ -1259,6 +1318,77 @@ pub struct RxMeta {
     /// Flow hash the device (RSS) or software computed over the 4-tuple, for
     /// queue steering. 0 = none provided.
     pub rx_hash: u32,
+    /// What `rx_hash` covers: the type Linux drivers pass to
+    /// `skb_set_hash(skb, hash, type)`. Only [`RxHashType::L4`] sets
+    /// `skb->l4_hash`.
+    pub rx_hash_type: RxHashType,
+    /// The driver's own `CHECKSUM_UNNECESSARY` verdict: `Some(level)` is
+    /// `skb->ip_summed = CHECKSUM_UNNECESSARY` with `skb->csum_level =
+    /// level`, as `__skb_incr_checksum_unnecessary` leaves them (level 0:
+    /// one checksum verified; each further level one more). `None`: the
+    /// driver set no level, and [`RxMeta::csum_unnecessary`] follows
+    /// `csum_l4` (the usual Linux mapping: `CHECKSUM_UNNECESSARY` when the
+    /// TCP/UDP checksum verified).
+    pub csum_level: Option<u8>,
+}
+
+/// Linux `enum pkt_hash_types`: the coverage of a receive hash
+/// (`skb_set_hash`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum RxHashType {
+    /// `PKT_HASH_TYPE_NONE`: a hash of unknown coverage.
+    #[default]
+    None,
+    /// `PKT_HASH_TYPE_L2`.
+    L2,
+    /// `PKT_HASH_TYPE_L3`.
+    L3,
+    /// `PKT_HASH_TYPE_L4`: over the 4-tuple (`skb->l4_hash = 1`).
+    L4,
+}
+
+/// `SKB_MAX_CSUM_LEVEL`.
+pub const SKB_MAX_CSUM_LEVEL: u8 = 3;
+
+/// `VLAN_VID_MASK`.
+pub const VLAN_VID_MASK: u16 = 0x0fff;
+
+impl RxMeta {
+    /// `skb_csum_unnecessary`: `ip_summed == CHECKSUM_UNNECESSARY`, so the
+    /// stack skips the transport checksum. The IPv4 header checksum is
+    /// verified in software regardless (`ip_rcv_core`).
+    pub fn csum_unnecessary(&self) -> bool {
+        self.csum_level.is_some() || self.csum_l4
+    }
+
+    /// `__skb_incr_checksum_unnecessary`: `CHECKSUM_NONE` becomes
+    /// `CHECKSUM_UNNECESSARY` level 0; an existing level goes up by one,
+    /// to at most `SKB_MAX_CSUM_LEVEL`.
+    pub fn incr_checksum_unnecessary(&mut self) {
+        self.csum_level = Some(match self.csum_level {
+            None => 0,
+            Some(l) if l < SKB_MAX_CSUM_LEVEL => l + 1,
+            Some(l) => l,
+        });
+    }
+
+    /// `skb->l4_hash`.
+    pub fn l4_hash(&self) -> bool {
+        self.rx_hash_type == RxHashType::L4
+    }
+}
+
+/// Insert a stripped 802.1Q tag back after the MAC addresses
+/// (`vlan_insert_tag` with `ETH_P_8021Q`): what a receive entry that
+/// takes bytes only needs for a frame whose tag the hardware stripped.
+pub fn vlan_reinsert(bytes: &[u8], tci: u16) -> Vec<u8> {
+    let mut v = Vec::with_capacity(bytes.len() + 4);
+    let split = bytes.len().min(12);
+    v.extend_from_slice(&bytes[..split]);
+    v.extend_from_slice(&0x8100u16.to_be_bytes());
+    v.extend_from_slice(&tci.to_be_bytes());
+    v.extend_from_slice(&bytes[split..]);
+    v
 }
 
 /// Capabilities of the frame-ring offload path, not just the underlying silicon.

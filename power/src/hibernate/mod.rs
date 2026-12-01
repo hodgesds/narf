@@ -198,6 +198,14 @@ fn snapshot_and_write(
     tpm: Option<&TpmAnchor>,
 ) -> Result<(), HibernateError> {
     let mut prealloc = snapshot::preallocate().map_err(HibernateError::Snapshot)?;
+    // `platform_begin` (`acpi_hibernation_begin`): with the ACPI platform
+    // ops (HIBERNATION_PLATFORM), S4 is the ACPI target from the freeze
+    // until `platform_end` after the thaw.
+    let mode = crate::system::default_hibernation_mode();
+    let platform = mode == crate::system::HibernationMode::Platform;
+    let acpi = platform.then(|| {
+        crate::acpi_device_pm::AcpiPmTransition::begin(crate::acpi_device_pm::ACPI_STATE_S4)
+    });
     if !device_pm::freeze_all_devices().ok() {
         device_pm::set_hibernate_recovering(true);
         let _ = device_pm::thaw_all_devices();
@@ -281,6 +289,8 @@ fn snapshot_and_write(
     // Thaw for the write. amdgpu and the like stay frozen while not
     // recovering, as Linux's thaw leaves them.
     let _ = device_pm::thaw_all_devices();
+    // `platform_end`: the image is written with the target back at S0.
+    drop(acpi);
     // The image is written on the boot CPU alone; the others stay stopped
     // until the power-down.
     if let Err(e) = write_image(file, tpm, &prealloc, &record) {
@@ -290,12 +300,33 @@ fn snapshot_and_write(
         return Err(e);
     }
     drop(prealloc);
-    if !device_pm::poweroff_all_devices().ok() {
-        secondary.restart();
-        recover_after_thaw();
-        return Err(HibernateError::Devices);
+    // `power_down()`. HIBERNATION_SHUTDOWN is `kernel_power_off`: the thawed
+    // devices get their shutdown callbacks (`device_shutdown`), never
+    // their poweroff ones. HIBERNATION_PLATFORM's `hibernation_platform_enter`
+    // runs `dpm_suspend_start(PMSG_HIBERNATE)` first; a busy device rolls the
+    // hibernation back (`-EBUSY`), any other failure resumes the devices
+    // (`dpm_resume_end(PMSG_RESTORE)`) and falls through to the shutdown
+    // power-off, since the image on disk is valid.
+    if crate::system::hibernation_runs_poweroff(mode) {
+        // hibernation_platform_enter: `hibernation_ops->begin` again.
+        let _acpi =
+            crate::acpi_device_pm::AcpiPmTransition::begin(crate::acpi_device_pm::ACPI_STATE_S4);
+        let report = device_pm::poweroff_all_devices();
+        if !report.ok() {
+            if report
+                .outcomes
+                .iter()
+                .any(|o| o.result == Err(device_pm::DeviceSuspendError::Busy))
+            {
+                secondary.restart();
+                recover_after_thaw();
+                return Err(HibernateError::Devices);
+            }
+            let _ = device_pm::restore_all_devices();
+            crate::system::hibernation_power_down(crate::system::HibernationMode::Shutdown)
+        }
     }
-    crate::system::hibernation_power_down(crate::system::default_hibernation_mode())
+    crate::system::hibernation_power_down(mode)
 }
 
 /// The secondary CPUs a hibernation or a resume stopped

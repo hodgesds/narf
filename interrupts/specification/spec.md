@@ -236,7 +236,62 @@ pub fn vector::alloc() -> Result<u8, VectorError>;
 pub fn vector::alloc_block(n: u8) -> Result<u8, VectorError>;
 pub fn vector::alloc_block_aligned(n: u8, align: u8) -> Result<u8, VectorError>;
 pub fn vector::free(vector: u8) -> Result<(), VectorError>;
+
+/// Linux `irq_update_affinity_hint`: `desc->affinity_hint` per allocated
+/// vector, a `u64` CPU mask (CPU n = bit n). `NoVector` (-EINVAL) for a
+/// vector nobody allocated; `vector::free` drops the hint.
+pub fn affinity::irq_update_affinity_hint(vector: u8, mask: Option<u64>)
+    -> Result<(), affinity::AffinityError>;
+pub fn affinity::affinity_hint(vector: u8) -> Option<u64>;
+pub enum affinity::AffinityError { NoVector, NotSettable, NoOnlineCpu, Chip }
+/// The MSI chip's irq_set_affinity for one vector, installed by whoever
+/// programmed its message (narf_bus::msix for every MSI-X entry).
+pub struct affinity::Retarget { kind: &'static str,
+    retarget: fn(cookie: u64, vector: u8, cpu: usize) -> bool, cookie: u64 }
+pub fn affinity::set_retarget(vector: u8, r: Retarget, cpu: usize);
+pub fn affinity::clear_retarget(vector: u8);
+pub fn affinity::irq_set_affinity(vector: u8, mask: u64) -> Result<(), AffinityError>;
+pub fn affinity::irq_set_affinity_and_hint(vector: u8, mask: Option<u64>) -> Result<(), AffinityError>;
+pub fn affinity::irq_set_affinity_hint(vector: u8, mask: Option<u64>) -> Result<(), AffinityError>;
+pub fn affinity::irq_get_affinity(vector: u8) -> u64;        // u64::MAX = default
+pub fn affinity::irq_effective_cpu(vector: u8) -> Option<usize>;
+pub fn its_core::cmd_movi(devid: u32, event: u32, icid: u16) -> Cmd;
+pub unsafe fn aarch64::its::move_event(device_id: u32, event_id: u32, cpu: usize) -> Result<(), ItsError>;
+pub fn aarch64::gic::gicr_phys(cpu_index: u32) -> u64;
 ```
+
+A hint only records the driver's preference, as Linux's does
+(`irq_update_affinity_hint`). `irq_set_affinity` is `__irq_set_affinity(irq,
+mask, false)`: `-EINVAL` for a free vector, one without a `Retarget` chip
+(`!irq_can_set_affinity`) or a mask with no online CPU; otherwise the chip
+moves the vector to the first online CPU of the mask (Linux's vector matrix
+picks the least-loaded one), `-EIO` if it cannot, and the mask becomes the
+affinity. `irq_set_affinity_and_hint` (and the deprecated
+`irq_set_affinity_hint`) records the hint and applies a non-`None` mask,
+ignoring its result as `__irq_apply_affinity_hint` does. `vector::free`
+drops the descriptor (hint, affinity, chip). The MSI-X chip
+(`narf_bus::msix`) rewrites the entry's x2APIC destination on x86_64
+(entry masked around the write) and issues ITS `MOVI` + `SYNC` on aarch64;
+the first move to an AP brings that CPU's redistributor up for LPIs (shared
+property table, own pending table) and maps collection `cpu` to it (MAPC,
+INVALL, SYNC). There is no `/proc/irq` directory to drive it from user
+space.
+
+`of_irq::pci_intx(blob, domain, bus, devfn, pin) -> Option<OfIrq>` is
+Linux `of_irq_parse_pci` + `of_irq_parse_raw` for a root-bus function (the
+caller swizzles a function behind bridges to its root port): the host
+bridge's `interrupt-map` is entered with `<bus << 16 | devfn << 8, 0, 0>` and
+`<pin>` under `interrupt-map-mask`, and every further nexus (a node with
+`#interrupt-cells` and `interrupt-map` but no `interrupt-controller`; its
+`#address-cells` defaulting to 2, a parent's to 0) is followed, at most 8
+hops, to the controller; `OfIrq { controller, args, count }`.
+`of_irq::is_gic(blob, phandle)` checks the controller's compatible,
+`of_irq::gic_spi(&OfIrq) -> Option<(intid, level)>` decodes a GIC SPI
+specifier (flags 1 edge, 4 level). `oneshot::Line::bind_spi_trigger(intid,
+level, ..)` binds an edge or level SPI (a masked edge SPI stays pending);
+`oneshot::Line::bind_exclusive_polarity(gsi, active_low, ..)` binds a level
+IOAPIC GSI with the firmware's polarity (`bind_spi` / `bind_exclusive` keep
+level / active-low).
 
 SPI contract (aarch64). `configure_spi` disables the INTID, clears its
 pending state, sets priority 0xA0, programs `GICD_ICFGR` (edge/level),

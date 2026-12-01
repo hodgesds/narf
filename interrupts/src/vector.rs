@@ -216,6 +216,11 @@ pub fn free(vector: u8) -> Result<(), VectorError> {
         return Err(VectorError::OutOfRange);
     }
     let (w, bit) = split(vector);
+    if USED[w].load(Ordering::Acquire) & bit != 0 {
+        // The affinity hint goes with the descriptor, before a new owner
+        // can allocate the vector.
+        crate::affinity::forget(vector);
+    }
     let prev = USED[w].fetch_and(!bit, Ordering::AcqRel);
     if prev & bit == 0 {
         Err(VectorError::AlreadyFree)

@@ -1531,6 +1531,9 @@ pub fn init_per_task_state() {
         crate::proc_ipc_limit_write,
     );
     narf_filesystem::procfs::net::install_namespace_resolver(proc_net_namespace);
+    // `queues/rx-<n>/rps_*` and `net.core.rps_sock_flow_entries`; same
+    // reasoning as the UTS hooks above.
+    crate::rps_files::install();
     narf_filesystem::procfs::net::register_table("net/unix", crate::socket::proc_sockets::render_unix);
     // `/proc/narf/tasks`: scheduler tasks `/proc` does not list, and what
     // they still hold (see `narf_tasks_report`).

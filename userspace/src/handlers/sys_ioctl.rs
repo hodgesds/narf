@@ -89,6 +89,8 @@ impl narf_filesystem::RemoteMm for GrabbedMm {
 
 struct DeviceIoctlContext {
     nonblocking: bool,
+    /// The descriptor's access mode allows writing (`FMODE_WRITE`).
+    writable: bool,
     /// Non-zero once the driver asked for an interruptible restart
     /// ([`narf_filesystem::IoctlContext::restart_after`]): the
     /// `CLOCK_MONOTONIC` re-poll deadline of the park.
@@ -202,6 +204,12 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
 
     fn nonblocking(&self) -> bool {
         self.nonblocking
+    }
+    fn writable(&self) -> bool {
+        self.writable
+    }
+    fn capable(&self, cap: u32) -> bool {
+        capable(cap)
     }
     fn file(
         &self,
@@ -2020,6 +2028,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
 
     let ioctl_context = DeviceIoctlContext {
         nonblocking: status_flags & crate::fd::O_NONBLOCK != 0,
+        writable: status_flags & crate::fd::O_ACCMODE != crate::fd::O_RDONLY,
         restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
     };
     let ioctl_result = poll_blocking(ops.ioctl_user(cmd, arg as u64, &ioctl_context))
@@ -2477,6 +2486,7 @@ mod pin_tests {
                 }
                 let context = DeviceIoctlContext {
                     nonblocking: false,
+                    writable: true,
                     restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
                 };
                 let pins = context

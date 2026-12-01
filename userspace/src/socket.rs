@@ -2070,6 +2070,8 @@ impl SocketFile {
         if snd.is_some() || rcv.is_some() {
             let _ = narf_net::tcp::core::set_buffer_limits(id, snd, rcv);
         }
+        // `sk->sk_priority`: every segment's `skb->priority`.
+        let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
     }
 
     pub fn new(domain: u16, kind: u32) -> Arc<Self> {
@@ -2476,8 +2478,8 @@ impl SocketFile {
                     if let Ok(tests) = driver.diagnostics(false) {
                         info[184..188].copy_from_slice(&(tests.len() as u32).to_ne_bytes());
                     }
-                    if let Ok(regs) = driver.registers() {
-                        info[192..196].copy_from_slice(&((regs.len() * 4) as u32).to_ne_bytes());
+                    if let Ok(len) = driver.registers_len() {
+                        info[192..196].copy_from_slice(&len.to_ne_bytes());
                     }
                     if let Ok((_, len)) = driver.nvm_info() {
                         info[188..192].copy_from_slice(&len.to_ne_bytes());
@@ -4273,27 +4275,24 @@ impl FileOps for SocketFile {
                 // SAFETY: fixed-size hwtstamp_config is copied before validation.
                 unsafe { crate::handlers::copy_from_user(&mut c, ptr) }
                     .map_err(|_| FsError::BadAddress)?;
-                let flags = i32::from_ne_bytes(c[..4].try_into().unwrap());
-                let tx = i32::from_ne_bytes(c[4..8].try_into().unwrap());
-                let rx = i32::from_ne_bytes(c[8..12].try_into().unwrap());
-                if flags != 0 || !(0..=1).contains(&tx) || !(0..=15).contains(&rx) {
-                    return Err(FsError::InvalidPath);
-                }
-                let config = narf_net::nic::TimestampConfig {
-                    tx: tx == 1,
-                    rx: rx != 0,
+                // `dev_set_hwtstamp`: validation and the driver's coercion
+                // live in `narf_net::nic::hwtstamp_set`.
+                let request = narf_net::nic::HwTstampConfig {
+                    flags: u32::from_ne_bytes(c[..4].try_into().unwrap()),
+                    tx_type: u32::from_ne_bytes(c[4..8].try_into().unwrap()),
+                    rx_filter: u32::from_ne_bytes(c[8..12].try_into().unwrap()),
                 };
-                narf_net::nic::with_control(name, |d| d.timestamps(config))
-                    .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?;
-                config
+                narf_net::nic::hwtstamp_set(name, request)
+                    .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?
             } else {
-                narf_net::nic::with_control(name, |d| d.timestamp_config())
+                narf_net::nic::hwtstamp_get(name)
                     .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?
             };
             let mut out = [0u8; 12];
-            out[4..8].copy_from_slice(&i32::from(config.tx).to_ne_bytes());
-            out[8..12].copy_from_slice(&i32::from(config.rx).to_ne_bytes());
-            // SAFETY: write back the effective filter (ALL on hardware RX).
+            out[0..4].copy_from_slice(&config.flags.to_ne_bytes());
+            out[4..8].copy_from_slice(&config.tx_type.to_ne_bytes());
+            out[8..12].copy_from_slice(&config.rx_filter.to_ne_bytes());
+            // SAFETY: write back the configuration the driver applied.
             unsafe { crate::handlers::copy_to_user(ptr, &out) }.map_err(|_| FsError::BadAddress)?;
             return Ok(0);
         }
@@ -7180,6 +7179,10 @@ impl SocketFile {
                 }
                 let dest_portid = self.ensure_netlink_portid();
                 let sent = buf.len() as u64;
+                // `IFLA_XDP_FD` names a program fd of this task.
+                narf_net::bypass::xdp_dev::install_prog_fd_resolver(
+                    crate::handlers::xdp_prog_fd_resolver,
+                );
                 let admin = self.netlink_admin.lock().clone();
                 let mut msgs = match narf_net::netlink_route::build_replies_with_options_in(
                     self.net_ns_id(),
@@ -8123,6 +8126,11 @@ impl SocketFile {
                 return SocketOpResult::Err(SockError::InvalidArg);
             }
         }
+        // The connection `IP_TOS` re-prioritises, looked up before taking
+        // `options` (state before options, as above).
+        let tos_tcb = (level == IPPROTO_IP && name == IP_TOS)
+            .then(|| self.kernel_tcb_id())
+            .flatten();
         let mut opts = self.options.lock();
         match (level, name) {
             (SOL_SOCKET, SO_REUSEADDR) => match read_u32(value) {
@@ -8167,7 +8175,9 @@ impl SocketFile {
                     Ok(v) => v,
                     Err(e) => return SocketOpResult::Err(e),
                 };
-                if flags & !0x5d != 0 || self.domain != AF_PACKET {
+                // TX_HARDWARE | TX_SOFTWARE | RX_HARDWARE | RX_SOFTWARE |
+                // SOFTWARE | RAW_HARDWARE | OPT_TX_SWHW.
+                if flags & !0x405f != 0 || self.domain != AF_PACKET {
                     return SocketOpResult::Err(SockError::NotSupported);
                 }
                 opts.timestamping_flags = flags;
@@ -8491,6 +8501,14 @@ impl SocketFile {
                     let mut tos = (v as u32) & 0xFF;
                     if self.kind == SOCK_STREAM {
                         tos = (tos & !0x3) | (opts.ip_tos & 0x3);
+                    }
+                    // `__ip_sock_set_tos`: a changed TOS also sets
+                    // `sk->sk_priority = rt_tos2priority(tos)`.
+                    if opts.ip_tos != tos {
+                        opts.ext.priority = narf_net::txq::rt_tos2priority(tos as u8);
+                        if let Some(id) = tos_tcb {
+                            let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
+                        }
                     }
                     opts.ip_tos = tos;
                     SocketOpResult::Ok(0)
@@ -10364,9 +10382,9 @@ impl SocketFile {
                         let is_loopback = (ip >> 24) == 127;
                         if !is_loopback {
                             let ip_bytes = ip.to_be_bytes();
-                            let (syn_retries, oif) = {
+                            let (syn_retries, oif, priority) = {
                                 let o = self.options.lock();
-                                (o.tcp_syncnt as u8, o.bindtodevice_index)
+                                (o.tcp_syncnt as u8, o.bindtodevice_index, o.ext.priority)
                             };
                             // `tcp_v4_connect`: a bound socket keeps its
                             // address and port (`inet_saddr`, `inet_num`).
@@ -10386,6 +10404,7 @@ impl SocketFile {
                                     .filter(|a| *a != [0; 4]),
                                 local_port: bound.map_or(0, |(_, p)| p),
                                 oif,
+                                priority,
                             };
                             // `tcp_v4_connect` sends the SYN and returns; the
                             // handshake is waited for (or not) by the caller.

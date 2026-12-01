@@ -522,6 +522,34 @@ data longer than the buffer is `-EINVAL`, and a response for another report
 ID `-EINVAL`. I2C timeouts are `ETIMEDOUT`; every other bus failure is
 `EIO` (`HidIoError` has no `EREMOTEIO`/`EAGAIN`/`EBUSY`/`EPROTO`).
 
+### 3.11 hwmon registration (`narf_drivers_hwmon::registry`)
+
+`register_device(Arc<dyn HwmonDevice>) -> HwmonId` is Linux
+`hwmon_device_register_with_info`: the device takes the lowest free id
+(`hwmon_ida`), which is the `N` of `/sys/class/hwmon/hwmon<N>`.
+`hwmon_device_register_with_info(RegisteredSensor, dev)` also records the
+name / description snapshot under that id. The sysfs bridge
+(`sysfs_bridge::populate_hwmon_class`, Stage::Late) publishes every device
+registered before it; from then on `register_device` publishes the node
+itself, so a device probed later (a hot-plugged or late-bound PCI function)
+appears at once. `unregister_device(HwmonId) -> bool` is
+`hwmon_device_unregister`: the device and its snapshot leave the registry,
+the node is removed, the id is free for the next registration; `false` for
+an unknown id. A driver whose Linux counterpart uses
+`devm_hwmon_device_register_with_info` calls it from its remove path.
+`devices()` keeps registration order; `devices_with_ids()` pairs each with
+its id. Each published node emits Linux's `device_add` / `device_del`
+uevents: KOBJ_ADD once its attributes exist (bridge population or late
+registration), KOBJ_REMOVE before `unregister_device` removes it
+(`SUBSYSTEM=hwmon`, `DEVPATH=/class/hwmon/hwmon<N>`). The thermal hand-off
+(`cooling::register_hwmon_cooling_devices`, Stage::Late) registers every
+controllable fan as a `narf_power::thermal::CoolingDevice`; a device
+registered after it hands its fans over at registration, and
+`unregister_device` takes them back (`unregister_cooling_device`, Linux
+`thermal_cooling_device_unregister`). Not modelled: `hwmon_notify_event`
+(KOBJ_CHANGE `NAME=<attr>`) and the OF thermal zones of
+`hwmon_thermal_register_sensors`.
+
 ## 4. ABI versioning
 
 Modelled directly on `userspace/syscall.rs`'s syscall versioning

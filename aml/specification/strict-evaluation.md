@@ -21,7 +21,11 @@ and a void helper statement are valid; using a void method as a data object,
 predicate, Store source or returned expression fails `NoReturnValue`.
 They resolve exact objects and single-NameSeg
 scope walks; no global suffix fallback can supply an unrelated object.
-Data objects support integers, strings, buffers and bounded packages.
+Data objects support integers, strings, buffers and bounded packages. A
+package element naming a PowerResource, Device, Processor or ThermalZone is
+an object reference (ACPICA `ACPI_TYPE_LOCAL_REFERENCE`, as in `_PRW` and
+`_PRx` power-resource lists) and is returned as that object's absolute path
+in a `Value::String`, never evaluated; other names keep their value.
 Ordinary methods support integer arithmetic/bit operations, Store, Return,
 If/Else, While/Break/Continue, locals/arguments, nested method calls and checked
 plain Fields. Helpers share the outer execution budget and propagate errors

@@ -101,6 +101,10 @@ pub const IFLA_ADDRESS: u16 = 1;
 pub const IFLA_BROADCAST: u16 = 2;
 pub const IFLA_IFNAME: u16 = 3;
 pub const IFLA_MTU: u16 = 4;
+pub const IFLA_LINK: u16 = 5;
+pub const IFLA_PROTINFO: u16 = 12;
+pub const IFLA_MAP: u16 = 14;
+pub const IFLA_LINKINFO: u16 = 18;
 pub const IFLA_QDISC: u16 = 6;
 pub const IFLA_TXQLEN: u16 = 13;
 pub const IFLA_OPERSTATE: u16 = 16;
@@ -108,6 +112,16 @@ pub const IFLA_LINKMODE: u16 = 17;
 pub const IFLA_STATS64: u16 = 23;
 pub const IFLA_GROUP: u16 = 27;
 pub const IFLA_CARRIER: u16 = 33;
+/// `IFLA_XDP` and its nested `IFLA_XDP_*`.
+pub const IFLA_XDP: u16 = 43;
+pub const IFLA_XDP_FD: u16 = 1;
+pub const IFLA_XDP_ATTACHED: u16 = 2;
+pub const IFLA_XDP_FLAGS: u16 = 3;
+pub const IFLA_XDP_PROG_ID: u16 = 4;
+pub const IFLA_XDP_DRV_PROG_ID: u16 = 5;
+pub const IFLA_XDP_SKB_PROG_ID: u16 = 6;
+pub const IFLA_XDP_HW_PROG_ID: u16 = 7;
+pub const IFLA_XDP_EXPECTED_FD: u16 = 8;
 pub const IF_OPER_UP: u8 = 6;
 pub const IF_OPER_DOWN: u8 = 2;
 
@@ -167,6 +181,13 @@ pub const TCA_TAPRIO_SCHED_ENTRY_INTERVAL: u16 = 4;
 pub const TCA_TAPRIO_TC_ENTRY_INDEX: u16 = 1;
 pub const TCA_TAPRIO_TC_ENTRY_MAX_SDU: u16 = 2;
 pub const TCA_TAPRIO_TC_ENTRY_FP: u16 = 3;
+pub const TCA_MQPRIO_MODE: u16 = 1;
+pub const TCA_MQPRIO_SHAPER: u16 = 2;
+pub const TCA_MQPRIO_MIN_RATE64: u16 = 3;
+pub const TCA_MQPRIO_MAX_RATE64: u16 = 4;
+pub const TCA_MQPRIO_TC_ENTRY: u16 = 5;
+pub const TCA_MQPRIO_TC_ENTRY_INDEX: u16 = 1;
+pub const TCA_MQPRIO_TC_ENTRY_FP: u16 = 2;
 pub const TC_FP_EXPRESS: u32 = 1;
 pub const TC_FP_PREEMPTIBLE: u32 = 2;
 
@@ -306,6 +327,9 @@ struct LinkInfo {
     link_mode: u8,
     netdev_group: u32,
     stats: Option<crate::iface::IfaceCounterSnapshot>,
+    /// The device's link kind (`dev->rtnl_link_ops->kind`), for the dump's
+    /// kind filter.
+    kind: Option<&'static str>,
 }
 
 fn link_stats64(stats: Option<&crate::iface::IfaceCounterSnapshot>) -> Vec<u8> {
@@ -387,8 +411,109 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32) -> Vec<u8> {
     push_rtattr(&mut body, IFLA_GROUP, &link.netdev_group.to_ne_bytes());
     push_rtattr(&mut body, IFLA_CARRIER, &[u8::from(link.carrier)]);
     push_rtattr(&mut body, IFLA_STATS64, &link_stats64(link.stats.as_ref()));
+    // `rtnl_fill_link_ifindex` + `rtnl_link_fill` for a device of a link
+    // kind (MACsec): IFLA_LINK and IFLA_LINKINFO.
+    body.extend_from_slice(&link_ops::fill_link(&link.name, link.ifindex));
+    push_rtattr(&mut body, IFLA_XDP, &rtnl_xdp_fill(&link.name));
 
     frame_message(RTM_NEWLINK, NLM_F_MULTI, seq, pid, &body)
+}
+
+/// `rtnl_xdp_fill`: the per-mode program ids present (`rtnl_xdp_report_one`
+/// for SKB, DRV, HW, in that order), `IFLA_XDP_ATTACHED`, and
+/// `IFLA_XDP_PROG_ID` unless several modes hold programs.
+pub(crate) fn rtnl_xdp_fill(iface: &str) -> Vec<u8> {
+    let (mode, ids) = crate::bypass::classifier::rtnl_xdp_attached(iface);
+    let mut nest = Vec::new();
+    let mut prog_id = 0u32;
+    for (id, attr) in [
+        (ids[0], IFLA_XDP_SKB_PROG_ID),
+        (ids[1], IFLA_XDP_DRV_PROG_ID),
+        (ids[2], IFLA_XDP_HW_PROG_ID),
+    ] {
+        if id != 0 {
+            prog_id = id;
+            push_rtattr(&mut nest, attr, &id.to_ne_bytes());
+        }
+    }
+    push_rtattr(&mut nest, IFLA_XDP_ATTACHED, &[mode]);
+    if prog_id != 0 && mode != crate::bypass::classifier::XDP_ATTACHED_MULTI {
+        push_rtattr(&mut nest, IFLA_XDP_PROG_ID, &prog_id.to_ne_bytes());
+    }
+    nest
+}
+
+/// `do_setlink`'s `IFLA_XDP` arm: `IFLA_XDP_ATTACHED` / `IFLA_XDP_PROG_ID`
+/// are read-only (`-EINVAL`); `IFLA_XDP_FLAGS` must stay within
+/// `XDP_FLAGS_MASK` with at most one mode bit (`-EINVAL`); with
+/// `IFLA_XDP_FD`, `XDP_FLAGS_REPLACE` needs `IFLA_XDP_EXPECTED_FD`
+/// (`-EINVAL`), and `dev_change_xdp_fd` attaches (fd ≥ 0) or detaches.
+pub(crate) fn setlink_xdp(iface: &str, nest: &[u8]) -> Result<(), i32> {
+    const ERANGE: i32 = 34;
+    use crate::bypass::classifier::{XDP_FLAGS_MASK, XDP_FLAGS_MODES, XDP_FLAGS_REPLACE};
+    let mut fd = None;
+    let mut expected = None;
+    let mut flags = 0u32;
+    let mut read_only = false;
+    let mut flags_attr = None;
+    for_each_nla(nest, |kind, payload| {
+        let word = || -> Result<[u8; 4], i32> {
+            // ifla_xdp_policy (NLA_S32 / NLA_U32): shorter is -ERANGE.
+            payload
+                .get(..4)
+                .and_then(|b| b.try_into().ok())
+                .ok_or(ERANGE)
+        };
+        match kind {
+            IFLA_XDP_FD => fd = Some(i32::from_ne_bytes(word()?)),
+            IFLA_XDP_EXPECTED_FD => expected = Some(i32::from_ne_bytes(word()?)),
+            IFLA_XDP_FLAGS => flags_attr = Some(u32::from_ne_bytes(word()?)),
+            IFLA_XDP_ATTACHED => {
+                if payload.is_empty() {
+                    return Err(ERANGE);
+                }
+                read_only = true;
+            }
+            IFLA_XDP_PROG_ID => {
+                word()?;
+                read_only = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    if read_only {
+        return Err(EINVAL);
+    }
+    if let Some(f) = flags_attr {
+        if f & !XDP_FLAGS_MASK != 0 || (f & XDP_FLAGS_MODES).count_ones() > 1 {
+            return Err(EINVAL);
+        }
+        flags = f;
+    }
+    let Some(fd) = fd else {
+        return Ok(());
+    };
+    let mut expected_fd = -1;
+    if flags & XDP_FLAGS_REPLACE != 0 {
+        expected_fd = expected.ok_or(EINVAL)?;
+    }
+    // dev_change_xdp_fd.
+    let new = if fd >= 0 {
+        Some(crate::bypass::xdp_dev::resolve_prog_fd(fd).map_err(|e| -e)?)
+    } else {
+        None
+    };
+    let old = if expected_fd >= 0 {
+        Some(crate::bypass::xdp_dev::resolve_prog_fd(expected_fd).map_err(|e| -e)?)
+    } else {
+        None
+    };
+    crate::bypass::xdp_dev::dev_change_xdp_fd(iface, new, old, flags).map_err(|e| match e {
+        crate::bypass::classifier::ClassifyError::Attach { errno, .. }
+        | crate::bypass::classifier::ClassifyError::Device(errno) => errno.abs(),
+        _ => EINVAL,
+    })
 }
 
 fn clear_multipart(message: &mut [u8]) {
@@ -661,7 +786,65 @@ fn build_newqdisc(ifindex: u32, seq: u32, pid: u32) -> Vec<u8> {
     build_qdisc_msg(ifindex, 0, TC_H_ROOT, b"noqueue\0", None, seq, pid)
 }
 
+/// `mqprio_dump`: `TCA_OPTIONS` is the `struct tc_mqprio_qopt` followed by
+/// MODE / SHAPER (when set), the MIN/MAX_RATE64 nests (when set) and the
+/// 16 TC entries.
+fn mqprio_options(m: &crate::nic::Mqprio) -> Vec<u8> {
+    use crate::nic::{
+        TC_MQPRIO_F_MAX_RATE, TC_MQPRIO_F_MIN_RATE, TC_MQPRIO_F_MODE, TC_MQPRIO_F_SHAPER,
+    };
+    let mut opts = alloc::vec![0u8; 84];
+    opts[0] = m.num_tc;
+    opts[1..17].copy_from_slice(&m.prio_tc_map);
+    opts[17] = m.hw;
+    for tc in 0..16 {
+        opts[18 + tc * 2..20 + tc * 2].copy_from_slice(&m.count[tc].to_ne_bytes());
+        opts[50 + tc * 2..52 + tc * 2].copy_from_slice(&m.offset[tc].to_ne_bytes());
+    }
+    if m.flags & TC_MQPRIO_F_MODE != 0 {
+        push_rtattr(&mut opts, TCA_MQPRIO_MODE, &m.mode.to_ne_bytes());
+    }
+    if m.flags & TC_MQPRIO_F_SHAPER != 0 {
+        push_rtattr(&mut opts, TCA_MQPRIO_SHAPER, &m.shaper.to_ne_bytes());
+    }
+    for (flag, kind, rates) in [
+        (TC_MQPRIO_F_MIN_RATE, TCA_MQPRIO_MIN_RATE64, &m.min_rate),
+        (TC_MQPRIO_F_MAX_RATE, TCA_MQPRIO_MAX_RATE64, &m.max_rate),
+    ] {
+        if m.flags & flag != 0 {
+            let mut nest = Vec::new();
+            for rate in rates.iter().take(usize::from(m.num_tc)) {
+                push_rtattr(&mut nest, kind, &rate.to_ne_bytes());
+            }
+            push_rtattr(&mut opts, kind, &nest);
+        }
+    }
+    for tc in 0..16u32 {
+        let mut entry = Vec::new();
+        push_rtattr(&mut entry, TCA_MQPRIO_TC_ENTRY_INDEX, &tc.to_ne_bytes());
+        let fp = if m.preemptible_tcs & (1 << tc) != 0 {
+            TC_FP_PREEMPTIBLE
+        } else {
+            TC_FP_EXPRESS
+        };
+        push_rtattr(&mut entry, TCA_MQPRIO_TC_ENTRY_FP, &fp.to_ne_bytes());
+        push_rtattr(&mut opts, TCA_MQPRIO_TC_ENTRY | 0x8000, &entry);
+    }
+    opts
+}
+
 fn build_qdisc_messages(link: &LinkInfo, seq: u32, pid: u32) -> Vec<Vec<u8>> {
+    if let Some((m, handle)) = crate::iface::mqprio(&link.name) {
+        return alloc::vec![build_qdisc_msg(
+            link.ifindex,
+            handle,
+            TC_H_ROOT,
+            b"mqprio\0",
+            Some(&mqprio_options(&m)),
+            seq,
+            pid,
+        )];
+    }
     let Ok(sched) = crate::nic::with_control(&link.name, |nic| nic.traffic_schedule()) else {
         return alloc::vec![build_newqdisc(link.ifindex, seq, pid)];
     };
@@ -858,6 +1041,7 @@ fn enumerate_in(net_ns_id: u64) -> (Vec<LinkInfo>, Vec<AddrInfo>) {
             link_mode: 0,
             netdev_group: 0,
             stats: Some(lo.stats),
+            kind: None,
         });
         for (addr, prefix_len) in lo.ipv4 {
             addrs.push(AddrInfo {
@@ -891,6 +1075,7 @@ fn push_initial_loopback(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut 
         stats: crate::iface::snapshot_counters_in(net_ns_id)
             .into_iter()
             .find(|stats| stats.name == "lo"),
+        kind: None,
     });
     addrs.push(AddrInfo {
         ifindex: 1,
@@ -932,6 +1117,7 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
             link_mode: nic.link_mode,
             netdev_group: nic.netdev_group,
             stats: Some(nic.stats.clone()),
+            kind: link_ops::ops_of(&nic.name).map(|ops| ops.kind),
         });
         let configured = crate::iface::get_addrs(&nic.name);
         for (address, prefix_len) in &configured {
@@ -988,6 +1174,7 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
             link_mode: 0,
             netdev_group: 0,
             stats: None,
+            kind: None,
         });
     }
 }
@@ -1414,6 +1601,25 @@ fn for_each_nla(raw: &[u8], mut f: impl FnMut(u16, &[u8]) -> Result<(), i32>) ->
     Ok(())
 }
 
+/// `for_each_nla` collecting borrowed `(type, payload)` pairs.
+fn nla_list(raw: &[u8]) -> Result<Vec<(u16, &[u8])>, i32> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        if offset + 4 > raw.len() {
+            return Err(EINVAL);
+        }
+        let len = usize::from(u16::from_ne_bytes([raw[offset], raw[offset + 1]]));
+        let kind = u16::from_ne_bytes([raw[offset + 2], raw[offset + 3]]) & 0x3FFF;
+        if len < 4 || offset + len > raw.len() {
+            return Err(EINVAL);
+        }
+        out.push((kind, &raw[offset + 4..offset + len]));
+        offset = offset.saturating_add(rta_align(len));
+    }
+    Ok(out)
+}
+
 fn queue_from_tcmsg(parent: u32, handle: u32) -> Result<u8, i32> {
     let q = if parent != TC_H_ROOT && (parent & 0xFFFF) >= 1 {
         (parent & 0xFFFF) - 1
@@ -1645,6 +1851,175 @@ fn parse_taprio_options(
     })
 }
 
+/// Linux `mqprio_init` option handling (`mqprio_parse_opt`,
+/// `mqprio_validate_qopt`, `mqprio_parse_nlattr`, `mqprio_parse_tc_entry`)
+/// for an offloaded (`hw`) root qdisc. NARF has no software mqprio (no
+/// netdev TC → txq mapping), so `hw == 0` is -EOPNOTSUPP once the Linux
+/// validation passed.
+fn parse_mqprio(opt: &[u8]) -> Result<crate::nic::Mqprio, i32> {
+    use crate::nic::{
+        Mqprio, TC_MQPRIO_F_MAX_RATE, TC_MQPRIO_F_MIN_RATE, TC_MQPRIO_F_MODE, TC_MQPRIO_F_SHAPER,
+        TC_MQPRIO_HW_OFFLOAD_TCS, TC_MQPRIO_SHAPER_BW_RATE,
+    };
+    // `nla_len(opt) < sizeof(*qopt)`.
+    if opt.len() < 82 {
+        return Err(EINVAL);
+    }
+    let mut m = Mqprio {
+        num_tc: opt[0],
+        // `qopt->hw` is clamped to TC_MQPRIO_HW_OFFLOAD_MAX.
+        hw: opt[17].min(TC_MQPRIO_HW_OFFLOAD_TCS),
+        ..Mqprio::default()
+    };
+    m.prio_tc_map.copy_from_slice(&opt[1..17]);
+    for tc in 0..16 {
+        m.count[tc] = u16::from_ne_bytes([opt[18 + tc * 2], opt[19 + tc * 2]]);
+        m.offset[tc] = u16::from_ne_bytes([opt[50 + tc * 2], opt[51 + tc * 2]]);
+    }
+    if m.num_tc > 16 || m.prio_tc_map.iter().any(|tc| *tc >= m.num_tc) {
+        return Err(EINVAL);
+    }
+    let attrs = opt.get(84..).unwrap_or(&[]);
+    if attrs.len() >= 4 && m.hw == 0 {
+        return Err(EINVAL);
+    }
+    if m.hw == 0 {
+        return Err(EOPNOTSUPP);
+    }
+    let mut tb: [Option<&[u8]>; 6] = [None; 6];
+    let mut entries = Vec::new();
+    if attrs.len() >= 4 {
+        for (kind, payload) in nla_list(attrs)? {
+            match kind {
+                TCA_MQPRIO_TC_ENTRY => entries.push(payload),
+                1..=4 => tb[usize::from(kind)] = Some(payload),
+                _ => {}
+            }
+        }
+    }
+    let u16_attr = |p: &[u8]| -> Result<u16, i32> {
+        Ok(u16::from_ne_bytes(
+            p.get(..2).ok_or(EINVAL)?.try_into().map_err(|_| EINVAL)?,
+        ))
+    };
+    if let Some(p) = tb[usize::from(TCA_MQPRIO_MODE)] {
+        m.flags |= TC_MQPRIO_F_MODE;
+        m.mode = u16_attr(p)?;
+    }
+    if let Some(p) = tb[usize::from(TCA_MQPRIO_SHAPER)] {
+        m.flags |= TC_MQPRIO_F_SHAPER;
+        m.shaper = u16_attr(p)?;
+    }
+    for (kind, flag) in [
+        (TCA_MQPRIO_MIN_RATE64, TC_MQPRIO_F_MIN_RATE),
+        (TCA_MQPRIO_MAX_RATE64, TC_MQPRIO_F_MAX_RATE),
+    ] {
+        let Some(nest) = tb[usize::from(kind)] else {
+            continue;
+        };
+        if m.shaper != TC_MQPRIO_SHAPER_BW_RATE {
+            return Err(EINVAL);
+        }
+        let mut i = 0usize;
+        for_each_nla(nest, |k, p| {
+            if k != kind || p.len() != 8 {
+                return Err(EINVAL);
+            }
+            if i < usize::from(m.num_tc) {
+                let rate = u64::from_ne_bytes(p.try_into().map_err(|_| EINVAL)?);
+                if kind == TCA_MQPRIO_MIN_RATE64 {
+                    m.min_rate[i] = rate;
+                } else {
+                    m.max_rate[i] = rate;
+                }
+                i += 1;
+            }
+            Ok(())
+        })?;
+        m.flags |= flag;
+    }
+    let mut seen = 0u32;
+    for entry in entries {
+        let mut index = None;
+        let mut fp = None;
+        for_each_nla(entry, |k, p| {
+            let v = u32::from_ne_bytes(p.try_into().map_err(|_| EINVAL)?);
+            match k {
+                TCA_MQPRIO_TC_ENTRY_INDEX if v < 16 => index = Some(v),
+                TCA_MQPRIO_TC_ENTRY_FP if matches!(v, TC_FP_EXPRESS | TC_FP_PREEMPTIBLE) => {
+                    fp = Some(v)
+                }
+                TCA_MQPRIO_TC_ENTRY_INDEX | TCA_MQPRIO_TC_ENTRY_FP => return Err(EINVAL),
+                _ => {}
+            }
+            Ok(())
+        })?;
+        let tc = index.ok_or(EINVAL)?;
+        if seen & (1 << tc) != 0 {
+            return Err(EINVAL);
+        }
+        seen |= 1 << tc;
+        match fp {
+            Some(TC_FP_PREEMPTIBLE) => m.preemptible_tcs |= 1 << tc,
+            Some(_) => m.preemptible_tcs &= !(1 << tc),
+            None => {}
+        }
+    }
+    Ok(m)
+}
+
+/// Linux `mqprio_init` + `mqprio_enable_offload` (RTM_NEWQDISC) and
+/// `mqprio_destroy` + `mqprio_disable_offload` (RTM_DELQDISC) for the root
+/// `mqprio` qdisc.
+fn apply_mqprio(
+    msg_type: u16,
+    request: &[u8],
+    handle: u32,
+    parent: u32,
+    target: &str,
+) -> Result<(), i32> {
+    use crate::nic::{Mqprio, TC_MQPRIO_MODE_CHANNEL, TC_MQPRIO_MODE_DCB, TC_MQPRIO_SHAPER_DCB};
+    if msg_type == RTM_DELQDISC {
+        if crate::iface::mqprio(target).is_none() {
+            return Err(ENOENT);
+        }
+        let _ = crate::nic::with_control(target, |nic| nic.setup_tc_mqprio(&mut Mqprio::default()));
+        crate::iface::set_mqprio(target, None);
+        return Ok(());
+    }
+    if parent != TC_H_ROOT {
+        return Err(EOPNOTSUPP);
+    }
+    let options = find_attr(request, 20, TCA_OPTIONS).ok_or(EINVAL)?;
+    let qdisc = parse_mqprio(options)?;
+    let mut offload = qdisc;
+    match qdisc.mode {
+        TC_MQPRIO_MODE_DCB => {
+            if qdisc.shaper != TC_MQPRIO_SHAPER_DCB {
+                return Err(EINVAL);
+            }
+            offload.flags = 0;
+            offload.min_rate = [0; 16];
+            offload.max_rate = [0; 16];
+        }
+        TC_MQPRIO_MODE_CHANNEL => {}
+        _ => return Err(EINVAL),
+    }
+    crate::nic::with_control(target, |nic| nic.setup_tc_mqprio(&mut offload))?;
+    // Keep the qdisc's own mode/shaper/rates for the dump and the driver's
+    // queue layout / `hw` (`priv->hw_offload = mqprio.qopt.hw`).
+    let stored = Mqprio {
+        hw: offload.hw,
+        count: offload.count,
+        offset: offload.offset,
+        ..qdisc
+    };
+    crate::iface::set_mqprio(
+        target,
+        Some((stored, if handle != 0 { handle } else { 0x8001_0000 })),
+    );
+    Ok(())
+}
 fn apply_qdisc_mutation(
     request: &[u8],
     msg_type: u16,
@@ -1663,6 +2038,16 @@ fn apply_qdisc_mutation(
     let admin = authority.for_iface(&iface_name)?;
     let target = admin.iface_name();
     let kind = find_attr(request, 20, TCA_KIND).map(|raw| raw.strip_suffix(&[0]).unwrap_or(raw));
+    // The root mqprio qdisc: its own kind, or a kind-less delete of the
+    // root while it is installed.
+    if kind == Some(b"mqprio")
+        || (msg_type == RTM_DELQDISC
+            && kind.is_none()
+            && parent == TC_H_ROOT
+            && crate::iface::mqprio(target).is_some())
+    {
+        return apply_mqprio(msg_type, request, handle, parent, target);
+    }
     let mut sched = crate::nic::with_control(target, |nic| nic.traffic_schedule())?;
 
     if msg_type == RTM_DELQDISC {
@@ -1952,7 +2337,7 @@ fn resolve_link(
     msg_type: u16,
     flags: u16,
     net_ns_id: u64,
-) -> Result<alloc::string::String, i32> {
+) -> Result<Option<alloc::string::String>, i32> {
     let ifindex = i32::from_ne_bytes(request[20..24].try_into().map_err(|_| EINVAL)?);
     let requested_name = find_attr(request, 16, IFLA_IFNAME)
         .and_then(|raw| core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok());
@@ -1982,13 +2367,94 @@ fn resolve_link(
                     return Err(EOPNOTSUPP);
                 }
             }
-            Ok(name)
+            Ok(Some(name))
         }
         // SETLINK, or NEWLINK without NLM_F_CREATE: the device does not exist.
         None if msg_type == RTM_SETLINK || flags & NLM_F_CREATE == 0 => Err(ENODEV),
-        // NEWLINK create: NARF registers no `rtnl_link_ops` kinds, which is
-        // `__rtnl_newlink`'s "Unknown device type" -EOPNOTSUPP.
-        None => Err(EOPNOTSUPP),
+        // NEWLINK create (`rtnl_newlink_create` with the request's kind).
+        None => Ok(None),
+    }
+}
+
+/// `rtnl_newlink` for a request whose device does not exist yet:
+/// `IFLA_MAP` / `IFLA_PROTINFO` are -EOPNOTSUPP, an unknown kind is
+/// "Unknown device type" -EOPNOTSUPP; the kind's `newlink` creates the
+/// device (CAP_NET_ADMIN only: a delegated handle names an existing
+/// interface), then `rtnl_configure_link` applies the header's flags.
+fn rtnl_newlink_create(
+    request: &[u8],
+    ops: Option<&'static link_ops::RtnlLinkOps>,
+    req: &link_ops::LinkReq<'_>,
+    data: Option<&[u8]>,
+    authority: &MutationAuthority<'_>,
+    msg: &mut Option<&'static str>,
+) -> Result<(), i32> {
+    // IFLA_PROTINFO (12), IFLA_MAP (14).
+    if find_attr(request, 16, 12).is_some() || find_attr(request, 16, 14).is_some() {
+        return Err(EOPNOTSUPP);
+    }
+    let Some(ops) = ops else {
+        *msg = Some("Unknown device type");
+        return Err(EOPNOTSUPP);
+    };
+    if !authority.net_admin {
+        return Err(EPERM);
+    }
+    let _ = link_ops::take_extack();
+    let name = (ops.newlink)(req, data).inspect_err(|_| {
+        *msg = link_ops::take_extack();
+    })?;
+    // rtnl_configure_link: `rtnl_dev_combine_flags` (ifi_change == 0 is ~0).
+    let flags = u32::from_ne_bytes(request[24..28].try_into().map_err(|_| EINVAL)?);
+    let change = u32::from_ne_bytes(request[28..32].try_into().map_err(|_| EINVAL)?);
+    let up = if change == 0 {
+        flags & IFF_UP != 0
+    } else {
+        flags & change & IFF_UP != 0
+    };
+    if (flags != 0 || change != 0) && up {
+        let configured = crate::stack::kernel_admin(&name)
+            .ok_or(ENODEV)
+            .and_then(|admin| admin.set_link(true).map_err(admin_errno));
+        if let Err(e) = configured {
+            if let Some(dellink) = ops.dellink {
+                let _ = dellink(&name);
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// `rtnl_dellink`: the device by index, else by `IFLA_IFNAME`; its kind's
+/// `dellink` (`rtnl_delete_link`: -EOPNOTSUPP for a device of no kind).
+fn rtnl_dellink(request: &[u8], authority: &MutationAuthority<'_>) -> Result<(), i32> {
+    if request.len() < NLMSG_HDRLEN + 16 {
+        return Err(EINVAL);
+    }
+    let ifindex = i32::from_ne_bytes(request[20..24].try_into().map_err(|_| EINVAL)?);
+    let requested_name = find_attr(request, 16, IFLA_IFNAME)
+        .and_then(|raw| core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok());
+    let net_ns_id = authority.net_ns_id;
+    let dev = if ifindex > 0 {
+        iface_name_for_index_in(net_ns_id, ifindex as u32)
+    } else {
+        requested_name.and_then(|name| {
+            ifindex_for_name_in(net_ns_id, name).map(|_| alloc::string::String::from(name))
+        })
+    };
+    match dev {
+        Some(dev) => {
+            authority.for_iface(&dev)?;
+            let dellink = link_ops::ops_of(&dev)
+                .and_then(|ops| ops.dellink)
+                .ok_or(EOPNOTSUPP)?;
+            dellink(&dev)
+        }
+        None if ifindex > 0 || requested_name.is_some() => Err(ENODEV),
+        // LINUX-GAP: `rtnl_group_dellink`.
+        None if find_attr(request, 16, IFLA_GROUP).is_some() => Err(EOPNOTSUPP),
+        None => Err(EINVAL),
     }
 }
 
@@ -2074,11 +2540,51 @@ fn apply_mutation(
             if request.len() < NLMSG_HDRLEN + 16 {
                 return Err(EINVAL);
             }
-            let iface_name = resolve_link(request, hdr.msg_type, hdr.flags, authority.net_ns_id)?;
+            // `rtnl_newlink`: IFLA_LINKINFO's kind, its IFLA_INFO_DATA policy
+            // and `validate` run before the device is looked up.
+            let (kind, info_data) = match find_attr(request, 16, link_ops::IFLA_LINKINFO) {
+                Some(raw) if hdr.msg_type == RTM_NEWLINK => link_ops::parse_linkinfo(raw)?,
+                _ => (None, None),
+            };
+            let ops = kind.and_then(link_ops::rtnl_link_ops_get);
+            let req = link_ops::LinkReq {
+                ifname: find_attr(request, 16, IFLA_IFNAME).and_then(|raw| {
+                    core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok()
+                }),
+                link: find_attr(request, 16, link_ops::IFLA_LINK)
+                    .and_then(|raw| <[u8; 4]>::try_from(raw.get(..4)?).ok())
+                    .map(u32::from_ne_bytes),
+                address: find_attr(request, 16, IFLA_ADDRESS)
+                    .and_then(|raw| <[u8; 6]>::try_from(raw).ok()),
+                net_ns_id: authority.net_ns_id,
+                address_raw: find_attr(request, 16, IFLA_ADDRESS),
+                mtu: find_attr(request, 16, IFLA_MTU)
+                    .and_then(|raw| <[u8; 4]>::try_from(raw.get(..4)?).ok())
+                    .map(u32::from_ne_bytes),
+            };
+            if let Some(ops) = ops {
+                let _ = link_ops::take_extack();
+                (ops.validate)(&req, info_data).inspect_err(|_| {
+                    *msg = link_ops::take_extack();
+                })?;
+            }
+            let Some(iface_name) =
+                resolve_link(request, hdr.msg_type, hdr.flags, authority.net_ns_id)?
+            else {
+                return rtnl_newlink_create(request, ops, &req, info_data, authority, msg);
+            };
             if let Some(net_ns_id) = authority.own_loopback(&iface_name)? {
                 return change_own_loopback_link(request, net_ns_id);
             }
             let admin = authority.for_iface(&iface_name)?;
+            // `rtnl_changelink`: IFLA_INFO_DATA goes to the device's own kind.
+            if let Some(data) = info_data {
+                let changelink = ops
+                    .filter(|ops| (ops.owns)(&iface_name))
+                    .and_then(|ops| ops.changelink)
+                    .ok_or(EOPNOTSUPP)?;
+                changelink(&iface_name, Some(data))?;
+            }
             let flags = u32::from_ne_bytes(request[24..28].try_into().map_err(|_| EINVAL)?);
             let change = u32::from_ne_bytes(request[28..32].try_into().map_err(|_| EINVAL)?);
             if change & IFF_UP != 0 {
@@ -2099,6 +2605,9 @@ fn apply_mutation(
                 admin
                     .set_mac(mac.try_into().map_err(|_| EINVAL)?)
                     .map_err(link_admin_errno)?;
+            }
+            if let Some(xdp) = find_attr(request, 16, IFLA_XDP) {
+                setlink_xdp(admin.iface_name(), xdp)?;
             }
             Ok(())
         }
@@ -2552,7 +3061,7 @@ fn apply_mutation(
             }
         }
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
-        RTM_DELLINK => Err(EOPNOTSUPP),
+        RTM_DELLINK => rtnl_dellink(request, authority),
         _ => Err(EOPNOTSUPP),
     }
 }
@@ -2873,6 +3382,8 @@ pub fn successful_mutation_notifications_in(
 
 #[path = "netlink_route/dump.rs"]
 mod dump;
+#[path = "netlink_route/link_ops.rs"]
+pub mod link_ops;
 
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "netlink_route/tests.rs"]

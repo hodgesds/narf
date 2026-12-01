@@ -1979,6 +1979,10 @@ impl narf_power::system_pm::AsyncSystemPm for GraphicsSystemPm {
                 SystemSleepState::S3 => prepare_graphics_suspend().await,
                 SystemSleepState::S0Idle => prepare_graphics_idle().await,
                 SystemSleepState::S4 => prepare_graphics_hibernate().await?,
+                // Power-off: power is lost as in S4. No coordinator prepares
+                // async system PM for S5 (kernel_power_off runs
+                // device_shutdown), so this arm only keeps the match total.
+                SystemSleepState::S5 => prepare_graphics_hibernate().await?,
             }
             Ok::<(), narf_power::device_pm::DevicePmError>(())
         })

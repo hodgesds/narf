@@ -68,7 +68,28 @@ impl DmaDevice {
                default_pool: Option<Arc<CoherentPool>>) -> Self;
     pub fn coherence(&self) -> DmaCoherence;
     pub fn pool(&self) -> Option<&Arc<CoherentPool>>;
+    /// `*dev->dma_mask` / `dev->coherent_dma_mask`: all-ones from
+    /// `coherent()` / `new()`; `with_pci_default_masks` sets both to
+    /// `DMA_BIT_MASK(32)` (`pci_setup_device`).
+    pub fn dma_mask(&self) -> u64;
+    pub fn coherent_dma_mask(&self) -> u64;
+    pub fn with_pci_default_masks(self) -> Self;
+    /// `dma_supported`: any mask behind an IOMMU domain; for the direct
+    /// mapping a mask of 32 bits or more, or one covering the DMA zone
+    /// (24 bits on x86_64, 32 on aarch64).
+    pub fn dma_supported(&self, mask: u64) -> bool;
+    /// `dma_set_mask` / `dma_set_coherent_mask` / `dma_set_mask_and_coherent`:
+    /// `Err(MaskUnsupported)` (Linux -EIO), mask unchanged, for an
+    /// unsupported mask; the coherent mask follows only a successful
+    /// streaming one.
+    pub fn dma_set_mask(&mut self, mask: u64) -> Result<(), IoError>;
+    pub fn dma_set_coherent_mask(&mut self, mask: u64) -> Result<(), IoError>;
+    pub fn dma_set_mask_and_coherent(&mut self, mask: u64) -> Result<(), IoError>;
 }
+pub const fn dma_bit_mask(n: u32) -> u64;              // DMA_BIT_MASK(n)
+/// `dma_alloc_coherent(dev, …)` under the device's coherent mask.
+pub fn dma_alloc_coherent(dev: &DmaDevice, len: usize, domain: DomainId)
+    -> Result<DmaBuffer, IoError>;
 /// `dma_alloc_coherent(dev, …)`: pool → `__dma_alloc_from_coherent`
 /// (zeroed, naturally aligned power-of-two page run, `<= dma_mask`);
 /// Coherent without pool → exactly `alloc_coherent_masked`; NonCoherent
@@ -86,7 +107,7 @@ impl DmaBuffer {
     pub fn sync_for_cpu(&self, offset: usize, len: usize, dir: DmaDirection);
 }
 pub enum DmaDirection { Bidirectional, ToDevice, FromDevice }
-pub enum IoError { /* … */ NoCoherentPool, PoolRejected }
+pub enum IoError { /* … */ NoCoherentPool, PoolRejected, MaskUnsupported }
 
 /// Bounded recycler for one hardware RX or TX queue. Construct, `prepare`,
 /// and `prefill` it before the queue is made live. `try_acquire` and

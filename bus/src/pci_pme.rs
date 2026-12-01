@@ -150,6 +150,119 @@ pub fn arm(
     cap.invoke(Arm(device, state))?
 }
 
+/// The PM capability's PMC and PMCSR words (Linux
+/// `pci_read_config_word(dev, dev->pm_cap + PCI_PM_PMC / PCI_PM_CTRL)`).
+/// `Pci(CapNotPresent)` without a PM capability (`!dev->pm_cap`);
+/// `Unavailable` for a malformed capability or an all-ones PMCSR (the
+/// function no longer responds, Linux `PCI_POSSIBLE_ERROR(pmcsr)`).
+pub fn registers(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Result<Pm, PmeError> {
+    struct Query<'a>(&'a BusDevice);
+    impl CapOp<BusDeviceCap, Write> for Query<'_> {
+        type Output = Result<Pm, PmeError>;
+        fn execute(self, _: &Cap<BusDeviceCap, Write>) -> Result<Self::Output, CapError> {
+            Ok(read(self.0).map(|(cfg, off, _)| {
+                // SAFETY: `read` validated both words of the PM capability.
+                let (pmc, pmcsr) = unsafe { (cfg_read16(cfg, off - 2), cfg_read16(cfg, off)) };
+                Pm { pmc, pmcsr }
+            }))
+        }
+    }
+    cap.invoke(Query(device))?
+}
+
+/// PMC and PMCSR as read by [`registers`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Pm {
+    pub pmc: u16,
+    pub pmcsr: u16,
+}
+
+impl Pm {
+    /// `PCI_PM_CAP_PME_MASK >> 11`: bit0 = D0 … bit4 = D3cold.
+    pub const fn pme_support(self) -> u8 {
+        ((self.pmc >> 11) & 0x1f) as u8
+    }
+    /// `PCI_PM_CAP_D1`.
+    pub const fn d1_support(self) -> bool {
+        self.pmc & (1 << 9) != 0
+    }
+    /// `PCI_PM_CAP_D2`.
+    pub const fn d2_support(self) -> bool {
+        self.pmc & (1 << 10) != 0
+    }
+}
+
+/// Write PMCSR verbatim (Linux `pci_write_config_word(dev, dev->pm_cap +
+/// PCI_PM_CTRL, pmcsr)`): the caller composes the PowerState, PME_En and
+/// the W1C PME_Status bit exactly as the PCI core does.
+pub fn write_pmcsr(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    pmcsr: u16,
+) -> Result<(), PmeError> {
+    struct Store<'a>(&'a BusDevice, u16);
+    impl CapOp<BusDeviceCap, Write> for Store<'_> {
+        type Output = Result<(), PmeError>;
+        fn execute(self, _: &Cap<BusDeviceCap, Write>) -> Result<Self::Output, CapError> {
+            let target = pcie_cfg_phys(self.0).and_then(|cfg| Ok((cfg, pmcsr_offset(self.0)?)));
+            let (cfg, off) = match target {
+                Ok((_, off)) if off > 0xfc => return Ok(Err(PmeError::Unavailable)),
+                Ok(target) => target,
+                Err(e) => return Ok(Err(e.into())),
+            };
+            // SAFETY: exact PMCSR of the discovered PM capability under the
+            // caller's current Write invocation.
+            unsafe { cfg_write16(cfg, off, self.1) };
+            Ok(Ok(()))
+        }
+    }
+    cap.invoke(Store(device, pmcsr))?
+}
+
+/// Linux `__pci_pme_active(dev, enable)`: nothing without PME support;
+/// otherwise PMCSR is rewritten with PME_Status acknowledged (W1C) and
+/// PME_En set or cleared, every other field preserved. Unlike [`arm`] it
+/// neither refuses an already-enabled source nor reads the enable back:
+/// these are the PCI core's own semantics, for the PCI PM layer.
+pub fn pme_active(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    enable: bool,
+) -> Result<(), PmeError> {
+    let pm = registers(cap, device)?;
+    if pm.pme_support() == 0 {
+        return Ok(());
+    }
+    let mut pmcsr = pm.pmcsr | PME_STATUS | PME_ENABLE;
+    if !enable {
+        pmcsr &= !PME_ENABLE;
+    }
+    write_pmcsr(cap, device, pmcsr)
+}
+
+/// The wake half of Linux `pci_pm_init` (`drivers/pci/pci.c`): a function
+/// whose PMC advertises PME from any state is made wakeup-capable
+/// (`device_set_wakeup_capable(&dev->dev, true)`, left disabled for user
+/// space to enable) and its PME generation is turned off
+/// (`pci_pme_active(dev, false)`). Returns whether PME is supported. A
+/// function without a usable PM capability is left alone (`Ok(false)`).
+pub fn pm_init(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Result<bool, PmeError> {
+    let pm = match registers(cap, device) {
+        Ok(pm) => pm,
+        Err(PmeError::Pci(PciError::CapNotPresent)) | Err(PmeError::Unavailable) => {
+            return Ok(false)
+        }
+        Err(e) => return Err(e),
+    };
+    if pm.pme_support() == 0 {
+        return Ok(false);
+    }
+    crate::wakeup::device_set_wakeup_capable(cap, device, true)
+        .map_err(|_| PmeError::Pci(PciError::AuthorityRevoked))?;
+    pme_active(cap, device, false)?;
+    Ok(true)
+}
+
 /// Read terminal PME_Status, then disable PME and acknowledge that status.
 /// The platform wake owner must retain its claim until this succeeds, even
 /// when suspend preparation fails. A status bit does not identify a packet.

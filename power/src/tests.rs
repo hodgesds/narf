@@ -583,6 +583,23 @@ fn smoke_power_hibernation_mode_follows_s4() -> TestResult {
 }
 kernel_test_in!("power/system", smoke_power_hibernation_mode_follows_s4);
 
+/// Linux `power_down()`: only `HIBERNATION_PLATFORM` runs the poweroff
+/// callbacks (`hibernation_platform_enter`); `HIBERNATION_SHUTDOWN` is
+/// `kernel_power_off` → `device_shutdown`.
+fn smoke_power_hibernation_shutdown_mode_skips_poweroff() -> TestResult {
+    use crate::system::{hibernation_runs_poweroff, HibernationMode};
+    if !hibernation_runs_poweroff(HibernationMode::Platform)
+        || hibernation_runs_poweroff(HibernationMode::Shutdown)
+    {
+        return TestResult::Fail("power_down's poweroff phase differs from Linux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/system",
+    smoke_power_hibernation_shutdown_mode_skips_poweroff
+);
+
 fn smoke_s3_enter_refuses_without_arm() -> TestResult {
     use crate::{suspend, Power};
     use narf_capabilities::{Cap, Invoke};

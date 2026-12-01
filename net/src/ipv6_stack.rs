@@ -122,6 +122,9 @@ struct FragBuf {
     /// the invoking packet quoted by the Time Exceeded error when
     /// this reassembly times out.
     invoking: Vec<u8>,
+    /// A queued fragment was not `CHECKSUM_UNNECESSARY`, so the
+    /// reassembled datagram is `CHECKSUM_NONE` (`inet_frag_reasm_finish`).
+    csum_none: bool,
 }
 
 /// A reassembly abandoned by the 60 s timeout whose sender is owed a
@@ -179,6 +182,37 @@ pub fn process_fragment_at(
     fragment_payload: &[u8],
     invoking_packet: &[u8],
 ) -> (Option<(u8, Vec<u8>)>, Vec<ExpiredReassembly>) {
+    let (done, expired) = process_fragment_csum_at(
+        now_ns,
+        src,
+        dst,
+        frag_hdr,
+        fragment_payload,
+        invoking_packet,
+        false,
+    );
+    (done.map(|(nh, body, _)| (nh, body)), expired)
+}
+
+/// A reassembly [`process_fragment_csum_at`] completed: the next header,
+/// the reassembled payload, and whether the datagram keeps
+/// `CHECKSUM_UNNECESSARY`.
+pub type ReassembledCsum = (u8, Vec<u8>, bool);
+
+/// [`process_fragment_at`] for a fragment whose skb is
+/// `CHECKSUM_UNNECESSARY` (`csum_unnecessary`). The completed reassembly
+/// also says whether it keeps `CHECKSUM_UNNECESSARY`: only when every
+/// fragment had it (`ip6_frag_reasm` → `inet_frag_reasm_finish`).
+#[doc(hidden)]
+pub fn process_fragment_csum_at(
+    now_ns: u64,
+    src: [u8; 16],
+    dst: [u8; 16],
+    frag_hdr: &[u8],
+    fragment_payload: &[u8],
+    invoking_packet: &[u8],
+    csum_unnecessary: bool,
+) -> (Option<ReassembledCsum>, Vec<ExpiredReassembly>) {
     if frag_hdr.len() < 8 {
         return (None, Vec::new());
     }
@@ -274,6 +308,7 @@ pub fn process_fragment_at(
         }
     }
     buf.pieces.push((frag_offset, fragment_payload.to_vec()));
+    buf.csum_none |= !csum_unnecessary;
     if !more {
         buf.total = Some(end);
     }
@@ -299,8 +334,9 @@ pub fn process_fragment_at(
         return (None, expired);
     }
     let nh = buf.nh;
+    let csum_unnecessary = !buf.csum_none;
     g.remove(&key);
-    (Some((nh, assembled)), expired)
+    (Some((nh, assembled, csum_unnecessary)), expired)
 }
 
 /// Addressing and L4 payload for an outbound IPv6 frame.
@@ -1599,6 +1635,21 @@ pub fn rx_frame(iface: &str, frame_after_eth: &[u8]) -> bool {
     rx_frame_l2(iface, frame_after_eth, L2Dst::Unknown)
 }
 
+/// [`rx_frame`] for a packet whose driver set `CHECKSUM_UNNECESSARY`
+/// (`csum_unnecessary`): `tcp_v6_rcv`, `udp6_csum_init` and `icmpv6_rcv`
+/// skip their checksum (`skb_csum_unnecessary`). A reassembled datagram
+/// skips it only when every fragment was `CHECKSUM_UNNECESSARY`
+/// (`inet_frag_reasm_finish`).
+pub fn rx_frame_csum(iface: &str, frame_after_eth: &[u8], csum_unnecessary: bool) -> bool {
+    rx_frame_l2_at_csum(
+        iface,
+        frame_after_eth,
+        L2Dst::Unknown,
+        narf_scheduler::narf_time::monotonic_ns(),
+        csum_unnecessary,
+    )
+}
+
 /// [`rx_frame`] with the link-layer destination class, for the
 /// RFC 4443 §2.4(e.4)/(e.5) suppression checks. Production callers
 /// classify the Ethernet destination MAC with [`L2Dst::from_mac`].
@@ -1616,6 +1667,16 @@ pub fn rx_frame_l2(iface: &str, frame_after_eth: &[u8], l2_dst: L2Dst) -> bool {
 /// deterministically.
 #[doc(hidden)]
 pub fn rx_frame_l2_at(iface: &str, frame_after_eth: &[u8], l2_dst: L2Dst, now_ns: u64) -> bool {
+    rx_frame_l2_at_csum(iface, frame_after_eth, l2_dst, now_ns, false)
+}
+
+fn rx_frame_l2_at_csum(
+    iface: &str,
+    frame_after_eth: &[u8],
+    l2_dst: L2Dst,
+    now_ns: u64,
+    csum_unnecessary: bool,
+) -> bool {
     let ip = match Ipv6Header::decode(frame_after_eth) {
         Ok(h) => h,
         Err(_) => return false,
@@ -1632,13 +1693,14 @@ pub fn rx_frame_l2_at(iface: &str, frame_after_eth: &[u8], l2_dst: L2Dst, now_ns
             return false;
         }
         let frag_payload = &payload[8..];
-        let (assembled, expired) = process_fragment_at(
+        let (assembled, expired) = process_fragment_csum_at(
             now_ns,
             ip.src_ip,
             ip.dst_ip,
             &payload[..8],
             frag_payload,
             frame_after_eth,
+            csum_unnecessary,
         );
         // #1727(c): Time Exceeded code 1 for each reassembly that
         // timed out (Linux `ip6_expire_frag_queue`). Each goes
@@ -1660,7 +1722,7 @@ pub fn rx_frame_l2_at(iface: &str, frame_after_eth: &[u8], l2_dst: L2Dst, now_ns
                 );
             }
         }
-        let (next_nh, body) = match assembled {
+        let (next_nh, body, reasm_csum_unnecessary) = match assembled {
             Some(t) => t,
             None => return true, // got the fragment, waiting for more
         };
@@ -1685,6 +1747,7 @@ pub fn rx_frame_l2_at(iface: &str, frame_after_eth: &[u8], l2_dst: L2Dst, now_ns
             Icmp6ErrorCtx {
                 invoking: &invoking,
                 l2_dst,
+                csum_unnecessary: reasm_csum_unnecessary,
             },
         );
     }
@@ -1703,7 +1766,11 @@ pub fn rx_frame_l2_at(iface: &str, frame_after_eth: &[u8], l2_dst: L2Dst, now_ns
         },
         l4.proto,
         &payload[l4.offset..],
-        Icmp6ErrorCtx { invoking, l2_dst },
+        Icmp6ErrorCtx {
+            invoking,
+            l2_dst,
+            csum_unnecessary,
+        },
     )
 }
 
@@ -1717,6 +1784,9 @@ pub fn rx_frame_l2_at(iface: &str, frame_after_eth: &[u8], l2_dst: L2Dst, now_ns
 struct Icmp6ErrorCtx<'a> {
     invoking: &'a [u8],
     l2_dst: L2Dst,
+    /// The driver set `CHECKSUM_UNNECESSARY` (never for a reassembled
+    /// datagram): the L4 handlers skip their checksum.
+    csum_unnecessary: bool,
 }
 
 fn dispatch_l4(
@@ -1728,19 +1798,26 @@ fn dispatch_l4(
     l4: &[u8],
     err_ctx: Icmp6ErrorCtx<'_>,
 ) -> bool {
+    let csum_unnecessary = err_ctx.csum_unnecessary;
     match proto {
-        NEXT_HEADER_ICMPV6 => handle_icmp6(iface, src_ip, dst_ip, meta.ttl, l4),
+        NEXT_HEADER_ICMPV6 => handle_icmp6(iface, src_ip, dst_ip, meta.ttl, l4, csum_unnecessary),
         NEXT_HEADER_UDP => handle_udp6(iface, src_ip, dst_ip, meta, l4, err_ctx),
-        NEXT_HEADER_TCP => handle_tcp6(iface, src_ip, dst_ip, l4),
+        NEXT_HEADER_TCP => handle_tcp6(iface, src_ip, dst_ip, l4, csum_unnecessary),
         _ => false,
     }
 }
 
-fn handle_tcp6(iface: &str, src_ip: [u8; 16], dst_ip: [u8; 16], segment: &[u8]) -> bool {
+fn handle_tcp6(
+    iface: &str,
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    segment: &[u8],
+    csum_unnecessary: bool,
+) -> bool {
     if segment.len() < crate::pkt_tcp::TCP_HDR_MIN {
         return true;
     }
-    if pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_TCP, segment) != 0 {
+    if !csum_unnecessary && pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_TCP, segment) != 0 {
         return true;
     }
     let net_ns_id = crate::iface::lookup(iface)
@@ -1771,7 +1848,12 @@ fn handle_udp6(
     }
     let datagram = &datagram[..length];
     // Unlike IPv4, a zero UDP checksum is forbidden for IPv6 (RFC 8200 §8.1).
-    if datagram[6..8] == [0, 0] || pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_UDP, datagram) != 0 {
+    // `udp6_csum_init`: `CHECKSUM_UNNECESSARY` skips the verification, not
+    // the zero-checksum refusal (`udp6_csum_zero_error` runs first).
+    if datagram[6..8] == [0, 0]
+        || (!err_ctx.csum_unnecessary
+            && pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_UDP, datagram) != 0)
+    {
         return true;
     }
     let src_port = u16::from_be_bytes([datagram[0], datagram[1]]);
@@ -1823,6 +1905,7 @@ fn handle_icmp6(
     dst_ip: [u8; 16],
     hop_limit: u8,
     body: &[u8],
+    csum_unnecessary: bool,
 ) -> bool {
     // Raw ICMPv6 sockets learn the ingress device and hop limit
     // (`inet6_iif(skb)`, `ipv6_hdr(skb)->hop_limit`).
@@ -1831,8 +1914,13 @@ fn handle_icmp6(
         Some(h) => h,
         None => return false,
     };
-    // Validate the upper-layer checksum.
-    let computed = pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_ICMPV6, body);
+    // Validate the upper-layer checksum (`icmpv6_rcv` →
+    // `skb_checksum_validate`: skipped under `CHECKSUM_UNNECESSARY`).
+    let computed = if csum_unnecessary {
+        0
+    } else {
+        pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_ICMPV6, body)
+    };
     if computed != 0 {
         // RFC 4443 §2.4 / RFC 4861 §6.1, §7.1: a message whose checksum
         // does not verify is silently discarded — before it can touch the

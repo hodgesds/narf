@@ -166,7 +166,7 @@ use crate::{
     queue::{Queue, COUNT},
 };
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use narf_bus::{enable_msix, map_bar_control, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 use narf_ipc::{channel, Consumer, Producer};
@@ -466,6 +466,11 @@ pub struct Igc {
     msix: IrqSafeSpinLock<Option<MsixTable>>,
     saved_pci: narf_bus::pci::SavedPciConfig,
     published_link: IrqSafeSpinLock<crate::publish::LinkSample>,
+    /// `adapter->xdp_prog`: the native XDP program (`igc_xdp_set_prog`).
+    xdp_prog: XdpProgSlot,
+    /// `netdev->xdp_features`: [`igc_xdp_features`], read lock-free by a
+    /// redirect into this device (`__xdp_enqueue`).
+    xdp_features: AtomicU64,
     /// Administrative vector; queue completions use `irq_routes` when available.
     pub irq_vector: Option<u8>,
     pub rx_ipc_ring: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
@@ -752,6 +757,8 @@ impl Igc {
                 .map_err(|_| IgcError::BarMapFailed)?,
             msix: IrqSafeSpinLock::new(msix),
             published_link: IrqSafeSpinLock::new(crate::publish::LinkSample::DOWN),
+            xdp_prog: XdpProgSlot::new(),
+            xdp_features: AtomicU64::new(igc_xdp_features(false)),
             irq_vector,
             rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
             tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
@@ -1275,6 +1282,25 @@ impl Igc {
         meta: TxMeta,
         queue: Option<usize>,
     ) -> Result<(), IgcError> {
+        self.submit_frame_requeue(frame, meta, queue)
+            .map_err(|(error, frame)| {
+                if let Some(frame) = frame {
+                    self.give_back(frame);
+                }
+                error
+            })
+    }
+    /// [`Self::submit_frame_on`] that hands back, untouched, a frame refused
+    /// with [`IgcError::TxBusy`] (`igc_xmit_frame_ring`'s `NETDEV_TX_BUSY`
+    /// leaves the skb to the caller); every other error consumes it.
+    // The refused frame comes back by value (no allocation on the busy path).
+    #[allow(clippy::result_large_err)]
+    fn submit_frame_requeue(
+        &self,
+        frame: Frame,
+        meta: TxMeta,
+        queue: Option<usize>,
+    ) -> Result<(), (IgcError, Option<Frame>)> {
         // An error before the frame reaches a ring gives its buffer back to
         // the queue it was built for (`Frame::queue`), as `post_options`
         // does for the errors it returns; dropping it shrank that queue's
@@ -1284,7 +1310,7 @@ impl Igc {
             Ok(q) => q,
             Err(error) => {
                 self.give_back(frame);
-                return Err(error);
+                return Err((error, None));
             }
         };
         // An operation on ring `q` alone (`igc_xmit_frame` takes only that
@@ -1293,28 +1319,40 @@ impl Igc {
             Ok(operation) => operation,
             Err(error) => {
                 self.give_back(frame);
-                return Err(error);
+                return Err((error, None));
             }
         };
         let options = match self.tx_options(q, queue.is_some(), timing) {
             Ok(options) => options,
             Err(error) => {
                 self.give_back(frame);
-                return Err(error);
+                return Err((error, None));
             }
         };
+        // The reserved cookie is delivered (or failed) by maintenance after
+        // the frame completes: the request outlives the frame.
+        if let Some(tstamp) = frame
+            .tx_tstamp()
+            .filter(|_| timing.timestamp_cookie.is_some())
+        {
+            tstamp.keep();
+        }
         let result = match self.queues.get(q) {
-            Some(queue) => queue.post_options(&self.hw, q, frame, meta, self.mtu(), options),
+            Some(queue) => {
+                queue.post_options_requeue(&self.hw, q, frame, meta, self.mtu(), options)
+            }
             None => {
                 self.give_back(frame);
-                Err(IgcError::QueueTooSmall)
+                Err((IgcError::QueueTooSmall, None))
             }
         };
-        if result.is_err() && timing.timestamp_cookie.is_some() {
-            self.ptp.lock().pending[q] = None;
-        }
-        if result.is_err() && result != Err(IgcError::TxBusy) {
-            self.queues.note_tx_rejected(q);
+        if let Err((error, _)) = &result {
+            if timing.timestamp_cookie.is_some() {
+                self.ptp.lock().pending[q] = None;
+            }
+            if *error != IgcError::TxBusy {
+                self.queues.note_tx_rejected(q);
+            }
         }
         result
     }
@@ -1779,8 +1817,12 @@ impl narf_net::iface::DeviceControl for Igc {
         }
         let tsn = self.schedule.lock().active();
         let preemption = self.merge.lock().config.enabled;
+        // `igc_change_mtu`: "Jumbo frames not supported with XDP" (-EINVAL).
         if desired.mtu > 1500
-            && (tsn || preemption || self.queues().iter().any(|q| q.xsk().is_some()))
+            && (self.xdp_enabled()
+                || tsn
+                || preemption
+                || self.queues().iter().any(|q| q.xsk().is_some()))
         {
             return Err(22);
         }
@@ -1860,6 +1902,23 @@ impl narf_net::txq::TxBackpressure for Igc {
             .map_err(|e| match e {
                 IgcError::TxBusy => narf_net::txq::TxRefusal::Busy,
                 _ => narf_net::txq::TxRefusal::Dropped,
+            })
+    }
+    /// `dev_hard_start_xmit` → `igc_xmit_frame_ring` for a frame the qdisc
+    /// dequeued: `NETDEV_TX_BUSY` (the queue stopped, or the frame needs
+    /// more descriptors than are free) leaves the frame with the caller,
+    /// untouched, and `dev_requeue_skb` puts it back at the head of the
+    /// qdisc. Every other error frees it (`NETDEV_TX_OK` after `out_drop`).
+    fn try_xmit_requeue(
+        &self,
+        q: u16,
+        frame: Frame,
+        meta: TxMeta,
+    ) -> Result<(), (narf_net::txq::TxRefusal, Option<Frame>)> {
+        self.submit_frame_requeue(frame, meta, Some(usize::from(q)))
+            .map_err(|(e, frame)| match e {
+                IgcError::TxBusy => (narf_net::txq::TxRefusal::Busy, frame),
+                _ => (narf_net::txq::TxRefusal::Dropped, None),
             })
     }
     fn try_xmit_copy(
@@ -2047,6 +2106,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     for q in controller.queues().iter() {
         q.set_owner(controller.name());
     }
+    // `igc_netdev_ops.ndo_bpf` / `.ndo_xdp_xmit` and the `xdp_features`
+    // `igc_probe` set, registered with the netdev (`register_netdev`).
+    let _ = narf_net::bypass::classifier::register_xdp_device(
+        controller.name(),
+        Arc::new(IgcXdp(Arc::downgrade(&controller))),
+    );
     let _ = core::fmt::write(
         &mut narf_console::Writer,
         format_args!(
@@ -2295,9 +2360,10 @@ pub(crate) fn napi_clean(
     hw: &impl Registers,
     q: usize,
     mtu: u32,
+    xdp: Option<&Arc<dyn XdpProgram>>,
 ) -> (Vec<Frame>, u64) {
     queue.poll_xsk(hw, q, mtu);
-    queue.receive(hw, q, mtu, narf_net::napi::DEFAULT_BUDGET as usize)
+    queue.receive_xdp(hw, q, mtu, narf_net::napi::DEFAULT_BUDGET as usize, xdp)
 }
 
 /// `igc_ring_irq_enable`: re-enable the queue's MSI-X vector `index` (its
@@ -2347,9 +2413,11 @@ fn rx_napi_poll(
     let op = rx.queue_operation(q);
     // Only a reset replaces the queue; the handle re-reads it only then.
     let queue = state.queue.current(&rx.queues).cloned();
+    // `igc_xdp_run_prog`: `READ_ONCE(adapter->xdp_prog)` once for the clean.
+    let xdp = rx.xdp_prog.get();
     let (frames, drops) = match (op.as_ref(), queue.as_ref()) {
         (Ok(_), Some(queue)) => {
-            let (f, drops) = napi_clean(queue, &rx.hw, q, rx.mtu());
+            let (f, drops) = napi_clean(queue, &rx.hw, q, rx.mtu(), xdp.as_ref());
             rx.queues.note_rx_drops(q, drops);
             if drops != 0 {
                 narf_net::iface::note_rx_drop(rx.name(), drops);
@@ -2374,16 +2442,32 @@ fn rx_napi_poll(
             state.iface = narf_net::iface::RxHandle::new(name);
         }
         let mut batch = state.iface.batch();
-        for mut frame in frames {
+        // The ring whose XDP_TX descriptors wait for this clean's single
+        // tail write (`igc_finalize_xdp`).
+        let mut xdp_tx = None;
+        for frame in frames {
             use narf_net::bypass::classifier::XdpAction;
             crate::publish::mirror_rx(&frame, mirrored, |f| {
                 let _ = producer.lock().try_send(f);
             });
-            let (action, len) = narf_net::bypass::classifier::run_xdp(name, frame.payload_mut());
-            frame.truncate(len as u32);
+            // A native program (`igc_xdp_run_prog`) when one is installed;
+            // else the interface's generic (`XDP_MODE_SKB`) program, which
+            // the stack never runs for this driver's frames.
+            let (action, mut frame) = match xdp.as_ref() {
+                Some(prog) => igc_xdp_run_prog(prog, name, frame),
+                None => xdp_run_on_frame(frame, |bytes| {
+                    narf_net::bypass::classifier::run_xdp(name, bytes)
+                }),
+            };
             if action == XdpAction::Tx {
                 // The transmit completion recycles it.
-                if rx.submit_frame(frame, TxMeta::plain()).is_err() {
+                let sent = if xdp.is_some() {
+                    rx.xdp_xmit_back(frame).map(|q| xdp_tx = Some(q))
+                } else {
+                    // `generic_xdp_tx`: the device's ordinary transmit.
+                    rx.submit_frame(frame, TxMeta::plain())
+                };
+                if sent.is_err() {
                     narf_net::bypass::classifier::count_xdp_tx_drop();
                 }
                 continue;
@@ -2393,7 +2477,7 @@ fn rx_napi_poll(
                 XdpAction::Pass | XdpAction::RedirectCpu { .. } => {
                     batch.receive(frame.payload_mut(), timestamp)
                 }
-                _ => native_redirect(name, frame.payload_mut(), action, timestamp),
+                _ => native_redirect(name, frame.payload_mut(), action, timestamp, xdp.is_some()),
             }
             // Dispatch copied what it keeps, so the buffer re-arms a slot on
             // a later poll instead of going back to the page allocator
@@ -2401,6 +2485,9 @@ fn rx_napi_poll(
             if let Some(queue) = queue.as_ref() {
                 queue.recycle(frame.into_parts().0);
             }
+        }
+        if let Some(q) = xdp_tx {
+            rx.xdp_flush(q);
         }
     }
     if let Some(queue) = queue.as_ref() {
@@ -2676,12 +2763,16 @@ fn name_for(did: u16) -> &'static str {
     }
 }
 
-/// Finish a native XDP action only after packet/queue locks have released.
+/// Finish an XDP action only after packet/queue locks have released.
+/// `native` is a program from the device's native slot (`igc_xdp_run_prog`);
+/// otherwise the program is the interface's generic one, run here for the
+/// stack, and its redirect is the stack's (`xdp_do_generic_redirect`).
 pub(crate) fn native_redirect(
     name: &str,
     bytes: &mut [u8],
     action: narf_net::bypass::classifier::XdpAction,
     timestamp: Option<u64>,
+    native: bool,
 ) {
     use narf_net::bypass::classifier::{self, XdpAction};
     match action {
@@ -2693,11 +2784,23 @@ pub(crate) fn native_redirect(
                 classifier::count_xdp_tx_drop();
             }
         }
-        XdpAction::Redirect { ifindex } => {
-            if narf_net::iface::send_on_ifindex(ifindex, bytes).is_err() {
+        // xdp_do_redirect + xdp_do_flush (Linux `igc_xdp_run_prog`): the
+        // target needs native `ndo_xdp_xmit` (`__xdp_enqueue`: -EOPNOTSUPP
+        // without NETDEV_XDP_ACT_NDO_XMIT), never its ordinary send hook.
+        XdpAction::Redirect { ifindex } if native => {
+            if classifier::xdp_redirect(ifindex, bytes).is_err() {
                 classifier::count_xdp_tx_drop();
             }
         }
+        // `xdp_do_generic_redirect`: `xdp_ok_fwd_dev`, then the target's
+        // ordinary transmit (`generic_xdp_tx`); no XDP features needed.
+        XdpAction::Redirect { ifindex } => {
+            if classifier::xdp_do_generic_redirect(ifindex, bytes).is_err() {
+                classifier::count_xdp_tx_drop();
+            }
+        }
+        // dev_map_enqueue_multi (native) / dev_map_redirect_multi
+        // (generic): the ports that pass is_valid_dst / xdp_ok_fwd_dev.
         XdpAction::Broadcast => {
             let mut ports = [0u32; classifier::MAX_XDP_BROADCAST_PORTS];
             let (n, exclude) = classifier::take_xdp_broadcast(&mut ports);
@@ -2706,12 +2809,292 @@ pub(crate) fn native_redirect(
             } else {
                 None
             };
-            for &port in &ports[..n] {
-                if Some(port) != ingress && narf_net::iface::send_on_ifindex(port, bytes).is_err() {
-                    classifier::count_xdp_tx_drop();
-                }
+            if !native {
+                classifier::xdp_do_generic_redirect_multi(&ports[..n], ingress, bytes);
+                return;
+            }
+            let frame = classifier::XdpFrame::linear(bytes);
+            for t in classifier::xdp_do_redirect_multi(&ports[..n], ingress, bytes.len(), false) {
+                classifier::xdp_do_flush(&t, core::slice::from_ref(&frame));
             }
         }
         XdpAction::Drop | XdpAction::Aborted => {}
+    }
+}
+
+// ── XDP (igc_xdp.c, igc_main.c `igc_bpf` / `igc_xdp_xmit`) ──────────
+
+use narf_net::bypass::classifier::{XdpFrame, XdpProgInfo, XdpProgram};
+
+const EINVAL: i32 = 22;
+const EBUSY: i32 = 16;
+const ENODEV: i32 = 19;
+const EOPNOTSUPP: i32 = 95;
+const ENETDOWN: i32 = 100;
+/// `ETH_DATA_LEN`.
+const ETH_DATA_LEN: u32 = 1500;
+/// `XDP_XMIT_FLAGS_MASK`.
+const XDP_XMIT_FLAGS_MASK: u32 = narf_net::bypass::classifier::XDP_XMIT_FLUSH;
+
+/// `netdev->xdp_features`: `igc_probe` sets `NETDEV_XDP_ACT_BASIC |
+/// NETDEV_XDP_ACT_REDIRECT | NETDEV_XDP_ACT_XSK_ZEROCOPY`;
+/// `igc_xdp_set_prog` adds `NETDEV_XDP_ACT_NDO_XMIT | _NDO_XMIT_SG`
+/// (`xdp_features_set_redirect_target(dev, true)`) while a program is
+/// installed and clears them when it is removed.
+pub(crate) const fn igc_xdp_features(prog: bool) -> u64 {
+    use narf_net::bypass::classifier::{
+        NETDEV_XDP_ACT_BASIC, NETDEV_XDP_ACT_NDO_XMIT, NETDEV_XDP_ACT_NDO_XMIT_SG,
+        NETDEV_XDP_ACT_REDIRECT, NETDEV_XDP_ACT_XSK_ZEROCOPY,
+    };
+    let base = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT | NETDEV_XDP_ACT_XSK_ZEROCOPY;
+    if prog {
+        base | NETDEV_XDP_ACT_NDO_XMIT | NETDEV_XDP_ACT_NDO_XMIT_SG
+    } else {
+        base
+    }
+}
+
+/// `igc_get_tx_ring(adapter, cpu)`: the transmit ring XDP uses on `cpu`,
+/// `cpu` folded into `num_tx_queues`.
+pub(crate) const fn igc_get_tx_ring(cpu: usize, num_tx_queues: usize) -> usize {
+    if num_tx_queues == 0 {
+        0
+    } else {
+        cpu % num_tx_queues
+    }
+}
+
+/// `adapter->xdp_prog`, swapped by `igc_xdp_set_prog` (`xchg`) and read
+/// once per clean (`READ_ONCE`). A clean that read a program finishes with
+/// it, as Linux's RCU-protected read does.
+pub(crate) struct XdpProgSlot(IrqSafeSpinLock<Option<Arc<dyn XdpProgram>>>);
+
+impl XdpProgSlot {
+    const fn new() -> Self {
+        Self(IrqSafeSpinLock::new(None))
+    }
+    pub(crate) fn get(&self) -> Option<Arc<dyn XdpProgram>> {
+        self.0.lock().clone()
+    }
+    fn replace(&self, prog: Option<Arc<dyn XdpProgram>>) -> Option<Arc<dyn XdpProgram>> {
+        core::mem::replace(&mut *self.0.lock(), prog)
+    }
+}
+
+impl core::fmt::Debug for XdpProgSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let name = self
+            .0
+            .lock()
+            .as_ref()
+            .map(|p| alloc::string::String::from(p.name()));
+        f.debug_tuple("XdpProgSlot").field(&name).finish()
+    }
+}
+
+/// `__igc_xdp_run_prog` → `bpf_prog_run_xdp` on a received frame. Linux
+/// gives the program `IGC_SKB_PAD` of headroom in the RX page; NARF's RX
+/// buffers start the frame at the DMA address (or after the timestamp
+/// header) with no XDP headroom, so the program runs over the frame through
+/// the slice entry, whose staging buffer gives a resizing program headroom
+/// and tailroom. The packet is the frame's first `len` bytes afterwards,
+/// with the descriptor's receive metadata kept ([`xdp_run_on_frame`]).
+pub(crate) fn igc_xdp_run_prog(
+    prog: &Arc<dyn XdpProgram>,
+    name: &str,
+    frame: Frame,
+) -> (narf_net::bypass::classifier::XdpAction, Frame) {
+    xdp_run_on_frame(frame, |bytes| {
+        narf_net::bypass::classifier::bpf_prog_run_xdp_slice(prog, name, bytes)
+    })
+}
+
+/// Run an XDP program over a received frame's bytes and keep the frame's
+/// first `len` bytes. The receive metadata outlives the run, as in Linux
+/// `igc_clean_rx_irq`: the program runs before the skb exists, and on
+/// `XDP_PASS` `igc_construct_skb` attaches the timestamp header
+/// (`ctx.rx_ts`) and `igc_process_skb_fields` the descriptor's hash,
+/// checksum and VLAN; a generic (`XDP_MODE_SKB`) program runs on an skb
+/// that already carries them. `Frame::payload_mut` resets the metadata, so
+/// it is saved around the run.
+fn xdp_run_on_frame(
+    mut frame: Frame,
+    run: impl FnOnce(&mut [u8]) -> (narf_net::bypass::classifier::XdpAction, usize),
+) -> (narf_net::bypass::classifier::XdpAction, Frame) {
+    let meta = frame.rx_meta();
+    let (action, len) = run(frame.payload_mut());
+    frame.truncate(len as u32);
+    frame.set_rx_meta(meta);
+    (action, frame)
+}
+
+/// The XDP transmit options: a plain data frame whose tail write waits
+/// for the flush (`igc_flush_tx_descriptors`).
+fn xdp_tx_meta() -> TxMeta {
+    TxMeta {
+        more: true,
+        ..TxMeta::plain()
+    }
+}
+
+impl Igc {
+    /// `igc_xdp_is_enabled`.
+    pub(crate) fn xdp_enabled(&self) -> bool {
+        self.xdp_prog.get().is_some()
+    }
+
+    /// `igc_xdp_set_prog` (`igc_bpf`, `XDP_SETUP_PROG`), under the control
+    /// lease as Linux runs it under rtnl, which also serializes it with
+    /// `configure`'s MTU change (`igc_change_mtu`). A jumbo MTU refuses any
+    /// change with `-EOPNOTSUPP` ("Jumbo frames not supported").
+    ///
+    /// Linux disables every RX/TX ring and its NAPI around the swap when a
+    /// program comes or goes (`need_update`) because `igc_rx_offset`
+    /// changes the RX buffer layout (XDP headroom). NARF's RX buffers keep
+    /// one layout with or without a program, so the rings are not
+    /// restarted; a clean reads the program once and finishes with the one
+    /// it read, as Linux's replace path (no `need_update`) does.
+    fn xdp_set_prog(&self, prog: Option<Arc<dyn XdpProgram>>) -> Result<(), i32> {
+        let _control = self.control().map_err(|_| EBUSY)?;
+        if self.mtu() > ETH_DATA_LEN {
+            return Err(EOPNOTSUPP);
+        }
+        let attach = prog.is_some();
+        // old_prog = xchg(&adapter->xdp_prog, prog); bpf_prog_put(old_prog).
+        drop(self.xdp_prog.replace(prog));
+        // xdp_features_set_redirect_target(dev, true) /
+        // xdp_features_clear_redirect_target(dev) → xdp_set_features_flag:
+        // NETDEV_XDP_FEAT_CHANGE when the features changed on a registered
+        // device.
+        let features = igc_xdp_features(attach);
+        if self.xdp_features.swap(features, Ordering::AcqRel) != features && !self.name().is_empty()
+        {
+            narf_net::netdev_genl::notify_xdp_feat_change(self.name());
+        }
+        Ok(())
+    }
+
+    /// `igc_xdp_xmit_back`: an `XDP_TX` frame goes out, without a copy, on
+    /// `igc_get_tx_ring(adapter, cpu)`, its tail write left to
+    /// [`Self::xdp_flush`] (`igc_finalize_xdp`). Returns the ring.
+    fn xdp_xmit_back(&self, frame: Frame) -> Result<usize, IgcError> {
+        let q = igc_get_tx_ring(narf_lib::percpu::current_cpu(), self.num_queues());
+        let _operation = match self.queue_operation(q) {
+            Ok(operation) => operation,
+            Err(error) => {
+                self.give_back(frame);
+                return Err(error);
+            }
+        };
+        let Some(queue) = self.queues.get(q) else {
+            self.give_back(frame);
+            return Err(IgcError::QueueTooSmall);
+        };
+        queue.post_options(
+            &self.hw,
+            q,
+            frame,
+            xdp_tx_meta(),
+            MAX_MTU,
+            Default::default(),
+        )?;
+        Ok(q)
+    }
+
+    /// `igc_finalize_xdp` → `igc_flush_tx_descriptors` for ring `q`.
+    fn xdp_flush(&self, q: usize) {
+        if let Ok(_operation) = self.queue_operation(q) {
+            if let Some(queue) = self.queues.get(q) {
+                queue.flush(&self.hw, q);
+            }
+        }
+    }
+
+    /// `igc_xdp_xmit` (`ndo_xdp_xmit`): `-ENETDOWN` without carrier,
+    /// `-EINVAL` for a flag outside `XDP_XMIT_FLAGS_MASK`; then each frame
+    /// on `igc_get_tx_ring(adapter, cpu)` until one does not fit
+    /// (`igc_xdp_init_tx_descriptor`'s `-EBUSY`), the tail written once
+    /// with `XDP_XMIT_FLUSH`. Returns how many frames were taken.
+    ///
+    /// NARF has no owned `xdp_frame` to map, so each frame (head and frags)
+    /// is copied into one buffer of the ring's pool and posted as a plain
+    /// data frame; Linux maps the head and each frag as its own descriptor.
+    fn xdp_xmit(&self, frames: &[XdpFrame<'_>], flags: u32) -> Result<u32, i32> {
+        if !self.published_link.lock().carrier {
+            return Err(ENETDOWN);
+        }
+        if flags & !XDP_XMIT_FLAGS_MASK != 0 {
+            return Err(EINVAL);
+        }
+        let q = igc_get_tx_ring(narf_lib::percpu::current_cpu(), self.num_queues());
+        let _operation = self.queue_operation(q).map_err(|_| ENETDOWN)?;
+        let queue = self.queues.get(q).ok_or(ENETDOWN)?;
+        let mut nxmit = 0;
+        for frame in frames {
+            let linear;
+            let bytes = if frame.has_frags() {
+                linear = frame.to_vec();
+                &linear[..]
+            } else {
+                frame.data
+            };
+            let Ok(copy) = queue.tx_copy(bytes) else {
+                break;
+            };
+            if queue
+                .post_options(
+                    &self.hw,
+                    q,
+                    copy,
+                    xdp_tx_meta(),
+                    MAX_MTU,
+                    Default::default(),
+                )
+                .is_err()
+            {
+                break;
+            }
+            nxmit += 1;
+        }
+        if flags & narf_net::bypass::classifier::XDP_XMIT_FLUSH != 0 {
+            queue.flush(&self.hw, q);
+        }
+        Ok(nxmit)
+    }
+
+    /// `free_netdev`'s reference on the program: dropped at removal,
+    /// whatever `dev_xdp_uninstall` managed.
+    pub(crate) fn xdp_release(&self) {
+        drop(self.xdp_prog.replace(None));
+        self.xdp_features
+            .store(igc_xdp_features(false), Ordering::Release);
+    }
+}
+
+/// The device's `ndo_bpf` (`igc_bpf`) and `ndo_xdp_xmit` (`igc_xdp_xmit`),
+/// registered with the netdev at probe and dropped at removal. Holds the
+/// controller weakly: the registry outlives a removed device until
+/// `remove` unregisters it.
+#[derive(Debug)]
+pub(crate) struct IgcXdp(alloc::sync::Weak<Igc>);
+
+impl narf_net::bypass::classifier::XdpDevice for IgcXdp {
+    /// `igc_bpf` → `igc_xdp_set_prog` for `XDP_SETUP_PROG`.
+    fn xdp_setup(&self, prog: Option<XdpProgInfo>) -> Result<(), i32> {
+        let igc = self.0.upgrade().ok_or(ENODEV)?;
+        igc.xdp_set_prog(prog.map(|p| p.prog))
+    }
+    /// `igc_bpf`'s default: any other command is `-EOPNOTSUPP`.
+    fn xdp_setup_hw(&self, _prog: Option<XdpProgInfo>) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
+    fn xdp_xmit(&self, frames: &[XdpFrame<'_>], flags: u32) -> Result<u32, i32> {
+        let igc = self.0.upgrade().ok_or(ENETDOWN)?;
+        igc.xdp_xmit(frames, flags)
+    }
+    fn xdp_features(&self) -> u64 {
+        self.0
+            .upgrade()
+            .map_or(0, |igc| igc.xdp_features.load(Ordering::Acquire))
     }
 }

@@ -43,10 +43,13 @@ pub(super) fn admit(
     {
         return Err(WakeError::Unsupported);
     }
+    // acpi_dev_pm_get_state builds "_S%dD" / "_S%dW" from the target; ACPI
+    // defines neither for S5, so firmware normally has none.
     let minimum = match sleep {
         SleepState::S0Idle => None,
         SleepState::S3 => optional_state(ns, path, "_S3D")?,
         SleepState::S4 => optional_state(ns, path, "_S4D")?,
+        SleepState::S5 => optional_state(ns, path, "_S5D")?,
     };
     let minimum_number = minimum.unwrap_or(0);
     let maximum = optional_state(
@@ -56,6 +59,7 @@ pub(super) fn admit(
             SleepState::S0Idle => "_S0W",
             SleepState::S3 => "_S3W",
             SleepState::S4 => "_S4W",
+            SleepState::S5 => "_S5W",
         },
     )?
     // Linux/ACPI: with _SxD but no _SxW, do not choose a deeper state

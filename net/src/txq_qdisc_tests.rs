@@ -1,0 +1,543 @@
+//! The per-queue qdisc (`net/txq/qdisc`): Linux's `pfifo_fast` under `mq`
+//! for a device with a transmit-queue contract. Expected values follow
+//! `net/sched/sch_generic.c` (`prio2band`, `pfifo_fast_enqueue` /
+//! `_dequeue`, `dev_requeue_skb`, `sch_direct_xmit`) and `net/core/dev.c`
+//! (`__dev_xmit_skb`, `__dev_direct_xmit`).
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
+
+use super::{TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
+use crate::iface::{self, TxSkbInfo};
+
+/// Frames the interface's ordinary copy hook was handed.
+static HOOKED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+/// The ordinary hook refuses.
+static HOOK_REFUSES: AtomicBool = AtomicBool::new(false);
+/// The queue a refusing hook stops first (`netif_tx_stop_queue` before
+/// `NETDEV_TX_BUSY`).
+static STOP_ON_REFUSE: IrqSafeSpinLock<Option<Arc<TxQueue>>> = IrqSafeSpinLock::new(None);
+
+fn hook(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
+    if HOOK_REFUSES.load(Ordering::SeqCst) {
+        let stop = STOP_ON_REFUSE.lock().clone();
+        if let Some(q) = stop {
+            q.stop();
+        }
+        return Err(());
+    }
+    HOOKED.lock().push(frame.to_vec());
+    Ok(())
+}
+
+/// A one-queue device that takes `room` frames, then stops its queue and
+/// answers busy (`NETDEV_TX_BUSY` after `netif_tx_stop_queue`).
+#[derive(Debug)]
+struct QdiscNic {
+    queue: IrqSafeSpinLock<Arc<TxQueue>>,
+    posted: IrqSafeSpinLock<Vec<Vec<u8>>>,
+    room: AtomicU32,
+    hand_back: AtomicBool,
+    picked: AtomicBool,
+    /// Every `netdev_core_pick_tx` the stack asked for, with its frame's
+    /// IP protocol (0 for a non-IPv4 frame).
+    picks: IrqSafeSpinLock<Vec<(u8, TxSkbInfo)>>,
+    /// `(buffer length, lent)` of every frame offered: owned frames keep
+    /// their DMA buffer, lent ones (`try_xmit_copy`) have none.
+    offered: IrqSafeSpinLock<Vec<(usize, bool)>>,
+}
+
+impl QdiscNic {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: IrqSafeSpinLock::new(TxQueue::new(TxQueueGeometry {
+                ring_len: 64,
+                max_frame_descs: 2,
+            })),
+            posted: IrqSafeSpinLock::new(Vec::new()),
+            room: AtomicU32::new(u32::MAX),
+            hand_back: AtomicBool::new(true),
+            picked: AtomicBool::new(false),
+            picks: IrqSafeSpinLock::new(Vec::new()),
+            offered: IrqSafeSpinLock::new(Vec::new()),
+        })
+    }
+    fn q(&self) -> Arc<TxQueue> {
+        self.queue.lock().clone()
+    }
+    fn take(&self, bytes: &[u8]) -> Result<(), TxRefusal> {
+        if self.room.load(Ordering::SeqCst) == 0 {
+            self.q().stop();
+            return Err(TxRefusal::Busy);
+        }
+        self.room.fetch_sub(1, Ordering::SeqCst);
+        self.posted.lock().push(bytes.to_vec());
+        Ok(())
+    }
+    fn posted(&self) -> Vec<u8> {
+        self.posted.lock().iter().map(|f| f[14]).collect()
+    }
+}
+
+impl TxBackpressure for QdiscNic {
+    fn tx_queue_count(&self) -> u16 {
+        1
+    }
+    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+        (q == 0).then(|| self.q())
+    }
+    fn tx_select_queue(&self, _frame: &[u8]) -> u16 {
+        0
+    }
+    fn tx_select_queue_skb(&self, frame: &[u8], skb: TxSkbInfo) -> u16 {
+        let proto = if frame.len() > 23 && frame[12..14] == [0x08, 0x00] {
+            frame[23]
+        } else {
+            0
+        };
+        self.picks.lock().push((proto, skb));
+        0
+    }
+    fn tx_link_speed_mbps(&self) -> u32 {
+        0
+    }
+    fn try_xmit(&self, _q: u16, frame: crate::Frame, _: crate::TxMeta) -> Result<(), TxRefusal> {
+        self.take(frame.payload())
+    }
+    fn try_xmit_copy(
+        &self,
+        _q: u16,
+        frame: &[u8],
+        _: crate::TxMeta,
+        _: Option<TxCharge>,
+    ) -> Result<(), TxRefusal> {
+        self.offered.lock().push((0, true));
+        self.take(frame)
+    }
+    fn try_xmit_requeue(
+        &self,
+        _q: u16,
+        frame: crate::Frame,
+        _: crate::TxMeta,
+    ) -> Result<(), (TxRefusal, Option<crate::Frame>)> {
+        self.offered.lock().push((frame.buf().len(), false));
+        match self.take(frame.payload()) {
+            Ok(()) => Ok(()),
+            Err(r) if self.hand_back.load(Ordering::SeqCst) => Err((r, Some(frame))),
+            Err(r) => Err((r, None)),
+        }
+    }
+    fn tx_uses_picked_queue(&self) -> bool {
+        self.picked.load(Ordering::SeqCst)
+    }
+}
+
+/// A 60-byte frame whose byte 14 (the first payload byte) is `tag`.
+fn frame(tag: u8) -> [u8; 60] {
+    let mut f = [0u8; 60];
+    f[..6].copy_from_slice(&[2, 0, 0, 0, 0, 2]);
+    f[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+    f[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
+    f[14] = tag;
+    f
+}
+
+fn setup(
+    name: &str,
+) -> (
+    Arc<QdiscNic>,
+    iface::NetIfaceSnapshot,
+    alloc::string::String,
+) {
+    HOOKED.lock().clear();
+    HOOK_REFUSES.store(false, Ordering::SeqCst);
+    *STOP_ON_REFUSE.lock() = None;
+    let name = iface::register(name, [2, 0, 0, 0, 0, 1], hook);
+    let nic = QdiscNic::new();
+    let _ = iface::set_tx_backpressure(&name, nic.clone());
+    let dev = iface::lookup(&name).expect("registered");
+    (nic, dev, name)
+}
+
+fn send(dev: &iface::NetIfaceSnapshot, tag: u8, priority: u32) -> Result<(), ()> {
+    dev.xmit_meta_info(
+        &frame(tag),
+        crate::TxMeta::plain(),
+        TxSkbInfo {
+            priority,
+            rx_queue: None,
+        },
+    )
+}
+
+/// A stopped queue takes nothing from the driver path; its qdisc holds the
+/// frames in `pfifo_fast` bands (`prio2band`: priority 6 and 7 → band 0,
+/// 0 → band 1, 1 → band 2) and the wake pass sends band 0 first, each band
+/// in arrival order. The ordinary hook is never used for them.
+fn txq_qdisc_stopped_queue_sends_by_band_at_the_wake() -> TestResult {
+    let (nic, dev, name) = setup("qdisc%d");
+    let q = nic.q();
+    q.stop();
+    let sent: Vec<_> = [(1u8, 0u32), (2, 6), (3, 1), (4, 7), (5, 0)]
+        .iter()
+        .map(|&(tag, prio)| send(&dev, tag, prio))
+        .collect();
+    let held = q.qdisc_len();
+    let early = nic.posted();
+    kt_assert!(q.wake());
+    q.run_wakeups();
+    let order = nic.posted();
+    let hooked = HOOKED.lock().len();
+    iface::unregister(&name);
+    kt_assert!(sent.iter().all(Result::is_ok), "a queued frame was refused");
+    kt_assert_eq!(held, 5, "the stopped queue's qdisc did not hold the frames");
+    kt_assert!(
+        early.is_empty(),
+        "the driver was offered a frame on a stopped queue"
+    );
+    kt_assert_eq!(
+        order,
+        alloc::vec![2, 4, 1, 5, 3],
+        "not pfifo_fast band order"
+    );
+    kt_assert_eq!(hooked, 0, "a queued frame went through the ordinary hook");
+    kt_assert_eq!(q.qdisc_len(), 0);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/txq/qdisc",
+    txq_qdisc_stopped_queue_sends_by_band_at_the_wake
+);
+
+/// Each band holds `tx_queue_len` frames; the next is dropped
+/// (`qdisc_drop` → `NET_XMIT_DROP`) while another band still has room.
+fn txq_qdisc_band_holds_tx_queue_len() -> TestResult {
+    let (nic, _, name) = setup("qdisc%d");
+    let _ = iface::with_features(&name, |e| e.tx_queue_len = 2);
+    let dev = iface::lookup(&name).expect("registered");
+    let q = nic.q();
+    q.stop();
+    let r = [
+        send(&dev, 1, 0),
+        send(&dev, 2, 0),
+        send(&dev, 3, 0),
+        send(&dev, 4, 6),
+    ];
+    let (len, drops) = (q.qdisc_len(), q.qdisc_drops());
+    iface::unregister(&name);
+    kt_assert_eq!(r, [Ok(()), Ok(()), Err(()), Ok(())]);
+    kt_assert_eq!(len, 3);
+    kt_assert_eq!(drops, 1);
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/qdisc", txq_qdisc_band_holds_tx_queue_len);
+
+/// A running queue with an empty qdisc sends at once (`TCQ_F_CAN_BYPASS`).
+/// The frame the driver refuses as busy is requeued ahead of the bands
+/// (`dev_requeue_skb`, counted in `requeues`) and later frames queue behind
+/// it; the wake sends them in order. A driver on the picked queue gets
+/// every frame through the contract, none through the hook.
+fn txq_qdisc_busy_frame_is_requeued_first() -> TestResult {
+    let (nic, dev, name) = setup("qdisc%d");
+    nic.picked.store(true, Ordering::SeqCst);
+    nic.room.store(1, Ordering::SeqCst);
+    let q = nic.q();
+    let r = [send(&dev, 1, 0), send(&dev, 2, 0), send(&dev, 3, 6)];
+    let (stopped, len, requeues) = (q.is_stopped(), q.qdisc_len(), q.qdisc_requeues());
+    nic.room.store(u32::MAX, Ordering::SeqCst);
+    kt_assert!(q.wake());
+    q.run_wakeups();
+    let order = nic.posted();
+    let hooked = HOOKED.lock().len();
+    iface::unregister(&name);
+    kt_assert_eq!(
+        r,
+        [Ok(()), Ok(()), Ok(())],
+        "a requeued frame was reported lost"
+    );
+    kt_assert!(stopped && len == 2 && requeues == 1);
+    kt_assert_eq!(
+        order,
+        alloc::vec![1, 2, 3],
+        "the requeued frame did not go first"
+    );
+    kt_assert_eq!(hooked, 0);
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/qdisc", txq_qdisc_busy_frame_is_requeued_first);
+
+/// Through the ordinary hook: a refusal with the queue still running is a
+/// drop (`Err`), as before; a refusal from a driver that stopped its queue
+/// is `NETDEV_TX_BUSY` and the frame is requeued; the frames behind it
+/// queue, and the wake sends them through the contract in order.
+fn txq_qdisc_hook_refusal_on_a_stopped_queue_requeues() -> TestResult {
+    let (nic, dev, name) = setup("qdisc%d");
+    let q = nic.q();
+    HOOK_REFUSES.store(true, Ordering::SeqCst);
+    let dropped = send(&dev, 1, 0);
+    let after_drop = q.qdisc_len();
+    *STOP_ON_REFUSE.lock() = Some(q.clone());
+    let busy = send(&dev, 2, 0);
+    let (requeued, requeues) = (q.qdisc_len(), q.qdisc_requeues());
+    let queued = send(&dev, 3, 0);
+    HOOK_REFUSES.store(false, Ordering::SeqCst);
+    *STOP_ON_REFUSE.lock() = None;
+    kt_assert!(q.wake());
+    q.run_wakeups();
+    let order = nic.posted();
+    let hooked = HOOKED.lock().len();
+    iface::unregister(&name);
+    kt_assert_eq!(
+        dropped,
+        Err(()),
+        "a refusal on a running queue was not a drop"
+    );
+    kt_assert_eq!(after_drop, 0);
+    kt_assert_eq!(busy, Ok(()), "a requeued frame was reported lost");
+    kt_assert!(
+        requeued == 1 && requeues == 1,
+        "the busy frame was not requeued"
+    );
+    kt_assert_eq!(queued, Ok(()));
+    kt_assert_eq!(order, alloc::vec![2, 3]);
+    kt_assert_eq!(hooked, 0);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/txq/qdisc",
+    txq_qdisc_hook_refusal_on_a_stopped_queue_requeues
+);
+
+/// `PACKET_QDISC_BYPASS` (`__dev_direct_xmit`): a stopped queue takes
+/// nothing and nothing is queued; the frame is refused (ENOBUFS).
+fn txq_qdisc_direct_xmit_skips_the_qdisc() -> TestResult {
+    let (nic, dev, name) = setup("qdisc%d");
+    let q = nic.q();
+    q.stop();
+    let r = dev.xmit_direct(&frame(1));
+    let (len, posted, hooked) = (q.qdisc_len(), nic.posted(), HOOKED.lock().len());
+    let _ = q.wake();
+    let running = dev.xmit_direct(&frame(2));
+    let hooked_after = HOOKED.lock().len();
+    iface::unregister(&name);
+    kt_assert_eq!(r, Err(()));
+    kt_assert!(len == 0 && posted.is_empty() && hooked == 0);
+    kt_assert_eq!(running, Ok(()));
+    kt_assert_eq!(
+        hooked_after,
+        1,
+        "a running queue's direct frame missed the driver"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/qdisc", txq_qdisc_direct_xmit_skips_the_qdisc);
+
+/// A queue the device no longer uses (`ethtool -G` replaced it) has its
+/// qdisc reset when it runs: the waiting frames are dropped, never sent
+/// on a ring they were not queued for.
+fn txq_qdisc_replaced_queue_is_reset() -> TestResult {
+    let (nic, dev, name) = setup("qdisc%d");
+    let old = nic.q();
+    old.stop();
+    let _ = send(&dev, 1, 0);
+    let _ = send(&dev, 2, 0);
+    *nic.queue.lock() = TxQueue::new(TxQueueGeometry {
+        ring_len: 128,
+        max_frame_descs: 2,
+    });
+    old.reset();
+    old.run_wakeups();
+    let (len, drops, posted) = (old.qdisc_len(), old.qdisc_drops(), nic.posted());
+    iface::unregister(&name);
+    kt_assert_eq!(len, 0);
+    kt_assert_eq!(drops, 2);
+    kt_assert!(
+        posted.is_empty(),
+        "a frame went out on the replacement queue"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/qdisc", txq_qdisc_replaced_queue_is_reset);
+
+// ── skb fields reaching queue selection (`net/tx-skb`) ─────────────────
+
+/// `rt_tos2priority` is `route.c`'s `ip_tos2prio[IPTOS_TOS(tos) >> 1]`:
+/// `IPTOS_LOWDELAY` (0x10) is `TC_PRIO_INTERACTIVE` (6), `IPTOS_THROUGHPUT`
+/// (0x08) `TC_PRIO_BULK` (2), both together `TC_PRIO_INTERACTIVE_BULK` (4),
+/// `IPTOS_RELIABILITY` / `IPTOS_MINCOST` and the ECN bits best effort.
+fn tx_skb_rt_tos2priority_follows_ip_tos2prio() -> TestResult {
+    use super::rt_tos2priority;
+    kt_assert_eq!(rt_tos2priority(0x00), 0);
+    kt_assert_eq!(rt_tos2priority(0x10), 6);
+    kt_assert_eq!(rt_tos2priority(0x08), 2);
+    kt_assert_eq!(rt_tos2priority(0x18), 4);
+    kt_assert_eq!(rt_tos2priority(0x04), 0);
+    kt_assert_eq!(rt_tos2priority(0x02), 0);
+    kt_assert_eq!(rt_tos2priority(0x13), 6, "ECN bits are not TOS");
+    kt_assert_eq!(rt_tos2priority(0xB8), 4, "DSCP EF: TOS bits 0x18");
+    TestResult::Pass
+}
+kernel_test_in!("net/tx-skb", tx_skb_rt_tos2priority_follows_ip_tos2prio);
+
+const SKB_LOCAL: [u8; 4] = [10, 78, 0, 1];
+const SKB_GW: [u8; 4] = [10, 78, 0, 2];
+const SKB_PEER: [u8; 4] = [10, 78, 0, 5];
+const SKB_SRC: [u8; 4] = [10, 78, 0, 99];
+
+/// A clean stack with one transmit-queue device on 10.78.0.0/24 whose
+/// gateway, peer and a transit sender are resolved.
+fn skb_router() -> (Arc<QdiscNic>, alloc::string::String) {
+    crate::tcp::core::__reset_for_test();
+    crate::route::__reset_for_test();
+    crate::arp_cache::__reset_for_test();
+    crate::ifaddr::__reset_for_test();
+    crate::netfilter::__reset_all_for_test();
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    crate::ip_forward::__reset_redirect_log_for_test();
+    crate::udp_sock::__reset_pending_udp4_for_test();
+    let (nic, _, name) = setup("txskb%d");
+    iface::set_link_state(&name, true);
+    iface::set_iface_ipv4_fields(&name, SKB_LOCAL, SKB_GW);
+    iface::add_addr(&name, SKB_LOCAL, 24);
+    iface::set_gateway(&name, SKB_GW);
+    for (ip, last) in [(SKB_GW, 1u8), (SKB_PEER, 5), (SKB_SRC, 0x63)] {
+        let mac = [0x02, 0, 0, 0, 0x78, last];
+        crate::arp_cache::insert(&name, ip, mac);
+        crate::tcp_stack::__arp_insert_legacy(ip, mac);
+    }
+    (nic, name)
+}
+
+/// `ip_setup_cork` / `__ip_make_skb`: a UDP datagram carries the
+/// socket's `sk_priority` as `skb->priority` to queue selection, with no
+/// RX queue recorded.
+fn tx_skb_udp_carries_so_priority() -> TestResult {
+    let (nic, name) = skb_router();
+    let opts = crate::udp_sock::UdpOptions {
+        priority: 5,
+        ..crate::udp_sock::UdpOptions::default()
+    };
+    let sent = crate::udp_sock::udp_send_from(
+        0,
+        5000,
+        crate::udp_sock::SocketAddrV4::new(SKB_PEER, 9),
+        b"prio",
+        &opts,
+        None,
+    );
+    let picks = nic.picks.lock().clone();
+    iface::unregister(&name);
+    kt_assert_eq!(sent, Ok(4));
+    kt_assert!(
+        picks.iter().any(|&(proto, info)| proto == 17
+            && info
+                == TxSkbInfo {
+                    priority: 5,
+                    rx_queue: None
+                }),
+        "the datagram's skb->priority did not reach netdev_core_pick_tx"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("net/tx-skb", tx_skb_udp_carries_so_priority);
+
+/// A forwarded packet keeps the RX queue the driver recorded
+/// (`skb_record_rx_queue` → `skb_tx_hash`'s `skb_get_rx_queue`) and gets
+/// `skb->priority = rt_tos2priority(iph->tos)` (`ip_forward`): a TOS of
+/// 0x10 is priority 6.
+fn tx_skb_forward_keeps_rx_queue_and_tos_priority() -> TestResult {
+    let (nic, name) = skb_router();
+    narf_lib::sysctl::ipv4::set_device_forwarding(&name, true);
+    let mut frame = alloc::vec![0u8; 14 + 20 + 8 + 4];
+    frame[..6].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+    frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0x78, 0x63]);
+    frame[12..14].copy_from_slice(&[0x08, 0x00]);
+    {
+        let ip = &mut frame[14..34];
+        ip[0] = 0x45;
+        ip[1] = 0x10;
+        ip[2..4].copy_from_slice(&32u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 17;
+        ip[12..16].copy_from_slice(&SKB_SRC);
+        ip[16..20].copy_from_slice(&[192, 0, 2, 77]);
+        let cs = crate::pkt::ip_checksum(ip);
+        ip[10..12].copy_from_slice(&cs.to_be_bytes());
+    }
+    frame[34..36].copy_from_slice(&40001u16.to_be_bytes());
+    frame[36..38].copy_from_slice(&9u16.to_be_bytes());
+    frame[38..40].copy_from_slice(&12u16.to_be_bytes());
+    crate::tcp_stack::rx_handler_meta(
+        None,
+        &name,
+        &mut frame,
+        &crate::RxMeta::default(),
+        Some(3),
+        false,
+    );
+    let picks = nic.picks.lock().clone();
+    let forwarded = HOOKED
+        .lock()
+        .iter()
+        .any(|f| f.len() > 33 && f[23] == 17 && f[30..34] == [192, 0, 2, 77]);
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    iface::unregister(&name);
+    kt_assert!(forwarded, "the packet was not forwarded");
+    kt_assert!(
+        picks.iter().any(|&(proto, info)| proto == 17
+            && info
+                == TxSkbInfo {
+                    priority: 6,
+                    rx_queue: Some(3)
+                }),
+        "the forwarded frame lost its RX queue or TOS priority"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("net/tx-skb", tx_skb_forward_keeps_rx_queue_and_tos_priority);
+
+fn no_owned(_: crate::Frame, _: crate::TxMeta) -> Result<(), ()> {
+    Err(())
+}
+
+/// A datagram that leaves as one frame is built in a buffer of its queue's
+/// zero-copy pool and offered owned (Linux builds the skb and the driver
+/// maps it), not lent for the driver to copy.
+fn tx_skb_udp_datagram_built_in_the_pool() -> TestResult {
+    let (nic, name) = skb_router();
+    nic.picked.store(true, Ordering::SeqCst);
+    let pool = Arc::new(narf_io::pool::DmaPool::new(
+        4096,
+        narf_lib::id::DomainId::DRIVER_0,
+        4,
+    ));
+    let _ = pool.prefill(4);
+    iface::enable_zero_copy_tx_pools(&name, no_owned, alloc::vec![pool.clone()], 0);
+    let sent = crate::udp_sock::udp_send_from(
+        0,
+        5001,
+        crate::udp_sock::SocketAddrV4::new(SKB_PEER, 9),
+        &[0x77; 300],
+        &crate::udp_sock::UdpOptions::default(),
+        None,
+    );
+    let offered = nic.offered.lock().clone();
+    let posted = nic.posted.lock().last().cloned();
+    iface::unregister(&name);
+    kt_assert_eq!(sent, Ok(300));
+    kt_assert_eq!(
+        offered,
+        alloc::vec![(4096, false)],
+        "not offered from the pool"
+    );
+    kt_assert!(
+        posted.is_some_and(|f| f.len() == 14 + 20 + 8 + 300 && f[23] == 17),
+        "the datagram did not reach the driver"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("net/tx-skb", tx_skb_udp_datagram_built_in_the_pool);

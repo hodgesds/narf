@@ -16,13 +16,32 @@ const MAX_GPES: usize = 128;
 struct Slot {
     claimed: bool,
     runtime_enabled: bool,
+    /// ACPICA `gpe_event_info->runtime_count`: the [`acpi_enable_gpe`]
+    /// references held by ACPI device wakeup (`__acpi_device_wakeup_enable`).
+    run_refs: u8,
+    /// ACPICA `enable_for_wake` ([`acpi_set_gpe_wake_mask`]).
+    wake: bool,
 }
 
 impl Slot {
     const EMPTY: Self = Self {
         claimed: false,
         runtime_enabled: false,
+        run_refs: 0,
+        wake: false,
     };
+
+    /// Whether the GPE is enabled while the system runs (ACPICA
+    /// `enable_for_run`): a runtime enable, an ACPI reference or a lease.
+    const fn runs(&self) -> bool {
+        self.runtime_enabled || self.run_refs > 0 || self.claimed
+    }
+
+    /// Whether the GPE may wake the system from a sleep state (ACPICA
+    /// `enable_for_wake`): the wake mask or a retained wake lease.
+    const fn wakes(&self) -> bool {
+        self.wake || self.claimed
+    }
 }
 
 static CONTROL: IrqSafeSpinLock<[Slot; MAX_GPES]> = IrqSafeSpinLock::new([Slot::EMPTY; MAX_GPES]);
@@ -187,7 +206,11 @@ pub unsafe fn claim_with_prepare(
         // serializes enable-byte read/modify/write with runtime enables.
         unsafe {
             let old = read_port(enable_port);
-            slot.runtime_enabled = old & bit != 0;
+            // An ACPI wakeup reference owns the bit it set; it is not a
+            // runtime enable the release must later restore.
+            if slot.run_refs == 0 {
+                slot.runtime_enabled = old & bit != 0;
+            }
             slot.claimed = true;
             ARMED[number as usize / 64].fetch_or(1 << (number % 64), Ordering::Release);
             if !slot.runtime_enabled {
@@ -251,13 +274,10 @@ pub unsafe fn release_with_complete(
         // SAFETY: same bounded GAS byte and CONTROL serialization as claim.
         unsafe {
             let old = read_port(enable_port);
-            let new = if slot.runtime_enabled {
-                old | bit
-            } else {
-                old & !bit
-            };
+            let keep = slot.runtime_enabled || slot.run_refs > 0;
+            let new = if keep { old | bit } else { old & !bit };
             write_port(enable_port, new);
-            if (read_port(enable_port) & bit != 0) != slot.runtime_enabled {
+            if (read_port(enable_port) & bit != 0) != keep {
                 return Err(WakeGpeError::Readback);
             }
         }
@@ -292,6 +312,170 @@ pub(super) fn enable_runtime(number: u32) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = descriptor;
+}
+
+/// ACPICA `acpi_enable_gpe` (`acpi_ev_add_gpe_reference(gpe, TRUE)`): one
+/// more runtime reference. The first clears a stale status and sets the
+/// enable bit; [`WakeGpeError::Busy`] is ACPICA's `AE_LIMIT` at 255
+/// references, [`WakeGpeError::Unsupported`] a GPE outside every valid
+/// FADT byte-port block (`AE_BAD_PARAMETER`).
+pub fn acpi_enable_gpe(number: u32) -> Result<(), WakeGpeError> {
+    let descriptor = block(number).ok_or(WakeGpeError::Unsupported)?;
+    let mut slots = CONTROL.lock();
+    let slot = &mut slots[number as usize];
+    if slot.run_refs == u8::MAX {
+        return Err(WakeGpeError::Busy);
+    }
+    slot.run_refs += 1;
+    if slot.run_refs == 1 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (status_port, enable_port, bit) = ports(descriptor, number);
+            // SAFETY: block() validated byte-port GAS geometry; CONTROL
+            // serializes the enable byte with leases and runtime enables.
+            unsafe {
+                let old = read_port(enable_port);
+                if old & bit == 0 {
+                    // acpi_hw_clear_gpe (clear_on_enable) for a GPE that
+                    // was off; a pending shared runtime event is kept.
+                    write_port(status_port, bit);
+                }
+                write_port(enable_port, old | bit);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = descriptor;
+    }
+    Ok(())
+}
+
+/// ACPICA `acpi_disable_gpe` (`acpi_ev_remove_gpe_reference`): drop one
+/// runtime reference; the last clears the enable bit unless a runtime
+/// enable or a wake lease still needs it. [`WakeGpeError::Stale`] is
+/// `AE_LIMIT` (no reference held).
+pub fn acpi_disable_gpe(number: u32) -> Result<(), WakeGpeError> {
+    let descriptor = block(number).ok_or(WakeGpeError::Unsupported)?;
+    let mut slots = CONTROL.lock();
+    let slot = &mut slots[number as usize];
+    if slot.run_refs == 0 {
+        return Err(WakeGpeError::Stale);
+    }
+    slot.run_refs -= 1;
+    if !slot.runs() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (_, enable_port, bit) = ports(descriptor, number);
+            // SAFETY: as acpi_enable_gpe.
+            unsafe {
+                let old = read_port(enable_port);
+                write_port(enable_port, old & !bit);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = descriptor;
+    }
+    Ok(())
+}
+
+/// ACPICA `acpi_set_gpe_wake_mask(NULL, number, ACPI_GPE_ENABLE /
+/// ACPI_GPE_DISABLE)`: the GPE's `enable_for_wake` bit, written to the
+/// hardware only by [`enable_all_wakeup_gpes`] before a sleep state.
+pub fn acpi_set_gpe_wake_mask(number: u32, enable: bool) -> Result<(), WakeGpeError> {
+    block(number).ok_or(WakeGpeError::Unsupported)?;
+    CONTROL.lock()[number as usize].wake = enable;
+    Ok(())
+}
+
+/// The runtime reference count of `number` (`gpe_event_info->runtime_count`).
+pub fn runtime_refs(number: u32) -> u8 {
+    if number >= MAX_GPES as u32 {
+        return 0;
+    }
+    CONTROL.lock()[number as usize].run_refs
+}
+
+/// Whether `number` is in the wake mask (`enable_for_wake`), from
+/// [`acpi_set_gpe_wake_mask`] or a retained wake lease.
+pub fn in_wake_mask(number: u32) -> bool {
+    number < MAX_GPES as u32 && CONTROL.lock()[number as usize].wakes()
+}
+
+/// Write every enable byte of every valid FADT block from `mask(slot)`.
+/// `status` additionally clears every status byte first (W1C all ones).
+fn write_all_enables(clear_status: bool, mask: impl Fn(&Slot) -> bool) {
+    let slots = CONTROL.lock();
+    for candidate in [super::gpe0_block(), super::gpe1_block()]
+        .into_iter()
+        .flatten()
+    {
+        if !super::gpe_byte_ports_valid(candidate) {
+            continue;
+        }
+        let half = u64::from(candidate.byte_count / 2);
+        for byte in 0..half {
+            let mut value = 0u8;
+            for bit in 0..8u32 {
+                let number = candidate.base_gsi + byte as u32 * 8 + bit;
+                if number < MAX_GPES as u32 && mask(&slots[number as usize]) {
+                    value |= 1 << bit;
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: gpe_byte_ports_valid bounds every port of the block;
+            // CONTROL serializes the enable bytes with leases and enables.
+            unsafe {
+                let status = (candidate.address + byte) as u16;
+                if clear_status {
+                    write_port(status, 0xff);
+                }
+                write_port((candidate.address + half + byte) as u16, value);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = (value, clear_status);
+        }
+    }
+}
+
+/// ACPICA `acpi_hw_disable_all_gpes` (`acpi_disable_all_gpes`): every
+/// enable byte cleared (`acpi_hw_disable_gpe_block`), then every status
+/// byte (`acpi_hw_clear_gpe_block`). The software enables are kept, so
+/// [`enable_all_runtime_gpes`] can bring them back.
+pub fn disable_all_gpes() {
+    write_all_enables(true, |_| false);
+}
+
+/// ACPICA `acpi_hw_enable_all_wakeup_gpes`: only the wake mask enabled
+/// (`acpi_hw_enable_wakeup_gpe_block`), right before SLP_EN.
+pub fn enable_all_wakeup_gpes() {
+    write_all_enables(false, Slot::wakes);
+}
+
+/// ACPICA `acpi_hw_enable_all_runtime_gpes` (`acpi_enable_all_runtime_gpes`):
+/// the runtime set enabled again after a sleep transition did not happen.
+pub fn enable_all_runtime_gpes() {
+    write_all_enables(false, Slot::runs);
+}
+
+/// ACPICA `acpi_hw_clear_gpe_block` over every block.
+pub fn clear_all_gpe_status() {
+    let _slots = CONTROL.lock();
+    for candidate in [super::gpe0_block(), super::gpe1_block()]
+        .into_iter()
+        .flatten()
+    {
+        if !super::gpe_byte_ports_valid(candidate) {
+            continue;
+        }
+        for byte in 0..u64::from(candidate.byte_count / 2) {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: bounded by gpe_byte_ports_valid; status bytes are W1C.
+            unsafe {
+                write_port((candidate.address + byte) as u16, 0xff)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = byte;
+        }
+    }
 }
 
 /// Hard-IRQ read, atomics only. The platform SCI handler calls the power

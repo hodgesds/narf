@@ -283,6 +283,9 @@ The driver supplies, per device:
 | `tx_select_queue(frame)` | the queue a flow maps to (`ndo_select_queue`); a pure function of the flow |
 | `tx_link_speed_mbps()` | negotiated speed, 0 if unknown |
 | `try_xmit(q, frame, meta)` / `try_xmit_copy(q, bytes, meta)` | offer a frame to queue `q`; `Err(Busy)` while the queue is stopped or the frame does not fit, `Err(Dropped)` if it can never be sent |
+| `tx_select_queue_skb(frame, TxSkbInfo { priority, rx_queue })` | `netdev_core_pick_tx` with `skb->priority` and `skb_get_rx_queue`; default `tx_select_queue(frame)` |
+| `try_xmit_requeue(q, frame, meta)` | the qdisc's `dev_hard_start_xmit`: as `try_xmit`, but `Err((Busy, Some(frame)))` hands the frame back to be requeued; default `try_xmit` (a busy frame is lost) |
+| `tx_uses_picked_queue()` | `true`: a frame that finds its queue running goes to `try_xmit_requeue` / `try_xmit_copy` on the queue the stack picked (`skb->queue_mapping`); default `false`: the ordinary send hooks, which pick again |
 
 and creates one `TxQueue::new(TxQueueGeometry { ring_len, max_frame_descs })`
 per ring, from the ring's real length and the most descriptors one frame can
@@ -302,18 +305,41 @@ The driver then calls, on that `TxQueue`:
 | `run_wakeups()` | from the completion context after a reclaim batch and from a periodic task, holding no queue lock | `__netif_schedule` / `tcp_tsq_handler` |
 | `reset()` | after a ring reset discarded its frames | `netdev_tx_reset_queue` |
 
+A driver whose Linux original stops and wakes the queue itself, at its own
+thresholds, calls `stop()` and `wake()` where Linux calls them instead of
+`sent` / `completed` (the geometry's thresholds are then unused), and still
+runs the wake pass:
+
+| Call | When | Linux |
+| --- | --- | --- |
+| `stop()` | the driver's stop decision; idempotent, counts nothing | `netif_tx_stop_queue` |
+| `wake() -> bool` | the driver's wake decision; `true` (and one `restarts` count, the wake pass scheduled) only when the queue was stopped | `netif_tx_wake_queue` (after `__netif_subqueue_stopped`) |
+
 A frame larger than an empty ring (`!fits_empty_ring(descs)`) must be an
-error, never `Busy`. A frame sent through the ordinary send hook is accepted
-while descriptors remain: the descriptors below the stop threshold are the
-room pure ACKs, SYN/FIN/RST, retransmissions and non-TCP traffic use while
-bulk data waits. That room is not a guaranteed reserve — a queue stops after
-a post that leaves fewer than `max_frame_descs` free, so it is anywhere from
-nothing to one descriptor short of a worst-case frame — and because the
-ordinary hook ignores the stopped flag, traffic through it at or above the
-link's rate can hold the ring below the wake threshold and keep waiting TCP
-data out. A refused frame's buffer must be returned the way a completed
-frame's is, not freed. `try_xmit_copy` carries the connection's charge for
-the frame the driver builds.
+error, never `Busy`. A refused frame's buffer must be returned the way a
+completed frame's is, not freed. `try_xmit_copy` carries the connection's
+charge for the frame the driver builds.
+
+Every frame that is not new TCP data goes through the queue's qdisc
+(`TxQueue`, Linux's default `pfifo_fast` under `mq`): the stack picks the
+queue (`tx_select_queue_skb`); a running queue with an empty qdisc sends at
+once (`TCQ_F_CAN_BYPASS`); a stopped queue, or one with frames waiting,
+enqueues the frame in band `PRIO2BAND[priority & 15]` (three bands,
+`tx_queue_len` frames each, a full band drops: `NET_XMIT_DROP`). A busy
+refusal requeues the frame ahead of the bands (`dev_requeue_skb`): a
+`try_xmit_requeue` that hands it back, or an ordinary-hook refusal from a
+driver that stopped its queue. `run_wakeups` runs the qdisc first
+(`net_tx_action` → `qdisc_run`, one runner at a time, stopping at a stopped
+queue or a busy refusal) and then resumes waiting connections. No send path
+offers a frame to a stopped queue (`netif_xmit_frozen_or_stopped`);
+`PACKET_QDISC_BYPASS` frames skip the qdisc and are refused on a stopped
+queue (`__dev_direct_xmit`). A queue the driver replaced has its qdisc reset
+the next time it runs. `qdisc_len()`, `qdisc_drops()` and
+`qdisc_requeues()` report `qlen`, `drops` and `requeues`. `deactivate()` /
+`activate()` are `dev_deactivate` / `dev_activate` (`noop_qdisc` while
+deactivated: a frame offered is dropped and counted in `tx_dropped`, and
+the sender sees success, `NET_XMIT_CN`; what waited is dropped); a queue
+starts active.
 
 `TxQueue::stopped_too_long(now, threshold)` lets the driver's periodic task
 report a queue that stays stopped; igc logs one rate-limited line after a
@@ -331,6 +357,23 @@ under the queue's transmit lock, the per-queue receive task runs the wake
 pass after each poll and the 10 ms maintenance task runs it as well.
 `tx_queue_N_restart` counts wakes. `IgcError::TxBusy` is never counted in
 `tx_rejected`.
+
+Atlantic (aqc1xx) uses `stop()` / `wake()`: one persistent `TxQueue` per
+`netdev_queue` (32, `alloc_etherdev_mq`), bound to each TX ring
+(`AQ_NIC_RING2QMAP`) when the queues start and replaced only when the ring
+size changes; `aq_nic_xmit` stops it before the map once
+`avail <= AQ_CFG_SKB_FRAGS_MAX` (32) and `aq_vec_poll` wakes it after the
+clean once `avail > AQ_CFG_RESTART_DESC_THRES` (64), counting
+`queue_restarts`; the vector's poll runs the wake pass. `try_xmit_copy`
+copies into a frame that carries the charge until the clean. It sets
+`tx_uses_picked_queue`, so every frame goes to the queue the stack picked
+(`tx_select_queue_skb` is `netdev_pick_tx` → `skb_tx_hash` with
+`skb->priority` and a recorded RX queue), and `try_xmit_requeue` hands a
+`NETDEV_TX_BUSY` frame back. A registered device's queues each get a
+zero-copy pool (`txds / (AQ_CFG_SKB_FRAGS_MAX + 1)` buffers of 64 KiB,
+published with `enable_zero_copy_tx_context` when the queues start); the
+clean returns a pool buffer to its ring's pool. Carrier on / off call
+`TxQueue::activate` / `deactivate` (`dev_activate` / `dev_deactivate`).
 
 Not implemented: the adaptive per-queue byte limit of
 `lib/dynamic_queue_limits.c` (BQL). `sent`/`completed` already carry the

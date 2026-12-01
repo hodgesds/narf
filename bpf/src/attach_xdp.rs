@@ -68,9 +68,66 @@ impl BpfXdp {
     }
 }
 
+impl BpfXdp {
+    /// Map a run's outcome to the action: Linux's XDP action constants
+    /// (DROP=1, PASS=2, TX=3, REDIRECT=4), anything else returned is
+    /// `XDP_ABORTED`; `None` for a trap or a declined run (the frame passes).
+    fn action(outcome: Option<crate::interp::Outcome>) -> Option<XdpAction> {
+        let v = match outcome? {
+            crate::interp::Outcome::Returned(v) => v,
+            crate::interp::Outcome::Trapped(_) => return None,
+        };
+        Some(match v {
+            1 => XdpAction::Drop,
+            2 => XdpAction::Pass,
+            3 => XdpAction::Tx,
+            4 => match crate::kfuncs::take_xdp_redirect_target() {
+                Some(crate::kfuncs::RedirectTarget::Iface(ifindex)) => {
+                    XdpAction::Redirect { ifindex }
+                }
+                Some(crate::kfuncs::RedirectTarget::Cpu(cpu)) => XdpAction::RedirectCpu { cpu },
+                Some(crate::kfuncs::RedirectTarget::Broadcast { n, exclude_ingress }) => {
+                    let mut ports = [0u32; crate::kfuncs::MAX_BROADCAST_PORTS];
+                    let n = (n as usize).min(ports.len());
+                    let count = crate::kfuncs::copy_broadcast_ports(&mut ports[..n]);
+                    narf_net::bypass::classifier::stage_xdp_broadcast(
+                        &ports[..count],
+                        exclude_ingress,
+                    );
+                    XdpAction::Broadcast
+                }
+                None => XdpAction::Aborted,
+            },
+            _ => XdpAction::Aborted,
+        })
+    }
+}
+
 impl XdpProgram for BpfXdp {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn xdp_has_frags(&self) -> bool {
+        self.prog.xdp_has_frags()
+    }
+
+    /// `prog->aux->id`.
+    fn id(&self) -> u32 {
+        self.prog.id
+    }
+
+    /// `bpf_prog_run_xdp` on a driver's `xdp_buff`: the program runs on the
+    /// receive buffer in place (headroom, tailroom and frags included) and
+    /// leaves the resulting window in `xdp`. A trap passes the frame, as
+    /// [`Self::run`] does.
+    fn run_buff(
+        &self,
+        _iface: &str,
+        xdp: &mut narf_net::bypass::xdp_buff::XdpBuff<'_>,
+    ) -> XdpAction {
+        crate::kfuncs::clear_xdp_redirect_target();
+        Self::action(self.prog.run_xdp_buff(xdp)).unwrap_or(XdpAction::Pass)
     }
 
     fn run(&self, _iface: &str, frame: &mut [u8]) -> (XdpAction, usize) {
@@ -181,6 +238,83 @@ pub fn attach(
     }
     let name = iface.clone();
     install_xdp(cap, iface, Box::new(BpfXdp { prog, name }))
+}
+
+/// Attach `prog` to `iface` as BPF link `link_id` with the link's
+/// `XDP_FLAGS_*` (`bpf_xdp_link_attach` → `dev_xdp_attach_link`).
+///
+/// # Errors
+///
+/// As [`attach`], plus `dev_xdp_attach`'s refusals.
+pub fn attach_link(
+    cap: &narf_capabilities::Cap<crate::prog::BpfAttach, narf_capabilities::Grant>,
+    iface: &str,
+    link_id: u32,
+    prog: Arc<BpfProg>,
+    flags: u32,
+) -> Result<(), narf_net::bypass::classifier::ClassifyError> {
+    let x = xdp_prog(iface, prog)?;
+    narf_net::bypass::classifier::install_xdp_link(cap, iface, u64::from(link_id), x, flags)
+}
+
+/// Take BPF link `link_id` off `iface` (`dev_xdp_detach_link`).
+///
+/// # Errors
+///
+/// The classifier's capability checks, `-EINVAL` for a link that does not
+/// hold its mode's slot.
+pub fn detach_link(
+    cap: &narf_capabilities::Cap<crate::prog::BpfAttach, narf_capabilities::Grant>,
+    iface: &str,
+    link_id: u32,
+    flags: u32,
+) -> Result<(), narf_net::bypass::classifier::ClassifyError> {
+    narf_net::bypass::classifier::remove_xdp_link(cap, iface, u64::from(link_id), flags)
+}
+
+/// Swap BPF link `link_id`'s program on `iface` (`bpf_xdp_link_update`).
+///
+/// # Errors
+///
+/// As [`attach_link`]; `-ENOLINK` once the link was auto-detached.
+pub fn update_link(
+    cap: &narf_capabilities::Cap<crate::prog::BpfAttach, narf_capabilities::Grant>,
+    iface: &str,
+    link_id: u32,
+    prog: Arc<BpfProg>,
+) -> Result<(), narf_net::bypass::classifier::ClassifyError> {
+    let x = xdp_prog(iface, prog)?;
+    narf_net::bypass::classifier::update_xdp_link(cap, iface, u64::from(link_id), x)
+}
+
+/// `prog` as the classifier's [`XdpProgram`] — what `bpf_prog_get_type_dev`
+/// hands `dev_change_xdp_fd` for a netlink `IFLA_XDP_FD` — after the
+/// hook-type check [`attach`] makes.
+///
+/// # Errors
+///
+/// `WrongContext` for a program that is not an atomic XDP program.
+pub fn as_xdp_program(
+    prog: Arc<BpfProg>,
+) -> Result<Arc<dyn XdpProgram>, narf_net::bypass::classifier::ClassifyError> {
+    xdp_prog("xdp", prog)
+}
+
+/// The classifier's view of `prog`, after the hook-type check [`attach`]
+/// makes.
+fn xdp_prog(
+    iface: &str,
+    prog: Arc<BpfProg>,
+) -> Result<Arc<dyn XdpProgram>, narf_net::bypass::classifier::ClassifyError> {
+    if prog.context() != narf_bpf_verifier::Context::Atomic
+        || prog.linux_prog_type() != Some(crate::prog::BPF_PROG_TYPE_XDP)
+    {
+        return Err(narf_net::bypass::classifier::ClassifyError::WrongContext);
+    }
+    Ok(Arc::new(BpfXdp {
+        prog,
+        name: String::from(iface),
+    }))
 }
 
 /// Detach whatever program is on `iface`. Returns whether one was removed.

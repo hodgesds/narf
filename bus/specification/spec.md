@@ -107,6 +107,26 @@ layout), mask, then Multi-Message Enable and Enable last; it reads the whole
 capability back and fails unless it equals the snapshot. Drivers use it after
 a D3hot->D0 transition that kept the function owner (e.g. rtw89 WoW).
 
+The bus layer keeps every mapped MSI-X table reachable (Linux
+`dev->msix_base` + the MSI descriptors): the first `MsixTable` access that
+maps the table BAR registers it by bus address; dropping the table forgets
+it. `msix::save_msix(&authority, &device) -> Result<Option<SavedMsix>, _>`
+is the MSI-X part of `pci_save_state`: `None` with MSI-X off, otherwise every
+entry's message and Vector Control (`SavedMsix::entries`, `SavedMsixEntry`);
+`NotEnabled` when MSI-X is on but no table of the function is mapped.
+`msix::restore_msix(&authority, &device, &SavedMsix)` is
+`__pci_restore_msix_state`: INTx disabled, MSI-X enabled with MASKALL, each
+entry rewritten as `__pci_write_msi_msg` does (an unmasked entry masked
+around the message write, read back) and its Vector Control restored, then
+MASKALL cleared. `narf_power::pci_pm::EcamSleepIo` saves and restores it with
+the header and MSI.
+
+`MsixTable::program_vector` installs the vector's
+`narf_interrupts::affinity::Retarget` (`irq_set_affinity` for MSI-X:
+x86_64 recomposes the entry's address for the target CPU's APIC, masking an
+unmasked entry around the write; aarch64 moves the ITS event to the CPU's
+collection). VMD children are not retargetable.
+
 `pci_express::clear_and_set_link_control(cap, dev, clear, set) -> u16`
 read-modify-writes PCIe Link Control and returns the prior value (Linux
 `pcie_capability_clear_and_set_word(PCI_EXP_LNKCTL)`); `LNKCTL_ASPMC` names
@@ -352,6 +372,28 @@ means an observation exists, not that disable succeeded. Callers retain the
 observation before propagating a terminal error, because W1C may already
 have cleared the hardware cause. The existing `disarm` wrapper still returns
 an error unless terminal disable/readback succeeded.
+The PCI core's own PME semantics, for the PCI PM layer (`power/` §3.5a):
+
+```rust
+pub struct Pm { pub pmc: u16, pub pmcsr: u16 }   // pme_support(), d1_support(), d2_support()
+pub fn registers(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Result<Pm, PmeError>;
+pub fn write_pmcsr(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, pmcsr: u16)
+    -> Result<(), PmeError>;
+/// Linux `__pci_pme_active`.
+pub fn pme_active(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, enable: bool)
+    -> Result<(), PmeError>;
+/// The wake half of Linux `pci_pm_init`.
+pub fn pm_init(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Result<bool, PmeError>;
+```
+
+`registers` reads PMC and PMCSR (`Pci(CapNotPresent)` without a PM
+capability, `Unavailable` for a malformed one or an all-ones PMCSR);
+`write_pmcsr` writes PMCSR verbatim. `pme_active` is a no-op without
+PME_Support, else writes PMCSR with PME_Status acknowledged and PME_En set
+or cleared; unlike `arm` it neither refuses an enabled source nor reads the
+enable back. `pm_init` marks a PME-capable function wakeup-capable (§3.16)
+and turns its PME off, returning whether PME is supported.
+
 The `kernel-test` graph additionally exports the scoped
 `ecam::__test_windows` registration and one-window PME arm/disarm-receipt failure
 fixture. Both restore their prior test ownership and are absent from the
@@ -686,8 +728,10 @@ pub unsafe fn dma::pci_from_dt(blob: &[u8], domain: u16, devfns: Option<&[u8]>,
                                default_coherent: bool) -> Result<DmaDevice, IoError>;
 ```
 
-x86_64 is always coherent with no pools (Linux x86 `dev_is_dma_coherent`
-is constant true). aarch64 PCI functions take their host bridge node's
+A PCI function's `DmaDevice` starts with Linux's PCI default masks,
+`DMA_BIT_MASK(32)` for both (`pci_setup_device`), until its driver calls
+`dma_set_mask_and_coherent` (`io/` §3). x86_64 is always coherent with no
+pools (Linux x86 `dev_is_dma_coherent` is constant true). aarch64 PCI functions take their host bridge node's
 `of_dma_is_coherent` (non-coherent by default and for an unresolved
 `dma-mem` interconnect parent), the function node's `memory-region[0]`
 `shared-dma-pool` as device pool, and — non-coherent without one — the
@@ -712,6 +756,84 @@ pub fn p2pdma::map_type(provider: &BusDevice, client: &BusDevice) -> narf_io::p2
 
 These reads are passive fabric metadata taken without the peers' device
 capabilities, like `pci::upstream_bridge_commands`; nothing changes ACS.
+
+### 3.15 PCI driver shutdown
+
+```rust
+/// Linux `system_state` at `device_shutdown()`.
+pub enum SystemState { Restart, PowerOff }
+/// Linux `pci_driver::shutdown`.
+pub type PciShutdownFn = fn(device: BusDevice, cap: Cap<BusDeviceCap, Write>, state: SystemState);
+/// Companion registry keyed by match name (like `register_remove`).
+pub fn register_pci_shutdown(name: &'static str, shutdown: PciShutdownFn);
+/// `device_shutdown()` for bound PCI functions; returns the hooks run.
+pub fn shutdown_bound_pci_devices(authority: &Cap<BusRegistryCap, Grant>,
+                                  state: SystemState) -> Result<usize, CapError>;
+```
+
+`shutdown_bound_pci_devices` walks the recorded bindings (§9.6) newest
+first — Linux shuts devices down in reverse probe order — and invokes each
+bound match's shutdown hook with the bound device, a freshly minted
+`Cap<BusDeviceCap, Write>` (the probe mint) and the target state, which
+Linux drivers read from the `system_state` global (a halt powers off in
+NARF, so it reports `PowerOff`). A match without a hook is skipped (no
+`drv->shutdown`); bindings stay recorded. Bindings and hooks are copied
+out first, so no bus lock is held while a driver runs; hooks must be
+bounded and must not sleep on the scheduler. `PciMatch` itself carries no
+shutdown field, so existing match literals are untouched. The walk is run
+by `narf_power::system::reboot` / `power_off` after the legacy
+`register_shutdown_hook` list (`power/` §3.6).
+
+### 3.16 Device wakeup flags
+
+```rust
+/// Linux `drivers/base/power/wakeup.c` / `include/linux/pm_wakeup.h`.
+pub enum wakeup::WakeupError { NotCapable /* -EINVAL */, Exists /* -EEXIST */, AuthorityRevoked }
+pub fn wakeup::device_set_wakeup_capable(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice,
+                                         capable: bool) -> Result<(), WakeupError>;
+pub fn wakeup::device_wakeup_enable(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice)
+    -> Result<(), WakeupError>;
+pub fn wakeup::device_wakeup_disable(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice)
+    -> Result<(), WakeupError>;
+pub fn wakeup::device_set_wakeup_enable(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice,
+                                        enable: bool) -> Result<(), WakeupError>;
+pub fn wakeup::device_init_wakeup(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice,
+                                  enable: bool) -> Result<(), WakeupError>;
+pub fn wakeup::device_can_wakeup(device: &BusDevice) -> bool;
+pub fn wakeup::device_may_wakeup(device: &BusDevice) -> bool;
+// wakeup sources and the power/wakeup* sysfs group:
+pub struct wakeup::WakeupStats { event_count, active_count, relax_count, expire_count,
+    wakeup_count, active, total_time_ns, max_time_ns, last_time_ns, timer_expires_ns }
+pub fn wakeup::pm_wakeup_event(device: &BusDevice, msec: u32);
+pub fn wakeup::wakeup_stats(device: &BusDevice) -> Option<WakeupStats>;
+pub fn wakeup::set_events_check_enabled(enabled: bool);
+pub fn wakeup::wakeup_show(device: &BusDevice) -> String;
+pub fn wakeup::wakeup_store(device: &BusDevice, buf: &[u8]) -> Result<(), WakeupError>;
+pub type wakeup::SysfsHook = fn(&BusDevice, bool);
+pub fn wakeup::set_sysfs_hook(hook: SysfsHook);
+```
+
+Per bus device (keyed by `BusAddr`) the module keeps `can_wakeup` and
+whether a wakeup source is attached. Enabling needs `can_wakeup`
+(`-EINVAL`) and fails `-EEXIST` when a source is already attached
+(`device_wakeup_attach`); disabling a non-capable device is a no-op;
+clearing `can_wakeup` keeps the source, so `device_may_wakeup` (capable and
+attached) follows the capability. `pci::pme::pm_init` sets the capability
+for a PME-capable function; drivers enable it from ethtool WoL; the PCI PM
+layer (`power/` §3.5a) reads `device_may_wakeup`. Mutations check the
+device capability's epoch; queries need none.
+
+An attached source carries `struct wakeup_source`'s statistics, reset with
+the source. `pm_wakeup_event(dev, msec)` is `pm_wakeup_ws_event`: the event
+is counted (`wakeup_count` too while `events_check_enabled`), an inactive
+source activates, and it relaxes at once for `msec == 0`, else when its
+timer expires (`pm_wakeup_timer_fn`: `expire_count`), evaluated at the next
+event or read. `wakeup_show` / `wakeup_store` are `power/wakeup`
+(`enabled` / `disabled`, an empty line or `-EINVAL` without the
+capability; the store claims the device through the bus registry's own
+authority). A capability change calls the installed `SysfsHook`
+(`dpm_sysfs_wakeup_change`), with which sysfs merges or removes the
+group. There is no `/sys/class/wakeup` class.
 
 ## 4. Invariants & safety properties
 

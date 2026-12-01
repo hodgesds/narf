@@ -106,6 +106,20 @@ struct FragKey {
     daddr: [u8; 4],
     id: u16,
     protocol: u8,
+    /// `user`: whose queue (`IP_DEFRAG_LOCAL_DELIVER` or
+    /// `IP_DEFRAG_AF_PACKET`).
+    user: DefragUser,
+}
+
+/// `enum ip_defrag_users` (the two NARF reassembles for).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DefragUser {
+    /// `IP_DEFRAG_LOCAL_DELIVER`: `ip_local_deliver`.
+    LocalDeliver,
+    /// `IP_DEFRAG_AF_PACKET`: a `PACKET_FANOUT_FLAG_DEFRAG` group
+    /// (`ip_check_defrag`). Its queues send no ICMP on expiry
+    /// (`frag_expire_skip_icmp`).
+    AfPacket,
 }
 
 /// A run of contiguous fragments — `FRAG_CB(head)->frag_run_len` and the
@@ -151,6 +165,25 @@ struct Queue {
     mem: usize,
     /// `q->timer`: fires `ip_expire` `ipfrag_time` after creation.
     timer: FragTimerHandle,
+    /// The offset-0 fragment's MAC header, for an `IP_DEFRAG_AF_PACKET`
+    /// queue: the reassembled skb keeps the head's (`skb_morph`).
+    head_mac: Vec<u8>,
+    /// A queued fragment arrived without `CHECKSUM_UNNECESSARY`: the
+    /// reassembled datagram is `CHECKSUM_NONE` (`inet_frag_reasm_finish`:
+    /// `head->ip_summed != fp->ip_summed` sets `CHECKSUM_NONE`).
+    csum_none: bool,
+}
+
+/// A datagram [`ip_defrag_csum`] completed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reassembled {
+    /// The IPv4 datagram, header included.
+    pub packet: Vec<u8>,
+    /// `skb->ip_summed == CHECKSUM_UNNECESSARY` on the reassembled skb:
+    /// every fragment arrived with it.
+    pub csum_unnecessary: bool,
+    /// The head fragment's MAC header (AF_PACKET queues only).
+    pub head_mac: Vec<u8>,
 }
 
 /// A queue's expiry timer (`inet_frag_queue::timer`). It names its queue by
@@ -355,20 +388,129 @@ fn queue_insert(runs: &mut Vec<Run>, offset: usize, end: usize, data: &[u8]) -> 
 /// `None` while the datagram is incomplete or when the fragment was dropped
 /// (`ip_defrag` returning nonzero — the skb is consumed either way).
 pub fn ip_defrag(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> Option<Vec<u8>> {
+    ip_defrag_csum(net_ns_id, iface_in, packet, false).map(|r| r.packet)
+}
+
+/// [`ip_defrag`] for a fragment whose skb is `CHECKSUM_UNNECESSARY`
+/// (`csum_unnecessary`) or `CHECKSUM_NONE`. The reassembled datagram keeps
+/// `CHECKSUM_UNNECESSARY` only when every fragment had it: `ip_frag_queue`
+/// leaves an UNNECESSARY skb alone even when it trims it to a multiple of
+/// 8, and `inet_frag_reasm_finish` drops the head to `CHECKSUM_NONE` at the
+/// first fragment whose `ip_summed` differs.
+pub fn ip_defrag_csum(
+    net_ns_id: u64,
+    iface_in: &str,
+    packet: &[u8],
+    csum_unnecessary: bool,
+) -> Option<Reassembled> {
     let now = narf_scheduler::narf_time::monotonic_ns();
-    ip_defrag_at(now, net_ns_id, iface_in, packet)
+    ip_defrag_at_csum(now, net_ns_id, iface_in, packet, csum_unnecessary)
 }
 
 /// [`ip_defrag`] with an explicit clock, so the timeout can be exercised
 /// deterministically.
 #[doc(hidden)]
 pub fn ip_defrag_at(now_ns: u64, net_ns_id: u64, iface_in: &str, packet: &[u8]) -> Option<Vec<u8>> {
+    ip_defrag_at_csum(now_ns, net_ns_id, iface_in, packet, false).map(|r| r.packet)
+}
+
+/// [`ip_defrag_csum`] with an explicit clock.
+#[doc(hidden)]
+pub fn ip_defrag_at_csum(
+    now_ns: u64,
+    net_ns_id: u64,
+    iface_in: &str,
+    packet: &[u8],
+    csum_unnecessary: bool,
+) -> Option<Reassembled> {
+    defrag(
+        now_ns,
+        net_ns_id,
+        DefragUser::LocalDeliver,
+        iface_in,
+        packet,
+        csum_unnecessary,
+        &[],
+    )
+}
+
+/// What [`ip_check_defrag`] did with a frame.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckDefrag {
+    /// Not an IPv4 fragment (or not a well-formed one): use the frame as is.
+    Pass,
+    /// A fragment of an incomplete datagram (or a dropped one): the caller
+    /// stops (`ip_check_defrag` returning NULL).
+    Stolen,
+    /// The reassembled datagram behind the head fragment's MAC header.
+    Whole(Vec<u8>),
+}
+
+/// `ip_check_defrag(net, skb, IP_DEFRAG_AF_PACKET)` for `frame` (from its
+/// MAC header) with `protocol` and the network header at `net_off`.
+pub fn ip_check_defrag(
+    net_ns_id: u64,
+    iface_in: &str,
+    frame: &[u8],
+    net_off: usize,
+    protocol: u16,
+) -> CheckDefrag {
+    if protocol != 0x0800 {
+        return CheckDefrag::Pass;
+    }
+    let Some(iph) = frame.get(net_off..net_off + IPV4_MIN_HDR) else {
+        return CheckDefrag::Pass;
+    };
+    let ihl = usize::from(iph[0] & 0x0f) * 4;
+    if ihl < IPV4_MIN_HDR || iph[0] >> 4 != 4 {
+        return CheckDefrag::Pass;
+    }
+    let len = usize::from(u16::from_be_bytes([iph[2], iph[3]]));
+    if frame.len() < net_off + len || len < ihl {
+        return CheckDefrag::Pass;
+    }
+    let word = u16::from_be_bytes([iph[6], iph[7]]);
+    if word & (IP_MF | IP_OFFSET) == 0 {
+        return CheckDefrag::Pass;
+    }
+    // `pskb_trim_rcsum(skb, netoff + len)`, then `ip_defrag`.
+    let now = narf_scheduler::narf_time::monotonic_ns();
+    match defrag(
+        now,
+        net_ns_id,
+        DefragUser::AfPacket,
+        iface_in,
+        &frame[net_off..net_off + len],
+        false,
+        &frame[..net_off],
+    ) {
+        Some(r) => {
+            let mut whole = r.head_mac;
+            whole.extend_from_slice(&r.packet);
+            CheckDefrag::Whole(whole)
+        }
+        None => CheckDefrag::Stolen,
+    }
+}
+
+/// `ip_defrag(net, skb, user)`; `mac` is the fragment's MAC header (kept
+/// for an AF_PACKET queue's head).
+fn defrag(
+    now_ns: u64,
+    net_ns_id: u64,
+    user: DefragUser,
+    iface_in: &str,
+    packet: &[u8],
+    csum_unnecessary: bool,
+    mac: &[u8],
+) -> Option<Reassembled> {
     let (hdr, payload) = split(packet)?;
     let key = FragKey {
         saddr: [hdr[12], hdr[13], hdr[14], hdr[15]],
         daddr: [hdr[16], hdr[17], hdr[18], hdr[19]],
         id: u16::from_be_bytes([hdr[4], hdr[5]]),
         protocol: hdr[9],
+        user,
     };
 
     let mut all = FQDIRS.lock();
@@ -399,11 +541,13 @@ pub fn ip_defrag_at(now_ns: u64, net_ns_id: u64, iface_in: &str, packet: &[u8]) 
             created_ns: now_ns,
             mem: qsize,
             timer: FragTimerHandle::armed(net_ns_id, key),
+            head_mac: Vec::new(),
+            csum_none: false,
         });
         dir.mem += qsize;
         QUEUE_COUNT.fetch_add(1, Ordering::Relaxed);
     }
-    frag_queue(dir, key, iface_in, hdr, payload)
+    frag_queue(dir, key, iface_in, hdr, payload, csum_unnecessary, mac)
 }
 
 /// Split a validated IPv4 packet into header and (Total-Length-trimmed)
@@ -427,7 +571,9 @@ fn frag_queue(
     iface_in: &str,
     hdr: &[u8],
     payload: &[u8],
-) -> Option<Vec<u8>> {
+    csum_unnecessary: bool,
+    mac: &[u8],
+) -> Option<Reassembled> {
     let ihl = hdr.len();
     let tos = hdr[1];
     let frag_word = u16::from_be_bytes([hdr[6], hdr[7]]);
@@ -485,6 +631,7 @@ fn frag_queue(
     }
     q.meat += data.len();
     q.ecn |= ecn;
+    q.csum_none |= !csum_unnecessary;
     let charge = ihl + data.len() + SKB_TRUESIZE_OVERHEAD;
     q.mem += charge;
     dir.mem += charge;
@@ -492,6 +639,9 @@ fn frag_queue(
         q.first_in = true;
         q.head_hdr = hdr.to_vec();
         q.head_len = data.len();
+        if key.user == DefragUser::AfPacket {
+            q.head_mac = mac.to_vec();
+        }
     }
     let fragsize = data.len() + ihl;
     if fragsize > q.max_size {
@@ -541,7 +691,11 @@ fn frag_queue(
     let cs = ip_checksum(&out[..head_ihl]);
     out[10..12].copy_from_slice(&cs.to_be_bytes());
     dir.stats.oks += 1;
-    Some(out)
+    Some(Reassembled {
+        packet: out,
+        csum_unnecessary: !q.csum_none,
+        head_mac: q.head_mac,
+    })
 }
 
 /// One expired queue that owes the sender an ICMP error.
@@ -561,7 +715,8 @@ fn expire_queue(net_ns_id: u64, dir: &mut Fqdir, key: &FragKey) -> Option<Expire
     QUEUE_COUNT.fetch_sub(1, Ordering::Relaxed);
     dir.stats.fails += 1;
     dir.stats.timeout += 1;
-    if !q.first_in {
+    // `frag_expire_skip_icmp(IP_DEFRAG_AF_PACKET)`.
+    if !q.first_in || key.user == DefragUser::AfPacket {
         return None;
     }
     // The head is the lowest run; offset 0 is in it.

@@ -209,6 +209,11 @@ pub struct SkbView<'a> {
     pub hatype: u16,
     /// `skb->vlan_tci` / `skb->vlan_proto` when a tag is present.
     pub vlan: Option<(u16, u16)>,
+    /// `skb->queue_mapping` (on receive the recorded RX queue + 1,
+    /// `skb_record_rx_queue`; 0 when none was recorded).
+    pub queue_mapping: u16,
+    /// `skb->hash` (`skb_set_hash`; 0 when the driver set none).
+    pub hash: u32,
 }
 
 impl SkbView<'_> {
@@ -454,10 +459,13 @@ pub fn run(prog: &Program, skb: &SkbView<'_>) -> u32 {
                         SKF_AD_PKTTYPE => a = u32::from(skb.pkt_type & 7),
                         SKF_AD_IFINDEX => a = skb.ifindex,
                         SKF_AD_HATYPE => a = u32::from(skb.hatype),
-                        // NARF sk_buffs carry no mark, queue mapping or
-                        // flow hash: the fields read as Linux's zeroed
-                        // defaults for an skb that never had them set.
-                        SKF_AD_MARK | SKF_AD_QUEUE | SKF_AD_RXHASH => a = 0,
+                        // NARF sk_buffs carry no mark: it reads as Linux's
+                        // zeroed default for an skb that never had it set.
+                        SKF_AD_MARK => a = 0,
+                        // The raw fields (`queue_mapping`, `hash`), as the
+                        // receive path left them.
+                        SKF_AD_QUEUE => a = u32::from(skb.queue_mapping),
+                        SKF_AD_RXHASH => a = skb.hash,
                         SKF_AD_VLAN_TAG => a = skb.vlan.map_or(0, |(tci, _)| u32::from(tci)),
                         SKF_AD_VLAN_TAG_PRESENT => a = u32::from(skb.vlan.is_some()),
                         SKF_AD_VLAN_TPID => a = skb.vlan.map_or(0, |(_, tpid)| u32::from(tpid)),

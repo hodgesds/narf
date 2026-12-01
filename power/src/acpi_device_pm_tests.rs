@@ -1,0 +1,464 @@
+//! ACPI device PM (`power/acpi`): power-resource reference counting,
+//! `_DSW` / `_PSW`, wakeup enable / disable, D-state transitions,
+//! `acpi_dev_pm_get_state` and `acpi_power_off_prepare`, against a
+//! firmware model. Expected call sequences are Linux's
+//! (`drivers/acpi/power.c`, `device_pm.c`, `wakeup.c`, `sleep.c`).
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use narf_aml::Value;
+use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
+
+use super::*;
+
+/// A firmware call the model saw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Call {
+    Exec(String, Vec<u64>),
+    GpeOn(u32),
+    GpeOff(u32),
+    Mask(u32, bool),
+    DisableAll,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Obj {
+    Device,
+    Value(Value),
+    Method,
+    Fails,
+}
+
+/// Namespace + GPE model. `X._ON` / `X._OFF` set `X._STA` to 1 / 0.
+pub(crate) struct Model {
+    pub objects: IrqSafeSpinLock<Vec<(String, Obj)>>,
+    pub resources: Vec<(String, u8, u16)>,
+    pub log: IrqSafeSpinLock<Vec<Call>>,
+}
+
+impl Model {
+    pub fn new(objects: &[(&str, Obj)], resources: &[(&str, u8, u16)]) -> Arc<Self> {
+        Arc::new(Self {
+            objects: IrqSafeSpinLock::new(
+                objects
+                    .iter()
+                    .map(|(p, o)| (String::from(*p), o.clone()))
+                    .collect(),
+            ),
+            resources: resources
+                .iter()
+                .map(|(p, l, o)| (String::from(*p), *l, *o))
+                .collect(),
+            log: IrqSafeSpinLock::new(Vec::new()),
+        })
+    }
+    pub fn taken(&self) -> Vec<Call> {
+        core::mem::take(&mut *self.log.lock())
+    }
+    fn get(&self, path: &str) -> Option<Obj> {
+        self.objects
+            .lock()
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, o)| o.clone())
+    }
+    pub fn set(&self, path: &str, obj: Obj) {
+        let mut objects = self.objects.lock();
+        match objects.iter_mut().find(|(p, _)| p == path) {
+            Some(slot) => slot.1 = obj,
+            None => objects.push((String::from(path), obj)),
+        }
+    }
+}
+
+pub(crate) fn exec(path: &str, args: &[u64]) -> Call {
+    Call::Exec(String::from(path), args.to_vec())
+}
+
+impl AcpiFirmware for Model {
+    fn devices(&self) -> Vec<String> {
+        self.objects
+            .lock()
+            .iter()
+            .filter(|(_, o)| matches!(o, Obj::Device))
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.get(path).is_some()
+    }
+    fn evaluate(&self, path: &str) -> Result<Option<Value>, ()> {
+        match self.get(path) {
+            None => Ok(None),
+            Some(Obj::Value(v)) => Ok(Some(v)),
+            Some(_) => Err(()),
+        }
+    }
+    fn execute(&self, path: &str, args: &[Value]) -> Result<bool, ()> {
+        let obj = self.get(path);
+        if obj.is_none() {
+            return Ok(false);
+        }
+        self.log.lock().push(Call::Exec(
+            String::from(path),
+            args.iter().map(Value::as_integer).collect(),
+        ));
+        if matches!(obj, Some(Obj::Fails)) {
+            return Err(());
+        }
+        if let Some(res) = path.strip_suffix("._ON") {
+            self.set(&alloc::format!("{res}._STA"), Obj::Value(Value::Integer(1)));
+        } else if let Some(res) = path.strip_suffix("._OFF") {
+            self.set(&alloc::format!("{res}._STA"), Obj::Value(Value::Integer(0)));
+        }
+        Ok(true)
+    }
+    fn power_resource(&self, path: &str) -> Option<(u8, u16)> {
+        self.resources
+            .iter()
+            .find(|(p, _, _)| p == path)
+            .map(|(_, l, o)| (*l, *o))
+    }
+    fn setup_gpe_for_wake(&self, gpe: u32) -> bool {
+        gpe < 128
+    }
+    fn enable_gpe(&self, gpe: u32) -> bool {
+        self.log.lock().push(Call::GpeOn(gpe));
+        true
+    }
+    fn disable_gpe(&self, gpe: u32) {
+        self.log.lock().push(Call::GpeOff(gpe));
+    }
+    fn set_gpe_wake_mask(&self, gpe: u32, enable: bool) {
+        self.log.lock().push(Call::Mask(gpe, enable));
+    }
+    fn disable_all_gpes(&self) {
+        self.log.lock().push(Call::DisableAll);
+    }
+}
+
+pub(crate) fn int(v: u64) -> Obj {
+    Obj::Value(Value::Integer(v))
+}
+pub(crate) fn pkg(items: &[Value]) -> Obj {
+    Obj::Value(Value::Package(items.to_vec()))
+}
+pub(crate) fn path(p: &str) -> Value {
+    Value::String(String::from(p))
+}
+
+/// Restores `acpi_target_system_state` after a test changed it.
+pub(crate) struct Target;
+impl Drop for Target {
+    fn drop(&mut self) {
+        acpi_pm_end();
+    }
+}
+
+const RP: &str = "\\_SB.PCI0.RP01";
+
+fn smoke_power_acpi_wakeup_power_resources_and_gpe() -> TestResult {
+    // _PRW = { GPE 0x0d, S4, \_SB.PR01 }; PR01 is off, system level 4.
+    let model = Model::new(
+        &[
+            (RP, Obj::Device),
+            (
+                "\\_SB.PCI0.RP01._PRW",
+                pkg(&[Value::Integer(0x0d), Value::Integer(4), path("\\_SB.PR01")]),
+            ),
+            ("\\_SB.PCI0.RP01._DSW", Obj::Method),
+            ("\\_SB.PR01._STA", int(0)),
+            ("\\_SB.PR01._ON", Obj::Method),
+            ("\\_SB.PR01._OFF", Obj::Method),
+        ],
+        &[("\\_SB.PR01", 4, 0)],
+    );
+    let pm = AcpiPm::new(model.clone());
+    let Some(dev) = pm.device(RP) else {
+        return TestResult::Fail("device lookup failed");
+    };
+    // acpi_bus_get_wakeup_device_flags ends with _DSW(0, 0, 0).
+    if model.taken() != [exec("\\_SB.PCI0.RP01._DSW", &[0, 0, 0])] {
+        return TestResult::Fail("scan must run _DSW(0,0,0) once");
+    }
+    let w = dev.wakeup().unwrap_or_default();
+    if !w.valid || w.gpe != 0x0d || w.sleep_state != 4 || w.resources != ["\\_SB.PR01"] {
+        return TestResult::Fail("_PRW extraction differs from Linux");
+    }
+    let _target = Target;
+    acpi_pm_start(ACPI_STATE_S3);
+    // __acpi_device_wakeup_enable(adev, S3): resources on, _DSW(1, 3, 3),
+    // then the GPE.
+    if pm.acpi_pm_set_device_wakeup(Some(&dev), true) != 0
+        || model.taken()
+            != [
+                exec("\\_SB.PR01._ON", &[]),
+                exec("\\_SB.PCI0.RP01._DSW", &[1, 3, 3]),
+                Call::GpeOn(0x0d),
+            ]
+    {
+        return TestResult::Fail("wakeup enable order differs from Linux");
+    }
+    // A second enable re-prepares the wake power; the GPE keeps its one
+    // reference and enable_count becomes 2.
+    if pm.acpi_pm_set_device_wakeup(Some(&dev), true) != 0
+        || model.taken()
+            != [
+                exec("\\_SB.PCI0.RP01._DSW", &[0, 0, 0]),
+                exec("\\_SB.PR01._OFF", &[]),
+                exec("\\_SB.PR01._ON", &[]),
+                exec("\\_SB.PCI0.RP01._DSW", &[1, 3, 3]),
+            ]
+        || dev.wakeup().map(|w| w.enable_count) != Some(2)
+    {
+        return TestResult::Fail("re-enable differs from __acpi_device_wakeup_enable");
+    }
+    // acpi_device_wakeup_disable: GPE off, then the last preparation goes.
+    if pm.acpi_pm_set_device_wakeup(Some(&dev), false) != 0
+        || model.taken()
+            != [
+                Call::GpeOff(0x0d),
+                exec("\\_SB.PCI0.RP01._DSW", &[0, 0, 0]),
+                exec("\\_SB.PR01._OFF", &[]),
+            ]
+    {
+        return TestResult::Fail("wakeup disable differs from Linux");
+    }
+    // enable_count 1 left: Linux disables the GPE again, nothing prepared.
+    if pm.acpi_pm_set_device_wakeup(Some(&dev), false) != 0
+        || model.taken() != [Call::GpeOff(0x0d)]
+        || pm.acpi_pm_set_device_wakeup(Some(&dev), false) != 0
+        || !model.taken().is_empty()
+    {
+        return TestResult::Fail("enable_count accounting differs from Linux");
+    }
+    if pm.acpi_pm_set_device_wakeup(None, true) != -19 {
+        return TestResult::Fail("no companion must be -ENODEV");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/acpi",
+    smoke_power_acpi_wakeup_power_resources_and_gpe
+);
+
+fn smoke_power_acpi_dsw_failure_and_psw_fallback() -> TestResult {
+    let model = Model::new(
+        &[
+            (RP, Obj::Device),
+            (
+                "\\_SB.PCI0.RP01._PRW",
+                pkg(&[Value::Integer(9), Value::Integer(3)]),
+            ),
+            ("\\_SB.PCI0.RP01._PSW", Obj::Method),
+        ],
+        &[],
+    );
+    let pm = AcpiPm::new(model.clone());
+    let Some(dev) = pm.device(RP) else {
+        return TestResult::Fail("device lookup failed");
+    };
+    // No _DSW: _PSW(0) at scan, _PSW(1) when enabling.
+    if model.taken() != [exec("\\_SB.PCI0.RP01._PSW", &[0])]
+        || pm.acpi_pm_set_device_wakeup(Some(&dev), true) != 0
+        || model.taken() != [exec("\\_SB.PCI0.RP01._PSW", &[1]), Call::GpeOn(9)]
+    {
+        return TestResult::Fail("_PSW fallback differs from acpi_device_sleep_wake");
+    }
+    pm.acpi_device_wakeup_disable(&dev);
+    let _ = model.taken();
+    // A failing _PSW clears wakeup.flags.valid: -ENODEV, then -EINVAL.
+    model.set("\\_SB.PCI0.RP01._PSW", Obj::Fails);
+    if pm.acpi_pm_set_device_wakeup(Some(&dev), true) != -19
+        || dev.can_wakeup()
+        || pm.acpi_pm_set_device_wakeup(Some(&dev), true) != -22
+    {
+        return TestResult::Fail("a failed _PSW must invalidate the wakeup");
+    }
+    // A _PRW naming a non-power-resource fails extraction: no wakeup.
+    let bad = Model::new(
+        &[
+            (RP, Obj::Device),
+            (
+                "\\_SB.PCI0.RP01._PRW",
+                pkg(&[Value::Integer(9), Value::Integer(3), Value::Integer(7)]),
+            ),
+        ],
+        &[],
+    );
+    let pm = AcpiPm::new(bad);
+    if pm.device(RP).is_none_or(|d| d.wakeup().is_some()) {
+        return TestResult::Fail("a non-reference _PRW element must be -ENODATA");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/acpi", smoke_power_acpi_dsw_failure_and_psw_fallback);
+
+const EP: &str = "\\_SB.PCI0.RP01.PXSX";
+
+fn d3cold_model() -> Arc<Model> {
+    Model::new(
+        &[
+            (RP, Obj::Device),
+            (EP, Obj::Device),
+            (
+                "\\_SB.PCI0.RP01.PXSX._PR0",
+                pkg(&[path("\\_SB.PCI0.RP01.PXP")]),
+            ),
+            (
+                "\\_SB.PCI0.RP01.PXSX._PR3",
+                pkg(&[path("\\_SB.PCI0.RP01.PXP")]),
+            ),
+            ("\\_SB.PCI0.RP01.PXSX._PS0", Obj::Method),
+            ("\\_SB.PCI0.RP01.PXSX._PS3", Obj::Method),
+            ("\\_SB.PCI0.RP01.PXSX._S3D", int(3)),
+            ("\\_SB.PCI0.RP01.PXSX._S3W", int(4)),
+            (
+                "\\_SB.PCI0.RP01.PXSX._PRW",
+                pkg(&[Value::Integer(0x69), Value::Integer(4)]),
+            ),
+            ("\\_SB.PCI0.RP01.PXP._STA", int(1)),
+            ("\\_SB.PCI0.RP01.PXP._ON", Obj::Method),
+            ("\\_SB.PCI0.RP01.PXP._OFF", Obj::Method),
+        ],
+        &[("\\_SB.PCI0.RP01.PXP", 0, 0)],
+    )
+}
+
+fn smoke_power_acpi_device_set_power_d3cold() -> TestResult {
+    let model = d3cold_model();
+    let pm = AcpiPm::new(model.clone());
+    let Some(dev) = pm.device(EP) else {
+        return TestResult::Fail("device lookup failed");
+    };
+    // acpi_bus_get_power_flags: D0, D3hot, D3cold (_PR0 and _PR3 lists).
+    // acpi_bus_init_power: PXP is on, so D0; its reference is taken (_ON)
+    // and _PS0 runs.
+    if !dev.power_manageable()
+        || !dev.state_valid(ACPI_STATE_D3_COLD)
+        || dev.state_valid(ACPI_STATE_D1)
+        || dev.power_state() != ACPI_STATE_D0
+        || model.taken()
+            != [
+                exec("\\_SB.PCI0.RP01.PXP._ON", &[]),
+                exec("\\_SB.PCI0.RP01.PXSX._PS0", &[]),
+            ]
+        || pm.resource("\\_SB.PCI0.RP01.PXP").map(|r| r.ref_count) != Some(1)
+    {
+        return TestResult::Fail("power flags / initial state differ from Linux");
+    }
+    // D3cold: _PS3, then the D0 resources dropped (_OFF).
+    if pm.acpi_device_set_power(&dev, ACPI_STATE_D3_COLD) != 0
+        || dev.power_state() != ACPI_STATE_D3_COLD
+        || model.taken()
+            != [
+                exec("\\_SB.PCI0.RP01.PXSX._PS3", &[]),
+                exec("\\_SB.PCI0.RP01.PXP._OFF", &[]),
+            ]
+    {
+        return TestResult::Fail("D3cold entry differs from acpi_device_set_power");
+    }
+    // D3cold -> D3hot is "Cannot transition"; D0: resources first, then
+    // _PS0.
+    if pm.acpi_device_set_power(&dev, ACPI_STATE_D3_HOT) != -19
+        || pm.acpi_device_set_power(&dev, ACPI_STATE_D0) != 0
+        || model.taken()
+            != [
+                exec("\\_SB.PCI0.RP01.PXP._ON", &[]),
+                exec("\\_SB.PCI0.RP01.PXSX._PS0", &[]),
+            ]
+        || dev.power_state() != ACPI_STATE_D0
+    {
+        return TestResult::Fail("D0 exit differs from acpi_device_set_power");
+    }
+    // acpi_dev_pm_get_state for S3 with wakeup: _S3D = 3, _S3W = 4.
+    let _target = Target;
+    acpi_pm_start(ACPI_STATE_S3);
+    if pm.acpi_dev_pm_get_state(&dev, true, ACPI_STATE_S3) != Ok((3, 4))
+        || pm.acpi_pm_device_sleep_state(&dev, true, ACPI_STATE_D3_COLD) != 4
+        || pm.acpi_pm_device_sleep_state(&dev, true, ACPI_STATE_D3_HOT) != 3
+        // Without wakeup _SxW is not consulted: D3cold is the floor.
+        || pm.acpi_dev_pm_get_state(&dev, false, ACPI_STATE_S3) != Ok((3, 4))
+        || pm.acpi_pm_device_sleep_state(&dev, true, ACPI_STATE_D2) != -22
+    {
+        return TestResult::Fail("acpi_dev_pm_get_state differs from Linux");
+    }
+    // _S0W absent at S0 with a valid _PRW: D0..D3cold.
+    acpi_pm_end();
+    if pm.acpi_dev_pm_get_state(&dev, true, ACPI_STATE_S0) != Ok((0, 4)) {
+        return TestResult::Fail("S0 range differs from Linux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/acpi", smoke_power_acpi_device_set_power_d3cold);
+
+fn smoke_power_acpi_power_off_prepare_sets_wake_mask_then_disables_gpes() -> TestResult {
+    let model = Model::new(
+        &[
+            (RP, Obj::Device),
+            (
+                "\\_SB.PCI0.RP01._PRW",
+                pkg(&[Value::Integer(9), Value::Integer(5)]),
+            ),
+            ("\\_SB.PCI0.RP02", Obj::Device),
+            (
+                "\\_SB.PCI0.RP02._PRW",
+                pkg(&[Value::Integer(10), Value::Integer(4)]),
+            ),
+            ("\\_PTS", Obj::Method),
+            ("\\_SST", Obj::Method),
+        ],
+        &[],
+    );
+    let pm = AcpiPm::new(model.clone());
+    let (Some(rp1), Some(rp2)) = (pm.device(RP), pm.device("\\_SB.PCI0.RP02")) else {
+        return TestResult::Fail("device lookup failed");
+    };
+    // Both prepared for wake (pci_wake_from_d3 in their drivers' shutdown).
+    if pm.acpi_pm_set_device_wakeup(Some(&rp1), true) != 0
+        || pm.acpi_pm_set_device_wakeup(Some(&rp2), true) != 0
+    {
+        return TestResult::Fail("wakeup enable failed");
+    }
+    let _ = model.taken();
+    // acpi_power_off_prepare: acpi_enable_wakeup_devices(S5) only marks a
+    // device whose _PRW reaches S5, then _PTS(5), _SST(off), and every
+    // GPE disabled.
+    pm.acpi_power_off_prepare();
+    if model.taken()
+        != [
+            Call::Mask(9, true),
+            exec("\\_PTS", &[5]),
+            exec("\\_SST", &[0]),
+            Call::DisableAll,
+        ]
+    {
+        return TestResult::Fail("acpi_power_off_prepare differs from Linux");
+    }
+    // S4 reaches both; S3 _SST is "sleeping".
+    pm.acpi_sleep_prepare(ACPI_STATE_S4);
+    if model.taken()
+        != [
+            Call::Mask(9, true),
+            Call::Mask(10, true),
+            exec("\\_PTS", &[4]),
+            exec("\\_SST", &[4]),
+        ]
+    {
+        return TestResult::Fail("acpi_sleep_prepare(S4) differs from Linux");
+    }
+    pm.acpi_disable_wakeup_devices(ACPI_STATE_S4);
+    if model.taken() != [Call::Mask(9, false), Call::Mask(10, false)] {
+        return TestResult::Fail("acpi_disable_wakeup_devices differs from Linux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/acpi",
+    smoke_power_acpi_power_off_prepare_sets_wake_mask_then_disables_gpes
+);

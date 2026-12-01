@@ -99,6 +99,9 @@ const PL_LICENSE: usize = 16;
 const PL_LOG_LEVEL: usize = 24;
 const PL_LOG_SIZE: usize = 28;
 const PL_LOG_BUF: usize = 32;
+const PL_PROG_FLAGS: usize = 44;
+/// `BPF_F_XDP_HAS_FRAGS`: the XDP program handles multi-buffer frames.
+const BPF_F_XDP_HAS_FRAGS: u32 = 1 << 5;
 const PL_PROG_NAME: usize = 48;
 const PL_FD_ARRAY: usize = 120;
 const PL_LOG_TRUE_SIZE: usize = 140;
@@ -586,6 +589,8 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             gpl_compatible,
             created_by_uid: read_uidgid(current_task_id()).euid,
             linux_prog_type: Some(prog_type),
+            // `prog->aux->xdp_has_frags = attr->prog_flags & BPF_F_XDP_HAS_FRAGS`.
+            xdp_has_frags: u32_at(&attr, PL_PROG_FLAGS) & BPF_F_XDP_HAS_FRAGS != 0,
         },
     );
     let prog = match load_result {

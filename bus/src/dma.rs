@@ -39,7 +39,12 @@ use crate::BusDevice;
 /// PCI segment other than 0 (the 16-bit requester ID has no segment) is
 /// `NotMapped` there.
 pub fn configure(device: &BusDevice) -> Result<DmaDevice, IoError> {
-    let dma = configure_coherence(device)?;
+    let mut dma = configure_coherence(device)?;
+    if matches!(device.kind, crate::BusKind::Pcie { .. }) {
+        // pci_setup_device: a PCI function starts at DMA_BIT_MASK(32)
+        // until its driver calls dma_set_mask_and_coherent.
+        dma = dma.with_pci_default_masks();
+    }
     if narf_io::iommu::mode() != narf_io::iommu::IommuMode::PerDomain {
         return Ok(dma);
     }

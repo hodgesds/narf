@@ -3396,6 +3396,107 @@ fn smoke_bpf_xdp_adjust_head_grow_past_headroom_enomem() -> TestResult {
 }
 kernel_test_in!("bpf", smoke_bpf_xdp_adjust_head_grow_past_headroom_enomem);
 
+/// `bpf_prog_run_xdp` on a driver's multi-buffer `xdp_buff`
+/// (`BpfProg::run_xdp_buff`): `bpf_xdp_get_buff_len` counts the frags
+/// (`xdp_get_buff_len`), `bpf_xdp_load_bytes` reads at offset 60 — 10 bytes
+/// into the first frag — `bpf_xdp_store_bytes` writes those bytes over the
+/// head, and `bpf_xdp_adjust_tail(-20)` shrinks the last frag
+/// (`bpf_xdp_frags_shrink_tail`). The program returns the length it first
+/// saw; the intrinsics make it interpreted.
+fn smoke_bpf_xdp_buff_frags_helpers() -> TestResult {
+    let insns = asm(&[
+        mov_reg(6, 1),
+        call("bpf_xdp_get_buff_len"),
+        mov_reg(7, 0),
+        st_imm(10, -8, 0),
+        mov_reg(1, 6),
+        mov_imm(2, 60),
+        mov_reg(3, 10),
+        alu_imm(AluOp::Add, 3, -8),
+        mov_imm(4, 8),
+        call("bpf_xdp_load_bytes"),
+        jne_imm(0, 0, 13),
+        mov_reg(1, 6),
+        mov_imm(2, 0),
+        mov_reg(3, 10),
+        alu_imm(AluOp::Add, 3, -8),
+        mov_imm(4, 8),
+        call("bpf_xdp_store_bytes"),
+        jne_imm(0, 0, 6),
+        mov_reg(1, 6),
+        mov_imm(2, -20),
+        call("bpf_xdp_adjust_tail"),
+        jne_imm(0, 0, 2),
+        mov_reg(0, 7),
+        EXIT,
+        mov_imm(0, 0),
+        EXIT,
+    ]);
+    let Ok(prog) = load_xdp("xdp-frags", insns) else {
+        return TestResult::Fail("load rejected the multi-buffer helpers");
+    };
+    if prog.is_jited() {
+        return TestResult::Fail("a program calling an XDP intrinsic was JITed");
+    }
+    let mut hard = alloc::vec![0u8; 256 + 50 + 320];
+    let mut f0 = alloc::vec![0u8; 30];
+    let mut f1 = alloc::vec![0u8; 30];
+    for (i, b) in f0.iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let mut xb = narf_net::bypass::xdp_buff::XdpBuff::new(&mut hard, 256, 50);
+    xb.frags.push(&mut f0, 30);
+    xb.frags.push(&mut f1, 30);
+    let out = prog.run_xdp_buff(&mut xb);
+    let (data, data_end, len, nr) = (xb.data, xb.data_end, xb.buff_len(), xb.nr_frags());
+    let last = xb.frags.frags.get(1).map(|f| f.size);
+    drop(xb);
+    if out != Some(Outcome::Returned(110)) {
+        return TestResult::Fail("bpf_xdp_get_buff_len did not count the frags");
+    }
+    if data != 256 || data_end != 306 || len != 90 || nr != 2 || last != Some(10) {
+        return TestResult::Fail("bpf_xdp_adjust_tail(-20) did not trim the last frag");
+    }
+    if hard[256..264] != [10, 11, 12, 13, 14, 15, 16, 17] {
+        return TestResult::Fail("load_bytes / store_bytes across the frags wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bpf", smoke_bpf_xdp_buff_frags_helpers);
+
+/// `bpf_xdp_adjust_head` on a driver's `xdp_buff` follows Linux's bounds:
+/// `data` may go down to `data_hard_start + sizeof(struct xdp_frame)` (40)
+/// and no further (`-EINVAL`, not the staged path's `-ENOMEM`); the run
+/// leaves the moved `data` in the buffer.
+fn smoke_bpf_xdp_buff_adjust_head_bounds() -> TestResult {
+    let insns = asm(&[
+        mov_reg(6, 1),
+        mov_imm(2, -216),
+        call("bpf_xdp_adjust_head"),
+        jne_imm(0, 0, 4),
+        mov_reg(1, 6),
+        mov_imm(2, -1),
+        call("bpf_xdp_adjust_head"),
+        EXIT,
+        mov_imm(0, 1),
+        EXIT,
+    ]);
+    let Ok(prog) = load_xdp("xdp-head-bounds", insns) else {
+        return TestResult::Fail("load rejected an adjust_head program");
+    };
+    let mut hard = alloc::vec![0u8; 256 + 60 + 320];
+    let mut xb = narf_net::bypass::xdp_buff::XdpBuff::new(&mut hard, 256, 60);
+    let out = prog.run_xdp_buff(&mut xb);
+    if out != Some(Outcome::Returned((-22i64) as u64)) {
+        return TestResult::Fail("adjust_head below sizeof(struct xdp_frame) was not -EINVAL");
+    }
+    if xb.data != 40 || xb.data_end != 316 {
+        return TestResult::Fail("adjust_head(-216) did not move data to 40");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bpf", smoke_bpf_xdp_buff_adjust_head_bounds);
+
 fn smoke_bpf_xdp_unknown_action_aborts() -> TestResult {
     // Linux treats an unrecognised XDP return as XDP_ABORTED. So does this: a
     // program returning nonsense drops the frame *and is counted*, rather than

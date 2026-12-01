@@ -60,9 +60,19 @@
 //!
 //! ## Numbering
 //!
-//! `hwmon<N>` indexes increment per registered device in the order
-//! `registry::devices()` returns them (probe order, typically
-//! k10temp=0, coretemp=1, nct6775=2, dell_smm=3 on a Dell/AMD laptop).
+//! `hwmon<N>` is the device's `registry::HwmonId` (Linux `hwmon_ida`):
+//! the lowest id free when it registered, so in probe order without
+//! removals (typically k10temp=0, coretemp=1, nct6775=2, dell_smm=3 on a
+//! Dell/AMD laptop), and an unregistered device's number is reused.
+//!
+//! ## Late registration and removal
+//!
+//! The bridge runs once at Stage::Late; a device registered after it
+//! (a PCI function probed later, a hot-plugged NIC) gets its node at
+//! registration, and `registry::unregister_device` removes it. Each
+//! node announces itself like Linux `device_add` / `device_del`: a
+//! KOBJ_ADD uevent once its attributes exist, a KOBJ_REMOVE before it
+//! goes (`SUBSYSTEM=hwmon`, `DEVPATH=/class/hwmon/hwmon<N>`).
 //!
 //! Within each device, labels are numbered starting at 1:
 //! - temperature labels → `temp1_*`, `temp2_*`, ...
@@ -86,9 +96,12 @@ use alloc::sync::Arc;
 
 use narf_filesystem::sysfs::{
     class_device_register, class_register, kobject_add_attr, kobject_add_writable_attr,
+    kobject_emit_uevent,
 };
+use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
 
+use crate::registry::HwmonId;
 use crate::HwmonDevice;
 
 // ── Label classification ──────────────────────────────────────────────
@@ -115,6 +128,9 @@ fn classify_label(dev: &dyn HwmonDevice, label: &str) -> Option<LabelKind> {
         || label.starts_with("Core")
         || label.starts_with("Package")
         || matches!(label, "cpu" | "gpu" | "hdd" | "ambient")
+        // Linux driver labels such as atlantic's "PHY Temperature" /
+        // "MAC Temperature" (aq_drvinfo.c).
+        || label.ends_with("Temperature")
     {
         return Some(LabelKind::Temp);
     }
@@ -141,29 +157,64 @@ fn classify_label(dev: &dyn HwmonDevice, label: &str) -> Option<LabelKind> {
 
 // ── Attr name interning ───────────────────────────────────────────────
 
+/// Strings already interned (attribute names and labels are few and
+/// repeat across devices and re-registrations).
+static INTERNED: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<&'static str>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
 /// Intern a dynamically-generated attribute name as `&'static str`.
 ///
-/// Leaks a small heap allocation once per attribute at bridge-init time.
-/// Total size: ≲ 512 bytes for a fully-populated 4-device system.
+/// Leaks a small heap allocation once per distinct string, so devices
+/// registered and unregistered after boot reuse the names instead of
+/// leaking more. Total size: ≲ 512 bytes for a fully-populated 4-device
+/// system.
 fn intern(s: String) -> &'static str {
-    Box::leak(s.into_boxed_str())
+    let mut g = INTERNED.lock();
+    if let Some(hit) = g.iter().find(|i| **i == s) {
+        return hit;
+    }
+    let leaked: &'static str = Box::leak(s.into_boxed_str());
+    g.push(leaked);
+    leaked
 }
 
 // ── Bridge entry point ────────────────────────────────────────────────
 
 /// Populate `/sys/class/hwmon/hwmon<N>/` for every device in the
-/// hwmon registry.
+/// hwmon registry (`N` is the device's [`HwmonId`]).
 ///
 /// Called from a `Stage::Late` initcall (after all `Stage::Subsys` driver
-/// probes have completed) so every device is already in the registry.
+/// probes have completed). From then on a device registered later is
+/// published by `registry::register_device` ([`publish_device`]) and an
+/// unregistered one removed ([`unpublish_device`]), as Linux
+/// `hwmon_device_register_with_info` / `hwmon_device_unregister` add and
+/// remove the class device whenever a driver calls them.
 ///
 /// Linux ref: `hwmon_device_register_with_info` (drivers/hwmon/hwmon.c:597).
 pub fn populate_hwmon_class() {
     let class_hwmon = class_register("hwmon");
-
-    for (idx, dev) in crate::registry::devices().into_iter().enumerate() {
-        populate_one_device(class_hwmon.clone(), idx, dev);
+    crate::registry::mark_bridge_ready();
+    for (id, dev) in crate::registry::devices_with_ids() {
+        populate_one_device(class_hwmon.clone(), id.0 as usize, dev);
     }
+}
+
+/// A device registered after [`populate_hwmon_class`] ran: its
+/// `hwmon<id>` node (Linux `__hwmon_device_register` → `device_register`).
+pub(crate) fn publish_device(id: HwmonId, dev: Arc<dyn HwmonDevice + Send + Sync>) {
+    populate_one_device(class_register("hwmon"), id.0 as usize, dev);
+}
+
+/// Linux `hwmon_device_unregister` → `device_unregister` → `device_del`:
+/// the KOBJ_REMOVE uevent, then the `hwmon<id>` node goes (its attribute
+/// closures, and with them the device references they hold, go with it).
+pub(crate) fn unpublish_device(id: HwmonId) {
+    let class_hwmon = class_register("hwmon");
+    let name = format!("hwmon{}", id.0);
+    if let Some(kobj) = class_hwmon.get_child(&name) {
+        kobject_emit_uevent(&kobj, UeventAction::Remove);
+    }
+    class_hwmon.remove_child(&name);
 }
 
 /// Build `/sys/class/hwmon/hwmon<idx>/` for a single device.
@@ -220,6 +271,11 @@ fn populate_one_device(
             }
         }
     }
+
+    // Linux `device_add`: the attribute groups exist before the
+    // KOBJ_ADD uevent (`ACTION=add`, `DEVPATH=/class/hwmon/hwmon<N>`,
+    // `SUBSYSTEM=hwmon`), so a udev rule reading `name` sees it.
+    kobject_emit_uevent(&kobj, UeventAction::Add);
 }
 
 // ── Per-sensor attribute builders ─────────────────────────────────────

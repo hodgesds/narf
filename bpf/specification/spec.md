@@ -381,6 +381,18 @@ program's provenance. `BpfProg::load_time_ns()` and
 `BpfProg::created_by_uid()` expose the immutable values through
 `bpf_prog_info.load_time` and `created_by_uid`. Direct in-kernel loaders have
 no userspace credential and therefore use uid 0.
+`BPF_F_XDP_HAS_FRAGS` in `prog_flags` is kept as `LoadMetadata::xdp_has_frags`
+(`prog->aux->xdp_has_frags`, false for in-kernel loaders);
+`BpfProg::xdp_has_frags()` exposes it and an XDP attach hands it to the
+interface's native driver (`XdpProgram::xdp_has_frags`, net's `ndo_bpf`
+seam). A driver's refusal of the attach is `LinkError::Driver(errno)`,
+returned by `bpf(2)` as that errno, as are `dev_xdp_attach`'s own refusals.
+`BpfLink::create_xdp(caps, iface, prog, flags)` is `bpf_xdp_link_attach`:
+`link_create.flags` are the link's `XDP_FLAGS_*` (mode bits only), the link
+takes its mode's slot (`dev_xdp_attach_link`), its detach is
+`dev_xdp_detach_link` and `BpfLink::update` is `bpf_xdp_link_update`
+(`BPF_F_REPLACE` mismatch: `-EPERM`). `BpfXdp::id()` is the program id.
+`attach_xdp::as_xdp_program` wraps a program for netlink `IFLA_XDP_FD`.
 
 ### 3.11 Program verifier log
 
@@ -479,6 +491,16 @@ caller `ctx_in`/`ctx_out`, CPU selection and batch mode, normalises zero repeat
 to one, and caps one synchronous call at a 64 KiB frame and 1024 iterations.
 Because XDP frames are currently immutable, `data_out` is the copied input;
 short output receives its prefix and the actual size with `ENOSPC`.
+
+`BpfProg::run_xdp_buff(&mut XdpBuff)` runs a program on a native driver's
+`xdp_buff` in place: `data` / `data_end` point into the head buffer (real
+headroom and tailroom), and `bpf_xdp_adjust_head` / `_tail` follow Linux's
+`xdp_buff` bounds (`-EINVAL`; the staged generic path keeps its `-ENOMEM`).
+`bpf_xdp_get_buff_len(ctx)`, `bpf_xdp_load_bytes(ctx, off, buf, len)` and
+`bpf_xdp_store_bytes(ctx, off, buf, len)` are interpreter intrinsics
+(`kfuncs::is_xdp_intrinsic`; the JIT refuses a program calling one) over the
+buffer's `skb_shared_info` frags (`net::bypass::xdp_buff`); on a linear or
+staged frame they see the linear part only.
 
 The interpreter independently bounds each packet load against the exact
 borrowed slice. The JIT emits a direct read only for a verifier-published

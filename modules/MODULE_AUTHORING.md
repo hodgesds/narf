@@ -212,6 +212,69 @@ So the surface is small and grows deliberately. Today:
 | `narf_netif_register` | `(u64, *const u8, usize, *mut u32) -> i32` | register a copy-mode Ethernet interface and TX callback; requires `NetIface` |
 | `narf_netif_register_with_context` | `(u64, *const u8, usize, *mut u32) -> i32` | TX callback receives `(dev_token, frame, len)`; use for multiple devices per module; requires `NetIface` |
 | `narf_netif_rx` | `(u64, u32, *mut u8, usize) -> i32` | synchronously deliver copied RX bytes to the registered interface |
+| `narf_netif_name` | `(u64, u32, *mut u8, usize, *mut usize) -> i32` | the kernel's name of this module's interface (`eth%d`); `-105` with the needed length when short; requires `NetIface` |
+| `narf_netif_rx_meta` | `(u64, u32, *mut u8, usize, u32, u32, u32, u32, u32, u64) -> i32` | `narf_netif_rx` with the skb fields: queue (`u32::MAX` none), VLAN (bit 16 a stripped tag, low 16 its TCI), checksum (bit 0 L3, bit 1 L4, bits 4..7 `CHECKSUM_UNNECESSARY` level + 1, bits 16..31 `gro_segs`), hash, hash type (0 none, 1 L2, 2 L3, 3 L4), timestamp (`u64::MAX` none); requires `NetIface` |
+| `narf_netif_set_link_info` | `(u64, u32, u32, u32, u32) -> i32` | carrier (0/1) with speed in Mbit/s (0 unknown) and duplex (0 unknown, 1 half, 2 full); requires `NetIface` |
+| `narf_netif_set_tx_meta_callback` | `(u64, u32, usize) -> i32` | replace the TX callback with `extern "C" fn(dev, frame, len, meta: u64) -> i32`; `meta` bits 0..1 L4 checksum (0 none, 1 TCP, 2 UDP, 3 SCTP), bit 2 `more`, 16..31 TSO MSS, bit 32 VLAN insert, 48..63 its TCI; requires `NetIface` |
+| `narf_netif_set_offloads` | `(u64, u32, u32, u32) -> i32` | advertise the frame-contract offloads: flags bit 0 TX checksum, bit 1 RX checksum, bit 2 VLAN insert, and the largest TSO frame; TX offloads need the meta callback first (`-95`); requires `NetIface` |
+| `narf_netif_set_hw_features` | `(u64, u32, u64, u64) -> i32` | the driver's own `NETIF_F_*` `hw_features` / `features` outside the frame contract (`ethtool -k`); requires `NetIface` |
+| `narf_netif_set_admin` | `(u64, u32, u32) -> i32` | set `IFF_UP` from the driver (its own `dev_open` / `dev_close`, a failed open going back down); requires `NetIface` |
+| `narf_netif_set_config_callback` | `(u64, u32, usize, u64) -> i32` | the interface's device control: `extern "C" fn(cookie, mac, mtu, flags, addrs, n) -> i32` gets the stack's MAC, MTU and rx-mode (bit 0 promiscuous, bit 1 all-multicast; `n` 8-byte records: MAC, 1 unicast / 0 multicast, pad); a negative return fails the change; requires `NetIface` |
+| `narf_netif_set_tx_frame_callback` | `(u64, u32, usize) -> i32` | owned frames reach `extern "C" fn(dev, q, mode, frame, rec, rec_len, meta) -> i32`: mode 0 `try_xmit`, 1 `try_xmit_requeue`, 2 the owned-frame send hook; `rec` the 64-byte frame record (buffer CPU / device address, length, payload offset / length, queue, flags, `TxTiming`, timestamp-request handle); return 0 sent, 1 busy, 2 dropped, bit 2 = handed back; `-16` installed; requires `NetIface` |
+| `narf_netif_set_tx_backpressure` | `(u64, u32, usize, usize, u32) -> i32` | the per-queue transmit contract: `query(dev, op, q) -> u64` (0 queue count, 1 queue `q`'s handle, 2 link speed), `select(dev, frame, len, priority, rx_queue, mode) -> u32` (`netdev_pick_tx`; mode 1 with `skb->priority` / RX queue, `u32::MAX` none); flags bit 0 `tx_uses_picked_queue`; `-95` before the frame callback; requires `NetIface` |
+| `narf_netif_set_tx_pools` | `(u64, u32, *const u64, usize, usize, u32) -> i32` | `enable_zero_copy_tx_context`: queue `i`'s frames built in pool handle `i`, `headroom`, `flow_affine` 0/1 (0 pools: the owned-frame hook alone); requires `NetIface` |
+| `narf_txq_create` | `(u32, u32) -> u64` | a kernel `struct netdev_queue` (ring length, worst-frame descriptors), owned by the module until release or unload; 0 on failure; requires `NetIface` |
+| `narf_txq_op` | `(u64, u32, u64, u64) -> i64` | 0 stopped, 1 stop, 2 wake (was stopped), 3 refused, 4 reset, 5 the wake pass (may call back: hold no module lock), 6 activate, 7 deactivate, 8 active, 9 restarts, 10 busy, 11 sent(bytes, free), 12 completed(pkts \| free << 32, bytes), 13 qdisc length; requires `NetIface` |
+| `narf_txq_release` | `(u64) -> i32` | drop the module's queue handle; requires `NetIface` |
+| `narf_txpool_create` | `(usize, usize) -> u64` | a kernel TX pool of up to `cap` (≤ 256) `buf_len`-byte (≤ 64 KiB) buffers in the module's domain; requires `DmaBuffer` |
+| `narf_txpool_op` | `(u64, u32, u64) -> i64` | 0 prefill(n) → added, 1 available, 2 buffer length; requires `DmaBuffer` |
+| `narf_txpool_release` | `(u64) -> i32` | drop the module's pool handle (the stack's references keep it); requires `DmaBuffer` |
+| `narf_txf_free` | `(u64, u64) -> i32` | end an owned frame (`dev_kfree_skb_any`); requires `NetIface` |
+| `narf_txf_recycle` | `(u64, u64, u64) -> i32` | end an owned frame, its buffer back to pool handle `pool`; requires `NetIface` |
+| `narf_tx_tstamp_op` | `(u64, u64, u32, *mut u64) -> i32` | on a timestamp request: 0 cookie (through `out`), 1 `SKBTX_IN_PROGRESS`, 2 keep, 3 `skb_tx_timestamp`, 4 release; requires `NetIface` |
+| `narf_netif_tx_tstamp_complete` | `(u64, u32, u64, u64, u32) -> i32` | a hardware TX timestamp (`cookie`, `ns`, or positive errno `error`) to its socket; 1 matched, 0 none; requires `NetIface` |
+| `narf_netif_publish_rings` | `(u64, u32) -> i32` | register the interface's `Interface` adapter (frame rings) with the net registry; after the frame callback; requires `NetIface` |
+| `narf_netif_set_queue_info` | `(u64, u32, u32, u32) -> i32` | real RX / TX queue counts (1..=64) for the adapter; requires `NetIface` |
+| `narf_netif_set_rss` | `(u64, u32, *const u8, usize, *const u8, usize) -> i32` | RSS key (≤ 64 bytes) and indirection table of stack queues (≤ 512); both empty: off; requires `NetIface` |
+| `narf_netif_set_queue_affinity` | `(u64, u32, u32, u32, u32) -> i32` | queue `q`'s CPU and kernel vector (`u32::MAX` none); requires `NetIface` |
+| `narf_netif_ring_attach_state` | `(u64, u32, *mut u32, *mut u64) -> i32` | which adapter rings consumers took: the aggregate one (0/1), each queue's (bit per queue); requires `NetIface` |
+| `narf_netif_ring_rx` | `(u64, u32, u32, *const u8, usize, u32, u32, u32, u32, u32, u64) -> i32` | a consumer copy into ring `ring` (`u32::MAX` aggregate, else the queue) with `narf_netif_rx_meta`'s fields; `-2` ring not taken, `-105` full; requires `NetIface` |
+| `narf_netif_set_xdp` | `(u64, u32, usize, u64) -> i32` | `ndo_bpf` / `ndo_xdp_xmit` with `xdp_features`: `extern "C" fn(dev, op, a, b, c) -> i64`, op 1 setup (`a` program handle or 0, `b` bit 0 has-frags, 32..63 flags), op 2 xmit (`a`/`b` a frame list lent for the call, `c` flags; returns frames taken); 0 callback withdraws; requires `NetIface` |
+| `narf_xdp_prog_release` | `(u64) -> i32` | the module's last reference to an attached program; requires `NetIface` |
+| `narf_xdp_run` | `(u64, *mut u8, usize, *mut u64, usize) -> i64` | `bpf_prog_run_xdp` on module memory: `hard`/`hard_len` the head buffer, in/out record (`data`, `data_end`, queue, frags flag + `frag_size << 32`, `nr_frags`, then address / reach / size per frag); verdict 0 pass, 1 drop, 2 aborted, 3 tx, 4 redirect, 5 cpumap, 6 broadcast (target in bits 32..63); requires `NetIface` |
+| `narf_xdp_take_broadcast` | `(*mut u32, usize, *mut u32) -> i32` | this CPU's staged devmap broadcast ports and exclude-ingress flag; requires `NetIface` |
+| `narf_xdp_redirect` | `(u32, usize, u32, *mut u64) -> i32` | `xdp_do_redirect(ifindex)` for a frame of `len` (`has_frags` 0/1): a target handle, or its errno; requires `NetIface` |
+| `narf_xdp_flush` | `(u64, *const u64, usize) -> i32` | `xdp_do_flush` of a lent frame list to a target; requires `NetIface` |
+| `narf_xdp_target_release` | `(u64) -> i32` | drop a redirect target; requires `NetIface` |
+| `narf_cpu_count` | `() -> u32` | `num_online_cpus()` |
+| `narf_current_cpu` | `() -> u32` | `smp_processor_id()` of the calling upcall |
+| `narf_pci_pm_register` | `(u64, u32, usize, u64) -> i32` | the module's `dev_pm_ops` behind the PCI bus PM layer: `extern "C" fn(cookie, phase) -> i32` with phase 1 suspend, 2 resume, 3 freeze, 4 thaw, 5 poweroff, 6 restore (0 ok, `-16` busy); named after interface `ifindex` (0 none); withdrawn at unload; requires `BusDevice` |
+| `narf_pci_pm_op` | `(u64, u32, u32) -> i32` | on the registered function: 1 `pci_set_power_state(arg: 0 D0 .. 3 D3hot, 4 D3cold)`, 2 `pci_restore_state`, 3 `pci_wake_from_d3(arg)`, 4 `device_set_wakeup_enable(arg)`, 5 `pci_save_state`; requires `BusDevice` |
+| `narf_pci_pm_unregister` | `(u64) -> i32` | withdraw `narf_pci_pm_register`; requires `BusDevice` |
+| `narf_mmio_read64` | `(u64, u64, u64, *mut u64) -> i32` | one 8-byte-aligned 64-bit register read (`readq`); `-22` for a bad handle, offset or alignment |
+| `narf_mmio_write64` | `(u64, u64, u64, u64) -> i32` | one 8-byte-aligned 64-bit register write (`writeq`) |
+| `narf_netif_set_ethtool_callback` | `(u64, u32, u32, usize, u64, *const u8, usize) -> i32` | the interface's ethtool ops (and the ndo hooks routed through `NicControl`): an op channel (see "Control plane" below) of encoding `version`, with its `ETH_SS_PRIV_FLAGS` names NUL-terminated back to back; `-71` for another version; requires `NetIface` |
+| `narf_netif_set_driver_info` | `(u64, u32, *const u8, usize) -> i32` | `ETHTOOL_GDRVINFO`'s `driver\0version\0bus_info` (empty version = none); requires `NetIface` |
+| `narf_netif_set_fw_version` | `(u64, u32, *const u8, usize) -> i32` | `ETHTOOL_GDRVINFO`'s firmware version; requires `NetIface` |
+| `narf_hwmon_register` | `(u64, *const u8, usize, u32, usize, u64, *mut u32) -> i32` | `hwmon_device_register_with_info`: name, description and channels (labels with visibility, fixed now as in Linux; `encode_hwmon_info`), readings through an op channel; stores the `hwmon<N>` id; requires `BusDevice` |
+| `narf_hwmon_unregister` | `(u64, u32) -> i32` | `hwmon_device_unregister`; requires `BusDevice` |
+| `narf_phc_register` | `(u64, *const u8, usize, u32, usize, u64, *mut u32) -> i32` | `ptp_clock_register`: `ptp_clock_info`'s static half and pins (`encode_phc_info`), ops through an op channel; stores the `/dev/ptpN` index; requires `BusDevice` |
+| `narf_phc_unregister` | `(u64, u32) -> i32` | `ptp_clock_unregister`; open descriptors keep a clock whose ops answer `-19`; requires `BusDevice` |
+| `narf_phc_clock_event` | `(u64, u32, u32, u32, u64) -> i32` | `ptp_clock_event` on the module's own clock: kind 0 EXTTS (value = ns), 1 EXTOFF (value = `i64` offset), 2 PPS, on a channel; requires `BusDevice` |
+| `narf_wall_time` | `(*mut i64, *mut u32) -> i32` | `ktime_get_real_ts64`: seconds and nanoseconds since the epoch |
+| `narf_macsec_set_offload` | `(u64, u32, u32, usize, u64) -> i32` | `netdev->macsec_ops`: every `mdo_*` with its encoded `macsec_context` through an op channel; requires `NetIface` |
+| `narf_macsec_clear_offload` | `(u64, u32) -> i32` | withdraw the offload; requires `NetIface` |
+| `narf_macsec_secy_get` | `(u64, u64, *mut u8, usize, *mut usize) -> i32` | a view of the live SecY behind a context's handle, encoded like a context's SecY; `-2` once deleted, `-105` with the length when short; requires `NetIface` |
+| `narf_macsec_secy_state` | `(u64, u64, *mut u32) -> i32` | bit 0 the SecY's device runs, bit 1 it was deleted (an unknown handle is); requires `NetIface` |
+| `narf_macsec_sa_set_next_pn` | `(u64, u64, u32, u64, u32, u64) -> i32` | `sa->next_pn = pn` on the live SA (`rx` 1: RX SA `an` of channel `sci`; 0: TX SA `an`); requires `NetIface` |
+| `narf_macsec_pn_wrapped` | `(u64, u64, u32) -> i32` | `macsec_pn_wrapped(secy, tx_sa[an])` on the live SecY; requires `NetIface` |
+| `narf_pci_register_shutdown` | `(u64, usize, u64) -> i32` | `pci_driver.shutdown`: `extern "C" fn(cookie, state) -> i32` (0 restart, 1 power-off) from `device_shutdown()`, newest probe first; requires `BusDevice` |
+| `narf_pci_of_node_props` | `(u64, *mut u8, usize, *mut usize) -> i32` | the function's Devicetree node properties (records: `u32` name length, `u32` value length, name, value); `-19` without a Devicetree or node, `-105` with the length when short; requires `BusDevice` |
+| `narf_pci_intx_pin` | `(u64, *mut u8) -> i32` | `PCI_INTERRUPT_PIN` (0 none, 1..=4); requires `BusDevice` |
+| `narf_pci_intx_route` | `(u64, *mut u32, *mut u32) -> i32` | `pdev->irq`: the IOAPIC GSI (`_PRT`) or GIC SPI (`interrupt-map`, pin swizzled to the root bus) with flags bit 0 level, bit 1 active-low, bit 2 GIC; `-2` no pin, `-6` no route; requires `BusDevice` |
+| `narf_pci_intx_bind` | `(u64, usize, u64, *mut u16) -> i32` | bind the routed INTx as a masked oneshot line; `extern "C" fn(cookie) -> i32` runs after each delivery, as `narf_irq_set_handler`'s; stores the kernel vector; `-16` shared / bound, `-6` no level route; requires `BusDevice` |
+| `narf_pci_intx_unmask` | `(u64) -> i32` | re-enable the line once the handler cleared its source; requires `BusDevice` |
+| `narf_pci_intx_release` | `(u64) -> i32` | `free_irq` for the INTx line (also at teardown); requires `BusDevice` |
 | `narf_usb_config_descriptor` | `(u64, *mut u8, usize, *mut usize) -> i32` | copy the probed configuration descriptor; `-105` with the required length when short; requires `BusDevice` |
 | `narf_usb_configure` | `(u64, *const u8, usize, usize, u64, *mut u64) -> i32` | configure endpoints by address (attributes come from the descriptor); returns a request id |
 | `narf_usb_control` | `(u64, *const u8, *const u8, usize, usize, u64, *mut u64) -> i32` | 8-byte SETUP + OUT data (or `len = 0` for IN); `SET_ADDRESS` refused |
@@ -413,6 +476,28 @@ unreachable. A USB function's heartbeat and netdev come from
 `narf_usb_spawn_poller` and `narf_usb_netif_*` (the bus-context exports
 refuse USB tokens). `modules/e2e/rtw88` loads it.
 
+`drivers/net/aqc1xx` (`aqc1xx.ko`, the whole Aquantia/Marvell Atlantic
+driver for every `aq_pci_tbl` id) keeps the platform in one place: an OS
+facade `src/os/` whose built-in backend re-exports the kernel crates under
+their own names and whose module backend (`src/os/module/`) provides the
+same names over the KABI. The Linux-ported files import those names from
+`crate::os` only, so both builds compile the same text. Its module
+interface transmits through `narf_netif_set_tx_meta_callback` (checksum,
+TSO and VLAN requests reach the driver), receives through
+`narf_netif_rx_meta`, and registers its `dev_pm_ops` with
+`narf_pci_pm_register`. Its datapath is
+the built-in one over the netdev datapath exports (`src/os/module/data*.rs`,
+`DATAPATH_ABI_DESIGN.md` "Module netdev datapath"): kernel TX queues behind
+the stack's `pfifo_fast` qdisc with busy frames handed back for requeue,
+owned frames built in kernel pools and mapped in place, `skb->priority` and
+TX timestamp requests with each frame, the `Interface` adapter with its
+per-queue RX rings, and native XDP run on the RX pages in place.
+Its control plane crosses through op channels:
+ethtool (`narf_netif_set_ethtool_callback`, hooked under the facade's
+`set_device_control`), hwmon, the PHC and the MACsec offload, plus the
+shutdown upcall, the Devicetree MAC, the routed INTx line and 64-bit MMIO
+(see "Control plane" below). `modules/e2e/aqc1xx` loads it.
+
 `drivers/wireless/iwlwifi` takes the same split for a driver whose files name
 the kernel crates directly. Its `src/iwlwifi/module/kernel.rs` defines
 modules named like the kernel crates (`narf_time`, `narf_io`, ...) holding the
@@ -422,6 +507,55 @@ shadows the absent extern crates; the built-in build is untouched. Roles the
 module does not carry are uninhabited types under the shared code's names
 (`module/absent.rs`), so that code compiles unchanged and the unreachable
 paths are proven so by the type checker. `modules/e2e/iwlwifi` loads it.
+
+## Control plane: op channels
+
+A kernel object with many methods (an interface's `NicControl`, a
+`HwmonDevice`, a `HardwareClock`, a `MacsecOffload`) crosses as one **op
+channel**: the module registers one
+`extern "C" fn(cookie: u64, op: u32, req: *const u8, req_len: usize,
+reply: *mut u8, reply_cap: usize, out_len: *mut usize) -> i32` with the
+encoding's version (`CTL_ABI_VERSION`; another version is `-EPROTO`),
+and the kernel's adapter (`kabi_ctl.rs`, `kabi_ptp.rs`, `kabi_macsec.rs`)
+implements the trait by calling it, one op per method, in the module's
+domain through the call gate.
+
+- `op` is an `ETH_OP_*`, `HWMON_OP_*`, `PHC_OP_*` or `MACSEC_OP_*` code;
+  `req` is the op's `#[repr(C)]` request record (plus a variable tail where
+  the op says so), lent for the call.
+- The module writes the reply to `reply`, its length to `*out_len`, and
+  returns 0, or returns a negative errno. A reply longer than `reply_cap`
+  returns `-ENOBUFS` with the length needed; the kernel calls again with
+  that much room (up to 1 MiB).
+- The records and op codes are `modules/src/kabi_ctl_abi.rs` (the
+  plumbing, ethtool, hwmon), `kabi_ptp_abi.rs` and `kabi_macsec_abi.rs`: plain C
+  structs, explicit padding, every size asserted at compile time, `u8` for
+  `bool`, a `has_*` byte for `Option`, `u128` link-mode masks as four `u32`
+  words (least significant first). The file is kernel-free and names its
+  type universe through its mount point (`super::nic`, `super::rss`,
+  `super::phc`, `super::macsec`), so a Rust module compiles the kernel's
+  own source (`#[path]`) against its mirror types and the two sides cannot
+  drift; a C module follows the same layouts.
+- Static facts cross once, at registration, where Linux fixes them too:
+  the private-flag names, a hwmon device's channels and their visibility,
+  `ptp_clock_info`'s counts, flags and pin table. The kernel never calls a
+  module from inside one of the module's own export calls.
+- A method the module does not carry runs the kernel trait's default on
+  top of the forwarded ones, exactly as for a built-in driver. A failed
+  call (the module is going) answers what the trait's default would; a
+  non-`Result` method that cannot be answered says the device is absent.
+- Everything is keyed by `(owner, dev)`. The device context's retirement
+  withdraws the ethtool ops, hwmon devices, clocks (open `/dev/ptpN`
+  descriptors keep a clock whose ops answer `-ENODEV`), MACsec offloads and
+  SecY handles, the shutdown callback and the INTx line.
+
+MACsec keeps the kernel's SecY objects in the kernel. A context carries
+the SecY as a view (its SAs' next PN and `active` as they were), its live
+SecY as a handle id, and an SA is named `(handle, direction, SCI, AN)`:
+the driver's later reads (`netif_running`, `is_dead`, a fresh view) and
+writes (the SA stats ops' PN write-back, `macsec_pn_wrapped`) are
+`narf_macsec_secy_*` / `_sa_set_next_pn` / `_pn_wrapped` calls on the live
+objects.
 
 ## Lifecycle symbols
 

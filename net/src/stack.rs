@@ -236,6 +236,11 @@ impl AdminHandle {
         if self.iface_name == "lo" && up {
             return Ok(());
         }
+        // `vlan_dev_open`: -ENETDOWN while a VLAN device's real device is
+        // down (unless LOOSE_BINDING).
+        if up {
+            crate::vlan::vlan_dev_open_check(&self.iface_name).map_err(AdminError::DeviceError)?;
+        }
         crate::iface::admin::apply(self, crate::iface::admin::Change::Link(up))
     }
 

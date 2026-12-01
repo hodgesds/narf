@@ -1,0 +1,826 @@
+//! XDP attach and native-XDP devices — Linux `net/core/dev.c`
+//! (`dev_xdp_attach`, `dev_xdp_install`, `dev_xdp_uninstall`,
+//! `dev_change_xdp_fd`, the `bpf_xdp_link` ops, `generic_xdp_install`),
+//! `kernel/bpf/devmap.c` (`__xdp_enqueue`, `dev_map_enqueue_multi`,
+//! `bq_xmit_all`) and `net/core/filter.c` (`xdp_do_redirect`,
+//! `xdp_do_generic_redirect`, `xdp_ok_fwd_dev`).
+//!
+//! Every interface has Linux's three XDP slots (`dev->xdp_state[mode]`):
+//! generic (`XDP_MODE_SKB`, run by the stack — [`super::classifier::classify`]),
+//! native (`XDP_MODE_DRV`, run by a driver that registered an [`XdpDevice`],
+//! Linux `ndo_bpf`) and offload (`XDP_MODE_HW`, `ndo_bpf(XDP_SETUP_PROG_HW)`).
+//! A slot holds a program attached by `dev_change_xdp_fd` (netlink
+//! `IFLA_XDP`, `BPF_PROG_ATTACH`) or a BPF link; [`dev_xdp_attach`] enforces
+//! Linux's flag rules and mode conflicts with Linux's errnos. All attach /
+//! detach / device (un)registration runs under one rtnl-like lock
+//! ([`xdp_rtnl_lock`]), held across the driver's `ndo_bpf` — never an
+//! IRQ-masking spinlock, so a driver may reopen its rings there.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use narf_lib::sync::IrqSafeSpinLock;
+
+use super::classifier::{count_xdp_tx_drop, ClassifyError, XdpProgram};
+use super::xdp_buff::XdpFrame;
+
+// ── uapi ────────────────────────────────────────────────────────────
+
+/// `XDP_FLAGS_UPDATE_IF_NOEXIST`.
+pub const XDP_FLAGS_UPDATE_IF_NOEXIST: u32 = 1 << 0;
+/// `XDP_FLAGS_SKB_MODE`.
+pub const XDP_FLAGS_SKB_MODE: u32 = 1 << 1;
+/// `XDP_FLAGS_DRV_MODE`.
+pub const XDP_FLAGS_DRV_MODE: u32 = 1 << 2;
+/// `XDP_FLAGS_HW_MODE`.
+pub const XDP_FLAGS_HW_MODE: u32 = 1 << 3;
+/// `XDP_FLAGS_REPLACE`.
+pub const XDP_FLAGS_REPLACE: u32 = 1 << 4;
+/// `XDP_FLAGS_MODES`.
+pub const XDP_FLAGS_MODES: u32 = XDP_FLAGS_SKB_MODE | XDP_FLAGS_DRV_MODE | XDP_FLAGS_HW_MODE;
+/// `XDP_FLAGS_MASK`.
+pub const XDP_FLAGS_MASK: u32 = XDP_FLAGS_UPDATE_IF_NOEXIST | XDP_FLAGS_MODES | XDP_FLAGS_REPLACE;
+
+/// `XDP_ATTACHED_NONE` .. `XDP_ATTACHED_MULTI` (`IFLA_XDP_ATTACHED`).
+pub const XDP_ATTACHED_NONE: u8 = 0;
+pub const XDP_ATTACHED_DRV: u8 = 1;
+pub const XDP_ATTACHED_SKB: u8 = 2;
+pub const XDP_ATTACHED_HW: u8 = 3;
+pub const XDP_ATTACHED_MULTI: u8 = 4;
+
+/// `enum netdev_xdp_act` (`include/uapi/linux/netdev.h`).
+pub const NETDEV_XDP_ACT_BASIC: u64 = 1;
+pub const NETDEV_XDP_ACT_REDIRECT: u64 = 2;
+pub const NETDEV_XDP_ACT_NDO_XMIT: u64 = 4;
+pub const NETDEV_XDP_ACT_XSK_ZEROCOPY: u64 = 8;
+pub const NETDEV_XDP_ACT_HW_OFFLOAD: u64 = 16;
+pub const NETDEV_XDP_ACT_RX_SG: u64 = 32;
+pub const NETDEV_XDP_ACT_NDO_XMIT_SG: u64 = 64;
+/// `NETDEV_XDP_ACT_MASK`.
+pub const NETDEV_XDP_ACT_MASK: u64 = 127;
+
+/// `XDP_XMIT_FLUSH`: the transmit is the last of a bulk (`xdp_do_flush`).
+pub const XDP_XMIT_FLUSH: u32 = 1;
+
+const EINVAL: i32 = 22;
+const EBUSY: i32 = 16;
+const EEXIST: i32 = 17;
+const ENOLINK: i32 = 67;
+const EOPNOTSUPP: i32 = 95;
+const ENETDOWN: i32 = 100;
+const EMSGSIZE: i32 = 90;
+
+/// `enum bpf_xdp_mode`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum XdpMode {
+    /// `XDP_MODE_SKB`: generic XDP, run by the stack.
+    Skb,
+    /// `XDP_MODE_DRV`: native XDP, run by the driver (`ndo_bpf`).
+    Drv,
+    /// `XDP_MODE_HW`: offloaded (`ndo_bpf(XDP_SETUP_PROG_HW)`).
+    Hw,
+}
+
+impl XdpMode {
+    const ALL: [XdpMode; 3] = [XdpMode::Skb, XdpMode::Drv, XdpMode::Hw];
+
+    fn idx(self) -> usize {
+        match self {
+            XdpMode::Skb => 0,
+            XdpMode::Drv => 1,
+            XdpMode::Hw => 2,
+        }
+    }
+}
+
+// ── the driver seam ─────────────────────────────────────────────────
+
+/// What `ndo_bpf(XDP_SETUP_PROG)` hands a driver (`struct netdev_bpf`): the
+/// program about to take effect (`xdp->prog`, which the driver keeps — rings
+/// hold it until they are reallocated, as Linux's `rx_ring->xdp_prog`), its
+/// `prog->aux->xdp_has_frags`, and the attach flags (`xdp->flags`).
+#[derive(Clone)]
+pub struct XdpProgInfo {
+    pub prog: Arc<dyn XdpProgram>,
+    pub has_frags: bool,
+    pub flags: u32,
+}
+
+impl core::fmt::Debug for XdpProgInfo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("XdpProgInfo")
+            .field("prog", &self.prog.name())
+            .field("has_frags", &self.has_frags)
+            .field("flags", &self.flags)
+            .finish()
+    }
+}
+
+/// A driver that runs XDP itself (Linux: `ndo_bpf` and `ndo_xdp_xmit` in its
+/// `net_device_ops`, `dev->xdp_features`). Registered per interface with
+/// [`register_xdp_device`]; its frames reach the stack after the driver ran
+/// its native program, and the stack only runs a generic (`XDP_MODE_SKB`)
+/// program, never the native one.
+pub trait XdpDevice: Send + Sync {
+    /// `ndo_bpf(XDP_SETUP_PROG)`: `prog` is the program about to take effect
+    /// on the interface (`None`: detach). `Err(errno)` refuses the change and
+    /// the slot keeps the previous program (`dev_xdp_install` returns the
+    /// driver's error). Called under [`xdp_rtnl_lock`] with no classifier
+    /// spinlock held.
+    fn xdp_setup(&self, prog: Option<XdpProgInfo>) -> Result<(), i32>;
+    /// `ndo_bpf(XDP_SETUP_PROG_HW)`. The default is a driver without offload,
+    /// whose `ndo_bpf` answers any other command `-EINVAL` (`aq_xdp`).
+    fn xdp_setup_hw(&self, prog: Option<XdpProgInfo>) -> Result<(), i32> {
+        let _ = prog;
+        Err(EINVAL)
+    }
+    /// `ndo_xdp_xmit(dev, n, frames, flags)`: transmit frames a program
+    /// redirected into this device; `flags` carries [`XDP_XMIT_FLUSH`].
+    /// Returns how many frames the driver took (the caller drops the rest),
+    /// or an errno for none. The default has no `ndo_xdp_xmit`.
+    fn xdp_xmit(&self, frames: &[XdpFrame<'_>], flags: u32) -> Result<u32, i32> {
+        let _ = (frames, flags);
+        Err(EOPNOTSUPP)
+    }
+    /// `dev->xdp_features` (`NETDEV_XDP_ACT_*`); a redirect needs
+    /// [`NETDEV_XDP_ACT_NDO_XMIT`] (and `_NDO_XMIT_SG` for a multi-buffer
+    /// frame) here, whatever [`Self::xdp_xmit`] does.
+    fn xdp_features(&self) -> u64 {
+        0
+    }
+}
+
+// ── state ───────────────────────────────────────────────────────────
+
+/// One `xdp_state[mode]`: a program, or a link's program (`link`).
+#[derive(Clone)]
+struct XdpSlot {
+    prog: Arc<dyn XdpProgram>,
+    link: Option<u64>,
+    /// The link's `XDP_FLAGS_*` (mode recomputed on detach / update).
+    link_flags: u32,
+}
+
+/// An interface's XDP state: its `ndo_bpf` driver and three slots.
+struct DevXdp {
+    iface: String,
+    dev: Option<Arc<dyn XdpDevice>>,
+    slots: [Option<XdpSlot>; 3],
+}
+
+static DEVS: IrqSafeSpinLock<Vec<DevXdp>> = IrqSafeSpinLock::new(Vec::new());
+/// Whether any generic (`XDP_MODE_SKB`) program is attached anywhere, so the
+/// stack's RX path skips the lookup entirely when none is.
+static SKB_ANY: AtomicBool = AtomicBool::new(false);
+
+/// `rtnl_mutex` for the XDP control paths.
+static RTNL: AtomicBool = AtomicBool::new(false);
+
+/// [`xdp_rtnl_lock`]'s guard.
+#[derive(Debug)]
+pub struct XdpRtnlGuard(());
+
+impl Drop for XdpRtnlGuard {
+    fn drop(&mut self) {
+        RTNL.store(false, Ordering::Release);
+    }
+}
+
+/// `rtnl_lock()` for XDP attach / detach / device registration: a sleeping
+/// lock in Linux, here a flag whose waiter runs the sleep pumps (it is held
+/// across a driver's `ndo_bpf`, which may close and reopen the device). Not
+/// re-entrant: a driver's `ndo_bpf` must not attach programs itself.
+pub fn xdp_rtnl_lock() -> XdpRtnlGuard {
+    while RTNL
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        narf_scheduler::sleep_pumps::run();
+        core::hint::spin_loop();
+    }
+    XdpRtnlGuard(())
+}
+
+fn refresh_skb_any(devs: &[DevXdp]) {
+    let any = devs.iter().any(|d| d.slots[XdpMode::Skb.idx()].is_some());
+    SKB_ANY.store(any, Ordering::Release);
+}
+
+fn with_dev<R>(iface: &str, f: impl FnOnce(&mut DevXdp) -> R) -> R {
+    let mut g = DEVS.lock();
+    let pos = match g.iter().position(|d| d.iface == iface) {
+        Some(p) => p,
+        None => {
+            g.push(DevXdp {
+                iface: String::from(iface),
+                dev: None,
+                slots: [None, None, None],
+            });
+            g.len() - 1
+        }
+    };
+    let r = f(&mut g[pos]);
+    // Drop an entry that holds nothing.
+    if g[pos].dev.is_none() && g[pos].slots.iter().all(Option::is_none) {
+        g.swap_remove(pos);
+    }
+    refresh_skb_any(&g);
+    r
+}
+
+fn snapshot(iface: &str) -> (Option<Arc<dyn XdpDevice>>, [Option<XdpSlot>; 3]) {
+    DEVS.lock()
+        .iter()
+        .find(|d| d.iface == iface)
+        .map_or((None, [None, None, None]), |d| {
+            (d.dev.clone(), d.slots.clone())
+        })
+}
+
+/// The same program: by `prog->aux->id` when both have one, else the object.
+pub fn same_prog(a: &Arc<dyn XdpProgram>, b: &Arc<dyn XdpProgram>) -> bool {
+    match (a.id(), b.id()) {
+        (x, y) if x != 0 && y != 0 => x == y,
+        _ => Arc::as_ptr(a) as *const () == Arc::as_ptr(b) as *const (),
+    }
+}
+
+fn same_opt(a: Option<&Arc<dyn XdpProgram>>, b: Option<&Arc<dyn XdpProgram>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => same_prog(a, b),
+        _ => false,
+    }
+}
+
+/// The generic (`XDP_MODE_SKB`) program on `iface` — `dev->xdp_prog`, what
+/// `do_xdp_generic` runs. Lock-free while none is attached anywhere.
+pub fn generic_prog(iface: &str) -> Option<Arc<dyn XdpProgram>> {
+    if !SKB_ANY.load(Ordering::Acquire) {
+        return None;
+    }
+    DEVS.lock()
+        .iter()
+        .find(|d| d.iface == iface)
+        .and_then(|d| d.slots[XdpMode::Skb.idx()].as_ref())
+        .map(|s| s.prog.clone())
+}
+
+/// `dev_xdp_prog(dev, mode)`.
+pub fn dev_xdp_prog(iface: &str, mode: XdpMode) -> Option<Arc<dyn XdpProgram>> {
+    snapshot(iface).1[mode.idx()]
+        .as_ref()
+        .map(|s| s.prog.clone())
+}
+
+/// `dev_xdp_prog_id(dev, mode)`: `prog->aux->id`, 0 for none.
+pub fn dev_xdp_prog_id(iface: &str, mode: XdpMode) -> u32 {
+    dev_xdp_prog(iface, mode).map_or(0, |p| p.id())
+}
+
+/// `dev_xdp_prog_count(dev)`.
+pub fn dev_xdp_prog_count(iface: &str) -> u8 {
+    snapshot(iface).1.iter().filter(|s| s.is_some()).count() as u8
+}
+
+/// What `rtnl_xdp_fill` reports for `IFLA_XDP`: `IFLA_XDP_ATTACHED` and the
+/// per-mode program ids (SKB, DRV, HW).
+pub fn rtnl_xdp_attached(iface: &str) -> (u8, [u32; 3]) {
+    let slots = snapshot(iface).1;
+    let mut ids = [0u32; 3];
+    let mut mode = XDP_ATTACHED_NONE;
+    for (m, att) in [
+        (XdpMode::Skb, XDP_ATTACHED_SKB),
+        (XdpMode::Drv, XDP_ATTACHED_DRV),
+        (XdpMode::Hw, XDP_ATTACHED_HW),
+    ] {
+        let Some(s) = slots[m.idx()].as_ref() else {
+            continue;
+        };
+        ids[m.idx()] = s.prog.id();
+        // rtnl_xdp_report_one.
+        mode = if mode == XDP_ATTACHED_NONE {
+            att
+        } else {
+            XDP_ATTACHED_MULTI
+        };
+    }
+    (mode, ids)
+}
+
+/// `dev->netdev_ops->ndo_bpf`: the interface's registered native driver.
+pub fn xdp_device(iface: &str) -> Option<Arc<dyn XdpDevice>> {
+    snapshot(iface).0
+}
+
+/// `dev->xdp_features` of `iface` (0 without a native driver).
+pub fn xdp_features(iface: &str) -> u64 {
+    xdp_device(iface).map_or(0, |d| d.xdp_features() & NETDEV_XDP_ACT_MASK)
+}
+
+// ── registration ────────────────────────────────────────────────────
+
+/// Register `iface`'s native XDP driver (`register_netdevice` of a netdev
+/// whose ops have `ndo_bpf`), replacing an earlier one. A native or offload
+/// program still recorded for the name is handed to the new driver
+/// (`ndo_bpf(XDP_SETUP_PROG)`) and its result returned.
+pub fn register_xdp_device(iface: &str, dev: Arc<dyn XdpDevice>) -> Result<(), i32> {
+    let _rtnl = xdp_rtnl_lock();
+    let slots = with_dev(iface, |d| {
+        d.dev = Some(dev.clone());
+        d.slots.clone()
+    });
+    let mut r = Ok(());
+    if let Some(s) = &slots[XdpMode::Drv.idx()] {
+        r = dev.xdp_setup(Some(info(&s.prog, s.link_flags)));
+    }
+    // The device's xdp_features became visible: NETDEV_XDP_FEAT_CHANGE →
+    // netdev_genl_dev_notify(NETDEV_CMD_DEV_CHANGE_NTF).
+    if dev.xdp_features() != 0 {
+        crate::netdev_genl::notify_xdp_feat_change(iface);
+    }
+    r
+}
+
+/// Forget `iface`'s native XDP driver: `unregister_netdevice` →
+/// `dev_xdp_uninstall`. Every mode's program is taken off (`ndo_bpf(NULL)`
+/// for native / offload), a link is auto-detached (`link->dev = NULL`) and a
+/// plain program released; the interface keeps no XDP state.
+pub fn unregister_xdp_device(iface: &str) {
+    let _rtnl = xdp_rtnl_lock();
+    let (dev, slots) = snapshot(iface);
+    for mode in XdpMode::ALL {
+        if slots[mode.idx()].is_none() {
+            continue;
+        }
+        // WARN_ON(dev_xdp_install(dev, mode, bpf_op, NULL, 0, NULL)).
+        match (mode, dev.as_ref()) {
+            (XdpMode::Skb, _) | (_, None) => {}
+            (XdpMode::Drv, Some(d)) => {
+                let _ = d.xdp_setup(None);
+            }
+            (XdpMode::Hw, Some(d)) => {
+                let _ = d.xdp_setup_hw(None);
+            }
+        }
+    }
+    with_dev(iface, |d| {
+        d.dev = None;
+        d.slots = [None, None, None];
+    });
+}
+
+fn info(prog: &Arc<dyn XdpProgram>, flags: u32) -> XdpProgInfo {
+    XdpProgInfo {
+        prog: prog.clone(),
+        has_frags: prog.xdp_has_frags(),
+        flags,
+    }
+}
+
+// ── dev_xdp_attach ──────────────────────────────────────────────────
+
+/// One `dev_xdp_attach` request: a program (`new_prog`, `None` to detach)
+/// with an expected current one (`old_prog`, `XDP_FLAGS_REPLACE`), or a link
+/// (its id and program).
+#[derive(Clone, Default)]
+pub struct XdpAttachReq {
+    pub prog: Option<Arc<dyn XdpProgram>>,
+    pub old: Option<Arc<dyn XdpProgram>>,
+    pub flags: u32,
+    pub link: Option<u64>,
+}
+
+impl core::fmt::Debug for XdpAttachReq {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("XdpAttachReq")
+            .field("prog", &self.prog.as_ref().map(|p| p.id()))
+            .field("old", &self.old.as_ref().map(|p| p.id()))
+            .field("flags", &self.flags)
+            .field("link", &self.link)
+            .finish()
+    }
+}
+
+fn attach_err(errno: i32, msg: &'static str) -> ClassifyError {
+    ClassifyError::Attach { errno, msg }
+}
+
+/// `dev_xdp_mode(dev, flags)`.
+pub fn dev_xdp_mode(iface: &str, flags: u32) -> XdpMode {
+    if flags & XDP_FLAGS_HW_MODE != 0 {
+        return XdpMode::Hw;
+    }
+    if flags & XDP_FLAGS_DRV_MODE != 0 {
+        return XdpMode::Drv;
+    }
+    if flags & XDP_FLAGS_SKB_MODE != 0 {
+        return XdpMode::Skb;
+    }
+    if xdp_device(iface).is_some() {
+        XdpMode::Drv
+    } else {
+        XdpMode::Skb
+    }
+}
+
+/// `dev_xdp_install(dev, mode, bpf_op, extack, flags, prog)`: the mode
+/// conflict check, then the mode's install op — `generic_xdp_install` for
+/// SKB, the driver's `ndo_bpf` for DRV / HW (`-EOPNOTSUPP` without one,
+/// `dev_xdp_bpf_op` returning NULL). Updates nothing on failure.
+fn dev_xdp_install(
+    iface: &str,
+    mode: XdpMode,
+    flags: u32,
+    prog: Option<&Arc<dyn XdpProgram>>,
+) -> Result<(), ClassifyError> {
+    let (dev, slots) = snapshot(iface);
+    if prog.is_some() {
+        let other = if mode == XdpMode::Skb {
+            XdpMode::Drv
+        } else {
+            XdpMode::Skb
+        };
+        let offload = mode == XdpMode::Hw;
+        if !offload && slots[other.idx()].is_some() {
+            return Err(attach_err(
+                EEXIST,
+                "Native and generic XDP can't be active at the same time",
+            ));
+        }
+    }
+    let info = prog.map(|p| info(p, flags));
+    match mode {
+        // generic_xdp_install: `dev->xdp_prog` swaps; nothing can fail.
+        XdpMode::Skb => Ok(()),
+        XdpMode::Drv | XdpMode::Hw => {
+            let Some(d) = dev else {
+                return Err(attach_err(
+                    EOPNOTSUPP,
+                    "Underlying driver does not support XDP in native mode",
+                ));
+            };
+            let r = if mode == XdpMode::Hw {
+                d.xdp_setup_hw(info)
+            } else {
+                d.xdp_setup(info)
+            };
+            r.map_err(ClassifyError::Device)
+        }
+    }
+}
+
+/// `dev_xdp_attach(dev, extack, link, new_prog, old_prog, flags)`, under the
+/// caller's [`xdp_rtnl_lock`]: Linux's checks in Linux's order —
+/// link-vs-program, link flags, one mode bit, ambiguous unset mode,
+/// `old_prog` without `XDP_FLAGS_REPLACE` (`-EINVAL`); a link already in the
+/// mode (`-EBUSY`); a link over a program (`-EBUSY`); `XDP_FLAGS_REPLACE`
+/// against another program (`-EEXIST`); `XDP_FLAGS_UPDATE_IF_NOEXIST` over a
+/// program (`-EBUSY`); then, when the effective program changes, the mode's
+/// install (`-EOPNOTSUPP` without a driver for DRV / HW, `-EEXIST` while the
+/// other of SKB / DRV holds a program, the driver's errno).
+fn dev_xdp_attach_locked(iface: &str, req: XdpAttachReq) -> Result<(), ClassifyError> {
+    let flags = req.flags;
+    let num_modes = (flags & XDP_FLAGS_MODES).count_ones();
+    // Either link or prog attachment, never both.
+    if req.link.is_some() && req.old.is_some() {
+        return Err(attach_err(EINVAL, ""));
+    }
+    // Link supports only XDP mode flags.
+    if req.link.is_some() && flags & !XDP_FLAGS_MODES != 0 {
+        return Err(attach_err(
+            EINVAL,
+            "Invalid XDP flags for BPF link attachment",
+        ));
+    }
+    // Just one XDP mode bit should be set, zero defaults to drv/skb mode.
+    if num_modes > 1 {
+        return Err(attach_err(EINVAL, "Only one XDP mode flag can be set"));
+    }
+    // Avoid ambiguity if offload + drv/skb mode progs are both loaded.
+    if num_modes == 0 && dev_xdp_prog_count(iface) > 1 {
+        return Err(attach_err(
+            EINVAL,
+            "More than one program loaded, unset mode is ambiguous",
+        ));
+    }
+    // old_prog != NULL implies XDP_FLAGS_REPLACE is set.
+    if req.old.is_some() && flags & XDP_FLAGS_REPLACE == 0 {
+        return Err(attach_err(EINVAL, "XDP_FLAGS_REPLACE is not specified"));
+    }
+    let mode = dev_xdp_mode(iface, flags);
+    let slots = snapshot(iface).1;
+    let cur = slots[mode.idx()].clone();
+    // Can't replace attached link.
+    if cur.as_ref().is_some_and(|s| s.link.is_some()) {
+        return Err(attach_err(EBUSY, "Can't replace active BPF XDP link"));
+    }
+    // Don't allow if an upper device already has a program
+    // (`netdev_for_each_upper_dev_rcu`: VLAN devices).
+    for upper in crate::vlan::upper_devs(iface) {
+        if dev_xdp_prog_count(&upper) > 0 {
+            return Err(attach_err(
+                EEXIST,
+                "Cannot attach when an upper device already has a program",
+            ));
+        }
+    }
+    let cur_prog = cur.as_ref().map(|s| s.prog.clone());
+    // Can't replace attached prog with link.
+    if req.link.is_some() && cur_prog.is_some() {
+        return Err(attach_err(
+            EBUSY,
+            "Can't replace active XDP program with BPF link",
+        ));
+    }
+    if flags & XDP_FLAGS_REPLACE != 0 && !same_opt(cur_prog.as_ref(), req.old.as_ref()) {
+        return Err(attach_err(EEXIST, "Active program does not match expected"));
+    }
+    if req.prog.is_some() && flags & XDP_FLAGS_UPDATE_IF_NOEXIST != 0 && cur_prog.is_some() {
+        return Err(attach_err(EBUSY, "XDP program already attached"));
+    }
+    // Don't call drivers if the effective program didn't change.
+    if !same_opt(req.prog.as_ref(), cur_prog.as_ref()) {
+        dev_xdp_install(iface, mode, flags, req.prog.as_ref())?;
+    }
+    let slot = req.prog.map(|prog| XdpSlot {
+        prog,
+        link: req.link,
+        link_flags: if req.link.is_some() { flags } else { 0 },
+    });
+    with_dev(iface, |d| d.slots[mode.idx()] = slot);
+    Ok(())
+}
+
+/// `dev_change_xdp_fd(dev, extack, fd, expected_fd, flags)` (netlink
+/// `IFLA_XDP`, `BPF_PROG_ATTACH`): attach `prog` (`None`: detach) with
+/// `expected` as `old_prog`, under the rtnl lock.
+pub fn dev_change_xdp_fd(
+    iface: &str,
+    prog: Option<Arc<dyn XdpProgram>>,
+    expected: Option<Arc<dyn XdpProgram>>,
+    flags: u32,
+) -> Result<(), ClassifyError> {
+    let _rtnl = xdp_rtnl_lock();
+    dev_xdp_attach_locked(
+        iface,
+        XdpAttachReq {
+            prog,
+            old: expected,
+            flags,
+            link: None,
+        },
+    )
+}
+
+/// `bpf_xdp_link_attach` → `dev_xdp_attach_link`: a BPF link (`link_id`)
+/// takes the mode slot `flags` names.
+pub fn dev_xdp_attach_link(
+    iface: &str,
+    link_id: u64,
+    prog: Arc<dyn XdpProgram>,
+    flags: u32,
+) -> Result<(), ClassifyError> {
+    let _rtnl = xdp_rtnl_lock();
+    dev_xdp_attach_locked(
+        iface,
+        XdpAttachReq {
+            prog: Some(prog),
+            old: None,
+            flags,
+            link: Some(link_id),
+        },
+    )
+}
+
+/// `bpf_xdp_link_release` → `dev_xdp_detach_link`: the link must hold its
+/// mode's slot (`-EINVAL`); the program comes off (`ndo_bpf(NULL)`). A link
+/// whose device already went away (`xdp_link->dev == NULL`) has nothing to
+/// detach.
+pub fn dev_xdp_detach_link(iface: &str, link_id: u64, flags: u32) -> Result<(), ClassifyError> {
+    let _rtnl = xdp_rtnl_lock();
+    let slots = snapshot(iface).1;
+    if slots
+        .iter()
+        .all(|s| s.as_ref().is_none_or(|s| s.link != Some(link_id)))
+    {
+        // Auto-detached by dev_xdp_uninstall, or never attached.
+        return Ok(());
+    }
+    let mode = dev_xdp_mode(iface, flags);
+    if slots[mode.idx()].as_ref().and_then(|s| s.link) != Some(link_id) {
+        return Err(attach_err(EINVAL, ""));
+    }
+    // WARN_ON(dev_xdp_install(dev, mode, bpf_op, NULL, 0, NULL)).
+    let _ = dev_xdp_install(iface, mode, 0, None);
+    with_dev(iface, |d| d.slots[mode.idx()] = None);
+    Ok(())
+}
+
+/// `bpf_xdp_link_update`: `-ENOLINK` once the link was auto-detached; the
+/// same program is a no-op; else the mode's install with the link's flags
+/// (the driver sees a replacement) and the slot takes `new`.
+pub fn bpf_xdp_link_update(
+    iface: &str,
+    link_id: u64,
+    new: Arc<dyn XdpProgram>,
+) -> Result<(), ClassifyError> {
+    let _rtnl = xdp_rtnl_lock();
+    let slots = snapshot(iface).1;
+    let Some((idx, cur)) = slots.iter().enumerate().find_map(|(i, s)| {
+        s.as_ref()
+            .filter(|s| s.link == Some(link_id))
+            .map(|s| (i, s.clone()))
+    }) else {
+        return Err(attach_err(ENOLINK, ""));
+    };
+    if same_prog(&cur.prog, &new) {
+        // No-op, don't disturb drivers.
+        return Ok(());
+    }
+    let mode = dev_xdp_mode(iface, cur.link_flags);
+    dev_xdp_install(iface, mode, cur.link_flags, Some(&new))?;
+    with_dev(iface, |d| {
+        if let Some(s) = d.slots[idx].as_mut() {
+            s.prog = new;
+        }
+    });
+    Ok(())
+}
+
+// ── program fds (`bpf_prog_get_type_dev`) ───────────────────────────
+
+/// Resolves a BPF program fd of the calling task to an XDP program
+/// (`bpf_prog_get_type_dev(fd, BPF_PROG_TYPE_XDP, attach_drv)`): `-EBADF`
+/// for no file, `-EINVAL` for a file that is not an XDP program. Installed
+/// by the syscall layer, which owns the fd table.
+pub type XdpProgFdResolver = fn(fd: i32) -> Result<Arc<dyn XdpProgram>, i32>;
+
+static FD_RESOLVER: IrqSafeSpinLock<Option<XdpProgFdResolver>> = IrqSafeSpinLock::new(None);
+
+/// Install the [`XdpProgFdResolver`] (idempotent).
+pub fn install_prog_fd_resolver(f: XdpProgFdResolver) {
+    *FD_RESOLVER.lock() = Some(f);
+}
+
+/// `bpf_prog_get_type_dev(fd, BPF_PROG_TYPE_XDP, ..)` through the installed
+/// resolver; `-EBADF` without one.
+pub fn resolve_prog_fd(fd: i32) -> Result<Arc<dyn XdpProgram>, i32> {
+    let f = *FD_RESOLVER.lock();
+    match f {
+        Some(f) => f(fd),
+        None => Err(-9),
+    }
+}
+
+// ── redirect ────────────────────────────────────────────────────────
+
+/// `VLAN_HLEN` + `ETH_HLEN` (`hard_header_len`): `xdp_ok_fwd_dev`'s allowance
+/// over the MTU.
+const XDP_FWD_OVERHEAD: usize = 4 + 14;
+
+/// `xdp_ok_fwd_dev(fwd, pktlen)`: `-ENETDOWN` without `IFF_UP`, `-EMSGSIZE`
+/// past `mtu + hard_header_len + VLAN_HLEN`.
+pub fn xdp_ok_fwd_dev(target: &crate::iface::NetIfaceSnapshot, pktlen: usize) -> Result<(), i32> {
+    if !target.link_up {
+        return Err(-ENETDOWN);
+    }
+    if pktlen > target.mtu as usize + XDP_FWD_OVERHEAD {
+        return Err(-EMSGSIZE);
+    }
+    Ok(())
+}
+
+/// A redirect `xdp_do_redirect` queued (`bq_enqueue`) for `xdp_do_flush`.
+#[derive(Clone)]
+pub struct XdpRedirectTarget {
+    pub dev: Arc<dyn XdpDevice>,
+    pub ifindex: u32,
+}
+
+impl core::fmt::Debug for XdpRedirectTarget {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("XdpRedirectTarget")
+            .field("ifindex", &self.ifindex)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `__xdp_enqueue(dev, xdpf, ..)` for a frame of `len` bytes: the target
+/// needs `NETDEV_XDP_ACT_NDO_XMIT` (`-EOPNOTSUPP`; a device without a native
+/// XDP driver has no XDP features), `_NDO_XMIT_SG` for a multi-buffer frame
+/// (`-EOPNOTSUPP`), then `xdp_ok_fwd_dev`.
+fn xdp_enqueue_check(
+    target: &crate::iface::NetIfaceSnapshot,
+    len: usize,
+    has_frags: bool,
+) -> Result<Arc<dyn XdpDevice>, i32> {
+    let dev = xdp_device(&target.name);
+    let features = dev.as_ref().map_or(0, |d| d.xdp_features());
+    if features & NETDEV_XDP_ACT_NDO_XMIT == 0 {
+        return Err(-EOPNOTSUPP);
+    }
+    if features & NETDEV_XDP_ACT_NDO_XMIT_SG == 0 && has_frags {
+        return Err(-EOPNOTSUPP);
+    }
+    xdp_ok_fwd_dev(target, len)?;
+    dev.ok_or(-EOPNOTSUPP)
+}
+
+/// `xdp_do_redirect` for a `bpf_redirect(ifindex)` (`BPF_MAP_TYPE_UNSPEC`,
+/// `dev_xdp_enqueue`) of a frame of `len` bytes: `-EINVAL` for an unknown
+/// ifindex, else [`xdp_enqueue_check`]'s errno. `Ok` is the queued target;
+/// the redirect has succeeded from here on (the driver counts
+/// `xdp_redirect`) and [`xdp_do_flush`] sends it.
+pub fn xdp_do_redirect(
+    ifindex: u32,
+    len: usize,
+    has_frags: bool,
+) -> Result<XdpRedirectTarget, i32> {
+    let Some(target) = crate::iface::lookup_ifindex(ifindex) else {
+        return Err(-EINVAL);
+    };
+    let dev = xdp_enqueue_check(&target, len, has_frags)?;
+    Ok(XdpRedirectTarget { dev, ifindex })
+}
+
+/// `dev_map_enqueue_multi(xdpf, dev_rx, map, exclude_ingress)`: the devmap
+/// ports that pass `is_valid_dst` (native XDP transmit, SG for a
+/// multi-buffer frame, `xdp_ok_fwd_dev`) and are not the excluded ingress;
+/// the others are skipped. Always succeeds.
+pub fn xdp_do_redirect_multi(
+    ports: &[u32],
+    exclude: Option<u32>,
+    len: usize,
+    has_frags: bool,
+) -> Vec<XdpRedirectTarget> {
+    ports
+        .iter()
+        .filter(|&&p| Some(p) != exclude)
+        .filter_map(|&p| xdp_do_redirect(p, len, has_frags).ok())
+        .collect()
+}
+
+/// `xdp_do_flush` → `bq_xmit_all`: `ndo_xdp_xmit(.., XDP_XMIT_FLUSH)`; frames
+/// the driver did not take are dropped (`xdp_return_frame_rx_napi`) and
+/// counted as XDP send drops.
+pub fn xdp_do_flush(target: &XdpRedirectTarget, frames: &[XdpFrame<'_>]) {
+    let sent = match target.dev.xdp_xmit(frames, XDP_XMIT_FLUSH) {
+        Ok(n) => (n as usize).min(frames.len()),
+        Err(_) => 0,
+    };
+    for _ in sent..frames.len() {
+        count_xdp_tx_drop();
+    }
+}
+
+/// `xdp_do_redirect` + `xdp_do_flush` for one frame a native driver's
+/// program redirected to `ifindex`.
+pub fn xdp_redirect_frame(ifindex: u32, frame: &XdpFrame<'_>) -> Result<(), i32> {
+    let t = xdp_do_redirect(ifindex, frame.len(), frame.has_frags())?;
+    xdp_do_flush(&t, core::slice::from_ref(frame));
+    Ok(())
+}
+
+/// [`xdp_redirect_frame`] for a linear frame.
+pub fn xdp_redirect(ifindex: u32, frame: &[u8]) -> Result<(), i32> {
+    xdp_redirect_frame(ifindex, &XdpFrame::linear(frame))
+}
+
+/// `xdp_do_generic_redirect` for a `bpf_redirect(ifindex)` of the stack's
+/// (generic XDP) frame: `-EINVAL` for an unknown ifindex, `xdp_ok_fwd_dev`,
+/// then `generic_xdp_tx` — the target's ordinary transmit (a refused send is
+/// a drop, counted). Linux needs no XDP features here.
+pub fn xdp_do_generic_redirect(ifindex: u32, frame: &[u8]) -> Result<(), i32> {
+    let Some(target) = crate::iface::lookup_ifindex(ifindex) else {
+        return Err(-EINVAL);
+    };
+    xdp_ok_fwd_dev(&target, frame.len())?;
+    if crate::iface::send_on_ifindex(ifindex, frame).is_err() {
+        count_xdp_tx_drop();
+    }
+    Ok(())
+}
+
+/// `dev_map_redirect_multi` (generic XDP `BPF_F_BROADCAST`): every port but
+/// the excluded ingress that passes `xdp_ok_fwd_dev` gets the frame through
+/// `generic_xdp_tx`.
+pub fn xdp_do_generic_redirect_multi(ports: &[u32], exclude: Option<u32>, frame: &[u8]) {
+    for &p in ports {
+        if Some(p) == exclude {
+            continue;
+        }
+        let _ = xdp_do_generic_redirect(p, frame);
+    }
+}
+
+/// Test-only: forget every interface's XDP state.
+#[doc(hidden)]
+pub fn __reset_for_test() {
+    let _rtnl = xdp_rtnl_lock();
+    let mut g = DEVS.lock();
+    g.clear();
+    refresh_skb_any(&g);
+}

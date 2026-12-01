@@ -579,6 +579,11 @@ fn its_command_encodings_match_linux() -> TestResult {
         c::cmd_mapti(0x10, 5, 8200, 2) == [0x0A | (0x10 << 32), 5 | (8200 << 32), 2, 0],
         "MAPTI"
     );
+    // its_build_movi_cmd: event [31:0] DW1, col [15:0] DW2.
+    check!(
+        c::cmd_movi(0x10, 5, 3) == [0x01 | (0x10 << 32), 5, 3, 0],
+        "MOVI"
+    );
     check!(c::cmd_inv(7, 9) == [0x0C | (7 << 32), 9, 0, 0], "INV");
     check!(
         c::cmd_discard(7, 9) == [0x0F | (7 << 32), 9, 0, 0],

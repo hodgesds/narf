@@ -181,3 +181,53 @@ kernel_test_in!(
     "aml/strict",
     checked_ec_contention_fails_without_unbounded_gate_wait
 );
+
+/// ACPICA package-element references: `_PRW`'s power resources come back
+/// as the PowerResource's path (`ACPI_TYPE_LOCAL_REFERENCE`); a data Name
+/// keeps its value; the PowerResource's SystemLevel / ResourceOrder are
+/// kept for `acpi_add_power_resource`.
+fn package_power_resource_references() -> TestResult {
+    // SAFETY: serialized smoke owning namespace/OpRegion evaluation.
+    let _namespace = unsafe { crate::__test_namespace_scope() };
+    let mut body = package(&[0x5b, 0x84], &[b'P', b'R', b'0', b'1', 3, 1, 0]);
+    let prw = package(
+        &[0x12],
+        &[3, 0x0a, 0x0d, 0x0a, 0x03, b'P', b'R', b'0', b'1'],
+    );
+    let mut name = alloc::vec![0x08, b'_', b'P', b'R', b'W'];
+    name.extend_from_slice(&prw);
+    body.extend_from_slice(&device(b"DEV0", &name));
+    body.extend_from_slice(&[0x08, b'V', b'A', b'L', b'U', 0x0a, 5]);
+    let mut data = alloc::vec![0x08, b'P', b'K', b'G', b'I'];
+    data.extend_from_slice(&package(&[0x12], &[2, b'V', b'A', b'L', b'U', 0x0a, 7]));
+    body.extend_from_slice(&data);
+    if parse(&body).is_err() {
+        return TestResult::Fail("fixture AML parse failed");
+    }
+    let Some(pr) = crate::find_node("\\PR01") else {
+        return TestResult::Fail("PowerResource node missing");
+    };
+    if crate::power_resource_info(&pr.path) != Some((3, 1)) {
+        return TestResult::Fail("SystemLevel / ResourceOrder not kept");
+    }
+    let prw = evaluate_object("\\DEV0._PRW", &[]);
+    if prw
+        != Ok(Value::Package(alloc::vec![
+            Value::Integer(0x0d),
+            Value::Integer(3),
+            Value::String(pr.path.clone()),
+        ]))
+    {
+        return TestResult::Fail("a power-resource element must be a reference path");
+    }
+    if evaluate_object("\\PKGI", &[])
+        != Ok(Value::Package(alloc::vec![
+            Value::Integer(5),
+            Value::Integer(7)
+        ]))
+    {
+        return TestResult::Fail("a data Name element must keep its value");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aml/strict", package_power_resource_references);

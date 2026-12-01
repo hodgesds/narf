@@ -224,3 +224,59 @@ fn smoke_gcm_ieee80211_bip_gmac_vectors() -> TestResult {
     bip_gmac().map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("crypto/gcm", smoke_gcm_ieee80211_bip_gmac_vectors);
+
+/// [`Key`] with Linux's authsizes (`crypto_gcm_check_authsize`): every
+/// truncated tag is the leftmost octets of the full tag of NIST Test Case
+/// 4, `open` accepts it and refuses one flipped tag or ciphertext bit,
+/// and a refused open leaves the ciphertext as it was.
+fn truncated_tags() -> Result<(), &'static str> {
+    let key = hex("feffe9928665731c6d6a8f9467308308");
+    let iv: [u8; NONCE_LEN] = array(&hex(IV));
+    let aad = hex(AAD);
+    let plain = hex(&P64[..120]);
+    let mut full = plain.clone();
+    let full_tag = seal(&key, &iv, &aad, &mut full).map_err(|_| "seal")?;
+    for len in 0..=17 {
+        let ok = authsize_ok(len);
+        if ok != matches!(len, 4 | 8 | 12 | 13 | 14 | 15 | 16) {
+            return Err("authsize_ok differs from crypto_gcm_check_authsize");
+        }
+        let Ok(k) = Key::new(&key, len) else {
+            if ok {
+                return Err("valid authsize refused");
+            }
+            continue;
+        };
+        if !ok {
+            return Err("invalid authsize accepted");
+        }
+        let mut body = plain.clone();
+        let mut tag = [0u8; TAG_LEN];
+        k.seal(&iv, &aad, &mut body, &mut tag[..len])
+            .map_err(|_| "Key::seal")?;
+        if body != full || tag[..len] != full_tag[..len] {
+            return Err("truncated tag is not the full tag's prefix");
+        }
+        let mut bad = body.clone();
+        bad[3] ^= 1;
+        let mut bad_tag = tag;
+        bad_tag[len - 1] ^= 0x80;
+        if k.open(&iv, &aad, &mut bad, &tag[..len]).is_ok()
+            || bad[3] != full[3] ^ 1
+            || k.open(&iv, &aad, &mut body.clone(), &bad_tag[..len])
+                .is_ok()
+            || k.open(&iv, &aad, &mut body, &tag[..len]).is_err()
+            || body != plain
+        {
+            return Err("truncated-tag open wrong");
+        }
+    }
+    if Key::new(&key[..15], 16).is_ok() {
+        return Err("short key accepted");
+    }
+    Ok(())
+}
+fn smoke_gcm_key_truncated_tags() -> TestResult {
+    truncated_tags().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("crypto/gcm", smoke_gcm_key_truncated_tags);

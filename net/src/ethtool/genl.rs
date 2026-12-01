@@ -101,6 +101,10 @@ pub(super) const OPS: &[GenlOperation] = &[
         flags: 0x02 | 0x04,
     },
     GenlOperation {
+        command: 31,
+        flags: 0x02 | 0x04,
+    },
+    GenlOperation {
         command: 42,
         flags: 0x02 | 0x04,
     },
@@ -109,6 +113,12 @@ pub(super) const OPS: &[GenlOperation] = &[
         flags: 0x02 | GENL_UNS_ADMIN_PERM,
     },
 ];
+/// Linux `ethtool_get_global_strings` sets: ETH_SS_FEATURES (4) lives in
+/// `features`; ETH_SS_LINK_MODES (9) is `link_mode_names` (one per
+/// `ETHTOOL_LINK_MODE_*_BIT`, `__ETHTOOL_LINK_MODE_MASK_NBITS` of them),
+/// ETH_SS_MSG_CLASSES (10) `netif_msg_class_names`, ETH_SS_WOL_MODES (11)
+/// `wol_mode_names`, ETH_SS_SOF_TIMESTAMPING (12), ETH_SS_TS_TX_TYPES (13)
+/// and ETH_SS_TS_RX_FILTERS (14).
 pub(super) fn global_strings(id: u32) -> Option<&'static [&'static str]> {
     Some(match id {
         9 => &[
@@ -176,6 +186,67 @@ pub(super) fn global_strings(id: u32) -> Option<&'static [&'static str]> {
             "100000baseDR2/Full",
             "200000baseKR4/Full",
             "200000baseSR4/Full",
+            "200000baseLR4_ER4_FR4/Full",
+            "200000baseDR4/Full",
+            "200000baseCR4/Full",
+            "100baseT1/Full",
+            "1000baseT1/Full",
+            "400000baseKR8/Full",
+            "400000baseSR8/Full",
+            "400000baseLR8_ER8_FR8/Full",
+            "400000baseDR8/Full",
+            "400000baseCR8/Full",
+            "LLRS",
+            "100000baseKR/Full",
+            "100000baseSR/Full",
+            "100000baseLR_ER_FR/Full",
+            "100000baseDR/Full",
+            "100000baseCR/Full",
+            "200000baseKR2/Full",
+            "200000baseSR2/Full",
+            "200000baseLR2_ER2_FR2/Full",
+            "200000baseDR2/Full",
+            "200000baseCR2/Full",
+            "400000baseKR4/Full",
+            "400000baseSR4/Full",
+            "400000baseLR4_ER4_FR4/Full",
+            "400000baseDR4/Full",
+            "400000baseCR4/Full",
+            "100baseFX/Half",
+            "100baseFX/Full",
+            "10baseT1L/Full",
+            "800000baseCR8/Full",
+            "800000baseKR8/Full",
+            "800000baseDR8/Full",
+            "800000baseDR8_2/Full",
+            "800000baseSR8/Full",
+            "800000baseVR8/Full",
+            "10baseT1S/Full",
+            "10baseT1S/Half",
+            "10baseT1S_P2MP/Half",
+            "10baseT1BRR/Full",
+            "200000baseCR/Full",
+            "200000baseKR/Full",
+            "200000baseDR/Full",
+            "200000baseDR_2/Full",
+            "200000baseSR/Full",
+            "200000baseVR/Full",
+            "400000baseCR2/Full",
+            "400000baseKR2/Full",
+            "400000baseDR2/Full",
+            "400000baseDR2_2/Full",
+            "400000baseSR2/Full",
+            "400000baseVR2/Full",
+            "800000baseCR4/Full",
+            "800000baseKR4/Full",
+            "800000baseDR4/Full",
+            "800000baseDR4_2/Full",
+            "800000baseSR4/Full",
+            "800000baseVR4/Full",
+            "1600000baseCR8/Full",
+            "1600000baseKR8/Full",
+            "1600000baseDR8/Full",
+            "1600000baseDR8_2/Full",
         ],
         10 => &[
             "drv",
@@ -247,21 +318,112 @@ pub(super) fn global_strings(id: u32) -> Option<&'static [&'static str]> {
         _ => return None,
     })
 }
+const SPEED_UNKNOWN: u32 = u32::MAX;
+const DUPLEX_HALF: u8 = nic::DUPLEX_HALF;
+const DUPLEX_FULL: u8 = nic::DUPLEX_FULL;
+const DUPLEX_UNKNOWN: u8 = nic::DUPLEX_UNKNOWN;
+/// Linux `link_mode_params[]` (net/ethtool/common.c): `(speed, lanes,
+/// duplex)` per `ETHTOOL_LINK_MODE_*_BIT`; the special modes (Autoneg,
+/// TP, Pause, FEC_* ...) have `SPEED_UNKNOWN`, except 10000baseR_FEC.
+#[rustfmt::skip]
+const LINK_MODE_PARAMS: [(u32, u8, u8); nic::ETHTOOL_LINK_MODE_MASK_NBITS as usize] = [
+    (10, 1, DUPLEX_HALF), (10, 1, DUPLEX_FULL), (100, 1, DUPLEX_HALF),
+    (100, 1, DUPLEX_FULL), (1000, 1, DUPLEX_HALF), (1000, 1, DUPLEX_FULL),
+    (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN),
+    (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN),
+    (10000, 1, DUPLEX_FULL), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN),
+    (2500, 1, DUPLEX_FULL), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (1000, 1, DUPLEX_FULL),
+    (10000, 4, DUPLEX_FULL), (10000, 1, DUPLEX_FULL), (10000, 1, DUPLEX_FULL),
+    (20000, 2, DUPLEX_FULL), (20000, 2, DUPLEX_FULL), (40000, 4, DUPLEX_FULL),
+    (40000, 4, DUPLEX_FULL), (40000, 4, DUPLEX_FULL), (40000, 4, DUPLEX_FULL),
+    (56000, 4, DUPLEX_FULL), (56000, 4, DUPLEX_FULL), (56000, 4, DUPLEX_FULL),
+    (56000, 4, DUPLEX_FULL), (25000, 1, DUPLEX_FULL), (25000, 1, DUPLEX_FULL),
+    (25000, 1, DUPLEX_FULL), (50000, 2, DUPLEX_FULL), (50000, 2, DUPLEX_FULL),
+    (100000, 4, DUPLEX_FULL), (100000, 4, DUPLEX_FULL), (100000, 4, DUPLEX_FULL),
+    (100000, 4, DUPLEX_FULL), (50000, 2, DUPLEX_FULL), (1000, 1, DUPLEX_FULL),
+    (10000, 1, DUPLEX_FULL), (10000, 1, DUPLEX_FULL), (10000, 1, DUPLEX_FULL),
+    (10000, 1, DUPLEX_FULL), (10000, 1, DUPLEX_FULL), (2500, 1, DUPLEX_FULL),
+    (5000, 1, DUPLEX_FULL), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN),
+    (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (50000, 1, DUPLEX_FULL), (50000, 1, DUPLEX_FULL),
+    (50000, 1, DUPLEX_FULL), (50000, 1, DUPLEX_FULL), (50000, 1, DUPLEX_FULL),
+    (100000, 2, DUPLEX_FULL), (100000, 2, DUPLEX_FULL), (100000, 2, DUPLEX_FULL),
+    (100000, 2, DUPLEX_FULL), (100000, 2, DUPLEX_FULL), (200000, 4, DUPLEX_FULL),
+    (200000, 4, DUPLEX_FULL), (200000, 4, DUPLEX_FULL), (200000, 4, DUPLEX_FULL),
+    (200000, 4, DUPLEX_FULL), (100, 1, DUPLEX_FULL), (1000, 1, DUPLEX_FULL),
+    (400000, 8, DUPLEX_FULL), (400000, 8, DUPLEX_FULL), (400000, 8, DUPLEX_FULL),
+    (400000, 8, DUPLEX_FULL), (400000, 8, DUPLEX_FULL), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN),
+    (100000, 1, DUPLEX_FULL), (100000, 1, DUPLEX_FULL), (100000, 1, DUPLEX_FULL),
+    (100000, 1, DUPLEX_FULL), (100000, 1, DUPLEX_FULL), (200000, 2, DUPLEX_FULL),
+    (200000, 2, DUPLEX_FULL), (200000, 2, DUPLEX_FULL), (200000, 2, DUPLEX_FULL),
+    (200000, 2, DUPLEX_FULL), (400000, 4, DUPLEX_FULL), (400000, 4, DUPLEX_FULL),
+    (400000, 4, DUPLEX_FULL), (400000, 4, DUPLEX_FULL), (400000, 4, DUPLEX_FULL),
+    (100, 1, DUPLEX_HALF), (100, 1, DUPLEX_FULL), (10, 1, DUPLEX_FULL),
+    (800000, 8, DUPLEX_FULL), (800000, 8, DUPLEX_FULL), (800000, 8, DUPLEX_FULL),
+    (800000, 8, DUPLEX_FULL), (800000, 8, DUPLEX_FULL), (800000, 8, DUPLEX_FULL),
+    (10, 1, DUPLEX_FULL), (10, 1, DUPLEX_HALF), (10, 1, DUPLEX_HALF),
+    (10, 1, DUPLEX_FULL), (200000, 1, DUPLEX_FULL), (200000, 1, DUPLEX_FULL),
+    (200000, 1, DUPLEX_FULL), (200000, 1, DUPLEX_FULL), (200000, 1, DUPLEX_FULL),
+    (200000, 1, DUPLEX_FULL), (400000, 2, DUPLEX_FULL), (400000, 2, DUPLEX_FULL),
+    (400000, 2, DUPLEX_FULL), (400000, 2, DUPLEX_FULL), (400000, 2, DUPLEX_FULL),
+    (400000, 2, DUPLEX_FULL), (800000, 4, DUPLEX_FULL), (800000, 4, DUPLEX_FULL),
+    (800000, 4, DUPLEX_FULL), (800000, 4, DUPLEX_FULL), (800000, 4, DUPLEX_FULL),
+    (800000, 4, DUPLEX_FULL), (1600000, 8, DUPLEX_FULL), (1600000, 8, DUPLEX_FULL),
+    (1600000, 8, DUPLEX_FULL), (1600000, 8, DUPLEX_FULL),
+];
+/// Linux `ethnl_auto_linkmodes`: with autoneg on and a requested speed /
+/// lanes / duplex but no explicit OURS bitset, advertise exactly the
+/// supported modes matching them (special modes untouched). Returns
+/// whether advertising changed.
+fn ethnl_auto_linkmodes(
+    advertising: &mut u128,
+    supported: u128,
+    speed: Option<u32>,
+    lanes: Option<u32>,
+    duplex: Option<u8>,
+) -> bool {
+    let old = *advertising;
+    for (i, &(mode_speed, mode_lanes, mode_duplex)) in LINK_MODE_PARAMS.iter().enumerate() {
+        if mode_speed == SPEED_UNKNOWN {
+            continue;
+        }
+        let bit = 1u128 << i;
+        if supported & bit != 0
+            && speed.is_none_or(|s| s == mode_speed)
+            && lanes.is_none_or(|l| l == u32::from(mode_lanes))
+            && duplex.is_none_or(|d| d == mode_duplex)
+        {
+            *advertising |= bit;
+        } else {
+            *advertising &= !bit;
+        }
+    }
+    *advertising != old
+}
 fn u32_value(p: &[u8]) -> Result<u32, i32> {
     Ok(u32::from_ne_bytes(p.try_into().map_err(|_| 22)?))
 }
-fn low_mask(n: usize) -> u64 {
-    if n == 64 {
-        u64::MAX
+/// Bitsets carry at most 128 bits: the largest set is the link modes
+/// (`__ETHTOOL_LINK_MODE_MASK_NBITS` = 125).
+fn low_mask(n: usize) -> u128 {
+    if n >= 128 {
+        u128::MAX
     } else {
-        (1u64 << n) - 1
+        (1u128 << n) - 1
     }
 }
+/// The `n`-bit bitmap as Linux's u32 word array (`ethnl_put_bitset32`'s
+/// `ETHTOOL_A_BITSET_VALUE` / `_MASK`).
+fn bitmap_words(v: u128, n: usize) -> Vec<u8> {
+    (0..n.div_ceil(32))
+        .flat_map(|i| ((v >> (32 * i)) as u32).to_ne_bytes())
+        .collect()
+}
+/// Linux `ethnl_put_bitset32`.
 fn bitset(
     out: &mut Vec<u8>,
     kind: u16,
-    value: u64,
-    mask: Option<u64>,
+    value: u128,
+    mask: Option<u128>,
     names: &[&str],
     compact: bool,
 ) {
@@ -273,15 +435,14 @@ fn bitset(
     }
     push_nla(&mut nest, 2, &(names.len() as u32).to_ne_bytes());
     if compact {
-        let bytes = names.len().div_ceil(32) * 4;
-        push_nla(&mut nest, 4, &value.to_ne_bytes()[..bytes]);
+        push_nla(&mut nest, 4, &bitmap_words(value, names.len()));
         if let Some(m) = mask {
-            push_nla(&mut nest, 5, &m.to_ne_bytes()[..bytes]);
+            push_nla(&mut nest, 5, &bitmap_words(m, names.len()));
         }
     } else {
         let mut bits = Vec::new();
         for (i, name) in names.iter().enumerate() {
-            if mask.unwrap_or(value) & (1u64 << i) == 0 {
+            if mask.unwrap_or(value) & (1u128 << i) == 0 {
                 continue;
             }
             let mut bit = Vec::new();
@@ -291,7 +452,7 @@ fn bitset(
                 text.push(0);
                 push_nla(&mut bit, 2, &text);
             }
-            if value & (1u64 << i) != 0 {
+            if value & (1u128 << i) != 0 {
                 push_nla(&mut bit, 3, &[]);
             }
             push_nla(&mut bits, 1 | NLA_F_NESTED, &bit);
@@ -300,7 +461,8 @@ fn bitset(
     }
     push_nla(out, kind | NLA_F_NESTED, &nest);
 }
-fn parse_bitset(raw: &[u8], names: &[&str]) -> Result<(u64, u64), i32> {
+/// Linux `ethnl_update_bitset32` input side: `(value, mask)`.
+fn parse_bitset(raw: &[u8], names: &[&str]) -> Result<(u128, u128), i32> {
     let mut attrs = [None; 6];
     walk_nla(raw, |k, p| {
         let slot = attrs.get_mut(k as usize).filter(|_| k != 0).ok_or(22)?;
@@ -320,8 +482,8 @@ fn parse_bitset(raw: &[u8], names: &[&str]) -> Result<(u64, u64), i32> {
     if size > names.len() {
         return Err(22);
     }
-    let mut value = 0u64;
-    let mut mask = 0u64;
+    let mut value = 0u128;
+    let mut mask = 0u128;
     if let Some(bits) = attrs[3] {
         if attrs[4].is_some() || attrs[5].is_some() {
             return Err(22);
@@ -368,12 +530,12 @@ fn parse_bitset(raw: &[u8], names: &[&str]) -> Result<(u64, u64), i32> {
                 (None, Some(n)) => names.iter().position(|s| *s == n).ok_or(22)?,
                 _ => return Err(22),
             };
-            if i >= size || mask & (1u64 << i) != 0 {
+            if i >= size || mask & (1u128 << i) != 0 {
                 return Err(22);
             }
-            mask |= 1u64 << i;
+            mask |= 1u128 << i;
             if enabled || nomask {
-                value |= 1u64 << i;
+                value |= 1u128 << i;
             }
             Ok(())
         })?;
@@ -382,26 +544,22 @@ fn parse_bitset(raw: &[u8], names: &[&str]) -> Result<(u64, u64), i32> {
         }
     } else {
         let bytes = size.div_ceil(32) * 4;
-        let v = attrs[4].ok_or(22)?;
-        if v.len() != bytes {
-            return Err(22);
-        }
-        let mut buf = [0u8; 8];
-        buf[..bytes].copy_from_slice(v);
-        value = u64::from_ne_bytes(buf);
+        let words = |p: &[u8]| -> Result<u128, i32> {
+            if p.len() != bytes {
+                return Err(22);
+            }
+            Ok(p.chunks(4).enumerate().fold(0u128, |v, (i, w)| {
+                v | (u128::from(u32::from_ne_bytes(w.try_into().unwrap())) << (32 * i))
+            }))
+        };
+        value = words(attrs[4].ok_or(22)?)?;
         if nomask {
             if attrs[5].is_some() {
                 return Err(22);
             }
             mask = low_mask(size);
         } else {
-            let m = attrs[5].ok_or(22)?;
-            if m.len() != bytes {
-                return Err(22);
-            }
-            buf.fill(0);
-            buf[..bytes].copy_from_slice(m);
-            mask = u64::from_ne_bytes(buf);
+            mask = words(attrs[5].ok_or(22)?)?;
         }
         if (value | mask) & !low_mask(size) != 0 {
             return Err(22);
@@ -423,8 +581,10 @@ fn wire(name: &str, cmd: u32) -> Result<Vec<u8>, i32> {
     let mut b = vec![0; header_size(cmd).ok_or(95)?];
     put(&mut b, 0, cmd);
     if cmd == 0x4c {
-        b.resize(72, 0);
-        b[15] = 2;
+        // The completed GLINKSETTINGS handshake: base + three masks of
+        // `__ETHTOOL_LINK_MODE_MASK_NU32` words.
+        b.resize(48 + LINK_MASKS_LEN, 0);
+        b[15] = nic::ETHTOOL_LINK_MODE_MASK_NU32 as u8;
     }
     execute(name, &mut b)?;
     Ok(b)
@@ -464,8 +624,6 @@ fn map(command: u8, set: bool) -> Option<ScalarMap> {
             ],
         ),
         (18, true) => (0x3c, 18, &[(6, 20, 4), (7, 24, 4), (8, 28, 4), (9, 32, 4)]),
-        (19, false) => (0x0e, 20, &[(2, 4, 4), (6, 20, 4)]),
-        (20, true) => (0x0e, 20, &[(2, 4, 4), (6, 20, 4)]),
         (21, false) => (0x12, 22, &[(2, 4, 1), (3, 8, 1), (4, 12, 1)]),
         (22, true) => (0x12, 22, &[(2, 4, 1), (3, 8, 1), (4, 12, 1)]),
         (23, false) => (0x44, 24, &[(4, 16, 1), (5, 20, 1), (6, 24, 1), (7, 28, 4)]),
@@ -510,15 +668,23 @@ pub(super) fn handle(
         }
         let valid = if set {
             match command {
-                5 => matches!(k, 2 | 3 | 5 | 6),
-                8 | 10 | 14 => k == 2,
+                // LINKMODES_SET: AUTONEG, OURS, SPEED, DUPLEX,
+                // MASTER_SLAVE_CFG, LANES (`ethnl_linkmodes_set_policy`).
+                5 => matches!(k, 2 | 3 | 5 | 6 | 7 | 9),
+                // WOL_SET also takes SOPASS (`ethnl_wol_set_policy`).
+                10 => k == 2 || k == 3,
+                8 | 14 => k == 2,
+                // COALESCE_SET: the policy covers every scalar; the
+                // driver's supported mask is applied per device.
+                20 => (2..=COALESCE_LAST_ATTR).contains(&k),
                 12 => k == 3,
                 _ => {
                     map(command, true).is_some_and(|(_, _, m)| m.iter().any(|x| x.0 as usize == k))
                 }
             }
         } else {
-            false
+            // MODULE_EEPROM_GET request attributes (OFFSET..I2C_ADDRESS).
+            command == 31 && (2..=6).contains(&k)
         };
         if !valid {
             return Err(22);
@@ -564,10 +730,14 @@ fn one(
     let mut out = reply_header(name, index);
     let mut reply = command;
     let set = is_set(command);
-    if let Some((cmd, response, fields)) = map(command, set) {
+    if matches!(command, 19 | 20) {
+        coalesce(command, attrs, name, &mut out)?;
+        reply = 20;
+    } else if let Some((cmd, response, fields)) = map(command, set) {
         let mut b = wire(name, cmd)?;
         reply = response;
         if set {
+            let current = b.clone();
             for &(kind, offset, width) in fields {
                 if let Some(p) = attrs[kind as usize] {
                     if p.len() != width {
@@ -584,66 +754,126 @@ fn one(
                     put(&mut b, offset, v);
                 }
             }
-            put(&mut b, 0, cmd + 1);
-            execute(name, &mut b)?;
+            // Linux `ethnl_set_rings` / `_channels` / `_pause` / `_eee`:
+            // a request that changes nothing (`!mod`) returns 0 without
+            // reaching the driver.
+            if b != current {
+                put(&mut b, 0, cmd + 1);
+                execute(name, &mut b)?;
+            }
         } else {
             for &(kind, offset, width) in fields {
                 let v = get(&b, offset).to_ne_bytes();
                 push_nla(&mut out, kind, &v[..width]);
             }
             if command == 23 {
+                // The netlink masks are full link-mode bitsets, so the
+                // multi-gig EEE modes the legacy ioctl words cannot carry
+                // (2.5G/5G) come straight from the driver.
                 let names = global_strings(9).unwrap();
-                bitset(
-                    &mut out,
-                    2,
-                    u64::from(get(&b, 8)),
-                    Some(u64::from(get(&b, 4))),
-                    names,
-                    compact,
-                );
-                bitset(&mut out, 3, u64::from(get(&b, 12)), None, names, compact);
+                let (supported, advertised, partner) = nic::with_control(name, |d| {
+                    let status = d.eee_status()?;
+                    let supported = d.eee_supported() & nic::LINK_EEE_MODES;
+                    Ok((
+                        nic::link_modes_to_ethtool(supported),
+                        nic::link_modes_to_ethtool(status.advertised & supported),
+                        nic::link_modes_to_ethtool(status.partner & nic::LINK_EEE_MODES),
+                    ))
+                })?;
+                bitset(&mut out, 2, advertised, Some(supported), names, compact);
+                bitset(&mut out, 3, partner, None, names, compact);
             }
         }
     } else {
         match command {
             2 => {
-                wire(name, 0x4c)?;
-                push_nla(&mut out, 2, &[0]);
-            } // PORT_TP
+                // ETHTOOL_A_LINKINFO_PORT from the ksettings `port` byte.
+                let b = wire(name, 0x4c)?;
+                push_nla(&mut out, 2, &[b[9]]);
+            }
             4 | 5 => {
-                let mut b = wire(name, 0x4c)?;
+                let u8_attr = |k: usize| -> Result<Option<u8>, i32> {
+                    attrs[k]
+                        .map(|p| if p.len() == 1 { Ok(p[0]) } else { Err(22) })
+                        .transpose()
+                };
+                let mut lanes = None;
                 if set {
-                    if let Some(p) = attrs[2] {
-                        if p.len() != 1 || p[0] > 1 {
+                    // `ethnl_check_linkmodes`: an invalid master/slave
+                    // value is -EOPNOTSUPP; LANES is `NLA_POLICY_RANGE(1,
+                    // 8)` (-ERANGE) and a power of two (-EINVAL).
+                    if u8_attr(7)?.is_some_and(|cfg| !(2..=5).contains(&cfg)) {
+                        return Err(95);
+                    }
+                    lanes = attrs[9].map(u32_value).transpose()?;
+                    if let Some(l) = lanes {
+                        if !(1..=8).contains(&l) {
+                            return Err(34);
+                        }
+                        if !l.is_power_of_two() {
                             return Err(22);
                         }
-                        b[11] = p[0];
+                    }
+                }
+                let mut b = wire(name, 0x4c)?;
+                if set {
+                    // `ethnl_update_linkmodes`. The device reports
+                    // MASTER_SLAVE_CFG_UNSUPPORTED (NARF models no
+                    // master/slave): a MASTER_SLAVE_CFG is -EOPNOTSUPP.
+                    if attrs[7].is_some() {
+                        return Err(95);
+                    }
+                    let current = b.clone();
+                    // NLA_U8: any value reaches the driver (it decides
+                    // what an autoneg of 2 or DUPLEX_UNKNOWN means).
+                    if let Some(v) = u8_attr(2)? {
+                        b[11] = v;
+                    }
+                    let autoneg = b[11] != 0;
+                    // No NARF driver sets `cap_link_lanes_supported`:
+                    // LANES with autoneg off is -EOPNOTSUPP; with autoneg
+                    // on it changes `ksettings->lanes` (0 = not reported),
+                    // which `set_link_ksettings` does not carry.
+                    let lanes_mod = match lanes {
+                        Some(_) if !autoneg => return Err(95),
+                        Some(_) => true,
+                        None => false,
+                    };
+                    if let Some(p) = attrs[3] {
+                        let (v, m) = parse_bitset(p, global_strings(9).unwrap())?;
+                        let old = link_mask_get(&b, LINK_ADVERTISING_AT);
+                        link_mask_put(&mut b, LINK_ADVERTISING_AT, (old & !m) | (v & m));
                     }
                     if let Some(p) = attrs[5] {
                         put(&mut b, 4, u32_value(p)?);
                     }
-                    if let Some(p) = attrs[6] {
-                        if p.len() != 1 || p[0] > 1 {
-                            return Err(22);
+                    if let Some(v) = u8_attr(6)? {
+                        b[8] = v;
+                    }
+                    if attrs[3].is_none() && autoneg {
+                        let speed = attrs[5].is_some().then(|| get(&b, 4));
+                        let duplex = attrs[6].is_some().then_some(b[8]);
+                        if speed.is_some() || lanes.is_some() || duplex.is_some() {
+                            let mut adv = link_mask_get(&b, LINK_ADVERTISING_AT);
+                            let supported = link_mask_get(&b, LINK_SUPPORTED_AT);
+                            if ethnl_auto_linkmodes(&mut adv, supported, speed, lanes, duplex) {
+                                link_mask_put(&mut b, LINK_ADVERTISING_AT, adv);
+                            }
                         }
-                        b[8] = p[0];
                     }
-                    if let Some(p) = attrs[3] {
-                        let (v, m) = parse_bitset(p, global_strings(9).unwrap())?;
-                        let old = u64::from(get(&b, 56)) | (u64::from(get(&b, 60)) << 32);
-                        let v = (old & !m) | (v & m);
-                        put(&mut b, 56, v as u32);
-                        put(&mut b, 60, (v >> 32) as u32);
+                    // Linux `ethnl_set_linkmodes`: nothing changed
+                    // (`!mod`), no `set_link_ksettings`.
+                    if b != current || lanes_mod {
+                        put(&mut b, 0, 0x4d);
+                        execute(name, &mut b)?;
                     }
-                    put(&mut b, 0, 0x4d);
-                    execute(name, &mut b)?;
                 } else {
                     push_nla(&mut out, 2, &[b[11]]);
                     push_nla(&mut out, 5, &b[4..8]);
                     push_nla(&mut out, 6, &[b[8]]);
-                    let supported = u64::from(get(&b, 48)) | (u64::from(get(&b, 52)) << 32);
-                    let adv = u64::from(get(&b, 56)) | (u64::from(get(&b, 60)) << 32);
-                    let peer = u64::from(get(&b, 64)) | (u64::from(get(&b, 68)) << 32);
+                    let supported = link_mask_get(&b, LINK_SUPPORTED_AT);
+                    let adv = link_mask_get(&b, LINK_ADVERTISING_AT);
+                    let peer = link_mask_get(&b, LINK_LP_ADVERTISING_AT);
                     bitset(
                         &mut out,
                         3,
@@ -676,23 +906,57 @@ fn one(
                 }
                 let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
                 let offset = if cmd == 5 { 8 } else { 4 };
-                let value = get(&b, offset) as u64;
+                let value = u128::from(get(&b, offset));
                 if set {
-                    let (v, m) = parse_bitset(attrs[2].ok_or(22)?, &names)?;
+                    // `ethnl_set_debug` / `ethnl_set_wol` /
+                    // `ethnl_set_privflags`: `ethnl_update_bitset32`, then
+                    // (WOL) the supported check and SOPASS, and no driver
+                    // call when nothing changed (`!mod`).
+                    let (v, m) = match attrs[2] {
+                        Some(p) => parse_bitset(p, &names)?,
+                        // WOL_SET may carry only SOPASS.
+                        None if command == 10 => (0, 0),
+                        None => return Err(22),
+                    };
                     let new = (value & !m) | (v & m);
-                    if new > u64::from(u32::MAX) {
+                    if new > u128::from(u32::MAX) {
                         return Err(22);
                     }
+                    let mut changed = new != value;
                     put(&mut b, offset, new as u32);
-                    put(&mut b, 0, cmd + 1);
-                    execute(name, &mut b)?;
+                    if command == 10 {
+                        const WAKE_MAGICSECURE: u32 = 1 << 6;
+                        let supported = get(&b, 4);
+                        if new as u32 & !supported != 0 {
+                            return Err(22);
+                        }
+                        if let Some(p) = attrs[3] {
+                            // NLA_BINARY, `.len = SOPASS_MAX`.
+                            if p.len() > 6 {
+                                return Err(34);
+                            }
+                            if supported & WAKE_MAGICSECURE == 0 {
+                                return Err(22);
+                            }
+                            // `ethnl_update_binary`: a shorter attribute
+                            // updates its prefix.
+                            if b[12..12 + p.len()] != *p {
+                                b[12..12 + p.len()].copy_from_slice(p);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        put(&mut b, 0, cmd + 1);
+                        execute(name, &mut b)?;
+                    }
                 } else {
                     bitset(
                         &mut out,
                         2,
                         value,
                         Some(if cmd == 5 {
-                            u64::from(get(&b, 4))
+                            u128::from(get(&b, 4))
                         } else {
                             low_mask(names.len())
                         }),
@@ -706,6 +970,8 @@ fn one(
                 let (hw, wanted, active) = features::snapshot(name)?;
                 if set {
                     let (v, m) = parse_bitset(attrs[3].ok_or(22)?, features::NAMES)?;
+                    // `features::NAMES` has 64 entries: nothing above bit 63.
+                    let (v, m) = (v as u64, m as u64);
                     features::update(name, m, v)?;
                     let (_, _, new) = features::snapshot(name)?;
                     let wanted_diff = (v ^ new) & m;
@@ -713,25 +979,44 @@ fn one(
                     bitset(
                         &mut out,
                         3,
-                        v & wanted_diff,
-                        Some(wanted_diff),
+                        u128::from(v & wanted_diff),
+                        Some(u128::from(wanted_diff)),
                         features::NAMES,
                         compact,
                     );
                     bitset(
                         &mut out,
                         4,
-                        new & active_diff,
-                        Some(active_diff),
+                        u128::from(new & active_diff),
+                        Some(u128::from(active_diff)),
                         features::NAMES,
                         compact,
                     );
                 } else {
-                    bitset(&mut out, 2, hw, Some(u64::MAX), features::NAMES, compact);
-                    bitset(&mut out, 3, wanted, None, features::NAMES, compact);
-                    bitset(&mut out, 4, active, None, features::NAMES, compact);
+                    let all = Some(u128::from(u64::MAX));
+                    bitset(&mut out, 2, u128::from(hw), all, features::NAMES, compact);
+                    bitset(
+                        &mut out,
+                        3,
+                        u128::from(wanted),
+                        None,
+                        features::NAMES,
+                        compact,
+                    );
+                    bitset(
+                        &mut out,
+                        4,
+                        u128::from(active),
+                        None,
+                        features::NAMES,
+                        compact,
+                    );
                     bitset(&mut out, 5, 0, None, features::NAMES, compact);
                 }
+            }
+            31 => {
+                out.extend_from_slice(&module_eeprom(attrs, name)?);
+                reply = 32;
             }
             25 => {
                 let b = wire(name, 0x41)?;
@@ -740,7 +1025,7 @@ fn one(
                     bitset(
                         &mut out,
                         kind,
-                        u64::from(get(&b, offset)),
+                        u128::from(get(&b, offset)),
                         None,
                         global_strings(id).unwrap(),
                         compact,
@@ -759,6 +1044,98 @@ fn one(
             attrs: out,
         }])
     }
+}
+/// Linux `ETHTOOL_MSG_MODULE_EEPROM_GET`: `eeprom_parse_request` (OFFSET,
+/// LENGTH, PAGE, I2C_ADDRESS required; offset ≤ 255, length 1..=128,
+/// address ≤ 0x7f; no lower half of a non-zero page; no half-page
+/// crossing), then `get_module_eeprom_by_page`, falling back on -EOPNOTSUPP
+/// to `get_module_info` + `get_module_eeprom` with `fallback_set_params`
+/// (page `n` → linear `n * 128 + offset`; SFF-8472 address 0x51 → +256).
+/// Returns the `ETHTOOL_A_MODULE_EEPROM_DATA` attribute.
+fn module_eeprom(attrs: &[Option<&[u8]>; 32], name: &str) -> Result<Vec<u8>, i32> {
+    let u8_attr = |k: usize| -> Result<Option<u8>, i32> {
+        attrs[k]
+            .map(|p| if p.len() == 1 { Ok(p[0]) } else { Err(22) })
+            .transpose()
+    };
+    let offset = attrs[2].map(u32_value).transpose()?.ok_or(22)?;
+    let length = attrs[3].map(u32_value).transpose()?.ok_or(22)?;
+    let page = u8_attr(4)?.ok_or(22)?;
+    let bank = u8_attr(5)?.unwrap_or(0);
+    let i2c = u8_attr(6)?.ok_or(22)?;
+    const HALF: u32 = 128;
+    if offset > 2 * HALF - 1 || !(1..=HALF).contains(&length) || i2c > 0x7f {
+        return Err(22);
+    }
+    if page != 0 && offset < HALF {
+        return Err(22);
+    }
+    if (offset < HALF && offset + length > HALF) || offset + length > 2 * HALF {
+        return Err(22);
+    }
+    let data = nic::with_control(name, |d| {
+        match d.module_eeprom_by_page(i2c, page, bank, offset, length) {
+            Err(95) => {}
+            other => return other,
+        }
+        let info = d.module_info()?;
+        let mut linear = offset + u32::from(page) * HALF;
+        if info.kind == nic::ETH_MODULE_SFF_8472 && i2c == 0x51 {
+            linear += 2 * HALF;
+        }
+        if linear >= info.eeprom_len || length > info.eeprom_len - linear {
+            return Err(22);
+        }
+        d.module_eeprom(linear, length)
+    })?;
+    let mut out = Vec::new();
+    push_nla(&mut out, 7, &data[..data.len().min(length as usize)]);
+    Ok(out)
+}
+
+/// Last `ETHTOOL_A_COALESCE_*` scalar NARF carries (`RATE_SAMPLE_INTERVAL`).
+const COALESCE_LAST_ATTR: usize = 23;
+/// Netlink COALESCE_GET / COALESCE_SET over the ioctl codec. Attribute
+/// `k` is `ethtool_coalesce` field `k - 2` (byte offset `4 + 4 (k - 2)`,
+/// `supported_coalesce_params` bit `k - 2`); USE_ADAPTIVE_RX/TX (11, 12)
+/// are u8. GET reports the driver's supported attributes
+/// (`coalesce_put_u32` skips the rest); SET refuses an unsupported one
+/// with -EINVAL (`ethnl_set_coalesce_validate`). A driver without a
+/// mask reports / accepts rx and tx usecs only.
+fn coalesce(
+    command: u8,
+    attrs: &[Option<&[u8]>; 32],
+    name: &str,
+    out: &mut Vec<u8>,
+) -> Result<(), i32> {
+    let mask = nic::with_control(name, |d| Ok(d.coalesce_supported()))?
+        .unwrap_or(nic::ETHTOOL_COALESCE_USECS);
+    let mut b = wire(name, 0x0e)?;
+    let width = |k: usize| if matches!(k, 11 | 12) { 1 } else { 4 };
+    for k in 2..=COALESCE_LAST_ATTR {
+        let offset = 4 + (k - 2) * 4;
+        let supported = mask & (1 << (k - 2)) != 0;
+        if command == 20 {
+            let Some(p) = attrs[k] else { continue };
+            if !supported || p.len() != width(k) {
+                return Err(22);
+            }
+            let v = if width(k) == 1 {
+                u32::from(p[0])
+            } else {
+                u32_value(p)?
+            };
+            put(&mut b, offset, v);
+        } else if supported {
+            let v = get(&b, offset).to_ne_bytes();
+            push_nla(out, k as u16, &v[..width(k)]);
+        }
+    }
+    if command == 20 {
+        put(&mut b, 0, 0x0f);
+        execute(name, &mut b)?;
+    }
+    Ok(())
 }
 fn strsets(
     attrs: &[Option<&[u8]>; 32],

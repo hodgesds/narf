@@ -293,7 +293,7 @@ pub trait AsyncSystemPm: Send + Sync {
     fn prepare_suspend_target(&self, target: SystemSleepState) -> SystemPmFuture<'_>;
     fn resume_from_suspend(&self) -> SystemPmFuture<'_>;
 }
-pub enum SystemSleepState { S0Idle, S3, S4 }
+pub enum SystemSleepState { S0Idle, S3, S4, S5 }   // S5: wake routes kept through power-off
 pub fn register_async_system_pm(name: &str, ops: Arc<dyn AsyncSystemPm>);
 pub async fn prepare_async_system_pm_for(target: SystemSleepState) -> AsyncSystemPmTransition;
 pub async fn suspend_async(cap: &Cap<Power, Invoke>) -> Result<(), SuspendError>;
@@ -321,6 +321,16 @@ pub trait DevicePmOps: Send + Sync {
     fn thaw(&self) -> Result<(), DevicePmError> { self.resume() }       // PMSG_THAW
     fn poweroff(&self) -> Result<(), DevicePmError> { self.suspend() }  // PMSG_HIBERNATE
     fn restore(&self) -> Result<(), DevicePmError> { self.resume() }    // PMSG_RESTORE
+    // dpm_suspend_late / dpm_suspend_noirq / dpm_resume_noirq / dpm_resume_early:
+    fn suspend_late(&self) -> Result<(), DevicePmError> { Ok(()) }
+    fn suspend_noirq(&self) -> Result<(), DevicePmError> { Ok(()) }
+    fn resume_noirq(&self) -> Result<(), DevicePmError> { Ok(()) }
+    fn resume_early(&self) -> Result<(), DevicePmError> { Ok(()) }
+    // SET_LATE_/NOIRQ_SYSTEM_SLEEP_PM_OPS defaults:
+    fn freeze_late / poweroff_late { self.suspend_late() }
+    fn freeze_noirq / poweroff_noirq { self.suspend_noirq() }
+    fn thaw_noirq / restore_noirq { self.resume_noirq() }
+    fn thaw_early / restore_early { self.resume_early() }
 }
 pub struct HibernationFns { pub freeze: PmFn, pub thaw: PmFn, pub poweroff: PmFn, pub restore: PmFn }
 pub fn register_device_pm(name: &str, suspend: PmFn, resume: PmFn);
@@ -340,8 +350,19 @@ The hibernation callbacks default as `SET_SYSTEM_SLEEP_PM_OPS` sets them,
 for trait implementations and plain registrations alike: freeze and
 poweroff run the suspend, thaw and restore the resume. A
 `register_device_pm_hibernation` set replaces them; amdgpu's thaw, for
-one, resumes only while recovering. No failure stops a fan-out; the
-report counts them.
+one, resumes only while recovering.
+
+Each fan-out is Linux's three phases over every registered device: suspend
+side `dpm_suspend` (normal callback, reverse registration order), then
+`dpm_suspend_late`, then `dpm_suspend_noirq`; resume side `dpm_resume_noirq`,
+`dpm_resume_early`, then `dpm_resume` (forward). A failing normal callback
+does not stop its pass (the report lists every device) but skips the late
+and noirq passes; a failing late or noirq callback stops that pass and
+resumes the devices it already did (`dpm_resume_early` / `dpm_resume_noirq`).
+A device's late / noirq resume runs only after its late / noirq suspend
+succeeded (`is_late_suspended` / `is_noirq_suspended`); the normal resume
+runs for every registered device. A report has one outcome per device: the
+first error of any of its phases.
 
 `system_pm::AsyncSystemPm` is the interrupt-live bracket around the
 synchronous `device_pm::DevicePmOps` fan-out. Registration is parent → child;
@@ -523,6 +544,12 @@ normal device generation. `quarantined_count()` exposes the retained failures.
 caller's synchronous Drop cannot settle an outstanding device-power
 transition. It retains the same endpoint/GPE/capability ownership and returns
 no cleanup receipt; it cannot grant a new owner or release the route.
+`keep_armed_through_poweroff(self) -> Result<(), Self>` retains an armed owner
+(typically `arm(SleepState::S5, ..)`, whose `_DSW` sees sleep state 5 and
+which `_PRW` must reach S5 to admit) without cleanup for `power_off`: its PME
+enable, `_DSW` and GPE lease survive, and the lease stays in the wake mask
+`acpi_hw_legacy_sleep` enables alone before SLP_EN. An unarmed owner is handed
+back; `poweroff_armed_count()` reports the kept owners.
 Observed evidence remains attached to the owner through rollback and repeated
 cleanup; only a new arm starts a new observation cycle.
 PME observations are retained independently of the terminal disable result.
@@ -1170,6 +1197,10 @@ pub fn register_zone(cap: &Cap<Thermal, Grant>, name: &str,
     -> Result<u32, ThermalError>;
 pub fn register_cooling_device(cap: &Cap<Thermal, Grant>,
     dev: Arc<dyn CoolingDevice>) -> Result<(), ThermalError>;
+pub fn unregister_cooling_device(cap: &Cap<Thermal, Grant>,
+    dev: &Arc<dyn CoolingDevice>) -> Result<bool, ThermalError>;
+    // Linux thermal_cooling_device_unregister: the same Arc leaves the
+    // registry (a hot-removed hwmon fan); Ok(false) if absent.
 pub fn record_temp(zone: u32, milli_c: i32)
     -> Result<ThermalState, ThermalError>;
 pub fn set_cooling_level(level: u8) -> Result<(), ThermalError>;
@@ -1374,6 +1405,163 @@ shared node per upstream bridge, which is active and forbidden like an
 unbound Linux bridge. The older `DeviceRuntimePm` registry above remains
 the bare suspend/resume fan-out without usage counting.
 
+### 3.5a PCI bus layer of system sleep
+
+```rust
+// narf_power::pci_pm — Linux pci_bus_type.pm (drivers/pci/pci-driver.c)
+pub enum PciState { D0, D1, D2, D3Hot, D3Cold, Unknown }   // pci_power_t order
+pub trait PciSleepIo: Send + Sync { pmc, read_pmcsr, write_pmcsr, save_state,
+                                    restore_state, delay_us }
+pub struct EcamSleepIo;                 // bus::pci::pme registers, type-0 header + enabled MSI / MSI-X
+pub trait PciPlatformWake: Send + Sync {   // platform_pci_* (drivers/pci/pci.c)
+    fn set_wakeup(&self, enable: bool) -> i32;                  // acpi_pci_wakeup
+    fn wakeup_valid(&self) -> bool { false }                    // pci_acpi_setup
+    fn power_manageable(&self) -> bool { false }
+    fn set_power_state(&self, state: PciState) -> i32 { -ENODEV }
+    fn get_power_state(&self) -> PciState { PciState::Unknown }
+    fn refresh_power_state(&self) {}
+    fn choose_state(&self, may_wakeup: bool, d3cold_allowed: bool) -> Option<PciState> { None }
+}
+// narf_power::pci_acpi — drivers/pci/pci-acpi.c
+pub struct AcpiPciPlatform;             // impl PciPlatformWake
+impl AcpiPciPlatform {
+    pub fn new(endpoint: &Cap<BusDeviceCap, Write>, device: BusDevice) -> Option<Arc<Self>>;
+    pub fn with_pm(pm: Arc<AcpiPm>, platform: Cap<Power, Grant>, device: BusDevice,
+                   segment: u16, root_bus: u8, hops: &[u8]) -> Option<Arc<Self>>;
+    pub fn companion(&self) -> Option<&Arc<AcpiDevice>>;
+}
+// narf_power::acpi_device_pm — drivers/acpi/{power,device_pm,wakeup,scan,sleep}.c
+pub trait AcpiFirmware: Send + Sync { devices, exists, evaluate, execute, power_resource,
+    setup_gpe_for_wake, enable_gpe, disable_gpe, set_gpe_wake_mask, disable_all_gpes }
+pub struct Firmware;                    // strict AML + narf_acpi::gpe_wake
+pub struct AcpiPm;                      // struct acpi_device PM state + power resources
+impl AcpiPm {
+    pub fn new(fw: Arc<dyn AcpiFirmware>) -> Self;
+    pub fn firmware() -> Arc<AcpiPm>;
+    pub fn device(&self, path: &str) -> Option<Arc<AcpiDevice>>;  // scan + acpi_bus_init_power
+    pub fn acpi_device_sleep_wake(&self, dev, enable, sleep_state, dev_state) -> i32;
+    pub fn acpi_enable_wakeup_device_power(&self, dev, sleep_state) -> i32;
+    pub fn acpi_disable_wakeup_device_power(&self, dev) -> i32;
+    pub fn acpi_device_wakeup_enable(&self, dev, target_state) -> i32;  // __acpi_device_wakeup_enable
+    pub fn acpi_device_wakeup_disable(&self, dev);
+    pub fn acpi_pm_set_device_wakeup(&self, dev: Option<&AcpiDevice>, enable: bool) -> i32;
+    pub fn acpi_device_get_power / acpi_device_set_power / acpi_bus_init_power /
+           acpi_device_update_power;
+    pub fn acpi_dev_pm_get_state(&self, dev, may_wakeup, target) -> Result<(u8, u8), i32>;
+    pub fn acpi_pm_device_sleep_state(&self, dev, may_wakeup, d_max_in) -> i32;
+    pub fn acpi_enable_wakeup_devices / acpi_disable_wakeup_devices(&self, sleep_state);
+    pub fn acpi_enter_sleep_state_prep / acpi_sleep_prepare(&self, sleep_state) -> i32;
+    pub fn acpi_power_off_prepare(&self);
+}
+pub unsafe fn acpi_power_off(slp_typ_a: u8, slp_typ_b: u8);   // x86_64
+pub fn acpi_target_system_state() -> u8;
+// narf_power::pci_acpi — drivers/acpi/pci_irq.c
+pub struct PciIrq { pub gsi: u32, pub level: bool, pub active_low: bool }
+pub fn acpi_pci_irq_lookup(endpoint: &Cap<BusDeviceCap, Write>, device: BusDevice,
+                           pin: u8) -> Option<PciIrq>;   // _PRT walk + link _CRS
+pub fn acpi_pm_start(state: u8);  pub fn acpi_pm_end();
+pub struct AcpiPmTransition;          // begin(state) .. Drop = acpi_pm_end
+pub struct PciDevPm;                    // struct pci_dev's PM fields
+impl PciDevPm {
+    pub fn new(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<Self>;  // + pci_pm_init
+    pub fn with_io(cap, device, io, platform, power_manageable) -> Arc<Self>;
+    pub fn pci_save_state(&self) -> i32;
+    pub fn pci_restore_state(&self);
+    pub fn pci_set_power_state(&self, state: PciState) -> i32;
+    pub fn pci_enable_wake(&self, state: PciState, enable: bool) -> i32;
+    pub fn pci_wake_from_d3(&self, enable: bool) -> i32;
+    pub fn pci_prepare_to_sleep(&self) -> i32;
+    pub fn pci_target_state(&self, wakeup: bool) -> PciState;
+    pub fn pci_pme_active(&self, enable: bool);
+    pub fn pci_pme_restore(&self);
+    pub fn pci_update_current_state(&self, state: PciState);
+    pub fn pci_pm_power_up_and_verify_state(&self);
+    // current_state, state_saved, wakeup_prepared, pme_support, device_may_wakeup
+}
+pub struct PciSystemPm;                 // DevicePmOps around a driver's DevicePmOps
+pub fn register_pci_driver_pm(name: &str, pci: Arc<PciDevPm>,
+                              driver: Arc<dyn DevicePmOps>) -> Arc<PciSystemPm>;
+```
+
+`PciDevPm::new` reads PMC once (`pm_cap`, `pme_support`, D1/D2) and runs
+`pci_pm_init`'s tail: a PME-capable function becomes wakeup-capable
+(`bus/` §3.16) with PME off, a function found outside D0 is powered up,
+and `current_state` is read back. Helpers return Linux's int (0, a
+positive "not done", or a negative errno). `pci_restore_state` writes the
+last snapshot whenever one exists, as 7.4 does, and clears `state_saved`.
+
+`PciSystemPm` is what `register_pci_driver_pm` puts in the `device_pm`
+registry: Linux's `pci_dev_pm_ops`, one callback per phase, around the
+driver's callback of the same phase:
+- suspend / poweroff: `state_saved` and `skip_bus_pm` cleared, the driver.
+  suspend_late / poweroff_late: the driver. suspend_noirq / poweroff_noirq:
+  the driver (an error ends the callback; a driver that left the function
+  in a low-power state unsaved skips the bus layer), then `pci_save_state`
+  unless the driver saved, and `pci_prepare_to_sleep` (`pci_target_state`,
+  `pci_enable_wake`, the D-state with its 10 ms settle; wake undone if that
+  fails); suspend_noirq then marks a D0 function's state unknown.
+- resume_noirq / restore_noirq: `pci_pm_default_resume_early` (power up:
+  PMCSR 0 plus the settle, state read back, restore, `pci_pme_restore`),
+  then the driver. resume_early: the driver. resume / restore: the standard
+  config again if still saved, `pci_enable_wake(D0, false)`, then the driver.
+- freeze: `state_saved` cleared, the driver; freeze_noirq: the driver, then
+  save unless the driver did; no D-state change.
+- thaw_noirq: power up, restore, the driver; thaw: the driver.
+- `pci_dev_pm_ops` has no freeze_late, thaw_early or restore_early: those
+  phases call nothing.
+
+`platform_pci_set_wakeup` is the optional `PciPlatformWake`; without one it
+succeeds, as Linux's `acpi_pci_wakeup` does with no wake-capable ACPI
+device on the path. `PciDevPm::new` uses a `DeferredAcpiPciPlatform`
+(`new(cap, device) -> Arc<Self>`, `resolved()`, `resolve_pending()`,
+`pending_count()`): `AcpiPciPlatform::new` as soon as the delegated Power
+grant (§3.3b) is installed — at once, or from `install_authority` for a
+driver that probed before the platform's `Stage::Late` composition (Linux
+sets the companion up at device add), which then also runs
+`pci_acpi_setup`'s wake half — and no ACPI platform until then.
+`AcpiPciPlatform` needs an ACPI PCI root covering the function: its
+companion and those of the upstream bridges and host bridge
+are matched once by `_SEG`/`_BBN`/`_ADR`; `set_wakeup` is `acpi_pci_wakeup`
+(the companion's `acpi_pm_set_device_wakeup` when it can wake, else the
+nearest upstream one, `acpi_pci_propagate_wakeup`), i.e.
+`__acpi_device_wakeup_enable(adev, acpi_target_system_state())`: wake power
+resources on, `_DSW(1, target, 3)` (else `_PSW(1)`), one `acpi_enable_gpe`
+reference; the disable runs the GPE disable, `_DSW(0, 0, 0)` and the
+resources off. After `pci_pm_init`, `pci_acpi_setup` makes a function whose
+companion can wake wakeup-capable and disables its wakeup. `AcpiPm` scans a
+namespace device on first use (`_PS0`/`_PR0` power manageable, `_PRx`/`_PSx`
+states, D3cold when `_PR0` and `_PR3` are populated, `_PRW` GPE / sleep
+state / reference-counted power resources sorted by resource order, then
+`_DSW(0,0,0)`) and initializes its power state as `acpi_bus_attach` does.
+`acpi_target_system_state()` is S3 while `suspend` runs its device phases
+(x86_64, `acpi_suspend_begin` … `acpi_pm_end`), S4 during a platform-mode
+hibernation's freeze/snapshot/thaw and again for its poweroff phase
+(`acpi_hibernation_begin`, `hibernation_platform_enter`), and S0 otherwise
+(s2idle and power-off included, as in Linux).
+Platform power states follow `drivers/pci/pci.c`: `pci_target_state` asks
+`platform_pci_choose_state` for a power-manageable function (`None` /
+unknown is D3hot; `set_d3cold_allowed` is sysfs `d3cold_allowed`), D3cold
+is D3hot through PMCSR then `pci_platform_power_transition(D3cold)`
+(`acpi_pci_set_power_state`: `_REG` disconnect, `_PS3`, the D0 resources
+dropped), other low-power states PMCSR then the platform's transition (a
+failed one returns the native result), `pci_power_up` runs
+`platform_pci_set_power_state(D0)` first, `pci_update_current_state`
+trusts a platform D3cold, and `pci_pm_init` syncs a D0 function's platform
+state. A PME-capable function has `pme_poll`; `pci_pme_active` puts it on
+the PME poll list, scanned every `PME_TIMEOUT_MS` (1 s) by one task while
+the list is not empty: `pci_pme_list_scan` checks every listed function that
+is runtime-suspended (`set_runtime_suspended`) outside D3cold with
+`pci_pme_wakeup` (`pci_check_pme_status`, `pm_wakeup_event(dev, 100)`, the
+`set_resume_request` callback). New: `pci_platform_power_transition`,
+`pci_refresh_power_state`, `set_d3cold_allowed`, `pme_poll`,
+`on_pme_list`, `set_runtime_suspended`, `set_resume_request`,
+`pci_check_pme_status`, `pci_pme_wakeup`, `pci_pme_list_scan`,
+`pme_list_len`, `PME_TIMEOUT_MS`.
+Not modelled: runtime-PM
+interplay, PTM, `pci_dev_wait`, bridges' `skip_bus_pm` and D3cold
+hierarchy, the poll list's bridge check, `pci_restore_bars`, and the PCIe
+parts of `pci_save_state`.
+
 ### 3.6 System transitions
 
 ```rust
@@ -1381,8 +1569,13 @@ pub fn reboot() -> !;
 pub fn power_off() -> !;
 ```
 
-On x86_64, `power_off` evaluates `\_S5_` and writes the firmware-provided
-SLP_TYPa/b values to PM1 control with SLP_EN. Sleep types are opaque
+On x86_64, `power_off` runs `acpi_power_off_prepare` after the device
+shutdown (`acpi_enable_wakeup_devices(S5)`: the wake mask of every ACPI device
+whose wakeup power a driver prepared and whose `_PRW` reaches S5; `\_PTS(5)`;
+`\_SST(0)`; every GPE disabled), then `acpi_power_off`: interrupts off and
+`acpi_hw_legacy_sleep` (WAK_STS and all status cleared, only the wake GPEs
+enabled, then SLP_TYP and SLP_TYP | SLP_EN). It evaluates `\_S5_` and writes the
+firmware-provided SLP_TYPa/b values to PM1 control. Sleep types are opaque
 platform encodings: `(0, 0)` is valid and must not be replaced merely because
 it is zero. A legacy `(5, 0)` fallback is used only when `_S5` cannot be
 evaluated. PM1 writes preserve every non-sleep control bit. On aarch64,
@@ -1394,6 +1587,10 @@ Before the platform call every transition runs `system::before_transition()`
 — Linux `kernel_shutdown_prepare` / `kernel_restart_prepare`: (1) the
 persistent-log flush; (2) the device shutdown hooks (`register_shutdown_hook`,
 reverse registration order; NVMe Flush + CC.SHN), NARF's `device_shutdown()`.
+`reboot` / `power_off` then run `system::pci_device_shutdown(state)`, the
+bound PCI drivers' `shutdown` callbacks (`bus/` §3.15, newest binding first,
+`SystemState::Restart` / `PowerOff`); `before_transition` itself still runs
+only the hook list.
 **No filesystem sync**: Linux `reboot(2)` "doesn't sync: do that yourself
 before calling this" — userspace (systemd-shutdown, the `reboot` binary, the
 in-tree shell's `reboot` / `poweroff` builtins) syncs and unmounts or remounts
@@ -1440,6 +1637,7 @@ pub enum HibernationMode { Platform, Shutdown }             // hibernation_mode,
 pub fn hibernation_mode(s4: Option<(u8, u8)>) -> HibernationMode;
 pub fn default_hibernation_mode() -> HibernationMode;       // narf_aml::evaluate_s4()
 pub fn hibernation_power_down(mode: HibernationMode) -> !;  // power_down()
+pub fn hibernation_runs_poweroff(mode: HibernationMode) -> bool; // Platform only
 // narf_aml
 pub fn evaluate_s4() -> Option<(u8, u8)>;                    // \_S4_ SLP_TYPa/b, as evaluate_s5
 ```
@@ -1454,8 +1652,16 @@ then), which is x86_64 only. Otherwise it is `Shutdown`.
   run the devices' poweroff callbacks, so no shutdown hook runs; only the
   console is flushed. A platform that does not power down falls through to
   S5, as `power_down` does.
-- **`Shutdown`:** `power_off()` with its device shutdown, the devices
-  thawed. aarch64 always takes this, so PSCI `SYSTEM_OFF`.
+- **`Shutdown`:** `power_off()` (`kernel_power_off`) with its device
+  shutdown, the devices thawed: the shutdown hooks and the bound PCI
+  drivers' `shutdown` callbacks run, the poweroff callbacks do not
+  (`hibernation_runs_poweroff` is false). aarch64 always takes this, so
+  PSCI `SYSTEM_OFF`.
+
+The hibernation entry runs the poweroff fan-out only for `Platform`. A
+`Busy` poweroff callback rolls the hibernation back (Linux `-EBUSY`); any
+other failure restores the devices and powers off through `Shutdown`, as
+`power_down` falls through when `hibernation_platform_enter` fails.
 
 The wake from S4 is a cold boot. The image's restore belongs to the
 resume environment (`power/research/s4-hibernation-plan.md`, lane 8).
