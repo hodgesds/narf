@@ -1659,7 +1659,7 @@ fn smoke_abi_packet_sockopts() -> TestResult {
             "PACKET_FANOUT reads the group back",
         )?;
         expect(
-            set_int(raw, SOL_PACKET, PACKET_FANOUT, 1) == Some(114),
+            set_int(raw, SOL_PACKET, PACKET_FANOUT, 1) == Some(EALREADY),
             "a second PACKET_FANOUT is EALREADY",
         )?;
         let mut stats = [0u8; 24];
