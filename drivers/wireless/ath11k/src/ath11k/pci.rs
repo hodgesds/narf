@@ -1428,6 +1428,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 /// parked (no decode, no mastering, INTx off) until `map_bar_control` and
 /// the post-reset bus-master step enable what they own. The module build
 /// gets the same from `narf_pci_prepare_probe`.
+// Not inlined: `probe`'s stack frame is budgeted (`build/frame-budget.txt`),
+// and this one-shot config-space step needs none of its state.
+#[inline(never)]
 fn pci_enable_device(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>) -> Result<(), ProbeError> {
     narf_bus::pci::prepare_memory_probe(cap, device)
         .map(|_| ())

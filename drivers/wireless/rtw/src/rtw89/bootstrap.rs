@@ -964,7 +964,16 @@ pub(super) unsafe fn attach_cold(
         Ok(startup) => startup,
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
-    let lifecycle = Arc::new(Lifecycle::new(startup));
+    // Built in the Arc's allocation: a by-value `Arc::new` keeps the
+    // ~12 KiB `Lifecycle<Startup>` next to the claimed `Startup` in this
+    // frame, which is budgeted (`build/frame-budget.txt`).
+    let mut lifecycle = Arc::<Lifecycle<startup::Startup>>::new_uninit();
+    Arc::get_mut(&mut lifecycle)
+        .expect("a new Arc is unique")
+        .write(Lifecycle::new(startup));
+    // SAFETY: the unique allocation was fully written just above and no
+    // reference or clone of it has been published.
+    let lifecycle = unsafe { lifecycle.assume_init() };
     let owner = Arc::new(Bootstrap {
         device,
         authority,

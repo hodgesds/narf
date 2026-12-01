@@ -1741,7 +1741,10 @@ pub struct Mac<P: WmiPort, D: DataPort> {
     mfp: MfpState,
     /// Our HE capabilities per band (`ar->mac.iftype[band][STATION]`):
     /// 2.4 GHz, 5 GHz, 6 GHz.
-    own_he: [Option<he::StaHeCap>; 3],
+    /// Per-band (2.4 / 5 / 6 GHz) own HE capabilities. Boxed: `Mac` moves
+    /// by value through the netdev constructors, whose stack frames are
+    /// budgeted (`build/frame-budget.txt`).
+    own_he: Box<[Option<he::StaHeCap>; 3]>,
     /// Our HE 6 GHz Band Capabilities (`he_6ghz_capa.capa`).
     own_he_6ghz: Option<u16>,
     /// Firmware station TWT requester engine state (`ar->twt_enabled`).
@@ -2018,7 +2021,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             pmksa: sec::PmksaCache::default(),
             pmksa_fallback: false,
             mfp: MfpState::default(),
-            own_he,
+            own_he: Box::new(own_he),
             own_he_6ghz,
             twt_enabled: false,
             ext_keys: ext::ExtKeys::default(),
@@ -2565,7 +2568,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 he::own_he_cap(&pdev, band, self.own.num_tx_chains, self.own.num_rx_chains)
             })
         };
-        self.own_he = [
+        *self.own_he = [
             he_for(WMI_HOST_WLAN_2G_CAP, &pdev.band_2g),
             he_for(WMI_HOST_WLAN_5G_CAP, &pdev.band_5g),
             self.wiphy.supports_6ghz().then(|| {
