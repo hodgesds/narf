@@ -380,7 +380,33 @@ pub fn aq_ndev_start_xmit(nic: &AqNic, frame: &[u8], meta: &TxMeta) -> AqResult 
         // asks for a hardware timestamp (`SKBTX_HW_TSTAMP`).
         return crate::ptp::aq_ptp_xmit(&mut nic.lock(), frame, None);
     }
-    nic.aq_nic_xmit(frame, meta)
+    let queue_mapping = netdev_pick_tx(&nic.lock(), frame);
+    nic.aq_nic_xmit(frame, meta, queue_mapping)
+}
+
+/// `netdev_pick_tx` → `skb_tx_hash` (Atlantic has no
+/// `ndo_select_queue`): with TCs, the flow hash over priority 0's TC
+/// queue range (`netdev_get_prio_tc_map`, `netdev_set_tc_queue`; all
+/// real queues when that range is empty), else over every real TX
+/// queue. The stack's flow hash (`narf_net::rss::tx_queue_for_frame`)
+/// stands in for `skb_get_hash`.
+pub fn netdev_pick_tx(g: &crate::nic::AqNicInner, frame: &[u8]) -> u32 {
+    let n = &g.ndev;
+    let (mut qoffset, mut qcount) = (0u32, n.real_num_tx_queues);
+    if n.num_tc > 0 {
+        let tc = usize::from(g.hw.cfg.prio_tc_map[0] & 0xF);
+        let (count, offset) = n.tc_queue.get(tc).copied().unwrap_or((0, 0));
+        qoffset = u32::from(offset);
+        qcount = u32::from(count);
+        if qcount == 0 {
+            qoffset = 0;
+            qcount = n.real_num_tx_queues;
+        }
+    }
+    if qcount <= 1 {
+        return qoffset;
+    }
+    qoffset + narf_net::rss::tx_queue_for_frame(frame, qcount as usize) as u32
 }
 
 /// `aq_ndev_hwtstamp_set` (lane ptp): `-EOPNOTSUPP` without PTP;
@@ -548,31 +574,185 @@ fn aq_ndev_send_frame(cookie: u64, frame: &[u8], meta: TxMeta) -> Result<(), ()>
     aq_ndev_start_xmit(&nic, frame, &meta).map_err(|_| ())
 }
 
-/// `napi_gro_receive` for every frame a poll pass took off the rings:
-/// an attached ring consumer gets a pristine copy, the original goes to
-/// the kernel stack.
+/// Insert a stripped 802.1Q tag back after the MAC addresses: the
+/// stack's receive entry takes wire bytes, with no `skb->vlan_tci`.
+fn vlan_reinsert(bytes: &[u8], tci: u16) -> Vec<u8> {
+    let mut v = Vec::with_capacity(bytes.len() + 4);
+    let split = bytes.len().min(12);
+    v.extend_from_slice(&bytes[..split]);
+    v.extend_from_slice(&0x8100u16.to_be_bytes());
+    v.extend_from_slice(&tci.to_be_bytes());
+    v.extend_from_slice(&bytes[split..]);
+    v
+}
+
+/// The ring consumer's copy (NARF): a pristine frame with its metadata,
+/// before the stack or an XDP program sees it.
+fn aq_ndev_rx_mirror(nic: &AqNic, f: &AqRxFrame) {
+    let bytes = f.to_vec();
+    let Ok(dma_buf) = alloc_coherent(bytes.len().max(1), DomainId::DRIVER_0) else {
+        return;
+    };
+    let mut frame = Frame::with_offset_on_queue(dma_buf, 0, bytes.len() as u32, f.queue);
+    frame.payload_mut().copy_from_slice(&bytes);
+    frame.set_rx_meta(f.meta);
+    if let Some(p) = nic.ndev.rx_mirror.lock().as_mut() {
+        let _ = p.try_send(frame);
+    }
+}
+
+/// Run `body` over the frame's bytes: the page window itself for a
+/// one-buffer frame, a linear copy for a chain.
+fn with_frame_bytes<R>(f: &AqRxFrame, body: impl FnOnce(&mut [u8]) -> R) -> R {
+    if f.is_linear() {
+        // SAFETY: `f.head` holds a reference on the page covering this
+        // window, so the ring does not repost it (see
+        // `AqPage::bytes_mut`); nothing else aliases it.
+        let bytes = unsafe { f.head.page.bytes_mut(f.head.off, f.head.len) };
+        body(bytes)
+    } else {
+        let mut v = f.to_vec();
+        body(&mut v)
+    }
+}
+
+/// `napi_gro_receive`: the frame to the stack, a stripped tag back in
+/// place; `native` after the driver ran XDP (the native handler does the
+/// software claims without running XDP again).
+fn aq_ndev_rx_stack(name: &str, bytes: &mut [u8], meta: &narf_net::RxMeta, native: bool) {
+    let mut tagged;
+    let bytes = match meta.vlan_tag {
+        Some(tci) => {
+            tagged = vlan_reinsert(bytes, tci);
+            &mut tagged[..]
+        }
+        None => bytes,
+    };
+    if native {
+        narf_net::iface::on_native_rx_timestamped(name, bytes, meta.timestamp_ns);
+    } else {
+        crate::publish::deliver_rx(name, bytes);
+    }
+}
+
+/// Per-ring XDP counters gathered while frames are delivered.
+#[derive(Copy, Clone, Debug, Default)]
+struct AqXdpCounts {
+    ring_idx: u32,
+    pass: u64,
+    drop: u64,
+    tx: u64,
+    redirect: u64,
+    aborted: u64,
+    errors: u64,
+}
+
+/// `aq_xdp_run_prog`: the attached program decides; PASS builds the skb
+/// (VLAN tag, checksum, hash) for the stack, TX goes out the TX ring
+/// with the RX ring's index (`aq_nic_xmit_xdpf`), REDIRECT out the
+/// target device, DROP is counted, anything else (and a failed TX or
+/// redirect) is ABORTED. NARF programs see the whole frame linear, so
+/// a multi-buffer frame is never aborted for want of frags support.
+fn aq_xdp_run_prog(nic: &AqNic, name: &str, f: &AqRxFrame, c: &mut AqXdpCounts) {
+    use narf_net::bypass::classifier::{self, XdpAction};
+    with_frame_bytes(f, |bytes| {
+        let (act, len) = classifier::run_xdp(name, bytes);
+        let n = len.min(bytes.len());
+        let pkt = &mut bytes[..n];
+        match act {
+            XdpAction::Pass | XdpAction::RedirectCpu { .. } => {
+                c.pass += 1;
+                if f.cso_err {
+                    c.errors += 1;
+                }
+                aq_ndev_rx_stack(name, pkt, &f.meta, true);
+            }
+            XdpAction::Tx => {
+                if nic.aq_nic_xmit_xdpf(f.ring_idx, pkt).is_err() {
+                    classifier::count_xdp_tx_drop();
+                    c.aborted += 1;
+                } else {
+                    c.tx += 1;
+                }
+            }
+            XdpAction::Redirect { ifindex } => {
+                if narf_net::iface::send_on_ifindex(ifindex, pkt).is_err() {
+                    classifier::count_xdp_tx_drop();
+                    c.aborted += 1;
+                } else {
+                    c.redirect += 1;
+                }
+            }
+            XdpAction::Broadcast => {
+                let mut ports = [0u32; classifier::MAX_XDP_BROADCAST_PORTS];
+                let (n, exclude) = classifier::take_xdp_broadcast(&mut ports);
+                let ingress = if exclude {
+                    narf_net::iface::ifindex_of(name)
+                } else {
+                    None
+                };
+                for &port in &ports[..n] {
+                    if Some(port) != ingress && narf_net::iface::send_on_ifindex(port, pkt).is_err()
+                    {
+                        classifier::count_xdp_tx_drop();
+                    }
+                }
+                c.redirect += 1;
+            }
+            XdpAction::Drop => c.drop += 1,
+            XdpAction::Aborted => c.aborted += 1,
+        }
+    });
+}
+
+/// The frames one NAPI pass took off the rings, in order: the ring
+/// consumer's copy when one is attached, then the XDP program for
+/// frames the XDP path built, else the stack (`napi_gro_receive`). Each
+/// frame releases its page references as it goes; the per-ring XDP
+/// counters are added under one NIC lock at the end.
 pub fn aq_ndev_rx(nic: &AqNic, frames: Vec<AqRxFrame>) {
     if frames.is_empty() {
         return;
     }
     let name = nic.ndev.ifname.get();
+    let mirrored = crate::publish::rx_mirror_attached(name);
+    let mut counts: Vec<AqXdpCounts> = Vec::new();
     for f in frames {
-        let Ok(dma_buf) = alloc_coherent(f.data.len().max(1), DomainId::DRIVER_0) else {
-            continue;
-        };
-        let mut frame = Frame::new(dma_buf, f.data.len() as u32);
-        frame.payload_mut().copy_from_slice(&f.data);
-        frame.set_rx_meta(f.meta);
-        crate::publish::dispatch_rx(
-            name,
-            &mut frame,
-            crate::publish::rx_mirror_attached(name),
-            |mirror| {
-                if let Some(p) = nic.ndev.rx_mirror.lock().as_mut() {
-                    let _ = p.try_send(mirror);
+        if mirrored {
+            aq_ndev_rx_mirror(nic, &f);
+        }
+        if f.xdp {
+            let pos = match counts.iter().position(|c| c.ring_idx == f.ring_idx) {
+                Some(p) => p,
+                None => {
+                    counts.push(AqXdpCounts {
+                        ring_idx: f.ring_idx,
+                        ..AqXdpCounts::default()
+                    });
+                    counts.len() - 1
                 }
-            },
-        );
+            };
+            aq_xdp_run_prog(nic, name, &f, &mut counts[pos]);
+        } else {
+            with_frame_bytes(&f, |bytes| aq_ndev_rx_stack(name, bytes, &f.meta, false));
+        }
+    }
+    if counts.is_empty() {
+        return;
+    }
+    let mut g = nic.lock();
+    for c in counts {
+        for v in g.aq_vec.iter_mut() {
+            for r in v.rx.iter_mut().filter(|r| r.idx == c.ring_idx) {
+                let s = &mut r.stats.rx;
+                s.xdp_pass += c.pass;
+                s.xdp_drop += c.drop;
+                s.xdp_tx += c.tx;
+                s.xdp_redirect += c.redirect;
+                s.xdp_aborted += c.aborted;
+                s.errors += c.errors;
+            }
+        }
     }
 }
 

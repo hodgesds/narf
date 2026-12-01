@@ -44,9 +44,10 @@
 //! `aq_pci_probe` allocates MSI-X, else MSI, else the INTx line
 //! (`pci_alloc_irq_vectors`); `aq_nic_start` requests one vector per
 //! ring vector plus the link-state vector. A requested vector is a task
-//! waiting on its IDT vector; `aq_vec_isr` (`napi_schedule`) runs the
-//! vector's NAPI poll in that task, `NAPI_POLL_WEIGHT` per pass, until
-//! a pass ends under budget and re-enables the vector.
+//! waiting on its IDT vector; `aq_vec_isr` (`napi_schedule`) wakes the
+//! vector's NAPI poll task, which polls `NAPI_POLL_WEIGHT` per pass,
+//! yielding between passes, until a pass ends under budget
+//! (`napi_complete_done`) and re-enables the vector.
 
 #![allow(dead_code)]
 
@@ -57,6 +58,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_driver_runtime::Lock as IrqSafeSpinLock;
 use narf_lib::sync::IrqSafeSpinLockGuard;
+
+// The kernel services, through the OS facade (`crate::os`).
+use crate::os::{narf_bus, narf_driver_runtime, narf_lib, narf_net, narf_scheduler, narf_time};
 
 use crate::aq_phy::HW_ATL_PHY_ID_MAX;
 use crate::filters::AqHwRxFltrs;
@@ -87,11 +91,10 @@ use crate::vec::{AqVec, TxRingRef, AQ_VEC_TX_ID};
 /// NAPI budget of one `aq_vec_poll` pass (`NAPI_POLL_WEIGHT`).
 pub const AQ_NAPI_BUDGET: i32 = 64;
 
-/// NARF ring-size cap: the per-slot copy buffers (`ring.rs`) make a
-/// Linux-default 4096-slot TX ring 64 MiB, so `aq_nic_cfg_start`
-/// clamps `txds` / `rxds` here until lane data moves to mapped skbs and
-/// page-flip RX buffers.
-pub const NARF_RING_SIZE_MAX: u32 = 256;
+/// The attached XDP program as the driver holds it (`struct bpf_prog *`):
+/// `xdp_has_frags()` is `prog->aux->xdp_has_frags`. RX rings keep the one
+/// they were allocated with (`rx_ring->xdp_prog`).
+pub type AqXdpProg = Arc<dyn narf_net::bypass::classifier::XdpProgram>;
 
 /// `self->mc_list`.
 #[derive(Clone, Debug)]
@@ -137,6 +140,9 @@ pub struct AqNicInner {
     pub macsec_cfg: Option<Box<AqMacsecCfg>>,
     /// `aq_hw_rx_fltrs` (lane filt).
     pub aq_hw_rx_fltrs: AqHwRxFltrs,
+    /// `xdp_prog`: the attached XDP program, set by `ndo_bpf`
+    /// (`netdev::aq_xdp_setup`); rings take it when they are allocated.
+    pub xdp_prog: Option<AqXdpProg>,
 }
 
 impl core::fmt::Debug for AqNicInner {
@@ -207,6 +213,33 @@ pub struct AqNic {
     /// Whether `aq_nic_start` arms the timers as tasks (fixtures turn
     /// this off and tick `aq_nic_service_task` / the poll by hand).
     timers: core::sync::atomic::AtomicBool,
+    /// `IFF_UP` as the stack last requested it (the admin open/stop
+    /// target, `netdev.rs`).
+    pub(crate) admin_up: core::sync::atomic::AtomicBool,
+    /// An admin transition waits for the admin worker.
+    pub(crate) admin_pending: core::sync::atomic::AtomicBool,
+    /// The admin worker task is scheduled or running.
+    pub(crate) admin_busy: core::sync::atomic::AtomicBool,
+    /// `rtnl_lock` for this device's control paths ([`AqNic::rtnl_lock`]).
+    rtnl: core::sync::atomic::AtomicBool,
+    /// `aq_pci_remove` ran (or probe failed): the controller-table slot
+    /// stays, but the function is no longer bound.
+    pub(crate) removed: core::sync::atomic::AtomicBool,
+}
+
+/// [`AqNic::rtnl_lock`]'s guard.
+pub struct RtnlGuard<'a>(&'a core::sync::atomic::AtomicBool);
+
+impl core::fmt::Debug for RtnlGuard<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RtnlGuard").finish_non_exhaustive()
+    }
+}
+
+impl Drop for RtnlGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 // SAFETY: every mutable field is an atomic or lives behind an IRQ-safe
@@ -350,6 +383,7 @@ impl AqNicInner {
             aq_ptp: None,
             macsec_cfg: None,
             aq_hw_rx_fltrs: AqHwRxFltrs::default(),
+            xdp_prog: None,
         }
     }
 
@@ -467,23 +501,17 @@ impl AqNicInner {
             cfg.prio_tc_map[i] = (u32::from(cfg.tcs) * i as u32 / 8) as u8;
         }
 
-        // NARF: the copy-buffer rings are capped (see
-        // NARF_RING_SIZE_MAX), VLAN offloads stay off until lane data
-        // carries the tag through `RxMeta`/`TxMeta`, and with no IRQ
-        // vector wired at probe the datapath runs in Linux's polling
-        // mode.
-        cfg.rxds = core::cmp::min(cfg.rxds, NARF_RING_SIZE_MAX);
-        cfg.txds = core::cmp::min(cfg.txds, NARF_RING_SIZE_MAX);
-        cfg.features &= !(netif_f::HW_VLAN_CTAG_RX | netif_f::HW_VLAN_CTAG_TX);
-        cfg.is_vlan_rx_strip = false;
-        cfg.is_vlan_tx_insert = false;
+        // NARF: with no IRQ vector wired at probe the datapath runs in
+        // Linux's polling mode.
         if !irq_wired {
             self.hw.cfg.is_polling = true;
         }
     }
 
     /// `aq_nic_ndev_init`: features, MTU (`cfg.mtu - ETH_HLEN`), max MTU
-    /// (`caps.mtu - ETH_FCS_LEN - ETH_HLEN`), message level.
+    /// (`caps.mtu - ETH_FCS_LEN - ETH_HLEN`), message level, and
+    /// `xdp_features` (basic, redirect, `ndo_xdp_xmit`, multi-buffer RX and
+    /// multi-buffer `ndo_xdp_xmit`).
     pub fn aq_nic_ndev_init(&mut self) {
         let caps = self.hw.caps();
         let cfg_mtu = self.hw.cfg.mtu;
@@ -502,6 +530,17 @@ impl AqNicInner {
         self.msg_enable = crate::netdev::NETIF_MSG_DRV | crate::netdev::NETIF_MSG_LINK;
         self.ndev.mtu = cfg_mtu - ETH_HLEN;
         self.ndev.max_mtu = caps.mtu - crate::hw::ETH_FCS_LEN - ETH_HLEN;
+        {
+            use narf_net::bypass::classifier::{
+                NETDEV_XDP_ACT_BASIC, NETDEV_XDP_ACT_NDO_XMIT, NETDEV_XDP_ACT_NDO_XMIT_SG,
+                NETDEV_XDP_ACT_REDIRECT, NETDEV_XDP_ACT_RX_SG,
+            };
+            self.ndev.xdp_features = NETDEV_XDP_ACT_BASIC
+                | NETDEV_XDP_ACT_REDIRECT
+                | NETDEV_XDP_ACT_NDO_XMIT
+                | NETDEV_XDP_ACT_RX_SG
+                | NETDEV_XDP_ACT_NDO_XMIT_SG;
+        }
     }
 
     /// `aq_nic_hw_prepare`: `hw_soft_reset`, then `hw_prepare` (which
@@ -888,10 +927,10 @@ impl AqNicInner {
                 2500 => AQ_NIC_RATE_2G5,
                 5000 => AQ_NIC_RATE_5G,
                 10000 => AQ_NIC_RATE_10G,
-                _ => return Err(NicError::Other("unsupported link speed")),
+                _ => return Err(NicError::Perm),
             };
             if caps_msk & rate == 0 {
-                return Err(NicError::Other("link speed not in caps"));
+                return Err(NicError::Perm);
             }
             self.hw.cfg.is_autoneg = false;
         }
@@ -994,12 +1033,13 @@ impl AqNicInner {
     /// `aq_vec_isr` → NAPI step. Frames land in `out`.
     pub fn aq_nic_poll(&mut self, idx: Option<usize>, out: &mut Vec<AqRxFrame>) -> AqResult {
         let ops = self.aq_hw_ops;
+        let xdp = crate::netdev::aq_xdp_locking_key();
         let Self { aq_vec, hw, .. } = self;
         for (i, v) in aq_vec.iter_mut().enumerate() {
             if idx.is_some_and(|x| x != i) {
                 continue;
             }
-            v.poll(ops, hw, AQ_NAPI_BUDGET, out);
+            v.poll(ops, hw, AQ_NAPI_BUDGET, xdp, out);
         }
         Ok(())
     }
@@ -1024,7 +1064,53 @@ impl AqNic {
             service_gen: AtomicU32::new(0),
             poll_gen: AtomicU32::new(0),
             timers: core::sync::atomic::AtomicBool::new(true),
+            admin_up: core::sync::atomic::AtomicBool::new(false),
+            admin_pending: core::sync::atomic::AtomicBool::new(false),
+            admin_busy: core::sync::atomic::AtomicBool::new(false),
+            rtnl: core::sync::atomic::AtomicBool::new(false),
+            removed: core::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// `rtnl_lock()`, per device: the admin open/stop worker, the TC
+    /// change, the PM callbacks, shutdown and remove serialise on it, as
+    /// Linux runs `ndo_open` / `ndo_stop`, `ndo_setup_tc`,
+    /// `aq_suspend_common` / `atl_resume_common` and `aq_nic_shutdown`
+    /// under rtnl. Held across hardware bring-up (never across an
+    /// `.await`); a waiter runs the sleep pumps. The NIC lock nests
+    /// inside it.
+    pub fn rtnl_lock(&self) -> RtnlGuard<'_> {
+        while self
+            .rtnl
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            narf_scheduler::sleep_pumps::run();
+            core::hint::spin_loop();
+        }
+        RtnlGuard(&self.rtnl)
+    }
+
+    /// [`AqNic::rtnl_lock`], giving up after `ms` (the PM callbacks: a
+    /// lock holder parked by the suspend fan-out must not hang it).
+    pub fn rtnl_lock_timeout(&self, ms: u64) -> Option<RtnlGuard<'_>> {
+        let try_lock = || {
+            self.rtnl
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        };
+        if try_lock()
+            || narf_scheduler::responsive_spin_until(try_lock, narf_time::Deadline::after_ms(ms))
+        {
+            Some(RtnlGuard(&self.rtnl))
+        } else {
+            None
+        }
+    }
+
+    /// Whether timer / admin work runs as tasks (off for fixtures).
+    pub(crate) fn tasks_enabled(&self) -> bool {
+        self.timers.load(Ordering::Acquire)
     }
 
     /// Take the NIC lock (see the module header).
@@ -1079,6 +1165,10 @@ impl AqNic {
         let r = crate::netdev::register_netdev(self);
         if r.is_err() {
             crate::macsec::aq_macsec_free(&mut self.lock());
+        } else {
+            // ndev->macsec_ops (set by aq_macsec_init in Linux; NARF's
+            // offload registry is keyed by the registered interface).
+            crate::macsec::aq_macsec_register_ops(self);
         }
         r
     }
@@ -1086,19 +1176,28 @@ impl AqNic {
     /// The hardware half of `aq_nic_ndev_register` (everything before
     /// `netif_carrier_off` / `register_netdev`).
     pub fn aq_nic_ndev_prepare(&self) -> AqResult {
+        // platform_get_ethdev_address (a side-effect-free Devicetree read,
+        // done before the NIC lock).
+        let fwnode_mac = crate::pci::platform_get_ethdev_address(self);
         {
             let mut g = self.lock();
             g.aq_nic_hw_prepare()?;
-            crate::macsec::aq_macsec_init(&mut g)?;
-            // platform_get_ethdev_address: PCI functions carry no DT MAC
-            // in NARF, so the device is always asked.
-            let fw = g.hw.fw()?;
-            let addr = fw.get_mac_permanent(&mut g.hw)?;
-            let mac = if is_valid_ether_addr(&addr) && aq_nic_is_valid_ether_addr(&addr) {
-                addr
-            } else {
-                // "MAC is invalid, will use random."
-                eth_random_addr()
+            // Linux ignores aq_macsec_init's result here.
+            let _ = crate::macsec::aq_macsec_init(&mut g);
+            let mac = match fwnode_mac {
+                Some(addr) => addr,
+                None => {
+                    // If DT has none or an invalid one, ask device for MAC
+                    // address.
+                    let fw = g.hw.fw()?;
+                    let addr = fw.get_mac_permanent(&mut g.hw)?;
+                    if is_valid_ether_addr(&addr) && aq_nic_is_valid_ether_addr(&addr) {
+                        addr
+                    } else {
+                        // "MAC is invalid, will use random."
+                        eth_random_addr()
+                    }
+                }
             };
             g.ndev.dev_addr = mac;
             g.ndev.perm_addr = mac;
@@ -1147,6 +1246,8 @@ impl AqNic {
             }
 
             let cfg = g.hw.cfg.clone();
+            // aq_ring_rx_alloc: `self->xdp_prog = aq_nic->xdp_prog`.
+            let xdp_prog = g.xdp_prog.clone();
             let inner = &mut *g;
             let AqNicInner {
                 aq_vec,
@@ -1155,18 +1256,15 @@ impl AqNic {
                 ..
             } = inner;
             for (i, v) in aq_vec.iter_mut().enumerate() {
-                v.ring_alloc(i as u32, &cfg, aq_ring_tx)?;
+                v.ring_alloc_xdp(i as u32, &cfg, aq_ring_tx, xdp_prog.clone())?;
                 // Linux ignores aq_vec_init's result here.
                 let _ = v.init(ops, hw);
             }
 
             if g.hw.cfg.is_ptp {
                 let irqvecs = g.irqvecs;
-                let ptp_isr_vec = if irqvecs > AQ_HW_PTP_IRQS {
-                    irqvecs - AQ_HW_PTP_IRQS
-                } else {
-                    0
-                };
+                // `irqvecs > AQ_HW_PTP_IRQS ? irqvecs - AQ_HW_PTP_IRQS : 0`
+                let ptp_isr_vec = irqvecs.saturating_sub(AQ_HW_PTP_IRQS);
                 crate::ptp::aq_ptp_init(&mut g, ptp_isr_vec, Arc::downgrade(self))?;
                 crate::ptp::aq_ptp_ring_alloc(&mut g)?;
                 crate::ptp::aq_ptp_ring_init(&mut g)?;
@@ -1212,6 +1310,10 @@ impl AqNic {
             )
         };
 
+        // napi_enable ran in aq_vec_start / aq_ptp_ring_start: each NAPI
+        // instance's poll task (net_rx_action) serves that generation.
+        self.aq_napi_start();
+
         // INIT_WORK + timer_setup + aq_nic_service_timer_cb().
         self.service_timer_start();
 
@@ -1232,7 +1334,7 @@ impl AqNic {
                     affinity,
                 )?;
             }
-            crate::ptp::aq_ptp_irq_alloc(&mut self.lock())?;
+            crate::ptp::aq_ptp_irq_alloc(self)?;
             if link_irq_vec != 0 {
                 // request_threaded_irq(..., aq_linkstate_threaded_isr, ...)
                 crate::pci::request_irq(self, link_irq_vec, crate::pci::AqIrqHandler::LinkState)?;
@@ -1275,7 +1377,7 @@ impl AqNic {
         } else {
             crate::pci::aq_pci_func_free_irqs(self, &mut g);
         }
-        crate::ptp::aq_ptp_irq_free(&mut g);
+        crate::ptp::aq_ptp_irq_free(self, &g);
         {
             let AqNicInner { aq_vec, hw, .. } = &mut *g;
             for v in aq_vec.iter_mut() {
@@ -1329,17 +1431,20 @@ impl AqNic {
         self.lock().aq_nic_free_vectors();
     }
 
-    /// `aq_nic_shutdown`: detach, stop when running, deinit (link down
-    /// unless WoL), set power.
-    pub fn aq_nic_shutdown(&self) -> AqResult {
+    /// `aq_nic_shutdown`, under rtnl: detach, stop when running (a
+    /// failed stop ends it there), deinit (link down unless WoL), set
+    /// power. Returns nothing, as in Linux. rtnl is waited for at most
+    /// a second: a holder the power-off parked must not keep the device
+    /// from being quiesced.
+    pub fn aq_nic_shutdown(&self) {
+        let _rtnl = self.rtnl_lock_timeout(1000);
         crate::netdev::netif_device_detach(self);
-        if crate::netdev::netif_running(self) {
-            self.aq_nic_stop()?;
+        if crate::netdev::netif_running(self) && self.aq_nic_stop().is_err() {
+            return;
         }
         let wol = self.lock().hw.cfg.wol;
         self.aq_nic_deinit(wol == 0);
         self.aq_nic_set_power();
-        Ok(())
     }
 
     // ── service timer / task ────────────────────────────────────────
@@ -1422,8 +1527,8 @@ impl AqNic {
     }
 
     /// `aq_nic_polling_timer_cb` for generation `gen`: `aq_vec_isr` on
-    /// every vector (each runs its NAPI poll to completion). `false` once
-    /// the timer was deleted.
+    /// every vector (`napi_schedule`; the vector's poll task polls).
+    /// `false` once the timer was deleted.
     pub async fn aq_nic_polling_timer_cb(&self, gen: u32) -> bool {
         let aq_vecs = self.lock().aq_vecs();
         for i in 0..aq_vecs {
@@ -1440,65 +1545,194 @@ impl AqNic {
     /// stack (`napi_gro_receive`) with the lock released. `true` when the
     /// pass used its whole budget, so NAPI polls again.
     pub fn aq_vec_napi_poll(&self, idx: usize) -> bool {
+        self.aq_vec_napi_poll_work(idx) >= AQ_NAPI_BUDGET
+    }
+
+    /// Start the poll task of every enabled NAPI instance — the vectors'
+    /// and the PTP one ([`crate::vec::aq_napi_poll_task`]). Fixtures without
+    /// tasks poll by hand.
+    fn aq_napi_start(self: &Arc<Self>) {
+        if !self.tasks_enabled() {
+            return;
+        }
+        let (vecs, ptp) = {
+            let g = self.lock();
+            let vecs: Vec<_> = g
+                .aq_vec
+                .iter()
+                .map(|v| (v.napi.clone(), v.napi.generation()))
+                .collect();
+            (vecs, crate::ptp::aq_ptp_napi(&g))
+        };
+        for (i, (napi, gen)) in vecs.into_iter().enumerate() {
+            let nic = self.clone();
+            narf_scheduler::spawn(async move {
+                crate::vec::aq_napi_poll_task(napi, gen, || nic.aq_vec_napi_poll_work(i)).await;
+            });
+        }
+        if let Some((napi, gen)) = ptp {
+            let nic = self.clone();
+            narf_scheduler::spawn(async move {
+                crate::vec::aq_napi_poll_task(napi, gen, || {
+                    crate::ptp::aq_ptp_napi_poll_work(&nic)
+                })
+                .await;
+            });
+        }
+    }
+
+    /// [`AqNic::aq_vec_napi_poll`]'s `work_done`. The XDP receive path runs
+    /// each verdict inside the clean loop under the NIC lock; what it queued
+    /// (redirects for `xdp_do_flush`, the ring consumers' copies) goes out
+    /// once the lock is released, before the stack gets the pass's skbs.
+    pub fn aq_vec_napi_poll_work(&self, idx: usize) -> i32 {
         let mut frames = Vec::new();
+        // aq_xdp_locking_key: the XDP receive path while any Atlantic
+        // device has a program.
+        let xdp = crate::netdev::aq_xdp_locking_key();
+        let mut xout = crate::ring::AqXdpOut::default();
+        let (mirror_all, mirror_queues) = if xdp {
+            crate::netdev::aq_ndev_mirror_mask(self)
+        } else {
+            (false, 0)
+        };
+        let iface = self.ndev.ifname.get();
         let work_done = {
             let mut g = self.lock();
             let ops = g.aq_hw_ops;
             let AqNicInner { aq_vec, hw, .. } = &mut *g;
             let Some(v) = aq_vec.get_mut(idx) else {
-                return false;
+                return 0;
             };
-            v.poll(ops, hw, AQ_NAPI_BUDGET, &mut frames)
+            let mut env = crate::vec::AqXdpEnv {
+                iface,
+                mirror_all,
+                mirror_queues,
+                out: &mut xout,
+            };
+            v.poll_xdp(ops, hw, AQ_NAPI_BUDGET, xdp, &mut frames, Some(&mut env))
         };
+        // TX: the queues the clean woke, and senders whose bytes completed.
+        crate::netdev::aq_ndev_tx_wakeups(self, idx);
+        crate::netdev::aq_ndev_xdp_finish(self, xout);
         crate::netdev::aq_ndev_rx(self, frames);
-        work_done >= AQ_NAPI_BUDGET
+        work_done
     }
 
     // ── TX ──────────────────────────────────────────────────────────
 
-    /// `aq_nic_map_skb` for one linear frame (NARF copies into the
-    /// ring slot's buffer; context descriptors for TSO / VLAN are lane
-    /// data's). Returns the descriptor count, 0 on failure.
-    pub(crate) fn aq_nic_map_skb(ring: &mut crate::ring::AqRing, frame: &[u8]) -> u32 {
-        let dx = ring.sw_tail;
-        if !ring.copy_to_slot(dx, frame) {
-            return 0;
-        }
-        let pa = ring.buf_pa(dx);
-        let b = &mut ring.buff_ring[dx as usize];
-        b.clear_flags();
-        b.len = frame.len() as u16;
-        b.pa = pa;
-        b.len_pkt = frame.len() as u32;
-        b.is_sop = true;
-        b.is_mapped = true;
-        b.eop_index = dx as u16;
-        b.is_eop = true;
-        b.has_frame = true;
-        1
+    /// `aq_nic_xmit`: the ring for `queue_mapping` (`vec = q % vecs`,
+    /// `tc = q / vecs`); a frame needing more than `AQ_CFG_SKB_FRAGS_MAX`
+    /// descriptors is dropped (`NETDEV_TX_OK`); update the queue state
+    /// (`aq_ring_update_queue_state`, which may stop the ring's
+    /// `netdev_queue`); busy while the DMA_NET loopback is on or the
+    /// queue is stopped; map the frame (an owned frame in place, a lent
+    /// one copied) and `hw_ring_tx_xmit`. `Err(TxRingFull)` is
+    /// `NETDEV_TX_BUSY`; a request the frame contract does not allow
+    /// (a VLAN tag with insertion off, SCTP CRC) is refused. The skb is
+    /// consumed on every path, as in Linux.
+    pub fn aq_nic_xmit(
+        &self,
+        skb: AqSkb<'_>,
+        meta: &narf_net::TxMeta,
+        queue_mapping: u32,
+    ) -> AqResult {
+        self.aq_nic_xmit_skb(skb, meta, queue_mapping)
+            .map_err(|(e, _)| e)
     }
 
-    /// `aq_nic_xmit`: pick the ring for queue 0 (`skb->queue_mapping`),
-    /// update its queue state, refuse while the DMA_NET loopback is on
-    /// or the queue is stopped, map the frame and `hw_ring_tx_xmit`.
-    /// `Err(TxRingFull)` is `NETDEV_TX_BUSY`.
-    pub fn aq_nic_xmit(&self, frame: &[u8], _meta: &narf_net::TxMeta) -> AqResult {
-        if frame.is_empty() || frame.len() > AQ_CFG_TX_FRAME_MAX as usize {
-            return Err(NicError::FrameTooLong);
+    /// [`Self::aq_nic_xmit`] handing the skb back with `NETDEV_TX_BUSY`
+    /// (`Err((TxRingFull, Some(skb)))`), so the qdisc can requeue it
+    /// (`dev_requeue_skb`): a missing ring, the DMA_NET loopback, a stopped
+    /// queue, or a map that failed.
+    // NETDEV_TX_BUSY hands the skb back by value for the qdisc's requeue
+    // (`dev_requeue_skb`); boxing it would allocate on the busy path.
+    #[allow(clippy::result_large_err)]
+    pub fn aq_nic_xmit_skb<'a>(
+        &self,
+        skb: AqSkb<'a>,
+        meta: &narf_net::TxMeta,
+        queue_mapping: u32,
+    ) -> Result<(), (NicError, Option<AqSkb<'a>>)> {
+        let frame = skb.bytes();
+        if frame.is_empty() {
+            return Err((NicError::FrameTooLong, None));
         }
         let mut g = self.lock();
-        let queue_mapping = 0u32;
         let cfg = &g.hw.cfg;
+        if meta.vlan_tag.is_some() && !cfg.is_vlan_tx_insert {
+            return Err((NicError::Invalid, None));
+        }
+        if meta.csum_l4 == Some(narf_net::L4CsumKind::Sctp) {
+            return Err((NicError::NotSupported, None));
+        }
         let vecs = cfg.vecs.max(1);
         let vec = queue_mapping % vecs;
         let tc = queue_mapping / vecs;
         let idx = cfg.tcvec2ring(tc, vec) as usize;
-        let frags = 1u32;
+        // skb_shinfo(skb)->nr_frags + 1.
+        let frags = aq_tx_chunks(frame.len());
+        let loopback_dma_net = cfg.priv_flags & (1 << AQ_HW_LOOPBACK_DMA_NET) != 0;
+        let cfg = cfg.clone();
+        let Some((v, t)) = g.aq_ring_tx.get(idx).copied().flatten() else {
+            return Err((NicError::TxRingFull, Some(skb)));
+        };
         if frags > AQ_CFG_SKB_FRAGS_MAX {
+            // dev_kfree_skb_any: dropped, reported sent.
             return Ok(());
         }
-        let loopback_dma_net = cfg.priv_flags & (1 << AQ_HW_LOOPBACK_DMA_NET) != 0;
-        let Some((v, t)) = g.aq_ring_tx.get(idx).copied().flatten() else {
+        let ops = g.aq_hw_ops;
+        let AqNicInner { aq_vec, hw, .. } = &mut *g;
+        let Some(ring) = aq_vec
+            .get_mut(v as usize)
+            .and_then(|v| v.tx.get_mut(t as usize))
+        else {
+            return Err((NicError::TxRingFull, Some(skb)));
+        };
+        ring.update_queue_state();
+        if loopback_dma_net {
+            return Err((NicError::TxRingFull, Some(skb)));
+        }
+        // Above status update may stop the queue. Check this.
+        if ring.queue_stopped() {
+            return Err((NicError::TxRingFull, Some(skb)));
+        }
+        let tstamp = skb.tx_tstamp().cloned();
+        let mapped = aq_nic_map_skb_from(&cfg, ring, skb, meta);
+        // skb_tx_timestamp(skb), whatever the map did.
+        if let Some(t) = tstamp {
+            t.skb_tx_timestamp();
+        }
+        let frags = match mapped {
+            Ok(frags) => frags,
+            Err(skb) => return Err((NicError::TxRingFull, Some(skb))),
+        };
+        if frags == 0 {
+            return Err((NicError::TxRingFull, None));
+        }
+        let _ = AQ_VEC_TX_ID;
+        ops.hw_ring_tx_xmit(hw, ring, frags).map_err(|e| (e, None))
+    }
+
+    /// `aq_nic_xmit_xdpf(aq_nic, tx_ring, xdpf)` for an `ndo_xdp_xmit`
+    /// frame on the TX ring with hardware index `ring_idx`, under the NIC
+    /// lock (`__netif_tx_lock`): busy beyond `AQ_CFG_SKB_FRAGS_MAX`
+    /// descriptors (head + frags) or on a stopped queue, else
+    /// `aq_nic_map_xdp` (the frame is another device's, so NARF copies it
+    /// into one coherent buffer, keeping Linux's descriptor split: the head,
+    /// then each frag in `AQ_CFG_TX_FRAME_MAX` pieces) + `hw_ring_tx_xmit`,
+    /// whose own result is not `NETDEV_TX_BUSY` and so counts as sent.
+    pub fn aq_nic_xmit_xdpf(
+        &self,
+        ring_idx: u32,
+        xdpf: &narf_net::bypass::classifier::XdpFrame<'_>,
+    ) -> AqResult {
+        let frags = 1 + xdpf.frags().len() as u32;
+        if frags > AQ_CFG_SKB_FRAGS_MAX || xdpf.is_empty() {
+            return Err(NicError::TxRingFull);
+        }
+        let mut g = self.lock();
+        let Some((v, t)) = g.aq_ring_tx.get(ring_idx as usize).copied().flatten() else {
             return Err(NicError::TxRingFull);
         };
         let ops = g.aq_hw_ops;
@@ -1510,23 +1744,53 @@ impl AqNic {
             return Err(NicError::TxRingFull);
         };
         ring.update_queue_state();
-        if ring.queue_stopped && ops.supports(HwOp::RingTxHeadUpdate) {
-            // NARF: completions are reaped by the polling pass; reap
-            // inline once before reporting busy.
-            if ops.hw_ring_tx_head_update(hw, ring).is_ok() && ring.sw_head != ring.hw_head {
-                ring.tx_clean();
-            }
-            ring.update_queue_state();
-        }
-        if loopback_dma_net || ring.queue_stopped {
+        // Above status update may stop the queue. Check this.
+        if ring.queue_stopped() {
             return Err(NicError::TxRingFull);
         }
-        let frags = Self::aq_nic_map_skb(ring, frame);
+        let bytes = xdpf.to_vec();
+        let Some(buf) = aq_tx_copy(&bytes) else {
+            return Err(NicError::TxRingFull);
+        };
+        let base = buf.dma_addr().raw();
+        let mut segs = [(0u64, 0u32); 1 + narf_net::bypass::xdp_buff::XDP_MAX_FRAGS];
+        segs[0] = (base, xdpf.data.len() as u32);
+        let mut off = xdpf.data.len() as u64;
+        for (seg, f) in segs[1..].iter_mut().zip(xdpf.frags()) {
+            *seg = (base + off, f.len() as u32);
+            off += f.len() as u64;
+        }
+        let frags = aq_nic_map_xdp(
+            ring,
+            &segs[..frags as usize],
+            crate::ring::AqTxData::Xdpf(buf),
+            bytes.len() as u32,
+        );
         if frags == 0 {
             return Err(NicError::TxRingFull);
         }
-        let _ = AQ_VEC_TX_ID;
-        ops.hw_ring_tx_xmit(hw, ring, frags)
+        let _ = ops.hw_ring_tx_xmit(hw, ring, frags);
+        Ok(())
+    }
+
+    /// `aq_xdp_xmit` (`ndo_xdp_xmit`, reached through the bypass
+    /// classifier's `xdp_do_flush`): every frame on the TC-0 ring of
+    /// vector `cpu % vecs`; returns the frames taken (those not
+    /// `NETDEV_TX_BUSY`).
+    pub fn aq_xdp_xmit(&self, frames: &[narf_net::bypass::classifier::XdpFrame<'_>]) -> u32 {
+        let cpu = narf_lib::percpu::current_cpu() as u32;
+        let idx = {
+            let g = self.lock();
+            let cfg = &g.hw.cfg;
+            cfg.tcvec2ring(0, cpu % cfg.vecs.max(1))
+        };
+        let mut drop = 0u32;
+        for f in frames {
+            if self.aq_nic_xmit_xdpf(idx, f).is_err() {
+                drop += 1;
+            }
+        }
+        frames.len() as u32 - drop
     }
 
     // ── fixture accessors ───────────────────────────────────────────
@@ -1559,9 +1823,14 @@ impl AqNic {
 
     // ── mqprio ──────────────────────────────────────────────────────
 
-    /// `aq_nic_setup_tc_mqprio`: close, set `tcs` / `prio_tc_map` /
-    /// `is_qos` / `is_ptp` (PTP needs `tcs <= AQ_HW_PTP_TC`), recompute
-    /// vectors (reallocating when the count changed), reopen.
+    /// `aq_nic_setup_tc_mqprio` (under rtnl, as `ndo_setup_tc` runs): nothing
+    /// to do for the current TC count or a delete while QoS is off;
+    /// otherwise `dev_close` a running device, set `tcs` (0 → 1), the
+    /// prio → TC map (given, or the default `tcs * i / 8`), `is_qos`,
+    /// `is_ptp` (PTP needs `tcs <= AQ_HW_PTP_TC`; "PTP is auto disabled
+    /// due to requested TC count"), `netdev_set_num_tc`, recompute the
+    /// vectors (reallocating when the count changed; a failure returns
+    /// with the device closed) and `dev_open` it again.
     pub fn aq_nic_setup_tc_mqprio(
         self: &Arc<Self>,
         tcs: u32,
@@ -1569,38 +1838,46 @@ impl AqNic {
     ) -> AqResult {
         {
             let g = self.lock();
+            // If already the same configuration or disable request (tcs
+            // is 0) and we already is disabled.
             if tcs == u32::from(g.hw.cfg.tcs) || (tcs == 0 && !g.hw.cfg.is_qos) {
                 return Ok(());
             }
         }
-        let running = crate::netdev::netif_running(self);
-        if running {
-            let _ = crate::netdev::aq_ndev_close(self);
+        let _rtnl = self.rtnl_lock();
+        let ndev_running = crate::netdev::netif_running(self);
+        if ndev_running {
+            crate::netdev::dev_close(self);
         }
         {
             let mut g = self.lock();
             let prev_vecs = g.hw.cfg.vecs;
             let cfg = &mut g.hw.cfg;
-            cfg.tcs = if tcs == 0 { 1 } else { tcs as u8 };
+            cfg.tcs = tcs as u8;
+            if cfg.tcs == 0 {
+                cfg.tcs = 1;
+            }
             match prio_tc_map {
                 Some(m) => cfg.prio_tc_map = m,
                 None => {
-                    for i in 0..8 {
+                    for i in 0..cfg.prio_tc_map.len() {
                         cfg.prio_tc_map[i] = (u32::from(cfg.tcs) * i as u32 / 8) as u8;
                     }
                 }
             }
             cfg.is_qos = tcs != 0;
             cfg.is_ptp = u32::from(cfg.tcs) <= AQ_HW_PTP_TC;
+            // netdev_set_num_tc.
             g.ndev.num_tc = g.hw.cfg.tcs;
+            // Changing the number of TCs might change the number of vectors.
             let cpus = narf_lib::smp::online_count().max(1);
             g.aq_nic_cfg_update_num_vecs(cpus);
             if prev_vecs != g.hw.cfg.vecs {
                 g.aq_nic_realloc_vectors()?;
             }
         }
-        if running {
-            crate::netdev::aq_ndev_open(self)?;
+        if ndev_running {
+            crate::netdev::dev_open(self)?;
         }
         Ok(())
     }
@@ -1647,4 +1924,398 @@ async fn aq_nic_polling_timer(nic: Arc<AqNic>, gen: u32) {
             return;
         }
     }
+}
+
+// ── aq_nic_map_skb / aq_nic_map_xdp ─────────────────────────────────
+
+/// What `aq_nic_map_skb` reads off the skb: `skb->protocol` (the outer
+/// ethertype), `ip_hdr(skb)->version`, the L4 protocol
+/// (`ip_hdr()->protocol` / `ipv6_hdr()->nexthdr`),
+/// `skb_network_header_len` and `tcp_hdrlen`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AqSkbInfo {
+    pub protocol: u16,
+    pub ipver: u8,
+    pub l4proto: u8,
+    pub network_header_len: u8,
+    pub tcp_hdrlen: u8,
+}
+
+/// `ETH_P_IP`, `ETH_P_IPV6`, `ETH_P_8021Q`, `ETH_P_8021AD`.
+pub const ETH_P_IP: u16 = 0x0800;
+pub const ETH_P_IPV6: u16 = 0x86DD;
+pub const ETH_P_8021Q: u16 = 0x8100;
+pub const ETH_P_8021AD: u16 = 0x88A8;
+/// `IPPROTO_TCP` / `IPPROTO_UDP`.
+pub const IPPROTO_TCP: u8 = 6;
+pub const IPPROTO_UDP: u8 = 17;
+
+/// Parse the headers `aq_nic_map_skb` reads. The network header sits
+/// after the Ethernet header (and an inline 802.1Q / 802.1ad tag).
+pub fn aq_skb_info(frame: &[u8]) -> AqSkbInfo {
+    let mut info = AqSkbInfo::default();
+    if frame.len() < 14 {
+        return info;
+    }
+    info.protocol = u16::from_be_bytes([frame[12], frame[13]]);
+    let mut nh = 14usize;
+    if matches!(info.protocol, ETH_P_8021Q | ETH_P_8021AD) {
+        nh = 18;
+    }
+    let Some(&v) = frame.get(nh) else {
+        return info;
+    };
+    info.ipver = v >> 4;
+    match info.ipver {
+        4 => {
+            info.network_header_len = (v & 0xF) * 4;
+            info.l4proto = frame.get(nh + 9).copied().unwrap_or(0);
+        }
+        6 => {
+            info.network_header_len = 40;
+            info.l4proto = frame.get(nh + 6).copied().unwrap_or(0);
+        }
+        _ => return info,
+    }
+    let th = nh + usize::from(info.network_header_len);
+    if let Some(&doff) = frame.get(th + 12) {
+        info.tcp_hdrlen = (doff >> 4) * 4;
+    }
+    info
+}
+
+/// The data descriptors a linear frame of `len` bytes needs: the head
+/// and the rest in `AQ_CFG_TX_FRAME_MAX` pieces (`nr_frags + 1`).
+pub fn aq_tx_chunks(len: usize) -> u32 {
+    let max = AQ_CFG_TX_FRAME_MAX as usize;
+    core::cmp::max(1, len.div_ceil(max)) as u32
+}
+
+/// The skb `aq_nic_xmit` / `aq_nic_map_skb` map: an owned frame (the
+/// owned-frame send hook, `try_xmit`), whose DMA buffer is mapped in
+/// place, or a frame the copy send hook lends, which is copied.
+#[derive(Debug)]
+pub enum AqSkb<'a> {
+    Lent(&'a [u8]),
+    Owned(narf_net::Frame),
+}
+
+impl AqSkb<'_> {
+    /// `skb->data` .. `skb->len`.
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            AqSkb::Lent(b) => b,
+            AqSkb::Owned(f) => f.payload(),
+        }
+    }
+
+    /// The sender's timestamp request (`SKBTX_HW_TSTAMP` /
+    /// `SKBTX_SW_TSTAMP` with the skb's lifetime); a lent frame has none.
+    pub fn tx_tstamp(&self) -> Option<&alloc::sync::Arc<narf_net::raw_sock::TxTstamp>> {
+        match self {
+            AqSkb::Lent(_) => None,
+            AqSkb::Owned(f) => f.tx_tstamp(),
+        }
+    }
+
+    /// `SKBTX_HW_TSTAMP`: the stack's hardware TX timestamp request
+    /// (`TxTiming::timestamp_cookie`); a lent frame carries none.
+    pub fn timestamp_cookie(&self) -> Option<u64> {
+        match self {
+            AqSkb::Lent(_) => None,
+            AqSkb::Owned(f) => f.tx_timing().timestamp_cookie,
+        }
+    }
+
+    /// `skb->priority`: what the sending socket set (`SO_PRIORITY`,
+    /// carried as `TxTiming::queue`), else 0.
+    pub fn priority(&self) -> u32 {
+        match self {
+            AqSkb::Lent(_) => 0,
+            AqSkb::Owned(f) => f.tx_timing().queue.map_or(0, u32::from),
+        }
+    }
+}
+
+/// `dma_map_single`: NARF copies the lent frame into a coherent buffer.
+fn aq_tx_copy(frame: &[u8]) -> Option<narf_driver_runtime::DmaBuffer> {
+    let buf = narf_driver_runtime::alloc_coherent(
+        frame.len().max(1),
+        narf_driver_runtime::DomainId::DRIVER_0,
+    )
+    .ok()?;
+    // SAFETY: `buf` is a fresh coherent buffer of at least `frame.len()`
+    // bytes nobody else references yet.
+    unsafe {
+        core::ptr::copy_nonoverlapping(frame.as_ptr(), buf.cpu_mut_ptr::<u8>(), frame.len());
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    Some(buf)
+}
+
+/// Fill the data descriptors of a copied packet from slot `dx` on: the
+/// head (`len_pkt`, SOP) and the `AQ_CFG_TX_FRAME_MAX` pieces after it,
+/// then point the first buffer at the EOP and hold the packet there.
+/// Returns the descriptors used and the first data slot.
+fn aq_map_data(
+    ring: &mut crate::ring::AqRing,
+    dx: u32,
+    buf: narf_driver_runtime::DmaBuffer,
+    len: usize,
+    xdp: bool,
+) -> (u32, u32) {
+    let base = buf.dma_addr().raw();
+    let data = if xdp {
+        crate::ring::AqTxData::Xdpf(buf)
+    } else {
+        crate::ring::AqTxData::Skb(buf)
+    };
+    aq_map_data_at(ring, dx, base, data, len)
+}
+
+/// [`aq_map_data`] for a packet of `len` bytes at DMA address `base`,
+/// held on its EOP as `data`.
+fn aq_map_data_at(
+    ring: &mut crate::ring::AqRing,
+    mut dx: u32,
+    base: u64,
+    data: crate::ring::AqTxData,
+    len: usize,
+) -> (u32, u32) {
+    let max = AQ_CFG_TX_FRAME_MAX as usize;
+    let head = len.min(max);
+    let first = dx;
+    {
+        let b = &mut ring.buff_ring[dx as usize];
+        b.len = head as u16;
+        b.pa = base;
+        b.len_pkt = len as u32;
+        b.is_sop = true;
+        b.is_mapped = true;
+    }
+    let mut ret = 1u32;
+    let mut off = head;
+    while off < len {
+        let buff_size = (len - off).min(max);
+        dx = ring.next_dx(dx);
+        let b = &mut ring.buff_ring[dx as usize];
+        b.clear_flags();
+        b.len = buff_size as u16;
+        b.pa = base + off as u64;
+        b.is_mapped = true;
+        b.eop_index = 0xFFFF;
+        off += buff_size;
+        ret += 1;
+    }
+    ring.buff_ring[first as usize].eop_index = dx as u16;
+    ring.buff_ring[dx as usize].is_eop = true;
+    ring.set_tx_buf(
+        dx,
+        crate::ring::AqTxBuf {
+            data,
+            len: len as u32,
+        },
+    );
+    (ret, first)
+}
+
+/// `aq_nic_map_skb`: fill `buff_ring` from `sw_tail` for one frame — a
+/// context buffer first when the frame needs LSO (`TxMeta::tso_mss`:
+/// MSS, L2/L3/L4 lengths, TCP or UDP, IPv6) or a VLAN tag
+/// (`cfg.is_vlan_tx_insert` and `TxMeta::vlan_tag`), then the data
+/// buffers (SOP with `len_pkt`, checksum requests for a
+/// `CHECKSUM_PARTIAL` frame, the rest split at `AQ_CFG_TX_FRAME_MAX`),
+/// the first data buffer pointing at the EOP that holds the packet.
+/// Returns the descriptor count, 0 on failure (a GSO frame that is
+/// neither TCP nor UDP, or no DMA buffer).
+pub fn aq_nic_map_skb(
+    cfg: &AqNicCfg,
+    ring: &mut crate::ring::AqRing,
+    frame: &[u8],
+    meta: &narf_net::TxMeta,
+) -> u32 {
+    aq_nic_map_skb_from(cfg, ring, AqSkb::Lent(frame), meta).unwrap_or(0)
+}
+
+/// [`aq_nic_map_skb`] for either skb shape: a lent frame is copied
+/// (`dma_map_single` of a NARF copy), an owned frame is mapped where its
+/// payload lies in its DMA buffer and held on the EOP until the clean.
+/// A frame that could not be mapped (Linux's 0) comes back as `Err` so the
+/// caller can requeue it (`NETDEV_TX_BUSY`).
+// NETDEV_TX_BUSY hands the skb back by value for the qdisc's requeue
+// (`dev_requeue_skb`); boxing it would allocate on the busy path.
+#[allow(clippy::result_large_err)]
+pub(crate) fn aq_nic_map_skb_from<'a>(
+    cfg: &AqNicCfg,
+    ring: &mut crate::ring::AqRing,
+    skb: AqSkb<'a>,
+    meta: &narf_net::TxMeta,
+) -> Result<u32, AqSkb<'a>> {
+    let frame = skb.bytes();
+    let len = frame.len();
+    let info = aq_skb_info(frame);
+    let mut ret = 0u32;
+    let mut dx = ring.sw_tail;
+    ring.buff_ring[dx as usize].clear_flags();
+    let mut need_context_tag = false;
+    if let Some(mss) = meta.tso_mss {
+        let b = &mut ring.buff_ring[dx as usize];
+        b.mss = u32::from(mss);
+        if info.l4proto == IPPROTO_TCP {
+            b.is_gso_tcp = true;
+            b.len_l4 = info.tcp_hdrlen;
+        } else if info.l4proto == IPPROTO_UDP {
+            b.is_gso_udp = true;
+            b.len_l4 = 8; // sizeof(struct udphdr)
+        } else {
+            // WARN_ONCE(true, "Bad GSO mode").
+            return Err(skb);
+        }
+        b.len_pkt = frame.len() as u32;
+        b.len_l2 = ETH_HLEN as u8;
+        b.len_l3 = info.network_header_len;
+        b.eop_index = 0xFFFF;
+        b.is_ipv6 = info.ipver == 6;
+        need_context_tag = true;
+    }
+    if cfg.is_vlan_tx_insert {
+        if let Some(tag) = meta.vlan_tag {
+            let b = &mut ring.buff_ring[dx as usize];
+            b.vlan_tx_tag = tag;
+            b.len_pkt = frame.len() as u32;
+            b.is_vlan = true;
+            need_context_tag = true;
+        }
+    }
+    if need_context_tag {
+        dx = ring.next_dx(dx);
+        ring.buff_ring[dx as usize].clear_flags();
+        ret += 1;
+    }
+    // dma_map_single(skb->data): the owned frame's own buffer, or a copy
+    // of the lent one.
+    let (base, data) = match skb {
+        AqSkb::Lent(bytes) => {
+            let Some(buf) = aq_tx_copy(bytes) else {
+                return Err(AqSkb::Lent(bytes));
+            };
+            (buf.dma_addr().raw(), crate::ring::AqTxData::Skb(buf))
+        }
+        AqSkb::Owned(f) => (
+            f.buf().dma_addr().raw() + u64::from(f.offset()),
+            crate::ring::AqTxData::Frame(f),
+        ),
+    };
+    // CHECKSUM_PARTIAL: an L4 checksum request (TSO implies one).
+    let partial = meta.csum_l4.is_some() || meta.tso_mss.is_some();
+    if partial {
+        let b = &mut ring.buff_ring[dx as usize];
+        b.is_ip_cso = info.protocol == ETH_P_IP;
+        b.is_tcp_cso = info.l4proto == IPPROTO_TCP;
+        b.is_udp_cso = info.l4proto == IPPROTO_UDP;
+    }
+    let (n, _first) = aq_map_data_at(ring, dx, base, data, len);
+    // The SKBTX_IN_PROGRESS tail (enable_ptp + hw_get_clk_sel on the
+    // PTP ring → buff->request_ts, clk_sel, ptp_ts_deadline) is applied
+    // by aq_ptp_xmit, the only path that sets SKBTX_IN_PROGRESS.
+    Ok(ret + n)
+}
+
+/// `aq_nic_map_xdp`: from `sw_tail`, the head segment (`xdpf->data`,
+/// `xdpf->len`; SOP with `len_pkt` = the whole frame) and each frag split at
+/// `AQ_CFG_TX_FRAME_MAX`, the first descriptor pointing at the EOP that holds
+/// the `xdpf` (`hold`, `total` bytes). `segs` are `(dma address, length)`.
+/// Returns the descriptor count.
+pub fn aq_nic_map_xdp(
+    ring: &mut crate::ring::AqRing,
+    segs: &[(u64, u32)],
+    hold: crate::ring::AqTxData,
+    total: u32,
+) -> u32 {
+    let Some(&(head_pa, head_len)) = segs.first() else {
+        return 0;
+    };
+    let mut dx = ring.sw_tail;
+    let first = dx;
+    {
+        let b = &mut ring.buff_ring[dx as usize];
+        b.clear_flags();
+        b.len = head_len as u16;
+        b.pa = head_pa;
+        b.len_pkt = total;
+        b.is_sop = true;
+        b.is_mapped = true;
+    }
+    let mut ret = 1u32;
+    let max = AQ_CFG_TX_FRAME_MAX;
+    for &(pa, len) in &segs[1..] {
+        let mut frag_len = len;
+        let mut buff_offset = 0u32;
+        while frag_len != 0 {
+            let buff_size = frag_len.min(max);
+            dx = ring.next_dx(dx);
+            let b = &mut ring.buff_ring[dx as usize];
+            b.clear_flags();
+            b.len = buff_size as u16;
+            b.pa = pa + u64::from(buff_offset);
+            b.is_mapped = true;
+            b.eop_index = 0xFFFF;
+            frag_len -= buff_size;
+            buff_offset += buff_size;
+            ret += 1;
+        }
+    }
+    ring.buff_ring[first as usize].eop_index = dx as u16;
+    ring.buff_ring[dx as usize].is_eop = true;
+    ring.set_tx_buf(
+        dx,
+        crate::ring::AqTxBuf {
+            data: hold,
+            len: total,
+        },
+    );
+    ret
+}
+
+/// `aq_nic_xmit_xdpf(aq_nic, tx_ring, xdpf)` for an `XDP_TX` verdict, under
+/// the NIC lock the RX clean holds: busy beyond `AQ_CFG_SKB_FRAGS_MAX`
+/// descriptors or on a stopped queue (`aq_ring_update_queue_state`
+/// first); else `aq_nic_map_xdp` over the RX pages themselves — the frame's
+/// head window and frags, no copy — and `hw_ring_tx_xmit` (its result is not
+/// `NETDEV_TX_BUSY`). The TX ring holds the frame's page references until
+/// `aq_ring_tx_clean` (`xdp_return_frame_rx_napi`).
+pub(crate) fn aq_nic_xmit_xdpf_ring(
+    ops: &dyn HwOps,
+    hw: &mut AqHw,
+    ring: &mut crate::ring::AqRing,
+    frame: AqRxFrame,
+) -> AqResult {
+    let frags = 1 + frame.frags.len() as u32;
+    if frags > AQ_CFG_SKB_FRAGS_MAX {
+        return Err(NicError::TxRingFull);
+    }
+    ring.update_queue_state();
+    // Above status update may stop the queue. Check this.
+    if ring.queue_stopped() {
+        return Err(NicError::TxRingFull);
+    }
+    let mut segs = [(0u64, 0u32); 1 + narf_net::bypass::xdp_buff::XDP_MAX_FRAGS];
+    for (seg, f) in segs
+        .iter_mut()
+        .zip(core::iter::once(&frame.head).chain(frame.frags.iter()))
+    {
+        *seg = (f.page.daddr() + u64::from(f.off), f.len);
+    }
+    let total = frame.len() as u32;
+    let n = aq_nic_map_xdp(
+        ring,
+        &segs[..frags as usize],
+        crate::ring::AqTxData::XdpPage(frame),
+        total,
+    );
+    if n == 0 {
+        return Err(NicError::TxRingFull);
+    }
+    let _ = ops.hw_ring_tx_xmit(hw, ring, n);
+    Ok(())
 }

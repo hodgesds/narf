@@ -887,9 +887,9 @@ fn smoke_aqc113_nic_cfg_start() -> TestResult {
     if c.fc.req != 3 || c.wol != 1 << 5 || c.mtu != 1514 || !c.is_autoneg || !c.is_lro {
         return TestResult::Fail("cfg defaults wrong");
     }
-    // min(caps 8184, 2048/4096), then the NARF 256-slot cap.
-    if c.rxds != 256 || c.txds != 256 {
-        return TestResult::Fail("ring sizes != 256");
+    // min(caps 8184, AQ_CFG_RXDS_DEF 2048 / AQ_CFG_TXDS_DEF 4096).
+    if c.rxds != 2048 || c.txds != 4096 {
+        return TestResult::Fail("ring sizes != 2048 / 4096");
     }
     // RSS key word 0 = LE bytes 1e ad 71 87; one queue → table all 0.
     if c.aq_rss.hash_secret_key[0] != 0x8771_AD1E || c.aq_rss.hash_secret_key_size != 40 {
@@ -1077,7 +1077,7 @@ fn nic_state_machine(fake: &Arc<FakeRegs>, nic: &Arc<AqNic>) -> TestResult {
     let mut frames = Vec::new();
     if nic.lock().aq_nic_poll(None, &mut frames).is_err()
         || frames.len() != 1
-        || frames[0].data.len() != 60
+        || frames[0].len() != 60
     {
         return TestResult::Fail("polling pass did not deliver the completed frame");
     }

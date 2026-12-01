@@ -67,6 +67,7 @@ impl AqVec {
         idx: u32,
         cfg: &AqNicCfg,
         aq_ring_tx: &mut [TxRingRef; AQ_HW_QUEUES],
+        xdp_prog: bool,
     ) -> AqResult {
         for tc in 0..u32::from(cfg.tcs) {
             let idx_ring = cfg.tcvec2ring(tc, idx);
@@ -81,8 +82,9 @@ impl AqVec {
             if let Some(slot) = aq_ring_tx.get_mut(idx_ring as usize) {
                 *slot = Some((idx as u8, tc as u8));
             }
-            // xdp_rxq_info_reg: NARF has no XDP rxq registry.
-            let rx = match AqRing::rx_alloc(idx_ring, cfg) {
+            // xdp_rxq_info_reg / _reg_mem_model(MEM_TYPE_PAGE_SHARED):
+            // NARF has no XDP rxq registry; the page model is the ring's.
+            let rx = match AqRing::rx_alloc(idx_ring, cfg, xdp_prog) {
                 Ok(r) => r,
                 Err(e) => {
                     self.ring_free();
@@ -164,17 +166,22 @@ impl AqVec {
     /// `goto err_exit`) but the pass still completes: a TX ring cleaned
     /// only up to its budget claims the whole budget, and under budget
     /// the vector's interrupt is re-enabled
-    /// (`hw_irq_enable(1 << vec_idx)`). Returns `work_done`.
+    /// (`hw_irq_enable(1 << vec_idx)`). Returns `work_done`. `xdp`
+    /// selects `__aq_ring_xdp_clean` over `__aq_ring_rx_clean` (a program
+    /// is attached: `aq_xdp_locking_key`).
     pub fn poll(
         &mut self,
         ops: &dyn HwOps,
         hw: &mut AqHw,
         budget: i32,
+        xdp: bool,
         out: &mut Vec<AqRxFrame>,
     ) -> i32 {
         let mut work_done = 0i32;
         let mut was_tx_cleaned = true;
         let features = hw.cfg.features;
+        let ring_per_tc = hw.cfg.ring_per_tc();
+        let aq_vecs = hw.cfg.vecs;
         for tc in 0..self.tx.len() {
             if let Some(rx) = self.rx.get_mut(tc) {
                 rx.stats.rx.polls += 1;
@@ -195,8 +202,10 @@ impl AqVec {
             }
             if rx.sw_head != rx.hw_head {
                 let remaining = budget - work_done;
+                // AQ_NIC_RING2QMAP(aq_nic, ring->idx).
+                let qmap = rx.idx / ring_per_tc * aq_vecs + rx.idx % ring_per_tc;
                 if rx
-                    .rx_clean(features, &mut work_done, remaining, out)
+                    .rx_clean(features, &mut work_done, remaining, xdp, qmap as u16, out)
                     .is_err()
                 {
                     break;

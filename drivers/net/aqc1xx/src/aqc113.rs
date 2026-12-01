@@ -57,8 +57,10 @@ pub const ALL_DEV_IDS: &[u16] = &[
     AQC_DEV_113CS,
 ];
 
-/// Ring slots per ring (`NARF_RING_SIZE_MAX`).
-pub const RING_LEN: usize = crate::nic::NARF_RING_SIZE_MAX as usize;
+/// Ring slots of the hand-computed fixture conversation
+/// (`aqc113/tests.rs`); the driver itself sizes rings from
+/// `AQ_CFG_{RX,TX}DS_DEF` and the caps.
+pub const RING_LEN: usize = 256;
 /// RX buffer size (`AQ_CFG_RX_FRAME_MAX`).
 pub const RX_BUF_LEN: usize = crate::hw::AQ_CFG_RX_FRAME_MAX as usize;
 /// TX buffer size (`AQ_CFG_TX_FRAME_MAX`).
