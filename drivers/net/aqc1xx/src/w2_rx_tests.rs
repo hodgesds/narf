@@ -314,3 +314,63 @@ kernel_test_in!(
     "drivers/net/aqc113",
     smoke_aqc_w2_rx_delivery_carries_skb_fields
 );
+
+// ── per-queue RX publication ────────────────────────────────────────
+
+/// Each RX queue publishes on its own ring once a consumer takes it (one
+/// NAPI context per vector, `skb_record_rx_queue`); the other queues stay
+/// on the aggregate ring with `Frame::queue` naming them; no ring exists
+/// past `real_num_rx_queues`.
+fn smoke_aqc_w2_rx_per_queue_rings() -> TestResult {
+    use narf_net::Interface;
+    let (nic, name) = published_nic("aqw2rq%d");
+    nic.lock().ndev.real_num_rx_queues = 4;
+    let netif = crate::netdev::AqNetIf { nic: nic.clone() };
+    let Some(mut q1) = netif.rx_queue_ring(1).and_then(|r| r.lock().take()) else {
+        return TestResult::Fail("queue 1's ring was not handed out");
+    };
+    if netif.rx_queue_ring(4).is_some() {
+        return TestResult::Fail("a ring exists past real_num_rx_queues");
+    }
+    let Some(mut all) = netif.rx_ring().lock().take() else {
+        return TestResult::Fail("the aggregate ring was already taken");
+    };
+    let bytes = eth_ipv4([0x02, 0, 0, 0, 0x77, 0x01], 80);
+    let meta = RxMeta {
+        rx_hash: 0x0102_0304,
+        rx_hash_type: RxHashType::L4,
+        ..RxMeta::default()
+    };
+    let mut frames = Vec::new();
+    for q in [1u16, 2, 1] {
+        match frame_with(&bytes, meta, q) {
+            Some(f) => frames.push(f),
+            None => return TestResult::Fail("page alloc failed"),
+        }
+    }
+    crate::netdev::aq_ndev_rx(&nic, frames);
+    let drain = |c: &mut narf_ipc::Consumer<narf_net::Frame, { narf_net::RX_RING_N }>| {
+        let mut v = Vec::new();
+        while let Ok(Some(f)) = c.try_recv() {
+            v.push(f);
+        }
+        v
+    };
+    let on_q1 = drain(&mut q1);
+    let on_all = drain(&mut all);
+    narf_net::iface::set_link_state(&name, false);
+    crate::publish::clear_rx_mirror_attached(nic.ifname());
+    let _ = narf_net::iface::unregister(&name);
+    if on_q1.len() != 2
+        || on_q1
+            .iter()
+            .any(|f| f.queue() != 1 || f.payload() != &bytes[..] || f.rx_meta() != meta)
+    {
+        return TestResult::Fail("queue 1's ring did not carry exactly its two frames");
+    }
+    if on_all.len() != 1 || on_all[0].queue() != 2 {
+        return TestResult::Fail("the aggregate ring did not carry queue 2 alone");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_w2_rx_per_queue_rings);
