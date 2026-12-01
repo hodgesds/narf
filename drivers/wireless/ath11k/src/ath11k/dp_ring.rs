@@ -41,7 +41,9 @@
 //! [`super::dp_peer`] (state in [`Dp::peer_rx`]); until a peer's queues
 //! are set up, its unicast frames arrive through the WBM error path as
 //! `REO_DEST_RING_ERROR_CODE_DESC_ADDR_ZERO`, which Linux and NARF both
-//! deliver.
+//! deliver: that path has no `rxcb->peer_id`, so the sender is found again
+//! by the MPDU start's addr2 ([`Dp::rx_find_peer`], Linux
+//! `ath11k_dp_rx_h_find_peer`).
 //!
 //! WCN6855's Linux `hw_params` has `supports_monitor = false` (mac80211
 //! removes monitor iftype after registration), so it has no monitor
@@ -362,6 +364,8 @@ pub const IEEE80211_FTYPE_DATA: u16 = 0x0008;
 pub const IEEE80211_STYPE_QOS_DATA: u16 = 0x0080;
 pub const IEEE80211_FCTL_TODS: u16 = 0x0100;
 pub const IEEE80211_FCTL_FROMDS: u16 = 0x0200;
+pub const IEEE80211_FCTL_RETRY: u16 = 0x0800;
+pub const IEEE80211_FCTL_PROTECTED: u16 = 0x4000;
 pub const IEEE80211_FCTL_ORDER: u16 = 0x8000;
 pub const IEEE80211_QOS_CTL_LEN: usize = 2;
 pub const IEEE80211_QOS_CTL_TID_MASK: u32 = 0x000f;
@@ -831,6 +835,10 @@ pub struct DpPeer {
     /// for cfg80211's later `NL80211_ATTR_KEY_IDX` notification.
     pub ucast_key_idx: Option<u8>,
     pub mcast_key_idx: Option<u8>,
+    /// mac80211's `sta->last_seq_ctrl[]` (`IEEE80211_NUM_TIDS + 1`
+    /// entries, `cpu_to_le16(USHRT_MAX)` at `sta_info_alloc`): the
+    /// duplicate filter for MSDUs the REO did not validate.
+    pub last_seq_ctrl: [u16; 17],
 }
 
 /// A locally detected TKIP Michael MIC failure for cfg80211. Linux's
@@ -872,6 +880,9 @@ pub struct DpStats {
     /// Group-addressed MPDUs refused by the host PN/TSC check (replay,
     /// unknown Key ID or malformed IV; `dp_group_pn`).
     pub rx_group_replay: u32,
+    /// mac80211's `RX_DROP_U_DUP` on the WBM error path
+    /// (`ieee80211_rx_h_check_dup`).
+    pub rx_dup: u32,
     pub rx_delivered: u32,
     pub rx_buf_alloc_fail: u32,
     /// Fragments refused by `ath11k_dp_rx_frag_h_mpdu` (freed, link
@@ -911,17 +922,33 @@ pub struct VifTx {
 
 impl VifTx {
     /// Linux `ath11k_dp_vdev_tx_attach` + `ath11k_dp_update_vdev_search`
-    /// for a station vdev.
+    /// (dp.c:970-1011) for a station vdev (`WMI_VDEV_TYPE_STA`).
     pub fn attach(vdev_id: u8, pdev_id: u8, htt_peer_map_v2: bool) -> VifTx {
-        let mut tcl_metadata = field_prep(HTT_TCL_META_DATA_TYPE, 1)
-            | field_prep(HTT_TCL_META_DATA_VDEV_ID, vdev_id as u32)
-            | field_prep(HTT_TCL_META_DATA_PDEV_ID, pdev_id as u32);
-        tcl_metadata &= !HTT_TCL_META_DATA_VALID_HTT;
         let (flags, search) = if htt_peer_map_v2 {
             (HAL_TX_ADDRX_EN, HAL_TX_ADDR_SEARCH_INDEX)
         } else {
             (HAL_TX_ADDRY_EN, HAL_TX_ADDR_SEARCH_DEFAULT)
         };
+        Self::with_search(vdev_id, pdev_id, flags, search)
+    }
+
+    /// The same for an AP / P2P GO vdev (`WMI_VDEV_TYPE_AP`; IBSS takes
+    /// the same arm): `HAL_TX_ADDRX_EN`, `HAL_TX_ADDR_SEARCH_DEFAULT`
+    /// whatever the peer-map version.
+    pub fn attach_ap(vdev_id: u8, pdev_id: u8) -> VifTx {
+        Self::with_search(
+            vdev_id,
+            pdev_id,
+            HAL_TX_ADDRX_EN,
+            HAL_TX_ADDR_SEARCH_DEFAULT,
+        )
+    }
+
+    fn with_search(vdev_id: u8, pdev_id: u8, flags: u16, search: u8) -> VifTx {
+        let mut tcl_metadata = field_prep(HTT_TCL_META_DATA_TYPE, 1)
+            | field_prep(HTT_TCL_META_DATA_VDEV_ID, vdev_id as u32)
+            | field_prep(HTT_TCL_META_DATA_PDEV_ID, pdev_id as u32);
+        tcl_metadata &= !HTT_TCL_META_DATA_VALID_HTT;
         VifTx {
             vdev_id,
             tcl_metadata: tcl_metadata as u16,
@@ -1052,13 +1079,102 @@ pub struct TxCompletion {
     pub len: u32,
 }
 
+/// The fields of the 802.11 header Linux hands mac80211 with an MSDU
+/// (`ath11k_dp_rx_h_undecap`, dp_rx.c:1950-2195) that mac80211's RX
+/// handlers test after NARF has already converted the frame to Ethernet:
+/// a native-wifi first MSDU (and an Ethernet-decapped one) carries the
+/// received header (`first_hdr` = `hdr_status`) with its DA rewritten from
+/// the decapped frame (`ieee80211_get_DA`: addr1 unless ToDS); a later
+/// native-wifi A-MSDU subframe carries its own decapped header; a raw MPDU
+/// the header it starts with. `fc` keeps Protected as received:
+/// `ath11k_dp_rx_h_mpdu` clears it only for a decrypted unicast MPDU, which
+/// it also marks `RX_FLAG_DECRYPTED` ([`RxMsdu::decrypted`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RxHdr {
+    pub fc: u16,
+    pub addr1: [u8; 6],
+    pub seq_ctrl: u16,
+}
+
+impl RxHdr {
+    /// `ieee80211_has_protected`.
+    pub fn protected(&self) -> bool {
+        self.fc & IEEE80211_FCTL_PROTECTED != 0
+    }
+
+    /// `is_multicast_ether_addr(hdr->addr1)`.
+    pub fn group_addressed(&self) -> bool {
+        self.addr1[0] & 1 != 0
+    }
+
+    /// `ieee80211_has_a4`.
+    pub fn has_a4(&self) -> bool {
+        self.fc & (IEEE80211_FCTL_TODS | IEEE80211_FCTL_FROMDS)
+            == IEEE80211_FCTL_TODS | IEEE80211_FCTL_FROMDS
+    }
+
+    fn parse(h: &[u8]) -> RxHdr {
+        let b = |o: usize| h.get(o).copied().unwrap_or(0);
+        let mut addr1 = [0u8; 6];
+        for (i, a) in addr1.iter_mut().enumerate() {
+            *a = b(4 + i);
+        }
+        RxHdr {
+            fc: u16::from_le_bytes([b(0), b(1)]),
+            addr1,
+            seq_ctrl: u16::from_le_bytes([b(22), b(23)]),
+        }
+    }
+
+    /// The header view of one MSDU (see [`RxHdr`]). NARF programs
+    /// native-wifi decap on WCN6855; the Ethernet-decap arm follows
+    /// `ath11k_dp_rx_h_undecap_eth`, which Linux uses for EAPOL and
+    /// decrypted group frames.
+    pub fn of_msdu(rxd: &RxDescriptor, payload: &[u8], decap_ty: u8, first_msdu: bool) -> RxHdr {
+        match decap_ty {
+            decap::RAW => RxHdr::parse(payload),
+            decap::NATIVE_WIFI if !first_msdu => {
+                // "Rebuild qos header if this is a middle/last msdu": QoS
+                // data, Order cleared (its HT Control was stripped).
+                let mut h = RxHdr::parse(payload);
+                h.fc = (h.fc | IEEE80211_STYPE_QOS_DATA) & !IEEE80211_FCTL_ORDER;
+                h
+            }
+            _ => {
+                let mut h = RxHdr::parse(rxd.hdr_status());
+                let da = if decap_ty == decap::NATIVE_WIFI {
+                    ieee80211_da_sa(payload).map(|(da, _)| da)
+                } else {
+                    payload.get(..6).and_then(|d| d.try_into().ok())
+                };
+                if h.fc & IEEE80211_FCTL_TODS == 0 {
+                    if let Some(da) = da {
+                        h.addr1 = da;
+                    }
+                }
+                h
+            }
+        }
+    }
+}
+
 /// A delivered MSDU.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RxMsdu {
     /// Ethernet II frame (DA, SA, ethertype, payload).
     pub frame: Vec<u8>,
     pub mac_id: u8,
+    /// `rxcb->peer_id`: the REO destination ring's peer (the MPDU start's
+    /// `sw_peer_id` for a group-addressed MPDU); 0 when the ring did not
+    /// supply one (the WBM error path). Resolve the sender with
+    /// [`Dp::rx_find_peer`], never with this id alone.
     pub peer_id: u16,
+    /// `rx_mpdu_start.addr2` when `MAC_ADDR2_VALID`
+    /// (`ath11k_dp_rxdesc_mpdu_start_addr2`).
+    pub addr2: Option<[u8; 6]>,
+    /// The 802.11 header fields mac80211 would receive with this MSDU
+    /// ([`RxHdr`]): its Protected bit as received, and its receiver address.
+    pub hdr: RxHdr,
     pub tid: u8,
     pub seq_no: u16,
     pub is_first_msdu: bool,
@@ -1433,8 +1549,16 @@ pub fn ieee80211_da_sa(hdr: &[u8]) -> Option<([u8; 6], [u8; 6])> {
     Some((da, sa))
 }
 
-/// 802.11 (native-wifi decap) → Ethernet II: DA / SA from the header,
-/// ethertype from an RFC 1042 / bridge-tunnel SNAP header; without SNAP
+/// `ETH_P_AARP` / `ETH_P_IPX`: kept in their RFC 1042 SNAP
+/// (`ieee80211_get_8023_tunnel_proto`).
+pub const ETH_P_AARP: u16 = 0x80f3;
+pub const ETH_P_IPX: u16 = 0x8137;
+
+/// 802.11 (native-wifi decap) → Ethernet II as cfg80211's
+/// `ieee80211_data_to_8023_exthdr` (net/wireless/util.c:572-650): DA / SA
+/// from the header; an RFC 1042 SNAP (except for AARP and IPX, which keep
+/// it) or a bridge-tunnel SNAP gives the ethertype
+/// (`ieee80211_get_8023_tunnel_proto`, util.c:512-525); anything else is
 /// an 802.3 length frame.
 pub fn nwifi_to_eth(msdu: &[u8]) -> Option<Vec<u8>> {
     if msdu.len() < 2 {
@@ -1450,9 +1574,12 @@ pub fn nwifi_to_eth(msdu: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(ETH_HLEN + payload.len());
     out.extend_from_slice(&da);
     out.extend_from_slice(&sa);
-    if payload.len() >= 8
-        && (payload[..6] == RFC1042_HEADER || payload[..6] == BRIDGE_TUNNEL_HEADER)
-    {
+    let tunnel = payload.len() >= 8 && {
+        let proto = u16::from_be_bytes([payload[6], payload[7]]);
+        (payload[..6] == RFC1042_HEADER && proto != ETH_P_AARP && proto != ETH_P_IPX)
+            || payload[..6] == BRIDGE_TUNNEL_HEADER
+    };
+    if tunnel {
         out.extend_from_slice(&payload[6..8]);
         out.extend_from_slice(&payload[8..]);
     } else {
@@ -1530,6 +1657,8 @@ pub enum RxDrop {
     Decrypt,
     /// mac80211's group-key `RX_DROP_U_REPLAY` / no-key drop.
     GroupReplay,
+    /// mac80211's `RX_DROP_U_DUP` (a retried MPDU already received).
+    Dup,
 }
 
 /// `ath11k_dp_rx_h_attn_mpdu_err`.
@@ -2451,6 +2580,7 @@ impl Dp {
                         sec_type_grp: enc::OPEN,
                         ucast_key_idx: None,
                         mcast_key_idx: None,
+                        last_seq_ctrl: [u16::MAX; 17],
                     });
                 }
             }
@@ -2474,6 +2604,22 @@ impl Dp {
     /// `ath11k_peer_find_by_id`.
     pub fn peer_by_id(&self, peer_id: u16) -> Option<&DpPeer> {
         self.peers.iter().find(|p| p.peer_id == peer_id)
+    }
+
+    /// Linux `ath11k_dp_rx_h_find_peer` (dp_rx.c:2208-2227), used by
+    /// `ath11k_dp_rx_h_mpdu` and again by `ath11k_dp_rx_deliver_msdu`
+    /// (dp_rx.c:2457) for the station it hands mac80211: a non-zero
+    /// `rxcb->peer_id` is looked up first; when it is 0 (the WBM
+    /// `DESC_ADDR_ZERO` path) or names no peer, the MPDU start's valid
+    /// addr2 finds the peer by address (`ath11k_peer_find_by_addr`).
+    pub fn rx_find_peer(&self, peer_id: u16, addr2: Option<[u8; 6]>) -> Option<&DpPeer> {
+        if peer_id != 0 {
+            if let Some(peer) = self.peer_by_id(peer_id) {
+                return Some(peer);
+            }
+        }
+        let addr2 = addr2?;
+        self.peers.iter().find(|p| p.addr == addr2)
     }
 
     /// Set a peer's cipher (the key-install path's `peer->sec_type` /
@@ -2539,6 +2685,13 @@ impl Dp {
         }
     }
 
+    /// A group key is installed for `peer_id` (mac80211's `link->gtk[]`
+    /// of a station vif: ath11k installs a station's group keys on its BSS
+    /// peer, `ath11k_mac_op_set_key`).
+    pub fn group_rx_key_installed(&self, peer_id: u16) -> bool {
+        self.group_rx_keys.iter().any(|key| key.peer_id == peer_id)
+    }
+
     /// The installed group key's replay counter for `queue`.
     pub fn group_rx_counter(&self, peer_id: u16, key_idx: u8, queue: usize) -> Option<u64> {
         self.group_rx_keys
@@ -2553,7 +2706,7 @@ impl Dp {
     fn group_rx_check(
         &mut self,
         peer: Option<DpPeer>,
-        rxd: &RxDescriptor,
+        hdr: &[u8],
         enctype: u32,
     ) -> Result<(), RxDrop> {
         use super::dp_group_pn as gpn;
@@ -2561,7 +2714,7 @@ impl Dp {
             return Ok(());
         }
         let peer = peer.ok_or(RxDrop::GroupReplay)?;
-        let pn = gpn::parse(rxd.hdr_status(), enctype).map_err(|_| RxDrop::GroupReplay)?;
+        let pn = gpn::parse(hdr, enctype).map_err(|_| RxDrop::GroupReplay)?;
         let key = self
             .group_rx_keys
             .iter_mut()
@@ -2577,7 +2730,9 @@ impl Dp {
         self.mic_failures.drain(..).collect()
     }
 
-    fn record_mic_failure(&mut self, peer: DpPeer, group: bool) {
+    /// Queue one cfg80211 `MICHAEL_MIC_FAILURE` for `peer` (the key ID is
+    /// the peer's installed pairwise or group slot).
+    pub(super) fn record_mic_failure(&mut self, peer: DpPeer, group: bool) {
         const MAX_PENDING_MIC_FAILURES: usize = 32;
         if self.mic_failures.len() == MAX_PENDING_MIC_FAILURES {
             self.mic_failures.pop_front();
@@ -3186,6 +3341,7 @@ impl Dp {
             RxDrop::Mic => s.rx_mic_err += 1,
             RxDrop::Decrypt => s.rx_decrypt_err += 1,
             RxDrop::GroupReplay => s.rx_group_replay += 1,
+            RxDrop::Dup => s.rx_dup += 1,
         }
     }
 
@@ -3284,7 +3440,7 @@ impl Dp {
         &mut self,
         skb: RxSkb,
         rxd: &RxDescriptor,
-        mut payload: Vec<u8>,
+        payload: Vec<u8>,
         from_err_path: bool,
     ) -> Result<Option<RxMsdu>, RxDrop> {
         let mut peer_id = skb.peer_id;
@@ -3296,19 +3452,9 @@ impl Dp {
             seq_no = rxd.mpdu_start_seq_no();
         }
 
-        // ath11k_dp_rx_h_find_peer
-        let mut peer = if peer_id != 0 {
-            self.peer_by_id(peer_id).copied()
-        } else {
-            None
-        };
-        if peer.is_none() {
-            let v = rxd.mpdu_info1();
-            if v & RX_MPDU_START_INFO1_MAC_ADDR2_VALID != 0 {
-                let a2 = rxd.addr2();
-                peer = self.peers.iter().find(|p| p.addr == a2).copied();
-            }
-        }
+        let addr2 =
+            (rxd.mpdu_info1() & RX_MPDU_START_INFO1_MAC_ADDR2_VALID != 0).then(|| rxd.addr2());
+        let peer = self.rx_find_peer(peer_id, addr2).copied();
         let enctype = match peer {
             Some(p) => {
                 if is_mcbc {
@@ -3346,11 +3492,11 @@ impl Dp {
             return Err(RxDrop::Decrypt);
         }
         // Linux leaves a group-addressed MPDU's PN to mac80211 (no
-        // `RX_FLAG_PN_VALIDATED`); NARF has no later mac80211 stage. A raw
-        // group MPDU keeps its IV and is refused by `undecap_raw` below
-        // without consuming a PN.
+        // `RX_FLAG_PN_VALIDATED`); NARF has no later mac80211 stage. The
+        // header + IV come from `hdr_status`, except for a raw MPDU, which
+        // carries its own (checked at its decap below).
         if is_mcbc && decrypted && rxd.decap_type() != decap::RAW {
-            self.group_rx_check(peer, rxd, enctype)?;
+            self.group_rx_check(peer, rxd.hdr_status(), enctype)?;
         }
 
         // ath11k_dp_rx_h_csum_offload
@@ -3359,38 +3505,21 @@ impl Dp {
             == 0;
 
         let decap_ty = rxd.decap_type();
-        // ath11k leaves a raw, hardware-decrypted TKIP MPDU's Michael MIC
-        // for mac80211. NARF decapsulates straight to Ethernet, so it must
-        // verify and remove it here. Fragmented raw MPDUs take the matching
-        // check in `dp_frag` before REO reinjection.
-        if enctype == enc::TKIP_MIC
-            && decrypted
-            && !is_mcbc
-            && decap_ty == decap::RAW
-            && skb.is_first_msdu
-            && skb.is_last_msdu
-            && !skb.is_frag
-        {
-            let Some(key) = self.tkip_rx_mic_key(peer_id) else {
-                if let Some(peer) = peer {
-                    self.record_mic_failure(peer, is_mcbc);
-                }
-                return Err(RxDrop::Mic);
-            };
-            let Some(mic_start) = super::dp_frag::verify_tkip_mic_frame(&payload, key) else {
-                if let Some(peer) = peer {
-                    self.record_mic_failure(peer, is_mcbc);
-                }
-                return Err(RxDrop::Mic);
-            };
-            payload.drain(mic_start..mic_start + super::dp_frag::TKIP_MIC_LEN);
-        }
+        let hdr = RxHdr::of_msdu(rxd, &payload, decap_ty, skb.is_first_msdu);
         let frame = match decap_ty {
-            // ath11k_dp_rx_h_undecap_raw (a single-MSDU MPDU only), then
-            // mac80211's 802.11 → 802.3.
+            // ath11k_dp_rx_h_undecap_raw (a single-MSDU MPDU only; the
+            // hardware verified a TKIP Michael MIC, `RX_FLAG_MMIC_STRIPPED`),
+            // then mac80211: a decrypted group MPDU still has its IV
+            // (`fill_crypto_hdr`), which `ieee80211_rx_h_decrypt` uses for
+            // the PN check before removing it; then 802.11 → 802.3.
             decap::RAW if skb.is_first_msdu && skb.is_last_msdu => {
-                super::dp_frag::undecap_raw(&payload, enctype, decrypted, is_mcbc)
-                    .and_then(|f| nwifi_to_eth(&f))
+                match super::dp_frag::undecap_raw(&payload, enctype, decrypted, is_mcbc) {
+                    Some(f) if is_mcbc && decrypted => {
+                        self.group_rx_check(peer, &f, enctype)?;
+                        super::dp_frag::strip_iv(&f, enctype).and_then(|f| nwifi_to_eth(&f))
+                    }
+                    f => f.and_then(|f| nwifi_to_eth(&f)),
+                }
             }
             decap::NATIVE_WIFI => nwifi_to_eth(&payload),
             decap::ETHERNET2_DIX => (payload.len() >= ETH_HLEN).then(|| payload.clone()),
@@ -3406,6 +3535,8 @@ impl Dp {
             frame,
             mac_id: skb.mac_id,
             peer_id,
+            addr2,
+            hdr,
             tid: skb.tid,
             seq_no,
             is_first_msdu: skb.is_first_msdu,
@@ -3613,7 +3744,9 @@ impl Dp {
             };
             let buf_id = field_get(DP_RXDMA_BUF_COOKIE_BUF_ID, cookie);
             let mac_id = field_get(DP_RXDMA_BUF_COOKIE_PDEV_ID, cookie) as u8;
-            let Some(data) = self.take_rx_buf_for(mac_id as u32, buf_id) else {
+            // The IDR entry keeps `rxcb->is_frag`: a reassembled MPDU the
+            // host reinjected can come back here too.
+            let Some((data, is_frag)) = self.take_rx_buf_frag_for(mac_id as u32, buf_id) else {
                 self.stats.rx_invalid_cookie += 1;
                 continue;
             };
@@ -3626,6 +3759,7 @@ impl Dp {
             let mut skb = RxSkb::new(data, mac_id);
             skb.err_rel_src = src;
             skb.err_code = code;
+            skb.is_frag = is_frag;
             list.push_back(skb);
         }
         hal.access_end(io, id);
@@ -3643,7 +3777,10 @@ impl Dp {
                         *c += 1;
                     }
                     if skb.err_code == reo::ERROR_CODE_DESC_ADDR_ZERO {
-                        self.h_null_q_desc(skb, &mut list)
+                        match self.h_null_q_desc(skb, &mut list) {
+                            Ok(Some(m)) if self.rx_check_dup(&m) => Err(RxDrop::Dup),
+                            r => r,
+                        }
                     } else {
                         Ok(None)
                     }
@@ -3673,7 +3810,43 @@ impl Dp {
         (total, out)
     }
 
-    /// Linux `ath11k_dp_rx_h_null_q_desc` (+ `null_q_desc_sg_drop`).
+    /// mac80211 `ieee80211_rx_h_check_dup` (net/mac80211/rx.c:1519-1570)
+    /// for an MSDU delivered from the WBM error path. Only
+    /// `ath11k_dp_rx_process_msdu` sets `RX_FLAG_DUP_VALIDATED`
+    /// (dp_rx.c:2579), so frames that bypassed the REO queue are filtered
+    /// here, against the sender's `last_seq_ctrl[seqno_idx]` (the TID for
+    /// QoS data, else `IEEE80211_NUM_TIDS`): a Retry frame repeating the
+    /// last sequence control is a duplicate; any other updates it (ath11k
+    /// never sets `RX_FLAG_AMSDU_MORE` on this path). No station or a
+    /// group-addressed addr1 (no MLD here) is not filtered. `true` = drop.
+    fn rx_check_dup(&mut self, m: &RxMsdu) -> bool {
+        if m.hdr.group_addressed() {
+            return false;
+        }
+        let Some(peer_id) = self.rx_find_peer(m.peer_id, m.addr2).map(|p| p.peer_id) else {
+            return false;
+        };
+        let Some(peer) = self.peers.iter_mut().find(|p| p.peer_id == peer_id) else {
+            return false;
+        };
+        // ieee80211_parse_qos: the QoS Control TID, which the MPDU start
+        // carries as `rxcb->tid`.
+        let idx = if m.hdr.fc & IEEE80211_STYPE_QOS_DATA != 0 {
+            (m.tid as usize) & 0xf
+        } else {
+            16
+        };
+        if m.hdr.fc & IEEE80211_FCTL_RETRY != 0 && peer.last_seq_ctrl[idx] == m.hdr.seq_ctrl {
+            return true;
+        }
+        peer.last_seq_ctrl[idx] = m.hdr.seq_ctrl;
+        false
+    }
+
+    /// Linux `ath11k_dp_rx_h_null_q_desc` (dp_rx.c:3952-4013, +
+    /// `null_q_desc_sg_drop`). A reinjected reassembled MPDU
+    /// (`rxcb->is_frag`) is never a scatter list and carries the whole MPDU
+    /// after its descriptor (`skb_pull(msdu, hal_rx_desc_sz)`).
     fn h_null_q_desc(
         &mut self,
         mut skb: RxSkb,
@@ -3683,7 +3856,7 @@ impl Dp {
         let bufsz = DP_RX_BUFFER_SIZE as usize;
         let rxd = rx_desc(self.cfg.hw.hw_rev, &skb.data);
         let msdu_len = rxd.msdu_len() as usize;
-        if msdu_len + desc_sz > bufsz {
+        if !skb.is_frag && msdu_len + desc_sz > bufsz {
             // First buffer is dropped by the caller; drop the rest of the
             // scatter list.
             let rest = msdu_len - (bufsz - desc_sz);
@@ -3707,11 +3880,15 @@ impl Dp {
         }
         skb.is_first_msdu = rxd.first_msdu();
         skb.is_last_msdu = rxd.last_msdu();
-        let l3pad = rxd.l3_pad_bytes() as usize;
-        if desc_sz + l3pad + msdu_len > bufsz {
-            return Err(RxDrop::InvalidLen);
-        }
-        let payload = skb.data[desc_sz + l3pad..desc_sz + l3pad + msdu_len].to_vec();
+        let payload = if skb.is_frag {
+            skb.data[desc_sz..].to_vec()
+        } else {
+            let l3pad = rxd.l3_pad_bytes() as usize;
+            if desc_sz + l3pad + msdu_len > bufsz {
+                return Err(RxDrop::InvalidLen);
+            }
+            skb.data[desc_sz + l3pad..desc_sz + l3pad + msdu_len].to_vec()
+        };
         skb.tid = rxd.mpdu_tid();
         skb.peer_id = 0;
         let r = self.h_mpdu(skb, &rxd, payload, true)?;

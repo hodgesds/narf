@@ -1579,8 +1579,11 @@ the state becomes active.
 For nl80211 scans, a nonempty nested SSID list requests active scanning;
 empty SSID entries are wildcard probes and can coexist with directed SSIDs.
 `CONNECT` accepts an SSID with optional BSSID/frequency constraints. It selects
-the strongest matching Open/WPA2 BSS from the cache, or performs a bounded
-scan first, rechecking the request's authority before association.
+the strongest matching BSS from the cache — Open for no key; for a PSK an RSN
+(WPA2) or WPA1 BSS, as wpa_supplicant's default `proto=WPA RSN` network matches
+either (`wpa_supplicant_ssid_bss_match`; cfg80211's own lookup checks only the
+privacy bit); WPA3 for SAE — or performs a bounded scan first, rechecking the
+request's authority before association.
 
 ### 3.2 Wireless Capabilities
 
@@ -2567,6 +2570,34 @@ keys plus the 2/2 PDU (802.1X version 1, Key Info = key index | version |
 Secure | MIC). `GroupKeyError::Drop` = ignore the frame,
 `GroupKeyError::Fail` = deauthenticate (`WLAN_REASON_UNSPECIFIED`). The
 caller installs the keys, then calls `group_keys_installed`.
+
+`Supplicant::with_suites(Suites { proto, pairwise, group, ap_wpa_ie })`
+(`eapol/suites.rs`, wpa_supplicant `wpa_sm_set_param(PROTO / PAIRWISE /
+GROUP)` + `wpa_sm_set_ap_wpa_ie`; default RSN + CCMP-128) makes the RSNA
+path cipher- and protocol-aware. `Cipher` is TKIP, CCMP-128, GCMP-128,
+CCMP-256 or GCMP-256 (`key_len` 32/16/16/32/32, RSC 6, RSN and WPA1
+selectors, `pick_pairwise_cipher` in `wpa_pick_pairwise_cipher` order); the
+`RsnaParams` key lengths must be the ciphers'. `key_ver_allowed_for(km,
+pairwise, group, key_info, ver)` is `wpa_sm_rx_eapol`'s descriptor-version
+table (CCMP needs 2 except the v3 interop workaround and v1/v2/v3 group
+frames for a non-CCMP group cipher, GCMP-128 needs 2, SHA-256 AKMs 3,
+AKM-defined 0, TKIP allows 1); `authenticator_key_version` is hostapd's
+choice (1 for TKIP pairwise). Version 1 MICs are HMAC-MD5 and its RSN Key
+Data is RC4 (`Key IV || KEK`, 256 octets skipped). `Proto::Wpa` (descriptor
+254) sends our WPA1 element in M2 with M1's Key Length, takes an
+unencrypted M3 whose WPA element must equal `ap_wpa_ie` (an RSNE there that
+the Beacon lacked is a downgrade, reason 17), returns M3 with no GTK and
+without Secure, and runs the WPA1 Group Key message
+(`wpa_supplicant_process_1_of_2_wpa`: the raw GTK, RC4 or AES-unwrapped,
+length = Key Length = the group cipher's, index from Key Information; 2/2
+copies Key Length). Frames of the other descriptor type are dropped (NARF is
+stricter here than wpa_supplicant, which lets `sm->proto` decide).
+`key_request(error, pairwise)` builds `wpa_sm_key_request`'s EAPOL-Key
+Request (the Michael MIC failure report: Request | Error | Secure | MIC,
+request counter). `tkip_supplicant_key` swaps a TKIP PTK / GTK's Michael
+keys into driver order (`wpa_derive_ptk` / `wpa_supplicant_install_gtk`).
+`suites::{wpa_ie, parse_wpa_ie}` are `wpa_gen_wpa_ie_wpa` (PSK) and
+`wpa_parse_wpa_ie_wpa` (defaults TKIP / TKIP / 802.1X).
 
 The connect profile requires a scanned BSSID, SSID and 2.4/5 GHz frequency.
 Open networks need no key. WPA2 requires a 32-byte PMK, WPA version 2,

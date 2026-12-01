@@ -1537,6 +1537,232 @@ kernel_test_in!(
     smoke_ath11k_dp_rx_wbm_err_null_q_desc
 );
 
+/// Linux `ath11k_dp_rx_h_find_peer` (dp_rx.c:2208-2227): the WBM
+/// `DESC_ADDR_ZERO` path has no `rxcb->peer_id` (0), so the sender is the
+/// peer whose address is the MPDU start's valid addr2 — for the cipher
+/// (`peer->sec_type`) and again in `ath11k_dp_rx_deliver_msdu`
+/// (dp_rx.c:2457). A zero id is never looked up, so a peer that owns id 0
+/// is not chosen for a frame that merely lacks an id.
+fn smoke_ath11k_dp_rx_wbm_null_q_desc_peer_by_addr2() -> TestResult {
+    const OTHER: [u8; 6] = [0x02, 0, 0, 0, 0, 0xcc];
+    let mut r = rig(SMALL);
+    // HTT PEER_MAP v1 (type 3, vdev 0): the AP as peer 3, another
+    // address as peer 0.
+    for m in [
+        [0x0003_0003u32, 0x0000_0002, 0x0000_aa00],
+        [0x0000_0003u32, 0x0000_0002, 0x0000_cc00],
+    ] {
+        let mb: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
+        check!(
+            matches!(
+                r.dp.htt_t2h_msg_handler(&mb),
+                Ok(htt::HttT2h::PeerMap { .. })
+            ),
+            "peer map"
+        );
+    }
+    check!(
+        r.dp.set_peer_sec_type(3, enc::CCMP_128, enc::CCMP_128),
+        "AP keys"
+    );
+    let mut refill = lmac(&r.msgs[0]);
+    let mut rel = umac_dst(&r.io, WBM2SW3_R0, WBM2SW3_TP);
+    let msdu = nwifi_msdu(0x0800, &[7; 12]);
+    let mut put = |r: &Rig, refill: &mut DevRing, d: &Rxd| {
+        let (pa, c) = fw_take(&r.io, refill);
+        let mut b = rx_desc_bytes(d);
+        b.extend_from_slice(&msdu);
+        phys_write(pa, &b);
+        // SW1_BM, REO, ERR_DETECTED, DESC_ADDR_ZERO.
+        assert!(rel.produce(&r.io, &wbm_rx_err(pa, c, 4, 2, 0, 0)));
+    };
+    let mut d = good_rxd(msdu.len(), 1);
+    d.addr2 = Some(BSSID);
+    put(&r, &mut refill, &d);
+    d.addr2 = None;
+    put(&r, &mut refill, &d);
+    let (_, rx) = r.dp.rx_process_wbm_err(&mut r.hal, &r.io, 64);
+    check!(rx.len() == 2, "both null-queue MSDUs delivered by the DP");
+    check!(
+        rx[0].peer_id == 0 && rx[0].addr2 == Some(BSSID) && rx[0].from_err_path,
+        "no rxcb->peer_id on the WBM path; addr2 carried"
+    );
+    check!(
+        r.dp.rx_find_peer(rx[0].peer_id, rx[0].addr2)
+            .map(|p| p.peer_id)
+            == Some(3),
+        "sender found by addr2, not as the peer owning id 0"
+    );
+    check!(
+        rx[0].decrypted,
+        "the addr2 peer's cipher applies (CCMP, decrypt status OK)"
+    );
+    check!(
+        rx[1].addr2.is_none() && r.dp.rx_find_peer(rx[1].peer_id, rx[1].addr2).is_none(),
+        "without addr2 there is no peer (id 0 is not looked up)"
+    );
+    check!(
+        !rx[1].decrypted,
+        "no peer: mpdu_start enctype (not valid → OPEN)"
+    );
+    // A non-zero id is looked up first; one that names no peer falls back
+    // to addr2; peer 0 is reachable only by its address.
+    check!(
+        r.dp.rx_find_peer(3, Some(OTHER)).map(|p| p.peer_id) == Some(3),
+        "mapped id wins over addr2"
+    );
+    check!(
+        r.dp.rx_find_peer(9, Some(BSSID)).map(|p| p.peer_id) == Some(3),
+        "unknown id: addr2"
+    );
+    check!(
+        r.dp.rx_find_peer(0, Some(OTHER)).map(|p| p.peer_id) == Some(0),
+        "peer 0 by its address"
+    );
+    check!(r.dp.rx_find_peer(9, None).is_none(), "unknown id, no addr2");
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_rx_wbm_null_q_desc_peer_by_addr2
+);
+
+/// mac80211 `ieee80211_rx_h_check_dup` (net/mac80211/rx.c:1519-1570) for
+/// MSDUs that bypassed the REO (WBM `DESC_ADDR_ZERO`): only
+/// `ath11k_dp_rx_process_msdu` marks `RX_FLAG_DUP_VALIDATED`
+/// (dp_rx.c:2579). A Retry MPDU repeating the sender's last sequence
+/// control for its TID (or the non-QoS counter, index 16) is dropped;
+/// other TIDs, group-addressed frames and REO-delivered frames are not
+/// filtered; `last_seq_ctrl` starts at 0xffff.
+fn smoke_ath11k_dp_rx_wbm_null_q_desc_dup() -> TestResult {
+    let mut r = rig(SMALL);
+    // HTT PEER_MAP v1: the AP as peer 3 on vdev 0.
+    let m = [0x0003_0003u32, 0x0000_0002, 0x0000_aa00];
+    let mb: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
+    check!(r.dp.htt_t2h_msg_handler(&mb).is_ok(), "peer map");
+    check!(
+        r.dp.peer_by_id(3)
+            .is_some_and(|p| p.last_seq_ctrl == [0xffff; 17]),
+        "sta_info_alloc: last_seq_ctrl = USHRT_MAX"
+    );
+    let mut refill = lmac(&r.msgs[0]);
+    let mut rel = umac_dst(&r.io, WBM2SW3_R0, WBM2SW3_TP);
+    let mut reo = umac_dst(&r.io, REO2SW1_R0, REO2SW1_TP);
+    let unicast = nwifi_msdu(0x0800, &[7; 12]);
+    let mut group = unicast.clone();
+    group[4..10].copy_from_slice(&[0xff; 6]);
+    // The received header (`hdr_status`): FromDS data, QoS or not, Retry
+    // on request, sequence control `sc`, QoS TID `tid`.
+    let hdr = |qos: bool, retry: bool, sc: u16, tid: u8| {
+        let mut h = vec![
+            if qos { 0x88 } else { 0x08 },
+            0x02 | if retry { 0x08 } else { 0 },
+        ];
+        h.extend_from_slice(&[0, 0]);
+        h.extend_from_slice(&STA);
+        h.extend_from_slice(&BSSID);
+        h.extend_from_slice(&SRC);
+        h.extend_from_slice(&sc.to_le_bytes());
+        if qos {
+            h.extend_from_slice(&[tid, 0]);
+        }
+        h
+    };
+    let rxd = |h: Vec<u8>, tid: u8| {
+        let mut d = good_rxd(unicast.len(), 1);
+        d.addr2 = Some(BSSID);
+        d.tid = tid as u32;
+        d.hdr_status = h;
+        d
+    };
+    let mut wbm = |r: &mut Rig, refill: &mut DevRing, d: &Rxd, msdu: &[u8]| -> usize {
+        let (pa, c) = fw_take(&r.io, refill);
+        let mut b = rx_desc_bytes(d);
+        b.extend_from_slice(msdu);
+        phys_write(pa, &b);
+        assert!(rel.produce(&r.io, &wbm_rx_err(pa, c, 4, 2, 0, 0)));
+        r.dp.rx_process_wbm_err(&mut r.hal, &r.io, 64).1.len()
+    };
+    let sc = 0x0100; // sequence 16, fragment 0
+    check!(
+        wbm(
+            &mut r,
+            &mut refill,
+            &rxd(hdr(true, false, sc, 5), 5),
+            &unicast
+        ) == 1,
+        "TID 5, first copy"
+    );
+    check!(
+        wbm(
+            &mut r,
+            &mut refill,
+            &rxd(hdr(true, true, sc, 5), 5),
+            &unicast
+        ) == 0
+            && r.dp.stats.rx_dup == 1,
+        "TID 5 retry of the same sequence control: duplicate"
+    );
+    check!(
+        wbm(
+            &mut r,
+            &mut refill,
+            &rxd(hdr(true, true, sc, 6), 6),
+            &unicast
+        ) == 1,
+        "TID 6 has its own counter"
+    );
+    check!(
+        wbm(
+            &mut r,
+            &mut refill,
+            &rxd(hdr(true, true, sc + 0x10, 5), 5),
+            &unicast
+        ) == 1,
+        "TID 5 retry of a new sequence: delivered"
+    );
+    check!(
+        wbm(
+            &mut r,
+            &mut refill,
+            &rxd(hdr(false, true, sc, 0), 0),
+            &unicast
+        ) == 1
+            && wbm(
+                &mut r,
+                &mut refill,
+                &rxd(hdr(false, true, sc, 0), 0),
+                &unicast
+            ) == 0
+            && r.dp.stats.rx_dup == 2,
+        "non-QoS: index IEEE80211_NUM_TIDS, retry repeat dropped"
+    );
+    check!(
+        r.dp.peer_by_id(3)
+            .map(|p| (p.last_seq_ctrl[5], p.last_seq_ctrl[16]))
+            == Some((sc + 0x10, sc)),
+        "last_seq_ctrl per seqno_idx"
+    );
+    check!(
+        wbm(&mut r, &mut refill, &rxd(hdr(true, true, sc, 5), 5), &group) == 1
+            && wbm(&mut r, &mut refill, &rxd(hdr(true, true, sc, 5), 5), &group) == 1,
+        "group-addressed addr1: not filtered"
+    );
+    // The REO path is RX_FLAG_DUP_VALIDATED: never filtered here.
+    let d = rxd(hdr(true, true, sc + 0x10, 5), 5);
+    deliver(&r.io, &mut refill, &mut reo, &d, &unicast);
+    let (_, rx) = r.dp.process_rx(&mut r.hal, &r.io, 0, 64);
+    check!(
+        rx.len() == 1 && r.dp.stats.rx_dup == 2,
+        "REO path not filtered"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_rx_wbm_null_q_desc_dup
+);
+
 /// Firmware side: take a link descriptor from the WBM idle list and fill
 /// it as an MSDU link (`struct hal_rx_msdu_link`) naming `cookies`.
 fn fill_link_desc(io: &RecIo, idle: &mut DevRing, cookies: &[u32], mgr: u32) -> [u32; 2] {
@@ -1858,6 +2084,43 @@ fn smoke_ath11k_dp_tx_desc_golden() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_dp_tx_desc_golden);
+
+/// `ath11k_dp_update_vdev_search` (dp.c:970-993): an AP / GO vdev uses
+/// `HAL_TX_ADDRX_EN` with `HAL_TX_ADDR_SEARCH_DEFAULT` whatever the peer
+/// map version; a station uses ADDRY / DEFAULT with peer map v1 and
+/// ADDRX / INDEX with v2. The TCL descriptor carries them (INFO0 bits
+/// 14-15 / 13).
+fn smoke_ath11k_dp_tx_ap_search_flags() -> TestResult {
+    let ap = VifTx::attach_ap(1, 0);
+    check!(
+        ap.hal_addr_search_flags == HAL_TX_ADDRX_EN
+            && ap.search_type == HAL_TX_ADDR_SEARCH_DEFAULT
+            && ap.tcl_metadata == (1 | 1 << 2),
+        "AP vif: ADDRX_EN, SEARCH_DEFAULT, TYPE 1 | vdev 1"
+    );
+    let v2 = VifTx::attach(0, 0, true);
+    check!(
+        v2.hal_addr_search_flags == HAL_TX_ADDRX_EN && v2.search_type == HAL_TX_ADDR_SEARCH_INDEX,
+        "STA vif with peer map v2: ADDRX_EN, SEARCH_INDEX"
+    );
+    let mut r = rig(SMALL);
+    let frame = eth_frame(0x0800, &[0x5a; 46]);
+    r.dp.tx(&mut r.hal, &r.io, &ap, &eth_meta(), &frame, 0)
+        .expect("tx");
+    let mut tcl = umac_src(&r.io, TCL1_R0, TCL1_HP);
+    let w = tcl.consume(&r.io).expect("TCL entry");
+    // ENCAP ETHERNET (2) << 2 | ADDR_EN ADDRX (1) << 14 | CMD_NUM
+    // (tcl_metadata 5) << 16
+    check!(
+        w[3] == 0x0005_4008,
+        "TCL INFO0 with ADDRX_EN for the AP vif"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_tx_ap_search_flags
+);
 
 fn smoke_ath11k_dp_tx_native_wifi() -> TestResult {
     let mut r = rig(SMALL);
@@ -2300,12 +2563,27 @@ fn smoke_ath11k_dp_decap_helpers() -> TestResult {
         e[12..14] == [0, 5] && e[14..] == [0x42, 0x42, 3, 1, 2],
         "802.3 length frame"
     );
-    // Bridge-tunnel SNAP
+    // Bridge-tunnel SNAP (stripped for every ethertype, AARP included)
     let mut bt = nwifi_msdu(0x80f3, &[1]);
     bt[29] = 0xf8;
     check!(
         nwifi_to_eth(&bt).unwrap() == eth_frame(0x80f3, &[1]),
         "bridge tunnel"
+    );
+    // ieee80211_get_8023_tunnel_proto: RFC 1042 with AARP (0x80f3) or IPX
+    // (0x8137) keeps its SNAP — an 802.3 length frame of SNAP + payload.
+    for proto in [0x80f3u16, 0x8137] {
+        let e = nwifi_to_eth(&nwifi_msdu(proto, &[1, 2])).unwrap();
+        let mut want = STA.to_vec();
+        want.extend_from_slice(&SRC);
+        want.extend_from_slice(&[0, 10, 0xaa, 0xaa, 0x03, 0, 0, 0]);
+        want.extend_from_slice(&proto.to_be_bytes());
+        want.extend_from_slice(&[1, 2]);
+        check!(e == want, "RFC 1042 AARP / IPX stays 802.3");
+    }
+    check!(
+        nwifi_to_eth(&nwifi_msdu(0x0806, &[1])).unwrap() == eth_frame(0x0806, &[1]),
+        "RFC 1042 ARP stripped"
     );
     // 802.3 + RFC1042 → Ethernet II
     let mut l = Vec::new();
@@ -2381,13 +2659,18 @@ fn raw_frag(seq: u32, frag: u8, last: bool, pn: u8, body: &[u8]) -> Vec<u8> {
 /// The fragment's RX descriptor: raw decap, CCMP decrypted OK, TID 0,
 /// sequence `seq`, peer `FRAG_PEER`, MPDU sequence / frame-control valid.
 fn frag_desc(len: usize, seq: u32, mcbc: bool) -> Vec<u8> {
+    frag_desc_enc(len, seq, mcbc, enc::CCMP_128)
+}
+
+/// [`frag_desc`] with the MPDU start's cipher `enc_type`.
+fn frag_desc_enc(len: usize, seq: u32, mcbc: bool, enc_type: u32) -> Vec<u8> {
     let mut b = rx_desc_bytes(&Rxd {
         first: true,
         last: true,
         msdu_len: len as u32,
         decap: 0,
         enc_valid: true,
-        enc_type: enc::CCMP_128,
+        enc_type,
         seq,
         sw_peer_id: FRAG_PEER,
         attn1: if mcbc { 1 << 2 } else { 0 },
@@ -2411,12 +2694,25 @@ fn frag_entry(
     seq: u32,
     mcbc: bool,
 ) -> [u32; 2] {
-    let (pa, cookie) = fw_take(&r.io, refill);
-    let mut buf = if r.dp.cfg.hw.hw_rev == HwRev::Qca6390Hw20 {
+    let desc = if r.dp.cfg.hw.hw_rev == HwRev::Qca6390Hw20 {
         qca_frag_desc(mpdu.len(), seq, mcbc)
     } else {
         frag_desc(mpdu.len(), seq, mcbc)
     };
+    frag_entry_desc(r, refill, idle, exc, mpdu, desc)
+}
+
+/// [`frag_entry`] with a prepared fragment descriptor.
+fn frag_entry_desc(
+    r: &Rig,
+    refill: &mut DevRing,
+    idle: &mut DevRing,
+    exc: &mut DevRing,
+    mpdu: &[u8],
+    desc: Vec<u8>,
+) -> [u32; 2] {
+    let (pa, cookie) = fw_take(&r.io, refill);
+    let mut buf = desc;
     buf.extend_from_slice(mpdu);
     phys_write(pa, &buf);
     let w = idle.consume(&r.io).expect("idle link descriptor");
@@ -2581,6 +2877,85 @@ kernel_test_in!(
     smoke_ath11k_dp_defrag_reinject_golden
 );
 
+/// Linux `ath11k_dp_rx_h_null_q_desc` honours `rxcb->is_frag`
+/// (dp_rx.c:3965-3998): a reinjected reassembled MPDU that the REO releases
+/// as `DESC_ADDR_ZERO` (its queue went away meanwhile) is not taken for a
+/// scatter list even when it is longer than one buffer's payload, and its
+/// MPDU follows the descriptor directly. An ordinary buffer of that length
+/// is still a scatter list and dropped.
+fn smoke_ath11k_dp_rx_wbm_null_q_desc_reinjected_frag() -> TestResult {
+    let mut r = frag_rig();
+    let mut refill = lmac(&r.msgs[0]);
+    let mut idle = umac_src(&r.io, WBM_IDLE_R0, WBM_IDLE_HP);
+    let mut exc = umac_dst(&r.io, REO2TCL_R0, REO2TCL_TP);
+    let mut reinj = umac_src(&r.io, SW2REO_R0, SW2REO_HP);
+    let mut rel = umac_dst(&r.io, WBM2SW3_R0, WBM2SW3_TP);
+    // Two 1000-byte bodies: the reassembled MPDU (24 + 8 + 2000 + 8 + 4)
+    // exceeds DP_RX_BUFFER_SIZE - hal_desc_sz (2048 - 392).
+    let mut body0 = vec![0xaa, 0xaa, 0x03, 0, 0, 0, 0x08, 0x00];
+    body0.extend((0..992).map(|i| i as u8));
+    let body1: Vec<u8> = (0..1000).map(|i| (i * 7) as u8).collect();
+    for f in [
+        raw_frag(FRAG_SEQ, 0, false, 0x10, &body0),
+        raw_frag(FRAG_SEQ, 1, true, 0x11, &body1),
+    ] {
+        frag_entry(&r, &mut refill, &mut idle, &mut exc, &f, FRAG_SEQ, false);
+        r.dp.process_rx_err(&mut r.hal, &r.io, 64);
+    }
+    check!(r.dp.stats.rx_defrag_reinjected == 1, "reinjected");
+    let e = reinj.consume(&r.io).expect("reinject entry");
+    let (lpa, _, _) = buf_addr_get(e[0], e[1]);
+    let mut ld = [0u8; 40];
+    phys_read(lpa, &mut ld);
+    let w = |i: usize| u32::from_le_bytes([ld[i * 4], ld[i * 4 + 1], ld[i * 4 + 2], ld[i * 4 + 3]]);
+    let (bpa, cookie, _) = buf_addr_get(w(8), w(9));
+    let mpdu_len = 24 + 8 + body0.len() + body1.len() + 8 + 4;
+    check!(
+        mpdu_len + DESC_SZ > 2048
+            && r.dp.rx_buf(cookie).and_then(|b| b.frag_len) == Some((DESC_SZ + mpdu_len) as u32),
+        "the reinjected buffer is a reassembled MPDU longer than one buffer"
+    );
+    // REO, ERR_DETECTED, DESC_ADDR_ZERO for the reinjected buffer.
+    check!(
+        rel.produce(&r.io, &wbm_rx_err(bpa, cookie, 4, 2, 0, 0)),
+        "WBM release"
+    );
+    let (_, rx) = r.dp.rx_process_wbm_err(&mut r.hal, &r.io, 64);
+    check!(rx.len() == 1, "delivered, not a scatter list");
+    // Raw, decrypted CCMP: FCS, MIC and IV stripped, then 802.11 → 802.3.
+    let mut eth = STA.to_vec();
+    eth.extend_from_slice(&SRC);
+    eth.extend_from_slice(&[0x08, 0x00]);
+    eth.extend_from_slice(&body0[8..]);
+    eth.extend_from_slice(&body1);
+    check!(
+        rx[0].frame == eth && rx[0].decrypted && rx[0].from_err_path,
+        "the whole MPDU after the descriptor"
+    );
+    check!(r.dp.stats.rx_invalid_len == 0, "no length drop");
+    // An ordinary buffer claiming the same length: a scatter list, dropped.
+    let (pa, c) = fw_take(&r.io, &mut refill);
+    let mut d = good_rxd(mpdu_len, 0);
+    d.sw_peer_id = FRAG_PEER;
+    let mut b = rx_desc_bytes(&d);
+    b.resize(2048, 0);
+    phys_write(pa, &b);
+    check!(
+        rel.produce(&r.io, &wbm_rx_err(pa, c, 4, 2, 0, 0)),
+        "WBM release"
+    );
+    let (_, rx) = r.dp.rx_process_wbm_err(&mut r.hal, &r.io, 64);
+    check!(
+        rx.is_empty() && r.dp.stats.rx_invalid_len == 1,
+        "non-fragment over one buffer: scatter-list drop"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_rx_wbm_null_q_desc_reinjected_frag
+);
+
 fn smoke_ath11k_dp_defrag_negatives() -> TestResult {
     let mut r = frag_rig();
     let mut refill = lmac(&r.msgs[0]);
@@ -2723,7 +3098,7 @@ kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_dp_defrag_negatives);
 
 /// `ath11k_dp_rx_h_undecap_raw` + the crypto lengths, against literals.
 fn smoke_ath11k_dp_undecap_raw() -> TestResult {
-    use super::dp_frag::{crypto_icv_len, crypto_mic_len, crypto_param_len, undecap_raw};
+    use super::dp_frag::{crypto_icv_len, crypto_mic_len, crypto_param_len, strip_iv, undecap_raw};
     check!(
         crypto_mic_len(enc::CCMP_128) == 8
             && crypto_mic_len(enc::GCMP_128) == 16
@@ -2746,17 +3121,131 @@ fn smoke_ath11k_dp_undecap_raw() -> TestResult {
         undecap_raw(&f, enc::OPEN, false, false).as_deref() == Some(&f[..f.len() - 4]),
         "not decrypted: FCS only"
     );
+    // A decrypted group MPDU keeps its IV (`fill_crypto_hdr`: MIC and ICV
+    // stripped, not the IV) for mac80211's PN check; `strip_iv` is
+    // mac80211's removal after it. (The old expectation, `None`, dropped
+    // these frames; Linux delivers them.)
+    let mut grp = f[..32].to_vec();
+    grp.extend_from_slice(&[1, 2]);
     check!(
-        undecap_raw(&f, enc::CCMP_128, true, true).is_none(),
+        undecap_raw(&f, enc::CCMP_128, true, true).as_deref() == Some(&grp[..]),
         "decrypted group frame keeps its IV for mac80211"
     );
     check!(
-        undecap_raw(&f[..3], enc::OPEN, false, false).is_none(),
+        strip_iv(&grp, enc::CCMP_128).as_deref() == Some(&hdr[..]),
+        "IV removed after the PN check"
+    );
+    // TKIP: header, IV (8), data, Michael (8), ICV (4), FCS. With
+    // RX_FLAG_MMIC_STRIPPED and no More Fragments the Michael MIC goes too.
+    let mut t = f[..32].to_vec();
+    t.extend_from_slice(&[1, 2]);
+    t.extend_from_slice(&[0x4d; 8]);
+    t.extend_from_slice(&[0xc3; 4]);
+    t.extend_from_slice(&[0xfc; 4]);
+    check!(
+        undecap_raw(&t, enc::TKIP_MIC, true, false).as_deref() == Some(&hdr[..]),
+        "unicast TKIP: FCS, ICV, Michael, IV stripped"
+    );
+    check!(
+        undecap_raw(&t, enc::TKIP_MIC, true, true).as_deref() == Some(&grp[..]),
+        "group TKIP: IV kept"
+    );
+    let mut mf = t.clone();
+    mf[1] |= 0x04; // More Fragments
+    let mut want = mf[..24].to_vec();
+    want.extend_from_slice(&[1, 2]);
+    want.extend_from_slice(&[0x4d; 8]);
+    check!(
+        undecap_raw(&mf, enc::TKIP_MIC, true, false).as_deref() == Some(&want[..]),
+        "More Fragments: the Michael MIC is not stripped"
+    );
+    check!(
+        undecap_raw(&f[..3], enc::OPEN, false, false).is_none()
+            && strip_iv(&f[..20], enc::CCMP_128).is_none(),
         "short"
     );
     TestResult::Pass
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_dp_undecap_raw);
+
+/// Raw-decap MPDUs through the REO, as `ath11k_dp_rx_h_mpdu` +
+/// `ath11k_dp_rx_h_undecap_raw` (dp_rx.c:2029-2086, 2265-2300) and
+/// mac80211 deliver them: a decrypted group CCMP MPDU keeps its IV until
+/// the PN check (`ieee80211_crypto_ccmp_decrypt`), so it is delivered
+/// once, a replay is dropped, and so is a Key ID without a GTK; a
+/// decrypted unicast TKIP MPDU is trusted to the hardware's Michael check
+/// (`RX_FLAG_MMIC_STRIPPED`: 8 bytes trimmed, no host key needed).
+fn smoke_ath11k_dp_rx_raw_decap_group_and_tkip() -> TestResult {
+    use super::dp_frag::TKIP_MIC_LEN;
+    let mut r = rig(SMALL);
+    let m = [0x0003_0003u32, 0x0000_0002, 0x0000_aa00];
+    let mb: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
+    check!(r.dp.htt_t2h_msg_handler(&mb).is_ok(), "peer map");
+    check!(
+        r.dp.set_peer_sec_type(3, enc::TKIP_MIC, enc::CCMP_128),
+        "TKIP pairwise, CCMP group"
+    );
+    r.dp.group_rx_key_config(3, 1, false, true);
+    let mut refill = lmac(&r.msgs[0]);
+    let mut reo = umac_dst(&r.io, REO2SW1_R0, REO2SW1_TP);
+    // Group: FromDS | Protected to broadcast, CCMP header PN 7 Key ID 1,
+    // RFC 1042 + ARP, the CCMP MIC, the FCS.
+    let grp = |pn: u64, key_id: u8| {
+        let mut f = group_ccmp_hdr(pn, key_id);
+        f.extend_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0, 0x08, 0x06, 9, 9]);
+        f.extend_from_slice(&[0x4d; 8]);
+        f.extend_from_slice(&[0xfc; 4]);
+        f
+    };
+    let mut d = good_rxd(0, 0);
+    d.attn1 = 1 << 2; // MCAST_BCAST
+    d.sw_peer_id = 3;
+    for f in [grp(7, 1), grp(7, 1), grp(8, 2)] {
+        d.msdu_len = f.len() as u32;
+        deliver(&r.io, &mut refill, &mut reo, &d, &f);
+    }
+    let (_, rx) = r.dp.process_rx(&mut r.hal, &r.io, 0, 64);
+    let mut eth = vec![0xff; 6];
+    eth.extend_from_slice(&SRC);
+    eth.extend_from_slice(&[0x08, 0x06, 9, 9]);
+    check!(
+        rx.len() == 1 && rx[0].frame == eth && rx[0].is_mcbc && rx[0].decrypted,
+        "decrypted raw group MPDU delivered once"
+    );
+    check!(
+        r.dp.group_rx_counter(3, 1, 0) == Some(7) && r.dp.stats.rx_group_replay == 2,
+        "PN 7 accepted; its replay and the keyless Key ID 2 dropped"
+    );
+    // Unicast TKIP (no host Michael key installed): FromDS | Protected to
+    // the station, TKIP IV, RFC 1042 + IPv4, Michael, ICV, FCS.
+    let mut t = vec![0x08, 0x42, 0, 0];
+    t.extend_from_slice(&STA);
+    t.extend_from_slice(&BSSID);
+    t.extend_from_slice(&SRC);
+    t.extend_from_slice(&[0x10, 0]);
+    t.extend_from_slice(&[0, 0x20, 1, 0x20, 0, 0, 0, 0]);
+    t.extend_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0, 0x08, 0x00, 1, 2, 3]);
+    t.extend_from_slice(&[0x5a; TKIP_MIC_LEN]);
+    t.extend_from_slice(&[0xc3; 4]);
+    t.extend_from_slice(&[0xfc; 4]);
+    let mut u = good_rxd(t.len(), 0);
+    u.sw_peer_id = 3;
+    deliver(&r.io, &mut refill, &mut reo, &u, &t);
+    let (_, rx) = r.dp.process_rx(&mut r.hal, &r.io, 0, 64);
+    check!(
+        rx.len() == 1 && rx[0].frame == eth_frame(0x0800, &[1, 2, 3]) && rx[0].decrypted,
+        "unicast TKIP: Michael trusted to the hardware and trimmed"
+    );
+    check!(
+        r.dp.take_mic_failures().is_empty() && r.dp.stats.rx_mic_err == 0,
+        "no host Michael failure"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_rx_raw_decap_group_and_tkip
+);
 
 /// TKIP's one Michael MIC covers the complete MSDU, not its individual
 /// fragments. This validates the raw MPDU helper shared by ordinary RX and
@@ -2790,6 +3279,90 @@ fn smoke_ath11k_dp_tkip_michael_layout() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_dp_tkip_michael_layout
+);
+
+/// A TKIP fragment as the hardware hands it over raw and decrypted:
+/// header (data | FromDS | Protected, More Fragments unless `last`), the
+/// TKIP IV (TSC1, WEP seed, TSC0, Ext IV | Key ID 0, TSC2..5), `body`
+/// (the last fragment's ends with the MSDU's Michael MIC), ICV, FCS.
+fn tkip_frag(seq: u32, frag: u8, last: bool, body: &[u8]) -> Vec<u8> {
+    let mut f = vec![0x08, if last { 0x42 } else { 0x46 }, 0, 0];
+    f.extend_from_slice(&STA);
+    f.extend_from_slice(&BSSID);
+    f.extend_from_slice(&SRC);
+    f.extend_from_slice(&((seq << 4) as u16 | frag as u16).to_le_bytes());
+    f.extend_from_slice(&[0, 0x20, 0x10 + frag, 0x20, 0, 0, 0, 0]);
+    f.extend_from_slice(body);
+    f.extend_from_slice(&[0xc3; 4]); // ICV
+    f.extend_from_slice(&[0xfc; 4]); // FCS
+    f
+}
+
+/// Linux `ath11k_dp_rx_h_verify_tkip_mic` (dp_rx.c:3263-3316) on a
+/// reassembled TKIP MPDU: a Michael MIC that verifies lets the set be
+/// reinjected; a mismatch drops it and — through `RX_FLAG_MMIC_ERROR` and
+/// mac80211's `ieee80211_rx_h_michael_mic_verify` — reports
+/// `cfg80211_michael_mic_failure` for the transmitter, pairwise, with the
+/// peer's pairwise key ID.
+fn smoke_ath11k_dp_defrag_tkip_mic_failure() -> TestResult {
+    use narf_crypto::michael_mic::michael_mic;
+    const KEY: [u8; 8] = [0x53; 8];
+    let mut r = frag_rig();
+    r.dp.set_peer_sec_type(FRAG_PEER, enc::TKIP_MIC, enc::TKIP_MIC);
+    r.dp.set_peer_key_index(FRAG_PEER, true, Some(0));
+    check!(
+        r.dp.tkip_rx_mic_config(0, &BSSID, Some(KEY)).is_ok(),
+        "TKIP RX Michael key"
+    );
+    let mut refill = lmac(&r.msgs[0]);
+    let mut idle = umac_src(&r.io, WBM_IDLE_R0, WBM_IDLE_HP);
+    let mut exc = umac_dst(&r.io, REO2TCL_R0, REO2TCL_TP);
+    let mut reinj = umac_src(&r.io, SW2REO_R0, SW2REO_HP);
+    let body0 = body0();
+    let body1 = [5u8, 6, 7, 8];
+    let mut msdu = body0.clone();
+    msdu.extend_from_slice(&body1);
+    // FromDS: DA = addr1 (STA), SA = addr3 (SRC), non-QoS priority 0.
+    let mic = michael_mic(&KEY, &STA, &SRC, 0, &msdu);
+    let mut feed = |r: &mut Rig, seq: u32, mic: [u8; 8]| {
+        let f0 = tkip_frag(seq, 0, false, &body0);
+        let mut b1 = body1.to_vec();
+        b1.extend_from_slice(&mic);
+        let f1 = tkip_frag(seq, 1, true, &b1);
+        for f in [f0, f1] {
+            let d = frag_desc_enc(f.len(), seq, false, enc::TKIP_MIC);
+            frag_entry_desc(r, &mut refill, &mut idle, &mut exc, &f, d);
+            r.dp.process_rx_err(&mut r.hal, &r.io, 64);
+        }
+    };
+    feed(&mut r, FRAG_SEQ, mic);
+    check!(
+        r.dp.stats.rx_defrag_reinjected == 1 && reinj.consume(&r.io).is_some(),
+        "Michael verifies: reinjected"
+    );
+    check!(r.dp.take_mic_failures().is_empty(), "no MIC failure");
+    let mut bad = mic;
+    bad[0] ^= 1;
+    feed(&mut r, FRAG_SEQ + 1, bad);
+    check!(
+        r.dp.stats.rx_defrag_dropped == 1 && reinj.consume(&r.io).is_none(),
+        "Michael mismatch: dropped, not reinjected"
+    );
+    check!(
+        r.dp.take_mic_failures()
+            == [MichaelMicFailure {
+                vdev_id: 0,
+                source: BSSID,
+                group: false,
+                key_idx: Some(0),
+            }],
+        "pairwise Michael MIC failure from the AP, key ID 0"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_defrag_tkip_mic_failure
 );
 
 /// Occupy one ring of `ty` / `ring_num` / `mac_id` in the HAL (a ring
@@ -3011,6 +3584,8 @@ pub(super) fn qca_rx_desc_bytes(d: &Rxd) -> Vec<u8> {
     if let Some(addr) = d.addr2 {
         b[198..204].copy_from_slice(&addr);
     }
+    // hdr_status @ 264 (`struct hal_rx_desc_ipq8074`).
+    b[264..264 + d.hdr_status.len()].copy_from_slice(&d.hdr_status);
     b
 }
 fn qca_frag_desc(len: usize, seq: u32, mcbc: bool) -> Vec<u8> {

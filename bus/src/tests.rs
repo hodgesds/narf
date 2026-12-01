@@ -1496,6 +1496,41 @@ fn smoke_pci_express_link_control_update() -> TestResult {
 }
 kernel_test_in!("bus", smoke_pci_express_link_control_update);
 
+fn smoke_pci_express_readrq_field() -> TestResult {
+    // Linux pcie_set_readrq: v = (ffs(rq) - 8) << 12 for a power of two
+    // in 128..=4096 (PCI_EXP_DEVCTL_READRQ_128B = 0x0000 ..
+    // _4096B = 0x5000), -EINVAL otherwise.
+    use crate::pci_express::{link_control_update, readrq_field, DEVCTL_READRQ};
+    let want = [
+        (128u32, 0x0000u16),
+        (256, 0x1000),
+        (512, 0x2000),
+        (1024, 0x3000),
+        (2048, 0x4000),
+        (4096, 0x5000),
+    ];
+    for (rq, v) in want {
+        if readrq_field(rq) != Some(v) {
+            return TestResult::Fail("READRQ encoding is not (ffs(rq) - 8) << 12");
+        }
+    }
+    for bad in [0u32, 64, 100, 384, 8192] {
+        if readrq_field(bad).is_some() {
+            return TestResult::Fail("READRQ accepted a size Linux rejects with -EINVAL");
+        }
+    }
+    if DEVCTL_READRQ != 0x7000 {
+        return TestResult::Fail("PCI_EXP_DEVCTL_READRQ is bits 14:12");
+    }
+    // Clear-and-set lowers a field an OR could not: 512 (0x2000) with
+    // MPS (bits 7:5) and relaxed ordering (bit 4) set -> 4096 keeps them.
+    if link_control_update(0x2030, DEVCTL_READRQ, 0x5000) != 0x5030 {
+        return TestResult::Fail("Device Control READRQ clear-and-set mismatch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus", smoke_pci_express_readrq_field);
+
 #[cfg(feature = "kernel-test")]
 fn smoke_pci_express_parent_link_control_uses_current_child_authority() -> TestResult {
     use crate::pci_express::{parent_link_control, PcieCapError};

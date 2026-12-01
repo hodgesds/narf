@@ -1815,7 +1815,9 @@ pub struct ChannelArg {
     pub allow_ht: bool,
     pub allow_vht: bool,
     pub allow_he: bool,
-    /// `WMI_CHAN_INFO_CHAN_CHANGE_CAUSE_CSA` for a station CSA restart.
+    /// `WMI_CHAN_INFO_CHAN_CHANGE_CAUSE_CSA` (wmi.h:3481). The encoder
+    /// supports it, but ath11k's `ath11k_wmi_put_wmi_channel` never sets it,
+    /// so the mac layer leaves it clear on every start and restart.
     pub chan_change_cause_csa: bool,
     pub ht40plus: bool,
     pub chan_radar: bool,
@@ -2483,6 +2485,13 @@ pub struct VdevInstallKeyArg {
     pub key_txmic_len: u32,
     pub key_rxmic_len: u32,
     pub key_rsc_counter: u64,
+    /// `key_len` when `key_data` is NULL. `ath11k_install_key(DISABLE_KEY)`
+    /// (ath11k mac.c:4364-4384) keeps `arg.key_len = key->keylen` and sets
+    /// `key_data = NULL`, so the command still carries the deleted key's
+    /// length and an `ARRAY_BYTE` of its 4-aligned size that stays zeroed
+    /// (`ath11k_wmi_vdev_install_key`, wmi.c:1834-1870). Ignored when
+    /// `key_data` is present.
+    pub null_key_len: u32,
 }
 
 /// `ath11k_wmi_vdev_install_key` → `WMI_VDEV_INSTALL_KEY_CMDID`: install
@@ -2494,7 +2503,12 @@ pub struct VdevInstallKeyArg {
 /// zero-fills them. All station ciphers (CCMP/GCMP-128/256, TKIP)
 /// have 4-aligned keys, where the output is identical.
 pub fn vdev_install_key_cmd(a: &VdevInstallKeyArg) -> WmiCmd {
-    let aligned = roundup4(a.key_data.len());
+    let key_len = if a.key_data.is_empty() {
+        a.null_key_len as usize
+    } else {
+        a.key_data.len()
+    };
+    let aligned = roundup4(key_len);
     let len = WMI_VDEV_INSTALL_KEY_CMD_SIZE + TLV_HDR_SIZE + aligned;
     let mut w = W::new(len);
     w.tlv(
@@ -2513,13 +2527,15 @@ pub fn vdev_install_key_cmd(a: &VdevInstallKeyArg) -> WmiCmd {
     w.zeros(8); // key_tsc_counter
     w.zeros(16); // wpi_key_rsc_counter
     w.zeros(16); // wpi_key_tsc_counter
-    w.u32(a.key_data.len() as u32);
+    w.u32(key_len as u32);
     w.u32(a.key_txmic_len);
     w.u32(a.key_rxmic_len);
     w.u32(0); // is_group_key_id_valid
     w.u32(0); // group_key_id
     debug_assert_eq!(w.b.len(), WMI_VDEV_INSTALL_KEY_CMD_SIZE);
     w.tlv(WMI_TAG_ARRAY_BYTE, aligned);
+    // A NULL key leaves the array as ath11k_wmi_alloc_skb zeroed it;
+    // `finish` zero-fills to the Linux length.
     w.bytes(&a.key_data);
     w.finish(WMI_VDEV_INSTALL_KEY_CMDID, len)
 }
@@ -2987,6 +3003,43 @@ pub fn pdev_get_temperature_cmd(pdev_id: u32) -> WmiCmd {
     )
 }
 
+/// `ATH11K_THERMAL_TEMP_LOW_MARK` / `_HIGH_MARK` (thermal.h), °C.
+pub const ATH11K_THERMAL_TEMP_LOW_MARK: i32 = -100;
+pub const ATH11K_THERMAL_TEMP_HIGH_MARK: i32 = 150;
+/// `ATH11K_THERMAL_DEFAULT_DUTY_CYCLE` (thermal.h).
+pub const ATH11K_THERMAL_DEFAULT_DUTY_CYCLE: u32 = 100;
+/// `THERMAL_LEVELS` (wmi.h).
+pub const WMI_THERMAL_LEVELS: usize = 1;
+
+/// `ath11k_thermal_set_throttling` (thermal.c) →
+/// `ath11k_wmi_send_thermal_mitigation_param_cmd` (wmi.c) →
+/// `WMI_THERM_THROT_SET_CONF_CMDID`: `struct
+/// wmi_therm_throt_config_request_cmd` {pdev_id, enable = state != 0,
+/// dc = 100, dc_per_event = 0xffffffff, therm_throt_levels = 1}, then an
+/// ARRAY_STRUCT of one `wmi_therm_throt_level_config_info` {temp_lwm = -100,
+/// temp_hwm = 150, dc_off_percent = state, prio = 0 (all data TX queues)}.
+pub fn therm_throt_set_conf_cmd(pdev_id: u32, throttle_state: u32) -> WmiCmd {
+    const FIXED: usize = 24;
+    const LEVEL: usize = 20;
+    let len = FIXED + TLV_HDR_SIZE + WMI_THERMAL_LEVELS * LEVEL;
+    let mut w = W::new(len);
+    w.tlv(WMI_TAG_THERM_THROT_CONFIG_REQUEST, FIXED - TLV_HDR_SIZE);
+    w.u32(pdev_id);
+    w.u32((throttle_state != 0) as u32);
+    w.u32(ATH11K_THERMAL_DEFAULT_DUTY_CYCLE);
+    w.u32(0xffff_ffff);
+    w.u32(WMI_THERMAL_LEVELS as u32);
+    w.tlv(WMI_TAG_ARRAY_STRUCT, WMI_THERMAL_LEVELS * LEVEL);
+    for _ in 0..WMI_THERMAL_LEVELS {
+        w.tlv(WMI_TAG_THERM_THROT_LEVEL_CONFIG_INFO, LEVEL - TLV_HDR_SIZE);
+        w.u32(ATH11K_THERMAL_TEMP_LOW_MARK as u32);
+        w.u32(ATH11K_THERMAL_TEMP_HIGH_MARK as u32);
+        w.u32(throttle_state);
+        w.u32(0);
+    }
+    w.finish(WMI_THERM_THROT_SET_CONF_CMDID, len)
+}
+
 /// `ath11k_wmi_pdev_bss_chan_info_request` with
 /// `WMI_BSS_SURVEY_REQ_TYPE_READ` → `WMI_PDEV_BSS_CHAN_INFO_REQUEST_CMDID`.
 /// The target returns the pdev-wide 64-bit channel counters in
@@ -3221,6 +3274,13 @@ pub mod wow_event {
     pub const DISASSOC: u32 = 8;
     pub const PATTERN_MATCH: u32 = 9;
     pub const CSA: u32 = 10;
+    /// `WOW_PROBE_REQ_WPS_IE_EVENT` .. `WOW_RA_MATCH_EVENT`: the AP-vdev
+    /// wake sources `ath11k_vif_wow_set_wakeups` always arms.
+    pub const PROBE_REQ_WPS_IE: u32 = 11;
+    pub const AUTH_REQ: u32 = 12;
+    pub const ASSOC_REQ: u32 = 13;
+    pub const HTT: u32 = 14;
+    pub const RA_MATCH: u32 = 15;
     pub const MAX: u32 = 24;
 }
 
@@ -3309,15 +3369,24 @@ pub fn arp_ns_offload_cmd(
             let valid = enable && target.is_some();
             let mac_valid = enable && offload.mac_addr != [0; 6];
             w.u32((valid as u32) | ((mac_valid as u32) << 1));
-            if let Some(target) = target.filter(|_| enable) {
-                w.bytes(&target);
-                w.zeros(16); // `target_ipaddr[1]`, not used by ath11k.
-                w.bytes(&solicited_node_multicast(target));
-                w.zeros(16); // remote IPv6
-                w.mac(&offload.mac_addr);
-            } else {
+            if !enable {
                 w.zeros(WMI_NS_OFFLOAD_TUPLE_SIZE - 8);
+                continue;
             }
+            match target {
+                Some(target) => {
+                    w.bytes(&target);
+                    w.zeros(16); // `target_ipaddr[1]`, not used by ath11k.
+                    w.bytes(&solicited_node_multicast(target));
+                }
+                // `ath11k_wmi_fill_ns_offload` (wmi.c:9743-9766) copies the
+                // memset-zero address slots of an unused tuple too.
+                None => w.zeros(48),
+            }
+            w.zeros(16); // remote IPv6
+                         // ...and the vif address into every tuple when enabling, with
+                         // MAC_VALID, whether or not the tuple itself is valid.
+            w.mac(&offload.mac_addr);
         }
     };
     put_ns(0, WMI_MAX_NS_OFFLOADS, &mut w);
@@ -3814,8 +3883,18 @@ pub struct ServiceReady {
 /// The first `ARRAY_UINT32` must hold `WMI_SERVICE_BM_SIZE` words or
 /// the event fails with `-EINVAL`; later ones are ignored.
 pub fn decode_service_ready(payload: &[u8]) -> Result<ServiceReady, WmiError> {
+    let (out, result) = decode_service_ready_partial(payload);
+    result.map(|()| out)
+}
+
+/// [`decode_service_ready`] keeping what the TLV walk stored before a
+/// failure, as `ath11k_wmi_tlv_svc_rdy_parse` does: the target caps of a
+/// SERVICE_READY_EVENT TLV are pulled into `ab->target_caps` as the walk
+/// meets it, so a later short bitmap or bad TLV leaves them in place
+/// (and the bitmap uncopied). Linux only warns about the failure.
+pub fn decode_service_ready_partial(payload: &[u8]) -> (ServiceReady, Result<(), WmiError>) {
     let mut out = ServiceReady::default();
-    tlv_iter(payload, |t| {
+    let result = tlv_iter(payload, |t| {
         match t.tag {
             WMI_TAG_SERVICE_READY_EVENT => {
                 let v = t.value;
@@ -3859,8 +3938,8 @@ pub fn decode_service_ready(payload: &[u8]) -> Result<ServiceReady, WmiError> {
             _ => {}
         }
         Ok(())
-    })?;
-    Ok(out)
+    });
+    (out, result)
 }
 
 /// `ath11k_service_available_event` (`ath11k_wmi_tlv_services_parser`):
@@ -4125,8 +4204,11 @@ fn phy_map_len(mut map: u32) -> u32 {
     n
 }
 
-/// `ath11k_wmi_tlv_dma_ring_caps`.
-fn parse_dma_ring_caps(v: &[u8]) -> Result<Vec<DmaRingCap>, WmiError> {
+/// `ath11k_wmi_tlv_dma_ring_caps`. `already_processed` is
+/// `ab->num_db_cap != 0` (SERVICE_READY_EXT supplied the caps): Linux then
+/// returns "Already processed, so ignoring dma ring caps" after the TLV
+/// walk and before the module-id check, so an invalid id is not an error.
+fn parse_dma_ring_caps(v: &[u8], already_processed: bool) -> Result<Vec<DmaRingCap>, WmiError> {
     let mut caps = Vec::new();
     tlv_iter(v, |t| {
         if t.tag != WMI_TAG_DMA_RING_CAPABILITIES {
@@ -4136,7 +4218,7 @@ fn parse_dma_ring_caps(v: &[u8]) -> Result<Vec<DmaRingCap>, WmiError> {
         // without checking each element's length.
         need_len(t.value, 20, "dma ring cap: short element")?;
         let module_id = rd32(t.value, 4);
-        if module_id >= WMI_DIRECT_BUF_MAX {
+        if module_id >= WMI_DIRECT_BUF_MAX && !already_processed {
             return Err(WmiError::Invalid("dma ring cap: module id"));
         }
         let pdev = rd32(t.value, 0);
@@ -4466,7 +4548,7 @@ pub fn decode_service_ready_ext(
                 } else if !p.oem_dma_done {
                     p.oem_dma_done = true;
                 } else if !p.dma_done {
-                    p.out.dma_ring_caps = parse_dma_ring_caps(v)?;
+                    p.out.dma_ring_caps = parse_dma_ring_caps(v, false)?;
                     p.dma_done = true;
                 }
             }
@@ -4480,10 +4562,21 @@ pub fn decode_service_ready_ext(
 /// `ath11k_service_ready_ext2_event`: DMA ring caps from the first
 /// `ARRAY_STRUCT` (Linux ignores them if ext already delivered some).
 pub fn decode_service_ready_ext2(payload: &[u8]) -> Result<Vec<DmaRingCap>, WmiError> {
+    decode_service_ready_ext2_for(payload, false)
+}
+
+/// [`decode_service_ready_ext2`] when SERVICE_READY_EXT may already have
+/// supplied the DMA ring caps (`have_db_caps` = `ab->num_db_cap != 0`):
+/// the ignored EXT2 caps are not validated (`ath11k_wmi_tlv_dma_ring_caps`'s
+/// "Already processed" return precedes the module-id check).
+pub fn decode_service_ready_ext2_for(
+    payload: &[u8],
+    have_db_caps: bool,
+) -> Result<Vec<DmaRingCap>, WmiError> {
     let mut caps = None;
     tlv_iter(payload, |t| {
         if t.tag == WMI_TAG_ARRAY_STRUCT && caps.is_none() {
-            caps = Some(parse_dma_ring_caps(t.value)?);
+            caps = Some(parse_dma_ring_caps(t.value, have_db_caps)?);
         }
         Ok(())
     })?;
@@ -4989,18 +5082,23 @@ pub struct WowWakeup {
     pub data_len: u32,
 }
 
-/// Decode `ath11k_wmi_event_wow_wakeup_host`.  The event's optional byte
-/// array (page-fault data on some targets) is intentionally not retained:
-/// WCN6855's ath11k path only logs it and completes the wake transition.
+/// Decode `ath11k_wmi_event_wow_wakeup_host` (wmi.c).  The event's optional
+/// byte array (page-fault data on some targets) is intentionally not
+/// retained: WCN6855's ath11k path only logs it and completes the wake
+/// transition.  Linux completes `wakeup_completed` whenever the TLV walk
+/// succeeds: `ath11k_wmi_tlv_wow_wakeup_host_parse` copies WOW_EVENT_INFO
+/// when it is present and never fails, so a missing info TLV still wakes
+/// with the zeroed `wmi_wow_ev_arg`; words a short TLV lacks read as zero
+/// here.  Only a TLV framing error (`ath11k_wmi_tlv_iter` -EINVAL) is an
+/// error.
 pub fn decode_wow_wakeup(payload: &[u8]) -> Result<WowWakeup, WmiError> {
     let tb = TlvTable::parse(payload)?;
-    let v = tb.need(WMI_TAG_WOW_EVENT_INFO)?.value;
-    need_len(v, 16, "WoW wakeup: short event info")?;
+    let v = tb.get(WMI_TAG_WOW_EVENT_INFO).map_or(&[][..], |t| t.value);
     Ok(WowWakeup {
-        vdev_id: rd32(v, 0),
-        flags: rd32(v, 4),
-        reason: rd32(v, 8),
-        data_len: rd32(v, 12),
+        vdev_id: rd32z(v, 0),
+        flags: rd32z(v, 4),
+        reason: rd32z(v, 8),
+        data_len: rd32z(v, 12),
     })
 }
 
@@ -5117,6 +5215,69 @@ pub fn decode_pdev_temperature(payload: &[u8]) -> Result<PdevTemperature, WmiErr
     Ok(PdevTemperature {
         temp: rd32(v, 0) as i32,
         pdev_id: rd32(v, 4),
+    })
+}
+
+/// `WMI_CHAN_INFO_START_RESP` / `_END_RESP` (`cmd_flags`).
+pub const WMI_CHAN_INFO_START_RESP: u32 = 0;
+pub const WMI_CHAN_INFO_END_RESP: u32 = 1;
+
+/// The `struct wmi_chan_info_event` fields `ath11k_chan_info_event` uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChanInfo {
+    pub err_code: u32,
+    pub freq: u32,
+    pub cmd_flags: u32,
+    pub noise_floor: i32,
+    pub rx_clear_count: u32,
+    pub cycle_count: u32,
+    /// Non-zero overrides `ab->cc_freq_hz` (kHz-per-ms ticks ×1000).
+    pub mac_clk_mhz: u32,
+    pub vdev_id: u32,
+}
+
+/// `ath11k_pull_chan_info_ev` (wmi.c): `struct wmi_chan_info_event`
+/// {err_code, freq, cmd_flags, noise_floor, rx_clear_count, cycle_count,
+/// chan_tx_pwr_range, chan_tx_pwr_tp, rx_frame_count,
+/// my_bss_rx_cycle_count, rx_11b_mode_data_duration, tx_frame_cnt,
+/// mac_clk_mhz, vdev_id}; the policy min-len is its 56 bytes. A missing
+/// TLV is `-EPROTO` there.
+pub fn decode_chan_info(payload: &[u8]) -> Result<ChanInfo, WmiError> {
+    let tb = TlvTable::parse(payload)?;
+    let v = tb.need(WMI_TAG_CHAN_INFO_EVENT)?.value;
+    need_len(v, 56, "chan info: short TLV")?;
+    Ok(ChanInfo {
+        err_code: rd32(v, 0),
+        freq: rd32(v, 4),
+        cmd_flags: rd32(v, 8),
+        noise_floor: rd32(v, 12) as i32,
+        rx_clear_count: rd32(v, 16),
+        cycle_count: rd32(v, 20),
+        mac_clk_mhz: rd32(v, 48),
+        vdev_id: rd32(v, 52),
+    })
+}
+
+/// `struct wmi_pdev_ctl_failsafe_chk_event`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CtlFailsafeCheck {
+    pub pdev_id: u32,
+    /// Non-zero: the scanned frequency has no CTL (conformance test limit)
+    /// entry in the BDF and firmware caps TX power at 10 dBm.
+    pub ctl_failsafe_status: u32,
+}
+
+/// `ath11k_pdev_ctl_failsafe_check_event` (wmi.c:8316-8339). The TLV's
+/// policy min-len (`sizeof(struct wmi_pdev_ctl_failsafe_chk_event)` = 8)
+/// is applied by the TLV walk; a missing TLV is an error (Linux warns
+/// "failed to fetch pdev ctl failsafe check ev").
+pub fn decode_ctl_failsafe_check(payload: &[u8]) -> Result<CtlFailsafeCheck, WmiError> {
+    let tb = TlvTable::parse(payload)?;
+    let v = tb.need(WMI_TAG_PDEV_CTL_FAILSAFE_CHECK_EVENT)?.value;
+    need_len(v, 8, "pdev ctl failsafe check: short TLV")?;
+    Ok(CtlFailsafeCheck {
+        pdev_id: rd32(v, 0),
+        ctl_failsafe_status: rd32(v, 4),
     })
 }
 
@@ -5361,6 +5522,8 @@ pub enum WmiEvent<'a> {
     MgmtTxCompl(MgmtTxCompl),
     Roam(RoamEvent),
     PdevTemperature(PdevTemperature),
+    CtlFailsafeCheck(CtlFailsafeCheck),
+    ChanInfo(ChanInfo),
     PdevBssChanInfo(PdevBssChanInfo),
     DfsRadarDetected(DfsRadarDetected),
     ObssColorCollision(ObssColorCollisionEvent),
@@ -5398,6 +5561,10 @@ pub fn decode_event(frame: &[u8]) -> Result<WmiEvent<'_>, WmiError> {
         WMI_MGMT_TX_COMPLETION_EVENTID => WmiEvent::MgmtTxCompl(decode_mgmt_tx_compl(p)?),
         WMI_ROAM_EVENTID => WmiEvent::Roam(decode_roam(p)?),
         WMI_PDEV_TEMPERATURE_EVENTID => WmiEvent::PdevTemperature(decode_pdev_temperature(p)?),
+        WMI_PDEV_CTL_FAILSAFE_CHECK_EVENTID => {
+            WmiEvent::CtlFailsafeCheck(decode_ctl_failsafe_check(p)?)
+        }
+        WMI_CHAN_INFO_EVENTID => WmiEvent::ChanInfo(decode_chan_info(p)?),
         WMI_PDEV_BSS_CHAN_INFO_EVENTID => WmiEvent::PdevBssChanInfo(decode_pdev_bss_chan_info(p)?),
         WMI_PDEV_DFS_RADAR_DETECTION_EVENTID => {
             WmiEvent::DfsRadarDetected(decode_dfs_radar_detected(p)?)

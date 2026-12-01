@@ -11,7 +11,6 @@
 23960 narf_drivers_wireless_rtw::rtw89::efuse_be::BeFactory::read
 23224 <narf_drivers_gpu::out_of_line::OutOfLine<F> as core::future::future::Future>::poll
 23208 narf_drivers_wireless_iwlwifi::iwlwifi::bootstrap::Owner::start::{{closure}}
-21944 narf_drivers_wireless_ath11k::ath11k::pci::probe
 19880 narf_drivers_wireless_rtw::rtw89::bootstrap::Bootstrap::generation::{{closure}}
 19864 narf_drivers_wireless_ath10k::ath10k::pci::probe
 19560 narf_drivers_wireless_ath10k::ath10k::pci::queue_recovery::{{closure}}

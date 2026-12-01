@@ -887,6 +887,22 @@ pub enum RegUpdate {
     Unchanged,
 }
 
+/// Whether `ath11k_reg_handle_chan_list(ab, info, IEEE80211_REG_UNSET_AP)`
+/// on a pdev without regulatory state builds `ab->default_regd` from
+/// `info` (reg.c:874-980): `REG_SET_CC_STATUS_PASS`, a phy the host has
+/// a pdev for, and rules `ath11k_reg_build_regd` accepts. Linux handles
+/// each start-up event on arrival, so the first such event is the
+/// default `ath11k_mac_register` applies; the core keeps exactly that one.
+pub fn is_default_regd_source(info: &RegInfo, num_radios: u32, single_pdev_rxdma: u32) -> bool {
+    RegState::default().handle_chan_list(
+        info,
+        true,
+        VdevKind::NotSta,
+        num_radios,
+        single_pdev_rxdma,
+    ) == Ok(RegUpdate::Default)
+}
+
 /// Per-pdev regulatory state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RegState {
@@ -960,7 +976,8 @@ impl RegState {
         }
     }
 
-    /// `ath11k_regd_update`: the regdomain handed to cfg80211.
+    /// `ath11k_regd_update`: the regdomain handed to cfg80211 (the
+    /// latest `new_regd`, else `default_regd`, else the world regd).
     pub fn current(&self) -> Regd {
         self.new_regd
             .clone()

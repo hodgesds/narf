@@ -72,6 +72,7 @@ pub mod iface;
 #[cfg(feature = "module")]
 pub mod iface_module;
 pub mod ipq8074;
+pub mod ko_policy;
 pub mod mac;
 pub mod mac_frame;
 pub mod mac_peer;
@@ -143,6 +144,8 @@ pub mod hal_tests;
 pub mod htt_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 pub mod integration_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+pub mod ko_policy_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 pub mod mac_tests;
 #[cfg(any(test, feature = "kernel-test"))]

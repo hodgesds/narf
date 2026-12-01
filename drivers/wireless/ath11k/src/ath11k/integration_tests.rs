@@ -457,6 +457,12 @@ struct DevState {
     rx_attn1: u32,
     /// `rx_msdu_start.info3` of every modelled AP MSDU.
     rx_rate_info: u32,
+    /// `rx_attention.info2` decrypt status of every modelled AP MSDU
+    /// (`enum rx_desc_decrypt_status_code`; 0 = OK, the default).
+    rx_decrypt_status: u32,
+    /// The AP sends its MSDUs Protected: `hdr_status` holds the received
+    /// header with Protected set and a CCMP header (Key ID 0).
+    rx_protected: bool,
     /// How the device releases transmitted MSDUs on WBM2SW0.
     tx_rel: TxRel,
     /// WBM `hal_tx_rate_stats.info0` written for each TQM completion.
@@ -464,6 +470,9 @@ struct DevState {
     peers: Vec<(u32, [u8; 6], u16)>,
     /// Power cycles since the rig was built.
     boots: u32,
+    /// WOW_ENABLE commands endpoint zero answers with NACK_SUSPEND before
+    /// it sends SEND_SUSPEND_COMPLETE.
+    wow_nacks: u32,
 }
 
 struct Dev {
@@ -506,10 +515,13 @@ impl Dev {
                 mute_dp_irq: false,
                 rx_attn1: 0,
                 rx_rate_info: 2 << 8 | 1 << 24,
+                rx_decrypt_status: 0,
+                rx_protected: false,
                 tx_rel: TxRel::default(),
                 tx_rate_stats: 0x1234_5671,
                 peers: Vec::new(),
                 boots: 0,
+                wow_nacks: 0,
             }),
         })
     }
@@ -569,6 +581,20 @@ impl Dev {
                             .push_back((CTRL_DL, htc::target_frame(HTT_EID, &m, &[])));
                         st.peers.push((vdev, mac, AP_PEER_ID + vdev as u16 * 16));
                     }
+                }
+                wmi::WMI_WOW_ENABLE_CMDID => {
+                    // Endpoint zero's answer (`ath11k_htc_suspend_complete`):
+                    // HTC_MSG_NACK_SUSPEND or HTC_MSG_SEND_SUSPEND_COMPLETE.
+                    let id = if st.wow_nacks > 0 {
+                        st.wow_nacks -= 1;
+                        htc::msg_id::NACK_SUSPEND
+                    } else {
+                        htc::msg_id::SEND_SUSPEND_COMPLETE
+                    };
+                    st.fw.out.push_back((
+                        CTRL_DL,
+                        htc::target_frame(0, &(id as u32).to_le_bytes(), &[]),
+                    ));
                 }
                 wmi::WMI_PEER_DELETE_CMDID => {
                     let vdev = rd32(b, 4);
@@ -773,6 +799,13 @@ impl Dev {
             let mut d = good_rxd(msdu.len(), 1);
             d.attn1 = st.rx_attn1;
             d.rate_info = st.rx_rate_info;
+            d.decrypt_status = st.rx_decrypt_status;
+            // hdr_status: the received 802.11 header (+ IV when Protected).
+            d.hdr_status = msdu[..24].to_vec();
+            if st.rx_protected {
+                d.hdr_status[1] |= 0x40; // IEEE80211_FCTL_PROTECTED
+                d.hdr_status.extend_from_slice(&[1, 0, 0, 0x20, 0, 0, 0, 0]); // CCMP, PN 1
+            }
             let mut buf = if self.revision == HwRev::Qca6390Hw20 {
                 qca_rx_desc_bytes(&d)
             } else {
@@ -899,6 +932,11 @@ impl CeIrq for DevIrq {
 impl DpIrq for DevIrq {
     fn take_dp_pending(&self) -> u32 {
         core::mem::take(&mut self.0.st.borrow_mut().dp_pending)
+    }
+    /// NAPI kept the groups scheduled: pending again without the device
+    /// raising anything.
+    fn reschedule_dp(&self, mask: u32) {
+        self.0.st.borrow_mut().dp_pending |= mask;
     }
 }
 
@@ -1150,16 +1188,37 @@ fn up_down_caps(
 ) -> Result<Up, &'static str> {
     up_down_caps_for_rev(cfg, adjust, HwRev::Wcn6855Hw21)
 }
-// Keep by-value core/Rt reconstruction in this transient fixture frame.
-// Inlining it into both up_caps and a multi-radio HE test previously left
-// roughly27KiB reserved in each caller on the64KiB ARM64 boot stack.
 #[inline(never)]
 fn up_down_caps_for_rev(
     cfg: FwCfg,
     adjust: impl FnOnce(&mut super::mac::DeviceCaps),
     revision: HwRev,
 ) -> Result<Up, &'static str> {
-    let (mut core, mut hooks, dev) = rig_for_rev(script(), cfg, SIZES, revision);
+    up_down_caps_for_rev_sizes(cfg, adjust, revision, SIZES)
+}
+
+/// [`up`] with DP ring sizes `sizes` (e.g. REO / refill rings deep
+/// enough for more than one service pass of RX).
+fn up_sizes(cfg: FwCfg, sizes: DpRingSizes) -> Result<Up, &'static str> {
+    let u = up_down_caps_for_rev_sizes(cfg, |_| {}, HwRev::Wcn6855Hw21, sizes)?;
+    ensure!(narf_net::iface::set_link_state(u.name, true), "IFF_UP");
+    let (_, err, _, _) = latched(|| pump(&u, 1));
+    ensure!(err == 0, "mac start over the runtime");
+    LINK_SEEN.lock().clear();
+    Ok(u)
+}
+
+// Keep by-value core/Rt reconstruction in this transient fixture frame.
+// Inlining it into both up_caps and a multi-radio HE test previously left
+// roughly27KiB reserved in each caller on the64KiB ARM64 boot stack.
+#[inline(never)]
+fn up_down_caps_for_rev_sizes(
+    cfg: FwCfg,
+    adjust: impl FnOnce(&mut super::mac::DeviceCaps),
+    revision: HwRev,
+    sizes: DpRingSizes,
+) -> Result<Up, &'static str> {
+    let (mut core, mut hooks, dev) = rig_for_rev(script(), cfg, sizes, revision);
     let (r, err, _, stage) = bring_up(&mut core, &mut hooks);
     ensure!(r.is_ok() && err == 0, "bring-up with the DP");
     ensure!(
@@ -1833,6 +1892,133 @@ fn smoke_ath11k_int_dp_poll_fallback() -> TestResult {
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_dp_poll_fallback);
 
+/// The NAPI contract of `ath11k_pcic_ext_grp_napi_poll` (pcic.c:523-543):
+/// a poll that uses its whole budget leaves NAPI scheduled (no
+/// `napi_complete_done`, no `enable_irq`) and the group is polled again
+/// without a new interrupt; a poll under budget completes. With REO and
+/// refill rings deep enough (1024) for a backlog larger than one pass
+/// (`DP_MAX_ROUNDS` × `NAPI_BUDGET` = 512 MSDUs), the first pass ends at
+/// full budget and reschedules group 7 (REO2SW1); the second pass, with
+/// no device activity in between, drains the rest as a scheduled poll.
+/// A partial batch — fewer than a budget, or exactly one budget followed
+/// by an empty round — completes and reschedules nothing.
+fn smoke_ath11k_int_dp_napi_repoll() -> TestResult {
+    use super::runtime::{DP_MAX_ROUNDS, NAPI_BUDGET};
+    const RX_GRP: u32 = 1 << 7;
+    check(|| {
+        let deep = DpRingSizes {
+            reo_dst: 1024,
+            rxdma_buf: 1024,
+            ..SIZES
+        };
+        let u = up_sizes(wpa2_cfg(), deep)?;
+        connect(&u)?;
+        pump(&u, 2);
+        let pass = (DP_MAX_ROUNDS * NAPI_BUDGET) as usize;
+        // The device fills the rings once (one model step: MSI on group 7),
+        // then stays silent: every later poll is the runtime's own.
+        let backlog = |u: &Up, n: usize| {
+            let mut st = u.dev.st.borrow_mut();
+            for i in 0..n {
+                st.rx_queue
+                    .push_back(ipv4_frame(&OWN, &GW, 0, &(i as u16).to_be_bytes()));
+            }
+            drop(st);
+            u.dev.step();
+            let st = u.dev.st.borrow();
+            (st.rx_queue.is_empty(), st.dp_pending & RX_GRP != 0)
+        };
+        let one_pass = |u: &Up| {
+            let mut g = run!(u.shared.lock());
+            g.service();
+            for vdev in g.vdevs.iter_mut() {
+                vdev.link.data_rx.clear();
+            }
+            g.stats
+        };
+        let extra = 40usize;
+        ensure!(
+            backlog(&u, pass + extra) == (true, true),
+            "the whole backlog is on the REO ring, one interrupt raised"
+        );
+        let base = run!(u.shared.lock()).stats;
+        let s1 = one_pass(&u);
+        ensure!(
+            s1.rx_data == base.rx_data + pass as u32,
+            "first pass: DP_MAX_ROUNDS full budgets"
+        );
+        ensure!(
+            s1.dp_napi_resched == base.dp_napi_resched + 1
+                && u.dev.st.borrow().dp_pending & RX_GRP != 0,
+            "full budget to the end: group 7 stays scheduled (pending again)"
+        );
+        ensure!(
+            s1.dp_irqs[7] == base.dp_irqs[7] + 1,
+            "the first pass answered the interrupt"
+        );
+        let s2 = one_pass(&u);
+        ensure!(
+            s2.rx_data == s1.rx_data + extra as u32,
+            "the rest drained without a new interrupt"
+        );
+        ensure!(
+            s2.dp_irqs[7] == s1.dp_irqs[7] && s2.dp_polled_without_irq == s1.dp_polled_without_irq,
+            "the re-poll is a scheduled NAPI poll, not an interrupt or a fallback poll"
+        );
+        ensure!(
+            s2.dp_napi_resched == s1.dp_napi_resched && u.dev.st.borrow().dp_pending & RX_GRP == 0,
+            "under budget: NAPI completes, nothing rescheduled"
+        );
+        // Partial batches: fewer than one budget, and exactly one budget
+        // (its second round is empty).
+        for n in [extra, NAPI_BUDGET as usize] {
+            ensure!(backlog(&u, n) == (true, true), "batch on the ring");
+            let before = run!(u.shared.lock()).stats;
+            let after = one_pass(&u);
+            ensure!(
+                after.rx_data == before.rx_data + n as u32,
+                "batch delivered in one pass"
+            );
+            ensure!(
+                after.dp_napi_resched == before.dp_napi_resched
+                    && u.dev.st.borrow().dp_pending & RX_GRP == 0,
+                "partial batch: NAPI completes, no reschedule"
+            );
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_dp_napi_repoll);
+
+/// [`DpIrq::reschedule_dp`] on the real MSI source: the groups become
+/// pending (so the CE wait resolves at once) without counting a delivered
+/// interrupt, and nothing happens while ext interrupts are disabled — as
+/// no NAPI is scheduled in Linux then.
+fn smoke_ath11k_int_dp_napi_reschedule_msi() -> TestResult {
+    use super::ce::MsiCeIrq;
+    check(|| {
+        runtime::set_dp_irqs_enabled(true);
+        let _ = MsiCeIrq.take_dp_pending();
+        let fires = runtime::DP_MSI_FIRES.load(Ordering::Relaxed);
+        MsiCeIrq.reschedule_dp(1 << 7);
+        let pending = runtime::dp_irq_pending();
+        let taken = MsiCeIrq.take_dp_pending();
+        let fires_after = runtime::DP_MSI_FIRES.load(Ordering::Relaxed);
+        runtime::set_dp_irqs_enabled(false);
+        MsiCeIrq.reschedule_dp(1 << 7);
+        let pending_disabled = runtime::dp_irq_pending();
+        let _ = MsiCeIrq.take_dp_pending();
+        ensure!(pending && taken == 1 << 7, "rescheduled group pending");
+        ensure!(fires_after == fires, "not counted as a delivered interrupt");
+        ensure!(!pending_disabled, "ignored with ext interrupts disabled");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_dp_napi_reschedule_msi
+);
+
 /// Before the port opens only EAPOL passes; after a disconnect the
 /// carrier drops, the AP peer is unmapped and data is refused.
 fn smoke_ath11k_int_unauthorized_and_disconnect() -> TestResult {
@@ -1937,6 +2123,485 @@ fn smoke_ath11k_int_eapol_filter() -> TestResult {
     })
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_eapol_filter);
+
+/// `ath11k_dp_rx_deliver_msdu` looks the station up again with
+/// `ath11k_dp_rx_h_find_peer` (dp_rx.c:2208-2227, :2457): peer id when
+/// non-zero, else the MPDU's addr2. An MSDU from the WBM `DESC_ADDR_ZERO`
+/// path (a TID without a REO queue) carries no peer id: it reaches the
+/// stack when addr2 is the AP, is dropped without addr2 (mac80211 has no
+/// station for it), and is never attributed to a peer that owns id 0.
+fn smoke_ath11k_int_rx_err_path_peer_by_addr2() -> TestResult {
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        connect(&u)?;
+        let mut g = run!(u.shared.lock());
+        // Another peer on the station's vdev that owns id 0 (HTT PEER_MAP v1).
+        let m = [0x0000_0003u32, 0x0000_0002, 0x0000_cc00];
+        let mb: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
+        ensure!(
+            matches!(
+                g.dp.htt_t2h_msg_handler(&mb),
+                Ok(htt::HttT2h::PeerMap { peer_id: 0, .. })
+            ),
+            "peer 0 mapped"
+        );
+        let null_q = |addr2: Option<[u8; 6]>| dp_ring::RxMsdu {
+            frame: ipv4_frame(&OWN, &GW, 0, &[3, 1]),
+            peer_id: 0,
+            addr2,
+            // FromDS | Protected, addr1 = us.
+            hdr: dp_ring::RxHdr {
+                fc: 0x4208,
+                addr1: OWN,
+                seq_ctrl: 0,
+            },
+            is_first_msdu: true,
+            is_last_msdu: true,
+            decrypted: true,
+            from_err_path: true,
+            ..Default::default()
+        };
+        let before = g.stats;
+        let queued = g.vdev(0).unwrap().link.data_rx.len();
+        g.rx_msdu(null_q(Some(BSSID)));
+        ensure!(
+            g.stats.rx_data == before.rx_data + 1
+                && g.vdev(0).unwrap().link.data_rx.len() == queued + 1,
+            "addr2 = AP: delivered to the station's stack"
+        );
+        g.rx_msdu(null_q(None));
+        ensure!(
+            g.stats.rx_dropped_not_ours == before.rx_dropped_not_ours + 1
+                && g.stats.rx_data == before.rx_data + 1,
+            "no peer id, no addr2: no station, dropped (not peer 0's)"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_rx_err_path_peer_by_addr2
+);
+
+/// mac80211's protection gates on a WPA2 station once the 4-way and group
+/// handshakes installed the PTK and GTK, from RX descriptor to the stack.
+/// ath11k marks an MPDU `RX_FLAG_DECRYPTED` only for a keyed peer, no
+/// attention error and decrypt status OK (dp_rx.c:2265-2280);
+/// `ieee80211_rx_h_decrypt` drops a Protected frame without it (no
+/// software decryption here), `ieee80211_drop_unencrypted` drops unprotected
+/// data while `rx->key` exists — the AP's PTK for a unicast addr1, the GTK
+/// for a group addr1 — and `ieee80211_frame_allowed` lets EAPOL through
+/// whatever its protection (net/mac80211/rx.c:2005-2240, 2514-2533,
+/// 2695-2715).
+fn smoke_ath11k_int_rx_drop_unencrypted() -> TestResult {
+    use super::mac_frame as frame;
+    // enum rx_desc_decrypt_status_code (rx_desc.h:80-87).
+    const OK: u32 = 0;
+    const UNPROTECTED_FRAME: u32 = 1;
+    const KEY_INVALID: u32 = 3;
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        connect(&u)?;
+        let base = {
+            let g = run!(u.shared.lock());
+            ensure!(
+                g.vdev(0).unwrap().link.ptk && g.dp.group_rx_key_installed(AP_PEER_ID),
+                "PTK and GTK installed"
+            );
+            g.stats
+        };
+        RX_SEEN.lock().clear();
+        let send = |status: u32, protected: bool, f: Vec<u8>| {
+            let mut st = u.dev.st.borrow_mut();
+            st.rx_decrypt_status = status;
+            st.rx_protected = protected;
+            st.rx_queue.push_back(f);
+            drop(st);
+            pump(&u, 3);
+        };
+        // Protected and decrypted by the hardware: delivered.
+        let good = ipv4_frame(&OWN, &GW, 0, &[1]);
+        send(OK, true, good.clone());
+        ensure!(
+            *RX_SEEN.lock() == [good.clone()],
+            "decrypted data delivered"
+        );
+        // Plaintext under the AP's address, unicast (PTK) and broadcast
+        // (GTK): dropped, never reach the stack.
+        send(UNPROTECTED_FRAME, false, ipv4_frame(&OWN, &GW, 0, &[2]));
+        send(
+            UNPROTECTED_FRAME,
+            false,
+            ipv4_frame(&[0xff; 6], &GW, 0, &[3]),
+        );
+        // Protected, but the hardware did not decrypt it (no attention
+        // error bit, so the DP's DECRYPT drop does not apply): dropped.
+        send(KEY_INVALID, true, ipv4_frame(&OWN, &GW, 0, &[4]));
+        ensure!(
+            RX_SEEN.lock().len() == 1,
+            "only the decrypted frame delivered"
+        );
+        {
+            let g = run!(u.shared.lock());
+            ensure!(
+                g.stats.rx_dropped_unencrypted == base.rx_dropped_unencrypted + 2,
+                "plaintext unicast and group data dropped"
+            );
+            ensure!(
+                g.stats.rx_dropped_undecrypted == base.rx_dropped_undecrypted + 1,
+                "undecrypted Protected frame dropped"
+            );
+            ensure!(
+                g.stats.rx_data == base.rx_data + 1,
+                "one data frame accepted"
+            );
+        }
+        // Plaintext EAPOL to us after the handshake: allowed (control
+        // port exemption, as for the unprotected initial 4-way handshake).
+        send(
+            UNPROTECTED_FRAME,
+            false,
+            frame::eapol_eth(&OWN, &BSSID, &[0x02, 0x03, 0x00, 0x00]),
+        );
+        let g = run!(u.shared.lock());
+        ensure!(
+            g.stats.rx_eapol == base.rx_eapol + 1
+                && g.stats.rx_dropped_unencrypted == base.rx_dropped_unencrypted + 2,
+            "plaintext EAPOL reaches the supplicant"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_rx_drop_unencrypted
+);
+
+/// The same gates on a beaconing AP vdev (`rx_ap_msdu`): EAPOL from a
+/// client before its port opens and in plaintext after keys; EAPOL only to
+/// the AP's address or the PAE group address; unprotected data refused once
+/// the client's PTK or the AP's GTK is installed; Protected data the
+/// hardware did not decrypt refused (net/mac80211/rx.c:2005-2240,
+/// 2514-2533, 2695-2715).
+/// The AP vdev of the AP RX tests: vdev 1 beaconing as `TEST_AP` with
+/// `TEST_CLIENT` associated (runtime ops as the MAC layer issues them) and
+/// HTT-mapped as peer 7 (PEER_MAP v1).
+const TEST_AP: [u8; 6] = [0x02, 0, 0, 0, 0x01, 0x01];
+const TEST_CLIENT: [u8; 6] = [0x02, 0, 0, 0, 0, 0xdd];
+fn ap_vdev_with_client(u: &Up) -> R {
+    use super::runtime::SyncOp;
+    for op in [
+        SyncOp::VdevTxAttach {
+            vdev_id: 1,
+            addr: TEST_AP,
+            ap: true,
+        },
+        SyncOp::ApStarted {
+            vdev_id: 1,
+            bssid: TEST_AP,
+            privacy: true,
+        },
+        SyncOp::ApStationAdded {
+            vdev_id: 1,
+            addr: TEST_CLIENT,
+            wme: false,
+        },
+    ] {
+        u.shared.push_op(op);
+    }
+    let mut g = run!(u.shared.lock());
+    ensure!(g.vdev(1).is_some_and(|v| v.ap.is_some()), "AP vdev 1");
+    // ath11k_dp_update_vdev_search: an AP vdev searches ADDRX / DEFAULT.
+    ensure!(
+        g.vdev(1)
+            .and_then(|v| v.link.vif)
+            .is_some_and(|vif| vif.hal_addr_search_flags == dp_ring::HAL_TX_ADDRX_EN
+                && vif.search_type == dp_ring::HAL_TX_ADDR_SEARCH_DEFAULT),
+        "AP vif search flags"
+    );
+    let m = [0x0007_0103u32, 0x0000_0002, 0x0000_dd00];
+    let mb: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
+    ensure!(
+        matches!(
+            g.dp.htt_t2h_msg_handler(&mb),
+            Ok(htt::HttT2h::PeerMap { peer_id: 7, .. })
+        ),
+        "client mapped"
+    );
+    Ok(())
+}
+
+fn smoke_ath11k_int_ap_rx_drop_unencrypted() -> TestResult {
+    use super::dp_ring::{RxHdr, RxMsdu};
+    use super::mac_frame as frame;
+    const AP: [u8; 6] = TEST_AP;
+    const CLIENT: [u8; 6] = TEST_CLIENT;
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        ap_vdev_with_client(&u)?;
+        let mut g = run!(u.shared.lock());
+        // ToDS from the client: addr1 = the AP (BSSID).
+        let msdu = |frame: Vec<u8>, protected: bool, decrypted: bool| RxMsdu {
+            frame,
+            peer_id: 7,
+            addr2: Some(CLIENT),
+            hdr: RxHdr {
+                fc: 0x0108 | if protected { 0x4000 } else { 0 },
+                addr1: AP,
+                seq_ctrl: 0,
+            },
+            is_first_msdu: true,
+            is_last_msdu: true,
+            decrypted,
+            ..Default::default()
+        };
+        let eapol = |da: &[u8; 6]| frame::eapol_eth(da, &CLIENT, &[0x02, 0x03, 0x00, 0x00]);
+        let data = |b: u8| ipv4_frame(&GW, &CLIENT, 0, &[b]);
+        let base = g.stats;
+        // Before authorization: EAPOL to the AP and to the PAE group
+        // address pass; to another group address it is dropped; data is
+        // refused by port control.
+        g.rx_msdu(msdu(eapol(&AP), false, false));
+        g.rx_msdu(msdu(eapol(&super::runtime::PAE_GROUP_ADDR), false, false));
+        g.rx_msdu(msdu(eapol(&[0xff; 6]), false, false));
+        g.rx_msdu(msdu(data(1), false, false));
+        ensure!(
+            g.stats.rx_eapol == base.rx_eapol + 2
+                && g.stats.rx_dropped_eapol_da == base.rx_dropped_eapol_da + 1
+                && g.stats.rx_dropped_unauth == base.rx_dropped_unauth + 1,
+            "EAPOL to us / PAE group only; data needs the open port"
+        );
+        // Authorized, no key (an open AP): plaintext data is accepted.
+        g.vdevs[1].ap.as_mut().unwrap().peers[0].authorized = true;
+        g.rx_msdu(msdu(data(2), false, false));
+        ensure!(g.stats.rx_data == base.rx_data + 1, "no key: plaintext");
+        // GTK only: unicast plaintext is refused too (rx->key = GTK).
+        g.vdevs[1].ap.as_mut().unwrap().gtk_installed = true;
+        g.rx_msdu(msdu(data(3), false, false));
+        ensure!(
+            g.stats.rx_dropped_unencrypted == base.rx_dropped_unencrypted + 1,
+            "GTK: plaintext unicast dropped"
+        );
+        // PTK + GTK: plaintext data dropped, undecrypted Protected data
+        // dropped, decrypted data and plaintext EAPOL accepted.
+        g.vdevs[1].ap.as_mut().unwrap().peers[0].ptk = true;
+        let queued = g.vdev(1).unwrap().link.data_rx.len();
+        g.rx_msdu(msdu(data(4), false, false));
+        g.rx_msdu(msdu(data(5), true, false));
+        g.rx_msdu(msdu(data(6), true, true));
+        g.rx_msdu(msdu(eapol(&AP), false, false));
+        ensure!(
+            g.stats.rx_dropped_unencrypted == base.rx_dropped_unencrypted + 2
+                && g.stats.rx_dropped_undecrypted == base.rx_dropped_undecrypted + 1,
+            "plaintext and undecrypted data dropped after keys"
+        );
+        ensure!(
+            g.stats.rx_data == base.rx_data + 2
+                && g.stats.rx_eapol == base.rx_eapol + 3
+                && g.vdev(1).unwrap().link.data_rx.len() == queued + 2,
+            "decrypted data and plaintext EAPOL delivered"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_ap_rx_drop_unencrypted
+);
+
+/// mac80211's header rules for a station's data MSDU
+/// (`ieee80211_accept_frame`, net/mac80211/rx.c:4477-4496;
+/// `__ieee80211_data_to_8023`, rx.c:2625-2661;
+/// `ieee80211_data_to_8023_exthdr`, net/wireless/util.c:572-631):
+/// addr1 must be a group address or ours; ToDS alone is invalid; a
+/// four-address frame needs `use_4addr`, which in turn admits a
+/// three-address frame not to our address only as EAPOL; a FromDS group
+/// frame from our SA is our own echo.
+fn smoke_ath11k_int_rx_hdr_sanity() -> TestResult {
+    use super::dp_ring::{RxHdr, RxMsdu};
+    use super::mac_frame as frame;
+    const NODS: u16 = 0x0008;
+    const TODS: u16 = 0x0108;
+    const FROMDS: u16 = 0x0208;
+    const A4: u16 = 0x0308;
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        connect(&u)?;
+        let mut g = run!(u.shared.lock());
+        // Decrypted (Protected) MSDUs from the AP.
+        let msdu = |frame: Vec<u8>, fc: u16, addr1: [u8; 6]| RxMsdu {
+            frame,
+            peer_id: AP_PEER_ID,
+            addr2: Some(BSSID),
+            hdr: RxHdr {
+                fc: fc | 0x4000,
+                addr1,
+                seq_ctrl: 0,
+            },
+            is_first_msdu: true,
+            is_last_msdu: true,
+            decrypted: true,
+            ..Default::default()
+        };
+        let data = |da: &[u8; 6], b: u8| ipv4_frame(da, &GW, 0, &[b]);
+        let bridged = [0x02, 0x99, 0, 0, 0, 0x01];
+        let base = g.stats;
+        g.rx_msdu(msdu(data(&OWN, 1), FROMDS, OWN));
+        g.rx_msdu(msdu(data(&OWN, 2), NODS, OWN));
+        ensure!(
+            g.stats.rx_data == base.rx_data + 2,
+            "FromDS and no-DS frames to us delivered"
+        );
+        g.rx_msdu(msdu(data(&OWN, 3), TODS, OWN));
+        ensure!(
+            g.stats.rx_dropped_invalid_8023 == base.rx_dropped_invalid_8023 + 1,
+            "ToDS alone: RX_DROP_U_INVALID_8023"
+        );
+        g.rx_msdu(msdu(data(&OWN, 4), FROMDS, GW));
+        ensure!(
+            g.stats.rx_dropped_not_ours == base.rx_dropped_not_ours + 1,
+            "unicast addr1 not ours: not accepted"
+        );
+        g.rx_msdu(msdu(data(&bridged, 5), A4, OWN));
+        ensure!(
+            g.stats.rx_dropped_4addr == base.rx_dropped_4addr + 1,
+            "four-address frame without use_4addr"
+        );
+        g.rx_msdu(msdu(
+            ipv4_frame(&[0xff; 6], &OWN, 0, &[6]),
+            FROMDS,
+            [0xff; 6],
+        ));
+        ensure!(
+            g.stats.rx_dropped_echo == base.rx_dropped_echo + 1,
+            "FromDS group frame from our SA: echo"
+        );
+        ensure!(
+            g.stats.rx_data == base.rx_data + 2,
+            "none of those reached the stack"
+        );
+        // use_4addr (`sdata->u.mgd.use_4addr`).
+        g.vdevs[0].link.four_addr = true;
+        g.rx_msdu(msdu(data(&bridged, 7), A4, OWN));
+        ensure!(
+            g.stats.rx_data == base.rx_data + 3,
+            "four-address frame for a bridged DA delivered"
+        );
+        g.rx_msdu(msdu(data(&[0xff; 6], 8), FROMDS, [0xff; 6]));
+        ensure!(
+            g.stats.rx_dropped_not_port_control == base.rx_dropped_not_port_control + 1,
+            "three-address group data: RX_DROP_U_NOT_PORT_CONTROL"
+        );
+        let pae = super::runtime::PAE_GROUP_ADDR;
+        g.rx_msdu(msdu(
+            frame::eapol_eth(&pae, &BSSID, &[0x02, 0x03, 0x00, 0x00]),
+            FROMDS,
+            pae,
+        ));
+        ensure!(
+            g.stats.rx_eapol == base.rx_eapol + 1,
+            "three-address EAPOL still the control port"
+        );
+        g.rx_msdu(msdu(data(&OWN, 9), FROMDS, OWN));
+        ensure!(
+            g.stats.rx_data == base.rx_data + 4,
+            "three-address frame to our address delivered"
+        );
+        g.vdevs[0].link.four_addr = false;
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_rx_hdr_sanity);
+
+/// The AP side of the same rules (`ieee80211_rx_h_data`, rx.c:3279-3288;
+/// `ieee80211_accept_frame` / `ieee80211_data_to_8023_exthdr` for an AP):
+/// a four-address frame is `RX_DROP_U_UNEXPECTED_4ADDR`; client data is
+/// ToDS to our BSSID.
+fn smoke_ath11k_int_ap_rx_hdr_sanity() -> TestResult {
+    use super::dp_ring::{RxHdr, RxMsdu};
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        ap_vdev_with_client(&u)?;
+        let mut g = run!(u.shared.lock());
+        g.vdevs[1].ap.as_mut().unwrap().peers[0].authorized = true;
+        let msdu = |fc: u16, addr1: [u8; 6], b: u8| RxMsdu {
+            frame: ipv4_frame(&GW, &TEST_CLIENT, 0, &[b]),
+            peer_id: 7,
+            addr2: Some(TEST_CLIENT),
+            hdr: RxHdr {
+                fc,
+                addr1,
+                seq_ctrl: 0,
+            },
+            is_first_msdu: true,
+            is_last_msdu: true,
+            ..Default::default()
+        };
+        let base = g.stats;
+        g.rx_msdu(msdu(0x0108, TEST_AP, 1));
+        g.rx_msdu(msdu(0x0108, [0xff; 6], 2));
+        ensure!(
+            g.stats.rx_data == base.rx_data + 2,
+            "ToDS to our BSSID / broadcast delivered"
+        );
+        g.rx_msdu(msdu(0x0308, TEST_AP, 3));
+        g.rx_msdu(msdu(0x0208, TEST_AP, 4));
+        g.rx_msdu(msdu(0x0008, TEST_AP, 5));
+        g.rx_msdu(msdu(0x0108, GW, 6));
+        ensure!(
+            g.stats.rx_dropped_4addr == base.rx_dropped_4addr + 1
+                && g.stats.rx_dropped_invalid_8023 == base.rx_dropped_invalid_8023 + 2
+                && g.stats.rx_dropped_not_ours == base.rx_dropped_not_ours + 1
+                && g.stats.rx_data == base.rx_data + 2,
+            "four-address, FromDS / no-DS and foreign-BSSID frames dropped"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_ap_rx_hdr_sanity);
+
+/// `ieee80211_drop_unencrypted`'s `rx->key` (net/mac80211/rx.c:2068-2075,
+/// 2112-2142) and `ieee80211_rx_h_decrypt`'s drop, as a truth table: the
+/// PTK protects unicast addr1 only, a GTK every unprotected data frame;
+/// decrypted frames always pass; Protected frames pass only decrypted.
+fn smoke_ath11k_int_rx_key_gate_table() -> TestResult {
+    use super::dp_ring::RxHdr;
+    use super::runtime::{rx_undecrypted, rx_unencrypted_with_key};
+    let uni = RxHdr {
+        fc: 0x0208,
+        addr1: OWN,
+        seq_ctrl: 0,
+    };
+    let grp = RxHdr {
+        addr1: [0xff; 6],
+        ..uni
+    };
+    let prot = RxHdr { fc: 0x4208, ..uni };
+    // (hdr, decrypted, ptk, gtk) → dropped as unencrypted.
+    let cases = [
+        (uni, false, false, false, false),
+        (uni, false, true, false, true),
+        (uni, false, false, true, true),
+        (grp, false, true, false, false),
+        (grp, false, false, true, true),
+        (uni, true, true, true, false),
+        (grp, true, true, true, false),
+        (prot, false, true, true, false),
+    ];
+    for (h, decrypted, ptk, gtk, want) in cases {
+        if rx_unencrypted_with_key(&h, decrypted, ptk, gtk) != want {
+            return TestResult::Fail("drop_unencrypted truth table");
+        }
+    }
+    if !rx_undecrypted(&prot, false) || rx_undecrypted(&prot, true) || rx_undecrypted(&uni, false) {
+        return TestResult::Fail("rx_h_decrypt: Protected frames need RX_FLAG_DECRYPTED");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_rx_key_gate_table
+);
 
 /// The AP's Group Key message 1/2 (hostapd field order: RSN descriptor,
 /// Key Info `ki`, replay counter `rc`, Key RSC, the GTK KDE for `idx`
@@ -2398,8 +3063,10 @@ kernel_test_in!(
     smoke_ath11k_int_back_frames_golden
 );
 
-/// PEER_STA_KICKOUT for the AP: the runtime loop's mac housekeeping
-/// tears the link down and drops the carrier.
+/// PEER_STA_KICKOUT for the AP is a CQM packet-loss report only
+/// (`ieee80211_report_low_ack`): the runtime loop keeps the link. A beacon
+/// miss whose AP probe goes unacknowledged is the link loss that tears the
+/// link down and drops the carrier.
 fn smoke_ath11k_int_link_loss() -> TestResult {
     check(|| {
         let u = up(wpa2_cfg())?;
@@ -2412,8 +3079,36 @@ fn smoke_ath11k_int_link_loss() -> TestResult {
             wmi::WMI_PEER_STA_KICKOUT_EVENTID,
             &[tlv(wmi::WMI_TAG_PEER_STA_KICKOUT_EVENT, &le(&w))],
         ));
-        let (_, err, _, stage) = latched(|| pump(&u, 5));
-        ensure!(err == super::mac::step::LINK_KICKOUT, "kickout latched");
+        let (_, err, _, _) = latched(|| pump(&u, 5));
+        ensure!(err == 0, "kickout latches no link-loss step");
+        ensure!(u.netdev.link_up(), "carrier stays on after a kickout");
+        ensure!(*LINK_SEEN.lock() == [true], "no carrier-off event");
+        ensure!(DISC_SEEN.lock().is_empty(), "no disconnect reported");
+        ensure!(
+            u.netdev.stats.link_losses.load(Ordering::Relaxed) == 0,
+            "no link loss"
+        );
+        ensure!(!run!(u.shared.lock()).dp.peers.is_empty(), "AP peer kept");
+
+        // Beacon miss with the AP gone (TQM drops the probes).
+        u.dev.st.borrow_mut().tx_rel = TxRel::Tqm {
+            reason: super::dp_ring::tqm::CMD_REMOVE_TX,
+            peer: AP_PEER_ID as u32,
+            tries: 1,
+        };
+        let mut roam = Vec::new();
+        for v in [0u32, super::mac::WMI_ROAM_REASON_BEACON_MISS, 0] {
+            roam.extend_from_slice(&v.to_le_bytes());
+        }
+        u.dev.st.borrow_mut().world.events.push_back(wmi_event(
+            wmi::WMI_ROAM_EVENTID,
+            &[tlv(wmi::WMI_TAG_ROAM_EVENT, &roam)],
+        ));
+        let (_, err, _, stage) = latched(|| pump(&u, 400));
+        ensure!(
+            err == super::mac::step::LINK_BEACON_LOSS,
+            "beacon loss latched"
+        );
         ensure!(
             stage == narf_memory::diag::WifiStage::Scan,
             "stage back to scan"
@@ -2508,9 +3203,10 @@ fn smoke_ath11k_int_disconnect_reason() -> TestResult {
             "deauth to another DA ignored"
         );
 
-        // Beacon loss: WMI_ROAM BEACON_MISS, no beacon for 3 s, and the AP
-        // is gone: the directed Null probes of ieee80211_mgd_probe_ap go
-        // unacknowledged (an ACK would keep the connection).
+        // Beacon loss: WMI_ROAM BEACON_MISS and the AP is gone: the directed
+        // Null probes ieee80211_mgd_probe_ap sends at once go unacknowledged,
+        // so ieee80211_sta_connection_lost(.., 4, tx = false) disconnects
+        // without waiting for ath11k's 3 s connection_loss_work.
         u.dev.st.borrow_mut().tx_rel = TxRel::Tqm {
             reason: super::dp_ring::tqm::CMD_REMOVE_TX,
             peer: AP_PEER_ID as u32,
@@ -2541,8 +3237,8 @@ fn smoke_ath11k_int_disconnect_reason() -> TestResult {
                 .world
                 .mgmt
                 .last()
-                .is_some_and(|f| f[0] == 0xc0 && f[24..26] == [4, 0]),
-            "Deauthentication reason 4 sent"
+                .is_some_and(|f| f[0] != 0xc0),
+            "no Deauthentication after a failed AP probe (tx = false)"
         );
         Ok(())
     })
@@ -4215,15 +4911,58 @@ fn htt_types(u: &Up) -> Vec<u8> {
     u.dev.st.borrow().htt_h2t.iter().map(|m| m[0]).collect()
 }
 
+fn wmi_install_keys(u: &Up) -> usize {
+    u.dev
+        .st
+        .borrow()
+        .wmi
+        .iter()
+        .filter(|c| c.cmd_id == wmi::WMI_VDEV_INSTALL_KEY_CMDID)
+        .count()
+}
+
+/// [`up`] on a MAC built without `support_fw_mac_sequence` (the AP-class
+/// parts' `ath11k_hw_params`: ipq8074, ipq6018, qcn9074, ipq5018), over
+/// the same composed WCN6855 device model.
+fn up_without_fw_mac_sequence(cfg: FwCfg) -> Result<Up, &'static str> {
+    let u = up_down(cfg)?;
+    let (caps, reg) = {
+        let rt = run!(u.shared.lock());
+        (
+            rt.device_caps().map_err(|_| "device caps")?,
+            rt.core.reg_info.clone(),
+        )
+    };
+    let mut mac_cfg = MacConfig::wcn6855();
+    mac_cfg.support_fw_mac_sequence = false;
+    *run!(u.netdev.mac.lock()) = Mac::new(
+        Port(u.shared.clone(), 0, 0),
+        Port(u.shared.clone(), 0, 0),
+        caps,
+        mac_cfg,
+        reg.as_deref(),
+    );
+    ensure!(narf_net::iface::set_link_state(u.name, true), "IFF_UP");
+    let (_, err, _, _) = latched(|| pump(&u, 1));
+    ensure!(err == 0, "mac start over the runtime");
+    LINK_SEEN.lock().clear();
+    Ok(u)
+}
+
 /// The whole crash → recover → reconnected path on the composed fake:
 /// MHI RDDM (`ath11k_mhi_op_status_cb` → `reset_work`) while connected
 /// with WPA2; `ath11k_core_reset` (CRASH_FLUSH, pre-reconfigure, power
 /// cycle of the device model, QMI to FW_INIT_DONE), `restart_work` →
 /// `ath11k_core_reconfigure_on_crash` (DP / CE / HAL torn down after the
 /// reset, QMI firmware start, CE / HTC / WMI / DP again), the mac layer
-/// restarted and the station replayed in place as `ieee80211_reconfig`
-/// does (keys re-enabled, no new 4-way handshake, the carrier never
-/// dropped), then data through the new rings.
+/// restarted and the station replayed as `ieee80211_reconfig` does (keys
+/// re-enabled). WCN6855 has `support_fw_mac_sequence` (core.c:571): the
+/// restarted firmware began its 802.11 sequence numbers and TX PN again,
+/// so `ath11k_mac_op_reconfig_complete` (mac.c:9284-9289) →
+/// `ieee80211_hw_restart_disconnect` → `ieee80211_sta_restart` drops the
+/// association (Deauthentication reason 1, a locally generated
+/// DISCONNECT) and the in-kernel SME associates again with a new 4-way
+/// handshake; then data through the new rings.
 fn smoke_ath11k_int_crash_recover_reconnect() -> TestResult {
     check(|| {
         let mut u = up(wpa2_cfg())?;
@@ -4231,17 +4970,12 @@ fn smoke_ath11k_int_crash_recover_reconnect() -> TestResult {
         ensure!(u.netdev.link_up(), "connected before the crash");
         let rings = run!(u.shared.lock()).core.hif.ce.hal.srng_ids();
         let htt_before = htt_types(&u);
-        let install_keys = |u: &Up| {
-            u.dev
-                .st
-                .borrow()
-                .wmi
-                .iter()
-                .filter(|c| c.cmd_id == wmi::WMI_VDEV_INSTALL_KEY_CMDID)
-                .count()
+        ensure!(wmi_install_keys(&u) == 2, "PTK + GTK from the 4-way");
+        u.dev.st.borrow_mut().world.ap.m4_ok = false;
+        let (wmi_before, mgmt_before) = {
+            let st = u.dev.st.borrow();
+            (st.wmi.len(), st.world.mgmt.len())
         };
-        ensure!(install_keys(&u) == 2, "PTK + GTK from the 4-way");
-        let m4_before = u.dev.st.borrow().world.ap.m4_ok;
         LINK_SEEN.lock().clear();
         DISC_SEEN.lock().clear();
         crash(&u, FwNotice::Reset(MhiNotify::EeRddm));
@@ -4286,25 +5020,50 @@ fn smoke_ath11k_int_crash_recover_reconnect() -> TestResult {
                 && htt[htt_before.len()..].starts_with(&[0x0, 0xb, 0xb, 0xb, 0xb, 0xb, 0xb, 0xb]),
             "VERSION_REQ + 7 SRING_SETUP after the reset"
         );
-        // ieee80211_reconfig keeps the association: no carrier change and
-        // no DISCONNECT for a station it can replay.
-        ensure!(LINK_SEEN.lock().is_empty(), "carrier stays on");
-        ensure!(DISC_SEEN.lock().is_empty(), "no disconnect reported");
+        {
+            let st = u.dev.st.borrow();
+            let after = &st.wmi[wmi_before..];
+            // ieee80211_reconfig re-enables the PTK and GTK before
+            // drv_reconfig_complete; the Deauthentication is the first
+            // management frame after the reset.
+            let deauth_at = after
+                .iter()
+                .position(|c| c.cmd_id == wmi::WMI_MGMT_TX_SEND_CMDID)
+                .ok_or("no management frame after the reset")?;
+            ensure!(
+                after[..deauth_at]
+                    .iter()
+                    .filter(|c| c.cmd_id == wmi::WMI_VDEV_INSTALL_KEY_CMDID)
+                    .count()
+                    == 2,
+                "PTK + GTK re-enabled before the restart disconnect"
+            );
+            // ieee80211_sta_connection_lost(WLAN_REASON_UNSPECIFIED, tx).
+            ensure!(
+                st.world.mgmt.get(mgmt_before)
+                    == Some(&super::mac_frame::build_deauth(&OWN, &BSSID, 1)),
+                "Deauthentication reason 1 to the AP"
+            );
+            ensure!(st.world.ap.m4_ok, "a new 4-way handshake");
+        }
+        // cfg80211: carrier off + a locally generated DISCONNECT with
+        // reason 1, then carrier on for the new association.
+        ensure!(
+            *DISC_SEEN.lock() == [(1, false)],
+            "locally generated disconnect, reason 1"
+        );
+        ensure!(
+            *LINK_SEEN.lock() == [false, true],
+            "carrier off, then on again"
+        );
         ensure!(
             u.netdev.link_up() && u.netdev.connected_bssid() == Some(BSSID),
-            "still associated to the AP"
+            "associated to the AP again"
         );
         ensure!(
             u.netdev.stats.recovered.load(Ordering::Relaxed) == 1
-                && u.netdev.stats.reconnects.load(Ordering::Relaxed) == 0,
-            "netdev counters: recovered, no reconnect"
-        );
-        // ieee80211_reenable_keys: the same PTK and GTK installed again,
-        // with no new handshake.
-        ensure!(install_keys(&u) == 4, "PTK + GTK re-enabled");
-        ensure!(
-            u.dev.st.borrow().world.ap.m4_ok == m4_before,
-            "no new 4-way handshake"
+                && u.netdev.stats.reconnects.load(Ordering::Relaxed) == 1,
+            "netdev counters: recovered, reconnected"
         );
         // Data through the rebuilt DP rings.
         let before = u.dev.st.borrow().tcl_tx.len();
@@ -4331,6 +5090,53 @@ fn smoke_ath11k_int_crash_recover_reconnect() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_int_crash_recover_reconnect
+);
+
+/// The same crash on a MAC without `support_fw_mac_sequence` (Linux
+/// `ath11k_mac_op_reconfig_complete` skips `ieee80211_hw_restart_disconnect`
+/// there): `ieee80211_reconfig` keeps the association, so the station is
+/// replayed in place (the same PTK and GTK re-enabled, no new handshake),
+/// the carrier never drops and no DISCONNECT is reported.
+fn smoke_ath11k_int_crash_recover_replay_without_fw_mac_sequence() -> TestResult {
+    check(|| {
+        let u = up_without_fw_mac_sequence(wpa2_cfg())?;
+        connect(&u)?;
+        ensure!(wmi_install_keys(&u) == 2, "PTK + GTK from the 4-way");
+        let m4_before = u.dev.st.borrow().world.ap.m4_ok;
+        let mgmt_before = u.dev.st.borrow().world.mgmt.len();
+        LINK_SEEN.lock().clear();
+        DISC_SEEN.lock().clear();
+        crash(&u, FwNotice::Reset(MhiNotify::EeRddm));
+        let (_, err, _, stage) = latched(|| pump(&u, 1));
+        ensure!(err == 0, "nothing latched");
+        ensure!(
+            stage == narf_memory::diag::WifiStage::Connected,
+            "stage back to connected"
+        );
+        ensure!(LINK_SEEN.lock().is_empty(), "carrier stays on");
+        ensure!(DISC_SEEN.lock().is_empty(), "no disconnect reported");
+        ensure!(
+            u.netdev.link_up() && u.netdev.connected_bssid() == Some(BSSID),
+            "still associated to the AP"
+        );
+        ensure!(
+            u.netdev.stats.recovered.load(Ordering::Relaxed) == 1
+                && u.netdev.stats.reconnects.load(Ordering::Relaxed) == 0,
+            "netdev counters: recovered, no reconnect"
+        );
+        // ieee80211_reenable_keys: the same PTK and GTK installed again.
+        ensure!(wmi_install_keys(&u) == 4, "PTK + GTK re-enabled");
+        ensure!(
+            u.dev.st.borrow().world.ap.m4_ok == m4_before
+                && u.dev.st.borrow().world.mgmt.len() == mgmt_before,
+            "no Deauthentication, no new association"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_crash_recover_replay_without_fw_mac_sequence
 );
 
 /// Between the crash report and the recovery (CRASH_FLUSH): WMI sends
@@ -4643,13 +5449,30 @@ fn smoke_ath11k_pmf_rsn_selection() -> TestResult {
             sec::select_rsn(&parse(&bad), 0x0411, &psk) == Err(refuse::PMF),
             "MFPR without MFPC"
         );
-        // A BIP-GMAC-256 AP that requires PMF: no common BIP.
+        // A BIP-GMAC-256 AP that requires PMF: wpas_set_mgmt_group_cipher
+        // takes it (ath11k advertises all four BIP suites and does them in
+        // software; this case was refused while NARF had CMAC-128 only).
         let mut gmac = AP_RSNE_PMF;
         gmac[24] = 0xCC;
         gmac[31] = 0x0C;
+        let (g, _) = sec::select_rsn(&parse(&gmac), 0x0411, &psk)
+            .unwrap()
+            .unwrap();
         ensure!(
-            sec::select_rsn(&parse(&gmac), 0x0411, &psk) == Err(refuse::PMF),
-            "no BIP-CMAC-128"
+            g.mfp && g.mgmt_group == Some(narf_crypto::bip::Cipher::Gmac256),
+            "BIP-GMAC-256 negotiated"
+        );
+        ensure!(
+            sec::sta_rsn_ie(&g, true).ends_with(&[0x00, 0x0F, 0xAC, 0x0C]),
+            "our RSNE names BIP-GMAC-256"
+        );
+        // A group management suite that is no BIP (00-0F-AC:5, WEP-104)
+        // with PMF required: no common BIP.
+        let mut wep = gmac;
+        wep[31] = 0x05;
+        ensure!(
+            sec::select_rsn(&parse(&wep), 0x0411, &psk) == Err(refuse::PMF),
+            "no usable BIP"
         );
         // SAE asked of a PSK-only AP.
         ensure!(
@@ -5485,6 +6308,182 @@ fn smoke_ath11k_int_he_connect() -> TestResult {
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_he_connect);
 
+/// RX Block Ack with an HE AP (`__ieee80211_start_rx_ba_session`,
+/// net/mac80211/agg-rx.c:295-352, and `ieee80211_send_addba_resp` /
+/// `ieee80211_add_addbaext`, agg-rx.c:175-268): `max_buf_size` is
+/// `IEEE80211_MAX_AMPDU_BUF_HE` (256), so a 256-MPDU window is accepted
+/// and programmed, 257 is `INVALID_QOS_PARAM`, window 0 means 256; every
+/// response to an HE peer carries the ADDBA Extension element (159, 1,
+/// No-Fragmentation masked by a non-zero request octet).
+fn smoke_ath11k_int_rx_ba_session_he() -> TestResult {
+    use super::mac_tests::mgmt_rx_event;
+    check(|| {
+        let mut b = beacon_sec(&BSSID, SSID, 6, None);
+        b.extend_from_slice(&AP_HE_CAP);
+        b.extend_from_slice(&AP_HE_OPER);
+        let mut extra = AP_HE_CAP.to_vec();
+        extra.extend_from_slice(&AP_HE_OPER);
+        let cfg = FwCfg {
+            beacons: vec![(6, 50, b)],
+            assoc_extra: extra,
+            ..FwCfg::default()
+        };
+        let u = up_caps(cfg, |c| {
+            he_band_cap(&mut c.pdev.band_2g);
+            c.pdev.band_2g.ht_cap_info = 0x185F;
+            c.pdev.tx_chain_mask = 3;
+            c.pdev.rx_chain_mask = 3;
+            c.pdev.tx_chain_mask_shift = 0;
+        })?;
+        scan6(&u)?;
+        let req = AssociateRequest {
+            bssid: BSSID,
+            ssid: SSID.to_vec(),
+            frequency_mhz: 2437,
+            channel: 6,
+            security: SecurityConfig::Open,
+            ie: Vec::new(),
+        };
+        let (r, err, _, _) = latched(|| run!(u.netdev.associate(req)));
+        ensure!(r.is_ok() && err == 0, "HE associate");
+        ensure!(
+            run!(u.netdev.mac.lock())
+                .link()
+                .is_some_and(|l| l.he.as_ref().is_some_and(|h| h.cap.has_he)),
+            "HE association"
+        );
+        let rx = |f: Vec<u8>| {
+            u.dev
+                .st
+                .borrow_mut()
+                .world
+                .events
+                .push_back(mgmt_rx_event(6, 60, 2437, 0, &f));
+            pump(&u, 3);
+        };
+        // The last ADDBA Response sent, and the golden for it (its own
+        // sequence control) with the HE ADDBA Extension appended.
+        let last_resp = || -> Result<Vec<u8>, &'static str> {
+            u.dev
+                .st
+                .borrow()
+                .world
+                .mgmt
+                .iter()
+                .rev()
+                .find(|f| f.len() > 25 && f[0] == 0xd0 && f[24] == 3 && f[25] == 1)
+                .cloned()
+                .ok_or("ADDBA Response")
+        };
+        let golden = |resp: &[u8], token, status, tid, buf, ext: u8| {
+            let seq = u16::from_le_bytes([resp[22], resp[23]]);
+            let mut g = addba_resp_golden(seq, token, status, tid, buf, 0);
+            g.extend_from_slice(&[159, 1, ext]);
+            g
+        };
+        let w0 = u.dev.st.borrow().wmi.len();
+        rx(addba_req(1, 1, 0, 256, 0, 0x10));
+        let resp = last_resp()?;
+        ensure!(
+            resp == golden(&resp, 1, 0, 0, 256, 1),
+            "window 256 accepted; ADDBA Extension No-Fragmentation"
+        );
+        let pa0 = {
+            let g = run!(u.shared.lock());
+            let t = &g.dp.peer_rx.peer(0, &BSSID).ok_or("AP rx peer")?.rx_tid[0];
+            ensure!(t.ba_win_sz == 256, "TID 0 REO queue at window 256");
+            t.paddr
+        };
+        let want = wmi::peer_rx_reorder_queue_setup_cmd(0, &BSSID, pa0, 0, 1, 256);
+        ensure!(
+            u.dev.st.borrow().wmi[w0..]
+                .iter()
+                .any(|c| c.cmd_id == wmi::WMI_PEER_REORDER_QUEUE_SETUP_CMDID && *c == want),
+            "REORDER_QUEUE_SETUP tid 0 window 256"
+        );
+        rx(addba_req(2, 1, 1, 257, 0, 0));
+        let resp = last_resp()?;
+        ensure!(
+            resp == golden(&resp, 2, 38, 1, 257, 1),
+            "window 257: INVALID_QOS_PARAM (window echoed)"
+        );
+        rx(addba_req(3, 1, 2, 0, 0, 0));
+        let resp = last_resp()?;
+        ensure!(resp == golden(&resp, 3, 0, 2, 256, 1), "window 0 → 256");
+        // A request ADDBA Extension octet without No-Fragmentation masks
+        // it out of the response.
+        let mut f = addba_req(4, 1, 3, 64, 0, 0);
+        f.extend_from_slice(&[159, 1, 0x02]);
+        rx(f);
+        let resp = last_resp()?;
+        ensure!(
+            resp == golden(&resp, 4, 0, 3, 64, 0),
+            "request extension 0x02 → response extension 0"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_rx_ba_session_he);
+
+/// `__ieee80211_start_rx_ba_session`'s admission (agg-rx.c:295-352) and
+/// the ADDBA Extension helpers, against values worked out from the Linux
+/// code: HE without HT (a 6 GHz AP) is admitted with the HE limit; neither
+/// is declined; HT alone keeps 64.
+fn smoke_ath11k_int_rx_ba_admit_table() -> TestResult {
+    use super::mac::{addba_req_ext_data, addba_resp_ext, rx_ba_admit};
+    const DECLINED: u16 = 37;
+    const INVALID_QOS: u16 = 38;
+    // (tid, policy, buf, ht, he) → result.
+    type Case = ((u16, u16, u16, bool, bool), Result<u16, u16>);
+    let cases: [Case; 11] = [
+        ((0, 1, 64, true, false), Ok(64)),
+        ((0, 1, 65, true, false), Err(INVALID_QOS)),
+        ((0, 1, 0, true, false), Ok(64)),
+        ((0, 1, 256, true, true), Ok(256)),
+        ((0, 1, 256, false, true), Ok(256)),
+        ((0, 1, 0, false, true), Ok(256)),
+        ((0, 1, 257, false, true), Err(INVALID_QOS)),
+        ((0, 0, 64, false, true), Err(INVALID_QOS)),
+        ((0, 1, 64, false, false), Err(DECLINED)),
+        ((8, 1, 64, true, true), Err(DECLINED)),
+        ((7, 1, 32, true, true), Ok(32)),
+    ];
+    for ((tid, policy, buf, ht, he), want) in cases {
+        if rx_ba_admit(tid, policy, buf, ht, he) != want {
+            return TestResult::Fail("rx_ba_admit table");
+        }
+    }
+    let base = addba_req(1, 1, 0, 64, 0, 0);
+    let with = |ies: &[u8]| {
+        let mut f = base.clone();
+        f.extend_from_slice(ies);
+        f
+    };
+    if addba_req_ext_data(&base) != 0
+        || addba_req_ext_data(&with(&[159, 1, 0x07])) != 0x07
+        // Another element first, then the extension.
+        || addba_req_ext_data(&with(&[221, 2, 0, 0, 159, 1, 0x03])) != 0x03
+        // Empty ADDBA Extension / truncated element: parse_error → 0.
+        || addba_req_ext_data(&with(&[159, 0])) != 0
+        || addba_req_ext_data(&with(&[159, 1, 0x01, 7])) != 0
+    {
+        return TestResult::Fail("ieee80211_retrieve_addba_ext_data");
+    }
+    if addba_resp_ext(0, 256) != [159, 1, 0x01]
+        || addba_resp_ext(0x02, 64) != [159, 1, 0x00]
+        || addba_resp_ext(0x03, 64) != [159, 1, 0x01]
+        // 1k buffer-size bits (EHT windows; never reached on ath11k).
+        || addba_resp_ext(0, 1024) != [159, 1, 0x21]
+    {
+        return TestResult::Fail("ieee80211_add_addbaext");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_rx_ba_admit_table
+);
+
 // ── PTK rekey ─────────────────────────────────────────────────────
 
 /// The authenticator's message 1/4 (ver 2: Pairwise | Ack) with `rc` /
@@ -5580,6 +6579,15 @@ fn smoke_ath11k_int_ptk_rekey() -> TestResult {
             rd32(&new[0].buf, 16) == 0 && rd32(&new[0].buf, 20) == 0 && rd32(&new[0].buf, 24) == 0,
             "old PTK: idx 0, WMI_KEY_PAIRWISE (0), WMI_CIPHER_NONE"
         );
+        // DISABLE_KEY keeps key->keylen (ath11k_install_key, mac.c:
+        // 4364-4384): key_len 16 for the CCMP-128 PTK, then an ARRAY_BYTE
+        // of 16 zeroed octets (wmi.c:1834-1870).
+        ensure!(
+            rd32(&new[0].buf, 84) == 16
+                && rd32(&new[0].buf, 104) == 0x0011_0010
+                && new[0].buf[108..124].iter().all(|&b| b == 0),
+            "old PTK: key_len 16, zeroed key array"
+        );
         ensure!(
             rd32(&new[1].buf, 20) == 0 && rd32(&new[1].buf, 24) == 4,
             "new PTK: WMI_KEY_PAIRWISE, WMI_CIPHER_AES_CCM (4)"
@@ -5623,7 +6631,8 @@ kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_ptk_rekey);
 mod supplicant;
 
 /// Native QCA6390 production profile: real CE/WMI initialization and DP hook
-/// setup, four owned slots, WPA2 over native RX, then packet TX/RX through
+/// setup, three owned slots (core.c `num_vdevs = 2 + 1`), WPA2 over native
+/// RX, then packet TX/RX through
 /// the family's literal TCL/WBM/REO register geometry.
 fn smoke_ath11k_qca6390_production_profile_station_and_capacity() -> TestResult {
     check(|| {
@@ -5631,29 +6640,33 @@ fn smoke_ath11k_qca6390_production_profile_station_and_capacity() -> TestResult 
         {
             let rt = run!(u.shared.lock());
             ensure!(
-                rt.core.cfg.num_vdevs == 4 && rt.dp.cfg.hal_desc_sz == 384,
+                rt.core.cfg.num_vdevs == 3 && rt.dp.cfg.hal_desc_sz == 384,
                 "production QCA6390 core and native DP profile"
             );
             ensure!(
-                rt.vdev(3).is_some() && rt.vdev(4).is_none(),
-                "four isolated host vdev states"
+                rt.vdev(2).is_some() && rt.vdev(3).is_none(),
+                "three isolated host vdev states"
             );
         }
+        // `ab->free_vdev_map` covers `num_vdevs` ids only; a fourth
+        // interface is refused (`ath11k_mac_op_add_interface`: -EBUSY).
         ensure!(
             u.shared.reserve_vdev() == Some(1)
                 && u.shared.reserve_vdev() == Some(2)
-                && u.shared.reserve_vdev() == Some(3)
                 && u.shared.reserve_vdev().is_none(),
-            "slot3 available without aliasing a fifth slot"
+            "slot2 available without aliasing a fourth slot"
         );
         ensure!(
             u.shared.assign_vdev_iftype(1, 2)
                 && !u.shared.assign_vdev_iftype(2, 2)
-                && u.shared.assign_vdev_iftype(2, 3)
-                && u.shared.assign_vdev_iftype(3, 9),
-            "dual-station and four-total interface constraints"
+                && u.shared.assign_vdev_iftype(2, 9),
+            "dual-station and three-total interface constraints"
         );
-        for id in 1..=3 {
+        ensure!(
+            !u.shared.assign_vdev_iftype(3, 3),
+            "no role for a slot beyond num_vdevs"
+        );
+        for id in 1..=2 {
             u.shared.release_vdev(id);
         }
         // The generic fixture has no host registry/virtual lifecycle and
@@ -5668,8 +6681,8 @@ fn smoke_ath11k_qca6390_production_profile_station_and_capacity() -> TestResult 
             .first()
             .ok_or("production interface combination")?;
         ensure!(
-            combination.max_interfaces == 4,
-            "nl80211 capacity equals firmware request"
+            combination.max_interfaces == 3,
+            "nl80211 capacity equals firmware request (num_vdevs 2 + 1)"
         );
         ensure!(narf_net::iface::set_link_state(u.name, true), "IFF_UP");
         pump(&u, 1);

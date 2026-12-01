@@ -165,6 +165,9 @@ struct Dev {
     hif: Vec<HifPower>,
     /// BHI downloads seen.
     bhi_loads: u32,
+    /// A DEV_WAKE doorbell of 1 while MHISTATUS reads M2 brings the device
+    /// back to M0 and posts the M0 state change (WCN6855 leaving M2).
+    wake_exits_m2: bool,
 }
 
 struct FakeMhi {
@@ -421,6 +424,17 @@ impl FakeMhi {
             let db = v as u64 | ((Self::reg(d, off + 4) as u64) << 32);
             if ch == MHI_DEV_WAKE_DB {
                 d.wake_writes.push(db);
+                let st = Self::reg(d, MHISTATUS);
+                if db == 1
+                    && d.wake_exits_m2
+                    && field_get(MHISTATUS_MHISTATE_MASK, st) == MhiState::M2.0
+                {
+                    d.regs.insert(
+                        MHISTATUS,
+                        (st & !MHISTATUS_MHISTATE_MASK) | (MhiState::M0.0 << 8),
+                    );
+                    self.post(d, 0, MhiRingElement::state_change_event(MhiState::M0.0));
+                }
             } else {
                 d.chan_db.insert(ch, db);
                 if ch == 20 && b.ul_auto_complete {
@@ -1263,6 +1277,24 @@ fn smoke_mhi_init_dev_ctxt_matches_linux() -> TestResult {
         w[9] == (BHIE + BHIE_RXVECSIZE_OFFS, segments * 16),
         "RXVECSIZE = segments * 16"
     );
+    // mhi_alloc_bhie_table (boot.c:385-391): `DIV_ROUND_UP(0x420000,
+    // 512 KiB)` = 9 data segments, each a full `seg_len` — the last one too —
+    // and mhi_rddm_prepare advertises `mhi_buf->len` for each (boot.c:32-35).
+    check!(segments == 9, "RDDM_DUMP_SIZE spans nine 512 KiB segments");
+    check!(
+        h.rddm_table() == Some((vec_addr, 9)),
+        "RDDM table is the programmed vector"
+    );
+    for k in 0..u64::from(segments) {
+        check!(
+            phys_rd64(vec_addr + k * 16 + 8) == ATH11K_SEG_LEN as u64,
+            "every RDDM vector entry is a full 512 KiB segment"
+        );
+        check!(
+            phys_rd64(vec_addr + k * 16) != 0,
+            "every RDDM vector entry has a DMA address"
+        );
+    }
     check!(
         w[10] == (BHIE + BHIE_RXVECDB_OFFS, RDDM_SEQ),
         "RXVECDB = random sequence ID"
@@ -1334,6 +1366,47 @@ fn smoke_mhi_prepare_rejects_bad_offsets() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_mhi_prepare_rejects_bad_offsets
+);
+
+/// `mhi_prepare_for_power_up` (init.c:1146-1166): a failed RDDM table
+/// allocation is ignored — power-up goes on with the device contexts and no
+/// RDDM image, and nothing is published through BHIe RX beyond the cleared
+/// POR registers.
+fn smoke_mhi_rddm_alloc_failure_is_not_fatal() -> TestResult {
+    // A segment length no single coherent buffer can satisfy (> 4 MiB)
+    // fails only the RDDM table: prepare touches no other `seg_len` buffer.
+    let mut p = ControllerParams::ath11k(REG_LEN, 3);
+    p.seg_len = 8 << 20;
+    let mut h = MhiController::new(
+        FakeMhi::new(Behaviour::default()),
+        &ATH11K_MHI_CONFIG_QCA6390,
+        p,
+    )
+    .unwrap();
+    check!(
+        h.prepare_for_power_up().is_ok(),
+        "RDDM allocation failure must not fail prepare_for_power_up"
+    );
+    check!(h.rddm_table().is_none(), "no RDDM image");
+    check!(h.ctxt_addrs().is_some(), "device contexts kept");
+    let w = h.bus.writes();
+    let cleared: Vec<(u32, u32)> = (0x60..=0x78).step_by(4).map(|o| (BHIE + o, 0)).collect();
+    check!(
+        w == cleared,
+        "only the BHIe RX registers are cleared; no RDDM vector published"
+    );
+    // The control: the default segment length gets the table.
+    let mut h = host(Behaviour::default());
+    check!(h.prepare_for_power_up().is_ok(), "prepare");
+    check!(
+        h.rddm_table().map(|(_, n)| n) == Some(9),
+        "default RDDM image allocated"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_mhi_rddm_alloc_failure_is_not_fatal
 );
 
 // ── full boot ────────────────────────────────────────────────────
@@ -1650,9 +1723,15 @@ fn smoke_mhi_bhi_error_dumps_registers() -> TestResult {
         ..Behaviour::default()
     };
     let (h, r) = boot(beh, firmware(FW_LEN, false));
+    // mhi_fw_load_bhi's -EIO stays in `failure`; mhi_sync_power_up itself
+    // returns -ETIMEDOUT for every non-mission-mode end (pm.c:1291).
     check!(
-        r == Err(MhiError::new(step::BHI_ERROR, 0xdead, errno::EIO)),
-        "BHI error must report BHI_ERRCODE with -EIO"
+        r == Err(MhiError::new(step::BHI_ERROR, 0xdead, errno::ETIMEDOUT)),
+        "BHI error must report BHI_ERRCODE; sync power-up fails -ETIMEDOUT"
+    );
+    check!(
+        h.failure == Some(MhiError::new(step::BHI_ERROR, 0xdead, errno::EIO)),
+        "the BHI failure itself is -EIO"
     );
     check!(
         h.pm_state == pm::FW_DL_ERR,
@@ -1721,8 +1800,12 @@ fn smoke_mhi_bhie_error() -> TestResult {
     let (h, r) = boot(beh, firmware(FW_LEN, false));
     let raw = (BHIE_TXVECSTATUS_STATUS_ERROR << 30) | BHIE_SEQ;
     check!(
-        r == Err(MhiError::new(step::BHIE_ERROR, raw, errno::EIO)),
-        "BHIe error must report TXVECSTATUS with -EIO"
+        r == Err(MhiError::new(step::BHIE_ERROR, raw, errno::ETIMEDOUT)),
+        "BHIe error must report TXVECSTATUS; sync power-up fails -ETIMEDOUT"
+    );
+    check!(
+        h.failure == Some(MhiError::new(step::BHIE_ERROR, raw, errno::EIO)),
+        "the BHIe failure itself is -EIO"
     );
     check!(h.pm_state == pm::FW_DL_ERR, "FW_DL_ERR after BHIe failure");
     check!(h.ee == MhiEe::SBL, "stuck in SBL");
@@ -1753,9 +1836,22 @@ fn smoke_mhi_sys_err_event_stops_boot() -> TestResult {
         !h.bus.d.borrow().notes.contains(&MhiNotify::SysError),
         "RDDM-capable controller skips MHI_CB_SYS_ERROR"
     );
+    // SYS_ERR_DETECT is not MHI_PM_FATAL_ERROR (internal.h:173):
+    // mhi_sync_power_up keeps waiting for mission mode until its timeout
+    // (pm.c:1287-1290), then returns -ETIMEDOUT.
     check!(
-        h.bus.now_ms() < 1000,
-        "SYS_ERR ends the wait without a timeout"
+        h.bus.now_ms() >= u64::from(ATH11K_MHI_TIMEOUT_DEFAULT_MS),
+        "SYS_ERR before mission mode waits out the power-up timeout"
+    );
+    check!(
+        matches!(
+            r,
+            Err(MhiError {
+                errno: errno::ETIMEDOUT,
+                ..
+            })
+        ),
+        "sync power-up ends -ETIMEDOUT"
     );
     // MHISTATUS-detected SYS_ERR (intvec path) during SBL bring-up.
     let beh = Behaviour {
@@ -1883,9 +1979,9 @@ fn smoke_mhi_mission_mode_bad_ee() -> TestResult {
         r == Err(MhiError::new(
             step::MISSION_BAD_EE,
             MhiEe::SBL.0,
-            errno::EIO
+            errno::ETIMEDOUT
         )),
-        "mission mode transition must re-read the EE"
+        "mission mode transition must re-read the EE (-ETIMEDOUT, pm.c:1291)"
     );
     check!(
         h.pm_state == pm::LD_ERR_FATAL_DETECT,
@@ -1900,8 +1996,8 @@ fn smoke_mhi_no_firmware() -> TestResult {
     check!(h.prepare_for_power_up().is_ok(), "prepare");
     let r = run(h.sync_power_up());
     check!(
-        r == Err(MhiError::new(step::NO_FIRMWARE_IMAGE, 0, errno::EIO)),
-        "PBL with no image must fail"
+        r == Err(MhiError::new(step::NO_FIRMWARE_IMAGE, 0, errno::ETIMEDOUT)),
+        "PBL with no image must fail (-ETIMEDOUT, pm.c:1291)"
     );
     check!(h.pm_state == pm::FW_DL_ERR, "FW_DL_ERR without an image");
     TestResult::Pass
@@ -2402,6 +2498,417 @@ kernel_test_in!(
     smoke_mhi_runtime_crash_requests_reset
 );
 
+/// A controller without an RDDM image (its allocation failed at power-up,
+/// init.c:1155-1157). Linux: `mhi_pm_sys_err_handler` queues the MHI core's
+/// SYS_ERR transition, which calls `status_cb(MHI_CB_SYS_ERROR)` — ath11k only
+/// logs it (mhi.c:274-276) — and the intvec RDDM arm does nothing without an
+/// image (main.c:510-517).
+fn smoke_mhi_sys_error_without_rddm_image() -> TestResult {
+    let syserr = (0xff << 8) | MHISTATUS_SYSERR_MASK;
+    // The control — with an RDDM image SYS_ERR neither calls back nor asks
+    // for a reset (pm.c:788-792, "Controller supports RDDM, skip SYS_ERROR").
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    raise_intvec(&h, syserr, MhiEe::AMSS);
+    h.service();
+    check!(
+        !h.bus.d.borrow().notes.contains(&MhiNotify::SysError) && h.take_reset_request().is_none(),
+        "RDDM-capable controller: SYS_ERR waits for RDDM"
+    );
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    h.__drop_rddm_image_for_test();
+    raise_intvec(&h, syserr, MhiEe::AMSS);
+    h.service();
+    // mhi_pm_sys_error_transition (pm.c:597-627): MHI_CB_SYS_ERROR first,
+    // then SYS_ERR_DETECT -> SYS_ERR_PROCESS.
+    check!(
+        h.pm_state == pm::SYS_ERR_PROCESS,
+        "the SYS_ERR transition moves to SYS_ERR_PROCESS"
+    );
+    check!(
+        h.bus.d.borrow().notes.contains(&MhiNotify::SysError)
+            && h.bus.logged("firmware crashed: MHI_CB_SYS_ERROR"),
+        "no-RDDM SYS_ERR reports MHI_CB_SYS_ERROR"
+    );
+    // LINUX-GAP: Linux's MHI core resets and re-boots the device itself
+    // (mhi_pm_sys_error_transition); NARF hands the same recovery to
+    // ath11k's reset path.
+    check!(
+        h.take_reset_request() == Some(MhiNotify::SysError),
+        "no-RDDM SYS_ERR asks for the MHI-core recovery stand-in"
+    );
+    // A second SYS_ERR interrupt while that is processed: the intvec's
+    // SYS_ERR_DETECT is refused from SYS_ERR_PROCESS (dev_state_transitions),
+    // so neither a second callback nor a second recovery.
+    raise_intvec(&h, syserr, MhiEe::AMSS);
+    h.service();
+    check!(
+        h.take_reset_request().is_none(),
+        "one recovery per SYS_ERR episode"
+    );
+    check!(
+        h.bus
+            .d
+            .borrow()
+            .notes
+            .iter()
+            .filter(|&&n| n == MhiNotify::SysError)
+            .count()
+            == 1,
+        "one MHI_CB_SYS_ERROR per SYS_ERR episode"
+    );
+    // The intvec with the EE already RDDM but no RDDM image: nothing.
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    h.__drop_rddm_image_for_test();
+    raise_intvec(&h, syserr, MhiEe::RDDM);
+    h.service();
+    check!(
+        !h.bus.d.borrow().notes.contains(&MhiNotify::EeRddm),
+        "no MHI_CB_EE_RDDM without an RDDM image"
+    );
+    check!(
+        h.take_reset_request().is_none() && h.ee != MhiEe::RDDM,
+        "intvec RDDM without an image queues nothing"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_mhi_sys_error_without_rddm_image
+);
+
+// ── ath11k register access wake (ath11k_pcic_read32 / write32) ────
+
+/// The fake device's MHISTATUS with MHISTATE = `state`, READY kept.
+fn set_mhistate(h: &Host, state: MhiState) {
+    let d = &mut *h.bus.d.borrow_mut();
+    let st = FakeMhi::reg(d, MHISTATUS);
+    d.regs
+        .insert(MHISTATUS, (st & !MHISTATUS_MHISTATE_MASK) | (state.0 << 8));
+}
+
+/// `ath11k_pcic_read32` / `write32` (pcic.c:175-228) with WCN6855's
+/// `ath11k_pci_ops_qca6390`: after `ATH11K_FLAG_DEVICE_INIT_DONE`, an access
+/// at or above `ATH11K_PCI_ACCESS_ALWAYS_OFF` (0xFE0, pcic.h:24-28) is
+/// bracketed by `mhi_device_get_sync` / `mhi_device_put` (pci.c:45-56):
+/// DEV_WAKE doorbell 1 (upper half then lower, `mhi_write_db`), the wait
+/// for M0, the access, doorbell 0. Below 0xFE0, or before INIT_DONE, the
+/// access is bare; in an MHI error state the wakeup fails with -EIO, the
+/// access still happens and nothing is released.
+fn smoke_ath11k_pcic_access_wakes_device_above_always_off() -> TestResult {
+    use super::pci::{pcic_access, ATH11K_PCI_ACCESS_ALWAYS_OFF};
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    check!(ATH11K_PCI_ACCESS_ALWAYS_OFF == 0xfe0, "4K - 32");
+    let wake_db = CHDB + 8 * MHI_DEV_WAKE_DB;
+    let wake = h.dev_wake_handle();
+    check!(
+        wake.vote().wake_db == wake_db,
+        "vote carries mhi_init_mmio's wake_db"
+    );
+    // The device idles: M1 → host M2 (mhi_pm_m1_transition), and the
+    // device reports M2 until DEV_WAKE is rung.
+    h.bus
+        .post_ctrl(MhiRingElement::state_change_event(MhiState::M1.0));
+    h.service();
+    check!(h.pm_state == pm::M2, "host in M2");
+    check!(wake.vote().pm_state == pm::M2, "vote mirrors pm_state");
+    set_mhistate(&h, MhiState::M2);
+    h.bus.d.borrow_mut().wake_exits_m2 = true;
+    let delays = core::cell::Cell::new(0u32);
+    let delay = |ms: u32| delays.set(delays.get() + ms);
+
+    // Below 0xFE0 after INIT_DONE: no doorbell, no MHISTATUS read.
+    let rung = h.bus.d.borrow().wake_writes.len();
+    let n = h.bus.ops().len();
+    let _ = pcic_access(true, Some(&*wake), 0xfdc, &h.bus, delay, || {
+        h.bus.read32(0xfdc)
+    });
+    check!(
+        h.bus.ops()[n..] == [Op::R(0xfdc, 0)],
+        "an access below 0xFE0 must not wake the device"
+    );
+    // At 0x1000 before INIT_DONE: bare as well.
+    let n = h.bus.ops().len();
+    let _ = pcic_access(false, Some(&*wake), 0x1000, &h.bus, delay, || {
+        h.bus.read32(0x1000)
+    });
+    check!(
+        h.bus.ops()[n..] == [Op::R(0x1000, 0)],
+        "no wake before DEVICE_INIT_DONE"
+    );
+    check!(
+        h.bus.d.borrow().wake_writes.len() == rung,
+        "no doorbell so far"
+    );
+
+    // At 0xFE0 after INIT_DONE, host M2: wake first.
+    let n = h.bus.ops().len();
+    pcic_access(true, Some(&*wake), 0xfe0, &h.bus, delay, || {
+        h.bus.write32(0xfe0, 0x55)
+    });
+    let ops = h.bus.ops()[n..].to_vec();
+    let m0 = FakeMhi::reg(&h.bus.d.borrow(), MHISTATUS);
+    check!(
+        field_get(MHISTATUS_MHISTATE_MASK, m0) == MhiState::M0.0,
+        "the doorbell brought the device to M0"
+    );
+    check!(
+        ops == [
+            Op::W(wake_db + 4, 0),
+            Op::W(wake_db, 1),
+            Op::R(MHISTATUS, m0),
+            Op::W(0xfe0, 0x55),
+            Op::W(wake_db + 4, 0),
+            Op::W(wake_db, 0),
+        ],
+        "M2: DEV_WAKE 1, device in M0, access, DEV_WAKE 0"
+    );
+    check!(delays.get() == 0, "the device answered at once");
+    check!(
+        h.dev_wake_count() == 0 && !wake.vote().wake_set,
+        "vote released"
+    );
+    // The controller's next pass processes the device's M0 state change.
+    h.service();
+    check!(h.pm_state == pm::M0, "host follows the device to M0");
+    // Host M0: no wait (the condition already holds), still bracketed.
+    let n = h.bus.ops().len();
+    let _ = pcic_access(true, Some(&*wake), 0x1_0000, &h.bus, delay, || {
+        h.bus.read32(0x1_0000)
+    });
+    check!(
+        h.bus.ops()[n..]
+            == [
+                Op::W(wake_db + 4, 0),
+                Op::W(wake_db, 1),
+                Op::R(0x1_0000, 0),
+                Op::W(wake_db + 4, 0),
+                Op::W(wake_db, 0),
+            ],
+        "M0: DEV_WAKE 1, access, DEV_WAKE 0"
+    );
+    check!(h.dev_wake_count() == 0, "M0 vote released");
+
+    // A device that never leaves M2: Linux's timeout_ms bound, then -EIO —
+    // the access still happens, the vote taken for it is dropped, and no
+    // release follows the access.
+    h.bus
+        .post_ctrl(MhiRingElement::state_change_event(MhiState::M1.0));
+    h.service();
+    check!(h.pm_state == pm::M2, "host in M2 again");
+    set_mhistate(&h, MhiState::M2);
+    h.bus.d.borrow_mut().wake_exits_m2 = false;
+    delays.set(0);
+    let r = wake.device_get_sync(&h.bus, delay);
+    check!(
+        matches!(
+            r,
+            Err(MhiError {
+                errno: errno::EIO,
+                ..
+            })
+        ),
+        "a device stuck in M2 fails the wakeup with -EIO"
+    );
+    check!(
+        delays.get() == h.params().timeout_ms,
+        "waited mhi_cntrl->timeout_ms"
+    );
+    check!(h.dev_wake_count() == 0, "failed wakeup leaves no vote");
+    let n = h.bus.ops().len();
+    let _ = pcic_access(
+        true,
+        Some(&*wake),
+        0x2000,
+        &h.bus,
+        |_| {},
+        || h.bus.read32(0x2000),
+    );
+    let ops = h.bus.ops()[n..].to_vec();
+    check!(
+        ops.first() == Some(&Op::W(wake_db + 4, 0))
+            && ops.contains(&Op::R(0x2000, 0))
+            && ops.last() == Some(&Op::R(0x2000, 0)),
+        "failed wakeup: the access still happens, no release after it"
+    );
+
+    // MHI error state: -EIO before any doorbell; bare access.
+    raise_intvec(&h, (0xff << 8) | MHISTATUS_SYSERR_MASK, MhiEe::AMSS);
+    h.service();
+    check!(h.pm_state == pm::SYS_ERR_DETECT, "SYS_ERR_DETECT");
+    let n = h.bus.ops().len();
+    let _ = pcic_access(
+        true,
+        Some(&*wake),
+        0x2000,
+        &h.bus,
+        |_| {},
+        || h.bus.read32(0x2000),
+    );
+    check!(
+        h.bus.ops()[n..] == [Op::R(0x2000, 0)],
+        "error state: no doorbell, the access goes ahead"
+    );
+    // A part without `ops->wakeup` (QCN9074): no vote handed out.
+    check!(
+        super::pci::pci_ops_have_wakeup(super::hw::ATH11K_DEV_WCN6855)
+            && super::pci::pci_ops_have_wakeup(super::hw::ATH11K_DEV_QCA6390)
+            && !super::pci::pci_ops_have_wakeup(super::hw::ATH11K_DEV_QCN9074),
+        "ath11k_pci_ops_qca6390 for QCA6390/WCN6855 only"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_pcic_access_wakes_device_above_always_off
+);
+
+/// Non-WoW system suspend / resume (`ath11k_core_suspend_late` →
+/// `ath11k_hif_power_down(ab, true)`, `ath11k_core_resume_early` →
+/// `ath11k_hif_power_up`, core.c:1265-1303): resume powers up only — no
+/// second force-wake / MHI power-down / `sw_reset(false)` before
+/// `ath11k_pci_power_up`.
+fn smoke_mhi_cold_resume_powers_up_only() -> TestResult {
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    run(h.power_down_for_system_suspend());
+    check!(
+        h.bus.d.borrow().hif == [HifPower::Down, HifPower::Reset],
+        "suspend_late: power-down half"
+    );
+    check!(h.pm_state == pm::DISABLE, "MHI disabled across suspend");
+    let loads = h.bus.d.borrow().bhi_loads;
+    let w0 = h.bus.writes().len();
+    let r = run(h.power_up());
+    check!(
+        r.is_ok(),
+        "resume_early power-up reaches mission mode with IPCR"
+    );
+    check!(
+        h.bus.d.borrow().hif == [HifPower::Down, HifPower::Reset, HifPower::Up],
+        "resume_early: only ath11k_pci_power_up, no second power-down / reset"
+    );
+    check!(
+        h.bus.d.borrow().bhi_loads == loads + 1,
+        "firmware downloaded again"
+    );
+    let w = h.bus.writes();
+    check!(
+        !w[w0..]
+            .iter()
+            .any(|&(a, v)| a == MHICTRL && v & MHICTRL_RESET_MASK != 0),
+        "no MHI RESET handshake on the way up"
+    );
+    check!(
+        h.ee.in_mission_mode()
+            && h.channel_state(20) == Some(ch_state::ENABLED)
+            && h.channel_state(21) == Some(ch_state::ENABLED),
+        "mission mode, IPCR started"
+    );
+    // The crash-recovery path still runs both halves (ath11k_core_reset).
+    h.bus.d.borrow_mut().hif.clear();
+    check!(run(h.power_cycle()).is_ok(), "power cycle");
+    check!(
+        h.bus.d.borrow().hif == [HifPower::Down, HifPower::Reset, HifPower::Up],
+        "ath11k_core_reset: power-down + power-up"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_mhi_cold_resume_powers_up_only
+);
+
+// ── coredump tables (ath11k_pci_coredump_download) ───────────────
+
+/// `ath11k_pci_coredump_download` (pci.c:745-777) copies every entry of
+/// `fbc_image` into `FW_CRASH_DUMP_PAGING_DATA` and every entry of
+/// `rddm_image` into `FW_CRASH_DUMP_RDDM_DATA`, `mhi_buf[i].len` bytes each —
+/// the data segments and then the vector table (`mhi_alloc_bhie_table`'s
+/// last entry, 16 bytes per data segment).
+fn smoke_mhi_coredump_tables_include_vector_entry() -> TestResult {
+    // No firmware download yet: no paging data.
+    let h = host(Behaviour::default());
+    check!(
+        h.firmware_paging_snapshot().is_empty(),
+        "no FBC table, no paging data"
+    );
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    let Some((fbc_vec, fbc_vec_len, n)) = h.fbc_table() else {
+        return TestResult::Fail("FBC table kept after boot");
+    };
+    let paging = h.firmware_paging_snapshot();
+    check!(
+        paging.len() == n * ATH11K_SEG_LEN + 16 * n && fbc_vec_len == 16 * n,
+        "paging = every data segment + the 16-byte-per-segment vector table"
+    );
+    let image = h.bus.d.borrow().bhie_image.clone();
+    check!(
+        paging[..image.len()] == image[..],
+        "paging data starts with the downloaded image"
+    );
+    check!(
+        paging[n * ATH11K_SEG_LEN..] == phys_read(fbc_vec, 16 * n)[..],
+        "paging ends with the FBC vector table"
+    );
+
+    // Not in RDDM: nothing to collect.
+    check!(run(h.collect_rddm()).is_ok(), "collect outside RDDM");
+    check!(
+        h.take_rddm_snapshot().is_none(),
+        "no RDDM snapshot outside RDDM"
+    );
+    // Crash into RDDM, the device finishes its BHIe RX transfer.
+    raise_intvec(&h, (0xff << 8) | MHISTATUS_SYSERR_MASK, MhiEe::RDDM);
+    h.service();
+    check!(h.ee == MhiEe::RDDM, "crashed into RDDM");
+    let Some((rddm_vec, segments)) = h.rddm_table() else {
+        return TestResult::Fail("RDDM table allocated");
+    };
+    phys_write(phys_rd64(rddm_vec), b"RDDM");
+    h.bus.d.borrow_mut().regs.insert(
+        BHIE + BHIE_RXVECSTATUS_OFFS,
+        BHIE_RXVECSTATUS_STATUS_XFER_COMPL << 30,
+    );
+    check!(run(h.collect_rddm()).is_ok(), "RDDM collected");
+    let Some(snap) = h.take_rddm_snapshot() else {
+        return TestResult::Fail("RDDM snapshot kept");
+    };
+    check!(
+        snap.bytes.len() == segments * ATH11K_SEG_LEN + 16 * segments,
+        "RDDM = every data segment + the vector table"
+    );
+    check!(
+        &snap.bytes[..4] == b"RDDM",
+        "device-written RDDM data copied"
+    );
+    check!(
+        snap.bytes[segments * ATH11K_SEG_LEN..] == phys_read(rddm_vec, 16 * segments)[..],
+        "RDDM ends with its vector table"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_mhi_coredump_tables_include_vector_entry
+);
+
 // ── power cycle (ath11k_core_reset) ──────────────────────────────
 
 fn smoke_mhi_power_cycle_reboots_firmware() -> TestResult {
@@ -2424,16 +2931,23 @@ fn smoke_mhi_power_cycle_reboots_firmware() -> TestResult {
     check!(d.bhi_loads == 2, "firmware downloaded again over BHI");
     drop(d);
     let w = h.bus.writes();
-    // mhi_pm_disable_transition: MHI RESET, then INTVEC re-programmed.
-    let reset = w[w0..]
-        .iter()
-        .position(|&(a, v)| a == MHICTRL && v & MHICTRL_RESET_MASK != 0)
-        .map(|i| i + w0);
-    check!(reset.is_some(), "MHI RESET requested");
-    let reset = reset.unwrap();
+    // mhi_pm_disable_transition (pm.c:489-492): "Skip MHI RESET if in RDDM
+    // state" — the crashed device reads EE RDDM and ath11k gave MHI an RDDM
+    // image, so the power-down half writes no MHICTRL.RESET and does not run
+    // the RESET-clear / READY polls: no MHICTRL.RESET at all before the
+    // firmware is downloaded again.
+    let bhi = find_write(&w, w0, BHI + BHI_IMGTXDB);
+    check!(bhi.is_some(), "BHI download after the power cycle");
     check!(
-        w[reset + 1..].first() == Some(&(BHI + BHI_INTVEC, 0)),
-        "INTVEC re-programmed after the reset"
+        !w[w0..bhi.unwrap()]
+            .iter()
+            .any(|&(a, v)| a == MHICTRL && v & MHICTRL_RESET_MASK != 0),
+        "RDDM power-down must skip MHI RESET"
+    );
+    check!(
+        !h.bus.logged("device failed to clear MHI Reset")
+            && !h.bus.logged("device failed to enter READY state"),
+        "RDDM power-down must not poll RESET / READY"
     );
     check!(h.ee.in_mission_mode(), "mission mode again");
     check!(h.pm_state == pm::M0, "M0");
@@ -2486,6 +3000,72 @@ fn smoke_mhi_power_down_states() -> TestResult {
         h.bus.writes().len() == n,
         "second power down touches nothing"
     );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_mhi_power_down_states);
+
+/// `mhi_pm_disable_transition` (pm.c:487-516): a healthy (non-RDDM) device
+/// gets MHI RESET, BHI_INTVEC re-programmed and the READY poll; a device in
+/// RDDM with an RDDM image skips all three ("Skip MHI RESET if in RDDM
+/// state", pm.c:490-492).
+fn smoke_mhi_disable_transition_skips_reset_only_in_rddm() -> TestResult {
+    let reset_writes = |w: &[(u32, u32)]| {
+        w.iter()
+            .filter(|&&(a, v)| a == MHICTRL && v & MHICTRL_RESET_MASK != 0)
+            .count()
+    };
+    // Mission mode, EE AMSS: the RESET handshake runs.
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    let w0 = h.bus.writes().len();
+    run(h.power_down());
+    let w = h.bus.writes();
+    let reset = w[w0..]
+        .iter()
+        .position(|&(a, v)| a == MHICTRL && v & MHICTRL_RESET_MASK != 0)
+        .map(|i| i + w0);
+    check!(reset.is_some(), "non-RDDM power-down must send MHI RESET");
+    check!(
+        w[reset.unwrap() + 1..].first() == Some(&(BHI + BHI_INTVEC, 0)),
+        "INTVEC re-programmed after the reset"
+    );
+    check!(h.pm_state == pm::DISABLE, "DISABLE after the reset");
+    // Crashed into RDDM: no RESET, no INTVEC write, no polls.
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    raise_intvec(&h, (0xff << 8) | MHISTATUS_SYSERR_MASK, MhiEe::RDDM);
+    h.service();
+    check!(h.ee == MhiEe::RDDM, "crashed into RDDM");
+    let w0 = h.bus.writes().len();
+    let t0 = h.bus.now_ms();
+    run(h.power_down());
+    let w = h.bus.writes();
+    check!(
+        reset_writes(&w[w0..]) == 0,
+        "RDDM power-down must skip MHI RESET"
+    );
+    check!(
+        !w[w0..].iter().any(|&(a, _)| a == BHI + BHI_INTVEC),
+        "RDDM power-down leaves BHI_INTVEC alone"
+    );
+    check!(
+        h.bus.now_ms() == t0,
+        "RDDM power-down must not wait on RESET / READY"
+    );
+    check!(h.pm_state == pm::DISABLE, "DISABLE in RDDM too");
+    check!(h.ctxt_addrs().is_none(), "contexts freed in RDDM too");
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_mhi_disable_transition_skips_reset_only_in_rddm
+);
+
+fn smoke_mhi_power_down_failures() -> TestResult {
     // A device that never clears MHI RESET: logged, power-down goes on.
     let beh = Behaviour {
         reset_clears: false,
@@ -2532,7 +3112,7 @@ fn smoke_mhi_power_down_states() -> TestResult {
     check!(r.is_err(), "power-up failure surfaces");
     TestResult::Pass
 }
-kernel_test_in!("drivers/wireless/ath11k", smoke_mhi_power_down_states);
+kernel_test_in!("drivers/wireless/ath11k", smoke_mhi_power_down_failures);
 
 fn smoke_mhi_entropy_failure_precedes_image_and_rddm_publication() -> TestResult {
     for failed_sample in 1..=3 {
@@ -2542,9 +3122,22 @@ fn smoke_mhi_entropy_failure_precedes_image_and_rddm_publication() -> TestResult
             h.set_firmware(firmware(FW_LEN, false));
             run(h.sync_power_up())
         });
+        // The RDDM sample fails mhi_prepare_for_power_up itself (-EIO). The
+        // BHI / BHIe samples fail the download inside mhi_sync_power_up,
+        // which returns -ETIMEDOUT for any end other than mission mode
+        // (pm.c:1291); the download's own -EIO stays in `failure`.
+        let errno = if failed_sample == 1 {
+            errno::EIO
+        } else {
+            errno::ETIMEDOUT
+        };
         check!(
-            matches!(result, Err(error) if error.step == step::ENTROPY && error.errno == errno::EIO),
+            matches!(result, Err(error) if error.step == step::ENTROPY && error.errno == errno),
             "MHI propagates unavailable RDDM/BHI/BHIe sequence entropy"
+        );
+        check!(
+            matches!(h.failure, Some(f) if f.step == step::ENTROPY && f.errno == errno::EIO),
+            "the entropy failure itself is -EIO"
         );
         let writes = h.bus.writes();
         // Preparing RDDM first clears the whole RX register aperture. Zero
@@ -2558,6 +3151,12 @@ fn smoke_mhi_entropy_failure_precedes_image_and_rddm_publication() -> TestResult
                         || r == BHIE + BHIE_RXVECSIZE_OFFS
                         || r == BHIE + BHIE_RXVECDB_OFFS)),
                 "failed RDDM entropy published receive vector"
+            );
+            // A failed mhi_rddm_prepare frees the table and leaves through
+            // error_reg_offset → mhi_deinit_dev_ctxt (init.c:1158-1175).
+            check!(
+                h.rddm_table().is_none() && h.ctxt_addrs().is_none(),
+                "failed RDDM prepare must free the table and the contexts"
             );
         }
         if failed_sample <= 2 {

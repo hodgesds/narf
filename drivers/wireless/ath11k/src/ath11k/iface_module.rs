@@ -21,11 +21,30 @@
 //!   WPA2-PSK and WPA3-SAE), whose outcomes go back as `SCAN_RESULT` /
 //!   `SCAN_DONE` / `CONNECT_RESULT` / `DISCONNECTED`;
 //! - **link** — carrier follows those reports; a link loss the MAC detects
-//!   in its poll is reported as `DISCONNECTED`.
+//!   in its poll is reported as `DISCONNECTED`;
+//! - **recovery** — a firmware crash or restart notice runs the runtime's
+//!   own reset/restart ([`Shared::recover_device`], with the RDDM coredump
+//!   on an `EE_RDDM` reset), rebuilds the MAC and reopens the station, then
+//!   disconnects it as Linux does for WCN6855 ([`super::ko_policy`]).
 //!
-//! Not carried yet (built-in only): firmware crash recovery, AP/P2P/
-//! monitor, WoW/system PM, power save control, checksum offload and the
-//! userspace SME. A firmware crash marks the radio down and says so.
+//! - **system PM** — `narf_register_device_pm` (`pci_kabi.rs`) delivers
+//!   suspend/resume to [`device_pm`]: Linux's `ATH11K_PM_DEFAULT` cold
+//!   cycle (the station leaves and the HIF powers down; resume powers it up,
+//!   rebuilds firmware/CE/DP/WMI and reopens the station), and shutdown /
+//!   module exit power the device down into reset ([`shutdown_netdev`],
+//!   [`remove_netdev`]).
+//!
+//! - **power save** — nl80211 `SET_POWER_SAVE` arrives as the host's
+//!   `SET_POWER_SAVE` and runs the MAC's `set_power_save`.
+//!
+//! - **userspace supplicant** — a `CONNECT` with `SECURITY_EXTERNAL`
+//!   associates without the in-driver handshake; wpa_supplicant's keys,
+//!   port authorization and EAPOL arrive as `ADD_KEY` / `DEL_KEY` /
+//!   `SET_AUTHORIZED` / `CONTROL_PORT_TX` and received EAPOL goes back as
+//!   `CONTROL_PORT_RX` (or up the netdev), so WPA2/WPA3-Enterprise works.
+//!
+//! Not carried yet (built-in only): AP/P2P/monitor, WoW, checksum offload
+//! and the frame-level userspace MLME (AUTHENTICATE/ASSOCIATE).
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -39,6 +58,7 @@ use narf_wireless::scan::BssSecurity;
 use narf_wireless::{AssociateRequest, BssInfo, ScanRequest, SecurityConfig, WirelessError};
 
 use super::ce::CeIrq as _;
+use super::core::FwNotice;
 use super::mac::{Disconnect, Mac};
 use super::mac_frame::{self as frame, freq_band, Band};
 use super::mac_reg::chan_flag;
@@ -105,11 +125,39 @@ mod wifi {
     pub const FLAG_PSK_OFFLOAD: u8 = 0x01;
     pub const FLAG_SAE_OFFLOAD: u8 = 0x02;
     pub const FLAG_REPORTS_DISCONNECT: u8 = 0x04;
+    pub const FLAG_SCAN_RANDOM_MAC: u8 = 0x08;
+    pub const FLAG_POWER_SAVE: u8 = 0x10;
+    pub const FLAG_EXTERNAL_SME: u8 = 0x20;
+    pub const EVENT_SET_POWER_SAVE: u32 = 0x07;
+    pub const EVENT_ADD_KEY: u32 = 0x08;
+    pub const EVENT_DEL_KEY: u32 = 0x09;
+    pub const EVENT_SET_AUTHORIZED: u32 = 0x0a;
+    pub const EVENT_CONTROL_PORT_TX: u32 = 0x0b;
+    pub const OP_CONTROL_PORT_RX: u32 = 0x06;
+    pub const SECURITY_EXTERNAL: u8 = 3;
     pub const SECURITY_OPEN: u8 = 0;
     pub const SECURITY_PSK: u8 = 1;
     pub const SECURITY_SAE: u8 = 2;
     /// IEEE 802.11 status: unspecified failure.
     pub const STATUS_UNSPECIFIED_FAILURE: u16 = 1;
+}
+
+/// A userspace-supplicant operation, queued by its event and applied in
+/// order by the runtime loop (the built-in netdev's `ExtOp`, station
+/// subset).
+enum ExtOp {
+    AddKey(narf_wireless::KeyParams),
+    DelKey {
+        idx: u8,
+        pairwise: bool,
+    },
+    Authorize(bool),
+    /// A control-port 802.3 frame; `no_encrypt` =
+    /// `IEEE80211_TX_INTFL_DONT_ENCRYPT`.
+    Tx {
+        eth: Vec<u8>,
+        no_encrypt: bool,
+    },
 }
 
 /// Frames the TX pump hands the TXQs per runtime step (`NAPI_POLL_WEIGHT`).
@@ -132,11 +180,33 @@ pub struct ModuleNetdev {
     /// Centre frequency of the association.
     frequency: AtomicU32,
     up: AtomicBool,
-    /// Stop servicing: the firmware crashed and the module cannot recover.
+    /// Stop servicing: a firmware recovery or resume failed (the runtime
+    /// parked the device), or the device was powered down for shutdown or
+    /// removal.
     dead: AtomicBool,
+    /// The HIF is powered down for system sleep ([`Self::system_suspend`]).
+    suspended: AtomicBool,
+    /// The station was open when system suspend closed it; resume reopens
+    /// it (`ieee80211_reconfig` for an interface still IFF_UP).
+    reopen: AtomicBool,
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
-    /// The last scan's networks, for a `CONNECT` without a BSSID.
-    last_scan: IrqSafeSpinLock<Vec<BssInfo>>,
+    /// Rung by [`tx_callback`] (and on teardown) for the parked TX pump.
+    tx_bell: super::ko_policy::Doorbell,
+    /// Rung by the host's `SCAN_ABORT` for the scan in flight.
+    scan_abort: super::ko_policy::Doorbell,
+    /// `wdev->ps` as nl80211 last set it (`SET_POWER_SAVE`); on by default
+    /// (`WIPHY_FLAG_PS_ON_BY_DEFAULT`). A rebuilt MAC starts from it.
+    power_save: AtomicBool,
+    /// The userspace supplicant's keys and control port, for the
+    /// synchronous checks of its `ADD_KEY` / `DEL_KEY` / `SET_AUTHORIZED`
+    /// / `CONTROL_PORT_TX` events.
+    sme: IrqSafeSpinLock<super::ko_policy::ext_sme::StationSme>,
+    /// Those operations, applied in order by the runtime loop (the
+    /// built-in netdev's `ext_ops`).
+    ext_ops: IrqSafeSpinLock<VecDeque<ExtOp>>,
+    /// The last scan's networks and when it completed (monotonic ms), for
+    /// a `CONNECT` without a BSSID.
+    last_scan: IrqSafeSpinLock<(Vec<BssInfo>, u64)>,
 }
 
 /// The one radio (WCN6855 has one pdev). Callbacks find it here.
@@ -215,8 +285,11 @@ impl ModuleNetdev {
         platform::diag::set_wifi_stage(platform::diag::WifiStage::Connected);
     }
 
-    /// Carrier off (`ieee80211_set_disassoc`), reporting why.
+    /// Carrier off (`ieee80211_set_disassoc`), reporting why. The
+    /// association's keys and queued key/port operations go with it.
     fn link_down(&self, why: Option<Disconnect>) {
+        self.ext_ops.lock().clear();
+        self.sme.lock().reset(None);
         let was = self.up.swap(false, Ordering::AcqRel);
         self.bssid.store(0, Ordering::Release);
         self.frequency.store(0, Ordering::Release);
@@ -279,7 +352,7 @@ impl ModuleNetdev {
         }
         let mut lease =
             ScanLease::acquire(self.shared.clone(), self.vdev_id).ok_or(WirelessError::Busy)?;
-        let result = {
+        let scan = async {
             let mut m = self.mac.lock().await;
             if !self.ensure_open(&mut m).await {
                 Err(WirelessError::HardwareError)
@@ -287,20 +360,26 @@ impl ModuleNetdev {
                 m.scan(&req).await
             }
         };
+        let Some(result) = self.scan_abort.until_rung(scan).await else {
+            // Aborted (reported as a timeout: the host has already given the
+            // scan up). The dropped lease requests the firmware scan stop.
+            drop(lease);
+            return Err(WirelessError::Timeout);
+        };
         lease.complete();
         if let Ok(list) = &result {
-            *self.last_scan.lock() = list.clone();
+            let now = platform::time::monotonic_ns() / 1_000_000;
+            *self.last_scan.lock() = (list.clone(), now);
         }
         result
     }
 
-    /// Associate with the in-driver SME (the built-in `associate_from`
-    /// with a kernel origin): WPA2-PSK from a PMK or WPA3-SAE from a
-    /// password run inside the driver.
+    /// Associate (the built-in `associate_from`): WPA2-PSK from a PMK or
+    /// WPA3-SAE from a password run inside the driver, or — for a userspace
+    /// supplicant (`SecurityConfig::External`, 802.1X / FT / OWE) — the
+    /// association alone, with the port closed until userspace authorizes
+    /// it and its keys arriving as `ADD_KEY` (cfg80211 SME + mac80211).
     pub async fn associate_kernel(&self, req: AssociateRequest) -> Result<(), WirelessError> {
-        if matches!(req.security, SecurityConfig::External(_)) {
-            return Err(WirelessError::NotSupported);
-        }
         if self.shared.is_dead() || self.dead.load(Ordering::Acquire) {
             return Err(WirelessError::HardwareError);
         }
@@ -314,6 +393,13 @@ impl ModuleNetdev {
         else {
             return Err(WirelessError::Busy);
         };
+        // A new association has no keys; its control port is what this
+        // CONNECT configured (`cfg80211_crypto_settings`).
+        self.ext_ops.lock().clear();
+        self.sme.lock().reset(match &req.security {
+            SecurityConfig::External(ext) => Some(ext.control_port),
+            _ => None,
+        });
         let result = m.associate(&req).await;
         let bssid = m.connected_bssid();
         drop(m);
@@ -348,31 +434,81 @@ impl ModuleNetdev {
         r
     }
 
-    /// A `CONNECT` that left the BSS to the driver (all-zero BSSID): the
-    /// strongest matching network of the last scan
-    /// (`cfg80211_get_bss` in `cfg80211_sme_get_conn_ies`).
-    fn resolve_bss(&self, mut req: AssociateRequest) -> Option<AssociateRequest> {
+    /// A `CONNECT` that left the BSS to the driver (all-zero BSSID, or no
+    /// frequency): cfg80211's `cfg80211_get_conn_bss` over the module's
+    /// last scan when it is fresh enough, else after a scan for the SSID
+    /// (`cfg80211_conn_scan`), restricted to the requested frequency when
+    /// one was given ([`super::ko_policy::select_bss`]). A BSSID with no
+    /// frequency takes the frequency it was last seen on.
+    async fn resolve_bss(&self, mut req: AssociateRequest) -> Option<AssociateRequest> {
         if req.bssid != [0; 6] && req.frequency_mhz != 0 {
             return Some(req);
         }
-        let wpa2 = !matches!(req.security, SecurityConfig::Open);
-        let scan = self.last_scan.lock();
-        let bss = if req.bssid != [0; 6] {
-            scan.iter()
-                .find(|b| b.bssid == req.bssid)
-                .map(|b| (b.bssid, b.frequency_mhz))
-        } else if matches!(req.security, SecurityConfig::Wpa3 { .. }) {
-            scan.iter()
-                .filter(|b| b.ssid == req.ssid && matches!(b.security, BssSecurity::Wpa3))
-                .max_by_key(|b| b.rssi)
-                .map(|b| (b.bssid, b.frequency_mhz))
-        } else {
-            super::autoconnect::pick(&scan, &req.ssid, wpa2).map(|b| (b.bssid, b.frequency_mhz))
-        }?;
+        let pick = |scan: &[BssInfo], req: &AssociateRequest| -> Option<([u8; 6], u32)> {
+            if req.bssid != [0; 6] {
+                return scan
+                    .iter()
+                    .find(|b| b.bssid == req.bssid)
+                    .map(|b| (b.bssid, b.frequency_mhz));
+            }
+            let security = match req.security {
+                SecurityConfig::Open => super::ko_policy::ConnSecurity::Open,
+                SecurityConfig::Wpa3 { .. } => super::ko_policy::ConnSecurity::Sae,
+                _ => super::ko_policy::ConnSecurity::Psk,
+            };
+            super::ko_policy::select_bss(scan, &req.ssid, req.frequency_mhz, security, |b| {
+                self.offers_sae(b.bssid)
+            })
+        };
+        let fresh = {
+            let (scan, at_ms) = &*self.last_scan.lock();
+            let age = (platform::time::monotonic_ns() / 1_000_000).saturating_sub(*at_ms);
+            (age <= super::ko_policy::SCAN_RESULT_EXPIRE_MS)
+                .then(|| pick(scan, &req))
+                .flatten()
+        };
+        let bss = match fresh {
+            Some(bss) => bss,
+            None => {
+                // cfg80211_conn_scan: the SSID, on the one channel when given.
+                let scan = ScanRequest {
+                    ssids: alloc::vec![req.ssid.clone()],
+                    frequencies_mhz: if req.frequency_mhz != 0 {
+                        alloc::vec![req.frequency_mhz]
+                    } else {
+                        Vec::new()
+                    },
+                    channels: Vec::new(),
+                    active: true,
+                    random_mac: None,
+                    colocated_6ghz: false,
+                    duration_tu: None,
+                    duration_mandatory: false,
+                    extra_ies: Vec::new(),
+                };
+                let results = self.scan(scan).await.ok()?;
+                pick(&results, &req)?
+            }
+        };
         req.bssid = bss.0;
         req.frequency_mhz = bss.1;
         req.channel = frame::freq_to_channel(bss.1);
         Some(req)
+    }
+
+    /// Whether the scanned BSS's RSNE offers SAE (AKM 8).
+    fn offers_sae(&self, bssid: [u8; 6]) -> bool {
+        let Some(ies) = super::autoconnect::KernelConnect::scan_information_elements(self, bssid)
+        else {
+            return false;
+        };
+        super::mac_frame::find_elem(&ies, super::mac_frame::eid::RSN)
+            .and_then(narf_wireless::rsn::RsnIe::decode_body)
+            .is_some_and(|r| {
+                r.akms.contains(&narf_wireless::rsn::Suite::standard(
+                    narf_wireless::rsn::AKM_SAE,
+                ))
+            })
     }
 
     /// Deliver received frames to the stack (`narf_netif_rx`).
@@ -387,6 +523,56 @@ impl ModuleNetdev {
         n
     }
 
+    /// The userspace supplicant's queued operations, in order (the
+    /// built-in `run_ext_ops`, station subset): keys, port authorization
+    /// and control-port frames, built and protected by the key state at
+    /// this point.
+    async fn run_ext_ops(&self, m: &mut PciMac) {
+        loop {
+            let Some(op) = self.ext_ops.lock().pop_front() else {
+                return;
+            };
+            match op {
+                ExtOp::AddKey(k) => {
+                    let _ = m.ext_add_key(&k).await;
+                }
+                ExtOp::DelKey { idx, pairwise } => {
+                    let _ = m.ext_del_key(idx, pairwise).await;
+                }
+                ExtOp::Authorize(on) => {
+                    let _ = m.ext_set_authorized(on).await;
+                }
+                ExtOp::Tx { eth, no_encrypt } => {
+                    let _ = self
+                        .shared
+                        .tx_control_port_for(self.vdev_id, eth, no_encrypt)
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Received control-port frames: to nl80211's connection owner through
+    /// the host (`cfg80211_rx_control_port`), or up the netdev (PF_PACKET
+    /// on ETH_P_PAE) — the built-in `deliver_control_port`.
+    fn deliver_control_port(&self, frames: Vec<super::mac::ext::ControlPortRx>) {
+        let mut up = Vec::new();
+        for f in frames {
+            if f.over_nl80211 {
+                if let Some(rec) =
+                    super::ko_policy::ext_sme::encode_control_port_rx(&f.eth, f.decrypted)
+                {
+                    let _ = self.report(wifi::OP_CONTROL_PORT_RX, &rec);
+                }
+            } else {
+                up.push((f.eth, false));
+            }
+        }
+        if !up.is_empty() {
+            self.deliver(up);
+        }
+    }
+
     /// One pass of the runtime loop (the built-in `service_once`, station
     /// subset): RX delivery, firmware notices, MAC housekeeping, link loss.
     pub async fn service_once(&self) -> usize {
@@ -399,18 +585,16 @@ impl ModuleNetdev {
         let frames = self.shared.take_rx_for(self.vdev_id).await;
         let n = self.deliver(frames);
         if let Some(notice) = self.shared.take_fw_notice().await {
-            log(format_args!(
-                "firmware notice {:?}: crash recovery is not carried by the module build; \
-                 the radio is down until the module is reloaded",
-                notice
-            ));
-            platform::diag::note_wifi_crash();
-            self.dead.store(true, Ordering::Release);
-            self.link_down(None);
+            self.recover(notice).await;
             return n;
         }
         if let Some(mut m) = self.mac.try_lock() {
+            self.run_ext_ops(&mut m).await;
             let loss = m.poll().await;
+            let ctrl = m.take_control_port_rx();
+            if !ctrl.is_empty() {
+                self.deliver_control_port(ctrl);
+            }
             let linked = m.connected_bssid();
             let scan_idle = m.scan_state() == super::mac::ScanState::Idle;
             let why = if linked.is_none() {
@@ -432,6 +616,258 @@ impl ModuleNetdev {
         n
     }
 
+    /// Firmware crash recovery: Linux `ath11k_core_reset` (MHI `EE_RDDM`:
+    /// coredump, then `ath11k_hif_power_down` + `_power_up`) or the QMI
+    /// `SERVER_EXIT` / `FW_INIT_DONE` restart, then `ath11k_core_restart` →
+    /// `ath11k_core_reconfigure_on_crash` (core.c:2511-2603, qmi.c:3234-3267)
+    /// — all of it the runtime's shared [`Shared::recover_device`], which
+    /// also applies the reset failure gate and parks the device on failure.
+    /// Then `ath11k_core_post_reconfigure_recovery` → `ieee80211_restart_hw`
+    /// (core.c:2466-2509): the MAC is rebuilt over the new pdev and the
+    /// station reopened as `ieee80211_reconfig` does, and
+    /// `ath11k_mac_op_reconfig_complete` disconnects an associated station
+    /// ([`super::ko_policy::restart_disconnect`]). `true` when the radio came
+    /// back.
+    async fn recover(&self, notice: FwNotice) -> bool {
+        log(format_args!("firmware crashed ({:?}), recovering", notice));
+        let mut m = self.mac.lock().await;
+        let was_open = m.vif().is_some();
+        let pdev_id = m.pdev_id();
+        let dev =
+            match super::future_heap::build(|| self.shared.recover_device(notice, pdev_id)).await {
+                Ok(dev) => dev,
+                Err(_) => {
+                    // The runtime latched the failed step and parked the
+                    // device (Linux: "failed to reconfigure driver on crash
+                    // recovery"); nothing can reach the firmware any more.
+                    drop(m);
+                    self.give_up("firmware recovery failed");
+                    return false;
+                }
+            };
+        self.report_crash_dump();
+        let mut config = m.config();
+        config.powersave = self.power_save.load(Ordering::Acquire);
+        let mut caps = dev.caps;
+        caps.mac_addr = self.mac_addr;
+        let mut mac = Mac::new(
+            Port(self.shared.clone(), self.vdev_id, pdev_id),
+            Port(self.shared.clone(), self.vdev_id, pdev_id),
+            caps,
+            config,
+            dev.reg_info.as_deref(),
+        );
+        // ieee80211_reconfig: drv_start + drv_add_interface for the
+        // interface that was up.
+        let opened = !was_open || super::future_heap::build(|| self.ensure_open(&mut mac)).await;
+        *m = mac;
+        drop(m);
+        if !opened {
+            self.shared.park(Box::new(()));
+            self.give_up("reopening the station after recovery failed");
+            return false;
+        }
+        super::future_heap::build(|| self.shared.reconfig_complete()).await;
+        let bssid = self.connected().unwrap_or([0; 6]);
+        if let Some(why) = super::ko_policy::restart_disconnect(self.link_up(), bssid) {
+            self.link_down(Some(why));
+        }
+        platform::diag::note_wifi_recovered();
+        true
+    }
+
+    /// A recovery failed: the radio is gone until the module is reloaded.
+    fn give_up(&self, why: &str) {
+        log(format_args!(
+            "{why}; the radio is down until the module is reloaded"
+        ));
+        self.dead.store(true, Ordering::Release);
+        self.tx_bell.ring();
+        let bssid = self.connected().unwrap_or([0; 6]);
+        self.link_down(super::ko_policy::restart_disconnect(true, bssid));
+    }
+
+    /// Linux `ath11k_coredump_collect` hands the dump the reset captured to
+    /// `dev_coredumpv` (coredump.c:51), which userspace reads from
+    /// devcoredump. The module has no devcoredump export: the dump's
+    /// sections are logged and it is freed.
+    fn report_crash_dump(&self) {
+        if let Some(dump) = self.shared.take_firmware_crash_dump() {
+            log(format_args!(
+                "firmware coredump (not exported): paging {} rddm {} remote {} pageable {} \
+                 m3 {} bytes",
+                dump.paging.len(),
+                dump.rddm.len(),
+                dump.remote_mem.len(),
+                dump.pageable.len(),
+                dump.m3.len()
+            ));
+        }
+    }
+
+    /// `ieee80211_do_stop` for the station (the built-in netdev's
+    /// `do_stop`, station subset): leave the BSS, flush and purge TX,
+    /// delete the vdev, then stop the radio when this was its last user.
+    async fn do_stop(&self, m: &mut PciMac) {
+        if m.link().is_some() {
+            self.shared.flush_queues_for(self.vdev_id, true).await;
+            let _ = m.disassociate().await;
+        }
+        let why = m.take_disconnect();
+        self.link_down(why);
+        self.shared.lock().await.purge_txqs_for(self.vdev_id);
+        if let Err(e) = m.remove_interface().await {
+            log(format_args!(
+                "failed to delete vdev: (-{}) (step {})",
+                e,
+                super::runtime::step::IF_DOWN_VDEV_DELETE
+            ));
+        }
+        {
+            let mut g = self.shared.lock().await;
+            g.drop_vdev_mgmt(self.vdev_id);
+            if let Some(vdev) = g.vdev_mut(self.vdev_id) {
+                vdev.link.vif = None;
+                let pending: Vec<u32> = vdev.ack_frames.ids().collect();
+                for id in pending {
+                    vdev.ack_frames.remove(id);
+                    vdev.ack_status
+                        .push_back((id, super::txq::TxStatus::DROPPED));
+                }
+            }
+        }
+        if self.shared.release_radio_mac() {
+            m.stop().await;
+        } else {
+            m.leave_shared_start();
+        }
+    }
+
+    /// Linux's system suspend for WCN6855 without WoWLAN. The 21ME is not
+    /// in `ath11k_pm_quirk_table` (core.c:931-1045), so the policy is
+    /// `ATH11K_PM_DEFAULT`. cfg80211 `wiphy_suspend` → `cfg80211_leave_all`
+    /// disconnects the station (net/wireless/sysfs.c:104-106). mac80211's
+    /// suspend removes the interface and stops the hardware
+    /// (`ieee80211_stop_device`). `ath11k_core_suspend_default` waited for
+    /// TX completion and stopped the shadow timers, and
+    /// `ath11k_core_suspend_late` disables interrupts and powers the HIF
+    /// down (core.c:1204-1283) — the runtime's
+    /// [`Shared::system_hif_power_down`]. A radio already given up has
+    /// nothing to save and does not hold the machine awake. A failed
+    /// suspend (positive errno, as the runtime reports it) leaves the
+    /// station as it was.
+    pub async fn system_suspend(&self) -> Result<(), i32> {
+        if self.shared.is_dead() || self.dead.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if self.suspended.load(Ordering::Acquire) {
+            return Err(super::mac::errno::EBUSY);
+        }
+        let open = {
+            let mut m = self.mac.lock().await;
+            let open = m.vif().is_some();
+            if open {
+                super::future_heap::build(|| self.do_stop(&mut m)).await;
+            }
+            open
+        };
+        if let Err(errno) = super::future_heap::build(|| self.shared.system_hif_power_down()).await
+        {
+            if open {
+                let mut m = self.mac.lock().await;
+                let _ = self.ensure_open(&mut m).await;
+            }
+            return Err(errno);
+        }
+        self.reopen.store(open, Ordering::Release);
+        self.suspended.store(true, Ordering::Release);
+        log(format_args!("suspended (HIF powered down)"));
+        Ok(())
+    }
+
+    /// `ath11k_core_resume_early` (`ath11k_hif_power_up`), the restart that
+    /// follows FW_READY, and `ath11k_core_resume_default` waiting for it
+    /// (core.c:1285-1345): the runtime's
+    /// [`Shared::resume_after_system_suspend`] rebuilds firmware, CE, DP and
+    /// WMI. Then mac80211's `ieee80211_reconfig` restarts the hardware and
+    /// reopens the station if it was up; association is userspace's, as
+    /// cfg80211 left it at suspend. A failed resume gives the radio up.
+    pub async fn system_resume(&self) -> Result<(), i32> {
+        if !self.suspended.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let dev =
+            match super::future_heap::build(|| self.shared.resume_after_system_suspend()).await {
+                Ok(dev) => dev,
+                Err(e) => {
+                    self.give_up("firmware restart after resume failed");
+                    return Err(e.errno);
+                }
+            };
+        let reopen = self.reopen.swap(false, Ordering::AcqRel);
+        let mut m = self.mac.lock().await;
+        let mut config = m.config();
+        config.powersave = self.power_save.load(Ordering::Acquire);
+        let pdev_id = m.pdev_id();
+        let mut caps = dev.caps;
+        caps.mac_addr = self.mac_addr;
+        let mut mac = Mac::new(
+            Port(self.shared.clone(), self.vdev_id, pdev_id),
+            Port(self.shared.clone(), self.vdev_id, pdev_id),
+            caps,
+            config,
+            dev.reg_info.as_deref(),
+        );
+        let opened = !reopen || super::future_heap::build(|| self.ensure_open(&mut mac)).await;
+        *m = mac;
+        drop(m);
+        if !opened {
+            self.shared.park(Box::new(()));
+            self.give_up("reopening the station after resume failed");
+            return Err(super::runtime::EIO);
+        }
+        super::future_heap::build(|| self.shared.reconfig_complete()).await;
+        log(format_args!("resumed"));
+        Ok(())
+    }
+
+    /// The device into reset: Linux `ath11k_pci_power_down(ab, false)`
+    /// (pci.c:842-856, aspm restore, force wake, MSI off, `mhi_stop`,
+    /// `sw_reset(false)`). With `deinit` (module removal), first the rest of
+    /// `ath11k_core_deinit` (core.c:2720-2734): `ath11k_core_pdev_destroy`
+    /// unregisters the MAC, which closes the station, and
+    /// `ath11k_core_stop` sends `wlan_mode OFF` unless the firmware crashed.
+    /// Servicing stops for good. `true` when the device is powered down
+    /// (now, or already for system sleep); `false` when the runtime gave
+    /// the device up and only the register reset is left.
+    async fn power_down(&self, deinit: bool) -> bool {
+        self.dead.store(true, Ordering::Release);
+        // The parked TX pump sees `dead` and ends.
+        self.tx_bell.ring();
+        if self.shared.is_dead() {
+            return false;
+        }
+        if deinit {
+            {
+                let mut m = self.mac.lock().await;
+                if m.vif().is_some() {
+                    super::future_heap::build(|| self.do_stop(&mut m)).await;
+                }
+            }
+            if !self.suspended.load(Ordering::Acquire) {
+                let mut rt = self.shared.lock().await;
+                if !rt.crash_flush {
+                    use super::core::QmiFw as _;
+                    super::future_heap::build(|| rt.core.qmi.firmware_stop()).await;
+                }
+            }
+        }
+        self.suspended.load(Ordering::Acquire)
+            || super::future_heap::build(|| self.shared.system_hif_power_down())
+                .await
+                .is_ok()
+    }
+
     /// The runtime loop task.
     async fn run(self: Arc<Self>) {
         loop {
@@ -443,7 +879,10 @@ impl ModuleNetdev {
         }
     }
 
-    /// The TX pump: frames the stack queued → the runtime's per-AC TXQs.
+    /// The TX pump: frames the stack queued → the runtime's per-AC TXQs,
+    /// at most [`TX_BATCH`] per step. With nothing queued it parks on the
+    /// doorbell [`tx_callback`] rings (dp audit F12: it used to re-arm a
+    /// 1 ms sleep forever).
     async fn tx_pump(self: Arc<Self>) {
         loop {
             if self.dead.load(Ordering::Acquire) {
@@ -455,8 +894,7 @@ impl ModuleNetdev {
                 q.drain(..n).map(|f| (f, false, false)).collect()
             };
             if batch.is_empty() {
-                platform::time::SleepUntil::new(platform::time::Deadline::after_ms(1).as_instant())
-                    .await;
+                self.tx_bell.wait().await;
                 continue;
             }
             if !self.link_up() {
@@ -509,6 +947,8 @@ extern "C" fn tx_callback(_dev: u64, frame: *const u8, len: usize) -> i32 {
         return ENOBUFS;
     }
     q.push_back(bytes);
+    drop(q);
+    dev.tx_bell.ring();
     0
 }
 
@@ -526,9 +966,11 @@ extern "C" fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
     };
     match event {
         wifi::EVENT_SCAN_REQUEST => {
-            let Some(req) = decode_scan_request(&bytes) else {
+            let Some(req) = super::ko_policy::decode_scan_request(&bytes) else {
                 return -22;
             };
+            // A SCAN_ABORT after this request is for this scan.
+            dev.scan_abort.clear();
             platform::spawn(async move { scan_and_report(&dev, req).await });
             0
         }
@@ -538,7 +980,7 @@ extern "C" fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
             };
             platform::spawn(async move {
                 let (bssid, frequency) = (req.bssid, req.frequency_mhz);
-                let result = match dev.resolve_bss(req) {
+                let result = match dev.resolve_bss(req).await {
                     Some(req) => dev.associate_kernel(req).await,
                     None => Err(WirelessError::InvalidArgs),
                 };
@@ -564,9 +1006,83 @@ extern "C" fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
             });
             0
         }
-        // The MAC's scan has no cancellation hook here; the result of an
-        // aborted scan is simply discarded by the host.
-        wifi::EVENT_SCAN_ABORT => 0,
+        // cfg80211 aborted the scan (`ath11k_mac_op_cancel_hw_scan` →
+        // `ath11k_scan_abort`): the running scan is dropped, which leaves
+        // its lease to have the runtime loop stop the firmware scan.
+        wifi::EVENT_SCAN_ABORT => {
+            dev.scan_abort.ring();
+            0
+        }
+        // nl80211 SET_POWER_SAVE → `ieee80211_set_power_mgmt` →
+        // `ieee80211_recalc_ps_vif` (BSS_CHANGED_PS →
+        // `ath11k_mac_vif_setup_ps`): the MAC applies it once associated
+        // and authorized, and turns it off at once.
+        wifi::EVENT_ADD_KEY => {
+            let Some(key) = super::ko_policy::ext_sme::decode_add_key(&bytes) else {
+                return -22;
+            };
+            let ap = dev.connected();
+            if let Err(errno) = dev.sme.lock().add_key(ap, &key) {
+                return -errno;
+            }
+            dev.ext_ops.lock().push_back(ExtOp::AddKey(key));
+            0
+        }
+        wifi::EVENT_DEL_KEY => {
+            let Some((idx, pairwise, peer)) = super::ko_policy::ext_sme::decode_del_key(&bytes)
+            else {
+                return -22;
+            };
+            let ap = dev.connected();
+            if let Err(errno) = dev.sme.lock().del_key(ap, idx, pairwise, peer) {
+                return -errno;
+            }
+            dev.ext_ops
+                .lock()
+                .push_back(ExtOp::DelKey { idx, pairwise });
+            0
+        }
+        wifi::EVENT_SET_AUTHORIZED => {
+            let Some((peer, on)) = super::ko_policy::ext_sme::decode_authorized(&bytes) else {
+                return -22;
+            };
+            if let Err(errno) = dev.sme.lock().authorize(dev.connected(), peer) {
+                return -errno;
+            }
+            dev.ext_ops.lock().push_back(ExtOp::Authorize(on));
+            0
+        }
+        wifi::EVENT_CONTROL_PORT_TX => {
+            let Some((dest, proto, no_encrypt, pdu)) =
+                super::ko_policy::ext_sme::decode_control_port_tx(&bytes)
+            else {
+                return -22;
+            };
+            if let Err(errno) = dev.sme.lock().control_port_tx(proto) {
+                return -errno;
+            }
+            let mut eth = Vec::with_capacity(14 + pdu.len());
+            eth.extend_from_slice(&dest);
+            eth.extend_from_slice(&dev.mac_addr);
+            eth.extend_from_slice(&proto.to_be_bytes());
+            eth.extend_from_slice(pdu);
+            dev.ext_ops.lock().push_back(ExtOp::Tx { eth, no_encrypt });
+            0
+        }
+        wifi::EVENT_SET_POWER_SAVE => {
+            let Some(&enabled) = bytes.first() else {
+                return -22;
+            };
+            if enabled > 1 {
+                return -22;
+            }
+            let enabled = enabled == 1;
+            dev.power_save.store(enabled, Ordering::Release);
+            platform::spawn(async move {
+                dev.mac.lock().await.set_power_save(enabled).await;
+            });
+            0
+        }
         _ => -95,
     }
 }
@@ -592,6 +1108,9 @@ async fn scan_and_report(dev: &ModuleNetdev, req: ScanRequest) {
             0i32
         }
         Err(WirelessError::Busy) => -16,
+        // An aborted (or timed-out) scan; the host ignores a SCAN_DONE for a
+        // scan it aborted.
+        Err(WirelessError::Timeout) => -110,
         Err(_) => -5,
     };
     let _ = dev.report(wifi::OP_SCAN_DONE, &status.to_le_bytes());
@@ -642,40 +1161,6 @@ fn encode_scan_result(bss: &BssInfo, ies: &[u8]) -> Vec<u8> {
     out
 }
 
-fn decode_scan_request(b: &[u8]) -> Option<ScanRequest> {
-    if b.len() < 8 {
-        return None;
-    }
-    let active = b[0] & 1 != 0;
-    let (n_freq, n_ssid) = (usize::from(b[1]), usize::from(b[2]));
-    let ie_len = usize::from(u16::from_le_bytes([b[4], b[5]]));
-    let mut at = 8;
-    let mut frequencies_mhz = Vec::with_capacity(n_freq);
-    for _ in 0..n_freq {
-        let f = b.get(at..at + 4)?;
-        frequencies_mhz.push(u32::from_le_bytes([f[0], f[1], f[2], f[3]]));
-        at += 4;
-    }
-    let mut ssids = Vec::with_capacity(n_ssid);
-    for _ in 0..n_ssid {
-        let len = usize::from(*b.get(at)?);
-        ssids.push(b.get(at + 1..at + 1 + len)?.to_vec());
-        at += 1 + len;
-    }
-    let extra_ies = b.get(at..at + ie_len)?.to_vec();
-    Some(ScanRequest {
-        ssids,
-        frequencies_mhz,
-        channels: Vec::new(),
-        active,
-        random_mac: None,
-        colocated_6ghz: false,
-        duration_tu: None,
-        duration_mandatory: false,
-        extra_ies,
-    })
-}
-
 fn decode_connect(b: &[u8]) -> Option<AssociateRequest> {
     if b.len() < 20 {
         return None;
@@ -698,6 +1183,9 @@ fn decode_connect(b: &[u8]) -> Option<AssociateRequest> {
         wifi::SECURITY_SAE => SecurityConfig::Wpa3 {
             password: secret.to_vec(),
         },
+        wifi::SECURITY_EXTERNAL => {
+            SecurityConfig::External(super::ko_policy::ext_sme::decode_external_security(secret)?)
+        }
         _ => return None,
     };
     Some(AssociateRequest {
@@ -745,18 +1233,8 @@ fn encode_register_wiphy(ifindex: u32, mac_addr: [u8; 6], m: &PciMac) -> Vec<u8>
     {
         hw |= 4;
     }
-    // `ath11k_mac_register`'s suites the host recognises (TKIP left out:
-    // the host advertises at most eight, and TKIP is the one to drop).
-    let ciphers = [
-        narf_wireless::CIPHER_SUITE_CCMP,
-        narf_wireless::CIPHER_SUITE_GCMP,
-        narf_wireless::CIPHER_SUITE_CCMP_256,
-        narf_wireless::CIPHER_SUITE_GCMP_256,
-        narf_wireless::CIPHER_SUITE_AES_CMAC,
-        narf_wireless::CIPHER_SUITE_BIP_CMAC_256,
-        narf_wireless::CIPHER_SUITE_BIP_GMAC_128,
-        narf_wireless::CIPHER_SUITE_BIP_GMAC_256,
-    ];
+    // ath11k's `cipher_suites[]`, the built-in netdev's list too.
+    let ciphers = super::mac::CIPHER_SUITES;
     let bands: Vec<(u32, &Vec<u8>)> = [(2412u32, &b2), (5180, &b5), (5955, &b6)]
         .into_iter()
         .filter(|(_, list)| !list.is_empty())
@@ -768,7 +1246,22 @@ fn encode_register_wiphy(ifindex: u32, mac_addr: [u8; 6], m: &PciMac) -> Vec<u8>
     out.push(hw);
     out.push(ciphers.len() as u8);
     out.push(bands.len() as u8);
-    out.push(wifi::FLAG_PSK_OFFLOAD | wifi::FLAG_SAE_OFFLOAD | wifi::FLAG_REPORTS_DISCONNECT);
+    // `ath11k_mac_register` sets SUPPORTS_PS / SUPPORTS_DYNAMIC_PS
+    // (mac.c:10508-10509); station power save itself is gated on
+    // `supports_sta_ps`, true for WCN6855.
+    // The userspace supplicant path the built-in netdev carries through
+    // `mac/ext.rs` (`supports_external_supplicant`).
+    let mut flags = wifi::FLAG_PSK_OFFLOAD
+        | wifi::FLAG_SAE_OFFLOAD
+        | wifi::FLAG_REPORTS_DISCONNECT
+        | wifi::FLAG_POWER_SAVE
+        | wifi::FLAG_EXTERNAL_SME;
+    // `ath11k_mac_register`: NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR when the
+    // firmware has WMI_TLV_SERVICE_SPOOF_MAC_SUPPORT.
+    if m.supports_scan_random_mac() {
+        flags |= wifi::FLAG_SCAN_RANDOM_MAC;
+    }
+    out.push(flags);
     out.push(16); // max scan SSIDs (the built-in netdev's)
     out.push(0);
     out.extend_from_slice(&512u16.to_le_bytes());
@@ -840,8 +1333,15 @@ pub fn register_pci_module(
         frequency: AtomicU32::new(0),
         up: AtomicBool::new(false),
         dead: AtomicBool::new(false),
+        suspended: AtomicBool::new(false),
+        reopen: AtomicBool::new(false),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
-        last_scan: IrqSafeSpinLock::new(Vec::new()),
+        tx_bell: super::ko_policy::Doorbell::new(),
+        scan_abort: super::ko_policy::Doorbell::new(),
+        power_save: AtomicBool::new(true),
+        sme: IrqSafeSpinLock::new(super::ko_policy::ext_sme::StationSme::default()),
+        ext_ops: IrqSafeSpinLock::new(VecDeque::new()),
+        last_scan: IrqSafeSpinLock::new((Vec::new(), 0)),
     });
     let rc = dev.report(wifi::OP_REGISTER_WIPHY, &wiphy);
     if rc != 0 {
@@ -868,4 +1368,81 @@ pub fn register_pci_module(
         Err(e) => log(format_args!("ignoring ath11k.* parameters: {:?}", e)),
     }
     alloc::format!("wlan (ifindex {ifindex})")
+}
+
+/// The device PM callback's suspend/resume state (`pci_kabi.rs` registers
+/// the callback with `narf_register_device_pm`).
+static PM: super::ko_policy::PolledPm = super::ko_policy::PolledPm::new();
+
+/// `narf_register_device_pm` events for the bound radio. Suspend and resume
+/// run on the executor and are polled ([`super::ko_policy::PolledPm`]).
+/// Before the netdev exists (firmware still booting) there is nothing to
+/// suspend, as Linux's `ath11k_core_continue_suspend_resume` returns 0
+/// while `ab->pdevs[0].ar` is unset (core.c:1138-1153).
+pub fn device_pm(event: u32, _target: u32) -> i32 {
+    use super::ko_policy::pm;
+    match event {
+        pm::SUSPEND | pm::RESUME => {
+            let Some(dev) = netdev() else {
+                return 0;
+            };
+            let rc = PM.poll(event, || {
+                platform::spawn(async move {
+                    let r = if event == pm::SUSPEND {
+                        dev.system_suspend().await
+                    } else {
+                        dev.system_resume().await
+                    };
+                    // The runtime's errnos are positive; the KABI's negative.
+                    PM.finish(event, r.map_or_else(|e| -e.abs(), |()| 0));
+                })
+            });
+            if rc == pm::IN_PROGRESS {
+                let _ = platform::EXEC.run();
+            }
+            rc
+        }
+        pm::SHUTDOWN => {
+            super::pci::shutdown();
+            0
+        }
+        _ => -22,
+    }
+}
+
+/// How long shutdown and removal drive the executor for the power-down
+/// before falling back to the register-only reset. MHI's graceful power
+/// down polls RESET / READY for up to the controller timeout; a device that
+/// stops answering must not hold reboot or `rmmod` forever.
+const POWER_DOWN_BUDGET_MS: u64 = 10_000;
+
+/// Run [`ModuleNetdev::power_down`] to completion from a synchronous
+/// upcall (module exit or the kernel's shutdown hook, where nothing else
+/// may run the executor for us). `true` when the device was powered down
+/// in time.
+fn power_down_sync(dev: Arc<ModuleNetdev>, deinit: bool) -> bool {
+    let done = Arc::new(AtomicU32::new(0));
+    let flag = done.clone();
+    platform::spawn(async move {
+        let powered = dev.power_down(deinit).await;
+        flag.store(if powered { 1 } else { 2 }, Ordering::Release);
+    });
+    platform::run_until(|| done.load(Ordering::Acquire) != 0, POWER_DOWN_BUDGET_MS)
+        && done.load(Ordering::Acquire) == 1
+}
+
+/// Linux `ath11k_pci_shutdown` (pci.c:1207-1214): the radio into reset
+/// before reboot or power-off. `true` when the runtime powered it down; the
+/// caller resets it by register otherwise.
+pub fn shutdown_netdev() -> bool {
+    netdev().is_some_and(|dev| power_down_sync(dev, false))
+}
+
+/// Linux `ath11k_pci_remove` (pci.c:1173-1205) on module exit:
+/// `ath11k_core_deinit` and the HIF power-down, so unload leaves the device
+/// in reset rather than only with bus mastering off. `true` when the
+/// runtime powered it down; the caller resets it by register otherwise.
+pub fn remove_netdev() -> bool {
+    let dev = NETDEV.lock().take();
+    dev.is_some_and(|dev| power_down_sync(dev, true))
 }

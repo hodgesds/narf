@@ -68,3 +68,12 @@ static KPARAMS: [u8; 29] = *b"ssid=\npsk=\npassphrase=\nscan=\n";
 fn do_register() {
     ath11k::register_module();
 }
+
+/// Module exit (`rmmod`): Linux `ath11k_pci_remove` for the bound radio —
+/// the station closed, `wlan_mode OFF`, the HIF powered down into reset —
+/// then the executor stops.
+#[cfg(feature = "module")]
+#[unsafe(no_mangle)]
+pub extern "C" fn narf_module_exit() {
+    ath11k::pci::exit();
+}

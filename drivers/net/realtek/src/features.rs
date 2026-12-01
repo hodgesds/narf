@@ -65,6 +65,8 @@
 
 #[cfg(feature = "module")]
 use crate::platform::net as narf_net;
+#[cfg(feature = "module")]
+use crate::platform::{scheduler as narf_scheduler, time as narf_time};
 
 use crate::platform::MmioRegion;
 use alloc::vec::Vec;
@@ -415,8 +417,17 @@ pub enum WolMagic {
 pub enum WolPmeReg {
     /// `Config1` bit 0 (`PMEnable`) — VER_02..06.
     Config1,
-    /// `Config2` bit 0 (`PME_SIGNAL`) — VER_34, VER_37, VER_39..LAST.
+    /// `Config2` bit 0, as the RTL8125/8126/8127 drivers program it.
+    ///
+    /// LINUX-GAP (8125 family, kept unchanged on purpose): Linux's
+    /// `__rtl8169_set_wol` sets `PME_SIGNAL`, which is `Config2` **bit 5**
+    /// (r8169_main.c:291), on VER_34, VER_37 and VER_39..LAST — the 8125
+    /// family included. The r8169 driver uses [`WolPmeReg::Config2PmeSignal`];
+    /// moving the 8125 drivers over is their change to make.
     Config2,
+    /// `Config2` bit 5 (`PME_SIGNAL`, "8168c and later") — Linux's PME
+    /// register for VER_34, VER_37 and VER_39..LAST.
+    Config2PmeSignal,
     /// No PME register is programmed for this class (Linux's
     /// default arm); WoL still programs `Config3`/`Config5`.
     None,
@@ -434,8 +445,11 @@ pub const CONFIG5_MWF: u8 = 1 << 5;
 pub const CONFIG5_BWF: u8 = 1 << 6;
 /// `Config5` LanWake enable bit.
 pub const CONFIG5_LANWAKE: u8 = 1 << 1;
-/// `Config1` PME enable / `Config2` PME signal bit (both bit 0).
+/// `Config1` PME enable (`PMEnable`, bit 0) — also the bit the
+/// [`WolPmeReg::Config2`] (8125-family) arm sets in `Config2`.
 pub const CONFIG_PME_BIT: u8 = 1 << 0;
+/// `Config2` `PME_SIGNAL` (bit 5, r8169_main.c:291).
+pub const CONFIG2_PME_SIGNAL: u8 = 1 << 5;
 
 /// The magic-packet step `apply_wol` could not perform on the plain
 /// MMIO map, returned so the caller performs it on the right window
@@ -514,18 +528,19 @@ pub unsafe fn apply_wol<R: RegFile>(
     // SAFETY: as above.
     unsafe { regs.write8(REG_CONFIG5, c5) };
 
-    let (reg, do_pme) = match pme {
-        WolPmeReg::Config1 => (REG_CONFIG1, true),
-        WolPmeReg::Config2 => (REG_CONFIG2, true),
-        WolPmeReg::None => (REG_CONFIG1, false),
+    let (reg, bit, do_pme) = match pme {
+        WolPmeReg::Config1 => (REG_CONFIG1, CONFIG_PME_BIT, true),
+        WolPmeReg::Config2 => (REG_CONFIG2, CONFIG_PME_BIT, true),
+        WolPmeReg::Config2PmeSignal => (REG_CONFIG2, CONFIG2_PME_SIGNAL, true),
+        WolPmeReg::None => (REG_CONFIG1, 0, false),
     };
     if do_pme {
         // SAFETY: as above.
         let mut v = unsafe { regs.read8(reg) };
         if opts.0 != 0 {
-            v |= CONFIG_PME_BIT;
+            v |= bit;
         } else {
-            v &= !CONFIG_PME_BIT;
+            v &= !bit;
         }
         // SAFETY: as above.
         unsafe { regs.write8(reg, v) };
@@ -550,80 +565,140 @@ pub const ERI_READ_CMD: u32 = 0x0000_0000;
 pub const ERI_TYPE_SHIFT: u32 = 16;
 /// ERIAR EXGMAC register type (`ERIAR_EXGMAC`).
 pub const ERI_TYPE_EXGMAC: u32 = 0x00 << ERI_TYPE_SHIFT;
+/// ERIAR OOB register type (`ERIAR_OOB`, r8169_main.c:375): the
+/// DASH/out-of-band side of the 8168ep (`r8168ep_ocp_read` /
+/// `r8168ep_ocp_write`, r8169_main.c:1423-1441).
+pub const ERI_TYPE_OOB: u32 = 0x02 << ERI_TYPE_SHIFT;
 /// ERIAR byte-mask field shift (`ERIAR_MASK_SHIFT`).
 pub const ERI_MASK_SHIFT: u32 = 12;
 /// ERIAR all-bytes mask (`ERIAR_MASK_1111`).
 pub const ERI_MASK_1111: u32 = 0xf << ERI_MASK_SHIFT;
 /// ERIAR single low-byte mask (`ERIAR_MASK_0001`).
 pub const ERI_MASK_0001: u32 = 0x1 << ERI_MASK_SHIFT;
+/// ERIAR low-two-bytes mask (`ERIAR_MASK_0011`).
+pub const ERI_MASK_0011: u32 = 0x3 << ERI_MASK_SHIFT;
 /// ERI register holding the 8168evl magic-packet bit.
 pub const ERI_MAGIC_ADDR: u32 = 0x0dc;
 /// 8168evl magic-packet wake bit (`MagicPacket_v2`).
 pub const ERI_MAGIC_PACKET_V2: u32 = 1 << 16;
-/// Bounded completion poll for an ERIAR command, in bare register
-/// reads. Linux waits 100 iterations of 100 µs (a 10 ms window);
-/// this spin covers the same window in spirit for a device that
-/// completes in microseconds, without a sleep primitive on this
-/// path. A stuck device therefore costs a bounded spin, never a
-/// hang; the read then reports all-ones, as Linux does (`~0`).
-pub const ERI_POLL_ITERS: usize = 100_000;
+/// ERIAR completion poll interval: Linux `_rtl_eri_write` /
+/// `_rtl_eri_read` call `rtl_loop_wait_*(tp, &rtl_eriar_cond, 100,
+/// 100)` (r8169_main.c:1059, 1075) — 100 checks, 100 µs apart.
+pub const ERI_POLL_US: u64 = 100;
+/// ERIAR completion poll count (see [`ERI_POLL_US`]).
+pub const ERI_POLL_COUNT: u64 = 100;
+
+/// Wait up to `count * us` microseconds for `cond` — the window of
+/// Linux's `rtl_loop_wait(tp, c, us, count, high)` (r8169_main.c:893),
+/// through `narf_scheduler::responsive_spin_until` so the sleep
+/// pumps keep running. Returns whether `cond` held. A device that
+/// completes immediately costs one check.
+pub fn wait_us(us: u64, count: u64, cond: impl FnMut() -> bool) -> bool {
+    narf_scheduler::responsive_spin_until(cond, narf_time::Deadline::after_us(us * count))
+}
 
 /// Write an ERI register, in Linux's `_rtl_eri_write` shape
-/// (EXGMAC type): data to `ERIDR`, then the command word
-/// (`WRITE_CMD | type | mask | addr`) to `ERIAR`, then poll until
-/// the flag clears. The mask selects byte lanes, one bit per byte
-/// (bit `n` enables byte `n`), as Linux's `ERIAR_MASK_*`
-/// constants encode it.
+/// (r8169_main.c:1047): data to `ERIDR`, then the command word
+/// (`WRITE_CMD | cmd_type | mask | addr`) to `ERIAR`, then wait
+/// [`ERI_POLL_COUNT`] x [`ERI_POLL_US`] for the flag to clear.
+/// `cmd_type` is the ERIAR type field ([`ERI_TYPE_EXGMAC`] /
+/// [`ERI_TYPE_OOB`]) plus any extra command bits the caller's chip
+/// needs (Linux's `r8168fp_adjust_ocp_cmd`). The mask selects byte
+/// lanes, one bit per byte (bit `n` enables byte `n`), as Linux's
+/// `ERIAR_MASK_*` constants encode it.
 ///
 /// Misaligned `addr` or an empty `mask` is a no-op, as Linux's
-/// `WARN` + return is.
+/// `WARN` + return is. A write that never completes is not an
+/// error, as in Linux.
 ///
 /// # Safety
 ///
 /// The caller must own the register window exclusively; the
 /// `RegFile` contract of `regs` applies.
-pub unsafe fn eri_write<R: RegFile>(regs: &mut R, addr: u32, mask: u32, val: u32) {
+pub unsafe fn eri_write_type<R: RegFile>(
+    regs: &mut R,
+    addr: u32,
+    mask: u32,
+    val: u32,
+    cmd_type: u32,
+) {
     if addr & 3 != 0 || mask == 0 {
         return;
     }
     // SAFETY: caller owns the register window (see above).
     unsafe { regs.write32(ERI_DATA_REG, val) };
-    let cmd = ERI_WRITE_CMD | ERI_TYPE_EXGMAC | mask | addr;
+    let cmd = ERI_WRITE_CMD | cmd_type | mask | addr;
     // SAFETY: as above.
     unsafe { regs.write32(ERI_ADDR_REG, cmd) };
-    for _ in 0..ERI_POLL_ITERS {
-        // SAFETY: as above.
-        if unsafe { regs.read32(ERI_ADDR_REG) } & ERI_FLAG == 0 {
-            return;
-        }
-    }
+    let regs = &*regs;
+    // SAFETY: as above.
+    let _ = wait_us(ERI_POLL_US, ERI_POLL_COUNT, || unsafe {
+        regs.read32(ERI_ADDR_REG) & ERI_FLAG == 0
+    });
+}
+
+/// Write an EXGMAC ERI register (Linux `rtl_eri_write`,
+/// r8169_main.c:1062).
+///
+/// # Safety
+///
+/// As [`eri_write_type`].
+pub unsafe fn eri_write<R: RegFile>(regs: &mut R, addr: u32, mask: u32, val: u32) {
+    // SAFETY: forwarded contract.
+    unsafe { eri_write_type(regs, addr, mask, val, ERI_TYPE_EXGMAC) }
 }
 
 /// Read an ERI register, in Linux's `_rtl_eri_read` shape
-/// (EXGMAC type): the command word (`READ_CMD | type |
-/// `MASK_1111 | addr`) to `ERIAR`, then poll until the flag sets
-/// and return `ERIDR`. A stuck device (or a misaligned `addr`)
-/// yields `u32::MAX`, as Linux's `~0` on timeout.
+/// (r8169_main.c:1068): the command word (`READ_CMD | cmd_type |
+/// MASK_1111 | addr`) to `ERIAR`, then wait for the flag to set and
+/// return `ERIDR`. A stuck device (or a misaligned `addr`) yields
+/// `u32::MAX`, as Linux's `~0` on timeout.
 ///
 /// # Safety
 ///
 /// The caller must own the register window exclusively; the
 /// `RegFile` contract of `regs` applies.
-pub unsafe fn eri_read<R: RegFile>(regs: &mut R, addr: u32) -> u32 {
+pub unsafe fn eri_read_type<R: RegFile>(regs: &mut R, addr: u32, cmd_type: u32) -> u32 {
     if addr & 3 != 0 {
         return u32::MAX;
     }
-    let cmd = ERI_READ_CMD | ERI_TYPE_EXGMAC | ERI_MASK_1111 | addr;
+    let cmd = ERI_READ_CMD | cmd_type | ERI_MASK_1111 | addr;
     // SAFETY: caller owns the register window (see above).
     unsafe { regs.write32(ERI_ADDR_REG, cmd) };
-    for _ in 0..ERI_POLL_ITERS {
-        // SAFETY: as above.
-        if unsafe { regs.read32(ERI_ADDR_REG) } & ERI_FLAG != 0 {
-            // SAFETY: as above.
-            return unsafe { regs.read32(ERI_DATA_REG) };
-        }
+    let regs = &*regs;
+    // SAFETY: as above.
+    let ready = wait_us(ERI_POLL_US, ERI_POLL_COUNT, || unsafe {
+        regs.read32(ERI_ADDR_REG) & ERI_FLAG != 0
+    });
+    if !ready {
+        return u32::MAX;
     }
-    u32::MAX
+    // SAFETY: as above.
+    unsafe { regs.read32(ERI_DATA_REG) }
+}
+
+/// Read an EXGMAC ERI register (Linux `rtl_eri_read`,
+/// r8169_main.c:1079).
+///
+/// # Safety
+///
+/// As [`eri_read_type`].
+pub unsafe fn eri_read<R: RegFile>(regs: &mut R, addr: u32) -> u32 {
+    // SAFETY: forwarded contract.
+    unsafe { eri_read_type(regs, addr, ERI_TYPE_EXGMAC) }
+}
+
+/// `rtl_w0w1_eri` (r8169_main.c:1084): full-dword read-modify-write,
+/// `(cur & !clear) | set`.
+///
+/// # Safety
+///
+/// As [`eri_write_type`].
+pub unsafe fn eri_w0w1<R: RegFile>(regs: &mut R, addr: u32, set: u32, clear: u32) {
+    // SAFETY: caller owns the register window (see above).
+    let cur = unsafe { eri_read(regs, addr) };
+    // SAFETY: as above.
+    unsafe { eri_write(regs, addr, ERI_MASK_1111, (cur & !clear) | set) };
 }
 
 /// Set ERI bits, in Linux's `rtl_eri_set_bits` shape: full-dword
@@ -1493,14 +1568,18 @@ pub fn v2_csum_words(
     })
 }
 
-/// Build the v2 TSO words: `GTSENV` + `GTTCPHO` in word0, MSS +
-/// IP/TCP checksum bits in word1. Mirrors
-/// `rtl8169_tso_csum_v2`, including its OR of the IPv6 checksum
-/// bit into the MSS field for IPv6 (the bit doubles as MSS bit
-/// 10 there; Linux ORs it unconditionally, so this builder does
-/// too rather than inventing a different layout). `None` when
-/// `mss` exceeds [`MSS_MAX`] or `gt_tcpho` exceeds
+/// Build the v2 TSO words as the RTL8125/8126/8127 drivers program
+/// them: `GTSENV` + `GTTCPHO` in word0, MSS + IP/TCP checksum bits in
+/// word1. `None` when `mss` exceeds [`MSS_MAX`] or `gt_tcpho` exceeds
 /// [`GTTCPHO_MAX`].
+///
+/// LINUX-GAP (8125 family, kept unchanged on purpose): Linux's
+/// `rtl8169_tso_csum_v2` (r8169_main.c:4469-4489) puts *only* the MSS
+/// in opts2 for a TSO frame; the checksum bits belong to its
+/// CHECKSUM_PARTIAL arm. `TD1_IPv6_CS` is bit 28 = MSS bit 10, so for
+/// IPv6 this word also adds 1024 to any MSS below 1024. The r8169
+/// driver uses [`v2_tso_words_mss_only`]; moving the 8125 family over
+/// is that driver's change to make.
 pub fn v2_tso_words(
     ip: IpVersion,
     mss: u16,
@@ -1518,6 +1597,92 @@ pub fn v2_tso_words(
         word0: gtsenv | ((gt_tcpho as u32) << TCPHO_SHIFT),
         word1: v2_ip_cs(ip) | TD1_TCP_CS | ((mss as u32) << TD1_MSS_SHIFT) | tx_vlan_word(vlan),
     })
+}
+
+/// Build the v2 TSO words exactly as Linux's `rtl8169_tso_csum_v2`
+/// does for a GSO frame (r8169_main.c:4474-4489): word0 = `GTSENV4` /
+/// `GTSENV6` | transport offset << `GTTCPHO_SHIFT`; word1 = MSS <<
+/// `TD1_MSS_SHIFT` and nothing else (plus the VLAN insert field from
+/// `rtl8169_tx_vlan_tag`). `None` when `mss` exceeds [`MSS_MAX`] or
+/// `gt_tcpho` exceeds [`GTTCPHO_MAX`] — Linux's `features_check` drops
+/// TSO for such frames (:4663-4665).
+pub fn v2_tso_words_mss_only(
+    ip: IpVersion,
+    mss: u16,
+    gt_tcpho: u16,
+    vlan: Option<u16>,
+) -> Option<OffloadWords> {
+    if mss > MSS_MAX || gt_tcpho > GTTCPHO_MAX {
+        return None;
+    }
+    let gtsenv = match ip {
+        IpVersion::V4 => TD1_GTSENV4,
+        IpVersion::V6 => TD1_GTSENV6,
+    };
+    Some(OffloadWords {
+        word0: gtsenv | ((gt_tcpho as u32) << TCPHO_SHIFT),
+        word1: ((mss as u32) << TD1_MSS_SHIFT) | tx_vlan_word(vlan),
+    })
+}
+
+/// `ETH_ZLEN`: the shortest frame the chip may checksum.
+pub const ETH_ZLEN: usize = 60;
+
+/// Whether Linux's `rtl8169_features_check` (r8169_main.c:4666-4675)
+/// withdraws hardware checksumming for a CHECKSUM_PARTIAL frame of
+/// `len` bytes whose transport header is at `tcpho`: frames shorter
+/// than `ETH_ZLEN` ("work around hw bug on some chip versions", commit
+/// 847f0a2bfd2f, all chips), and — on csum-v2 chips — offsets beyond
+/// `TCPHO_MAX`, plus every frame on a chip whose
+/// `rtl_quirk_packet_padto` is non-zero — among the 8168 versions this
+/// driver binds, VER_34 (its pad-to is always `ETH_ZLEN`).
+pub const fn csum_needs_software(len: usize, tcpho: u16, csum_v2: bool, ver: u32) -> bool {
+    len < ETH_ZLEN || (csum_v2 && tcpho > TCPHO_MAX) || ver == 34
+}
+
+/// `rtl_quirk_packet_padto` (r8169_main.c:4425) for the 8168 versions
+/// this driver binds: VER_34 frames are padded to `ETH_ZLEN` by the
+/// driver; every other 8168 pads short frames itself (0 = no pad).
+pub const fn quirk_packet_padto(ver: u32) -> usize {
+    if ver == 34 {
+        ETH_ZLEN
+    } else {
+        0
+    }
+}
+
+/// Finish a stack-seeded L4 checksum in software — Linux's
+/// `skb_checksum_help`, the path `features_check`'s withdrawal sends a
+/// CHECKSUM_PARTIAL frame down: the one's-complement sum of everything
+/// from the transport header to the end (the checksum field holds the
+/// stack's pseudo-header seed), folded and inverted, with 0 sent as
+/// 0xffff (`CSUM_MANGLED_0`). The field is at +16 (TCP) / +6 (UDP).
+/// `None` when the frame is too short to hold the field or the kind
+/// has no 16-bit checksum (SCTP).
+pub fn sw_l4_checksum(frame: &mut [u8], kind: narf_net::L4CsumKind, tcpho: usize) -> Option<()> {
+    let field = match kind {
+        narf_net::L4CsumKind::Tcp => tcpho + 16,
+        narf_net::L4CsumKind::Udp => tcpho + 6,
+        narf_net::L4CsumKind::Sctp => return None,
+    };
+    if field + 2 > frame.len() {
+        return None;
+    }
+    let mut sum: u32 = 0;
+    let mut chunks = frame[tcpho..].chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    if let [last] = chunks.remainder() {
+        sum += (*last as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let csum = !(sum as u16);
+    let csum = if csum == 0 { 0xffff } else { csum };
+    frame[field..field + 2].copy_from_slice(&csum.to_be_bytes());
+    Some(())
 }
 
 /// Build the v1 checksum-offload words (word0 carries the csum
@@ -2358,8 +2523,27 @@ mod tests {
         if t.word0 != TD1_GTSENV4 | (34u32 << 18) {
             return TestResult::Fail("v2 TSO word0 must carry GTSENV4 + GTTCPHO");
         }
+        // LINUX-GAP pin: the 8125 family's builder keeps the csum bits
+        // in TSO opts2 (Linux puts only the MSS there; see
+        // v2_tso_words_mss_only). Changing this is the 8125 drivers' fix.
         if t.word1 != TD1_IPV4_CS | TD1_TCP_CS | (1460u32 << 18) {
             return TestResult::Fail("v2 TSO word1 must carry MSS + csum bits");
+        }
+        // Linux's rtl8169_tso_csum_v2 (r8169_main.c:4486-4488): word0 =
+        // GTSENV | offset << 18, word1 = mss << 18 only. IPv6 MSS 536:
+        // no bit 28 (TD1_IPv6_CS) leaking into the MSS field.
+        match v2_tso_words_mss_only(IpVersion::V6, 536, 54, None) {
+            Some(w) if w.word0 == TD1_GTSENV6 | (54u32 << 18) && w.word1 == 536u32 << 18 => {}
+            _ => return TestResult::Fail("Linux-shaped v2 TSO words mismatch"),
+        }
+        match v2_tso_words_mss_only(IpVersion::V4, 1460, 34, Some(0x0064)) {
+            Some(w) if w.word1 == (1460u32 << 18) | (1 << 17) | 0x6400 => {}
+            _ => return TestResult::Fail("Linux-shaped v2 TSO VLAN word mismatch"),
+        }
+        if v2_tso_words_mss_only(IpVersion::V4, 0x800, 34, None).is_some()
+            || v2_tso_words_mss_only(IpVersion::V4, 1460, 0x80, None).is_some()
+        {
+            return TestResult::Fail("Linux-shaped v2 TSO accepted an overflow");
         }
         // SCTP and out-of-range values are rejected, never guessed.
         if v2_csum_words(L4CsumKind::Sctp, IpVersion::V4, 34, None).is_some() {
@@ -2392,6 +2576,68 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/realtek-features", smoke_features_offload_words);
+
+    fn smoke_features_sw_checksum_fallback() -> TestResult {
+        // features_check: < ETH_ZLEN (60) loses HW csum on every chip;
+        // TCPHO > 0x3ff on csum-v2 chips.
+        if !csum_needs_software(54, 34, true, 51) || csum_needs_software(60, 34, true, 51) {
+            return TestResult::Fail("short-frame csum withdrawal boundary mismatch");
+        }
+        if !csum_needs_software(1500, 0x400, true, 51)
+            || csum_needs_software(1500, 0x400, false, 17)
+        {
+            return TestResult::Fail("TCPHO withdrawal must apply to csum-v2 chips only");
+        }
+        // VER_34: rtl_quirk_packet_padto is ETH_ZLEN, so HW csum is never
+        // used and short frames are padded by the driver.
+        if !csum_needs_software(1500, 34, true, 34)
+            || quirk_packet_padto(34) != 60
+            || quirk_packet_padto(51) != 0
+        {
+            return TestResult::Fail("VER_34 pad quirk mismatch");
+        }
+        // skb_checksum_help over a 54-byte IPv4/TCP ACK whose checksum
+        // field holds the pseudo-header seed. Oracle: the RFC 1071 sum of
+        // the TCP segment with the final field must be 0xffff.
+        let mut f = [0u8; 54];
+        f[12] = 0x08;
+        f[14] = 0x45;
+        let tcp = 34;
+        for (i, b) in f[tcp..].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7);
+        }
+        f[tcp + 16] = 0x12;
+        f[tcp + 17] = 0x34;
+        let seed = 0x1234u32;
+        if sw_l4_checksum(&mut f, narf_net::L4CsumKind::Tcp, tcp).is_none() {
+            return TestResult::Fail("sw checksum refused a valid TCP frame");
+        }
+        // Re-sum with the seed in place of the result: data + seed +
+        // result folds to 0xffff.
+        let mut sum: u32 = seed;
+        for c in f[tcp..].chunks(2) {
+            sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        if sum != 0xffff {
+            return TestResult::Fail("sw checksum does not complete the one's-complement sum");
+        }
+        // UDP field at +6; a frame too short for the field is refused.
+        let mut u = [0u8; 40];
+        if sw_l4_checksum(&mut u, narf_net::L4CsumKind::Udp, 34).is_some() {
+            return TestResult::Fail("sw checksum wrote past a short UDP frame");
+        }
+        if sw_l4_checksum(&mut f, narf_net::L4CsumKind::Sctp, tcp).is_some() {
+            return TestResult::Fail("sw checksum accepted SCTP");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/realtek-features",
+        smoke_features_sw_checksum_fallback
+    );
 
     fn smoke_features_xid_decode() -> TestResult {
         // TxConfig values are synthesized: XID in bits 29:20.

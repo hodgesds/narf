@@ -192,6 +192,8 @@ pub(super) struct Script {
     pub(super) reg_cc_ext: bool,
     /// Replace SERVICE_READY_EXT with this payload.
     pub(super) ext_override: Option<Vec<u8>>,
+    /// Replace SERVICE_READY with this payload.
+    pub(super) svc_ready_override: Option<Vec<u8>>,
     pub(super) ready_event: bool,
     /// READY event without its READY TLV.
     pub(super) ready_missing_tlv: bool,
@@ -201,6 +203,9 @@ pub(super) struct Script {
     pub(super) extra: Vec<(u32, Vec<u8>)>,
     /// Answer HTT VERSION_REQ (msg type 0) with VERSION_CONF.
     pub(super) htt_version_conf: bool,
+    /// REG_CHAN_LIST events after READY, in order, instead of the one
+    /// [`reg_ext_event`] (needs `reg_cc_ext`).
+    pub(super) reg_events: Option<Vec<Vec<u8>>>,
 }
 
 impl Default for Script {
@@ -219,11 +224,13 @@ impl Default for Script {
             send_ext2: true,
             reg_cc_ext: true,
             ext_override: None,
+            svc_ready_override: None,
             ready_event: true,
             ready_missing_tlv: false,
             return_init_credit: true,
             extra: Vec::new(),
             htt_version_conf: true,
+            reg_events: None,
         }
     }
 }
@@ -293,6 +300,29 @@ fn reg_ext_event() -> Vec<u8> {
                 wmi::WMI_TAG_REG_CHAN_LIST_CC_EXT_EVENT,
                 &le(&ext_fixed(1, 1, 0, 0)),
             ),
+            tlv(
+                wmi::WMI_TAG_ARRAY_STRUCT,
+                &cat(&[
+                    ext_rule(2402, 2482, 40, 20, 0),
+                    ext_rule(5170, 5730, 160, 23, 0),
+                ]),
+            ),
+        ],
+    )
+}
+
+/// A REG_CHAN_LIST_CC_EXT event like [`reg_ext_event`] with the given
+/// host `status_code` (`enum cc_setting_code`, wmi.h: 0 = PASS,
+/// 1 = CURRENT_ALPHA2_NOT_FOUND ...), `phy_id` and alpha2.
+fn reg_ext_event_for(status: u32, phy_id: u32, alpha2: [u8; 2]) -> Vec<u8> {
+    let mut fixed = ext_fixed(1, 1, 0, 0);
+    fixed[0] = status;
+    fixed[1] = phy_id;
+    fixed[2] = u32::from_le_bytes([alpha2[0], alpha2[1], 0, 0]);
+    event(
+        wmi::WMI_REG_CHAN_LIST_CC_EXT_EVENTID,
+        &[
+            tlv(wmi::WMI_TAG_REG_CHAN_LIST_CC_EXT_EVENT, &le(&fixed)),
             tlv(
                 wmi::WMI_TAG_ARRAY_STRUCT,
                 &cat(&[
@@ -383,7 +413,14 @@ impl Fw {
                 }
                 msg_id::SETUP_COMPLETE_EX => {
                     if self.s.svc_ready {
-                        self.wmi(service_ready_event(), &[]);
+                        match &self.s.svc_ready_override {
+                            Some(p) => {
+                                let mut v = le(&[wmi::WMI_SERVICE_READY_EVENTID]);
+                                v.extend_from_slice(p);
+                                self.wmi(v, &[]);
+                            }
+                            None => self.wmi(service_ready_event(), &[]),
+                        }
                         let a = service_available_event(self.s.advertise_ext2, self.s.reg_cc_ext);
                         self.wmi(a, &[]);
                         let ext = match &self.s.ext_override {
@@ -429,7 +466,14 @@ impl Fw {
                     };
                     self.wmi(ev, tr);
                     if self.s.reg_cc_ext {
-                        self.wmi(reg_ext_event(), &[]);
+                        match self.s.reg_events.take() {
+                            Some(evs) => {
+                                for e in evs {
+                                    self.wmi(e, &[]);
+                                }
+                            }
+                            None => self.wmi(reg_ext_event(), &[]),
+                        }
                     }
                 } else if !tr.is_empty() {
                     // Credit report alone (trailer-only frame).
@@ -461,6 +505,8 @@ struct FakeHif {
     fail_init_pipes: bool,
     /// CE refuses sends on this pipe (`-ENOBUFS`).
     fail_send_pipe: Option<u8>,
+    /// `poll_send_completed` calls, in order.
+    send_polls: Vec<u8>,
 }
 
 impl FakeHif {
@@ -472,6 +518,7 @@ impl FakeHif {
             now: 0,
             fail_init_pipes: false,
             fail_send_pipe: None,
+            send_polls: Vec::new(),
         }
     }
     fn collect(&mut self) {
@@ -523,6 +570,9 @@ impl Hif for FakeHif {
         self.trace.lock().push(Ev::PollAll);
         self.fw.on_poll();
         self.collect();
+    }
+    fn poll_send_completed(&mut self, pipe: u8) {
+        self.send_polls.push(pipe);
     }
     async fn wait(&mut self, ms: u32) {
         self.now += ms as u64;
@@ -672,7 +722,14 @@ fn smoke_ath11k_core_config_wcn6855() -> TestResult {
         c.single_pdev_only && c.num_rxdma_per_pdev == 2 && c.max_radios == 3,
         "WCN6855 hw_params"
     );
-    ensure!(c.num_vdevs == 4, "Linux QCA6390/WCN6855 four-vdev profile");
+    // core.c "wcn6855 hw2.1": `.num_vdevs = 2 + 1` (f019f4dff2e4). The
+    // literal 4 that `ath11k_init_wmi_config_qca6390` sent before that
+    // commit is not current Linux.
+    ensure!(c.num_vdevs == 3, "Linux WCN6855 num_vdevs 2 + 1");
+    ensure!(
+        c.num_vdevs as usize == super::runtime::WCN6855_MAX_VDEVS,
+        "host vdev slot space equals the firmware vdev request"
+    );
     ensure!(
         c.initial_hw_mode() == hw_mode::SINGLE,
         "wmi_attach: SINGLE (single_pdev_only, 2 rxdma)"
@@ -698,8 +755,31 @@ fn smoke_ath11k_core_config_wcn6855() -> TestResult {
     );
     let q = HwRev::Qca6390Hw20.params().expect("qca6390 params");
     ensure!(
-        CoreConfig::for_hw(&q).is_some_and(|cfg| cfg.num_vdevs == 4 && cfg.num_rxdma_per_pdev == 2),
-        "QCA6390 native RX/DP shares the four-vdev core resource profile"
+        CoreConfig::for_hw(&q).is_some_and(|cfg| cfg.num_vdevs == 3 && cfg.num_rxdma_per_pdev == 2),
+        "QCA6390 native RX/DP shares the 2 + 1 vdev core resource profile"
+    );
+    // Every QCA6390-layout PCI part in core.c has `.num_vdevs = 2 + 1`
+    // ("qca6390 hw2.0", "wcn6855 hw2.0/hw2.1", "qca2066 hw2.1",
+    // "qca6698aq hw2.1"); QCN9074 keeps its own 8.
+    for rev in [
+        HwRev::Qca6390Hw20,
+        HwRev::Wcn6855Hw20,
+        HwRev::Wcn6855Hw21,
+        HwRev::Qca2066Hw21,
+        HwRev::Qca6698aqHw21,
+    ] {
+        let Some(p) = rev.params() else {
+            return TestResult::Fail("PCI part params");
+        };
+        ensure!(
+            CoreConfig::for_hw(&p).is_some_and(|cfg| cfg.num_vdevs == 3),
+            "QCA6390-family num_vdevs 2 + 1"
+        );
+    }
+    ensure!(
+        CoreConfig::for_hw(&HwRev::Qcn9074Hw10.params().expect("qcn9074 params"))
+            .is_some_and(|cfg| cfg.num_vdevs == 8),
+        "QCN9074 is not folded into the 2 + 1 profile"
     );
     TestResult::Pass
 }
@@ -844,6 +924,109 @@ fn smoke_ath11k_core_bring_up_order_wcn6855() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_core_bring_up_order_wcn6855
+);
+
+/// The default regdomain seed is the event Linux builds `default_regd`
+/// from, whatever arrives after it (`ath11k_reg_handle_chan_list`,
+/// reg.c:874-980, run per event by `ath11k_reg_chan_list_event`).
+/// WCN6855 firmware sends one REG event per phy (84eee3c845d3), and on
+/// the 21ME a rejected country answers with a failed-status event.
+fn smoke_ath11k_core_reg_seed_is_linux_default() -> TestResult {
+    // (events in arrival order, expected seed (phy, alpha2), label).
+    // Oracle: Linux reg.c — status != PASS returns before any state
+    // (886-892); phy_id >= num_radios (1, single-pdev) with phy_id <
+    // num_rxdma_per_pdev (2) returns 0 untouched (908-920); the first
+    // accepted event becomes default_regd (966-980), later ones new_regd.
+    const PASS: u32 = 0;
+    const ALPHA2_NOT_FOUND: u32 = 1;
+    // (events in arrival order, expected default regd (phy, alpha2), label).
+    type Case = (Vec<Vec<u8>>, Option<(u32, [u8; 2])>, &'static str);
+    let cases: [Case; 6] = [
+        (
+            vec![
+                reg_ext_event_for(PASS, 0, *b"DE"),
+                reg_ext_event_for(PASS, 1, *b"DE"),
+            ],
+            Some((0, *b"DE")),
+            "phy1 copy last: default stays phy0's",
+        ),
+        (
+            vec![
+                reg_ext_event_for(PASS, 0, *b"DE"),
+                reg_ext_event_for(ALPHA2_NOT_FOUND, 0, *b"US"),
+            ],
+            Some((0, *b"DE")),
+            "failed-status event last: default stays the PASS one",
+        ),
+        (
+            vec![
+                reg_ext_event_for(PASS, 0, *b"DE"),
+                reg_ext_event_for(ALPHA2_NOT_FOUND, 0, *b"US"),
+                reg_ext_event_for(ALPHA2_NOT_FOUND, 1, *b"US"),
+            ],
+            Some((0, *b"DE")),
+            "rejected country on both phys (21ME): default kept",
+        ),
+        (
+            vec![
+                reg_ext_event_for(PASS, 1, *b"US"),
+                reg_ext_event_for(PASS, 0, *b"DE"),
+            ],
+            Some((0, *b"DE")),
+            "phy1 first: the later phy0 event is the default",
+        ),
+        (
+            vec![
+                reg_ext_event_for(PASS, 0, *b"DE"),
+                reg_ext_event_for(PASS, 0, *b"US"),
+            ],
+            Some((0, *b"DE")),
+            "second accepted event is new_regd, not the default",
+        ),
+        (
+            vec![
+                reg_ext_event_for(ALPHA2_NOT_FOUND, 0, *b"US"),
+                reg_ext_event_for(PASS, 1, *b"US"),
+            ],
+            None,
+            "no accepted event: no seed (world regd at registration)",
+        ),
+    ];
+    for (events, want, label) in cases {
+        let n = events.len();
+        let (mut core, trace) = fake_core(Script {
+            reg_events: Some(events),
+            ..Script::default()
+        });
+        let mut h = hooks(&trace);
+        let (r, err, _, _) = bring_up(&mut core, &mut h);
+        if r.is_err() || err != 0 {
+            return TestResult::Fail(label);
+        }
+        let got = core.reg_info.as_ref().map(|i| (i.phy_id, i.alpha2));
+        if got != want {
+            return TestResult::Fail(label);
+        }
+        if let Some(i) = core.reg_info.as_ref() {
+            if i.status_code != 0 {
+                return TestResult::Fail(label);
+            }
+        }
+        // Every event still reaches the MAC, in order.
+        let regs = core
+            .queued_event_ids()
+            .iter()
+            .filter(|&&id| id == wmi::WMI_REG_CHAN_LIST_CC_EXT_EVENTID)
+            .count();
+        if regs != n || core.seen & seen::REG_CHAN_LIST == 0 {
+            return TestResult::Fail(label);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_core_reg_seed_is_linux_default
 );
 
 /// Without EXT2_MSG advertised, SERVICE_READY_EXT completes service
@@ -1082,6 +1265,26 @@ fn smoke_ath11k_core_service_ready_failures() -> TestResult {
         ),
         Err(m) => return TestResult::Fail(m),
     }
+    // A SERVICE_READY whose first TLV overruns: ath11k_service_ready_event
+    // warns "failed to parse tlv" and bring-up goes on without its caps /
+    // services (wmi.c:601-617); EXT / EXT2 still complete service ready.
+    {
+        let (mut core, trace) = fake_core(Script {
+            svc_ready_override: Some(le(&[(wmi::WMI_TAG_SERVICE_READY_EVENT as u32) << 16 | 200])),
+            ..Script::default()
+        });
+        let mut h = hooks(&trace);
+        let (r, err, _, _) = bring_up(&mut core, &mut h);
+        ensure!(
+            r.is_ok() && err == 0,
+            "a SERVICE_READY decode failure must not end bring-up"
+        );
+        ensure!(core.stats.wmi_bad_events == 1, "counted");
+        ensure!(
+            core.seen & seen::SERVICE_READY == 0 && core.target_caps.num_rf_chains == 0,
+            "its caps were not applied"
+        );
+    }
     // A SERVICE_READY_EXT whose TLV overruns: decode failure, at once.
     match expect_fail(
         Script {
@@ -1110,6 +1313,74 @@ kernel_test_in!(
     smoke_ath11k_core_service_ready_failures
 );
 
+/// `ath11k_service_ready_event` only warns on a parse failure (the
+/// `service_ready` completion belongs to EXT/EXT2), keeping what the TLV
+/// walk stored: a short bitmap after the fixed caps leaves the caps and
+/// skips the bitmap, and bring-up completes. An EXT2 DMA ring cap with an
+/// invalid module id is ignored once EXT supplied the caps
+/// (`ath11k_wmi_tlv_dma_ring_caps`: "Already processed").
+fn smoke_ath11k_core_bring_up_decode_leniency() -> TestResult {
+    let short_bitmap = event(
+        wmi::WMI_SERVICE_READY_EVENTID,
+        &[
+            tlv(wmi::WMI_TAG_SERVICE_READY_EVENT, &service_ready_fixed(2)),
+            tlv(wmi::WMI_TAG_ARRAY_UINT32, &le(&[0b0101; 31])),
+        ],
+    );
+    let mut ext = le(&[wmi::WMI_SERVICE_READY_EXT_EVENTID]);
+    ext.extend_from_slice(&svc_rdy_ext_payload());
+    // module_id 5 >= WMI_DIRECT_BUF_MAX (2).
+    let bad_ext2 = event(
+        wmi::WMI_SERVICE_READY_EXT2_EVENTID,
+        &[tlv(
+            wmi::WMI_TAG_ARRAY_STRUCT,
+            &tlv(wmi::WMI_TAG_DMA_RING_CAPABILITIES, &le(&[1, 5, 8, 1024, 8])),
+        )],
+    );
+    let frames = [
+        short_bitmap,
+        service_available_event(true, true),
+        ext,
+        bad_ext2,
+    ]
+    .into_iter()
+    .map(|ev| (WMI_DL, htc::target_frame(WMI_EID, &ev, &[])))
+    .collect();
+    let (mut core, trace) = fake_core(Script {
+        svc_ready: false,
+        extra: frames,
+        ..Script::default()
+    });
+    let mut h = hooks(&trace);
+    let (r, err, _, _) = bring_up(&mut core, &mut h);
+    ensure!(r.is_ok() && err == 0, "bring-up completes");
+    ensure!(
+        core.target_caps.num_rf_chains == 2 && core.fw_build_vers == 0x0100_0042,
+        "caps from before the failure kept"
+    );
+    ensure!(
+        !core.svc_map.test(0) && !core.svc_map.test(2),
+        "short bitmap not copied"
+    );
+    ensure!(
+        core.svc_map.test(wmi::WMI_TLV_SERVICE_EXT2_MSG),
+        "SERVICE_AVAILABLE still applied"
+    );
+    ensure!(
+        core.dma_ring_caps.len() == 1 && core.dma_ring_caps[0].min_buf_sz == 2048,
+        "EXT caps kept; EXT2's invalid ones ignored"
+    );
+    ensure!(
+        core.stats.wmi_bad_events == 1 && core.seen & seen::SERVICE_READY == 0,
+        "the SERVICE_READY failure counted, not marked seen"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_core_bring_up_decode_leniency
+);
+
 fn smoke_ath11k_core_ready_failures() -> TestResult {
     match expect_fail(
         Script {
@@ -1127,6 +1398,11 @@ fn smoke_ath11k_core_ready_failures() -> TestResult {
         }
         Err(m) => return TestResult::Fail(m),
     }
+    // LINUX-GAP: `ath11k_wmi_tlv_rdy_parse` ignores a READY event without
+    // its READY_EVENT TLV and `ath11k_ready_event` still completes
+    // `unified_ready`, leaving an all-zero `ab->mac_addr`. NARF refuses the
+    // bring-up instead of registering a netdev with a zero MAC; well-formed
+    // firmware always sends the TLV.
     match expect_fail(
         Script {
             ready_missing_tlv: true,
@@ -1240,6 +1516,68 @@ fn smoke_ath11k_core_unexpected_traffic() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_core_unexpected_traffic
+);
+
+/// `ath11k_htc_rx_completion_handler` (htc.c:405-410): after an endpoint's
+/// `ep_rx_complete`, "poll tx completion for interrupt disabled CE's" on
+/// that endpoint's `ul_pipe_id` — CE4 for HTT, CE3 for WMI (a no-op there:
+/// CE3 interrupts). Endpoint-0 control traffic and dropped frames return
+/// before that call; CE5 HTT never passes through HTC.
+fn smoke_ath11k_core_htc_rx_reaps_ul_pipe() -> TestResult {
+    let (mut core, trace) = fake_core(Script::default());
+    let mut h = hooks(&trace);
+    let (r, _, _, _) = bring_up(&mut core, &mut h);
+    ensure!(r.is_ok(), "bring-up succeeds");
+    ensure!(
+        core.hif.send_polls.contains(&4),
+        "HTT VERSION_CONF over HTC reaps CE4"
+    );
+    ensure!(
+        core.hif.send_polls.contains(&3),
+        "WMI events over HTC poll their CE3 ul pipe"
+    );
+    // One frame per endpoint, then the negatives.
+    core.hif.send_polls.clear();
+    core.hif
+        .rx
+        .push_back((CTRL_DL, htc::target_frame(HTT_EID, &[9, 0, 0, 0], &[])));
+    core.drain_rx();
+    ensure!(
+        core.hif.send_polls == [4],
+        "HTT T2H delivery must reap the HTT ul pipe (CE4)"
+    );
+    ensure!(core.take_htt() == Some(vec![9, 0, 0, 0]), "HTT delivered");
+    core.hif.send_polls.clear();
+    let temp = event(
+        wmi::WMI_PDEV_TEMPERATURE_EVENTID,
+        &[tlv(wmi::WMI_TAG_PDEV_TEMPERATURE_EVENT, &le(&[45, 0]))],
+    );
+    core.hif
+        .rx
+        .push_back((WMI_DL, htc::target_frame(WMI_EID, &temp, &[])));
+    core.drain_rx();
+    ensure!(
+        core.hif.send_polls == [3],
+        "WMI delivery polls the WMI ul pipe"
+    );
+    core.hif.send_polls.clear();
+    core.hif
+        .rx
+        .push_back((CTRL_DL, htc::target_frame(5, &[1, 2, 3, 4], &[])));
+    core.hif
+        .rx
+        .push_back((CTRL_DL, htc::target_frame(0, &htc::ready_msg(1, 1, 1), &[])));
+    core.hif.rx.push_back((5, vec![0xaa, 0xbb]));
+    core.drain_rx();
+    ensure!(
+        core.hif.send_polls.is_empty(),
+        "unrouted, endpoint-0 and CE5 frames must not poll a send pipe"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_core_htc_rx_reaps_ul_pipe
 );
 
 fn smoke_ath11k_core_early_failures() -> TestResult {
@@ -1451,6 +1789,12 @@ fn core_over_real_ce(revision: HwRev) -> TestResult {
     ensure!(
         core.hif.ce.pipe(2).unwrap().stats.rx_completed == 7,
         "7 WMI events on CE2 (SR, AVAIL, EXT, EXT2, READY, REG, HW_MODE resp)"
+    );
+    // htc.c:407-410: the HTT reply's delivery reaps the interrupt-less CE4
+    // the VERSION_REQ went out on, well below ATH11K_CE_USAGE_THRESHOLD.
+    ensure!(
+        core.hif.ce.pipe(4).unwrap().stats.tx_completed == 1,
+        "HTT RX reaps the CE4 send"
     );
     TestResult::Pass
 }

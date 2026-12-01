@@ -257,12 +257,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                         .await;
                     }
                     self.dp.flush_tx().await;
-                    let previous_suite = self
+                    let (previous_suite, previous_len) = self
                         .ext_keys
                         .ptk
                         .as_ref()
-                        .map_or(CIPHER_SUITE_CCMP, |known| known.cipher);
-                    self.disable_ptk(aa, previous_suite).await?;
+                        .map_or((CIPHER_SUITE_CCMP, 16), |known| {
+                            (known.cipher, known.key.len())
+                        });
+                    self.disable_ptk(aa, previous_suite, previous_len).await?;
                 }
                 self.install_key_with_cipher(aa, 0, &k.key, true, suite)
                     .await?;
@@ -316,8 +318,16 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     }
 
     /// `ath11k_mac_op_set_key(DISABLE_KEY)` of the pairwise key: cipher NONE
-    /// + the PN configuration off.
-    async fn disable_ptk(&mut self, aa: [u8; 6], suite: u32) -> Result<(), MacError> {
+    /// and the PN configuration off.
+    ///
+    /// `key_len` is the deleted key's `key->keylen`, which DISABLE_KEY
+    /// keeps (`ath11k_install_key`, mac.c:4364-4384).
+    async fn disable_ptk(
+        &mut self,
+        aa: [u8; 6],
+        suite: u32,
+        key_len: usize,
+    ) -> Result<(), MacError> {
         let vdev_id = self.vif.as_ref().map_or(0, |v| v.vdev_id);
         let old = VdevInstallKeyArg {
             vdev_id,
@@ -325,13 +335,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             key_idx: 0,
             key_flags: WMI_KEY_PAIRWISE,
             key_cipher: super::cipher::NONE,
+            null_key_len: key_len as u32,
             ..Default::default()
         };
         self.install_key_cmd(&old).await?;
         let (cipher, _, _) = firmware_key_cipher(suite).unwrap_or((super::cipher::AES_CCM, 0, 0));
         let _ = self
             .dp
-            .rx_pn_replay_config(vdev_id, aa, cipher, 16, 0, true, false)
+            .rx_pn_replay_config(vdev_id, aa, cipher, key_len, 0, true, false)
             .await;
         let _ = self.dp.tkip_rx_mic_config(vdev_id, aa, None).await;
         if let Some(l) = self.link.as_mut() {
@@ -352,7 +363,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             let Some(key) = self.ext_keys.ptk.take() else {
                 return fail(step::KEY_INSTALL, 0x411, errno::ENOENT, "del key (no PTK)");
             };
-            return self.disable_ptk(aa, key.cipher).await;
+            return self.disable_ptk(aa, key.cipher, key.key.len()).await;
         }
         let slot = idx as usize;
         if self

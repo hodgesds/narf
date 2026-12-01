@@ -110,6 +110,26 @@ pub fn spawn<F: Future<Output = ()> + Send + 'static>(future: F) {
     let _ = EXEC.spawn(future);
 }
 
+/// Drive the executor from a synchronous upcall until `done()` or
+/// `budget_ms` passed: module exit and the shutdown hook, where the kernel
+/// runs no poller or IRQ upcall for us (exit runs with the module already
+/// Going, which the call gate refuses). Driver futures only wait on
+/// deadlines and MHI interrupts with a time slice, so they advance on these
+/// passes. `true` when `done()` held in time.
+pub fn run_until(done: impl Fn() -> bool, budget_ms: u64) -> bool {
+    let deadline = narf_module_rt::time::Deadline::after_ms(budget_ms);
+    loop {
+        let _ = EXEC.run();
+        if done() {
+            return true;
+        }
+        if deadline.expired() {
+            return false;
+        }
+        delay_ms(1);
+    }
+}
+
 /// Drive one self-advancing future to completion on the calling upcall
 /// (the kernel's `block_on_spin` contract: it must not need another task).
 pub fn block_on_spin<F: Future>(future: F) -> F::Output {

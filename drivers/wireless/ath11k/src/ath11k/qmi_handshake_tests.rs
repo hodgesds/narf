@@ -425,6 +425,14 @@ impl QrtrPipe for FakePipe {
         self.logs.borrow_mut().push(String::from("power cycle"));
         core::future::ready(Ok(()))
     }
+    fn power_up(&mut self) -> impl Future<Output = Result<(), super::mhi_host::MhiError>> + Send {
+        // Powered down by the suspend half; the firmware boots and says
+        // HELLO.
+        let s = self.fw.s.clone();
+        self.fw = FakeFw::new(s);
+        self.logs.borrow_mut().push(String::from("power up"));
+        core::future::ready(Ok(()))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1926,11 +1934,40 @@ fn smoke_wlfw_m3_and_server_exit() -> TestResult {
             e.step == step::M3_ALLOC && e.detail == 0x50_0000 && e.errno == ENOMEM,
             "M3_ALLOC"
         );
-        // Server goes away after host_cap.
+        // DEL_SERVER during the first bring-up: Linux's event work only sets
+        // CRASH_FLUSH | RECOVERY (pre_reconfigure_recovery has no pdev yet)
+        // and goes on with the queued events (qmi.c:3234-3240) — it does not
+        // fail the handshake. This server keeps answering, so FW_READY.
         let mut s = Script::wcn6855();
         s.overrides = vec![(QMI_WLANFW_HOST_CAP_REQ_V01, 0, Reply::ThenDelServer)];
-        let (e, _) = fail_with(s)?;
-        ensure!(e.step == step::SERVER_EXIT, "DEL_SERVER → SERVER_EXIT");
+        let mut w = wlfw(s, standard_files(&elf_blob(100, 1), &[3; 9], &[1; 8]));
+        ensure!(
+            block(w.run_to_fw_ready()).is_ok(),
+            "a first-boot SERVER_EXIT must not end the handshake"
+        );
+        ensure!(
+            w.client
+                .pipe
+                .logs
+                .borrow()
+                .iter()
+                .any(|l| l.contains("wifi fw del server")),
+            "the SERVER_EXIT was seen"
+        );
+        // The server leaves for good (after m3_info, no FW_READY): the
+        // handshake waits for it to return, bounded by NARF's server wait.
+        let mut s = Script::wcn6855();
+        s.overrides = vec![(QMI_WLANFW_M3_INFO_REQ_V01, 0, Reply::ThenDelServer)];
+        s.fw_ready = false;
+        let (e, w) = fail_with(s)?;
+        ensure!(
+            e.step == step::SERVER_TIMEOUT && e.errno == ETIMEDOUT,
+            "a server that never returns ends in SERVER_TIMEOUT, not SERVER_EXIT"
+        );
+        ensure!(
+            w.client.pipe.now >= u64::from(w.cfg.ind_timeout_ms),
+            "the server was waited for"
+        );
         Ok(())
     })
 }
@@ -2419,6 +2456,45 @@ fn smoke_wlfw_recover_with_power_cycle() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_wlfw_recover_with_power_cycle
+);
+
+/// `ath11k_core_resume_early` → `ath11k_hif_power_up` (core.c:1285-1303):
+/// the cold-resume firmware half powers up only, then reruns the handshake on
+/// the new endpoint; a failed handshake still reports its step.
+fn smoke_wlfw_resume_power_up_skips_power_down() -> TestResult {
+    run_test(|| {
+        use super::core::QmiFw;
+        let (board, regdb, m3) = (elf_blob(100, 1), [3u8; 9], [1u8; 8]);
+        let (mut w, info) = ready_wlfw(&board, &regdb, &m3)?;
+        let next = w.client.next_txn_id();
+        block(QmiFw::resume_power_up(&mut w)).map_err(|_| "resume power-up")?;
+        let logs = w.client.pipe.logs.borrow().clone();
+        ensure!(
+            logs.iter().any(|l| l == "power up") && !logs.iter().any(|l| l == "power cycle"),
+            "resume powers up without a power cycle"
+        );
+        let want = expected_sequence_from(
+            next,
+            1,
+            &info.target_mem,
+            &regdb,
+            &board,
+            0xff,
+            info.m3_addr,
+            8,
+        );
+        ensure!(w.client.pipe.fw.reqs == want, "handshake on the new boot");
+        w.client.pipe.fw.s.overrides = vec![(QMI_WLANFW_HOST_CAP_REQ_V01, 0, Reply::Fail(3))];
+        let e = block(QmiFw::resume_power_up(&mut w))
+            .err()
+            .ok_or("host_cap refused")?;
+        ensure!(e.step == step::HOST_CAP, "HOST_CAP step");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_wlfw_resume_power_up_skips_power_down
 );
 
 // ── Devicetree board variant / fixed memory region ────────────────

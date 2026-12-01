@@ -47,7 +47,9 @@ use super::dp_ring::{
     enc, DpHwParams, DpRingSizes, DpServiceOutput, Idr, MichaelMicFailure, RxMsdu, RxPpduStats,
     TxEncap, TxMeta, VifTx, RX_PPDU_MAX_CHAINS,
 };
-use super::dp_ring::{Dp, ETH_HLEN, ETH_P_PAE};
+use super::dp_ring::{
+    Dp, DpPeer, RxHdr, ETH_HLEN, ETH_P_PAE, IEEE80211_FCTL_FROMDS, IEEE80211_FCTL_TODS,
+};
 use super::hal::{DmaMem, TransportError};
 use super::htt::{self, HttPpduRate, HttPpduStats, HttTarget, HTT_TARGET_VERSION_TIMEOUT_MS};
 use super::hw::{MsiConfig, RingMask, ATH11K_EXT_IRQ_GRP_NUM_MAX};
@@ -122,6 +124,24 @@ pub const EIO: i32 = 5;
 pub const ENOTCONN: i32 = 107;
 pub const ENOENT: i32 = 2;
 pub const ENODEV: i32 = 19;
+pub const ENETDOWN: i32 = 100;
+pub const EINVAL: i32 = 22;
+/// `ATH11K_THERMAL_SYNC_TIMEOUT_HZ` (5 s).
+pub const ATH11K_THERMAL_SYNC_TIMEOUT_MS: u32 = 5_000;
+/// `ATH11K_THERMAL_THROTTLE_MAX` (`get_max_state` of the cooling device).
+pub const ATH11K_THERMAL_THROTTLE_MAX: u32 = 100;
+
+/// `struct ath11k_thermal` (thermal.h): the last firmware temperature
+/// (°C), the `wmi_sync` completion and the cooling-device state. It lives
+/// in `struct ath11k`, so it survives a firmware restart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Thermal {
+    pub temperature: i32,
+    /// `complete(&ar->thermal.wmi_sync)` since the last request.
+    pub completed: bool,
+    /// `ar->thermal.throttle_state`: percent of time data TX is off.
+    pub throttle_state: u32,
+}
 /// Stable identity source for physical WCN6855 radios.  nl80211's `phyN`
 /// grouping must survive virtual-interface creation and deletion.
 static NEXT_RADIO_ID: AtomicU64 = AtomicU64::new(1);
@@ -178,11 +198,15 @@ pub const ATH11K_WOW_RETRY_WAIT_MS: u32 = 200;
 /// `ath11k_wow_enable` / `ath11k_wow_wakeup` wait up to 3 HZ, i.e. three
 /// seconds on the normal 1 kHz kernel tick.
 pub const ATH11K_WOW_COMPLETION_TIMEOUT_MS: u32 = 3_000;
-/// Linux QCA6390/WCN6855 resource request and retained host capacity.
-/// A vdev remains owned
-/// by one netdev from WMI_VDEV_CREATE until its delete completion; the radio
-/// never aliases station/AP state between these slots.
-pub const WCN6855_MAX_VDEVS: usize = 4;
+/// Linux QCA6390/WCN6855 `hw_params.num_vdevs` (`2 + 1`, core.c), which is
+/// both the firmware resource request (`ath11k_init_wmi_config_qca6390`)
+/// and the host slot space (`ab->free_vdev_map`, mac.c:10718 in
+/// `ath11k_mac_allocate`; `ath11k_mac_op_add_interface` refuses a fourth
+/// vdev with `-EBUSY`, mac.c:7103-7108). Keep it equal to `CoreConfig::num_vdevs` for these parts:
+/// firmware never knows a vdev id outside the requested range. A vdev
+/// remains owned by one netdev from WMI_VDEV_CREATE until its delete
+/// completion; the radio never aliases station/AP state between slots.
+pub const WCN6855_MAX_VDEVS: usize = 2 + 1;
 
 // `struct hal_tx_rate_stats.info0` in Linux's `ath11k/hal_desc.h`. The WBM
 // release records a PHY rate for the first MSDU of a PPDU; firmware-native
@@ -298,6 +322,32 @@ fn ppdu_chain_rssi_dbm(raw: u8) -> Option<i8> {
     (!matches!(signal, 0 | -1 | ATH11K_DEFAULT_NOISE_FLOOR_DBM | i8::MIN)).then_some(signal)
 }
 
+/// `ieee80211_rx_h_decrypt` (net/mac80211/rx.c:2005-2240) for a received
+/// data MSDU: a Protected frame without `RX_FLAG_DECRYPTED` is decrypted in
+/// software with `rx->key` or dropped (`RX_DROP_U_UNPROTECTED` /
+/// `_NO_KEY_ID` without one; "either the frame has been decrypted or will
+/// be dropped"). `ath11k_dp_rx_h_mpdu` (drivers/net/wireless/ath/ath11k/
+/// dp_rx.c:2265-2280) sets `RX_FLAG_DECRYPTED` only for a cipher-bearing
+/// peer with no MPDU error and decrypt status OK. NARF has no software
+/// data decryption, so every such frame is dropped. EAPOL is not exempt:
+/// this handler runs before `ieee80211_frame_allowed`.
+pub(super) fn rx_undecrypted(hdr: &RxHdr, decrypted: bool) -> bool {
+    hdr.protected() && !decrypted
+}
+
+/// `ieee80211_drop_unencrypted` (rx.c:2514-2533) from
+/// `ieee80211_frame_allowed` (rx.c:2695-2715), after the control-port
+/// (EAPOL) exemption the caller applies: a data frame neither decrypted by
+/// the hardware nor Protected is dropped when `rx->key` is set. For an
+/// unprotected frame `ieee80211_rx_h_decrypt` sets it to the sender's PTK
+/// when addr1 is unicast (rx.c:2068-2075), else to any installed GTK
+/// (rx.c:2112-2142) — so unicast plaintext without a PTK is still refused
+/// once a GTK exists, and group plaintext only once a GTK exists.
+pub(super) fn rx_unencrypted_with_key(hdr: &RxHdr, decrypted: bool, ptk: bool, gtk: bool) -> bool {
+    let key = (!hdr.group_addressed() && ptk) || gtk;
+    !decrypted && !hdr.protected() && key
+}
+
 /// Decode an RX MSDU descriptor's PHY fields as `ath11k_dp_rx_h_rate` does.
 /// The WCN6855 fast RX descriptor has no HE OFDMA RU allocation, so HE
 /// receive rates are reported at their full received bandwidth.
@@ -311,6 +361,9 @@ pub(super) fn rx_rate_info(msdu_info3: u32) -> Option<narf_wireless::RateInfo> {
         3 => 160,
         _ => return None,
     };
+    // ath11k_dp_rx_h_msdu_start_nss (dp_rx.c:205-209): hweight8 of the
+    // MIMO stream bitmap every chip's accessor returns (WCN6855's
+    // `ath11k_hw_wcn6855_rx_desc_get_msdu_nss`, hw.c:688-692, included).
     let nss = (field_get(RX_RATE_MIMO_SS_BITMAP, msdu_info3) as u8).count_ones() as u8;
     phy_rate_info(
         field_get(RX_RATE_PKT_TYPE, msdu_info3),
@@ -411,7 +464,9 @@ fn he_ru_alloc(tones: u16) -> u8 {
 
 /// `NAPI_POLL_WEIGHT`.
 pub const NAPI_BUDGET: u32 = 64;
-/// NAPI re-polls of one group in one pass before yielding.
+/// NAPI re-polls of one group in one pass before yielding. A group still
+/// at full budget after these rounds stays scheduled
+/// ([`DpIrq::reschedule_dp`]) and is polled again in the next pass.
 pub const DP_MAX_ROUNDS: u32 = 8;
 /// `ATH11K_MON_TIMER_INTERVAL` (ms).
 pub const ATH11K_MON_TIMER_INTERVAL: u64 = 10;
@@ -571,6 +626,28 @@ impl<T: QmiFw + Send + 'static> RtQmi for T {}
 pub trait DpIrq: CeIrq + Clone + Send + Sync + 'static {
     /// Take the bitmask of ext groups that interrupted.
     fn take_dp_pending(&self) -> u32;
+    /// Keep the ext groups in `mask` scheduled: their NAPI poll used its
+    /// whole budget, so `ath11k_pcic_ext_grp_napi_poll` (pcic.c:523-543)
+    /// neither completes NAPI nor re-enables the interrupt, and the core
+    /// polls them again without waiting for one. Report them pending again
+    /// so the owner's next `wait` returns at once and the next service
+    /// pass polls them as scheduled.
+    fn reschedule_dp(&self, mask: u32) {
+        dp_napi_reschedule(mask);
+    }
+}
+
+/// The MSI side of [`DpIrq::reschedule_dp`]: the groups become pending
+/// and the device owner wakes, as [`raise_dp`] does for an interrupt, but
+/// without counting a delivered interrupt. Ignored while ext interrupts
+/// are disabled (no NAPI runs then in Linux either).
+pub(crate) fn dp_napi_reschedule(mask: u32) -> bool {
+    if mask == 0 || !DP_IRQ_ENABLED.load(Ordering::Acquire) {
+        return false;
+    }
+    DP_IRQ_PENDING.fetch_or(mask, Ordering::AcqRel);
+    ce::wake_waiters();
+    true
 }
 
 impl DpIrq for MsiCeIrq {
@@ -834,7 +911,7 @@ pub struct ApTxState {
 
 /// Runtime-owned state for one firmware vdev.  Linux keeps the equivalent
 /// state below its `ath11k_vif` / mac80211 vif; NARF keeps a compact entry
-/// per WCN6855 vdev because all four slots share one core/DP runtime.
+/// per WCN6855 vdev because all three slots share one core/DP runtime.
 #[derive(Debug, Default)]
 pub struct VdevRuntime {
     /// Station data path, including its native-Wi-Fi VIF attachment.
@@ -866,6 +943,9 @@ pub struct RtStats {
     pub dp_irqs: [u32; ATH11K_EXT_IRQ_GRP_NUM_MAX],
     /// DP work found on a group whose MSI had not fired.
     pub dp_polled_without_irq: u32,
+    /// Groups left NAPI-scheduled at the end of a pass (whole budget in
+    /// all [`DP_MAX_ROUNDS`] rounds) and rescheduled without an interrupt.
+    pub dp_napi_resched: u32,
     pub htt_rx: u32,
     pub htt_bad: u32,
     pub rx_data: u32,
@@ -876,6 +956,21 @@ pub struct RtStats {
     /// EAPOL to neither our address nor the PAE group address
     /// (`ieee80211_frame_allowed`).
     pub rx_dropped_eapol_da: u32,
+    /// A Protected MPDU the hardware did not decrypt
+    /// (`ieee80211_rx_h_decrypt`; NARF has no software data decryption).
+    pub rx_dropped_undecrypted: u32,
+    /// Unprotected data while a key for it is installed
+    /// (`ieee80211_drop_unencrypted` → `RX_DROP_U_PORT_CONTROL`).
+    pub rx_dropped_unencrypted: u32,
+    /// A four-address frame without `use_4addr`, or on an AP
+    /// (`RX_DROP_U_UNEXPECTED_STA_4ADDR` / `_UNEXPECTED_4ADDR`).
+    pub rx_dropped_4addr: u32,
+    /// ToDS / FromDS not valid for the interface type
+    /// (`ieee80211_data_to_8023_exthdr` → `RX_DROP_U_INVALID_8023`).
+    pub rx_dropped_invalid_8023: u32,
+    /// A `use_4addr` station's three-address frame not to its address that
+    /// is not EAPOL (`RX_DROP_U_NOT_PORT_CONTROL`).
+    pub rx_dropped_not_port_control: u32,
     pub rx_dropped_short: u32,
     pub rx_queue_full: u32,
     pub tx_data: u32,
@@ -905,6 +1000,10 @@ pub struct RtStats {
     /// the vdev's monitor queue.
     pub mon_rx_unrouted: u32,
     pub mon_rx_queue_full: u32,
+    /// `WMI_PDEV_CTL_FAILSAFE_CHECK_EVENTID` reports, and the last
+    /// `ctl_failsafe_status` (non-zero = TX power capped at 10 dBm).
+    pub ctl_failsafe_events: u32,
+    pub ctl_failsafe_status: u32,
 }
 
 /// `ath11k_core_reset`'s bookkeeping (`fail_cont_count`,
@@ -958,6 +1057,9 @@ pub struct Rt<Io: RtIo, Irq: DpIrq, Q: RtQmi> {
     /// the WoW handoff.  Its deadline is restarted, rather than replayed,
     /// after MHI resumes.
     wowlan_mon_reap_active: bool,
+    /// Ext groups left NAPI-scheduled by the last service pass (whole
+    /// budget used in every round): their next poll is not an interrupt.
+    napi_scheduled: u32,
     qmi_service_at: u64,
     /// A firmware crash / restart the transport reported, not yet acted
     /// on.
@@ -974,6 +1076,8 @@ pub struct Rt<Io: RtIo, Irq: DpIrq, Q: RtQmi> {
     /// Radio-wide radar-detector record (shared with [`Shared`] so it and
     /// its `dfs_block_radar_events` switch survive recovery).
     radar: Arc<IrqSafeSpinLock<super::mac::diag::RadarDiagnostics>>,
+    /// `ar->thermal` (`ath11k_thermal_event_temperature` fills it).
+    pub thermal: Thermal,
 }
 
 /// A synchronous port call, applied at the next locked step.
@@ -1082,6 +1186,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             monitor_vdevs: Vec::new(),
             wowlan_suspended: false,
             wowlan_mon_reap_active: false,
+            napi_scheduled: 0,
             qmi_service_at: 0,
             fw_notice: None,
             crash_flush: false,
@@ -1091,6 +1196,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             radar: Arc::new(IrqSafeSpinLock::new(
                 super::mac::diag::RadarDiagnostics::default(),
             )),
+            thermal: Thermal::default(),
         }
     }
 
@@ -1185,7 +1291,11 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 let Some(vdev) = self.vdev_mut(vdev_id) else {
                     return;
                 };
-                vdev.link.vif = Some(VifTx::attach(vdev_id as u8, 0, htt_peer_map_v2));
+                vdev.link.vif = Some(if ap {
+                    VifTx::attach_ap(vdev_id as u8, 0)
+                } else {
+                    VifTx::attach(vdev_id as u8, 0, htt_peer_map_v2)
+                });
                 vdev.link.own = addr;
                 vdev.ap_configured = ap;
                 vdev.ap = None;
@@ -1447,40 +1557,77 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         }
     }
 
-    /// Deliver one decapsulated AP/GO MSDU. Any known associated client may
-    /// send EAPOL while its controlled port is closed; other traffic requires
-    /// that client's authorization. Unlike station RX, an AP accepts an
-    /// arbitrary Ethernet destination so bridging/routing can decide whether
-    /// the frame stays local or leaves another interface.
-    fn rx_ap_msdu(&mut self, vdev_id: u32, m: RxMsdu) {
-        let csum_ok = m.csum_ok;
-        let peer_id = m.peer_id;
-        let f = m.frame;
+    /// Deliver one decapsulated AP/GO MSDU (mac80211's AP RX:
+    /// `ieee80211_rx_h_decrypt`, then `ieee80211_frame_allowed`). Any known
+    /// associated client may send EAPOL to our address or the PAE group
+    /// address while its controlled port is closed and whatever its
+    /// protection; other traffic requires that client's authorization and,
+    /// once a key exists for it, hardware decryption. Unlike station RX,
+    /// an AP accepts an arbitrary Ethernet destination for data so
+    /// bridging/routing can decide whether the frame stays local or leaves
+    /// another interface.
+    fn rx_ap_msdu(&mut self, vdev_id: u32, peer: DpPeer, m: RxMsdu) {
+        let RxMsdu {
+            frame: f,
+            hdr,
+            decrypted,
+            csum_ok,
+            ..
+        } = m;
         if f.len() < ETH_HLEN {
             self.stats.rx_dropped_short += 1;
             return;
         }
-        let Some(peer) = self.dp.peer_by_id(peer_id).copied() else {
-            self.stats.rx_dropped_not_ours += 1;
-            return;
-        };
-        let Some((bssid, authorized)) = self.vdev(vdev_id).and_then(|vdev| {
+        let Some((bssid, authorized, ptk, gtk)) = self.vdev(vdev_id).and_then(|vdev| {
             let ap = vdev.ap.as_ref().filter(|ap| ap.vdev_id == vdev_id)?;
             let station = ap.peers.iter().find(|station| station.addr == peer.addr)?;
-            Some((ap.bssid, station.authorized))
+            Some((ap.bssid, station.authorized, station.ptk, ap.gtk_installed))
         }) else {
             self.stats.rx_dropped_not_ours += 1;
             return;
         };
+        // ieee80211_rx_h_data: a four-address frame on an AP is
+        // RX_DROP_U_UNEXPECTED_4ADDR (hostapd's unexpected-4addr event is
+        // not modelled: NARF has no WDS AP).
+        if hdr.has_a4() {
+            self.stats.rx_dropped_4addr += 1;
+            return;
+        }
+        // ieee80211_accept_frame / ieee80211_data_to_8023_exthdr (AP):
+        // client data is ToDS, to our BSSID (or broadcast).
+        if hdr.fc & (IEEE80211_FCTL_TODS | IEEE80211_FCTL_FROMDS) != IEEE80211_FCTL_TODS {
+            self.stats.rx_dropped_invalid_8023 += 1;
+            return;
+        }
+        if hdr.addr1 != bssid && hdr.addr1 != [0xff; 6] {
+            self.stats.rx_dropped_not_ours += 1;
+            return;
+        }
         // A locally transmitted group frame can return through the receive
         // path. Never hand that echo to the bridge again.
         if f[6..12] == bssid {
             self.stats.rx_dropped_echo += 1;
             return;
         }
+        if rx_undecrypted(&hdr, decrypted) {
+            self.stats.rx_dropped_undecrypted += 1;
+            return;
+        }
         let eapol = u16::from_be_bytes([f[12], f[13]]) == ETH_P_PAE;
-        if !eapol && !authorized {
+        if eapol {
+            // ieee80211_frame_allowed: `ieee80211_is_our_addr` (the AP's
+            // vif address is its BSSID) or the PAE group address.
+            if f[0..6] != bssid && f[0..6] != PAE_GROUP_ADDR {
+                self.stats.rx_dropped_eapol_da += 1;
+                return;
+            }
+        } else if !authorized {
             self.stats.rx_dropped_unauth += 1;
+            return;
+        } else if rx_unencrypted_with_key(&hdr, decrypted, ptk, gtk) {
+            // rx->key: the client's PTK for unicast addr1, else the AP's
+            // GTK (`rx->link->gtk[]`).
+            self.stats.rx_dropped_unencrypted += 1;
             return;
         }
         let index = vdev_id as usize;
@@ -1509,29 +1656,38 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
     }
 
     /// Classify one delivered MSDU (mac80211 RX for a station:
-    /// `ieee80211_accept_frame`, `ieee80211_data_to_8023`'s echo check,
-    /// `ieee80211_frame_allowed` — EAPOL only to our address or the PAE
-    /// group address, whatever its protection; everything else through
-    /// `ieee80211_802_1x_port_control` — then
+    /// `ieee80211_accept_frame`, `ieee80211_rx_h_decrypt` (a Protected
+    /// frame the hardware did not decrypt is dropped),
+    /// `ieee80211_data_to_8023`'s echo check, `ieee80211_frame_allowed` —
+    /// EAPOL only to our address or the PAE group address, whatever its
+    /// protection; everything else through `ieee80211_802_1x_port_control`
+    /// and `ieee80211_drop_unencrypted` — then
     /// `ieee80211_deliver_skb_to_local_stack`: the control port protocol
     /// goes to the supplicant (`control_port_over_nl80211`), the rest to
     /// the stack). Which EAPOL source the supplicant accepts is its own
     /// rule (wpa_supplicant's `last_eapol_matches_bssid`; `mac.rs`).
-    fn rx_msdu(&mut self, m: RxMsdu) {
-        let peer_id = m.peer_id;
-        let Some(peer) = self.dp.peer_by_id(peer_id).copied() else {
+    pub(super) fn rx_msdu(&mut self, m: RxMsdu) {
+        // ath11k_dp_rx_deliver_msdu: `ath11k_dp_rx_h_find_peer` again
+        // (peer id, else addr2) for the station mac80211 receives on. A
+        // WBM `DESC_ADDR_ZERO` MSDU has no peer id and is found by addr2;
+        // without a station mac80211 drops the data frame.
+        let Some(peer) = self.dp.rx_find_peer(m.peer_id, m.addr2).copied() else {
             self.stats.rx_dropped_not_ours += 1;
             return;
         };
         let vdev_id = peer.vdev_id as u32;
         if self.vdev(vdev_id).is_some_and(|vdev| vdev.ap.is_some()) {
-            self.rx_ap_msdu(vdev_id, m);
+            self.rx_ap_msdu(vdev_id, peer, m);
             return;
         }
-        let csum_ok = m.csum_ok;
-        let decrypted = m.decrypted;
-        let rate_info = m.rate_info;
-        let f = m.frame;
+        let RxMsdu {
+            frame: f,
+            hdr,
+            decrypted,
+            csum_ok,
+            rate_info,
+            ..
+        } = m;
         if f.len() < ETH_HLEN {
             self.stats.rx_dropped_short += 1;
             return;
@@ -1541,17 +1697,52 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             self.stats.rx_dropped_not_ours += 1;
             return;
         }
+        // mac80211's `rx->key` candidates: the AP's PTK (`sta->ptk[]`) and
+        // the vif's GTK (`link->gtk[]`), which ath11k installs on the BSS
+        // peer.
+        let bss = self.vdevs[index].link.bss;
+        let ptk = self.vdevs[index].link.ptk && bss == Some(peer.addr);
+        let gtk = bss
+            .and_then(|bss| {
+                self.dp
+                    .peers
+                    .iter()
+                    .find(|p| p.vdev_id == peer.vdev_id && p.addr == bss)
+            })
+            .is_some_and(|p| self.dp.group_rx_key_installed(p.peer_id));
         let vdev = &mut self.vdevs[index];
         let own = vdev.link.own;
         let (da, sa) = (&f[0..6], &f[6..12]);
-        if is_multicast(da) && sa == own {
-            // Our own group frame relayed by the AP.
-            self.stats.rx_dropped_echo += 1;
-            return;
-        }
-        if !is_multicast(da) && da != own {
+        // ieee80211_accept_frame (STATION): a group addr1, else our address.
+        if !hdr.group_addressed() && hdr.addr1 != own {
             self.stats.rx_dropped_not_ours += 1;
             return;
+        }
+        // __ieee80211_data_to_8023: four-address frames only with
+        // `use_4addr` (else RX_DROP_U_UNEXPECTED_STA_4ADDR); a
+        // `use_4addr` station takes a three-address frame not addressed
+        // to it only as the control port protocol.
+        let mut port_control_only = false;
+        if vdev.link.four_addr != hdr.has_a4() {
+            if !vdev.link.four_addr {
+                self.stats.rx_dropped_4addr += 1;
+                return;
+            }
+            port_control_only = hdr.addr1 != own;
+        }
+        // ieee80211_data_to_8023_exthdr (STATION): ToDS alone is an AP's
+        // frame; FromDS group frames from our own SA are our transmissions
+        // relayed back by the AP.
+        match hdr.fc & (IEEE80211_FCTL_TODS | IEEE80211_FCTL_FROMDS) {
+            IEEE80211_FCTL_TODS => {
+                self.stats.rx_dropped_invalid_8023 += 1;
+                return;
+            }
+            IEEE80211_FCTL_FROMDS if is_multicast(da) && sa == own => {
+                self.stats.rx_dropped_echo += 1;
+                return;
+            }
+            _ => {}
         }
         // `ath11k_dp_rx_h_rate` receives PHY data with every fast-RX
         // descriptor. Keep it only for the BSS peer after the local-address
@@ -1559,7 +1750,17 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         if vdev.link.bss == Some(peer.addr) {
             vdev.link.last_rx_rate = Some(rate_info);
         }
-        if u16::from_be_bytes([f[12], f[13]]) == ETH_P_PAE {
+        if rx_undecrypted(&hdr, decrypted) {
+            self.stats.rx_dropped_undecrypted += 1;
+            return;
+        }
+        let eapol = u16::from_be_bytes([f[12], f[13]]) == ETH_P_PAE;
+        if port_control_only && !eapol {
+            // RX_DROP_U_NOT_PORT_CONTROL
+            self.stats.rx_dropped_not_port_control += 1;
+            return;
+        }
+        if eapol {
             if da != own && da != PAE_GROUP_ADDR {
                 self.stats.rx_dropped_eapol_da += 1;
                 return;
@@ -1569,15 +1770,17 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 vdev.link.eapol_rx.pop_front();
             }
             vdev.link.eapol_rx.push_back((f, decrypted));
-        } else if vdev.link.authorized {
+        } else if !vdev.link.authorized {
+            self.stats.rx_dropped_unauth += 1;
+        } else if rx_unencrypted_with_key(&hdr, decrypted, ptk, gtk) {
+            self.stats.rx_dropped_unencrypted += 1;
+        } else {
             if vdev.link.data_rx.len() >= RX_QUEUE_MAX {
                 self.stats.rx_queue_full += 1;
                 return;
             }
             self.stats.rx_data += 1;
             vdev.link.data_rx.push_back((f, csum_ok));
-        } else {
-            self.stats.rx_dropped_unauth += 1;
         }
     }
 
@@ -1647,14 +1850,19 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         self.dp.now_ms = now;
         let mask = *self.dp.cfg.hw.ring_mask;
         let pending = self.core.hif.irq.take_dp_pending();
+        let was_scheduled = core::mem::take(&mut self.napi_scheduled);
+        let mut still_scheduled = 0u32;
         for grp in 0..ATH11K_EXT_IRQ_GRP_NUM_MAX {
             if !group_has_rings(&mask, grp) {
                 continue;
             }
             let fired = pending & (1 << grp) != 0;
-            if fired {
+            // A group NAPI kept scheduled has its interrupt off in Linux:
+            // this poll is the re-poll, not an interrupt.
+            if fired && was_scheduled & (1 << grp) == 0 {
                 self.stats.dp_irqs[grp] += 1;
             }
+            let mut again = false;
             for _ in 0..DP_MAX_ROUNDS {
                 let out = {
                     let hif = &mut self.core.hif;
@@ -1666,12 +1874,20 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                     self.stats.dp_polled_without_irq += 1;
                 }
                 // napi_complete_done when under budget; else re-poll.
-                let again = out.work_done >= NAPI_BUDGET;
+                again = out.work_done >= NAPI_BUDGET;
                 self.handle_dp_output(out, now);
                 if !again {
                     break;
                 }
             }
+            if again {
+                still_scheduled |= 1 << grp;
+            }
+        }
+        if still_scheduled != 0 {
+            self.napi_scheduled = still_scheduled;
+            self.stats.dp_napi_resched += still_scheduled.count_ones();
+            self.core.hif.irq.reschedule_dp(still_scheduled);
         }
         self.route_monitor_rx();
         for failure in self.dp.take_mic_failures() {
@@ -2353,6 +2569,42 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 continue;
             }
             let decoded = wmi::decode_event(&frame);
+            if let Ok(wmi::WmiEvent::CtlFailsafeCheck(ev)) = &decoded {
+                // `ath11k_pdev_ctl_failsafe_check_event`: a pdev-wide
+                // diagnostic only. Firmware maxes TX power out at 10 dBm
+                // when the scanned frequency has no CTL entry in the BDF.
+                self.stats.ctl_failsafe_events += 1;
+                self.stats.ctl_failsafe_status = ev.ctl_failsafe_status;
+                if ev.ctl_failsafe_status != 0 {
+                    log(format_args!(
+                        "pdev ctl failsafe failure status {}",
+                        ev.ctl_failsafe_status
+                    ));
+                }
+                continue;
+            }
+            if let Ok(wmi::WmiEvent::PdevTemperature(ev)) = &decoded {
+                // `ath11k_wmi_pdev_temperature_event` →
+                // `ath11k_thermal_event_temperature`, for the radio
+                // `ath11k_mac_get_ar_by_pdev_id` picks: the only one on a
+                // single-pdev part, else the matching pdev.
+                let ours = self.core.cfg.single_pdev_only
+                    || self
+                        .core
+                        .svc_ext
+                        .as_ref()
+                        .is_some_and(|ext| ext.pdevs.iter().any(|p| p.pdev_id == ev.pdev_id));
+                if ours {
+                    self.thermal.temperature = ev.temp;
+                    self.thermal.completed = true;
+                } else {
+                    log(format_args!(
+                        "invalid pdev id in pdev temperature ev {}",
+                        ev.pdev_id
+                    ));
+                }
+                continue;
+            }
             if let Ok(wmi::WmiEvent::DfsRadarDetected(ev)) = &decoded {
                 // `ath11k_wmi_pdev_dfs_radar_detected_event` runs once per
                 // report, before mac80211 sees it on any vdev.
@@ -2369,6 +2621,8 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 Ok(wmi::WmiEvent::GtkOffloadStatus(event)) => Some(event.vdev_id),
                 Ok(wmi::WmiEvent::WowWakeup(event)) => Some(event.vdev_id),
                 Ok(wmi::WmiEvent::Scan(event)) => Some(event.vdev_id),
+                // `ath11k_mac_get_ar_by_vdev_id`: the scanning vdev's MAC.
+                Ok(wmi::WmiEvent::ChanInfo(event)) => Some(event.vdev_id),
                 Ok(wmi::WmiEvent::Roam(event)) => Some(event.vdev_id),
                 Ok(wmi::WmiEvent::TwtAddDialog(event)) => Some(event.vdev_id),
                 Ok(wmi::WmiEvent::MgmtTxCompl(event)) => self
@@ -2951,6 +3205,88 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         self.tx_power_stats.lock().cached(self.now_ms())
     }
 
+    /// `ar->state == ATH11K_STATE_ON`: some interface opened the radio
+    /// (`ath11k_mac_op_start`) and no recovery is rebuilding it.
+    fn radio_on(&self) -> bool {
+        !self.is_dead() && self.radio_mac_users.load(Ordering::Acquire) != 0
+    }
+
+    /// `ath11k_thermal_show_temp` (thermal.c), the hwmon `temp1_input`
+    /// read: the chip temperature in millidegrees Celsius. `-ENETDOWN`
+    /// while the radio is off, the WMI send error, `-ESHUTDOWN` when the
+    /// firmware crashed after the send, `-ETIMEDOUT` when no
+    /// `WMI_PDEV_TEMPERATURE_EVENTID` came within
+    /// `ATH11K_THERMAL_SYNC_TIMEOUT_HZ`. A crash during the wait completes
+    /// `wmi_sync` (`ath11k_core_pre_reconfigure_recovery`), so, as in
+    /// Linux, the last known temperature is returned then.
+    pub async fn read_temperature_millic(&self, pdev_id: u32) -> Result<i32, i32> {
+        if !self.radio_on() {
+            return Err(ENETDOWN);
+        }
+        // reinit_completion(&ar->thermal.wmi_sync).
+        self.lock().await.thermal.completed = false;
+        self.wmi_send(&wmi::pdev_get_temperature_cmd(pdev_id))
+            .await?;
+        if self.lock().await.crash_flush {
+            return Err(ESHUTDOWN);
+        }
+        let completed = self
+            .wait_until(ATH11K_THERMAL_SYNC_TIMEOUT_MS, |rt| {
+                rt.route_wmi_events();
+                rt.thermal.completed.then_some(rt.thermal.temperature)
+            })
+            .await;
+        match completed {
+            Some(temperature) => Ok(temperature * 1000),
+            None => {
+                let rt = self.lock().await;
+                if rt.crash_flush {
+                    Ok(rt.thermal.temperature * 1000)
+                } else {
+                    log(format_args!("failed to synchronize thermal read"));
+                    Err(ETIMEDOUT)
+                }
+            }
+        }
+    }
+
+    /// The cooling device's `get_cur_state` (`ar->thermal.throttle_state`);
+    /// `get_max_state` is [`ATH11K_THERMAL_THROTTLE_MAX`].
+    pub async fn thermal_throttle_state(&self) -> u32 {
+        self.lock().await.thermal.throttle_state
+    }
+
+    /// The cooling device's `set_cur_state`
+    /// (`ath11k_thermal_set_cur_throttle_state` →
+    /// `ath11k_thermal_set_throttling`, thermal.c): `state` is the percent
+    /// of time firmware keeps data TX off. Above
+    /// [`ATH11K_THERMAL_THROTTLE_MAX`] is `-EINVAL`; with the radio off
+    /// nothing is sent and the state is recorded; otherwise the state is
+    /// recorded only when `WMI_THERM_THROT_SET_CONF_CMDID` was sent.
+    pub async fn set_thermal_throttling(&self, pdev_id: u32, state: u32) -> Result<(), i32> {
+        if state > ATH11K_THERMAL_THROTTLE_MAX {
+            log(format_args!(
+                "throttle state {} is exceeding the limit {}",
+                state, ATH11K_THERMAL_THROTTLE_MAX
+            ));
+            return Err(EINVAL);
+        }
+        if self.radio_on() {
+            if let Err(error) = self
+                .wmi_send(&wmi::therm_throt_set_conf_cmd(pdev_id, state))
+                .await
+            {
+                log(format_args!(
+                    "failed to send thermal mitigation duty cycle {} ret {}",
+                    state, -error
+                ));
+                return Err(error);
+            }
+        }
+        self.lock().await.thermal.throttle_state = state;
+        Ok(())
+    }
+
     /// Serialize the untagged PDEV statistics transaction in the physical
     /// runtime. Send/credit waits service CE/HTC/DP with the lock released.
     /// A dropped future leaves its reservation, even before publication;
@@ -3251,7 +3587,11 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
     }
 
     /// Linux `ath11k_mac_op_reconfig_complete` on a reset: the recovery
-    /// succeeded, `fail_cont_count` = 0.
+    /// succeeded, `fail_cont_count` = 0, the radio's queues are woken. This
+    /// is the radio-wide half; the per-vif half (mac.c:9284-9289, the
+    /// `support_fw_mac_sequence` station disconnect) is
+    /// [`super::mac::Mac::hw_restart_disconnect`], which each rebuilt MAC
+    /// instance calls after this returns.
     pub async fn reconfig_complete(&self) {
         let mut g = self.lock().await;
         g.reset.fail_cont_count = 0;
@@ -3284,6 +3624,29 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
     /// for the whole of it (no lock is held across the awaits; `lock`
     /// callers wait). On failure the step is latched, what the firmware
     /// was given is parked and the device is marked dead.
+    ///
+    /// Contract for both builds (built-in `iface.rs`, `ath11k.ko`
+    /// `iface_module.rs`), mirroring `ath11k_core_restart` →
+    /// `ieee80211_restart_hw` → `ieee80211_reconfig`:
+    /// 1. call with the transport's [`FwNotice`] (taken once with
+    ///    [`Self::take_fw_notice`]) and the recovering radio's `pdev_id`;
+    ///    nothing else may hold the runtime across it;
+    /// 2. on `Ok`, build a new [`super::mac::Mac`] from the returned caps and
+    ///    regulatory snapshot with the old instance's `config()`, open it
+    ///    (`ath11k_mac_op_start` + `add_interface`) and replay what mac80211
+    ///    retains (`restore_station_recovery` / `restore_ap_recovery`);
+    /// 3. once every vif of the radio is rebuilt, call
+    ///    [`Self::reconfig_complete`] once for the radio;
+    /// 4. then call [`super::mac::Mac::hw_restart_disconnect`] on every
+    ///    rebuilt MAC and report a returned disconnect to the SME (carrier
+    ///    off + DISCONNECT, then reconnect). On WCN6855
+    ///    (`support_fw_mac_sequence`) an associated station never survives
+    ///    a firmware restart. It acts only on an association step 2
+    ///    replayed with `restore_station_recovery`; a build that skips the
+    ///    replay reports the station's loss (reason 1, locally generated)
+    ///    itself.
+    ///
+    /// On `Err` the device is dead (parked): report the link loss and stop.
     pub async fn recover_device(
         &self,
         notice: FwNotice,
@@ -3322,7 +3685,9 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
             self.rebuild_after_transport_reset(
                 move |qmi: &mut Q| {
                     alloc::boxed::Box::pin(async move {
-                        qmi.recover(true).await.map(|()| None).map_err(|e| {
+                        // ath11k_core_resume_early: hif power-up only; the
+                        // power-down ran in system_hif_power_down.
+                        qmi.resume_power_up().await.map(|()| None).map_err(|e| {
                             TransportError::new(
                                 step::RECOVERY_FW,
                                 (e.step & 0xffff) << 16 | (e.detail & 0xffff),
@@ -3444,6 +3809,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
             vdevs,
             stats,
             reset,
+            thermal,
             ..
         } = *rt;
         let (dp_cfg, sizes, msi) = (dp.cfg, dp.sizes, dp.msi());
@@ -3507,6 +3873,13 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         rt.vdevs = vdevs;
         rt.stats = stats;
         rt.reset = reset;
+        // `ar->thermal` lives in `struct ath11k` across the restart; the
+        // firmware's own throttling configuration does not (Linux does not
+        // resend it either).
+        rt.thermal = Thermal {
+            completed: false,
+            ..thermal
+        };
         // The caps belong to the recovering netdev's radio, not pdev 0:
         // a radio-1 netdev rebuilt with radio-0 bands/chains/MAC would
         // come up as the wrong radio. Pdev 0 keeps the legacy path
@@ -4337,6 +4710,15 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> DataPort for Port<Io, Irq, Q> {
         }
     }
 
+    async fn take_mic_failures(&self) -> Vec<([u8; 6], bool)> {
+        self.0
+            .take_mic_failures_for(self.1)
+            .await
+            .into_iter()
+            .map(|f| (f.source, f.group))
+            .collect()
+    }
+
     async fn tkip_rx_mic_config(
         &self,
         vdev_id: u32,
@@ -4354,6 +4736,14 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> DataPort for Port<Io, Irq, Q> {
             .await
             .pop()
             .unwrap_or(Err(EIO))
+    }
+
+    async fn send_eapol(&self, frame: &[u8], no_encrypt: bool) -> Result<(), i32> {
+        // ieee80211_tx_control_port(.., IEEE80211_TX_INTFL_DONT_ENCRYPT):
+        // the Protected decision is taken now, not when the TXQ drains.
+        self.0
+            .tx_control_port_for(self.1, frame.to_vec(), no_encrypt)
+            .await
     }
 
     async fn probe_ap(&self, timeout_ms: u32) -> Result<TxStatus, i32> {
@@ -4607,12 +4997,14 @@ pub async fn start_pci(core: super::core::PciCore, dp: Dp) {
     // `ar`), in allocation order, each on its own global vdev slot.
     // The single-pdev path is exactly the old one: pdev 0, vdev slot 0,
     // and a caps failure strands the runtime. Each MAC takes the chip's
-    // own `ath11k_hw_params` policy ([`super::mac::MacConfig::for_hw`]).
+    // own `ath11k_hw_params` policy ([`super::mac::MacConfig::for_hw`])
+    // and the SMBIOS country `ath11k_mac_register` sets (`ab->new_alpha2`).
     let hw_cfg = super::mac::MacConfig::for_hw(
         rt.dp.cfg.hw.hw_rev,
         rt.dp.cfg.num_rxdma_per_pdev,
         rt.dp.cfg.single_pdev_only,
-    );
+    )
+    .with_country(rt.core.new_alpha2);
     let (single, radios) = match rt.pdev_radios() {
         Ok(r) => r,
         Err(e) => {

@@ -132,6 +132,12 @@ read-modify-writes PCIe Link Control and returns the prior value (Linux
 `pcie_capability_clear_and_set_word(PCI_EXP_LNKCTL)`); `LNKCTL_ASPMC` names
 the ASPM L0s/L1 field.
 
+`pci_express::clear_and_set_device_control(cap, dev, clear, set) -> u16`
+is the same read-modify-write for Device Control (cap + 0x08,
+`pcie_capability_clear_and_set_word(PCI_EXP_DEVCTL)`), returning the prior
+value; `pci_express::set_readrq(cap, dev, rq)` is Linux `pcie_set_readrq`
+(`DEVCTL_READRQ` = bits 14:12 = `(ffs(rq) - 8)`, `readrq_field`; a size
+outside 128..=4096 or not a power of two is refused, Linux `-EINVAL`).
 `pci_express::parent_link_control(child_cap, child) -> Result<Option<u16>,
 PcieCapError>` reads the immediate registered upstream bridge's Link Control
 inside the child's current `Read` capability invocation. `None` denotes no

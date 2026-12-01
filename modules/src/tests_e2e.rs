@@ -1713,8 +1713,11 @@ kernel_test_in!("modules/e2e/intel-gpu", e2e_intel_gpu_module_registration);
 /// resolve and init runs; the module claims exactly the WCN6855 id (not the
 /// built-in-only QCA6390 / QCN9074), declares the autoconnect parameters and
 /// takes a load argument, refuses a probe with no device context before any
-/// device access, and unloads leaving no match behind. QEMU has no WCN6855,
-/// so bring-up itself is proven on hardware.
+/// device access, has an exit hook (`narf_module_exit` → Linux
+/// `ath11k_pci_remove`), which runs safely with no device bound, and
+/// unloads leaving no match or device PM registration behind. QEMU has no
+/// WCN6855, so bring-up, suspend/resume and the power-down itself are
+/// proven on hardware.
 fn e2e_ath11k_module_registration() -> TestResult {
     use narf_bus::driver_match::{__module_thunk_for_test, count};
     const QCOM: u16 = 0x17cb;
@@ -1736,11 +1739,13 @@ fn e2e_ath11k_module_registration() -> TestResult {
         return TestResult::Fail("ath11k module has no ABI placeholder");
     };
     let before = count();
+    let pm_before = crate::module_pm::registered_count();
     let module = match sys_init_module_with_params(&image, "ssid=narf-e2e") {
         Ok(module) => module,
         Err(_) => return TestResult::Fail("ath11k.ko failed to load or run init"),
     };
     let live = *module.state.lock() == crate::lifecycle::ModuleState::Live;
+    let has_exit = module.exit_addr.is_some();
     let declared = ["ssid", "psk", "passphrase", "scan"]
         .iter()
         .all(|name| crate::params::find(&module.params, name).is_some());
@@ -1769,6 +1774,13 @@ fn e2e_ath11k_module_registration() -> TestResult {
     }
     if count() != before || __module_thunk_for_test(QCOM, WCN6855).is_some() {
         return TestResult::Fail("ath11k.ko unload left a PCI match");
+    }
+    if !has_exit {
+        return TestResult::Fail("ath11k.ko has no narf_module_exit (no remove on unload)");
+    }
+    // No device was bound, so no device PM callback was registered.
+    if crate::module_pm::registered_count() != pm_before {
+        return TestResult::Fail("ath11k.ko left a device PM registration");
     }
     TestResult::Pass
 }

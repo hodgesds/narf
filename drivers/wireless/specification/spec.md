@@ -18,7 +18,7 @@ and the ledgers below list the remaining work.
 | Driver | Generation | Status | Mechanism |
 | :--- | :--- | :--- | :--- |
 | **iwlwifi** | Gen3 MLD station (AX210, Bz, Sc/BE211), qualified Gen2 (AX200/AX201) Open/WPA2 station | Gen3 runtime and retained Gen2 PCI/netdev/worker composition; admitted profiles add contiguous 160 MHz, 6 GHz, EHT, roaming, AP and P2P | Exact API77 discovery, current signed power/firmware/PCI publication fences, native scan/MLME/keys/RX epochs, encrypted data/rekeys and ordered local retirement. P2P, Gen2 WoWLAN and Sc/Bz multi-link MLO are implemented pending validation; assets and firmware/RF acceptance remain — `iwlwifi.md` |
-| **ath11k** | WCN6855-family and native QCA6390 profiles | Live station/runtime profiles; hardware acceptance pending | Native PDEV power telemetry with generation-scoped query/cache ownership; QCA6390 uses native IPQ8074 RX descriptors and four-vdev resources; QCN9074, WCN6750 and the IPQ AHB profiles are tracked as chip rows — `ath11k.md` |
+| **ath11k** | WCN6855-family and native QCA6390 profiles | Live station/runtime profiles; hardware acceptance pending | Native PDEV power telemetry with generation-scoped query/cache ownership; QCA6390 uses native IPQ8074 RX descriptors and Linux's `2 + 1` vdev resources; QCN9074, WCN6750 and the IPQ AHB profiles are tracked as chip rows — `ath11k.md` |
 | **mt76** | MT7921/MT7922 CONNAC2; MT7925 CONNAC3 | Legacy/HT20/40/HE station on 2.4/5 GHz, 5-GHz VHT20/40/80 and actual-MT7922 contiguous 160 MHz; AP, P2P, monitor, WoW and system PM on the built-in driver | Native WMM, directional LDPC/RXSTBC1/HT greenfield, native RF/RLM/full rate maps with conservative power headroom, recipient and originator BA and hardware TX A-MSDU. MT7925 adds the CONNAC3 register/DMA layouts, UNI MCU, MLO and KEY_V3; its probe chip-id gate stays closed until `MT_HW_CHIPID` is read on silicon (#2494) — `mt7921.md`, [`mt7925.md`](../mt76/src/mt7925.md) |
 | **rtw88** | RTL8822CE and RTL8821CE initial stations; RTL8822BE identification | Distinct signed-board-power-gated channel 1 station profiles through kernel DHCP | Separate L/H/R/T qualifications add response-bound WMM/HT20, recipient BA and bounded four-slot native sender aggregation over each original radio/DMA owner; current publication checks, real assets/RF acceptance remain — `rtw88.md` |
 | **rtw89** | RTL8852B initial 2T2R profile; other AX/BE prerequisites | Retained reset/cold/firmware/full radio/native station with source-controller/packet kernel DHCP models | Separately qualified WMM BE/TID0, native EDCA ACKs and QoS CCMP extend the existing radio/TXBD/RPQ owner; actual assets, reset handoff and physical qualification remain — `rtw89.md` |
@@ -1604,14 +1604,39 @@ copy-mode host services").
   `connected_bssid`, `scan_information_elements` (IEs of every reported
   BSS), `max_scan_ssids` / `max_scan_ie_len`, and the module's SME offloads
   (`supports_handshake_offload`, `supports_sae_offload`,
-  `reports_disconnect_events`). Carrier follows `CONNECT_RESULT` /
+  `reports_disconnect_events`). `SCAN_REQUEST`'s flag byte carries active
+  (bit 0) and `NL80211_SCAN_FLAG_COLOCATED_6GHZ` (bit 1). Bit 2 is
+  `NL80211_SCAN_FLAG_RANDOM_ADDR`: address and mask, six bytes each, follow
+  the IEs. Bit 2 goes only to a module whose `REGISTER_WIPHY` set
+  `FLAG_SCAN_RANDOM_MAC` (0x08), which is also what makes the shell's
+  `supports_scan_random_mac` true. Both bits are additive within v2: every
+  module reads bit 0 alone and ignores bytes past the IEs. A dropped shell
+  scan sends `SCAN_ABORT`. Carrier follows `CONNECT_RESULT` /
   `DISCONNECTED`; an unsolicited disconnect is reported through
   `nl80211::notify_disconnect`. Close reports the disconnect and the
   interface removal and unpublishes the shell.
-- **Not carried (version 2).** A userspace SME (`SecurityConfig::External`:
-  AUTHENTICATE/ASSOCIATE, control-port EAPOL, key installation) is refused;
-  so are AP/P2P/monitor roles, power save and station statistics. Those are
-  a later protocol version.
+- **Userspace supplicant.** A module that sets `FLAG_EXTERNAL_SME` (0x20)
+  takes a `CONNECT` with `SECURITY_EXTERNAL` (3). Its secret is
+  `use_mfp | privacy | control_port | no_encrypt | over_nl80211 |
+  no_preauth | ethertype u16`, and its IEs are userspace's. The shell
+  reports `supports_external_supplicant`, so nl80211 offers NEW_KEY,
+  DEL_KEY, SET_STATION, CONTROL_PORT_FRAME and
+  `CONTROL_PORT_OVER_NL80211`. These reach the module as events:
+  `ADD_KEY` 0x08, `DEL_KEY` 0x09, `SET_AUTHORIZED` 0x0a and
+  `CONTROL_PORT_TX` 0x0b. The callback's return is the synchronous
+  mac80211 errno; the module applies the operation in order. Received
+  EAPOL comes back as `CONTROL_PORT_RX` (opcode 0x06), passed on with
+  `nl80211::rx_control_port`. This is the cfg80211 SME + mac80211 split
+  for a connect-based driver: WPA2/WPA3-Enterprise, FT and OWE run in
+  wpa_supplicant.
+- **Not carried (version 2).** The frame-level userspace MLME
+  (AUTHENTICATE/ASSOCIATE) is refused; so are AP/P2P/monitor roles and
+  station statistics. Those are a later
+  protocol version. Station power save is carried for a module that sets
+  `FLAG_POWER_SAVE` (0x10). For it, nl80211 `SET/GET_POWER_SAVE` work with
+  the default on, and a change arrives as `SET_POWER_SAVE` (event 0x07,
+  enabled u8, reserved u8[3]). Without the flag, the trait default stays:
+  `-EOPNOTSUPP`.
 - **Perf class:** no hot path. TX/RX frames never pass through the host.
 - **Test fixtures.** Each module's `modules/e2e/<family>` test loads the
   real `.ko` from the test initramfs, where it is staged LZ4-compressed as
@@ -1868,31 +1893,84 @@ feature off).
   - The netif bridge names the netdev `wlan%d`.
   - `REGISTER_WIPHY` (§4.1) advertises the radio's enabled channels,
     HT/VHT/HE, eight cipher suites and `PSK_OFFLOAD | SAE_OFFLOAD |
-    REPORTS_DISCONNECT`.
+    REPORTS_DISCONNECT | POWER_SAVE | EXTERNAL_SME`, plus
+    `SCAN_RANDOM_MAC` when the firmware has spoofed-MAC scans.
   - The station subset runs over the same `Shared` runtime and `Mac` the
     built-in netdev drives:
-    - scan, with the radio-wide scan lease;
+    - scan, with the radio-wide scan lease. It carries the host's
+      colocated-6 GHz and random-address flags, and advertises
+      `FLAG_SCAN_RANDOM_MAC` when firmware has
+      `WMI_TLV_SERVICE_SPOOF_MAC_SUPPORT`. `SCAN_ABORT` drops the scan in
+      flight, and its lease has the runtime loop stop the firmware scan
+      (`ath11k_scan_abort`);
     - connect: open, in-driver PSK, or in-driver SAE. A `CONNECT` without
-      a BSSID resolves to the strongest matching network of the last scan.
+      a BSSID runs cfg80211's `cfg80211_get_conn_bss`. It matches the SSID,
+      the requested frequency, and the AKM the in-driver SME runs (a
+      transition AP serves SAE), over a scan no older than 30 s
+      (`IEEE80211_SCAN_RESULT_EXPIRE`). Otherwise it first scans for the
+      SSID (`cfg80211_conn_scan`). Among several matches the strongest
+      wins (LINUX-GAP: cfg80211 takes the first).
     - disconnect;
-    - link-loss reports from the MAC poll.
-  - RX goes through `narf_netif_rx`; TX is queued into the per-AC TXQs.
+    - link-loss reports from the MAC poll;
+    - userspace supplicant: `FLAG_EXTERNAL_SME`. A `SECURITY_EXTERNAL`
+      connect associates with the in-driver handshake off. The key,
+      authorization and control-port events are checked as the built-in
+      netdev checks them (`ko_policy::ext_sme::StationSme`) and applied in
+      order by the runtime loop (`Mac::ext_add_key` / `ext_del_key` /
+      `ext_set_authorized`, `tx_control_port_for`). Received EAPOL goes to
+      the host or up the netdev, per `over_nl80211`;
+    - power save: `FLAG_POWER_SAVE`, with `SET_POWER_SAVE` running the
+      MAC's `set_power_save` (`ieee80211_set_power_mgmt`). A MAC rebuilt
+      by recovery or resume starts from the last setting.
+  - RX goes through `narf_netif_rx`; TX is queued into the per-AC TXQs
+    by a pump that parks on a doorbell the netif TX callback rings, so an
+    idle pump arms no timer. A queued frame waits at most for the
+    executor's next upcall: the 1 ms poller, or any IRQ.
+- **Firmware crash recovery.** A transport notice (MHI `EE_RDDM` /
+  `SYS_ERROR` reset, QMI `SERVER_EXIT`, `FW_INIT_DONE` restart) runs the
+  shared runtime's `Shared::recover_device` (Linux `ath11k_core_reset` /
+  `ath11k_core_restart`, core.c:2511-2603, with the reset failure gate and
+  the RDDM coredump). The MAC is rebuilt over the new pdev and the station
+  reopened (`ieee80211_reconfig`); an associated station then reports a
+  locally generated `DISCONNECTED`, reason 1, because WCN6855 has
+  `support_fw_mac_sequence` (mac.c:9284-9288). A failed recovery parks the
+  device and the radio stays down until reload. The coredump has no
+  devcoredump export: its section sizes are logged and it is freed.
+- **System PM.** Probe registers `narf_register_device_pm`. The 21ME is not
+  in `ath11k_pm_quirk_table`, so the policy is Linux's `ATH11K_PM_DEFAULT`
+  for every target (s2idle, S3, S4). Suspend runs `cfg80211_leave_all`,
+  which disconnects the station with reason 3. mac80211's
+  `ieee80211_stop_device` follows: the vdev is deleted and the radio
+  stopped. Then `ath11k_core_suspend_late` powers the HIF down
+  (`Shared::system_hif_power_down`). Resume runs `ath11k_core_resume_early`
+  plus the FW_READY restart (`Shared::resume_after_system_suspend`). It
+  rebuilds the MAC, reopens the station if it was open, and leaves
+  reconnecting to userspace. Before the netdev exists, both calls are
+  no-ops (`ath11k_core_continue_suspend_resume`). A radio already given up
+  does not block suspend.
+- **Shutdown and removal.** Shutdown runs `ath11k_pci_shutdown`: the HIF
+  powers down into reset (`ath11k_pci_power_down`). Module exit runs
+  `ath11k_pci_remove`: the station closes, `wlan_mode OFF` is sent (unless
+  the firmware crashed), then the same power-down. Both drive the module
+  executor synchronously for at most 10 s. When the runtime cannot power
+  the device down, the register-only `ath11k_pci_power_down` resets it:
+  ASPM restore, force wake, MSI off, then `sw_reset(false)` and its SOC
+  global reset. Firmware-owned DMA stays retained, because nothing proves
+  a terminal DMA stop to the kernel (LINUX-GAP: Linux frees it).
 - **Parameters.** `.narf_kparams` declares `ssid`, `psk`, `passphrase` and
   `scan`, so `ath11k.<name>=` on the kernel command line reaches the
   autoconnect bring-up aid unchanged.
 - **Not carried (built-in only).**
-  - Firmware crash recovery: the radio stays down until reload, and the
-    driver logs this.
   - AP, P2P and monitor roles, and virtual interfaces.
-  - WoW and system PM.
-  - Power-save control.
+  - WoW (suspend always takes the cold cycle).
   - Checksum offload.
-  - The userspace SME (`SecurityConfig::External`).
+  - The frame-level userspace MLME (AUTHENTICATE/ASSOCIATE).
 - **Proof.** `modules/e2e/ath11k` loads the real `.ko` on both
   architectures. It checks that the relocations resolve, init runs, the
   parameters are declared and a load argument applies, exactly the WCN6855
-  id is claimed, a probe with no device context is refused, and unload
-  leaves no match. QEMU emulates no WCN6855, so bring-up and RF behavior
+  id is claimed, a probe with no device context is refused, the exit hook
+  exists and runs with no device bound, and unload leaves no match or
+  device PM registration. QEMU emulates no WCN6855, so bring-up and RF behavior
   are first proven on hardware (`docs/BOOTING_ON_CACHYOS.md`).
 
 ### 4.3 `iwlwifi.ko`: the iwlwifi stations as a loadable module

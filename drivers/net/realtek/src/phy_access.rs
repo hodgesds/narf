@@ -348,11 +348,13 @@ impl<'a> PhyAccess<'a> {
     // 0x60 (`PHYAR`, Linux `r8169_main.c`): write
     // `FLAG | (reg << 16) | data` to write, write `reg << 16` and
     // poll for the flag to come back to read. Linux's `phy_*` ops
-    // all travel this window; the OCP window is an alternate route
-    // to the same register file that only expresses registers at or
-    // above 0x10 in a non-zero page. The 8168 tables need this
-    // window for page-5 registers 0x05/0x06 (the `d_param` helpers)
-    // and for the Clause-45 MMD write in the 8168e/8111e table.
+    // travel this window only before RTL_GIGA_MAC_VER_40
+    // (`rtl_writephy`, r8169_main.c:1364); from VER_40 on they use
+    // the OCP window alone. The pre-VER_40 8168 tables need PHYAR for
+    // page-5 registers 0x05/0x06 (the `d_param` helpers) and for the
+    // Clause-45 MMD write in the 8168e/8111e table. (The r8169 PHY
+    // table executor now has its own handshaking PHYAR accessor in
+    // `crate::rtl8168::gphy`; these remain for their existing users.)
     //
     // Unlike the OCP `mdio_write` tracker, PHYAR page state lives
     // in the PHY's own page register: writing 0x1F here really

@@ -19,7 +19,11 @@ Working end to end: parse, manifest, layout, mapping into an executable
 module VA window with per-region W^X, in-place relocation (with aarch64
 veneers), symbol resolution against a real KSYMTAB, link-time provider
 pinning, init/exit, `/proc/modules`, `/sys/module/<name>/`, and the
-three syscalls.
+three syscalls. A module device takes part in system sleep and shutdown
+through `narf_register_device_pm` (`module_pm.rs`): one C callback per
+device, adapted to the kernel's async system-PM registry and its shutdown
+hooks, polled during suspend/resume because a module's futures never cross
+the KABI.
 
 Known gaps, each expanded where it belongs below:
 
@@ -639,6 +643,7 @@ narf-modules/
     plt.rs               ← aarch64 long-branch veneers
     got.rs               ← x86_64 GOT slots for GOTPCREL relocations
     kabi.rs              ← the C ABI surface modules may call
+    module_pm.rs         ← module device system sleep + shutdown adapter
     symbols.rs           ← KSYMTAB + cap-typed exports
     lifecycle.rs         ← state machine + init/exit ABI
     refcount.rs          ← per-module refcount

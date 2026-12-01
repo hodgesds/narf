@@ -745,6 +745,31 @@ kernel_abi! {
         narf_bus::module_spawn_poller(owner, dev, callback, cookie)
     }
 
+    /// Register this device's system-sleep and shutdown callback (Linux
+    /// `struct dev_pm_ops` `.suspend` / `.resume` and
+    /// `struct pci_driver::shutdown`). `callback` is an
+    /// `extern "C" fn(cookie: u64, event: u32, arg: u32) -> i32`, entered
+    /// through the module call gate in task context with `event`:
+    /// 1 = suspend (`arg` = target: 0 suspend-to-idle, 3 S3, 4 S4), before
+    /// the synchronous device fan-out gates interrupts; 2 = resume, after it
+    /// restored them; 3 = shutdown, on reboot / power-off (synchronous and
+    /// bounded; the return is ignored). Suspend and resume return 0 when
+    /// done, 1 while still running (the kernel calls again about every
+    /// millisecond, up to 120 s), or a negative errno. At suspend, `-EBUSY`,
+    /// `-EAGAIN` or `-ETIMEDOUT` abort the transition as retryable. The
+    /// registration lives until the device context is retired. Returns 0,
+    /// `-EINVAL` for a null callback, `-ENODEV` when `dev` is not this
+    /// module's live device, `-EBUSY` when it already has one.
+    ///
+    /// # Safety
+    /// `callback` must be a valid callback of that signature in the
+    /// module's text, mapped until the device context is retired.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_register_device_pm(dev: u64, callback: usize, cookie: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::module_pm::register(owner, dev, callback, cookie)
+    }
+
 
     // ── Device datapath: identity, plain MSI, ASPM, mapped DMA ──────────
     //

@@ -253,6 +253,9 @@ pub(super) struct FwCfg {
     pub(super) assoc_extra: Vec<u8>,
     /// Retransmit M3 once (next replay counter) right after it.
     pub(super) m3_repeat: bool,
+    /// Replace the built-in CCMP authenticator: every EAPOL frame the
+    /// station sends goes here (`mac_sec_tests.rs`: TKIP / GCMP / WPA1).
+    pub(super) eth_hook: Option<fn(&mut World, &[u8])>,
 }
 
 /// The fake AP's SAE behaviour.
@@ -267,6 +270,8 @@ pub(super) struct SaeAp {
     pub(super) reject: Option<u16>,
     /// Corrupt the AP's Confirm.
     pub(super) bad_confirm: bool,
+    /// SAE-EXT-KEY: bind the AP's (H2E) session to AKM 24.
+    pub(super) ext_key: bool,
 }
 
 impl Default for FwCfg {
@@ -295,6 +300,7 @@ impl Default for FwCfg {
             sae: None,
             assoc_extra: Vec::new(),
             m3_repeat: false,
+            eth_hook: None,
         }
     }
 }
@@ -355,6 +361,8 @@ const GTK_IDX: u8 = 1;
 pub(super) struct Ap {
     /// The PMK (`None` = [`PMK`]; SAE sets it).
     pub(super) pmk: Option<[u8; 32]>,
+    /// The PMKID of the last completed SAE (`sae->pmkid`).
+    pub(super) pmkid: Option<[u8; 16]>,
     /// The AKM the station chose (from its M2 RSNE).
     pub(super) km: Option<eapol::KeyMgmt>,
     /// The ANonce of the handshake in progress (`None` = [`ANONCE`]).
@@ -384,8 +392,15 @@ pub(super) struct World {
     pub(super) done_descs: Vec<u32>,
     pub(super) eapol_rx: VecDeque<Vec<u8>>,
     pub(super) rng_error: bool,
+    /// Sends of these exact commands fail with the errno (and are not
+    /// recorded in `sent`): a WMI send error such as a credit timeout.
+    pub(super) send_fail: Vec<(WmiCmd, i32)>,
     pub(super) rng_calls: u32,
     pub(super) eth_tx: Vec<Vec<u8>>,
+    /// `DataPort::send_eapol`'s DONT_ENCRYPT flag, per supplicant frame.
+    pub(super) eapol_no_encrypt: Vec<bool>,
+    /// Michael MIC failures for `DataPort::take_mic_failures`.
+    pub(super) mic_failures: Vec<([u8; 6], bool)>,
     pub(super) ap: Ap,
     pub(super) dp_calls: Vec<&'static str>,
     pub(super) authorized: Option<bool>,
@@ -393,6 +408,12 @@ pub(super) struct World {
     pub(super) pn: Vec<(u32, bool, bool)>,
     /// `(start, tid, buf_size, ssn)` per ampdu_action.
     pub(super) ampdu: Vec<(bool, u8, u16, u16)>,
+    /// Further WMI events the firmware sends during each scan, after the
+    /// beacons and before COMPLETED (CHAN_INFO, ...).
+    pub(super) scan_events: Vec<Vec<u8>>,
+    /// `(°C, pdev_id)` the firmware answers each PDEV_GET_TEMPERATURE with
+    /// (`WMI_PDEV_TEMPERATURE_EVENTID`); `None` = no answer.
+    pub(super) temperature: Option<(i32, u32)>,
 }
 
 type Shared = Arc<IrqSafeSpinLock<World>>;
@@ -463,6 +484,7 @@ impl World {
                     .unwrap();
                     self.events.push_back(mgmt_rx_event(*ch, *snr, freq, 0, f));
                 }
+                self.events.extend(self.scan_events.iter().cloned());
                 if cfg.scan_completed {
                     self.events.push_back(scan_ev(
                         scan_event::COMPLETED,
@@ -483,6 +505,26 @@ impl World {
                         &[tlv(
                             WMI_TAG_VDEV_START_RESPONSE_EVENT,
                             &le(&[w(1), 0, 0, st, 3, 0, 0, 2, 2, 30]),
+                        )],
+                    ));
+                }
+            }
+            WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID => {
+                // `ath11k_wmi_event_wow_wakeup_host`: wmi_wow_ev_arg
+                // {vdev_id, flag, wake_reason, data_len}.
+                self.events.push_back(event(
+                    WMI_WOW_WAKEUP_HOST_EVENTID,
+                    &[tlv(WMI_TAG_WOW_EVENT_INFO, &le(&[0, 0, 0, 0]))],
+                ));
+            }
+            WMI_PDEV_GET_TEMPERATURE_CMDID => {
+                if let Some((temp, pdev_id)) = self.temperature {
+                    // struct wmi_pdev_temperature_event {temp, pdev_id}.
+                    self.events.push_back(event(
+                        WMI_PDEV_TEMPERATURE_EVENTID,
+                        &[tlv(
+                            WMI_TAG_PDEV_TEMPERATURE_EVENT,
+                            &le(&[temp as u32, pdev_id]),
                         )],
                     ));
                 }
@@ -653,6 +695,12 @@ impl World {
                     SaeSession::new_hunt_and_peck(&cfg.password, BSSID, OWN)
                 }
                 .with_test_seed([0x77; 64]);
+                if cfg.ext_key {
+                    let Ok(bound) = ap.with_akm_suite_selector([0x00, 0x0F, 0xAC, 24]) else {
+                        return;
+                    };
+                    ap = bound;
+                }
                 let own = ap.build_commit();
                 if ap.on_commit(&commit).is_err() {
                     return;
@@ -673,6 +721,7 @@ impl World {
                     confirm[5] ^= 1;
                 }
                 self.ap.pmk = ap.pmk().copied();
+                self.ap.pmkid = ap.pmkid().copied();
                 reply(self, 2, 0, &confirm);
             }
             _ => {}
@@ -685,6 +734,9 @@ impl World {
     pub(super) fn on_eth(&mut self, f: &[u8]) {
         self.eth_tx.push(f.to_vec());
         let cfg = self.cfg();
+        if let Some(hook) = cfg.eth_hook {
+            return hook(self, f);
+        }
         let Some((_, pdu)) = frame::parse_eapol_eth(f) else {
             return;
         };
@@ -767,6 +819,9 @@ impl World {
 impl WmiPort for FakeWmi {
     fn send(&self, cmd: WmiCmd) -> impl Future<Output = Result<(), i32>> + Send {
         let mut w = self.0.lock();
+        if let Some(&(_, e)) = w.send_fail.iter().find(|(c, _)| *c == cmd) {
+            return core::future::ready(Err(e));
+        }
         w.on_cmd(&cmd);
         w.sent.push(cmd);
         core::future::ready(Ok(()))
@@ -907,6 +962,19 @@ impl DataPort for FakeDp {
         self.0.lock().on_eth(f);
         core::future::ready(Ok(()))
     }
+    fn take_mic_failures(&self) -> impl Future<Output = Vec<([u8; 6], bool)>> + Send {
+        core::future::ready(core::mem::take(&mut self.0.lock().mic_failures))
+    }
+    fn send_eapol(
+        &self,
+        f: &[u8],
+        no_encrypt: bool,
+    ) -> impl Future<Output = Result<(), i32>> + Send {
+        let mut w = self.0.lock();
+        w.eapol_no_encrypt.push(no_encrypt);
+        w.on_eth(f);
+        core::future::ready(Ok(()))
+    }
     fn probe_ap(
         &self,
         _timeout_ms: u32,
@@ -968,18 +1036,21 @@ impl DataPort for FakeDp {
 type TestMac = Mac<FakeWmi, FakeDp>;
 
 fn new_mac(c: DeviceCaps, reg: Option<&RegInfo>, cfg: FwCfg) -> (TestMac, Shared) {
+    new_mac_cfg(c, reg, MacConfig::wcn6855(), cfg)
+}
+
+fn new_mac_cfg(
+    c: DeviceCaps,
+    reg: Option<&RegInfo>,
+    mc: MacConfig,
+    cfg: FwCfg,
+) -> (TestMac, Shared) {
     let w: Shared = Arc::new(IrqSafeSpinLock::new(World {
         cfg: Some(cfg),
         next_desc: 1,
         ..Default::default()
     }));
-    let m = Mac::new(
-        FakeWmi(w.clone()),
-        FakeDp(w.clone()),
-        c,
-        MacConfig::wcn6855(),
-        reg,
-    );
+    let m = Mac::new(FakeWmi(w.clone()), FakeDp(w.clone()), c, mc, reg);
     (m, w)
 }
 
@@ -1227,6 +1298,9 @@ fn exp_add_interface() -> Vec<WmiCmd> {
                 pdev_id: PDEV,
                 chains_2g: Chains { tx: 2, rx: 2 },
                 chains_5g: Chains { tx: 2, rx: 2 },
+                // ath11k_mac_setup_vdev_params_mbssid without a tx BSS and
+                // without WMI_TLV_SERVICE_MBSS_PARAM_IN_VDEV_START_SUPPORT.
+                mbssid_flags: WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP,
                 ..Default::default()
             },
         ),
@@ -1358,10 +1432,14 @@ fn smoke_ath11k_mac_config_per_hw_rev() -> TestResult {
         for (revs, want) in [(&client[..], true), (&ap[..], false)] {
             for &rev in revs {
                 let c = MacConfig::for_hw(rev, 1, false);
+                // support_fw_mac_sequence: core.c `true` for qca6390 hw2.0,
+                // wcn6855 hw2.0/hw2.1, wcn6750, qca2066, qca6698aq; `false`
+                // for ipq8074, ipq6018, qcn9074, ipq5018.
                 if c.idle_ps != want
                     || c.supports_sta_ps != want
                     || c.vdev_start_delay != want
                     || c.current_cc_support != want
+                    || c.support_fw_mac_sequence != want
                 {
                     return Err("per-hw policy flags differ from ath11k_hw_params");
                 }
@@ -1780,7 +1858,10 @@ fn smoke_ath11k_mac_add_interface() -> TestResult {
             "ath11k_dp_vdev_tx_attach"
         );
         // VDEV_CREATE body: if_id 0, type STA, subtype 0, mac, 2 bands,
-        // pdev, mbssid 0/0, then 2 × TXRX_STREAMS(band, 2, 2).
+        // pdev, mbssid flags NON_MBSSID_AP (1) / tx vdev 0 — Linux since
+        // 5a81610acf66 "wifi: ath11k: configure MBSSID device parameters"
+        // (the old 0/0 expectation predates it) — then 2 ×
+        // TXRX_STREAMS(band, 2, 2).
         let vc = &sent[0];
         let mw = mac_words(&OWN);
         let mut want = vec![
@@ -1792,7 +1873,7 @@ fn smoke_ath11k_mac_add_interface() -> TestResult {
             mw[1],
             2,
             PDEV,
-            0,
+            1,
             0,
             ((WMI_TAG_ARRAY_STRUCT as u32) << 16) | 32,
         ];
@@ -1813,6 +1894,104 @@ fn smoke_ath11k_mac_add_interface() -> TestResult {
     })
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_add_interface);
+
+/// `ath11k_mac_setup_vdev_params_mbssid` (ath11k mac.c:6798-6826) for a
+/// station: no transmitting BSS → `WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP`, sent
+/// in VDEV_CREATE when firmware lacks
+/// `WMI_TLV_SERVICE_MBSS_PARAM_IN_VDEV_START_SUPPORT` (mac.c:6840-6849) and
+/// in VDEV_START otherwise (mac.c:7590-7598), never in both.
+fn smoke_ath11k_mac_station_mbssid_flags() -> TestResult {
+    run(|| {
+        let reg = us_reg(false);
+        let svc = [
+            WMI_TLV_SERVICE_SPOOF_MAC_SUPPORT,
+            WMI_TLV_SERVICE_11D_OFFLOAD,
+            WMI_TLV_SERVICE_MBSS_PARAM_IN_VDEV_START_SUPPORT,
+        ];
+        let c = FwCfg {
+            beacons: vec![(6, 50, beacon(&BSSID, SSID, 6, false))],
+            ..Default::default()
+        };
+        let (mut m, w) = new_mac(caps(false, &svc), Some(&reg), c);
+        block(m.start()).unwrap();
+        take_sent(&w);
+        block(m.add_interface()).unwrap();
+        let sent = take_sent(&w);
+        let want_create = vdev_create_cmd(
+            &OWN,
+            &VdevCreateParams {
+                if_id: 0,
+                vdev_type: vdev_type::STA,
+                subtype: vdev_subtype::NONE,
+                pdev_id: PDEV,
+                chains_2g: Chains { tx: 2, rx: 2 },
+                chains_5g: Chains { tx: 2, rx: 2 },
+                ..Default::default()
+            },
+        );
+        ensure!(
+            sent.first() == Some(&want_create),
+            "service set: VDEV_CREATE carries 0 / 0"
+        );
+        ensure!(
+            exp_add_interface().first() != Some(&want_create),
+            "service clear form differs (NON_MBSSID_AP in VDEV_CREATE)"
+        );
+        block(m.hw_scan(&[], &[2437], None, false)).unwrap();
+        take_sent(&w);
+        block(m.connect(&open_req())).unwrap();
+        let sent = take_sent(&w);
+        let start = sent
+            .iter()
+            .find(|c| c.cmd_id == WMI_VDEV_START_REQUEST_CMDID)
+            .ok_or("no VDEV_START")?;
+        let zero_flags = exp_prep_connection(&m)
+            .into_iter()
+            .find(|c| c.cmd_id == WMI_VDEV_START_REQUEST_CMDID)
+            .ok_or("no expected VDEV_START")?;
+        ensure!(
+            start != &zero_flags,
+            "VDEV_START differs from the 0-flag form"
+        );
+        // Rebuild the expected start with NON_MBSSID_AP.
+        let ch = *m.wiphy().get(2437).unwrap();
+        let def = ChanDef {
+            freq: 2437,
+            band: Band::Ghz2,
+            width: Width::W40,
+            center_freq1: 2447,
+            center_freq2: 0,
+        };
+        let mut arg = VdevStartReqArg {
+            vdev_id: 0,
+            bcn_intval: 100,
+            dtim_period: 0,
+            pref_tx_streams: 2,
+            pref_rx_streams: 2,
+            mbssid_flags: WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP,
+            ..Default::default()
+        };
+        arg.channel = ChannelArg {
+            freq: 2437,
+            band_center_freq1: 2447,
+            mode: peer::vdev_phymode(&def),
+            max_power: ch.max_power as u8,
+            max_reg_power: ch.max_reg_power as u8,
+            max_antenna_gain: 0,
+            ..Default::default()
+        };
+        let want = vdev_start_cmd(&arg, false).unwrap();
+        ensure!(
+            start == &want,
+            "service set: VDEV_START carries NON_MBSSID_AP"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_station_mbssid_flags
+);
 
 /// The monitor vif (`ath11k_mac_op_add_interface` for MONITOR +
 /// `ath11k_mac_monitor_start`): VDEV_CREATE (type MONITOR), the
@@ -2055,16 +2234,71 @@ fn all_freqs(m: &TestMac) -> Vec<u32> {
         .collect()
 }
 
+/// One `ieee80211_put_preq_ies_band` block without caller IEs for a wiphy
+/// without 6 GHz: Supported (+ Extended) Rates, HT, VHT (80 MHz usable),
+/// HE (unadjusted).
+fn exp_preq_block(m: &TestMac, band: Band) -> Vec<u8> {
+    let mut v = match band {
+        // ath11k_g_rates in 500 kb/s units, eight then four.
+        Band::Ghz2 => vec![1u8, 8, 2, 4, 11, 22, 12, 18, 24, 36, 50, 4, 48, 72, 96, 108],
+        // ath11k_a_rates.
+        _ => vec![1u8, 8, 12, 18, 24, 36, 48, 72, 96, 108],
+    };
+    if band != Band::Ghz6 {
+        let h = m.own_caps().ht(band);
+        frame::HtCapIe {
+            cap_info: h.cap,
+            ampdu_params_info: h.ampdu_factor | (h.ampdu_density << 2),
+            rx_mask: h.rx_mask,
+            rx_highest: h.rx_highest,
+            tx_params: h.tx_params,
+            ..Default::default()
+        }
+        .put(&mut v);
+    }
+    let have_80 = m
+        .wiphy()
+        .band(band)
+        .iter()
+        .any(|c| c.flags & (chan_flag::DISABLED | chan_flag::NO_80MHZ) == 0);
+    if let (Some(x), true) = (m.own_caps().vht(band), have_80) {
+        frame::VhtCapIe {
+            vht_cap_info: x.cap,
+            rx_mcs_map: x.rx_mcs_map,
+            rx_highest: x.rx_highest,
+            tx_mcs_map: x.tx_mcs_map,
+            tx_highest: x.tx_highest,
+        }
+        .put(&mut v);
+    }
+    if let Some(h) = m.own_he(band) {
+        v.extend(exp_he_cap_ie(h));
+    }
+    // A wiphy with 6 GHz would add the HE 6 GHz element here; callers use
+    // 2.4 / 5 GHz-only wiphys (see smoke_ath11k_mac_probe_req_ies for 6 GHz).
+    v
+}
+
+/// The `req->ie` of a scan over every enabled channel of a 2.4 + 5 GHz
+/// wiphy, no caller IEs.
+fn exp_preq_ies_2g_5g(m: &TestMac) -> Vec<u8> {
+    let mut v = exp_preq_block(m, Band::Ghz2);
+    v.extend(exp_preq_block(m, Band::Ghz5));
+    v
+}
+
+/// `ath11k_mac_op_hw_scan` copies `req->ie` (`arg->extraie`) for active
+/// and passive scans alike.
 fn exp_scan_start(m: &TestMac, ssids: &[Vec<u8>], prio_11d: bool, extraie: Vec<u8>) -> WmiCmd {
     let mut a = ScanReqParams::start_scan_init(prio_11d, false);
     a.vdev_id = 0;
     a.scan_id = ATH11K_SCAN_ID;
     a.scan_ctrl_flags |= scan_flag::FILTER_PROBE_REQ;
+    a.extraie = extraie;
     if ssids.is_empty() {
         a.scan_ctrl_flags |= scan_flag::PASSIVE;
     } else {
         a.ssids = ssids.to_vec();
-        a.extraie = extraie;
     }
     a.chan_list = all_freqs(m);
     scan_start_cmd(&a).unwrap()
@@ -2119,11 +2353,17 @@ fn smoke_ath11k_mac_scan_collects() -> TestResult {
         // FILTER_PROBE_REQ, PASSIVE, every enabled channel; then
         // ath11k_mac_11d_scan_start (still PREPARING) = 11D_SCAN_START
         // (vdev 0, 600000 ms, 0).
+        // The passive scan still carries mac80211's req->ie (F-CMD-10: the
+        // old expectation of an empty extra-IE array was NARF's).
         let want = vec![
-            exp_scan_start(&m, &[], true, Vec::new()),
+            exp_scan_start(&m, &[], true, exp_preq_ies_2g_5g(&m)),
             scan_11d_start_cmd(0, 600_000, 0),
         ];
         ensure!(same_cmds(&sent, &want), "hw_scan command list");
+        ensure!(
+            !exp_preq_ies_2g_5g(&m).is_empty(),
+            "a passive scan's extra IEs are not empty"
+        );
         ensure!(m.state_11d() == State11d::Running, "11d running");
         ensure!(m.scan_state() == ScanState::Idle, "scan finished");
         ensure!(res.len() == 2, "two BSSes");
@@ -2215,6 +2455,243 @@ fn smoke_ath11k_mac_scan_collects() -> TestResult {
     })
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_scan_collects);
+
+/// The START_SCAN extra-IE bytes and their `ie_len` field (dword 19 of
+/// `wmi_start_scan_cmd`).
+fn scan_extraie_matches(cmd: &WmiCmd, want: &[u8]) -> bool {
+    let b = &cmd.buf;
+    let rd = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    cmd.cmd_id == WMI_START_SCAN_CMDID
+        && rd(4 + 4 * 19) as usize == want.len()
+        && (want.is_empty() || b.windows(want.len()).any(|w| w == want))
+}
+
+/// `ieee80211_put_he_cap` with `conn = NULL` (unlimited): mac80211's
+/// `struct ieee80211_he_cap_elem` + `he_mcs_nss_supp` sized by PHY cap 0
+/// bits 3 (160) / 4 (80+80) + PPE thresholds when PHY cap 6 bit 7 is set
+/// (`ieee80211_he_mcs_nss_size`, `ieee80211_he_ppe_size`).
+fn exp_he_cap_ie(h: &mac::he::StaHeCap) -> Vec<u8> {
+    let mut v = vec![0xFF, 0, 35];
+    v.extend_from_slice(&h.mac);
+    v.extend_from_slice(&h.phy);
+    for (rx, tx, bit) in [(0, 1, 0u8), (2, 3, 0x08), (4, 5, 0x10)] {
+        if bit == 0 || h.phy[0] & bit != 0 {
+            v.extend_from_slice(&h.mcs[rx].to_le_bytes());
+            v.extend_from_slice(&h.mcs[tx].to_le_bytes());
+        }
+    }
+    if h.phy[6] & 0x80 != 0 {
+        let hdr = h.ppe[0];
+        let n = (hdr & 0x78).count_ones() as usize * (1 + (hdr & 7) as usize);
+        v.extend_from_slice(&h.ppe[..(n * 12 + 7).div_ceil(8)]);
+    }
+    v[1] = (v.len() - 2) as u8;
+    v
+}
+
+/// `ieee80211_build_preq_ies` as mac80211 builds `req->ie` for ath11k's
+/// hw_scan (net/mac80211/scan.c `ieee80211_prep_hw_scan`, util.c
+/// `ieee80211_put_preq_ies[_band]`): `SINGLE_SCAN_ON_ALL_BANDS` gives one
+/// block per band of the requested channels, in band order; each block
+/// re-splits the caller's IEs from offset 0 (`before_extrates`,
+/// `before_ht`, `before_vht`, `before_he`) and the rest follows the last
+/// block. The scan chandef has no channel, so no DS Parameter Set. Every
+/// block carries HE Capabilities (unadjusted: `conn` unlimited) and the
+/// HE 6 GHz Band Capabilities with SM PS = `WLAN_HT_CAP_SM_PS_DISABLED`
+/// (`ieee80211_put_he_6ghz_cap(.., IEEE80211_SMPS_OFF)`).
+fn smoke_ath11k_mac_probe_req_ies() -> TestResult {
+    run(|| {
+        let reg = us_reg(true);
+        let mut c = caps(true, &[WMI_TLV_SERVICE_REG_CC_EXT_EVENT_SUPPORT]);
+        // HE PHY cap 0 with 160 MHz (bit 3) and 80+80 (bit 4) on 5 GHz:
+        // the probe keeps both MCS sets (an association at 160 MHz would
+        // drop the 80+80 one), and dynamic SM PS in the 6 GHz HT info so
+        // the SMPS_OFF override is visible.
+        c.pdev.band_5g.he_cap_phy_info[0] = 0x18;
+        c.pdev.band_2g.he_cap_phy_info[0] = 0x02;
+        c.pdev.band_6g.ht_cap_info = HT_CAP_INFO;
+        let (mut m, w) = started_mac(c.clone(), Some(&reg), FwCfg::default());
+        ensure!(m.wiphy().supports_6ghz(), "6 GHz registered");
+        let own6 = mac::he::own_he_6ghz_cap(&c.pdev, &c.pdev.band_6g);
+        ensure!(own6 & 0x0600 == 1 << 9, "device 6 GHz SM PS dynamic");
+        let mut he6 = vec![0xFF, 3, 59];
+        he6.extend_from_slice(&((own6 & !0x0600) | (3 << 9)).to_le_bytes());
+        let (ht2, ht5, vht5, he2, he5, he6g, he5_assoc160) = {
+            let ht = |b: Band| {
+                let h = m.own_caps().ht(b);
+                let mut v = Vec::new();
+                frame::HtCapIe {
+                    cap_info: h.cap,
+                    ampdu_params_info: h.ampdu_factor | (h.ampdu_density << 2),
+                    rx_mask: h.rx_mask,
+                    rx_highest: h.rx_highest,
+                    tx_params: h.tx_params,
+                    ..Default::default()
+                }
+                .put(&mut v);
+                v
+            };
+            let v5 = m.own_caps().vht(Band::Ghz5).unwrap();
+            let mut vht5 = Vec::new();
+            frame::VhtCapIe {
+                vht_cap_info: v5.cap,
+                rx_mcs_map: v5.rx_mcs_map,
+                rx_highest: v5.rx_highest,
+                tx_mcs_map: v5.tx_mcs_map,
+                tx_highest: v5.tx_highest,
+            }
+            .put(&mut vht5);
+            let he = |b: Band| exp_he_cap_ie(m.own_he(b).unwrap());
+            (
+                ht(Band::Ghz2),
+                ht(Band::Ghz5),
+                vht5,
+                he(Band::Ghz2),
+                he(Band::Ghz5),
+                he(Band::Ghz6),
+                mac::he::put_he_cap(m.own_he(Band::Ghz5).unwrap(), Width::W160),
+            )
+        };
+        // 802.11 rates in 500 kb/s units (ath11k_g_rates / ath11k_a_rates).
+        let g8 = [1u8, 8, 2, 4, 11, 22, 12, 18, 24, 36];
+        let g_ext = [50u8, 4, 48, 72, 96, 108];
+        let a8 = [1u8, 8, 12, 18, 24, 36, 48, 72, 96, 108];
+        // Caller IEs: Extended Capabilities (before_vht) + a vendor IE.
+        let ext_cap = [127u8, 3, 0x04, 0x00, 0x08];
+        let vendor = [221u8, 4, 0x00, 0x50, 0xf2, 0x08];
+        let mut extra = ext_cap.to_vec();
+        extra.extend_from_slice(&vendor);
+        let mut want = Vec::new();
+        // 2.4 GHz block.
+        want.extend_from_slice(&g8);
+        want.extend_from_slice(&g_ext);
+        want.extend_from_slice(&ht2);
+        want.extend_from_slice(&ext_cap);
+        want.extend_from_slice(&he2);
+        want.extend_from_slice(&he6);
+        // 5 GHz block.
+        want.extend_from_slice(&a8);
+        want.extend_from_slice(&ht5);
+        want.extend_from_slice(&ext_cap);
+        want.extend_from_slice(&vht5);
+        want.extend_from_slice(&he5);
+        want.extend_from_slice(&he6);
+        // 6 GHz block: no HT / VHT.
+        want.extend_from_slice(&a8);
+        want.extend_from_slice(&ext_cap);
+        want.extend_from_slice(&he6g);
+        want.extend_from_slice(&he6);
+        // Remaining custom IEs.
+        want.extend_from_slice(&vendor);
+        ensure!(
+            he5 != he5_assoc160,
+            "unlimited HE cap differs from the 160 MHz association form"
+        );
+        let req = |freqs: Vec<u32>, active: bool, extra_ies: Vec<u8>| ScanRequest {
+            ssids: vec![SSID.to_vec()],
+            frequencies_mhz: freqs,
+            channels: Vec::new(),
+            active,
+            random_mac: None,
+            colocated_6ghz: false,
+            duration_tu: None,
+            duration_mandatory: false,
+            extra_ies,
+        };
+        ensure!(
+            block(m.scan(&req(vec![2437, 5180, 5955], true, extra.clone()))).is_ok(),
+            "active tri-band scan"
+        );
+        let sent = take_sent(&w);
+        let start = sent
+            .iter()
+            .find(|c| c.cmd_id == WMI_START_SCAN_CMDID)
+            .ok_or("no START_SCAN")?;
+        ensure!(
+            scan_extraie_matches(start, &want),
+            "per-band preq IEs with HE, HE 6 GHz and split custom IEs"
+        );
+        ensure!(
+            !start
+                .buf
+                .windows(3)
+                .any(|w| w == [frame::eid::DS_PARAMS, 1, 6]),
+            "no DS Parameter Set (scan chandef without a channel)"
+        );
+
+        // A 2.4 GHz-only request has a single block; the HE 6 GHz element
+        // still follows because a 6 GHz channel is usable.
+        ensure!(
+            block(m.scan(&req(vec![2437], true, Vec::new()))).is_ok(),
+            "2.4 GHz scan"
+        );
+        let mut want24 = Vec::new();
+        want24.extend_from_slice(&g8);
+        want24.extend_from_slice(&g_ext);
+        want24.extend_from_slice(&ht2);
+        want24.extend_from_slice(&he2);
+        want24.extend_from_slice(&he6);
+        let sent = take_sent(&w);
+        let start = sent
+            .iter()
+            .find(|c| c.cmd_id == WMI_START_SCAN_CMDID)
+            .ok_or("no START_SCAN")?;
+        ensure!(
+            scan_extraie_matches(start, &want24),
+            "only the requested band's block"
+        );
+
+        // No 80 MHz anywhere on 5 GHz: no VHT Capabilities
+        // (`have_80mhz`), and without 6 GHz no HE 6 GHz element.
+        // ath11k_reg_build_regd sets NL80211_RRF_AUTO_BW on every 5 GHz
+        // rule (reg.c:717-723), so cfg80211 derives the channel width from
+        // the contiguous rule span (reg_get_max_bandwidth, net/wireless/
+        // reg.c:1208-1229) and a rule's 40 MHz max_bw alone does not set
+        // NO_80MHZ. Firmware's REGULATORY_CHAN_NO_80MHZ
+        // (→ NL80211_RRF_NO_80MHZ, reg.c:336) caps it at 40 MHz.
+        let mut reg40 = us_reg(false);
+        for r in reg40.rules_5ghz.iter_mut() {
+            r.flags |= fw_flag::NO_80MHZ;
+        }
+        let (mut m, w) = started_mac(default_caps(), Some(&reg40), FwCfg::default());
+        ensure!(
+            m.wiphy()
+                .band(Band::Ghz5)
+                .iter()
+                .all(|c| c.flags & (chan_flag::DISABLED | chan_flag::NO_80MHZ) != 0),
+            "every 5 GHz channel is NO_80MHZ"
+        );
+        ensure!(
+            block(m.scan(&req(vec![5180], true, Vec::new()))).is_ok(),
+            "5 GHz scan"
+        );
+        let mut want5 = a8.to_vec();
+        {
+            let h = m.own_caps().ht(Band::Ghz5);
+            frame::HtCapIe {
+                cap_info: h.cap,
+                ampdu_params_info: h.ampdu_factor | (h.ampdu_density << 2),
+                rx_mask: h.rx_mask,
+                rx_highest: h.rx_highest,
+                tx_params: h.tx_params,
+                ..Default::default()
+            }
+            .put(&mut want5);
+        }
+        want5.extend(exp_he_cap_ie(m.own_he(Band::Ghz5).unwrap()));
+        let sent = take_sent(&w);
+        let start = sent
+            .iter()
+            .find(|c| c.cmd_id == WMI_START_SCAN_CMDID)
+            .ok_or("no START_SCAN")?;
+        ensure!(
+            scan_extraie_matches(start, &want5),
+            "no VHT without an 80 MHz channel, no HE 6 GHz without 6 GHz"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_probe_req_ies);
 
 fn smoke_ath11k_mac_scan_rx_filtering() -> TestResult {
     run(|| {
@@ -3430,9 +3907,13 @@ fn exp_assoc_success(rsn: bool) -> Vec<WmiCmd> {
     v
 }
 
+/// `ath11k_mac_vif_setup_ps` for the 100 TU test AP: inactivity time
+/// `ieee80211_tu_to_usec(100) / 1000` = 102400 / 1000 = 102 ms (ath11k
+/// mac.c:1237-1241; `conf->dynamic_ps_timeout` stays 0 with
+/// `SUPPORTS_DYNAMIC_PS`), then `WMI_STA_PS_MODE_ENABLED`.
 fn ps_on() -> Vec<WmiCmd> {
     vec![
-        ps(sta_ps_param::INACTIVITY_TIME, 100),
+        ps(sta_ps_param::INACTIVITY_TIME, 102),
         sta_powersave_mode_cmd(0, sta_ps_mode::ENABLED),
     ]
 }
@@ -3640,12 +4121,15 @@ fn open_req() -> AssociateRequest {
 fn exp_disconnect(ptk: bool) -> Vec<WmiCmd> {
     let mut v = Vec::new();
     if ptk {
+        // ath11k_install_key(DISABLE_KEY) keeps key->keylen (mac.c:
+        // 4364-4384): 16 for the fixture's CCMP-128 PTK.
         v.push(vdev_install_key_cmd(&VdevInstallKeyArg {
             vdev_id: 0,
             macaddr: BSSID,
             key_idx: 0,
             key_flags: WMI_KEY_PAIRWISE,
             key_cipher: cipher::NONE,
+            null_key_len: 16,
             ..Default::default()
         }));
     }
@@ -3708,6 +4192,624 @@ fn smoke_ath11k_mac_open_connect_disconnect() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_mac_open_connect_disconnect
+);
+
+/// An open station on a MAC built with `mac_cfg` (the fake AP scanned).
+fn open_ap_mac_cfg(mac_cfg: MacConfig) -> (TestMac, Shared) {
+    let reg = us_reg(false);
+    let w: Shared = Arc::new(IrqSafeSpinLock::new(World {
+        cfg: Some(FwCfg {
+            beacons: vec![(6, 50, beacon(&BSSID, SSID, 6, false))],
+            ..Default::default()
+        }),
+        next_desc: 1,
+        ..Default::default()
+    }));
+    let mut m = Mac::new(
+        FakeWmi(w.clone()),
+        FakeDp(w.clone()),
+        default_caps(),
+        mac_cfg,
+        Some(&reg),
+    );
+    block(m.start()).unwrap();
+    block(m.add_interface()).unwrap();
+    block(m.hw_scan(&[], &[2437], None, false)).unwrap();
+    take_sent(&w);
+    (m, w)
+}
+
+/// `ath11k_mac_op_reconfig_complete` (mac.c:9284-9289) on a
+/// `support_fw_mac_sequence` part: `ieee80211_hw_restart_disconnect` for
+/// the up station vif `ieee80211_reconfig` replayed, then
+/// `ieee80211_sta_restart` →
+/// `ieee80211_sta_connection_lost(sdata, WLAN_REASON_UNSPECIFIED, true)`:
+/// a Deauthentication with reason 1 (tx = true) and the normal
+/// `ieee80211_set_disassoc` teardown, reported as a locally generated
+/// disconnect. Not for an association made afresh, not without an
+/// association, and not on an AP-class part.
+fn smoke_ath11k_mac_hw_restart_disconnect() -> TestResult {
+    run(|| {
+        // WCN6855 (core.c:571 support_fw_mac_sequence = true).
+        let (mut m, w) = open_ap_mac();
+        ensure!(block(m.connect(&open_req())).is_ok(), "open connect");
+        take_sent(&w);
+        w.lock().mgmt.clear();
+        ensure!(
+            block(m.hw_restart_disconnect()).is_none()
+                && take_sent(&w).is_empty()
+                && w.lock().mgmt.is_empty()
+                && m.connected_bssid() == Some(BSSID),
+            "a fresh association is never restart-disconnected"
+        );
+        let state = m.kernel_recovery().ok_or("replay-safe open station")?;
+        // ieee80211_reconfig: the association replayed on a rebuilt MAC.
+        let (mut m, w) = open_ap_mac();
+        block(m.restore_station_recovery(state.clone())).map_err(|_| "station replay")?;
+        ensure!(m.connected_bssid() == Some(BSSID), "replayed");
+        take_sent(&w);
+        w.lock().mgmt.clear();
+        let d = block(m.hw_restart_disconnect());
+        ensure!(
+            d == Some(Disconnect {
+                reason: 1,
+                from_ap: false,
+                deauth: true,
+                bssid: BSSID,
+            }),
+            "locally generated deauth, WLAN_REASON_UNSPECIFIED"
+        );
+        let sent = take_sent(&w);
+        ensure!(
+            sent.contains(&peer_delete_cmd(&BSSID, 0)) && sent.contains(&vdev_down_cmd(0)),
+            "ieee80211_set_disassoc teardown"
+        );
+        ensure!(
+            w.lock().mgmt == [frame::build_deauth(&OWN, &BSSID, 1)],
+            "Deauthentication reason 1 sent to the AP (tx = true)"
+        );
+        ensure!(
+            m.link().is_none() && m.connected_bssid().is_none() && !m.vif().unwrap().is_up,
+            "station disconnected"
+        );
+        // ieee80211_sta_restart: `!ifmgd->associated` returns at once.
+        ensure!(
+            block(m.hw_restart_disconnect()).is_none() && take_sent(&w).is_empty(),
+            "nothing to disconnect without an association"
+        );
+        ensure!(w.lock().mgmt.len() == 1, "no second Deauthentication");
+
+        // An AP-class part (support_fw_mac_sequence = false, e.g. ipq8074
+        // core.c:211): ath11k_mac_op_reconfig_complete keeps the replay.
+        let mut cfg = MacConfig::wcn6855();
+        cfg.support_fw_mac_sequence = false;
+        let (mut m, w) = open_ap_mac_cfg(cfg);
+        block(m.restore_station_recovery(state)).map_err(|_| "AP-class replay")?;
+        take_sent(&w);
+        w.lock().mgmt.clear();
+        ensure!(
+            block(m.hw_restart_disconnect()).is_none(),
+            "no disconnect without support_fw_mac_sequence"
+        );
+        ensure!(
+            take_sent(&w).is_empty() && w.lock().mgmt.is_empty(),
+            "no command and no frame"
+        );
+        ensure!(
+            m.connected_bssid() == Some(BSSID),
+            "AP-class station kept associated"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_hw_restart_disconnect
+);
+
+/// A started station MAC with WoWLAN, NLO and STA keepalive services: the
+/// vdev exists (`ath11k_mac_op_add_interface`) but nothing is associated.
+fn wow_mac(keepalive: bool) -> (TestMac, Shared) {
+    let mut svc = vec![WMI_TLV_SERVICE_WOW, WMI_TLV_SERVICE_NLO];
+    if keepalive {
+        svc.push(WMI_TLV_SERVICE_STA_KEEP_ALIVE);
+    }
+    let reg = us_reg(false);
+    started_mac(caps(false, &svc), Some(&reg), FwCfg::default())
+}
+
+fn nlo_for(networks: Vec<NloNetwork>) -> NloConfig {
+    NloConfig {
+        probe_ssids: Vec::new(),
+        channels_mhz: vec![2437],
+        probe_ies: Vec::new(),
+        networks,
+        plans: vec![(30, None)],
+        delay_secs: 0,
+        random_mac: None,
+    }
+}
+
+/// `ath11k_wow_cleanup` for vdev 0: every wake event off, then the 22
+/// `ATH11K_WOW_PATTERNS` slots deleted (wow.c `ath11k_wow_vif_cleanup`).
+fn exp_wow_cleanup() -> Vec<WmiCmd> {
+    let mut v: Vec<WmiCmd> = (0..24)
+        .map(|e| wow_wakeup_event_cmd(0, e, false).unwrap())
+        .collect();
+    v.extend((0..22).map(|id| wow_del_pattern_cmd(0, id)));
+    v
+}
+
+/// The tail of `ath11k_wow_op_suspend` for an unassociated STA vdev: ARP/NS
+/// offload (STA vdev, no service gate), no GTK (vdev not up), the data
+/// filter `DROP_NON_ICMPV6_MC | DROP_NON_ARP_BC` (bits 1 | 0), the 30 s
+/// null-frame keepalive (`WMI_STA_KEEPALIVE_INTERVAL_DEFAULT`, method 1)
+/// when STA_KEEP_ALIVE is advertised. WOW_ENABLE is not part of it: the
+/// radio's `ath11k_wow_enable` sends it once after every vif.
+fn exp_wow_tail(keepalive: bool) -> Vec<WmiCmd> {
+    let mut v = vec![
+        arp_ns_offload_cmd(0, &ArpNsOffload::default(), true).unwrap(),
+        hw_data_filter_cmd(0, 0b11, true),
+    ];
+    if keepalive {
+        v.push(sta_keepalive_cmd(&StaKeepaliveParams {
+            vdev_id: 0,
+            enabled: true,
+            method: 1,
+            interval_secs: 30,
+            src_ipv4: 0,
+            dst_ipv4: 0,
+            dest_mac: [0; 6],
+        }));
+    }
+    v
+}
+
+/// WoW on a station that is not associated (`ath11k_wow_set_wakeups` arms
+/// every arvif; net-detect is for exactly this case). The wake events go
+/// out in ascending `enum wmi_wow_wakeup_event` order after the NLO
+/// configuration: BMISS 0, DEAUTH 2, MAGIC 3, NLO_DETECTED 7, DISASSOC 8,
+/// CSA 10. Resume (`ath11k_wow_op_resume`): NLO stop, filter clear, ARP/NS
+/// off, keepalive interval 0; the wake events stay for the next cleanup.
+/// Without a vdev there is nothing to arm.
+fn smoke_ath11k_mac_wow_unassociated_station() -> TestResult {
+    run(|| {
+        let (mut m, w) = wow_mac(true);
+        ensure!(m.link().is_none(), "not associated");
+        let nlo = nlo_for(vec![NloNetwork {
+            ssid: SSID.to_vec(),
+            rssi_threshold_dbm: None,
+            hidden: false,
+        }]);
+        ensure!(
+            m.set_wowlan_config(Some(WowlanConfig {
+                disconnect: true,
+                magic_packet: true,
+                net_detect: Some(nlo.clone()),
+                ..Default::default()
+            }))
+            .is_ok(),
+            "SET_WOWLAN"
+        );
+        ensure!(
+            block(m.prepare_wowlan()).is_ok(),
+            "WoW armed without an association"
+        );
+        let mut want = exp_wow_cleanup();
+        want.push(nlo_config_start_cmd(0, &nlo).unwrap());
+        for e in [0, 2, 3, 7, 8, 10] {
+            want.push(wow_wakeup_event_cmd(0, e, true).unwrap());
+        }
+        want.extend(exp_wow_tail(true));
+        let sent = take_sent(&w);
+        ensure!(
+            sent.len() == want.len() && same_cmds(&sent, &want),
+            "ath11k_wow_op_suspend per-vif command list, no WOW_ENABLE"
+        );
+        ensure!(
+            block(m.send_wow_enable()).is_ok() && take_sent(&w) == [wow_enable_cmd()],
+            "ath11k_wmi_wow_enable: the pdev-wide WOW_ENABLE alone"
+        );
+        m.mark_wow_armed(true);
+        ensure!(block(m.finish_wowlan_resume()).is_ok(), "WoW resume");
+        let want = vec![
+            nlo_config_stop_cmd(0),
+            hw_data_filter_cmd(0, 0, false),
+            arp_ns_offload_cmd(0, &ArpNsOffload::default(), false).unwrap(),
+            sta_keepalive_cmd(&StaKeepaliveParams {
+                vdev_id: 0,
+                enabled: true,
+                method: 1,
+                interval_secs: 0,
+                src_ipv4: 0,
+                dst_ipv4: 0,
+                dest_mac: [0; 6],
+            }),
+        ];
+        ensure!(
+            same_cmds(&take_sent(&w), &want),
+            "ath11k_wow_op_resume command list"
+        );
+        ensure!(!m.wow_armed(), "resume completed");
+
+        // No vdev (the interface is not open): nothing to arm.
+        let reg = us_reg(false);
+        let (mut m, w) = new_mac(
+            caps(false, &[WMI_TLV_SERVICE_WOW]),
+            Some(&reg),
+            FwCfg::default(),
+        );
+        block(m.start()).unwrap();
+        take_sent(&w);
+        ensure!(
+            m.set_wowlan_config(Some(WowlanConfig::default())).is_ok(),
+            "SET_WOWLAN"
+        );
+        let r = block(m.prepare_wowlan());
+        ensure!(
+            r.is_err_and(|e| e.errno == mac::errno::ENODEV) && take_sent(&w).is_empty(),
+            "no vdev: refused before any command"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_wow_unassociated_station
+);
+
+/// `ath11k_vif_wow_set_wakeups`: a request `ath11k_wmi_pno_check_and_convert`
+/// rejects (no match set: `!uc_networks_count` → -EINVAL) skips NLO — no
+/// `WMI_NETWORK_LIST_OFFLOAD_CONFIG`, no NLO_DETECTED — and the suspend
+/// continues; `nlo_enabled` was already set, so resume still stops NLO.
+/// Without `WMI_TLV_SERVICE_STA_KEEP_ALIVE` no keepalive is sent
+/// (`ath11k_mac_vif_set_keepalive`).
+fn smoke_ath11k_mac_wow_nlo_rejected_still_suspends() -> TestResult {
+    run(|| {
+        let (mut m, w) = wow_mac(false);
+        ensure!(
+            m.set_wowlan_config(Some(WowlanConfig {
+                net_detect: Some(nlo_for(Vec::new())),
+                ..Default::default()
+            }))
+            .is_ok(),
+            "SET_WOWLAN"
+        );
+        ensure!(
+            block(m.prepare_wowlan()).is_ok(),
+            "suspend continues without NLO"
+        );
+        let mut want = exp_wow_cleanup();
+        want.extend(exp_wow_tail(false));
+        ensure!(
+            same_cmds(&take_sent(&w), &want),
+            "no NLO command, no wake event, no keepalive"
+        );
+        m.mark_wow_armed(true);
+        ensure!(block(m.finish_wowlan_resume()).is_ok(), "WoW resume");
+        let sent = take_sent(&w);
+        ensure!(
+            sent.first() == Some(&nlo_config_stop_cmd(0)),
+            "resume stops NLO (nlo_enabled was set)"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_wow_nlo_rejected_still_suspends
+);
+
+/// `struct wmi_pdev_bss_chan_info_event` (wmi.h): freq, noise_floor, then
+/// the rx_clear / cycle / tx / rx / rx_bss 64-bit counters as low/high
+/// pairs, then pdev_id.
+fn bss_chan_info_ev(pdev_id: u32) -> Vec<u8> {
+    event(
+        WMI_PDEV_BSS_CHAN_INFO_EVENTID,
+        &[tlv(
+            WMI_TAG_PDEV_BSS_CHAN_INFO_EVENT,
+            &le(&[
+                2437,
+                (-95i32) as u32,
+                320_000,
+                0,
+                640_000,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                pdev_id,
+            ]),
+        )],
+    )
+}
+
+/// `ath11k_pdev_bss_chan_info_event` → `ath11k_mac_get_ar_by_pdev_id`:
+/// with `single_pdev_only` (WCN6855) the event belongs to the one radio
+/// whatever pdev id firmware echoes; on a multi-pdev part a foreign pdev
+/// id is dropped ("invalid pdev id"). 640 000 / 320 000 ticks at the
+/// 320 kHz-per-ms counter are 2 ms total, 1 ms busy.
+fn smoke_ath11k_mac_single_pdev_ignores_event_pdev_id() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        w.lock().events.push_back(bss_chan_info_ev(PDEV + 1));
+        block(m.poll());
+        let got = m.take_bss_survey();
+        ensure!(
+            got.len() == 1
+                && got[0].frequency_mhz == 2437
+                && got[0].noise_dbm == -95
+                && got[0].time_ms == 2
+                && got[0].time_busy_ms == 1,
+            "single-pdev: survey kept despite a foreign pdev id"
+        );
+        let mut cfg = MacConfig::wcn6855();
+        cfg.single_pdev_only = false;
+        let (mut m, w) = open_ap_mac_cfg(cfg);
+        w.lock().events.push_back(bss_chan_info_ev(PDEV + 1));
+        block(m.poll());
+        ensure!(
+            m.take_bss_survey().is_empty(),
+            "multi-pdev: foreign pdev id dropped"
+        );
+        w.lock().events.push_back(bss_chan_info_ev(PDEV));
+        block(m.poll());
+        ensure!(
+            m.take_bss_survey().len() == 1,
+            "multi-pdev: own pdev id kept"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_single_pdev_ignores_event_pdev_id
+);
+
+/// `struct wmi_chan_info_event`: err_code, freq, cmd_flags, noise_floor,
+/// rx_clear_count, cycle_count, six unused counters, mac_clk_mhz, vdev_id.
+fn chan_info_ev(freq: u32, flags: u32, noise: i32, rx_clear: u32, cycle: u32, clk: u32) -> Vec<u8> {
+    event(
+        WMI_CHAN_INFO_EVENTID,
+        &[tlv(
+            WMI_TAG_CHAN_INFO_EVENT,
+            &le(&[
+                0,
+                freq,
+                flags,
+                noise as u32,
+                rx_clear,
+                cycle,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                clk,
+                0,
+            ]),
+        )],
+    )
+}
+
+/// `ath11k_chan_info_event` (wmi.c:7945-8017): during a scan, START_RESP
+/// (cmd_flags 0) sets the channel's survey noise, time = cycle_count /
+/// cc and busy = rx_clear_count / cc with cc = IPQ8074_CC_FREQ_HERTZ
+/// (320 000) or mac_clk_mhz * 1000; it carries no RX/TX time. END_RESP
+/// (1), a frequency outside the wiphy, and any report outside a running
+/// scan are ignored.
+fn smoke_ath11k_mac_chan_info_scan_survey() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        let _ = m.take_bss_survey();
+        // No scan running (ATH11K_SCAN_IDLE): "without a scan request".
+        w.lock()
+            .events
+            .push_back(chan_info_ev(2437, 0, -96, 320_000, 640_000, 0));
+        block(m.poll());
+        ensure!(m.take_bss_survey().is_empty(), "idle: ignored");
+        w.lock().scan_events = vec![
+            chan_info_ev(2437, 0, -96, 320_000, 640_000, 0),
+            chan_info_ev(2412, 0, -92, 160_000, 800_000, 80),
+            chan_info_ev(2462, 1, -90, 1, 1, 0),
+            chan_info_ev(4000, 0, -90, 320_000, 640_000, 0),
+        ];
+        ensure!(
+            block(m.hw_scan(&[], &[2412, 2437, 2462], None, false)).is_ok(),
+            "scan"
+        );
+        let got = m.take_bss_survey();
+        ensure!(
+            got == [
+                BssSurvey {
+                    frequency_mhz: 2437,
+                    noise_dbm: -96,
+                    time_ms: 2,
+                    time_busy_ms: 1,
+                    time_rx_ms: None,
+                    time_tx_ms: None,
+                },
+                BssSurvey {
+                    frequency_mhz: 2412,
+                    noise_dbm: -92,
+                    time_ms: 10,
+                    time_busy_ms: 2,
+                    time_rx_ms: None,
+                    time_tx_ms: None,
+                },
+            ],
+            "START_RESP surveys only, mac_clk_mhz override"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_chan_info_scan_survey
+);
+
+/// SCAN FOREIGN_CHAN (`struct wmi_scan_event`: event_type, reason,
+/// channel_freq, scan_req_id, scan_id, vdev_id, tsf).
+fn foreign_chan_ev(freq: u32) -> Vec<u8> {
+    event(
+        WMI_SCAN_EVENTID,
+        &[tlv(
+            WMI_TAG_SCAN_EVENT,
+            &le(&[scan_event::FOREIGN_CHAN, 0, freq, 1, ATH11K_SCAN_ID, 0, 0]),
+        )],
+    )
+}
+
+/// `ath11k_mac_op_remain_on_channel`: ready-on-channel at STARTED, then
+/// `wait_for_completion_timeout(&ar->scan.on_channel, 3 * HZ)` for the
+/// FOREIGN_CHAN at `roc_freq` (`ath11k_wmi_event_scan_foreign_chan`);
+/// without it the scan is stopped and the op fails with -ETIMEDOUT, the
+/// stop's completion reporting the ROC expired.
+fn smoke_ath11k_mac_roc_waits_for_foreign_chan() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        set_cfg(&w, |c| c.scan_completed = false);
+        w.lock().scan_events = vec![foreign_chan_ev(2437)];
+        ensure!(
+            block(m.remain_on_channel(7, 2437, 100)).is_ok(),
+            "FOREIGN_CHAN at roc_freq: on channel"
+        );
+        ensure!(
+            m.take_remain_on_channel_events()
+                == [RemainOnChannelEvent {
+                    cookie: 7,
+                    frequency_mhz: 2437,
+                    duration_ms: 100,
+                    started: true,
+                }]
+                && m.remain_on_channel_active(2437),
+            "ready on channel, ROC active"
+        );
+        block(m.cancel_remain_on_channel(7)).map_err(|_| "cancel")?;
+        let _ = m.take_remain_on_channel_events();
+        take_sent(&w);
+
+        // FOREIGN_CHAN on another frequency only: -ETIMEDOUT after 3 s.
+        w.lock().scan_events = vec![foreign_chan_ev(2412)];
+        let t0 = w.lock().now;
+        let r = block(m.remain_on_channel(8, 2437, 100));
+        ensure!(
+            r.is_err_and(|e| e.errno == mac::errno::ETIMEDOUT) && w.lock().now - t0 >= 3000,
+            "no FOREIGN_CHAN at roc_freq: -ETIMEDOUT after 3 s"
+        );
+        ensure!(
+            take_sent(&w)
+                .last()
+                .is_some_and(|c| c.cmd_id == WMI_STOP_SCAN_CMDID)
+                && m.scan_state() == ScanState::Idle,
+            "ath11k_scan_stop"
+        );
+        ensure!(
+            m.take_remain_on_channel_events()
+                == [
+                    RemainOnChannelEvent {
+                        cookie: 8,
+                        frequency_mhz: 2437,
+                        duration_ms: 100,
+                        started: true,
+                    },
+                    RemainOnChannelEvent {
+                        cookie: 8,
+                        frequency_mhz: 2437,
+                        duration_ms: 100,
+                        started: false,
+                    },
+                ],
+            "ready at STARTED, expired at the stop's completion"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_roc_waits_for_foreign_chan
+);
+
+/// The ROC scan goes through `ath11k_wmi_start_scan_init` like any other:
+/// with `WMI_TLV_SERVICE_PASSIVE_SCAN_START_TIME_ENHANCE` advertised it
+/// carries `WMI_SCAN_FLAG_EXT_PASSIVE_SCAN_START_TIME_ENHANCE`; the ROC
+/// fields are mac.c's: 2 * max ROC duration (10 s) dwell / max scan time,
+/// passive, one channel, burst_duration = duration, no probe-request
+/// filter on a single-pdev part.
+fn smoke_ath11k_mac_roc_scan_init() -> TestResult {
+    run(|| {
+        let reg = us_reg(false);
+        let (mut m, w) = started_mac(
+            caps(false, &[WMI_TLV_SERVICE_PASSIVE_SCAN_START_TIME_ENHANCE]),
+            Some(&reg),
+            FwCfg {
+                scan_completed: false,
+                ..Default::default()
+            },
+        );
+        w.lock().scan_events = vec![foreign_chan_ev(2437)];
+        ensure!(block(m.remain_on_channel(9, 2437, 200)).is_ok(), "ROC");
+        let mut a = ScanReqParams::start_scan_init(false, true);
+        a.vdev_id = 0;
+        a.scan_id = ATH11K_SCAN_ID;
+        a.dwell_time_active = 10_000;
+        a.dwell_time_passive = 10_000;
+        a.max_scan_time = 10_000;
+        a.scan_ctrl_flags |= scan_flag::PASSIVE;
+        a.chan_list = vec![2437];
+        a.burst_duration = 200;
+        let want = scan_start_cmd(&a).unwrap();
+        ensure!(
+            take_sent(&w)
+                .iter()
+                .find(|c| c.cmd_id == WMI_START_SCAN_CMDID)
+                == Some(&want),
+            "ROC START_SCAN with the start-time-enhance flag"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_roc_scan_init);
+
+/// `ath11k_mgmt_rx_event`: a unicast protected frame arrives decrypted; a
+/// non-robust one (here a shared-key Authentication, transaction 3) also
+/// has IV/MIC stripped, so the Protected bit is cleared before mac80211 /
+/// cfg80211 registrations see it. A group-addressed protected frame keeps
+/// the bit (firmware delivers those encrypted), and an unprotected frame
+/// passes unchanged.
+fn smoke_ath11k_mac_mgmt_rx_clears_protected_non_robust() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        let _ = m.take_registered_mgmt_rx();
+        let auth = |da: &[u8; 6], protected: bool| {
+            let fc = frame::stype::AUTH | if protected { frame::FCTL_PROTECTED } else { 0 };
+            let mut f = frame::mgmt_hdr(fc, da, &BSSID, &BSSID);
+            f.extend_from_slice(&[1, 0, 3, 0, 0, 0]);
+            f
+        };
+        for f in [auth(&OWN, true), auth(&[0xff; 6], true), auth(&OWN, false)] {
+            w.lock().events.push_back(mgmt_rx_event(6, 40, 2437, 0, &f));
+        }
+        block(m.poll());
+        let got: Vec<Vec<u8>> = m
+            .take_registered_mgmt_rx()
+            .into_iter()
+            .map(|r| r.frame)
+            .collect();
+        ensure!(
+            got == [auth(&OWN, false), auth(&[0xff; 6], true), auth(&OWN, false)],
+            "unicast non-robust: Protected cleared; group / plain unchanged"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_mgmt_rx_clears_protected_non_robust
 );
 
 fn smoke_ath11k_mac_connect_negatives() -> TestResult {
@@ -3950,13 +5052,17 @@ kernel_test_in!(
 
 fn smoke_ath11k_mac_link_loss() -> TestResult {
     run(|| {
-        // Kickout of the AP peer → disconnected, deauth reason 4.
+        // PEER_STA_KICKOUT of the AP (ath11k_peer_sta_kickout_event,
+        // wmi.c:7848-7900) is ieee80211_report_low_ack(sta, 10) =
+        // cfg80211_cqm_pktloss_notify only (status.c:1280-1285): the managed
+        // station stays associated and nothing is transmitted.
         let (mut m, w) = open_ap_mac();
         block(m.connect(&open_req())).unwrap();
         take_sent(&w);
         w.lock().mgmt.clear();
         let mw = mac_words(&BSSID);
-        // A kickout for another peer is ignored.
+        // A kickout for an unknown peer has no station: "Spurious quick
+        // kickout" — no CQM event.
         let other = mac_words(&[0x02, 1, 1, 1, 1, 1]);
         w.lock().events.push_back(event(
             WMI_PEER_STA_KICKOUT_EVENTID,
@@ -3969,35 +5075,70 @@ fn smoke_ath11k_mac_link_loss() -> TestResult {
             block(m.poll()).is_none() && m.connected_bssid().is_some(),
             "foreign kickout ignored"
         );
-        w.lock().events.push_back(event(
+        ensure!(m.take_cqm_pktloss().is_empty(), "no CQM for a foreign peer");
+        let kickout = event(
             WMI_PEER_STA_KICKOUT_EVENTID,
             &[tlv(WMI_TAG_PEER_STA_KICKOUT_EVENT, &le(&[mw[0], mw[1]]))],
-        ));
+        );
+        w.lock().events.push_back(kickout.clone());
         let (l, err, _) = latched(|| block(m.poll()));
+        ensure!(l.is_none() && err == 0, "kickout is not a link loss");
         ensure!(
-            l == Some(LinkLoss::Kickout) && err == step::LINK_KICKOUT,
-            "kickout → link loss"
+            m.connected_bssid() == Some(BSSID) && m.link().is_some_and(|l| l.assoc),
+            "still associated after the kickout"
         );
-        ensure!(m.link().is_none(), "torn down");
+        ensure!(m.take_cqm_pktloss() == [BSSID], "one CQM packet-loss event");
         ensure!(
-            w.lock().mgmt.last().unwrap() == &frame::build_deauth(&OWN, &BSSID, 4),
-            "deauth reason 4"
+            w.lock().mgmt.is_empty() && take_sent(&w).is_empty(),
+            "no deauth, no WMI teardown"
         );
-        let sent = take_sent(&w);
-        ensure!(
-            same_cmds(&sent, &exp_disconnect(false)),
-            "same teardown as disassociate"
-        );
+        ensure!(m.take_disconnect().is_none(), "no disconnect reported");
+        // Every kickout is reported again once the previous one is drained.
+        w.lock().events.push_back(kickout);
+        ensure!(block(m.poll()).is_none(), "second kickout");
+        ensure!(m.take_cqm_pktloss() == [BSSID], "reported again");
 
-        // Beacon miss: ROAM(BEACON_MISS) arms 3 s; a beacon cancels it.
+        // Beacon miss (ath11k_mac_handle_beacon_miss_iter, mac.c:1759-1782):
+        // ieee80211_beacon_loss probes the AP at once and connection_loss_work
+        // is armed for ATH11K_CONNECTION_LOSS_HZ = 3 s (core.h:50).
+        let nullfuncs = |w: &Shared| {
+            w.lock()
+                .dp_calls
+                .iter()
+                .filter(|&&c| c == "nullfunc")
+                .count()
+        };
+        let roam_ev = |vdev: u32, reason: u32| {
+            event(
+                WMI_ROAM_EVENTID,
+                &[tlv(WMI_TAG_ROAM_EVENT, &le(&[vdev, reason, 0]))],
+            )
+        };
         let (mut m, w) = open_ap_mac();
         block(m.connect(&open_req())).unwrap();
-        let roam = event(
-            WMI_ROAM_EVENTID,
-            &[tlv(WMI_TAG_ROAM_EVENT, &le(&[0, 2, 0]))],
+        // A miss on another vdev is not ours: no probe, no CQM, no timer.
+        w.lock().events.push_back(roam_ev(1, 2));
+        ensure!(block(m.poll()).is_none(), "foreign vdev");
+        ensure!(
+            nullfuncs(&w) == 0 && !m.take_cqm_beacon_loss(),
+            "other vdev's beacon miss ignored"
         );
-        w.lock().events.push_back(roam.clone());
-        ensure!(block(m.poll()).is_none(), "armed");
+        // WMI_ROAM_REASON_BETTER_AP (1) is "not implemented" in Linux.
+        w.lock().events.push_back(roam_ev(0, 1));
+        w.lock().now += 5000;
+        ensure!(
+            block(m.poll()).is_none() && nullfuncs(&w) == 0,
+            "BETTER_AP ignored"
+        );
+        // ROAM(BEACON_MISS): the first directed Null goes out in the same
+        // poll, without waiting the 3 s (the old NARF delay), and
+        // ieee80211_mgd_probe_ap(sdata, true) raises the CQM beacon loss.
+        w.lock().events.push_back(roam_ev(0, 2));
+        ensure!(block(m.poll()).is_none(), "ACKed probe keeps the link");
+        ensure!(nullfuncs(&w) == 1, "AP probed immediately, one ACKed Null");
+        ensure!(m.take_cqm_beacon_loss(), "CQM beacon-loss notification");
+        ensure!(!m.take_cqm_beacon_loss(), "notification drained once");
+        // A beacon from the BSSID cancels connection_loss_work.
         w.lock().now += 1000;
         w.lock().events.push_back(mgmt_rx_event(
             6,
@@ -4011,56 +5152,78 @@ fn smoke_ath11k_mac_link_loss() -> TestResult {
             block(m.poll()).is_none() && m.connected_bssid().is_some(),
             "beacon cancels connection loss"
         );
-        // Better-AP reason is ignored.
-        w.lock().events.push_back(event(
-            WMI_ROAM_EVENTID,
-            &[tlv(WMI_TAG_ROAM_EVENT, &le(&[0, 1, 0]))],
-        ));
-        w.lock().now += 5000;
-        ensure!(block(m.poll()).is_none(), "BETTER_AP ignored");
-        // Beacon miss with silence for 3 s: mac80211 probes with a
-        // directed QoS Null and an ACK proves the AP is still alive.
-        w.lock().events.push_back(roam);
-        ensure!(block(m.poll()).is_none(), "armed again");
-        w.lock().now += 2999;
-        ensure!(block(m.poll()).is_none(), "not yet");
+        ensure!(nullfuncs(&w) == 1, "no further probe after the beacon");
+        // An ACKed probe does NOT cancel connection_loss_work ("Firmware
+        // doesn't report beacon loss events repeatedly"): with no beacon
+        // the link is lost at exactly 3 s. A second miss inside the window
+        // leaves the queued delayed work's expiry unchanged.
+        let bss_cached = |m: &TestMac| m.bss_table().iter().any(|b| b.bssid == BSSID);
+        ensure!(bss_cached(&m), "BSS cached before the loss");
+        w.lock().mgmt.clear();
+        w.lock().events.push_back(roam_ev(0, 2));
+        ensure!(block(m.poll()).is_none(), "armed");
+        w.lock().now += 2000;
+        w.lock().events.push_back(roam_ev(0, 2));
+        ensure!(block(m.poll()).is_none(), "second miss, still associated");
+        ensure!(nullfuncs(&w) == 3, "each miss is probed, each ACKed");
+        w.lock().now += 999;
+        ensure!(block(m.poll()).is_none(), "2999 ms: not yet");
         w.lock().now += 1;
+        let (l, err, detail) = latched(|| block(m.poll()));
         ensure!(
-            block(m.poll()).is_none() && m.connected_bssid().is_some(),
-            "nullfunc ACK preserves association"
-        );
-        ensure!(
-            w.lock()
-                .dp_calls
-                .iter()
-                .filter(|&&c| c == "nullfunc")
-                .count()
-                == 1,
-            "one successful nullfunc probe"
-        );
-
-        // Two no-ACK probes are the mac80211 `max_nullfunc_tries` limit;
-        // only then does the existing ath11k connection-loss teardown run.
-        set_cfg(&w, |c| c.nullfunc_ack = false);
-        w.lock().events.push_back(event(
-            WMI_ROAM_EVENTID,
-            &[tlv(WMI_TAG_ROAM_EVENT, &le(&[0, 2, 0]))],
-        ));
-        ensure!(block(m.poll()).is_none(), "armed after ACK");
-        w.lock().now += 3000;
-        let (l, err, _) = latched(|| block(m.poll()));
-        ensure!(
-            l == Some(LinkLoss::BeaconLoss)
-                && err == step::LINK_BEACON_LOSS
-                && w.lock()
-                    .dp_calls
-                    .iter()
-                    .filter(|&&c| c == "nullfunc")
-                    .count()
-                    == 3,
-            "two no-ACK nullfunc probes cause beacon loss"
+            l == Some(LinkLoss::BeaconLoss) && err == step::LINK_BEACON_LOSS && detail == 0,
+            "connection loss at 3 s despite the ACKed probe"
         );
         ensure!(m.link().is_none(), "disconnected");
+        ensure!(
+            w.lock().mgmt.last() == Some(&frame::build_deauth(&OWN, &BSSID, 4)),
+            "__ieee80211_disconnect sends deauth reason 4"
+        );
+        ensure!(
+            !bss_cached(&m),
+            "__ieee80211_disconnect unlinks the BSS (cfg80211_unlink_bss)"
+        );
+        ensure!(
+            m.take_disconnect()
+                == Some(Disconnect {
+                    reason: 4,
+                    from_ap: false,
+                    deauth: true,
+                    bssid: BSSID,
+                }),
+            "locally generated deauth reported"
+        );
+
+        // Two unacknowledged Nulls are mac80211's max_nullfunc_tries (2):
+        // ieee80211_sta_connection_lost(.., 4, tx = false) right away,
+        // without waiting for connection_loss_work and without a deauth.
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        set_cfg(&w, |c| c.nullfunc_ack = false);
+        w.lock().mgmt.clear();
+        w.lock().events.push_back(roam_ev(0, 2));
+        let (l, err, detail) = latched(|| block(m.poll()));
+        ensure!(
+            l == Some(LinkLoss::ProbeFailed) && err == step::LINK_BEACON_LOSS && detail == 1,
+            "two NACKed probes lose the connection immediately"
+        );
+        ensure!(nullfuncs(&w) == 2, "exactly max_nullfunc_tries probes");
+        ensure!(m.link().is_none(), "disconnected");
+        ensure!(w.lock().mgmt.is_empty(), "no deauth on a failed probe");
+        ensure!(
+            bss_cached(&m),
+            "the BSS stays cached (no __ieee80211_disconnect)"
+        );
+        ensure!(
+            m.take_disconnect()
+                == Some(Disconnect {
+                    reason: 4,
+                    from_ap: false,
+                    deauth: true,
+                    bssid: BSSID,
+                }),
+            "reason 4 reported as a local deauth"
+        );
 
         // Deauthentication from the AP: no deauth sent back.
         let (mut m, w) = open_ap_mac();
@@ -4087,6 +5250,507 @@ fn smoke_ath11k_mac_link_loss() -> TestResult {
     })
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_link_loss);
+
+/// A beacon frame from [`beacon`] with its TIM's DTIM period replaced.
+fn beacon_dtim(bssid: &[u8; 6], dtim_period: u8) -> Vec<u8> {
+    let mut b = beacon(bssid, SSID, 6, false);
+    let tim = b
+        .windows(4)
+        .position(|w| w == [0x05, 0x04, 0x00, 0x01])
+        .unwrap();
+    b[tim + 3] = dtim_period;
+    b
+}
+
+/// `ieee80211_rx_mgmt_beacon`'s first-beacon branch (net/mac80211/mlme.c:
+/// 7736-7746). A BSS known only from a probe response associates with
+/// `have_beacon` false (mlme.c:9592-9601, no `cbss->beacon_ies`), so
+/// `ieee80211_powersave_allowed` refuses PS (mlme.c:3419-3421) and no
+/// `BSS_CHANGED_BEACON_INFO` is sent at association (mlme.c:3988-3993).
+/// The first associated beacon sets `dtim_period = elems->dtim_period ?: 1`,
+/// runs `ieee80211_recalc_ps_vif` (→ `BSS_CHANGED_PS` →
+/// `ath11k_mac_vif_setup_ps`) and then `BSS_CHANGED_BEACON_INFO` →
+/// `WMI_VDEV_PARAM_DTIM_PERIOD` (ath11k mac.c:3584-3599).
+fn smoke_ath11k_mac_first_beacon_ps() -> TestResult {
+    run(|| {
+        let reg = us_reg(false);
+        let mut pr = beacon(&BSSID, SSID, 6, false);
+        pr[0] = 0x50; // Probe Response
+        pr[4..10].copy_from_slice(&OWN);
+        let c = FwCfg {
+            beacons: vec![(6, 50, pr)],
+            ..Default::default()
+        };
+        let (mut m, w) = started_mac(default_caps(), Some(&reg), c);
+        block(m.hw_scan(&[], &[2437], None, false)).unwrap();
+        ensure!(
+            m.bss_table()
+                .iter()
+                .any(|b| b.bssid == BSSID && b.beacon_ies.is_none()),
+            "BSS known from a probe response only"
+        );
+        take_sent(&w);
+        ensure!(block(m.connect(&open_req())).is_ok(), "open connect");
+        let sent = take_sent(&w);
+        // ath11k_mac_vif_setup_ps writes INACTIVITY_TIME then
+        // WMI_STA_PS_MODE_ENABLED. The association's conf_tx does send
+        // STA_POWERSAVE_PARAM (UAPSD, RX_WAKE_POLICY) through
+        // ath11k_conf_tx_uapsd (mac.c:5390-5440), so only the setup_ps
+        // writes and any PS mode change are excluded here.
+        ensure!(
+            !sent.iter().any(|c| c.cmd_id == WMI_STA_POWERSAVE_MODE_CMDID
+                || *c == ps(sta_ps_param::INACTIVITY_TIME, 102)),
+            "no PS before a beacon (ieee80211_powersave_allowed)"
+        );
+        ensure!(
+            !sent
+                .iter()
+                .any(|c| *c == vdev(WMI_VDEV_PARAM_DTIM_PERIOD, 1)),
+            "no DTIM period before BSS_CHANGED_BEACON_INFO"
+        );
+        ensure!(m.vif().is_some_and(|v| !v.ps), "CAM after association");
+        // A beacon from another BSS is not ours.
+        let other = [0x02, 0x55, 0x55, 0x55, 0x55, 0x55];
+        w.lock()
+            .events
+            .push_back(mgmt_rx_event(6, 50, 2437, 0, &beacon_dtim(&other, 2)));
+        ensure!(block(m.poll()).is_none(), "foreign beacon");
+        ensure!(take_sent(&w).is_empty(), "foreign beacon programs nothing");
+        // The AP's first beacon, DTIM period 3.
+        w.lock()
+            .events
+            .push_back(mgmt_rx_event(6, 50, 2437, 0, &beacon_dtim(&BSSID, 3)));
+        ensure!(block(m.poll()).is_none(), "first beacon");
+        let mut want = ps_on();
+        want.push(vdev(WMI_VDEV_PARAM_DTIM_PERIOD, 3));
+        ensure!(
+            same_cmds(&take_sent(&w), &want),
+            "BSS_CHANGED_PS (setup_ps), then BEACON_INFO (DTIM 3)"
+        );
+        ensure!(
+            m.vif().is_some_and(|v| v.ps && v.dtim_period == 3),
+            "PS on, DTIM 3"
+        );
+        // Later beacons are not first beacons.
+        w.lock()
+            .events
+            .push_back(mgmt_rx_event(6, 50, 2437, 0, &beacon_dtim(&BSSID, 3)));
+        ensure!(block(m.poll()).is_none(), "second beacon");
+        ensure!(take_sent(&w).is_empty(), "no repeated PS / DTIM");
+
+        // A bogus first beacon with DTIM period 0 programs 1 ("a few bogus
+        // AP send dtim_period = 0"), and with power save off by the user
+        // (`!mgd->powersave`) only the DTIM period is sent.
+        let c = FwCfg {
+            beacons: vec![(6, 50, {
+                let mut pr = beacon(&BSSID, SSID, 6, false);
+                pr[0] = 0x50;
+                pr[4..10].copy_from_slice(&OWN);
+                pr
+            })],
+            ..Default::default()
+        };
+        let (mut m, w) = started_mac(default_caps(), Some(&reg), c);
+        block(m.hw_scan(&[], &[2437], None, false)).unwrap();
+        block(m.set_power_save(false));
+        take_sent(&w);
+        ensure!(block(m.connect(&open_req())).is_ok(), "open connect");
+        take_sent(&w);
+        w.lock()
+            .events
+            .push_back(mgmt_rx_event(6, 50, 2437, 0, &beacon_dtim(&BSSID, 0)));
+        ensure!(block(m.poll()).is_none(), "first beacon, PS off");
+        ensure!(
+            same_cmds(&take_sent(&w), &[vdev(WMI_VDEV_PARAM_DTIM_PERIOD, 1)]),
+            "DTIM 0 → 1, no PS when the user disabled it"
+        );
+        ensure!(m.vif().is_some_and(|v| !v.ps), "still CAM");
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_first_beacon_ps);
+
+/// `ath11k_mac_vif_setup_ps`'s inactivity time is
+/// `ieee80211_tu_to_usec(beacon_int) / 1000` (ath11k mac.c:1237-1241), not
+/// mac80211's 100 ms dynamic-PS default, because ath11k's
+/// `SUPPORTS_DYNAMIC_PS` leaves `conf->dynamic_ps_timeout` at 0.
+fn smoke_ath11k_mac_ps_inactivity_time() -> TestResult {
+    run(|| {
+        // TU × 1024 / 1000, integer division as in C.
+        ensure!(mac::ps_inactivity_time_ms(100) == 102, "100 TU → 102 ms");
+        ensure!(mac::ps_inactivity_time_ms(200) == 204, "200 TU → 204 ms");
+        ensure!(mac::ps_inactivity_time_ms(1) == 1, "1 TU → 1 ms");
+        ensure!(
+            mac::ps_inactivity_time_ms(15) == 15,
+            "15 TU = 15360 µs → 15 ms"
+        );
+        ensure!(
+            mac::ps_inactivity_time_ms(u16::MAX as u32) == 67_107,
+            "65535 TU → 67107 ms"
+        );
+        ensure!(
+            mac::ps_inactivity_time_ms(100) != 100,
+            "not the mac80211 dynamic_ps_timeout default"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_ps_inactivity_time
+);
+
+/// [`beacon`] (open, channel 6) with capability bits added and elements
+/// appended.
+fn beacon_with(capab_or: u16, extra: &[u8]) -> Vec<u8> {
+    let mut b = beacon(&BSSID, SSID, 6, false);
+    // 24-byte header + 8-byte TSF + 2-byte beacon interval.
+    let cap = u16::from_le_bytes([b[34], b[35]]) | capab_or;
+    b[34..36].copy_from_slice(&cap.to_le_bytes());
+    b.extend_from_slice(extra);
+    b
+}
+
+/// `ieee80211_handle_pwr_constr` (net/mac80211/mlme.c:3205-3352) on the
+/// associated AP's beacons → `__ieee80211_recalc_txpower` (iface.c:47-74:
+/// min of the channel max power and `ap_power_level`) →
+/// `BSS_CHANGED_TXPOWER` → `ath11k_mac_txpower_recalc` (ath11k mac.c:735-790:
+/// `WMI_PDEV_PARAM_TXPOWER_LIMIT2G/5G` = 2 × dBm, skipped for a txpower ≤ 0).
+fn smoke_ath11k_mac_ap_power_constraint() -> TestResult {
+    run(|| {
+        const SPECTRUM_MGMT: u16 = 1 << 8; // WLAN_CAPABILITY_SPECTRUM_MGMT
+        const RADIO_MEASURE: u16 = 1 << 12; // WLAN_CAPABILITY_RADIO_MEASURE
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        take_sent(&w);
+        ensure!(
+            m.vif().and_then(|v| v.txpower) == Some(30),
+            "channel max (US 2.4 GHz 30 dBm) at association"
+        );
+        let txp = |dbm: u32| {
+            vec![
+                pdev(WMI_PDEV_PARAM_TXPOWER_LIMIT2G, 2 * dbm),
+                pdev(WMI_PDEV_PARAM_TXPOWER_LIMIT5G, 2 * dbm),
+            ]
+        };
+        // Country "US " with one subband triplet (first channel, count,
+        // max dBm): six data bytes, the minimum even length.
+        let country =
+            |first: u8, n: u8, dbm: i8| vec![7u8, 6, b'U', b'S', b' ', first, n, dbm as u8];
+        let pc = |db: u8| vec![32u8, 1, db];
+        let dtpc = |dbm: i8| vec![221u8, 6, 0x00, 0x40, 0x96, 0x00, dbm as u8, 0x00];
+        let cat = |parts: &[Vec<u8>]| parts.concat();
+        let step = |m: &mut TestMac, w: &Shared, capab: u16, extra: Vec<u8>| {
+            w.lock()
+                .events
+                .push_back(mgmt_rx_event(6, 50, 2437, 0, &beacon_with(capab, &extra)));
+            let _ = block(m.poll());
+            take_sent(w)
+        };
+        // Without Spectrum Management / Radio Measurement the Country
+        // element is not an 802.11h power limit.
+        let sent = step(&mut m, &w, 0, cat(&[country(1, 11, 20), pc(3)]));
+        ensure!(
+            sent.is_empty(),
+            "Country ignored without 802.11h capability"
+        );
+        // 20 dBm − 3 dB constraint = 17 dBm → 34.
+        let sent = step(&mut m, &w, SPECTRUM_MGMT, cat(&[country(1, 11, 20), pc(3)]));
+        ensure!(
+            same_cmds(&sent, &txp(17)),
+            "Power Constraint applied: 17 dBm"
+        );
+        ensure!(
+            m.vif().and_then(|v| v.txpower) == Some(17),
+            "bss txpower 17"
+        );
+        // Unchanged level: no BSS_CHANGED_TXPOWER.
+        let sent = step(&mut m, &w, SPECTRUM_MGMT, cat(&[country(1, 11, 20), pc(3)]));
+        ensure!(sent.is_empty(), "same level, no command");
+        // No power element at all: ieee80211_handle_pwr_constr returns 0 and
+        // keeps the previous level.
+        let sent = step(&mut m, &w, 0, Vec::new());
+        ensure!(
+            sent.is_empty() && m.vif().and_then(|v| v.txpower) == Some(17),
+            "level retained without power elements"
+        );
+        // A subband that does not cover channel 6 (step 1 on 2.4 GHz).
+        let sent = step(&mut m, &w, RADIO_MEASURE, cat(&[country(36, 4, 5), pc(3)]));
+        ensure!(sent.is_empty(), "triplet not covering the channel ignored");
+        // An operating (extension, ≥ 201) triplet is skipped; the padded
+        // two-triplet element (length 10) still matches 1..=11 at 15 dBm.
+        let ext = vec![7u8, 10, b'U', b'S', b' ', 201, 1, 0, 1, 11, 15, 0];
+        let sent = step(&mut m, &w, RADIO_MEASURE, cat(&[ext, pc(3)]));
+        ensure!(
+            same_cmds(&sent, &txp(12)),
+            "15 − 3 after an extension triplet"
+        );
+        // Cisco DTPC alone: its signed level.
+        let sent = step(&mut m, &w, 0, dtpc(10));
+        ensure!(same_cmds(&sent, &txp(10)), "Cisco DTPC 10 dBm");
+        // Both: the smaller of 802.11h (17) and DTPC.
+        let sent = step(
+            &mut m,
+            &w,
+            SPECTRUM_MGMT,
+            cat(&[country(1, 11, 20), pc(3), dtpc(25)]),
+        );
+        ensure!(same_cmds(&sent, &txp(17)), "802.11h 17 < DTPC 25");
+        let sent = step(
+            &mut m,
+            &w,
+            SPECTRUM_MGMT,
+            cat(&[country(1, 11, 20), pc(3), dtpc(9)]),
+        );
+        ensure!(same_cmds(&sent, &txp(9)), "DTPC 9 < 802.11h 17");
+        // An AP level above the channel maximum leaves the channel max.
+        let sent = step(&mut m, &w, SPECTRUM_MGMT, country(1, 11, 40));
+        ensure!(same_cmds(&sent, &txp(30)), "min(channel 30, AP 40) = 30");
+        // 2 − 5 floors at 0; ath11k_mac_txpower_recalc skips txpower ≤ 0.
+        let sent = step(&mut m, &w, SPECTRUM_MGMT, cat(&[country(1, 11, 2), pc(5)]));
+        ensure!(
+            sent.is_empty() && m.vif().and_then(|v| v.txpower) == Some(0),
+            "0 dBm is recorded but not sent"
+        );
+        // An odd-length Country element is invalid.
+        let odd = vec![7u8, 7, b'U', b'S', b' ', 1, 11, 20, 0];
+        let sent = step(&mut m, &w, SPECTRUM_MGMT, odd);
+        ensure!(
+            sent.is_empty() && m.vif().and_then(|v| v.txpower) == Some(0),
+            "invalid Country element ignored"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_ap_power_constraint
+);
+
+/// `ieee80211_handle_bss_capability` (net/mac80211/mlme.c:3897-3940) on
+/// each associated beacon: ERP Use_Protection / Barker_Preamble (or, with
+/// no ERP element, the Short Preamble capability) and the Short Slot
+/// capability → `BSS_CHANGED_ERP_CTS_PROT` / `_SLOT` / `_PREAMBLE` →
+/// `WMI_VDEV_PARAM_PROTECTION_MODE` / `SLOT_TIME` / `PREAMBLE` (ath11k
+/// mac.c:3634-3690, in that order).
+fn smoke_ath11k_mac_beacon_erp_tracking() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        take_sent(&w);
+        ensure!(
+            m.vif()
+                .is_some_and(|v| !v.use_cts_prot && v.use_short_slot && v.use_short_preamble),
+            "association: no protection, short slot, short preamble"
+        );
+        // The test beacon's ERP element is the only [0x2A, 0x01, x].
+        let with = |capab: u16, erp: Option<u8>| {
+            let mut b = beacon(&BSSID, SSID, 6, false);
+            b[34..36].copy_from_slice(&capab.to_le_bytes());
+            let pos = b.windows(3).position(|w| w == [0x2A, 0x01, 0x00]).unwrap();
+            match erp {
+                Some(e) => b[pos + 2] = e,
+                None => {
+                    b.drain(pos..pos + 3);
+                }
+            }
+            b
+        };
+        let rx = |m: &mut TestMac, w: &Shared, b: Vec<u8>| {
+            w.lock().events.push_back(mgmt_rx_event(6, 50, 2437, 0, &b));
+            let _ = block(m.poll());
+            take_sent(w)
+        };
+        // ESS | Short Preamble | Short Slot, as the test AP.
+        const CAP: u16 = 0x0421;
+        // An 11b station joined: Use_Protection.
+        let sent = rx(&mut m, &w, with(CAP, Some(0x02)));
+        ensure!(
+            same_cmds(&sent, &[vdev(WMI_VDEV_PARAM_PROTECTION_MODE, 1)]),
+            "protection on"
+        );
+        ensure!(m.vif().is_some_and(|v| v.use_cts_prot), "use_cts_prot");
+        let sent = rx(&mut m, &w, with(CAP, Some(0x02)));
+        ensure!(sent.is_empty(), "unchanged ERP sends nothing");
+        // Barker_Preamble → long preamble (WMI_VDEV_PREAMBLE_LONG = 1).
+        let sent = rx(&mut m, &w, with(CAP, Some(0x06)));
+        ensure!(
+            same_cmds(&sent, &[vdev(WMI_VDEV_PARAM_PREAMBLE, 1)]),
+            "long preamble"
+        );
+        // Everything flips: protection off, long slot (no Short Slot bit,
+        // WMI_VDEV_SLOT_TIME_LONG = 1), short preamble — in CTS, slot,
+        // preamble order.
+        let sent = rx(&mut m, &w, with(0x0021, Some(0x00)));
+        ensure!(
+            same_cmds(
+                &sent,
+                &[
+                    vdev(WMI_VDEV_PARAM_PROTECTION_MODE, 0),
+                    vdev(WMI_VDEV_PARAM_SLOT_TIME, 1),
+                    vdev(WMI_VDEV_PARAM_PREAMBLE, 2),
+                ]
+            ),
+            "CTS, slot, preamble in ath11k order"
+        );
+        // No ERP element: no protection, preamble from the capability
+        // (Short Preamble clear → long).
+        let sent = rx(&mut m, &w, with(0x0001, None));
+        ensure!(
+            same_cmds(&sent, &[vdev(WMI_VDEV_PARAM_PREAMBLE, 1)]),
+            "no ERP: preamble from capability"
+        );
+        // A beacon from another BSS changes nothing.
+        let mut other = with(CAP, Some(0x02));
+        other[10..22].copy_from_slice(&[
+            0x02, 0x44, 0x44, 0x44, 0x44, 0x44, 0x02, 0x44, 0x44, 0x44, 0x44, 0x44,
+        ]);
+        let sent = rx(&mut m, &w, other);
+        ensure!(
+            sent.is_empty() && m.vif().is_some_and(|v| !v.use_cts_prot),
+            "foreign beacon ignored"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_beacon_erp_tracking
+);
+
+/// `ath11k_mac_op_sta_rc_update` → `ath11k_sta_rc_update_wk` (ath11k
+/// mac.c:4992-5100, 5314-5352) driven by the AP's HT Notify Channel Width
+/// (net/mac80211/rx.c:3681-3694 → ht.c:607-643), VHT Operating Mode
+/// Notification action (rx.c:3717-3735 → vht.c:647-720) and the Operating
+/// Mode Notification element in its beacons (mlme.c). `arsta->bw` starts at
+/// 0 (kzalloc), so the first narrowing to 20 MHz is a "downgrade"
+/// (`bw > bw_prev` false): CHWIDTH then PHYMODE; a widening sends PHYMODE
+/// then CHWIDTH; an NSS change follows with WMI_PEER_NSS.
+fn smoke_ath11k_mac_sta_rc_update() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        take_sent(&w);
+        ensure!(
+            m.link()
+                .is_some_and(|l| l.sta.bandwidth == Some(StaBw::Bw40) && l.sta.rx_nss == 2),
+            "HT40, two streams at association"
+        );
+        let action = |body: &[u8]| {
+            let mut f = frame::mgmt_hdr(frame::stype::ACTION, &OWN, &BSSID, &BSSID);
+            f.extend_from_slice(body);
+            f
+        };
+        let rx = |m: &mut TestMac, w: &Shared, f: Vec<u8>| {
+            w.lock().events.push_back(mgmt_rx_event(6, 50, 2437, 0, &f));
+            let _ = block(m.poll());
+            take_sent(w)
+        };
+        let p = |param: u32, v: u32| peer_set_param_cmd(&BSSID, 0, param, v);
+        // WLAN_CATEGORY_HT (7), WLAN_HT_ACTION_NOTIFY_CHANWIDTH (0), 20 MHz.
+        let sent = rx(&mut m, &w, action(&[7, 0, 0]));
+        ensure!(
+            same_cmds(
+                &sent,
+                &[
+                    p(peer_param::CHWIDTH, 0),
+                    p(peer_param::PHYMODE, phy_mode::MODE_11NG_HT20),
+                ]
+            ),
+            "Notify Channel Width 20: CHWIDTH then PHYMODE"
+        );
+        ensure!(
+            m.link()
+                .is_some_and(|l| l.sta.bandwidth == Some(StaBw::Bw20)),
+            "sta bandwidth 20"
+        );
+        // IEEE80211_HT_CHANWIDTH_ANY: back to the 40 MHz capability.
+        let sent = rx(&mut m, &w, action(&[7, 0, 1]));
+        ensure!(
+            same_cmds(
+                &sent,
+                &[
+                    p(peer_param::PHYMODE, phy_mode::MODE_11NG_HT40),
+                    p(peer_param::CHWIDTH, 1),
+                ]
+            ),
+            "widening: PHYMODE then CHWIDTH"
+        );
+        ensure!(
+            rx(&mut m, &w, action(&[7, 0, 1])).is_empty(),
+            "no change, no update"
+        );
+        ensure!(
+            rx(&mut m, &w, action(&[7, 0, 2])).is_empty(),
+            "invalid chanwidth"
+        );
+        ensure!(
+            rx(&mut m, &w, action(&[7, 0])).is_empty(),
+            "truncated action"
+        );
+        // WLAN_HT_ACTION_SMPS is handled only by an AP.
+        ensure!(
+            rx(&mut m, &w, action(&[7, 1, 0])).is_empty(),
+            "SM PS ignored"
+        );
+        // From another station: not the AP's sta_info.
+        let mut foreign = action(&[7, 0, 0]);
+        foreign[10..16].copy_from_slice(&[0x02, 0x77, 0x77, 0x77, 0x77, 0x77]);
+        ensure!(rx(&mut m, &w, foreign).is_empty(), "foreign SA ignored");
+        // WLAN_CATEGORY_VHT (21), WLAN_VHT_ACTION_OPMODE_NOTIF (2):
+        // 20 MHz, 1 stream.
+        let sent = rx(&mut m, &w, action(&[21, 2, 0x00]));
+        ensure!(
+            same_cmds(
+                &sent,
+                &[
+                    p(peer_param::CHWIDTH, 0),
+                    p(peer_param::PHYMODE, phy_mode::MODE_11NG_HT20),
+                    p(peer_param::NSS, 1),
+                ]
+            ),
+            "opmode 20 MHz / 1 SS: CHWIDTH, PHYMODE, NSS"
+        );
+        // RX NSS type beamforming: "ignore - no support for BF yet".
+        ensure!(
+            rx(&mut m, &w, action(&[21, 2, 0x81])).is_empty(),
+            "BF NSS ignored"
+        );
+        // 4 streams exceed capa_nss (2): the NSS is ignored, 40 MHz applies.
+        let sent = rx(&mut m, &w, action(&[21, 2, 0x31]));
+        ensure!(
+            same_cmds(
+                &sent,
+                &[
+                    p(peer_param::PHYMODE, phy_mode::MODE_11NG_HT40),
+                    p(peer_param::CHWIDTH, 1),
+                ]
+            ),
+            "NSS above capability ignored"
+        );
+        ensure!(
+            m.link().is_some_and(|l| l.sta.rx_nss == 1),
+            "rx_nss kept at 1"
+        );
+        // The Operating Mode Notification element in a beacon: 20 MHz, 2 SS.
+        let b = beacon_with(0, &[199, 1, 0x10]);
+        let sent = rx(&mut m, &w, b.clone());
+        ensure!(
+            same_cmds(
+                &sent,
+                &[
+                    p(peer_param::CHWIDTH, 0),
+                    p(peer_param::PHYMODE, phy_mode::MODE_11NG_HT20),
+                    p(peer_param::NSS, 2),
+                ]
+            ),
+            "beacon opmode element"
+        );
+        ensure!(rx(&mut m, &w, b).is_empty(), "same beacon, no update");
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_sta_rc_update);
 
 /// `ieee80211_sta_process_chanswitch` through ath11k's live-vdev restart:
 /// a mode-1 beacon CSA closes data immediately, waits `(count - 1)` TBTTs,
@@ -4129,6 +5793,25 @@ fn smoke_ath11k_mac_channel_switch() -> TestResult {
             w.lock().sent.iter().any(|c| c.cmd_id == WMI_VDEV_UP_CMDID),
             "vdev re-up command"
         );
+        // ath11k_wmi_put_wmi_channel (wmi.c:880-932) never sets
+        // WMI_CHAN_INFO_CHAN_CHANGE_CAUSE_CSA (BIT(13)): the wmi_channel
+        // TLV's info word follows mhz / band_center_freq1 / _freq2.
+        let info = {
+            let g = w.lock();
+            let r = g
+                .sent
+                .iter()
+                .find(|c| c.cmd_id == WMI_VDEV_RESTART_REQUEST_CMDID)
+                .ok_or("restart")?;
+            let b = &r.buf;
+            let rd = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            let at = (0..b.len().saturating_sub(16))
+                .step_by(4)
+                .find(|&o| rd(o) == 2462 && rd(o + 4) == m.link().map_or(0, |l| l.def.center_freq1))
+                .ok_or("wmi_channel")?;
+            rd(at + 12)
+        };
+        ensure!(info & (1 << 13) == 0, "no CSA change-cause bit on restart");
         ensure!(
             m.link().is_some_and(|l| l.def.freq == 2462),
             "new channel recorded"
@@ -4214,6 +5897,487 @@ fn smoke_ath11k_mac_11d_new_country() -> TestResult {
     })
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_11d_new_country);
+
+/// A legacy WMI_REG_CHAN_LIST_CC_EVENTID (`wmi_reg_chan_list_cc_event`,
+/// wmi.h:4532-4547: status, phy_id, alpha2, num_phy, country_id,
+/// domain_code, dfs_region, phybitmap, min/max bw 2g/5g, num 2g/5g)
+/// with 2.4 GHz 2400-2483 and the 5 GHz U-NII-2C rule 5490-5730, which
+/// `ath11k_world_regd` (reg.c:11-30) does not have.
+fn reg_cc_event(status: u32, phy_id: u32, alpha2: [u8; 2]) -> Vec<u8> {
+    let fixed = le(&[
+        status,
+        phy_id,
+        u32::from_le_bytes([alpha2[0], alpha2[1], 0, 0]),
+        2,
+        840,
+        0x3a,
+        1,
+        0,
+        20,
+        40,
+        20,
+        160,
+        1,
+        1,
+    ]);
+    let rule =
+        |s: u32, e: u32, bw: u32, p: u32, f: u32| le(&[12, s | (e << 16), bw | (p << 16), f]);
+    let mut rules = rule(2400, 2483, 40, 20, 0);
+    rules.extend(rule(5490, 5730, 160, 23, 0));
+    let mut ev = le(&[WMI_REG_CHAN_LIST_CC_EVENTID]);
+    ev.extend(tlv(WMI_TAG_REG_CHAN_LIST_CC_EVENT, &fixed));
+    ev.extend(tlv(WMI_TAG_ARRAY_STRUCT, &rules));
+    ev
+}
+
+/// REG-01: the MAC registered without a default (no accepted start-up
+/// event yet) and started from `ath11k_world_regd`. The first accepted
+/// event then arrives from the core's queue: Linux would have applied it
+/// at `ath11k_mac_register` and sent it with `ath11k_mac_op_start`'s
+/// `ath11k_reg_update_chan_list` (mac.c:6702), so the started pdev must
+/// get WMI_SCAN_CHAN_LIST again rather than keep the world table.
+fn smoke_ath11k_mac_reg_late_default_resends_chan_list() -> TestResult {
+    run(|| {
+        let (mut m, w) = new_mac(default_caps(), None, FwCfg::default());
+        ensure!(m.regd().alpha2 == *b"00", "world regd without a seed");
+        ensure!(
+            m.wiphy().get(5500).unwrap().flags & chan_flag::DISABLED != 0,
+            "world regd: ch100 disabled"
+        );
+        block(m.start()).unwrap();
+        take_sent(&w);
+        // Negative first: a failed-status and a phy-1 event build nothing
+        // (reg.c:886-892, 908-920) and send nothing.
+        w.lock().events.push_back(reg_cc_event(1, 0, *b"US"));
+        w.lock().events.push_back(reg_cc_event(0, 1, *b"US"));
+        let _ = block(m.poll());
+        ensure!(take_sent(&w).is_empty(), "rejected events send nothing");
+        ensure!(m.regd().alpha2 == *b"00", "rejected events keep world");
+        // The accepted phy-0 event: default regd, applied and re-sent.
+        w.lock().events.push_back(reg_cc_event(0, 0, *b"US"));
+        let _ = block(m.poll());
+        ensure!(m.regd().alpha2 == *b"US", "default regd applied");
+        ensure!(
+            m.wiphy().get(5500).unwrap().flags & chan_flag::DISABLED == 0,
+            "US default: ch100 enabled"
+        );
+        let sent = take_sent(&w);
+        ensure!(
+            !sent.is_empty() && sent == chan_list_cmds(&m),
+            "started pdev gets the default regd's channel list"
+        );
+        // The same event again (the core queue replays every start-up
+        // event): same alpha2, no new regd → ignored (reg.c:923-930).
+        w.lock().events.push_back(reg_cc_event(0, 0, *b"US"));
+        let _ = block(m.poll());
+        ensure!(take_sent(&w).is_empty(), "duplicate default ignored");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_reg_late_default_resends_chan_list
+);
+
+/// REG-01, not started: a late default updates the wiphy, but nothing
+/// is sent (the driver-initiated notifier returns unless
+/// `ar->state == ATH11K_STATE_ON`, reg.c:57-66); `start` then sends the
+/// default regd's table once.
+fn smoke_ath11k_mac_reg_late_default_before_start() -> TestResult {
+    run(|| {
+        let (mut m, w) = new_mac(default_caps(), None, FwCfg::default());
+        w.lock().events.push_back(reg_cc_event(0, 0, *b"US"));
+        let _ = block(m.poll());
+        ensure!(take_sent(&w).is_empty(), "nothing sent while stopped");
+        ensure!(m.regd().alpha2 == *b"US", "default regd applied");
+        block(m.start()).unwrap();
+        let sent = take_sent(&w);
+        let chan = chan_list_cmds(&m);
+        let lists = sent
+            .iter()
+            .filter(|c| c.cmd_id == WMI_SCAN_CHAN_LIST_CMDID)
+            .count();
+        ensure!(
+            lists == chan.len() && sent.windows(chan.len()).any(|win| win == &chan[..]),
+            "start sends the default regd's channel list once"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_reg_late_default_before_start
+);
+
+/// REG-11: a failed-status REG event — the firmware refusing a requested
+/// country, which the 21ME logs on every Linux boot — is only
+/// `ath11k_warn`ed by Linux (reg.c:886-892, wmi.c:7262-7266). It changes
+/// nothing, sends nothing and must not take the first-wins Wi-Fi diag
+/// latch; Linux's `WARN_ON` fallback (reg.c:983-994) still does.
+fn smoke_ath11k_mac_reg_rejected_country_not_latched() -> TestResult {
+    run(|| {
+        let us = us_reg(false);
+        let ((sent, alpha2), err, _) = latched(|| {
+            let (mut m, w) = started_mac(default_caps(), Some(&us), FwCfg::default());
+            // REG_CURRENT_ALPHA2_NOT_FOUND (1) for phy 0, then its phy-1 copy.
+            w.lock().events.push_back(reg_cc_event(1, 0, *b"DE"));
+            w.lock().events.push_back(reg_cc_event(1, 1, *b"DE"));
+            let _ = block(m.poll());
+            (take_sent(&w), m.regd().alpha2)
+        });
+        ensure!(err == 0, "rejected country is not a latched failure");
+        ensure!(
+            sent.is_empty() && alpha2 == *b"US",
+            "rejected country: regd kept, nothing sent"
+        );
+        // The same at registration: world regd, no latch.
+        let mut bad = us_reg(false);
+        bad.status_code = 1;
+        let (alpha2, err, _) = latched(|| {
+            new_mac(default_caps(), Some(&bad), FwCfg::default())
+                .0
+                .regd()
+                .alpha2
+        });
+        ensure!(
+            err == 0 && alpha2 == *b"00",
+            "failed-status seed: world regd, not latched"
+        );
+        // Positive control: phy 2 on a single-pdev part (>= num_rxdma_per_pdev)
+        // is Linux's WARN_ON fallback and stays a latched error.
+        let mut phy2 = us_reg(false);
+        phy2.phy_id = 2;
+        let (_, err, detail) = latched(|| {
+            new_mac(default_caps(), Some(&phy2), FwCfg::default())
+                .0
+                .regd()
+                .alpha2
+        });
+        ensure!(
+            err == step::REG_EVENT && detail == 0x102,
+            "WARN_ON fallback latched"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_reg_rejected_country_not_latched
+);
+
+/// REG-02 / A6: `ath11k_mac_register` (mac.c:10672-10678) sends the
+/// SMBIOS country (`ab->new_alpha2`, core.c:1407-1424) with
+/// WMI_SET_CURRENT_COUNTRY when `current_cc_support`, and keeps it as
+/// `ar->alpha2`. On the 21ME the firmware answers with a failed-status
+/// REG event (Linux's "Failed to set the requested Country regulatory
+/// setting"): the BDF regd stays, nothing else happens.
+fn smoke_ath11k_mac_smbios_country_at_registration() -> TestResult {
+    run(|| {
+        let us = us_reg(false);
+        let ca = MacConfig::wcn6855().with_country(Some(*b"CA"));
+        let ((first, rejected, regd, alpha2), err, _) = latched(|| {
+            let (mut m, w) = new_mac_cfg(default_caps(), Some(&us), ca, FwCfg::default());
+            let _ = block(m.poll());
+            let first = take_sent(&w);
+            w.lock().events.push_back(reg_cc_event(1, 0, *b"CA"));
+            w.lock().events.push_back(reg_cc_event(1, 1, *b"CA"));
+            let _ = block(m.poll());
+            (first, take_sent(&w), m.regd().alpha2, m.config().alpha2)
+        });
+        ensure!(
+            first == [set_current_country_cmd(PDEV, *b"CA\0")],
+            "registration sends the SMBIOS country"
+        );
+        ensure!(
+            rejected.is_empty() && regd == *b"US" && err == 0,
+            "firmware rejection: BDF regd kept, nothing sent, not latched"
+        );
+        ensure!(alpha2 == Some(*b"CA"), "ar->alpha2 = new_alpha2");
+        // Accepted instead: the reply is a new regd (intersected with the
+        // default, reg.c:932-939) and a started pdev gets its channel list.
+        let (mut m, w) = new_mac_cfg(default_caps(), Some(&us), ca, FwCfg::default());
+        block(m.start()).unwrap();
+        take_sent(&w);
+        w.lock().events.push_back(reg_cc_event(0, 0, *b"CA"));
+        let _ = block(m.poll());
+        let sent = take_sent(&w);
+        ensure!(
+            sent.first() == Some(&set_current_country_cmd(PDEV, *b"CA\0")),
+            "country sent first"
+        );
+        ensure!(
+            m.regd().alpha2 == *b"CA" && sent[1..] == chan_list_cmds(&m)[..],
+            "accepted country: new regd and channel list"
+        );
+        // Negative: no country, a zero first byte, no current_cc_support,
+        // or a virtual vdev (slot 1) send nothing.
+        let no_cc = MacConfig {
+            current_cc_support: false,
+            ..MacConfig::wcn6855()
+        };
+        for (mc, label) in [
+            (MacConfig::wcn6855(), "no SMBIOS country"),
+            (
+                MacConfig::wcn6855().with_country(Some([0, b'A'])),
+                "new_alpha2[0] == 0",
+            ),
+            (no_cc.with_country(Some(*b"CA")), "no current_cc_support"),
+            (ca.with_vdev(1), "virtual vdev"),
+        ] {
+            let (mut m, w) = new_mac_cfg(default_caps(), Some(&us), mc, FwCfg::default());
+            let _ = block(m.poll());
+            if !take_sent(&w).is_empty() {
+                return Err(label);
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_smbios_country_at_registration
+);
+
+/// A17 / REG-03: a rebuilt MAC (firmware recovery, cold resume) re-sends
+/// the current `ar->alpha2` when both bytes are set
+/// (`ath11k_mac_op_reconfig_complete`, mac.c:9265-9267;
+/// `ath11k_core_resume_default`, core.c:1322-1329) — the SMBIOS one, or
+/// the one 11d learned since (`ath11k_update_11d`, core.c:2391-2414).
+fn smoke_ath11k_mac_country_resent_after_rebuild() -> TestResult {
+    run(|| {
+        let us = us_reg(false);
+        let ca = MacConfig::wcn6855().with_country(Some(*b"CA"));
+        let (mut m, w) = new_mac_cfg(default_caps(), Some(&us), ca, FwCfg::default());
+        let _ = block(m.poll());
+        take_sent(&w);
+        let (mut r, w2) = new_mac_cfg(default_caps(), Some(&us), m.config(), FwCfg::default());
+        let _ = block(r.poll());
+        ensure!(
+            take_sent(&w2) == [set_current_country_cmd(PDEV, *b"CA\0")],
+            "rebuild re-sends the SMBIOS country"
+        );
+        // 11d learns DE: the rebuild carries DE.
+        let cc = u32::from_le_bytes([b'D', b'E', 0, 0]);
+        w.lock().events.push_back(event(
+            WMI_11D_NEW_COUNTRY_EVENTID,
+            &[tlv(WMI_TAG_11D_NEW_COUNTRY_EVENT, &le(&[cc]))],
+        ));
+        let _ = block(m.poll());
+        ensure!(
+            take_sent(&w) == [set_current_country_cmd(PDEV, *b"DE\0")],
+            "11d country sent"
+        );
+        ensure!(
+            m.config().alpha2 == Some(*b"DE"),
+            "ar->alpha2 = 11d country"
+        );
+        let (mut r, w3) = new_mac_cfg(default_caps(), Some(&us), m.config(), FwCfg::default());
+        let _ = block(r.poll());
+        ensure!(
+            take_sent(&w3) == [set_current_country_cmd(PDEV, *b"DE\0")],
+            "rebuild re-sends the 11d country"
+        );
+        // Negative: no country yet → no resend; a registration country
+        // with a zero second byte is sent once (Linux tests only
+        // new_alpha2[0]) but not re-sent (both bytes needed).
+        let (m, _) = new_mac(default_caps(), Some(&us), FwCfg::default());
+        ensure!(
+            m.config().alpha2.is_none(),
+            "no ar->alpha2, nothing to re-send"
+        );
+        let half = MacConfig::wcn6855().with_country(Some([b'U', 0]));
+        let (mut m, w) = new_mac_cfg(default_caps(), Some(&us), half, FwCfg::default());
+        let _ = block(m.poll());
+        ensure!(
+            take_sent(&w) == [set_current_country_cmd(PDEV, [b'U', 0, 0])],
+            "new_alpha2[0] alone is enough at registration"
+        );
+        ensure!(
+            m.config().alpha2.is_none(),
+            "resume / reconfig need both bytes"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_country_resent_after_rebuild
+);
+
+/// F-INIT-02: `ath11k_mac_op_start` ignores `__ath11k_set_antenna`'s
+/// result (mac.c:6698). A TX chain-mask failure warns and skips the RX
+/// mask (mac.c:6095-6101), an RX failure warns (6105-6111); the start
+/// goes on with the channel list, LRO and idle PS, and nothing latches.
+/// Every other pdev parameter failure still fails the start (`goto err`).
+fn smoke_ath11k_mac_start_ignores_chain_mask_failure() -> TestResult {
+    run(|| {
+        let reg = us_reg(false);
+        // TX fails (-ETIMEDOUT from a credit wait, say): RX not sent.
+        let tx = pdev(WMI_PDEV_PARAM_TX_CHAIN_MASK, 3);
+        let rx = pdev(WMI_PDEV_PARAM_RX_CHAIN_MASK, 3);
+        let ((r, sent, exp), err, _) = latched(|| {
+            let (mut m, w) = new_mac(default_caps(), Some(&reg), FwCfg::default());
+            w.lock().send_fail.push((tx.clone(), errno::ETIMEDOUT));
+            let r = block(m.start());
+            let exp: Vec<WmiCmd> = exp_start(&m, &SEEDS)
+                .into_iter()
+                .filter(|c| *c != tx && *c != rx)
+                .collect();
+            (r, take_sent(&w), exp)
+        });
+        ensure!(
+            r.is_ok() && err == 0,
+            "TX chain mask failure: start goes on"
+        );
+        ensure!(
+            same_cmds(&sent, &exp),
+            "no RX chain mask after TX failed; rest of start unchanged"
+        );
+        // RX fails: TX was sent, start goes on.
+        let ((r, sent, exp), err, _) = latched(|| {
+            let (mut m, w) = new_mac(default_caps(), Some(&reg), FwCfg::default());
+            w.lock().send_fail.push((rx.clone(), errno::ETIMEDOUT));
+            let r = block(m.start());
+            let exp: Vec<WmiCmd> = exp_start(&m, &SEEDS)
+                .into_iter()
+                .filter(|c| *c != rx)
+                .collect();
+            (r, take_sent(&w), exp)
+        });
+        ensure!(
+            r.is_ok() && err == 0,
+            "RX chain mask failure: start goes on"
+        );
+        ensure!(same_cmds(&sent, &exp), "TX sent, RX dropped");
+        // Negative: MESH_MCAST_ENABLE (just before) still aborts.
+        let (r, err, _) = latched(|| {
+            let (mut m, w) = new_mac(default_caps(), Some(&reg), FwCfg::default());
+            w.lock()
+                .send_fail
+                .push((pdev(WMI_PDEV_PARAM_MESH_MCAST_ENABLE, 1), errno::ETIMEDOUT));
+            let r = block(m.start());
+            (r, m.is_started())
+        });
+        ensure!(
+            matches!(r, (Err(e), false) if e.errno == errno::ETIMEDOUT)
+                && err == step::START_PDEV_PARAM,
+            "other pdev params still fail the start"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_start_ignores_chain_mask_failure
+);
+
+/// REG-08: WMI_11D_NEW_COUNTRY is pdev-wide and reaches every vdev MAC of
+/// the radio; Linux's `ath11k_update_11d` sends SET_CURRENT_COUNTRY once
+/// per radio (core.c:2393-2414), so only the root MAC (slot 0) sends,
+/// while every MAC records `ar->alpha2`. On a multi-pdev part each MAC is
+/// its own radio's root.
+fn smoke_ath11k_mac_11d_country_sent_once_per_radio() -> TestResult {
+    run(|| {
+        let us = us_reg(false);
+        let cc = u32::from_le_bytes([b'D', b'E', 0, 0]);
+        let ev = event(
+            WMI_11D_NEW_COUNTRY_EVENTID,
+            &[tlv(WMI_TAG_11D_NEW_COUNTRY_EVENT, &le(&[cc]))],
+        );
+        let mut sends = Vec::new();
+        for mc in [
+            MacConfig::wcn6855(),
+            MacConfig::wcn6855().with_vdev(1),
+            MacConfig::wcn6855().with_vdev(2),
+        ] {
+            let (mut m, w) = new_mac_cfg(default_caps(), Some(&us), mc, FwCfg::default());
+            w.lock().events.push_back(ev.clone());
+            let _ = block(m.poll());
+            ensure!(m.state_11d() == State11d::Idle, "every vdev MAC: 11d idle");
+            ensure!(
+                m.config().alpha2 == Some(*b"DE"),
+                "every vdev MAC records ar->alpha2"
+            );
+            sends.push(take_sent(&w));
+        }
+        ensure!(
+            sends[0] == [set_current_country_cmd(PDEV, *b"DE\0")],
+            "root MAC sends the country"
+        );
+        ensure!(
+            sends[1].is_empty() && sends[2].is_empty(),
+            "virtual vdev MACs do not repeat it"
+        );
+        // Multi-pdev (IPQ8074-style): radio 1's MAC on slot 1 is a root.
+        let multi = MacConfig::for_hw(super::hw::HwRev::Ipq8074, 1, false).with_vdev(1);
+        let (mut m, w) = new_mac_cfg(default_caps(), Some(&us), multi, FwCfg::default());
+        w.lock().events.push_back(ev);
+        let _ = block(m.poll());
+        ensure!(
+            take_sent(&w) == [set_current_country_cmd(PDEV, *b"DE\0")],
+            "each radio of a multi-pdev part sends its own"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_11d_country_sent_once_per_radio
+);
+
+/// REG-07: `ath11k_regd_update_chan_list_work` (reg.c:798-842) holds a
+/// regd-driven WMI_SCAN_CHAN_LIST while an 11d scan is not IDLE, for at
+/// most ATH11K_SCAN_TIMEOUT_HZ (20 s, core.h:64), then forces 11d IDLE
+/// and sends; the wiphy itself takes the regd at once
+/// (`regulatory_set_wiphy_regd` in `ath11k_regd_update`). An 11d
+/// completion (11D_NEW_COUNTRY) releases it early.
+fn smoke_ath11k_mac_reg_chan_list_waits_for_11d() -> TestResult {
+    run(|| {
+        let us = us_reg(false);
+        let no_list = |s: &[WmiCmd]| s.iter().all(|c| c.cmd_id != WMI_SCAN_CHAN_LIST_CMDID);
+        let (mut m, w) = started_mac(default_caps(), Some(&us), FwCfg::default());
+        ensure!(
+            m.state_11d() == State11d::Preparing,
+            "11D_OFFLOAD: 11d PREPARING after add_interface"
+        );
+        w.lock().events.push_back(reg_cc_event(0, 0, *b"DE"));
+        let _ = block(m.poll());
+        ensure!(
+            m.regd().alpha2 == *b"DE",
+            "wiphy takes the new regd at once"
+        );
+        ensure!(no_list(&take_sent(&w)), "no channel list while 11d runs");
+        w.lock().now += ATH11K_SCAN_TIMEOUT_MS - 1;
+        let _ = block(m.poll());
+        ensure!(no_list(&take_sent(&w)), "still waiting just before 20 s");
+        w.lock().now += 1;
+        let _ = block(m.poll());
+        ensure!(m.state_11d() == State11d::Idle, "timeout forces 11d IDLE");
+        ensure!(
+            take_sent(&w) == chan_list_cmds(&m),
+            "channel list sent at the timeout"
+        );
+        // The 11d scan completing releases the list at once.
+        let (mut m, w) = started_mac(default_caps(), Some(&us), FwCfg::default());
+        w.lock().events.push_back(reg_cc_event(0, 0, *b"DE"));
+        let _ = block(m.poll());
+        ensure!(no_list(&take_sent(&w)), "waiting for 11d");
+        let cc = u32::from_le_bytes([b'D', b'E', 0, 0]);
+        w.lock().events.push_back(event(
+            WMI_11D_NEW_COUNTRY_EVENTID,
+            &[tlv(WMI_TAG_11D_NEW_COUNTRY_EVENT, &le(&[cc]))],
+        ));
+        let _ = block(m.poll());
+        let mut exp = vec![set_current_country_cmd(PDEV, *b"DE\0")];
+        exp.extend(chan_list_cmds(&m));
+        ensure!(take_sent(&w) == exp, "11d completion: country, then list");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_reg_chan_list_waits_for_11d
+);
 
 /// Unused helper kept for symmetry with the wiphy type in signatures.
 fn _wiphy_type(_: &Wiphy) {}
@@ -4721,3 +6885,6 @@ kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_mac_bitrate_mask_ranges
 );
+
+#[path = "mac_sec_tests.rs"]
+mod sec;

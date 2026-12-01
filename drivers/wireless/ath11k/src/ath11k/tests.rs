@@ -766,7 +766,6 @@ fn smoke_ath11k_step_codes_unique_and_in_range() -> TestResult {
                 super::mac::step::KEY_INSTALL_TIMEOUT,
                 super::mac::step::KEY_INSTALL_STATUS,
                 super::mac::step::PEER_AUTHORIZE,
-                super::mac::step::LINK_KICKOUT,
                 super::mac::step::LINK_BEACON_LOSS,
                 super::mac::step::LINK_DEAUTH_RX,
                 super::mac::step::VDEV_STOP_TIMEOUT,

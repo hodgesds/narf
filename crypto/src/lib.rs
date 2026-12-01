@@ -68,11 +68,13 @@ pub use entropy_hook::{
 pub mod gcm;
 pub mod hdcp;
 pub mod hkdf;
+pub mod md5;
 pub mod michael_mic;
 pub mod p256;
 pub mod pbkdf2;
 pub mod pbkdf2_sha1;
 pub mod poly1305;
+pub mod rc4;
 pub mod rsaes_oaep;
 pub mod sha256;
 pub mod sha512;

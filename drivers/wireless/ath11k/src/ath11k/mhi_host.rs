@@ -46,8 +46,8 @@
 //! `ath11k_mhi_op_status_cb` policy ([`MhiController::take_reset_request`])
 //! turns a crash into a request for `ath11k_core_reset`.
 //!
-//! The controller allocates and programs ath11k's 4.125 MiB RDDM image on
-//! every power-up.  A mission-mode crash first reaches RDDM; the runtime
+//! The controller allocates and programs ath11k's RDDM image (`RDDM_DUMP_SIZE`
+//! in whole 512 KiB segments, 4.5 MiB) on every power-up.  A mission-mode crash first reaches RDDM; the runtime
 //! copies that host-DMA image before invoking ath11k's normal radio reset.
 //! The generic no-RDDM MHI-core SYS_ERR recovery
 //! (`mhi_pm_sys_error_transition`) remains outside this driver: WCN6855
@@ -75,12 +75,14 @@
 extern crate alloc;
 
 use alloc::collections::VecDeque;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
 
 use crate::ath11k::platform::dma::DmaBuffer;
 use crate::ath11k::platform::dma::DomainId;
+use crate::ath11k::platform::IrqSafeSpinLock;
 
 use super::mhi::*;
 
@@ -252,6 +254,178 @@ pub enum HifPower {
     Up,
 }
 
+/// The fields of the MHI device-wake vote (see [`DevWake`]).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct WakeVote {
+    /// `mhi_cntrl->dev_wake`: outstanding votes.
+    pub dev_wake: i32,
+    /// `mhi_cntrl->wake_set`: DEV_WAKE doorbell last written 1.
+    pub wake_set: bool,
+    /// `mhi_cntrl->wake_db`: BAR0 offset of channel doorbell
+    /// `MHI_DEV_WAKE_DB` (set by `mhi_init_mmio`).
+    pub wake_db: u32,
+    /// `mhi_cntrl->pm_state`, as the wake rules test it (kept equal to
+    /// [`MhiController::pm_state`]).
+    pub pm_state: u32,
+    /// `mhi_cntrl->timeout_ms`.
+    pub timeout_ms: u32,
+}
+
+/// The MHI device-wake vote. Linux keeps `dev_wake`, `wake_set` and
+/// `wake_db` in `struct mhi_controller` (under `wlock`) and tests them
+/// against `pm_state` (`mhi_assert_dev_wake` / `mhi_deassert_dev_wake`,
+/// pm.c:1061-1119). ath11k's register accessors vote on the same fields
+/// from outside the MHI code: `ath11k_pcic_read32` / `write32` bracket every
+/// access at or above `ATH11K_PCI_ACCESS_ALWAYS_OFF` with
+/// `ath11k_pci_bus_wake_up` / `_release` = `mhi_device_get_sync` /
+/// `mhi_device_put` (pcic.c:175-228, pci.c:45-56). The controller therefore
+/// keeps the vote here and lends the bus owner a handle
+/// ([`MhiController::dev_wake_handle`]).
+pub struct DevWake {
+    vote: IrqSafeSpinLock<WakeVote>,
+}
+
+impl fmt::Debug for DevWake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("DevWake").field(&self.vote()).finish()
+    }
+}
+
+impl DevWake {
+    fn new(timeout_ms: u32) -> Self {
+        DevWake {
+            vote: IrqSafeSpinLock::new(WakeVote {
+                pm_state: pm::DISABLE,
+                timeout_ms,
+                ..WakeVote::default()
+            }),
+        }
+    }
+
+    /// Test-only: a free-standing vote in a given state.
+    #[cfg(feature = "kernel-test")]
+    pub fn __for_test(vote: WakeVote) -> Self {
+        DevWake {
+            vote: IrqSafeSpinLock::new(vote),
+        }
+    }
+
+    /// A snapshot of the vote.
+    pub fn vote(&self) -> WakeVote {
+        *self.vote.lock()
+    }
+
+    fn update(&self, f: impl FnOnce(&mut WakeVote)) {
+        f(&mut self.vote.lock())
+    }
+
+    /// `mhi_write_db(mhi_cntrl, mhi_cntrl->wake_db, val)`: upper half
+    /// first, then lower.
+    fn write_db(bus: &impl MhiBus, db_addr: u32, val: u64) {
+        bus.write32(db_addr + 4, (val >> 32) as u32);
+        bus.write32(db_addr, val as u32);
+    }
+
+    /// `mhi_assert_dev_wake` (`wake_get`, pm.c:1061-1092). The doorbell
+    /// write happens under the vote's lock, as Linux writes it under `wlock`.
+    pub fn assert(&self, bus: &impl MhiBus, force: bool) {
+        let mut v = self.vote.lock();
+        if force {
+            v.dev_wake += 1;
+            if pm::wake_db_force_set_valid(v.pm_state) && !v.wake_set {
+                Self::write_db(bus, v.wake_db, 1);
+                v.wake_set = true;
+            }
+        } else {
+            // "If resources are already requested, then just increment
+            // the wake count value and return"
+            if v.dev_wake != 0 {
+                v.dev_wake += 1;
+                return;
+            }
+            v.dev_wake += 1;
+            if v.dev_wake == 1 && pm::wake_db_set_valid(v.pm_state) && !v.wake_set {
+                Self::write_db(bus, v.wake_db, 1);
+                v.wake_set = true;
+            }
+        }
+    }
+
+    /// `mhi_deassert_dev_wake` (`wake_put`, pm.c:1094-1119).
+    pub fn deassert(&self, bus: &impl MhiBus, override_: bool) {
+        let mut v = self.vote.lock();
+        // "Only continue if there is a single resource, else just
+        // decrement and return"
+        if v.dev_wake != 1 {
+            v.dev_wake -= 1;
+            return;
+        }
+        v.dev_wake -= 1;
+        if v.dev_wake == 0 && pm::wake_db_clear_valid(v.pm_state) && !override_ && v.wake_set {
+            Self::write_db(bus, v.wake_db, 0);
+            v.wake_set = false;
+        }
+    }
+
+    /// `mhi_device_get_sync` → `__mhi_device_get_sync` (pm.c:1031-1059,
+    /// 1323-1333) for a caller outside the controller's owner — ath11k's
+    /// register accessors. `Err` = Linux's `-EIO`: the vote is not held and
+    /// the caller must not [`Self::device_put`].
+    ///
+    /// Linux waits (up to `timeout_ms`) on `state_event` for the host
+    /// `pm_state` to read M0, which its event worker sets when the device
+    /// reports M0. The register accessor is synchronous and that worker is
+    /// the controller owner's, so in M2 — the state the DEV_WAKE doorbell
+    /// moves the device out of — this observes the device's own
+    /// `MHISTATUS.MHISTATE` instead (an always-accessible register below
+    /// 0xFE0), sampled every `delay_ms(1)` for up to `timeout_ms`; the
+    /// controller's next service pass processes the M0 state change.
+    /// LINUX-GAP: in any other non-M0 state (DISABLE, POR, M3 — NARF has no
+    /// runtime PM, so no `mhi_trigger_resume`) nothing can move the host to
+    /// M0 during a synchronous access, and this fails at once where Linux
+    /// would fail after the timeout.
+    pub fn device_get_sync(
+        &self,
+        bus: &impl MhiBus,
+        delay_ms: impl Fn(u32),
+    ) -> Result<(), MhiError> {
+        let WakeVote {
+            pm_state,
+            timeout_ms,
+            ..
+        } = self.vote();
+        if pm::in_error_state(pm_state) {
+            return Err(MhiError::new(step::M0_TIMEOUT, pm_state, errno::EIO));
+        }
+        self.assert(bus, true);
+        if pm_state == pm::M0 {
+            return Ok(());
+        }
+        if pm_state == pm::M2 {
+            let mut waited = 0u32;
+            loop {
+                let state = field_get(MHISTATUS_MHISTATE_MASK, bus.read32(MHISTATUS));
+                if MhiState(state) == MhiState::M0 {
+                    return Ok(());
+                }
+                if waited >= timeout_ms {
+                    break;
+                }
+                delay_ms(1);
+                waited += 1;
+            }
+        }
+        self.deassert(bus, false);
+        Err(MhiError::new(step::M0_TIMEOUT, pm_state, errno::EIO))
+    }
+
+    /// `mhi_device_put` (pm.c:1335-1347; no runtime PM, so no
+    /// `mhi_trigger_resume`).
+    pub fn device_put(&self, bus: &impl MhiBus) {
+        self.deassert(bus, false);
+    }
+}
+
 /// `mhi_controller` fields ath11k fills in `ath11k_mhi_register` /
 /// `ath11k_mhi_start`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -332,8 +506,11 @@ pub struct MhiStats {
 pub struct RddmSnapshot {
     /// Controller monotonic time when BHIe reported transfer completion.
     pub captured_at_ms: u64,
-    /// The concatenated 512 KiB RDDM segments, exactly
-    /// `ATH11K_RDDM_DUMP_SIZE` bytes for ath11k PCI parts.
+    /// Every entry of the RDDM BHIe table, concatenated as
+    /// `ath11k_pci_coredump_download` puts them in `FW_CRASH_DUMP_RDDM_DATA`
+    /// (pci.c:770-777): the 512 KiB data segments (`RDDM_DUMP_SIZE` rounded
+    /// up to whole segments, 9 for ath11k PCI parts), then the vector table
+    /// describing them (16 bytes per segment).
     pub bytes: Vec<u8>,
 }
 
@@ -579,9 +756,9 @@ pub struct MhiController<B: MhiBus> {
     cmd_ring: Option<Ring>,
     bhi: u32,
     bhie: u32,
-    wake_db: u32,
-    wake_set: bool,
-    dev_wake: i32,
+    /// `dev_wake` / `wake_set` / `wake_db`, shared with the bus owner's
+    /// register accessors.
+    wake: Arc<DevWake>,
     pending_pkts: i32,
     pub pm_state: u32,
     pub dev_state: MhiState,
@@ -765,9 +942,7 @@ impl<B: MhiBus> MhiController<B> {
             cmd_ring: None,
             bhi: 0,
             bhie: 0,
-            wake_db: 0,
-            wake_set: false,
-            dev_wake: 0,
+            wake: Arc::new(DevWake::new(params.timeout_ms)),
             pending_pkts: 0,
             pm_state: pm::DISABLE,
             dev_state: MhiState::RESET,
@@ -817,19 +992,15 @@ impl<B: MhiBus> MhiController<B> {
     }
 
     /// `mhi_cntrl->status_cb(mhi_cntrl, cb)` = ath11k's
-    /// `ath11k_mhi_op_status_cb`: EE_RDDM is the crash notification for
-    /// ath11k's RDDM-capable PCI controller and queues `reset_work` unless
-    /// the previous reason was EE_RDDM too ("do not queue again for
-    /// consecutive RDDM event"). SYS_ERROR is retained for the generic
-    /// no-RDDM controller fallback.
+    /// `ath11k_mhi_op_status_cb` (mhi.c:263-294): only EE_RDDM queues
+    /// `reset_work`, and not when the previous reason was EE_RDDM too ("do
+    /// not queue again for consecutive RDDM event"). SYS_ERROR is only
+    /// logged: the MHI core owns that recovery ([`Self::sys_err_handler`]).
     fn status_cb(&mut self, cb: MhiNotify) {
         self.bus.notify(cb);
         match cb {
             MhiNotify::SysError => {
                 mlog!(self, "firmware crashed: MHI_CB_SYS_ERROR");
-                if self.pre_cb != Some(MhiNotify::SysError) {
-                    self.reset_request.get_or_insert(cb);
-                }
             }
             MhiNotify::EeRddm => {
                 mlog!(self, "firmware crashed: MHI_CB_EE_RDDM");
@@ -910,8 +1081,14 @@ impl<B: MhiBus> MhiController<B> {
     }
     /// `mhi_tryset_pm_state`.
     fn tryset_pm_state(&mut self, to: u32) -> u32 {
-        self.pm_state = pm::tryset(self.pm_state, to);
+        self.set_pm_state(pm::tryset(self.pm_state, to));
         self.pm_state
+    }
+
+    /// `mhi_cntrl->pm_state = state`, mirrored into the wake vote.
+    fn set_pm_state(&mut self, state: u32) {
+        self.pm_state = state;
+        self.wake.update(|v| v.pm_state = state);
     }
 
     /// `mhi_poll_reg_field`: `timeout_ms * 1000 / delayus` reads,
@@ -971,7 +1148,7 @@ impl<B: MhiBus> MhiController<B> {
 
     /// `mhi_init_dev_ctxt`.
     fn init_dev_ctxt(&mut self) -> Result<(), MhiError> {
-        self.dev_wake = 0;
+        self.wake.update(|v| v.dev_wake = 0);
         self.pending_pkts = 0;
         let mask = self.mask();
         let chan_ctxt = Dma::alloc(CTXT_SIZE * self.max_chan as usize, mask)?;
@@ -1089,7 +1266,29 @@ impl<B: MhiBus> MhiController<B> {
             self.write_reg(self.bhie, off, 0);
             off += 4;
         }
-        self.prepare_rddm()?;
+        // `mhi_alloc_bhie_table(..., rddm_size)`'s failure is ignored
+        // (init.c:1155-1157): power-up goes on without an RDDM image, and a
+        // later SYS_ERR then takes the no-RDDM path. The table survives power
+        // cycles here, so only a missing one is allocated.
+        if self.rddm_image.is_none() {
+            match self.build_rddm_table() {
+                Ok(table) => self.rddm_image = Some(table),
+                Err(e) => mlog!(
+                    self,
+                    "mhi: no RDDM image: step {} detail {:#x} (-{})",
+                    e.step,
+                    e.detail,
+                    e.errno
+                ),
+            }
+        }
+        // A failed `mhi_rddm_prepare` frees the table and leaves through
+        // `error_reg_offset` (init.c:1158-1166): the device contexts go too.
+        if let Err(e) = self.prepare_rddm() {
+            self.rddm_image = None;
+            self.deinit_dev_ctxt();
+            return Err(self.fail(e));
+        }
         Ok(())
     }
 
@@ -1103,8 +1302,12 @@ impl<B: MhiBus> MhiController<B> {
         self.cmd_ctxt = None;
     }
 
-    /// `mhi_alloc_bhie_table(..., rddm_size)`: device-written data buffers
-    /// followed by the BHIe vector table which describes them.
+    /// `mhi_alloc_bhie_table(..., rddm_size)` (boot.c:369-416): device-written
+    /// data buffers followed by the BHIe vector table which describes them.
+    /// Every data segment is a full `seg_len` (boot.c:390 `vec_size =
+    /// seg_size`), the last one included: for ath11k's 0x420000-byte
+    /// `RDDM_DUMP_SIZE` that is 9 × 512 KiB = 4.5 MiB of receive space, not
+    /// the 4.125 MiB the size names.
     fn build_rddm_table(&self) -> Result<Vec<Dma>, MhiError> {
         let seg_len = self.params.seg_len;
         if seg_len == 0 {
@@ -1116,32 +1319,27 @@ impl<B: MhiBus> MhiController<B> {
         }
         let data_segments = (ATH11K_RDDM_DUMP_SIZE as usize).div_ceil(seg_len);
         let mut table = Vec::with_capacity(data_segments + 1);
-        let mut remaining = ATH11K_RDDM_DUMP_SIZE as usize;
         for _ in 0..data_segments {
-            let len = remaining.min(seg_len);
-            table.push(Dma::alloc(len, self.mask())?);
-            remaining -= len;
+            table.push(Dma::alloc(seg_len, self.mask())?);
         }
         let vector_len = data_segments * core::mem::size_of::<BhiVecEntry>();
         table.push(Dma::alloc(vector_len, self.mask())?);
         let vector = table.last().expect("RDDM vector follows data segments");
+        // `mhi_rddm_prepare` (boot.c:32-35): `bhi_vec->size = mhi_buf->len`.
         for (index, segment) in table[..data_segments].iter().enumerate() {
             vector.wr64(index * 16, segment.dma());
-            vector.wr64(index * 16 + 8, segment.len() as u64);
+            vector.wr64(index * 16 + 8, seg_len as u64);
         }
         Ok(table)
     }
 
     /// `mhi_rddm_prepare`: publish the RDDM vector table through BHIe RX.
+    /// Nothing to publish without an RDDM image.
     fn prepare_rddm(&mut self) -> Result<(), MhiError> {
-        if self.rddm_image.is_none() {
-            self.rddm_image = Some(self.build_rddm_table()?);
-        }
         let (vector_addr, data_segments) = {
-            let table = self
-                .rddm_image
-                .as_ref()
-                .expect("RDDM table was just allocated");
+            let Some(table) = self.rddm_image.as_ref() else {
+                return Ok(());
+            };
             let vector = table.last().expect("RDDM vector follows data segments");
             (vector.dma(), table.len() - 1)
         };
@@ -1165,7 +1363,7 @@ impl<B: MhiBus> MhiController<B> {
         mlog!(
             self,
             "mhi: RDDM {} bytes in {} segments, sequence ID {}",
-            ATH11K_RDDM_DUMP_SIZE,
+            data_segments * self.params.seg_len,
             data_segments,
             sequence_id
         );
@@ -1201,27 +1399,19 @@ impl<B: MhiBus> MhiController<B> {
             .rddm_image
             .as_ref()
             .expect("RDDM table was checked above");
-        let data_segments = table.len() - 1;
+        let len = Self::bhie_table_len(table, self.params.seg_len);
         let mut bytes = Vec::new();
         bytes
-            .try_reserve_exact(ATH11K_RDDM_DUMP_SIZE as usize)
-            .map_err(|_| {
-                MhiError::new(step::NO_DMA_MEMORY, ATH11K_RDDM_DUMP_SIZE, errno::ENOMEM)
-            })?;
-        for segment in &table[..data_segments] {
-            bytes.extend_from_slice(segment.bytes());
-        }
+            .try_reserve_exact(len)
+            .map_err(|_| MhiError::new(step::NO_DMA_MEMORY, len as u32, errno::ENOMEM))?;
+        Self::copy_bhie_table(table, self.params.seg_len, &mut bytes);
         self.stats.rddm_captures = self.stats.rddm_captures.saturating_add(1);
         self.stats.rddm_bytes = bytes.len().min(u32::MAX as usize) as u32;
         self.rddm_snapshot = Some(RddmSnapshot {
             captured_at_ms: self.bus.now_ms(),
             bytes,
         });
-        mlog!(
-            self,
-            "mhi: captured {}-byte RDDM image",
-            ATH11K_RDDM_DUMP_SIZE
-        );
+        mlog!(self, "mhi: captured {}-byte RDDM image", len);
         Ok(())
     }
 
@@ -1271,8 +1461,10 @@ impl<B: MhiBus> MhiController<B> {
             mlog!(self, "CHDB offset: {:#x} is out of range: {:#x}", val, lim);
             return Err(MhiError::new(step::CHDB_RANGE, val, errno::ERANGE));
         }
-        self.wake_db = val + 8 * MHI_DEV_WAKE_DB;
-        self.wake_set = false;
+        self.wake.update(|v| {
+            v.wake_db = val + 8 * MHI_DEV_WAKE_DB;
+            v.wake_set = false;
+        });
         for ch in self.chans.iter_mut() {
             ch.db_addr = val;
             if let Some(r) = ch.tre_ring.as_mut() {
@@ -1365,40 +1557,18 @@ impl<B: MhiBus> MhiController<B> {
 
     /// `mhi_assert_dev_wake` (`wake_get`).
     fn wake_get(&mut self, force: bool) {
-        if force {
-            self.dev_wake += 1;
-            if pm::wake_db_force_set_valid(self.pm_state) && !self.wake_set {
-                self.write_db(self.wake_db, 1);
-                self.wake_set = true;
-            }
-        } else {
-            if self.dev_wake != 0 {
-                self.dev_wake += 1;
-                return;
-            }
-            self.dev_wake += 1;
-            if self.dev_wake == 1 && pm::wake_db_set_valid(self.pm_state) && !self.wake_set {
-                self.write_db(self.wake_db, 1);
-                self.wake_set = true;
-            }
-        }
+        self.wake.assert(&self.bus, force);
     }
 
     /// `mhi_deassert_dev_wake` (`wake_put`).
     fn wake_put(&mut self, override_: bool) {
-        if self.dev_wake != 1 {
-            self.dev_wake -= 1;
-            return;
-        }
-        self.dev_wake -= 1;
-        if self.dev_wake == 0
-            && pm::wake_db_clear_valid(self.pm_state)
-            && !override_
-            && self.wake_set
-        {
-            self.write_db(self.wake_db, 0);
-            self.wake_set = false;
-        }
+        self.wake.deassert(&self.bus, override_);
+    }
+
+    /// The device-wake vote, for the bus owner's register accessors
+    /// (`ath11k_pci_bus_wake_up` / `_release`).
+    pub fn dev_wake_handle(&self) -> Arc<DevWake> {
+        self.wake.clone()
     }
 
     /// `__mhi_device_get_sync`.
@@ -1482,8 +1652,8 @@ impl<B: MhiBus> MhiController<B> {
         match ee {
             MhiEe::RDDM => {
                 // "proceed if power down is not already in progress"
-                // (ath11k sets rddm_size, so Linux has an RDDM image).
-                if self.is_active() {
+                // (main.c:510-517; without an RDDM image nothing happens).
+                if self.rddm_image.is_some() && self.is_active() {
                     self.status_cb(MhiNotify::EeRddm);
                     self.ee = ee;
                 }
@@ -1497,9 +1667,11 @@ impl<B: MhiBus> MhiController<B> {
         }
     }
 
-    /// `mhi_pm_sys_err_handler`. Without an RDDM image Linux queues
-    /// `DEV_ST_TRANSITION_SYS_ERR` (recovery); bring-up instead stops
-    /// here and reports.
+    /// `mhi_pm_sys_err_handler` (pm.c:784-795). Without an RDDM image Linux
+    /// queues `DEV_ST_TRANSITION_SYS_ERR`, whose `mhi_pm_sys_error_transition`
+    /// first tells the controller driver (`status_cb(MHI_CB_SYS_ERROR)`, which
+    /// ath11k only logs) and then resets and reboots the device itself;
+    /// bring-up instead stops here and reports.
     fn sys_err_handler(&mut self, ee: MhiEe) {
         if self.rddm_image.is_some() {
             // This is Linux's `mhi_pm_sys_err_handler` fast path for an
@@ -1507,16 +1679,40 @@ impl<B: MhiBus> MhiController<B> {
             // SYS_ERR MSI. Firmware enters RDDM shortly afterwards and the
             // EE_RDDM notification owns the one dump-and-reset sequence.
             mlog!(self, "mhi: SYS_ERR waiting for RDDM (EE {})", ee.name());
-            // Before mission mode the PM state SYS_ERR_DETECT is what ends
-            // `mhi_sync_power_up`'s wait (MHI_PM_IN_ERROR_STATE): bring-up
-            // fails now rather than at the ready timeout. Record why, without
-            // the SYS_ERROR callback Linux skips here.
+            // SYS_ERR_DETECT does not end `mhi_sync_power_up`'s wait
+            // (`MHI_PM_FATAL_ERROR` is FW_DL_ERR or >= SYS_ERR_FAIL,
+            // internal.h:173): before mission mode bring-up still runs to its
+            // timeout. Record why it will fail, without the SYS_ERROR
+            // callback Linux skips here.
             if self.in_sync_power_up {
                 self.fail(MhiError::new(step::SYS_ERR, (ee.0 << 8) | 0xff, errno::EIO));
             }
             return;
         }
+        // mhi_pm_sys_error_transition's first steps (pm.c:597-627): "We must
+        // notify MHI control driver so it can clean up first", then
+        // SYS_ERR_DETECT -> SYS_ERR_PROCESS, or "Failed to transition" and
+        // nothing more. While SYS_ERR_PROCESS holds, a further SYS_ERR
+        // interrupt cannot re-enter SYS_ERR_DETECT (dev_state_transitions),
+        // so one SYS_ERR episode makes one recovery request.
         self.status_cb(MhiNotify::SysError);
+        let from = self.pm_state;
+        if self.tryset_pm_state(pm::SYS_ERR_PROCESS) != pm::SYS_ERR_PROCESS {
+            mlog!(
+                self,
+                "mhi: failed to transition from PM state: {} to: {}",
+                pm::name(from),
+                pm::name(pm::SYS_ERR_PROCESS)
+            );
+            return;
+        }
+        // LINUX-GAP: the rest of `mhi_pm_sys_error_transition` — its own MHI
+        // RESET and device re-boot — is not ported. NARF asks for the same
+        // outcome through ath11k's reset path instead (power cycle + QMI
+        // rerun, the request the runtime takes as `FwNotice::Reset(SysError)`).
+        // Reached only without an RDDM image (its allocation failed); WCN6855
+        // normally has one and recovers through EE_RDDM above.
+        self.reset_request.get_or_insert(MhiNotify::SysError);
         let st = self.read_reg(0, MHISTATUS);
         mlog!(
             self,
@@ -1890,7 +2086,7 @@ impl<B: MhiBus> MhiController<B> {
         if state == pm::M2 {
             self.set_mhi_state(MhiState::M2);
             self.dev_state = MhiState::M2;
-            if self.pending_pkts != 0 || self.dev_wake != 0 {
+            if self.pending_pkts != 0 || self.wake.vote().dev_wake != 0 {
                 self.wake_get(true);
                 self.wake_put(true);
             } else {
@@ -2001,7 +2197,7 @@ impl<B: MhiBus> MhiController<B> {
             ee = self.get_exec_env();
         }
         if !ee.in_mission_mode() {
-            self.pm_state = pm::LD_ERR_FATAL_DETECT;
+            self.set_pm_state(pm::LD_ERR_FATAL_DETECT);
             mlog!(
                 self,
                 "mhi: mission mode transition in EE {} ({:#x})",
@@ -2337,9 +2533,9 @@ impl<B: MhiBus> MhiController<B> {
     /// `mhi_async_power_up` (IRQ enabling is the glue's job).
     pub async fn async_power_up(&mut self) -> Result<(), MhiError> {
         mlog!(self, "mhi: requested to power ON");
-        self.pm_state = pm::DISABLE;
+        self.set_pm_state(pm::DISABLE);
         self.write_reg(self.bhi, BHI_INTVEC, 0);
-        self.pm_state = pm::POR;
+        self.set_pm_state(pm::POR);
         self.ee = MhiEe::MAX;
         let current_ee = self.get_exec_env();
         if !current_ee.power_up_capable() {
@@ -2349,7 +2545,7 @@ impl<B: MhiBus> MhiController<B> {
                 current_ee.name(),
                 current_ee.0
             );
-            self.pm_state = pm::DISABLE;
+            self.set_pm_state(pm::DISABLE);
             return Err(self.fail(MhiError::new(
                 step::POWER_UP_BAD_EE,
                 current_ee.0,
@@ -2371,7 +2567,7 @@ impl<B: MhiBus> MhiController<B> {
                 .await
             {
                 mlog!(self, "mhi: failed to reset MHI due to syserr state");
-                self.pm_state = pm::DISABLE;
+                self.set_pm_state(pm::DISABLE);
                 return Err(self.fail(MhiError::new(
                     step::SYSERR_RESET_TIMEOUT,
                     v,
@@ -2429,9 +2625,11 @@ impl<B: MhiBus> MhiController<B> {
         }
     }
 
-    /// `mhi_sync_power_up`: power up and wait for mission mode (or a
-    /// fatal error). A SYS_ERR ends the wait too (bring-up does not run
-    /// Linux's recovery path).
+    /// `mhi_sync_power_up` (pm.c:1277-1297): power up and wait for mission
+    /// mode or a fatal error (`MHI_PM_FATAL_ERROR`). Any end other than
+    /// mission mode is `-ETIMEDOUT`, as Linux returns; the step and detail
+    /// are the first failure's (kept with its own errno in
+    /// [`Self::failure`]), else `POWER_UP_TIMEOUT`.
     pub async fn sync_power_up(&mut self) -> Result<(), MhiError> {
         self.in_sync_power_up = true;
         let r = self.sync_power_up_inner().await;
@@ -2456,11 +2654,6 @@ impl<B: MhiBus> MhiController<B> {
             if self.ee.in_mission_mode() || pm::fatal_error(self.pm_state) {
                 break;
             }
-            if let Some(f) = self.failure {
-                if f.step == step::SYS_ERR {
-                    break;
-                }
-            }
             // The deadline only covers waiting for the device: each
             // transition bounds its own waits by timeout_ms, like the
             // Linux worker running alongside `wait_event_timeout`.
@@ -2472,11 +2665,17 @@ impl<B: MhiBus> MhiController<B> {
         if self.ee.in_mission_mode() && self.failure.is_none() {
             return Ok(());
         }
-        let e = self.failure.unwrap_or(MhiError::new(
+        let mut e = self.failure.unwrap_or(MhiError::new(
             step::POWER_UP_TIMEOUT,
             (self.ee.0 << 16) | (self.pm_state & 0xffff),
             errno::ETIMEDOUT,
         ));
+        // "ret = (MHI_IN_MISSION_MODE(mhi_cntrl->ee)) ? 0 : -ETIMEDOUT"
+        // (pm.c:1291). A failure after mission mode (NARF-stricter: the
+        // M0 vote of the mission-mode transition) keeps its own errno.
+        if !self.ee.in_mission_mode() {
+            e.errno = errno::ETIMEDOUT;
+        }
         mlog!(
             self,
             "mhi: power up failed: step {} detail {:#x} (EE {}, PM {}, MHISTATUS {:#x})",
@@ -2871,10 +3070,11 @@ impl<B: MhiBus> MhiController<B> {
                 errno::EIO,
             ));
         }
-        if self.dev_wake != 0 || self.pending_pkts != 0 {
+        let dev_wake = self.wake.vote().dev_wake;
+        if dev_wake != 0 || self.pending_pkts != 0 {
             return Err(MhiError::new(
                 step::PM_TRANSITION,
-                ((self.dev_wake << 16) | self.pending_pkts) as u32,
+                ((dev_wake << 16) | self.pending_pkts) as u32,
                 errno::EBUSY,
             ));
         }
@@ -2893,10 +3093,11 @@ impl<B: MhiBus> MhiController<B> {
         if !awake || pm::in_error_state(self.pm_state) {
             return Err(MhiError::new(step::M0_TIMEOUT, self.pm_state, errno::EIO));
         }
-        if self.dev_wake != 0 || self.pending_pkts != 0 {
+        let dev_wake = self.wake.vote().dev_wake;
+        if dev_wake != 0 || self.pending_pkts != 0 {
             return Err(MhiError::new(
                 step::PM_TRANSITION,
-                ((self.dev_wake << 16) | self.pending_pkts) as u32,
+                ((dev_wake << 16) | self.pending_pkts) as u32,
                 errno::EBUSY,
             ));
         }
@@ -2981,7 +3182,7 @@ impl<B: MhiBus> MhiController<B> {
                     pm::name(pm::SHUTDOWN_PROCESS),
                     pm::name(cur)
                 );
-                self.pm_state = pm::LD_ERR_FATAL_DETECT;
+                self.set_pm_state(pm::LD_ERR_FATAL_DETECT);
             }
             // "mark device inactive to avoid any further host processing"
             self.ee = MhiEe::DISABLE_TRANSITION;
@@ -3030,9 +3231,17 @@ impl<B: MhiBus> MhiController<B> {
             pm::name(self.pm_state)
         );
         // "Trigger MHI RESET so that the device will not access host
-        // memory". The RDDM image was collected by ath11k before this
-        // recovery/power-down path reaches MHI RESET.
-        if !pm::in_fatal_state(self.pm_state) {
+        // memory" — except in RDDM: "Skip MHI RESET if in RDDM state"
+        // (pm.c:489-492, `rddm_image && mhi_get_exec_env() == MHI_EE_RDDM`).
+        // A crashed WCN6855 sits in RDDM and never answers the RESET / READY
+        // handshake, so each of the two polls below would run its full
+        // `timeout_ms` on every crash recovery. ath11k collected the RDDM
+        // image before this power-down path runs.
+        // Linux tests the fatal state first, so a fatal device's EXECENV
+        // register is never read.
+        let fatal = pm::in_fatal_state(self.pm_state);
+        let in_rddm = !fatal && self.rddm_image.is_some() && self.get_exec_env() == MhiEe::RDDM;
+        if !fatal && !in_rddm {
             self.set_mhi_state(MhiState::RESET);
             let t = self.params.timeout_ms;
             if self
@@ -3112,8 +3321,10 @@ impl<B: MhiBus> MhiController<B> {
         self.bhi = 0;
         self.bhie = 0;
         self.deinit_dev_ctxt();
-        self.wake_set = false;
-        self.dev_wake = 0;
+        self.wake.update(|v| {
+            v.wake_set = false;
+            v.dev_wake = 0;
+        });
         self.pending_pkts = 0;
         self.failure = None;
         self.transitions.clear();
@@ -3131,6 +3342,16 @@ impl<B: MhiBus> MhiController<B> {
         self.bus.hif_power(HifPower::Down);
         self.power_down().await;
         self.bus.hif_power(HifPower::Reset);
+        self.power_up().await
+    }
+
+    /// `ath11k_hif_power_up` alone — `ath11k_pci_power_up` (window 0,
+    /// `sw_reset(true)`, ASPM off, MSI on: [`HifPower::Up`]) +
+    /// `ath11k_mhi_start` — then the QRTR client's `mhi_prepare_for_transfer`
+    /// on IPCR. `ath11k_core_resume_early` (core.c:1285-1303) runs only this:
+    /// the power-down half already ran in `ath11k_core_suspend_late`
+    /// ([`Self::power_down_for_system_suspend`]).
+    pub async fn power_up(&mut self) -> Result<(), MhiError> {
         self.bus.hif_power(HifPower::Up);
         self.prepare_for_power_up()?;
         self.sync_power_up().await?;
@@ -3173,8 +3394,23 @@ impl<B: MhiBus> MhiController<B> {
         (self.bhi, self.bhie)
     }
 
+    /// The RDDM receive table: `(vector table DMA address, data segment
+    /// count)`, or `None` without an RDDM image.
+    pub fn rddm_table(&self) -> Option<(u64, usize)> {
+        self.rddm_image
+            .as_ref()
+            .map(|t| (t.last().unwrap().dma(), t.len() - 1))
+    }
+
+    /// Test-only: drop the RDDM image, as a failed `mhi_alloc_bhie_table`
+    /// at power-up leaves the controller.
+    #[cfg(feature = "kernel-test")]
+    pub fn __drop_rddm_image_for_test(&mut self) {
+        self.rddm_image = None;
+    }
+
     pub fn dev_wake_count(&self) -> i32 {
-        self.dev_wake
+        self.wake.vote().dev_wake
     }
 
     pub fn pending_transitions(&self) -> usize {
@@ -3193,17 +3429,44 @@ impl<B: MhiBus> MhiController<B> {
         })
     }
 
-    /// Copy the FBC BHIe data segments exactly as Linux puts them in the
-    /// `FW_CRASH_DUMP_PAGING_DATA` TLV. The final table entry is metadata,
-    /// not firmware data, and is intentionally omitted.
+    /// The FBC BHIe table exactly as Linux puts it in the
+    /// `FW_CRASH_DUMP_PAGING_DATA` TLV (`ath11k_pci_coredump_download`,
+    /// pci.c:651-658, 745-756): every `fbc_image` entry, the trailing vector
+    /// table included, each `mhi_buf->len` bytes long.
     pub fn firmware_paging_snapshot(&self) -> Vec<u8> {
         let Some(table) = self.fbc_image.as_ref() else {
             return Vec::new();
         };
-        let mut bytes = Vec::new();
-        for segment in &table[..table.len().saturating_sub(1)] {
-            bytes.extend_from_slice(segment.bytes());
-        }
+        let mut bytes = Vec::with_capacity(Self::bhie_table_len(table, self.params.seg_len));
+        Self::copy_bhie_table(table, self.params.seg_len, &mut bytes);
         bytes
+    }
+
+    /// `mhi_buf->len` of entry `i` of an `n`-entry BHIe table
+    /// (`mhi_alloc_bhie_table`, boot.c:385-391): `seg_len` for every data
+    /// segment, `sizeof(struct bhi_vec_entry) * (n - 1)` for the vector table
+    /// that ends it. The allocations behind them may be page-rounded.
+    fn bhie_entry_len(i: usize, n: usize, seg_len: usize) -> usize {
+        if i + 1 == n {
+            core::mem::size_of::<BhiVecEntry>() * (n - 1)
+        } else {
+            seg_len
+        }
+    }
+
+    /// Bytes [`Self::copy_bhie_table`] appends.
+    fn bhie_table_len(table: &[Dma], seg_len: usize) -> usize {
+        (0..table.len())
+            .map(|i| Self::bhie_entry_len(i, table.len(), seg_len))
+            .sum()
+    }
+
+    /// The `for (i = 0; i < img->entries; i++) memcpy_fromio(buf,
+    /// mhi_buf[i].buf, mhi_buf[i].len)` loop of the coredump.
+    fn copy_bhie_table(table: &[Dma], seg_len: usize, out: &mut Vec<u8>) {
+        for (i, entry) in table.iter().enumerate() {
+            let len = Self::bhie_entry_len(i, table.len(), seg_len).min(entry.len());
+            out.extend_from_slice(&entry.bytes()[..len]);
+        }
     }
 }

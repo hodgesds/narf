@@ -89,8 +89,10 @@ MSI bits, sleep, time, randomness): context arrays + rings in DMA32
 memory, `mhi_init_mmio`, `mhi_async_power_up` / `mhi_sync_power_up`,
 FBC download (BHI of the first `sbl_size` bytes, then a BHIe vector
 table for the image, skipping the SBL if a second ELF header
-follows it), and ath11k's `RDDM_DUMP_SIZE` BHIe RX table (4.125 MiB in
-512 KiB DMA32 segments), READY → M0 → SBL → AMSS, event-ring processing, the
+follows it), and ath11k's `RDDM_DUMP_SIZE` BHIe RX table (0x420000
+rounded up to nine full 512 KiB DMA32 segments, 4.5 MiB, as
+`mhi_alloc_bhie_table`; an allocation failure leaves power-up without an RDDM
+image, as Linux), READY → M0 → SBL → AMSS, event-ring processing, the
 command ring and `mhi_prepare_for_transfer` with QRTR's buffer policy
 (63 pre-posted 8 KiB DL buffers, recycled on completion). Timeouts are
 `MHI_TIMEOUT_DEFAULT_MS` = 20 s (`ath11k_mhi_start` overrides the
@@ -107,16 +109,24 @@ completions) and IPCR. `status_cb` is ath11k's
 while `mhi_is_active`, or the RDDM EE event) queues `reset_work` unless
 the previous reason was EE_RDDM. An RDDM-capable controller does not
 reset on the earlier SYS_ERROR indication: it waits for the RDDM event,
-including a second interrupt that races the PM-state transition. Before
+including a second interrupt that races the PM-state transition. SYS_ERROR
+itself is only logged by `status_cb`, as ath11k does; without an RDDM image
+(its allocation failed) the MHI core's `mhi_pm_sys_error_transition`
+calls back, moves to SYS_ERR_PROCESS (so a further SYS_ERR interrupt cannot
+re-enter SYS_ERR_DETECT) and then resets and re-boots the device; NARF runs
+the first two steps and replaces the rest with one ath11k reset request
+(`FwNotice::Reset(SysError)`, LINUX-GAP). Before
 the reset, `MhiController::collect_rddm` waits for `BHIE_RXVECSTATUS`,
-copies the device-written segments into `RddmSnapshot`, then moves it to
+copies every RDDM table entry — the device-written segments, then the
+vector table, as Linux's coredump does — into `RddmSnapshot`, then moves it to
 the physical radio's `FirmwareCrashDump` retrieval slot before recovery;
 `take_reset_request` hands the one EE_RDDM request to the core
 (`FwNotice::Reset`).
 `mhi_pm_st_worker` items queued after mission mode are logged and
 dropped. `power_down()` = `mhi_power_down(graceful)` (SHUTDOWN_PROCESS,
 EE DISABLE, `mhi_pm_disable_transition`: MHI RESET + INTVEC re-program +
-READY wait — failures only logged, as Linux —, IPCR channels dropped
+READY wait — failures only logged, as Linux; all three skipped while the
+device reads EE RDDM ("Skip MHI RESET if in RDDM state") —, IPCR channels dropped
 without the RESET command, event / command rings reset, DISABLE) +
 `mhi_unprepare_after_power_down` (FBC BHIe table, contexts, per-boot state
 freed; the RDDM receive table is retained and any completed CPU snapshot has
@@ -128,8 +138,10 @@ already moved to the radio dump slot);
 `prepare_for_power_up` + `sync_power_up` (the kept image downloaded
 again) + IPCR (`QrtrPipe::power_cycle`). `system_suspend`/`system_resume_force`
 implement the WCN6855 M3 WoW transport transition; ordinary system suspend
-uses `power_down_for_system_suspend` then the existing QMI/DP reconstruction
-after resume. The generic no-RDDM MHI-core SYS_ERR recovery
+uses `power_down_for_system_suspend` (`ath11k_core_suspend_late`), then on
+resume `power_up` only (`ath11k_core_resume_early`: `HifPower::Up` +
+`prepare_for_power_up` + `sync_power_up` + IPCR, no second power-down) and the
+existing QMI/DP reconstruction. The generic no-RDDM MHI-core SYS_ERR recovery
 (`mhi_pm_sys_error_transition`) is not used for WCN6855, whose allocated
 RDDM image takes the ath11k reset path.
 
@@ -200,11 +212,22 @@ of access to physical hardware; the WCN6855 acceptance plan does not close
 them.
 
 - `register()` — registers the three Linux PCI ids.
-- `pci::probe` — identify, power up, spawn the MHI bring-up task.
+- `pci::probe` — identify, bring the function to D0 (`ath11k_pci_claim`'s
+  `pci_enable_device`, via `narf_bus::pci::prepare_memory_probe`, before any
+  BAR access), power up, spawn the MHI bring-up task; it
+  registers the `ath11k` reboot / power-off hook
+  (`narf_power::system::register_shutdown_hook`), Linux's
+  `ath11k_pci_shutdown` → `ath11k_pci_power_down(ab, false)`: ASPM restore,
+  force wake, MSI off, DEVICE_INIT_DONE cleared, `sw_reset(false)`. The MHI
+  state teardown between them is not run from that synchronous hook
+  (LINUX-GAP; the SoC global reset stops the device). The built-in driver
+  never unbinds, so `.remove` has no counterpart.
   `pci::load_firmware` retries within `FW_WAIT_MS` until trusted loader
-  authority, the MHI AMSS image (`firmware-2.bin` or `amss.bin`), companion
-  `m3.bin` (when not embedded in `firmware-2.bin`) and signed `board-2.bin` or
-  `board.bin` are present before MHI power-up begins.
+  authority and the MHI AMSS image (`firmware-2.bin`'s AMSS IE or
+  `amss.bin`) are present before MHI power-up begins — all
+  `ath11k_mhi_register` needs; `m3.bin` and the (signed) board data are
+  requested by the QMI handshake when Linux requests them (FW_MEM_READY,
+  BDF download).
 - `pci::NativeIo` retains the exact original BusDevice/PCI cap/BAR binding through
   `MhiStart`, `Bar0Mhi` and `core::Bar0`. MHI direct accesses and CE/DP ChipIo
   accesses execute inside current `Cap::invoke`; complete width/alignment bounds
@@ -214,12 +237,22 @@ them.
   is no fresh/fake bus grant at the MHI→core→runtime handoff.
 - `pci::{read32, write32}` are unsafe Linux-equivalent raw register primitives;
   production MHI/CE/DP adapters call them only under the retained current cap.
+- `pci::Bar0Io` (and `core::Bar0` over it) is `ath11k_pcic_read32` /
+  `write32` in both builds: once `pci::hif_start` has set
+  `ATH11K_FLAG_DEVICE_INIT_DONE` (cleared again by `HifPower::Up` /
+  `HifPower::Reset`), an access at or above `pci::ATH11K_PCI_ACCESS_ALWAYS_OFF`
+  (0xFE0) is bracketed by `ath11k_pci_bus_wake_up` / `_release`
+  (`pci::pcic_access` → `mhi_host::DevWake::{device_get_sync, device_put}`,
+  the controller's shared DEV_WAKE vote from
+  `MhiController::dev_wake_handle`, handed out only for parts whose
+  `ath11k_pci_ops` have `wakeup`: `pci::pci_ops_have_wakeup`). MHI's own
+  register accesses (`Bar0Mhi`) stay bare, as `ath11k_mhi_op_read_reg`.
 - `pci::{is_probed, with_controller}` — bound-device inspection.
 - `pci::mhi_ready` — MHI reached mission mode with IPCR running.
 - After FW_READY the MHI task hands the [`wlfw::Wlfw`] session (owns
   the MHI controller, target memory, M3 image) to
-  `core::pci_start` (§3.6); `pci::aspm_restore` is its
-  `ath11k_pci_start` ASPM step.
+  `core::pci_start` (§3.6); `pci::hif_start` is its `ath11k_pci_start`
+  (`pci::aspm_restore`, then DEVICE_INIT_DONE).
 - `mhi_host::MhiController::{queue_ul, take_dl, poll, wait_and_poll}`
   — IPCR UL send (`mhi_queue_skb(…, MHI_EOT)`) / DL receive.
 - `mhi_host::MhiController::{collect_rddm, rddm_snapshot,
@@ -229,6 +262,39 @@ them.
   — transfer the latest physical-radio dump to diagnostics;
   `FirmwareCrashDump::into_linux_v2()` emits Linux-compatible
   `ATH11K-FW-DUMP` v2 paging/RDDM/remote/pageable/M3 TLVs.
+- `runtime::Shared::{read_temperature_millic, set_thermal_throttling,
+  thermal_throttle_state}` — the WMI half of Linux thermal.c: the hwmon
+  `temp1_input` read (`WMI_PDEV_GET_TEMPERATURE_CMDID`, 5 s wait for
+  `WMI_PDEV_TEMPERATURE_EVENTID`, millidegrees; `-ENETDOWN` with the radio
+  closed, `-ESHUTDOWN` / last value across a crash, `-ETIMEDOUT`) and the
+  cooling device's get/set state (0..=100 % data-TX off through
+  `WMI_THERM_THROT_SET_CONF_CMDID`, `-EINVAL` above 100, recorded only
+  while the radio is closed). Not yet published to hwmon / thermal sysfs
+  (Linux `ath11k_thermal_register`: hwmon `ath11k_hwmon` `temp1_input` and
+  the `ath11k_thermal` cooling device, max state 100). Design, deferred
+  (≈350–450 lines over ath11k, `drivers/hwmon`, `power`):
+  - Sensor: an `Ath11kHwmon` (`name` "ath11k_hwmon", label `temp1`)
+    implementing `narf_drivers_hwmon::HwmonDevice`, built-in only (the
+    module has no hwmon KABI; optional dependency under `builtin`, no
+    crate cycle). `read_temp` runs in a synchronous sysfs show, possibly
+    inside an executor poll where `block_on` panics (AGENTS.md bridge
+    rules), so it cannot wait for WMI: like GET_SURVEY and the TX-power
+    readback it returns the last `Rt::thermal` sample (×1000) and sets a
+    request flag the runtime worker services with `read_temperature_millic`.
+    LINUX-GAP: the first read is absent and later reads are one sample old
+    (Linux reads live and waits up to 5 s; `-ENETDOWN` maps to absent).
+  - Registration: `drivers/hwmon` builds `/sys/class/hwmon` once at
+    `Stage::Late` (`populate_hwmon_class`), before ath11k's asynchronous
+    MHI/QMI bring-up finishes, so it needs a late-registration entry that
+    populates the next `hwmonN` when the class already exists.
+  - Cooling device: not `power::thermal::register_cooling_device` (its
+    `StepPolicy` drives every registered device on any zone crossing,
+    while Linux leaves ath11k's device unbound on x86, state 0). A
+    sysfs-only `/sys/class/thermal/cooling_deviceN` node instead:
+    `power::sysfs_bridge::register_cooling_device_sysfs` is read-only and
+    takes a caller-chosen index today, so it needs index allocation and a
+    `cur_state` store that validates 0..=100 (`-EINVAL`) and queues
+    `set_thermal_throttling` on the runtime worker.
 - `mhi_host::MhiController::{system_suspend, system_resume_force,
   power_down_for_system_suspend}` — Linux MHI M3 WoW transport handoff and
   the separate normal-suspend power-off half.
@@ -367,7 +433,9 @@ tables.
   table `firmware/smbios` retained at boot; empty = `-ENODATA`),
   `build_board2` (test fixtures). `pci::wlfw_bring_up` passes
   `check_smbios().bdf_ext` into `WlfwConfig::pci`, so the full board
-  name carries `,variant=<v>` exactly as `__ath11k_core_create_board_name`.
+  name carries `,variant=<v>` exactly as `__ath11k_core_create_board_name`,
+  and `check_smbios().alpha2` into `core::pci_start` as the core's
+  `new_alpha2` (`ab->new_alpha2`).
 - `pci::request_fw` and `wlfw::NarfFirmware` use current registry/blob invocation
   to make bounded owned payload copies before parsing or download. `FwBlob` owns
   its copied bytes and original source cap; `AsRef` returns that owned storage
@@ -435,22 +503,43 @@ credits, frame }` out.
   (compiler-evaluated); re-exported by `wmi`.
 - Encoders return `WmiCmd { cmd_id, buf }` byte-identical to the
   Linux builder's `skb->data`; `WmiCmd::frame()` adds `wmi_cmd_hdr`.
-  INIT (`TargetResourceConfig::qca6390`, host mem chunks, hw mode),
-  SET_HW_MODE, PDEV_SET_PARAM / SET_REGDOMAIN / GET_TEMPERATURE /
-  BSS_CHAN_INFO_REQUEST,
+  INIT (`TargetResourceConfig::qca6390` / `::ipq8074`, host mem chunks,
+  hw mode), SET_HW_MODE, PDEV_SET_PARAM / SET_REGDOMAIN /
+  GET_TEMPERATURE / BSS_CHAN_INFO_REQUEST / LRO_CONFIG /
+  DFS_PHYERR_OFFLOAD_ENABLE, PDEV_SET_BIOS_SAR_TABLE / _GEO_TABLE,
   SET_CURRENT_COUNTRY, SET_INIT_COUNTRY, 11D_SCAN_START/STOP,
+  SCAN_PROB_REQ_OUI,
   VDEV_CREATE/DELETE/START/RESTART/UP/STOP/DOWN/SET_PARAM/INSTALL_KEY,
-  PEER_CREATE/DELETE/SET_PARAM/ASSOC, START_SCAN (+
+  VDEV_SET_TPC_POWER, VDEV_SET_WMM_PARAMS, PEER_CREATE/DELETE/SET_PARAM/
+  ASSOC, PEER_REORDER_QUEUE_SETUP/REMOVE, AP_PS_PEER_PARAM, START_SCAN (+
   `ScanReqParams::start_scan_init`), STOP_SCAN, SCAN_CHAN_LIST
-  (split by `max_msg_len`), MGMT_TX_SEND, STA_POWERSAVE_MODE/PARAM.
+  (split by `max_msg_len`), MGMT_TX_SEND, STA_POWERSAVE_MODE/PARAM,
+  TWT enable/disable/add/del/pause/resume dialog, the AP templates
+  (BCN_TMPL, PRB_TMPL, FILS discovery, P2P GO beacon IE), OBSS SPR / SRG
+  and non-SRG bitmaps / BSS-colour change and collision config, the
+  WoW / host-sleep set (GTK_OFFLOAD, NLO config start/stop, ARP/NS
+  offload, WOW enable / host wakeup / wakeup event / add-del pattern, HW
+  data filter, STA keepalive), and the debug UNIT_TEST /
+  DFS_SIMULATE_RADAR. SET_INIT_COUNTRY and PDEV_SET_REGDOMAIN have no
+  caller: WCN6855 has `current_cc_support`, so Linux uses
+  SET_CURRENT_COUNTRY only.
 - Decoders: `tlv_iter` / `TlvTable` (`ath11k_wmi_tlv_iter` +
   `wmi_tlv_policies[]`), `decode_event` → `WmiEvent`; SERVICE_READY,
   SERVICE_AVAILABLE (`ServiceMap`), SERVICE_READY_EXT/EXT2, READY
-  (device MAC), REG_CHAN_LIST_CC[_EXT], VDEV_START_RESP,
-  VDEV_STOPPED, VDEV/PEER_DELETE_RESP, PEER_ASSOC_CONF,
-  INSTALL_KEY_COMPLETE, PEER_STA_KICKOUT, SCAN, MGMT_RX (+
-  `rx_status()`), MGMT_TX_COMPLETION, ROAM, PDEV_TEMPERATURE,
-  PDEV_BSS_CHAN_INFO. Where
+  (device MAC), REG_CHAN_LIST_CC[_EXT], 11D_NEW_COUNTRY,
+  VDEV_START_RESP, VDEV_STOPPED, VDEV/PEER_DELETE_RESP,
+  PEER_ASSOC_CONF, INSTALL_KEY_COMPLETE, GTK_OFFLOAD_STATUS,
+  WOW_WAKEUP_HOST (completes without its info TLV, as Linux does),
+  PEER_STA_KICKOUT, SCAN, MGMT_RX (+ `rx_status()`),
+  MGMT_TX_COMPLETION, ROAM, PDEV_TEMPERATURE, PDEV_CTL_FAILSAFE_CHECK,
+  PDEV_BSS_CHAN_INFO, PDEV_DFS_RADAR_DETECTION,
+  OBSS_COLOR_COLLISION_DETECTION, TWT_ADD_DIALOG; UPDATE_STATS goes to
+  `fw_stats::decode`. The runtime consumes PDEV_CTL_FAILSAFE_CHECK
+  itself (`ath11k_pdev_ctl_failsafe_check_event`:
+  `RtStats::ctl_failsafe_*`, a warning when firmware capped TX power at
+  10 dBm). Everything else is `WmiEvent::Unhandled` and dropped —
+  CHAN_INFO, PDEV_CSA_SWITCH_COUNT_STATUS, OFFLOAD_BCN_TX_STATUS,
+  P2P_NOA, PEER_STA_PS_STATECHG among them. Where
   Linux reads past a TLV unchecked, NARF rejects ("NARF-stricter" in
   the source).
 
@@ -567,14 +656,21 @@ the transport, the QMI session, `Htc`, the HTT / WMI endpoints
 `svc_map` (SERVICE_READY + SERVICE_AVAILABLE), `svc_ext`
 (`ServiceReadyExt`: hw modes, MAC/PHY caps, per-pdev band / HT / VHT /
 HE caps for the mac layer, HAL reg caps), `dma_ring_caps`, `ready` +
-`mac_addr` (WMI READY), `reg_info` (latest REG_CHAN_LIST_CC[_EXT]),
+`mac_addr` (WMI READY), `reg_info` (the start-up REG_CHAN_LIST_CC[_EXT]
+Linux builds `default_regd` from: the first event
+`mac_reg::is_default_regd_source` accepts — PASS status, a host pdev's
+phy, buildable rules; WCN6855's phy-1 copies and failed-status events
+never replace it),
 `seen` bits, `state` (`Idle` / `Ready` / `Failed(err)`), `stats`.
 
 - `Hif` — `shadow_reg_v2`, `init_pipes`, `start` (`ath11k_hif_start`),
   `stop`, `send(pipe, frame, transfer_id = eid)`, `take_rx`,
   `recv_kind(pipe)` (the CE's `recv_cb`: HTC, or HTT T2H for CE5),
-  `poll_all`, async `wait(ms)`, `now_ms`. `CeHif<Io, Irq>` is the real
-  one over `Ce` (`on_start` = `pci::aspm_restore`); `Bar0` is BAR0 as an
+  `poll_all`, `poll_send_completed(pipe)` (`ath11k_ce_poll_send_completed`,
+  which HTC RX runs on the delivering endpoint's `ul_pipe` after
+  `ep_rx_complete`, reaping CE4 on every HTT T2H message as htc.c:407-410),
+  async `wait(ms)`, `now_ms`. `CeHif<Io, Irq>` is the real
+  one over `Ce` (`on_start` = `pci::hif_start`); `Bar0` is BAR0 as an
   owned `ChipIo`.
 - `QmiFw` — `firmware_start(mode, shadow)` / `firmware_stop()` (wlan_mode
   OFF); implemented by `wlfw::Wlfw`. All four future-returning methods
@@ -590,10 +686,13 @@ HE caps for the mac layer, HAL reg caps), `dma_ring_caps`, `ready` +
 - `CoreConfig::for_hw(&HwParams)` (QCA6390, WCN6855 family, the AHB
   parts and QCN9074 — one radio, 8 vdevs, 128 peers, multi-pdev shape;
   `num_peers` feeds the multi-pdev resource config). WCN6855 family: `single_pdev_only`, `num_rxdma_per_pdev = 2`, `max_radios =
-  3`, `num_vdevs = 4`, credit flow, shadow regs, Linux timeouts (HTC
+  3`, `num_vdevs = 2 + 1`, credit flow, shadow regs, Linux timeouts (HTC
   1 s, connect 1 s, service / unified ready 5 s, WMI send 3 s).
-  Firmware requests and retained host slot arrays both use four, matching
-  local Linux's QCA6390/WCN6855 resource profile.
+  Firmware requests (`wmi_resource_config.num_vdevs`) and retained host
+  slot arrays (`runtime::WCN6855_MAX_VDEVS`) both use three, matching
+  Linux core.c's QCA6390/WCN6855/QCA2066/QCA6698AQ `hw_params.num_vdevs`
+  (f019f4dff2e4 "support 2 station interfaces"; the literal 4 that
+  `ath11k_init_wmi_config_qca6390` sent before it is gone).
 - `Ath11kCore::new` (`ath11k_wmi_attach` + `ath11k_htc_init`),
   `qmi_firmware_ready(&mut hooks)` (the whole sequence below), and the
   pieces: `htc_wait_target`, `htt_connect`, `wmi_connect`, `htc_start`,
@@ -605,6 +704,14 @@ HE caps for the mac layer, HAL reg caps), `dma_ring_caps`, `ready` +
   `htt_send(payload)`, `take_htt`, `wait_htt(timeout)`. Queued events
   are `WmiRx { id, frame }` (`frame` keeps `wmi_cmd_hdr`, so
   `wmi::decode_event(&frame)` applies); queues hold 512, oldest dropped.
+  The runtime then routes them (`Rt::route_wmi_events`) into one queue per
+  vdev, 128 deep (`MAX_PENDING_WMI_EVENTS`), oldest dropped: vdev-tagged
+  replies go to their vdev, pdev-wide ones (MGMT_RX, regulatory, DFS) to
+  every vdev; UPDATE_STATS, PDEV_TEMPERATURE and PDEV_CTL_FAILSAFE_CHECK
+  are consumed by the runtime itself. LINUX-GAP: `ath11k_wmi_tlv_op_rx`
+  dispatches synchronously and never drops; a reply here is lost only if
+  more than 128 events reach its vdev's queue before that MAC polls (a
+  dense scan while another vdev sits idle).
 - WMI RX is `ath11k_wmi_tlv_op_rx`: SERVICE_READY / AVAILABLE / EXT /
   EXT2 / READY / REG_CHAN_LIST update the core (REG is queued too);
   everything else is queued. HTC frames for an endpoint nobody owns, and
@@ -628,14 +735,18 @@ HE caps for the mac layer, HAL reg caps), `dma_ring_caps`, `ready` +
   (`ATH11K_QMI_EVENT_SERVER_EXIT`), `Restart` (FW_INIT_DONE with
   REGISTERED → `restart_work`). `QmiFw::collect_crash_dump()` is a default
   no-op; `Wlfw` invokes `QrtrPipe::collect_crash_dump` for the RDDM image
-  before a reset, then moves the completed image, BHIe FBC paging data and
+  before a reset, then moves the completed image, BHIe FBC paging data
+  (every `fbc_image` entry, its vector table included) and
   Linux-dump-eligible QMI target memory into
   `Shared::take_firmware_crash_dump()` as a `FirmwareCrashDump`. Its
   `into_linux_v2()` produces the `ATH11K-FW-DUMP` v2 header and paging,
   RDDM, remote-memory, pageable and M3 TLVs (the device-coredump retrieval
   surface). `QmiFw::recover(power_cycle)` (default unsupported;
   `Wlfw`: `QrtrPipe::power_cycle` + `endpoint_reset` when asked, then
-  `run_to_fw_restart`). `Ath11kCore::into_parts()` gives the
+  `run_to_fw_restart`); `QmiFw::resume_power_up()` is the non-WoW resume's
+  firmware half (`ath11k_core_resume_early` → `ath11k_hif_power_up` only;
+  `Wlfw`: `QrtrPipe::power_up` = `MhiController::power_up` + `endpoint_reset`
+  + `run_to_fw_restart`; default: `recover(true)`). `Ath11kCore::into_parts()` gives the
   HIF, QMI session and config back for a restart (`ath11k_wmi_detach`;
   HTC / WMI state dropped, rebuilt by `Ath11kCore::new`).
 - Steps (`core::step`, 120–139): UNSUPPORTED 120, NO_DEVICE 121,
@@ -674,7 +785,7 @@ INIT / SET_HW_MODE byte goldens from Linux; MAC, caps, regulatory,
 endpoints, credits) and behind the real `CeHif` over `ce_tests`'
 `FakeChip` (frames through the real CE rings). Negatives: HTC READY
 timeout (with the poll fallback), bad READY, HTT / WMI connect refused
-and silent, service ready timeout (nothing, and EXT2 advertised but
+and silent, SERVICE_READY decode failure (tolerated), service ready timeout (nothing, and EXT2 advertised but
 missing), EXT decode failure, READY timeout, READY without its TLV,
 credit starvation, QMI start failure, CE init failure, CE refusing WMI
 INIT, unexpected events / endpoints / malformed frames, API without
@@ -823,6 +934,15 @@ timeout)` (HTT PEER_MAP / UNMAP), `peer_setup` / `peer_cleanup`,
 Michael direction for a hardware-decrypted, fragmented pairwise TKIP MPDU),
 `send_eth(frame)` / `recv_eapol(timeout)` (EAPOL as 802.3,
 `ETH_P_PAE`, with whether the MPDU was decrypted),
+`take_mic_failures()` (the DP's Michael MIC failures for this vdev as
+`(transmitter, group)`; consumed only for an in-kernel supplicant
+association, else left for nl80211 `MICHAEL_MIC_FAILURE`),
+`send_eapol(frame, no_encrypt)` (the in-kernel supplicant's EAPOL over the
+control port, `IEEE80211_TX_INTFL_DONT_ENCRYPT` decided at enqueue: set
+while no PTK is installed, as wpa_supplicant's `wpa_ether_send`, so 4/4 of
+the first handshake is never encrypted with the PTK installed right after
+it; the runtime uses `tx_control_port_for`, a codec port defaults to
+`send_eth`),
 `probe_ap(timeout)` (a requested-status directed Null / QoS Null
 connection probe), `flush_tx()` (`ieee80211_flush_queues(.., false)`),
   `set_authorized(addr, on)` (port control for data),
@@ -833,7 +953,13 @@ physical-radio DFS non-occupancy table.
 
 **`Mac<P, D>`**: `new(wmi, dp, DeviceCaps, MacConfig, initial_reg)`
 (`ath11k_mac_register`: wiphy bands from `hal_reg_cap`, the default
-regdomain from the start-up REG_CHAN_LIST_CC, world regd otherwise),
+regdomain from the core's `reg_info` seed, world regd otherwise; the
+core's queued start-up REG events reach the MAC after `new`, so an
+accepted event that finds no default yet is applied then and, on a
+started pdev, re-sends WMI_SCAN_CHAN_LIST like any `new_regd` update; a
+REG event refused for its failed status — the firmware rejecting a
+requested country — is only warned, as Linux's `ath11k_warn`, and takes
+no Wi-Fi diag latch),
 `start()` (`ath11k_mac_op_start`), `add_interface()`
 (`ieee80211_do_open` → `ath11k_mac_op_add_interface`, ERP reset,
 `ieee80211_set_wmm_default` → `conf_tx` ×4), `scan(&ScanRequest) ->
@@ -841,11 +967,54 @@ Vec<BssInfo>` / `hw_scan(ssids, freqs, random_mac, colocated_6ghz)`
 (`ath11k_mac_op_hw_scan`,
 `ath11k_start_scan`, scan event state machine, timeout work, cfg80211
 BSS table), `associate(&AssociateRequest)` / `connect`, `disassociate()`,
-`poll() -> Option<LinkLoss>` (dispatch events: kickout, beacon miss →
-3 s deadline → up to two 500 ms requested-status Null / QoS Null probes;
-an ACK cancels the deadline, two no-ACK results cause connection loss;
-deauth / disassoc RX, 11d new country, regulatory updates),
+`poll() -> Option<LinkLoss>` (dispatch events: a `PEER_STA_KICKOUT` of
+the AP or an AP client is `ieee80211_report_low_ack(sta, 10)` — a CQM
+packet-loss event only (`Mac::take_cqm_pktloss`), the station stays
+associated; beacon miss,
+ported from `ath11k_mac_handle_beacon_miss_iter`: unless a hardware scan
+is running, `ieee80211_beacon_loss` → `ieee80211_mgd_probe_ap` raises a
+CQM beacon-loss notification (`Mac::take_cqm_beacon_loss`) and probes the
+AP in the same poll with up to two 500 ms requested-status Null / QoS Null
+frames — an ACK ends the poll, two NACKs or a missing TX status are
+`LinkLoss::ProbeFailed` (reason 4, no Deauthentication transmitted); in
+parallel `connection_loss_work` disconnects unconditionally 3 s after the
+first miss (`LinkLoss::BeaconLoss`: Deauthentication reason 4, BSS
+unlinked) unless a beacon from the BSSID arrives first — an ACKed probe
+does not cancel it, and a later miss does not extend it;
+deauth / disassoc RX, 11d new country, regulatory updates — a new
+regd reaches the wiphy at once, and on a started pdev its
+WMI_SCAN_CHAN_LIST waits, as `ath11k_regd_update_chan_list_work` does,
+for a non-IDLE 11d scan (at most `ATH11K_SCAN_TIMEOUT_HZ` = 20 s, then
+11d is forced IDLE) and for a running hw scan),
 `handle_event(frame)`, `connected_bssid()`.
+Station power save follows `ieee80211_powersave_allowed`: firmware PS
+(`ath11k_mac_vif_setup_ps`) is enabled once the AP is authorized and a
+beacon has been seen — from the cfg80211 BSS's beacon IEs at association,
+or on the first associated beacon, which also programs
+`WMI_VDEV_PARAM_DTIM_PERIOD` (`elems->dtim_period ?: 1`), as
+`ieee80211_rx_mgmt_beacon`'s `!have_beacon` branch does.
+Each associated beacon also re-runs `ieee80211_handle_bss_capability`
+(ERP Use_Protection / Barker_Preamble, Short Preamble / Short Slot
+capability), so a changed value re-programs `WMI_VDEV_PARAM_PROTECTION_MODE`,
+`SLOT_TIME` and `PREAMBLE` in ath11k's order.
+The AP's HT Notify Channel Width and VHT Operating Mode Notification
+actions, and the Operating Mode Notification element in its beacons,
+update the AP station's bandwidth (`ieee80211_sta_cur_vht_bw`: capability,
+`cur_max_bandwidth`, channel width) and RX NSS (bounded by the
+association-time NSS) and run `ath11k_sta_rc_update_wk`'s
+`WMI_PEER_PHYMODE` / `WMI_PEER_CHWIDTH` (widening: PHYMODE first) and
+`WMI_PEER_NSS` writes. SM-PS actions are AP-only in mac80211 and ignored.
+Not ported yet: `ieee80211_config_bw`, i.e. following a change of the AP's
+HT/VHT/HE operation width in beacons with a channel-context change.
+Station TX power follows `__ieee80211_recalc_txpower`: the operating
+channel's maximum, capped by the AP level `ieee80211_handle_pwr_constr`
+derives from each associated beacon (Country-element channel power minus
+the Power Constraint when the AP sets Spectrum Management or Radio
+Measurement, and the Cisco DTPC level; the smaller wins, an absent level
+keeps the previous one, CSA keeps it across the restart);
+`ath11k_mac_txpower_recalc` then writes the 2.4 / 5 GHz pdev limits. The
+user power level and Linux's minimum across the pdev's vifs are not
+modelled: each `Mac` writes its own vif's value.
 `set_cqm_rssi(Option<CqmRssiConfig>)` retains mac80211's software CQM policy:
 no ath11k WMI command is required because this profile does not filter
 associated AP beacons. It exposes CQM_RSSI_LIST and uses their four-sample
@@ -859,11 +1028,18 @@ firmware counters are divided by the target's 320,000 ticks/ms exactly as
 times plus the noise floor.  The ordered runtime worker owns that request;
 the public dump path exposes the most recent complete sample rather than
 blocking a generic-netlink syscall for Linux's three-second WMI wait.
+During a scan, `WMI_CHAN_INFO_EVENTID` START_RESP (`ath11k_chan_info_event`)
+replaces each scanned channel's sample with noise, total and busy time
+(`mac_clk_mhz * 1000` ticks/ms when non-zero, else 320,000) and no RX/TX
+time; END_RESP, reports outside a running/aborting scan and frequencies
+outside the wiphy are ignored.
 `configure_antenna` / `set_antenna` preserve Linux ath11k's
 `cfg_{tx,rx}_chainmask`: an accepted `SET_WIPHY` pair rebuilds local
 HT/VHT/HE stream maps, programs `WMI_PDEV_PARAM_{TX,RX}_CHAIN_MASK` once on
 the live physical pdev, and is replayed before every later vdev creation or
-recovery start. `configure_rts_threshold` / `set_rts_threshold` retain
+recovery start. In `start` the pair is `__ath11k_set_antenna` with its result
+ignored, as `ath11k_mac_op_start` does: a TX-mask send failure warns and
+skips the RX mask, an RX failure warns, and the start continues. `configure_rts_threshold` / `set_rts_threshold` retain
 `WMI_VDEV_PARAM_RTS_THRESHOLD`, apply it to a live vdev, and make every
 sibling vdev worker converge to the new value. The native fragmentation
 threshold operation remains intentionally unsupported, matching Linux
@@ -1002,25 +1178,29 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   response / deauth parsers, Open-System auth, (re)association request
   (`ieee80211_send_assoc` element order), deauth, EAPOL ↔ 802.3.
 - WPA2-PSK: `narf_wireless::eapol::Supplicant` + HMAC-SHA1 MICs, M3 key
-  data AES-unwrapped (`iwlwifi::rekey::aes_key_unwrap`), the M3 RSN
-  element must equal the beacon's, GTK from the KDE; PTK then GTK via
-  `WMI_VDEV_INSTALL_KEY` (CCMP, pairwise / group flags) and
-  `WMI_PEER_AUTHORIZE`.
+  data AES-unwrapped (`narf_crypto::aes_kw`), the M3 RSN element must
+  equal the beacon's, GTK from the KDE; PTK then GTK via
+  `WMI_VDEV_INSTALL_KEY` (the negotiated cipher, pairwise / group flags)
+  and `WMI_PEER_AUTHORIZE`.
 - RX Block Ack (`mgmt_rx` ACTION → `pending.back_rx` →
   `run_deferred` → `process_back`, as `ieee80211_rx_h_action` → the
   interface work): BACK frames from our AP to us with the action's fixed
   fields present. ADDBA Request → `__ieee80211_start_rx_ba_session` with
   ath11k's `SUPPORTS_REORDERING_BUFFER` (no mac80211 reorder buffer and so
-  no session timer: the timeout is only echoed) and no HE: TID ≥ 8 or a
-  non-HT AP → 37 (`REQUEST_DECLINED`); policy ≠ 1 or window > 64 → 38
-  (`INVALID_QOS_PARAM`); window 0 → 64; the same dialog token on a valid
+  no session timer: the timeout is only echoed) and
+  `max_rx_aggregation_subframes = IEEE80211_MAX_AMPDU_BUF_HE`
+  (`mac::rx_ba_admit`): TID ≥ 8 or an AP with neither HT nor HE → 37
+  (`REQUEST_DECLINED`); `max_buf_size` = 256 for an HE AP (HE without HT,
+  i.e. 6 GHz, is admitted), else 64; policy ≠ 1 or window > `max_buf_size`
+  → 38 (`INVALID_QOS_PARAM`); window 0 → `max_buf_size`; the same dialog token on a valid
   session → 37 (the timeout compare needs a `tid_rx`); a new token stops
   the old session first; else `DataPort::ampdu_rx_start` =
   `ath11k_dp_rx_ampdu_start` (`ath11k_peer_rx_tid_setup`: REO UPDATE with
   window + SSN, `WMI_PEER_REORDER_QUEUE_SETUP`, `pn_type` WPA once the PTK
   is in) → 0. The ADDBA Response (`ieee80211_send_addba_resp`: A-MSDU
-  bit set, policy 1, no ADDBA Extension) goes out on WMI without a TX
-  status wait. DELBA from the originator → `__ieee80211_stop_rx_ba_session`
+  bit set, policy 1; to an HE AP with the ADDBA Extension element of
+  `ieee80211_add_addbaext`: No-Fragmentation, masked by the request's
+  non-zero extension octet) goes out on WMI without a TX status wait. DELBA from the originator → `__ieee80211_stop_rx_ba_session`
   → `ampdu_rx_stop` = `ath11k_dp_rx_ampdu_stop` (window 1; Linux's TID 0
   REO-update quirk kept), no answer; a DELBA for a TX session finds none
   (TX aggregation is the firmware's: `-EOPNOTSUPP`), ADDBA Responses are
@@ -1040,7 +1220,8 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   `ieee80211_pairwise_rekey`: no Extended Key ID, HW crypto,
   `AMPDU_AGGREGATION`, no `CAN_REPLACE_PTK0`): every RX BA session stopped
   with a DELBA, `ieee80211_flush_queues(false)`, `DISABLE_KEY` of the old
-  PTK (cipher NONE + PN config off), `SET_KEY` of the new (fragment flush,
+  PTK (cipher NONE with the deleted key's `key->keylen` and a zeroed key
+  array of it, as every DISABLE_KEY + PN config off), `SET_KEY` of the new (fragment flush,
   install, PN config = REO PN reset), management PNs restarted
   (`_ieee80211_set_tx_key`); a retransmitted 3/4 only gets its 4/4. A new
   GTK / IGTK in the 3/4 is installed; an unchanged one is not. A failure
@@ -1062,21 +1243,68 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   `step::EAPOL_GTK` detail `0x101..0x106` / `0x200` / `0x300` and
   deauthenticates with reason 1 (`wpa_sm_deauthenticate`,
   `LinkLoss::Supplicant`).
+- Michael MIC failures (`Mac::poll` → `michael_mic_failures`, wpa_supplicant
+  `wpa_supplicant_event_michael_mic_failure` without
+  `CONFIG_DELAYED_MIC_ERROR_REPORT`): each failure the DP reports for an
+  in-kernel supplicant association is sent to the AP as
+  `Supplicant::key_request(error, pairwise)` (Request | Error | Secure |
+  MIC, request counter); a second within 60 s of the last starts TKIP
+  countermeasures: the TXQ is flushed (wpa_supplicant's 10 ms wait for the
+  report), the link is deauthenticated with `WLAN_REASON_MICHAEL_MIC_FAILURE`
+  (step 296 `TKIP_COUNTERMEASURES`, detail 1 pairwise / 2 group), and a TKIP
+  join (pairwise or group) is refused for 60 s (`CONNECT_UNSUPPORTED` detail
+  5, `EBUSY`; wpa_supplicant ignores the BSSID and keeps `countermeasures`
+  for the same 60 s). The state survives the association.
 - RSN selection + 4-way (`mac/sec.rs`, wpa_supplicant
-  `wpa_supplicant_set_suites` / `wpa_gen_wpa_ie_rsn` / `wpa_sm_rx_eapol`):
+  `wpa_supplicant_ssid_bss_match` / `wpa_supplicant_set_suites` /
+  `wpa_gen_wpa_ie_rsn` / `wpa_sm_rx_eapol`):
   `SecurityConfig::Wpa2 { psk }` picks PSK-SHA256 (AKM 6) over PSK (2),
-  `Wpa3 { password }` picks SAE (8); CCMP-128 group + pairwise only. PMF
+  `Wpa3 { password }` picks SAE-EXT-KEY (24, only when the AP's RSNXE has
+  H2E: its Commits carry the AKM Suite Selector, the 4-way uses
+  descriptor version 0 with HMAC-SHA-256 MICs) over SAE (8). Ciphers are
+  ath11k's firmware set
+  (`ath11k_install_key`): the AP's group cipher (TKIP, CCMP-128/256,
+  GCMP-128/256) and its best pairwise cipher in `wpa_pick_pairwise_cipher`
+  order (CCMP-256, GCMP-256, CCMP, GCMP, TKIP); WEP and "use group" are
+  refused (detail 2). A PSK profile whose RSNE does not match (ciphers, AKM,
+  PMF) joins the WPA1 element instead (`Proto::Wpa`: our
+  `wpa_gen_wpa_ie_wpa` element in the Association Request and M2,
+  descriptor 254, the GTK from the WPA1 Group Key message after 4/4 and only
+  then `WMI_PEER_AUTHORIZE`); SAE never uses WPA1. The AP's RSNE and WPA
+  element are both kept for the 3/4 checks (an RSNE in a WPA1 3/4 that the
+  Beacon lacked is a downgrade, reason 17). A TKIP pairwise cipher limits the
+  connection to legacy as `ieee80211_determine_our_sta_mode` does ("WEP/TKIP
+  use, limiting to legacy"; refused on 6 GHz, detail 14), uses Key
+  Descriptor Version 1 (HMAC-MD5, RC4 Key Data) and leaves MFP off. Keys go
+  to `WMI_VDEV_INSTALL_KEY` with the negotiated cipher's WMI selector and
+  length; a TKIP PTK / GTK has its Michael keys swapped into driver order
+  first (wpa_supplicant "Supplicant: swap tx/rx Mic keys"; tx/rx MIC length
+  8). PMF
   policy = NetworkManager's: optional for PSK (our RSNE always has MFPC),
-  required for SAE (MFPC | MFPR); MFP is used when the AP has MFPC and
-  BIP-CMAC-128 (default or explicit), refused when the AP or SAE require
-  it and it is impossible (`step::CONNECT_UNSUPPORTED` detail 4). Our RSNE:
-  `rsn_supp_capab` (16 PTKSA replay counters when the BSS has a WMM
-  element, MFPC / MFPR) + PMKID count 0 + BIP-CMAC-128 when MFP. The
+  required for SAE (MFPC | MFPR); MFP is used when the AP has MFPC and a
+  BIP suite (`wpas_set_mgmt_group_cipher`: BIP-CMAC-128 when omitted, or
+  BIP-CMAC-256 / BIP-GMAC-128 / BIP-GMAC-256, all of which ath11k leaves
+  to software and `narf_crypto::bip` verifies), refused when the AP or SAE
+  require it and it is impossible (`step::CONNECT_UNSUPPORTED` detail 4).
+  Our RSNE: `rsn_supp_capab` (16 PTKSA replay counters when the BSS has a
+  WMM element, MFPC / MFPR) + PMKID count 0 + the negotiated BIP when MFP;
+  the IGTK length is that suite's (16 / 32). The
   4-way runs on `narf_wireless::eapol::Supplicant::rx_eapol` (AKM-aware
   PTK / MIC / descriptor version, RSNE / RSNXE checks with reason 17), then
   PTK, GTK (WMI) and IGTK (software). `sta->mfp` → `WMI_PEER_PMF` in
   PEER_ASSOC (`ath11k_peer_assoc_h_crypto`; the vdev-start PMF flag stays
   clear, as ath11k leaves `arg.pmf_enabled` unset for a STA).
+- SAE PMKSA caching (`sec::PmksaCache`, wpa_supplicant `pmksa_cache` +
+  `sme_send_authentication`): a completed SAE adds a PMKSA (AP, SSID,
+  SHA-256 of the password, AKM, PMK, PMKID; 43200 s
+  `dot11RSNAConfigPMKLifetime`, 32 entries, replaced per AP and network).
+  A later join with a matching, unexpired entry authenticates with Open
+  System, names the PMKID in our RSNE (Association Request and M2) and
+  runs the 4-way with the cached PMK. A rejected association drops the
+  entry and the join falls back to full SAE once (`sme_event_assoc_reject`
+  "PMKSA caching attempt rejected"); a failed 4-way drops it too
+  (`wpa_sm_aborted_cached`). PSK has no PMKSA cache (wpa_supplicant adds
+  none for a passphrase PMK).
 - WPA3-SAE (`mac/sae.rs`, wpa_supplicant `sme_send_authentication` /
   `sme_sae_auth` over mac80211 `ieee80211_auth` / `ieee80211_rx_mgmt_auth`):
   `SecurityConfig::Wpa3 { password }` to an AP with AKM 8 (WPA3-only or
@@ -1153,9 +1381,19 @@ singleton hysteresis or the moving low/high range before
   is copied to all WMI active/passive dwell fields and its burst duration;
   the timeout uses Linux ath11k's capped channel-rest plus per-channel event
   overhead computation.
-  The wiphy's 512-byte scan-IE limit is enforced before a caller's Probe
-  Request IEs are appended after mac80211-style capability IEs in the WMI
-  start-scan extra-IE array.
+  The wiphy's 512-byte scan-IE limit is enforced on the caller's Probe
+  Request IEs; the WMI start-scan extra-IE array (sent for passive scans
+  too, as `ath11k_mac_op_hw_scan` copies any non-empty `req->ie`) is built as
+  `ieee80211_build_preq_ies` builds `req->ie` for a
+  `SINGLE_SCAN_ON_ALL_BANDS` driver: one block per band of the requested
+  channels (2.4 / 5 / 6 GHz order) with Supported / Extended Supported
+  Rates, HT Capabilities (not 6 GHz), VHT Capabilities (only when a band
+  channel allows 80 MHz), unadjusted HE Capabilities (when a band channel
+  allows HE) and HE 6 GHz Band Capabilities with SM PS disabled (when a
+  6 GHz channel allows HE), each block re-splitting the caller's IEs at
+  mac80211's `before_extrates` / `before_ht` / `before_vht` / `before_he`
+  points, and the caller's remaining IEs last. No DS Parameter Set is sent:
+  the hardware-scan chandef has no channel.
   An infrastructure MBSSID transmitter mirrors each stable AP BSS-color
   update onto its live non-transmitting profile vdevs through their separate
   WMI workers, as mac80211's transmitting-BSS propagation does.
@@ -1205,16 +1443,40 @@ singleton hysteresis or the moving low/high range before
   16 match sets, 60 channels and two plans), advertises the corresponding
   wiphy limits plus `NL80211_FEATURE_ND_RANDOM_MAC_ADDR`, and translates the
   retained configuration into the WMI network-list-offload TLVs at WoW
-  entry. The stop form is sent before wake-event cleanup on failure and
-  resume. Linux also accepts up to 512 probe-request IE bytes for this
+  entry. As in `ath11k_vif_wow_set_wakeups`, a request the conversion
+  rejects skips NLO (no NLO command, no NLO_DETECTED) and the suspend
+  continues; the stop form is sent on failure cleanup and first on resume
+  whenever NLO was requested. Linux also accepts up to 512 probe-request IE bytes for this
   command although its NLO WMI layout cannot emit them; NARF retains and
   returns those bytes through `GET_WOWLAN` while preserving Linux's zero IE
   bitmap on the wire. The async system-PM hook flushes TX, clears stale WMI
-  state, programs triggers, ARP/NS offload, optional GTK offload, filter and
-  keepalive, enables WoW and waits for the HTC EP0
-  suspend completion before stopping shadow timers, disabling CE/DP service
-  and moving MHI to M3. Resume forces M0, enables CE/DP, waits for
-  `WMI_WOW_WAKEUP_HOST_EVENTID`, and removes temporary state. Without a WoW
+  state, and programs triggers, ARP/NS offload, optional GTK offload, filter
+  and keepalive on every vif; then, once for the radio
+  (`ath11k_wow_enable`, `Ath11kNetdev::arm_wowlan_radio`), it sends
+  `WMI_WOW_ENABLE_CMDID` and waits 3 s for the HTC EP0 suspend completion
+  (a NACK retries after 200 ms, at most three tries, then `-ETIMEDOUT`)
+  before stopping shadow timers, disabling CE/DP service and moving MHI to
+  M3. Every open vdev with a WoWLAN configuration is
+  armed whether or not it is associated (`ath11k_wow_set_wakeups` walks
+  every arvif; net-detect is for the unassociated station); a closed
+  interface has no vdev and is skipped, and with nothing to arm the cold
+  path below is taken (`__ieee80211_suspend` skips `drv_suspend` without
+  an open interface). Wake sources follow the WMI vdev type: a STA vdev
+  (station, P2P client, P2P device) gets disconnect (DEAUTH, DISASSOC,
+  BMISS, CSA), magic and NLO; an AP vdev (AP, GO) always gets DEAUTH,
+  DISASSOC, PROBE_REQ_WPS_IE, AUTH_REQ, ASSOC_REQ, HTT and RA_MATCH;
+  patterns apply to all; the events go out in ascending id order. ARP/NS
+  offload is sent for STA vdevs, GTK offload for an up STA vdev, the
+  keepalive only for STA vdevs with `WMI_TLV_SERVICE_STA_KEEP_ALIVE`.
+  Resume forces M0, enables CE/DP, sends one host wakeup for the radio
+  (`ath11k_wow_wakeup`) and waits for
+  `WMI_WOW_WAKEUP_HOST_EVENTID`, then on each armed vif (`ath11k_wow_op_resume` order) stops
+  NLO, clears the filter, disables ARP/NS + GTK offload and the keepalive;
+  wake events and patterns stay until the next suspend's cleanup. A failed
+  arming attempt (any WoW command, the EP0 suspend ACK, or the M3
+  transition) is undone and the suspend continues on the cold path below,
+  as cfg80211's `wiphy_suspend` does when `ath11k_wow_op_suspend` returns 1
+  (`cfg80211_leave_all` + `rdev_suspend(NULL)`). Without a WoW
   policy the station is disconnected/stopped, MHI powers down, and resume
   reconstructs firmware/CE/DP/WMI and the prior administrative vdev without
   silently reconnecting.
@@ -1228,7 +1490,7 @@ singleton hysteresis or the moving low/high range before
 - Physical `SET_WIPHY`: GET_WIPHY exposes current and available TX/RX chain
   masks plus the retained RTS threshold. A full TX/RX chain-mask pair is
   normalized by nl80211 (all ones means all available chains); the runtime
-  shares it between the four supported-family vdevs so the first active worker sends
+  shares it between the three supported-family vdevs so the first active worker sends
   the pdev WMI update while every MAC rebuilds its host capability maps. RTS
   updates are sent to each live vdev and retained for the initial
   `VDEV_CREATE` sequence and recovery. Fragment-threshold input below 256 is
@@ -1236,7 +1498,10 @@ singleton hysteresis or the moving low/high range before
 - Multiple BSSID / EMA AP: when
   `WMI_TLV_SERVICE_MBSS_PARAM_IN_VDEV_START_SUPPORT` is present, WCN6855
   advertises four MBSSID interfaces and an EMA profile periodicity of eight
-  through nested `NL80211_ATTR_MBSSID_CONFIG`. `START_AP` translates the
+  through nested `NL80211_ATTR_MBSSID_CONFIG`. Station and P2P vdevs, which
+  have no transmitting BSS, carry `WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP` in
+  VDEV_CREATE, or in VDEV_START when the service bit is set
+  (`ath11k_mac_setup_vdev_params_mbssid`). `START_AP` translates the
   transmitting or non-transmitting role into `WMI_HOST_VDEV_FLAGS_*` in
   `WMI_VDEV_START_REQUEST_CMDID`; a non-transmitting VDEV_UP additionally
   carries the transmitter BSSID, profile index and `1 << bssid_indicator`.
@@ -1341,8 +1606,8 @@ wrapped GTK checked both ways), and negatives (scan start timeout /
 failure / completion timeout, VDEV_START status / timeout, PEER_MAP
 timeout, auth denied / timeout + BSS unlink, assoc reject / timeout,
 peer-assoc-conf timeout, 4-way MIC failure / timeout / RSN mismatch,
-key install status / timeout, kickout, beacon loss, deauth RX, 11d new
-country).
+key install status / timeout, kickout (CQM only, no disconnect), beacon
+loss, deauth RX, 11d new country).
 
 ### 3.10 Peer REO queues + REO commands (`dp_peer.rs`, Linux `dp.c`, `dp_rx.c`, `dp_tx.c`, `hal_rx.c`)
 
@@ -1462,13 +1727,28 @@ step starts with `Rt::service()`:
    `core.drain_rx()` (HTC / WMI events queued, HTT queued);
 2. HTT T2H → `dp.htt_t2h_msg_handler` (version, PEER_MAP / UNMAP);
 3. every DP group with rings: `dp.service_srng(grp, 64)` (re-polled
-   while it uses the whole budget, ≤ 8 rounds), work on a group whose MSI
+   while it uses the whole budget, ≤ 8 rounds; a group still at full
+   budget stays NAPI-scheduled, as `ath11k_pcic_ext_grp_napi_poll` without
+   `napi_complete_done`: `DpIrq::reschedule_dp` makes it pending again so
+   the next pass polls it without an interrupt), work on a group whose MSI
    did not fire is counted (`dp_polled_without_irq`, the poll
-   fallback); RX MSDUs are classified (unicast not to us dropped,
-   multicast echo of our SA dropped, EAPOL → `eapol_rx` only to our
-   address or the PAE group address 01-80-C2-00-00-03 as
-   `ieee80211_frame_allowed` (`rx_dropped_eapol_da` otherwise), data →
-   `data_rx` only while authorized), `reo_status` → `dp.reo_status_handler`, TX
+   fallback); RX MSDUs are classified (the station found again as
+   `ath11k_dp_rx_h_find_peer`: `Dp::rx_find_peer` by a non-zero peer id,
+   else by the MPDU's addr2, so WBM `DESC_ADDR_ZERO` MSDUs are delivered;
+   as `ieee80211_accept_frame` / `__ieee80211_data_to_8023` (header fields
+   from `dp_ring::RxHdr`): a unicast addr1 not ours dropped, ToDS-only and
+   four-address frames without `use_4addr` dropped (a `use_4addr` station
+   takes a three-address frame not to its address only as EAPOL), a FromDS
+   group echo of our SA dropped, RFC 1042 SNAP kept for AARP / IPX; a
+   Protected MPDU the hardware did not decrypt dropped
+   (`ieee80211_rx_h_decrypt`, `rx_dropped_undecrypted`); EAPOL →
+   `eapol_rx` only to our address or the PAE group address
+   01-80-C2-00-00-03 as `ieee80211_frame_allowed` (`rx_dropped_eapol_da`
+   otherwise), whatever its protection; data → `data_rx` only while
+   authorized and, as `ieee80211_drop_unencrypted`, never unprotected and
+   undecrypted while the AP's PTK (unicast addr1) or a GTK is installed
+   (`rx_dropped_unencrypted`); an AP vdev applies the same gates with the
+   client's PTK and its own GTK), `reo_status` → `dp.reo_status_handler`, TX
    completions to the TX status (buffers freed in the DP);
 4. `dp.service_shadow_timers`, the 10 ms monitor-status reap timer
    (armed by `mon_status_default(true)`), `qmi.service()` on the MHI
@@ -1664,9 +1944,10 @@ NARF admits firmware slots 0, 1 and 2, claimed atomically, and each child has
 its own MAC address, `Mac` instance, WMI event queue, RX/TX rings, link/AP
 state and unique `WDEV` id. PDEV-wide `ath11k_mac_op_start`/`stop` runs only
 at the shared open-vdev refcount's zero-to-one/one-to-zero transitions.
-The physical wiphy also reports and enforces NARF's four-vdev interface
+The physical wiphy also reports and enforces NARF's three-vdev interface
 combination through `NL80211_ATTR_INTERFACE_COMBINATIONS`: at most two STA,
-at most four AP/P2P client/GO vdevs, one P2P Device, a total cap of four,
+at most three AP/P2P client/GO vdevs, one P2P Device, a total cap of three
+(Linux `combinations[1].max_interfaces = hw_params.num_vdevs`),
 up to two operating channels for the target's dual-station profile, matching
 infrastructure/AP beacon intervals (minimum GCD 100) and radar detection
 across every ath11k-supported channel width.
@@ -1676,7 +1957,10 @@ P2P remain-on-channel operation; a normal scan owns a cancellation-safe lease:
 dropping its generic-netlink future queues WMI scan-stop on the vdev worker,
 which releases the claim only after firmware is no longer using the fixed scan
 id. Terminal scan, ROC expiry/cancel, teardown, and firmware reconstruction
-also release their long-lived grants. Radar records its 30-minute NOP in the physical-radio table
+also release their long-lived grants. A ROC reports ready-on-channel at
+STARTED, then (`ath11k_mac_op_remain_on_channel`) waits up to 3 s for the
+SCAN FOREIGN_CHAN event at its frequency before its `duration` timer runs;
+without it the scan is stopped and the ROC fails with `-ETIMEDOUT`. Radar records its 30-minute NOP in the physical-radio table
 as well as the receiving MAC's wiphy state, so siblings and newly-created
 vdevs cannot select an overlapping DFS chandef even if the reporting vdev is
 deleted before expiry.
@@ -1706,9 +1990,8 @@ the stack's. When the carrier drops, the reason cfg80211 would report
 (`__cfg80211_disconnected`) goes to `nl80211::notify_disconnect(name,
 reason, from_ap)` (`Sinks::disconnected`, from `Mac::take_disconnect`): a
 Deauthentication / Disassociation from the AP → its reason code +
-  `NL80211_ATTR_DISCONNECTED_BY_AP`; beacon / connection loss, rejected CSA
-  (and kickout,
-see §8) → 4 (`WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY`,
+  `NL80211_ATTR_DISCONNECTED_BY_AP`; beacon / connection loss, a failed
+  AP probe, rejected CSA → 4 (`WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY`,
 `__ieee80211_disconnect`), locally generated; `disassociate` and the
 stop path → 3 (`DEAUTH_LEAVING`), locally generated. The reason
 attribute is omitted for 0, as `nl80211_send_disconnected`.
@@ -1769,10 +2052,19 @@ QCN9074, so the AP-class parts start the vdev at
 `assign_vif_chanctx` (not at station association), never enable
 idle or station power save, and the two DP fields come from
 `DpHwParams`. `MacConfig::wcn6855()` is `for_hw(Wcn6855Hw20, 2, true)`.
-`current_cc_support` is recorded but has no reader yet: NARF has no
-user regulatory hint or resume `ath11k_reg_set_cc` path, and the 11d
-new-country event only arrives on firmware with the 11d offload
-service. It returns every
+With `current_cc_support`, `Mac::new` sends WMI_SET_CURRENT_COUNTRY
+for `MacConfig::alpha2` from its first `poll`: `start_pci` sets it to the
+core's SMBIOS `new_alpha2` (`ath11k_mac_register`, mac.c:10672-10678,
+sent when `new_alpha2[0] != 0`), and `Mac::config()` hands a rebuilt MAC
+(recovery, cold resume) the current `ar->alpha2` — SMBIOS or 11d-learned
+— when both bytes are set (`ath11k_mac_op_reconfig_complete`,
+`ath11k_core_resume_default`). Only the radio's root MAC (vdev slot 0;
+every MAC of a multi-pdev part) sends it, and the same holds for the
+pdev-wide 11D_NEW_COUNTRY every vdev MAC receives (`ath11k_update_11d`
+sends once per radio); a virtual vdev only records `ar->alpha2`. A
+firmware that refuses the country (the 21ME does) answers with a failed-status REG event, which
+only warns. NARF has no user regulatory hint path; Linux's needs
+`CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS`, off by default. It returns every
 registered MAC. Failures latch their layer's step; the runtime is
 returned unregistered and kept alive by the caller (`AHB_RUNTIME`),
 since the firmware owns the core's memory until teardown.
@@ -1823,7 +2115,7 @@ restart; detail 1, 3 caps).
 `ath11k_core_post_reconfigure_recovery`):
 
 1. Detection, in `Rt::service` from `QmiFw::service`: MHI EE_RDDM /
-   SYS_ERROR (`FwNotice::Reset`), SERVER_EXIT, FW_INIT_DONE / FW_READY
+   SYS_ERROR without an RDDM image (`FwNotice::Reset`), SERVER_EXIT, FW_INIT_DONE / FW_READY
    while registered (`Restart`). `Rt::fw_notify`: a reset passes
    `ath11k_core_reset`'s gate first (`fail_cont_count` ≥ 5, or ≥ 3 inside
    `reset_fail_timeout` (20 s) → declined, RECOVERY_LIMIT); then
@@ -1879,8 +2171,26 @@ restart; detail 1, 3 caps).
    discarded, as in mac80211 restart. A shared PCI radio waits until every
    live vdev has finished this pass before `reconfig_complete`
    (`fail_cont_count` = 0, queues woken, `diag::note_wifi_recovered`) then
-   follows. Only a pre-key in-kernel handshake lacks retained key state and
+   follows. A pre-key in-kernel handshake lacks retained key state and
    performs the existing directed scan + `associate` retry.
+   After `reconfig_complete`, every rebuilt MAC runs
+   `Mac::hw_restart_disconnect` (`ath11k_mac_op_reconfig_complete`
+   mac.c:9284-9289 → `ieee80211_hw_restart_disconnect` →
+   `ieee80211_sta_restart` → `ieee80211_sta_connection_lost(
+   WLAN_REASON_UNSPECIFIED, tx = true)`): on a `support_fw_mac_sequence`
+   part (`MacConfig::support_fw_mac_sequence`; WCN6855 hw2.0/2.1 and every
+   client chip, core.c:571) the firmware owns the 802.11 sequence number
+   and TX PN and restarted both, so the AP would drop the replayed
+   station's frames as duplicates/replays. Every up station vif is
+   therefore disconnected: a Deauthentication with reason 1 on the
+   replayed vdev, the normal teardown, carrier off and a locally generated
+   DEAUTHENTICATE + DISCONNECT (`Ath11kNetdev::restart_disconnect`). An
+   in-kernel (autoconnect) association is retried by the directed scan +
+   `associate` path; an nl80211 association is left to its supplicant.
+   AP vifs and the AP-class parts (`support_fw_mac_sequence = false`) keep
+   the replayed state. The contract for both builds is documented on
+   `Shared::recover_device`: recover the device, rebuild + replay each MAC,
+   one `reconfig_complete` per radio, then `hw_restart_disconnect` per MAC.
    Three native CE/HTC/WMI regressions keep a real WPA2 station and a sibling
    legacy5GHz AP across reset, check both actual replayed channel contexts and
    the two-channel admission limit, fail the sibling's native VDEV_START, and
@@ -1907,7 +2217,8 @@ the TX ring to TCL (802.11 + TCL descriptor goldens, BE and EF), RX to
 the RX ring and the stack as Ethernet II, multicast-echo drop, the poll
 fallback with every DP interrupt lost, unauthorized RX drop, disconnect
 (carrier off, deauth, HTT unmap clears the data state, TX refused),
-kickout link loss through the runtime loop, PEER_MAP timeout, DP
+kickout as a CQM-only event and beacon-loss link loss through the runtime
+loop, PEER_MAP timeout, DP
 unsupported / DP alloc / HTT version timeout / SRING_SETUP send
 failures (latched step, firmware stopped, unwound), missing caps, the
 `tx_hdr` goldens (non-QoS, QoS, DSCP table, IPv6, EAPOL, port control, the shared management / non-QoS sequence counter over the device,
@@ -1916,8 +2227,12 @@ bridge tunnel, 802.3 length frames), and the autoconnect parameters
 choice, a directed-scan connect on the fake device). Recovery: transport
 servicing on IRQ / poll; crash → recover → reconnected on the composed
 fake (RDDM while connected with WPA2: power cycle of the device model,
-the bring-up HTT sequence again, the same ring ids, carrier off → on,
-4-way again, data on the new TCL ring, panel counters); CRASH_FLUSH
+the bring-up HTT sequence again, the same ring ids, PTK + GTK replayed,
+then the `support_fw_mac_sequence` Deauthentication reason 1, carrier
+off → on, 4-way again, data on the new TCL ring, panel counters); the
+same crash without `support_fw_mac_sequence` keeps the replayed
+association (no DISCONNECT, no new handshake); an nl80211 station is
+disconnected and not reassociated in-kernel; CRASH_FLUSH
 semantics + a SERVER_EXIT recovery without power cycle (queues stopped
 then woken); firmware / restart failures (latched, dead, control
 operations refused) and the reset gate.
@@ -2313,7 +2628,7 @@ from physical RF, board, firmware and userspace interoperability acceptance.
 
 | Profile | Implemented reachable software | Remaining or inapplicable scope |
 |---|---|---|
-| WCN6855 HW2.0/HW2.1 | Native dynamic-window PCI/MHI/QMI/CE/HTC/WMI/DP; advertised-band legacy/HT/VHT/HE station/AP/P2P, security/keys/PMF, four-vdev/two-channel ownership, scan/ROC, recovery and PS/WoW/cold suspend; firmware power readback and retained recovery channel reservations | Native composed fixtures (Open/WPA2 actual DHCP, HE connection and recovery with an unscheduled old waiter) use lazy heap construction, explicit non-inlined poll boundaries and separate transient core/Rt fixture construction so they fit the64KiB boot stack; the retained production recovery future also has its own heap/poll boundary. DT board-variant and `memory-region` fixed-memory discovery are implemented (`board::dt_facts`, `wlfw::assign_fixed_target_mem`). Per-dialog TWT control and radar-detector diagnostics are implemented as the Linux debugfs-equivalent `Mac`/`Shared` APIs (`mac/diag.rs`; no nl80211 surface exists in Linux either). Non-contiguous RATEMASK programming and spectral diagnostics are inapplicable: Linux refuses the former with `-EINVAL` and initialises spectral only when `hw_params.spectral.fft_sz != 0`, which is false for every admitted profile (`hw::HwRev::spectral`, `hw::spectral_supported`; `group_pn_tests.rs::smoke_ath11k_spectral_inapplicable_on_admitted_pci`). |
+| WCN6855 HW2.0/HW2.1 | Native dynamic-window PCI/MHI/QMI/CE/HTC/WMI/DP; advertised-band legacy/HT/VHT/HE station/AP/P2P, security/keys/PMF, three-vdev/two-channel ownership, scan/ROC, recovery and PS/WoW/cold suspend; firmware power readback and retained recovery channel reservations | Native composed fixtures (Open/WPA2 actual DHCP, HE connection and recovery with an unscheduled old waiter) use lazy heap construction, explicit non-inlined poll boundaries and separate transient core/Rt fixture construction so they fit the64KiB boot stack; the retained production recovery future also has its own heap/poll boundary. DT board-variant and `memory-region` fixed-memory discovery are implemented (`board::dt_facts`, `wlfw::assign_fixed_target_mem`). Per-dialog TWT control and radar-detector diagnostics are implemented as the Linux debugfs-equivalent `Mac`/`Shared` APIs (`mac/diag.rs`; no nl80211 surface exists in Linux either). Non-contiguous RATEMASK programming and spectral diagnostics are inapplicable: Linux refuses the former with `-EINVAL` and initialises spectral only when `hw_params.spectral.fft_sz != 0`, which is false for every admitted profile (`hw::HwRev::spectral`, `hw::spectral_supported`; `group_pn_tests.rs::smoke_ath11k_spectral_inapplicable_on_admitted_pci`). |
 | QCA6390 HW2.0 | Independent IPQ8074 RX descriptor/DP profile and core dispatch, shared supported MAC/runtime capabilities, native normal/error/coalescing/fragment ownership and composed station/recovery path | The same explicit optional/control and architecture gaps above apply only when target services advertise them. Six-GHz/HE160/80+80/extended security are admitted only from actual band, peer and firmware capabilities, not inferred from WCN6855. |
 | QCN9074 | `qcn9074_regs`, static CE/UMAC BAR windows (`NativeIo` routing + `ath11k_pci_select_static_window` after MHI start), `CoreConfig` (1 radio, 8 vdevs, 128 peers) and multi-pdev `DpHwParams` (rxdma1, peer-map v2, full monitor flag); passes `validate_runtime_profile`; per-pdev rings + SRING_SETUP, `ath11k_init_wmi_config_ipq8074` init_cmd with band-to-mac (`multi_pdev_tests.rs`); composed PCI startup smoke on pdev 0 (`smoke_ath11k_qcn9074_pci_startup`, probe admits) | The RX service pass, the mac layer and WMI routing are per-pdev (one MAC + netdev per allocated pdev, commands on that pdev's WMI endpoint; `MacConfig::for_hw` + `DeviceCaps::from_events_for`). Monitor mode (incl. `full_monitor_mode`) is implemented and advertised (§3 "Monitor receive"; fixture smokes `dp_mon_tests.rs` + `smoke_ath11k_mac_monitor_vdev_sequence`). Remaining: nothing run on hardware. |
 | Other Linux ath11k SoC/AHB profiles (IPQ8074, IPQ6018, IPQ5018, WCN6750) | Qualcomm SoC platform layer (`drivers/soc/qcom`, `narf-drivers-qcom-soc`): DT platform devices and remoteproc resource resolution, SCM over SMCCC (PAS init/mem-setup/auth-and-reset/shutdown), MDT/MBN split loader, SMEM v11/v12, TCSR mutex, SMP2P, APCS/IPCC kicks, GCC reset/branch tables, Q6 WCSS host-reset start/stop (IPQ) and PAS WPSS start/stop (WCN6750). ath11k AHB glue (§3.12, `ahb.rs`): `ath11k_ahb_of_match`, the four AHB `hw_params` entries (CE/target-CE/service maps, QMI instance ids, ring masks, `ipq8074_regs`/`ipq5018_regs`/`wcn6750_regs`, CE remap/IE addresses, BDF address, firmware dir), the 52 named IRQs with CE and DP-group mapping, WCN6750 static windows and hybrid MSI resources, MSA/CE `memory-region`s, `qcom,rproc` resolution and boot through the matching loader; fixture-tested only (`ahb_tests.rs`, `drivers/soc/qcom/src/tests.rs`) | Admitted into the `HwRev`-keyed tables (§2.2, §3.12) and implemented in software, fixture/QEMU-tested only (nothing run on silicon): GLINK-SMEM + QRTR over GLINK, DT interrupt delivery, WLFW AHB paths, the AHB HIF, the bus DT driver match (`ath11k_ahb`), the production bring-up `ahb_live::LiveAhb` (MMIO mapping, live `Q6Wcss` / `PasRproc` boot with SMEM/SMP2P, GlinkSmem + GlinkQrtr, WLFW task handing a ready core to `runtime::start_ahb`), multi-pdev DP (rxdma1 rings, per-pdev SRING_SETUP, peer-map v2) and WMI (`init_cmd` with `ath11k_init_wmi_config_ipq8074`, per-pdev WMI endpoints), and the AHB netdevs (`runtime::start_ahb` + `iface::register_ahb`: one MAC + netdev per allocated pdev on its own vdev slot, as `start_pci`; fixture-tested in `ahb_netdev_tests.rs`, incl. two-radio IPQ6018), and post-boot SMP2P crash monitoring / recovery (crash-monitor task, remote restart, shared runtime rebuild; the crash-restart fixture's WLFW leg completes through FW_READY against the fake WLFW server — IPQ6018 flavor with the fixture DT's HOST_DDR `memory-region` and the BDF window). The path after WLFW FW_READY has a GLINK fixture (fake WLFW server in `ahb_live_tests.rs`: WCN6750 FW_READY + DEVICE_INFO BAR mapping through the real bring-up, IPQ6018 FW_READY incl. cold-boot calibration) and core start past `firmware_start` runs against the CE/HTC/WMI target fake: WCN6750 through `LiveAhb` (`smoke_ath11k_ahb_live_wcn6750_core_start_ce_fake` + two tampered-target cases) and IPQ6018 on its own service map with WMI_CONTROL_MAC1 on CE7, two DBS radios (firmware pdev ids 1/2), the multi-pdev INIT, READY extra MACs, both pdevs' SRING_SETUP and then `start_ahb` registering one netdev per radio (`smoke_ath11k_ahb_ipq6018_core_start_ce_fake`; retained WLFW-to-core composition and refused-WMI teardown are covered by `smoke_ath11k_ahb_live_ipq6018_core_start_ce_fake` and `smoke_ath11k_ahb_live_ipq6018_ce_fake_refuse_wmi`). IPQ8074 on its own service map with WMI_CONTROL_MAC1 on CE7 and WMI_CONTROL_MAC2 on CE9, three DBS_SBS radios (firmware pdev ids 1/2/3), the multi-pdev INIT, READY extra MACs, all three pdevs' SRING_SETUP and then `start_ahb` registering one netdev per radio (`smoke_ath11k_ahb_ipq8074_core_start_ce_fake`; a direct core) and IPQ5018 on its own service map with WMI_CONTROL only (no per-pdev WMI pipes), one radio (`max_radios = 1`) carrying the READY primary MAC, its SRING_SETUP and then `start_ahb` registering one netdev (`smoke_ath11k_ahb_ipq5018_core_start_ce_fake`; a direct core). Neither has an end-to-end `LiveAhb` run past `firmware_start`. IPQ8074/IPQ6018: monitor mode is implemented and advertised (§3 "Monitor receive"; fixture-only); IPQ5018: no monitor (`supports_monitor = false`); AHB netdevs have no system PM and no virtual interfaces. IPQ8074: mainline has no WCSS DT node and no `GCC_WCSSAON_RESET`. IPQ5018: no upstream `ipq5018` WCSS remoteproc binding. WCN6750: the PAS proxy power is wired (§3.12): `LiveAhb` sends load-state and the `cx` / `mx` (highest corner) / `xo` proxy votes around `PasRproc` start, releases them on `handover` or at stop, from the DT RSC / cmd-db / AOSS nodes (`platform::pas_power`), fixture-tested against passive fakes only; RPMh sleep/wake votes are not cast (ACTIVE_ONLY). |
@@ -2331,7 +2646,7 @@ RF acceptance must come from real platform inputs, never this inventory.
 
 - Per-family software completion: QCA6390 has Linux
   `rx_desc.h::hal_rx_desc_ipq8074`, native HAL accessors and DP parameters,
-  four-vdev firmware/host capacity and production core dispatch, with
+  three-vdev (`2 + 1`) firmware/host capacity and production core dispatch, with
   normal/error/coalescing/CCMP fragment fixtures and a composed production
   startup/station fixture. QCN9074 passes
   the runtime-profile check (register map, static windows, core/DP
@@ -2370,7 +2685,8 @@ RF acceptance must come from real platform inputs, never this inventory.
   (`narf_firmware_smbios::boot_table`, found by the `dmi-scan`
   `Stage::Core` initcall before `pci-probe-all`) with Linux's rules:
   type 0xF8, `hdr->length == 9` exactly, cc flag ISO/WW sets
-  `new_alpha2` per structure (decoded, not yet applied), `bdf_enabled`,
+  `new_alpha2` per structure (applied at registration, see §3.9),
+  `bdf_enabled`,
   first string starts `BDF_`, the first `min(strlen, 32)` bytes are
   printable ASCII, `strscpy` into 32 bytes (an over-long suffix is kept
   truncated to 31, as Linux leaves it), first structure that sets a
@@ -2416,8 +2732,9 @@ RF acceptance must come from real platform inputs, never this inventory.
   the station/AP contract, and NARF deliberately boots only
   `ATH11K_FIRMWARE_MODE_NORMAL` (as `ath11k_pci_probe` does by default);
   a factory-test port would need an nl80211 TESTMODE surface in the shared
-  wireless crate first. During the first bring-up a
-  SERVER_EXIT still ends the handshake (Linux waits for the server).
+  wireless crate first. A SERVER_EXIT during the first bring-up waits for
+  the server to return, as Linux's event work does (bounded like every
+  handshake wait: no return within 30 s is SERVER_TIMEOUT).
 - Late QMI events (decided): after REGISTERED, FW_READY takes the restart
   path like FW_INIT_DONE (Linux re-runs `ath11k_core_qmi_firmware_ready`
   directly, over live rings); handshake events that arrive with no
@@ -2436,10 +2753,16 @@ RF acceptance must come from real platform inputs, never this inventory.
   setup and a missing shadow slot; CE interrupts are not masked in the
   handler (MSI is edge; Linux's `disable_irq_nosync` → tasklet →
   `enable_irq` becomes pending bits + task wake); the RX replenish
-  retry is 50 ms (Linux: 50 jiffies). Register reads ≥ `0xFE0` after
-  `DEVICE_INIT_DONE` would need `mhi_device_get_sync` on Linux
-  (`ath11k_pci_bus_wake_up`); HAL/CE only touch such registers during
-  ring setup, before that flag, and the shadow registers are below it.
+  retry is 50 ms (Linux: 50 jiffies). Register accesses ≥ `0xFE0` after
+  `DEVICE_INIT_DONE` wake the device as Linux's `ath11k_pci_bus_wake_up`
+  does (§3 `pci::Bar0Io`) — the REO destination ring setup after service
+  ready is the bring-up case; the shadow registers the hot path writes are
+  below 0xFE0. Deliberate difference: the accessor is synchronous and cannot
+  run the MHI event worker, so in host M2 it waits (≤ `timeout_ms`, 1 ms
+  steps) for the device's own `MHISTATUS` to read M0 rather than for the
+  host `pm_state`, which the controller's next service pass updates; in
+  DISABLE / POR / M3 (no runtime PM in NARF) the wakeup fails at once with
+  `-EIO` where Linux would time out.
 - CE ↔ HTC wiring (decided, `core.rs`): RX by the pipe's `recv_cb`
   (HTC handler for CE1/CE2, HTT T2H straight from CE5); TX on the
   endpoint's `ul_pipe` with `transfer_id = eid`, credits reverted when
@@ -2449,9 +2772,12 @@ RF acceptance must come from real platform inputs, never this inventory.
   same sequence.
 - Core deviations from Linux (deliberate, documented in `core.rs`): a
   WMI connect failure fails at once (Linux only warns and then times out
-  on service ready); a SERVICE_READY / EXT / EXT2 / READY decode failure
-  fails at once (Linux warns and either waits out the 5 s or — EXT
-  failing with EXT2 still arriving — goes on without the ext caps);
+  on service ready; following it needs per-pdev holes in the WMI endpoint
+  list); an EXT / EXT2 / READY decode failure fails at once (Linux warns and
+  either waits out the 5 s or — EXT failing with EXT2 still arriving — goes
+  on without the ext caps, which NARF's runtime requires). As Linux, a
+  SERVICE_READY decode failure only warns: bring-up goes on without its caps
+  / services;
   `wmi_cmd_wait` / event queues are NARF API, Linux uses per-event
   completions.
 - MHI crash policy: NARF allocates ath11k's 4.125 MiB RDDM BHIe RX table
@@ -2463,7 +2789,10 @@ After collection, the snapshot moves from the MHI controller to the physical
 radio's `Shared::take_firmware_crash_dump()` retrieval slot, so reset cannot
 invalidate a diagnostic consumer's owned payload.
 A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
-  ignores an unregistered device).
+  ignores an unregistered device) — after `mhi_sync_power_up`'s full
+  timeout, as Linux (SYS_ERR_DETECT is not `MHI_PM_FATAL_ERROR`), and like
+  every non-mission-mode end of it with `-ETIMEDOUT` (the first failure's
+  step and errno stay in `MhiController::failure`).
 - Core after bring-up: `ATH11K_FLAG_*` crypto / raw mode are not modelled (HW
   crypto, native-wifi encap / decap as in the INIT resource config).
 - Recovery deviations from Linux (deliberate): `reset_count` /
@@ -2494,9 +2823,11 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   makes Linux's `PTR_ALIGN` a no-op, and slack would double every
   power-of-two ring); RX is delivered as Ethernet II, not rebuilt
   802.11 (native-wifi → DA / SA / SNAP type; Ethernet-II passthrough;
-  802.3 + SNAP → Ethernet II; raw → `ath11k_dp_rx_h_undecap_raw` then
-  802.11 → 802.3 for unicast, a decrypted group raw MPDU (Linux keeps its
-  IV for mac80211) dropped); MPDUs with FCS,
+  802.3 + SNAP → Ethernet II; raw → `ath11k_dp_rx_h_undecap_raw`
+  (FCS / MIC / ICV and, for TKIP without More Fragments, the
+  hardware-verified Michael MIC stripped; a unicast IV stripped) then
+  802.11 → 802.3; a decrypted group raw MPDU keeps its IV for the group PN
+  check below, which then removes it); MPDUs with FCS,
   TKIP-MIC or decrypt errors are dropped in the DP; each locally detected
   TKIP-MIC error retains its peer/key identity and is multicast as
   NL80211_CMD_MICHAEL_MIC_FAILURE, as mac80211 reports it to userspace
@@ -2506,7 +2837,8 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   group key) and `ath11k_dp_rx_h_mpdu` sets no `RX_FLAG_PN_VALIDATED` for a
   decrypted group-addressed first MSDU, so `ieee80211_rx_h_decrypt` owns
   it. `DpRing::h_mpdu` reads the IV from `hdr_status` (the bytes Linux's
-  `ath11k_dp_rx_h_undecap_{nwifi,eth}` copy into the rebuilt header),
+  `ath11k_dp_rx_h_undecap_{nwifi,eth}` copy into the rebuilt header; a raw
+  MPDU's own header and IV),
   selects the GTK by Key ID and drops a PN/TSC not above the key's per-TID
   counter (`rx_group_replay`; CCMP/GCMP `memcmp <= 0`, TKIP's zero-RSC
   first-frame exception; IEEE 802.11-2020 12.5.3.4.4). Group-key install /
@@ -2521,7 +2853,8 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   ..)` returns id 0, which `ath11k_dp_process_rx` skips as invalid: the
   first reassembled MPDU would be lost); a pairwise TKIP fragment set is
   verified with its retained RX Michael direction before reinjection, and an
-  invalid or unkeyed set is dropped; the pairwise-key fragment flush
+  invalid or unkeyed set is dropped and reported as a pairwise Michael MIC
+  failure (Linux's `RX_FLAG_MMIC_ERROR` hand-off); the pairwise-key fragment flush
   (`ath11k_peer_frags_flush`) is a
   queued sync op applied at the install command's runtime lock;
   monitor-status buffers feed the peer RSSI / duration statistics (the
@@ -2646,7 +2979,8 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   (`Mac::ext_add_key` → the same `install_key` / PTK replacement path
   the in-kernel supplicant and PTK rekey use, all BIP suites kept in host
   software while WMI installs data ciphers TKIP, CCMP-128/256, and
-  GCMP-128/256, KRACK re-installs ignored), DEL_KEY, and the port opens on
+  GCMP-128/256, KRACK re-installs ignored; both builds advertise exactly
+  ath11k's `cipher_suites[]`, `mac::CIPHER_SUITES`), DEL_KEY, and the port opens on
   SET_STATION AUTHORIZED (`Mac::ext_set_authorized`); the in-kernel
   supplicant and its group / PTK rekey never run for such an
   association. These calls arrive in the netlink syscall, which cannot
@@ -2777,8 +3111,10 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   implemented for trusted beacons and robust
   Spectrum-Management actions, while public unprotected extended CSA only
   takes effect after its matching beacon.
-  Kickout is treated as
-  link loss (Linux reports low-ack to userspace); deauth reason after a
+  A firmware kickout of the AP is reported as a CQM packet-loss event and
+  the station stays associated, as Linux's `ieee80211_report_low_ack`; the
+  module build has no CQM surface yet, so there it is not reported; deauth
+  reason after a
   4-way timeout is 3, after a failed message 3/4 1 (17 for an RSNE / RSNXE
   mismatch); the 11d "fin" path and the
   6 GHz LPI re-handling follow Linux but are untested on hardware.

@@ -57,6 +57,23 @@ use sec::{Credential, MfpRx, MfpState, RsnPlan};
 /// `WMI_FIXED_RATE_NONE` clears a VDEV or peer fixed-rate override.
 const WMI_FIXED_RATE_NONE: u32 = 0xffff;
 
+/// The wiphy's cipher suites, exactly ath11k's `cipher_suites[]` in its
+/// order (mac.c `__ath11k_mac_register`): the five firmware data ciphers
+/// ([`firmware_key_cipher`]) and the four BIP suites ath11k leaves to
+/// mac80211's software (`ath11k_mac_op_set_key` returns 1). Both the
+/// built-in netdev and the module's REGISTER_WIPHY advertise this list.
+pub(crate) const CIPHER_SUITES: [u32; 9] = [
+    CIPHER_SUITE_TKIP,
+    CIPHER_SUITE_CCMP,
+    narf_wireless::CIPHER_SUITE_AES_CMAC,
+    narf_wireless::CIPHER_SUITE_BIP_CMAC_256,
+    narf_wireless::CIPHER_SUITE_BIP_GMAC_128,
+    narf_wireless::CIPHER_SUITE_BIP_GMAC_256,
+    CIPHER_SUITE_GCMP,
+    CIPHER_SUITE_GCMP_256,
+    CIPHER_SUITE_CCMP_256,
+];
+
 /// Map the cfg80211 suite selector to the firmware key command.  CCMP-128
 /// and CCMP-256 share WMI's AES-CCM selector; likewise the two GCMP key
 /// sizes share AES-GCM.  The data-path descriptor uses the original key
@@ -225,6 +242,16 @@ pub trait DataPort {
     ) -> impl Future<Output = ()> + Send {
         core::future::ready(())
     }
+    /// The Michael MIC failures the DP detected on this port's vdev since
+    /// the last call (`ieee80211_rx_h_michael_mic_verify` →
+    /// `mac80211_ev_michael_mic_failure`): `(transmitter, group)`. The
+    /// in-kernel supplicant consumes them for its MIC failure reports and
+    /// TKIP countermeasures; with an external supplicant they are left for
+    /// the nl80211 `MICHAEL_MIC_FAILURE` event. A default empty answer keeps
+    /// pure codec ports independent of the live DP.
+    fn take_mic_failures(&self) -> impl Future<Output = Vec<([u8; 6], bool)>> + Send {
+        core::future::ready(Vec::new())
+    }
     /// Supply or clear the eight-byte receive Michael direction of a
     /// pairwise TKIP key. WCN6855 decrypts TKIP itself, but its fragmented
     /// receive path leaves the one MSDU-level Michael MIC for host
@@ -240,6 +267,20 @@ pub trait DataPort {
     }
     /// Transmit an 802.3 frame (EAPOL; the DP encapsulates it).
     fn send_eth(&self, frame: &[u8]) -> impl Future<Output = Result<(), i32>> + Send;
+    /// The in-kernel supplicant's EAPOL transmit: wpa_supplicant
+    /// `wpa_ether_send` → `nl80211_tx_control_port` →
+    /// `ieee80211_tx_control_port`, with `no_encrypt` =
+    /// `NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT` →
+    /// `IEEE80211_TX_INTFL_DONT_ENCRYPT`: the frame never takes a key that
+    /// is installed after it was queued. Ports without a data path (pure
+    /// codec tests) ignore the flag.
+    fn send_eapol(
+        &self,
+        frame: &[u8],
+        _no_encrypt: bool,
+    ) -> impl Future<Output = Result<(), i32>> + Send {
+        self.send_eth(frame)
+    }
     /// `ieee80211_mgd_probe_ap`: transmit a directed Null / QoS Null
     /// frame and wait for its requested TX status. An ACK proves the AP
     /// is still reachable after a beacon-miss indication.
@@ -307,6 +348,9 @@ pub mod step {
     pub const VDEV_CREATE: u32 = 156;
     pub const VDEV_PARAM: u32 = 157;
     pub const STA_PS: u32 = 158;
+    /// A REG_CHAN_LIST event `ath11k_reg_handle_chan_list` sends to its
+    /// `WARN_ON` fallback. detail: 0x100|phy_id = no pdev for the phy,
+    /// 0x200 = rules did not build. A failed status only warns.
     pub const REG_EVENT: u32 = 159;
     pub const SCAN_BUSY: u32 = 160;
     pub const SCAN_START_CMD: u32 = 161;
@@ -341,7 +385,6 @@ pub mod step {
     pub const KEY_INSTALL_TIMEOUT: u32 = 190;
     pub const KEY_INSTALL_STATUS: u32 = 191;
     pub const PEER_AUTHORIZE: u32 = 192;
-    pub const LINK_KICKOUT: u32 = 193;
     pub const LINK_BEACON_LOSS: u32 = 194;
     pub const LINK_DEAUTH_RX: u32 = 195;
     pub const VDEV_STOP_TIMEOUT: u32 = 196;
@@ -372,6 +415,12 @@ pub mod step {
     /// TX, 3 old-key DISABLE, 4 new PTK install, 5 GTK, 6 IGTK):
     /// deauthenticated with `WLAN_REASON_UNSPECIFIED`.
     pub const PTK_REKEY: u32 = 277;
+    /// TKIP countermeasures (`wpa_supplicant_event_michael_mic_failure`):
+    /// a second Michael MIC failure within 60 s deauthenticated with
+    /// `WLAN_REASON_MICHAEL_MIC_FAILURE` (detail 1 pairwise, 2 group), or a
+    /// TKIP join was refused while they last (`CONNECT_UNSUPPORTED` detail
+    /// `sec::refuse::TKIP_COUNTERMEASURES`).
+    pub const TKIP_COUNTERMEASURES: u32 = 296;
     /// GTK low-power-offload setup, enable, disable, or firmware status
     /// handling failed (details: 1 enable, 2 status request, 3 disable).
     pub const GTK_REKEY_OFFLOAD: u32 = 279;
@@ -493,6 +542,38 @@ fn fail<T>(step: u32, detail: u32, errno: i32, what: &str) -> Result<T, MacError
     Err(e)
 }
 
+/// `ath11k_reg_chan_list_event`'s failure path for a refused REG event
+/// (`ath11k_reg_handle_chan_list` → `-EINVAL`, wmi.c:7262-7266). A
+/// failed status is the firmware rejecting a requested country — the
+/// expected answer to SET_CURRENT_COUNTRY on boards whose BDF pins the
+/// regdomain (the 21ME logs it on every Linux boot) — so it is only
+/// `ath11k_warn`ed (reg.c:886-892): it must not take the first-wins
+/// Wi-Fi diag latch (`ath11k.ko: wifi FAILED`) and hide a later real
+/// failure. The other refusals are Linux's `WARN_ON(1)` fallback
+/// (reg.c:983-994) and stay latched errors.
+fn reg_chan_list_failed(e: super::mac_reg::RegError, what: &str) {
+    use super::mac_reg::RegError;
+    let detail = match e {
+        RegError::Status(_) => {
+            use core::fmt::Write as _;
+            let mut c = crate::ath11k::platform::Console;
+            let _ = writeln!(
+                c,
+                "  ath11k: Failed to set the requested Country regulatory setting"
+            );
+            let _ = writeln!(
+                c,
+                "  ath11k: failed to process regulatory info -{}",
+                errno::EINVAL
+            );
+            return;
+        }
+        RegError::BadPhy(p) => 0x100 | p,
+        RegError::Build => 0x200,
+    };
+    MacError::new(step::REG_EVENT, detail, errno::EINVAL).report(what);
+}
+
 // ── Device description ──────────────────────────────────────────────
 
 /// What the mac layer needs from SERVICE_READY / _EXT / READY.
@@ -601,6 +682,18 @@ pub struct MacConfig {
     /// `hw_params.supports_monitor` (IPQ8074, IPQ6018, QCN9074): Linux
     /// removes `NL80211_IFTYPE_MONITOR` from the wiphy otherwise.
     pub supports_monitor: bool,
+    /// The country [`Mac::new`] applies with WMI_SET_CURRENT_COUNTRY
+    /// (`ath11k_reg_set_cc`): `ab->new_alpha2` (SMBIOS) at
+    /// `ath11k_mac_register`; on a recovery / cold-resume rebuild the old
+    /// MAC's `ar->alpha2` ([`Mac::config`]). `None` = nothing to send.
+    pub alpha2: Option<[u8; 2]>,
+    /// `hw_params.support_fw_mac_sequence` (core.c, `true` for QCA6390,
+    /// WCN6855 hw2.0/2.1, WCN6750, QCA2066, QCA6698AQ; `false` for IPQ8074,
+    /// IPQ6018, QCN9074, IPQ5018): the firmware owns the 802.11 sequence
+    /// number (and the TX PN), so a restarted firmware starts them again and
+    /// an associated station must disconnect after a recovery
+    /// ([`Mac::hw_restart_disconnect`]).
+    pub support_fw_mac_sequence: bool,
 }
 
 impl MacConfig {
@@ -618,8 +711,9 @@ impl MacConfig {
     }
 
     /// The mac-layer fields of the chip's `ath11k_hw_params[]` entry
-    /// (Linux core.c). `idle_ps`, `supports_sta_ps`, `vdev_start_delay`
-    /// and `current_cc_support` are `true` on the client parts (QCA6390,
+    /// (Linux core.c). `idle_ps`, `supports_sta_ps`, `vdev_start_delay`,
+    /// `current_cc_support` and `support_fw_mac_sequence` are `true` on the
+    /// client parts (QCA6390,
     /// WCN6855 hw2.0/2.1, QCA2066, QCA6698AQ, WCN6750) and `false` on the
     /// AP-class parts (IPQ8074, IPQ6018, IPQ5018, QCN9074). The two
     /// data-path fields come from the same table through the DP config
@@ -652,7 +746,15 @@ impl MacConfig {
                 rev,
                 HwRev::Ipq8074 | HwRev::Ipq6018Hw10 | HwRev::Qcn9074Hw10
             ),
+            alpha2: None,
+            support_fw_mac_sequence: client,
         }
+    }
+
+    /// The country to apply when the MAC is built ([`Self::alpha2`]).
+    pub const fn with_country(mut self, alpha2: Option<[u8; 2]>) -> Self {
+        self.alpha2 = alpha2;
+        self
     }
 }
 
@@ -702,9 +804,19 @@ pub mod timeout {
 
 /// `ATH11K_SCAN_11D_INTERVAL`.
 pub const ATH11K_SCAN_11D_INTERVAL: u32 = 600_000;
-/// `WMI_STA_PS_PARAM_INACTIVITY_TIME` value mac80211 asks for
-/// (`conf->dynamic_ps_timeout` = 100 ms by default).
-pub const DYNAMIC_PS_TIMEOUT: u32 = 100;
+/// `ATH11K_SCAN_TIMEOUT_HZ` (core.h:64, `20 * HZ`): the channel-list
+/// work's wait for a running 11d scan.
+pub const ATH11K_SCAN_TIMEOUT_MS: u64 = 20_000;
+/// `WMI_STA_PS_PARAM_INACTIVITY_TIME` for a beacon interval in TU, as
+/// `ath11k_mac_vif_setup_ps` computes it (ath11k mac.c:1237-1241). ath11k
+/// sets `SUPPORTS_DYNAMIC_PS`, so `ieee80211_recalc_ps` returns before it
+/// fills `conf->dynamic_ps_timeout` (net/mac80211/mlme.c:3437-3441) and the
+/// driver falls back to `ieee80211_tu_to_usec(beacon_int) / 1000`: 102 ms
+/// for the common 100 TU.
+pub const fn ps_inactivity_time_ms(beacon_int_tu: u32) -> u32 {
+    // ieee80211_tu_to_usec: TU × 1024 µs.
+    ((beacon_int_tu as u64 * 1024) / 1000) as u32
+}
 /// `WMI_DTIM_POLICY_STICK`.
 pub const WMI_DTIM_POLICY_STICK: u32 = 3;
 /// `ATH11K_KICKOUT_THRESHOLD` (20 × 16 beacon intervals).
@@ -723,6 +835,12 @@ pub const WMI_VDEV_PREAMBLE_LONG: u32 = 1;
 pub const WMI_VDEV_PREAMBLE_SHORT: u32 = 2;
 /// `WMI_ROAM_REASON_BEACON_MISS`.
 pub const WMI_ROAM_REASON_BEACON_MISS: u32 = 2;
+/// `WLAN_CATEGORY_HT` / `WLAN_CATEGORY_VHT`.
+pub const WLAN_CATEGORY_HT: u8 = 7;
+pub const WLAN_CATEGORY_VHT: u8 = 21;
+/// `IEEE80211_RC_BW_CHANGED` / `IEEE80211_RC_NSS_CHANGED`.
+const RC_BW_CHANGED: u32 = 1 << 1;
+const RC_NSS_CHANGED: u32 = 1 << 4;
 /// `WMI_PEER_SET_DEFAULT_ROUTING` etc. live in `wmi::peer_param`.
 pub const RTS_THRESHOLD_OFF: u32 = u32::MAX;
 
@@ -865,8 +983,10 @@ pub struct Vif {
     pub txpower: Option<i32>,
     pub ps: bool,
     /// WMI's transmitting/non-transmitting AP role. Station vdevs retain the
-    /// default zero value; AP creation initializes this to the explicit
-    /// `NON_MBSSID_AP` standalone role and START_AP replaces it for a group.
+    /// default zero value here (their VDEV_CREATE / VDEV_START carry
+    /// `NON_MBSSID_AP` directly); AP creation initializes this to the
+    /// explicit `NON_MBSSID_AP` standalone role and START_AP replaces it for
+    /// a group.
     pub mbssid: MbssidParams,
 }
 
@@ -1123,11 +1243,18 @@ impl core::fmt::Debug for ApStation {
 /// A link-loss reason latched by an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkLoss {
-    /// `PEER_STA_KICKOUT` for the AP.
-    Kickout,
     /// `WMI_ROAM_REASON_BEACON_MISS` with no beacon for
-    /// `ATH11K_CONNECTION_LOSS_HZ`.
+    /// `ATH11K_CONNECTION_LOSS_HZ`: ath11k's `connection_loss_work` →
+    /// `ieee80211_connection_loss` → `__ieee80211_disconnect` (a
+    /// Deauthentication is sent and the BSS is unlinked), whether or not the
+    /// beacon-loss probe was acknowledged.
     BeaconLoss,
+    /// The beacon-loss AP probe failed: both directed Null probes went
+    /// unacknowledged, or one got no TX status within `probe_wait_ms`
+    /// (`ieee80211_sta_work` → `ieee80211_sta_connection_lost(sdata,
+    /// WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY, false)`: no Deauthentication
+    /// is transmitted).
+    ProbeFailed,
     /// The AP's CSA/ECSA names an unusable or cross-band channel, or the
     /// firmware rejects the vdev restart at the advertised switch time.
     ChannelSwitch,
@@ -1137,6 +1264,26 @@ pub enum LinkLoss {
     /// (`wpa_sm_deauthenticate(sm, reason)`, e.g. a failed Group Key
     /// Handshake, an SA Query timeout); `step` / `detail` are latched.
     Supplicant { reason: u16, step: u32, detail: u32 },
+}
+
+/// `ath11k_mgmt_rx_event` (wmi.c): firmware delivers a unicast protected
+/// management frame already decrypted (`RX_FLAG_DECRYPTED`); for a frame
+/// that is not robust (`ieee80211_is_robust_mgmt_frame`, e.g. a shared-key
+/// Authentication) the IV and MIC are stripped too, so ath11k clears the
+/// Protected bit before mac80211 sees it. Returns that frame, or `None`
+/// when the frame passes unchanged (unprotected, group-addressed, or
+/// robust: the MFP path handles those).
+fn strip_decrypted_non_robust(f: &[u8]) -> Option<Vec<u8>> {
+    if f.len() < frame::MGMT_HDR_LEN {
+        return None;
+    }
+    let fc = u16::from_le_bytes([f[0], f[1]]);
+    if fc & frame::FCTL_PROTECTED == 0 || f[4] & 1 != 0 || sec::is_robust_mgmt(f) {
+        return None;
+    }
+    let mut plain = f.to_vec();
+    plain[..2].copy_from_slice(&(fc & !frame::FCTL_PROTECTED).to_le_bytes());
+    Some(plain)
 }
 
 /// The association in progress / established.
@@ -1155,7 +1302,30 @@ pub struct Link {
     pub ptk_installed: bool,
     pub gtk_idx: Option<u8>,
     pub have_beacon: bool,
+    /// ath11k's `connection_loss_work` deadline, armed by a beacon miss and
+    /// cancelled only by a beacon from the BSSID.
     pub conn_loss_deadline: Option<u64>,
+    /// `IEEE80211_STA_CONNECTION_POLL`: a beacon miss asked
+    /// `ieee80211_mgd_probe_ap` to probe the AP; cleared by the probe's
+    /// result or a beacon (`ieee80211_reset_ap_probe`).
+    pub connection_poll: bool,
+    /// `link->ap_power_level` (dBm) from the associated AP's beacons
+    /// (`ieee80211_handle_pwr_constr`); `None` is
+    /// `IEEE80211_UNSET_POWER_LEVEL`.
+    pub ap_power_level: Option<i32>,
+    /// `ieee80211_sta_cap_rx_bw` of the AP at association.
+    pub sta_cap_bw: peer::StaBw,
+    /// `link_sta->cur_max_bandwidth` from Notify Channel Width / Operating
+    /// Mode Notification; `None` leaves the capability in force.
+    pub cur_max_bandwidth: Option<peer::StaBw>,
+    /// `link_sta->capa_nss` (the association-time RX NSS).
+    pub capa_nss: u8,
+    /// `link_sta->op_mode_nss` (`None` = 0, never notified).
+    pub op_mode_nss: Option<u8>,
+    /// `arsta->bw` / `arsta->bw_prev` (WMI_PEER_CHWIDTH_*), zero-initialised
+    /// like the kzalloc'ed `ath11k_sta`.
+    pub rc_bw: u32,
+    pub rc_bw_prev: u32,
     pub loss: Option<LinkLoss>,
     /// `ieee80211_mgd_assoc`'s `uapsd` / `wmm` decisions.
     pub wmm: bool,
@@ -1328,17 +1498,22 @@ pub struct DfsEvent {
     pub netdev: bool,
 }
 
-/// One converted `WMI_PDEV_BSS_CHAN_INFO_EVENTID` snapshot. This is held by
-/// the physical runtime rather than an individual vdev because firmware's
-/// counter block belongs to the WCN6855 pdev.
+/// One channel's `ar->survey[]` entry: a converted
+/// `WMI_PDEV_BSS_CHAN_INFO_EVENTID` snapshot or a scan's
+/// `WMI_CHAN_INFO_EVENTID` START_RESP. This is held by the physical runtime
+/// rather than an individual vdev because firmware's counter block belongs
+/// to the WCN6855 pdev.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BssSurvey {
     pub frequency_mhz: u32,
     pub noise_dbm: i8,
     pub time_ms: u64,
     pub time_busy_ms: u64,
-    pub time_rx_ms: u64,
-    pub time_tx_ms: u64,
+    /// `SURVEY_INFO_TIME_RX` / `_TX`: only the operating channel's
+    /// PDEV_BSS_CHAN_INFO carries them; a scan's CHAN_INFO START_RESP
+    /// clears the entry (`memset`) and fills noise, time and busy only.
+    pub time_rx_ms: Option<u64>,
+    pub time_tx_ms: Option<u64>,
 }
 
 /// Deferred `cfg80211_obss_color_collision_notify` input.  mac80211 sends
@@ -1391,10 +1566,16 @@ struct Pending {
     /// Block Ack action frames from the AP (`ieee80211_rx_h_action` →
     /// the interface work queue).
     back_rx: VecDeque<Vec<u8>>,
-    /// `ab->new_alpha2` waiting for `ath11k_update_11d`.
+    /// A country waiting for `ath11k_reg_set_cc`: `ab->new_alpha2` for
+    /// `ath11k_update_11d`, or the registration / rebuild country
+    /// ([`MacConfig::alpha2`]).
     new_alpha2: Option<[u8; 2]>,
-    /// `ath11k_regd_update_work` queued (new regd → chan list).
+    /// `ath11k_regd_update_work` queued (new regd → wiphy → chan list).
     regd_update: bool,
+    /// `ath11k_regd_update_chan_list_work` queued by the driver-initiated
+    /// notifier while started: the 11d-wait deadline (ms) before the
+    /// WMI_SCAN_CHAN_LIST goes out.
+    chan_list_update: Option<u64>,
     /// A trusted CSA/ECSA received from the associated AP, waiting for its
     /// advertised TBTT-relative deadline.
     channel_switch: Option<ChannelSwitchPending>,
@@ -1410,6 +1591,22 @@ struct Pending {
     /// deletion: cfg80211 publishes one CQM packet-loss event and hostapd
     /// remains responsible for its own inactivity policy.
     cqm_pktloss: Vec<[u8; 6]>,
+    /// `ieee80211_mgd_probe_ap(sdata, true)` →
+    /// `ieee80211_cqm_beacon_loss_notify` for a beacon miss.
+    cqm_beacon_loss: bool,
+    /// The associated AP's first beacon arrived (`!have_beacon` in
+    /// `ieee80211_rx_mgmt_beacon`): its DTIM period (`?: 1`) waits for the
+    /// deferred `ieee80211_recalc_ps_vif` + `BSS_CHANGED_BEACON_INFO`.
+    first_beacon_dtim: Option<u32>,
+    /// A beacon changed `ap_power_level`: `BSS_CHANGED_TXPOWER` waits for
+    /// the deferred `ath11k_mac_txpower_recalc`.
+    station_txpower: bool,
+    /// `BSS_CHANGED_ERP_CTS_PROT` / `_SLOT` / `_PREAMBLE` from an
+    /// associated beacon (`ieee80211_handle_bss_capability`), waiting for
+    /// the deferred `ath11k_mac_bss_info_changed` writes.
+    station_erp: (bool, bool, bool),
+    /// `IEEE80211_RC_*_CHANGED` bits waiting for `ath11k_sta_rc_update_wk`.
+    station_rc_changed: u32,
     /// Software CQM RSSI threshold crossings from associated-AP beacons.
     cqm_rssi: Vec<CqmRssiEvent>,
     /// Pdev-wide BSS channel-counter samples. The runtime drains these into
@@ -1463,6 +1660,8 @@ struct RocCtx {
     frequency_mhz: u32,
     duration_ms: u32,
     started: bool,
+    /// `complete(&ar->scan.on_channel)`: FOREIGN_CHAN reported `roc_freq`.
+    on_channel: bool,
 }
 
 /// HMAC-SHA1 for the PSK AKM's PRF and MIC.
@@ -1546,11 +1745,23 @@ pub struct Mac<P: WmiPort, D: DataPort> {
     /// The RSN supplicant of the association after its 4-way handshake
     /// (PTK, replay counter, GTK in use) for the Group Key Handshake.
     sup: Option<Supplicant>,
+    /// wpa_supplicant's Michael MIC failure / TKIP countermeasures state
+    /// (`last_michael_mic_error`, `countermeasures`), kept across
+    /// associations.
+    tkip_cm: sec::TkipCountermeasures,
+    /// The in-kernel SAE SME's PMKSA cache (wpa_supplicant `pmksa_cache`).
+    pmksa: sec::PmksaCache,
+    /// A PMKSA-caching association was rejected: `connect` falls back to
+    /// full SAE once (wpa_supplicant `sme_event_assoc_reject`).
+    pmksa_fallback: bool,
     /// 802.11w host state (software BIP keys, management PNs, SA Query).
     mfp: MfpState,
     /// Our HE capabilities per band (`ar->mac.iftype[band][STATION]`):
     /// 2.4 GHz, 5 GHz, 6 GHz.
-    own_he: [Option<he::StaHeCap>; 3],
+    /// Per-band (2.4 / 5 / 6 GHz) own HE capabilities. Boxed: `Mac` moves
+    /// by value through the netdev constructors, whose stack frames are
+    /// budgeted (`build/frame-budget.txt`).
+    own_he: Box<[Option<he::StaHeCap>; 3]>,
     /// Our HE 6 GHz Band Capabilities (`he_6ghz_capa.capa`).
     own_he_6ghz: Option<u16>,
     /// Firmware station TWT requester engine state (`ar->twt_enabled`).
@@ -1576,6 +1787,12 @@ pub struct Mac<P: WmiPort, D: DataPort> {
     /// A `WMI_WOW_ENABLE_CMDID` that received HTC's suspend-complete ACK.
     /// The netdev owns the ACK wait, then marks this MAC state.
     wow_armed: bool,
+    /// The station association was replayed by
+    /// [`Mac::restore_station_recovery`] and not yet dropped by
+    /// [`Mac::hw_restart_disconnect`]: `ieee80211_hw_restart_disconnect`
+    /// can only mark a vif `ieee80211_reconfig` reconfigured, never one
+    /// associated afresh after the restart.
+    restart_replayed: bool,
     /// A successfully submitted WMI network-list-offload configuration.  It
     /// must be stopped before the next WoW setup or normal resume, even if
     /// the retained cfg80211 configuration remains unchanged.
@@ -1657,7 +1874,7 @@ impl LinkLoss {
     /// `_disassoc` → `cfg80211_rx_mlme_mgmt`); a beacon / connection loss
     /// is a locally generated Deauthentication with
     /// `WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY` (`__ieee80211_disconnect`
-    /// → `cfg80211_tx_mlme_mgmt`); NARF tears a kickout down the same way.
+    /// → `cfg80211_tx_mlme_mgmt`).
     pub fn disconnect(&self, bssid: [u8; 6]) -> Disconnect {
         match *self {
             LinkLoss::Deauth { deauth, reason } => Disconnect {
@@ -1666,7 +1883,7 @@ impl LinkLoss {
                 deauth,
                 bssid,
             },
-            LinkLoss::Kickout | LinkLoss::BeaconLoss | LinkLoss::ChannelSwitch => Disconnect {
+            LinkLoss::BeaconLoss | LinkLoss::ProbeFailed | LinkLoss::ChannelSwitch => Disconnect {
                 reason: frame::WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY,
                 from_ap: false,
                 deauth: true,
@@ -1752,15 +1969,27 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 caps.num_radios,
                 cfg.num_rxdma_per_pdev,
             ) {
-                let detail = match e {
-                    super::mac_reg::RegError::Status(s) => s,
-                    super::mac_reg::RegError::BadPhy(p) => 0x100 | p,
-                    super::mac_reg::RegError::Build => 0x200,
-                };
-                MacError::new(step::REG_EVENT, detail, errno::EINVAL).report("default regdomain");
+                reg_chan_list_failed(e, "default regdomain");
             }
         }
         wiphy.apply_regd(&reg.current());
+        // ath11k_mac_register (mac.c:10672-10678): with current_cc_support
+        // and `ab->new_alpha2[0]` set, `ar->alpha2 = new_alpha2` and
+        // `ath11k_reg_set_cc`. A rebuilt MAC gets the old `ar->alpha2`
+        // here, which `ath11k_core_resume_default` (core.c:1322-1329) and
+        // `ath11k_mac_op_reconfig_complete` (mac.c:9265-9267) re-send.
+        // That is per `ar` (radio): only the radio's root MAC
+        // (`Self::radio_root`) sends it — a virtual vdev
+        // (`ath11k_mac_op_add_interface`) sends no country. The command
+        // goes out from the first `poll`; the firmware's answer is an
+        // ordinary REG event (a rejection only warns).
+        let country = cfg
+            .alpha2
+            .filter(|cc| cfg.current_cc_support && Self::radio_root(&cfg) && cc[0] != 0);
+        let pending = Pending {
+            new_alpha2: country,
+            ..Pending::default()
+        };
         let max = caps.hw_max_tx_power;
         let cfg_tx_chain_mask = caps.pdev.tx_chain_mask;
         let cfg_rx_chain_mask = caps.pdev.rx_chain_mask;
@@ -1791,22 +2020,25 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 roc: None,
             },
             bss: Vec::new(),
-            pending: Pending::default(),
+            pending,
             txpower_limit_2g: max,
             txpower_limit_5g: max,
             reg_6ghz_ap_type: WMI_REG_INDOOR_AP,
             state_11d: State11d::Idle,
             vdev_id_11d: None,
             regdom_set_by_user: false,
-            alpha2: [0; 2],
+            alpha2: country.unwrap_or([0; 2]),
             hw_rate_code: 0,
             link: None,
             mlme_target: None,
             mlme_prev_bssid: None,
             disconnect: None,
             sup: None,
+            tkip_cm: sec::TkipCountermeasures::default(),
+            pmksa: sec::PmksaCache::default(),
+            pmksa_fallback: false,
             mfp: MfpState::default(),
-            own_he,
+            own_he: Box::new(own_he),
             own_he_6ghz,
             twt_enabled: false,
             ext_keys: ext::ExtKeys::default(),
@@ -1816,6 +2048,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             wowlan_config: None,
             arp_ns_offload: ArpNsOffload::default(),
             wow_armed: false,
+            restart_replayed: false,
             nlo_armed: false,
             cqm_rssi: None,
         }
@@ -1856,9 +2089,21 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.disconnect.take()
     }
 
-    /// The configuration the layer was built with (a restart reuses it).
+    /// Whether this MAC stands for the radio (`struct ath11k`) in
+    /// per-radio commands: on a single-pdev part the root netdev's MAC,
+    /// which owns vdev slot 0 for the radio's lifetime (virtual vdevs get
+    /// slots 1..); on a multi-pdev part every MAC is its radio's root.
+    fn radio_root(cfg: &MacConfig) -> bool {
+        !cfg.single_pdev_only || cfg.vdev_id == 0
+    }
+
+    /// The configuration the layer was built with (a restart reuses it),
+    /// carrying the current `ar->alpha2` as [`MacConfig::alpha2`]: Linux
+    /// re-sends it after a firmware restart and a cold resume when both
+    /// bytes are set (mac.c:9265-9267, core.c:1322-1329).
     pub fn config(&self) -> MacConfig {
-        self.cfg
+        let current = (self.alpha2[0] != 0 && self.alpha2[1] != 0).then_some(self.alpha2);
+        self.cfg.with_country(current)
     }
 
     /// The radio this MAC instance drives (`ar->pdev->pdev_id`): the
@@ -2340,7 +2585,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 he::own_he_cap(&pdev, band, self.own.num_tx_chains, self.own.num_rx_chains)
             })
         };
-        self.own_he = [
+        *self.own_he = [
             he_for(WMI_HOST_WLAN_2G_CAP, &pdev.band_2g),
             he_for(WMI_HOST_WLAN_5G_CAP, &pdev.band_5g),
             self.wiphy.supports_6ghz().then(|| {
@@ -2462,7 +2707,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     /// still considers the association live, so recreate the vdev, peer, BSS
     /// and key state through WMI but never retransmit authentication or
     /// association management frames. The port remains blocked until the
-    /// retained firmware keys have all been reinstalled.
+    /// retained firmware keys have all been reinstalled. On a
+    /// `support_fw_mac_sequence` part (WCN6855) the replayed association is
+    /// then dropped by [`Mac::hw_restart_disconnect`] once the whole radio
+    /// has been reconfigured, as Linux does.
     pub(super) async fn restore_station_recovery(
         &mut self,
         state: StationRecovery,
@@ -2651,7 +2899,51 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         crate::ath11k::platform::diag::set_wifi_stage(
             crate::ath11k::platform::diag::WifiStage::Connected,
         );
+        self.restart_replayed = true;
         Ok(())
+    }
+
+    /// `ath11k_mac_op_reconfig_complete` (mac.c:9284-9289) →
+    /// `ieee80211_hw_restart_disconnect`, then mac80211's
+    /// `ieee80211_sta_restart` (mlme.c:8889-8915) →
+    /// `ieee80211_sta_connection_lost(sdata, WLAN_REASON_UNSPECIFIED, true)`.
+    ///
+    /// On a `support_fw_mac_sequence` part the firmware owns the 802.11
+    /// sequence number and the TX PN; a restarted firmware starts both
+    /// again, so the AP drops our frames as duplicates / replays (commit
+    /// a018750a2cce). Linux therefore disconnects every up station vif
+    /// (`arvif->is_up && vdev_type == WMI_VDEV_TYPE_STA`) once the restart
+    /// has been reconfigured: a Deauthentication with reason 1 is sent on
+    /// the replayed vdev, the link is torn down, and cfg80211 reports a
+    /// locally generated disconnect so the SME reconnects with a fresh
+    /// association and handshake.
+    ///
+    /// Call it after the radio-wide `reconfig_complete`
+    /// ([`super::runtime::Shared::reconfig_complete`]). Returns the
+    /// disconnect to report (`cfg80211_tx_mlme_mgmt` / DISCONNECT), or
+    /// `None` when nothing was torn down: an AP-class part, a vif that is
+    /// not an up station, no association (`ifmgd->associated`), or an
+    /// association made afresh after the restart rather than replayed by
+    /// [`Mac::restore_station_recovery`].
+    pub async fn hw_restart_disconnect(&mut self) -> Option<Disconnect> {
+        if !core::mem::take(&mut self.restart_replayed) || !self.cfg.support_fw_mac_sequence {
+            return None;
+        }
+        let vif = self.vif.as_ref()?;
+        if !vif.kind.is_station() || !vif.is_up {
+            return None;
+        }
+        let bssid = self.link.as_ref().filter(|l| l.assoc)?.bss.bssid;
+        self.teardown(true, frame::WLAN_REASON_UNSPECIFIED).await;
+        crate::ath11k::platform::diag::set_wifi_stage(
+            crate::ath11k::platform::diag::WifiStage::Scan,
+        );
+        Some(Disconnect {
+            reason: frame::WLAN_REASON_UNSPECIFIED,
+            from_ap: false,
+            deauth: true,
+            bssid,
+        })
     }
 
     /// Capture a beaconing AP or P2P GO before a firmware restart replaces
@@ -2848,6 +3140,13 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     /// releasing the MAC mutex, just like management and ROC notifications.
     pub fn take_cqm_pktloss(&mut self) -> Vec<[u8; 6]> {
         self.pending.cqm_pktloss.drain(..).collect()
+    }
+
+    /// Take a pending `cfg80211_cqm_beacon_loss_notify`: mac80211 raises it
+    /// from `ieee80211_mgd_probe_ap(sdata, true)` for each firmware beacon
+    /// miss on an associated, non-scanning station (mlme.c).
+    pub fn take_cqm_beacon_loss(&mut self) -> bool {
+        core::mem::take(&mut self.pending.cqm_beacon_loss)
     }
 
     /// Configure mac80211's generic CQM RSSI monitor. A singleton threshold
@@ -3128,10 +3427,6 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.arp_ns_offload = offload;
     }
 
-    fn supports_arp_ns_offload(&self) -> bool {
-        self.svc(WMI_TLV_SERVICE_ARPNS_OFFLOAD)
-    }
-
     /// Whether a previous `prepare_wowlan` received HTC's suspend-complete
     /// acknowledgement and still needs the matching resume cleanup.
     pub fn wow_armed(&self) -> bool {
@@ -3236,7 +3531,9 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     }
 
     /// Clear every prior ath11k wake event and WCN6855's 22 pattern slots,
-    /// reproducing `ath11k_wow_cleanup` before both reprogramming and resume.
+    /// reproducing `ath11k_wow_cleanup` before reprogramming and on a failed
+    /// suspend (`ath11k_wow_op_suspend`'s `cleanup:` edge); resume leaves
+    /// them armed, as Linux does.
     async fn wow_cleanup(&mut self, vdev_id: u32) -> Result<(), MacError> {
         for event in 0..wow_event::MAX {
             let cmd = wow_wakeup_event_cmd(vdev_id, event, false).expect("bounded WoW event");
@@ -3274,9 +3571,17 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         .await
     }
 
-    /// Program the per-vdev portion of `ath11k_wow_op_suspend`, up to and
-    /// including `WMI_WOW_ENABLE_CMDID`.  The caller drops the MAC lock to
-    /// await endpoint-zero's suspend response, then calls `mark_wow_armed`.
+    /// Program the per-vdev portion of `ath11k_wow_op_suspend` (cleanup,
+    /// wake sources, protocol offloads, data filter, keepalive). The radio's
+    /// `ath11k_wow_enable` follows once every vif is set up
+    /// ([`Self::send_wow_enable`], then the endpoint-zero suspend
+    /// response, then `mark_wow_armed` on each vif).
+    ///
+    /// `ath11k_wow_set_wakeups` (wow.c) arms every vif in `ar->arvifs`, i.e.
+    /// every added (open) interface, associated or not: net-detect exists
+    /// for the unassociated station, and the disconnect / magic-packet
+    /// triggers are armed on a down station vdev too. Only an interface
+    /// with no vdev (not open) has nothing to arm.
     pub async fn prepare_wowlan(&mut self) -> Result<(), MacError> {
         if !self.supports_wowlan() {
             return fail(step::WOWLAN, 0, errno::EOPNOTSUPP, "WoWLAN unsupported");
@@ -3284,8 +3589,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         let Some(config) = self.wowlan_config.clone() else {
             return fail(step::WOWLAN, 0, errno::EINVAL, "WoWLAN unconfigured");
         };
-        let Some(vdev_id) = self.vif.as_ref().filter(|v| v.is_up).map(|v| v.vdev_id) else {
-            return fail(step::WOWLAN, 0, errno::ENOTCONN, "WoWLAN vdev down");
+        let Some(vdev_id) = self.vif.as_ref().map(|v| v.vdev_id) else {
+            return fail(step::WOWLAN, 0, errno::ENODEV, "WoWLAN no vdev");
         };
         self.stop_nlo(vdev_id).await?;
         self.wow_cleanup(vdev_id).await?;
@@ -3304,61 +3609,74 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
 
     /// The post-cleanup half of [`Self::prepare_wowlan`].  Kept separate so
     /// the outer method can reproduce ath11k's single error-cleanup edge.
+    ///
+    /// `ath11k_vif_wow_set_wakeups` (wow.c): the wake sources follow the
+    /// WMI vdev type. An AP vdev (AP, P2P GO) always arms DEAUTH, DISASSOC,
+    /// PROBE_REQ_WPS_IE, AUTH_REQ, ASSOC_REQ, HTT and RA_MATCH. A STA vdev
+    /// (station, P2P client, P2P device) arms DEAUTH / DISASSOC / BMISS /
+    /// CSA for `disconnect`, MAGIC for `magic_pkt`, and net-detect: NLO is
+    /// marked enabled, and only when `ath11k_wmi_pno_check_and_convert`
+    /// accepts the request is `WMI_NETWORK_LIST_OFFLOAD_CONFIG` sent (its
+    /// result unchecked) and NLO_DETECTED armed; a rejected request is
+    /// skipped and the suspend continues. Packet patterns apply to every
+    /// vdev type. The wake events go out once all are known, in ascending
+    /// event-id order. `ath11k_wow_op_suspend` then runs the protocol
+    /// offloads (ARP/NS for a STA vdev, GTK for an up STA vdev), the
+    /// hardware data filter and the keepalive (`ath11k_mac_vif_set_keepalive`:
+    /// STA vdev with `WMI_TLV_SERVICE_STA_KEEP_ALIVE`).
     async fn prepare_wowlan_after_cleanup(
         &mut self,
         vdev_id: u32,
         config: &WowlanConfig,
     ) -> Result<(), MacError> {
-        if let Some(nlo) = config.net_detect.as_ref() {
-            if !self.supports_nlo() {
-                return fail(
-                    step::WOWLAN,
-                    3,
-                    errno::EOPNOTSUPP,
-                    "WoW network-list offload unsupported",
-                );
-            }
-            if !self
-                .vif
-                .as_ref()
-                .is_some_and(|vif| vif.kind == VifKind::Station)
-            {
-                // Linux configures NLO only for a WMI STA vdev, never AP,
-                // P2P-client, or the P2P-device discovery vdev.
-                return fail(
-                    step::WOWLAN,
-                    3,
-                    errno::EINVAL,
-                    "WoW network-list offload vdev type",
-                );
-            }
-            let command = nlo_config_start_cmd(vdev_id, nlo)
-                .map_err(|error| MacError::new(step::WOWLAN, 3, error.errno()))?;
-            self.cmd(command, step::WOWLAN, 3, "WoW network-list offload start")
-                .await?;
-            self.nlo_armed = true;
-            let command = wow_wakeup_event_cmd(vdev_id, wow_event::NLO_DETECTED, true)
-                .expect("known NLO wake event");
-            self.cmd(command, step::WOWLAN, 3, "WoW network-list wake event")
-                .await?;
-        }
-        if config.disconnect {
+        let kind = self.vif.as_ref().map_or(VifKind::Station, |vif| vif.kind);
+        let mut wow_mask: u32 = 0;
+        if kind.is_ap() {
             for event in [
                 wow_event::DEAUTH,
                 wow_event::DISASSOC,
-                wow_event::BMISS,
-                wow_event::CSA,
+                wow_event::PROBE_REQ_WPS_IE,
+                wow_event::AUTH_REQ,
+                wow_event::ASSOC_REQ,
+                wow_event::HTT,
+                wow_event::RA_MATCH,
             ] {
-                let cmd = wow_wakeup_event_cmd(vdev_id, event, true).expect("known WoW event");
-                self.cmd(cmd, step::WOWLAN, 3, "WoW disconnect wake event")
-                    .await?;
+                wow_mask |= 1 << event;
             }
-        }
-        if config.magic_packet {
-            let cmd = wow_wakeup_event_cmd(vdev_id, wow_event::MAGIC_PACKET, true)
-                .expect("known WoW event");
-            self.cmd(cmd, step::WOWLAN, 4, "WoW magic-packet wake event")
-                .await?;
+        } else if kind.is_station() {
+            if config.disconnect {
+                for event in [
+                    wow_event::DEAUTH,
+                    wow_event::DISASSOC,
+                    wow_event::BMISS,
+                    wow_event::CSA,
+                ] {
+                    wow_mask |= 1 << event;
+                }
+            }
+            if config.magic_packet {
+                wow_mask |= 1 << wow_event::MAGIC_PACKET;
+            }
+            if let Some(nlo) = config.net_detect.as_ref() {
+                if !self.supports_nlo() {
+                    return fail(
+                        step::WOWLAN,
+                        3,
+                        errno::EOPNOTSUPP,
+                        "WoW network-list offload unsupported",
+                    );
+                }
+                // `ar->nlo_enabled = true` precedes the conversion, so the
+                // resume half stops NLO even when this request was skipped.
+                self.nlo_armed = true;
+                if let Ok(command) = nlo_config_start_cmd(vdev_id, nlo) {
+                    // `ath11k_wmi_wow_config_pno`'s result is not checked.
+                    let _ = self
+                        .cmd(command, step::WOWLAN, 3, "WoW network-list offload start")
+                        .await;
+                    wow_mask |= 1 << wow_event::NLO_DETECTED;
+                }
+            }
         }
         // Linux's `ath11k_vif_wow_set_wakeups` has no explicit GTK-error
         // event command: the enabled GTK-offload engine owns that wake
@@ -3371,14 +3689,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             let cmd = wow_add_pattern_cmd(vdev_id, id as u32, &pattern, &mask, offset)
                 .map_err(|e| MacError::new(step::WOWLAN, 5, e.errno()))?;
             self.cmd(cmd, step::WOWLAN, 5, "WoW packet pattern").await?;
+            wow_mask |= 1 << wow_event::PATTERN_MATCH;
         }
-        if !config.patterns.is_empty() {
-            let cmd = wow_wakeup_event_cmd(vdev_id, wow_event::PATTERN_MATCH, true)
-                .expect("known WoW event");
-            self.cmd(cmd, step::WOWLAN, 6, "WoW pattern wake event")
-                .await?;
+        for event in (0..wow_event::MAX).filter(|event| wow_mask & (1 << event) != 0) {
+            let cmd = wow_wakeup_event_cmd(vdev_id, event, true).expect("bounded WoW event");
+            self.cmd(cmd, step::WOWLAN, 6, "WoW wake event").await?;
         }
-        if self.supports_arp_ns_offload() {
+        // ath11k_wow_protocol_offload(ar, true).
+        if kind.is_station() {
             let cmd = arp_ns_offload_cmd(vdev_id, &self.arp_ns_offload, true)
                 .map_err(|e| MacError::new(step::WOWLAN, 7, e.errno()))?;
             self.cmd(cmd, step::WOWLAN, 7, "WoW ARP/NS offload").await?;
@@ -3397,30 +3715,50 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             "WoW hardware data filter",
         )
         .await?;
+        self.wow_keepalive(
+            vdev_id,
+            WMI_STA_KEEPALIVE_INTERVAL_DEFAULT,
+            9,
+            "WoW null-frame keepalive",
+        )
+        .await
+    }
+
+    /// `ath11k_mac_vif_set_keepalive(arvif, NULL_FRAME, interval)`: only a
+    /// STA vdev, and only with `WMI_TLV_SERVICE_STA_KEEP_ALIVE`.
+    async fn wow_keepalive(
+        &mut self,
+        vdev_id: u32,
+        interval_secs: u32,
+        detail: u32,
+        what: &'static str,
+    ) -> Result<(), MacError> {
+        let station = self.vif.as_ref().is_some_and(|vif| vif.kind.is_station());
+        if !station || !self.svc(WMI_TLV_SERVICE_STA_KEEP_ALIVE) {
+            return Ok(());
+        }
         self.cmd(
             sta_keepalive_cmd(&StaKeepaliveParams {
                 vdev_id,
                 enabled: true,
                 method: sta_keepalive_method::NULL_FRAME,
-                interval_secs: WMI_STA_KEEPALIVE_INTERVAL_DEFAULT,
+                interval_secs,
                 src_ipv4: 0,
                 dst_ipv4: 0,
                 dest_mac: [0; 6],
             }),
             step::WOWLAN,
-            9,
-            "WoW null-frame keepalive",
+            detail,
+            what,
         )
-        .await?;
-        self.cmd(wow_enable_cmd(), step::WOWLAN, 10, "WoW enable")
-            .await
+        .await
     }
 
     /// Abort a WoW transition that did not reach an HTC suspend ACK.  Linux
     /// takes the `cleanup:` path for the analogous failures; an armed
     /// transition instead follows the normal host-wakeup resume path.
     pub async fn abort_wowlan_prepare(&mut self) {
-        if let Some(vdev_id) = self.vif.as_ref().filter(|v| v.is_up).map(|v| v.vdev_id) {
+        if let Some(vdev_id) = self.vif.as_ref().map(|v| v.vdev_id) {
             let _ = self.stop_nlo(vdev_id).await;
             let _ = self.wow_cleanup(vdev_id).await;
         }
@@ -3435,25 +3773,33 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             .await
     }
 
-    /// Reissue only `WMI_WOW_ENABLE_CMDID` after endpoint zero returned a
-    /// NACK.  `ath11k_wow_enable` has already configured all wake sources;
-    /// its three retries do not repeat the expensive per-vdev setup.
-    pub async fn retry_wow_enable(&mut self) -> Result<(), MacError> {
-        self.cmd(wow_enable_cmd(), step::WOWLAN, 14, "WoW enable retry")
+    /// `ath11k_wmi_wow_enable`: the pdev-wide `WMI_WOW_ENABLE_CMDID` that
+    /// `ath11k_wow_enable` sends once per radio (and again after each
+    /// endpoint-zero NACK), after every vif's [`Self::prepare_wowlan`].
+    pub async fn send_wow_enable(&mut self) -> Result<(), MacError> {
+        self.cmd(wow_enable_cmd(), step::WOWLAN, 10, "WoW enable")
             .await
     }
 
-    /// The MAC-side remainder of `ath11k_wow_op_resume`: clear the receive
-    /// filter, obtain and disable GTK offload, stop null-frame keepalives,
-    /// then remove configured wake events/patterns.
+    /// The MAC-side remainder of `ath11k_wow_op_resume` (wow.c), in its
+    /// order: `ath11k_wow_nlo_cleanup` (NLO stop when it was enabled),
+    /// clear the hardware data filter, the protocol offloads off (ARP/NS
+    /// for a STA vdev; GTK: obtain the replay counter, then disable, for an
+    /// up STA vdev) and the keepalive off. Linux leaves the wake events and
+    /// patterns in firmware until the next suspend's `ath11k_wow_cleanup`.
+    /// Like the suspend half it covers the vdev whether or not it is
+    /// associated (a station that lost its AP while asleep still has a
+    /// filter, keepalive and NLO to undo).
     pub async fn finish_wowlan_resume(&mut self) -> Result<(), MacError> {
         if !self.wow_armed {
             return Ok(());
         }
-        let Some(vdev_id) = self.vif.as_ref().filter(|v| v.is_up).map(|v| v.vdev_id) else {
+        let Some(vdev_id) = self.vif.as_ref().map(|v| v.vdev_id) else {
             self.wow_armed = false;
             return Ok(());
         };
+        let station = self.vif.as_ref().is_some_and(|vif| vif.kind.is_station());
+        self.stop_nlo(vdev_id).await?;
         self.cmd(
             hw_data_filter_cmd(vdev_id, 0, false),
             step::WOWLAN,
@@ -3461,7 +3807,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             "WoW clear hardware data filter",
         )
         .await?;
-        if self.supports_arp_ns_offload() {
+        if station {
             let cmd = arp_ns_offload_cmd(vdev_id, &self.arp_ns_offload, false)
                 .map_err(|e| MacError::new(step::WOWLAN, 13, e.errno()))?;
             self.cmd(cmd, step::WOWLAN, 13, "WoW disable ARP/NS offload")
@@ -3470,23 +3816,13 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         if self.supports_gtk_rekey_offload() {
             self.set_gtk_rekey_offload(false).await?;
         }
-        self.cmd(
-            sta_keepalive_cmd(&StaKeepaliveParams {
-                vdev_id,
-                enabled: true,
-                method: sta_keepalive_method::NULL_FRAME,
-                interval_secs: WMI_STA_KEEPALIVE_INTERVAL_DISABLE,
-                src_ipv4: 0,
-                dst_ipv4: 0,
-                dest_mac: [0; 6],
-            }),
-            step::WOWLAN,
+        self.wow_keepalive(
+            vdev_id,
+            WMI_STA_KEEPALIVE_INTERVAL_DISABLE,
             14,
             "WoW disable null-frame keepalive",
         )
         .await?;
-        self.stop_nlo(vdev_id).await?;
-        self.wow_cleanup(vdev_id).await?;
         self.wow_armed = false;
         Ok(())
     }
@@ -3663,34 +3999,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             self.scan_abort().await;
         }
         self.rx_eapol().await;
-        let probe_due = self.link.as_ref().is_some_and(|l| {
-            l.loss.is_none()
-                && l.assoc
-                && l.conn_loss_deadline.is_some_and(|d| self.wmi.now_ms() >= d)
-        });
-        if probe_due {
-            // ieee80211_mgd_probe_ap / ieee80211_sta_tx_notify: ath11k
-            // reports per-MSDU ACK status, so two directed Null probes
-            // are preferable to probe requests. A successful ACK resets
-            // connection polling even if a beacon has not arrived yet.
-            let mut acked = false;
-            for _ in 0..timeout::CONNECTION_PROBE_TRIES {
-                match self.dp.probe_ap(timeout::CONNECTION_PROBE_WAIT).await {
-                    Ok(status) if status.acked => {
-                        acked = true;
-                        break;
-                    }
-                    Ok(_) | Err(_) => {}
-                }
-            }
-            if let Some(l) = self.link.as_mut() {
-                if acked {
-                    l.conn_loss_deadline = None;
-                } else if l.loss.is_none() {
-                    l.loss = Some(LinkLoss::BeaconLoss);
-                }
-            }
-        }
+        self.michael_mic_failures().await;
+        self.connection_monitor().await;
         let loss = self.link.as_ref().and_then(|l| l.loss);
         if let Some(loss) = loss {
             let bssid = self.link.as_ref().map_or([0; 6], |l| l.bss.bssid);
@@ -3700,8 +4010,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 .is_some_and(|l| l.authorized || l.external.is_some() && l.assoc)
             {
                 let (s, d) = match loss {
-                    LinkLoss::Kickout => (step::LINK_KICKOUT, 0),
                     LinkLoss::BeaconLoss => (step::LINK_BEACON_LOSS, 0),
+                    LinkLoss::ProbeFailed => (step::LINK_BEACON_LOSS, 1),
                     LinkLoss::ChannelSwitch => (step::AP_CHANNEL_SWITCH, 0),
                     LinkLoss::Deauth { deauth, reason } => (
                         step::LINK_DEAUTH_RX,
@@ -3712,8 +4022,18 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 MacError::new(s, d, errno::ENOLINK).report("link");
                 // __ieee80211_disconnect: WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY;
                 // the supplicant's deauth carries its reason; a deauth /
-                // disassoc from the AP is not answered.
-                let send_deauth = !matches!(loss, LinkLoss::Deauth { .. });
+                // disassoc from the AP is not answered, and neither is a
+                // failed AP probe (`ieee80211_sta_connection_lost(.., false)`).
+                let send_deauth = !matches!(loss, LinkLoss::Deauth { .. } | LinkLoss::ProbeFailed);
+                if loss == LinkLoss::BeaconLoss {
+                    // __ieee80211_disconnect: "AP is probably out of range
+                    // (or not reachable for another reason) so remove the
+                    // bss structs for that AP" (cfg80211_unlink_bss).
+                    if let Some(l) = self.link.as_ref() {
+                        let (b, f) = (l.bss.bssid, l.bss.freq);
+                        self.bss.retain(|e| !(e.bssid == b && e.freq == f));
+                    }
+                }
                 let reason = match loss {
                     LinkLoss::Supplicant { reason, .. } => reason,
                     _ => frame::WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY,
@@ -3726,6 +4046,68 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             }
         }
         loss
+    }
+
+    /// The two halves of ath11k's beacon-miss handling
+    /// (`ath11k_mac_handle_beacon_miss_iter`, ath11k mac.c:1759-1782), run
+    /// from [`Mac::poll`]:
+    ///
+    /// * `ieee80211_beacon_loss` → `ieee80211_mgd_probe_ap(sdata, true)`
+    ///   probes the AP at once (net/mac80211/mlme.c:4522-4575, 4476-4520).
+    ///   ath11k sets `REPORTS_TX_ACK_STATUS`, so the probe is a directed
+    ///   Null / QoS Null, sent up to `max_nullfunc_tries` (2) times. An ACK
+    ///   ends the poll (`ieee80211_reset_ap_probe`); a NACK retries; a second
+    ///   NACK, or no TX status within `probe_wait_ms`, is
+    ///   `ieee80211_sta_connection_lost(sdata,
+    ///   WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY, false)` (mlme.c:8644-8695).
+    /// * `connection_loss_work` (`ATH11K_CONNECTION_LOSS_HZ`, mac.c:1792-1802)
+    ///   calls `ieee80211_connection_loss` unless a beacon from the BSSID
+    ///   cancelled it first (`ath11k_mac_handle_beacon_iter`). An ACKed probe
+    ///   does not cancel it: "Firmware doesn't report beacon loss events
+    ///   repeatedly. If AP probe (done by mac80211) succeeds but beacons do
+    ///   not resume then it doesn't make sense to continue operation."
+    async fn connection_monitor(&mut self) {
+        let now = self.wmi.now_ms();
+        let up = self.vif.as_ref().is_some_and(|v| v.is_up);
+        if let Some(l) = self.link.as_mut() {
+            if l.conn_loss_deadline.is_some_and(|d| now >= d) {
+                l.conn_loss_deadline = None;
+                // ath11k_mac_vif_sta_connection_loss_work:
+                // `if (!arvif->is_up) return;`
+                if up && l.loss.is_none() {
+                    l.loss = Some(LinkLoss::BeaconLoss);
+                }
+            }
+        }
+        let probe = self
+            .link
+            .as_ref()
+            .is_some_and(|l| l.connection_poll && l.assoc && l.loss.is_none());
+        if !probe {
+            return;
+        }
+        let mut lost = true;
+        for _ in 0..timeout::CONNECTION_PROBE_TRIES {
+            match self.dp.probe_ap(timeout::CONNECTION_PROBE_WAIT).await {
+                Ok(status) if status.acked => {
+                    // ieee80211_sta_tx_notify: probe_send_count = 0 →
+                    // ieee80211_reset_ap_probe.
+                    lost = false;
+                    break;
+                }
+                // nullfunc_failed: try again until max_nullfunc_tries.
+                Ok(_) => {}
+                // "Failed to send nullfunc to AP %pM after %dms,
+                // disconnecting" (no TX status at probe_timeout).
+                Err(_) => break,
+            }
+        }
+        if let Some(l) = self.link.as_mut() {
+            l.connection_poll = false;
+            if lost && l.loss.is_none() {
+                l.loss = Some(LinkLoss::ProbeFailed);
+            }
+        }
     }
 
     /// `wpa_sm_deauthenticate(sm, WLAN_REASON_UNSPECIFIED)`: the link is
@@ -3751,7 +4133,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             match f[frame::MGMT_HDR_LEN + 1] {
                 frame::WLAN_ACTION_ADDBA_REQ => {
                     if let Some(r) = frame::parse_addba_req(&f) {
-                        self.start_rx_ba_session(&r).await;
+                        self.start_rx_ba_session(&r, &f).await;
                     }
                 }
                 frame::WLAN_ACTION_DELBA => {
@@ -3772,40 +4154,36 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
     }
 
-    /// `__ieee80211_start_rx_ba_session(sta, …, tx = true)` for an ADDBA
-    /// Request, with ath11k's `SUPPORTS_REORDERING_BUFFER` (no mac80211
-    /// reorder buffer, so no session timer; the driver does the
-    /// reordering in the REO) and an HT / VHT AP (`max_buf_size =
-    /// IEEE80211_MAX_AMPDU_BUF_HT`; `max_rx_aggregation_subframes =
-    /// IEEE80211_MAX_AMPDU_BUF_HE`), then `ieee80211_send_addba_resp`.
-    async fn start_rx_ba_session(&mut self, r: &frame::AddbaReq) {
+    /// `__ieee80211_start_rx_ba_session(sta, …, tx = true)`
+    /// (net/mac80211/agg-rx.c:270-480) for an ADDBA Request `f`, with
+    /// ath11k's `SUPPORTS_REORDERING_BUFFER` (no mac80211 reorder buffer,
+    /// so no session timer; the driver does the reordering in the REO) and
+    /// `max_rx_aggregation_subframes = IEEE80211_MAX_AMPDU_BUF_HE` (ath11k
+    /// mac.c), then `ieee80211_send_addba_resp`. The admission rules are
+    /// [`rx_ba_admit`]; an HE AP's response carries the ADDBA Extension
+    /// element built from the request's ([`addba_resp_ext`]).
+    async fn start_rx_ba_session(&mut self, r: &frame::AddbaReq, f: &[u8]) {
         let Some(l) = self.link.as_ref() else {
             return;
         };
-        let (addr, bssid, ht) = (l.bss.bssid, l.bss.bssid, l.sta.ht_cap.ht_supported);
+        let (addr, bssid) = (l.bss.bssid, l.bss.bssid);
+        let ht = l.sta.ht_cap.ht_supported;
+        // sta->sta.deflink.he_cap.has_he
+        let he = l.he.as_ref().is_some_and(|h| h.cap.has_he);
         let tid = r.tid;
+        // ieee80211_retrieve_addba_ext_data (HE only; the 1k buffer-size
+        // extension is EHT / MLO, which ath11k does not do).
+        let req_ext = if he { addba_req_ext_data(f) } else { 0 };
         let mut buf_size = r.buf_size;
         let mut status = frame::WLAN_STATUS_REQUEST_DECLINED;
         'end: {
-            // IEEE80211_FIRST_TSPEC_TSID
-            if tid >= 8 {
-                break 'end;
-            }
-            // "erroneously requests BA session on tid %d w/o HT"
-            if !ht {
-                break 'end;
-            }
-            // IEEE80211_MAX_AMPDU_BUF_HT; delayed BA needs S1G here.
-            if r.policy != 1 || buf_size > 0x40 {
-                status = frame::WLAN_STATUS_INVALID_QOS_PARAM;
-                break 'end;
-            }
-            if buf_size == 0 {
-                buf_size = 0x40;
-            }
-            // sta->sta.max_rx_aggregation_subframes (0x100) never clamps
-            // below 0x40.
-            buf_size = buf_size.min(0x100);
+            buf_size = match rx_ba_admit(tid, r.policy, buf_size, ht, he) {
+                Ok(b) => b,
+                Err(e) => {
+                    status = e;
+                    break 'end;
+                }
+            };
             let l = self.link.as_ref().unwrap();
             if l.ba_rx_valid & (1 << tid) != 0 {
                 if l.ba_rx_token[tid as usize] == r.dialog_token {
@@ -3841,7 +4219,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             }
         }
         let own = self.caps.mac_addr;
-        let f = frame::build_addba_resp(
+        let mut f = frame::build_addba_resp(
             &own,
             &addr,
             &bssid,
@@ -3852,6 +4230,9 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             buf_size,
             r.timeout,
         );
+        if he {
+            f.extend_from_slice(&addba_resp_ext(req_ext, buf_size));
+        }
         self.tx_mgmt_nowait(&f).await;
     }
 
@@ -4028,7 +4409,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 // frames to mac80211 while target DFS availability checks
                 // are in progress on the AP channel.
                 if self.pending.dfs_cac.is_none() {
-                    self.mgmt_rx(&m);
+                    match strip_decrypted_non_robust(m.frame) {
+                        Some(plain) => self.mgmt_rx(&MgmtRx { frame: &plain, ..m }),
+                        None => self.mgmt_rx(&m),
+                    }
                 }
             }
             WmiEvent::VdevStartResp(r) if Some(r.vdev_id) == our_vdev => {
@@ -4053,12 +4437,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             WmiEvent::PeerDeleteResp(p) => self.pending.peer_deleted = Some(p),
             WmiEvent::MgmtTxCompl(c) => self.pending.mgmt_tx.push(c),
             WmiEvent::PeerStaKickout(addr) => {
-                // ath11k feeds every firmware kickout to
-                // ieee80211_report_low_ack(sta, 10).  AP mode must not
-                // remove the client here: the CQM event lets hostapd's
-                // inactivity policy decide whether and how to disassociate
-                // it.  Station mode retains the existing connection-loss
-                // path, and also gets the matching CQM indication.
+                // ath11k_peer_sta_kickout_event (wmi.c:7848-7900) feeds every
+                // kickout of a known station to ieee80211_report_low_ack(sta,
+                // 10), which is cfg80211_cqm_pktloss_notify alone
+                // (status.c:1280-1285). Neither mode removes the peer: in AP
+                // mode hostapd's inactivity policy decides, and a managed
+                // station stays associated (wpa_supplicant does not
+                // disconnect on a station low-ACK event); beacon loss and
+                // the AP's own deauth remain the link-loss paths.
                 let ap_peer = self
                     .ap
                     .as_ref()
@@ -4070,23 +4456,35 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 if (ap_peer || sta_peer) && !self.pending.cqm_pktloss.contains(&addr) {
                     self.pending.cqm_pktloss.push(addr);
                 }
-                if let Some(l) = self.link.as_mut() {
-                    if addr == l.bss.bssid && l.peer_created && l.loss.is_none() {
-                        l.loss = Some(LinkLoss::Kickout);
-                    }
-                }
             }
             WmiEvent::Roam(r) if r.reason == WMI_ROAM_REASON_BEACON_MISS => {
+                // ath11k_mac_handle_beacon_miss_iter: only the named vdev,
+                // and only while it is up.
                 let up = self
                     .vif
                     .as_ref()
                     .is_some_and(|v| v.vdev_id == r.vdev_id && v.is_up);
                 let now = self.wmi.now_ms();
+                // ieee80211_mgd_probe_ap returns early while a hardware scan
+                // is running (`local->scanning`); ath11k's remain-on-channel
+                // is not a mac80211 scan.
+                let scanning = self.scan.state != ScanState::Idle && self.scan.roc.is_none();
                 if let (true, Some(l)) = (up, self.link.as_mut()) {
-                    l.conn_loss_deadline = Some(now + timeout::CONNECTION_LOSS as u64);
+                    // ieee80211_beacon_loss → ieee80211_mgd_probe_ap(sdata,
+                    // true): CQM beacon-loss notification, then the AP probe
+                    // (a poll already in progress is not restarted).
+                    if l.assoc && !scanning {
+                        self.pending.cqm_beacon_loss = true;
+                        l.connection_poll = true;
+                    }
+                    // ieee80211_queue_delayed_work(connection_loss_work,
+                    // ATH11K_CONNECTION_LOSS_HZ) leaves a pending work's
+                    // expiry unchanged.
+                    l.conn_loss_deadline
+                        .get_or_insert(now + timeout::CONNECTION_LOSS as u64);
                 }
             }
-            WmiEvent::PdevBssChanInfo(info) if info.pdev_id == self.caps.pdev_id => {
+            WmiEvent::PdevBssChanInfo(info) if self.pdev_event_ours(info.pdev_id) => {
                 // `IPQ8074_CC_FREQ_HERTZ` is also ath11k's default for this
                 // target's counter unit (ticks per millisecond). Linux's
                 // BSS survey path intentionally reports BSS RX, not total RX.
@@ -4096,10 +4494,11 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     noise_dbm: info.noise_floor as i8,
                     time_ms: info.total_ticks / COUNTER_TICKS_PER_MS,
                     time_busy_ms: info.busy_ticks / COUNTER_TICKS_PER_MS,
-                    time_rx_ms: info.rx_bss_ticks / COUNTER_TICKS_PER_MS,
-                    time_tx_ms: info.tx_ticks / COUNTER_TICKS_PER_MS,
+                    time_rx_ms: Some(info.rx_bss_ticks / COUNTER_TICKS_PER_MS),
+                    time_tx_ms: Some(info.tx_ticks / COUNTER_TICKS_PER_MS),
                 });
             }
+            WmiEvent::ChanInfo(info) => self.chan_info_event(&info),
             // `ar->dfs_block_radar_events` is radio-wide debug state; the
             // runtime records every report once in its `RadarDiagnostics`.
             WmiEvent::DfsRadarDetected(radar) if !self.dp.radar_events_blocked() => {
@@ -4147,7 +4546,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     }
 
     /// `ath11k_reg_chan_list_event` → `ath11k_reg_handle_chan_list(…,
-    /// IEEE80211_REG_UNSET_AP)`.
+    /// IEEE80211_REG_UNSET_AP)`. NARF hands the MAC the core's queued
+    /// start-up events after [`Self::new`], so a `Default` here is one
+    /// Linux would already have applied at `ath11k_mac_register`: apply
+    /// it now and, as for `New` (`ath11k_regd_update_work` → the
+    /// driver-initiated notifier → `ath11k_reg_update_chan_list`), queue
+    /// the regd update so a started pdev gets WMI_SCAN_CHAN_LIST again
+    /// instead of keeping the channel table `start` sent from the world
+    /// regd.
     fn reg_event(&mut self, info: &RegInfo) {
         let kind = self.vdev_kind();
         match self.reg.handle_chan_list(
@@ -4158,16 +4564,12 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             self.cfg.num_rxdma_per_pdev,
         ) {
             Ok(RegUpdate::New) => self.pending.regd_update = true,
-            Ok(RegUpdate::Default) => self.wiphy.apply_regd(&self.reg.current()),
-            Ok(RegUpdate::Unchanged) => {}
-            Err(e) => {
-                let detail = match e {
-                    super::mac_reg::RegError::Status(s) => s,
-                    super::mac_reg::RegError::BadPhy(p) => 0x100 | p,
-                    super::mac_reg::RegError::Build => 0x200,
-                };
-                MacError::new(step::REG_EVENT, detail, errno::EINVAL).report("reg chan list");
+            Ok(RegUpdate::Default) => {
+                self.wiphy.apply_regd(&self.reg.current());
+                self.pending.regd_update = true;
             }
+            Ok(RegUpdate::Unchanged) => {}
+            Err(e) => reg_chan_list_failed(e, "reg chan list"),
         }
     }
 
@@ -4651,12 +5053,53 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
     }
 
+    /// `ath11k_chan_info_event` (wmi.c:7945-8017): the per-channel survey
+    /// a scan reports. END_RESP only closes the report; outside a running
+    /// or aborting scan, or for a frequency that is not one of the wiphy's
+    /// channels (`freq_to_idx` out of `ar->survey`), the event is ignored.
+    /// START_RESP replaces the channel's survey with noise, time and busy
+    /// time; a non-zero `mac_clk_mhz` overrides `IPQ8074_CC_FREQ_HERTZ`.
+    fn chan_info_event(&mut self, info: &ChanInfo) {
+        if info.cmd_flags == WMI_CHAN_INFO_END_RESP {
+            return;
+        }
+        if !matches!(self.scan.state, ScanState::Running | ScanState::Aborting) {
+            return;
+        }
+        if self.wiphy.get(info.freq).is_none() {
+            return;
+        }
+        let ticks_per_ms = if info.mac_clk_mhz != 0 {
+            u64::from(info.mac_clk_mhz) * 1000
+        } else {
+            320_000
+        };
+        if info.cmd_flags == WMI_CHAN_INFO_START_RESP {
+            self.pending.bss_survey.push(BssSurvey {
+                frequency_mhz: info.freq,
+                noise_dbm: info.noise_floor as i8,
+                time_ms: u64::from(info.cycle_count) / ticks_per_ms,
+                time_busy_ms: u64::from(info.rx_clear_count) / ticks_per_ms,
+                time_rx_ms: None,
+                time_tx_ms: None,
+            });
+        }
+    }
+
+    /// `ath11k_mac_get_ar_by_pdev_id` (mac.c) for a pdev-addressed event:
+    /// a `single_pdev_only` part has one radio and takes the event whatever
+    /// `pdev_id` firmware put in it; otherwise the pdev id selects the
+    /// radio.
+    fn pdev_event_ours(&self, pdev_id: u32) -> bool {
+        self.cfg.single_pdev_only || pdev_id == self.caps.pdev_id
+    }
+
     /// `ieee80211_radar_detected` → `cfg80211_radar_event`: transition the
     /// active context to NOP, cancel CAC, and hold AP data until hostapd
     /// selects a different legal channel.  The NOP timer is regulatory, not
     /// firmware-requested, so it remains host-owned.
     fn dfs_radar_detected(&mut self, radar: &DfsRadarDetected) {
-        if radar.pdev_id != self.caps.pdev_id {
+        if !self.pdev_event_ours(radar.pdev_id) {
             return;
         }
         let Some(def) = self.vif.as_ref().and_then(|vif| vif.chanctx) else {
@@ -5018,7 +5461,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             return;
         }
         let result = async {
-            self.vdev_start_restart(&csa.def, true, true).await?;
+            self.vdev_start_restart(&csa.def, true).await?;
             let vdev_id = self.vif.as_ref().unwrap().vdev_id;
             let cmd = vdev_up_cmd(vdev_id, aid as u32, &bssid, None, 0, 0, None);
             self.cmd(cmd, step::VDEV_UP, 2, "CSA vdev up").await
@@ -5034,7 +5477,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             return;
         }
         self.vif.as_mut().unwrap().chanctx = Some(csa.def);
-        self.vif.as_mut().unwrap().txpower = self.wiphy.get(csa.def.freq).map(|c| c.max_power);
+        // The chanctx change recomputes bss_conf.txpower with the AP's
+        // retained ap_power_level.
+        let power = self.station_txpower(&csa.def);
+        self.vif.as_mut().unwrap().txpower = power;
         if let Err(error) = self.txpower_recalc().await {
             error.report("CSA txpower");
         }
@@ -5047,6 +5493,336 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 switched: true,
                 ..csa
             });
+        }
+    }
+
+    /// The associated AP's first beacon (`ieee80211_rx_mgmt_beacon`,
+    /// net/mac80211/mlme.c:7736-7746): `ieee80211_recalc_ps_vif` →
+    /// `BSS_CHANGED_PS` → `ath11k_mac_vif_setup_ps` now that
+    /// `ieee80211_powersave_allowed` can see `have_beacon`, then
+    /// `BSS_CHANGED_BEACON_INFO` → `WMI_VDEV_PARAM_DTIM_PERIOD` (ath11k
+    /// mac.c:3584-3599). Without it a station whose BSS entry came from a
+    /// probe response only stays in CAM for the whole association.
+    async fn station_first_beacon(&mut self) {
+        let Some(dtim) = self.pending.first_beacon_dtim.take() else {
+            return;
+        };
+        if !self
+            .link
+            .as_ref()
+            .is_some_and(|l| l.assoc && l.loss.is_none())
+        {
+            return;
+        }
+        let Some(vdev_id) = self.vif.as_ref().map(|v| v.vdev_id) else {
+            return;
+        };
+        if !self.vif.as_ref().is_some_and(|v| v.ps) {
+            self.setup_ps().await;
+        }
+        self.vif.as_mut().unwrap().dtim_period = dtim;
+        let _ = self
+            .vdev_param(vdev_id, WMI_VDEV_PARAM_DTIM_PERIOD, dtim)
+            .await;
+    }
+
+    /// `ieee80211_find_80211h_pwr_constr`, `ieee80211_find_cisco_dtpc` and
+    /// the level choice of `ieee80211_handle_pwr_constr`
+    /// (net/mac80211/mlme.c:3205-3352) for a beacon on the operating channel
+    /// `freq`. The 802.11h level is the Country element's channel power
+    /// minus the Power Constraint (floored at 0), only when the AP sets
+    /// Spectrum Management or Radio Measurement; a valid Cisco DTPC
+    /// vendor element (parse.c: OUI 00:40:96 type 0, length 6) gives a
+    /// signed dBm level; with both the smaller wins. `None` means neither
+    /// was advertised.
+    fn ap_power_level(
+        freq: u32,
+        band: Band,
+        capability: u16,
+        ies: &[u8],
+        pwr_constr: Option<u8>,
+    ) -> Option<i32> {
+        let mut level_80211h = None;
+        if capability & (capab::SPECTRUM_MGMT | capab::RADIO_MEASURE) != 0 {
+            if let Some(country) = frame::find_elem(ies, eid::COUNTRY) {
+                level_80211h = Self::country_chan_power(country, freq, band)
+                    .map(|chan_pwr| (chan_pwr - pwr_constr.unwrap_or(0) as i32).max(0));
+            }
+        }
+        // WLAN_EID_CISCO_VENDOR_SPECIFIC: the last valid element is kept.
+        let cisco = frame::elements(ies)
+            .0
+            .iter()
+            .rev()
+            .find(|e| {
+                e.id == eid::VENDOR_SPECIFIC
+                    && e.data.len() == 6
+                    && e.data[..4] == [0x00, 0x40, 0x96, 0x00]
+            })
+            .map(|e| e.data[4] as i8 as i32);
+        match (level_80211h, cisco) {
+            (Some(h), Some(c)) => Some(h.min(c)),
+            (h, c) => h.or(c),
+        }
+    }
+
+    /// `ieee80211_find_80211h_pwr_constr`'s Country-element walk: the
+    /// subband triplet covering the channel of `freq` (channel step 1 on
+    /// 2.4 GHz, 4 on 5 GHz; operating triplets ≥ 201 skipped). 6 GHz
+    /// triplets carry a reserved power field and are never used.
+    fn country_chan_power(country: &[u8], freq: u32, band: Band) -> Option<i32> {
+        // IEEE80211_COUNTRY_IE_MIN_LEN, even length.
+        if country.len() % 2 != 0 || country.len() < 6 {
+            return None;
+        }
+        let step = match band {
+            Band::Ghz2 => 1u32,
+            Band::Ghz5 => 4,
+            Band::Ghz6 => return None,
+        };
+        let chan = frame::freq_to_channel(freq);
+        for t in country[3..].chunks_exact(3) {
+            let first = t[0] as u32;
+            // IEEE80211_COUNTRY_EXTENSION_ID
+            if first >= 201 {
+                continue;
+            }
+            if (0..t[1] as u32).any(|i| first + i * step == chan) {
+                return Some(t[2] as i8 as i32);
+            }
+        }
+        None
+    }
+
+    /// `__ieee80211_recalc_txpower` for the station link: the operating
+    /// channel's `ieee80211_chandef_max_power` (the channel limit for every
+    /// width ath11k uses), capped by `ap_power_level`.
+    fn station_txpower(&self, def: &ChanDef) -> Option<i32> {
+        let max = self.wiphy.get(def.freq)?.max_power;
+        Some(match self.link.as_ref().and_then(|l| l.ap_power_level) {
+            Some(ap) => max.min(ap),
+            None => max,
+        })
+    }
+
+    /// The deferred effects of the associated AP's beacons, in
+    /// mac80211 / ath11k order: the first beacon's `BSS_CHANGED_PS`, then
+    /// one `ath11k_mac_bss_info_changed` with `BEACON_INFO` (DTIM, mac.c:
+    /// 3584), `ERP_*` (mac.c:3634-3690) and `TXPOWER` (mac.c:3700).
+    async fn station_beacon_changes(&mut self) {
+        self.station_first_beacon().await;
+        let (cts, slot, preamble) = core::mem::take(&mut self.pending.station_erp);
+        if (cts || slot || preamble) && self.link.as_ref().is_some_and(|l| l.assoc) {
+            self.bss_erp_changed(cts, slot, preamble).await;
+        }
+        self.station_txpower_deferred().await;
+        self.station_rc_update().await;
+    }
+
+    /// `ieee80211_rx_h_action` / `ieee80211_iface_process_skb` for the
+    /// AP's HT and VHT actions (net/mac80211/rx.c:3619-3742,
+    /// iface.c:1600-1650). The caller checked SA = BSSID and DA = us.
+    fn rc_action_rx(&mut self, f: &[u8]) {
+        const WLAN_HT_ACTION_NOTIFY_CHANWIDTH: u8 = 0;
+        const WLAN_VHT_ACTION_OPMODE_NOTIF: u8 = 2;
+        let category = f[frame::MGMT_HDR_LEN];
+        let Some(l) = self.link.as_mut().filter(|l| l.assoc) else {
+            return;
+        };
+        let changed = if category == WLAN_CATEGORY_HT {
+            // "reject HT action frames from stations not supporting HT or
+            // not HE Capable"; then action + chanwidth must be present.
+            if !l.sta.ht_cap.ht_supported && l.he.is_none()
+                || f.len() < frame::IEEE80211_MIN_ACTION_SIZE + 2
+            {
+                return;
+            }
+            // WLAN_HT_ACTION_SMPS is AP-only ("goto handled" for a
+            // station); other HT actions are invalid.
+            if f[frame::MGMT_HDR_LEN + 1] != WLAN_HT_ACTION_NOTIFY_CHANWIDTH {
+                return;
+            }
+            // The chanwidth byte: rx.c reads it within the 2-byte minimum
+            // only for SMPS; NOTIFY_CHANWIDTH's ht_notify_cw.chanwidth is
+            // the byte after the action code.
+            let Some(&chanwidth) = f.get(frame::MGMT_HDR_LEN + 2) else {
+                return;
+            };
+            // IEEE80211_HT_CHANWIDTH_20MHZ (0) / _ANY (1); "If it doesn't
+            // support 40 MHz it can't change ...".
+            if chanwidth > 1 || l.sta.ht_cap.cap & peer::ht::SUP_WIDTH_20_40 == 0 {
+                return;
+            }
+            // ieee80211_ht_handle_chanwidth_notif (ht.c:607-643).
+            l.cur_max_bandwidth = Some(if chanwidth == 0 {
+                peer::StaBw::Bw20
+            } else {
+                l.sta_cap_bw
+            });
+            Self::sta_recalc_bw(l)
+        } else {
+            // WLAN_CATEGORY_VHT: action code, then the operating mode.
+            if f.len() < frame::IEEE80211_MIN_ACTION_SIZE + 2
+                || f[frame::MGMT_HDR_LEN + 1] != WLAN_VHT_ACTION_OPMODE_NOTIF
+            {
+                return;
+            }
+            let Some(&opmode) = f.get(frame::MGMT_HDR_LEN + 2) else {
+                return;
+            };
+            Self::vht_handle_opmode(l, opmode)
+        };
+        self.pending.station_rc_changed |= changed;
+    }
+
+    /// `ieee80211_sta_cur_vht_bw` → `link_sta->pub->bandwidth`: the AP's
+    /// capability, `cur_max_bandwidth` and the operating channel width, and
+    /// `ath11k_mac_op_sta_rc_update`'s `IEEE80211_RC_BW_CHANGED` bookkeeping
+    /// (`arsta->bw_prev = arsta->bw; arsta->bw =
+    /// ath11k_mac_ieee80211_sta_bw_to_wmi`, mac.c:5238-5264, 5314-5352).
+    fn sta_recalc_bw(l: &mut Link) -> u32 {
+        let mut bw = l.sta_cap_bw.min(peer::chan_width_rx_bw(l.def.width));
+        if let Some(max) = l.cur_max_bandwidth {
+            bw = bw.min(max);
+        }
+        if l.sta.bandwidth == Some(bw) {
+            return 0;
+        }
+        l.sta.bandwidth = Some(bw);
+        l.rc_bw_prev = l.rc_bw;
+        // WMI_PEER_CHWIDTH_20MHZ / 40 / 80 / 160 (wmi.h:2195-2198).
+        l.rc_bw = match bw {
+            peer::StaBw::Bw20 => 0,
+            peer::StaBw::Bw40 => 1,
+            peer::StaBw::Bw80 => 2,
+            peer::StaBw::Bw160 => 3,
+        };
+        RC_BW_CHANGED
+    }
+
+    /// `__ieee80211_vht_handle_opmode` (net/mac80211/vht.c:647-720).
+    fn vht_handle_opmode(l: &mut Link, opmode: u8) -> u32 {
+        // IEEE80211_OPMODE_NOTIF_*.
+        const CHANWIDTH_MASK: u8 = 0x03;
+        const BW_160_80P80: u8 = 0x04;
+        const RX_NSS_MASK: u8 = 0x70;
+        const RX_NSS_TYPE_BF: u8 = 0x80;
+        // "ignore - no support for BF yet"
+        if opmode & RX_NSS_TYPE_BF != 0 {
+            return 0;
+        }
+        let mut changed = 0;
+        let nss = ((opmode & RX_NSS_MASK) >> 4) + 1;
+        // "Ignore NSS change to invalid %d" above capa_nss.
+        if l.op_mode_nss != Some(nss) && nss <= l.capa_nss {
+            l.op_mode_nss = Some(nss);
+            if nss != l.sta.rx_nss {
+                l.sta.rx_nss = nss;
+                changed |= RC_NSS_CHANGED;
+            }
+        }
+        l.cur_max_bandwidth = Some(match opmode & CHANWIDTH_MASK {
+            0 => peer::StaBw::Bw20,
+            1 => peer::StaBw::Bw40,
+            2 if opmode & BW_160_80P80 != 0 => peer::StaBw::Bw160,
+            2 => peer::StaBw::Bw80,
+            // IEEE80211_OPMODE_NOTIF_CHANWIDTH_160MHZ (legacy).
+            _ => peer::StaBw::Bw160,
+        });
+        changed | Self::sta_recalc_bw(l)
+    }
+
+    /// `ath11k_sta_rc_update_wk` (ath11k mac.c:4992-5100) for the BSS peer:
+    /// a bandwidth increase sends `WMI_PEER_PHYMODE` then `WMI_PEER_CHWIDTH`,
+    /// a decrease the reverse (a failed first command skips the rest, as
+    /// its `goto err_rc_bw_changed`); then `WMI_PEER_NSS` with
+    /// `max(1, rx_nss)` capped by the bitrate mask's `ath11k_mac_max_nss`.
+    async fn station_rc_update(&mut self) {
+        let changed = core::mem::take(&mut self.pending.station_rc_changed);
+        if changed == 0 {
+            return;
+        }
+        let Some(l) = self.link.clone().filter(|l| l.assoc && l.peer_created) else {
+            return;
+        };
+        let Some(vdev_id) = self.vif.as_ref().map(|v| v.vdev_id) else {
+            return;
+        };
+        let addr = l.bss.bssid;
+        if changed & RC_BW_CHANGED != 0 {
+            // ath11k_peer_assoc_h_phymode with the updated bandwidth.
+            let phymode = peer::peer_assoc_prepare(&peer::PeerAssocInput {
+                he: l.he.as_ref(),
+                vdev_id,
+                aid: self.vif.as_ref().map_or(0, |v| v.aid),
+                assoc_capability: l.assoc_capability,
+                listen_interval: self.cfg.listen_interval as u32,
+                nss_ratio_info: self.caps.pdev.nss_ratio_info,
+                def: l.def,
+                sta: &l.sta,
+                rsn: l.rsn.is_some(),
+                wpa: false,
+            })
+            .peer_phymode;
+            let order = if l.rc_bw > l.rc_bw_prev {
+                [
+                    (peer_param::PHYMODE, phymode),
+                    (peer_param::CHWIDTH, l.rc_bw),
+                ]
+            } else {
+                [
+                    (peer_param::CHWIDTH, l.rc_bw),
+                    (peer_param::PHYMODE, phymode),
+                ]
+            };
+            for (i, (param, value)) in order.into_iter().enumerate() {
+                let c = peer_set_param_cmd(&addr, vdev_id, param, value);
+                let sent = self
+                    .cmd(c, step::PEER_ASSOC, 0x100 | param, "sta rc update")
+                    .await;
+                if sent.is_err() && i == 0 {
+                    return;
+                }
+            }
+        }
+        if changed & RC_NSS_CHANGED != 0 {
+            let selection = self.bitrate_mask.band(nl80211_band(l.def.band));
+            let mut nss = (l.sta.rx_nss as u32).max(1);
+            if let Some(max) = peer::tx_bitrate_max_nss(selection) {
+                nss = nss.min(max);
+            }
+            let c = peer_set_param_cmd(&addr, vdev_id, peer_param::NSS, nss);
+            let _ = self
+                .cmd(
+                    c,
+                    step::PEER_ASSOC,
+                    0x100 | peer_param::NSS,
+                    "sta rc update nss",
+                )
+                .await;
+        }
+    }
+
+    /// `BSS_CHANGED_TXPOWER` after `ieee80211_handle_pwr_constr` changed the
+    /// AP level: `arvif->txpower = bss_conf->txpower` and
+    /// `ath11k_mac_txpower_recalc` (ath11k mac.c:3700-3706), only when the
+    /// recomputed power differs.
+    async fn station_txpower_deferred(&mut self) {
+        if !core::mem::take(&mut self.pending.station_txpower) {
+            return;
+        }
+        let Some(def) = self.vif.as_ref().and_then(|v| v.chanctx) else {
+            return;
+        };
+        let Some(power) = self.station_txpower(&def) else {
+            return;
+        };
+        if self.vif.as_ref().and_then(|v| v.txpower) == Some(power) {
+            return;
+        }
+        self.vif.as_mut().unwrap().txpower = Some(power);
+        if let Err(e) = self.txpower_recalc().await {
+            e.report("AP power constraint txpower");
         }
     }
 
@@ -5077,25 +5853,49 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
         self.process_back().await;
         self.mfp_deferred().await;
+        self.station_beacon_changes().await;
         self.finish_channel_switch().await;
         self.finish_ap_channel_switch().await;
         self.finish_ap_color_change().await;
         self.flush_ap_probe_responses().await;
         self.finish_dfs_timers();
         if let Some(cc) = self.pending.new_alpha2.take() {
+            // ath11k_update_11d / ath11k_reg_set_cc: `ar->alpha2`, then
+            // WMI_SET_CURRENT_COUNTRY. Linux only warns on a send failure;
+            // NARF reports it (the firmware's refusal comes later, as a
+            // failed-status REG event, and only warns). The pdev-wide
+            // 11D_NEW_COUNTRY reaches every vdev MAC of the radio; Linux
+            // sends once per `ar` (core.c:2393-2414), so only the radio's
+            // root MAC sends and the others just record `ar->alpha2`.
             self.alpha2 = cc;
-            let c = set_current_country_cmd(self.caps.pdev_id, [cc[0], cc[1], 0]);
-            let _ = self
-                .cmd(c, step::SCAN_11D, 0, "11d set current country")
-                .await;
+            if Self::radio_root(&self.cfg) {
+                let c = set_current_country_cmd(self.caps.pdev_id, [cc[0], cc[1], 0]);
+                let _ = self.cmd(c, step::SCAN_11D, 0, "set current country").await;
+            }
         }
-        // ath11k_regd_update_chan_list_work waits for a running hw scan
-        // before sending; keep the update queued until then.
-        if self.pending.regd_update && self.scan.state == ScanState::Idle {
+        // ath11k_regd_update_work → regulatory_set_wiphy_regd: the wiphy
+        // takes the regd at once; the driver-initiated notifier queues the
+        // channel-list work only while ATH11K_STATE_ON (reg.c:57-66).
+        if self.pending.regd_update {
             self.pending.regd_update = false;
             self.wiphy.apply_regd(&self.reg.current());
-            if self.started {
-                let _ = self.send_chan_list().await;
+            if self.started && self.pending.chan_list_update.is_none() {
+                self.pending.chan_list_update = Some(now.saturating_add(ATH11K_SCAN_TIMEOUT_MS));
+            }
+        }
+        // ath11k_regd_update_chan_list_work (reg.c:798-842): wait for a
+        // running 11d scan to complete, at most ATH11K_SCAN_TIMEOUT_HZ
+        // (then the 11d state is forced IDLE), and for a running hw scan;
+        // then send.
+        if let Some(deadline) = self.pending.chan_list_update {
+            if self.state_11d != State11d::Idle && now >= deadline {
+                self.state_11d = State11d::Idle;
+            }
+            if self.state_11d == State11d::Idle && self.scan.state == ScanState::Idle {
+                self.pending.chan_list_update = None;
+                if self.started {
+                    let _ = self.send_chan_list().await;
+                }
             }
         }
     }
@@ -5136,10 +5936,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             return fail(step::START_DP, 1, e, "ppdu stats req");
         }
         self.pdev_param(WMI_PDEV_PARAM_MESH_MCAST_ENABLE, 1).await?;
-        // __ath11k_set_antenna(ar, cfg_tx_chainmask, cfg_rx_chainmask)
+        // __ath11k_set_antenna(ar, cfg_tx_chainmask, cfg_rx_chainmask),
+        // whose result ath11k_mac_op_start ignores (mac.c:6698).
         let (tx, rx) = (self.cfg_tx_chain_mask, self.cfg_rx_chain_mask);
-        self.pdev_param(WMI_PDEV_PARAM_TX_CHAIN_MASK, tx).await?;
-        self.pdev_param(WMI_PDEV_PARAM_RX_CHAIN_MASK, rx).await?;
+        self.start_chain_masks(tx, rx).await;
         // ath11k_reg_update_chan_list(ar, false): the return value is
         // ignored by ath11k_mac_op_start.
         let _ = self.send_chan_list().await;
@@ -5170,6 +5970,30 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             self.pdev_param(WMI_PDEV_PARAM_IDLE_PS_CONFIG, 1).await?;
         }
         Ok(())
+    }
+
+    /// `__ath11k_set_antenna`'s firmware half during `ath11k_mac_op_start`
+    /// (mac.c:6095-6111): a TX chain-mask failure is warned and skips the
+    /// RX mask, an RX failure is warned; neither fails the start, since
+    /// the caller drops the result. Not latched: Linux only warns.
+    async fn start_chain_masks(&mut self, tx: u32, rx: u32) {
+        for (id, mask, which) in [
+            (WMI_PDEV_PARAM_TX_CHAIN_MASK, tx, "tx"),
+            (WMI_PDEV_PARAM_RX_CHAIN_MASK, rx, "rx"),
+        ] {
+            let c = pdev_set_param_cmd(id, mask, self.caps.pdev_id);
+            if let Err(e) = self.wmi.send(c).await {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    crate::ath11k::platform::Console,
+                    "  ath11k: mac: failed to set {}-chainmask: -{}, req {:#x}",
+                    which,
+                    e,
+                    mask
+                );
+                return;
+            }
+        }
     }
 
     /// Join a pdev already started by a sibling virtual interface.  This
@@ -5339,7 +6163,13 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             pdev_id: self.caps.pdev_id,
             ..Default::default()
         };
-        // ath11k_mac_setup_vdev_params_mbssid: non-AP vifs leave both 0.
+        // ath11k_mac_setup_vdev_create_params → ath11k_mac_setup_vdev_params_mbssid
+        // (ath11k mac.c:6798-6849): a vif without a transmitting BSS is
+        // WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP (tx vdev 0). Firmware takes the
+        // role here unless it wants it in VDEV_START.
+        if !self.svc(WMI_TLV_SERVICE_MBSS_PARAM_IN_VDEV_START_SUPPORT) {
+            p.mbssid_flags = WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP;
+        }
         if self.caps.pdev.supported_bands & WMI_HOST_WLAN_2G_CAP != 0 {
             p.chains_2g = Chains { tx: nt, rx: nr };
         }
@@ -7432,7 +8262,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         // DFS-usable target starts its own CAC below.
         self.abort_ap_dfs_cac();
         self.dp.ap_dfs_cac(vdev_id, false);
-        self.vdev_start_restart(&csa.def, true, true).await?;
+        self.vdev_start_restart(&csa.def, true).await?;
         let updated_mbssid_beacons = if mbssid.is_transmitting() {
             let base = Self::ap_beacon(&beacon_head, dtim_period, &beacon_tail);
             let Some(beacons) =
@@ -8318,7 +9148,11 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     };
                     alloc::vec![(
                         station.mac,
-                        station.pairwise_key.as_ref().map(|(idx, _, _)| *idx)
+                        station.pairwise_key.as_ref().map(|(idx, suite, key)| (
+                            *idx,
+                            *suite,
+                            key.len()
+                        ))
                     )]
                 }
                 None => ap
@@ -8327,7 +9161,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     .map(|station| {
                         (
                             station.mac,
-                            station.pairwise_key.as_ref().map(|(idx, _, _)| *idx),
+                            station
+                                .pairwise_key
+                                .as_ref()
+                                .map(|(idx, suite, key)| (*idx, *suite, key.len())),
                         )
                     })
                     .collect::<Vec<_>>(),
@@ -8335,11 +9172,11 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         };
         let vdev_id = self.vif.as_ref().unwrap().vdev_id;
         for (station, pairwise_key) in stations {
-            if let Some(idx) = pairwise_key {
+            if let Some((idx, suite, key_len)) = pairwise_key {
                 // Peer teardown must progress even if a damaged firmware
                 // rejects a DISABLE_KEY completion, as in mac80211's
                 // best-effort sta flush.
-                let _ = self.disable_key(station, idx, true).await;
+                let _ = self.disable_key(station, idx, true, suite, key_len).await;
             }
             // Stop data selection before handing the peer to the DP
             // teardown path; an in-flight Ethernet TX cannot target a
@@ -8478,8 +9315,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 // Same-material PTK reinstallation is a KRACK no-op.
                 return Ok(());
             }
-            if let Some((idx, _, _)) = previous {
-                self.disable_key(peer, idx, true).await?;
+            if let Some((idx, suite, old)) = previous {
+                self.disable_key(peer, idx, true, suite, old.len()).await?;
             }
             self.install_key_with_cipher(peer, key.idx, &key.key, true, key.cipher)
                 .await?;
@@ -8569,24 +9406,27 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     "AP del PTK (no peer)",
                 );
             };
-            let present = self.ap.as_ref().is_some_and(|ap| {
-                ap.stations.iter().any(|station| {
-                    station.mac == peer
-                        && station
+            let present = self.ap.as_ref().and_then(|ap| {
+                ap.stations
+                    .iter()
+                    .filter(|station| station.mac == peer)
+                    .find_map(|station| {
+                        station
                             .pairwise_key
                             .as_ref()
-                            .is_some_and(|(key_idx, _, _)| *key_idx == idx)
-                })
+                            .filter(|(key_idx, _, _)| *key_idx == idx)
+                            .map(|(_, suite, key)| (*suite, key.len()))
+                    })
             });
-            if !present {
+            let Some((suite, key_len)) = present else {
                 return fail(
                     step::KEY_INSTALL,
                     0x431,
                     errno::ENOENT,
                     "AP del PTK (missing)",
                 );
-            }
-            self.disable_key(peer, idx, true).await?;
+            };
+            self.disable_key(peer, idx, true, suite, key_len).await?;
             let station = self
                 .ap
                 .as_mut()
@@ -8615,19 +9455,23 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             (
                 self.vif.as_ref().unwrap().addr,
                 !ap.stations.is_empty(),
-                ap.group_keys.iter().any(|key| key.idx == idx),
+                ap.group_keys
+                    .iter()
+                    .find(|key| key.idx == idx)
+                    .map(|key| (key.cipher, key.key.len())),
             )
         };
-        if !present {
+        let Some((suite, key_len)) = present else {
             return fail(
                 step::KEY_INSTALL,
                 0x434,
                 errno::ENOENT,
                 "AP del GTK (missing)",
             );
-        }
+        };
         if !has_clients {
-            self.disable_key(own_addr, idx, false).await?;
+            self.disable_key(own_addr, idx, false, suite, key_len)
+                .await?;
         }
         let vdev_id = self.vif.as_ref().unwrap().vdev_id;
         let keys_remain = {
@@ -9040,7 +9884,22 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 }
             }
             scan_event::DEQUEUED => self.scan_finish(),
-            // BSS_CHANNEL / FOREIGN_CHAN only move ar->scan_channel.
+            // ath11k_wmi_event_scan_foreign_chan: in a RUNNING / ABORTING
+            // scan it moves ar->scan_channel and, for a ROC scan on
+            // `roc_freq`, completes `scan.on_channel`.
+            scan_event::FOREIGN_CHAN => {
+                if matches!(self.scan.state, ScanState::Running | ScanState::Aborting) {
+                    if let Some(roc) = self
+                        .scan
+                        .roc
+                        .as_mut()
+                        .filter(|roc| roc.frequency_mhz == s.channel_freq)
+                    {
+                        roc.on_channel = true;
+                    }
+                }
+            }
+            // BSS_CHANNEL only moves ar->scan_channel.
             _ => {}
         }
     }
@@ -9170,11 +10029,76 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     let mut ours = false;
                     if let Some(l) = self.link.as_mut() {
                         if hdr.bssid == l.bss.bssid {
-                            // ath11k_mac_handle_beacon: cancel connection_loss_work,
+                            // ath11k_mac_handle_beacon: cancel connection_loss_work;
+                            // ieee80211_rx_mgmt_beacon: "cancelling AP probe due
+                            // to a received beacon" (ieee80211_reset_ap_probe);
                             // and refresh the associated cfg80211 BSS's
                             // beacon IEs before CSA/TPE consumers inspect it.
                             l.conn_loss_deadline = None;
+                            l.connection_poll = false;
+                            if l.assoc && !l.have_beacon {
+                                // "If we haven't had a beacon before, tell the
+                                // driver about the DTIM period" and
+                                // re-evaluate power save (mlme.c:7736-7746);
+                                // "a few bogus AP send dtim_period = 0 or no
+                                // TIM IE".
+                                let dtim = ies.tim.map_or(0, |(_, period)| period).max(1);
+                                self.pending.first_beacon_dtim = Some(dtim as u32);
+                            }
                             l.have_beacon = true;
+                            if l.assoc {
+                                // ieee80211_handle_bss_capability (mlme.c:
+                                // 3897-3940) on every changed beacon.
+                                let (erp_valid, erp) = ies.erp.map_or((false, 0), |e| (true, e));
+                                let use_prot = erp_valid && erp & frame::erp::USE_PROTECTION != 0;
+                                let short_pre = if erp_valid {
+                                    erp & frame::erp::BARKER_PREAMBLE == 0
+                                } else {
+                                    b.capability & capab::SHORT_PREAMBLE != 0
+                                };
+                                let short_slot = b.capability & capab::SHORT_SLOT_TIME != 0
+                                    || l.def.band != Band::Ghz2;
+                                if let Some(v) = self.vif.as_mut() {
+                                    let erp_changed = &mut self.pending.station_erp;
+                                    if use_prot != v.use_cts_prot {
+                                        v.use_cts_prot = use_prot;
+                                        erp_changed.0 = true;
+                                    }
+                                    if short_slot != v.use_short_slot {
+                                        v.use_short_slot = short_slot;
+                                        erp_changed.1 = true;
+                                    }
+                                    if short_pre != v.use_short_preamble {
+                                        v.use_short_preamble = short_pre;
+                                        erp_changed.2 = true;
+                                    }
+                                }
+                                // ieee80211_rx_mgmt_beacon: "if
+                                // (elems->opmode_notif)
+                                // ieee80211_vht_handle_opmode" (mlme.c).
+                                if let Some(&opmode) = frame::find_elem(b.ies, eid::OPMODE_NOTIF)
+                                    .and_then(|d| d.first())
+                                {
+                                    self.pending.station_rc_changed |=
+                                        Self::vht_handle_opmode(l, opmode);
+                                }
+                                // ieee80211_rx_mgmt_beacon →
+                                // ieee80211_handle_pwr_constr on the
+                                // operating channel; no advertised level
+                                // leaves the previous one in place.
+                                if let Some(level) = Self::ap_power_level(
+                                    l.def.freq,
+                                    l.def.band,
+                                    b.capability,
+                                    b.ies,
+                                    ies.power_constraint,
+                                ) {
+                                    if l.ap_power_level != Some(level) {
+                                        l.ap_power_level = Some(level);
+                                        self.pending.station_txpower = true;
+                                    }
+                                }
+                            }
                             l.last_signal = Some(st.signal);
                             l.bss.capability = b.capability;
                             l.bss.beacon_int = b.beacon_int;
@@ -9263,6 +10187,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     } else {
                         self.queue_channel_switch(&ies, false);
                     }
+                    return;
+                }
+                if matches!(f[frame::MGMT_HDR_LEN], WLAN_CATEGORY_HT | WLAN_CATEGORY_VHT) {
+                    self.rc_action_rx(f);
                     return;
                 }
                 if f[frame::MGMT_HDR_LEN] == frame::WLAN_CATEGORY_SPECTRUM_MGMT
@@ -9368,17 +10296,62 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
     }
 
-    /// mac80211's probe request elements for the scan (`req->ie`),
-    /// built per band like `ieee80211_build_preq_ies` with
-    /// `SINGLE_SCAN_ON_ALL_BANDS`: rates + extended rates + HT
-    /// capabilities for 2.4 GHz, rates + HT + VHT capabilities for 5 GHz.
-    fn probe_req_ies(&self) -> Vec<u8> {
+    /// The Probe Request IEs mac80211 hands `ath11k_mac_op_hw_scan` as
+    /// `req->ie`: `ieee80211_prep_hw_scan` → `ieee80211_build_preq_ies`
+    /// (net/mac80211/scan.c, util.c `ieee80211_put_preq_ies` /
+    /// `ieee80211_put_preq_ies_band`). ath11k sets
+    /// `SINGLE_SCAN_ON_ALL_BANDS`, so one buffer carries a block for every
+    /// band a requested channel is on, in band order. Each block restarts the
+    /// split of the caller's IEs at offset 0: Supported Rates, the custom
+    /// `before_extrates` IEs, Extended Supported Rates, `before_ht`, HT
+    /// Capabilities, `before_vht`, VHT Capabilities (only when a band channel
+    /// allows 80 MHz), `before_he`, HE Capabilities (unadjusted, when a band
+    /// channel allows HE) and HE 6 GHz Band Capabilities (SM PS disabled,
+    /// when a 6 GHz channel allows HE). The caller's IEs after the last
+    /// block's split follow. The scan chandef has no channel, so no DS
+    /// Parameter Set is added.
+    fn probe_req_ies(&self, freqs: &[u32], ie: &[u8]) -> Vec<u8> {
+        const BEFORE_EXTRATES: &[u8] = &[
+            eid::SSID,
+            eid::SUPP_RATES,
+            10, // WLAN_EID_REQUEST
+        ];
+        const BEFORE_HT: &[u8] = &[eid::DS_PARAMS, eid::SUPPORTED_REGULATORY_CLASSES];
+        const BEFORE_VHT: &[u8] = &[
+            eid::BSS_COEX_2040,
+            eid::EXT_CAPABILITY,
+            84, // WLAN_EID_SSID_LIST
+            97, // WLAN_EID_CHANNEL_USAGE
+            eid::INTERWORKING,
+            114, // WLAN_EID_MESH_ID
+        ];
+        const BEFORE_HE: &[u8] = &[
+            eid::EXTENSION,
+            2,   // WLAN_EID_EXT_FILS_REQ_PARAMS
+            239, // WLAN_EID_AP_CSN
+        ];
+        // cfg80211_any_usable_channels(wiphy, BIT(band), prohibited).
+        let usable = |band: Band, prohibited: u32| {
+            self.wiphy
+                .band(band)
+                .iter()
+                .any(|c| c.flags & (chan_flag::DISABLED | prohibited) == 0)
+        };
         let mut out = Vec::new();
-        for b in [Band::Ghz2, Band::Ghz5] {
-            if self.wiphy.band(b).is_empty() {
+        let mut offset = 0;
+        for band in [Band::Ghz2, Band::Ghz5, Band::Ghz6] {
+            // bands_used: the bands of the request's channels (every
+            // registered band for a request that names none).
+            let used = if freqs.is_empty() {
+                true
+            } else {
+                freqs.iter().any(|&f| freq_band(f) == band)
+            };
+            if !used || self.wiphy.band(band).is_empty() {
                 continue;
             }
-            let rates: Vec<u8> = peer::sband_rates(b)
+            offset = 0;
+            let rates: Vec<u8> = peer::sband_rates(band)
                 .iter()
                 .map(|&(br, _)| br.div_ceil(5) as u8)
                 .collect();
@@ -9386,13 +10359,20 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             out.push(eid::SUPP_RATES);
             out.push(n as u8);
             out.extend_from_slice(&rates[..n]);
+            let next = frame::ie_split(ie, BEFORE_EXTRATES, offset);
+            out.extend_from_slice(&ie[offset..next]);
+            offset = next;
             if rates.len() > 8 {
                 out.push(eid::EXT_SUPP_RATES);
                 out.push((rates.len() - 8) as u8);
                 out.extend_from_slice(&rates[8..]);
             }
-            let ht = self.own.ht(b);
-            if ht.ht_supported {
+            let next = frame::ie_split(ie, BEFORE_HT, offset);
+            out.extend_from_slice(&ie[offset..next]);
+            offset = next;
+            // The 6 GHz sband carries no HT / VHT capabilities.
+            let ht = self.own.ht(band);
+            if band != Band::Ghz6 && ht.ht_supported {
                 frame::HtCapIe {
                     cap_info: ht.cap,
                     ampdu_params_info: ht.ampdu_factor | (ht.ampdu_density << 2),
@@ -9403,7 +10383,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 }
                 .put(&mut out);
             }
-            if let Some(v) = self.own.vht(b) {
+            let next = frame::ie_split(ie, BEFORE_VHT, offset);
+            out.extend_from_slice(&ie[offset..next]);
+            offset = next;
+            if let (Some(v), true) = (self.own.vht(band), usable(band, chan_flag::NO_80MHZ)) {
                 frame::VhtCapIe {
                     vht_cap_info: v.cap,
                     rx_mcs_map: v.rx_mcs_map,
@@ -9413,7 +10396,23 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 }
                 .put(&mut out);
             }
+            let next = frame::ie_split(ie, BEFORE_HE, offset);
+            out.extend_from_slice(&ie[offset..next]);
+            offset = next;
+            if let (Some(h), true) = (self.own_he(band), usable(band, chan_flag::NO_HE)) {
+                out.extend_from_slice(&he::put_he_cap_unlimited(h));
+            }
+            if usable(Band::Ghz6, chan_flag::NO_HE) {
+                if let Some(c) = self
+                    .own_he_6ghz
+                    .and_then(|c| he::put_he_6ghz_cap_smps(c, peer::sm_ps::DISABLED))
+                {
+                    out.extend_from_slice(&c);
+                }
+            }
         }
+        // "add any remaining custom IEs"
+        out.extend_from_slice(&ie[offset..]);
         out
     }
 
@@ -9484,14 +10483,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         if self.cfg.single_pdev_only {
             arg.scan_ctrl_flags |= scan_flag::FILTER_PROBE_REQ;
         }
+        // `ath11k_mac_op_hw_scan` copies mac80211's `req->ie` whenever it
+        // is non-empty, which it always is (the rates are unconditional),
+        // passive scans included.
+        arg.extraie = self.probe_req_ies(freqs, extra_ies);
         if ssids.is_empty() {
             arg.scan_ctrl_flags |= scan_flag::PASSIVE;
         } else {
             arg.ssids = ssids.to_vec();
-            arg.extraie = self.probe_req_ies();
-            // mac80211's `ieee80211_build_preq_ies` appends the raw
-            // nl80211 bytes after its generated rates/capabilities.
-            arg.extraie.extend_from_slice(extra_ies);
         }
         if let Some(random_mac) = random_mac {
             // `ath11k_mac_op_hw_scan`: cfg80211 has already ensured that
@@ -9730,9 +10729,16 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 frequency_mhz,
                 duration_ms,
                 started: false,
+                on_channel: false,
             }),
         };
-        let mut arg = ScanReqParams::start_scan_init(false, false);
+        // ath11k_wmi_start_scan_init, as for every scan: medium priority
+        // while the 11d scan prepares, PASSIVE_SCAN_START_TIME_ENHANCE when
+        // the firmware advertises it.
+        let mut arg = ScanReqParams::start_scan_init(
+            self.state_11d == State11d::Preparing,
+            self.svc(WMI_TLV_SERVICE_PASSIVE_SCAN_START_TIME_ENHANCE),
+        );
         arg.vdev_id = vdev_id;
         arg.scan_id = ATH11K_SCAN_ID;
         // Linux uses twice WIPHY_MAX_ROC_DURATION (10 s) so its delayed
@@ -9758,15 +10764,39 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             };
             return Err(error);
         }
+        // ath11k_wmi_event_scan_started: `ieee80211_ready_on_channel` at
+        // STARTED, before the on-channel wait below.
         let roc = self.scan.roc.as_mut().unwrap();
         roc.started = true;
-        self.scan.deadline = Some(self.wmi.now_ms() + duration_ms as u64);
         self.pending.roc_events.push_back(RemainOnChannelEvent {
             cookie,
             frequency_mhz,
             duration_ms,
             started: true,
         });
+        // `wait_for_completion_timeout(&ar->scan.on_channel, 3 * HZ)`: the
+        // FOREIGN_CHAN event for `roc_freq` says firmware is on the
+        // channel. Without it Linux stops the scan and fails with
+        // -ETIMEDOUT; the scan's completion then reports the expiry.
+        const ROC_ON_CHANNEL_MS: u32 = 3000;
+        let on_channel = self
+            .wait_for(ROC_ON_CHANNEL_MS, |s| {
+                s.scan.roc.is_some_and(|roc| roc.on_channel).then_some(())
+            })
+            .await;
+        if on_channel.is_none() {
+            if self.scan.state != ScanState::Idle {
+                self.scan_abort().await;
+            }
+            return fail(
+                step::ROC_START,
+                frequency_mhz,
+                errno::ETIMEDOUT,
+                "remain on channel (no FOREIGN_CHAN)",
+            );
+        }
+        // The ROC timeout work is queued for `duration` only now.
+        self.scan.deadline = Some(self.wmi.now_ms() + duration_ms as u64);
         Ok(())
     }
 
@@ -9967,13 +10997,25 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 )
             }
         };
+        if let Some((plan, _)) = rsn.as_ref() {
+            self.tkip_countermeasures_check(plan)?;
+        }
         if self.scan.state != ScanState::Idle {
             // ieee80211_prep_connection: "Cancel scan to ensure that
             // nothing interferes with connection".
             self.scan_abort().await;
         }
-        let r = self
-            .join(&bss, &ies, &req.ssid, rsn, external, &req.ie, prev_bssid)
+        self.pmksa_fallback = false;
+        let mut r = self
+            .join(
+                &bss,
+                &ies,
+                &req.ssid,
+                rsn.clone(),
+                external,
+                &req.ie,
+                prev_bssid,
+            )
             .await;
         if r.is_err() {
             let (assoc, reason) = self
@@ -9981,6 +11023,21 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 .as_ref()
                 .map_or((false, 0), |l| (l.assoc, l.deauth_reason));
             self.teardown(assoc, reason).await;
+            if core::mem::take(&mut self.pmksa_fallback) {
+                // sme_event_assoc_reject: "PMKSA caching attempt rejected -
+                // drop PMKSA cache entry and fall back to SAE
+                // authentication" → wpa_supplicant_connect again.
+                r = self
+                    .join(&bss, &ies, &req.ssid, rsn, external, &req.ie, prev_bssid)
+                    .await;
+                if r.is_err() {
+                    let (assoc, reason) = self
+                        .link
+                        .as_ref()
+                        .map_or((false, 0), |l| (l.assoc, l.deauth_reason));
+                    self.teardown(assoc, reason).await;
+                }
+            }
         }
         r
     }
@@ -9999,11 +11056,30 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.prep_connection(bss, ies, rsn.as_ref().map(|(p, _)| p.clone()), external)
             .await?;
         // ── ieee80211_mgd_auth ──
-        // Open System, or SAE whose PMK feeds the 4-way handshake.
+        // Open System, or SAE whose PMK feeds the 4-way handshake, or —
+        // with a cached SAE PMKSA for this AP and network
+        // (sme_send_authentication "SAE: Use PMKSA caching") — Open System
+        // with the PMKID in our RSNE.
+        let mut rsn = rsn;
         let mut pmk = None;
-        match rsn.as_ref() {
+        let mut pmksa_used = false;
+        let bss_ssid = bss.ssid();
+        match rsn.as_mut() {
             Some((plan, Credential::Sae(pw))) => {
-                pmk = Some(self.sae_authenticate(bss, plan, pw).await?);
+                let now = self.wmi.now_ms();
+                if let Some((cached, pmkid)) =
+                    self.pmksa.get(bss.bssid, &bss_ssid, plan.key_mgmt, pw, now)
+                {
+                    plan.pmkid = Some(pmkid);
+                    if let Some(p) = self.link.as_mut().and_then(|l| l.rsn.as_mut()) {
+                        p.pmkid = Some(pmkid);
+                    }
+                    self.authenticate(bss.bssid).await?;
+                    pmk = Some(cached);
+                    pmksa_used = true;
+                } else {
+                    pmk = Some(self.sae_authenticate(bss, plan, pw).await?);
+                }
             }
             Some((_, Credential::Pmk(p))) => {
                 pmk = Some(*p);
@@ -10014,9 +11090,19 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.link.as_mut().unwrap().authenticated = true;
         // ── ieee80211_mgd_assoc ──
         let plan = rsn.as_ref().map(|(p, _)| p.clone());
-        let resp = self
+        let resp = match self
             .associate_frames_with_prev(bss, ies, ssid, plan.as_ref(), user_ies, prev_bssid)
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                if pmksa_used && e.step == step::ASSOC_REJECTED {
+                    self.pmksa.remove(bss.bssid, &bss_ssid);
+                    self.pmksa_fallback = true;
+                }
+                return Err(e);
+            }
+        };
         if rsn.is_none() && external.is_none_or(|e| !e.control_port.enabled) {
             // !IEEE80211_STA_CONTROL_PORT: ieee80211_assoc_success moves the
             // AP to AUTHORIZED before BSS_CHANGED_ASSOC (ath11k only sets
@@ -10038,7 +11124,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
         // ── wpa_supplicant ──
         if let (Some((plan, _)), Some(pmk)) = (rsn, pmk) {
-            self.rsna_4way(bss, &plan, &pmk).await?;
+            if let Err(e) = self.rsna_4way(bss, &plan, &pmk).await {
+                // wpa_sm_aborted_cached: this PMKSA did not work; the next
+                // join runs full SAE.
+                if pmksa_used {
+                    self.pmksa.remove(bss.bssid, &bss_ssid);
+                }
+                return Err(e);
+            }
         }
         self.authorize().await?;
         self.setup_ps().await;
@@ -10060,7 +11153,23 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     ) -> Result<(), MacError> {
         let vdev_id = self.vif.as_ref().unwrap().vdev_id;
         let band = freq_band(bss.freq);
+        // ieee80211_determine_our_sta_mode: "WEP/TKIP use, limiting to
+        // legacy" for the association's pairwise cipher (mlme.c; the
+        // request's ciphers_pairwise is wpa_supplicant's one choice). A
+        // TKIP group cipher does not limit the mode.
+        let tkip = rsn
+            .as_ref()
+            .is_some_and(|p| p.pairwise == narf_wireless::eapol::Cipher::Tkip);
         let (mode, def) = if band == Band::Ghz6 {
+            if tkip {
+                // Legacy is not a 6 GHz mode (HE is mandatory there).
+                return fail(
+                    step::CONNECT_UNSUPPORTED,
+                    14,
+                    errno::EOPNOTSUPP,
+                    "connect (6 GHz TKIP)",
+                );
+            }
             // 802.11ax is mandatory in 6 GHz. Unlike 2.4/5 GHz there are
             // no HT or VHT Operation IEs: the optional HE Operation tail
             // provides the primary channel and width.
@@ -10132,7 +11241,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 &self.wiphy,
                 &self.own,
                 bss.freq,
-                ies.ht_cap.as_ref(),
+                // No HT (hence no VHT / HE) under TKIP.
+                ies.ht_cap.as_ref().filter(|_| !tkip),
                 ies.ht_oper.as_ref(),
                 ies.vht_cap.as_ref(),
                 ies.vht_oper.as_ref(),
@@ -10163,11 +11273,19 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             authorized: false,
             ptk_installed: false,
             gtk_idx: None,
-            have_beacon: bss
-                .beacon_ies
-                .as_deref()
-                .is_some_and(|b| frame::find_elem(b, eid::TIM).is_some()),
+            // ieee80211_mgd_assoc / ieee80211_assoc_success
+            // (mlme.c:9592-9601, 6462-6468): any beacon IEs in the cfg80211
+            // BSS mean `have_beacon`; a missing TIM only gives DTIM 1.
+            have_beacon: bss.beacon_ies.is_some(),
             conn_loss_deadline: None,
+            connection_poll: false,
+            ap_power_level: None,
+            sta_cap_bw: peer::StaBw::Bw20,
+            cur_max_bandwidth: None,
+            capa_nss: 0,
+            op_mode_nss: None,
+            rc_bw: 0,
+            rc_bw_prev: 0,
             loss: None,
             wmm: ies.wmm_used,
             wmm_last_param_set: None,
@@ -10191,6 +11309,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             }),
         });
         self.mfp = MfpState::default();
+        self.pending.first_beacon_dtim = None;
+        self.pending.station_erp = (false, false, false);
+        self.pending.station_txpower = false;
+        self.pending.station_rc_changed = 0;
         // ── ieee80211_prep_connection ──
         // ieee80211_link_use_channel → ath11k_mac_op_assign_vif_chanctx
         self.vif.as_mut().unwrap().chanctx = Some(def);
@@ -10614,18 +11736,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     }
 
     /// `ath11k_mac_vdev_start_restart`: the initial association uses the
-    /// start command; a live CSA supplies `restart = true` and the firmware
-    /// channel-info CSA-cause bit.
+    /// start command; a live CSA supplies `restart = true`. Linux's
+    /// `ath11k_wmi_put_wmi_channel` (wmi.c:880-932) never sets
+    /// `WMI_CHAN_INFO_CHAN_CHANGE_CAUSE_CSA`, so neither form does.
     async fn vdev_start(&mut self, def: &ChanDef) -> Result<(), MacError> {
-        self.vdev_start_restart(def, false, false).await
+        self.vdev_start_restart(def, false).await
     }
 
-    async fn vdev_start_restart(
-        &mut self,
-        def: &ChanDef,
-        restart: bool,
-        csa: bool,
-    ) -> Result<(), MacError> {
+    async fn vdev_start_restart(&mut self, def: &ChanDef, restart: bool) -> Result<(), MacError> {
         let v = self.vif.clone().unwrap();
         let chan = self.wiphy.get(def.freq).copied();
         let mut arg = VdevStartReqArg {
@@ -10640,7 +11758,6 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         arg.channel.band_center_freq1 = def.center_freq1;
         arg.channel.band_center_freq2 = def.center_freq2;
         arg.channel.mode = peer::vdev_phymode(def);
-        arg.channel.chan_change_cause_csa = csa;
         if let Some(c) = chan {
             arg.channel.max_power = c.max_power as u8;
             arg.channel.max_reg_power = c.max_reg_power as u8;
@@ -10662,6 +11779,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             // value used by station vdevs.
             arg.mbssid_flags = v.mbssid.flags;
             arg.mbssid_tx_vdev_id = v.mbssid.tx_vdev_id;
+        } else if self.svc(WMI_TLV_SERVICE_MBSS_PARAM_IN_VDEV_START_SUPPORT) {
+            // ath11k_mac_vdev_start_restart (mac.c:7590-7598): station and
+            // P2P vifs have no transmitting BSS either → NON_MBSSID_AP.
+            arg.mbssid_flags = WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP;
         }
         self.pending.vdev_start = None;
         let c = match vdev_start_cmd(&arg, restart) {
@@ -11139,6 +12260,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
         sta.bandwidth = Some(peer::sta_bandwidth(&sta.ht_cap, &sta.vht_cap, &l.def));
         sta.rx_nss = peer::sta_rx_nss(&sta.ht_cap, &sta.vht_cap);
+        let mut sta_cap_bw = peer::sta_cap_bw(&sta.ht_cap, &sta.vht_cap);
         // ieee80211_assoc_config_link: ieee80211_he_cap_ie_to_sta_he_cap
         // when the response has HE operation + capabilities.
         let mut ap_he = None;
@@ -11170,6 +12292,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             };
             sta.bandwidth = Some(cap_bw.min(chan_bw));
             sta.rx_nss = sta.rx_nss.max(he::he_rx_nss(&cap)).max(1);
+            sta_cap_bw = cap_bw;
             ap_he = Some(peer::ApHe {
                 cap,
                 oper_params: o.params,
@@ -11183,6 +12306,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         {
             let lk = self.link.as_mut().unwrap();
             lk.sta = sta;
+            lk.sta_cap_bw = sta_cap_bw;
+            lk.capa_nss = sta.rx_nss;
             lk.he = ap_he.clone();
             lk.assoc = true;
             lk.basic_rates = if basic != 0 { basic } else { lk.basic_rates };
@@ -11249,9 +12374,11 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             r
         };
         let vdev_id = self.vif.as_ref().unwrap().vdev_id;
-        // BSS_CHANGED_BEACON_INFO (have_beacon) → DTIM period
+        // BSS_CHANGED_BEACON_INFO (have_beacon) → DTIM period, from the
+        // BSS's beacon IEs as refreshed by any beacon since the scan.
         if l.have_beacon {
-            let dtim = bss
+            let dtim = l
+                .bss
                 .beacon_ies
                 .as_deref()
                 .and_then(|b| frame::find_elem(b, eid::TIM))
@@ -11428,9 +12555,15 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         Ok(())
     }
 
-    /// `ath11k_mac_op_set_key(SET_KEY, CCMP)` → `ath11k_install_key` +
-    /// `ath11k_dp_peer_rx_pn_replay_config` for the in-kernel CCMP
-    /// supplicant path.
+    /// The in-kernel supplicant's `wpa_sm_set_key` → `ath11k_mac_op_set_key(
+    /// SET_KEY)` → `ath11k_install_key` + `ath11k_dp_peer_rx_pn_replay_config`:
+    /// the link's negotiated pairwise or group cipher (CCMP-128 without a
+    /// plan). `key` is the 802.11 TK / GTK; a TKIP key gets its Michael keys
+    /// swapped into driver order first, as wpa_supplicant does
+    /// (`wpa_derive_ptk` / `wpa_supplicant_install_gtk`: "Supplicant: swap
+    /// tx/rx Mic keys"), so offset 16 is our TX and 24 our RX Michael key
+    /// (`NL80211_TKIP_DATA_OFFSET_*`, which `ath11k_install_key` hands to
+    /// `WMI_VDEV_INSTALL_KEY` with `key_txmic_len` / `key_rxmic_len` 8).
     pub(super) async fn install_key(
         &mut self,
         addr: [u8; 6],
@@ -11438,7 +12571,22 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         key: &[u8],
         pairwise: bool,
     ) -> Result<(), MacError> {
-        self.install_key_with_cipher(addr, idx, key, pairwise, CIPHER_SUITE_CCMP)
+        let cipher = self.link.as_ref().and_then(|l| l.rsn.as_ref()).map_or(
+            narf_wireless::eapol::Cipher::Ccmp,
+            |p| {
+                if pairwise {
+                    p.pairwise
+                } else {
+                    p.group
+                }
+            },
+        );
+        let key = if cipher == narf_wireless::eapol::Cipher::Tkip {
+            narf_wireless::eapol::tkip_supplicant_key(key)
+        } else {
+            zeroize::Zeroizing::new(key.to_vec())
+        };
+        self.install_key_with_cipher(addr, idx, &key, pairwise, cipher.suite())
             .await
     }
 
@@ -11523,11 +12671,16 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     /// key with cipher NONE, then stop DP replay checking for that key slot.
     /// Unlike the station-only helper in `ext`, AP client teardown and AP
     /// key replacement use this for both pairwise and group entries.
+    /// `suite` / `key_len` are the deleted key's: `ath11k_install_key`
+    /// keeps `arg.key_len = key->keylen` for DISABLE_KEY (mac.c:4364-4384),
+    /// so the command carries that length and a zeroed key array of it.
     async fn disable_key(
         &mut self,
         addr: [u8; 6],
         idx: u8,
         pairwise: bool,
+        suite: u32,
+        key_len: usize,
     ) -> Result<(), MacError> {
         let Some(vdev_id) = self.vif.as_ref().map(|vif| vif.vdev_id) else {
             return fail(
@@ -11547,12 +12700,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 WMI_KEY_GROUP
             },
             key_cipher: cipher::NONE,
+            null_key_len: key_len as u32,
             ..Default::default()
         };
         self.install_key_cmd(&old).await?;
+        let wmi_cipher = firmware_key_cipher(suite).map_or(cipher::AES_CCM, |c| c.0);
         let _ = self
             .dp
-            .rx_pn_replay_config(vdev_id, addr, cipher::AES_CCM, 16, idx, pairwise, false)
+            .rx_pn_replay_config(vdev_id, addr, wmi_cipher, key_len, idx, pairwise, false)
             .await;
         if pairwise {
             let _ = self.dp.tkip_rx_mic_config(vdev_id, addr, None).await;
@@ -11625,9 +12780,16 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         if !ok {
             return;
         }
-        let vdev_id = self.vif.as_ref().unwrap().vdev_id;
+        let (vdev_id, beacon_int) = {
+            let v = self.vif.as_ref().unwrap();
+            (v.vdev_id, v.beacon_interval)
+        };
         if self
-            .sta_ps_param(vdev_id, sta_ps_param::INACTIVITY_TIME, DYNAMIC_PS_TIMEOUT)
+            .sta_ps_param(
+                vdev_id,
+                sta_ps_param::INACTIVITY_TIME,
+                ps_inactivity_time_ms(beacon_int),
+            )
             .await
             .is_err()
         {
@@ -11720,18 +12882,35 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         // (DISABLE_KEY for the pairwise key; the group DISABLE_KEY is
         // skipped by ath11k for a STA vif), then NONE → NOTEXIST.
         if l.ptk_installed {
+            // The deleted PTK's suite and `key->keylen` (DISABLE_KEY keeps
+            // it, mac.c:4364-4384): userspace's key for an external
+            // supplicant, else the in-kernel supplicant's pairwise cipher.
+            let (suite, key_len) = self
+                .ext_keys
+                .ptk
+                .as_ref()
+                .filter(|_| l.external.is_some())
+                .map(|k| (k.cipher, k.key.len()))
+                .or_else(|| {
+                    l.rsn
+                        .as_ref()
+                        .map(|p| (p.pairwise.suite(), p.pairwise.key_len()))
+                })
+                .unwrap_or((CIPHER_SUITE_CCMP, 16));
             let arg = VdevInstallKeyArg {
                 vdev_id,
                 macaddr: bssid,
                 key_idx: 0,
                 key_flags: WMI_KEY_PAIRWISE,
                 key_cipher: cipher::NONE,
+                null_key_len: key_len as u32,
                 ..Default::default()
             };
             let _ = self.install_key_cmd(&arg).await;
+            let wmi_cipher = firmware_key_cipher(suite).map_or(cipher::AES_CCM, |c| c.0);
             let _ = self
                 .dp
-                .rx_pn_replay_config(vdev_id, bssid, cipher::AES_CCM, 16, 0, true, false)
+                .rx_pn_replay_config(vdev_id, bssid, wmi_cipher, key_len, 0, true, false)
                 .await;
         }
         if l.peer_created {
@@ -11780,6 +12959,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.sup = None;
         self.mfp = MfpState::default();
         self.ext_keys = ext::ExtKeys::default();
+        self.restart_replayed = false;
     }
 
     /// `ath11k_mac_vdev_stop`.
@@ -11841,6 +13021,99 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 .report("peer delete (no response)");
         }
     }
+}
+
+/// `IEEE80211_MAX_AMPDU_BUF_HT` / `IEEE80211_MAX_AMPDU_BUF_HE`.
+const MAX_AMPDU_BUF_HT: u16 = 0x40;
+const MAX_AMPDU_BUF_HE: u16 = 0x100;
+
+/// The admission half of `__ieee80211_start_rx_ba_session`
+/// (net/mac80211/agg-rx.c:295-352) for an ath11k station: `Ok(buf_size)`
+/// for the session, or `Err(status)` for the ADDBA Response. A TID ≥
+/// `IEEE80211_FIRST_TSPEC_TSID` or a peer with neither HT nor HE (no S1G
+/// here) is `REQUEST_DECLINED`; `max_buf_size` is
+/// `IEEE80211_MAX_AMPDU_BUF_HE` for an HE peer, else `_HT` (EHT / MLO is
+/// not ath11k's); a policy other than immediate (delayed BA needs an S1G
+/// capability) or a window above `max_buf_size` is `INVALID_QOS_PARAM`;
+/// window 0 means `max_buf_size`; `sta->sta.max_rx_aggregation_subframes`
+/// (ath11k: `IEEE80211_MAX_AMPDU_BUF_HE`) bounds the rest.
+pub(super) fn rx_ba_admit(
+    tid: u16,
+    policy: u16,
+    buf_size: u16,
+    ht: bool,
+    he: bool,
+) -> Result<u16, u16> {
+    // IEEE80211_FIRST_TSPEC_TSID
+    if tid >= 8 {
+        return Err(frame::WLAN_STATUS_REQUEST_DECLINED);
+    }
+    // "erroneously requests BA session on tid %d w/o HT"
+    if !ht && !he {
+        return Err(frame::WLAN_STATUS_REQUEST_DECLINED);
+    }
+    let max_buf_size = if he {
+        MAX_AMPDU_BUF_HE
+    } else {
+        MAX_AMPDU_BUF_HT
+    };
+    if policy != 1 || buf_size > max_buf_size {
+        return Err(frame::WLAN_STATUS_INVALID_QOS_PARAM);
+    }
+    let buf_size = if buf_size == 0 {
+        max_buf_size
+    } else {
+        buf_size
+    };
+    Ok(buf_size.min(MAX_AMPDU_BUF_HE))
+}
+
+/// `WLAN_EID_ADDBA_EXT` and its `IEEE80211_ADDBA_EXT_*` bits.
+const WLAN_EID_ADDBA_EXT: u8 = 159;
+const ADDBA_EXT_NO_FRAG: u8 = 1 << 0;
+const ADDBA_EXT_BUF_SIZE_SHIFT: u16 = 10;
+const ADDBA_EXT_BUF_SIZE_MASK: u8 = 0b111 << 5;
+
+/// `ieee80211_retrieve_addba_ext_data` (agg-rx.c:196-230) for an HE peer:
+/// the ADDBA Extension element's octet from the request's elements, or 0
+/// when there is none or the elements do not parse (an element running
+/// past the frame, or an ADDBA Extension shorter than its one octet:
+/// `ieee802_11_parse_elems`' `parse_error`). The last element wins.
+pub(super) fn addba_req_ext_data(f: &[u8]) -> u8 {
+    let start = frame::IEEE80211_MIN_ACTION_SIZE + frame::ADDBA_REQ_LEN;
+    let Some(mut ies) = f.get(start..).filter(|ies| !ies.is_empty()) else {
+        return 0;
+    };
+    let mut data = None;
+    while !ies.is_empty() {
+        let Some(&[id, len]) = ies.get(..2) else {
+            return 0;
+        };
+        let Some(body) = ies.get(2..2 + len as usize) else {
+            return 0;
+        };
+        if id == WLAN_EID_ADDBA_EXT {
+            match body.first() {
+                Some(&d) => data = Some(d),
+                None => return 0,
+            }
+        }
+        ies = &ies[2 + len as usize..];
+    }
+    data.unwrap_or(0)
+}
+
+/// `ieee80211_add_addbaext` (agg-rx.c:175-194): the ADDBA Extension
+/// element an HE peer's ADDBA Response carries — No-Fragmentation,
+/// masked by the request's octet when it sent a non-zero one, and the
+/// window's 1k extension bits.
+pub(super) fn addba_resp_ext(req_ext_data: u8, buf_size: u16) -> [u8; 3] {
+    let mut data = ADDBA_EXT_NO_FRAG;
+    if req_ext_data != 0 {
+        data &= req_ext_data;
+    }
+    data |= (((buf_size >> ADDBA_EXT_BUF_SIZE_SHIFT) as u8) << 5) & ADDBA_EXT_BUF_SIZE_MASK;
+    [WLAN_EID_ADDBA_EXT, 1, data]
 }
 
 /// `channel_number → MHz` for `narf_wireless` channel numbers

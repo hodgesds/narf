@@ -2,28 +2,18 @@
 //! controller used on a wide swathe of consumer / laptop boards
 //! (including the user's AMD Ryzen 7 PRO 8840HS Phoenix laptop).
 //!
-//! Stage-4 cut + Linux compared feature set: probe + reset +
-//! TX/RX rings + one MSI-X vector, plus XID-decoded MAC version,
-//! TX checksum (TCP/UDP, v4/v6) and TSO (v2 layout on csum-v2
-//! chips, v1 layout on older chips), VLAN tag insertion on TX,
-//! RX checksum decode, jumbo-sized rings / RMS / MTPS, WoL
-//! register programming, and an EEE capability model. Deliberate
-//! asymmetries, all Linux-faithful: RX VLAN stripping stays OFF
-//! (NARF's `Frame::rx_meta` has no VLAN-tag field, so stripping
-//! would discard tags); the interface MTU starts at 1500 with
-//! offloads advertised, and the runtime MTU switch (#1276)
-//! keeps them consistent: it validates 68..=version-max,
-//! programs the jumbo Config bits (+ MTPS override on
-//! VER_31..33), and republishes the offload advertisement
-//! exactly where Linux's `rtl8169_fix_features` withdraws it
-//! (jumbo MTU on MAC > VER_06 drops CSUM + TSO; MTU > 2047
-//! drops TSO on every version), so advertised caps always
-//! match the programmed hardware; RSS is not a gap here (Linux keeps
-//! one RX ring on 8168). Still missing: GMII auto-negotiation
-//! tuning, EEE PHY advertisement, and the 8168evl (VER_34) ERI
-//! step for WoL magic packets. Per-revision 8168 PHY tables are
-//! programmed by `crate::rtl8168` during bring-up.
-//! (reported by `set_wol_opts`, not silently dropped).
+//! Linux-parity port of `drivers/net/ethernet/realtek/r8169_main.c`
+//! for the 8168 family (verified against VER_51, the RTL8168ep/8111ep
+//! of the ThinkPad P14s Gen 5 AMD): probe/open follow `rtl_init_one`
+//! and `rtl8169_up` (OOB hand-over, reset, MAC, DASH, PHY, the full
+//! `rtl_hw_start`), the datapath is MSI-X + a NAPI-style pump with
+//! asynchronous TX completion, RX follows `rtl_rx`, TX offloads follow
+//! `rtl8169_tso_csum_v2` / `rtl8169_features_check`, and PM follows
+//! `rtl8169_down` / `rtl8169_up` / `rtl_shutdown`. The register
+//! conversations live in `crate::rtl8168::{mac, gphy}`; see
+//! drivers/net/specification/spec.md §3.2 for the surface and the
+//! remaining LINUX-GAPs. RX VLAN stripping stays OFF (NARF's
+//! `Frame::rx_meta` has no VLAN-tag field).
 //!
 //! ## Reference
 //!
@@ -70,6 +60,8 @@
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
+
+use crate::features::RegFile as _;
 use narf_ipc::{channel, Consumer, Producer};
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
 // Driver-runtime abstraction — same import shape works for the
@@ -93,7 +85,6 @@ pub const RTL_DEV_8168: u16 = 0x8168;
 
 // ── Register offsets ────────────────────────────────────────────────
 
-const REG_IDR0: u64 = 0x00;
 const REG_TNPDS: u64 = 0x20;
 const REG_CR: u64 = 0x37;
 const REG_TPPOLL: u64 = 0x38;
@@ -136,11 +127,7 @@ const TCR_MXDMA_UNLIMITED: u32 = 0b111 << 8;
 const TCR_IFG_STD: u32 = 0b11 << 24;
 
 // ISR / IMR bits we actually wire.
-const INT_ROK: u16 = 1 << 0;
-const INT_TOK: u16 = 1 << 2;
 const INT_LINKCHG: u16 = 1 << 5;
-const INT_RDU: u16 = 1 << 4;
-const INT_TDU: u16 = 1 << 7;
 
 // PHYStatus bits (same layout as the 8125 family: Linux `enum
 // rtl_register_content` — bit 7 TBI_Enable, bit 6 TxFlowCtrl,
@@ -203,6 +190,81 @@ const RXD_LS: u32 = 1 << 28;
 // Frame length lives in word0 bits[13:0] in the *status* layout
 // (after the NIC clears OWN). It overlaps the BufferSize field of the
 // command layout but is read after the NIC has flipped OWN to 0.
+
+// RX status bits (Linux `enum rtl_register_content` RxStatusDesc,
+// r8169_main.c:533-536, and `enum rtl_desc_bit`).
+const RXD_FS: u32 = 1 << 29;
+const RX_RWT: u32 = 1 << 22;
+const RX_RES: u32 = 1 << 21;
+const RX_RUNT: u32 = 1 << 20;
+const RX_CRC: u32 = 1 << 19;
+/// `ETH_FCS_LEN`.
+const ETH_FCS_LEN: usize = 4;
+
+/// Free-running TX ring cursors (Linux `cur_tx` / `dirty_tx`): slot =
+/// cursor % RING_LEN; `cur - dirty` frames are in flight.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct TxCursor {
+    cur: u32,
+    dirty: u32,
+}
+
+impl TxCursor {
+    fn in_flight(&self) -> usize {
+        self.cur.wrapping_sub(self.dirty) as usize
+    }
+}
+
+/// How one TX frame goes on the wire (see `RtlNic::tx_plan`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct TxPlan {
+    /// Descriptor offload words (opts1 extras, opts2).
+    words: crate::features::OffloadWords,
+    /// Software checksum to finish on the copy: `(kind, transport offset)`.
+    sw_csum: Option<(narf_net::L4CsumKind, usize)>,
+    /// Zero-pad the frame to this length (0 = none).
+    pad_to: usize,
+}
+
+/// Why `rtl_rx` drops a chip-returned descriptor.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RxDrop {
+    /// `RxRES`: counted in `rx_errors`, plus `rx_length_errors` for
+    /// RWT/RUNT and `rx_crc_errors` for CRC.
+    Error { length: bool, crc: bool },
+    /// Not both FirstFrag and LastFrag.
+    Fragment,
+    /// Shorter than the FCS (or empty after stripping it): nothing to
+    /// deliver. Linux's unsigned `pkt_size` would underflow into a
+    /// failed allocation (`rx_dropped`); counted the same here.
+    Runt,
+}
+
+/// `rtl_rx`'s drop decision for a status word, in Linux's check order.
+fn rx_drop_reason(status: u32) -> Option<RxDrop> {
+    if status & RX_RES != 0 {
+        return Some(RxDrop::Error {
+            length: status & (RX_RWT | RX_RUNT) != 0,
+            crc: status & RX_CRC != 0,
+        });
+    }
+    if status & (RXD_FS | RXD_LS) != (RXD_FS | RXD_LS) {
+        return Some(RxDrop::Fragment);
+    }
+    if ((status & 0x3fff) as usize) <= ETH_FCS_LEN {
+        return Some(RxDrop::Runt);
+    }
+    None
+}
+
+/// The deliverable length (`pkt_size` minus the FCS) for a status
+/// word, or `None` when `rtl_rx` drops it.
+fn rx_classify(status: u32) -> Option<usize> {
+    match rx_drop_reason(status) {
+        Some(_) => None,
+        None => Some(((status & 0x3fff) as usize - ETH_FCS_LEN).min(RX_BUF_LEN)),
+    }
+}
 
 // ── Sizing constants ────────────────────────────────────────────────
 
@@ -280,6 +342,14 @@ pub enum NicError {
     /// frame (unparseable transport header, SCTP, MSS/offset
     /// overflow, or TSO on a chip that cannot take it).
     UnsupportedOffload,
+    /// TxConfig read all-ones at probe: the function does not answer
+    /// (Linux `rtl_init_one` fails with `-EIO`, r8169_main.c:5631).
+    DeviceGone,
+    /// The XID matches no known chip (Linux `rtl_init_one` fails with
+    /// `-ENODEV`, r8169_main.c:5646).
+    UnknownChip,
+    /// The controller has not finished its asynchronous open yet.
+    NotUp,
 }
 
 // ── Descriptor in-memory shape ──────────────────────────────────────
@@ -351,8 +421,8 @@ pub struct RtlNic {
     /// frame and dropped it on return). Pool length matches
     /// RING_LEN so slot index trivially keys into the pool.
     tx_pool: alloc::vec::Vec<DmaBuffer>,
-    /// Driver-side TX producer cursor (next slot to fill).
-    tx_head: IrqSafeSpinLock<u32>,
+    /// TX ring cursors (Linux `cur_tx` / `dirty_tx`).
+    tx_head: IrqSafeSpinLock<TxCursor>,
     /// Cycle counter at which each TX slot was posted (`0` = no
     /// descriptor outstanding). The watchdog treats an aged entry
     /// as a wedged ring. Stamped by `transmit` /
@@ -365,6 +435,14 @@ pub struct RtlNic {
     tx_timeouts: AtomicU64,
     /// Controller resets performed by [`RtlNic::recover`].
     tx_resets: AtomicU64,
+    /// `dev->stats.rx_errors` (RxRES descriptors).
+    rx_errors: AtomicU64,
+    /// `dev->stats.rx_length_errors` (RWT/RUNT, fragmented frames).
+    rx_length_errors: AtomicU64,
+    /// `dev->stats.rx_crc_errors`.
+    rx_crc_errors: AtomicU64,
+    /// `dev->stats.rx_dropped` (fragments, runts, allocation failure).
+    rx_dropped: AtomicU64,
     /// Set while [`RtlNic::recover`] owns the reset sequence: TX
     /// posts fail fast instead of racing the ring reprogram (a post
     /// landing mid-reset could be zeroed with the stale ring or
@@ -379,13 +457,50 @@ pub struct RtlNic {
     tx_epoch: AtomicU64,
     /// RX descriptor ring DMA buffer (`RING_LEN * 16` bytes).
     rx_ring: DmaBuffer,
+    /// The tally-counter dump buffer (`tp->counters`, 64 bytes).
+    counters: DmaBuffer,
     /// One DMA buffer per RX descriptor. Kept alive for the lifetime
     /// of the driver — descriptor `i` always points at `rx_pool[i]`.
     rx_pool: alloc::vec::Vec<DmaBuffer>,
     /// Driver-side RX consumer cursor.
     rx_head: IrqSafeSpinLock<u32>,
-    /// MAC address read from IDR0..5 at bring-up.
-    pub mac: [u8; 6],
+    /// Current station address (`dev->dev_addr`): chosen by
+    /// `rtl_init_mac_address` during open, changed by set-mac.
+    mac: IrqSafeSpinLock<[u8; 6]>,
+    /// Permanent address (`dev->perm_addr`), restored at shutdown.
+    perm_mac: IrqSafeSpinLock<[u8; 6]>,
+    /// Bus authority kept for the PCI operations Linux performs after
+    /// probe (bus master in `rtl8169_up`, ASPM link state). `None` in
+    /// the register-model fixtures.
+    bus: Option<(Cap<BusDeviceCap, Write>, BusDevice)>,
+    /// Probe-time TxConfig (the XID the firmware lookup keys on).
+    txcfg: u32,
+    /// `tp->cp_cmd`: probe-time `CPlusCmd & CPCMD_MASK` plus the RX
+    /// checksum feature (RX VLAN strip stays off; see module docs).
+    cp_cmd: u16,
+    /// `tp->dash_type`.
+    dash_type: crate::rtl8168::mac::DashType,
+    /// `tp->dash_enabled`.
+    dash_enabled: bool,
+    /// `tp->aspm_manageable`: the OS disabled link L1 (or the vendor
+    /// flagged ASPM safe), so chip-side ASPM may be enabled.
+    aspm_manageable: AtomicBool,
+    /// The receive filter `rtl_set_rx_mode` programs.
+    rx_mode: IrqSafeSpinLock<crate::rtl8168::mac::RxMode>,
+    /// Set once the asynchronous open (`rtl8169_up`) has completed.
+    up: AtomicBool,
+    /// `tp->tc_offset.inited`: the tally counters were reset at open.
+    counters_inited: AtomicBool,
+    /// `netdev_warn_once` latch for "ASPM disabled on Tx timeout".
+    aspm_off_logged: AtomicBool,
+    /// Pause / Asym_Pause still advertised: `rtl_jumbo_config` drops
+    /// them for good once the MTU goes jumbo.
+    pause_adv: AtomicBool,
+    /// The pump channel halves, handed to the pumps when open completes.
+    pump_halves: IrqSafeSpinLock<Option<PumpHalves>>,
+    /// Weak self-reference, so `&self` callbacks (the TX watchdog) can
+    /// spawn the asynchronous reset.
+    self_ref: IrqSafeSpinLock<Option<alloc::sync::Weak<RtlNic>>>,
     /// Decoded MAC version (`RTL_GIGA_MAC_VER_*` number) from the
     /// TxConfig XID at bring-up, or `None` when the XID matches
     /// no known table entry (Linux then treats the chip as
@@ -404,19 +519,21 @@ pub struct RtlNic {
     mtu: IrqSafeSpinLock<u32>,
     /// Last WoL option set programmed via [`RtlNic::set_wol_opts`].
     wol_opts: IrqSafeSpinLock<crate::features::WolOpts>,
-    /// True when PHYStatus.LinkSts read 1 at bring-up. Probe-time
-    /// snapshot only — the RX pump re-samples PHYStatus every pass
-    /// and republishes transitions into iface metadata (issue #791),
-    /// which is where live carrier lives; see `r8169_rx_pump`.
+    /// Link state cached by [`RtlNic::refresh_link_state`]. The live
+    /// carrier is PHYStatus, sampled by the interrupt pump on LinkChg
+    /// and republished into iface metadata (issue #791); the
+    /// `Interface` / `HwNic` views read it live.
     pub link_up: bool,
     /// Set by `suspend`, cleared by `resume`: the datapath gates
     /// refuse TX and RX while this is set (issue #793).
     suspended: AtomicBool,
     /// IDT vector wired to MSI-X entry 0, when MSI-X is enabled.
-    pub irq_vector: Option<u8>,
+    irq_vector: IrqSafeSpinLock<Option<u8>>,
     /// Live MSI-X table — kept alive so the device's MSI-X enable
     /// stays sticky.
-    msix: Option<narf_bus::MsixTable>,
+    msix: IrqSafeSpinLock<Option<narf_bus::MsixTable>>,
+    /// Live MSI configuration when MSI-X was unavailable.
+    msi: IrqSafeSpinLock<Option<narf_bus::msi::MsiConfig>>,
     /// PCI address of the function this instance drives. Probe
     /// refuses a second bind of the same address (issue #795): two
     /// `RtlNic`s for one chip would drive one set of rings.
@@ -445,66 +562,76 @@ unsafe impl Sync for RtlNic {}
 impl core::fmt::Debug for RtlNic {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RtlNic")
-            .field("mac", &self.mac)
+            .field("mac", &*self.mac.lock())
             .field("link_up", &self.link_up)
-            .field("irq_vector", &self.irq_vector)
+            .field("irq_vector", &self.irq_vector())
             .finish_non_exhaustive()
     }
 }
 
 impl RtlNic {
-    /// Bring up the controller: reset, read MAC, install TX + RX
-    /// rings, enable receive + transmit, observe link state.
+    /// Probe half of Linux's `rtl_init_one` (r8169_main.c:5595), up to
+    /// but not including `rtl_hw_initialize`: map BAR2, refuse a dead
+    /// function (TxConfig all-ones, `-EIO`) or an unknown XID
+    /// (`-ENODEV`), apply Linux's ASPM L1 policy, detect DASH, capture
+    /// `cp_cmd`, `rtl_init_rxcfg`, mask + ack interrupts, and allocate
+    /// the rings. Bus mastering stays off (Linux enables it only in
+    /// `rtl8169_up`, after the chip reset — commit bb41c13c05c2); the
+    /// rest of probe and `rtl8169_up` run asynchronously in
+    /// [`RtlNic::open`], because `rtl8168ep_stop_cmac` may wait seconds.
     ///
     /// # Safety
     /// Caller owns the device's BAR + cfg windows exclusively for
     /// the duration of init.
     pub unsafe fn bring_up(
         device: &BusDevice,
-        _cap: &Cap<BusDeviceCap, Write>,
+        cap: &Cap<BusDeviceCap, Write>,
     ) -> Result<Arc<Self>, NicError> {
+        use crate::rtl8168::mac;
         // RTL8168 lays its operational registers in BAR2 (MMIO);
         // BAR0 is the legacy I/O alias. We always take the MMIO BAR.
         // SAFETY: caller-asserted exclusive ownership.
         let mmio = unsafe { map_bar(device, 2) }.map_err(|_| NicError::BarMapFailed)?;
-
-        // 1. Software reset. CR.RST self-clears once the chip has
-        //    finished re-initialising the FIFOs + descriptor pointers
-        //    (datasheet §2.3 Table 3).
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            mmio.write8(REG_CR, CR_RST);
+        // SAFETY: identity-mapped MMIO, exclusively owned.
+        let txcfg = unsafe { mmio.read32(REG_TCR) };
+        if txcfg == u32::MAX {
+            return Err(NicError::DeviceGone);
         }
-        // Wait for hardware to clear CR.RST. responsive_spin_until
-        // ticks sleep_pumps so FB cursor / serial / audio stay alive
-        // on a slow reset. RTL8169 CR.RST self-clears within ~1 ms
-        // typical (datasheet §2.3 Table 3); 100 ms wedge threshold.
-        narf_scheduler::responsive_spin_until(
-            // SAFETY: identity-mapped MMIO.
-            || unsafe { mmio.read8(REG_CR) } & CR_RST == 0,
-            narf_time::Deadline::after_ms(100),
-        );
-
-        // 2. Read MAC from IDR0..5. ID registers are byte-readable
-        //    but only 4-byte writable, so we read four bytes + two
-        //    bytes (datasheet §2.1 Table 1).
-        // SAFETY: identity-mapped.
-        let mac = unsafe {
-            [
-                mmio.read8(REG_IDR0),
-                mmio.read8(REG_IDR0 + 1),
-                mmio.read8(REG_IDR0 + 2),
-                mmio.read8(REG_IDR0 + 3),
-                mmio.read8(REG_IDR0 + 4),
-                mmio.read8(REG_IDR0 + 5),
-            ]
+        let ver = crate::features::mac_version_from_xid(txcfg).ok_or(NicError::UnknownChip)?;
+        let mac_version = Some(ver);
+        let csum_v2 = crate::features::supports_csum_v2(mac_version);
+        let mut regs = crate::features::MmioRegs(&mmio);
+        // "Disable ASPM L1 as that cause random device stop working
+        // problems as well as full system hangs" unless the vendor
+        // flagged it safe (r8169_main.c:5666-5673). NARF clears L1 in
+        // the function's own Link Control; `aspm_manageable` follows
+        // the outcome, as Linux's follows `pci_disable_link_state`.
+        // SAFETY: as above.
+        let aspm_manageable = if unsafe { mac::aspm_is_safe(&mut regs, ver) } {
+            true
+        } else {
+            narf_bus::pci_express::clear_and_set_link_control(cap, device, LNKCTL_ASPM_L1, 0)
+                .is_ok()
         };
+        let dash_type = mac::dash_type(ver);
+        // SAFETY: as above.
+        let dash_enabled = unsafe { mac::dash_enabled(&mut regs, ver, dash_type) };
+        // `tp->cp_cmd = RTL_R16(tp, CPlusCmd) & CPCMD_MASK`, then
+        // `rtl8169_set_features` adds RxChkSum (RX VLAN stays off).
+        // SAFETY: as above.
+        let cp_cmd = crate::features::cplus_cmd(
+            unsafe { mmio.read16(crate::features::REG_CPLUSCR) },
+            false,
+            true,
+        );
+        // SAFETY: as above.
+        unsafe {
+            mac::init_rxcfg(&mut regs, ver);
+            mac::irq_mask_and_ack(&mut regs);
+        }
 
-        // 3. Allocate TX + RX rings + RX buffer pool. `alloc_coherent`
-        //    returns zeroed pages, which is what we need: a fresh ring
-        //    has every descriptor's OWN bit clear, i.e. owned by the
-        //    host. The RX-side OWN bits get flipped to NIC-owned in
-        //    step 5b.
+        // Rings + buffer pools. `alloc_coherent` returns zeroed
+        // pages: every descriptor starts host-owned.
         let tx_ring =
             alloc_coherent(RING_BYTES, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?;
         let rx_ring =
@@ -522,89 +649,250 @@ impl RtlNic {
             );
         }
 
-        // 2.5. Decode the MAC version from TxConfig's XID field
-        //     BEFORE step 5a overwrites TCR. Linux reads the same
-        //     register at probe (`rtl_read_mac_version`); the
-        //     reset-default TCR carries the chip's XID in bits
-        //     29:20 (masked to 0xfcf by the table matcher).
-        // SAFETY: identity-mapped.
-        let txcfg = unsafe { mmio.read32(REG_TCR) };
-        let mac_version = crate::features::mac_version_from_xid(txcfg);
-        let csum_v2 = crate::features::supports_csum_v2(mac_version);
+        let counters = alloc_coherent(64, DomainId::DRIVER_0).map_err(|_| NicError::NoMemory)?;
+        let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
+        let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
 
-        // 2.6. Program the PHY for this chip revision
-        //     (`crate::rtl8168`). A failed table step is logged,
-        //     not fatal: the registers it already programmed stay
-        //     programmed, and the pre-existing bring-up (which
-        //     programmed no PHY registers at all) still proceeds.
-        //     SAFETY: identity-mapped.
-        if let Err(e) = crate::rtl8168::configure_phy_8168(&mmio, mac_version, txcfg) {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "  r8169: PHY table aborted: {:?}; continuing bring-up",
-                e,
-            );
+        let rtl = Arc::new(Self {
+            counters,
+            mmio,
+            tx_ring,
+            tx_pool,
+            tx_head: IrqSafeSpinLock::new(TxCursor::default()),
+            tx_posted_at: IrqSafeSpinLock::new([0; RING_LEN]),
+            tx_timeouts: AtomicU64::new(0),
+            tx_resets: AtomicU64::new(0),
+            rx_errors: AtomicU64::new(0),
+            rx_length_errors: AtomicU64::new(0),
+            rx_crc_errors: AtomicU64::new(0),
+            rx_dropped: AtomicU64::new(0),
+            recovering: AtomicBool::new(false),
+            tx_epoch: AtomicU64::new(0),
+            rx_ring,
+            rx_pool,
+            rx_head: IrqSafeSpinLock::new(0),
+            mac: IrqSafeSpinLock::new([0; 6]),
+            perm_mac: IrqSafeSpinLock::new([0; 6]),
+            bus: Some((*cap, *device)),
+            txcfg,
+            cp_cmd,
+            dash_type,
+            dash_enabled,
+            aspm_manageable: AtomicBool::new(aspm_manageable),
+            rx_mode: IrqSafeSpinLock::new(default_rx_mode(ver)),
+            up: AtomicBool::new(false),
+            counters_inited: AtomicBool::new(false),
+            aspm_off_logged: AtomicBool::new(false),
+            pause_adv: AtomicBool::new(true),
+            pump_halves: IrqSafeSpinLock::new(Some((rx_prod, tx_cons))),
+            self_ref: IrqSafeSpinLock::new(None),
+            mac_version,
+            csum_v2,
+            mtu: IrqSafeSpinLock::new(1500),
+            wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
+            link_up: false,
+            suspended: AtomicBool::new(false),
+            irq_vector: IrqSafeSpinLock::new(None),
+            msix: IrqSafeSpinLock::new(None),
+            msi: IrqSafeSpinLock::new(None),
+            addr: device.addr,
+            ifname: crate::publish::IfName::new(),
+            rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
+            tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
+        });
+        *rtl.self_ref.lock() = Some(Arc::downgrade(&rtl));
+        Ok(rtl)
+    }
+
+    /// The MAC version (always known after [`RtlNic::bring_up`]; the
+    /// fixtures run with none, which takes every sequence's default
+    /// arm).
+    fn ver(&self) -> u32 {
+        self.mac_version.unwrap_or(0)
+    }
+
+    /// The current station address.
+    pub fn mac(&self) -> [u8; 6] {
+        *self.mac.lock()
+    }
+
+    /// Whether the asynchronous open has completed.
+    pub fn is_up(&self) -> bool {
+        self.up.load(Ordering::Acquire)
+    }
+
+    /// The rest of Linux's probe after `rtl_init_rxcfg` /
+    /// `rtl8169_irq_mask_and_ack` (r8169_main.c:5703-5810) followed by
+    /// `rtl8169_up` (:5022): `rtl_hw_initialize` (OOB hand-over),
+    /// `rtl_hw_reset`, `rtl_init_mac_address`, the feature write,
+    /// `rtl_set_d3_pll_down`, `rtl8168_driver_start`; then
+    /// `rtl8168_driver_start` again, bus master on, the PHY program,
+    /// and `rtl_reset_work` (cleanup + RX re-arm + `rtl_hw_start`).
+    /// Errors leave the device unpublished.
+    pub async fn open(&self) -> Result<(), NicError> {
+        use crate::rtl8168::mac;
+        let ver = self.ver();
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2 exclusively; the open
+        // future is the only accessor until `up` is published.
+        unsafe { mac::hw_initialize(&mut regs, ver, mac::STOP_CMAC_POLL) }.await;
+        // SAFETY: as above.
+        if !unsafe { mac::hw_reset(&mut regs) } {
+            // Linux logs and carries on (`rtl_loop_wait` only warns).
+            log_line(format_args!(
+                "  r8169: chip reset did not self-clear at probe"
+            ));
         }
-
-        // 4. C+CR first per §7 step 1. Enable RX checksum offload
-        //    (the RX pump decodes it into `Frame::rx_meta`) and
-        //    keep RX VLAN stripping OFF: NARF's `Frame::rx_meta`
-        //    has no VLAN-tag field, so stripping would discard
-        //    tags the stack needs. TX VLAN insertion is
-        //    independent of this bit and is always available.
-        //    NORMAL mode is preserved; INTT timing bits are
-        //    preserved (Linux's `CPCMD_MASK` shape).
-        // SAFETY: bring_up owns the BAR exclusively.
+        // SAFETY: as above.
+        let (addr, random) = unsafe {
+            mac::init_mac_address(&mut regs, ver, || {
+                mac::random_ether_addr(narf_time::now_cycles())
+            })
+        };
+        if random {
+            log_line(format_args!(
+                "  r8169: can't read MAC address, setting random one"
+            ));
+        }
+        // SAFETY: as above.
+        unsafe { mac::rar_set(&mut regs, ver, addr) };
+        *self.mac.lock() = addr;
+        *self.perm_mac.lock() = addr;
+        // SAFETY: as above.
         unsafe {
-            let mut regs = crate::features::MmioRegs(&mmio);
-            crate::features::apply_cplus(&mut regs, false, true);
+            // rtl8169_set_features: C+ command with RxChkSum.
+            regs.write16(crate::features::REG_CPLUSCR, self.cp_cmd);
+            mac::pci_commit(&regs);
+            // rtl_set_d3_pll_down(tp, true) with DASH disabled, (false)
+            // with it enabled (r8169_main.c:5763-5768).
+            mac::set_d3_pll_down(&mut regs, ver, !self.dash_enabled);
+            // Probe tail: rtl8168_driver_start (r8169_main.c:5810).
+            mac::driver_start(&mut regs, ver, self.dash_type, self.dash_enabled);
         }
+        // rtl_open: request_irq. Before the reset so rtl_hw_start
+        // programs the interrupt mask.
+        if let Err(e) = self.alloc_irq() {
+            log_line(format_args!(
+                "  r8169: MSI-X unavailable ({:?}); polling",
+                e
+            ));
+        }
+        self.up_path().await
+    }
 
-        // 5. CR enables both TE + RE per §7 step 2. The datasheet
-        //    states that TCR can only be configured once TE is set;
-        //    same idiom for RCR + RE.
-        // SAFETY: same.
+    /// `rtl8169_up` (r8169_main.c:5022): `rtl8168_driver_start`, bus
+    /// master on, PHY power-up + table + soft reset, `rtl_reset_work`,
+    /// `phy_start`. Shared by open and resume.
+    async fn up_path(&self) -> Result<(), NicError> {
+        let ver = self.ver();
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2; the datapath is down.
         unsafe {
-            mmio.write8(REG_CR, CR_TE | CR_RE);
+            crate::rtl8168::mac::driver_start(&mut regs, ver, self.dash_type, self.dash_enabled)
+        };
+        // rtl8169_up: pci_set_master — only now, after the reset.
+        if let Some((cap, device)) = &self.bus {
+            narf_bus::pci::set_command(
+                cap,
+                device,
+                narf_bus::pci::cmd::MEM_SPACE
+                    | narf_bus::pci::cmd::BUS_MASTER
+                    | narf_bus::pci::cmd::INTX_DISABLE,
+            )
+            .map_err(|_| NicError::DeviceGone)?;
         }
-
-        // 5a. Program TX descriptor ring base + TCR. The last
-        //     descriptor's EOR bit is set lazily on first transmit —
-        //     it's safe to leave the ring in all-zero (host-owned)
-        //     state since we touch slot 0 first and walk linearly.
-        let tx_phys = tx_ring.dma_addr().raw();
-        // MTPS + jumbo Config bits: the chip's jumbo frame size
-        // (tagged) drives MTPS; VER_31..33 take Linux's 0x24
-        // override in jumbo mode. The Config writes are gated
-        // behind the 9346CR unlock (they are CONFIG registers).
-        // SAFETY: identity-mapped MMIO. RDSAR / TNPDS take a 64-bit
-        // value; per §2.20 the spec splits it as low-32 at offset+0
-        // and high-32 at offset+4.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe {
-            mmio.write32(REG_TNPDS, tx_phys as u32);
-            mmio.write32(REG_TNPDS + 4, (tx_phys >> 32) as u32);
-            mmio.write32(REG_TCR, TCR_MXDMA_UNLIMITED | TCR_IFG_STD);
-            mmio.write8(REG_9346CR, EEM_CONFIG_WRITE);
-            let mut regs = crate::features::MmioRegs(&mmio);
-            let ver = mac_version.unwrap_or(0);
-            let jumbo = crate::features::jumbo_config(ver, true);
-            crate::features::apply_jumbo_config(&mut regs, ver, true);
-            let tagged_max = max_tagged_frame(mac_version);
-            let mtps = jumbo
-                .mtps_override
-                .unwrap_or_else(|| crate::features::mtps_for_frame(tagged_max));
-            mmio.write8(REG_MTPS, mtps);
-            mmio.write8(REG_9346CR, EEM_NORMAL);
+        // phy_init_hw is a no-op for the rtlgen PHY (no soft_reset /
+        // config_init op); phy_resume powers it up (BMCR.PDOWN clear +
+        // rtlgen_resume's 20 ms). Linux's probe and close leave the PHY
+        // suspended, so a warm reboot can hand it over powered down.
+        let gphy = ver >= 40;
+        if gphy {
+            // SAFETY: as above.
+            if let Err(e) = unsafe { crate::rtl8168::gphy::resume(&mut regs) }.await {
+                log_line(format_args!("  r8169: PHY resume failed: {:?}", e));
+            }
         }
+        // rtl8169_init_phy: the per-revision PHY table. A failed step is
+        // logged, not fatal (the registers it reached stay programmed).
+        if let Err(e) = crate::rtl8168::configure_phy_8168(&self.mmio, self.mac_version, self.txcfg)
+        {
+            log_line(format_args!(
+                "  r8169: PHY table aborted: {:?}; continuing",
+                e
+            ));
+        }
+        if gphy {
+            // ... then genphy_soft_reset so the table takes effect.
+            // SAFETY: as above.
+            if let Err(e) = unsafe { crate::rtl8168::gphy::soft_reset(&mut regs) }.await {
+                log_line(format_args!("  r8169: PHY soft reset failed: {:?}", e));
+            }
+        }
+        self.reset_work().await?;
+        // rtl8169_init_counter_offsets: VER_19+ reset the tally counters
+        // at first open.
+        if ver >= 19 && !self.counters_inited.swap(true, Ordering::AcqRel) {
+            // SAFETY: as above; `counters` is a coherent 64-byte buffer.
+            let _ = unsafe {
+                crate::rtl8168::mac::do_counters(
+                    &mut regs,
+                    self.counters.dma_addr().raw(),
+                    crate::rtl8168::mac::COUNTER_RESET,
+                )
+            };
+        }
+        // phy_start: autoneg with phylib's advertisement.
+        if gphy {
+            self.config_aneg();
+        }
+        self.up.store(true, Ordering::Release);
+        Ok(())
+    }
 
-        // 5b. Pre-fill RX descriptors: each points at its pooled
-        //     buffer + has BufferSize=RX_BUF_LEN + OWN=1 so the NIC
-        //     can DMA into it. Slot RING_LEN-1 carries EOR so the
-        //     internal ring pointer wraps correctly.
-        let rx_ring_phys = rx_ring.dma_addr().raw();
-        for (i, buf) in rx_pool.iter().enumerate().take(RING_LEN) {
+    /// `phy_start_aneg` for this chip's PHY (VER_40+, OCP window):
+    /// EEE per `rtl_supports_eee`, pause unless withdrawn for jumbo.
+    /// LINUX-GAP: pre-VER_40 PHYs (PHYAR / 8168dp windows) keep the
+    /// advertisement firmware left, as before.
+    fn config_aneg(&self) {
+        if self.ver() < 40 {
+            return;
+        }
+        let eee = crate::features::eee_supported(self.ver());
+        let pause = self.pause_adv.load(Ordering::Acquire);
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2; PHY access is serialised
+        // by its callers (open, MTU change, resume).
+        if let Err(e) = unsafe { crate::rtl8168::gphy::config_aneg(&mut regs, eee, pause) } {
+            log_line(format_args!("  r8169: PHY autoneg setup failed: {:?}", e));
+        }
+    }
+
+    /// The `rtl_hw_start` configuration for the current software state.
+    fn hw_start_cfg(&self) -> crate::rtl8168::mac::HwStart {
+        crate::rtl8168::mac::HwStart {
+            ver: self.ver(),
+            func: self.bus.as_ref().map(|(_, d)| pci_function(d)).unwrap_or(0),
+            cp_cmd: self.cp_cmd,
+            aspm_manageable: self.aspm_manageable.load(Ordering::Acquire),
+            mtu: *self.mtu.lock(),
+            tx_ring: self.tx_ring.dma_addr().raw(),
+            rx_ring: self.rx_ring.dma_addr().raw(),
+            rx_mode: *self.rx_mode.lock(),
+            irq_mask: if self.irq_vector().is_some() {
+                IRQ_MASK
+            } else {
+                0
+            },
+            cmac_window: crate::rtl8168::mac::STOP_CMAC_POLL,
+        }
+    }
+
+    /// Re-arm every RX descriptor (`rtl8169_mark_to_asic` over the
+    /// ring, as `rtl_reset_work` does): OWN | buffer size, RingEnd on
+    /// the last slot, buffer address from the pool.
+    fn prime_rx_ring(&self) {
+        let rx_ring_phys = self.rx_ring.dma_addr().raw();
+        for (i, buf) in self.rx_pool.iter().enumerate().take(RING_LEN) {
             let buf_phys = buf.dma_addr().raw();
             let mut flags = RXD_OWN | (RX_BUF_LEN as u32 & 0x3FFF);
             if i == RING_LEN - 1 {
@@ -616,7 +904,7 @@ impl RtlNic {
                 addr_lo: buf_phys as u32,
                 addr_hi: (buf_phys >> 32) as u32,
             };
-            // SAFETY: identity-mapped DMA ring page; i < RING_LEN.
+            // SAFETY: coherent DMA ring page; i < RING_LEN.
             unsafe {
                 core::ptr::write_volatile(
                     narf_memory::PhysAddr::new(rx_ring_phys + (i * 16) as u64)
@@ -625,146 +913,127 @@ impl RtlNic {
                 );
             }
         }
-        // RMS is the buffer bound (16383), not the MTU bound —
-        // Linux's `rtl_set_rx_max_size` shape. Jumbo frames are
-        // therefore receivable into the 16 KiB buffers even
-        // though the interface MTU stays 1500.
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            mmio.write32(REG_RDSAR, rx_ring_phys as u32);
-            mmio.write32(REG_RDSAR + 4, (rx_ring_phys >> 32) as u32);
-            mmio.write16(REG_RMS, RX_BUF_LEN as u16);
-        }
-
-        // 5c. RCR — accept physical-match + multicast + broadcast,
-        //     reject promiscuous + error/runt frames. MXDMA + RXFTH
-        //     set to "unlimited" per §2.8 Table 8.
-        // SAFETY: same.
-        unsafe {
-            mmio.write32(
-                REG_RCR,
-                RCR_APM | RCR_AM | RCR_AB | RCR_MXDMA_UNLIMITED | RCR_RXFTH_NONE,
-            );
-        }
-
-        // 6. Mask all interrupts at IMR for now. MSI-X bring-up flips
-        //    the bits we care about (ROK | TOK | LinkChg). We also
-        //    write-1-clear any latched ISR bits so a stale event
-        //    from before reset can't fire on first IRQ unmask.
-        // SAFETY: same.
-        unsafe {
-            mmio.write16(REG_IMR, 0);
-            mmio.write16(REG_ISR, 0xFFFF);
-        }
-
-        // 7. PHYStatus snapshot. The PHY sub-block runs auto-neg in
-        //    the background; on a live cabled link the LinkSts bit
-        //    reads 1 within ~3 seconds of reset. We capture the
-        //    current state for the probe-time sample and the
-        //    `Interface::link_up` snapshot; the RX pump re-samples
-        //    PHYStatus every pass and republishes transitions
-        //    (issue #791) — LinkChg re-evaluation lives there, not
-        //    in a follow-up.
-        // SAFETY: same.
-        let phystat = unsafe { mmio.read8(REG_PHYSTAT) };
-        let link_up = phystat & PHYSTAT_LINKSTS != 0;
-
-        // 8. Lock the config registers back. Datasheet §2.9: leaving
-        //    9346CR in EEM_CONFIG_WRITE would let writes to CONFIG0..5
-        //    leak through; we never enter that mode (we don't touch
-        //    CONFIG[0..5]) but we make the lock explicit for clarity.
-        // SAFETY: same.
-        unsafe {
-            mmio.write8(REG_9346CR, EEM_NORMAL);
-        }
-
-        let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
-        let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
-
-        let rtl = Arc::new(Self {
-            mmio,
-            tx_ring,
-            tx_pool,
-            tx_head: IrqSafeSpinLock::new(0),
-            tx_posted_at: IrqSafeSpinLock::new([0; RING_LEN]),
-            tx_timeouts: AtomicU64::new(0),
-            tx_resets: AtomicU64::new(0),
-            recovering: AtomicBool::new(false),
-            tx_epoch: AtomicU64::new(0),
-            rx_ring,
-            rx_pool,
-            rx_head: IrqSafeSpinLock::new(0),
-            mac,
-            mac_version,
-            csum_v2,
-            mtu: IrqSafeSpinLock::new(1500),
-            wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
-            link_up,
-            suspended: AtomicBool::new(false),
-            irq_vector: None,
-            msix: None,
-            addr: device.addr,
-            ifname: crate::publish::IfName::new(),
-            rx_ipc_ring: IrqSafeSpinLock::new(Some(rx_cons)),
-            tx_ipc_ring: IrqSafeSpinLock::new(Some(tx_prod)),
-        });
-
-        // Spawn the device's only pump pair — probe spawns none, so the
-        // pair fed here is the pair whose halves occupy the ring slots.
-        spawn_pumps(rtl.clone(), rx_prod, tx_cons);
-
-        // Return the `Arc` directly: unwrapping it back to `Self`
-        // (the old `Arc::try_unwrap` tail) always failed — the pump
-        // tasks above hold clones, so the refcount is above 1 and
-        // probe could never bind even the first NIC. e1000's
-        // bring_up documents the same trap (e1000.rs, bring_up
-        // step 9 comment).
-        Ok(rtl)
+        compiler_fence(Ordering::SeqCst);
     }
 
-    /// Bring up MSI-X with a single vector. Wires MSI-X table entry 0
-    /// to deliver to this CPU + unmasks ROK | TOK | LinkChg in IMR.
-    /// After this call, `narf_interrupts::wait_for_irq(self.irq_vector
-    /// .unwrap()).await` resolves on every TX completion / RX arrival
-    /// / link change.
+    /// `rtl_alloc_irq` (r8169_main.c:5322): one vector, trying the
+    /// interrupt types Linux allows for this version in Linux's order
+    /// (`pci_alloc_irq_vectors(.., PCI_IRQ_ALL_TYPES)`: MSI-X, then MSI,
+    /// then INTx; VER_02..17 are INTx-only), wired to this CPU.
     ///
-    /// # Safety
-    /// Caller owns the device's BAR + cfg windows exclusively.
-    pub unsafe fn enable_msix(
-        &mut self,
-        cap: &Cap<BusDeviceCap, Write>,
-        device: &BusDevice,
-    ) -> Result<u8, NicError> {
+    /// LINUX-GAP: NARF's bus layer has no PCI INTx routing for drivers,
+    /// so an INTx-only chip (or a failed MSI-X + MSI) leaves the pump on
+    /// its 1 ms polled cadence.
+    fn alloc_irq(&self) -> Result<u8, NicError> {
+        for kind in irq_kinds(self.ver()) {
+            let r = match kind {
+                IrqKind::MsiX => self.alloc_msix(),
+                IrqKind::Msi => self.alloc_msi(),
+                IrqKind::Intx => Err(NicError::MsixSetup),
+            };
+            if let Ok(v) = r {
+                *self.irq_vector.lock() = Some(v);
+                return Ok(v);
+            }
+        }
+        Err(NicError::MsixSetup)
+    }
+
+    /// One MSI-X vector: table entry 0 to this CPU.
+    fn alloc_msix(&self) -> Result<u8, NicError> {
+        let (cap, device) = self.bus.as_ref().ok_or(NicError::MsixSetup)?;
         let mut table = narf_bus::enable_msix(cap, device).map_err(|_| NicError::MsixSetup)?;
         let v = narf_interrupts::vector::alloc().map_err(|_| NicError::MsixSetup)?;
         let _ = table.alloc_vector().ok_or(NicError::MsixSetup)?;
         // SAFETY: x2APIC is online by Stage-4 boot.
         let target_apic = unsafe { narf_interrupts::current_cpu_target_id() };
-        // SAFETY: caller-authority over the device.
+        // SAFETY: caller-authority over the device (probe's cap).
         unsafe { table.program_vector(0, target_apic, v) }.map_err(|_| NicError::MsixSetup)?;
         // SAFETY: same.
         unsafe { table.enable() }.map_err(|_| NicError::MsixSetup)?;
-
-        // Unmask the events we care about. Stage-4: TX completion
-        // (TOK), RX arrival (ROK), link change (LinkChg). Descriptor-
-        // unavailable (RDU/TDU) signals back-pressure that the
-        // polled paths handle by bouncing off `TxRingFull` / empty
-        // RX, so we don't need them yet.
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            self.mmio
-                .write16(REG_IMR, INT_ROK | INT_TOK | INT_LINKCHG | INT_RDU | INT_TDU);
-        }
-
-        self.irq_vector = Some(v);
-        self.msix = Some(table);
+        *self.msix.lock() = Some(table);
         Ok(v)
     }
 
-    /// Transmit a single Ethernet frame. Polled completion: spins on
-    /// the slot's OWN bit until the NIC clears it. Frame must be in
-    /// `[1, 1518]` bytes (no jumbo); the chip pads frames < 64 bytes
-    /// itself per §6.1.
+    /// One MSI vector to this CPU (`pci_enable_msi` shape).
+    fn alloc_msi(&self) -> Result<u8, NicError> {
+        let (cap, device) = self.bus.as_ref().ok_or(NicError::MsixSetup)?;
+        let mut cfg = narf_bus::msi::enable_msi(cap, device, 1).map_err(|_| NicError::MsixSetup)?;
+        let v = narf_interrupts::vector::alloc().map_err(|_| NicError::MsixSetup)?;
+        // SAFETY: x2APIC is online by Stage-4 boot.
+        let target_apic = unsafe { narf_interrupts::current_cpu_target_id() };
+        // SAFETY: probe's cap grants exclusive config authority.
+        unsafe { narf_bus::msi::program_msi(&mut cfg, target_apic, v) }
+            .map_err(|_| NicError::MsixSetup)?;
+        // SAFETY: same.
+        unsafe { narf_bus::msi::enable(&cfg) }.map_err(|_| NicError::MsixSetup)?;
+        *self.msi.lock() = Some(cfg);
+        Ok(v)
+    }
+
+    /// `r8169_phylink_handler`'s link-up arm (r8169_main.c:4959):
+    /// `rtl_enable_tx_lpi(tp, phydev->enable_tx_lpi)` — MAC TX LPI on
+    /// when EEE was negotiated for this link. LINUX-GAP:
+    /// `rtl_link_chg_patch` (VER_34..38 only) is not ported.
+    fn link_up_hook(&self, sample: &crate::publish::LinkSample) {
+        let ver = self.ver();
+        if ver < 40 {
+            return;
+        }
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2.
+        unsafe {
+            use crate::rtl8168::gphy;
+            let adv = gphy::ocp_read(&mut regs, gphy::OCP_EEE_ADV).unwrap_or(0);
+            let lp = gphy::ocp_read(&mut regs, gphy::OCP_EEE_LPABLE).unwrap_or(0);
+            let full = sample.duplex == Some(narf_net::iface::LinkDuplex::Full);
+            let on = gphy::eee_active(adv, lp, sample.speed_mbps.unwrap_or(0), full);
+            crate::rtl8168::mac::enable_tx_lpi(&mut regs, ver, on);
+        }
+    }
+
+    /// `rtl8169_update_counters` (r8169_main.c:1928): dump the hardware
+    /// tally counters — only while the receiver is enabled and the chip
+    /// answers ("Some chips are unable to dump tally counters when the
+    /// receiver is disabled. If 0xff chip may be in a PCI power-save
+    /// state."). `None` when no dump was taken.
+    pub fn tally(&self) -> Option<crate::rtl8168::mac::Tally> {
+        // SAFETY: identity-mapped MMIO.
+        let cmd = unsafe { self.mmio.read8(REG_CR) };
+        if cmd & CR_RE == 0 || cmd == 0xff {
+            return None;
+        }
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2; `counters` is coherent.
+        let ok = unsafe {
+            crate::rtl8168::mac::do_counters(
+                &mut regs,
+                self.counters.dma_addr().raw(),
+                crate::rtl8168::mac::COUNTER_DUMP,
+            )
+        };
+        if !ok {
+            return None;
+        }
+        let mut b = [0u8; 64];
+        // SAFETY: coherent 64-byte buffer the chip just wrote.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.counters.cpu_ptr::<u8>(), b.as_mut_ptr(), 64)
+        };
+        Some(crate::rtl8168::mac::Tally::from_bytes(&b))
+    }
+
+    /// The bound interrupt vector, if MSI-X came up.
+    pub fn irq_vector(&self) -> Option<u8> {
+        *self.irq_vector.lock()
+    }
+
+    /// Post one Ethernet frame (Linux `rtl8169_start_xmit`,
+    /// r8169_main.c:4552): build the descriptor, hand it to the chip
+    /// and ring the doorbell — no waiting. Completion is reaped
+    /// asynchronously by [`RtlNic::reap_tx`] from the interrupt pump,
+    /// so many frames can be in flight. `TxRingFull` when every slot is
+    /// still owned by the chip.
     pub fn transmit(&self, frame: &[u8], meta: &TxMeta) -> Result<(), NicError> {
         if self.suspended.load(Ordering::Acquire) {
             return Err(NicError::Suspended);
@@ -779,22 +1048,27 @@ impl RtlNic {
         if self.recovering.load(Ordering::Acquire) {
             return Err(NicError::TxRingFull);
         }
+        if !self.is_up() {
+            return Err(NicError::NotUp);
+        }
+        // Offload plan first (Linux `rtl8169_features_check` +
+        // `rtl8169_tso_csum_v2`): no descriptor or buffer is touched for
+        // a frame the chip cannot take.
+        let plan = self.tx_plan(frame, meta)?;
+        let len = frame.len().max(plan.pad_to);
         // Persistent per-slot buffer (audit #4); index by slot.
         let mut head_g = self.tx_head.lock();
-        let slot = (*head_g) as usize % RING_LEN;
-        let phys = self.tx_pool[slot].dma_addr().raw();
-        // SAFETY: identity-mapped DMA buffer; bounds-checked above.
-        unsafe {
-            for (i, b) in frame.iter().enumerate() {
-                core::ptr::write_volatile(self.tx_pool[slot].cpu_mut_ptr_at::<u8>(i as u64), *b);
-            }
+        // `rtl_tx_slots_avail` (r8169_main.c:4529): a slot is reused only
+        // after `rtl_tx` reaped it.
+        if head_g.in_flight() >= RING_LEN {
+            return Err(NicError::TxRingFull);
         }
+        let slot = head_g.cur as usize % RING_LEN;
+        let phys = self.tx_pool[slot].dma_addr().raw();
         let ring_phys = self.tx_ring.dma_addr().raw();
         let desc_addr = ring_phys + (slot * 16) as u64;
-
-        // Make sure the slot is ours before we scribble. If OWN is
-        // still set, the NIC hasn't drained the previous send — the
-        // ring is full from the host's POV.
+        // The slot must be ours before its buffer is overwritten: an OWN
+        // descriptor is still in flight (ring full from the host's POV).
         // SAFETY: identity-mapped DMA ring; slot < RING_LEN.
         let cur_flags = unsafe {
             core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>())
@@ -802,54 +1076,28 @@ impl RtlNic {
         if cur_flags & TXD_OWN != 0 {
             return Err(NicError::TxRingFull);
         }
-
-        // Select descriptor format based on offload request.
-        // Offload words are computed driver-locally (frame parsing
-        // + `crate::features` builders); no shared TX-path code is
-        // touched. An offload the chip cannot take for this frame
-        // (unparseable header, SCTP, MSS/offset overflow) is
-        // `UnsupportedOffload`, never a descriptor with a guessed
-        // offset. Plain frames still get VLAN insertion.
-        let mut d = if let Some(mss) = meta.tso_mss {
-            if mss == 0 || mss > crate::features::MSS_MAX {
-                return Err(NicError::UnsupportedOffload);
-            }
-            let info =
-                crate::features::parse_transport(frame).ok_or(NicError::UnsupportedOffload)?;
-            let words = if self.csum_v2 {
-                crate::features::v2_tso_words(info.ip, mss, info.offset, meta.vlan_tag)
-            } else {
-                crate::features::v1_tso_words(mss, meta.vlan_tag)
-            }
-            .ok_or(NicError::UnsupportedOffload)?;
-            Desc::tx_with_offload(phys as u32, (phys >> 32) as u32, frame.len() as u16, words)
-        } else if let Some(kind) = meta.csum_l4 {
-            let info =
-                crate::features::parse_transport(frame).ok_or(NicError::UnsupportedOffload)?;
-            let words = if self.csum_v2 {
-                crate::features::v2_csum_words(kind, info.ip, info.offset, meta.vlan_tag)
-            } else {
-                crate::features::v1_csum_words(kind, meta.vlan_tag)
-            }
-            .ok_or(NicError::UnsupportedOffload)?;
-            Desc::tx_with_offload(phys as u32, (phys >> 32) as u32, frame.len() as u16, words)
-        } else {
-            Desc {
-                flags_len: TXD_OWN | TXD_FS | TXD_LS | (frame.len() as u32 & 0xFFFF),
-                vlan: crate::features::tx_vlan_word(meta.vlan_tag),
-                addr_lo: phys as u32,
-                addr_hi: (phys >> 32) as u32,
-            }
+        // SAFETY: coherent DMA buffer of TX_BUF_LEN >= max_frame bytes,
+        // host-owned (OWN clear); `len <= TX_BUF_LEN`.
+        let buf = unsafe {
+            core::slice::from_raw_parts_mut(self.tx_pool[slot].cpu_mut_ptr_at::<u8>(0), len)
         };
+        buf[..frame.len()].copy_from_slice(frame);
+        // `__skb_put_padto`: zero pad (VER_34 quirk only).
+        buf[frame.len()..].fill(0);
+        if let Some((kind, tcpho)) = plan.sw_csum {
+            // `skb_checksum_help` on the copy (the stack seeded the
+            // pseudo-header sum; `tx_plan` proved the field fits).
+            let _ = crate::features::sw_l4_checksum(buf, kind, tcpho);
+        }
+        let mut d = Desc::tx_with_offload(phys as u32, (phys >> 32) as u32, len as u16, plan.words);
         if slot == RING_LEN - 1 {
             d.flags_len |= TXD_EOR;
         }
         // The NIC sees OWN=1 once we publish word0; the addr/len
-        // fields must already be visible. Order: write addr/vlan/
-        // length-without-OWN first, fence, then publish OWN.
+        // fields must already be visible (Linux `dma_wmb` before
+        // `opts1 |= DescOwn | FirstFrag`, r8169_main.c:4597).
         // SAFETY: identity-mapped DMA ring.
         unsafe {
-            // Write the buffer pointer + vlan first.
             core::ptr::write_volatile(
                 narf_memory::PhysAddr::new(desc_addr + 4).kernel_mut_ptr::<u32>(),
                 d.vlan,
@@ -872,59 +1120,140 @@ impl RtlNic {
             );
         }
         compiler_fence(Ordering::SeqCst);
-
-        // Ring the TX doorbell. NPQ tells the chip the normal-priority
-        // queue has fresh work; it self-clears after the pending
-        // packets drain.
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            self.mmio.write8(REG_TPPOLL, TPPOLL_NPQ);
-        }
-
-        let next_head = (*head_g + 1) % (RING_LEN as u32);
-        *head_g = next_head;
+        head_g.cur = head_g.cur.wrapping_add(1);
+        let avail = RING_LEN - head_g.in_flight();
         drop(head_g);
-
-        // Post time for the watchdog (see `tx_stalled`): stamped
-        // once the doorbell has rung, so a descriptor the NIC never
-        // completes ages from its post, not from entry.
-        let stamped = narf_time::now_cycles();
-        self.tx_posted_at.lock()[slot] = stamped;
-        // TX epoch at post time: if a watchdog recovery resets the
-        // ring while this poll runs, OWN reads clear because the
-        // reset zeroed the descriptor — the epoch check below keeps
-        // that from reporting as a completion.
-        let epoch = self.tx_epoch.load(Ordering::Acquire);
-
-        // Poll for OWN → 0. With the ring serviced by NPQ this
-        // typically lands in microseconds; cap the wait so a hung
-        // controller surfaces as TxTimeout instead of livelock.
-        // responsive_spin_until ticks sleep_pumps so the FB cursor
-        // / serial drain stay alive if NPQ is slow under load.
-        // 250 ms wall-clock budget covers worst-case Tx congestion.
-        let owned = narf_scheduler::responsive_spin_until(
-            // SAFETY: identity-mapped DMA ring.
-            || unsafe { core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>()) } & TXD_OWN == 0,
-            narf_time::Deadline::after_ms(250),
-        );
-        if !owned {
-            return Err(NicError::TxTimeout);
+        // Post time for the watchdog (see `tx_stalled`).
+        self.tx_posted_at.lock()[slot] = narf_time::now_cycles();
+        // `door_bell || stop_queue` (r8169_main.c:4608-4614): ring unless
+        // the producer has more of the same burst coming, and always
+        // when the ring is about to stop accepting posts.
+        if !meta.more || avail < TX_STOP_THRS {
+            self.doorbell();
         }
-        // A reset during the poll zeroes the ring, so OWN reads
-        // clear even though this frame never went out: the epoch
-        // distinguishes a real completion from a reset.
-        if epoch != self.tx_epoch.load(Ordering::Acquire) {
-            return Err(NicError::TxTimeout);
-        }
-        // OWN cleared: the descriptor completed, so its post time
-        // is void (conditional clear — a later post to this slot
-        // must keep its own stamp).
-        {
-            let mut posted = self.tx_posted_at.lock();
-            tx_note_completed(&mut posted, slot, stamped);
-        }
-        // (no scratch drop — buffer is persistent in tx_pool)
         Ok(())
+    }
+
+    /// `rtl8169_doorbell` (r8169_main.c:4543): NPQ on the 8168.
+    fn doorbell(&self) {
+        // SAFETY: identity-mapped MMIO.
+        unsafe { self.mmio.write8(REG_TPPOLL, TPPOLL_NPQ) };
+    }
+
+    /// `rtl_tx` (r8169_main.c:4702): reap every completed descriptor
+    /// from `dirty` up to the first one the chip still owns, clearing
+    /// its watchdog stamp; then the "8168 hack" — if frames remain in
+    /// flight, kick the doorbell again ("TxPoll requests are lost when
+    /// the Tx packets are too close"). Returns the number reaped.
+    pub fn reap_tx(&self) -> usize {
+        let mut g = self.tx_head.lock();
+        let ring = self.tx_ring.dma_addr().raw();
+        let mut done = 0;
+        while g.dirty != g.cur {
+            let slot = g.dirty as usize % RING_LEN;
+            // SAFETY: coherent DMA ring; slot < RING_LEN.
+            let status = unsafe {
+                core::ptr::read_volatile(
+                    narf_memory::PhysAddr::new(ring + (slot * 16) as u64).kernel_ptr::<u32>(),
+                )
+            };
+            if status & TXD_OWN != 0 {
+                break;
+            }
+            self.tx_posted_at.lock()[slot] = 0;
+            g.dirty = g.dirty.wrapping_add(1);
+            done += 1;
+        }
+        let more = g.dirty != g.cur;
+        drop(g);
+        if done > 0 && more {
+            self.doorbell();
+        }
+        done
+    }
+
+    /// Frames posted and not yet reaped.
+    pub fn tx_in_flight(&self) -> usize {
+        self.tx_head.lock().in_flight()
+    }
+
+    /// The descriptor offload words for `frame`, Linux's
+    /// `rtl8169_features_check` (r8169_main.c:4655) and
+    /// `rtl8169_tso_csum_v2` / `_v1` (:4451-4527) decisions:
+    /// - TSO: v2 chips put GTSENV + transport offset in opts1 and the
+    ///   MSS alone in opts2 ([`crate::features::v2_tso_words_mss_only`]);
+    ///   an offset beyond GTTCPHO_MAX or an MSS beyond 0x7ff cannot be
+    ///   offloaded (Linux drops TSO and software-segments; NARF has no
+    ///   driver GSO, so the frame is refused — LINUX-GAP).
+    /// - L4 checksum: frames shorter than ETH_ZLEN, offsets beyond
+    ///   TCPHO_MAX (v2) and every VER_34 frame are checksummed in
+    ///   software (`skb_checksum_help`) and sent without offload.
+    /// - Plain frames carry only the VLAN insert field, padded to
+    ///   `rtl_quirk_packet_padto`.
+    fn tx_plan(&self, frame: &[u8], meta: &TxMeta) -> Result<TxPlan, NicError> {
+        let vlan = crate::features::tx_vlan_word(meta.vlan_tag);
+        let plain = crate::features::OffloadWords {
+            word0: 0,
+            word1: vlan,
+        };
+        if let Some(mss) = meta.tso_mss {
+            if mss == 0 || mss > crate::features::MSS_MAX {
+                return Err(NicError::UnsupportedOffload);
+            }
+            let info =
+                crate::features::parse_transport(frame).ok_or(NicError::UnsupportedOffload)?;
+            let words = if self.csum_v2 {
+                crate::features::v2_tso_words_mss_only(info.ip, mss, info.offset, meta.vlan_tag)
+            } else {
+                crate::features::v1_tso_words(mss, meta.vlan_tag)
+            }
+            .ok_or(NicError::UnsupportedOffload)?;
+            return Ok(TxPlan {
+                words,
+                sw_csum: None,
+                pad_to: 0,
+            });
+        }
+        if let Some(kind) = meta.csum_l4 {
+            let info =
+                crate::features::parse_transport(frame).ok_or(NicError::UnsupportedOffload)?;
+            if crate::features::csum_needs_software(
+                frame.len(),
+                info.offset,
+                self.csum_v2,
+                self.ver(),
+            ) {
+                let field = match kind {
+                    narf_net::L4CsumKind::Tcp => info.offset as usize + 16,
+                    narf_net::L4CsumKind::Udp => info.offset as usize + 6,
+                    narf_net::L4CsumKind::Sctp => return Err(NicError::UnsupportedOffload),
+                };
+                if field + 2 > frame.len() {
+                    return Err(NicError::UnsupportedOffload);
+                }
+                return Ok(TxPlan {
+                    words: plain,
+                    sw_csum: Some((kind, info.offset as usize)),
+                    pad_to: crate::features::quirk_packet_padto(self.ver()),
+                });
+            }
+            let words = if self.csum_v2 {
+                crate::features::v2_csum_words(kind, info.ip, info.offset, meta.vlan_tag)
+            } else {
+                crate::features::v1_csum_words(kind, meta.vlan_tag)
+            }
+            .ok_or(NicError::UnsupportedOffload)?;
+            return Ok(TxPlan {
+                words,
+                sw_csum: None,
+                pad_to: 0,
+            });
+        }
+        Ok(TxPlan {
+            words: plain,
+            sw_csum: None,
+            pad_to: crate::features::quirk_packet_padto(self.ver()),
+        })
     }
 
     /// Pop one received frame off the RX ring. Returns `Some(buf)`
@@ -936,80 +1265,135 @@ impl RtlNic {
 
     /// Like [`RtlNic::receive`], plus the chip's RX checksum
     /// verification result decoded from the returned descriptor.
+    ///
+    /// Linux `rtl_rx` (r8169_main.c:4764), per descriptor: stop at an
+    /// OWN descriptor; drop `RxRES` error frames (counting
+    /// `rx_errors`, `rx_length_errors` for RWT/RUNT, `rx_crc_errors`
+    /// for CRC — NARF has no `NETIF_F_RXALL`); strip the 4-byte FCS
+    /// (no `NETIF_F_RXFCS`); drop any frame not both FirstFrag and
+    /// LastFrag ("seen as a symptom of over-mtu sized frames",
+    /// `rx_dropped` + `rx_length_errors`); then copy the frame out.
+    /// Every consumed descriptor is re-armed (`rtl8169_mark_to_asic`)
+    /// whether delivered or dropped. Dropped descriptors are skipped,
+    /// so the call returns the next good frame or `None`.
     pub fn receive_with_meta(&self) -> Option<(alloc::vec::Vec<u8>, RxCsumResult)> {
         if self.suspended.load(Ordering::Acquire) {
             return None;
         }
-        let mut head_g = self.rx_head.lock();
-        let slot = (*head_g) as usize % RING_LEN;
-        let ring_phys = self.rx_ring.dma_addr().raw();
-        let desc_addr = ring_phys + (slot * 16) as u64;
-
-        // SAFETY: identity-mapped DMA ring.
-        let flags_len = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>())
-        };
-        if flags_len & RXD_OWN != 0 {
+        // `napi_disable` in `rtl8169_cleanup`: the RX path stays off the
+        // ring while a reset rewrites it, and before open completes.
+        if self.recovering.load(Ordering::Acquire) || !self.is_up() {
             return None;
         }
-
-        // Decode the RX checksum result now, before rearming
-        // overwrites the descriptor.
-        let csum = Desc {
-            flags_len,
-            vlan: 0,
-            addr_lo: 0,
-            addr_hi: 0,
-        }
-        .rx_csum_result();
-
-        // Status layout: bits[13:0] = received frame length (incl.
-        // CRC unless RCR.SECRC strips it; Stage-4 leaves SECRC off
-        // so the CRC is preserved — caller can strip if they care).
-        // We require LS to be set, otherwise we'd have a multi-
-        // segment packet — Stage-4 drops those.
-        let len = (flags_len & 0x3FFF) as usize;
-        let buf_phys = self.rx_pool[slot].dma_addr().raw();
-
-        let mut out = alloc::vec::Vec::with_capacity(len.min(RX_BUF_LEN));
-        if flags_len & RXD_LS != 0 {
-            let copy_len = len.min(RX_BUF_LEN);
-            for i in 0..copy_len {
-                // SAFETY: `buf_phys` is the identity-mapped DMA address of
-                // this slot's RX buffer (`rx_pool[slot]`, `RX_BUF_LEN` bytes);
-                // `i < copy_len <= RX_BUF_LEN`, so `buf_phys + i` is in range.
-                // SAFETY: Valid MMIO bounds or trusted driver environment
-                out.push(unsafe {
-                    core::ptr::read_volatile(self.rx_pool[slot].cpu_ptr_at::<u8>(i as u64))
-                });
+        let mut head_g = self.rx_head.lock();
+        for _ in 0..RING_LEN {
+            let slot = (*head_g) as usize % RING_LEN;
+            let desc_addr = self.rx_ring.dma_addr().raw() + (slot * 16) as u64;
+            // SAFETY: coherent DMA ring; slot < RING_LEN.
+            let status = unsafe {
+                core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>())
+            };
+            if status & RXD_OWN != 0 {
+                return None;
+            }
+            // dma_rmb: read nothing else from the descriptor or buffer
+            // until OWN is known clear.
+            compiler_fence(Ordering::SeqCst);
+            let out = rx_classify(status).map(|len| {
+                let mut v = alloc::vec::Vec::with_capacity(len);
+                // SAFETY: the slot's coherent buffer holds at least
+                // `RX_BUF_LEN >= len` bytes the chip has written and
+                // handed back (OWN clear); `v` has capacity `len`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.rx_pool[slot].cpu_ptr::<u8>(),
+                        v.as_mut_ptr(),
+                        len,
+                    );
+                    v.set_len(len);
+                }
+                (
+                    v,
+                    Desc {
+                        flags_len: status,
+                        vlan: 0,
+                        addr_lo: 0,
+                        addr_hi: 0,
+                    }
+                    .rx_csum_result(),
+                )
+            });
+            match rx_drop_reason(status) {
+                Some(RxDrop::Error { length, crc }) => {
+                    self.rx_errors.fetch_add(1, Ordering::Relaxed);
+                    if length {
+                        self.rx_length_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if crc {
+                        self.rx_crc_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Some(RxDrop::Fragment) => {
+                    self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                    self.rx_length_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(RxDrop::Runt) => {
+                    self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                None => {}
+            }
+            self.rearm_rx(slot);
+            *head_g = (*head_g + 1) % (RING_LEN as u32);
+            if let Some(frame) = out {
+                return Some(frame);
             }
         }
-        // (For non-LS descriptors we still rearm + advance — the
-        //  partial frame is discarded.)
+        None
+    }
 
-        // Rearm the descriptor: OWN=1, BufferSize=RX_BUF_LEN, EOR
-        // preserved if this is the wrap slot.
-        let mut new_flags = RXD_OWN | (RX_BUF_LEN as u32 & 0x3FFF);
+    /// `rtl8169_mark_to_asic` for one slot: opts2 = 0, then OWN |
+    /// buffer size, keeping RingEnd on the last slot.
+    fn rearm_rx(&self, slot: usize) {
+        let buf_phys = self.rx_pool[slot].dma_addr().raw();
+        let desc_addr = self.rx_ring.dma_addr().raw() + (slot * 16) as u64;
+        let mut flags = RXD_OWN | (RX_BUF_LEN as u32 & 0x3FFF);
         if slot == RING_LEN - 1 {
-            new_flags |= RXD_EOR;
+            flags |= RXD_EOR;
         }
-        let d = Desc {
-            flags_len: new_flags,
-            vlan: 0,
-            addr_lo: buf_phys as u32,
-            addr_hi: (buf_phys >> 32) as u32,
-        };
-        // SAFETY: same.
+        // SAFETY: coherent DMA ring; slot < RING_LEN. opts2 and the
+        // address go first, then (after the fence) the OWN word.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<Desc>(),
-                d,
+                narf_memory::PhysAddr::new(desc_addr + 4).kernel_mut_ptr::<u32>(),
+                0,
+            );
+            core::ptr::write_volatile(
+                narf_memory::PhysAddr::new(desc_addr + 8).kernel_mut_ptr::<u32>(),
+                buf_phys as u32,
+            );
+            core::ptr::write_volatile(
+                narf_memory::PhysAddr::new(desc_addr + 12).kernel_mut_ptr::<u32>(),
+                (buf_phys >> 32) as u32,
+            );
+            compiler_fence(Ordering::SeqCst);
+            core::ptr::write_volatile(
+                narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<u32>(),
+                flags,
             );
         }
         compiler_fence(Ordering::SeqCst);
+    }
 
-        *head_g = (*head_g + 1) % (RING_LEN as u32);
-        Some((out, csum))
+    /// RX error/drop counters: `(rx_errors, rx_length_errors,
+    /// rx_crc_errors, rx_dropped)` (Linux `dev->stats` fields `rtl_rx`
+    /// and the RX pump maintain).
+    pub fn rx_error_counters(&self) -> (u64, u64, u64, u64) {
+        (
+            self.rx_errors.load(Ordering::Relaxed),
+            self.rx_length_errors.load(Ordering::Relaxed),
+            self.rx_crc_errors.load(Ordering::Relaxed),
+            self.rx_dropped.load(Ordering::Relaxed),
+        )
     }
 
     /// Program a validated MTU switch on live hardware (Linux
@@ -1029,6 +1413,15 @@ impl RtlNic {
     /// separate drivers). Pause capabilities need phylink,
     /// which NARF does not have; PCIe read-request size is
     /// never programmed in-tree.
+    /// `rtl_jumbo_config`'s `pcie_set_readrq(tp->pci_dev, readrq)`
+    /// (r8169_main.c:2622-2655): 4096 bytes, or 512 with a jumbo MTU on
+    /// VER_17..26, on every GMII-capable (all 8168) PCIe chip.
+    fn program_readrq(&self, jumbo: bool) {
+        if let Some((cap, device)) = &self.bus {
+            let _ = narf_bus::pci_express::set_readrq(cap, device, readrq_for(self.ver(), jumbo));
+        }
+    }
+
     fn program_mtu(&self, program: crate::features::MtuProgram) {
         // SAFETY: probe-time controller owns the BAR exclusively;
         // the hook runs on that same controller.
@@ -1044,6 +1437,35 @@ impl RtlNic {
                 self.mmio.write8(REG_MTPS, mtps);
             }
             self.mmio.write8(REG_9346CR, EEM_NORMAL);
+        }
+        self.program_readrq(program.jumbo);
+        // "Chip doesn't support pause in jumbo mode": withdraw Pause /
+        // Asym_Pause and restart autoneg (rtl_jumbo_config,
+        // r8169_main.c:2652-2661). Linux never re-adds them.
+        if program.jumbo && self.pause_adv.swap(false, Ordering::AcqRel) {
+            self.config_aneg();
+        }
+    }
+
+    /// `rtl_set_mac_address` → `rtl_rar_set` (r8169_main.c:2559-2587):
+    /// program the station address into MAC0/MAC4 so the APM unicast
+    /// filter matches it.
+    pub fn set_mac(&self, addr: [u8; 6]) {
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2.
+        unsafe { crate::rtl8168::mac::rar_set(&mut regs, self.ver(), addr) };
+        *self.mac.lock() = addr;
+    }
+
+    /// `rtl_set_rx_mode` (r8169_main.c:2830): recompute the filter and,
+    /// once the controller is up, program MAR0+4 / MAR0 / RxConfig.
+    pub fn set_rx_filter(&self, promisc: bool, allmulti: bool, multicast: &[[u8; 6]]) {
+        let mode = rx_mode_for(self.ver(), promisc, allmulti, multicast);
+        *self.rx_mode.lock() = mode;
+        if self.is_up() {
+            let mut regs = crate::features::MmioRegs(&self.mmio);
+            // SAFETY: this controller owns BAR2.
+            unsafe { crate::rtl8168::mac::set_rx_mode(&mut regs, self.ver(), &mode) };
         }
     }
 
@@ -1073,15 +1495,7 @@ impl RtlNic {
         if !opts.is_valid() {
             return Err(NicError::UnsupportedOffload);
         }
-        let magic = match self.mac_version {
-            Some(34) => crate::features::WolMagic::Eri0dc,
-            _ => crate::features::WolMagic::Config3Bit,
-        };
-        let pme = match self.mac_version {
-            Some(2..=6) => crate::features::WolPmeReg::Config1,
-            Some(34) | Some(37) | Some(39..) => crate::features::WolPmeReg::Config2,
-            _ => crate::features::WolPmeReg::None,
-        };
+        let (magic, pme) = wol_regs_for(self.ver());
         // SAFETY: bring_up owns the BAR; `set_wol_opts` is called
         // only on the live controller, whose MMIO is exclusively
         // owned by this instance.
@@ -1118,6 +1532,11 @@ impl RtlNic {
             };
             self.mmio.write8(REG_9346CR, EEM_NORMAL);
             *self.wol_opts.lock() = opts;
+            // Without DASH the D3 PLL may power down only when no wake
+            // source needs it (`rtl_set_d3_pll_down(tp, !wolopts)`).
+            if !self.dash_enabled {
+                crate::rtl8168::mac::set_d3_pll_down(&mut regs, self.ver(), opts.0 == 0);
+            }
             Ok(pending)
         }
     }
@@ -1157,29 +1576,25 @@ impl RtlNic {
     }
 
     /// One watchdog pass, synchronously (the fixture): the core
-    /// watchdog's check, then `ndo_tx_timeout` if it fired. Returns
-    /// true when recovery fired and succeeded.
+    /// watchdog's check, then the reset if it fired. Returns true
+    /// when recovery fired and succeeded.
     fn check_tx_watchdog_at(&self, now: u64) -> bool {
         use narf_net::watchdog::NetdevWatchdog;
         if !self.tx_timed_out(now) {
             return false;
         }
         self.tx_timeouts.fetch_add(1, Ordering::Relaxed);
-        self.recover().is_ok()
+        narf_scheduler::block_on_spin(self.recover()).is_ok()
     }
 
-    /// TX-timeout recovery (Linux `rtl8169_tx_timeout` +
-    /// `rtl8169_hw_reset` shape): software-reset the chip and
-    /// reprogram the rings and config from the bring-up values.
-    /// The TX cursor is reset — descriptors posted before the
-    /// reset will never complete — and the RX descriptors are
-    /// re-primed from the pool. A reset that never self-clears
-    /// reports `ResetTimeout` and leaves the device stopped; a
-    /// concurrent recovery reports `TxRingFull` without touching
-    /// the device. The PHY table (`rtl8168`) is not re-run: CR.RST
-    /// is a MAC reset and Linux's reset path does not re-program
-    /// the PHY either; IDR keeps its EEPROM-loaded MAC.
-    pub fn recover(&self) -> Result<(), NicError> {
+    /// TX-timeout recovery (Linux `rtl8169_tx_timeout` -> `rtl_task` ->
+    /// `rtl_reset_work`): the full `rtl8169_cleanup` + RX re-arm +
+    /// `rtl_hw_start`. The TX cursor is reset — descriptors posted
+    /// before the reset never complete. A reset that never
+    /// self-clears reports `ResetTimeout` and leaves the device
+    /// stopped; a concurrent recovery reports `TxRingFull` without
+    /// touching the device.
+    pub async fn recover(&self) -> Result<(), NicError> {
         if self.recovering.swap(true, Ordering::AcqRel) {
             return Err(NicError::TxRingFull);
         }
@@ -1189,7 +1604,7 @@ impl RtlNic {
         // — the epoch lets it report `TxTimeout` instead of a
         // success it did not earn.
         self.tx_epoch.fetch_add(1, Ordering::Release);
-        let result = self.recover_inner();
+        let result = self.reset_work().await;
         self.recovering.store(false, Ordering::Release);
         if result.is_ok() {
             self.tx_resets.fetch_add(1, Ordering::Relaxed);
@@ -1197,117 +1612,68 @@ impl RtlNic {
         result
     }
 
-    fn recover_inner(&self) -> Result<(), NicError> {
-        // 1. Mask interrupts, clear any latched causes, and stop
-        // the TX/RX units.
+    /// `rtl_task`'s TX-timeout arm (r8169_main.c:4876-4897): a chip
+    /// whose TxConfig reads all-ones is not accessible — Linux resets the
+    /// secondary bus to revive it; otherwise ASPM L0s and L1 are
+    /// disabled on the link ("ASPM compatibility issues are a typical
+    /// reason for tx timeouts") and the full reset runs.
+    ///
+    /// LINUX-GAP: NARF has no `pci_reset_bus`; a dead chip is logged and
+    /// left alone instead of reset into a powered-off function.
+    pub async fn tx_timeout_work(&self) {
         // SAFETY: identity-mapped MMIO.
-        unsafe {
-            self.mmio.write16(REG_IMR, 0);
-            self.mmio.write16(REG_ISR, 0xFFFF);
-            self.mmio.write8(REG_CR, 0);
+        if device_gone_txcfg(unsafe { self.mmio.read32(REG_TCR) }) {
+            log_line(format_args!(
+                "  r8169: TX timeout on an inaccessible chip; no bus reset"
+            ));
+            return;
         }
-        // 2. Software reset. CR.RST self-clears once the chip has
-        // finished re-initialising the FIFOs + descriptor pointers
-        // (datasheet §2.3 Table 3); ~1 ms typical, 100 ms is the
-        // wedge threshold (same bound as bring-up).
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            self.mmio.write8(REG_CR, CR_RST);
+        if let Some((cap, device)) = &self.bus {
+            if narf_bus::pci_express::clear_and_set_link_control(
+                cap,
+                device,
+                TX_TIMEOUT_ASPM_OFF,
+                0,
+            )
+            .is_ok()
+                && !self.aspm_off_logged.swap(true, Ordering::AcqRel)
+            {
+                log_line(format_args!("  r8169: ASPM disabled on Tx timeout"));
+            }
         }
-        let cleared = narf_scheduler::responsive_spin_until(
-            // SAFETY: identity-mapped MMIO.
-            || unsafe { self.mmio.read8(REG_CR) } & CR_RST == 0,
-            narf_time::Deadline::after_ms(100),
-        );
+        let _ = self.recover().await;
+    }
+
+    /// `rtl_reset_work` (r8169_main.c:4299): `rtl8169_cleanup` (mask +
+    /// ack, RX close, RXDV gate + FIFO drain, `rtl_hw_reset`), clear
+    /// the TX ring and cursors, re-arm every RX descriptor, then the
+    /// full `rtl_hw_start`.
+    async fn reset_work(&self) -> Result<(), NicError> {
+        let ver = self.ver();
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2; `recovering` / `up` gate
+        // the datapath while the reset runs.
+        let cleared = unsafe { crate::rtl8168::mac::cleanup(&mut regs, ver) };
         if !cleared {
             return Err(NicError::ResetTimeout);
         }
-        // 3. C+CR first per §7 step 1 (bring-up step 4), then CR
-        // enables TE + RE per §7 step 2.
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            let mut regs = crate::features::MmioRegs(&self.mmio);
-            crate::features::apply_cplus(&mut regs, false, true);
-            self.mmio.write8(REG_CR, CR_TE | CR_RE);
-        }
-        // 4. Zero the TX ring (a stale OWN bit would make a fresh
-        // post look ring-full) and reprogram the TX base + TCR +
-        // jumbo Config + MTPS (bring-up step 5a).
+        // rtl8169_tx_clear + rtl8169_init_ring_indexes: a stale OWN bit
+        // would make a fresh post look ring-full.
         // SAFETY: coherent DMA ring via the kernel direct map.
         unsafe {
             for i in 0..RING_BYTES {
                 core::ptr::write_volatile(self.tx_ring.cpu_mut_ptr_at::<u8>(i as u64), 0);
             }
         }
-        let tx_phys = self.tx_ring.dma_addr().raw();
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            self.mmio.write32(REG_TNPDS, tx_phys as u32);
-            self.mmio.write32(REG_TNPDS + 4, (tx_phys >> 32) as u32);
-            self.mmio
-                .write32(REG_TCR, TCR_MXDMA_UNLIMITED | TCR_IFG_STD);
-            self.mmio.write8(REG_9346CR, EEM_CONFIG_WRITE);
-            let mut regs = crate::features::MmioRegs(&self.mmio);
-            let ver = self.mac_version.unwrap_or(0);
-            let jumbo = crate::features::jumbo_config(ver, true);
-            crate::features::apply_jumbo_config(&mut regs, ver, true);
-            let tagged_max = max_tagged_frame(self.mac_version);
-            let mtps = jumbo
-                .mtps_override
-                .unwrap_or_else(|| crate::features::mtps_for_frame(tagged_max));
-            self.mmio.write8(REG_MTPS, mtps);
-            self.mmio.write8(REG_9346CR, EEM_NORMAL);
-        }
-        // 5. Re-prime the RX descriptors from the pool and
-        // reprogram the RX base + RMS + RCR (bring-up steps 5b–5c).
-        let rx_ring_phys = self.rx_ring.dma_addr().raw();
-        for (i, buf) in self.rx_pool.iter().enumerate().take(RING_LEN) {
-            let buf_phys = buf.dma_addr().raw();
-            let mut flags = RXD_OWN | (RX_BUF_LEN as u32 & 0x3FFF);
-            if i == RING_LEN - 1 {
-                flags |= RXD_EOR;
-            }
-            let d = Desc {
-                flags_len: flags,
-                vlan: 0,
-                addr_lo: buf_phys as u32,
-                addr_hi: (buf_phys >> 32) as u32,
-            };
-            // SAFETY: identity-mapped DMA ring page; i < RING_LEN.
-            unsafe {
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(rx_ring_phys + (i * 16) as u64)
-                        .kernel_mut_ptr::<Desc>(),
-                    d,
-                );
-            }
-        }
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            self.mmio.write32(REG_RDSAR, rx_ring_phys as u32);
-            self.mmio
-                .write32(REG_RDSAR + 4, (rx_ring_phys >> 32) as u32);
-            self.mmio.write16(REG_RMS, RX_BUF_LEN as u16);
-            self.mmio.write32(
-                REG_RCR,
-                RCR_APM | RCR_AM | RCR_AB | RCR_MXDMA_UNLIMITED | RCR_RXFTH_NONE,
-            );
-        }
-        // 6. Re-arm the interrupt mask when MSI-X is up (bring-up
-        // leaves IMR = 0 for the polled path; `enable_msix` flips
-        // the bits it needs).
-        if self.irq_vector.is_some() {
-            // SAFETY: identity-mapped MMIO.
-            unsafe {
-                self.mmio
-                    .write16(REG_IMR, INT_ROK | INT_TOK | INT_LINKCHG | INT_RDU | INT_TDU);
-            }
-        }
-        // 7. Reset the software cursors now that the rings are
-        // fresh, and republish link from live PHY status.
-        *self.tx_head.lock() = 0;
+        *self.tx_head.lock() = TxCursor::default();
         *self.rx_head.lock() = 0;
         self.tx_posted_at.lock().fill(0);
+        self.prime_rx_ring();
+        let cfg = self.hw_start_cfg();
+        // SAFETY: as above; the rings named in `cfg` are primed.
+        unsafe { crate::rtl8168::mac::hw_start(&mut regs, &cfg) }.await;
+        // rtl_hw_start → rtl_jumbo_config → pcie_set_readrq.
+        self.program_readrq(cfg.mtu > 1500);
         crate::publish::publish_link(self.ifname(), r8169_link_sample(self.phy_status()));
         Ok(())
     }
@@ -1322,203 +1688,108 @@ impl RtlNic {
         up
     }
 
-    /// Suspend the device for system suspend (issue #793): mask
-    /// interrupts, acknowledge pending causes, stop the TX/RX DMA
-    /// engines via the shared `pm` plan, and publish link down. A
-    /// second suspend is a no-op success. The PHY stays powered
-    /// (its autoneg advertisement persists), and the descriptor
-    /// rings persist — only the CR EN bits gate DMA.
+    /// System suspend (Linux `rtl8169_suspend` → `rtl8169_net_suspend`
+    /// → `rtl8169_down`, r8169_main.c:4997-5205). A second suspend is a
+    /// no-op success.
     pub fn suspend(&self) -> Result<(), NicError> {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        crate::pm::suspend_plan(&crate::pm::MmioBank::new(&self.mmio), crate::pm::IMR_LEGACY);
+        if self.is_up() {
+            run_sync(self.down());
+        }
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
         Ok(())
     }
 
-    /// Resume a suspended device (issue #793): re-kick the PHY so
-    /// the link re-negotiates after the DMA stop, restore the DMA
-    /// engines + interrupt mask via the shared `pm` plan, and
-    /// republish link from live PHYStatus. Resuming a running
-    /// device is a no-op success. The PHY re-kick is best-effort:
-    /// a failed MDIO read leaves the advertisement as it was, and
-    /// the link still comes back on its own.
+    /// System resume (Linux `rtl8169_resume`, r8169_main.c:5207):
+    /// `rtl_init_rxcfg` ("Some chip versions may truncate packets
+    /// without this initialization"), `rtl_rar_set`, `__rtl8169_set_wol`
+    /// with the saved options, then the whole `rtl8169_up` — after
+    /// D3cold/S3 the chip is at reset defaults, so nothing is assumed to
+    /// have survived. Resuming a running device is a no-op success.
     pub fn resume(&self) -> Result<(), NicError> {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
-        let phy = crate::phy_access::PhyAccess::new(&self.mmio);
-        if let Ok(bmcr) = phy.phyar_read(crate::phy_access::MII_BMCR_REG) {
-            if let Some(word) = crate::phy_access::bmcr_restart_value(bmcr) {
-                let _ = phy.phyar_write(crate::phy_access::MII_BMCR_REG, word);
-            }
+        let ver = self.ver();
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2.
+        unsafe {
+            crate::rtl8168::mac::init_rxcfg(&mut regs, ver);
+            crate::rtl8168::mac::rar_set(&mut regs, ver, self.mac());
         }
-        crate::pm::resume_plan(
-            &crate::pm::MmioBank::new(&self.mmio),
-            crate::pm::IMR_LEGACY,
-            (INT_ROK | INT_TOK | INT_LINKCHG | INT_RDU | INT_TDU) as u32,
-            self.irq_vector.is_some(),
-        );
+        let _ = self.set_wol_opts(self.wol_opts());
         self.suspended.store(false, Ordering::Release);
+        let r = run_sync(self.up_path());
         crate::publish::publish_link(self.ifname(), r8169_link_sample(self.phy_status()));
-        Ok(())
+        r
     }
 
-    /// Async-friendly transmit. Stages the frame into the ring (no
-    /// polling), rings the doorbell, and awaits MSI-X delivery via
-    /// [`narf_interrupts::wait_for_irq`] before draining the TX
-    /// completion. Mirrors `virtio-blk`'s `read_sector_irq_async`
-    /// pattern: build the waiter BEFORE doorbell so a synchronously-
-    /// delivered completion can't slip past us.
+    /// `rtl8169_down` (r8169_main.c:4997): stop the datapath, clear bus
+    /// mastering, `rtl8169_cleanup`, `rtl_disable_exit_l1`,
+    /// `rtl_prepare_power_down` (with WoL armed: keep accepting
+    /// broadcast/multicast/my-phys and open the RXDV gate,
+    /// `rtl_wol_enable_rx`), and tell the OOB firmware the driver
+    /// stopped unless WoL needs it (`rtl8168_driver_stop`).
     ///
-    /// Caller must have brought MSI-X up via [`enable_msix`]; on a
-    /// controller without MSI-X this returns `MsixSetup`.
-    pub async fn transmit_irq_async(&self, frame: &[u8]) -> Result<(), NicError> {
-        if self.suspended.load(Ordering::Acquire) {
-            return Err(NicError::Suspended);
+    /// LINUX-GAP: `phy_speed_down` (renegotiating the slowest speed
+    /// for WoL) and the tally-counter dump are not done.
+    pub async fn down(&self) {
+        let ver = self.ver();
+        self.up.store(false, Ordering::Release);
+        if let Some((cap, device)) = &self.bus {
+            let _ = narf_bus::pci::clear_command(cap, device, narf_bus::pci::cmd::BUS_MASTER);
         }
-        if frame.is_empty() || frame.len() > self.max_frame() as usize {
-            return Err(NicError::FrameTooLong);
-        }
-        // Fail fast while recovery owns the reset sequence (see
-        // `transmit`).
-        if self.recovering.load(Ordering::Acquire) {
-            return Err(NicError::TxRingFull);
-        }
-        let v = self.irq_vector.ok_or(NicError::MsixSetup)?;
-        // 500 ms TX-completion deadline. Linux r8169 uses a
-        // per-queue watchdog set via dev->watchdog_timeo (5s
-        // default); 500ms here is conservative for the per-call
-        // path. On timeout we don't return an error — the caller
-        // gets back from .await and proceeds with the assumption
-        // that OWN may not be cleared; subsequent transmit_irq
-        // calls will detect TxRingFull and back off.
-        let waiter = narf_interrupts::wait_for_irq_until(v, narf_time::Deadline::after_ms(500));
-
-        // Stage frame into the persistent per-slot buffer (audit
-        // #4); same shape as polled `transmit`, minus the OWN-clear
-        // spin at the end.
-        let slot;
-        let desc_addr;
-        let phys;
-        {
-            let mut head_g = self.tx_head.lock();
-            slot = (*head_g) as usize % RING_LEN;
-            phys = self.tx_pool[slot].dma_addr().raw();
-            // SAFETY: identity-mapped DMA buffer; bounds-checked by
-            // FrameTooLong guard.
-            // SAFETY: Valid MMIO bounds or trusted driver environment
-            unsafe {
-                for (i, b) in frame.iter().enumerate() {
-                    core::ptr::write_volatile(
-                        narf_memory::PhysAddr::new(phys + i as u64).kernel_mut_ptr::<u8>(),
-                        *b,
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        let wol = self.wol_opts().0 != 0;
+        // SAFETY: this controller owns BAR2; `up` is down.
+        unsafe {
+            crate::rtl8168::mac::pci_commit(&regs);
+            let _ = crate::rtl8168::mac::cleanup(&mut regs, ver);
+            crate::rtl8168::mac::disable_exit_l1(&mut regs, ver);
+            if wol {
+                use crate::rtl8168::mac;
+                if ver >= 25 {
+                    mac::mod32(
+                        &mut regs,
+                        mac::RX_CONFIG,
+                        0,
+                        mac::ACCEPT_BROADCAST | mac::ACCEPT_MULTICAST | mac::ACCEPT_MY_PHYS,
                     );
                 }
+                if ver >= 40 {
+                    mac::disable_rxdvgate(&mut regs);
+                }
             }
-            desc_addr = self.tx_ring.dma_addr().raw() + (slot * 16) as u64;
-            // SAFETY: identity-mapped DMA ring.
-            let cur_flags = unsafe {
-                core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>())
-            };
-            if cur_flags & TXD_OWN != 0 {
-                return Err(NicError::TxRingFull);
-            }
-            let mut flags = TXD_OWN | TXD_FS | TXD_LS | (frame.len() as u32 & 0xFFFF);
-            if slot == RING_LEN - 1 {
-                flags |= TXD_EOR;
-            }
-            // SAFETY: same.
+        }
+        if self.dash_type != crate::rtl8168::mac::DashType::None && !wol {
+            // SAFETY: as above.
             unsafe {
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(desc_addr + 4).kernel_mut_ptr::<u32>(),
-                    0u32,
-                );
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(desc_addr + 8).kernel_mut_ptr::<u32>(),
-                    phys as u32,
-                );
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(desc_addr + 12).kernel_mut_ptr::<u32>(),
-                    (phys >> 32) as u32,
-                );
+                crate::rtl8168::mac::driver_stop(
+                    &mut regs,
+                    ver,
+                    self.dash_type,
+                    self.dash_enabled,
+                    crate::rtl8168::mac::STOP_CMAC_POLL,
+                )
             }
-            compiler_fence(Ordering::SeqCst);
-            // SAFETY: same.
-            unsafe {
-                core::ptr::write_volatile(
-                    narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<u32>(),
-                    flags,
-                );
-            }
-            compiler_fence(Ordering::SeqCst);
-            *head_g = (*head_g + 1) % (RING_LEN as u32);
+            .await;
         }
-
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            self.mmio.write8(REG_TPPOLL, TPPOLL_NPQ);
-        }
-
-        // Post time for the watchdog (see `tx_stalled`).
-        let stamped = narf_time::now_cycles();
-        self.tx_posted_at.lock()[slot] = stamped;
-        // TX epoch at post time (see `transmit`): a reset during
-        // the IRQ wait zeroes the ring, so a clear OWN is not a
-        // completion.
-        let epoch = self.tx_epoch.load(Ordering::Acquire);
-
-        // Wait for MSI-X. The chip raises TOK once the descriptor's
-        // OWN clears; ack_isr() drains the latched event so the next
-        // wait_for_irq fires on a fresh edge.
-        let _ = waiter.await;
-        let _ = self.ack_isr();
-        // A reset during the IRQ wait zeroes the ring, so a clear
-        // OWN is not a completion: the frame was dropped with the
-        // ring, and `TxTimeout` is the honest answer (unlike a plain
-        // IRQ timeout, which still returns Ok per the note above).
-        if epoch != self.tx_epoch.load(Ordering::Acquire) {
-            return Err(NicError::TxTimeout);
-        }
-        // This path never polls OWN itself: check the slot once the
-        // IRQ wait resolves, and clear the post time only when the
-        // chip has actually taken the descriptor.
-        // SAFETY: identity-mapped DMA ring.
-        let flags = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>())
-        };
-        if flags & TXD_OWN == 0 {
-            let mut posted = self.tx_posted_at.lock();
-            tx_note_completed(&mut posted, slot, stamped);
-        }
-        // (no scratch drop — buffer is persistent in tx_pool)
-        Ok(())
     }
 
-    /// Async-friendly receive. Awaits MSI-X delivery and then drains
-    /// the next ready RX descriptor. Returns `None` when MSI-X
-    /// fires but no descriptor's OWN bit was clear (spurious /
-    /// LinkChg-only event), and the caller should re-await.
-    pub async fn receive_irq_async(&self) -> Option<alloc::vec::Vec<u8>> {
-        let v = self.irq_vector?;
-        // 250 ms RX-wake deadline. On timeout the caller (RX pump)
-        // re-polls — same shape as Linux's NAPI poll budget /
-        // soft-IRQ fallback when the device goes idle.
-        let waiter = narf_interrupts::wait_for_irq_until(v, narf_time::Deadline::after_ms(250));
-        // Race-free: a synchronously-delivered ROK won't be lost
-        // because the waiter snapshots the fire_count before we
-        // start polling.
-        if let Some(buf) = self.receive() {
-            // Already-pending data — consume the IRQ that fired
-            // (or didn't) so the next await sees a clean edge.
-            let _ = self.ack_isr();
-            drop(waiter);
-            return Some(buf);
+    /// `rtl_shutdown` (r8169_main.c:5256): `rtl8169_net_suspend`, then
+    /// restore the permanent MAC address.
+    ///
+    /// LINUX-GAP: `pci_prepare_to_sleep` on power-off is not done (the
+    /// bus layer owns PCI power states).
+    pub fn shutdown(&self) {
+        if self.is_up() {
+            run_sync(self.down());
         }
-        let _ = waiter.await;
-        let _ = self.ack_isr();
-        self.receive()
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2.
+        unsafe { crate::rtl8168::mac::rar_set(&mut regs, self.ver(), *self.perm_mac.lock()) };
     }
 }
 
@@ -1561,7 +1832,11 @@ fn r8169_send_frame(cookie: u64, frame: &[u8], meta: narf_net::TxMeta) -> Result
 /// directly (issue #790) — unlike the multigig family, no rate
 /// hides behind the 1000M bit and no PHY read is needed.
 fn r8169_link_sample(status: u8) -> crate::publish::LinkSample {
-    if status & PHYSTAT_LINKSTS == 0 {
+    // An all-ones read is a function in D3cold / surprise-removed, not a
+    // 1000 Mb/s full-duplex link: TBI_Enable (bit 7) never reads 1 on
+    // these copper parts (Linux's 0xff "PCI power-save state" guard,
+    // `rtl8169_update_counters`, r8169_main.c:1929-1935).
+    if status == 0xff || status & PHYSTAT_LINKSTS == 0 {
         return crate::publish::LinkSample::DOWN;
     }
     let speed_mbps = if status & PHYSTAT_1000BPSF != 0 {
@@ -1610,28 +1885,26 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if CONTROLLERS.lock().iter().any(|c| c.addr == device.addr) {
         return Ok(());
     }
-    // MEM_SPACE + BUS_MASTER are both required: the chip DMAs the
-    // descriptor rings + frame buffers, and we map BAR2 as MMIO.
-    // INTX_DISABLE silences the legacy line so MSI-X can take over
-    // cleanly later.
+    // MEM_SPACE to map BAR2; INTX_DISABLE silences the legacy line.
+    // BUS_MASTER is left to `RtlNic::open`, after the chip reset
+    // (Linux `rtl8169_up`, commit bb41c13c05c2): a chip a previous
+    // owner left receiving must not DMA into stale ring addresses.
     narf_bus::pci::set_command(
         &cap,
         &device,
-        narf_bus::pci::cmd::MEM_SPACE
-            | narf_bus::pci::cmd::BUS_MASTER
-            | narf_bus::pci::cmd::INTX_DISABLE,
+        narf_bus::pci::cmd::MEM_SPACE | narf_bus::pci::cmd::INTX_DISABLE,
     )
     .map_err(|_| narf_bus::ProbeError::BadDevice)?;
 
-    // SAFETY: `bring_up` programs the controller's BARs/DMA rings; the
+    // SAFETY: `bring_up` programs the controller's BARs; the
     // `cap`+`device` pair handed to us by the PCI probe grants exclusive
-    // configuration authority over exactly this device, and we have just
-    // enabled MEM_SPACE | BUS_MASTER above, so the MMIO/DMA accesses it
-    // performs are valid.
-    // SAFETY: Valid MMIO bounds or trusted driver environment
+    // configuration authority over exactly this device.
     let dev = match unsafe { RtlNic::bring_up(&device, &cap) } {
         Ok(d) => d,
-        Err(_) => return Err(narf_bus::ProbeError::BadDevice),
+        Err(e) => {
+            log_line(format_args!("  r8169: probe failed: {:?}", e));
+            return Err(narf_bus::ProbeError::BadDevice);
+        }
     };
 
     // Retain before any ring DMA address reaches the device; the
@@ -1650,26 +1923,38 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         domain: narf_drivers::BoundKind::Net.default_domain(),
     });
 
+    // The rest of probe and `rtl8169_up` wait on the chip (the OOB
+    // hand-over can take seconds), so they run as a task; the netdev
+    // is published once the controller is up, as Linux registers it
+    // at the end of probe.
+    // `.shutdown = rtl_shutdown`: quiesce the chip and restore the
+    // permanent MAC before reboot / power-off (idempotent by name).
+    narf_power::system::register_shutdown_hook("r8169", shutdown_all);
+    narf_scheduler::spawn(async move {
+        match dev.open().await {
+            Ok(()) => publish_controller(&dev, index),
+            Err(e) => log_line(format_args!("  r8169: open failed: {:?}", e)),
+        }
+    });
+    Ok(())
+}
+
+/// Publish an opened controller to the stack and start its pumps.
+fn publish_controller(dev: &Arc<RtlNic>, index: usize) {
     // Publish to the kernel-side stack (issue #784): a dynamic `eth%d`
     // name + carrier metadata via the shared helper, keyed by the
     // `CONTROLLERS` index so each port's send path resolves to its
-    // own NIC (i40e pattern). The frame-ring registration below stays.
-    let mac = dev.mac;
-    let status = dev.phy_status();
+    // own NIC (i40e pattern).
     let name = crate::publish::publish_netdev_with_context(
-        mac,
+        dev.mac(),
         index as u64,
         r8169_send_frame,
-        r8169_link_sample(status),
+        r8169_link_sample(dev.phy_status()),
     );
     dev.ifname.set(name);
 
-    // Device-PM registration (#793): system suspend fans out
-    // through `RtlNic::suspend` / `RtlNic::resume` via the
-    // `DevicePmOps` impl above. The registry is idempotent on the
-    // interface name. There is no r8169 detach path to withdraw
-    // the entry from yet — the CONTROLLER slot is never drained
-    // either, so the entry lives as long as the device does.
+    // Device-PM registration (#793): system suspend fans out through
+    // `RtlNic::suspend` / `RtlNic::resume` via the `DevicePmOps` impl.
     narf_power::device_pm::register_device_pm_ops(dev.ifname(), dev.clone());
 
     // Stage-4 registry (cap-gated)
@@ -1687,42 +1972,147 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         );
     }
 
-    // Runtime MTU switch (#1276): install the DeviceControl hook
-    // so `try_set_mtu` validates + programs the switch instead
-    // of only changing registry metadata, and publish the
-    // initial (MTU 1500) offload advertisement. The stack reads
-    // entry.offloads, and this driver never published one
-    // before, so the stack ran software offload even at MTU
-    // 1500 despite the driver's claimed Interface::offloads —
-    // bind now publishes what the driver already claimed.
-    if let Some(ctrl) = controller(index) {
-        let name = ctrl.ifname();
-        let _ = narf_net::iface::set_device_control(
+    // Runtime MTU switch (#1276): install the DeviceControl hook and
+    // publish the initial (MTU 1500) offload advertisement.
+    let name = dev.ifname();
+    let _ = narf_net::iface::set_device_control(
+        name,
+        Arc::new(RtlMtuControl {
+            controller: dev.clone(),
             name,
-            Arc::new(RtlMtuControl {
-                controller: ctrl.clone(),
-                name,
-            }),
-        );
-        let initial = crate::features::mtu_transition(ctrl.mac_version, 1500)
-            .map(offloads_for_program)
-            .unwrap_or(narf_net::OffloadCapabilities {
-                tx_checksum: true,
-                rx_checksum: true,
-                max_tso_bytes: TX_BUF_LEN as u32,
-                vlan_insert: true,
-            });
-        narf_net::iface::set_offloads(name, initial);
+        }),
+    );
+    let initial = crate::features::mtu_transition(dev.mac_version, 1500)
+        .map(offloads_for_program)
+        .unwrap_or(narf_net::OffloadCapabilities {
+            tx_checksum: true,
+            rx_checksum: true,
+            max_tso_bytes: TX_BUF_LEN as u32,
+            vlan_insert: true,
+        });
+    narf_net::iface::set_offloads(name, initial);
+
+    // The device's single RX/TX pump pair, fed by the channel pair
+    // whose other halves occupy the `rx_ipc_ring`/`tx_ipc_ring` slots
+    // (igc's discipline).
+    let halves = dev.pump_halves.lock().take();
+    if let Some((rx_prod, tx_cons)) = halves {
+        spawn_pumps(dev.clone(), rx_prod, tx_cons);
     }
+}
 
-    // No pump spawn here: `bring_up` spawned the device's single RX/TX
-    // pump pair, fed by the channel pair whose halves occupy the
-    // `rx_ipc_ring`/`tx_ipc_ring` slots (igc's discipline). A second
-    // pair spawned from probe would drain the same descriptor ring
-    // while its mirror sink's consumer is overwritten away — silently
-    // losing frames an attached ring consumer must see.
+/// Where `__rtl8169_set_wol` (r8169_main.c:1717-1760) programs the
+/// magic-packet and PME bits for an 8168 MAC version: ERI 0x0dc
+/// MagicPacket_v2 on every evl-up part (VER_34..=52 except 39),
+/// Config3.MagicPacket otherwise; Config1.PMEnable on VER_02..06,
+/// Config2.PME_SIGNAL (bit 5) on VER_34, VER_37 and VER_39..LAST, none
+/// otherwise.
+fn wol_regs_for(ver: u32) -> (crate::features::WolMagic, crate::features::WolPmeReg) {
+    let magic = if crate::rtl8168::mac::is_8168evl_up(ver) {
+        crate::features::WolMagic::Eri0dc
+    } else {
+        crate::features::WolMagic::Config3Bit
+    };
+    let pme = match ver {
+        2..=6 => crate::features::WolPmeReg::Config1,
+        34 | 37 | 39.. => crate::features::WolPmeReg::Config2PmeSignal,
+        _ => crate::features::WolPmeReg::None,
+    };
+    (magic, pme)
+}
 
-    Ok(())
+/// Drive a chip future to completion from a synchronous PM / shutdown
+/// callback: the halting bridge (`block_on`, idles between interrupts)
+/// outside an executor poll, the spinning one inside (AGENTS.md bridge
+/// rules: `block_on` must never run inside a poll).
+fn run_sync<F: core::future::Future>(fut: F) -> F::Output {
+    if narf_scheduler::current_task_id() == narf_scheduler::TaskId::NONE {
+        narf_scheduler::block_on(fut)
+    } else {
+        narf_scheduler::block_on_spin(fut)
+    }
+}
+
+/// `rtl_shutdown` for every bound controller (reboot / power-off hook).
+fn shutdown_all() {
+    let all: alloc::vec::Vec<Arc<RtlNic>> = CONTROLLERS.lock().clone();
+    for c in all {
+        c.shutdown();
+    }
+}
+
+/// One console line (driver diagnostics on probe/open failures).
+fn log_line(args: core::fmt::Arguments<'_>) {
+    use core::fmt::Write as _;
+    let _ = writeln!(narf_console::Writer, "{}", args);
+}
+
+/// PCI function number of `device` (CSI accesses carry it).
+fn pci_function(device: &BusDevice) -> u32 {
+    match device.addr {
+        narf_bus::BusAddr::Pcie(a) => a.function as u32,
+        narf_bus::BusAddr::Mmio(_) => 0,
+    }
+}
+
+/// The Max_Read_Request_Size `rtl_jumbo_config` asks for: 512 bytes
+/// with a jumbo MTU on VER_17..26, 4096 otherwise (r8169_main.c:2625).
+const fn readrq_for(ver: u32, jumbo: bool) -> u32 {
+    if jumbo && ver >= 17 && ver <= 26 {
+        512
+    } else {
+        4096
+    }
+}
+
+/// PCI interrupt types, in `pci_alloc_irq_vectors`' preference order.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum IrqKind {
+    MsiX,
+    Msi,
+    Intx,
+}
+
+/// The interrupt types `rtl_alloc_irq` (r8169_main.c:5322-5340) allows
+/// for a MAC version: `PCI_IRQ_INTX` on VER_02..17, `PCI_IRQ_ALL_TYPES`
+/// (MSI-X, MSI, INTx) otherwise.
+fn irq_kinds(ver: u32) -> &'static [IrqKind] {
+    match ver {
+        2..=17 => &[IrqKind::Intx],
+        _ => &[IrqKind::MsiX, IrqKind::Msi, IrqKind::Intx],
+    }
+}
+
+/// The two pump channel halves `bring_up` creates.
+type PumpHalves = (Producer<Frame, RX_RING_N>, Consumer<Frame, TX_RING_N>);
+
+/// `PCI_EXP_LNKCTL_ASPM_L1` — Link Control bit 1.
+const LNKCTL_ASPM_L1: u16 = 0x0002;
+
+/// `PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_L0S` as Link Control bits 1:0,
+/// what `rtl_task` disables on a TX timeout.
+const TX_TIMEOUT_ASPM_OFF: u16 = 0x0003;
+
+/// A TxConfig read of all-ones: the function no longer answers (Linux
+/// `rtl_task`'s `RTL_R32(tp, TxConfig) == ~0`, `rtl_init_one`'s `-EIO`).
+const fn device_gone_txcfg(txcfg: u32) -> bool {
+    txcfg == u32::MAX
+}
+
+/// `tp->irq_mask` (`rtl_set_irq_mask`, r8169_main.c:5314): RxOK |
+/// RxErr | TxOK | TxErr | LinkChg.
+const IRQ_MASK: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0020;
+
+/// The receive filter at open. LINUX-GAP: Linux builds the hash from
+/// the device's multicast list, which on an up interface always holds
+/// the stack's own groups (IPv6 all-nodes / solicited-node, IGMP
+/// all-hosts). NARF's IPv6/IGMP stack does not register its groups
+/// through `dev_hw_addr_add`, so a hash built from the list would
+/// filter IPv6 neighbour discovery; the driver therefore accepts all
+/// multicast (`IFF_ALLMULTI`'s program) until the stack registers
+/// its groups.
+fn default_rx_mode(ver: u32) -> crate::rtl8168::mac::RxMode {
+    crate::rtl8168::mac::rx_mode(ver, false, true, &[])
 }
 
 fn spawn_pumps(
@@ -1732,7 +2122,7 @@ fn spawn_pumps(
 ) {
     let d1 = device.clone();
     narf_scheduler::spawn(async move {
-        r8169_rx_pump(d1, rx_prod).await;
+        r8169_napi_pump(d1, rx_prod).await;
     });
 
     let d2 = device.clone();
@@ -1747,53 +2137,122 @@ fn spawn_pumps(
     narf_net::watchdog::DevWatchdog::start_for_device(weak, TX_TIMEOUT_NS);
 }
 
-async fn r8169_rx_pump(device: Arc<RtlNic>, mut rx_prod: Producer<Frame, RX_RING_N>) {
-    // Carrier refresh (issue #791): the production datapath is polled
-    // (probe never enables MSI-X, so the LinkChg bit in the ISR has no
-    // consumer), which makes this pump the family's link observer.
-    // `phy_status()` is an `&self` MMIO read — unlike
-    // `refresh_link_state(&mut self)`, it is safe to call while pumps
-    // hold Arc clones. A transition republishes the iface metadata;
-    // the cached `Interface::link_up` snapshot is left as-is.
+/// `rtl8169_poll`'s budget (`NAPI_POLL_WEIGHT`).
+const NAPI_BUDGET: usize = 64;
+
+/// How long the pump sleeps on the interrupt before re-sampling the
+/// link anyway (a lost LinkChg must not wedge carrier state).
+const IDLE_WAIT_MS: u64 = 1000;
+
+/// `R8169_TX_STOP_THRS` (`MAX_SKB_FRAGS + 1`, r8169_main.c:77): below
+/// this many free slots Linux stops the queue and rings the doorbell.
+const TX_STOP_THRS: usize = 18;
+
+/// The interrupt + NAPI loop (Linux `rtl8169_interrupt` →
+/// `rtl8169_poll`, r8169_main.c:4850-4922): read and acknowledge the
+/// interrupt status; on LinkChg re-sample the link; reap TX
+/// completions (`rtl_tx`); receive up to the budget (`rtl_rx`); when the
+/// budget was not exhausted, sleep until the next interrupt instead of
+/// polling. A function that reads all-ones is treated as gone.
+async fn r8169_napi_pump(device: Arc<RtlNic>, mut rx_prod: Producer<Frame, RX_RING_N>) {
     let mut last_sample = r8169_link_sample(device.phy_status());
+    let mut resample = true;
     loop {
-        let sample = r8169_link_sample(device.phy_status());
-        if sample != last_sample {
-            last_sample = sample;
-            crate::publish::publish_link(device.ifname(), sample);
-        }
-        if let Some((pkt, csum)) = device.receive_with_meta() {
-            let dma_buf =
-                alloc_coherent(pkt.len(), DomainId::DRIVER_0).expect("Frame alloc failed");
-            let mut frame = Frame::new(dma_buf, pkt.len() as u32);
-            frame.payload_mut().copy_from_slice(&pkt);
-            // RX checksum verification from the descriptor: only
-            // `Ok` marks the checksums verified; `Fail` and `None`
-            // both leave the flags clear so the stack re-checks.
-            let mut rx_meta = narf_net::RxMeta::default();
-            if csum == RxCsumResult::Ok {
-                rx_meta.csum_l3 = true;
-                rx_meta.csum_l4 = true;
+        // Arm the wait before acknowledging: an event landing after the
+        // ack raises a fresh message that resolves this waiter.
+        let waiter = device.irq_vector().map(|v| {
+            narf_interrupts::wait_for_irq_until(v, narf_time::Deadline::after_ms(IDLE_WAIT_MS))
+        });
+        let status = device.ack_isr();
+        if status == 0xffff {
+            // `(status & 0xffff) == 0xffff` -> IRQ_NONE: not our chip
+            // any more (surprise removal / D3cold).
+            if last_sample.carrier {
+                last_sample = crate::publish::LinkSample::DOWN;
+                crate::publish::publish_link(device.ifname(), last_sample);
             }
-            frame.set_rx_meta(rx_meta);
-            // RX fan-out (issue #784), e1000's `dispatch_rx_frame`
-            // shape via the shared helper: an attached ring consumer
-            // gets a pristine pre-dispatch copy; the original goes to
-            // the kernel stack in place. The mirror is non-blocking —
-            // a full/closed ring drops its copy, never the stack's
-            // packet.
-            let name = device.ifname();
-            crate::publish::dispatch_rx(
-                name,
-                &mut frame,
-                crate::publish::rx_mirror_attached(name),
-                |mirror| {
-                    let _ = rx_prod.try_send(mirror);
-                },
-            );
+            narf_time::sleep_ms(IDLE_WAIT_MS).await;
+            continue;
         }
-        narf_scheduler::yield_now().await;
+        if resample || status & INT_LINKCHG != 0 {
+            let sample = r8169_link_sample(device.phy_status());
+            if sample != last_sample {
+                if sample.carrier {
+                    device.link_up_hook(&sample);
+                }
+                last_sample = sample;
+                crate::publish::publish_link(device.ifname(), sample);
+            }
+            resample = false;
+        }
+        device.reap_tx();
+        let mut work = 0;
+        while work < NAPI_BUDGET {
+            let Some((pkt, csum)) = device.receive_with_meta() else {
+                break;
+            };
+            work += 1;
+            deliver_rx(&device, &mut rx_prod, pkt, csum);
+        }
+        if work == NAPI_BUDGET {
+            // Budget exhausted: poll again before sleeping.
+            drop(waiter);
+            narf_scheduler::yield_now().await;
+            continue;
+        }
+        match waiter {
+            Some(w) => {
+                if w.await.is_err() {
+                    // Idle timeout: re-sample the link next pass.
+                    resample = true;
+                }
+            }
+            None => {
+                // LINUX-GAP polled fallback (no MSI-X / MSI; NARF has no
+                // driver INTx routing): 1 ms cadence.
+                narf_time::sleep_ms(1).await;
+                resample = true;
+            }
+        }
     }
+}
+
+/// Hand one received frame to the stack (and the ring mirror).
+fn deliver_rx(
+    device: &RtlNic,
+    rx_prod: &mut Producer<Frame, RX_RING_N>,
+    pkt: alloc::vec::Vec<u8>,
+    csum: RxCsumResult,
+) {
+    // An allocation failure drops the frame and counts it, as `rtl_rx`
+    // does when `napi_alloc_skb` fails (r8169_main.c:4816-4820).
+    let Ok(dma_buf) = alloc_coherent(pkt.len(), DomainId::DRIVER_0) else {
+        device.rx_dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let mut frame = Frame::new(dma_buf, pkt.len() as u32);
+    frame.payload_mut().copy_from_slice(&pkt);
+    // RX checksum verification from the descriptor: only `Ok` marks
+    // the checksums verified; `Fail` and `None` both leave the flags
+    // clear so the stack re-checks.
+    let mut rx_meta = narf_net::RxMeta::default();
+    if csum == RxCsumResult::Ok {
+        rx_meta.csum_l3 = true;
+        rx_meta.csum_l4 = true;
+    }
+    frame.set_rx_meta(rx_meta);
+    // RX fan-out (issue #784): an attached ring consumer gets a
+    // pristine pre-dispatch copy; the original goes to the kernel
+    // stack in place. The mirror is non-blocking.
+    let name = device.ifname();
+    crate::publish::dispatch_rx(
+        name,
+        &mut frame,
+        crate::publish::rx_mirror_attached(name),
+        |mirror| {
+            let _ = rx_prod.try_send(mirror);
+        },
+    );
 }
 
 async fn r8169_tx_pump(device: Arc<RtlNic>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
@@ -1818,10 +2277,17 @@ impl narf_net::watchdog::NetdevWatchdog for RtlNic {
         tx_stalled(&self.tx_posted_at.lock(), now, timeout)
     }
 
-    /// Count the timeout and reset the transmit path (task context).
+    /// Count the timeout and schedule the reset (Linux
+    /// `rtl8169_tx_timeout` -> `rtl_schedule_task`): the reset waits on
+    /// the chip, so it runs as its own task.
     fn tx_timeout(&self) {
         self.tx_timeouts.fetch_add(1, Ordering::Relaxed);
-        let _ = self.recover();
+        let me = self.self_ref.lock().as_ref().and_then(|w| w.upgrade());
+        if let Some(nic) = me {
+            narf_scheduler::spawn(async move {
+                nic.tx_timeout_work().await;
+            });
+        }
     }
 }
 
@@ -1885,17 +2351,17 @@ fn current_tx_offloads(nic: &RtlNic) -> (bool, bool) {
 /// Linux `EINVAL` for a rejected MTU (see `netlink_route.rs`).
 const EINVAL: i32 = 22;
 
-/// `iface::DeviceControl` for the r8169 family: a proposed MTU
-/// change validates against the version range, programs the
-/// hardware switch, and republishes the offload advertisement
-/// so it always matches the programmed hardware. Any other
-/// metadata change passes through untouched (same MTU ⇒
-/// no-op Ok), and a rejected MTU leaves registry metadata
-/// unchanged (the `configure_device` contract: the hook runs
-/// before commit). The hook compares against the controller's
-/// programmed MTU, not the registry's, so a commit that lost a
-/// race to a rebind self-heals on the next `try_set_mtu` to
-/// the same value.
+/// `iface::DeviceControl` for the r8169 family — the driver side of
+/// `ndo_change_mtu`, `ndo_set_mac_address` and `ndo_set_rx_mode`. A
+/// proposed MTU validates against the version range, programs the
+/// hardware switch and republishes the offload advertisement; a new
+/// station address is programmed with `rtl_rar_set`; promiscuous /
+/// all-multicast / the multicast list are programmed with
+/// `rtl_set_rx_mode`. A rejected MTU (`EINVAL`) leaves registry
+/// metadata and hardware unchanged (the `configure_device` contract:
+/// the hook runs before commit). The hook compares against the
+/// controller's programmed state, not the registry's, so a commit that
+/// lost a race to a rebind self-heals on the next request.
 #[derive(Debug)]
 pub struct RtlMtuControl {
     controller: Arc<RtlNic>,
@@ -1904,16 +2370,54 @@ pub struct RtlMtuControl {
 
 impl narf_net::iface::DeviceControl for RtlMtuControl {
     fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
-        if config.mtu == *self.controller.mtu.lock() {
-            return Ok(());
+        let nic = &self.controller;
+        // MTU first: a rejected MTU (`-EINVAL`) changes nothing.
+        if config.mtu != *nic.mtu.lock() {
+            let program =
+                crate::features::mtu_transition(nic.mac_version, config.mtu).map_err(|_| EINVAL)?;
+            nic.program_mtu(program);
+            *nic.mtu.lock() = program.mtu;
+            narf_net::iface::set_offloads(self.name, offloads_for_program(program));
         }
-        let program = crate::features::mtu_transition(self.controller.mac_version, config.mtu)
-            .map_err(|_| EINVAL)?;
-        self.controller.program_mtu(program);
-        *self.controller.mtu.lock() = program.mtu;
-        narf_net::iface::set_offloads(self.name, offloads_for_program(program));
+        // ndo_set_mac_address (`rtl_set_mac_address`): the stack has
+        // validated the address (`eth_prepare_mac_addr_change`); the
+        // driver programs the RX unicast filter.
+        if config.mac != nic.mac() {
+            nic.set_mac(config.mac);
+        }
+        // ndo_set_rx_mode (`rtl_set_rx_mode`).
+        let multicast: alloc::vec::Vec<[u8; 6]> = config
+            .addresses
+            .iter()
+            .filter(|a| !a.unicast)
+            .map(|a| a.addr)
+            .collect();
+        nic.set_rx_filter(config.promiscuous, config.all_multicast, &multicast);
         Ok(())
     }
+}
+
+/// Whether NARF's stack registers its own multicast groups (IPv6
+/// all-nodes / solicited-node, IGMP) through `dev_hw_addr_add`. It does
+/// not yet, so the driver keeps accepting all multicast; see
+/// [`default_rx_mode`] (LINUX-GAP).
+const STACK_REGISTERS_MC_GROUPS: bool = false;
+
+/// The receive filter for a stack request: Linux's `rtl_set_rx_mode`
+/// computation, with all-multicast forced while the stack's own groups
+/// are not in the list (LINUX-GAP, see [`default_rx_mode`]).
+fn rx_mode_for(
+    ver: u32,
+    promisc: bool,
+    allmulti: bool,
+    multicast: &[[u8; 6]],
+) -> crate::rtl8168::mac::RxMode {
+    crate::rtl8168::mac::rx_mode(
+        ver,
+        promisc,
+        allmulti || !STACK_REGISTERS_MC_GROUPS,
+        multicast,
+    )
 }
 
 impl narf_net::Interface for Rtl8168Nic {
@@ -1928,13 +2432,13 @@ impl narf_net::Interface for Rtl8168Nic {
         }
     }
     fn mac(&self) -> [u8; 6] {
-        self.nic.mac
+        self.nic.mac()
     }
     fn mtu(&self) -> u32 {
         *self.nic.mtu.lock()
     }
     fn link_up(&self) -> bool {
-        self.nic.link_up
+        self.nic.is_up() && r8169_link_sample(self.nic.phy_status()).carrier
     }
     fn offloads(&self) -> narf_net::OffloadCapabilities {
         // The TSO byte cap is the TX slot buffer: a TSO packet is
@@ -1976,13 +2480,13 @@ impl crate::HwNic for Rtl8168Nic {
         }
     }
     fn mac(&self) -> [u8; 6] {
-        self.nic.mac
+        self.nic.mac()
     }
     fn mtu(&self) -> u32 {
         *self.nic.mtu.lock()
     }
     fn link_up(&self) -> bool {
-        self.nic.link_up
+        self.nic.is_up() && r8169_link_sample(self.nic.phy_status()).carrier
     }
     fn model(&self) -> crate::NicModel {
         crate::NicModel::RealtekRtl8168
@@ -2038,15 +2542,6 @@ pub fn controller(index: usize) -> Option<Arc<RtlNic>> {
 /// `index` (i40e shape).
 pub fn with_controller<R>(index: usize, f: impl FnOnce(&RtlNic) -> R) -> Option<R> {
     CONTROLLERS.lock().get(index).map(|a| f(a))
-}
-
-/// Mutable accessor — used by tests that want to switch on MSI-X
-/// after probe.
-pub fn with_controller_mut<R>(index: usize, f: impl FnOnce(&mut RtlNic) -> R) -> Option<R> {
-    CONTROLLERS
-        .lock()
-        .get_mut(index)
-        .map(|a| f(Arc::get_mut(a).expect("RtlNic static has multiple owners")))
 }
 
 #[cfg(any(test, feature = "builtin"))]
@@ -2238,27 +2733,47 @@ mod tests {
             let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
             let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
             let device = RtlNic {
+                counters: alloc_coherent(64, DomainId::DRIVER_0).unwrap(),
                 mmio: csr,
                 tx_ring,
                 tx_pool,
-                tx_head: IrqSafeSpinLock::new(0),
+                tx_head: IrqSafeSpinLock::new(super::TxCursor::default()),
                 tx_posted_at: IrqSafeSpinLock::new([0; RING_LEN]),
                 tx_timeouts: AtomicU64::new(0),
                 tx_resets: AtomicU64::new(0),
+                rx_errors: AtomicU64::new(0),
+                rx_length_errors: AtomicU64::new(0),
+                rx_crc_errors: AtomicU64::new(0),
+                rx_dropped: AtomicU64::new(0),
                 recovering: AtomicBool::new(false),
                 tx_epoch: AtomicU64::new(0),
                 rx_ring,
                 rx_pool,
                 rx_head: IrqSafeSpinLock::new(0),
-                mac,
+                mac: IrqSafeSpinLock::new(mac),
+                perm_mac: IrqSafeSpinLock::new(mac),
+                bus: None,
+                txcfg: 0,
+                cp_cmd: 0x0020,
+                dash_type: crate::rtl8168::mac::DashType::None,
+                dash_enabled: false,
+                aspm_manageable: AtomicBool::new(false),
+                rx_mode: IrqSafeSpinLock::new(super::default_rx_mode(0)),
+                up: AtomicBool::new(true),
+                counters_inited: AtomicBool::new(false),
+                aspm_off_logged: AtomicBool::new(false),
+                pause_adv: AtomicBool::new(true),
+                pump_halves: IrqSafeSpinLock::new(None),
+                self_ref: IrqSafeSpinLock::new(None),
                 mac_version: None,
                 csum_v2: false,
                 mtu: IrqSafeSpinLock::new(1500),
                 wol_opts: IrqSafeSpinLock::new(crate::features::WolOpts::NONE),
                 link_up: true,
                 suspended: AtomicBool::new(false),
-                irq_vector: None,
-                msix: None,
+                irq_vector: IrqSafeSpinLock::new(None),
+                msix: IrqSafeSpinLock::new(None),
+                msi: IrqSafeSpinLock::new(None),
                 // Fixture-owned MMIO backing is this instance's address;
                 // no second fixture shares it, so the probe-time
                 // duplicate-bind refusal can never fire here.
@@ -2350,11 +2865,15 @@ mod tests {
         let fixture = TxTimeoutFixture::new();
         let device = &fixture.device;
         let frame = [0xAAu8; 64];
-        // 1. Stall: the fake device never completes the descriptor,
-        // so the synchronous post times out — the wedged ring, as
-        // the field sees it.
-        if device.transmit(&frame, &TxMeta::plain()).is_ok() {
-            return TestResult::Fail("r8169 TX completed against a wedged fake device");
+        // 1. Stall: the fake device never completes the descriptor.
+        // The post itself succeeds — Linux's start_xmit never waits for
+        // completion (the old expectation, a failing post, pinned NARF's
+        // former 250 ms synchronous spin) — and nothing is reaped.
+        if device.transmit(&frame, &TxMeta::plain()).is_err() {
+            return TestResult::Fail("r8169 TX post failed on an idle ring");
+        }
+        if device.reap_tx() != 0 || device.tx_in_flight() != 1 {
+            return TestResult::Fail("r8169 TX reaped a descriptor the device still owns");
         }
         let timeout = narf_time::ns_to_cycles(TX_TIMEOUT_NS);
         let posted = device.tx_posted_at.lock()[0];
@@ -2405,10 +2924,17 @@ mod tests {
             return TestResult::Fail("r8169 TX stall survived the recovery");
         }
         // 3. Traffic resumes: with the fake device completing
-        // descriptors again, a fresh post completes.
+        // descriptors again, a fresh post completes and is reaped.
         FIXTURE_COMPLETE_TX.store(true, Ordering::Release);
-        if device.transmit(&frame, &TxMeta::plain()).is_err() {
+        if device.tx_in_flight() != 0 || device.transmit(&frame, &TxMeta::plain()).is_err() {
             return TestResult::Fail("r8169 TX did not resume after recovery");
+        }
+        let reaped = narf_scheduler::responsive_spin_until(
+            || device.reap_tx() > 0 || device.tx_in_flight() == 0,
+            narf_time::Deadline::after_ms(250),
+        );
+        if !reaped || device.tx_in_flight() != 0 {
+            return TestResult::Fail("r8169 TX completion was not reaped");
         }
         // The completed frame cleared its post time, so nothing
         // aged remains for the watchdog to fire on.
@@ -2418,4 +2944,461 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_tx_timeout_recovery_fixture);
+
+    fn smoke_r8169_tx_many_in_flight() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        let frame = [0x55u8; 60];
+        // A wedged device: every post stays in flight until the ring is
+        // full (rtl_tx_slots_avail == 0 -> refused, never overwritten).
+        for i in 0..RING_LEN {
+            if device.transmit(&frame, &TxMeta::plain()).is_err() {
+                return TestResult::Fail("r8169 TX refused a post with free slots");
+            }
+            if device.tx_in_flight() != i + 1 {
+                return TestResult::Fail("r8169 TX in-flight count mismatch");
+            }
+        }
+        if device.transmit(&frame, &TxMeta::plain()) != Err(super::NicError::TxRingFull) {
+            return TestResult::Fail("r8169 TX overran a full ring");
+        }
+        // The device drains: rtl_tx reaps every completed descriptor.
+        FIXTURE_COMPLETE_TX.store(true, Ordering::Release);
+        let mut total = 0;
+        let _ = narf_scheduler::responsive_spin_until(
+            || {
+                total += device.reap_tx();
+                total == RING_LEN
+            },
+            narf_time::Deadline::after_ms(250),
+        );
+        if total != RING_LEN || device.tx_in_flight() != 0 {
+            return TestResult::Fail("r8169 TX did not reap the whole ring");
+        }
+        // No stamp remains for the watchdog.
+        if super::tx_stalled(&device.tx_posted_at.lock(), u64::MAX, 0) {
+            return TestResult::Fail("r8169 reaped slots kept their watchdog stamps");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_tx_many_in_flight);
+
+    fn smoke_r8169_wol_registers_by_version() -> TestResult {
+        use crate::features::{WolMagic, WolPmeReg};
+        // VER_51 is evl-up: ERI 0x0dc magic, Config2.PME_SIGNAL (the old
+        // table gave it Config3.MagicPacket + Config2 bit 0 — the
+        // VER_34-only ERI rule and a wrong bit, r8169_main.c:1720, 1752).
+        if super::wol_regs_for(51) != (WolMagic::Eri0dc, WolPmeReg::Config2PmeSignal) {
+            return TestResult::Fail("VER_51 WoL registers are not Linux's");
+        }
+        if super::wol_regs_for(34) != (WolMagic::Eri0dc, WolPmeReg::Config2PmeSignal)
+            || super::wol_regs_for(39) != (WolMagic::Config3Bit, WolPmeReg::Config2PmeSignal)
+            || super::wol_regs_for(37) != (WolMagic::Eri0dc, WolPmeReg::Config2PmeSignal)
+            || super::wol_regs_for(25) != (WolMagic::Config3Bit, WolPmeReg::None)
+            || super::wol_regs_for(4) != (WolMagic::Config3Bit, WolPmeReg::Config1)
+        {
+            return TestResult::Fail("8168 WoL register table mismatch");
+        }
+        // PME_SIGNAL is Config2 bit 5 and only bit 5 moves.
+        let mut regs = crate::features::RegLog::new();
+        // SAFETY: RegLog fixture.
+        unsafe {
+            use crate::features::RegFile as _;
+            regs.write8(crate::features::REG_CONFIG2, 0x81);
+            let _ = crate::features::apply_wol(
+                &mut regs,
+                crate::features::WolOpts::MAGIC,
+                WolMagic::Eri0dc,
+                WolPmeReg::Config2PmeSignal,
+            );
+        }
+        match regs.last_write_to(crate::features::REG_CONFIG2) {
+            Some(w) if w.value == 0xa1 => {}
+            _ => return TestResult::Fail("PME_SIGNAL did not set Config2 bit 5 alone"),
+        }
+        let mut off = crate::features::RegLog::new();
+        // SAFETY: RegLog fixture.
+        unsafe {
+            use crate::features::RegFile as _;
+            off.write8(crate::features::REG_CONFIG2, 0xa1);
+            let _ = crate::features::apply_wol(
+                &mut off,
+                crate::features::WolOpts::NONE,
+                WolMagic::Eri0dc,
+                WolPmeReg::Config2PmeSignal,
+            );
+        }
+        match off.last_write_to(crate::features::REG_CONFIG2) {
+            Some(w) if w.value == 0x81 => {}
+            _ => return TestResult::Fail("PME_SIGNAL was not cleared with no wake source"),
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_wol_registers_by_version);
+
+    fn smoke_r8169_suspend_resume_reprograms() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let d = &fixture.device;
+        // A posted frame and an RX ring the chip owns.
+        if d.transmit(&[0u8; 60], &TxMeta::plain()).is_err() {
+            return TestResult::Fail("r8169 fixture post failed");
+        }
+        // Suspend = rtl8169_down: the datapath stops and the chip is
+        // reset (cleanup); TX/RX are refused while suspended.
+        if d.suspend().is_err() || d.is_up() {
+            return TestResult::Fail("r8169 suspend did not take the device down");
+        }
+        if d.transmit(&[0u8; 60], &TxMeta::plain()) != Err(super::NicError::Suspended) {
+            return TestResult::Fail("r8169 accepted TX while suspended");
+        }
+        // Simulate D3cold: the ring bases and RxConfig are lost.
+        // SAFETY: fixture-owned fake MMIO.
+        unsafe {
+            d.mmio.write32(super::REG_TNPDS, 0);
+            d.mmio.write32(super::REG_RDSAR, 0);
+            d.mmio.write32(super::REG_RCR, 0);
+        }
+        // Resume = rtl_init_rxcfg + rtl_rar_set + rtl8169_up: everything
+        // is programmed again and the datapath comes back.
+        if d.resume().is_err() || !d.is_up() || d.tx_in_flight() != 0 {
+            return TestResult::Fail("r8169 resume did not bring the device back up");
+        }
+        // SAFETY: as above.
+        let (tx, rx, rcr) = unsafe {
+            (
+                d.mmio.read32(super::REG_TNPDS) as u64,
+                d.mmio.read32(super::REG_RDSAR) as u64,
+                d.mmio.read32(super::REG_RCR),
+            )
+        };
+        if tx != d.tx_ring.dma_addr().raw() & 0xffff_ffff
+            || rx != d.rx_ring.dma_addr().raw() & 0xffff_ffff
+        {
+            return TestResult::Fail("r8169 resume did not reprogram the ring bases");
+        }
+        // rtl_hw_start's RxConfig: rtl_init_rxcfg default arm
+        // (RX128_INT_EN | RX_DMA_BURST, version unknown here) + accept bits.
+        if rcr != 0x0000_8700 | 0x0e {
+            return TestResult::Fail("r8169 resume did not reprogram RxConfig");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_suspend_resume_reprograms);
+
+    fn smoke_r8169_open_policy_constants() -> TestResult {
+        // rtl_set_irq_mask (r8169_main.c:5314): RxOK | RxErr | TxOK |
+        // TxErr | LinkChg = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0020.
+        if super::IRQ_MASK != 0x002f {
+            return TestResult::Fail("r8169 IRQ mask is not Linux's rtl_set_irq_mask");
+        }
+        // PCI_EXP_LNKCTL_ASPM_L1 is Link Control bit 1.
+        if super::LNKCTL_ASPM_L1 != 0x0002 {
+            return TestResult::Fail("ASPM L1 link-control bit mismatch");
+        }
+        // LINUX-GAP pin: the open-time filter accepts all multicast
+        // (all-ones MAR, AcceptMulticast) because NARF's stack does not
+        // register its own groups; closing the gap must change this.
+        let m = super::default_rx_mode(51);
+        if m.accept != 0x0e || m.mar0 != !0 || m.mar4 != !0 {
+            return TestResult::Fail("r8169 default RX filter is not accept-all-multicast");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_open_policy_constants);
+
+    fn smoke_r8169_irq_type_order() -> TestResult {
+        use super::IrqKind;
+        // rtl_alloc_irq: VER_51 may use any type, MSI-X first, then MSI,
+        // then INTx (PCI_IRQ_ALL_TYPES).
+        if super::irq_kinds(51) != [IrqKind::MsiX, IrqKind::Msi, IrqKind::Intx] {
+            return TestResult::Fail("VER_51 IRQ type order is not MSI-X, MSI, INTx");
+        }
+        // VER_02..17 are INTx-only (no MSI attempt).
+        if super::irq_kinds(17) != [IrqKind::Intx] || super::irq_kinds(4) != [IrqKind::Intx] {
+            return TestResult::Fail("pre-VER_18 chips must be INTx-only");
+        }
+        // Without bus authority (the fixtures) no interrupt type comes up
+        // and the pump stays on its polled fallback.
+        let fixture = TxTimeoutFixture::new();
+        if fixture.device.alloc_irq().is_ok() || fixture.device.irq_vector().is_some() {
+            return TestResult::Fail("IRQ allocated without bus authority");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_irq_type_order);
+
+    fn smoke_r8169_readrq_policy() -> TestResult {
+        // rtl_jumbo_config: readrq = 4096, or 512 when jumbo on
+        // VER_17..26 (r8169_main.c:2625-2629).
+        if super::readrq_for(51, false) != 4096 || super::readrq_for(51, true) != 4096 {
+            return TestResult::Fail("VER_51 MRRS must be 4096 at every MTU");
+        }
+        if super::readrq_for(17, true) != 512 || super::readrq_for(26, true) != 512 {
+            return TestResult::Fail("VER_17..26 jumbo MRRS must be 512");
+        }
+        if super::readrq_for(26, false) != 4096 || super::readrq_for(28, true) != 4096 {
+            return TestResult::Fail("MRRS 512 must apply to jumbo VER_17..26 only");
+        }
+        // The encoding Linux writes for those sizes.
+        if narf_bus::pci_express::readrq_field(4096) != Some(0x5000)
+            || narf_bus::pci_express::readrq_field(512) != Some(0x2000)
+        {
+            return TestResult::Fail("MRRS encoding mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_readrq_policy);
+
+    /// Hand RX slot `slot` back to the host with `status` (OWN clear)
+    /// and `len` payload bytes `0, 1, 2, ...` in its buffer.
+    fn fixture_rx_complete(device: &RtlNic, slot: usize, status: u32, len: usize) {
+        for i in 0..len {
+            // SAFETY: fixture-owned coherent buffer of RX_BUF_LEN bytes.
+            unsafe {
+                core::ptr::write_volatile(
+                    device.rx_pool[slot].cpu_mut_ptr_at::<u8>(i as u64),
+                    i as u8,
+                )
+            };
+        }
+        let desc = device.rx_ring.dma_addr().raw() + (slot * 16) as u64;
+        // SAFETY: fixture-owned DMA ring.
+        unsafe {
+            core::ptr::write_volatile(
+                narf_memory::PhysAddr::new(desc).kernel_mut_ptr::<u32>(),
+                status,
+            )
+        };
+    }
+
+    fn fixture_rx_owned(device: &RtlNic, slot: usize) -> bool {
+        let desc = device.rx_ring.dma_addr().raw() + (slot * 16) as u64;
+        // SAFETY: fixture-owned DMA ring.
+        let w = unsafe {
+            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc).kernel_ptr::<u32>())
+        };
+        w & RXD_OWN != 0 && w & 0x3fff == RX_BUF_LEN as u32
+    }
+
+    fn smoke_r8169_rx_rtl_rx_rules() -> TestResult {
+        // Status bits from Linux: FirstFrag bit 29, LastFrag bit 28,
+        // RxRES bit 21, RxRUNT bit 20, RxCRC bit 19, PID0 (TCP) bit 17
+        // (r8169_main.c:533-536, 546-552, 591-598).
+        const FS: u32 = 1 << 29;
+        const LS: u32 = 1 << 28;
+        const RES: u32 = 1 << 21;
+        const CRC: u32 = 1 << 19;
+        const PID_TCP: u32 = 1 << 17;
+        let fixture = TxTimeoutFixture::new();
+        let d = &fixture.device;
+        fixture_rx_complete(d, 0, FS | LS | 64, 64);
+        // rtl_rx strips the 4-byte FCS: 64 on the wire -> 60 delivered.
+        match d.receive_with_meta() {
+            Some((pkt, _)) if pkt.len() == 60 && pkt[59] == 59 && pkt[0] == 0 => {}
+            _ => return TestResult::Fail("r8169 RX did not strip the FCS"),
+        }
+        if !fixture_rx_owned(d, 0) {
+            return TestResult::Fail("r8169 RX did not re-arm the delivered slot");
+        }
+        // Error, fragment and runt descriptors are dropped (and re-armed)
+        // and the next good frame is delivered.
+        fixture_rx_complete(d, 1, RES | CRC | FS | LS | 64, 64);
+        fixture_rx_complete(d, 2, LS | 100, 100);
+        fixture_rx_complete(d, 3, FS | LS | 4, 4);
+        fixture_rx_complete(d, 4, FS | LS | PID_TCP | 70, 70);
+        match d.receive_with_meta() {
+            Some((pkt, csum)) if pkt.len() == 66 && csum == super::RxCsumResult::Ok => {}
+            _ => return TestResult::Fail("r8169 RX did not skip drops to the next good frame"),
+        }
+        for slot in 1..=4 {
+            if !fixture_rx_owned(d, slot) {
+                return TestResult::Fail("r8169 RX left a consumed slot host-owned");
+            }
+        }
+        // (rx_errors, rx_length_errors, rx_crc_errors, rx_dropped):
+        // RxRES+CRC -> errors 1, crc 1; fragment -> dropped 1, length 1;
+        // runt -> dropped 1.
+        if d.rx_error_counters() != (1, 1, 1, 2) {
+            return TestResult::Fail("r8169 RX error counters mismatch");
+        }
+        // Slot 5 is still NIC-owned: nothing more.
+        if d.receive_with_meta().is_some() {
+            return TestResult::Fail("r8169 RX delivered a NIC-owned slot");
+        }
+        // Pure rules: a 4-byte frame never reaches allocation.
+        if super::rx_classify(FS | LS | 4).is_some() || super::rx_classify(FS | LS | 5) != Some(1) {
+            return TestResult::Fail("r8169 RX runt boundary mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_rx_rtl_rx_rules);
+
+    fn smoke_r8169_set_mac_and_rx_filter() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let d = &fixture.device;
+        // rtl_rar_set: MAC0 = le32(bytes 0..4), MAC4 = le16(bytes 4..6).
+        d.set_mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        // SAFETY: fixture-owned fake MMIO.
+        let (mac0, mac4) = unsafe { (d.mmio.read32(0x00), d.mmio.read32(0x04)) };
+        if mac0 != 0x3322_1102
+            || mac4 != 0x0000_5544
+            || d.mac() != [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]
+        {
+            return TestResult::Fail("r8169 set_mac did not program MAC0/MAC4");
+        }
+        // SAFETY: as above.
+        if unsafe { d.mmio.read8(0x50) } != 0x00 {
+            return TestResult::Fail("r8169 set_mac left Cfg9346 unlocked");
+        }
+        // Promiscuous: AcceptAllPhys | AcceptMyPhys | AcceptMulticast |
+        // AcceptBroadcast in RxConfig's accept field, rest preserved.
+        // SAFETY: as above.
+        unsafe { d.mmio.write32(0x44, 0x0000_cf00) };
+        d.set_rx_filter(true, false, &[]);
+        // SAFETY: as above.
+        if unsafe { d.mmio.read32(0x44) } != 0x0000_cf0f {
+            return TestResult::Fail("r8169 promiscuous filter mismatch");
+        }
+        // Back to normal with a multicast list: LINUX-GAP keeps the
+        // all-ones hash (NARF's stack groups are not in the list).
+        d.set_rx_filter(false, false, &[[0x01, 0x00, 0x5e, 0, 0, 0xfb]]);
+        // SAFETY: as above.
+        let (rcr, mar0, mar4) = unsafe {
+            (
+                d.mmio.read32(0x44),
+                d.mmio.read32(0x08),
+                d.mmio.read32(0x0c),
+            )
+        };
+        if rcr != 0x0000_cf0e || mar0 != !0 || mar4 != !0 {
+            return TestResult::Fail(
+                "r8169 multicast filter is not the allmulti LINUX-GAP program",
+            );
+        }
+        // The Linux hash itself is reachable once the gap closes
+        // (smoke_r8169_rx_mode_hash pins its values).
+        if super::STACK_REGISTERS_MC_GROUPS {
+            return TestResult::Fail(
+                "STACK_REGISTERS_MC_GROUPS flipped without updating this test",
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_set_mac_and_rx_filter);
+
+    fn smoke_r8169_device_gone_and_timeout_policy() -> TestResult {
+        // All-ones PHYStatus is a dead function, not a 1G link.
+        if super::r8169_link_sample(0xff) != crate::publish::LinkSample::DOWN {
+            return TestResult::Fail("r8169 all-ones PHYStatus read as link up");
+        }
+        if !super::device_gone_txcfg(u32::MAX) || super::device_gone_txcfg(0x0300_0780) {
+            return TestResult::Fail("r8169 TxConfig device-gone rule mismatch");
+        }
+        // rtl_task disables PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_L0S.
+        if super::TX_TIMEOUT_ASPM_OFF != 0x0003 {
+            return TestResult::Fail("r8169 TX-timeout ASPM mask mismatch");
+        }
+        // The RX path stays off the ring while a reset owns it.
+        let fixture = TxTimeoutFixture::new();
+        let d = &fixture.device;
+        fixture_rx_complete(d, 0, (1 << 29) | (1 << 28) | 64, 64);
+        d.recovering.store(true, Ordering::Release);
+        if d.receive_with_meta().is_some() {
+            return TestResult::Fail("r8169 RX consumed the ring during a reset");
+        }
+        d.recovering.store(false, Ordering::Release);
+        if d.receive_with_meta().is_none() {
+            return TestResult::Fail("r8169 RX did not resume after the reset");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/r8169",
+        smoke_r8169_device_gone_and_timeout_policy
+    );
+
+    /// Ethernet + IPv4 (IHL 5) + TCP frame of `len` bytes.
+    fn ipv4_tcp_frame(len: usize) -> alloc::vec::Vec<u8> {
+        let mut f = alloc::vec![0u8; len];
+        f[12] = 0x08;
+        f[13] = 0x00;
+        f[14] = 0x45;
+        f[23] = 6;
+        f
+    }
+
+    fn smoke_r8169_tx_offload_plan() -> TestResult {
+        use super::TxPlan;
+        let mut fixture = TxTimeoutFixture::new();
+        fixture.device.mac_version = Some(51);
+        fixture.device.csum_v2 = true;
+        let d = &fixture.device;
+        // IPv6 TSO, MSS 536 (Linux rtl8169_tso_csum_v2): opts1 = GTSENV6
+        // (bit 25) | transport offset 54 << 18; opts2 = 536 << 18 only.
+        let mut v6 = alloc::vec![0u8; 200];
+        v6[12] = 0x86;
+        v6[13] = 0xdd;
+        v6[14] = 0x60;
+        v6[20] = 6;
+        match d.tx_plan(&v6, &TxMeta::with_tso(536)) {
+            Ok(TxPlan {
+                words,
+                sw_csum: None,
+                ..
+            }) if words.word0 == (1 << 25) | (54 << 18) && words.word1 == 536 << 18 => {}
+            _ => {
+                return TestResult::Fail("r8169 IPv6 TSO words are not Linux's (MSS only in opts2)")
+            }
+        }
+        // A 54-byte TCP ACK: features_check withdraws HW csum below
+        // ETH_ZLEN, so the driver finishes it in software.
+        let ack = ipv4_tcp_frame(54);
+        match d.tx_plan(&ack, &TxMeta::with_csum(narf_net::L4CsumKind::Tcp)) {
+            Ok(TxPlan {
+                words,
+                sw_csum: Some((narf_net::L4CsumKind::Tcp, 34)),
+                pad_to: 0,
+            }) if words.word0 == 0 && words.word1 == 0 => {}
+            _ => return TestResult::Fail("r8169 short-frame csum was not sent to software"),
+        }
+        // A 100-byte frame keeps the v2 hardware checksum: IPv4_CS (29) |
+        // TCP_CS (30) | 34 << 18.
+        let big = ipv4_tcp_frame(100);
+        match d.tx_plan(&big, &TxMeta::with_csum(narf_net::L4CsumKind::Tcp)) {
+            Ok(TxPlan {
+                words,
+                sw_csum: None,
+                ..
+            }) if words.word1 == (1 << 29) | (1 << 30) | (34 << 18) => {}
+            _ => return TestResult::Fail("r8169 v2 hardware csum words mismatch"),
+        }
+        // End to end: the short ACK goes out with its checksum field
+        // filled and no csum bits in opts2.
+        FIXTURE_COMPLETE_TX.store(true, Ordering::Release);
+        let mut ack = ack;
+        ack[34 + 16] = 0x12;
+        ack[34 + 17] = 0x34;
+        if d.transmit(&ack, &TxMeta::with_csum(narf_net::L4CsumKind::Tcp))
+            .is_err()
+        {
+            return TestResult::Fail("r8169 short csum frame did not transmit");
+        }
+        // SAFETY: fixture-owned DMA memory.
+        let (field, opts2) = unsafe {
+            let b = d.tx_pool[0].cpu_ptr_at::<u8>(0);
+            let field = [
+                core::ptr::read_volatile(b.add(50)),
+                core::ptr::read_volatile(b.add(51)),
+            ];
+            let desc = d.tx_ring.dma_addr().raw();
+            let opts2 =
+                core::ptr::read_volatile(narf_memory::PhysAddr::new(desc + 4).kernel_ptr::<u32>());
+            (field, opts2)
+        };
+        if field == [0x12, 0x34] || opts2 & ((1 << 29) | (1 << 30)) != 0 {
+            return TestResult::Fail("r8169 short csum frame was not finished in software");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_tx_offload_plan);
 }

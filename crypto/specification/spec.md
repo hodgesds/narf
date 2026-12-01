@@ -113,6 +113,16 @@ eight-byte directional Michael key.  It exists for hardware-decrypted,
 fragmented ath11k RX frames; TKIP RC4 encryption and key mixing remain
 firmware-owned.
 
+`md5::{md5, hmac_md5}` (RFC 1321, RFC 2104) and `rc4::{Rc4, rc4_skip}`
+exist only for EAPOL-Key Key Descriptor Version 1 (IEEE 802.11-2020
+§12.7.2), which a TKIP pairwise cipher selects: HMAC-MD5 is its Key MIC and
+RC4 keyed with `Key IV || KEK`, after discarding 256 keystream octets,
+encrypts its Key Data. Neither is a general-purpose primitive. `Rc4::new`
+refuses an empty key or one longer than 256 octets; both wipe their state on
+drop. Tests: `crypto/md5` (RFC 1321 A.5 suite, RFC 2202 cases 1-3 and 6),
+`crypto/rc4` (RFC 6229 40-bit key at offsets 0/16/240/256, the ARC4
+examples).
+
 Post-quantum: algorithm choice left as an open question (§8).
 
 ### 3.2 RNG / DRBG

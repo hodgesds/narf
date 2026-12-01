@@ -253,9 +253,22 @@ fn smoke_module_host_register_wiphy_decode_rejects_malformed() -> TestResult {
     cases.push(r(0, 0x1, 0, 0, &[], &[(2412, &[1])])); // zero modes
     cases.push(r(0x10, 0x1, 0, 0, &[], &[(2412, &[1])])); // unknown mode bit
     cases.push(r(0x1, 0x10, 0, 0, &[], &[(2412, &[1])])); // unknown hw-cap bit
-    cases.push(r(0x1, 0x1, 0x08, 0, &[], &[(2412, &[1])])); // unknown flag
+                                                          // Every flag bit the protocol does not define. Derived from
+                                                          // KNOWN_FLAGS: a hard-coded "unknown" bit silently becomes valid when
+                                                          // a later flag claims it (0x08 did, as FLAG_SCAN_RANDOM_MAC).
+    for bit in (0..8)
+        .map(|b| 1u8 << b)
+        .filter(|bit| KNOWN_FLAGS & bit == 0)
+    {
+        cases.push(r(0x1, 0x1, bit, 0, &[], &[(2412, &[1])])); // unknown flag
+    }
     cases.push(r(0x1, 0x1, 0, 17, &[], &[(2412, &[1])])); // too many scan SSIDs
     cases.push(r(0x1, 0x1, 0, 0, &[0x000f_ac99], &[(2412, &[1])])); // unknown cipher
+    let twice = [crate::CIPHER_SUITE_CCMP, crate::CIPHER_SUITE_CCMP];
+    cases.push(r(0x1, 0x1, 0, 0, &twice, &[(2412, &[1])])); // duplicate cipher
+    let mut ten = KNOWN_CIPHERS.to_vec();
+    ten.push(crate::CIPHER_SUITE_CCMP);
+    cases.push(r(0x1, 0x1, 0, 0, &ten, &[(2412, &[1])])); // past the known set
     cases.push(r(0x1, 0x1, 0, 0, &[], &[])); // zero bands
     cases.push(r(0x1, 0x1, 0, 0, &[], &[(3000, &[1])])); // unmapped band
     cases.push(r(0x1, 0x1, 0, 0, &[], &[(2412, &[1]), (2437, &[6])])); // duplicate band
@@ -264,6 +277,43 @@ fn smoke_module_host_register_wiphy_decode_rejects_malformed() -> TestResult {
     for case in cases.iter() {
         if decode_register_wiphy(case) != Err(-22) {
             return TestResult::Fail("malformed REGISTER_WIPHY was accepted");
+        }
+    }
+    // All nine suites of ath11k's `cipher_suites[]` (mac.c
+    // `__ath11k_mac_register`) register, in Linux's order.
+    let ath11k = [
+        crate::CIPHER_SUITE_TKIP,
+        crate::CIPHER_SUITE_CCMP,
+        crate::CIPHER_SUITE_AES_CMAC,
+        crate::CIPHER_SUITE_BIP_CMAC_256,
+        crate::CIPHER_SUITE_BIP_GMAC_128,
+        crate::CIPHER_SUITE_BIP_GMAC_256,
+        crate::CIPHER_SUITE_GCMP,
+        crate::CIPHER_SUITE_GCMP_256,
+        crate::CIPHER_SUITE_CCMP_256,
+    ];
+    if decode_register_wiphy(&r(0x1, 0x1, 0, 0, &ath11k, &[(2412, &[1])]))
+        .map(|d| d.ciphers)
+        .as_deref()
+        != Ok(&ath11k[..])
+    {
+        return TestResult::Fail("ath11k's nine cipher suites were refused or reordered");
+    }
+    // The undefined bits are exactly 0x40 and 0x80 today, and every
+    // defined flag on its own is accepted.
+    if KNOWN_FLAGS != 0x3f {
+        return TestResult::Fail("REGISTER_WIPHY flag set changed without this test");
+    }
+    for flag in [
+        FLAG_PSK_OFFLOAD,
+        FLAG_SAE_OFFLOAD,
+        FLAG_REPORTS_DISCONNECT,
+        FLAG_SCAN_RANDOM_MAC,
+        FLAG_POWER_SAVE,
+        FLAG_EXTERNAL_SME,
+    ] {
+        if decode_register_wiphy(&r(0x1, 0x1, flag, 0, &[], &[(2412, &[1])])).is_err() {
+            return TestResult::Fail("a defined REGISTER_WIPHY flag was refused");
         }
     }
     TestResult::Pass
@@ -361,6 +411,63 @@ fn smoke_module_host_connect_encoding_follows_the_offloads() -> TestResult {
 kernel_test_in!(
     "wireless/module-host",
     smoke_module_host_connect_encoding_follows_the_offloads
+);
+
+/// `SCAN_REQUEST` carries `NL80211_SCAN_FLAG_COLOCATED_6GHZ` and, to a
+/// module that advertised `FLAG_SCAN_RANDOM_MAC`, the
+/// `NL80211_SCAN_FLAG_RANDOM_ADDR` address and mask (cfg80211's
+/// `nl80211_parse_random_mac`: addr then mask, six bytes each).
+fn smoke_module_host_scan_request_carries_colocated_and_random_addr() -> TestResult {
+    let req = |colocated_6ghz, random_mac| ScanRequest {
+        ssids: alloc::vec![b"narf".to_vec()],
+        frequencies_mhz: alloc::vec![5955],
+        channels: Vec::new(),
+        active: true,
+        random_mac,
+        colocated_6ghz,
+        duration_tu: None,
+        duration_mandatory: false,
+        extra_ies: alloc::vec![0xdd, 0x01, 0x00],
+    };
+    let random = crate::scan::ScanRandomMac {
+        addr: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+        mask: [0xff, 0xff, 0xff, 0, 0, 0],
+    };
+    // Header 8 | one freq 4 | ssid 1 + 4 | ies 3 = 20, then addr + mask 12.
+    let Ok(plain) = encode_scan_request(&req(false, None), 16, 512, 0) else {
+        return TestResult::Fail("plain active scan refused");
+    };
+    if plain.len() != 20 || plain[0] != SCAN_FLAG_ACTIVE {
+        return TestResult::Fail("plain scan carried extra flags or bytes");
+    }
+    let Ok(colocated) = encode_scan_request(&req(true, None), 16, 512, 0) else {
+        return TestResult::Fail("colocated scan refused");
+    };
+    if colocated.len() != 20 || colocated[0] != SCAN_FLAG_ACTIVE | SCAN_FLAG_COLOCATED_6GHZ {
+        return TestResult::Fail("colocated 6 GHz flag not carried");
+    }
+    let Ok(randomized) =
+        encode_scan_request(&req(false, Some(random)), 16, 512, FLAG_SCAN_RANDOM_MAC)
+    else {
+        return TestResult::Fail("random-address scan refused with the feature advertised");
+    };
+    if randomized.len() != 32
+        || randomized[0] != SCAN_FLAG_ACTIVE | SCAN_FLAG_RANDOM_ADDR
+        || randomized[17..20] != [0xdd, 0x01, 0x00]
+        || randomized[20..26] != random.addr
+        || randomized[26..32] != random.mask
+    {
+        return TestResult::Fail("random address/mask not appended after the IEs");
+    }
+    // Without the advertised feature the address never reaches the module.
+    if encode_scan_request(&req(false, Some(random)), 16, 512, 0).is_ok() {
+        return TestResult::Fail("random address sent to a module without the feature");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_scan_request_carries_colocated_and_random_addr
 );
 
 // ── operation lifecycle ─────────────────────────────────────────────
@@ -761,6 +868,187 @@ fn smoke_module_host_shell_scan_and_connect_round_trip() -> TestResult {
 kernel_test_in!(
     "wireless/module-host",
     smoke_module_host_shell_scan_and_connect_round_trip
+);
+
+/// Station power save (audit PS-5): only a module that advertised
+/// `FLAG_POWER_SAVE` gets nl80211's `SET/GET_POWER_SAVE`. The default is
+/// on (`WIPHY_FLAG_PS_ON_BY_DEFAULT`, net/wireless/core.c:559) and a change
+/// reaches the module as `SET_POWER_SAVE` with the new state. Without the
+/// flag the shell keeps the trait default: `None` and `-EOPNOTSUPP`
+/// (cfg80211 `nl80211_set_power_save` without `set_power_mgmt`).
+fn smoke_module_host_power_save_follows_the_flag() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let with_ps = register_request(
+        f.ifindex,
+        f.mac,
+        0x1,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_POWER_SAVE,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    if report(f.id, OP_REGISTER_WIPHY, &with_ps) != 0 {
+        return TestResult::Fail("REGISTER_WIPHY with FLAG_POWER_SAVE refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("power-save shell not published");
+    };
+    if shell.power_save_default() != Some(true) {
+        return TestResult::Fail("power save not on by default");
+    }
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    if shell.set_power_save(false).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_SET_POWER_SAVE)
+        || LAST_LEN.load(Ordering::Acquire) != 4
+        || LAST_U32.load(Ordering::Acquire) != 0
+        || CALLBACK_CALLS.load(Ordering::Acquire) != 1
+    {
+        return TestResult::Fail("SET_POWER_SAVE off did not reach the module");
+    }
+    if shell.set_power_save(true).is_err() || LAST_U32.load(Ordering::Acquire) != 1 {
+        return TestResult::Fail("SET_POWER_SAVE on did not reach the module");
+    }
+    let Some(g) = scripted_fixture(3) else {
+        return TestResult::Fail("second fixture install failed");
+    };
+    let Some(plain) = register(&g) else {
+        return TestResult::Fail("REGISTER_WIPHY without power save failed");
+    };
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    if plain.power_save_default().is_some()
+        || plain.set_power_save(false) != Err(crate::EOPNOTSUPP)
+        || CALLBACK_CALLS.load(Ordering::Acquire) != 0
+    {
+        return TestResult::Fail("power save offered without FLAG_POWER_SAVE");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_power_save_follows_the_flag
+);
+
+/// The userspace-supplicant surface (audit SEC-2): only with
+/// `FLAG_EXTERNAL_SME` does the shell report `supports_external_supplicant`
+/// and turn NEW_KEY / DEL_KEY / SET_STATION / CONTROL_PORT_FRAME into
+/// module events, mapping the module's refusal to the positive errno
+/// nl80211 returns. `CONTROL_PORT_RX` is refused on a wiphy without it and
+/// validated on the wire.
+fn smoke_module_host_external_sme_follows_the_flag() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let with_ext = register_request(
+        f.ifindex,
+        f.mac,
+        0x1,
+        0x1,
+        FLAG_REPORTS_DISCONNECT | FLAG_EXTERNAL_SME,
+        4,
+        &[crate::CIPHER_SUITE_CCMP, crate::CIPHER_SUITE_AES_CMAC],
+        &[(2412, &[1, 6, 11])],
+    );
+    if report(f.id, OP_REGISTER_WIPHY, &with_ext) != 0 {
+        return TestResult::Fail("REGISTER_WIPHY with FLAG_EXTERNAL_SME refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("external-SME shell not published");
+    };
+    if !shell.supports_external_supplicant() {
+        return TestResult::Fail("external supplicant not advertised");
+    }
+    let key = crate::KeyParams {
+        idx: 1,
+        pairwise: false,
+        peer: None,
+        cipher: crate::CIPHER_SUITE_CCMP,
+        key: alloc::vec![0x22; 16],
+        seq: alloc::vec![0; 6],
+        default_mgmt: false,
+    };
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    // idx 1 | pairwise 0 | has_peer 0 | default_mgmt 0 | cipher 4 | peer 6
+    // | key_len | seq_len = 16, then key 16, seq 6.
+    if shell.add_key(key.clone()).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_ADD_KEY)
+        || LAST_LEN.load(Ordering::Acquire) != 16 + 16 + 6
+    {
+        return TestResult::Fail("NEW_KEY did not reach the module");
+    }
+    if shell
+        .set_port_authorized([0x02, 1, 2, 3, 4, 5], true)
+        .is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_SET_AUTHORIZED)
+        || LAST_LEN.load(Ordering::Acquire) != 8
+    {
+        return TestResult::Fail("SET_STATION AUTHORIZED did not reach the module");
+    }
+    if shell
+        .tx_control_port(
+            [0x02, 1, 2, 3, 4, 5],
+            0x888e,
+            alloc::vec![1, 3, 0, 0],
+            false,
+        )
+        .is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_CONTROL_PORT_TX)
+        || LAST_LEN.load(Ordering::Acquire) != 10 + 4
+    {
+        return TestResult::Fail("CONTROL_PORT_FRAME did not reach the module");
+    }
+    if shell.del_key(1, false, None).is_err()
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_DEL_KEY)
+        || LAST_LEN.load(Ordering::Acquire) != 10
+    {
+        return TestResult::Fail("DEL_KEY did not reach the module");
+    }
+    // A module refusal (-ENOENT) reaches nl80211 as ENOENT.
+    if event_errno(-2) != Err(2) || event_errno(0) != Ok(()) {
+        return TestResult::Fail("module errno not mapped to nl80211's");
+    }
+    // CONTROL_PORT_RX: malformed records refused before any delivery.
+    if report(f.id, OP_CONTROL_PORT_RX, &[0u8; 9]) != -22
+        || report(
+            f.id,
+            OP_CONTROL_PORT_RX,
+            &[0, 0, 0, 0, 0, 0, 0x88, 0x8e, 2, 0],
+        ) != -22
+    {
+        return TestResult::Fail("malformed CONTROL_PORT_RX accepted");
+    }
+    // A wiphy without the flag: no external supplicant, no events.
+    let Some(g) = scripted_fixture(3) else {
+        return TestResult::Fail("second fixture install failed");
+    };
+    let Some(plain) = register(&g) else {
+        return TestResult::Fail("REGISTER_WIPHY without the flag failed");
+    };
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    if plain.supports_external_supplicant()
+        || plain.add_key(key) != Err(crate::EOPNOTSUPP)
+        || plain.set_port_authorized([0x02, 1, 2, 3, 4, 5], true) != Err(crate::EOPNOTSUPP)
+        || CALLBACK_CALLS.load(Ordering::Acquire) != 0
+    {
+        return TestResult::Fail("external SME offered without FLAG_EXTERNAL_SME");
+    }
+    if report(
+        g.id,
+        OP_CONTROL_PORT_RX,
+        &[0, 0, 0, 0, 0, 0, 0x88, 0x8e, 0, 0, 1],
+    ) != -95
+    {
+        return TestResult::Fail("CONTROL_PORT_RX accepted without FLAG_EXTERNAL_SME");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_external_sme_follows_the_flag
 );
 
 fn smoke_module_host_shell_refusal_disconnect_and_unsupported() -> TestResult {

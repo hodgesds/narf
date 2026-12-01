@@ -497,6 +497,36 @@ fn smoke_ath11k_wmi_simple_cmd_goldens() -> TestResult {
         pdev_get_temperature_cmd(0).frame() == frame(0x4010, &[0x0156_0008, 0, 0]),
         "temperature golden"
     );
+    // therm throt set conf (0x1d017): wmi_therm_throt_config_request_cmd
+    // {tlv 0x28b len 20, pdev_id, enable, dc = 100, dc_per_event = ~0,
+    // levels = THERMAL_LEVELS (1)}, ARRAY_STRUCT (0x12) of one
+    // wmi_therm_throt_level_config_info {tlv 0x28c len 16, temp_lwm = -100,
+    // temp_hwm = 150, dc_off_percent, prio = 0} (thermal.c / wmi.c).
+    ensure!(
+        therm_throt_set_conf_cmd(1, 50).frame()
+            == frame(
+                0x1d017,
+                &[
+                    0x028b_0014,
+                    1,
+                    1,
+                    100,
+                    0xffff_ffff,
+                    1,
+                    0x0012_0014,
+                    0x028c_0010,
+                    (-100i32) as u32,
+                    150,
+                    50,
+                    0,
+                ]
+            ),
+        "thermal throttling golden"
+    );
+    ensure!(
+        therm_throt_set_conf_cmd(0, 0).frame()[8..12] == [0, 0, 0, 0],
+        "state 0: enable = 0"
+    );
     // stop scan: {tlv, requestor, scan_id, req_type, vdev, pdev}
     ensure!(
         scan_stop_cmd(0, 0, 0xA000, 0, ScanCancel::Single).frame()
@@ -523,12 +553,12 @@ kernel_test_in!(
 // ── INIT ────────────────────────────────────────────────────────────
 
 /// `struct wmi_resource_config` for WCN6855 (`ath11k_init_wmi_config_qca6390`
-/// with num_vdevs = 4, num_rf_chains = 2, REG_CC_EXT advertised),
+/// with num_vdevs = 2 + 1, num_rf_chains = 2, REG_CC_EXT advertised),
 /// hand-filled field by field from hw.c / wmi.c.
 pub(super) fn wcn6855_resource_config_words() -> Vec<u32> {
     vec![
         0x004b_0120, // tlv: RESOURCE_CONFIG, 292 - 4
-        4,           // num_vdevs = hw_params.num_vdevs
+        3,           // num_vdevs = hw_params.num_vdevs (core.c "wcn6855 hw2.1": 2 + 1)
         16,          // num_peers
         3,           // num_offload_peers
         3,           // num_offload_reorder_buffs
@@ -609,7 +639,7 @@ fn smoke_ath11k_wmi_init_cmd_wcn6855_golden() -> TestResult {
         words.len() * 4 == WMI_RESOURCE_CONFIG_SIZE,
         "resource config is 73 words"
     );
-    let cfg = TargetResourceConfig::qca6390(4, 2, true);
+    let cfg = TargetResourceConfig::qca6390(3, 2, true);
     ensure!(cfg.to_wmi_bytes() == le(&words), "resource config golden");
     ensure!(cfg.rx_batchmode == 1, "rx_batchmode set (not transmitted)");
 
@@ -628,13 +658,13 @@ fn smoke_ath11k_wmi_init_cmd_wcn6855_golden() -> TestResult {
     ensure!(cmd.frame() == frame(0x1, &want), "init cmd golden");
 
     // Negative: without REG_CC_EXT the host_service_flags bit clears.
-    let no_ext = TargetResourceConfig::qca6390(4, 2, false).to_wmi_bytes();
+    let no_ext = TargetResourceConfig::qca6390(3, 2, false).to_wmi_bytes();
     ensure!(
         no_ext[276..280] == [0, 0, 0, 0],
         "host_service_flags 0 without REG_CC_EXT"
     );
     // 1 RF chain ⇒ chain masks 1.
-    let one = TargetResourceConfig::qca6390(4, 1, false).to_wmi_bytes();
+    let one = TargetResourceConfig::qca6390(3, 1, false).to_wmi_bytes();
     ensure!(one[32..40] == le(&[1, 1])[..], "1 chain → masks 1");
     TestResult::Pass
 }
@@ -1089,6 +1119,44 @@ fn smoke_ath11k_wmi_wow_golden() -> TestResult {
             && arp_ns_cmd.buf[232..244] == le(&[0x0012_0050, 0x007d_004c, 3])[..],
         "ARP/NS offload ARP and extended NS arrays"
     );
+    // One IPv6 address: ath11k_wmi_fill_ns_offload (wmi.c:9743-9766)
+    // still copies the vif MAC into the unused second tuple and sets
+    // WMI_NSOL_FLAGS_MAC_VALID (BIT(1)) without WMI_NSOL_FLAGS_VALID; its
+    // address slots stay zero. Disabling writes no flags or MAC at all.
+    let one = ArpNsOffload {
+        ipv4: Vec::new(),
+        ipv6: vec![arp_ns.ipv6[0]],
+        mac_addr: arp_ns.mac_addr,
+    };
+    let Ok(c) = arp_ns_offload_cmd(2, &one, true) else {
+        return TestResult::Fail("ARP/NS offload rejected one address");
+    };
+    ensure!(
+        c.buf[100..108] == le(&[0x007d_004c, 2])[..],
+        "unused NS tuple: MAC_VALID only"
+    );
+    ensure!(
+        c.buf[108..172].iter().all(|&b| b == 0),
+        "unused NS tuple: zero addresses"
+    );
+    ensure!(
+        c.buf[172..180] == [0, 3, 0x7f, 1, 2, 3, 0, 0],
+        "unused NS tuple: vif MAC copied"
+    );
+    ensure!(
+        c.buf[24..28] == le(&[3])[..] && c.buf[92..100] == [0, 3, 0x7f, 1, 2, 3, 0, 0],
+        "used NS tuple: VALID | MAC_VALID with the MAC"
+    );
+    let Ok(off) = arp_ns_offload_cmd(2, &one, false) else {
+        return TestResult::Fail("ARP/NS offload disable rejected");
+    };
+    ensure!(
+        off.buf[24..28] == le(&[0])[..]
+            && off.buf[104..108] == le(&[0])[..]
+            && off.buf[92..100].iter().all(|&b| b == 0)
+            && off.buf[172..180].iter().all(|&b| b == 0),
+        "disable: no flags, no MAC"
+    );
     let wake = decode_wow_wakeup(&le(&[0x0031_0010, 2, 0, 10, 0]));
     ensure!(
         wake == Ok(WowWakeup {
@@ -1098,6 +1166,39 @@ fn smoke_ath11k_wmi_wow_golden() -> TestResult {
             data_len: 0,
         }),
         "WoW host wakeup decoder"
+    );
+    // ath11k_wmi_event_wow_wakeup_host completes whenever the TLV walk
+    // succeeds: no WOW_EVENT_INFO (only a 4-byte ARRAY_BYTE, tag 0x11)
+    // leaves the zeroed wmi_wow_ev_arg; a short info TLV (8 bytes) still
+    // wakes, the missing words zero.
+    let zero = WowWakeup {
+        vdev_id: 0,
+        flags: 0,
+        reason: 0,
+        data_len: 0,
+    };
+    ensure!(
+        decode_wow_wakeup(&le(&[0x0011_0004, 0])) == Ok(zero),
+        "WoW wakeup without event info still completes"
+    );
+    ensure!(
+        decode_wow_wakeup(&[]) == Ok(zero),
+        "WoW wakeup with no TLV still completes"
+    );
+    ensure!(
+        decode_wow_wakeup(&le(&[0x0031_0008, 2, 1]))
+            == Ok(WowWakeup {
+                vdev_id: 2,
+                flags: 1,
+                ..zero
+            }),
+        "short WoW event info: present words kept, the rest zero"
+    );
+    // ath11k_wmi_tlv_iter: a TLV longer than the buffer is -EINVAL (no
+    // completion).
+    ensure!(
+        decode_wow_wakeup(&le(&[0x0031_0010, 2, 0])).is_err(),
+        "overrunning WoW event info TLV rejected"
     );
     TestResult::Pass
 }
@@ -1326,6 +1427,8 @@ fn smoke_ath11k_wmi_install_key_golden() -> TestResult {
         key_txmic_len: 0,
         key_rxmic_len: 0,
         key_rsc_counter: 0x0000_0001_0000_0002,
+        // Ignored: key_data is present.
+        null_key_len: 32,
     };
     let mut want = vec![
         0x0060_0064, // VDEV_INSTALL_KEY_CMD, 104 - 4
@@ -1365,6 +1468,36 @@ fn smoke_ath11k_wmi_install_key_golden() -> TestResult {
     ensure!(
         c.buf[104..116] == le(&[0x0011_0008, 0x0403_0201, 0x0000_0005])[..],
         "WEP key padded"
+    );
+    // ath11k_install_key(DISABLE_KEY) (mac.c:4364-4384): key_cipher NONE,
+    // key_len = key->keylen, key_data = NULL → ath11k_wmi_vdev_install_key
+    // (wmi.c:1834-1870) sends key_len and an ARRAY_BYTE of
+    // roundup(key_len, 4) bytes that memcpy never touched (zero).
+    let mut d = w.clone();
+    d.key_cipher = cipher::NONE;
+    d.key_data = Vec::new();
+    d.key_rsc_counter = 0;
+    // 16 = CCMP-128 / GCMP-128, 32 = CCMP-256 / GCMP-256 (key->keylen).
+    for keylen in [16usize, 32] {
+        d.null_key_len = keylen as u32;
+        let c = vdev_install_key_cmd(&d);
+        ensure!(c.buf.len() == 104 + 4 + keylen, "delete command length");
+        ensure!(c.buf[24..28] == le(&[cipher::NONE])[..], "cipher NONE");
+        ensure!(c.buf[84..88] == le(&[keylen as u32])[..], "key_len kept");
+        ensure!(
+            c.buf[104..108] == le(&[0x0011_0000 | keylen as u32])[..],
+            "ARRAY_BYTE of the key length"
+        );
+        ensure!(c.buf[108..].iter().all(|&b| b == 0), "zeroed key bytes");
+    }
+    // No length at all (the pre-fix NARF form) stays an empty array.
+    d.null_key_len = 0;
+    let c = vdev_install_key_cmd(&d);
+    ensure!(
+        c.buf.len() == 108
+            && c.buf[84..88] == le(&[0])[..]
+            && c.buf[104..108] == le(&[0x0011_0000])[..],
+        "empty NULL key"
     );
     TestResult::Pass
 }
@@ -1837,6 +1970,19 @@ fn smoke_ath11k_wmi_service_ready_decode() -> TestResult {
         ),
         "short fixed rejected"
     );
+    // ath11k_wmi_tlv_svc_rdy_parse stores the caps as the walk meets their
+    // TLV; a short bitmap after them fails the walk but leaves them.
+    let mut fixed = vec![0u8; 128];
+    fixed[36..40].copy_from_slice(&2u32.to_le_bytes()); // num_rf_chains
+    let ev = cat(&[
+        tlv(WMI_TAG_SERVICE_READY_EVENT, &fixed),
+        tlv(WMI_TAG_ARRAY_UINT32, &le(&[0xf; 31])),
+    ]);
+    let (sr, r) = decode_service_ready_partial(&ev);
+    ensure!(
+        r.is_err() && sr.caps.is_some_and(|c| c.num_rf_chains == 2) && !sr.bitmap_seen,
+        "partial walk keeps the caps, not the bitmap"
+    );
     TestResult::Pass
 }
 kernel_test_in!(
@@ -2142,6 +2288,12 @@ fn smoke_ath11k_wmi_service_ready_ext_negative() -> TestResult {
         &tlv(WMI_TAG_DMA_RING_CAPABILITIES, &le(&[1, 2, 0, 0, 0])),
     );
     ensure!(decode_service_ready_ext2(&p).is_err(), "bad module id");
+    // ...but not once SERVICE_READY_EXT supplied the caps (`num_db_cap`):
+    // "Already processed, so ignoring dma ring caps" precedes the check.
+    ensure!(
+        decode_service_ready_ext2_for(&p, true).is_ok(),
+        "already processed: module id not checked"
+    );
     let p = tlv(WMI_TAG_ARRAY_STRUCT, &tlv(WMI_TAG_CHANNEL, &[0; 20]));
     ensure!(decode_service_ready_ext2(&p).is_err(), "wrong dma tag");
     let p = tlv(
@@ -2574,6 +2726,37 @@ fn smoke_ath11k_wmi_small_event_decodes() -> TestResult {
         Ok(WmiEvent::PdevTemperature(t)) => ensure!(t.temp == -5, "temperature"),
         _ => return TestResult::Fail("temperature"),
     }
+    // PDEV_CTL_FAILSAFE_CHECK (0x401d): struct wmi_pdev_ctl_failsafe_chk_event
+    // {pdev_id, ctl_failsafe_status}, policy min-len 8 (wmi.c:143).
+    match decode_event(&one(
+        WMI_PDEV_CTL_FAILSAFE_CHECK_EVENTID,
+        WMI_TAG_PDEV_CTL_FAILSAFE_CHECK_EVENT,
+        &[1, 1],
+    )) {
+        Ok(WmiEvent::CtlFailsafeCheck(c)) => ensure!(
+            c.pdev_id == 1 && c.ctl_failsafe_status == 1,
+            "ctl failsafe check"
+        ),
+        _ => return TestResult::Fail("ctl failsafe check"),
+    }
+    ensure!(
+        decode_event(&one(
+            WMI_PDEV_CTL_FAILSAFE_CHECK_EVENTID,
+            WMI_TAG_PDEV_CTL_FAILSAFE_CHECK_EVENT,
+            &[1]
+        ))
+        .is_err(),
+        "4-byte ctl failsafe TLV below the policy min-len"
+    );
+    ensure!(
+        decode_event(&one(
+            WMI_PDEV_CTL_FAILSAFE_CHECK_EVENTID,
+            WMI_TAG_PDEV_TEMPERATURE_EVENT,
+            &[1, 1]
+        ))
+        .is_err(),
+        "ctl failsafe TLV missing"
+    );
     // Negatives: missing TLV (EPROTO) / short TLV (policy or stricter).
     ensure!(
         decode_event(&one(WMI_SCAN_EVENTID, WMI_TAG_ROAM_EVENT, &[0, 0, 0]))

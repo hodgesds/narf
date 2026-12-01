@@ -102,7 +102,7 @@ fn sibling_ap(u: &Up) -> Result<Sibling, &'static str> {
 }
 fn reservations(u: &Up) -> R {
     ensure!(
-        u.shared.operating_channels() == [2437, 5180, 0, 0],
+        u.shared.operating_channels() == [2437, 5180, 0],
         "recovery lost a retained STA/AP channel claim"
     );
     ensure!(
@@ -181,9 +181,7 @@ fn smoke_ath11k_native_recovery_failed_sibling_releases_only_closed_claim() -> T
             "firmware start failure did not fail sibling replay"
         );
         ensure!(
-            u.shared.is_dead()
-                && !s.dev.link_up()
-                && u.shared.operating_channels() == [2437, 0, 0, 0],
+            u.shared.is_dead() && !s.dev.link_up() && u.shared.operating_channels() == [2437, 0, 0],
             "failed sibling erased live STA claim or kept closed AP claim"
         );
         Ok(())
@@ -225,7 +223,7 @@ fn smoke_ath11k_native_recovery_cancelled_sibling_keeps_its_claim_and_dma() -> T
         u.dev.pause_wait.store(false, Ordering::Release);
         u.dev.step();
         ensure!(
-            u.shared.operating_channels() == [2437, 5180, 0, 0],
+            u.shared.operating_channels() == [2437, 5180, 0],
             "late native credit freed cancelled replay claim"
         );
         ensure!(
@@ -244,9 +242,53 @@ fn smoke_ath11k_native_recovery_cancelled_sibling_keeps_its_claim_and_dma() -> T
         Ok(())
     })
 }
+/// The radio-coordinator order of `ieee80211_reconfig`: every vif replayed,
+/// `drv_reconfig_complete` once, then `ieee80211_sta_restart` per station.
+/// On WCN6855 (`support_fw_mac_sequence`, core.c:571) the replayed station
+/// is disconnected there (mac.c:9284-9289: only `is_up` STA vdevs), while
+/// the sibling AP keeps beaconing and its channel claim. The station was
+/// connected over nl80211, so its supplicant owns the reconnect.
+fn smoke_ath11k_native_recovery_restart_disconnect_station_only() -> TestResult {
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        scan6(&u)?;
+        let (r, err, _, _) = latched(|| run!(u.netdev.associate(wpa2_req())));
+        ensure!(r.is_ok() && err == 0, "nl80211 connect");
+        let s = sibling_ap(&u)?;
+        reset_root(&u)?;
+        ensure!(replay_ap(&u, &s), "native sibling AP replay");
+        run!(u.shared.reconfig_complete());
+        reservations(&u)?;
+        DISC_SEEN.lock().clear();
+        run!(s.dev.restart_disconnect());
+        let ap_active = run!(s.dev.mac.lock()).ap_active();
+        ensure!(
+            DISC_SEEN.lock().is_empty() && s.dev.link_up() && ap_active,
+            "AP vif is not restart-disconnected"
+        );
+        run!(u.netdev.restart_disconnect());
+        ensure!(
+            *DISC_SEEN.lock() == [(1, false)],
+            "station: locally generated disconnect, reason 1"
+        );
+        ensure!(
+            !u.netdev.link_up() && u.netdev.connected_bssid().is_none(),
+            "station disconnected after reconfig_complete"
+        );
+        ensure!(
+            s.dev.link_up() && u.shared.operating_channels() == [0, 5180, 0],
+            "only the station's channel claim released"
+        );
+        Ok(())
+    })
+}
 kernel_test_in!(
     "drivers/wireless/ath11k/recovery",
     smoke_ath11k_native_recovery_retains_shared_sta_ap_channel_claims
+);
+kernel_test_in!(
+    "drivers/wireless/ath11k/recovery",
+    smoke_ath11k_native_recovery_restart_disconnect_station_only
 );
 kernel_test_in!(
     "drivers/wireless/ath11k/recovery",

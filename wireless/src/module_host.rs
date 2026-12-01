@@ -23,6 +23,7 @@
 //! | `SCAN_DONE` | status i32 (0, or a negative errno for an aborted scan) | empty |
 //! | `CONNECT_RESULT` | 802.11 status, BSSID, frequency ([`decode_connect_result`]) | empty |
 //! | `DISCONNECTED` | reason u16, locally-generated u8, reserved u8 | empty |
+//! | `CONTROL_PORT_RX` | src, proto, unencrypted, PDU (`FLAG_EXTERNAL_SME` only) | empty |
 //!
 //! Native → module, through the session's event callback (registered by
 //! `narf_wireless_open_with_event`; the callback's return is the module's
@@ -36,13 +37,17 @@
 //! | `SCAN_ABORT` | empty |
 //! | `SET_IFTYPE` | iftype u32 (2 station, 6 monitor, 8 P2P client); a synchronous mode change, refused while associated, scanning, or up; P2P GO (9) and P2P device (10) are refused — GO needs the AP owner, DEVICE is a control-only interface, never a mode of this netdev |
 //! | `SET_MONITOR_CHANNEL` | frequency u32, width u32, center1 u32, center2 u32 (nl80211 width values); retained while down, capture starts on admin-UP |
+//! | `SET_POWER_SAVE` | enabled u8, reserved u8[3]; only with `FLAG_POWER_SAVE` |
+//! | `ADD_KEY` / `DEL_KEY` / `SET_AUTHORIZED` / `CONTROL_PORT_TX` | key, key id, port and EAPOL records; only with `FLAG_EXTERNAL_SME` |
 //!
 //! The shell advertises the module's SME offloads (`flags`), so nl80211's
 //! CONNECT hands a PSK (`NL80211_ATTR_PMK`) or SAE password straight to
 //! [`WirelessNetIface::associate`] and through `CONNECT` to the module's
-//! supplicant — the same split as a FullMAC driver. A userspace SME
-//! (`SecurityConfig::External`, AUTHENTICATE/ASSOCIATE, control-port EAPOL)
-//! is not carried by this version and is refused.
+//! supplicant — the same split as a FullMAC driver. A module with
+//! `FLAG_EXTERNAL_SME` also takes a `CONNECT` whose handshake userspace
+//! runs (`SecurityConfig::External`: 802.1X, FT, OWE), with the keys, port
+//! authorization and EAPOL carried as events and `CONTROL_PORT_RX`. The
+//! frame-level userspace MLME (AUTHENTICATE/ASSOCIATE) is not carried.
 //!
 //! A module that advertises MONITOR (mode bit 4, `mt76.ko`) also answers
 //! `SET_IFTYPE` / `SET_MONITOR_CHANNEL`. The shell's
@@ -112,6 +117,11 @@ pub const OP_SCAN_RESULT: u32 = 0x02;
 pub const OP_SCAN_DONE: u32 = 0x03;
 pub const OP_CONNECT_RESULT: u32 = 0x04;
 pub const OP_DISCONNECTED: u32 = 0x05;
+/// A received control-port frame for nl80211's connection owner
+/// (`cfg80211_rx_control_port`): `src[6] | proto u16 (BE, as on the wire)
+/// | unencrypted u8 | reserved u8 | pdu` (the payload after the Ethernet
+/// header). Only on a session whose wiphy set [`FLAG_EXTERNAL_SME`].
+pub const OP_CONTROL_PORT_RX: u32 = 0x06;
 
 /// Native → module events (a separate namespace from the opcodes).
 pub const EVENT_SCAN_REQUEST: u32 = 0x01;
@@ -130,15 +140,67 @@ pub const EVENT_SET_IFTYPE: u32 = 0x05;
 /// the channel against its radio and the current regulatory domain and
 /// retains it while down; capture starts on admin-UP.
 pub const EVENT_SET_MONITOR_CHANNEL: u32 = 0x06;
+/// `ieee80211_set_power_mgmt`: enabled u8 (0 or 1), reserved u8[3]. Sent
+/// only to a module that advertised [`FLAG_POWER_SAVE`]; its return is
+/// the acceptance, the module applies the change asynchronously.
+pub const EVENT_SET_POWER_SAVE: u32 = 0x07;
+/// nl80211 NEW_KEY (`ieee80211_add_key`), see [`encode_add_key`].
+pub const EVENT_ADD_KEY: u32 = 0x08;
+/// nl80211 DEL_KEY: `idx u8 | pairwise u8 | has_peer u8 | reserved u8 |
+/// peer[6]`.
+pub const EVENT_DEL_KEY: u32 = 0x09;
+/// nl80211 SET_STATION AUTHORIZED for the AP: `peer[6] | authorized u8 |
+/// reserved u8`.
+pub const EVENT_SET_AUTHORIZED: u32 = 0x0a;
+/// nl80211 CONTROL_PORT_FRAME: `dest[6] | proto u16 (BE) | no_encrypt u8 |
+/// reserved u8 | pdu`.
+pub const EVENT_CONTROL_PORT_TX: u32 = 0x0b;
 
-/// `REGISTER_WIPHY` flags: the module's SME offloads.
+/// `REGISTER_WIPHY` flags: the module's SME offloads and scan features.
 /// The module runs the WPA2 4-way handshake from a supplied PMK.
 pub const FLAG_PSK_OFFLOAD: u8 = 0x01;
 /// The module runs WPA3-SAE from a supplied password.
 pub const FLAG_SAE_OFFLOAD: u8 = 0x02;
 /// The module reports link loss and local teardown as `DISCONNECTED`.
 pub const FLAG_REPORTS_DISCONNECT: u8 = 0x04;
-const KNOWN_FLAGS: u8 = FLAG_PSK_OFFLOAD | FLAG_SAE_OFFLOAD | FLAG_REPORTS_DISCONNECT;
+/// The module's firmware scans from a random source address
+/// (`NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR`; ath11k sets it when firmware
+/// has `WMI_TLV_SERVICE_SPOOF_MAC_SUPPORT`). Only then does the shell
+/// accept `NL80211_SCAN_FLAG_RANDOM_ADDR` and put the address in
+/// `SCAN_REQUEST`.
+pub const FLAG_SCAN_RANDOM_MAC: u8 = 0x08;
+/// The module carries station power save (mac80211 `SUPPORTS_PS`, as
+/// ath11k sets it, mac.c:10508): nl80211 `SET/GET_POWER_SAVE` work, the
+/// default is on (`WIPHY_FLAG_PS_ON_BY_DEFAULT`, net/wireless/core.c:559)
+/// and a change reaches the module as `SET_POWER_SAVE`.
+pub const FLAG_POWER_SAVE: u8 = 0x10;
+/// The module runs a `CONNECT` without its own handshake for a userspace
+/// supplicant (`SecurityConfig::External`: WPA2/WPA3-Enterprise, FT,
+/// OWE...): the shell reports `supports_external_supplicant`, nl80211 then
+/// offers NEW_KEY / DEL_KEY / SET_STATION / CONTROL_PORT_FRAME and
+/// `CONTROL_PORT_OVER_NL80211`, and those reach the module as `ADD_KEY`,
+/// `DEL_KEY`, `SET_AUTHORIZED` and `CONTROL_PORT_TX`; received EAPOL comes
+/// back as `CONTROL_PORT_RX`. The cfg80211 SME + mac80211 split for a
+/// connect-based driver; the frame-level userspace MLME
+/// (AUTHENTICATE/ASSOCIATE) is still not carried.
+pub const FLAG_EXTERNAL_SME: u8 = 0x20;
+const KNOWN_FLAGS: u8 = FLAG_PSK_OFFLOAD
+    | FLAG_SAE_OFFLOAD
+    | FLAG_REPORTS_DISCONNECT
+    | FLAG_SCAN_RANDOM_MAC
+    | FLAG_POWER_SAVE
+    | FLAG_EXTERNAL_SME;
+
+/// `SCAN_REQUEST` flag bits.
+/// Active scan (probe requests).
+pub const SCAN_FLAG_ACTIVE: u8 = 0x01;
+/// `NL80211_SCAN_FLAG_COLOCATED_6GHZ`: scan non-PSC 6 GHz channels only
+/// after an RNR names them. A hint; a module that does not read it scans
+/// as before.
+pub const SCAN_FLAG_COLOCATED_6GHZ: u8 = 0x02;
+/// `NL80211_SCAN_FLAG_RANDOM_ADDR`: `addr[6] | mask[6]` follow the IEs.
+/// Sent only to a module that advertised [`FLAG_SCAN_RANDOM_MAC`].
+pub const SCAN_FLAG_RANDOM_ADDR: u8 = 0x04;
 
 /// `CONNECT` security selector.
 pub const SECURITY_OPEN: u8 = 0;
@@ -147,9 +209,15 @@ pub const SECURITY_PSK: u8 = 1;
 /// `secret` is the SAE password (WPA3-Personal), 1..=63 bytes... or longer:
 /// SAE passwords are not bounded by the WPA2 passphrase rule.
 pub const SECURITY_SAE: u8 = 2;
+/// No in-module handshake (`SecurityConfig::External`); `secret` is the
+/// 8-byte [`encode_external_security`] record and `ie` userspace's
+/// elements (RSNE / RSNXE / ...). Only with [`FLAG_EXTERNAL_SME`].
+pub const SECURITY_EXTERNAL: u8 = 3;
 
-/// Wire limits.
-const MAX_CIPHERS: usize = 8;
+/// Wire limits. Ciphers must be distinct known suites, so their count is
+/// bounded by [`KNOWN_CIPHERS`]: all nine of ath11k's `cipher_suites[]`
+/// (mac.c `__ath11k_mac_register`) fit.
+const MAX_CIPHERS: usize = KNOWN_CIPHERS.len();
 const MAX_BANDS: usize = 3;
 const MAX_CHANNELS_PER_BAND: usize = 64;
 const MAX_CHANNEL_NUMBER: u32 = 233;
@@ -214,6 +282,14 @@ pub fn register() {
     let _ = narf_bus::module_wireless::register(&HOST);
 }
 
+/// A module's event acceptance as the trait's positive errno.
+fn event_errno(rc: i32) -> Result<(), i32> {
+    match rc {
+        0 => Ok(()),
+        rc => Err(rc.saturating_abs()),
+    }
+}
+
 /// Deliver one native→module event to a session's callback. Returns
 /// `-EOPNOTSUPP` for an unknown event, `-EMSGSIZE` for an over-bounded
 /// payload, and `-ENODEV` when the session is unknown, closed, revoked, or
@@ -228,6 +304,11 @@ pub fn deliver_event(session_id: u64, event: u32, payload: &[u8]) -> i32 {
             | EVENT_SCAN_ABORT
             | EVENT_SET_IFTYPE
             | EVENT_SET_MONITOR_CHANNEL
+            | EVENT_SET_POWER_SAVE
+            | EVENT_ADD_KEY
+            | EVENT_DEL_KEY
+            | EVENT_SET_AUTHORIZED
+            | EVENT_CONTROL_PORT_TX
     ) {
         return -95;
     }
@@ -554,6 +635,82 @@ impl WirelessNetIface for ModuleWiphy {
     fn reports_disconnect_events(&self) -> bool {
         self.flags & FLAG_REPORTS_DISCONNECT != 0
     }
+    fn supports_scan_random_mac(&self) -> bool {
+        self.flags & FLAG_SCAN_RANDOM_MAC != 0
+    }
+    fn power_save_default(&self) -> Option<bool> {
+        (self.flags & FLAG_POWER_SAVE != 0).then_some(true)
+    }
+    fn supports_external_supplicant(&self) -> bool {
+        self.flags & FLAG_EXTERNAL_SME != 0
+    }
+    // The four below run in the caller's netlink syscall: the module
+    // validates them synchronously (its callback's return is mac80211's
+    // pre-`drv_set_key` errno) and applies them in order on its own task.
+    fn add_key(&self, key: crate::KeyParams) -> Result<(), i32> {
+        if !self.supports_external_supplicant() {
+            return Err(crate::EOPNOTSUPP);
+        }
+        let payload = encode_add_key(&key)?;
+        event_errno(deliver_event(self.session_id, EVENT_ADD_KEY, &payload))
+    }
+    fn del_key(&self, idx: u8, pairwise: bool, peer: Option<[u8; 6]>) -> Result<(), i32> {
+        if !self.supports_external_supplicant() {
+            return Err(crate::EOPNOTSUPP);
+        }
+        let mut payload = alloc::vec![idx, u8::from(pairwise), u8::from(peer.is_some()), 0];
+        payload.extend_from_slice(&peer.unwrap_or([0; 6]));
+        event_errno(deliver_event(self.session_id, EVENT_DEL_KEY, &payload))
+    }
+    fn set_port_authorized(&self, peer: [u8; 6], authorized: bool) -> Result<(), i32> {
+        if !self.supports_external_supplicant() {
+            return Err(crate::EOPNOTSUPP);
+        }
+        let mut payload = Vec::with_capacity(8);
+        payload.extend_from_slice(&peer);
+        payload.push(u8::from(authorized));
+        payload.push(0);
+        event_errno(deliver_event(
+            self.session_id,
+            EVENT_SET_AUTHORIZED,
+            &payload,
+        ))
+    }
+    fn tx_control_port(
+        &self,
+        dest: [u8; 6],
+        proto: u16,
+        frame: Vec<u8>,
+        no_encrypt: bool,
+    ) -> Result<(), i32> {
+        if !self.supports_external_supplicant() {
+            return Err(crate::EOPNOTSUPP);
+        }
+        let mut payload = Vec::with_capacity(10 + frame.len());
+        payload.extend_from_slice(&dest);
+        payload.extend_from_slice(&proto.to_be_bytes());
+        payload.push(u8::from(no_encrypt));
+        payload.push(0);
+        payload.extend_from_slice(&frame);
+        event_errno(deliver_event(
+            self.session_id,
+            EVENT_CONTROL_PORT_TX,
+            &payload,
+        ))
+    }
+    fn set_power_save(&self, enabled: bool) -> Result<(), i32> {
+        if self.flags & FLAG_POWER_SAVE == 0 {
+            return Err(crate::EOPNOTSUPP);
+        }
+        match deliver_event(
+            self.session_id,
+            EVENT_SET_POWER_SAVE,
+            &[u8::from(enabled), 0, 0, 0],
+        ) {
+            0 => Ok(()),
+            rc => Err(rc),
+        }
+    }
     fn connected_bssid(&self) -> Option<[u8; 6]> {
         self.state.lock().bssid
     }
@@ -567,7 +724,8 @@ impl WirelessNetIface for ModuleWiphy {
     }
 
     async fn scan(&self, req: ScanRequest) -> Result<Vec<BssInfo>, WirelessError> {
-        let payload = encode_scan_request(&req, self.max_scan_ssids, self.max_scan_ie_len)?;
+        let payload =
+            encode_scan_request(&req, self.max_scan_ssids, self.max_scan_ie_len, self.flags)?;
         {
             let mut state = self.state.lock();
             if state.scan.is_some() {
@@ -999,17 +1157,28 @@ fn decode_scan_done(request: &[u8]) -> Result<i32, i32> {
 /// Encode `SCAN_REQUEST`:
 ///
 /// ```text
-/// flags u8 (bit0 active) | frequency_count u8 | ssid_count u8 | reserved u8
+/// flags u8 | frequency_count u8 | ssid_count u8 | reserved u8
 /// | ie_len u16 | reserved u16 | frequencies u32[] | ssids (len u8 + bytes)[] | ies
+/// | [addr[6] mask[6] when SCAN_FLAG_RANDOM_ADDR]
 /// ```
 ///
-/// Frequencies are centre frequencies in MHz (empty = every channel the
-/// wiphy advertised); an empty SSID list is a wildcard scan.
+/// `flags` is [`SCAN_FLAG_ACTIVE`] | [`SCAN_FLAG_COLOCATED_6GHZ`] |
+/// [`SCAN_FLAG_RANDOM_ADDR`]. Frequencies are centre frequencies in MHz
+/// (empty = every channel the wiphy advertised); an empty SSID list is a
+/// wildcard scan. The two later flag bits extend version 2 additively:
+/// every v2 module reads only bit 0 and ignores bytes after the IEs, and
+/// the random address goes only to a module that advertised
+/// [`FLAG_SCAN_RANDOM_MAC`] (`-EINVAL` otherwise, which nl80211 already
+/// prevents by not offering the feature).
 fn encode_scan_request(
     req: &ScanRequest,
     max_ssids: u8,
     max_ie_len: u16,
+    module_flags: u8,
 ) -> Result<Vec<u8>, WirelessError> {
+    if req.random_mac.is_some() && module_flags & FLAG_SCAN_RANDOM_MAC == 0 {
+        return Err(WirelessError::InvalidArgs);
+    }
     if req.ssids.len() > usize::from(max_ssids.max(1))
         || req.ssids.iter().any(|s| s.len() > MAX_SSID)
         || req.frequencies_mhz.len() > 255
@@ -1032,12 +1201,17 @@ fn encode_scan_request(
     if frequencies.len() > 255 || req.extra_ies.len() > usize::from(max_ie_len) {
         return Err(WirelessError::InvalidArgs);
     }
-    let mut out = alloc::vec![
-        u8::from(req.active),
-        frequencies.len() as u8,
-        req.ssids.len() as u8,
-        0,
-    ];
+    let mut flags = 0;
+    if req.active {
+        flags |= SCAN_FLAG_ACTIVE;
+    }
+    if req.colocated_6ghz {
+        flags |= SCAN_FLAG_COLOCATED_6GHZ;
+    }
+    if req.random_mac.is_some() {
+        flags |= SCAN_FLAG_RANDOM_ADDR;
+    }
+    let mut out = alloc::vec![flags, frequencies.len() as u8, req.ssids.len() as u8, 0];
     out.extend_from_slice(&(req.extra_ies.len() as u16).to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     for freq in frequencies {
@@ -1048,6 +1222,10 @@ fn encode_scan_request(
         out.extend_from_slice(ssid);
     }
     out.extend_from_slice(&req.extra_ies);
+    if let Some(random) = &req.random_mac {
+        out.extend_from_slice(&random.addr);
+        out.extend_from_slice(&random.mask);
+    }
     Ok(out)
 }
 
@@ -1062,7 +1240,8 @@ fn encode_scan_request(
 /// module. `security` is [`SECURITY_OPEN`] (no secret), [`SECURITY_PSK`]
 /// (32-byte PMK) or [`SECURITY_SAE`] (the password); a mode the module did
 /// not advertise as offloaded, or an external supplicant, is refused here.
-fn encode_connect(req: &AssociateRequest, flags: u8) -> Result<Vec<u8>, WirelessError> {
+pub fn encode_connect(req: &AssociateRequest, flags: u8) -> Result<Vec<u8>, WirelessError> {
+    let external: [u8; 8];
     let (security, secret): (u8, &[u8]) = match &req.security {
         SecurityConfig::Open => (SECURITY_OPEN, &[]),
         SecurityConfig::Wpa2 { psk } if flags & FLAG_PSK_OFFLOAD != 0 => (SECURITY_PSK, psk),
@@ -1072,6 +1251,10 @@ fn encode_connect(req: &AssociateRequest, flags: u8) -> Result<Vec<u8>, Wireless
                 && password.len() <= MAX_SAE_PASSWORD =>
         {
             (SECURITY_SAE, password)
+        }
+        SecurityConfig::External(ext) if flags & FLAG_EXTERNAL_SME != 0 => {
+            external = encode_external_security(ext);
+            (SECURITY_EXTERNAL, &external)
         }
         _ => return Err(WirelessError::NotSupported),
     };
@@ -1094,6 +1277,45 @@ fn encode_connect(req: &AssociateRequest, flags: u8) -> Result<Vec<u8>, Wireless
     Ok(out)
 }
 
+/// `SECURITY_EXTERNAL`'s secret: `use_mfp u8 | privacy u8 |
+/// control_port u8 | no_encrypt u8 | over_nl80211 u8 | no_preauth u8 |
+/// ethertype u16 (LE)` — `cfg80211_crypto_settings`' control-port fields
+/// and `NL80211_ATTR_USE_MFP` / `PRIVACY`.
+pub fn encode_external_security(ext: &crate::ExternalSecurity) -> [u8; 8] {
+    let p = &ext.control_port;
+    let e = p.ethertype.to_le_bytes();
+    [
+        u8::from(ext.use_mfp),
+        u8::from(ext.privacy),
+        u8::from(p.enabled),
+        u8::from(p.no_encrypt),
+        u8::from(p.over_nl80211),
+        u8::from(p.no_preauth),
+        e[0],
+        e[1],
+    ]
+}
+
+/// Encode `ADD_KEY`: `idx u8 | pairwise u8 | has_peer u8 | default_mgmt u8
+/// | cipher u32 | peer[6] | key_len u8 | seq_len u8 | key | seq`.
+pub fn encode_add_key(key: &crate::KeyParams) -> Result<Vec<u8>, i32> {
+    if key.key.len() > 32 || key.seq.len() > 16 {
+        return Err(22); // nl80211_parse_key: WLAN_MAX_KEY_LEN / seq <= 16
+    }
+    let mut out = Vec::with_capacity(16 + key.key.len() + key.seq.len());
+    out.push(key.idx);
+    out.push(u8::from(key.pairwise));
+    out.push(u8::from(key.peer.is_some()));
+    out.push(u8::from(key.default_mgmt));
+    out.extend_from_slice(&key.cipher.to_le_bytes());
+    out.extend_from_slice(&key.peer.unwrap_or([0; 6]));
+    out.push(key.key.len() as u8);
+    out.push(key.seq.len() as u8);
+    out.extend_from_slice(&key.key);
+    out.extend_from_slice(&key.seq);
+    Ok(out)
+}
+
 /// Encode `DISCONNECT`: `reason u16 | reserved u16`.
 fn encode_disconnect(reason: u16) -> [u8; 4] {
     let mut out = [0u8; 4];
@@ -1110,8 +1332,23 @@ fn validate(opcode: u32, request: &[u8]) -> Result<(), i32> {
         OP_SCAN_DONE => decode_scan_done(request).map(|_| ()),
         OP_CONNECT_RESULT => decode_connect_result(request).map(|_| ()),
         OP_DISCONNECTED => decode_disconnected(request).map(|_| ()),
+        OP_CONTROL_PORT_RX => decode_control_port_rx(request).map(|_| ()),
         _ => Err(-95),
     }
+}
+
+/// A decoded `CONTROL_PORT_RX`: `(src, proto, unencrypted, pdu)`.
+type ControlPortRx<'a> = ([u8; 6], u16, bool, &'a [u8]);
+
+/// Decode `CONTROL_PORT_RX`.
+fn decode_control_port_rx(request: &[u8]) -> Result<ControlPortRx<'_>, i32> {
+    if request.len() < 10 || request[8] > 1 || request[9] != 0 {
+        return Err(-22);
+    }
+    let mut src = [0u8; 6];
+    src.copy_from_slice(&request[..6]);
+    let proto = u16::from_be_bytes([request[6], request[7]]);
+    Ok((src, proto, request[8] == 1, &request[10..]))
 }
 
 /// Mint a stable wiphy id.
@@ -1138,6 +1375,15 @@ fn execute(session: &Arc<Session>, opcode: u32, request: &[u8]) -> Result<Vec<u8
         OP_DISCONNECTED => {
             let (reason, local) = decode_disconnected(request)?;
             shell.report_disconnect(reason, local);
+        }
+        OP_CONTROL_PORT_RX => {
+            if shell.flags & FLAG_EXTERNAL_SME == 0 {
+                return Err(-95);
+            }
+            let (src, proto, unencrypted, pdu) = decode_control_port_rx(request)?;
+            if !crate::nl80211::rx_control_port(&shell.name, src, proto, pdu, unencrypted) {
+                return Err(-19);
+            }
         }
         _ => return Err(-95),
     }

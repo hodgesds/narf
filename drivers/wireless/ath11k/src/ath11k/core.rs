@@ -141,6 +141,8 @@ const ENOBUFS: i32 = 105;
 const EINVAL: i32 = 22;
 const EOPNOTSUPP: i32 = 95;
 const ENODEV: i32 = 19;
+/// `ath11k_wmi_connect`'s literal `return -1`.
+const EPERM: i32 = 1;
 
 /// Service slice for every wait (the CE wait returns early on an IRQ).
 pub const CORE_SLICE_MS: u64 = 25;
@@ -169,6 +171,9 @@ pub trait Hif {
     /// `ath11k_ce_per_engine_service` on every CE
     /// (`ath11k_htc_wait_target`'s fallback).
     fn poll_all(&mut self);
+    /// `ath11k_ce_poll_send_completed(ab, pipe)`: reap a `CE_ATTR_DIS_INTR`
+    /// source pipe (a no-op on an interrupt-driven one).
+    fn poll_send_completed(&mut self, pipe: u8);
     /// Wait up to `ms` for a CE interrupt, then service the CEs.
     fn wait(&mut self, ms: u32) -> impl Future<Output = ()>;
     /// Monotonic milliseconds.
@@ -179,8 +184,10 @@ pub trait Hif {
 /// ([`QmiFw::service`]), in Linux's terms.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FwNotice {
-    /// `ath11k_mhi_op_status_cb` queued `reset_work` (MHI_CB_EE_RDDM, or
-    /// MHI_CB_SYS_ERROR, spec §8): `ath11k_core_reset`.
+    /// `ath11k_mhi_op_status_cb` queued `reset_work` (MHI_CB_EE_RDDM):
+    /// `ath11k_core_reset`. `Reset(SysError)` is NARF's stand-in for the MHI
+    /// core's own SYS_ERR recovery on a controller without an RDDM image
+    /// (`MhiController::sys_err_handler`).
     Reset(MhiNotify),
     /// `ATH11K_QMI_EVENT_SERVER_EXIT`: CRASH_FLUSH + RECOVERY and
     /// `ath11k_core_pre_reconfigure_recovery`; the firmware announces
@@ -315,6 +322,13 @@ pub trait QmiFw {
     ) -> impl Future<Output = Result<(), WlfwError>> + Send {
         async { Err(WlfwError::new(wlfw::step::UNSUPPORTED, 1, EOPNOTSUPP)) }
     }
+    /// The firmware half of a non-WoW system resume:
+    /// `ath11k_core_resume_early` → `ath11k_hif_power_up` only (the
+    /// power-down ran in `ath11k_core_suspend_late`), then the QMI event work
+    /// as in [`Self::recover`]. The default is the full power-cycle recovery.
+    fn resume_power_up(&mut self) -> impl Future<Output = Result<(), WlfwError>> + Send {
+        self.recover(true)
+    }
 }
 
 impl<P, F, A> QmiFw for wlfw::Wlfw<P, F, A>
@@ -413,6 +427,16 @@ where
         }
         self.run_to_fw_restart().await
     }
+    async fn resume_power_up(&mut self) -> Result<(), WlfwError> {
+        self.client
+            .pipe
+            .power_up()
+            .await
+            .map_err(|e| WlfwError::new(e.step, e.detail, e.errno))?;
+        // qcom_mhi_qrtr_probe on the new MHI device.
+        self.endpoint_reset();
+        self.run_to_fw_restart().await
+    }
 }
 
 /// The DP phase's insertion points in Linux's order. Every default is a
@@ -466,8 +490,9 @@ pub struct CoreConfig {
     pub single_pdev_only: bool,
     pub num_rxdma_per_pdev: u32,
     pub max_radios: u8,
-    /// NARF's requested vdev resources (currently limited to three).
-    /// Local Linux's WCN6855-family hardware profile uses four.
+    /// `hw_params.num_vdevs`: the vdev count requested in
+    /// `wmi_resource_config` (`ath11k_init_wmi_config_qca6390` /
+    /// `_ipq8074`) and the size of the host's vdev slot space.
     pub num_vdevs: u32,
     /// `hw_params.num_peers` (the multi-pdev WMI resource config).
     pub num_peers: u32,
@@ -485,7 +510,12 @@ pub struct CoreConfig {
 impl CoreConfig {
     /// `ath11k_hw_params[]` for the parts the core supports:
     /// QCA6390 and WCN6855-layout families share Linux's single-pdev,
-    /// two-RXDMA, four-vdev resource configuration and HTC service map.
+    /// two-RXDMA resource configuration and HTC service map, with
+    /// `num_vdevs = 2 + 1` (core.c: "qca6390 hw2.0", "wcn6855 hw2.0",
+    /// "wcn6855 hw2.1", "qca2066 hw2.1", "qca6698aq hw2.1"; set by
+    /// f019f4dff2e4 "support 2 station interfaces", which also made
+    /// `ath11k_init_wmi_config_qca6390` send `hw_params.num_vdevs`
+    /// instead of its old literal 4).
     /// QCN9074 still requires its independent HAL/DP/core profile.
     pub fn for_hw(params: &HwParams) -> Option<Self> {
         match params.hw_rev {
@@ -500,7 +530,7 @@ impl CoreConfig {
                 single_pdev_only: true,
                 num_rxdma_per_pdev: 2,
                 max_radios: 3,
-                num_vdevs: 4,
+                num_vdevs: 2 + 1,
                 num_peers: 512,
                 svc_to_ce_map: &htc::TARGET_SERVICE_TO_CE_MAP_WLAN_QCA6390,
                 htc_wait_ms: 1000,
@@ -645,8 +675,17 @@ pub struct Ath11kCore<H: Hif, Q: QmiFw> {
     pub ready: Option<Ready>,
     /// `ab->mac_addr`.
     pub mac_addr: Option<[u8; 6]>,
-    /// Latest REG_CHAN_LIST_CC[_EXT] (`ab->default_regd` source).
+    /// The REG_CHAN_LIST_CC[_EXT] event Linux builds `ab->default_regd`
+    /// from: the first one `ath11k_reg_handle_chan_list` accepts
+    /// ([`super::mac_reg::is_default_regd_source`]). Failed-status and
+    /// per-phy duplicate events never replace it; every event is still
+    /// queued for the MAC.
     pub reg_info: Option<Box<RegInfo>>,
+    /// `ab->new_alpha2` as `ath11k_mac_register` reads it: the SMBIOS
+    /// type-0xF8 country (`ath11k_core_check_cc_code_bdfext`, core.c:
+    /// 1407-1424; ISO code, or "00" for world-wide). Set by
+    /// [`pci_start`]; the 11d-learned code lives in the MAC (`ar->alpha2`).
+    pub new_alpha2: Option<[u8; 2]>,
     /// `seen::*`.
     pub seen: u32,
     service_ready_done: bool,
@@ -736,6 +775,7 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
             ready: None,
             mac_addr: None,
             reg_info: None,
+            new_alpha2: None,
             seen: 0,
             service_ready_done: false,
             unified_ready_done: false,
@@ -805,15 +845,24 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
             // `ath11k_wow_wakeup` completion.
             HtcRxKind::WakeupFromSuspend => {}
             HtcRxKind::Deliver { eid, range } => {
-                if self.wmi_ep.map(|e| e.eid) == Some(eid)
-                    || self.wmi_pdev_eps.iter().any(|e| e.eid == eid)
-                {
+                let wmi = self
+                    .wmi_ep
+                    .filter(|e| e.eid == eid)
+                    .or_else(|| self.wmi_pdev_eps.iter().copied().find(|e| e.eid == eid));
+                let ul_pipe = if let Some(ep) = wmi {
                     self.wmi_rx(&buf[range]);
-                } else if self.htt_ep.map(|e| e.eid) == Some(eid) {
+                    ep.ul_pipe
+                } else if let Some(ep) = self.htt_ep.filter(|e| e.eid == eid) {
                     self.push_htt(buf[range].to_vec());
+                    ep.ul_pipe
                 } else {
                     self.stats.rx_unrouted += 1;
-                }
+                    return;
+                };
+                // "poll tx completion for interrupt disabled CE's"
+                // (htc.c:407-410), after `ep_rx_complete`: for HTT that
+                // reaps CE4, which raises no interrupt of its own.
+                self.hif.poll_send_completed(ul_pipe);
             }
             HtcRxKind::UnsolicitedControl(id) => {
                 self.stats.htc_unsolicited += 1;
@@ -861,24 +910,36 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
         };
         self.stats.wmi_events += 1;
         match id {
-            wmi::WMI_SERVICE_READY_EVENTID => match wmi::decode_service_ready(p) {
-                Ok(sr) => {
-                    if let Some(c) = sr.caps {
-                        self.target_caps = c;
-                    }
+            wmi::WMI_SERVICE_READY_EVENTID => {
+                // `ath11k_service_ready_event`: what the TLV walk stored
+                // before a failure (target caps, the bitmap) stays, the
+                // failure is only warned about, and bring-up goes on: the
+                // `service_ready` completion belongs to SERVICE_READY_EXT /
+                // EXT2.
+                let (sr, result) = wmi::decode_service_ready_partial(p);
+                if let Some(c) = sr.caps {
+                    self.target_caps = c;
                     self.fw_build_vers = sr.fw_build_vers;
-                    // ath11k_wmi_service_bitmap_copy: set_bit into svc_map.
+                }
+                // ath11k_wmi_service_bitmap_copy: set_bit into svc_map.
+                if sr.bitmap_seen {
                     for s in 0..wmi::WMI_MAX_SERVICE {
                         if sr.svc_map.test(s) {
                             self.svc_map.set(s);
                         }
                     }
-                    self.seen |= seen::SERVICE_READY;
                 }
-                // NARF-stricter: Linux warns and goes on without the
-                // caps / bitmap.
-                Err(e) => self.fail_decode(wmi_decode_error(id, e)),
-            },
+                match result {
+                    Ok(()) => self.seen |= seen::SERVICE_READY,
+                    Err(e) => {
+                        self.stats.wmi_bad_events += 1;
+                        log(format_args!(
+                            "wmi: failed to parse service ready tlv: {:?}",
+                            e
+                        ));
+                    }
+                }
+            }
             wmi::WMI_SERVICE_AVAILABLE_EVENTID => {
                 // Linux warns on a parse error; segments already
                 // applied stay applied.
@@ -914,18 +975,20 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
                     Err(e) => self.fail_decode(wmi_decode_error(id, e)),
                 }
             }
-            wmi::WMI_SERVICE_READY_EXT2_EVENTID => match wmi::decode_service_ready_ext2(p) {
-                Ok(caps) => {
-                    // ath11k_wmi_tlv_dma_ring_caps: "Already processed,
-                    // so ignoring dma ring caps".
-                    if self.dma_ring_caps.is_empty() {
-                        self.dma_ring_caps = caps;
+            wmi::WMI_SERVICE_READY_EXT2_EVENTID => {
+                match wmi::decode_service_ready_ext2_for(p, !self.dma_ring_caps.is_empty()) {
+                    Ok(caps) => {
+                        // ath11k_wmi_tlv_dma_ring_caps: "Already processed,
+                        // so ignoring dma ring caps".
+                        if self.dma_ring_caps.is_empty() {
+                            self.dma_ring_caps = caps;
+                        }
+                        self.seen |= seen::SERVICE_READY_EXT2;
+                        self.service_ready_done = true;
                     }
-                    self.seen |= seen::SERVICE_READY_EXT2;
-                    self.service_ready_done = true;
+                    Err(e) => self.fail_decode(wmi_decode_error(id, e)),
                 }
-                Err(e) => self.fail_decode(wmi_decode_error(id, e)),
-            },
+            }
             wmi::WMI_READY_EVENTID => match wmi::decode_ready(p) {
                 Ok(r) => {
                     self.mac_addr = Some(r.mac_addr);
@@ -947,7 +1010,23 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
                 };
                 match r {
                     Ok(info) => {
-                        self.reg_info = Some(Box::new(info));
+                        // `ath11k_reg_chan_list_event` → `_handle_chan_list`
+                        // per event (wmi.c:7242-7275): a failed-status event
+                        // changes nothing (reg.c:886-892, the firmware keeps
+                        // its regd), WCN6855's phy-1 copy is dropped
+                        // (reg.c:908-920, 84eee3c845d3), and only the first
+                        // accepted event becomes `default_regd`
+                        // (reg.c:966-980). Later accepted events are
+                        // `new_regd` updates the MAC takes from the queue.
+                        if self.reg_info.is_none()
+                            && super::mac_reg::is_default_regd_source(
+                                &info,
+                                self.num_radios(),
+                                self.cfg.num_rxdma_per_pdev,
+                            )
+                        {
+                            self.reg_info = Some(Box::new(info));
+                        }
                         self.seen |= seen::REG_CHAN_LIST;
                     }
                     Err(e) => {
@@ -957,9 +1036,15 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
                 }
                 self.push_event(id, frame);
             }
+            // `ath11k_wmi_event_wow_wakeup_host`: a TLV parse failure is a
+            // warning with no completion (the resume waiter times out), not
+            // a fatal transport error.
             wmi::WMI_WOW_WAKEUP_HOST_EVENTID => match wmi::decode_wow_wakeup(p) {
                 Ok(wakeup) => self.wow_wakeup = Some(wakeup),
-                Err(e) => self.fail_decode(wmi_decode_error(id, e)),
+                Err(e) => {
+                    self.stats.wmi_bad_events += 1;
+                    log(format_args!("wmi: failed to parse wmi wow tlv: {:?}", e));
+                }
             },
             _ => self.push_event(id, frame),
         }
@@ -1080,10 +1165,14 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
         Ok(())
     }
 
-    /// `ath11k_wmi_connect` → `ath11k_connect_pdev_htc_service` per WMI
-    /// endpoint. NARF-stricter: Linux only warns when a WMI connect
-    /// fails (and then times out waiting for service ready); here it
-    /// fails with its own step.
+    /// `ath11k_wmi_connect` (wmi.c:9071-9084) →
+    /// `ath11k_connect_pdev_htc_service` per WMI endpoint. `wmi_ep_count >
+    /// max_radios` fails with Linux's literal `-1` (`-EPERM`).
+    /// NARF-stricter: Linux only warns when an endpoint's connect fails
+    /// and goes on (on WCN6855's single endpoint it then times out waiting
+    /// for service ready); here it fails with its own step. Following Linux
+    /// needs `wmi_pdev_eps` to keep a hole per failed pdev, so a later
+    /// pdev's index does not shift.
     pub async fn wmi_connect(&mut self) -> Result<(), TransportError> {
         const SVC: [u16; 3] = [
             svc_id::WMI_CONTROL,
@@ -1092,7 +1181,7 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
         ];
         let n = self.htc.cfg.wmi_ep_count;
         if n > self.cfg.max_radios {
-            return Err(TransportError::new(step::WMI_CONNECT, n as u32, EINVAL));
+            return Err(TransportError::new(step::WMI_CONNECT, n as u32, EPERM));
         }
         for &s in SVC.iter().take(n as usize) {
             let c = self
@@ -1515,7 +1604,8 @@ pub struct CeHif<Io: ChipIo, Irq: CeIrq> {
     pub ce: Ce,
     pub io: Io,
     pub irq: Irq,
-    /// Runs first in `start` (`ath11k_pci_start`: ASPM restore).
+    /// Runs first in `start` (`ath11k_pci_start`: ASPM restore, then
+    /// `ATH11K_FLAG_DEVICE_INIT_DONE`).
     pub on_start: fn(),
     pub clock: fn() -> u64,
 }
@@ -1549,6 +1639,9 @@ impl<Io: ChipIo, Irq: CeIrq> Hif for CeHif<Io, Irq> {
         for i in 0..self.ce.ce_count() as u32 {
             self.ce.per_engine_service(&self.io, i);
         }
+    }
+    fn poll_send_completed(&mut self, pipe: u8) {
+        self.ce.poll_send_completed(pipe as u32);
     }
     async fn wait(&mut self, ms: u32) {
         self.ce.wait_and_service(&self.io, &self.irq, ms).await;
@@ -1624,8 +1717,9 @@ pub fn core_failure() -> Option<TransportError> {
 /// The PCI side of `ath11k_core_qmi_firmware_ready`, run by the MHI task
 /// after FW_READY: the probe-time CE setup Linux does in
 /// `ath11k_pci_probe` (`ath11k_hal_srng_init`, `ath11k_ce_alloc_pipes`,
-/// `ath11k_pcic_config_irq`), then the core bring-up.
-pub async fn pci_start(w: super::pci::Wlfw) {
+/// `ath11k_pcic_config_irq`), then the core bring-up. `smbios_alpha2` is
+/// the country `ath11k_core_check_smbios` found (`ab->new_alpha2`).
+pub async fn pci_start(w: super::pci::Wlfw, smbios_alpha2: Option<[u8; 2]>) {
     let dev = super::pci::with_controller(|d| {
         (
             d.params,
@@ -1676,7 +1770,7 @@ pub async fn pci_start(w: super::pci::Wlfw) {
         ce,
         io: Bar0(mmio),
         irq: MsiCeIrq,
-        on_start: super::pci::aspm_restore,
+        on_start: super::pci::hif_start,
         clock: ce::monotonic_ms,
     };
     let mut core = match Ath11kCore::new(hif, w, cfg) {
@@ -1687,6 +1781,7 @@ pub async fn pci_start(w: super::pci::Wlfw) {
             return;
         }
     };
+    core.new_alpha2 = smbios_alpha2;
     let mut hooks = super::runtime::DpHooks::new(
         super::dp_ring::DpHwParams::for_rev(params.hw_rev),
         params.hw_rev as u32,
