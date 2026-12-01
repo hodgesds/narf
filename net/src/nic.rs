@@ -4109,4 +4109,191 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/ethtool", smoke_ethtool_per_op_gets_and_set_channels);
+
+    /// The netlink set paths' `mod` logic: LINKMODES_SET
+    /// (`ethnl_update_linkmodes` + `ethnl_auto_linkmodes`), DEBUG_SET,
+    /// PRIVFLAGS_SET and WOL_SET (`ethnl_set_wol` with SOPASS).
+    #[derive(Debug)]
+    struct NlSets {
+        ks: IrqSafeSpinLock<LinkKsettings>,
+        msglevel: IrqSafeSpinLock<u32>,
+        pflags: IrqSafeSpinLock<u32>,
+        wol: IrqSafeSpinLock<WolInfo>,
+        links: IrqSafeSpinLock<Vec<LinkKsettingsSet>>,
+        calls: IrqSafeSpinLock<Vec<&'static str>>,
+    }
+    impl crate::iface::DeviceControl for NlSets {
+        fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
+            Ok(())
+        }
+        fn nic(&self) -> Option<&dyn NicControl> {
+            Some(self)
+        }
+    }
+    impl NicControl for NlSets {
+        fn link_ksettings(&self) -> Result<LinkKsettings> {
+            Ok(*self.ks.lock())
+        }
+        fn set_link_ksettings(&self, ks: &LinkKsettingsSet) -> Result<()> {
+            let mut cur = self.ks.lock();
+            cur.advertising = ks.advertising;
+            cur.autoneg = ks.autoneg != 0;
+            cur.speed_mbps = Some(ks.speed);
+            cur.full_duplex = Some(ks.duplex == DUPLEX_FULL);
+            self.links.lock().push(*ks);
+            Ok(())
+        }
+        fn msglevel(&self) -> Result<u32> {
+            Ok(*self.msglevel.lock())
+        }
+        fn set_msglevel(&self, v: u32) -> Result<()> {
+            *self.msglevel.lock() = v;
+            self.calls.lock().push("set_msglevel");
+            Ok(())
+        }
+        fn priv_flags(&self) -> Result<u32> {
+            Ok(*self.pflags.lock())
+        }
+        fn set_priv_flags(&self, v: u32) -> Result<()> {
+            *self.pflags.lock() = v;
+            self.calls.lock().push("set_priv_flags");
+            Ok(())
+        }
+        fn priv_flag_names(&self) -> &'static [&'static str] {
+            &["first", "second"]
+        }
+        fn wol(&self) -> Result<WolInfo> {
+            Ok(*self.wol.lock())
+        }
+        fn set_wol(&self, wol: WolInfo) -> Result<()> {
+            *self.wol.lock() = wol;
+            self.calls.lock().push("set_wol");
+            Ok(())
+        }
+    }
+    fn smoke_ethtool_netlink_sets_mod_and_auto_linkmodes() -> TestResult {
+        let name = Interface(crate::iface::register("nl-set%d", [2, 9, 9, 9, 7, 5], send));
+        // 10/100/1000 half + full, 2500baseT, Autoneg, TP; advertising all
+        // of it, autoneg on, 1000 full.
+        let speeds: u128 = 0x3f | (1 << 47);
+        let specials: u128 = (1 << ETHTOOL_LINK_MODE_AUTONEG) | (1 << ETHTOOL_LINK_MODE_TP);
+        let m = Arc::new(NlSets {
+            ks: IrqSafeSpinLock::new(LinkKsettings {
+                supported: speeds | specials,
+                advertising: speeds | specials,
+                autoneg: true,
+                speed_mbps: Some(1000),
+                full_duplex: Some(true),
+                ..LinkKsettings::default()
+            }),
+            msglevel: IrqSafeSpinLock::new(0x5),
+            pflags: IrqSafeSpinLock::new(0x1),
+            wol: IrqSafeSpinLock::new(WolInfo {
+                supported: 0x20,
+                wolopts: 0x20,
+                sopass: [0; 6],
+            }),
+            links: IrqSafeSpinLock::new(Vec::new()),
+            calls: IrqSafeSpinLock::new(Vec::new()),
+        });
+        crate::iface::set_device_control(&name.0, m.clone());
+        let nl = |cmd: u8, attrs: &[(u16, &[u8])]| {
+            let mut r = eth_request(&name.0);
+            for (k, p) in attrs {
+                nla(&mut r, *k, p);
+            }
+            crate::ethtool::handle_genl(cmd, &r, false, eth_context(true, 0)).map(|_| ())
+        };
+        let links = || core::mem::take(&mut *m.links.lock());
+        let calls = || core::mem::take(&mut *m.calls.lock());
+        let speed = 1000u32.to_ne_bytes();
+        // SPEED 1000 alone: advertise the supported 1000 modes (half and
+        // full), keep Autoneg / TP.
+        if nl(5, &[(5, &speed)]).is_err()
+            || links().iter().map(|l| l.advertising).collect::<Vec<_>>()
+                != [(1 << 4) | (1 << 5) | specials]
+        {
+            return TestResult::Fail("ethnl_auto_linkmodes for SPEED wrong");
+        }
+        // SPEED + DUPLEX full: 1000baseT/Full only. Repeating it changes
+        // nothing: no set_link_ksettings.
+        if nl(5, &[(5, &speed), (6, &[DUPLEX_FULL])]).is_err()
+            || links().iter().map(|l| l.advertising).collect::<Vec<_>>()
+                != [(1 << 5) | specials]
+            || nl(5, &[(5, &speed), (6, &[DUPLEX_FULL])]).is_err()
+            || !links().is_empty()
+        {
+            return TestResult::Fail("ethnl_auto_linkmodes for SPEED + DUPLEX wrong");
+        }
+        // LANES 1 (autoneg on): every 1-lane BASE-T mode, all speeds; it
+        // always counts as a change.
+        if nl(5, &[(9, &1u32.to_ne_bytes())]).is_err()
+            || links().iter().map(|l| l.advertising).collect::<Vec<_>>()
+                != [speeds | specials]
+        {
+            return TestResult::Fail("ethnl_auto_linkmodes for LANES wrong");
+        }
+        // LANES checks, MASTER_SLAVE_CFG (unsupported device), then an
+        // autoneg-off SPEED (no auto) with an autoneg value the driver
+        // decides on.
+        if nl(5, &[(9, &3u32.to_ne_bytes())]) != Err(22)
+            || nl(5, &[(9, &16u32.to_ne_bytes())]) != Err(34)
+            || nl(5, &[(7, &[9])]) != Err(95)
+            || nl(5, &[(7, &[2])]) != Err(95)
+            || nl(5, &[(2, &[0]), (9, &2u32.to_ne_bytes())]) != Err(95)
+            || !links().is_empty()
+        {
+            return TestResult::Fail("LINKMODES_SET checks wrong");
+        }
+        let hundred = 100u32.to_ne_bytes();
+        let l = (nl(5, &[(2, &[0]), (5, &hundred)]), links());
+        if l.0.is_err()
+            || l.1.len() != 1
+            || l.1[0].autoneg != 0
+            || l.1[0].speed != 100
+            || l.1[0].advertising != speeds | specials
+            || nl(5, &[(2, &[2])]).is_err()
+            || links().first().map(|l| l.autoneg) != Some(2)
+        {
+            return TestResult::Fail("autoneg-off / raw autoneg LINKMODES_SET wrong");
+        }
+        // DEBUG_SET / PRIVFLAGS_SET: an unchanged mask makes no call.
+        let bits = |value: u32, mask: u32, n: u32| {
+            let mut b = Vec::new();
+            nla(&mut b, 2, &n.to_ne_bytes());
+            nla(&mut b, 4, &value.to_ne_bytes());
+            nla(&mut b, 5, &mask.to_ne_bytes());
+            b
+        };
+        if nl(8, &[(0x8002, &bits(0x5, 0x5, 15))]).is_err()
+            || !calls().is_empty()
+            || nl(8, &[(0x8002, &bits(0x0, 0x1, 15))]).is_err()
+            || calls() != ["set_msglevel"]
+            || *m.msglevel.lock() != 0x4
+            || nl(14, &[(0x8002, &bits(0x1, 0x1, 2))]).is_err()
+            || !calls().is_empty()
+            || nl(14, &[(0x8002, &bits(0x2, 0x3, 2))]).is_err()
+            || calls() != ["set_priv_flags"]
+            || *m.pflags.lock() != 0x2
+        {
+            return TestResult::Fail("DEBUG_SET / PRIVFLAGS_SET !mod wrong");
+        }
+        // WOL_SET: SOPASS needs WAKE_MAGICSECURE in supported; an
+        // unchanged one makes no call.
+        let pass = [1u8, 2, 3, 4, 5, 6];
+        if nl(10, &[(3, &pass)]) != Err(22) || !calls().is_empty() {
+            return TestResult::Fail("WOL_SET SOPASS without magicsecure accepted");
+        }
+        m.wol.lock().supported = 0x60;
+        if nl(10, &[(3, &pass)]).is_err()
+            || calls() != ["set_wol"]
+            || m.wol.lock().sopass != pass
+            || nl(10, &[(3, &pass)]).is_err()
+            || !calls().is_empty()
+        {
+            return TestResult::Fail("WOL_SET SOPASS did not follow ethnl_set_wol");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ethtool", smoke_ethtool_netlink_sets_mod_and_auto_linkmodes);
 }

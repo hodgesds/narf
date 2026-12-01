@@ -105,6 +105,16 @@ on interfaces whose driver has already opted into the poll-completion flush
 contract. Unsupported features remain unavailable; SG/software GSO are not
 invented from the hardware TSO capability.
 
+Netlink sets follow the `ethnl_set_*` `mod` logic: DEBUG_SET, PRIVFLAGS_SET and
+WOL_SET (with SOPASS, which needs `WAKE_MAGICSECURE` in `supported`) make no
+driver call for an unchanged value; LINKMODES_SET takes AUTONEG / OURS / SPEED /
+DUPLEX (raw u8 values) / MASTER_SLAVE_CFG (an invalid value or, since NARF
+devices report MASTER_SLAVE_CFG_UNSUPPORTED, any value is -EOPNOTSUPP) / LANES
+(1..8 else -ERANGE, a power of two else -EINVAL, -EOPNOTSUPP with autoneg off),
+and with autoneg on and SPEED / DUPLEX / LANES but no OURS it advertises exactly
+the supported modes matching them (`ethnl_auto_linkmodes` over Linux's
+`link_mode_params`). LANES is not passed to `set_link_ksettings`.
+
 Generic Netlink supports string sets, link information/modes/state, debug, WOL,
 features, private flags, rings, channels, coalescing, pause, EEE and timestamp
 information, plus MAC Merge (Linux command IDs 42/43, reply 42). Compact and

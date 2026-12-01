@@ -318,6 +318,87 @@ pub(super) fn global_strings(id: u32) -> Option<&'static [&'static str]> {
         _ => return None,
     })
 }
+const SPEED_UNKNOWN: u32 = u32::MAX;
+const DUPLEX_HALF: u8 = nic::DUPLEX_HALF;
+const DUPLEX_FULL: u8 = nic::DUPLEX_FULL;
+const DUPLEX_UNKNOWN: u8 = nic::DUPLEX_UNKNOWN;
+/// Linux `link_mode_params[]` (net/ethtool/common.c): `(speed, lanes,
+/// duplex)` per `ETHTOOL_LINK_MODE_*_BIT`; the special modes (Autoneg,
+/// TP, Pause, FEC_* ...) have `SPEED_UNKNOWN`, except 10000baseR_FEC.
+#[rustfmt::skip]
+const LINK_MODE_PARAMS: [(u32, u8, u8); nic::ETHTOOL_LINK_MODE_MASK_NBITS as usize] = [
+    (10, 1, DUPLEX_HALF), (10, 1, DUPLEX_FULL), (100, 1, DUPLEX_HALF),
+    (100, 1, DUPLEX_FULL), (1000, 1, DUPLEX_HALF), (1000, 1, DUPLEX_FULL),
+    (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN),
+    (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN),
+    (10000, 1, DUPLEX_FULL), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN),
+    (2500, 1, DUPLEX_FULL), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (1000, 1, DUPLEX_FULL),
+    (10000, 4, DUPLEX_FULL), (10000, 1, DUPLEX_FULL), (10000, 1, DUPLEX_FULL),
+    (20000, 2, DUPLEX_FULL), (20000, 2, DUPLEX_FULL), (40000, 4, DUPLEX_FULL),
+    (40000, 4, DUPLEX_FULL), (40000, 4, DUPLEX_FULL), (40000, 4, DUPLEX_FULL),
+    (56000, 4, DUPLEX_FULL), (56000, 4, DUPLEX_FULL), (56000, 4, DUPLEX_FULL),
+    (56000, 4, DUPLEX_FULL), (25000, 1, DUPLEX_FULL), (25000, 1, DUPLEX_FULL),
+    (25000, 1, DUPLEX_FULL), (50000, 2, DUPLEX_FULL), (50000, 2, DUPLEX_FULL),
+    (100000, 4, DUPLEX_FULL), (100000, 4, DUPLEX_FULL), (100000, 4, DUPLEX_FULL),
+    (100000, 4, DUPLEX_FULL), (50000, 2, DUPLEX_FULL), (1000, 1, DUPLEX_FULL),
+    (10000, 1, DUPLEX_FULL), (10000, 1, DUPLEX_FULL), (10000, 1, DUPLEX_FULL),
+    (10000, 1, DUPLEX_FULL), (10000, 1, DUPLEX_FULL), (2500, 1, DUPLEX_FULL),
+    (5000, 1, DUPLEX_FULL), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN),
+    (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN), (50000, 1, DUPLEX_FULL), (50000, 1, DUPLEX_FULL),
+    (50000, 1, DUPLEX_FULL), (50000, 1, DUPLEX_FULL), (50000, 1, DUPLEX_FULL),
+    (100000, 2, DUPLEX_FULL), (100000, 2, DUPLEX_FULL), (100000, 2, DUPLEX_FULL),
+    (100000, 2, DUPLEX_FULL), (100000, 2, DUPLEX_FULL), (200000, 4, DUPLEX_FULL),
+    (200000, 4, DUPLEX_FULL), (200000, 4, DUPLEX_FULL), (200000, 4, DUPLEX_FULL),
+    (200000, 4, DUPLEX_FULL), (100, 1, DUPLEX_FULL), (1000, 1, DUPLEX_FULL),
+    (400000, 8, DUPLEX_FULL), (400000, 8, DUPLEX_FULL), (400000, 8, DUPLEX_FULL),
+    (400000, 8, DUPLEX_FULL), (400000, 8, DUPLEX_FULL), (SPEED_UNKNOWN, 0, DUPLEX_UNKNOWN),
+    (100000, 1, DUPLEX_FULL), (100000, 1, DUPLEX_FULL), (100000, 1, DUPLEX_FULL),
+    (100000, 1, DUPLEX_FULL), (100000, 1, DUPLEX_FULL), (200000, 2, DUPLEX_FULL),
+    (200000, 2, DUPLEX_FULL), (200000, 2, DUPLEX_FULL), (200000, 2, DUPLEX_FULL),
+    (200000, 2, DUPLEX_FULL), (400000, 4, DUPLEX_FULL), (400000, 4, DUPLEX_FULL),
+    (400000, 4, DUPLEX_FULL), (400000, 4, DUPLEX_FULL), (400000, 4, DUPLEX_FULL),
+    (100, 1, DUPLEX_HALF), (100, 1, DUPLEX_FULL), (10, 1, DUPLEX_FULL),
+    (800000, 8, DUPLEX_FULL), (800000, 8, DUPLEX_FULL), (800000, 8, DUPLEX_FULL),
+    (800000, 8, DUPLEX_FULL), (800000, 8, DUPLEX_FULL), (800000, 8, DUPLEX_FULL),
+    (10, 1, DUPLEX_FULL), (10, 1, DUPLEX_HALF), (10, 1, DUPLEX_HALF),
+    (10, 1, DUPLEX_FULL), (200000, 1, DUPLEX_FULL), (200000, 1, DUPLEX_FULL),
+    (200000, 1, DUPLEX_FULL), (200000, 1, DUPLEX_FULL), (200000, 1, DUPLEX_FULL),
+    (200000, 1, DUPLEX_FULL), (400000, 2, DUPLEX_FULL), (400000, 2, DUPLEX_FULL),
+    (400000, 2, DUPLEX_FULL), (400000, 2, DUPLEX_FULL), (400000, 2, DUPLEX_FULL),
+    (400000, 2, DUPLEX_FULL), (800000, 4, DUPLEX_FULL), (800000, 4, DUPLEX_FULL),
+    (800000, 4, DUPLEX_FULL), (800000, 4, DUPLEX_FULL), (800000, 4, DUPLEX_FULL),
+    (800000, 4, DUPLEX_FULL), (1600000, 8, DUPLEX_FULL), (1600000, 8, DUPLEX_FULL),
+    (1600000, 8, DUPLEX_FULL), (1600000, 8, DUPLEX_FULL),
+];
+/// Linux `ethnl_auto_linkmodes`: with autoneg on and a requested speed /
+/// lanes / duplex but no explicit OURS bitset, advertise exactly the
+/// supported modes matching them (special modes untouched). Returns
+/// whether advertising changed.
+fn ethnl_auto_linkmodes(
+    advertising: &mut u128,
+    supported: u128,
+    speed: Option<u32>,
+    lanes: Option<u32>,
+    duplex: Option<u8>,
+) -> bool {
+    let old = *advertising;
+    for (i, &(mode_speed, mode_lanes, mode_duplex)) in LINK_MODE_PARAMS.iter().enumerate() {
+        if mode_speed == SPEED_UNKNOWN {
+            continue;
+        }
+        let bit = 1u128 << i;
+        if supported & bit != 0
+            && speed.is_none_or(|s| s == mode_speed)
+            && lanes.is_none_or(|l| l == u32::from(mode_lanes))
+            && duplex.is_none_or(|d| d == mode_duplex)
+        {
+            *advertising |= bit;
+        } else {
+            *advertising &= !bit;
+        }
+    }
+    *advertising != old
+}
 fn u32_value(p: &[u8]) -> Result<u32, i32> {
     Ok(u32::from_ne_bytes(p.try_into().map_err(|_| 22)?))
 }
@@ -587,8 +668,12 @@ pub(super) fn handle(
         }
         let valid = if set {
             match command {
-                5 => matches!(k, 2 | 3 | 5 | 6),
-                8 | 10 | 14 => k == 2,
+                // LINKMODES_SET: AUTONEG, OURS, SPEED, DUPLEX,
+                // MASTER_SLAVE_CFG, LANES (`ethnl_linkmodes_set_policy`).
+                5 => matches!(k, 2 | 3 | 5 | 6 | 7 | 9),
+                // WOL_SET also takes SOPASS (`ethnl_wol_set_policy`).
+                10 => k == 2 || k == 3,
+                8 | 14 => k == 2,
                 // COALESCE_SET: the policy covers every scalar; the
                 // driver's supported mask is applied per device.
                 20 => (2..=COALESCE_LAST_ATTR).contains(&k),
@@ -707,32 +792,78 @@ fn one(
                 push_nla(&mut out, 2, &[b[9]]);
             }
             4 | 5 => {
+                let u8_attr = |k: usize| -> Result<Option<u8>, i32> {
+                    attrs[k]
+                        .map(|p| if p.len() == 1 { Ok(p[0]) } else { Err(22) })
+                        .transpose()
+                };
+                let mut lanes = None;
+                if set {
+                    // `ethnl_check_linkmodes`: an invalid master/slave
+                    // value is -EOPNOTSUPP; LANES is `NLA_POLICY_RANGE(1,
+                    // 8)` (-ERANGE) and a power of two (-EINVAL).
+                    if u8_attr(7)?.is_some_and(|cfg| !(2..=5).contains(&cfg)) {
+                        return Err(95);
+                    }
+                    lanes = attrs[9].map(u32_value).transpose()?;
+                    if let Some(l) = lanes {
+                        if !(1..=8).contains(&l) {
+                            return Err(34);
+                        }
+                        if !l.is_power_of_two() {
+                            return Err(22);
+                        }
+                    }
+                }
                 let mut b = wire(name, 0x4c)?;
                 if set {
+                    // `ethnl_update_linkmodes`. The device reports
+                    // MASTER_SLAVE_CFG_UNSUPPORTED (NARF models no
+                    // master/slave): a MASTER_SLAVE_CFG is -EOPNOTSUPP.
+                    if attrs[7].is_some() {
+                        return Err(95);
+                    }
                     let current = b.clone();
-                    if let Some(p) = attrs[2] {
-                        if p.len() != 1 || p[0] > 1 {
-                            return Err(22);
-                        }
-                        b[11] = p[0];
+                    // NLA_U8: any value reaches the driver (it decides
+                    // what an autoneg of 2 or DUPLEX_UNKNOWN means).
+                    if let Some(v) = u8_attr(2)? {
+                        b[11] = v;
                     }
-                    if let Some(p) = attrs[5] {
-                        put(&mut b, 4, u32_value(p)?);
-                    }
-                    if let Some(p) = attrs[6] {
-                        if p.len() != 1 || p[0] > 1 {
-                            return Err(22);
-                        }
-                        b[8] = p[0];
-                    }
+                    let autoneg = b[11] != 0;
+                    // No NARF driver sets `cap_link_lanes_supported`:
+                    // LANES with autoneg off is -EOPNOTSUPP; with autoneg
+                    // on it changes `ksettings->lanes` (0 = not reported),
+                    // which `set_link_ksettings` does not carry.
+                    let lanes_mod = match lanes {
+                        Some(_) if !autoneg => return Err(95),
+                        Some(_) => true,
+                        None => false,
+                    };
                     if let Some(p) = attrs[3] {
                         let (v, m) = parse_bitset(p, global_strings(9).unwrap())?;
                         let old = link_mask_get(&b, LINK_ADVERTISING_AT);
                         link_mask_put(&mut b, LINK_ADVERTISING_AT, (old & !m) | (v & m));
                     }
+                    if let Some(p) = attrs[5] {
+                        put(&mut b, 4, u32_value(p)?);
+                    }
+                    if let Some(v) = u8_attr(6)? {
+                        b[8] = v;
+                    }
+                    if attrs[3].is_none() && autoneg {
+                        let speed = attrs[5].is_some().then(|| get(&b, 4));
+                        let duplex = attrs[6].is_some().then_some(b[8]);
+                        if speed.is_some() || lanes.is_some() || duplex.is_some() {
+                            let mut adv = link_mask_get(&b, LINK_ADVERTISING_AT);
+                            let supported = link_mask_get(&b, LINK_SUPPORTED_AT);
+                            if ethnl_auto_linkmodes(&mut adv, supported, speed, lanes, duplex) {
+                                link_mask_put(&mut b, LINK_ADVERTISING_AT, adv);
+                            }
+                        }
+                    }
                     // Linux `ethnl_set_linkmodes`: nothing changed
                     // (`!mod`), no `set_link_ksettings`.
-                    if b != current {
+                    if b != current || lanes_mod {
                         put(&mut b, 0, 0x4d);
                         execute(name, &mut b)?;
                     }
@@ -777,14 +908,48 @@ fn one(
                 let offset = if cmd == 5 { 8 } else { 4 };
                 let value = u128::from(get(&b, offset));
                 if set {
-                    let (v, m) = parse_bitset(attrs[2].ok_or(22)?, &names)?;
+                    // `ethnl_set_debug` / `ethnl_set_wol` /
+                    // `ethnl_set_privflags`: `ethnl_update_bitset32`, then
+                    // (WOL) the supported check and SOPASS, and no driver
+                    // call when nothing changed (`!mod`).
+                    let (v, m) = match attrs[2] {
+                        Some(p) => parse_bitset(p, &names)?,
+                        // WOL_SET may carry only SOPASS.
+                        None if command == 10 => (0, 0),
+                        None => return Err(22),
+                    };
                     let new = (value & !m) | (v & m);
                     if new > u128::from(u32::MAX) {
                         return Err(22);
                     }
+                    let mut changed = new != value;
                     put(&mut b, offset, new as u32);
-                    put(&mut b, 0, cmd + 1);
-                    execute(name, &mut b)?;
+                    if command == 10 {
+                        const WAKE_MAGICSECURE: u32 = 1 << 6;
+                        let supported = get(&b, 4);
+                        if new as u32 & !supported != 0 {
+                            return Err(22);
+                        }
+                        if let Some(p) = attrs[3] {
+                            // NLA_BINARY, `.len = SOPASS_MAX`.
+                            if p.len() > 6 {
+                                return Err(34);
+                            }
+                            if supported & WAKE_MAGICSECURE == 0 {
+                                return Err(22);
+                            }
+                            // `ethnl_update_binary`: a shorter attribute
+                            // updates its prefix.
+                            if b[12..12 + p.len()] != *p {
+                                b[12..12 + p.len()].copy_from_slice(p);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        put(&mut b, 0, cmd + 1);
+                        execute(name, &mut b)?;
+                    }
                 } else {
                     bitset(
                         &mut out,
