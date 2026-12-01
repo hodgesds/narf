@@ -796,6 +796,18 @@ pub fn pci_alloc_irq_vectors(p: &AqPciDev, min_vecs: u32, max_vecs: u32) -> AqRe
     Err(NicError::NoSpace)
 }
 
+/// `aq_pci_probe`'s vector request: the ring vectors (one per online
+/// CPU, up to `AQ_CFG_VECS_DEF` and the chip's MSI-X count) plus the PTP
+/// and the link-state (service) vectors.
+pub fn aq_pci_probe_numvecs(caps: &AqHwCaps, online_cpus: u32) -> u32 {
+    let mut numvecs = core::cmp::min(AQ_CFG_VECS_DEF, u32::from(caps.msix_irqs));
+    numvecs = core::cmp::min(numvecs, online_cpus);
+    // Request IRQ lines for PTP.
+    numvecs += AQ_HW_PTP_IRQS;
+    numvecs += AQ_HW_SERVICE_IRQS;
+    numvecs
+}
+
 /// `aq_pci_free_irq_vectors` (`pci_free_irq_vectors`): MSI-X / MSI off,
 /// INTx disabled again, every vector returned.
 pub fn aq_pci_free_irq_vectors(p: &AqPciDev) {
@@ -1066,13 +1078,8 @@ pub fn aq_pci_probe(
     let hw = AqHw::new(regs, board.caps);
     let pdev = AqPciDev::new(device, cap);
 
-    // The ring vectors (one per CPU, up to the chip's MSI-X count) plus
-    // the PTP and the link-state (service) vectors.
     let cpus = narf_lib::smp::online_count().max(1);
-    let mut numvecs = core::cmp::min(AQ_CFG_VECS_DEF, u32::from(board.caps.msix_irqs));
-    numvecs = core::cmp::min(numvecs, cpus);
-    numvecs += AQ_HW_PTP_IRQS;
-    numvecs += AQ_HW_SERVICE_IRQS;
+    let numvecs = aq_pci_probe_numvecs(board.caps, cpus);
     // Enable interrupts. NARF: when no type comes up (no MSI-X / MSI and
     // no routable INTx line) the probe continues with one notional
     // vector in the Linux polling mode instead of failing -ENOSPC.

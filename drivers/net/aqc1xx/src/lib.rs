@@ -60,6 +60,9 @@ mod ring;
 mod vec;
 
 #[cfg(feature = "builtin")]
+mod data_tests;
+
+#[cfg(feature = "builtin")]
 pub mod aqc100;
 
 #[cfg(feature = "builtin")]
