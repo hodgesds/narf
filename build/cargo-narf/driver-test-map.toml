@@ -68,10 +68,11 @@ tags = ["drivers/net/forcedeth"]
 path = "drivers/net/vmxnet3"
 tags = ["drivers/net/vmxnet3"]
 
-# The aqc1xx directory registers its tests as drivers/net/aqc113.
+# The aqc1xx directory registers its tests as drivers/net/aqc113 and
+# drivers/net/aqc100 (the hw_atl family fixtures).
 [[leaf]]
 path = "drivers/net/aqc1xx"
-tags = ["drivers/net/aqc113"]
+tags = ["drivers/net/aqc113", "drivers/net/aqc100"]
 
 [[leaf]]
 path = "drivers/net/atheros"

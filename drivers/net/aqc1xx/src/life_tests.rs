@@ -1490,3 +1490,46 @@ kernel_test_in!(
     "drivers/net/aqc113",
     smoke_aqc_life_remove_after_surprise_unplug
 );
+
+// ── platform_get_ethdev_address ────────────────────────────────────
+
+fn smoke_aqc_life_of_get_mac_address() -> TestResult {
+    use crate::pci::of_get_mac_address;
+    // of_get_mac_addr: the property must be ETH_ALEN (6) bytes and
+    // is_valid_ether_addr (not multicast, not all-zero); "mac-address"
+    // wins over "local-mac-address" over "address".
+    let good: &[u8] = &[0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let other: &[u8] = &[0x00, 0x17, 0xb6, 0x01, 0x02, 0x03];
+    let short: &[u8] = &[0x02, 0x11, 0x22, 0x33, 0x44];
+    let mcast: &[u8] = &[0x01, 0x00, 0x5e, 0x00, 0x00, 0x01];
+    let zero: &[u8] = &[0; 6];
+    let pick = |props: &[(&'static str, &'static [u8])]| of_get_mac_address(props.iter().copied());
+    let cases: [(&[(&str, &[u8])], Option<&[u8]>); 7] = [
+        (
+            &[("mac-address", good), ("local-mac-address", other)],
+            Some(good),
+        ),
+        (
+            &[("local-mac-address", other), ("mac-address", good)],
+            Some(good),
+        ),
+        (
+            &[("mac-address", short), ("local-mac-address", other)],
+            Some(other),
+        ),
+        (
+            &[("mac-address", mcast), ("local-mac-address", other)],
+            Some(other),
+        ),
+        (&[("reg", good), ("address", other)], Some(other)),
+        (&[("mac-address", zero)], None),
+        (&[("compatible", b"pci1d6a,4c0")], None),
+    ];
+    for (props, want) in cases {
+        if pick(props).as_ref().map(|a| &a[..]) != want {
+            return TestResult::Fail("of_get_mac_address property choice differs from Linux");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_of_get_mac_address);
