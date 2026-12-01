@@ -14,91 +14,63 @@
 
 use narf_driver_macros::narf_driver;
 
-#[cfg(feature = "builtin")]
 extern crate alloc;
 
 #[cfg(feature = "builtin")]
 pub use narf_drivers_net_core::*;
+// The module build's `HwNic` / `publish` surface (`os/module/net.rs`).
+#[cfg(all(feature = "module", not(feature = "builtin")))]
+pub(crate) use os::narf_drivers_net_core::*;
 
 mod regio;
 
-// The kernel services every Linux-ported file reaches, through the OS
-// facade (`os/`).
-#[cfg(feature = "builtin")]
+// The kernel services every Linux-ported file reaches (built-in: the
+// kernel crates; module: KABI + narf-module-rt stand-ins).
 mod os;
 
-#[cfg(feature = "builtin")]
+// The Linux-ported driver: the same files in both builds.
+mod defs;
+mod filters;
 mod hw;
-
-// The loadable-module build shares the register layer only: `regio.rs`
-// (as `crate::hw`, the path the llh files import) and the `hw_atl` /
-// `hw_atl2` llh accessors and register maps. Everything above them needs
-// kernel crates.
-#[cfg(all(feature = "module", not(feature = "builtin")))]
-mod hw {
-    pub(crate) use crate::regio::*;
-}
-
-#[cfg(all(feature = "module", not(feature = "builtin")))]
-#[allow(dead_code)]
-mod defs;
-
-#[cfg(all(feature = "module", not(feature = "builtin")))]
-#[allow(dead_code)]
-mod hw_atl {
-    pub(crate) mod llh;
-    pub(crate) mod llh_internal;
-    pub(crate) mod utils_defs;
-}
-
-#[cfg(all(feature = "module", not(feature = "builtin")))]
-#[allow(dead_code)]
-mod hw_atl2 {
-    pub(crate) mod internal;
-    pub(crate) mod llh;
-    pub(crate) mod llh_internal;
-    pub(crate) mod utils_defs;
-}
-
-#[cfg(feature = "builtin")]
-mod defs;
-
-#[cfg(feature = "builtin")]
 mod hw_atl;
-
-#[cfg(feature = "builtin")]
 mod hw_atl2;
-
-#[cfg(feature = "builtin")]
+mod netdev;
+mod nic;
+mod pci;
+mod ring;
+mod vec;
 // `aq_phy.c` (named `aq_phy`: `phy` is narf_drivers_net_core's).
 #[path = "phy.rs"]
 mod aq_phy;
+
+// Built in: PTP, MACsec, hwmon and ethtool reach kernel frameworks the
+// KABI has no exports for; the module build compiles Linux's
+// `CONFIG_PTP_1588_CLOCK=n` / `CONFIG_MACSEC=n` / `CONFIG_HWMON=n`
+// stubs in their place and has no ethtool ops.
 #[cfg(feature = "builtin")]
+mod drvinfo;
+#[cfg(all(feature = "module", not(feature = "builtin")))]
+#[path = "os/module/drvinfo_off.rs"]
 mod drvinfo;
 #[cfg(feature = "builtin")]
 mod ethtool;
 #[cfg(feature = "builtin")]
-mod filt_tests;
+mod macsec;
+#[cfg(all(feature = "module", not(feature = "builtin")))]
+#[path = "os/module/macsec_off.rs"]
+mod macsec;
 #[cfg(feature = "builtin")]
-mod filters;
+mod ptp;
+#[cfg(all(feature = "module", not(feature = "builtin")))]
+#[path = "os/module/ptp_off.rs"]
+mod ptp;
+
+#[cfg(feature = "builtin")]
+mod filt_tests;
 #[cfg(feature = "builtin")]
 mod fw_tests;
 #[cfg(feature = "builtin")]
-mod macsec;
-#[cfg(feature = "builtin")]
-mod netdev;
-#[cfg(feature = "builtin")]
-mod nic;
-#[cfg(feature = "builtin")]
-mod pci;
-#[cfg(feature = "builtin")]
-mod ptp;
-#[cfg(feature = "builtin")]
 mod ptp_tests;
-#[cfg(feature = "builtin")]
-mod ring;
-#[cfg(feature = "builtin")]
-mod vec;
 
 #[cfg(feature = "builtin")]
 mod data_tests;
@@ -120,7 +92,7 @@ pub mod aqc100;
 #[cfg(feature = "builtin")]
 pub mod aqc113;
 
-#[cfg(feature = "module")]
+#[cfg(all(feature = "module", not(feature = "builtin")))]
 mod module_probe;
 
 narf_driver! {
@@ -131,18 +103,22 @@ narf_driver! {
         author: "narf",
         description: "Aquantia/Marvell AQC1xx (Atlantic) NIC family",
         target_domain: "net",
+        required_caps: "DmaBuffer:Write,BusDevice:Write,NetIface:Write",
     },
-    register: do_register,
+    register: do_register => i32,
 }
 
 /// Register every driver in the family. The facade calls this once from its
 /// `Stage::Subsys` initcall.
 #[cfg(feature = "builtin")]
-fn do_register() {
+fn do_register() -> i32 {
     pci::aq_pci_func_register_driver(None);
+    0
 }
 
-#[cfg(feature = "module")]
-fn do_register() {
-    module_probe::register();
+/// `narf_module_init`: register the `aq_pci_tbl` ids; a refused one fails
+/// the load.
+#[cfg(all(feature = "module", not(feature = "builtin")))]
+fn do_register() -> i32 {
+    module_probe::register()
 }

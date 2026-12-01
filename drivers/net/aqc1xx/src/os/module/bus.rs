@@ -1,0 +1,1139 @@
+//! `narf_bus`, `narf_io`, `narf_driver_runtime`, `narf_interrupts`,
+//! `narf_power`, `narf_drivers` and the platform-table crates for the
+//! module build: the PCI function behind the probe's device token.
+//!
+//! A [`narf_bus::BusDevice`] carries its token, and a
+//! [`narf_capabilities::Cap`] *is* the token: the kernel checks the
+//! module's authority over the device at every KABI call instead (and
+//! device teardown revokes the token), so the capability is not a separate
+//! object here.
+
+#![allow(clippy::result_unit_err)]
+
+/// `narf_capabilities`: the device authority as the probe token.
+pub mod narf_capabilities {
+    use core::marker::PhantomData;
+
+    /// `Write`.
+    #[derive(Copy, Clone, Debug)]
+    pub struct Write;
+
+    /// `Cap<T, R>`: the probe's device token.
+    pub struct Cap<T, R> {
+        pub(crate) token: u64,
+        _k: PhantomData<(fn() -> T, R)>,
+    }
+
+    impl<T, R> Cap<T, R> {
+        pub(crate) const fn device(token: u64) -> Self {
+            Self {
+                token,
+                _k: PhantomData,
+            }
+        }
+    }
+
+    impl<T, R> Clone for Cap<T, R> {
+        fn clone(&self) -> Self {
+            *self
+        }
+    }
+    impl<T, R> Copy for Cap<T, R> {}
+
+    impl<T, R> core::fmt::Debug for Cap<T, R> {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("Cap").field("token", &self.token).finish()
+        }
+    }
+}
+
+/// `narf_io`: coherent DMA buffers and the device's DMA facts.
+pub mod narf_io {
+    use super::super::ffi;
+    use super::super::rt;
+    use super::narf_lib_id::DomainId;
+
+    /// Why an allocation failed.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct IoError;
+
+    /// `DmaAddr`.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct DmaAddr(u64);
+
+    impl DmaAddr {
+        pub const fn raw(self) -> u64 {
+            self.0
+        }
+    }
+
+    /// A coherent DMA buffer the module's CPU code may dereference
+    /// (`narf_dma_alloc_mapped`): its CPU mapping, device address and
+    /// length, freed (`narf_dma_free`) on drop.
+    #[derive(Debug)]
+    pub struct DmaBuffer {
+        dev: u64,
+        handle: u64,
+        cpu: usize,
+        bus: u64,
+        len: usize,
+    }
+
+    // SAFETY: the buffer is plain coherent memory owned by this handle; the
+    // driver serialises access to it as it does built in.
+    unsafe impl Send for DmaBuffer {}
+    // SAFETY: as above.
+    unsafe impl Sync for DmaBuffer {}
+
+    impl DmaBuffer {
+        pub fn dma_addr(&self) -> DmaAddr {
+            DmaAddr(self.bus)
+        }
+        pub fn dma_addr_at(&self, offset: u64) -> DmaAddr {
+            DmaAddr(self.bus + offset.min(self.len as u64))
+        }
+        pub fn cpu_ptr<T>(&self) -> *const T {
+            self.cpu as *const T
+        }
+        pub fn cpu_mut_ptr<T>(&self) -> *mut T {
+            self.cpu as *mut T
+        }
+        pub fn cpu_ptr_at<T>(&self, offset: u64) -> *const T {
+            (self.cpu + offset.min(self.len as u64) as usize) as *const T
+        }
+        pub fn cpu_mut_ptr_at<T>(&self, offset: u64) -> *mut T {
+            (self.cpu + offset.min(self.len as u64) as usize) as *mut T
+        }
+        pub fn len(&self) -> usize {
+            self.len
+        }
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+        pub fn as_slice(&self) -> &[u8] {
+            // SAFETY: the mapping covers `len` bytes for the handle's life.
+            unsafe { core::slice::from_raw_parts(self.cpu as *const u8, self.len) }
+        }
+        pub fn as_mut_slice(&mut self) -> &mut [u8] {
+            // SAFETY: as `as_slice`; `&mut self` makes the view exclusive.
+            unsafe { core::slice::from_raw_parts_mut(self.cpu as *mut u8, self.len) }
+        }
+    }
+
+    impl Drop for DmaBuffer {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from `narf_dma_alloc_mapped` on `dev`
+            // and nothing uses the mapping after this.
+            let _ = unsafe { ffi::narf_dma_free(self.dev, self.handle) };
+        }
+    }
+
+    /// `alloc_coherent(len, domain)`: zeroed, below 2^64, charged to the
+    /// module's DMA device (see `rt`).
+    pub fn alloc_coherent(len: usize, _domain: DomainId) -> Result<DmaBuffer, IoError> {
+        let dev = rt::dma_token();
+        if dev == 0 || len == 0 {
+            return Err(IoError);
+        }
+        let (mut cpu, mut bus, mut rlen) = (0usize, 0u64, 0usize);
+        // SAFETY: three live outputs; the KABI validates the token.
+        let handle =
+            unsafe { ffi::narf_dma_alloc_mapped(dev, len, 64, &mut cpu, &mut bus, &mut rlen) };
+        if handle == 0 || cpu == 0 {
+            return Err(IoError);
+        }
+        Ok(DmaBuffer {
+            dev,
+            handle,
+            cpu,
+            bus,
+            len: len.min(rlen),
+        })
+    }
+
+    /// `DMA_BIT_MASK(n)`.
+    pub const fn dma_bit_mask(n: u32) -> u64 {
+        if n >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << n) - 1
+        }
+    }
+
+    /// The device's DMA masks (`dev->dma_mask`, `coherent_dma_mask`). Every
+    /// module buffer is allocated below 2^64, the mask Atlantic sets.
+    #[derive(Clone, Debug)]
+    pub struct DmaDevice {
+        mask: u64,
+    }
+
+    impl DmaDevice {
+        pub const fn coherent() -> Self {
+            Self { mask: u64::MAX }
+        }
+        pub fn coherent_dma_mask(&self) -> u64 {
+            self.mask
+        }
+        /// `dma_set_mask_and_coherent`: the module's buffers satisfy any
+        /// mask of 32 bits or more.
+        pub fn dma_set_mask_and_coherent(&mut self, mask: u64) -> Result<(), IoError> {
+            if mask < dma_bit_mask(32) {
+                return Err(IoError);
+            }
+            self.mask = mask;
+            Ok(())
+        }
+    }
+}
+
+/// `narf_lib::id` (shared with `sched.rs`'s `narf_lib`).
+pub(crate) mod narf_lib_id {
+    pub use super::super::sched::narf_lib::id::DomainId;
+}
+
+/// `narf_bus`: the PCI function, its BARs, interrupts and registration.
+pub mod narf_bus {
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use super::super::ffi;
+    use super::super::rt;
+    use super::narf_capabilities::{Cap, Write};
+
+    pub use super::narf_io::DmaDevice;
+
+    /// `BusDeviceCap`.
+    #[derive(Copy, Clone, Debug)]
+    pub struct BusDeviceCap;
+
+    /// `PcieAddr`.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct PcieAddr {
+        pub segment: u16,
+        pub bus: u8,
+        pub device: u8,
+        pub function: u8,
+    }
+
+    /// `BusAddr`.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum BusAddr {
+        Pcie(PcieAddr),
+    }
+
+    /// `DeviceId`.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct DeviceId {
+        pub vendor: u16,
+        pub device: u16,
+        pub class: u32,
+        pub subsystem_vendor: u16,
+        pub subsystem_id: u16,
+    }
+
+    /// `BusKind`. `Other` is never built (a module PCI token is PCI).
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum BusKind {
+        Pcie { addr: PcieAddr, token: u64 },
+        Other,
+    }
+
+    /// `BusDevice`: the probe token's PCI function
+    /// (`narf_pci_identity`).
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct BusDevice {
+        pub addr: BusAddr,
+        pub id: DeviceId,
+        pub kind: BusKind,
+        /// The probe's device token.
+        pub token: u64,
+        /// `pdev->revision`.
+        pub revision: u8,
+    }
+
+    impl BusDevice {
+        /// The function behind a probe token.
+        pub fn from_token(token: u64) -> Result<Self, i32> {
+            let mut id = [0u8; 16];
+            // SAFETY: a live 16-byte record; the KABI validates the token.
+            ffi::rc(unsafe { ffi::narf_pci_identity(token, id.as_mut_ptr(), id.len()) })?;
+            let le16 = |o: usize| u16::from_le_bytes([id[o], id[o + 1]]);
+            let addr = PcieAddr {
+                segment: le16(12),
+                bus: id[14],
+                device: id[15] >> 3,
+                function: id[15] & 7,
+            };
+            Ok(Self {
+                addr: BusAddr::Pcie(addr),
+                id: DeviceId {
+                    vendor: le16(0),
+                    device: le16(2),
+                    class: u32::from_le_bytes([id[9], id[10], id[11], 0]),
+                    subsystem_vendor: le16(4),
+                    subsystem_id: le16(6),
+                },
+                kind: BusKind::Pcie { addr, token },
+                token,
+                revision: id[8],
+            })
+        }
+    }
+
+    /// `ProbeError`.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum ProbeError {
+        NoMemory,
+        BadDevice,
+        NotForThisDriver,
+    }
+
+    /// `SystemState`.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum SystemState {
+        Restart,
+        Halt,
+        PowerOff,
+    }
+
+    /// `MatchKind`.
+    #[derive(Copy, Clone, Debug)]
+    pub enum MatchKind {
+        VendorDevice { vendor: u16, device: u16 },
+    }
+
+    /// The probe the PCI table entries call.
+    pub type ProbeFn = fn(BusDevice, Cap<BusDeviceCap, Write>) -> Result<(), ProbeError>;
+
+    /// `PciMatch`.
+    #[derive(Copy, Clone)]
+    pub struct PciMatch {
+        pub name: &'static str,
+        pub kind: MatchKind,
+        pub probe: ProbeFn,
+    }
+
+    /// `register_pci_driver`: the module registers its ids itself
+    /// (`module_probe.rs`, error-checked so a refused row fails init), so
+    /// the driver's table walk is not used in the module build.
+    pub fn register_pci_driver(_m: PciMatch) {}
+
+    /// The remove and shutdown callbacks. The KABI has no PCI remove or
+    /// shutdown upcall: module exit removes every function
+    /// (`module_probe.rs`), and nothing runs `aq_pci_shutdown`.
+    pub fn register_pci_remove(_name: &str, _f: fn(BusDevice, Cap<BusDeviceCap, Write>)) {}
+    pub fn register_pci_shutdown(
+        _name: &str,
+        _f: fn(BusDevice, Cap<BusDeviceCap, Write>, SystemState),
+    ) {
+    }
+
+    /// `boot_dtb`: the module cannot read the firmware Devicetree.
+    pub fn boot_dtb() -> Option<DtbPhys> {
+        None
+    }
+
+    /// The DTB's physical address (never built here).
+    #[derive(Copy, Clone, Debug)]
+    pub struct DtbPhys(u64);
+
+    impl DtbPhys {
+        pub fn raw(self) -> u64 {
+            self.0
+        }
+    }
+
+    // ── BARs ─────────────────────────────────────────────────────────
+
+    /// `BarKind`.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum BarKind {
+        Mem32,
+        Mem64,
+        Io,
+    }
+
+    /// A BAR's physical base as `read_bar` reports it.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct BarPhys(u64);
+
+    impl BarPhys {
+        pub fn as_u64(self) -> u64 {
+            self.0
+        }
+    }
+
+    /// `read_bar`'s record.
+    #[derive(Copy, Clone, Debug)]
+    pub struct Bar {
+        pub kind: BarKind,
+        pub phys: BarPhys,
+        pub size: u64,
+    }
+
+    struct MappedBar {
+        token: u64,
+        idx: u8,
+        handle: u64,
+        len: u64,
+    }
+
+    static BARS: narf_module_rt::sync::SpinLock<Vec<MappedBar>> =
+        narf_module_rt::sync::SpinLock::new(Vec::new());
+
+    fn mapped(device: &BusDevice, idx: u8) -> Option<(u64, u64)> {
+        if let Some(b) = BARS
+            .lock()
+            .iter()
+            .find(|b| b.token == device.token && b.idx == idx)
+        {
+            return Some((b.handle, b.len));
+        }
+        // SAFETY: the KABI sizes and maps the BAR of this module's device
+        // (Device attributes: these are control registers).
+        let handle = unsafe { ffi::narf_bar_map_control(device.token, idx) };
+        if handle == 0 {
+            return None;
+        }
+        let mut len = 0u64;
+        // SAFETY: a live output.
+        if unsafe { ffi::narf_bar_len(device.token, handle, &mut len) } != 0 {
+            return None;
+        }
+        BARS.lock().push(MappedBar {
+            token: device.token,
+            idx,
+            handle,
+            len,
+        });
+        Some((handle, len))
+    }
+
+    /// `read_bar`: the KABI maps only memory BARs, so a BAR it maps is a
+    /// programmed MEM BAR (its base is not reported; `phys` is non-zero),
+    /// and an I/O or unimplemented BAR is an error.
+    ///
+    /// # Safety
+    /// As built in: the caller owns the function's BARs.
+    pub unsafe fn read_bar(device: &BusDevice, idx: u8) -> Result<Bar, ()> {
+        let (_, len) = mapped(device, idx).ok_or(())?;
+        Ok(Bar {
+            kind: BarKind::Mem64,
+            phys: BarPhys(1),
+            size: len,
+        })
+    }
+
+    /// `map_bar`.
+    ///
+    /// # Safety
+    /// As built in: the caller owns the function's BARs.
+    pub unsafe fn map_bar(device: &BusDevice, idx: u8) -> Result<MmioRegion, ()> {
+        let (bar, len) = mapped(device, idx).ok_or(())?;
+        Ok(MmioRegion {
+            dev: device.token,
+            bar,
+            len,
+            failed: AtomicBool::new(false),
+        })
+    }
+
+    /// `MmioRegion`: a BAR through `narf_mmio_*` (bounds-checked by the
+    /// kernel). A failed access reads all-ones, which Atlantic's
+    /// `aq_hw_read_reg` treats as a possible unplug.
+    #[derive(Debug)]
+    pub struct MmioRegion {
+        dev: u64,
+        bar: u64,
+        len: u64,
+        failed: AtomicBool,
+    }
+
+    impl MmioRegion {
+        /// # Safety
+        /// `off` names a 32-bit register.
+        pub unsafe fn read32(&self, off: u64) -> u32 {
+            let mut v = u32::MAX;
+            // SAFETY: a live output; the KABI bounds-checks the offset.
+            if unsafe { ffi::narf_mmio_read32(self.dev, self.bar, off, &mut v) } != 0 {
+                self.failed.store(true, Ordering::Release);
+                return u32::MAX;
+            }
+            v
+        }
+
+        /// # Safety
+        /// `off` names a writable 32-bit register.
+        pub unsafe fn write32(&self, off: u64, value: u32) {
+            // SAFETY: the KABI bounds-checks the offset.
+            if unsafe { ffi::narf_mmio_write32(self.dev, self.bar, off, value) } != 0 {
+                self.failed.store(true, Ordering::Release);
+            }
+        }
+
+        /// A 64-bit register as two 32-bit reads, low half first (Linux
+        /// `lo_hi_readq`); the KABI has no 64-bit access.
+        ///
+        /// # Safety
+        /// `off` names a 64-bit register.
+        pub unsafe fn read64(&self, off: u64) -> u64 {
+            // SAFETY: forwarded.
+            let lo = unsafe { self.read32(off) };
+            // SAFETY: forwarded.
+            let hi = unsafe { self.read32(off + 4) };
+            u64::from(lo) | (u64::from(hi) << 32)
+        }
+
+        pub fn len(&self) -> u64 {
+            self.len
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        /// Whether any access failed (stale token, unmapped BAR).
+        pub fn failed(&self) -> bool {
+            self.failed.load(Ordering::Acquire)
+        }
+    }
+
+    // ── MSI-X ────────────────────────────────────────────────────────
+
+    /// `enable_msix`: retain the function's MSI-X capability
+    /// (`narf_msix_enable`).
+    pub fn enable_msix(
+        cap: &Cap<BusDeviceCap, Write>,
+        _device: &BusDevice,
+    ) -> Result<MsixTable, i32> {
+        // SAFETY: the KABI validates the token.
+        ffi::rc(unsafe { ffi::narf_msix_enable(cap.token) })?;
+        Ok(MsixTable {
+            dev: cap.token,
+            exhausted: false,
+        })
+    }
+
+    /// `MsixTable`. Each `program_vector` is one `narf_msix_claim`: the
+    /// kernel allocates the vector, programs the next table entry and
+    /// enables MSI-X. The table's size is not reported; a claim past it
+    /// fails, which ends `pci_enable_msix_range`'s loop as an allocation
+    /// failure does built in.
+    #[derive(Debug)]
+    pub struct MsixTable {
+        dev: u64,
+        exhausted: bool,
+    }
+
+    impl MsixTable {
+        /// `pci_msix_vec_count`: the MSI-X maximum (the claims find the
+        /// real one).
+        pub fn size(&self) -> u16 {
+            2048
+        }
+
+        /// A free entry, until a claim failed.
+        pub fn alloc_vector(&mut self) -> Option<()> {
+            (!self.exhausted).then_some(())
+        }
+
+        /// Program entry `_entry` for vector id `v` (claims run in entry
+        /// order) and attach the module's interrupt callback.
+        ///
+        /// # Safety
+        /// As built in: the probe owns the function's MSI-X table.
+        pub unsafe fn program_vector(
+            &mut self,
+            _entry: u16,
+            _target: u32,
+            v: u8,
+        ) -> Result<(), i32> {
+            let mut kvec = 0u16;
+            // SAFETY: a live output; the KABI validates the token.
+            if let Err(e) = ffi::rc(unsafe { ffi::narf_msix_claim(self.dev, &mut kvec) }) {
+                self.exhausted = true;
+                return Err(e);
+            }
+            rt::vec_bind(v, self.dev, kvec)
+        }
+
+        /// The claims already enabled MSI-X.
+        ///
+        /// # Safety
+        /// As built in.
+        pub unsafe fn enable(&mut self) -> Result<(), i32> {
+            Ok(())
+        }
+
+        /// The KABI keeps MSI-X on until device teardown; the vector ids
+        /// are released by `vector::free`.
+        ///
+        /// # Safety
+        /// As built in.
+        pub unsafe fn disable(&mut self) {}
+    }
+
+    /// `narf_bus::msi`: plain MSI through `narf_msi_enable`.
+    pub mod msi {
+        use super::super::super::ffi;
+        use super::super::super::rt;
+        use super::super::narf_capabilities::{Cap, Write};
+        use super::{BusDevice, BusDeviceCap};
+
+        /// `MsiConfig`: a probe (`granted == 0`) or a granted block.
+        #[derive(Debug)]
+        pub struct MsiConfig {
+            dev: u64,
+            granted: u16,
+            base_kvec: u16,
+        }
+
+        impl MsiConfig {
+            /// `pci_msi_vec_count`: not reported by the KABI; the MSI
+            /// maximum (the grant below finds the real one).
+            pub fn vectors_supported(&self) -> u16 {
+                32
+            }
+
+            pub fn vectors_enabled(&self) -> u16 {
+                self.granted
+            }
+        }
+
+        /// `enable_msi(.., 1)` is the capability probe; a larger request
+        /// asks `narf_msi_enable` for the largest power of two up to `want`
+        /// and halves on `-ENOSPC`, as `__pci_enable_msi_range` retries
+        /// with what `msi_capability_init` offers.
+        pub fn enable_msi(
+            cap: &Cap<BusDeviceCap, Write>,
+            _device: &BusDevice,
+            want: u16,
+        ) -> Result<MsiConfig, i32> {
+            if want <= 1 {
+                return Ok(MsiConfig {
+                    dev: cap.token,
+                    granted: 0,
+                    base_kvec: 0,
+                });
+            }
+            let mut n = 1u16 << (15 - want.leading_zeros().min(15));
+            loop {
+                let (mut count, mut base, mut addr, mut data) = (0u16, 0u16, 0u64, 0u32);
+                // SAFETY: four live outputs; the KABI validates the token.
+                let r = unsafe {
+                    ffi::narf_msi_enable(cap.token, n, &mut count, &mut base, &mut addr, &mut data)
+                };
+                match r {
+                    0 => {
+                        return Ok(MsiConfig {
+                            dev: cap.token,
+                            granted: count,
+                            base_kvec: base,
+                        })
+                    }
+                    -28 if n > 1 => n /= 2,
+                    e => return Err(e),
+                }
+            }
+        }
+
+        /// Bind vector ids `base..base + granted` to the granted kernel
+        /// vectors.
+        ///
+        /// # Safety
+        /// As built in.
+        pub unsafe fn program_msi(cfg: &mut MsiConfig, _target: u32, base: u8) -> Result<(), i32> {
+            for i in 0..cfg.granted {
+                rt::vec_bind(base + i as u8, cfg.dev, cfg.base_kvec + i)?;
+            }
+            Ok(())
+        }
+
+        /// # Safety
+        /// As built in.
+        pub unsafe fn enable(cfg: &MsiConfig) -> Result<(), i32> {
+            // SAFETY: the KABI validates the token.
+            ffi::rc(unsafe { ffi::narf_msi_set_enabled(cfg.dev, 1) })
+        }
+
+        /// # Safety
+        /// As built in.
+        pub unsafe fn disable(cfg: &MsiConfig) -> Result<(), i32> {
+            // SAFETY: the KABI validates the token.
+            ffi::rc(unsafe { ffi::narf_msi_set_enabled(cfg.dev, 0) })
+        }
+    }
+
+    /// `narf_bus::pci`: configuration space through the KABI.
+    pub mod pci {
+        use super::super::super::ffi;
+        use super::super::narf_capabilities::{Cap, Write};
+        use super::{BusDevice, BusDeviceCap};
+
+        /// Command-register bits.
+        pub mod cmd {
+            pub const MEM_SPACE: u16 = 1 << 1;
+            pub const BUS_MASTER: u16 = 1 << 2;
+            pub const INTX_DISABLE: u16 = 1 << 10;
+        }
+
+        /// The first device-specific dword: Atlantic's PM capability
+        /// header, all-ones once the function is gone.
+        const PRESENCE_DWORD: u16 = 0x40;
+
+        /// `pci_read_config_dword`. The standard header is not readable
+        /// through the KABI: dword 0 (vendor / device) and dword 2
+        /// (revision / class) come from the identity record, dword 0 only
+        /// while the function still answers at 0x40 (`pci_device_is_present`
+        /// semantics); everything else is `narf_pci_config_read32`
+        /// (0x40..0x1000).
+        pub fn read_config32(
+            cap: &Cap<BusDeviceCap, Write>,
+            device: &BusDevice,
+            off: u16,
+        ) -> Result<u32, i32> {
+            match off {
+                0 => {
+                    let mut probe = u32::MAX;
+                    // SAFETY: a live output; the KABI validates the token.
+                    let r = unsafe {
+                        ffi::narf_pci_config_read32(cap.token, PRESENCE_DWORD, &mut probe)
+                    };
+                    if r != 0 || probe == u32::MAX {
+                        return Ok(u32::MAX);
+                    }
+                    Ok(u32::from(device.id.vendor) | (u32::from(device.id.device) << 16))
+                }
+                8 => Ok(u32::from(device.revision) | (device.id.class << 8)),
+                o if o >= 0x40 => {
+                    let mut v = 0u32;
+                    // SAFETY: a live output; the KABI validates the token
+                    // and the offset.
+                    ffi::rc(unsafe { ffi::narf_pci_config_read32(cap.token, o, &mut v) })?;
+                    Ok(v)
+                }
+                _ => Err(-1),
+            }
+        }
+
+        fn command(cap: &Cap<BusDeviceCap, Write>, clear: u16, set: u16) -> Result<u16, i32> {
+            let mut out = 0u16;
+            // SAFETY: a live output; the KABI validates the token and bits.
+            ffi::rc(unsafe { ffi::narf_pci_command(cap.token, clear, set, &mut out) })?;
+            Ok(out)
+        }
+
+        /// Set Command bits (decode, master, INTx disable).
+        pub fn set_command(
+            cap: &Cap<BusDeviceCap, Write>,
+            _device: &BusDevice,
+            bits: u16,
+        ) -> Result<u16, i32> {
+            command(cap, 0, bits)
+        }
+
+        /// Clear Command bits.
+        pub fn clear_command(
+            cap: &Cap<BusDeviceCap, Write>,
+            _device: &BusDevice,
+            bits: u16,
+        ) -> Result<u16, i32> {
+            command(cap, bits, 0)
+        }
+
+        /// The Interrupt Pin (standard header 0x3D) is not readable
+        /// through the KABI, and no KABI routes INTx: no legacy line.
+        pub fn read_intx_pin(
+            _cap: &Cap<BusDeviceCap, Write>,
+            _device: &BusDevice,
+        ) -> Result<u8, i32> {
+            Err(-95)
+        }
+
+        /// The upstream bridge (not visible to a module).
+        pub fn upstream_bridge(_device: &BusDevice) -> Option<BusDevice> {
+            None
+        }
+
+        /// The devfn path from the root bus (not visible to a module).
+        pub fn devfn_path(_device: &BusDevice) -> Option<alloc::vec::Vec<u8>> {
+            None
+        }
+    }
+
+    /// `narf_bus::wakeup`.
+    pub mod wakeup {
+        use super::super::narf_capabilities::{Cap, Write};
+        use super::{BusDevice, BusDeviceCap};
+
+        /// `WakeupError`.
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub enum WakeupError {
+            NotCapable,
+            Exists,
+            AuthorityRevoked,
+        }
+
+        /// `device_set_wakeup_enable`: the module has no wake-source
+        /// export, so the function is not wakeup-capable (`-EINVAL`, as
+        /// for a function without PME).
+        pub fn device_set_wakeup_enable(
+            _cap: &Cap<BusDeviceCap, Write>,
+            _device: &BusDevice,
+            _enable: bool,
+        ) -> Result<(), WakeupError> {
+            Err(WakeupError::NotCapable)
+        }
+    }
+
+    /// `narf_bus::dma`.
+    pub mod dma {
+        use super::{BusDevice, DmaDevice};
+
+        /// `pci_dma_configure`: module DMA is coherent.
+        pub fn configure(_device: &BusDevice) -> Result<DmaDevice, ()> {
+            Ok(DmaDevice::coherent())
+        }
+    }
+}
+
+/// `narf_driver_runtime`: the dual-build runtime's names.
+pub mod narf_driver_runtime {
+    pub use super::narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
+    pub use super::narf_capabilities::{Cap, Write};
+    pub use super::narf_io::{alloc_coherent, DmaBuffer};
+    pub use super::narf_lib_id::DomainId;
+    pub use narf_module_rt::sync::SpinLock as Lock;
+}
+
+/// `narf_interrupts`: module-local vector ids and their waits.
+pub mod narf_interrupts {
+    use core::future::Future;
+    use core::pin::Pin;
+    use core::task::{Context, Poll};
+
+    use super::super::rt;
+    use super::super::sched::narf_time::Deadline;
+
+    /// Why a wait ended without an interrupt.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub struct WaitError;
+
+    /// `current_cpu_target_id`: MSI-X / MSI messages are programmed by the
+    /// kernel (`narf_msix_claim`, `narf_msi_enable`); the target is unused.
+    ///
+    /// # Safety
+    /// None here.
+    pub unsafe fn current_cpu_target_id() -> u32 {
+        0
+    }
+
+    /// `narf_interrupts::vector`: module-local ids (see `rt`).
+    pub mod vector {
+        use super::super::super::rt;
+
+        /// No id free.
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub struct VectorError;
+
+        pub fn alloc() -> Result<u8, VectorError> {
+            rt::vec_alloc(1, 1).ok_or(VectorError)
+        }
+
+        pub fn alloc_block_aligned(n: u8, align: u8) -> Result<u8, VectorError> {
+            rt::vec_alloc(n, align).ok_or(VectorError)
+        }
+
+        pub fn free(v: u8) -> Result<(), VectorError> {
+            if rt::vec_free(v) {
+                Ok(())
+            } else {
+                Err(VectorError)
+            }
+        }
+    }
+
+    /// `narf_interrupts::affinity`: hints only, as built in (the KABI
+    /// programs every vector for the probing CPU).
+    pub mod affinity {
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub struct AffinityError;
+
+        pub fn irq_update_affinity_hint(
+            _vector: u8,
+            _mask: Option<u64>,
+        ) -> Result<(), AffinityError> {
+            Ok(())
+        }
+    }
+
+    /// `wait_for_irq_until`'s future.
+    #[derive(Debug)]
+    pub struct IrqWait {
+        v: u8,
+        seen: u64,
+        deadline: Deadline,
+    }
+
+    impl Future for IrqWait {
+        type Output = Result<(), WaitError>;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if rt::vec_fired(self.v) != self.seen {
+                return Poll::Ready(Ok(()));
+            }
+            if self.deadline.expired() || !rt::vec_live(self.v) {
+                return Poll::Ready(Err(WaitError));
+            }
+            // The vector's callback runs the executor after counting.
+            Poll::Pending
+        }
+    }
+
+    /// `wait_for_irq_until`: the next interrupt on vector id `v` after
+    /// this call, or `Err` at `deadline`.
+    pub fn wait_for_irq_until(v: u8, deadline: Deadline) -> IrqWait {
+        IrqWait {
+            v,
+            seen: rt::vec_fired(v),
+            deadline,
+        }
+    }
+
+    /// `narf_interrupts::oneshot`: the aarch64 INTx line. No KABI binds a
+    /// GIC SPI, so no line exists in the module build.
+    pub mod oneshot {
+        use alloc::sync::Arc;
+
+        /// `oneshot::Line` (uninhabited here).
+        #[derive(Debug)]
+        pub enum Line {}
+
+        impl Line {
+            /// # Safety
+            /// As built in.
+            pub unsafe fn bind_spi(
+                _intid: u32,
+                _name: &'static str,
+                _hook: Arc<dyn Fn() + Send + Sync>,
+            ) -> Result<Line, ()> {
+                Err(())
+            }
+
+            pub fn vector(&self) -> u8 {
+                match *self {}
+            }
+
+            pub fn unmask(&self) {
+                match *self {}
+            }
+        }
+    }
+}
+
+/// `narf_power`: device PM and the PCI bus PM layer.
+pub mod narf_power {
+    /// `narf_power::device_pm`.
+    pub mod device_pm {
+        /// `DevicePmError`.
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub enum DevicePmError {
+            Busy,
+            DriverError,
+        }
+
+        /// `DevicePmOps` (`struct dev_pm_ops`).
+        pub trait DevicePmOps: Send + Sync {
+            fn suspend(&self) -> Result<(), DevicePmError>;
+            fn resume(&self) -> Result<(), DevicePmError>;
+            fn freeze(&self) -> Result<(), DevicePmError> {
+                self.suspend()
+            }
+            fn thaw(&self) -> Result<(), DevicePmError> {
+                self.resume()
+            }
+            fn poweroff(&self) -> Result<(), DevicePmError> {
+                self.suspend()
+            }
+            fn restore(&self) -> Result<(), DevicePmError> {
+                self.resume()
+            }
+        }
+
+        /// `unregister_device_pm`.
+        pub fn unregister_device_pm(_name: &str) {}
+    }
+
+    /// `narf_power::pci_pm`: the PCI bus PM layer of the function.
+    pub mod pci_pm {
+        use alloc::sync::Arc;
+
+        use super::super::narf_bus::{BusDevice, BusDeviceCap};
+        use super::super::narf_capabilities::{Cap, Write};
+        use super::device_pm::DevicePmOps;
+
+        /// `PciState` (`pci_power_t`).
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub enum PciState {
+            D0,
+            D1,
+            D2,
+            D3Hot,
+            D3Cold,
+        }
+
+        /// The function's PCI PM state. The module build has no system-PM
+        /// export: the device stays in D0 and nothing is saved.
+        #[derive(Debug)]
+        pub struct PciDevPm {
+            token: u64,
+        }
+
+        impl PciDevPm {
+            pub fn new(cap: Cap<BusDeviceCap, Write>, _device: BusDevice) -> Arc<Self> {
+                Arc::new(Self { token: cap.token })
+            }
+
+            /// `pci_set_power_state`: only D0 is reachable (`-EIO`
+            /// otherwise).
+            pub fn pci_set_power_state(&self, state: PciState) -> i32 {
+                let _ = self.token;
+                if state == PciState::D0 {
+                    0
+                } else {
+                    -5
+                }
+            }
+
+            /// `pci_restore_state`: nothing was saved.
+            pub fn pci_restore_state(&self) {}
+
+            /// `pci_wake_from_d3`: no wake source (`-EINVAL` to enable).
+            pub fn pci_wake_from_d3(&self, enable: bool) -> i32 {
+                if enable {
+                    -22
+                } else {
+                    0
+                }
+            }
+        }
+
+        /// `pci_bus_type.pm` around the driver's `dev_pm_ops`: not
+        /// reachable from a module (no PM upcall), so not registered.
+        pub fn register_pci_driver_pm(_name: &str, _pm: Arc<PciDevPm>, _ops: Arc<dyn DevicePmOps>) {
+        }
+    }
+}
+
+/// `narf_drivers`: the bound-driver record (the loader already records
+/// the module and its device contexts).
+pub mod narf_drivers {
+    use alloc::string::String;
+
+    use super::narf_lib_id::DomainId;
+
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum BoundKind {
+        Net,
+    }
+
+    impl BoundKind {
+        pub fn default_domain(self) -> DomainId {
+            DomainId::DRIVER_0
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct BoundDriver {
+        pub name: String,
+        pub kind: BoundKind,
+        pub pci_vid: Option<u16>,
+        pub pci_did: Option<u16>,
+        pub domain: DomainId,
+    }
+
+    pub fn record_bound(_b: BoundDriver) {}
+}
+
+/// `narf_firmware_fdt`: the module cannot read the Devicetree
+/// (`narf_bus::boot_dtb` is `None`), so these are never reached.
+pub mod narf_firmware_fdt {
+    /// A parsed blob (uninhabited here).
+    #[derive(Copy, Clone, Debug)]
+    pub enum Fdt {}
+
+    /// # Safety
+    /// As built in.
+    pub unsafe fn discover(_addr: usize, _max: usize) -> Option<Fdt> {
+        None
+    }
+
+    /// Visit the node of a PCI function: `f(node, properties, depth)`.
+    pub fn for_pci_function<F>(blob: Fdt, _segment: u16, _devfns: &[u8], _f: F)
+    where
+        F: FnMut(u32, core::iter::Empty<(&'static str, &'static [u8])>, u32),
+    {
+        match blob {}
+    }
+
+    /// `narf_firmware_fdt::pci`.
+    pub mod pci {
+        use super::Fdt;
+
+        /// An `interrupt-map` resolution (uninhabited here).
+        #[derive(Copy, Clone, Debug)]
+        pub enum IntxRoute {}
+
+        pub fn intx_route(
+            blob: Fdt,
+            _seg: u16,
+            _bus: u8,
+            _devfn: u8,
+            _pin: u8,
+        ) -> Option<IntxRoute> {
+            match blob {}
+        }
+
+        pub fn gic_spi(route: &IntxRoute) -> Option<(u32, bool)> {
+            match *route {}
+        }
+    }
+}
+
+/// `narf_acpi`: no IOAPIC routing from a module.
+#[cfg(target_arch = "x86_64")]
+pub mod narf_acpi {
+    pub mod ioapic {
+        pub const POLARITY_LOW: u32 = 1 << 13;
+        pub const TRIGGER_LEVEL: u32 = 1 << 15;
+
+        /// # Safety
+        /// As built in.
+        pub unsafe fn route_gsi_to_vector(_gsi: u32, _vector: u8, _dest: u32, _flags: u32) -> bool {
+            false
+        }
+    }
+}
+
+/// `narf_aml`: no `_PRT` from a module.
+#[cfg(target_arch = "x86_64")]
+pub mod narf_aml {
+    pub mod irq_routing {
+        /// A `_PRT` entry.
+        #[derive(Copy, Clone, Debug)]
+        pub struct PrtEntry {
+            pub source: Option<()>,
+            pub source_index: u32,
+        }
+
+        /// A `_PRT` route.
+        #[derive(Copy, Clone, Debug)]
+        pub struct Route {
+            pub entry: PrtEntry,
+        }
+
+        pub fn route_for(_root: &str, _slot: u8, _pin: u8) -> Option<Route> {
+            None
+        }
+    }
+}

@@ -27,3 +27,8 @@
 mod builtin;
 #[cfg(feature = "builtin")]
 pub(crate) use builtin::*;
+
+#[cfg(all(feature = "module", not(feature = "builtin")))]
+pub(crate) mod module;
+#[cfg(all(feature = "module", not(feature = "builtin")))]
+pub(crate) use module::*;
