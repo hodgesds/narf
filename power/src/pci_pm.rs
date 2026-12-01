@@ -138,14 +138,11 @@ impl EcamSleepIo {
 
 impl PciSleepIo for EcamSleepIo {
     fn pmc(&self) -> Option<u16> {
-        use narf_bus::pci::pme::{registers, PmeError};
-        match registers(&self.cap, &self.device) {
-            Ok(pm) => Some(pm.pmc),
-            // An all-ones PMCSR still has a PM capability; only its
-            // version check (`> 3`) or absence removes `pm_cap`.
-            Err(PmeError::Unavailable) => None,
-            Err(_) => None,
-        }
+        // No PM capability, an unsupported PM version, or a function that
+        // does not respond (`registers` refuses an all-ones PMCSR).
+        narf_bus::pci::pme::registers(&self.cap, &self.device)
+            .ok()
+            .map(|pm| pm.pmc)
     }
     fn read_pmcsr(&self) -> u16 {
         narf_bus::pci::pme::registers(&self.cap, &self.device)
