@@ -21,7 +21,9 @@
 //! | `NETDEV_UP` | a down → `IFF_UP` transition (`__dev_open`) |
 //! | `NETDEV_UNREGISTER` | `unregister` (`unregister_netdevice_many_notify`) |
 //! | `NETDEV_CHANGE` | a carrier change while up (`linkwatch_do_dev` → `netif_state_change`) |
-//! | `NETDEV_CHANGEMTU` | an MTU change (`netif_set_mtu_ext`), with the old MTU |
+//! | `NETDEV_PRECHANGEMTU` | before an MTU change (`netif_set_mtu_ext`); can veto |
+//! | `NETDEV_CHANGEMTU` | an MTU change (`netif_set_mtu_ext`), with the old MTU; an errno puts the old MTU back |
+//! | `NETDEV_PRE_CHANGEADDR` | before a MAC set, with the new address (`netif_pre_changeaddr_notify`); can veto |
 //! | `NETDEV_CHANGEADDR` | a MAC change (`netif_set_mac_address`) |
 //! | `NETDEV_FEAT_CHANGE` | an active-feature change (`netdev_features_change` from ethtool SFEATURES / FEATURES_SET and `netdev_update_features`) |
 //! | `NETDEV_PRECHANGEUPPER`, `NETDEV_CHANGEUPPER` | an upper-device link or unlink ([`crate::netdev_adj`]), with [`NetdevNotifierInfo::upper`] |
@@ -38,8 +40,10 @@
 //! exemption here: the registry exists before any notifier).
 //!
 //! `NETDEV_PRE_UP` vetoes an open ([`crate::iface::try_set_link_state`],
-//! `AdminHandle::set_link`): a notifier's errno is the caller's and the
-//! device stays down.
+//! `AdminHandle::set_link`), `NETDEV_PRECHANGEMTU` an MTU change and
+//! `NETDEV_PRE_CHANGEADDR` a MAC change ([`crate::iface::try_set_mtu`] /
+//! [`crate::iface::try_set_mac`], `AdminHandle::set_mtu` / `set_mac`): a
+//! notifier's errno is the caller's and nothing changes.
 
 use crate::iface::NetIfaceSnapshot;
 use alloc::vec::Vec;
@@ -172,6 +176,9 @@ pub struct NetdevNotifierInfo<'a> {
     /// `NETDEV_PRECHANGEUPPER` / `NETDEV_CHANGEUPPER`: the upper device and
     /// the kind of link change (`netdev_notifier_info_to_changeupper_info`).
     pub upper: Option<&'a crate::netdev_adj::ChangeUpperInfo>,
+    /// `NETDEV_PRE_CHANGEADDR`: the address being set
+    /// (`netdev_notifier_pre_changeaddr_info.dev_addr`).
+    pub new_addr: Option<[u8; 6]>,
 }
 
 impl<'a> NetdevNotifierInfo<'a> {
@@ -181,6 +188,7 @@ impl<'a> NetdevNotifierInfo<'a> {
             dev,
             old_mtu: None,
             upper: None,
+            new_addr: None,
         }
     }
 }
@@ -524,11 +532,24 @@ mod tests {
             let old_mtu = crate::iface::lookup(&dev).map(|d| d.mtu).ok_or("lookup")?;
             crate::iface::set_mtu(&dev, old_mtu - 100);
             crate::iface::set_mtu(&dev, old_mtu - 100);
-            if take() != [ev('a', NETDEV_CHANGEMTU, &dev, Some(old_mtu))] {
+            // `netif_set_mtu_ext`: NETDEV_PRECHANGEMTU, then NETDEV_CHANGEMTU.
+            if take()
+                != [
+                    ev('a', NETDEV_PRECHANGEMTU, &dev, None),
+                    ev('a', NETDEV_CHANGEMTU, &dev, Some(old_mtu)),
+                ]
+            {
                 return Err("NETDEV_CHANGEMTU wrong");
             }
             crate::iface::set_mac(&dev, [2, 0x4e, 0x42, 0, 0, 2]);
-            if take() != [ev('a', NETDEV_CHANGEADDR, &dev, None)] {
+            // `netif_set_mac_address`: NETDEV_PRE_CHANGEADDR, then
+            // NETDEV_CHANGEADDR.
+            if take()
+                != [
+                    ev('a', NETDEV_PRE_CHANGEADDR, &dev, None),
+                    ev('a', NETDEV_CHANGEADDR, &dev, None),
+                ]
+            {
                 return Err("NETDEV_CHANGEADDR missing");
             }
             // A carrier change while up is NETDEV_CHANGE, once.
@@ -731,4 +752,125 @@ mod tests {
         "net/netdev-notifier",
         smoke_netdev_open_is_fallible_and_vetoable
     );
+
+    /// `(event, mtu or old MTU, address)` of `nbmtu*` devices.
+    type MtuSeen = (u32, u32, [u8; 6]);
+    static MTU_LOG: IrqSafeSpinLock<Vec<MtuSeen>> = IrqSafeSpinLock::new(Vec::new());
+    /// The event (and, for CHANGEMTU, the new MTU) `mtu_veto` refuses.
+    static MTU_VETO: IrqSafeSpinLock<Option<(u32, u32)>> = IrqSafeSpinLock::new(None);
+    fn mtu_events(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
+        if !info.dev.name.starts_with("nbmtu")
+            || !matches!(
+                event,
+                NETDEV_PRECHANGEMTU | NETDEV_CHANGEMTU | NETDEV_PRE_CHANGEADDR | NETDEV_CHANGEADDR
+            )
+        {
+            return NOTIFY_DONE;
+        }
+        let value = info.old_mtu.unwrap_or(info.dev.mtu);
+        MTU_LOG
+            .lock()
+            .push((event, value, info.new_addr.unwrap_or(info.dev.mac)));
+        let veto = *MTU_VETO.lock();
+        match veto {
+            Some((e, mtu)) if e == event && (mtu == 0 || mtu == info.dev.mtu) => {
+                notifier_from_errno(-16)
+            }
+            _ => NOTIFY_DONE,
+        }
+    }
+    static MTU_NB: NotifierBlock = NotifierBlock {
+        notifier_call: mtu_events,
+        priority: 0,
+    };
+
+    /// Linux `netif_set_mtu_ext` / `netif_set_mac_address` veto events, on
+    /// the kernel path and the admin path: NETDEV_PRECHANGEMTU refuses
+    /// before anything changes; a NETDEV_CHANGEMTU errno puts the old MTU
+    /// back and notifies again with the refused one as the old MTU;
+    /// NETDEV_PRE_CHANGEADDR carries the new address and refuses; an
+    /// unchanged MTU raises nothing; a detached device is -ENODEV.
+    fn smoke_netdev_mtu_and_address_vetoes() -> TestResult {
+        let mac = [2, 0x4e, 0x42, 0, 2, 1];
+        let new_mac = [2, 0x4e, 0x42, 0, 2, 2];
+        let dev = crate::iface::register("nbmtu%d", mac, send);
+        let result = (|| {
+            register_netdevice_notifier(&MTU_NB).map_err(|_| "register")?;
+            let take = || core::mem::take(&mut *MTU_LOG.lock());
+            let snap = || crate::iface::lookup(&dev).ok_or("lookup");
+            take();
+            *MTU_VETO.lock() = Some((NETDEV_PRECHANGEMTU, 0));
+            if crate::iface::try_set_mtu(&dev, 1400) != Err(16)
+                || snap()?.mtu != 1500
+                || take() != [(NETDEV_PRECHANGEMTU, 1500, mac)]
+            {
+                return Err("NETDEV_PRECHANGEMTU veto not honoured");
+            }
+            // CHANGEMTU refuses 1400: back to 1500, notified again.
+            *MTU_VETO.lock() = Some((NETDEV_CHANGEMTU, 1400));
+            if crate::iface::try_set_mtu(&dev, 1400) != Err(16)
+                || snap()?.mtu != 1500
+                || take()
+                    != [
+                        (NETDEV_PRECHANGEMTU, 1500, mac),
+                        (NETDEV_CHANGEMTU, 1500, mac),
+                        (NETDEV_CHANGEMTU, 1400, mac),
+                    ]
+            {
+                return Err("a NETDEV_CHANGEMTU errno did not roll the MTU back");
+            }
+            // The same on the admin path (a registry-only device).
+            let admin = crate::stack::kernel_admin(&dev).ok_or("admin")?;
+            if admin.set_mtu(1400) != Err(crate::AdminError::DeviceError(16))
+                || snap()?.mtu != 1500
+                || take().len() != 3
+            {
+                return Err("admin MTU change not rolled back on a CHANGEMTU errno");
+            }
+            *MTU_VETO.lock() = None;
+            if admin.set_mtu(1500).is_err() || !take().is_empty() {
+                return Err("an unchanged MTU raised events");
+            }
+            *MTU_VETO.lock() = Some((NETDEV_PRE_CHANGEADDR, 0));
+            if crate::iface::try_set_mac(&dev, new_mac) != Err(16)
+                || admin.set_mac(new_mac) != Err(crate::AdminError::DeviceError(16))
+                || snap()?.mac != mac
+                || take()
+                    != [
+                        (NETDEV_PRE_CHANGEADDR, 1500, new_mac),
+                        (NETDEV_PRE_CHANGEADDR, 1500, new_mac),
+                    ]
+            {
+                return Err("NETDEV_PRE_CHANGEADDR veto or its address wrong");
+            }
+            *MTU_VETO.lock() = None;
+            if admin.set_mac(new_mac).is_err()
+                || snap()?.mac != new_mac
+                || take()
+                    != [
+                        (NETDEV_PRE_CHANGEADDR, 1500, new_mac),
+                        (NETDEV_CHANGEADDR, 1500, new_mac),
+                    ]
+            {
+                return Err("MAC change not PRE_CHANGEADDR then CHANGEADDR");
+            }
+            crate::iface::set_device_control(&dev, alloc::sync::Arc::new(Absent));
+            if crate::iface::try_set_mtu(&dev, 1400) != Err(19)
+                || crate::iface::try_set_mac(&dev, mac) != Err(19)
+                || !take().is_empty()
+            {
+                return Err("a detached device's MTU / MAC change not -ENODEV");
+            }
+            Ok(())
+        })();
+        let _ = unregister_netdevice_notifier(&MTU_NB);
+        *MTU_VETO.lock() = None;
+        crate::iface::unregister(&dev);
+        MTU_LOG.lock().clear();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("net/netdev-notifier", smoke_netdev_mtu_and_address_vetoes);
 }

@@ -197,19 +197,32 @@ impl Effects {
             monitor::invalidate(old);
         }
     }
-    fn notify(self) {
+    /// A registry-only MTU change: `(old, new)`.
+    fn netdev_mtu(&self) -> Option<(u32, u32)> {
+        match &self.netdev {
+            Some((crate::netdev_notifier::NETDEV_CHANGEMTU, dev, Some(old))) => {
+                Some((*old, dev.mtu))
+            }
+            _ => None,
+        }
+    }
+
+    /// Run the effects; returns the registry-only change's notifier errno
+    /// (`notifier_to_errno`, 0 when none refused).
+    fn notify(self) -> i32 {
         use crate::netdev_notifier as nn;
         for native in self.native {
             native.notify();
         }
+        let mut err = 0;
         if let Some((event, dev, old_mtu)) = self.netdev {
-            nn::call_netdevice_notifiers_info(
+            err = nn::notifier_to_errno(nn::call_netdevice_notifiers_info(
                 event,
                 &nn::NetdevNotifierInfo {
                     old_mtu,
                     ..nn::NetdevNotifierInfo::new(&dev)
                 },
-            );
+            ));
         }
         let Some(LinkEffect {
             event,
@@ -218,7 +231,7 @@ impl Effects {
             target,
         }) = self.link
         else {
-            return;
+            return err;
         };
         // `__dev_close_many`: NETDEV_GOING_DOWN before `ndo_stop`.
         if !event.up() && event.current() {
@@ -269,6 +282,31 @@ impl Effects {
                 &event.snapshot,
             );
         }
+        err
+    }
+}
+
+/// The registry-only half of `netif_set_mtu_ext`'s rollback: `old` back,
+/// then NETDEV_CHANGEMTU again with the refused `new` as the old MTU.
+fn revert_mtu(name: &str, old: u32, new: u32) {
+    let reverted = {
+        let _publish = monitor::PUBLISH.lock();
+        let mut guard = IFACES.lock();
+        guard
+            .as_mut()
+            .and_then(|entries| entries.iter_mut().find(|entry| entry.name == name))
+            .filter(|entry| entry.mtu == new)
+            .map(|entry| {
+                entry.mtu = old;
+                snapshot(entry)
+            })
+    };
+    if let Some(dev) = reverted {
+        crate::netdev_notifier::call_netdevice_notifiers_mtu(
+            crate::netdev_notifier::NETDEV_CHANGEMTU,
+            &dev,
+            new,
+        );
     }
 }
 
@@ -369,24 +407,31 @@ pub(crate) fn apply(
     effects.invalidate();
     drop(publish);
     let device = effects.device;
-    effects.notify();
+    let refused_mtu = effects.netdev_mtu();
+    let err = effects.notify();
+    if let (Some((old, new)), true) = (refused_mtu, err != 0) {
+        // `netif_set_mtu_ext`: a NETDEV_CHANGEMTU errno puts the old MTU
+        // back and notifies again.
+        revert_mtu(admin.iface_name(), old, new);
+        return Err(crate::stack::AdminError::DeviceError(err));
+    }
     // Hardware-aware commit for DeviceControl interfaces, preserving the
     // driver's Linux errno.
     let result = match device {
+        // `AdminHandle::set_mtu` / `set_mac` ran the PRE checks.
         Some(Change::Mtu(mtu)) => {
-            super::try_set_mtu(admin.iface_name(), mtu).map_err(|code| match code {
+            super::netif_set_mtu_ext(admin.iface_name(), mtu, true).map_err(|code| match code {
                 19 => crate::stack::AdminError::NoIface,
                 22 => crate::stack::AdminError::InvalidMtu,
                 other => crate::stack::AdminError::DeviceError(other),
             })
         }
-        Some(Change::Mac(mac)) => {
-            super::try_set_mac(admin.iface_name(), mac).map_err(|code| match code {
+        Some(Change::Mac(mac)) => super::netif_set_mac_address(admin.iface_name(), mac, true)
+            .map_err(|code| match code {
                 19 => crate::stack::AdminError::NoIface,
                 22 => crate::stack::AdminError::InvalidMac,
                 other => crate::stack::AdminError::DeviceError(other),
-            })
-        }
+            }),
         _ => Ok(()),
     };
     result
@@ -398,6 +443,6 @@ pub(super) fn apply_name(name: &str, change: Change) -> bool {
     };
     effects.invalidate();
     drop(publish);
-    effects.notify();
+    let _ = effects.notify();
     true
 }

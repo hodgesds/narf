@@ -289,9 +289,8 @@ fn changeupper(event: u32, dev: &NetIfaceSnapshot, info: &ChangeUpperInfo) -> i3
     nn::notifier_to_errno(nn::call_netdevice_notifiers_info(
         event,
         &nn::NetdevNotifierInfo {
-            dev,
-            old_mtu: None,
             upper: Some(info),
+            ..nn::NetdevNotifierInfo::new(dev)
         },
     ))
 }

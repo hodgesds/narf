@@ -1409,9 +1409,19 @@ NETDEV_UP (admin transitions; also before NETDEV_UNREGISTER for an up device
 being unregistered), NETDEV_CHANGE (carrier change while up), NETDEV_CHANGEMTU
 (with the old MTU; not for an unchanged MTU), NETDEV_CHANGEADDR (every MAC set)
 and NETDEV_FEAT_CHANGE (an active-feature change from SFEATURES / FEATURES_SET
-/ `set_hw_features` / `set_offloads`). Blocks run with no registry lock held,
-after the in-tree `packet_notifier` and 8021q hooks. Not raised: the `PRE_*`
-veto events, NETDEV_CHANGENAME, and namespace moves / driver rebinds
+/ `set_hw_features` / `set_offloads`). The veto events: NETDEV_PRE_UP before a
+down device's `ndo_open`, NETDEV_PRECHANGEMTU before an MTU change and
+NETDEV_PRE_CHANGEADDR (`NetdevNotifierInfo::new_addr` = the address being
+set) before a MAC set; a notifier's errno is returned by
+`try_set_link_state` / `try_set_mtu` / `try_set_mac` and the
+`AdminHandle::set_link` / `set_mtu` / `set_mac` paths, and nothing changes.
+MTU and MAC changes follow `netif_set_mtu_ext` / `netif_set_mac_address`:
+`netif_device_present` (`iface::netif_device_present`) first (-ENODEV), an
+unchanged MTU does nothing, an unchanged MAC skips the driver but still
+raises NETDEV_CHANGEADDR, and a NETDEV_CHANGEMTU errno puts the old MTU back
+and raises NETDEV_CHANGEMTU again with the refused MTU as the old one. Blocks
+run with no registry lock held, after the in-tree `packet_notifier` and 8021q
+hooks. Not raised: NETDEV_CHANGENAME (NARF has no rename) and driver rebinds
 (`retire_for_rebind`), which keep the registration.
 
 `rtnl` is Linux's `rtnl_mutex`: `rtnl_lock()` returns a `!Send`

@@ -3809,26 +3809,73 @@ pub fn set_mtu(name: &str, mtu: u32) -> bool {
     try_set_mtu(name, mtu).is_ok()
 }
 
-/// Hardware-aware MTU mutation, preserving the driver's Linux errno.
+/// Hardware-aware MTU mutation, preserving the driver's Linux errno
+/// (Linux `netif_set_mtu_ext`, see [`netif_set_mtu_ext`]).
 pub fn try_set_mtu(name: &str, mtu: u32) -> Result<(), i32> {
-    let old_mtu = lookup(name).map(|d| d.mtu);
-    configure_device(
-        |e| e.name == name,
-        |e| {
-            e.mtu = mtu;
-            Ok(())
-        },
-    )?;
-    // `netif_set_mtu_ext`: NETDEV_CHANGEMTU with the old MTU (an
-    // unchanged MTU returns before anything happens).
-    if let (Some(old), Some(dev)) = (old_mtu, lookup(name)) {
-        if old != mtu {
-            crate::netdev_notifier::call_netdevice_notifiers_mtu(
-                crate::netdev_notifier::NETDEV_CHANGEMTU,
-                &dev,
-                old,
-            );
+    netif_set_mtu_ext(name, mtu, false)
+}
+
+/// Linux `netif_device_present`: a driver's
+/// [`crate::nic::NicControl::device_present`]; a device without one is
+/// present.
+pub fn netif_device_present(name: &str) -> bool {
+    crate::nic::with_control(name, |d| Ok(d.device_present())) != Ok(false)
+}
+
+/// `netif_set_mtu_ext`'s checks before the change: `netif_device_present`
+/// (-ENODEV), then a `NETDEV_PRECHANGEMTU` notifier's veto.
+pub(crate) fn netif_pre_changemtu(dev: &NetIfaceSnapshot) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    if !netif_device_present(&dev.name) {
+        return Err(19);
+    }
+    let err = nn::notifier_to_errno(nn::call_netdevice_notifiers(nn::NETDEV_PRECHANGEMTU, dev));
+    if err != 0 {
+        return Err(-err);
+    }
+    Ok(())
+}
+
+/// Linux `netif_set_mtu_ext`: an unchanged MTU does nothing; then
+/// [`netif_pre_changemtu`] (unless the caller ran it: `checked`); the change
+/// (`__netif_set_mtu`: the driver's `DeviceControl`, else the registry);
+/// `NETDEV_CHANGEMTU` with the old MTU, whose errno puts the old MTU back,
+/// notifies again (with the refused MTU as the old one) and is returned.
+pub(crate) fn netif_set_mtu_ext(name: &str, mtu: u32, checked: bool) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    let dev = lookup(name).ok_or(19)?;
+    if dev.mtu == mtu {
+        return Ok(());
+    }
+    if !checked {
+        netif_pre_changemtu(&dev)?;
+    }
+    let set = |mtu: u32| {
+        configure_device(
+            |e| e.name == name,
+            |e| {
+                e.mtu = mtu;
+                Ok(())
+            },
+        )
+    };
+    set(mtu)?;
+    let Some(now) = lookup(name) else {
+        return Ok(());
+    };
+    let err = nn::notifier_to_errno(nn::call_netdevice_notifiers_mtu(
+        nn::NETDEV_CHANGEMTU,
+        &now,
+        dev.mtu,
+    ));
+    if err != 0 {
+        // "setting mtu back and notifying everyone again, so that they have
+        // a chance to revert changes."
+        let _ = set(dev.mtu);
+        if let Some(back) = lookup(name) {
+            nn::call_netdevice_notifiers_mtu(nn::NETDEV_CHANGEMTU, &back, mtu);
         }
+        return Err(-err);
     }
     Ok(())
 }
@@ -3837,21 +3884,57 @@ pub fn set_mac(name: &str, mac: [u8; 6]) -> bool {
     try_set_mac(name, mac).is_ok()
 }
 
-/// Hardware-aware MAC mutation, preserving the driver's Linux errno.
+/// Hardware-aware MAC mutation, preserving the driver's Linux errno
+/// (Linux `netif_set_mac_address`, see [`netif_set_mac_address`]).
 pub fn try_set_mac(name: &str, mac: [u8; 6]) -> Result<(), i32> {
-    configure_device(
-        |e| e.name == name,
-        |e| {
-            if e.mac != mac {
-                e.ownership_epoch = next_ownership_epoch();
-            }
-            e.mac = mac;
-            e.addr_assign_type = 3;
-            Ok(())
+    netif_set_mac_address(name, mac, false)
+}
+
+/// Linux `netif_pre_changeaddr_notify` with `netif_set_mac_address`'s
+/// `netif_device_present` check first: -ENODEV, else a
+/// `NETDEV_PRE_CHANGEADDR` notifier's veto (the info carries `mac`).
+pub(crate) fn netif_pre_changeaddr(dev: &NetIfaceSnapshot, mac: [u8; 6]) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    if !netif_device_present(&dev.name) {
+        return Err(19);
+    }
+    let err = nn::notifier_to_errno(nn::call_netdevice_notifiers_info(
+        nn::NETDEV_PRE_CHANGEADDR,
+        &nn::NetdevNotifierInfo {
+            new_addr: Some(mac),
+            ..nn::NetdevNotifierInfo::new(dev)
         },
-    )?;
-    // `netif_set_mac_address`: NETDEV_CHANGEADDR after every successful
-    // set.
+    ));
+    if err != 0 {
+        return Err(-err);
+    }
+    Ok(())
+}
+
+/// Linux `netif_set_mac_address`: [`netif_pre_changeaddr`] (unless the
+/// caller ran it: `checked`); `ndo_set_mac_address` (the driver's
+/// `DeviceControl`, else the registry) only for a different address;
+/// `NET_ADDR_SET` and `NETDEV_CHANGEADDR` either way.
+pub(crate) fn netif_set_mac_address(name: &str, mac: [u8; 6], checked: bool) -> Result<(), i32> {
+    let dev = lookup(name).ok_or(19)?;
+    if !checked {
+        netif_pre_changeaddr(&dev, mac)?;
+    }
+    if dev.mac != mac {
+        configure_device(
+            |e| e.name == name,
+            |e| {
+                if e.mac != mac {
+                    e.ownership_epoch = next_ownership_epoch();
+                }
+                e.mac = mac;
+                e.addr_assign_type = 3;
+                Ok(())
+            },
+        )?;
+    } else {
+        with_features(name, |e| e.addr_assign_type = 3)?;
+    }
     crate::netdev_notifier::call_netdevice_notifiers_by_name(
         crate::netdev_notifier::NETDEV_CHANGEADDR,
         name,
