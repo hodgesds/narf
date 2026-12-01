@@ -1885,6 +1885,10 @@ fragmentation, a resolved neighbour) is built straight into a buffer of its
 queue's zero-copy pool (`NetIfaceSnapshot::tx_acquire_ipv4_proto`, the pool
 of the queue the driver picks for the flow) and sent owned
 (`xmit_frame_info`), as TCP segments are; anything else is built in memory.
+A zero-copy pool that runs dry is grown by `txq::TX_POOL_GROW_STEP` (8)
+buffers from a `system_wq` work (`txq::tx_pool_grow`, counted in
+`txq::stats::POOL_GROWN`; its free list keeps at most its cap), so a driver
+may register a pool that starts small.
 
 Traffic that is not new TCP data goes through the queue's qdisc
 (`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3): with the

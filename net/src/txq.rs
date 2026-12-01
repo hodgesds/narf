@@ -1577,6 +1577,57 @@ pub mod stats {
     pub static LONG_STOPS: AtomicU64 = AtomicU64::new(0);
     /// A frame was copied because its queue's zero-copy pool was empty.
     pub static POOL_EMPTY: AtomicU64 = AtomicU64::new(0);
+    /// Buffers growth added to transmit pools that ran dry.
+    pub static POOL_GROWN: AtomicU64 = AtomicU64::new(0);
+}
+
+// ── transmit pool growth ────────────────────────────────────────────────
+
+/// Buffers one growth step adds to a transmit pool that ran dry, up to the
+/// pool's cap.
+pub const TX_POOL_GROW_STEP: usize = 8;
+
+/// Pools waiting to grow, and the work that grows them.
+static POOL_GROW: IrqSafeSpinLock<Vec<Arc<narf_io::pool::DmaPool>>> =
+    IrqSafeSpinLock::new(Vec::new());
+static POOL_GROW_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(tx_pool_grow_work));
+
+/// A zero-copy transmit pool had no buffer for a frame the stack wanted to
+/// build in it: grow it by [`TX_POOL_GROW_STEP`] buffers, up to its cap,
+/// from a `system_wq` work (allocation stays off the packet path; the
+/// frame that found the pool empty is built in memory). Linux allocates
+/// each skb as it is built; a pool that starts small and grows when the
+/// traffic needs it is NARF's equivalent, without the up-front reservation
+/// of a pool sized for the ring's worst case.
+pub fn tx_pool_grow(pool: &Arc<narf_io::pool::DmaPool>) {
+    {
+        let mut list = POOL_GROW.lock();
+        if list.iter().any(|p| Arc::ptr_eq(p, pool)) {
+            return;
+        }
+        list.push(pool.clone());
+    }
+    if TX_ACTION_INLINE_FOR_TEST.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: the work is a static; it is never moved or freed.
+    let _ = unsafe { workqueue::queue_work(workqueue::system_wq(), &POOL_GROW_WORK) };
+}
+
+fn tx_pool_grow_work(_: WorkRef) {
+    tx_pool_grow_run();
+}
+
+/// Grow every pool waiting; the buffers added.
+pub fn tx_pool_grow_run() -> usize {
+    let pools = core::mem::take(&mut *POOL_GROW.lock());
+    let mut added = 0;
+    for pool in pools {
+        let n = pool.prefill(TX_POOL_GROW_STEP);
+        stats::POOL_GROWN.fetch_add(n as u64, Ordering::Relaxed);
+        added += n;
+    }
+    added
 }
 
 static LAST_REPORT: AtomicU64 = AtomicU64::new(0);

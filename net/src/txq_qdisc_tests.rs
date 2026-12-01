@@ -1221,6 +1221,51 @@ fn tc_txqueuelen_resizes_pfifo_fast() -> TestResult {
 }
 kernel_test_in!("net/txq/tc", tc_txqueuelen_resizes_pfifo_fast);
 
+// ── transmit pool growth (`net/txq/pool`) ──────────────────────────────
+
+/// A zero-copy pool that runs dry grows (`txq::tx_pool_grow`) by
+/// `TX_POOL_GROW_STEP` buffers from a work (its free list keeps at most its
+/// cap): the frame that found it empty is built in memory, the next ones in
+/// the pool again, and each dry spell grows it once.
+fn txq_pool_grows_when_it_runs_dry() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let name = iface::register("txpool%d", [2, 0, 0, 0, 0, 9], hook);
+    let pool = Arc::new(narf_io::pool::DmaPool::new(
+        2048,
+        narf_lib::id::DomainId::DRIVER_0,
+        12,
+    ));
+    let _ = pool.prefill(1);
+    iface::enable_zero_copy_tx_pools(&name, no_owned, alloc::vec![pool.clone()], 0);
+    let first = iface::tx_acquire(&name, 100);
+    let dry = iface::tx_acquire(&name, 100);
+    let twice = iface::tx_acquire(&name, 100);
+    let grown = super::tx_pool_grow_run();
+    let avail = pool.available();
+    let next = iface::tx_acquire(&name, 100);
+    // Drain it again.
+    let mut held = alloc::vec![first, next];
+    while let Some(f) = iface::tx_acquire(&name, 100) {
+        held.push(Some(f));
+    }
+    let capped = super::tx_pool_grow_run();
+    iface::unregister(&name);
+    kt_assert!(held[0].is_some(), "the prefilled buffer was not used");
+    kt_assert!(dry.is_none() && twice.is_none());
+    kt_assert_eq!(
+        grown,
+        super::TX_POOL_GROW_STEP,
+        "one growth step per dry pool"
+    );
+    kt_assert_eq!(avail, 8);
+    kt_assert!(held[1].is_some(), "the grown pool gave no buffer");
+    kt_assert_eq!(held.len(), 9);
+    kt_assert_eq!(capped, 8, "a second dry spell did not grow the pool");
+    drop(held);
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/pool", txq_pool_grows_when_it_runs_dry);
+
 // ── skb fields reaching queue selection (`net/tx-skb`) ─────────────────
 
 /// `rt_tos2priority` is `route.c`'s `ip_tos2prio[IPTOS_TOS(tos) >> 1]`:

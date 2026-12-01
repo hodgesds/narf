@@ -130,7 +130,7 @@ impl TxPoolSet {
         })
     }
 
-    fn acquire_pool(&self) -> Option<(u16, &DmaPool)> {
+    fn acquire_pool(&self) -> Option<(u16, &Arc<DmaPool>)> {
         let len = self.pools.len();
         let queue = self.next.fetch_add(1, Ordering::Relaxed) % len;
         self.acquire_pool_on(queue)
@@ -142,7 +142,7 @@ impl TxPoolSet {
         dst: [u8; 4],
         src_port: u16,
         dst_port: u16,
-    ) -> Option<(u16, &DmaPool)> {
+    ) -> Option<(u16, &Arc<DmaPool>)> {
         if !self.flow_affine {
             return self.acquire_pool();
         }
@@ -150,8 +150,8 @@ impl TxPoolSet {
         self.acquire_pool_on(queue)
     }
 
-    fn acquire_pool_on(&self, queue: usize) -> Option<(u16, &DmaPool)> {
-        Some((queue as u16, Arc::as_ref(self.pools.get(queue)?)))
+    fn acquire_pool_on(&self, queue: usize) -> Option<(u16, &Arc<DmaPool>)> {
+        Some((queue as u16, self.pools.get(queue)?))
     }
 
     fn pool(&self, queue: u16) -> Option<Arc<DmaPool>> {
@@ -2687,13 +2687,19 @@ impl NetIfaceSnapshot {
     fn tx_acquire_from_pool(
         &self,
         len: usize,
-        (queue, pool): (u16, &DmaPool),
+        (queue, pool): (u16, &Arc<DmaPool>),
     ) -> Option<crate::Frame> {
         if self.tx_headroom + len > pool.buf_len() {
             return None;
         }
+        let Some(buf) = pool.try_acquire() else {
+            // The pool ran dry: it grows from task context
+            // (`txq::tx_pool_grow`); this frame is built in memory.
+            crate::txq::tx_pool_grow(pool);
+            return None;
+        };
         Some(crate::Frame::with_offset_on_queue(
-            pool.try_acquire()?,
+            buf,
             self.tx_headroom as u32,
             len as u32,
             queue,
