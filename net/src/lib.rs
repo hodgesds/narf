@@ -245,6 +245,10 @@ pub struct Frame {
     /// The sending connection's share of its device-queue bytes
     /// (`skb->destructor = tcp_wfree`): returned when the frame is destroyed.
     tx_charge: Option<txq::TxCharge>,
+    /// The sender's transmit-timestamp request (`SKBTX_HW_TSTAMP` /
+    /// `SKBTX_SW_TSTAMP`), which lives as long as this frame or a driver's
+    /// reference to it ([`raw_sock::TxTstamp`]).
+    tx_tstamp: Option<alloc::sync::Arc<raw_sock::TxTstamp>>,
 }
 
 // `Frame` carries a `DmaBuffer` whose backing storage is referenced
@@ -278,6 +282,7 @@ impl Frame {
             tx_meta: TxMeta::plain(),
             rx_meta: RxMeta::default(),
             tx_charge: None,
+            tx_tstamp: None,
         }
     }
 
@@ -310,6 +315,7 @@ impl Frame {
             tx_meta: TxMeta::plain(),
             rx_meta: RxMeta::default(),
             tx_charge: None,
+            tx_tstamp: None,
         }
     }
 
@@ -317,6 +323,29 @@ impl Frame {
     #[inline]
     pub fn set_tx_charge(&mut self, charge: txq::TxCharge) {
         self.tx_charge = Some(charge);
+    }
+
+    /// Attach the sender's transmit-timestamp request (the packet socket
+    /// layer does, `sock_tx_timestamp`).
+    #[inline]
+    pub fn set_tx_tstamp(&mut self, tstamp: alloc::sync::Arc<raw_sock::TxTstamp>) {
+        self.tx_tstamp = Some(tstamp);
+    }
+
+    /// The frame's transmit-timestamp request, if its sender made one. A
+    /// driver that delivers the hardware timestamp after it has freed the
+    /// frame keeps a clone (Linux `skb_get` for the timestamp) or calls
+    /// [`raw_sock::TxTstamp::keep`].
+    #[inline]
+    pub fn tx_tstamp(&self) -> Option<&alloc::sync::Arc<raw_sock::TxTstamp>> {
+        self.tx_tstamp.as_ref()
+    }
+
+    /// `skb_tx_timestamp`: call where the Linux driver does, just before
+    /// the frame goes to the hardware ([`raw_sock::skb_tx_timestamp`]).
+    #[inline]
+    pub fn skb_tx_timestamp(&self) {
+        raw_sock::skb_tx_timestamp(self);
     }
 
     #[inline]

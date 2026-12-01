@@ -179,13 +179,15 @@ impl SocketFile {
                     raw.extend_from_slice(&a.body);
                     raw
                 });
-                let (timestamp, prio) = {
+                let (tsflags, prio) = {
                     let opts = self.options.lock();
-                    (opts.timestamping_flags & 1 != 0, opts.ext.priority)
+                    (opts.timestamping_flags, opts.ext.priority)
                 };
                 let txtime = self.take_send_txtime();
-                // `packet_snd`: `skb->priority = sockc.priority` on every frame.
-                match sock.sendmsg_timed(buf, name.as_deref(), timestamp, txtime, prio) {
+                // `packet_snd`: `sock_tx_timestamp` from the socket's
+                // `SO_TIMESTAMPING` flags, `skb->priority = sockc.priority`
+                // on every frame.
+                match sock.sendmsg_tsflags(buf, name.as_deref(), tsflags, txtime, prio) {
                     Ok(n) => SocketOpResult::Ok(n as u64),
                     Err(e) => sock_err(e),
                 }

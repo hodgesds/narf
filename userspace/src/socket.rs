@@ -8171,7 +8171,9 @@ impl SocketFile {
                     Ok(v) => v,
                     Err(e) => return SocketOpResult::Err(e),
                 };
-                if flags & !0x5d != 0 || self.domain != AF_PACKET {
+                // TX_HARDWARE | TX_SOFTWARE | RX_HARDWARE | RX_SOFTWARE |
+                // SOFTWARE | RAW_HARDWARE | OPT_TX_SWHW.
+                if flags & !0x405f != 0 || self.domain != AF_PACKET {
                     return SocketOpResult::Err(SockError::NotSupported);
                 }
                 opts.timestamping_flags = flags;

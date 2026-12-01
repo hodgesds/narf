@@ -1487,6 +1487,23 @@ is `packet_snd` / `packet_sendmsg_spkt` with Linux's errno order;
 cell set on every enqueue, error and device event), `set_filter`,
 `set_rcvbuf`, `with_opts` and `release` complete the surface.
 
+Transmit timestamps: `sendmsg_tsflags(data, sockaddr, tsflags, txtime,
+priority)` takes the socket's `SO_TIMESTAMPING` flags (`sock_tx_timestamp`):
+`SOF_TIMESTAMPING_TX_HARDWARE` puts the request's cookie in
+`TxTiming::timestamp_cookie` (`SKBTX_HW_TSTAMP`), `_TX_SOFTWARE` asks for a
+software one (`SKBTX_SW_TSTAMP`), `_OPT_TX_SWHW` reports both. The request
+is an `Arc<raw_sock::TxTstamp>` the frame carries (`Frame::tx_tstamp`); its
+pending error-queue record lives exactly as long as a holder does — the
+frame, a driver's clone (`skb_get`), or a request the driver `keep()`s to
+complete by cookie later. When the last holder goes without a timestamp,
+nothing is reported and nothing stays pending (Linux frees the skb). A
+driver calls `Frame::skb_tx_timestamp()` / `raw_sock::skb_tx_timestamp(&frame)`
+where Linux calls `skb_tx_timestamp`: a software request is answered at once
+(`__skb_tstamp_tx`, `ENOMSG`, no hardware time), unless the driver set
+`TxTstamp::set_in_progress()` (`SKBTX_IN_PROGRESS`) and the socket has no
+`OPT_TX_SWHW`. `complete_tx_timestamp(name, event)` delivers a hardware
+timestamp by cookie. At most 1024 requests are in flight at once.
+
 Delivery: `tcp_stack::rx_handler` calls `netif_receive(dev, frame)` after any
 XDP program and before L3 (`__netif_receive_skb_core`): frames of a device
 that is not up are not delivered; `eth_type_trans` sets the packet type and

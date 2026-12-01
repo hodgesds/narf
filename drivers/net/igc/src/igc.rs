@@ -1303,6 +1303,14 @@ impl Igc {
                 return Err(error);
             }
         };
+        // The reserved cookie is delivered (or failed) by maintenance after
+        // the frame completes: the request outlives the frame.
+        if let Some(tstamp) = frame
+            .tx_tstamp()
+            .filter(|_| timing.timestamp_cookie.is_some())
+        {
+            tstamp.keep();
+        }
         let result = match self.queues.get(q) {
             Some(queue) => queue.post_options(&self.hw, q, frame, meta, self.mtu(), options),
             None => {
