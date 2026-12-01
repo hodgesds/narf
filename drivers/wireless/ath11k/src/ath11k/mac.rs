@@ -10016,7 +10016,13 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 on_channel: false,
             }),
         };
-        let mut arg = ScanReqParams::start_scan_init(false, false);
+        // ath11k_wmi_start_scan_init, as for every scan: medium priority
+        // while the 11d scan prepares, PASSIVE_SCAN_START_TIME_ENHANCE when
+        // the firmware advertises it.
+        let mut arg = ScanReqParams::start_scan_init(
+            self.state_11d == State11d::Preparing,
+            self.svc(WMI_TLV_SERVICE_PASSIVE_SCAN_START_TIME_ENHANCE),
+        );
         arg.vdev_id = vdev_id;
         arg.scan_id = ATH11K_SCAN_ID;
         // Linux uses twice WIPHY_MAX_ROC_DURATION (10 s) so its delayed

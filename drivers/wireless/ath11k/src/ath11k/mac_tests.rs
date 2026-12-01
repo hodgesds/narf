@@ -4249,6 +4249,47 @@ kernel_test_in!(
     smoke_ath11k_mac_roc_waits_for_foreign_chan
 );
 
+/// The ROC scan goes through `ath11k_wmi_start_scan_init` like any other:
+/// with `WMI_TLV_SERVICE_PASSIVE_SCAN_START_TIME_ENHANCE` advertised it
+/// carries `WMI_SCAN_FLAG_EXT_PASSIVE_SCAN_START_TIME_ENHANCE`; the ROC
+/// fields are mac.c's: 2 * max ROC duration (10 s) dwell / max scan time,
+/// passive, one channel, burst_duration = duration, no probe-request
+/// filter on a single-pdev part.
+fn smoke_ath11k_mac_roc_scan_init() -> TestResult {
+    run(|| {
+        let reg = us_reg(false);
+        let (mut m, w) = started_mac(
+            caps(false, &[WMI_TLV_SERVICE_PASSIVE_SCAN_START_TIME_ENHANCE]),
+            Some(&reg),
+            FwCfg {
+                scan_completed: false,
+                ..Default::default()
+            },
+        );
+        w.lock().scan_events = vec![foreign_chan_ev(2437)];
+        ensure!(block(m.remain_on_channel(9, 2437, 200)).is_ok(), "ROC");
+        let mut a = ScanReqParams::start_scan_init(false, true);
+        a.vdev_id = 0;
+        a.scan_id = ATH11K_SCAN_ID;
+        a.dwell_time_active = 10_000;
+        a.dwell_time_passive = 10_000;
+        a.max_scan_time = 10_000;
+        a.scan_ctrl_flags |= scan_flag::PASSIVE;
+        a.chan_list = vec![2437];
+        a.burst_duration = 200;
+        let want = scan_start_cmd(&a).unwrap();
+        ensure!(
+            take_sent(&w)
+                .iter()
+                .find(|c| c.cmd_id == WMI_START_SCAN_CMDID)
+                == Some(&want),
+            "ROC START_SCAN with the start-time-enhance flag"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_roc_scan_init);
+
 fn smoke_ath11k_mac_connect_negatives() -> TestResult {
     run(|| {
         // VDEV_START_RESP with a failure status.
