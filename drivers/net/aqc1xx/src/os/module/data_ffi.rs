@@ -98,6 +98,7 @@ unsafe extern "C" {
 pub const XMIT_TRY: u32 = 0;
 pub const XMIT_REQUEUE: u32 = 1;
 pub const XMIT_OWNED: u32 = 2;
+pub const XMIT_COPY: u32 = 3;
 pub const XMIT_OK: i32 = 0;
 pub const XMIT_BUSY: i32 = 1;
 pub const XMIT_DROPPED: i32 = 2;
@@ -112,6 +113,7 @@ pub const SELECT_FRAME: u32 = 0;
 pub const SELECT_SKB: u32 = 1;
 /// `narf_netif_set_tx_backpressure` flags.
 pub const BP_USES_PICKED_QUEUE: u32 = 1 << 0;
+pub const BP_XMIT_COPY: u32 = 1 << 1;
 
 /// The TX frame record (`kabi_data::TXF_*`).
 pub const TXF_REC_LEN: usize = 64;

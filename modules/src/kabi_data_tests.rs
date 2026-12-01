@@ -208,7 +208,7 @@ fn smoke_kabi_data_owned_frames_cross_and_come_back() -> TestResult {
         set_tx_frame_callback(OWNER + 7, TOKEN, ifindex, xmit, dom) == ENODEV,
         set_tx_frame_callback(OWNER, TOKEN, ifindex, xmit, dom) == 0,
         set_tx_frame_callback(OWNER, TOKEN, ifindex, xmit, dom) == EBUSY,
-        set_tx_backpressure(OWNER, TOKEN, ifindex, query, select, 2) == EINVAL,
+        set_tx_backpressure(OWNER, TOKEN, ifindex, query, select, 1 << 2) == EINVAL,
         set_tx_backpressure(OWNER, TOKEN, ifindex, query, select, BP_USES_PICKED_QUEUE) == 0,
     ];
     let bp = narf_net::iface::lookup(&name).and_then(|s| s.tx_backpressure().cloned());
@@ -653,3 +653,99 @@ fn smoke_kabi_data_exports_are_cap_gated() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/kabi", smoke_kabi_data_exports_are_cap_gated);
+
+static COPY_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A module that runs `try_xmit_copy` itself: it records the lent frame's
+/// first byte and length and keeps the charge handle (`XMIT_COPY`).
+extern "C" fn xmit_copy_module(
+    _dev: u64,
+    _q: u32,
+    mode: u32,
+    charge: u64,
+    bytes: *const u8,
+    len: usize,
+    _meta: u64,
+) -> i32 {
+    if mode != XMIT_COPY || bytes.is_null() || len == 0 {
+        return XMIT_DROPPED;
+    }
+    // SAFETY: the kernel lends the frame for the call.
+    let first = unsafe { *bytes };
+    LAST_FRAME.store(charge, SeqCst);
+    COPY_SEEN.store((u64::from(first) << 32) | len as u64, SeqCst);
+    XMIT_OK
+}
+
+/// `BP_XMIT_COPY`: the lent frame crosses for the call and the sender's
+/// byte charge by handle; the connection's queued bytes stay charged until
+/// the module ends the handle (`narf_txf_free`, its clean), and a module
+/// that cannot be entered gives the charge straight back.
+fn smoke_kabi_data_try_xmit_copy_charge_crosses() -> TestResult {
+    const TOKEN: u64 = 0xffff_ff36;
+    let dom = DomainId::DRIVER_0;
+    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_netif_for_test(
+        OWNER,
+        TOKEN,
+        [2, 0, 0, 0, 0x36, 1],
+    ) else {
+        return TestResult::Fail("netif fixture unavailable");
+    };
+    let txq = txq_create(OWNER, 256, 33);
+    TXQ_H.store(txq, SeqCst);
+    let setup = [
+        set_tx_frame_callback(OWNER, TOKEN, ifindex, xmit_copy_module, dom) == 0,
+        set_tx_backpressure(OWNER, TOKEN, ifindex, query, select, BP_XMIT_COPY) == 0,
+    ];
+    let bp = narf_net::iface::lookup(&name).and_then(|s| s.tx_backpressure().cloned());
+    let queue = owner_txq(OWNER, txq);
+    let (Some(bp), Some(queue)) = (bp, queue) else {
+        narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+        return TestResult::Fail("queue contract not installed on the interface");
+    };
+    let account = narf_net::txq::TxAccount::new(36, queue);
+    let mut lent = vec![0u8; 90];
+    lent[0] = 0x44;
+    COPY_SEEN.store(0, SeqCst);
+    let sent = bp
+        .try_xmit_copy(
+            0,
+            &lent,
+            narf_net::TxMeta::plain(),
+            Some(account.charge(90)),
+        )
+        .is_ok();
+    let h = LAST_FRAME.load(SeqCst);
+    let mut results: Vec<bool> = setup.to_vec();
+    results.extend([
+        sent,
+        COPY_SEEN.load(SeqCst) == (0x44u64 << 32) | 90,
+        h != 0,
+        // The module holds the charge: the bytes are still queued.
+        account.queued() == 90,
+        held_count(OWNER, TOKEN) == 1,
+        frame_free(OWNER + 1, TOKEN, h) == EINVAL,
+        frame_free(OWNER, TOKEN, h) == 0,
+        account.queued() == 0,
+        frame_free(OWNER, TOKEN, h) == EINVAL,
+    ]);
+    // Without a charge the module still gets the bytes (handle 0).
+    let plain = bp
+        .try_xmit_copy(0, &lent, narf_net::TxMeta::plain(), None)
+        .is_ok()
+        && LAST_FRAME.load(SeqCst) == 0;
+    results.push(plain);
+    narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+    retire_token(OWNER, TOKEN);
+    // A retired device: the charge comes straight back.
+    let late = account.charge(30);
+    let refused = bp.try_xmit_copy(0, &lent, narf_net::TxMeta::plain(), Some(late))
+        == Err(TxRefusal::Dropped);
+    results.extend([refused, account.queued() == 0]);
+    let _ = owner_release(OWNER, txq);
+    if fail_at("copy", &results).is_some() {
+        return TestResult::Fail("try_xmit_copy's charge did not cross the KABI");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_data_try_xmit_copy_charge_crosses);

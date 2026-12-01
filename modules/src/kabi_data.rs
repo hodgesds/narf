@@ -102,6 +102,11 @@ pub const XMIT_REQUEUE: u32 = 1;
 /// The owned-frame send hook (`ndo_start_xmit` outside the queue contract:
 /// the IPC TX ring, packet sockets with a hardware timestamp request).
 pub const XMIT_OWNED: u32 = 2;
+/// `try_xmit_copy` for a module that set [`BP_XMIT_COPY`]: `rec[..rec_len]`
+/// is the stack's lent frame (for the call only), `frame` the sender's
+/// byte charge by handle (0: none), which the module owns from then on and
+/// ends with `narf_txf_free` (at its clean, or at once when it refuses).
+pub const XMIT_COPY: u32 = 3;
 
 pub const XMIT_OK: i32 = 0;
 pub const XMIT_BUSY: i32 = 1;
@@ -119,6 +124,9 @@ pub const SELECT_SKB: u32 = 1;
 /// `narf_netif_set_tx_backpressure` flags: every frame is sent on the queue
 /// the stack picked (`TxBackpressure::tx_uses_picked_queue`).
 pub const BP_USES_PICKED_QUEUE: u32 = 1 << 0;
+/// The module runs `try_xmit_copy` itself ([`XMIT_COPY`]): the lent bytes
+/// and the charge cross, and the driver's own copy path builds the skb.
+pub const BP_XMIT_COPY: u32 = 1 << 1;
 
 // ── the TX frame record ─────────────────────────────────────────────
 
@@ -383,6 +391,10 @@ pub(crate) enum Held {
     Frame(narf_net::Frame),
     /// A sender's timestamp request the module holds.
     Tstamp(Arc<narf_net::raw_sock::TxTstamp>),
+    /// A sender's byte charge riding a frame the module built
+    /// ([`XMIT_COPY`]; `skb->destructor`'s TSQ accounting), held for its
+    /// `Drop`.
+    Charge(#[allow(dead_code)] narf_net::txq::TxCharge),
 }
 
 /// Generation-checked slab: a handle is `generation << 32 | index + 1`.
@@ -638,6 +650,57 @@ impl ModuleTx {
         }
     }
 
+    /// `try_xmit_copy` in the module ([`XMIT_COPY`]): the lent bytes for the
+    /// call and the charge by handle. Not entered (unload, retired device):
+    /// the charge is taken back and the frame dropped.
+    pub(crate) fn offer_copy(
+        &self,
+        q: u16,
+        bytes: &[u8],
+        meta: narf_net::TxMeta,
+        charge: Option<narf_net::txq::TxCharge>,
+    ) -> Result<(), TxRefusal> {
+        if !narf_bus::driver_match::module_device_live(self.owner, self.token) {
+            return Err(TxRefusal::Dropped);
+        }
+        let h = match charge {
+            Some(c) => {
+                match with_dev_opt(self.owner, self.token, |d| d.slab.insert(Held::Charge(c))) {
+                    Some(h) => h,
+                    None => return Err(TxRefusal::Dropped),
+                }
+            }
+            None => 0,
+        };
+        let (xmit, token) = (self.xmit, self.token);
+        let packed = narf_bus::driver_match::pack_module_tx_meta(&meta);
+        let mut entered = false;
+        let rc = crate::call_in_module_context(self.owner, || {
+            entered = true;
+            xmit(
+                token,
+                u32::from(q),
+                XMIT_COPY,
+                h,
+                bytes.as_ptr(),
+                bytes.len(),
+                packed,
+            )
+        });
+        if !entered {
+            if h != 0 {
+                drop(slab_take(self.owner, self.token, h));
+            }
+            return Err(TxRefusal::Dropped);
+        }
+        let rc = if rc < 0 { XMIT_DROPPED } else { rc };
+        match rc & !XMIT_RETURNED {
+            XMIT_OK => Ok(()),
+            XMIT_BUSY => Err(TxRefusal::Busy),
+            _ => Err(TxRefusal::Dropped),
+        }
+    }
+
     /// `try_xmit_copy`'s skb: the lent bytes in queue `q`'s pool when it has
     /// a buffer (so the clean returns it there), else a coherent buffer of
     /// the frame's size in the module's domain; `None` when neither exists
@@ -847,11 +910,11 @@ impl narf_net::txq::TxBackpressure for ModuleTxBackpressure {
     ) -> Result<(), (TxRefusal, Option<narf_net::Frame>)> {
         self.tx.offer(q, XMIT_REQUEUE, frame, meta)
     }
-    /// The driver's `try_xmit_copy`, with the copy made here: the lent bytes
-    /// never reach module memory and the sender's charge stays in the
-    /// kernel frame. The order is the driver's (`aq_ndev_try_xmit_copy`):
-    /// a queue past the real ones drops, a stopped one is busy, an empty
-    /// frame drops, then the copy goes to `try_xmit`.
+    /// The driver's `try_xmit_copy`: with [`BP_XMIT_COPY`] the module's own
+    /// (`aq_ndev_try_xmit_copy`, its charge by handle); otherwise the copy
+    /// is made here, in the driver's order: a queue past the real ones
+    /// drops, a stopped one is busy, an empty frame drops, then the copy
+    /// goes to `try_xmit` with the charge in the kernel frame.
     fn try_xmit_copy(
         &self,
         q: u16,
@@ -859,6 +922,9 @@ impl narf_net::txq::TxBackpressure for ModuleTxBackpressure {
         meta: narf_net::TxMeta,
         charge: Option<narf_net::txq::TxCharge>,
     ) -> Result<(), TxRefusal> {
+        if self.flags & BP_XMIT_COPY != 0 {
+            return self.tx.offer_copy(q, frame, meta, charge);
+        }
         let Some(txq) = self.tx_queue(q) else {
             return Err(TxRefusal::Dropped);
         };
@@ -891,7 +957,7 @@ pub fn set_tx_backpressure(
     select: ModuleTxSelectFn,
     flags: u32,
 ) -> i32 {
-    if flags & !BP_USES_PICKED_QUEUE != 0 {
+    if flags & !(BP_USES_PICKED_QUEUE | BP_XMIT_COPY) != 0 {
         return EINVAL;
     }
     let tx = match module_tx(owner, dev, ifindex) {
@@ -918,7 +984,9 @@ pub fn set_tx_backpressure(
 /// the module holds: the kernel drops it (a pool buffer is freed, not
 /// recycled; the charge and request go with it).
 pub fn frame_free(owner: u64, dev: u64, h: u64) -> i32 {
-    match slab_take_if(owner, dev, h, |v| matches!(v, Held::Frame(_))) {
+    match slab_take_if(owner, dev, h, |v| {
+        matches!(v, Held::Frame(_) | Held::Charge(_))
+    }) {
         Some(frame) => {
             drop(frame);
             0

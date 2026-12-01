@@ -26,8 +26,10 @@
 //!   (`super::bus::narf_io::pool`), handed to the stack with
 //!   [`enable_zero_copy_tx_context`].
 //!
-//! A frame the stack lends (`try_xmit_copy`) is copied into the queue's pool
-//! by the kernel and arrives owned, so `TxCharge` never reaches module code.
+//! A frame the stack lends (`try_xmit_copy`) reaches the driver's own
+//! `try_xmit_copy` ([`tx_frame_upcall`]'s `XMIT_COPY`): the bytes for the
+//! call and the sender's byte charge as a [`txq::TxCharge`] handle, which
+//! rides the driver's skb until its clean drops it (`narf_txf_free`).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -60,10 +62,27 @@ pub mod txq {
         Dropped,
     }
 
-    /// A sender's byte charge. It stays in the kernel frame (a lent frame
-    /// is copied by the kernel), so no value reaches module code.
+    /// A sender's byte charge (`narf_net::txq::TxCharge`) by handle: the
+    /// kernel ends it — the connection's TSQ bytes come back — when this is
+    /// dropped (`narf_txf_free`).
     #[derive(Debug)]
-    pub enum TxCharge {}
+    pub struct TxCharge {
+        dev: u64,
+        handle: u64,
+    }
+
+    impl TxCharge {
+        pub(crate) fn new(dev: u64, handle: u64) -> Self {
+            Self { dev, handle }
+        }
+    }
+
+    impl Drop for TxCharge {
+        fn drop(&mut self) {
+            // SAFETY: the charge's own handle, released once.
+            let _ = unsafe { ffi::narf_txf_free(self.dev, self.handle) };
+        }
+    }
 
     /// `TxBackpressure`: registered for the interface with
     /// `narf_netif_set_tx_backpressure` (`iface::set_tx_backpressure`).
@@ -329,6 +348,8 @@ pub struct Frame {
     tx_meta: TxMeta,
     tx_timing: TxTiming,
     tstamp: Option<Arc<raw_sock::TxTstamp>>,
+    /// The sender's byte charge (`skb->destructor`), ended with the frame.
+    charge: Option<txq::TxCharge>,
 }
 
 fn le_u64(r: &[u8], o: usize) -> u64 {
@@ -357,6 +378,7 @@ impl Frame {
             tx_meta: TxMeta::plain(),
             tx_timing: TxTiming::default(),
             tstamp: None,
+            charge: None,
         }
     }
 
@@ -389,6 +411,7 @@ impl Frame {
             tx_meta: meta,
             tx_timing,
             tstamp: (ts != 0).then(|| Arc::new(raw_sock::TxTstamp::new(dev, ts))),
+            charge: None,
         })
     }
 
@@ -401,8 +424,9 @@ impl Frame {
         buf.into_kernel_frame().is_some()
     }
 
+    /// The sender's charge rides the frame until it is dropped.
     pub fn set_tx_charge(&mut self, charge: txq::TxCharge) {
-        match charge {}
+        self.charge = Some(charge);
     }
     pub fn buf(&self) -> &DmaBuffer {
         &self.buf
@@ -505,11 +529,13 @@ pub(crate) fn netif_unregistered(name: &str) {
 /// `iface::set_tx_backpressure`: the driver's per-queue contract becomes
 /// the interface's (`narf_netif_set_tx_backpressure`).
 pub(crate) fn set_tx_backpressure(name: &str, driver: Arc<dyn txq::TxBackpressure>) -> bool {
-    let flags = if driver.tx_uses_picked_queue() {
-        ffi::BP_USES_PICKED_QUEUE
-    } else {
-        0
-    };
+    // The driver's own `try_xmit_copy` runs here (`XMIT_COPY`).
+    let flags = ffi::BP_XMIT_COPY
+        | if driver.tx_uses_picked_queue() {
+            ffi::BP_USES_PICKED_QUEUE
+        } else {
+            0
+        };
     let found = {
         let mut g = NETIFS.lock();
         g.iter_mut().find(|n| n.name == name).map(|n| {
@@ -598,6 +624,9 @@ extern "C" fn tx_frame_upcall(
     meta: u64,
 ) -> i32 {
     let handed_back = ffi::XMIT_DROPPED | ffi::XMIT_RETURNED;
+    if mode == ffi::XMIT_COPY {
+        return xmit_copy(dev, q as u16, frame, rec, rec_len, meta);
+    }
     if rec.is_null() || rec_len < ffi::TXF_REC_LEN {
         return handed_back;
     }
@@ -655,6 +684,31 @@ extern "C" fn tx_frame_upcall(
             skb.into_kernel();
             handed_back
         }
+    }
+}
+
+/// `XMIT_COPY`: the driver's `try_xmit_copy` over the lent bytes, with the
+/// charge handle `charge` (0: none) owned from here on.
+fn xmit_copy(dev: u64, q: u16, charge: u64, bytes: *const u8, len: usize, meta: u64) -> i32 {
+    let charge = (charge != 0).then(|| txq::TxCharge::new(dev, charge));
+    let bp = NETIFS
+        .lock()
+        .iter()
+        .find(|n| n.dev == dev)
+        .and_then(|n| n.bp.clone());
+    let Some(bp) = bp else {
+        return ffi::XMIT_DROPPED;
+    };
+    let bytes = if bytes.is_null() || len == 0 {
+        &[][..]
+    } else {
+        // SAFETY: the kernel lends the frame's bytes for the call.
+        unsafe { core::slice::from_raw_parts(bytes, len) }
+    };
+    let meta = super::net::narf_net::iface::unpack_tx_meta(meta);
+    match bp.try_xmit_copy(q, bytes, meta, charge) {
+        Ok(()) => ffi::XMIT_OK,
+        Err(r) => refusal(r),
     }
 }
 
