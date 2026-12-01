@@ -163,6 +163,25 @@ pub fn release_native(iface: &str, queue: u32) {
         .lock()
         .retain(|(n, q, _)| n != iface || *q != queue);
 }
+/// Linux `xsk_get_pool_from_qid(dev, queue_id) != NULL`: an AF_XDP socket
+/// is bound to queue `queue` of `iface`. `xp_assign_dev` registers the
+/// pool at the queue in both modes, so this is a zero-copy socket's
+/// reservation ([`reserve_native`]) or a copy-mode socket's claim bound
+/// there.
+pub fn xsk_queue_bound(iface: &str, queue: u32) -> bool {
+    if NATIVE_QUEUES
+        .lock()
+        .iter()
+        .any(|(n, q, _)| n == iface && *q == queue)
+    {
+        return true;
+    }
+    CLAIMS.lock().iter().any(|c| {
+        c.socket.is_bound()
+            && c.socket.queue_id() == queue
+            && c.socket.bound_iface().is_some_and(|n| n == iface)
+    })
+}
 static CLAIM_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// Per-iface poll-mode bit. When set, the iface's RX IRQ is masked

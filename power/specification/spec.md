@@ -507,7 +507,15 @@ The endpoint's grant cannot authorize another PCI function or a Root Port.
 `PciWake::arm(SleepState, pci::pme::WakeState)` checks both current grants,
 the actual PME-support bit and `_PRW` sleep bound. It retains the GPE lease,
 calls `_DSW(1,Sx,Dx)` or `_PSW(1)` only when `_DSW` is absent, and enables the
-endpoint PME source with native readback. Both firmware methods may be absent;
+endpoint PME source with native readback. When the shared ACPI device PM
+(`acpi_device_pm`) already scanned the route's `_PRW` device and it can wake
+(the ACPI platform of another function under the same root port), the owner
+joins that device's reference-counted preparation instead
+(`acpi_enable_wakeup_device_power` / `acpi_disable_wakeup_device_power`:
+`_DSW(1, Sx, 3)` and the wake power resources once, `_DSW(0, 0, 0)` only at
+the last undo), so neither user disables the other's wake. GPE leases stay
+exclusive between `PciWake` owners (a second claim is `Busy`); ACPI device
+PM's `acpi_enable_gpe` references coexist with a lease. Both firmware methods may be absent;
 an existing failing method is a failure. The GPE lease preserves pre-existing
 and subsequently requested runtime enables. D3cold is refused because the
 power-resource/auxiliary-supply owner is absent. The route owner does not
@@ -1432,7 +1440,10 @@ impl AcpiPciPlatform {
 }
 // narf_power::acpi_device_pm — drivers/acpi/{power,device_pm,wakeup,scan,sleep}.c
 pub trait AcpiFirmware: Send + Sync { devices, exists, evaluate, execute, power_resource,
-    setup_gpe_for_wake, enable_gpe, disable_gpe, set_gpe_wake_mask, disable_all_gpes }
+    setup_gpe_for_wake, setup_block_gpe_for_wake /* default false */, enable_gpe,
+    disable_gpe, set_gpe_wake_mask, disable_all_gpes }
+pub struct DeviceWakeup { valid, gpe_device: Option<String>, gpe, sleep_state,
+    resources, prepare_count, enable_count }
 pub struct Firmware;                    // strict AML + narf_acpi::gpe_wake
 pub struct AcpiPm;                      // struct acpi_device PM state + power resources
 impl AcpiPm {
@@ -1449,16 +1460,33 @@ impl AcpiPm {
            acpi_device_update_power;
     pub fn acpi_dev_pm_get_state(&self, dev, may_wakeup, target) -> Result<(u8, u8), i32>;
     pub fn acpi_pm_device_sleep_state(&self, dev, may_wakeup, d_max_in) -> i32;
+    pub fn acpi_dev_pm_get_state_irq(&self, dev, may_wakeup, wake_irq, target)
+        -> Result<(u8, u8), i32>;               // dev->power.wakeirq at S0
+    pub fn acpi_pm_device_sleep_state_qos(&self, dev, may_wakeup, wake_irq,
+        no_power_off, d_max_in) -> i32;         // PM_QOS_FLAG_NO_POWER_OFF: D2 cap
     pub fn acpi_enable_wakeup_devices / acpi_disable_wakeup_devices(&self, sleep_state);
     pub fn acpi_enter_sleep_state_prep / acpi_sleep_prepare(&self, sleep_state) -> i32;
     pub fn acpi_power_off_prepare(&self);
+    pub fn acpi_device_power_add_dependent(&self, adev, key: u64, resume: DependentResume) -> i32;
+    pub fn acpi_device_power_remove_dependent(&self, adev, key: u64);
+    pub fn dependent_count(&self, resource: &str) -> usize;
+    pub fn acpi_turn_off_unused_power_resources(&self);   // only after acpi_bus_scan
+    pub fn acpi_add_pm_notifier(&self, adev, func: WakeNotify);  // + AML Notify handler
+    pub fn acpi_remove_pm_notifier(&self, adev);
+    pub fn acpi_pm_notify(&self, path, value) -> bool;      // acpi_pm_notify_handler
+    pub fn acpi_ev_implicit_notify(&self, gpe: u32) -> bool; // ACPI_GPE_DISPATCH_NOTIFY
+    pub fn acpi_bus_scan(&self);                          // acpi_scan_init's PM part
 }
+pub type DependentResume = Arc<dyn Fn() + Send + Sync>;  // pm_request_resume
 pub unsafe fn acpi_power_off(slp_typ_a: u8, slp_typ_b: u8);   // x86_64
 pub fn acpi_target_system_state() -> u8;
 // narf_power::pci_acpi — drivers/acpi/pci_irq.c
 pub struct PciIrq { pub gsi: u32, pub level: bool, pub active_low: bool }
 pub fn acpi_pci_irq_lookup(endpoint: &Cap<BusDeviceCap, Write>, device: BusDevice,
-                           pin: u8) -> Option<PciIrq>;   // _PRT walk + link _CRS
+                           pin: u8) -> Option<PciIrq>;   // _PRT walk + link _CRS,
+    // else acpi_pci_link_allocate: _PRS, penalties (acpi_isa_irq_penalty,
+    // acpi_irq_pci_sharing_penalty), _SRS of an IRQ / Extended IRQ
+    // descriptor in the _PRS sense (shared when level), kept per link
 pub fn acpi_pm_start(state: u8);  pub fn acpi_pm_end();
 pub struct AcpiPmTransition;          // begin(state) .. Drop = acpi_pm_end
 pub struct PciDevPm;                    // struct pci_dev's PM fields
@@ -1532,7 +1560,30 @@ companion can wake wakeup-capable and disables its wakeup. `AcpiPm` scans a
 namespace device on first use (`_PS0`/`_PR0` power manageable, `_PRx`/`_PSx`
 states, D3cold when `_PR0` and `_PR3` are populated, `_PRW` GPE / sleep
 state / reference-counted power resources sorted by resource order, then
-`_DSW(0,0,0)`) and initializes its power state as `acpi_bus_attach` does.
+`_DSW(0,0,0)`) and initializes its power state as `acpi_bus_attach` does. A
+`_PRW` whose first element is `{GPE block device, index}` is extracted with
+`gpe_device` set, but `setup_block_gpe_for_wake` fails (Linux 7.4 installs no
+ACPI0006 block: `acpi_install_gpe_block` has no caller), so the device is not
+wake-capable and no FADT GPE of that number is touched. A power resource
+keeps its dependents (`acpi_device_power_add_dependent`: the `_PR0` resources
+of a power-manageable companion; `pci_acpi_setup` adds the PCI function when
+its companion can wake, through `PciPlatformWake::power_add_dependent`, a
+deferred platform at resolution); `__acpi_power_on` of a resource with more
+than one dependent calls each one's `pm_request_resume` (`PciDevPm::
+pm_request_resume`, the runtime-PM owner's request). `acpi_turn_off_unused_
+power_resources` (reverse registration order, on and unreferenced → `_OFF`)
+acts only after `acpi_bus_scan` scanned every namespace device, since NARF
+scans on demand; `acpi_pm_end` then runs it too. The DMI quirk list that
+skips it is not ported. `pci_acpi_setup` also adds the companion's PM
+notifier (`PciPlatformWake::add_pm_notifier`, `acpi_add_pm_notifier` with
+`pci_acpi_wake_dev`): an AML `Notify(dev, 2)` reaches `acpi_pm_notify_handler`
+through `narf_aml::sync::register_notify_handler`, and an SCI GPE without
+`_Lxx`/`_Exx` notifies every scanned device whose valid `_PRW` names it
+(`acpi_device_pm::acpi_ev_implicit_notify`, called by the platform's GPE
+dispatch). `PciDevPm::pci_acpi_wake_dev` ends PME polling, clears a latched
+PME_Status (not in D3cold), reports `pm_wakeup_event(dev, 100)` and calls
+`pm_request_resume`. No wakeup source exists for ACPI devices, so
+`pm_wakeup_ws_event(adev->wakeup.ws, ..)` has no target.
 `acpi_target_system_state()` is S3 while `suspend` runs its device phases
 (x86_64, `acpi_suspend_begin` … `acpi_pm_end`), S4 during a platform-mode
 hibernation's freeze/snapshot/thaw and again for its poweroff phase
@@ -1556,11 +1607,30 @@ is runtime-suspended (`set_runtime_suspended`) outside D3cold with
 `pci_refresh_power_state`, `set_d3cold_allowed`, `pme_poll`,
 `on_pme_list`, `set_runtime_suspended`, `set_resume_request`,
 `pci_check_pme_status`, `pci_pme_wakeup`, `pci_pme_list_scan`,
-`pme_list_len`, `PME_TIMEOUT_MS`.
-Not modelled: runtime-PM
-interplay, PTM, `pci_dev_wait`, bridges' `skip_bus_pm` and D3cold
-hierarchy, the poll list's bridge check, `pci_restore_bars`, and the PCIe
-parts of `pci_save_state`.
+`pme_list_len`, `PME_TIMEOUT_MS`. `runtime_pm_pci::link_pci_dev_pm(&node,
+Some(&dev_pm))` makes a function's runtime-PM node its owner:
+`pm_runtime_suspended` is the node's `RPM_SUSPENDED`, `pm_request_resume`
+(poll-list PME, ACPI wake notify, power-resource dependent) queues the node's
+resume, runtime suspend runs `pci_runtime_suspend_wake(target)`
+(`__pci_enable_wake(dev, target, pci_dev_run_wake(dev))`, undone if the
+transition fails) and runtime resume `pci_runtime_resume_wake`
+(`__pci_enable_wake(dev, D0, false)`); `note_runtime_state` keeps
+`current_state` in step. New: `set_runtime_pm`, `pm_runtime_suspended`,
+`pm_request_resume`, `pci_dev_run_wake`, `pci_acpi_wake_dev`.
+Every `PciDevPm` is registered by address for the `bus->self` walks:
+`pci_no_d1d2()` (own `set_no_d1d2` quirk or the parent bridge's; D1/D2
+support masked at `pci_pm_init`, D1/D2 requests ignored, a platform D1/D2
+choice becomes D3hot), `set_no_d3` (`PCI_DEV_FLAGS_NO_D3`: D3 requests
+ignored), a function left in D0 by `suspend_noirq` sets its parent bridge's
+`skip_bus_pm`, and a bridge entering D3cold marks every function on its
+secondary..subordinate buses D3cold (`__pci_bus_set_current_state`). A D3hot
+exit without No_Soft_Reset runs `pci_dev_wait(PCIE_RESET_READY_POLL_MS)`
+(Command register until not all-ones, 1/2/4… ms, `-ENOTTY`; failure leaves
+the function D3cold and `pci_power_up` `-EIO`); `PciSleepIo::read_command`
+defaults to ready. Not modelled: direct-complete / smart-suspend (no
+prepare / complete phase in `device_pm`), PTM, RRS Software Visibility and
+link retraining in `pci_dev_wait`, the poll list's bridge check,
+`pci_restore_bars`, and the PCIe parts of `pci_save_state`.
 
 ### 3.6 System transitions
 
@@ -2133,7 +2203,17 @@ drain cadence.
 - **P-states:** Intel HWP (Hardware P-States) preferred; fallback
   to ACPI `_PSS`. AMD CPPC analogous.
 - **Suspend:** ACPI S3 via `FADT`'s `PM1a_CNT` block; S4 via
-  `hibernate` image written to a pre-configured partition.
+  `hibernate` image written to a pre-configured partition. Past the
+  production / test S3 gate (and only there), the entry finishes Linux's
+  `acpi_sleep_prepare(S3)` (`acpi_enable_wakeup_devices(S3)`,
+  `\_SST(3)`) and sleeps through `acpi_hw_legacy_sleep` (all GPEs off, only
+  the wake GPEs on, SLP_TYP then SLP_EN); the wake path, or a sleep that did
+  not happen, runs `acpi_leave_sleep_state_prep` (SLP_TYP back to `\_S0_`,
+  `s0_slp_typ()`) and `acpi_pm_finish`'s `acpi_disable_wakeup_devices(S3)` +
+  `acpi_leave_sleep_state(S3)` (`\_SST(2)`, GPEs off then the runtime set,
+  `\_WAK(3)`, WAK_STS cleared, power / sleep button events enabled,
+  `\_SST(1)`), before the devices resume (Linux runs `acpi_pm_finish` after
+  the noirq resume phase). Unarmed S3 is unchanged.
 - **Thermal:** MSR-based package temperature + ACPI thermal zones.
 
 ### aarch64

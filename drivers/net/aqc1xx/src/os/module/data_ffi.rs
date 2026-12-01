@@ -63,6 +63,21 @@ unsafe extern "C" {
         out_queues: *mut u64,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
+    pub fn narf_netif_ring_rx_dma(
+        dev: u64,
+        ifindex: u32,
+        ring: u32,
+        dma_dev: u64,
+        dma: u64,
+        offset: u32,
+        len: u32,
+        queue: u32,
+        vlan: u32,
+        csum: u32,
+        hash: u32,
+        hash_type: u32,
+        timestamp_ns: u64,
+    ) -> i32;
     pub fn narf_netif_ring_rx(
         dev: u64,
         ifindex: u32,
@@ -98,6 +113,10 @@ unsafe extern "C" {
 pub const XMIT_TRY: u32 = 0;
 pub const XMIT_REQUEUE: u32 = 1;
 pub const XMIT_OWNED: u32 = 2;
+pub const XMIT_COPY: u32 = 3;
+/// `narf_netif_ring_rx_dma`'s `-ENOBUFS`: the kernel took the buffer and
+/// dropped the frame.
+pub const RING_RX_FULL: i32 = -105;
 pub const XMIT_OK: i32 = 0;
 pub const XMIT_BUSY: i32 = 1;
 pub const XMIT_DROPPED: i32 = 2;
@@ -112,6 +131,7 @@ pub const SELECT_FRAME: u32 = 0;
 pub const SELECT_SKB: u32 = 1;
 /// `narf_netif_set_tx_backpressure` flags.
 pub const BP_USES_PICKED_QUEUE: u32 = 1 << 0;
+pub const BP_XMIT_COPY: u32 = 1 << 1;
 
 /// The TX frame record (`kabi_data::TXF_*`).
 pub const TXF_REC_LEN: usize = 64;

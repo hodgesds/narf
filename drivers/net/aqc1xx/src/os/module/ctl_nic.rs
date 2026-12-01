@@ -150,6 +150,10 @@ pub struct LinkKsettings {
     pub speed_mbps: Option<u32>,
     /// `None` reports `DUPLEX_UNKNOWN`; `Some(true)` is full duplex.
     pub full_duplex: Option<bool>,
+    /// `ksettings->lanes` (0: not reported). Netlink LINKMODES_GET reports
+    /// it only for a driver with [`NicControl::cap_link_lanes_supported`]
+    /// (`linkmodes_prepare_data`); LINKMODES_SET starts from it.
+    pub lanes: u32,
 }
 
 /// Linux `PORT_TP`.
@@ -191,6 +195,12 @@ pub struct LinkKsettingsSet {
     pub lp_advertising: u128,
     /// The request came from legacy ETHTOOL_SSET.
     pub legacy: bool,
+    /// `ksettings->lanes`: 0 from the ioctls (their `struct
+    /// ethtool_link_settings` has no lanes); netlink LINKMODES_SET sends
+    /// the driver's reported lanes with `ETHTOOL_A_LINKMODES_LANES` applied
+    /// (`ethnl_update_linkmodes`: 0 again when autoneg is off and no LANES
+    /// came).
+    pub lanes: u32,
 }
 
 /// Linux `struct ethtool_wolinfo` as `set_wol` gets it.

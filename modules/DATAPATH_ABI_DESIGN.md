@@ -858,11 +858,10 @@ narf_pci_pm_unregister(dev) -> i32
   context's retirement (failed probe, unload) withdraws the registration,
   so system PM never calls unmapped module text.
 
-Still Rust-only: the PCI remove upcall (module exit removes every
-function). The datapath (the transmit-queue contract, owned frames, the
-`Interface` registry adapter and native XDP) and the control plane
-(ethtool, the PHC, MACsec, hwmon, the PCI shutdown upcall and platform
-services) are carried by the next two sections.
+The datapath (the transmit-queue contract, owned frames, the `Interface`
+registry adapter and native XDP) and the control plane (ethtool, the PHC,
+MACsec, hwmon, the PCI shutdown and remove upcalls and platform services)
+are carried by the next two sections.
 
 ## Module netdev datapath: owned frames, queue contract, pools, rings, XDP
 
@@ -902,6 +901,7 @@ narf_netif_set_rss(dev, ifindex, key, key_len, table, table_len) -> i32    NetIf
 narf_netif_set_queue_affinity(dev, ifindex, q, core, irq) -> i32           NetIface
 narf_netif_ring_attach_state(dev, ifindex, out_all, out_queues) -> i32     NetIface
 narf_netif_ring_rx(dev, ifindex, ring, frame, len, queue, vlan, csum, hash, hash_type, ts) -> i32 NetIface
+narf_netif_ring_rx_dma(dev, ifindex, ring, dma_dev, dma, offset, len, queue, vlan, csum, hash, hash_type, ts) -> i32 NetIface
 narf_netif_set_xdp(dev, ifindex, callback, features) -> i32                NetIface
 narf_xdp_prog_release(prog) -> i32                                         NetIface
 narf_xdp_run(prog, hard, hard_len, rec, rec_len) -> i64                    NetIface
@@ -937,11 +937,16 @@ narf_xdp_target_release(target) -> i32                                     NetIf
   frame.into_parts().0)`). A frame still held when the device context
   retires is a buffer the device may yet read, so its memory is
   quarantined; its charge and request are released.
-- **No byte charge crosses.** `try_xmit_copy` (a frame the stack lends) is
-  copied by the kernel into the queue's pool (or a coherent buffer of the
-  module's domain), with the charge attached, and offered owned; the
-  order of the checks is the driver's (queue past the real ones, stopped,
-  empty).
+- **The byte charge crosses.** A module that sets `BP_XMIT_COPY` (bit 1 of
+  `narf_netif_set_tx_backpressure`'s flags) runs `try_xmit_copy` itself:
+  the owned-frame callback's mode 3 lends the stack's frame
+  (`rec`/`rec_len` are its bytes, for the call) and passes the sender's
+  byte charge as a handle in `frame` (0 none), which the module owns and
+  ends with `narf_txf_free` when its skb goes (or at once on a refusal).
+  Without the flag the kernel copies the lent frame into the queue's pool
+  (or a coherent buffer of the module's domain), with the charge attached,
+  and offers it owned, in the driver's order of checks (queue past the
+  real ones, stopped, empty).
 - **Reachability.** The record's CPU address is the reason
   `narf_dma_alloc_mapped` returns one ("DMA safety"): the kernel's direct
   map is reachable from module scope, so the pointer grants nothing the
@@ -981,11 +986,14 @@ offloads come from the interface entry; queue counts, RSS (key and
 indirection table of stack queues) and per-queue affinity (CPU, kernel
 vector) are pushed by the module. `rx_ring` / `rx_queue_ring(q)` are
 kernel rings; which ones consumers took is `narf_netif_ring_attach_state`,
-which the module samples on its poller pass and then attaches its own
-rings, so a consumer's first frames arrive within a poller period. The
-module pushes each consumer copy with `narf_netif_ring_rx`
-(`narf_netif_rx_meta`'s skb fields, copied before return; a full ring
-drops, `-ENOBUFS`). The IPC TX ring is drained by a kernel task into the
+which the module samples at the start of every receive pass (and on its
+poller pass) and then attaches its own rings, so the first frame received
+after a take reaches the consumer. The module hands each consumer copy over
+with `narf_netif_ring_rx_dma`: the coherent buffer the driver copied into
+becomes the consumer's frame in place (one copy, as built in; `0` or
+`-ENOBUFS`, a full ring, took the buffer, anything else left it the
+module's), or pushes it with `narf_netif_ring_rx` (`narf_netif_rx_meta`'s
+skb fields, copied before return; a full ring drops, `-ENOBUFS`). The IPC TX ring is drained by a kernel task into the
 owned-frame callback (mode 2). The device's retirement unregisters the
 adapter and closes its producers.
 
@@ -1020,11 +1028,10 @@ staging.
 - **An owned frame between devices.** `ndo_xdp_xmit` and a redirect lend
   bytes for the call, as the kernel's own XDP path does (no refcounted
   `xdp_frame` with a return path exists in-tree either).
-- **Attach latency of a ring consumer.** A ring taken in the kernel is
-  attached on the module's next poller pass (≤ 1 ms); the frames in
-  between go to the stack only.
-- **A module-side copy of a lent frame.** The module's pool has no
-  `try_acquire`: the kernel copies a lent frame before the module sees it.
+- **A pool buffer for a lent frame.** The module's pool has no
+  `try_acquire`, so the driver's `try_xmit_copy` copies a lent frame into
+  a coherent buffer of its own (the built-in driver uses the queue's pool
+  when it has a buffer free).
 
 ## Control plane: op channels and PCI platform services
 
@@ -1053,14 +1060,17 @@ narf_macsec_set_offload(dev, ifindex, version, callback, cookie) -> i32
 narf_macsec_clear_offload(dev, ifindex) -> i32
 narf_macsec_secy_get(dev, handle, out, cap, out_len) -> i32
 narf_macsec_secy_state(dev, handle, out_flags) -> i32
-narf_macsec_sa_set_next_pn(dev, handle, rx, sci, an, pn) -> i32
+narf_macsec_sa_set_next_pn(dev, handle, rx, sci, an, pn, sa_id) -> i32
 narf_macsec_pn_wrapped(dev, handle, an) -> i32
 narf_pci_register_shutdown(dev, callback, cookie) -> i32
+narf_pci_register_remove(dev, callback, cookie) -> i32
 narf_pci_of_node_props(dev, out, cap, out_len) -> i32
+narf_pci_of_mac_nvmem(dev, out) -> i32
 narf_pci_intx_pin(dev, out_pin) -> i32
 narf_pci_intx_route(dev, out_line, out_flags) -> i32
 narf_pci_intx_bind(dev, callback, cookie, out_vector) -> i32
 narf_pci_intx_unmask(dev) -> i32
+narf_pci_intx_set_wake(dev, on) -> i32
 narf_pci_intx_release(dev) -> i32
 narf_mmio_read64(dev, bar, off, out) -> i32
 narf_mmio_write64(dev, bar, off, value) -> i32

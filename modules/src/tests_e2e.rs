@@ -2541,7 +2541,7 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
     // resolved each against KSYMTAB with its signature CRC. (Driving them
     // needs an Atlantic function: the in-kernel smokes in `modules/kabi`
     // run the same channels with a fixture device.)
-    const CONTROL_PLANE: [&[u8]; 12] = [
+    const CONTROL_PLANE: [&[u8]; 13] = [
         b"narf_netif_set_ethtool_callback\0",
         b"narf_netif_set_driver_info\0",
         b"narf_netif_set_fw_version\0",
@@ -2552,6 +2552,7 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
         b"narf_macsec_secy_get\0",
         b"narf_pci_register_shutdown\0",
         b"narf_pci_of_node_props\0",
+        b"narf_pci_register_remove\0",
         b"narf_pci_intx_bind\0",
         b"narf_mmio_read64\0",
     ];
@@ -2563,7 +2564,7 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
     // the registry adapter's rings and native XDP are imports, which must
     // all resolve (cap-gated) for init to run. Searched in the decompressed
     // image: the staged fixture is LZ4.
-    const DATAPATH: [&[u8]; 12] = [
+    const DATAPATH: [&[u8]; 13] = [
         b"narf_netif_set_tx_frame_callback\0",
         b"narf_netif_set_tx_backpressure\0",
         b"narf_netif_set_tx_pools\0",
@@ -2574,6 +2575,7 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
         b"narf_tx_tstamp_op\0",
         b"narf_netif_publish_rings\0",
         b"narf_netif_ring_rx\0",
+        b"narf_netif_ring_rx_dma\0",
         b"narf_netif_set_xdp\0",
         b"narf_xdp_run\0",
     ];

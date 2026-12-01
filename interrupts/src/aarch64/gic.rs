@@ -23,7 +23,7 @@
 //! accessors carry `compiler_fence(SeqCst)` on both sides (AGENTS.md
 //! invariant #4).
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use narf_arch::aarch64::mmio::{read_u32, write_u32, write_u8};
 use narf_arch::aarch64::sysreg;
 
@@ -54,6 +54,18 @@ static DIST_LEN: AtomicUsize = AtomicUsize::new(QEMU_GICD_LEN);
 static CPU_PA: AtomicUsize = AtomicUsize::new(QEMU_GICR_BASE);
 static CPU_LEN: AtomicUsize = AtomicUsize::new(GICC_MAP_MIN);
 static REDIST_STRIDE: AtomicUsize = AtomicUsize::new(GICR_STRIDE_V3);
+/// GICv3: length of the first redistributor region (`reg` entry 1).
+static RDIST_LEN: AtomicUsize = AtomicUsize::new(GICR_STRIDE_V3);
+/// GICv3: the devicetree gave `redistributor-stride`.
+static RDIST_STRIDE_EXPLICIT: AtomicBool = AtomicBool::new(false);
+/// GICv3: each CPU's redistributor frame as [`populate_rdist`] found it
+/// (`gic_data_rdist()->rd_base`'s physical address); 0 = not resolved, the
+/// base + `index * stride` layout then.
+static GICR_PA: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];
+/// The affinity each `GICR_PA` entry was resolved for.
+static GICR_AFF: [AtomicU32; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU32::new(u32::MAX) }; narf_lib::percpu::MAX_CPUS];
 /// `true` once [`probe`] selected the GICv2 backend. The single static
 /// the trap path branches on.
 static V2: AtomicBool = AtomicBool::new(false);
@@ -185,6 +197,8 @@ fn install(d: &GicDescription) {
         d.redist_stride.map_or(GICR_STRIDE_V3, |s| s as usize),
         Ordering::Relaxed,
     );
+    RDIST_LEN.store(d.cpu.len as usize, Ordering::Relaxed);
+    RDIST_STRIDE_EXPLICIT.store(d.redist_stride.is_some(), Ordering::Relaxed);
     let v2 = d.version == GicVersion::V2;
     V2.store(v2, Ordering::SeqCst);
     VERSION.store(if v2 { 2 } else { 3 }, Ordering::Release);
@@ -234,18 +248,134 @@ fn map_gicd() {
     }
 }
 
-/// Map `cpu_index`'s redistributor frame (GICv3 only). Called on that CPU,
-/// or for it by the BSP before it starts; mapping per CPU keeps us from
-/// mapping frames for CPUs the machine does not implement.
+/// `GICR_TYPER` of the redistributor frame at `pa`. Before the MMU
+/// handoff (no distributor mapping yet) the boot tables' Device block
+/// reaches it physically, as `init_bsp` reaches the frames; after it, a
+/// one-page `ioremap` that is dropped again.
+fn read_gicr_typer(pa: u64) -> Option<u64> {
+    use crate::its_core::reg::GICR_TYPER;
+    if GICD_VA.load(Ordering::Acquire) == 0 {
+        // SAFETY: pre-handoff, a firmware-described redistributor frame in
+        // the boot identity window; GICR_TYPER is read-only.
+        let lo = unsafe { read_u32((pa as usize + GICR_TYPER) as *mut u32) };
+        // SAFETY: as above, the upper word.
+        let hi = unsafe { read_u32((pa as usize + GICR_TYPER + 4) as *mut u32) };
+        return Some(u64::from(lo) | u64::from(hi) << 32);
+    }
+    // SAFETY: firmware-described redistributor frame, mapped Device.
+    let m = unsafe {
+        narf_memory::ioremap::ioremap(pa, 0x1000, narf_memory::ioremap::MmioAttrs::Device)
+    }
+    .ok()?;
+    let va = m.va() as usize;
+    // SAFETY: the mapping made just above; GICR_TYPER is read-only.
+    let lo = unsafe { read_u32((va + GICR_TYPER) as *mut u32) };
+    // SAFETY: as above.
+    let hi = unsafe { read_u32((va + GICR_TYPER + 4) as *mut u32) };
+    // SAFETY: mapping made above, not shared.
+    unsafe { narf_memory::ioremap::iounmap(m) };
+    Some(u64::from(lo) | u64::from(hi) << 32)
+}
+
+/// The MPIDR affinity `cpu_index` runs with: its `cpu_logical_map` entry
+/// once that CPU registered it, this CPU's own for the BSP, otherwise the
+/// MPIDR the AP bring-up hands PSCI `CPU_ON` (the logical index).
+fn cpu_affinity(cpu_index: u32) -> u32 {
+    narf_arch::aarch64::cpu::mpidr_aff_of(cpu_index).unwrap_or_else(|| {
+        if cpu_index == 0 {
+            narf_arch::aarch64::cpu::mpidr_aff()
+        } else {
+            crate::its_fw::mpidr_to_aff(u64::from(cpu_index))
+        }
+    })
+}
+
+/// Linux `gic_populate_rdist` for `cpu_index` with affinity `aff`: the
+/// redistributor frame whose `GICR_TYPER` affinity matches, from the
+/// firmware description the ITS discovery collected (ACPI MADT GICR / GICC
+/// structures, or every devicetree redistributor region with
+/// `redistributor-stride`) or, before that, the devicetree's first region.
+/// Records and returns the frame's physical base; `None` (the base + `index
+/// * stride` layout stays) when no frame matches.
+fn populate_rdist(cpu_index: u32, aff: u32) -> Option<u64> {
+    let slot = cpu_index as usize;
+    if slot >= narf_lib::percpu::MAX_CPUS {
+        return None;
+    }
+    let found = match super::its::firmware_rdists() {
+        Some((regions, stride, gicc)) => {
+            crate::its_fw::populate_rdist(&regions, stride, &gicc, aff, read_gicr_typer)
+        }
+        None => {
+            let region = (
+                CPU_PA.load(Ordering::Relaxed) as u64,
+                RDIST_LEN.load(Ordering::Relaxed) as u64,
+            );
+            let stride = RDIST_STRIDE_EXPLICIT
+                .load(Ordering::Relaxed)
+                .then(|| REDIST_STRIDE.load(Ordering::Relaxed) as u64);
+            crate::its_fw::populate_rdist(&[region], stride, &[], aff, read_gicr_typer)
+        }
+    };
+    let (pa, _) = found?;
+    GICR_PA[slot].store(pa, Ordering::Release);
+    GICR_AFF[slot].store(aff, Ordering::Release);
+    Some(pa)
+}
+
+/// Physical base of `cpu_index`'s redistributor frame: the one
+/// [`populate_rdist`] found, else the first region's base plus `index *
+/// stride` (QEMU virt's layout).
+fn rdist_pa(cpu_index: u32) -> usize {
+    let slot = cpu_index as usize;
+    if slot < narf_lib::percpu::MAX_CPUS {
+        let pa = GICR_PA[slot].load(Ordering::Acquire);
+        if pa != 0 {
+            return pa as usize;
+        }
+    }
+    CPU_PA.load(Ordering::Relaxed) + slot * REDIST_STRIDE.load(Ordering::Relaxed)
+}
+
+/// Map `cpu_index`'s redistributor frame (GICv3 only), found by its
+/// affinity ([`populate_rdist`]) the first time. Called on that CPU, or for
+/// it by the BSP before it starts; mapping per CPU keeps us from mapping
+/// frames for CPUs the machine does not implement.
 fn map_gicr(cpu_index: u32) {
     let slot = cpu_index as usize;
-    if is_v2() || slot >= narf_lib::percpu::MAX_CPUS || GICR_VA[slot].load(Ordering::Acquire) != 0 {
+    if is_v2() || slot >= narf_lib::percpu::MAX_CPUS {
+        return;
+    }
+    if GICR_PA[slot].load(Ordering::Acquire) == 0 {
+        let _ = populate_rdist(cpu_index, cpu_affinity(cpu_index));
+    }
+    if GICR_VA[slot].load(Ordering::Acquire) != 0 {
         return;
     }
     let stride = REDIST_STRIDE.load(Ordering::Relaxed);
-    let phys = CPU_PA.load(Ordering::Relaxed) + slot * stride;
-    if let Some(va) = ioremap_device(phys, stride) {
+    if let Some(va) = ioremap_device(rdist_pa(cpu_index), stride) {
         GICR_VA[slot].store(va, Ordering::Release);
+    }
+}
+
+/// On the CPU itself (`gic_cpu_init` → `gic_populate_rdist` reads this
+/// CPU's MPIDR): when the frame the BSP mapped for it was resolved for
+/// another affinity than the CPU really has, find and map the right one.
+fn verify_rdist(cpu_index: u32) {
+    let slot = cpu_index as usize;
+    if is_v2() || slot >= narf_lib::percpu::MAX_CPUS {
+        return;
+    }
+    let aff = narf_arch::aarch64::cpu::mpidr_aff();
+    let used = GICR_AFF[slot].load(Ordering::Acquire);
+    if used == aff || used == u32::MAX {
+        return;
+    }
+    if populate_rdist(cpu_index, aff).is_some() {
+        let stride = REDIST_STRIDE.load(Ordering::Relaxed);
+        if let Some(va) = ioremap_device(rdist_pa(cpu_index), stride) {
+            GICR_VA[slot].store(va, Ordering::Release);
+        }
     }
 }
 
@@ -280,7 +410,7 @@ fn gicc_base() -> usize {
 #[inline]
 pub fn gicr_base(cpu_index: u32) -> usize {
     let slot = cpu_index as usize;
-    let phys = CPU_PA.load(Ordering::Relaxed) + slot * REDIST_STRIDE.load(Ordering::Relaxed);
+    let phys = rdist_pa(cpu_index);
     if slot >= narf_lib::percpu::MAX_CPUS {
         return phys;
     }
@@ -293,8 +423,7 @@ pub fn gicr_base(cpu_index: u32) -> usize {
 /// Physical base of `cpu_index`'s redistributor frame (GICv3), as
 /// [`gicr_base`] computes it before the frame is mapped.
 pub fn gicr_phys(cpu_index: u32) -> u64 {
-    (CPU_PA.load(Ordering::Relaxed) + cpu_index as usize * REDIST_STRIDE.load(Ordering::Relaxed))
-        as u64
+    rdist_pa(cpu_index) as u64
 }
 
 /// Move the GIC off its physical bases and onto `ioremap` windows.
@@ -729,6 +858,7 @@ unsafe fn init_per_cpu_v3(cpu_index: u32) {
     // Map this CPU's redistributor before touching it. Runs on the owning
     // CPU: the BSP for index 0, each AP for its own.
     map_gicr(cpu_index);
+    verify_rdist(cpu_index);
     // ─── CPU interface (system registers) ───────────────────────
     // SAFETY: GICv3 presence verified by probe.
     unsafe {

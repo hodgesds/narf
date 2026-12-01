@@ -92,8 +92,9 @@ pub struct AqNdevStats {
 
 /// The shared part of `struct net_device`.
 pub struct AqNdev {
-    /// The published `eth%d` name.
-    pub ifname: crate::publish::IfName,
+    /// The published `eth%d` name (shared with `AqNicInner::ifname`, so
+    /// the messages under the NIC lock name the interface).
+    pub ifname: Arc<crate::publish::IfName>,
     /// `netif_carrier_ok`; the lock also serialises publication.
     carrier: IrqSafeSpinLock<bool>,
     /// `netif_running`.
@@ -154,7 +155,7 @@ impl AqNdev {
         let (rx_prod, rx_cons) = channel::<Frame, RX_RING_N>();
         let (tx_prod, tx_cons) = channel::<Frame, TX_RING_N>();
         Self {
-            ifname: crate::publish::IfName::new(),
+            ifname: Arc::new(crate::publish::IfName::new()),
             carrier: IrqSafeSpinLock::new(false),
             running: AtomicBool::new(false),
             tx_enabled: AtomicBool::new(false),
@@ -453,15 +454,19 @@ pub fn aq_ndev_bind_tx_queues(nic: &AqNic) {
 /// sized for another ring length ([`aq_tx_pool_bufs`]), allocated and
 /// filled outside the NIC lock.
 pub(crate) fn aq_ndev_alloc_tx_pools(nic: &AqNic) {
-    let wanted: Vec<(usize, u32)> = {
+    let (wanted, dev): (Vec<(usize, u32)>, _) = {
         let g = nic.lock();
         let rpt = g.hw.cfg.ring_per_tc().max(1);
         let vecs = g.aq_vecs();
-        g.aq_vec
+        let wanted = g
+            .aq_vec
             .iter()
             .flat_map(|v| v.tx.iter())
             .map(|r| ((r.idx / rpt * vecs + r.idx % rpt) as usize, r.size))
-            .collect()
+            .collect();
+        // The pool buffers are DMA buffers of the PCI function
+        // (dma_alloc_coherent(aq_nic_get_dev(aq_nic), ..)).
+        (wanted, crate::ring::ring_dev(&g.hw.cfg).clone())
     };
     for (q, size) in wanted {
         let current = nic.ndev.tx_pools.lock().get(q).cloned().flatten();
@@ -469,7 +474,8 @@ pub(crate) fn aq_ndev_alloc_tx_pools(nic: &AqNic) {
             continue;
         }
         let n = aq_tx_pool_bufs(size);
-        let pool = Arc::new(narf_io::pool::DmaPool::new(
+        let pool = Arc::new(narf_io::pool::DmaPool::new_for(
+            dev.clone(),
             AQ_GSO_MAX_SIZE as usize,
             DomainId::DRIVER_0,
             n,

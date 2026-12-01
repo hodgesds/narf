@@ -612,3 +612,139 @@ fn smoke_power_pci_pme_poll_list_scan() -> TestResult {
     }
 }
 kernel_test_in!("power", smoke_power_pci_pme_poll_list_scan);
+
+/// `pci_acpi_wake_dev` (the ACPI wake notify's context for a PCI
+/// function): PME polling ends, a latched PME_Status is cleared with
+/// PME_En (`pci_check_pme_status`), then `pci_wakeup_event` and
+/// `pm_request_resume`; in D3cold only the event and the resume.
+fn smoke_power_pci_acpi_wake_dev() -> TestResult {
+    use core::sync::atomic::AtomicU32;
+    super::__test_hold_pme_work(true);
+    let f = fixture(33, Some(pmc(0b01001)), 0x0000, false);
+    static RESUMES: AtomicU32 = AtomicU32::new(0);
+    RESUMES.store(0, Ordering::Release);
+    f.pci.set_resume_request(Some(Arc::new(|| {
+        RESUMES.fetch_add(1, Ordering::AcqRel);
+    })));
+    let r = (|| {
+        let _ = narf_bus::wakeup::device_set_wakeup_enable(&f.cap, f.pci.device(), true);
+        f.pci.pci_pme_active(true);
+        let _ = taken(&f.log);
+        *f.model.pmcsr.lock() = 0x8103;
+        f.pci.pci_acpi_wake_dev();
+        let events = narf_bus::wakeup::wakeup_stats(f.pci.device()).map(|s| s.event_count);
+        if f.pci.pme_poll()
+            || taken(&f.log) != [Op::Write(0x8003)]
+            || RESUMES.load(Ordering::Acquire) != 1
+            || events != Some(1)
+        {
+            return Err("pci_acpi_wake_dev differs from Linux");
+        }
+        // Nothing latched: still a wakeup event and a resume request.
+        f.pci.pci_acpi_wake_dev();
+        if !taken(&f.log).is_empty() || RESUMES.load(Ordering::Acquire) != 2 {
+            return Err("a wake notify without PME_Status still requests resume");
+        }
+        Ok(())
+    })();
+    f.pci.pci_pme_active(false);
+    f.pci.set_resume_request(None);
+    let _ = narf_bus::wakeup::device_set_wakeup_enable(&f.cap, f.pci.device(), false);
+    super::__test_hold_pme_work(false);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("power", smoke_power_pci_acpi_wake_dev);
+
+/// `pci_dev_wait` after a D3hot exit without No_Soft_Reset (the Command
+/// register polled with 1, 2, 4 … ms sleeps), `PCI_DEV_FLAGS_NO_D3`, and
+/// `pci_no_d1d2` making `__pci_set_power_state` ignore D1 / D2.
+fn smoke_power_pci_dev_wait_no_d3_and_no_d1d2() -> TestResult {
+    use core::sync::atomic::AtomicU32;
+    struct Slow {
+        pmcsr: IrqSafeSpinLock<u16>,
+        not_ready: AtomicU32,
+        log: Log,
+    }
+    impl PciSleepIo for Slow {
+        fn pmc(&self) -> Option<u16> {
+            // PMv3 with D1 and D2 support, PME from D3hot.
+            Some(pmc(0b01000) | 1 << 9 | 1 << 10)
+        }
+        fn read_pmcsr(&self) -> u16 {
+            *self.pmcsr.lock()
+        }
+        fn write_pmcsr(&self, v: u16) {
+            *self.pmcsr.lock() = v & 0x7fff;
+            self.log.lock().push(Op::Write(v));
+        }
+        fn save_state(&self) -> Result<(), PciError> {
+            Ok(())
+        }
+        fn restore_state(&self) -> Result<(), PciError> {
+            Ok(())
+        }
+        fn delay_us(&self, us: u64) {
+            self.log.lock().push(Op::Delay(us));
+        }
+        fn read_command(&self) -> u32 {
+            let left = self.not_ready.load(Ordering::Acquire);
+            if left == 0 {
+                return 0x0010_0006;
+            }
+            self.not_ready.store(left - 1, Ordering::Release);
+            u32::MAX
+        }
+    }
+    let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+    let slow = Arc::new(Slow {
+        pmcsr: IrqSafeSpinLock::new(0x0000),
+        not_ready: AtomicU32::new(0),
+        log: log.clone(),
+    });
+    let io: Arc<dyn PciSleepIo> = slow.clone();
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let pci = PciDevPm::with_io(cap, device(40), io, None, true);
+    let _ = taken(&log);
+    // D3hot, then back to D0: No_Soft_Reset is clear, the function answers
+    // after two all-ones reads.
+    if pci.pci_set_power_state(PciState::D3Hot) != 0 || pci.current_state() != PciState::D3Hot {
+        return TestResult::Fail("D3hot transition failed");
+    }
+    let _ = taken(&log);
+    slow.not_ready.store(2, Ordering::Release);
+    if pci.pci_set_power_state(PciState::D0) != 0
+        || taken(&log)
+            != [
+                Op::Write(0),
+                Op::Delay(super::PCI_PM_D3HOT_WAIT_US),
+                Op::Delay(1000),
+                Op::Delay(2000),
+            ]
+        || pci.current_state() != PciState::D0
+    {
+        return TestResult::Fail("pci_power_up must pci_dev_wait after D3hot->D0uninitialized");
+    }
+    // PCI_DEV_FLAGS_NO_D3: a D3 request does nothing.
+    pci.set_no_d3(true);
+    if pci.pci_set_power_state(PciState::D3Hot) != 0
+        || !taken(&log).is_empty()
+        || pci.current_state() != PciState::D0
+    {
+        return TestResult::Fail("PCI_DEV_FLAGS_NO_D3 must keep the function out of D3");
+    }
+    pci.set_no_d3(false);
+    // pci_no_d1d2: D1 / D2 are ignored, D1 works without it.
+    pci.set_no_d1d2(true);
+    if pci.pci_set_power_state(PciState::D1) != 0 || !taken(&log).is_empty() {
+        return TestResult::Fail("pci_no_d1d2 must make D1 a no-op");
+    }
+    pci.set_no_d1d2(false);
+    if pci.pci_set_power_state(PciState::D1) != 0 || pci.current_state() != PciState::D1 {
+        return TestResult::Fail("D1 without the quirk");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power", smoke_power_pci_dev_wait_no_d3_and_no_d1d2);

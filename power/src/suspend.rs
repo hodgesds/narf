@@ -292,11 +292,21 @@ pub struct S3SlpTyp {
 /// the first two integers as `(SLP_TYPa, SLP_TYPb)`. Returns `None`
 /// when the namespace lacks `\_S3_` (platform doesn't support S3).
 pub fn s3_slp_typ() -> Option<S3SlpTyp> {
-    // `\_S3_` is a Name(Package(...)), not a Method, so
+    sleep_slp_typ("\\_S3_")
+}
+
+/// `acpi_get_sleep_type_data(ACPI_STATE_S0)`: `\_S0_`'s SLP_TYPa / b
+/// (`acpi_gbl_sleep_type_a_s0`), `None` without it.
+pub fn s0_slp_typ() -> Option<S3SlpTyp> {
+    sleep_slp_typ("\\_S0_")
+}
+
+fn sleep_slp_typ(name: &str) -> Option<S3SlpTyp> {
+    // `\_Sx_` is a Name(Package(...)), not a Method, so
     // `evaluate_method` won't find it. Read it via the namespace
     // node value when the AML walker decoded it as a flat Package;
     // otherwise re-evaluate the body via the eval entry point.
-    let node = narf_aml::find_node("\\_S3_")?;
+    let node = narf_aml::find_node(name)?;
     if let Some(narf_aml::NameValue::Unparsed { offset, length }) = node.value {
         // Re-walk the package bytes via the evaluator.
         let mut buf = alloc::vec![0u8; length];
@@ -589,8 +599,13 @@ fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), 
     // SAFETY: Valid memory or trusted environment
     let r = unsafe { narf_arch::x86_64::setjmp::setjmp(&mut jmp_snapshot as *mut _) };
     if r == narf_arch::x86_64::s3_resume::S3_RESUMED_SENTINEL {
-        // We came back via the wake trampoline. Device fan-out
-        // already ran in the continuation; just unwind.
+        // We came back via the wake trampoline (only possible past the
+        // production / test gate below, which is the only way to sleep).
+        // acpi_suspend_enter: acpi_leave_sleep_state_prep; then
+        // acpi_pm_finish: acpi_disable_wakeup_devices and
+        // acpi_leave_sleep_state.
+        acpi_leave_sleep_state_s3();
+        // Device fan-out already ran in the continuation; just unwind.
         PHASE.store(SuspendPhase::ThawingUserspace as u8, Ordering::Release);
         PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
         return Ok(());
@@ -665,15 +680,47 @@ fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), 
     if !REAL_SLEEP_ARMED.load(Ordering::Acquire) && !PRODUCTION_S3_ENABLED.load(Ordering::Acquire) {
         return Err(SuspendError::NotImplemented);
     }
-    // SAFETY: pm1_enter_sleep doesn't return on success — the
-    // CPU stops fetching when SLP_EN latches. Failure (e.g.
-    // PM1 status didn't reset) returns Err; we propagate.
-    // SAFETY: Valid memory or trusted environment
+    // Past the gate: Linux's acpi_sleep_prepare(S3) finishes
+    // (acpi_enable_wakeup_devices: the wake mask of every prepared wake
+    // device that reaches S3; \_SST(sleeping)), then
+    // acpi_enter_sleep_state(S3) → acpi_hw_legacy_sleep: WAK_STS and all
+    // status cleared, every GPE disabled, only the wake GPEs enabled, then
+    // SLP_TYP and SLP_TYP | SLP_EN as two writes.
+    let pm = crate::acpi_device_pm::AcpiPm::firmware();
+    pm.acpi_enable_wakeup_devices(crate::acpi_device_pm::ACPI_STATE_S3);
+    let _ = narf_aml::eval::evaluate_method("\\_SST", &[narf_aml::Value::Integer(3)]);
+    // SAFETY: acpi_hw_legacy_sleep doesn't return on success — the CPU
+    // stops fetching when SLP_EN latches; the wake path longjmps above.
     unsafe {
-        narf_acpi::pm1_enter_sleep(slp.slp_typ_a, slp.slp_typ_b);
+        narf_acpi::acpi_hw_legacy_sleep(slp.slp_typ_a, slp.slp_typ_b);
     }
-    // Unreachable on success; reached only on failure.
+    // Reached only when the platform did not sleep: back to the runtime
+    // GPE set (acpi_leave_sleep_state's restore) and no wake masks.
+    acpi_leave_sleep_state_s3();
     Err(SuspendError::NotImplemented)
+}
+
+/// `acpi_leave_sleep_state_prep(ACPI_STATE_S3)` (`acpi_hw_legacy_wake_prep`:
+/// SLP_TYP back to `\_S0_`), then `acpi_pm_finish`'s
+/// `acpi_disable_wakeup_devices(ACPI_STATE_S3)` and
+/// `acpi_leave_sleep_state(ACPI_STATE_S3)` (`acpi_hw_legacy_wake`:
+/// `\_SST(waking)`, all GPEs off then the runtime ones on, `\_WAK(3)`,
+/// WAK_STS cleared, the power and sleep buttons enabled, `\_SST(working)`).
+/// Runs only after an S3 entry past the production / test gate.
+#[cfg(target_arch = "x86_64")]
+fn acpi_leave_sleep_state_s3() {
+    let s0 = s0_slp_typ().map(|t| (t.slp_typ_a, t.slp_typ_b));
+    // SAFETY: the wake path of the S3 state this kernel entered.
+    unsafe { narf_acpi::acpi_hw_legacy_wake_prep(s0) };
+    let pm = crate::acpi_device_pm::AcpiPm::firmware();
+    pm.acpi_disable_wakeup_devices(crate::acpi_device_pm::ACPI_STATE_S3);
+    // ACPI_SST_WAKING (2).
+    let _ = narf_aml::eval::evaluate_method("\\_SST", &[narf_aml::Value::Integer(2)]);
+    narf_acpi::acpi_hw_legacy_wake_restore_gpes();
+    let _ = narf_aml::eval::evaluate_method("\\_WAK", &[narf_aml::Value::Integer(3)]);
+    narf_acpi::acpi_hw_legacy_wake_fixed_events();
+    // ACPI_SST_WORKING (1).
+    let _ = narf_aml::eval::evaluate_method("\\_SST", &[narf_aml::Value::Integer(1)]);
 }
 
 /// Request S3 through the full suspend/resume pipeline, including driver

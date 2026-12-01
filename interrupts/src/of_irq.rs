@@ -1,27 +1,35 @@
-//! Devicetree interrupt translation for PCI INTx: Linux
-//! `drivers/of/irq.c` `of_irq_parse_raw` as `of_irq_parse_pci`
-//! (`drivers/pci/of.c`) starts it, followed through every
+//! Devicetree interrupt translation: Linux `drivers/of/irq.c`
+//! `of_irq_parse_one` (`interrupts-extended`, else `interrupts` with the
+//! node's interrupt parent) and `of_irq_parse_raw`, followed through every
 //! `interrupt-map` nexus (a PCI host bridge, an intermediate interrupt
-//! router, a bridge with its own map) to the node that is an
-//! `interrupt-controller`, plus the GIC SPI decode of the result
-//! (`gic_irq_domain_translate`: type 0 = SPI, flags 1 = edge rising,
-//! 4 = level high).
+//! router, a bridge with its own map) and every map-less node in between
+//! (`of_irq_find_parent`: `interrupt-parent`, else the DT parent, until a
+//! node with `#interrupt-cells`) to the node that is an
+//! `interrupt-controller` without a map; `of_irq_parse_pci`
+//! (`drivers/pci/of.c`) for PCI INTx; plus the GIC SPI decode of the result
+//! (`gic_irq_domain_translate`: type 0 = SPI, flags 1 = edge rising, 4 =
+//! level high).
 //!
 //! Arch-neutral and allocation-free over a flattened blob, so the smokes run
-//! on both architectures. Not followed: `interrupts-extended`, a nexus
-//! without `interrupt-map` (Linux then climbs `interrupt-parent`, which a
-//! PCI host bridge never needs), and `interrupt-map-pass-thru`.
+//! on both architectures. A flat blob has no node handles, so a node is
+//! named by its position in the tree walk ([`NodeId`]) and found again by
+//! walking.
+//! `interrupt-map-pass-thru` is not part of Linux's interrupt-map parsing
+//! (only `<list>-map` lists such as `gpio-map` have it), so it is ignored
+//! here as there.
 
 use narf_firmware_fdt as fdt;
 
-/// Cells carried per unit address / specifier (PCI uses 3 + 1, the GIC 3).
+/// Cells carried per unit address / specifier (`MAX_PHANDLE_ARGS` is 16;
+/// PCI uses 3 + 1, the GIC 3).
 const MAX_CELLS: usize = 8;
 /// Nexus hops followed before giving up (`of_irq_parse_raw` loops until a
 /// controller; a cycle in a broken tree must still end).
-const MAX_HOPS: usize = 8;
+const MAX_HOPS: usize = 16;
 
-/// A fully translated interrupt (`struct of_phandle_args`): the controller
-/// node's phandle and its specifier.
+/// A fully translated interrupt (`struct of_phandle_args`): the phandle of
+/// the node the walk ended at (`out_irq->np`; 0 when it has none) and its
+/// specifier.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct OfIrq {
     pub controller: u32,
@@ -29,36 +37,119 @@ pub struct OfIrq {
     pub count: usize,
 }
 
+/// A devicetree node: its position in the tree walk (`walk_nodes` order,
+/// 1-based; 0 is the root). A flat blob has no node handles; this one stays
+/// valid for the blob it came from.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NodeId(u32);
+
+impl NodeId {
+    const ROOT: NodeId = NodeId(0);
+
+    /// The node at `segments` below the root (`["pcie@10000000",
+    /// "pci@0,0"]`); the root for an empty slice.
+    pub fn by_path(blob: &[u8], segments: &[&str]) -> Option<Self> {
+        if segments.is_empty() {
+            return Some(Self::ROOT);
+        }
+        let mut n = 0u32;
+        let mut found = None;
+        fdt::walk_nodes(blob, |path, _| {
+            n += 1;
+            if found.is_none() && path.matches(segments) {
+                found = Some(NodeId(n));
+            }
+        });
+        found
+    }
+
+    /// `of_get_parent`.
+    fn parent(self, blob: &[u8]) -> Option<Self> {
+        if self == Self::ROOT {
+            return None;
+        }
+        let mut n = 0u32;
+        let mut at_depth = [0u32; fdt::MAX_PATH_DEPTH + 1];
+        let mut found = None;
+        fdt::walk_nodes(blob, |path, _| {
+            n += 1;
+            let d = usize::from(path.depth());
+            if d > fdt::MAX_PATH_DEPTH {
+                return;
+            }
+            at_depth[d] = n;
+            if n == self.0 {
+                found = Some(NodeId(if d <= 1 { 0 } else { at_depth[d - 1] }));
+            }
+        });
+        found
+    }
+}
+
 /// What `of_irq_parse_raw` reads off one node.
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug)]
 struct Nexus {
+    id: NodeId,
     address_cells: Option<u32>,
     interrupt_cells: Option<u32>,
     controller: bool,
+    /// One of `of_irq_imap_abusers`: a controller whose `interrupt-map` is
+    /// its own business.
+    imap_abuser: bool,
+    phandle: Option<u32>,
+    interrupt_parent: Option<u32>,
+    /// `of_device_is_available`: no `status`, or `okay` / `ok`.
+    available: bool,
     /// `interrupt-map` as (offset, length) within the blob.
     map: Option<(usize, usize)>,
     mask: [u32; MAX_CELLS * 2],
     mask_len: usize,
 }
 
+/// `of_irq_imap_abusers`.
+const IMAP_ABUSERS: [&str; 8] = [
+    "CBEA,platform-spider-pic",
+    "sti,platform-spider-pic",
+    "realtek,rtl-intc",
+    "fsl,ls1021a-extirq",
+    "fsl,ls1043a-extirq",
+    "fsl,ls1088a-extirq",
+    "renesas,rza1-irqc",
+    "pasemi,rootbus",
+];
+
 fn cell(raw: &[u8], index: usize) -> Option<u32> {
     let c = raw.get(index * 4..index * 4 + 4)?;
     Some(u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
 }
 
-fn nexus(blob: &[u8], props: fdt::PropIter<'_>) -> Nexus {
+fn offset_in(blob: &[u8], value: &[u8]) -> usize {
+    (value.as_ptr() as usize).wrapping_sub(blob.as_ptr() as usize)
+}
+
+fn nexus(blob: &[u8], id: NodeId, props: fdt::PropIter<'_>) -> Nexus {
     let mut n = Nexus {
+        id,
         address_cells: fdt::prop_u32(props, "#address-cells"),
         interrupt_cells: fdt::prop_u32(props, "#interrupt-cells"),
-        ..Nexus::default()
+        controller: false,
+        imap_abuser: false,
+        phandle: fdt::prop_phandle(props),
+        interrupt_parent: fdt::prop_interrupt_parent(props),
+        available: matches!(fdt::node_status(props), fdt::Status::Okay),
+        map: None,
+        mask: [0; MAX_CELLS * 2],
+        mask_len: 0,
     };
     for (name, value) in props {
         match name {
             "interrupt-controller" => n.controller = true,
-            "interrupt-map" => {
-                let offset = (value.as_ptr() as usize).wrapping_sub(blob.as_ptr() as usize);
-                n.map = Some((offset, value.len()));
+            "compatible" => {
+                n.imap_abuser |= IMAP_ABUSERS
+                    .iter()
+                    .any(|c| fdt::compatible_matches(value, c));
             }
+            "interrupt-map" => n.map = Some((offset_in(blob, value), value.len())),
             "interrupt-map-mask" => {
                 n.mask_len = 0;
                 for i in 0..(value.len() / 4).min(MAX_CELLS * 2) {
@@ -72,12 +163,58 @@ fn nexus(blob: &[u8], props: fdt::PropIter<'_>) -> Nexus {
     n
 }
 
-fn by_phandle(blob: &[u8], phandle: u32) -> Option<Nexus> {
+/// The node at `id`.
+fn node(blob: &[u8], id: NodeId) -> Option<Nexus> {
+    if id == NodeId::ROOT {
+        return Some(nexus(blob, NodeId::ROOT, fdt::root_props(blob)?));
+    }
+    let mut n = 0u32;
     let mut found = None;
-    fdt::for_phandle(blob, phandle, |_, props, _| {
-        found = Some(nexus(blob, props));
+    fdt::walk_nodes(blob, |_, props| {
+        n += 1;
+        if n == id.0 {
+            found = Some(nexus(blob, id, props));
+        }
     });
     found
+}
+
+/// `of_find_node_by_phandle`.
+fn by_phandle(blob: &[u8], phandle: u32) -> Option<Nexus> {
+    if phandle == 0 {
+        return None;
+    }
+    if let Some(root) = fdt::root_props(blob) {
+        if fdt::prop_phandle(root) == Some(phandle) {
+            return Some(nexus(blob, NodeId::ROOT, root));
+        }
+    }
+    let mut n = 0u32;
+    let mut found = None;
+    fdt::walk_nodes(blob, |_, props| {
+        n += 1;
+        if found.is_none() && fdt::prop_phandle(props) == Some(phandle) {
+            found = Some(nexus(blob, NodeId(n), props));
+        }
+    });
+    found
+}
+
+/// `of_irq_find_parent(child)`: the node named by `interrupt-parent`, else
+/// the DT parent, repeated until a node with `#interrupt-cells`.
+fn find_parent(blob: &[u8], child: &Nexus) -> Option<Nexus> {
+    let mut child = *child;
+    for _ in 0..MAX_HOPS {
+        let p = match child.interrupt_parent {
+            Some(ph) => by_phandle(blob, ph)?,
+            None => node(blob, child.id.parent(blob)?)?,
+        };
+        if p.interrupt_cells.is_some() {
+            return Some(p);
+        }
+        child = p;
+    }
+    None
 }
 
 fn is_pci(props: fdt::PropIter<'_>) -> bool {
@@ -94,7 +231,9 @@ fn host_bridge(blob: &[u8], domain: u16) -> Option<Nexus> {
     let mut tagged: Option<Nexus> = None;
     let mut untagged: Option<Nexus> = None;
     let mut pci_anc = [false; fdt::MAX_PATH_DEPTH + 1];
+    let mut n = 0u32;
     fdt::walk_nodes(blob, |path, props| {
+        n += 1;
         let depth = usize::from(path.depth());
         if depth == 0 || depth > fdt::MAX_PATH_DEPTH {
             return;
@@ -103,9 +242,9 @@ fn host_bridge(blob: &[u8], domain: u16) -> Option<Nexus> {
         if pci && !pci_anc[depth - 1] {
             bridges += 1;
             match fdt::prop_u32(props, "linux,pci-domain") {
-                Some(d) if d == u32::from(domain) => tagged = Some(nexus(blob, props)),
+                Some(d) if d == u32::from(domain) => tagged = Some(nexus(blob, NodeId(n), props)),
                 Some(_) => {}
-                None => untagged = Some(nexus(blob, props)),
+                None => untagged = Some(nexus(blob, NodeId(n), props)),
             }
         }
         pci_anc[depth] = pci_anc[depth - 1] || pci;
@@ -113,40 +252,88 @@ fn host_bridge(blob: &[u8], domain: u16) -> Option<Nexus> {
     tagged.or(untagged.filter(|_| bridges == 1))
 }
 
-/// `of_irq_parse_raw(addr, out_irq)` from `start`: at each nexus the
-/// (address, specifier) pair is masked with `interrupt-map-mask` and
-/// matched against `interrupt-map`; a match continues at the entry's parent
-/// with the entry's parent unit address and specifier, until the parent is
-/// an `interrupt-controller`.
-fn parse_raw(
-    blob: &[u8],
-    start: Nexus,
-    mut addr: [u32; MAX_CELLS],
-    mut spec: [u32; MAX_CELLS],
-    mut controller_phandle: Option<u32>,
-) -> Option<OfIrq> {
-    let mut ipar = start;
+/// `struct of_phandle_args` while it is being translated.
+#[derive(Copy, Clone)]
+struct Args {
+    np: Nexus,
+    args: [u32; MAX_CELLS],
+    count: usize,
+}
+
+impl Args {
+    fn done(&self) -> OfIrq {
+        OfIrq {
+            controller: self.np.phandle.unwrap_or(0),
+            args: self.args,
+            count: self.count,
+        }
+    }
+}
+
+/// `of_irq_parse_raw(addr, out_irq)`. The cursor starts at `out.np` (or the
+/// first node above it with `#interrupt-cells`, whose count must equal
+/// `out.count`); its `#address-cells` comes from it or the nearest DT
+/// ancestor that has one (2 without). At each node: an
+/// `interrupt-controller` with no `interrupt-map` (or one of
+/// `of_irq_imap_abusers`) ends the walk; a node with no map continues at
+/// `of_irq_find_parent` with the same specifier; otherwise the (address,
+/// specifier) pair is compared with each map entry under
+/// `interrupt-map-mask` (`!((match ^ entry) & mask)`), the entry's parent
+/// must be available and have `#interrupt-cells` (its `#address-cells`
+/// defaults to 0), and a match continues at that parent with the entry's
+/// parent unit address and specifier; an entry that maps a node to itself
+/// ends the walk there.
+fn parse_raw(blob: &[u8], addr: Option<&[u32]>, mut out: Args) -> Option<OfIrq> {
+    let mut ipar = out.np;
+    let mut intsize;
+    let mut hops = 0;
+    loop {
+        if let Some(n) = ipar.interrupt_cells {
+            intsize = n as usize;
+            break;
+        }
+        ipar = find_parent(blob, &ipar)?;
+        hops += 1;
+        if hops > MAX_HOPS {
+            return None;
+        }
+    }
+    if out.count != intsize || intsize > MAX_CELLS {
+        return None;
+    }
+    // The "old linux trick": #address-cells of the cursor or an ancestor.
+    let mut addrsize = 2usize;
+    let mut old = Some(ipar);
+    while let Some(o) = old {
+        if let Some(a) = o.address_cells {
+            addrsize = a as usize;
+            break;
+        }
+        old = o.id.parent(blob).and_then(|p| node(blob, p));
+    }
+    if addrsize + intsize > MAX_CELLS * 2 {
+        return None;
+    }
+    let mut match_array = [0u32; MAX_CELLS * 2];
+    for (i, slot) in match_array.iter_mut().take(addrsize).enumerate() {
+        *slot = addr.and_then(|a| a.get(i).copied()).unwrap_or(0);
+    }
+    match_array[addrsize..addrsize + intsize].copy_from_slice(&out.args[..intsize]);
+    let mut have_addr = addr.is_some();
+
     for _ in 0..MAX_HOPS {
-        let intsize = ipar.interrupt_cells? as usize;
-        if intsize > MAX_CELLS {
+        if ipar.controller && (ipar.map.is_none() || ipar.imap_abuser) {
+            return Some(out.done());
+        }
+        if addrsize != 0 && !have_addr {
             return None;
         }
-        // "Now check if cursor is an interrupt-controller and if it is
-        // then we are done" (a controller's own map is not followed).
-        if ipar.controller {
-            return Some(OfIrq {
-                controller: controller_phandle?,
-                args: spec,
-                count: intsize,
-            });
-        }
-        let addrsize = ipar.address_cells.unwrap_or(2) as usize;
-        if addrsize > MAX_CELLS {
-            return None;
-        }
-        let (offset, length) = ipar.map?;
+        let Some((offset, length)) = ipar.map else {
+            ipar = find_parent(blob, &ipar)?;
+            continue;
+        };
         let raw = blob.get(offset..offset.checked_add(length)?)?;
-        let count = raw.len() / 4;
+        let mut imaplen = raw.len() / 4;
         let mask = |i: usize| {
             if i < ipar.mask_len {
                 ipar.mask[i]
@@ -154,67 +341,233 @@ fn parse_raw(
                 u32::MAX
             }
         };
-        let mut at = 0;
-        let mut next = None;
-        while at + addrsize + intsize < count {
-            let mut matches = true;
-            for (i, &a) in addr.iter().enumerate().take(addrsize) {
-                matches &= cell(raw, at + i)? == a & mask(i);
+        let mut at = 0usize;
+        let mut hit = None;
+        while imaplen > addrsize + intsize + 1 {
+            let mut matched = true;
+            for (i, &m) in match_array.iter().enumerate().take(addrsize + intsize) {
+                matched &= (m ^ cell(raw, at + i)?) & mask(i) == 0;
             }
-            for (i, &s) in spec.iter().enumerate().take(intsize) {
-                matches &= cell(raw, at + addrsize + i)? == s & mask(addrsize + i);
-            }
-            let phandle = cell(raw, at + addrsize + intsize)?;
-            let parent = by_phandle(blob, phandle)?;
-            let new_addr = parent.address_cells.unwrap_or(0) as usize;
+            at += addrsize + intsize;
+            imaplen -= addrsize + intsize;
+            // of_irq_parse_imap_parent.
+            let parent = by_phandle(blob, cell(raw, at)?)?;
             let new_int = parent.interrupt_cells? as usize;
-            if new_addr > MAX_CELLS || new_int > MAX_CELLS {
+            let new_addr = parent.address_cells.unwrap_or(0) as usize;
+            if new_addr + new_int > MAX_CELLS * 2
+                || new_int > MAX_CELLS
+                || imaplen - 1 < new_addr + new_int
+            {
                 return None;
             }
-            let parent_at = at + addrsize + intsize + 1;
-            let end = parent_at + new_addr + new_int;
-            if end > count {
-                return None;
-            }
-            if matches {
-                let mut a = [0u32; MAX_CELLS];
-                let mut s = [0u32; MAX_CELLS];
-                for (i, slot) in a.iter_mut().take(new_addr).enumerate() {
-                    *slot = cell(raw, parent_at + i)?;
-                }
-                for (i, slot) in s.iter_mut().take(new_int).enumerate() {
-                    *slot = cell(raw, parent_at + new_addr + i)?;
-                }
-                next = Some((parent, phandle, a, s));
+            let parent_at = at + 1;
+            at = parent_at + new_addr + new_int;
+            imaplen -= 1 + new_addr + new_int;
+            if matched && parent.available {
+                hit = Some((parent, parent_at, new_addr, new_int));
                 break;
             }
-            at = end;
         }
-        let (parent, phandle, a, s) = next?;
-        ipar = parent;
-        addr = a;
-        spec = s;
-        controller_phandle = Some(phandle);
+        let (newpar, parent_at, new_addr, new_int) = hit?;
+        let mut m = [0u32; MAX_CELLS * 2];
+        for (i, slot) in m.iter_mut().take(new_addr + new_int).enumerate() {
+            *slot = cell(raw, parent_at + i)?;
+        }
+        match_array = m;
+        out.np = newpar;
+        out.count = new_int;
+        out.args = [0; MAX_CELLS];
+        out.args[..new_int].copy_from_slice(&m[new_addr..new_addr + new_int]);
+        intsize = new_int;
+        addrsize = new_addr;
+        have_addr = true;
+        if newpar.id == ipar.id {
+            // "interrupt-map entry to self".
+            return Some(out.done());
+        }
+        ipar = newpar;
     }
     None
 }
 
-/// `of_irq_parse_pci` + `of_irq_parse_raw` for the function at `devfn` on
-/// the root bus `bus` of PCI `domain` with INTx `pin` (1..=4; a function
-/// behind bridges is swizzled to its root port first,
-/// `pci_swizzle_interrupt_pin`): the host bridge's map is entered with the
-/// unit address `<bus << 16 | devfn << 8, 0, 0>` and specifier `<pin>`, and
-/// every further nexus is followed to the controller.
+/// `of_parse_phandle_with_args(device, "interrupts-extended",
+/// "#interrupt-cells", index)`: entry `index` of `<phandle spec...>*`, each
+/// specifier as long as its controller's `#interrupt-cells` (a zero phandle
+/// is an empty entry).
+fn interrupts_extended(blob: &[u8], value: &[u8], index: usize) -> Option<Args> {
+    let count = value.len() / 4;
+    let mut at = 0usize;
+    let mut cur = 0usize;
+    while at < count {
+        let ph = cell(value, at)?;
+        at += 1;
+        if ph == 0 {
+            if cur == index {
+                return None;
+            }
+            cur += 1;
+            continue;
+        }
+        let np = by_phandle(blob, ph)?;
+        let n = np.interrupt_cells? as usize;
+        if n > MAX_CELLS || at + n > count {
+            return None;
+        }
+        if cur == index {
+            let mut args = [0u32; MAX_CELLS];
+            for (i, slot) in args.iter_mut().take(n).enumerate() {
+                *slot = cell(value, at + i)?;
+            }
+            return Some(Args { np, args, count: n });
+        }
+        at += n;
+        cur += 1;
+    }
+    None
+}
+
+/// `of_irq_parse_one(device, index, out_irq)`: the device's `reg` (up to 3
+/// cells) is the unit address; `interrupts-extended` entry `index` if the
+/// node has one, else `interrupts` entry `index` sized by the
+/// `#interrupt-cells` of `of_irq_find_parent(device)`; then
+/// `of_irq_parse_raw`.
+pub fn of_irq_parse_one(blob: &[u8], device: NodeId, index: usize) -> Option<OfIrq> {
+    let dev = node(blob, device)?;
+    let mut addr_buf = [0u32; 3];
+    let mut extended = None;
+    let mut interrupts = None;
+    let mut read = |props: fdt::PropIter<'_>| {
+        for (name, value) in props {
+            match name {
+                "reg" => {
+                    for (i, slot) in addr_buf.iter_mut().enumerate() {
+                        *slot = cell(value, i).unwrap_or(0);
+                    }
+                }
+                "interrupts-extended" => extended = Some((offset_in(blob, value), value.len())),
+                "interrupts" => interrupts = Some((offset_in(blob, value), value.len())),
+                _ => {}
+            }
+        }
+    };
+    if device == NodeId::ROOT {
+        read(fdt::root_props(blob)?);
+    } else {
+        let mut n = 0u32;
+        fdt::walk_nodes(blob, |_, props| {
+            n += 1;
+            if n == device.0 {
+                read(props);
+            }
+        });
+    }
+    parse_one_with(blob, dev, addr_buf, extended, interrupts, index)
+}
+
+fn parse_one_with(
+    blob: &[u8],
+    dev: Nexus,
+    addr_buf: [u32; 3],
+    extended: Option<(usize, usize)>,
+    interrupts: Option<(usize, usize)>,
+    index: usize,
+) -> Option<OfIrq> {
+    let slice = |(o, l): (usize, usize)| blob.get(o..o.checked_add(l)?);
+    let from_extended = extended
+        .and_then(slice)
+        .and_then(|v| interrupts_extended(blob, v, index));
+    let out = match from_extended {
+        Some(a) => a,
+        None => {
+            let p = find_parent(blob, &dev)?;
+            let intsize = p.interrupt_cells? as usize;
+            if intsize > MAX_CELLS {
+                return None;
+            }
+            let v = slice(interrupts?)?;
+            let mut args = [0u32; MAX_CELLS];
+            for (i, slot) in args.iter_mut().take(intsize).enumerate() {
+                *slot = cell(v, index * intsize + i)?;
+            }
+            Args {
+                np: p,
+                args,
+                count: intsize,
+            }
+        }
+    };
+    parse_raw(blob, Some(&addr_buf), out)
+}
+
+/// The devicetree node of the function at `devfn` directly below the PCI
+/// host bridge `bridge` (`pci_device_to_OF_node` for a root-bus function,
+/// `of_pci_find_child_device`: a child whose `reg` devfn matches).
+fn pci_device_node(blob: &[u8], bridge: &Nexus, devfn: u8) -> Option<NodeId> {
+    let mut n = 0u32;
+    let mut in_bridge = false;
+    let mut bridge_depth = 0u8;
+    let mut found = None;
+    fdt::walk_nodes(blob, |path, props| {
+        n += 1;
+        let d = path.depth();
+        if n == bridge.id.0 {
+            in_bridge = true;
+            bridge_depth = d;
+            return;
+        }
+        if in_bridge && d <= bridge_depth {
+            in_bridge = false;
+        }
+        if !in_bridge || found.is_some() || d != bridge_depth + 1 {
+            return;
+        }
+        for (name, value) in props {
+            if name == "reg"
+                && cell(value, 0).is_some_and(|hi| (hi >> 8) & 0xff == u32::from(devfn))
+            {
+                found = Some(NodeId(n));
+            }
+        }
+    });
+    found
+}
+
+/// `of_irq_parse_pci` for the function at `devfn` on the root bus `bus` of
+/// PCI `domain` with INTx `pin` (1..=4; a function behind bridges without
+/// devicetree nodes is swizzled to its root port first,
+/// `pci_swizzle_interrupt_pin`): a devicetree node of the function is
+/// parsed with `of_irq_parse_one(dn, 0)` first; otherwise the function's own
+/// `interrupt-map` (with the pin swizzled by its slot) or the host bridge's
+/// is entered with the unit address `<bus << 16 | devfn << 8, 0, 0>` and
+/// specifier `<pin>`, and every further nexus is followed to the
+/// controller.
 pub fn pci_intx(blob: &[u8], domain: u16, bus: u8, devfn: u8, pin: u8) -> Option<OfIrq> {
     if !(1..=4).contains(&pin) {
         return None;
     }
     let bridge = host_bridge(blob, domain)?;
-    let mut addr = [0u32; MAX_CELLS];
-    addr[0] = u32::from(bus) << 16 | u32::from(devfn) << 8;
-    let mut spec = [0u32; MAX_CELLS];
-    spec[0] = u32::from(pin);
-    parse_raw(blob, bridge, addr, spec, None)
+    let dn = pci_device_node(blob, &bridge, devfn).and_then(|id| node(blob, id));
+    if let Some(dn) = dn.as_ref() {
+        if let Some(irq) = of_irq_parse_one(blob, dn.id, 0) {
+            return Some(irq);
+        }
+    }
+    let (ppnode, pin) = match dn {
+        Some(dn) if dn.map.is_some() => (dn, ((pin - 1 + (devfn >> 3)) % 4) + 1),
+        _ => (bridge, pin),
+    };
+    let laddr = [u32::from(bus) << 16 | u32::from(devfn) << 8, 0, 0];
+    let mut args = [0u32; MAX_CELLS];
+    args[0] = u32::from(pin);
+    parse_raw(
+        blob,
+        Some(&laddr),
+        Args {
+            np: ppnode,
+            args,
+            count: 1,
+        },
+    )
 }
 
 /// Whether `phandle` is an Arm GIC (`gic_dt::version_for_compatible`).

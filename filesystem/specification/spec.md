@@ -2596,6 +2596,24 @@ already notified, target polling in idle, kick already in flight), whether it
 is polling in idle now, and TLB-shootdown IPIs received, requests published
 (kernel and tagged), peers targeted and IPIs sent.
 
+### 3.16 Interrupt descriptors (`/proc/irq`)
+
+`procfs::irq::init` is `kernel/irq/proc.c::init_irq_proc`: it registers
+`/proc/irq/default_smp_affinity` (`irq_default_affinity`; a write without an
+online CPU is `EINVAL`) and installs `register_irq_proc` /
+`unregister_irq_proc` into `narf_interrupts::affinity::set_irq_proc_hooks`, so
+every allocated vector (NARF's interrupt number, as in `/proc/interrupts`) has
+`/proc/irq/<n>/{smp_affinity, smp_affinity_list, affinity_hint, node,
+effective_affinity, effective_affinity_list, spurious}` until it is freed.
+Masks print `nr_cpu_ids` wide (`%*pb` 32-bit hex chunks, `%*pbl` ranges) and
+parse 64 bits wide (`procfs::irq::bitmap_parse` / `bitmap_parselist`, Linux
+`bitmap_parse` / `bitmap_parselist` with their EINVAL / ERANGE / EOVERFLOW
+cases; EOVERFLOW surfaces as `FsError::InvalidData`). A write of
+`smp_affinity{,_list}` is `write_irq_affinity`: `EPERM` unless
+`irq_can_set_affinity_usr` (the files are then 0444), `EINVAL` for a mask
+with no online CPU, otherwise `irq_set_affinity`. A handler's own
+`/proc/irq/<n>/<name>/` directory is not created.
+
 ## 4. Invariants & safety properties
 
 - **No ambient root.** A task that holds no `Cap<FileNode, _>` can
