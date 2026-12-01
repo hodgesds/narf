@@ -2635,9 +2635,15 @@ fn smoke_ath11k_mac_probe_req_ies() -> TestResult {
 
         // No 80 MHz anywhere on 5 GHz: no VHT Capabilities
         // (`have_80mhz`), and without 6 GHz no HE 6 GHz element.
+        // ath11k_reg_build_regd sets NL80211_RRF_AUTO_BW on every 5 GHz
+        // rule (reg.c:717-723), so cfg80211 derives the channel width from
+        // the contiguous rule span (reg_get_max_bandwidth, net/wireless/
+        // reg.c:1208-1229) and a rule's 40 MHz max_bw alone does not set
+        // NO_80MHZ. Firmware's REGULATORY_CHAN_NO_80MHZ
+        // (→ NL80211_RRF_NO_80MHZ, reg.c:336) caps it at 40 MHz.
         let mut reg40 = us_reg(false);
         for r in reg40.rules_5ghz.iter_mut() {
-            r.max_bw = 40;
+            r.flags |= fw_flag::NO_80MHZ;
         }
         let (mut m, w) = started_mac(default_caps(), Some(&reg40), FwCfg::default());
         ensure!(
@@ -5270,9 +5276,14 @@ fn smoke_ath11k_mac_first_beacon_ps() -> TestResult {
         take_sent(&w);
         ensure!(block(m.connect(&open_req())).is_ok(), "open connect");
         let sent = take_sent(&w);
+        // ath11k_mac_vif_setup_ps writes INACTIVITY_TIME then
+        // WMI_STA_PS_MODE_ENABLED. The association's conf_tx does send
+        // STA_POWERSAVE_PARAM (UAPSD, RX_WAKE_POLICY) through
+        // ath11k_conf_tx_uapsd (mac.c:5390-5440), so only the setup_ps
+        // writes and any PS mode change are excluded here.
         ensure!(
             !sent.iter().any(|c| c.cmd_id == WMI_STA_POWERSAVE_MODE_CMDID
-                || c.cmd_id == WMI_STA_POWERSAVE_PARAM_CMDID),
+                || *c == ps(sta_ps_param::INACTIVITY_TIME, 102)),
             "no PS before a beacon (ieee80211_powersave_allowed)"
         );
         ensure!(
