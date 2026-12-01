@@ -461,6 +461,23 @@ is `struct xdp_buff` over the driver's buffer (`hard.len()` = `frame_sz`, the
 `bpf_xdp_pointer` checks) over the parts, shared with `narf-bpf`'s
 interpreter; `XdpFrame` is `struct xdp_frame` for `ndo_xdp_xmit`.
 
+**Owned `xdp_frame` (`bypass::xdp_frame`).** `XdpFrame<'_>` is a frame lent
+for one `ndo_xdp_xmit` call (the target copies). `XdpFrameBuf` is the frame
+handed over: `XdpFrameBuf::from_parts(data, frags, XdpFrameInfo, mem_type,
+mem)` is `xdp_convert_buff_to_frame` / `xdp_update_frame_from_buff` (`-ENOSPC`
+when the headroom less the metadata cannot hold `sizeof(struct xdp_frame)`)
+over segments (`XdpFrameSeg { cpu, dma, len }`, the receiving device's DMA
+address, mapped as is by a target in the shared DMA space) whose memory `mem`
+owns; dropping the frame is `xdp_return_frame` (`__xdp_return` by
+`XdpMemType`). `XdpDevice::xdp_xmit_frames(Vec<XdpFrameBuf>, flags) ->
+Result<u32, i32>` is `ndo_xdp_xmit` with the frames handed over (a driver
+keeps each frame it took until its TX clean; the default lends them to
+`xdp_xmit` and returns them all); `xdp_do_flush_frames(target, frames)` is
+`bq_xmit_all` for them (frames not taken are returned and counted as XDP send
+drops); `xdp_enqueue_multi_frames(targets, frame)` is `dev_map_enqueue_multi`'s
+hand-out (`xdpf_clone` for all but the last target, `-EOPNOTSUPP` for a frame
+with frags, `-ENOMEM`); `xdpf_clone` copies into a fresh order-0 page.
+
 **Redirect.** `xdp_do_redirect(ifindex, len, has_frags) -> Result<XdpRedirectTarget,
 i32>` is `xdp_do_redirect` for a `bpf_redirect` target: `-EINVAL` for an
 unknown ifindex, then `__xdp_enqueue` — `-EOPNOTSUPP` without

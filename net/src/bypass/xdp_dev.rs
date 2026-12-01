@@ -25,6 +25,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::classifier::{count_xdp_tx_drop, ClassifyError, XdpProgram};
 use super::xdp_buff::XdpFrame;
+use super::xdp_frame::{XdpFrameBuf, XdpFrameSeg, XdpMemType};
 
 // ── uapi ────────────────────────────────────────────────────────────
 
@@ -143,6 +144,20 @@ pub trait XdpDevice: Send + Sync {
     fn xdp_xmit(&self, frames: &[XdpFrame<'_>], flags: u32) -> Result<u32, i32> {
         let _ = (frames, flags);
         Err(EOPNOTSUPP)
+    }
+    /// `ndo_xdp_xmit(dev, n, frames, flags)` with the frames handed over
+    /// (`struct xdp_frame **`): a driver that maps them in place keeps each
+    /// frame it took until its TX clean returns it (`xdp_return_frame`);
+    /// frames it did not take are dropped, which returns them
+    /// (`bq_xmit_all`'s `xdp_return_frame_rx_napi`). Returns how many it
+    /// took, or an errno for none. The default lends them to
+    /// [`Self::xdp_xmit`], which copies, and returns them all afterwards.
+    fn xdp_xmit_frames(&self, frames: Vec<XdpFrameBuf>, flags: u32) -> Result<u32, i32> {
+        let views: Vec<XdpFrame<'_>> = frames.iter().map(XdpFrameBuf::view).collect();
+        let r = self.xdp_xmit(&views, flags);
+        drop(views);
+        drop(frames);
+        r
     }
     /// `dev->xdp_features` (`NETDEV_XDP_ACT_*`); a redirect needs
     /// [`NETDEV_XDP_ACT_NDO_XMIT`] (and `_NDO_XMIT_SG` for a multi-buffer
@@ -774,6 +789,96 @@ pub fn xdp_do_flush(target: &XdpRedirectTarget, frames: &[XdpFrame<'_>]) {
     for _ in sent..frames.len() {
         count_xdp_tx_drop();
     }
+}
+
+/// `xdp_do_flush` → `bq_xmit_all` for frames handed over: the target's
+/// `ndo_xdp_xmit(.., XDP_XMIT_FLUSH)` takes them; those it did not take are
+/// returned (`xdp_return_frame_rx_napi`) and counted as XDP send drops.
+pub fn xdp_do_flush_frames(target: &XdpRedirectTarget, frames: Vec<XdpFrameBuf>) {
+    let n = frames.len();
+    if n == 0 {
+        return;
+    }
+    let sent = match target.dev.xdp_xmit_frames(frames, XDP_XMIT_FLUSH) {
+        Ok(s) => (s as usize).min(n),
+        Err(_) => 0,
+    };
+    for _ in sent..n {
+        count_xdp_tx_drop();
+    }
+}
+
+/// `SKB_WITH_OVERHEAD(PAGE_SIZE)` (64-bit): what `xdpf_clone` fits in its
+/// page.
+const SKB_WITH_OVERHEAD_PAGE: usize = 4096 - super::xdp_buff::XDP_SKB_SHARED_INFO_SIZE;
+
+/// `xdpf_clone`: a copy in a fresh order-0 page (`dev_alloc_page`) of the
+/// headroom (the `xdp_frame` and the metadata) and the linear data —
+/// `SKB_WITH_OVERHEAD(PAGE_SIZE)` at most, else `NULL` — with `frame_sz =
+/// PAGE_SIZE` and `MEM_TYPE_PAGE_ORDER0`. Frags are not copied
+/// (`dev_map_enqueue_clone` refuses a frame that has them).
+pub fn xdpf_clone(xdpf: &XdpFrameBuf) -> Option<XdpFrameBuf> {
+    let src = xdpf.hard_start_and_data();
+    let totalsize = src.len();
+    if totalsize > SKB_WITH_OVERHEAD_PAGE {
+        return None;
+    }
+    let page = narf_io::alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_0).ok()?;
+    let base = page.cpu_mut_ptr_at::<u8>(0);
+    // SAFETY: the fresh page holds 4096 >= totalsize bytes and does not
+    // overlap the frame's memory.
+    unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), base, totalsize) };
+    let headroom = totalsize - xdpf.data_seg().len as usize;
+    let data = XdpFrameSeg {
+        cpu: base as usize + headroom,
+        dma: page.dma_addr().raw() + headroom as u64,
+        len: xdpf.data_seg().len,
+    };
+    // SAFETY: `data` and the headroom in front of it are inside `page`,
+    // which the frame owns from here on.
+    Some(unsafe {
+        XdpFrameBuf::from_clone(
+            data,
+            xdpf.headroom,
+            xdpf.metasize,
+            4096,
+            XdpMemType::PageOrder0,
+            xdpf.dev_rx,
+            alloc::boxed::Box::new(page),
+        )
+    })
+}
+
+/// `dev_map_enqueue_multi`'s frame hand-out over the targets
+/// [`xdp_do_redirect_multi`] kept: every target but the last gets a clone
+/// (`dev_map_enqueue_clone`: `-EOPNOTSUPP` for a frame with frags, which
+/// "cannot be cloned safely", `-ENOMEM` when `xdpf_clone` fails), the last
+/// one the frame itself; with no target the frame is returned. On an error
+/// the clones queued so far stay queued, as Linux's `bq` entries do, and
+/// the frame is returned.
+pub fn xdp_enqueue_multi_frames(
+    targets: Vec<XdpRedirectTarget>,
+    frame: XdpFrameBuf,
+) -> (Vec<(XdpRedirectTarget, XdpFrameBuf)>, Result<(), i32>) {
+    let mut out = Vec::with_capacity(targets.len());
+    let mut it = targets.into_iter().peekable();
+    while let Some(t) = it.next() {
+        if it.peek().is_none() {
+            // consume the last copy of the frame
+            out.push((t, frame));
+            return (out, Ok(()));
+        }
+        // Frags live outside the linear frame and cannot be cloned safely.
+        if frame.has_frags() {
+            return (out, Err(-EOPNOTSUPP));
+        }
+        let Some(c) = xdpf_clone(&frame) else {
+            return (out, Err(-12));
+        };
+        out.push((t, c));
+    }
+    // dtab is empty: xdp_return_frame_rx_napi.
+    (out, Ok(()))
 }
 
 /// `xdp_do_redirect` + `xdp_do_flush` for one frame a native driver's
