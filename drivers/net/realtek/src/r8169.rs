@@ -1245,6 +1245,28 @@ impl RtlNic {
         }
     }
 
+    /// `rtl_set_mac_address` → `rtl_rar_set` (r8169_main.c:2559-2587):
+    /// program the station address into MAC0/MAC4 so the APM unicast
+    /// filter matches it.
+    pub fn set_mac(&self, addr: [u8; 6]) {
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2.
+        unsafe { crate::rtl8168::mac::rar_set(&mut regs, self.ver(), addr) };
+        *self.mac.lock() = addr;
+    }
+
+    /// `rtl_set_rx_mode` (r8169_main.c:2830): recompute the filter and,
+    /// once the controller is up, program MAR0+4 / MAR0 / RxConfig.
+    pub fn set_rx_filter(&self, promisc: bool, allmulti: bool, multicast: &[[u8; 6]]) {
+        let mode = rx_mode_for(self.ver(), promisc, allmulti, multicast);
+        *self.rx_mode.lock() = mode;
+        if self.is_up() {
+            let mut regs = crate::features::MmioRegs(&self.mmio);
+            // SAFETY: this controller owns BAR2.
+            unsafe { crate::rtl8168::mac::set_rx_mode(&mut regs, self.ver(), &mode) };
+        }
+    }
+
     /// Largest frame this chip may transmit: its jumbo tagged
     /// frame, capped by the TX slot buffer size.
     pub fn max_frame(&self) -> u32 {
@@ -2058,17 +2080,17 @@ fn current_tx_offloads(nic: &RtlNic) -> (bool, bool) {
 /// Linux `EINVAL` for a rejected MTU (see `netlink_route.rs`).
 const EINVAL: i32 = 22;
 
-/// `iface::DeviceControl` for the r8169 family: a proposed MTU
-/// change validates against the version range, programs the
-/// hardware switch, and republishes the offload advertisement
-/// so it always matches the programmed hardware. Any other
-/// metadata change passes through untouched (same MTU ⇒
-/// no-op Ok), and a rejected MTU leaves registry metadata
-/// unchanged (the `configure_device` contract: the hook runs
-/// before commit). The hook compares against the controller's
-/// programmed MTU, not the registry's, so a commit that lost a
-/// race to a rebind self-heals on the next `try_set_mtu` to
-/// the same value.
+/// `iface::DeviceControl` for the r8169 family — the driver side of
+/// `ndo_change_mtu`, `ndo_set_mac_address` and `ndo_set_rx_mode`. A
+/// proposed MTU validates against the version range, programs the
+/// hardware switch and republishes the offload advertisement; a new
+/// station address is programmed with `rtl_rar_set`; promiscuous /
+/// all-multicast / the multicast list are programmed with
+/// `rtl_set_rx_mode`. A rejected MTU (`EINVAL`) leaves registry
+/// metadata and hardware unchanged (the `configure_device` contract:
+/// the hook runs before commit). The hook compares against the
+/// controller's programmed state, not the registry's, so a commit that
+/// lost a race to a rebind self-heals on the next request.
 #[derive(Debug)]
 pub struct RtlMtuControl {
     controller: Arc<RtlNic>,
@@ -2077,16 +2099,54 @@ pub struct RtlMtuControl {
 
 impl narf_net::iface::DeviceControl for RtlMtuControl {
     fn configure(&self, config: &narf_net::iface::DeviceConfig) -> Result<(), i32> {
-        if config.mtu == *self.controller.mtu.lock() {
-            return Ok(());
+        let nic = &self.controller;
+        // MTU first: a rejected MTU (`-EINVAL`) changes nothing.
+        if config.mtu != *nic.mtu.lock() {
+            let program =
+                crate::features::mtu_transition(nic.mac_version, config.mtu).map_err(|_| EINVAL)?;
+            nic.program_mtu(program);
+            *nic.mtu.lock() = program.mtu;
+            narf_net::iface::set_offloads(self.name, offloads_for_program(program));
         }
-        let program = crate::features::mtu_transition(self.controller.mac_version, config.mtu)
-            .map_err(|_| EINVAL)?;
-        self.controller.program_mtu(program);
-        *self.controller.mtu.lock() = program.mtu;
-        narf_net::iface::set_offloads(self.name, offloads_for_program(program));
+        // ndo_set_mac_address (`rtl_set_mac_address`): the stack has
+        // validated the address (`eth_prepare_mac_addr_change`); the
+        // driver programs the RX unicast filter.
+        if config.mac != nic.mac() {
+            nic.set_mac(config.mac);
+        }
+        // ndo_set_rx_mode (`rtl_set_rx_mode`).
+        let multicast: alloc::vec::Vec<[u8; 6]> = config
+            .addresses
+            .iter()
+            .filter(|a| !a.unicast)
+            .map(|a| a.addr)
+            .collect();
+        nic.set_rx_filter(config.promiscuous, config.all_multicast, &multicast);
         Ok(())
     }
+}
+
+/// Whether NARF's stack registers its own multicast groups (IPv6
+/// all-nodes / solicited-node, IGMP) through `dev_hw_addr_add`. It does
+/// not yet, so the driver keeps accepting all multicast; see
+/// [`default_rx_mode`] (LINUX-GAP).
+const STACK_REGISTERS_MC_GROUPS: bool = false;
+
+/// The receive filter for a stack request: Linux's `rtl_set_rx_mode`
+/// computation, with all-multicast forced while the stack's own groups
+/// are not in the list (LINUX-GAP, see [`default_rx_mode`]).
+fn rx_mode_for(
+    ver: u32,
+    promisc: bool,
+    allmulti: bool,
+    multicast: &[[u8; 6]],
+) -> crate::rtl8168::mac::RxMode {
+    crate::rtl8168::mac::rx_mode(
+        ver,
+        promisc,
+        allmulti || !STACK_REGISTERS_MC_GROUPS,
+        multicast,
+    )
 }
 
 impl narf_net::Interface for Rtl8168Nic {
@@ -2712,4 +2772,57 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_rx_rtl_rx_rules);
+
+    fn smoke_r8169_set_mac_and_rx_filter() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let d = &fixture.device;
+        // rtl_rar_set: MAC0 = le32(bytes 0..4), MAC4 = le16(bytes 4..6).
+        d.set_mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        // SAFETY: fixture-owned fake MMIO.
+        let (mac0, mac4) = unsafe { (d.mmio.read32(0x00), d.mmio.read32(0x04)) };
+        if mac0 != 0x3322_1102
+            || mac4 != 0x0000_5544
+            || d.mac() != [0x02, 0x11, 0x22, 0x33, 0x44, 0x55]
+        {
+            return TestResult::Fail("r8169 set_mac did not program MAC0/MAC4");
+        }
+        // SAFETY: as above.
+        if unsafe { d.mmio.read8(0x50) } != 0x00 {
+            return TestResult::Fail("r8169 set_mac left Cfg9346 unlocked");
+        }
+        // Promiscuous: AcceptAllPhys | AcceptMyPhys | AcceptMulticast |
+        // AcceptBroadcast in RxConfig's accept field, rest preserved.
+        // SAFETY: as above.
+        unsafe { d.mmio.write32(0x44, 0x0000_cf00) };
+        d.set_rx_filter(true, false, &[]);
+        // SAFETY: as above.
+        if unsafe { d.mmio.read32(0x44) } != 0x0000_cf0f {
+            return TestResult::Fail("r8169 promiscuous filter mismatch");
+        }
+        // Back to normal with a multicast list: LINUX-GAP keeps the
+        // all-ones hash (NARF's stack groups are not in the list).
+        d.set_rx_filter(false, false, &[[0x01, 0x00, 0x5e, 0, 0, 0xfb]]);
+        // SAFETY: as above.
+        let (rcr, mar0, mar4) = unsafe {
+            (
+                d.mmio.read32(0x44),
+                d.mmio.read32(0x08),
+                d.mmio.read32(0x0c),
+            )
+        };
+        if rcr != 0x0000_cf0e || mar0 != !0 || mar4 != !0 {
+            return TestResult::Fail(
+                "r8169 multicast filter is not the allmulti LINUX-GAP program",
+            );
+        }
+        // The Linux hash itself is reachable once the gap closes
+        // (smoke_r8169_rx_mode_hash pins its values).
+        if super::STACK_REGISTERS_MC_GROUPS {
+            return TestResult::Fail(
+                "STACK_REGISTERS_MC_GROUPS flipped without updating this test",
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_set_mac_and_rx_filter);
 }
