@@ -4326,6 +4326,62 @@ kernel_test_in!(
     smoke_ath11k_mac_reg_late_default_before_start
 );
 
+/// REG-11: a failed-status REG event — the firmware refusing a requested
+/// country, which the 21ME logs on every Linux boot — is only
+/// `ath11k_warn`ed by Linux (reg.c:886-892, wmi.c:7262-7266). It changes
+/// nothing, sends nothing and must not take the first-wins Wi-Fi diag
+/// latch; Linux's `WARN_ON` fallback (reg.c:983-994) still does.
+fn smoke_ath11k_mac_reg_rejected_country_not_latched() -> TestResult {
+    run(|| {
+        let us = us_reg(false);
+        let ((sent, alpha2), err, _) = latched(|| {
+            let (mut m, w) = started_mac(default_caps(), Some(&us), FwCfg::default());
+            // REG_CURRENT_ALPHA2_NOT_FOUND (1) for phy 0, then its phy-1 copy.
+            w.lock().events.push_back(reg_cc_event(1, 0, *b"DE"));
+            w.lock().events.push_back(reg_cc_event(1, 1, *b"DE"));
+            let _ = block(m.poll());
+            (take_sent(&w), m.regd().alpha2)
+        });
+        ensure!(err == 0, "rejected country is not a latched failure");
+        ensure!(
+            sent.is_empty() && alpha2 == *b"US",
+            "rejected country: regd kept, nothing sent"
+        );
+        // The same at registration: world regd, no latch.
+        let mut bad = us_reg(false);
+        bad.status_code = 1;
+        let (alpha2, err, _) = latched(|| {
+            new_mac(default_caps(), Some(&bad), FwCfg::default())
+                .0
+                .regd()
+                .alpha2
+        });
+        ensure!(
+            err == 0 && alpha2 == *b"00",
+            "failed-status seed: world regd, not latched"
+        );
+        // Positive control: phy 2 on a single-pdev part (>= num_rxdma_per_pdev)
+        // is Linux's WARN_ON fallback and stays a latched error.
+        let mut phy2 = us_reg(false);
+        phy2.phy_id = 2;
+        let (_, err, detail) = latched(|| {
+            new_mac(default_caps(), Some(&phy2), FwCfg::default())
+                .0
+                .regd()
+                .alpha2
+        });
+        ensure!(
+            err == step::REG_EVENT && detail == 0x102,
+            "WARN_ON fallback latched"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_reg_rejected_country_not_latched
+);
+
 /// Unused helper kept for symmetry with the wiphy type in signatures.
 fn _wiphy_type(_: &Wiphy) {}
 

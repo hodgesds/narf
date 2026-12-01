@@ -307,6 +307,9 @@ pub mod step {
     pub const VDEV_CREATE: u32 = 156;
     pub const VDEV_PARAM: u32 = 157;
     pub const STA_PS: u32 = 158;
+    /// A REG_CHAN_LIST event `ath11k_reg_handle_chan_list` sends to its
+    /// `WARN_ON` fallback. detail: 0x100|phy_id = no pdev for the phy,
+    /// 0x200 = rules did not build. A failed status only warns.
     pub const REG_EVENT: u32 = 159;
     pub const SCAN_BUSY: u32 = 160;
     pub const SCAN_START_CMD: u32 = 161;
@@ -491,6 +494,38 @@ fn fail<T>(step: u32, detail: u32, errno: i32, what: &str) -> Result<T, MacError
     let e = MacError::new(step, detail, errno);
     e.report(what);
     Err(e)
+}
+
+/// `ath11k_reg_chan_list_event`'s failure path for a refused REG event
+/// (`ath11k_reg_handle_chan_list` → `-EINVAL`, wmi.c:7262-7266). A
+/// failed status is the firmware rejecting a requested country — the
+/// expected answer to SET_CURRENT_COUNTRY on boards whose BDF pins the
+/// regdomain (the 21ME logs it on every Linux boot) — so it is only
+/// `ath11k_warn`ed (reg.c:886-892): it must not take the first-wins
+/// Wi-Fi diag latch (`ath11k.ko: wifi FAILED`) and hide a later real
+/// failure. The other refusals are Linux's `WARN_ON(1)` fallback
+/// (reg.c:983-994) and stay latched errors.
+fn reg_chan_list_failed(e: super::mac_reg::RegError, what: &str) {
+    use super::mac_reg::RegError;
+    let detail = match e {
+        RegError::Status(_) => {
+            use core::fmt::Write as _;
+            let mut c = crate::ath11k::platform::Console;
+            let _ = writeln!(
+                c,
+                "  ath11k: Failed to set the requested Country regulatory setting"
+            );
+            let _ = writeln!(
+                c,
+                "  ath11k: failed to process regulatory info -{}",
+                errno::EINVAL
+            );
+            return;
+        }
+        RegError::BadPhy(p) => 0x100 | p,
+        RegError::Build => 0x200,
+    };
+    MacError::new(step::REG_EVENT, detail, errno::EINVAL).report(what);
 }
 
 // ── Device description ──────────────────────────────────────────────
@@ -1752,12 +1787,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 caps.num_radios,
                 cfg.num_rxdma_per_pdev,
             ) {
-                let detail = match e {
-                    super::mac_reg::RegError::Status(s) => s,
-                    super::mac_reg::RegError::BadPhy(p) => 0x100 | p,
-                    super::mac_reg::RegError::Build => 0x200,
-                };
-                MacError::new(step::REG_EVENT, detail, errno::EINVAL).report("default regdomain");
+                reg_chan_list_failed(e, "default regdomain");
             }
         }
         wiphy.apply_regd(&reg.current());
@@ -4170,14 +4200,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 self.pending.regd_update = true;
             }
             Ok(RegUpdate::Unchanged) => {}
-            Err(e) => {
-                let detail = match e {
-                    super::mac_reg::RegError::Status(s) => s,
-                    super::mac_reg::RegError::BadPhy(p) => 0x100 | p,
-                    super::mac_reg::RegError::Build => 0x200,
-                };
-                MacError::new(step::REG_EVENT, detail, errno::EINVAL).report("reg chan list");
-            }
+            Err(e) => reg_chan_list_failed(e, "reg chan list"),
         }
     }
 

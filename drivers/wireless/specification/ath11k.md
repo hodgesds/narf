@@ -843,7 +843,10 @@ physical-radio DFS non-occupancy table.
 regdomain from the core's `reg_info` seed, world regd otherwise; the
 core's queued start-up REG events reach the MAC after `new`, so an
 accepted event that finds no default yet is applied then and, on a
-started pdev, re-sends WMI_SCAN_CHAN_LIST like any `new_regd` update),
+started pdev, re-sends WMI_SCAN_CHAN_LIST like any `new_regd` update; a
+REG event refused for its failed status — the firmware rejecting a
+requested country — is only warned, as Linux's `ath11k_warn`, and takes
+no Wi-Fi diag latch),
 `start()` (`ath11k_mac_op_start`), `add_interface()`
 (`ieee80211_do_open` → `ath11k_mac_op_add_interface`, ERP reset,
 `ieee80211_set_wmm_default` → `conf_tx` ×4), `scan(&ScanRequest) ->
