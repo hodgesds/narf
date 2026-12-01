@@ -5420,7 +5420,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             return;
         }
         let result = async {
-            self.vdev_start_restart(&csa.def, true, true).await?;
+            self.vdev_start_restart(&csa.def, true).await?;
             let vdev_id = self.vif.as_ref().unwrap().vdev_id;
             let cmd = vdev_up_cmd(vdev_id, aid as u32, &bssid, None, 0, 0, None);
             self.cmd(cmd, step::VDEV_UP, 2, "CSA vdev up").await
@@ -8036,7 +8036,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         // DFS-usable target starts its own CAC below.
         self.abort_ap_dfs_cac();
         self.dp.ap_dfs_cac(vdev_id, false);
-        self.vdev_start_restart(&csa.def, true, true).await?;
+        self.vdev_start_restart(&csa.def, true).await?;
         let updated_mbssid_beacons = if mbssid.is_transmitting() {
             let base = Self::ap_beacon(&beacon_head, dtim_period, &beacon_tail);
             let Some(beacons) =
@@ -11476,18 +11476,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     }
 
     /// `ath11k_mac_vdev_start_restart`: the initial association uses the
-    /// start command; a live CSA supplies `restart = true` and the firmware
-    /// channel-info CSA-cause bit.
+    /// start command; a live CSA supplies `restart = true`. Linux's
+    /// `ath11k_wmi_put_wmi_channel` (wmi.c:880-932) never sets
+    /// `WMI_CHAN_INFO_CHAN_CHANGE_CAUSE_CSA`, so neither form does.
     async fn vdev_start(&mut self, def: &ChanDef) -> Result<(), MacError> {
-        self.vdev_start_restart(def, false, false).await
+        self.vdev_start_restart(def, false).await
     }
 
-    async fn vdev_start_restart(
-        &mut self,
-        def: &ChanDef,
-        restart: bool,
-        csa: bool,
-    ) -> Result<(), MacError> {
+    async fn vdev_start_restart(&mut self, def: &ChanDef, restart: bool) -> Result<(), MacError> {
         let v = self.vif.clone().unwrap();
         let chan = self.wiphy.get(def.freq).copied();
         let mut arg = VdevStartReqArg {
@@ -11502,7 +11498,6 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         arg.channel.band_center_freq1 = def.center_freq1;
         arg.channel.band_center_freq2 = def.center_freq2;
         arg.channel.mode = peer::vdev_phymode(def);
-        arg.channel.chan_change_cause_csa = csa;
         if let Some(c) = chan {
             arg.channel.max_power = c.max_power as u8;
             arg.channel.max_reg_power = c.max_reg_power as u8;

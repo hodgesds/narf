@@ -5617,6 +5617,25 @@ fn smoke_ath11k_mac_channel_switch() -> TestResult {
             w.lock().sent.iter().any(|c| c.cmd_id == WMI_VDEV_UP_CMDID),
             "vdev re-up command"
         );
+        // ath11k_wmi_put_wmi_channel (wmi.c:880-932) never sets
+        // WMI_CHAN_INFO_CHAN_CHANGE_CAUSE_CSA (BIT(13)): the wmi_channel
+        // TLV's info word follows mhz / band_center_freq1 / _freq2.
+        let info = {
+            let g = w.lock();
+            let r = g
+                .sent
+                .iter()
+                .find(|c| c.cmd_id == WMI_VDEV_RESTART_REQUEST_CMDID)
+                .ok_or("restart")?;
+            let b = &r.buf;
+            let rd = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+            let at = (0..b.len().saturating_sub(16))
+                .step_by(4)
+                .find(|&o| rd(o) == 2462 && rd(o + 4) == m.link().map_or(0, |l| l.def.center_freq1))
+                .ok_or("wmi_channel")?;
+            rd(at + 12)
+        };
+        ensure!(info & (1 << 13) == 0, "no CSA change-cause bit on restart");
         ensure!(
             m.link().is_some_and(|l| l.def.freq == 2462),
             "new channel recorded"

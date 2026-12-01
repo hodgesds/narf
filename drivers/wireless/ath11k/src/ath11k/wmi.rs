@@ -1815,7 +1815,9 @@ pub struct ChannelArg {
     pub allow_ht: bool,
     pub allow_vht: bool,
     pub allow_he: bool,
-    /// `WMI_CHAN_INFO_CHAN_CHANGE_CAUSE_CSA` for a station CSA restart.
+    /// `WMI_CHAN_INFO_CHAN_CHANGE_CAUSE_CSA` (wmi.h:3481). The encoder
+    /// supports it, but ath11k's `ath11k_wmi_put_wmi_channel` never sets it,
+    /// so the mac layer leaves it clear on every start and restart.
     pub chan_change_cause_csa: bool,
     pub ht40plus: bool,
     pub chan_radar: bool,
