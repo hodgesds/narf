@@ -1810,14 +1810,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         // `ath11k_reg_set_cc`. A rebuilt MAC gets the old `ar->alpha2`
         // here, which `ath11k_core_resume_default` (core.c:1322-1329) and
         // `ath11k_mac_op_reconfig_complete` (mac.c:9265-9267) re-send.
-        // That is per `ar` (radio): only the radio's root MAC, vdev slot 0,
-        // sends it — a virtual vdev (`ath11k_mac_op_add_interface`) sends
-        // no country. The command goes out from the first `poll`; the
-        // firmware's answer is an ordinary REG event (a rejection only
-        // warns).
+        // That is per `ar` (radio): only the radio's root MAC
+        // (`Self::radio_root`) sends it — a virtual vdev
+        // (`ath11k_mac_op_add_interface`) sends no country. The command
+        // goes out from the first `poll`; the firmware's answer is an
+        // ordinary REG event (a rejection only warns).
         let country = cfg
             .alpha2
-            .filter(|cc| cfg.current_cc_support && cfg.vdev_id == 0 && cc[0] != 0);
+            .filter(|cc| cfg.current_cc_support && Self::radio_root(&cfg) && cc[0] != 0);
         let pending = Pending {
             new_alpha2: country,
             ..Pending::default()
@@ -1915,6 +1915,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     /// lost link down and by [`Mac::disassociate`].
     pub fn take_disconnect(&mut self) -> Option<Disconnect> {
         self.disconnect.take()
+    }
+
+    /// Whether this MAC stands for the radio (`struct ath11k`) in
+    /// per-radio commands: on a single-pdev part the root netdev's MAC,
+    /// which owns vdev slot 0 for the radio's lifetime (virtual vdevs get
+    /// slots 1..); on a multi-pdev part every MAC is its radio's root.
+    fn radio_root(cfg: &MacConfig) -> bool {
+        !cfg.single_pdev_only || cfg.vdev_id == 0
     }
 
     /// The configuration the layer was built with (a restart reuses it),
@@ -5154,10 +5162,15 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             // ath11k_update_11d / ath11k_reg_set_cc: `ar->alpha2`, then
             // WMI_SET_CURRENT_COUNTRY. Linux only warns on a send failure;
             // NARF reports it (the firmware's refusal comes later, as a
-            // failed-status REG event, and only warns).
+            // failed-status REG event, and only warns). The pdev-wide
+            // 11D_NEW_COUNTRY reaches every vdev MAC of the radio; Linux
+            // sends once per `ar` (core.c:2393-2414), so only the radio's
+            // root MAC sends and the others just record `ar->alpha2`.
             self.alpha2 = cc;
-            let c = set_current_country_cmd(self.caps.pdev_id, [cc[0], cc[1], 0]);
-            let _ = self.cmd(c, step::SCAN_11D, 0, "set current country").await;
+            if Self::radio_root(&self.cfg) {
+                let c = set_current_country_cmd(self.caps.pdev_id, [cc[0], cc[1], 0]);
+                let _ = self.cmd(c, step::SCAN_11D, 0, "set current country").await;
+            }
         }
         // ath11k_regd_update_chan_list_work waits for a running hw scan
         // before sending; keep the update queued until then.

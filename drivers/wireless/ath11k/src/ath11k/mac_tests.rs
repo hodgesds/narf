@@ -4597,6 +4597,60 @@ kernel_test_in!(
     smoke_ath11k_mac_start_ignores_chain_mask_failure
 );
 
+/// REG-08: WMI_11D_NEW_COUNTRY is pdev-wide and reaches every vdev MAC of
+/// the radio; Linux's `ath11k_update_11d` sends SET_CURRENT_COUNTRY once
+/// per radio (core.c:2393-2414), so only the root MAC (slot 0) sends,
+/// while every MAC records `ar->alpha2`. On a multi-pdev part each MAC is
+/// its own radio's root.
+fn smoke_ath11k_mac_11d_country_sent_once_per_radio() -> TestResult {
+    run(|| {
+        let us = us_reg(false);
+        let cc = u32::from_le_bytes([b'D', b'E', 0, 0]);
+        let ev = event(
+            WMI_11D_NEW_COUNTRY_EVENTID,
+            &[tlv(WMI_TAG_11D_NEW_COUNTRY_EVENT, &le(&[cc]))],
+        );
+        let mut sends = Vec::new();
+        for mc in [
+            MacConfig::wcn6855(),
+            MacConfig::wcn6855().with_vdev(1),
+            MacConfig::wcn6855().with_vdev(2),
+        ] {
+            let (mut m, w) = new_mac_cfg(default_caps(), Some(&us), mc, FwCfg::default());
+            w.lock().events.push_back(ev.clone());
+            let _ = block(m.poll());
+            ensure!(m.state_11d() == State11d::Idle, "every vdev MAC: 11d idle");
+            ensure!(
+                m.config().alpha2 == Some(*b"DE"),
+                "every vdev MAC records ar->alpha2"
+            );
+            sends.push(take_sent(&w));
+        }
+        ensure!(
+            sends[0] == [set_current_country_cmd(PDEV, *b"DE\0")],
+            "root MAC sends the country"
+        );
+        ensure!(
+            sends[1].is_empty() && sends[2].is_empty(),
+            "virtual vdev MACs do not repeat it"
+        );
+        // Multi-pdev (IPQ8074-style): radio 1's MAC on slot 1 is a root.
+        let multi = MacConfig::for_hw(super::hw::HwRev::Ipq8074, 1, false).with_vdev(1);
+        let (mut m, w) = new_mac_cfg(default_caps(), Some(&us), multi, FwCfg::default());
+        w.lock().events.push_back(ev);
+        let _ = block(m.poll());
+        ensure!(
+            take_sent(&w) == [set_current_country_cmd(PDEV, *b"DE\0")],
+            "each radio of a multi-pdev part sends its own"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_11d_country_sent_once_per_radio
+);
+
 /// Unused helper kept for symmetry with the wiphy type in signatures.
 fn _wiphy_type(_: &Wiphy) {}
 

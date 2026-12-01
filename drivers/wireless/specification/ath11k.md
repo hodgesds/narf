@@ -1793,9 +1793,11 @@ core's SMBIOS `new_alpha2` (`ath11k_mac_register`, mac.c:10672-10678,
 sent when `new_alpha2[0] != 0`), and `Mac::config()` hands a rebuilt MAC
 (recovery, cold resume) the current `ar->alpha2` — SMBIOS or 11d-learned
 — when both bytes are set (`ath11k_mac_op_reconfig_complete`,
-`ath11k_core_resume_default`). Only the radio's root MAC (vdev slot 0)
-sends it; a virtual vdev sends none. A firmware that refuses the
-country (the 21ME does) answers with a failed-status REG event, which
+`ath11k_core_resume_default`). Only the radio's root MAC (vdev slot 0;
+every MAC of a multi-pdev part) sends it, and the same holds for the
+pdev-wide 11D_NEW_COUNTRY every vdev MAC receives (`ath11k_update_11d`
+sends once per radio); a virtual vdev only records `ar->alpha2`. A
+firmware that refuses the country (the 21ME does) answers with a failed-status REG event, which
 only warns. NARF has no user regulatory hint path; Linux's needs
 `CONFIG_ATH_REG_DYNAMIC_USER_REG_HINTS`, off by default. It returns every
 registered MAC. Failures latch their layer's step; the runtime is
