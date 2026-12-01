@@ -416,7 +416,18 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         Some(addr) => (addr, false),
         None => (real.mac, true),
     };
-    let name = iface::register_with_context(&pattern, mac, v.id, vlan_dev_hard_start_xmit);
+    // `register_netdevice` (with the requested ifindex); a failure drops the
+    // VID again (`out_uninit_mvrp` → `out_vid_del`).
+    let name = iface::try_register_with_context(
+        &pattern,
+        mac,
+        v.id,
+        vlan_dev_hard_start_xmit,
+        req.ifindex,
+    )
+    .inspect_err(|_| {
+        let _ = iface::vlan_vid_del(&real.name, proto, vid);
+    })?;
     // `register_vlan_dev`: `netdev_upper_dev_link(real_dev, dev)` after
     // `register_netdevice`; a failure unregisters the device and drops the
     // VID (`out_unregister_netdev`, `out_vid_del`).

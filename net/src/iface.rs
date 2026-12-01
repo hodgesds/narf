@@ -899,10 +899,24 @@ pub fn stable_ifindex(name: &str) -> u32 {
     if let Some(ifindex) = ifindex_of(name) {
         return ifindex;
     }
+    if let Some(ifindex) = REGISTRY_IFINDEX.lock().get(name) {
+        return *ifindex;
+    }
+    // An index a registration requested is skipped (`dev_index_reserve`).
+    let candidate = loop {
+        let ifindex = NEXT_IFINDEX.fetch_add(1, Ordering::Relaxed);
+        let used = IFACES
+            .lock()
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|e| e.ifindex == ifindex));
+        if !used {
+            break ifindex;
+        }
+    };
     *REGISTRY_IFINDEX
         .lock()
         .entry(String::from(name))
-        .or_insert_with(|| NEXT_IFINDEX.fetch_add(1, Ordering::Relaxed))
+        .or_insert(candidate)
 }
 
 /// Names handed out by [`reserve_name`] that are not registered yet. They
@@ -1274,7 +1288,25 @@ pub fn register_loopback_iface() {
 /// pattern the name `dev_alloc_name` chose. Drivers address their device by
 /// the returned name afterwards.
 pub fn register(name: &str, mac: [u8; 6], send: SendFn) -> String {
-    register_inner(name, mac, send, None, None)
+    register_infallible(register_inner(name, mac, send, None, None, 0))
+}
+
+/// [`register`] with Linux `register_netdevice`'s result: `ifindex` 0 takes
+/// the next free index, another one that index (`dev_index_reserve`:
+/// -EBUSY when a device has it, -EINVAL above `INT_MAX`); a
+/// `NETDEV_REGISTER` notifier's errno unregisters the new device again
+/// (`unregister_netdevice_queue`) and is returned.
+pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32) -> Result<String, i32> {
+    register_inner(name, mac, send, None, None, ifindex).map_err(|(_, e)| e)
+}
+
+/// The name a registration gave, also when a `NETDEV_REGISTER` notifier
+/// refused it and unregistered the device again (the infallible
+/// registrations keep returning the name; [`try_register`] reports it).
+fn register_infallible(r: Result<String, (String, i32)>) -> String {
+    match r {
+        Ok(name) | Err((name, _)) => name,
+    }
 }
 
 /// Register a NIC driver as a network interface along with its driver
@@ -1289,13 +1321,14 @@ pub fn register_with_driver(
     driver_version: Option<&'static str>,
     bus_info: String,
 ) -> String {
-    register_inner(
+    register_infallible(register_inner(
         name,
         mac,
         send,
         None,
         Some((driver, driver_version, bus_info)),
-    )
+        0,
+    ))
 }
 
 fn context_send_placeholder(_frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
@@ -1307,22 +1340,77 @@ fn context_send_placeholder(_frame: &[u8], _meta: crate::TxMeta) -> Result<(), (
 /// after releasing it, with the same deadlock/re-entry guarantees as
 /// [`register`]'s plain hook.
 pub fn register_with_context(name: &str, mac: [u8; 6], cookie: u64, send: SendCtxFn) -> String {
+    register_infallible(register_inner(
+        name,
+        mac,
+        context_send_placeholder,
+        Some((cookie, send)),
+        None,
+        0,
+    ))
+}
+
+/// [`register_with_context`] with [`try_register`]'s requested ifindex and
+/// result (the rtnl link kinds' `register_netdevice`).
+pub fn try_register_with_context(
+    name: &str,
+    mac: [u8; 6],
+    cookie: u64,
+    send: SendCtxFn,
+    ifindex: u32,
+) -> Result<String, i32> {
     register_inner(
         name,
         mac,
         context_send_placeholder,
         Some((cookie, send)),
         None,
+        ifindex,
     )
+    .map_err(|(_, e)| e)
 }
 
+/// Whether `ifindex` belongs to a device: registered, retired for a rebind,
+/// or known to the frame-ring registry (`dev_index_reserve`'s xarray).
+/// NARF keeps ifindexes unique across namespaces.
+fn ifindex_in_use(entries: &[NetIfaceEntry], ifindex: u32, except: &str) -> bool {
+    ifindex == LOOPBACK_IFINDEX
+        || entries
+            .iter()
+            .any(|e| e.ifindex == ifindex && e.name != except)
+        || RETIRED
+            .lock()
+            .iter()
+            .any(|e| e.ifindex == ifindex && e.name != except)
+        || REGISTRY_IFINDEX
+            .lock()
+            .iter()
+            .any(|(name, i)| *i == ifindex && name != except)
+}
+
+/// `dev_index_reserve(net, 0)`: the next index no device holds.
+fn alloc_ifindex(entries: &[NetIfaceEntry]) -> u32 {
+    loop {
+        let ifindex = NEXT_IFINDEX.fetch_add(1, Ordering::Relaxed);
+        if !ifindex_in_use(entries, ifindex, "") {
+            return ifindex;
+        }
+    }
+}
+
+/// `register_netdevice`. `Err` carries the name with the errno of a
+/// refused registration (`ifindex` taken: no device was made; a
+/// `NETDEV_REGISTER` veto: the device was unregistered again).
 fn register_inner(
     name: &str,
     mac: [u8; 6],
     send: SendFn,
     send_context: Option<(u64, SendCtxFn)>,
     driver_info: Option<(&'static str, Option<&'static str>, String)>,
-) -> String {
+    requested_ifindex: u32,
+) -> Result<String, (String, i32)> {
+    const EBUSY: i32 = 16;
+    const EINVAL: i32 = 22;
     let _capture = monitor::PUBLISH.lock();
     let enumerated_name = name.contains("%d");
     // Control capture takes the same PUBLISH -> Registry -> IFACES order.
@@ -1331,6 +1419,16 @@ fn register_inner(
     let mut typed = crate::registry().inner.lock();
     let mut g = IFACES.lock();
     let v = g.get_or_insert_with(Vec::new);
+    // `dev_index_reserve(net, dev->ifindex)` for a requested index, before
+    // anything is allocated. A re-registration of a name keeps its own.
+    if requested_ifindex != 0 {
+        if requested_ifindex > i32::MAX as u32 {
+            return Err((String::from(name), EINVAL));
+        }
+        if ifindex_in_use(v, requested_ifindex, name) {
+            return Err((String::from(name), EBUSY));
+        }
+    }
     let name = {
         let mut reserved = RESERVED.lock();
         let name = alloc_name(v, &reserved, name, Some(mac));
@@ -1356,8 +1454,10 @@ fn register_inner(
         1
     } else if let Some(old) = old.as_ref() {
         old.ifindex
+    } else if requested_ifindex != 0 {
+        requested_ifindex
     } else {
-        NEXT_IFINDEX.fetch_add(1, Ordering::Relaxed)
+        alloc_ifindex(v)
     };
     // `register_netdevice`: a new device is down (no IFF_UP) and has no
     // address; userspace (NetworkManager, `ip`) or the boot-time IP
@@ -1536,12 +1636,16 @@ fn register_inner(
     dev_conf_register(&name);
     net_sysfs_notify(NetSysfsEvent::Added(&name));
     if let Some(dev) = registered {
-        crate::netdev_notifier::call_netdevice_notifiers(
-            crate::netdev_notifier::NETDEV_REGISTER,
-            &dev,
-        );
+        use crate::netdev_notifier as nn;
+        let err = nn::notifier_to_errno(nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &dev));
+        if err != 0 {
+            // "Expect explicit free_netdev() on failure":
+            // `unregister_netdevice_queue`, then the error.
+            unregister(&name);
+            return Err((name, -err));
+        }
     }
-    name
+    Ok(name)
 }
 
 /// Remove a registered interface by name. Any snapshots copied before this

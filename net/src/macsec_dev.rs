@@ -354,7 +354,18 @@ pub(crate) fn macsec_validate_attr(data: Option<&LinkData>) -> Result<()> {
 
 /// `macsec_newlink` (with `rtnl_newlink_create`'s naming and
 /// `register_netdevice`). Returns the new device's name.
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn macsec_newlink(req: &NewLink<'_>, data: Option<&LinkData>) -> Result<String> {
+    macsec_newlink_at(req, data, 0)
+}
+
+/// `macsec_newlink` for a device that must get ifindex `ifindex`
+/// (`rtnl_newlink_create`'s `dev->ifindex = ifm->ifi_index`; 0: any).
+pub(crate) fn macsec_newlink_at(
+    req: &NewLink<'_>,
+    data: Option<&LinkData>,
+    ifindex: u32,
+) -> Result<String> {
     if req.net_ns_id != 0 {
         // LINUX-GAP: MACsec devices are created in the initial namespace
         // only.
@@ -367,7 +378,8 @@ pub(crate) fn macsec_newlink(req: &NewLink<'_>, data: Option<&LinkData>) -> Resu
         .and_then(OffloadKind::from_u8)
         .unwrap_or(OffloadKind::Off);
     let _rtnl = rtnl_lock();
-    newlink_locked(&real, req.name, req.address, data, None, offload).map(|d| d.name.clone())
+    newlink_locked(&real, req.name, req.address, data, None, offload, ifindex)
+        .map(|d| d.name.clone())
 }
 
 /// [`super::OffloadedSecY::create`]: `macsec_newlink` for an in-kernel
@@ -387,7 +399,7 @@ pub(crate) fn macsec_newlink_secy(
     let name = secy.netdev.clone();
     let mac = secy.mac;
     let _rtnl = rtnl_lock();
-    newlink_locked(&real, Some(&name), Some(mac), None, Some(secy), offload).map(|d| d.handle())
+    newlink_locked(&real, Some(&name), Some(mac), None, Some(secy), offload, 0).map(|d| d.handle())
 }
 
 fn newlink_locked(
@@ -397,6 +409,7 @@ fn newlink_locked(
     data: Option<&LinkData>,
     preset: Option<SecY>,
     offload: OffloadKind,
+    ifindex: u32,
 ) -> Result<Arc<MacsecDev>> {
     if real.hatype() != crate::raw_sock::ARPHRD_ETHER {
         return Err(EINVAL);
@@ -476,7 +489,7 @@ fn newlink_locked(
     }
     ensure_notifier();
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let name = crate::iface::register_with_context(pattern, mac, token, macsec_xmit);
+    let name = crate::iface::try_register_with_context(pattern, mac, token, macsec_xmit, ifindex)?;
     let ifindex = crate::iface::ifindex_of(&name).ok_or(ENOMEM)?;
     crate::iface::set_sw_netstats(&name, true);
     crate::iface::set_mtu(&name, mtu);
@@ -2492,7 +2505,7 @@ fn link_newlink(
     data: Option<&[u8]>,
 ) -> Result<String> {
     let data = link_data(data)?;
-    macsec_newlink(
+    macsec_newlink_at(
         &NewLink {
             name: req.ifname,
             link: req.link,
@@ -2500,6 +2513,7 @@ fn link_newlink(
             net_ns_id: req.net_ns_id,
         },
         data.as_ref(),
+        req.ifindex,
     )
 }
 fn link_changelink(name: &str, data: Option<&[u8]>) -> Result<()> {

@@ -2566,6 +2566,11 @@ fn apply_mutation(
                 mtu: find_attr(request, 16, IFLA_MTU)
                     .and_then(|raw| <[u8; 4]>::try_from(raw.get(..4)?).ok())
                     .map(u32::from_ne_bytes),
+                // Negative indexes are refused by `resolve_link` below.
+                ifindex: request[20..24]
+                    .try_into()
+                    .map(i32::from_ne_bytes)
+                    .map_or(0, |i| i.max(0) as u32),
             };
             if let Some(ops) = ops {
                 let _ = link_ops::take_extack();

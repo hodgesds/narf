@@ -29,6 +29,9 @@ pub struct LinkReq<'a> {
     pub address_raw: Option<&'a [u8]>,
     /// `IFLA_MTU` (`rtnl_create_link` sets `dev->mtu` from it).
     pub mtu: Option<u32>,
+    /// The header's `ifi_index` (`rtnl_newlink_create`: `dev->ifindex =
+    /// ifm->ifi_index`): the index the new device must get, 0 for any.
+    pub ifindex: u32,
 }
 
 /// The extended-ACK text a kind's op set with `NL_SET_ERR_MSG_MOD` while

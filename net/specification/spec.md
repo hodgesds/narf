@@ -532,6 +532,15 @@ pub fn register_with_context(
     cookie: u64,
     send: SendCtxFn,
 ) -> String;
+pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32)
+    -> Result<String, i32>;
+pub fn try_register_with_context(
+    name: &str,
+    mac: [u8; 6],
+    cookie: u64,
+    send: SendCtxFn,
+    ifindex: u32,
+) -> Result<String, i32>;
 pub fn reserve_ethernet_name(mac: [u8; 6]) -> &'static str;
 pub fn unregister(name: &str) -> bool;
 pub fn retire_for_rebind(name: &str) -> bool;
@@ -548,6 +557,14 @@ even if a different port probes first. Names use canonical decimal indices.
 The first valid mapping for a name or MAC wins. A duplicate hardware MAC
 falls back to an available unpinned name if the mapped name is occupied.
 Explicit driver names and rebind reservations keep their existing semantics.
+
+The `try_` forms are `register_netdevice` with its result: a non-zero
+`ifindex` is the index the device must get (`dev_index_reserve`: -EBUSY when
+any device, in any namespace, holds it, -EINVAL above `INT_MAX`; NARF keeps
+ifindexes unique across namespaces), and a NETDEV_REGISTER notifier's errno
+unregisters the new device again (`unregister_netdevice_queue`, so listeners
+see NETDEV_UNREGISTER) and is returned. The infallible forms behave the same
+but return the name either way. Allocated ifindexes skip indexes in use.
 
 `register_with_context` stores only an opaque cookie and a permanent in-tree
 trampoline. It never stores module text directly. A snapshot may outlive
@@ -1129,7 +1146,8 @@ Link kinds (`netlink_route::link_ops::RtnlLinkOps`, Linux `rtnl_link_ops`;
 built in: `macsec`, `vlan`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
 `IFLA_INFO_KIND` selects the ops (`rtnl_link_ops_get`) and their `validate`
 runs on the request (`link_ops::LinkReq`: `IFLA_IFNAME`, `IFLA_LINK`,
-`IFLA_ADDRESS` as a MAC and as given (`address_raw`), `IFLA_MTU`, plus
+`IFLA_ADDRESS` as a MAC and as given (`address_raw`), `IFLA_MTU`, the
+header's `ifi_index` (`ifindex`, the index a created device must get), plus
 `IFLA_INFO_DATA`) before the device lookup; a failing op's
 `link_ops::set_extack` text becomes the extended ACK.
 `IFLA_INFO_DATA` for an existing device goes to its own kind's
@@ -1146,7 +1164,9 @@ from the device) and `IFLA_LINKINFO { IFLA_INFO_KIND, IFLA_INFO_DATA }`
 (`rtnl_link_fill`) for a device with link ops, and an `IFLA_LINKINFO` kind
 in a dump request filters to that kind's devices with
 `NLM_F_DUMP_FILTERED` (`linkinfo_to_kind_ops`; an unknown kind does not
-filter). LINUX-GAP: a requested ifindex on create is not honoured.
+filter). A created device gets the request's `ifi_index` when it is
+non-zero (`rtnl_newlink_create`: `dev->ifindex = ifm->ifi_index`; the kinds
+register with `try_register_with_context`).
 
 Interface identity follows Linux `register_netdevice`. `lo` is ifindex 1;
 every other device takes the next unused ifindex when it registers
