@@ -14,6 +14,10 @@ Namespace construction uses the existing bounded AML parser.
 It is `None` for other nodes. It is a firmware identifier, not an APIC ID or
 logical CPU number. ACPI0007 devices continue to expose identity through `_UID`.
 
+`power_resource_info(path) -> Option<(u8, u16)>` returns the `SystemLevel`
+and `ResourceOrder` of a `PowerResource()` declaration (Linux
+`acpi_power_resource.system_level` / `.order`); a namespace rebuild clears them.
+
 ## 4. Invariants
 
 Truncated Processor objects do not create namespace nodes. Names and `_UID`
