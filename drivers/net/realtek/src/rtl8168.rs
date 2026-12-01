@@ -1332,3 +1332,748 @@ mod tests {
         assert_eq!(firmware_name_for_xid(0x3c0), None);
     }
 }
+
+// ── MAC-side register conversations (r8169 VER_40+) ─────────────────
+
+/// RTL8168 MAC-side register conversations Linux's `r8169_main.c`
+/// performs outside the PHY: the MAC-OCP and EPHY windows, the OOB /
+/// DASH hand-over, `rtl_hw_start` and its 8168ep table, reset,
+/// receive filter, WoL and ASPM programming.
+///
+/// Every sequence is written over [`crate::features::RegFile`], so
+/// the production driver runs it against BAR2 through
+/// [`crate::features::MmioRegs`] and the fixtures run the same code
+/// against [`fake::Fake8168`], a register model with the device
+/// semantics the sequences depend on (ERIAR / EPHYAR / OCP flag
+/// handshakes, the MAC-OCP space, CmdReset self-clear). Values are
+/// Linux's, cited per function; they are never derived from this
+/// module's own constants in the tests.
+pub mod mac {
+    use crate::features::{self, RegFile};
+
+    // ── Register offsets (Linux `enum rtl_registers` and friends,
+    //    r8169_main.c:233-430) ─────────────────────────────────────
+    /// `MAC0` — station address bytes 0..3.
+    pub const MAC0: u64 = 0x00;
+    /// `MAC4` — station address bytes 4..5.
+    pub const MAC4: u64 = 0x04;
+    /// `MAR0` — multicast hash filter, 64 bits.
+    pub const MAR0: u64 = 0x08;
+    /// `CounterAddrLow` — tally-counter dump address + command bits.
+    pub const COUNTER_ADDR_LOW: u64 = 0x10;
+    /// `CounterAddrHigh`.
+    pub const COUNTER_ADDR_HIGH: u64 = 0x14;
+    /// `EEE_LED`.
+    pub const EEE_LED: u64 = 0x1b;
+    /// `TxDescStartAddrLow`.
+    pub const TX_DESC_LO: u64 = 0x20;
+    /// `TxDescStartAddrHigh`.
+    pub const TX_DESC_HI: u64 = 0x24;
+    /// `ChipCmd`.
+    pub const CHIP_CMD: u64 = 0x37;
+    /// `TxPoll`.
+    pub const TX_POLL: u64 = 0x38;
+    /// `IntrMask` (16-bit on the 8168).
+    pub const INTR_MASK: u64 = 0x3c;
+    /// `IntrStatus` (16-bit, write-1-to-clear).
+    pub const INTR_STATUS: u64 = 0x3e;
+    /// `TxConfig`.
+    pub const TX_CONFIG: u64 = 0x40;
+    /// `RxConfig`.
+    pub const RX_CONFIG: u64 = 0x44;
+    /// `Cfg9346` — config-register write lock.
+    pub const CFG9346: u64 = 0x50;
+    /// `Config2`.
+    pub const CONFIG2: u64 = 0x53;
+    /// `Config3`.
+    pub const CONFIG3: u64 = 0x54;
+    /// `Config5`.
+    pub const CONFIG5: u64 = 0x56;
+    /// `PHYstatus`.
+    pub const PHY_STATUS: u64 = 0x6c;
+    /// `PMCH` — D3 PLL power-down control.
+    pub const PMCH: u64 = 0x6f;
+    /// `EPHYAR` — PCIe PHY (SerDes) access register.
+    pub const EPHYAR: u64 = 0x80;
+    /// `OCPDR` — MAC OCP window.
+    pub const OCPDR: u64 = 0xb0;
+    /// `GPHY_OCP` — PHY OCP window.
+    pub const GPHY_OCP: u64 = 0xb8;
+    /// `DLLPR`.
+    pub const DLLPR: u64 = 0xd0;
+    /// `MCU`.
+    pub const MCU: u64 = 0xd3;
+    /// `RxMaxSize`.
+    pub const RX_MAX_SIZE: u64 = 0xda;
+    /// `CPlusCmd`.
+    pub const CPLUS_CMD: u64 = 0xe0;
+    /// `IntrMitigate`.
+    pub const INTR_MITIGATE: u64 = 0xe2;
+    /// `RxDescAddrLow`.
+    pub const RX_DESC_LO: u64 = 0xe4;
+    /// `RxDescAddrHigh`.
+    pub const RX_DESC_HI: u64 = 0xe8;
+    /// `MaxTxPacketSize` (8168; units of 128 bytes).
+    pub const MAX_TX_PACKET_SIZE: u64 = 0xec;
+    /// `MISC` (8168e and later).
+    pub const MISC: u64 = 0xf0;
+    /// `MISC_1`.
+    pub const MISC_1: u64 = 0xf2;
+    /// `IBCR0` — OOB (CMAC) control 0.
+    pub const IBCR0: u64 = 0xf8;
+    /// `IBCR2` — OOB (CMAC) control 2.
+    pub const IBCR2: u64 = 0xf9;
+    /// `IBISR0` — OOB (CMAC) interrupt status 0.
+    pub const IBISR0: u64 = 0xfb;
+
+    // ── Register bits ────────────────────────────────────────────
+    /// `ChipCmd` `StopReq`.
+    pub const CMD_STOP_REQ: u8 = 0x80;
+    /// `ChipCmd` `CmdReset`.
+    pub const CMD_RESET: u8 = 0x10;
+    /// `ChipCmd` `CmdRxEnb`.
+    pub const CMD_RX_ENB: u8 = 0x08;
+    /// `ChipCmd` `CmdTxEnb`.
+    pub const CMD_TX_ENB: u8 = 0x04;
+    /// `Cfg9346_Unlock`.
+    pub const CFG9346_UNLOCK: u8 = 0xc0;
+    /// `Cfg9346_Lock`.
+    pub const CFG9346_LOCK: u8 = 0x00;
+    /// `TXCFG_AUTO_FIFO` (8111e-vl and later).
+    pub const TXCFG_AUTO_FIFO: u32 = 1 << 7;
+    /// `TXCFG_EMPTY` (8111e-vl and later).
+    pub const TXCFG_EMPTY: u32 = 1 << 11;
+    /// `TX_DMA_BURST << TxDMAShift` (unlimited).
+    pub const TX_DMA_BURST: u32 = 7 << 8;
+    /// `InterFrameGap << TxInterFrameGapShift` (the shortest).
+    pub const TX_IFG: u32 = 3 << 24;
+    /// `RX128_INT_EN`.
+    pub const RX128_INT_EN: u32 = 1 << 15;
+    /// `RX_MULTI_EN`.
+    pub const RX_MULTI_EN: u32 = 1 << 14;
+    /// `RX_FIFO_THRESH` (no threshold before first PCI transfer).
+    pub const RX_FIFO_THRESH: u32 = 7 << 13;
+    /// `RX_EARLY_OFF`.
+    pub const RX_EARLY_OFF: u32 = 1 << 11;
+    /// `RX_DMA_BURST` (unlimited).
+    pub const RX_DMA_BURST: u32 = 7 << 8;
+    /// `AcceptErr`.
+    pub const ACCEPT_ERR: u32 = 0x20;
+    /// `AcceptRunt`.
+    pub const ACCEPT_RUNT: u32 = 0x10;
+    /// `AcceptBroadcast`.
+    pub const ACCEPT_BROADCAST: u32 = 0x08;
+    /// `AcceptMulticast`.
+    pub const ACCEPT_MULTICAST: u32 = 0x04;
+    /// `AcceptMyPhys`.
+    pub const ACCEPT_MY_PHYS: u32 = 0x02;
+    /// `AcceptAllPhys`.
+    pub const ACCEPT_ALL_PHYS: u32 = 0x01;
+    /// `RX_CONFIG_ACCEPT_ERR_MASK`.
+    pub const RX_CONFIG_ACCEPT_ERR_MASK: u32 = 0x30;
+    /// `RX_CONFIG_ACCEPT_OK_MASK`.
+    pub const RX_CONFIG_ACCEPT_OK_MASK: u32 = 0x0f;
+    /// `RX_CONFIG_ACCEPT_MASK`.
+    pub const RX_CONFIG_ACCEPT_MASK: u32 = 0x3f;
+    /// `Config2` `ClkReqEn`.
+    pub const CONFIG2_CLKREQ_EN: u8 = 1 << 7;
+    /// `Config2` `PME_SIGNAL` (8168c and later).
+    pub const CONFIG2_PME_SIGNAL: u8 = 1 << 5;
+    /// `Config3` `Rdy_to_L23`.
+    pub const CONFIG3_RDY_TO_L23: u8 = 1 << 1;
+    /// `Config5` `ASPM_en`.
+    pub const CONFIG5_ASPM_EN: u8 = 1 << 0;
+    /// `PMCH` `D3COLD_NO_PLL_DOWN`.
+    pub const D3COLD_NO_PLL_DOWN: u8 = 1 << 7;
+    /// `PMCH` `D3HOT_NO_PLL_DOWN`.
+    pub const D3HOT_NO_PLL_DOWN: u8 = 1 << 6;
+    /// `DLLPR` `PFM_EN`.
+    pub const DLLPR_PFM_EN: u8 = 1 << 6;
+    /// `DLLPR` `TX_10M_PS_EN`.
+    pub const DLLPR_TX_10M_PS_EN: u8 = 1 << 7;
+    /// `MCU` `NOW_IS_OOB`.
+    pub const MCU_NOW_IS_OOB: u8 = 1 << 7;
+    /// `MCU` `TX_EMPTY | RX_EMPTY`.
+    pub const MCU_RXTX_EMPTY: u8 = (1 << 5) | (1 << 4);
+    /// `MCU` `LINK_LIST_RDY`.
+    pub const MCU_LINK_LIST_RDY: u8 = 1 << 1;
+    /// `MISC` `RXDV_GATED_EN`.
+    pub const MISC_RXDV_GATED_EN: u32 = 1 << 19;
+    /// `MISC_1` `PFM_D3COLD_EN`.
+    pub const MISC_1_PFM_D3COLD_EN: u8 = 1 << 6;
+    /// `EPHYAR_FLAG` / `EPHYAR_WRITE_CMD`.
+    pub const EPHYAR_FLAG: u32 = 0x8000_0000;
+    /// `EPHYAR_REG_MASK`.
+    pub const EPHYAR_REG_MASK: u32 = 0x1f;
+    /// `EPHYAR_REG_SHIFT`.
+    pub const EPHYAR_REG_SHIFT: u32 = 16;
+    /// `EPHYAR_DATA_MASK`.
+    pub const EPHYAR_DATA_MASK: u32 = 0xffff;
+    /// `OCPAR_FLAG` on the MAC OCP window.
+    pub const OCP_FLAG: u32 = 0x8000_0000;
+
+    /// `rtl_is_8168evl_up` (r8169_main.c:866): VER_34..=52 except 39.
+    pub const fn is_8168evl_up(ver: u32) -> bool {
+        ver >= 34 && ver != 39 && ver <= 52
+    }
+
+    // ── Small helpers ────────────────────────────────────────────
+
+    /// Busy-wait `us` microseconds through the scheduler's responsive
+    /// spin (Linux `fsleep` / `msleep` / `udelay` at the call sites
+    /// that cite them). The sleep pumps keep running.
+    pub fn delay_us(us: u64) {
+        let _ = features::wait_us(us, 1, || false);
+    }
+
+    /// `rtl_pci_commit` (r8169_main.c:825): read an arbitrary register
+    /// to post the preceding writes.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn pci_commit<R: RegFile>(regs: &R) {
+        // SAFETY: forwarded contract.
+        let _ = unsafe { regs.read8(CHIP_CMD) };
+    }
+
+    /// `r8169_mod_reg8_cond` (r8169_main.c:846): set or clear `bits`,
+    /// writing only when the value changes.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn mod_reg8_cond<R: RegFile>(regs: &mut R, reg: u64, bits: u8, cond: bool) {
+        // SAFETY: forwarded contract.
+        let old = unsafe { regs.read8(reg) };
+        let val = if cond { old | bits } else { old & !bits };
+        if val != old {
+            // SAFETY: as above.
+            unsafe { regs.write8(reg, val) };
+        }
+    }
+
+    /// Read-modify-write a byte register: `(cur & !clear) | set`
+    /// (Linux `rtl_mod_config2` / `rtl_mod_config5` and the many
+    /// open-coded `RTL_W8(tp, r, RTL_R8(tp, r) & ~x)` forms).
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn mod8<R: RegFile>(regs: &mut R, reg: u64, clear: u8, set: u8) {
+        // SAFETY: forwarded contract.
+        let v = unsafe { regs.read8(reg) };
+        // SAFETY: as above.
+        unsafe { regs.write8(reg, (v & !clear) | set) };
+    }
+
+    /// Read-modify-write a dword register.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn mod32<R: RegFile>(regs: &mut R, reg: u64, clear: u32, set: u32) {
+        // SAFETY: forwarded contract.
+        let v = unsafe { regs.read32(reg) };
+        // SAFETY: as above.
+        unsafe { regs.write32(reg, (v & !clear) | set) };
+    }
+
+    // ── MAC OCP window (r8169_main.c:1137-1182) ──────────────────
+
+    /// `__r8168_mac_ocp_write`. A misaligned or out-of-range address
+    /// is dropped, as Linux's `rtl_ocp_reg_failure` does.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn mac_ocp_write<R: RegFile>(regs: &mut R, reg: u32, data: u16) {
+        if !crate::phy_access::ocp_addr_ok(reg) {
+            return;
+        }
+        // SAFETY: forwarded contract.
+        unsafe { regs.write32(OCPDR, OCP_FLAG | (reg << 15) | data as u32) };
+    }
+
+    /// `__r8168_mac_ocp_read`. A bad address reads 0, as in Linux.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn mac_ocp_read<R: RegFile>(regs: &mut R, reg: u32) -> u16 {
+        if !crate::phy_access::ocp_addr_ok(reg) {
+            return 0;
+        }
+        // SAFETY: forwarded contract.
+        unsafe { regs.write32(OCPDR, reg << 15) };
+        // SAFETY: as above.
+        unsafe { regs.read32(OCPDR) as u16 }
+    }
+
+    /// `r8168_mac_ocp_modify`: `(cur & !mask) | set`. Linux holds
+    /// `mac_ocp_lock` across the pair; every caller here owns the
+    /// window exclusively (`&mut R`), which is the same guarantee.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn mac_ocp_modify<R: RegFile>(regs: &mut R, reg: u32, mask: u16, set: u16) {
+        // SAFETY: forwarded contract.
+        let cur = unsafe { mac_ocp_read(regs, reg) };
+        // SAFETY: as above.
+        unsafe { mac_ocp_write(regs, reg, (cur & !mask) | set) };
+    }
+
+    // ── EPHY window (r8169_main.c:1393-1415, 2958-2971) ──────────
+
+    /// `rtl_ephy_write`: command word, wait up to 100 x 10 µs for the
+    /// flag to drop, then the mandated 10 µs settle (`udelay(10)`).
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn ephy_write<R: RegFile>(regs: &mut R, reg: u32, value: u16) {
+        // SAFETY: forwarded contract.
+        unsafe {
+            regs.write32(
+                EPHYAR,
+                EPHYAR_FLAG
+                    | (value as u32 & EPHYAR_DATA_MASK)
+                    | (reg & EPHYAR_REG_MASK) << EPHYAR_REG_SHIFT,
+            )
+        };
+        let r = &*regs;
+        // SAFETY: as above.
+        let _ = features::wait_us(10, 100, || unsafe { r.read32(EPHYAR) } & EPHYAR_FLAG == 0);
+        delay_us(10);
+    }
+
+    /// `rtl_ephy_read`: command word, wait up to 100 x 10 µs for the
+    /// flag to rise, return the data — or `0xffff` (Linux `~0` as
+    /// `u16`) on timeout.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn ephy_read<R: RegFile>(regs: &mut R, reg: u32) -> u16 {
+        // SAFETY: forwarded contract.
+        unsafe { regs.write32(EPHYAR, (reg & EPHYAR_REG_MASK) << EPHYAR_REG_SHIFT) };
+        let r = &*regs;
+        // SAFETY: as above.
+        let ok = features::wait_us(10, 100, || unsafe { r.read32(EPHYAR) } & EPHYAR_FLAG != 0);
+        if !ok {
+            return 0xffff;
+        }
+        // SAFETY: as above.
+        (unsafe { regs.read32(EPHYAR) } & EPHYAR_DATA_MASK) as u16
+    }
+
+    /// One `struct ephy_info` row: `(offset, mask, bits)`.
+    pub type EphyInfo = (u32, u16, u16);
+
+    /// `__rtl_ephy_init`: for each row, `w = (read & !mask) | bits`,
+    /// then write it.
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn ephy_init<R: RegFile>(regs: &mut R, table: &[EphyInfo]) {
+        for &(offset, mask, bits) in table {
+            // SAFETY: forwarded contract.
+            let w = (unsafe { ephy_read(regs, offset) } & !mask) | bits;
+            // SAFETY: as above.
+            unsafe { ephy_write(regs, offset, w) };
+        }
+    }
+}
+
+/// A synchronous RTL8168 register model for the MAC-side fixtures.
+///
+/// Built from Linux's description of the windows the driver talks
+/// through (r8169_main.c accessors), not from [`mac`]'s constants:
+/// every command word is decoded by its documented field layout and
+/// the device answers immediately, so a sequence runs at full speed
+/// and every logical access (BAR write, MAC-OCP write, ERI write,
+/// EPHY write, PHY-OCP write) lands in [`fake::Fake8168::log`] in
+/// order.
+#[cfg(all(feature = "builtin", target_arch = "x86_64"))]
+pub(crate) mod fake {
+    use alloc::vec::Vec;
+
+    use crate::features::RegFile;
+
+    /// One logical device access, in program order.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub enum Access {
+        /// A plain BAR register write `(offset, width, value)` — every
+        /// write the window registers below do not consume.
+        Bar(u64, u8, u32),
+        /// A MAC-OCP write `(addr, data)`.
+        MacOcp(u32, u16),
+        /// An ERI write `(type, addr, byte_mask, data)`.
+        Eri(u32, u32, u32, u32),
+        /// An EPHY write `(reg, data)`.
+        Ephy(u32, u16),
+        /// A PHY-OCP write `(addr, data)`.
+        PhyOcp(u32, u16),
+        /// A `CmdReset` the model performed.
+        ChipReset,
+    }
+
+    /// The register model. See the module docs.
+    #[derive(Debug)]
+    pub struct Fake8168 {
+        bar: [u8; 256],
+        mac_ocp: Vec<(u32, u16)>,
+        phy_ocp: Vec<(u32, u16)>,
+        eri: Vec<((u32, u32), u32)>,
+        ephy: [u16; 32],
+        /// TxConfig XID bits (read-only on silicon).
+        pub xid_bits: u32,
+        /// When false, MCU never reports LINK_LIST_RDY / RXTX_EMPTY
+        /// and TxConfig never reports TXCFG_EMPTY (negative tests).
+        pub fifo_ready: bool,
+        /// When false, IBISR0 bit 5 never rises (negative tests).
+        pub cmac_done: bool,
+        /// Every logical access, in order.
+        pub log: Vec<Access>,
+    }
+
+    impl Fake8168 {
+        /// A chip whose TxConfig reports `xid` (`(TxConfig >> 20) &
+        /// 0xfcf`), everything else zero, all handshakes ready.
+        pub fn new(xid: u32) -> Self {
+            Self {
+                bar: [0; 256],
+                mac_ocp: Vec::new(),
+                phy_ocp: Vec::new(),
+                eri: Vec::new(),
+                ephy: [0; 32],
+                xid_bits: (xid & 0xfcf) << 20,
+                fifo_ready: true,
+                cmac_done: true,
+                log: Vec::new(),
+            }
+        }
+
+        fn raw(&self, off: u64, width: u8) -> u32 {
+            let mut v = 0u32;
+            for i in 0..width as u64 {
+                v |= (self.bar[((off + i) & 0xff) as usize] as u32) << (8 * i);
+            }
+            v
+        }
+
+        fn store(&mut self, off: u64, width: u8, value: u32) {
+            for i in 0..width as u64 {
+                self.bar[((off + i) & 0xff) as usize] = (value >> (8 * i)) as u8;
+            }
+        }
+
+        /// Preset a BAR register without logging (power-on state).
+        pub fn preset(&mut self, off: u64, width: u8, value: u32) {
+            self.store(off, width, value);
+        }
+
+        /// Current BAR register value (no side effects).
+        pub fn peek(&self, off: u64, width: u8) -> u32 {
+            self.raw(off, width)
+        }
+
+        /// MAC-OCP word at `addr` (0 if never written).
+        pub fn mac_ocp(&self, addr: u32) -> u16 {
+            self.mac_ocp
+                .iter()
+                .rev()
+                .find(|(a, _)| *a == addr)
+                .map(|(_, v)| *v)
+                .unwrap_or(0)
+        }
+
+        /// Preset a MAC-OCP word without logging.
+        pub fn set_mac_ocp(&mut self, addr: u32, val: u16) {
+            self.mac_ocp.push((addr, val));
+        }
+
+        /// PHY-OCP word at `addr` (0 if never written).
+        pub fn phy_ocp(&self, addr: u32) -> u16 {
+            self.phy_ocp
+                .iter()
+                .rev()
+                .find(|(a, _)| *a == addr)
+                .map(|(_, v)| *v)
+                .unwrap_or(0)
+        }
+
+        /// ERI dword at `(type, addr)` (0 if never written).
+        pub fn eri(&self, ty: u32, addr: u32) -> u32 {
+            self.eri
+                .iter()
+                .rev()
+                .find(|(k, _)| *k == (ty, addr))
+                .map(|(_, v)| *v)
+                .unwrap_or(0)
+        }
+
+        /// Preset an ERI dword without logging.
+        pub fn set_eri(&mut self, ty: u32, addr: u32, val: u32) {
+            self.eri.push(((ty, addr), val));
+        }
+
+        /// EPHY word `reg`.
+        pub fn ephy(&self, reg: u32) -> u16 {
+            self.ephy[(reg & 0x1f) as usize]
+        }
+
+        /// Preset an EPHY word without logging.
+        pub fn set_ephy(&mut self, reg: u32, val: u16) {
+            self.ephy[(reg & 0x1f) as usize] = val;
+        }
+
+        /// The logged accesses that match `f`, in order.
+        pub fn matching(&self, f: impl Fn(&Access) -> bool) -> Vec<Access> {
+            self.log.iter().copied().filter(|a| f(a)).collect()
+        }
+
+        /// Index of the first logged access equal to `a`.
+        pub fn position(&self, a: Access) -> Option<usize> {
+            self.log.iter().position(|x| *x == a)
+        }
+
+        fn read_side(&self, off: u64, width: u8) -> u32 {
+            let v = self.raw(off, width);
+            match (off, width) {
+                // MCU (0xd3): LINK_LIST_RDY bit 1, TX_EMPTY|RX_EMPTY
+                // bits 5:4 (r8169_main.c:388-395).
+                (0xd3, 1) if self.fifo_ready => v | 0x32,
+                // TxConfig: XID bits are the chip's; TXCFG_EMPTY is
+                // bit 11 (r8169_main.c:249).
+                (0x40, 4) => {
+                    let base = (v & !(0xfcf << 20)) | self.xid_bits;
+                    if self.fifo_ready {
+                        base | (1 << 11)
+                    } else {
+                        base & !(1 << 11)
+                    }
+                }
+                // IBISR0 (0xfb) bit 5: CMAC TX done (`rtl_ocp_tx_cond`).
+                (0xfb, 1) if self.cmac_done => v | 0x20,
+                _ => v,
+            }
+        }
+
+        fn write_side(&mut self, off: u64, width: u8, value: u32) {
+            match (off, width) {
+                // ChipCmd: CmdReset (bit 4) self-clears and resets TE/RE.
+                (0x37, 1) => {
+                    if value & 0x10 != 0 {
+                        self.log.push(Access::ChipReset);
+                        self.store(off, 1, value & !(0x10 | 0x0c));
+                    } else {
+                        self.log.push(Access::Bar(off, width, value));
+                        self.store(off, 1, value);
+                    }
+                }
+                // ERIAR: bit 31 write flag, bits 17:16 type, 15:12
+                // byte mask, 11:0 address (r8169_main.c:362-381).
+                (0x74, 4) => {
+                    let ty = (value >> 16) & 0x3;
+                    let addr = value & 0xfff;
+                    if value & 0x8000_0000 != 0 {
+                        let mask = (value >> 12) & 0xf;
+                        let data = self.raw(0x70, 4);
+                        let mut cur = self.eri(ty, addr);
+                        for lane in 0..4 {
+                            if mask & (1 << lane) != 0 {
+                                cur &= !(0xff << (lane * 8));
+                                cur |= data & (0xff << (lane * 8));
+                            }
+                        }
+                        self.eri.push(((ty, addr), cur));
+                        self.log.push(Access::Eri(ty, addr, mask, data));
+                        self.store(off, 4, value & !0x8000_0000);
+                    } else {
+                        let cur = self.eri(ty, addr);
+                        self.store(0x70, 4, cur);
+                        self.store(off, 4, value | 0x8000_0000);
+                    }
+                }
+                // EPHYAR: bit 31 write flag, 20:16 register, 15:0 data
+                // (r8169_main.c:314-319).
+                (0x80, 4) => {
+                    let reg = (value >> 16) & 0x1f;
+                    if value & 0x8000_0000 != 0 {
+                        self.ephy[reg as usize] = value as u16;
+                        self.log.push(Access::Ephy(reg, value as u16));
+                        self.store(off, 4, value & !0x8000_0000);
+                    } else {
+                        let data = self.ephy[reg as usize] as u32;
+                        self.store(off, 4, 0x8000_0000 | (reg << 16) | data);
+                    }
+                }
+                // OCPDR (MAC OCP): bit 31 write, address at bit 15.
+                (0xb0, 4) => {
+                    let addr = (value >> 15) & 0xffff;
+                    if value & 0x8000_0000 != 0 {
+                        self.mac_ocp.push((addr, value as u16));
+                        self.log.push(Access::MacOcp(addr, value as u16));
+                        self.store(off, 4, value);
+                    } else {
+                        let data = self.mac_ocp(addr) as u32;
+                        self.store(off, 4, (value & !0xffff) | data);
+                    }
+                }
+                // GPHY_OCP: bit 31 write (cleared on retire) / read
+                // ready (set with data), address at bit 15.
+                (0xb8, 4) => {
+                    let addr = (value >> 15) & 0xffff;
+                    if value & 0x8000_0000 != 0 {
+                        self.phy_ocp.push((addr, value as u16));
+                        self.log.push(Access::PhyOcp(addr, value as u16));
+                        self.store(off, 4, value & !0x8000_0000);
+                    } else {
+                        let data = self.phy_ocp(addr) as u32;
+                        self.store(off, 4, 0x8000_0000 | (value & !0xffff) | data);
+                    }
+                }
+                // CounterAddrLow: CounterDump (bit 3) / CounterReset
+                // (bit 0) complete immediately.
+                (0x10, 4) => {
+                    self.log.push(Access::Bar(off, width, value));
+                    self.store(off, 4, value & !0x9);
+                }
+                _ => {
+                    self.log.push(Access::Bar(off, width, value));
+                    self.store(off, width, value);
+                }
+            }
+        }
+    }
+
+    // SAFETY: the model performs no hardware access.
+    unsafe impl RegFile for Fake8168 {
+        unsafe fn read8(&self, offset: u64) -> u8 {
+            self.read_side(offset, 1) as u8
+        }
+        unsafe fn read16(&self, offset: u64) -> u16 {
+            self.read_side(offset, 2) as u16
+        }
+        unsafe fn read32(&self, offset: u64) -> u32 {
+            self.read_side(offset, 4)
+        }
+        unsafe fn write8(&mut self, offset: u64, value: u8) {
+            self.write_side(offset, 1, value as u32);
+        }
+        unsafe fn write16(&mut self, offset: u64, value: u16) {
+            self.write_side(offset, 2, value as u32);
+        }
+        unsafe fn write32(&mut self, offset: u64, value: u32) {
+            self.write_side(offset, 4, value);
+        }
+    }
+}
+
+#[cfg(all(feature = "builtin", target_arch = "x86_64"))]
+mod mac_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::fake::{Access, Fake8168};
+    use super::mac;
+
+    fn smoke_r8169_mac_ocp_ephy_windows() -> TestResult {
+        let mut f = Fake8168::new(0x502);
+        // SAFETY: register model, no hardware.
+        unsafe {
+            // MAC OCP: command word `FLAG | reg << 15 | data`
+            // (`__r8168_mac_ocp_write`, r8169_main.c:1137).
+            mac::mac_ocp_write(&mut f, 0xe8de, 0x1234);
+            if f.peek(0xb0, 4) != 0x8000_0000 | (0xe8de << 15) | 0x1234 {
+                return TestResult::Fail("MAC-OCP write command word is not Linux's");
+            }
+            if mac::mac_ocp_read(&mut f, 0xe8de) != 0x1234 {
+                return TestResult::Fail("MAC-OCP read did not round-trip");
+            }
+            // modify: (cur & ~mask) | set — 0xe8de clear bit 14
+            // then set bit 15 is the rtl_hw_init_8168g pair.
+            f.set_mac_ocp(0xe8de, 0x4001);
+            mac::mac_ocp_modify(&mut f, 0xe8de, 1 << 14, 0);
+            mac::mac_ocp_modify(&mut f, 0xe8de, 0, 1 << 15);
+            if f.mac_ocp(0xe8de) != 0x8001 {
+                return TestResult::Fail("MAC-OCP modify did not clear bit 14 / set bit 15");
+            }
+            // An odd address is refused, as rtl_ocp_reg_failure does.
+            let before = f.log.len();
+            mac::mac_ocp_write(&mut f, 0xe8df, 0xffff);
+            if f.log.len() != before || mac::mac_ocp_read(&mut f, 0xe8df) != 0 {
+                return TestResult::Fail("MAC-OCP accepted an odd address");
+            }
+            // EPHY: rtl_ephy_init row {0x0d, 0x0100, 0x0200} on a
+            // register holding 0x0101 gives 0x0201
+            // (e_info_8168ep_3, r8169_main.c:3638).
+            f.set_ephy(0x0d, 0x0101);
+            mac::ephy_init(&mut f, &[(0x0d, 0x0100, 0x0200)]);
+            if f.ephy(0x0d) != 0x0201 {
+                return TestResult::Fail("EPHY init row did not read-modify-write");
+            }
+            // Write command word: FLAG | data | reg << 16.
+            if f.peek(0x80, 4) != 0x000d_0201 {
+                return TestResult::Fail("EPHY write left the flag set / wrong word");
+            }
+            if !f.log.contains(&Access::Ephy(0x0d, 0x0201)) {
+                return TestResult::Fail("EPHY write not logged");
+            }
+        }
+        // A dead EPHY window times out to 0xffff (Linux `~0`): a
+        // plain RegLog never raises the flag.
+        let mut plain = crate::features::RegLog::new();
+        // SAFETY: RegLog, no hardware.
+        if unsafe { mac::ephy_read(&mut plain, 0x00) } != 0xffff {
+            return TestResult::Fail("EPHY read timeout did not return 0xffff");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_mac_ocp_ephy_windows);
+
+    fn smoke_r8169_eri_oob_type() -> TestResult {
+        let mut f = Fake8168::new(0x502);
+        // SAFETY: register model, no hardware.
+        unsafe {
+            // r8168ep_ocp_write(tp, 0x01, 0x180, 0x05): ERIAR_OOB type
+            // (0x02 << 16), mask 0x1 << 12 (r8169_main.c:1436-1441).
+            crate::features::eri_write_type(
+                &mut f,
+                0x180,
+                0x1 << 12,
+                0x05,
+                crate::features::ERI_TYPE_OOB,
+            );
+            if f.eri(2, 0x180) != 0x05 || f.eri(0, 0x180) != 0 {
+                return TestResult::Fail("ERI OOB write landed in the wrong space");
+            }
+            if f.peek(0x74, 4) != (0x2 << 16) | (0x1 << 12) | 0x180 {
+                return TestResult::Fail("ERI OOB command word is not Linux's");
+            }
+            f.set_eri(2, 0x128, 0x1);
+            if crate::features::eri_read_type(&mut f, 0x128, crate::features::ERI_TYPE_OOB) != 1 {
+                return TestResult::Fail("ERI OOB read did not read the OOB space");
+            }
+            if crate::features::eri_read(&mut f, 0x128) != 0 {
+                return TestResult::Fail("EXGMAC read leaked the OOB space");
+            }
+            // rtl_w0w1_eri(tp, 0x2fc, 0x01, 0x06) on 0x0000_0006
+            // gives 0x0000_0001 (r8169_main.c:3627).
+            f.set_eri(0, 0x2fc, 0x0000_0006);
+            crate::features::eri_w0w1(&mut f, 0x2fc, 0x01, 0x06);
+            if f.eri(0, 0x2fc) != 0x0000_0001 {
+                return TestResult::Fail("rtl_w0w1_eri did not set bit 0 / clear bits 1-2");
+            }
+            // Exactly two ERI writes were issued (the OOB write and the
+            // w0w1 write), in that order.
+            let writes = f.matching(|a| matches!(a, Access::Eri(..)));
+            if writes.len() != 2
+                || f.position(writes[0]) > f.position(writes[1])
+                || writes[1] != Access::Eri(0, 0x2fc, 0xf, 0x0000_0001)
+            {
+                return TestResult::Fail("ERI write log is not the two Linux writes");
+            }
+            // A preset (power-on) value is not logged as a write.
+            let n = f.log.len();
+            f.preset(0xfb, 1, 0);
+            if f.log.len() != n {
+                return TestResult::Fail("preset logged a write");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_eri_oob_type);
+}

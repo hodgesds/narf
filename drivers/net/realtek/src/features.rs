@@ -65,6 +65,8 @@
 
 #[cfg(feature = "module")]
 use crate::platform::net as narf_net;
+#[cfg(feature = "module")]
+use crate::platform::{scheduler as narf_scheduler, time as narf_time};
 
 use crate::platform::MmioRegion;
 use alloc::vec::Vec;
@@ -550,80 +552,140 @@ pub const ERI_READ_CMD: u32 = 0x0000_0000;
 pub const ERI_TYPE_SHIFT: u32 = 16;
 /// ERIAR EXGMAC register type (`ERIAR_EXGMAC`).
 pub const ERI_TYPE_EXGMAC: u32 = 0x00 << ERI_TYPE_SHIFT;
+/// ERIAR OOB register type (`ERIAR_OOB`, r8169_main.c:375): the
+/// DASH/out-of-band side of the 8168ep (`r8168ep_ocp_read` /
+/// `r8168ep_ocp_write`, r8169_main.c:1423-1441).
+pub const ERI_TYPE_OOB: u32 = 0x02 << ERI_TYPE_SHIFT;
 /// ERIAR byte-mask field shift (`ERIAR_MASK_SHIFT`).
 pub const ERI_MASK_SHIFT: u32 = 12;
 /// ERIAR all-bytes mask (`ERIAR_MASK_1111`).
 pub const ERI_MASK_1111: u32 = 0xf << ERI_MASK_SHIFT;
 /// ERIAR single low-byte mask (`ERIAR_MASK_0001`).
 pub const ERI_MASK_0001: u32 = 0x1 << ERI_MASK_SHIFT;
+/// ERIAR low-two-bytes mask (`ERIAR_MASK_0011`).
+pub const ERI_MASK_0011: u32 = 0x3 << ERI_MASK_SHIFT;
 /// ERI register holding the 8168evl magic-packet bit.
 pub const ERI_MAGIC_ADDR: u32 = 0x0dc;
 /// 8168evl magic-packet wake bit (`MagicPacket_v2`).
 pub const ERI_MAGIC_PACKET_V2: u32 = 1 << 16;
-/// Bounded completion poll for an ERIAR command, in bare register
-/// reads. Linux waits 100 iterations of 100 µs (a 10 ms window);
-/// this spin covers the same window in spirit for a device that
-/// completes in microseconds, without a sleep primitive on this
-/// path. A stuck device therefore costs a bounded spin, never a
-/// hang; the read then reports all-ones, as Linux does (`~0`).
-pub const ERI_POLL_ITERS: usize = 100_000;
+/// ERIAR completion poll interval: Linux `_rtl_eri_write` /
+/// `_rtl_eri_read` call `rtl_loop_wait_*(tp, &rtl_eriar_cond, 100,
+/// 100)` (r8169_main.c:1059, 1075) — 100 checks, 100 µs apart.
+pub const ERI_POLL_US: u64 = 100;
+/// ERIAR completion poll count (see [`ERI_POLL_US`]).
+pub const ERI_POLL_COUNT: u64 = 100;
+
+/// Wait up to `count * us` microseconds for `cond` — the window of
+/// Linux's `rtl_loop_wait(tp, c, us, count, high)` (r8169_main.c:893),
+/// through `narf_scheduler::responsive_spin_until` so the sleep
+/// pumps keep running. Returns whether `cond` held. A device that
+/// completes immediately costs one check.
+pub fn wait_us(us: u64, count: u64, cond: impl FnMut() -> bool) -> bool {
+    narf_scheduler::responsive_spin_until(cond, narf_time::Deadline::after_us(us * count))
+}
 
 /// Write an ERI register, in Linux's `_rtl_eri_write` shape
-/// (EXGMAC type): data to `ERIDR`, then the command word
-/// (`WRITE_CMD | type | mask | addr`) to `ERIAR`, then poll until
-/// the flag clears. The mask selects byte lanes, one bit per byte
-/// (bit `n` enables byte `n`), as Linux's `ERIAR_MASK_*`
-/// constants encode it.
+/// (r8169_main.c:1047): data to `ERIDR`, then the command word
+/// (`WRITE_CMD | cmd_type | mask | addr`) to `ERIAR`, then wait
+/// [`ERI_POLL_COUNT`] x [`ERI_POLL_US`] for the flag to clear.
+/// `cmd_type` is the ERIAR type field ([`ERI_TYPE_EXGMAC`] /
+/// [`ERI_TYPE_OOB`]) plus any extra command bits the caller's chip
+/// needs (Linux's `r8168fp_adjust_ocp_cmd`). The mask selects byte
+/// lanes, one bit per byte (bit `n` enables byte `n`), as Linux's
+/// `ERIAR_MASK_*` constants encode it.
 ///
 /// Misaligned `addr` or an empty `mask` is a no-op, as Linux's
-/// `WARN` + return is.
+/// `WARN` + return is. A write that never completes is not an
+/// error, as in Linux.
 ///
 /// # Safety
 ///
 /// The caller must own the register window exclusively; the
 /// `RegFile` contract of `regs` applies.
-pub unsafe fn eri_write<R: RegFile>(regs: &mut R, addr: u32, mask: u32, val: u32) {
+pub unsafe fn eri_write_type<R: RegFile>(
+    regs: &mut R,
+    addr: u32,
+    mask: u32,
+    val: u32,
+    cmd_type: u32,
+) {
     if addr & 3 != 0 || mask == 0 {
         return;
     }
     // SAFETY: caller owns the register window (see above).
     unsafe { regs.write32(ERI_DATA_REG, val) };
-    let cmd = ERI_WRITE_CMD | ERI_TYPE_EXGMAC | mask | addr;
+    let cmd = ERI_WRITE_CMD | cmd_type | mask | addr;
     // SAFETY: as above.
     unsafe { regs.write32(ERI_ADDR_REG, cmd) };
-    for _ in 0..ERI_POLL_ITERS {
-        // SAFETY: as above.
-        if unsafe { regs.read32(ERI_ADDR_REG) } & ERI_FLAG == 0 {
-            return;
-        }
-    }
+    let regs = &*regs;
+    // SAFETY: as above.
+    let _ = wait_us(ERI_POLL_US, ERI_POLL_COUNT, || unsafe {
+        regs.read32(ERI_ADDR_REG) & ERI_FLAG == 0
+    });
+}
+
+/// Write an EXGMAC ERI register (Linux `rtl_eri_write`,
+/// r8169_main.c:1062).
+///
+/// # Safety
+///
+/// As [`eri_write_type`].
+pub unsafe fn eri_write<R: RegFile>(regs: &mut R, addr: u32, mask: u32, val: u32) {
+    // SAFETY: forwarded contract.
+    unsafe { eri_write_type(regs, addr, mask, val, ERI_TYPE_EXGMAC) }
 }
 
 /// Read an ERI register, in Linux's `_rtl_eri_read` shape
-/// (EXGMAC type): the command word (`READ_CMD | type |
-/// `MASK_1111 | addr`) to `ERIAR`, then poll until the flag sets
-/// and return `ERIDR`. A stuck device (or a misaligned `addr`)
-/// yields `u32::MAX`, as Linux's `~0` on timeout.
+/// (r8169_main.c:1068): the command word (`READ_CMD | cmd_type |
+/// MASK_1111 | addr`) to `ERIAR`, then wait for the flag to set and
+/// return `ERIDR`. A stuck device (or a misaligned `addr`) yields
+/// `u32::MAX`, as Linux's `~0` on timeout.
 ///
 /// # Safety
 ///
 /// The caller must own the register window exclusively; the
 /// `RegFile` contract of `regs` applies.
-pub unsafe fn eri_read<R: RegFile>(regs: &mut R, addr: u32) -> u32 {
+pub unsafe fn eri_read_type<R: RegFile>(regs: &mut R, addr: u32, cmd_type: u32) -> u32 {
     if addr & 3 != 0 {
         return u32::MAX;
     }
-    let cmd = ERI_READ_CMD | ERI_TYPE_EXGMAC | ERI_MASK_1111 | addr;
+    let cmd = ERI_READ_CMD | cmd_type | ERI_MASK_1111 | addr;
     // SAFETY: caller owns the register window (see above).
     unsafe { regs.write32(ERI_ADDR_REG, cmd) };
-    for _ in 0..ERI_POLL_ITERS {
-        // SAFETY: as above.
-        if unsafe { regs.read32(ERI_ADDR_REG) } & ERI_FLAG != 0 {
-            // SAFETY: as above.
-            return unsafe { regs.read32(ERI_DATA_REG) };
-        }
+    let regs = &*regs;
+    // SAFETY: as above.
+    let ready = wait_us(ERI_POLL_US, ERI_POLL_COUNT, || unsafe {
+        regs.read32(ERI_ADDR_REG) & ERI_FLAG != 0
+    });
+    if !ready {
+        return u32::MAX;
     }
-    u32::MAX
+    // SAFETY: as above.
+    unsafe { regs.read32(ERI_DATA_REG) }
+}
+
+/// Read an EXGMAC ERI register (Linux `rtl_eri_read`,
+/// r8169_main.c:1079).
+///
+/// # Safety
+///
+/// As [`eri_read_type`].
+pub unsafe fn eri_read<R: RegFile>(regs: &mut R, addr: u32) -> u32 {
+    // SAFETY: forwarded contract.
+    unsafe { eri_read_type(regs, addr, ERI_TYPE_EXGMAC) }
+}
+
+/// `rtl_w0w1_eri` (r8169_main.c:1084): full-dword read-modify-write,
+/// `(cur & !clear) | set`.
+///
+/// # Safety
+///
+/// As [`eri_write_type`].
+pub unsafe fn eri_w0w1<R: RegFile>(regs: &mut R, addr: u32, set: u32, clear: u32) {
+    // SAFETY: caller owns the register window (see above).
+    let cur = unsafe { eri_read(regs, addr) };
+    // SAFETY: as above.
+    unsafe { eri_write(regs, addr, ERI_MASK_1111, (cur & !clear) | set) };
 }
 
 /// Set ERI bits, in Linux's `rtl_eri_set_bits` shape: full-dword
