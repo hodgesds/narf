@@ -14,7 +14,7 @@ conversation; the silicon itself is untested.
 | `defs.rs` | `aq_common.h`, `aq_cfg.h`, … | Linux constants |
 | `pci.rs` | `aq_pci_func.c` | `aq_pci_tbl`, `hw_atl_boards[]` + every caps table, probe / remove / shutdown, IRQ helpers, controller table |
 | `nic.rs` | `aq_nic.c` | the `aq_nic` state machine (cfg start, register, init, start, service task / link update, stop, deinit, power, shutdown, xmit, rx-mode, ksettings, stats, TC) |
-| `vec.rs`, `ring.rs` | `aq_vec.c`, `aq_ring.c` | vectors and rings (one persistent DMA copy buffer per slot) |
+| `vec.rs`, `ring.rs` | `aq_vec.c`, `aq_ring.c` | vectors and NAPI polls; rings with Linux's RX page flip / reuse and multi-descriptor chains, one copied DMA buffer per TX packet |
 | `netdev.rs` | `aq_main.c` | ndo surface, `narf_net` registration, `Interface` / `HwNic` / `DeviceControl` adapter |
 | `ethtool.rs`, `filters.rs`, `ptp.rs`, `macsec/`, `drvinfo.rs`, `phy.rs` | `aq_ethtool.c`, `aq_filters.c`, `aq_ptp.c`, `aq_macsec.c`, `aq_drvinfo.c`, `aq_phy.c` | entry points `aq_nic.c` calls (stubs for later ports) |
 | `hw_atl/` | `hw_atl/*` | `llh` (register accessors), `b0` (+ `b0/{ring,irq,offload,rss,filter,tc,ptp,misc}`), `a0`, `utils` (soft reset, FW 1.x), `fw2x` |
@@ -25,11 +25,18 @@ Unported Linux bodies are marked `// PORT(<lane>): <linux function>`.
 
 ## Deliberate asymmetries
 
-- No IRQ vectors are allocated at probe: the chip is programmed for
-  single-vector MSI-X and the datapath runs in Linux's polling mode
-  (one vector, one ring pair, polled every executor pass).
-- Rings use per-slot copy buffers and are capped at 256 descriptors.
-- VLAN strip / insert stay off (`aq_nic_cfg_start` clears them).
+- Interrupt vectors are tasks: each requested MSI-X / MSI / INTx vector
+  runs its handler (`aq_vec_isr` → the NAPI poll) in task context. With
+  no interrupt type available (no MSI-X / MSI, no routable INTx — e.g.
+  aarch64) the probe keeps going in Linux's 2 s polling mode instead of
+  failing `-ENOSPC`.
+- TX copies the lent frame into one coherent buffer per packet (NARF's
+  send hook lends a slice; Linux maps the skb), split into descriptors
+  where Linux splits frags.
+- The stack's receive entry takes bytes only: a stripped VLAN tag is put
+  back into the frame for it (ring consumers get `RxMeta::vlan_tag`).
+- XDP programs live in the bypass classifier (no `ndo_bpf`); the driver
+  runs them natively per frame and treats them as frags-capable.
 - The interface is opened at probe (NARF Ethernet interfaces are up on
   publication); there is no admin open/stop hook yet.
 - Firmware lives in the device's flash; nothing is loaded.
