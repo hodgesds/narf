@@ -301,7 +301,8 @@ impl Queue {
             gate_closed: core::sync::atomic::AtomicBool::new(false),
             owner: IrqSafeSpinLock::new(""),
             tx: IrqSafeSpinLock::new(Tx::default()),
-            txq: narf_net::txq::TxQueue::new(narf_net::txq::TxQueueGeometry {
+            // `igc_tx_map` / `igc_clean_tx_irq` report bytes to BQL.
+            txq: narf_net::txq::TxQueue::with_bql(narf_net::txq::TxQueueGeometry {
                 ring_len: tx_count as u32,
                 max_frame_descs: MAX_FRAME_DESCS,
             }),
@@ -884,6 +885,9 @@ impl Queue {
                 since: narf_time::now_cycles(),
                 smd: 0,
             });
+            // `igc_init_tx_empty_descriptor`:
+            // `netdev_tx_sent_queue(txring_txq(ring), skb->len)`.
+            self.txq.netdev_tx_sent_queue(60);
             slot = (slot + 1) % self.tx_count;
         }
         if let Some(launch) = options.launch {
@@ -1005,6 +1009,9 @@ impl Queue {
             smd: 0,
             since: narf_time::now_cycles(),
         });
+        // `igc_xdp_xmit_zc`: `netdev_tx_sent_queue(txring_txq(ring),
+        // xdp_desc.len)`.
+        self.txq.netdev_tx_sent_queue(len);
         tx.next = next;
         tx.submitted += 1;
         fence(Ordering::Release);

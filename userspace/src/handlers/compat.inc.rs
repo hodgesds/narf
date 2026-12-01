@@ -15094,6 +15094,8 @@ struct ScmSendAncillary {
     /// The `SCM_TS_OPT_ID` key; whether the socket may take one is the
     /// send path's check.
     ts_opt_id: Option<u32>,
+    /// `sockc.priority` from an `SO_PRIORITY` cmsg (`__sock_cmsg_send`).
+    priority: Option<u32>,
 }
 
 /// Parse Linux `SOL_SOCKET` send control messages. `SCM_RIGHTS` descriptors
@@ -15107,6 +15109,9 @@ fn parse_scm_send_ancillary(
     const SCM_RIGHTS: i32 = 1;
     const SCM_CREDENTIALS: i32 = 2;
     const SCM_TXTIME: i32 = 61;
+    const SO_PRIORITY: i32 = 12;
+    const CAP_NET_ADMIN: u32 = 12;
+    const CAP_NET_RAW: u32 = 13;
     const SCM_MAX_FD: usize = 253;
     const SOL_UDP: i32 = 17;
     // struct cmsghdr { u64 cmsg_len; i32 cmsg_level; i32 cmsg_type; } = 16 B.
@@ -15118,6 +15123,7 @@ fn parse_scm_send_ancillary(
         txtime: None,
         tsflags: None,
         ts_opt_id: None,
+        priority: None,
     };
     if ctrl_len == 0 {
         return Ok(out);
@@ -15213,6 +15219,22 @@ fn parse_scm_send_ancillary(
                     out.ts_opt_id = Some(u32::from_ne_bytes(
                         ctrl[off + 16..off + 20].try_into().unwrap(),
                     ));
+                }
+                SO_PRIORITY => {
+                    // `__sock_cmsg_send`: exactly `CMSG_LEN(sizeof(u32))`,
+                    // and `sk_set_prio_allowed` (TC_PRIO_BESTEFFORT ..=
+                    // TC_PRIO_INTERACTIVE, or CAP_NET_RAW / CAP_NET_ADMIN).
+                    if cmsg_len != 20 {
+                        return Err(EINVAL);
+                    }
+                    let prio = u32::from_ne_bytes(ctrl[off + 16..off + 20].try_into().unwrap());
+                    if prio > 6
+                        && !crate::handlers::capable(CAP_NET_RAW)
+                        && !crate::handlers::capable(CAP_NET_ADMIN)
+                    {
+                        return Err(EPERM);
+                    }
+                    out.priority = Some(prio);
                 }
                 _ => return Err(EINVAL),
             }

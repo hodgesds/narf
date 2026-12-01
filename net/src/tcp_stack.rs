@@ -103,9 +103,26 @@ pub fn send_arp_request(target_ip: [u8; 4]) -> Result<(), ()> {
 
 pub fn send_arp_request_in(net_ns_id: u64, target_ip: [u8; 4]) -> Result<(), ()> {
     let iface = iface::for_dst_in(net_ns_id, target_ip).ok_or(())?;
-    let mut frame = [0u8; 60];
-    let n = pkt::build_arp_request(&mut frame, iface.mac, iface.ipv4, target_ip).ok_or(())?;
-    iface.xmit(&frame[..n])
+    arp_xmit(&iface, |frame| {
+        pkt::build_arp_request(frame, iface.mac, iface.ipv4, target_ip)
+    })
+}
+
+/// `arp_xmit`: an ARP frame built straight in a buffer of the device's
+/// zero-copy pool when it has one (`NetIfaceSnapshot::tx_buf`; ARP has no
+/// flow, so the queue is the one its EtherType hashes to), else in memory.
+pub(crate) fn arp_xmit(
+    dev: &iface::NetIfaceSnapshot,
+    build: impl FnOnce(&mut [u8]) -> Option<usize>,
+) -> Result<(), ()> {
+    const ARP_PROBE: [u8; 14] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x06];
+    let mut frame = dev.tx_buf(60, &ARP_PROBE, iface::TxSkbInfo::default());
+    let Some(n) = build(&mut frame) else {
+        frame.discard(dev);
+        return Err(());
+    };
+    frame.truncate(n);
+    frame.xmit(dev, crate::TxMeta::plain(), iface::TxSkbInfo::default())
 }
 
 /// `arp_solicit` on a given device: the neighbour table is per device, so
@@ -113,9 +130,9 @@ pub fn send_arp_request_in(net_ns_id: u64, target_ip: [u8; 4]) -> Result<(), ()>
 /// device's address.
 pub fn send_arp_request_on(net_ns_id: u64, iface_name: &str, target_ip: [u8; 4]) -> Result<(), ()> {
     let iface = iface::lookup_in(net_ns_id, iface_name).ok_or(())?;
-    let mut frame = [0u8; 60];
-    let n = pkt::build_arp_request(&mut frame, iface.mac, iface.ipv4, target_ip).ok_or(())?;
-    iface.xmit(&frame[..n])
+    arp_xmit(&iface, |frame| {
+        pkt::build_arp_request(frame, iface.mac, iface.ipv4, target_ip)
+    })
 }
 
 /// Non-blocking neighbour lookup: the cached MAC for `ip`, or `None`.
@@ -850,10 +867,9 @@ fn arp_reply_from_ingress(net_ns_id: u64, iface_name: Option<&str>, arp: &pkt::A
     let Some(dev) = dev else {
         return;
     };
-    let mut frame = [0u8; 60];
-    if let Some(n) = pkt::build_arp_reply(&mut frame, dev.mac, arp.tpa, arp) {
-        let _ = dev.xmit(&frame[..n]);
-    }
+    let _ = arp_xmit(&dev, |frame| {
+        pkt::build_arp_reply(frame, dev.mac, arp.tpa, arp)
+    });
 }
 
 /// True iff this is a UDP datagram to the DHCP client port.

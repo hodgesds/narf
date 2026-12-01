@@ -324,12 +324,26 @@ fn send_ipv4(
     packet: &[u8],
     info: iface::TxSkbInfo,
 ) {
-    let mut frame = alloc::vec![0u8; ETH_HDR_LEN + packet.len()];
-    write_eth_header(&mut frame, dst_mac, egress.mac, ETHERTYPE_IPV4);
-    frame[ETH_HDR_LEN..].copy_from_slice(packet);
     // A forwarded skb has no socket: `ip_skb_dst_mtu` takes the route MTU
     // (the device MTU here, clamped to IP_MAX_MTU), and `ignore_df` is clear.
     let mtu = egress.mtu.min(crate::ip_output::IP_MAX_MTU);
+    // A packet that leaves whole is written straight into a buffer of the
+    // egress queue's zero-copy pool and sent owned; a fragmented one is
+    // built in memory.
+    if packet.len() <= mtu as usize {
+        let mut probe = [0u8; 58];
+        write_eth_header(&mut probe, dst_mac, egress.mac, ETHERTYPE_IPV4);
+        let head = packet.len().min(probe.len() - ETH_HDR_LEN);
+        probe[ETH_HDR_LEN..ETH_HDR_LEN + head].copy_from_slice(&packet[..head]);
+        let mut frame = egress.tx_buf(ETH_HDR_LEN + packet.len(), &probe, info);
+        frame[..ETH_HDR_LEN].copy_from_slice(&probe[..ETH_HDR_LEN]);
+        frame[ETH_HDR_LEN..].copy_from_slice(packet);
+        let _ = frame.xmit(egress, crate::TxMeta::plain(), info);
+        return;
+    }
+    let mut frame = alloc::vec![0u8; ETH_HDR_LEN + packet.len()];
+    write_eth_header(&mut frame, dst_mac, egress.mac, ETHERTYPE_IPV4);
+    frame[ETH_HDR_LEN..].copy_from_slice(packet);
     let _ = crate::ip_output::ip_finish_output(net_ns_id, &frame, ETH_HDR_LEN, mtu, false, |f| {
         egress.xmit_meta_info(f, crate::TxMeta::plain(), info)
     });

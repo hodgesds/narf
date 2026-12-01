@@ -310,11 +310,19 @@ pub(super) fn sendmsg_on_socket(
             ts_opt_id: ancillary.ts_opt_id,
         });
     }
+    // `sockc.priority` for this send (`ipc.sockc` / `sockcm_init` then
+    // `sock_cmsg_send`): the stack's paths take it, the rest is cleared.
+    if let Some(priority) = ancillary.priority {
+        sock.stash_send_priority(priority);
+    }
     let result = sock.dispatch_op(crate::socket::SocketOp::Send {
         buf: &total,
         flags,
         addr: dest,
     });
+    if ancillary.priority.is_some() {
+        let _ = sock.take_send_priority();
+    }
     if udp_cmsg {
         let _ = sock.take_send_udp_gso();
     }

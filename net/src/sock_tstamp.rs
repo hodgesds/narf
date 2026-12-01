@@ -886,6 +886,25 @@ pub fn xmit_tstamped(
     dev.xmit_meta_info(bytes, meta, info)
 }
 
+/// [`xmit_tstamped`] for a frame built in a [`crate::iface::TxBuf`]: a pool
+/// frame carries the request where it lies, a memory one leaves owned.
+pub(crate) fn xmit_buf_tstamped(
+    dev: &crate::iface::NetIfaceSnapshot,
+    buf: crate::iface::TxBuf,
+    meta: crate::TxMeta,
+    info: crate::iface::TxSkbInfo,
+    req: Option<&TxReq>,
+) -> Result<(), ()> {
+    match (buf, req) {
+        (crate::iface::TxBuf::Pool(mut f), Some(req)) => {
+            attach_tstamp(dev, &mut f, req);
+            dev.xmit_frame_info(f, meta, info)
+        }
+        (crate::iface::TxBuf::Mem(v), Some(req)) => xmit_tstamped(dev, &v, meta, info, Some(req)),
+        (buf, None) => buf.xmit(dev, meta, info),
+    }
+}
+
 /// A device a report names: `skb->dev`'s name, `ifindex` and `type`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DevRef {

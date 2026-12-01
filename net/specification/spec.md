@@ -2090,12 +2090,22 @@ A stopped queue is not offered the segment at all
 
 Every send carries the skb fields queue selection and the qdisc read,
 `iface::TxSkbInfo { priority, rx_queue }` (`NetIfaceSnapshot::xmit_meta_info`
-/ `xmit_frame_info`; the plain `xmit*` calls pass the default):
+/ `xmit_frame_info`; the plain `xmit*` calls pass the default). A device
+whose `ndo_start_xmit` reads them (an upper device: the VLAN egress map,
+MACsec) installs an `iface::SendInfoCtxFn` hook with
+`iface::set_send_info(name, cookie, hook)`, which then receives them with
+every lent frame:
 `skb->priority` is `sk->sk_priority` — `tcp::core::set_priority(id, prio)`
 (and `ConnectOptions::priority` for the SYN, a passive child inheriting its
-listener's), `udp_sock::UdpOptions::priority`, the packet socket's
+listener's), `udp_sock::UdpOptions::priority`,
+`ipv6_stack::Udp6TxOpts::priority`, a ping socket's
+`icmp_sock::EchoSendOpts::priority` (ICMPv6 echo:
+`ipv6_stack::send_icmp6_prio_in`), the packet socket's
 `SO_PRIORITY` (`PacketSock::sendmsg_timed(.., priority)`); `IP_TOS` sets it
-through `txq::rt_tos2priority` (`__ip_sock_set_tos`). A forwarded packet
+through `txq::rt_tos2priority` (`__ip_sock_set_tos`). A `SOL_SOCKET`
+`SO_PRIORITY` cmsg on `sendmsg` overrides it for that send
+(`__sock_cmsg_send`: exactly `CMSG_LEN(sizeof(u32))`, -EINVAL otherwise;
+above 6 needs `CAP_NET_RAW` or `CAP_NET_ADMIN`, -EPERM). A forwarded packet
 (`ip_forward::try_forward_from(.., rx_queue)`) carries the RX queue the
 driver recorded (`skb_record_rx_queue` → `skb_tx_hash`'s
 `skb_get_rx_queue`) and `rt_tos2priority(iph->tos)` (`ip_forward`).
@@ -2103,7 +2113,18 @@ A UDP datagram that leaves as one frame (no GSO segmentation, no
 fragmentation, a resolved neighbour) is built straight into a buffer of its
 queue's zero-copy pool (`NetIfaceSnapshot::tx_acquire_ipv4_proto`, the pool
 of the queue the driver picks for the flow) and sent owned
-(`xmit_frame_info`), as TCP segments are; anything else is built in memory.
+(`xmit_frame_info`), as TCP segments are. So are, through
+`NetIfaceSnapshot::tx_buf` (`iface::TxBuf`: a pool frame sent owned, or
+memory sent lent), ARP requests and replies (`tcp_stack::arp_xmit`), ping
+requests and echo replies that leave whole to a resolved neighbour,
+IPv6 UDP datagrams and ICMPv6 messages that fit the MTU
+(`ipv6_stack`'s `xmit_ipv6`) and forwarded IPv4 packets that fit
+(`ip_forward::send_ipv4`); anything else — fragments, frames waiting on a
+neighbour, ICMP errors — is built in memory.
+A zero-copy pool that runs dry is grown by `txq::TX_POOL_GROW_STEP` (8)
+buffers from a `system_wq` work (`txq::tx_pool_grow`, counted in
+`txq::stats::POOL_GROWN`; its free list keeps at most its cap), so a driver
+may register a pool that starts small.
 
 Traffic that is not new TCP data goes through the queue's qdisc
 (`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3): with the
@@ -2116,7 +2137,18 @@ delayed-ACK timer (`__tcp_send_ack`'s fallback); an RTO retransmission is
 retried after `min(RTO, TCP_RESOURCE_PROBE_INTERVAL)`; SYN, FIN and fast
 retransmissions are covered by their retransmission timers; RST and non-TCP
 frames are dropped and counted. A refusal from a driver that stopped its
-queue is requeued in the qdisc (`dev_requeue_skb`).
+queue is requeued in the qdisc (`dev_requeue_skb`). A run of the qdisc that
+cannot finish — a busy refusal the driver handed back on a running queue,
+a contended run, 64 frames sent (`txq::DEV_TX_WEIGHT`, `dev_tx_weight`) —
+is rescheduled on the CPU's output queue (`__netif_schedule`) and finished
+by `txq::net_tx_action`, a work on the CPU's high-priority workqueue pool
+(`NET_TX_SOFTIRQ`).
+`net.core.dev_weight`, `dev_weight_rx_bias` and `dev_weight_tx_bias` set it
+(`txq::set_dev_weight`, `proc_do_dev_weight`; the RX bias is kept but NARF's
+backlog polls with the NAPI budget). A queue with byte queue limits
+(`TxQueue::with_bql`, `narf_net::dql`) that BQL stopped
+(`__QUEUE_STATE_STACK_XOFF`) counts as stopped for every send path
+(`TxQueue::xmit_stopped`), TCP's included.
 
 ### Transmit watchdog (`watchdog`, Linux `dev_watchdog` / `ndo_tx_timeout`)
 
