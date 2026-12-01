@@ -40,8 +40,111 @@ pub const XDP_MAX_FRAGS: usize = 17;
 
 const EINVAL: i32 = 22;
 const EFAULT: i32 = 14;
+const EACCES: i32 = 13;
 const ENOSPC: i32 = 28;
 const EOPNOTSUPP: i32 = 95;
+const ENODATA: i32 = 61;
+
+/// `ENOTSUPP` (524, kernel-internal): `bpf_xdp_adjust_meta` on a buffer
+/// whose driver prepared it without metadata room
+/// (`xdp_data_meta_unsupported`).
+pub const ENOTSUPP: i32 = 524;
+
+/// `type_max(typeof_member(struct skb_shared_info, meta_len))`: the most
+/// metadata `xdp_metalen_invalid` allows.
+pub const XDP_META_MAX: usize = 255;
+
+// ── RX metadata (`xdp_metadata_ops`) ────────────────────────────────
+
+/// `enum netdev_xdp_rx_metadata` (`NETDEV_A_DEV_XDP_RX_METADATA_FEATURES`).
+pub const NETDEV_XDP_RX_METADATA_TIMESTAMP: u64 = 1;
+pub const NETDEV_XDP_RX_METADATA_HASH: u64 = 2;
+pub const NETDEV_XDP_RX_METADATA_VLAN_TAG: u64 = 4;
+
+/// `enum xdp_rss_hash_type` bits (`include/net/xdp.h`).
+pub const XDP_RSS_L3_IPV4: u32 = 1 << 0;
+pub const XDP_RSS_L3_IPV6: u32 = 1 << 1;
+pub const XDP_RSS_L3_DYNHDR: u32 = 1 << 2;
+pub const XDP_RSS_L4: u32 = 1 << 3;
+pub const XDP_RSS_L4_TCP: u32 = 1 << 4;
+pub const XDP_RSS_L4_UDP: u32 = 1 << 5;
+pub const XDP_RSS_L4_SCTP: u32 = 1 << 6;
+pub const XDP_RSS_L4_IPSEC: u32 = 1 << 7;
+pub const XDP_RSS_L4_ICMP: u32 = 1 << 8;
+/// The combined `XDP_RSS_TYPE_*` values drivers report.
+pub const XDP_RSS_TYPE_NONE: u32 = 0;
+pub const XDP_RSS_TYPE_L2: u32 = XDP_RSS_TYPE_NONE;
+pub const XDP_RSS_TYPE_L3_IPV4: u32 = XDP_RSS_L3_IPV4;
+pub const XDP_RSS_TYPE_L3_IPV6: u32 = XDP_RSS_L3_IPV6;
+pub const XDP_RSS_TYPE_L3_IPV6_EX: u32 = XDP_RSS_L3_IPV6 | XDP_RSS_L3_DYNHDR;
+pub const XDP_RSS_TYPE_L4_IPV4_TCP: u32 = XDP_RSS_L3_IPV4 | XDP_RSS_L4 | XDP_RSS_L4_TCP;
+pub const XDP_RSS_TYPE_L4_IPV4_UDP: u32 = XDP_RSS_L3_IPV4 | XDP_RSS_L4 | XDP_RSS_L4_UDP;
+pub const XDP_RSS_TYPE_L4_IPV6_TCP: u32 = XDP_RSS_L3_IPV6 | XDP_RSS_L4 | XDP_RSS_L4_TCP;
+pub const XDP_RSS_TYPE_L4_IPV6_UDP: u32 = XDP_RSS_L3_IPV6 | XDP_RSS_L4 | XDP_RSS_L4_UDP;
+pub const XDP_RSS_TYPE_L4_IPV6_TCP_EX: u32 = XDP_RSS_TYPE_L4_IPV6_TCP | XDP_RSS_L3_DYNHDR;
+pub const XDP_RSS_TYPE_L4_IPV6_UDP_EX: u32 = XDP_RSS_TYPE_L4_IPV6_UDP | XDP_RSS_L3_DYNHDR;
+
+/// One `xdp_metadata_ops` answer for a frame.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum XdpMetaVal<T> {
+    /// The driver has no such op: the kfunc's default, `-EOPNOTSUPP`.
+    Unsupported,
+    /// The op ran and found nothing for this frame: `-ENODATA`.
+    NoData,
+    /// The op's result.
+    Value(T),
+}
+
+impl<T> Default for XdpMetaVal<T> {
+    fn default() -> Self {
+        XdpMetaVal::Unsupported
+    }
+}
+
+impl<T: Copy> XdpMetaVal<T> {
+    /// The kfunc's return: 0 with the value, or `-EOPNOTSUPP` / `-ENODATA`.
+    pub fn get(&self) -> Result<T, i32> {
+        match *self {
+            XdpMetaVal::Unsupported => Err(-EOPNOTSUPP),
+            XdpMetaVal::NoData => Err(-ENODATA),
+            XdpMetaVal::Value(v) => Ok(v),
+        }
+    }
+}
+
+/// What the receiving driver's `xdp_metadata_ops` answer for the frame an
+/// `xdp_buff` holds — the device-bound kfuncs `bpf_xdp_metadata_rx_hash`
+/// (`xmo_rx_hash`: hash and `enum xdp_rss_hash_type`),
+/// `bpf_xdp_metadata_rx_timestamp` (`xmo_rx_timestamp`, ns) and
+/// `bpf_xdp_metadata_rx_vlan_tag` (`xmo_rx_vlan_tag`: TPID in network byte
+/// order, TCI in host order). Linux resolves the kfunc to the driver's op at
+/// load time and the op reads the descriptor behind the `xdp_buff`; here the
+/// driver answers before the run (the descriptor cannot change during it)
+/// and the interpreter reads the answer. The default is a driver without
+/// `xdp_metadata_ops`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct XdpRxMeta {
+    pub hash: XdpMetaVal<(u32, u32)>,
+    pub timestamp: XdpMetaVal<u64>,
+    pub vlan_tag: XdpMetaVal<(u16, u16)>,
+}
+
+impl XdpRxMeta {
+    /// `NETDEV_XDP_RX_METADATA_*` of the ops this answer comes from.
+    pub fn features(&self) -> u64 {
+        let mut f = 0;
+        if self.timestamp != XdpMetaVal::Unsupported {
+            f |= NETDEV_XDP_RX_METADATA_TIMESTAMP;
+        }
+        if self.hash != XdpMetaVal::Unsupported {
+            f |= NETDEV_XDP_RX_METADATA_HASH;
+        }
+        if self.vlan_tag != XdpMetaVal::Unsupported {
+            f |= NETDEV_XDP_RX_METADATA_VLAN_TAG;
+        }
+        f
+    }
+}
 
 // ── frags ───────────────────────────────────────────────────────────
 
@@ -157,18 +260,65 @@ pub fn xdp_buff_len(data: usize, data_end: usize, frags: &dyn XdpFragOps) -> usi
     data_end.saturating_sub(data) + xdp_frags_size(frags)
 }
 
+/// `xdp_get_metalen`: the metadata in front of `data`, 0 when the buffer's
+/// metadata is invalid (`data_meta > data`).
+pub fn xdp_metalen(data: usize, data_meta: usize) -> usize {
+    data.saturating_sub(data_meta)
+}
+
+/// `xdp_metalen_invalid`: not a multiple of 4, or above `meta_len`'s range.
+pub fn xdp_metalen_invalid(metalen: usize) -> bool {
+    metalen % 4 != 0 || metalen > XDP_META_MAX
+}
+
 /// `bpf_xdp_adjust_head(xdp, offset)`: `data` moves by `offset`, staying at
-/// or above `data_hard_start + sizeof(struct xdp_frame)` and at least
-/// `ETH_HLEN` below `data_end`; else `-EINVAL`, nothing moved. Offsets are
-/// from `data_hard_start`.
-pub fn xdp_adjust_head(data: &mut usize, data_end: usize, offset: i32) -> i32 {
+/// or above `data_hard_start + sizeof(struct xdp_frame)` plus the metadata
+/// and at least `ETH_HLEN` below `data_end`; else `-EINVAL`, nothing moved.
+/// The metadata moves with `data` (`memmove`), and `data_meta` by
+/// `offset` whether or not it is valid. Offsets are from `data_hard_start`.
+pub fn xdp_adjust_head(
+    hard: &mut [u8],
+    data: &mut usize,
+    data_meta: &mut usize,
+    data_end: usize,
+    offset: i32,
+) -> i32 {
+    let metalen = xdp_metalen(*data, *data_meta);
+    let data_start = XDP_FRAME_SIZE + metalen;
     let Some(new) = data.checked_add_signed(offset as isize) else {
         return -EINVAL;
     };
-    if new < XDP_FRAME_SIZE || new + XDP_ETH_HLEN > data_end {
+    if new < data_start || new + XDP_ETH_HLEN > data_end {
         return -EINVAL;
     }
+    let meta = data_meta.wrapping_add_signed(offset as isize);
+    if metalen != 0 {
+        hard.copy_within(*data_meta..*data_meta + metalen, meta);
+    }
+    *data_meta = meta;
     *data = new;
+    0
+}
+
+/// `bpf_xdp_adjust_meta(xdp, offset)`: `-ENOTSUPP` without metadata room
+/// (`xdp_data_meta_unsupported`); `-EINVAL` when `data_meta + offset` falls
+/// below `data_hard_start + sizeof(struct xdp_frame)` or past `data`;
+/// `-EACCES` for a metadata length `xdp_metalen_invalid` refuses; else
+/// `data_meta` moves.
+pub fn xdp_adjust_meta(data_meta: &mut usize, data: usize, offset: i32) -> i32 {
+    if *data_meta > data {
+        return -ENOTSUPP;
+    }
+    let Some(meta) = data_meta.checked_add_signed(offset as isize) else {
+        return -EINVAL;
+    };
+    if meta < XDP_FRAME_SIZE || meta > data {
+        return -EINVAL;
+    }
+    if xdp_metalen_invalid(data - meta) {
+        return -EACCES;
+    }
+    *data_meta = meta;
     0
 }
 
@@ -378,30 +528,61 @@ pub fn xdp_store_bytes(
 // ── the buffer ──────────────────────────────────────────────────────
 
 /// `struct xdp_buff`: the head buffer from `data_hard_start` (`hard.len()` is
-/// `frame_sz`), the packet's `[data, data_end)` offsets in it, and the frags.
+/// `frame_sz`), the packet's `[data, data_end)` offsets in it, `data_meta`
+/// (`data + 1` when the driver left no metadata room), the frags, and the
+/// driver's metadata answers for the frame.
 #[derive(Debug)]
 pub struct XdpBuff<'a> {
     pub hard: &'a mut [u8],
     pub data: usize,
     pub data_end: usize,
+    /// `xdp->data_meta`; past `data` (`xdp_set_data_meta_invalid`) when the
+    /// buffer has no metadata support.
+    pub data_meta: usize,
     pub frags: XdpFrags<'a>,
     /// `rxq->queue_index`.
     pub queue_index: u32,
+    /// The receiving driver's `xdp_metadata_ops` for this frame.
+    pub rx_meta: XdpRxMeta,
 }
 
 impl<'a> XdpBuff<'a> {
     /// `xdp_init_buff(frame_sz = hard.len())` + `xdp_prepare_buff(headroom,
     /// len, meta_valid = false)`.
     pub fn new(hard: &'a mut [u8], headroom: usize, len: usize) -> Self {
+        Self::prepare(hard, headroom, len, false)
+    }
+
+    /// `xdp_init_buff(frame_sz = hard.len())` + `xdp_prepare_buff(headroom,
+    /// len, meta_valid)`: `data_meta = data` with metadata room, else
+    /// `data + 1`.
+    pub fn prepare(hard: &'a mut [u8], headroom: usize, len: usize, meta_valid: bool) -> Self {
         let data = headroom.min(hard.len());
         let data_end = (data + len).min(hard.len());
         Self {
             hard,
             data,
             data_end,
+            data_meta: if meta_valid { data } else { data + 1 },
             frags: XdpFrags::default(),
             queue_index: 0,
+            rx_meta: XdpRxMeta::default(),
         }
+    }
+
+    /// `xdp_get_metalen`.
+    pub fn metasize(&self) -> usize {
+        xdp_metalen(self.data, self.data_meta)
+    }
+
+    /// `[data_meta, data)`.
+    pub fn meta(&self) -> &[u8] {
+        &self.hard[self.data - self.metasize()..self.data]
+    }
+
+    /// `bpf_xdp_adjust_meta`.
+    pub fn adjust_meta(&mut self, offset: i32) -> i32 {
+        xdp_adjust_meta(&mut self.data_meta, self.data, offset)
     }
 
     /// `frame_sz`.
@@ -446,7 +627,13 @@ impl<'a> XdpBuff<'a> {
 
     /// `bpf_xdp_adjust_head`.
     pub fn adjust_head(&mut self, offset: i32) -> i32 {
-        xdp_adjust_head(&mut self.data, self.data_end, offset)
+        xdp_adjust_head(
+            self.hard,
+            &mut self.data,
+            &mut self.data_meta,
+            self.data_end,
+            offset,
+        )
     }
 
     /// `bpf_xdp_adjust_tail`.
@@ -490,10 +677,11 @@ impl<'a> XdpBuff<'a> {
     }
 
     /// `xdp_update_frame_from_buff`'s checks for `xdp_convert_buff_to_frame`:
-    /// `-ENOSPC` when the headroom cannot hold the `xdp_frame` or `data_end`
-    /// passed `xdp_data_hard_end` (a driver without reserved tailroom).
+    /// `-ENOSPC` when the headroom less the metadata cannot hold the
+    /// `xdp_frame` or `data_end` passed `xdp_data_hard_end` (a driver
+    /// without reserved tailroom).
     pub fn check_convert_to_frame(&self) -> Result<(), i32> {
-        if self.data < XDP_FRAME_SIZE || self.data_end > self.hard_end() {
+        if self.data - self.metasize() < XDP_FRAME_SIZE || self.data_end > self.hard_end() {
             return Err(-ENOSPC);
         }
         Ok(())

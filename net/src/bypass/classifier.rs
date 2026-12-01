@@ -394,6 +394,23 @@ pub trait XdpProgram: Send + Sync + 'static {
     fn id(&self) -> u32 {
         0
     }
+    /// `prog->aux->offload->netdev->ifindex` of a device-bound program
+    /// (`BPF_F_XDP_DEV_BOUND_ONLY` with `prog_ifindex`, `bpf_prog_is_dev_bound`);
+    /// 0 for a program bound to no device.
+    fn dev_bound_ifindex(&self) -> u32 {
+        0
+    }
+    /// [`Self::run`] with the receiving driver's `xdp_metadata_ops` answers for
+    /// the frame (`bpf_xdp_metadata_rx_*`). The default ignores them.
+    fn run_meta(
+        &self,
+        iface: &str,
+        frame: &mut [u8],
+        meta: &super::xdp_buff::XdpRxMeta,
+    ) -> (XdpAction, usize) {
+        let _ = meta;
+        self.run(iface, frame)
+    }
     /// `bpf_prog_run_xdp(prog, xdp)` on a driver-built `xdp_buff`: the
     /// program sees `[data, data_end)` with the head buffer's headroom and
     /// tailroom, and a frags-capable program sees the frags (see
@@ -409,20 +426,22 @@ pub trait XdpProgram: Send + Sync + 'static {
 
 // ── Native XDP devices, attach modes, redirect (`xdp_dev`) ──────────
 
-pub use super::xdp_buff::{NoFrags, XdpBuff, XdpFrag, XdpFragOps, XdpFrags, XdpFrame};
+pub use super::xdp_buff::{
+    NoFrags, XdpBuff, XdpFrag, XdpFragOps, XdpFrags, XdpFrame, XdpMetaVal, XdpRxMeta,
+};
 pub use super::xdp_dev::{
     dev_change_xdp_fd, dev_xdp_attach_link, dev_xdp_detach_link, dev_xdp_mode, dev_xdp_prog,
     dev_xdp_prog_count, dev_xdp_prog_id, register_xdp_device, rtnl_xdp_attached, same_prog,
     unregister_xdp_device, xdp_device, xdp_do_flush, xdp_do_flush_frames, xdp_do_generic_redirect,
     xdp_do_generic_redirect_multi, xdp_do_redirect, xdp_do_redirect_multi,
     xdp_enqueue_multi_frames, xdp_features, xdp_ok_fwd_dev, xdp_redirect, xdp_redirect_frame,
-    xdp_rtnl_lock, xdpf_clone, XdpAttachReq, XdpDevice, XdpMode, XdpProgInfo, XdpRedirectTarget,
-    NETDEV_XDP_ACT_BASIC, NETDEV_XDP_ACT_HW_OFFLOAD, NETDEV_XDP_ACT_MASK, NETDEV_XDP_ACT_NDO_XMIT,
-    NETDEV_XDP_ACT_NDO_XMIT_SG, NETDEV_XDP_ACT_REDIRECT, NETDEV_XDP_ACT_RX_SG,
-    NETDEV_XDP_ACT_XSK_ZEROCOPY, XDP_ATTACHED_DRV, XDP_ATTACHED_HW, XDP_ATTACHED_MULTI,
-    XDP_ATTACHED_NONE, XDP_ATTACHED_SKB, XDP_FLAGS_DRV_MODE, XDP_FLAGS_HW_MODE, XDP_FLAGS_MASK,
-    XDP_FLAGS_MODES, XDP_FLAGS_REPLACE, XDP_FLAGS_SKB_MODE, XDP_FLAGS_UPDATE_IF_NOEXIST,
-    XDP_XMIT_FLUSH,
+    xdp_rtnl_lock, xdp_rx_metadata_features, xdp_zc_max_segs, xdpf_clone, XdpAttachReq, XdpDevice,
+    XdpMode, XdpProgInfo, XdpRedirectTarget, NETDEV_XDP_ACT_BASIC, NETDEV_XDP_ACT_HW_OFFLOAD,
+    NETDEV_XDP_ACT_MASK, NETDEV_XDP_ACT_NDO_XMIT, NETDEV_XDP_ACT_NDO_XMIT_SG,
+    NETDEV_XDP_ACT_REDIRECT, NETDEV_XDP_ACT_RX_SG, NETDEV_XDP_ACT_XSK_ZEROCOPY, XDP_ATTACHED_DRV,
+    XDP_ATTACHED_HW, XDP_ATTACHED_MULTI, XDP_ATTACHED_NONE, XDP_ATTACHED_SKB, XDP_FLAGS_DRV_MODE,
+    XDP_FLAGS_HW_MODE, XDP_FLAGS_MASK, XDP_FLAGS_MODES, XDP_FLAGS_REPLACE, XDP_FLAGS_SKB_MODE,
+    XDP_FLAGS_UPDATE_IF_NOEXIST, XDP_XMIT_FLUSH,
 };
 pub use super::xdp_frame::{XdpFrameBuf, XdpFrameInfo, XdpFrameSeg, XdpMemType};
 
@@ -722,6 +741,20 @@ pub fn bpf_prog_run_xdp_slice(
     frame: &mut [u8],
 ) -> (XdpAction, usize) {
     let (action, len) = narf_lib::sync::without_interrupts(|| prog.run(iface, frame));
+    count_action(action);
+    (action, len.min(frame.len()))
+}
+
+/// [`bpf_prog_run_xdp_slice`] with the driver's `xdp_metadata_ops` answers for
+/// the frame ([`XdpProgram::run_meta`]), for a device-bound program's
+/// `bpf_xdp_metadata_rx_*` kfuncs.
+pub fn bpf_prog_run_xdp_slice_meta(
+    prog: &Arc<dyn XdpProgram>,
+    iface: &str,
+    frame: &mut [u8],
+    meta: &super::xdp_buff::XdpRxMeta,
+) -> (XdpAction, usize) {
+    let (action, len) = narf_lib::sync::without_interrupts(|| prog.run_meta(iface, frame, meta));
     count_action(action);
     (action, len.min(frame.len()))
 }

@@ -117,6 +117,22 @@ impl XdpProgram for BpfXdp {
         self.prog.id
     }
 
+    /// `prog->aux->offload->netdev` of a `BPF_F_XDP_DEV_BOUND_ONLY` program.
+    fn dev_bound_ifindex(&self) -> u32 {
+        self.prog.xdp_dev_bound_ifindex()
+    }
+
+    /// [`Self::run`] with the driver's `xdp_metadata_ops` answers, which a
+    /// device-bound program's `bpf_xdp_metadata_rx_*` calls return.
+    fn run_meta(
+        &self,
+        _iface: &str,
+        frame: &mut [u8],
+        meta: &narf_net::bypass::xdp_buff::XdpRxMeta,
+    ) -> (XdpAction, usize) {
+        self.run_with(frame, Some(meta))
+    }
+
     /// `bpf_prog_run_xdp` on a driver's `xdp_buff`: the program runs on the
     /// receive buffer in place (headroom, tailroom and frags included) and
     /// leaves the resulting window in `xdp`. A trap passes the frame, as
@@ -131,6 +147,18 @@ impl XdpProgram for BpfXdp {
     }
 
     fn run(&self, _iface: &str, frame: &mut [u8]) -> (XdpAction, usize) {
+        self.run_with(frame, None)
+    }
+}
+
+impl BpfXdp {
+    /// The program on the frame slice, with the driver's metadata answers
+    /// when it has any (`None`: no `xdp_metadata_ops`).
+    fn run_with(
+        &self,
+        frame: &mut [u8],
+        meta: Option<&narf_net::bypass::xdp_buff::XdpRxMeta>,
+    ) -> (XdpAction, usize) {
         // Drop any redirect target a prior frame's `bpf_redirect` left on this
         // CPU: a program that calls `bpf_redirect` and then returns something
         // other than 4 must not have that ifindex leak into the *next* frame
@@ -150,7 +178,7 @@ impl XdpProgram for BpfXdp {
         // `[data, data_end)` window is what the verdict below applies to (already
         // copied into `frame[..len]`). A non-resizing program returns
         // `frame.len()` unchanged.
-        match self.prog.run_xdp(frame) {
+        match self.prog.run_xdp_meta(frame, meta) {
             // Linux's XDP action constants: DROP=1, PASS=2, TX=3, REDIRECT=4.
             // Matching those keeps a program written against Linux's constants
             // behaving the same way.

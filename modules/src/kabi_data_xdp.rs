@@ -64,9 +64,11 @@ pub const ACT_REDIRECT_CPU: i64 = 5;
 pub const ACT_BROADCAST: i64 = 6;
 
 /// [`xdp_run`]'s record: `data`, `data_end`, `queue_index`, flags (bit 0
-/// `xdp_buff_has_frags`, bits 32..63 `rxq->frag_size`), `nr_frags`, then per
-/// frag its buffer address, buffer length (as far as it may grow) and size.
-pub const RUN_HDR_WORDS: usize = 5;
+/// `xdp_buff_has_frags`, bits 32..63 `rxq->frag_size`), `nr_frags`,
+/// `data_meta` (`data + 1` for a buffer prepared without metadata room,
+/// `xdp_prepare_buff(.., meta_valid = false)`), then per frag its buffer
+/// address, buffer length (as far as it may grow) and size.
+pub const RUN_HDR_WORDS: usize = 6;
 pub const RUN_FRAG_WORDS: usize = 3;
 
 /// A program attached to a module interface.
@@ -296,8 +298,10 @@ pub unsafe fn xdp_run(owner: u64, h: u64, hard: &mut [u8], rec: &mut [u64]) -> i
     }
     let (data, data_end) = (rec[0] as usize, rec[1] as usize);
     let nr = rec[4] as usize;
+    let data_meta = rec[5] as usize;
     if data > data_end
         || data_end > hard.len()
+        || data_meta > data + 1
         || nr > XDP_MAX_FRAGS
         || rec.len() < RUN_HDR_WORDS + nr * RUN_FRAG_WORDS
     {
@@ -321,16 +325,22 @@ pub unsafe fn xdp_run(owner: u64, h: u64, hard: &mut [u8], rec: &mut [u64]) -> i
             size: size as u32,
         });
     }
+    // A module driver has no `xdp_metadata_ops` (no KABI carries them): the
+    // `bpf_xdp_metadata_rx_*` kfuncs answer `-EOPNOTSUPP`, as for Atlantic in
+    // Linux.
     let mut xb = XdpBuff {
         hard,
         data,
         data_end,
+        data_meta,
         frags,
         queue_index: rec[2] as u32,
+        rx_meta: classifier::XdpRxMeta::default(),
     };
     let act = classifier::bpf_prog_run_xdp(&prog, &iface, &mut xb);
     rec[0] = xb.data as u64;
     rec[1] = xb.data_end as u64;
+    rec[5] = xb.data_meta as u64;
     rec[3] = (rec[3] & !1) | u64::from(xb.frags.has_frags);
     let left = xb.frags.frags.len();
     rec[4] = left as u64;

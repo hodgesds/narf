@@ -461,6 +461,18 @@ is `struct xdp_buff` over the driver's buffer (`hard.len()` = `frame_sz`, the
 `bpf_xdp_pointer` checks) over the parts, shared with `narf-bpf`'s
 interpreter; `XdpFrame` is `struct xdp_frame` for `ndo_xdp_xmit`.
 
+`XdpBuff::data_meta` is `xdp->data_meta` (`XdpBuff::prepare(.., meta_valid)`;
+`XdpBuff::new` prepares without metadata room, `data_meta = data + 1`),
+`xdp_adjust_meta` is `bpf_xdp_adjust_meta`, and `XdpBuff::rx_meta`
+(`XdpRxMeta`: `XdpMetaVal` per op — unsupported, no data, or the value) is the
+receiving driver's `xdp_metadata_ops` answer for the frame, which the BPF
+metadata kfuncs return; `bpf_prog_run_xdp_slice_meta` / `XdpProgram::run_meta`
+carry it for the slice entry. `XdpDevice::xdp_rx_metadata_features()`
+(`NETDEV_XDP_RX_METADATA_*`) and `xdp_zc_max_segs()` (default 1) feed
+`NETDEV_CMD_DEV_GET`. `XdpProgram::dev_bound_ifindex()` is a device-bound
+program's device: `dev_xdp_install` refuses it on another device ("Program
+bound to different device") and in generic mode (`-EINVAL`).
+
 **Owned `xdp_frame` (`bypass::xdp_frame`).** `XdpFrame<'_>` is a frame lent
 for one `ndo_xdp_xmit` call (the target copies). `XdpFrameBuf` is the frame
 handed over: `XdpFrameBuf::from_parts(data, frags, XdpFrameInfo, mem_type,

@@ -102,7 +102,11 @@ const PL_LOG_BUF: usize = 32;
 const PL_PROG_FLAGS: usize = 44;
 /// `BPF_F_XDP_HAS_FRAGS`: the XDP program handles multi-buffer frames.
 const BPF_F_XDP_HAS_FRAGS: u32 = 1 << 5;
+/// `BPF_F_XDP_DEV_BOUND_ONLY`: bind the program to `prog_ifindex` without
+/// offloading it (the metadata kfuncs need this).
+const BPF_F_XDP_DEV_BOUND_ONLY: u32 = 1 << 6;
 const PL_PROG_NAME: usize = 48;
+const PL_PROG_IFINDEX: usize = 64;
 const PL_FD_ARRAY: usize = 120;
 const PL_LOG_TRUE_SIZE: usize = 140;
 const PL_FD_ARRAY_CNT: usize = 148;
@@ -497,6 +501,42 @@ fn task_fd_query(attr_uptr: u64, size: usize) -> i64 {
     0
 }
 
+/// `bpf_prog_dev_bound_init` for a load with `prog_ifindex` (`dev_bound =
+/// !!attr->prog_ifindex`): an XDP program only (`SCHED_CLS` has no NARF
+/// hook), flags within `BPF_F_XDP_DEV_BOUND_ONLY | BPF_F_XDP_HAS_FRAGS`, frags
+/// only with `DEV_BOUND_ONLY`, a device of that ifindex (`-EINVAL`) with
+/// `ndo_bpf` (`bpf_dev_offload_check`: `-EOPNOTSUPP`); without
+/// `DEV_BOUND_ONLY` the program asks to be offloaded, and no NARF device is
+/// an offload device (`ondev->offdev`: `-EINVAL`). Returns the ifindex the
+/// program is bound to.
+fn prog_dev_bound_init(prog_type: u32, prog_flags: u32, ifindex: u32) -> Result<u32, i64> {
+    if prog_type != BPF_PROG_TYPE_XDP {
+        return Err(-EINVAL);
+    }
+    if prog_flags & !(BPF_F_XDP_DEV_BOUND_ONLY | BPF_F_XDP_HAS_FRAGS) != 0 {
+        return Err(-EINVAL);
+    }
+    // Frags are allowed only if program is dev-bound-only, but not if it is
+    // requesting bpf offload.
+    if prog_flags & BPF_F_XDP_HAS_FRAGS != 0 && prog_flags & BPF_F_XDP_DEV_BOUND_ONLY == 0 {
+        return Err(-EINVAL);
+    }
+    let Some(dev) = narf_net::iface::snapshot_all()
+        .into_iter()
+        .find(|nic| nic.ifindex == ifindex)
+    else {
+        return Err(-EINVAL);
+    };
+    if narf_net::bypass::classifier::xdp_device(&dev.name).is_none() {
+        // ENOTSUP == EOPNOTSUPP.
+        return Err(-ENOTSUP);
+    }
+    if prog_flags & BPF_F_XDP_DEV_BOUND_ONLY == 0 {
+        return Err(-EINVAL);
+    }
+    Ok(ifindex)
+}
+
 fn prog_load(attr_uptr: u64, size: usize) -> i64 {
     let attr = match read_attr(attr_uptr, size) {
         Ok(a) => a,
@@ -575,6 +615,20 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
         Err(e) => return e,
     };
 
+    // prog->aux->dev_bound = !!attr->prog_ifindex; bpf_prog_dev_bound_init.
+    let prog_ifindex = if size >= PL_PROG_IFINDEX + 4 {
+        u32_at(&attr, PL_PROG_IFINDEX)
+    } else {
+        0
+    };
+    let xdp_dev_bound_ifindex = if prog_ifindex != 0 {
+        match prog_dev_bound_init(prog_type, u32_at(&attr, PL_PROG_FLAGS), prog_ifindex) {
+            Ok(i) => i,
+            Err(e) => return e,
+        }
+    } else {
+        0
+    };
     let load_result = BpfProg::load_with_metadata(
         load_cap(),
         LoadRequest {
@@ -591,6 +645,7 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
             linux_prog_type: Some(prog_type),
             // `prog->aux->xdp_has_frags = attr->prog_flags & BPF_F_XDP_HAS_FRAGS`.
             xdp_has_frags: u32_at(&attr, PL_PROG_FLAGS) & BPF_F_XDP_HAS_FRAGS != 0,
+            xdp_dev_bound_ifindex,
         },
     );
     let prog = match load_result {

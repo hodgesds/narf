@@ -323,6 +323,7 @@ impl XdpProgram for ModuleXdpProg {
         rec[2] = u64::from(xdp.queue_index);
         rec[3] = u64::from(xdp.frags.has_frags) | (u64::from(xdp.frags.frag_size) << 32);
         rec[4] = nr as u64;
+        rec[5] = xdp.data_meta as u64;
         for (i, f) in xdp.frags.frags.iter_mut().take(nr).enumerate() {
             let w = ffi::RUN_HDR_WORDS + i * ffi::RUN_FRAG_WORDS;
             rec[w] = f.buf.as_mut_ptr() as u64;
@@ -346,6 +347,7 @@ impl XdpProgram for ModuleXdpProg {
         }
         xdp.data = (rec[0] as usize).min(xdp.hard.len());
         xdp.data_end = (rec[1] as usize).clamp(xdp.data, xdp.hard.len());
+        xdp.data_meta = (rec[5] as usize).min(xdp.data + 1);
         xdp.frags.has_frags = rec[3] & 1 != 0;
         let left = (rec[4] as usize).min(nr);
         xdp.frags.frags.truncate(left);

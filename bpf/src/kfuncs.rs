@@ -180,6 +180,24 @@ pub const XDP_GET_BUFF_LEN_ID: i32 = fnv1a32_nonzero("bpf_xdp_get_buff_len") as 
 pub const XDP_LOAD_BYTES_ID: i32 = fnv1a32_nonzero("bpf_xdp_load_bytes") as i32;
 /// The kfunc id of `bpf_xdp_store_bytes`.
 pub const XDP_STORE_BYTES_ID: i32 = fnv1a32_nonzero("bpf_xdp_store_bytes") as i32;
+/// The kfunc id of `bpf_xdp_adjust_meta`.
+pub const XDP_ADJUST_META_ID: i32 = fnv1a32_nonzero("bpf_xdp_adjust_meta") as i32;
+/// The kfunc id of `bpf_xdp_metadata_rx_timestamp`.
+pub const XDP_METADATA_RX_TIMESTAMP_ID: i32 =
+    fnv1a32_nonzero("bpf_xdp_metadata_rx_timestamp") as i32;
+/// The kfunc id of `bpf_xdp_metadata_rx_hash`.
+pub const XDP_METADATA_RX_HASH_ID: i32 = fnv1a32_nonzero("bpf_xdp_metadata_rx_hash") as i32;
+/// The kfunc id of `bpf_xdp_metadata_rx_vlan_tag`.
+pub const XDP_METADATA_RX_VLAN_TAG_ID: i32 = fnv1a32_nonzero("bpf_xdp_metadata_rx_vlan_tag") as i32;
+
+/// Whether `id` names one of the device-bound XDP metadata kfuncs
+/// (`bpf_dev_bound_kfunc_id`: `XDP_METADATA_KFUNC_xxx`).
+#[must_use]
+pub fn is_xdp_metadata(id: i32) -> bool {
+    id == XDP_METADATA_RX_TIMESTAMP_ID
+        || id == XDP_METADATA_RX_HASH_ID
+        || id == XDP_METADATA_RX_VLAN_TAG_ID
+}
 
 /// Whether `id` names one of the XDP frame-resizing interpreter intrinsics.
 ///
@@ -203,6 +221,8 @@ pub fn is_xdp_intrinsic(id: i32) -> bool {
         || id == XDP_GET_BUFF_LEN_ID
         || id == XDP_LOAD_BYTES_ID
         || id == XDP_STORE_BYTES_ID
+        || id == XDP_ADJUST_META_ID
+        || is_xdp_metadata(id)
 }
 
 /// The `call` immediate for [`narf_yield`].
@@ -322,6 +342,58 @@ crate::kfunc! {
     pub fn bpf_xdp_adjust_tail(ctx: crate::types::XdpCtx, delta: i32) -> i64 {
         let _ = (ctx, delta);
         -12 // -ENOMEM
+    }
+
+    /// `bpf_xdp_adjust_meta(ctx, delta)`: move `data_meta` (context word 2)
+    /// by `delta` within the headroom (`net::bypass::xdp_buff::xdp_adjust_meta`:
+    /// `-ENOTSUPP` on a buffer without metadata room, `-EINVAL` past
+    /// `sizeof(struct xdp_frame)` or `data`, `-EACCES` for a length that is not
+    /// a multiple of 4 or above 255). Interpreter intrinsic; this body never
+    /// runs.
+    #[context(Atomic)]
+    pub fn bpf_xdp_adjust_meta(ctx: crate::types::XdpCtx, delta: i32) -> i64 {
+        let _ = (ctx, delta);
+        -524 // -ENOTSUPP
+    }
+
+    /// `bpf_xdp_metadata_rx_timestamp(ctx, timestamp)`: the receiving
+    /// driver's `xmo_rx_timestamp` — 0 and the hardware timestamp (ns),
+    /// `-ENODATA` for a frame without one, `-EOPNOTSUPP` for a driver without
+    /// the op. A device-bound program only (`bpf_dev_bound_kfunc_check`).
+    /// Interpreter intrinsic; this body never runs.
+    #[context(Atomic)]
+    pub fn bpf_xdp_metadata_rx_timestamp(
+        ctx: crate::types::XdpMdCtx,
+        timestamp: &mut core::mem::MaybeUninit<u64>,
+    ) -> i64 {
+        let _ = (ctx, timestamp);
+        -95 // -EOPNOTSUPP
+    }
+
+    /// `bpf_xdp_metadata_rx_hash(ctx, hash, rss_type)`: the driver's
+    /// `xmo_rx_hash` — the RX hash and its `enum xdp_rss_hash_type`. As
+    /// [`bpf_xdp_metadata_rx_timestamp`].
+    #[context(Atomic)]
+    pub fn bpf_xdp_metadata_rx_hash(
+        ctx: crate::types::XdpMdCtx,
+        hash: &mut core::mem::MaybeUninit<u32>,
+        rss_type: &mut core::mem::MaybeUninit<u32>,
+    ) -> i64 {
+        let _ = (ctx, hash, rss_type);
+        -95 // -EOPNOTSUPP
+    }
+
+    /// `bpf_xdp_metadata_rx_vlan_tag(ctx, vlan_proto, vlan_tci)`: the
+    /// driver's `xmo_rx_vlan_tag` — the outermost tag's TPID (network byte
+    /// order) and TCI (host order). As [`bpf_xdp_metadata_rx_timestamp`].
+    #[context(Atomic)]
+    pub fn bpf_xdp_metadata_rx_vlan_tag(
+        ctx: crate::types::XdpMdCtx,
+        vlan_proto: &mut core::mem::MaybeUninit<u16>,
+        vlan_tci: &mut core::mem::MaybeUninit<u16>,
+    ) -> i64 {
+        let _ = (ctx, vlan_proto, vlan_tci);
+        -95 // -EOPNOTSUPP
     }
 
     /// `bpf_xdp_get_buff_len(ctx)`: the frame's length including its frags

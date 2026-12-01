@@ -137,6 +137,10 @@ struct Rx {
     /// Frames dropped because no RX buffer was ready to re-arm their slot
     /// (Linux `rx_queue_%u_alloc_failed`): the stack held every spare.
     alloc_failed: u64,
+    /// The RSS type (`igc_rss_type(rx_desc)`) of each frame the last clean
+    /// under a native program returned, in order: what `igc_xdp_rx_hash`
+    /// reads off the descriptor behind the `xdp_buff`.
+    xdp_rss: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -323,6 +327,7 @@ impl Queue {
                 drops: 0,
                 csum_err: 0,
                 alloc_failed: 0,
+                xdp_rss: Vec::new(),
             }),
         };
         // SAFETY: newly allocated queues have never been exposed to the device.
@@ -1038,6 +1043,12 @@ impl Queue {
     }
 
     /// Budget counts descriptors, including corrupt and incomplete packets.
+    /// The RSS types of the frames the last clean under a native program
+    /// returned ([`Self::receive_xdp`]), in frame order.
+    pub(crate) fn take_xdp_rss(&self) -> Vec<u8> {
+        core::mem::take(&mut self.rx.lock().xdp_rss)
+    }
+
     pub(crate) fn receive(
         &self,
         r: &impl Registers,
@@ -1060,6 +1071,7 @@ impl Queue {
         xdp: Option<&Arc<dyn narf_net::bypass::classifier::XdpProgram>>,
     ) -> (Vec<Frame>, u64) {
         let mut rx = self.rx.lock();
+        rx.xdp_rss.clear();
         let mut frames = Vec::new();
         let mut native = Vec::new();
         let mut drops = 0;
@@ -1119,11 +1131,13 @@ impl Queue {
                         len += 4;
                     }
                     let (action, n) = match xdp {
-                        // `__igc_xdp_run_prog` on the UMEM buffer.
-                        Some(prog) => narf_net::bypass::classifier::bpf_prog_run_xdp_slice(
+                        // `__igc_xdp_run_prog` on the UMEM buffer, with
+                        // `igc_xdp_metadata_ops` over this descriptor.
+                        Some(prog) => narf_net::bypass::classifier::bpf_prog_run_xdp_slice_meta(
                             prog,
                             *self.owner.lock(),
                             &mut bytes[..len],
+                            &crate::igc::igc_xdp_rx_meta(wb.hash, (wb.info & 0xF) as u8, None),
                         ),
                         None => narf_net::bypass::classifier::run_xdp(
                             *self.owner.lock(),
@@ -1193,6 +1207,9 @@ impl Queue {
                             .map(|t| t.saturating_sub(super::ptp::rx_latency(r.read(8))));
                         frame.set_rx_meta(metadata);
                         if valid_received(&frame, mtu) {
+                            if xdp.is_some() {
+                                rx.xdp_rss.push((wb.info & 0xF) as u8);
+                            }
                             frames.push(frame);
                         } else {
                             rx.dropping = true;
@@ -1238,6 +1255,9 @@ impl Queue {
                                     .timestamp
                                     .map(|t| t.saturating_sub(super::ptp::rx_latency(r.read(8))));
                                 frame.set_rx_meta(metadata);
+                                if xdp.is_some() {
+                                    rx.xdp_rss.push((wb.info & 0xF) as u8);
+                                }
                                 frames.push(frame);
                             } else {
                                 rx.dropping = true;

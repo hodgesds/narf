@@ -113,11 +113,12 @@ pub fn dev_info(name: &str, ifindex: u32) -> NetdevDevInfo {
     NetdevDevInfo {
         ifindex,
         xdp_features: crate::bypass::classifier::xdp_features(name),
-        // No NARF driver has xdp_metadata_ops / xsk_tx_metadata_ops.
-        xdp_rx_metadata_features: 0,
+        // dev->xdp_metadata_ops (`xmo_rx_*`).
+        xdp_rx_metadata_features: crate::bypass::classifier::xdp_rx_metadata_features(name),
+        // No NARF driver has xsk_tx_metadata_ops.
         xsk_features: 0,
-        // dev->xdp_zc_max_segs defaults to 1 (alloc_netdev_mqs).
-        xdp_zc_max_segs: 1,
+        // dev->xdp_zc_max_segs (1 unless the driver set it, alloc_netdev_mqs).
+        xdp_zc_max_segs: crate::bypass::classifier::xdp_zc_max_segs(name),
     }
 }
 

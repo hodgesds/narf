@@ -121,7 +121,7 @@ impl XdpFrameInfo {
     pub fn of(xdp: &XdpBuff<'_>, dev_rx: u32) -> Self {
         Self {
             headroom: xdp.data as u32,
-            metasize: 0,
+            metasize: xdp.metasize() as u32,
             frame_sz: xdp.frame_sz() as u32,
             dev_rx,
         }

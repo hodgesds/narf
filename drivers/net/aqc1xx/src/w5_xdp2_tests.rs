@@ -375,3 +375,58 @@ kernel_test_in!(
     "drivers/net/aqc113",
     smoke_aqc_w5_xdp2_convert_needs_frame_headroom
 );
+
+// ── metadata ────────────────────────────────────────────────────────
+
+/// A program that tries `bpf_xdp_adjust_meta(-4)` and records the answer and
+/// the driver's `xdp_metadata_ops` answers it was handed.
+struct MetaProbe {
+    seen: IrqSafeSpinLock<Vec<(i32, narf_net::bypass::xdp_buff::XdpRxMeta)>>,
+}
+
+impl classifier::XdpProgram for MetaProbe {
+    fn name(&self) -> &str {
+        "w5-xdp2-meta"
+    }
+    fn run(&self, _iface: &str, frame: &mut [u8]) -> (XdpAction, usize) {
+        (XdpAction::Drop, frame.len())
+    }
+    fn run_buff(&self, _iface: &str, xdp: &mut classifier::XdpBuff<'_>) -> XdpAction {
+        let r = xdp.adjust_meta(-4);
+        self.seen.lock().push((r, xdp.rx_meta));
+        XdpAction::Drop
+    }
+}
+
+/// `__aq_ring_xdp_clean` prepares its `xdp_buff` with `xdp_prepare_buff(..,
+/// meta_valid = false)` and Atlantic has no `xdp_metadata_ops`: a program's
+/// `bpf_xdp_adjust_meta` is `-ENOTSUPP` and every metadata kfunc
+/// `-EOPNOTSUPP`; `xdp_rx_metadata_features` is 0.
+fn smoke_aqc_w5_xdp2_no_metadata_room() -> TestResult {
+    let probe = Arc::new(MetaProbe {
+        seen: IrqSafeSpinLock::new(Vec::new()),
+    });
+    let prog: Arc<dyn classifier::XdpProgram> = probe.clone();
+    let mut hw = b0_hw();
+    let Some(mut r) = xdp_rx_ring(8, Some(prog)) else {
+        return TestResult::Fail("ring alloc failed");
+    };
+    if !receive_singles(&mut r, &mut hw, 1, 80) {
+        return TestResult::Fail("rx_receive failed");
+    }
+    let mut out = Vec::new();
+    let mut xout = AqXdpOut::default();
+    let _ = xdp_clean(&mut r, &mut hw, None, &mut out, &mut xout);
+    let seen = probe.seen.lock();
+    let Some(&(r_meta, meta)) = seen.first() else {
+        return TestResult::Fail("the program did not run");
+    };
+    if r_meta != -524 {
+        return TestResult::Fail("adjust_meta on Atlantic's buffer was not -ENOTSUPP");
+    }
+    if meta != narf_net::bypass::xdp_buff::XdpRxMeta::default() || meta.features() != 0 {
+        return TestResult::Fail("Atlantic answered a metadata kfunc");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_w5_xdp2_no_metadata_room);

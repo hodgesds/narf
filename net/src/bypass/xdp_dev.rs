@@ -165,6 +165,17 @@ pub trait XdpDevice: Send + Sync {
     fn xdp_features(&self) -> u64 {
         0
     }
+    /// `dev->xdp_metadata_ops` as `netdev_nl_dev_fill` reports it
+    /// (`NETDEV_XDP_RX_METADATA_*`): which `bpf_xdp_metadata_rx_*` kfuncs the
+    /// driver answers. None by default.
+    fn xdp_rx_metadata_features(&self) -> u64 {
+        0
+    }
+    /// `dev->xdp_zc_max_segs`: the most buffers an AF_XDP zero-copy frame may
+    /// span; 1 unless the driver sets it (`alloc_netdev_mqs`).
+    fn xdp_zc_max_segs(&self) -> u32 {
+        1
+    }
 }
 
 // ── state ───────────────────────────────────────────────────────────
@@ -335,6 +346,18 @@ pub fn xdp_features(iface: &str) -> u64 {
     xdp_device(iface).map_or(0, |d| d.xdp_features() & NETDEV_XDP_ACT_MASK)
 }
 
+/// `dev->xdp_metadata_ops` of `iface` as `NETDEV_XDP_RX_METADATA_*` (0
+/// without a native driver).
+pub fn xdp_rx_metadata_features(iface: &str) -> u64 {
+    xdp_device(iface).map_or(0, |d| d.xdp_rx_metadata_features())
+}
+
+/// `dev->xdp_zc_max_segs` of `iface` (1 without a native driver, the
+/// `alloc_netdev_mqs` default).
+pub fn xdp_zc_max_segs(iface: &str) -> u32 {
+    xdp_device(iface).map_or(1, |d| d.xdp_zc_max_segs())
+}
+
 // ── registration ────────────────────────────────────────────────────
 
 /// Register `iface`'s native XDP driver (`register_netdevice` of a netdev
@@ -463,6 +486,16 @@ fn dev_xdp_install(
             return Err(attach_err(
                 EEXIST,
                 "Native and generic XDP can't be active at the same time",
+            ));
+        }
+        let bound = prog.map_or(0, |p| p.dev_bound_ifindex());
+        if bound != 0 && crate::iface::ifindex_of(iface) != Some(bound) {
+            return Err(attach_err(EINVAL, "Program bound to different device"));
+        }
+        if bound != 0 && mode == XdpMode::Skb {
+            return Err(attach_err(
+                EINVAL,
+                "Can't attach device-bound programs in generic mode",
             ));
         }
     }
