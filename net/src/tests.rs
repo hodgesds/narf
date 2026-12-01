@@ -5811,6 +5811,26 @@ kernel_test_in!("net/netfilter", smoke_nf_e2e_nat_round_trip_smoke);
 // 5-tuple matching, daemon-attach protocol, poll-mode toggle, and an
 // end-to-end RX path (classifier → UMEM → user RX ring).
 
+/// The bypass tables for one smoke: cleared when it starts and again when
+/// it returns, on every path. A flow claim or daemon attach a smoke leaves
+/// registered outlives it, since the table holds its socket; a wildcard
+/// claim (`FlowKey::default()`) then takes every later IPv4 TCP/UDP frame
+/// on every interface and, with its one FILL slot spent, drops it before
+/// the stack sees it. Linux releases an AF_XDP socket's claims with the
+/// socket (`xsk_release` → `xsk_delete_from_maps`, `xsk_unbind_dev`).
+struct BypassReset;
+impl BypassReset {
+    fn start() -> Self {
+        crate::bypass::__reset_for_test();
+        Self
+    }
+}
+impl Drop for BypassReset {
+    fn drop(&mut self) {
+        crate::bypass::__reset_for_test();
+    }
+}
+
 fn bypass_register_loopback_for_test(name: &'static str) {
     narf_scheduler::__reset_queues_for_test();
     if crate::registry().with_interface(name, |_| ()).is_some() {
@@ -5822,7 +5842,7 @@ fn bypass_register_loopback_for_test(name: &'static str) {
 }
 
 fn smoke_bypass_umem_register_valid() -> TestResult {
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     match crate::bypass::Umem::register(4096, 2048) {
         Ok(u) => {
             if u.nb_frames() != 2 {
@@ -5839,7 +5859,7 @@ fn smoke_bypass_umem_register_valid() -> TestResult {
 kernel_test_in!("net/bypass", smoke_bypass_umem_register_valid);
 
 fn smoke_bypass_umem_register_revoked() -> TestResult {
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     let u = match crate::bypass::Umem::register(4096, 2048) {
         Ok(u) => u,
         Err(_) => return TestResult::Fail("register"),
@@ -5855,7 +5875,7 @@ fn smoke_bypass_umem_register_revoked() -> TestResult {
 kernel_test_in!("net/bypass", smoke_bypass_umem_register_revoked);
 
 fn smoke_bypass_umem_invalid_frame_size() -> TestResult {
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     match crate::bypass::Umem::register(4096, 3000) {
         Err(crate::bypass::UmemError::InvalidFrameSize) => {}
         _ => return TestResult::Fail("non-pow2 should reject"),
@@ -5869,7 +5889,7 @@ fn smoke_bypass_umem_invalid_frame_size() -> TestResult {
 kernel_test_in!("net/bypass", smoke_bypass_umem_invalid_frame_size);
 
 fn smoke_bypass_ring_fill_rx_spsc() -> TestResult {
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     let umem = match crate::bypass::Umem::register(8192, 2048) {
         Ok(u) => u,
         Err(_) => return TestResult::Skip("Umem::register NoMemory (no DMA in test env)"),
@@ -5904,7 +5924,7 @@ fn smoke_bypass_ring_fill_rx_spsc() -> TestResult {
 kernel_test_in!("net/bypass", smoke_bypass_ring_fill_rx_spsc);
 
 fn smoke_bypass_ring_tx_completion_spsc() -> TestResult {
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     let umem = match crate::bypass::Umem::register(8192, 2048) {
         Ok(u) => u,
         Err(_) => return TestResult::Skip("Umem::register NoMemory (no DMA in test env)"),
@@ -5934,7 +5954,7 @@ fn smoke_bypass_ring_tx_completion_spsc() -> TestResult {
 kernel_test_in!("net/bypass", smoke_bypass_ring_tx_completion_spsc);
 
 fn smoke_bypass_classifier_per_flow_match() -> TestResult {
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     bypass_register_loopback_for_test("lo.bypass-flow");
     let umem = match crate::bypass::Umem::register(8192, 2048) {
         Ok(u) => u,
@@ -5979,7 +5999,7 @@ fn smoke_bypass_classifier_per_flow_match() -> TestResult {
 kernel_test_in!("net/bypass", smoke_bypass_classifier_per_flow_match);
 
 fn smoke_bypass_classifier_no_match_pass_through() -> TestResult {
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     bypass_register_loopback_for_test("lo.bypass-nopass");
     let umem = match crate::bypass::Umem::register(8192, 2048) {
         Ok(u) => u,
@@ -6003,7 +6023,7 @@ fn smoke_bypass_classifier_no_match_pass_through() -> TestResult {
 kernel_test_in!("net/bypass", smoke_bypass_classifier_no_match_pass_through);
 
 fn smoke_bypass_classifier_wildcard_matches() -> TestResult {
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     bypass_register_loopback_for_test("lo.bypass-wc");
     let umem = match crate::bypass::Umem::register(8192, 2048) {
         Ok(u) => u,
@@ -6031,7 +6051,7 @@ fn smoke_bypass_classifier_wildcard_matches() -> TestResult {
 kernel_test_in!("net/bypass", smoke_bypass_classifier_wildcard_matches);
 
 fn smoke_bypass_classifier_lpm_more_specific_wins() -> TestResult {
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     bypass_register_loopback_for_test("lo.bypass-lpm");
     let umem_a = match crate::bypass::Umem::register(8192, 2048) {
         Ok(u) => u,
@@ -6088,7 +6108,7 @@ fn smoke_bypass_classifier_lpm_more_specific_wins() -> TestResult {
 kernel_test_in!("net/bypass", smoke_bypass_classifier_lpm_more_specific_wins);
 
 fn smoke_bypass_daemon_attach_succeeds() -> TestResult {
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     bypass_register_loopback_for_test("lo.bypass-attach");
     use crate::{NetIface, StackAttach, StackDaemon};
     use narf_capabilities::{Cap, Invoke, Write};
@@ -6173,7 +6193,7 @@ fn smoke_admin_handle_is_interface_bound() -> TestResult {
 kernel_test_in!("net/control", smoke_admin_handle_is_interface_bound);
 
 fn smoke_bypass_daemon_attach_twice_fails() -> TestResult {
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     bypass_register_loopback_for_test("lo.bypass-twice");
     use crate::{AttachError, NetIface, StackAttach, StackDaemon};
     use narf_capabilities::{Cap, Invoke, Write};
@@ -6216,7 +6236,7 @@ fn smoke_bypass_daemon_attach_twice_fails() -> TestResult {
 kernel_test_in!("net/bypass", smoke_bypass_daemon_attach_twice_fails);
 
 fn smoke_bypass_daemon_attach_revoked_iface() -> TestResult {
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     bypass_register_loopback_for_test("lo.bypass-revoked");
     use crate::{AttachError, NetIface, StackAttach, StackDaemon};
     use narf_capabilities::{Cap, Invoke, Write};
@@ -6254,7 +6274,7 @@ kernel_test_in!("net/bypass", smoke_bypass_daemon_attach_revoked_iface);
 
 fn smoke_bypass_poll_mode_toggle() -> TestResult {
     use narf_capabilities::{Cap, Invoke};
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     let admin: Cap<crate::AdminCap, Invoke> = Cap::bootstrap();
     if !crate::bypass::rx_irq_enabled("eth-poll") {
         return TestResult::Fail("rx_irq should default enabled");
@@ -6276,7 +6296,7 @@ kernel_test_in!("net/bypass", smoke_bypass_poll_mode_toggle);
 
 fn smoke_bypass_poll_mode_revoked_cap() -> TestResult {
     use narf_capabilities::{Cap, Invoke};
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     let admin: Cap<crate::AdminCap, Invoke> = Cap::bootstrap();
     admin.revoke();
     match crate::bypass::set_poll_mode(&admin, "eth-poll-rev", true) {
@@ -6287,7 +6307,7 @@ fn smoke_bypass_poll_mode_revoked_cap() -> TestResult {
 kernel_test_in!("net/bypass", smoke_bypass_poll_mode_revoked_cap);
 
 fn smoke_bypass_xdp_socket_bind() -> TestResult {
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     bypass_register_loopback_for_test("lo.bypass-bind");
     let umem = match crate::bypass::Umem::register(8192, 2048) {
         Ok(u) => u,
@@ -6318,7 +6338,7 @@ fn smoke_bypass_xdp_socket_bind() -> TestResult {
 kernel_test_in!("net/bypass", smoke_bypass_xdp_socket_bind);
 
 fn smoke_bypass_end_to_end_rx() -> TestResult {
-    crate::bypass::__reset_for_test();
+    let _bypass = BypassReset::start();
     bypass_register_loopback_for_test("lo.bypass-e2e");
     let umem = match crate::bypass::Umem::register(8192, 2048) {
         Ok(u) => u,

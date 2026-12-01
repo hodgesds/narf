@@ -931,6 +931,11 @@ mod tests {
             {
                 return Err("a down device's move not UNREGISTER then REGISTER");
             }
+            // `loopback_net_init` registers every namespace's `lo`; the
+            // kernel-test boot skips `install_net_stack`, so the initial
+            // namespace's exists only once a smoke registers it. Without it
+            // the move is -ENODEV, before `netns_immutable` is reached.
+            crate::iface::register_loopback_iface();
             if crate::stack::kernel_admin("lo")
                 .ok_or("lo admin")?
                 .move_to_net_ns(NS)
