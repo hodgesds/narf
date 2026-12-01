@@ -288,7 +288,8 @@ The driver supplies, per device:
 | `tx_uses_picked_queue()` | `true`: a frame that finds its queue running goes to `try_xmit_requeue` / `try_xmit_copy` on the queue the stack picked (`skb->queue_mapping`); default `false`: the ordinary send hooks, which pick again |
 
 and creates one `TxQueue::new(TxQueueGeometry { ring_len, max_frame_descs })`
-per ring, from the ring's real length and the most descriptors one frame can
+per ring (`TxQueue::with_bql(..)` when its Linux original reports bytes to
+byte queue limits, as igc does), from the ring's real length and the most descriptors one frame can
 consume on that device (Linux `DESC_NEEDED`). The stop threshold is
 `max_frame_descs` free descriptors and the wake threshold twice that
 (`netif_txq_maybe_stop` / `netif_txq_completed_wake`, igc
@@ -304,6 +305,18 @@ The driver then calls, on that `TxQueue`:
 | `completed(pkts, bytes, free)` | once per reclaim batch | `netif_txq_completed_wake` |
 | `run_wakeups()` | from the completion context after a reclaim batch and from a periodic task, holding no queue lock | `__netif_schedule` / `tcp_tsq_handler` |
 | `reset()` | after a ring reset discarded its frames | `netdev_tx_reset_queue` |
+| `netdev_tx_sent_queue(bytes)` | a frame posted outside `sent` that Linux reports to BQL (igc's XSK frames, the launch-time filler) | `netdev_tx_sent_queue` |
+
+On a `with_bql` queue `sent` and `completed` also feed its `struct dql`
+(`narf_net::dql::Dql`, `lib/dynamic_queue_limits.c`): a frame that leaves
+`dql_avail` negative stops the queue for the stack
+(`__QUEUE_STATE_STACK_XOFF`; `TxQueue::xmit_stopped()` is
+`netif_xmit_stopped`, `is_stopped()` stays the driver's
+`netif_tx_queue_stopped`), and the completion that gives room back clears it
+and schedules the wake pass. `reset` clears it and `dql_reset`s. Every queue
+exposes its `dql()` as `/sys/class/net/<dev>/queues/tx-<n>/byte_queue_limits/`
+(`hold_time`, `inflight`, `limit`, `limit_max`, `limit_min`, `stall_cnt`,
+`stall_max`, `stall_thrs`); the qdisc bulks up to `dql_avail` bytes.
 
 A driver whose Linux original stops and wakes the queue itself, at its own
 thresholds, calls `stop()` and `wake()` where Linux calls them instead of

@@ -3310,14 +3310,19 @@ fn with_dev<R>(net_ns_id: u64, ifindex: u32, f: impl FnOnce(&mut NetIfaceEntry) 
 /// on TCP offers its data through [`crate::txq::TxBackpressure::try_xmit`]
 /// and waits when a queue is stopped instead of losing the segment.
 pub fn set_tx_backpressure(name: &str, driver: Arc<dyn crate::txq::TxBackpressure>) -> bool {
-    let mut g = IFACES.lock();
-    let Some(e) = g
-        .as_mut()
-        .and_then(|v| v.iter_mut().find(|e| e.name == name))
-    else {
-        return false;
-    };
-    e.tx_backpressure = Some(driver);
+    {
+        let mut g = IFACES.lock();
+        let Some(e) = g
+            .as_mut()
+            .and_then(|v| v.iter_mut().find(|e| e.name == name))
+        else {
+            return false;
+        };
+        e.tx_backpressure = Some(driver);
+    }
+    // `queues/tx-<n>/` follow the device's queues
+    // (`netdev_queue_update_kobjects`).
+    net_sysfs_notify(NetSysfsEvent::Updated(name));
     true
 }
 

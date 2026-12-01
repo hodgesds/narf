@@ -54,6 +54,8 @@ struct QdiscNic {
     busy_without_stop: AtomicBool,
     /// `xmit_more` of every frame posted.
     more: IrqSafeSpinLock<Vec<bool>>,
+    /// Report each posted frame to BQL (`netdev_tx_sent_queue`).
+    bql: AtomicBool,
 }
 
 impl QdiscNic {
@@ -71,6 +73,7 @@ impl QdiscNic {
             offered: IrqSafeSpinLock::new(Vec::new()),
             busy_without_stop: AtomicBool::new(false),
             more: IrqSafeSpinLock::new(Vec::new()),
+            bql: AtomicBool::new(false),
         })
     }
     fn q(&self) -> Arc<TxQueue> {
@@ -85,6 +88,9 @@ impl QdiscNic {
         }
         self.room.fetch_sub(1, Ordering::SeqCst);
         self.posted.lock().push(bytes.to_vec());
+        if self.bql.load(Ordering::SeqCst) {
+            self.q().sent(bytes.len() as u32, || 63);
+        }
         Ok(())
     }
     fn posted(&self) -> Vec<u8> {
@@ -532,6 +538,102 @@ fn txq_qdisc_deactivated_is_not_scheduled() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/txq/qdisc", txq_qdisc_deactivated_is_not_scheduled);
+
+// ── byte queue limits (`net/txq/bql`) ──────────────────────────────────
+
+/// `netdev_tx_sent_queue` / `netdev_tx_completed_queue`: BQL's first frame
+/// overruns the zero limit, so the queue is stopped for the stack
+/// (`__QUEUE_STATE_STACK_XOFF`, `netif_xmit_stopped`) though not by the
+/// driver (`netif_tx_queue_stopped`), until the completion raises the
+/// limit (`dql_completed`) and schedules the wake pass. A reset clears it
+/// (`netdev_tx_reset_queue`); a queue without BQL never stops this way.
+fn txq_bql_stack_xoff_until_completion() -> TestResult {
+    let q = TxQueue::with_bql(TxQueueGeometry {
+        ring_len: 256,
+        max_frame_descs: 20,
+    });
+    kt_assert!(q.uses_bql());
+    q.sent(1514, || 255);
+    kt_assert!(
+        q.xmit_stopped() && !q.is_stopped(),
+        "BQL did not stop the queue"
+    );
+    kt_assert_eq!(q.dql().snapshot().inflight, 1514);
+    q.completed(1, 1514, 255);
+    kt_assert!(!q.xmit_stopped(), "the completion did not clear STACK_XOFF");
+    kt_assert_eq!(q.dql().snapshot().limit, 1514);
+    kt_assert_eq!(q.restarts(), 0, "a BQL restart counted as the driver's");
+    q.sent(1000, || 255);
+    kt_assert!(!q.xmit_stopped(), "stopped with 514 bytes of limit left");
+    q.sent(1000, || 255);
+    kt_assert!(q.xmit_stopped());
+    q.reset();
+    kt_assert!(!q.xmit_stopped() && q.dql().snapshot().inflight == 0);
+    let plain = TxQueue::new(TxQueueGeometry {
+        ring_len: 256,
+        max_frame_descs: 20,
+    });
+    plain.sent(100_000, || 255);
+    kt_assert!(
+        !plain.xmit_stopped(),
+        "a queue without BQL was stack-stopped"
+    );
+    kt_assert_eq!(plain.dql().snapshot().inflight, 0);
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/bql", txq_bql_stack_xoff_until_completion);
+
+/// Through the qdisc: a BQL-stopped queue takes nothing more; the frames
+/// wait (the first requeued by the bypass, the next in a band) and leave
+/// when the completion frees the limit. Once the limit has room for more
+/// than one frame, the qdisc dequeues a bulk (`try_bulk_dequeue_skb`,
+/// `qdisc_avail_bulklimit` = `dql_avail`) and sends it with `xmit_more`
+/// on all but the last frame.
+fn txq_bql_holds_frames_in_the_qdisc_and_bulks() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let (nic, dev, name) = setup("qdisc%d");
+    nic.picked.store(true, Ordering::SeqCst);
+    *nic.queue.lock() = TxQueue::with_bql(TxQueueGeometry {
+        ring_len: 64,
+        max_frame_descs: 2,
+    });
+    nic.bql.store(true, Ordering::SeqCst);
+    let q = nic.q();
+    let r = [send(&dev, 1, 0), send(&dev, 2, 0), send(&dev, 3, 0)];
+    let (held, early) = (q.qdisc_len(), nic.posted());
+    q.completed(1, 60, 63);
+    q.run_wakeups();
+    let after = nic.posted();
+    // A limit with room for a bulk.
+    q.completed(2, 120, 63);
+    q.dql().set_limit_min(10_000);
+    q.sent(60, || 63);
+    q.completed(1, 60, 63);
+    // The driver's wake pass after its completions (`netif_schedule_queue`)
+    // finds the qdisc empty and clears `DRAINING`.
+    q.run_wakeups();
+    nic.more.lock().clear();
+    q.stop();
+    for tag in 4..8u8 {
+        let _ = send(&dev, tag, 0);
+    }
+    kt_assert!(q.wake());
+    q.run_wakeups();
+    let (order, more) = (nic.posted(), nic.more.lock().clone());
+    iface::unregister(&name);
+    kt_assert_eq!(r, [Ok(()), Ok(()), Ok(())]);
+    kt_assert_eq!(early, alloc::vec![1], "a frame went past the BQL limit");
+    kt_assert_eq!(held, 2);
+    kt_assert_eq!(after, alloc::vec![1, 2, 3]);
+    kt_assert_eq!(order, alloc::vec![1, 2, 3, 4, 5, 6, 7]);
+    kt_assert_eq!(
+        more,
+        alloc::vec![false, true, true, false],
+        "the requeued frame alone, then one bulk with xmit_more"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/bql", txq_bql_holds_frames_in_the_qdisc_and_bulks);
 
 // ── skb fields reaching queue selection (`net/tx-skb`) ─────────────────
 

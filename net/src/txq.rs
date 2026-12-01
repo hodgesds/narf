@@ -72,10 +72,19 @@
 //! for more than a second, a connection waiting that long, a sender refused
 //! many times in a row, and a transmit pool with no buffer.
 //!
-//! Not implemented: the adaptive per-queue byte limit of
-//! `lib/dynamic_queue_limits.c`. `sent`/`completed` already carry the byte
-//! and packet counts `netdev_tx_sent_queue`/`netdev_tx_completed_queue`
-//! take, so it can be added here without touching a driver.
+//! # Byte queue limits
+//!
+//! Every queue has its `struct dql` ([`crate::dql::Dql`], `dql_init(HZ)`).
+//! A driver whose Linux original reports its bytes to BQL creates the queue
+//! with [`TxQueue::with_bql`]; then [`TxQueue::sent`] is
+//! `netdev_tx_sent_queue` (`dql_queued`, and `__QUEUE_STATE_STACK_XOFF`
+//! when `dql_avail` goes negative) and [`TxQueue::completed`]
+//! `netdev_tx_completed_queue` (`dql_completed`, clearing `STACK_XOFF` and
+//! scheduling the wake pass once the limit allows). The stack treats a
+//! queue stopped either way as stopped ([`TxQueue::xmit_stopped`],
+//! `netif_xmit_stopped`); the driver's own test stays
+//! [`TxQueue::is_stopped`] (`netif_tx_queue_stopped`). The qdisc bulks
+//! frames up to what BQL allows (`qdisc_avail_bulklimit`).
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -287,6 +296,13 @@ pub struct TxQueue {
     qdisc_requeues: AtomicU64,
     /// This queue, for `__netif_schedule` to list it.
     me: Weak<TxQueue>,
+    /// `dev_queue->dql`.
+    dql: crate::dql::Dql,
+    /// The driver reports its bytes (`netdev_tx_sent_queue` /
+    /// `netdev_tx_completed_queue`).
+    uses_bql: bool,
+    /// `__QUEUE_STATE_STACK_XOFF`: BQL stopped the queue.
+    stack_xoff: AtomicBool,
 }
 
 impl TxQueue {
@@ -295,6 +311,18 @@ impl TxQueue {
     /// wake at twice that (`TX_WAKE_THRESHOLD`), both bounded by what an
     /// empty ring offers so a small ring still wakes.
     pub fn new(geometry: TxQueueGeometry) -> Arc<Self> {
+        Self::build(geometry, false)
+    }
+
+    /// [`Self::new`] for a driver whose Linux original uses byte queue
+    /// limits (igc: `netdev_tx_sent_queue` in `igc_tx_map`,
+    /// `netdev_tx_completed_queue` in `igc_clean_tx_irq`,
+    /// `netdev_tx_reset_queue` in `igc_clean_tx_ring`).
+    pub fn with_bql(geometry: TxQueueGeometry) -> Arc<Self> {
+        Self::build(geometry, true)
+    }
+
+    fn build(geometry: TxQueueGeometry, uses_bql: bool) -> Arc<Self> {
         let usable = geometry.ring_len.saturating_sub(1).max(1);
         let stop_thrs = geometry.max_frame_descs.clamp(1, usable);
         let wake_thrs = geometry
@@ -325,6 +353,9 @@ impl TxQueue {
             qdisc_drops: AtomicU64::new(0),
             qdisc_requeues: AtomicU64::new(0),
             me: me.clone(),
+            dql: crate::dql::Dql::default(),
+            uses_bql,
+            stack_xoff: AtomicBool::new(false),
         })
     }
 
@@ -344,10 +375,19 @@ impl TxQueue {
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
     }
-    /// `netif_xmit_frozen_or_stopped`: whether the stack must not offer the
-    /// queue a frame.
+    /// `netif_xmit_frozen_or_stopped` / `netif_xmit_stopped`: the driver
+    /// (`__QUEUE_STATE_DRV_XOFF`) or BQL (`__QUEUE_STATE_STACK_XOFF`)
+    /// stopped the queue, so the stack must not offer it a frame.
     pub fn xmit_stopped(&self) -> bool {
-        self.is_stopped()
+        self.is_stopped() || self.stack_xoff.load(Ordering::SeqCst)
+    }
+    /// Whether the queue reports its bytes to BQL ([`Self::with_bql`]).
+    pub fn uses_bql(&self) -> bool {
+        self.uses_bql
+    }
+    /// The queue's `struct dql` (`byte_queue_limits/`).
+    pub fn dql(&self) -> &crate::dql::Dql {
+        &self.dql
     }
     /// Times the queue was woken (`tx_queue_%u_restart`).
     pub fn restarts(&self) -> u64 {
@@ -370,11 +410,33 @@ impl TxQueue {
     pub fn sent(&self, bytes: u32, free: impl Fn() -> u32) {
         self.sent_bytes
             .fetch_add(u64::from(bytes), Ordering::Relaxed);
+        self.netdev_tx_sent_queue(bytes);
         if free() < self.stop_thrs {
             self.mark_stopped();
             if free() >= self.wake_thrs {
                 self.stopped.store(false, Ordering::SeqCst);
             }
+        }
+    }
+
+    /// Driver: `netdev_tx_sent_queue` alone, for a frame posted outside
+    /// [`Self::sent`] (an XSK or launch-time filler frame Linux reports to
+    /// BQL without its stop test): `dql_queued`, and BQL stops the queue
+    /// (`__QUEUE_STATE_STACK_XOFF`) when `dql_avail` goes negative,
+    /// re-checked for a completion that made room meanwhile. Nothing for a
+    /// queue without BQL.
+    pub fn netdev_tx_sent_queue(&self, bytes: u32) {
+        if !self.uses_bql {
+            return;
+        }
+        self.dql.queued(bytes);
+        if self.dql.avail() >= 0 {
+            return;
+        }
+        self.stack_xoff.store(true, Ordering::SeqCst);
+        // "check again in case another CPU has just made room avail"
+        if self.dql.avail() >= 0 {
+            self.stack_xoff.store(false, Ordering::SeqCst);
         }
     }
 
@@ -449,6 +511,7 @@ impl TxQueue {
     /// batch, and only once the wake threshold is reached.
     pub fn completed(&self, pkts: u32, bytes: u64, free: u32) {
         self.completed_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.netdev_tx_completed_queue(bytes);
         if pkts != 0 && free >= self.wake_thrs && self.stopped.load(Ordering::SeqCst) {
             self.stopped.store(false, Ordering::SeqCst);
             self.restarts.fetch_add(1, Ordering::Relaxed);
@@ -456,12 +519,35 @@ impl TxQueue {
         }
     }
 
+    /// `netdev_tx_completed_queue`: `dql_completed` for the batch's bytes;
+    /// once the new limit leaves room, a queue BQL stopped runs again
+    /// (`test_and_clear_bit(__QUEUE_STATE_STACK_XOFF)` →
+    /// `netif_schedule_queue`: the driver's wake pass).
+    fn netdev_tx_completed_queue(&self, bytes: u64) {
+        if !self.uses_bql || bytes == 0 {
+            return;
+        }
+        self.dql.completed(bytes.min(u64::from(u32::MAX)) as u32);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.dql.avail() < 0 {
+            return;
+        }
+        if self.stack_xoff.swap(false, Ordering::SeqCst) {
+            self.wake_pending.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Driver: the ring was reset and everything in it discarded
-    /// (`netdev_tx_reset_queue`). Every waiter is released; the frames it
-    /// held are gone and their owners recover them as losses.
+    /// (`netdev_tx_reset_queue`: `STACK_XOFF` cleared, `dql_reset`). Every
+    /// waiter is released; the frames it held are gone and their owners
+    /// recover them as losses.
     pub fn reset(&self) {
         self.sent_bytes.store(0, Ordering::Relaxed);
         self.completed_bytes.store(0, Ordering::Relaxed);
+        if self.uses_bql {
+            self.stack_xoff.store(false, Ordering::SeqCst);
+            self.dql.reset();
+        }
         self.stopped.store(false, Ordering::SeqCst);
         self.wake_pending.store(true, Ordering::SeqCst);
     }
@@ -480,7 +566,7 @@ impl TxQueue {
             let tsq = core::mem::take(&mut lists.tsq);
             // Waiters stay put if the queue stopped again; the next wake
             // sets `wake_pending` and takes them.
-            let waiters = if self.is_stopped() {
+            let waiters = if self.xmit_stopped() {
                 Vec::new()
             } else {
                 core::mem::take(&mut lists.waiters)
@@ -503,7 +589,7 @@ impl TxQueue {
         if !account.waiting.swap(true, Ordering::SeqCst) {
             self.lists.lock().waiters.push(account.id);
         }
-        self.is_stopped()
+        self.xmit_stopped()
     }
 
     // ── qdisc (`pfifo_fast`) ────────────────────────────────────────
@@ -761,7 +847,8 @@ impl TxQueue {
             self.qdisc_purge(snap);
             return;
         };
-        let mut quota = i64::from(DEV_TX_WEIGHT.load(Ordering::Relaxed));
+        // `int quota = READ_ONCE(net_hotdata.dev_tx_weight)`.
+        let mut quota = i64::from(DEV_TX_WEIGHT.load(Ordering::Relaxed) as i32);
         loop {
             let mut packets = 0u32;
             if !self.qdisc_restart(snap, &*driver, dev.queue, &mut packets, quota) {
@@ -865,7 +952,7 @@ impl TxQueue {
     /// (`dql_avail`); 0 for a queue without byte limits ("Non-BQL migrated
     /// drivers will return 0, too"), which dequeues one frame at a time.
     fn qdisc_avail_bulklimit(&self) -> i32 {
-        0
+        self.dql.avail()
     }
 
     /// `sch_direct_xmit` → `dev_hard_start_xmit`: the frames go to the
@@ -930,6 +1017,32 @@ impl TxQueue {
 /// [`net_tx_action`] (`proc_do_dev_weight` keeps it in step with
 /// `net.core.dev_weight` and `net.core.dev_weight_tx_bias`).
 pub static DEV_TX_WEIGHT: AtomicU32 = AtomicU32::new(64);
+
+/// `weight_p`, `dev_weight_rx_bias`, `dev_weight_tx_bias`.
+static DEV_WEIGHT: IrqSafeSpinLock<(u32, u32, u32)> = IrqSafeSpinLock::new((64, 1, 1));
+
+/// `(weight_p, dev_weight_rx_bias, dev_weight_tx_bias)`
+/// (`net.core.dev_weight`, `dev_weight_rx_bias`, `dev_weight_tx_bias`).
+pub fn dev_weight() -> (u32, u32, u32) {
+    *DEV_WEIGHT.lock()
+}
+
+/// `proc_do_dev_weight`: store the given values, then `dev_tx_weight =
+/// weight_p * dev_weight_tx_bias` (C `int` arithmetic). NARF's backlog
+/// polls with the NAPI budget, so `dev_rx_weight` is kept but not used.
+pub fn set_dev_weight(weight: Option<u32>, rx_bias: Option<u32>, tx_bias: Option<u32>) {
+    let mut w = DEV_WEIGHT.lock();
+    if let Some(v) = weight {
+        w.0 = v;
+    }
+    if let Some(v) = rx_bias {
+        w.1 = v;
+    }
+    if let Some(v) = tx_bias {
+        w.2 = v;
+    }
+    DEV_TX_WEIGHT.store(w.0.wrapping_mul(w.2), Ordering::Relaxed);
+}
 
 /// `softnet_data.output_queue` of one CPU and its `NET_TX_SOFTIRQ`: a work
 /// on that CPU's high-priority workqueue pool. Raising is one queued work

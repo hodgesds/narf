@@ -1903,6 +1903,12 @@ a contended run, 64 frames sent (`txq::DEV_TX_WEIGHT`, `dev_tx_weight`) —
 is rescheduled on the CPU's output queue (`__netif_schedule`) and finished
 by `txq::net_tx_action`, a work on the CPU's high-priority workqueue pool
 (`NET_TX_SOFTIRQ`).
+`net.core.dev_weight`, `dev_weight_rx_bias` and `dev_weight_tx_bias` set it
+(`txq::set_dev_weight`, `proc_do_dev_weight`; the RX bias is kept but NARF's
+backlog polls with the NAPI budget). A queue with byte queue limits
+(`TxQueue::with_bql`, `narf_net::dql`) that BQL stopped
+(`__QUEUE_STATE_STACK_XOFF`) counts as stopped for every send path
+(`TxQueue::xmit_stopped`), TCP's included.
 
 ### Transmit watchdog (`watchdog`, Linux `dev_watchdog` / `ndo_tx_timeout`)
 

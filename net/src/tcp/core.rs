@@ -605,7 +605,7 @@ fn emit_tcb_frame_on(
     }
     // `netif_xmit_frozen_or_stopped`: a stopped queue is not offered the
     // frame; the connection waits for its wake.
-    if queued.is_some_and(|(_, bind)| bind.account.queue().is_stopped()) {
+    if queued.is_some_and(|(_, bind)| bind.account.queue().xmit_stopped()) {
         discard(frame);
         return Err(TxRefusal::Busy);
     }
@@ -4377,7 +4377,7 @@ fn pump_send_queued_once(
             // replaces the queue objects, and a flag nobody clears any more
             // would park it for good.
             let stopped = match t.tx_bind.as_ref() {
-                Some(bind) if bind.account.queue().is_stopped() => {
+                Some(bind) if bind.account.queue().xmit_stopped() => {
                     if t.tx_wait_since_cycles != 0 && !binding_current(driver, bind) {
                         None
                     } else {
@@ -4523,7 +4523,7 @@ fn report_tx_stuck(t: &Tcb, what: &str, amount: u64) {
     let (queue, stopped, queued) = t.tx_bind.as_ref().map_or((-1, false, 0), |bind| {
         (
             i32::from(bind.queue),
-            bind.account.queue().is_stopped(),
+            bind.account.queue().xmit_stopped(),
             bind.account.queued(),
         )
     });
