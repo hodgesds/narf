@@ -141,6 +141,8 @@ const ENOBUFS: i32 = 105;
 const EINVAL: i32 = 22;
 const EOPNOTSUPP: i32 = 95;
 const ENODEV: i32 = 19;
+/// `ath11k_wmi_connect`'s literal `return -1`.
+const EPERM: i32 = 1;
 
 /// Service slice for every wait (the CE wait returns early on an IRQ).
 pub const CORE_SLICE_MS: u64 = 25;
@@ -905,9 +907,13 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
                     }
                     self.seen |= seen::SERVICE_READY;
                 }
-                // NARF-stricter: Linux warns and goes on without the
-                // caps / bitmap.
-                Err(e) => self.fail_decode(wmi_decode_error(id, e)),
+                // `ath11k_service_ready_event` (wmi.c:601-617): "failed to
+                // parse tlv", and bring-up goes on without these caps /
+                // services — SERVICE_READY completes nothing; EXT / EXT2 do.
+                Err(e) => {
+                    self.stats.wmi_bad_events += 1;
+                    log(format_args!("wmi: failed to parse tlv -{}", e.errno()));
+                }
             },
             wmi::WMI_SERVICE_AVAILABLE_EVENTID => {
                 // Linux warns on a parse error; segments already
@@ -1126,10 +1132,14 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
         Ok(())
     }
 
-    /// `ath11k_wmi_connect` → `ath11k_connect_pdev_htc_service` per WMI
-    /// endpoint. NARF-stricter: Linux only warns when a WMI connect
-    /// fails (and then times out waiting for service ready); here it
-    /// fails with its own step.
+    /// `ath11k_wmi_connect` (wmi.c:9071-9084) →
+    /// `ath11k_connect_pdev_htc_service` per WMI endpoint. `wmi_ep_count >
+    /// max_radios` fails with Linux's literal `-1` (`-EPERM`).
+    /// NARF-stricter: Linux only warns when an endpoint's connect fails
+    /// and goes on (on WCN6855's single endpoint it then times out waiting
+    /// for service ready); here it fails with its own step. Following Linux
+    /// needs `wmi_pdev_eps` to keep a hole per failed pdev, so a later
+    /// pdev's index does not shift.
     pub async fn wmi_connect(&mut self) -> Result<(), TransportError> {
         const SVC: [u16; 3] = [
             svc_id::WMI_CONTROL,
@@ -1138,7 +1148,7 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
         ];
         let n = self.htc.cfg.wmi_ep_count;
         if n > self.cfg.max_radios {
-            return Err(TransportError::new(step::WMI_CONNECT, n as u32, EINVAL));
+            return Err(TransportError::new(step::WMI_CONNECT, n as u32, EPERM));
         }
         for &s in SVC.iter().take(n as usize) {
             let c = self

@@ -192,6 +192,8 @@ pub(super) struct Script {
     pub(super) reg_cc_ext: bool,
     /// Replace SERVICE_READY_EXT with this payload.
     pub(super) ext_override: Option<Vec<u8>>,
+    /// Replace SERVICE_READY with this payload.
+    pub(super) svc_ready_override: Option<Vec<u8>>,
     pub(super) ready_event: bool,
     /// READY event without its READY TLV.
     pub(super) ready_missing_tlv: bool,
@@ -222,6 +224,7 @@ impl Default for Script {
             send_ext2: true,
             reg_cc_ext: true,
             ext_override: None,
+            svc_ready_override: None,
             ready_event: true,
             ready_missing_tlv: false,
             return_init_credit: true,
@@ -410,7 +413,14 @@ impl Fw {
                 }
                 msg_id::SETUP_COMPLETE_EX => {
                     if self.s.svc_ready {
-                        self.wmi(service_ready_event(), &[]);
+                        match &self.s.svc_ready_override {
+                            Some(p) => {
+                                let mut v = le(&[wmi::WMI_SERVICE_READY_EVENTID]);
+                                v.extend_from_slice(p);
+                                self.wmi(v, &[]);
+                            }
+                            None => self.wmi(service_ready_event(), &[]),
+                        }
                         let a = service_available_event(self.s.advertise_ext2, self.s.reg_cc_ext);
                         self.wmi(a, &[]);
                         let ext = match &self.s.ext_override {
@@ -1252,6 +1262,26 @@ fn smoke_ath11k_core_service_ready_failures() -> TestResult {
             "EXT2 awaited"
         ),
         Err(m) => return TestResult::Fail(m),
+    }
+    // A SERVICE_READY whose first TLV overruns: ath11k_service_ready_event
+    // warns "failed to parse tlv" and bring-up goes on without its caps /
+    // services (wmi.c:601-617); EXT / EXT2 still complete service ready.
+    {
+        let (mut core, trace) = fake_core(Script {
+            svc_ready_override: Some(le(&[(wmi::WMI_TAG_SERVICE_READY_EVENT as u32) << 16 | 200])),
+            ..Script::default()
+        });
+        let mut h = hooks(&trace);
+        let (r, err, _, _) = bring_up(&mut core, &mut h);
+        ensure!(
+            r.is_ok() && err == 0,
+            "a SERVICE_READY decode failure must not end bring-up"
+        );
+        ensure!(core.stats.wmi_bad_events == 1, "counted");
+        ensure!(
+            core.seen & seen::SERVICE_READY == 0 && core.target_caps.num_rf_chains == 0,
+            "its caps were not applied"
+        );
     }
     // A SERVICE_READY_EXT whose TLV overruns: decode failure, at once.
     match expect_fail(

@@ -731,7 +731,7 @@ INIT / SET_HW_MODE byte goldens from Linux; MAC, caps, regulatory,
 endpoints, credits) and behind the real `CeHif` over `ce_tests`'
 `FakeChip` (frames through the real CE rings). Negatives: HTC READY
 timeout (with the poll fallback), bad READY, HTT / WMI connect refused
-and silent, service ready timeout (nothing, and EXT2 advertised but
+and silent, SERVICE_READY decode failure (tolerated), service ready timeout (nothing, and EXT2 advertised but
 missing), EXT decode failure, READY timeout, READY without its TLV,
 credit starvation, QMI start failure, CE init failure, CE refusing WMI
 INIT, unexpected events / endpoints / malformed frames, API without
@@ -2555,9 +2555,12 @@ RF acceptance must come from real platform inputs, never this inventory.
   same sequence.
 - Core deviations from Linux (deliberate, documented in `core.rs`): a
   WMI connect failure fails at once (Linux only warns and then times out
-  on service ready); a SERVICE_READY / EXT / EXT2 / READY decode failure
-  fails at once (Linux warns and either waits out the 5 s or — EXT
-  failing with EXT2 still arriving — goes on without the ext caps);
+  on service ready; following it needs per-pdev holes in the WMI endpoint
+  list); an EXT / EXT2 / READY decode failure fails at once (Linux warns and
+  either waits out the 5 s or — EXT failing with EXT2 still arriving — goes
+  on without the ext caps, which NARF's runtime requires). As Linux, a
+  SERVICE_READY decode failure only warns: bring-up goes on without its caps
+  / services;
   `wmi_cmd_wait` / event queues are NARF API, Linux uses per-event
   completions.
 - MHI crash policy: NARF allocates ath11k's 4.125 MiB RDDM BHIe RX table
