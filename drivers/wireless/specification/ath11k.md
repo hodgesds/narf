@@ -1454,7 +1454,10 @@ singleton hysteresis or the moving low/high range before
 - Multiple BSSID / EMA AP: when
   `WMI_TLV_SERVICE_MBSS_PARAM_IN_VDEV_START_SUPPORT` is present, WCN6855
   advertises four MBSSID interfaces and an EMA profile periodicity of eight
-  through nested `NL80211_ATTR_MBSSID_CONFIG`. `START_AP` translates the
+  through nested `NL80211_ATTR_MBSSID_CONFIG`. Station and P2P vdevs, which
+  have no transmitting BSS, carry `WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP` in
+  VDEV_CREATE, or in VDEV_START when the service bit is set
+  (`ath11k_mac_setup_vdev_params_mbssid`). `START_AP` translates the
   transmitting or non-transmitting role into `WMI_HOST_VDEV_FLAGS_*` in
   `WMI_VDEV_START_REQUEST_CMDID`; a non-transmitting VDEV_UP additionally
   carries the transmitter BSSID, profile index and `1 << bssid_indicator`.

@@ -960,8 +960,10 @@ pub struct Vif {
     pub txpower: Option<i32>,
     pub ps: bool,
     /// WMI's transmitting/non-transmitting AP role. Station vdevs retain the
-    /// default zero value; AP creation initializes this to the explicit
-    /// `NON_MBSSID_AP` standalone role and START_AP replaces it for a group.
+    /// default zero value here (their VDEV_CREATE / VDEV_START carry
+    /// `NON_MBSSID_AP` directly); AP creation initializes this to the
+    /// explicit `NON_MBSSID_AP` standalone role and START_AP replaces it for
+    /// a group.
     pub mbssid: MbssidParams,
 }
 
@@ -5935,7 +5937,13 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             pdev_id: self.caps.pdev_id,
             ..Default::default()
         };
-        // ath11k_mac_setup_vdev_params_mbssid: non-AP vifs leave both 0.
+        // ath11k_mac_setup_vdev_create_params → ath11k_mac_setup_vdev_params_mbssid
+        // (ath11k mac.c:6798-6849): a vif without a transmitting BSS is
+        // WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP (tx vdev 0). Firmware takes the
+        // role here unless it wants it in VDEV_START.
+        if !self.svc(WMI_TLV_SERVICE_MBSS_PARAM_IN_VDEV_START_SUPPORT) {
+            p.mbssid_flags = WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP;
+        }
         if self.caps.pdev.supported_bands & WMI_HOST_WLAN_2G_CAP != 0 {
             p.chains_2g = Chains { tx: nt, rx: nr };
         }
@@ -11516,6 +11524,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             // value used by station vdevs.
             arg.mbssid_flags = v.mbssid.flags;
             arg.mbssid_tx_vdev_id = v.mbssid.tx_vdev_id;
+        } else if self.svc(WMI_TLV_SERVICE_MBSS_PARAM_IN_VDEV_START_SUPPORT) {
+            // ath11k_mac_vdev_start_restart (mac.c:7590-7598): station and
+            // P2P vifs have no transmitting BSS either → NON_MBSSID_AP.
+            arg.mbssid_flags = WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP;
         }
         self.pending.vdev_start = None;
         let c = match vdev_start_cmd(&arg, restart) {

@@ -1275,6 +1275,9 @@ fn exp_add_interface() -> Vec<WmiCmd> {
                 pdev_id: PDEV,
                 chains_2g: Chains { tx: 2, rx: 2 },
                 chains_5g: Chains { tx: 2, rx: 2 },
+                // ath11k_mac_setup_vdev_params_mbssid without a tx BSS and
+                // without WMI_TLV_SERVICE_MBSS_PARAM_IN_VDEV_START_SUPPORT.
+                mbssid_flags: WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP,
                 ..Default::default()
             },
         ),
@@ -1832,7 +1835,10 @@ fn smoke_ath11k_mac_add_interface() -> TestResult {
             "ath11k_dp_vdev_tx_attach"
         );
         // VDEV_CREATE body: if_id 0, type STA, subtype 0, mac, 2 bands,
-        // pdev, mbssid 0/0, then 2 × TXRX_STREAMS(band, 2, 2).
+        // pdev, mbssid flags NON_MBSSID_AP (1) / tx vdev 0 — Linux since
+        // 5a81610acf66 "wifi: ath11k: configure MBSSID device parameters"
+        // (the old 0/0 expectation predates it) — then 2 ×
+        // TXRX_STREAMS(band, 2, 2).
         let vc = &sent[0];
         let mw = mac_words(&OWN);
         let mut want = vec![
@@ -1844,7 +1850,7 @@ fn smoke_ath11k_mac_add_interface() -> TestResult {
             mw[1],
             2,
             PDEV,
-            0,
+            1,
             0,
             ((WMI_TAG_ARRAY_STRUCT as u32) << 16) | 32,
         ];
@@ -1865,6 +1871,104 @@ fn smoke_ath11k_mac_add_interface() -> TestResult {
     })
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_add_interface);
+
+/// `ath11k_mac_setup_vdev_params_mbssid` (ath11k mac.c:6798-6826) for a
+/// station: no transmitting BSS → `WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP`, sent
+/// in VDEV_CREATE when firmware lacks
+/// `WMI_TLV_SERVICE_MBSS_PARAM_IN_VDEV_START_SUPPORT` (mac.c:6840-6849) and
+/// in VDEV_START otherwise (mac.c:7590-7598), never in both.
+fn smoke_ath11k_mac_station_mbssid_flags() -> TestResult {
+    run(|| {
+        let reg = us_reg(false);
+        let svc = [
+            WMI_TLV_SERVICE_SPOOF_MAC_SUPPORT,
+            WMI_TLV_SERVICE_11D_OFFLOAD,
+            WMI_TLV_SERVICE_MBSS_PARAM_IN_VDEV_START_SUPPORT,
+        ];
+        let c = FwCfg {
+            beacons: vec![(6, 50, beacon(&BSSID, SSID, 6, false))],
+            ..Default::default()
+        };
+        let (mut m, w) = new_mac(caps(false, &svc), Some(&reg), c);
+        block(m.start()).unwrap();
+        take_sent(&w);
+        block(m.add_interface()).unwrap();
+        let sent = take_sent(&w);
+        let want_create = vdev_create_cmd(
+            &OWN,
+            &VdevCreateParams {
+                if_id: 0,
+                vdev_type: vdev_type::STA,
+                subtype: vdev_subtype::NONE,
+                pdev_id: PDEV,
+                chains_2g: Chains { tx: 2, rx: 2 },
+                chains_5g: Chains { tx: 2, rx: 2 },
+                ..Default::default()
+            },
+        );
+        ensure!(
+            sent.first() == Some(&want_create),
+            "service set: VDEV_CREATE carries 0 / 0"
+        );
+        ensure!(
+            exp_add_interface().first() != Some(&want_create),
+            "service clear form differs (NON_MBSSID_AP in VDEV_CREATE)"
+        );
+        block(m.hw_scan(&[], &[2437], None, false)).unwrap();
+        take_sent(&w);
+        block(m.connect(&open_req())).unwrap();
+        let sent = take_sent(&w);
+        let start = sent
+            .iter()
+            .find(|c| c.cmd_id == WMI_VDEV_START_REQUEST_CMDID)
+            .ok_or("no VDEV_START")?;
+        let zero_flags = exp_prep_connection(&m)
+            .into_iter()
+            .find(|c| c.cmd_id == WMI_VDEV_START_REQUEST_CMDID)
+            .ok_or("no expected VDEV_START")?;
+        ensure!(
+            start != &zero_flags,
+            "VDEV_START differs from the 0-flag form"
+        );
+        // Rebuild the expected start with NON_MBSSID_AP.
+        let ch = *m.wiphy().get(2437).unwrap();
+        let def = ChanDef {
+            freq: 2437,
+            band: Band::Ghz2,
+            width: Width::W40,
+            center_freq1: 2447,
+            center_freq2: 0,
+        };
+        let mut arg = VdevStartReqArg {
+            vdev_id: 0,
+            bcn_intval: 100,
+            dtim_period: 0,
+            pref_tx_streams: 2,
+            pref_rx_streams: 2,
+            mbssid_flags: WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP,
+            ..Default::default()
+        };
+        arg.channel = ChannelArg {
+            freq: 2437,
+            band_center_freq1: 2447,
+            mode: peer::vdev_phymode(&def),
+            max_power: ch.max_power as u8,
+            max_reg_power: ch.max_reg_power as u8,
+            max_antenna_gain: 0,
+            ..Default::default()
+        };
+        let want = vdev_start_cmd(&arg, false).unwrap();
+        ensure!(
+            start == &want,
+            "service set: VDEV_START carries NON_MBSSID_AP"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_station_mbssid_flags
+);
 
 /// The monitor vif (`ath11k_mac_op_add_interface` for MONITOR +
 /// `ath11k_mac_monitor_start`): VDEV_CREATE (type MONITOR), the
