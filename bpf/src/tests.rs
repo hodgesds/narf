@@ -6691,3 +6691,110 @@ fn smoke_bpf_domain_confines_cross_domain_writes() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("bpf", smoke_bpf_domain_confines_cross_domain_writes);
+
+fn load_socket_filter(
+    name: &str,
+    insns: Vec<Insn>,
+) -> Result<alloc::sync::Arc<BpfProg>, crate::prog::LoadError> {
+    BpfProg::load_with_metadata(
+        load_cap(),
+        LoadRequest {
+            name: alloc::string::String::from(name),
+            insns,
+            context: Context::Atomic,
+            maps: alloc::vec::Vec::new(),
+            map_indices: alloc::vec::Vec::new(),
+            load_references: alloc::vec::Vec::new(),
+        },
+        crate::prog::LoadMetadata {
+            linux_prog_type: Some(crate::prog::BPF_PROG_TYPE_SOCKET_FILTER),
+            ..crate::prog::LoadMetadata::default()
+        },
+    )
+}
+
+/// `BPF_PROG_TYPE_SOCKET_FILTER`: a program reads the packet through the
+/// bounded `data` / `data_end` pair and `__sk_buff.protocol` /
+/// `pkt_type`, and its return is the snap length. The packet is read-only
+/// (a store is rejected at load), raw-context execution refuses the
+/// program, and a sleepable socket filter does not load.
+fn smoke_bpf_socket_filter_runs_on_a_packet() -> TestResult {
+    use narf_net::raw_sock::{SkFilterProg, SkFilterSkb};
+    // IPv4 (protocol word == htons(0x0800)) and dst MAC byte 0 == 0x02:
+    // keep 64 bytes; anything else: 0.
+    let htons_ip = i32::from(u16::from_ne_bytes(0x0800u16.to_be_bytes()));
+    let insns = asm(&[
+        ldx(2, 1, 0),  // r2 = data
+        ldx(3, 1, 8),  // r3 = data_end
+        ldx(4, 1, 16), // r4 = protocol
+        mov_reg(5, 2),
+        alu_imm(AluOp::Add, 5, 1),
+        jgt_reg(5, 3, 5), // empty packet -> 0
+        jne_imm(4, htons_ip, 4),
+        ldx_size(Size::B, 6, 2, 0),
+        jne_imm(6, 2, 2),
+        mov_imm(0, 64),
+        EXIT,
+        mov_imm(0, 0),
+        EXIT,
+    ]);
+    let Ok(prog) = load_socket_filter("sk-filter", insns) else {
+        return TestResult::Fail("a bounded socket filter did not load");
+    };
+    let mut frame = alloc::vec![0u8; 60];
+    frame[0] = 0x02;
+    fn skb(data: &[u8], protocol: u16) -> SkFilterSkb<'_> {
+        SkFilterSkb {
+            data,
+            protocol,
+            pkt_type: 0,
+            ifindex: 1,
+        }
+    }
+    if prog.run_socket_filter(&skb(&frame, 0x0800)) != Some(64)
+        || SkFilterProg::run(&*prog, &skb(&frame, 0x0806)) != 0
+    {
+        return TestResult::Fail("the socket filter did not read protocol and packet bytes");
+    }
+    frame[0] = 0x04;
+    if prog.run_socket_filter(&skb(&frame, 0x0800)) != Some(0) {
+        return TestResult::Fail("the socket filter did not read the packet byte");
+    }
+    if prog.run_atomic([0; 4], 4).is_some() {
+        return TestResult::Fail("raw-context execution ran a socket filter");
+    }
+    let store = asm(&[
+        ldx(2, 1, 0),
+        ldx(3, 1, 8),
+        mov_reg(4, 2),
+        alu_imm(AluOp::Add, 4, 1),
+        jgt_reg(4, 3, 2),
+        mov_imm(5, 1),
+        stx_size(Size::B, 2, 0, 5),
+        mov_imm(0, 0),
+        EXIT,
+    ]);
+    if load_socket_filter("sk-store", store).is_ok() {
+        return TestResult::Fail("a socket filter that writes the packet loaded");
+    }
+    let sleepable = BpfProg::load_with_metadata(
+        load_cap(),
+        LoadRequest {
+            name: alloc::string::String::from("sk-sleep"),
+            insns: asm(&[mov_imm(0, 0), EXIT]),
+            context: Context::Sleepable,
+            maps: alloc::vec::Vec::new(),
+            map_indices: alloc::vec::Vec::new(),
+            load_references: alloc::vec::Vec::new(),
+        },
+        crate::prog::LoadMetadata {
+            linux_prog_type: Some(crate::prog::BPF_PROG_TYPE_SOCKET_FILTER),
+            ..crate::prog::LoadMetadata::default()
+        },
+    );
+    if sleepable.err() != Some(crate::prog::LoadError::SocketFilterContext) {
+        return TestResult::Fail("a sleepable socket filter loaded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bpf", smoke_bpf_socket_filter_runs_on_a_packet);

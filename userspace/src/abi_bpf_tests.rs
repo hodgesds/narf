@@ -263,7 +263,14 @@ fn smoke_abi_bpf_prog_load_neg() -> TestResult {
         // unexpected EOPNOTSUPP made them mishandle "unsupported" and abort the
         // unit (systemd-logind, NetworkManager, which set DeviceAllow=/
         // IPAddressDeny=) instead of degrading to best-effort.
-        if load_prog(BPF_PROG_TYPE_SOCKET_FILTER, &ret_imm(0)) != Some(EINVAL) {
+        // BPF_PROG_TYPE_SOCKET_FILTER is implemented (`sk_filter_prog_ops`):
+        // a program returning 0 (drop everything) loads.
+        if load_prog(BPF_PROG_TYPE_SOCKET_FILTER, &ret_imm(0)).is_none_or(|fd| fd < 0) {
+            return Err("a BPF_PROG_TYPE_SOCKET_FILTER program did not load");
+        }
+        // BPF_PROG_TYPE_SCHED_CLS (3): tc classifiers have no surface here.
+        const BPF_PROG_TYPE_SCHED_CLS: u32 = 3;
+        if load_prog(BPF_PROG_TYPE_SCHED_CLS, &ret_imm(0)) != Some(EINVAL) {
             return Err("an unimplemented prog_type did not return EINVAL");
         }
         if load_prog(BPF_PROG_TYPE_RAW_TRACEPOINT_WRITABLE, &ret_imm(0)) != Some(EINVAL) {

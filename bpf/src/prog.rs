@@ -51,6 +51,41 @@ pub const PROG_TAG_SIZE: usize = 8;
 /// Linux `BPF_PROG_TYPE_XDP`.
 pub const BPF_PROG_TYPE_XDP: u32 = 6;
 
+/// Linux `BPF_PROG_TYPE_SOCKET_FILTER`.
+pub const BPF_PROG_TYPE_SOCKET_FILTER: u32 = 1;
+
+const SKB_PACKET_KEY: narf_bpf_verifier::TypeKey = narf_bpf_verifier::TypeKey(
+    narf_bpf_verifier::kfunc::fnv1a32_nonzero("narf_bpf::skb_packet"),
+);
+
+/// The `BPF_PROG_TYPE_SOCKET_FILTER` context (spec §3.19): the four words
+/// of NARF's `__sk_buff`. Word 0 is the packet from `skb->data`, read-only
+/// (`sk_filter_is_valid_access` grants no writes; NARF exposes the bytes
+/// as a bounded region where Linux offers `bpf_skb_load_bytes` and
+/// `LD_ABS`), word 1 its exclusive end, word 2 `__sk_buff.protocol` (the
+/// big-endian `skb->protocol` as a native load reads it, so a program
+/// compares it with `bpf_htons(ETH_P_IP)`), word 3 `__sk_buff.pkt_type`.
+const SOCKET_FILTER_CTX: [narf_bpf_verifier::ArgDesc; 4] = [
+    narf_bpf_verifier::ArgDesc {
+        kind: narf_bpf_verifier::TypeKind::Ptr {
+            kind: narf_bpf_verifier::PtrKind::Mem,
+            key: SKB_PACKET_KEY,
+        },
+        domain: narf_bpf_verifier::ValidityDomain::NonPreemptible,
+        flags: narf_bpf_verifier::ArgFlags::READONLY,
+    },
+    narf_bpf_verifier::ArgDesc {
+        kind: narf_bpf_verifier::TypeKind::Ptr {
+            kind: narf_bpf_verifier::PtrKind::MemEnd,
+            key: SKB_PACKET_KEY,
+        },
+        domain: narf_bpf_verifier::ValidityDomain::NonPreemptible,
+        flags: narf_bpf_verifier::ArgFlags::READONLY,
+    },
+    narf_bpf_verifier::ArgDesc::SCALAR64,
+    narf_bpf_verifier::ArgDesc::SCALAR64,
+];
+
 const XDP_PACKET_KEY: narf_bpf_verifier::TypeKey = narf_bpf_verifier::TypeKey(
     narf_bpf_verifier::kfunc::fnv1a32_nonzero("narf_bpf::xdp_packet"),
 );
@@ -142,6 +177,11 @@ pub enum LoadError {
     /// (`bpf_dev_bound_kfunc_check`: "metadata kfuncs require device-bound
     /// program", `-EINVAL`).
     MetadataKfuncNotDevBound,
+    /// A socket filter runs atomically on a read-only packet: it must be
+    /// atomic and may not call the XDP packet intrinsics (Linux's
+    /// `sk_filter_func_proto` offers no XDP helper, so the verifier rejects
+    /// the call).
+    SocketFilterContext,
     /// The load request and struct-ops method declare different contexts.
     StructOpsContextMismatch,
     /// A struct-ops contract was malformed or exposed a non-scalar context.
@@ -629,6 +669,10 @@ impl BpfProg {
         if xdp && req.context != Context::Atomic {
             return Err(LoadError::XdpRequiresAtomic);
         }
+        let sk_filter = metadata.linux_prog_type == Some(BPF_PROG_TYPE_SOCKET_FILTER);
+        if sk_filter && req.context != Context::Atomic {
+            return Err(LoadError::SocketFilterContext);
+        }
         if req.insns.is_empty() || req.insns.len() > MAX_INSNS {
             return Err(LoadError::BadSize(req.insns.len()));
         }
@@ -714,6 +758,8 @@ impl BpfProg {
                 &typed_ctx_storage
             } else if xdp {
                 &XDP_CTX
+            } else if sk_filter {
+                &SOCKET_FILTER_CTX
             } else {
                 &CTX_SCALARS
             },
@@ -772,6 +818,9 @@ impl BpfProg {
                         .any(|c| crate::kfuncs::is_xdp_metadata(c.id))
                 {
                     return Err(LoadError::MetadataKfuncNotDevBound);
+                }
+                if sk_filter && uses_xdp_adjust {
+                    return Err(LoadError::SocketFilterContext);
                 }
                 subprogs = v.subprogs;
                 typed_load_sites = v.typed_load_sites;
@@ -1177,9 +1226,11 @@ impl BpfProg {
         // Typed contexts contain a pointer to a short-lived kernel wrapper.
         // Only `run_typed_probe` may construct that context; admitting a raw
         // caller here would let it forge the wrapper pointer before the
-        // runtime mediator had a chance to validate anything.
+        // runtime mediator had a chance to validate anything. Packet
+        // contexts likewise come only from `run_xdp` / `run_socket_filter`.
         if self.typed_probe.is_some()
             || self.linux_prog_type == Some(BPF_PROG_TYPE_XDP)
+            || self.linux_prog_type == Some(BPF_PROG_TYPE_SOCKET_FILTER)
             || self.struct_ops.is_some()
         {
             return None;
@@ -1260,6 +1311,36 @@ impl BpfProg {
         let outcome =
             self.run_atomic_inner_with_region([s, e, s, s], XDP_CTX_WORDS, Some(frame), None)?;
         Some((outcome, len))
+    }
+
+    /// `bpf_prog_run_clear_cb(prog, skb)` for a `BPF_PROG_TYPE_SOCKET_FILTER`
+    /// program: the context is [`SOCKET_FILTER_CTX`] over a private copy of
+    /// `skb.data` (the program cannot write it; the copy keeps the borrowed
+    /// frame out of the VM's mutable packet region). Returns the program's
+    /// 32-bit result (a trap answers 0), or `None` for a program of another
+    /// type or when the per-CPU stack declined.
+    pub fn run_socket_filter(&self, skb: &narf_net::raw_sock::SkFilterSkb<'_>) -> Option<u32> {
+        if self.linux_prog_type != Some(BPF_PROG_TYPE_SOCKET_FILTER)
+            || self.context != Context::Atomic
+        {
+            return None;
+        }
+        let mut packet = skb.data.to_vec();
+        let range = packet.as_ptr_range();
+        // `__sk_buff.protocol`: `skb->protocol` is `__be16`.
+        let protocol = u16::from_ne_bytes(skb.protocol.to_be_bytes());
+        let outcome = self.run_atomic_inner_with_region(
+            [
+                range.start as u64,
+                range.end as u64,
+                u64::from(protocol),
+                u64::from(skb.pkt_type),
+            ],
+            4,
+            Some(&mut packet),
+            None,
+        )?;
+        Some((outcome.value() & 0xffff_ffff) as u32)
     }
 
     /// Run a frame-resizing XDP program against a per-CPU staged buffer.
@@ -1540,6 +1621,7 @@ impl BpfProg {
     ) -> Option<Outcome> {
         if self.typed_probe.is_some()
             || self.linux_prog_type == Some(BPF_PROG_TYPE_XDP)
+            || self.linux_prog_type == Some(BPF_PROG_TYPE_SOCKET_FILTER)
             || self.struct_ops.is_some()
         {
             return None;
@@ -2157,6 +2239,14 @@ fn reject_unrunnable(insns: &[Insn]) -> Result<(), LoadError> {
         i += width;
     }
     Ok(())
+}
+
+/// `SO_ATTACH_BPF` / `PACKET_FANOUT_DATA` run a socket filter through
+/// `narf_net::raw_sock`'s hook trait.
+impl narf_net::raw_sock::SkFilterProg for BpfProg {
+    fn run(&self, skb: &narf_net::raw_sock::SkFilterSkb<'_>) -> u32 {
+        self.run_socket_filter(skb).unwrap_or(0)
+    }
 }
 
 /// The four scalar fields of the probe context tuple.

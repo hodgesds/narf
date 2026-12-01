@@ -334,3 +334,412 @@ fn smoke_rfs_steers_to_recorded_cpu() -> TestResult {
     })
 }
 kernel_test_in!("net/rps", smoke_rfs_steers_to_recorded_cpu);
+
+/// The `index`-th (0-based) `%08x` column of `cpu`'s `/proc/net/softnet_stat`
+/// line (`softnet_seq_show`; column 12 is the CPU).
+fn softnet_column(cpu: u32, index: usize) -> Option<u32> {
+    rps::render_softnet_stat().lines().find_map(|line| {
+        let cols: Vec<u32> = line
+            .split(' ')
+            .filter_map(|c| u32::from_str_radix(c, 16).ok())
+            .collect();
+        (cols.len() == 15 && cols[12] == cpu).then(|| cols[index])
+    })
+}
+
+/// A frame from the peer with a driver L4 hash, through the metadata entry
+/// on RX queue 0.
+fn rx_hashed(sport: u16, hash: u32) {
+    let mut f = tcp_frame(PEER_IP, LOCAL_IP, sport, 9);
+    let meta = crate::RxMeta {
+        rx_hash: hash,
+        rx_hash_type: crate::RxHashType::L4,
+        ..crate::RxMeta::default()
+    };
+    crate::tcp_stack::rx_handler_meta(None, IFACE, &mut f, &meta, Some(0), false);
+}
+
+/// `skb_flow_limit`: with `flow_limit_cpu_bitmap` naming the enqueueing CPU,
+/// once the target backlog is half full (`qlen >= max_backlog >> 1`) a flow
+/// owning more than `FLOW_LIMIT_HISTORY / 2` (64) of the last 128 history
+/// slots is dropped: counted in `drop_counters`, the device's `rx_dropped`
+/// and the flow-limit count (`softnet_stat` column 11). Without a table the
+/// same frame is queued.
+fn smoke_rps_flow_limit_drops_a_dominant_flow() -> TestResult {
+    isolated(|ifindex| {
+        let me = this_cpu();
+        let _ = rps::store_rps_map(ifindex, 0, &alloc::format!("{:x}", 1u64 << me));
+        if rps::store_flow_limit_cpu_bitmap(&alloc::format!("{:x}\n", 1u64 << me)).is_err()
+            || rps::show_flow_limit_cpu_bitmap() != pb(1 << me)
+        {
+            return TestResult::Fail("flow_limit_cpu_bitmap did not take this CPU");
+        }
+        for i in 0..rps::NETDEV_MAX_BACKLOG as u32 / 2 {
+            rx_hashed(20000 + i as u16, 0x1000 + i);
+        }
+        let half = rps::__backlog_len(me as usize);
+        if half != rps::NETDEV_MAX_BACKLOG / 2 {
+            return TestResult::Fail("the filler frames did not all wait in the backlog");
+        }
+        let dropped0 = softnet_column(me, 1).unwrap_or(0);
+        for _ in 0..64 {
+            rx_hashed(30000, 1);
+        }
+        if rps::__backlog_len(me as usize) != half + 64 {
+            return TestResult::Fail("a flow under the limit was dropped");
+        }
+        rx_hashed(30000, 1);
+        if rps::__backlog_len(me as usize) != half + 64
+            || softnet_column(me, 10) != Some(1)
+            || softnet_column(me, 1) != Some(dropped0 + 1)
+        {
+            return TestResult::Fail("the 65th frame of one flow was not dropped and counted");
+        }
+        // Another flow still passes.
+        rx_hashed(30001, 2);
+        if rps::__backlog_len(me as usize) != half + 65 {
+            return TestResult::Fail("the flow limit dropped an unrelated flow");
+        }
+        if rps::store_flow_limit_cpu_bitmap("0\n").is_err()
+            || rps::show_flow_limit_cpu_bitmap() != pb(0)
+        {
+            return TestResult::Fail("an empty flow_limit_cpu_bitmap kept a table");
+        }
+        rx_hashed(30000, 1);
+        if rps::__backlog_len(me as usize) != half + 66 {
+            return TestResult::Fail("without a flow-limit table the frame was dropped");
+        }
+        if rps::set_flow_limit_table_len(1000) != Err(22) || rps::flow_limit_table_len() != 4096 {
+            return TestResult::Fail("a table length that is not a power of two must be -EINVAL");
+        }
+        if rps::set_flow_limit_table_len(256).is_err() || rps::flow_limit_table_len() != 256 {
+            return TestResult::Fail("flow_limit_table_len 256 was refused");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("net/rps", smoke_rps_flow_limit_drops_a_dominant_flow);
+
+/// `softnet_seq_show`: a line per online CPU, fifteen `%08x` columns with the
+/// CPU in column 12; `processed` counts each `__netif_receive_skb_core`
+/// round on the CPU, steered or not; the backlog length is columns 11/13.
+fn smoke_rps_softnet_stat_lines() -> TestResult {
+    isolated(|_| {
+        let me = this_cpu();
+        let text = rps::render_softnet_stat();
+        let online = (0..narf_lib::smp::cpu_count().min(64))
+            .filter(|c| narf_lib::smp::is_online(*c))
+            .count();
+        if text.lines().count() != online
+            || text
+                .lines()
+                .any(|l| l.split(' ').count() != 15 || l.split(' ').any(|c| c.len() != 8))
+        {
+            return TestResult::Fail("softnet_stat lines are not fifteen %08x columns per CPU");
+        }
+        let before = softnet_column(me, 0).unwrap_or(0);
+        rx_hashed(30100, 5);
+        if softnet_column(me, 0) != Some(before.wrapping_add(1)) {
+            return TestResult::Fail("a received frame did not count as processed on this CPU");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("net/rps", smoke_rps_softnet_stat_lines);
+
+/// `rps_default_mask` (per namespace): `cpumask_parse`'s errors, `%*pb`
+/// read-back, and `rx_queue_default_mask` giving a new queue the mask as
+/// its map only in the mask's namespace and only when it is not empty.
+fn smoke_rps_default_mask_seeds_new_queues() -> TestResult {
+    isolated(|ifindex| {
+        let me = this_cpu();
+        if rps::show_rps_default_mask(0) != pb(0) {
+            return TestResult::Fail("an unset rps_default_mask does not read as cpu_none_mask");
+        }
+        if rps::store_rps_default_mask(0, "zz") != Err(22)
+            || rps::store_rps_default_mask(0, "123456789") != Err(75)
+        {
+            return TestResult::Fail("rps_default_mask parse errors are not bitmap_parse's");
+        }
+        rps::rx_queue_default_mask(0, ifindex, 3);
+        if rps::show_rps_map(ifindex, 3) != pb(0) || rps::rps_needed() {
+            return TestResult::Fail("an empty default mask installed a map");
+        }
+        if rps::store_rps_default_mask(0, &alloc::format!("{:x}\n", 1u64 << me)).is_err()
+            || rps::show_rps_default_mask(0) != pb(1 << me)
+        {
+            return TestResult::Fail("rps_default_mask does not read back the stored CPU");
+        }
+        rps::rx_queue_default_mask(77, ifindex, 2);
+        if rps::show_rps_map(ifindex, 2) != pb(0) {
+            return TestResult::Fail("another namespace's queue took this namespace's mask");
+        }
+        rps::rx_queue_default_mask(0, ifindex, 3);
+        if rps::show_rps_map(ifindex, 3) != pb(1 << me) || !rps::rps_needed() {
+            return TestResult::Fail("a new queue did not take rps_default_mask as its map");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("net/rps", smoke_rps_default_mask_seeds_new_queues);
+
+/// A driver whose channel count `ETHTOOL_SCHANNELS` changes.
+#[derive(Debug)]
+struct ChannelCtl(core::sync::atomic::AtomicU32);
+impl crate::iface::DeviceControl for ChannelCtl {
+    fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<(), i32> {
+        Ok(())
+    }
+    fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
+        Some(self)
+    }
+}
+impl crate::nic::NicControl for ChannelCtl {
+    fn settings(&self) -> crate::nic::Result<crate::nic::Settings> {
+        let n = self.0.load(core::sync::atomic::Ordering::Relaxed) as u16;
+        Ok(crate::nic::Settings {
+            rx_entries: 256,
+            tx_entries: 256,
+            channels: n,
+            coalesce_us: 0,
+            rss: crate::rss::RssConfig::standard(usize::from(n), 128),
+            link: crate::nic::LinkSettings::default(),
+            pause: crate::nic::Pause::default(),
+            eee: false,
+            wake: 0,
+        })
+    }
+    fn channels(&self) -> crate::nic::Result<crate::nic::Channels> {
+        Ok(crate::nic::Channels {
+            max_combined: 8,
+            combined_count: self.0.load(core::sync::atomic::Ordering::Relaxed),
+            ..crate::nic::Channels::default()
+        })
+    }
+    fn set_channels(&self, ch: crate::nic::Channels) -> crate::nic::Result<()> {
+        self.0
+            .store(ch.combined_count, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// `ethtool -L` lowering the RX channel count: the driver's
+/// `netif_set_real_num_rx_queues` releases the queues past the new count
+/// (`net_rx_queue_update_kobjects` → `rx_queue_release` frees their
+/// `rps_map` and flow table), the remaining queues keep theirs.
+fn smoke_rps_channel_change_releases_queues() -> TestResult {
+    isolated(|ifindex| {
+        let me = this_cpu();
+        let ctl = alloc::sync::Arc::new(ChannelCtl(core::sync::atomic::AtomicU32::new(4)));
+        if !iface::set_device_control(IFACE, ctl.clone()) {
+            return TestResult::Fail("could not install the device control");
+        }
+        if rps::real_num_rx_queues(IFACE) != 4 {
+            return TestResult::Fail("real_num_rx_queues does not follow the driver's channels");
+        }
+        let mask = alloc::format!("{:x}", 1u64 << me);
+        for q in [0, 3] {
+            let _ = rps::store_rps_map(ifindex, q, &mask);
+            let _ = rps::store_rps_flow_cnt(ifindex, q, "8");
+        }
+        let mut cmd = [0u8; 36];
+        cmd[0..4].copy_from_slice(&0x3du32.to_ne_bytes());
+        cmd[32..36].copy_from_slice(&2u32.to_ne_bytes());
+        let r = crate::ethtool::execute(IFACE, &mut cmd);
+        let gone =
+            rps::show_rps_map(ifindex, 3) == pb(0) && rps::show_rps_flow_cnt(ifindex, 3) == "0\n";
+        let kept = rps::show_rps_map(ifindex, 0) == pb(1 << me);
+        // A fresh registration for the next smoke (`rps::remove_device`).
+        iface::unregister(IFACE);
+        if r.is_err() || rps::real_num_rx_queues(IFACE) != 2 {
+            return TestResult::Fail("ETHTOOL_SCHANNELS did not reach the driver");
+        }
+        if !gone || !kept {
+            return TestResult::Fail("the channel change did not release only the removed queues");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("net/rps", smoke_rps_channel_change_releases_queues);
+
+/// A driver with accelerated RFS: every CPU's nearest RX queue is `rmap`;
+/// each `ndo_rx_flow_steer` is recorded and answers filter 7.
+struct Steer {
+    rmap: u16,
+    calls: narf_lib::sync::IrqSafeSpinLock<Vec<(u16, u32)>>,
+}
+impl rps::RxFlowSteer for Steer {
+    fn rx_cpu_rmap_lookup(&self, _cpu: u32) -> u16 {
+        self.rmap
+    }
+    fn ndo_rx_flow_steer(
+        &self,
+        _skb: &crate::rx_core::RxSkb<'_>,
+        rxq_index: u16,
+        flow_id: u32,
+    ) -> Result<u16, i32> {
+        self.calls.lock().push((rxq_index, flow_id));
+        Ok(7)
+    }
+}
+
+/// `set_rps_cpu` with `CONFIG_RFS_ACCEL`: once RFS moves a flow to a CPU, a
+/// driver with `rx_cpu_rmap`, `ndo_rx_flow_steer` and `NETIF_F_NTUPLE` is
+/// asked to steer it to the RX queue nearest that CPU, and the flow's entry
+/// moves to that queue's table with the filter id and hash
+/// (`rps_may_expire_flow` keeps an active one). Nothing is asked without
+/// `NETIF_F_NTUPLE`, for a frame already on that queue, or one whose queue
+/// was not recorded.
+fn smoke_rfs_accel_steers_to_the_cpus_queue() -> TestResult {
+    isolated(|ifindex| {
+        let Some(dev) = iface::lookup(IFACE) else {
+            return TestResult::Fail("no device");
+        };
+        let me = this_cpu();
+        let _ = rps::set_sock_flow_entries(256);
+        let _ = rps::store_rps_flow_cnt(ifindex, 0, "64");
+        let _ = rps::store_rps_flow_cnt(ifindex, 1, "64");
+        let steer = alloc::sync::Arc::new(Steer {
+            rmap: 1,
+            calls: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+        });
+        rps::netif_set_rx_flow_steer(ifindex, Some(steer.clone()));
+        let f = tcp_frame(PEER_IP, LOCAL_IP, 40031, 80);
+        let meta = |hash| crate::RxMeta {
+            rx_hash: hash,
+            rx_hash_type: crate::RxHashType::L4,
+            ..crate::RxMeta::default()
+        };
+        let run = |hash, queue| {
+            rps::sock_rps_record_flow_hash(hash);
+            rps::get_rps_cpu(&dev, &mut skb_of(&f, &meta(hash), queue))
+        };
+        let r = (|| {
+            if run(0x0011_0000, Some(0)).map(|t| t.cpu) != Some(me)
+                || !steer.calls.lock().is_empty()
+            {
+                return TestResult::Fail("a filter was asked for without NETIF_F_NTUPLE");
+            }
+            iface::set_hw_features(IFACE, 1 << 38, 1 << 38);
+            let Some(t) = run(0x0022_0000, Some(0)) else {
+                return TestResult::Fail("RFS did not steer the flow");
+            };
+            let Some((queue, flow_id)) = t.__flow() else {
+                return TestResult::Fail("the RFS target has no flow entry");
+            };
+            if t.cpu != me || queue != 1 || *steer.calls.lock() != [(1, flow_id as u32)] {
+                return TestResult::Fail("ndo_rx_flow_steer was not asked for the CPU's queue");
+            }
+            if rps::rps_may_expire_flow(ifindex, 1, flow_id as u32, 7)
+                || !rps::rps_may_expire_flow(ifindex, 1, flow_id as u32, 8)
+            {
+                return TestResult::Fail("rps_may_expire_flow does not keep the active filter");
+            }
+            steer.calls.lock().clear();
+            if run(0x0033_0000, Some(1)).is_none()
+                || run(0x0044_0000, None).is_none()
+                || !steer.calls.lock().is_empty()
+            {
+                return TestResult::Fail("a filter was asked for a frame already on its queue");
+            }
+            TestResult::Pass
+        })();
+        iface::set_hw_features(IFACE, 0, 0);
+        r
+    })
+}
+kernel_test_in!("net/rps", smoke_rfs_accel_steers_to_the_cpus_queue);
+
+/// A UDP datagram from the peer's `sport` to `LOCAL_IP:dport` (no checksum).
+fn udp_frame(sport: u16, dport: u16) -> Vec<u8> {
+    use crate::pkt::{set_ipv4_checksum, write_eth_header, write_ipv4_header, ETH_HDR_LEN};
+    let mut f = alloc::vec![0u8; ETH_HDR_LEN + 20 + 8 + 4];
+    write_eth_header(&mut f, MAC, PEER_MAC, crate::pkt::ETHERTYPE_IPV4);
+    write_ipv4_header(
+        &mut f[ETH_HDR_LEN..],
+        (20 + 8 + 4) as u16,
+        crate::pkt::IP_PROTO_UDP,
+        PEER_IP,
+        LOCAL_IP,
+    );
+    set_ipv4_checksum(&mut f[ETH_HDR_LEN..ETH_HDR_LEN + 20]);
+    let u = ETH_HDR_LEN + 20;
+    f[u..u + 2].copy_from_slice(&sport.to_be_bytes());
+    f[u + 2..u + 4].copy_from_slice(&dport.to_be_bytes());
+    f[u + 4..u + 6].copy_from_slice(&12u16.to_be_bytes());
+    f[u + 8..].copy_from_slice(b"rfs!");
+    f
+}
+
+/// UDP RFS: `__udp_queue_rcv_skb` saves `skb->hash` in a connected socket's
+/// `sk_rxhash` (`sock_rps_save_rxhash`), and `recvmsg` records it against
+/// the reading CPU (`inet_recvmsg` → `sock_rps_record_flow`), so the flow is
+/// then steered there; an unconnected socket records nothing.
+fn smoke_rfs_udp_records_connected_flows() -> TestResult {
+    isolated(|ifindex| {
+        use crate::udp_sock::{self, SocketAddrV4, UdpOptions};
+        let Some(dev) = iface::lookup(IFACE) else {
+            return TestResult::Fail("no device");
+        };
+        let me = this_cpu();
+        let _ = rps::set_sock_flow_entries(256);
+        let _ = rps::store_rps_flow_cnt(ifindex, 0, "64");
+        let meta = |hash| crate::RxMeta {
+            rx_hash: hash,
+            rx_hash_type: crate::RxHashType::L4,
+            ..crate::RxMeta::default()
+        };
+        let rx = |sport, dport, hash| {
+            let mut f = udp_frame(sport, dport);
+            crate::tcp_stack::rx_handler_meta(None, IFACE, &mut f, &meta(hash), Some(0), false);
+        };
+        let Ok(connected) =
+            udp_sock::udp_bind(SocketAddrV4::new(LOCAL_IP, 24150), UdpOptions::default())
+        else {
+            return TestResult::Fail("bind failed");
+        };
+        let Ok(open) =
+            udp_sock::udp_bind(SocketAddrV4::new(LOCAL_IP, 24151), UdpOptions::default())
+        else {
+            udp_sock::udp_close(&connected);
+            return TestResult::Fail("bind failed");
+        };
+        udp_sock::udp_connect(&connected, SocketAddrV4::new(PEER_IP, 41000));
+        let steered = |hash| {
+            rps::get_rps_cpu(
+                &dev,
+                &mut skb_of(&tcp_frame(PEER_IP, LOCAL_IP, 1, 2), &meta(hash), Some(0)),
+            )
+            .map(|t| t.cpu)
+        };
+        let r = (|| {
+            rx(41000, 24150, 0x0055_0000);
+            rx(41001, 24151, 0x0066_0000);
+            if connected
+                .sk_rxhash
+                .load(core::sync::atomic::Ordering::Relaxed)
+                != 0x0055_0000
+                || open.sk_rxhash.load(core::sync::atomic::Ordering::Relaxed) != 0
+            {
+                return TestResult::Fail("sk_rxhash was not saved for the connected socket only");
+            }
+            let mut buf = [0u8; 16];
+            if udp_sock::udp_recv(&connected, &mut buf).is_err()
+                || udp_sock::udp_recv(&open, &mut buf).is_err()
+            {
+                return TestResult::Fail("the datagrams were not queued");
+            }
+            if steered(0x0055_0000) != Some(me) {
+                return TestResult::Fail("recvmsg on the connected socket did not record its flow");
+            }
+            if steered(0x0066_0000).is_some() {
+                return TestResult::Fail("an unconnected socket recorded a flow");
+            }
+            TestResult::Pass
+        })();
+        udp_sock::udp_close(&connected);
+        udp_sock::udp_close(&open);
+        r
+    })
+}
+kernel_test_in!("net/rps", smoke_rfs_udp_records_connected_flows);

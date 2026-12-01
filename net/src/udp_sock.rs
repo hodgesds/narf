@@ -268,6 +268,9 @@ pub struct UdpSocket {
     /// `inet->inet_id`: the IP ID counter a connected socket's datagrams
     /// take (`ip_select_ident_segs`), seeded randomly by `udp_connect`.
     pub inet_id: AtomicU16,
+    /// `sk->sk_rxhash`: the hash of the last datagram a connected socket
+    /// queued, which `recvmsg` records for RFS.
+    pub sk_rxhash: AtomicU32,
 }
 
 impl UdpSocket {
@@ -280,7 +283,16 @@ impl UdpSocket {
             err_queue: IrqSafeSpinLock::new(VecDeque::new()),
             options: IrqSafeSpinLock::new(options),
             inet_id: AtomicU16::new(0),
+            sk_rxhash: AtomicU32::new(0),
         }
+    }
+}
+
+/// `sock_rps_save_rxhash(sk, skb)` for `hash`: `__udp_queue_rcv_skb` saves
+/// it for a connected socket (`inet->inet_daddr` set) only.
+pub fn sock_rps_save_rxhash(slot: &AtomicU32, hash: u32) {
+    if slot.load(Ordering::Relaxed) != hash {
+        slot.store(hash, Ordering::Relaxed);
     }
 }
 
@@ -958,6 +970,11 @@ fn udp_send_inner(
 /// `Err(WouldBlock)` if the queue is empty. Mirrors Linux
 /// `udp_recvmsg` (net/ipv4/udp.c:1638+).
 pub fn udp_recv(sock: &Arc<UdpSocket>, buf: &mut [u8]) -> Result<(usize, SocketAddrV4), UdpError> {
+    // `inet_recvmsg` → `sock_rps_record_flow(sk)`: a connected UDP socket is
+    // `TCP_ESTABLISHED`.
+    if sock.peer.lock().is_some() && crate::rps::rfs_needed() {
+        crate::rps::sock_rps_record_flow_hash(sock.sk_rxhash.load(Ordering::Relaxed));
+    }
     let dg = {
         let mut q = sock.rx_queue.lock();
         q.pop_front().ok_or(UdpError::WouldBlock)?
@@ -1171,6 +1188,9 @@ pub fn deliver_in(
         if peer.ip != src_ip || peer.port != src_port {
             return;
         }
+        // `__udp_queue_rcv_skb`: `if (inet_sk(sk)->inet_daddr)
+        // sock_rps_save_rxhash(sk, skb)`.
+        sock_rps_save_rxhash(&sock.sk_rxhash, crate::rps::current_rx_hash());
     }
 
     let opts = sock.options.lock().clone();

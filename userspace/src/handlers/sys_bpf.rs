@@ -146,6 +146,7 @@ const BPF_PROG_TYPE_RAW_TRACEPOINT: u32 = 17;
 const BPF_PROG_TYPE_TRACING: u32 = 26;
 const BPF_PROG_TYPE_SYSCALL: u32 = 31;
 const BPF_PROG_TYPE_XDP: u32 = 6;
+const BPF_PROG_TYPE_SOCKET_FILTER: u32 = narf_bpf::prog::BPF_PROG_TYPE_SOCKET_FILTER;
 
 /// The `Cap<BpfProgLoad, Grant>` this handler presents.
 ///
@@ -560,9 +561,12 @@ fn prog_load(attr_uptr: u64, size: usize) -> i64 {
     // is verified *for*, and attaching to a hook that provides the other one
     // is rejected by type at attach (spec §4.5).
     let context = match prog_type {
-        BPF_PROG_TYPE_XDP | BPF_PROG_TYPE_RAW_TRACEPOINT | BPF_PROG_TYPE_TRACING => Context::Atomic,
+        BPF_PROG_TYPE_XDP
+        | BPF_PROG_TYPE_RAW_TRACEPOINT
+        | BPF_PROG_TYPE_TRACING
+        | BPF_PROG_TYPE_SOCKET_FILTER => Context::Atomic,
         BPF_PROG_TYPE_SYSCALL => Context::Sleepable,
-        // LINUX-GAP: socket filters, cgroup hooks (CGROUP_DEVICE/CGROUP_SKB),
+        // LINUX-GAP: cgroup hooks (CGROUP_DEVICE/CGROUP_SKB),
         // LSM, struct_ops, and the rest arrive with their attach surfaces in
         // Phase 5/6. Until then they are UNSUPPORTED prog types, and the errno
         // must match what Linux gives an unregistered type: `find_prog_type()`
@@ -710,6 +714,9 @@ fn prog_test_run(attr_uptr: u64, size: usize) -> i64 {
     if prog.linux_prog_type() == Some(BPF_PROG_TYPE_XDP) {
         return prog_test_run_xdp(&prog, attr_uptr, size, &attr);
     }
+    if prog.linux_prog_type() == Some(BPF_PROG_TYPE_SOCKET_FILTER) {
+        return prog_test_run_skb(&prog, attr_uptr, size, &attr);
+    }
 
     // The context tuple. Linux's `ctx_in` is a program-type-specific struct;
     // for NARF's probe context it is the `[u64; 4]` the probe ABI already
@@ -772,6 +779,113 @@ fn prog_test_run(attr_uptr: u64, size: usize) -> i64 {
 /// the same pointer provenance as the live classifier path. NARF does not yet
 /// translate Linux's optional `xdp_md`, CPU selection, or batched test mode;
 /// accepting any of them partially would make the ABI look safer than it is.
+/// `bpf_prog_test_run_skb` for a `BPF_PROG_TYPE_SOCKET_FILTER` program:
+/// `data_in` (at least `ETH_HLEN`) becomes an skb on the caller's loopback
+/// device (`eth_type_trans`, so the protocol and packet type are the
+/// frame's), the program runs from the network header (`is_l2` is false
+/// for socket filters) `repeat` times, and `data_out` receives the frame
+/// with the Ethernet header zeroed (`memset(__skb_push(skb, hh_len), 0,
+/// hh_len)`). An IPv4 / IPv6 frame shorter than its fixed header is
+/// `EINVAL`. LINUX-GAP: NARF's socket filters have no `__sk_buff` to
+/// initialise, so `ctx_in` / `ctx_out` are `EINVAL`; the frame is one
+/// linear buffer (at most 64 KiB, `E2BIG` past it).
+fn prog_test_run_skb(prog: &BpfProg, attr_uptr: u64, size: usize, attr: &[u8; ATTR_BUF]) -> i64 {
+    /// `BPF_F_TEST_SKB_CHECKSUM_COMPLETE`: a socket filter cannot change
+    /// the packet, so the checksum comparison after the run always holds.
+    const BPF_F_TEST_SKB_CHECKSUM_COMPLETE: u32 = 1 << 2;
+    if size < T_DURATION + 4 {
+        return -EINVAL;
+    }
+    let data_size_in = u32_at(attr, T_DATA_SIZE_IN) as usize;
+    let data_size_out = u32_at(attr, T_DATA_SIZE_OUT) as usize;
+    let data_in = u64_at(attr, T_DATA_IN);
+    let data_out = u64_at(attr, T_DATA_OUT);
+    let repeat = u32_at(attr, T_REPEAT).max(1);
+    if u32_at(attr, T_FLAGS) & !BPF_F_TEST_SKB_CHECKSUM_COMPLETE != 0
+        || u32_at(attr, T_CPU) != 0
+        || u32_at(attr, T_BATCH_SIZE) != 0
+    {
+        return -EINVAL;
+    }
+    if data_in == 0 || data_size_in < ETH_HLEN {
+        return -EINVAL;
+    }
+    if u32_at(attr, T_CTX_SIZE_IN) != 0
+        || u32_at(attr, T_CTX_SIZE_OUT) != 0
+        || u64_at(attr, T_CTX_IN) != 0
+        || u64_at(attr, T_CTX_OUT) != 0
+        || (data_out == 0) != (data_size_out == 0)
+    {
+        return -EINVAL;
+    }
+    if data_size_in > MAX_XDP_TEST_DATA || repeat > MAX_XDP_TEST_REPEAT {
+        return -E2BIG;
+    }
+    // SAFETY: the helper validates the complete userspace range before
+    // allocation/copy.
+    let mut frame = match unsafe { copy_from_user_vec(data_in, data_size_in) } {
+        Ok(frame) => frame,
+        Err(e) => return -(e as i64),
+    };
+    // `eth_type_trans(skb, net->loopback_dev)`: the loopback device's
+    // address is all zeros and so is its broadcast address.
+    let protocol = narf_net::rx_core::eth_proto(&frame, 12);
+    let pkt_type = narf_net::raw_sock::eth_skb_pkt_type_for(
+        &frame,
+        [0; 6],
+        narf_net::raw_sock::ARPHRD_LOOPBACK,
+    );
+    let network = &frame[ETH_HLEN..];
+    match protocol {
+        0x0800 if network.len() < 20 => return -EINVAL,
+        0x86dd if network.len() < 40 => return -EINVAL,
+        _ => {}
+    }
+    let skb = narf_net::raw_sock::SkFilterSkb {
+        data: network,
+        protocol,
+        pkt_type,
+        ifindex: narf_net::iface::ifindex_of("lo").unwrap_or(1),
+    };
+    let start = narf_time::monotonic_ns();
+    let mut retval = 0u32;
+    for _ in 0..repeat {
+        let Some(r) = prog.run_socket_filter(&skb) else {
+            return -EAGAIN;
+        };
+        retval = r;
+    }
+    let duration = narf_time::monotonic_ns()
+        .saturating_sub(start)
+        .checked_div(u64::from(repeat))
+        .unwrap_or(0)
+        .min(u64::from(u32::MAX)) as u32;
+    frame[..ETH_HLEN].fill(0);
+    let copied = core::cmp::min(frame.len(), data_size_out);
+    if copied != 0 {
+        // SAFETY: `copy_to_user` validates the requested output prefix.
+        if let Err(e) = unsafe { copy_to_user(data_out, &frame[..copied]) } {
+            return -(e as i64);
+        }
+    }
+    let actual_size = frame.len() as u32;
+    for (off, bytes) in [
+        (T_DATA_SIZE_OUT, actual_size.to_le_bytes()),
+        (T_RETVAL, retval.to_le_bytes()),
+        (T_DURATION, duration.to_le_bytes()),
+    ] {
+        // SAFETY: every field is within the attr prefix required above.
+        if let Err(e) = unsafe { copy_to_user(attr_uptr + off as u64, &bytes) } {
+            return -(e as i64);
+        }
+    }
+    if data_size_out < frame.len() && data_out != 0 {
+        -ENOSPC
+    } else {
+        0
+    }
+}
+
 fn prog_test_run_xdp(prog: &BpfProg, attr_uptr: u64, size: usize, attr: &[u8; ATTR_BUF]) -> i64 {
     if size < T_DURATION + 4 {
         return -EINVAL;

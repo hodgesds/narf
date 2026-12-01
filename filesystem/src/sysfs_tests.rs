@@ -3029,3 +3029,23 @@ kernel_test_in!(
     "filesystem",
     smoke_sysfs_provider_shared_views_without_mount_reinit
 );
+
+/// `queues/rx-<n>/` stores report the errno the net stack's store did:
+/// `store_rps_map`'s `bitmap_parse` answers `-EOVERFLOW` for a chunk wider
+/// than 32 bits or a mask past `nr_cpumask_bits`, and
+/// `store_rps_dev_flow_table_cnt`'s `kstrtoul` `-ERANGE` for an overflowing
+/// count; neither may collapse into `-EINVAL`.
+fn smoke_sysfs_net_rx_queue_store_errno() -> TestResult {
+    use crate::FsError;
+    let map = crate::sysfs::net_rx_queue_errno;
+    if map(75) != FsError::Overflow
+        || map(34) != FsError::OutOfRange
+        || map(22) != FsError::InvalidData
+        || map(1) != FsError::OperationNotPermitted
+        || map(19) != FsError::NoDevice
+    {
+        return TestResult::Fail("a queues/rx-* store errno was not passed through");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_sysfs_net_rx_queue_store_errno);

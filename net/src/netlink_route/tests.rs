@@ -1671,3 +1671,200 @@ narf_kernel_test::kernel_test_in!(
     "net/netlink_route",
     delegated_admin_can_add_and_delete_ipv4_neighbor
 );
+
+/// `rtnl_newlink_create`: `dev->ifindex = ifm->ifi_index` reaches
+/// `register_netdevice` → `dev_index_reserve` (a second device asking for an
+/// index in use: the request's device lookup finds it first, -EEXIST under
+/// NLM_F_EXCL; an index used elsewhere: -EBUSY). A NETDEV_REGISTER
+/// notifier's errno fails the registration and the device goes again
+/// (`unregister_netdevice_queue`).
+fn newlink_requested_ifindex_and_register_veto() -> narf_kernel_test::TestResult {
+    use crate::netdev_notifier as nn;
+    fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+        Ok(())
+    }
+    fn veto(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
+        if event == nn::NETDEV_REGISTER && info.dev.name == "rtnl-veto0" {
+            nn::notifier_from_errno(-95)
+        } else {
+            nn::NOTIFY_DONE
+        }
+    }
+    static NB: nn::NotifierBlock = nn::NotifierBlock {
+        notifier_call: veto,
+        priority: 0,
+    };
+    let real = "rtnl-idx-real0";
+    crate::iface::register(real, [0x02, 0, 0, 0, 0x49, 1], discard);
+    let real_ifindex = crate::iface::ifindex_of(real).unwrap_or(0);
+    let want = 0x6a00_0000 + real_ifindex;
+    let newlink = |ifindex: u32, name: &str, vid: u16| -> i32 {
+        let mut body = vec![0u8, 0];
+        body.extend_from_slice(&0u16.to_ne_bytes());
+        body.extend_from_slice(&(ifindex as i32).to_ne_bytes());
+        body.extend_from_slice(&0u32.to_ne_bytes());
+        body.extend_from_slice(&0u32.to_ne_bytes());
+        let mut n = Vec::from(name.as_bytes());
+        n.push(0);
+        push_rtattr(&mut body, IFLA_IFNAME, &n);
+        push_rtattr(&mut body, IFLA_LINK, &real_ifindex.to_ne_bytes());
+        let mut data = Vec::new();
+        push_rtattr(&mut data, 1, &vid.to_ne_bytes());
+        let mut info = Vec::new();
+        push_rtattr(&mut info, link_ops::IFLA_INFO_KIND, b"vlan\0");
+        push_rtattr(&mut info, link_ops::IFLA_INFO_DATA, &data);
+        push_rtattr(&mut body, IFLA_LINKINFO, &info);
+        let request = frame_message(
+            RTM_NEWLINK,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+            7,
+            0,
+            &body,
+        );
+        let options = ReplyOptions {
+            net_admin: true,
+            ..ReplyOptions::default()
+        };
+        let replies = build_replies_with_options(&request, None, options).unwrap_or_default();
+        replies
+            .first()
+            .and_then(|r| r.get(NLMSG_HDRLEN..NLMSG_HDRLEN + 4))
+            .map_or(i32::MIN, |e| i32::from_ne_bytes(e.try_into().unwrap()))
+    };
+    let result = (|| {
+        if newlink(want, "rtnl-idx-v5", 5) != 0
+            || crate::iface::ifindex_of("rtnl-idx-v5") != Some(want)
+        {
+            return Err("RTM_NEWLINK create ignored the requested ifi_index");
+        }
+        if newlink(want, "rtnl-idx-v6", 6) != -EEXIST
+            || crate::iface::lookup("rtnl-idx-v6").is_some()
+        {
+            return Err("a second device for an index in use not -EEXIST");
+        }
+        if crate::iface::try_register("rtnl-idx-dup0", [0x02, 0, 0, 0, 0x49, 2], discard, want)
+            != Err(16)
+            || crate::iface::lookup("rtnl-idx-dup0").is_some()
+        {
+            return Err("a registration asking for a used index not -EBUSY");
+        }
+        nn::register_netdevice_notifier(&NB).map_err(|_| "register notifier")?;
+        let vetoed = crate::iface::try_register("rtnl-veto0", [0x02, 0, 0, 0, 0x49, 3], discard, 0);
+        let _ = nn::unregister_netdevice_notifier(&NB);
+        if vetoed != Err(95) || crate::iface::lookup("rtnl-veto0").is_some() {
+            return Err("a NETDEV_REGISTER veto did not fail the registration");
+        }
+        Ok(())
+    })();
+    if let Some(del) = link_ops::rtnl_link_ops_get("vlan").and_then(|o| o.dellink) {
+        let _ = del("rtnl-idx-v5");
+        let _ = del("rtnl-idx-v6");
+    }
+    crate::iface::unregister(real);
+    match result {
+        Ok(()) => narf_kernel_test::TestResult::Pass,
+        Err(e) => narf_kernel_test::TestResult::Fail(e),
+    }
+}
+narf_kernel_test::kernel_test_in!(
+    "net/netlink_route",
+    newlink_requested_ifindex_and_register_veto
+);
+
+/// Link multicasts are built from the device (`rtmsg_ifinfo`): a device
+/// created from its kind's `"vlan%d"` pattern is reported under the name
+/// and ifindex it got (`register_netdevice`), a change shows the new state,
+/// and `RTM_DELLINK` the deleted device, closed
+/// (`unregister_netdevice_many_notify`).
+fn link_notifications_carry_the_device_ifinfo() -> narf_kernel_test::TestResult {
+    fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+        Ok(())
+    }
+    let real = "rtnl-ntf-real0";
+    crate::iface::register(real, [0x02, 0, 0, 0, 0x4e, 1], discard);
+    let real_ifindex = crate::iface::ifindex_of(real).unwrap_or(0);
+    let options = ReplyOptions {
+        net_admin: true,
+        ..ReplyOptions::default()
+    };
+    let ifinfo = |ifindex: u32, flags: u32, change: u32| {
+        let mut body = vec![0u8, 0];
+        body.extend_from_slice(&0u16.to_ne_bytes());
+        body.extend_from_slice(&(ifindex as i32).to_ne_bytes());
+        body.extend_from_slice(&flags.to_ne_bytes());
+        body.extend_from_slice(&change.to_ne_bytes());
+        body
+    };
+    let send = |msg_type: u16, flags: u16, body: &[u8]| {
+        let request = frame_message(msg_type, NLM_F_REQUEST | NLM_F_ACK | flags, 3, 0, body);
+        build_replies_and_notifications_in(0, &request, None, options).unwrap_or_default()
+    };
+    let index_of = |m: &[u8]| i32::from_ne_bytes(m[20..24].try_into().unwrap()) as u32;
+    let mut created = None;
+    let result = (|| {
+        let mut body = ifinfo(0, 0, 0);
+        push_rtattr(&mut body, IFLA_LINK, &real_ifindex.to_ne_bytes());
+        let mut data = Vec::new();
+        push_rtattr(&mut data, 1, &9u16.to_ne_bytes());
+        let mut info = Vec::new();
+        push_rtattr(&mut info, link_ops::IFLA_INFO_KIND, b"vlan\0");
+        push_rtattr(&mut info, link_ops::IFLA_INFO_DATA, &data);
+        push_rtattr(&mut body, IFLA_LINKINFO, &info);
+        let (_, notes) = send(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &body);
+        let [(group, note)] = notes.as_slice() else {
+            return Err("create: not one notification");
+        };
+        let name = find_rtattr(note, 16, IFLA_IFNAME)
+            .and_then(|n| {
+                alloc::string::String::from_utf8(n.split(|b| *b == 0).next()?.to_vec()).ok()
+            })
+            .ok_or("create: no IFLA_IFNAME")?;
+        created = Some(name.clone());
+        let ifindex = crate::iface::ifindex_of(&name).ok_or("create: device")?;
+        if *group != 1
+            || parse_hdr(note).map(|h| h.msg_type) != Some(RTM_NEWLINK)
+            || !name.starts_with("vlan")
+            || index_of(note) != ifindex
+        {
+            return Err("create notification not the new device's ifinfo");
+        }
+        let mut body = ifinfo(ifindex, 0, 0);
+        push_rtattr(&mut body, IFLA_MTU, &1400u32.to_ne_bytes());
+        let (_, notes) = send(RTM_SETLINK, 0, &body);
+        if notes.len() != 1
+            || find_rtattr(&notes[0].1, 16, IFLA_MTU) != Some(1400u32.to_ne_bytes().to_vec())
+        {
+            return Err("change notification not the device's new state");
+        }
+        let (_, notes) = send(RTM_DELLINK, 0, &ifinfo(ifindex, 0, 0));
+        let [(_, note)] = notes.as_slice() else {
+            return Err("delete: not one notification");
+        };
+        let flags = u32::from_ne_bytes(note[24..28].try_into().unwrap());
+        if parse_hdr(note).map(|h| h.msg_type) != Some(RTM_DELLINK)
+            || index_of(note) != ifindex
+            || find_rtattr(note, 16, IFLA_IFNAME).as_deref()
+                != Some(&[name.as_bytes(), &[0]].concat()[..])
+            || flags & IFF_UP != 0
+            || crate::iface::lookup(&name).is_some()
+        {
+            return Err("RTM_DELLINK not the deleted device's ifinfo");
+        }
+        created = None;
+        Ok(())
+    })();
+    if let Some(name) = created {
+        if let Some(del) = link_ops::rtnl_link_ops_get("vlan").and_then(|o| o.dellink) {
+            let _ = del(&name);
+        }
+    }
+    crate::iface::unregister(real);
+    match result {
+        Ok(()) => narf_kernel_test::TestResult::Pass,
+        Err(e) => narf_kernel_test::TestResult::Fail(e),
+    }
+}
+narf_kernel_test::kernel_test_in!(
+    "net/netlink_route",
+    link_notifications_carry_the_device_ifinfo
+);

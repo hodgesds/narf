@@ -875,10 +875,18 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
     }
     let links = core::mem::take(&mut d.links);
     for link in &links {
-        // `link_master_filtered`: no NARF device has a master, so only the
-        // "no master" selector (-1) matches.
-        if master_idx != 0 && master_idx != -1 {
-            continue;
+        // `link_master_filtered`: -1 selects devices without a master,
+        // another index the devices whose master it is.
+        if master_idx != 0 {
+            let master = crate::netdev_adj::netdev_master_upper_dev_get(link.ifindex);
+            let filtered = if master_idx == -1 {
+                master.is_some()
+            } else {
+                master != Some(master_idx as u32)
+            };
+            if filtered {
+                continue;
+            }
         }
         // `link_kind_filtered`.
         if kind_ops.is_some_and(|kind| link.kind != Some(kind)) {
