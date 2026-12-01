@@ -115,6 +115,21 @@ and with autoneg on and SPEED / DUPLEX / LANES but no OURS it advertises exactly
 the supported modes matching them (`ethnl_auto_linkmodes` over Linux's
 `link_mode_params`). LANES is not passed to `set_link_ksettings`.
 
+Change notifications follow `ethtool_notify` (`ethnl_default_notify`): the
+family has the "monitor" multicast group (`ETHNL_MCGRP_MONITOR`, NARF group
+50), and `ethtool::ethtool_notify(name, cmd)` sends `cmd`
+(`ETHTOOL_MSG_{LINKINFO,LINKMODES,DEBUG,WOL,FEATURES,PRIVFLAGS,RINGS,CHANNELS,
+COALESCE,PAUSE,EEE,MM}_NTF` = 3, 5, 8, 10, 13, 15, 17, 19, 21, 23, 25, 43)
+with the matching GET reply's attributes (device header, compact bitsets) to
+it in the device's namespace. A netlink set that changed something notifies
+its `set_ntf_cmd` (COALESCE_SET and MM_SET now also skip the driver when
+nothing changes, `!mod`); `ethtool::dev_ethtool` — the `SIOCETHTOOL` entry —
+notifies as `net/ethtool/ioctl.c` does (SSET / SLINKSETTINGS: LINKINFO +
+LINKMODES; SWOL and SCHANNELS only when they change something; SMSGLVL,
+SCOALESCE, SRINGPARAM, SPAUSEPARAM, SPFLAGS, SEEE); NETDEV_FEAT_CHANGE sends
+FEATURES_NTF (`ethnl_netdev_event`). Not sent: RSS_NTF and the
+PLCA / module / cable-test / PSE notifications (no NARF GET for them).
+
 Generic Netlink supports string sets, link information/modes/state, debug, WOL,
 features, private flags, rings, channels, coalescing, pause, EEE and timestamp
 information, plus MAC Merge (Linux command IDs 42/43, reply 42). Compact and

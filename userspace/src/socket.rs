@@ -2520,7 +2520,7 @@ impl SocketFile {
                 // SAFETY: codec bounds every variable-length request to 64 KiB.
                 unsafe { crate::handlers::copy_from_user(&mut request, data) }
                     .map_err(|_| FsError::BadAddress)?;
-                let result = narf_net::ethtool::execute_with_result(name, &mut request)
+                let result = narf_net::ethtool::dev_ethtool(name, &mut request)
                     .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?;
                 // SAFETY: output occupies the same bounded user buffer.
                 unsafe { crate::handlers::copy_to_user(data, &request) }
