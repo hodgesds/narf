@@ -1466,10 +1466,11 @@ where
 
 /// `platform_get_ethdev_address` → `eth_platform_get_mac_address`: the
 /// MAC of the function's Devicetree node (`pdev->dev.of_node`, found as
-/// Linux's `pci_set_of_node` does). `None` without a DTB (x86_64), a
-/// node or a usable property; the nvmem `mac-address` cell
-/// (`of_get_mac_address_nvmem`) is not looked up (no NVMEM provider for
-/// it), and `arch_get_platform_mac_address` is NULL on x86_64 / arm64.
+/// Linux's `pci_set_of_node` does): `of_get_mac_address`'s properties, then
+/// the node's `mac-address` NVMEM cell (`of_get_mac_address_nvmem`,
+/// `narf_bus::of_net`). `None` without a DTB (x86_64), a node, a usable
+/// property or a readable cell; `arch_get_platform_mac_address` is NULL on
+/// x86_64 / arm64.
 pub fn platform_get_ethdev_address(nic: &AqNic) -> Option<[u8; 6]> {
     const MAX_DTB_SIZE: usize = 2 * 1024 * 1024;
     let p = nic.pdev.as_ref()?;
@@ -1484,7 +1485,8 @@ pub fn platform_get_ethdev_address(nic: &AqNic) -> Option<[u8; 6]> {
     let blob = unsafe { narf_firmware_fdt::discover(phys.raw() as usize, MAX_DTB_SIZE) }?;
     let mut mac = None;
     narf_firmware_fdt::for_pci_function(blob, addr.segment, &devfns, |_, props, _| {
-        mac = of_get_mac_address(props);
+        mac = of_get_mac_address(props)
+            .or_else(|| narf_bus::of_net::of_get_mac_address_nvmem(blob, props).ok());
     });
     mac
 }

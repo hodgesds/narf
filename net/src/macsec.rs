@@ -206,12 +206,17 @@ pub struct MacsecKeyId {
 struct SaState {
     next_pn: IrqSafeSpinLock<u64>,
     active: AtomicBool,
+    /// The SA object's identity ([`RxSa::object_id`]), never reused.
+    id: u64,
 }
+/// Identities handed to SA objects (0 is never one).
+static NEXT_SA_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 impl SaState {
     fn new(next_pn: u64) -> Arc<Self> {
         Arc::new(Self {
             next_pn: IrqSafeSpinLock::new(next_pn),
             active: AtomicBool::new(false),
+            id: NEXT_SA_ID.fetch_add(1, Ordering::Relaxed),
         })
     }
 }
@@ -306,6 +311,13 @@ macro_rules! sa_common {
             /// Both values are the same SA (Linux pointer equality).
             pub fn same_sa(&self, other: &Self) -> bool {
                 Arc::ptr_eq(&self.state, &other.state)
+            }
+            /// The SA object's identity: equal for clones of one SA, never
+            /// equal for two SAs (also an SA deleted and re-added at the
+            /// same AN), and never 0. What crosses a C ABI in place of the
+            /// pointer [`Self::same_sa`] compares.
+            pub fn object_id(&self) -> u64 {
+                self.state.id
             }
         }
     };

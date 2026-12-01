@@ -74,10 +74,12 @@
 //! KOBJ_ADD uevent once its attributes exist, a KOBJ_REMOVE before it
 //! goes (`SUBSYSTEM=hwmon`, `DEVPATH=/class/hwmon/hwmon<N>`).
 //!
-//! Within each device, labels are numbered starting at 1:
+//! Within each device, channels are numbered as Linux's
+//! `hwmon_attr_base` does: `in` (and `intrusion`) from 0, every other
+//! type from 1:
 //! - temperature labels → `temp1_*`, `temp2_*`, ...
 //! - fan labels         → `fan1_*`, `fan2_*`, ...
-//! - voltage labels     → `in1_*`, `in2_*`, ...
+//! - voltage labels     → `in0_*`, `in1_*`, ...
 //!
 //! ## String interning
 //!
@@ -155,6 +157,15 @@ fn classify_label(dev: &dyn HwmonDevice, label: &str) -> Option<LabelKind> {
     None
 }
 
+/// The device's temperature channels in `temp<n>` order: channel `j` is
+/// `temp<j+1>` (the thermal-zone sensor index of `hwmon_thermal_add_sensor`).
+pub(crate) fn temp_labels(dev: &dyn HwmonDevice) -> alloc::vec::Vec<&str> {
+    dev.list_labels()
+        .into_iter()
+        .filter(|l| classify_label(dev, l) == Some(LabelKind::Temp))
+        .collect()
+}
+
 // ── Attr name interning ───────────────────────────────────────────────
 
 /// Strings already interned (attribute names and labels are few and
@@ -205,6 +216,14 @@ pub(crate) fn publish_device(id: HwmonId, dev: Arc<dyn HwmonDevice + Send + Sync
     populate_one_device(class_register("hwmon"), id.0 as usize, dev);
 }
 
+/// The published `hwmon<id>` node, if the bridge made one.
+pub(crate) fn device_kobject(id: HwmonId) -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+    narf_filesystem::sysfs::sysfs_root()
+        .get_child("class")?
+        .get_child("hwmon")?
+        .get_child(&format!("hwmon{}", id.0))
+}
+
 /// Linux `hwmon_device_unregister` → `device_unregister` → `device_del`:
 /// the KOBJ_REMOVE uevent, then the `hwmon<id>` node goes (its attribute
 /// closures, and with them the device references they hold, go with it).
@@ -242,7 +261,8 @@ fn populate_one_device(
     let labels = dev.list_labels();
     let mut temp_idx: u32 = 1;
     let mut fan_idx: u32 = 1;
-    let mut in_idx: u32 = 1;
+    // `hwmon_attr_base(hwmon_in)` is 0.
+    let mut in_idx: u32 = 0;
 
     for label in labels {
         let kind = match classify_label(dev.as_ref(), label) {

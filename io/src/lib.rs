@@ -150,6 +150,34 @@ pub fn unregister<R: narf_capabilities::Rights>(cap: Cap<DmaBuffer, R>) {
     unregister_by_index(cap.slot().index);
 }
 
+/// Take a registered buffer back out of the registry, owned, when nothing
+/// else holds it (no in-flight [`resolve`] `Arc`): its slot is cleared and
+/// its index released — every cap to it fails `check_live` — and the
+/// buffer comes back unregistered. `None` (nothing changed) for a revoked
+/// cap, an empty slot or a buffer in use.
+pub fn unregister_take<R: narf_capabilities::Rights>(cap: Cap<DmaBuffer, R>) -> Option<DmaBuffer> {
+    cap.check_live().ok()?;
+    let index = cap.slot().index;
+    let arc = {
+        let mut r = REGISTRY.lock();
+        let slot = r.get_mut(index as usize)?;
+        match slot {
+            Some(Registered::Buffer(b)) if Arc::strong_count(b) == 1 => {}
+            _ => return None,
+        }
+        match slot.take() {
+            Some(Registered::Buffer(b)) => b,
+            _ => return None,
+        }
+    };
+    let _ = narf_capabilities::object_table::release(index);
+    // The registry held the only strong reference (checked under its lock,
+    // which every `resolve` takes).
+    let mut buf = Arc::try_unwrap(arc).ok()?;
+    buf.slot_index = None;
+    Some(buf)
+}
+
 /// Index-keyed counterpart to `unregister`. Used by the driver
 /// framework's reclaim path to drop a `Cap<DmaBuffer, _>`'s backing
 /// without the framework having to round-trip through the typed cap.

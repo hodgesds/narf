@@ -13,13 +13,15 @@
 //!   `_set_offloads`, the stack's configuration);
 //! - queue counts, RSS and per-queue affinity: pushed by the module
 //!   ([`set_queue_info`], [`set_rss`], [`set_queue_affinity`]);
-//! - frames: the module pushes each ring consumer's copy ([`ring_rx`]) into
+//! - frames: the module pushes each ring consumer's copy ([`ring_rx`], or
+//!   [`ring_rx_dma`] handing over the coherent buffer it copied into, so
+//!   the mirror is copied once, as built in) into
 //!   the aggregate ring (`Interface::rx_ring`) or, once a consumer took it,
 //!   its queue's own ring (`Interface::rx_queue_ring`, Linux's per-vector
 //!   NAPI delivery tagged by `skb_record_rx_queue`). Which rings consumers
-//!   took is [`attach_state`]; the module samples it on its poller pass and
-//!   attaches its driver's rings then, so a consumer's first frames arrive
-//!   within a poller period of the take. The IPC TX ring
+//!   took is [`attach_state`]; the module asks at the start of every
+//!   receive pass (and on its poller pass) and attaches its driver's rings
+//!   then, so the first frame received after a take reaches the consumer. The IPC TX ring
 //!   (`Interface::tx_ring`) is drained by a kernel task into the module's
 //!   owned-frame path ([`crate::kabi_data::XMIT_OWNED`]), as built-in
 //!   Atlantic's TX pump hands its frames to `aq_ndev_start_xmit`.
@@ -358,6 +360,60 @@ pub fn ring_rx(
             ENOBUFS
         }
         None => ENODEV,
+    }
+}
+
+/// [`ring_rx`] without the copy: the module's coherent buffer `dma` of DMA
+/// device `dma_dev` (its `narf_dma_alloc_mapped` handle) becomes the
+/// consumer's frame, payload `offset..offset + len`, and leaves the
+/// module. `0` and `-ENOBUFS` (a full ring drops the frame) took the
+/// buffer; `-EBUSY` (no such buffer, one too short for the window, or one
+/// in use), `-ENOENT` (ring not taken) and `-ENODEV` left it the module's.
+#[allow(clippy::too_many_arguments)]
+pub fn ring_rx_dma(
+    owner: u64,
+    dev: u64,
+    ifindex: u32,
+    ring: u32,
+    dma_dev: u64,
+    dma: u64,
+    offset: u32,
+    len: u32,
+    queue: u16,
+    meta: narf_net::RxMeta,
+) -> i32 {
+    let s = match state(owner, dev, ifindex) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let qring = if ring == RING_ALL {
+        None
+    } else {
+        match s.queues.get(ring as usize).and_then(OnceLock::get) {
+            Some(r) => Some(r),
+            None => return ENOENT,
+        }
+    };
+    let end = offset as usize + len as usize;
+    let Some(buf) = narf_bus::driver_match::module_dma_take(owner, dma_dev, dma, end) else {
+        return EBUSY;
+    };
+    let mut frame = Frame::with_offset_on_queue(buf, offset, len, queue);
+    frame.set_rx_meta(meta);
+    let sent = match qring {
+        Some(r) => r.prod.lock().as_mut().map(|p| p.try_send(frame).is_ok()),
+        None => s.rx_prod.lock().as_mut().map(|p| p.try_send(frame).is_ok()),
+    };
+    match sent {
+        Some(true) => {
+            s.pushed.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        // Taken either way: the frame (and its buffer) is dropped.
+        _ => {
+            s.overruns.fetch_add(1, Ordering::Relaxed);
+            ENOBUFS
+        }
     }
 }
 

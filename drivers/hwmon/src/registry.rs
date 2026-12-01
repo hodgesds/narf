@@ -81,6 +81,8 @@ pub fn register_device(dev: Arc<dyn crate::HwmonDevice + Send + Sync>) -> HwmonI
     if BRIDGE_READY.load(Ordering::SeqCst) {
         crate::sysfs_bridge::publish_device(id, dev.clone());
     }
+    // `HWMON_C_REGISTER_TZ`: Devicetree thermal zones for its channels.
+    crate::thermal_of::hwmon_thermal_register_sensors(id, &dev);
     // The thermal hand-off for devices registered after Stage::Late.
     crate::cooling::device_registered(id, &dev);
     id
@@ -114,6 +116,7 @@ pub fn unregister_device(id: HwmonId) -> bool {
         return false;
     }
     REGISTRY.lock().retain(|(i, _)| *i != Some(id));
+    crate::thermal_of::device_unregistered(id);
     crate::cooling::device_unregistered(id);
     if BRIDGE_READY.load(Ordering::SeqCst) {
         crate::sysfs_bridge::unpublish_device(id);
@@ -141,6 +144,15 @@ pub fn sensors() -> Vec<RegisteredSensor> {
             bus_loc: s.bus_loc,
         })
         .collect()
+}
+
+/// The live device registered under `id`.
+pub fn device(id: HwmonId) -> Option<Device> {
+    DEVICE_REGISTRY
+        .lock()
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, d)| d.clone())
 }
 
 /// Returns clones of all live device Arcs, in registration order.
@@ -177,5 +189,6 @@ pub fn __reset_devices_for_test() {
     REGISTRY.lock().clear();
     DEVICE_REGISTRY.lock().clear();
     BRIDGE_READY.store(false, Ordering::SeqCst);
+    crate::thermal_of::__reset_for_test();
     crate::cooling::reset();
 }

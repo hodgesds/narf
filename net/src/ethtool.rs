@@ -92,6 +92,12 @@ pub fn request_size(header: &[u8]) -> nic::Result<usize> {
             let indir = get(header, 8);
             let key = get(header, 12);
             if (indir != u32::MAX && indir as usize > RSS_INDIR_MAX) || key as usize > RSS_KEY_MAX {
+                // `ethtool_get_rxfh` reads only the header and fails a size
+                // no device has (-EINVAL) after writing the device's sizes
+                // back: the get moves just the header.
+                if cmd == 0x46 {
+                    return Ok(base);
+                }
                 return Err(22);
             }
             (if indir == u32::MAX {
@@ -169,6 +175,13 @@ pub fn execute(name: &str, b: &mut [u8]) -> nic::Result<()> {
 /// `ethtool_set_channels` return early, without one, for a request that
 /// changes nothing; features changes notify through NETDEV_FEAT_CHANGE.
 pub fn dev_ethtool(name: &str, b: &mut [u8]) -> nic::Result<u32> {
+    dev_ethtool_ioctl(name, b).map_err(|(e, _)| e)
+}
+
+/// [`dev_ethtool`] for the `SIOCETHTOOL` path: a failure also carries the
+/// prefix of `b` the Linux handler had already copied out
+/// ([`execute_ioctl`]), which the ioctl writes back before the error.
+pub fn dev_ethtool_ioctl(name: &str, b: &mut [u8]) -> Result<u32, (i32, usize)> {
     let cmd = if b.len() >= 4 { get(b, 0) } else { 0 };
     let unchanged = match cmd {
         // `wol.wolopts == cur_wol.wolopts && !memcmp(sopass)`.
@@ -187,7 +200,7 @@ pub fn dev_ethtool(name: &str, b: &mut [u8]) -> nic::Result<u32> {
         }
         _ => false,
     };
-    let result = execute_with_result(name, b)?;
+    let result = execute_ioctl(name, b)?;
     if !unchanged {
         for ntf in genl::ioctl_notifications(cmd) {
             genl::ethtool_notify(name, *ntf);
@@ -198,6 +211,23 @@ pub fn dev_ethtool(name: &str, b: &mut [u8]) -> nic::Result<u32> {
 
 /// Linux SFEATURES returns a nonnegative status bitmap, not just zero.
 pub fn execute_with_result(name: &str, b: &mut [u8]) -> nic::Result<u32> {
+    execute_inner(name, b, &core::cell::Cell::new(0))
+}
+
+/// `dev_ethtool` for the `SIOCETHTOOL` path: [`execute_with_result`], and
+/// with a failure the length of the prefix of `b` the Linux handler had
+/// already copied back to the caller when it failed (0: nothing), which
+/// the ioctl path writes out before returning the error.
+/// `ethtool_get_rxfh` copies `struct ethtool_rxfh` with the device's
+/// `indir_size` / `key_size` before its size check (-EINVAL), and
+/// `ethtool_get_rxfh_indir` the `size` word before its short-table
+/// -EINVAL, so `ethtool -x` learns the sizes from the failed call.
+pub fn execute_ioctl(name: &str, b: &mut [u8]) -> Result<u32, (i32, usize)> {
+    let copied = core::cell::Cell::new(0);
+    execute_inner(name, b, &copied).map_err(|e| (e, copied.get().min(b.len())))
+}
+
+fn execute_inner(name: &str, b: &mut [u8], copied: &core::cell::Cell<usize>) -> nic::Result<u32> {
     if request_size(b)? != b.len() {
         return Err(22);
     }
@@ -243,7 +273,7 @@ pub fn execute_with_result(name: &str, b: &mut [u8]) -> nic::Result<u32> {
         }
         _ => {}
     }
-    execute_device(name, b).map(|_| 0)
+    execute_device(name, b, copied).map(|_| 0)
 }
 
 fn strings(name: Option<&str>, id: u32) -> nic::Result<alloc::vec::Vec<alloc::string::String>> {
@@ -270,7 +300,7 @@ fn strings(name: Option<&str>, id: u32) -> nic::Result<alloc::vec::Vec<alloc::st
     })
 }
 
-fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
+fn execute_device(name: &str, b: &mut [u8], copied: &core::cell::Cell<usize>) -> nic::Result<()> {
     let size = request_size(b)?;
     if b.len() != size {
         return Err(22);
@@ -670,6 +700,8 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                     return Err(95);
                 }
                 put(b, 4, table as u32);
+                // `copy_to_user` of the size word, before the size check.
+                copied.set(8);
                 if user_size < table {
                     return if user_size == 0 { Ok(()) } else { Err(22) };
                 }
@@ -700,6 +732,10 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 let key = s.rss.key.len();
                 put(b, 8, table as u32);
                 put(b, 12, key as u32);
+                // `copy_to_user(useraddr, &rxfh, sizeof(rxfh))` with the
+                // device sizes, before the size check: a failed call
+                // still reports them.
+                copied.set(24);
                 if (n != 0 && n as usize != table) || (k != 0 && k as usize != key) {
                     return Err(22);
                 }
@@ -808,30 +844,11 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
                 advertising: u128::from(get(b, 8)),
                 lp_advertising: u128::from(get(b, 32)),
                 legacy: true,
+                lanes: 0,
             })
         }
-        0x4d => {
-            // `ethtool_set_link_ksettings`: the mask word count must be
-            // `__ETHTOOL_LINK_MODE_MASK_NU32`, and master-slave cfg /
-            // state must be 0.
-            if b[15] as i8 != nic::ETHTOOL_LINK_MODE_MASK_NU32 as i8 || b[17] != 0 || b[18] != 0 {
-                return Err(22);
-            }
-            driver.set_link_ksettings(&nic::LinkKsettingsSet {
-                speed: get(b, 4),
-                duplex: b[8],
-                port: b[9],
-                phy_address: b[10],
-                autoneg: b[11],
-                mdio_support: b[12],
-                eth_tp_mdix: b[13],
-                eth_tp_mdix_ctrl: b[14],
-                supported: link_mask_get(b, LINK_SUPPORTED_AT),
-                advertising: link_mask_get(b, LINK_ADVERTISING_AT),
-                lp_advertising: link_mask_get(b, LINK_LP_ADVERTISING_AT),
-                legacy: false,
-            })
-        }
+        // `ethtool_set_link_ksettings`: the ioctl struct has no lanes.
+        0x4d => set_link_ksettings(driver, b, 0),
         0x06 => {
             // `ethtool_set_wol`: `get_wol` first (and only it); a mode
             // outside `supported` is -EINVAL; options and password equal
@@ -870,10 +887,12 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
             driver.set_ringparam(ring)
         }
         0x3d => {
-            // `ethtool_set_channels`: `get_channels` (-EOPNOTSUPP
-            // without); unchanged counts return 0; counts above the
-            // maxima or no RX / TX channel are -EINVAL; then
-            // `ethtool_check_max_channel`; then `set_channels`.
+            // `ethtool_set_channels` (and `ethnl_set_channels`, which
+            // reaches here): `get_channels` (-EOPNOTSUPP without);
+            // unchanged counts return 0; counts above the maxima or no
+            // RX / TX channel are -EINVAL; then `ethtool_check_max_channel`;
+            // then a queue being disabled that AF_XDP holds is -EINVAL;
+            // then `set_channels`.
             let curr = driver.channels()?;
             let ch = nic::Channels {
                 rx_count: get(b, 20),
@@ -900,6 +919,22 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
                 return Err(22);
             }
             ethtool_check_max_channel(name, driver, &ch)?;
+            // Disabling channels: no queue the new counts drop may be
+            // busy (`netdev_queue_busy`, RX then TX).
+            let busy = |from: u32, to: u32, kind: QueueType| {
+                (u64::from(from)..u64::from(to)).any(|i| netdev_queue_busy(name, i as u32, kind))
+            };
+            if busy(
+                ch.combined_count.saturating_add(ch.rx_count),
+                curr.combined_count.saturating_add(curr.rx_count),
+                QueueType::Rx,
+            ) || busy(
+                ch.combined_count.saturating_add(ch.tx_count),
+                curr.combined_count.saturating_add(curr.tx_count),
+                QueueType::Tx,
+            ) {
+                return Err(22);
+            }
             // The driver's `netif_set_real_num_rx_queues` after the change.
             let old_rx = crate::rps::real_num_rx_queues(name);
             driver.set_channels(ch)?;
@@ -1017,6 +1052,68 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
         }
         _ => Err(95),
     }
+}
+
+/// `ethtool_set_link_ksettings`'s checks and call for the GLINKSETTINGS
+/// layout in `b` (base + three `__ETHTOOL_LINK_MODE_MASK_NU32` masks): the
+/// mask word count must be `__ETHTOOL_LINK_MODE_MASK_NU32`, and
+/// master-slave cfg / state must be 0. `lanes` is `ksettings->lanes`: 0
+/// from the ioctl, the netlink request's from LINKMODES_SET.
+fn set_link_ksettings(driver: &dyn nic::NicControl, b: &[u8], lanes: u32) -> nic::Result<()> {
+    if b[15] as i8 != nic::ETHTOOL_LINK_MODE_MASK_NU32 as i8 || b[17] != 0 || b[18] != 0 {
+        return Err(22);
+    }
+    driver.set_link_ksettings(&nic::LinkKsettingsSet {
+        speed: get(b, 4),
+        duplex: b[8],
+        port: b[9],
+        phy_address: b[10],
+        autoneg: b[11],
+        mdio_support: b[12],
+        eth_tp_mdix: b[13],
+        eth_tp_mdix_ctrl: b[14],
+        supported: link_mask_get(b, LINK_SUPPORTED_AT),
+        advertising: link_mask_get(b, LINK_ADVERTISING_AT),
+        lp_advertising: link_mask_get(b, LINK_LP_ADVERTISING_AT),
+        legacy: false,
+        lanes,
+    })
+}
+
+/// Netlink LINKMODES' view of `ksettings->lanes`: the driver's reported
+/// lanes (0 without its own `link_ksettings`) and
+/// `cap_link_lanes_supported`.
+pub(crate) fn link_lanes(name: &str) -> nic::Result<(u32, bool)> {
+    nic::with_control(name, |d| {
+        Ok((
+            d.link_ksettings().map_or(0, |k| k.lanes),
+            d.cap_link_lanes_supported(),
+        ))
+    })
+}
+
+/// `ethnl_set_linkmodes` → `set_link_ksettings(dev, &ksettings)` for the
+/// updated GLINKSETTINGS layout `b`, carrying `ksettings->lanes`.
+pub(crate) fn set_link_ksettings_netlink(name: &str, b: &[u8], lanes: u32) -> nic::Result<()> {
+    nic::with_control(name, |d| set_link_ksettings(d, b, lanes))
+}
+
+/// Linux `enum netdev_queue_type`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueType {
+    Rx,
+    Tx,
+}
+
+/// Linux `netdev_queue_busy(dev, idx, type)` (`net/core/netdev_queues.c`):
+/// an AF_XDP socket's pool is registered at queue `idx`
+/// (`xsk_get_pool_from_qid`), for either type; an RX queue is also busy
+/// while leased (`netif_rxq_is_leased`) or bound to a memory provider
+/// (`netif_rxq_has_mp`), neither of which NARF has.
+fn netdev_queue_busy(name: &str, idx: u32, kind: QueueType) -> bool {
+    // The RX-only lease / memory-provider checks have nothing to find.
+    let _ = kind;
+    crate::bypass::classifier::xsk_queue_bound(name, idx)
 }
 
 /// Linux `ethtool_check_max_channel`: the new RX count

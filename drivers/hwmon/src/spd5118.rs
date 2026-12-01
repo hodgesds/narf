@@ -222,6 +222,10 @@ impl Spd5118 {
 }
 
 impl crate::HwmonDevice for Spd5118 {
+    /// `HWMON_CHANNEL_INFO(chip, HWMON_C_REGISTER_TZ ...)`.
+    fn register_tz(&self) -> bool {
+        true
+    }
     fn name(&self) -> &str {
         "spd5118"
     }

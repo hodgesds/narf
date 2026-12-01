@@ -2556,8 +2556,23 @@ impl SocketFile {
                 // SAFETY: codec bounds every variable-length request to 64 KiB.
                 unsafe { crate::handlers::copy_from_user(&mut request, data) }
                     .map_err(|_| FsError::BadAddress)?;
-                let result = narf_net::ethtool::dev_ethtool(name, &mut request)
-                    .map_err(|e| map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)))?;
+                let result = match narf_net::ethtool::dev_ethtool_ioctl(name, &mut request) {
+                    Ok(result) => result,
+                    Err((e, copied)) => {
+                        // `ethtool_get_rxfh` / `ethtool_get_rxfh_indir`
+                        // copy the sizes out before failing; a fault there
+                        // is their -EFAULT.
+                        // SAFETY: the prefix lies in the same bounded user
+                        // buffer the request was copied from.
+                        if copied != 0
+                            && unsafe { crate::handlers::copy_to_user(data, &request[..copied]) }
+                                .is_err()
+                        {
+                            return Err(FsError::BadAddress);
+                        }
+                        return Err(map_admin_ioctl_error(narf_net::AdminError::DeviceError(e)));
+                    }
+                };
                 // SAFETY: output occupies the same bounded user buffer.
                 unsafe { crate::handlers::copy_to_user(data, &request) }
                     .map_err(|_| FsError::BadAddress)?;

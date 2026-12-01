@@ -216,6 +216,10 @@ impl core::fmt::Display for DellSmm {
 }
 
 impl crate::HwmonDevice for DellSmm {
+    /// `HWMON_CHANNEL_INFO(chip, HWMON_C_REGISTER_TZ ...)`.
+    fn register_tz(&self) -> bool {
+        true
+    }
     fn name(&self) -> &str {
         "dell_smm"
     }

@@ -12,11 +12,17 @@
 //! - registration publishes the adapter, and every poller pass ([`poll`])
 //!   pushes the driver's queue counts, and periodically its RSS
 //!   configuration and per-queue affinity, when they changed;
-//! - a ring a consumer took in the kernel is attached on the next pass: the
-//!   driver's own accessor runs (`AqNetIf::rx_ring` / `rx_queue_ring`, so
-//!   its mirror decision is the built-in one), and the module ring it
-//!   returns is bridged — every frame the driver posts there is pushed to
-//!   the kernel ring at once (`narf_netif_ring_rx`), with its skb fields;
+//! - a ring a consumer took in the kernel is attached before the driver's
+//!   next receive pass decides what to mirror (its `rx_mirror_attached`
+//!   query, made outside the NIC lock at the start of every pass, asks the
+//!   kernel which rings were taken), and on the poller pass: the driver's
+//!   own accessor runs (`AqNetIf::rx_ring` / `rx_queue_ring`, so its mirror
+//!   decision is the built-in one), and the module ring it returns is
+//!   bridged — every frame the driver posts there is pushed to the kernel
+//!   ring at once (`narf_netif_ring_rx`), with its skb fields. The first
+//!   frame received after a take is mirrored, as built in (the kernel
+//!   adapter itself cannot call into the module: registry consumers hold
+//!   the registry lock);
 //! - the kernel drains the TX ring into the owned-frame path
 //!   (`super::data`), so nothing here sees it.
 
@@ -67,9 +73,67 @@ pub(crate) fn clear_rx_mirror_attached(name: &str) {
     MIRRORED.lock().retain(|n| *n != name);
 }
 
-/// `publish::rx_mirror_attached`.
+/// `publish::rx_mirror_attached`: what the kernel's consumers took is
+/// attached first ([`attach_taken`]), so the pass asking sees it.
 pub(crate) fn rx_mirror_attached(name: &str) -> bool {
+    attach_taken(name);
     MIRRORED.lock().contains(&name)
+}
+
+/// Attach the rings consumers took in the kernel since the last look, for
+/// the adapter of interface `name` (outside every driver lock).
+fn attach_taken(name: &str) {
+    let entry = RINGS
+        .lock()
+        .iter()
+        .find(|r| r.name == name)
+        .map(|r| (r.dev, r.ifindex, r.name, r.iface.clone(), r.all, r.queues));
+    let Some((dev, ifindex, name, iface, all, queues)) = entry else {
+        return;
+    };
+    let (now_all, now_queues) = attach(dev, ifindex, &*iface, all, queues);
+    if (now_all, now_queues) != (all, queues) {
+        mark_attached(dev, name, now_all, now_queues);
+    }
+}
+
+/// The kernel adapter's attach state against what is bridged: bridge the
+/// aggregate ring and each queue ring a consumer took since. Returns the
+/// bridged `(aggregate, queue bits)`.
+fn attach(dev: u64, ifindex: u32, iface: &dyn Interface, all: bool, queues: u64) -> (bool, u64) {
+    let (mut want_all, mut want_queues) = (0u32, 0u64);
+    // SAFETY: two live outputs.
+    let r =
+        unsafe { ffi::narf_netif_ring_attach_state(dev, ifindex, &mut want_all, &mut want_queues) };
+    let (mut now_all, mut now_queues) = (all, queues);
+    if r != 0 {
+        return (now_all, now_queues);
+    }
+    if want_all != 0 && !all && bridge(dev, ifindex, iface.rx_ring(), ffi::RING_ALL) {
+        now_all = true;
+    }
+    let fresh = want_queues & !queues;
+    for q in (0..64u16).filter(|q| fresh & (1u64 << q) != 0) {
+        if let Some(lock) = iface.rx_queue_ring(q) {
+            if bridge(dev, ifindex, lock, u32::from(q)) {
+                now_queues |= 1u64 << q;
+            }
+        }
+    }
+    (now_all, now_queues)
+}
+
+/// Record bridged rings (bits only accumulate: a pass and the poller may
+/// both attach).
+fn mark_attached(dev: u64, name: &str, all: bool, queues: u64) {
+    if let Some(e) = RINGS
+        .lock()
+        .iter_mut()
+        .find(|e| e.dev == dev && e.name == name)
+    {
+        e.all |= all;
+        e.queues |= queues;
+    }
 }
 
 /// `narf_netif_rx_meta`'s flat skb-field words for `meta`: VLAN, checksum,
@@ -169,32 +233,13 @@ pub(crate) fn poll(dev: u64) {
         if full {
             push_rss_affinity(dev, ifindex, &*iface, nrx);
         }
-        let (mut want_all, mut want_queues) = (0u32, 0u64);
-        // SAFETY: two live outputs.
-        let r = unsafe {
-            ffi::narf_netif_ring_attach_state(dev, ifindex, &mut want_all, &mut want_queues)
-        };
-        let (mut now_all, mut now_queues) = (all, queues);
-        if r == 0 {
-            if want_all != 0 && !all && bridge(dev, ifindex, iface.rx_ring(), ffi::RING_ALL) {
-                now_all = true;
-            }
-            let fresh = want_queues & !queues;
-            for q in (0..64u16).filter(|q| fresh & (1u64 << q) != 0) {
-                if let Some(lock) = iface.rx_queue_ring(q) {
-                    if bridge(dev, ifindex, lock, u32::from(q)) {
-                        now_queues |= 1u64 << q;
-                    }
-                }
-            }
-        }
+        let (now_all, now_queues) = attach(dev, ifindex, &*iface, all, queues);
+        mark_attached(dev, name, now_all, now_queues);
         if let Some(e) = RINGS
             .lock()
             .iter_mut()
             .find(|e| e.dev == dev && e.name == name)
         {
-            e.all = now_all;
-            e.queues = now_queues;
             e.counts = (nrx, ntx);
             e.since_info = if full { 0 } else { since + 1 };
         }
@@ -245,7 +290,30 @@ fn bridge(
     };
     cons.bridge(Box::new(move |frame: Frame| {
         let (vlan, csum, hash, hash_type, ts) = rx_meta_words(&frame.rx_meta());
-        let bytes = frame.payload();
+        let (queue, offset, len) = (u32::from(frame.queue()), frame.offset(), frame.len());
+        if len == 0 {
+            return Ok(());
+        }
+        // The driver's copy (`aq_ndev_rx_mirror`'s coherent buffer) becomes
+        // the consumer's frame: one copy, as built in.
+        let (buf, _) = frame.into_parts();
+        if let Some((dma_dev, dma)) = buf.module_handle() {
+            // SAFETY: plain values; the kernel validates both handles.
+            let r = unsafe {
+                ffi::narf_netif_ring_rx_dma(
+                    dev, ifindex, ring, dma_dev, dma, offset, len, queue, vlan, csum, hash,
+                    hash_type, ts,
+                )
+            };
+            if r == 0 || r == ffi::RING_RX_FULL {
+                // The kernel owns the buffer now.
+                core::mem::forget(buf);
+                return Ok(());
+            }
+        }
+        let s = buf.as_slice();
+        let start = (offset as usize).min(s.len());
+        let bytes = &s[start..(start + len as usize).min(s.len())];
         if !bytes.is_empty() {
             // SAFETY: `bytes` is live for the call; the kernel copies it.
             let _ = unsafe {
@@ -255,7 +323,7 @@ fn bridge(
                     ring,
                     bytes.as_ptr(),
                     bytes.len(),
-                    u32::from(frame.queue()),
+                    queue,
                     vlan,
                     csum,
                     hash,

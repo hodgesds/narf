@@ -1,6 +1,7 @@
 //! The module build's PCI control plane: the function's Devicetree node
 //! (`narf_pci_of_node_props`), its legacy INTx line (`narf_pci_intx_*`),
-//! the shutdown upcall (`narf_pci_register_shutdown`) and 64-bit MMIO
+//! the shutdown and remove upcalls (`narf_pci_register_shutdown` /
+//! `narf_pci_register_remove`) and 64-bit MMIO
 //! (`narf_mmio_read64` / `_write64`).
 //!
 //! The built-in driver walks these itself (`pci.rs`: `devfn_path` +
@@ -67,16 +68,33 @@ pub(crate) fn of_node_props(token: u64) -> Option<Vec<(String, Vec<u8>)>> {
     Some(props)
 }
 
-/// A node's properties as `for_pci_function` hands them on.
-#[derive(Clone, Debug)]
+/// A node's properties as `for_pci_function` hands them on, naming the
+/// function (`token`) whose node they are.
+#[derive(Clone, Copy, Debug)]
 pub struct PropIter<'a> {
     props: &'a [(String, Vec<u8>)],
     i: usize,
+    token: u64,
 }
 
 impl<'a> PropIter<'a> {
-    pub(crate) fn new(props: &'a [(String, Vec<u8>)]) -> Self {
-        Self { props, i: 0 }
+    pub(crate) fn new(props: &'a [(String, Vec<u8>)], token: u64) -> Self {
+        Self { props, i: 0, token }
+    }
+    pub(crate) fn token(&self) -> u64 {
+        self.token
+    }
+}
+
+/// `of_get_mac_address_nvmem` for the function's node: the kernel reads
+/// its `mac-address` NVMEM cell (`narf_pci_of_mac_nvmem`). A negative
+/// errno as the kernel answers.
+pub(crate) fn of_mac_nvmem(token: u64) -> Result<[u8; 6], i32> {
+    let mut mac = [0u8; 6];
+    // SAFETY: a live 6-byte output; the KABI validates the token.
+    match unsafe { ffi::narf_pci_of_mac_nvmem(token, mac.as_mut_ptr()) } {
+        0 => Ok(mac),
+        e => Err(e),
     }
 }
 
@@ -156,6 +174,8 @@ fn route_owner(line: u32, gic: bool) -> Option<u64> {
 pub struct IntxLine {
     token: u64,
     v: u8,
+    /// `set_wake(true)` took effect.
+    wake: core::sync::atomic::AtomicBool,
 }
 
 impl IntxLine {
@@ -166,6 +186,23 @@ impl IntxLine {
     pub fn unmask(&self) {
         // SAFETY: plain value; the KABI validates the token.
         let _ = unsafe { ffi::narf_pci_intx_unmask(self.token) };
+    }
+    /// `enable_irq_wake` / `disable_irq_wake` for the line
+    /// (`narf_pci_intx_set_wake`): the kernel's `-ENXIO` is an interrupt
+    /// controller without wake routing, `-EINVAL` a vector that is no wake
+    /// source.
+    pub fn set_wake(&self, on: bool) -> Result<(), i32> {
+        // SAFETY: plain values; the KABI validates the token.
+        let r = unsafe { ffi::narf_pci_intx_set_wake(self.token, u32::from(on)) };
+        if r == 0 {
+            self.wake.store(on, core::sync::atomic::Ordering::Release);
+            Ok(())
+        } else {
+            Err(r)
+        }
+    }
+    pub fn wake_armed(&self) -> bool {
+        self.wake.load(core::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -198,7 +235,11 @@ pub(crate) fn intx_bind(line: u32, gic: bool) -> Result<IntxLine, ()> {
         let _ = rt::vec_free(v);
         return Err(());
     }
-    Ok(IntxLine { token, v })
+    Ok(IntxLine {
+        token,
+        v,
+        wake: core::sync::atomic::AtomicBool::new(false),
+    })
 }
 
 // ── shutdown ────────────────────────────────────────────────────────
@@ -209,6 +250,16 @@ pub(crate) fn register_shutdown(token: u64, callback: extern "C" fn(u64, u32) ->
     // SAFETY: `callback` is module text; the registration goes with the
     // device context.
     unsafe { ffi::narf_pci_register_shutdown(token, callback as usize, token) }
+}
+
+// ── remove ──────────────────────────────────────────────────────────
+
+/// `narf_pci_register_remove(token, callback, token)`: `callback(token)`
+/// runs when the kernel unbinds the function (`pci_device_remove`).
+pub(crate) fn register_remove(token: u64, callback: extern "C" fn(u64) -> i32) -> i32 {
+    // SAFETY: `callback` is module text; the registration goes with the
+    // device context.
+    unsafe { ffi::narf_pci_register_remove(token, callback as usize, token) }
 }
 
 // ── 64-bit MMIO ─────────────────────────────────────────────────────

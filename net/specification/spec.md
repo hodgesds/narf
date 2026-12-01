@@ -110,10 +110,16 @@ WOL_SET (with SOPASS, which needs `WAKE_MAGICSECURE` in `supported`) make no
 driver call for an unchanged value; LINKMODES_SET takes AUTONEG / OURS / SPEED /
 DUPLEX (raw u8 values) / MASTER_SLAVE_CFG (an invalid value or, since NARF
 devices report MASTER_SLAVE_CFG_UNSUPPORTED, any value is -EOPNOTSUPP) / LANES
-(1..8 else -ERANGE, a power of two else -EINVAL, -EOPNOTSUPP with autoneg off),
-and with autoneg on and SPEED / DUPLEX / LANES but no OURS it advertises exactly
-the supported modes matching them (`ethnl_auto_linkmodes` over Linux's
-`link_mode_params`). LANES is not passed to `set_link_ksettings`.
+(1..8 else -ERANGE, a power of two else -EINVAL, -EOPNOTSUPP with autoneg off
+unless the driver has `cap_link_lanes_supported`), and with autoneg on and
+SPEED / DUPLEX / LANES but no OURS it advertises exactly the supported modes
+matching them (`ethnl_auto_linkmodes` over Linux's `link_mode_params`). The
+request starts from the driver's `LinkKsettings::lanes`, applies LANES (a change
+is `mod`), and with autoneg off and no LANES clears a nonzero count; the result
+reaches `set_link_ksettings` as `LinkKsettingsSet::lanes` (the ioctls send 0).
+LINKMODES_GET reports LANES only when nonzero for a driver with
+`NicControl::cap_link_lanes_supported()` (default false; no NARF driver sets it,
+as Linux Atlantic / igc do not).
 
 Change notifications follow `ethtool_notify` (`ethnl_default_notify`): the
 family has the "monitor" multicast group (`ETHNL_MCGRP_MONITOR`, NARF group
@@ -169,7 +175,7 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   cannot run (`igc`/`aq_nic_set_link_ksettings` do).
 - **`link_ksettings() -> LinkKsettings`** (Linux `get_link_ksettings`):
   supported / advertising / lp_advertising as raw link-mode bits, port
-  (`PORT_TP`/`PORT_FIBRE`), autoneg, speed, duplex — returned verbatim by
+  (`PORT_TP`/`PORT_FIBRE`), autoneg, speed, duplex, `lanes` — returned verbatim by
   GLINKSETTINGS, GSET (low 32 bits) and netlink LINKINFO/LINKMODES. The
   default (`Err(95)`) builds the igc reply from `settings()`.
 - **Per-op set hooks** (one per Linux `ethtool_ops` set member, each
@@ -201,7 +207,13 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   smaller user size -EINVAL, a larger one the whole table) and
   `ethtool_get_rxfh` (reserved -EINVAL, RSS context -EOPNOTSUPP, sizes
   written back, a size neither 0 nor the device's — including
-  `ETH_RXFH_INDIR_NO_CHANGE` — -EINVAL, hfunc Toeplitz, input_xfrm 0). Each default is the historical commit through
+  `ETH_RXFH_INDIR_NO_CHANGE` — -EINVAL, hfunc Toeplitz, input_xfrm 0).
+  `ethtool::execute_ioctl(name, buf) -> Result<u32, (errno, copied)>` is
+  the `SIOCETHTOOL` entry: on failure `copied` is the prefix of `buf` the
+  Linux handler had already written to the caller (GRSSH's header with the
+  device sizes before its size -EINVAL, GRXFHINDIR's size word before its
+  short-table -EINVAL), which the ioctl path copies out before returning
+  the error; a GRSSH size no device has moves only the header. Each default is the historical commit through
   `set_settings` (SSET drops unsupported modes; SLINKSETTINGS checks the
   advertised modes against the reported supported mask +
   Autoneg/TP/Pause/Asym_Pause and an autoneg of 0/1; SEEE runs
@@ -219,9 +231,13 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   unchanged counts return 0, counts above the maxima or no RX / TX
   channel -EINVAL, `ethtool_check_max_channel` (the RX count must exceed
   the highest ring of the user-configured RSS table and of every
-  non-drop ntuple rule) -EINVAL, then `set_channels(Channels)` (default
-  `igc_ethtool_set_channels` over `set_settings`). Busy-queue checks
-  (`netdev_queue_busy` for AF_XDP) are not modelled.
+  non-drop ntuple rule) -EINVAL, `netdev_queue_busy` for every RX / TX
+  queue the new counts drop (an AF_XDP socket bound there, copy mode or
+  zero copy: `bypass::classifier::xsk_queue_bound(iface, queue)`, Linux
+  `xsk_get_pool_from_qid`; NARF has no queue leasing or memory providers)
+  -EINVAL, then `set_channels(Channels)` (default
+  `igc_ethtool_set_channels` over `set_settings`). Netlink CHANNELS_SET
+  reaches the same path.
 - **`bounds() -> SettingsBounds`**: max queues, rx/tx `RingBounds`
   (min/max/multiple, `clamp` = Linux `ALIGN(min(max(n,min),max),mult)`),
   coalesce max, RSS key and indirection lengths, link / forced-link modes,
