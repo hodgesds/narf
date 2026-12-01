@@ -539,19 +539,31 @@ pub mod narf_net {
         }
     }
 
-    /// `narf_net::bypass::classifier`: XDP. No program can be attached to
-    /// a module interface (the classifier is not reachable).
+    /// `narf_net::bypass`: XDP. No program can be attached to a module
+    /// interface (the classifier's attach path, `register_xdp_device`, is
+    /// not reachable through the KABI), so the RX clean always builds the
+    /// skb; the types keep the shared code compiling. `xdp_buff` is the
+    /// kernel's own (kernel-free) source.
     pub mod bypass {
+        pub(crate) use super::super::super::net_xdp_buff as xdp_buff;
+
         pub mod classifier {
             use alloc::sync::Arc;
+            use alloc::vec::Vec;
 
-            pub const MAX_XDP_BROADCAST_PORTS: usize = 64;
+            pub(crate) use super::xdp_buff::{XdpBuff, XdpFrame};
 
-            /// `XdpProgInfo`.
-            #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-            pub struct XdpProgInfo {
-                pub has_frags: bool,
-            }
+            /// `struct net_device_xdp_features` bits (`NETDEV_XDP_ACT_*`).
+            pub const NETDEV_XDP_ACT_BASIC: u64 = 1;
+            pub const NETDEV_XDP_ACT_REDIRECT: u64 = 2;
+            pub const NETDEV_XDP_ACT_NDO_XMIT: u64 = 4;
+            pub const NETDEV_XDP_ACT_XSK_ZEROCOPY: u64 = 8;
+            pub const NETDEV_XDP_ACT_HW_OFFLOAD: u64 = 16;
+            pub const NETDEV_XDP_ACT_RX_SG: u64 = 32;
+            pub const NETDEV_XDP_ACT_NDO_XMIT_SG: u64 = 64;
+            /// `XDP_XMIT_FLUSH`.
+            pub const XDP_XMIT_FLUSH: u32 = 1;
+            pub const MAX_XDP_BROADCAST_PORTS: usize = 16;
 
             /// `XdpAction`.
             #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -565,25 +577,226 @@ pub mod narf_net {
                 Broadcast,
             }
 
+            /// `struct bpf_prog` (nothing implements it in a module).
+            pub trait XdpProgram: Send + Sync + 'static {
+                fn name(&self) -> &str;
+                fn run(&self, iface: &str, frame: &mut [u8]) -> (XdpAction, usize);
+                fn xdp_has_frags(&self) -> bool {
+                    false
+                }
+                fn id(&self) -> u32 {
+                    0
+                }
+                fn run_buff(&self, iface: &str, xdp: &mut XdpBuff<'_>) -> XdpAction {
+                    let (act, len) = self.run(iface, xdp.linear_mut());
+                    xdp.data_end = xdp.data + len.min(xdp.linear_len());
+                    act
+                }
+            }
+
+            /// `XdpProgInfo`.
+            pub struct XdpProgInfo {
+                pub prog: Arc<dyn XdpProgram>,
+                pub has_frags: bool,
+                pub flags: u32,
+            }
+
             /// `ndo_bpf` / `ndo_xdp_xmit`.
             pub trait XdpDevice: Send + Sync {
                 fn xdp_setup(&self, prog: Option<XdpProgInfo>) -> Result<(), i32>;
-                fn xdp_xmit(&self, frames: &[&[u8]], flags: u32) -> Result<u32, i32>;
+                fn xdp_setup_hw(&self, prog: Option<XdpProgInfo>) -> Result<(), i32> {
+                    let _ = prog;
+                    Err(22)
+                }
+                fn xdp_xmit(&self, frames: &[XdpFrame<'_>], flags: u32) -> Result<u32, i32> {
+                    let _ = (frames, flags);
+                    Err(95)
+                }
+                fn xdp_features(&self) -> u64 {
+                    0
+                }
             }
 
-            pub fn register_xdp_device(_name: &str, _dev: Arc<dyn XdpDevice>) -> bool {
-                false
+            /// A redirect's resolved target device.
+            pub struct XdpRedirectTarget {
+                pub dev: Arc<dyn XdpDevice>,
+                pub ifindex: u32,
             }
-            pub fn unregister_xdp_device(_name: &str) {}
-            pub fn run_xdp(_name: &str, bytes: &mut [u8]) -> (XdpAction, usize) {
-                (XdpAction::Pass, bytes.len())
+
+            impl core::fmt::Debug for XdpRedirectTarget {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.debug_struct("XdpRedirectTarget")
+                        .field("ifindex", &self.ifindex)
+                        .finish_non_exhaustive()
+                }
+            }
+
+            pub fn register_xdp_device(_iface: &str, _dev: Arc<dyn XdpDevice>) -> Result<(), i32> {
+                Err(95)
+            }
+            pub fn unregister_xdp_device(_iface: &str) {}
+            /// `bpf_prog_run_xdp`.
+            pub fn bpf_prog_run_xdp(
+                prog: &Arc<dyn XdpProgram>,
+                iface: &str,
+                xdp: &mut XdpBuff<'_>,
+            ) -> XdpAction {
+                prog.run_buff(iface, xdp)
             }
             pub fn count_xdp_tx_drop() {}
-            pub fn xdp_redirect(_ifindex: u32, _frame: &[u8]) -> Result<(), i32> {
-                Err(-95)
+            /// `xdp_do_redirect`: no device map reaches a module (`-EINVAL`,
+            /// as for an ifindex without a device).
+            pub fn xdp_do_redirect(
+                _ifindex: u32,
+                _len: usize,
+                _has_frags: bool,
+            ) -> Result<XdpRedirectTarget, i32> {
+                Err(-22)
+            }
+            pub fn xdp_do_redirect_multi(
+                _ports: &[u32],
+                _exclude: Option<u32>,
+                _len: usize,
+                _has_frags: bool,
+            ) -> Vec<XdpRedirectTarget> {
+                Vec::new()
+            }
+            /// `xdp_do_flush`: the target's `ndo_xdp_xmit`.
+            pub fn xdp_do_flush(target: &XdpRedirectTarget, frames: &[XdpFrame<'_>]) {
+                let _ = target.dev.xdp_xmit(frames, XDP_XMIT_FLUSH);
             }
             pub fn take_xdp_broadcast(_ports: &mut [u32]) -> (usize, bool) {
                 (0, false)
+            }
+        }
+    }
+
+    /// `narf_net::napi`: the softirq bound of a NAPI poll pass
+    /// (`net_rx_action` → `__do_softirq` → `ksoftirqd`), as the kernel's
+    /// `net/src/napi.rs` implements it, on the module executor (the
+    /// deferred half carries on in the same task after a yield).
+    pub mod napi {
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        /// `MAX_SOFTIRQ_RESTART`, `MAX_SOFTIRQ_TIME`, `netdev_budget`,
+        /// `netdev_budget_usecs` (2 ms).
+        pub const MAX_SOFTIRQ_RESTART: u32 = 10;
+        pub const MAX_SOFTIRQ_TIME_NS: u64 = 2_000_000;
+        pub const NETDEV_BUDGET: u32 = 300;
+        pub const NETDEV_BUDGET_NS: u64 = 2_000_000;
+
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        enum Next {
+            Repoll,
+            Defer,
+        }
+
+        /// One softirq's accounting (`net_rx_action` rounds inside
+        /// `__do_softirq`'s restart bound).
+        #[derive(Copy, Clone, Debug)]
+        struct Budget {
+            start_ns: u64,
+            round_start_ns: u64,
+            round_packets: u32,
+            rounds: u32,
+        }
+
+        impl Budget {
+            fn start(now_ns: u64) -> Self {
+                Self {
+                    start_ns: now_ns,
+                    round_start_ns: now_ns,
+                    round_packets: 0,
+                    rounds: 0,
+                }
+            }
+            fn account(&mut self, processed: u32, now_ns: u64) -> Next {
+                self.round_packets = self.round_packets.saturating_add(processed);
+                if self.round_packets >= NETDEV_BUDGET
+                    || now_ns.saturating_sub(self.round_start_ns) >= NETDEV_BUDGET_NS
+                {
+                    self.rounds += 1;
+                    self.round_packets = 0;
+                    self.round_start_ns = now_ns;
+                }
+                if self.rounds >= MAX_SOFTIRQ_RESTART
+                    || now_ns.saturating_sub(self.start_ns) >= MAX_SOFTIRQ_TIME_NS
+                {
+                    Next::Defer
+                } else {
+                    Next::Repoll
+                }
+            }
+        }
+
+        /// The pump / `ksoftirqd` handoff of one NAPI instance.
+        #[derive(Debug, Default)]
+        pub struct SoftirqHandoff {
+            deferred: AtomicBool,
+        }
+
+        impl SoftirqHandoff {
+            pub const fn new() -> Self {
+                Self {
+                    deferred: AtomicBool::new(false),
+                }
+            }
+            pub fn is_deferred(&self) -> bool {
+                self.deferred.load(Ordering::Acquire)
+            }
+        }
+
+        /// How a softirq pass ended.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum SoftirqEnd {
+            Completed,
+            Deferred,
+        }
+
+        /// `net_rx_action`: poll until nothing is pending, yielding between
+        /// rounds, and defer to `ksoftirqd` past the softirq bound.
+        pub async fn softirq_run(
+            mut poll: impl FnMut() -> (u32, bool),
+            mut complete: impl FnMut() -> bool,
+            handoff: &SoftirqHandoff,
+            now_ns: impl Fn() -> u64,
+        ) -> SoftirqEnd {
+            let mut budget = Budget::start(now_ns());
+            loop {
+                let (processed, pending) = poll();
+                if !pending {
+                    if complete() {
+                        continue;
+                    }
+                    return SoftirqEnd::Completed;
+                }
+                if budget.account(processed, now_ns()) == Next::Defer {
+                    handoff.deferred.store(true, Ordering::Release);
+                    return SoftirqEnd::Deferred;
+                }
+                narf_module_rt::time::yield_now().await;
+            }
+        }
+
+        /// `ksoftirqd`'s bounded runs until the instance completes.
+        pub async fn deferral_run(
+            mut poll: impl FnMut() -> (u32, bool),
+            handoff: &SoftirqHandoff,
+            now_ns: impl Fn() -> u64,
+        ) {
+            loop {
+                let mut budget = Budget::start(now_ns());
+                loop {
+                    let (processed, pending) = poll();
+                    if !pending {
+                        handoff.deferred.store(false, Ordering::Release);
+                        return;
+                    }
+                    if budget.account(processed, now_ns()) == Next::Defer {
+                        break;
+                    }
+                }
+                narf_module_rt::time::yield_now().await;
             }
         }
     }

@@ -18,7 +18,7 @@ use core::task::Waker;
 use narf_lib::sync::IrqSafeSpinLock;
 
 // The kernel services, through the OS facade (`crate::os`).
-use crate::os::narf_scheduler;
+use crate::os::{narf_lib, narf_net, narf_time};
 
 use crate::hw::{AqHw, AqNicCfg, AqResult, HwOp, HwOps, AQ_HW_QUEUES};
 use crate::nic::AqNic;

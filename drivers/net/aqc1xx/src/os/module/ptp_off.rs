@@ -67,6 +67,14 @@ pub fn aq_ptp_tx_hwtstamp(_nic: &mut AqNicInner, _timestamp: u64) {}
 pub fn aq_ptp_ring(_ring: &AqRing) -> bool {
     false
 }
+/// The PTP NAPI instance (none without `aq_ptp`).
+pub fn aq_ptp_napi(_nic: &AqNicInner) -> Option<(Arc<crate::vec::AqNapi>, u32)> {
+    None
+}
+/// `aq_ptp_poll` (never scheduled without `aq_ptp`).
+pub fn aq_ptp_napi_poll_work(_nic: &AqNic) -> i32 {
+    0
+}
 pub fn aq_ptp_link_change(_nic: &mut AqNicInner) -> AqResult {
     Ok(())
 }

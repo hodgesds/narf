@@ -25,6 +25,10 @@ mod net;
 #[path = "../../../../../../net/src/rss.rs"]
 #[allow(unexpected_cfgs)]
 pub(crate) mod net_rss;
+/// `narf_net::bypass::xdp_buff`, compiled from the kernel's own
+/// (kernel-free) source.
+#[path = "../../../../../../net/src/bypass/xdp_buff.rs"]
+pub(crate) mod net_xdp_buff;
 mod sched;
 
 pub(crate) use bus::{
