@@ -36,6 +36,10 @@
 //!   above the real MTU), `vlan_dev_set_mac_address`, the receive-mode
 //!   hooks (promiscuity, allmulti and address lists follow to the real
 //!   device while up).
+//! * `vlan_ethtool_ops` and `vlan_hwtstamp_get` / `_set`: link settings,
+//!   timestamping capabilities and hardware timestamping configuration are
+//!   the real device's; drvinfo is "802.1Q VLAN Support" "1.8", firmware
+//!   "N/A".
 //! * `vlan_device_event` / `vlan_dev_work` on the real device: up/down
 //!   brings non-loose VLAN devices up/down, carrier follows
 //!   (`netif_stacked_transfer_operstate`), an MTU below a VLAN device's
@@ -49,6 +53,10 @@
 //! builds the tag in `vlan_dev_hard_header`).
 
 extern crate alloc;
+
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "vlan_w5_tests.rs"]
+mod w5_tests;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -446,7 +454,10 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         e.dev_id = real.dev_id;
         e.netdev_group = 0;
     });
+    // `vlan_ethtool_get_drvinfo`: driver, version, fw_version "N/A", no
+    // bus info.
     iface::set_driver_info(&name, VLAN_DRIVER, Some(VLAN_DRIVER_VERSION), String::new());
+    iface::set_driver_fw_version(&name, String::from("N/A"));
     iface::set_offloads(&name, vlan_offloads(&real, proto));
     {
         let mut g = VLANS.lock();
@@ -853,6 +864,9 @@ struct VlanControl {
 }
 
 impl iface::DeviceControl for VlanControl {
+    fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
+        Some(self)
+    }
     fn configure(&self, config: &iface::DeviceConfig) -> Result<(), i32> {
         let Some((real_ifindex, _, _, _)) = vlan_dev_info(&self.name) else {
             return Err(ENODEV);
@@ -890,6 +904,57 @@ impl iface::DeviceControl for VlanControl {
             sync_mode(&self.name, &real, want);
         }
         Ok(())
+    }
+}
+
+impl VlanControl {
+    /// `vlan_dev_priv(dev)->real_dev`'s name.
+    fn real_name(&self) -> Result<String, i32> {
+        let (real_ifindex, _, _, _) = vlan_dev_info(&self.name).ok_or(ENODEV)?;
+        Ok(iface::lookup_ifindex(real_ifindex).ok_or(ENODEV)?.name)
+    }
+}
+
+/// `vlan_ethtool_ops` (`get_link_ksettings`, `get_ts_info`; `get_drvinfo`
+/// is the driver info set at creation, `get_link` the core's
+/// `ethtool_op_get_link`) and the `ndo_hwtstamp_get` / `_set` of
+/// `vlan_netdev_ops`. Every other ethtool op is absent (-EOPNOTSUPP).
+impl crate::nic::NicControl for VlanControl {
+    /// `vlan_ethtool_get_link_ksettings`: `__ethtool_get_link_ksettings`
+    /// of the real device.
+    fn link_ksettings(&self) -> crate::nic::Result<crate::nic::LinkKsettings> {
+        crate::nic::with_control(&self.real_name()?, |d| d.link_ksettings())
+    }
+    /// `vlan_ethtool_get_ts_info`: `ethtool_get_ts_info_by_layer` of the
+    /// real device (its driver's, or `ethtool_op_get_ts_info`'s software
+    /// capabilities when it has none).
+    fn timestamp_info(&self) -> (u32, u32, u32) {
+        let default = ((1 << 1) | (1 << 3) | (1 << 4), 1, 1);
+        self.real_name()
+            .and_then(|real| crate::nic::with_control(&real, |d| Ok(d.timestamp_info())))
+            .unwrap_or(default)
+    }
+    fn clock_index(&self) -> i32 {
+        self.real_name()
+            .and_then(|real| crate::nic::with_control(&real, |d| Ok(d.clock_index())))
+            .unwrap_or(-1)
+    }
+    /// `vlan_hwtstamp_get`: `generic_hwtstamp_get_lower(real_dev, cfg)`.
+    fn hwtstamp_get(&self) -> crate::nic::Result<crate::nic::HwTstampConfig> {
+        crate::nic::hwtstamp_get(&self.real_name()?)
+    }
+    /// `vlan_hwtstamp_set`: -EOPNOTSUPP across namespaces, else
+    /// `generic_hwtstamp_set_lower(real_dev, cfg)`.
+    fn hwtstamp_set(
+        &self,
+        c: crate::nic::HwTstampConfig,
+    ) -> crate::nic::Result<crate::nic::HwTstampConfig> {
+        let real = self.real_name()?;
+        let ns = |n: &str| iface::lookup(n).map(|d| d.net_ns_id);
+        if ns(&self.name) != ns(&real) {
+            return Err(EOPNOTSUPP);
+        }
+        crate::nic::hwtstamp_set(&real, c)
     }
 }
 
