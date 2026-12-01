@@ -1004,3 +1004,281 @@ kernel_test_in!(
     "drivers/net/aqc113",
     smoke_aqc_life_nic_control_mqprio_reports_tc_queues
 );
+
+// ── A recording firmware: aq_a2_fw_ops, with deinit / set_power logged ─
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum FwCall {
+    Deinit,
+    /// `set_power(power_state, mac)`.
+    SetPower(u32, [u8; 6]),
+}
+
+static FW_LOG: IrqSafeSpinLock<Vec<FwCall>> = IrqSafeSpinLock::new(Vec::new());
+
+fn fw_log() -> Vec<FwCall> {
+    FW_LOG.lock().clone()
+}
+
+/// Forwards to `aq_a2_fw_ops`; `deinit` and `set_power` are logged
+/// (`set_power`'s body is lane fw's: the call itself is what the
+/// lifecycle decides).
+struct RecFw;
+static REC_FW: RecFw = RecFw;
+
+impl crate::hw::FwOps for RecFw {
+    fn name(&self) -> &'static str {
+        "rec_fw"
+    }
+    fn supports(&self, op: crate::hw::FwOp) -> bool {
+        crate::hw_atl2::fw::AQ_A2_FW_OPS.supports(op)
+    }
+    fn init(&self, hw: &mut AqHw) -> crate::hw::AqResult {
+        crate::hw_atl2::fw::AQ_A2_FW_OPS.init(hw)
+    }
+    fn deinit(&self, hw: &mut AqHw) -> crate::hw::AqResult {
+        FW_LOG.lock().push(FwCall::Deinit);
+        crate::hw_atl2::fw::AQ_A2_FW_OPS.deinit(hw)
+    }
+    fn renegotiate(&self, hw: &mut AqHw) -> crate::hw::AqResult {
+        crate::hw_atl2::fw::AQ_A2_FW_OPS.renegotiate(hw)
+    }
+    fn get_mac_permanent(&self, hw: &mut AqHw) -> crate::hw::AqResult<[u8; 6]> {
+        crate::hw_atl2::fw::AQ_A2_FW_OPS.get_mac_permanent(hw)
+    }
+    fn set_link_speed(&self, hw: &mut AqHw, speed: u32) -> crate::hw::AqResult {
+        crate::hw_atl2::fw::AQ_A2_FW_OPS.set_link_speed(hw, speed)
+    }
+    fn set_state(&self, hw: &mut AqHw, state: crate::hw::FwState) -> crate::hw::AqResult {
+        crate::hw_atl2::fw::AQ_A2_FW_OPS.set_state(hw, state)
+    }
+    fn update_link_status(&self, hw: &mut AqHw) -> crate::hw::AqResult {
+        crate::hw_atl2::fw::AQ_A2_FW_OPS.update_link_status(hw)
+    }
+    fn update_stats(&self, hw: &mut AqHw) -> crate::hw::AqResult {
+        crate::hw_atl2::fw::AQ_A2_FW_OPS.update_stats(hw)
+    }
+    fn get_flow_control(&self, hw: &mut AqHw) -> crate::hw::AqResult<u32> {
+        crate::hw_atl2::fw::AQ_A2_FW_OPS.get_flow_control(hw)
+    }
+    fn set_flow_control(&self, hw: &mut AqHw) -> crate::hw::AqResult {
+        crate::hw_atl2::fw::AQ_A2_FW_OPS.set_flow_control(hw)
+    }
+    fn set_phyloopback(&self, hw: &mut AqHw, mode: u32, enable: bool) -> crate::hw::AqResult {
+        crate::hw_atl2::fw::AQ_A2_FW_OPS.set_phyloopback(hw, mode, enable)
+    }
+    fn set_downshift(&self, hw: &mut AqHw, counter: u32) -> crate::hw::AqResult {
+        crate::hw_atl2::fw::AQ_A2_FW_OPS.set_downshift(hw, counter)
+    }
+    fn set_power(&self, _hw: &mut AqHw, power_state: u32, mac: &[u8; 6]) -> crate::hw::AqResult {
+        FW_LOG.lock().push(FwCall::SetPower(power_state, *mac));
+        Ok(())
+    }
+}
+
+/// A prepared AQC113 fixture NIC whose firmware ops record, bound to a
+/// stand-in interface.
+fn rec_nic(
+    dev: &Arc<A2Dev>,
+    template: &str,
+) -> Option<(Arc<crate::nic::AqNic>, alloc::string::String)> {
+    let nic = a2_nic(dev);
+    nic.aq_nic_ndev_prepare().ok()?;
+    nic.lock().hw.fw_ops = Some(&REC_FW);
+    let name = bind_iface(&nic, template);
+    Some((nic, name))
+}
+
+fn open(nic: &Arc<crate::nic::AqNic>, name: &str) -> bool {
+    narf_net::iface::set_link_state(name, true);
+    crate::netdev::aq_ndev_admin_work(nic).is_ok() && running(nic)
+}
+
+fn teardown(nic: &Arc<crate::nic::AqNic>, name: &str) {
+    crate::netdev::netif_device_attach(nic);
+    narf_net::iface::set_link_state(name, false);
+    let _ = crate::netdev::aq_ndev_admin_work(nic);
+    narf_net::iface::unregister(name);
+}
+
+/// The fixture MAC (`fw_interface_in.mac_address`).
+const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0xAB, 0xCD, 0xEF];
+/// `AQ_HW_POWER_STATE_D0` / `_D3`.
+const D0: u32 = 0;
+const D3: u32 = 3;
+
+// ── suspend / resume (aq_pm_ops) ───────────────────────────────────
+
+fn pm_running_wol(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>) -> TestResult {
+    use crate::pci::{aq_pm_resume_restore, aq_pm_suspend_poweroff};
+    // AQ_CFG_WOL_MODES = WAKE_MAGIC: aq_nic_deinit(link_down = !wol)
+    // leaves the firmware up; set_power(D3, dev_addr) arms WoL.
+    if nic.lock().hw.cfg.wol != 1 << 5 {
+        return TestResult::Fail("default WoL is not WAKE_MAGIC");
+    }
+    FW_LOG.lock().clear();
+    if aq_pm_suspend_poweroff(nic).is_err() {
+        return TestResult::Fail("suspend failed");
+    }
+    if fw_log() != [FwCall::SetPower(D3, MAC)] || dev.host_mode() != DEV_HOST_MODE_ACTIVE {
+        return TestResult::Fail("WoL suspend: expected set_power(D3) only, firmware still active");
+    }
+    if nic.lock().power_state != D3
+        || crate::netdev::netif_device_present(nic)
+        || rings_allocated(nic)
+        || !running(nic)
+    {
+        return TestResult::Fail("suspend: D3 / detached / rings freed / still running expected");
+    }
+    // Resume: aq_nic_init (one reboot) + aq_nic_start, attached, D0.
+    let reboots = dev.reboots();
+    FW_LOG.lock().clear();
+    if aq_pm_resume_restore(nic).is_err() {
+        return TestResult::Fail("resume failed");
+    }
+    if dev.reboots() != reboots + 1
+        || !crate::netdev::netif_device_present(nic)
+        || !rings_allocated(nic)
+        || nic.lock().power_state != D0
+        || !fw_log().is_empty()
+    {
+        return TestResult::Fail("resume did not re-init and restart the device");
+    }
+    TestResult::Pass
+}
+
+fn pm_running_no_wol(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>) -> TestResult {
+    // WoL off: deinit with the link down (firmware SHUTDOWN), then
+    // set_power(D3).
+    nic.lock().hw.cfg.wol = 0;
+    FW_LOG.lock().clear();
+    let r = crate::pci::aq_pm_freeze(nic);
+    if r.is_err()
+        || fw_log() != [FwCall::Deinit, FwCall::SetPower(D3, MAC)]
+        || dev.host_mode() != DEV_HOST_MODE_SHUTDOWN
+    {
+        return TestResult::Fail("non-WoL freeze: expected deinit then set_power(D3)");
+    }
+    if crate::pci::aq_pm_thaw(nic).is_err() || dev.host_mode() != DEV_HOST_MODE_ACTIVE {
+        return TestResult::Fail("thaw did not bring the firmware back");
+    }
+    TestResult::Pass
+}
+
+fn pm_down(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>, name: &str) -> TestResult {
+    // Admin down, WoL armed: no stop, no firmware deinit, set_power(D3);
+    // resume only re-attaches (power_state stays D3 until the next
+    // aq_nic_init, as in Linux).
+    nic.lock().hw.cfg.wol = 1 << 5;
+    narf_net::iface::set_link_state(name, false);
+    let _ = crate::netdev::aq_ndev_admin_work(nic);
+    FW_LOG.lock().clear();
+    let reboots = dev.reboots();
+    if crate::pci::aq_pm_suspend_poweroff(nic).is_err() || fw_log() != [FwCall::SetPower(D3, MAC)] {
+        return TestResult::Fail("down suspend: expected set_power(D3) only");
+    }
+    if crate::pci::aq_pm_resume_restore(nic).is_err()
+        || running(nic)
+        || dev.reboots() != reboots
+        || !crate::netdev::netif_device_present(nic)
+        || nic.lock().power_state != D3
+    {
+        return TestResult::Fail("down resume: re-opened, or not re-attached");
+    }
+    TestResult::Pass
+}
+
+fn pm_resume_failure(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>, name: &str) -> TestResult {
+    use core::sync::atomic::Ordering;
+    // The firmware reboot fails on resume: -EIO, aq_nic_deinit(true)
+    // (firmware deinit), the device stays detached.
+    if !open(nic, name) {
+        return TestResult::Fail("could not open");
+    }
+    let _ = crate::pci::aq_pm_suspend_poweroff(nic);
+    dev.boot_fail.store(true, Ordering::Release);
+    FW_LOG.lock().clear();
+    let r = crate::pci::aq_pm_resume_restore(nic);
+    dev.boot_fail.store(false, Ordering::Release);
+    if r != Err(crate::hw::NicError::FwFailed)
+        || fw_log() != [FwCall::Deinit]
+        || crate::netdev::netif_device_present(nic)
+        || rings_allocated(nic)
+    {
+        return TestResult::Fail("failed resume: expected -EIO, deinit, still detached");
+    }
+    TestResult::Pass
+}
+
+fn smoke_aqc_life_suspend_resume() -> TestResult {
+    let dev = A2Dev::new();
+    let Some((nic, name)) = rec_nic(&dev, "aqpm%d") else {
+        return TestResult::Fail("fixture NIC prepare failed");
+    };
+    let mut r = if open(&nic, &name) {
+        pm_running_wol(&dev, &nic)
+    } else {
+        TestResult::Fail("could not open")
+    };
+    if r == TestResult::Pass {
+        r = pm_running_no_wol(&dev, &nic);
+    }
+    if r == TestResult::Pass {
+        r = pm_down(&dev, &nic, &name);
+    }
+    if r == TestResult::Pass {
+        r = pm_resume_failure(&dev, &nic, &name);
+    }
+    teardown(&nic, &name);
+    r
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_suspend_resume);
+
+fn smoke_aqc_life_pm_ops_adapter() -> TestResult {
+    use narf_power::device_pm::{DevicePmError, DevicePmOps};
+    // aq_pm_ops through narf_power: suspend/poweroff/freeze quiesce,
+    // resume/restore/thaw restart; a busy rtnl refuses (-EBUSY aborts
+    // the transition); a removed NIC is a no-op.
+    let dev = A2Dev::new();
+    let Some((nic, name)) = rec_nic(&dev, "aqpmops%d") else {
+        return TestResult::Fail("fixture NIC prepare failed");
+    };
+    let ops = crate::pci::AqPmOps(Arc::downgrade(&nic));
+    let mut r = TestResult::Pass;
+    if !open(&nic, &name) {
+        r = TestResult::Fail("could not open");
+    }
+    for (quiesce, wake) in [
+        (
+            DevicePmOps::suspend as fn(&crate::pci::AqPmOps) -> _,
+            DevicePmOps::resume as fn(&_) -> _,
+        ),
+        (DevicePmOps::freeze, DevicePmOps::thaw),
+        (DevicePmOps::poweroff, DevicePmOps::restore),
+    ] {
+        if r != TestResult::Pass {
+            break;
+        }
+        FW_LOG.lock().clear();
+        if quiesce(&ops).is_err() || fw_log() != [FwCall::SetPower(D3, MAC)] {
+            r = TestResult::Fail("adapter quiesce did not run aq_suspend_common");
+        } else if wake(&ops).is_err() || !rings_allocated(&nic) {
+            r = TestResult::Fail("adapter wake did not run atl_resume_common");
+        }
+    }
+    if r == TestResult::Pass {
+        let held = nic.rtnl_lock();
+        let busy = ops.suspend();
+        drop(held);
+        if busy != Err(DevicePmError::Busy) || !rings_allocated(&nic) {
+            r = TestResult::Fail("suspend under a held rtnl was not refused as busy");
+        }
+    }
+    teardown(&nic, &name);
+    drop(nic);
+    if r == TestResult::Pass && (ops.suspend().is_err() || ops.resume().is_err()) {
+        r = TestResult::Fail("ops on a dropped NIC not a no-op");
+    }
+    r
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_pm_ops_adapter);
