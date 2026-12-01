@@ -215,6 +215,17 @@ const RX_CRC: u32 = 1 << 19;
 /// `ETH_FCS_LEN`.
 const ETH_FCS_LEN: usize = 4;
 
+/// How one TX frame goes on the wire (see `RtlNic::tx_plan`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct TxPlan {
+    /// Descriptor offload words (opts1 extras, opts2).
+    words: crate::features::OffloadWords,
+    /// Software checksum to finish on the copy: `(kind, transport offset)`.
+    sw_csum: Option<(narf_net::L4CsumKind, usize)>,
+    /// Zero-pad the frame to this length (0 = none).
+    pad_to: usize,
+}
+
 /// Why `rtl_rx` drops a chip-returned descriptor.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum RxDrop {
@@ -924,22 +935,19 @@ impl RtlNic {
         if !self.is_up() {
             return Err(NicError::NotUp);
         }
+        // Offload plan first (Linux `rtl8169_features_check` +
+        // `rtl8169_tso_csum_v2`): no descriptor or buffer is touched for
+        // a frame the chip cannot take.
+        let plan = self.tx_plan(frame, meta)?;
+        let len = frame.len().max(plan.pad_to);
         // Persistent per-slot buffer (audit #4); index by slot.
         let mut head_g = self.tx_head.lock();
         let slot = (*head_g) as usize % RING_LEN;
         let phys = self.tx_pool[slot].dma_addr().raw();
-        // SAFETY: identity-mapped DMA buffer; bounds-checked above.
-        unsafe {
-            for (i, b) in frame.iter().enumerate() {
-                core::ptr::write_volatile(self.tx_pool[slot].cpu_mut_ptr_at::<u8>(i as u64), *b);
-            }
-        }
         let ring_phys = self.tx_ring.dma_addr().raw();
         let desc_addr = ring_phys + (slot * 16) as u64;
-
-        // Make sure the slot is ours before we scribble. If OWN is
-        // still set, the NIC hasn't drained the previous send — the
-        // ring is full from the host's POV.
+        // The slot must be ours before its buffer is overwritten: an OWN
+        // descriptor is still in flight (ring full from the host's POV).
         // SAFETY: identity-mapped DMA ring; slot < RING_LEN.
         let cur_flags = unsafe {
             core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>())
@@ -947,45 +955,20 @@ impl RtlNic {
         if cur_flags & TXD_OWN != 0 {
             return Err(NicError::TxRingFull);
         }
-
-        // Select descriptor format based on offload request.
-        // Offload words are computed driver-locally (frame parsing
-        // + `crate::features` builders); no shared TX-path code is
-        // touched. An offload the chip cannot take for this frame
-        // (unparseable header, SCTP, MSS/offset overflow) is
-        // `UnsupportedOffload`, never a descriptor with a guessed
-        // offset. Plain frames still get VLAN insertion.
-        let mut d = if let Some(mss) = meta.tso_mss {
-            if mss == 0 || mss > crate::features::MSS_MAX {
-                return Err(NicError::UnsupportedOffload);
-            }
-            let info =
-                crate::features::parse_transport(frame).ok_or(NicError::UnsupportedOffload)?;
-            let words = if self.csum_v2 {
-                crate::features::v2_tso_words(info.ip, mss, info.offset, meta.vlan_tag)
-            } else {
-                crate::features::v1_tso_words(mss, meta.vlan_tag)
-            }
-            .ok_or(NicError::UnsupportedOffload)?;
-            Desc::tx_with_offload(phys as u32, (phys >> 32) as u32, frame.len() as u16, words)
-        } else if let Some(kind) = meta.csum_l4 {
-            let info =
-                crate::features::parse_transport(frame).ok_or(NicError::UnsupportedOffload)?;
-            let words = if self.csum_v2 {
-                crate::features::v2_csum_words(kind, info.ip, info.offset, meta.vlan_tag)
-            } else {
-                crate::features::v1_csum_words(kind, meta.vlan_tag)
-            }
-            .ok_or(NicError::UnsupportedOffload)?;
-            Desc::tx_with_offload(phys as u32, (phys >> 32) as u32, frame.len() as u16, words)
-        } else {
-            Desc {
-                flags_len: TXD_OWN | TXD_FS | TXD_LS | (frame.len() as u32 & 0xFFFF),
-                vlan: crate::features::tx_vlan_word(meta.vlan_tag),
-                addr_lo: phys as u32,
-                addr_hi: (phys >> 32) as u32,
-            }
+        // SAFETY: coherent DMA buffer of TX_BUF_LEN >= max_frame bytes,
+        // host-owned (OWN clear); `len <= TX_BUF_LEN`.
+        let buf = unsafe {
+            core::slice::from_raw_parts_mut(self.tx_pool[slot].cpu_mut_ptr_at::<u8>(0), len)
         };
+        buf[..frame.len()].copy_from_slice(frame);
+        // `__skb_put_padto`: zero pad (VER_34 quirk only).
+        buf[frame.len()..].fill(0);
+        if let Some((kind, tcpho)) = plan.sw_csum {
+            // `skb_checksum_help` on the copy (the stack seeded the
+            // pseudo-header sum; `tx_plan` proved the field fits).
+            let _ = crate::features::sw_l4_checksum(buf, kind, tcpho);
+        }
+        let mut d = Desc::tx_with_offload(phys as u32, (phys >> 32) as u32, len as u16, plan.words);
         if slot == RING_LEN - 1 {
             d.flags_len |= TXD_EOR;
         }
@@ -1070,6 +1053,85 @@ impl RtlNic {
         }
         // (no scratch drop — buffer is persistent in tx_pool)
         Ok(())
+    }
+
+    /// The descriptor offload words for `frame`, Linux's
+    /// `rtl8169_features_check` (r8169_main.c:4655) and
+    /// `rtl8169_tso_csum_v2` / `_v1` (:4451-4527) decisions:
+    /// - TSO: v2 chips put GTSENV + transport offset in opts1 and the
+    ///   MSS alone in opts2 ([`crate::features::v2_tso_words_mss_only`]);
+    ///   an offset beyond GTTCPHO_MAX or an MSS beyond 0x7ff cannot be
+    ///   offloaded (Linux drops TSO and software-segments; NARF has no
+    ///   driver GSO, so the frame is refused — LINUX-GAP).
+    /// - L4 checksum: frames shorter than ETH_ZLEN, offsets beyond
+    ///   TCPHO_MAX (v2) and every VER_34 frame are checksummed in
+    ///   software (`skb_checksum_help`) and sent without offload.
+    /// - Plain frames carry only the VLAN insert field, padded to
+    ///   `rtl_quirk_packet_padto`.
+    fn tx_plan(&self, frame: &[u8], meta: &TxMeta) -> Result<TxPlan, NicError> {
+        let vlan = crate::features::tx_vlan_word(meta.vlan_tag);
+        let plain = crate::features::OffloadWords {
+            word0: 0,
+            word1: vlan,
+        };
+        if let Some(mss) = meta.tso_mss {
+            if mss == 0 || mss > crate::features::MSS_MAX {
+                return Err(NicError::UnsupportedOffload);
+            }
+            let info =
+                crate::features::parse_transport(frame).ok_or(NicError::UnsupportedOffload)?;
+            let words = if self.csum_v2 {
+                crate::features::v2_tso_words_mss_only(info.ip, mss, info.offset, meta.vlan_tag)
+            } else {
+                crate::features::v1_tso_words(mss, meta.vlan_tag)
+            }
+            .ok_or(NicError::UnsupportedOffload)?;
+            return Ok(TxPlan {
+                words,
+                sw_csum: None,
+                pad_to: 0,
+            });
+        }
+        if let Some(kind) = meta.csum_l4 {
+            let info =
+                crate::features::parse_transport(frame).ok_or(NicError::UnsupportedOffload)?;
+            if crate::features::csum_needs_software(
+                frame.len(),
+                info.offset,
+                self.csum_v2,
+                self.ver(),
+            ) {
+                let field = match kind {
+                    narf_net::L4CsumKind::Tcp => info.offset as usize + 16,
+                    narf_net::L4CsumKind::Udp => info.offset as usize + 6,
+                    narf_net::L4CsumKind::Sctp => return Err(NicError::UnsupportedOffload),
+                };
+                if field + 2 > frame.len() {
+                    return Err(NicError::UnsupportedOffload);
+                }
+                return Ok(TxPlan {
+                    words: plain,
+                    sw_csum: Some((kind, info.offset as usize)),
+                    pad_to: crate::features::quirk_packet_padto(self.ver()),
+                });
+            }
+            let words = if self.csum_v2 {
+                crate::features::v2_csum_words(kind, info.ip, info.offset, meta.vlan_tag)
+            } else {
+                crate::features::v1_csum_words(kind, meta.vlan_tag)
+            }
+            .ok_or(NicError::UnsupportedOffload)?;
+            return Ok(TxPlan {
+                words,
+                sw_csum: None,
+                pad_to: 0,
+            });
+        }
+        Ok(TxPlan {
+            words: plain,
+            sw_csum: None,
+            pad_to: crate::features::quirk_packet_padto(self.ver()),
+        })
     }
 
     /// Pop one received frame off the RX ring. Returns `Some(buf)`
@@ -2911,4 +2973,89 @@ mod tests {
         "drivers/net/r8169",
         smoke_r8169_device_gone_and_timeout_policy
     );
+
+    /// Ethernet + IPv4 (IHL 5) + TCP frame of `len` bytes.
+    fn ipv4_tcp_frame(len: usize) -> alloc::vec::Vec<u8> {
+        let mut f = alloc::vec![0u8; len];
+        f[12] = 0x08;
+        f[13] = 0x00;
+        f[14] = 0x45;
+        f[23] = 6;
+        f
+    }
+
+    fn smoke_r8169_tx_offload_plan() -> TestResult {
+        use super::TxPlan;
+        let mut fixture = TxTimeoutFixture::new();
+        fixture.device.mac_version = Some(51);
+        fixture.device.csum_v2 = true;
+        let d = &fixture.device;
+        // IPv6 TSO, MSS 536 (Linux rtl8169_tso_csum_v2): opts1 = GTSENV6
+        // (bit 25) | transport offset 54 << 18; opts2 = 536 << 18 only.
+        let mut v6 = alloc::vec![0u8; 200];
+        v6[12] = 0x86;
+        v6[13] = 0xdd;
+        v6[14] = 0x60;
+        v6[20] = 6;
+        match d.tx_plan(&v6, &TxMeta::with_tso(536)) {
+            Ok(TxPlan {
+                words,
+                sw_csum: None,
+                ..
+            }) if words.word0 == (1 << 25) | (54 << 18) && words.word1 == 536 << 18 => {}
+            _ => {
+                return TestResult::Fail("r8169 IPv6 TSO words are not Linux's (MSS only in opts2)")
+            }
+        }
+        // A 54-byte TCP ACK: features_check withdraws HW csum below
+        // ETH_ZLEN, so the driver finishes it in software.
+        let ack = ipv4_tcp_frame(54);
+        match d.tx_plan(&ack, &TxMeta::with_csum(narf_net::L4CsumKind::Tcp)) {
+            Ok(TxPlan {
+                words,
+                sw_csum: Some((narf_net::L4CsumKind::Tcp, 34)),
+                pad_to: 0,
+            }) if words.word0 == 0 && words.word1 == 0 => {}
+            _ => return TestResult::Fail("r8169 short-frame csum was not sent to software"),
+        }
+        // A 100-byte frame keeps the v2 hardware checksum: IPv4_CS (29) |
+        // TCP_CS (30) | 34 << 18.
+        let big = ipv4_tcp_frame(100);
+        match d.tx_plan(&big, &TxMeta::with_csum(narf_net::L4CsumKind::Tcp)) {
+            Ok(TxPlan {
+                words,
+                sw_csum: None,
+                ..
+            }) if words.word1 == (1 << 29) | (1 << 30) | (34 << 18) => {}
+            _ => return TestResult::Fail("r8169 v2 hardware csum words mismatch"),
+        }
+        // End to end: the short ACK goes out with its checksum field
+        // filled and no csum bits in opts2.
+        FIXTURE_COMPLETE_TX.store(true, Ordering::Release);
+        let mut ack = ack;
+        ack[34 + 16] = 0x12;
+        ack[34 + 17] = 0x34;
+        if d.transmit(&ack, &TxMeta::with_csum(narf_net::L4CsumKind::Tcp))
+            .is_err()
+        {
+            return TestResult::Fail("r8169 short csum frame did not transmit");
+        }
+        // SAFETY: fixture-owned DMA memory.
+        let (field, opts2) = unsafe {
+            let b = d.tx_pool[0].cpu_ptr_at::<u8>(0);
+            let field = [
+                core::ptr::read_volatile(b.add(50)),
+                core::ptr::read_volatile(b.add(51)),
+            ];
+            let desc = d.tx_ring.dma_addr().raw();
+            let opts2 =
+                core::ptr::read_volatile(narf_memory::PhysAddr::new(desc + 4).kernel_ptr::<u32>());
+            (field, opts2)
+        };
+        if field == [0x12, 0x34] || opts2 & ((1 << 29) | (1 << 30)) != 0 {
+            return TestResult::Fail("r8169 short csum frame was not finished in software");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_tx_offload_plan);
 }

@@ -1555,14 +1555,18 @@ pub fn v2_csum_words(
     })
 }
 
-/// Build the v2 TSO words: `GTSENV` + `GTTCPHO` in word0, MSS +
-/// IP/TCP checksum bits in word1. Mirrors
-/// `rtl8169_tso_csum_v2`, including its OR of the IPv6 checksum
-/// bit into the MSS field for IPv6 (the bit doubles as MSS bit
-/// 10 there; Linux ORs it unconditionally, so this builder does
-/// too rather than inventing a different layout). `None` when
-/// `mss` exceeds [`MSS_MAX`] or `gt_tcpho` exceeds
+/// Build the v2 TSO words as the RTL8125/8126/8127 drivers program
+/// them: `GTSENV` + `GTTCPHO` in word0, MSS + IP/TCP checksum bits in
+/// word1. `None` when `mss` exceeds [`MSS_MAX`] or `gt_tcpho` exceeds
 /// [`GTTCPHO_MAX`].
+///
+/// LINUX-GAP (8125 family, kept unchanged on purpose): Linux's
+/// `rtl8169_tso_csum_v2` (r8169_main.c:4469-4489) puts *only* the MSS
+/// in opts2 for a TSO frame; the checksum bits belong to its
+/// CHECKSUM_PARTIAL arm. `TD1_IPv6_CS` is bit 28 = MSS bit 10, so for
+/// IPv6 this word also adds 1024 to any MSS below 1024. The r8169
+/// driver uses [`v2_tso_words_mss_only`]; moving the 8125 family over
+/// is that driver's change to make.
 pub fn v2_tso_words(
     ip: IpVersion,
     mss: u16,
@@ -1580,6 +1584,92 @@ pub fn v2_tso_words(
         word0: gtsenv | ((gt_tcpho as u32) << TCPHO_SHIFT),
         word1: v2_ip_cs(ip) | TD1_TCP_CS | ((mss as u32) << TD1_MSS_SHIFT) | tx_vlan_word(vlan),
     })
+}
+
+/// Build the v2 TSO words exactly as Linux's `rtl8169_tso_csum_v2`
+/// does for a GSO frame (r8169_main.c:4474-4489): word0 = `GTSENV4` /
+/// `GTSENV6` | transport offset << `GTTCPHO_SHIFT`; word1 = MSS <<
+/// `TD1_MSS_SHIFT` and nothing else (plus the VLAN insert field from
+/// `rtl8169_tx_vlan_tag`). `None` when `mss` exceeds [`MSS_MAX`] or
+/// `gt_tcpho` exceeds [`GTTCPHO_MAX`] — Linux's `features_check` drops
+/// TSO for such frames (:4663-4665).
+pub fn v2_tso_words_mss_only(
+    ip: IpVersion,
+    mss: u16,
+    gt_tcpho: u16,
+    vlan: Option<u16>,
+) -> Option<OffloadWords> {
+    if mss > MSS_MAX || gt_tcpho > GTTCPHO_MAX {
+        return None;
+    }
+    let gtsenv = match ip {
+        IpVersion::V4 => TD1_GTSENV4,
+        IpVersion::V6 => TD1_GTSENV6,
+    };
+    Some(OffloadWords {
+        word0: gtsenv | ((gt_tcpho as u32) << TCPHO_SHIFT),
+        word1: ((mss as u32) << TD1_MSS_SHIFT) | tx_vlan_word(vlan),
+    })
+}
+
+/// `ETH_ZLEN`: the shortest frame the chip may checksum.
+pub const ETH_ZLEN: usize = 60;
+
+/// Whether Linux's `rtl8169_features_check` (r8169_main.c:4666-4675)
+/// withdraws hardware checksumming for a CHECKSUM_PARTIAL frame of
+/// `len` bytes whose transport header is at `tcpho`: frames shorter
+/// than `ETH_ZLEN` ("work around hw bug on some chip versions", commit
+/// 847f0a2bfd2f, all chips), and — on csum-v2 chips — offsets beyond
+/// `TCPHO_MAX`, plus every frame on a chip whose
+/// `rtl_quirk_packet_padto` is non-zero — among the 8168 versions this
+/// driver binds, VER_34 (its pad-to is always `ETH_ZLEN`).
+pub const fn csum_needs_software(len: usize, tcpho: u16, csum_v2: bool, ver: u32) -> bool {
+    len < ETH_ZLEN || (csum_v2 && tcpho > TCPHO_MAX) || ver == 34
+}
+
+/// `rtl_quirk_packet_padto` (r8169_main.c:4425) for the 8168 versions
+/// this driver binds: VER_34 frames are padded to `ETH_ZLEN` by the
+/// driver; every other 8168 pads short frames itself (0 = no pad).
+pub const fn quirk_packet_padto(ver: u32) -> usize {
+    if ver == 34 {
+        ETH_ZLEN
+    } else {
+        0
+    }
+}
+
+/// Finish a stack-seeded L4 checksum in software — Linux's
+/// `skb_checksum_help`, the path `features_check`'s withdrawal sends a
+/// CHECKSUM_PARTIAL frame down: the one's-complement sum of everything
+/// from the transport header to the end (the checksum field holds the
+/// stack's pseudo-header seed), folded and inverted, with 0 sent as
+/// 0xffff (`CSUM_MANGLED_0`). The field is at +16 (TCP) / +6 (UDP).
+/// `None` when the frame is too short to hold the field or the kind
+/// has no 16-bit checksum (SCTP).
+pub fn sw_l4_checksum(frame: &mut [u8], kind: narf_net::L4CsumKind, tcpho: usize) -> Option<()> {
+    let field = match kind {
+        narf_net::L4CsumKind::Tcp => tcpho + 16,
+        narf_net::L4CsumKind::Udp => tcpho + 6,
+        narf_net::L4CsumKind::Sctp => return None,
+    };
+    if field + 2 > frame.len() {
+        return None;
+    }
+    let mut sum: u32 = 0;
+    let mut chunks = frame[tcpho..].chunks_exact(2);
+    for c in &mut chunks {
+        sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+    }
+    if let [last] = chunks.remainder() {
+        sum += (*last as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let csum = !(sum as u16);
+    let csum = if csum == 0 { 0xffff } else { csum };
+    frame[field..field + 2].copy_from_slice(&csum.to_be_bytes());
+    Some(())
 }
 
 /// Build the v1 checksum-offload words (word0 carries the csum
@@ -2420,8 +2510,27 @@ mod tests {
         if t.word0 != TD1_GTSENV4 | (34u32 << 18) {
             return TestResult::Fail("v2 TSO word0 must carry GTSENV4 + GTTCPHO");
         }
+        // LINUX-GAP pin: the 8125 family's builder keeps the csum bits
+        // in TSO opts2 (Linux puts only the MSS there; see
+        // v2_tso_words_mss_only). Changing this is the 8125 drivers' fix.
         if t.word1 != TD1_IPV4_CS | TD1_TCP_CS | (1460u32 << 18) {
             return TestResult::Fail("v2 TSO word1 must carry MSS + csum bits");
+        }
+        // Linux's rtl8169_tso_csum_v2 (r8169_main.c:4486-4488): word0 =
+        // GTSENV | offset << 18, word1 = mss << 18 only. IPv6 MSS 536:
+        // no bit 28 (TD1_IPv6_CS) leaking into the MSS field.
+        match v2_tso_words_mss_only(IpVersion::V6, 536, 54, None) {
+            Some(w) if w.word0 == TD1_GTSENV6 | (54u32 << 18) && w.word1 == 536u32 << 18 => {}
+            _ => return TestResult::Fail("Linux-shaped v2 TSO words mismatch"),
+        }
+        match v2_tso_words_mss_only(IpVersion::V4, 1460, 34, Some(0x0064)) {
+            Some(w) if w.word1 == (1460u32 << 18) | (1 << 17) | 0x6400 => {}
+            _ => return TestResult::Fail("Linux-shaped v2 TSO VLAN word mismatch"),
+        }
+        if v2_tso_words_mss_only(IpVersion::V4, 0x800, 34, None).is_some()
+            || v2_tso_words_mss_only(IpVersion::V4, 1460, 0x80, None).is_some()
+        {
+            return TestResult::Fail("Linux-shaped v2 TSO accepted an overflow");
         }
         // SCTP and out-of-range values are rejected, never guessed.
         if v2_csum_words(L4CsumKind::Sctp, IpVersion::V4, 34, None).is_some() {
@@ -2454,6 +2563,68 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/realtek-features", smoke_features_offload_words);
+
+    fn smoke_features_sw_checksum_fallback() -> TestResult {
+        // features_check: < ETH_ZLEN (60) loses HW csum on every chip;
+        // TCPHO > 0x3ff on csum-v2 chips.
+        if !csum_needs_software(54, 34, true, 51) || csum_needs_software(60, 34, true, 51) {
+            return TestResult::Fail("short-frame csum withdrawal boundary mismatch");
+        }
+        if !csum_needs_software(1500, 0x400, true, 51)
+            || csum_needs_software(1500, 0x400, false, 17)
+        {
+            return TestResult::Fail("TCPHO withdrawal must apply to csum-v2 chips only");
+        }
+        // VER_34: rtl_quirk_packet_padto is ETH_ZLEN, so HW csum is never
+        // used and short frames are padded by the driver.
+        if !csum_needs_software(1500, 34, true, 34)
+            || quirk_packet_padto(34) != 60
+            || quirk_packet_padto(51) != 0
+        {
+            return TestResult::Fail("VER_34 pad quirk mismatch");
+        }
+        // skb_checksum_help over a 54-byte IPv4/TCP ACK whose checksum
+        // field holds the pseudo-header seed. Oracle: the RFC 1071 sum of
+        // the TCP segment with the final field must be 0xffff.
+        let mut f = [0u8; 54];
+        f[12] = 0x08;
+        f[14] = 0x45;
+        let tcp = 34;
+        for (i, b) in f[tcp..].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7);
+        }
+        f[tcp + 16] = 0x12;
+        f[tcp + 17] = 0x34;
+        let seed = 0x1234u32;
+        if sw_l4_checksum(&mut f, narf_net::L4CsumKind::Tcp, tcp).is_none() {
+            return TestResult::Fail("sw checksum refused a valid TCP frame");
+        }
+        // Re-sum with the seed in place of the result: data + seed +
+        // result folds to 0xffff.
+        let mut sum: u32 = seed;
+        for c in f[tcp..].chunks(2) {
+            sum += u16::from_be_bytes([c[0], c[1]]) as u32;
+        }
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        if sum != 0xffff {
+            return TestResult::Fail("sw checksum does not complete the one's-complement sum");
+        }
+        // UDP field at +6; a frame too short for the field is refused.
+        let mut u = [0u8; 40];
+        if sw_l4_checksum(&mut u, narf_net::L4CsumKind::Udp, 34).is_some() {
+            return TestResult::Fail("sw checksum wrote past a short UDP frame");
+        }
+        if sw_l4_checksum(&mut f, narf_net::L4CsumKind::Sctp, tcp).is_some() {
+            return TestResult::Fail("sw checksum accepted SCTP");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/realtek-features",
+        smoke_features_sw_checksum_fallback
+    );
 
     fn smoke_features_xid_decode() -> TestResult {
         // TxConfig values are synthesized: XID in bits 29:20.
