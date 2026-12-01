@@ -57,6 +57,23 @@ use sec::{Credential, MfpRx, MfpState, RsnPlan};
 /// `WMI_FIXED_RATE_NONE` clears a VDEV or peer fixed-rate override.
 const WMI_FIXED_RATE_NONE: u32 = 0xffff;
 
+/// The wiphy's cipher suites, exactly ath11k's `cipher_suites[]` in its
+/// order (mac.c `__ath11k_mac_register`): the five firmware data ciphers
+/// ([`firmware_key_cipher`]) and the four BIP suites ath11k leaves to
+/// mac80211's software (`ath11k_mac_op_set_key` returns 1). Both the
+/// built-in netdev and the module's REGISTER_WIPHY advertise this list.
+pub(crate) const CIPHER_SUITES: [u32; 9] = [
+    CIPHER_SUITE_TKIP,
+    CIPHER_SUITE_CCMP,
+    narf_wireless::CIPHER_SUITE_AES_CMAC,
+    narf_wireless::CIPHER_SUITE_BIP_CMAC_256,
+    narf_wireless::CIPHER_SUITE_BIP_GMAC_128,
+    narf_wireless::CIPHER_SUITE_BIP_GMAC_256,
+    CIPHER_SUITE_GCMP,
+    CIPHER_SUITE_GCMP_256,
+    CIPHER_SUITE_CCMP_256,
+];
+
 /// Map the cfg80211 suite selector to the firmware key command.  CCMP-128
 /// and CCMP-256 share WMI's AES-CCM selector; likewise the two GCMP key
 /// sizes share AES-GCM.  The data-path descriptor uses the original key

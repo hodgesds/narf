@@ -1412,3 +1412,47 @@ kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_sec_autoconnect_picks_wpa1
 );
+
+/// The advertised wiphy ciphers are exactly Linux ath11k's
+/// `cipher_suites[]` (mac.c `__ath11k_mac_register`), in its order, for
+/// both builds (the built-in netdev's `cipher_suites()` and the module's
+/// REGISTER_WIPHY use this one list): WLAN_CIPHER_SUITE_TKIP, CCMP,
+/// AES_CMAC, BIP_CMAC_256, BIP_GMAC_128, BIP_GMAC_256, GCMP, GCMP_256,
+/// CCMP_256. Each data suite has a WMI key selector, each BIP suite the
+/// host BIP; WEP (not in ath11k's list) has neither.
+fn smoke_ath11k_sec_cipher_suites_match_linux() -> TestResult {
+    use super::mac::sec::bip_cipher;
+    run(|| {
+        let linux: [u32; 9] = [
+            0x000f_ac02,
+            0x000f_ac04,
+            0x000f_ac06,
+            0x000f_ac0d,
+            0x000f_ac0b,
+            0x000f_ac0c,
+            0x000f_ac08,
+            0x000f_ac09,
+            0x000f_ac0a,
+        ];
+        ensure!(super::mac::CIPHER_SUITES == linux, "ath11k cipher_suites[]");
+        for s in linux {
+            let data = super::mac::firmware_key_cipher(s).is_some();
+            let bip = bip_cipher(s).is_some();
+            ensure!(
+                data != bip,
+                "each suite is a WMI data cipher xor a host BIP"
+            );
+        }
+        for wep in [0x000f_ac01, 0x000f_ac05] {
+            ensure!(
+                super::mac::firmware_key_cipher(wep).is_none() && bip_cipher(wep).is_none(),
+                "WEP is not advertised or installed"
+            );
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_sec_cipher_suites_match_linux
+);

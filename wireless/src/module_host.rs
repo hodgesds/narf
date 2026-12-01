@@ -214,8 +214,10 @@ pub const SECURITY_SAE: u8 = 2;
 /// elements (RSNE / RSNXE / ...). Only with [`FLAG_EXTERNAL_SME`].
 pub const SECURITY_EXTERNAL: u8 = 3;
 
-/// Wire limits.
-const MAX_CIPHERS: usize = 8;
+/// Wire limits. Ciphers must be distinct known suites, so their count is
+/// bounded by [`KNOWN_CIPHERS`]: all nine of ath11k's `cipher_suites[]`
+/// (mac.c `__ath11k_mac_register`) fit.
+const MAX_CIPHERS: usize = KNOWN_CIPHERS.len();
 const MAX_BANDS: usize = 3;
 const MAX_CHANNELS_PER_BAND: usize = 64;
 const MAX_CHANNEL_NUMBER: u32 = 233;

@@ -1233,18 +1233,8 @@ fn encode_register_wiphy(ifindex: u32, mac_addr: [u8; 6], m: &PciMac) -> Vec<u8>
     {
         hw |= 4;
     }
-    // `ath11k_mac_register`'s suites the host recognises (TKIP left out:
-    // the host advertises at most eight, and TKIP is the one to drop).
-    let ciphers = [
-        narf_wireless::CIPHER_SUITE_CCMP,
-        narf_wireless::CIPHER_SUITE_GCMP,
-        narf_wireless::CIPHER_SUITE_CCMP_256,
-        narf_wireless::CIPHER_SUITE_GCMP_256,
-        narf_wireless::CIPHER_SUITE_AES_CMAC,
-        narf_wireless::CIPHER_SUITE_BIP_CMAC_256,
-        narf_wireless::CIPHER_SUITE_BIP_GMAC_128,
-        narf_wireless::CIPHER_SUITE_BIP_GMAC_256,
-    ];
+    // ath11k's `cipher_suites[]`, the built-in netdev's list too.
+    let ciphers = super::mac::CIPHER_SUITES;
     let bands: Vec<(u32, &Vec<u8>)> = [(2412u32, &b2), (5180, &b5), (5955, &b6)]
         .into_iter()
         .filter(|(_, list)| !list.is_empty())

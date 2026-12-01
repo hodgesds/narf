@@ -264,6 +264,11 @@ fn smoke_module_host_register_wiphy_decode_rejects_malformed() -> TestResult {
     }
     cases.push(r(0x1, 0x1, 0, 17, &[], &[(2412, &[1])])); // too many scan SSIDs
     cases.push(r(0x1, 0x1, 0, 0, &[0x000f_ac99], &[(2412, &[1])])); // unknown cipher
+    let twice = [crate::CIPHER_SUITE_CCMP, crate::CIPHER_SUITE_CCMP];
+    cases.push(r(0x1, 0x1, 0, 0, &twice, &[(2412, &[1])])); // duplicate cipher
+    let mut ten = KNOWN_CIPHERS.to_vec();
+    ten.push(crate::CIPHER_SUITE_CCMP);
+    cases.push(r(0x1, 0x1, 0, 0, &ten, &[(2412, &[1])])); // past the known set
     cases.push(r(0x1, 0x1, 0, 0, &[], &[])); // zero bands
     cases.push(r(0x1, 0x1, 0, 0, &[], &[(3000, &[1])])); // unmapped band
     cases.push(r(0x1, 0x1, 0, 0, &[], &[(2412, &[1]), (2437, &[6])])); // duplicate band
@@ -273,6 +278,26 @@ fn smoke_module_host_register_wiphy_decode_rejects_malformed() -> TestResult {
         if decode_register_wiphy(case) != Err(-22) {
             return TestResult::Fail("malformed REGISTER_WIPHY was accepted");
         }
+    }
+    // All nine suites of ath11k's `cipher_suites[]` (mac.c
+    // `__ath11k_mac_register`) register, in Linux's order.
+    let ath11k = [
+        crate::CIPHER_SUITE_TKIP,
+        crate::CIPHER_SUITE_CCMP,
+        crate::CIPHER_SUITE_AES_CMAC,
+        crate::CIPHER_SUITE_BIP_CMAC_256,
+        crate::CIPHER_SUITE_BIP_GMAC_128,
+        crate::CIPHER_SUITE_BIP_GMAC_256,
+        crate::CIPHER_SUITE_GCMP,
+        crate::CIPHER_SUITE_GCMP_256,
+        crate::CIPHER_SUITE_CCMP_256,
+    ];
+    if decode_register_wiphy(&r(0x1, 0x1, 0, 0, &ath11k, &[(2412, &[1])]))
+        .map(|d| d.ciphers)
+        .as_deref()
+        != Ok(&ath11k[..])
+    {
+        return TestResult::Fail("ath11k's nine cipher suites were refused or reordered");
     }
     // The undefined bits are exactly 0x40 and 0x80 today, and every
     // defined flag on its own is accepted.

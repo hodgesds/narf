@@ -514,7 +514,7 @@ nl80211 resolves wiphy ↔ netdev by name, so the two form one `wlan0`.
 
 | Opcode | Request | Reply |
 |---|---|---|
-|1 REGISTER_WIPHY|ifindex u32 (the module's own netdev on this device), MAC[6], modes u32, hw_caps u8, cipher count u8<=8, band count u8 1..3, flags u8, max scan SSIDs u8<=16, reserved u8, max scan IE len u16<=2048; cipher suites u32[]; per band freq u32, channel count u8 1..64, reserved u8, channels u8[]|assigned wiphy index u32|
+|1 REGISTER_WIPHY|ifindex u32 (the module's own netdev on this device), MAC[6], modes u32, hw_caps u8, cipher count u8<=9 (distinct known suites: ath11k's full `cipher_suites[]` fits), band count u8 1..3, flags u8, max scan SSIDs u8<=16, reserved u8, max scan IE len u16<=2048; cipher suites u32[]; per band freq u32, channel count u8 1..64, reserved u8, channels u8[]|assigned wiphy index u32|
 |2 SCAN_RESULT|BSSID[6], channel u8, security u8 (open/WEP/WPA/WPA2/WPA3=0..4), frequency u32, RSSI i8, reserved u8, SSID len u8<=32, reserved u8, IE len u16<=2048, SSID, IEs|empty|
 |3 SCAN_DONE|status i32 (0, or a negative errno)|empty|
 |4 CONNECT_RESULT|802.11 status u16 (0 = success), reserved u16, BSSID[6], reserved u16, frequency u32|empty; success raises carrier|

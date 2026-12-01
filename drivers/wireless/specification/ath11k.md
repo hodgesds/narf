@@ -2979,7 +2979,8 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   (`Mac::ext_add_key` → the same `install_key` / PTK replacement path
   the in-kernel supplicant and PTK rekey use, all BIP suites kept in host
   software while WMI installs data ciphers TKIP, CCMP-128/256, and
-  GCMP-128/256, KRACK re-installs ignored), DEL_KEY, and the port opens on
+  GCMP-128/256, KRACK re-installs ignored; both builds advertise exactly
+  ath11k's `cipher_suites[]`, `mac::CIPHER_SUITES`), DEL_KEY, and the port opens on
   SET_STATION AUTHORIZED (`Mac::ext_set_authorized`); the in-kernel
   supplicant and its group / PTK rekey never run for such an
   association. These calls arrive in the netlink syscall, which cannot

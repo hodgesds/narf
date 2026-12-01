@@ -3219,17 +3219,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
         // `ath11k_mac_register`'s full cipher set. The five data suites
         // travel through WMI and are reflected in the TCL/REO descriptor;
         // BIP remains host MFP as ath11k returns `1` from set_key for it.
-        &[
-            narf_wireless::CIPHER_SUITE_TKIP,
-            narf_wireless::CIPHER_SUITE_CCMP,
-            narf_wireless::CIPHER_SUITE_AES_CMAC,
-            narf_wireless::CIPHER_SUITE_BIP_CMAC_256,
-            narf_wireless::CIPHER_SUITE_BIP_GMAC_128,
-            narf_wireless::CIPHER_SUITE_BIP_GMAC_256,
-            narf_wireless::CIPHER_SUITE_GCMP,
-            narf_wireless::CIPHER_SUITE_GCMP_256,
-            narf_wireless::CIPHER_SUITE_CCMP_256,
-        ]
+        &super::mac::CIPHER_SUITES
     }
 
     fn supports_gtk_rekey_offload(&self) -> bool {
