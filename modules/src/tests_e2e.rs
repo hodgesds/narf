@@ -2508,9 +2508,11 @@ const AQC1XX_PCI_IDS: [u16; 25] = [
 /// The real `aqc1xx.ko` (`narf-drivers-net-aqc1xx --features module`: the
 /// whole Atlantic driver, both register backends, over the module backend
 /// of its OS facade). QEMU has no Atlantic NIC, so this loads the image,
-/// resolves every import (including the netdev / PM exports it needs),
+/// resolves every import (including the netdev / PM exports it needs, and
+/// the datapath ones: queue contract, owned frames and pools, rings, XDP),
 /// checks the 25 `aq_pci_tbl` rows, lets one probe decline a token it does
-/// not own, and unloads.
+/// not own, and unloads. The datapath itself runs first on hardware; its
+/// kernel side is covered by the `modules/kabi` smokes (`kabi_data_tests`).
 fn e2e_aqc1xx_module_registration() -> TestResult {
     use narf_bus::driver_match::{__module_thunk_for_test, count};
     const VENDOR: u16 = 0x1D6A;
@@ -2550,6 +2552,34 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
     let imports = CONTROL_PLANE
         .iter()
         .all(|name| image.windows(name.len()).any(|w| w == *name));
+    // The module's datapath is the built-in one over the netdev datapath
+    // exports (`kabi_data*.rs`): the queue contract, owned frames and pools,
+    // the registry adapter's rings and native XDP are imports, which must
+    // all resolve (cap-gated) for init to run. Searched in the decompressed
+    // image: the staged fixture is LZ4.
+    const DATAPATH: [&[u8]; 12] = [
+        b"narf_netif_set_tx_frame_callback\0",
+        b"narf_netif_set_tx_backpressure\0",
+        b"narf_netif_set_tx_pools\0",
+        b"narf_txq_create\0",
+        b"narf_txq_op\0",
+        b"narf_txpool_create\0",
+        b"narf_txf_recycle\0",
+        b"narf_tx_tstamp_op\0",
+        b"narf_netif_publish_rings\0",
+        b"narf_netif_ring_rx\0",
+        b"narf_netif_set_xdp\0",
+        b"narf_xdp_run\0",
+    ];
+    if let Some(missing) = DATAPATH
+        .find(|needle| !image.windows(needle.len()).any(|w| w == **needle))
+    {
+        narf_console::write_str(&format!(
+            "aqc1xx.ko: no import {}\n",
+            core::str::from_utf8(&missing[..missing.len() - 1]).unwrap_or("?")
+        ));
+        return TestResult::Fail("aqc1xx.ko does not run its datapath over the datapath exports");
+    }
     let before = count();
     let Ok(module) = sys_init_module_with_params(&image, "domain=driver2") else {
         return TestResult::Fail("aqc1xx module relocation or init failed");

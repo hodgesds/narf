@@ -181,6 +181,15 @@ pub fn vec_fired(v: u8) -> u64 {
     slot(v).map_or(0, |s| s.fired.load(Ordering::Acquire))
 }
 
+/// The kernel vector bound to vector id `v` (an `Interface::queue_affinity`
+/// IRQ for the registry adapter).
+pub fn vec_kernel(v: u8) -> Option<u32> {
+    slot(v)
+        .filter(|s| s.used.load(Ordering::Acquire))
+        .map(|s| s.kvec.load(Ordering::Acquire))
+        .filter(|&k| k != u32::MAX)
+}
+
 /// Whether vector id `v` is reserved.
 pub fn vec_live(v: u8) -> bool {
     slot(v).is_some_and(|s| s.used.load(Ordering::Acquire))
@@ -198,10 +207,13 @@ extern "C" fn irq_upcall(cookie: u64) -> i32 {
     0
 }
 
-/// The per-device 1 ms poller: the executor's heartbeat, then the netif
-/// admin-state sample ([`super::narf_net::iface::poll_admin`]).
+/// The per-device 1 ms poller: the executor's heartbeat, the netif
+/// admin-state sample ([`super::narf_net::iface::poll_admin`]) and the
+/// registry adapter's queue info and ring attachment
+/// ([`super::data_rx::poll`]).
 pub extern "C" fn poll_upcall(cookie: u64) -> i32 {
     super::narf_net::iface::poll_admin(cookie);
+    super::data_rx::poll(cookie);
     run();
     if EXEC.is_stopped() {
         1

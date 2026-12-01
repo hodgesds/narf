@@ -71,6 +71,12 @@ pub mod narf_io {
     /// (`narf_dma_alloc_mapped`): its CPU mapping, device address and
     /// length. Dropping it returns it to the [`cache`] of its size class,
     /// or frees it (`narf_dma_free`).
+    ///
+    /// The buffer of an owned frame the stack handed over
+    /// (`super::super::data`, `narf_netif_set_tx_frame_callback`) is a
+    /// kernel buffer named by its frame handle: dropping it ends the frame
+    /// (`narf_txf_free`), and [`pool::DmaPool::release`] recycles it into
+    /// the kernel pool it came from (`narf_txf_recycle`).
     #[derive(Debug)]
     pub struct DmaBuffer {
         dev: u64,
@@ -80,6 +86,8 @@ pub mod narf_io {
         len: usize,
         /// The allocation's size class (its reserved length).
         class: usize,
+        /// `handle` is a kernel frame handle of device `dev`.
+        kernel: bool,
     }
 
     /// Freed buffers kept for reuse, by device and size class.
@@ -172,10 +180,42 @@ pub mod narf_io {
             // SAFETY: as `as_slice`; `&mut self` makes the view exclusive.
             unsafe { core::slice::from_raw_parts_mut(self.cpu as *mut u8, self.len) }
         }
+
+        /// The buffer of kernel frame `handle` of device `dev`: `len` bytes
+        /// at CPU address `cpu`, device address `bus` (the frame record).
+        pub(crate) fn kernel_frame(dev: u64, handle: u64, cpu: usize, bus: u64, len: usize) -> Self {
+            Self {
+                dev,
+                handle,
+                cpu,
+                bus,
+                len,
+                class: 0,
+                kernel: true,
+            }
+        }
+
+        /// The kernel frame `(dev, handle)` behind this buffer, given up
+        /// without ending the frame (the kernel takes it back); `None` for
+        /// a module allocation, which is dropped.
+        pub(crate) fn into_kernel_frame(self) -> Option<(u64, u64)> {
+            if !self.kernel {
+                drop(self);
+                return None;
+            }
+            let this = core::mem::ManuallyDrop::new(self);
+            Some((this.dev, this.handle))
+        }
     }
 
     impl Drop for DmaBuffer {
         fn drop(&mut self) {
+            if self.kernel {
+                // SAFETY: the frame handle the kernel handed this buffer
+                // with; nothing reads the buffer after this.
+                let _ = unsafe { super::super::data_ffi::narf_txf_free(self.dev, self.handle) };
+                return;
+            }
             let class = cache::class(self.class).filter(|&c| c == self.class);
             if class.is_some()
                 && cache::put((self.dev, self.handle, self.cpu, self.bus, self.class))
@@ -206,6 +246,7 @@ pub mod narf_io {
                 bus,
                 len,
                 class,
+                kernel: false,
             });
         }
         let want = class.unwrap_or(len);
@@ -225,6 +266,7 @@ pub mod narf_io {
             // A class buffer is recycled only while the kernel reserved the
             // whole class (`rlen >= want`).
             class: if rlen >= want { want } else { rlen },
+            kernel: false,
         })
     }
 
@@ -265,6 +307,7 @@ pub mod narf_io {
             len,
             // Ring memory is not recycled through the size-class cache.
             class: 0,
+            kernel: false,
         })
     }
 
@@ -276,76 +319,89 @@ pub mod narf_io {
         }
     }
 
-    /// `narf_io::pool`: per-queue pools of coherent TX buffers.
+    /// `narf_io::pool`: per-queue pools of coherent TX buffers, kernel
+    /// pools the stack builds frames in (`narf_txpool_create`).
     pub mod pool {
-        use alloc::vec::Vec;
-
-        use narf_module_rt::sync::SpinLock;
-
+        use super::super::super::data_ffi as ffi;
         use super::super::narf_lib_id::DomainId;
-        use super::{alloc_coherent, DmaBuffer};
+        use super::DmaBuffer;
 
-        /// `DmaPool`: up to `capacity` buffers of `buf_len` bytes, allocated
-        /// on demand (`acquire`) and returned by `release`.
+        /// `DmaPool`: a kernel `narf_io::pool::DmaPool` of up to `capacity`
+        /// buffers of `buf_len` bytes in the module's domain, by handle.
         ///
-        /// Built in, a queue's pool is handed to the stack, which builds TCP /
-        /// UDP frames in its buffers (`enable_zero_copy_tx_context`). No
-        /// stack frame reaches a module in a pool buffer (the module TX
-        /// callback lends bytes), so `prefill` reserves nothing here: a
-        /// pool only holds what `acquire` allocated and `release` returned.
+        /// Built in and here alike, a queue's pool is handed to the stack
+        /// (`enable_zero_copy_tx_context`), which builds TCP / UDP frames
+        /// in its buffers and sends them owned; the clean gives a frame's
+        /// buffer back with [`Self::release`]. The module never takes a
+        /// buffer itself: the stack copies a lent frame into the pool
+        /// (`try_xmit_copy`) before the module sees it, so
+        /// [`Self::try_acquire`] / [`Self::acquire`] have nothing to hand
+        /// out.
         #[derive(Debug)]
         pub struct DmaPool {
+            handle: u64,
             buf_len: usize,
-            domain: DomainId,
-            capacity: usize,
-            free: SpinLock<Vec<DmaBuffer>>,
-            outstanding: SpinLock<usize>,
         }
 
         impl DmaPool {
-            pub fn new(buf_len: usize, domain: DomainId, capacity: usize) -> Self {
-                Self {
-                    buf_len,
-                    domain,
-                    capacity,
-                    free: SpinLock::new(Vec::new()),
-                    outstanding: SpinLock::new(0),
+            /// 0 handle (an empty pool nothing can use) when the kernel
+            /// refused the sizes or the module's domain.
+            pub fn new(buf_len: usize, _domain: DomainId, capacity: usize) -> Self {
+                // SAFETY: plain values.
+                let handle = unsafe { ffi::narf_txpool_create(buf_len, capacity) };
+                Self { handle, buf_len }
+            }
+            /// The kernel pool's handle (`narf_netif_set_tx_pools`).
+            pub(crate) fn handle(&self) -> u64 {
+                self.handle
+            }
+            fn op(&self, op: u32, arg: u64) -> usize {
+                if self.handle == 0 {
+                    return 0;
                 }
+                // SAFETY: plain values; the kernel checks the handle.
+                let r = unsafe { ffi::narf_txpool_op(self.handle, op, arg) };
+                usize::try_from(r).unwrap_or(0)
             }
             pub fn buf_len(&self) -> usize {
                 self.buf_len
             }
             pub fn available(&self) -> usize {
-                self.free.lock().len()
+                self.op(ffi::POOL_AVAILABLE, 0)
             }
-            /// Reserve nothing (see the type docs).
-            pub fn prefill(&self, _n: usize) -> usize {
-                0
+            /// Pre-allocate up to `n` buffers (`DmaPool::prefill`).
+            pub fn prefill(&self, n: usize) -> usize {
+                self.op(ffi::POOL_PREFILL, n as u64)
             }
-            /// A free buffer, without allocating.
+            /// None: see the type docs.
             pub fn try_acquire(&self) -> Option<DmaBuffer> {
-                let b = self.free.lock().pop()?;
-                *self.outstanding.lock() += 1;
-                Some(b)
+                None
             }
-            /// A free buffer, allocating one while under capacity.
+            /// None: see the type docs.
             pub fn acquire(&self) -> Option<DmaBuffer> {
-                if let Some(b) = self.try_acquire() {
-                    return Some(b);
-                }
-                let mut out = self.outstanding.lock();
-                if *out + self.free.lock().len() >= self.capacity {
-                    return None;
-                }
-                let b = alloc_coherent(self.buf_len, self.domain).ok()?;
-                *out += 1;
-                Some(b)
+                None
             }
+            /// A sent frame's buffer back to the pool (`DmaPool::release`:
+            /// a buffer shorter than the pool's is freed); a module
+            /// allocation is just freed.
             pub fn release(&self, buf: DmaBuffer) {
-                let mut out = self.outstanding.lock();
-                *out = out.saturating_sub(1);
-                if buf.len() >= self.buf_len {
-                    self.free.lock().push(buf);
+                if let Some((dev, frame)) = buf.into_kernel_frame() {
+                    // SAFETY: the frame handle the buffer carried; the
+                    // kernel ends the frame either way.
+                    let r = unsafe { ffi::narf_txf_recycle(dev, frame, self.handle) };
+                    if r != 0 {
+                        // SAFETY: as above (a foreign pool: the frame ends).
+                        let _ = unsafe { ffi::narf_txf_free(dev, frame) };
+                    }
+                }
+            }
+        }
+
+        impl Drop for DmaPool {
+            fn drop(&mut self) {
+                if self.handle != 0 {
+                    // SAFETY: the pool's own handle, released once.
+                    let _ = unsafe { ffi::narf_txpool_release(self.handle) };
                 }
             }
         }

@@ -15,18 +15,17 @@
 //! [`iface::poll_admin`], and handed to the driver's `OpenStopTarget` as
 //! built in), the driver's own `IFF_UP` changes (`narf_netif_set_admin`)
 //! and the stack's MAC / MTU / rx-mode changes to the driver's
-//! `DeviceControl` (`narf_netif_set_config_callback`). What does not, with
-//! no KABI behind it yet: the stack-facing `Interface` / `HwNic` registry
-//! adapter and its frame rings (owned-frame send, per-queue RX rings),
-//! ethtool (`NicControl`), the TX-queue backpressure contract and the
-//! bypass classifier (XDP).
+//! `DeviceControl` (`narf_netif_set_config_callback`). The datapath —
+//! owned frames, the TX-queue contract, zero-copy pools, TX timestamps
+//! (`super::data`), the `Interface` registry adapter and its rings
+//! (`super::data_rx`) and native XDP (`super::data_xdp`) — has its own
+//! files. What does not reach the kernel, with no KABI behind it yet:
+//! the `HwNic` view and ethtool (`NicControl`).
 
 #![allow(clippy::result_unit_err)]
 
 pub mod narf_net {
     use alloc::vec::Vec;
-
-    pub use super::super::bus::narf_io::DmaBuffer;
 
     /// Slots of the registry's frame rings.
     pub const RX_RING_N: usize = 256;
@@ -126,107 +125,9 @@ pub mod narf_net {
         pub vlan_insert: bool,
     }
 
-    /// `Frame`: an owned frame in a coherent DMA buffer.
-    #[derive(Debug)]
-    pub struct Frame {
-        buf: DmaBuffer,
-        offset: u32,
-        len: u32,
-        queue: u16,
-        rx_meta: RxMeta,
-        tx_meta: TxMeta,
-        tx_timing: TxTiming,
-    }
-
-    impl Frame {
-        pub fn new(buf: DmaBuffer, len: u32) -> Self {
-            Self::with_offset_on_queue(buf, 0, len, 0)
-        }
-        pub fn with_offset_on_queue(buf: DmaBuffer, offset: u32, len: u32, queue: u16) -> Self {
-            Self {
-                buf,
-                offset,
-                len,
-                queue,
-                rx_meta: RxMeta::default(),
-                tx_meta: TxMeta::plain(),
-                tx_timing: TxTiming::default(),
-            }
-        }
-        pub fn set_tx_charge(&mut self, charge: txq::TxCharge) {
-            match charge {}
-        }
-        pub fn buf(&self) -> &DmaBuffer {
-            &self.buf
-        }
-        pub fn offset(&self) -> u32 {
-            self.offset
-        }
-        pub fn len(&self) -> u32 {
-            self.len
-        }
-        pub fn is_empty(&self) -> bool {
-            self.len == 0
-        }
-        pub fn queue(&self) -> u16 {
-            self.queue
-        }
-        pub fn payload(&self) -> &[u8] {
-            let s = self.buf.as_slice();
-            let start = (self.offset as usize).min(s.len());
-            let end = (start + self.len as usize).min(s.len());
-            &s[start..end]
-        }
-        pub fn payload_mut(&mut self) -> &mut [u8] {
-            let (off, len) = (self.offset as usize, self.len as usize);
-            let s = self.buf.as_mut_slice();
-            let start = off.min(s.len());
-            let end = (start + len).min(s.len());
-            &mut s[start..end]
-        }
-        pub fn tx_timing(&self) -> TxTiming {
-            self.tx_timing
-        }
-        pub fn tx_meta(&self) -> TxMeta {
-            self.tx_meta
-        }
-        pub fn set_rx_meta(&mut self, meta: RxMeta) {
-            self.rx_meta = meta;
-        }
-        /// The sender's timestamp request (none reaches a module frame).
-        pub fn tx_tstamp(&self) -> Option<&alloc::sync::Arc<raw_sock::TxTstamp>> {
-            None
-        }
-        /// The buffer and the frame length.
-        pub fn into_parts(self) -> (DmaBuffer, u32) {
-            (self.buf, self.len)
-        }
-    }
-
-    /// `narf_net::raw_sock`: socket TX timestamps (no socket of the stack
-    /// sends owned frames to a module).
-    pub mod raw_sock {
-        /// `complete_tx_timestamp`: no frame reaches a module with a
-        /// timestamp request here, so no TX timestamp is owed.
-        pub fn complete_tx_timestamp(_name: &str, _event: super::nic::Timestamp) -> bool {
-            false
-        }
-
-        /// A sender's timestamp request (uninhabited here).
-        #[derive(Debug)]
-        pub enum TxTstamp {}
-
-        impl TxTstamp {
-            /// `skb_tx_timestamp`.
-            pub fn skb_tx_timestamp(&self) {
-                match *self {}
-            }
-            /// `SKBTX_IN_PROGRESS`.
-            pub fn set_in_progress(&self) {
-                match *self {}
-            }
-        }
-    }
+    /// `Frame`, `raw_sock` and `txq`: the transmit datapath over the module
+    /// netdev datapath exports (`super::super::data`).
+    pub use super::super::data::{raw_sock, txq, Frame};
 
     use super::narf_ipc::{Consumer, Producer};
     use narf_module_rt::sync::SpinLock;
@@ -260,34 +161,37 @@ pub mod narf_net {
         }
     }
 
-    /// The net authority (uninhabited: a module holds none).
+    /// The registry authority: the kernel checks the module's own
+    /// interface at `narf_netif_publish_rings`, so this is a marker.
     #[derive(Debug)]
-    pub enum NetAuthority {}
+    pub struct NetAuthority;
 
     impl NetAuthority {
         pub fn derive(&self) -> Result<NetAuthority, ()> {
-            match *self {}
+            Ok(NetAuthority)
         }
     }
 
-    /// `trusted_net_authority`: none in a module.
+    /// `trusted_net_authority`.
     pub fn trusted_net_authority() -> Option<NetAuthority> {
-        None
+        Some(NetAuthority)
     }
 
-    /// The interface registry (unreachable without an authority).
+    /// The interface registry: the kernel's adapter for the driver's
+    /// `Interface` (`super::super::data_rx`).
     #[derive(Debug)]
     pub struct Registry;
 
     impl Registry {
         pub fn register<I: Interface + 'static>(
             &self,
-            auth: &NetAuthority,
-            _i: I,
+            _auth: &NetAuthority,
+            i: I,
         ) -> Result<(), ()> {
-            match *auth {}
+            super::super::data_rx::register(alloc::sync::Arc::new(i))
         }
-        pub fn unregister(&self, _name: &str) -> Result<(), ()> {
+        pub fn unregister(&self, name: &str) -> Result<(), ()> {
+            super::super::data_rx::unregister(name);
             Ok(())
         }
     }
@@ -302,139 +206,6 @@ pub mod narf_net {
     /// built in (`net/src/rss.rs` is kernel-free).
     pub(crate) use super::super::net_rss as rss;
 
-    /// `narf_net::txq`: the per-queue XOFF state.
-    pub mod txq {
-        use alloc::sync::Arc;
-        use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-        use super::{Frame, TxMeta};
-
-        /// `TxQueueGeometry`.
-        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-        pub struct TxQueueGeometry {
-            pub ring_len: u32,
-            pub max_frame_descs: u32,
-        }
-
-        /// `TxRefusal`.
-        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-        pub enum TxRefusal {
-            Busy,
-            Dropped,
-        }
-
-        /// A sender's byte charge (no sender charges module TX).
-        #[derive(Debug)]
-        pub enum TxCharge {}
-
-        /// `TxBackpressure` (not reachable from a module).
-        pub trait TxBackpressure: core::fmt::Debug + Send + Sync {
-            fn tx_queue_count(&self) -> u16;
-            fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>>;
-            fn tx_select_queue(&self, frame: &[u8]) -> u16;
-            fn tx_link_speed_mbps(&self) -> u32;
-            fn try_xmit(&self, q: u16, frame: Frame, meta: TxMeta) -> Result<(), TxRefusal>;
-            fn try_xmit_copy(
-                &self,
-                q: u16,
-                frame: &[u8],
-                meta: TxMeta,
-                charge: Option<TxCharge>,
-            ) -> Result<(), TxRefusal>;
-            fn tx_select_queue_skb(&self, frame: &[u8], skb: TxSkbInfo) -> u16 {
-                let _ = skb;
-                self.tx_select_queue(frame)
-            }
-            fn try_xmit_requeue(
-                &self,
-                q: u16,
-                frame: Frame,
-                meta: TxMeta,
-            ) -> Result<(), (TxRefusal, Option<Frame>)> {
-                self.try_xmit(q, frame, meta).map_err(|r| (r, None))
-            }
-            fn tx_uses_picked_queue(&self) -> bool {
-                false
-            }
-        }
-
-        /// The skb fields queue selection reads besides the frame.
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-        pub struct TxSkbInfo {
-            pub priority: u32,
-            pub rx_queue: Option<u16>,
-        }
-
-        /// `netdev_queue`'s `__QUEUE_STATE_DRV_XOFF` and counters.
-        #[derive(Debug)]
-        pub struct TxQueue {
-            geometry: TxQueueGeometry,
-            /// Bound to a live TX ring (`netdev_queue` of a real queue).
-            active: AtomicBool,
-            stopped: AtomicBool,
-            restarts: AtomicU64,
-            busy: AtomicU64,
-        }
-
-        impl TxQueue {
-            pub fn new(geometry: TxQueueGeometry) -> Arc<Self> {
-                Arc::new(Self {
-                    geometry,
-                    active: AtomicBool::new(true),
-                    stopped: AtomicBool::new(false),
-                    restarts: AtomicU64::new(0),
-                    busy: AtomicU64::new(0),
-                })
-            }
-            pub fn geometry(&self) -> TxQueueGeometry {
-                self.geometry
-            }
-            pub fn is_stopped(&self) -> bool {
-                self.stopped.load(Ordering::Acquire)
-            }
-            /// Unbind from the ring (nothing is queued in a module's qdisc).
-            pub fn deactivate(&self) {
-                self.active.store(false, Ordering::SeqCst);
-            }
-            pub fn activate(&self) {
-                self.active.store(true, Ordering::SeqCst);
-            }
-            pub fn is_active(&self) -> bool {
-                self.active.load(Ordering::SeqCst)
-            }
-            pub fn restarts(&self) -> u64 {
-                self.restarts.load(Ordering::Acquire)
-            }
-            pub fn busy(&self) -> u64 {
-                self.busy.load(Ordering::Acquire)
-            }
-            pub fn refused(&self) {
-                self.busy.fetch_add(1, Ordering::AcqRel);
-                self.stopped.store(true, Ordering::Release);
-            }
-            pub fn stop(&self) {
-                self.stopped.store(true, Ordering::Release);
-            }
-            /// Clear XOFF; whether it was set.
-            pub fn wake(&self) -> bool {
-                let was = self.stopped.swap(false, Ordering::AcqRel);
-                if was {
-                    self.restarts.fetch_add(1, Ordering::AcqRel);
-                }
-                was
-            }
-            pub fn reset(&self) {
-                self.stopped.store(false, Ordering::Release);
-            }
-            pub fn sent(&self, _bytes: u32, _free: impl Fn() -> u32) {}
-            pub fn completed(&self, _pkts: u32, _bytes: u64, _free: u32) {}
-            /// No stack sender waits on a module queue.
-            pub fn run_wakeups(&self) -> usize {
-                0
-            }
-        }
-    }
-
     /// `narf_net::nic`: the kernel's ethtool types and the `NicControl`
     /// ops a module carries across the KABI (`ctl_nic.rs`; the channel is
     /// `ctl.rs`).
@@ -447,137 +218,9 @@ pub mod narf_net {
     /// (`ctl_macsec.rs`).
     pub use super::super::ctl_macsec::macsec;
 
-    /// `narf_net::bypass`: XDP. No program can be attached to a module
-    /// interface (the classifier's attach path, `register_xdp_device`, is
-    /// not reachable through the KABI), so the RX clean always builds the
-    /// skb; the types keep the shared code compiling. `xdp_buff` is the
-    /// kernel's own (kernel-free) source.
-    pub mod bypass {
-        pub(crate) use super::super::super::net_xdp_buff as xdp_buff;
-
-        pub mod classifier {
-            use alloc::sync::Arc;
-            use alloc::vec::Vec;
-
-            pub(crate) use super::xdp_buff::{XdpBuff, XdpFrame};
-
-            /// `struct net_device_xdp_features` bits (`NETDEV_XDP_ACT_*`).
-            pub const NETDEV_XDP_ACT_BASIC: u64 = 1;
-            pub const NETDEV_XDP_ACT_REDIRECT: u64 = 2;
-            pub const NETDEV_XDP_ACT_NDO_XMIT: u64 = 4;
-            pub const NETDEV_XDP_ACT_XSK_ZEROCOPY: u64 = 8;
-            pub const NETDEV_XDP_ACT_HW_OFFLOAD: u64 = 16;
-            pub const NETDEV_XDP_ACT_RX_SG: u64 = 32;
-            pub const NETDEV_XDP_ACT_NDO_XMIT_SG: u64 = 64;
-            /// `XDP_XMIT_FLUSH`.
-            pub const XDP_XMIT_FLUSH: u32 = 1;
-            pub const MAX_XDP_BROADCAST_PORTS: usize = 16;
-
-            /// `XdpAction`.
-            #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-            pub enum XdpAction {
-                Pass,
-                Drop,
-                Aborted,
-                Tx,
-                Redirect { ifindex: u32 },
-                RedirectCpu { cpu: u32 },
-                Broadcast,
-            }
-
-            /// `struct bpf_prog` (nothing implements it in a module).
-            pub trait XdpProgram: Send + Sync + 'static {
-                fn name(&self) -> &str;
-                fn run(&self, iface: &str, frame: &mut [u8]) -> (XdpAction, usize);
-                fn xdp_has_frags(&self) -> bool {
-                    false
-                }
-                fn id(&self) -> u32 {
-                    0
-                }
-                fn run_buff(&self, iface: &str, xdp: &mut XdpBuff<'_>) -> XdpAction {
-                    let (act, len) = self.run(iface, xdp.linear_mut());
-                    xdp.data_end = xdp.data + len.min(xdp.linear_len());
-                    act
-                }
-            }
-
-            /// `XdpProgInfo`.
-            pub struct XdpProgInfo {
-                pub prog: Arc<dyn XdpProgram>,
-                pub has_frags: bool,
-                pub flags: u32,
-            }
-
-            /// `ndo_bpf` / `ndo_xdp_xmit`.
-            pub trait XdpDevice: Send + Sync {
-                fn xdp_setup(&self, prog: Option<XdpProgInfo>) -> Result<(), i32>;
-                fn xdp_setup_hw(&self, prog: Option<XdpProgInfo>) -> Result<(), i32> {
-                    let _ = prog;
-                    Err(22)
-                }
-                fn xdp_xmit(&self, frames: &[XdpFrame<'_>], flags: u32) -> Result<u32, i32> {
-                    let _ = (frames, flags);
-                    Err(95)
-                }
-                fn xdp_features(&self) -> u64 {
-                    0
-                }
-            }
-
-            /// A redirect's resolved target device.
-            pub struct XdpRedirectTarget {
-                pub dev: Arc<dyn XdpDevice>,
-                pub ifindex: u32,
-            }
-
-            impl core::fmt::Debug for XdpRedirectTarget {
-                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                    f.debug_struct("XdpRedirectTarget")
-                        .field("ifindex", &self.ifindex)
-                        .finish_non_exhaustive()
-                }
-            }
-
-            pub fn register_xdp_device(_iface: &str, _dev: Arc<dyn XdpDevice>) -> Result<(), i32> {
-                Err(95)
-            }
-            pub fn unregister_xdp_device(_iface: &str) {}
-            /// `bpf_prog_run_xdp`.
-            pub fn bpf_prog_run_xdp(
-                prog: &Arc<dyn XdpProgram>,
-                iface: &str,
-                xdp: &mut XdpBuff<'_>,
-            ) -> XdpAction {
-                prog.run_buff(iface, xdp)
-            }
-            pub fn count_xdp_tx_drop() {}
-            /// `xdp_do_redirect`: no device map reaches a module (`-EINVAL`,
-            /// as for an ifindex without a device).
-            pub fn xdp_do_redirect(
-                _ifindex: u32,
-                _len: usize,
-                _has_frags: bool,
-            ) -> Result<XdpRedirectTarget, i32> {
-                Err(-22)
-            }
-            pub fn xdp_do_redirect_multi(
-                _ports: &[u32],
-                _exclude: Option<u32>,
-                _len: usize,
-                _has_frags: bool,
-            ) -> Vec<XdpRedirectTarget> {
-                Vec::new()
-            }
-            /// `xdp_do_flush`: the target's `ndo_xdp_xmit`.
-            pub fn xdp_do_flush(target: &XdpRedirectTarget, frames: &[XdpFrame<'_>]) {
-                let _ = target.dev.xdp_xmit(frames, XDP_XMIT_FLUSH);
-            }
-            pub fn take_xdp_broadcast(_ports: &mut [u32]) -> (usize, bool) {
-                (0, false)
-            }
-        }
-    }
+    /// `narf_net::bypass`: native XDP over the module XDP exports
+    /// (`super::super::data_xdp`).
+    pub use super::super::data_xdp::bypass;
 
     /// `narf_net::napi`: the softirq bound of a NAPI poll pass
     /// (`net_rx_action` → `__do_softirq` → `ksoftirqd`), as the kernel's
@@ -718,11 +361,11 @@ pub mod narf_net {
         use narf_module_rt::sync::SpinLock;
 
         use super::super::super::ffi;
-        use super::{Frame, OffloadCapabilities, RxMeta, TxMeta};
+        use super::{OffloadCapabilities, RxMeta, TxMeta};
 
         /// `SendCtxFn` / `SendFrameCtxFn`.
         pub type SendCtxFn = fn(u64, &[u8], TxMeta) -> Result<(), ()>;
-        pub type SendFrameCtxFn = fn(u64, Frame, TxMeta) -> Result<(), ()>;
+        pub use super::super::super::data::SendFrameCtxFn;
 
         /// `LinkDuplex`.
         #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -843,7 +486,7 @@ pub mod narf_net {
 
         /// The `TxMeta` a `narf_netif_set_tx_meta_callback` callback gets
         /// (`narf_bus::pack_module_tx_meta`).
-        fn unpack_tx_meta(meta: u64) -> TxMeta {
+        pub(crate) fn unpack_tx_meta(meta: u64) -> TxMeta {
             TxMeta {
                 csum_l4: match meta & 3 {
                     1 => Some(super::L4CsumKind::Tcp),
@@ -921,6 +564,9 @@ pub mod narf_net {
             };
             let name = kernel_name(dev, ifindex).unwrap_or_else(|| alloc::format!("aq{ifindex}"));
             let name: &'static str = alloc::boxed::Box::leak(name.into_boxed_str());
+            // Owned frames (the queue contract, zero-copy pools, the IPC TX
+            // ring) reach the driver through the datapath.
+            super::super::super::data::netif_registered(dev, ifindex, name);
             NETIFS.lock().push(Netif {
                 dev,
                 ifindex,
@@ -1163,20 +809,32 @@ pub mod narf_net {
         /// `ETHTOOL_GDRVINFO`'s facts (`narf_netif_set_driver_info` /
         /// `_set_fw_version`).
         pub use super::super::super::ctl::{set_driver_fw_version, set_driver_info};
+        /// The driver's per-queue transmit contract
+        /// (`narf_netif_set_tx_backpressure`).
         pub fn set_tx_backpressure(
-            _name: &str,
-            _driver: Arc<dyn super::txq::TxBackpressure>,
+            name: &str,
+            driver: Arc<dyn super::txq::TxBackpressure>,
         ) -> bool {
-            false
+            super::super::super::data::set_tx_backpressure(name, driver)
         }
+        /// The owned-frame send hook and the queues' zero-copy pools
+        /// (`narf_netif_set_tx_pools`).
         pub fn enable_zero_copy_tx_context(
-            _name: &str,
-            _cookie: u64,
-            _send: SendFrameCtxFn,
-            _pools: Vec<Arc<super::super::super::bus::narf_io::pool::DmaPool>>,
-            _headroom: usize,
-            _flow_affine: bool,
+            name: &str,
+            cookie: u64,
+            send: SendFrameCtxFn,
+            pools: Vec<Arc<super::super::super::bus::narf_io::pool::DmaPool>>,
+            headroom: usize,
+            flow_affine: bool,
         ) {
+            super::super::super::data::enable_zero_copy_tx_context(
+                name,
+                cookie,
+                send,
+                pools,
+                headroom,
+                flow_affine,
+            )
         }
 
         /// `IFF_UP` from the driver (`dev_open` / `dev_close` from inside
@@ -1191,6 +849,7 @@ pub mod narf_net {
 
         /// Interfaces are withdrawn with the device context at unload.
         pub fn unregister(name: &str) -> bool {
+            super::super::super::data::netif_unregistered(name);
             let mut g = NETIFS.lock();
             let before = g.len();
             g.retain(|n| n.name != name);
@@ -1210,9 +869,15 @@ pub mod narf_ipc {
 
     use narf_module_rt::sync::SpinLock;
 
+    /// Where a bridged ring's items go (see [`Consumer::bridge`]).
+    pub type Sink<T> = alloc::boxed::Box<dyn FnMut(T) -> Result<(), T> + Send>;
+
     struct Ring<T> {
         q: SpinLock<VecDeque<T>>,
         cap: usize,
+        /// Set once the consumer half is bridged: producers hand items to
+        /// it, under this lock, instead of queueing them.
+        sink: SpinLock<Option<Sink<T>>>,
     }
 
     /// The sending half.
@@ -1240,12 +905,19 @@ pub mod narf_ipc {
         let r = Arc::new(Ring {
             q: SpinLock::new(VecDeque::new()),
             cap: N,
+            sink: SpinLock::new(None),
         });
         (Producer(r.clone()), Consumer(r))
     }
 
     impl<T, const N: usize> Producer<T, N> {
         pub fn try_send(&mut self, v: T) -> Result<(), T> {
+            // The sink lock is held across the queueing, so an item is
+            // either bridged or queued before a bridge drains the queue.
+            let mut sink = self.0.sink.lock();
+            if let Some(f) = sink.as_mut() {
+                return f(v);
+            }
             let mut q = self.0.q.lock();
             if q.len() >= self.0.cap {
                 return Err(v);
@@ -1258,6 +930,18 @@ pub mod narf_ipc {
     impl<T, const N: usize> Consumer<T, N> {
         pub fn try_recv(&mut self) -> Option<T> {
             self.0.q.lock().pop_front()
+        }
+
+        /// Hand every item from now on — and what is queued — to `sink`
+        /// (a ring whose real consumer is in the kernel: the registry
+        /// adapter's rings, `super::super::data_rx`).
+        pub fn bridge(self, mut sink: Sink<T>) {
+            let mut slot = self.0.sink.lock();
+            let queued: alloc::vec::Vec<T> = self.0.q.lock().drain(..).collect();
+            for v in queued {
+                let _ = sink(v);
+            }
+            *slot = Some(sink);
         }
 
         /// The next item; `Err` once the producer is gone and the ring
@@ -1438,11 +1122,16 @@ pub mod narf_drivers_net_core {
             iface::set_carrier(name, sample.carrier, sample.speed_mbps, sample.duplex)
         }
 
-        /// No ring consumer exists for a module interface.
-        pub fn note_rx_mirror_attached(_name: &'static str) {}
-        pub fn clear_rx_mirror_attached(_name: &str) {}
-        pub fn rx_mirror_attached(_name: &str) -> bool {
-            false
+        /// A ring consumer took the interface's aggregate RX ring (the
+        /// kernel adapter's, attached by `super::super::super::data_rx`).
+        pub fn note_rx_mirror_attached(name: &'static str) {
+            super::super::super::data_rx::note_rx_mirror_attached(name)
+        }
+        pub fn clear_rx_mirror_attached(name: &str) {
+            super::super::super::data_rx::clear_rx_mirror_attached(name)
+        }
+        pub fn rx_mirror_attached(name: &str) -> bool {
+            super::super::super::data_rx::rx_mirror_attached(name)
         }
     }
 }
