@@ -178,6 +178,7 @@ unsafe extern "C" {
         sci: u64,
         an: u32,
         pn: u64,
+        sa_id: u64,
     ) -> i32;
     pub fn narf_macsec_pn_wrapped(dev: u64, handle: u64, an: u32) -> i32;
 }

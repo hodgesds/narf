@@ -100,6 +100,9 @@ pub struct CSa {
     pub key_id: [u8; 16],
     pub salt: [u8; 12],
     pub _pad2: [u8; 4],
+    /// The kernel SA object's identity (`RxSa::object_id` /
+    /// `TxSa::object_id`): Linux compares SA pointers.
+    pub sa_id: u64,
 }
 
 /// `RxSc` (its four SA slots follow).
@@ -208,7 +211,7 @@ pub struct CMacsecRxSaStats {
 
 pod!(
     CMacsecCtx = 24,
-    CSa = 48,
+    CSa = 56,
     CRxScRec = 16,
     CSecYRec = 56,
     CStatsRc = 8,

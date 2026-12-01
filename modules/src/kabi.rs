@@ -3731,14 +3731,24 @@ kernel_abi! {
     }
 
     /// `sa->next_pn = pn` on the live SA of `handle`'s SecY: `rx` 1 the RX
-    /// SA `an` of channel `sci`, 0 the TX SA `an`. `-ENOENT` for none.
+    /// SA `an` of channel `sci`, 0 the TX SA `an`, which must still be the
+    /// SA object `sa_id` names (the view's `CSa::sa_id`). `-ENOENT` for
+    /// none.
     ///
     /// # Safety
     /// The caller must use its module execution context.
     requires narf_capabilities::CapKind::NetIface;
-    fn narf_macsec_sa_set_next_pn(dev: u64, handle: u64, rx: u32, sci: u64, an: u32, pn: u64) -> i32 {
+    fn narf_macsec_sa_set_next_pn(
+        dev: u64,
+        handle: u64,
+        rx: u32,
+        sci: u64,
+        an: u32,
+        pn: u64,
+        sa_id: u64,
+    ) -> i32 {
         let owner = crate::symbols::current_execution_id().0;
-        crate::kabi_macsec::sa_set_next_pn(owner, dev, handle, rx != 0, sci, an, pn)
+        crate::kabi_macsec::sa_set_next_pn(owner, dev, handle, rx != 0, sci, an, pn, sa_id)
     }
 
     /// `macsec_pn_wrapped(secy, tx_sa)` for TX SA `an` of `handle`'s SecY.

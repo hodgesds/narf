@@ -1053,7 +1053,7 @@ narf_macsec_set_offload(dev, ifindex, version, callback, cookie) -> i32
 narf_macsec_clear_offload(dev, ifindex) -> i32
 narf_macsec_secy_get(dev, handle, out, cap, out_len) -> i32
 narf_macsec_secy_state(dev, handle, out_flags) -> i32
-narf_macsec_sa_set_next_pn(dev, handle, rx, sci, an, pn) -> i32
+narf_macsec_sa_set_next_pn(dev, handle, rx, sci, an, pn, sa_id) -> i32
 narf_macsec_pn_wrapped(dev, handle, an) -> i32
 narf_pci_register_shutdown(dev, callback, cookie) -> i32
 narf_pci_register_remove(dev, callback, cookie) -> i32
