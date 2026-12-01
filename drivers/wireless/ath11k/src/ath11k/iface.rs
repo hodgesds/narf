@@ -4186,8 +4186,9 @@ impl Ath11kNetdev<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw> {
     }
 
     /// Pick and execute the policy cfg80211 would select for this device:
-    /// explicit WoWLAN keeps firmware alive in M3; absent configuration uses
-    /// the normal cold cycle. The completion state is recorded only after
+    /// explicit WoWLAN keeps firmware alive in M3; absent configuration, no
+    /// open interface to arm, or a failed arming attempt
+    /// ([`wowlan_suspend_falls_back`]) uses the normal cold cycle. The completion state is recorded only after
     /// preparation succeeds so a failed prepare is safe for the power
     /// coordinator to roll back.
     async fn system_prepare_suspend(&self) -> Result<(), i32> {
@@ -4200,7 +4201,12 @@ impl Ath11kNetdev<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw> {
         let radio_wowlan = pci_radio_devices(self.shared.radio_id)
             .iter()
             .any(|dev| dev.wowlan.lock().is_some());
-        if radio_wowlan && self.system_suspend_wowlan().await? {
+        let armed = if radio_wowlan {
+            self.system_suspend_wowlan().await
+        } else {
+            Ok(false)
+        };
+        if !wowlan_suspend_falls_back(armed) {
             *self.system_pm.lock() = SystemPmMode::Wowlan;
         } else {
             self.system_suspend_cold().await?;
@@ -4223,6 +4229,19 @@ impl Ath11kNetdev<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw> {
             SystemPmMode::Cold => super::future_heap::build(|| self.system_resume_cold()).await,
         }
     }
+}
+
+/// Whether a system suspend continues on the cold (no-WoWLAN) path after
+/// the WoWLAN arming attempt `armed` (`Ok(true)` = armed and MHI in M3).
+/// `ath11k_wow_op_suspend` (wow.c) returns 1 for every arming failure
+/// (wake sources, offloads, filter, keepalive, WOW_ENABLE / suspend ACK,
+/// `ath11k_hif_suspend`), and cfg80211's `wiphy_suspend`
+/// (net/wireless/sysfs.c) answers 1 with `cfg80211_leave_all` +
+/// `rdev_suspend(rdev, NULL)`: the system still suspends, without WoWLAN.
+/// Nothing to arm (`Ok(false)`) is the same cold path. The arming path has
+/// already undone what it programmed before returning an error.
+pub(super) fn wowlan_suspend_falls_back(armed: Result<bool, i32>) -> bool {
+    !matches!(armed, Ok(true))
 }
 
 /// The interrupt-driven half of `dev_pm_ops` for WCN6855.  Firmware WoW

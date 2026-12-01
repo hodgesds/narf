@@ -1306,7 +1306,11 @@ singleton hysteresis or the moving low/high range before
   Resume forces M0, enables CE/DP, waits for
   `WMI_WOW_WAKEUP_HOST_EVENTID`, then (`ath11k_wow_op_resume` order) stops
   NLO, clears the filter, disables ARP/NS + GTK offload and the keepalive;
-  wake events and patterns stay until the next suspend's cleanup. Without a WoW
+  wake events and patterns stay until the next suspend's cleanup. A failed
+  arming attempt (any WoW command, the EP0 suspend ACK, or the M3
+  transition) is undone and the suspend continues on the cold path below,
+  as cfg80211's `wiphy_suspend` does when `ath11k_wow_op_suspend` returns 1
+  (`cfg80211_leave_all` + `rdev_suspend(NULL)`). Without a WoW
   policy the station is disconnected/stopped, MHI powers down, and resume
   reconstructs firmware/CE/DP/WMI and the prior administrative vdev without
   silently reconnecting.

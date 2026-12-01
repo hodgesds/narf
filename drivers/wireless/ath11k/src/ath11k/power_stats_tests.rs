@@ -294,3 +294,35 @@ kernel_test_in!(
     "drivers/wireless/ath11k/integration",
     smoke_ath11k_int_power_query_old_waiter_cannot_post_after_reset
 );
+
+/// cfg80211 `wiphy_suspend` (net/wireless/sysfs.c): `rdev_suspend` → 1 (what
+/// `ath11k_wow_op_suspend` returns for any arming failure) means "suspend
+/// again without WoWLAN" (`cfg80211_leave_all` + `rdev_suspend(NULL)`), not
+/// a failed system suspend; only a completed arming stays in WoWLAN.
+fn smoke_ath11k_wowlan_suspend_failure_falls_back_cold() -> TestResult {
+    check(|| {
+        use super::super::iface::wowlan_suspend_falls_back;
+        ensure!(
+            !wowlan_suspend_falls_back(Ok(true)),
+            "armed + MHI M3: WoWLAN suspend"
+        );
+        ensure!(
+            wowlan_suspend_falls_back(Ok(false)),
+            "no open interface to arm: cold suspend"
+        );
+        // A WOW_ENABLE suspend-ACK timeout (ETIMEDOUT 110), an MHI M3
+        // refusal (EBUSY 16) and an NACKed enable (EIO 5) all return 1
+        // from ath11k_wow_op_suspend.
+        for errno in [110, 16, 5] {
+            ensure!(
+                wowlan_suspend_falls_back(Err(errno)),
+                "failed arming: cold suspend, not a failed suspend"
+            );
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k/integration",
+    smoke_ath11k_wowlan_suspend_failure_falls_back_cold
+);
