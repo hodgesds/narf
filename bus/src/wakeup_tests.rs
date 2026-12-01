@@ -301,3 +301,51 @@ kernel_test_in!(
     "bus/wakeup",
     smoke_bus_wake_irq_arms_only_devices_that_may_wake
 );
+
+/// Wakeup source ids (`wakeup_ida`: the lowest free, released with the
+/// source) and `wakeup_source_sysfs_add` / `_remove`, which put
+/// `/sys/class/wakeup/wakeup<id>` in place; the name is `dev_name(dev)`.
+fn smoke_bus_wakeup_source_ids_and_class() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static ADDS: AtomicU32 = AtomicU32::new(0);
+    static REMOVES: AtomicU32 = AtomicU32::new(0);
+    fn hook(_: &crate::BusDevice, _: u32, add: bool) {
+        if add {
+            ADDS.fetch_add(1, Ordering::AcqRel);
+        } else {
+            REMOVES.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    let a = fake_pcie(0x7f44, 1, 0x1d6a, 0x04c0, 0x020000, 0);
+    let b = fake_pcie(0x7f44, 2, 0x1d6a, 0x04c0, 0x020000, 0);
+    let saved_hook = wakeup::__test_swap_class_hook(Some(hook));
+    ADDS.store(0, Ordering::Release);
+    REMOVES.store(0, Ordering::Release);
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let r = (|| {
+        wakeup::device_init_wakeup(&cap, &a, true).map_err(|_| "enable a")?;
+        wakeup::device_init_wakeup(&cap, &b, true).map_err(|_| "enable b")?;
+        let (ia, name) = wakeup::wakeup_source(&a).ok_or("a has a source")?;
+        let (ib, _) = wakeup::wakeup_source(&b).ok_or("b has a source")?;
+        if ia == ib || name != "7f44:00:01.0" || ADDS.load(Ordering::Acquire) != 2 {
+            return Err("each source gets its own id, named dev_name(dev)");
+        }
+        wakeup::device_wakeup_disable(&cap, &a).map_err(|_| "disable a")?;
+        if wakeup::wakeup_source(&a).is_some() || REMOVES.load(Ordering::Acquire) != 1 {
+            return Err("unregistering the source removes its class device");
+        }
+        wakeup::device_wakeup_enable(&cap, &a).map_err(|_| "re-enable a")?;
+        if wakeup::wakeup_source(&a).map(|(id, _)| id) != Some(ia) {
+            return Err("ida_alloc hands out the lowest free id again");
+        }
+        Ok(())
+    })();
+    let _ = wakeup::device_init_wakeup(&cap, &a, false);
+    let _ = wakeup::device_init_wakeup(&cap, &b, false);
+    wakeup::__test_swap_class_hook(saved_hook);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("bus/wakeup", smoke_bus_wakeup_source_ids_and_class);

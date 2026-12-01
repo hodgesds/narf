@@ -846,7 +846,18 @@ event or read. `wakeup_show` / `wakeup_store` are `power/wakeup`
 capability; the store claims the device through the bus registry's own
 authority). A capability change calls the installed `SysfsHook`
 (`dpm_sysfs_wakeup_change`), with which sysfs merges or removes the
-group. There is no `/sys/class/wakeup` class.
+group. Each attached source holds a `ws->id` (`wakeup_ida`: the lowest free
+id, released with the source) and is named `dev_name(dev)`
+(`wakeup::wakeup_source(device) -> Option<(u32, String)>`,
+`wakeup::wakeup_sources()`); the installed `ClassHook`
+(`wakeup::set_class_hook`, `wakeup_source_sysfs_add` / `_remove`) gives it
+`/sys/class/wakeup/wakeup<id>` (`filesystem/` sysfs: `name`, the counts,
+`active_time_ms`, `total_time_ms`, `max_time_ms`, `last_change_ms`,
+`prevent_suspend_time_ms`, `device` and `subsystem` links). `registry::init`
+runs `pci::pme::pm_init` for every enumerated PCI function
+(`pci_init_capabilities` → `pci_pm_init` at `pci_device_add`), so a
+PME-capable function is wakeup-capable, PME off, from enumeration rather than
+from driver probe.
 
 A device's wake IRQ (`dev_pm_set_wake_irq`) is armed with `enable_irq_wake`
 by `device_wakeup_arm_wake_irqs` when the device may wake, which the

@@ -1892,6 +1892,95 @@ fn pci_wakeup_sysfs_change(device: &narf_bus::BusDevice, capable: bool) {
     pm_wakeup_attr_group(&kobj, *device, capable);
 }
 
+/// `/sys/class/wakeup/wakeup<id>` (`drivers/base/power/wakeup_stats.c`
+/// `wakeup_source_device_create` / `wakeup_source_sysfs_remove`): one node
+/// per attached wakeup source with `name`, `active_count`, `event_count`,
+/// `wakeup_count`, `expire_count`, `relax_count`, `active_time_ms`,
+/// `total_time_ms`, `max_time_ms`, `last_change_ms` and
+/// `prevent_suspend_time_ms` (0: no autosleep), plus `device` (the PCI
+/// function) and `subsystem` links. NARF keeps the node in the class
+/// directory instead of below the device.
+fn wakeup_class_change(device: &narf_bus::BusDevice, id: u32, add: bool) {
+    let class = class_register("wakeup");
+    let name = format!("wakeup{id}");
+    if !add {
+        class.remove_child(&name);
+        return;
+    }
+    let node = class_device_register(class, &name);
+    let device = *device;
+    kobject_add_attr(&node, "name", move || {
+        narf_bus::wakeup::wakeup_source(&device).map_or_else(String::new, |(_, n)| format!("{n}\n"))
+    });
+    fn stat(
+        device: narf_bus::BusDevice,
+        f: fn(&narf_bus::wakeup::WakeupStats, u64) -> u64,
+    ) -> impl Fn() -> String + Send + Sync + 'static {
+        move || {
+            let now = narf_time::monotonic_ns();
+            narf_bus::wakeup::wakeup_stats(&device)
+                .map_or_else(String::new, |s| format!("{}\n", f(&s, now)))
+        }
+    }
+    kobject_add_attr(&node, "active_count", stat(device, |s, _| s.active_count));
+    kobject_add_attr(&node, "event_count", stat(device, |s, _| s.event_count));
+    kobject_add_attr(&node, "wakeup_count", stat(device, |s, _| s.wakeup_count));
+    kobject_add_attr(&node, "expire_count", stat(device, |s, _| s.expire_count));
+    kobject_add_attr(&node, "relax_count", stat(device, |s, _| s.relax_count));
+    kobject_add_attr(
+        &node,
+        "active_time_ms",
+        stat(device, |s, now| {
+            if s.active {
+                now.saturating_sub(s.last_time_ns) / 1_000_000
+            } else {
+                0
+            }
+        }),
+    );
+    kobject_add_attr(
+        &node,
+        "total_time_ms",
+        stat(device, |s, now| {
+            let active = if s.active {
+                now.saturating_sub(s.last_time_ns)
+            } else {
+                0
+            };
+            (s.total_time_ns + active) / 1_000_000
+        }),
+    );
+    kobject_add_attr(
+        &node,
+        "max_time_ms",
+        stat(device, |s, now| {
+            let active = if s.active {
+                now.saturating_sub(s.last_time_ns)
+            } else {
+                0
+            };
+            s.max_time_ns.max(active) / 1_000_000
+        }),
+    );
+    kobject_add_attr(
+        &node,
+        "last_change_ms",
+        stat(device, |s, _| s.last_time_ns / 1_000_000),
+    );
+    kobject_add_attr(&node, "prevent_suspend_time_ms", stat(device, |_, _| 0));
+    if let narf_bus::BusKind::Pcie { addr, .. } = device.kind {
+        node.add_symlink(
+            "device",
+            format!(
+                "../../../devices/{}/{}",
+                pci_host_name(addr),
+                pci_slot_name(addr)
+            ),
+        );
+    }
+    node.add_symlink("subsystem", "../../../class/wakeup");
+}
+
 /// Populate the canonical PCIe sysfs projection from the bus registry.
 ///
 /// Every discovered function gets one real kobject beneath
@@ -1902,6 +1991,12 @@ fn pci_wakeup_sysfs_change(device: &narf_bus::BusDevice, capable: bool) {
 /// not create synthetic PCI identities or config data.
 pub fn populate_pci_devices() {
     narf_bus::wakeup::set_sysfs_hook(pci_wakeup_sysfs_change);
+    // wakeup_sources_sysfs_init: the class, and the sources attached so far.
+    let _ = class_register("wakeup");
+    narf_bus::wakeup::set_class_hook(wakeup_class_change);
+    for (device, id) in narf_bus::wakeup::wakeup_sources() {
+        wakeup_class_change(&device, id, true);
+    }
     let root = get_root();
     let devices = get_or_create_child(&root, "devices");
     let bus = get_or_create_child(&root, "bus");

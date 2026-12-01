@@ -11,7 +11,9 @@
 //! attributes ([`wakeup_show`], [`wakeup_store`], `dpm_sysfs_wakeup_change`
 //! through [`set_sysfs_hook`]) and its wake IRQ (`dev->power.wakeirq`,
 //! [`dev_pm_set_wake_irq`], armed by [`device_wakeup_arm_wake_irqs`]).
-//! There is no `/sys/class/wakeup` class.
+//! Each attached source has a `ws->id` (the lowest free one, `wakeup_ida`)
+//! and appears as `/sys/class/wakeup/wakeup<id>` through [`set_class_hook`]
+//! (`wakeup_source_sysfs_add` / `_remove`).
 //! The PCI core sets `can_wakeup` from the PM capability
 //! ([`crate::pci::pme::pm_init`]); a driver's ethtool WoL op enables it
 //! (`aq_ethtool_set_wol` → `device_set_wakeup_enable`); the PCI PM layer
@@ -62,6 +64,8 @@ struct Flags {
     wakeup: bool,
     /// `dev->power.wakeirq` (`dev_pm_set_wake_irq`): the vector.
     wakeirq: Option<u8>,
+    /// The attached source's `ws->id` (`/sys/class/wakeup/wakeup<id>`).
+    ws_id: Option<u32>,
     /// The attached source's statistics (reset with the source).
     stats: WakeupStats,
 }
@@ -140,8 +144,53 @@ pub fn device_wakeup_enable(
         // wakeup_source_register + device_wakeup_attach: a fresh source.
         f.wakeup = true;
         f.stats = WakeupStats::default();
+        f.ws_id = Some(ws_id_alloc());
         Ok(())
-    })?
+    })??;
+    wakeup_source_sysfs(device, true);
+    Ok(())
+}
+
+/// `wakeup_ida`: the ids attached sources hold.
+static WS_IDA: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+
+/// `ida_alloc(&wakeup_ida)`: the lowest free id (`wakeup_source_create`).
+fn ws_id_alloc() -> u32 {
+    let mut used = WS_IDA.lock();
+    let id = (0..).find(|id| !used.contains(id)).unwrap_or(0);
+    used.push(id);
+    id
+}
+
+/// `ida_free(&wakeup_ida, id)` (`wakeup_source_free`).
+fn ws_id_free(id: u32) {
+    WS_IDA.lock().retain(|&i| i != id);
+}
+
+/// The attached wakeup source of `device`: its `ws->id` and `ws->name`
+/// (`dev_name(dev)`: `ssss:bb:dd.f` for a PCI function).
+pub fn wakeup_source(device: &BusDevice) -> Option<(u32, alloc::string::String)> {
+    let id = flags(device).ws_id?;
+    let name = match device.addr {
+        BusAddr::Pcie(a) => alloc::format!(
+            "{:04x}:{:02x}:{:02x}.{}",
+            a.segment,
+            a.bus,
+            a.device,
+            a.function
+        ),
+        other => alloc::format!("{other:?}"),
+    };
+    Some((id, name))
+}
+
+/// `wakeup_source_sysfs_add` / `wakeup_source_sysfs_remove` through the
+/// installed [`ClassHook`].
+fn wakeup_source_sysfs(device: &BusDevice, add: bool) {
+    let hook = *CLASS_HOOK.lock();
+    if let (Some(hook), Some((id, _))) = (hook, wakeup_source(device)) {
+        hook(device, id, add);
+    }
 }
 
 /// `device_wakeup_disable(dev)`: detach the source; nothing on a device
@@ -150,11 +199,21 @@ pub fn device_wakeup_disable(
     cap: &Cap<BusDeviceCap, Write>,
     device: &BusDevice,
 ) -> Result<(), WakeupError> {
+    cap.check_live()
+        .map_err(|_| WakeupError::AuthorityRevoked)?;
+    let f = flags(device);
+    if f.can_wakeup && f.ws_id.is_some() {
+        // wakeup_source_unregister → wakeup_source_sysfs_remove.
+        wakeup_source_sysfs(device, false);
+    }
     update(cap, device, |f| {
         if f.can_wakeup {
             // device_wakeup_detach + wakeup_source_unregister.
             f.wakeup = false;
             f.stats = WakeupStats::default();
+            if let Some(id) = f.ws_id.take() {
+                ws_id_free(id);
+            }
         }
     })
 }
@@ -417,6 +476,37 @@ pub fn device_wakeup_disarm_wake_irqs() {
     for vector in armed {
         let _ = narf_interrupts::wake::disable_irq_wake(vector);
     }
+}
+
+/// `wakeup_source_sysfs_add(dev, ws)` (`add`) / `wakeup_source_sysfs_remove`
+/// for the source with id `ws_id` attached to the device: sysfs adds or
+/// removes `/sys/class/wakeup/wakeup<ws_id>`.
+pub type ClassHook = fn(&BusDevice, u32, bool);
+
+static CLASS_HOOK: IrqSafeSpinLock<Option<ClassHook>> = IrqSafeSpinLock::new(None);
+
+/// Install the `/sys/class/wakeup` side (`wakeup_sources_sysfs_init`).
+pub fn set_class_hook(hook: ClassHook) {
+    *CLASS_HOOK.lock() = Some(hook);
+}
+
+/// Swap the class hook (fixtures observing `wakeup_source_sysfs_add`).
+#[doc(hidden)]
+pub fn __test_swap_class_hook(hook: Option<ClassHook>) -> Option<ClassHook> {
+    core::mem::replace(&mut *CLASS_HOOK.lock(), hook)
+}
+
+/// Every attached wakeup source: `(device, ws->id)`.
+pub fn wakeup_sources() -> Vec<(BusDevice, u32)> {
+    let ids: Vec<(BusAddr, u32)> = TABLE
+        .lock()
+        .iter()
+        .filter_map(|(a, f)| f.ws_id.map(|id| (*a, id)))
+        .collect();
+    let devices = crate::registry::devices();
+    ids.into_iter()
+        .filter_map(|(a, id)| devices.iter().find(|d| d.addr == a).map(|d| (*d, id)))
+        .collect()
 }
 
 /// `dpm_sysfs_wakeup_change`: called with the device and its new
