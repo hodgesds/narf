@@ -184,8 +184,7 @@ const TIME_SETTOD_SEC_MAX: i64 = KTIME_SEC_MAX - 30 * 365 * 24 * 3600;
 /// dialed frequency (`kzalloc` in `ptp_clock_register`) for this call.
 pub fn clock_adjtime(clock: &dyn HardwareClock, tx: &mut PhcTimex) -> Result<(), i32> {
     let state = CLOCKS.lock().iter().flatten().find_map(|(c, state)| {
-        core::ptr::addr_eq(Arc::as_ptr(c), clock as *const dyn HardwareClock)
-            .then(|| state.clone())
+        core::ptr::addr_eq(Arc::as_ptr(c), clock as *const dyn HardwareClock).then(|| state.clone())
     });
     match state {
         Some(state) => ptp_clock_adjtime(clock, &state.dialed_frequency, tx),

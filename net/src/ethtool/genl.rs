@@ -995,8 +995,22 @@ fn one(
                 } else {
                     let all = Some(u128::from(u64::MAX));
                     bitset(&mut out, 2, u128::from(hw), all, features::NAMES, compact);
-                    bitset(&mut out, 3, u128::from(wanted), None, features::NAMES, compact);
-                    bitset(&mut out, 4, u128::from(active), None, features::NAMES, compact);
+                    bitset(
+                        &mut out,
+                        3,
+                        u128::from(wanted),
+                        None,
+                        features::NAMES,
+                        compact,
+                    );
+                    bitset(
+                        &mut out,
+                        4,
+                        u128::from(active),
+                        None,
+                        features::NAMES,
+                        compact,
+                    );
                     bitset(&mut out, 5, 0, None, features::NAMES, compact);
                 }
             }

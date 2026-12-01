@@ -2541,7 +2541,10 @@ fn smoke_abi_time_precision_clock_fd_and_permissions() -> TestResult {
         }
         // The timespec is validated before the descriptor's mode.
         let bad_nsec = [1u64, 1_000_000_000];
-        if call(Syscall::ClockSetTime.raw(), a1(roid, bad_nsec.as_ptr() as u64)) != Some(EINVAL)
+        if call(
+            Syscall::ClockSetTime.raw(),
+            a1(roid, bad_nsec.as_ptr() as u64),
+        ) != Some(EINVAL)
             || call(Syscall::ClockSetTime.raw(), a1(roid, huge.as_ptr() as u64)) != Some(EINVAL)
         {
             return Err("read-only fd + invalid timespec not -EINVAL");
@@ -2557,11 +2560,18 @@ fn smoke_abi_time_precision_clock_fd_and_permissions() -> TestResult {
         {
             return Err("PHC scaled frequency conversion wrong");
         }
-        if call(Syscall::ClockAdjtime.raw(), a1(roid, tx.as_mut_ptr() as u64)) != Some(EACCES) {
+        if call(
+            Syscall::ClockAdjtime.raw(),
+            a1(roid, tx.as_mut_ptr() as u64),
+        ) != Some(EACCES)
+        {
             return Err("read-only PHC descriptor allowed ADJ_FREQUENCY");
         }
         let mut read = [0u64; 26];
-        if call(Syscall::ClockAdjtime.raw(), a1(roid, read.as_mut_ptr() as u64)) != Some(0)
+        if call(
+            Syscall::ClockAdjtime.raw(),
+            a1(roid, read.as_mut_ptr() as u64),
+        ) != Some(0)
             || read[2] != 65536
         {
             return Err("modes-0 PHC read did not return the dialed frequency");

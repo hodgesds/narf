@@ -4051,9 +4051,7 @@ mod tests {
         // GCHANNELS, then SCHANNELS.
         let mut gch = alloc::vec![0u8; 36];
         put(&mut gch, 0, 0x3c);
-        if run(&mut gch).is_err()
-            || [12, 16, 28, 32].map(|at| get(&gch, at)) != [1, 8, 1, 4]
-        {
+        if run(&mut gch).is_err() || [12, 16, 28, 32].map(|at| get(&gch, at)) != [1, 8, 1, 4] {
             return TestResult::Fail("GCHANNELS not get_channels'");
         }
         let sch = |combined: u32, rx: u32, tx: u32| {
@@ -4218,8 +4216,7 @@ mod tests {
         // SPEED + DUPLEX full: 1000baseT/Full only. Repeating it changes
         // nothing: no set_link_ksettings.
         if nl(5, &[(5, &speed), (6, &[DUPLEX_FULL])]).is_err()
-            || links().iter().map(|l| l.advertising).collect::<Vec<_>>()
-                != [(1 << 5) | specials]
+            || links().iter().map(|l| l.advertising).collect::<Vec<_>>() != [(1 << 5) | specials]
             || nl(5, &[(5, &speed), (6, &[DUPLEX_FULL])]).is_err()
             || !links().is_empty()
         {
@@ -4228,8 +4225,7 @@ mod tests {
         // LANES 1 (autoneg on): every 1-lane BASE-T mode, all speeds; it
         // always counts as a change.
         if nl(5, &[(9, &1u32.to_ne_bytes())]).is_err()
-            || links().iter().map(|l| l.advertising).collect::<Vec<_>>()
-                != [speeds | specials]
+            || links().iter().map(|l| l.advertising).collect::<Vec<_>>() != [speeds | specials]
         {
             return TestResult::Fail("ethnl_auto_linkmodes for LANES wrong");
         }
@@ -4295,5 +4291,8 @@ mod tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("net/ethtool", smoke_ethtool_netlink_sets_mod_and_auto_linkmodes);
+    kernel_test_in!(
+        "net/ethtool",
+        smoke_ethtool_netlink_sets_mod_and_auto_linkmodes
+    );
 }

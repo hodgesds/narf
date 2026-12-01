@@ -191,10 +191,7 @@ const ENOENT: i32 = 2;
 /// priority; the same block twice is -EEXIST.
 fn chain_register(ns: Option<u64>, nb: &'static NotifierBlock) -> Result<(), i32> {
     let mut chain = CHAIN.lock();
-    if chain
-        .iter()
-        .any(|(n, b)| *n == ns && core::ptr::eq(*b, nb))
-    {
+    if chain.iter().any(|(n, b)| *n == ns && core::ptr::eq(*b, nb)) {
         return Err(EEXIST);
     }
     let at = chain
@@ -454,7 +451,12 @@ mod tests {
             if register_netdevice_notifier(&A) != Err(17) {
                 return Err("double registration not -EEXIST");
             }
-            if take() != [ev('a', NETDEV_REGISTER, &dev, None), ev('a', NETDEV_UP, &dev, None)] {
+            if take()
+                != [
+                    ev('a', NETDEV_REGISTER, &dev, None),
+                    ev('a', NETDEV_UP, &dev, None),
+                ]
+            {
                 return Err("registration replay wrong");
             }
             // B (priority 10) runs before A.
@@ -472,7 +474,12 @@ mod tests {
                 return Err("IFF_UP -> down not GOING_DOWN then DOWN by priority");
             }
             crate::iface::set_link_state(&dev, true);
-            if take() != [ev('b', NETDEV_UP, &dev, None), ev('a', NETDEV_UP, &dev, None)] {
+            if take()
+                != [
+                    ev('b', NETDEV_UP, &dev, None),
+                    ev('a', NETDEV_UP, &dev, None),
+                ]
+            {
                 return Err("down -> IFF_UP not NETDEV_UP");
             }
             // NOTIFY_STOP ends the walk.
@@ -582,5 +589,8 @@ mod tests {
             Err(e) => TestResult::Fail(e),
         }
     }
-    kernel_test_in!("net/netdev-notifier", smoke_netdev_notifier_chain_follows_linux);
+    kernel_test_in!(
+        "net/netdev-notifier",
+        smoke_netdev_notifier_chain_follows_linux
+    );
 }
