@@ -809,12 +809,13 @@ fn smoke_aqc_a2_fw_shared_buffer_ops() -> TestResult {
         .is_ok());
     kt_assert_eq!(lo(&fake), 0x0313_FF01);
 
-    // Flow control: RX → pause_rx (24), TX → pause_tx (25).
+    // Flow control: RX → pause_rx (24), TX → pause_tx (25)
+    // (AQ_NIC_FC_TX 1, AQ_NIC_FC_RX 2).
     fake.sh_in.lock()[6] = 0x0000_FF01;
-    hw.cfg.fc.req = 1;
+    hw.cfg.fc.req = 2;
     kt_assert!(fw.set_flow_control(&mut hw).is_ok());
     kt_assert_eq!(lo(&fake), 0x0100_FF01);
-    hw.cfg.fc.req = 2;
+    hw.cfg.fc.req = 1;
     kt_assert!(fw.set_flow_control(&mut hw).is_ok());
     kt_assert_eq!(lo(&fake), 0x0200_FF01);
 
