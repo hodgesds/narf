@@ -454,15 +454,19 @@ pub fn aq_ndev_bind_tx_queues(nic: &AqNic) {
 /// sized for another ring length ([`aq_tx_pool_bufs`]), allocated and
 /// filled outside the NIC lock.
 pub(crate) fn aq_ndev_alloc_tx_pools(nic: &AqNic) {
-    let wanted: Vec<(usize, u32)> = {
+    let (wanted, dev): (Vec<(usize, u32)>, _) = {
         let g = nic.lock();
         let rpt = g.hw.cfg.ring_per_tc().max(1);
         let vecs = g.aq_vecs();
-        g.aq_vec
+        let wanted = g
+            .aq_vec
             .iter()
             .flat_map(|v| v.tx.iter())
             .map(|r| ((r.idx / rpt * vecs + r.idx % rpt) as usize, r.size))
-            .collect()
+            .collect();
+        // The pool buffers are DMA buffers of the PCI function
+        // (dma_alloc_coherent(aq_nic_get_dev(aq_nic), ..)).
+        (wanted, crate::ring::ring_dev(&g.hw.cfg).clone())
     };
     for (q, size) in wanted {
         let current = nic.ndev.tx_pools.lock().get(q).cloned().flatten();
@@ -470,7 +474,8 @@ pub(crate) fn aq_ndev_alloc_tx_pools(nic: &AqNic) {
             continue;
         }
         let n = aq_tx_pool_bufs(size);
-        let pool = Arc::new(narf_io::pool::DmaPool::new(
+        let pool = Arc::new(narf_io::pool::DmaPool::new_for(
+            dev.clone(),
             AQ_GSO_MAX_SIZE as usize,
             DomainId::DRIVER_0,
             n,

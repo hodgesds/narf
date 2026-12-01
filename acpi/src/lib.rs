@@ -2358,6 +2358,86 @@ pub unsafe fn acpi_hw_legacy_sleep(slp_typ_a: u8, slp_typ_b: u8) {
     }
 }
 
+/// ACPICA `acpi_hw_legacy_wake_prep`: right after waking, SLP_TYP is set
+/// to the `\_S0_` values with SLP_EN clear ("unclear from the ACPI Spec,
+/// but it is required by some machines"); nothing without `\_S0_`
+/// (`acpi_gbl_sleep_type_a_s0 == ACPI_SLEEP_TYPE_INVALID`).
+///
+/// # Safety
+/// Called on the wake path of a sleep state this kernel entered.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn acpi_hw_legacy_wake_prep(s0_typ: Option<(u8, u8)>) {
+    let Some((typ_a, typ_b)) = s0_typ else {
+        return;
+    };
+    let Some(pm) = fadt_pm() else {
+        return;
+    };
+    const SLP_EN: u16 = 0x2000;
+    for (port, typ) in [(pm.pm1a_cnt, typ_a), (pm.pm1b_cnt, typ_b)] {
+        if port == 0 {
+            continue;
+        }
+        // SAFETY: PM1x_CNT_BLK from a checksummed FADT; only the SLP_TYP /
+        // SLP_EN field changes.
+        unsafe {
+            let port = port as u16;
+            let current = narf_arch::x86_64::io_port::inw(port);
+            let value = pm1_sleep_control_value(current, typ) & !SLP_EN;
+            narf_arch::x86_64::io_port::outw(port, value);
+        }
+    }
+}
+
+/// ACPICA `acpi_hw_legacy_wake`'s register steps before `_WAK`: every GPE
+/// disabled (`acpi_hw_disable_all_gpes`), then the runtime set enabled
+/// again (`acpi_hw_enable_all_runtime_gpes`), since "GPEs must be enabled
+/// before _WAK is called as GPEs might get fired there".
+pub fn acpi_hw_legacy_wake_restore_gpes() {
+    gpe_wake::disable_all_gpes();
+    gpe_wake::enable_all_runtime_gpes();
+}
+
+/// ACPICA `acpi_hw_legacy_wake`'s register steps after `_WAK`: WAK_STS
+/// cleared ("some BIOS code assumes that WAK_STS will be cleared on
+/// resume"), then the power and sleep button events enabled with their
+/// status cleared.
+#[cfg(target_arch = "x86_64")]
+pub fn acpi_hw_legacy_wake_fixed_events() {
+    pm1_status_clear(PM1_STS_WAK);
+    let _ = pm1_enable_bits(PM1_EN_PWRBTN);
+    pm1_status_clear(PM1_STS_PWRBTN);
+    let _ = pm1_enable_bits(PM1_EN_SLPBTN);
+    pm1_status_clear(PM1_STS_SLPBTN);
+}
+
+/// Set `bits` in every PM1x enable register (`acpi_write_bit_register(..,
+/// ACPI_ENABLE_EVENT)`); `false` without a PM1 event block.
+#[cfg(target_arch = "x86_64")]
+fn pm1_enable_bits(bits: u16) -> bool {
+    let Some(pm) = fadt_pm() else {
+        return false;
+    };
+    if pm.pm1_evt_len == 0 {
+        return false;
+    }
+    let half = (pm.pm1_evt_len / 2) as u16;
+    let mut done = false;
+    for evt in [pm.pm1a_evt, pm.pm1b_evt] {
+        if evt == 0 {
+            continue;
+        }
+        let port = evt as u16 + half;
+        // SAFETY: PM1 enable port from a checksummed FADT.
+        unsafe {
+            let cur = narf_arch::x86_64::io_port::inw(port);
+            narf_arch::x86_64::io_port::outw(port, cur | bits);
+        }
+        done = true;
+    }
+    done
+}
+
 /// PM1 enable register bit positions (mirror PM1_STS_*; ACPI 6.5
 /// §4.8.3.1.2). Setting the corresponding enable bit gates SCI
 /// generation on the matching status bit.

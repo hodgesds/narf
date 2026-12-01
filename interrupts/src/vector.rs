@@ -81,9 +81,18 @@ fn split(vector: u8) -> (usize, u64) {
 /// the line, so a `disable_irq` before `free_irq` never reaches the next
 /// owner. Here a teardown that soft-masks its vector and then frees it would
 /// otherwise hand the next owner a vector `on_irq` silently drops.
+///
+/// The new descriptor also takes `irq_default_affinity` (`desc_smp_init`)
+/// and gets its `/proc/irq/<n>/` directory (`register_irq_proc`). Linux
+/// creates that directory when the first handler is added (`__setup_irq`)
+/// or at `init_irq_proc`; NARF drivers mostly wait on a vector from a task
+/// without adding an `irqaction`, so the directory comes with the
+/// descriptor.
 fn start_enabled(vector: u8) {
     crate::dispatch::enable_irq(vector);
     crate::dispatch::reset_vector_state(vector);
+    crate::affinity::desc_init(vector);
+    crate::affinity::register_irq_proc(vector);
 }
 
 /// Reserve and return a free vector in `ALLOC_BASE..=ALLOC_MAX`.
@@ -217,8 +226,10 @@ pub fn free(vector: u8) -> Result<(), VectorError> {
     }
     let (w, bit) = split(vector);
     if USED[w].load(Ordering::Acquire) & bit != 0 {
-        // The affinity hint goes with the descriptor, before a new owner
-        // can allocate the vector.
+        // `free_desc`: `unregister_irq_proc` first, then the affinity hint
+        // and chip go with the descriptor, before a new owner can allocate
+        // the vector.
+        crate::affinity::unregister_irq_proc(vector);
         crate::affinity::forget(vector);
     }
     let prev = USED[w].fetch_and(!bit, Ordering::AcqRel);

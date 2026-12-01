@@ -50,6 +50,9 @@ pub struct DmaPool {
     free: IrqSafeSpinLock<Vec<DmaBuffer>>,
     buf_len: usize,
     domain: DomainId,
+    /// The device fresh buffers are allocated for (`dma_alloc_coherent(dev,
+    /// ..)`: its coherent mask and pool); `None`: plain `alloc_coherent`.
+    dev: Option<crate::coherent_pool::DmaDevice>,
     cap: usize,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
@@ -65,10 +68,35 @@ impl DmaPool {
             free: IrqSafeSpinLock::new(Vec::new()),
             buf_len,
             domain,
+            dev: None,
             cap,
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             recycle_drops: AtomicU64::new(0),
+        }
+    }
+
+    /// [`Self::new`] whose fresh buffers come from `dev`
+    /// (`dma_alloc_coherent(dev, buf_len)`: under its coherent DMA mask, from
+    /// its Devicetree pool when it is not coherent).
+    pub fn new_for(
+        dev: crate::coherent_pool::DmaDevice,
+        buf_len: usize,
+        domain: DomainId,
+        cap: usize,
+    ) -> Self {
+        let mut pool = Self::new(buf_len, domain, cap);
+        pool.dev = Some(dev);
+        pool
+    }
+
+    /// A fresh buffer: from the pool's device when it has one.
+    fn fresh(&self) -> Option<DmaBuffer> {
+        match &self.dev {
+            Some(dev) => {
+                crate::coherent_pool::dma_alloc_coherent(dev, self.buf_len, self.domain).ok()
+            }
+            None => alloc_coherent(self.buf_len, self.domain).ok(),
         }
     }
 
@@ -147,8 +175,7 @@ impl DmaPool {
     /// paths; use [`Self::try_acquire`] there. `None` only when the allocator
     /// is out of memory.
     pub fn acquire(&self) -> Option<DmaBuffer> {
-        self.try_acquire()
-            .or_else(|| alloc_coherent(self.buf_len, self.domain).ok())
+        self.try_acquire().or_else(|| self.fresh())
     }
 
     /// Return a fully-consumed buffer for hot-path reuse, or drop it (freeing)
@@ -230,8 +257,8 @@ impl DmaPool {
             if self.available() >= self.cap {
                 break;
             }
-            match alloc_coherent(self.buf_len, self.domain) {
-                Ok(b) => {
+            match self.fresh() {
+                Some(b) => {
                     let mut b = Some(b);
                     let retained = {
                         let mut free = self.free.lock();
@@ -249,7 +276,7 @@ impl DmaPool {
                         break;
                     }
                 }
-                Err(_) => break,
+                None => break,
             }
         }
         added

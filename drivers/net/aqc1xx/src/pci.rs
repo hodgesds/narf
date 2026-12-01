@@ -565,6 +565,75 @@ pub const fn aq_itr_params() -> (u32, u16, u16) {
 
 // ── the PCI function ────────────────────────────────────────────────
 
+/// `pdev->irq` when INTx is in use. Built in it is the shared descriptor
+/// Linux requests with `IRQF_SHARED` (`narf_interrupts::shared_intx`); the
+/// module build binds the kernel's exclusive oneshot line through the KABI,
+/// which has no shared INTx.
+#[cfg(feature = "builtin")]
+type IntxLine = narf_interrupts::shared_intx::SharedLine;
+#[cfg(not(feature = "builtin"))]
+type IntxLine = narf_interrupts::oneshot::Line;
+
+/// What `aq_vec_isr_legacy` reaches from hard-IRQ context on a shared INTx
+/// line (`struct aq_vec_s *self`: `aq_hw` and `aq_ring_param.vec_idx`):
+/// the register window, the chip's alive-check register, the vector's mask
+/// bit, whether the chip is an A0 (`hw_atl_a0_hw_irq_enable` adds the error
+/// interrupt) and `napi_schedule`'s flag the interrupt task consumes.
+#[cfg(feature = "builtin")]
+pub(crate) struct LegacyIsr {
+    mmio: Arc<dyn crate::regio::RegIo + Send + Sync>,
+    alive_addr: u32,
+    vec_mask: u32,
+    a0: bool,
+    pending: core::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "builtin")]
+impl core::fmt::Debug for LegacyIsr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LegacyIsr")
+            .field("vec_mask", &self.vec_mask)
+            .field("a0", &self.a0)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `aq_vec_isr_legacy(irq, private)`, the hard half of a shared INTx line:
+/// `hw_irq_read`; a pending cause masks this vector's interrupt
+/// (`hw_irq_disable(1 << vec_idx)`: mask clear, status clear) and schedules
+/// its NAPI (the interrupt task runs `aq_vec_isr`), `IRQ_HANDLED`; no cause
+/// re-enables vector 0 (`hw_irq_enable(1U)`) and is `IRQ_NONE`, as is a
+/// read error (the register window reads all ones and so does the
+/// alive-check register: `aq_hw_read_reg`'s unplug test).
+#[cfg(feature = "builtin")]
+fn aq_vec_isr_legacy_hard(cookie: u64) -> narf_interrupts::IrqStatus {
+    use crate::hw_atl::llh;
+    use crate::regio::RegIo;
+    use narf_interrupts::IrqStatus;
+    // SAFETY: `cookie` is the `Arc<LegacyIsr>` pointer the PCI function
+    // keeps until `free_irq` has removed this action and synchronized.
+    let s = unsafe { &*(cookie as *const LegacyIsr) };
+    let r: &dyn RegIo = &*s.mmio;
+    let irq_mask = llh::itr_irq_statuslsw_get(r);
+    if irq_mask == u32::MAX && r.read32(u64::from(s.alive_addr)) == u32::MAX {
+        return IrqStatus::None;
+    }
+    if irq_mask != 0 {
+        llh::itr_irq_msk_clearlsw_set(r, s.vec_mask);
+        llh::itr_irq_status_clearlsw_set(r, s.vec_mask);
+        s.pending.store(true, core::sync::atomic::Ordering::Release);
+        IrqStatus::Handled
+    } else {
+        let enable = if s.a0 {
+            1 | (1 << HW_ATL_A0_ERR_INT)
+        } else {
+            1
+        };
+        llh::itr_irq_msk_setlsw_set(r, enable);
+        IrqStatus::None
+    }
+}
+
 /// `self->pdev` plus the interrupt state `pci_alloc_irq_vectors` keeps
 /// (`pdev->msix_enabled` / `pdev->msi_enabled`, `pci_irq_vector`).
 pub struct AqPciDev {
@@ -590,10 +659,13 @@ pub struct AqPciDev {
     /// The device's DMA facts (`pdev->dev.dma_mask`,
     /// `coherent_dma_mask`, coherence) as `aq_pci_func_init` set them.
     pub dma: narf_io::DmaDevice,
-    /// The INTx line (aarch64 GIC SPI, x86_64 IOAPIC GSI), masked by its
-    /// hard half until the handler task has run (`pdev->irq` as a oneshot
-    /// line).
-    pub intx_line: IrqSafeSpinLock<Option<narf_interrupts::oneshot::Line>>,
+    /// The INTx line (aarch64 GIC SPI, x86_64 IOAPIC GSI): built in, the
+    /// shared descriptor (`pdev->irq`); in the module build a oneshot line
+    /// masked by its hard half until the handler task has run.
+    pub intx_line: IrqSafeSpinLock<Option<IntxLine>>,
+    /// The `aq_vec_isr_legacy` action requested on the shared INTx line.
+    #[cfg(feature = "builtin")]
+    intx_isr: IrqSafeSpinLock<Option<Arc<LegacyIsr>>>,
 }
 
 impl AqPciDev {
@@ -610,6 +682,8 @@ impl AqPciDev {
             pm: narf_power::pci_pm::PciDevPm::new(cap, device),
             dma,
             intx_line: IrqSafeSpinLock::new(None),
+            #[cfg(feature = "builtin")]
+            intx_isr: IrqSafeSpinLock::new(None),
         }
     }
 
@@ -630,6 +704,8 @@ impl AqPciDev {
             pm,
             dma: narf_io::DmaDevice::coherent(),
             intx_line: IrqSafeSpinLock::new(None),
+            #[cfg(feature = "builtin")]
+            intx_isr: IrqSafeSpinLock::new(None),
         }
     }
 
@@ -788,12 +864,14 @@ fn pci_enable_msi_range(p: &AqPciDev, min_vecs: u32, max_vecs: u32) -> Option<u3
 /// The legacy INTx line on x86_64 (`pdev->irq`, Linux
 /// `acpi_pci_irq_enable`): the interrupt pin through the `_PRT` of the
 /// function's bus, swizzled up through each bridge without an entry
-/// (`acpi_pci_irq_lookup`), to a fixed GSI or a link device's current IRQ,
-/// bound as a masked oneshot level line (`narf_interrupts::oneshot`, with
-/// the firmware's polarity) like the aarch64 path: its hard half masks the
-/// IOAPIC pin and the handler task unmasks it once `aq_vec_isr_legacy` has
-/// run. A GSI another owner already routes (a shared line), an edge route
-/// or no `_PRT` entry leaves INTx unrouted.
+/// (`acpi_pci_irq_lookup`), to a fixed GSI or a link device's IRQ (the
+/// current one, or one `_SRS` set from `_PRS`). Built in, the GSI's shared
+/// descriptor (`narf_interrupts::shared_intx`, the firmware's trigger and
+/// polarity; another function on the same pin shares it, as `request_irq(..,
+/// IRQF_SHARED)` does), its route masked until `aq_vec_isr_legacy` is
+/// requested. The module build binds the kernel's oneshot level line
+/// instead (an edge route stays unrouted there). No `_PRT` entry, or a GSI
+/// owned without sharing, leaves INTx unrouted.
 #[cfg(target_arch = "x86_64")]
 fn pci_intx_vector(p: &AqPciDev) -> Option<u8> {
     let pin = narf_bus::pci::read_intx_pin(&p.cap, &p.device).ok()?;
@@ -801,37 +879,51 @@ fn pci_intx_vector(p: &AqPciDev) -> Option<u8> {
         return None;
     }
     let irq = narf_power::pci_acpi::acpi_pci_irq_lookup(&p.cap, p.device, pin)?;
-    if !irq.level {
-        return None;
-    }
-    // SAFETY: the MADT / IOAPICs are set up before PCI probe, and the probe
-    // exclusively owns the function whose INTx routes to `irq.gsi`.
+    #[cfg(feature = "builtin")]
+    // SAFETY: the MADT / IOAPICs are set up before PCI probe, and the
+    // function's INTx routes to `irq.gsi`.
     let line = unsafe {
-        narf_interrupts::oneshot::Line::bind_exclusive_polarity(
+        narf_interrupts::shared_intx::SharedLine::get_gsi(
             irq.gsi,
-            irq.active_low,
-            "aqc1xx",
-            Arc::new(|| {}),
+            narf_interrupts::shared_intx::Trigger {
+                level: irq.level,
+                active_low: irq.active_low,
+            },
         )
     }
     .ok()?;
+    #[cfg(not(feature = "builtin"))]
+    let line = {
+        if !irq.level {
+            return None;
+        }
+        // SAFETY: the MADT / IOAPICs are set up before PCI probe, and the
+        // probe exclusively owns the function whose INTx routes to `irq.gsi`.
+        unsafe {
+            narf_interrupts::oneshot::Line::bind_exclusive_polarity(
+                irq.gsi,
+                irq.active_low,
+                "aqc1xx",
+                Arc::new(|| {}),
+            )
+        }
+        .ok()?
+    };
     let v = line.vector();
     *p.intx_line.lock() = Some(line);
     Some(v)
 }
 
-/// The legacy INTx line on aarch64 (Linux `of_irq_parse_and_map_pci`):
+/// The legacy INTx route on aarch64 (Linux `of_irq_parse_and_map_pci`):
 /// the interrupt pin swizzled up to the root bus
 /// (`pci_swizzle_interrupt_pin` at every bridge without a Devicetree
-/// node), then `of_irq_parse_raw` from the host bridge through every
+/// node), then `of_irq_parse_pci` from the host bridge through every
 /// `interrupt-map` nexus to the interrupt controller
-/// (`narf_interrupts::of_irq::pci_intx`), which must be the GIC: the SPI is
-/// bound level or edge, as the specifier says, as a masked oneshot line
-/// (`narf_interrupts::oneshot`): its hard half masks the SPI and the
-/// handler task unmasks it once `aq_vec_isr_legacy` has run. A non-GIC
-/// controller, a non-SPI specifier, or no Devicetree leaves INTx unrouted.
+/// (`narf_interrupts::of_irq::pci_intx`), which must be the GIC: the SPI
+/// and whether it is level. A non-GIC controller, a non-SPI specifier, or
+/// no Devicetree leaves INTx unrouted.
 #[cfg(target_arch = "aarch64")]
-fn pci_intx_vector(p: &AqPciDev) -> Option<u8> {
+fn pci_intx_spi(p: &AqPciDev) -> Option<(u32, bool)> {
     const MAX_DTB_SIZE: usize = 2 * 1024 * 1024;
     let mut pin = narf_bus::pci::read_intx_pin(&p.cap, &p.device).ok()?;
     if pin == 0 || pin > 4 {
@@ -858,7 +950,31 @@ fn pci_intx_vector(p: &AqPciDev) -> Option<u8> {
     if !narf_interrupts::of_irq::is_gic(blob, irq.controller) {
         return None;
     }
-    let (intid, level) = narf_interrupts::of_irq::gic_spi(&irq)?;
+    narf_interrupts::of_irq::gic_spi(&irq)
+}
+
+/// The legacy INTx line on aarch64: the SPI of [`pci_intx_spi`], built in
+/// as its shared descriptor (`narf_interrupts::shared_intx`, level or edge
+/// as the specifier says, masked until `aq_vec_isr_legacy` is requested), in
+/// the module build as the kernel's masked oneshot line, whose hard half
+/// masks the SPI until the handler task has run.
+#[cfg(target_arch = "aarch64")]
+fn pci_intx_vector(p: &AqPciDev) -> Option<u8> {
+    let (intid, level) = pci_intx_spi(p)?;
+    #[cfg(feature = "builtin")]
+    // SAFETY: the GIC is initialised before PCI probe, and the function's
+    // INTx resolves to `intid`.
+    let line = unsafe {
+        narf_interrupts::shared_intx::SharedLine::get_spi(
+            intid,
+            narf_interrupts::shared_intx::Trigger {
+                level,
+                active_low: false,
+            },
+        )
+    }
+    .ok()?;
+    #[cfg(not(feature = "builtin"))]
     // SAFETY: the GIC is initialised before PCI probe, and the probe
     // exclusively owns the function whose INTx resolves to `intid`.
     let line = unsafe {
@@ -876,13 +992,72 @@ fn pci_intx_vector(_p: &AqPciDev) -> Option<u8> {
     None
 }
 
-/// Re-enable a masked oneshot INTx line once its handler ran.
+/// Re-enable a masked oneshot INTx line once its handler ran (module
+/// build). A shared line is never masked by its handlers.
+#[cfg(not(feature = "builtin"))]
 fn intx_unmask(p: &AqPciDev, vector: u8) {
     if let Some(line) = p.intx_line.lock().as_ref() {
         if line.vector() == vector {
             line.unmask();
         }
     }
+}
+#[cfg(feature = "builtin")]
+fn intx_unmask(_p: &AqPciDev, _vector: u8) {}
+
+/// `request_irq(pdev->irq, aq_vec_isr_legacy, IRQF_SHARED, name, aq_vec)`
+/// for ring vector `idx` on the shared INTx line.
+#[cfg(feature = "builtin")]
+fn request_irq_legacy(nic: &AqNic, p: &AqPciDev, idx: u32) -> AqResult {
+    let isr = {
+        let g = nic.lock();
+        let vec_idx = g
+            .aq_vec
+            .get(idx as usize)
+            .map(|v| v.aq_ring_param.vec_idx)
+            .ok_or(NicError::Invalid)?;
+        let a0 = core::ptr::addr_eq(
+            g.aq_hw_ops as *const dyn crate::hw::HwOps,
+            &HW_ATL_OPS_A0 as *const crate::hw_atl::a0::HwAtlA0,
+        );
+        Arc::new(LegacyIsr {
+            mmio: g.hw.mmio_handle(),
+            alive_addr: g.hw.caps().hw_alive_check_addr,
+            vec_mask: 1u32.checked_shl(vec_idx).unwrap_or(0),
+            a0,
+            pending: core::sync::atomic::AtomicBool::new(false),
+        })
+    };
+    let line = p.intx_line.lock();
+    let Some(line) = line.as_ref() else {
+        return Err(NicError::Invalid);
+    };
+    line.request_irq("aqc1xx", Arc::as_ptr(&isr) as u64, aq_vec_isr_legacy_hard)
+        .map_err(|_| NicError::Busy)?;
+    *p.intx_isr.lock() = Some(isr);
+    Ok(())
+}
+
+/// `free_irq(pdev->irq, aq_vec)` of the shared INTx action, if any.
+#[cfg(feature = "builtin")]
+fn free_irq_legacy(p: &AqPciDev) {
+    let Some(isr) = p.intx_isr.lock().take() else {
+        return;
+    };
+    if let Some(line) = p.intx_line.lock().as_ref() {
+        let _ = line.free_irq("aqc1xx", Arc::as_ptr(&isr) as u64);
+    }
+    drop(isr);
+}
+
+/// Whether the shared INTx hard half scheduled this vector's NAPI since
+/// the task last ran (`napi_schedule` in `aq_vec_isr_legacy`).
+#[cfg(feature = "builtin")]
+fn legacy_scheduled(p: &AqPciDev) -> Option<bool> {
+    p.intx_isr
+        .lock()
+        .as_ref()
+        .map(|isr| isr.pending.swap(false, Ordering::AcqRel))
 }
 
 /// `pci_alloc_irq_vectors(pdev, min_vecs, max_vecs, PCI_IRQ_ALL_TYPES)`:
@@ -934,7 +1109,9 @@ pub fn aq_pci_free_irq_vectors(p: &AqPciDev) {
     for g in p.irq_gen.iter() {
         g.fetch_add(1, Ordering::AcqRel);
     }
-    // A oneshot INTx line releases its own vector when it drops.
+    // An INTx line releases its own vector when it drops.
+    #[cfg(feature = "builtin")]
+    free_irq_legacy(p);
     let line = p.intx_line.lock().take();
     let owned = line.as_ref().map(|l| l.vector());
     for v in core::mem::take(&mut *p.vectors.lock()) {
@@ -985,6 +1162,13 @@ pub fn request_irq(nic: &Arc<AqNic>, nr: u32, handler: AqIrqHandler) -> AqResult
     let Some(v) = p.pci_irq_vector(nr) else {
         return Err(NicError::Invalid);
     };
+    #[cfg(feature = "builtin")]
+    if let AqIrqHandler::VecLegacy(idx) = handler {
+        if p.intx_line.lock().is_some() {
+            free_irq_legacy(p);
+            request_irq_legacy(nic, p, idx)?;
+        }
+    }
     let gen = p.irq_gen[nr as usize].fetch_add(1, Ordering::AcqRel) + 1;
     let n = nic.clone();
     narf_scheduler::spawn(async move {
@@ -1000,6 +1184,10 @@ pub fn free_irq(nic: &AqNic, nr: u32) {
     if let Some(p) = nic.pdev.as_ref() {
         if let Some(g) = p.irq_gen.get(nr as usize) {
             g.fetch_add(1, Ordering::AcqRel);
+        }
+        #[cfg(feature = "builtin")]
+        if nr == 0 {
+            free_irq_legacy(p);
         }
     }
 }
@@ -1026,7 +1214,19 @@ async fn aq_irq_thread(nic: Arc<AqNic>, nr: u32, v: u8, gen: u32, handler: AqIrq
         }
         match handler {
             AqIrqHandler::Vec(i) => crate::vec::aq_vec_isr(&nic, i).await,
-            AqIrqHandler::VecLegacy(i) => crate::vec::aq_vec_isr_legacy(&nic, i).await,
+            AqIrqHandler::VecLegacy(i) => {
+                // Built in, the shared line's hard half already ran
+                // aq_vec_isr_legacy; only its napi_schedule is left.
+                #[cfg(feature = "builtin")]
+                let scheduled = nic.pdev.as_ref().and_then(legacy_scheduled);
+                #[cfg(not(feature = "builtin"))]
+                let scheduled: Option<bool> = None;
+                match scheduled {
+                    Some(true) => crate::vec::aq_vec_isr(&nic, i).await,
+                    Some(false) => {}
+                    None => crate::vec::aq_vec_isr_legacy(&nic, i).await,
+                }
+            }
             AqIrqHandler::LinkState => nic.aq_linkstate_threaded_isr(),
             AqIrqHandler::Nic(f) => f(&nic),
         }

@@ -748,6 +748,15 @@ impl AqHw {
 /// [`AqHw`] is a register window with Linux's `aq_hw_read_reg` unplug
 /// detection: an all-ones value whose `hw_alive_check_addr` re-read is
 /// also all-ones marks the device unplugged.
+impl AqHw {
+    /// The register window itself (`aq_hw->mmio`), for a hard-IRQ handler
+    /// that reads and writes registers without the NIC lock
+    /// (`aq_vec_isr_legacy` on a shared INTx line).
+    pub(crate) fn mmio_handle(&self) -> Arc<dyn RegIo + Send + Sync> {
+        self.mmio.clone()
+    }
+}
+
 impl RegIo for AqHw {
     fn read32(&self, offset: u64) -> u32 {
         let value = self.mmio.read32(offset);

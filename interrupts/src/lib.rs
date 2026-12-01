@@ -23,6 +23,7 @@ pub mod its_core;
 pub mod its_fw;
 pub mod of_irq;
 pub mod oneshot;
+pub mod shared_intx;
 pub mod vector;
 pub mod wait;
 pub mod wake;

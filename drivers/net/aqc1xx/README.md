@@ -36,19 +36,24 @@ values come from the Linux sources (several lanes compiled the Linux code with g
   no interrupt type available (no MSI-X / MSI, no routable INTx) the
   probe keeps going in Linux's 2 s polling mode instead of failing
   `-ENOSPC`. MSI-X affinity masks are hints only, as in Linux; every
-  vector starts on the probing CPU and moves only through
-  `irq_set_affinity` (there is no `/proc/irq` to drive it from user
-  space). INTx is a masked oneshot line on both architectures (x86_64:
-  the `_PRT` walk of `acpi_pci_irq_lookup`; aarch64: `of_irq_parse_raw`
-  through every `interrupt-map` nexus), so a GSI / SPI another owner
-  already routes is not shared and the probe polls instead.
+  vector starts on the probing CPU and moves through `irq_set_affinity`
+  (`/proc/irq/<n>/smp_affinity`). Built in, INTx is Linux's
+  `request_irq(.., aq_vec_isr_legacy, IRQF_SHARED)`: a shared GSI / SPI
+  descriptor (`narf_interrupts::shared_intx`; x86_64: the `_PRT` walk of
+  `acpi_pci_irq_lookup`, aarch64: `of_irq_parse_pci`), whose hard-IRQ action
+  reads the cause register and masks the vector at the chip; the NAPI poll
+  runs in the vector's task. The module build keeps the kernel's exclusive
+  oneshot line (the KABI has no shared INTx), so there a GSI / SPI another
+  owner routes is not shared and the probe polls instead.
 - PCI power management goes through the PCI core (`narf_bus::wakeup`,
   `narf_power::pci_pm` with the ACPI platform of `narf_power::pci_acpi`):
   WoL arms the endpoint's PME and, when the firmware has a wake-capable
   companion on the path, its `_PRW` GPE, `_DSW` and wake power resources;
   `aq_pci_shutdown`'s `pci_wake_from_d3` before power-off leaves that GPE
-  in the S5 wake mask. The rings are allocated against the function's DMA
-  device.
+  in the S5 wake mask. The rings, the RX data pages, the TX pool buffers and
+  the copies of lent TX frames are allocated against the function's DMA
+  device (`dma_alloc_coherent`: its coherent mask, its pool when it is not
+  coherent); RX pages stay coherent instead of streaming-mapped.
 - TX maps the frames the stack builds in place: each `netdev_queue` has a
   zero-copy pool of 64 KiB (`GSO_LEGACY_MAX_SIZE`) buffers, registered when a
   registered device's queues start with `AQ_TX_POOL_INITIAL` (8) buffers and

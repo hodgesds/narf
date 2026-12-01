@@ -1787,7 +1787,7 @@ impl AqNic {
             return Err(NicError::TxRingFull);
         }
         let bytes = xdpf.to_vec();
-        let Some(buf) = aq_tx_copy(&bytes) else {
+        let Some(buf) = aq_tx_copy(ring.dma.as_ref(), &bytes) else {
             return Err(NicError::TxRingFull);
         };
         let base = buf.dma_addr().raw();
@@ -2082,13 +2082,25 @@ impl AqSkb<'_> {
     }
 }
 
-/// `dma_map_single`: NARF copies the lent frame into a coherent buffer.
-fn aq_tx_copy(frame: &[u8]) -> Option<narf_driver_runtime::DmaBuffer> {
-    let buf = narf_driver_runtime::alloc_coherent(
-        frame.len().max(1),
-        narf_driver_runtime::DomainId::DRIVER_0,
-    )
-    .ok()?;
+/// `dma_map_single(aq_nic_get_dev(aq_nic), ..)`: NARF copies the lent
+/// frame into a coherent buffer of the ring's device
+/// (`dma_alloc_coherent`: its coherent mask, its pool when not coherent;
+/// a fixture ring without a device takes plain coherent memory).
+fn aq_tx_copy(
+    dev: Option<&crate::os::narf_io::DmaDevice>,
+    frame: &[u8],
+) -> Option<narf_driver_runtime::DmaBuffer> {
+    let len = frame.len().max(1);
+    let buf = match dev {
+        Some(dev) => crate::os::narf_io::dma_alloc_coherent(
+            dev,
+            len,
+            narf_driver_runtime::DomainId::DRIVER_0,
+        )
+        .ok()?,
+        None => narf_driver_runtime::alloc_coherent(len, narf_driver_runtime::DomainId::DRIVER_0)
+            .ok()?,
+    };
     // SAFETY: `buf` is a fresh coherent buffer of at least `frame.len()`
     // bytes nobody else references yet.
     unsafe {
@@ -2241,7 +2253,7 @@ pub(crate) fn aq_nic_map_skb_from<'a>(
     // of the lent one.
     let (base, data) = match skb {
         AqSkb::Lent(bytes) => {
-            let Some(buf) = aq_tx_copy(bytes) else {
+            let Some(buf) = aq_tx_copy(ring.dma.as_ref(), bytes) else {
                 return Err(AqSkb::Lent(bytes));
             };
             (buf.dma_addr().raw(), crate::ring::AqTxData::Skb(buf))

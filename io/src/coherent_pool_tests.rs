@@ -347,3 +347,62 @@ fn smoke_io_dma_device_masks() -> TestResult {
     }
 }
 kernel_test_in!("io/ncdma", smoke_io_dma_device_masks);
+
+/// `dma_direct_supported` with `max_pfn`: a mask narrower than 32 bits is
+/// still served when it covers every RAM byte, even below the DMA zone.
+fn smoke_io_dma_direct_supported_uses_max_pfn() -> TestResult {
+    use crate::coherent_pool::dma_direct_supported;
+    use crate::dma_bit_mask;
+    let zone = if cfg!(target_arch = "x86_64") {
+        dma_bit_mask(24)
+    } else {
+        dma_bit_mask(32)
+    };
+    let cases = [
+        // Every 32-bit or wider mask.
+        (dma_bit_mask(32), 1u64 << 40, true),
+        (dma_bit_mask(64), 0, true),
+        // Plenty of RAM: the zone limit decides.
+        (zone, 1 << 40, true),
+        (dma_bit_mask(16), 1 << 40, false),
+        // 1 MiB of RAM: a 20-bit mask reaches the last byte.
+        (dma_bit_mask(20), 1 << 20, true),
+        (dma_bit_mask(19), 1 << 20, false),
+        // Unknown RAM end: the zone limit.
+        (dma_bit_mask(20), 0, false),
+    ];
+    for (mask, ram_end, want) in cases {
+        if dma_direct_supported(mask, ram_end) != want {
+            return TestResult::Fail("dma_direct_supported differs from Linux");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("io/ncdma", smoke_io_dma_direct_supported_uses_max_pfn);
+
+/// A device-bound `DmaPool` (`DmaPool::new_for`): fresh buffers come from
+/// `dma_alloc_coherent(dev, ..)` under the device's coherent mask.
+fn smoke_io_dma_pool_allocates_for_its_device() -> TestResult {
+    use crate::dma_bit_mask;
+    use crate::pool::DmaPool;
+    if crate::iommu::mode() == crate::iommu::IommuMode::PerDomain {
+        return TestResult::Skip("per-domain IOMMU: no direct device buffers");
+    }
+    let mut dev = DmaDevice::coherent();
+    if dev.dma_set_mask_and_coherent(dma_bit_mask(32)).is_err() {
+        return TestResult::Fail("a 32-bit mask must be accepted");
+    }
+    let pool = DmaPool::new_for(dev, PAGE, DomainId::DRIVER_0, 2);
+    let Some(buf) = pool.acquire() else {
+        return TestResult::Skip("no RAM below 4 GiB");
+    };
+    if buf.dma_addr().raw() + (PAGE as u64 - 1) > dma_bit_mask(32) {
+        return TestResult::Fail("a device pool must honour the coherent mask");
+    }
+    pool.release(buf);
+    if pool.prefill(1) > 1 {
+        return TestResult::Fail("prefill is bounded");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("io/ncdma", smoke_io_dma_pool_allocates_for_its_device);

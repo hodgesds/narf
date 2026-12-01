@@ -45,7 +45,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{compiler_fence, Ordering};
 
-use narf_driver_runtime::{alloc_coherent, DmaBuffer, DomainId};
+use narf_driver_runtime::{DmaBuffer, DomainId};
 use narf_net::bypass::classifier::{XdpBuff, XdpFrame, XdpRedirectTarget};
 use narf_net::bypass::xdp_buff::XDP_MAX_FRAGS;
 
@@ -107,9 +107,20 @@ impl core::fmt::Debug for AqPage {
 }
 
 impl AqPage {
-    /// `dev_alloc_pages(order)` + `dma_map_page`.
+    /// `dev_alloc_pages(order)` + `dma_map_page` for the fixture device.
     pub fn alloc(order: u32) -> Option<Arc<Self>> {
-        let buf = alloc_coherent((PAGE_SIZE as usize) << order, DomainId::DRIVER_0).ok()?;
+        Self::alloc_for(&FIXTURE_DMA, order)
+    }
+
+    /// `dev_alloc_pages(order)` + `dma_map_page(aq_nic_get_dev(aq_nic),
+    /// ..)`: one coherent buffer from `dev` (`dma_alloc_coherent`: under its
+    /// coherent DMA mask, from its Devicetree pool when it is not coherent;
+    /// NARF keeps RX data pages coherent instead of mapping a streaming
+    /// page).
+    pub fn alloc_for(dev: &narf_io::DmaDevice, order: u32) -> Option<Arc<Self>> {
+        let buf =
+            narf_io::dma_alloc_coherent(dev, (PAGE_SIZE as usize) << order, DomainId::DRIVER_0)
+                .ok()?;
         Some(Arc::new(Self { buf }))
     }
 
@@ -540,6 +551,9 @@ pub struct AqRing {
     /// [`Self::txq`]: a frame the stack built in a pool buffer returns it
     /// here when the clean frees the frame.
     pub(crate) tx_pool: Option<Arc<narf_io::pool::DmaPool>>,
+    /// `aq_nic_get_dev(aq_nic)` for this ring's page allocations, kept by
+    /// [`Self::alloc`] (`None`: the fixture device).
+    pub(crate) dma: Option<narf_io::DmaDevice>,
     /// This is the PTP TX/RX ring (`aq_ptp_ring`), set by lane ptp's
     /// `aq_ptp_ring_alloc`.
     pub is_ptp: bool,
@@ -598,6 +612,7 @@ impl AqRing {
             txq: None,
             xoff: false,
             tx_pool: None,
+            dma: None,
             is_ptp: false,
         }
     }
@@ -609,6 +624,7 @@ impl AqRing {
     /// coherent). On failure everything allocated so far is released
     /// (`aq_ring_free`).
     fn alloc(&mut self, dev: &narf_io::DmaDevice) -> AqResult {
+        self.dma = Some(dev.clone());
         let n = self.size as usize;
         let mut buff_ring = Vec::new();
         if buff_ring.try_reserve_exact(n).is_err() {
@@ -1499,8 +1515,13 @@ impl AqRing {
         }
         let rxdata = &mut self.rxdata[i as usize];
         if rxdata.page.is_none() {
-            // aq_alloc_rxpages.
-            match AqPage::alloc(order) {
+            // aq_alloc_rxpages (dev_alloc_pages + dma_map_page against
+            // the ring's device).
+            let page = match self.dma.as_ref() {
+                Some(dev) => AqPage::alloc_for(dev, order),
+                None => AqPage::alloc(order),
+            };
+            match page {
                 Some(page) => {
                     rxdata.daddr = page.daddr();
                     rxdata.page = Some(page);
