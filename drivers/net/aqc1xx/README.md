@@ -17,6 +17,7 @@ conversation; the silicon itself is untested.
 | `vec.rs`, `ring.rs` | `aq_vec.c`, `aq_ring.c` | vectors and NAPI polls; rings with Linux's RX page flip / reuse and multi-descriptor chains, one copied DMA buffer per TX packet |
 | `netdev.rs` | `aq_main.c` | ndo surface, `narf_net` registration, `Interface` / `HwNic` / `DeviceControl` adapter |
 | `ethtool.rs`, `filters.rs`, `ptp.rs`, `macsec/`, `drvinfo.rs`, `phy.rs` | `aq_ethtool.c`, `aq_filters.c`, `aq_ptp.c`, `aq_macsec.c`, `aq_drvinfo.c`, `aq_phy.c` | entry points `aq_nic.c` calls (stubs for later ports) |
+| `macsec/` | `aq_macsec.c`, `macsec/macsec_api.c`, `macsec_struct.h`, `MSS_{Egress,Ingress}_registers.h` | MACsec offload (AQC107 family, FW 2.x `CAPS_LO_MACSEC`): `mod.rs` is `aq_macsec.c` and the `narf_net::macsec::MacsecOffload` ops (registered after `register_netdev`); `macsec_api.rs` / `macsec_struct.rs` / `mss_*_registers.rs` the MSS table access over MDIO; `tests.rs` the Linux-oracle fixtures |
 | `hw_atl/` | `hw_atl/*` | `llh` (register accessors), `b0` (+ `b0/{ring,irq,offload,rss,filter,tc,ptp,misc}`), `a0`, `utils` (soft reset, FW 1.x), `fw2x` |
 | `hw_atl2/` | `hw_atl2/*` | `llh`, `hw` (+ `hw/{filter,irq,ptp,rss,tc}`), `utils`, `fw` (A2 firmware mailbox) |
 | `aqc113.rs`, `aqc100.rs` | — | per-family public facades + fixture tests |
