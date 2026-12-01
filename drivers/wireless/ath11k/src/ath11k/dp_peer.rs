@@ -933,16 +933,6 @@ impl Dp {
         Ok(())
     }
 
-    /// The stored host-only receive Michael direction for one HTT peer.
-    pub(super) fn tkip_rx_mic_key(&self, peer_id: u16) -> Option<&[u8; 8]> {
-        self.peer_rx
-            .peers
-            .iter()
-            .find(|peer| peer.peer_id == peer_id)
-            .and_then(|peer| peer.tkip_rx_mic.as_ref())
-            .map(TkipRxMicKey::bytes)
-    }
-
     // ── REO command ring ────────────────────────────────────────
 
     /// Linux `ath11k_dp_tx_send_reo_cmd` + `ath11k_hal_reo_cmd_send`:

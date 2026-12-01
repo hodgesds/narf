@@ -3061,7 +3061,7 @@ kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_dp_defrag_negatives);
 
 /// `ath11k_dp_rx_h_undecap_raw` + the crypto lengths, against literals.
 fn smoke_ath11k_dp_undecap_raw() -> TestResult {
-    use super::dp_frag::{crypto_icv_len, crypto_mic_len, crypto_param_len, undecap_raw};
+    use super::dp_frag::{crypto_icv_len, crypto_mic_len, crypto_param_len, strip_iv, undecap_raw};
     check!(
         crypto_mic_len(enc::CCMP_128) == 8
             && crypto_mic_len(enc::GCMP_128) == 16
@@ -3084,17 +3084,131 @@ fn smoke_ath11k_dp_undecap_raw() -> TestResult {
         undecap_raw(&f, enc::OPEN, false, false).as_deref() == Some(&f[..f.len() - 4]),
         "not decrypted: FCS only"
     );
+    // A decrypted group MPDU keeps its IV (`fill_crypto_hdr`: MIC and ICV
+    // stripped, not the IV) for mac80211's PN check; `strip_iv` is
+    // mac80211's removal after it. (The old expectation, `None`, dropped
+    // these frames; Linux delivers them.)
+    let mut grp = f[..32].to_vec();
+    grp.extend_from_slice(&[1, 2]);
     check!(
-        undecap_raw(&f, enc::CCMP_128, true, true).is_none(),
+        undecap_raw(&f, enc::CCMP_128, true, true).as_deref() == Some(&grp[..]),
         "decrypted group frame keeps its IV for mac80211"
     );
     check!(
-        undecap_raw(&f[..3], enc::OPEN, false, false).is_none(),
+        strip_iv(&grp, enc::CCMP_128).as_deref() == Some(&hdr[..]),
+        "IV removed after the PN check"
+    );
+    // TKIP: header, IV (8), data, Michael (8), ICV (4), FCS. With
+    // RX_FLAG_MMIC_STRIPPED and no More Fragments the Michael MIC goes too.
+    let mut t = f[..32].to_vec();
+    t.extend_from_slice(&[1, 2]);
+    t.extend_from_slice(&[0x4d; 8]);
+    t.extend_from_slice(&[0xc3; 4]);
+    t.extend_from_slice(&[0xfc; 4]);
+    check!(
+        undecap_raw(&t, enc::TKIP_MIC, true, false).as_deref() == Some(&hdr[..]),
+        "unicast TKIP: FCS, ICV, Michael, IV stripped"
+    );
+    check!(
+        undecap_raw(&t, enc::TKIP_MIC, true, true).as_deref() == Some(&grp[..]),
+        "group TKIP: IV kept"
+    );
+    let mut mf = t.clone();
+    mf[1] |= 0x04; // More Fragments
+    let mut want = mf[..24].to_vec();
+    want.extend_from_slice(&[1, 2]);
+    want.extend_from_slice(&[0x4d; 8]);
+    check!(
+        undecap_raw(&mf, enc::TKIP_MIC, true, false).as_deref() == Some(&want[..]),
+        "More Fragments: the Michael MIC is not stripped"
+    );
+    check!(
+        undecap_raw(&f[..3], enc::OPEN, false, false).is_none()
+            && strip_iv(&f[..20], enc::CCMP_128).is_none(),
         "short"
     );
     TestResult::Pass
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_dp_undecap_raw);
+
+/// Raw-decap MPDUs through the REO, as `ath11k_dp_rx_h_mpdu` +
+/// `ath11k_dp_rx_h_undecap_raw` (dp_rx.c:2029-2086, 2265-2300) and
+/// mac80211 deliver them: a decrypted group CCMP MPDU keeps its IV until
+/// the PN check (`ieee80211_crypto_ccmp_decrypt`), so it is delivered
+/// once, a replay is dropped, and so is a Key ID without a GTK; a
+/// decrypted unicast TKIP MPDU is trusted to the hardware's Michael check
+/// (`RX_FLAG_MMIC_STRIPPED`: 8 bytes trimmed, no host key needed).
+fn smoke_ath11k_dp_rx_raw_decap_group_and_tkip() -> TestResult {
+    use super::dp_frag::TKIP_MIC_LEN;
+    let mut r = rig(SMALL);
+    let m = [0x0003_0003u32, 0x0000_0002, 0x0000_aa00];
+    let mb: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
+    check!(r.dp.htt_t2h_msg_handler(&mb).is_ok(), "peer map");
+    check!(
+        r.dp.set_peer_sec_type(3, enc::TKIP_MIC, enc::CCMP_128),
+        "TKIP pairwise, CCMP group"
+    );
+    r.dp.group_rx_key_config(3, 1, false, true);
+    let mut refill = lmac(&r.msgs[0]);
+    let mut reo = umac_dst(&r.io, REO2SW1_R0, REO2SW1_TP);
+    // Group: FromDS | Protected to broadcast, CCMP header PN 7 Key ID 1,
+    // RFC 1042 + ARP, the CCMP MIC, the FCS.
+    let grp = |pn: u64, key_id: u8| {
+        let mut f = group_ccmp_hdr(pn, key_id);
+        f.extend_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0, 0x08, 0x06, 9, 9]);
+        f.extend_from_slice(&[0x4d; 8]);
+        f.extend_from_slice(&[0xfc; 4]);
+        f
+    };
+    let mut d = good_rxd(0, 0);
+    d.attn1 = 1 << 2; // MCAST_BCAST
+    d.sw_peer_id = 3;
+    for f in [grp(7, 1), grp(7, 1), grp(8, 2)] {
+        d.msdu_len = f.len() as u32;
+        deliver(&r.io, &mut refill, &mut reo, &d, &f);
+    }
+    let (_, rx) = r.dp.process_rx(&mut r.hal, &r.io, 0, 64);
+    let mut eth = vec![0xff; 6];
+    eth.extend_from_slice(&SRC);
+    eth.extend_from_slice(&[0x08, 0x06, 9, 9]);
+    check!(
+        rx.len() == 1 && rx[0].frame == eth && rx[0].is_mcbc && rx[0].decrypted,
+        "decrypted raw group MPDU delivered once"
+    );
+    check!(
+        r.dp.group_rx_counter(3, 1, 0) == Some(7) && r.dp.stats.rx_group_replay == 2,
+        "PN 7 accepted; its replay and the keyless Key ID 2 dropped"
+    );
+    // Unicast TKIP (no host Michael key installed): FromDS | Protected to
+    // the station, TKIP IV, RFC 1042 + IPv4, Michael, ICV, FCS.
+    let mut t = vec![0x08, 0x42, 0, 0];
+    t.extend_from_slice(&STA);
+    t.extend_from_slice(&BSSID);
+    t.extend_from_slice(&SRC);
+    t.extend_from_slice(&[0x10, 0]);
+    t.extend_from_slice(&[0, 0x20, 1, 0x20, 0, 0, 0, 0]);
+    t.extend_from_slice(&[0xaa, 0xaa, 3, 0, 0, 0, 0x08, 0x00, 1, 2, 3]);
+    t.extend_from_slice(&[0x5a; TKIP_MIC_LEN]);
+    t.extend_from_slice(&[0xc3; 4]);
+    t.extend_from_slice(&[0xfc; 4]);
+    let mut u = good_rxd(t.len(), 0);
+    u.sw_peer_id = 3;
+    deliver(&r.io, &mut refill, &mut reo, &u, &t);
+    let (_, rx) = r.dp.process_rx(&mut r.hal, &r.io, 0, 64);
+    check!(
+        rx.len() == 1 && rx[0].frame == eth_frame(0x0800, &[1, 2, 3]) && rx[0].decrypted,
+        "unicast TKIP: Michael trusted to the hardware and trimmed"
+    );
+    check!(
+        r.dp.take_mic_failures().is_empty() && r.dp.stats.rx_mic_err == 0,
+        "no host Michael failure"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_rx_raw_decap_group_and_tkip
+);
 
 /// TKIP's one Michael MIC covers the complete MSDU, not its individual
 /// fragments. This validates the raw MPDU helper shared by ordinary RX and

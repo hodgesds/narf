@@ -2562,9 +2562,11 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   makes Linux's `PTR_ALIGN` a no-op, and slack would double every
   power-of-two ring); RX is delivered as Ethernet II, not rebuilt
   802.11 (native-wifi → DA / SA / SNAP type; Ethernet-II passthrough;
-  802.3 + SNAP → Ethernet II; raw → `ath11k_dp_rx_h_undecap_raw` then
-  802.11 → 802.3 for unicast, a decrypted group raw MPDU (Linux keeps its
-  IV for mac80211) dropped); MPDUs with FCS,
+  802.3 + SNAP → Ethernet II; raw → `ath11k_dp_rx_h_undecap_raw`
+  (FCS / MIC / ICV and, for TKIP without More Fragments, the
+  hardware-verified Michael MIC stripped; a unicast IV stripped) then
+  802.11 → 802.3; a decrypted group raw MPDU keeps its IV for the group PN
+  check below, which then removes it); MPDUs with FCS,
   TKIP-MIC or decrypt errors are dropped in the DP; each locally detected
   TKIP-MIC error retains its peer/key identity and is multicast as
   NL80211_CMD_MICHAEL_MIC_FAILURE, as mac80211 reports it to userspace
@@ -2574,7 +2576,8 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   group key) and `ath11k_dp_rx_h_mpdu` sets no `RX_FLAG_PN_VALIDATED` for a
   decrypted group-addressed first MSDU, so `ieee80211_rx_h_decrypt` owns
   it. `DpRing::h_mpdu` reads the IV from `hdr_status` (the bytes Linux's
-  `ath11k_dp_rx_h_undecap_{nwifi,eth}` copy into the rebuilt header),
+  `ath11k_dp_rx_h_undecap_{nwifi,eth}` copy into the rebuilt header; a raw
+  MPDU's own header and IV),
   selects the GTK by Key ID and drops a PN/TSC not above the key's per-TID
   counter (`rx_group_replay`; CCMP/GCMP `memcmp <= 0`, TKIP's zero-RSC
   first-frame exception; IEEE 802.11-2020 12.5.3.4.4). Group-key install /
@@ -2589,7 +2592,8 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   ..)` returns id 0, which `ath11k_dp_process_rx` skips as invalid: the
   first reassembled MPDU would be lost); a pairwise TKIP fragment set is
   verified with its retained RX Michael direction before reinjection, and an
-  invalid or unkeyed set is dropped; the pairwise-key fragment flush
+  invalid or unkeyed set is dropped and reported as a pairwise Michael MIC
+  failure (Linux's `RX_FLAG_MMIC_ERROR` hand-off); the pairwise-key fragment flush
   (`ath11k_peer_frags_flush`) is a
   queued sync op applied at the install command's runtime lock;
   monitor-status buffers feed the peer RSSI / duration statistics (the

@@ -446,8 +446,7 @@ impl Dp {
     /// verifies before it reinjects the MPDU.
     ///
     /// Returns the Michael-MIC offset when the host-held receive direction
-    /// verifies.  The caller removes the MIC before the reinjected packet
-    /// reaches raw undecapsulation, mirroring mac80211's MMIC-stripped path.
+    /// verifies.
     fn verify_tkip_mic(&self, pi: usize, msdu: &[u8]) -> Option<usize> {
         let desc_sz = self.cfg.hal_desc_sz;
         let frame = msdu.get(desc_sz..)?;
@@ -511,10 +510,11 @@ impl Dp {
         let fc = fc_at(&first, desc_sz) & !IEEE80211_FCTL_MOREFRAGS;
         first[desc_sz..desc_sz + 2].copy_from_slice(&fc.to_le_bytes());
         // Linux has firmware decrypt the fragments but verifies their one
-        // software Michael MIC before reinjection.  It belongs before the
-        // final ICV/FCS, so leave those two fields for raw undecapsulation.
+        // software Michael MIC before reinjection. The MIC stays in the
+        // reinjected MPDU, before its ICV / FCS: raw undecapsulation strips
+        // it as `RX_FLAG_MMIC_STRIPPED` when the REO hands the MPDU back.
         if first_enc == enc::TKIP_MIC {
-            let Some(mic_start) = self.verify_tkip_mic(pi, &first) else {
+            if self.verify_tkip_mic(pi, &first).is_none() {
                 // ath11k_dp_rx_h_verify_tkip_mic's mic_fail (dp_rx.c:
                 // 3303-3315): the MPDU goes to mac80211 with
                 // RX_FLAG_MMIC_ERROR, whose michael_mic_verify reports
@@ -526,8 +526,7 @@ impl Dp {
                     self.record_mic_failure(peer, false);
                 }
                 return None;
-            };
-            first.drain(mic_start..mic_start + TKIP_MIC_LEN);
+            }
         }
         Some(first)
     }
@@ -659,18 +658,17 @@ fn undecap_frag(skb: &mut Vec<u8>, desc_sz: usize, enctype: u32, flags: u32) -> 
     Some(())
 }
 
-/// Linux `ath11k_dp_rx_h_undecap_raw` for a unicast MPDU (MSDU first and
-/// last): the FCS goes; a decrypted frame (`RX_FLAG_IV_STRIPPED`, as
-/// `ath11k_dp_rx_h_mpdu` sets for unicast) also loses its MIC / ICV and
-/// IV. Group-addressed decrypted frames keep their IV in Linux
-/// (`fill_crypto_hdr`) for mac80211: `None` (not convertible here).
+/// Linux `ath11k_dp_rx_h_undecap_raw` (dp_rx.c:2029-2086) on a single-MSDU
+/// MPDU: the FCS goes; a decrypted frame also loses its MIC and ICV
+/// (`RX_FLAG_IV_STRIPPED` for unicast, `MIC_STRIPPED | ICV_STRIPPED` for
+/// a group MPDU) and, for TKIP without More Fragments, the 8-byte Michael
+/// MIC the hardware verified (`RX_FLAG_MMIC_STRIPPED`). A unicast frame
+/// loses its IV too; a group MPDU keeps it (`fill_crypto_hdr`) for
+/// mac80211's PN check, after which [`strip_iv`] removes it.
 pub fn undecap_raw(mpdu: &[u8], enctype: u32, decrypted: bool, is_mcbc: bool) -> Option<Vec<u8>> {
     let mut f = mpdu.get(..mpdu.len().checked_sub(FCS_LEN)?)?.to_vec();
     if !decrypted {
         return Some(f);
-    }
-    if is_mcbc {
-        return None;
     }
     let l = f
         .len()
@@ -679,6 +677,25 @@ pub fn undecap_raw(mpdu: &[u8], enctype: u32, decrypted: bool, is_mcbc: bool) ->
     if f.len() < 2 {
         return None;
     }
+    if enctype == enc::TKIP_MIC && fc_at(&f, 0) & IEEE80211_FCTL_MOREFRAGS == 0 {
+        let l = f.len().checked_sub(TKIP_MIC_LEN)?;
+        f.truncate(l);
+    }
+    if is_mcbc {
+        return Some(f);
+    }
+    strip_iv(&f, enctype)
+}
+
+/// Remove the IV behind the 802.11 header (`memmove(data + crypto_len,
+/// data, hdr_len); skb_pull(crypto_len)`: `ath11k_dp_rx_h_undecap_raw`'s
+/// head for unicast, mac80211's `ieee80211_crypto_*_decrypt` tail for a
+/// group MPDU).
+pub fn strip_iv(frame: &[u8], enctype: u32) -> Option<Vec<u8>> {
+    if frame.len() < 2 {
+        return None;
+    }
+    let mut f = frame.to_vec();
     let hdr_len = ieee80211_hdrlen(fc_at(&f, 0));
     let crypto_len = crypto_param_len(enctype);
     if f.len() < hdr_len + crypto_len {

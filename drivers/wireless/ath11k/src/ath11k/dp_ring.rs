@@ -2690,7 +2690,7 @@ impl Dp {
     fn group_rx_check(
         &mut self,
         peer: Option<DpPeer>,
-        rxd: &RxDescriptor,
+        hdr: &[u8],
         enctype: u32,
     ) -> Result<(), RxDrop> {
         use super::dp_group_pn as gpn;
@@ -2698,7 +2698,7 @@ impl Dp {
             return Ok(());
         }
         let peer = peer.ok_or(RxDrop::GroupReplay)?;
-        let pn = gpn::parse(rxd.hdr_status(), enctype).map_err(|_| RxDrop::GroupReplay)?;
+        let pn = gpn::parse(hdr, enctype).map_err(|_| RxDrop::GroupReplay)?;
         let key = self
             .group_rx_keys
             .iter_mut()
@@ -3424,7 +3424,7 @@ impl Dp {
         &mut self,
         skb: RxSkb,
         rxd: &RxDescriptor,
-        mut payload: Vec<u8>,
+        payload: Vec<u8>,
         from_err_path: bool,
     ) -> Result<Option<RxMsdu>, RxDrop> {
         let mut peer_id = skb.peer_id;
@@ -3476,11 +3476,11 @@ impl Dp {
             return Err(RxDrop::Decrypt);
         }
         // Linux leaves a group-addressed MPDU's PN to mac80211 (no
-        // `RX_FLAG_PN_VALIDATED`); NARF has no later mac80211 stage. A raw
-        // group MPDU keeps its IV and is refused by `undecap_raw` below
-        // without consuming a PN.
+        // `RX_FLAG_PN_VALIDATED`); NARF has no later mac80211 stage. The
+        // header + IV come from `hdr_status`, except for a raw MPDU, which
+        // carries its own (checked at its decap below).
         if is_mcbc && decrypted && rxd.decap_type() != decap::RAW {
-            self.group_rx_check(peer, rxd, enctype)?;
+            self.group_rx_check(peer, rxd.hdr_status(), enctype)?;
         }
 
         // ath11k_dp_rx_h_csum_offload
@@ -3490,38 +3490,20 @@ impl Dp {
 
         let decap_ty = rxd.decap_type();
         let hdr = RxHdr::of_msdu(rxd, &payload, decap_ty, skb.is_first_msdu);
-        // ath11k leaves a raw, hardware-decrypted TKIP MPDU's Michael MIC
-        // for mac80211. NARF decapsulates straight to Ethernet, so it must
-        // verify and remove it here. Fragmented raw MPDUs take the matching
-        // check in `dp_frag` before REO reinjection.
-        if enctype == enc::TKIP_MIC
-            && decrypted
-            && !is_mcbc
-            && decap_ty == decap::RAW
-            && skb.is_first_msdu
-            && skb.is_last_msdu
-            && !skb.is_frag
-        {
-            let Some(key) = peer.and_then(|p| self.tkip_rx_mic_key(p.peer_id)) else {
-                if let Some(peer) = peer {
-                    self.record_mic_failure(peer, is_mcbc);
-                }
-                return Err(RxDrop::Mic);
-            };
-            let Some(mic_start) = super::dp_frag::verify_tkip_mic_frame(&payload, key) else {
-                if let Some(peer) = peer {
-                    self.record_mic_failure(peer, is_mcbc);
-                }
-                return Err(RxDrop::Mic);
-            };
-            payload.drain(mic_start..mic_start + super::dp_frag::TKIP_MIC_LEN);
-        }
         let frame = match decap_ty {
-            // ath11k_dp_rx_h_undecap_raw (a single-MSDU MPDU only), then
-            // mac80211's 802.11 → 802.3.
+            // ath11k_dp_rx_h_undecap_raw (a single-MSDU MPDU only; the
+            // hardware verified a TKIP Michael MIC, `RX_FLAG_MMIC_STRIPPED`),
+            // then mac80211: a decrypted group MPDU still has its IV
+            // (`fill_crypto_hdr`), which `ieee80211_rx_h_decrypt` uses for
+            // the PN check before removing it; then 802.11 → 802.3.
             decap::RAW if skb.is_first_msdu && skb.is_last_msdu => {
-                super::dp_frag::undecap_raw(&payload, enctype, decrypted, is_mcbc)
-                    .and_then(|f| nwifi_to_eth(&f))
+                match super::dp_frag::undecap_raw(&payload, enctype, decrypted, is_mcbc) {
+                    Some(f) if is_mcbc && decrypted => {
+                        self.group_rx_check(peer, &f, enctype)?;
+                        super::dp_frag::strip_iv(&f, enctype).and_then(|f| nwifi_to_eth(&f))
+                    }
+                    f => f.and_then(|f| nwifi_to_eth(&f)),
+                }
             }
             decap::NATIVE_WIFI => nwifi_to_eth(&payload),
             decap::ETHERNET2_DIX => (payload.len() >= ETH_HLEN).then(|| payload.clone()),
