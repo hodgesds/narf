@@ -3263,7 +3263,11 @@ fn smoke_pci_shutdown_bound_runs_hooks_newest_first() -> TestResult {
             },
         }
     };
-    for (name, device) in [("shut-a", 0x0021), ("shut-b", 0x0022), ("shut-none", 0x0023)] {
+    for (name, device) in [
+        ("shut-a", 0x0021),
+        ("shut-b", 0x0022),
+        ("shut-none", 0x0023),
+    ] {
         crate::driver_match::register(PciMatch {
             name,
             kind: MatchKind::VendorDevice {
@@ -3276,7 +3280,11 @@ fn smoke_pci_shutdown_bound_runs_hooks_newest_first() -> TestResult {
     register_shutdown("shut-a", shut_hook);
     register_shutdown("shut-b", shut_hook);
     // Bound in registry order: 0x71 (a), 0x72 (b), 0x73 (no hook).
-    install(alloc::vec![dev(0x71, 0x0021), dev(0x72, 0x0022), dev(0x73, 0x0023)]);
+    install(alloc::vec![
+        dev(0x71, 0x0021),
+        dev(0x72, 0x0022),
+        dev(0x73, 0x0023)
+    ]);
     let authority = bootstrap_registry_authority();
     if probe_all(&authority) != Ok(3) {
         return TestResult::Fail("probe_all did not bind the three synthetic devices");

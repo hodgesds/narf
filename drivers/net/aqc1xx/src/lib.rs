@@ -65,13 +65,17 @@ mod hw_atl;
 mod hw_atl2;
 
 #[cfg(feature = "builtin")]
+// `aq_phy.c` (named `aq_phy`: `phy` is narf_drivers_net_core's).
+#[path = "phy.rs"]
+mod aq_phy;
+#[cfg(feature = "builtin")]
 mod drvinfo;
 #[cfg(feature = "builtin")]
 mod ethtool;
 #[cfg(feature = "builtin")]
-mod filters;
-#[cfg(feature = "builtin")]
 mod filt_tests;
+#[cfg(feature = "builtin")]
+mod filters;
 #[cfg(feature = "builtin")]
 mod fw_tests;
 #[cfg(feature = "builtin")]
@@ -82,10 +86,6 @@ mod netdev;
 mod nic;
 #[cfg(feature = "builtin")]
 mod pci;
-#[cfg(feature = "builtin")]
-// `aq_phy.c` (named `aq_phy`: `phy` is narf_drivers_net_core's).
-#[path = "phy.rs"]
-mod aq_phy;
 #[cfg(feature = "builtin")]
 mod ptp;
 #[cfg(feature = "builtin")]
