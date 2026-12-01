@@ -1338,6 +1338,9 @@ fn smoke_ath11k_dp_peer_ampdu_stop_and_unmap() -> TestResult {
     );
 
     // HTT PEER_UNMAP with live queues: the descriptors are kept.
+    // LINUX-GAP: Linux's ath11k_peer_unmap_event leaks them outright;
+    // NARF holds them (`stranded`) until Dp::free, never reusing memory
+    // the REO may still address.
     let unmap = (4u32 | 3 << 16).to_le_bytes();
     r.dp.htt_t2h_msg_handler(&unmap).unwrap();
     check!(

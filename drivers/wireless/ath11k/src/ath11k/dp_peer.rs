@@ -29,6 +29,13 @@
 //! - Where Linux frees a queue descriptor after a REO command failed to
 //!   *reach* the ring (ring full / shutdown) while the hardware may still
 //!   reference it, NARF keeps the memory ([`DpPeerRx::stranded`]) instead.
+//! - An HTT PEER_UNMAP of a peer whose TID queues were never cleaned up
+//!   (no `ath11k_dp_peer_cleanup` first): Linux's
+//!   `ath11k_peer_unmap_event` (peer.c:96-118) `kfree`s the peer and leaks
+//!   its queue descriptors; NARF strands them too and releases them only
+//!   with the DP (`Dp::free`, after the device reset). The memory held is
+//!   the same as Linux's leak; it is never freed while the REO may still
+//!   address it.
 //! - An unsupported / unknown REO command type, and FLUSH_CACHE with
 //!   BLOCK_LATER and no free blocking slot, are rejected *before* a ring
 //!   entry is taken; Linux takes the entry first and publishes a stale
