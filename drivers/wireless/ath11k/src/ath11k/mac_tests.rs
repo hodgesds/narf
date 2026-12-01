@@ -3482,9 +3482,13 @@ fn exp_assoc_success(rsn: bool) -> Vec<WmiCmd> {
     v
 }
 
+/// `ath11k_mac_vif_setup_ps` for the 100 TU test AP: inactivity time
+/// `ieee80211_tu_to_usec(100) / 1000` = 102400 / 1000 = 102 ms (ath11k
+/// mac.c:1237-1241; `conf->dynamic_ps_timeout` stays 0 with
+/// `SUPPORTS_DYNAMIC_PS`), then `WMI_STA_PS_MODE_ENABLED`.
 fn ps_on() -> Vec<WmiCmd> {
     vec![
-        ps(sta_ps_param::INACTIVITY_TIME, 100),
+        ps(sta_ps_param::INACTIVITY_TIME, 102),
         sta_powersave_mode_cmd(0, sta_ps_mode::ENABLED),
     ]
 }
@@ -4927,6 +4931,36 @@ fn smoke_ath11k_mac_first_beacon_ps() -> TestResult {
     })
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_first_beacon_ps);
+
+/// `ath11k_mac_vif_setup_ps`'s inactivity time is
+/// `ieee80211_tu_to_usec(beacon_int) / 1000` (ath11k mac.c:1237-1241), not
+/// mac80211's 100 ms dynamic-PS default, because ath11k's
+/// `SUPPORTS_DYNAMIC_PS` leaves `conf->dynamic_ps_timeout` at 0.
+fn smoke_ath11k_mac_ps_inactivity_time() -> TestResult {
+    run(|| {
+        // TU × 1024 / 1000, integer division as in C.
+        ensure!(mac::ps_inactivity_time_ms(100) == 102, "100 TU → 102 ms");
+        ensure!(mac::ps_inactivity_time_ms(200) == 204, "200 TU → 204 ms");
+        ensure!(mac::ps_inactivity_time_ms(1) == 1, "1 TU → 1 ms");
+        ensure!(
+            mac::ps_inactivity_time_ms(15) == 15,
+            "15 TU = 15360 µs → 15 ms"
+        );
+        ensure!(
+            mac::ps_inactivity_time_ms(u16::MAX as u32) == 67_107,
+            "65535 TU → 67107 ms"
+        );
+        ensure!(
+            mac::ps_inactivity_time_ms(100) != 100,
+            "not the mac80211 dynamic_ps_timeout default"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_ps_inactivity_time
+);
 
 /// `ieee80211_sta_process_chanswitch` through ath11k's live-vdev restart:
 /// a mode-1 beacon CSA closes data immediately, waits `(count - 1)` TBTTs,

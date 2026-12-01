@@ -790,9 +790,16 @@ pub const ATH11K_SCAN_11D_INTERVAL: u32 = 600_000;
 /// `ATH11K_SCAN_TIMEOUT_HZ` (core.h:64, `20 * HZ`): the channel-list
 /// work's wait for a running 11d scan.
 pub const ATH11K_SCAN_TIMEOUT_MS: u64 = 20_000;
-/// `WMI_STA_PS_PARAM_INACTIVITY_TIME` value mac80211 asks for
-/// (`conf->dynamic_ps_timeout` = 100 ms by default).
-pub const DYNAMIC_PS_TIMEOUT: u32 = 100;
+/// `WMI_STA_PS_PARAM_INACTIVITY_TIME` for a beacon interval in TU, as
+/// `ath11k_mac_vif_setup_ps` computes it (ath11k mac.c:1237-1241). ath11k
+/// sets `SUPPORTS_DYNAMIC_PS`, so `ieee80211_recalc_ps` returns before it
+/// fills `conf->dynamic_ps_timeout` (net/mac80211/mlme.c:3437-3441) and the
+/// driver falls back to `ieee80211_tu_to_usec(beacon_int) / 1000`: 102 ms
+/// for the common 100 TU.
+pub const fn ps_inactivity_time_ms(beacon_int_tu: u32) -> u32 {
+    // ieee80211_tu_to_usec: TU × 1024 µs.
+    ((beacon_int_tu as u64 * 1024) / 1000) as u32
+}
 /// `WMI_DTIM_POLICY_STICK`.
 pub const WMI_DTIM_POLICY_STICK: u32 = 3;
 /// `ATH11K_KICKOUT_THRESHOLD` (20 × 16 beacon intervals).
@@ -12248,9 +12255,16 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         if !ok {
             return;
         }
-        let vdev_id = self.vif.as_ref().unwrap().vdev_id;
+        let (vdev_id, beacon_int) = {
+            let v = self.vif.as_ref().unwrap();
+            (v.vdev_id, v.beacon_interval)
+        };
         if self
-            .sta_ps_param(vdev_id, sta_ps_param::INACTIVITY_TIME, DYNAMIC_PS_TIMEOUT)
+            .sta_ps_param(
+                vdev_id,
+                sta_ps_param::INACTIVITY_TIME,
+                ps_inactivity_time_ms(beacon_int),
+            )
             .await
             .is_err()
         {
