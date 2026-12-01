@@ -36,6 +36,7 @@ pub mod power_providers;
 pub mod registry;
 pub mod spd5118;
 pub mod sysfs_bridge;
+pub mod thermal_of;
 
 mod tests;
 
@@ -121,6 +122,20 @@ pub trait HwmonDevice: core::fmt::Debug {
     /// published control always has a real driver behind it.
     /// Default: `false`.
     fn supports_fan_control(&self, _label: &str) -> bool {
+        false
+    }
+    /// Linux `hdev->of_node` (the first ancestor of the hwmon device with
+    /// a Devicetree node, `__hwmon_device_register`), as that node's
+    /// `phandle`: what a `/thermal-zones` `thermal-sensors` entry names it
+    /// by. `None` without a node. Default: none.
+    fn of_node_phandle(&self) -> Option<u32> {
+        None
+    }
+    /// Linux `HWMON_C_REGISTER_TZ` in the chip channel's config: with a
+    /// Devicetree node, each temperature channel registers as a thermal
+    /// zone sensor (`hwmon_thermal_register_sensors`, see
+    /// [`thermal_of`]). Default: no.
+    fn register_tz(&self) -> bool {
         false
     }
 

@@ -157,6 +157,15 @@ fn classify_label(dev: &dyn HwmonDevice, label: &str) -> Option<LabelKind> {
     None
 }
 
+/// The device's temperature channels in `temp<n>` order: channel `j` is
+/// `temp<j+1>` (the thermal-zone sensor index of `hwmon_thermal_add_sensor`).
+pub(crate) fn temp_labels(dev: &dyn HwmonDevice) -> alloc::vec::Vec<&str> {
+    dev.list_labels()
+        .into_iter()
+        .filter(|l| classify_label(dev, l) == Some(LabelKind::Temp))
+        .collect()
+}
+
 // ── Attr name interning ───────────────────────────────────────────────
 
 /// Strings already interned (attribute names and labels are few and

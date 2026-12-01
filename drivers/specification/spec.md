@@ -554,8 +554,18 @@ Linux `hwmon_notify_event`: the attribute is the type's template
 (`attr` is the `hwmon_<type>_*` index, numbered from `hwmon_attr_base`),
 -EINVAL for an unknown device or attribute; a published node gets
 `sysfs_notify` on the attribute and a KOBJ_CHANGE uevent with
-`NAME=<attribute>` (`filesystem::sysfs::kobject_emit_uevent_env`). Not
-modelled: the OF thermal zones of `hwmon_thermal_register_sensors`.
+`NAME=<attribute>` (`filesystem::sysfs::kobject_emit_uevent_env`); a
+temperature also updates the channel's thermal zone. A device with
+`HwmonDevice::register_tz()` (`HWMON_C_REGISTER_TZ`; jc42, spd5118,
+dell_smm) and `of_node_phandle()` (`hdev->of_node`) registers temperature
+channel `j` as sensor `j` of its node (`thermal_of`:
+`hwmon_thermal_register_sensors` over `thermal_of_zone_register`): the first
+available `/thermal-zones` child whose `thermal-sensors` names it becomes a
+`narf_power::thermal` zone (critical ← first critical / hot trip, warning ←
+first passive / active trip), read at registration, every `polling-delay` /
+`polling-delay-passive` ms when nonzero and on `hwmon_notify_event`; a
+channel without one logs "temp<n>_input not attached to any thermal zone".
+Unregistering stops the reads (the generic registry has no zone removal).
 
 ## 4. ABI versioning
 

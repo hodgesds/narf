@@ -176,6 +176,10 @@ impl Jc42 {
 }
 
 impl crate::HwmonDevice for Jc42 {
+    /// `HWMON_CHANNEL_INFO(chip, HWMON_C_REGISTER_TZ ...)`.
+    fn register_tz(&self) -> bool {
+        true
+    }
     fn name(&self) -> &str {
         "jc42"
     }

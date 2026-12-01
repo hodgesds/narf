@@ -250,7 +250,9 @@ pub fn hwmon_attr_name(kind: HwmonSensorType, attr: u32, channel: u32) -> Option
 /// an id that is not a registered hwmon device (`is_hwmon_device`) or an
 /// attribute past the type's templates; else `sysfs_notify` on the
 /// attribute, a KOBJ_CHANGE uevent with `NAME=<attribute>` on
-/// `hwmon<id>` (once the sysfs bridge has published it).
+/// `hwmon<id>` (once the sysfs bridge has published it) and, for
+/// [`HwmonSensorType::Temp`], `hwmon_thermal_notify` for the channel (its
+/// Devicetree thermal zone is read again).
 pub fn hwmon_notify_event(
     id: HwmonId,
     kind: HwmonSensorType,
@@ -268,6 +270,9 @@ pub fn hwmon_notify_event(
             UeventAction::Change,
             &[("NAME", sattr.as_str())],
         );
+    }
+    if kind == HwmonSensorType::Temp {
+        crate::thermal_of::hwmon_thermal_notify(id, channel);
     }
     Ok(())
 }

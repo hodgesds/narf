@@ -1388,6 +1388,298 @@ kernel_test_in!(
     smoke_bridge_notify_event_change_uevent
 );
 
+/// A flattened Devicetree of `nodes` under the root (tests).
+#[derive(Debug)]
+struct DtNode<'a> {
+    name: &'a str,
+    props: &'a [(&'a str, &'a [u8])],
+    children: &'a [DtNode<'a>],
+}
+
+fn dt_blob(root: &[DtNode<'_>]) -> alloc::vec::Vec<u8> {
+    use narf_firmware_fdt as fdt;
+    fn emit(s: &mut alloc::vec::Vec<u8>, strings: &mut alloc::vec::Vec<u8>, n: &DtNode<'_>) {
+        let pad = |s: &mut alloc::vec::Vec<u8>| {
+            while s.len() % 4 != 0 {
+                s.push(0);
+            }
+        };
+        s.extend_from_slice(&fdt::FDT_BEGIN_NODE.to_be_bytes());
+        s.extend_from_slice(n.name.as_bytes());
+        s.push(0);
+        pad(s);
+        for (name, value) in n.props {
+            let off = strings.len() as u32;
+            strings.extend_from_slice(name.as_bytes());
+            strings.push(0);
+            s.extend_from_slice(&fdt::FDT_PROP.to_be_bytes());
+            s.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            s.extend_from_slice(&off.to_be_bytes());
+            s.extend_from_slice(value);
+            pad(s);
+        }
+        for c in n.children {
+            emit(s, strings, c);
+        }
+        s.extend_from_slice(&fdt::FDT_END_NODE.to_be_bytes());
+    }
+    let mut s = alloc::vec::Vec::new();
+    let mut strings = alloc::vec::Vec::new();
+    emit(
+        &mut s,
+        &mut strings,
+        &DtNode {
+            name: "",
+            props: &[],
+            children: root,
+        },
+    );
+    s.extend_from_slice(&fdt::FDT_END.to_be_bytes());
+    let off_struct = 40u32 + 16;
+    let off_strings = off_struct + s.len() as u32;
+    let total = off_strings + strings.len() as u32;
+    let mut out = alloc::vec::Vec::new();
+    for v in [
+        fdt::FDT_MAGIC,
+        total,
+        off_struct,
+        off_strings,
+        40,
+        17,
+        16,
+        0,
+        strings.len() as u32,
+        s.len() as u32,
+    ] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out.extend_from_slice(&[0; 16]);
+    out.extend_from_slice(&s);
+    out.extend_from_slice(&strings);
+    out
+}
+
+/// A temperature sensor with a Devicetree node (`phandle` 0x10) and
+/// `HWMON_C_REGISTER_TZ`.
+#[derive(Debug)]
+struct FakeOfSensor {
+    temp: core::sync::atomic::AtomicI32,
+}
+
+impl crate::HwmonDevice for FakeOfSensor {
+    fn name(&self) -> &str {
+        "fakeof"
+    }
+    fn read_temp(&self, label: &str) -> Option<i32> {
+        match label {
+            "Tdie" => Some(30_000),
+            "Tpackage" => Some(self.temp.load(core::sync::atomic::Ordering::SeqCst)),
+            _ => None,
+        }
+    }
+    fn read_fan(&self, _label: &str) -> Option<u32> {
+        None
+    }
+    fn read_voltage(&self, _label: &str) -> Option<i32> {
+        None
+    }
+    fn set_fan(&self, _label: &str, _level: u8) -> bool {
+        false
+    }
+    fn list_labels(&self) -> alloc::vec::Vec<&str> {
+        alloc::vec!["Tdie", "Tpackage"]
+    }
+    fn of_node_phandle(&self) -> Option<u32> {
+        Some(0x10)
+    }
+    fn register_tz(&self) -> bool {
+        true
+    }
+}
+
+/// `thermal_of.c` + `hwmon_thermal_register_sensors` on a Devicetree with
+/// a two-cell sensor (`#thermal-sensor-cells = <1>`), a disabled zone that
+/// names its channel 0 (skipped: `for_each_available_child_of_node`) and
+/// `cpu-thermal` naming channel 1 with a passive and a critical trip and no
+/// polling: channel 1 (`temp2`) gets a zone with Linux's trips and delays,
+/// read at registration (`thermal_zone_device_enable`) and again on
+/// `hwmon_notify_event(temp, input, 1)`; channel 0 is not attached
+/// (`-ENODEV`); an available zone without `thermal-sensors` fails every
+/// search with -EINVAL; no `/thermal-zones` is -ENODEV.
+fn smoke_hwmon_of_thermal_zones() -> TestResult {
+    use crate::notify::{hwmon_notify_event, HwmonSensorType};
+    use crate::registry::{self, HwmonId};
+    use crate::thermal_of::{thermal_of_zone_find, OfTrip, TripType};
+    use alloc::sync::Arc;
+    use core::sync::atomic::Ordering;
+    let be =
+        |v: &[u32]| -> alloc::vec::Vec<u8> { v.iter().flat_map(|x| x.to_be_bytes()).collect() };
+    let (ph, cells, s0, s1) = (be(&[0x10]), be(&[1]), be(&[0x10, 0]), be(&[0x10, 1]));
+    let (t75, h2, t95, h0, zero) = (
+        be(&[75_000]),
+        be(&[2_000]),
+        be(&[95_000]),
+        be(&[0]),
+        be(&[0]),
+    );
+    let trips = [
+        DtNode {
+            name: "cpu-alert",
+            props: &[
+                ("temperature", &t75),
+                ("hysteresis", &h2),
+                ("type", b"passive\0"),
+            ],
+            children: &[],
+        },
+        DtNode {
+            name: "cpu-crit",
+            props: &[
+                ("temperature", &t95),
+                ("hysteresis", &h0),
+                ("type", b"Critical\0"),
+            ],
+            children: &[],
+        },
+    ];
+    let zones = [
+        DtNode {
+            name: "gpu-thermal",
+            props: &[("status", b"disabled\0"), ("thermal-sensors", &s0)],
+            children: &[],
+        },
+        DtNode {
+            name: "cpu-thermal",
+            props: &[
+                ("polling-delay", &zero),
+                ("polling-delay-passive", &zero),
+                ("thermal-sensors", &s1),
+            ],
+            children: &[DtNode {
+                name: "trips",
+                props: &[],
+                children: &trips,
+            }],
+        },
+    ];
+    let sensor = DtNode {
+        name: "sensor@48",
+        props: &[("phandle", &ph), ("#thermal-sensor-cells", &cells)],
+        children: &[],
+    };
+    let blob = dt_blob(&[
+        sensor,
+        DtNode {
+            name: "thermal-zones",
+            props: &[],
+            children: &zones,
+        },
+    ]);
+    let found = thermal_of_zone_find(&blob, 0x10, 1);
+    let want = [
+        OfTrip {
+            temperature: 75_000,
+            hysteresis: 2_000,
+            kind: TripType::Passive,
+        },
+        OfTrip {
+            temperature: 95_000,
+            hysteresis: 0,
+            kind: TripType::Critical,
+        },
+    ];
+    match &found {
+        Ok(z)
+            if z.name == "cpu-thermal"
+                && z.path == "/thermal-zones/cpu-thermal"
+                && z.trips == want
+                && z.polling_delay == 0
+                && z.passive_delay == 0
+                && z.thresholds() == (75_000, 95_000) => {}
+        _ => return TestResult::Fail("of_thermal_zone_find / trips did not follow thermal_of.c"),
+    }
+    if thermal_of_zone_find(&blob, 0x10, 0) != Err(19)
+        || thermal_of_zone_find(&blob, 0x11, 1) != Err(19)
+    {
+        return TestResult::Fail("a disabled zone or another sensor matched");
+    }
+    let bare = dt_blob(&[
+        DtNode {
+            name: "sensor@48",
+            props: &[("phandle", &ph), ("#thermal-sensor-cells", &cells)],
+            children: &[],
+        },
+        DtNode {
+            name: "thermal-zones",
+            props: &[],
+            children: &[DtNode {
+                name: "bad-thermal",
+                props: &[],
+                children: &[],
+            }],
+        },
+    ]);
+    let none = dt_blob(&[DtNode {
+        name: "sensor@48",
+        props: &[("phandle", &ph)],
+        children: &[],
+    }]);
+    if thermal_of_zone_find(&bare, 0x10, 1) != Err(22)
+        || thermal_of_zone_find(&none, 0x10, 1) != Err(19)
+    {
+        return TestResult::Fail("thermal-sensors / thermal-zones errors not Linux's");
+    }
+    // Registration: channel 1 attaches, channel 0 does not.
+    narf_filesystem::sysfs::__reset_for_test();
+    registry::__reset_devices_for_test();
+    narf_power::thermal::init();
+    let dev = Arc::new(FakeOfSensor {
+        temp: core::sync::atomic::AtomicI32::new(50_000),
+    });
+    let id = registry::register_device(dev.clone());
+    let as_dyn: Arc<dyn crate::HwmonDevice + Send + Sync> = dev.clone();
+    let seq = narf_console::klog::next_seq();
+    let added = crate::thermal_of::hwmon_thermal_register_sensors_in(&blob, id, &as_dyn, 0x10);
+    let text = narf_console::klog::text_since(seq);
+    let text = core::str::from_utf8(&text).unwrap_or("");
+    let result = (|| {
+        if added != 1 {
+            return Err("not exactly one channel got a zone");
+        }
+        if !text
+            .lines()
+            .any(|l| l == "hwmon hwmon0: temp1_input not attached to any thermal zone")
+        {
+            return Err("an unattached channel was not reported as Linux does");
+        }
+        let zone = crate::thermal_of::sensor_zone(id, 1).ok_or("no zone for temp2")?;
+        if crate::thermal_of::sensor_zone(id, 0).is_some() {
+            return Err("temp1 got a zone");
+        }
+        if narf_power::thermal::read_temp(zone) != Ok(50_000) {
+            return Err("thermal_zone_device_enable did not read the sensor");
+        }
+        dev.temp.store(80_000, Ordering::SeqCst);
+        if hwmon_notify_event(id, HwmonSensorType::Temp, 1, 1).is_err()
+            || narf_power::thermal::read_temp(zone) != Ok(80_000)
+        {
+            return Err("hwmon_thermal_notify did not update the zone");
+        }
+        if !registry::unregister_device(id) || crate::thermal_of::sensor_zone(id, 1).is_some() {
+            return Err("the zone outlived its hwmon device");
+        }
+        let _ = HwmonId(0);
+        Ok(())
+    })();
+    registry::__reset_devices_for_test();
+    narf_power::thermal::init();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("drivers/hwmon/thermal_of", smoke_hwmon_of_thermal_zones);
+
 #[cfg(any(test, feature = "kernel-test"))]
 mod dell_smm_tests {
     use crate::dell_smm::{DellSmm, SMM_MOCK};
