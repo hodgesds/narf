@@ -2687,7 +2687,9 @@ impl Dp {
         self.mic_failures.drain(..).collect()
     }
 
-    fn record_mic_failure(&mut self, peer: DpPeer, group: bool) {
+    /// Queue one cfg80211 `MICHAEL_MIC_FAILURE` for `peer` (the key ID is
+    /// the peer's installed pairwise or group slot).
+    pub(super) fn record_mic_failure(&mut self, peer: DpPeer, group: bool) {
         const MAX_PENDING_MIC_FAILURES: usize = 32;
         if self.mic_failures.len() == MAX_PENDING_MIC_FAILURES {
             self.mic_failures.pop_front();

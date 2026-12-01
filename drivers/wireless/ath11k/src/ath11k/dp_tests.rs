@@ -2471,13 +2471,18 @@ fn raw_frag(seq: u32, frag: u8, last: bool, pn: u8, body: &[u8]) -> Vec<u8> {
 /// The fragment's RX descriptor: raw decap, CCMP decrypted OK, TID 0,
 /// sequence `seq`, peer `FRAG_PEER`, MPDU sequence / frame-control valid.
 fn frag_desc(len: usize, seq: u32, mcbc: bool) -> Vec<u8> {
+    frag_desc_enc(len, seq, mcbc, enc::CCMP_128)
+}
+
+/// [`frag_desc`] with the MPDU start's cipher `enc_type`.
+fn frag_desc_enc(len: usize, seq: u32, mcbc: bool, enc_type: u32) -> Vec<u8> {
     let mut b = rx_desc_bytes(&Rxd {
         first: true,
         last: true,
         msdu_len: len as u32,
         decap: 0,
         enc_valid: true,
-        enc_type: enc::CCMP_128,
+        enc_type,
         seq,
         sw_peer_id: FRAG_PEER,
         attn1: if mcbc { 1 << 2 } else { 0 },
@@ -2501,12 +2506,25 @@ fn frag_entry(
     seq: u32,
     mcbc: bool,
 ) -> [u32; 2] {
-    let (pa, cookie) = fw_take(&r.io, refill);
-    let mut buf = if r.dp.cfg.hw.hw_rev == HwRev::Qca6390Hw20 {
+    let desc = if r.dp.cfg.hw.hw_rev == HwRev::Qca6390Hw20 {
         qca_frag_desc(mpdu.len(), seq, mcbc)
     } else {
         frag_desc(mpdu.len(), seq, mcbc)
     };
+    frag_entry_desc(r, refill, idle, exc, mpdu, desc)
+}
+
+/// [`frag_entry`] with a prepared fragment descriptor.
+fn frag_entry_desc(
+    r: &Rig,
+    refill: &mut DevRing,
+    idle: &mut DevRing,
+    exc: &mut DevRing,
+    mpdu: &[u8],
+    desc: Vec<u8>,
+) -> [u32; 2] {
+    let (pa, cookie) = fw_take(&r.io, refill);
+    let mut buf = desc;
     buf.extend_from_slice(mpdu);
     phys_write(pa, &buf);
     let w = idle.consume(&r.io).expect("idle link descriptor");
@@ -2880,6 +2898,90 @@ fn smoke_ath11k_dp_tkip_michael_layout() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_dp_tkip_michael_layout
+);
+
+/// A TKIP fragment as the hardware hands it over raw and decrypted:
+/// header (data | FromDS | Protected, More Fragments unless `last`), the
+/// TKIP IV (TSC1, WEP seed, TSC0, Ext IV | Key ID 0, TSC2..5), `body`
+/// (the last fragment's ends with the MSDU's Michael MIC), ICV, FCS.
+fn tkip_frag(seq: u32, frag: u8, last: bool, body: &[u8]) -> Vec<u8> {
+    let mut f = vec![0x08, if last { 0x42 } else { 0x46 }, 0, 0];
+    f.extend_from_slice(&STA);
+    f.extend_from_slice(&BSSID);
+    f.extend_from_slice(&SRC);
+    f.extend_from_slice(&((seq << 4) as u16 | frag as u16).to_le_bytes());
+    f.extend_from_slice(&[0, 0x20, 0x10 + frag, 0x20, 0, 0, 0, 0]);
+    f.extend_from_slice(body);
+    f.extend_from_slice(&[0xc3; 4]); // ICV
+    f.extend_from_slice(&[0xfc; 4]); // FCS
+    f
+}
+
+/// Linux `ath11k_dp_rx_h_verify_tkip_mic` (dp_rx.c:3263-3316) on a
+/// reassembled TKIP MPDU: a Michael MIC that verifies lets the set be
+/// reinjected; a mismatch drops it and — through `RX_FLAG_MMIC_ERROR` and
+/// mac80211's `ieee80211_rx_h_michael_mic_verify` — reports
+/// `cfg80211_michael_mic_failure` for the transmitter, pairwise, with the
+/// peer's pairwise key ID.
+fn smoke_ath11k_dp_defrag_tkip_mic_failure() -> TestResult {
+    use narf_crypto::michael_mic::michael_mic;
+    const KEY: [u8; 8] = [0x53; 8];
+    let mut r = frag_rig();
+    r.dp.set_peer_sec_type(FRAG_PEER, enc::TKIP_MIC, enc::TKIP_MIC);
+    r.dp.set_peer_key_index(FRAG_PEER, true, Some(0));
+    check!(
+        r.dp.tkip_rx_mic_config(0, &BSSID, Some(KEY)).is_ok(),
+        "TKIP RX Michael key"
+    );
+    let mut refill = lmac(&r.msgs[0]);
+    let mut idle = umac_src(&r.io, WBM_IDLE_R0, WBM_IDLE_HP);
+    let mut exc = umac_dst(&r.io, REO2TCL_R0, REO2TCL_TP);
+    let mut reinj = umac_src(&r.io, SW2REO_R0, SW2REO_HP);
+    let body0 = body0();
+    let body1 = [5u8, 6, 7, 8];
+    let mut msdu = body0.clone();
+    msdu.extend_from_slice(&body1);
+    // FromDS: DA = addr1 (STA), SA = addr3 (SRC), non-QoS priority 0.
+    let mic = michael_mic(&KEY, &STA, &SRC, 0, &msdu);
+    let mut feed = |r: &mut Rig, seq: u32, mic: [u8; 8]| {
+        let f0 = tkip_frag(seq, 0, false, &body0);
+        let mut b1 = body1.to_vec();
+        b1.extend_from_slice(&mic);
+        let f1 = tkip_frag(seq, 1, true, &b1);
+        for f in [f0, f1] {
+            let d = frag_desc_enc(f.len(), seq, false, enc::TKIP_MIC);
+            frag_entry_desc(r, &mut refill, &mut idle, &mut exc, &f, d);
+            r.dp.process_rx_err(&mut r.hal, &r.io, 64);
+        }
+    };
+    feed(&mut r, FRAG_SEQ, mic);
+    check!(
+        r.dp.stats.rx_defrag_reinjected == 1 && reinj.consume(&r.io).is_some(),
+        "Michael verifies: reinjected"
+    );
+    check!(r.dp.take_mic_failures().is_empty(), "no MIC failure");
+    let mut bad = mic;
+    bad[0] ^= 1;
+    feed(&mut r, FRAG_SEQ + 1, bad);
+    check!(
+        r.dp.stats.rx_defrag_dropped == 1 && reinj.consume(&r.io).is_none(),
+        "Michael mismatch: dropped, not reinjected"
+    );
+    check!(
+        r.dp.take_mic_failures()
+            == [MichaelMicFailure {
+                vdev_id: 0,
+                source: BSSID,
+                group: false,
+                key_idx: Some(0),
+            }],
+        "pairwise Michael MIC failure from the AP, key ID 0"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_defrag_tkip_mic_failure
 );
 
 /// Occupy one ring of `ty` / `ring_num` / `mac_id` in the HAL (a ring

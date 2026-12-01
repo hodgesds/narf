@@ -514,7 +514,19 @@ impl Dp {
         // software Michael MIC before reinjection.  It belongs before the
         // final ICV/FCS, so leave those two fields for raw undecapsulation.
         if first_enc == enc::TKIP_MIC {
-            let mic_start = self.verify_tkip_mic(pi, &first)?;
+            let Some(mic_start) = self.verify_tkip_mic(pi, &first) else {
+                // ath11k_dp_rx_h_verify_tkip_mic's mic_fail (dp_rx.c:
+                // 3303-3315): the MPDU goes to mac80211 with
+                // RX_FLAG_MMIC_ERROR, whose michael_mic_verify reports
+                // cfg80211_michael_mic_failure for addr2 and drops it.
+                // Fragments are never group-addressed (`frag_h_mpdu`
+                // refuses them), so the key type is pairwise.
+                let peer_id = self.peer_rx.peers[pi].peer_id;
+                if let Some(peer) = self.peer_by_id(peer_id).copied() {
+                    self.record_mic_failure(peer, false);
+                }
+                return None;
+            };
             first.drain(mic_start..mic_start + TKIP_MIC_LEN);
         }
         Some(first)
