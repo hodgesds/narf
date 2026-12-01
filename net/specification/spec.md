@@ -1643,6 +1643,18 @@ On such an egress `tcp::core::pump_send` sends one segment at a time:
 A stopped queue is not offered the segment at all
 (`netif_xmit_frozen_or_stopped`): the stack answers `Busy` itself.
 
+Every send carries the skb fields queue selection and the qdisc read,
+`iface::TxSkbInfo { priority, rx_queue }` (`NetIfaceSnapshot::xmit_meta_info`
+/ `xmit_frame_info`; the plain `xmit*` calls pass the default):
+`skb->priority` is `sk->sk_priority` — `tcp::core::set_priority(id, prio)`
+(and `ConnectOptions::priority` for the SYN, a passive child inheriting its
+listener's), `udp_sock::UdpOptions::priority`, the packet socket's
+`SO_PRIORITY` (`PacketSock::sendmsg_timed(.., priority)`); `IP_TOS` sets it
+through `txq::rt_tos2priority` (`__ip_sock_set_tos`). A forwarded packet
+(`ip_forward::try_forward_from(.., rx_queue)`) carries the RX queue the
+driver recorded (`skb_record_rx_queue` → `skb_tx_hash`'s
+`skb_get_rx_queue`) and `rt_tos2priority(iph->tos)` (`ip_forward`).
+
 Traffic that is not new TCP data goes through the queue's qdisc
 (`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3): with the
 queue stopped it waits there and leaves at the wake, ahead of the waiting

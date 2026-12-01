@@ -160,6 +160,18 @@ pub struct TxSkbInfo {
 
 /// `TC_PRIO_MAX`.
 pub const TC_PRIO_MAX: u32 = 15;
+
+/// `route.c` `ip_tos2prio`, indexed by `IPTOS_TOS(tos) >> 1`.
+const IP_TOS2PRIO: [u8; 16] = [0, 0, 0, 0, 2, 2, 2, 2, 6, 6, 6, 6, 4, 4, 4, 4];
+
+/// `rt_tos2priority`: the `skb->priority` an IPv4 TOS byte maps to
+/// (`TC_PRIO_BESTEFFORT` 0, `_BULK` 2, `_INTERACTIVE_BULK` 4,
+/// `_INTERACTIVE` 6). `IP_TOS` sets `sk_priority` from it
+/// (`__ip_sock_set_tos`), and forwarding sets `skb->priority` from the
+/// packet's TOS (`ip_forward`, `sysctl_ip_fwd_update_priority` = 1).
+pub const fn rt_tos2priority(tos: u8) -> u32 {
+    IP_TOS2PRIO[((tos & 0x1E) >> 1) as usize] as u32
+}
 /// `PFIFO_FAST_BANDS`.
 pub const PFIFO_FAST_BANDS: usize = 3;
 /// `sch_generic.c` `prio2band`: the `pfifo_fast` band of `skb->priority &

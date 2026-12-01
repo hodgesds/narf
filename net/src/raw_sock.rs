@@ -747,16 +747,19 @@ impl PacketSock {
         name: Option<&[u8]>,
         timestamp: bool,
     ) -> Result<usize, i32> {
-        self.sendmsg_timed(data, name, timestamp, None, None)
+        self.sendmsg_timed(data, name, timestamp, None, 0)
     }
 
+    /// `packet_sendmsg` with the hardware timestamp request, launch time
+    /// (`SCM_TXTIME`) and `skb->priority` (`sockc.priority`, the socket's
+    /// `SO_PRIORITY`: `packet_snd` sets it on every frame).
     pub fn sendmsg_timed(
         self: &Arc<Self>,
         data: &[u8],
         name: Option<&[u8]>,
         timestamp: bool,
         launch_time_ns: Option<u64>,
-        queue: Option<u16>,
+        priority: u32,
     ) -> Result<usize, i32> {
         if self.sock_type == SOCK_PACKET {
             return self.sendmsg_spkt(data, name);
@@ -854,6 +857,13 @@ impl PacketSock {
             proto
         };
         let bypass = self.inner.lock().opts.qdisc_bypass;
+        let info = crate::iface::TxSkbInfo {
+            priority,
+            rx_queue: None,
+        };
+        // A timed frame also carries the priority for drivers that map it
+        // to a queue themselves.
+        let queue = u16::try_from(priority).ok().filter(|&p| p != 0);
         let Some(snap) = crate::iface::by_index_in(self.net_ns_id, dev.ifindex) else {
             return Err(errno::ENXIO);
         };
@@ -910,10 +920,7 @@ impl PacketSock {
                 launch_time_ns,
                 queue,
             });
-            if snap
-                .xmit_frame_sock(owned, crate::iface::TxSkbInfo::default(), self, bypass)
-                .is_err()
-            {
+            if snap.xmit_frame_sock(owned, info, self, bypass).is_err() {
                 if let Some(cookie) = cookie {
                     cancel_tx_timestamp(cookie);
                 }
@@ -924,9 +931,10 @@ impl PacketSock {
         if bypass {
             // `packet_direct_xmit`: no taps, and a driver refusal is
             // `NET_XMIT_DROP` → -ENOBUFS.
-            snap.xmit_direct(&frame).map_err(|()| errno::ENOBUFS)?;
+            snap.xmit_direct_info(&frame, info)
+                .map_err(|()| errno::ENOBUFS)?;
         } else {
-            snap.xmit_from_sock(&frame, protocol, crate::iface::TxSkbInfo::default(), self)
+            snap.xmit_from_sock(&frame, protocol, info, self)
                 .map_err(|()| errno::ENOBUFS)?;
         }
         Ok(len)

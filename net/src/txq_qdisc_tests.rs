@@ -43,6 +43,9 @@ struct QdiscNic {
     room: AtomicU32,
     hand_back: AtomicBool,
     picked: AtomicBool,
+    /// Every `netdev_core_pick_tx` the stack asked for, with its frame's
+    /// IP protocol (0 for a non-IPv4 frame).
+    picks: IrqSafeSpinLock<Vec<(u8, TxSkbInfo)>>,
 }
 
 impl QdiscNic {
@@ -56,6 +59,7 @@ impl QdiscNic {
             room: AtomicU32::new(u32::MAX),
             hand_back: AtomicBool::new(true),
             picked: AtomicBool::new(false),
+            picks: IrqSafeSpinLock::new(Vec::new()),
         })
     }
     fn q(&self) -> Arc<TxQueue> {
@@ -83,6 +87,15 @@ impl TxBackpressure for QdiscNic {
         (q == 0).then(|| self.q())
     }
     fn tx_select_queue(&self, _frame: &[u8]) -> u16 {
+        0
+    }
+    fn tx_select_queue_skb(&self, frame: &[u8], skb: TxSkbInfo) -> u16 {
+        let proto = if frame.len() > 23 && frame[12..14] == [0x08, 0x00] {
+            frame[23]
+        } else {
+            0
+        };
+        self.picks.lock().push((proto, skb));
         0
     }
     fn tx_link_speed_mbps(&self) -> u32 {
@@ -343,3 +356,140 @@ fn txq_qdisc_replaced_queue_is_reset() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/txq/qdisc", txq_qdisc_replaced_queue_is_reset);
+
+// ── skb fields reaching queue selection (`net/tx-skb`) ─────────────────
+
+/// `rt_tos2priority` is `route.c`'s `ip_tos2prio[IPTOS_TOS(tos) >> 1]`:
+/// `IPTOS_LOWDELAY` (0x10) is `TC_PRIO_INTERACTIVE` (6), `IPTOS_THROUGHPUT`
+/// (0x08) `TC_PRIO_BULK` (2), both together `TC_PRIO_INTERACTIVE_BULK` (4),
+/// `IPTOS_RELIABILITY` / `IPTOS_MINCOST` and the ECN bits best effort.
+fn tx_skb_rt_tos2priority_follows_ip_tos2prio() -> TestResult {
+    use super::rt_tos2priority;
+    kt_assert_eq!(rt_tos2priority(0x00), 0);
+    kt_assert_eq!(rt_tos2priority(0x10), 6);
+    kt_assert_eq!(rt_tos2priority(0x08), 2);
+    kt_assert_eq!(rt_tos2priority(0x18), 4);
+    kt_assert_eq!(rt_tos2priority(0x04), 0);
+    kt_assert_eq!(rt_tos2priority(0x02), 0);
+    kt_assert_eq!(rt_tos2priority(0x13), 6, "ECN bits are not TOS");
+    kt_assert_eq!(rt_tos2priority(0xB8), 4, "DSCP EF: TOS bits 0x18");
+    TestResult::Pass
+}
+kernel_test_in!("net/tx-skb", tx_skb_rt_tos2priority_follows_ip_tos2prio);
+
+const SKB_LOCAL: [u8; 4] = [10, 78, 0, 1];
+const SKB_GW: [u8; 4] = [10, 78, 0, 2];
+const SKB_PEER: [u8; 4] = [10, 78, 0, 5];
+const SKB_SRC: [u8; 4] = [10, 78, 0, 99];
+
+/// A clean stack with one transmit-queue device on 10.78.0.0/24 whose
+/// gateway, peer and a transit sender are resolved.
+fn skb_router() -> (Arc<QdiscNic>, alloc::string::String) {
+    crate::tcp::core::__reset_for_test();
+    crate::route::__reset_for_test();
+    crate::arp_cache::__reset_for_test();
+    crate::ifaddr::__reset_for_test();
+    crate::netfilter::__reset_all_for_test();
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    crate::ip_forward::__reset_redirect_log_for_test();
+    crate::udp_sock::__reset_pending_udp4_for_test();
+    let (nic, _, name) = setup("txskb%d");
+    iface::set_link_state(&name, true);
+    iface::set_iface_ipv4_fields(&name, SKB_LOCAL, SKB_GW);
+    iface::add_addr(&name, SKB_LOCAL, 24);
+    iface::set_gateway(&name, SKB_GW);
+    for (ip, last) in [(SKB_GW, 1u8), (SKB_PEER, 5), (SKB_SRC, 0x63)] {
+        let mac = [0x02, 0, 0, 0, 0x78, last];
+        crate::arp_cache::insert(&name, ip, mac);
+        crate::tcp_stack::__arp_insert_legacy(ip, mac);
+    }
+    (nic, name)
+}
+
+/// `ip_setup_cork` / `__ip_make_skb`: a UDP datagram carries the
+/// socket's `sk_priority` as `skb->priority` to queue selection, with no
+/// RX queue recorded.
+fn tx_skb_udp_carries_so_priority() -> TestResult {
+    let (nic, name) = skb_router();
+    let opts = crate::udp_sock::UdpOptions {
+        priority: 5,
+        ..crate::udp_sock::UdpOptions::default()
+    };
+    let sent = crate::udp_sock::udp_send_from(
+        0,
+        5000,
+        crate::udp_sock::SocketAddrV4::new(SKB_PEER, 9),
+        b"prio",
+        &opts,
+        None,
+    );
+    let picks = nic.picks.lock().clone();
+    iface::unregister(&name);
+    kt_assert_eq!(sent, Ok(4));
+    kt_assert!(
+        picks.iter().any(|&(proto, info)| proto == 17
+            && info
+                == TxSkbInfo {
+                    priority: 5,
+                    rx_queue: None
+                }),
+        "the datagram's skb->priority did not reach netdev_core_pick_tx"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("net/tx-skb", tx_skb_udp_carries_so_priority);
+
+/// A forwarded packet keeps the RX queue the driver recorded
+/// (`skb_record_rx_queue` → `skb_tx_hash`'s `skb_get_rx_queue`) and gets
+/// `skb->priority = rt_tos2priority(iph->tos)` (`ip_forward`): a TOS of
+/// 0x10 is priority 6.
+fn tx_skb_forward_keeps_rx_queue_and_tos_priority() -> TestResult {
+    let (nic, name) = skb_router();
+    narf_lib::sysctl::ipv4::set_device_forwarding(&name, true);
+    let mut frame = alloc::vec![0u8; 14 + 20 + 8 + 4];
+    frame[..6].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+    frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0x78, 0x63]);
+    frame[12..14].copy_from_slice(&[0x08, 0x00]);
+    {
+        let ip = &mut frame[14..34];
+        ip[0] = 0x45;
+        ip[1] = 0x10;
+        ip[2..4].copy_from_slice(&32u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 17;
+        ip[12..16].copy_from_slice(&SKB_SRC);
+        ip[16..20].copy_from_slice(&[192, 0, 2, 77]);
+        let cs = crate::pkt::ip_checksum(ip);
+        ip[10..12].copy_from_slice(&cs.to_be_bytes());
+    }
+    frame[34..36].copy_from_slice(&40001u16.to_be_bytes());
+    frame[36..38].copy_from_slice(&9u16.to_be_bytes());
+    frame[38..40].copy_from_slice(&12u16.to_be_bytes());
+    crate::tcp_stack::rx_handler_meta(
+        None,
+        &name,
+        &mut frame,
+        &crate::RxMeta::default(),
+        Some(3),
+        false,
+    );
+    let picks = nic.picks.lock().clone();
+    let forwarded = HOOKED
+        .lock()
+        .iter()
+        .any(|f| f.len() > 33 && f[23] == 17 && f[30..34] == [192, 0, 2, 77]);
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    iface::unregister(&name);
+    kt_assert!(forwarded, "the packet was not forwarded");
+    kt_assert!(
+        picks.iter().any(|&(proto, info)| proto == 17
+            && info
+                == TxSkbInfo {
+                    priority: 6,
+                    rx_queue: Some(3)
+                }),
+        "the forwarded frame lost its RX queue or TOS priority"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("net/tx-skb", tx_skb_forward_keeps_rx_queue_and_tos_priority);

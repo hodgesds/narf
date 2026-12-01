@@ -184,12 +184,8 @@ impl SocketFile {
                     (opts.timestamping_flags & 1 != 0, opts.ext.priority)
                 };
                 let txtime = self.take_send_txtime();
-                let queue = if (timestamp || txtime.is_some()) && prio != 0 {
-                    u16::try_from(prio).ok()
-                } else {
-                    None
-                };
-                match sock.sendmsg_timed(buf, name.as_deref(), timestamp, txtime, queue) {
+                // `packet_snd`: `skb->priority = sockc.priority` on every frame.
+                match sock.sendmsg_timed(buf, name.as_deref(), timestamp, txtime, prio) {
                     Ok(n) => SocketOpResult::Ok(n as u64),
                     Err(e) => sock_err(e),
                 }

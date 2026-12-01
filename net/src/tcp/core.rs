@@ -223,6 +223,11 @@ pub struct Tcb {
     /// this device and its next hop is that device's neighbour; 0 routes
     /// each segment by destination.
     pub oif: u32,
+    /// `sk->sk_priority` (`SO_PRIORITY`, `IP_TOS` through
+    /// `rt_tos2priority`): every segment's `skb->priority`
+    /// (`__ip_queue_xmit`, `ip_build_and_send_pkt`), inherited by a
+    /// passive child from its listener (`sk_clone_lock`).
+    pub priority: u32,
     pub state: TcpState,
 
     // ── Sequence space (RFC 9293 §3.3.1) ──
@@ -530,9 +535,14 @@ fn emit_tcb_frame_on(
     charge: bool,
 ) -> Result<(), TxRefusal> {
     let iface_name = dev.name.as_str();
-    let (net_ns_id, is_ipv6) = {
+    let (net_ns_id, is_ipv6, priority) = {
         let tcb = arc.lock();
-        (tcb.net_ns_id, tcb.is_ipv6)
+        (tcb.net_ns_id, tcb.is_ipv6, tcb.priority)
+    };
+    // `skb->priority = sk->sk_priority` (`__ip_queue_xmit`).
+    let info = crate::iface::TxSkbInfo {
+        priority,
+        rx_queue: None,
     };
     // A frame that is not transmitted gives its pool buffer back to the pool
     // it came from (`NetIfaceSnapshot::tx_return`); dropped, the buffer was
@@ -586,7 +596,7 @@ fn emit_tcb_frame_on(
                     }
                 }
                 v[..6].copy_from_slice(&mac);
-                let _ = dev.xmit_meta(&v, meta);
+                let _ = dev.xmit_meta_info(&v, meta, info);
             }
             None => neigh_failed(&tcb, &v),
         });
@@ -626,8 +636,12 @@ fn emit_tcb_frame_on(
             let charge = charge.then(|| bind.account.charge(v.len() as u32));
             dev.try_xmit_copy(driver, bind.queue, &v, meta, charge)
         }
-        (TxFrame::Owned(v), None) => dev.xmit_meta(&v, meta).map_err(|()| TxRefusal::Dropped),
-        (TxFrame::Dma(f), None) => dev.xmit_frame(f, meta).map_err(|()| TxRefusal::Dropped),
+        (TxFrame::Owned(v), None) => dev
+            .xmit_meta_info(&v, meta, info)
+            .map_err(|()| TxRefusal::Dropped),
+        (TxFrame::Dma(f), None) => dev
+            .xmit_frame_info(f, meta, info)
+            .map_err(|()| TxRefusal::Dropped),
     }
 }
 
@@ -907,6 +921,7 @@ impl Tcb {
             remote_mac,
             nexthop: remote_addr,
             oif: 0,
+            priority: 0,
             state: TcpState::Closed,
             snd_una: iss,
             snd_nxt: iss,
@@ -2084,6 +2099,9 @@ pub struct ConnectOptions {
     /// `sk->sk_bound_dev_if`: only this device's routes count and the
     /// connection leaves through it; 0 routes freely.
     pub oif: u32,
+    /// `sk->sk_priority` of the connecting socket: the SYN's
+    /// `skb->priority` already.
+    pub priority: u32,
 }
 
 impl Default for ConnectOptions {
@@ -2093,6 +2111,7 @@ impl Default for ConnectOptions {
             local_addr: None,
             local_port: 0,
             oif: 0,
+            priority: 0,
         }
     }
 }
@@ -2186,6 +2205,7 @@ pub fn connect_start_in(
         .with_net_ns(net_ns_id);
         tcb.nexthop = nexthop;
         tcb.oif = options.oif;
+        tcb.priority = options.priority;
         tcb.egress = Some(iface.into());
         tcb.state = TcpState::SynSent;
         tcb.syn_retries = options.syn_retries.clamp(1, 127);
@@ -2360,6 +2380,7 @@ pub fn connect6_start_in(
             iss,
         )
         .with_net_ns(net_ns_id);
+        tcb.priority = options.priority;
         tcb.state = TcpState::SynSent;
         tcb.syn_retries = options.syn_retries.clamp(1, 127);
         install_tcb(tcb)
@@ -2583,6 +2604,10 @@ fn recv_errno_flags(id: u32, buf: &mut [u8], peek: bool) -> Result<usize, i32> {
     let mut t = arc.lock();
     if t.state == TcpState::Listen {
         return Err(errno::ENOTCONN as i32);
+    }
+    // `inet_recvmsg` → `sock_rps_record_flow(sk)` (TCP_ESTABLISHED only).
+    if t.state == TcpState::Established {
+        crate::rps::sock_rps_record_flow(id);
     }
     if buf.is_empty() {
         return Ok(0);
@@ -3159,6 +3184,25 @@ fn build_frame6(
     frame
 }
 
+/// The skb fields a connection's segments carry for queue selection and
+/// the qdisc: `skb->priority = sk->sk_priority`.
+fn tcb_skb_info(t: &Tcb) -> crate::iface::TxSkbInfo {
+    crate::iface::TxSkbInfo {
+        priority: t.priority,
+        rx_queue: None,
+    }
+}
+
+/// `SO_PRIORITY` (and `IP_TOS` through `rt_tos2priority`) on a connection:
+/// `sk->sk_priority`, read by every segment sent from now on. A connection
+/// bound to a transmit queue keeps it (`sk_tx_queue_get`), as Linux keeps
+/// the socket's cached queue.
+pub fn set_priority(id: u32, priority: u32) -> Result<(), ()> {
+    let arc = lookup_tcb(id).ok_or(())?;
+    arc.lock().priority = priority;
+    Ok(())
+}
+
 fn iface_for_tcb(t: &Tcb) -> Option<crate::iface::NetIfaceSnapshot> {
     if !t.is_ipv6 {
         if let Some(egress) = &t.egress {
@@ -3223,6 +3267,7 @@ fn build_tcb_frame(
                 t.remote_addr6,
                 t.local_port,
                 t.remote_port,
+                tcb_skb_info(t),
             )
         } else {
             dev.tx_acquire_ipv4_flow(
@@ -3231,6 +3276,7 @@ fn build_tcb_frame(
                 t.remote_addr,
                 t.local_port,
                 t.remote_port,
+                tcb_skb_info(t),
             )
         };
         if let Some(mut f) = frame {
@@ -4557,10 +4603,14 @@ fn tx_binding(
     driver: &dyn crate::txq::TxBackpressure,
     frame: &[u8],
 ) -> Option<TxBinding> {
-    if let Some(bind) = arc.lock().tx_bind.clone() {
-        return Some(bind);
-    }
-    let queue = driver.tx_select_queue(frame);
+    let info = {
+        let t = arc.lock();
+        if let Some(bind) = t.tx_bind.clone() {
+            return Some(bind);
+        }
+        tcb_skb_info(&t)
+    };
+    let queue = driver.tx_select_queue_skb(frame, info);
     let state = driver.tx_queue(queue)?;
     let mut t = arc.lock();
     let id = t.id;
@@ -4739,6 +4789,10 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
                 return;
             }
         }
+        // `tcp_v4_do_rcv` → `sock_rps_save_rxhash(sk, skb)`.
+        if crate::rps::rfs_needed() {
+            crate::rps::sock_rps_save_rxhash(arc.lock().id);
+        }
         process_in_state(&arc, src, dst, &hdr, segment);
         return;
     }
@@ -4772,6 +4826,9 @@ pub fn handle_segment6_in(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment:
                 accept_into_listen6(&listen_arc, src, dst, &hdr, segment);
                 return;
             }
+        }
+        if crate::rps::rfs_needed() {
+            crate::rps::sock_rps_save_rxhash(arc.lock().id);
         }
         process_in_state(&arc, [0; 4], [0; 4], &hdr, segment);
         return;
@@ -4916,9 +4973,9 @@ fn accept_into_listen(
     // Only a SYN drives passive open. An ACK reaching a listener belongs to
     // no connection we know (e.g. one already torn down) — reset it
     // (RFC 9293 §3.10.7.2); anything else is silently dropped.
-    let (oif, net_ns_id) = {
+    let (oif, net_ns_id, priority) = {
         let listener = listen_arc.lock();
-        (listener.oif, listener.net_ns_id)
+        (listener.oif, listener.net_ns_id, listener.priority)
     };
     if hdr.flags & FLAG_SYN == 0 {
         if hdr.flags & FLAG_ACK != 0 {
@@ -4947,6 +5004,7 @@ fn accept_into_listen(
     let mut child =
         Tcb::new_active(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
     child.nexthop = nexthop;
+    child.priority = priority;
     child.oif = oif;
     child.egress = Some(dev.into());
     child.state = TcpState::SynReceived;
@@ -4993,7 +5051,10 @@ fn accept_into_listen6(
         &[]
     };
     let parsed = ParsedOptions::parse(opts);
-    let net_ns_id = listen_arc.lock().net_ns_id;
+    let (net_ns_id, priority) = {
+        let l = listen_arc.lock();
+        (l.net_ns_id, l.priority)
+    };
     let next_hop = crate::ipv6::route::lookup_in(net_ns_id, &src, None);
     let (iface_name, neighbor) = match next_hop {
         crate::ipv6::route::NextHop::Direct(iface) => (iface, src),
@@ -5007,6 +5068,7 @@ fn accept_into_listen6(
     let iss = secure_tcpv6_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
     let mut child =
         Tcb::new_active6(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
+    child.priority = priority;
     child.state = TcpState::SynReceived;
     child.irs = hdr.sequence;
     child.rcv_nxt = hdr.sequence.wrapping_add(1);

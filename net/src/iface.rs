@@ -2416,18 +2416,37 @@ impl NetIfaceSnapshot {
         dst: [u8; 4],
         src_port: u16,
         dst_port: u16,
+        info: TxSkbInfo,
+    ) -> Option<crate::Frame> {
+        self.tx_acquire_ipv4_proto(
+            len,
+            crate::pkt::IP_PROTO_TCP,
+            src,
+            dst,
+            src_port,
+            dst_port,
+            info,
+        )
+    }
+
+    /// [`Self::tx_acquire_ipv4_flow`] for an IPv4 flow of `proto` (UDP
+    /// builds its datagrams here): the pool of the queue the driver picks
+    /// for the flow and `info` (`netdev_core_pick_tx`).
+    pub(crate) fn tx_acquire_ipv4_proto(
+        &self,
+        len: usize,
+        proto: u8,
+        src: [u8; 4],
+        dst: [u8; 4],
+        src_port: u16,
+        dst_port: u16,
+        info: TxSkbInfo,
     ) -> Option<crate::Frame> {
         let pools = self.tx_pools.as_ref()?;
         let selected = match self.tx_backpressure.as_ref() {
             Some(driver) => {
-                let probe = crate::rss::flow_probe_ipv4(
-                    src,
-                    dst,
-                    crate::pkt::IP_PROTO_TCP,
-                    src_port,
-                    dst_port,
-                );
-                pools.acquire_pool_on(usize::from(driver.tx_select_queue(&probe)))?
+                let probe = crate::rss::flow_probe_ipv4(src, dst, proto, src_port, dst_port);
+                pools.acquire_pool_on(usize::from(driver.tx_select_queue_skb(&probe, info)))?
             }
             None => pools.acquire_ipv4_flow(src, dst, src_port, dst_port)?,
         };
@@ -2443,6 +2462,7 @@ impl NetIfaceSnapshot {
         dst: [u8; 16],
         src_port: u16,
         dst_port: u16,
+        info: TxSkbInfo,
     ) -> Option<crate::Frame> {
         let pools = self.tx_pools.as_ref()?;
         let selected = match self.tx_backpressure.as_ref() {
@@ -2454,7 +2474,7 @@ impl NetIfaceSnapshot {
                     src_port,
                     dst_port,
                 );
-                pools.acquire_pool_on(usize::from(driver.tx_select_queue(&probe)))?
+                pools.acquire_pool_on(usize::from(driver.tx_select_queue_skb(&probe, info)))?
             }
             None => pools.acquire_pool()?,
         };
@@ -4369,19 +4389,21 @@ mod zc_tx_tests {
             Some(snapshot) => snapshot,
             None => return TestResult::Fail("flow-affine interface lookup failed"),
         };
-        let first = match snapshot.tx_acquire_ipv4_flow(64, src, dst, sport, dport) {
-            Some(frame) => frame,
-            None => return TestResult::Fail("first flow-affine acquire failed"),
-        };
+        let first =
+            match snapshot.tx_acquire_ipv4_flow(64, src, dst, sport, dport, TxSkbInfo::default()) {
+                Some(frame) => frame,
+                None => return TestResult::Fail("first flow-affine acquire failed"),
+            };
         let (buf, _off, _len, queue) = first.into_parts_with_offset_and_queue();
         if queue != expected {
             return TestResult::Fail("flow-affine acquire chose a different TX queue");
         }
         tx_release_on(&name, queue, buf);
-        let second = match snapshot.tx_acquire_ipv4_flow(64, src, dst, sport, dport) {
-            Some(frame) => frame,
-            None => return TestResult::Fail("second flow-affine acquire failed"),
-        };
+        let second =
+            match snapshot.tx_acquire_ipv4_flow(64, src, dst, sport, dport, TxSkbInfo::default()) {
+                Some(frame) => frame,
+                None => return TestResult::Fail("second flow-affine acquire failed"),
+            };
         if second.queue() != expected {
             return TestResult::Fail("same TCP flow did not stay on one TX queue");
         }

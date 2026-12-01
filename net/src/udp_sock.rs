@@ -99,6 +99,11 @@ pub struct UdpOptions {
     /// `sk_no_check_tx` (`SO_NO_CHECK`): transmit with a zero UDP checksum
     /// (`udp_send_skb`'s CHECKSUM_NONE branch). A GSO send refuses it.
     pub no_check_tx: bool,
+    /// `sk->sk_priority` (`SO_PRIORITY`, `IP_TOS` via `rt_tos2priority`):
+    /// the datagram's `skb->priority` (`ip_setup_cork` → `cork->priority`,
+    /// `__ip_make_skb`), copied to every fragment (`ip_copy_metadata`) and
+    /// GSO segment.
+    pub priority: u32,
 }
 
 impl Default for UdpOptions {
@@ -117,6 +122,7 @@ impl Default for UdpOptions {
             ip_src_override: None,
             gso_size: 0,
             no_check_tx: false,
+            priority: 0,
         }
     }
 }
@@ -392,6 +398,8 @@ struct PendingUdp4 {
     iface: String,
     neighbor: [u8; 4],
     frame: Vec<u8>,
+    /// `skb->priority`.
+    priority: u32,
 }
 
 const MAX_PENDING_UDP4_PACKETS: usize = 256;
@@ -437,7 +445,11 @@ pub(crate) fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8;
     };
     for mut packet in ready {
         packet.frame[..6].copy_from_slice(&mac);
-        let _ = iface.xmit(&packet.frame);
+        let info = iface::TxSkbInfo {
+            priority: packet.priority,
+            rx_queue: None,
+        };
+        let _ = iface.xmit_meta_info(&packet.frame, crate::TxMeta::plain(), info);
     }
 }
 
@@ -855,6 +867,7 @@ fn udp_send_inner(
                     iface: iface.name.clone(),
                     neighbor,
                     frame,
+                    priority: options.priority,
                 })
                 .collect(),
         )?;
@@ -873,6 +886,10 @@ fn udp_send_inner(
         }
         return Ok(payload.len());
     }
+    let info = iface::TxSkbInfo {
+        priority: options.priority,
+        rx_queue: None,
+    };
     for frame in &out_frames {
         match crate::ip_output::ip_finish_output(
             net_ns_id,
@@ -880,7 +897,7 @@ fn udp_send_inner(
             ETH_HDR_LEN,
             mtu,
             ignore_df,
-            |f| iface.xmit(f),
+            |f| iface.xmit_meta_info(f, crate::TxMeta::plain(), info),
         ) {
             Ok(()) => {}
             Err(crate::ip_output::OutputError::MsgSize) => return Err(UdpError::MsgTooLong),

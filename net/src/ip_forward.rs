@@ -74,6 +74,21 @@ const MIN_HDR: usize = 20;
 /// ICMP error. `false` means the caller should drop it, which is also what
 /// happens whenever forwarding is disabled.
 pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
+    try_forward_from(net_ns_id, iface_in, packet, None)
+}
+
+/// [`try_forward`] for a packet whose RX queue the driver recorded
+/// (`skb_record_rx_queue`): the forwarded frame keeps it, and the egress
+/// queue follows it (`netdev_pick_tx` → `skb_tx_hash` →
+/// `skb_get_rx_queue`). Its `skb->priority` is the TOS's
+/// (`ip_forward`: `skb->priority = rt_tos2priority(iph->tos)`, the
+/// `ip_forward_update_priority` default).
+pub fn try_forward_from(
+    net_ns_id: u64,
+    iface_in: &str,
+    packet: &[u8],
+    rx_queue: Option<u16>,
+) -> bool {
     // `IN_DEV_FORWARD(in_dev)` — the INGRESS interface's own setting, not
     // the global knob. `net.ipv4.ip_forward` reaches this only by having
     // been propagated into every interface when it was written.
@@ -179,6 +194,10 @@ pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
     // they work on an owned copy.
     let mut owned: Vec<u8> = packet.to_vec();
     owned[TTL_OFF] -= 1;
+    let info = iface::TxSkbInfo {
+        priority: crate::txq::rt_tos2priority(packet[1]),
+        rx_queue,
+    };
 
     // A packet leaving by the interface it arrived on means the sender chose
     // the wrong first hop. Tell it — after the decrement and before the
@@ -241,7 +260,7 @@ pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
         len,
         alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {
-                send_ipv4(net_ns_id, &egress, mac, &owned);
+                send_ipv4(net_ns_id, &egress, mac, &owned, info);
             }
         }),
     );
@@ -298,7 +317,13 @@ pub(crate) fn icmp_error_permitted(packet: &[u8], ihl: usize) -> bool {
 /// to, and an incoming More Fragments bit forces MF on every piece. Options
 /// without the copied bit are kept only in the first fragment
 /// (`ip_options_fragment`).
-fn send_ipv4(net_ns_id: u64, egress: &iface::NetIfaceSnapshot, dst_mac: [u8; 6], packet: &[u8]) {
+fn send_ipv4(
+    net_ns_id: u64,
+    egress: &iface::NetIfaceSnapshot,
+    dst_mac: [u8; 6],
+    packet: &[u8],
+    info: iface::TxSkbInfo,
+) {
     let mut frame = alloc::vec![0u8; ETH_HDR_LEN + packet.len()];
     write_eth_header(&mut frame, dst_mac, egress.mac, ETHERTYPE_IPV4);
     frame[ETH_HDR_LEN..].copy_from_slice(packet);
@@ -306,7 +331,7 @@ fn send_ipv4(net_ns_id: u64, egress: &iface::NetIfaceSnapshot, dst_mac: [u8; 6],
     // (the device MTU here, clamped to IP_MAX_MTU), and `ignore_df` is clear.
     let mtu = egress.mtu.min(crate::ip_output::IP_MAX_MTU);
     let _ = crate::ip_output::ip_finish_output(net_ns_id, &frame, ETH_HDR_LEN, mtu, false, |f| {
-        egress.xmit(f)
+        egress.xmit_meta_info(f, crate::TxMeta::plain(), info)
     });
 }
 

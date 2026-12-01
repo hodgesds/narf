@@ -2070,6 +2070,8 @@ impl SocketFile {
         if snd.is_some() || rcv.is_some() {
             let _ = narf_net::tcp::core::set_buffer_limits(id, snd, rcv);
         }
+        // `sk->sk_priority`: every segment's `skb->priority`.
+        let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
     }
 
     pub fn new(domain: u16, kind: u32) -> Arc<Self> {
@@ -8120,6 +8122,11 @@ impl SocketFile {
                 return SocketOpResult::Err(SockError::InvalidArg);
             }
         }
+        // The connection `IP_TOS` re-prioritises, looked up before taking
+        // `options` (state before options, as above).
+        let tos_tcb = (level == IPPROTO_IP && name == IP_TOS)
+            .then(|| self.kernel_tcb_id())
+            .flatten();
         let mut opts = self.options.lock();
         match (level, name) {
             (SOL_SOCKET, SO_REUSEADDR) => match read_u32(value) {
@@ -8488,6 +8495,14 @@ impl SocketFile {
                     let mut tos = (v as u32) & 0xFF;
                     if self.kind == SOCK_STREAM {
                         tos = (tos & !0x3) | (opts.ip_tos & 0x3);
+                    }
+                    // `__ip_sock_set_tos`: a changed TOS also sets
+                    // `sk->sk_priority = rt_tos2priority(tos)`.
+                    if opts.ip_tos != tos {
+                        opts.ext.priority = narf_net::txq::rt_tos2priority(tos as u8);
+                        if let Some(id) = tos_tcb {
+                            let _ = narf_net::tcp::core::set_priority(id, opts.ext.priority);
+                        }
                     }
                     opts.ip_tos = tos;
                     SocketOpResult::Ok(0)
@@ -10361,9 +10376,9 @@ impl SocketFile {
                         let is_loopback = (ip >> 24) == 127;
                         if !is_loopback {
                             let ip_bytes = ip.to_be_bytes();
-                            let (syn_retries, oif) = {
+                            let (syn_retries, oif, priority) = {
                                 let o = self.options.lock();
-                                (o.tcp_syncnt as u8, o.bindtodevice_index)
+                                (o.tcp_syncnt as u8, o.bindtodevice_index, o.ext.priority)
                             };
                             // `tcp_v4_connect`: a bound socket keeps its
                             // address and port (`inet_saddr`, `inet_num`).
@@ -10383,6 +10398,7 @@ impl SocketFile {
                                     .filter(|a| *a != [0; 4]),
                                 local_port: bound.map_or(0, |(_, p)| p),
                                 oif,
+                                priority,
                             };
                             // `tcp_v4_connect` sends the SYN and returns; the
                             // handshake is waited for (or not) by the caller.

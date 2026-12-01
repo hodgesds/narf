@@ -647,7 +647,10 @@ fn rx_handler_with(
     {
         return;
     }
-    let csum = RxCsum::from_meta(meta);
+    let csum = RxCsum {
+        rx_queue: queue,
+        ..RxCsum::from_meta(meta)
+    };
 
     // Software GRO coalesces in-order TCP segments into one large frame before
     // L3 dispatch, cutting per-segment stack work on the receive side. It holds
@@ -677,6 +680,10 @@ struct RxCsum {
     /// `skb_csum_unnecessary`: the transport checksum need not be verified
     /// (GRO validated it, or the driver set `CHECKSUM_UNNECESSARY`).
     l4: bool,
+    /// `skb_get_rx_queue`: the RX queue the driver recorded
+    /// (`skb_record_rx_queue`), which a forwarded packet's transmit queue
+    /// follows (`skb_tx_hash`).
+    rx_queue: Option<u16>,
 }
 
 impl RxCsum {
@@ -684,6 +691,7 @@ impl RxCsum {
     const GRO: Self = Self {
         hdr: true,
         l4: true,
+        rx_queue: None,
     };
 
     /// The driver's verdict: `CHECKSUM_UNNECESSARY` covers the transport
@@ -692,6 +700,7 @@ impl RxCsum {
         Self {
             hdr: false,
             l4: meta.csum_unnecessary(),
+            rx_queue: None,
         }
     }
 }
@@ -978,7 +987,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, csum: RxCsum) {
             if !crate::ip_local::deliver_locally_in(net_ns_id, ip.dst_ip)
                 && !is_dhcp_client_datagram(decided)
             {
-                crate::ip_forward::try_forward(net_ns_id, iface_in, decided);
+                crate::ip_forward::try_forward_from(net_ns_id, iface_in, decided, csum.rx_queue);
                 return;
             }
         }

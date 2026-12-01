@@ -13,6 +13,9 @@ impl SocketFile {
             SO_PRIORITY => {
                 if (0..=6).contains(&val) || net_raw_or_admin() {
                     self.options.lock().ext.priority = val as u32;
+                    if let Some(id) = self.kernel_tcb_id() {
+                        let _ = narf_net::tcp::core::set_priority(id, val as u32);
+                    }
                     OK
                 } else {
                     EPERM_R
