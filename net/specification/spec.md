@@ -273,11 +273,11 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   (Linux `netif_device_present`, default true) is false,
   `vlan_add_rx_filter_info` / `vlan_kill_rx_filter_info` answer -ENODEV
   without calling the driver: `vlan_vid_add` fails and records nothing,
-  `vlan_vid_del` still forgets the VID. NARF has no 802.1Q sub-interfaces or
-  `ip link add type vlan` yet: the in-tree driver of the hook is the admin
-  up/down path, which adds / removes VID 0 on a CTAG-filtering device like
-  the 8021q module's NETDEV_UP / NETDEV_DOWN handler; a future VLAN device
-  calls `vlan_vid_add` on creation.
+  `vlan_vid_del` still forgets the VID. Callers: the admin up/down path,
+  which adds / removes VID 0 on a CTAG-filtering device like the 8021q
+  module's NETDEV_UP / NETDEV_DOWN handler, and VLAN devices (`vlan`, §3
+  "VLAN devices"), which add their VID on creation and delete it when
+  unregistered.
 - **mqprio offload** (Linux `ndo_setup_tc(TC_SETUP_QDISC_MQPRIO)`):
   `NicControl::setup_tc_mqprio(&mut Mqprio)` receives `struct
   tc_mqprio_qopt_offload` (num_tc, prio_tc_map[16], hw, count/offset[16],
@@ -1108,8 +1108,29 @@ Address and route requests for a family other than IPv4/IPv6 return
 `IFLA_IFNAME` (neither: `EINVAL`; unknown: `ENODEV`). `RTM_NEWLINK` on an
 existing device returns `EEXIST` under `NLM_F_EXCL` and `EOPNOTSUPP` under
 `NLM_F_REPLACE`; for a missing device it returns `ENODEV` without
-`NLM_F_CREATE` and `EOPNOTSUPP` with it (no link kinds are registered). An
-invalid (multicast or all-zero) `IFLA_ADDRESS` returns `EADDRNOTAVAIL`.
+`NLM_F_CREATE`. An invalid (multicast or all-zero) `IFLA_ADDRESS` returns
+`EADDRNOTAVAIL`.
+
+Link kinds (`rtnl_link::RtnlLinkOps`, Linux `rtnl_link_ops`; registered:
+`vlan`) follow `rtnl_newlink`: `IFLA_LINKINFO` / `IFLA_INFO_KIND` selects
+the ops (`rtnl_link::ops_get`) and their `validate` runs on the request
+(`rtnl_link::LinkRequest`: ifinfomsg flags, `IFLA_IFNAME`, `IFLA_LINK`,
+`IFLA_MTU`, `IFLA_ADDRESS`, `IFLA_INFO_DATA`) before the device lookup.
+`IFLA_INFO_DATA` for an existing device goes to its own kind's
+`changelink`, else `EOPNOTSUPP`. Creating (`NLM_F_CREATE`, no device) is
+`EOPNOTSUPP` with `IFLA_MAP` / `IFLA_PROTINFO` or without a kind ("Unknown
+device type"), needs CAP_NET_ADMIN over the namespace (`EPERM` for a
+handle delegated for one interface), runs `newlink`, then
+`rtnl_configure_link`'s IFF_UP; a device that fails to open is removed with
+`dellink` and the open's errno returned. `RTM_DELLINK` finds the device by
+ifindex or `IFLA_IFNAME` (unknown: `ENODEV`; neither: `EINVAL`; only
+`IFLA_GROUP`: `EOPNOTSUPP`, LINUX-GAP) and calls its kind's `dellink`
+(`EOPNOTSUPP` without one). Link dumps carry `IFLA_LINK` (when it differs
+from the device) and `IFLA_LINKINFO { IFLA_INFO_KIND, IFLA_INFO_DATA }`
+(`rtnl_link_fill`) for a device with link ops, and an `IFLA_LINKINFO` kind
+in a dump request filters to that kind's devices with
+`NLM_F_DUMP_FILTERED` (`linkinfo_to_kind_ops`; an unknown kind does not
+filter). LINUX-GAP: a requested ifindex on create is not honoured.
 
 Interface identity follows Linux `register_netdevice`. `lo` is ifindex 1;
 every other device takes the next unused ifindex when it registers
@@ -1969,6 +1990,70 @@ frame arrived with, outermost first). In Linux's order:
   (`iface::note_rx_otherhost_dropped`); a destination MAC other than the
   device's own is not checked by NARF's L3 (unchanged). Then GRO or the
   protocol handler for `protocol` over `frame[net_off..]`.
+
+### VLAN devices (`vlan`, Linux `net/8021q`)
+
+`ip link add link <dev> name <name> type vlan id <vid> [protocol 802.1ad]
+[reorder_hdr on|off] [loose_binding on|off] [ingress-qos-map ...]
+[egress-qos-map ...]` creates an interface through the `vlan` link kind
+(`vlan::VLAN_LINK_OPS`). `IFLA_INFO_DATA` (`vlan::parse_data`,
+`vlan_policy`) holds `IFLA_VLAN_ID` (u16), `IFLA_VLAN_PROTOCOL` (be16,
+default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
+`IFLA_VLAN_{INGRESS,EGRESS}_QOS` nests of `IFLA_VLAN_QOS_MAPPING`.
+
+- `vlan_validate`: `IFLA_ADDRESS` of another length `EINVAL`, invalid
+  `EADDRNOTAVAIL` ("8021q: Invalid link address"); no data `EINVAL`
+  ("8021q: VLAN properties not specified"); a protocol other than 802.1Q /
+  802.1ad `EPROTONOSUPPORT`; VID ≥ 4095 `ERANGE`; unknown flags in
+  `flags & mask` `EINVAL`.
+- `vlan_newlink`: no VID or no `IFLA_LINK` `EINVAL`, unknown link
+  `ENODEV`, a non-Ethernet link `EOPNOTSUPP`, an existing device for the
+  same `(link, protocol, VID)` `EEXIST`, `IFLA_MTU` above the link's MTU
+  `EINVAL`. The device starts down with `REORDER_HDR`, the link's MTU and
+  (without `IFLA_ADDRESS`) its address (`NET_ADDR_STOLEN`), the default
+  name `vlan%d`, driver info "802.1Q VLAN Support" 1.8, and the link's
+  carrier / dormant / testing state; `iface::vlan_vid_add` registers its VID
+  on the link first. Its frame-ring offloads are the link's checksum / TSO
+  offloads when the link inserts 802.1Q tags in hardware, else none
+  (LINUX-GAP: Linux keeps `vlan_features`).
+- Receive (`vlan::vlan_do_receive`, called by the receive core for a
+  present tag and again after a stripped priority tag): the device for
+  `(skb->dev, proto, VID)` takes the frame (`another_round`: generic XDP and
+  bypass claims of that device, its taps, then its stack); a device that is
+  down frees the frame; `PACKET_OTHERHOST` becomes `PACKET_HOST` for the
+  device's own address; without `REORDER_HDR` the tag is put back into the
+  frame and the network header moves to 18 (`vlan_insert_inner_tag`);
+  `RxSkb::priority` from the ingress map; the device counts rx packets,
+  multicast and the bytes past the MAC header. Protocol-specific packet
+  hooks bound to the link still see the frame (`orig_dev`).
+- Transmit (the device's send hook, `vlan_dev_hard_start_xmit` +
+  `validate_xmit_vlan`): TCI = VID | the egress map's PCP for priority 0
+  (LINUX-GAP: no `skb->priority` on NARF's transmit path); 802.1Q on a link
+  with `OffloadCapabilities::vlan_insert` passes it in `TxMeta::vlan_tag`,
+  otherwise the tag is pushed into the frame with the device's protocol.
+- Open / stop: opening needs the link up unless `LOOSE_BINDING`
+  (`AdminHandle::set_link` → `vlan::vlan_dev_open_check`, `ENETDOWN`);
+  an address other than the link's joins its unicast list while up; address
+  lists follow to the link while up, promiscuity / allmulti changes made
+  while up too (`vlan_dev_change_rx_flags`); stop takes the lists off and
+  carrier down (not with `BRIDGE_BINDING`).
+- MTU above the link's: `ERANGE` (`vlan_dev_change_mtu`). An invalid new
+  address: `EADDRNOTAVAIL`.
+- The link's events (`vlan_device_event`, raised from `iface`): up / down
+  brings non-loose VLAN devices up / down (`vlan_dev_work`); a carrier
+  change transfers to every VLAN device (`netif_stacked_transfer_operstate`,
+  not with `BRIDGE_BINDING`); a smaller MTU shrinks larger VLAN devices; an
+  address change runs `vlan_sync_address`; unregistering the link
+  unregisters its VLAN devices. `RTM_DELLINK` of a VLAN device closes it,
+  unregisters it and deletes its VID from the link.
+- `ip -d link show`: `vlan_fill_info` (`IFLA_VLAN_PROTOCOL`, `IFLA_VLAN_ID`,
+  `IFLA_VLAN_FLAGS {flags, ~0}` when non-zero, the QoS nests) and
+  `IFLA_LINK`.
+
+LINUX-GAP: GVRP / MVRP flags are kept and reported, no GARP / MRP
+applicant runs; NARF has no `vlan_dev_hard_header`, so with `REORDER_HDR`
+off transmitted frames are tagged in the send hook and the device's own
+outgoing taps see them untagged.
 
 ### Receive pumps in softirq context (`napi`)
 

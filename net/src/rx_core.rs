@@ -62,6 +62,9 @@ pub struct RxSkb<'a> {
     /// drops the frame in the protocol handlers; a destination MAC that is
     /// not the device's own does not (NARF's L3 never checked it).
     pub vlan_otherhost: bool,
+    /// `skb->priority`: set from a VLAN device's ingress priority map
+    /// (`vlan_get_ingress_priority`), else 0.
+    pub priority: u32,
     /// Every tag the frame carried when it arrived, outermost first: the
     /// hardware-stripped one (`skb->vlan_all` at `napi_gro_receive`) and the
     /// in-frame ones (`vlan_gro_receive`'s headers). GRO keeps flows whose
@@ -131,6 +134,7 @@ impl<'a> RxSkb<'a> {
             meta: *meta,
             queue,
             vlan_otherhost: false,
+            priority: 0,
             wire_tags,
         }
     }
@@ -187,10 +191,20 @@ pub fn skb_vlan_untag(skb: &mut RxSkb<'_>) -> bool {
     true
 }
 
-/// `__netif_receive_skb_core` → `check_vlan_id` for a tag nothing claimed.
-/// `false` when the frame is dropped (a priority-tag stack deeper than
-/// `VLAN_MAX_DEPTH`, or a truncated inner tag).
-fn check_vlan_id(skb: &mut RxSkb<'_>) -> bool {
+/// What a stage of the receive core decided.
+enum Next {
+    /// Go on with the next stage on the same device.
+    Continue,
+    /// The frame is freed.
+    Drop,
+    /// A VLAN device took the frame (`skb->dev` changed): `another_round`.
+    Steered(NetIfaceSnapshot),
+}
+
+/// `__netif_receive_skb_core` → `check_vlan_id` for a tag nothing claimed
+/// on `dev`. A priority tag over another tag is stripped and the inner tag
+/// offered to `vlan_do_receive` before it is examined in turn.
+fn check_vlan_id(dev: Option<&NetIfaceSnapshot>, skb: &mut RxSkb<'_>) -> Next {
     let mut priority_tag_depth = 1;
     while let Some((tci, _)) = skb.vlan {
         if tci & VLAN_VID_MASK != 0 {
@@ -202,19 +216,72 @@ fn check_vlan_id(skb: &mut RxSkb<'_>) -> bool {
             // An 802.1p priority tag over another tag: strip it and look
             // at the inner one.
             if priority_tag_depth >= VLAN_MAX_DEPTH {
-                return false;
+                return Next::Drop;
             }
             priority_tag_depth += 1;
             skb.vlan = None;
             if !skb_vlan_untag(skb) {
-                return false;
+                return Next::Drop;
+            }
+            // "After stripping off 802.1P header with vlan 0 vlan dev is
+            // found for inner header."
+            if let Some(dev) = dev {
+                match crate::vlan::vlan_do_receive(dev, skb) {
+                    crate::vlan::VlanRx::Steered(vdev) => return Next::Steered(vdev),
+                    crate::vlan::VlanRx::Dropped => return Next::Drop,
+                    crate::vlan::VlanRx::NotFound => {}
+                }
             }
             continue;
         }
         // `__vlan_hwaccel_clear_tag`: the PCP is ignored.
         skb.vlan = None;
     }
-    true
+    Next::Continue
+}
+
+/// `do_xdp_generic` for the device a VLAN device took the frame over to
+/// (the receive core's `another_round`): the device's generic XDP program
+/// and bypass claims run on the untagged frame. `false` when the verdict
+/// was anything but PASS; a transmit verdict sends on that device (a VLAN
+/// device tags it), as the stack's first round does.
+fn generic_xdp(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
+    use crate::bypass::classifier::{self, Verdict};
+    let frame = skb.frame.to_mut();
+    let (verdict, len) = classifier::classify_on(&dev.name, frame, skb.queue);
+    let len = len.min(frame.len());
+    match verdict {
+        Verdict::PassThrough => {
+            frame.truncate(len);
+            true
+        }
+        Verdict::Consumed | Verdict::Dropped => false,
+        Verdict::Transmit => {
+            if crate::iface::send_on(&dev.name, &frame[..len]).is_err() {
+                classifier::count_xdp_tx_drop();
+            }
+            false
+        }
+        Verdict::Redirect { ifindex } => {
+            if crate::iface::send_on_ifindex(ifindex, &frame[..len]).is_err() {
+                classifier::count_xdp_tx_drop();
+            }
+            false
+        }
+        Verdict::Broadcast => {
+            let mut ports = [0u32; classifier::MAX_XDP_BROADCAST_PORTS];
+            let (n, exclude_ingress) = classifier::take_xdp_broadcast(&mut ports);
+            for &ifindex in &ports[..n] {
+                if exclude_ingress && ifindex == dev.ifindex {
+                    continue;
+                }
+                if crate::iface::send_on_ifindex(ifindex, &frame[..len]).is_err() {
+                    classifier::count_xdp_tx_drop();
+                }
+            }
+            false
+        }
+    }
 }
 
 /// `netif_receive_skb` for a frame whose XDP verdict was PASS: the receive
@@ -264,20 +331,56 @@ fn receive_core(
     if frame.len() < ETH_HDR_LEN {
         return;
     }
+    let orig = dev;
     let mut skb = RxSkb::eth_type_trans(frame, dev, meta, queue);
-    if eth_type_vlan(skb.protocol) && !skb_vlan_untag(&mut skb) {
-        return;
+    // `skb->dev` once a VLAN device took the frame over.
+    let mut steered: Option<NetIfaceSnapshot> = None;
+    loop {
+        // `another_round`.
+        let next = {
+            let here = steered.as_ref().or(orig);
+            if let Some(vdev) = steered.as_ref() {
+                if !generic_xdp(vdev, &mut skb) {
+                    return;
+                }
+            }
+            if eth_type_vlan(skb.protocol) && !skb_vlan_untag(&mut skb) {
+                return;
+            }
+            if let Some(here) = here {
+                crate::raw_sock::deliver_ptype_all(here, &skb);
+            }
+            let mut next = Next::Continue;
+            if skb.vlan.is_some() {
+                if let Some(here) = here {
+                    next = match crate::vlan::vlan_do_receive(here, &mut skb) {
+                        crate::vlan::VlanRx::Steered(vdev) => Next::Steered(vdev),
+                        crate::vlan::VlanRx::Dropped => Next::Drop,
+                        crate::vlan::VlanRx::NotFound => Next::Continue,
+                    };
+                }
+                if matches!(next, Next::Continue) {
+                    next = check_vlan_id(here, &mut skb);
+                }
+            }
+            next
+        };
+        match next {
+            Next::Continue => break,
+            Next::Drop => return,
+            Next::Steered(vdev) => steered = Some(vdev),
+        }
     }
-    if let Some(dev) = dev {
-        crate::raw_sock::deliver_ptype_all(dev, &skb);
-    }
-    if skb.vlan.is_some() && !check_vlan_id(&mut skb) {
-        return;
-    }
-    if let Some(dev) = dev {
-        crate::raw_sock::deliver_ptype_base(dev, dev, &skb);
+    let here = steered.as_ref().or(orig);
+    if let Some(here) = here {
+        crate::raw_sock::deliver_ptype_base(here, orig.unwrap_or(here), &skb);
     }
     if stack {
-        crate::tcp_stack::l3_receive(dev, name, net_ns_id, &skb);
+        match steered.as_ref() {
+            Some(vdev) => {
+                crate::tcp_stack::l3_receive(orig, Some(vdev.name.as_str()), vdev.net_ns_id, &skb)
+            }
+            None => crate::tcp_stack::l3_receive(orig, name, net_ns_id, &skb),
+        }
     }
 }

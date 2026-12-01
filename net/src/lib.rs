@@ -132,6 +132,7 @@ pub mod readiness;
 pub mod resolv_conf;
 pub mod route;
 pub mod rss;
+pub mod rtnl_link;
 pub mod rx_core;
 // The scaling harness reads the slab counters, so it follows the feature
 // that pulls `narf-memory` in rather than `cfg(test)`.
@@ -149,6 +150,7 @@ pub mod tls_x509;
 pub mod txq;
 pub mod udp_gso;
 pub mod udp_sock;
+pub mod vlan;
 pub mod watchdog;
 pub mod wireguard;
 pub mod ws;

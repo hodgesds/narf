@@ -1541,6 +1541,11 @@ pub fn unregister(name: &str) -> bool {
         retirement.notify();
     }
     if removed {
+        // 8021q's VLAN devices follow the chain's NETDEV_UNREGISTER; RPS
+        // state of the device's RX queues goes with it.
+        if let Some(old) = old.as_ref() {
+            crate::rps::remove_device(old.ifindex);
+        }
         crate::macsec::netdev_unregister(name);
         crate::ipv4::remove_interface_binding(name);
         crate::udp_sock::remove_interface(name);
@@ -1875,6 +1880,19 @@ fn record_rx_nohandler(name: &str) {
 pub fn note_rx_drop(name: &str, n: u64) {
     with_stats_mut(name, |stats| {
         stats.rx_drop = stats.rx_drop.saturating_add(n);
+    });
+}
+
+/// Count one received frame of `bytes` bytes (multicast when `multicast`)
+/// on `name` outside a driver's batch: a VLAN device's `vlan_do_receive`
+/// counts `skb->len` past the MAC header.
+pub(crate) fn note_rx_frame(name: &str, bytes: u64, multicast: bool) {
+    with_stats_mut(name, |stats| {
+        stats.rx_packets = stats.rx_packets.saturating_add(1);
+        stats.rx_bytes = stats.rx_bytes.saturating_add(bytes);
+        if multicast {
+            stats.rx_multicast = stats.rx_multicast.saturating_add(1);
+        }
     });
 }
 
@@ -2466,6 +2484,17 @@ pub struct NetIfaceSnapshot {
     tx_backpressure: Option<Arc<dyn crate::txq::TxBackpressure>>,
 }
 
+/// The IPv4 5-tuple a zero-copy transmit picks its queue's pool by
+/// ([`NetIfaceSnapshot::tx_acquire_ipv4_proto`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ipv4Flow {
+    pub proto: u8,
+    pub src: [u8; 4],
+    pub dst: [u8; 4],
+    pub src_port: u16,
+    pub dst_port: u16,
+}
+
 impl NetIfaceSnapshot {
     /// The driver's transmit-queue contract, if it implements one.
     pub fn tx_backpressure(&self) -> Option<&Arc<dyn crate::txq::TxBackpressure>> {
@@ -2543,6 +2572,7 @@ impl NetIfaceSnapshot {
     /// the pools the stack's own hash named ran dry. Without a contract,
     /// affinity-enabled drivers use the same symmetric 4-tuple mapping as
     /// their regular TX path and all others the round-robin selection.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn tx_acquire_ipv4_flow(
         &self,
         len: usize,
@@ -2552,30 +2582,32 @@ impl NetIfaceSnapshot {
         dst_port: u16,
         info: TxSkbInfo,
     ) -> Option<crate::Frame> {
-        self.tx_acquire_ipv4_proto(
-            len,
-            crate::pkt::IP_PROTO_TCP,
+        let flow = Ipv4Flow {
+            proto: crate::pkt::IP_PROTO_TCP,
             src,
             dst,
             src_port,
             dst_port,
-            info,
-        )
+        };
+        self.tx_acquire_ipv4_proto(len, flow, info)
     }
 
-    /// [`Self::tx_acquire_ipv4_flow`] for an IPv4 flow of `proto` (UDP
-    /// builds its datagrams here): the pool of the queue the driver picks
-    /// for the flow and `info` (`netdev_core_pick_tx`).
+    /// [`Self::tx_acquire_ipv4_flow`] for an IPv4 `flow` of any protocol
+    /// (UDP builds its datagrams here): the pool of the queue the driver
+    /// picks for the flow and `info` (`netdev_core_pick_tx`).
     pub(crate) fn tx_acquire_ipv4_proto(
         &self,
         len: usize,
-        proto: u8,
-        src: [u8; 4],
-        dst: [u8; 4],
-        src_port: u16,
-        dst_port: u16,
+        flow: Ipv4Flow,
         info: TxSkbInfo,
     ) -> Option<crate::Frame> {
+        let Ipv4Flow {
+            proto,
+            src,
+            dst,
+            src_port,
+            dst_port,
+        } = flow;
         let pools = self.tx_pools.as_ref()?;
         let selected = match self.tx_backpressure.as_ref() {
             Some(driver) => {

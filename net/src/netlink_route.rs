@@ -101,6 +101,10 @@ pub const IFLA_ADDRESS: u16 = 1;
 pub const IFLA_BROADCAST: u16 = 2;
 pub const IFLA_IFNAME: u16 = 3;
 pub const IFLA_MTU: u16 = 4;
+pub const IFLA_LINK: u16 = 5;
+pub const IFLA_PROTINFO: u16 = 12;
+pub const IFLA_MAP: u16 = 14;
+pub const IFLA_LINKINFO: u16 = 18;
 pub const IFLA_QDISC: u16 = 6;
 pub const IFLA_TXQLEN: u16 = 13;
 pub const IFLA_OPERSTATE: u16 = 16;
@@ -323,6 +327,9 @@ struct LinkInfo {
     link_mode: u8,
     netdev_group: u32,
     stats: Option<crate::iface::IfaceCounterSnapshot>,
+    /// The device's link kind (`dev->rtnl_link_ops->kind`), for the dump's
+    /// kind filter.
+    kind: Option<&'static str>,
 }
 
 fn link_stats64(stats: Option<&crate::iface::IfaceCounterSnapshot>) -> Vec<u8> {
@@ -1034,6 +1041,7 @@ fn enumerate_in(net_ns_id: u64) -> (Vec<LinkInfo>, Vec<AddrInfo>) {
             link_mode: 0,
             netdev_group: 0,
             stats: Some(lo.stats),
+            kind: None,
         });
         for (addr, prefix_len) in lo.ipv4 {
             addrs.push(AddrInfo {
@@ -1067,6 +1075,7 @@ fn push_initial_loopback(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut 
         stats: crate::iface::snapshot_counters_in(net_ns_id)
             .into_iter()
             .find(|stats| stats.name == "lo"),
+        kind: None,
     });
     addrs.push(AddrInfo {
         ifindex: 1,
@@ -1108,6 +1117,7 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
             link_mode: nic.link_mode,
             netdev_group: nic.netdev_group,
             stats: Some(nic.stats.clone()),
+            kind: link_ops::ops_of(&nic.name).map(|ops| ops.kind),
         });
         let configured = crate::iface::get_addrs(&nic.name);
         for (address, prefix_len) in &configured {
@@ -1164,6 +1174,7 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
             link_mode: 0,
             netdev_group: 0,
             stats: None,
+            kind: None,
         });
     }
 }
@@ -2389,7 +2400,10 @@ fn rtnl_newlink_create(
     if !authority.net_admin {
         return Err(EPERM);
     }
-    let name = (ops.newlink)(req, data)?;
+    let _ = link_ops::take_extack();
+    let name = (ops.newlink)(req, data).inspect_err(|_| {
+        *msg = link_ops::take_extack();
+    })?;
     // rtnl_configure_link: `rtnl_dev_combine_flags` (ifi_change == 0 is ~0).
     let flags = u32::from_ne_bytes(request[24..28].try_into().map_err(|_| EINVAL)?);
     let change = u32::from_ne_bytes(request[28..32].try_into().map_err(|_| EINVAL)?);
@@ -2543,9 +2557,16 @@ fn apply_mutation(
                 address: find_attr(request, 16, IFLA_ADDRESS)
                     .and_then(|raw| <[u8; 6]>::try_from(raw).ok()),
                 net_ns_id: authority.net_ns_id,
+                address_raw: find_attr(request, 16, IFLA_ADDRESS),
+                mtu: find_attr(request, 16, IFLA_MTU)
+                    .and_then(|raw| <[u8; 4]>::try_from(raw.get(..4)?).ok())
+                    .map(u32::from_ne_bytes),
             };
             if let Some(ops) = ops {
-                (ops.validate)(&req, info_data)?;
+                let _ = link_ops::take_extack();
+                (ops.validate)(&req, info_data).inspect_err(|_| {
+                    *msg = link_ops::take_extack();
+                })?;
             }
             let Some(iface_name) =
                 resolve_link(request, hdr.msg_type, hdr.flags, authority.net_ns_id)?
