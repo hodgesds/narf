@@ -560,9 +560,6 @@ fn connac3() -> Result<(), &'static str> {
     if super::vht_tests::join(&mut session, &bss, permission, false) != Ok(42) {
         return Err("MT7925 HE station fixture");
     }
-    // The BA record format follows the probed radio (`Firmware::connac3`),
-    // which the chip-0 test firmware leaves CONNAC2.
-    session.firmware.connac3 = true;
     let no_wtbl = |frames: &[(bool, Vec<u8>)]| {
         frames
             .iter()
@@ -947,8 +944,9 @@ fn retirement() -> Result<(), &'static str> {
             return Err("BA native disable/reset/recipient DELBA order");
         }
         // mt76_rx_aggr_reorder: with the agreement gone the subframe is
-        // delivered unreordered, after the PN check.
-        session.backend.packets.push_back(data(0, 1, Some(1), 1));
+        // delivered unreordered, after the PN check. The idle pass above
+        // already delivered PNs 2 and 3, so the subframe carries a fresh PN.
+        session.backend.packets.push_back(data(0, 1, Some(4), 1));
         if session.receive_ethernet() != Ok(expected(1)) {
             return Err("retired BA dropped a later A-MPDU subframe");
         }

@@ -346,7 +346,7 @@ fn mt76_amsdu_malformed_middle_invalidates_entire_burst_without_pn() -> TestResu
             5 => middle[44] = 4,    // Receiver mismatch.
             6 => middle[50] = 4,    // Peer mismatch.
             7 => middle[56] = 3,    // Multicast source.
-            8 => middle[62] = 1,    // Fragment number.
+            8 => middle[62] |= 1,   // Fragment number (same sequence number).
             9 => middle[63] = 1,    // Sequence mismatch.
             10 => middle[64] |= 1,  // TID mismatch.
             11 => middle[64] &= !0x80,

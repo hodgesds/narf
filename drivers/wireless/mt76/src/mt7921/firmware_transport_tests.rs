@@ -1272,11 +1272,15 @@ impl Backend for Model {
                         || tid >= 8
                         || !(1..=256).contains(&window) // HE peers: IEEE80211_MAX_AMPDU_BUF_HE
                         || !self.frames.iter().any(|(_, f)| {
-                            f.len() == 68
-                                && f[34..36] == [3, 0]
+                            // CONNAC2 12-byte STA_REC_BA carries the
+                            // response's A-MSDU bit; the MT7925 UNI 16-byte
+                            // record has amsdu = 0 (mac80211 RX_START).
+                            (f.len() == 68
                                 && f[56..60] == [6, 0, 12, 0]
-                                && f[60] == tid
                                 && f[62] == u8::from(parameters & 1 != 0)
+                                || f.len() == 72 && f[56..60] == [6, 0, 16, 0] && f[62] == 0)
+                                && f[34..36] == [3, 0]
+                                && f[60] == tid
                                 && f[63] == 1 << tid
                                 && f[66..68] == window.to_le_bytes()
                         })
