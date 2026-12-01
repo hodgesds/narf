@@ -303,6 +303,21 @@ INVALL, SYNC). User space drives it through `/proc/irq/<n>/smp_affinity{,_list}`
 an `irqaction`) and goes at `vector::free`, which also restores
 `irq_default_affinity` for the next owner.
 
+`shared_intx::SharedLine` is a shared legacy line's descriptor (Linux
+`request_irq(.., IRQF_SHARED)` without `IRQF_ONESHOT`, `__setup_irq`'s shared
+path): `SharedLine::get_gsi(gsi, Trigger { level, active_low })` (x86_64) /
+`get_spi(intid, Trigger)` (aarch64) joins the descriptor another holder has
+(same trigger and polarity, else `Error::Mismatch`; an exclusive
+`oneshot::Line` owner or a live route outside the registry is `Error::Busy`,
+both -EBUSY) or allocates the vector and routes the line masked.
+`request_irq(name, cookie, handler)` adds a hard-IRQ action to the vector's
+chain (the first one unmasks the line, `irq_startup`); each action checks its
+own device, quiesces it and returns `Handled`, or returns `None`, which the
+dispatcher's `note_interrupt` judges. `free_irq(name, cookie)` removes it and
+synchronizes (the last one masks the line); the last `SharedLine` dropped
+frees the vector. `oneshot::Line` claims its source exclusively in the same
+registry.
+
 `of_irq::pci_intx(blob, domain, bus, devfn, pin) -> Option<OfIrq>` is
 Linux `of_irq_parse_pci` for a root-bus function (the caller swizzles a
 function behind bridges to its root port): a devicetree node of the function
