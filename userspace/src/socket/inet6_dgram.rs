@@ -775,6 +775,8 @@ impl SocketFile {
                 narf_net::ipv6_stack::Udp6TxOpts {
                     gso_size,
                     no_check6_tx: options.ext.udp_no_check6_tx,
+                    // `ipc6.sockc.priority` (`ipcm6_init_sk`, the cmsg).
+                    priority: self.send_priority(),
                 },
             ) {
                 Ok(n) => SocketOpResult::Ok(n as u64),
@@ -957,6 +959,7 @@ impl SocketFile {
             narf_net::ipv6_stack::Udp6TxOpts {
                 gso_size,
                 no_check6_tx: options.ext.udp_no_check6_tx,
+                priority: self.send_priority(),
             },
         ) {
             Ok(n) => SocketOpResult::Ok(n as u64),

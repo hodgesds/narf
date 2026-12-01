@@ -1043,6 +1043,9 @@ impl SocketFile {
                 o.ext.priority,
             )
         };
+        // `ipc.sockc.priority`: this send's `SO_PRIORITY` cmsg, else
+        // `sk_priority` (`ipcm_init_sk`, `__sock_cmsg_send`).
+        let priority = self.take_send_priority().unwrap_or(priority);
         // Route lookup: no route → ENETUNREACH (`net/ipv4/udp.c:1238-1244`);
         // a broadcast route without SO_BROADCAST → EACCES
         // (`net/ipv4/udp.c:1247-1250`).
@@ -1348,6 +1351,9 @@ impl SocketFile {
                 o.ext.priority,
             )
         };
+        // `ipc.sockc.priority`: this send's `SO_PRIORITY` cmsg, else
+        // `sk_priority` (`ipcm_init_sk`, `__sock_cmsg_send`).
+        let priority = self.take_send_priority().unwrap_or(priority);
         let Some(egress) = egress else {
             return SocketOpResult::Err(SockError::NetUnreach);
         };

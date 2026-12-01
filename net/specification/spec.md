@@ -1878,9 +1878,15 @@ MACsec) installs an `iface::SendInfoCtxFn` hook with
 every lent frame:
 `skb->priority` is `sk->sk_priority` — `tcp::core::set_priority(id, prio)`
 (and `ConnectOptions::priority` for the SYN, a passive child inheriting its
-listener's), `udp_sock::UdpOptions::priority`, the packet socket's
+listener's), `udp_sock::UdpOptions::priority`,
+`ipv6_stack::Udp6TxOpts::priority`, a ping socket's
+`icmp_sock::EchoSendOpts::priority` (ICMPv6 echo:
+`ipv6_stack::send_icmp6_prio_in`), the packet socket's
 `SO_PRIORITY` (`PacketSock::sendmsg_timed(.., priority)`); `IP_TOS` sets it
-through `txq::rt_tos2priority` (`__ip_sock_set_tos`). A forwarded packet
+through `txq::rt_tos2priority` (`__ip_sock_set_tos`). A `SOL_SOCKET`
+`SO_PRIORITY` cmsg on `sendmsg` overrides it for that send
+(`__sock_cmsg_send`: exactly `CMSG_LEN(sizeof(u32))`, -EINVAL otherwise;
+above 6 needs `CAP_NET_RAW` or `CAP_NET_ADMIN`, -EPERM). A forwarded packet
 (`ip_forward::try_forward_from(.., rx_queue)`) carries the RX queue the
 driver recorded (`skb_record_rx_queue` → `skb_tx_hash`'s
 `skb_get_rx_queue`) and `rt_tos2priority(iph->tos)` (`ip_forward`).

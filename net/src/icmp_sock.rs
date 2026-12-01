@@ -108,6 +108,9 @@ pub struct EchoSendOpts {
     pub src: Option<[u8; 4]>,
     /// `ipc.oif`: `sk_bound_dev_if`, else IP_UNICAST_IF; 0 routes freely.
     pub oif: u32,
+    /// `skb->priority`: `ipc.sockc.priority` (`sk_priority`, or this send's
+    /// `SO_PRIORITY` cmsg; `ip_setup_cork` → `__ip_make_skb`).
+    pub priority: u32,
 }
 
 /// An ICMP echo socket.  Represents a single `ping` session.
@@ -349,6 +352,10 @@ pub fn icmp_echo_send_with(
     // `ping_v4_sendmsg`: `len > 0xFFFF` → -EMSGSIZE before any routing work;
     // `len` is the whole ICMP message, echo header included.
     let icmp_len = 8 + payload.len(); // 8-byte ICMP echo header
+    let info = iface::TxSkbInfo {
+        priority: opts.priority,
+        rx_queue: None,
+    };
     if icmp_len > 0xFFFF {
         return Err(IcmpError2::MsgTooLong);
     }
@@ -481,7 +488,7 @@ pub fn icmp_echo_send_with(
                     ETH_HDR_LEN,
                     mtu,
                     ignore_df,
-                    |f| iface.xmit(f),
+                    |f| iface.xmit_meta_info(f, crate::TxMeta::plain(), info),
                 );
             }
         });
@@ -498,7 +505,7 @@ pub fn icmp_echo_send_with(
         ETH_HDR_LEN,
         mtu,
         crate::ip_output::ip_sk_ignore_df(pmtudisc),
-        |f| iface.xmit(f),
+        |f| iface.xmit_meta_info(f, crate::TxMeta::plain(), info),
     );
     if let Err(e) = sent {
         // Keep a reply if hardware reported failure after transmitting; only

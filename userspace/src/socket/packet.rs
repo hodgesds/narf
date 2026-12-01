@@ -183,6 +183,9 @@ impl SocketFile {
                     let opts = self.options.lock();
                     (opts.timestamping_flags, opts.ext.priority)
                 };
+                // `sockcm_init` + `sock_cmsg_send`: an `SO_PRIORITY` cmsg
+                // overrides `sk_priority` for this send.
+                let prio = self.take_send_priority().unwrap_or(prio);
                 let txtime = self.take_send_txtime();
                 // `packet_snd`: `sock_tx_timestamp` from the socket's
                 // `SO_TIMESTAMPING` flags, `skb->priority = sockc.priority`

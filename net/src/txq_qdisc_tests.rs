@@ -1484,3 +1484,35 @@ fn tx_skb_info_reaches_the_send_hook() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tx-skb", tx_skb_info_reaches_the_send_hook);
+
+/// `ping_v4_sendmsg`: the echo request carries `ipc.sockc.priority` (the
+/// socket's `sk_priority`, or the send's `SO_PRIORITY` cmsg) as
+/// `skb->priority` to queue selection.
+fn tx_skb_ping_carries_priority() -> TestResult {
+    let (nic, name) = skb_router();
+    let sock = crate::icmp_sock::icmp_echo_open_in(0);
+    let sent = crate::icmp_sock::icmp_echo_send_with(
+        &sock,
+        SKB_PEER,
+        1,
+        b"prio",
+        0,
+        None,
+        crate::icmp_sock::EchoSendOpts {
+            priority: 4,
+            ..Default::default()
+        },
+    );
+    let picks = nic.picks.lock().clone();
+    crate::icmp_sock::icmp_echo_close(&sock);
+    iface::unregister(&name);
+    kt_assert!(sent.is_ok(), "the echo request was not sent");
+    kt_assert!(
+        picks
+            .iter()
+            .any(|&(proto, info)| proto == 1 && info.priority == 4),
+        "the echo request's skb->priority did not reach netdev_core_pick_tx"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("net/tx-skb", tx_skb_ping_carries_priority);
