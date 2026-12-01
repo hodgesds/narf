@@ -41,6 +41,8 @@ mod filters;
 #[cfg(feature = "builtin")]
 mod filt_tests;
 #[cfg(feature = "builtin")]
+mod fw_tests;
+#[cfg(feature = "builtin")]
 mod macsec;
 #[cfg(feature = "builtin")]
 mod netdev;
