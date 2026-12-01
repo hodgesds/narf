@@ -1324,7 +1324,12 @@ kernel_abi! {
         }
         // SAFETY: documented C callback addresses, dropped at teardown.
         let (query, select): (crate::kabi_data::ModuleTxQueryFn, crate::kabi_data::ModuleTxSelectFn) =
-            unsafe { (core::mem::transmute(query), core::mem::transmute(select)) };
+            unsafe {
+                (
+                    core::mem::transmute::<usize, crate::kabi_data::ModuleTxQueryFn>(query),
+                    core::mem::transmute::<usize, crate::kabi_data::ModuleTxSelectFn>(select),
+                )
+            };
         let owner = crate::symbols::current_execution_id().0;
         crate::kabi_data::set_tx_backpressure(owner, dev, ifindex, query, select, flags)
     }

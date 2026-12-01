@@ -234,8 +234,8 @@ fn smoke_aqc_w3_txmap_skb_tx_hash_uses_rx_queue() -> TestResult {
     g.ndev.num_tc = 0;
     g.ndev.real_num_tx_queues = 4;
     let pick = |g: &AqNicInner, prio, rxq| crate::netdev::netdev_pick_tx_skb(g, &frame, prio, rxq);
-    kt_assert_eq!(pick(&*g, 0, Some(6)), 2);
-    kt_assert_eq!(pick(&*g, 0, Some(3)), 3);
+    kt_assert_eq!(pick(&g, 0, Some(6)), 2);
+    kt_assert_eq!(pick(&g, 0, Some(3)), 3);
     g.ndev.real_num_tx_queues = 8;
     g.ndev.num_tc = 2;
     g.ndev.tc_queue[0] = (4, 0);
@@ -243,10 +243,10 @@ fn smoke_aqc_w3_txmap_skb_tx_hash_uses_rx_queue() -> TestResult {
     if let Some(m) = g.hw.cfg.prio_tc_map.get_mut(5) {
         *m = 1;
     }
-    kt_assert_eq!(pick(&*g, 5, Some(6)), 6);
-    kt_assert_eq!(pick(&*g, 5, Some(1)), 5);
-    kt_assert_eq!(pick(&*g, 0, Some(9)), 1, "TC 0: 9 folds to 1");
-    let hashed = pick(&*g, 5, None);
+    kt_assert_eq!(pick(&g, 5, Some(6)), 6);
+    kt_assert_eq!(pick(&g, 5, Some(1)), 5);
+    kt_assert_eq!(pick(&g, 0, Some(9)), 1, "TC 0: 9 folds to 1");
+    let hashed = pick(&g, 5, None);
     kt_assert!((4..8).contains(&hashed), "priority 5 left TC 1's queues");
     drop(g);
     let ndev = AqNetIf { nic: nic.clone() };

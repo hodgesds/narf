@@ -331,9 +331,9 @@ fn smoke_aqc_w3_xdp_tx_reuses_rx_page() -> TestResult {
     if tx.sw_tail != 4 {
         return TestResult::Fail("XDP_TX did not take one descriptor per frame");
     }
-    for i in 0..4usize {
+    for (i, &addr) in rx_addr.iter().enumerate().take(4) {
         let b = &tx.buff_ring[i];
-        if b.pa != rx_addr[i] + 14 || b.len != 86 || b.len_pkt != 86 || !b.is_sop || !b.is_eop {
+        if b.pa != addr + 14 || b.len != 86 || b.len_pkt != 86 || !b.is_sop || !b.is_eop {
             return TestResult::Fail("XDP_TX descriptor is not the RX page window");
         }
         if !matches!(

@@ -489,7 +489,6 @@ impl AqVec {
                     ctx.as_mut(),
                     Some(&mut *hw),
                 );
-                drop(ctx);
                 if r.is_err() {
                     break;
                 }
