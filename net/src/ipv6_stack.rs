@@ -355,6 +355,60 @@ pub struct Ipv6FrameSpec<'a> {
 /// IPv6 fixed header, and the L4 body. Returns the byte count
 /// written into `out`. `dst_mac` must be either a unicast (resolved
 /// via NDP) or a multicast-mapped MAC.
+/// [`build_frame`] into a buffer of exactly the frame's length (a transmit
+/// buffer from `NetIfaceSnapshot::tx_buf`).
+fn build_frame_into(out: &mut [u8], spec: Ipv6FrameSpec<'_>) {
+    let Ipv6FrameSpec {
+        src_mac,
+        dst_mac,
+        src_ip,
+        dst_ip,
+        next_header,
+        hop_limit,
+        body,
+    } = spec;
+    let _ = write_eth_header(out, dst_mac, src_mac, ETHERTYPE_IPV6);
+    let ip = Ipv6Header {
+        version: 6,
+        traffic_class: 0,
+        flow_label: 0,
+        payload_length: body.len() as u16,
+        next_header,
+        hop_limit,
+        src_ip,
+        dst_ip,
+    };
+    out[ETH_HDR_LEN..ETH_HDR_LEN + IPV6_HDR_LEN].copy_from_slice(&ip.encode());
+    out[ETH_HDR_LEN + IPV6_HDR_LEN..].copy_from_slice(body);
+}
+
+/// `ip6_finish_output2` for a packet that leaves whole: built straight in a
+/// buffer of the zero-copy pool of the queue the driver picks
+/// (`NetIfaceSnapshot::tx_buf` on the flow, ports read from a UDP body),
+/// with the traffic class, and sent with `skb->priority`.
+fn xmit_ipv6(
+    iface: &crate::iface::NetIfaceSnapshot,
+    spec: Ipv6FrameSpec<'_>,
+    traffic_class: u8,
+    info: crate::iface::TxSkbInfo,
+) -> Result<(), ()> {
+    let len = ETH_HDR_LEN + IPV6_HDR_LEN + spec.body.len();
+    let (sport, dport) = if spec.next_header == NEXT_HEADER_UDP && spec.body.len() >= 4 {
+        (
+            u16::from_be_bytes([spec.body[0], spec.body[1]]),
+            u16::from_be_bytes([spec.body[2], spec.body[3]]),
+        )
+    } else {
+        (0, 0)
+    };
+    let probe =
+        crate::rss::flow_probe_ipv6(spec.src_ip, spec.dst_ip, spec.next_header, sport, dport);
+    let mut frame = iface.tx_buf(len, &probe, info);
+    build_frame_into(&mut frame, spec);
+    apply_tclass(&mut frame, traffic_class);
+    frame.xmit(iface, crate::TxMeta::plain(), info)
+}
+
 pub fn build_frame(out: &mut Vec<u8>, spec: Ipv6FrameSpec<'_>) -> usize {
     let Ipv6FrameSpec {
         src_mac,
@@ -795,9 +849,8 @@ fn emit_udp6(
         rx_queue: None,
     };
     if IPV6_HDR_LEN + udp.len() <= mtu as usize {
-        let mut frame = Vec::new();
-        build_frame(
-            &mut frame,
+        return xmit_ipv6(
+            iface,
             Ipv6FrameSpec {
                 src_mac: iface.mac,
                 dst_mac: destination_mac,
@@ -807,11 +860,10 @@ fn emit_udp6(
                 hop_limit,
                 body: udp,
             },
-        );
-        apply_tclass(&mut frame, traffic_class);
-        return iface
-            .xmit_meta_info(&frame, crate::TxMeta::plain(), info)
-            .map_err(|_| Udp6SendError::DeviceFailure);
+            traffic_class,
+            info,
+        )
+        .map_err(|_| Udp6SendError::DeviceFailure);
     }
     if !may_fragment || mtu as usize <= IPV6_HDR_LEN + 8 {
         return Err(Udp6SendError::MessageTooLong);
@@ -1038,9 +1090,8 @@ fn emit_icmp6_frame_prio(
     let cks = pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_ICMPV6, &body);
     body[2] = (cks >> 8) as u8;
     body[3] = (cks & 0xFF) as u8;
-    let mut frame = Vec::new();
-    build_frame(
-        &mut frame,
+    xmit_ipv6(
+        iface,
         Ipv6FrameSpec {
             src_mac: iface.mac,
             dst_mac,
@@ -1050,17 +1101,13 @@ fn emit_icmp6_frame_prio(
             hop_limit,
             body: &body,
         },
-    );
-    iface
-        .xmit_meta_info(
-            &frame,
-            crate::TxMeta::plain(),
-            crate::iface::TxSkbInfo {
-                priority,
-                rx_queue: None,
-            },
-        )
-        .map_err(|_| Icmp6SendError::DeviceFailure)
+        0,
+        crate::iface::TxSkbInfo {
+            priority,
+            rx_queue: None,
+        },
+    )
+    .map_err(|_| Icmp6SendError::DeviceFailure)
 }
 
 /// Originate one ICMPv6 message on `iface_name`: resolve the

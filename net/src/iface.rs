@@ -3299,6 +3299,104 @@ impl NetIfaceSnapshot {
     }
 }
 
+/// A frame the stack builds for one interface: straight in a buffer of the
+/// zero-copy pool of the queue the driver picks for it, which the driver
+/// maps where it lies, or in memory the driver copies. Linux builds every
+/// skb in memory the driver maps (`dma_map_single`); a pool buffer is
+/// NARF's form of it.
+pub(crate) enum TxBuf {
+    Pool(crate::Frame),
+    Mem(Vec<u8>),
+}
+
+impl core::ops::Deref for TxBuf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            TxBuf::Pool(f) => f.payload(),
+            TxBuf::Mem(v) => v,
+        }
+    }
+}
+
+impl core::ops::DerefMut for TxBuf {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            TxBuf::Pool(f) => f.payload_mut(),
+            TxBuf::Mem(v) => v,
+        }
+    }
+}
+
+impl TxBuf {
+    /// A zeroed in-memory buffer.
+    pub(crate) fn mem(len: usize) -> Self {
+        TxBuf::Mem(alloc::vec![0u8; len])
+    }
+    /// Keep the first `len` bytes.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        match self {
+            TxBuf::Pool(f) => f.truncate(len as u32),
+            TxBuf::Mem(v) => v.truncate(len),
+        }
+    }
+    /// `dev_queue_xmit`: a pool frame owned ([`NetIfaceSnapshot::xmit_frame_info`]),
+    /// a memory one lent ([`NetIfaceSnapshot::xmit_meta_info`]).
+    pub(crate) fn xmit(
+        self,
+        dev: &NetIfaceSnapshot,
+        meta: crate::TxMeta,
+        info: TxSkbInfo,
+    ) -> Result<(), ()> {
+        match self {
+            TxBuf::Pool(f) => dev.xmit_frame_info(f, meta, info),
+            TxBuf::Mem(v) => dev.xmit_meta_info(&v, meta, info),
+        }
+    }
+    /// Not sent (a netfilter drop): a pool buffer goes back to its pool.
+    pub(crate) fn discard(self, dev: &NetIfaceSnapshot) {
+        if let TxBuf::Pool(f) = self {
+            dev.tx_return(f);
+        }
+    }
+    /// The bytes in memory, for a frame that must wait (a neighbour) or be
+    /// fragmented; a pool buffer goes back to its pool.
+    pub(crate) fn into_vec(self, dev: &NetIfaceSnapshot) -> Vec<u8> {
+        match self {
+            TxBuf::Pool(f) => {
+                let v = f.payload().to_vec();
+                dev.tx_return(f);
+                v
+            }
+            TxBuf::Mem(v) => v,
+        }
+    }
+}
+
+impl NetIfaceSnapshot {
+    /// A zeroed buffer for a `len`-byte frame: from the zero-copy pool of
+    /// the queue the driver picks (`netdev_core_pick_tx` on `probe`, a
+    /// prefix of the frame such as `rss::flow_probe_ipv4`, with `info`)
+    /// when the interface has pools and one has a buffer, else memory.
+    pub(crate) fn tx_buf(&self, len: usize, probe: &[u8], info: TxSkbInfo) -> TxBuf {
+        if self.zero_copy_tx() {
+            if let Some(pools) = self.tx_pools.as_ref() {
+                let selected = match self.tx_backpressure.as_ref() {
+                    Some(driver) => {
+                        pools.acquire_pool_on(usize::from(driver.tx_select_queue_skb(probe, info)))
+                    }
+                    None => pools.acquire_pool(),
+                };
+                if let Some(mut f) = selected.and_then(|sel| self.tx_acquire_from_pool(len, sel)) {
+                    f.payload_mut().fill(0);
+                    return TxBuf::Pool(f);
+                }
+            }
+        }
+        TxBuf::mem(len)
+    }
+}
+
 /// The skb `__dev_queue_xmit` takes: lent by a sender that built it in
 /// memory, or owned (a pool or DMA buffer).
 enum TxSkb<'a> {

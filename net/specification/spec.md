@@ -1894,7 +1894,14 @@ A UDP datagram that leaves as one frame (no GSO segmentation, no
 fragmentation, a resolved neighbour) is built straight into a buffer of its
 queue's zero-copy pool (`NetIfaceSnapshot::tx_acquire_ipv4_proto`, the pool
 of the queue the driver picks for the flow) and sent owned
-(`xmit_frame_info`), as TCP segments are; anything else is built in memory.
+(`xmit_frame_info`), as TCP segments are. So are, through
+`NetIfaceSnapshot::tx_buf` (`iface::TxBuf`: a pool frame sent owned, or
+memory sent lent), ARP requests and replies (`tcp_stack::arp_xmit`), ping
+requests and echo replies that leave whole to a resolved neighbour,
+IPv6 UDP datagrams and ICMPv6 messages that fit the MTU
+(`ipv6_stack`'s `xmit_ipv6`) and forwarded IPv4 packets that fit
+(`ip_forward::send_ipv4`); anything else — fragments, frames waiting on a
+neighbour, ICMP errors — is built in memory.
 A zero-copy pool that runs dry is grown by `txq::TX_POOL_GROW_STEP` (8)
 buffers from a `system_wq` work (`txq::tx_pool_grow`, counted in
 `txq::stats::POOL_GROWN`; its free list keeps at most its cap), so a driver

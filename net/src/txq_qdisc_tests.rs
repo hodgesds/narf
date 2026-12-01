@@ -1516,3 +1516,70 @@ fn tx_skb_ping_carries_priority() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tx-skb", tx_skb_ping_carries_priority);
+
+/// An ARP request and a forwarded packet are built straight in a buffer of
+/// the egress queue's zero-copy pool and offered owned (Linux builds the
+/// skb and the driver maps it), not lent for the driver to copy.
+fn tx_skb_arp_and_forward_built_in_the_pool() -> TestResult {
+    let (nic, name) = skb_router();
+    nic.picked.store(true, Ordering::SeqCst);
+    narf_lib::sysctl::ipv4::set_device_forwarding(&name, true);
+    let pool = Arc::new(narf_io::pool::DmaPool::new(
+        4096,
+        narf_lib::id::DomainId::DRIVER_0,
+        4,
+    ));
+    let _ = pool.prefill(4);
+    iface::enable_zero_copy_tx_pools(&name, no_owned, alloc::vec![pool.clone()], 0);
+    let arp = crate::tcp_stack::send_arp_request_on(0, &name, [10, 78, 0, 77]);
+    let arp_offer = nic.offered.lock().last().copied();
+    let mut frame = alloc::vec![0u8; 14 + 20 + 8 + 4];
+    frame[..6].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+    frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0x78, 0x63]);
+    frame[12..14].copy_from_slice(&[0x08, 0x00]);
+    {
+        let ip = &mut frame[14..34];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&32u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = 17;
+        ip[12..16].copy_from_slice(&SKB_SRC);
+        ip[16..20].copy_from_slice(&[192, 0, 2, 78]);
+        let cs = crate::pkt::ip_checksum(ip);
+        ip[10..12].copy_from_slice(&cs.to_be_bytes());
+    }
+    frame[38..40].copy_from_slice(&12u16.to_be_bytes());
+    crate::tcp_stack::rx_handler_meta(
+        None,
+        &name,
+        &mut frame,
+        &crate::RxMeta::default(),
+        Some(1),
+        false,
+    );
+    let fwd_offer = nic.offered.lock().last().copied();
+    let forwarded = nic
+        .posted
+        .lock()
+        .iter()
+        .any(|f| f.len() > 33 && f[30..34] == [192, 0, 2, 78] && f[22] == 63);
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    iface::unregister(&name);
+    kt_assert_eq!(arp, Ok(()));
+    kt_assert_eq!(
+        arp_offer,
+        Some((4096, false)),
+        "the ARP request was not built in the pool"
+    );
+    kt_assert!(
+        forwarded,
+        "the packet was not forwarded with its TTL decremented"
+    );
+    kt_assert_eq!(
+        fwd_offer,
+        Some((4096, false)),
+        "the forwarded packet was not built in the pool"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("net/tx-skb", tx_skb_arp_and_forward_built_in_the_pool);

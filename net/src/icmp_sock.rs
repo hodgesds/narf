@@ -414,10 +414,17 @@ pub fn icmp_echo_send_with(
         }
     };
 
-    // Build: Eth + IPv4 + ICMP echo request.
+    // Build: Eth + IPv4 + ICMP echo request — straight in a buffer of the
+    // zero-copy pool of the queue the driver picks when it leaves whole to
+    // a resolved neighbour, in memory otherwise.
     let ip_total = IPV4_HDR_LEN + icmp_len;
     let frame_len = ETH_HDR_LEN + ip_total;
-    let mut frame = alloc::vec![0u8; frame_len];
+    let mut frame = if unresolved.is_none() && ip_total <= mtu as usize {
+        let probe = crate::rss::flow_probe_ipv4(src_ip, target, IP_PROTO_ICMP, sock.identifier, 0);
+        iface.tx_buf(frame_len, &probe, info)
+    } else {
+        iface::TxBuf::mem(frame_len)
+    };
 
     write_eth_header(&mut frame, dst_mac, iface.mac, ETHERTYPE_IPV4);
     write_ipv4_header(
@@ -453,6 +460,7 @@ pub fn icmp_echo_send_with(
     if nf_tx_filter_in(sock.net_ns_id, &iface.name, &mut frame[ETH_HDR_LEN..])
         != crate::netfilter::Verdict::Accept
     {
+        frame.discard(&iface);
         return Ok(());
     }
 
@@ -475,6 +483,7 @@ pub fn icmp_echo_send_with(
     }
 
     if let Some(nexthop) = unresolved {
+        let mut frame = frame.into_vec(&iface);
         let net_ns_id = sock.net_ns_id;
         let ignore_df = crate::ip_output::ip_sk_ignore_df(pmtudisc);
         let len = frame.len();
@@ -498,15 +507,23 @@ pub fn icmp_echo_send_with(
         }
         return Ok(());
     }
-    // `ip_finish_output`: fragments a request larger than the MTU.
-    let sent = crate::ip_output::ip_finish_output(
-        sock.net_ns_id,
-        &frame,
-        ETH_HDR_LEN,
-        mtu,
-        crate::ip_output::ip_sk_ignore_df(pmtudisc),
-        |f| iface.xmit_meta_info(f, crate::TxMeta::plain(), info),
-    );
+    // `ip_finish_output`: a request that fits leaves as it was built (a
+    // pool frame owned); a larger one is fragmented from memory.
+    let sent = if !crate::ip_output::needs_fragment(&frame, ETH_HDR_LEN, mtu) {
+        frame
+            .xmit(&iface, crate::TxMeta::plain(), info)
+            .map_err(|()| crate::ip_output::OutputError::Output)
+    } else {
+        let frame = frame.into_vec(&iface);
+        crate::ip_output::ip_finish_output(
+            sock.net_ns_id,
+            &frame,
+            ETH_HDR_LEN,
+            mtu,
+            crate::ip_output::ip_sk_ignore_df(pmtudisc),
+            |f| iface.xmit_meta_info(f, crate::TxMeta::plain(), info),
+        )
+    };
     if let Err(e) = sent {
         // Keep a reply if hardware reported failure after transmitting; only
         // retract this still-pending request.  We do not hold this queue lock
@@ -771,7 +788,14 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
     let icmp_len = 8 + payload.len();
     let ip_total = IPV4_HDR_LEN + icmp_len;
     let frame_len = ETH_HDR_LEN + ip_total;
-    let mut frame = alloc::vec![0u8; frame_len];
+    // A reply to a resolved neighbour that leaves whole is built straight in
+    // a buffer of the zero-copy pool of the queue the driver picks.
+    let mut frame = if dst_mac.is_some() && ip_total <= iface.mtu as usize {
+        let probe = crate::rss::flow_probe_ipv4(iface.ipv4, src_ip, IP_PROTO_ICMP, identifier, 0);
+        iface.tx_buf(frame_len, &probe, iface::TxSkbInfo::default())
+    } else {
+        iface::TxBuf::mem(frame_len)
+    };
 
     write_eth_header(
         &mut frame,
@@ -792,6 +816,7 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
     // the MTU (a reassembled large request).
     let mtu = crate::ip_output::fragsize(crate::ip_output::IP_PMTUDISC_DONT, iface.mtu);
     if crate::ip_output::append_check(crate::ip_output::IP_PMTUDISC_DONT, mtu, icmp_len).is_err() {
+        frame.discard(&iface);
         return;
     }
     crate::ip_output::make_header(
@@ -819,15 +844,22 @@ fn handle_echo_request(net_ns_id: u64, src_ip: [u8; 4], dst_ip: [u8; 4], icmp_bo
     if nf_tx_filter_in(net_ns_id, &iface.name, &mut frame[ETH_HDR_LEN..])
         != crate::netfilter::Verdict::Accept
     {
+        frame.discard(&iface);
         return;
     }
     if dst_mac.is_some() {
+        if !crate::ip_output::needs_fragment(&frame, ETH_HDR_LEN, mtu) {
+            let _ = frame.xmit(&iface, crate::TxMeta::plain(), iface::TxSkbInfo::default());
+            return;
+        }
+        let frame = frame.into_vec(&iface);
         let _ =
             crate::ip_output::ip_finish_output(net_ns_id, &frame, ETH_HDR_LEN, mtu, true, |f| {
                 iface.xmit(f)
             });
         return;
     }
+    let mut frame = frame.into_vec(&iface);
     let len = frame.len();
     crate::tcp_stack::neigh_output_in(
         net_ns_id,
