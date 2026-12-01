@@ -510,13 +510,72 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                     tx_max_frames: get(b, 24),
                 });
             }
-            0x02 | 0x4d | 0x06 | 0x11 | 0x13 | 0x45 | 0x39 | 0x47 => {
+            0x02 | 0x4d | 0x06 | 0x11 | 0x13 | 0x45 | 0x39 | 0x47 | 0x3d => {
                 return set_op(name, driver, cmd, b);
+            }
+            0x05 => {
+                // Linux `ethtool_get_wol`: a zeroed reply, then `get_wol`.
+                let wol = driver.wol()?;
+                b[4..].fill(0);
+                put(b, 4, wol.supported);
+                put(b, 8, wol.wolopts);
+                b[12..18].copy_from_slice(&wol.sopass);
+                return Ok(());
+            }
+            0x10 => {
+                // Linux `ethtool_get_ringparam`.
+                let r = driver.ringparam()?;
+                b[4..].fill(0);
+                for (i, v) in [
+                    r.rx_max_pending,
+                    r.rx_mini_max_pending,
+                    r.rx_jumbo_max_pending,
+                    r.tx_max_pending,
+                    r.rx_pending,
+                    r.rx_mini_pending,
+                    r.rx_jumbo_pending,
+                    r.tx_pending,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    put(b, 4 + i * 4, v);
+                }
+                return Ok(());
+            }
+            0x12 => {
+                // Linux `ethtool_get_pauseparam`.
+                let p = driver.pauseparam()?;
+                put(b, 4, u32::from(p.autoneg));
+                put(b, 8, u32::from(p.rx));
+                put(b, 12, u32::from(p.tx));
+                return Ok(());
+            }
+            0x3c => {
+                // Linux `ethtool_get_channels`: a driver without
+                // `get_channels` (Atlantic) is -EOPNOTSUPP.
+                let c = driver.channels()?;
+                b[4..].fill(0);
+                for (i, v) in [
+                    c.max_rx,
+                    c.max_tx,
+                    c.max_other,
+                    c.max_combined,
+                    c.rx_count,
+                    c.tx_count,
+                    c.other_count,
+                    c.combined_count,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    put(b, 4 + i * 4, v);
+                }
+                return Ok(());
             }
             _ => {}
         }
         let s = driver.settings()?;
-        let bounds = driver.bounds();
         match cmd {
             0x01 => {
                 if let Ok(ks) = driver.link_ksettings() {
@@ -542,51 +601,6 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 b[14] = u8::from(link.duplex == Some(crate::iface::LinkDuplex::Full));
                 b[18] = u8::from(s.link.autoneg);
                 b[28..30].copy_from_slice(&((speed >> 16) as u16).to_ne_bytes());
-            }
-            0x05 => {
-                put(b, 4, bounds.wake_modes);
-                put(b, 8, s.wake);
-            }
-            0x10 => {
-                b[4..].fill(0);
-                put(b, 4, bounds.rx_ring.max);
-                put(b, 16, bounds.tx_ring.max);
-                put(b, 20, s.rx_entries);
-                put(b, 32, s.tx_entries);
-            }
-            0x12 => {
-                put(b, 4, u32::from(s.pause.autoneg));
-                put(b, 8, u32::from(s.pause.rx));
-                put(b, 12, u32::from(s.pause.tx));
-            }
-            0x3c => {
-                // A driver without `get_channels` (Atlantic) reports no
-                // `other_channels` bound: -EOPNOTSUPP like Linux.
-                let other = bounds.other_channels.ok_or(95)?;
-                b[4..].fill(0);
-                put(b, 12, other);
-                put(b, 16, u32::from(bounds.max_queues));
-                put(b, 28, other);
-                put(b, 32, u32::from(s.channels));
-            }
-            0x3d => {
-                // Linux igc_ethtool_set_channels: no separate rx/tx vectors,
-                // and other_count must stay NON_Q_VECTORS (1).
-                let other = bounds.other_channels.ok_or(95)?;
-                if [20, 24].iter().any(|i| get(b, *i) != 0) || get(b, 28) != other {
-                    return Err(22);
-                }
-                let count = get(b, 32);
-                if count == 0 || count > u32::from(bounds.max_queues) {
-                    return Err(22);
-                }
-                let mut s = s;
-                s.channels = count as u16;
-                s.rss = crate::rss::RssConfig::standard(
-                    count as usize,
-                    usize::from(bounds.rss_indirection_len),
-                );
-                return driver.set_settings(s);
             }
             0x44 => {
                 b[4..].fill(0);
@@ -771,42 +785,74 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
             })
         }
         0x06 => {
-            // `ethtool_set_wol`: `get_wol` first; a mode outside
-            // `supported` is -EINVAL; unchanged options and password
-            // return 0 without calling the driver.
-            let current = driver.settings()?.wake;
+            // `ethtool_set_wol`: `get_wol` first (and only it); a mode
+            // outside `supported` is -EINVAL; options and password equal
+            // to the current ones return 0 without calling the driver.
+            let current = driver.wol()?;
             let wol = nic::WolInfo {
-                supported: driver.bounds().wake_modes,
+                supported: current.supported,
                 wolopts: get(b, 8),
                 sopass: b[12..18].try_into().unwrap(),
             };
             if wol.wolopts & !wol.supported != 0 {
                 return Err(22);
             }
-            if wol.wolopts == current && wol.sopass == [0; 6] {
+            if wol.wolopts == current.wolopts && wol.sopass == current.sopass {
                 return Ok(());
             }
             driver.set_wol(wol)
         }
         0x11 => {
-            // `ethtool_set_ringparam`: `get_ringparam`'s maxima (mini /
-            // jumbo maxima are 0) bound the request (-EINVAL).
-            driver.settings()?;
-            let bounds = driver.bounds();
+            // `ethtool_set_ringparam`: `get_ringparam`'s maxima (via
+            // `ethtool_ringparam_get_cfg`) bound the request (-EINVAL).
+            let max = driver.ringparam()?;
             let ring = nic::RingParam {
                 rx_pending: get(b, 20),
                 rx_mini_pending: get(b, 24),
                 rx_jumbo_pending: get(b, 28),
                 tx_pending: get(b, 32),
             };
-            if ring.rx_pending > bounds.rx_ring.max
-                || ring.rx_mini_pending != 0
-                || ring.rx_jumbo_pending != 0
-                || ring.tx_pending > bounds.tx_ring.max
+            if ring.rx_pending > max.rx_max_pending
+                || ring.rx_mini_pending > max.rx_mini_max_pending
+                || ring.rx_jumbo_pending > max.rx_jumbo_max_pending
+                || ring.tx_pending > max.tx_max_pending
             {
                 return Err(22);
             }
             driver.set_ringparam(ring)
+        }
+        0x3d => {
+            // `ethtool_set_channels`: `get_channels` (-EOPNOTSUPP
+            // without); unchanged counts return 0; counts above the
+            // maxima or no RX / TX channel are -EINVAL; then
+            // `ethtool_check_max_channel`; then `set_channels`.
+            let curr = driver.channels()?;
+            let ch = nic::Channels {
+                rx_count: get(b, 20),
+                tx_count: get(b, 24),
+                other_count: get(b, 28),
+                combined_count: get(b, 32),
+                ..curr
+            };
+            if ch.rx_count == curr.rx_count
+                && ch.tx_count == curr.tx_count
+                && ch.combined_count == curr.combined_count
+                && ch.other_count == curr.other_count
+            {
+                return Ok(());
+            }
+            if ch.rx_count > curr.max_rx
+                || ch.tx_count > curr.max_tx
+                || ch.combined_count > curr.max_combined
+                || ch.other_count > curr.max_other
+            {
+                return Err(22);
+            }
+            if ch.combined_count == 0 && (ch.rx_count == 0 || ch.tx_count == 0) {
+                return Err(22);
+            }
+            ethtool_check_max_channel(name, driver, &ch)?;
+            driver.set_channels(ch)
         }
         0x13 => driver.set_pauseparam(Pause {
             // `ethtool_set_pauseparam`: no core check.
@@ -915,6 +961,51 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
         }
         _ => Err(95),
     }
+}
+
+/// Linux `ethtool_check_max_channel`: the new RX count
+/// (`combined_count + rx_count`) must exceed every ring the user RSS
+/// table (`ethtool_get_max_rxfh_channel`, only while
+/// `netif_is_rxfh_configured`) and every ntuple rule
+/// (`ethtool_get_max_rxnfc_channel`: rules other than drop) points at,
+/// else -EINVAL. NARF has no RSS contexts or memory providers, so those
+/// maxima are 0.
+fn ethtool_check_max_channel(
+    name: &str,
+    driver: &dyn nic::NicControl,
+    ch: &nic::Channels,
+) -> nic::Result<()> {
+    let rx = u64::from(ch.combined_count) + u64::from(ch.rx_count);
+    let max_rxfh: u64 = if netif_is_rxfh_configured(name) {
+        match driver.settings() {
+            Ok(s) => s.rss.indirection.iter().copied().max().map_or(0, u64::from),
+            // `get_rxfh` failed: U32_MAX.
+            Err(_) => u64::from(u32::MAX),
+        }
+    } else {
+        0
+    };
+    if rx <= max_rxfh {
+        return Err(22);
+    }
+    // `ethtool_get_max_rxnfc_channel` errors (no rxnfc, no rules) are a
+    // maximum of 0.
+    let max_rxnfc = driver
+        .flow_rules()
+        .ok()
+        .filter(|rules| !rules.is_empty())
+        .map_or(0, |rules| {
+            rules
+                .iter()
+                .filter(|r| !r.drop)
+                .map(|r| u64::from(r.queue))
+                .max()
+                .unwrap_or(0)
+        });
+    if rx <= max_rxnfc {
+        return Err(22);
+    }
+    Ok(())
 }
 
 /// Linux `dev->ethtool->rss_indir_user_size` after a successful set of

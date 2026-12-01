@@ -203,6 +203,34 @@ pub struct RingParam {
     pub tx_pending: u32,
 }
 
+/// Linux `struct ethtool_ringparam` as `get_ringparam` fills it
+/// (GRINGPARAM; SRINGPARAM's maxima).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RingParamInfo {
+    pub rx_max_pending: u32,
+    pub rx_mini_max_pending: u32,
+    pub rx_jumbo_max_pending: u32,
+    pub tx_max_pending: u32,
+    pub rx_pending: u32,
+    pub rx_mini_pending: u32,
+    pub rx_jumbo_pending: u32,
+    pub tx_pending: u32,
+}
+
+/// Linux `struct ethtool_channels` (GCHANNELS `get_channels`, SCHANNELS
+/// `set_channels`; the maxima are ignored on a set).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Channels {
+    pub max_rx: u32,
+    pub max_tx: u32,
+    pub max_other: u32,
+    pub max_combined: u32,
+    pub rx_count: u32,
+    pub tx_count: u32,
+    pub other_count: u32,
+    pub combined_count: u32,
+}
+
 /// Linux `struct ethtool_keee` as `set_eee` gets it (ETHTOOL_SEEE
 /// through `eee_to_keee`: the legacy `advertised` word as the low
 /// link-mode bits).
@@ -1006,9 +1034,80 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
         }
         self.set_settings(s)
     }
+    /// Linux `ethtool_ops.get_wol` (GWOL, netlink WOL_GET, and the
+    /// current value SWOL compares against). Default: `supported` from
+    /// `bounds().wake_modes`, `wolopts` = `Settings::wake`, no `sopass`.
+    fn wol(&self) -> Result<WolInfo> {
+        Ok(WolInfo {
+            supported: self.bounds().wake_modes,
+            wolopts: self.settings()?.wake,
+            sopass: [0; 6],
+        })
+    }
+    /// Linux `ethtool_ops.get_ringparam` (GRINGPARAM, netlink RINGS_GET,
+    /// SRINGPARAM's maxima). Default: the `bounds()` ring maxima and
+    /// `Settings::{rx,tx}_entries`, no mini / jumbo rings.
+    fn ringparam(&self) -> Result<RingParamInfo> {
+        let s = self.settings()?;
+        let b = self.bounds();
+        Ok(RingParamInfo {
+            rx_max_pending: b.rx_ring.max,
+            tx_max_pending: b.tx_ring.max,
+            rx_pending: s.rx_entries,
+            tx_pending: s.tx_entries,
+            ..RingParamInfo::default()
+        })
+    }
+    /// Linux `ethtool_ops.get_pauseparam` (GPAUSEPARAM, netlink
+    /// PAUSE_GET). Default: `Settings::pause`.
+    fn pauseparam(&self) -> Result<Pause> {
+        Ok(self.settings()?.pause)
+    }
+    /// Linux `ethtool_ops.get_channels` (GCHANNELS, netlink CHANNELS_GET,
+    /// SCHANNELS' current value). Default (igc
+    /// `igc_ethtool_get_channels`): -EOPNOTSUPP without an
+    /// `other_channels` bound, else `max_combined` = `max_queues`,
+    /// `max_other` = `other_count` = the bound (`NON_Q_VECTORS`),
+    /// `combined_count` = `Settings::channels`.
+    fn channels(&self) -> Result<Channels> {
+        let b = self.bounds();
+        let other = b.other_channels.ok_or(95)?;
+        Ok(Channels {
+            max_other: other,
+            max_combined: u32::from(b.max_queues),
+            other_count: other,
+            combined_count: u32::from(self.settings()?.channels),
+            ..Channels::default()
+        })
+    }
+    /// Linux `ethtool_ops.set_channels`, after `ethtool_set_channels`'s
+    /// checks (unchanged counts return 0 without a call; counts above the
+    /// maxima, no RX or no TX channel, a count below the user RSS table
+    /// or an ntuple rule's ring are -EINVAL). Default
+    /// (`igc_ethtool_set_channels`): separate rx / tx vectors, an
+    /// `other_count` other than the bound, or a combined count of 0 /
+    /// above `max_queues` are -EINVAL; then `Settings::channels` with the
+    /// standard RSS table through `set_settings`.
+    fn set_channels(&self, ch: Channels) -> Result<()> {
+        let b = self.bounds();
+        let other = b.other_channels.ok_or(95)?;
+        if ch.combined_count == 0 || ch.rx_count != 0 || ch.tx_count != 0 {
+            return Err(22);
+        }
+        if ch.other_count != other || ch.combined_count > u32::from(b.max_queues) {
+            return Err(22);
+        }
+        let mut s = self.settings()?;
+        s.channels = ch.combined_count as u16;
+        s.rss = crate::rss::RssConfig::standard(
+            ch.combined_count as usize,
+            usize::from(b.rss_indirection_len),
+        );
+        self.set_settings(s)
+    }
     /// Linux `ethtool_ops.set_wol`, after `ethtool_set_wol`: -EINVAL for a
     /// mode outside `supported`, and no call at all when `wolopts` and
-    /// `sopass` are unchanged. Default: `Settings::wake` through
+    /// `sopass` equal `wol()`'s. Default: `Settings::wake` through
     /// `set_settings` (`sopass` is not modelled there).
     fn set_wol(&self, wol: WolInfo) -> Result<()> {
         let mut s = self.settings()?;
@@ -3791,4 +3890,223 @@ mod tests {
         "net/ethtool",
         smoke_ethtool_per_op_set_hooks_follow_linux_core
     );
+
+    /// A driver with its own `get_wol` / `get_ringparam` /
+    /// `get_pauseparam` / `get_channels` / `set_channels`; `settings()`
+    /// counts its calls (Atlantic's runs a firmware EEE read).
+    #[derive(Debug)]
+    struct GetOps {
+        settings_calls: core::sync::atomic::AtomicU32,
+        wol: IrqSafeSpinLock<WolInfo>,
+        channels: IrqSafeSpinLock<Channels>,
+        rules: IrqSafeSpinLock<Vec<FlowRule>>,
+        calls: IrqSafeSpinLock<Vec<&'static str>>,
+    }
+    impl crate::iface::DeviceControl for GetOps {
+        fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
+            Ok(())
+        }
+        fn nic(&self) -> Option<&dyn NicControl> {
+            Some(self)
+        }
+    }
+    impl NicControl for GetOps {
+        fn settings(&self) -> Result<Settings> {
+            self.settings_calls
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            Ok(Settings {
+                channels: self.channels.lock().combined_count as u16,
+                rss: crate::rss::RssConfig::standard(4, 128),
+                ..defaults()
+            })
+        }
+        fn wol(&self) -> Result<WolInfo> {
+            Ok(*self.wol.lock())
+        }
+        fn set_wol(&self, wol: WolInfo) -> Result<()> {
+            *self.wol.lock() = wol;
+            self.calls.lock().push("set_wol");
+            Ok(())
+        }
+        fn ringparam(&self) -> Result<RingParamInfo> {
+            Ok(RingParamInfo {
+                rx_max_pending: 4096,
+                tx_max_pending: 2048,
+                rx_pending: 512,
+                tx_pending: 256,
+                ..RingParamInfo::default()
+            })
+        }
+        fn set_ringparam(&self, _: RingParam) -> Result<()> {
+            self.calls.lock().push("set_ringparam");
+            Ok(())
+        }
+        fn pauseparam(&self) -> Result<Pause> {
+            Ok(Pause {
+                autoneg: false,
+                rx: true,
+                tx: false,
+            })
+        }
+        fn channels(&self) -> Result<Channels> {
+            Ok(*self.channels.lock())
+        }
+        fn set_channels(&self, ch: Channels) -> Result<()> {
+            *self.channels.lock() = ch;
+            self.calls.lock().push("set_channels");
+            Ok(())
+        }
+        fn set_rxfh(&self, _: &RxfhSet<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn flow_rules(&self) -> Result<Vec<FlowRule>> {
+            Ok(self.rules.lock().clone())
+        }
+    }
+    /// The gets and SWOL / SRINGPARAM / SCHANNELS as `net/ethtool/ioctl.c`:
+    /// GWOL / GRINGPARAM / GPAUSEPARAM / GCHANNELS call only their
+    /// `get_*` op; `ethtool_set_wol` compares against `get_wol`'s
+    /// wolopts *and* sopass; `ethtool_set_ringparam` bounds against
+    /// `get_ringparam`'s maxima (mini / jumbo included);
+    /// `ethtool_set_channels` returns 0 for unchanged counts, -EINVAL
+    /// above the maxima or without an RX / TX channel, and
+    /// `ethtool_check_max_channel` keeps the RX count above every ring an
+    /// ntuple rule or the user-configured RSS table uses.
+    fn smoke_ethtool_per_op_gets_and_set_channels() -> TestResult {
+        use core::sync::atomic::Ordering;
+        let name = Interface(crate::iface::register("get-op%d", [2, 9, 9, 9, 8, 5], send));
+        let m = Arc::new(GetOps {
+            settings_calls: core::sync::atomic::AtomicU32::new(0),
+            wol: IrqSafeSpinLock::new(WolInfo {
+                supported: 0x21,
+                wolopts: 0x20,
+                sopass: [1, 2, 3, 4, 5, 6],
+            }),
+            channels: IrqSafeSpinLock::new(Channels {
+                max_other: 1,
+                max_combined: 8,
+                other_count: 1,
+                combined_count: 4,
+                ..Channels::default()
+            }),
+            rules: IrqSafeSpinLock::new(Vec::new()),
+            calls: IrqSafeSpinLock::new(Vec::new()),
+        });
+        crate::iface::set_device_control(&name.0, m.clone());
+        let run = |b: &mut [u8]| crate::ethtool::execute(&name.0, b);
+        let take = || core::mem::take(&mut *m.calls.lock());
+        let mut gwol = alloc::vec![0u8; 20];
+        put(&mut gwol, 0, 0x05);
+        let mut gring = alloc::vec![0u8; 36];
+        put(&mut gring, 0, 0x10);
+        let mut gpause = alloc::vec![0u8; 16];
+        put(&mut gpause, 0, 0x12);
+        if run(&mut gwol).is_err()
+            || get(&gwol, 4) != 0x21
+            || get(&gwol, 8) != 0x20
+            || gwol[12..18] != [1, 2, 3, 4, 5, 6]
+            || run(&mut gring).is_err()
+            || [4, 8, 12, 16, 20, 24, 28, 32].map(|at| get(&gring, at))
+                != [4096, 0, 0, 2048, 512, 0, 0, 256]
+            || run(&mut gpause).is_err()
+            || [get(&gpause, 4), get(&gpause, 8), get(&gpause, 12)] != [0, 1, 0]
+        {
+            return TestResult::Fail("GWOL / GRINGPARAM / GPAUSEPARAM wrong");
+        }
+        // SWOL: same wolopts + sopass → no call; same wolopts with
+        // another sopass → a call; a mode outside supported → -EINVAL.
+        let mut swol = gwol.clone();
+        put(&mut swol, 0, 0x06);
+        let mut other_pass = swol.clone();
+        other_pass[12..18].fill(0);
+        let mut bad = swol.clone();
+        put(&mut bad, 8, 0x10);
+        if run(&mut swol).is_err()
+            || !take().is_empty()
+            || run(&mut other_pass).is_err()
+            || take() != ["set_wol"]
+            || run(&mut bad) != Err(22)
+        {
+            return TestResult::Fail("SWOL did not compare with get_wol");
+        }
+        // SRINGPARAM: get_ringparam's maxima, including the 0 mini /
+        // jumbo maxima.
+        let mut sring = gring.clone();
+        put(&mut sring, 0, 0x11);
+        let mut over = sring.clone();
+        put(&mut over, 32, 2049);
+        let mut mini = sring.clone();
+        put(&mut mini, 24, 1);
+        if run(&mut sring).is_err()
+            || take() != ["set_ringparam"]
+            || run(&mut over) != Err(22)
+            || run(&mut mini) != Err(22)
+            || !take().is_empty()
+        {
+            return TestResult::Fail("SRINGPARAM bounds not get_ringparam's");
+        }
+        if m.settings_calls.load(Ordering::Relaxed) != 0 {
+            return TestResult::Fail("a WoL / ring / pause op read the whole settings()");
+        }
+        // GCHANNELS, then SCHANNELS.
+        let mut gch = alloc::vec![0u8; 36];
+        put(&mut gch, 0, 0x3c);
+        if run(&mut gch).is_err()
+            || [12, 16, 28, 32].map(|at| get(&gch, at)) != [1, 8, 1, 4]
+        {
+            return TestResult::Fail("GCHANNELS not get_channels'");
+        }
+        let sch = |combined: u32, rx: u32, tx: u32| {
+            let mut b = gch.clone();
+            put(&mut b, 0, 0x3d);
+            put(&mut b, 20, rx);
+            put(&mut b, 24, tx);
+            put(&mut b, 32, combined);
+            b
+        };
+        if run(&mut sch(4, 0, 0)).is_err()
+            || !take().is_empty()
+            || run(&mut sch(9, 0, 0)) != Err(22)
+            || run(&mut sch(0, 0, 0)) != Err(22)
+            || run(&mut sch(4, 1, 0)) != Err(22)
+            || !take().is_empty()
+        {
+            return TestResult::Fail("SCHANNELS core checks wrong");
+        }
+        // An ntuple rule on ring 5 needs more than 5 RX channels; a drop
+        // rule does not count.
+        m.rules.lock().push(FlowRule {
+            location: 0,
+            queue: 5,
+            ..FlowRule::default()
+        });
+        m.rules.lock().push(FlowRule {
+            location: 1,
+            queue: 7,
+            drop: true,
+            ..FlowRule::default()
+        });
+        if run(&mut sch(5, 0, 0)) != Err(22)
+            || !take().is_empty()
+            || run(&mut sch(6, 0, 0)).is_err()
+            || take() != ["set_channels"]
+        {
+            return TestResult::Fail("SCHANNELS ignored the ntuple rules");
+        }
+        m.rules.lock().clear();
+        // A user RSS table using rings 0..=3 (`standard(4, 128)`) needs
+        // more than 3; the driver default table does not count.
+        if run(&mut sch(2, 0, 0)).is_err() || take() != ["set_channels"] {
+            return TestResult::Fail("SCHANNELS below a default RSS table refused");
+        }
+        crate::iface::with_features(&name.0, |e| e.rss_indir_user_size = 128).unwrap();
+        if run(&mut sch(3, 0, 0)) != Err(22)
+            || run(&mut sch(4, 0, 0)).is_err()
+            || take() != ["set_channels"]
+        {
+            return TestResult::Fail("SCHANNELS ignored the user RSS table");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ethtool", smoke_ethtool_per_op_gets_and_set_channels);
 }

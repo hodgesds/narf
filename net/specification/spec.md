@@ -173,7 +173,20 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   `check_eee`; SRXFH refuses an hfunc other than NO_CHANGE/TOP with
   -EOPNOTSUPP). Netlink LINKMODES / RINGS / CHANNELS / PAUSE / EEE / WOL
   sets that change nothing return without reaching the driver (`!mod` in
-  `ethnl_set_*`). SCHANNELS still commits through `set_settings`.
+  `ethnl_set_*`).
+- **Per-op gets**: `wol() -> WolInfo` (`get_wol`: GWOL, WOL_GET and the
+  SWOL comparison — wolopts *and* sopass, as `ethtool_set_wol`),
+  `ringparam() -> RingParamInfo` (`get_ringparam`: GRINGPARAM, RINGS_GET,
+  SRINGPARAM's maxima incl. mini / jumbo), `pauseparam() -> Pause`
+  (`get_pauseparam`), `channels() -> Channels` (`get_channels`). Defaults
+  derive them from `settings()` + `bounds()` (`channels()` -EOPNOTSUPP
+  without `other_channels`). **SCHANNELS** is `ethtool_set_channels`:
+  unchanged counts return 0, counts above the maxima or no RX / TX
+  channel -EINVAL, `ethtool_check_max_channel` (the RX count must exceed
+  the highest ring of the user-configured RSS table and of every
+  non-drop ntuple rule) -EINVAL, then `set_channels(Channels)` (default
+  `igc_ethtool_set_channels` over `set_settings`). Busy-queue checks
+  (`netdev_queue_busy` for AF_XDP) are not modelled.
 - **`bounds() -> SettingsBounds`**: max queues, rx/tx `RingBounds`
   (min/max/multiple, `clamp` = Linux `ALIGN(min(max(n,min),max),mult)`),
   coalesce max, RSS key and indirection lengths, link / forced-link modes,
