@@ -120,10 +120,31 @@ impl Line {
         name: &'static str,
         notify: Notify,
     ) -> Result<Self, Error> {
+        // SAFETY: forwarded.
+        unsafe { Self::bind_exclusive_polarity(gsi, true, name, notify) }
+    }
+
+    /// [`Self::bind_exclusive`] with the route's polarity from firmware (a
+    /// `_PRT` link device's `_CRS` can be active high). Level-triggered
+    /// only: an IOAPIC drops an edge that arrives while the pin is masked.
+    ///
+    /// # Safety
+    /// As [`Self::bind_exclusive`].
+    pub unsafe fn bind_exclusive_polarity(
+        gsi: u32,
+        active_low: bool,
+        name: &'static str,
+        notify: Notify,
+    ) -> Result<Self, Error> {
         #[cfg(target_arch = "x86_64")]
         {
             use narf_acpi::ioapic::{
-                gsi_route, route_gsi_to_vector, MASKED, POLARITY_LOW, TRIGGER_LEVEL,
+                gsi_route, route_gsi_to_vector, MASKED, POLARITY_HIGH, POLARITY_LOW, TRIGGER_LEVEL,
+            };
+            let polarity = if active_low {
+                POLARITY_LOW
+            } else {
+                POLARITY_HIGH
             };
             // SAFETY: caller-asserted live MADT/IOAPIC.
             let (_, _, low) = unsafe { gsi_route(gsi) }.ok_or(Error::Route)?;
@@ -145,7 +166,7 @@ impl Line {
             let target = unsafe { crate::current_cpu_target_id() } as u8;
             // SAFETY: fresh vector with its handler installed; route masked.
             if !unsafe {
-                route_gsi_to_vector(gsi, vector, target, POLARITY_LOW | TRIGGER_LEVEL | MASKED)
+                route_gsi_to_vector(gsi, vector, target, polarity | TRIGGER_LEVEL | MASKED)
             } {
                 dispatch::remove_handler(vector, name, cookie);
                 dispatch::synchronize_irq(vector);
@@ -160,7 +181,7 @@ impl Line {
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ = (gsi, name, notify);
+            let _ = (gsi, active_low, name, notify);
             Err(Error::Unsupported)
         }
     }
@@ -173,6 +194,23 @@ impl Line {
     /// The GIC is initialized, and the caller exclusively owns the device
     /// whose interrupt resolves to `intid` (a level-high SPI).
     pub unsafe fn bind_spi(intid: u32, name: &'static str, notify: Notify) -> Result<Self, Error> {
+        // SAFETY: forwarded.
+        unsafe { Self::bind_spi_trigger(intid, true, name, notify) }
+    }
+
+    /// [`Self::bind_spi`] for an SPI of either sense (`level` false: edge
+    /// rising, e.g. an `interrupt-map` entry with flags 1). A masked edge
+    /// SPI stays pending in the distributor and is delivered on unmask, so
+    /// the oneshot contract holds for both.
+    ///
+    /// # Safety
+    /// As [`Self::bind_spi`].
+    pub unsafe fn bind_spi_trigger(
+        intid: u32,
+        level: bool,
+        name: &'static str,
+        notify: Notify,
+    ) -> Result<Self, Error> {
         #[cfg(target_arch = "aarch64")]
         {
             use crate::aarch64::gic::{self, SpiTrigger, SPI_BASE};
@@ -189,10 +227,13 @@ impl Line {
                 vector,
                 wake: AtomicBool::new(false),
             });
+            let trigger = if level {
+                SpiTrigger::Level
+            } else {
+                SpiTrigger::Edge
+            };
             // configure_spi enables the line; mask before the handler exists.
-            if gic::configure_spi(intid, SpiTrigger::Level).is_err()
-                || gic::mask_spi(intid).is_err()
-            {
+            if gic::configure_spi(intid, trigger).is_err() || gic::mask_spi(intid).is_err() {
                 let _ = gic::mask_spi(intid);
                 let _ = crate::vector::free(vector);
                 return Err(Error::Route);
@@ -207,7 +248,7 @@ impl Line {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let _ = (intid, name, notify);
+            let _ = (intid, level, name, notify);
             Err(Error::Unsupported)
         }
     }

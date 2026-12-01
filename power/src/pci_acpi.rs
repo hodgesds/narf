@@ -297,5 +297,137 @@ impl PciPlatformWake for AcpiPciPlatform {
     }
 }
 
+// ── drivers/acpi/pci_irq.c ─────────────────────────────────────────
+
+/// The legacy interrupt a PCI pin is routed to (`acpi_pci_irq_enable`'s
+/// `gsi`, `triggering`, `polarity`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PciIrq {
+    pub gsi: u32,
+    /// `ACPI_LEVEL_SENSITIVE`.
+    pub level: bool,
+    /// `ACPI_ACTIVE_LOW`.
+    pub active_low: bool,
+}
+
+/// One `_PRT` row (`struct acpi_prt_entry`): slot, 0-based pin, and the
+/// source: a fixed GSI or a link device's path.
+struct PrtRow {
+    slot: u32,
+    pin: u8,
+    link: Option<String>,
+    index: u32,
+}
+
+/// `acpi_pci_irq_add_prt`'s rows of `owner._PRT` (absent or malformed:
+/// none).
+fn prt_rows(ns: &impl Namespace, owner: &str) -> Vec<PrtRow> {
+    let Ok(Some(Value::Package(rows))) = ns.object(&alloc::format!("{owner}._PRT")) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let Value::Package(f) = row else {
+                return None;
+            };
+            let [Value::Integer(address), Value::Integer(pin), source, Value::Integer(index)] =
+                f.as_slice()
+            else {
+                return None;
+            };
+            let link = match source {
+                Value::Integer(0) => None,
+                Value::String(path) => Some(path.clone()),
+                _ => return None,
+            };
+            Some(PrtRow {
+                slot: ((address >> 16) & 0xffff) as u32,
+                pin: u8::try_from(*pin).ok()?,
+                link,
+                index: u32::try_from(*index).ok()?,
+            })
+        })
+        .collect()
+}
+
+/// `acpi_pci_link_get_current` (`_CRS` of the link device): the current
+/// IRQ and its sense (`acpi_pci_link_check_current`). A link with no IRQ
+/// set up would need `acpi_pci_link_allocate` (`_PRS` + `_SRS`), which is
+/// not done here.
+fn link_irq(ns: &impl Namespace, link: &str) -> Option<PciIrq> {
+    let Ok(Some(Value::Buffer(crs))) = ns.object(&alloc::format!("{link}._CRS")) else {
+        return None;
+    };
+    let items = narf_aml::resource::decode_resource_template(&crs).ok()?;
+    items.into_iter().find_map(|item| match item {
+        narf_aml::resource::ResourceItem::Irq { mask, flags } if mask != 0 => Some(PciIrq {
+            gsi: mask.trailing_zeros(),
+            // Without the information byte: edge, active high.
+            level: flags.is_some_and(|f| f & 0x01 == 0),
+            active_low: flags.is_some_and(|f| f & 0x08 != 0),
+        }),
+        narf_aml::resource::ResourceItem::ExtendedIrq { flags, gsis } => {
+            gsis.first().filter(|g| **g != 0).map(|&gsi| PciIrq {
+                gsi,
+                level: flags & 0x02 == 0,
+                active_low: flags & 0x04 != 0,
+            })
+        }
+        _ => None,
+    })
+}
+
+/// `acpi_pci_irq_lookup(dev, pin)` + `acpi_pci_irq_enable`'s GSI for the
+/// function reached by `hops` (root-bus devfn first): the `_PRT` of the bus
+/// the function sits on (its upstream bridge's companion, the host bridge's
+/// for the root bus), else, swizzled (`pci_swizzle_interrupt_pin`) at each
+/// bridge, the parent bus's. A fixed entry is level / active-low; a link
+/// device's comes from its current `_CRS`.
+pub(crate) fn irq_lookup(
+    ns: &impl Namespace,
+    segment: u16,
+    root_bus: u8,
+    hops: &[u8],
+    pin: u8,
+) -> Option<PciIrq> {
+    if !(1..=4).contains(&pin) || hops.is_empty() {
+        return None;
+    }
+    let matched = pci_wake::match_namespace(ns, segment, root_bus, hops).ok()?;
+    let mut pin = pin - 1;
+    for k in (0..hops.len()).rev() {
+        let slot = hops[k] >> 3;
+        if let Some(owner) = matched.chain.get(k) {
+            let rows = prt_rows(ns, owner);
+            if let Some(row) = rows
+                .into_iter()
+                .find(|r| r.slot == u32::from(slot) && r.pin == pin)
+            {
+                return match row.link {
+                    None => Some(PciIrq {
+                        gsi: row.index,
+                        level: true,
+                        active_low: true,
+                    }),
+                    Some(link) => link_irq(ns, &link),
+                };
+            }
+        }
+        pin = (pin + slot) % 4;
+    }
+    None
+}
+
+/// `acpi_pci_irq_enable`'s lookup for a bound function's INTx `pin`
+/// (1..=4) over the machine's namespace.
+pub fn acpi_pci_irq_lookup(
+    endpoint: &Cap<BusDeviceCap, Write>,
+    device: BusDevice,
+    pin: u8,
+) -> Option<PciIrq> {
+    let (segment, root_bus, hops) = endpoint.invoke(Topology(&device)).ok()?.ok()?;
+    irq_lookup(&pci_wake::Aml, segment, root_bus, &hops, pin)
+}
+
 #[path = "pci_acpi_tests.rs"]
 mod tests;

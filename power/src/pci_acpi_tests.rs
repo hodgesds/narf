@@ -334,3 +334,90 @@ kernel_test_in!(
     "power/acpi",
     smoke_power_acpi_pci_d3cold_through_the_platform
 );
+
+/// `acpi_pci_irq_lookup`: the function's own bus `_PRT`, then the
+/// swizzled pin at each bridge (`pci_swizzle_interrupt_pin`), fixed GSIs
+/// (level, active low) and a link device's current `_CRS`.
+fn smoke_power_acpi_pci_irq_lookup_walks_bridges_and_links() -> TestResult {
+    use super::{irq_lookup, FwNamespace, PciIrq};
+    let prt = |rows: &[(u64, u64, Value, u64)]| {
+        pkg(&rows
+            .iter()
+            .map(|(a, p, s, i)| {
+                Value::Package(alloc::vec![
+                    Value::Integer(*a),
+                    Value::Integer(*p),
+                    s.clone(),
+                    Value::Integer(*i),
+                ])
+            })
+            .collect::<Vec<_>>())
+    };
+    let link = |p: &str| Value::String(p.into());
+    let model = Model::new(
+        &[
+            ("\\_SB.PCI0", Obj::Device),
+            (
+                "\\_SB.PCI0._HID",
+                Obj::Value(Value::String("PNP0A08".into())),
+            ),
+            (
+                "\\_SB.PCI0._PRT",
+                prt(&[
+                    (0x0001_ffff, 0, Value::Integer(0), 16),
+                    (0x001c_ffff, 1, link("\\_SB.LNKB"), 0),
+                ]),
+            ),
+            ("\\_SB.PCI0.RP01", Obj::Device),
+            ("\\_SB.PCI0.RP01._ADR", int(0x001c_0000)),
+            (
+                "\\_SB.PCI0.RP01._PRT",
+                prt(&[(0x0000_ffff, 0, Value::Integer(0), 40)]),
+            ),
+            ("\\_SB.LNKB", Obj::Device),
+            (
+                "\\_SB.LNKB._CRS",
+                // ExtendedInterrupt (ResourceConsumer, Level, ActiveHigh) {17}
+                Obj::Value(Value::Buffer(alloc::vec![
+                    0x89, 0x06, 0x00, 0x01, 0x01, 0x11, 0x00, 0x00, 0x00, 0x79, 0x00,
+                ])),
+            ),
+        ],
+        &[],
+    );
+    let ns = FwNamespace(model.as_ref());
+    let low = |gsi| {
+        Some(PciIrq {
+            gsi,
+            level: true,
+            active_low: true,
+        })
+    };
+    if irq_lookup(&ns, 0, 0, &[0x01 << 3], 1) != low(16) {
+        return TestResult::Fail("a root-bus slot must use the host bridge's _PRT");
+    }
+    if irq_lookup(&ns, 0, 0, &[0x1c << 3, 0], 1) != low(40) {
+        return TestResult::Fail("a function behind RP01 must use RP01's _PRT");
+    }
+    // INTB of 01:00.0 has no RP01 row: swizzled to RP01's INTB on the root
+    // bus, a link device with a level, active-high current IRQ 17.
+    if irq_lookup(&ns, 0, 0, &[0x1c << 3, 0], 2)
+        != Some(PciIrq {
+            gsi: 17,
+            level: true,
+            active_low: false,
+        })
+    {
+        return TestResult::Fail("the bridge swizzle or the link _CRS differs from Linux");
+    }
+    if irq_lookup(&ns, 0, 0, &[0x1c << 3, 0], 3).is_some()
+        || irq_lookup(&ns, 0, 0, &[0x08], 5).is_some()
+    {
+        return TestResult::Fail("an unrouted pin must not resolve");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/acpi",
+    smoke_power_acpi_pci_irq_lookup_walks_bridges_and_links
+);

@@ -1455,6 +1455,10 @@ impl AcpiPm {
 }
 pub unsafe fn acpi_power_off(slp_typ_a: u8, slp_typ_b: u8);   // x86_64
 pub fn acpi_target_system_state() -> u8;
+// narf_power::pci_acpi — drivers/acpi/pci_irq.c
+pub struct PciIrq { pub gsi: u32, pub level: bool, pub active_low: bool }
+pub fn acpi_pci_irq_lookup(endpoint: &Cap<BusDeviceCap, Write>, device: BusDevice,
+                           pin: u8) -> Option<PciIrq>;   // _PRT walk + link _CRS
 pub fn acpi_pm_start(state: u8);  pub fn acpi_pm_end();
 pub struct AcpiPmTransition;          // begin(state) .. Drop = acpi_pm_end
 pub struct PciDevPm;                    // struct pci_dev's PM fields

@@ -277,6 +277,22 @@ property table, own pending table) and maps collection `cpu` to it (MAPC,
 INVALL, SYNC). There is no `/proc/irq` directory to drive it from user
 space.
 
+`of_irq::pci_intx(blob, domain, bus, devfn, pin) -> Option<OfIrq>` is
+Linux `of_irq_parse_pci` + `of_irq_parse_raw` for a root-bus function (the
+caller swizzles a function behind bridges to its root port): the host
+bridge's `interrupt-map` is entered with `<bus << 16 | devfn << 8, 0, 0>` and
+`<pin>` under `interrupt-map-mask`, and every further nexus (a node with
+`#interrupt-cells` and `interrupt-map` but no `interrupt-controller`; its
+`#address-cells` defaulting to 2, a parent's to 0) is followed, at most 8
+hops, to the controller; `OfIrq { controller, args, count }`.
+`of_irq::is_gic(blob, phandle)` checks the controller's compatible,
+`of_irq::gic_spi(&OfIrq) -> Option<(intid, level)>` decodes a GIC SPI
+specifier (flags 1 edge, 4 level). `oneshot::Line::bind_spi_trigger(intid,
+level, ..)` binds an edge or level SPI (a masked edge SPI stays pending);
+`oneshot::Line::bind_exclusive_polarity(gsi, active_low, ..)` binds a level
+IOAPIC GSI with the firmware's polarity (`bind_spi` / `bind_exclusive` keep
+level / active-low).
+
 SPI contract (aarch64). `configure_spi` disables the INTID, clears its
 pending state, sets priority 0xA0, programs `GICD_ICFGR` (edge/level),
 routes it to the calling CPU and enables it; INTIDs outside
