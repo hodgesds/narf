@@ -535,6 +535,7 @@ fn smoke_rps_channel_change_releases_queues() -> TestResult {
             return TestResult::Fail("could not install the device control");
         }
         if rps::real_num_rx_queues(IFACE) != 4 {
+            iface::unregister(IFACE);
             return TestResult::Fail("real_num_rx_queues does not follow the driver's channels");
         }
         let mask = alloc::format!("{:x}", 1u64 << me);
@@ -546,12 +547,15 @@ fn smoke_rps_channel_change_releases_queues() -> TestResult {
         cmd[0..4].copy_from_slice(&0x3du32.to_ne_bytes());
         cmd[32..36].copy_from_slice(&2u32.to_ne_bytes());
         let r = crate::ethtool::execute(IFACE, &mut cmd);
+        // Read through the driver before the device goes: once unregistered
+        // it has no `DeviceControl`, and `real_num_rx_queues` falls back to 1.
+        let queues = rps::real_num_rx_queues(IFACE);
         let gone =
             rps::show_rps_map(ifindex, 3) == pb(0) && rps::show_rps_flow_cnt(ifindex, 3) == "0\n";
         let kept = rps::show_rps_map(ifindex, 0) == pb(1 << me);
         // A fresh registration for the next smoke (`rps::remove_device`).
         iface::unregister(IFACE);
-        if r.is_err() || rps::real_num_rx_queues(IFACE) != 2 {
+        if r.is_err() || queues != 2 {
             return TestResult::Fail("ETHTOOL_SCHANNELS did not reach the driver");
         }
         if !gone || !kept {
