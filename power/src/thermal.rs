@@ -206,6 +206,23 @@ pub fn register_cooling_device(
     Ok(())
 }
 
+/// Linux `thermal_cooling_device_unregister`: drop `dev` (the same
+/// `Arc` that was registered) from the cooling registry, so a device
+/// whose driver went away is no longer driven. `Ok(false)` when it was
+/// not registered.
+pub fn unregister_cooling_device(
+    cap: &Cap<Thermal, Grant>,
+    dev: &alloc::sync::Arc<dyn CoolingDevice>,
+) -> Result<bool, ThermalError> {
+    cap.invoke(NoopOp)?;
+    let mut r = REG.lock();
+    let reg = r.as_mut().ok_or(ThermalError::NotInitialised)?;
+    let before = reg.cooling_devices.len();
+    reg.cooling_devices
+        .retain(|d| !alloc::sync::Arc::ptr_eq(d, dev));
+    Ok(reg.cooling_devices.len() != before)
+}
+
 /// Set cooling level for all registered devices.
 pub fn set_cooling_level(level: u8) -> Result<(), ThermalError> {
     let mut r = REG.lock();

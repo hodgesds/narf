@@ -79,8 +79,10 @@ pub fn register_device(dev: Arc<dyn crate::HwmonDevice + Send + Sync>) -> HwmonI
     // Pairs with `mark_bridge_ready`: either the bridge's snapshot
     // includes this device or this call sees the flag.
     if BRIDGE_READY.load(Ordering::SeqCst) {
-        crate::sysfs_bridge::publish_device(id, dev);
+        crate::sysfs_bridge::publish_device(id, dev.clone());
     }
+    // The thermal hand-off for devices registered after Stage::Late.
+    crate::cooling::device_registered(id, &dev);
     id
 }
 
@@ -98,8 +100,9 @@ pub fn hwmon_device_register_with_info(
 }
 
 /// Linux `hwmon_device_unregister`: drop the device and the snapshot
-/// registered with it, remove `/sys/class/hwmon/hwmon<id>` if the bridge
-/// published it, and free the id. `false` for an unknown id.
+/// registered with it, unregister its fans from the thermal governor,
+/// remove `/sys/class/hwmon/hwmon<id>` (with its KOBJ_REMOVE uevent) if
+/// the bridge published it, and free the id. `false` for an unknown id.
 pub fn unregister_device(id: HwmonId) -> bool {
     let removed = {
         let mut g = DEVICE_REGISTRY.lock();
@@ -111,6 +114,7 @@ pub fn unregister_device(id: HwmonId) -> bool {
         return false;
     }
     REGISTRY.lock().retain(|(i, _)| *i != Some(id));
+    crate::cooling::device_unregistered(id);
     if BRIDGE_READY.load(Ordering::SeqCst) {
         crate::sysfs_bridge::unpublish_device(id);
     }
@@ -173,4 +177,5 @@ pub fn __reset_devices_for_test() {
     REGISTRY.lock().clear();
     DEVICE_REGISTRY.lock().clear();
     BRIDGE_READY.store(false, Ordering::SeqCst);
+    crate::cooling::reset();
 }

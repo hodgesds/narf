@@ -69,7 +69,10 @@
 //!
 //! The bridge runs once at Stage::Late; a device registered after it
 //! (a PCI function probed later, a hot-plugged NIC) gets its node at
-//! registration, and `registry::unregister_device` removes it.
+//! registration, and `registry::unregister_device` removes it. Each
+//! node announces itself like Linux `device_add` / `device_del`: a
+//! KOBJ_ADD uevent once its attributes exist, a KOBJ_REMOVE before it
+//! goes (`SUBSYSTEM=hwmon`, `DEVPATH=/class/hwmon/hwmon<N>`).
 //!
 //! Within each device, labels are numbered starting at 1:
 //! - temperature labels → `temp1_*`, `temp2_*`, ...
@@ -93,7 +96,9 @@ use alloc::sync::Arc;
 
 use narf_filesystem::sysfs::{
     class_device_register, class_register, kobject_add_attr, kobject_add_writable_attr,
+    kobject_emit_uevent,
 };
+use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
 
 use crate::registry::HwmonId;
@@ -200,12 +205,16 @@ pub(crate) fn publish_device(id: HwmonId, dev: Arc<dyn HwmonDevice + Send + Sync
     populate_one_device(class_register("hwmon"), id.0 as usize, dev);
 }
 
-/// Linux `hwmon_device_unregister` → `device_unregister`: remove the
-/// `hwmon<id>` node (its attribute closures, and with them the device
-/// references they hold, go with it).
+/// Linux `hwmon_device_unregister` → `device_unregister` → `device_del`:
+/// the KOBJ_REMOVE uevent, then the `hwmon<id>` node goes (its attribute
+/// closures, and with them the device references they hold, go with it).
 pub(crate) fn unpublish_device(id: HwmonId) {
     let class_hwmon = class_register("hwmon");
-    class_hwmon.remove_child(&format!("hwmon{}", id.0));
+    let name = format!("hwmon{}", id.0);
+    if let Some(kobj) = class_hwmon.get_child(&name) {
+        kobject_emit_uevent(&kobj, UeventAction::Remove);
+    }
+    class_hwmon.remove_child(&name);
 }
 
 /// Build `/sys/class/hwmon/hwmon<idx>/` for a single device.
@@ -262,6 +271,11 @@ fn populate_one_device(
             }
         }
     }
+
+    // Linux `device_add`: the attribute groups exist before the
+    // KOBJ_ADD uevent (`ACTION=add`, `DEVPATH=/class/hwmon/hwmon<N>`,
+    // `SUBSYSTEM=hwmon`), so a udev rule reading `name` sees it.
+    kobject_emit_uevent(&kobj, UeventAction::Add);
 }
 
 // ── Per-sensor attribute builders ─────────────────────────────────────

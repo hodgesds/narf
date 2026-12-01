@@ -11,18 +11,38 @@
 //! here at `Stage::Late` (after all driver probes, alongside the
 //! sysfs bridge population). The userspace path to the same drivers
 //! is the writable `pwm<n>` sysfs attribute (see `sysfs_bridge`).
+//!
+//! A device registered after that initcall (a PCI function probed or
+//! hot-plugged later, Linux `hwmon_device_register_with_info` at any
+//! time) has its fans handed over at registration, and
+//! `registry::unregister_device` takes them back
+//! (`thermal_cooling_device_unregister`), so the governor never drives
+//! a removed device.
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, Ordering};
 
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_console::Writer;
 use narf_power::bootstrap_thermal_authority;
-use narf_power::thermal::{register_cooling_device, CoolingDevice};
+use narf_power::thermal::{register_cooling_device, unregister_cooling_device, CoolingDevice};
 
+use crate::registry::HwmonId;
 use crate::HwmonDevice;
+
+/// `register_hwmon_cooling_devices` has run: later registrations hand
+/// their fans over themselves.
+static COOLING_READY: AtomicBool = AtomicBool::new(false);
+
+/// The cooling devices handed over per hwmon device, for
+/// `thermal_cooling_device_unregister` when it goes away.
+static HANDED: IrqSafeSpinLock<Vec<(HwmonId, Vec<Arc<dyn CoolingDevice>>)>> =
+    IrqSafeSpinLock::new(Vec::new());
 
 /// A [`CoolingDevice`] backed by one controllable hwmon fan channel.
 ///
@@ -69,31 +89,80 @@ impl CoolingDevice for HwmonCoolingDevice {
 /// swallowed — the #907 rule the platform fan driver follows), and
 /// the final count is reported either way.
 pub fn register_hwmon_cooling_devices() {
-    let cap = bootstrap_thermal_authority();
+    // Pairs with `device_registered`: a device registered from here on
+    // either is in the snapshot below or sees the flag (or both; the
+    // per-id bookkeeping makes the hand-over idempotent).
+    COOLING_READY.store(true, Ordering::SeqCst);
     let mut registered: u32 = 0;
-    for dev in crate::registry::devices() {
-        for label in dev.list_labels() {
-            if !dev.supports_fan_control(label) {
-                continue;
-            }
-            let cooling = Arc::new(HwmonCoolingDevice::new(dev.clone(), label));
-            match register_cooling_device(&cap, cooling) {
-                Ok(()) => registered += 1,
-                Err(e) => {
-                    let _ = writeln!(
-                        Writer,
-                        "  hwmon: cooling registration failed for {}/{}: {:?}",
-                        dev.name(),
-                        label,
-                        e
-                    );
-                }
-            }
-        }
+    for (id, dev) in crate::registry::devices_with_ids() {
+        registered += hand_over(id, &dev);
     }
     let _ = writeln!(
         Writer,
         "  hwmon: {} fan channel(s) registered as thermal cooling devices",
         registered
     );
+}
+
+/// Register every controllable fan channel of `dev` (once per id) and
+/// remember them for [`device_unregistered`]. Returns the count.
+fn hand_over(id: HwmonId, dev: &Arc<dyn HwmonDevice + Send + Sync>) -> u32 {
+    if HANDED.lock().iter().any(|(i, _)| *i == id) {
+        return 0;
+    }
+    let cap = bootstrap_thermal_authority();
+    let mut handed: Vec<Arc<dyn CoolingDevice>> = Vec::new();
+    for label in dev.list_labels() {
+        if !dev.supports_fan_control(label) {
+            continue;
+        }
+        let cooling: Arc<dyn CoolingDevice> =
+            Arc::new(HwmonCoolingDevice::new(dev.clone(), label));
+        match register_cooling_device(&cap, cooling.clone()) {
+            Ok(()) => handed.push(cooling),
+            Err(e) => {
+                let _ = writeln!(
+                    Writer,
+                    "  hwmon: cooling registration failed for {}/{}: {:?}",
+                    dev.name(),
+                    label,
+                    e
+                );
+            }
+        }
+    }
+    let n = handed.len() as u32;
+    HANDED.lock().push((id, handed));
+    n
+}
+
+/// A device registered after [`register_hwmon_cooling_devices`] ran
+/// (`registry::register_device`): hand its fans to the governor now.
+pub(crate) fn device_registered(id: HwmonId, dev: &Arc<dyn HwmonDevice + Send + Sync>) {
+    if COOLING_READY.load(Ordering::SeqCst) {
+        hand_over(id, dev);
+    }
+}
+
+/// `registry::unregister_device`: unregister the device's cooling
+/// devices (Linux `thermal_cooling_device_unregister`), so the governor
+/// stops driving a removed device and drops its references.
+pub(crate) fn device_unregistered(id: HwmonId) {
+    let handed = {
+        let mut g = HANDED.lock();
+        match g.iter().position(|(i, _)| *i == id) {
+            Some(at) => g.swap_remove(at).1,
+            None => return,
+        }
+    };
+    let cap = bootstrap_thermal_authority();
+    for cooling in handed {
+        let _ = unregister_cooling_device(&cap, &cooling);
+    }
+}
+
+/// Forget the hand-over state (`registry::__reset_devices_for_test`).
+pub(crate) fn reset() {
+    COOLING_READY.store(false, Ordering::SeqCst);
+    HANDED.lock().clear();
 }

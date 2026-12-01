@@ -1170,6 +1170,10 @@ pub fn register_zone(cap: &Cap<Thermal, Grant>, name: &str,
     -> Result<u32, ThermalError>;
 pub fn register_cooling_device(cap: &Cap<Thermal, Grant>,
     dev: Arc<dyn CoolingDevice>) -> Result<(), ThermalError>;
+pub fn unregister_cooling_device(cap: &Cap<Thermal, Grant>,
+    dev: &Arc<dyn CoolingDevice>) -> Result<bool, ThermalError>;
+    // Linux thermal_cooling_device_unregister: the same Arc leaves the
+    // registry (a hot-removed hwmon fan); Ok(false) if absent.
 pub fn record_temp(zone: u32, milli_c: i32)
     -> Result<ThermalState, ThermalError>;
 pub fn set_cooling_level(level: u8) -> Result<(), ThermalError>;

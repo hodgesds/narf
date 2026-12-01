@@ -538,8 +538,17 @@ the node is removed, the id is free for the next registration; `false` for
 an unknown id. A driver whose Linux counterpart uses
 `devm_hwmon_device_register_with_info` calls it from its remove path.
 `devices()` keeps registration order; `devices_with_ids()` pairs each with
-its id. Not modelled: hwmon class uevents, and the Stage::Late thermal
-cooling hand-off (`cooling`) for fans registered after it.
+its id. Each published node emits Linux's `device_add` / `device_del`
+uevents: KOBJ_ADD once its attributes exist (bridge population or late
+registration), KOBJ_REMOVE before `unregister_device` removes it
+(`SUBSYSTEM=hwmon`, `DEVPATH=/class/hwmon/hwmon<N>`). The thermal hand-off
+(`cooling::register_hwmon_cooling_devices`, Stage::Late) registers every
+controllable fan as a `narf_power::thermal::CoolingDevice`; a device
+registered after it hands its fans over at registration, and
+`unregister_device` takes them back (`unregister_cooling_device`, Linux
+`thermal_cooling_device_unregister`). Not modelled: `hwmon_notify_event`
+(KOBJ_CHANGE `NAME=<attr>`) and the OF thermal zones of
+`hwmon_thermal_register_sensors`.
 
 ## 4. ABI versioning
 
