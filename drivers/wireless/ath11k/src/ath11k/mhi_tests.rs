@@ -2968,9 +2968,22 @@ fn smoke_mhi_entropy_failure_precedes_image_and_rddm_publication() -> TestResult
             h.set_firmware(firmware(FW_LEN, false));
             run(h.sync_power_up())
         });
+        // The RDDM sample fails mhi_prepare_for_power_up itself (-EIO). The
+        // BHI / BHIe samples fail the download inside mhi_sync_power_up,
+        // which returns -ETIMEDOUT for any end other than mission mode
+        // (pm.c:1291); the download's own -EIO stays in `failure`.
+        let errno = if failed_sample == 1 {
+            errno::EIO
+        } else {
+            errno::ETIMEDOUT
+        };
         check!(
-            matches!(result, Err(error) if error.step == step::ENTROPY && error.errno == errno::EIO),
+            matches!(result, Err(error) if error.step == step::ENTROPY && error.errno == errno),
             "MHI propagates unavailable RDDM/BHI/BHIe sequence entropy"
+        );
+        check!(
+            matches!(h.failure, Some(f) if f.step == step::ENTROPY && f.errno == errno::EIO),
+            "the entropy failure itself is -EIO"
         );
         let writes = h.bus.writes();
         // Preparing RDDM first clears the whole RX register aperture. Zero
