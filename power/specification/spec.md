@@ -1432,7 +1432,10 @@ impl AcpiPciPlatform {
 }
 // narf_power::acpi_device_pm — drivers/acpi/{power,device_pm,wakeup,scan,sleep}.c
 pub trait AcpiFirmware: Send + Sync { devices, exists, evaluate, execute, power_resource,
-    setup_gpe_for_wake, enable_gpe, disable_gpe, set_gpe_wake_mask, disable_all_gpes }
+    setup_gpe_for_wake, setup_block_gpe_for_wake /* default false */, enable_gpe,
+    disable_gpe, set_gpe_wake_mask, disable_all_gpes }
+pub struct DeviceWakeup { valid, gpe_device: Option<String>, gpe, sleep_state,
+    resources, prepare_count, enable_count }
 pub struct Firmware;                    // strict AML + narf_acpi::gpe_wake
 pub struct AcpiPm;                      // struct acpi_device PM state + power resources
 impl AcpiPm {
@@ -1532,7 +1535,11 @@ companion can wake wakeup-capable and disables its wakeup. `AcpiPm` scans a
 namespace device on first use (`_PS0`/`_PR0` power manageable, `_PRx`/`_PSx`
 states, D3cold when `_PR0` and `_PR3` are populated, `_PRW` GPE / sleep
 state / reference-counted power resources sorted by resource order, then
-`_DSW(0,0,0)`) and initializes its power state as `acpi_bus_attach` does.
+`_DSW(0,0,0)`) and initializes its power state as `acpi_bus_attach` does. A
+`_PRW` whose first element is `{GPE block device, index}` is extracted with
+`gpe_device` set, but `setup_block_gpe_for_wake` fails (Linux 7.4 installs no
+ACPI0006 block: `acpi_install_gpe_block` has no caller), so the device is not
+wake-capable and no FADT GPE of that number is touched.
 `acpi_target_system_state()` is S3 while `suspend` runs its device phases
 (x86_64, `acpi_suspend_begin` … `acpi_pm_end`), S4 during a platform-mode
 hibernation's freeze/snapshot/thaw and again for its poweroff phase

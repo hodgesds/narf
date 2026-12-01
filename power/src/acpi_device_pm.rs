@@ -18,9 +18,12 @@
 //!
 //! Return values are Linux's: 0 or a negative errno.
 //!
-//! Not modelled: GPE block devices (a `_PRW` whose first element is a
-//! package names a GPE device; only FADT GPE0/GPE1 numbers are accepted, so
-//! such a device cannot wake), power-resource dependents (`pm_request_resume`
+//! A `_PRW` whose first element is a package names a GPE block device
+//! (`wakeup.gpe_device`); as in Linux 7.4, where `acpi_install_gpe_block`
+//! has no caller, no ACPI0006 block is ever installed, so ACPICA's
+//! `acpi_ev_get_gpe_event_info` finds none and such a device is not
+//! wake-capable (its `_PRW` resources and `_DSW` are still handled). Not
+//! modelled: power-resource dependents (`pm_request_resume`
 //! of other users when a shared resource turns on), `_IRC` / `_DSC`, PM QoS
 //! `NO_POWER_OFF`, wake IRQs (`dev->power.wakeirq`) and
 //! `acpi_turn_off_unused_power_resources`. The ACPI device's own
@@ -87,6 +90,14 @@ pub trait AcpiFirmware: Send + Sync {
     fn power_resource(&self, path: &str) -> Option<(u8, u16)>;
     /// `acpi_setup_gpe_for_wake`: whether the GPE exists.
     fn setup_gpe_for_wake(&self, gpe: u32) -> bool;
+    /// `acpi_setup_gpe_for_wake(dev, gpe_device, gpe)` for a GPE of a GPE
+    /// block device. ACPICA looks up the block attached to `gpe_device`
+    /// (`acpi_ev_get_gpe_event_info`); only `acpi_install_gpe_block`
+    /// attaches one and Linux has no caller of it, so the default is
+    /// `AE_BAD_PARAMETER` (false).
+    fn setup_block_gpe_for_wake(&self, _gpe_device: &str, _gpe: u32) -> bool {
+        false
+    }
     /// `acpi_enable_gpe` (one runtime reference).
     fn enable_gpe(&self, gpe: u32) -> bool;
     /// `acpi_disable_gpe`.
@@ -159,6 +170,9 @@ struct PowerState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceWakeup {
     pub valid: bool,
+    /// `gpe_device`: the GPE block device a package `_PRW` names (`None`:
+    /// the FADT GPE blocks).
+    pub gpe_device: Option<String>,
     pub gpe: u32,
     pub sleep_state: u8,
     pub resources: Vec<String>,
@@ -450,7 +464,10 @@ impl AcpiPm {
         if wakeup.sleep_state == ACPI_STATE_S5 && self.is_button(dev) {
             wakeup.sleep_state = ACPI_STATE_S4;
         }
-        wakeup.valid = self.fw.setup_gpe_for_wake(wakeup.gpe);
+        wakeup.valid = match wakeup.gpe_device.as_deref() {
+            None => self.fw.setup_gpe_for_wake(wakeup.gpe),
+            Some(block) => self.fw.setup_block_gpe_for_wake(block, wakeup.gpe),
+        };
         wakeup.prepare_count = 0;
         dev.state.lock().wakeup = Some(wakeup);
         let _ = self.acpi_device_sleep_wake(dev, 0, 0, 0);
@@ -476,9 +493,21 @@ impl AcpiPm {
         if items.len() < 2 {
             return None;
         }
-        // A package names a GPE block device: not supported here.
-        let Value::Integer(gpe) = items[0] else {
-            return None;
+        // A package names a GPE block device and the GPE index in it
+        // (`<reference, integer>`, at least two elements); an integer is a
+        // GPE of the FADT blocks.
+        let (gpe_device, gpe) = match &items[0] {
+            Value::Package(block) => {
+                if block.len() < 2 {
+                    return None;
+                }
+                let (Value::String(device), Value::Integer(gpe)) = (&block[0], &block[1]) else {
+                    return None;
+                };
+                (Some(device.clone()), *gpe as u32)
+            }
+            Value::Integer(gpe) => (None, *gpe as u32),
+            _ => return None,
         };
         let Value::Integer(sleep_state) = items[1] else {
             return None;
@@ -486,7 +515,8 @@ impl AcpiPm {
         let resources = self.acpi_extract_power_resources(&items, 2).ok()?;
         let mut wakeup = DeviceWakeup {
             valid: false,
-            gpe: u32::try_from(gpe).ok()?,
+            gpe_device,
+            gpe,
             sleep_state: u8::try_from(sleep_state).unwrap_or(u8::MAX),
             resources,
             prepare_count: 0,
@@ -1176,7 +1206,12 @@ impl AcpiPm {
             let _ = self.acpi_disable_wakeup_device_power(dev);
         }
         let error = self.acpi_enable_wakeup_device_power(dev, target_state);
-        let Some(gpe) = dev.wakeup().map(|w| w.gpe) else {
+        // A GPE block device's GPE is never installed (see the module doc).
+        let Some(gpe) = dev
+            .wakeup()
+            .filter(|w| w.gpe_device.is_none())
+            .map(|w| w.gpe)
+        else {
             return error;
         };
         if error != 0 {
@@ -1237,7 +1272,10 @@ impl AcpiPm {
             .into_iter()
             .filter_map(|d| {
                 let w = d.wakeup()?;
-                (w.valid && sleep_state <= w.sleep_state && w.prepare_count > 0)
+                (w.valid
+                    && w.gpe_device.is_none()
+                    && sleep_state <= w.sleep_state
+                    && w.prepare_count > 0)
                     .then_some((d, w.gpe))
             })
             .collect()

@@ -462,3 +462,87 @@ kernel_test_in!(
     "power/acpi",
     smoke_power_acpi_power_off_prepare_sets_wake_mask_then_disables_gpes
 );
+
+/// A `_PRW` whose first element is `{GPE block device, index}`
+/// (`acpi_bus_extract_wakeup_device_power_package`): the wakeup is
+/// extracted (block device, index, sleep state, resources — the on but
+/// unreferenced resource is turned off by `acpi_power_wakeup_list_init`)
+/// and `_DSW(0, 0, 0)` runs, but `acpi_setup_gpe_for_wake` finds no block
+/// installed on the device (`acpi_ev_get_gpe_event_info`), so the device
+/// cannot wake and nothing reaches the FADT GPE of the same number.
+fn smoke_power_acpi_prw_gpe_block_device_is_not_wake_capable() -> TestResult {
+    let model = Model::new(
+        &[
+            (RP, Obj::Device),
+            (
+                "\\_SB.PCI0.RP01._PRW",
+                pkg(&[
+                    Value::Package(alloc::vec![path("\\_SB.GPE1"), Value::Integer(5)]),
+                    Value::Integer(3),
+                    path("\\_SB.PR01"),
+                ]),
+            ),
+            ("\\_SB.PCI0.RP01._DSW", Obj::Method),
+            ("\\_SB.PR01._STA", int(1)),
+            ("\\_SB.PR01._ON", Obj::Method),
+            ("\\_SB.PR01._OFF", Obj::Method),
+        ],
+        &[("\\_SB.PR01", 3, 0)],
+    );
+    let pm = AcpiPm::new(model.clone());
+    let Some(dev) = pm.device(RP) else {
+        return TestResult::Fail("device lookup failed");
+    };
+    if model.taken()
+        != [
+            exec("\\_SB.PR01._OFF", &[]),
+            exec("\\_SB.PCI0.RP01._DSW", &[0, 0, 0]),
+        ]
+    {
+        return TestResult::Fail("a block-device _PRW still inits resources and runs _DSW");
+    }
+    let Some(w) = dev.wakeup() else {
+        return TestResult::Fail("a block-device _PRW must be extracted");
+    };
+    if w.valid
+        || w.gpe_device.as_deref() != Some("\\_SB.GPE1")
+        || w.gpe != 5
+        || w.sleep_state != 3
+        || w.resources != ["\\_SB.PR01"]
+        || dev.can_wakeup()
+    {
+        return TestResult::Fail("block-device _PRW extraction differs from Linux");
+    }
+    let _target = Target;
+    acpi_pm_start(ACPI_STATE_S3);
+    if pm.acpi_pm_set_device_wakeup(Some(&dev), true) != -22 || !model.taken().is_empty() {
+        return TestResult::Fail("a device that cannot wake refuses wakeup (-EINVAL)");
+    }
+    pm.acpi_enable_wakeup_devices(ACPI_STATE_S3);
+    if !model.taken().is_empty() {
+        return TestResult::Fail("no wake mask for a GPE block device's GPE");
+    }
+    // A malformed block reference is not extracted at all.
+    let bad = Model::new(
+        &[
+            (RP, Obj::Device),
+            (
+                "\\_SB.PCI0.RP01._PRW",
+                pkg(&[
+                    Value::Package(alloc::vec![path("\\_SB.GPE1")]),
+                    Value::Integer(3),
+                ]),
+            ),
+        ],
+        &[],
+    );
+    let pm = AcpiPm::new(bad);
+    if pm.device(RP).and_then(|d| d.wakeup()).is_some() {
+        return TestResult::Fail("a one-element GPE block package is invalid");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/acpi",
+    smoke_power_acpi_prw_gpe_block_device_is_not_wake_capable
+);
