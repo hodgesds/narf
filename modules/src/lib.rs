@@ -47,6 +47,7 @@ pub mod kabi;
 pub mod kabi_ctl;
 pub mod kabi_net;
 pub mod kabi_platform;
+pub mod kabi_ptp;
 pub mod lifecycle;
 pub mod loader;
 pub mod manifest;
@@ -258,6 +259,7 @@ fn module_context_retired(owner: u64, token: u64) {
     usb_wifi::retire_token(owner, token);
     kabi_net::retire_token(owner, token);
     kabi_ctl::retire_token(owner, token);
+    kabi_ptp::retire_token(owner, token);
 }
 
 /// Per-name registry of loaded modules. Acts as the single source

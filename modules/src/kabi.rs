@@ -3094,6 +3094,88 @@ kernel_abi! {
         crate::kabi_ctl::intx_release(owner, dev)
     }
 
+    // ── PTP hardware clock (aqc1xx.ko) ─────────────────────────────────
+    //
+    // Additive. See `kabi_ptp.rs`.
+
+    /// `ptp_clock_register`: a PHC whose ops (`PHC_OP_*`) are calls of
+    /// `callback(cookie, op, ..)`; `info` is its `ptp_clock_info` static
+    /// half and pin table (`kabi_ctl_abi::encode_phc_info`). The clock's
+    /// index (`/dev/ptpN`) goes to `out_index`. `-EPROTO` for another
+    /// encoding version.
+    ///
+    /// # Safety
+    /// `info` names `len` readable bytes, `out_index` a writable `u32`;
+    /// `callback` is a `CtlFn` that stays mapped until device teardown.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_phc_register(
+        dev: u64,
+        info: *const u8,
+        len: usize,
+        version: u32,
+        callback: usize,
+        cookie: u64,
+        out_index: *mut u32,
+    ) -> i32 {
+        if callback == 0 || out_index.is_null() {
+            return -22;
+        }
+        // SAFETY: the module lends `len` bytes for the call.
+        let Some(info) = (unsafe { crate::kabi_ctl::arg_bytes(info, len) }) else {
+            return -22;
+        };
+        // SAFETY: the module supplies the documented C callback address.
+        let callback: crate::kabi_ctl::abi::CtlFn = unsafe { core::mem::transmute(callback) };
+        let owner = crate::symbols::current_execution_id().0;
+        match crate::kabi_ptp::phc_register(owner, dev, info, version, callback, cookie) {
+            Ok(index) => {
+                // SAFETY: non-null (checked); the module promises it is writable.
+                unsafe { out_index.write(index) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// `ptp_clock_unregister` of the module's clock `index`.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_phc_unregister(dev: u64, index: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_ptp::phc_unregister(owner, dev, index)
+    }
+
+    /// `ptp_clock_event` on the module's clock `index`: `kind` 0 EXTTS
+    /// (`value` = ns), 1 EXTOFF (`value` = `i64` offset), 2 PPS, on
+    /// channel `channel`.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_phc_clock_event(dev: u64, index: u32, kind: u32, channel: u32, value: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_ptp::phc_clock_event(owner, dev, index, kind, channel, value)
+    }
+
+    /// `ktime_get_real_ts64`: seconds and nanoseconds since the epoch.
+    ///
+    /// # Safety
+    /// `out_secs` / `out_nanos` must point to a writable `i64` / `u32`.
+    fn narf_wall_time(out_secs: *mut i64, out_nanos: *mut u32) -> i32 {
+        if out_secs.is_null() || out_nanos.is_null() {
+            return -22;
+        }
+        let (secs, nanos) = crate::kabi_ptp::wall_time();
+        // SAFETY: non-null (checked); the module promises both are writable.
+        unsafe {
+            out_secs.write(secs);
+            out_nanos.write(nanos);
+        }
+        0
+    }
+
 }
 
 // ── In-kernel smokes ───────────────────────────────────────────────────
