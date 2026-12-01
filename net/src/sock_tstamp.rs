@@ -1772,3 +1772,7 @@ pub fn skb_complete_rx_timestamp(
         f(dev, &mut frame, &meta);
     }
 }
+
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "sock_tstamp_tests.rs"]
+mod tests;
