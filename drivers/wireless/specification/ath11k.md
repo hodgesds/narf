@@ -207,7 +207,9 @@ of access to physical hardware; the WCN6855 acceptance plan does not close
 them.
 
 - `register()` — registers the three Linux PCI ids.
-- `pci::probe` — identify, power up, spawn the MHI bring-up task; it
+- `pci::probe` — identify, bring the function to D0 (`ath11k_pci_claim`'s
+  `pci_enable_device`, via `narf_bus::pci::prepare_memory_probe`, before any
+  BAR access), power up, spawn the MHI bring-up task; it
   registers the `ath11k` reboot / power-off hook
   (`narf_power::system::register_shutdown_hook`), Linux's
   `ath11k_pci_shutdown` → `ath11k_pci_power_down(ab, false)`: ASPM restore,

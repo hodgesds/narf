@@ -1265,6 +1265,16 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             "ath11k family runtime is not implemented",
         ));
     }
+    if let Err(error) = pci_enable_device(&device, &cap) {
+        let (code, detail) = error.diag_code();
+        diag::latch_wifi_error(code, detail);
+        let _ = writeln!(
+            crate::ath11k::platform::Console,
+            "  ath11k: failed to enable pci device: {:?}",
+            error
+        );
+        return Err(narf_bus::ProbeError::BadDevice);
+    }
     // SAFETY: caller hands us exclusive BusDeviceCap authority for
     // this device's cfg + BARs.
     let result = unsafe { bring_up(&device, &cap, chip) }.and_then(|dev| {
@@ -1409,6 +1419,19 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         None => diag::latch_wifi_error(mhi_host::step::BAD_CONFIG, 0),
     }
     Ok(())
+}
+
+#[cfg(feature = "builtin")]
+/// `ath11k_pci_claim`'s `pci_enable_device` (pci.c:540-544), before any BAR
+/// access: the function is brought to D0 (a part left in D3hot by a
+/// suspend or kexec would read all-ones) with its BARs restored, and stays
+/// parked (no decode, no mastering, INTx off) until `map_bar_control` and
+/// the post-reset bus-master step enable what they own. The module build
+/// gets the same from `narf_pci_prepare_probe`.
+fn pci_enable_device(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>) -> Result<(), ProbeError> {
+    narf_bus::pci::prepare_memory_probe(cap, device)
+        .map(|_| ())
+        .map_err(|_| ProbeError::PciConfiguration)
 }
 
 #[cfg(feature = "builtin")]
@@ -1985,5 +2008,67 @@ mod native_authority_tests {
     kernel_test_in!(
         "drivers/wireless/ath11k/pci",
         smoke_ath11k_pci_shutdown_powers_down
+    );
+
+    /// `ath11k_pci_claim` → `pci_enable_device` (pci.c:540-544): a function
+    /// found in D3hot is brought to D0 before any BAR access, its BAR kept,
+    /// and left parked (no decode / mastering, INTx disabled); a revoked
+    /// grant refuses without touching config space.
+    fn smoke_ath11k_pci_enable_device_brings_d3hot_to_d0() -> TestResult {
+        let mut config = alloc::vec![0u32; 4096 / 4];
+        let pointer = config.as_mut_ptr().cast::<u8>();
+        let physical = narf_memory::PhysAddr::from_kernel_ptr(pointer.cast_const());
+        // SAFETY: this case owns the config page; it outlives the scoped
+        // ECAM mapping and every config access below.
+        let _mapping = unsafe { narf_bus::ecam::__test_windows(&[(physical, pointer, 4096)]) };
+        config[0] = 0x1103_17cb;
+        config[1] = 0x0010_0006; // capabilities list, MEM_SPACE | BUS_MASTER
+        config[0x10 / 4] = 0xdf00_0004; // BAR0, 64-bit memory
+        config[0x34 / 4] = 0x80;
+        config[0x80 / 4] = 0x4803_0001; // PM capability, end of list
+        config[0x84 / 4] = 0x0000_0003; // PMCSR: D3hot
+        let address = narf_bus::PcieAddr::new(0x7fa5, 0, 28, 0);
+        let device = BusDevice {
+            addr: narf_bus::BusAddr::Pcie(address),
+            id: narf_bus::DeviceId {
+                vendor: QCOM_VENDOR,
+                device: 0x1103,
+                subsystem_vendor: QCOM_VENDOR,
+                subsystem_id: 0xffff,
+                class: 0x028000,
+            },
+            kind: narf_bus::BusKind::Pcie {
+                addr: address,
+                cfg_phys: physical,
+            },
+        };
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+        if pci_enable_device(&device, &cap).is_err() {
+            return TestResult::Fail("pci_enable_device refused a D3hot function");
+        }
+        if config[0x84 / 4] & 3 != 0 {
+            return TestResult::Fail("function not brought to D0 before BAR access");
+        }
+        if config[0x10 / 4] != 0xdf00_0004 {
+            return TestResult::Fail("BAR0 lost across the D3hot exit");
+        }
+        let command = config[1] as u16;
+        let parked = narf_bus::pci::cmd::INTX_DISABLE;
+        let policy = narf_bus::pci::cmd::BUS_MASTER | narf_bus::pci::cmd::MEM_SPACE | parked;
+        if command & policy != parked {
+            return TestResult::Fail("enabled function not left parked for BAR sizing");
+        }
+        config[0x84 / 4] = 3;
+        cap.revoke();
+        if pci_enable_device(&device, &cap) != Err(ProbeError::PciConfiguration)
+            || config[0x84 / 4] != 3
+        {
+            return TestResult::Fail("revoked grant reached config space");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/wireless/ath11k/pci",
+        smoke_ath11k_pci_enable_device_brings_d3hot_to_d0
     );
 }
