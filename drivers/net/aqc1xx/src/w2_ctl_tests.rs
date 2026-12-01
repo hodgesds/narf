@@ -67,12 +67,13 @@ fn smoke_aqc_w2_ethtool_repeated_sets_reach_firmware() -> TestResult {
     kt_assert_eq!(run(&mut pause), Err(95));
 
     // SLINKSETTINGS autoneg twice: aq_nic_set_link_ksettings takes the
-    // caps mask each time.
-    let mut link = vec![0u8; 72];
+    // caps mask each time. The request is the 48-byte base plus three
+    // masks of `__ETHTOOL_LINK_MODE_MASK_NU32` (4) words.
+    let mut link = vec![0u8; 96];
     put(&mut link, 0, 0x4d);
     link[8] = DUPLEX_FULL;
     link[11] = AUTONEG_ENABLE;
-    link[15] = 2;
+    link[15] = 4;
     fake.clear_writes();
     kt_assert!(run(&mut link).is_ok());
     kt_assert!(run(&mut link).is_ok());

@@ -95,9 +95,13 @@ pub fn request_size(header: &[u8]) -> nic::Result<usize> {
             }) + key as usize
         }
         0x30 => (get(header, 184) as usize).checked_mul(4).ok_or(22)?,
+        // `ethtool_{get,set}_link_ksettings`: the three masks follow the
+        // base only when `link_mode_masks_nwords` is the kernel's
+        // `__ETHTOOL_LINK_MODE_MASK_NU32`; otherwise just the base moves
+        // (the handshake reply / the -EINVAL).
         0x4c | 0x4d => {
-            if header[15] as i8 == 2 {
-                24
+            if header[15] as i8 == nic::ETHTOOL_LINK_MODE_MASK_NU32 as i8 {
+                LINK_MASKS_LEN
             } else {
                 0
             }
@@ -109,6 +113,28 @@ pub fn request_size(header: &[u8]) -> nic::Result<usize> {
         return Err(22);
     }
     Ok(total)
+}
+/// `struct ethtool_link_usettings.link_modes`: supported, advertising and
+/// lp_advertising, `__ETHTOOL_LINK_MODE_MASK_NU32` u32 words each, after
+/// the 48-byte `struct ethtool_link_settings`.
+const LINK_MASKS_LEN: usize = 3 * 4 * nic::ETHTOOL_LINK_MODE_MASK_NU32 as usize;
+/// Byte offsets of the three link-mode masks.
+const LINK_SUPPORTED_AT: usize = 48;
+const LINK_ADVERTISING_AT: usize = LINK_SUPPORTED_AT + LINK_MASKS_LEN / 3;
+const LINK_LP_ADVERTISING_AT: usize = LINK_ADVERTISING_AT + LINK_MASKS_LEN / 3;
+/// Linux `bitmap_from_arr32` of one `__ETHTOOL_LINK_MODE_MASK_NU32`-word
+/// mask at `at`, limited to `__ETHTOOL_LINK_MODE_MASK_NBITS`.
+pub(crate) fn link_mask_get(b: &[u8], at: usize) -> u128 {
+    (0..nic::ETHTOOL_LINK_MODE_MASK_NU32 as usize).fold(0u128, |m, i| {
+        m | (u128::from(get(b, at + i * 4)) << (32 * i))
+    }) & nic::ETHTOOL_LINK_MODE_MASK_ALL
+}
+/// Linux `bitmap_to_arr32` of one mask at `at`.
+pub(crate) fn link_mask_put(b: &mut [u8], at: usize, v: u128) {
+    let v = v & nic::ETHTOOL_LINK_MODE_MASK_ALL;
+    for i in 0..nic::ETHTOOL_LINK_MODE_MASK_NU32 as usize {
+        put(b, at + i * 4, (v >> (32 * i)) as u32);
+    }
 }
 /// Largest RSS indirection table any driver may report.
 const RSS_INDIR_MAX: usize = 4096;
@@ -122,8 +148,8 @@ fn legacy_modes(bits: u32) -> u32 {
 fn legacy_eee(bits: u32) -> u32 {
     legacy_modes(bits & nic::LINK_EEE_MODES)
 }
-const fn mode_bit(bit: u32) -> u64 {
-    1u64 << bit
+const fn mode_bit(bit: u32) -> u128 {
+    1u128 << bit
 }
 
 pub fn execute(name: &str, b: &mut [u8]) -> nic::Result<()> {
@@ -610,18 +636,23 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 }
             }
             0x4c => {
-                if b[15] as i8 != 2 {
-                    // Linux returns a cleared base header and the required
-                    // bitmap word count as a negative s8, with success.
+                // Linux `ethtool_get_link_ksettings`.
+                let nu32 = nic::ETHTOOL_LINK_MODE_MASK_NU32 as i8;
+                if b[15] as i8 != nu32 {
+                    // Wrong link mode nbits requested: a cleared base with
+                    // the required word count as a negative s8, success.
                     b.fill(0);
                     put(b, 0, cmd);
-                    b[15] = (-2i8) as u8;
+                    b[15] = (-nu32) as u8;
                     return Ok(());
                 }
-                let put_mask = |b: &mut [u8], at: usize, v: u64| {
-                    put(b, at, v as u32);
-                    put(b, at + 4, (v >> 32) as u32);
-                };
+                // Handshake successful: everything the driver does not
+                // fill reads 0 (`memset(&link_ksettings, 0, ...)`), with
+                // nwords, MASTER_SLAVE_*_UNSUPPORTED and RATE_MATCH_NONE
+                // (all 0) set by the core.
+                b[4..].fill(0);
+                b[15] = nu32 as u8;
+                let put_mask = link_mask_put;
                 let autoneg = mode_bit(nic::ETHTOOL_LINK_MODE_AUTONEG);
                 let tp = mode_bit(nic::ETHTOOL_LINK_MODE_TP);
                 let pause = mode_bit(nic::ETHTOOL_LINK_MODE_PAUSE);
@@ -631,9 +662,9 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                     b[8] = ks.full_duplex.map_or(0xff, u8::from);
                     b[9] = ks.port;
                     b[11] = u8::from(ks.autoneg);
-                    put_mask(b, 48, ks.supported);
-                    put_mask(b, 56, ks.advertising);
-                    put_mask(b, 64, ks.lp_advertising);
+                    put_mask(b, LINK_SUPPORTED_AT, ks.supported);
+                    put_mask(b, LINK_ADVERTISING_AT, ks.advertising);
+                    put_mask(b, LINK_LP_ADVERTISING_AT, ks.lp_advertising);
                     return Ok(());
                 }
                 let link = crate::iface::lookup(name).ok_or(19)?;
@@ -645,7 +676,7 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 let supported = driver.supported_link_modes();
                 put_mask(
                     b,
-                    48,
+                    LINK_SUPPORTED_AT,
                     nic::link_modes_to_ethtool(supported) | autoneg | tp | pause,
                 );
                 // Advertising: TP always; speeds, Autoneg and
@@ -663,8 +694,8 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                         (false, false) => {}
                     }
                 }
-                put_mask(b, 56, adv);
-                put_mask(b, 64, 0);
+                put_mask(b, LINK_ADVERTISING_AT, adv);
+                put_mask(b, LINK_LP_ADVERTISING_AT, 0);
             }
             _ => return Err(95),
         }
@@ -677,7 +708,6 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
 /// runs on every request, as Linux's does, except where the core itself
 /// skips it (`ethtool_set_wol` with unchanged options).
 fn set_op(driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::Result<()> {
-    let mask = |at: usize| u64::from(get(b, at)) | (u64::from(get(b, at + 4)) << 32);
     let u16_at = |at: usize| u32::from(u16::from_ne_bytes([b[at], b[at + 1]]));
     match cmd {
         0x02 => {
@@ -695,16 +725,17 @@ fn set_op(driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::Result<()> {
                 mdio_support: b[19],
                 eth_tp_mdix: b[30],
                 eth_tp_mdix_ctrl: b[31],
-                supported: u64::from(get(b, 4)),
-                advertising: u64::from(get(b, 8)),
-                lp_advertising: u64::from(get(b, 32)),
+                supported: u128::from(get(b, 4)),
+                advertising: u128::from(get(b, 8)),
+                lp_advertising: u128::from(get(b, 32)),
                 legacy: true,
             })
         }
         0x4d => {
             // `ethtool_set_link_ksettings`: the mask word count must be
-            // the kernel's, and master-slave cfg / state must be 0.
-            if b[15] as i8 != 2 || b[17] != 0 || b[18] != 0 {
+            // `__ETHTOOL_LINK_MODE_MASK_NU32`, and master-slave cfg /
+            // state must be 0.
+            if b[15] as i8 != nic::ETHTOOL_LINK_MODE_MASK_NU32 as i8 || b[17] != 0 || b[18] != 0 {
                 return Err(22);
             }
             driver.set_link_ksettings(&nic::LinkKsettingsSet {
@@ -716,9 +747,9 @@ fn set_op(driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::Result<()> {
                 mdio_support: b[12],
                 eth_tp_mdix: b[13],
                 eth_tp_mdix_ctrl: b[14],
-                supported: mask(48),
-                advertising: mask(56),
-                lp_advertising: mask(64),
+                supported: link_mask_get(b, LINK_SUPPORTED_AT),
+                advertising: link_mask_get(b, LINK_ADVERTISING_AT),
+                lp_advertising: link_mask_get(b, LINK_LP_ADVERTISING_AT),
                 legacy: false,
             })
         }
@@ -768,7 +799,7 @@ fn set_op(driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::Result<()> {
         }),
         0x45 => driver.set_eee(nic::KeeeSet {
             // `ethtool_set_eee` → `eee_to_keee`.
-            advertised: u64::from(get(b, 8)),
+            advertised: u128::from(get(b, 8)),
             eee_enabled: get(b, 20) != 0,
             tx_lpi_enabled: get(b, 24) != 0,
             tx_lpi_timer: get(b, 28),

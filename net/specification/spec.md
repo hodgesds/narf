@@ -71,10 +71,19 @@ driver firmware version. The `GREGS` dump is the 740-word Linux igc
 layout, with statistics words taken from the accumulated counters (never
 a live clear-on-read register), and `statistics()` appends the Linux
 global, net and per-queue statistic names after the driver's own names.
-Link ksettings use 2-word masks; advertising carries TP always and
-speeds / Pause / Asym_Pause only while autoneg is on, and a set must
-advertise a subset of supported modes. The initial `GLINKSETTINGS` negotiation
-returns a negative required word count and success. `GSSET_INFO` queries each
+Link ksettings masks are `__ETHTOOL_LINK_MODE_MASK_NU32` = 4 u32 words
+(`ETHTOOL_LINK_MODE_MASK_NBITS` = 125, Linux 7.4; `u128` in
+`LinkKsettings` / `LinkKsettingsSet`): a GLINKSETTINGS / SLINKSETTINGS
+request is the 48-byte base plus 48 bytes of masks (supported at 48,
+advertising at 64, lp_advertising at 80) when `link_mode_masks_nwords` is
+4, the base alone otherwise. A GLINKSETTINGS with another word count gets a
+cleared base with nwords -4 and success (`ethtool_get_link_ksettings`
+handshake); a successful one clears every field the driver does not fill;
+SLINKSETTINGS with another count is -EINVAL. Netlink LINKMODES / EEE
+bitsets and `ETH_SS_LINK_MODES` carry all 125 `link_mode_names`. In the
+igc-shaped answer advertising carries TP always and speeds / Pause /
+Asym_Pause only while autoneg is on, and a set must advertise a subset of
+supported modes. `GSSET_INFO` queries each
 requested set independently; feature strings also work without driver controls.
 `GPERMADDR`, NVM writes and full RXNFC fields use native hooks.
 
@@ -121,7 +130,7 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   `LINK_10000_FULL`(7) `LINK_1000_HALF`(8). `link_modes_to_ethtool` /
   `link_modes_from_ethtool` map it onto `ETHTOOL_LINK_MODE_*` bits (0..=5,
   12, 47, 48); legacy GSET/SSET/GEEE carry the low 32 bits, GLINKSETTINGS
-  and netlink LINKMODES/EEE the full 64. Legacy SSET ignores modes the device
+  and netlink LINKMODES/EEE the full 125-bit (`u128`) mask. Legacy SSET ignores modes the device
   cannot run (`igc`/`aq_nic_set_link_ksettings` do).
 - **`link_ksettings() -> LinkKsettings`** (Linux `get_link_ksettings`):
   supported / advertising / lp_advertising as raw link-mode bits, port

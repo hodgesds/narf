@@ -1118,7 +1118,7 @@ fn smoke_aqc_ethtool_link_pause_wol_eee() -> TestResult {
     // 10000baseT 12, 5000 48, 2500 47, 1000 5, 100 3, Autoneg 6, TP 7,
     // Pause 13, Asym 14. The partner's RX pause gives Pause (FC_RX) and
     // Asym_Pause (FC_TX xor FC_RX).
-    let rates: u64 = (1 << 12) | (1 << 48) | (1 << 47) | (1 << 5) | (1 << 3);
+    let rates: u128 = (1 << 12) | (1 << 48) | (1 << 47) | (1 << 5) | (1 << 3);
     kt_assert_eq!(
         ks.supported,
         rates | (1 << 6) | (1 << 7) | (1 << 13) | (1 << 14)

@@ -64,14 +64,25 @@ const LINK_MODE_MAP: [(u32, u32); 9] = [
     (LINK_5000_FULL, 48),
 ];
 
-/// Native link modes → the first 64 Linux `ETHTOOL_LINK_MODE_*` bits.
-/// The low 32 bits are the legacy `ethtool_cmd` / `ethtool_eee` mask.
-pub const fn link_modes_to_ethtool(native: u32) -> u64 {
-    let mut out = 0u64;
+/// Linux `__ETHTOOL_LINK_MODE_MASK_NBITS` (7.4: up to
+/// `ETHTOOL_LINK_MODE_1600000baseDR8_2_Full_BIT` = 124).
+pub const ETHTOOL_LINK_MODE_MASK_NBITS: u32 = 125;
+/// Linux `__ETHTOOL_LINK_MODE_MASK_NU32`
+/// (`DIV_ROUND_UP(__ETHTOOL_LINK_MODE_MASK_NBITS, 32)`): the u32 words of
+/// each GLINKSETTINGS / SLINKSETTINGS mask, the `link_mode_masks_nwords`
+/// the handshake asks for. A link-mode mask is a `u128` (4 words).
+pub const ETHTOOL_LINK_MODE_MASK_NU32: u32 = ETHTOOL_LINK_MODE_MASK_NBITS.div_ceil(32);
+/// Every valid `ETHTOOL_LINK_MODE_*` bit.
+pub const ETHTOOL_LINK_MODE_MASK_ALL: u128 = (1u128 << ETHTOOL_LINK_MODE_MASK_NBITS) - 1;
+
+/// Native link modes → Linux `ETHTOOL_LINK_MODE_*` bits. The low 32 bits
+/// are the legacy `ethtool_cmd` / `ethtool_eee` mask.
+pub const fn link_modes_to_ethtool(native: u32) -> u128 {
+    let mut out = 0u128;
     let mut i = 0;
     while i < LINK_MODE_MAP.len() {
         if native & LINK_MODE_MAP[i].0 != 0 {
-            out |= 1u64 << LINK_MODE_MAP[i].1;
+            out |= 1u128 << LINK_MODE_MAP[i].1;
         }
         i += 1;
     }
@@ -79,11 +90,11 @@ pub const fn link_modes_to_ethtool(native: u32) -> u64 {
 }
 
 /// Linux link-mode bits → native modes; bits with no native mode drop.
-pub const fn link_modes_from_ethtool(bits: u64) -> u32 {
+pub const fn link_modes_from_ethtool(bits: u128) -> u32 {
     let mut out = 0u32;
     let mut i = 0;
     while i < LINK_MODE_MAP.len() {
-        if bits & (1u64 << LINK_MODE_MAP[i].1) != 0 {
+        if bits & (1u128 << LINK_MODE_MAP[i].1) != 0 {
             out |= LINK_MODE_MAP[i].0;
         }
         i += 1;
@@ -108,17 +119,19 @@ pub const fn link_mode_for_speed(speed_mbps: u32, full_duplex: bool) -> u32 {
 }
 
 /// Driver-reported Linux `ethtool_link_ksettings` (`get_link_ksettings`).
-/// Masks are `ETHTOOL_LINK_MODE_*` bit numbers 0..=63, carried verbatim
-/// to GLINKSETTINGS / GSET / netlink LINKMODES. A driver that reports
+/// Masks are `ETHTOOL_LINK_MODE_*` bitmaps of
+/// [`ETHTOOL_LINK_MODE_MASK_NBITS`] bits, carried verbatim to
+/// GLINKSETTINGS (all [`ETHTOOL_LINK_MODE_MASK_NU32`] words), GSET (the
+/// low 32 bits) and netlink LINKMODES. A driver that reports
 /// its own ksettings (Atlantic `aq_nic_get_link_ksettings`: FIBRE vs TP
 /// port, Pause / Asym_Pause from the current flow control, a real
 /// partner mask) overrides [`NicControl::link_ksettings`]; otherwise the
 /// codec builds the igc-shaped answer from `Settings::link`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinkKsettings {
-    pub supported: u64,
-    pub advertising: u64,
-    pub lp_advertising: u64,
+    pub supported: u128,
+    pub advertising: u128,
+    pub lp_advertising: u128,
     /// `PORT_TP` (0), `PORT_FIBRE` (3), ...
     pub port: u8,
     pub autoneg: bool,
@@ -162,9 +175,9 @@ pub struct LinkKsettingsSet {
     pub eth_tp_mdix: u8,
     pub eth_tp_mdix_ctrl: u8,
     /// `link_modes.*` as `ETHTOOL_LINK_MODE_*` bits.
-    pub supported: u64,
-    pub advertising: u64,
-    pub lp_advertising: u64,
+    pub supported: u128,
+    pub advertising: u128,
+    pub lp_advertising: u128,
     /// The request came from legacy ETHTOOL_SSET.
     pub legacy: bool,
 }
@@ -196,7 +209,7 @@ pub struct RingParam {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeeeSet {
     /// `ETHTOOL_LINK_MODE_*` bits.
-    pub advertised: u64,
+    pub advertised: u128,
     pub eee_enabled: bool,
     pub tx_lpi_enabled: bool,
     pub tx_lpi_timer: u32,
@@ -968,9 +981,9 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
                 full_duplex: ks.duplex != 0,
             };
         } else {
-            let fixed = (1u64 << ETHTOOL_LINK_MODE_AUTONEG)
-                | (1u64 << ETHTOOL_LINK_MODE_PAUSE)
-                | (1u64 << ETHTOOL_LINK_MODE_ASYM_PAUSE);
+            let fixed = (1u128 << ETHTOOL_LINK_MODE_AUTONEG)
+                | (1u128 << ETHTOOL_LINK_MODE_PAUSE)
+                | (1u128 << ETHTOOL_LINK_MODE_ASYM_PAUSE);
             // Linux advertises Asym_Pause although it is not in the
             // supported mask, so it is allowed here.
             let allowed = match self.link_ksettings() {
@@ -978,7 +991,7 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
                 Err(_) => {
                     link_modes_to_ethtool(self.supported_link_modes())
                         | fixed
-                        | (1u64 << ETHTOOL_LINK_MODE_TP)
+                        | (1u128 << ETHTOOL_LINK_MODE_TP)
                 }
             };
             if ks.advertising & !allowed != 0 || ks.autoneg > AUTONEG_ENABLE {
@@ -1800,23 +1813,46 @@ mod tests {
         if crate::ethtool::execute(&name.0, &mut strings).is_err() || get(&strings, 8) != 0 {
             return TestResult::Fail("GSTRINGS priv-flag count wrong");
         }
-        // Link ksettings: a too-small mask reports the required 2 words in
-        // the signed nwords byte; a set with the wrong count is -EINVAL.
+        // Link ksettings (Linux `ethtool_get_link_ksettings` handshake):
+        // a wrong nwords gets a cleared base with
+        // -__ETHTOOL_LINK_MODE_MASK_NU32 (-4) in the signed nwords byte
+        // and success; nwords 4 gets the 48-byte base + three 4-word
+        // masks (supported at 48, advertising at 64); a set with another
+        // count is -EINVAL (`ethtool_set_link_ksettings`).
+        for nwords in [0u8, 2, 3, 5, 0xfc] {
+            let mut link = alloc::vec![0; 48];
+            put(&mut link, 0, 0x4c);
+            put(&mut link, 4, 0x1234);
+            link[15] = nwords;
+            if crate::ethtool::request_size(&link) != Ok(48)
+                || crate::ethtool::execute(&name.0, &mut link).is_err()
+                || link[15] as i8 != -4
+                || get(&link, 0) != 0x4c
+                || get(&link, 4) != 0
+            {
+                return TestResult::Fail("GLINKSETTINGS did not report 4 mask words");
+            }
+        }
         let mut link = alloc::vec![0; 48];
         put(&mut link, 0, 0x4c);
-        if crate::ethtool::execute(&name.0, &mut link).is_err() || link[15] as i8 != -2 {
-            return TestResult::Fail("GLINKSETTINGS did not report 2 mask words");
+        link[15] = 4;
+        if crate::ethtool::request_size(&link) != Ok(96) {
+            return TestResult::Fail("GLINKSETTINGS request not base + 3 x 4 words");
         }
-        link[15] = 2;
-        link.resize(72, 0);
+        link.resize(96, 0);
+        // Caller junk in the reserved words is cleared like Linux's memset.
+        put(&mut link, 20, 0xdead);
         if crate::ethtool::execute(&name.0, &mut link).is_err()
+            || link[15] != 4
+            || get(&link, 20) != 0
             || get(&link, 48) & (1 << 7) == 0
-            || get(&link, 56) & 0xc0 != 0xc0
+            || get(&link, 64) & 0xc0 != 0xc0
         {
             return TestResult::Fail("GLINKSETTINGS masks wrong");
         }
         put(&mut link, 0, 0x4d);
-        link[15] = 1;
+        link[15] = 2;
+        link.truncate(48);
         if crate::ethtool::execute(&name.0, &mut link) != Err(22) {
             return TestResult::Fail("SLINKSETTINGS accepted a short mask");
         }
@@ -2242,26 +2278,31 @@ mod tests {
                 IrqSafeSpinLock::new(Coalesce::default()),
             )),
         );
-        // GLINKSETTINGS: driver masks verbatim, FIBRE port, 10G speed.
-        let mut link = alloc::vec![0; 72];
+        // GLINKSETTINGS: driver masks verbatim in 4-word masks
+        // (supported 48, advertising 64, lp_advertising 80), FIBRE port,
+        // 10G speed.
+        let mut link = alloc::vec![0; 96];
         put(&mut link, 0, 0x4c);
-        link[15] = 2;
+        link[15] = 4;
         if crate::ethtool::execute(&name.0, &mut link).is_err()
             || get(&link, 4) != 10000
             || link[8] != 1
             || link[9] != PORT_FIBRE
             || get(&link, 48) & (1 << 12) == 0
             || get(&link, 52) & ((1 << 15) | (1 << 16)) != (1 << 15) | (1 << 16)
-            || get(&link, 56) != 1 << 12
-            || get(&link, 60) != 1 << 16
+            || get(&link, 56) != 0
+            || get(&link, 60) != 0
             || get(&link, 64) != 1 << 12
+            || get(&link, 68) != 1 << 16
+            || get(&link, 80) != 1 << 12
+            || get(&link, 84) != 0
         {
             return TestResult::Fail("GLINKSETTINGS did not carry driver ksettings");
         }
         // SLINKSETTINGS with 5G advertised reaches Settings::link.
         put(&mut link, 0, 0x4d);
-        put(&mut link, 56, 0);
-        put(&mut link, 60, 1 << 16);
+        put(&mut link, 64, 0);
+        put(&mut link, 68, 1 << 16);
         link[11] = 1;
         if crate::ethtool::execute(&name.0, &mut link).is_err() {
             return TestResult::Fail("SLINKSETTINGS 5G rejected");
@@ -3443,16 +3484,17 @@ mod tests {
         if run(&mut sset) != Err(22) || !take().is_empty() {
             return TestResult::Fail("SSET with maxtxpkt reached the driver");
         }
-        // SLINKSETTINGS: 2 mask words, speed 2500, 2.5G advertised
-        // (bit 47); master_slave_cfg nonzero or a wrong word count is
-        // -EINVAL before the driver.
-        let mut slink = alloc::vec![0u8; 72];
+        // SLINKSETTINGS: __ETHTOOL_LINK_MODE_MASK_NU32 (4) mask words,
+        // speed 2500, 2.5G advertised (bit 47, advertising word 1 at
+        // 68); master_slave_cfg nonzero or a wrong word count is -EINVAL
+        // before the driver.
+        let mut slink = alloc::vec![0u8; 96];
         put(&mut slink, 0, 0x4d);
         put(&mut slink, 4, 2500);
         slink[8] = DUPLEX_FULL;
         slink[11] = AUTONEG_ENABLE;
-        slink[15] = 2;
-        put(&mut slink, 60, 1 << 15);
+        slink[15] = 4;
+        put(&mut slink, 68, 1 << 15);
         let want = LinkKsettingsSet {
             speed: 2500,
             duplex: DUPLEX_FULL,
