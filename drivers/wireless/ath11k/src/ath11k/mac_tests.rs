@@ -3823,6 +3823,194 @@ kernel_test_in!(
     smoke_ath11k_mac_hw_restart_disconnect
 );
 
+/// A started station MAC with WoWLAN, NLO and STA keepalive services: the
+/// vdev exists (`ath11k_mac_op_add_interface`) but nothing is associated.
+fn wow_mac(keepalive: bool) -> (TestMac, Shared) {
+    let mut svc = vec![WMI_TLV_SERVICE_WOW, WMI_TLV_SERVICE_NLO];
+    if keepalive {
+        svc.push(WMI_TLV_SERVICE_STA_KEEP_ALIVE);
+    }
+    let reg = us_reg(false);
+    started_mac(caps(false, &svc), Some(&reg), FwCfg::default())
+}
+
+fn nlo_for(networks: Vec<NloNetwork>) -> NloConfig {
+    NloConfig {
+        probe_ssids: Vec::new(),
+        channels_mhz: vec![2437],
+        probe_ies: Vec::new(),
+        networks,
+        plans: vec![(30, None)],
+        delay_secs: 0,
+        random_mac: None,
+    }
+}
+
+/// `ath11k_wow_cleanup` for vdev 0: every wake event off, then the 22
+/// `ATH11K_WOW_PATTERNS` slots deleted (wow.c `ath11k_wow_vif_cleanup`).
+fn exp_wow_cleanup() -> Vec<WmiCmd> {
+    let mut v: Vec<WmiCmd> = (0..24)
+        .map(|e| wow_wakeup_event_cmd(0, e, false).unwrap())
+        .collect();
+    v.extend((0..22).map(|id| wow_del_pattern_cmd(0, id)));
+    v
+}
+
+/// The tail of `ath11k_wow_op_suspend` for an unassociated STA vdev: ARP/NS
+/// offload (STA vdev, no service gate), no GTK (vdev not up), the data
+/// filter `DROP_NON_ICMPV6_MC | DROP_NON_ARP_BC` (bits 1 | 0), the 30 s
+/// null-frame keepalive (`WMI_STA_KEEPALIVE_INTERVAL_DEFAULT`, method 1)
+/// when STA_KEEP_ALIVE is advertised, then WOW_ENABLE.
+fn exp_wow_tail(keepalive: bool) -> Vec<WmiCmd> {
+    let mut v = vec![
+        arp_ns_offload_cmd(0, &ArpNsOffload::default(), true).unwrap(),
+        hw_data_filter_cmd(0, 0b11, true),
+    ];
+    if keepalive {
+        v.push(sta_keepalive_cmd(&StaKeepaliveParams {
+            vdev_id: 0,
+            enabled: true,
+            method: 1,
+            interval_secs: 30,
+            src_ipv4: 0,
+            dst_ipv4: 0,
+            dest_mac: [0; 6],
+        }));
+    }
+    v.push(wow_enable_cmd());
+    v
+}
+
+/// WoW on a station that is not associated (`ath11k_wow_set_wakeups` arms
+/// every arvif; net-detect is for exactly this case). The wake events go
+/// out in ascending `enum wmi_wow_wakeup_event` order after the NLO
+/// configuration: BMISS 0, DEAUTH 2, MAGIC 3, NLO_DETECTED 7, DISASSOC 8,
+/// CSA 10. Resume (`ath11k_wow_op_resume`): NLO stop, filter clear, ARP/NS
+/// off, keepalive interval 0; the wake events stay for the next cleanup.
+/// Without a vdev there is nothing to arm.
+fn smoke_ath11k_mac_wow_unassociated_station() -> TestResult {
+    run(|| {
+        let (mut m, w) = wow_mac(true);
+        ensure!(m.link().is_none(), "not associated");
+        let nlo = nlo_for(vec![NloNetwork {
+            ssid: SSID.to_vec(),
+            rssi_threshold_dbm: None,
+            hidden: false,
+        }]);
+        ensure!(
+            m.set_wowlan_config(Some(WowlanConfig {
+                disconnect: true,
+                magic_packet: true,
+                net_detect: Some(nlo.clone()),
+                ..Default::default()
+            }))
+            .is_ok(),
+            "SET_WOWLAN"
+        );
+        ensure!(
+            block(m.prepare_wowlan()).is_ok(),
+            "WoW armed without an association"
+        );
+        let mut want = exp_wow_cleanup();
+        want.push(nlo_config_start_cmd(0, &nlo).unwrap());
+        for e in [0, 2, 3, 7, 8, 10] {
+            want.push(wow_wakeup_event_cmd(0, e, true).unwrap());
+        }
+        want.extend(exp_wow_tail(true));
+        ensure!(
+            same_cmds(&take_sent(&w), &want),
+            "ath11k_wow_op_suspend command list"
+        );
+        m.mark_wow_armed(true);
+        ensure!(block(m.finish_wowlan_resume()).is_ok(), "WoW resume");
+        let want = vec![
+            nlo_config_stop_cmd(0),
+            hw_data_filter_cmd(0, 0, false),
+            arp_ns_offload_cmd(0, &ArpNsOffload::default(), false).unwrap(),
+            sta_keepalive_cmd(&StaKeepaliveParams {
+                vdev_id: 0,
+                enabled: true,
+                method: 1,
+                interval_secs: 0,
+                src_ipv4: 0,
+                dst_ipv4: 0,
+                dest_mac: [0; 6],
+            }),
+        ];
+        ensure!(
+            same_cmds(&take_sent(&w), &want),
+            "ath11k_wow_op_resume command list"
+        );
+        ensure!(!m.wow_armed(), "resume completed");
+
+        // No vdev (the interface is not open): nothing to arm.
+        let reg = us_reg(false);
+        let (mut m, w) = new_mac(
+            caps(false, &[WMI_TLV_SERVICE_WOW]),
+            Some(&reg),
+            FwCfg::default(),
+        );
+        block(m.start()).unwrap();
+        take_sent(&w);
+        ensure!(
+            m.set_wowlan_config(Some(WowlanConfig::default())).is_ok(),
+            "SET_WOWLAN"
+        );
+        let r = block(m.prepare_wowlan());
+        ensure!(
+            r.is_err_and(|e| e.errno == mac::errno::ENODEV) && take_sent(&w).is_empty(),
+            "no vdev: refused before any command"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_wow_unassociated_station
+);
+
+/// `ath11k_vif_wow_set_wakeups`: a request `ath11k_wmi_pno_check_and_convert`
+/// rejects (no match set: `!uc_networks_count` → -EINVAL) skips NLO — no
+/// `WMI_NETWORK_LIST_OFFLOAD_CONFIG`, no NLO_DETECTED — and the suspend
+/// continues; `nlo_enabled` was already set, so resume still stops NLO.
+/// Without `WMI_TLV_SERVICE_STA_KEEP_ALIVE` no keepalive is sent
+/// (`ath11k_mac_vif_set_keepalive`).
+fn smoke_ath11k_mac_wow_nlo_rejected_still_suspends() -> TestResult {
+    run(|| {
+        let (mut m, w) = wow_mac(false);
+        ensure!(
+            m.set_wowlan_config(Some(WowlanConfig {
+                net_detect: Some(nlo_for(Vec::new())),
+                ..Default::default()
+            }))
+            .is_ok(),
+            "SET_WOWLAN"
+        );
+        ensure!(
+            block(m.prepare_wowlan()).is_ok(),
+            "suspend continues without NLO"
+        );
+        let mut want = exp_wow_cleanup();
+        want.extend(exp_wow_tail(false));
+        ensure!(
+            same_cmds(&take_sent(&w), &want),
+            "no NLO command, no wake event, no keepalive"
+        );
+        m.mark_wow_armed(true);
+        ensure!(block(m.finish_wowlan_resume()).is_ok(), "WoW resume");
+        let sent = take_sent(&w);
+        ensure!(
+            sent.first() == Some(&nlo_config_stop_cmd(0)),
+            "resume stops NLO (nlo_enabled was set)"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_wow_nlo_rejected_still_suspends
+);
+
 fn smoke_ath11k_mac_connect_negatives() -> TestResult {
     run(|| {
         // VDEV_START_RESP with a failure status.

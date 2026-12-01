@@ -1281,16 +1281,32 @@ singleton hysteresis or the moving low/high range before
   16 match sets, 60 channels and two plans), advertises the corresponding
   wiphy limits plus `NL80211_FEATURE_ND_RANDOM_MAC_ADDR`, and translates the
   retained configuration into the WMI network-list-offload TLVs at WoW
-  entry. The stop form is sent before wake-event cleanup on failure and
-  resume. Linux also accepts up to 512 probe-request IE bytes for this
+  entry. As in `ath11k_vif_wow_set_wakeups`, a request the conversion
+  rejects skips NLO (no NLO command, no NLO_DETECTED) and the suspend
+  continues; the stop form is sent on failure cleanup and first on resume
+  whenever NLO was requested. Linux also accepts up to 512 probe-request IE bytes for this
   command although its NLO WMI layout cannot emit them; NARF retains and
   returns those bytes through `GET_WOWLAN` while preserving Linux's zero IE
   bitmap on the wire. The async system-PM hook flushes TX, clears stale WMI
   state, programs triggers, ARP/NS offload, optional GTK offload, filter and
   keepalive, enables WoW and waits for the HTC EP0
   suspend completion before stopping shadow timers, disabling CE/DP service
-  and moving MHI to M3. Resume forces M0, enables CE/DP, waits for
-  `WMI_WOW_WAKEUP_HOST_EVENTID`, and removes temporary state. Without a WoW
+  and moving MHI to M3. Every open vdev with a WoWLAN configuration is
+  armed whether or not it is associated (`ath11k_wow_set_wakeups` walks
+  every arvif; net-detect is for the unassociated station); a closed
+  interface has no vdev and is skipped, and with nothing to arm the cold
+  path below is taken (`__ieee80211_suspend` skips `drv_suspend` without
+  an open interface). Wake sources follow the WMI vdev type: a STA vdev
+  (station, P2P client, P2P device) gets disconnect (DEAUTH, DISASSOC,
+  BMISS, CSA), magic and NLO; an AP vdev (AP, GO) always gets DEAUTH,
+  DISASSOC, PROBE_REQ_WPS_IE, AUTH_REQ, ASSOC_REQ, HTT and RA_MATCH;
+  patterns apply to all; the events go out in ascending id order. ARP/NS
+  offload is sent for STA vdevs, GTK offload for an up STA vdev, the
+  keepalive only for STA vdevs with `WMI_TLV_SERVICE_STA_KEEP_ALIVE`.
+  Resume forces M0, enables CE/DP, waits for
+  `WMI_WOW_WAKEUP_HOST_EVENTID`, then (`ath11k_wow_op_resume` order) stops
+  NLO, clears the filter, disables ARP/NS + GTK offload and the keepalive;
+  wake events and patterns stay until the next suspend's cleanup. Without a WoW
   policy the station is disconnected/stopped, MHI powers down, and resume
   reconstructs firmware/CE/DP/WMI and the prior administrative vdev without
   silently reconnecting.

@@ -4050,11 +4050,23 @@ impl Ath11kNetdev<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw> {
     /// transport through MHI M3.  This must run before the synchronous S3
     /// device callbacks gate interrupts, so the WMI and MHI completions can
     /// still arrive.
-    pub async fn system_suspend_wowlan(&self) -> Result<(), i32> {
+    ///
+    /// `ath11k_wow_set_wakeups` arms every vif in `ar->arvifs` — every open
+    /// interface, associated or not (net-detect is for the unassociated
+    /// station). A closed interface has no vdev and nothing to arm. When no
+    /// open interface carries a WoWLAN configuration this returns
+    /// `Ok(false)` without touching the transport: `__ieee80211_suspend`
+    /// does not call `drv_suspend` without an open interface, and
+    /// `ath11k_core_suspend` then takes the default (cold) policy.
+    pub async fn system_suspend_wowlan(&self) -> Result<bool, i32> {
         let devices = pci_radio_devices(self.shared.radio_id);
         let mut armed: Vec<Arc<PciNetdev>> = Vec::new();
         for dev in devices {
             if dev.wowlan.lock().is_none() {
+                continue;
+            }
+            let open = dev.mac.lock().await.vif().is_some();
+            if !open {
                 continue;
             }
             if let Err(e) = dev.prepare_wowlan().await {
@@ -4069,7 +4081,7 @@ impl Ath11kNetdev<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw> {
             armed.push(dev);
         }
         if armed.is_empty() {
-            return Err(super::mac::errno::EINVAL);
+            return Ok(false);
         }
         if let Err(e) = self.shared.wowlan_hif_suspend().await {
             // The MHI transition did not complete, so CE/DP delivery remains
@@ -4079,7 +4091,7 @@ impl Ath11kNetdev<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw> {
             }
             return Err(e);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The inverse of [`Self::system_suspend_wowlan`]: restore MHI and host
@@ -4188,8 +4200,7 @@ impl Ath11kNetdev<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw> {
         let radio_wowlan = pci_radio_devices(self.shared.radio_id)
             .iter()
             .any(|dev| dev.wowlan.lock().is_some());
-        if radio_wowlan {
-            self.system_suspend_wowlan().await?;
+        if radio_wowlan && self.system_suspend_wowlan().await? {
             *self.system_pm.lock() = SystemPmMode::Wowlan;
         } else {
             self.system_suspend_cold().await?;

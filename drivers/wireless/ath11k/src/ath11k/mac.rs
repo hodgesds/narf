@@ -3261,10 +3261,6 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.arp_ns_offload = offload;
     }
 
-    fn supports_arp_ns_offload(&self) -> bool {
-        self.svc(WMI_TLV_SERVICE_ARPNS_OFFLOAD)
-    }
-
     /// Whether a previous `prepare_wowlan` received HTC's suspend-complete
     /// acknowledgement and still needs the matching resume cleanup.
     pub fn wow_armed(&self) -> bool {
@@ -3369,7 +3365,9 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     }
 
     /// Clear every prior ath11k wake event and WCN6855's 22 pattern slots,
-    /// reproducing `ath11k_wow_cleanup` before both reprogramming and resume.
+    /// reproducing `ath11k_wow_cleanup` before reprogramming and on a failed
+    /// suspend (`ath11k_wow_op_suspend`'s `cleanup:` edge); resume leaves
+    /// them armed, as Linux does.
     async fn wow_cleanup(&mut self, vdev_id: u32) -> Result<(), MacError> {
         for event in 0..wow_event::MAX {
             let cmd = wow_wakeup_event_cmd(vdev_id, event, false).expect("bounded WoW event");
@@ -3410,6 +3408,12 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     /// Program the per-vdev portion of `ath11k_wow_op_suspend`, up to and
     /// including `WMI_WOW_ENABLE_CMDID`.  The caller drops the MAC lock to
     /// await endpoint-zero's suspend response, then calls `mark_wow_armed`.
+    ///
+    /// `ath11k_wow_set_wakeups` (wow.c) arms every vif in `ar->arvifs`, i.e.
+    /// every added (open) interface, associated or not: net-detect exists
+    /// for the unassociated station, and the disconnect / magic-packet
+    /// triggers are armed on a down station vdev too. Only an interface
+    /// with no vdev (not open) has nothing to arm.
     pub async fn prepare_wowlan(&mut self) -> Result<(), MacError> {
         if !self.supports_wowlan() {
             return fail(step::WOWLAN, 0, errno::EOPNOTSUPP, "WoWLAN unsupported");
@@ -3417,8 +3421,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         let Some(config) = self.wowlan_config.clone() else {
             return fail(step::WOWLAN, 0, errno::EINVAL, "WoWLAN unconfigured");
         };
-        let Some(vdev_id) = self.vif.as_ref().filter(|v| v.is_up).map(|v| v.vdev_id) else {
-            return fail(step::WOWLAN, 0, errno::ENOTCONN, "WoWLAN vdev down");
+        let Some(vdev_id) = self.vif.as_ref().map(|v| v.vdev_id) else {
+            return fail(step::WOWLAN, 0, errno::ENODEV, "WoWLAN no vdev");
         };
         self.stop_nlo(vdev_id).await?;
         self.wow_cleanup(vdev_id).await?;
@@ -3437,61 +3441,74 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
 
     /// The post-cleanup half of [`Self::prepare_wowlan`].  Kept separate so
     /// the outer method can reproduce ath11k's single error-cleanup edge.
+    ///
+    /// `ath11k_vif_wow_set_wakeups` (wow.c): the wake sources follow the
+    /// WMI vdev type. An AP vdev (AP, P2P GO) always arms DEAUTH, DISASSOC,
+    /// PROBE_REQ_WPS_IE, AUTH_REQ, ASSOC_REQ, HTT and RA_MATCH. A STA vdev
+    /// (station, P2P client, P2P device) arms DEAUTH / DISASSOC / BMISS /
+    /// CSA for `disconnect`, MAGIC for `magic_pkt`, and net-detect: NLO is
+    /// marked enabled, and only when `ath11k_wmi_pno_check_and_convert`
+    /// accepts the request is `WMI_NETWORK_LIST_OFFLOAD_CONFIG` sent (its
+    /// result unchecked) and NLO_DETECTED armed; a rejected request is
+    /// skipped and the suspend continues. Packet patterns apply to every
+    /// vdev type. The wake events go out once all are known, in ascending
+    /// event-id order. `ath11k_wow_op_suspend` then runs the protocol
+    /// offloads (ARP/NS for a STA vdev, GTK for an up STA vdev), the
+    /// hardware data filter, the keepalive (`ath11k_mac_vif_set_keepalive`:
+    /// STA vdev with `WMI_TLV_SERVICE_STA_KEEP_ALIVE`) and `WOW_ENABLE`.
     async fn prepare_wowlan_after_cleanup(
         &mut self,
         vdev_id: u32,
         config: &WowlanConfig,
     ) -> Result<(), MacError> {
-        if let Some(nlo) = config.net_detect.as_ref() {
-            if !self.supports_nlo() {
-                return fail(
-                    step::WOWLAN,
-                    3,
-                    errno::EOPNOTSUPP,
-                    "WoW network-list offload unsupported",
-                );
-            }
-            if !self
-                .vif
-                .as_ref()
-                .is_some_and(|vif| vif.kind == VifKind::Station)
-            {
-                // Linux configures NLO only for a WMI STA vdev, never AP,
-                // P2P-client, or the P2P-device discovery vdev.
-                return fail(
-                    step::WOWLAN,
-                    3,
-                    errno::EINVAL,
-                    "WoW network-list offload vdev type",
-                );
-            }
-            let command = nlo_config_start_cmd(vdev_id, nlo)
-                .map_err(|error| MacError::new(step::WOWLAN, 3, error.errno()))?;
-            self.cmd(command, step::WOWLAN, 3, "WoW network-list offload start")
-                .await?;
-            self.nlo_armed = true;
-            let command = wow_wakeup_event_cmd(vdev_id, wow_event::NLO_DETECTED, true)
-                .expect("known NLO wake event");
-            self.cmd(command, step::WOWLAN, 3, "WoW network-list wake event")
-                .await?;
-        }
-        if config.disconnect {
+        let kind = self.vif.as_ref().map_or(VifKind::Station, |vif| vif.kind);
+        let mut wow_mask: u32 = 0;
+        if kind.is_ap() {
             for event in [
                 wow_event::DEAUTH,
                 wow_event::DISASSOC,
-                wow_event::BMISS,
-                wow_event::CSA,
+                wow_event::PROBE_REQ_WPS_IE,
+                wow_event::AUTH_REQ,
+                wow_event::ASSOC_REQ,
+                wow_event::HTT,
+                wow_event::RA_MATCH,
             ] {
-                let cmd = wow_wakeup_event_cmd(vdev_id, event, true).expect("known WoW event");
-                self.cmd(cmd, step::WOWLAN, 3, "WoW disconnect wake event")
-                    .await?;
+                wow_mask |= 1 << event;
             }
-        }
-        if config.magic_packet {
-            let cmd = wow_wakeup_event_cmd(vdev_id, wow_event::MAGIC_PACKET, true)
-                .expect("known WoW event");
-            self.cmd(cmd, step::WOWLAN, 4, "WoW magic-packet wake event")
-                .await?;
+        } else if kind.is_station() {
+            if config.disconnect {
+                for event in [
+                    wow_event::DEAUTH,
+                    wow_event::DISASSOC,
+                    wow_event::BMISS,
+                    wow_event::CSA,
+                ] {
+                    wow_mask |= 1 << event;
+                }
+            }
+            if config.magic_packet {
+                wow_mask |= 1 << wow_event::MAGIC_PACKET;
+            }
+            if let Some(nlo) = config.net_detect.as_ref() {
+                if !self.supports_nlo() {
+                    return fail(
+                        step::WOWLAN,
+                        3,
+                        errno::EOPNOTSUPP,
+                        "WoW network-list offload unsupported",
+                    );
+                }
+                // `ar->nlo_enabled = true` precedes the conversion, so the
+                // resume half stops NLO even when this request was skipped.
+                self.nlo_armed = true;
+                if let Ok(command) = nlo_config_start_cmd(vdev_id, nlo) {
+                    // `ath11k_wmi_wow_config_pno`'s result is not checked.
+                    let _ = self
+                        .cmd(command, step::WOWLAN, 3, "WoW network-list offload start")
+                        .await;
+                    wow_mask |= 1 << wow_event::NLO_DETECTED;
+                }
+            }
         }
         // Linux's `ath11k_vif_wow_set_wakeups` has no explicit GTK-error
         // event command: the enabled GTK-offload engine owns that wake
@@ -3504,14 +3521,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             let cmd = wow_add_pattern_cmd(vdev_id, id as u32, &pattern, &mask, offset)
                 .map_err(|e| MacError::new(step::WOWLAN, 5, e.errno()))?;
             self.cmd(cmd, step::WOWLAN, 5, "WoW packet pattern").await?;
+            wow_mask |= 1 << wow_event::PATTERN_MATCH;
         }
-        if !config.patterns.is_empty() {
-            let cmd = wow_wakeup_event_cmd(vdev_id, wow_event::PATTERN_MATCH, true)
-                .expect("known WoW event");
-            self.cmd(cmd, step::WOWLAN, 6, "WoW pattern wake event")
-                .await?;
+        for event in (0..wow_event::MAX).filter(|event| wow_mask & (1 << event) != 0) {
+            let cmd = wow_wakeup_event_cmd(vdev_id, event, true).expect("bounded WoW event");
+            self.cmd(cmd, step::WOWLAN, 6, "WoW wake event").await?;
         }
-        if self.supports_arp_ns_offload() {
+        // ath11k_wow_protocol_offload(ar, true).
+        if kind.is_station() {
             let cmd = arp_ns_offload_cmd(vdev_id, &self.arp_ns_offload, true)
                 .map_err(|e| MacError::new(step::WOWLAN, 7, e.errno()))?;
             self.cmd(cmd, step::WOWLAN, 7, "WoW ARP/NS offload").await?;
@@ -3530,17 +3547,9 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             "WoW hardware data filter",
         )
         .await?;
-        self.cmd(
-            sta_keepalive_cmd(&StaKeepaliveParams {
-                vdev_id,
-                enabled: true,
-                method: sta_keepalive_method::NULL_FRAME,
-                interval_secs: WMI_STA_KEEPALIVE_INTERVAL_DEFAULT,
-                src_ipv4: 0,
-                dst_ipv4: 0,
-                dest_mac: [0; 6],
-            }),
-            step::WOWLAN,
+        self.wow_keepalive(
+            vdev_id,
+            WMI_STA_KEEPALIVE_INTERVAL_DEFAULT,
             9,
             "WoW null-frame keepalive",
         )
@@ -3549,11 +3558,41 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             .await
     }
 
+    /// `ath11k_mac_vif_set_keepalive(arvif, NULL_FRAME, interval)`: only a
+    /// STA vdev, and only with `WMI_TLV_SERVICE_STA_KEEP_ALIVE`.
+    async fn wow_keepalive(
+        &mut self,
+        vdev_id: u32,
+        interval_secs: u32,
+        detail: u32,
+        what: &'static str,
+    ) -> Result<(), MacError> {
+        let station = self.vif.as_ref().is_some_and(|vif| vif.kind.is_station());
+        if !station || !self.svc(WMI_TLV_SERVICE_STA_KEEP_ALIVE) {
+            return Ok(());
+        }
+        self.cmd(
+            sta_keepalive_cmd(&StaKeepaliveParams {
+                vdev_id,
+                enabled: true,
+                method: sta_keepalive_method::NULL_FRAME,
+                interval_secs,
+                src_ipv4: 0,
+                dst_ipv4: 0,
+                dest_mac: [0; 6],
+            }),
+            step::WOWLAN,
+            detail,
+            what,
+        )
+        .await
+    }
+
     /// Abort a WoW transition that did not reach an HTC suspend ACK.  Linux
     /// takes the `cleanup:` path for the analogous failures; an armed
     /// transition instead follows the normal host-wakeup resume path.
     pub async fn abort_wowlan_prepare(&mut self) {
-        if let Some(vdev_id) = self.vif.as_ref().filter(|v| v.is_up).map(|v| v.vdev_id) {
+        if let Some(vdev_id) = self.vif.as_ref().map(|v| v.vdev_id) {
             let _ = self.stop_nlo(vdev_id).await;
             let _ = self.wow_cleanup(vdev_id).await;
         }
@@ -3576,17 +3615,25 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             .await
     }
 
-    /// The MAC-side remainder of `ath11k_wow_op_resume`: clear the receive
-    /// filter, obtain and disable GTK offload, stop null-frame keepalives,
-    /// then remove configured wake events/patterns.
+    /// The MAC-side remainder of `ath11k_wow_op_resume` (wow.c), in its
+    /// order: `ath11k_wow_nlo_cleanup` (NLO stop when it was enabled),
+    /// clear the hardware data filter, the protocol offloads off (ARP/NS
+    /// for a STA vdev; GTK: obtain the replay counter, then disable, for an
+    /// up STA vdev) and the keepalive off. Linux leaves the wake events and
+    /// patterns in firmware until the next suspend's `ath11k_wow_cleanup`.
+    /// Like the suspend half it covers the vdev whether or not it is
+    /// associated (a station that lost its AP while asleep still has a
+    /// filter, keepalive and NLO to undo).
     pub async fn finish_wowlan_resume(&mut self) -> Result<(), MacError> {
         if !self.wow_armed {
             return Ok(());
         }
-        let Some(vdev_id) = self.vif.as_ref().filter(|v| v.is_up).map(|v| v.vdev_id) else {
+        let Some(vdev_id) = self.vif.as_ref().map(|v| v.vdev_id) else {
             self.wow_armed = false;
             return Ok(());
         };
+        let station = self.vif.as_ref().is_some_and(|vif| vif.kind.is_station());
+        self.stop_nlo(vdev_id).await?;
         self.cmd(
             hw_data_filter_cmd(vdev_id, 0, false),
             step::WOWLAN,
@@ -3594,7 +3641,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             "WoW clear hardware data filter",
         )
         .await?;
-        if self.supports_arp_ns_offload() {
+        if station {
             let cmd = arp_ns_offload_cmd(vdev_id, &self.arp_ns_offload, false)
                 .map_err(|e| MacError::new(step::WOWLAN, 13, e.errno()))?;
             self.cmd(cmd, step::WOWLAN, 13, "WoW disable ARP/NS offload")
@@ -3603,23 +3650,13 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         if self.supports_gtk_rekey_offload() {
             self.set_gtk_rekey_offload(false).await?;
         }
-        self.cmd(
-            sta_keepalive_cmd(&StaKeepaliveParams {
-                vdev_id,
-                enabled: true,
-                method: sta_keepalive_method::NULL_FRAME,
-                interval_secs: WMI_STA_KEEPALIVE_INTERVAL_DISABLE,
-                src_ipv4: 0,
-                dst_ipv4: 0,
-                dest_mac: [0; 6],
-            }),
-            step::WOWLAN,
+        self.wow_keepalive(
+            vdev_id,
+            WMI_STA_KEEPALIVE_INTERVAL_DISABLE,
             14,
             "WoW disable null-frame keepalive",
         )
         .await?;
-        self.stop_nlo(vdev_id).await?;
-        self.wow_cleanup(vdev_id).await?;
         self.wow_armed = false;
         Ok(())
     }

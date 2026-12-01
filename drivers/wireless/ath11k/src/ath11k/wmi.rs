@@ -3221,6 +3221,13 @@ pub mod wow_event {
     pub const DISASSOC: u32 = 8;
     pub const PATTERN_MATCH: u32 = 9;
     pub const CSA: u32 = 10;
+    /// `WOW_PROBE_REQ_WPS_IE_EVENT` .. `WOW_RA_MATCH_EVENT`: the AP-vdev
+    /// wake sources `ath11k_vif_wow_set_wakeups` always arms.
+    pub const PROBE_REQ_WPS_IE: u32 = 11;
+    pub const AUTH_REQ: u32 = 12;
+    pub const ASSOC_REQ: u32 = 13;
+    pub const HTT: u32 = 14;
+    pub const RA_MATCH: u32 = 15;
     pub const MAX: u32 = 24;
 }
 
