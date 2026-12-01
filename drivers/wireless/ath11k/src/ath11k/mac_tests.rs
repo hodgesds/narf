@@ -270,6 +270,8 @@ pub(super) struct SaeAp {
     pub(super) reject: Option<u16>,
     /// Corrupt the AP's Confirm.
     pub(super) bad_confirm: bool,
+    /// SAE-EXT-KEY: bind the AP's (H2E) session to AKM 24.
+    pub(super) ext_key: bool,
 }
 
 impl Default for FwCfg {
@@ -668,6 +670,12 @@ impl World {
                     SaeSession::new_hunt_and_peck(&cfg.password, BSSID, OWN)
                 }
                 .with_test_seed([0x77; 64]);
+                if cfg.ext_key {
+                    let Ok(bound) = ap.with_akm_suite_selector([0x00, 0x0F, 0xAC, 24]) else {
+                        return;
+                    };
+                    ap = bound;
+                }
                 let own = ap.build_commit();
                 if ap.on_commit(&commit).is_err() {
                     return;

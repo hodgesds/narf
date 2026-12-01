@@ -197,17 +197,19 @@ fn element(id: u8, body: &[u8]) -> Vec<u8> {
 
 /// wpa_supplicant `wpa_supplicant_ssid_bss_match` + `wpa_supplicant_set_suites`
 /// for a station doing the data ciphers of [`rsn_cipher`] and the AKMs
-/// PSK (2), PSK-SHA256 (6) and SAE (8), with the PMF policy of a
-/// WPA2/WPA3-Personal profile: PMF optional for PSK (MFPC,
-/// NetworkManager's / iwd's default — standalone wpa_supplicant's `pmf=0`
-/// would leave it off), required for SAE (WPA3). The RSN element is used
+/// PSK (2), PSK-SHA256 (6), SAE (8) and SAE-EXT-KEY (24, H2E only),
+/// with the PMF policy of a WPA2/WPA3-Personal profile: PMF optional for
+/// PSK (MFPC, NetworkManager's / iwd's default — standalone
+/// wpa_supplicant's `pmf=0` would leave it off), required for SAE
+/// (WPA3). The RSN element is used
 /// when its ciphers, AKM and PMF match (`proto = RSN`); otherwise a PSK
 /// profile falls back to the WPA1 element (`proto = WPA`, wpa_supplicant's
 /// default `proto=WPA RSN`). The pairwise cipher is the AP's best by
 /// `wpa_pick_pairwise_cipher`, the group cipher the AP's. The AKM
-/// preference is wpa_supplicant's (SAE before PSK-SHA256 before PSK):
-/// [`SecurityConfig::Wpa3`] (a password) picks SAE when the AP offers it
-/// — transition mode included — and [`SecurityConfig::Wpa2`] (a PMK)
+/// preference is wpa_supplicant's (SAE-EXT-KEY before SAE before
+/// PSK-SHA256 before PSK): [`SecurityConfig::Wpa3`] (a password) picks
+/// SAE-EXT-KEY / SAE when the AP offers it — transition mode included —
+/// and [`SecurityConfig::Wpa2`] (a PMK)
 /// picks PSK-SHA256 / PSK. `Ok(None)` = Open.
 pub fn select_rsn(
     ies: &ParsedIes,
@@ -225,9 +227,12 @@ pub fn select_rsn(
             &[KeyMgmt::PskSha256, KeyMgmt::Psk][..],
             Credential::Pmk(*psk),
         ),
-        SecurityConfig::Wpa3 { password } => {
-            (&[KeyMgmt::Sae][..], Credential::Sae(password.clone()))
-        }
+        // SAE-EXT-KEY (AKM 24) before SAE, as `wpa_supplicant_set_suites`
+        // and the shared `association` plan order them.
+        SecurityConfig::Wpa3 { password } => (
+            &[KeyMgmt::SaeExtKey, KeyMgmt::Sae][..],
+            Credential::Sae(password.clone()),
+        ),
         // The supplicant in userspace chose the suites (its RSNE rides in
         // the association's elements).
         SecurityConfig::External(_) => return Ok(None),
@@ -264,17 +269,21 @@ fn select_rsn_proto(
         .filter_map(|&c| rsn_cipher(c))
         .collect();
     let pairwise = wpa::pick_pairwise_cipher(&offered).ok_or(refuse::RSN)?;
-    let Some(&key_mgmt) = want
-        .iter()
-        .find(|k| r.akms.contains(&Suite::standard(k.suite_type())))
-    else {
+    let ap_rsnxe = ies.rsnxe.as_ref().map(|b| element(EID_RSNX, b));
+    let h2e = rsnxe_capa(ap_rsnxe.as_deref()) & (1 << RSNX_CAPAB_SAE_H2E) != 0;
+    // AKM 24 runs SAE with Hash-to-Element only (hostap `sae_write_commit`
+    // carries its AKM Suite Selector element under H2E alone), so it needs
+    // the AP's RSNXE H2E bit.
+    let Some(&key_mgmt) = want.iter().find(|k| {
+        r.akms.contains(&Suite::standard(k.suite_type())) && (**k != KeyMgmt::SaeExtKey || h2e)
+    }) else {
         return Err(if matches!(cred, Credential::Sae(_)) {
             refuse::NO_SAE
         } else {
             refuse::RSN
         });
     };
-    let pmf_required = key_mgmt == KeyMgmt::Sae;
+    let pmf_required = key_mgmt.sae();
     let ap_mfpc = r.rsn_capabilities & rsn::RSN_CAP_MFP_CAPABLE != 0;
     let ap_mfpr = r.rsn_capabilities & rsn::RSN_CAP_MFP_REQUIRED != 0;
     // wpas_set_mgmt_group_cipher: the AP's (default AES-128-CMAC when
@@ -294,9 +303,7 @@ fn select_rsn_proto(
     if (pmf_required || ap_mfpr) && !mfp {
         return Err(refuse::PMF);
     }
-    let ap_rsnxe = ies.rsnxe.as_ref().map(|b| element(EID_RSNX, b));
-    let sae_h2e = key_mgmt == KeyMgmt::Sae
-        && rsnxe_capa(ap_rsnxe.as_deref()) & (1 << RSNX_CAPAB_SAE_H2E) != 0;
+    let sae_h2e = key_mgmt.sae() && h2e;
     Ok(RsnPlan {
         proto: Proto::Rsn,
         pairwise,
@@ -376,7 +383,9 @@ pub fn sta_rsn_ie(plan: &RsnPlan, wmm: bool) -> Vec<u8> {
 /// for PSK.
 pub fn sta_rsnxe(plan: &RsnPlan) -> Option<Vec<u8>> {
     // Field length (n - 1) = 0 in bits 0-3.
-    (plan.key_mgmt == KeyMgmt::Sae).then(|| alloc::vec![EID_RSNX, 1, 1 << RSNX_CAPAB_SAE_H2E])
+    plan.key_mgmt
+        .sae()
+        .then(|| alloc::vec![EID_RSNX, 1, 1 << RSNX_CAPAB_SAE_H2E])
 }
 
 /// `_ieee80211_is_robust_mgmt_frame`.

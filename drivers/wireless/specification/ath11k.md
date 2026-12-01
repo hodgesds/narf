@@ -1192,7 +1192,10 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   `wpa_supplicant_ssid_bss_match` / `wpa_supplicant_set_suites` /
   `wpa_gen_wpa_ie_rsn` / `wpa_sm_rx_eapol`):
   `SecurityConfig::Wpa2 { psk }` picks PSK-SHA256 (AKM 6) over PSK (2),
-  `Wpa3 { password }` picks SAE (8). Ciphers are ath11k's firmware set
+  `Wpa3 { password }` picks SAE-EXT-KEY (24, only when the AP's RSNXE has
+  H2E: its Commits carry the AKM Suite Selector, the 4-way uses
+  descriptor version 0 with HMAC-SHA-256 MICs) over SAE (8). Ciphers are
+  ath11k's firmware set
   (`ath11k_install_key`): the AP's group cipher (TKIP, CCMP-128/256,
   GCMP-128/256) and its best pairwise cipher in `wpa_pick_pairwise_cipher`
   order (CCMP-256, GCMP-256, CCMP, GCMP, TKIP); WEP and "use group" are

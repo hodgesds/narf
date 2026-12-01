@@ -1008,3 +1008,93 @@ kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_sec_tkip_countermeasures
 );
+
+/// SEC-3, SAE-EXT-KEY (AKM 24) over group 19: with an H2E AP offering
+/// AKMs 8 and 24 a password picks 24 (wpa_supplicant's order), the SAE
+/// Commits carry the AKM Suite Selector element and the 4-way runs with
+/// descriptor version 0 and HMAC-SHA-256 MICs (the fake AP verifies M2 /
+/// M4 for AKM 24). Without H2E the same AP is joined with AKM 8; an
+/// AKM-24-only AP without H2E is refused (NO_SAE).
+fn smoke_ath11k_sec_sae_ext_key() -> TestResult {
+    use super::mac::sec::{self, refuse};
+    run(|| {
+        let pw = b"wpa3-ext-key".to_vec();
+        let rsnxe = [0xF4, 0x01, 0x20];
+        let ap_rsne = rsne(4, &[4], &[8, 24], 0x00CC);
+        let mut sec_ies = ap_rsne.clone();
+        sec_ies.extend_from_slice(&rsnxe);
+        // Our RSNE: AKM 24, MFPC | MFPR | 16 PTKSA, PMKID count 0,
+        // BIP-CMAC-128; then our RSNXE (H2E).
+        let mut ours = rsne(4, &[4], &[24], 0x00CC);
+        ours.extend_from_slice(&[0x00, 0x00, 0x00, 0x0F, 0xAC, 0x06]);
+        ours[1] += 6;
+        ours.extend_from_slice(&rsnxe);
+        let reg = us_reg(false);
+        let cfg = FwCfg {
+            beacons: vec![(6, 50, beacon_sec(&BSSID, SSID, 6, Some(&sec_ies)))],
+            eapol: true,
+            ap_sec_ies: Some(sec_ies.clone()),
+            sta_ies: Some(ours),
+            sae: Some(SaeAp {
+                password: pw.clone(),
+                h2e: true,
+                ext_key: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (mut m, w) = started_mac(default_caps(), Some(&reg), cfg);
+        block(m.hw_scan(&[], &[2412, 2437], None, false)).unwrap();
+        let req = AssociateRequest {
+            security: SecurityConfig::Wpa3 {
+                password: pw.clone(),
+            },
+            ..wpa2_req()
+        };
+        ensure!(block(m.connect(&req)).is_ok(), "AKM 24 connect");
+        ensure!(
+            m.link()
+                .and_then(|l| l.rsn.as_ref())
+                .is_some_and(|p| p.key_mgmt == KeyMgmt::SaeExtKey && p.pmf_required),
+            "AKM 24 chosen, PMF required"
+        );
+        let g = w.lock();
+        ensure!(
+            g.ap.sae_rx.first().is_some_and(|(t, st, body)| *t == 1
+                && *st == 126
+                && body.len() > 98
+                && body.windows(4).any(|x| x == [0x00, 0x0F, 0xAC, 24])),
+            "H2E Commit with the AKM Suite Selector"
+        );
+        ensure!(
+            g.ap.km == Some(KeyMgmt::SaeExtKey) && g.ap.m2_mic_ok && g.ap.m2_rsn_ok && g.ap.m4_ok,
+            "AKM-24 4-way (HMAC-SHA-256 MICs) with the SAE PMK"
+        );
+        drop(g);
+        // Selection without H2E.
+        let wpa3 = SecurityConfig::Wpa3 { password: pw };
+        let ies = |parts: &[&[u8]]| frame::ParsedIes::parse(&parts.concat());
+        let p = sec::select_rsn(&ies(&[&ap_rsne]), 0x0411, &wpa3)
+            .unwrap()
+            .unwrap()
+            .0;
+        ensure!(p.key_mgmt == KeyMgmt::Sae, "no H2E: AKM 8");
+        ensure!(
+            sec::select_rsn(&ies(&[&rsne(4, &[4], &[24], 0x00CC)]), 0x0411, &wpa3)
+                == Err(refuse::NO_SAE),
+            "AKM 24 only, no H2E: refused"
+        );
+        let p = sec::select_rsn(&ies(&[&ap_rsne, &rsnxe]), 0x0411, &wpa3)
+            .unwrap()
+            .unwrap()
+            .0;
+        ensure!(
+            p.key_mgmt == KeyMgmt::SaeExtKey
+                && p.sae_h2e
+                && sec::sta_rsnxe(&p) == Some(rsnxe.to_vec()),
+            "H2E: AKM 24 with our RSNXE"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_sec_sae_ext_key);

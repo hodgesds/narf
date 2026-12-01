@@ -12,6 +12,9 @@
 //! 126), hunting and pecking otherwise (status 0) — wpa_supplicant with
 //! `sae_pwe=2` (both). Group 19 only (wpa_supplicant's default list is
 //! 19, 20, 21; NARF has P-256 only, so a status 77 ends the attempt).
+//! SAE-EXT-KEY (AKM 24) is SAE over H2E with the AKM Suite Selector
+//! element in both Commits (`sae_write_commit` / `sae_parse_commit`);
+//! with group 19 its PMK is the same 32 octets.
 //! SAE-PK validates the AP's Confirm-carried public-key proof when the
 //! password is a SAE-PK fingerprint. Password identifiers and FT-SAE (AKM 9)
 //! remain unsupported; the latter needs FT authentication with MDE / FTE and
@@ -21,6 +24,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use narf_wireless::eapol::KeyMgmt;
 use narf_wireless::sae::{pk, SaeError, SaeSession, SaeState};
 
 use super::super::mac_frame::{self as frame, stype};
@@ -106,6 +110,12 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         } else {
             SaeSession::new_hunt_and_peck(password, own, bssid)
         };
+        if plan.key_mgmt == KeyMgmt::SaeExtKey {
+            // select_rsn picks AKM 24 only with H2E, which this needs.
+            sae = sae
+                .with_akm_suite_selector([0x00, 0x0F, 0xAC, KeyMgmt::SaeExtKey.suite_type()])
+                .map_err(|_| MacError::new(step::SAE_PWE, 1, errno::EINVAL))?;
+        }
         // Keep secure entropy in the driver's fallible provider. Failed
         // partial samples stay private to the session and are never committed.
         let mut entropy_error = None;
