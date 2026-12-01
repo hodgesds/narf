@@ -1728,10 +1728,6 @@ pub fn complete_tx_timestamp(name: &str, event: crate::nic::Timestamp) -> bool {
     true
 }
 
-#[cfg(any(test, feature = "kernel-test"))]
-#[path = "raw_tstamp_tests.rs"]
-mod tstamp_tests;
-
 // ── PACKET_FANOUT (`fanout_add`, `packet_rcv_fanout`) ──────────────────────
 
 /// Fanout modes (`PACKET_FANOUT_*`, include/uapi/linux/if_packet.h).
@@ -2236,3 +2232,7 @@ impl PacketSock {
 
 #[allow(dead_code)]
 const _: (i32, i32) = (ENOMEM, EPERM);
+
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "raw_tstamp_tests.rs"]
+mod tstamp_tests;

@@ -24,6 +24,25 @@ pub struct LinkReq<'a> {
     pub address: Option<[u8; 6]>,
     /// The sender's network namespace.
     pub net_ns_id: u64,
+    /// `IFLA_ADDRESS` as given, whatever its length (a kind's `validate`
+    /// checks it).
+    pub address_raw: Option<&'a [u8]>,
+    /// `IFLA_MTU` (`rtnl_create_link` sets `dev->mtu` from it).
+    pub mtu: Option<u32>,
+}
+
+/// The extended-ACK text a kind's op set with `NL_SET_ERR_MSG_MOD` while
+/// failing; the rtnetlink caller takes it with [`take_extack`].
+static EXTACK: IrqSafeSpinLock<Option<&'static str>> = IrqSafeSpinLock::new(None);
+
+/// `NL_SET_ERR_MSG(extack, msg)` from inside a kind's op.
+pub fn set_extack(msg: &'static str) {
+    *EXTACK.lock() = Some(msg);
+}
+
+/// The message the last failing op set, cleared.
+pub fn take_extack() -> Option<&'static str> {
+    EXTACK.lock().take()
 }
 
 /// `ops->validate` with the kind's `IFLA_INFO_DATA` policy parse.
@@ -70,6 +89,7 @@ pub fn rtnl_link_register(ops: &'static RtnlLinkOps) -> Result<(), i32> {
 /// The built-in kinds (Linux: their modules' `rtnl_link_register`).
 fn ensure_builtin() {
     let _ = rtnl_link_register(&crate::macsec::dev::MACSEC_LINK_OPS);
+    let _ = rtnl_link_register(&crate::vlan::VLAN_LINK_OPS);
 }
 
 /// `rtnl_link_ops_get(kind)`.

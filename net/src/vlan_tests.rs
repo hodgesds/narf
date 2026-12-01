@@ -351,7 +351,11 @@ fn capture_meta(frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
 }
 
 fn put(body: &mut Vec<u8>, kind: u16, payload: &[u8]) {
-    crate::rtnl_link::put_attr(body, kind, payload);
+    let len = 4 + payload.len();
+    body.extend_from_slice(&(len as u16).to_ne_bytes());
+    body.extend_from_slice(&kind.to_ne_bytes());
+    body.extend_from_slice(payload);
+    body.resize(body.len() + ((len + 3) & !3) - len, 0);
 }
 
 fn nlmsg(kind: u16, flags: u16, seq: u32, body: &[u8]) -> Vec<u8> {
@@ -434,9 +438,17 @@ fn newlink_body(v: &NewVlan<'_>, ifindex: i32) -> Vec<u8> {
         put(&mut data, attr, &nest);
     }
     let mut info = Vec::new();
-    put(&mut info, crate::rtnl_link::IFLA_INFO_KIND, b"vlan\0");
+    put(
+        &mut info,
+        crate::netlink_route::link_ops::IFLA_INFO_KIND,
+        b"vlan\0",
+    );
     if !v.no_data {
-        put(&mut info, crate::rtnl_link::IFLA_INFO_DATA, &data);
+        put(
+            &mut info,
+            crate::netlink_route::link_ops::IFLA_INFO_DATA,
+            &data,
+        );
     }
     put(&mut b, crate::netlink_route::IFLA_LINKINFO, &info);
     b
@@ -694,7 +706,11 @@ fn smoke_vlan_device_registration_and_fill_info() -> TestResult {
     // RTM_GETLINK dump filtered by kind.
     let mut b = alloc::vec![0u8; 16];
     let mut info = Vec::new();
-    put(&mut info, crate::rtnl_link::IFLA_INFO_KIND, b"vlan\0");
+    put(
+        &mut info,
+        crate::netlink_route::link_ops::IFLA_INFO_KIND,
+        b"vlan\0",
+    );
     put(&mut b, crate::netlink_route::IFLA_LINKINFO, &info);
     let dump = crate::netlink_route::build_dump(&nlmsg(
         crate::netlink_route::RTM_GETLINK,

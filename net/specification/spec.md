@@ -1116,11 +1116,13 @@ existing device returns `EEXIST` under `NLM_F_EXCL` and `EOPNOTSUPP` under
 `NLM_F_CREATE`. An invalid (multicast or all-zero) `IFLA_ADDRESS` returns
 `EADDRNOTAVAIL`.
 
-Link kinds (`rtnl_link::RtnlLinkOps`, Linux `rtnl_link_ops`; registered:
-`vlan`) follow `rtnl_newlink`: `IFLA_LINKINFO` / `IFLA_INFO_KIND` selects
-the ops (`rtnl_link::ops_get`) and their `validate` runs on the request
-(`rtnl_link::LinkRequest`: ifinfomsg flags, `IFLA_IFNAME`, `IFLA_LINK`,
-`IFLA_MTU`, `IFLA_ADDRESS`, `IFLA_INFO_DATA`) before the device lookup.
+Link kinds (`netlink_route::link_ops::RtnlLinkOps`, Linux `rtnl_link_ops`;
+built in: `macsec`, `vlan`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
+`IFLA_INFO_KIND` selects the ops (`rtnl_link_ops_get`) and their `validate`
+runs on the request (`link_ops::LinkReq`: `IFLA_IFNAME`, `IFLA_LINK`,
+`IFLA_ADDRESS` as a MAC and as given (`address_raw`), `IFLA_MTU`, plus
+`IFLA_INFO_DATA`) before the device lookup; a failing op's
+`link_ops::set_extack` text becomes the extended ACK.
 `IFLA_INFO_DATA` for an existing device goes to its own kind's
 `changelink`, else `EOPNOTSUPP`. Creating (`NLM_F_CREATE`, no device) is
 `EOPNOTSUPP` with `IFLA_MAP` / `IFLA_PROTINFO` or without a kind ("Unknown
@@ -2019,6 +2021,10 @@ frame arrived with, outermost first). In Linux's order:
   `PACKET_OTHERHOST` (`RxSkb::vlan_otherhost`); VID 0 over another tag
   strips the priority tag and examines the inner one, at most
   `VLAN_MAX_DEPTH` (8) deep (deeper is dropped); the tag is then cleared.
+- `skb->dev->rx_handler` (`iface::run_rx_handler`, MACsec) after
+  `vlan_do_receive` found no VLAN device and before `check_vlan_id` (Linux's
+  order): consumed stops, a window passed on
+  becomes the frame.
 - The protocol-specific hooks (`raw_sock::deliver_ptype_base(dev, orig,
   skb)`: unbound hooks, hooks bound to `orig_dev` and to `skb->dev`;
   `PACKET_ORIGDEV` reports `orig_dev` as `sll_ifindex`).
@@ -2129,7 +2135,8 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
   carrier down (not with `BRIDGE_BINDING`).
 - MTU above the link's: `ERANGE` (`vlan_dev_change_mtu`). An invalid new
   address: `EADDRNOTAVAIL`.
-- The link's events (`vlan_device_event`, raised from `iface`): up / down
+- The link's events (`vlan_device_event` on the netdev notifier chain,
+  registered with the first VLAN device): up / down
   brings non-loose VLAN devices up / down (`vlan_dev_work`); a carrier
   change transfers to every VLAN device (`netif_stacked_transfer_operstate`,
   not with `BRIDGE_BINDING`); a smaller MTU shrinks larger VLAN devices; an

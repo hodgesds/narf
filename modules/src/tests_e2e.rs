@@ -2542,18 +2542,18 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
     // needs an Atlantic function: the in-kernel smokes in `modules/kabi`
     // run the same channels with a fixture device.)
     const CONTROL_PLANE: [&[u8]; 12] = [
-        b"narf_netif_set_ethtool_callback",
-        b"narf_netif_set_driver_info",
-        b"narf_netif_set_fw_version",
-        b"narf_hwmon_register",
-        b"narf_phc_register",
-        b"narf_phc_clock_event",
-        b"narf_macsec_set_offload",
-        b"narf_macsec_secy_get",
-        b"narf_pci_register_shutdown",
-        b"narf_pci_of_node_props",
-        b"narf_pci_intx_bind",
-        b"narf_mmio_read64",
+        b"narf_netif_set_ethtool_callback\0",
+        b"narf_netif_set_driver_info\0",
+        b"narf_netif_set_fw_version\0",
+        b"narf_hwmon_register\0",
+        b"narf_phc_register\0",
+        b"narf_phc_clock_event\0",
+        b"narf_macsec_set_offload\0",
+        b"narf_macsec_secy_get\0",
+        b"narf_pci_register_shutdown\0",
+        b"narf_pci_of_node_props\0",
+        b"narf_pci_intx_bind\0",
+        b"narf_mmio_read64\0",
     ];
     let imports = CONTROL_PLANE
         .iter()
@@ -2578,6 +2578,7 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
         b"narf_xdp_run\0",
     ];
     if let Some(missing) = DATAPATH
+        .iter()
         .find(|needle| !image.windows(needle.len()).any(|w| w == **needle))
     {
         narf_console::write_str(&format!(

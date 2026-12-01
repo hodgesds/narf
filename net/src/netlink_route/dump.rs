@@ -854,9 +854,10 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
                     // dump to its devices; an unknown one does not filter.
                     IFLA_LINKINFO => {
                         let raw = attr_payload(d.req, attr);
-                        kind_ops = crate::rtnl_link::parse_linkinfo(raw)
-                            .0
-                            .and_then(crate::rtnl_link::ops_get)
+                        kind_ops = super::link_ops::parse_linkinfo(raw)
+                            .ok()
+                            .and_then(|(kind, _)| kind)
+                            .and_then(super::link_ops::rtnl_link_ops_get)
                             .map(|ops| ops.kind);
                     }
                     _ => {
@@ -880,7 +881,7 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
             continue;
         }
         // `link_kind_filtered`.
-        if kind_ops.is_some_and(|kind| link.linkinfo.as_ref().map(|l| l.2) != Some(kind)) {
+        if kind_ops.is_some_and(|kind| link.kind != Some(kind)) {
             continue;
         }
         d.push(build_newlink(link, d.seq, 0), flags);

@@ -105,10 +105,19 @@ pub enum NicError {
     NoSpace,
     /// `-ERANGE`.
     Range,
-    /// `-ENODEV`.
+    /// `-ENODEV` (`dev_open` on a detached device; the Antigua PTP
+    /// clock ops before a TSG clock is selected).
     NoDevice,
-    /// `-EREMOTEIO`.
+    /// `-EREMOTEIO` (`aq_ptp_hwtstamp_config_set`: the PTP filters
+    /// could not be programmed).
     RemoteIo,
+    /// `-ETIME` (the MIF RAM semaphore could not be forced,
+    /// `hw_atl_utils_fw_downld_dwords`; the A2 shared-buffer
+    /// transaction counter never settled).
+    Time,
+    /// `-1` (`-EPERM`): the bare `return -1` paths
+    /// (`hw_atl_utils_fw_rpc_call` without `ATL_HW_CHIP_MIPS`).
+    Perm,
     /// `-ENOENT` (`aq_del_fvlan_by_vlan`: no VLAN rule for the id).
     NoEntry,
     /// `-EEXIST` (`aq_check_rule`: the same filter is already set).
@@ -117,14 +126,6 @@ pub enum NicError {
     BadRqc,
     /// `-EMSGSIZE` (`aq_get_rxnfc_all_rules`: `rule_cnt` too small).
     MsgSize,
-    /// `-ETIME` (the MIF RAM semaphore could not be forced,
-    /// `hw_atl_utils_fw_downld_dwords`; the A2 shared-buffer
-    /// transaction counter never settled).
-    Time,
-    /// `-1` (`-EPERM`): the bare `return -1` paths
-    /// (`hw_atl_utils_fw_rpc_call` without `ATL_HW_CHIP_MIPS`).
-    Perm,
-    /// `-ENODEV` (`dev_open` on a detached device).
     /// Catch-all with a message.
     Other(&'static str),
 }
@@ -152,12 +153,12 @@ impl NicError {
             NicError::Range => ERANGE,
             NicError::NoDevice => ENODEV,
             NicError::RemoteIo => EREMOTEIO,
+            NicError::Time => ETIME,
+            NicError::Perm => EPERM,
             NicError::NoEntry => ENOENT,
             NicError::Exists => EEXIST,
             NicError::BadRqc => EBADRQC,
             NicError::MsgSize => EMSGSIZE,
-            NicError::Time => ETIME,
-            NicError::Perm => EPERM,
             NicError::Other(_) => EIO,
         }
     }

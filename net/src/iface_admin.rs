@@ -297,13 +297,6 @@ pub(crate) fn apply(
     drop(publish);
     let device = effects.device;
     effects.notify();
-    // 8021q NETDEV_CHANGEMTU / NETDEV_CHANGEADDR for a device without a
-    // control hook (one with a hook reports them from `try_set_*`).
-    match (change, device) {
-        (Change::Mtu(_), None) => crate::vlan::real_dev_mtu_event(admin.iface_name()),
-        (Change::Mac(_), None) => crate::vlan::real_dev_addr_event(admin.iface_name()),
-        _ => {}
-    }
     // Hardware-aware commit for DeviceControl interfaces, preserving the
     // driver's Linux errno.
     let result = match device {

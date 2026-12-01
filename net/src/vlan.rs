@@ -2,8 +2,8 @@
 //! `vlan_core.c`, `vlan_netlink.c`).
 //!
 //! `ip link add link eth0 name eth0.100 type vlan id 100 [protocol 802.1ad]`
-//! creates a device through the rtnl link kind `vlan` ([`VLAN_LINK_OPS`],
-//! [`crate::rtnl_link`]). It is an ordinary interface in the registry whose
+//! creates a device through the rtnl link kind `vlan` ([`VLAN_LINK_OPS`] in
+//! `netlink_route::link_ops`). It is an ordinary interface in the registry whose
 //! transmit hook tags the frame and hands it to the real device, and whose
 //! receive side is [`vlan_do_receive`] in the receive core.
 //!
@@ -59,6 +59,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::{self, NetIfaceSnapshot};
+use crate::netdev_notifier as nn;
+use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
 use crate::rx_core::{RxSkb, VLAN_HLEN, VLAN_VID_MASK};
 
 /// `enum vlan_flags` (include/uapi/linux/if_vlan.h).
@@ -256,40 +258,37 @@ fn valid_ether_addr(mac: &[u8]) -> bool {
 }
 
 /// `vlan_validate`.
-fn vlan_validate(
-    req: &crate::rtnl_link::LinkRequest<'_>,
-    msg: &mut Option<&'static str>,
-) -> Result<(), i32> {
-    if let Some(addr) = req.address {
+fn vlan_validate(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<(), i32> {
+    if let Some(addr) = req.address_raw {
         if addr.len() != 6 {
-            *msg = Some("8021q: Invalid link address");
+            link_ops::set_extack("8021q: Invalid link address");
             return Err(EINVAL);
         }
         if !valid_ether_addr(addr) {
-            *msg = Some("8021q: Invalid link address");
+            link_ops::set_extack("8021q: Invalid link address");
             return Err(EADDRNOTAVAIL);
         }
     }
-    let Some(raw) = req.data else {
-        *msg = Some("8021q: VLAN properties not specified");
+    let Some(raw) = data else {
+        link_ops::set_extack("8021q: VLAN properties not specified");
         return Err(EINVAL);
     };
     let data = parse_data(raw)?;
     if let Some(proto) = data.protocol {
         if proto != ETH_P_8021Q && proto != ETH_P_8021AD {
-            *msg = Some("8021q: Invalid VLAN protocol");
+            link_ops::set_extack("8021q: Invalid VLAN protocol");
             return Err(EPROTONOSUPPORT);
         }
     }
     if let Some(id) = data.id {
         if id >= VLAN_VID_MASK {
-            *msg = Some("8021q: Invalid VLAN id");
+            link_ops::set_extack("8021q: Invalid VLAN id");
             return Err(ERANGE);
         }
     }
     if let Some((flags, mask)) = data.flags {
         if flags & mask & !VLAN_FLAGS_KNOWN != 0 {
-            *msg = Some("8021q: Invalid VLAN flags");
+            link_ops::set_extack("8021q: Invalid VLAN flags");
             return Err(EINVAL);
         }
     }
@@ -367,32 +366,29 @@ fn find_dev(real_ifindex: u32, proto: u16, vid: u16) -> Option<Vlan> {
 }
 
 /// `vlan_newlink` + `register_vlan_dev` + `vlan_dev_init`.
-fn vlan_newlink(
-    req: &crate::rtnl_link::LinkRequest<'_>,
-    msg: &mut Option<&'static str>,
-) -> Result<String, i32> {
-    let data = req.data.map(parse_data).transpose()?.unwrap_or_default();
+fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
+    let data = data.map(parse_data).transpose()?.unwrap_or_default();
     let Some(vid) = data.id else {
-        *msg = Some("8021q: VLAN id not specified");
+        link_ops::set_extack("8021q: VLAN id not specified");
         return Err(EINVAL);
     };
     let Some(link) = req.link else {
-        *msg = Some("8021q: link not specified");
+        link_ops::set_extack("8021q: link not specified");
         return Err(EINVAL);
     };
     let Some(real) = iface::by_index_in(req.net_ns_id, link) else {
-        *msg = Some("8021q: link does not exist");
+        link_ops::set_extack("8021q: link does not exist");
         return Err(ENODEV);
     };
     let proto = data.protocol.unwrap_or(ETH_P_8021Q);
     // `vlan_check_real_dev`: only Ethernet devices (NARF has no
     // NETIF_F_VLAN_CHALLENGED driver), one device per (proto, VID).
     if real.hatype() != crate::raw_sock::ARPHRD_ETHER {
-        *msg = Some("8021q: VLANs not supported on device");
+        link_ops::set_extack("8021q: VLANs not supported on device");
         return Err(EOPNOTSUPP);
     }
     if find_dev(real.ifindex, proto, vid).is_some() {
-        *msg = Some("8021q: VLAN device already exists");
+        link_ops::set_extack("8021q: VLAN device already exists");
         return Err(EEXIST);
     }
     // `rtnl_create_link`: `dev_validate_mtu` against the VLAN device's own
@@ -430,14 +426,11 @@ fn vlan_newlink(
         synced: RxMode::default(),
     };
     apply_changes(&mut v, &data)?;
+    ensure_notifier();
     // `register_vlan_dev`: the VID on the real device first.
     iface::vlan_vid_add(&real.name, proto, vid)?;
     let (mac, stolen) = match req.address {
-        Some(addr) => {
-            let mut mac = [0u8; 6];
-            mac.copy_from_slice(addr);
-            (mac, false)
-        }
+        Some(addr) => (addr, false),
         None => (real.mac, true),
     };
     let name = iface::register_with_context(&pattern, mac, v.id, vlan_dev_hard_start_xmit);
@@ -503,12 +496,8 @@ fn transfer_operstate(name: &str, real: &NetIfaceSnapshot) {
 }
 
 /// `vlan_changelink`.
-fn vlan_changelink(
-    name: &str,
-    req: &crate::rtnl_link::LinkRequest<'_>,
-    _msg: &mut Option<&'static str>,
-) -> Result<(), i32> {
-    let data = req.data.map(parse_data).transpose()?.unwrap_or_default();
+fn vlan_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
+    let data = data.map(parse_data).transpose()?.unwrap_or_default();
     let mut g = VLANS.lock();
     let v = g.iter_mut().find(|v| v.name == name).ok_or(ENODEV)?;
     apply_changes(v, &data)
@@ -540,18 +529,31 @@ fn vlan_owns(name: &str) -> bool {
     is_vlan_dev(name)
 }
 
-/// `vlan_fill_info` (`IFLA_INFO_DATA`) and `vlan_dev_get_iflink`
-/// (`IFLA_LINK`).
-fn vlan_fill_info(name: &str) -> Option<(Option<u32>, Vec<u8>)> {
+/// `vlan_dev_get_iflink`: the real device.
+fn vlan_get_iflink(name: &str) -> Option<u32> {
+    vlan_dev_info(name).map(|(real, _, _, _)| real)
+}
+
+/// `nla_put`.
+fn put_attr(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+    let len = 4 + payload.len();
+    out.extend_from_slice(&(len as u16).to_ne_bytes());
+    out.extend_from_slice(&kind.to_ne_bytes());
+    out.extend_from_slice(payload);
+    out.resize(out.len() + ((len + 3) & !3) - len, 0);
+}
+
+/// `vlan_fill_info`: the `IFLA_INFO_DATA` attributes.
+fn vlan_fill_info(name: &str) -> Option<Vec<u8>> {
     let v = VLANS.lock().iter().find(|v| v.name == name).cloned()?;
     let mut out = Vec::new();
-    crate::rtnl_link::put_attr(&mut out, IFLA_VLAN_PROTOCOL, &v.proto.to_be_bytes());
-    crate::rtnl_link::put_attr(&mut out, IFLA_VLAN_ID, &v.vid.to_ne_bytes());
+    put_attr(&mut out, IFLA_VLAN_PROTOCOL, &v.proto.to_be_bytes());
+    put_attr(&mut out, IFLA_VLAN_ID, &v.vid.to_ne_bytes());
     if v.flags != 0 {
         let mut f = Vec::with_capacity(8);
         f.extend_from_slice(&v.flags.to_ne_bytes());
         f.extend_from_slice(&u32::MAX.to_ne_bytes());
-        crate::rtnl_link::put_attr(&mut out, IFLA_VLAN_FLAGS, &f);
+        put_attr(&mut out, IFLA_VLAN_FLAGS, &f);
     }
     let mapping = |from: u32, to: u32| {
         let mut m = Vec::with_capacity(8);
@@ -563,14 +565,10 @@ fn vlan_fill_info(name: &str) -> Option<(Option<u32>, Vec<u8>)> {
         let mut nest = Vec::new();
         for (i, prio) in v.ingress_priority_map.iter().enumerate() {
             if *prio != 0 {
-                crate::rtnl_link::put_attr(
-                    &mut nest,
-                    IFLA_VLAN_QOS_MAPPING,
-                    &mapping(i as u32, *prio),
-                );
+                put_attr(&mut nest, IFLA_VLAN_QOS_MAPPING, &mapping(i as u32, *prio));
             }
         }
-        crate::rtnl_link::put_attr(&mut out, IFLA_VLAN_INGRESS_QOS, &nest);
+        put_attr(&mut out, IFLA_VLAN_INGRESS_QOS, &nest);
     }
     if !v.egress.is_empty() {
         // Linux walks the 16 buckets (`priority & 0xF`), newest first in
@@ -579,7 +577,7 @@ fn vlan_fill_info(name: &str) -> Option<(Option<u32>, Vec<u8>)> {
         for bucket in 0..16u32 {
             for (prio, qos) in v.egress.iter().rev() {
                 if prio & 0xf == bucket {
-                    crate::rtnl_link::put_attr(
+                    put_attr(
                         &mut nest,
                         IFLA_VLAN_QOS_MAPPING,
                         &mapping(*prio, u32::from((qos >> 13) & 0x7)),
@@ -587,20 +585,21 @@ fn vlan_fill_info(name: &str) -> Option<(Option<u32>, Vec<u8>)> {
                 }
             }
         }
-        crate::rtnl_link::put_attr(&mut out, IFLA_VLAN_EGRESS_QOS, &nest);
+        put_attr(&mut out, IFLA_VLAN_EGRESS_QOS, &nest);
     }
-    Some((Some(v.real_ifindex), out))
+    Some(out)
 }
 
 /// The `vlan` rtnl link kind (`vlan_link_ops`).
-pub static VLAN_LINK_OPS: crate::rtnl_link::RtnlLinkOps = crate::rtnl_link::RtnlLinkOps {
+pub static VLAN_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     kind: "vlan",
     validate: vlan_validate,
     newlink: vlan_newlink,
-    changelink: vlan_changelink,
-    dellink: vlan_dellink,
+    changelink: Some(vlan_changelink),
+    dellink: Some(vlan_dellink),
     owns: vlan_owns,
     fill_info: vlan_fill_info,
+    get_iflink: vlan_get_iflink,
 };
 
 /// What [`vlan_do_receive`] did with a tagged frame.
@@ -1026,6 +1025,54 @@ pub(crate) fn dev_unregistered(name: &str) {
     };
     if let Some(real) = iface::lookup_ifindex(v.real_ifindex) {
         let _ = iface::vlan_vid_del(&real.name, v.proto, v.vid);
+    }
+}
+
+/// `vlan_device_event` / `vlan_dev_work` for a VLAN device's real device
+/// and for VLAN devices themselves, on the netdev notifier chain.
+fn vlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
+    if !active() {
+        return nn::NOTIFY_DONE;
+    }
+    let name = info.dev.name.as_str();
+    match event {
+        nn::NETDEV_UP | nn::NETDEV_DOWN => real_dev_link_event(name),
+        nn::NETDEV_CHANGE => real_dev_carrier_event(name),
+        nn::NETDEV_CHANGEMTU => real_dev_mtu_event(name),
+        nn::NETDEV_CHANGEADDR => real_dev_addr_event(name),
+        nn::NETDEV_FEAT_CHANGE => real_dev_features_event(name),
+        nn::NETDEV_UNREGISTER => {
+            dev_unregistered(name);
+            real_dev_unregister(info.dev.ifindex);
+        }
+        _ => {}
+    }
+    nn::NOTIFY_DONE
+}
+
+/// `vlan_notifier_block`.
+static VLAN_NOTIFIER: nn::NotifierBlock = nn::NotifierBlock {
+    notifier_call: vlan_device_event,
+    priority: 0,
+};
+
+/// `register_netdevice_notifier(&vlan_notifier_block)` (`vlan_proto_init`),
+/// done when the first VLAN device is created.
+fn ensure_notifier() {
+    static REGISTERED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !REGISTERED.swap(true, Ordering::AcqRel) {
+        let _ = nn::register_netdevice_notifier(&VLAN_NOTIFIER);
+    }
+}
+
+/// `NETDEV_FEAT_CHANGE` → `vlan_transfer_features`: the VLAN devices take
+/// the real device's offloads again.
+fn real_dev_features_event(name: &str) {
+    let Some(real) = iface::lookup(name) else {
+        return;
+    };
+    for v in on_real(real.ifindex) {
+        iface::set_offloads(&v.name, vlan_offloads(&real, v.proto));
     }
 }
 

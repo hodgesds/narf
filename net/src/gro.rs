@@ -66,6 +66,9 @@ pub struct GroSkb<'a> {
     /// `skb_network_offset`: the MAC header (`compare_ether_header` over
     /// `frame[..net_off]`) ends here and the IPv4 header starts.
     pub net_off: usize,
+    /// `skb_record_rx_queue`: kept on the merged frame (`skb_get_rx_queue`
+    /// survives GRO), from its first segment.
+    pub queue: Option<u16>,
     /// `skb->ip_summed == CHECKSUM_UNNECESSARY` from the driver:
     /// `NAPI_GRO_CB(skb)->csum_cnt` is non-zero, so `tcp4_gro_receive`'s
     /// `skb_gro_checksum_validate` does not sum the TCP checksum. The IPv4
@@ -93,6 +96,7 @@ struct Held {
     net_ns_id: u64,
     tags: crate::rx_core::TagTrail,
     hash: u32,
+    queue: Option<u16>,
     net_off: usize,
     key: FlowKey,
     frame: Vec<u8>,
@@ -135,6 +139,8 @@ pub struct Released {
     pub net_off: usize,
     /// `skb->hash` of the first segment.
     pub hash: u32,
+    /// The RX queue the first segment recorded.
+    pub queue: Option<u16>,
 }
 
 /// Per-RX-queue GRO coalescer. Create one per RX pump; `offer` each frame and
@@ -293,6 +299,7 @@ fn finalize(mut h: Held) -> Released {
         frame: h.frame,
         net_off: h.net_off,
         hash: h.hash,
+        queue: h.queue,
     }
 }
 
@@ -404,6 +411,7 @@ impl Gro {
             net_ns_id: skb.net_ns_id,
             tags: skb.tags,
             hash: skb.hash,
+            queue: skb.queue,
             net_off: skb.net_off,
             key: p.key,
             frame: frame.to_vec(),
@@ -448,6 +456,7 @@ mod gro_tests {
                 frame,
                 net_off: ETH_HDR_LEN,
                 hash: 0,
+                queue: None,
             });
         }
         out
@@ -850,6 +859,7 @@ mod gro_tests {
                 frame,
                 net_off: skb.net_off,
                 hash: skb.hash,
+                queue: skb.queue,
             });
         }
         out

@@ -240,6 +240,31 @@ fn check_vlan_id(dev: Option<&NetIfaceSnapshot>, skb: &mut RxSkb<'_>) -> Next {
     Next::Continue
 }
 
+/// `skb->dev->rx_handler`: `false` when it consumed the frame
+/// (`RX_HANDLER_CONSUMED`; `RX_HANDLER_ANOTHER` re-delivers on its own device
+/// and answers consumed). A handler that left a window of the frame
+/// (`RX_HANDLER_PASS` after decapsulation) hands that window on as the frame.
+fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
+    if crate::iface::netdev_rx_handler(&dev.name).is_none() {
+        return true;
+    }
+    let meta = skb.meta;
+    let frame = skb.frame.to_mut();
+    match crate::iface::run_rx_handler(dev, frame, &meta) {
+        crate::iface::RxHandlerResult::Consumed => false,
+        crate::iface::RxHandlerResult::Pass(Some((start, end))) if start <= end => {
+            let end = end.min(frame.len());
+            let start = start.min(end);
+            let window = frame[start..end].to_vec();
+            skb.protocol = eth_proto(&window, 12);
+            skb.net_off = ETH_HDR_LEN;
+            skb.frame = Cow::Owned(window);
+            skb.frame.len() >= ETH_HDR_LEN
+        }
+        crate::iface::RxHandlerResult::Pass(_) => true,
+    }
+}
+
 /// `do_xdp_generic` for the device a VLAN device took the frame over to
 /// (the receive core's `another_round`): the device's generic XDP program
 /// and bypass claims run on the untagged frame. `false` when the verdict
@@ -262,8 +287,9 @@ fn generic_xdp(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
             }
             false
         }
+        // `xdp_do_generic_redirect`, as on the first round.
         Verdict::Redirect { ifindex } => {
-            if crate::iface::send_on_ifindex(ifindex, &frame[..len]).is_err() {
+            if classifier::xdp_do_generic_redirect(ifindex, &frame[..len]).is_err() {
                 classifier::count_xdp_tx_drop();
             }
             false
@@ -271,14 +297,8 @@ fn generic_xdp(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
         Verdict::Broadcast => {
             let mut ports = [0u32; classifier::MAX_XDP_BROADCAST_PORTS];
             let (n, exclude_ingress) = classifier::take_xdp_broadcast(&mut ports);
-            for &ifindex in &ports[..n] {
-                if exclude_ingress && ifindex == dev.ifindex {
-                    continue;
-                }
-                if crate::iface::send_on_ifindex(ifindex, &frame[..len]).is_err() {
-                    classifier::count_xdp_tx_drop();
-                }
-            }
+            let ingress = exclude_ingress.then_some(dev.ifindex);
+            classifier::xdp_do_generic_redirect_multi(&ports[..n], ingress, &frame[..len]);
             false
         }
     }
@@ -394,9 +414,18 @@ fn receive_core(
                         crate::vlan::VlanRx::NotFound => Next::Continue,
                     };
                 }
-                if matches!(next, Next::Continue) {
-                    next = check_vlan_id(here, &mut skb);
+            }
+            // `dev->rx_handler` (MACsec's `macsec_handle_frame`): after
+            // `vlan_do_receive`, before `check_vlan_id`.
+            if matches!(next, Next::Continue) {
+                if let Some(here) = here {
+                    if !run_rx_handler(here, &mut skb) {
+                        return;
+                    }
                 }
+            }
+            if matches!(next, Next::Continue) && skb.vlan.is_some() {
+                next = check_vlan_id(here, &mut skb);
             }
             next
         };

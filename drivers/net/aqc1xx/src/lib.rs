@@ -62,18 +62,22 @@ mod fw_tests;
 mod ptp_tests;
 
 #[cfg(feature = "builtin")]
+mod life_tests;
+
+#[cfg(feature = "builtin")]
 mod data_tests;
 
 #[cfg(feature = "builtin")]
-mod life_tests;
-
-mod w2_ctl_tests;
+mod w2_rx_tests;
 
 #[cfg(feature = "builtin")]
 mod w2_tx_tests;
 
 #[cfg(feature = "builtin")]
-mod w2_rx_tests;
+mod w2_ctl_tests;
+
+#[cfg(feature = "builtin")]
+mod w3_pmwake_tests;
 
 #[cfg(feature = "builtin")]
 mod w3_txmap_tests;
@@ -83,9 +87,6 @@ mod w3_ctl2_tests;
 
 #[cfg(feature = "builtin")]
 mod w3_macsec_tests;
-
-#[cfg(feature = "builtin")]
-mod w3_pmwake_tests;
 
 #[cfg(feature = "builtin")]
 mod w3_xdp_tests;

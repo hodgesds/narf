@@ -505,14 +505,9 @@ pub const HWTSTAMP_FILTER_PTP_V2_SYNC: u32 = 13;
 pub const HWTSTAMP_FILTER_PTP_V2_DELAY_REQ: u32 = 14;
 pub const HWTSTAMP_FILTER_NTP_ALL: u32 = 15;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Timestamp {
-    pub cookie: u64,
-    pub nanoseconds: u64,
-    pub transmit: bool,
-    /// Positive errno on cancellation or timestamp timeout.
-    pub error: Option<i32>,
-}
+/// `Timestamp`: the datapath's (`data.rs`, `raw_sock`), which
+/// `aq_ptp_tx_hwtstamp`'s deliveries go through.
+pub use super::data::raw_sock::Timestamp;
 
 /// Linux `IGC_MAX_RXNFC_RULES` (igc.h): 16 MAC + 8 ethertype + 32 flex
 /// + 8 VLAN-priority + 1 default-queue rule. The location space is 65

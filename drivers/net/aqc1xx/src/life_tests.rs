@@ -575,6 +575,11 @@ const DEV_HOST_MODE_ACTIVE: u32 = 1;
 const DEV_HOST_MODE_SHUTDOWN: u32 = 4;
 /// 2.5G (rate 4 << 4) full duplex (bit 11).
 const DEV_LINK_2G5_FD: u32 = 0x0840;
+/// `HW_ATL_GLB_CPU_SEM_ADR(HW_ATL2_FW_SM_ACT_RSLVR = 3)` = 0x3a0 + 3*4:
+/// the Action Resolver Table semaphore, always granted (reads 1).
+const DEV_SEM_ACT_RSLVR: u64 = 0x3AC;
+/// `IFF_UP`.
+const IFF_UP: u32 = 0x1;
 
 struct A2Dev {
     bank: IrqSafeSpinLock<Vec<(u64, u32)>>,
@@ -642,6 +647,9 @@ impl RegIo for A2Dev {
         }
         if (DEV_SH_OUT..DEV_SH_OUT + 512 * 4).contains(&off) {
             return self.sh_out.lock()[((off - DEV_SH_OUT) / 4) as usize];
+        }
+        if off == DEV_SEM_ACT_RSLVR {
+            return 1;
         }
         self.bank_get(off)
     }
@@ -745,9 +753,13 @@ fn admin_up_down(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>, name: &str) -> 
     if aq_ndev_admin_work(nic).is_err() || !running(nic) || !rings_allocated(nic) {
         return TestResult::Fail("admin pass did not run aq_ndev_open");
     }
-    // aq_nic_init: hw_reset reboots the MIF once, link_control ACTIVE.
+    // aq_nic_init: hw_reset reboots the MIF once, link_control ACTIVE;
+    // __dev_open then sets IFF_UP.
     if dev.reboots() != reboots + 1 || dev.host_mode() != DEV_HOST_MODE_ACTIVE {
         return TestResult::Fail("open did not reboot the firmware into ACTIVE");
+    }
+    if nic.lock().ndev.flags & IFF_UP == 0 {
+        return TestResult::Fail("open did not set IFF_UP");
     }
     // A repeated pass is a no-op.
     if aq_ndev_admin_work(nic).is_err() || dev.reboots() != reboots + 1 || !running(nic) {
@@ -764,6 +776,9 @@ fn admin_up_down(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>, name: &str) -> 
         || dev.host_mode() != DEV_HOST_MODE_SHUTDOWN
     {
         return TestResult::Fail("admin pass did not run aq_ndev_close (FW SHUTDOWN)");
+    }
+    if nic.lock().ndev.flags & IFF_UP != 0 {
+        return TestResult::Fail("close did not clear IFF_UP");
     }
     // dev_open failure (firmware reboot fails): no IFF_UP afterwards.
     dev.boot_fail.store(true, Ordering::Release);
@@ -861,7 +876,11 @@ fn mqprio(num_tc: u8, map: [u8; 8], flags: u32) -> narf_net::nic::Mqprio {
 
 fn tc_change(dev: &Arc<A2Dev>, nic: &Arc<crate::nic::AqNic>, name: &str) -> TestResult {
     use crate::hw::NicError;
-    use crate::netdev::{aq_ndev_admin_work, aq_ndo_setup_tc};
+    use crate::netdev::aq_ndev_admin_work;
+    // aq_ndo_setup_tc(TC_SETUP_QDISC_MQPRIO) (lane fw's ethtool.rs entry).
+    let aq_ndo_setup_tc = |nic: &Arc<crate::nic::AqNic>, m: &narf_net::nic::Mqprio| {
+        crate::ethtool::aq_ndo_setup_tc_mqprio(nic, &mut { *m })
+    };
     // aq_validate_mqprio_opt: 3 TCs (not a power of two), 16 TCs (over
     // min(tcs_max 8, AQ_CFG_TCS_MAX 8)): -EOPNOTSUPP.
     if aq_ndo_setup_tc(nic, &mqprio(3, [0; 8], 0)) != Err(NicError::NotSupported)
@@ -965,9 +984,9 @@ fn smoke_aqc_life_mqprio_tc_change() -> TestResult {
     let board = crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x07B1, 0).expect("AQC107 board");
     let regs: Arc<dyn RegIo + Send + Sync> = RegFile::new();
     let b0 = crate::nic::AqNic::new(board, AqHw::new(regs, board.caps), None, 1);
-    if crate::netdev::aq_validate_mqprio_opt(&b0, &mqprio(2, [0; 8], 0x4), 2)
+    if crate::ethtool::aq_validate_mqprio_opt(&b0.lock(), &mqprio(2, [0; 8], 0x4), 2)
         != Err(crate::hw::NicError::NotSupported)
-        || crate::netdev::aq_validate_mqprio_opt(&b0, &mqprio(2, [0; 8], 0x8), 2).is_err()
+        || crate::ethtool::aq_validate_mqprio_opt(&b0.lock(), &mqprio(2, [0; 8], 0x8), 2).is_err()
     {
         return TestResult::Fail("B0 min-rate / max-rate validation wrong");
     }
