@@ -15,6 +15,10 @@ mod pci_pme;
 #[path = "pci_probe_tests.rs"]
 mod pci_probe;
 
+#[cfg(feature = "kernel-test")]
+#[path = "wakeup_tests.rs"]
+mod wakeup;
+
 /// Restore the live bus registry after a smoke temporarily installs
 /// synthetic devices.  Kernel smokes share one process and therefore one
 /// registry; leaking a fake ECAM address makes later MMIO tests order-

@@ -352,6 +352,28 @@ means an observation exists, not that disable succeeded. Callers retain the
 observation before propagating a terminal error, because W1C may already
 have cleared the hardware cause. The existing `disarm` wrapper still returns
 an error unless terminal disable/readback succeeded.
+The PCI core's own PME semantics, for the PCI PM layer (`power/` §3.5a):
+
+```rust
+pub struct Pm { pub pmc: u16, pub pmcsr: u16 }   // pme_support(), d1_support(), d2_support()
+pub fn registers(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Result<Pm, PmeError>;
+pub fn write_pmcsr(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, pmcsr: u16)
+    -> Result<(), PmeError>;
+/// Linux `__pci_pme_active`.
+pub fn pme_active(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, enable: bool)
+    -> Result<(), PmeError>;
+/// The wake half of Linux `pci_pm_init`.
+pub fn pm_init(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Result<bool, PmeError>;
+```
+
+`registers` reads PMC and PMCSR (`Pci(CapNotPresent)` without a PM
+capability, `Unavailable` for a malformed one or an all-ones PMCSR);
+`write_pmcsr` writes PMCSR verbatim. `pme_active` is a no-op without
+PME_Support, else writes PMCSR with PME_Status acknowledged and PME_En set
+or cleared; unlike `arm` it neither refuses an enabled source nor reads the
+enable back. `pm_init` marks a PME-capable function wakeup-capable (§3.16)
+and turns its PME off, returning whether PME is supported.
+
 The `kernel-test` graph additionally exports the scoped
 `ecam::__test_windows` registration and one-window PME arm/disarm-receipt failure
 fixture. Both restore their prior test ownership and are absent from the
@@ -739,6 +761,36 @@ bounded and must not sleep on the scheduler. `PciMatch` itself carries no
 shutdown field, so existing match literals are untouched. The walk is run
 by `narf_power::system::reboot` / `power_off` after the legacy
 `register_shutdown_hook` list (`power/` §3.6).
+
+### 3.16 Device wakeup flags
+
+```rust
+/// Linux `drivers/base/power/wakeup.c` / `include/linux/pm_wakeup.h`.
+pub enum wakeup::WakeupError { NotCapable /* -EINVAL */, Exists /* -EEXIST */, AuthorityRevoked }
+pub fn wakeup::device_set_wakeup_capable(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice,
+                                         capable: bool) -> Result<(), WakeupError>;
+pub fn wakeup::device_wakeup_enable(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice)
+    -> Result<(), WakeupError>;
+pub fn wakeup::device_wakeup_disable(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice)
+    -> Result<(), WakeupError>;
+pub fn wakeup::device_set_wakeup_enable(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice,
+                                        enable: bool) -> Result<(), WakeupError>;
+pub fn wakeup::device_init_wakeup(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice,
+                                  enable: bool) -> Result<(), WakeupError>;
+pub fn wakeup::device_can_wakeup(device: &BusDevice) -> bool;
+pub fn wakeup::device_may_wakeup(device: &BusDevice) -> bool;
+```
+
+Per bus device (keyed by `BusAddr`) the module keeps `can_wakeup` and
+whether a wakeup source is attached. Enabling needs `can_wakeup`
+(`-EINVAL`) and fails `-EEXIST` when a source is already attached
+(`device_wakeup_attach`); disabling a non-capable device is a no-op;
+clearing `can_wakeup` keeps the source, so `device_may_wakeup` (capable and
+attached) follows the capability. `pci::pme::pm_init` sets the capability
+for a PME-capable function; drivers enable it from ethtool WoL; the PCI PM
+layer (`power/` §3.5a) reads `device_may_wakeup`. Mutations check the
+device capability's epoch; queries need none. There are no wakeup-source
+statistics (`/sys/class/wakeup`).
 
 ## 4. Invariants & safety properties
 
