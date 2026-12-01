@@ -470,6 +470,9 @@ struct DevState {
     peers: Vec<(u32, [u8; 6], u16)>,
     /// Power cycles since the rig was built.
     boots: u32,
+    /// WOW_ENABLE commands endpoint zero answers with NACK_SUSPEND before
+    /// it sends SEND_SUSPEND_COMPLETE.
+    wow_nacks: u32,
 }
 
 struct Dev {
@@ -518,6 +521,7 @@ impl Dev {
                 tx_rate_stats: 0x1234_5671,
                 peers: Vec::new(),
                 boots: 0,
+                wow_nacks: 0,
             }),
         })
     }
@@ -577,6 +581,20 @@ impl Dev {
                             .push_back((CTRL_DL, htc::target_frame(HTT_EID, &m, &[])));
                         st.peers.push((vdev, mac, AP_PEER_ID + vdev as u16 * 16));
                     }
+                }
+                wmi::WMI_WOW_ENABLE_CMDID => {
+                    // Endpoint zero's answer (`ath11k_htc_suspend_complete`):
+                    // HTC_MSG_NACK_SUSPEND or HTC_MSG_SEND_SUSPEND_COMPLETE.
+                    let id = if st.wow_nacks > 0 {
+                        st.wow_nacks -= 1;
+                        htc::msg_id::NACK_SUSPEND
+                    } else {
+                        htc::msg_id::SEND_SUSPEND_COMPLETE
+                    };
+                    st.fw.out.push_back((
+                        CTRL_DL,
+                        htc::target_frame(0, &(id as u32).to_le_bytes(), &[]),
+                    ));
                 }
                 wmi::WMI_PEER_DELETE_CMDID => {
                     let vdev = rd32(b, 4);

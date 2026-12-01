@@ -3554,9 +3554,11 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         .await
     }
 
-    /// Program the per-vdev portion of `ath11k_wow_op_suspend`, up to and
-    /// including `WMI_WOW_ENABLE_CMDID`.  The caller drops the MAC lock to
-    /// await endpoint-zero's suspend response, then calls `mark_wow_armed`.
+    /// Program the per-vdev portion of `ath11k_wow_op_suspend` (cleanup,
+    /// wake sources, protocol offloads, data filter, keepalive). The radio's
+    /// `ath11k_wow_enable` follows once every vif is set up
+    /// ([`Self::send_wow_enable`], then the endpoint-zero suspend
+    /// response, then `mark_wow_armed` on each vif).
     ///
     /// `ath11k_wow_set_wakeups` (wow.c) arms every vif in `ar->arvifs`, i.e.
     /// every added (open) interface, associated or not: net-detect exists
@@ -3603,8 +3605,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     /// vdev type. The wake events go out once all are known, in ascending
     /// event-id order. `ath11k_wow_op_suspend` then runs the protocol
     /// offloads (ARP/NS for a STA vdev, GTK for an up STA vdev), the
-    /// hardware data filter, the keepalive (`ath11k_mac_vif_set_keepalive`:
-    /// STA vdev with `WMI_TLV_SERVICE_STA_KEEP_ALIVE`) and `WOW_ENABLE`.
+    /// hardware data filter and the keepalive (`ath11k_mac_vif_set_keepalive`:
+    /// STA vdev with `WMI_TLV_SERVICE_STA_KEEP_ALIVE`).
     async fn prepare_wowlan_after_cleanup(
         &mut self,
         vdev_id: u32,
@@ -3702,9 +3704,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             9,
             "WoW null-frame keepalive",
         )
-        .await?;
-        self.cmd(wow_enable_cmd(), step::WOWLAN, 10, "WoW enable")
-            .await
+        .await
     }
 
     /// `ath11k_mac_vif_set_keepalive(arvif, NULL_FRAME, interval)`: only a
@@ -3756,11 +3756,11 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             .await
     }
 
-    /// Reissue only `WMI_WOW_ENABLE_CMDID` after endpoint zero returned a
-    /// NACK.  `ath11k_wow_enable` has already configured all wake sources;
-    /// its three retries do not repeat the expensive per-vdev setup.
-    pub async fn retry_wow_enable(&mut self) -> Result<(), MacError> {
-        self.cmd(wow_enable_cmd(), step::WOWLAN, 14, "WoW enable retry")
+    /// `ath11k_wmi_wow_enable`: the pdev-wide `WMI_WOW_ENABLE_CMDID` that
+    /// `ath11k_wow_enable` sends once per radio (and again after each
+    /// endpoint-zero NACK), after every vif's [`Self::prepare_wowlan`].
+    pub async fn send_wow_enable(&mut self) -> Result<(), MacError> {
+        self.cmd(wow_enable_cmd(), step::WOWLAN, 10, "WoW enable")
             .await
     }
 

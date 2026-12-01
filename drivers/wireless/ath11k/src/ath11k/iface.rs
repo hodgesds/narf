@@ -830,12 +830,16 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
         }
     }
 
-    /// Program ath11k's WoWLAN firmware state and wait for the matching HTC
-    /// endpoint-zero suspend ACK.  This is the driver's asynchronous
-    /// low-power handoff; a platform PM owner must call it before it gates
-    /// PCIe/CE interrupts or puts the device into D3.  It deliberately does
+    /// The per-vif half of `ath11k_wow_op_suspend` for this netdev:
+    /// `ath11k_mac_wait_tx_complete`, then cleanup, wake sources, protocol
+    /// offloads, data filter and keepalive. The radio's single
+    /// `ath11k_wow_enable` follows once every vif is set up
+    /// ([`Self::arm_wowlan_radio`]). This is the driver's asynchronous
+    /// low-power handoff; a platform PM owner must run it before it gates
+    /// PCIe/CE interrupts or puts the device into D3. It deliberately does
     /// not call the synchronous `power::DevicePmOps` path, whose callbacks
-    /// run with interrupts gated and are forbidden from awaiting WMI.
+    /// run with interrupts gated and are forbidden from awaiting WMI. On
+    /// failure this vif's WoW state is already cleaned up.
     pub async fn prepare_wowlan(&self) -> Result<(), super::mac::MacError> {
         if self.shared.is_dead() {
             return Err(super::mac::MacError::new(
@@ -849,83 +853,57 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
         // runtime lock across either wait.
         self.shared.flush_queues_for(self.vdev_id, false).await;
         let arp_ns_offload = self.arp_ns_offload_snapshot();
-        for attempt in 0..super::runtime::ATH11K_WOW_RETRY_NUM {
+        let mut m = self.mac.lock().await;
+        // Apply retained userspace operations in arrival order before the
+        // low-power transition reads the WoW/GTK state.
+        self.run_ext_ops(&mut m).await;
+        m.set_arp_ns_offload(arp_ns_offload);
+        m.prepare_wowlan().await
+    }
+
+    /// `ath11k_wow_enable` (wow.c), once for the physical radio after every
+    /// vif was prepared: up to `ATH11K_WOW_RETRY_NUM` times, send the
+    /// pdev-wide `WMI_WOW_ENABLE_CMDID` and wait 3 s for endpoint zero's
+    /// suspend response; a NACK sleeps `ATH11K_WOW_RETRY_WAIT_MS` and
+    /// retries. A send error is returned as is, a missing response or the
+    /// last NACK is `-ETIMEDOUT`.
+    async fn wow_enable_radio(&self) -> Result<(), super::mac::MacError> {
+        for _ in 0..super::runtime::ATH11K_WOW_RETRY_NUM {
+            // reinit_completion(&ab->htc_suspend).
             self.shared.clear_wow_control_completions().await;
-            let send = {
-                let mut m = self.mac.lock().await;
-                // Apply retained userspace operations in arrival order before
-                // the low-power transition reads the WoW/GTK state.
-                self.run_ext_ops(&mut m).await;
-                m.set_arp_ns_offload(arp_ns_offload.clone());
-                if attempt == 0 {
-                    m.prepare_wowlan().await
-                } else {
-                    m.retry_wow_enable().await
-                }
-            };
-            if let Err(e) = send {
-                self.abort_wowlan_prepare().await;
-                return Err(e);
-            }
+            self.mac.lock().await.send_wow_enable().await?;
             match self.shared.wait_wow_suspend_complete().await {
-                Some(true) => {
-                    let mut m = self.mac.lock().await;
-                    m.mark_wow_armed(true);
-                    return Ok(());
-                }
-                Some(false) if attempt + 1 < super::runtime::ATH11K_WOW_RETRY_NUM => {
-                    // `ATH11K_WOW_RETRY_WAIT_MS` between NACK retries.
+                Some(true) => return Ok(()),
+                Some(false) => {
+                    // "htc suspend not complete, retrying".
                     self.shared
                         .irq
                         .wait(super::runtime::ATH11K_WOW_RETRY_WAIT_MS)
                         .await;
                 }
-                Some(false) => {
-                    self.abort_wowlan_prepare().await;
-                    return Err(super::mac::MacError::new(
-                        super::mac::step::WOWLAN,
-                        14,
-                        super::runtime::EIO,
-                    ));
-                }
                 None => {
-                    self.abort_wowlan_prepare().await;
                     return Err(super::mac::MacError::new(
                         super::mac::step::WOWLAN,
                         15,
                         super::mac::errno::ETIMEDOUT,
-                    ));
+                    ))
                 }
             }
         }
-        unreachable!("bounded WoW retry loop either returns or errors")
+        // "htc suspend not complete, failing after %d tries".
+        Err(super::mac::MacError::new(
+            super::mac::step::WOWLAN,
+            14,
+            super::mac::errno::ETIMEDOUT,
+        ))
     }
 
-    /// Best-effort counterpart to a pre-ACK WoW failure.  This must happen
-    /// while CE/WMI are still live, before the system PM coordinator gates
-    /// interrupts or asks MHI to enter M3.
-    async fn abort_wowlan_prepare(&self) {
-        let mut m = self.mac.lock().await;
-        m.abort_wowlan_prepare().await;
-    }
-
-    /// Complete the WoWLAN resume half: send host wakeup, wait for HTC's
-    /// control response while servicing the runtime, then remove temporary
-    /// filters/offloads and report any updated GTK replay counter through the
-    /// ordinary event pump.
-    pub async fn resume_wowlan(&self) -> Result<(), super::mac::MacError> {
-        let armed = {
-            let m = self.mac.lock().await;
-            m.wow_armed()
-        };
-        if !armed {
-            return Ok(());
-        }
+    /// `ath11k_wow_wakeup` (wow.c), once for the physical radio: send
+    /// `WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID` and wait 3 s for
+    /// `WMI_WOW_WAKEUP_HOST_EVENTID` (`-ETIMEDOUT` without it).
+    async fn wow_wakeup_radio(&self) -> Result<(), super::mac::MacError> {
         self.shared.clear_wow_control_completions().await;
-        {
-            let mut m = self.mac.lock().await;
-            m.request_wow_wakeup().await?;
-        }
+        self.mac.lock().await.request_wow_wakeup().await?;
         if self.shared.wait_wow_wakeup_complete().await.is_none() {
             return Err(super::mac::MacError::new(
                 super::mac::step::WOWLAN,
@@ -933,6 +911,90 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
                 super::mac::errno::ETIMEDOUT,
             ));
         }
+        Ok(())
+    }
+
+    /// Best-effort counterpart to a pre-ACK WoW failure (`ath11k_wow_op_suspend`'s
+    /// `cleanup:` edge, `ath11k_wow_cleanup`).  This must happen
+    /// while CE/WMI are still live, before the system PM coordinator gates
+    /// interrupts or asks MHI to enter M3.
+    async fn abort_wowlan_prepare(&self) {
+        let mut m = self.mac.lock().await;
+        m.abort_wowlan_prepare().await;
+    }
+
+    /// The WMI half of `ath11k_wow_op_suspend` for one physical radio:
+    /// every open vif of `devices` with a WoWLAN configuration is prepared
+    /// ([`Self::prepare_wowlan`]), then the radio's one
+    /// `ath11k_wow_enable` runs and every prepared vif is marked armed.
+    /// Any failure cleans every prepared vif up (`goto cleanup`). Returns
+    /// the armed vifs; none is `Ok` with an empty list (nothing to arm:
+    /// `__ieee80211_suspend` skips `drv_suspend` without an open interface).
+    pub(super) async fn arm_wowlan_radio(
+        devices: &[Arc<Self>],
+    ) -> Result<Vec<Arc<Self>>, super::mac::MacError> {
+        let mut prepared: Vec<Arc<Self>> = Vec::new();
+        for dev in devices {
+            if dev.wowlan.lock().is_none() {
+                continue;
+            }
+            let open = dev.mac.lock().await.vif().is_some();
+            if !open {
+                continue;
+            }
+            if let Err(e) = dev.prepare_wowlan().await {
+                for done in &prepared {
+                    done.abort_wowlan_prepare().await;
+                }
+                return Err(e);
+            }
+            prepared.push(dev.clone());
+        }
+        let Some(first) = prepared.first() else {
+            return Ok(prepared);
+        };
+        if let Err(e) = first.wow_enable_radio().await {
+            for done in &prepared {
+                done.abort_wowlan_prepare().await;
+            }
+            return Err(e);
+        }
+        for dev in &prepared {
+            dev.mac.lock().await.mark_wow_armed(true);
+        }
+        Ok(prepared)
+    }
+
+    /// The WMI half of `ath11k_wow_op_resume` for one physical radio, after
+    /// the HIF resume: one `ath11k_wow_wakeup`, then each armed vif's NLO
+    /// stop, filter clear, offloads off and keepalive off
+    /// ([`Self::resume_wowlan`]). Vifs that never received the enable ACK
+    /// are skipped, which keeps the pairing correct even if userspace
+    /// cleared SET_WOWLAN while the platform was asleep.
+    pub(super) async fn wake_wowlan_radio(
+        devices: &[Arc<Self>],
+    ) -> Result<(), super::mac::MacError> {
+        let mut armed: Vec<&Arc<Self>> = Vec::new();
+        for dev in devices {
+            if dev.mac.lock().await.wow_armed() {
+                armed.push(dev);
+            }
+        }
+        let Some(first) = armed.first() else {
+            return Ok(());
+        };
+        first.wow_wakeup_radio().await?;
+        for dev in armed {
+            dev.resume_wowlan().await?;
+        }
+        Ok(())
+    }
+
+    /// The per-vif remainder of `ath11k_wow_op_resume` after the radio's
+    /// `ath11k_wow_wakeup`: remove temporary filters/offloads and report any
+    /// updated GTK replay counter through the ordinary event pump. A vif
+    /// that was not armed has nothing to undo.
+    pub async fn resume_wowlan(&self) -> Result<(), super::mac::MacError> {
         let mut m = self.mac.lock().await;
         m.finish_wowlan_resume().await
     }
@@ -4066,34 +4128,18 @@ impl Ath11kNetdev<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw> {
     /// `ath11k_core_suspend` then takes the default (cold) policy.
     pub async fn system_suspend_wowlan(&self) -> Result<bool, i32> {
         let devices = pci_radio_devices(self.shared.radio_id);
-        let mut armed: Vec<Arc<PciNetdev>> = Vec::new();
-        for dev in devices {
-            if dev.wowlan.lock().is_none() {
-                continue;
-            }
-            let open = dev.mac.lock().await.vif().is_some();
-            if !open {
-                continue;
-            }
-            if let Err(e) = dev.prepare_wowlan().await {
-                // All of these WMI exchanges completed while the transport
-                // is still live, so a later vdev failure can unwind the
-                // earlier vdevs before the platform sees suspend failure.
-                for prepared in armed {
-                    let _ = prepared.resume_wowlan().await;
-                }
-                return Err(e.errno);
-            }
-            armed.push(dev);
-        }
-        if armed.is_empty() {
+        let armed = Self::arm_wowlan_radio(&devices)
+            .await
+            .map_err(|e| e.errno)?;
+        let Some(first) = armed.first() else {
             return Ok(false);
-        }
+        };
         if let Err(e) = self.shared.wowlan_hif_suspend().await {
             // The MHI transition did not complete, so CE/DP delivery remains
-            // live and the normal WMI wake/cleanup sequence is safe to run.
-            for prepared in armed {
-                let _ = prepared.resume_wowlan().await;
+            // live: `goto wakeup` (`ath11k_wow_wakeup`), then `cleanup:`.
+            let _ = first.wow_wakeup_radio().await;
+            for dev in &armed {
+                dev.abort_wowlan_prepare().await;
             }
             return Err(e);
         }
@@ -4104,13 +4150,8 @@ impl Ath11kNetdev<super::core::Bar0, super::ce::MsiCeIrq, super::pci::Wlfw> {
     /// interrupts before issuing WMI host-wakeup and removing WoW state.
     pub async fn system_resume_wowlan(&self) -> Result<(), i32> {
         self.shared.wowlan_hif_resume().await?;
-        for dev in pci_radio_devices(self.shared.radio_id) {
-            // `resume_wowlan` is a no-op for vdevs that never received an
-            // enable ACK, which keeps the pairing correct even if userspace
-            // cleared SET_WOWLAN while the platform was asleep.
-            dev.resume_wowlan().await.map_err(|e| e.errno)?;
-        }
-        Ok(())
+        let devices = pci_radio_devices(self.shared.radio_id);
+        Self::wake_wowlan_radio(&devices).await.map_err(|e| e.errno)
     }
 
     /// Linux's non-WoW `cfg80211`/`mac80211` system-suspend route: bring the

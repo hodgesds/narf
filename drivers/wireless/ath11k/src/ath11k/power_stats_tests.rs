@@ -441,3 +441,156 @@ kernel_test_in!(
     "drivers/wireless/ath11k/integration",
     smoke_ath11k_int_thermal_temperature_and_throttling
 );
+
+/// A second open station vif (vdev 1) on the rig's physical radio.
+struct WowSibling {
+    dev: Arc<TNetdev>,
+    name: &'static str,
+    shared: Arc<TShared>,
+}
+impl Drop for WowSibling {
+    fn drop(&mut self) {
+        narf_net::iface::unregister(self.name);
+        self.shared.release_vdev(1);
+    }
+}
+
+/// The rig with WMI_TLV_SERVICE_WOW advertised to both vifs' MACs.
+fn wow_rig() -> Result<(Up, WowSibling), &'static str> {
+    let u = up_caps(wpa2_cfg(), |caps| {
+        caps.svc.set(super::super::wmi::WMI_TLV_SERVICE_WOW)
+    })?;
+    ensure!(
+        u.shared.reserve_vdev() == Some(1) && u.shared.assign_vdev_iftype(1, 2),
+        "sibling station slot"
+    );
+    let (mut caps, reg) = {
+        let rt = run!(u.shared.lock());
+        (
+            rt.device_caps().map_err(|_| "sibling caps")?,
+            rt.core.reg_info.clone(),
+        )
+    };
+    caps.svc.set(super::super::wmi::WMI_TLV_SERVICE_WOW);
+    let own = [2, 3, 7, 0x12, 0x34, 0x58];
+    caps.mac_addr = own;
+    let mac = Mac::new(
+        Port(u.shared.clone(), 1, 0),
+        Port(u.shared.clone(), 1, 0),
+        caps,
+        MacConfig::wcn6855().with_vdev(1),
+        reg.as_deref(),
+    );
+    let name = narf_net::iface::reserve_name("wlan%d");
+    let (nd, _consumer) = Ath11kNetdev::new_on_vdev(
+        name,
+        u.shared.clone(),
+        mac,
+        own,
+        Sinks {
+            rx: rx_sink,
+            link: link_sink,
+            admin: admin_sink,
+            disconnected: disc_sink,
+            mlme_tx: mlme_tx_sink,
+            control_port: control_port_sink,
+        },
+        1,
+        2,
+    );
+    let dev = Arc::new(nd);
+    narf_net::iface::register(name, own, test_send);
+    let sibling = WowSibling {
+        dev,
+        name,
+        shared: u.shared.clone(),
+    };
+    sibling.dev.request_admin(true);
+    run!(sibling.dev.service_once());
+    ensure!(
+        run!(sibling.dev.mac.lock()).vif().is_some(),
+        "sibling vif open"
+    );
+    Ok((u, sibling))
+}
+
+fn wow_armed(dev: &Arc<TNetdev>) -> bool {
+    run!(dev.mac.lock()).wow_armed()
+}
+
+/// wow.c: `ath11k_wow_op_suspend` sets every arvif up, then
+/// `ath11k_wow_enable` sends the pdev-wide WMI_WOW_ENABLE once for the radio
+/// (retrying only after an endpoint-zero NACK, up to ATH11K_WOW_RETRY_NUM =
+/// 3 tries, then -ETIMEDOUT with every vif cleaned up). Resume sends one
+/// `ath11k_wow_wakeup` (WMI_WOW_HOSTWAKEUP_FROM_SLEEP) for the radio, then
+/// each vif's cleanup.
+fn smoke_ath11k_int_wowlan_enable_once_per_radio() -> TestResult {
+    check(|| {
+        use super::super::wmi as w;
+        let (u, s) = wow_rig()?;
+        let config = narf_wireless::WowlanConfig {
+            disconnect: true,
+            magic_packet: true,
+            gtk_rekey_failure: false,
+            patterns: Vec::new(),
+            net_detect: None,
+        };
+        u.netdev
+            .set_wowlan(Some(config.clone()))
+            .map_err(|_| "root SET_WOWLAN")?;
+        s.dev
+            .set_wowlan(Some(config))
+            .map_err(|_| "sibling SET_WOWLAN")?;
+        let devices = vec![u.netdev.clone(), s.dev.clone()];
+        let armed = run!(TNetdev::arm_wowlan_radio(&devices)).map_err(|_| "arm")?;
+        u.dev.step();
+        ensure!(
+            armed.len() == 2 && wow_armed(&u.netdev) && wow_armed(&s.dev),
+            "both open vifs armed"
+        );
+        let events = sent(&u, w::WMI_WOW_ENABLE_DISABLE_WAKE_EVENT_CMDID);
+        ensure!(
+            [0, 1].into_iter().all(|vdev| {
+                events.contains(&w::wow_wakeup_event_cmd(vdev, w::wow_event::DEAUTH, true).unwrap())
+            }),
+            "each vif programmed its own wake sources"
+        );
+        ensure!(
+            sent(&u, w::WMI_WOW_ENABLE_CMDID) == [w::wow_enable_cmd()],
+            "one WMI_WOW_ENABLE for the radio"
+        );
+        run!(TNetdev::wake_wowlan_radio(&devices)).map_err(|_| "wake")?;
+        u.dev.step();
+        ensure!(
+            sent(&u, w::WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID).len() == 1,
+            "one host wakeup for the radio"
+        );
+        ensure!(
+            !wow_armed(&u.netdev) && !wow_armed(&s.dev),
+            "both vifs resumed"
+        );
+
+        // Endpoint zero NACKs every try: three WOW_ENABLE, then -ETIMEDOUT,
+        // and the vifs are cleaned up, not armed.
+        u.dev.st.borrow_mut().wow_nacks = 3;
+        let r = run!(TNetdev::arm_wowlan_radio(&devices));
+        u.dev.step();
+        ensure!(
+            r.is_err_and(|e| e.errno == runtime::ETIMEDOUT),
+            "NACKed enable: -ETIMEDOUT"
+        );
+        ensure!(
+            sent(&u, w::WMI_WOW_ENABLE_CMDID).len() == 1 + 3,
+            "ATH11K_WOW_RETRY_NUM tries"
+        );
+        ensure!(
+            !wow_armed(&u.netdev) && !wow_armed(&s.dev),
+            "no vif left armed"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k/integration",
+    smoke_ath11k_int_wowlan_enable_once_per_radio
+);

@@ -1428,10 +1428,13 @@ singleton hysteresis or the moving low/high range before
   command although its NLO WMI layout cannot emit them; NARF retains and
   returns those bytes through `GET_WOWLAN` while preserving Linux's zero IE
   bitmap on the wire. The async system-PM hook flushes TX, clears stale WMI
-  state, programs triggers, ARP/NS offload, optional GTK offload, filter and
-  keepalive, enables WoW and waits for the HTC EP0
-  suspend completion before stopping shadow timers, disabling CE/DP service
-  and moving MHI to M3. Every open vdev with a WoWLAN configuration is
+  state, and programs triggers, ARP/NS offload, optional GTK offload, filter
+  and keepalive on every vif; then, once for the radio
+  (`ath11k_wow_enable`, `Ath11kNetdev::arm_wowlan_radio`), it sends
+  `WMI_WOW_ENABLE_CMDID` and waits 3 s for the HTC EP0 suspend completion
+  (a NACK retries after 200 ms, at most three tries, then `-ETIMEDOUT`)
+  before stopping shadow timers, disabling CE/DP service and moving MHI to
+  M3. Every open vdev with a WoWLAN configuration is
   armed whether or not it is associated (`ath11k_wow_set_wakeups` walks
   every arvif; net-detect is for the unassociated station); a closed
   interface has no vdev and is skipped, and with nothing to arm the cold
@@ -1443,8 +1446,9 @@ singleton hysteresis or the moving low/high range before
   patterns apply to all; the events go out in ascending id order. ARP/NS
   offload is sent for STA vdevs, GTK offload for an up STA vdev, the
   keepalive only for STA vdevs with `WMI_TLV_SERVICE_STA_KEEP_ALIVE`.
-  Resume forces M0, enables CE/DP, waits for
-  `WMI_WOW_WAKEUP_HOST_EVENTID`, then (`ath11k_wow_op_resume` order) stops
+  Resume forces M0, enables CE/DP, sends one host wakeup for the radio
+  (`ath11k_wow_wakeup`) and waits for
+  `WMI_WOW_WAKEUP_HOST_EVENTID`, then on each armed vif (`ath11k_wow_op_resume` order) stops
   NLO, clears the filter, disables ARP/NS + GTK offload and the keepalive;
   wake events and patterns stay until the next suspend's cleanup. A failed
   arming attempt (any WoW command, the EP0 suspend ACK, or the M3

@@ -509,6 +509,14 @@ impl World {
                     ));
                 }
             }
+            WMI_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID => {
+                // `ath11k_wmi_event_wow_wakeup_host`: wmi_wow_ev_arg
+                // {vdev_id, flag, wake_reason, data_len}.
+                self.events.push_back(event(
+                    WMI_WOW_WAKEUP_HOST_EVENTID,
+                    &[tlv(WMI_TAG_WOW_EVENT_INFO, &le(&[0, 0, 0, 0]))],
+                ));
+            }
             WMI_PDEV_GET_TEMPERATURE_CMDID => {
                 if let Some((temp, pdev_id)) = self.temperature {
                     // struct wmi_pdev_temperature_event {temp, pdev_id}.
@@ -4333,7 +4341,8 @@ fn exp_wow_cleanup() -> Vec<WmiCmd> {
 /// offload (STA vdev, no service gate), no GTK (vdev not up), the data
 /// filter `DROP_NON_ICMPV6_MC | DROP_NON_ARP_BC` (bits 1 | 0), the 30 s
 /// null-frame keepalive (`WMI_STA_KEEPALIVE_INTERVAL_DEFAULT`, method 1)
-/// when STA_KEEP_ALIVE is advertised, then WOW_ENABLE.
+/// when STA_KEEP_ALIVE is advertised. WOW_ENABLE is not part of it: the
+/// radio's `ath11k_wow_enable` sends it once after every vif.
 fn exp_wow_tail(keepalive: bool) -> Vec<WmiCmd> {
     let mut v = vec![
         arp_ns_offload_cmd(0, &ArpNsOffload::default(), true).unwrap(),
@@ -4350,7 +4359,6 @@ fn exp_wow_tail(keepalive: bool) -> Vec<WmiCmd> {
             dest_mac: [0; 6],
         }));
     }
-    v.push(wow_enable_cmd());
     v
 }
 
@@ -4390,9 +4398,14 @@ fn smoke_ath11k_mac_wow_unassociated_station() -> TestResult {
             want.push(wow_wakeup_event_cmd(0, e, true).unwrap());
         }
         want.extend(exp_wow_tail(true));
+        let sent = take_sent(&w);
         ensure!(
-            same_cmds(&take_sent(&w), &want),
-            "ath11k_wow_op_suspend command list"
+            sent.len() == want.len() && same_cmds(&sent, &want),
+            "ath11k_wow_op_suspend per-vif command list, no WOW_ENABLE"
+        );
+        ensure!(
+            block(m.send_wow_enable()).is_ok() && take_sent(&w) == [wow_enable_cmd()],
+            "ath11k_wmi_wow_enable: the pdev-wide WOW_ENABLE alone"
         );
         m.mark_wow_armed(true);
         ensure!(block(m.finish_wowlan_resume()).is_ok(), "WoW resume");
