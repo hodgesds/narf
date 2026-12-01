@@ -1113,6 +1113,19 @@ fn smoke_kabi_ctl_records_round_trip() -> TestResult {
         autoneg: true,
         speed_mbps: Some(5000),
         full_duplex: None,
+        lanes: 2,
+    };
+    // A netlink LINKMODES_SET request: masks in all four words and its
+    // `ksettings->lanes`.
+    let ks_set = nic::LinkKsettingsSet {
+        speed: 50000,
+        duplex: nic::DUPLEX_FULL,
+        autoneg: nic::AUTONEG_ENABLE,
+        supported: 1 << 100,
+        advertising: (1 << 100) | 1,
+        lp_advertising: 1 << 64,
+        lanes: 4,
+        ..Default::default()
     };
     let ip6 = nic::Ip6Header {
         src: [0xfe; 16],
@@ -1167,6 +1180,7 @@ fn smoke_kabi_ctl_records_round_trip() -> TestResult {
     let checks = [
         abi::decode_settings(&abi::encode_settings(&settings)).as_ref() == Some(&settings),
         abi::CLinkKsettings::from_nic(&ks).to_nic() == ks,
+        abi::CLinkKsettingsSet::from_nic(&ks_set).to_nic() == ks_set,
         abi::CFlowRule::from_nic(&rule).to_nic().as_ref() == Some(&rule),
         abi::decode_flow_rules(&abi::encode_flow_rules(&[
             rule.clone(),

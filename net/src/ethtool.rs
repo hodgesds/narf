@@ -797,30 +797,11 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
                 advertising: u128::from(get(b, 8)),
                 lp_advertising: u128::from(get(b, 32)),
                 legacy: true,
+                lanes: 0,
             })
         }
-        0x4d => {
-            // `ethtool_set_link_ksettings`: the mask word count must be
-            // `__ETHTOOL_LINK_MODE_MASK_NU32`, and master-slave cfg /
-            // state must be 0.
-            if b[15] as i8 != nic::ETHTOOL_LINK_MODE_MASK_NU32 as i8 || b[17] != 0 || b[18] != 0 {
-                return Err(22);
-            }
-            driver.set_link_ksettings(&nic::LinkKsettingsSet {
-                speed: get(b, 4),
-                duplex: b[8],
-                port: b[9],
-                phy_address: b[10],
-                autoneg: b[11],
-                mdio_support: b[12],
-                eth_tp_mdix: b[13],
-                eth_tp_mdix_ctrl: b[14],
-                supported: link_mask_get(b, LINK_SUPPORTED_AT),
-                advertising: link_mask_get(b, LINK_ADVERTISING_AT),
-                lp_advertising: link_mask_get(b, LINK_LP_ADVERTISING_AT),
-                legacy: false,
-            })
-        }
+        // `ethtool_set_link_ksettings`: the ioctl struct has no lanes.
+        0x4d => set_link_ksettings(driver, b, 0),
         0x06 => {
             // `ethtool_set_wol`: `get_wol` first (and only it); a mode
             // outside `supported` is -EINVAL; options and password equal
@@ -1016,6 +997,50 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
         }
         _ => Err(95),
     }
+}
+
+/// `ethtool_set_link_ksettings`'s checks and call for the GLINKSETTINGS
+/// layout in `b` (base + three `__ETHTOOL_LINK_MODE_MASK_NU32` masks): the
+/// mask word count must be `__ETHTOOL_LINK_MODE_MASK_NU32`, and
+/// master-slave cfg / state must be 0. `lanes` is `ksettings->lanes`: 0
+/// from the ioctl, the netlink request's from LINKMODES_SET.
+fn set_link_ksettings(driver: &dyn nic::NicControl, b: &[u8], lanes: u32) -> nic::Result<()> {
+    if b[15] as i8 != nic::ETHTOOL_LINK_MODE_MASK_NU32 as i8 || b[17] != 0 || b[18] != 0 {
+        return Err(22);
+    }
+    driver.set_link_ksettings(&nic::LinkKsettingsSet {
+        speed: get(b, 4),
+        duplex: b[8],
+        port: b[9],
+        phy_address: b[10],
+        autoneg: b[11],
+        mdio_support: b[12],
+        eth_tp_mdix: b[13],
+        eth_tp_mdix_ctrl: b[14],
+        supported: link_mask_get(b, LINK_SUPPORTED_AT),
+        advertising: link_mask_get(b, LINK_ADVERTISING_AT),
+        lp_advertising: link_mask_get(b, LINK_LP_ADVERTISING_AT),
+        legacy: false,
+        lanes,
+    })
+}
+
+/// Netlink LINKMODES' view of `ksettings->lanes`: the driver's reported
+/// lanes (0 without its own `link_ksettings`) and
+/// `cap_link_lanes_supported`.
+pub(crate) fn link_lanes(name: &str) -> nic::Result<(u32, bool)> {
+    nic::with_control(name, |d| {
+        Ok((
+            d.link_ksettings().map_or(0, |k| k.lanes),
+            d.cap_link_lanes_supported(),
+        ))
+    })
+}
+
+/// `ethnl_set_linkmodes` → `set_link_ksettings(dev, &ksettings)` for the
+/// updated GLINKSETTINGS layout `b`, carrying `ksettings->lanes`.
+pub(crate) fn set_link_ksettings_netlink(name: &str, b: &[u8], lanes: u32) -> nic::Result<()> {
+    nic::with_control(name, |d| set_link_ksettings(d, b, lanes))
 }
 
 /// Linux `enum netdev_queue_type`.

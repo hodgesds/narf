@@ -110,10 +110,16 @@ WOL_SET (with SOPASS, which needs `WAKE_MAGICSECURE` in `supported`) make no
 driver call for an unchanged value; LINKMODES_SET takes AUTONEG / OURS / SPEED /
 DUPLEX (raw u8 values) / MASTER_SLAVE_CFG (an invalid value or, since NARF
 devices report MASTER_SLAVE_CFG_UNSUPPORTED, any value is -EOPNOTSUPP) / LANES
-(1..8 else -ERANGE, a power of two else -EINVAL, -EOPNOTSUPP with autoneg off),
-and with autoneg on and SPEED / DUPLEX / LANES but no OURS it advertises exactly
-the supported modes matching them (`ethnl_auto_linkmodes` over Linux's
-`link_mode_params`). LANES is not passed to `set_link_ksettings`.
+(1..8 else -ERANGE, a power of two else -EINVAL, -EOPNOTSUPP with autoneg off
+unless the driver has `cap_link_lanes_supported`), and with autoneg on and
+SPEED / DUPLEX / LANES but no OURS it advertises exactly the supported modes
+matching them (`ethnl_auto_linkmodes` over Linux's `link_mode_params`). The
+request starts from the driver's `LinkKsettings::lanes`, applies LANES (a change
+is `mod`), and with autoneg off and no LANES clears a nonzero count; the result
+reaches `set_link_ksettings` as `LinkKsettingsSet::lanes` (the ioctls send 0).
+LINKMODES_GET reports LANES only when nonzero for a driver with
+`NicControl::cap_link_lanes_supported()` (default false; no NARF driver sets it,
+as Linux Atlantic / igc do not).
 
 Generic Netlink supports string sets, link information/modes/state, debug, WOL,
 features, private flags, rings, channels, coalescing, pause, EEE and timestamp
@@ -154,7 +160,7 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   cannot run (`igc`/`aq_nic_set_link_ksettings` do).
 - **`link_ksettings() -> LinkKsettings`** (Linux `get_link_ksettings`):
   supported / advertising / lp_advertising as raw link-mode bits, port
-  (`PORT_TP`/`PORT_FIBRE`), autoneg, speed, duplex — returned verbatim by
+  (`PORT_TP`/`PORT_FIBRE`), autoneg, speed, duplex, `lanes` — returned verbatim by
   GLINKSETTINGS, GSET (low 32 bits) and netlink LINKINFO/LINKMODES. The
   default (`Err(95)`) builds the igc reply from `settings()`.
 - **Per-op set hooks** (one per Linux `ethtool_ops` set member, each
