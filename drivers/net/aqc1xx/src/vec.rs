@@ -4,11 +4,18 @@
 //! (`ring[AQ_CFG_TCS_MAX][2]`); `AQ_NIC_CFG_TCVEC2RING` maps
 //! (tc, vector) to the hardware queue index. [`AqVec::poll`] is
 //! `aq_vec_poll` (NAPI): TX head update + clean, RX receive + clean +
-//! refill, then re-enable the vector's interrupt when under budget.
+//! refill, then `napi_complete_done` and re-enable the vector's interrupt
+//! when under budget. [`AqNapi`] is the NAPI instance the ISR schedules and
+//! a poll task serves.
 
 #![allow(dead_code)]
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
+use core::task::Waker;
+
+use narf_lib::sync::IrqSafeSpinLock;
 
 // The kernel services, through the OS facade (`crate::os`).
 use crate::os::narf_scheduler;
@@ -36,6 +43,198 @@ pub const AQ_VEC_RX_ID: usize = 1;
 /// Where `aq_nic_s.aq_ring_tx[idx]` points: (vector, tc).
 pub type TxRingRef = Option<(u8, u8)>;
 
+// ── NAPI ────────────────────────────────────────────────────────────
+
+const NAPI_STATE_SCHED: u32 = 1 << 0;
+const NAPI_STATE_MISSED: u32 = 1 << 1;
+const NAPI_STATE_DISABLE: u32 = 1 << 2;
+
+/// `struct napi_struct`'s scheduling half: `NAPI_STATE_SCHED` (one poller
+/// owns the instance), `NAPI_STATE_MISSED` (a `napi_schedule` landed while
+/// it was being polled) and `NAPI_STATE_DISABLE`. The poll runs in a task
+/// per instance ([`aq_napi_poll_task`], `net_rx_action`): the ISR only
+/// schedules (`napi_schedule`), each pass polls with `NAPI_POLL_WEIGHT`,
+/// a pass under budget completes (`napi_complete_done`) and re-enables the
+/// interrupt, and a pass that used its budget stays scheduled and is
+/// polled again after the task yielded to the executor — bounded like a
+/// softirq run and handed on like `ksoftirqd`
+/// (`narf_net::napi::softirq_run` / `deferral_run`).
+pub struct AqNapi {
+    state: AtomicU32,
+    /// Bumped by `napi_enable` / `napi_disable`; a poll task of another
+    /// generation exits.
+    gen: AtomicU32,
+    waker: IrqSafeSpinLock<Option<Waker>>,
+    /// The softirq / `ksoftirqd` hand-over of the instance.
+    pub handoff: narf_net::napi::SoftirqHandoff,
+}
+
+impl core::fmt::Debug for AqNapi {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AqNapi")
+            .field("state", &self.state.load(Ordering::Relaxed))
+            .field("gen", &self.gen.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for AqNapi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AqNapi {
+    /// `netif_napi_add`: scheduled and disabled until `napi_enable`.
+    pub fn new() -> Self {
+        Self {
+            state: AtomicU32::new(NAPI_STATE_SCHED | NAPI_STATE_DISABLE),
+            gen: AtomicU32::new(0),
+            waker: IrqSafeSpinLock::new(None),
+            handoff: narf_net::napi::SoftirqHandoff::new(),
+        }
+    }
+
+    /// `napi_enable`: clears `SCHED` / `DISABLE`; returns the generation a
+    /// poll task serves.
+    pub fn napi_enable(&self) -> u32 {
+        self.state.store(0, Ordering::Release);
+        self.gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// `napi_disable`: no further scheduling; the poll task exits at its
+    /// next wake (a pass in flight finishes under the NIC lock).
+    pub fn napi_disable(&self) {
+        self.state
+            .fetch_or(NAPI_STATE_DISABLE | NAPI_STATE_SCHED, Ordering::AcqRel);
+        self.gen.fetch_add(1, Ordering::AcqRel);
+        self.wake();
+    }
+
+    /// The generation [`Self::napi_enable`] last returned.
+    pub fn generation(&self) -> u32 {
+        self.gen.load(Ordering::Acquire)
+    }
+
+    /// `napi_schedule`: `napi_schedule_prep` (refused while disabled; an
+    /// instance already scheduled records `NAPI_STATE_MISSED`) and
+    /// `__napi_schedule` (wake the poll). `true` when this call scheduled
+    /// it.
+    pub fn napi_schedule(&self) -> bool {
+        let mut v = self.state.load(Ordering::Acquire);
+        loop {
+            if v & NAPI_STATE_DISABLE != 0 {
+                return false;
+            }
+            let new = if v & NAPI_STATE_SCHED != 0 {
+                v | NAPI_STATE_MISSED
+            } else {
+                v | NAPI_STATE_SCHED
+            };
+            match self
+                .state
+                .compare_exchange(v, new, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(cur) => v = cur,
+            }
+        }
+        if v & NAPI_STATE_SCHED != 0 {
+            return false;
+        }
+        self.wake();
+        true
+    }
+
+    /// `napi_complete_done`: clears `SCHED`, unless a schedule was missed
+    /// while polling — then the instance stays scheduled (`__napi_schedule`)
+    /// and `false` says it will be polled again.
+    pub fn napi_complete_done(&self) -> bool {
+        let mut v = self.state.load(Ordering::Acquire);
+        loop {
+            let (new, done) = if v & NAPI_STATE_MISSED != 0 {
+                ((v & !NAPI_STATE_MISSED) | NAPI_STATE_SCHED, false)
+            } else {
+                (v & !NAPI_STATE_SCHED, true)
+            };
+            match self
+                .state
+                .compare_exchange(v, new, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return done,
+                Err(cur) => v = cur,
+            }
+        }
+    }
+
+    /// `NAPI_STATE_SCHED`.
+    pub fn is_scheduled(&self) -> bool {
+        self.state.load(Ordering::Acquire) & NAPI_STATE_SCHED != 0
+    }
+
+    fn wake(&self) {
+        let w = self.waker.lock().take();
+        if let Some(w) = w {
+            w.wake();
+        }
+    }
+
+    /// Resolves `true` once the instance is scheduled for generation `gen`,
+    /// `false` once that generation ended.
+    fn scheduled(&self, gen: u32) -> impl core::future::Future<Output = bool> + '_ {
+        core::future::poll_fn(move |cx| {
+            let ready = |n: &Self| {
+                if n.gen.load(Ordering::Acquire) != gen {
+                    Some(false)
+                } else if n.state.load(Ordering::Acquire) & (NAPI_STATE_SCHED | NAPI_STATE_DISABLE)
+                    == NAPI_STATE_SCHED
+                {
+                    Some(true)
+                } else {
+                    None
+                }
+            };
+            if let Some(r) = ready(self) {
+                return core::task::Poll::Ready(r);
+            }
+            *self.waker.lock() = Some(cx.waker().clone());
+            match ready(self) {
+                Some(r) => core::task::Poll::Ready(r),
+                None => core::task::Poll::Pending,
+            }
+        })
+    }
+}
+
+/// The NAPI poll task of one instance for generation `gen`
+/// (`net_rx_action` → `__napi_poll`): wait for `napi_schedule`, then poll
+/// (`poll` is the instance's poll, returning `work_done`) — a pass that
+/// leaves the instance scheduled (budget used, or a schedule missed) is
+/// polled again after a yield, within the softirq bound, then in
+/// `ksoftirqd`'s bounded runs. Exits once the generation ends
+/// (`napi_disable`).
+pub(crate) async fn aq_napi_poll_task(napi: Arc<AqNapi>, gen: u32, mut poll: impl FnMut() -> i32) {
+    use narf_net::napi::{deferral_run, softirq_run, SoftirqEnd};
+    loop {
+        if !napi.scheduled(gen).await {
+            return;
+        }
+        let mut pass = || {
+            if napi.generation() != gen {
+                return (0, false);
+            }
+            let w = poll();
+            (w.max(0) as u32, napi.is_scheduled())
+        };
+        if softirq_run(&mut pass, || false, &napi.handoff, narf_time::monotonic_ns).await
+            == SoftirqEnd::Deferred
+        {
+            // wakeup_softirqd: this task carries on as ksoftirqd.
+            deferral_run(&mut pass, &napi.handoff, narf_time::monotonic_ns).await;
+        }
+    }
+}
+
 /// `struct aq_vec_s`.
 #[derive(Debug)]
 pub struct AqVec {
@@ -44,6 +243,8 @@ pub struct AqVec {
     /// Per-tc RX rings (`ring[tc][AQ_VEC_RX_ID]`); `len()` is `rx_rings`.
     pub rx: Vec<AqRing>,
     pub aq_ring_param: AqRingParam,
+    /// `napi` (`netif_napi_add` in `aq_vec_alloc`).
+    pub napi: Arc<AqNapi>,
 }
 
 impl AqVec {
@@ -59,6 +260,8 @@ impl AqVec {
                 cpu,
                 affinity_mask: if cpu < 64 { 1u64 << cpu } else { 0 },
             },
+            // netif_napi_add(aq_nic_get_ndev(aq_nic), &self->napi, aq_vec_poll).
+            napi: Arc::new(AqNapi::new()),
         }
     }
 
@@ -156,8 +359,9 @@ impl AqVec {
         Ok(())
     }
 
-    /// `aq_vec_start`: `hw_ring_tx_start` + `hw_ring_rx_start` per tc
-    /// (then `napi_enable`).
+    /// `aq_vec_start`: `hw_ring_tx_start` + `hw_ring_rx_start` per tc,
+    /// then `napi_enable` (the caller starts the poll task for the
+    /// returned generation).
     pub fn start(&mut self, ops: &dyn HwOps, hw: &mut AqHw) -> AqResult {
         for tc in 0..self.tx.len() {
             ops.hw_ring_tx_start(hw, &mut self.tx[tc])?;
@@ -165,11 +369,12 @@ impl AqVec {
                 ops.hw_ring_rx_start(hw, rx)?;
             }
         }
+        self.napi.napi_enable();
         Ok(())
     }
 
-    /// `aq_vec_stop`: `hw_ring_tx_stop` + `hw_ring_rx_stop` per tc
-    /// (then `napi_disable`). Errors are ignored, as in Linux.
+    /// `aq_vec_stop`: `hw_ring_tx_stop` + `hw_ring_rx_stop` per tc, then
+    /// `napi_disable`. Errors are ignored, as in Linux.
     pub fn stop(&mut self, ops: &dyn HwOps, hw: &mut AqHw) {
         for tc in 0..self.tx.len() {
             let _ = ops.hw_ring_tx_stop(hw, &mut self.tx[tc]);
@@ -177,6 +382,7 @@ impl AqVec {
                 let _ = ops.hw_ring_rx_stop(hw, rx);
             }
         }
+        self.napi.napi_disable();
     }
 
     /// `aq_vec_deinit`: `aq_ring_tx_deinit` + `aq_ring_rx_deinit`.
@@ -300,6 +506,7 @@ impl AqVec {
             work_done = budget;
         }
         if work_done < budget {
+            self.napi.napi_complete_done();
             let _ = ops.hw_irq_enable(hw, 1u64 << self.aq_ring_param.vec_idx);
         }
         work_done
@@ -326,13 +533,12 @@ impl AqVec {
     }
 }
 
-/// `aq_vec_isr`: `napi_schedule(&self->napi)`. NARF runs the NAPI poll
-/// here, in the interrupt thread: `aq_vec_poll` passes of
-/// `NAPI_POLL_WEIGHT` until one finishes under budget (which re-enabled
-/// the vector), yielding between passes as the NAPI softirq does.
+/// `aq_vec_isr`: `napi_schedule(&self->napi)` — the vector's NAPI poll
+/// task ([`aq_napi_poll_task`]) polls; the interrupt thread does not.
 pub async fn aq_vec_isr(nic: &AqNic, idx: u32) {
-    while nic.aq_vec_napi_poll(idx as usize) {
-        narf_scheduler::yield_now().await;
+    let napi = nic.lock().aq_vec.get(idx as usize).map(|v| v.napi.clone());
+    if let Some(napi) = napi {
+        napi.napi_schedule();
     }
 }
 

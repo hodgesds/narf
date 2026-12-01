@@ -1,8 +1,8 @@
 //! Fixture tests for wave 3 lane xdp: the XDP receive path in the clean
 //! loop (`__aq_ring_xdp_clean` / `aq_xdp_run_prog`), XDP_TX on the RX page,
 //! multi-buffer `xdp_buff`s, redirect counting, the ring-held program,
-//! `xdp_features` and attach modes, and `ndo_xdp_xmit` of a multi-buffer
-//! frame. Expected values are worked out from the Linux
+//! `xdp_features` and attach modes, `ndo_xdp_xmit` of a multi-buffer frame,
+//! and the NAPI state machine. Expected values are worked out from the Linux
 //! 7.4-rc5 sources named next to each check.
 
 #![cfg(target_arch = "x86_64")]
@@ -682,3 +682,46 @@ fn smoke_aqc_w3_xdp_xmit_sg() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc_w3_xdp_xmit_sg);
+
+// ── NAPI ────────────────────────────────────────────────────────────
+
+/// `napi_schedule_prep` / `napi_complete_done`: disabled until
+/// `napi_enable`; a schedule while scheduled records `NAPI_STATE_MISSED`,
+/// which makes the next `napi_complete_done` keep the instance scheduled
+/// (`false`); `aq_vec_poll` under budget completes it before re-enabling the
+/// vector's interrupt.
+fn smoke_aqc_w3_xdp_napi_state() -> TestResult {
+    let n = crate::vec::AqNapi::new();
+    if n.napi_schedule() {
+        return TestResult::Fail("a disabled NAPI instance was scheduled");
+    }
+    let gen = n.napi_enable();
+    if n.is_scheduled() || !n.napi_schedule() || !n.is_scheduled() {
+        return TestResult::Fail("napi_schedule did not set NAPI_STATE_SCHED");
+    }
+    if n.napi_schedule() {
+        return TestResult::Fail("a second schedule polled twice");
+    }
+    if n.napi_complete_done() || !n.is_scheduled() {
+        return TestResult::Fail("a missed schedule did not keep the instance scheduled");
+    }
+    if !n.napi_complete_done() || n.is_scheduled() {
+        return TestResult::Fail("napi_complete_done did not clear NAPI_STATE_SCHED");
+    }
+    n.napi_disable();
+    if n.napi_schedule() || n.generation() == gen {
+        return TestResult::Fail("napi_disable did not stop scheduling");
+    }
+    // aq_vec_poll with nothing to do: work_done 0 < budget → complete.
+    let mut hw = b0_hw();
+    let mut v = crate::vec::AqVec::alloc(0, &hw.cfg.clone());
+    let _ = v.napi.napi_enable();
+    let _ = v.napi.napi_schedule();
+    let mut out = Vec::new();
+    let w = v.poll(ops(), &mut hw, 64, false, &mut out);
+    if w != 0 || v.napi.is_scheduled() {
+        return TestResult::Fail("aq_vec_poll under budget did not napi_complete_done");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_w3_xdp_napi_state);
