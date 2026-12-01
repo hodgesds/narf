@@ -2268,6 +2268,237 @@ fn smoke_ath11k_mac_scan_collects() -> TestResult {
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_scan_collects);
 
+/// The START_SCAN extra-IE bytes and their `ie_len` field (dword 19 of
+/// `wmi_start_scan_cmd`).
+fn scan_extraie_matches(cmd: &WmiCmd, want: &[u8]) -> bool {
+    let b = &cmd.buf;
+    let rd = |o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    cmd.cmd_id == WMI_START_SCAN_CMDID
+        && rd(4 + 4 * 19) as usize == want.len()
+        && (want.is_empty() || b.windows(want.len()).any(|w| w == want))
+}
+
+/// `ieee80211_put_he_cap` with `conn = NULL` (unlimited): mac80211's
+/// `struct ieee80211_he_cap_elem` + `he_mcs_nss_supp` sized by PHY cap 0
+/// bits 3 (160) / 4 (80+80) + PPE thresholds when PHY cap 6 bit 7 is set
+/// (`ieee80211_he_mcs_nss_size`, `ieee80211_he_ppe_size`).
+fn exp_he_cap_ie(h: &mac::he::StaHeCap) -> Vec<u8> {
+    let mut v = vec![0xFF, 0, 35];
+    v.extend_from_slice(&h.mac);
+    v.extend_from_slice(&h.phy);
+    for (rx, tx, bit) in [(0, 1, 0u8), (2, 3, 0x08), (4, 5, 0x10)] {
+        if bit == 0 || h.phy[0] & bit != 0 {
+            v.extend_from_slice(&h.mcs[rx].to_le_bytes());
+            v.extend_from_slice(&h.mcs[tx].to_le_bytes());
+        }
+    }
+    if h.phy[6] & 0x80 != 0 {
+        let hdr = h.ppe[0];
+        let n = (hdr & 0x78).count_ones() as usize * (1 + (hdr & 7) as usize);
+        v.extend_from_slice(&h.ppe[..(n * 12 + 7).div_ceil(8)]);
+    }
+    v[1] = (v.len() - 2) as u8;
+    v
+}
+
+/// `ieee80211_build_preq_ies` as mac80211 builds `req->ie` for ath11k's
+/// hw_scan (net/mac80211/scan.c `ieee80211_prep_hw_scan`, util.c
+/// `ieee80211_put_preq_ies[_band]`): `SINGLE_SCAN_ON_ALL_BANDS` gives one
+/// block per band of the requested channels, in band order; each block
+/// re-splits the caller's IEs from offset 0 (`before_extrates`,
+/// `before_ht`, `before_vht`, `before_he`) and the rest follows the last
+/// block. The scan chandef has no channel, so no DS Parameter Set. Every
+/// block carries HE Capabilities (unadjusted: `conn` unlimited) and the
+/// HE 6 GHz Band Capabilities with SM PS = `WLAN_HT_CAP_SM_PS_DISABLED`
+/// (`ieee80211_put_he_6ghz_cap(.., IEEE80211_SMPS_OFF)`).
+fn smoke_ath11k_mac_probe_req_ies() -> TestResult {
+    run(|| {
+        let reg = us_reg(true);
+        let mut c = caps(true, &[WMI_TLV_SERVICE_REG_CC_EXT_EVENT_SUPPORT]);
+        // HE PHY cap 0 with 160 MHz (bit 3) and 80+80 (bit 4) on 5 GHz:
+        // the probe keeps both MCS sets (an association at 160 MHz would
+        // drop the 80+80 one), and dynamic SM PS in the 6 GHz HT info so
+        // the SMPS_OFF override is visible.
+        c.pdev.band_5g.he_cap_phy_info[0] = 0x18;
+        c.pdev.band_2g.he_cap_phy_info[0] = 0x02;
+        c.pdev.band_6g.ht_cap_info = HT_CAP_INFO;
+        let (mut m, w) = started_mac(c.clone(), Some(&reg), FwCfg::default());
+        ensure!(m.wiphy().supports_6ghz(), "6 GHz registered");
+        let own6 = mac::he::own_he_6ghz_cap(&c.pdev, &c.pdev.band_6g);
+        ensure!(own6 & 0x0600 == 1 << 9, "device 6 GHz SM PS dynamic");
+        let mut he6 = vec![0xFF, 3, 59];
+        he6.extend_from_slice(&((own6 & !0x0600) | (3 << 9)).to_le_bytes());
+        let (ht2, ht5, vht5, he2, he5, he6g, he5_assoc160) = {
+            let ht = |b: Band| {
+                let h = m.own_caps().ht(b);
+                let mut v = Vec::new();
+                frame::HtCapIe {
+                    cap_info: h.cap,
+                    ampdu_params_info: h.ampdu_factor | (h.ampdu_density << 2),
+                    rx_mask: h.rx_mask,
+                    rx_highest: h.rx_highest,
+                    tx_params: h.tx_params,
+                    ..Default::default()
+                }
+                .put(&mut v);
+                v
+            };
+            let v5 = m.own_caps().vht(Band::Ghz5).unwrap();
+            let mut vht5 = Vec::new();
+            frame::VhtCapIe {
+                vht_cap_info: v5.cap,
+                rx_mcs_map: v5.rx_mcs_map,
+                rx_highest: v5.rx_highest,
+                tx_mcs_map: v5.tx_mcs_map,
+                tx_highest: v5.tx_highest,
+            }
+            .put(&mut vht5);
+            let he = |b: Band| exp_he_cap_ie(m.own_he(b).unwrap());
+            (
+                ht(Band::Ghz2),
+                ht(Band::Ghz5),
+                vht5,
+                he(Band::Ghz2),
+                he(Band::Ghz5),
+                he(Band::Ghz6),
+                mac::he::put_he_cap(m.own_he(Band::Ghz5).unwrap(), Width::W160),
+            )
+        };
+        // 802.11 rates in 500 kb/s units (ath11k_g_rates / ath11k_a_rates).
+        let g8 = [1u8, 8, 2, 4, 11, 22, 12, 18, 24, 36];
+        let g_ext = [50u8, 4, 48, 72, 96, 108];
+        let a8 = [1u8, 8, 12, 18, 24, 36, 48, 72, 96, 108];
+        // Caller IEs: Extended Capabilities (before_vht) + a vendor IE.
+        let ext_cap = [127u8, 3, 0x04, 0x00, 0x08];
+        let vendor = [221u8, 4, 0x00, 0x50, 0xf2, 0x08];
+        let mut extra = ext_cap.to_vec();
+        extra.extend_from_slice(&vendor);
+        let mut want = Vec::new();
+        // 2.4 GHz block.
+        want.extend_from_slice(&g8);
+        want.extend_from_slice(&g_ext);
+        want.extend_from_slice(&ht2);
+        want.extend_from_slice(&ext_cap);
+        want.extend_from_slice(&he2);
+        want.extend_from_slice(&he6);
+        // 5 GHz block.
+        want.extend_from_slice(&a8);
+        want.extend_from_slice(&ht5);
+        want.extend_from_slice(&ext_cap);
+        want.extend_from_slice(&vht5);
+        want.extend_from_slice(&he5);
+        want.extend_from_slice(&he6);
+        // 6 GHz block: no HT / VHT.
+        want.extend_from_slice(&a8);
+        want.extend_from_slice(&ext_cap);
+        want.extend_from_slice(&he6g);
+        want.extend_from_slice(&he6);
+        // Remaining custom IEs.
+        want.extend_from_slice(&vendor);
+        ensure!(
+            he5 != he5_assoc160,
+            "unlimited HE cap differs from the 160 MHz association form"
+        );
+        let req = |freqs: Vec<u32>, active: bool, extra_ies: Vec<u8>| ScanRequest {
+            ssids: vec![SSID.to_vec()],
+            frequencies_mhz: freqs,
+            channels: Vec::new(),
+            active,
+            random_mac: None,
+            colocated_6ghz: false,
+            duration_tu: None,
+            duration_mandatory: false,
+            extra_ies,
+        };
+        ensure!(
+            block(m.scan(&req(vec![2437, 5180, 5955], true, extra.clone()))).is_ok(),
+            "active tri-band scan"
+        );
+        let sent = take_sent(&w);
+        let start = sent
+            .iter()
+            .find(|c| c.cmd_id == WMI_START_SCAN_CMDID)
+            .ok_or("no START_SCAN")?;
+        ensure!(
+            scan_extraie_matches(start, &want),
+            "per-band preq IEs with HE, HE 6 GHz and split custom IEs"
+        );
+        ensure!(
+            !start
+                .buf
+                .windows(3)
+                .any(|w| w == [frame::eid::DS_PARAMS, 1, 6]),
+            "no DS Parameter Set (scan chandef without a channel)"
+        );
+
+        // A 2.4 GHz-only request has a single block; the HE 6 GHz element
+        // still follows because a 6 GHz channel is usable.
+        ensure!(
+            block(m.scan(&req(vec![2437], true, Vec::new()))).is_ok(),
+            "2.4 GHz scan"
+        );
+        let mut want24 = Vec::new();
+        want24.extend_from_slice(&g8);
+        want24.extend_from_slice(&g_ext);
+        want24.extend_from_slice(&ht2);
+        want24.extend_from_slice(&he2);
+        want24.extend_from_slice(&he6);
+        let sent = take_sent(&w);
+        let start = sent
+            .iter()
+            .find(|c| c.cmd_id == WMI_START_SCAN_CMDID)
+            .ok_or("no START_SCAN")?;
+        ensure!(
+            scan_extraie_matches(start, &want24),
+            "only the requested band's block"
+        );
+
+        // No 80 MHz anywhere on 5 GHz: no VHT Capabilities
+        // (`have_80mhz`), and without 6 GHz no HE 6 GHz element.
+        let mut reg40 = us_reg(false);
+        for r in reg40.rules_5ghz.iter_mut() {
+            r.max_bw = 40;
+        }
+        let (mut m, w) = started_mac(default_caps(), Some(&reg40), FwCfg::default());
+        ensure!(
+            m.wiphy()
+                .band(Band::Ghz5)
+                .iter()
+                .all(|c| c.flags & (chan_flag::DISABLED | chan_flag::NO_80MHZ) != 0),
+            "every 5 GHz channel is NO_80MHZ"
+        );
+        ensure!(
+            block(m.scan(&req(vec![5180], true, Vec::new()))).is_ok(),
+            "5 GHz scan"
+        );
+        let mut want5 = a8.to_vec();
+        {
+            let h = m.own_caps().ht(Band::Ghz5);
+            frame::HtCapIe {
+                cap_info: h.cap,
+                ampdu_params_info: h.ampdu_factor | (h.ampdu_density << 2),
+                rx_mask: h.rx_mask,
+                rx_highest: h.rx_highest,
+                tx_params: h.tx_params,
+                ..Default::default()
+            }
+            .put(&mut want5);
+        }
+        want5.extend(exp_he_cap_ie(m.own_he(Band::Ghz5).unwrap()));
+        let sent = take_sent(&w);
+        let start = sent
+            .iter()
+            .find(|c| c.cmd_id == WMI_START_SCAN_CMDID)
+            .ok_or("no START_SCAN")?;
+        ensure!(
+            scan_extraie_matches(start, &want5),
+            "no VHT without an 80 MHz channel, no HE 6 GHz without 6 GHz"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_probe_req_ies);
+
 fn smoke_ath11k_mac_scan_rx_filtering() -> TestResult {
     run(|| {
         // Frames outside a scan are not recorded; CRC / decrypt errors

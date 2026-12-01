@@ -9862,17 +9862,62 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
     }
 
-    /// mac80211's probe request elements for the scan (`req->ie`),
-    /// built per band like `ieee80211_build_preq_ies` with
-    /// `SINGLE_SCAN_ON_ALL_BANDS`: rates + extended rates + HT
-    /// capabilities for 2.4 GHz, rates + HT + VHT capabilities for 5 GHz.
-    fn probe_req_ies(&self) -> Vec<u8> {
+    /// The Probe Request IEs mac80211 hands `ath11k_mac_op_hw_scan` as
+    /// `req->ie`: `ieee80211_prep_hw_scan` → `ieee80211_build_preq_ies`
+    /// (net/mac80211/scan.c, util.c `ieee80211_put_preq_ies` /
+    /// `ieee80211_put_preq_ies_band`). ath11k sets
+    /// `SINGLE_SCAN_ON_ALL_BANDS`, so one buffer carries a block for every
+    /// band a requested channel is on, in band order. Each block restarts the
+    /// split of the caller's IEs at offset 0: Supported Rates, the custom
+    /// `before_extrates` IEs, Extended Supported Rates, `before_ht`, HT
+    /// Capabilities, `before_vht`, VHT Capabilities (only when a band channel
+    /// allows 80 MHz), `before_he`, HE Capabilities (unadjusted, when a band
+    /// channel allows HE) and HE 6 GHz Band Capabilities (SM PS disabled,
+    /// when a 6 GHz channel allows HE). The caller's IEs after the last
+    /// block's split follow. The scan chandef has no channel, so no DS
+    /// Parameter Set is added.
+    fn probe_req_ies(&self, freqs: &[u32], ie: &[u8]) -> Vec<u8> {
+        const BEFORE_EXTRATES: &[u8] = &[
+            eid::SSID,
+            eid::SUPP_RATES,
+            10, // WLAN_EID_REQUEST
+        ];
+        const BEFORE_HT: &[u8] = &[eid::DS_PARAMS, eid::SUPPORTED_REGULATORY_CLASSES];
+        const BEFORE_VHT: &[u8] = &[
+            eid::BSS_COEX_2040,
+            eid::EXT_CAPABILITY,
+            84, // WLAN_EID_SSID_LIST
+            97, // WLAN_EID_CHANNEL_USAGE
+            eid::INTERWORKING,
+            114, // WLAN_EID_MESH_ID
+        ];
+        const BEFORE_HE: &[u8] = &[
+            eid::EXTENSION,
+            2,   // WLAN_EID_EXT_FILS_REQ_PARAMS
+            239, // WLAN_EID_AP_CSN
+        ];
+        // cfg80211_any_usable_channels(wiphy, BIT(band), prohibited).
+        let usable = |band: Band, prohibited: u32| {
+            self.wiphy
+                .band(band)
+                .iter()
+                .any(|c| c.flags & (chan_flag::DISABLED | prohibited) == 0)
+        };
         let mut out = Vec::new();
-        for b in [Band::Ghz2, Band::Ghz5] {
-            if self.wiphy.band(b).is_empty() {
+        let mut offset = 0;
+        for band in [Band::Ghz2, Band::Ghz5, Band::Ghz6] {
+            // bands_used: the bands of the request's channels (every
+            // registered band for a request that names none).
+            let used = if freqs.is_empty() {
+                true
+            } else {
+                freqs.iter().any(|&f| freq_band(f) == band)
+            };
+            if !used || self.wiphy.band(band).is_empty() {
                 continue;
             }
-            let rates: Vec<u8> = peer::sband_rates(b)
+            offset = 0;
+            let rates: Vec<u8> = peer::sband_rates(band)
                 .iter()
                 .map(|&(br, _)| br.div_ceil(5) as u8)
                 .collect();
@@ -9880,13 +9925,20 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             out.push(eid::SUPP_RATES);
             out.push(n as u8);
             out.extend_from_slice(&rates[..n]);
+            let next = frame::ie_split(ie, BEFORE_EXTRATES, offset);
+            out.extend_from_slice(&ie[offset..next]);
+            offset = next;
             if rates.len() > 8 {
                 out.push(eid::EXT_SUPP_RATES);
                 out.push((rates.len() - 8) as u8);
                 out.extend_from_slice(&rates[8..]);
             }
-            let ht = self.own.ht(b);
-            if ht.ht_supported {
+            let next = frame::ie_split(ie, BEFORE_HT, offset);
+            out.extend_from_slice(&ie[offset..next]);
+            offset = next;
+            // The 6 GHz sband carries no HT / VHT capabilities.
+            let ht = self.own.ht(band);
+            if band != Band::Ghz6 && ht.ht_supported {
                 frame::HtCapIe {
                     cap_info: ht.cap,
                     ampdu_params_info: ht.ampdu_factor | (ht.ampdu_density << 2),
@@ -9897,7 +9949,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 }
                 .put(&mut out);
             }
-            if let Some(v) = self.own.vht(b) {
+            let next = frame::ie_split(ie, BEFORE_VHT, offset);
+            out.extend_from_slice(&ie[offset..next]);
+            offset = next;
+            if let (Some(v), true) = (self.own.vht(band), usable(band, chan_flag::NO_80MHZ)) {
                 frame::VhtCapIe {
                     vht_cap_info: v.cap,
                     rx_mcs_map: v.rx_mcs_map,
@@ -9907,7 +9962,23 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 }
                 .put(&mut out);
             }
+            let next = frame::ie_split(ie, BEFORE_HE, offset);
+            out.extend_from_slice(&ie[offset..next]);
+            offset = next;
+            if let (Some(h), true) = (self.own_he(band), usable(band, chan_flag::NO_HE)) {
+                out.extend_from_slice(&he::put_he_cap_unlimited(h));
+            }
+            if usable(Band::Ghz6, chan_flag::NO_HE) {
+                if let Some(c) = self
+                    .own_he_6ghz
+                    .and_then(|c| he::put_he_6ghz_cap_smps(c, peer::sm_ps::DISABLED))
+                {
+                    out.extend_from_slice(&c);
+                }
+            }
         }
+        // "add any remaining custom IEs"
+        out.extend_from_slice(&ie[offset..]);
         out
     }
 
@@ -9982,10 +10053,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             arg.scan_ctrl_flags |= scan_flag::PASSIVE;
         } else {
             arg.ssids = ssids.to_vec();
-            arg.extraie = self.probe_req_ies();
-            // mac80211's `ieee80211_build_preq_ies` appends the raw
-            // nl80211 bytes after its generated rates/capabilities.
-            arg.extraie.extend_from_slice(extra_ies);
+            arg.extraie = self.probe_req_ies(freqs, extra_ies);
         }
         if let Some(random_mac) = random_mac {
             // `ath11k_mac_op_hw_scan`: cfg80211 has already ensured that

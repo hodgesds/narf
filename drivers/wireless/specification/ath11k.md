@@ -1328,9 +1328,18 @@ singleton hysteresis or the moving low/high range before
   is copied to all WMI active/passive dwell fields and its burst duration;
   the timeout uses Linux ath11k's capped channel-rest plus per-channel event
   overhead computation.
-  The wiphy's 512-byte scan-IE limit is enforced before a caller's Probe
-  Request IEs are appended after mac80211-style capability IEs in the WMI
-  start-scan extra-IE array.
+  The wiphy's 512-byte scan-IE limit is enforced on the caller's Probe
+  Request IEs; the WMI start-scan extra-IE array is then built as
+  `ieee80211_build_preq_ies` builds `req->ie` for a
+  `SINGLE_SCAN_ON_ALL_BANDS` driver: one block per band of the requested
+  channels (2.4 / 5 / 6 GHz order) with Supported / Extended Supported
+  Rates, HT Capabilities (not 6 GHz), VHT Capabilities (only when a band
+  channel allows 80 MHz), unadjusted HE Capabilities (when a band channel
+  allows HE) and HE 6 GHz Band Capabilities with SM PS disabled (when a
+  6 GHz channel allows HE), each block re-splitting the caller's IEs at
+  mac80211's `before_extrates` / `before_ht` / `before_vht` / `before_he`
+  points, and the caller's remaining IEs last. No DS Parameter Set is sent:
+  the hardware-scan chandef has no channel.
   An infrastructure MBSSID transmitter mirrors each stable AP BSS-color
   update onto its live non-transmitting profile vdevs through their separate
   WMI workers, as mac80211's transmitting-BSS propagation does.

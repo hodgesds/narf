@@ -245,9 +245,36 @@ pub fn put_he_cap(own: &StaHeCap, width: Width) -> Vec<u8> {
     } else {
         phy[0] &= !cap::PHY0_160MHZ_IN_5G;
     }
+    encode_he_cap(own, &phy)
+}
+
+/// `ieee80211_put_he_cap(skb, sdata, sband, NULL)` as
+/// `ieee80211_put_preq_ies_band` calls it (net/mac80211/util.c): a NULL
+/// `conn` means `ieee80211_conn_settings_unlimited` (`BW_LIMIT_320`), for
+/// which `ieee80211_get_adjusted_he_cap` changes no capability bit, so the
+/// Probe Request carries the band's HE capabilities unmodified.
+pub fn put_he_cap_unlimited(own: &StaHeCap) -> Vec<u8> {
+    encode_he_cap(own, &own.phy)
+}
+
+/// `ieee80211_put_he_6ghz_cap(skb, sdata, smps_mode)`: the device's HE
+/// 6 GHz Band Capabilities with the SM Power Save field replaced by
+/// `smps` (`WLAN_HT_CAP_SM_PS_*`); `None` when the device has none
+/// ("Check for device HE 6 GHz capability before adding element").
+pub fn put_he_6ghz_cap_smps(cap: u16, smps: u16) -> Option<Vec<u8>> {
+    if cap == 0 {
+        return None;
+    }
+    let cap = (cap & !cap_6ghz::SM_PS_MASK) | ((smps << 9) & cap_6ghz::SM_PS_MASK);
+    Some(put_he_6ghz_cap(cap))
+}
+
+/// The fixed part, MCS/NSS sets and PPE thresholds of
+/// `ieee80211_put_he_cap` with the (possibly adjusted) PHY bytes `phy`.
+fn encode_he_cap(own: &StaHeCap, phy: &[u8; 11]) -> Vec<u8> {
     let mut out = alloc::vec![0xFF, 0, EID_EXT_HE_CAPABILITY];
     out.extend_from_slice(&own.mac);
-    out.extend_from_slice(&phy);
+    out.extend_from_slice(phy);
     for &(rx, tx, required_bit) in &[
         (0usize, 1usize, 0u8),
         (2, 3, cap::PHY0_160MHZ_IN_5G),
