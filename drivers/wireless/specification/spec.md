@@ -1877,12 +1877,20 @@ feature off).
     - disconnect;
     - link-loss reports from the MAC poll.
   - RX goes through `narf_netif_rx`; TX is queued into the per-AC TXQs.
+- **Firmware crash recovery.** A transport notice (MHI `EE_RDDM` /
+  `SYS_ERROR` reset, QMI `SERVER_EXIT`, `FW_INIT_DONE` restart) runs the
+  shared runtime's `Shared::recover_device` (Linux `ath11k_core_reset` /
+  `ath11k_core_restart`, core.c:2511-2603, with the reset failure gate and
+  the RDDM coredump). The MAC is rebuilt over the new pdev and the station
+  reopened (`ieee80211_reconfig`); an associated station then reports a
+  locally generated `DISCONNECTED`, reason 1, because WCN6855 has
+  `support_fw_mac_sequence` (mac.c:9284-9288). A failed recovery parks the
+  device and the radio stays down until reload. The coredump has no
+  devcoredump export: its section sizes are logged and it is freed.
 - **Parameters.** `.narf_kparams` declares `ssid`, `psk`, `passphrase` and
   `scan`, so `ath11k.<name>=` on the kernel command line reaches the
   autoconnect bring-up aid unchanged.
 - **Not carried (built-in only).**
-  - Firmware crash recovery: the radio stays down until reload, and the
-    driver logs this.
   - AP, P2P and monitor roles, and virtual interfaces.
   - WoW and system PM.
   - Power-save control.

@@ -21,11 +21,14 @@
 //!   WPA2-PSK and WPA3-SAE), whose outcomes go back as `SCAN_RESULT` /
 //!   `SCAN_DONE` / `CONNECT_RESULT` / `DISCONNECTED`;
 //! - **link** — carrier follows those reports; a link loss the MAC detects
-//!   in its poll is reported as `DISCONNECTED`.
+//!   in its poll is reported as `DISCONNECTED`;
+//! - **recovery** — a firmware crash or restart notice runs the runtime's
+//!   own reset/restart ([`Shared::recover_device`], with the RDDM coredump
+//!   on an `EE_RDDM` reset), rebuilds the MAC and reopens the station, then
+//!   disconnects it as Linux does for WCN6855 ([`super::ko_policy`]).
 //!
-//! Not carried yet (built-in only): firmware crash recovery, AP/P2P/
-//! monitor, WoW/system PM, power save control, checksum offload and the
-//! userspace SME. A firmware crash marks the radio down and says so.
+//! Not carried yet (built-in only): AP/P2P/monitor, WoW/system PM, power
+//! save control, checksum offload and the userspace SME.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -39,6 +42,7 @@ use narf_wireless::scan::BssSecurity;
 use narf_wireless::{AssociateRequest, BssInfo, ScanRequest, SecurityConfig, WirelessError};
 
 use super::ce::CeIrq as _;
+use super::core::FwNotice;
 use super::mac::{Disconnect, Mac};
 use super::mac_frame::{self as frame, freq_band, Band};
 use super::mac_reg::chan_flag;
@@ -132,7 +136,8 @@ pub struct ModuleNetdev {
     /// Centre frequency of the association.
     frequency: AtomicU32,
     up: AtomicBool,
-    /// Stop servicing: the firmware crashed and the module cannot recover.
+    /// Stop servicing: a firmware recovery failed (the runtime parked the
+    /// device), so the radio is gone until the module is reloaded.
     dead: AtomicBool,
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     /// The last scan's networks, for a `CONNECT` without a BSSID.
@@ -399,14 +404,7 @@ impl ModuleNetdev {
         let frames = self.shared.take_rx_for(self.vdev_id).await;
         let n = self.deliver(frames);
         if let Some(notice) = self.shared.take_fw_notice().await {
-            log(format_args!(
-                "firmware notice {:?}: crash recovery is not carried by the module build; \
-                 the radio is down until the module is reloaded",
-                notice
-            ));
-            platform::diag::note_wifi_crash();
-            self.dead.store(true, Ordering::Release);
-            self.link_down(None);
+            self.recover(notice).await;
             return n;
         }
         if let Some(mut m) = self.mac.try_lock() {
@@ -430,6 +428,93 @@ impl ModuleNetdev {
             }
         }
         n
+    }
+
+    /// Firmware crash recovery: Linux `ath11k_core_reset` (MHI `EE_RDDM`:
+    /// coredump, then `ath11k_hif_power_down` + `_power_up`) or the QMI
+    /// `SERVER_EXIT` / `FW_INIT_DONE` restart, then `ath11k_core_restart` →
+    /// `ath11k_core_reconfigure_on_crash` (core.c:2511-2603, qmi.c:3234-3267)
+    /// — all of it the runtime's shared [`Shared::recover_device`], which
+    /// also applies the reset failure gate and parks the device on failure.
+    /// Then `ath11k_core_post_reconfigure_recovery` → `ieee80211_restart_hw`
+    /// (core.c:2466-2509): the MAC is rebuilt over the new pdev and the
+    /// station reopened as `ieee80211_reconfig` does, and
+    /// `ath11k_mac_op_reconfig_complete` disconnects an associated station
+    /// ([`super::ko_policy::restart_disconnect`]). `true` when the radio came
+    /// back.
+    async fn recover(&self, notice: FwNotice) -> bool {
+        log(format_args!("firmware crashed ({:?}), recovering", notice));
+        let mut m = self.mac.lock().await;
+        let was_open = m.vif().is_some();
+        let pdev_id = m.pdev_id();
+        let dev =
+            match super::future_heap::build(|| self.shared.recover_device(notice, pdev_id)).await {
+                Ok(dev) => dev,
+                Err(_) => {
+                    // The runtime latched the failed step and parked the
+                    // device (Linux: "failed to reconfigure driver on crash
+                    // recovery"); nothing can reach the firmware any more.
+                    drop(m);
+                    self.give_up("firmware recovery failed");
+                    return false;
+                }
+            };
+        self.report_crash_dump();
+        let config = m.config();
+        let mut caps = dev.caps;
+        caps.mac_addr = self.mac_addr;
+        let mut mac = Mac::new(
+            Port(self.shared.clone(), self.vdev_id, pdev_id),
+            Port(self.shared.clone(), self.vdev_id, pdev_id),
+            caps,
+            config,
+            dev.reg_info.as_deref(),
+        );
+        // ieee80211_reconfig: drv_start + drv_add_interface for the
+        // interface that was up.
+        let opened = !was_open || super::future_heap::build(|| self.ensure_open(&mut mac)).await;
+        *m = mac;
+        drop(m);
+        if !opened {
+            self.shared.park(Box::new(()));
+            self.give_up("reopening the station after recovery failed");
+            return false;
+        }
+        super::future_heap::build(|| self.shared.reconfig_complete()).await;
+        let bssid = self.connected().unwrap_or([0; 6]);
+        if let Some(why) = super::ko_policy::restart_disconnect(self.link_up(), bssid) {
+            self.link_down(Some(why));
+        }
+        platform::diag::note_wifi_recovered();
+        true
+    }
+
+    /// A recovery failed: the radio is gone until the module is reloaded.
+    fn give_up(&self, why: &str) {
+        log(format_args!(
+            "{why}; the radio is down until the module is reloaded"
+        ));
+        self.dead.store(true, Ordering::Release);
+        let bssid = self.connected().unwrap_or([0; 6]);
+        self.link_down(super::ko_policy::restart_disconnect(true, bssid));
+    }
+
+    /// Linux `ath11k_coredump_collect` hands the dump the reset captured to
+    /// `dev_coredumpv` (coredump.c:51), which userspace reads from
+    /// devcoredump. The module has no devcoredump export: the dump's
+    /// sections are logged and it is freed.
+    fn report_crash_dump(&self) {
+        if let Some(dump) = self.shared.take_firmware_crash_dump() {
+            log(format_args!(
+                "firmware coredump (not exported): paging {} rddm {} remote {} pageable {} \
+                 m3 {} bytes",
+                dump.paging.len(),
+                dump.rddm.len(),
+                dump.remote_mem.len(),
+                dump.pageable.len(),
+                dump.m3.len()
+            ));
+        }
     }
 
     /// The runtime loop task.
