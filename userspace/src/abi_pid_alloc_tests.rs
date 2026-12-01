@@ -82,12 +82,19 @@ fn read_ns_last_pid() -> Result<i64, &'static str> {
         .map_err(|_| "ns_last_pid did not read back as an integer")
 }
 
-/// Put the cursor back where a test found it. A cursor that had never moved
-/// (-1) cannot be written back through the sysctl, on Linux either; leave it.
+/// Put the root cursor back where a test found it, a cursor that had never
+/// moved (-1) included. Every caller runs in the root namespace.
+///
+/// -1 cannot go back through the sysctl (`proc_dointvec_minmax` floors it at
+/// 0, on Linux too), but skipping the restore does not leave the cursor
+/// unchanged: it leaves whatever the test last wrote.
+/// `smoke_abi_pid_alloc_ns_last_pid_write_rules` ends on
+/// `ns_last_pid = pid_max`. When it ran first in the kernel-test image, where
+/// no init has taken pid 1 and the root cursor is still 0, it left every
+/// later case a root cursor one past `pid_max`. Their next root allocation
+/// then wrapped to RESERVED_PIDS (`idr_alloc_cyclic`'s retry from `start`).
 fn restore_ns_last_pid(original: i64) {
-    if original >= 0 {
-        let _ = set_ns_last_pid(original as u64);
-    }
+    crate::__test_restore_root_ns_last_pid(original);
 }
 
 fn set_ns_last_pid(v: u64) -> Result<(), &'static str> {
@@ -431,7 +438,17 @@ fn smoke_abi_pid_alloc_cyclic_in_child_pid_ns() -> TestResult {
                 return Err("ns_last_pid did not report the namespace's own cursor");
             }
 
-            set_ns_last_pid(pid_max - 2)?;
+            // The write lands in this namespace's idr only; the root
+            // cursor must not move.
+            let set_in_ns = |v: u64| -> Result<(), &'static str> {
+                let root = crate::root_ns_last_pid();
+                set_ns_last_pid(v)?;
+                if crate::root_ns_last_pid() != root {
+                    return Err("a child namespace's ns_last_pid write moved the root cursor");
+                }
+                Ok(())
+            };
+            set_in_ns(pid_max - 2)?;
             let c = alloc().map_err(|_| "namespace allocation after ns_last_pid failed")?;
             let ci = c.child_inner();
             plans.push(c);
@@ -445,7 +462,7 @@ fn smoke_abi_pid_alloc_cyclic_in_child_pid_ns() -> TestResult {
                 return Err("namespace wrap did not land on RESERVED_PIDS");
             }
             // Wrap again with 300 taken: skips to 301.
-            set_ns_last_pid(pid_max - 1)?;
+            set_in_ns(pid_max - 1)?;
             let e = alloc().map_err(|_| "second namespace wrap failed")?;
             let ei = e.child_inner();
             plans.push(e);
@@ -479,13 +496,12 @@ fn smoke_abi_pid_alloc_cyclic_in_child_pid_ns() -> TestResult {
         init.rollback();
         crate::pid_ns::clear_ns(NS_PARENT);
         // The namespace's cursor is its own: the root namespace's only moved
-        // by the handful of outer pids the plans above allocated, not to the
-        // values written through the child namespace's ns_last_pid.
+        // by the handful of outer pids the plans above allocated.
         let root_after = read_ns_last_pid();
         verdict?;
         match root_after {
             Ok(v) if v > root_last && v <= root_last + 16 => Ok(()),
-            _ => Err("a child namespace's ns_last_pid write moved the root cursor"),
+            _ => Err("the root cursor did not advance by just the namespace's outer pids"),
         }
     })
 }
