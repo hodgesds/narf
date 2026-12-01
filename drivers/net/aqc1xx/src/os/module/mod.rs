@@ -8,8 +8,8 @@
 //! | `narf_interrupts` | module-local vector ids bound by `narf_irq_set_handler` | affinity (hints only, as built in), the aarch64 oneshot INTx line |
 //! | `narf_scheduler`, `narf_time`, `narf_lib` | the module executor (`rt::EXEC`, driven by `narf_spawn_poller` and the vector callbacks), `narf_udelay`, `narf_monotonic_ns`, `narf_cpu_count`, `narf_current_cpu`, `narf-module-rt` locks | the cycle counter (the monotonic clock stands in) |
 //! | `narf_net`, `narf_drivers_net_core`, `narf_ipc` | `narf_netif_register_with_context`, `_name`, `_set_tx_meta_callback`, `_set_offloads`, `_set_hw_features`, `_set_link_info`, `_rx_meta`, `_link_state`, `_set_admin`, `_set_config_callback` | `Interface` / `HwNic` registry and its rings, TX backpressure, XDP, ethtool |
-//! | `narf_power` | `narf_pci_pm_register` / `_op` / `_unregister` (`dev_pm_ops` behind the PCI bus PM layer) | — |
-//! | `narf_firmware_fdt`, `narf_acpi`, `narf_aml`, `narf_drivers` | — | Devicetree MAC, `_PRT` / IOAPIC, bound-driver record |
+//! | `narf_power` | `narf_pci_pm_register` / `_op` / `_unregister` (`dev_pm_ops` behind the PCI bus PM layer) | the `_PRT` INTx walk (`pci_acpi`) |
+//! | `narf_firmware_fdt`, `narf_drivers` | — | Devicetree MAC and `interrupt-map`, bound-driver record |
 //!
 //! `ptp_off.rs`, `macsec_off.rs` and `drvinfo_off.rs` are Linux's
 //! `CONFIG_PTP_1588_CLOCK=n` / `CONFIG_MACSEC=n` / `CONFIG_HWMON=n` stubs.
@@ -27,8 +27,6 @@ mod net;
 pub(crate) mod net_rss;
 mod sched;
 
-#[cfg(target_arch = "x86_64")]
-pub(crate) use bus::{narf_acpi, narf_aml};
 pub(crate) use bus::{
     narf_bus, narf_capabilities, narf_driver_runtime, narf_drivers, narf_firmware_fdt,
     narf_interrupts, narf_io, narf_power,

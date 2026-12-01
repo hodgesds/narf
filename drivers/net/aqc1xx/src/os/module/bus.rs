@@ -228,6 +228,46 @@ pub mod narf_io {
         })
     }
 
+    /// `dma_alloc_coherent(dev, len)`: below the device's coherent mask
+    /// (32..=64 bits), charged to the device's own context.
+    pub fn dma_alloc_coherent(
+        dev: &DmaDevice,
+        len: usize,
+        _domain: DomainId,
+    ) -> Result<DmaBuffer, IoError> {
+        let bits = 64 - dev.mask.leading_zeros();
+        if bits < 32 {
+            return Err(IoError);
+        }
+        if bits == 64 && dev.token == 0 {
+            return alloc_coherent(len, DomainId::DRIVER_0);
+        }
+        let token = if dev.token != 0 {
+            dev.token
+        } else {
+            rt::dma_token()
+        };
+        if token == 0 || len == 0 {
+            return Err(IoError);
+        }
+        let (mut cpu, mut bus, mut rlen) = (0usize, 0u64, 0usize);
+        // SAFETY: three live outputs; the KABI validates the token.
+        let handle =
+            unsafe { ffi::narf_dma_alloc_mapped(token, len, bits, &mut cpu, &mut bus, &mut rlen) };
+        if handle == 0 || cpu == 0 || rlen < len {
+            return Err(IoError);
+        }
+        Ok(DmaBuffer {
+            dev: token,
+            handle,
+            cpu,
+            bus,
+            len,
+            // Ring memory is not recycled through the size-class cache.
+            class: 0,
+        })
+    }
+
     /// Module exit: free the cached buffers of every device.
     pub(crate) fn drain_cache() {
         while let Some((dev, handle, ..)) = cache::take_any() {
@@ -320,16 +360,27 @@ pub mod narf_io {
         }
     }
 
-    /// The device's DMA masks (`dev->dma_mask`, `coherent_dma_mask`). Every
-    /// module buffer is allocated below 2^64, the mask Atlantic sets.
+    /// The device's DMA facts (`dev->coherent_dma_mask`) and, for a probed
+    /// function, its token, which `dma_alloc_coherent` charges.
     #[derive(Clone, Debug)]
     pub struct DmaDevice {
         mask: u64,
+        token: u64,
     }
 
     impl DmaDevice {
         pub const fn coherent() -> Self {
-            Self { mask: u64::MAX }
+            Self {
+                mask: u64::MAX,
+                token: 0,
+            }
+        }
+        /// The DMA facts of the function behind `token`.
+        pub(crate) const fn for_token(token: u64) -> Self {
+            Self {
+                mask: u64::MAX,
+                token,
+            }
         }
         pub fn coherent_dma_mask(&self) -> u64 {
             self.mask
@@ -962,9 +1013,10 @@ pub mod narf_bus {
     pub mod dma {
         use super::{BusDevice, DmaDevice};
 
-        /// `pci_dma_configure`: module DMA is coherent.
-        pub fn configure(_device: &BusDevice) -> Result<DmaDevice, ()> {
-            Ok(DmaDevice::coherent())
+        /// `pci_dma_configure`: module DMA is coherent, charged to the
+        /// function's own context.
+        pub fn configure(device: &BusDevice) -> Result<DmaDevice, ()> {
+            Ok(DmaDevice::for_token(device.token))
         }
     }
 }
@@ -1072,6 +1124,32 @@ pub mod narf_interrupts {
         }
     }
 
+    /// `narf_interrupts::of_irq`: `of_irq_parse_raw` over the Devicetree
+    /// (never reached: the module has no Devicetree).
+    pub mod of_irq {
+        use super::super::narf_firmware_fdt::Fdt;
+
+        /// A resolved interrupt specifier.
+        #[derive(Copy, Clone, Debug)]
+        pub struct OfIrq {
+            pub controller: u32,
+            pub args: [u32; 4],
+            pub count: usize,
+        }
+
+        pub fn pci_intx(blob: Fdt, _domain: u16, _bus: u8, _devfn: u8, _pin: u8) -> Option<OfIrq> {
+            match blob {}
+        }
+
+        pub fn is_gic(blob: Fdt, _phandle: u32) -> bool {
+            match blob {}
+        }
+
+        pub fn gic_spi(_irq: &OfIrq) -> Option<(u32, bool)> {
+            None
+        }
+    }
+
     /// `narf_interrupts::oneshot`: the aarch64 INTx line. No KABI binds a
     /// GIC SPI, so no line exists in the module build.
     pub mod oneshot {
@@ -1086,6 +1164,28 @@ pub mod narf_interrupts {
             /// As built in.
             pub unsafe fn bind_spi(
                 _intid: u32,
+                _name: &'static str,
+                _hook: Arc<dyn Fn() + Send + Sync>,
+            ) -> Result<Line, ()> {
+                Err(())
+            }
+
+            /// # Safety
+            /// As built in.
+            pub unsafe fn bind_exclusive_polarity(
+                _gsi: u32,
+                _active_low: bool,
+                _name: &'static str,
+                _hook: Arc<dyn Fn() + Send + Sync>,
+            ) -> Result<Line, ()> {
+                Err(())
+            }
+
+            /// # Safety
+            /// As built in.
+            pub unsafe fn bind_spi_trigger(
+                _intid: u32,
+                _level: bool,
                 _name: &'static str,
                 _hook: Arc<dyn Fn() + Send + Sync>,
             ) -> Result<Line, ()> {
@@ -1135,6 +1235,29 @@ pub mod narf_power {
         /// `unregister_device_pm`.
         pub fn unregister_device_pm(name: &str) {
             super::pci_pm::unregister(name);
+        }
+    }
+
+    /// `narf_power::pci_acpi`: the `_PRT` INTx walk (no AML evaluation
+    /// reaches a module, so no legacy line is found).
+    pub mod pci_acpi {
+        use super::super::narf_bus::{BusDevice, BusDeviceCap};
+        use super::super::narf_capabilities::{Cap, Write};
+
+        /// A routed INTx (`acpi_pci_irq_lookup`).
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        pub struct PciIrq {
+            pub gsi: u32,
+            pub level: bool,
+            pub active_low: bool,
+        }
+
+        pub fn acpi_pci_irq_lookup(
+            _endpoint: &Cap<BusDeviceCap, Write>,
+            _device: BusDevice,
+            _pin: u8,
+        ) -> Option<PciIrq> {
+            None
         }
     }
 
@@ -1343,44 +1466,6 @@ pub mod narf_firmware_fdt {
 
         pub fn gic_spi(route: &IntxRoute) -> Option<(u32, bool)> {
             match *route {}
-        }
-    }
-}
-
-/// `narf_acpi`: no IOAPIC routing from a module.
-#[cfg(target_arch = "x86_64")]
-pub mod narf_acpi {
-    pub mod ioapic {
-        pub const POLARITY_LOW: u32 = 1 << 13;
-        pub const TRIGGER_LEVEL: u32 = 1 << 15;
-
-        /// # Safety
-        /// As built in.
-        pub unsafe fn route_gsi_to_vector(_gsi: u32, _vector: u8, _dest: u32, _flags: u32) -> bool {
-            false
-        }
-    }
-}
-
-/// `narf_aml`: no `_PRT` from a module.
-#[cfg(target_arch = "x86_64")]
-pub mod narf_aml {
-    pub mod irq_routing {
-        /// A `_PRT` entry.
-        #[derive(Copy, Clone, Debug)]
-        pub struct PrtEntry {
-            pub source: Option<()>,
-            pub source_index: u32,
-        }
-
-        /// A `_PRT` route.
-        #[derive(Copy, Clone, Debug)]
-        pub struct Route {
-            pub entry: PrtEntry,
-        }
-
-        pub fn route_for(_root: &str, _slot: u8, _pin: u8) -> Option<Route> {
-            None
         }
     }
 }

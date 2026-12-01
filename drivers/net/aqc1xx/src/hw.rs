@@ -41,7 +41,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use narf_driver_runtime::MmioRegion;
 
 // The kernel services, through the OS facade (`crate::os`).
-use crate::os::narf_driver_runtime;
+use crate::os::{narf_driver_runtime, narf_io};
 
 use crate::ring::{AqRing, AqRingParam};
 
