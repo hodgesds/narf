@@ -211,16 +211,12 @@ pub fn mt7921_rx_ring_regs(q_idx: u8) -> Result<RingRegs, DmaError> {
 /// `q_idx` follows the Linux `enum mt7925_txq_id` numbering
 /// (`mt7925.h:218-241`) — CONNAC3, not CONNAC2: MCU_WM is 15, FWDL
 /// is 16, and there is no BAND1 data ring in the MT7925 layout.
-/// Slots follow the same allocation-order convention as the MT7921
-/// map (data rings first, then MCU/FWDL contiguously after them),
-/// in the `mt7925_dma_layout` order (`mt7925/pci.c:710-742`):
-/// BAND0 (0) lands in slot 0, MCU_WM (15) in slot 1, FWDL (16) in
-/// slot 2.
+/// mt76_dma_alloc_queue indexes the register block by the hardware queue ID.
 pub fn mt7925_tx_ring_regs(q_idx: u8) -> Result<RingRegs, DmaError> {
     match q_idx {
-        MT7925_TXQ_BAND0 => Ok(RingRegs::for_block(MT_TX_RING_BASE, 0)),
-        MT7925_TXQ_MCU_WM => Ok(RingRegs::for_block(MT_TX_RING_BASE, 1)),
-        MT7925_TXQ_FWDL => Ok(RingRegs::for_block(MT_TX_RING_BASE, 2)),
+        MT7925_TXQ_BAND0 | MT7925_TXQ_MCU_WM | MT7925_TXQ_FWDL => {
+            Ok(RingRegs::for_block(MT_TX_RING_BASE, u32::from(q_idx)))
+        }
         _ => Err(DmaError::UnknownQueue),
     }
 }

@@ -1508,8 +1508,11 @@ kernel_test_in!("bluetooth/btintel_pcie", smoke_btintel_fw_dsbr);
 /// its ROM bootloader with only a log line to show for it.
 #[cfg(target_arch = "x86_64")]
 fn smoke_btintel_firmware_runs_after_firmware_scans() -> TestResult {
-    let late = narf_init::registered_names(narf_init::Stage::Late);
-    let pos = |needle: &str| late.iter().position(|n| *n == needle);
+    let order: alloc::vec::Vec<_> = narf_init::Stage::ALL
+        .into_iter()
+        .flat_map(narf_init::registered_names)
+        .collect();
+    let pos = |needle: &str| order.iter().position(|n| *n == needle);
 
     let (Some(download), Some(initramfs)) =
         (pos("btintel-pcie-firmware"), pos("firmware-scan-initramfs"))

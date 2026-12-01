@@ -116,7 +116,11 @@ fn extend_bss(s: &mut NativeSession, b: &mut ScanBss, ht: &[u8], vht: &[u8], pri
 }
 
 #[inline(never)]
-fn prepared80_with(secure: bool, chip: u16, eht: bool) -> (NativeSession, ScanBss, TxPermission) {
+pub(super) fn prepared80_with(
+    secure: bool,
+    chip: u16,
+    eht: bool,
+) -> (NativeSession, ScanBss, TxPermission) {
     let (mut s, mut b) = super::wmm_tests::prepared_with_chip(true, secure, chip);
     s.backend.station_channel = 36;
     b.channel = 36;
@@ -433,6 +437,18 @@ fn uni_join_records() -> Result<(), &'static str> {
         return Err("native UNI association");
     }
     let f = &s.backend.frames;
+    // The vif WCID receives its own header-translation update before keys.
+    let bmc = crate::mt7921::vif_slots::Link::HOME.bmc();
+    let group = f.iter().position(|(_, frame)| {
+        frame.get(48..) == Some(&[0, bmc, 1, 0, 1, 0xe, 0, 0, 0x2b, 0, 8, 0, 0, 1, 1, 0])
+            && super::vht_tests::record(frame, 0x2b).is_some()
+    });
+    let first_key = f
+        .iter()
+        .position(|(_, frame)| super::vht_tests::record(frame, 0x27).is_some());
+    if !matches!((group, first_key), (Some(g), Some(k)) if g < k) {
+        return Err("missing vif WCID header-translation update before key install");
+    }
     // A Unified id-2 UNI BSS enable record: BASIC (tag 0), RLM
     // (tag 2) and MLD (tag 26) TLVs. The pre-auth record has no
     // RLM, so the RLM requirement selects the assoc-time one.
@@ -444,6 +460,16 @@ fn uni_join_records() -> Result<(), &'static str> {
     };
     if record_bss(bss, 26).is_none() {
         return Err("UNI BSS record lacks MLD");
+    }
+    // Linux mt7925_mac_sta_add passes the peer WCID separately from the
+    // broadcast WCID. The BSS stays unkeyed through the initial association.
+    let basic = record_bss(bss, 0).ok_or("missing UNI BSS BASIC")?;
+    let link = crate::mt7921::vif_slots::Link::HOME;
+    if basic[20..22] != u16::from(link.bmc()).to_le_bytes()
+        || basic[26..28] != u16::from(link.peer()).to_le_bytes()
+        || record_bss(bss, 16).is_none_or(|sec| sec[4..7] != [0, 1, 0])
+    {
+        return Err("incorrect peer WCID or premature cipher in association BSS");
     }
     // A Unified id-3 UNI STA update with the negotiated EHT record
     // and no WTBL nesting.
@@ -458,11 +484,15 @@ fn uni_join_records() -> Result<(), &'static str> {
     }
     // The pairwise key is its own STA_REC_UPDATE with one KEY_V3
     // (CCMP, 16-byte key).
-    if !f.iter().any(|(_, f)| {
+    let key = f.iter().position(|(_, f)| {
         super::vht_tests::record(f, 0x27)
             .is_some_and(|tlv| tlv.len() == 68 && tlv[15] == 4 && tlv[17] == 16)
-    }) {
+    });
+    let Some(key) = key else {
         return Err("no pairwise KEY_V3 record");
+    };
+    if key == 0 || record_bss(&f[key - 1].1, 16).is_none_or(|sec| sec[4..7] != [7, 6, 4]) {
+        return Err("first KEY_V3 missing the preceding cipher update");
     }
     let before = s.backend.frames.len();
     run(s.disassociate_station()).map_err(|_| "UNI teardown")?;
@@ -483,6 +513,76 @@ fn mt76_mt7925_uni_station_join_records() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/mt7921",
     mt76_mt7925_uni_station_join_records
+);
+
+/// MT7925 station teardown in Linux order: `ieee80211_set_disassoc` sends
+/// the closing Deauthentication while keys and peer still exist; then
+/// `sta_info_flush` removes the keys (`mt7925_set_key` DISABLE, one KEY_V3
+/// per WCID) and `mt7925_mac_sta_remove_links` disables the BSS before the
+/// STA_REC ("clean up bss before starec"), removes the STA_REC (REMOVE +
+/// MLD_OFF), clears the peer WCID's admission counters
+/// (`mt7925_mac_wtbl_update(ADM_COUNT_CLEAR)`) and, non-MLD, disables the
+/// BSS again; `BSS_CHANGED_ASSOC` then stops beacon monitoring and
+/// `BSS_CHANGED_QOS` restores the default EDCA. No peer WCID with an
+/// installed cipher survives into the next join.
+fn uni_teardown_order() -> Result<(), &'static str> {
+    let (mut s, b, p) = prepared80_with(true, 0x7925, false);
+    if super::vht_tests::join(&mut s, &b, p, true) != Ok(42) {
+        return Err("native UNI association");
+    }
+    let before = s.backend.frames.len();
+    let marks = s.backend.wtbl_clear_marks.len();
+    run(s.disassociate_station()).map_err(|_| "UNI teardown")?;
+    let frames = &s.backend.frames;
+    let at = |wanted: &dyn Fn(&[u8]) -> bool| -> Vec<usize> {
+        (before..frames.len())
+            .filter(|&i| wanted(&frames[i].1))
+            .collect()
+    };
+    let ce = |id: u8| move |f: &[u8]| f.len() >= 64 && f[36] == id && f[37] == 0xa0;
+    let deauth = at(&|f| f.len() == 26 && f[0] == 0xc0);
+    let keys = at(&|f| super::vht_tests::record(f, 0x27).is_some());
+    let bss = at(&|f| record_bss(f, 0).is_some());
+    let remove = at(&|f| {
+        super::vht_tests::record(f, 0x25).is_some() && super::vht_tests::record(f, 0x23).is_some()
+    });
+    let beacon = at(&ce(0x17));
+    let edca = at(&ce(0x1d));
+    let clears = &s.backend.wtbl_clear_marks[marks..];
+    if deauth.len() != 1
+        || keys.len() != 2
+        || bss.len() != 2
+        || remove.len() != 1
+        || beacon.len() != 1
+        || edca.len() != 1
+    {
+        return Err("UNI teardown record counts");
+    }
+    if !(deauth[0] < keys[0]
+        && keys[1] < bss[0]
+        && bss[0] < remove[0]
+        && remove[0] < bss[1]
+        && bss[1] < beacon[0]
+        && beacon[0] < edca[0])
+    {
+        return Err("UNI teardown is not keys, BSS, STA_REC, BSS, beacon filter, EDCA");
+    }
+    // The ADM clear of the peer WCID sits between the STA_REC remove and
+    // the second BSS disable.
+    if clears != [remove[0] + 1] || s.backend.wtbl_clears.last() != Some(&1) {
+        return Err("UNI teardown did not clear the peer WCID's admission counters");
+    }
+    if !matches!(s.state, State::ScanReady(_)) || s.station.security.is_some() {
+        return Err("UNI teardown state");
+    }
+    Ok(())
+}
+fn mt76_mt7925_station_teardown_follows_linux_order() -> TestResult {
+    uni_teardown_order().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921",
+    mt76_mt7925_station_teardown_follows_linux_order
 );
 
 fn native160() -> Result<(), &'static str> {

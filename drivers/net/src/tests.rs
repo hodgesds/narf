@@ -3026,9 +3026,12 @@ kernel_test_in!("drivers/net/tg3", smoke_tg3_txmeta_tso_selects_desc);
 /// still comes up — on an unpatched PHY. This pins the order so the
 /// regression cannot go unnoticed again.
 fn smoke_rtl8127_phy_firmware_runs_after_firmware_scans() -> TestResult {
-    let late = narf_init::registered_names(narf_init::Stage::Late);
+    let order: alloc::vec::Vec<_> = narf_init::Stage::ALL
+        .into_iter()
+        .flat_map(narf_init::registered_names)
+        .collect();
 
-    let pos = |needle: &str| late.iter().position(|n| *n == needle);
+    let pos = |needle: &str| order.iter().position(|n| *n == needle);
 
     let (Some(patch), Some(initramfs)) =
         (pos("rtl8127-phy-firmware"), pos("firmware-scan-initramfs"))

@@ -159,8 +159,12 @@ pub struct ModuleNetdev {
     /// Serializes scan / connect / disconnect / teardown, as the built-in
     /// netdev's `control` mutex does.
     control: Mutex<()>,
+    /// Every scan's results, merged and aged as cfg80211's BSS table
+    /// (`iface_station::merge_scan_results`).
     scan_cache: IrqSafeSpinLock<Vec<ScanBss>>,
     scan_beaconed: IrqSafeSpinLock<Vec<([u8; 6], u8)>>,
+    /// When each cached result was last reported (cfg80211 `bss->ts`).
+    scan_seen: IrqSafeSpinLock<Vec<crate::iface_station::ScanStamp>>,
     bssid: IrqSafeSpinLock<Option<[u8; 6]>>,
     frequency: AtomicU32,
     /// The firmware still holds a station BSS to leave (built-in
@@ -332,6 +336,7 @@ impl ModuleNetdev {
         self.teardown_needed.store(true, Ordering::Release);
         self.scan_cache.lock().clear();
         self.scan_beaconed.lock().clear();
+        self.scan_seen.lock().clear();
         log(format_args!(
             "radio failed; recovering (attempt {})",
             attempts + 1
@@ -356,9 +361,10 @@ impl ModuleNetdev {
         // channels their Reduced Neighbor Reports select.
         let requested_6ghz: Vec<u8> = channels.iter().copied().filter(|&id| id > 180).collect();
         channels.retain(|&id| id <= 180);
+        let mut passive_channels = Vec::new();
         let ssids = if req.active && !channels.is_empty() {
             let domain = platform::reg_db::ensure_domain().map_err(|_| WirelessError::Denied)?;
-            channels = active_channels(&req, channels, &domain)?;
+            (channels, passive_channels) = active_channels(&req, channels, &domain)?;
             if req.ssids.is_empty() {
                 alloc::vec![Vec::new()]
             } else {
@@ -393,6 +399,22 @@ impl ModuleNetdev {
                 found = report.bss;
                 beaconed = report.beaconed;
             }
+            if !passive_channels.is_empty() {
+                // NO_IR / radar channels: listened to, never probed
+                // (`iface_station::active_channels`).
+                let report = scan_boot_with_options(
+                    &passive_channels,
+                    &[],
+                    ScanOptions {
+                        extra_ies: &[],
+                        random_mac: req.random_mac,
+                    },
+                )
+                .await
+                .map_err(wireless_error)?;
+                found.extend(report.bss);
+                beaconed.extend(report.beaconed);
+            }
             let six_ids = six_ghz_scan_ids(&req, &requested_6ghz, &found);
             if !six_ids.is_empty() {
                 // 6 GHz channels are scanned passively under a NO_IR domain.
@@ -409,8 +431,24 @@ impl ModuleNetdev {
                 found.extend(report.bss);
                 beaconed.extend(report.beaconed);
             }
-            *self.scan_cache.lock() = found.clone();
-            *self.scan_beaconed.lock() = beaconed;
+            // cfg80211_bss_update per result, then cfg80211_bss_expire: a
+            // later scan keeps the earlier scans' still-fresh BSSes.
+            let held = *self.bssid.lock();
+            let now = platform::time::monotonic_ns();
+            {
+                let mut cache = self.scan_cache.lock();
+                let mut cached_beacons = self.scan_beaconed.lock();
+                let mut stamps = self.scan_seen.lock();
+                crate::iface_station::merge_scan_results(
+                    &mut cache,
+                    &mut cached_beacons,
+                    &mut stamps,
+                    found.clone(),
+                    beaconed,
+                    held,
+                    now,
+                );
+            }
             Ok(found)
         }
         .await;
@@ -1188,6 +1226,7 @@ pub fn register(info: RadioInfo) -> Result<(), WirelessError> {
         control: Mutex::new(()),
         scan_cache: IrqSafeSpinLock::new(Vec::new()),
         scan_beaconed: IrqSafeSpinLock::new(Vec::new()),
+        scan_seen: IrqSafeSpinLock::new(Vec::new()),
         bssid: IrqSafeSpinLock::new(None),
         frequency: AtomicU32::new(0),
         teardown_needed: AtomicBool::new(false),

@@ -122,6 +122,30 @@ kernel_test_in!(
     mt76_unacked_authentication_is_retried_at_once_on_the_live_grant
 );
 
+fn mt76_mlme_reply_and_timeout_without_tx_status() -> TestResult {
+    let (mut session, bss) = super::wmm_tests::prepared(true, false);
+    session.backend.suppress_mlme_status = true;
+    if open_join(&mut session, &bss) != Ok(42) {
+        return TestResult::Fail("a valid authentication or association response required a TXS");
+    }
+    let (mut session, bss) = super::wmm_tests::prepared(true, false);
+    session.backend.suppress_mlme_status = true;
+    session.backend.lost_replies = usize::MAX;
+    let start = session.backend.frames.len();
+    let began = session.backend.ticks.get();
+    if open_join(&mut session, &bss) != Err(Error::Timeout)
+        || sent(&session, start, authentication(0)).len() != MAX_TRIES
+        || session.backend.ticks.get() - began < 3 * 500_000_000
+    {
+        return TestResult::Fail("missing TXS must use the long timeout on each try");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/join/retry",
+    mt76_mlme_reply_and_timeout_without_tx_status
+);
+
 /// After `IEEE80211_AUTH_MAX_TRIES` (every reply lost) and
 /// `IEEE80211_ASSOC_MAX_TRIES` (every request unacknowledged) the join
 /// times out; nothing is sent past the third try and no grant is left.

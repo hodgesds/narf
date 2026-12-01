@@ -289,6 +289,8 @@ pub const DG1_DMC_DEBUG_DC5_COUNT: u64 = 0x134154;
 pub enum DmcPlatform {
     /// Display 12 (TGL-class): TGL ranges and event fixups.
     Gen12,
+    /// Display 13 (ADL-P/N), including its PCI-derived display stepping.
+    AlderLakeP(u8),
     /// Display 11 (ICL/EHL/JSL): the Gen12 DMC geometry (main
     /// 0x8F000, pipes 0x92000 + 0x400·(id−1), 0x6000 payload
     /// ceiling) with the TGL/ADL-S event fixups switched off —
@@ -453,7 +455,8 @@ impl DmcId {
     pub fn evt_reg_base_for(self, platform: DmcPlatform) -> Option<u32> {
         match platform {
             DmcPlatform::Gen9 | DmcPlatform::Gen11 | DmcPlatform::Gen12 => self.evt_reg_base(),
-            DmcPlatform::Xelpdp
+            DmcPlatform::AlderLakeP(_)
+            | DmcPlatform::Xelpdp
             | DmcPlatform::Xe2Lpd
             | DmcPlatform::Xe3Lpd
             | DmcPlatform::WildcatLake
@@ -894,6 +897,19 @@ pub fn parse_dmc_firmware<'a>(
     parse_for(blob, DmcPlatform::Gen12, stepping, substepping, max_fw_size)
 }
 
+/// Select the display IP and stepping used for both initial load and resume.
+pub(crate) fn parse_gen12_display(
+    blob: &[u8],
+    platform: DmcPlatform,
+) -> Result<DmcFirmware<'_>, DmcError> {
+    if let DmcPlatform::AlderLakeP(step) = platform {
+        // DISPLAY_VER13_DMC_MAX_FW_SIZE. Program and MMIO windows are
+        // independently validated for each DMC slot.
+        return parse_for(blob, platform, step, b'0', 0x20000);
+    }
+    parse_dmc_firmware(blob, b'*', b'*', DMC_MAX_FW_SIZE_GEN12)
+}
+
 /// Parse and validate a display-11 (Ice Lake / Elkhart Lake /
 /// Jasper Lake) container — `i915/icl_dmc_ver1_09.bin` — against
 /// the pinned `intel_dmc.c` rules for DISPLAY_VER == 11: the
@@ -1134,7 +1150,8 @@ fn parse_for(
             // ICL has pipes A–C: only PipeD is skipped. SKL
             // likewise has pipes A–C.
             DmcPlatform::Gen9 | DmcPlatform::Gen11 => matches!(id, DmcId::PipeD),
-            DmcPlatform::Xelpdp
+            DmcPlatform::AlderLakeP(_)
+            | DmcPlatform::Xelpdp
             | DmcPlatform::Xe2Lpd
             | DmcPlatform::Xe3Lpd
             | DmcPlatform::WildcatLake
@@ -1244,6 +1261,7 @@ pub fn load_mmiodata_for(platform: DmcPlatform, id: DmcId, addr: u32, data: u32)
         DmcPlatform::Gen12 => load_mmiodata(id, addr, data),
         DmcPlatform::Gen9
         | DmcPlatform::Gen11
+        | DmcPlatform::AlderLakeP(_)
         | DmcPlatform::Xelpdp
         | DmcPlatform::Xe2Lpd
         | DmcPlatform::Xe3Lpd
@@ -1270,6 +1288,8 @@ pub fn load_program<M: MmioWindow + ?Sized>(regs: &M, fw: &DmcFirmware<'_>) {
     }
     if fw.platform == DmcPlatform::Xelpdp {
         mtl_pipedmc_clock_gating_wa(regs);
+    } else if matches!(fw.platform, DmcPlatform::AlderLakeP(_)) {
+        adlp_pipedmc_clock_gating_wa(regs, true);
     }
     for id in DmcId::ALL {
         let Some(prog) = fw.program(id) else {
@@ -1309,6 +1329,9 @@ pub fn load_program<M: MmioWindow + ?Sized>(regs: &M, fw: &DmcFirmware<'_>) {
     if fw.platform == DmcPlatform::Xe3pLpd {
         regs.write32(DC_COUNT_EN, DC_COUNT_EN_COUNTER_ENABLE);
     }
+    if matches!(fw.platform, DmcPlatform::AlderLakeP(_)) {
+        adlp_pipedmc_clock_gating_wa(regs, false);
+    }
 }
 
 /// `DC_COUNT_EN` (display >= 35).
@@ -1326,11 +1349,32 @@ pub fn disable_program<M: MmioWindow + ?Sized>(regs: &M, fw: &DmcFirmware<'_>) {
     }
     if fw.platform == DmcPlatform::Xelpdp {
         mtl_pipedmc_clock_gating_wa(regs);
+    } else if matches!(fw.platform, DmcPlatform::AlderLakeP(_)) {
+        adlp_pipedmc_clock_gating_wa(regs, true);
     }
     for id in DmcId::ALL {
         if fw.program(id).is_some() {
             disable_event_handlers_for(regs, fw.platform, id);
         }
+    }
+    if matches!(fw.platform, DmcPlatform::AlderLakeP(_)) {
+        adlp_pipedmc_clock_gating_wa(regs, false);
+    }
+}
+
+// Wa_16015201720 on display 13 keeps A/B ungated, and C/D only while loading.
+fn adlp_pipedmc_clock_gating_wa<M: MmioWindow + ?Sized>(regs: &M, enable: bool) {
+    for pipe in (if enable { 0 } else { 2 })..4 {
+        let reg = 0x4654c + 4 * pipe;
+        let old = regs.read32(reg);
+        regs.write32(
+            reg,
+            if enable {
+                old | (1 << 12)
+            } else {
+                old & !(1 << 12)
+            },
+        );
     }
 }
 
@@ -2132,6 +2176,52 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/gpu/intel_gpu_dmc", smoke_stepping_selection);
+
+    fn smoke_adlp_dmc_stepping_pipes_and_clocks() -> TestResult {
+        let mut a0 = mtl_main(0x80000, alloc::vec![0xA0]);
+        a0.stepping = b'A';
+        let generic = mtl_main(0x80000, alloc::vec![0xD0; 0x6208 / 4]);
+        let blob = build_blob(
+            2,
+            &[
+                a0,
+                generic,
+                mtl_pipe(1),
+                mtl_pipe(2),
+                mtl_pipe(3),
+                mtl_pipe(4),
+            ],
+        );
+        for (step, bytes) in [(b'A', 4), (b'D', 0x6208)] {
+            let Ok(fw) = parse_gen12_display(&blob, DmcPlatform::AlderLakeP(step)) else {
+                return TestResult::Fail("ADL-P firmware must parse for both steppings");
+            };
+            if fw.program(DmcId::Main).map(|p| p.payload.len()) != Some(bytes)
+                || DmcId::ALL.iter().any(|id| fw.program(*id).is_none())
+            {
+                return TestResult::Fail("ADL-P must select the matching main and all four pipes");
+            }
+            let io = FakeDmc::new();
+            for pipe in 0..4 {
+                io.set_reg(0x4654c + 4 * pipe, 1);
+            }
+            load_program(&io, &fw);
+            if verify_loaded(&io, &fw).is_err() || io.read32(0x8F038) != 0x8003_BF00 {
+                return TestResult::Fail("ADL-P must load and retain the main CLK_MSEC handler");
+            }
+            for pipe in 0..4 {
+                let expected = if pipe < 2 { (1 << 12) | 1 } else { 1 };
+                if io.read32(0x4654c + 4 * pipe) != expected {
+                    return TestResult::Fail("ADL-P must preserve other clock bits and ungate A/B");
+                }
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_dmc",
+        smoke_adlp_dmc_stepping_pipes_and_clocks
+    );
 
     fn smoke_pipec_skipped() -> TestResult {
         let progs = alloc::vec![

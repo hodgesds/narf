@@ -14,6 +14,110 @@ pub(crate) fn transmit_admitted(bytes: &[u8], local: [u8; 6]) -> bool {
         && bytes[12..14] != [0x88, 0x8e]
 }
 
+/// `IEEE80211_SCAN_RESULT_EXPIRE` (net/wireless/core.h, 30 * HZ): how long
+/// cfg80211 keeps a BSS no later scan has reported.
+pub(crate) const SCAN_RESULT_EXPIRE_NS: u64 = 30_000_000_000;
+/// The table bound (cfg80211 `bss_entries`, here the nl80211 table size).
+const SCAN_TABLE_MAX: usize = 256;
+
+/// When a cached BSS was last reported (cfg80211 `bss->ts`), by the cache
+/// key `(bssid, channel, band)`. A cache entry without a stamp counts as
+/// reported now.
+pub(crate) type ScanStamp = ([u8; 6], u8, bool, u64);
+
+fn scan_key(bss: &ScanBss) -> ([u8; 6], u8, bool) {
+    (
+        bss.bssid,
+        bss.channel,
+        crate::mt7921::association::is_six_ghz(bss),
+    )
+}
+
+/// The driver's copy of cfg80211's BSS table, which `resolve_join` consults
+/// for the BSS userspace names: `cfg80211_inform_bss_frame` ->
+/// `cfg80211_bss_update` for each result of a completed scan (same BSSID on
+/// the same channel is updated in place and re-stamped, a new one added),
+/// then `___cfg80211_scan_done` -> `cfg80211_bss_expire`, which drops only
+/// entries not reported for `IEEE80211_SCAN_RESULT_EXPIRE` and never the
+/// held (connected) BSS. A later scan of other channels therefore keeps the
+/// earlier scan's still-fresh results, as nl80211's own table
+/// (`nl80211::control::Cache::merge`) already does; replacing the driver
+/// cache wholesale made a BSS that GET_SCAN had just reported unknown to
+/// the join that followed.
+///
+/// `beaconed` (the `(bssid, channel)` keys whose own Beacon was received)
+/// accumulates the same way and is pruned with the entries it names:
+/// cfg80211 keeps a BSS's `beacon_ies` until the BSS itself expires.
+pub(crate) fn merge_scan_results(
+    cache: &mut Vec<ScanBss>,
+    cached_beacons: &mut Vec<([u8; 6], u8)>,
+    stamps: &mut Vec<ScanStamp>,
+    found: Vec<ScanBss>,
+    beaconed: Vec<([u8; 6], u8)>,
+    held: Option<[u8; 6]>,
+    now: u64,
+) {
+    // An entry stored without a stamp (e.g. restored by another path)
+    // counts as reported now rather than as already expired.
+    for bss in cache.iter() {
+        let key = scan_key(bss);
+        if !stamps.iter().any(|s| (s.0, s.1, s.2) == key) {
+            stamps.push((key.0, key.1, key.2, now));
+        }
+    }
+    for bss in found {
+        let key = scan_key(&bss);
+        match stamps.iter_mut().find(|s| (s.0, s.1, s.2) == key) {
+            Some(stamp) => stamp.3 = now,
+            None => stamps.push((key.0, key.1, key.2, now)),
+        }
+        match cache.iter_mut().find(|old| scan_key(old) == key) {
+            // cfg80211_update_hidden_bsses: a hidden-SSID Beacon does not
+            // replace the SSID a Probe Response revealed.
+            Some(old) if bss.ssid.is_empty() && !old.ssid.is_empty() => {}
+            Some(old) => *old = bss,
+            None => cache.push(bss),
+        }
+    }
+    for key in beaconed {
+        if !cached_beacons.contains(&key) {
+            cached_beacons.push(key);
+        }
+    }
+    // cfg80211_bss_expire, then cfg80211_bss_expire_oldest past the bound.
+    let fresh = |bss: &ScanBss, stamps: &[ScanStamp]| {
+        Some(bss.bssid) == held
+            || stamps
+                .iter()
+                .find(|s| (s.0, s.1, s.2) == scan_key(bss))
+                .is_none_or(|s| now.saturating_sub(s.3) < SCAN_RESULT_EXPIRE_NS)
+    };
+    cache.retain(|bss| fresh(bss, stamps));
+    while cache.len() > SCAN_TABLE_MAX {
+        let oldest = cache
+            .iter()
+            .enumerate()
+            .filter(|(_, bss)| Some(bss.bssid) != held)
+            .min_by_key(|(_, bss)| {
+                stamps
+                    .iter()
+                    .find(|s| (s.0, s.1, s.2) == scan_key(bss))
+                    .map_or(now, |s| s.3)
+            })
+            .map(|(index, _)| index);
+        let Some(index) = oldest else {
+            break;
+        };
+        cache.remove(index);
+    }
+    stamps.retain(|s| cache.iter().any(|bss| scan_key(bss) == (s.0, s.1, s.2)));
+    cached_beacons.retain(|&(bssid, channel)| {
+        cache
+            .iter()
+            .any(|bss| bss.bssid == bssid && bss.channel == channel && bss.band.is_none())
+    });
+}
+
 /// Scan channel ids (`channel::rx_channel`: 2.4/5 GHz channel numbers, 6 GHz
 /// RXD CH_FREQ values 181..=239). 6 GHz entries come only from 6 GHz
 /// frequencies (or, for a default colocated scan, the whole 6 GHz sband):
@@ -189,23 +293,43 @@ pub(crate) fn six_ghz_scan_ids(
     ids
 }
 
+/// Split an active request's 2.4/5 GHz channels into `(probed, passive)`.
+///
+/// cfg80211 `nl80211_trigger_scan` keeps every channel that is not
+/// IEEE80211_CHAN_DISABLED in the request, NO_IR and radar channels
+/// included, and mac80211 hands them all to `mt7925_mcu_hw_scan`; the
+/// firmware probes only where `mt7925_mcu_set_channel_domain` carries no
+/// NO_IR/RADAR flag and listens elsewhere. Here a channel the domain grants
+/// transmission on is probed; one it covers only under NO_IR or DFS is
+/// scanned passively (the caller runs it as a passive pass under the
+/// NO_IR idle domain). Dropping those channels left a world-domain (`00`)
+/// radio, every 5 GHz channel NO_IR, scanning 2.4 GHz alone, and refusing
+/// an explicit list naming one failed the whole scan.
+///
+/// A channel no rule allows at all (IEEE80211_CHAN_DISABLED) is skipped
+/// from an implicit list and denies an explicit one.
 pub(crate) fn active_channels(
     request: &ScanRequest,
-    mut channels: Vec<u8>,
+    channels: Vec<u8>,
     domain: &narf_wireless::reg::RegulatoryDomain,
-) -> Result<Vec<u8>, WirelessError> {
-    let allowed = |channel: &u8| {
-        crate::mt7921::association::TxPermission::from_domain(domain, *channel).is_some()
-    };
-    if request.channels.is_empty() && request.frequencies_mhz.is_empty() {
-        channels.retain(allowed);
-    } else if !channels.iter().all(allowed) {
+) -> Result<(Vec<u8>, Vec<u8>), WirelessError> {
+    use crate::mt7921::association::TxPermission;
+    let mut probed = Vec::new();
+    let mut passive = Vec::new();
+    let explicit = !request.channels.is_empty() || !request.frequencies_mhz.is_empty();
+    for channel in channels {
+        if TxPermission::from_domain(domain, channel).is_some() {
+            probed.push(channel);
+        } else if TxPermission::from_heard_ap(domain, channel).is_some() {
+            passive.push(channel);
+        } else if explicit {
+            return Err(WirelessError::Denied);
+        }
+    }
+    if probed.is_empty() && passive.is_empty() {
         return Err(WirelessError::Denied);
     }
-    if channels.is_empty() {
-        return Err(WirelessError::Denied);
-    }
-    Ok(channels)
+    Ok((probed, passive))
 }
 
 pub(crate) fn scan_security(
@@ -303,8 +427,60 @@ pub(crate) fn validate_join(
 /// require a current transmit permission for it.
 ///
 /// `follow_heard_ap` (the infrastructure station only) admits a radar or
-/// NO_IR channel when the latest scan received the BSS's own Beacon;
+/// NO_IR channel when a cached scan received the BSS's own Beacon;
 /// the returned flag says whether the grant depends on that.
+/// Why a join request names no exact scan-cache entry (the
+/// `InvalidArgs` behind `associate: BSS/security resolution failed`): an
+/// empty cache (never filled, or dropped by a firmware recovery), an entry
+/// for the BSSID whose SSID, channel or band differs, or no entry at all.
+struct CachedChannel(Option<u8>);
+impl core::fmt::Display for CachedChannel {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(channel) => write!(f, "; the BSSID is cached on channel {channel}"),
+            None => Ok(()),
+        }
+    }
+}
+#[cold]
+#[inline(never)]
+fn note_unresolved_join(scan: &[ScanBss], req: &AssociateRequest, six: bool) {
+    use core::fmt::Write;
+    let bssid = req.bssid;
+    let same = scan.iter().find(|entry| entry.bssid == req.bssid);
+    let why = match same {
+        _ if scan.is_empty() => "the scan cache is empty (never filled, or cleared by recovery)",
+        Some(entry) if entry.ssid != req.ssid => "the cached entry has another SSID",
+        Some(entry) if u32::from(entry.channel) != req.channel => {
+            "the cached entry is on another channel"
+        }
+        Some(entry) if crate::mt7921::association::is_six_ghz(entry) != six => {
+            "the cached entry is in another band"
+        }
+        Some(_) => "the cached entry does not match",
+        None => "the BSSID is not in the scan cache",
+    };
+    let _ = writeln!(
+        crate::platform::Console,
+        "mt76: join {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} channel {} unresolved: {why} ({} cached BSSes, {} on channel {}{})",
+        bssid[0],
+        bssid[1],
+        bssid[2],
+        bssid[3],
+        bssid[4],
+        bssid[5],
+        req.channel,
+        scan.len(),
+        scan.iter()
+            .filter(|entry| u32::from(entry.channel) == req.channel)
+            .count(),
+        req.channel,
+        // The BSSID's own cached channel, if any ("cached channel 0" used to
+        // stand for "no entry at all").
+        CachedChannel(same.map(|entry| entry.channel)),
+    );
+}
+
 pub(crate) fn resolve_join(
     radio: RadioInfo,
     scan: &[ScanBss],
@@ -340,7 +516,10 @@ pub(crate) fn resolve_join(
                 && crate::mt7921::association::is_six_ghz(b) == six
         })
         .cloned()
-        .ok_or(WirelessError::InvalidArgs)?;
+        .ok_or_else(|| {
+            note_unresolved_join(scan, req, six);
+            WirelessError::InvalidArgs
+        })?;
 
     let domain = crate::platform::reg_db::ensure_domain().map_err(|_| WirelessError::Denied)?;
     let heard = follow_heard_ap && !six && beaconed.contains(&(bss.bssid, bss.channel));

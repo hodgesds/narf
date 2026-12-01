@@ -18,13 +18,10 @@ runtime. This keeps firmware access auditable and revocable, and it means
 a blob's backing pages are reclaimed — after an RCU grace period — once
 the last cap referencing it is dropped.
 
-Blobs are populated from three sources, consulted in priority order:
-an in-tree fallback registered at boot, an initramfs unpack written in
-during the late boot stage, and highest-priority hot-installs pushed by a
-privileged userspace daemon through the write-capability surface. This
-mirrors the Linux hybrid model — initramfs carries only the blobs needed
-before the root filesystem mounts, and everything else comes from the
-root partition. Name resolution rejects empty, absolute, or `..`-bearing
+The registry resolves names across four sources. Hot-installed firmware has
+highest priority, followed by the mounted root filesystem, the initramfs
+and in-tree fallbacks. The kernel scans the staged initramfs before PCI
+probes so drivers can load boot-critical firmware. Name resolution rejects empty, absolute, or `..`-bearing
 names so a driver can never escape the firmware namespace.
 
 Every blob is verified before it is handed out. Signature checking uses

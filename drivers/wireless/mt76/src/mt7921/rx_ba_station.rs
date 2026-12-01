@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Native recipient BA control receipts. Linux mt7921_mcu_uni_rx_ba calls
-//! mt76_connac_mcu_sta_ba: WTBL_SET/WTBL_BA first, then STA_REC_BA.
-use super::{ba, scan::NativeRx, station::Command, Backend, Error, Session};
+//! mt76_connac_mcu_sta_ba: WTBL_SET/WTBL_BA first, then STA_REC_BA; on
+//! MT7925 mt7925_mcu_uni_rx_ba sends one UNI STA_REC_BA (no WTBL).
+use super::{ba, scan::NativeRx, station::Command, Backend, Error, Session, State};
 use alloc::vec;
 
 impl<B: Backend> Session<B> {
@@ -73,8 +74,15 @@ impl<B: Backend> Session<B> {
             } else {
                 ba::HT_WINDOW
             };
+            // The record format follows the association's radio, as the join
+            // path's own MCU records do; outside Associated (a control pass
+            // or scan holding the session) the probed firmware decides.
+            let uni = match self.state {
+                State::Associated { info, .. } => crate::mt7921::mlo::is_connac3(info),
+                _ => self.firmware.connac3,
+            };
             if ba::Request::parse(frame, limit)
-                .is_some_and(|r| self.station.rx_ba.reserve(r, self.backend.now_ns()))
+                .is_some_and(|r| self.station.rx_ba.reserve(ba::Request { uni, ..r }))
             {
                 return true;
             }
@@ -104,7 +112,7 @@ impl<B: Backend> Session<B> {
         if header[25] == 2 && frame.len() == 30 {
             let parameters = u16::from_le_bytes([frame[26], frame[27]]);
             if parameters & 0x0fff == 0x0800 && frame[28..30] != [0, 0] {
-                self.station.rx_ba.stop((parameters >> 12) as u8, false);
+                self.station.rx_ba.stop((parameters >> 12) as u8);
                 self.clear_aggregate_receive();
             }
             return true;
@@ -129,52 +137,33 @@ impl<B: Backend> Session<B> {
                 break;
             };
             let (tid, epoch) = match work {
-                ba::Work::Start(t, e) | ba::Work::Repeat(t, e) | ba::Work::Stop(t, e, _) => (t, e),
+                ba::Work::Start(t, e) | ba::Work::Stop(t, e) => (t, e),
             };
             let Some(request) = self.station.rx_ba.request(tid, epoch) else {
                 continue;
             };
             match work {
                 ba::Work::Start(..) => {
-                    self.exchange_station(
-                        Command::Unified { id: 3 },
-                        &request.wtbl(link, peer, true),
-                    )
-                    .await?;
-                    self.exchange_station(Command::Unified { id: 3 }, &request.station(link, true))
-                        .await?;
+                    for record in request.records(link, peer, true)? {
+                        self.exchange_station(Command::Unified { id: 3 }, &record)
+                            .await?;
+                    }
                     self.send_management(&request.response(own, peer), peer_wcid)
                         .await?;
                     self.check_station_tx()?;
-                    if !self
-                        .station
-                        .rx_ba
-                        .activate(tid, epoch, self.backend.now_ns())
-                    {
+                    if !self.station.rx_ba.activate(tid, epoch) {
                         return Err(Error::Busy);
                     }
                 }
-                ba::Work::Repeat(..) => {
-                    if self.station.rx_ba.active(tid) {
-                        self.send_management(&request.response(own, peer), peer_wcid)
-                            .await?;
-                        self.station
-                            .rx_ba
-                            .response_complete(tid, epoch, self.backend.now_ns());
-                    }
-                }
-                ba::Work::Stop(_, _, notify) => {
+                ba::Work::Stop(..) => {
                     // Receive/WTBL retirement is non-RF cleanup, including
                     // after policy loss. Current device authority still applies.
-                    self.exchange(Command::Unified { id: 3 }, &request.wtbl(link, peer, false))
-                        .await?;
-                    self.exchange(Command::Unified { id: 3 }, &request.station(link, false))
-                        .await?;
-                    self.station.rx_ba.finish_stop(tid, epoch);
-                    if notify {
-                        self.send_management(&request.delba(own, peer), peer_wcid)
-                            .await?;
+                    // A DELBA or a re-offer stop sends no DELBA of its own
+                    // (`__ieee80211_stop_rx_ba_session(.., tx = false)`).
+                    for record in request.records(link, peer, false)? {
+                        self.exchange(Command::Unified { id: 3 }, &record).await?;
                     }
+                    self.station.rx_ba.finish_stop(tid, epoch);
                 }
             }
             self.check_station_tx()?;
@@ -198,10 +187,9 @@ impl<B: Backend> Session<B> {
         self.station.rx_ba.fence();
         self.clear_aggregate_receive();
         for (tid, epoch, request) in self.station.rx_ba.records() {
-            self.exchange(Command::Unified { id: 3 }, &request.wtbl(link, peer, false))
-                .await?;
-            self.exchange(Command::Unified { id: 3 }, &request.station(link, false))
-                .await?;
+            for record in request.records(link, peer, false)? {
+                self.exchange(Command::Unified { id: 3 }, &record).await?;
+            }
             self.station.rx_ba.finish_stop(tid, epoch);
             let delba = request.delba_reason(own, peer, WLAN_REASON_QSTA_LEAVE_QBSS);
             self.send_management(&delba, u16::from(link.peer())).await?;
@@ -214,10 +202,9 @@ impl<B: Backend> Session<B> {
         self.station.rx_ba.fence();
         self.clear_aggregate_receive();
         for (tid, epoch, request) in self.station.rx_ba.records() {
-            self.exchange(Command::Unified { id: 3 }, &request.wtbl(link, peer, false))
-                .await?;
-            self.exchange(Command::Unified { id: 3 }, &request.station(link, false))
-                .await?;
+            for record in request.records(link, peer, false)? {
+                self.exchange(Command::Unified { id: 3 }, &record).await?;
+            }
             self.station.rx_ba.finish_stop(tid, epoch);
         }
         Ok(())

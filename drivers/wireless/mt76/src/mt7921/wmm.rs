@@ -1,4 +1,4 @@
-//! Station WMM negotiation and CONNAC2 EDCA command payload.
+//! Station WMM negotiation and per-generation EDCA command payloads.
 //! Wire definitions: IEEE WMM Parameter/Information elements; Linux
 //! ecd997b0189a mlme.c::_ieee80211_sta_wmm_params and mt7921_mcu_set_tx.
 use super::Error;
@@ -95,7 +95,37 @@ impl Parameters {
         self.acm
     }
 
-    fn encode(self, qos: bool) -> [u8; 44] {
+    /// `mt7925_mcu_set_tx` (`MCU_UNI_CMD(EDCA_UPDATE)`): the `bss_idx`
+    /// header, then one `struct edca` TLV per queue with
+    /// contention-window exponents. `mt7925_conf_tx` stores
+    /// `queue_params[mq_to_aci[queue]]` ("firmware uses access class
+    /// index") and `mt7925_mcu_set_tx` sends `e->queue = ac` with
+    /// `queue_params[ac]`: queue N is ACI N (0 BE, 1 BK, 2 VI, 3 VO),
+    /// the canonical order `ac[]` already holds.
+    pub(crate) fn encode_uni(self, bss: u8) -> [u8; 52] {
+        let mut body = [0; 52];
+        body[0] = bss;
+        for (queue, (row, ac)) in body[4..].chunks_exact_mut(12).zip(self.ac).enumerate() {
+            row[2..4].copy_from_slice(&12u16.to_le_bytes());
+            row[4] = queue as u8;
+            row[5] = 0x0f;
+            row[6] = if ac.cw_min == 0 {
+                5
+            } else {
+                (16 - ac.cw_min.leading_zeros()) as u8
+            };
+            row[7] = if ac.cw_max == 0 {
+                10
+            } else {
+                (16 - ac.cw_max.leading_zeros()) as u8
+            };
+            row[8..10].copy_from_slice(&ac.txop.to_le_bytes());
+            row[10] = ac.aifs as u8;
+        }
+        body
+    }
+
+    pub(crate) fn encode(self, qos: bool) -> [u8; 44] {
         let mut out = [0; 44];
         for (index, params) in self.ac.iter().enumerate() {
             let row = &mut out[index * 10..index * 10 + 10];
@@ -120,7 +150,7 @@ pub(crate) fn on_vif(vif: crate::mt7921::vif_slots::Vif, mut body: [u8; 44]) -> 
     body
 }
 
-pub(crate) fn legacy_edca() -> [u8; 44] {
+pub(crate) fn legacy_parameters() -> Parameters {
     Parameters {
         parameter_set_count: 0,
         acm: 0,
@@ -131,14 +161,18 @@ pub(crate) fn legacy_edca() -> [u8; 44] {
             aifs: 3,
         }; 4],
     }
-    .encode(false)
+}
+
+#[cfg(feature = "builtin")]
+pub(crate) fn legacy_edca() -> [u8; 44] {
+    legacy_parameters().encode(false)
 }
 
 /// Initial station queues, before authentication: mac80211 interface open
 /// calls ieee80211_set_wmm_default with no channel context and QoS disabled.
 /// BSS_CHANGED_QOS then drives mt7921_mcu_set_tx, enabling firmware TXCMD
 /// after BSS_INFO. Apply the selected channel's limits before native TX.
-pub(crate) fn initial_edca(rule: Option<narf_wireless::reg::WmmRule>) -> [u8; 44] {
+pub(crate) fn initial_parameters(rule: Option<narf_wireless::reg::WmmRule>) -> Parameters {
     Parameters {
         parameter_set_count: 0,
         acm: 0,
@@ -150,5 +184,4 @@ pub(crate) fn initial_edca(rule: Option<narf_wireless::reg::WmmRule>) -> [u8; 44
         }; 4],
     }
     .limited(rule)
-    .encode(false)
 }

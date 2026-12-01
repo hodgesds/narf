@@ -43,10 +43,11 @@ impl<B: Backend> Session<B> {
             since: None,
         });
         self.stage(Stage::StaRecord);
+        let mut held = super::tx_ba_station::Held::new();
         let result = async {
             self.retire_transmit_ba_tid(tid, true).await?;
             self.check_station_tx()?;
-            self.poll_originator_frames(associated)?;
+            self.poll_originator_frames(associated, &mut held)?;
             if self.station.peer_lost {
                 return Err(Error::DeviceGone);
             }
@@ -56,6 +57,7 @@ impl<B: Backend> Session<B> {
         match result {
             Ok(()) => {
                 self.state = associated;
+                self.deliver_originator_frames(associated, held)?;
                 Ok(())
             }
             Err(error) => Err(self.fail_data(error)),

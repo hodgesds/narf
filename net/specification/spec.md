@@ -1028,13 +1028,14 @@ payload over `UDP_MAX_PAYLOAD` (65507) regardless of `SO_SNDBUF`, require
 `SO_BROADCAST` for exactly those broadcast destinations, drop an arriving
 datagram when the receive queue is full, and drop received datagrams whose
 length field is shorter than the header or longer than the segment.
-ARP input (`tcp_stack::handle_arp_on_in`) follows `arp_process` with the
-defaults arp_ignore=0 and arp_filter=0: a request for a multicast or
-loopback target is dropped; a request for any address local to the
-namespace is answered from the device it arrived on, with that device's MAC
-(so two NICs on one subnet each answer for both addresses, as Linux does);
-an RFC 2131 DAD probe (sender 0.0.0.0) for a local address is answered the
-same way and teaches no neighbour.
+ARP input (`tcp_stack::handle_arp_on_in`) follows Linux `arp_process` with
+`arp_ignore=0`, `arp_filter=0` and `accept_local=0`. It drops requests
+for multicast or loopback targets. It also drops requests with a local
+sender address. This prevents one NIC from answering a DHCP address
+announcement sent by another NIC in the same namespace. For a remote
+sender requesting any local address, the ingress device replies with its
+own MAC. An RFC 2131 duplicate-address probe (sender 0.0.0.0) for a local
+address also receives a reply on ingress and creates no neighbour entry.
 No IPv4 output path waits for ARP (Linux `neigh_output` /
 `__neigh_event_send`). `tcp_stack::neigh_output_in(ns, nexthop, len, cont)`
 runs the send continuation `cont` with the MAC at once on a cache hit; on a
@@ -1059,7 +1060,12 @@ binding in `ConnectOptions { local_addr, local_port, oif }`, as
 (SO_BINDTODEVICE) the route and next hop are that device's and every
 segment of the connection (`Tcb::oif`) leaves through it, resolving on its
 neighbour table (`tcp_stack::neigh_output_on`). An unknown device is
-`ENODEV`.
+`ENODEV`. `listen_on_in(ns, addr, port, backlog, oif)` publishes an IPv4
+listener with a device binding. Passive opens inherit that binding, and
+accept-queue selection stays within listeners with the same binding.
+Both active and passive opens retain the interface and next hop from the
+same route. ARP lookup, queued SYN or SYN-ACK transmission, and neighbour
+retry all use that interface, including for sockets without a binding.
 A send bound to a device (SO_BINDTODEVICE) routes with that output device,
 as `flowi4_oif` does: `route::route_lookup_oif_in(ns, dst, oif)` considers
 only routes through `oif` and otherwise treats the destination as on-link

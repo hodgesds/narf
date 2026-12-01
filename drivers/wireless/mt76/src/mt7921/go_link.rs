@@ -393,7 +393,7 @@ impl<B: Backend> Session<B> {
         if !matches!(go.state, State::Associated { .. }) {
             return false;
         }
-        let Some(native) = super::scan::rx_native_with_amsdu(&packet.bytes) else {
+        let Some(native) = super::scan::station_rx(&packet.bytes, self.firmware.connac3) else {
             return false;
         };
         if native.wcid == u16::from(self.station.link.peer()) {
@@ -433,8 +433,13 @@ impl<B: Backend> Session<B> {
         }
     }
     /// The station-wait split helper: route a ring copy to the swapped-out
-    /// GO if it owns it (`wait_station_rx`).
-    pub(super) fn split_go(go: &mut Option<GoOwner>, packet: CapturedData) -> Option<CapturedData> {
+    /// GO if it owns it (`wait_station_rx`). `modern` selects the CONNAC3
+    /// descriptor decoder, as `receive_ethernet` does.
+    pub(super) fn split_go(
+        go: &mut Option<GoOwner>,
+        packet: CapturedData,
+        modern: bool,
+    ) -> Option<CapturedData> {
         let Some(go) = go.as_mut().filter(|go| !go.swapped) else {
             return Some(packet);
         };
@@ -442,7 +447,7 @@ impl<B: Backend> Session<B> {
         let Some(owner) = go.ap.as_mut() else {
             return Some(packet);
         };
-        if super::scan::rx_native_with_amsdu(&packet.bytes)
+        if super::scan::station_rx(&packet.bytes, modern)
             .is_some_and(|native| go_owns(owner, &state, &native))
         {
             push_demuxed(owner, packet);

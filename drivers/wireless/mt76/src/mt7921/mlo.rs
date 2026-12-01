@@ -78,7 +78,7 @@
 //! EML field + vif cfg), that is where the value comes from —
 //! never from the negotiated EHT caps.
 
-use super::association::{JoinPlan, Security, TxPermission};
+use super::association::{JoinPlan, TxPermission};
 use super::firmware_transport::{Error, RadioInfo, ScanBss};
 use super::vif_slots::{Link, Vif};
 use crate::mt7925::mcu::{
@@ -198,7 +198,7 @@ pub(crate) fn uni_bss_mld(
 /// width, which shares the `RLM_BW_*` numbering
 /// (`IEEE80211_STA_RX_BW_*`).
 pub(crate) fn uni_rlm(
-    bss: &ScanBss,
+    channel: u8,
     permission: TxPermission,
     streams: u8,
 ) -> Result<UniBssRlm, Error> {
@@ -209,7 +209,7 @@ pub(crate) fn uni_rlm(
         None => return Err(Error::Bounds),
     };
     Ok(UniBssRlm {
-        control_channel: bss.channel,
+        control_channel: channel,
         center_chan: permission.center_channel(),
         center_chan2: 0,
         bw: permission.native_width(),
@@ -223,8 +223,8 @@ pub(crate) fn uni_rlm(
 /// the plan + grant (the single-link dispatch helper).
 /// `connected = false` is the pre-auth record: no HE/RLM — the
 /// builder only emits RLM + MBSSID when enabling, and the
-/// pre-auth channel context rides the earlier channel-switch
-/// command. `connected = true` is the assoc-time record (HE +
+/// pre-auth channel context is installed by a separate RLM
+/// update. `connected = true` is the assoc-time record (HE +
 /// RLM). `#[inline(never)]` keeps the join future's frame small:
 /// the record assembly (HE params, RLM, SEC, MLD identity)
 /// stays out of `associate_station_as`.
@@ -233,7 +233,7 @@ pub(crate) fn uni_bss_record(
     plan: &JoinPlan,
     link: Link,
     bss: &ScanBss,
-    security: Security,
+    sec: UniBssSec,
     connected: bool,
     permission: TxPermission,
     info: RadioInfo,
@@ -245,7 +245,7 @@ pub(crate) fn uni_bss_record(
     };
     let rlm = if connected {
         Some(uni_rlm(
-            bss,
+            bss.channel,
             permission,
             info.capabilities.phy.spatial_streams.min(2),
         )?)
@@ -256,7 +256,8 @@ pub(crate) fn uni_bss_record(
         link,
         bss,
         connected,
-        super::association::uni_bss_sec_for(security),
+        connected && plan.wmm().is_some(),
+        sec,
         uni_bss_mld(link, info.capabilities.mac, false, link.bss(), false),
         he,
         rlm,
@@ -286,6 +287,7 @@ pub(crate) fn uni_bss_disable(
     super::association::bss_record_uni_on(
         link,
         bss,
+        false,
         false,
         sec,
         uni_bss_mld(link, own_mac, is_mld, primary_bss_idx, false),
@@ -468,6 +470,7 @@ impl MldStation {
             link,
             bss,
             associated,
+            associated && plan.wmm().is_some(),
             sec,
             self.bss_mld(link, links.is_some()),
             he,
@@ -634,6 +637,7 @@ impl MldStation {
                     secondary.link,
                     bss,
                     false,
+                    false,
                     sec,
                     self.bss_mld(secondary.link, true),
                     None,
@@ -680,6 +684,7 @@ impl MldStation {
                     secondary.link,
                     bss,
                     false,
+                    false,
                     sec,
                     self.bss_mld(secondary.link, true),
                     None,
@@ -699,6 +704,7 @@ impl MldStation {
                 body: super::association::bss_record_uni_on(
                     self.primary.link,
                     bss,
+                    false,
                     false,
                     sec,
                     self.bss_mld(self.primary.link, was_mld),

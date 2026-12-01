@@ -225,6 +225,8 @@ struct RocModel {
 }
 #[derive(Debug)]
 struct Model {
+    vif_bands: [u8; 4],
+    beacon_monitor: super::beacon::Monitor,
     chip_id: u16,
     phy_capability: Option<[u8; 12]>,
     ap_hold: Option<Arc<ap_runtime_tests::Hold>>,
@@ -292,6 +294,12 @@ struct Model {
     revoke_on_submit: bool,
     wtbl_stall: bool,
     wtbl_clears: Vec<u8>,
+    /// `frames.len()` when each WTBL clear was issued, to order it
+    /// against the MCU commands around it.
+    wtbl_clear_marks: Vec<usize>,
+    /// The Protected bit of every station data frame on the management
+    /// path (EAPOL), in submission order.
+    eapol_protection: Vec<bool>,
     clc_result: bool,
     packets: VecDeque<Vec<u8>>,
     scan_stall: bool,
@@ -309,6 +317,9 @@ struct Model {
     recovery_trace: Vec<(&'static str, u64)>,
     reset_asserted_at: Option<u64>,
     reset_stall: bool,
+    /// When set, the next N WFSYS resets never report INIT_DONE and the
+    /// ones after them do (`reset_stall` per assert).
+    failed_resets: Option<usize>,
     link_stall: bool,
     pm: PowerModel,
     data_tids: Vec<u8>,
@@ -321,6 +332,8 @@ struct Model {
     data_headers: Vec<[u8; 64]>,
     /// The next N station management frames are lost on air: the fixture
     /// AP never sees them and their TX status reports no ACK (status 1).
+    mlme_ack: Option<bool>,
+    suppress_mlme_status: bool,
     unacked_management: usize,
     /// Restricts `unacked_management` to frames whose first byte (frame
     /// control) is this; others are delivered.
@@ -395,6 +408,8 @@ impl Model {
         let resources = Arc::new(AtomicUsize::new(1));
         Self {
             chip_id: 0,
+            vif_bands: [crate::mt7921::regs::MT7925_BAND_AUTO; 4],
+            beacon_monitor: Default::default(),
             phy_capability: None,
             ap_hold: None,
             p2p_hold: None,
@@ -456,6 +471,8 @@ impl Model {
             revoke_on_submit: false,
             wtbl_stall: false,
             wtbl_clears: Vec::new(),
+            wtbl_clear_marks: Vec::new(),
+            eapol_protection: Vec::new(),
             clc_result: false,
             packets: VecDeque::new(),
             scan_stall: false,
@@ -471,6 +488,7 @@ impl Model {
             recovery_trace: Vec::new(),
             reset_asserted_at: None,
             reset_stall: false,
+            failed_resets: None,
             link_stall: false,
             pm: PowerModel::default(),
             data_tids: Vec::new(),
@@ -480,6 +498,8 @@ impl Model {
             sequence: crate::mt7921::tx_sequence::Owner::new(),
             tx_status: VecDeque::new(),
             data_headers: Vec::new(),
+            mlme_ack: None,
+            suppress_mlme_status: false,
             unacked_management: 0,
             unacked_kind: None,
             lost_replies: 0,
@@ -508,6 +528,12 @@ impl Drop for Lease {
     }
 }
 impl Backend for Model {
+    fn vif_bands(&mut self) -> &mut [u8; 4] {
+        &mut self.vif_bands
+    }
+    fn beacon_monitor(&mut self) -> &mut super::beacon::Monitor {
+        &mut self.beacon_monitor
+    }
     fn chip_id(&self) -> Result<u16, Error> {
         Ok(self.chip_id)
     }
@@ -640,7 +666,14 @@ impl Backend for Model {
                     if frame[34..36] == [3, 0]
                         && frame
                             .get(56..64)
-                            .is_some_and(|b| b[..4] == [6, 0, 12, 0] && b[4] < 8 && b[5] == 1)
+                            // CONNAC2 12-byte or MT7925 UNI 16-byte
+                            // STA_REC_BA: tid, ba_type, amsdu, ba_en alike.
+                            .is_some_and(|b| {
+                                b[..2] == [6, 0]
+                                    && matches!(b[2..4], [12, 0] | [16, 0])
+                                    && b[4] < 8
+                                    && b[5] == 1
+                            })
                         && result[4..] == [0; 4]
                     {
                         let tid = frame[60];
@@ -653,6 +686,15 @@ impl Backend for Model {
                         if self.tx_ba_native {
                             self.packets.append(&mut self.tx_ba_late_rx);
                         }
+                    }
+                    if frame[34..36] == [0x16, 0] && frame.get(52..54) == Some(&[1, 0]) {
+                        // MT7925 may produce SCAN_DONE before acknowledging SCAN_REQ.
+                        let mut payload = [0; 16];
+                        payload[0] = frame[48];
+                        payload[6] = 12;
+                        let mut done = runtime_event(0x0e, 0, 0, &payload);
+                        done[30] = 4;
+                        self.replies.push_back(done);
                     }
                     reply = runtime_event(1, frame[39], 0, &result);
                 } else if cmd == 3 {
@@ -1006,6 +1048,10 @@ impl Backend for Model {
         self.check()
     }
     fn assert_reset(&mut self) -> Result<(), Error> {
+        if let Some(remaining) = self.failed_resets.as_mut() {
+            self.reset_stall = *remaining > 0;
+            *remaining = remaining.saturating_sub(1);
+        }
         self.reset_asserted_at = Some(self.ticks.get());
         self.recovery_trace.push(("assert", self.ticks.get()));
         self.check()
@@ -1080,6 +1126,7 @@ impl Backend for Model {
         }
         self.check()?;
         self.wtbl_clears.push(index);
+        self.wtbl_clear_marks.push(self.frames.len());
         Ok(())
     }
     fn wtbl_idle(&mut self) -> Result<bool, Error> {
@@ -1093,16 +1140,43 @@ impl Backend for Model {
         rate: crate::mt7921::association::LegacyRate,
     ) -> Result<(), Error> {
         self.check()?;
+        // A Protected data frame (EAPOL once the PTK is installed) is
+        // encrypted by the hardware with the WCID's key; what the AP takes
+        // after its decrypt is the plaintext frame. Record the request and
+        // keep the decrypted view for the log and the fixture AP.
+        let decrypted;
+        let frame = if frame.first().is_some_and(|fc| fc & 0x0c == 0x08) {
+            let protected = frame.get(1).is_some_and(|flags| flags & 0x40 != 0);
+            self.eapol_protection.push(protected);
+            if protected {
+                let mut copy = frame.to_vec();
+                copy[1] &= !0x40;
+                decrypted = copy;
+                &decrypted[..]
+            } else {
+                frame
+            }
+        } else {
+            frame
+        };
         self.tx_vifs.push(vif.index());
         self.management_rates.push(rate.hardware());
         self.frames.push((false, frame.to_vec()));
+        let mlme = matches!(frame.first(), Some(0xb0 | 0x00 | 0x20));
+        if mlme {
+            self.mlme_ack = (!self.suppress_mlme_status).then_some(true);
+        }
         if self.unacked_management > 0
             && self
                 .unacked_kind
                 .is_none_or(|kind| frame.first() == Some(&kind))
         {
             self.unacked_management -= 1;
-            self.unacked_status.push_back(1);
+            if mlme {
+                self.mlme_ack = (!self.suppress_mlme_status).then_some(false);
+            } else {
+                self.unacked_status.push_back(1);
+            }
             return Ok(());
         }
         if frame.first() == Some(&0xc0) {
@@ -1229,11 +1303,15 @@ impl Backend for Model {
                         || tid >= 8
                         || !(1..=256).contains(&window) // HE peers: IEEE80211_MAX_AMPDU_BUF_HE
                         || !self.frames.iter().any(|(_, f)| {
-                            f.len() == 68
-                                && f[34..36] == [3, 0]
+                            // CONNAC2 12-byte STA_REC_BA carries the
+                            // response's A-MSDU bit; the MT7925 UNI 16-byte
+                            // record has amsdu = 0 (mac80211 RX_START).
+                            (f.len() == 68
                                 && f[56..60] == [6, 0, 12, 0]
-                                && f[60] == tid
                                 && f[62] == u8::from(parameters & 1 != 0)
+                                || f.len() == 72 && f[56..60] == [6, 0, 16, 0] && f[62] == 0)
+                                && f[34..36] == [3, 0]
+                                && f[60] == tid
                                 && f[63] == 1 << tid
                                 && f[66..68] == window.to_le_bytes()
                         })
@@ -1469,7 +1547,7 @@ impl Backend for Model {
             let Some(report) = self.tx_status.pop_front() else {
                 break;
             };
-            self.sequence.receive(&report)?;
+            self.sequence.receive(false, &report)?;
         }
         self.sequence.take_ap_ack()
     }
@@ -1524,7 +1602,7 @@ impl Backend for Model {
                 let Some(report) = observer.reports.lock().pop_front() else {
                     break;
                 };
-                self.sequence.receive(&report)?;
+                self.sequence.receive(false, &report)?;
             }
         }
         self.sequence.take_ap_ack()
@@ -1542,7 +1620,7 @@ impl Backend for Model {
             let Some(report) = self.tx_status.pop_front() else {
                 break;
             };
-            self.sequence.receive(&report)?;
+            self.sequence.receive(false, &report)?;
         }
         self.sequence.take(tid)
     }
@@ -1613,6 +1691,12 @@ impl Backend for Model {
     fn receive_idle(&self) -> Result<bool, Error> {
         self.check()?;
         Ok(self.packets.is_empty() && self.captured_packets.is_empty())
+    }
+    fn mlme_ack(&self) -> Option<bool> {
+        self.mlme_ack
+    }
+    fn finish_mlme(&mut self, _: bool) {
+        self.mlme_ack = None;
     }
     fn management_complete(
         &mut self,
@@ -2164,6 +2248,43 @@ kernel_test_in!(
     mcu_clc_world_limits_select_package_and_validate_before_dispatch
 );
 
+fn mt7925_package_limits_use_segment_directory_and_uni_header() -> TestResult {
+    let mut fw = firmware(32);
+    let mut table = vec![0; 42];
+    table[..4].copy_from_slice(&42u32.to_le_bytes());
+    table[5..9].copy_from_slice(&[2, 1, 1, 1]);
+    table[20..24].copy_from_slice(&24u32.to_le_bytes());
+    table[24..28].copy_from_slice(&2u32.to_le_bytes());
+    table[32..38].copy_from_slice(b"00-D\x01\x12");
+    table[40..].copy_from_slice(&[0xab, 0xcd]);
+    fw.ram = table.clone().into();
+    fw.clc_regions = core::iter::once(0..table.len()).collect();
+    let Ok((commands, channels)) = fw.mt7925_world_limits(1) else {
+        return TestResult::Fail("valid MT7925 CLC v2 table rejected");
+    };
+    if channels != 0x12
+        || commands.len() != 1
+        || commands[0][4..14] != [3, 0, 80, 0, 2, 0, 2, 0, 0, 1]
+        || &commands[0][16..20] != b"00-D"
+        || commands[0][84..] != [0xab, 0xcd]
+        || fw.mt7925_world_limits(0).is_ok()
+    {
+        return TestResult::Fail("MT7925 UNI power-limit segment/package mismatch");
+    }
+    for (offset, value) in [(36, 0), (36, 2), (20, 8), (24, 3)] {
+        let mut bad = table.clone();
+        bad[offset] = value;
+        if station::mt7925_clc_tables(&bad, |_, _, _| Ok(())).is_ok() {
+            return TestResult::Fail("invalid MT7925 CLC segment accepted");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921",
+    mt7925_package_limits_use_segment_directory_and_uni_header
+);
+
 fn mcu_station_cancel_and_wtbl_timeout_are_terminal() -> TestResult {
     let mut session = Session::new(Model::new(), firmware(32));
     if run(session.run()).is_err() {
@@ -2309,10 +2430,26 @@ fn mcu_passive_scan_wire_layout_and_beacon_validation() -> TestResult {
             return TestResult::Fail("FCS/translated/AMSDU/length error accepted");
         }
     }
-    let mut bad = packet.clone();
-    *bad.last_mut().unwrap() = 11;
-    if scan::beacon(&bad, 2).is_some() {
-        return TestResult::Fail("DS/RX channel mismatch");
+    // cfg80211_get_bss_channel: an overheard 2.4 GHz Beacon is reported on
+    // its DS Parameter Set channel; one beyond the sband (1..=11) is dropped.
+    let mut overheard = packet.clone();
+    *overheard.last_mut().unwrap() = 11;
+    if scan::beacon(&overheard, 2).is_none_or(|bss| bss.channel != 11) {
+        return TestResult::Fail("DS channel did not correct the RX channel");
+    }
+    *overheard.last_mut().unwrap() = 13;
+    if scan::beacon(&overheard, 2).is_some() {
+        return TestResult::Fail("DS channel outside the 2.4 GHz sband accepted");
+    }
+    // A 5 GHz DS channel the sband lacks leaves the RX channel.
+    let mut five = scan_beacon(36, b"narf-test");
+    *five.last_mut().unwrap() = 200;
+    if scan::beacon(&five, 2).is_none_or(|bss| bss.channel != 36) {
+        return TestResult::Fail("unknown 5 GHz DS channel replaced the RX channel");
+    }
+    *five.last_mut().unwrap() = 6;
+    if scan::beacon(&five, 2).is_none_or(|bss| bss.channel != 36) {
+        return TestResult::Fail("2.4 GHz DS channel moved a 5 GHz BSS across bands");
     }
     TestResult::Pass
 }
@@ -3228,6 +3365,20 @@ fn mt76_native_ethernet_conversion_rejects_unsupported_frame_layouts() -> TestRe
     {
         return TestResult::Fail("native address/SNAP conversion");
     }
+    let mut ordered = frame[..26].to_vec();
+    ordered[1] |= 0x80;
+    ordered.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    ordered.extend_from_slice(&frame[26..]);
+    if to_ethernet(&ordered).as_ref() != Some(&ethernet)
+        || (26..30).any(|end| to_ethernet(&ordered[..end]).is_some())
+    {
+        return TestResult::Fail("QoS HT Control header length");
+    }
+    let mut legacy = native_data_packet(false)[24..].to_vec();
+    legacy[1] |= 0x80;
+    if to_ethernet(&legacy).as_ref() != Some(&ethernet) {
+        return TestResult::Fail("non-QoS Order changed the LLC offset");
+    }
     let mut invalid = Vec::new();
     invalid.push(ethernet); // An Ethernet frame is not a native 802.11 packet.
     for (offset, value) in [
@@ -3237,7 +3388,6 @@ fn mt76_native_ethernet_conversion_rejects_unsupported_frame_layouts() -> TestRe
         (1, 0x03),  // Four-address WDS.
         (1, 0x06),  // More fragments.
         (1, 0x42),  // Protected payload without a decrypt/replay path.
-        (1, 0x82),  // HT control changes header length.
         (22, 1),    // Nonzero fragment number.
         (24, 0x80), // A-MSDU requires deaggregation.
     ] {
@@ -3420,14 +3570,14 @@ fn mt76_eapol_rx_requires_native_peer_and_declared_pdu() -> TestResult {
     let pdu = key.into_eapol();
     let frame = ap_eapol_frame(own, ap, &pdu);
     let valid = descriptor(&frame);
-    if join::peer_eapol(&valid, own, ap, 6) != Some(&pdu[..]) {
+    if join::peer_eapol(&valid, own, ap, 6, false) != Some(&pdu[..]) {
         return TestResult::Fail("native authenticator EAPOL rejected");
     }
     let mut padded = valid.clone();
     padded.extend_from_slice(&[0x55; 16]);
     let len = padded.len() as u32;
     padded[..4].copy_from_slice(&((2u32 << 27) | len).to_le_bytes());
-    if join::peer_eapol(&padded, own, ap, 6) != Some(&pdu[..]) {
+    if join::peer_eapol(&padded, own, ap, 6, false) != Some(&pdu[..]) {
         return TestResult::Fail("EAPOL link padding entered the MIC/length extent");
     }
     for (offset, value) in [
@@ -3447,12 +3597,12 @@ fn mt76_eapol_rx_requires_native_peer_and_declared_pdu() -> TestResult {
     ] {
         let mut bad = valid.clone();
         bad[offset] = value;
-        if join::peer_eapol(&bad, own, ap, 6).is_some() {
+        if join::peer_eapol(&bad, own, ap, 6, false).is_some() {
             return TestResult::Fail("wrong peer/layout/descriptor/length accepted as EAPOL");
         }
     }
     for end in 0..valid.len() {
-        if join::peer_eapol(&valid[..end], own, ap, 6).is_some() {
+        if join::peer_eapol(&valid[..end], own, ap, 6, false).is_some() {
             return TestResult::Fail("truncated EAPOL hardware packet accepted");
         }
     }
@@ -3461,7 +3611,9 @@ fn mt76_eapol_rx_requires_native_peer_and_declared_pdu() -> TestResult {
     ethernet[6..12].copy_from_slice(&ap);
     ethernet[12..14].copy_from_slice(&[0x88, 0x8e]);
     ethernet.extend_from_slice(&pdu);
-    if join::peer_eapol(&ethernet, own, ap, 6).is_some() || extract_eapol(&ethernet).is_some() {
+    if join::peer_eapol(&ethernet, own, ap, 6, false).is_some()
+        || extract_eapol(&ethernet).is_some()
+    {
         return TestResult::Fail("Ethernet fallback bypassed native peer validation");
     }
     TestResult::Pass
@@ -3917,6 +4069,126 @@ kernel_test_in!(
     mt76_link_loss_reports_its_reason_and_origin
 );
 
+/// A native MT7925 (CONNAC3) RX packet for `frame` from WCID 1 on channel
+/// 6: eight RXD words, no RX groups, SEC_MODE = CCMP. `mismatch` sets
+/// RXD1 CM: the WCID holds a key the frame was not decrypted with.
+fn connac3_rx(frame: &[u8], mismatch: bool) -> Vec<u8> {
+    let mut packet = vec![0; 32];
+    let len = (32 + frame.len()) as u32;
+    packet[..4].copy_from_slice(&(0x3801_0000u32 | len).to_le_bytes());
+    let cm = if mismatch { 1u32 << 23 } else { 0 };
+    packet[4..8].copy_from_slice(&(cm | 1).to_le_bytes());
+    packet[8..12].copy_from_slice(&(4u32 << 16).to_le_bytes());
+    let u2m = frame.get(4).is_some_and(|byte| byte & 1 == 0);
+    packet[12..16].copy_from_slice(&((6u32 << 8) | u32::from(u2m) << 16).to_le_bytes());
+    packet.extend_from_slice(frame);
+    packet
+}
+
+/// mt7925_mac_fill_rx never drops RXD1 CM/CLM frames; it only withholds
+/// RX_FLAG_DECRYPTED. On a non-PMF RSNA the AP's plaintext Deauthentication
+/// or Disassociation (e.g. its reason 6/7 class-2/3 reply after it dropped
+/// the station) carries SEC_MODE = CCMP with CM, because the peer WCID
+/// still holds the pairwise key. mac80211 `ieee80211_rx_mgmt_deauth`
+/// accepts any reason code, 0 included. A Protected frame the hardware
+/// did not decrypt is dropped; the AP's plaintext EAPOL is admitted.
+fn mt7925_plaintext_deauth_with_cipher_mismatch_ends_the_link() -> TestResult {
+    use super::scan::rx_drop::{total, Reason};
+    for (subtype, reason) in [(0xc0u8, 7u16), (0xc0, 0), (0xa0, 6), (0xa0, 0)] {
+        let mut session = secure_model();
+        session.firmware.connac3 = true;
+        let State::Associated { info, peer, .. } = session.state else {
+            unreachable!()
+        };
+        let mut frame = vec![0; 26];
+        frame[0] = subtype;
+        frame[4..10].copy_from_slice(&info.capabilities.mac);
+        frame[10..16].copy_from_slice(&peer);
+        frame[16..22].copy_from_slice(&peer);
+        frame[24..26].copy_from_slice(&reason.to_le_bytes());
+        session.backend.packets.push_back(connac3_rx(&frame, true));
+        if session.receive_ethernet() != Err(Error::DeviceGone)
+            || session.station.loss
+                != Some(LinkLoss {
+                    reason,
+                    from_ap: true,
+                })
+        {
+            return TestResult::Fail(
+                "plaintext MT7925 Deauth/Disassoc with CM did not end the link",
+            );
+        }
+    }
+    // A Protected unicast data frame with CM was not decrypted: dropped.
+    let mut session = secure_model();
+    session.firmware.connac3 = true;
+    let mut frame = native_data_packet(true)[24..].to_vec();
+    frame[1] |= 0x40;
+    let before = total(Reason::Undecrypted);
+    session.backend.packets.push_back(connac3_rx(&frame, true));
+    if session.receive_ethernet() != Ok(None) || total(Reason::Undecrypted) <= before {
+        return TestResult::Fail("undecrypted MT7925 Protected data admitted or not counted");
+    }
+    // Plaintext data under the RSNA is dropped; the AP's plaintext EAPOL
+    // passes the control port.
+    let before = total(Reason::Unprotected);
+    let plain = native_data_packet(true)[24..].to_vec();
+    session.backend.packets.push_back(connac3_rx(&plain, true));
+    if session.receive_ethernet() != Ok(None) || total(Reason::Unprotected) <= before {
+        return TestResult::Fail("plaintext MT7925 data admitted under an RSNA");
+    }
+    let State::Associated { info, peer, .. } = session.state else {
+        unreachable!()
+    };
+    let mut key = narf_wireless::eapol::KeyFrame::empty(16);
+    key.key_information = 2 | (1 << 3) | (1 << 7);
+    key.key_length = 16;
+    key.replay_counter = 9;
+    key.key_nonce = [0x66; 32];
+    let eapol = ap_eapol_frame(info.capabilities.mac, peer, &key.into_eapol());
+    session.backend.packets.push_back(connac3_rx(&eapol, true));
+    if session.receive_ethernet() != Ok(None) || !session.keys_pending() {
+        return TestResult::Fail("the AP's plaintext MT7925 EAPOL with CM was dropped");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7925/station",
+    mt7925_plaintext_deauth_with_cipher_mismatch_ends_the_link
+);
+
+/// wpa_supplicant and mac80211 use the low six octets of the GTK Key RSC
+/// for CCMP/GCMP; nonzero upper octets do not fail the key install.
+fn mt76_gtk_rsc_ignores_upper_two_octets() -> TestResult {
+    let mut session = secure_model();
+    let security = session.station.security.as_mut().unwrap();
+    let mut rsc = 9u64.to_le_bytes();
+    rsc[6] = 0xaa;
+    rsc[7] = 0x55;
+    if security
+        .commit_group(&narf_wireless::eapol::Gtk {
+            key_id: 2,
+            tx: false,
+            key: vec![0x78; 16],
+            rsc,
+        })
+        .is_err()
+    {
+        return TestResult::Fail("GTK with nonzero RSC upper octets rejected");
+    }
+    // The replay counter is the 48-bit PN 9: PN 9 replays, PN 10 passes.
+    session.backend.packets.push_back(ccmp_packet(9, 2, true));
+    session.backend.packets.push_back(ccmp_packet(10, 2, true));
+    if !matches!(session.receive_ethernet(), Ok(Some(_))) || !session.backend.packets.is_empty() {
+        return TestResult::Fail("GTK RSC upper octets entered the replay counter");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/join",
+    mt76_gtk_rsc_ignores_upper_two_octets
+);
+
 /// An idle associated link has no timed work (`service_deadline` is
 /// `None`): the interrupt-driven worker sleeps until the device or the
 /// host raises its line. Queued work is due at once; a frame in flight is
@@ -3952,6 +4224,127 @@ fn mt76_idle_association_has_no_timed_service() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/mt7921/transport",
     mt76_idle_association_has_no_timed_service
+);
+
+/// Boot 0026 reported these MT7925 words for a 118-byte unicast packet.
+fn mt7925_native_auth_rx_with_translation_error() -> TestResult {
+    let mut packet = [0u8; 118];
+    let words = [0x38010076u32, 0x80070001, 0x62008c0f, 0x410613, 0x86680004];
+    for (slot, word) in packet.chunks_exact_mut(4).zip(words) {
+        slot.copy_from_slice(&word.to_le_bytes());
+    }
+    // Synthetic open-system reply, after the base RXD, groups 1/2/3 and padding.
+    let mut reply = [0u8; 30];
+    reply[0] = 0xb0;
+    reply[26] = 2;
+    packet[88..].copy_from_slice(&reply);
+    if scan::rx_on_channel(&packet, 6, true) != Some(reply.as_slice())
+        || scan::rx_on_channel(&packet, 11, true).is_some()
+        || scan::rx_on_channel(&packet[..117], 6, true).is_some()
+    {
+        return TestResult::Fail("native MT7925 auth reply, group offsets, length or channel");
+    }
+    for invalid in [1u32 << 7, 1 << 23, 1 << 24] {
+        packet[8..12].copy_from_slice(&(words[2] | invalid).to_le_bytes());
+        if scan::rx_on_channel(&packet, 6, true).is_some() {
+            return TestResult::Fail("MT7925 translated or invalid MPDU reached authentication");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7925/station",
+    mt7925_native_auth_rx_with_translation_error
+);
+
+fn mt7921_native_auth_rx_with_translation_error() -> TestResult {
+    let mut packet = [0u8; 54];
+    packet[..4].copy_from_slice(&0x10000036u32.to_le_bytes());
+    packet[8..12].copy_from_slice(&(1u32 << 25).to_le_bytes());
+    packet[13] = 6;
+    packet[24] = 0xb0;
+    packet[50] = 2;
+    if scan::rx_on_channel(&packet, 6, false) != Some(&packet[24..]) {
+        return TestResult::Fail("native MT7921 authentication reply was discarded");
+    }
+    for invalid in [1u32 << 13, 1 << 23, 1 << 24] {
+        packet[8..12].copy_from_slice(&((1 << 25) | invalid).to_le_bytes());
+        if scan::rx_on_channel(&packet, 6, false).is_some() {
+            return TestResult::Fail("MT7921 translated or invalid MPDU reached authentication");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/station",
+    mt7921_native_auth_rx_with_translation_error
+);
+
+fn mt7925_station_tx_and_release_use_connac3_layout() -> TestResult {
+    use crate::mt7921::{
+        association::LegacyRate,
+        packet_tx, txrx,
+        vif_slots::{Link, Vif},
+    };
+    let mut auth = [0; 30];
+    auth[0] = 0xb0;
+    auth[4] = 2;
+    let Ok(mut txd) =
+        packet_tx::management_on(Vif::HOME, true, &auth, 0x1000, 7, 1, LegacyRate::SIX_MBPS)
+    else {
+        return TestResult::Fail("MT7925 authentication descriptor");
+    };
+    let word = |bytes: &[u8], index: usize| {
+        u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap())
+    };
+    if word(&txd, 1) != 0x800c8001
+        || word(&txd, 6) != (15 << 16 | 0x1c)
+        || word(&txd, 7) != 0
+        || txd[32..34] != 0x8007u16.to_le_bytes()
+    {
+        return TestResult::Fail("MT7925 header format, basic rate or TXP token");
+    }
+    for band in [1, 0xff, 0] {
+        packet_tx::connac3_set_band(&mut txd, band);
+        if word(&txd, 1) != (0x800c8001 | (u32::from(band & 3) << 12)) {
+            return TestResult::Fail("MT7925 TXD1 must follow the vif's granted radio");
+        }
+    }
+    let mut eth = [0; 64];
+    eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    let Ok(data) =
+        packet_tx::connac3_station_data(Link::HOME, &eth, 0x2000, 8, true, Some(3), false, false)
+    else {
+        return TestResult::Fail("MT7925 Ethernet descriptor");
+    };
+    if word(&data, 1) != (3 << 21 | 1 << 20 | 1)
+        || word(&data, 3) & 2 == 0
+        || word(&data, 6) != 0x1c
+    {
+        return TestResult::Fail("MT7925 Ethernet QoS, key or MSDU descriptor");
+    }
+    let mut bytes = [0; 20];
+    bytes[..4]
+        .copy_from_slice(&((txrx::RXD0_PKT_TYPE_TXRX_NOTIFY << 27) | (2 << 16) | 20).to_le_bytes());
+    bytes[6] = 4;
+    bytes[11] = 0x80;
+    bytes[15] = 0x40;
+    bytes[16..].copy_from_slice(&(7u32 | (8 << 15)).to_le_bytes());
+    let Ok(tokens) = packet_tx::connac3_releases(&bytes) else {
+        return TestResult::Fail("MT7925 TX-free v4");
+    };
+    if tokens.len() != 2
+        || tokens[0].token != 7
+        || tokens[1].token != 8
+        || packet_tx::connac3_releases(&bytes[..19]).is_ok()
+    {
+        return TestResult::Fail("MT7925 packed token retirement");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7925/station",
+    mt7925_station_tx_and_release_use_connac3_layout
 );
 
 fn mt76_native_eapol_txd_sets_data_type_in_both_hardware_fields() -> TestResult {
@@ -4173,6 +4566,108 @@ kernel_test_in!(
     mt76_unregistered_boot_failure_can_recover_before_mac_discovery
 );
 
+/// mt7925e_mcu_init / mt7925e_mac_reset: with the rings enabled, the HIF
+/// goes to firmware (mt792xe_mcu_fw_pmctrl) and back
+/// (__mt792xe_mcu_drv_pmctrl) before mt7925_run_firmware's patch
+/// semaphore; CONNAC2 keeps mt7921e_driver_own alone. Either half that
+/// never syncs ends the boot before any MCU command.
+fn mt7925_boot_cycles_hif_ownership_before_patch_semaphore() -> TestResult {
+    let mut session = Session::new(Model::new(), firmware(32));
+    if run(session.run()).is_err() || !session.backend.pm.trace.is_empty() {
+        return TestResult::Fail("CONNAC2 boot handed the HIF to firmware");
+    }
+    let mut session = Session::new(Model::new(), firmware(32));
+    session.firmware.connac3 = true;
+    if run(session.run()).is_err()
+        || session.backend.pm.trace != ["fw-own"]
+        || session.backend.pm.firmware_owned
+        || !session
+            .backend
+            .frames
+            .first()
+            .is_some_and(|(scatter, frame)| !scatter && frame[36] == 0x10)
+    {
+        return TestResult::Fail("MT7925 boot skipped the firmware-own/driver-own cycle");
+    }
+    for (firmware_stall, stage) in [(true, Stage::FirmwareOwn), (false, Stage::DriverOwn)] {
+        let mut model = Model::new();
+        model.pm.firmware_own_stall = firmware_stall;
+        model.pm.driver_own_stall = !firmware_stall;
+        let mut session = Session::new(model, firmware(32));
+        session.firmware.connac3 = true;
+        if run(session.run()) != Err(Error::Timeout)
+            || session.state
+                != (State::Failed {
+                    stage,
+                    error: Error::Timeout,
+                })
+            || !session.backend.frames.is_empty()
+            || session.backend.pm.trace.len() != if firmware_stall { 10 } else { 1 }
+        {
+            return TestResult::Fail("unsynced HIF ownership reached the patch semaphore");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/recovery",
+    mt7925_boot_cycles_hif_ownership_before_patch_semaphore
+);
+
+/// mt7925_mac_reset_work: up to ten mt792x_dev_reset passes, stopping at the
+/// first success; all ten failing is "chip reset failed", not an endless
+/// loop. An error no reset cures stops after one pass.
+fn mt76_reset_retries_bounded_like_mac_reset_work() -> TestResult {
+    use super::recovery::RESET_ATTEMPTS;
+    let resets = |session: &NativeSession, start: usize| {
+        session.backend.recovery_trace[start..]
+            .iter()
+            .filter(|(label, _)| *label == "assert")
+            .count()
+    };
+    let mut session = secure_model();
+    let State::Associated { info, .. } = session.state else {
+        unreachable!()
+    };
+    let mac = info.capabilities.mac;
+    session.backend.failed_resets = Some(RESET_ATTEMPTS - 1);
+    let start = session.backend.recovery_trace.len();
+    if run(session.recover(mac)).is_err()
+        || resets(&session, start) != RESET_ATTEMPTS
+        || !matches!(session.state, State::RadioReady(_))
+    {
+        return TestResult::Fail("a reset that succeeds on its last pass was abandoned");
+    }
+    let mut session = secure_model();
+    session.backend.reset_stall = true;
+    let start = session.backend.recovery_trace.len();
+    if run(session.recover(mac)) != Err(Error::Timeout)
+        || resets(&session, start) != RESET_ATTEMPTS
+        || session.state
+            != (State::Failed {
+                stage: Stage::RecoveryReady,
+                error: Error::Timeout,
+            })
+        || session.backend.recovery_trace[start..]
+            .iter()
+            .any(|(label, _)| matches!(*label, "recycle" | "initialize"))
+    {
+        return TestResult::Fail("a failing reset was not bounded at ten passes");
+    }
+    let mut session = secure_model();
+    let start = session.backend.recovery_trace.len();
+    if run(session.recover([2, 0, 0, 0, 0, 99])) != Err(Error::InvalidIdentity)
+        || resets(&session, start) != 1
+    {
+        return TestResult::Fail("a changed radio identity was reset again");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/recovery",
+    mt76_reset_retries_bounded_like_mac_reset_work
+);
+
 fn mt76_dual_band_scan_encodes_extension_and_rejects_6ghz_aliases() -> TestResult {
     let channels = crate::mt7921::channel::channels(3);
     let body = scan::scan_request(1, &channels).unwrap();
@@ -4275,8 +4770,9 @@ fn mt76_native_rx_binds_channel_before_eapol_and_replay() -> TestResult {
         let pdu = narf_wireless::eapol::KeyFrame::empty(16).into_eapol();
         let mut eapol = descriptor(&ap_eapol_frame(own, peer, &pdu));
         eapol[12..16].copy_from_slice(&((u32::from(channel) << 8) | 1 << 16).to_le_bytes());
-        if join::peer_eapol(&eapol, own, peer, channel) != Some(pdu.as_slice())
-            || join::peer_eapol(&eapol, own, peer, if channel == 6 { 36 } else { 6 }).is_some()
+        if join::peer_eapol(&eapol, own, peer, channel, false) != Some(pdu.as_slice())
+            || join::peer_eapol(&eapol, own, peer, if channel == 6 { 36 } else { 6 }, false)
+                .is_some()
         {
             return TestResult::Fail("EAPOL channel binding");
         }
@@ -4512,8 +5008,23 @@ fn boot_keys_wait_for_a_contended_owner_without_spinning() -> TestResult {
     }
     let spun = driver.polls.get();
     drop(held);
+    // The async owner is runnable but hasn't polled again. A synchronous
+    // network drain must not replace its timer / IRQ waker with a noop,
+    // and a second control task must park until the first releases its role.
+    let mut noop = Context::from_waker(core::task::Waker::noop());
+    if poll_boot_keys(&mut noop).is_ready() {
+        return TestResult::Fail("packet drain overtook the parked async owner");
+    }
+    let second = Woken::new();
+    let mut other = pin!(finish_boot_keys());
+    if second.run_for(other.as_mut(), 10).is_some() {
+        return TestResult::Fail("two async callers drove one retained operation");
+    }
     if driver.run_for(finish.as_mut(), 10) != Some(Ok(())) {
         return TestResult::Fail("release of the owner lock did not resume the wait");
+    }
+    if second.run_for(other.as_mut(), 10) != Some(Ok(())) {
+        return TestResult::Fail("second control task missed poller release");
     }
     if spun > 2 {
         return TestResult::Fail("contended owner lock was re-polled every round");
@@ -4523,4 +5034,73 @@ fn boot_keys_wait_for_a_contended_owner_without_spinning() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/mt7921/transport/pace",
     boot_keys_wait_for_a_contended_owner_without_spinning
+);
+
+/// `mt7925_mcu_connection_loss_iter` / `mt7921_mcu_connection_loss_iter`
+/// read only the event header's `bss_idx`: a monitored station BSS gets
+/// `ieee80211_connection_loss` whatever the reason TLV holds, so a short
+/// or odd TLV is still a loss. Another BSS, or a header with no index, is
+/// consumed without one; any other event is left to its receiver.
+fn mt76_beacon_loss_event_ends_a_monitored_link_whatever_its_tlv() -> TestResult {
+    let event = |modern: bool, body: &[u8]| {
+        let mut frame = vec![0u8; 36];
+        frame[28] = if modern { 0x0c } else { 0x13 };
+        frame[30] = if modern { 4 } else { 0 };
+        frame.extend_from_slice(body);
+        frame
+    };
+    let mut monitor = super::beacon::Monitor::default();
+    monitor.set(0, true);
+    for (modern, body) in [
+        (true, &[0, 0, 0, 0, 0, 0, 8, 0, 3, 0, 0, 0][..]),
+        (true, &[0, 0, 0, 0, 1, 0][..]),
+        (true, &[0][..]),
+        (false, &[0, 1, 0, 0][..]),
+        (false, &[0][..]),
+    ] {
+        if !monitor.event(modern, &event(modern, body)) || !monitor.take_loss(0) {
+            return TestResult::Fail("a monitored BSS's beacon-loss event was not a loss");
+        }
+    }
+    for body in [&[1, 0, 0, 0][..], &[][..], &[9][..]] {
+        if !monitor.event(true, &event(true, body)) || monitor.take_loss(0) || monitor.take_loss(1)
+        {
+            return TestResult::Fail("an unmonitored or index-less event was a loss");
+        }
+    }
+    if monitor.event(true, &event(false, &[0, 1, 0, 0])) || monitor.take_loss(0) {
+        return TestResult::Fail("a CONNAC2 event was taken as a UNI beacon loss");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/transport",
+    mt76_beacon_loss_event_ends_a_monitored_link_whatever_its_tlv
+);
+
+/// The home station's link loss is recorded where the disconnect report
+/// reads it without the owner lock: the AP's reason and origin survive an
+/// owner held elsewhere, are taken once, and a new association clears them.
+fn mt76_boot_link_loss_survives_a_held_owner() -> TestResult {
+    let loss = LinkLoss {
+        reason: 7,
+        from_ap: true,
+    };
+    record_boot_link_loss(Some(loss));
+    let held = BOOT_OWNER.try_lock();
+    let reported = boot_link_loss();
+    drop(held);
+    if reported != Some(loss) || boot_link_loss().is_some() {
+        return TestResult::Fail("recorded AP reason lost under a held owner, or reported twice");
+    }
+    record_boot_link_loss(Some(loss));
+    record_boot_link_loss(None);
+    if boot_link_loss().is_some() {
+        return TestResult::Fail("a new association kept the previous link's loss");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/transport",
+    mt76_boot_link_loss_survives_a_held_owner
 );

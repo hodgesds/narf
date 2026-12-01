@@ -193,6 +193,52 @@ kernel_test_in!(
     mt76_wmm_parameter_validation_and_native_edca_wire_values
 );
 
+/// MT7925 `MCU_UNI_CMD(EDCA_UPDATE)` (`mt7925_mcu_set_tx`): `mt7925_conf_tx`
+/// files mac80211's queue under `queue_params[mq_to_aci[queue]]` and
+/// `set_tx` sends `e->queue = ac` with `queue_params[ac]`, so firmware
+/// queue N is ACI N: queue 0 carries BE, 3 carries VO. CW fields are
+/// `fls(cw)` exponents. The CONNAC2 CE row order stays BE/BK/VI/VO.
+#[inline(never)]
+fn mt76_wmm_mt7925_edca_queue_index_is_the_access_category() -> TestResult {
+    let parameters = Parameters::parse(&PARAMETERS).unwrap().unwrap();
+    let row = |queue: u8, cw_min: u8, cw_max: u8, txop: u16, aifs: u8| {
+        let mut row = [0u8; 12];
+        row[2] = 12;
+        row[4] = queue;
+        row[5] = 0x0f;
+        row[6] = cw_min;
+        row[7] = cw_max;
+        row[8..10].copy_from_slice(&txop.to_le_bytes());
+        row[10] = aifs;
+        row
+    };
+    let mut expected = [0u8; 52];
+    expected[0] = 3;
+    for (index, record) in [
+        row(0, 4, 10, 0, 3), // BE: CW 15/1023, AIFSN 3
+        row(1, 4, 10, 0, 7), // BK: CW 15/1023, AIFSN 7
+        row(2, 3, 4, 94, 2), // VI: CW 7/15, TXOP 94
+        row(3, 2, 3, 47, 2), // VO: CW 3/7, TXOP 47
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        expected[4 + index * 12..16 + index * 12].copy_from_slice(&record);
+    }
+    if parameters.encode_uni(3) != expected {
+        return TestResult::Fail("MT7925 EDCA queue index is not the WMM ACI");
+    }
+    // The CONNAC2 command keeps its own order (BE row first).
+    if parameters.edca()[..10] != [15, 0, 255, 3, 0, 0, 3, 0, 0, 0] {
+        return TestResult::Fail("CONNAC2 EDCA row order changed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/wmm",
+    mt76_wmm_mt7925_edca_queue_index_is_the_access_category
+);
+
 fn mt76_wmm_negotiated_open_and_wpa2_program_edca_before_qos_peer() -> TestResult {
     for wpa2 in [false, true] {
         let (mut session, bss) = prepared(true, wpa2);
@@ -797,6 +843,77 @@ fn mt76_wmm_rekey_reply_cannot_restore_authority_after_policy_loss() -> TestResu
 kernel_test_in!(
     "drivers/wireless/mt7921/wmm",
     mt76_wmm_rekey_reply_cannot_restore_authority_after_policy_loss
+);
+
+/// mac80211 `ieee80211_tx_h_select_key` takes the PTK for every frame to
+/// the AP once it is installed, EAPOL included: the initial 4-way
+/// handshake's 2/4 and 4/4 go out in the clear (no PTK yet), a rekey's 2/4
+/// with the Protected bit (MT_TXD3_PROTECT_FRAME, hardware CCMP under the
+/// old PTK). The TXD of a protected unicast data frame sets PROTECT_FRAME;
+/// a group one is refused.
+fn mt76_eapol_after_the_ptk_is_installed_is_protected() -> TestResult {
+    let (mut session, bss) = prepared(true, true);
+    if run(session.associate_station(&bss, b"narf", security(true), test_permission(), &[]))
+        != Ok(42)
+    {
+        return TestResult::Fail("EAPOL protection fixture join");
+    }
+    if session.backend.eapol_protection.len() < 2
+        || session.backend.eapol_protection.iter().any(|&p| p)
+    {
+        return TestResult::Fail("initial 4-way handshake EAPOL was protected");
+    }
+    session.backend.access_point = None;
+    let mut m1 = narf_wireless::eapol::KeyFrame::empty(16);
+    m1.key_information = 2 | (1 << 3) | (1 << 7);
+    m1.key_length = 16;
+    m1.replay_counter = 7;
+    m1.key_nonce = [0x56; 32];
+    session
+        .backend
+        .packets
+        .push_back(descriptor(&ap_eapol_frame(OWN, AP, &m1.into_eapol())));
+    if session.receive_ethernet() != Ok(None) || !session.keys_pending() {
+        return TestResult::Fail("rekey M1 was not retained");
+    }
+    let sent = session.backend.eapol_protection.len();
+    let before = session.backend.frames.len();
+    if run(session.service_keys()).is_err()
+        || session.backend.eapol_protection.len() != sent + 1
+        || session.backend.eapol_protection.last() != Some(&true)
+        || !session.backend.frames[before..]
+            .iter()
+            .any(|(_, frame)| extract_eapol(frame).is_some())
+    {
+        return TestResult::Fail("rekey 2/4 was not sent under the installed PTK");
+    }
+    let mut frame = wrap_eapol_frame(OWN, AP, &[2, 3, 0, 0]);
+    frame[1] |= 0x40;
+    let protected = crate::mt7921::packet_tx::management(
+        &frame,
+        0x1000,
+        1,
+        1,
+        crate::mt7921::association::LegacyRate::ONE_MBPS,
+    );
+    frame[4] |= 1;
+    if !protected.is_ok_and(|txd| txd[12] & 2 != 0)
+        || crate::mt7921::packet_tx::management(
+            &frame,
+            0x1000,
+            1,
+            1,
+            crate::mt7921::association::LegacyRate::ONE_MBPS,
+        )
+        .is_ok()
+    {
+        return TestResult::Fail("protected EAPOL TXD lacks PROTECT_FRAME or group was admitted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/wmm",
+    mt76_eapol_after_the_ptk_is_installed_is_protected
 );
 
 fn mt76_wmm_teardown_retires_host_grant_before_cancelled_or_uncertain_cleanup() -> TestResult {

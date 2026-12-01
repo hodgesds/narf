@@ -80,6 +80,10 @@ prevent:
 
 ## 3. Design principles
 
+The registry verifies firmware from the staged initramfs at `Stage::Fs`
+before PCI probes run at `Stage::Device`. Firmware on the mounted root
+becomes available at `Stage::Late`.
+
 Registry payloads prefer a contiguous coherent allocation and fall back to
 `narf_memory::vmalloc::valloc`, which maps individual physical pages into a
 contiguous kernel virtual range. Thus a WCN6855 AMSS or board database larger
@@ -293,7 +297,7 @@ The model mirrors Linux (`linux/drivers/base/firmware_loader/main.c`
    higher-priority sources.
 
 2. **initramfs** (mid-low priority, `BlobSource::Initramfs`).
-   `firmware-scan-initramfs` at `Stage::Late` scans the
+   `firmware-scan-initramfs` at `Stage::Fs` scans the
    multiboot2 initramfs CPIO for `firmware/*` entries. By
    default the initramfs carries **no firmware** (so Limine can
    allocate it as a multiboot2 module without running out of
@@ -513,7 +517,7 @@ Stage-6 lands `firmware/` in three steps:
    (3 PRs, one per driver.)
 
 3. **Linux hybrid model + hot-install paths** — `firmware-scan-
-   initramfs` walks the (now-minimal) initramfs at `Stage::Late`;
+   initramfs` walks the (now-minimal) initramfs at `Stage::Fs`;
    `firmware-scan-rootfs` walks `/lib/firmware/` on the root
    partition after `root-mount-auto`; `sys_firmware_install` ships
    for runtime updates. `cargo narf build image --initramfs-firmware` splits

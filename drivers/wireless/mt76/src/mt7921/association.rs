@@ -24,15 +24,25 @@ impl LegacyRate {
     pub(crate) const ONE_MBPS: Self = Self(0);
     pub(crate) const SIX_MBPS: Self = Self(75);
 
+    pub(super) const MT7925_TABLE_BASE: u8 = 11;
+    pub(super) const HARDWARE: [u16; 12] = [0, 1, 2, 3, 75, 79, 74, 78, 73, 77, 72, 76];
     fn lowest(basic: u16) -> Self {
-        const HARDWARE: [u16; 12] = [0, 1, 2, 3, 75, 79, 74, 78, 73, 77, 72, 76];
         // CCK precedes OFDM in the bitmap: 11Mbps has a lower bit than
         // 6Mbps. Select the lowest actual rate, not the lowest set bit.
         let index = (0..RATES.len())
             .filter(|index| basic & (1 << index) != 0)
             .min_by_key(|index| RATES[*index])
             .expect("shared plan has a nonempty validated basic-rate set");
-        Self(HARDWARE[index])
+        Self(Self::HARDWARE[index])
+    }
+
+    /// mt7925_get_rates_table indexes mt76_rates from MT792x_BASIC_RATES_TBL.
+    pub(crate) fn table_index(self) -> u8 {
+        Self::MT7925_TABLE_BASE
+            + Self::HARDWARE
+                .iter()
+                .position(|&rate| rate == self.0)
+                .expect("validated legacy rate") as u8
     }
 
     pub(crate) fn hardware(self) -> u16 {
@@ -1694,6 +1704,13 @@ pub(crate) fn bss_record_on(link: Link, bss: &ScanBss, connected: bool) -> Resul
     out[18..24].copy_from_slice(&bss.bssid);
     out[24..26].copy_from_slice(&u16::from(link.bmc()).to_le_bytes());
     out[26..28].copy_from_slice(&bss.beacon_interval.to_le_bytes());
+    if connected {
+        out[28] = super::firmware_transport::beacon::Timing::from_ies(
+            bss.beacon_interval,
+            &bss.information_elements,
+        )
+        .dtim;
+    }
     let five = six || super::channel::band(bss.channel) == Some(super::channel::Band::Ghz5);
     out[29] = if five { 1 } else { 6 }; // PHY_MODE_A / PHY_MODE_B | PHY_MODE_G.
     out[30..32].copy_from_slice(&u16::from(link.bmc()).to_le_bytes());
@@ -1728,6 +1745,7 @@ pub(crate) fn bss_record_uni_on(
     link: Link,
     bss: &ScanBss,
     connected: bool,
+    qos: bool,
     sec: crate::mt7925::mcu::UniBssSec,
     mld: crate::mt7925::mcu::UniBssMld,
     he: Option<crate::mt7925::mcu::UniBssHe>,
@@ -1753,14 +1771,24 @@ pub(crate) fn bss_record_uni_on(
         conn_type: mcu::CONN_TYPE_INFRA_STA,
         omac_idx: link.omac(),
         hw_bss_idx: link.bss(),
-        band_idx: 0,
+        band_idx: super::regs::MT7925_BAND_AUTO,
         wmm_idx: link.wmm(),
         bssid: bss.bssid,
         bmc_tx_wlan_idx: u16::from(link.bmc()),
         bcn_interval: bss.beacon_interval,
-        dtim_period: 0,
+        dtim_period: if connected {
+            super::firmware_transport::beacon::Timing::from_ies(
+                bss.beacon_interval,
+                &bss.information_elements,
+            )
+            .dtim
+        } else {
+            0
+        },
         phymode: if five { 1 } else { 6 },
-        sta_idx: u16::from(link.bmc()),
+        // mt7925_mcu_add_bss_info_sta receives separate WCIDs for the
+        // interface's broadcast traffic and its unicast AP peer.
+        sta_idx: u16::from(link.peer()),
         nonht_basic_phy: if five { 8 } else { 3 },
         phymode_ext: if six {
             super::six_ghz::PHY_MODE_AX_6G
@@ -1775,8 +1803,13 @@ pub(crate) fn bss_record_uni_on(
             mcu::BSS_BASIC_RATE_2G
         },
         short_preamble: !five,
-        fixed_rate_idx: 0,
-        qos: true,
+        fixed_rate_idx: if five {
+            LegacyRate::SIX_MBPS
+        } else {
+            LegacyRate::ONE_MBPS
+        }
+        .table_index(),
+        qos,
         mld,
         slot_time,
         he,
@@ -2496,13 +2529,16 @@ impl TxPermission {
     /// Keep it across single-stream peers, rejoin and scan so an earlier native
     /// two-path configuration can never observe a temporarily raised ceiling.
     /// This is not a measured gain or a replacement for EFUSE/firmware CLC.
-    pub(crate) fn rate_limits_for_paths(self, paths: u8) -> Option<Vec<u8>> {
+    pub(super) fn rate_ceiling_for_paths(self, paths: u8) -> Option<i8> {
         let delta = match paths {
             1 => 0,
             2 => 6,
             _ => return None,
         };
-        let limit = i8::try_from(i16::from(self.power_dbm) * 2 - delta).ok()?;
+        i8::try_from(i16::from(self.power_dbm) * 2 - delta).ok()
+    }
+    pub(crate) fn rate_limits_for_paths(self, paths: u8) -> Option<Vec<u8>> {
+        let limit = self.rate_ceiling_for_paths(paths)?;
         let mut bytes = self.rate_limits();
         for row in bytes[44..].chunks_exact_mut(162) {
             row[1..].fill(limit as u8);

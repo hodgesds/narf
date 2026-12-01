@@ -183,8 +183,8 @@ images). When present, the region's `start` is 4-KiB-aligned and
    the boot-time arena; per-archive entry vectors are heap-
    allocated.
 
-Consumers register at `Stage::Late` (or later) and rely on
-`staged_initramfs()` returning `Some(&'static Initramfs)`.
+Firmware discovery reads the staged archive at `Stage::Fs`, before device
+probe. The VFS mount and other late consumers use the same archive.
 
 ## 5. Public API surface
 
@@ -329,7 +329,7 @@ each independently shippable:
 
 After Stage-5: `narf-firmware::scan_initramfs(fs, &auth)` is
 unchanged — the FS parameter is still `&Initramfs`, just from a
-new crate. The `Stage::Late` `firmware-scan-initramfs` initcall
+new crate. The `Stage::Fs` `firmware-scan-initramfs` initcall
 swaps its source from `narf_firmware::staged_initramfs()` to
 `narf_initramfs::staged()`.
 

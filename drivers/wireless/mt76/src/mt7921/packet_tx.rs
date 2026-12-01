@@ -14,10 +14,35 @@ const PACKET_ID_NO_SKB: u32 = 1;
 pub(super) const PIPELINE: usize = 8;
 pub(super) const RING_SLOTS: usize = 16;
 
+/// mt7925_mac_write_txwi sets TXD1_TGID from the vif's DBDC band.
+pub(super) fn connac3_set_band(header: &mut [u8; HEADER], band: u8) {
+    header[5] = (header[5] & !0x30) | ((band & 3) << 4);
+}
+
 /// Encode an unencrypted native frame at the selected AP basic rate.
 /// Publication remains private to the hardware backend until association
 /// supplies verified channel/power permission. This is not an injection API.
 pub(super) fn management(
+    frame: &[u8],
+    payload: u64,
+    token: u16,
+    wcid: u16,
+    rate: crate::mt7921::association::LegacyRate,
+) -> Result<[u8; HEADER], Error> {
+    management_on(
+        super::vif_slots::Vif::HOME,
+        false,
+        frame,
+        payload,
+        token,
+        wcid,
+        rate,
+    )
+}
+
+pub(super) fn management_on(
+    vif: super::vif_slots::Vif,
+    modern: bool,
     frame: &[u8],
     payload: u64,
     token: u16,
@@ -41,12 +66,15 @@ pub(super) fn management(
     }
     let subtype = u32::from((fc >> 4) & 15);
     let multicast = frame[4] & 1 != 0;
-    // A unicast management frame with the Protected bit is a PMF robust
-    // frame for the installed PTK: mt76_connac2_mac_write_txwi sets
+    // A unicast frame with the Protected bit takes the peer WCID's installed
+    // PTK: mt76_connac2_mac_write_txwi / mt7925_mac_write_txwi set
     // MT_TXD3_PROTECT_FRAME (bit 1) whenever mac80211 selected a hardware
-    // key. Native data here (EAPOL) is never pre-protected.
+    // key (`ieee80211_tx_h_select_key`), and with no GENERATE_IV key flag
+    // the hardware inserts the CCMP header and MIC. That is a PMF robust
+    // management frame, or EAPOL sent once the PTK is installed. A group
+    // frame never names a pairwise key.
     let protected = fc & 0x4000 != 0;
-    if protected && (multicast || !is_mgmt) {
+    if protected && multicast {
         return Err(Error::Bounds);
     }
     // mt76_connac2_mac_write_txwi_80211: ADDBA needs its target
@@ -60,22 +88,47 @@ pub(super) fn management(
     if tid >= 8 {
         return Err(Error::Bounds);
     }
-    let words = [
-        (frame.len() as u32 + 32) | (0x10 << 25), // CT, LMAC ALTX0.
-        (1 << 31) | (u32::from(tid) << 20) | (2 << 16) | (12 << 11) | u32::from(wcid),
-        // Linux sets HTC_VLD whenever FIX_RATE is selected, including raw
-        // management/EAPOL frames without an HT-Control field.
-        (1 << 31)
-            | (1 << 13)
-            | (u32::from(multicast) << 10)
-            | subtype
-            | if is_data { 2 << 4 } else { 0 },
-        (1 << 28) | (15 << 11) | (u32::from(protected) << 1) | u32::from(multicast),
-        0,
-        (if multicast { 0 } else { PACKET_ID_NO_SKB }) | if add_ba { 1 << 14 } else { 0 },
-        4 | (u32::from(rate.hardware()) << 16),
-        (if is_data { 2 << 20 } else { 0 }) | (subtype << 16),
-    ];
+    // mt7925_mac_write_txwi_80211: CONNAC3 uses a rate-table index,
+    // different TXD1 header fields, and a single-link MSDU count in TXD6.
+    let words = if modern {
+        let kind = if add_ba { 2 } else { 0 };
+        [
+            (frame.len() as u32 + 32) | (0x10 << 25),
+            (1 << 31)
+                | (u32::from(vif.omac()) << 25)
+                | (kind << 21)
+                | (12 << 16)
+                | (2 << 14)
+                | u32::from(wcid),
+            subtype | if is_data { 2 << 4 } else { 0 },
+            (1 << 28)
+                | (15 << 11)
+                | (u32::from(multicast) << 4)
+                | (u32::from(protected) << 1)
+                | u32::from(multicast),
+            0,
+            if multicast { 0 } else { PACKET_ID_NO_SKB },
+            (u32::from(rate.table_index()) << 16) | (1 << 4) | (1 << 3) | (1 << 2),
+            0,
+        ]
+    } else {
+        [
+            (frame.len() as u32 + 32) | (0x10 << 25), // CT, LMAC ALTX0.
+            (1 << 31) | (u32::from(tid) << 20) | (2 << 16) | (12 << 11) | u32::from(wcid),
+            // Linux sets HTC_VLD whenever FIX_RATE is selected, including raw
+            // management/EAPOL frames without an HT-Control field.
+            (1 << 31)
+                | (1 << 13)
+                | (u32::from(multicast) << 10)
+                | subtype
+                | if is_data { 2 << 4 } else { 0 },
+            (1 << 28) | (15 << 11) | (u32::from(protected) << 1) | u32::from(multicast),
+            0,
+            (if multicast { 0 } else { PACKET_ID_NO_SKB }) | if add_ba { 1 << 14 } else { 0 },
+            4 | (u32::from(rate.hardware()) << 16),
+            (if is_data { 2 << 20 } else { 0 }) | (subtype << 16),
+        ]
+    };
     let mut bytes = [0; HEADER];
     for (i, word) in words.iter().enumerate() {
         bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
@@ -83,6 +136,9 @@ pub(super) fn management(
     bytes[32..34].copy_from_slice(&(token | 0x8000).to_le_bytes());
     bytes[40..44].copy_from_slice(&(payload as u32).to_le_bytes());
     bytes[44..46].copy_from_slice(&((frame.len() as u16) | 0x8000).to_le_bytes());
+    if !modern {
+        on_vif(&mut bytes, vif)?;
+    }
     Ok(bytes)
 }
 
@@ -214,6 +270,52 @@ fn ethernet_txd(
     protected: bool,
     tid: Option<u8>,
 ) -> Result<[u8; HEADER], Error> {
+    ethernet_for(None, frame, payload, token, wcid, protected, tid)
+}
+
+/// An MT7925 data queue is selected from the same VIF and access category
+/// as MT7921. Its TXD1 header and TXD6 MSDU fields have different layouts.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn connac3_station_data(
+    link: super::vif_slots::Link,
+    frame: &[u8],
+    payload: u64,
+    token: u16,
+    protected: bool,
+    tid: Option<u8>,
+    aggregated: bool,
+    amsdu: bool,
+) -> Result<[u8; HEADER], Error> {
+    if aggregated && tid.is_none() {
+        return Err(Error::Bounds);
+    }
+    let mut bytes = ethernet_for(
+        Some(link.vif()),
+        frame,
+        payload,
+        token,
+        u16::from(link.peer()),
+        protected,
+        tid,
+    )?;
+    if aggregated {
+        bytes[15] &= !(1 << 4);
+    }
+    if amsdu {
+        bytes[12] |= 1 << 5;
+    }
+    Ok(bytes)
+}
+
+fn ethernet_for(
+    modern_vif: Option<super::vif_slots::Vif>,
+    frame: &[u8],
+    payload: u64,
+    token: u16,
+    wcid: u16,
+    protected: bool,
+    tid: Option<u8>,
+) -> Result<[u8; HEADER], Error> {
     let qos = tid.is_some();
     let tid = tid.unwrap_or(0);
     if tid >= 8 {
@@ -240,17 +342,24 @@ fn ethernet_txd(
     if ethertype < 0x0600 {
         return Err(Error::Bounds);
     }
-    let is_eth_802_3 = true;
-    let words = [
+    let subtype = if qos { 8 } else { 0 };
+    let mut words = [
         (frame.len() as u32 + 32) | (queue << 25),
-        (1 << 31) | (u32::from(tid) << 20) | (u32::from(is_eth_802_3) << 15) | u32::from(wcid),
-        (2 << 4) | if qos { 8 } else { 0 }, // DATA / QoS DATA; AP receiver is unicast.
-        (1 << 28) | (15 << 11) | (u32::from(protected) << 1), // BA_DISABLE; installed PTK only.
+        (1 << 31) | (u32::from(tid) << 20) | (1 << 15) | u32::from(wcid),
+        (2 << 4) | subtype,
+        (1 << 28) | (15 << 11) | (u32::from(protected) << 1),
         0,
         PACKET_ID_NO_SKB,
         0,
-        (2 << 20) | if qos { 8 << 16 } else { 0 },
+        (2 << 20) | (subtype << 16),
     ];
+    if let Some(vif) = modern_vif {
+        words[0] += (u32::from(vif.wmm()) * 4) << 25;
+        words[1] =
+            (u32::from(vif.omac()) << 25) | (u32::from(tid) << 21) | (1 << 20) | u32::from(wcid);
+        words[6] = (1 << 4) | (1 << 3) | (1 << 2); // MSDU count, DIS_MAT, DAS.
+        words[7] = 0;
+    }
     let mut bytes = [0; HEADER];
     for (i, word) in words.iter().enumerate() {
         bytes[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
@@ -383,6 +492,51 @@ pub(super) fn releases(bytes: &[u8]) -> Result<Vec<Completion>, Error> {
             token: ((value >> 16) & 0x7fff) as u16,
             status: ((value >> 13) & 3) as u8,
         });
+    }
+    Ok(records)
+}
+
+/// mt7925_mac_tx_free v4. Pair/header words carry no token. Each following
+/// word holds up to two 15-bit MSDU IDs, with 0x7fff marking an unused slot.
+pub(super) fn connac3_releases(bytes: &[u8]) -> Result<Vec<Completion>, Error> {
+    let head = bytes.get(..8).ok_or(Error::MalformedEvent)?;
+    let descriptor = u32::from_le_bytes(head[..4].try_into().unwrap());
+    let len = (descriptor & 0xffff) as usize;
+    let body = bytes.get(8..len).ok_or(Error::MalformedEvent)?;
+    let count = ((descriptor >> 16) & 0x3ff) as usize;
+    if super::txrx::connac3_rx_packet(descriptor) != super::txrx::RxPacket::TxFree
+        || head[6] & 15 < 4
+        || len > 4096
+        || body.len() % 4 != 0
+        || count > body.len() / 2
+    {
+        return Err(Error::MalformedEvent);
+    }
+    let mut records = Vec::with_capacity(count);
+    let mut status = 0;
+    for word in body.chunks_exact(4) {
+        if records.len() == count {
+            break;
+        }
+        let info = u32::from_le_bytes(word.try_into().unwrap());
+        if info & (1 << 31) != 0 {
+            status = 0;
+        } else if info & (1 << 30) != 0 {
+            status = ((info >> 28) & 3) as u8;
+        } else {
+            for shift in [0, 15] {
+                let token = ((info >> shift) & 0x7fff) as u16;
+                if token != 0x7fff {
+                    if records.len() == count {
+                        return Err(Error::MalformedEvent);
+                    }
+                    records.push(Completion { token, status });
+                }
+            }
+        }
+    }
+    if records.len() != count {
+        return Err(Error::MalformedEvent);
     }
     Ok(records)
 }

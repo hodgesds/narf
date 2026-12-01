@@ -379,25 +379,47 @@ pub struct Tcb {
     /// stays readable; once it is drained, reads return 0.
     pub rcv_shutdown: bool,
 
-    /// Memoized egress interface (NIC source MAC + frame-emit fn) for this
-    /// connection. The egress is a pure function of the immutable
-    /// `remote_addr` (route → iface), so we resolve `iface::for_dst` ONCE on
-    /// the first `send_data` and cache it here. Without this, every TX
-    /// segment took the global `ROUTE_TABLE` + `IFACES` locks (a per-segment
-    /// hot-path serialization across all workers + the RX forwarder's ACKs).
-    /// `None` until first resolved (and for LISTEN TCBs, which never send).
+    /// Output device selected with the IPv4 next hop at active or passive
+    /// open. IPv6 fills this on first data send. Data segments reuse the
+    /// snapshot without taking the route-table and interface-registry locks.
     pub egress: Option<CachedEgress>,
 }
 
 /// Cached per-connection egress: the chosen NIC's source MAC and its
-/// frame-emit function. Both are immutable for the life of the connection
-/// (the route to a fixed peer doesn't change), so they're resolved once and
-/// reused — keeping `ROUTE_TABLE`/`IFACES` off the per-segment TX path.
+/// frame-emit function, captured when the connection selects an interface.
 #[derive(Clone, Debug)]
 pub struct CachedEgress {
     pub name: Arc<str>,
     pub mac: [u8; 6],
     pub dev: iface::NetIfaceSnapshot,
+}
+
+impl From<iface::NetIfaceSnapshot> for CachedEgress {
+    fn from(dev: iface::NetIfaceSnapshot) -> Self {
+        Self {
+            name: Arc::from(dev.name.as_str()),
+            mac: dev.mac,
+            dev,
+        }
+    }
+}
+
+/// A route resolves to one device and one next hop on that device. Looking
+/// up the gateway as a second destination can select another Ethernet port.
+fn ipv4_tcp_route(
+    net_ns_id: u64,
+    peer: [u8; 4],
+    oif: u32,
+) -> Result<(iface::NetIfaceSnapshot, [u8; 4]), i32> {
+    let dst = crate::ipv4::Ipv4Addr(peer);
+    if oif != 0 {
+        let dev = iface::by_index_in(net_ns_id, oif).ok_or(errno::ENODEV as i32)?;
+        let route = crate::route::route_lookup_oif_in(net_ns_id, dst, &dev.name);
+        return Ok((dev, route.nexthop.0));
+    }
+    let route = crate::route::route_lookup_in(net_ns_id, dst).ok_or(errno::ENETUNREACH as i32)?;
+    let dev = iface::lookup_in(net_ns_id, &route.iface).ok_or(errno::ENETUNREACH as i32)?;
+    Ok((dev, route.nexthop.0))
 }
 
 /// The TX offload metadata for a frame emitted on `dev`: TSO (which implies L4
@@ -425,11 +447,7 @@ fn cached_egress_for_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<CachedEgress
         let t = arc.lock();
         iface_for_tcb(&t)?
     };
-    let resolved = CachedEgress {
-        name: Arc::from(snapshot.name.as_str()),
-        mac: snapshot.mac,
-        dev: snapshot,
-    };
+    let resolved = CachedEgress::from(snapshot);
     let mut t = arc.lock();
     Some(t.egress.get_or_insert(resolved).clone())
 }
@@ -556,7 +574,6 @@ fn emit_tcb_frame_on(
             }
         };
         let tcb = arc.clone();
-        let bound = tcb.lock().oif != 0;
         let dev = dev.clone();
         let len = v.len();
         let device = dev.name.clone();
@@ -573,12 +590,7 @@ fn emit_tcb_frame_on(
             }
             None => neigh_failed(&tcb, &v),
         });
-        // A bound connection's neighbour is its device's.
-        if bound {
-            crate::tcp_stack::neigh_output_on(net_ns_id, &device, nexthop, len, cont);
-        } else {
-            crate::tcp_stack::neigh_output_in(net_ns_id, nexthop, len, cont);
-        }
+        crate::tcp_stack::neigh_output_on(net_ns_id, &device, nexthop, len, cont);
         return Ok(());
     }
     match (frame, queued) {
@@ -1986,12 +1998,24 @@ pub fn listen_in(
     local_port: u16,
     backlog: usize,
 ) -> Result<u32, ()> {
+    listen_on_in(net_ns_id, local_addr, local_port, backlog, 0)
+}
+
+/// Publish an IPv4 listener with its current SO_BINDTODEVICE selection.
+pub fn listen_on_in(
+    net_ns_id: u64,
+    local_addr: [u8; 4],
+    local_port: u16,
+    backlog: usize,
+    oif: u32,
+) -> Result<u32, ()> {
     let id = fresh_tcb_id();
     // `net.core.somaxconn` caps the backlog, as `__sys_listen_socket` does
     // before handing it to the protocol. The AF_INET path in `narf-userspace`
     // routes its listen here too, so this is the one place it has to happen.
     let backlog = narf_lib::sysctl::ipv4::clamp_backlog(backlog);
-    let tcb = Tcb::new_listener(id, local_addr, local_port, backlog).with_net_ns(net_ns_id);
+    let mut tcb = Tcb::new_listener(id, local_addr, local_port, backlog).with_net_ns(net_ns_id);
+    tcb.oif = oif;
     let (id, _arc) = install_tcb(tcb);
     Ok(id)
 }
@@ -2113,60 +2137,8 @@ pub fn connect_start_in(
     remote_port: u16,
     options: ConnectOptions,
 ) -> Result<u32, i32> {
-    // `ip_route_connect(.., sk->sk_bound_dev_if, ..)`: a bound socket's
-    // device is its output device.
-    let iface = if options.oif != 0 {
-        iface::snapshot_all_in(net_ns_id)
-            .into_iter()
-            .find(|i| iface::ifindex_of(&i.name) == Some(options.oif))
-            .ok_or(errno::ENODEV as i32)?
-    } else {
-        iface::for_dst_in(net_ns_id, remote_addr).ok_or(errno::ENETUNREACH as i32)?
-    };
-    // Resolve the ROUTE's next hop, not the interface's `gateway` field.
-    //
-    // Linux picks it in `ip_neigh_for_gw` (include/net/route.h): the route's
-    // gateway when it has one, otherwise the destination itself —
-    // `rt_nexthop()` is the same rule. `RouteResult::nexthop` already encodes
-    // it, and `ip_forward.rs` already uses it.
-    //
-    // Resolving `iface.gateway` is wrong in both directions. An on-link peer
-    // must be ARPed directly, so a directly reachable destination is
-    // unreachable whenever the interface's gateway is unset or unresolvable;
-    // and a per-route gateway is ignored in favour of a per-interface field
-    // that no route need agree with. Because it fails before the SYN is built,
-    // it presents as "no SYN emitted" with the routing table and the peer's
-    // ARP entry both perfectly correct — which is how it survived a test that
-    // was fixed by giving the interface the gateway it expected instead.
-    // `tcp_v4_connect` -> `ip_route_connect`: no route is -ENETUNREACH
-    // before any packet is built. Falling back to the destination itself
-    // ARPed an off-link address on the local segment, which nothing answers,
-    // so a connect made while NetworkManager was between default routes
-    // failed only after six ARP retries (curl: "Failed to connect ... after
-    // 6060 ms") instead of at once.
-    let nexthop = if options.oif != 0 {
-        // `flowi4_oif`: only that device's routes, else on-link there.
-        crate::route::route_lookup_oif_in(
-            net_ns_id,
-            crate::ipv4::Ipv4Addr(remote_addr),
-            &iface.name,
-        )
-        .nexthop
-        .0
-    } else {
-        crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(remote_addr))
-            .map(|r| r.nexthop.0)
-            .ok_or(errno::ENETUNREACH as i32)?
-    };
-    // `tcp_v4_connect` does not wait for the neighbour: an unresolved next
-    // hop leaves the MAC zero, and the SYN queues on it in `emit_tcb_frame`.
-    // Resolution failing reaches the socket as EHOSTUNREACH (`tcp_v4_err`).
-    let mac = if options.oif != 0 {
-        crate::arp_cache::lookup(&iface.name, nexthop)
-    } else {
-        crate::tcp_stack::arp_cached_in(net_ns_id, nexthop)
-    }
-    .unwrap_or([0u8; 6]);
+    let (iface, nexthop) = ipv4_tcp_route(net_ns_id, remote_addr, options.oif)?;
+    let mac = crate::arp_cache::lookup(&iface.name, nexthop).unwrap_or([0; 6]);
     // A bound source address is kept (`inet->inet_saddr`).
     let local_addr = options
         .local_addr
@@ -2208,6 +2180,7 @@ pub fn connect_start_in(
         .with_net_ns(net_ns_id);
         tcb.nexthop = nexthop;
         tcb.oif = options.oif;
+        tcb.egress = Some(iface.into());
         tcb.state = TcpState::SynSent;
         tcb.syn_retries = options.syn_retries.clamp(1, 127);
         install_tcb(tcb)
@@ -3181,12 +3154,13 @@ fn build_frame6(
 }
 
 fn iface_for_tcb(t: &Tcb) -> Option<crate::iface::NetIfaceSnapshot> {
-    if !t.is_ipv6 && t.oif != 0 {
-        return iface::snapshot_all_in(t.net_ns_id)
-            .into_iter()
-            .find(|i| iface::ifindex_of(&i.name) == Some(t.oif));
-    }
     if !t.is_ipv6 {
+        if let Some(egress) = &t.egress {
+            return iface::by_index_in(t.net_ns_id, egress.dev.ifindex);
+        }
+        if t.oif != 0 {
+            return iface::by_index_in(t.net_ns_id, t.oif);
+        }
         return iface::for_dst_in(t.net_ns_id, t.remote_addr);
     }
     let next_hop = crate::ipv6::route::lookup_in(t.net_ns_id, &t.remote_addr6, None);
@@ -4771,7 +4745,7 @@ pub fn handle_segment_on(net_ns_id: u64, src: [u8; 4], dst: [u8; 4], segment: &[
     }
     // No connection and no listener: the port is CLOSED.
     let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
-    send_stateless_rst(net_ns_id, src, dst, &hdr, payload_len);
+    send_stateless_rst(net_ns_id, 0, src, dst, &hdr, payload_len);
 }
 
 pub fn handle_segment6_in(net_ns_id: u64, src: [u8; 16], dst: [u8; 16], segment: &[u8]) {
@@ -4875,6 +4849,7 @@ fn send_stateless_rst6(
 /// Linux ref: `net/ipv4/tcp_ipv4.c::tcp_v4_send_reset`.
 fn send_stateless_rst(
     net_ns_id: u64,
+    oif: u32,
     src: [u8; 4],
     dst: [u8; 4],
     hdr: &TcpHeader,
@@ -4894,13 +4869,10 @@ fn send_stateless_rst(
             + (hdr.flags & FLAG_FIN != 0) as u32;
         (0, hdr.sequence.wrapping_add(seg_len), FLAG_RST | FLAG_ACK)
     };
-    let Some(iface) = iface::for_dst_in(net_ns_id, src) else {
+    let Ok((iface, nexthop)) = ipv4_tcp_route(net_ns_id, src, oif) else {
         return;
     };
-    let nexthop = crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(src))
-        .map(|r| r.nexthop.0)
-        .unwrap_or(src);
-    let Some(peer_mac) = crate::tcp_stack::arp_cached_in(net_ns_id, nexthop) else {
+    let Some(peer_mac) = crate::arp_cache::lookup(&iface.name, nexthop) else {
         return;
     };
     let mut frame = build_frame(
@@ -4938,11 +4910,14 @@ fn accept_into_listen(
     // Only a SYN drives passive open. An ACK reaching a listener belongs to
     // no connection we know (e.g. one already torn down) — reset it
     // (RFC 9293 §3.10.7.2); anything else is silently dropped.
+    let (oif, net_ns_id) = {
+        let listener = listen_arc.lock();
+        (listener.oif, listener.net_ns_id)
+    };
     if hdr.flags & FLAG_SYN == 0 {
         if hdr.flags & FLAG_ACK != 0 {
-            let net_ns_id = listen_arc.lock().net_ns_id;
             let payload_len = segment.len().saturating_sub(hdr.header_len as usize);
-            send_stateless_rst(net_ns_id, src, dst, hdr, payload_len);
+            send_stateless_rst(net_ns_id, oif, src, dst, hdr, payload_len);
         }
         return;
     }
@@ -4955,23 +4930,19 @@ fn accept_into_listen(
     };
     let parsed = ParsedOptions::parse(opts_raw);
 
-    let (backlog, net_ns_id) = {
-        let l = listen_arc.lock();
-        (l.backlog, l.net_ns_id)
+    let Ok((dev, nexthop)) = ipv4_tcp_route(net_ns_id, src, oif) else {
+        return;
     };
-    // The SYN-ACK goes through the neighbour like any output (`ip_build_and_
-    // send_pkt`): this runs in the RX path and must not wait for ARP, so an
-    // unresolved next hop leaves the MAC zero and the SYN-ACK queues on it.
-    let nexthop = crate::route::route_lookup_in(net_ns_id, crate::ipv4::Ipv4Addr(src))
-        .map(|r| r.nexthop.0)
-        .unwrap_or(src);
-    let mac = crate::tcp_stack::arp_cached_in(net_ns_id, nexthop).unwrap_or([0u8; 6]);
+    // Resolution may be pending; queue the SYN-ACK on the route's device.
+    let mac = crate::arp_cache::lookup(&dev.name, nexthop).unwrap_or([0; 6]);
     let id = fresh_tcb_id();
     // `tcp_v4_init_seq`: our address and port first.
     let iss = secure_tcp_seq(net_ns_id, dst, src, hdr.dst_port, hdr.src_port);
     let mut child =
         Tcb::new_active(id, dst, hdr.dst_port, src, hdr.src_port, mac, iss).with_net_ns(net_ns_id);
     child.nexthop = nexthop;
+    child.oif = oif;
+    child.egress = Some(dev.into());
     child.state = TcpState::SynReceived;
     child.irs = hdr.sequence;
     child.rcv_nxt = hdr.sequence.wrapping_add(1);
@@ -4987,14 +4958,8 @@ fn accept_into_listen(
         child.opts.ts_recent_at_cycles = narf_scheduler::narf_time::now_cycles();
     }
     child.cong.set_mss(child.opts.peer_mss as u32);
-    let _ = backlog;
-    let (cid, child_arc) = install_tcb(child);
-    // Emit SYN-ACK.
+    let (_, child_arc) = install_tcb(child);
     send_syn(&child_arc, true);
-    // Register on the listener's accept queue (placeholder until
-    // ACK lands — RFC 9293 allows enqueueing once ESTABLISHED;
-    // we enqueue early so a non-blocking accept can pick it up).
-    let _ = cid;
 }
 
 fn accept_into_listen6(
@@ -5393,6 +5358,7 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
         remote_addr,
         remote_addr6,
         remote_port,
+        oif,
         id,
     ) = {
         let t = arc.lock();
@@ -5405,6 +5371,7 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
             t.remote_addr,
             t.remote_addr6,
             t.remote_port,
+            t.oif,
             t.id,
         )
     };
@@ -5416,7 +5383,9 @@ fn add_to_listener_accept_queue(arc: &Arc<IrqSafeSpinLock<Tcb>>, has_data: bool)
     let group = if ipv6 {
         listen_index6_group(net_ns_id, local_addr6, local_port)
     } else {
-        listen_index_group(net_ns_id, local_addr, local_port)
+        let mut group = listen_index_group(net_ns_id, local_addr, local_port);
+        group.retain(|listener| listener.lock().oif == oif);
+        group
     };
     let listen_arc = match group.len() {
         0 => return None,
@@ -5547,7 +5516,10 @@ fn enter_time_wait(t: &mut Tcb) {
     if !t.recv_buf.has_data() {
         t.recv_buf = RecvBuf::new(t.recv_buf.limit);
     }
-    t.egress = None;
+    // TIME-WAIT may ACK a retransmitted FIN using this IPv4 neighbour.
+    if t.is_ipv6 {
+        t.egress = None;
+    }
     t.tx_bind = None;
 }
 

@@ -2004,6 +2004,21 @@ struct NetlinkUserPacket {
 }
 
 impl SocketFile {
+    // Serialize with listen and reread the current option in state -> options
+    // lock order so concurrent binds cannot install an obsolete value.
+    fn update_ipv4_listener_device(&self) {
+        if let SocketState::InetListener {
+            listen_id: Some(id),
+            ..
+        } = &*self.state.lock()
+        {
+            if let Some(tcb) = narf_net::tcp_stack::lookup_tcb(*id) {
+                let oif = self.options.lock().bindtodevice_index;
+                tcb.lock().oif = oif;
+            }
+        }
+    }
+
     /// Called at every point a socket is wired to a kernel TCB (listen,
     /// accept, connect), so it also records the TCB's socket identity.
     fn apply_tcp_options_to_tcb(&self, id: u32) {
@@ -8197,7 +8212,7 @@ impl SocketFile {
                 // that is already pinned to a device is what needs
                 // CAP_NET_RAW, so a sandboxed process cannot move a socket
                 // off the interface it was handed.
-                if opts.bindtodevice.is_some()
+                if opts.bindtodevice_index != 0
                     && !crate::handlers::task_capable(
                         crate::handlers::current_task_id(),
                         crate::handlers::CAP_NET_RAW,
@@ -8209,24 +8224,21 @@ impl SocketFile {
                 if name.is_empty() {
                     opts.bindtodevice = None;
                     opts.bindtodevice_index = 0;
-                    return SocketOpResult::Ok(0);
-                }
-                // The loopback link owns the Linux-reserved ifindex 1 even
-                // when it is represented only by the synthetic route/link
-                // entries rather than the driver interface registry.
-                let ifindex = if name == "lo" {
-                    Some(1)
                 } else {
-                    narf_net::iface::ifindex_of(name)
-                };
-                match ifindex {
-                    Some(idx) => {
-                        opts.bindtodevice = Some(String::from(name));
-                        opts.bindtodevice_index = idx;
-                        SocketOpResult::Ok(0)
-                    }
-                    None => SocketOpResult::Err(SockError::NoDevice),
+                    // Loopback owns ifindex 1 even when the link is synthetic.
+                    let idx = if name == "lo" {
+                        1
+                    } else if let Some(idx) = narf_net::iface::ifindex_of(name) {
+                        idx
+                    } else {
+                        return SocketOpResult::Err(SockError::NoDevice);
+                    };
+                    opts.bindtodevice = Some(String::from(name));
+                    opts.bindtodevice_index = idx;
                 }
+                drop(opts);
+                self.update_ipv4_listener_device();
+                SocketOpResult::Ok(0)
             }
             (SOL_SOCKET, SO_TYPE)
             | (SOL_SOCKET, SO_DOMAIN)
@@ -10157,11 +10169,13 @@ impl SocketFile {
                         // 127.x stays loopback-only (the INET_LISTENERS map).
                         if (addr >> 24) != 127 && listen_id.is_none() {
                             let a = addr.to_be_bytes();
-                            if let Ok(id) = narf_net::tcp_stack::listen_in(
+                            let oif = self.options.lock().bindtodevice_index;
+                            if let Ok(id) = narf_net::tcp_stack::listen_on_in(
                                 self.net_ns_id(),
                                 a,
                                 port,
                                 backlog.max(1) as usize,
+                                oif,
                             ) {
                                 self.apply_tcp_options_to_tcb(id);
                                 *listen_id = Some(id);

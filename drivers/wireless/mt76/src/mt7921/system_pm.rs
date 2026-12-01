@@ -173,6 +173,12 @@ impl<B: Backend> Session<B> {
             backend.idle().map(|idle| idle.then_some(()))
         })
         .await?;
+        self.give_firmware_own().await
+    }
+
+    /// `mt792xe_mcu_fw_pmctrl`: up to `MT792x_DRV_OWN_RETRY_COUNT` writes of
+    /// `PCIE_LPCR_HOST_SET_OWN`, each polling 50 ms for `OWN_SYNC` set.
+    pub(super) async fn give_firmware_own(&mut self) -> Result<(), Error> {
         for _ in 0..OWN_RETRIES {
             self.backend.request_firmware_own()?;
             match self
@@ -189,7 +195,10 @@ impl<B: Backend> Session<B> {
         Err(Error::Timeout)
     }
 
-    async fn take_driver_own(&mut self) -> Result<(), Error> {
+    /// `__mt792xe_mcu_drv_pmctrl`: up to `MT792x_DRV_OWN_RETRY_COUNT`
+    /// driver-own requests (`PCIE_LPCR_HOST_CLR_OWN` on MT7925), each
+    /// polling 50 ms for the firmware to release the HIF.
+    pub(super) async fn take_driver_own(&mut self) -> Result<(), Error> {
         for _ in 0..OWN_RETRIES {
             self.backend.request_driver_own()?;
             match self
@@ -265,6 +274,16 @@ impl<B: Backend> Session<B> {
         info: super::RadioInfo,
         env_6g: u8,
     ) -> Result<(), Error> {
+        if self.firmware.connac3 {
+            // The MT7925 power-limit TLV has no per-AP env_6g field.
+            if env_6g != crate::mt7921::six_ghz::MT_AP_UNSET {
+                return Err(Error::UnsupportedFirmware);
+            }
+            for body in self.firmware.mt7925_world_limits(info.hardware_type)?.0 {
+                self.exchange(Command::Unified { id: 0x2c }, &body).await?;
+            }
+            return Ok(());
+        }
         let responses = info.capabilities.chip_capabilities & 1 != 0;
         for mut body in self.firmware.world_limits(info.hardware_type, responses)? {
             body[12] = env_6g;

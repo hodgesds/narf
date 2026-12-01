@@ -85,10 +85,14 @@ pub struct Mt76Iface {
     /// The concurrent P2P GO netdev (one group netdev: client or GO).
     p2p_go: IrqSafeSpinLock<Option<Arc<p2p_go::P2pGoIface>>>,
     vif_slots: IrqSafeSpinLock<crate::mt7921::vif_slots::Slots>,
+    /// cfg80211's BSS table as the driver sees it: results of every scan
+    /// merged and aged by `iface_station::merge_scan_results`.
     scan_cache: IrqSafeSpinLock<Vec<ScanBss>>,
-    /// `(bssid, channel)` of the cached results whose Beacon the latest
-    /// scan received (`ScanReport::beaconed`), replaced with the cache.
+    /// `(bssid, channel)` of the cached results whose Beacon a scan
+    /// received (`ScanReport::beaconed`), kept while the entry is cached.
     scan_beaconed: IrqSafeSpinLock<Vec<([u8; 6], u8)>>,
+    /// When each cached result was last reported (cfg80211 `bss->ts`).
+    scan_seen: IrqSafeSpinLock<Vec<crate::iface_station::ScanStamp>>,
     rx_ring: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx_ring: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
     rx_prod: IrqSafeSpinLock<Option<Producer<Frame, RX_RING_N>>>,
@@ -149,6 +153,7 @@ impl Mt76Iface {
             vif_slots: IrqSafeSpinLock::new(crate::mt7921::vif_slots::Slots::default()),
             scan_cache: IrqSafeSpinLock::new(Vec::new()),
             scan_beaconed: IrqSafeSpinLock::new(Vec::new()),
+            scan_seen: IrqSafeSpinLock::new(Vec::new()),
             rx_ring: IrqSafeSpinLock::new(None),
             tx_ring: IrqSafeSpinLock::new(None),
             rx_prod: IrqSafeSpinLock::new(None),
@@ -188,6 +193,27 @@ impl Mt76Iface {
     pub(crate) fn clear_scan_cache(&self) {
         self.scan_cache.lock().clear();
         self.scan_beaconed.lock().clear();
+        self.scan_seen.lock().clear();
+    }
+
+    /// Merge a completed scan's results into the cache and age it
+    /// (`cfg80211_bss_update` per result, then `cfg80211_bss_expire`); the
+    /// connected BSS is held (`cfg80211_hold_bss`).
+    pub(crate) fn merge_scan(&self, found: Vec<ScanBss>, beaconed: Vec<([u8; 6], u8)>) {
+        let held = *self.associated_bssid.lock();
+        let now = narf_time::wall::monotonic_ns();
+        let mut cache = self.scan_cache.lock();
+        let mut cached_beacons = self.scan_beaconed.lock();
+        let mut stamps = self.scan_seen.lock();
+        crate::iface_station::merge_scan_results(
+            &mut cache,
+            &mut cached_beacons,
+            &mut stamps,
+            found,
+            beaconed,
+            held,
+            now,
+        );
     }
 
     /// STATION or P2P_CLIENT: mac80211 runs both as a STATION vif
@@ -498,7 +524,8 @@ impl Mt76Iface {
                                 }
                             }
                         });
-                    if published.is_err() {
+                    if let Err(error) = published {
+                        note_failure("RX publication", &error);
                         self.lose_link();
                         return Err(WirelessError::HardwareError);
                     }
@@ -515,7 +542,8 @@ impl Mt76Iface {
         }
         match crate::mt7921::firmware_transport::boot_receive_current(epoch) {
             Ok(current) => Ok(current),
-            Err(_) => {
+            Err(error) => {
+                note_failure("RX authority", &error);
                 self.lose_link();
                 Err(WirelessError::HardwareError)
             }
@@ -547,7 +575,8 @@ impl Mt76Iface {
         }) {
             Ok(()) => {}
             Err(Error::Busy) => {}
-            Err(_) => {
+            Err(error) => {
+                note_failure("RX epoch refresh", &error);
                 self.lose_link();
                 return Err(WirelessError::HardwareError);
             }
@@ -698,7 +727,7 @@ impl Mt76Iface {
     /// require a current transmit permission for it.
     ///
     /// `follow_heard_ap` (the infrastructure station only) admits a radar or
-    /// NO_IR channel when the latest scan received the BSS's own Beacon;
+    /// NO_IR channel when a cached scan received the BSS's own Beacon;
     /// the returned flag says whether the grant depends on that.
     pub(super) fn resolve_join(
         &self,
@@ -800,8 +829,16 @@ pub async fn system_resume() -> Result<(), WirelessError> {
     }
 }
 
-/// Kernel-log lines [`note_failure`] may still print this boot.
-static FAILURE_NOTES: AtomicU32 = AtomicU32::new(24);
+/// Kernel-log lines [`note_failure`] may print for one stage this boot. The
+/// budget is per stage, so a stage that fails over and over (a scan, a
+/// packet service) cannot use up the lines a later, different failure (the
+/// one that ends a link) needs to name its cause.
+const FAILURE_NOTES_PER_STAGE: u8 = 8;
+/// Distinct stages with their own budget; [`note_failure`] names a fixed set
+/// of literal stages, far below this.
+const FAILURE_STAGES: usize = 64;
+/// Lines printed so far, per stage.
+static FAILURE_NOTES: IrqSafeSpinLock<Vec<(&'static str, u8)>> = IrqSafeSpinLock::new(Vec::new());
 
 /// Name the stage and native error behind a failed scan or association.
 /// cfg80211 reports only NL80211_CMD_SCAN_ABORTED or a CONNECT status code to
@@ -827,13 +864,64 @@ fn note_connection_lost(name: &str, bssid: [u8; 6]) {
     );
 }
 
-fn note_failure(stage: &str, error: &dyn core::fmt::Debug) {
-    if FAILURE_NOTES
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
-            left.checked_sub(1)
+/// `%pM`.
+struct MacAddr([u8; 6]);
+impl core::fmt::Display for MacAddr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let m = self.0;
+        write!(
+            f,
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            m[0], m[1], m[2], m[3], m[4], m[5]
+        )
+    }
+}
+
+/// `deauthenticating from %pM by local choice (Reason: %u=%s)`.
+#[cold]
+#[inline(never)]
+fn note_local_deauth(name: &str, bssid: [u8; 6], reason: u16) {
+    use core::fmt::Write;
+    let _ = writeln!(
+        narf_console::Writer,
+        "mt76: {name}: deauthenticating from {} by local choice (Reason: {reason})",
+        MacAddr(bssid)
+    );
+}
+
+/// A failed reassociation also ends the old association (cfg80211 reports a
+/// failed CONNECT): name both BSSes and the cause.
+#[cold]
+#[inline(never)]
+fn note_roam_failed(name: &str, current: [u8; 6], target: [u8; 6], error: &dyn core::fmt::Debug) {
+    use core::fmt::Write;
+    let _ = writeln!(
+        narf_console::Writer,
+        "mt76: {name}: roam from {} to {} failed ({error:?}); the old association is gone too",
+        MacAddr(current),
+        MacAddr(target)
+    );
+}
+
+fn note_failure(stage: &'static str, error: &dyn core::fmt::Debug) {
+    let print = {
+        let mut notes = FAILURE_NOTES.lock();
+        let index = match notes.iter().position(|(known, _)| *known == stage) {
+            Some(index) => Some(index),
+            None if notes.len() < FAILURE_STAGES => {
+                notes.push((stage, 0));
+                Some(notes.len() - 1)
+            }
+            None => None,
+        };
+        index.is_some_and(|index| {
+            let printed = &mut notes[index].1;
+            let print = *printed < FAILURE_NOTES_PER_STAGE;
+            *printed = printed.saturating_add(u8::from(print));
+            print
         })
-        .is_ok()
-    {
+    };
+    if print {
         use core::fmt::Write;
         let _ = writeln!(narf_console::Writer, "mt76: {stage} failed: {error:?}");
     }
@@ -1297,10 +1385,11 @@ impl WirelessNetIface for Mt76Iface {
         // cfg80211_scan_6ghz selects from their Reduced Neighbor Reports.
         let requested_6ghz: Vec<u8> = channels.iter().copied().filter(|&id| id > 180).collect();
         channels.retain(|&id| id <= 180);
+        let mut passive_channels = Vec::new();
         let ssids = if req.active && !channels.is_empty() {
             let domain =
                 narf_wireless::reg::db::ensure_domain().map_err(|_| WirelessError::Denied)?;
-            channels = active_channels(&req, channels, &domain)?;
+            (channels, passive_channels) = active_channels(&req, channels, &domain)?;
             if req.ssids.is_empty() {
                 vec![Vec::new()]
             } else {
@@ -1346,6 +1435,22 @@ impl WirelessNetIface for Mt76Iface {
                 found = report.bss;
                 beaconed = report.beaconed;
             }
+            if !passive_channels.is_empty() {
+                // The request's NO_IR / radar channels: listened to, never
+                // probed (see `active_channels`).
+                let report = scan_boot_with_options(
+                    &passive_channels,
+                    &[],
+                    ScanOptions {
+                        extra_ies: &[],
+                        random_mac: req.random_mac,
+                    },
+                )
+                .await
+                .map_err(map_error)?;
+                found.extend(report.bss);
+                beaconed.extend(report.beaconed);
+            }
             let six_ids = six_ghz_scan_ids(&req, &requested_6ghz, &found);
             if !six_ids.is_empty() {
                 // 6 GHz channels are scanned passively under a NO_IR domain.
@@ -1362,9 +1467,10 @@ impl WirelessNetIface for Mt76Iface {
                 found.extend(report.bss);
                 beaconed.extend(report.beaconed);
             }
+            // This scan's results go to nl80211 (cfg80211_inform_bss); the
+            // driver's table keeps earlier still-fresh BSSes beside them.
             let results = found.iter().map(bss_info).collect();
-            *self.scan_cache.lock() = found;
-            *self.scan_beaconed.lock() = beaconed;
+            self.merge_scan(found, beaconed);
             Ok(results)
         }
         .await;
@@ -1463,9 +1569,14 @@ impl WirelessNetIface for Mt76Iface {
     async fn disassociate(&self) -> Result<(), WirelessError> {
         let _control = self.control.lock().await;
         self.finish_teardown(true).await?;
-        if self.associated_bssid.lock().is_none() {
+        let Some(bssid) = *self.associated_bssid.lock() else {
             return Ok(());
-        }
+        };
+        // mac80211 `ieee80211_mgd_deauth`: "deauthenticating from %pM by
+        // local choice (Reason: %u=%s)". The trait carries no reason, so
+        // the closing frame is WLAN_REASON_DEAUTH_LEAVING whatever
+        // userspace asked for (nl80211 logs that request).
+        note_local_deauth(&self.name, bssid, 3);
         {
             use crate::mt7921::firmware_transport::{disassociate_boot_station, Error};
             self.teardown_needed.store(true, Ordering::Release);
@@ -1533,6 +1644,7 @@ impl WirelessNetIface for Mt76Iface {
             }
             Err(error) => {
                 note_failure("roam: reassociation", &error);
+                note_roam_failed(&self.name, current, req.bssid, &error);
                 // The old association is gone too: a failed roam is a
                 // link loss (cfg80211 reports it as a failed CONNECT).
                 self.teardown_needed.store(true, Ordering::Release);
@@ -2042,6 +2154,32 @@ mod tests {
     kernel_test_in!(
         "drivers/wireless/mt7921/scan",
         mt76_physical_carrier_preserves_admin_and_never_calls_hook_under_driver_lock
+    );
+
+    /// A stage that fails over and over uses up only its own lines: a later
+    /// failure of another stage (the one that ends a link) is still named.
+    fn mt76_failure_notes_are_budgeted_per_stage() -> TestResult {
+        let printed = |stage: &str| {
+            FAILURE_NOTES
+                .lock()
+                .iter()
+                .find(|(known, _)| *known == stage)
+                .map_or(0, |(_, printed)| *printed)
+        };
+        for _ in 0..3 * FAILURE_NOTES_PER_STAGE {
+            note_failure("test: repeating stage", &"fixture");
+        }
+        note_failure("test: later stage", &"fixture");
+        if printed("test: repeating stage") != FAILURE_NOTES_PER_STAGE
+            || printed("test: later stage") != 1
+        {
+            return TestResult::Fail("one stage's failures used up another stage's budget");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/wireless/mt7921/scan",
+        mt76_failure_notes_are_budgeted_per_stage
     );
 
     /// mt7921e on an idle link: no pass until an interrupt, a host kick or
@@ -2726,7 +2864,9 @@ mod tests {
             ],
         };
         let hardware = scan_channels(&request, 3, false).unwrap();
-        let channels = active_channels(&request, hardware, &domain).unwrap();
+        let Ok((channels, passive)) = active_channels(&request, hardware, &domain) else {
+            return TestResult::Fail("implicit active scan refused");
+        };
         if channels.len() != 23
             || !channels.contains(&6)
             || !channels.contains(&36)
@@ -2734,12 +2874,17 @@ mod tests {
             || channels.contains(&144)
         {
             return TestResult::Fail(
-                "implicit active scan did not select current non-DFS hardware channels",
+                "implicit active scan did not probe exactly the non-DFS hardware channels",
             );
         }
+        // nl80211_trigger_scan keeps radar channels (only DISABLED ones
+        // go): they are scanned, passively.
+        if passive.len() != 16 || !passive.contains(&52) || !passive.contains(&144) {
+            return TestResult::Fail("implicit active scan dropped its DFS channels");
+        }
         request.channels = vec![52];
-        if active_channels(&request, vec![52], &domain) != Err(WirelessError::Denied) {
-            return TestResult::Fail("explicit DFS scan was silently widened or downgraded");
+        if active_channels(&request, vec![52], &domain) != Ok((Vec::new(), vec![52])) {
+            return TestResult::Fail("explicit DFS channel was probed or refused, not listened to");
         }
         domain.rules[2] = RegRule {
             freq_start_mhz: 2427,
@@ -2748,10 +2893,21 @@ mod tests {
             max_power_dbm: 17,
             flags: RegFlags::NO_IR,
         };
-        request.channels = vec![6];
-        if active_channels(&request, vec![6], &domain) != Err(WirelessError::Denied) {
-            return TestResult::Fail("explicit NO_IR scan obtained probe authority");
+        request.channels = vec![6, 1];
+        if active_channels(&request, vec![6, 1], &domain) != Ok((vec![1], vec![6])) {
+            return TestResult::Fail("explicit NO_IR channel obtained probe authority");
         }
+        // A channel no rule covers is IEEE80211_CHAN_DISABLED.
+        domain.rules.truncate(1);
+        request.channels = vec![36];
+        if active_channels(&request, vec![36], &domain) != Err(WirelessError::Denied) {
+            return TestResult::Fail("explicit disabled channel was scanned");
+        }
+        request.channels.clear();
+        if active_channels(&request, vec![1, 36], &domain) != Ok((vec![1], Vec::new())) {
+            return TestResult::Fail("implicit disabled channel was not skipped");
+        }
+        request.channels = vec![6];
         request.active = false;
         request.ssids.clear();
         if scan_channels(&request, 3, false) != Ok(vec![6]) {
@@ -3006,5 +3162,135 @@ mod tests {
     kernel_test_in!(
         "drivers/wireless/mt7921/association",
         mt76_associate_recovery_preserves_scan_cache
+    );
+
+    fn scan_bss(bssid: [u8; 6], ssid: &[u8], channel: u8, six: bool) -> ScanBss {
+        ScanBss {
+            bssid,
+            ssid: ssid.to_vec(),
+            channel,
+            band: six.then_some(narf_wireless::association::channel::Band::Ghz6),
+            signal_dbm: Some(-55),
+            capability: 0x0401,
+            beacon_interval: 100,
+            information_elements: Vec::new(),
+        }
+    }
+
+    /// The hardware sequence: a 2.4 GHz scan reports the BSS, the split
+    /// 6 GHz PSC pass (or any later scan of other channels) does not, and
+    /// the join userspace sends next must still find it
+    /// (`cfg80211_bss_update` + `cfg80211_bss_expire`).
+    fn mt76_later_scan_keeps_fresh_bss_for_join() -> TestResult {
+        let iface = Mt76Iface::new(String::from("wlan0"), radio()).unwrap();
+        let home = [0x80, 0x2a, 0xa8, 0x57, 0x9c, 0xec];
+        let other = [0x02, 0, 0, 0, 0, 9];
+        iface.merge_scan(
+            vec![
+                scan_bss(home, b"hi", 6, false),
+                scan_bss(other, b"x", 1, false),
+            ],
+            vec![(home, 6)],
+        );
+        iface.merge_scan(
+            vec![scan_bss([0x02, 0, 0, 0, 0, 7], b"y", 37, true)],
+            Vec::new(),
+        );
+        if iface.scan_cache.lock().len() != 3
+            || iface.scan_beaconed.lock().as_slice() != [(home, 6)]
+        {
+            return TestResult::Fail("a later scan evicted still-fresh BSSes");
+        }
+        let req = AssociateRequest {
+            bssid: home,
+            ssid: b"hi".to_vec(),
+            frequency_mhz: 2437,
+            channel: 6,
+            security: narf_wireless::SecurityConfig::Open,
+            ie: Vec::new(),
+        };
+        if iface
+            .resolve_join(&req, narf_wireless::SecurityConfig::Open, false, true)
+            .is_err()
+        {
+            return TestResult::Fail("BSS of an earlier scan did not resolve for the join");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/wireless/mt7921/scan",
+        mt76_later_scan_keeps_fresh_bss_for_join
+    );
+
+    fn mt76_scan_cache_expires_by_age_and_holds_connected_bss() -> TestResult {
+        use crate::iface_station::{merge_scan_results, SCAN_RESULT_EXPIRE_NS};
+        let a = [0x02, 0, 0, 0, 0, 1];
+        let b = [0x02, 0, 0, 0, 0, 2];
+        let held = [0x02, 0, 0, 0, 0, 3];
+        let (mut cache, mut beacons, mut stamps) = (Vec::new(), Vec::new(), Vec::new());
+        let t0 = 1_000;
+        merge_scan_results(
+            &mut cache,
+            &mut beacons,
+            &mut stamps,
+            vec![
+                scan_bss(a, b"a", 6, false),
+                scan_bss(held, b"h", 36, false),
+                scan_bss(b, b"b", 11, false),
+            ],
+            vec![(a, 6), (held, 36)],
+            Some(held),
+            t0,
+        );
+        // Same BSSID on the same channel: updated in place, not duplicated;
+        // a hidden-SSID Beacon keeps the revealed SSID.
+        merge_scan_results(
+            &mut cache,
+            &mut beacons,
+            &mut stamps,
+            vec![scan_bss(b, b"", 11, false)],
+            Vec::new(),
+            Some(held),
+            t0 + SCAN_RESULT_EXPIRE_NS - 1,
+        );
+        if cache.len() != 3 || cache.iter().any(|bss| bss.bssid == b && bss.ssid != b"b") {
+            return TestResult::Fail("re-report duplicated an entry or erased its SSID");
+        }
+        // 30 s after the first scan, `a` expires; `b` was re-stamped and
+        // the connected BSS is held.
+        merge_scan_results(
+            &mut cache,
+            &mut beacons,
+            &mut stamps,
+            Vec::new(),
+            Vec::new(),
+            Some(held),
+            t0 + SCAN_RESULT_EXPIRE_NS,
+        );
+        let left: Vec<_> = cache.iter().map(|bss| bss.bssid).collect();
+        if left != [held, b] {
+            return TestResult::Fail("scan cache did not expire by IEEE80211_SCAN_RESULT_EXPIRE");
+        }
+        if beacons != [(held, 36)] || stamps.len() != 2 {
+            return TestResult::Fail("beacon or age records outlived their BSS");
+        }
+        // Same BSSID on another channel is a separate entry.
+        merge_scan_results(
+            &mut cache,
+            &mut beacons,
+            &mut stamps,
+            vec![scan_bss(b, b"b", 40, false)],
+            Vec::new(),
+            Some(held),
+            t0 + SCAN_RESULT_EXPIRE_NS + 1,
+        );
+        if cache.len() != 3 {
+            return TestResult::Fail("a BSSID's second channel replaced its first");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/wireless/mt7921/scan",
+        mt76_scan_cache_expires_by_age_and_holds_connected_bss
     );
 }

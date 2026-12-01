@@ -47,6 +47,12 @@ fn dma_barrier() {
     fence(Ordering::SeqCst);
 }
 
+#[derive(Clone, Copy)]
+enum TxReport {
+    Sequence(u8),
+    Mlme(u16),
+}
+
 const DEPTH: usize = packet_tx::RING_SLOTS;
 
 /// Native reports dropped as unusable (`mt7921_queue_rx_skb` frees them).
@@ -229,6 +235,7 @@ impl Ring {
 /// `mt7921_dma_init` with the device's `mt7921_dma_layout`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DmaLayout {
+    tx_wm: u32,
     /// The MCU event ring before firmware download (`MT_RXQ_MCU`).
     pub(super) rx_event: usize,
     /// The MCU WA ring after it (`MT_RXQ_MCU_WA`).
@@ -245,19 +252,18 @@ const RX_EVENT_RING: usize = 8;
 /// `MT7921_RX_MCU_WA_RING_SIZE`.
 const RX_WA_RING: usize = 512;
 
-/// The ring layout of the function with PCI device id `device`: Linux
-/// `mt7921_pci_probe`'s default `mt7921_dma_layout`, which every function
-/// this driver binds uses (only MT7902 sets a 512-entry event ring and no
-/// WA ring). The memory this commits per function: (1536 + 512 + 8) RX
-/// buffers of MAX_FRAME (4 KiB) = 8.0 MiB of DMA32 coherent memory, plus
-/// 2056 16-byte descriptors (32 KiB). The TX rings keep [`DEPTH`] slots: each
-/// slot owns a payload buffer the firmware reads until it releases the
-/// token (cut-through), and at most `packet_tx::PIPELINE` are in flight;
-/// Linux's 2048-, 256- and 128-entry TX rings carry skbs and the txwi cache,
-/// not per-slot buffers.
+/// Linux mt7925_dma_init uses WM queue 15 and one 512-entry MCU RX queue.
 pub(super) fn dma_layout(device: u16) -> DmaLayout {
-    let _ = device;
+    if is_mt7925_did(device) {
+        return DmaLayout {
+            tx_wm: TX_DATA + 16 * u32::from(MT7925_TXQ_MCU_WM),
+            rx_event: LINUX_MT7925_RX_MCU_RING_SIZE,
+            rx_wa: 0,
+            rx_data: LINUX_MT7925_RX_RING_SIZE,
+        };
+    }
     DmaLayout {
+        tx_wm: TX_WM,
         rx_event: RX_EVENT_RING,
         rx_wa: RX_WA_RING,
         rx_data: RX_DATA_RING,
@@ -270,8 +276,14 @@ fn allocate_storage(
     dma: &crate::platform::dma::DmaDevice,
     layout: DmaLayout,
 ) -> Result<Storage, Error> {
+    let mut rx = Vec::with_capacity(3);
+    rx.push(Ring::allocate_for(dma, RX_PRE, true, layout.rx_event)?);
+    if layout.rx_wa != 0 {
+        rx.push(Ring::allocate_for(dma, RX_POST, true, layout.rx_wa)?);
+    }
+    rx.push(Ring::allocate_for(dma, RX_DATA, true, layout.rx_data)?);
     Ok(Storage {
-        wm: Ring::allocate_for(dma, TX_WM, false, DEPTH)?,
+        wm: Ring::allocate_for(dma, layout.tx_wm, false, DEPTH)?,
         fwdl: Ring::allocate_for(dma, TX_FWDL, false, DEPTH)?,
         data: Ring::allocate_for(dma, TX_DATA, false, DEPTH)?,
         data_dma: 0,
@@ -282,11 +294,7 @@ fn allocate_storage(
         receive_epoch: 0,
         receive_open: false,
         p2p_capture: super::p2p_management_capture::Queue::new(),
-        rx: [
-            Ring::allocate_for(dma, RX_PRE, true, layout.rx_event)?,
-            Ring::allocate_for(dma, RX_POST, true, layout.rx_wa)?,
-            Ring::allocate_for(dma, RX_DATA, true, layout.rx_data)?,
-        ],
+        rx,
     })
 }
 
@@ -294,7 +302,7 @@ fn allocate_storage(
 struct Storage {
     wm: Ring,
     fwdl: Ring,
-    rx: [Ring; 3],
+    rx: Vec<Ring>,
     data: Ring,
     data_dma: usize,
     tokens: packet_tx::Tokens,
@@ -363,6 +371,8 @@ enum SequenceReset {
 }
 #[derive(Debug)]
 struct Hardware {
+    vif_bands: [u8; 4],
+    beacon_monitor: super::beacon::Monitor,
     mmio: MmioRegion,
     device: BusDevice,
     authority: DeviceCap,
@@ -495,7 +505,7 @@ impl Hardware {
         } {
             return Ok(Some(packet));
         }
-        for which in 0..3 {
+        for which in 0..storage.rx.len() {
             let Some(packet) = self.receive_ring(which)? else {
                 continue;
             };
@@ -509,7 +519,7 @@ impl Hardware {
 
     fn route_packet(
         &mut self,
-        bytes: Vec<u8>,
+        mut bytes: Vec<u8>,
         event: Option<bool>,
     ) -> Result<Option<CapturedData>, Error> {
         use crate::mt7921::txrx::{rx_packet, RxPacket};
@@ -517,12 +527,22 @@ impl Hardware {
         let rxd = u32::from_le_bytes(bytes[..4].try_into().unwrap());
         let storage = self.owner.storage.as_mut().ok_or(Error::Busy)?;
         // Linux `mt7921_queue_rx_skb` (`mt7921_rx_check` on the DMA path).
-        match rx_packet(rxd) {
+        let modern = is_mt7925_did(self.device.id.device);
+        let kind = if modern {
+            crate::mt7921::txrx::connac3_rx_packet(rxd)
+        } else {
+            rx_packet(rxd)
+        };
+        match kind {
             // `mt7921_mac_tx_free`: the firmware's token releases. Linux
             // drops a release it cannot walk (WARN_ON_ONCE). One that may
             // concern an owned token instead fails closed ("a malformed
             // native completion closes host security/grant/producer state").
-            RxPacket::TxFree => match packet_tx::releases(&bytes) {
+            RxPacket::TxFree => match if modern {
+                packet_tx::connac3_releases(&bytes)
+            } else {
+                packet_tx::releases(&bytes)
+            } {
                 Ok(records) => storage.tokens.firmware_done(&records)?,
                 Err(error) if storage.tokens.is_empty() => {
                     dropped_report("TX-free", rxd, error);
@@ -535,7 +555,7 @@ impl Hardware {
             // ambiguous receipt, which quarantines it ("Ambiguous/malformed
             // or missing receipts quarantine the owner until verified
             // reset"). Reports no owner waits for are ignored there.
-            RxPacket::TxStatus => storage.tx_sequence.receive(&bytes)?,
+            RxPacket::TxStatus => storage.tx_sequence.receive(modern, &bytes)?,
             RxPacket::Normal => {
                 storage.p2p_capture.copy(&bytes, now);
                 let packet = CapturedData {
@@ -552,8 +572,20 @@ impl Hardware {
                 storage.pending_data.push_back(packet);
             }
             RxPacket::Event => {
+                // Shared MCU dispatch expects six RXD words. CONNAC3 prefixes eight.
+                if is_mt7925_did(self.device.id.device) {
+                    if bytes.len() < 40 {
+                        return Err(Error::MalformedEvent);
+                    }
+                    bytes.drain(24..32);
+                    let len = bytes.len() as u16;
+                    bytes[..2].copy_from_slice(&len.to_le_bytes());
+                }
                 if bytes.len() < 32 {
                     return Err(Error::MalformedEvent);
+                }
+                if self.beacon_monitor.event(modern, &bytes) {
+                    return Ok(None);
                 }
                 if event == Some(true) {
                     return Ok(Some(CapturedData {
@@ -602,7 +634,8 @@ impl Hardware {
                 return Err(Error::Ring);
             }
         }
-        for (which, cut) in cuts.into_iter().enumerate() {
+        let count = storage.rx.len();
+        for (which, cut) in cuts.into_iter().take(count).enumerate() {
             let depth = self.owner.storage.as_ref().ok_or(Error::Busy)?.rx[which].depth;
             for _ in 0..depth {
                 if self.owner.storage.as_ref().ok_or(Error::Busy)?.rx[which].index == cut {
@@ -628,9 +661,16 @@ impl Hardware {
         wcid: u16,
         rate: crate::mt7921::association::LegacyRate,
     ) -> Result<(), Error> {
-        self.submit_80211(frame, None, |payload, token| {
-            let mut header = packet_tx::management(frame, payload, token, wcid, rate)?;
-            packet_tx::on_vif(&mut header, vif)?;
+        let modern = is_mt7925_did(self.device.id.device);
+        let band = self.vif_bands[usize::from(vif.index())];
+        let report =
+            matches!(frame.first(), Some(0xb0 | 0x00 | 0x20)).then_some(TxReport::Mlme(wcid));
+        self.submit_80211(frame, report, |payload, token| {
+            let mut header =
+                packet_tx::management_on(vif, modern, frame, payload, token, wcid, rate)?;
+            if modern {
+                packet_tx::connac3_set_band(&mut header, band);
+            }
             Ok(header)
         })
     }
@@ -651,30 +691,32 @@ impl Hardware {
         };
         // The armed sample owner is the home peer's (`arm` = WCID 1).
         let sample_tid = sample_tid.filter(|_| link == crate::mt7921::vif_slots::Link::HOME);
-        self.submit_80211(frame, sample_tid, |payload, token| {
-            let mut header = packet_tx::fragment(frame, payload, token, link.peer().into())?;
-            packet_tx::on_vif(&mut header, link.vif())?;
-            Ok(header)
-        })
+        self.submit_80211(
+            frame,
+            sample_tid.map(TxReport::Sequence),
+            |payload, token| {
+                let mut header = packet_tx::fragment(frame, payload, token, link.peer().into())?;
+                packet_tx::on_vif(&mut header, link.vif())?;
+                Ok(header)
+            },
+        )
     }
     /// Publish one native 802.11 MPDU with the TXD `encode` builds for its
     /// DMA payload address and token.
     fn submit_80211(
         &mut self,
         frame: &[u8],
-        sample_tid: Option<u8>,
+        report: Option<TxReport>,
         encode: impl FnOnce(u64, u16) -> Result<[u8; packet_tx::HEADER], Error>,
     ) -> Result<(), Error> {
         self.check()?;
         if !self.owner.published {
             return Err(Error::Busy);
         }
-        let storage = self.owner.storage.as_ref().ok_or(Error::Busy)?;
+        let modern = is_mt7925_did(self.device.id.device);
+        let now = self.now_ns();
+        let storage = self.owner.storage.as_mut().ok_or(Error::Busy)?;
         let token = storage.tokens.available()?;
-        let sample_pid = match sample_tid {
-            Some(tid) => storage.tx_sequence.pid(tid)?,
-            None => None,
-        };
         let ring = &storage.data;
         let slot = ring.index;
         if ring.pending || ring.word(slot, 1) & DONE == 0 {
@@ -685,8 +727,16 @@ impl Hardware {
             .checked_add(packet_tx::HEADER as u64)
             .ok_or(Error::DmaAddress)?;
         let mut header = encode(payload, token)?;
-        if let Some(pid) = sample_pid {
+        let pid = match report {
+            Some(TxReport::Sequence(tid)) => storage.tx_sequence.pid(tid)?,
+            Some(TxReport::Mlme(wcid)) => storage.tx_sequence.start_mlme(wcid, now)?,
+            None => None,
+        };
+        if let Some(pid) = pid {
             crate::mt7921::tx_sequence::request(&mut header, pid)?;
+            if modern {
+                header[12] &= !(1 << 5); // TXD3_HW_AMSDU
+            }
         }
         // SAFETY: fully validated lengths; this slot has neither DMA nor
         // firmware ownership until the publication below.
@@ -704,8 +754,8 @@ impl Hardware {
         }
         let storage = self.owner.storage.as_mut().ok_or(Error::Busy)?;
         storage.tokens.begin_at(token, slot)?;
-        if sample_pid.is_some() {
-            storage.tx_sequence.begin(sample_tid.unwrap(), token)?;
+        if let (Some(TxReport::Sequence(tid)), Some(_)) = (report, pid) {
+            storage.tx_sequence.begin(tid, token)?;
         }
         let ring = &mut storage.data;
         ring.pending = true; // conservative on any later doorbell failure
@@ -812,22 +862,44 @@ impl Hardware {
         let payload = address
             .checked_add(packet_tx::HEADER as u64)
             .ok_or(Error::DmaAddress)?;
-        let mut header = packet_tx::station_data(
-            link,
-            frame,
-            payload,
-            token,
-            protected,
-            qos.then_some(tid),
-            aggregated,
-        )?;
-        if qos && self.hw_amsdu {
+        let modern = is_mt7925_did(self.device.id.device);
+        let mut header = if modern {
+            let mut header = packet_tx::connac3_station_data(
+                link,
+                frame,
+                payload,
+                token,
+                protected,
+                qos.then_some(tid),
+                aggregated,
+                self.hw_amsdu && qos,
+            )?;
+            packet_tx::connac3_set_band(
+                &mut header,
+                self.vif_bands[usize::from(link.vif().index())],
+            );
+            header
+        } else {
+            packet_tx::station_data(
+                link,
+                frame,
+                payload,
+                token,
+                protected,
+                qos.then_some(tid),
+                aggregated,
+            )?
+        };
+        if !modern && qos && self.hw_amsdu {
             packet_tx::set_hw_amsdu(&mut header);
         }
         // The BA-restart sample owns the frame's status when armed.
         let rate_pid = rate_pid.filter(|_| sample_pid.is_none());
         if let Some(pid) = sample_pid.or(rate_pid) {
             crate::mt7921::tx_sequence::request(&mut header, pid)?;
+            if is_mt7925_did(self.device.id.device) {
+                header[12] &= !(1 << 5); // TXD3_HW_AMSDU
+            }
         }
         // SAFETY: fully validated lengths; this slot has neither DMA nor
         // firmware ownership until the publication below.
@@ -859,7 +931,20 @@ impl Hardware {
         dma_barrier();
         ring.set_word(slot, 1, ((packet_tx::HEADER as u32) << 16) | LAST);
         dma_barrier();
-        self.write(TX_DATA + 8, ((slot + 1) % DEPTH) as u32)
+        self.write(TX_DATA + 8, ((slot + 1) % DEPTH) as u32)?;
+        if crate::mt7921::debug::enabled() {
+            use core::fmt::Write;
+            use core::sync::atomic::{AtomicU32, Ordering};
+            static SAMPLES: AtomicU32 = AtomicU32::new(0);
+            let n = SAMPLES.fetch_add(1, Ordering::Relaxed);
+            if n < 24 || n.is_power_of_two() {
+                let proto = u16::from_be_bytes([frame[12], frame[13]]);
+                let _ = writeln!(crate::platform::PriorityConsole::<7>,
+                    "mt76: data TX #{n} protocol={proto:#06x} bytes={} slot={slot} token={token} tid={tid} ba={aggregated}",
+                    frame.len());
+            }
+        }
+        Ok(())
     }
     fn management_complete(&mut self) -> Result<Option<packet_tx::Completion>, Error> {
         self.check()?;
@@ -965,10 +1050,16 @@ impl Hardware {
         self.program_host_interrupts()
     }
     /// The register sequence of [`Self::enable_host_interrupts`].
+    fn host_interrupt_mask(&self) -> u32 {
+        if is_mt7925_did(self.device.id.device) {
+            (7 << 25) | 0x7fff0 | 7 | crate::mt7921::irq::MT_INT_MCU_CMD
+        } else {
+            crate::mt7921::irq::HOST_INT_MASK
+        }
+    }
     fn program_host_interrupts(&self) -> Result<(), Error> {
-        use crate::mt7921::irq::HOST_INT_MASK;
         self.write(MT_PCIE_MAC_INT_ENABLE, 0xff)?;
-        self.write(MT_WFDMA0_HOST_INT_ENA, HOST_INT_MASK)?;
+        self.write(MT_WFDMA0_HOST_INT_ENA, self.host_interrupt_mask())?;
         self.update(MT_MCU2HOST_SW_INT_ENA, 0, MT_MCU_CMD_WAKE_RX_PCIE)
     }
     /// `mt792x_irq_handler` + `mt792x_irq_tasklet` for one service pass:
@@ -982,9 +1073,9 @@ impl Hardware {
     }
     /// The register sequence of [`Self::interrupts_begin`].
     fn acknowledge_interrupts(&self) -> Result<u32, Error> {
-        use crate::mt7921::irq::{HOST_INT_MASK, MT_INT_MCU_CMD};
+        use crate::mt7921::irq::MT_INT_MCU_CMD;
         self.write(MT_WFDMA0_HOST_INT_ENA, 0)?;
-        let status = self.read(MT_WFDMA0_HOST_INT_STA)? & HOST_INT_MASK;
+        let status = self.read(MT_WFDMA0_HOST_INT_STA)? & self.host_interrupt_mask();
         if status != 0 {
             self.write(MT_WFDMA0_HOST_INT_STA, status)?;
         }
@@ -1000,23 +1091,48 @@ impl Hardware {
         if self.irq.is_none() {
             return Ok(());
         }
-        self.write(MT_WFDMA0_HOST_INT_ENA, crate::mt7921::irq::HOST_INT_MASK)
+        self.write(MT_WFDMA0_HOST_INT_ENA, self.host_interrupt_mask())
     }
     /// Snapshot only a terminal boot timeout. Never reads payloads or
     /// changes device/ring ownership, and never runs in the polling loop.
     #[cold]
     #[inline(never)]
-    fn boot_timeout(&self, seq: u8, queued_events: usize) {
+    fn boot_timeout(&self, stage: super::Stage, seq: u8, queued_events: usize) {
         use core::fmt::Write;
-        let own = self.read(0x18060010);
+        // The per-chip driver-own latch (`driver_owned`): MT_CONN_ON_LPCTL
+        // OWN_SYNC on MT7925 (mt792xe_mcu_drv_pmctrl), the MT7921
+        // MT_TOP_LPCR_HOST_BAND0 FW_OWN bit (mt7921e_driver_own) otherwise.
+        let mt7925 = is_mt7925_did(self.device.id.device);
+        let (own_reg, own_bit) = if mt7925 {
+            (MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_OWN_SYNC)
+        } else {
+            (0x18060010, 1)
+        };
+        let own = self.read(own_reg);
         let _ = writeln!(
             crate::platform::Console,
-            "mt76: boot timeout seq={seq} queued_events={queued_events} own={own:x?}"
+            "mt76: boot timeout stage={stage:?} seq={seq} queued_events={queued_events} own={own:x?}"
         );
         // Only HIF ownership is safe to inspect while firmware owns the
         // device. Each subsequent read also invokes current PCI authority.
-        if !matches!(own, Ok(value) if value & 1 == 0) {
+        if !matches!(own, Ok(value) if value & own_bit == 0) {
             return;
+        }
+        if mt7925 {
+            // The WFSYS reset latch/INIT_DONE (mt792x_wfsys_reset), the
+            // host and PCIe MAC interrupt enables (mt7925e_mac_reset), the
+            // MCU software-interrupt enable/status (mt792x_dma_enable,
+            // mt792x_irq_tasklet) and the SWDEF mode word.
+            let _ = writeln!(
+                crate::platform::Console,
+                "mt76: boot timeout rst={:x?} int_ena={:x?} pcie_int={:x?} sw_int_ena={:x?} mcu_cmd={:x?} swdef={:x?}",
+                self.read(wfsys_sw_rst_b(self.device.id.device)),
+                self.read(MT_WFDMA0_HOST_INT_ENA),
+                self.read(MT_PCIE_MAC_INT_ENABLE),
+                self.read(MT_MCU2HOST_SW_INT_ENA),
+                self.read(MT_MCU_CMD),
+                self.read(0x0041f23c),
+            );
         }
         let _ = writeln!(
             crate::platform::Console,
@@ -1029,13 +1145,20 @@ impl Hardware {
         let Some(storage) = &self.owner.storage else {
             return;
         };
-        for (name, ring, rx) in [
-            ("wm", &storage.wm, false),
-            ("fwdl", &storage.fwdl, false),
-            ("rx-pre", &storage.rx[0], true),
-            ("rx-post", &storage.rx[1], true),
-            ("rx-data", &storage.rx[2], true),
-        ] {
+        for (name, ring, rx) in [("wm", &storage.wm, false), ("fwdl", &storage.fwdl, false)]
+            .into_iter()
+            .chain(storage.rx.iter().map(|ring| {
+                (
+                    match ring.base {
+                        RX_PRE => "rx-pre",
+                        RX_POST => "rx-post",
+                        _ => "rx-data",
+                    },
+                    ring,
+                    true,
+                )
+            }))
+        {
             let slot = if rx || ring.pending {
                 ring.index
             } else {
@@ -1085,12 +1208,21 @@ impl Hardware {
             storage.pending_data.len(),
             storage.receive_open,
         );
-        for (name, ring, rx) in [
-            ("tx-data", &storage.data, false),
-            ("rx-pre", &storage.rx[0], true),
-            ("rx-post", &storage.rx[1], true),
-            ("rx-data", &storage.rx[2], true),
-        ] {
+        for (name, ring, rx) in
+            [("tx-data", &storage.data, false)]
+                .into_iter()
+                .chain(storage.rx.iter().map(|ring| {
+                    (
+                        match ring.base {
+                            RX_PRE => "rx-pre",
+                            RX_POST => "rx-post",
+                            _ => "rx-data",
+                        },
+                        ring,
+                        true,
+                    )
+                }))
+        {
             let slot = if rx {
                 ring.index
             } else {
@@ -1154,6 +1286,15 @@ impl Hardware {
     }
 }
 impl Backend for Hardware {
+    fn vif_bands(&mut self) -> &mut [u8; 4] {
+        &mut self.vif_bands
+    }
+    fn beacon_monitor(&mut self) -> &mut super::beacon::Monitor {
+        &mut self.beacon_monitor
+    }
+    fn record_link_loss(&mut self, loss: Option<super::LinkLoss>) {
+        super::record_boot_link_loss(loss);
+    }
     fn close_p2p_capture(&mut self) {
         if let Some(storage) = self.owner.storage.as_mut() {
             storage.p2p_capture.close();
@@ -1221,6 +1362,11 @@ impl Backend for Hardware {
     }
     fn chip_id(&self) -> Result<u16, Error> {
         let chip = (self.read(MT_HW_CHIPID)? & 0xffff) as u16;
+        if is_mt7925_did(self.device.id.device) {
+            return (chip == MTK_DEV_MT7925)
+                .then_some(chip)
+                .ok_or(Error::InvalidIdentity);
+        }
         matches!(chip, MTK_DEV_MT7961 | MTK_DEV_MT7922 | MTK_DEV_MT7920)
             .then_some(chip)
             .ok_or(Error::InvalidIdentity)
@@ -1421,21 +1567,32 @@ impl Backend for Hardware {
         for ring in &storage.rx {
             self.program(ring, true)?;
         }
-        for (index, base) in [(0, 0), (2, 0x40), (3, 0x80), (4, 0xc0), (5, 0x100)] {
-            self.write(0xd4680 + index * 4, (base << 16) | 4)?;
-        }
-        for (index, base) in [
-            (0, 0x140),
-            (1, 0x180),
-            (2, 0x1c0),
-            (3, 0x200),
-            (4, 0x240),
-            (5, 0x280),
-            (6, 0x2c0),
-            (16, 0x340),
-            (17, 0x380),
-        ] {
-            self.write(0xd4600 + index * 4, (base << 16) | 4)?;
+        // mt792x_dma_prefetch: RX/TX SRAM reservations and pointer resets.
+        if is_mt7925_did(self.device.id.device) {
+            for index in 0..4 {
+                self.write(0xd4680 + index * 4, ((index * 0x40) << 16) | 4)?;
+                self.write(0xd4600 + index * 4, (((index + 1) * 0x100) << 16) | 0x10)?;
+            }
+            self.write(0xd4600 + 15 * 4, (0x500 << 16) | 4)?;
+            self.write(0xd4600 + 16 * 4, (0x540 << 16) | 4)?;
+            self.write(0xd4280, u32::MAX)?;
+        } else {
+            for (index, base) in [(0, 0), (2, 0x40), (3, 0x80), (4, 0xc0), (5, 0x100)] {
+                self.write(0xd4680 + index * 4, (base << 16) | 4)?;
+            }
+            for (index, base) in [
+                (0, 0x140),
+                (1, 0x180),
+                (2, 0x1c0),
+                (3, 0x200),
+                (4, 0x240),
+                (5, 0x280),
+                (6, 0x2c0),
+                (16, 0x340),
+                (17, 0x380),
+            ] {
+                self.write(0xd4600 + index * 4, (base << 16) | 4)?;
+            }
         }
         self.write(0xd42f0, 0)?;
         self.update(
@@ -1461,13 +1618,24 @@ impl Backend for Hardware {
             return Err(Error::Authority);
         }
         self.update(GLOBAL, 0, ENABLE)?;
+        if is_mt7925_did(self.device.id.device) {
+            self.update(0x7c0242b4, 0, 1 << 28)?;
+            self.update(0xd4298, 0, 0x0f00)?;
+            self.update(0xd429c, 0, 0x7f00)?;
+        }
         let _ = self.read(GLOBAL)?;
         self.enable_host_interrupts()
     }
     fn request_driver_own(&mut self) -> Result<(), Error> {
+        if is_mt7925_did(self.device.id.device) {
+            return self.write(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_CLR_OWN);
+        }
         self.write(0x18060010, 2)
     }
     fn driver_owned(&mut self) -> Result<bool, Error> {
+        if is_mt7925_did(self.device.id.device) {
+            return Ok(self.read(MT_CONN_ON_LPCTL)? & PCIE_LPCR_HOST_OWN_SYNC == 0);
+        }
         Ok(self.read(0x18060010)? & 1 == 0)
     }
     fn fw_state(&mut self) -> Result<u32, Error> {
@@ -1508,16 +1676,38 @@ impl Backend for Hardware {
             self.update(0x820e7000 + band, 0xfff8 | (1 << 23), 1536 << 3)?;
             self.update(0x820e9008 + band, (3 << 30) | (3 << 24), 3 << 24)?;
         }
+        if is_mt7925_did(self.device.id.device) {
+            // mt7925_mac_init_basic_rates and mt76_rates: four CCK and eight
+            // OFDM rates, starting at MT792x_BASIC_RATES_TBL.
+            use crate::mt7921::association::LegacyRate;
+            let rates = LegacyRate::HARDWARE;
+            for (i, rate) in rates.into_iter().enumerate() {
+                self.write(0x820d43b8, u32::from(rate))?;
+                self.write(0x820d43bc, 1 << 6)?;
+                self.write(
+                    0x820d43b0,
+                    (1 << 31) | (1 << 16) | (u32::from(LegacyRate::MT7925_TABLE_BASE) + i as u32),
+                )?;
+            }
+        }
         Ok(())
     }
     fn clear_wtbl(&mut self, index: u8) -> Result<(), Error> {
         if index >= 20 {
             return Err(Error::Bounds);
         }
+        if is_mt7925_did(self.device.id.device) {
+            return self.update(0x820d4380, 0xfff, u32::from(index) | (1 << 14));
+        }
         self.update(0x820d4230, 0x3ff, u32::from(index) | (1 << 12))
     }
     fn wtbl_idle(&mut self) -> Result<bool, Error> {
-        Ok(self.read(0x820d4230)? & (1 << 31) == 0)
+        let register = if is_mt7925_did(self.device.id.device) {
+            0x820d4380
+        } else {
+            0x820d4230
+        };
+        Ok(self.read(register)? & (1 << 31) == 0)
     }
     fn submit(&mut self, scatter: bool, frame: &[u8]) -> Result<(), Error> {
         self.check()?;
@@ -1534,14 +1724,15 @@ impl Backend for Hardware {
             return Err(Error::Busy);
         }
         let slot = ring.index;
-        // SAFETY: TX completion was verified before this slot is reused.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                frame.as_ptr(),
-                ring.buffers[slot].cpu_mut_ptr::<u8>(),
-                frame.len(),
-            )
-        };
+        let output = &mut ring.buffers[slot].as_mut_slice()[..frame.len()];
+        output.copy_from_slice(frame);
+        if !scatter && is_mt7925_did(self.device.id.device) {
+            // CONNAC3 TXD1 HDR_FORMAT_CMD occupies bits 15:14.
+            output
+                .get_mut(4..8)
+                .ok_or(Error::Bounds)?
+                .copy_from_slice(&(1u32 << 14).to_le_bytes());
+        }
         let address = ring.buffers[slot].dma_addr().raw();
         ring.set_word(slot, 0, address as u32);
         ring.set_word(slot, 2, 0);
@@ -1670,7 +1861,7 @@ impl Backend for Hardware {
         wcid: u8,
         rate: crate::mt7921::association::LegacyRate,
     ) -> Result<(), Error> {
-        self.submit_80211(frame, Some(0), |payload, token| {
+        self.submit_80211(frame, Some(TxReport::Sequence(0)), |payload, token| {
             super::ap_packet::descriptor_on(vif, frame, payload, token, wcid, rate)
         })
     }
@@ -1715,7 +1906,7 @@ impl Backend for Hardware {
         let header = super::p2p_management_tx_wire::Header::prepare(frame, local)?;
         self.submit_80211(
             frame,
-            (!header.multicast).then_some(header.tid),
+            (!header.multicast).then_some(TxReport::Sequence(header.tid)),
             |payload, token| {
                 super::p2p_management_tx_wire::descriptor(
                     frame,
@@ -1820,6 +2011,15 @@ impl Backend for Hardware {
                 .rx
                 .iter()
                 .all(|ring| ring.word(ring.index, 1) & DONE == 0))
+    }
+    fn mlme_ack(&self) -> Option<bool> {
+        self.owner.storage.as_ref()?.tx_sequence.mlme_ack()
+    }
+    fn finish_mlme(&mut self, retired: bool) {
+        let now = self.now_ns();
+        if let Some(storage) = self.owner.storage.as_mut() {
+            storage.tx_sequence.finish_mlme(retired, now);
+        }
     }
     fn management_complete(
         &mut self,
@@ -2072,6 +2272,8 @@ impl Transport {
             Ok(Self {
                 session: Session::new_boxed(
                     Hardware {
+                        vif_bands: [crate::mt7921::regs::MT7925_BAND_AUTO; 4],
+                        beacon_monitor: Default::default(),
                         mmio,
                         device,
                         authority,
@@ -2096,18 +2298,35 @@ impl Transport {
         transport.session.backend.irq = crate::mt7921::irq::Binding::bind(&device, &authority);
         Ok(transport)
     }
+    /// A boot or recovery that ended on a timed-out ownership handshake or
+    /// ROM patch semaphore: one register snapshot, after the last attempt.
     fn diagnose_boot_timeout(&self) {
-        if matches!(
-            self.session.state,
-            State::Failed {
-                stage: super::Stage::PatchSemaphore,
-                error: Error::Timeout,
-            }
-        ) {
+        use super::Stage;
+        if let State::Failed {
+            stage: stage @ (Stage::FirmwareOwn | Stage::DriverOwn | Stage::PatchSemaphore),
+            error: Error::Timeout,
+        } = self.session.state
+        {
             self.session
                 .backend
-                .boot_timeout(self.session.seq, self.session.events.len());
+                .boot_timeout(stage, self.session.seq, self.session.events.len());
         }
+    }
+    /// `mt7925_mac_reset_work`'s `dev_err(.., "chip reset failed")` once the
+    /// bounded reset attempts (`recovery::RESET_ATTEMPTS`) are spent, or an
+    /// attempt failed in a way no reset cures. A request refused before any reset
+    /// (bad identity, a GO role) leaves the state alone and logs nothing.
+    #[cold]
+    fn chip_reset_failed(&self, error: Error) {
+        use core::fmt::Write;
+        if !matches!(self.session.state, State::Failed { error: failed, .. } if failed == error) {
+            return;
+        }
+        let _ = writeln!(
+            crate::platform::Console,
+            "mt76: chip reset failed: {error:?}"
+        );
+        self.diagnose_boot_timeout();
     }
 
     #[cold]
@@ -2337,11 +2556,59 @@ impl Transport {
         if !ssids.is_empty() {
             crate::platform::reg_db::ensure_domain().map_err(|_| Error::Authority)?;
         }
-        self.session
+        let result = self
+            .session
             .scan_with_options_and_policy(channels, ssids, options, || {
                 crate::platform::reg_db::get_domain().ok_or(Error::Authority)
             })
-            .await
+            .await;
+        if self.session.firmware.connac3 && crate::mt7921::debug::enabled() {
+            use core::fmt::Write;
+            match &result {
+                Ok(report) => {
+                    let _ = writeln!(
+                        crate::platform::Console,
+                        "mt7925: scan {} channels, RX packets {}, ignored {}, BSS {}",
+                        channels.len(),
+                        report.received,
+                        report.ignored,
+                        report.bss.len()
+                    );
+                    // Why each band's frames did or did not become results,
+                    // and which results only a Probe Response produced (an
+                    // active pass with none on a band elicited no answer).
+                    let by_band = super::scan::rx_diag::snapshot();
+                    let mut bss = [0u32; 3];
+                    let mut probed = [0u32; 3];
+                    for entry in &report.bss {
+                        let band = match super::super::channel::band(entry.channel) {
+                            _ if entry.band.is_some() => 2,
+                            Some(super::super::channel::Band::Ghz5) => 1,
+                            _ => 0,
+                        };
+                        bss[band] += 1;
+                        if entry.band.is_none()
+                            && !report.beaconed.contains(&(entry.bssid, entry.channel))
+                        {
+                            probed[band] += 1;
+                        }
+                    }
+                    let _ = writeln!(
+                        crate::platform::Console,
+                        "mt7925: scan RX by band [result, bad RXD, no channel, not beacon/probe-resp, bad address, bad elements, off-channel]: 2.4 GHz {:?} 5 GHz {:?} 6 GHz {:?} unknown {:?}; BSS 2.4/5/6 GHz {:?}, probe-response-only {:?}",
+                        by_band[0], by_band[1], by_band[2], by_band[3], bss, probed
+                    );
+                }
+                Err(error) => {
+                    let _ = writeln!(
+                        crate::platform::Console,
+                        "mt7925: scan failed in {:?}: {error:?}",
+                        self.session.state
+                    );
+                }
+            }
+        }
+        result
     }
     /// Prepare the bounded native HT20 RX/A-MSDU owner from actual radio/AP
     /// capabilities. This does not enable HT MLME, peer firmware state or TX.
@@ -2502,15 +2769,15 @@ impl Transport {
     /// attempted; a fresh scan/association is required after successful recovery.
     pub async fn recover(&mut self, expected_mac: [u8; 6]) -> Result<RadioInfo, Error> {
         let result = self.session.recover(expected_mac).await;
-        if result.is_err() {
-            self.diagnose_boot_timeout();
+        if let Err(error) = result {
+            self.chip_reset_failed(error);
         }
         result
     }
     pub(super) async fn recover_unregistered(&mut self) -> Result<RadioInfo, Error> {
         let result = self.session.recover_unregistered().await;
-        if result.is_err() {
-            self.diagnose_boot_timeout();
+        if let Err(error) = result {
+            self.chip_reset_failed(error);
         }
         result
     }

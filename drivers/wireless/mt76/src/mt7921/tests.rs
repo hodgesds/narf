@@ -936,7 +936,7 @@ kernel_test_in!(
 
 fn smoke_mt7925_ring_regs_per_chip() -> TestResult {
     use super::dma::{mt7925_rx_ring_regs, mt7925_tx_ring_regs};
-    // TX: BAND0 slot 0, MCU_WM (15) slot 1, FWDL (16) slot 2.
+    // TX: BAND0, MCU_WM and FWDL use their hardware queue numbers.
     let tx0 = match mt7925_tx_ring_regs(MT7925_TXQ_BAND0) {
         Ok(r) => r,
         Err(_) => return TestResult::Fail("MT7925 TX BAND0 lookup failed"),
@@ -945,11 +945,11 @@ fn smoke_mt7925_ring_regs_per_chip() -> TestResult {
         return TestResult::Fail("MT7925 TX BAND0 not at MT_TX_RING_BASE");
     }
     let mcu = mt7925_tx_ring_regs(MT7925_TXQ_MCU_WM).unwrap();
-    if mcu.base_lo != MT_TX_RING_BASE + RING_REG_STRIDE {
+    if mcu.base_lo != MT_TX_RING_BASE + 15 * RING_REG_STRIDE {
         return TestResult::Fail("MT7925 TX MCU_WM slot wrong");
     }
     let fwdl = mt7925_tx_ring_regs(MT7925_TXQ_FWDL).unwrap();
-    if fwdl.base_lo != MT_TX_RING_BASE + 2 * RING_REG_STRIDE {
+    if fwdl.base_lo != MT_TX_RING_BASE + 16 * RING_REG_STRIDE {
         return TestResult::Fail("MT7925 TX FWDL slot wrong");
     }
     // BAND1 (1) is in the enum but not wired in the 7925 layout; 17

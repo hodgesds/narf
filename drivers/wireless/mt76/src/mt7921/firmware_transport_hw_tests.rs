@@ -88,7 +88,7 @@ fn rig_with(
         receive_epoch: 0,
         receive_open: false,
         p2p_capture: super::super::p2p_management_capture::Queue::new(),
-        rx: [
+        rx: vec![
             Ring::allocate_for(dma, RX_PRE, true, DEPTH)?,
             Ring::allocate_for(dma, RX_POST, true, DEPTH)?,
             Ring::allocate_for(dma, RX_DATA, true, DEPTH)?,
@@ -97,6 +97,8 @@ fn rig_with(
     Ok((
         words,
         Hardware {
+            vif_bands: [crate::mt7921::regs::MT7925_BAND_AUTO; 4],
+            beacon_monitor: Default::default(),
             mmio,
             device,
             authority: Cap::bootstrap(),
@@ -337,6 +339,33 @@ fn mt76_mt7925_wfsys_reset_uses_connac3_register() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/mt7921/recovery",
     mt76_mt7925_wfsys_reset_uses_connac3_register
+);
+
+/// The MT7925 boot's ownership cycle is mt792xe_mcu_fw_pmctrl then
+/// __mt792xe_mcu_drv_pmctrl on MT_CONN_ON_LPCTL: SET_OWN (bit 0) until
+/// OWN_SYNC (bit 2) is set, then CLR_OWN (bit 1) until it clears.
+fn mt76_mt7925_hif_ownership_cycle_uses_lpctl() -> TestResult {
+    let (_words, mut hw) = match rig_7925() {
+        Ok(rig) => rig,
+        Err(_) => return TestResult::Fail("ownership register fixture allocation"),
+    };
+    if hw.request_firmware_own().is_err()
+        || hw.read(MT_CONN_ON_LPCTL) != Ok(PCIE_LPCR_HOST_SET_OWN)
+        || hw.firmware_owned() != Ok(false)
+        || hw.write(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_OWN_SYNC).is_err()
+        || hw.firmware_owned() != Ok(true)
+        || hw.driver_owned() != Ok(false)
+        || hw.request_driver_own().is_err()
+        || hw.read(MT_CONN_ON_LPCTL) != Ok(PCIE_LPCR_HOST_CLR_OWN)
+        || hw.driver_owned() != Ok(true)
+    {
+        return TestResult::Fail("MT7925 HIF ownership cycle missed MT_CONN_ON_LPCTL");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/recovery",
+    mt76_mt7925_hif_ownership_cycle_uses_lpctl
 );
 
 fn mcu_dma_production_rx_copies_before_rearm_and_checks_lengths() -> TestResult {
@@ -688,6 +717,10 @@ fn mcu_management_buffer_waits_for_dma_and_firmware_release_in_either_order() ->
             if hw.management_complete() != Ok(Some(packet_tx::Completion { token, status: 0 })) {
                 return TestResult::Fail("two-phase completion did not retire token");
             }
+            if hw.mlme_ack().is_some() {
+                return TestResult::Fail("buffer retirement supplied a management ACK");
+            }
+            hw.finish_mlme(true);
         }
         hw.owner.published = false; // model has no actual DMA engine
     }
@@ -1463,6 +1496,13 @@ kernel_test_in!(
 /// `has_mcu_wa` and the 8-entry event ring (only MT7902 differs). Each ring
 /// is armed in every slot and programmed with its own descriptor count.
 fn mcu_rx_rings_are_sized_as_linux_mt7921_dma_init() -> TestResult {
+    for device in [0x7925, 0x0717] {
+        let layout = dma_layout(device);
+        if (layout.tx_wm, layout.rx_event, layout.rx_wa, layout.rx_data) != (0xd43f0, 512, 0, 1536)
+        {
+            return TestResult::Fail("MT7925 needs WM TX15 and two RX rings");
+        }
+    }
     for device in [0x0608u16, 0x0616, 0x7920, 0x7922, 0x7961] {
         let layout = dma_layout(device);
         if (layout.rx_event, layout.rx_wa, layout.rx_data) != (8, 512, 1536) {

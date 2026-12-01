@@ -153,6 +153,16 @@ pub const fn rx_packet(rxd0: u32) -> RxPacket {
     }
 }
 
+/// MT7925 firmware can forward management MPDUs with a software packet type.
+/// mt7925_queue_rx_skb applies this map before dispatching by hardware type.
+pub(super) const fn connac3_rx_packet(rxd0: u32) -> RxPacket {
+    if (rxd0 >> 16) & 0x380f == 0x3801 {
+        RxPacket::Normal
+    } else {
+        rx_packet(rxd0)
+    }
+}
+
 /// RXD dword 1 — WLAN index + security + error flags.
 ///
 /// `MT_RXD1_NORMAL_WLAN_IDX` = GENMASK(9, 0).
@@ -162,6 +172,8 @@ pub const RXD1_WLAN_IDX_MASK: u32 = 0x3FF;
 pub const RXD1_FCS_ERR: u32 = 1 << 27;
 pub const RXD1_ICV_ERR: u32 = 1 << 25;
 
+/// RXD2 errors that invalidate a native station MPDU on both generations.
+pub(super) const RXD2_NATIVE_ERRORS: u32 = (1 << 23) | (1 << 24); // AMSDU_ERR, MAX_LEN_ERROR
 /// RXD dword 2 — BSSID + header offset.
 ///
 /// `MT_RXD2_NORMAL_HDR_OFFSET` = GENMASK(15, 14).

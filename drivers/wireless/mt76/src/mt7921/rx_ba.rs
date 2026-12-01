@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! Bounded recipient BA protocol/reorder owner. Source: Linux mt76/agg-rx.c,
-//! mt76_connac_mcu.{c,h}, mt7921/mcu.c; IEEE ADDBA/DELBA/compressed BAR.
+//! mt76_connac_mcu.{c,h}, mt7921/mcu.c, mt7925/mcu.c; mac80211/agg-rx.c;
+//! IEEE ADDBA/DELBA/compressed BAR.
+use super::Error;
 use crate::mt7921::vif_slots::Link;
 use alloc::{collections::VecDeque, vec, vec::Vec};
 
@@ -25,6 +27,10 @@ pub(super) struct Request {
     pub window: u16,
     pub timeout: u16,
     pub amsdu: bool,
+    /// MT7925 (CONNAC3): this agreement is programmed with one UNI
+    /// `STA_REC_BA` (`mt7925_mcu_uni_rx_ba`), never a WTBL TLV. Set by
+    /// the station from its radio, not parsed from the frame.
+    pub uni: bool,
 }
 impl Request {
     /// `limit` is the peer's mac80211 `max_buf_size`: `HE_WINDOW` for a
@@ -53,6 +59,7 @@ impl Request {
             window,
             timeout: u16::from_le_bytes([frame[29], frame[30]]),
             amsdu: parameters & 1 != 0,
+            uni: false,
         })
     }
     /// mac80211 `__ieee80211_start_rx_ba_session` (agg-rx.c:337-357):
@@ -108,8 +115,36 @@ impl Request {
         body[18..20].copy_from_slice(&self.window.to_le_bytes());
         body
     }
-    pub fn delba(self, own: [u8; 6], peer: [u8; 6]) -> Vec<u8> {
-        self.delba_reason(own, peer, 39) // WLAN_REASON_QSTA_TIMEOUT.
+    /// The firmware records for RX_START (`enable`) or RX_STOP, in send
+    /// order. CONNAC2 (mt7921_mcu_uni_rx_ba -> mt76_connac_mcu_sta_ba):
+    /// WTBL_SET/WTBL_BA, then STA_REC_BA. CONNAC3 (mt7925_mcu_uni_rx_ba ->
+    /// mt7925_mcu_sta_ba, mt7925/mcu.c:625-679): exactly one
+    /// STA_REC_UPDATE carrying the 16-byte `sta_rec_ba_uni`, no WTBL TLV.
+    pub fn records(self, link: Link, peer: [u8; 6], enable: bool) -> Result<Vec<Vec<u8>>, Error> {
+        if self.uni {
+            Ok(vec![self.uni_record(link, enable)?])
+        } else {
+            Ok(vec![
+                self.wtbl(link, peer, enable),
+                self.station(link, enable),
+            ])
+        }
+    }
+    /// `mt7925_mcu_sta_ba(tx = false)`. mac80211 agg-rx.c builds RX_START
+    /// with `amsdu = false`, `ssn = start_seq_num` and the clamped
+    /// `buf_size`; RX_STOP with `amsdu = false`, `ssn = 0`, `buf_size = 0`.
+    pub fn uni_record(self, link: Link, enable: bool) -> Result<Vec<u8>, Error> {
+        crate::mt7925::mcu::build_uni_rx_ba_req(
+            link.bss(),
+            u16::from(link.peer()),
+            link.omac(),
+            self.tid,
+            false,
+            enable,
+            if enable { self.ssn } else { 0 },
+            if enable { self.window } else { 0 },
+        )
+        .ok_or(Error::Bounds)
     }
     /// The recipient DELBA for this agreement with `reason`.
     pub fn delba_reason(self, own: [u8; 6], peer: [u8; 6], reason: u16) -> Vec<u8> {
@@ -165,14 +200,36 @@ struct Agreement {
     epoch: u64,
     phase: Phase,
     head: u16,
-    activity: u64,
+    /// mt76 `mt76_rx_tid.started`: set by the first subframe at or ahead
+    /// of the head. Until then a subframe behind the head is delivered
+    /// unreordered instead of dropped (agg-rx.c `mt76_rx_aggr_reorder`).
+    started: bool,
+    /// A new ADDBA (another dialog token, or one after a DELBA) that
+    /// replaces this agreement once its local stop's firmware disable
+    /// completes: agg-rx.c `__ieee80211_start_rx_ba_session` calls
+    /// `__ieee80211_stop_rx_ba_session(.., tx = false)` and then RX_START.
+    replacement: Option<Request>,
     slots: Vec<Option<Packet>>,
 }
+impl Agreement {
+    fn new(request: Request, epoch: u64) -> Self {
+        Self {
+            request,
+            epoch,
+            phase: Phase::Reserved,
+            head: request.ssn,
+            started: false,
+            replacement: None,
+            slots: (0..request.window).map(|_| None).collect(),
+        }
+    }
+}
+/// Firmware work for one TID: program a reserved agreement (then answer
+/// its ADDBA), or disable a retiring one. A TID has at most one queued job.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Work {
     Start(u8, u64),
-    Repeat(u8, u64),
-    Stop(u8, u64, bool),
+    Stop(u8, u64),
 }
 #[derive(Debug)]
 struct Ready {
@@ -202,7 +259,16 @@ impl Default for Owner {
     }
 }
 impl Owner {
-    pub fn reserve(&mut self, request: Request, now: u64) -> bool {
+    /// Admit an ADDBA request (mac80211 `__ieee80211_start_rx_ba_session`
+    /// with SUPPORTS_REORDERING_BUFFER, which mt76 sets). False declines it
+    /// (WLAN_STATUS_REQUEST_DECLINED, or the caller's INVALID_QOS_PARAM).
+    ///
+    /// On a TID with a valid session (agg-rx.c:355-384) the same dialog
+    /// token is an "updated AddBA Req": mt76 keeps no `tid_rx`, so it is
+    /// declined and the session stays as it is. Another dialog token tears
+    /// the old session down locally, with no DELBA, and accepts the new one
+    /// with its own SSN and window.
+    pub fn reserve(&mut self, request: Request) -> bool {
         if usize::from(request.tid) >= TIDS
             || request.window == 0
             || request.window > MAX_WINDOW
@@ -211,48 +277,61 @@ impl Owner {
         {
             return false;
         }
-        let slot = &mut self.agreements[usize::from(request.tid)];
-        if let Some(previous) = slot {
-            if previous.phase == Phase::Active
-                && previous.epoch == self.epoch
-                && previous.request == request
-            {
-                if self.work.len() < 4 {
-                    self.work.push_back(Work::Repeat(request.tid, self.epoch));
-                }
-                return true;
+        let epoch = self.epoch;
+        let tid = request.tid;
+        if let Some(previous) = self.agreements[usize::from(tid)].as_mut() {
+            if previous.epoch != epoch {
+                // Fenced: the old records are still being retired.
+                return false;
             }
-            // No replacement/reset of a live sequence/PN owner. A duplicate
-            // pending setup waits for its original response, without a new job.
-            return previous.phase == Phase::Reserved && previous.request == request;
+            match previous.phase {
+                Phase::Reserved => {
+                    // Nothing is programmed or answered yet; the queued Start
+                    // takes whichever request is current when it runs.
+                    if previous.request != request {
+                        *previous = Agreement::new(request, epoch);
+                    }
+                    if !self
+                        .work
+                        .iter()
+                        .any(|w| matches!(w, Work::Start(t, e) if *t == tid && *e == epoch))
+                    {
+                        self.work.push_back(Work::Start(tid, epoch));
+                    }
+                    return true;
+                }
+                Phase::Active if previous.request.dialog == request.dialog => return false,
+                Phase::Active => {
+                    previous.replacement = Some(request);
+                    self.stop(tid);
+                    return true;
+                }
+                Phase::Retiring => {
+                    // mac80211 stops a session synchronously, so a request
+                    // that follows its DELBA starts a new one.
+                    previous.replacement = Some(request);
+                    return true;
+                }
+            }
         }
         if self.work.len() >= 4 {
             return false;
         }
-        *slot = Some(Agreement {
-            request,
-            epoch: self.epoch,
-            phase: Phase::Reserved,
-            head: request.ssn,
-            activity: now,
-            slots: (0..request.window).map(|_| None).collect(),
-        });
-        self.work.push_back(Work::Start(request.tid, self.epoch));
+        self.agreements[usize::from(tid)] = Some(Agreement::new(request, epoch));
+        self.work.push_back(Work::Start(tid, epoch));
         true
     }
-    pub fn pending(&self, now: u64) -> bool {
+    /// Firmware work is queued. mt76 has no recipient inactivity timer:
+    /// with SUPPORTS_REORDERING_BUFFER mac80211 leaves
+    /// `__ieee80211_start_rx_ba_session` before arming `session_timer`
+    /// (agg-rx.c:386-394), so an idle agreement never retires itself.
+    pub fn pending(&self, _now: u64) -> bool {
         !self.work.is_empty()
-            || self
-                .agreements
-                .iter()
-                .flatten()
-                .any(|a| Self::expired(a, now))
     }
     /// The earliest time [`Self::tick`] or [`Self::pending`] changes with
-    /// no frame received: queued work or released frames (now), a held
-    /// frame's reorder release (mac80211 `reorder_timer`,
-    /// `HT_RX_REORDER_BUF_TIMEOUT`; 40 ms for the voice/video TIDs here) or
-    /// an agreement's inactivity timeout (`session_timer`).
+    /// no frame received: queued work or released frames (now), or a held
+    /// frame's reorder release (mt76 `mt76_aggr_tid_to_timeo`: HZ/25 for
+    /// TIDs 4..7, HZ/10 otherwise).
     pub fn next_deadline(&self) -> Option<u64> {
         if !self.work.is_empty() || !self.ready.is_empty() {
             return Some(0);
@@ -260,26 +339,18 @@ impl Owner {
         let mut next: Option<u64> = None;
         let mut at = |deadline: u64| next = Some(next.map_or(deadline, |n| n.min(deadline)));
         for (tid, a) in self.agreements.iter().enumerate() {
-            let Some(a) = a.as_ref().filter(|a| a.phase == Phase::Active) else {
+            let Some(a) = a
+                .as_ref()
+                .filter(|a| a.phase == Phase::Active && a.epoch == self.epoch)
+            else {
                 continue;
             };
-            if a.request.timeout != 0 {
-                at(a.activity
-                    .saturating_add(u64::from(a.request.timeout) * 1_024_000));
-            }
-            if a.epoch == self.epoch {
-                let reorder = if tid >= 4 { 40_000_000 } else { 100_000_000 };
-                for packet in a.slots.iter().flatten() {
-                    at(packet.at.saturating_add(reorder));
-                }
+            let reorder = if tid >= 4 { 40_000_000 } else { 100_000_000 };
+            for packet in a.slots.iter().flatten() {
+                at(packet.at.saturating_add(reorder));
             }
         }
         next
-    }
-    fn expired(a: &Agreement, now: u64) -> bool {
-        a.phase == Phase::Active
-            && a.request.timeout != 0
-            && now.saturating_sub(a.activity) >= u64::from(a.request.timeout) * 1_024_000
     }
     pub fn request(&self, tid: u8, epoch: u64) -> Option<Request> {
         self.agreements
@@ -291,7 +362,7 @@ impl Owner {
     pub fn next(&mut self) -> Option<Work> {
         self.work.pop_front()
     }
-    pub fn activate(&mut self, tid: u8, epoch: u64, now: u64) -> bool {
+    pub fn activate(&mut self, tid: u8, epoch: u64) -> bool {
         let Some(a) = self
             .agreements
             .get_mut(usize::from(tid))
@@ -303,7 +374,6 @@ impl Owner {
             return false;
         }
         a.phase = Phase::Active;
-        a.activity = now;
         // agg-rx.c `__ieee80211_start_rx_ba_session`: a valid session
         // re-arms the one-shot DELBA for unexpected aggregation.
         self.unexpected &= !(1u8 << tid);
@@ -331,16 +401,6 @@ impl Owner {
         frame[28..30].copy_from_slice(&38u16.to_le_bytes());
         frame
     }
-    pub fn response_complete(&mut self, tid: u8, epoch: u64, now: u64) {
-        if let Some(a) = self
-            .agreements
-            .get_mut(usize::from(tid))
-            .and_then(Option::as_mut)
-            .filter(|a| a.phase == Phase::Active && a.epoch == epoch)
-        {
-            a.activity = now;
-        }
-    }
     pub fn active(&self, tid: u8) -> bool {
         self.agreements
             .get(usize::from(tid))
@@ -358,7 +418,9 @@ impl Owner {
                 .as_ref()
                 .is_some_and(|agreement| agreement.request.amsdu)
     }
-    pub fn stop(&mut self, tid: u8, notify: bool) {
+    /// Stop `tid` locally: drop its held subframes (mt76
+    /// `mt76_rx_aggr_shutdown`) and queue the firmware disable. No DELBA.
+    pub fn stop(&mut self, tid: u8) {
         let Some(a) = self
             .agreements
             .get_mut(usize::from(tid))
@@ -372,14 +434,24 @@ impl Owner {
         a.phase = Phase::Retiring;
         a.slots.iter_mut().for_each(|s| *s = None);
         self.ready.retain(|ready| ready.tid != tid);
-        // At most eight stop jobs plus the four bounded setup/repeat jobs.
+        // One job per TID: this Stop replaces a still queued Start.
         self.work
-            .retain(|w| !matches!(w, Work::Start(t, _) | Work::Repeat(t, _) if *t == tid));
-        self.work.push_back(Work::Stop(tid, a.epoch, notify));
+            .retain(|w| !matches!(w, Work::Start(t, _) if *t == tid));
+        self.work.push_back(Work::Stop(tid, a.epoch));
     }
+    /// The firmware disabled `tid`'s agreement. A replacement request
+    /// (another ADDBA during the stop) becomes a new reserved agreement
+    /// whose Start follows at once, as mac80211's RX_STOP -> RX_START.
     pub fn finish_stop(&mut self, tid: u8, epoch: u64) {
-        if self.request(tid, epoch).is_some() {
-            self.agreements[usize::from(tid)] = None;
+        if self.request(tid, epoch).is_none() {
+            return;
+        }
+        let replacement = self.agreements[usize::from(tid)]
+            .take()
+            .and_then(|a| a.replacement);
+        if let Some(request) = replacement.filter(|_| epoch == self.epoch) {
+            self.agreements[usize::from(tid)] = Some(Agreement::new(request, epoch));
+            self.work.push_back(Work::Start(tid, epoch));
         }
     }
     pub fn fence(&mut self) {
@@ -388,6 +460,7 @@ impl Owner {
         self.ready.clear();
         for a in self.agreements.iter_mut().flatten() {
             a.phase = Phase::Retiring;
+            a.replacement = None;
             a.slots.iter_mut().for_each(|s| *s = None);
         }
     }
@@ -460,6 +533,22 @@ impl Owner {
         }
         let a = self.agreements[usize::from(tid)].as_mut().unwrap();
         let delta = Self::distance(packet.sequence, a.head);
+        // mt76_rx_aggr_reorder: before the session's first in-window
+        // subframe (`!tid->started`) one behind the head is delivered as
+        // it is, unreordered; it still meets the PN check after reorder.
+        if !a.started {
+            if delta >= 2048 {
+                if self.ready.len() < MAX_READY {
+                    self.ready.push_back(Ready {
+                        tid,
+                        epoch: a.epoch,
+                        packet,
+                    });
+                }
+                return;
+            }
+            a.started = true;
+        }
         if delta >= 2048
             || a.slots
                 .iter()
@@ -490,7 +579,6 @@ impl Owner {
             return;
         };
         packet.at = now;
-        a.activity = now;
         *slot = Some(packet);
         Self::contiguous(a, &mut self.ready);
     }
@@ -502,17 +590,12 @@ impl Owner {
         Self::advance(a, &mut self.ready, ssn);
         Self::contiguous(a, &mut self.ready);
     }
+    /// Release held subframes whose reorder timeout passed. True when an
+    /// agreement retired, which never happens here since mt76 has no
+    /// recipient session timer (see [`Self::pending`]); callers keep the
+    /// flag to clear partial aggregate state on a retirement.
     pub fn tick(&mut self, now: u64) -> bool {
-        let mut retired = false;
         for tid in 0..TIDS {
-            if self.agreements[tid]
-                .as_ref()
-                .is_some_and(|a| Self::expired(a, now))
-            {
-                self.stop(tid as u8, true);
-                retired = true;
-                continue;
-            }
             if !self.active(tid as u8) {
                 continue;
             }
@@ -532,7 +615,7 @@ impl Owner {
                 Self::contiguous(a, &mut self.ready);
             }
         }
-        retired
+        false
     }
     pub fn pop(&mut self) -> Option<(u8, Packet)> {
         while let Some(ready) = self.ready.pop_front() {

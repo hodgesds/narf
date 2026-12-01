@@ -418,18 +418,27 @@ impl<B: Backend> Session<B> {
         ms: u64,
         mut f: impl FnMut(&mut B, &[u8]) -> Result<Option<T>, Error>,
     ) -> Result<T, Error> {
+        self.wait_station_rx_until(ms, &mut f, |_| Ok(())).await
+    }
+    pub(super) async fn wait_station_rx_until<T>(
+        &mut self,
+        ms: u64,
+        mut f: impl FnMut(&mut B, &[u8]) -> Result<Option<T>, Error>,
+        mut after_rx: impl FnMut(&mut B) -> Result<(), Error>,
+    ) -> Result<T, Error> {
         let own = self.own_rx_identity();
+        let modern = self.firmware.connac3;
         self.wait_split(ms, |backend, other, go| {
             for _ in 0..16 {
                 let Some(packet) = backend.receive_data_captured()? else {
                     break;
                 };
                 // The concurrent GO's copy goes to its demux queue.
-                let Some(packet) = Session::<B>::split_go(go, packet) else {
+                let Some(packet) = Session::<B>::split_go(go, packet, modern) else {
                     continue;
                 };
                 if let Some(other) = other.as_mut() {
-                    if super::scan::rx_native_with_amsdu(&packet.bytes)
+                    if super::scan::station_rx(&packet.bytes, modern)
                         .is_some_and(|native| owns_rx(other, own, &native))
                     {
                         push_demuxed(other, packet);
@@ -440,6 +449,7 @@ impl<B: Backend> Session<B> {
                     return Ok(Some(value));
                 }
             }
+            after_rx(backend)?;
             Ok(None)
         })
         .await

@@ -195,8 +195,9 @@ from turning into a kernel-side memory-corruption primitive.
 - The Stage-5 native EFI loader also supplies Multiboot2, with a small
   64-bit-to-32-bit mode bridge. It embeds all boot payloads in one PE image.
 - Memory map, RSDP copy, initramfs and framebuffer use the corresponding
-  Multiboot2 tags. Native EFI passes BGRX GOP only; other layouts remain
-  serial-only until the kernel framebuffer ABI describes channel masks.
+  Multiboot2 tags. Native EFI inspects active GOP framebuffers without
+  changing display mode, preferring one marked as a firmware console output.
+  It accepts packed 32-bit BGRX, including its explicit bitmask encoding.
 
 ### aarch64
 - Direct Linux/U-Boot FDT entry and the `BOOTAA64.EFI` removable-media

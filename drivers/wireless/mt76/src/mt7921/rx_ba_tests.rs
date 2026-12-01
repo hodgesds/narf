@@ -35,6 +35,9 @@ fn bar(tid: u8, ssn: u16) -> Vec<u8> {
     wrap(&frame, 6)
 }
 fn delba(tid: u8) -> Vec<u8> {
+    delba_on(tid, 6)
+}
+fn delba_on(tid: u8, channel: u8) -> Vec<u8> {
     let mut frame = vec![0; 30];
     frame[0] = 0xd0;
     frame[4..10].copy_from_slice(&OWN);
@@ -43,6 +46,12 @@ fn delba(tid: u8) -> Vec<u8> {
     frame[24..26].copy_from_slice(&[3, 2]);
     frame[26..28].copy_from_slice(&(0x0800 | u16::from(tid) << 12).to_le_bytes());
     frame[28..30].copy_from_slice(&39u16.to_le_bytes());
+    wrap(&frame, channel)
+}
+/// An ADDBA request with its own dialog token (`request_frame` uses 9).
+fn request_dialog(tid: u8, ssn: u16, window: u16, dialog: u8) -> Vec<u8> {
+    let mut frame = request_frame(tid, ssn, window, 0);
+    frame[26] = dialog;
     wrap(&frame, 6)
 }
 fn data(tid: u8, sequence: u16, pn: Option<u64>, value: u8) -> Vec<u8> {
@@ -359,6 +368,10 @@ kernel_test_in!(
     mt76_rx_ba_compressed_bar_hole_timeout_and_far_window_advance
 );
 
+/// mac80211 agg-rx.c:355-375: the same dialog token on a TID with a valid
+/// session is an "updated AddBA Req". With SUPPORTS_REORDERING_BUFFER (mt76)
+/// there is no `tid_rx`, so it is answered REQUEST_DECLINED (37) and the
+/// session, its firmware records and its reorder window stay as they are.
 fn duplicates_and_declines() -> Result<(), &'static str> {
     let mut session = joined(6, false, false)?;
     establish(&mut session, 0, 7, 0)?;
@@ -371,12 +384,16 @@ fn duplicates_and_declines() -> Result<(), &'static str> {
         .backend
         .packets
         .push_back(request_packet(0, 7, 32, 0, 6));
-    if session.receive_ethernet() != Ok(None) {
-        return Err("repeat ADDBA unexpectedly delivered data");
+    if session.receive_ethernet() != Ok(None)
+        || session.station.control_pending.len() != 1
+        || session.station.control_pending[0].get(24..29) != Some(&[3, 1, 9, 37, 0][..])
+        || session.station.rx_ba.pending(0)
+    {
+        return Err("same-dialog ADDBA on a live TID was not declined without firmware work");
     }
-    run(session.service_keys()).map_err(|_| "repeat ADDBA response")?;
-    if session.backend.frames.len() != before + 1 {
-        return Err("repeat ADDBA reset native sequence/PN records");
+    run(session.service_keys()).map_err(|_| "repeat ADDBA decline")?;
+    if session.backend.frames.len() != before + 1 || !session.station.rx_ba.active(0) {
+        return Err("same-dialog ADDBA reset native sequence/PN records");
     }
     for _ in 0..8 {
         session
@@ -385,13 +402,13 @@ fn duplicates_and_declines() -> Result<(), &'static str> {
             .push_back(request_packet(0, 7, 32, 0, 6));
     }
     consume(&mut session, "repeat BA flood unexpectedly delivered data")?;
-    if !session.station.control_pending.is_empty() {
-        return Err("response backpressure changed a duplicate accepted agreement into a decline");
+    if session.station.control_pending.len() != 4 {
+        return Err("repeated BA decline queue escaped its bound");
     }
     let before = session.backend.frames.len();
-    run(session.service_keys()).map_err(|_| "bounded repeated BA response flood")?;
+    run(session.service_keys()).map_err(|_| "bounded repeated BA decline flood")?;
     if session.backend.frames.len() != before + 4 {
-        return Err("repeated BA response queue escaped its bound");
+        return Err("repeated BA decline queue escaped its bound");
     }
     session.backend.packets.push_back(data(0, 7, None, 7));
     for n in [7, 8] {
@@ -407,7 +424,7 @@ fn duplicates_and_declines() -> Result<(), &'static str> {
         if case == 2 {
             packet[24 + 31] |= 1;
         } // fragmented SSN
-          // case3 is an incompatible active-TID renegotiation.
+          // case3 is a same-dialog renegotiation of the live TID.
         session.backend.packets.push_back(packet);
     }
     if session.receive_ethernet() != Ok(None) || session.station.control_pending.len() != 4 {
@@ -426,6 +443,206 @@ fn mt76_rx_ba_duplicate_admission_preserves_window_and_unsupported_requests_decl
 kernel_test_in!(
     "drivers/wireless/mt7921/rx_ba",
     mt76_rx_ba_duplicate_admission_preserves_window_and_unsupported_requests_decline
+);
+
+/// One firmware RX_STOP (WTBL window 0, STA_REC_BA ba_en 0) followed by
+/// RX_START for `ssn`/`window` and the success response for `dialog`, with
+/// no DELBA anywhere (`__ieee80211_stop_rx_ba_session(.., tx = false)`).
+fn restarted(
+    frames: &[(bool, Vec<u8>)],
+    ssn: u16,
+    window: u16,
+    dialog: u8,
+) -> Result<(), &'static str> {
+    let mut started = [0, 2, 0, 1, 0, 0, 0, 0];
+    started[4..6].copy_from_slice(&ssn.to_le_bytes());
+    started[6..8].copy_from_slice(&window.to_le_bytes());
+    if frames.len() != 5
+        || frames[0].1.get(80..82) != Some(&[0, 0][..])
+        || frames[1].1.get(63) != Some(&0)
+        || frames[2].1.get(80..82) != Some(&window.to_le_bytes()[..])
+        || frames[3].1.get(60..68) != Some(&started[..])
+        || frames[4].1.get(24..29) != Some(&[3, 1, dialog, 0, 0][..])
+        || frames
+            .iter()
+            .any(|(_, f)| f.first() == Some(&0xd0) && f.get(24..26) == Some(&[3, 2][..]))
+    {
+        return Err("local RX_STOP -> RX_START -> success response native order");
+    }
+    Ok(())
+}
+/// mac80211 agg-rx.c:377-384: an ADDBA with a new dialog token on a TID
+/// with a valid session tears that session down locally (no DELBA) and
+/// accepts the new request with its own SSN and window. mt76 drops the old
+/// reorder buffer (`mt76_rx_aggr_stop` -> `mt76_rx_aggr_shutdown`) before
+/// `mt76_rx_aggr_start` sets the new head. Before the new session's first
+/// in-window subframe a subframe behind the head is delivered unreordered
+/// (mt76/agg-rx.c `!tid->started`); after it, one is dropped. A request
+/// that follows a DELBA before its firmware stop starts a new session too.
+fn reoffer() -> Result<(), &'static str> {
+    let mut session = joined(6, false, false)?;
+    establish(&mut session, 0, 7, 0)?;
+    session.backend.packets.push_back(data(0, 8, None, 8));
+    if session.receive_ethernet() != Ok(None) {
+        return Err("re-offer gap fixture");
+    }
+    let before = session.backend.frames.len();
+    session
+        .backend
+        .packets
+        .push_back(request_dialog(0, 100, 16, 10));
+    if session.receive_ethernet() != Ok(None)
+        || session.station.rx_ba.active(0)
+        || !session.station.control_pending.is_empty()
+        || !session.keys_pending()
+    {
+        return Err("new-dialog ADDBA was declined or kept the old session live");
+    }
+    run(session.service_keys()).map_err(|_| "re-offer stop/start receipts")?;
+    restarted(&session.backend.frames[before..], 100, 16, 10)?;
+    if !session.station.rx_ba.active(0) {
+        return Err("re-offer did not activate the new session");
+    }
+    for (sequence, delivered) in [(99, true), (100, true), (98, false)] {
+        session
+            .backend
+            .packets
+            .push_back(data(0, sequence, None, sequence as u8));
+        let want = if delivered {
+            expected(sequence as u8)
+        } else {
+            None
+        };
+        if session.receive_ethernet() != Ok(want) {
+            return Err("new head: pre-start behind-head delivery or post-start drop");
+        }
+    }
+    session.backend.packets.push_back(data(0, 101, None, 101));
+    if session.receive_ethernet() != Ok(expected(101)) {
+        return Err("old reorder buffer leaked into the new session");
+    }
+    let before = session.backend.frames.len();
+    session.backend.packets.push_back(delba(0));
+    session
+        .backend
+        .packets
+        .push_back(request_dialog(0, 200, 8, 11));
+    consume(&mut session, "DELBA then ADDBA delivered data")?;
+    consume(&mut session, "DELBA then ADDBA delivered data")?;
+    if !session.station.control_pending.is_empty() || session.station.rx_ba.active(0) {
+        return Err("ADDBA after a DELBA was declined");
+    }
+    run(session.service_keys()).map_err(|_| "DELBA then ADDBA receipts")?;
+    restarted(&session.backend.frames[before..], 200, 8, 11)?;
+    session.backend.packets.push_back(data(0, 200, None, 200));
+    if !session.station.rx_ba.active(0) || session.receive_ethernet() != Ok(expected(200)) {
+        return Err("ADDBA after a DELBA did not start a session at its SSN");
+    }
+    Ok(())
+}
+fn mt76_rx_ba_new_dialog_readdba_restarts_session_locally_without_delba() -> TestResult {
+    reoffer().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/rx_ba",
+    mt76_rx_ba_new_dialog_readdba_restarts_session_locally_without_delba
+);
+
+/// MT7925 (CONNAC3) programs every BA agreement as mt7925_mcu_sta_ba does
+/// (mt7925/mcu.c:625-679): one STA_REC_UPDATE (UNI id 3) carrying only the
+/// 16-byte `sta_rec_ba_uni` {tid, ba_type, amsdu, ba_en = enable << tid,
+/// ssn, winsize, ba_rdd_rro, rsv[3]}, never a WTBL TLV (13). mac80211
+/// passes RX_START `amsdu = false`, `ssn` and the clamped `buf_size`;
+/// TX_OPERATIONAL `ssn = 0`, `tid_tx->buf_size` and `tid_tx->amsdu`; every
+/// stop zero `ssn`, `buf_size` and `amsdu`.
+fn connac3() -> Result<(), &'static str> {
+    let (mut session, bss, permission) = super::eht_tests::prepared80_with(false, 0x7925, false);
+    if super::vht_tests::join(&mut session, &bss, permission, false) != Ok(42) {
+        return Err("MT7925 HE station fixture");
+    }
+    let no_wtbl = |frames: &[(bool, Vec<u8>)]| {
+        frames
+            .iter()
+            .all(|(_, f)| super::vht_tests::record(f, 13).is_none())
+    };
+    // Recipient: literal UNI records, header bss 0 / WCID 1 / one TLV.
+    let start = session.backend.frames.len();
+    establish_window(&mut session, 3, 4094, 0, 32)?;
+    let f = &session.backend.frames[start..];
+    let rx_start = [
+        0, 1, 1, 0, 1, 0, 0, 0, 6, 0, 16, 0, 3, 2, 0, 8, 254, 15, 32, 0, 0, 0, 0, 0,
+    ];
+    if f.len() != 2
+        || f[0].1.get(34..36) != Some(&[3, 0][..])
+        || f[0].1.get(48..) != Some(&rx_start[..])
+        || f[1].1.get(24..29) != Some(&[3, 1, 9, 0, 0][..])
+        || !no_wtbl(f)
+    {
+        return Err("MT7925 RX_START is not one UNI STA_REC_BA before the response");
+    }
+    let start = session.backend.frames.len();
+    session.backend.packets.push_back(delba_on(3, 36));
+    consume(&mut session, "MT7925 recipient DELBA delivered data")?;
+    run(session.service_keys()).map_err(|_| "MT7925 RX_STOP receipt")?;
+    let f = &session.backend.frames[start..];
+    let rx_stop = [
+        0, 1, 1, 0, 1, 0, 0, 0, 6, 0, 16, 0, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    if f.len() != 1 || f[0].1.get(48..) != Some(&rx_stop[..]) || session.station.rx_ba.owns(3) {
+        return Err("MT7925 RX_STOP is not one zeroed UNI STA_REC_BA");
+    }
+    // Originator: the ADDBA, then one UNI record. The AP's response carries
+    // no A-MSDU bit, so amsdu stays 0.
+    session.backend.tx_ba_offer = Some((64, 0));
+    let start = session.backend.frames.len();
+    if run(session.negotiate_transmit_ba()) != Ok(true)
+        || !session.station.tx_ba.active()
+        || !session.backend.tx_ba_native
+    {
+        return Err("MT7925 originator did not activate on its UNI record");
+    }
+    let f = &session.backend.frames[start..];
+    let tx_start = [
+        0, 1, 1, 0, 1, 0, 0, 0, 6, 0, 16, 0, 0, 1, 0, 1, 0, 0, 64, 0, 0, 0, 0, 0,
+    ];
+    if f.len() != 2
+        || f[0].1.get(24..26) != Some(&[3, 0][..])
+        || f[1].1.get(48..) != Some(&tx_start[..])
+        || !no_wtbl(f)
+    {
+        return Err("MT7925 TX_OPERATIONAL is not one UNI STA_REC_BA after the ADDBA");
+    }
+    // The recipient's DELBA (initiator 0) stops TX, with no DELBA back.
+    let mut close = vec![0; 30];
+    close[0] = 0xd0;
+    close[4..10].copy_from_slice(&OWN);
+    close[10..16].copy_from_slice(&AP);
+    close[16..22].copy_from_slice(&AP);
+    close[24..26].copy_from_slice(&[3, 2]);
+    close[28..30].copy_from_slice(&39u16.to_le_bytes());
+    session.backend.packets.push_back(wrap(&close, 36));
+    consume(&mut session, "MT7925 originator DELBA delivered data")?;
+    let start = session.backend.frames.len();
+    run(session.service_keys()).map_err(|_| "MT7925 TX stop receipt")?;
+    let f = &session.backend.frames[start..];
+    let tx_stop = [
+        0, 1, 1, 0, 1, 0, 0, 0, 6, 0, 16, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    if f.len() != 1
+        || f[0].1.get(48..) != Some(&tx_stop[..])
+        || session.station.tx_ba.published()
+        || session.backend.tx_ba_native
+    {
+        return Err("MT7925 TX stop is not one zeroed UNI STA_REC_BA");
+    }
+    Ok(())
+}
+fn mt76_rx_ba_mt7925_programs_one_uni_sta_rec_ba_and_no_wtbl() -> TestResult {
+    connac3().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/rx_ba",
+    mt76_rx_ba_mt7925_programs_one_uni_sta_rec_ba_and_no_wtbl
 );
 
 fn arbitrary_windows() -> Result<(), &'static str> {
@@ -673,6 +890,11 @@ kernel_test_in!(
     mt76_rx_ba_nested_native_metadata_bad_tail_and_control_subframe_are_atomic
 );
 
+/// A peer DELBA retires both native records with no DELBA back. An idle
+/// agreement with a nonzero ADDBA timeout never retires itself: mt76 sets
+/// SUPPORTS_REORDERING_BUFFER, so mac80211 never arms the recipient
+/// `session_timer` (agg-rx.c:386-394) and mt76/agg-rx.c has only the
+/// reorder-release timeout.
 fn retirement() -> Result<(), &'static str> {
     for timeout in [false, true] {
         let mut session = joined(6, false, true)?;
@@ -682,23 +904,39 @@ fn retirement() -> Result<(), &'static str> {
             return Err("retirement pending data fixture");
         }
         if timeout {
+            let before = session.backend.frames.len();
             session
                 .backend
                 .ticks
-                .set(session.backend.ticks.get() + 21_000_000);
-        } else {
-            session.backend.packets.push_back(delba(0));
+                .set(session.backend.ticks.get() + 10_000_000_000);
+            // Only the reorder release (100 ms for TID 0) acts on the hole.
+            if session.receive_ethernet() != Ok(expected(2))
+                || !session.station.rx_ba.active(0)
+                || session.station.rx_ba.pending(0)
+                || session.station.rx_ba.next_deadline().is_some()
+            {
+                return Err("idle recipient agreement retired on its ADDBA timeout");
+            }
+            run(session.service_keys()).map_err(|_| "idle recipient service")?;
+            if session.backend.frames.len() != before || !session.station.rx_ba.active(0) {
+                return Err("idle recipient agreement sent native records or a DELBA");
+            }
+            session.backend.packets.push_back(data(0, 3, Some(3), 3));
+            if session.receive_ethernet() != Ok(expected(3)) {
+                return Err("idle recipient agreement stopped reordering");
+            }
         }
+        session.backend.packets.push_back(delba(0));
         if session.receive_ethernet() != Ok(None)
             || session.station.rx_ba.active(0)
             || !session.keys_pending()
         {
-            return Err("DELBA/inactivity did not close host RX before native waits");
+            return Err("DELBA did not close host RX before native waits");
         }
         let before = session.backend.frames.len();
         run(session.service_keys()).map_err(|_| "native BA stop receipts")?;
         let f = &session.backend.frames[before..];
-        if f.len() != if timeout { 3 } else { 2 }
+        if f.len() != 2
             || f[0].1.get(80..82) != Some(&[0, 0][..])
             || f[1].1.get(63) != Some(&0)
             || !session.station.rx_ba.records().is_empty()
@@ -706,20 +944,21 @@ fn retirement() -> Result<(), &'static str> {
             return Err("BA native disable/reset/recipient DELBA order");
         }
         // mt76_rx_aggr_reorder: with the agreement gone the subframe is
-        // delivered unreordered, after the PN check.
-        session.backend.packets.push_back(data(0, 1, Some(1), 1));
+        // delivered unreordered, after the PN check. The idle pass above
+        // already delivered PNs 2 and 3, so the subframe carries a fresh PN.
+        session.backend.packets.push_back(data(0, 1, Some(4), 1));
         if session.receive_ethernet() != Ok(expected(1)) {
             return Err("retired BA dropped a later A-MPDU subframe");
         }
     }
     Ok(())
 }
-fn mt76_rx_ba_delba_and_inactivity_retire_both_native_records() -> TestResult {
+fn mt76_rx_ba_delba_retires_both_native_records_and_idle_never_retires() -> TestResult {
     retirement().map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!(
     "drivers/wireless/mt7921/rx_ba",
-    mt76_rx_ba_delba_and_inactivity_retire_both_native_records
+    mt76_rx_ba_delba_retires_both_native_records_and_idle_never_retires
 );
 
 /// Linux mt76 `mt76_rx_aggr_reorder` (`agg-rx.c`) queues every frame for

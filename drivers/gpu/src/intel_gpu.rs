@@ -1041,7 +1041,13 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             narf_firmware::trusted_loader_authority().and_then(|write| write.derive().ok());
         match authority {
             Some(authority) => {
-                let _ = crate::intel_gpu_gen12_dmc::load_for_display(&window, family, &authority);
+                let identity = narf_bus::pci::read_config32(&cap, &device, 8)
+                    .ok()
+                    .filter(|v| *v != u32::MAX)
+                    .map(|v| (device.id.device, v as u8));
+                let _ = crate::intel_gpu_gen12_dmc::load_for_display(
+                    &window, family, identity, &authority,
+                );
             }
             None => {
                 use core::fmt::Write as _;
@@ -1122,7 +1128,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     let mut firmware_scanout = None;
     let mut panel_mode: Option<crate::intel_gpu_modeset::Mode> = None;
     if external_only {
-        firmware_scanout = crate::intel_gpu_vram::boot_framebuffer().and_then(|fb| {
+        let boot_fb = crate::intel_gpu_vram::boot_framebuffer();
+        firmware_scanout = boot_fb.and_then(|fb| {
             let io = dev.mode_window();
             let scanout = firmware_display::scanout(&io, dev.gmadr.phys.raw(), dev.gmadr.len, fb);
             if scanout.is_none() {
@@ -1134,6 +1141,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         log_probe(
             if firmware_scanout.is_some() {
                 "external-only VBT, retaining the active firmware framebuffer for fixed-mode KMS"
+            } else if boot_fb.is_none() {
+                "external-only VBT, no boot framebuffer was handed to the Intel display driver"
             } else {
                 "external-only VBT, no active linear firmware primary matched the boot framebuffer"
             },

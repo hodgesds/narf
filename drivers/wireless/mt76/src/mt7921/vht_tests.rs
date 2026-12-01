@@ -91,7 +91,17 @@ fn ht_rx2_basic(ies: &mut [u8], mandatory: bool) {
 }
 #[inline(never)]
 pub(super) fn prepared(width: u8, secure: bool) -> (NativeSession, ScanBss, TxPermission) {
-    let (mut session, mut bss) = super::wmm_tests::prepared(true, secure);
+    prepared_on(width, secure, 0)
+}
+#[inline(never)]
+/// [`prepared`] on the radio `chip_id` reports (`0x7925`: the CONNAC3
+/// record layouts).
+pub(super) fn prepared_on(
+    width: u8,
+    secure: bool,
+    chip_id: u16,
+) -> (NativeSession, ScanBss, TxPermission) {
+    let (mut session, mut bss) = super::wmm_tests::prepared_with_chip(true, secure, chip_id);
     session.backend.station_channel = 36;
     bss.channel = 36;
     let (ht, vht) = elements(width, 36);

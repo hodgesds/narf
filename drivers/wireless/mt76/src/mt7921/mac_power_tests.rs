@@ -77,6 +77,9 @@ impl registers::Io for Hif {
         }
         if offset == MT_HIF_REMAP_L1 || offset == MT7925_HIF_REMAP_L1 {
             self.selector
+        } else if self.did == MTK_DEV_MT7925 && offset == 0x131100 && self.selector >> 16 == 0x1801
+        {
+            0xc0
         } else if offset == 0xe0010 {
             self.own
         } else if Some(offset) == self.reset_window() {
@@ -229,7 +232,14 @@ kernel_test_in!(
 fn mt76_probe_power_mt7925_reset_uses_connac3_address() -> TestResult {
     let mut hif = Hif::new();
     hif.did = MTK_DEV_MT7925;
-    if mac_power::initialize(&mut hif) != Ok(())
+    if mac_power::give_firmware(&mut hif).and_then(|_| mac_power::take_driver(&mut hif)) != Ok(())
+        || mac_power::initialize_owned_mt7925(&mut hif) != Ok(())
+        || !hif.writes.starts_with(&[
+            (0xe0010, 1),
+            (0xe0010, 2),
+            (0x131100, 0xc2),
+            (0x0f0140, 0xa0000010),
+        ])
         || hif.resets != 1
         || hif.holds != vec![50]
         || hif.selector != 0xa5a51234
@@ -244,4 +254,26 @@ fn mt76_probe_power_mt7925_reset_uses_connac3_address() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/mt7921",
     mt76_probe_power_mt7925_reset_uses_connac3_address
+);
+
+fn mt76_probe_mt7925_requires_matching_silicon() -> TestResult {
+    use super::pci_common::{effective_chip, ProbeError};
+    for did in [MTK_DEV_MT7925, MTK_DEV_MT7925_ALT] {
+        if effective_chip(did, MTK_DEV_MT7925, 0) != Ok(MTK_DEV_MT7925)
+            || effective_chip(did, MTK_DEV_MT7922, 0) != Err(ProbeError::UnsupportedChip)
+            || effective_chip(did, 0, 0) != Err(ProbeError::UnsupportedChip)
+        {
+            return TestResult::Fail("MT7925 PCI and silicon identity mismatch");
+        }
+    }
+    if effective_chip(MTK_DEV_MT7922, MTK_DEV_MT7925, 0) != Err(ProbeError::UnsupportedChip)
+        || effective_chip(MTK_DEV_MT7961, MTK_DEV_MT7961, MT_HW_BOUND_DBDC) != Ok(MTK_DEV_MT7920)
+    {
+        return TestResult::Fail("MT7925 probe changed CONNAC2 identity handling");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921",
+    mt76_probe_mt7925_requires_matching_silicon
 );

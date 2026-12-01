@@ -702,3 +702,216 @@ kernel_test_in!(
     "drivers/wireless/mt7921/scan",
     mcu_active_scan_timeout_and_dropped_waiter_require_verified_recovery
 );
+
+/// Continue from a ready radio and exercise the same owner entry point used by iw.
+/// Capture actual host-to-MCU frames, including the regulatory setup and restore.
+fn mt7925_foreground_scan_delivers_bss_and_orders_unified_commands() -> TestResult {
+    let mut session = Session::new_boxed(Model::new(), firmware(32));
+    if run(session.run()).is_err() || run(session.initialize_radio()).is_err() {
+        return TestResult::Fail("radio fixture setup");
+    }
+    session.firmware.connac3 = true;
+    let mut packet = scan_beacon(6, b"scan-fixture");
+    // Replace the fixture's CONNAC2 prefix, preserving its 802.11 MPDU.
+    let mut descriptor = vec![0u8; 48];
+    descriptor[4..8].copy_from_slice(&((1u32 << 18) | (3 << 23)).to_le_bytes());
+    descriptor[13] = 6;
+    descriptor[44..48].copy_from_slice(&[100, 120, 0, 0]);
+    descriptor.extend_from_slice(&packet.split_off(32));
+    let length = descriptor.len() as u32;
+    descriptor[..4].copy_from_slice(&(0x7801_0000 | length).to_le_bytes());
+    let mut corrupted = descriptor.clone();
+    corrupted[15] |= 1; // CONNAC3 FCS error
+    session.backend.packets.push_back(corrupted);
+    session.backend.packets.push_back(descriptor);
+    let before = session.backend.frames.len();
+    let Ok(report) = run(session.scan_passive(&[6, 36])) else {
+        return TestResult::Fail("MT7925 passive scan / unsolicited completion before ACK");
+    };
+    let frames = &session.backend.frames[before..];
+    let ids: Vec<_> = frames
+        .iter()
+        .map(|(_, f)| u16::from_le_bytes([f[34], f[35]]))
+        .collect();
+    if ids != [1, 2, 0x15, 8, 0x16] || frames[0].1[49] != 0xff || frames[1].1[59] != 0xff {
+        return TestResult::Fail("MT7925 station setup uses the wrong protocol or band");
+    }
+    let domain = &frames[2].1[48..];
+    let filter = &frames[3].1[48..];
+    if filter.len() != 72 || filter[4..9] != [12, 0, 68, 0, 1] || filter[16..21] != [0, 8, 0, 0, 2]
+    {
+        return TestResult::Fail("MT7925 unassociated beacon RX filter");
+    }
+    let request = &frames[4].1[48..];
+    if domain[8..10] != [2, 0]
+        || domain[16..].chunks_exact(8).any(|e| e[4..] != [2, 0, 0, 0])
+        // ieee80211_prep_hw_scan builds the band elements for a passive
+        // scan as well: a scan IE TLV per band follows MISC.
+        || request.get(556..558) != Some(&[13, 0][..])
+        || request[562] != 1
+        || request[564..566] != [1, 8]
+        || request[..11] != [0x81, 0, 0, 0, 1, 0, 20, 0, 0, 0, 32]
+        || request[24..30] != [10, 0, 0x70, 1, 1, 0]
+        || request[392..402] != [11, 0, 16, 0, 255, 255, 255, 255, 255, 255]
+        || request[408..420] != [12, 0, 136, 0, 4, 2, 0, 0, 1, 6, 2, 36]
+        || request[544..548] != [14, 0, 12, 0]
+    {
+        return TestResult::Fail("MT7925 passive scan/domain wire format");
+    }
+    if report.received != 2
+        || report.ignored != 1
+        || report.beaconed.len() != 1
+        || report.bss.len() != 1
+        || report.bss[0].ssid != b"scan-fixture"
+        || report.bss[0].signal_dbm != Some(-50)
+        || report.bss[0].channel != 6
+    {
+        return TestResult::Fail("MT7925 forwarded management RXD or BSS reporting");
+    }
+
+    let before = session.backend.frames.len();
+    let opts = ScanOptions {
+        extra_ies: &[221, 3, 1, 2, 3],
+        random_mac: Some(narf_wireless::ScanRandomMac {
+            addr: [2, 1, 2, 3, 4, 5],
+            mask: [255; 6],
+        }),
+    };
+    if run(session.scan_with_options_and_policy(&[6], &[b"hidden".to_vec()], opts, || Ok(policy())))
+        .is_err()
+    {
+        return TestResult::Fail("MT7925 directed scan");
+    }
+    let frames = &session.backend.frames[before..];
+    let ids: Vec<_> = frames.iter().map(|(_, f)| f[34]).collect();
+    if ids != [0x2c, 0x15, 0x16, 0x15] {
+        return TestResult::Fail("MT7925 active scan power/domain order");
+    }
+    let sku = &frames[0].1[48..];
+    let req = &frames[2].1[48..];
+    if sku.len() != 502
+        || sku[4..8] != [1, 0, 0xf2, 0x01]
+        || sku[12..15] != [1, 1, 1]
+        || sku[16..18] != *b"US"
+        || sku[52] != 6
+        || sku[53..].iter().any(|&n| n != 28)
+        || req[8..11] != [1, 2, 33]
+        || req[28..30] != [4, 1]
+        || req[32..42] != *b"\x06\0\0\0hidden"
+        || req[548..554] != [2, 1, 2, 3, 4, 5]
+    {
+        return TestResult::Fail("MT7925 SKU ceiling, probe SSID or random address");
+    }
+    // mt7925_mcu_build_scan_ie_tlv: the 2.4 GHz UNI_SCAN_IE carries
+    // mac80211's band elements (ieee80211_put_preq_ies_band: Supported and
+    // Extended Supported Rates of mt76_rates, HT Capabilities when the sband
+    // has HT). The userspace vendor element falls in mac80211's
+    // `common_ies`, which mt7925 never sends.
+    let ie = &req[556..];
+    let rates = [1, 8, 2, 4, 11, 22, 12, 18, 24, 36, 50, 4, 48, 72, 96, 108];
+    let body = ie.get(8..).unwrap_or_default();
+    let ht = body.get(rates.len()..).unwrap_or_default();
+    if ie.get(..2) != Some(&[13, 0][..])
+        || usize::from(u16::from_le_bytes([ie[2], ie[3]])) != ie.len()
+        || usize::from(u16::from_le_bytes([ie[4], ie[5]])) != body.len()
+        || ie[6] != 1
+        || !body.starts_with(&rates)
+        || !(ht.is_empty() || ht.len() == 28 && ht[..2] == [45, 26])
+    {
+        return TestResult::Fail("MT7925 probe request elements");
+    }
+
+    // Both bands: one UNI_SCAN_IE each, the userspace elements spliced in
+    // mac80211's order (Request before Extended Supported Rates, Extended
+    // Capabilities before VHT; the vendor element is a common IE and is
+    // not sent); no 5 GHz CCK rates.
+    let before = session.backend.frames.len();
+    let user = [10, 1, 0, 127, 2, 0, 0, 221, 3, 1, 2, 3];
+    let opts = ScanOptions {
+        extra_ies: &user,
+        random_mac: None,
+    };
+    if run(session.scan_with_options_and_policy(&[6, 36], &[Vec::new()], opts, || Ok(policy())))
+        .is_err()
+    {
+        return TestResult::Fail("MT7925 dual-band wildcard scan");
+    }
+    let Some(req) = session.backend.frames[before..]
+        .iter()
+        .find(|(_, f)| f.get(34) == Some(&0x16))
+        .map(|(_, f)| &f[48..])
+    else {
+        return TestResult::Fail("MT7925 dual-band scan request missing");
+    };
+    let mut bands = Vec::new();
+    let mut tlvs = &req[4..];
+    while tlvs.len() >= 4 {
+        let len = usize::from(u16::from_le_bytes([tlvs[2], tlvs[3]]));
+        if len < 4 || len > tlvs.len() {
+            return TestResult::Fail("MT7925 scan TLV framing");
+        }
+        if tlvs[..2] == [13, 0] {
+            bands.push((tlvs[6], tlvs[8..len].to_vec()));
+        }
+        tlvs = &tlvs[len..];
+    }
+    // Drop the capability elements this radio adds; the rest is fixed.
+    let strip = |ies: &[u8]| {
+        let mut out = Vec::new();
+        let mut rest = ies;
+        while rest.len() >= 2 && rest.len() >= 2 + usize::from(rest[1]) {
+            let end = 2 + usize::from(rest[1]);
+            if rest[0] != 45 && rest[0] != 191 {
+                out.extend_from_slice(&rest[..end]);
+            }
+            rest = &rest[end..];
+        }
+        out
+    };
+    let two: Vec<u8> = [
+        &[1, 8, 2, 4, 11, 22, 12, 18, 24, 36][..],
+        &[10, 1, 0],
+        &[50, 4, 48, 72, 96, 108],
+        &[127, 2, 0, 0],
+    ]
+    .concat();
+    let five: Vec<u8> = [
+        &[1, 8, 12, 18, 24, 36, 48, 72, 96, 108][..],
+        &[10, 1, 0, 127, 2, 0, 0],
+    ]
+    .concat();
+    let ids = |ies: &[u8]| {
+        let mut out = Vec::new();
+        let mut rest = ies;
+        while rest.len() >= 2 && rest.len() >= 2 + usize::from(rest[1]) {
+            out.push(rest[0]);
+            rest = &rest[2 + usize::from(rest[1])..];
+        }
+        out
+    };
+    if bands.len() != 2
+        || bands[0].0 != 1
+        || bands[1].0 != 2
+        || strip(&bands[0].1) != two
+        || strip(&bands[1].1) != five
+        || ids(&bands[0].1).contains(&191)
+    {
+        return TestResult::Fail("MT7925 per-band probe request elements or their order");
+    }
+    // HT follows the rates; VHT, when present, follows Extended
+    // Capabilities, on 5 GHz only.
+    for (band, ies) in &bands {
+        let ids = ids(ies);
+        let at = |id: u8| ids.iter().position(|&x| x == id);
+        if at(45).is_some_and(|ht| at(127).is_none_or(|ext| ht > ext))
+            || *band == 2 && at(191).is_some_and(|vht| at(127).is_none_or(|ext| vht < ext))
+        {
+            return TestResult::Fail("MT7925 capability element order");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7925/scan",
+    mt7925_foreground_scan_delivers_bss_and_orders_unified_commands
+);

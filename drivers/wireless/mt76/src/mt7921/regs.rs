@@ -68,12 +68,7 @@ pub const ALL_DEV_IDS: &[u16] = &[
     MTK_DEV_MT7925_ALT,
 ];
 
-/// True when `did` is an MT7925 PCI id — `0x7925` or its `0x0717`
-/// alias. Per-chip branches (DMA layout, register map) key off this,
-/// not off the raw `MT_HW_CHIPID` value: the probe's chip-id gate
-/// (`pci.rs:406`) is still closed for MT7925 pending the Q1 hardware
-/// read, so the PCI id is the only 7925 identity the driver can
-/// trust today.
+/// MT7925 PCI IDs share the CONNAC3 register windows and DMA layout.
 pub const fn is_mt7925_did(did: u16) -> bool {
     matches!(did, MTK_DEV_MT7925 | MTK_DEV_MT7925_ALT)
 }
@@ -89,6 +84,9 @@ pub const fn is_mt7925_did(did: u16) -> bool {
 pub const MT_HW_CHIPID: u32 = 0x70010200;
 /// 32-bit chip revision (8-bit field in low byte).
 pub const MT_HW_REV: u32 = 0x70010204;
+/// MT7925 probe enables EMI sleep protection before WFSYS reset (mt792x_regs.h).
+pub const MT_HW_EMI_CTL: u32 = 0x18011100;
+pub const MT_HW_EMI_CTL_SLPPROT_EN: u32 = 1 << 1;
 /// 32-bit "HW bound" register. Bit 7 distinguishes MT7920 from
 /// MT7961 — see `chip_re_id_on_bound`.
 pub const MT_HW_BOUND: u32 = 0x70010020;
@@ -287,6 +285,8 @@ pub const MT7921_RX_RING_COUNT: usize = 2;
 /// MT7925 TX queue ids — per upstream `mt7925.h:218-241`
 /// (`enum mt7925_txq_id`). CONNAC3 numbering differs from CONNAC2:
 /// MCU_WM is 15 (not 17) and FWDL keeps 16.
+pub const MT7925_BAND_AUTO: u8 = 0xff;
+
 pub const MT7925_TXQ_BAND0: u8 = 0;
 /// TX queue 1 — BAND1 data. In the enum, but not wired in the MT7925
 /// DMA layout (no BAND1 data ring), so `mt7925_tx_ring_regs` rejects it.

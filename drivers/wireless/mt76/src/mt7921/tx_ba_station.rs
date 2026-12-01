@@ -1,5 +1,13 @@
 //! Completed originator protocol/control before native aggregate eligibility.
 use super::{station::Command, Backend, Error, Session, Stage, State};
+use alloc::{collections::VecDeque, vec::Vec};
+
+/// Ethernet frames received while an originator setup polls the RX path,
+/// with the receive epoch each was decoded under.
+pub(super) type Held = VecDeque<(u64, Vec<u8>)>;
+/// Bound on [`Held`]: one second of ADDBA wait at a modest data rate. A
+/// frame beyond it is dropped, as an overflowing socket queue would.
+const HELD: usize = 512;
 
 impl<B: Backend> Session<B> {
     /// First fresh-peer TID0 agreement only. Existing QoS sequence state is
@@ -60,7 +68,12 @@ impl<B: Backend> Session<B> {
         if !started {
             return Ok(false);
         }
+        self.station
+            .tx_ba
+            .get_mut(tid)?
+            .set_uni(crate::mt7921::mlo::is_connac3(info));
         self.stage(Stage::StaRecord);
+        let mut held = Held::new();
         let result = async {
             self.send_management(
                 &self.station.tx_ba.get(tid)?.request(),
@@ -70,7 +83,7 @@ impl<B: Backend> Session<B> {
             let started = self.backend.now_ns();
             for _ in 0..2500 {
                 self.check_station_tx()?;
-                self.poll_originator_frames(associated)?;
+                self.poll_originator_frames(associated, &mut held)?;
                 if self
                     .station
                     .security
@@ -96,27 +109,22 @@ impl<B: Backend> Session<B> {
                 return Ok(false);
             }
             self.station.tx_ba.get_mut(tid)?.configuring(); // retain uncertainty before first native wait.
-            self.exchange_station(
-                Command::Unified { id: 3 },
-                &self.station.tx_ba.get(tid)?.wtbl(self.station.link, true),
-            )
-            .await?;
-            self.exchange_station(
-                Command::Unified { id: 3 },
-                &self
-                    .station
-                    .tx_ba
-                    .get(tid)?
-                    .station(self.station.link, true),
-            )
-            .await?;
+            for record in self
+                .station
+                .tx_ba
+                .get(tid)?
+                .records(self.station.link, true)?
+            {
+                self.exchange_station(Command::Unified { id: 3 }, &record)
+                    .await?;
+            }
             self.station
                 .tx_ba
                 .get_mut(tid)?
                 .activate(self.backend.now_ns())?;
             // Control waits may have collected a later peer close, DELBA or
             // key challenge. Process those before handing packets to firmware.
-            self.poll_originator_frames(associated)?;
+            self.poll_originator_frames(associated, &mut held)?;
             if self.station.tx_ba.get(tid)?.pending(self.backend.now_ns())
                 || self
                     .station
@@ -134,12 +142,22 @@ impl<B: Backend> Session<B> {
         match result {
             Ok(active) => {
                 self.state = restore;
+                self.deliver_originator_frames(associated, held)?;
                 Ok(active)
             }
             Err(error) => Err(self.fail_data(error)),
         }
     }
-    pub(super) fn poll_originator_frames(&mut self, associated: State) -> Result<(), Error> {
+    /// Run the station RX path while an originator setup waits. Its
+    /// Ethernet frames are held in `held`, not dropped: their sequence/PN
+    /// state has already advanced, and mac80211 keeps delivering RX while a
+    /// TX aggregation session is set up (agg-tx.c never stops RX).
+    /// [`Self::deliver_originator_frames`] hands them over afterwards.
+    pub(super) fn poll_originator_frames(
+        &mut self,
+        associated: State,
+        held: &mut Held,
+    ) -> Result<(), Error> {
         let running = self.state;
         // Exclusive borrowed owner: this transient state is never held over
         // an await or published to another producer. RX uses the same genuine
@@ -150,12 +168,43 @@ impl<B: Backend> Session<B> {
             if self.state == associated {
                 self.state = running;
             }
-            result?;
+            if let Some(frame) = result? {
+                if held.len() < HELD {
+                    held.push_back((self.receive_epoch, frame));
+                }
+            }
             if self.backend.receive_idle()? {
                 return Ok(());
             }
         }
         Err(Error::EventOverflow)
+    }
+    /// Queue the frames [`Self::poll_originator_frames`] held for the next
+    /// receive, in arrival order, as `wait_associated_scan` hands over its
+    /// own. A frame decoded before a key or association fence is dropped.
+    pub(super) fn deliver_originator_frames(
+        &mut self,
+        associated: State,
+        held: Held,
+    ) -> Result<(), Error> {
+        if held.is_empty() {
+            return Ok(());
+        }
+        let running = self.state;
+        self.state = associated;
+        let mut result = Ok(());
+        for (epoch, frame) in held {
+            match self.receive_current(epoch) {
+                Ok(true) => self.station.received_msdu.push_back(frame),
+                Ok(false) => {}
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
+        }
+        self.state = running;
+        result
     }
     pub(super) async fn service_transmit_ba(&mut self) -> Result<(), Error> {
         self.station.tx_ba.tick(self.backend.now_ns());
@@ -189,20 +238,14 @@ impl<B: Backend> Session<B> {
             return Err(Error::Busy);
         }
         if self.station.tx_ba.get(tid)?.published() {
-            self.exchange(
-                Command::Unified { id: 3 },
-                &self.station.tx_ba.get(tid)?.wtbl(self.station.link, false),
-            )
-            .await?;
-            self.exchange(
-                Command::Unified { id: 3 },
-                &self
-                    .station
-                    .tx_ba
-                    .get(tid)?
-                    .station(self.station.link, false),
-            )
-            .await?;
+            for record in self
+                .station
+                .tx_ba
+                .get(tid)?
+                .records(self.station.link, false)?
+            {
+                self.exchange(Command::Unified { id: 3 }, &record).await?;
+            }
         }
         if self.station.tx_ba.get(tid)?.notify() && self.station.tx_ba.get(tid)?.remote() {
             self.send_management(

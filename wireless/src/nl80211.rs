@@ -210,6 +210,22 @@ pub fn notify_sched_scan_stopped(name: &str) {
     }
 }
 
+/// One kernel-log line per `NL80211_CMD_DISCONNECT` emitted (the generic
+/// netlink layer names only the first event of each kind per boot): the
+/// reason, whether the AP sent it (`NL80211_ATTR_DISCONNECTED_BY_AP`) or it
+/// was generated locally, and what caused it. A disconnect is rare; every
+/// one must be attributable from the log alone.
+#[cold]
+#[inline(never)]
+pub(crate) fn note_disconnect_event(name: &str, reason: u16, from_ap: bool, cause: &str) {
+    let origin = if from_ap {
+        "by AP"
+    } else {
+        "locally generated"
+    };
+    narf_console::klog!("nl80211: {name}: DISCONNECT event (reason {reason}, {origin}): {cause}");
+}
+
 /// Report a driver's completed link-down transition
 /// (`nl80211_send_disconnected` from `__cfg80211_disconnected`): the
 /// reason code (omitted when 0) and, when the AP sent the
@@ -223,6 +239,7 @@ pub fn notify_disconnect(name: &str, reason: u16, from_ap: bool) {
     let Some(iface) = narf_net::iface::lookup(name) else {
         return;
     };
+    note_disconnect_event(name, reason, from_ap, "the driver reported the link down");
     // `__cfg80211_disconnected`: the connection owner is released
     // (`wdev->conn_owner_nlportid = 0`) before `nl80211_send_disconnected`,
     // which leads with NL80211_ATTR_WIPHY.

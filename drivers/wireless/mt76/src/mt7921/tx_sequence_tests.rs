@@ -27,7 +27,7 @@ fn proofs() -> Result<(), &'static str> {
             let txs = report(pid, tid, 1, 4095);
             if status_first {
                 owner
-                    .receive(&txs)
+                    .receive(false, &txs)
                     .map_err(|_| "native status before terminal")?;
             } else {
                 owner.terminal(packet_tx::Completion {
@@ -45,7 +45,7 @@ fn proofs() -> Result<(), &'static str> {
                 });
             } else {
                 owner
-                    .receive(&txs)
+                    .receive(false, &txs)
                     .map_err(|_| "native status after terminal")?;
             }
             if owner.take(tid) != Ok(Some(4095)) {
@@ -60,7 +60,7 @@ fn proofs() -> Result<(), &'static str> {
                 token: 8,
                 status: 0,
             });
-            owner.receive(&txs).map_err(|_| "late old PID")?;
+            owner.receive(false, &txs).map_err(|_| "late old PID")?;
             if owner.take(tid) != Ok(None) {
                 return Err("old status aliased a later sample");
             }
@@ -87,9 +87,11 @@ fn proofs() -> Result<(), &'static str> {
             .ok_or("reused PID absent")?;
         owner.begin(5, 1).map_err(|_| "reused native token")?;
         let bytes = report(pid, 5, 1, turn);
-        owner.receive(&bytes).map_err(|_| "terminal native TXS")?;
         owner
-            .receive(&bytes)
+            .receive(false, &bytes)
+            .map_err(|_| "terminal native TXS")?;
+        owner
+            .receive(false, &bytes)
             .map_err(|_| "idempotent duplicate pre-retirement TXS")?;
         if owner.take(5) != Ok(None) {
             return Err("duplicate TXS replaced native packet retirement");
@@ -134,7 +136,7 @@ fn invalid() -> Result<(), &'static str> {
             6 => bytes[8..12].copy_from_slice(&((3u32 << 26) | (2 << 23)).to_le_bytes()),
             _ => bytes[10] |= 1,
         }
-        let result = owner.receive(&bytes);
+        let result = owner.receive(false, &bytes);
         if fault == 7 {
             if result.is_err() || owner.take(3) != Err(Error::Rejected(1)) {
                 return Err("failed native TXS accepted as current sequence");
@@ -201,7 +203,7 @@ fn mt76_tx_status_rate_sampling() -> Result<(), &'static str> {
     // VHT MCS9 2 SS at 80 MHz.
     let vht = 4 << 6 | 9 | 1 << 10;
     owner
-        .receive(&rate_report_bytes(pid, 1, vht, 2, false))
+        .receive(false, &rate_report_bytes(pid, 1, vht, 2, false))
         .map_err(|_| "rate report refused")?;
     let report = owner.rate_report().ok_or("no rate report")?;
     if (report.wcid, report.tx_rate, report.bw, report.failures) != (1, vht, 2, 0) {
@@ -209,7 +211,7 @@ fn mt76_tx_status_rate_sampling() -> Result<(), &'static str> {
     }
     // Another WCID's or PID's report is not this sample's.
     owner
-        .receive(&rate_report_bytes(pid, 2, 0, 0, true))
+        .receive(false, &rate_report_bytes(pid, 2, 0, 0, true))
         .map_err(|_| "foreign report")?;
     if owner.rate_report() != Some(report) {
         return Err("foreign report taken");
@@ -224,7 +226,7 @@ fn mt76_tx_status_rate_sampling() -> Result<(), &'static str> {
     let next = owner.rate_pid(1, 260 * ms).ok_or("no sample after HZ/4")?;
     owner.begin_rate(10);
     owner
-        .receive(&rate_report_bytes(next, 1, vht, 2, true))
+        .receive(false, &rate_report_bytes(next, 1, vht, 2, true))
         .map_err(|_| "failed report refused")?;
     let failed = owner.rate_report().ok_or("no report")?;
     if failed.failures != 1 || failed.sequence != report.sequence + 1 {
@@ -259,4 +261,59 @@ fn mt76_tx_status_rate_sampling_test() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/mt7921/station",
     mt76_tx_status_rate_sampling_test
+);
+
+fn mt7925_tx_status_uses_connac3_offsets_and_stride() -> TestResult {
+    let mut bytes = [0; 112];
+    bytes[..4].copy_from_slice(&112u32.to_le_bytes());
+    for (i, pid) in [5u8, 9].into_iter().enumerate() {
+        let start = 16 + i * 48;
+        let status = (4u32 << 29) | (u32::from(i == 1) << 16) | 75;
+        bytes[start..start + 4].copy_from_slice(&status.to_le_bytes());
+        bytes[start + 8..start + 12].copy_from_slice(&(0x812u32 << 16).to_le_bytes());
+        bytes[start + 15] = pid;
+    }
+    if !matches!(reports(true, &bytes).as_deref(),
+        Ok([first, second]) if first.pid == 5 && first.wcid == 0x812 && first.bw == 4
+            && !first.failed && second.pid == 9 && second.failed)
+    {
+        return TestResult::Fail("MT7925 TX status PID, radio rate or ACK error");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7925/station",
+    mt7925_tx_status_uses_connac3_offsets_and_stride
+);
+
+fn mt76_managed_station_ack_matches_the_published_peer_and_pid() -> TestResult {
+    let mut owner = Owner::new();
+    let Ok(Some(old)) = owner.start_mlme(1, 0) else {
+        return TestResult::Fail("first managed request");
+    };
+    owner.finish_mlme(true, 100);
+    let Ok(Some(pid)) = owner.start_mlme(1, 200) else {
+        return TestResult::Fail("second managed request");
+    };
+    if old == pid
+        || owner.receive(false, &report(old, 0, 1, 0)).is_err()
+        || owner.receive(false, &report(pid, 0, 2, 0)).is_err()
+        || owner.mlme_ack().is_some()
+    {
+        return TestResult::Fail("late or foreign TXS acknowledged the next request");
+    }
+    let mut nack = report(pid, 0, 1, 0);
+    nack[10] |= 1;
+    if owner.receive(false, &nack).is_err() || owner.mlme_ack() != Some(false) {
+        return TestResult::Fail("matching native ACK timeout missing");
+    }
+    owner.finish_mlme(true, 300);
+    if owner.occupied != [0; 2] {
+        return TestResult::Fail("retired management reports leaked PIDs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/join/retry",
+    mt76_managed_station_ack_matches_the_published_peer_and_pid
 );

@@ -3,15 +3,32 @@
 //! (mt76_connac_mcu_sched_scan_req + mt76_connac_mcu_sched_scan_enable)
 //! and mt7921_scan_work's MCU_EVENT_SCHED_SCAN_DONE, after which mac80211
 //! reports the BSSs the firmware's scan cycle received
-//! (ieee80211_sched_scan_results). The request is the same CONNAC2
-//! network-list offload WoWLAN net-detect programs (`nlo::Plan`), with the
-//! same channel and probe-permission checks.
+//! (ieee80211_sched_scan_results). MT7925 is mt7925_start_sched_scan /
+//! mt7925_stop_sched_scan (UNI SCAN_REQ with mt7925_mcu_sched_scan_req and
+//! mt7925_mcu_sched_scan_enable) and mt7925_scan_work's UNI SCAN_DONE NLO
+//! TLV. The request is the network-list offload WoWLAN net-detect programs
+//! (`nlo::Plan`), with the same channel and probe-permission checks.
 use super::*;
 use crate::mt7921::wowlan_nlo;
 use narf_wireless::NetDetectConfig;
 
 /// `MCU_EVENT_SCHED_SCAN_DONE`: one scheduled scan cycle finished.
 pub(in crate::mt7921::firmware_transport) const SCHED_SCAN_DONE: u8 = 0x23;
+
+/// Whether `event` reports a scheduled scan cycle's results: CONNAC2
+/// MCU_EVENT_SCHED_SCAN_DONE, or on MT7925 MCU_UNI_EVENT_SCAN_DONE with the
+/// UNI_EVENT_SCAN_DONE_NLO TLV.
+fn cycle_done(event: &[u8], modern: bool) -> Result<bool, Error> {
+    if !modern {
+        return Ok(event.get(28) == Some(&SCHED_SCAN_DONE));
+    }
+    let header = event.get(..36).ok_or(Error::MalformedEvent)?;
+    if header[28] != connac3::EVENT_ID || header[30] & 4 == 0 {
+        return Ok(false);
+    }
+    let len = usize::from(u16::from_le_bytes([header[24], header[25]])) + 24;
+    connac3::sched_done(event.get(36..len).ok_or(Error::MalformedEvent)?)
+}
 
 /// Bounded work per step, like the one-shot scan collector.
 const STEP_FRAMES: usize = 16;
@@ -29,6 +46,7 @@ fn empty_report() -> ScanReport {
     ScanReport {
         bss: Vec::new(),
         beaconed: Vec::new(),
+        timings: Default::default(),
         received: 0,
         ignored: 0,
         truncated: false,
@@ -56,14 +74,15 @@ impl<B: Backend> Session<B> {
         };
         let plan = nlo::Plan::prepare(&self.backend, info, config, wowlan_nlo::SCHED_LIMITS, None)?;
         // A cycle completion of an earlier request is not this one's.
+        let modern = self.firmware.connac3;
         self.events
-            .retain(|event| event.get(28) != Some(&SCHED_SCAN_DONE));
+            .retain(|event| !cycle_done(event, modern).unwrap_or(false));
         let result = async {
             self.stage(Stage::ScanSetup);
             if setup {
                 self.scan_setup(info).await?;
             }
-            self.program_wow_nlo(&plan, config).await
+            self.program_wow_nlo(&plan, config, true).await
         }
         .await;
         match result {
@@ -102,26 +121,29 @@ impl<B: Backend> Session<B> {
         };
         running.plan.current(&self.backend)?;
         let nss = running.info.capabilities.phy.spatial_streams;
+        let modern = self.firmware.connac3;
         for _ in 0..STEP_FRAMES {
             let Some(packet) = self.backend.receive_data()? else {
                 break;
             };
             let cycle = &mut running.cycle;
             cycle.received = cycle.received.saturating_add(1);
-            let Some(bss) = beacon(&packet, nss) else {
+            // The descriptor decoder of this chip generation (CONNAC3 RXD1
+            // bits 16..20 are RX groups, not CONNAC2 cipher bits).
+            let Some((bss, is_beacon)) = scan_observation(&packet, nss, modern) else {
                 cycle.ignored = cycle.ignored.saturating_add(1);
                 continue;
             };
             if scan_id(&bss).is_none_or(|id| !running.plan.scan_ids().contains(&id)) {
                 continue;
             }
-            cycle.record(&packet, bss);
+            cycle.record_observation(is_beacon, bss);
         }
         let mut done = false;
         if let Some(at) = self
             .events
             .iter()
-            .position(|event| event.get(28) == Some(&SCHED_SCAN_DONE))
+            .position(|event| cycle_done(event, modern).unwrap_or(false))
         {
             self.events.remove(at);
             done = true;
@@ -137,13 +159,16 @@ impl<B: Backend> Session<B> {
             if len < 36 || len > event.len() {
                 return Err(Error::MalformedEvent);
             }
-            if event[28] == SCHED_SCAN_DONE {
+            if cycle_done(&event, modern)? {
                 done = true;
             } else {
                 // No command waits while idle; unrelated notifications are
                 // counted, not queued.
                 running.cycle.ignored = running.cycle.ignored.saturating_add(1);
             }
+        }
+        if done {
+            self.station.beacon_timings.merge(&running.cycle.timings);
         }
         Ok(done.then(|| core::mem::replace(&mut running.cycle, empty_report())))
     }
@@ -155,8 +180,9 @@ impl<B: Backend> Session<B> {
     ) -> Result<(), Error> {
         let running = self.sched.take().ok_or(Error::Cancelled)?;
         let result = self.disable_sched_scan(running.info).await;
+        let modern = self.firmware.connac3;
         self.events
-            .retain(|event| event.get(28) != Some(&SCHED_SCAN_DONE));
+            .retain(|event| !cycle_done(event, modern).unwrap_or(false));
         if let Err(error) = result {
             self.state = State::Failed {
                 stage: Stage::ScanWait,
@@ -167,23 +193,22 @@ impl<B: Backend> Session<B> {
     }
 
     async fn disable_sched_scan(&mut self, info: RadioInfo) -> Result<(), Error> {
-        self.notify(
-            Command::Ce {
-                id: wowlan_nlo::ENABLE,
-                query: false,
-            },
-            &wowlan_nlo::enable(false),
-        )
-        .await?;
+        if self.firmware.connac3 {
+            // mt7925_mcu_sched_scan_enable(false) waits for its response.
+            self.exchange(connac3::SCAN, &connac3::sched_enable(false))
+                .await?;
+        } else {
+            self.notify(
+                Command::Ce {
+                    id: wowlan_nlo::ENABLE,
+                    query: false,
+                },
+                &wowlan_nlo::enable(false),
+            )
+            .await?;
+        }
         // Probe permission belonged to the scheduled scan, not the idle
         // VIF: the idle domain is NO_IR again.
-        self.notify(
-            Command::Ce {
-                id: 0x0f,
-                query: false,
-            },
-            &passive_domain(info),
-        )
-        .await
+        self.set_channel_domain(&passive_domain(info)).await
     }
 }

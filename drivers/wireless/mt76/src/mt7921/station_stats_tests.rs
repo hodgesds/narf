@@ -207,12 +207,31 @@ fn mt7922_regulatory_change_reprograms_or_leaves_the_channel() -> TestResult {
             .filter(|(_, f)| f.get(36) == Some(&0x5d))
             .count()
     };
+    let epoch = session.receive_epoch;
     policy.database.install(domain_2g(b"DE", 14));
+    let mut packet = [0u8; 60];
+    packet[..6].fill(0xff);
+    let State::Associated { info, .. } = session.state else {
+        return TestResult::Fail("station lost before country update");
+    };
+    packet[6..12].copy_from_slice(&info.capabilities.mac);
+    packet[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+    if session.publish_receive(epoch, || panic!("published under old rules")) != Ok(false)
+        || !session
+            .step_network(Some(&packet))
+            .is_ok_and(|step| !step.transmitted && step.received.is_empty())
+    {
+        return TestResult::Fail(
+            "country hint interrupted the link or admitted data before limits",
+        );
+    }
     if !session.keys_pending() {
         return TestResult::Fail("policy change not scheduled");
     }
     let before = session.backend.frames.len();
     if run(Box::pin(session.service_keys())).is_err()
+        || session.receive_current(epoch) != Ok(false)
+        || session.receive_current(session.receive_epoch) != Ok(true)
         || sku(&session, before) != 1
         || !matches!(session.state, State::Associated { .. })
         || session
@@ -257,4 +276,65 @@ fn mt7922_regulatory_change_reprograms_or_leaves_the_channel() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/mt7921/regulatory",
     mt7922_regulatory_change_reprograms_or_leaves_the_channel
+);
+
+/// A TX check that a newly installed policy fails before the reg notifier
+/// re-admitted the link (`service_regulatory`) is `reg_leave_invalid_chans`
+/// -> `cfg80211_disconnect(WLAN_REASON_DEAUTH_LEAVING)`: a logged local
+/// leave that keeps the keys and peer for the teardown (which removes them
+/// and, the channel no longer being permitted, sends no frame), never a
+/// silent fail-closed owner.
+fn mt7922_tx_check_under_a_new_policy_is_a_decided_leave() -> TestResult {
+    let policy = Arc::new(CurrentPolicy {
+        database: narf_wireless::reg::db::Database::new(),
+        hold_bss_ack: core::sync::atomic::AtomicBool::new(false),
+    });
+    policy.database.install(domain_2g(b"US", 17));
+    let (mut session, bss) = super::pmf_tests::prepared(super::pmf_tests::pmf_ap());
+    session.backend.tx_policy = Some(policy.clone());
+    let joined = run(Box::pin(session.associate_station(
+        &bss,
+        b"narf",
+        crate::mt7921::association::Security::Wpa2PskPmf {
+            psk: [0x55; 32],
+            required: false,
+        },
+        test_permission(),
+        &[],
+    )));
+    if joined != Ok(42) {
+        return TestResult::Fail("association");
+    }
+    policy.database.install(domain_2g(b"DE", 14));
+    if session.check_station_tx() != Err(Error::DeviceGone)
+        || !session.station.peer_lost
+        || session.station.loss
+            != Some(LinkLoss {
+                reason: 3,
+                from_ap: false,
+            })
+        || session.station.security.is_none()
+        || session.station.permission.is_none()
+        || !matches!(session.state, State::Associated { .. })
+    {
+        return TestResult::Fail("policy-failed TX check was not a decided DEAUTH_LEAVING leave");
+    }
+    let before = session.backend.frames.len();
+    if run(Box::pin(session.disassociate_station())).is_err()
+        || !matches!(session.state, State::ScanReady(_))
+        || session.station.security.is_some()
+        || session.backend.frames[before..]
+            .iter()
+            .any(|(scatter, frame)| !scatter && frame.first() == Some(&0xc0))
+        || !session.backend.frames[before..]
+            .iter()
+            .any(|(_, frame)| frame.get(34..36) == Some(&[3, 0]))
+    {
+        return TestResult::Fail("the decided leave did not remove the peer or sent a frame");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/regulatory",
+    mt7922_tx_check_under_a_new_policy_is_a_decided_leave
 );

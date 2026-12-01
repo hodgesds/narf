@@ -85,6 +85,10 @@ impl Request {
     /// Match the exact unsolicited ROC grant payload after the native
     /// event header. Neither request TX DMA nor abort progress is a grant.
     pub fn grant(self, payload: &[u8]) -> Result<u32, Error> {
+        self.grant_for_radio(payload, false)
+            .map(|(duration, _)| duration)
+    }
+    pub fn grant_for_radio(self, payload: &[u8], connac3: bool) -> Result<(u32, u8), Error> {
         if payload.len() != 24 {
             return Err(Error::MalformedEvent);
         }
@@ -100,7 +104,7 @@ impl Request {
             || g[11] != self.channel
             || g[12] != 0
             || g[13] != u8::from(self.kind == Kind::Remain)
-            || !matches!(g[14], 0 | 0xff)
+            || !(matches!(g[14], 0 | 0xff) || connac3 && g[14] == 1)
         {
             return Err(Error::MalformedEvent);
         }
@@ -108,7 +112,7 @@ impl Request {
         if duration == 0 || duration > self.duration_ms {
             return Err(Error::MalformedEvent);
         }
-        Ok(duration)
+        Ok((duration, g[14]))
     }
 }
 

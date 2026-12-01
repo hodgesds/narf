@@ -53,6 +53,8 @@ mod group_link;
 #[path = "station_mcu.rs"]
 mod station;
 pub use station::{NicCapabilities, PhyCapabilities, RadioInfo};
+#[path = "station_beacon.rs"]
+pub(super) mod beacon;
 #[path = "passive_scan.rs"]
 mod scan;
 pub use scan::{
@@ -145,6 +147,11 @@ impl<T> KeyWork<T> {
 static KEY_WORK: crate::platform::Mutex<Option<KeyWork<Transport>>> =
     crate::platform::Mutex::new(None);
 
+// IRQ and timer futures retain only their most recent waker. Once an async
+// caller starts driving KEY_WORK it must keep that role until completion or
+// cancellation. A synchronous packet drain can advance otherwise idle work.
+static KEY_POLLER: crate::platform::Mutex<()> = crate::platform::Mutex::new(());
+
 /// The bound of a parked owner wait: an interrupt-driven owner re-polls at
 /// least this often (a lost event or a hung MCU still reaches the wait's own
 /// timeout), and a polled owner samples its condition at this period.
@@ -222,6 +229,9 @@ fn acquire<T: 'static>(
 /// One synchronous step of the retained work: `Pending` while another party
 /// holds an owner lock (the caller reports `Busy`).
 fn poll_boot_keys(cx: &mut core::task::Context<'_>) -> Poll<Result<(), Error>> {
+    let Some(_poller) = KEY_POLLER.try_lock() else {
+        return Poll::Pending;
+    };
     poll_boot_keys_in(cx, None)
 }
 
@@ -354,6 +364,7 @@ pub(super) fn provision_after_reprobe() {
 }
 
 async fn finish_boot_keys() -> Result<(), Error> {
+    let _poller = KEY_POLLER.lock().await;
     let mut locks = KeyLocks::default();
     poll_fn(|cx| poll_boot_keys_in(cx, Some(&mut locks))).await
 }
@@ -750,12 +761,34 @@ pub(crate) struct LinkLoss {
     pub(crate) from_ap: bool,
 }
 
+/// The home station's link loss as its owner recorded it (`lose_peer`),
+/// readable without the owner lock: `reason | from_ap << 16 | 1 << 31`,
+/// 0 for none. The disconnect report must name the AP's reason even when
+/// another task holds the owner as the link goes down.
+static BOOT_LINK_LOSS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Record (or, on a new association, clear) the home station's link loss.
+pub(crate) fn record_boot_link_loss(loss: Option<LinkLoss>) {
+    let word = loss.map_or(0, |loss| {
+        u32::from(loss.reason) | u32::from(loss.from_ap) << 16 | 1 << 31
+    });
+    BOOT_LINK_LOSS.store(word, core::sync::atomic::Ordering::Release);
+}
+
 /// The reason the home station's association ended, if a peer loss ended
-/// it (`None` for a firmware or transport failure).
+/// it (`None` for a firmware or transport failure). The owner's own record
+/// wins when it is free; the recorded copy, taken here, covers an owner held
+/// elsewhere as the link goes down.
 pub(crate) fn boot_link_loss() -> Option<LinkLoss> {
+    let word = BOOT_LINK_LOSS.swap(0, core::sync::atomic::Ordering::AcqRel);
+    let recorded = (word & 1 << 31 != 0).then_some(LinkLoss {
+        reason: word as u16,
+        from_ap: word & 1 << 16 != 0,
+    });
     BOOT_OWNER
         .try_lock()
         .and_then(|owner| owner.as_ref().and_then(Transport::link_loss))
+        .or(recorded)
 }
 
 /// Start of one worker service pass (`mt792x_irq_tasklet`): mask and
@@ -889,16 +922,25 @@ pub(crate) static BOOT_POWER_SAVE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(true);
 
 pub fn step_boot_network(tx: Option<&[u8]>) -> Result<PacketStep, Error> {
+    with_packet_owner(|owner| owner.step_network(tx))
+}
+
+/// Key work can claim the transport again between poll completion and the
+/// packet step. Take the two locks in the same order as prepare_boot_keys.
+fn with_packet_owner<T>(step: impl FnOnce(&mut Transport) -> Result<T, Error>) -> Result<T, Error> {
     prepare_boot_keys()?;
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
     match poll_boot_keys(&mut cx) {
         Poll::Ready(result) => result?,
         Poll::Pending => return Err(Error::Busy),
     }
-    let Some(mut owner) = BOOT_OWNER.try_lock() else {
+    let work = KEY_WORK.try_lock().ok_or(Error::Busy)?;
+    if work.is_some() {
         return Err(Error::Busy);
-    };
-    owner.as_mut().ok_or(Error::DeviceGone)?.step_network(tx)
+    }
+    let mut owner = BOOT_OWNER.try_lock().ok_or(Error::Busy)?;
+    drop(work);
+    step(owner.as_mut().ok_or(Error::DeviceGone)?)
 }
 
 fn prepare_boot_keys() -> Result<(), Error> {
@@ -997,19 +1039,7 @@ pub(crate) fn step_boot_group_network(
     link: crate::mt7921::vif_slots::Link,
     tx: Option<&[u8]>,
 ) -> Result<PacketStep, Error> {
-    prepare_boot_keys()?;
-    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
-    match poll_boot_keys(&mut cx) {
-        Poll::Ready(result) => result?,
-        Poll::Pending => return Err(Error::Busy),
-    }
-    let Some(mut owner) = BOOT_OWNER.try_lock() else {
-        return Err(Error::Busy);
-    };
-    owner
-        .as_mut()
-        .ok_or(Error::DeviceGone)?
-        .step_group_network(link, tx)
+    with_packet_owner(|owner| owner.step_group_network(link, tx))
 }
 /// The group-link analogue of `boot_receive_current`.
 pub(crate) fn boot_group_receive_current(
@@ -1071,16 +1101,7 @@ pub(crate) async fn boot_go_request(
 pub(crate) fn step_boot_go_network(
     tx: Option<&[u8]>,
 ) -> Result<(PacketStep, Vec<ApRxEvent>), Error> {
-    prepare_boot_keys()?;
-    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
-    match poll_boot_keys(&mut cx) {
-        Poll::Ready(result) => result?,
-        Poll::Pending => return Err(Error::Busy),
-    }
-    let Some(mut owner) = BOOT_OWNER.try_lock() else {
-        return Err(Error::Busy);
-    };
-    owner.as_mut().ok_or(Error::DeviceGone)?.step_go_network(tx)
+    with_packet_owner(|owner| owner.step_go_network(tx))
 }
 /// Whether a GO batch epoch is still current (`go_receive_current`).
 pub(crate) fn boot_go_receive_current(epoch: u64) -> Result<bool, Error> {
@@ -1418,6 +1439,8 @@ pub enum Stage {
     Resume,
     Quiesce,
     Initialize,
+    /// MT7925 only: the firmware-own half of the post-DMA ownership cycle.
+    FirmwareOwn,
     DriverOwn,
     Restart,
     RomReady,
@@ -1519,6 +1542,7 @@ struct Region {
 /// Owned, fully validated firmware; preparation performs no device writes.
 #[derive(Clone, Debug)]
 pub struct Firmware {
+    connac3: bool,
     patch: Arc<[u8]>,
     ram: Arc<[u8]>,
     patch_regions: Vec<Region>,
@@ -1532,6 +1556,10 @@ pub struct Firmware {
 impl Firmware {
     /// Validate every table, range and mode before any firmware command.
     pub fn prepare(patch: &[u8], ram: &[u8]) -> Result<Self, Error> {
+        Self::prepare_for_chip(0, patch, ram)
+    }
+    fn prepare_for_chip(did: u16, patch: &[u8], ram: &[u8]) -> Result<Self, Error> {
+        let connac3 = super::regs::is_mt7925_did(did);
         if patch.len() > MAX_IMAGE || ram.len() > MAX_IMAGE {
             return Err(Error::InvalidFirmware);
         }
@@ -1618,7 +1646,11 @@ impl Firmware {
                     bytes: offset..next,
                 });
             } else if region.region_type == 2 {
-                station::validate_clc_tables(&ram[offset..next])?;
+                if connac3 {
+                    station::mt7925_clc_tables(&ram[offset..next], |_, _, _| Ok(()))?;
+                } else {
+                    station::validate_clc_tables(&ram[offset..next])?;
+                }
                 clc_regions.push(offset..next);
             }
             offset = next;
@@ -1627,6 +1659,7 @@ impl Firmware {
             return Err(Error::InvalidFirmware);
         }
         Ok(Self {
+            connac3,
             patch: patch.into(),
             ram: ram.into(),
             patch_regions,
@@ -1647,7 +1680,7 @@ impl Firmware {
         let (patch, ram) = super::pci::firmware_blobs_for(did);
         let patch = super::firmware_assets::load(auth, patch)?;
         let ram = super::firmware_assets::load(auth, ram)?;
-        Self::prepare(&patch, &ram)
+        Self::prepare_for_chip(did, &patch, &ram)
     }
     /// The same two files through the module's `Firmware` manifest cap
     /// (`narf_firmware_open`), under the built-in copy's 16 MiB bound.
@@ -1663,7 +1696,7 @@ impl Firmware {
         };
         let patch = read(patch)?;
         let ram = read(ram)?;
-        Self::prepare(&patch, &ram)
+        Self::prepare_for_chip(did, &patch, &ram)
     }
     /// Optional WM release metadata, retained from this immutable artifact.
     /// Missing metadata gives no CNM capability; malformed metadata remains
@@ -1707,6 +1740,12 @@ struct CapturedData {
 }
 
 trait Backend {
+    /// Per-interface radio selected by a validated MT7925 JOIN grant.
+    fn vif_bands(&mut self) -> &mut [u8; 4];
+    fn beacon_monitor(&mut self) -> &mut beacon::Monitor;
+    /// The home station link's loss as `lose_peer` decided it (`None` on a
+    /// new association), for a disconnect report that cannot take the owner.
+    fn record_link_loss(&mut self, _loss: Option<LinkLoss>) {}
     fn close_p2p_capture(&mut self) {}
     fn configure_p2p_capture(
         &mut self,
@@ -1847,6 +1886,9 @@ trait Backend {
         wcid: u16,
         rate: crate::mt7921::association::LegacyRate,
     ) -> Result<(), Error>;
+    /// ACK status of the current managed auth/(re)association MPDU.
+    fn mlme_ack(&self) -> Option<bool>;
+    fn finish_mlme(&mut self, retired: bool);
     fn management_complete(
         &mut self,
     ) -> Result<Option<crate::mt7921::packet_tx::Completion>, Error>;
@@ -2005,6 +2047,9 @@ struct StationLink {
     /// state the firmware BSS last took (`UNI_BSS_INFO_PS`; awake after
     /// each association).
     ps_wanted: bool,
+    beacon_timings: beacon::Timings,
+    beacon_timing: Option<beacon::Timing>,
+    next_beacon_timing: Option<beacon::Timing>,
     ps_applied: bool,
     /// The regulatory policy snapshot the grant and the firmware channel
     /// domain / power limits were last programmed from.
@@ -2087,6 +2132,9 @@ impl StationLink {
             loss: None,
             link_stats: crate::mt7921::link_stats::LinkStats::default(),
             ps_wanted: false,
+            beacon_timings: beacon::Timings::default(),
+            beacon_timing: None,
+            next_beacon_timing: None,
             ps_applied: false,
             applied_policy: None,
             reassociate_from: None,
@@ -2426,12 +2474,12 @@ impl<B: Backend> Session<B> {
                 continue;
             }
             if cmd == 0x10 || cmd == 0x07 {
-                if !matches!(event[28], 1 | 4) || size + 24 < 33 {
+                if size + 24 < 33 || (!self.firmware.connac3 && !matches!(event[28], 1 | 4)) {
                     return Err(Error::MalformedEvent);
                 }
                 return Ok(event[32]);
             }
-            if size < 12 || event[28] != 1 {
+            if size < 12 || (!self.firmware.connac3 && event[28] != 1) {
                 return Err(Error::MalformedEvent);
             }
             return Ok(0);
@@ -2446,7 +2494,9 @@ impl<B: Backend> Session<B> {
             &mut body,
         )
         .ok_or(Error::Bounds)?;
-        let cmd = if matches!(region.addr, 0x200000 | 0x900000) {
+        let cmd = if matches!(region.addr, 0x200000 | 0x900000)
+            || (self.firmware.connac3 && region.addr == 0xe0002800)
+        {
             5
         } else {
             1
@@ -2488,17 +2538,36 @@ impl<B: Backend> Session<B> {
             .await?;
         self.stage(Stage::Initialize);
         self.backend.initialize()?;
-        self.stage(Stage::DriverOwn);
-        self.backend.request_driver_own()?;
-        self.wait(500, |b| b.driver_owned().map(|ready| ready.then_some(())))
+        if self.firmware.connac3 {
+            // mt7925e_mcu_init (mt7925/pci_mcu.c) and mt7925e_mac_reset
+            // (mt7925/pci_mac.c) both run with the rings enabled, after the
+            // WFSYS reset: hand the HIF to firmware (mt792xe_mcu_fw_pmctrl:
+            // SET_OWN, OWN_SYNC set) and take it back
+            // (__mt792xe_mcu_drv_pmctrl: CLR_OWN, OWN_SYNC clear) before
+            // mt7925_run_firmware sends the ROM patch semaphore. A CLR_OWN
+            // alone is no ownership transition while the host still holds
+            // the link, as it does across the recovery WFSYS reset; without
+            // the cycle the WM ring consumed the semaphore command and the
+            // restarted ROM never answered it.
+            self.stage(Stage::FirmwareOwn);
+            self.give_firmware_own().await?;
+            self.stage(Stage::DriverOwn);
+            self.take_driver_own().await?;
+        } else {
+            // mt7921e_mcu_init -> mt7921e_driver_own: one DRV_OWN write,
+            // a 500 ms FW_OWN-clear poll, then the ROM restart.
+            self.stage(Stage::DriverOwn);
+            self.backend.request_driver_own()?;
+            self.wait(500, |b| b.driver_owned().map(|ready| ready.then_some(())))
+                .await?;
+            self.stage(Stage::Restart);
+            self.command(4, &[1, 0, 0, 0], false).await?;
+            self.stage(Stage::RomReady);
+            self.wait(1000, |b| {
+                b.fw_state().map(|state| (state & 7 == 1).then_some(()))
+            })
             .await?;
-        self.stage(Stage::Restart);
-        self.command(4, &[1, 0, 0, 0], false).await?;
-        self.stage(Stage::RomReady);
-        self.wait(1000, |b| {
-            b.fw_state().map(|state| (state & 7 == 1).then_some(()))
-        })
-        .await?;
+        }
         self.stage(Stage::PatchSemaphore);
         let sem = self.command(0x10, &1u32.to_le_bytes(), true).await?;
         let patch_already_loaded = sem == 1;

@@ -128,7 +128,7 @@ impl Mt76Iface {
         }
     }
 
-    /// One bounded collection step; a finished cycle's BSSs replace the
+    /// One bounded collection step; a finished cycle's BSSs merge into the
     /// scan cache and are reported as SCHED_SCAN_RESULTS.
     pub(super) async fn poll_sched_scan(&self) {
         let Some(event) = self.sched_scan.lock().clone() else {
@@ -153,8 +153,9 @@ impl Mt76Iface {
                     .iter()
                     .map(|bss| (bss_info(bss), bss.information_elements.clone()))
                     .collect();
-                *self.scan_cache.lock() = report.bss;
-                *self.scan_beaconed.lock() = report.beaconed;
+                // cfg80211_sched_scan_results: inform_bss adds to the BSS
+                // table; it does not replace the one-shot scans' entries.
+                self.merge_scan(report.bss, report.beaconed);
                 match event.scheduled_scan_results_with_bss(results) {
                     // A one-shot GET_SCAN refresh owns the cache right now.
                     Ok(()) | Err(WirelessError::Busy) => {}
