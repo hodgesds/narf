@@ -116,6 +116,7 @@ mod wifi {
     pub const FLAG_PSK_OFFLOAD: u8 = 0x01;
     pub const FLAG_SAE_OFFLOAD: u8 = 0x02;
     pub const FLAG_REPORTS_DISCONNECT: u8 = 0x04;
+    pub const FLAG_SCAN_RANDOM_MAC: u8 = 0x08;
     pub const SECURITY_OPEN: u8 = 0;
     pub const SECURITY_PSK: u8 = 1;
     pub const SECURITY_SAE: u8 = 2;
@@ -155,6 +156,8 @@ pub struct ModuleNetdev {
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     /// Rung by [`tx_callback`] (and on teardown) for the parked TX pump.
     tx_bell: super::ko_policy::Doorbell,
+    /// Rung by the host's `SCAN_ABORT` for the scan in flight.
+    scan_abort: super::ko_policy::Doorbell,
     /// The last scan's networks, for a `CONNECT` without a BSSID.
     last_scan: IrqSafeSpinLock<Vec<BssInfo>>,
 }
@@ -299,13 +302,19 @@ impl ModuleNetdev {
         }
         let mut lease =
             ScanLease::acquire(self.shared.clone(), self.vdev_id).ok_or(WirelessError::Busy)?;
-        let result = {
+        let scan = async {
             let mut m = self.mac.lock().await;
             if !self.ensure_open(&mut m).await {
                 Err(WirelessError::HardwareError)
             } else {
                 m.scan(&req).await
             }
+        };
+        let Some(result) = self.scan_abort.until_rung(scan).await else {
+            // Aborted (reported as a timeout: the host has already given the
+            // scan up). The dropped lease requests the firmware scan stop.
+            drop(lease);
+            return Err(WirelessError::Timeout);
         };
         lease.complete();
         if let Ok(list) = &result {
@@ -793,9 +802,11 @@ extern "C" fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
     };
     match event {
         wifi::EVENT_SCAN_REQUEST => {
-            let Some(req) = decode_scan_request(&bytes) else {
+            let Some(req) = super::ko_policy::decode_scan_request(&bytes) else {
                 return -22;
             };
+            // A SCAN_ABORT after this request is for this scan.
+            dev.scan_abort.clear();
             platform::spawn(async move { scan_and_report(&dev, req).await });
             0
         }
@@ -831,9 +842,13 @@ extern "C" fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
             });
             0
         }
-        // The MAC's scan has no cancellation hook here; the result of an
-        // aborted scan is simply discarded by the host.
-        wifi::EVENT_SCAN_ABORT => 0,
+        // cfg80211 aborted the scan (`ath11k_mac_op_cancel_hw_scan` →
+        // `ath11k_scan_abort`): the running scan is dropped, which leaves
+        // its lease to have the runtime loop stop the firmware scan.
+        wifi::EVENT_SCAN_ABORT => {
+            dev.scan_abort.ring();
+            0
+        }
         _ => -95,
     }
 }
@@ -859,6 +874,9 @@ async fn scan_and_report(dev: &ModuleNetdev, req: ScanRequest) {
             0i32
         }
         Err(WirelessError::Busy) => -16,
+        // An aborted (or timed-out) scan; the host ignores a SCAN_DONE for a
+        // scan it aborted.
+        Err(WirelessError::Timeout) => -110,
         Err(_) => -5,
     };
     let _ = dev.report(wifi::OP_SCAN_DONE, &status.to_le_bytes());
@@ -907,40 +925,6 @@ fn encode_scan_result(bss: &BssInfo, ies: &[u8]) -> Vec<u8> {
     out.extend_from_slice(ssid);
     out.extend_from_slice(ies);
     out
-}
-
-fn decode_scan_request(b: &[u8]) -> Option<ScanRequest> {
-    if b.len() < 8 {
-        return None;
-    }
-    let active = b[0] & 1 != 0;
-    let (n_freq, n_ssid) = (usize::from(b[1]), usize::from(b[2]));
-    let ie_len = usize::from(u16::from_le_bytes([b[4], b[5]]));
-    let mut at = 8;
-    let mut frequencies_mhz = Vec::with_capacity(n_freq);
-    for _ in 0..n_freq {
-        let f = b.get(at..at + 4)?;
-        frequencies_mhz.push(u32::from_le_bytes([f[0], f[1], f[2], f[3]]));
-        at += 4;
-    }
-    let mut ssids = Vec::with_capacity(n_ssid);
-    for _ in 0..n_ssid {
-        let len = usize::from(*b.get(at)?);
-        ssids.push(b.get(at + 1..at + 1 + len)?.to_vec());
-        at += 1 + len;
-    }
-    let extra_ies = b.get(at..at + ie_len)?.to_vec();
-    Some(ScanRequest {
-        ssids,
-        frequencies_mhz,
-        channels: Vec::new(),
-        active,
-        random_mac: None,
-        colocated_6ghz: false,
-        duration_tu: None,
-        duration_mandatory: false,
-        extra_ies,
-    })
 }
 
 fn decode_connect(b: &[u8]) -> Option<AssociateRequest> {
@@ -1035,7 +1019,13 @@ fn encode_register_wiphy(ifindex: u32, mac_addr: [u8; 6], m: &PciMac) -> Vec<u8>
     out.push(hw);
     out.push(ciphers.len() as u8);
     out.push(bands.len() as u8);
-    out.push(wifi::FLAG_PSK_OFFLOAD | wifi::FLAG_SAE_OFFLOAD | wifi::FLAG_REPORTS_DISCONNECT);
+    let mut flags = wifi::FLAG_PSK_OFFLOAD | wifi::FLAG_SAE_OFFLOAD | wifi::FLAG_REPORTS_DISCONNECT;
+    // `ath11k_mac_register`: NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR when the
+    // firmware has WMI_TLV_SERVICE_SPOOF_MAC_SUPPORT.
+    if m.supports_scan_random_mac() {
+        flags |= wifi::FLAG_SCAN_RANDOM_MAC;
+    }
+    out.push(flags);
     out.push(16); // max scan SSIDs (the built-in netdev's)
     out.push(0);
     out.extend_from_slice(&512u16.to_le_bytes());
@@ -1111,6 +1101,7 @@ pub fn register_pci_module(
         reopen: AtomicBool::new(false),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
         tx_bell: super::ko_policy::Doorbell::new(),
+        scan_abort: super::ko_policy::Doorbell::new(),
         last_scan: IrqSafeSpinLock::new(Vec::new()),
     });
     let rc = dev.report(wifi::OP_REGISTER_WIPHY, &wiphy);

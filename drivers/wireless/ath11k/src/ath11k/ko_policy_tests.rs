@@ -163,3 +163,101 @@ fn smoke_ath11k_ko_tx_doorbell() -> TestResult {
     })
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_ko_tx_doorbell);
+
+/// The module's `SCAN_REQUEST` decode (audit SC-3): the colocated-6 GHz
+/// hint and the random source address reach the MAC's scan request. The
+/// record is written byte by byte from the host's documented layout
+/// (`wireless/src/module_host.rs` `encode_scan_request`).
+fn smoke_ath11k_ko_scan_request_flags() -> TestResult {
+    run_test(|| {
+        let mut rec = alloc::vec![0x01 | 0x02 | 0x04, 1, 1, 0];
+        rec.extend_from_slice(&3u16.to_le_bytes());
+        rec.extend_from_slice(&0u16.to_le_bytes());
+        rec.extend_from_slice(&5955u32.to_le_bytes());
+        rec.push(4);
+        rec.extend_from_slice(b"narf");
+        rec.extend_from_slice(&[0xdd, 0x01, 0x00]);
+        let addr = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let mask = [0xff, 0xff, 0xff, 0, 0, 0];
+        rec.extend_from_slice(&addr);
+        rec.extend_from_slice(&mask);
+        let req = decode_scan_request(&rec).ok_or("valid record refused")?;
+        ensure!(req.active, "active bit lost");
+        ensure!(req.colocated_6ghz, "NL80211_SCAN_FLAG_COLOCATED_6GHZ lost");
+        let random = req.random_mac.ok_or("NL80211_SCAN_FLAG_RANDOM_ADDR lost")?;
+        ensure!(
+            random.addr == addr && random.mask == mask,
+            "random addr/mask"
+        );
+        ensure!(req.frequencies_mhz == [5955], "frequency");
+        ensure!(req.ssids.len() == 1 && req.ssids[0] == b"narf", "ssid");
+        ensure!(req.extra_ies == [0xdd, 0x01, 0x00], "ies");
+        // Without the flag bits: a passive scan with neither.
+        let mut plain = rec[..20].to_vec();
+        plain[0] = 0;
+        let req = decode_scan_request(&plain).ok_or("plain record refused")?;
+        ensure!(
+            !req.active && !req.colocated_6ghz && req.random_mac.is_none(),
+            "absent flags decoded as set"
+        );
+        // RANDOM_ADDR set but the address truncated: refused.
+        let mut short = rec.clone();
+        short.truncate(rec.len() - 1);
+        ensure!(
+            decode_scan_request(&short).is_none(),
+            "truncated address accepted"
+        );
+        ensure!(
+            decode_scan_request(&rec[..7]).is_none(),
+            "short header accepted"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_ko_scan_request_flags
+);
+
+/// A host `SCAN_ABORT` ends the scan in flight (Linux
+/// `ath11k_mac_op_cancel_hw_scan` → `ath11k_scan_abort`): the future races
+/// the doorbell, and an old ring is cleared when a new scan starts.
+fn smoke_ath11k_ko_scan_abort_races_the_scan() -> TestResult {
+    use core::future::Future;
+    use core::task::{Context, Poll};
+    run_test(|| {
+        let waker = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        let bell = Doorbell::new();
+        // Completes when not aborted.
+        let mut done = core::pin::pin!(bell.until_rung(async { 7u32 }));
+        ensure!(
+            done.as_mut().poll(&mut cx) == Poll::Ready(Some(7)),
+            "scan result lost"
+        );
+        // Aborted while pending.
+        let mut pending = core::pin::pin!(bell.until_rung(core::future::pending::<u32>()));
+        ensure!(
+            pending.as_mut().poll(&mut cx).is_pending(),
+            "scan not running"
+        );
+        bell.ring();
+        ensure!(
+            pending.as_mut().poll(&mut cx) == Poll::Ready(None),
+            "abort ignored"
+        );
+        // A stale abort does not end the next scan.
+        bell.ring();
+        bell.clear();
+        let mut next = core::pin::pin!(bell.until_rung(core::future::pending::<u32>()));
+        ensure!(
+            next.as_mut().poll(&mut cx).is_pending(),
+            "stale abort ended a new scan"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_ko_scan_abort_races_the_scan
+);

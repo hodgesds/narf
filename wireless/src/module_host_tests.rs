@@ -363,6 +363,63 @@ kernel_test_in!(
     smoke_module_host_connect_encoding_follows_the_offloads
 );
 
+/// `SCAN_REQUEST` carries `NL80211_SCAN_FLAG_COLOCATED_6GHZ` and, to a
+/// module that advertised `FLAG_SCAN_RANDOM_MAC`, the
+/// `NL80211_SCAN_FLAG_RANDOM_ADDR` address and mask (cfg80211's
+/// `nl80211_parse_random_mac`: addr then mask, six bytes each).
+fn smoke_module_host_scan_request_carries_colocated_and_random_addr() -> TestResult {
+    let req = |colocated_6ghz, random_mac| ScanRequest {
+        ssids: alloc::vec![b"narf".to_vec()],
+        frequencies_mhz: alloc::vec![5955],
+        channels: Vec::new(),
+        active: true,
+        random_mac,
+        colocated_6ghz,
+        duration_tu: None,
+        duration_mandatory: false,
+        extra_ies: alloc::vec![0xdd, 0x01, 0x00],
+    };
+    let random = crate::scan::ScanRandomMac {
+        addr: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+        mask: [0xff, 0xff, 0xff, 0, 0, 0],
+    };
+    // Header 8 | one freq 4 | ssid 1 + 4 | ies 3 = 20, then addr + mask 12.
+    let Ok(plain) = encode_scan_request(&req(false, None), 16, 512, 0) else {
+        return TestResult::Fail("plain active scan refused");
+    };
+    if plain.len() != 20 || plain[0] != SCAN_FLAG_ACTIVE {
+        return TestResult::Fail("plain scan carried extra flags or bytes");
+    }
+    let Ok(colocated) = encode_scan_request(&req(true, None), 16, 512, 0) else {
+        return TestResult::Fail("colocated scan refused");
+    };
+    if colocated.len() != 20 || colocated[0] != SCAN_FLAG_ACTIVE | SCAN_FLAG_COLOCATED_6GHZ {
+        return TestResult::Fail("colocated 6 GHz flag not carried");
+    }
+    let Ok(randomized) =
+        encode_scan_request(&req(false, Some(random)), 16, 512, FLAG_SCAN_RANDOM_MAC)
+    else {
+        return TestResult::Fail("random-address scan refused with the feature advertised");
+    };
+    if randomized.len() != 32
+        || randomized[0] != SCAN_FLAG_ACTIVE | SCAN_FLAG_RANDOM_ADDR
+        || randomized[17..20] != [0xdd, 0x01, 0x00]
+        || randomized[20..26] != random.addr
+        || randomized[26..32] != random.mask
+    {
+        return TestResult::Fail("random address/mask not appended after the IEs");
+    }
+    // Without the advertised feature the address never reaches the module.
+    if encode_scan_request(&req(false, Some(random)), 16, 512, 0).is_ok() {
+        return TestResult::Fail("random address sent to a module without the feature");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_scan_request_carries_colocated_and_random_addr
+);
+
 // ── operation lifecycle ─────────────────────────────────────────────
 
 struct Held {

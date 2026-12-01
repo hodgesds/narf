@@ -131,14 +131,32 @@ pub const EVENT_SET_IFTYPE: u32 = 0x05;
 /// retains it while down; capture starts on admin-UP.
 pub const EVENT_SET_MONITOR_CHANNEL: u32 = 0x06;
 
-/// `REGISTER_WIPHY` flags: the module's SME offloads.
+/// `REGISTER_WIPHY` flags: the module's SME offloads and scan features.
 /// The module runs the WPA2 4-way handshake from a supplied PMK.
 pub const FLAG_PSK_OFFLOAD: u8 = 0x01;
 /// The module runs WPA3-SAE from a supplied password.
 pub const FLAG_SAE_OFFLOAD: u8 = 0x02;
 /// The module reports link loss and local teardown as `DISCONNECTED`.
 pub const FLAG_REPORTS_DISCONNECT: u8 = 0x04;
-const KNOWN_FLAGS: u8 = FLAG_PSK_OFFLOAD | FLAG_SAE_OFFLOAD | FLAG_REPORTS_DISCONNECT;
+/// The module's firmware scans from a random source address
+/// (`NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR`; ath11k sets it when firmware
+/// has `WMI_TLV_SERVICE_SPOOF_MAC_SUPPORT`). Only then does the shell
+/// accept `NL80211_SCAN_FLAG_RANDOM_ADDR` and put the address in
+/// `SCAN_REQUEST`.
+pub const FLAG_SCAN_RANDOM_MAC: u8 = 0x08;
+const KNOWN_FLAGS: u8 =
+    FLAG_PSK_OFFLOAD | FLAG_SAE_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_SCAN_RANDOM_MAC;
+
+/// `SCAN_REQUEST` flag bits.
+/// Active scan (probe requests).
+pub const SCAN_FLAG_ACTIVE: u8 = 0x01;
+/// `NL80211_SCAN_FLAG_COLOCATED_6GHZ`: scan non-PSC 6 GHz channels only
+/// after an RNR names them. A hint; a module that does not read it scans
+/// as before.
+pub const SCAN_FLAG_COLOCATED_6GHZ: u8 = 0x02;
+/// `NL80211_SCAN_FLAG_RANDOM_ADDR`: `addr[6] | mask[6]` follow the IEs.
+/// Sent only to a module that advertised [`FLAG_SCAN_RANDOM_MAC`].
+pub const SCAN_FLAG_RANDOM_ADDR: u8 = 0x04;
 
 /// `CONNECT` security selector.
 pub const SECURITY_OPEN: u8 = 0;
@@ -554,6 +572,9 @@ impl WirelessNetIface for ModuleWiphy {
     fn reports_disconnect_events(&self) -> bool {
         self.flags & FLAG_REPORTS_DISCONNECT != 0
     }
+    fn supports_scan_random_mac(&self) -> bool {
+        self.flags & FLAG_SCAN_RANDOM_MAC != 0
+    }
     fn connected_bssid(&self) -> Option<[u8; 6]> {
         self.state.lock().bssid
     }
@@ -567,7 +588,8 @@ impl WirelessNetIface for ModuleWiphy {
     }
 
     async fn scan(&self, req: ScanRequest) -> Result<Vec<BssInfo>, WirelessError> {
-        let payload = encode_scan_request(&req, self.max_scan_ssids, self.max_scan_ie_len)?;
+        let payload =
+            encode_scan_request(&req, self.max_scan_ssids, self.max_scan_ie_len, self.flags)?;
         {
             let mut state = self.state.lock();
             if state.scan.is_some() {
@@ -999,17 +1021,28 @@ fn decode_scan_done(request: &[u8]) -> Result<i32, i32> {
 /// Encode `SCAN_REQUEST`:
 ///
 /// ```text
-/// flags u8 (bit0 active) | frequency_count u8 | ssid_count u8 | reserved u8
+/// flags u8 | frequency_count u8 | ssid_count u8 | reserved u8
 /// | ie_len u16 | reserved u16 | frequencies u32[] | ssids (len u8 + bytes)[] | ies
+/// | [addr[6] mask[6] when SCAN_FLAG_RANDOM_ADDR]
 /// ```
 ///
-/// Frequencies are centre frequencies in MHz (empty = every channel the
-/// wiphy advertised); an empty SSID list is a wildcard scan.
+/// `flags` is [`SCAN_FLAG_ACTIVE`] | [`SCAN_FLAG_COLOCATED_6GHZ`] |
+/// [`SCAN_FLAG_RANDOM_ADDR`]. Frequencies are centre frequencies in MHz
+/// (empty = every channel the wiphy advertised); an empty SSID list is a
+/// wildcard scan. The two later flag bits extend version 2 additively:
+/// every v2 module reads only bit 0 and ignores bytes after the IEs, and
+/// the random address goes only to a module that advertised
+/// [`FLAG_SCAN_RANDOM_MAC`] (`-EINVAL` otherwise, which nl80211 already
+/// prevents by not offering the feature).
 fn encode_scan_request(
     req: &ScanRequest,
     max_ssids: u8,
     max_ie_len: u16,
+    module_flags: u8,
 ) -> Result<Vec<u8>, WirelessError> {
+    if req.random_mac.is_some() && module_flags & FLAG_SCAN_RANDOM_MAC == 0 {
+        return Err(WirelessError::InvalidArgs);
+    }
     if req.ssids.len() > usize::from(max_ssids.max(1))
         || req.ssids.iter().any(|s| s.len() > MAX_SSID)
         || req.frequencies_mhz.len() > 255
@@ -1032,12 +1065,17 @@ fn encode_scan_request(
     if frequencies.len() > 255 || req.extra_ies.len() > usize::from(max_ie_len) {
         return Err(WirelessError::InvalidArgs);
     }
-    let mut out = alloc::vec![
-        u8::from(req.active),
-        frequencies.len() as u8,
-        req.ssids.len() as u8,
-        0,
-    ];
+    let mut flags = 0;
+    if req.active {
+        flags |= SCAN_FLAG_ACTIVE;
+    }
+    if req.colocated_6ghz {
+        flags |= SCAN_FLAG_COLOCATED_6GHZ;
+    }
+    if req.random_mac.is_some() {
+        flags |= SCAN_FLAG_RANDOM_ADDR;
+    }
+    let mut out = alloc::vec![flags, frequencies.len() as u8, req.ssids.len() as u8, 0];
     out.extend_from_slice(&(req.extra_ies.len() as u16).to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     for freq in frequencies {
@@ -1048,6 +1086,10 @@ fn encode_scan_request(
         out.extend_from_slice(ssid);
     }
     out.extend_from_slice(&req.extra_ies);
+    if let Some(random) = &req.random_mac {
+        out.extend_from_slice(&random.addr);
+        out.extend_from_slice(&random.mask);
+    }
     Ok(out)
 }
 

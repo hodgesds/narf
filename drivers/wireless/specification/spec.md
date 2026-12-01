@@ -1604,7 +1604,14 @@ copy-mode host services").
   `connected_bssid`, `scan_information_elements` (IEs of every reported
   BSS), `max_scan_ssids` / `max_scan_ie_len`, and the module's SME offloads
   (`supports_handshake_offload`, `supports_sae_offload`,
-  `reports_disconnect_events`). Carrier follows `CONNECT_RESULT` /
+  `reports_disconnect_events`). `SCAN_REQUEST`'s flag byte carries active
+  (bit 0) and `NL80211_SCAN_FLAG_COLOCATED_6GHZ` (bit 1). Bit 2 is
+  `NL80211_SCAN_FLAG_RANDOM_ADDR`: address and mask, six bytes each, follow
+  the IEs. Bit 2 goes only to a module whose `REGISTER_WIPHY` set
+  `FLAG_SCAN_RANDOM_MAC` (0x08), which is also what makes the shell's
+  `supports_scan_random_mac` true. Both bits are additive within v2: every
+  module reads bit 0 alone and ignores bytes past the IEs. A dropped shell
+  scan sends `SCAN_ABORT`. Carrier follows `CONNECT_RESULT` /
   `DISCONNECTED`; an unsolicited disconnect is reported through
   `nl80211::notify_disconnect`. Close reports the disconnect and the
   interface removal and unpublishes the shell.
@@ -1871,7 +1878,12 @@ feature off).
     REPORTS_DISCONNECT`.
   - The station subset runs over the same `Shared` runtime and `Mac` the
     built-in netdev drives:
-    - scan, with the radio-wide scan lease;
+    - scan, with the radio-wide scan lease. It carries the host's
+      colocated-6 GHz and random-address flags, and advertises
+      `FLAG_SCAN_RANDOM_MAC` when firmware has
+      `WMI_TLV_SERVICE_SPOOF_MAC_SUPPORT`. `SCAN_ABORT` drops the scan in
+      flight, and its lease has the runtime loop stop the firmware scan
+      (`ath11k_scan_abort`);
     - connect: open, in-driver PSK, or in-driver SAE. A `CONNECT` without
       a BSSID resolves to the strongest matching network of the last scan.
     - disconnect;
