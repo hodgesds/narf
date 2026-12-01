@@ -343,6 +343,9 @@ pub(super) fn rx_rate_info(msdu_info3: u32) -> Option<narf_wireless::RateInfo> {
         3 => 160,
         _ => return None,
     };
+    // ath11k_dp_rx_h_msdu_start_nss (dp_rx.c:205-209): hweight8 of the
+    // MIMO stream bitmap every chip's accessor returns (WCN6855's
+    // `ath11k_hw_wcn6855_rx_desc_get_msdu_nss`, hw.c:688-692, included).
     let nss = (field_get(RX_RATE_MIMO_SS_BITMAP, msdu_info3) as u8).count_ones() as u8;
     phy_rate_info(
         field_get(RX_RATE_PKT_TYPE, msdu_info3),
