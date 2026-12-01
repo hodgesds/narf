@@ -153,3 +153,43 @@ kernel_test_in!(
     "drivers/net/aqc113",
     smoke_aqc_w2_ethtool_per_op_request_fields
 );
+
+/// Linux `vlan_add_rx_filter_info` / `vlan_kill_rx_filter_info`: with
+/// HW_VLAN_CTAG_FILTER active the VID reaches `aq_ndo_vlan_rx_add_vid`
+/// (`set_bit(vid, active_vlans)`) only while `netif_device_present`; once
+/// `netif_device_detach` cleared it, `vlan_vid_add` is -ENODEV and
+/// records nothing, and the last `vlan_vid_del` forgets the VID without
+/// reaching `aq_ndo_vlan_rx_kill_vid` (its bit stays set, as in Linux).
+fn smoke_aqc_w2_vlan_filter_needs_device_present() -> TestResult {
+    let fake = Arc::new(FwFake::new());
+    let Some(nif) = fake_netif(&fake, 0x07B1) else {
+        return TestResult::Fail("board entry");
+    };
+    let nic = nif.nic.clone();
+    crate::netdev::netif_device_attach(&nic);
+    let name = Iface(narf_net::iface::register(
+        "aqw2vlan%d",
+        [2, 0x17, 0xb6, 0, 0, 2],
+        send,
+    ));
+    narf_net::iface::set_device_control(&name.0, Arc::new(nif));
+    // NETIF_F_HW_VLAN_CTAG_FILTER (bit 9) toggleable and active.
+    narf_net::iface::set_hw_features(&name.0, 1 << 9, 1 << 9);
+    let q = narf_net::iface::ETH_P_8021Q;
+    let vlan_bit =
+        |vid: u16| nic.lock().active_vlans[usize::from(vid) / 64] & (1 << (vid % 64)) != 0;
+    kt_assert!(narf_net::iface::vlan_vid_add(&name.0, q, 5).is_ok());
+    kt_assert!(vlan_bit(5));
+    crate::netdev::netif_device_detach(&nic);
+    kt_assert_eq!(narf_net::iface::vlan_vid_add(&name.0, q, 6), Err(19));
+    kt_assert!(!vlan_bit(6));
+    kt_assert!(narf_net::iface::vlan_vid_del(&name.0, q, 5).is_ok());
+    kt_assert!(vlan_bit(5));
+    kt_assert!(narf_net::iface::vlan_vids(&name.0).is_empty());
+    crate::netdev::netif_device_attach(&nic);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_w2_vlan_filter_needs_device_present
+);
