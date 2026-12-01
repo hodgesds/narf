@@ -201,6 +201,14 @@ pub mod narf_io {
             }
         }
 
+        /// The module DMA buffer `(device, handle)` behind this buffer (not a
+        /// kernel frame's), e.g. for the kernel to take it
+        /// (`narf_netif_ring_rx_dma`; on success the buffer must be
+        /// forgotten, not dropped).
+        pub(crate) fn module_handle(&self) -> Option<(u64, u64)> {
+            (!self.kernel).then_some((self.dev, self.handle))
+        }
+
         /// The kernel frame `(dev, handle)` behind this buffer, given up
         /// without ending the frame (the kernel takes it back); `None` for
         /// a module allocation, which is dropped.

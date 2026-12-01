@@ -629,6 +629,7 @@ fn smoke_kabi_data_exports_are_cap_gated() -> TestResult {
         "narf_netif_set_queue_affinity",
         "narf_netif_ring_attach_state",
         "narf_netif_ring_rx",
+        "narf_netif_ring_rx_dma",
         "narf_netif_set_xdp",
         "narf_xdp_prog_release",
         "narf_xdp_run",
@@ -749,3 +750,94 @@ fn smoke_kabi_data_try_xmit_copy_charge_crosses() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/kabi", smoke_kabi_data_try_xmit_copy_charge_crosses);
+
+/// The single-copy ring consumer copy (`narf_netif_ring_rx_dma`): the
+/// module's coherent buffer becomes the consumer's frame in place (same CPU
+/// address, the payload window kept) and leaves the module's DMA table; a
+/// window past the buffer, a ring nobody took or a handle already given
+/// leave the buffer where it was.
+fn smoke_kabi_data_ring_rx_hands_over_module_buffer() -> TestResult {
+    use crate::kabi_data_rx::*;
+    const TOKEN: u64 = 0xffff_ff37;
+    let dom = DomainId::DRIVER_0;
+    let Some((name, ifindex)) = narf_bus::driver_match::__install_module_netif_for_test(
+        OWNER,
+        TOKEN,
+        [2, 0, 0, 0, 0x37, 1],
+    ) else {
+        return TestResult::Fail("netif fixture unavailable");
+    };
+    let mut results = vec![set_tx_frame_callback(OWNER, TOKEN, ifindex, xmit, dom) == 0];
+    match publish_rings(OWNER, TOKEN, ifindex, dom) {
+        0 => {}
+        EOPNOTSUPP => {
+            narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+            return TestResult::Skip("no trusted net registry authority");
+        }
+        _ => results.push(false),
+    }
+    let dma = narf_bus::driver_match::module_dma_alloc_mapped(OWNER, TOKEN, 256, 64, dom);
+    let other = narf_bus::driver_match::module_dma_alloc_mapped(OWNER, TOKEN, 256, 64, dom);
+    let (Ok(dma), Ok(other)) = (dma, other) else {
+        narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+        return TestResult::Skip("no DMA memory for the fixture");
+    };
+    // SAFETY: the fixture's own fresh 256-byte buffer.
+    unsafe {
+        for i in 0..64usize {
+            *((dma.cpu + i) as *mut u8) = i as u8;
+        }
+    }
+    let meta = narf_net::RxMeta {
+        rx_hash: 0x77,
+        ..Default::default()
+    };
+    let reg = narf_net::registry();
+    // Nobody took the aggregate ring's consumer yet: it is not attached,
+    // but the ring exists, so the push lands and waits for the consumer.
+    results.extend([
+        ring_rx_dma(OWNER, TOKEN, ifindex, 5, TOKEN, dma.handle, 4, 50, 1, meta) == -2,
+        ring_rx_dma(
+            OWNER,
+            TOKEN,
+            ifindex,
+            RING_ALL,
+            TOKEN,
+            other.handle,
+            250,
+            50,
+            1,
+            meta,
+        ) == EBUSY,
+        ring_rx_dma(
+            OWNER, TOKEN, ifindex, RING_ALL, TOKEN, dma.handle, 4, 50, 1, meta,
+        ) == 0,
+        // Given away: the handle no longer names a module buffer.
+        ring_rx_dma(
+            OWNER, TOKEN, ifindex, RING_ALL, TOKEN, dma.handle, 4, 50, 1, meta,
+        ) == EBUSY,
+        narf_bus::driver_match::module_dma_free(OWNER, TOKEN, dma.handle) == -22,
+        // The refused one is still the module's.
+        narf_bus::driver_match::module_dma_free(OWNER, TOKEN, other.handle) == 0,
+    ]);
+    let mut all = reg
+        .with_interface(&name, |i| i.rx_ring().lock().take())
+        .flatten();
+    let got = all.as_mut().and_then(|c| c.try_recv().ok().flatten());
+    results.push(got.is_some_and(|f| {
+        f.len() == 50
+            && f.queue() == 1
+            && f.payload().as_ptr() as usize == dma.cpu + 4
+            && f.payload()[0] == 4
+            && f.rx_meta().rx_hash == 0x77
+    }));
+    narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+    if fail_at("ring-dma", &results).is_some() {
+        return TestResult::Fail("the module's mirror buffer was not handed over in place");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "modules/kabi",
+    smoke_kabi_data_ring_rx_hands_over_module_buffer
+);

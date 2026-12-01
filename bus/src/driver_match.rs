@@ -1737,6 +1737,31 @@ pub fn module_dma_free(owner: u64, token: u64, handle: u64) -> i32 {
     0
 }
 
+/// Give a module's coherent buffer to the kernel: handle `handle` of
+/// `(owner, token)`'s DMA table leaves the table and the I/O registry,
+/// owned (`narf_io::unregister_take`), when it is at least `min_len` bytes
+/// and nothing else holds it. For a buffer the device no longer sees (a
+/// ring consumer's copy). `None` leaves everything as it was.
+pub fn module_dma_take(
+    owner: u64,
+    token: u64,
+    handle: u64,
+    min_len: usize,
+) -> Option<narf_io::DmaBuffer> {
+    let mut g = DEVICE_CTXS.lock();
+    let ctx = g.iter_mut().find(|c| c.owner == owner && c.token == token)?;
+    ctx.cap.invoke(DeviceOp(|| ())).ok()?;
+    let idx = usize::try_from(handle.checked_sub(1)?).ok()?;
+    let slot = ctx.dmabufs.get_mut(idx)?;
+    let cap = (*slot)?;
+    if narf_io::resolve_cap(&cap)?.len() < min_len {
+        return None;
+    }
+    let buf = narf_io::unregister_take(cap)?;
+    *slot = None;
+    Some(buf)
+}
+
 /// Discover and retain the MSI-X table for a module-owned device.
 pub fn module_msix_enable(owner: u64, token: u64) -> i32 {
     let (device, cap) = {

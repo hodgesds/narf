@@ -2564,7 +2564,7 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
     // the registry adapter's rings and native XDP are imports, which must
     // all resolve (cap-gated) for init to run. Searched in the decompressed
     // image: the staged fixture is LZ4.
-    const DATAPATH: [&[u8]; 12] = [
+    const DATAPATH: [&[u8]; 13] = [
         b"narf_netif_set_tx_frame_callback\0",
         b"narf_netif_set_tx_backpressure\0",
         b"narf_netif_set_tx_pools\0",
@@ -2575,6 +2575,7 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
         b"narf_tx_tstamp_op\0",
         b"narf_netif_publish_rings\0",
         b"narf_netif_ring_rx\0",
+        b"narf_netif_ring_rx_dma\0",
         b"narf_netif_set_xdp\0",
         b"narf_xdp_run\0",
     ];

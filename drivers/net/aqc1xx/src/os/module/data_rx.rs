@@ -290,7 +290,30 @@ fn bridge(
     };
     cons.bridge(Box::new(move |frame: Frame| {
         let (vlan, csum, hash, hash_type, ts) = rx_meta_words(&frame.rx_meta());
-        let bytes = frame.payload();
+        let (queue, offset, len) = (u32::from(frame.queue()), frame.offset(), frame.len());
+        if len == 0 {
+            return Ok(());
+        }
+        // The driver's copy (`aq_ndev_rx_mirror`'s coherent buffer) becomes
+        // the consumer's frame: one copy, as built in.
+        let (buf, _) = frame.into_parts();
+        if let Some((dma_dev, dma)) = buf.module_handle() {
+            // SAFETY: plain values; the kernel validates both handles.
+            let r = unsafe {
+                ffi::narf_netif_ring_rx_dma(
+                    dev, ifindex, ring, dma_dev, dma, offset, len, queue, vlan, csum, hash,
+                    hash_type, ts,
+                )
+            };
+            if r == 0 || r == ffi::RING_RX_FULL {
+                // The kernel owns the buffer now.
+                core::mem::forget(buf);
+                return Ok(());
+            }
+        }
+        let s = buf.as_slice();
+        let start = (offset as usize).min(s.len());
+        let bytes = &s[start..(start + len as usize).min(s.len())];
         if !bytes.is_empty() {
             // SAFETY: `bytes` is live for the call; the kernel copies it.
             let _ = unsafe {
@@ -300,7 +323,7 @@ fn bridge(
                     ring,
                     bytes.as_ptr(),
                     bytes.len(),
-                    u32::from(frame.queue()),
+                    queue,
                     vlan,
                     csum,
                     hash,

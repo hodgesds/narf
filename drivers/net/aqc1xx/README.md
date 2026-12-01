@@ -105,11 +105,14 @@ values come from the Linux sources (several lanes compiled the Linux code with g
   - Its datapath is the built-in one over the netdev datapath exports (`src/os/module/data*.rs`):
     per-queue TX queues behind the stack's `pfifo_fast` (busy frames handed back for requeue), owned
     frames built in kernel zero-copy pools and mapped in place by `aq_nic_map_skb`, `skb->priority`
-    and `skb_tx_timestamp` with each frame, the `Interface` registry adapter with per-queue RX rings
-    (attached on the next poller pass), and native XDP run on the RX pages in place.
+    and `skb_tx_timestamp` with each frame, the driver's own `try_xmit_copy` with the sender's byte
+    charge, the `Interface` registry adapter with per-queue RX rings (attached before the next
+    receive pass, the consumer copy handed over without a second copy), and native XDP run on the
+    RX pages in place.
   - Its control plane crosses as op channels (`src/os/module/ctl*.rs` over `modules/src/kabi_ctl.rs`,
     `kabi_ptp.rs`, `kabi_macsec.rs`): ethtool (every `aq_ethtool_ops` member), `ETHTOOL_GDRVINFO`,
     the hwmon temperatures, the PHC (`aq_ptp`'s clock, pins and EXTTS events) and the MACsec offload
-    on the live SecY. `aq_pci_shutdown`, the Devicetree MAC, the routed INTx line (as a oneshot
-    line) and `readq` reach the kernel through the PCI platform exports.
+    on the live SecY (SAs compared by object). `aq_pci_shutdown`, `aq_pci_remove` on a kernel
+    unbind, the Devicetree MAC (with the nvmem `mac-address` cell), the routed INTx line (as a
+    oneshot line, with `set_wake`) and `readq` reach the kernel through the PCI platform exports.
 - Firmware lives in the device's flash; nothing is loaded.

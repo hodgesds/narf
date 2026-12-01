@@ -1602,6 +1602,52 @@ kernel_abi! {
         crate::kabi_data_rx::ring_rx(owner, dev, ifindex, ring, bytes, queue as u16, meta)
     }
 
+    /// [`narf_netif_ring_rx`] without the copy: the module's coherent buffer
+    /// `dma` (a `narf_dma_alloc_mapped` handle of DMA device `dma_dev`)
+    /// becomes the consumer's frame, payload `offset..offset + len`. `0`
+    /// and `-ENOBUFS` (ring full) took the buffer — the module must not use
+    /// or free it again; any other result left it the module's.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_ring_rx_dma(
+        dev: u64,
+        ifindex: u32,
+        ring: u32,
+        dma_dev: u64,
+        dma: u64,
+        offset: u32,
+        len: u32,
+        queue: u32,
+        vlan: u32,
+        csum: u32,
+        hash: u32,
+        hash_type: u32,
+        timestamp_ns: u64,
+    ) -> i32 {
+        if len == 0 || len > u32::from(u16::MAX) || queue > u32::from(u16::MAX) {
+            return -22;
+        }
+        let meta = match crate::kabi_net::rx_meta(vlan, csum, hash, hash_type, timestamp_ns) {
+            Ok(m) => m,
+            Err(e) => return e,
+        };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data_rx::ring_rx_dma(
+            owner,
+            dev,
+            ifindex,
+            ring,
+            dma_dev,
+            dma,
+            offset,
+            len,
+            queue as u16,
+            meta,
+        )
+    }
+
     /// Register (`callback` non-zero) or withdraw the interface's `ndo_bpf`
     /// / `ndo_xdp_xmit`: `extern "C" fn(dev, op, a, b, c) -> i64`
     /// (`kabi_data_xdp::ModuleXdpFn`) with `xdp_features`
