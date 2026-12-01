@@ -8,16 +8,19 @@
 //! `get_phy_temp`) and `temp2` "MAC Temperature" (firmware
 //! `get_mac_temp`, else the backend's `hw_get_mac_temp`), each visible
 //! only when its op exists. NARF's hwmon framework takes an
-//! `Arc<dyn HwmonDevice>` ([`narf_drivers_hwmon::registry::register_device`]);
+//! `Arc<dyn HwmonDevice>`
+//! ([`narf_drivers_hwmon::registry::hwmon_device_register_with_info`]);
 //! [`AqHwmon`] is that device, labels in Linux's `atl_temp_label[]`
-//! order.
+//! order. [`aq_drvinfo_exit`] is the devres release on remove.
 
 #![allow(dead_code)]
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_drivers_hwmon::registry::HwmonId;
 use narf_drivers_hwmon::HwmonDevice;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::hw::{AqResult, FwOp, HwOp, EIO, EOPNOTSUPP};
 use crate::nic::AqNic;
@@ -147,17 +150,53 @@ impl HwmonDevice for AqHwmon {
     }
 }
 
-/// `aq_drvinfo_init(ndev)`: register the hwmon device. NARF also
-/// publishes, at the same point after `register_netdev`, what Linux's
-/// ethtool core asks the driver for on every call (`get_drvinfo`) and
-/// the netdev's toggleable features (`crate::ethtool::aq_ethtool_init`).
+/// The hwmon devices `aq_drvinfo_init` registered, by NIC address: the
+/// devres Linux attaches to the PCI device for
+/// `devm_hwmon_device_register_with_info`.
+static AQ_HWMON_DEVRES: IrqSafeSpinLock<Vec<(usize, HwmonId)>> = IrqSafeSpinLock::new(Vec::new());
+
+fn devres_key(nic: &AqNic) -> usize {
+    nic as *const AqNic as usize
+}
+
+/// `aq_drvinfo_init(ndev)`: `devm_hwmon_device_register_with_info(dev,
+/// ndev->name, aq_nic, &aq_hwmon_chip_info, NULL)` — the device and its
+/// name under one hwmon id; a NIC probed after the Stage::Late sysfs
+/// bridge gets its node at once. NARF also publishes, at the same point
+/// after `register_netdev`, what Linux's ethtool core asks the driver for
+/// on every call (`get_drvinfo`) and the netdev's toggleable features
+/// (`crate::ethtool::aq_ethtool_init`).
 pub fn aq_drvinfo_init(nic: &Arc<AqNic>) -> AqResult {
-    narf_drivers_hwmon::registry::register(narf_drivers_hwmon::registry::RegisteredSensor {
-        name: nic.ifname(),
-        description: nic.board.name,
-        bus_loc: "",
-    });
-    narf_drivers_hwmon::registry::register_device(Arc::new(AqHwmon::new(nic.clone())));
+    let id = narf_drivers_hwmon::registry::hwmon_device_register_with_info(
+        narf_drivers_hwmon::registry::RegisteredSensor {
+            name: nic.ifname(),
+            description: nic.board.name,
+            bus_loc: "",
+        },
+        Arc::new(AqHwmon::new(nic.clone())),
+    );
+    AQ_HWMON_DEVRES.lock().push((devres_key(nic), id));
     crate::ethtool::aq_ethtool_init(nic);
     Ok(())
+}
+
+/// The devres release of [`aq_drvinfo_init`]'s registration, which Linux
+/// runs when the PCI driver unbinds (`devres_release_all` after
+/// `aq_pci_remove`): `hwmon_device_unregister`. The `/sys/class/hwmon`
+/// node goes, and with the registry's reference the NIC's. Idempotent.
+pub fn aq_drvinfo_exit(nic: &AqNic) {
+    let key = devres_key(nic);
+    let ids: Vec<HwmonId> = {
+        let mut g = AQ_HWMON_DEVRES.lock();
+        let ids = g
+            .iter()
+            .filter(|(k, _)| *k == key)
+            .map(|(_, id)| *id)
+            .collect();
+        g.retain(|(k, _)| *k != key);
+        ids
+    };
+    for id in ids {
+        narf_drivers_hwmon::registry::unregister_device(id);
+    }
 }

@@ -193,3 +193,30 @@ kernel_test_in!(
     "drivers/net/aqc113",
     smoke_aqc_w2_vlan_filter_needs_device_present
 );
+
+/// Linux `aq_drvinfo_init` registers the hwmon device with
+/// `devm_hwmon_device_register_with_info` (name = the netdev's), and the
+/// devres release on unbind is `hwmon_device_unregister`: after
+/// `aq_drvinfo_exit` the device and its name snapshot are gone from the
+/// registry (and its sysfs node with them); a second exit is a no-op.
+fn smoke_aqc_w2_hwmon_unregistered_on_remove() -> TestResult {
+    use narf_drivers_hwmon::registry;
+    let fake = Arc::new(FwFake::new());
+    let Some(nif) = fake_netif(&fake, 0x07B1) else {
+        return TestResult::Fail("board entry");
+    };
+    let (devices, snapshots) = (registry::device_count(), registry::count());
+    kt_assert!(crate::drvinfo::aq_drvinfo_init(&nif.nic).is_ok());
+    kt_assert_eq!(registry::device_count(), devices + 1);
+    kt_assert_eq!(registry::count(), snapshots + 1);
+    crate::drvinfo::aq_drvinfo_exit(&nif.nic);
+    kt_assert_eq!(registry::device_count(), devices);
+    kt_assert_eq!(registry::count(), snapshots);
+    crate::drvinfo::aq_drvinfo_exit(&nif.nic);
+    kt_assert_eq!(registry::device_count(), devices);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_w2_hwmon_unregistered_on_remove
+);
