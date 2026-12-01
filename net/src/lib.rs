@@ -149,6 +149,7 @@ pub mod tls;
 pub mod tls_client;
 pub mod tls_x25519;
 pub mod tls_x509;
+pub mod dql;
 pub mod txq;
 pub mod udp_gso;
 pub mod udp_sock;

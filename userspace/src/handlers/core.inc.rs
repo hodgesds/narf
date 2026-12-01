@@ -1534,6 +1534,8 @@ pub fn init_per_task_state() {
     // `queues/rx-<n>/rps_*` and `net.core.rps_sock_flow_entries`; same
     // reasoning as the UTS hooks above.
     crate::rps_files::install();
+    // `queues/tx-<n>/byte_queue_limits/*` and `net.core.dev_weight*`.
+    crate::txq_files::install();
     narf_filesystem::procfs::net::register_table("net/unix", crate::socket::proc_sockets::render_unix);
     // `/proc/narf/tasks`: scheduler tasks `/proc` does not list, and what
     // they still hold (see `narf_tasks_report`).

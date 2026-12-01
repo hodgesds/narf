@@ -355,6 +355,60 @@ pub struct Ipv6FrameSpec<'a> {
 /// IPv6 fixed header, and the L4 body. Returns the byte count
 /// written into `out`. `dst_mac` must be either a unicast (resolved
 /// via NDP) or a multicast-mapped MAC.
+/// [`build_frame`] into a buffer of exactly the frame's length (a transmit
+/// buffer from `NetIfaceSnapshot::tx_buf`).
+fn build_frame_into(out: &mut [u8], spec: Ipv6FrameSpec<'_>) {
+    let Ipv6FrameSpec {
+        src_mac,
+        dst_mac,
+        src_ip,
+        dst_ip,
+        next_header,
+        hop_limit,
+        body,
+    } = spec;
+    let _ = write_eth_header(out, dst_mac, src_mac, ETHERTYPE_IPV6);
+    let ip = Ipv6Header {
+        version: 6,
+        traffic_class: 0,
+        flow_label: 0,
+        payload_length: body.len() as u16,
+        next_header,
+        hop_limit,
+        src_ip,
+        dst_ip,
+    };
+    out[ETH_HDR_LEN..ETH_HDR_LEN + IPV6_HDR_LEN].copy_from_slice(&ip.encode());
+    out[ETH_HDR_LEN + IPV6_HDR_LEN..].copy_from_slice(body);
+}
+
+/// `ip6_finish_output2` for a packet that leaves whole: built straight in a
+/// buffer of the zero-copy pool of the queue the driver picks
+/// (`NetIfaceSnapshot::tx_buf` on the flow, ports read from a UDP body),
+/// with the traffic class, and sent with `skb->priority`.
+fn xmit_ipv6(
+    iface: &crate::iface::NetIfaceSnapshot,
+    spec: Ipv6FrameSpec<'_>,
+    traffic_class: u8,
+    info: crate::iface::TxSkbInfo,
+) -> Result<(), ()> {
+    let len = ETH_HDR_LEN + IPV6_HDR_LEN + spec.body.len();
+    let (sport, dport) = if spec.next_header == NEXT_HEADER_UDP && spec.body.len() >= 4 {
+        (
+            u16::from_be_bytes([spec.body[0], spec.body[1]]),
+            u16::from_be_bytes([spec.body[2], spec.body[3]]),
+        )
+    } else {
+        (0, 0)
+    };
+    let probe =
+        crate::rss::flow_probe_ipv6(spec.src_ip, spec.dst_ip, spec.next_header, sport, dport);
+    let mut frame = iface.tx_buf(len, &probe, info);
+    build_frame_into(&mut frame, spec);
+    apply_tclass(&mut frame, traffic_class);
+    frame.xmit(iface, crate::TxMeta::plain(), info)
+}
+
 pub fn build_frame(out: &mut Vec<u8>, spec: Ipv6FrameSpec<'_>) -> usize {
     let Ipv6FrameSpec {
         src_mac,
@@ -407,6 +461,9 @@ pub struct Udp6TxOpts {
     /// `UDP_NO_CHECK6_TX`: send a zero UDP checksum (RFC 6935), which
     /// `udp_v6_send_skb` permits only without GSO.
     pub no_check6_tx: bool,
+    /// `skb->priority`: `ipc6.sockc.priority` (`sk_priority`, or this
+    /// send's `SO_PRIORITY` cmsg), set by `ip6_make_skb`.
+    pub priority: u32,
 }
 
 #[derive(Debug)]
@@ -421,6 +478,7 @@ struct PendingUdp6 {
     udp: Vec<u8>,
     mtu: u32,
     may_fragment: bool,
+    priority: u32,
 }
 
 const MAX_PENDING_UDP6_PACKETS: usize = 256;
@@ -486,16 +544,18 @@ pub fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16], m
             &packet.udp,
             packet.mtu,
             packet.may_fragment,
+            packet.priority,
         );
     }
     for packet in ready_icmp6 {
-        let _ = emit_icmp6_frame(
+        let _ = emit_icmp6_frame_prio(
             &iface,
             mac,
             packet.source,
             packet.destination,
             packet.hop_limit,
             &packet.body,
+            packet.priority,
         );
     }
 }
@@ -523,6 +583,7 @@ pub fn __pending_udp6_test_insert(net_ns_id: u64, iface: &str, neighbor: [u8; 16
         udp: alloc::vec![0; 8],
         mtu: 1280,
         may_fragment: false,
+        priority: 0,
     })
     .is_ok()
 }
@@ -549,6 +610,7 @@ struct PendingIcmp6 {
     destination: [u8; 16],
     hop_limit: u8,
     body: Vec<u8>,
+    priority: u32,
 }
 
 const MAX_PENDING_ICMP6_PACKETS: usize = 256;
@@ -733,6 +795,7 @@ pub fn send_udp(
                 udp,
                 mtu: path_mtu,
                 may_fragment,
+                priority: tx.priority,
             })?;
         }
         start_neighbor_resolution(net_ns_id, &iface_name, source, neighbor_ip);
@@ -750,6 +813,7 @@ pub fn send_udp(
             udp,
             path_mtu,
             may_fragment,
+            tx.priority,
         )?;
     }
     Ok(payload.len())
@@ -778,11 +842,15 @@ fn emit_udp6(
     udp: &[u8],
     mtu: u32,
     may_fragment: bool,
+    priority: u32,
 ) -> Result<(), Udp6SendError> {
+    let info = crate::iface::TxSkbInfo {
+        priority,
+        rx_queue: None,
+    };
     if IPV6_HDR_LEN + udp.len() <= mtu as usize {
-        let mut frame = Vec::new();
-        build_frame(
-            &mut frame,
+        return xmit_ipv6(
+            iface,
             Ipv6FrameSpec {
                 src_mac: iface.mac,
                 dst_mac: destination_mac,
@@ -792,9 +860,10 @@ fn emit_udp6(
                 hop_limit,
                 body: udp,
             },
-        );
-        apply_tclass(&mut frame, traffic_class);
-        return iface.xmit(&frame).map_err(|_| Udp6SendError::DeviceFailure);
+            traffic_class,
+            info,
+        )
+        .map_err(|_| Udp6SendError::DeviceFailure);
     }
     if !may_fragment || mtu as usize <= IPV6_HDR_LEN + 8 {
         return Err(Udp6SendError::MessageTooLong);
@@ -816,7 +885,7 @@ fn emit_udp6(
         );
         apply_tclass(&mut frame, traffic_class);
         iface
-            .xmit(&frame)
+            .xmit_meta_info(&frame, crate::TxMeta::plain(), info)
             .map_err(|_| Udp6SendError::DeviceFailure)?;
     }
     Ok(())
@@ -996,6 +1065,19 @@ fn emit_icmp6_frame(
     hop_limit: u8,
     body: &[u8],
 ) -> Result<(), Icmp6SendError> {
+    emit_icmp6_frame_prio(iface, dst_mac, src_ip, dst_ip, hop_limit, body, 0)
+}
+
+/// [`emit_icmp6_frame`] with `skb->priority`.
+fn emit_icmp6_frame_prio(
+    iface: &crate::iface::NetIfaceSnapshot,
+    dst_mac: [u8; 6],
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    hop_limit: u8,
+    body: &[u8],
+    priority: u32,
+) -> Result<(), Icmp6SendError> {
     if body.len() < ICMPV6_HDR_LEN || ETH_HDR_LEN + IPV6_HDR_LEN + body.len() > iface.mtu as usize {
         return Err(Icmp6SendError::MessageTooLong);
     }
@@ -1008,9 +1090,8 @@ fn emit_icmp6_frame(
     let cks = pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_ICMPV6, &body);
     body[2] = (cks >> 8) as u8;
     body[3] = (cks & 0xFF) as u8;
-    let mut frame = Vec::new();
-    build_frame(
-        &mut frame,
+    xmit_ipv6(
+        iface,
         Ipv6FrameSpec {
             src_mac: iface.mac,
             dst_mac,
@@ -1020,10 +1101,13 @@ fn emit_icmp6_frame(
             hop_limit,
             body: &body,
         },
-    );
-    iface
-        .xmit(&frame)
-        .map_err(|_| Icmp6SendError::DeviceFailure)
+        0,
+        crate::iface::TxSkbInfo {
+            priority,
+            rx_queue: None,
+        },
+    )
+    .map_err(|_| Icmp6SendError::DeviceFailure)
 }
 
 /// Originate one ICMPv6 message on `iface_name`: resolve the
@@ -1055,6 +1139,20 @@ pub fn send_icmp6_in(
     body: &[u8],
     hop_limit: u8,
 ) -> Result<(), Icmp6SendError> {
+    send_icmp6_prio_in(net_ns_id, iface_name, src_ip, dst_ip, body, hop_limit, 0)
+}
+
+/// [`send_icmp6_in`] with `skb->priority` (a ping socket's
+/// `ipc6.sockc.priority`: `sk_priority` or the `SO_PRIORITY` cmsg).
+pub fn send_icmp6_prio_in(
+    net_ns_id: u64,
+    iface_name: &str,
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    body: &[u8],
+    hop_limit: u8,
+    priority: u32,
+) -> Result<(), Icmp6SendError> {
     let iface =
         crate::iface::lookup_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
     if ETH_HDR_LEN + IPV6_HDR_LEN + body.len() > iface.mtu as usize {
@@ -1076,11 +1174,12 @@ pub fn send_icmp6_in(
             destination: dst_ip,
             hop_limit,
             body: body.to_vec(),
+            priority,
         })?;
         start_neighbor_resolution(net_ns_id, iface_name, src_ip, dst_ip);
         return Err(Icmp6SendError::NeighborPending);
     };
-    emit_icmp6_frame(&iface, dst_mac, src_ip, dst_ip, hop_limit, body)
+    emit_icmp6_frame_prio(&iface, dst_mac, src_ip, dst_ip, hop_limit, body, priority)
 }
 
 /// Originate an ICMPv6 Echo Request (RFC 4443 §4.1) to `dst` from the

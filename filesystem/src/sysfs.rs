@@ -2102,6 +2102,73 @@ fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str) {
     }
 }
 
+/// The network stack's `queues/tx-<n>/byte_queue_limits/` attributes (Linux
+/// `net-sysfs.c` `dql_group`: `hold_time`, `inflight`, `limit`, `limit_max`,
+/// `limit_min`, `stall_cnt`, `stall_max`, `stall_thrs`): the device's TX queue
+/// count and show / store by `(device, queue, attribute)`; a store returns
+/// the positive Linux errno.
+#[derive(Clone, Copy, Debug)]
+pub struct NetTxQueueHooks {
+    pub count: fn(&str) -> u16,
+    pub show: fn(&str, u16, &str) -> String,
+    pub store: fn(&str, u16, &str, &[u8]) -> Result<(), i32>,
+}
+
+static NET_TX_QUEUE_HOOKS: IrqSafeSpinLock<Option<NetTxQueueHooks>> = IrqSafeSpinLock::new(None);
+
+/// Install the `queues/tx-<n>/` hooks and add the directories to every
+/// network device already published.
+pub fn install_net_tx_queue_hooks(hooks: NetTxQueueHooks) {
+    *NET_TX_QUEUE_HOOKS.lock() = Some(hooks);
+    for info in net_snapshots() {
+        sync_net_iface(&info.name, false);
+    }
+}
+
+/// `netdev_queue_add_kobject` → `sysfs_create_group(kobj, &dql_group)` for
+/// each TX queue of `name` under `kobj`: `stall_cnt` and `inflight` are
+/// read-only (0444), the rest 0644.
+fn add_net_tx_queues(kobj: &Arc<Kobject>, name: &str) {
+    let Some(hooks) = *NET_TX_QUEUE_HOOKS.lock() else {
+        return;
+    };
+    let count = (hooks.count)(name);
+    if count == 0 {
+        return;
+    }
+    let queues = get_or_create_child(kobj, "queues");
+    for q in 0..count {
+        let tx = get_or_create_child(&queues, &format!("tx-{q}"));
+        let bql = get_or_create_child(&tx, "byte_queue_limits");
+        for (attr, writable) in [
+            ("hold_time", true),
+            ("inflight", false),
+            ("limit", true),
+            ("limit_max", true),
+            ("limit_min", true),
+            ("stall_cnt", false),
+            ("stall_max", true),
+            ("stall_thrs", true),
+        ] {
+            let show_name = String::from(name);
+            let show = move || (hooks.show)(&show_name, q, attr);
+            if !writable {
+                kobject_add_attr_mode(&bql, attr, 0o444, show);
+                continue;
+            }
+            let store_name = String::from(name);
+            kobject_add_writable_attr(&bql, attr, show, move |data: &[u8]| {
+                (hooks.store)(&store_name, q, attr, data).map_err(|errno| match errno {
+                    1 => FsError::OperationNotPermitted,
+                    19 => FsError::NoDevice,
+                    // EINVAL, ERANGE.
+                    _ => FsError::InvalidData,
+                })
+            });
+        }
+    }
+}
+
 fn pci_net_dir(devices: &Arc<Kobject>, parent: &NetPciParent) -> Option<Arc<Kobject>> {
     let host_name = format!("pci{:04x}:{:02x}", parent.segment, parent.bus);
     let slot_name = format!(
@@ -2631,6 +2698,7 @@ fn publish_net_iface_entry(
     // live counters that back /proc/net/dev and rtnetlink, so the three
     // compatibility surfaces never drift or manufacture placeholder data.
     add_net_rx_queues(&kobj, &name_owned);
+    add_net_tx_queues(&kobj, &name_owned);
 
     let statistics = get_or_create_child(&kobj, "statistics");
     for name in [

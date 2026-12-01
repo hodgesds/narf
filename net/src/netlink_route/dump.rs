@@ -1628,7 +1628,7 @@ fn dump_qdisc(d: &mut Dump<'_>) -> Result<(), i32> {
     )?;
     let links = core::mem::take(&mut d.links);
     for link in &links {
-        for msg in build_qdisc_messages(link, d.seq, 0) {
+        for msg in build_qdisc_messages(d.net_ns_id, link, d.seq, 0) {
             d.push(msg, 0);
         }
     }
