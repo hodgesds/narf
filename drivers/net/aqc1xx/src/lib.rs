@@ -20,8 +20,40 @@ extern crate alloc;
 #[cfg(feature = "builtin")]
 pub use narf_drivers_net_core::*;
 
+mod regio;
+
 #[cfg(feature = "builtin")]
 mod hw;
+
+// The loadable-module build shares the register layer only: `regio.rs`
+// (as `crate::hw`, the path the llh files import) and the `hw_atl` /
+// `hw_atl2` llh accessors and register maps. Everything above them needs
+// kernel crates.
+#[cfg(all(feature = "module", not(feature = "builtin")))]
+mod hw {
+    pub(crate) use crate::regio::*;
+}
+
+#[cfg(all(feature = "module", not(feature = "builtin")))]
+#[allow(dead_code)]
+mod defs;
+
+#[cfg(all(feature = "module", not(feature = "builtin")))]
+#[allow(dead_code)]
+mod hw_atl {
+    pub(crate) mod llh;
+    pub(crate) mod llh_internal;
+    pub(crate) mod utils_defs;
+}
+
+#[cfg(all(feature = "module", not(feature = "builtin")))]
+#[allow(dead_code)]
+mod hw_atl2 {
+    pub(crate) mod internal;
+    pub(crate) mod llh;
+    pub(crate) mod llh_internal;
+    pub(crate) mod utils_defs;
+}
 
 #[cfg(feature = "builtin")]
 mod defs;

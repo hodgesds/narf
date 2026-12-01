@@ -165,37 +165,11 @@ pub type AqResult<T = ()> = core::result::Result<T, NicError>;
 
 // ── Register I/O ────────────────────────────────────────────────────
 
-/// Minimal 32-bit register access for the Atlantic register file.
-pub(crate) trait RegIo {
-    fn read32(&self, offset: u64) -> u32;
-    fn write32(&self, offset: u64, value: u32);
-
-    /// 64-bit read (`readq` on `op64bit` parts). The default is
-    /// `lo_hi_readq`: the low word first, which latches the high word
-    /// of a counter pair.
-    fn read64(&self, offset: u64) -> u64 {
-        let lo = self.read32(offset);
-        let hi = self.read32(offset + 4);
-        u64::from(lo) | (u64::from(hi) << 32)
-    }
-
-    /// Read-modify-write of a bitfield: set the masked bits to
-    /// `value` (already shifted into place).
-    fn rmw32(&self, offset: u64, mask: u32, value: u32) {
-        let cur = self.read32(offset);
-        self.write32(offset, (cur & !mask) | (value & mask));
-    }
-
-    /// Set one bit.
-    fn set_bit(&self, offset: u64, bit: u32) {
-        self.rmw32(offset, bit, bit);
-    }
-
-    /// Clear one bit.
-    fn clear_bit(&self, offset: u64, bit: u32) {
-        self.rmw32(offset, bit, 0);
-    }
-}
+// The trait and the `aq_hw_*_reg*` helpers live in `regio.rs`, which
+// the loadable-module build compiles too (it shares the llh layer).
+pub(crate) use crate::regio::{
+    read_reg, read_reg64, read_reg_bit, write_reg, write_reg64, write_reg_bit, RegIo,
+};
 
 impl RegIo for MmioRegion {
     fn read32(&self, offset: u64) -> u32 {
@@ -236,50 +210,6 @@ impl RegIo for AqMmio {
     fn read64(&self, offset: u64) -> u64 {
         RegIo::read64(&self.0, offset)
     }
-}
-
-/// `aq_hw_write_reg_bit`: write `val` into the field `msk` at
-/// `shift`. Like Linux, `val << shift` is not re-masked, the write is
-/// skipped when the register would not change, and a full-width mask
-/// writes `val` without reading.
-pub(crate) fn write_reg_bit<R: RegIo + ?Sized>(r: &R, addr: u32, msk: u32, shift: u32, val: u32) {
-    if msk != !0 {
-        let old = r.read32(u64::from(addr));
-        let new = (old & !msk) | (val << shift);
-        if old != new {
-            r.write32(u64::from(addr), new);
-        }
-    } else {
-        r.write32(u64::from(addr), val);
-    }
-}
-
-/// `aq_hw_read_reg_bit`: the field `msk` at `shift`.
-pub(crate) fn read_reg_bit<R: RegIo + ?Sized>(r: &R, addr: u32, msk: u32, shift: u32) -> u32 {
-    (r.read32(u64::from(addr)) & msk) >> shift
-}
-
-/// `aq_hw_read_reg`: one 32-bit register.
-pub(crate) fn read_reg<R: RegIo + ?Sized>(r: &R, addr: u32) -> u32 {
-    r.read32(u64::from(addr))
-}
-
-/// `aq_hw_write_reg`: one 32-bit register.
-pub(crate) fn write_reg<R: RegIo + ?Sized>(r: &R, addr: u32, val: u32) {
-    r.write32(u64::from(addr), val);
-}
-
-/// `aq_hw_read_reg64` on a non-`op64bit` part (`lo_hi_readq`).
-pub(crate) fn read_reg64<R: RegIo + ?Sized>(r: &R, addr: u32) -> u64 {
-    let lo = r.read32(u64::from(addr));
-    let hi = r.read32(u64::from(addr) + 4);
-    u64::from(lo) | (u64::from(hi) << 32)
-}
-
-/// `aq_hw_write_reg64` on a non-`op64bit` part (`lo_hi_writeq`).
-pub(crate) fn write_reg64<R: RegIo + ?Sized>(r: &R, addr: u32, val: u64) {
-    r.write32(u64::from(addr), val as u32);
-    r.write32(u64::from(addr) + 4, (val >> 32) as u32);
 }
 
 // ── Linux constants ─────────────────────────────────────────────────
