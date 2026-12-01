@@ -347,7 +347,11 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   counters Linux keeps (per-SA / per-SC / per-SecY, `tstats` packets and
   bytes, `rx_dropped` / `tx_dropped` / `rx_errors`). Devices live in the
   initial namespace; `iface::unregister` of a lower device deletes its
-  MACsec devices (`macsec_notify(NETDEV_UNREGISTER)`). *Genl*:
+  MACsec devices (`macsec_notify(NETDEV_UNREGISTER)`), and `macsec_notify`
+  on the netdev notifier chain stacks the lower device's carrier
+  (NETDEV_UP / DOWN / CHANGE, `netif_stacked_transfer_operstate`), lowers
+  MACsec MTUs (NETDEV_CHANGEMTU) and re-derives offloads
+  (NETDEV_FEAT_CHANGE). *Genl*:
   `macsec::genl` registers family `macsec` (id `MACSEC_GENL_ID` = 0x1E,
   resolved by name) with `MACSEC_CMD_GET_TXSC` (dump, `ip macsec show`
   incl. stats) and `ADD/DEL/UPD_RXSC`, `ADD/DEL/UPD_TXSA`,

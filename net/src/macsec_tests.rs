@@ -1069,3 +1069,52 @@ fn rtnl_genl(lower: &Lower) -> core::result::Result<(), &'static str> {
     }
     Ok(())
 }
+
+/// `macsec_notify` on the netdev notifier chain: the lower device's
+/// carrier (NETDEV_UP / NETDEV_CHANGE, `netif_stacked_transfer_operstate`)
+/// and MTU (NETDEV_CHANGEMTU: only ever lowered) reach its MACsec device; `macsec_change_mtu` refuses
+/// an MTU past the lower one minus ICV and longest SecTAG (-ERANGE).
+fn smoke_macsec_lower_carrier_and_mtu() -> TestResult {
+    let lower = Lower::new(0x5F00, [2, 0x5f, 0, 0, 0, 1]);
+    let r = (|| {
+        let dev = sw_secy(&lower, LinkData::default()).map_err(|_| "newlink")?;
+        let r = lower_events(&lower, &dev);
+        dev::macsec_dellink(&dev);
+        r
+    })();
+    drop(lower);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/macsec", smoke_macsec_lower_carrier_and_mtu);
+
+fn lower_events(lower: &Lower, dev: &Arc<MacsecDev>) -> core::result::Result<(), &'static str> {
+    let snap = |n: &str| crate::iface::lookup(n).ok_or("device gone");
+    // NETDEV_UP of the lower device: its carrier (on) stacks.
+    crate::iface::set_link_state(&lower.name, true);
+    if !snap(&dev.name)?.carrier {
+        return Err("NETDEV_UP did not stack the lower device's carrier");
+    }
+    crate::iface::set_link_metadata(&lower.name, false, None, None);
+    if snap(&dev.name)?.carrier {
+        return Err("carrier loss not stacked");
+    }
+    crate::iface::set_link_metadata(&lower.name, true, None, None);
+    if !snap(&dev.name)?.carrier {
+        return Err("carrier gain not stacked");
+    }
+    crate::iface::try_set_mtu(&lower.name, 1400).map_err(|_| "lower MTU")?;
+    if snap(&dev.name)?.mtu != 1400 - 32 {
+        return Err("NETDEV_CHANGEMTU did not lower the MACsec MTU");
+    }
+    crate::iface::try_set_mtu(&lower.name, 1500).map_err(|_| "lower MTU")?;
+    if snap(&dev.name)?.mtu != 1400 - 32 {
+        return Err("NETDEV_CHANGEMTU raised the MACsec MTU");
+    }
+    if crate::iface::try_set_mtu(&dev.name, 1469) != Err(34)
+        || crate::iface::try_set_mtu(&dev.name, 1468).is_err()
+        || snap(&dev.name)?.mtu != 1468
+    {
+        return Err("macsec_change_mtu limits differ");
+    }
+    Ok(())
+}

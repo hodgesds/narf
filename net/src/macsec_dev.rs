@@ -496,6 +496,7 @@ fn newlink_locked(
             return Err(EEXIST);
         }
     }
+    ensure_notifier();
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
     let name = crate::iface::register_with_context(pattern, mac, token, macsec_xmit);
     let ifindex = crate::iface::ifindex_of(&name).ok_or(ENOMEM)?;
@@ -776,6 +777,66 @@ pub(crate) fn netdev_unregistered(name: &str) {
             }
         }
     }
+}
+
+/// `macsec_notifier`: `macsec_notify` on the netdev notifier chain.
+static MACSEC_NOTIFIER: crate::netdev_notifier::NotifierBlock =
+    crate::netdev_notifier::NotifierBlock {
+        notifier_call: macsec_notify,
+        priority: 0,
+    };
+
+/// `macsec_init`'s `register_netdevice_notifier(&macsec_notifier)`, on
+/// the first device (idempotent).
+fn ensure_notifier() {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if !DONE.swap(true, Ordering::AcqRel) {
+        let _ = crate::netdev_notifier::register_netdevice_notifier(&MACSEC_NOTIFIER);
+    }
+}
+
+/// `is_macsec_master`.
+fn is_macsec_master(name: &str) -> bool {
+    crate::iface::netdev_rx_handler(name)
+        .is_some_and(|h| h as usize == macsec_handle_frame as usize)
+}
+
+/// `macsec_notify` for a lower device: NETDEV_UP / DOWN / CHANGE
+/// (`netif_stacked_transfer_operstate`: each MACsec device takes the
+/// lower carrier), NETDEV_CHANGEMTU (a MACsec device above
+/// `real_dev->mtu - (icv_len + macsec_extra_len(true))`, unsigned, is
+/// lowered to it with `dev_set_mtu`) and NETDEV_FEAT_CHANGE
+/// (`netdev_update_features`). NETDEV_UNREGISTER is
+/// [`netdev_unregistered`], run by `iface::unregister` before the chain.
+fn macsec_notify(event: u32, info: &crate::netdev_notifier::NetdevNotifierInfo<'_>) -> i32 {
+    use crate::netdev_notifier as nn;
+    let real = info.dev;
+    if !is_macsec_master(&real.name) {
+        return nn::NOTIFY_DONE;
+    }
+    match event {
+        nn::NETDEV_DOWN | nn::NETDEV_UP | nn::NETDEV_CHANGE => {
+            for d in secys_on(&real.name) {
+                crate::iface::set_link_metadata(&d.name, real.carrier, None, None);
+            }
+        }
+        nn::NETDEV_CHANGEMTU => {
+            for d in secys_on(&real.name) {
+                let icv = u32::from(d.secy.lock().icv_len);
+                let mtu = real.mtu.wrapping_sub(icv + macsec_extra_len(true) as u32);
+                if crate::iface::lookup(&d.name).is_some_and(|m| m.mtu > mtu) {
+                    let _ = crate::iface::try_set_mtu(&d.name, mtu);
+                }
+            }
+        }
+        nn::NETDEV_FEAT_CHANGE => {
+            for d in secys_on(&real.name) {
+                netdev_update_features(&d);
+            }
+        }
+        _ => {}
+    }
+    nn::NOTIFY_OK
 }
 
 // ── open / stop and the device-control hooks ────────────────────────
