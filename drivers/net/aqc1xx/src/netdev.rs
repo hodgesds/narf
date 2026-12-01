@@ -653,8 +653,6 @@ pub fn free_netdev(nic: &AqNic) {
     }
 }
 
-}
-
 // ── ndo_* ───────────────────────────────────────────────────────────
 
 /// `aq_ndev_open`: `aq_nic_init` + `aq_nic_start`; a failed start is

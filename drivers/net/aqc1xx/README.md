@@ -112,6 +112,4 @@ values come from the Linux sources (several lanes compiled the Linux code with g
     the hwmon temperatures, the PHC (`aq_ptp`'s clock, pins and EXTTS events) and the MACsec offload
     on the live SecY. `aq_pci_shutdown`, the Devicetree MAC, the routed INTx line (as a oneshot
     line) and `readq` reach the kernel through the PCI platform exports.
-- TX hardware timestamps are taken but not delivered: the copy send hook carries no `TxTiming` cookie.
-- The loadable-module build brings up the AQC113 family only; the `hw_atl` family refuses there.
 - Firmware lives in the device's flash; nothing is loaded.

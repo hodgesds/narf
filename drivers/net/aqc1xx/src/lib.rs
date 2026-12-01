@@ -104,6 +104,9 @@ mod life_tests;
 mod w2_ctl_tests;
 
 #[cfg(feature = "builtin")]
+mod w2_tx_tests;
+
+#[cfg(feature = "builtin")]
 pub mod aqc100;
 
 #[cfg(feature = "builtin")]
