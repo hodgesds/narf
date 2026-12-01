@@ -1282,3 +1282,102 @@ fn smoke_aqc_life_pm_ops_adapter() -> TestResult {
     r
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_pm_ops_adapter);
+
+// ── shutdown (aq_pci_shutdown → aq_nic_shutdown) ───────────────────
+
+fn smoke_aqc_life_pci_wake_from_d3_plan() -> TestResult {
+    use crate::pci::{pci_wake_plan, PciWakePlan};
+    use narf_bus::pci::pme::WakeState;
+    // PMC.PME_Support bits (PCI PM spec / pci_regs.h PCI_PM_CAP_PME_*):
+    // D0 bit 0, D3hot bit 3, D3cold bit 4. pci_wake_from_d3 targets
+    // D3cold when PME from D3cold is supported, else D3hot;
+    // pci_enable_wake refuses enabling without device_may_wakeup;
+    // __pci_enable_wake activates PME when capable from the target or
+    // D3cold; disabling always deactivates.
+    let cases = [
+        (0x18, true, true, PciWakePlan::Arm(WakeState::D3Cold)),
+        (0x10, true, true, PciWakePlan::Arm(WakeState::D3Cold)),
+        (0x08, true, true, PciWakePlan::Arm(WakeState::D3Hot)),
+        (0x01, true, true, PciWakePlan::NotCapable),
+        (0x18, true, false, PciWakePlan::NotAllowed),
+        (0x18, false, false, PciWakePlan::Disarm),
+        (0x00, false, true, PciWakePlan::Disarm),
+    ];
+    for (pme, enable, may, want) in cases {
+        if pci_wake_plan(pme, enable, may) != want {
+            return TestResult::Fail("pci_wake_from_d3 decision differs from Linux");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_pci_wake_from_d3_plan);
+
+fn smoke_aqc_life_shutdown() -> TestResult {
+    use core::sync::atomic::Ordering;
+    use narf_bus::SystemState;
+    // aq_nic_shutdown: detach, stop when running, aq_nic_deinit(!wol),
+    // then aq_nic_set_power — which at shutdown (power_state still D0)
+    // only calls the firmware when WoL is configured.
+    let dev = A2Dev::new();
+    let Some((nic, name)) = rec_nic(&dev, "aqshut%d") else {
+        return TestResult::Fail("fixture NIC prepare failed");
+    };
+    let mut r = TestResult::Pass;
+    // Running, WoL armed: set_power(D0, mac), firmware not deinitialised.
+    if !open(&nic, &name) {
+        r = TestResult::Fail("could not open");
+    } else {
+        FW_LOG.lock().clear();
+        crate::pci::aq_pci_shutdown(&nic, SystemState::PowerOff);
+        if fw_log() != [FwCall::SetPower(D0, MAC)]
+            || dev.host_mode() != DEV_HOST_MODE_ACTIVE
+            || crate::netdev::netif_device_present(&nic)
+            || rings_allocated(&nic)
+        {
+            r = TestResult::Fail("WoL shutdown: expected detach, stop, set_power(D0) only");
+        }
+    }
+    // Running, no WoL: firmware deinit (SHUTDOWN), no set_power.
+    if r == TestResult::Pass {
+        crate::netdev::netif_device_attach(&nic);
+        let _ = crate::pci::aq_pm_resume_restore(&nic);
+        nic.lock().hw.cfg.wol = 0;
+        FW_LOG.lock().clear();
+        crate::pci::aq_pci_shutdown(&nic, SystemState::Restart);
+        if fw_log() != [FwCall::Deinit] || dev.host_mode() != DEV_HOST_MODE_SHUTDOWN {
+            r = TestResult::Fail("non-WoL shutdown: expected deinit only");
+        }
+    }
+    // Down, WoL armed: nothing to stop; deinit(false) + set_power(D0).
+    if r == TestResult::Pass {
+        crate::netdev::netif_device_attach(&nic);
+        narf_net::iface::set_link_state(&name, false);
+        let _ = crate::netdev::aq_ndev_admin_work(&nic);
+        nic.lock().hw.cfg.wol = 1 << 5;
+        FW_LOG.lock().clear();
+        let reboots = dev.reboots();
+        crate::pci::aq_pci_shutdown(&nic, SystemState::PowerOff);
+        if fw_log() != [FwCall::SetPower(D0, MAC)] || dev.reboots() != reboots {
+            r = TestResult::Fail("down shutdown: expected set_power(D0) only");
+        }
+    }
+    // Surprise removal while running: aq_nic_stop fails with -ENXIO
+    // (hw_stop's descriptor-cache invalidate) and the shutdown ends there.
+    if r == TestResult::Pass {
+        crate::netdev::netif_device_attach(&nic);
+        if !open(&nic, &name) {
+            r = TestResult::Fail("could not re-open");
+        } else {
+            dev.unplugged.store(true, Ordering::Release);
+            FW_LOG.lock().clear();
+            crate::pci::aq_pci_shutdown(&nic, SystemState::PowerOff);
+            dev.unplugged.store(false, Ordering::Release);
+            if !fw_log().is_empty() || crate::netdev::netif_device_present(&nic) {
+                r = TestResult::Fail("unplugged shutdown went past the failed stop");
+            }
+        }
+    }
+    teardown(&nic, &name);
+    r
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_shutdown);
