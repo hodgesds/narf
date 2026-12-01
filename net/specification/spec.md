@@ -2182,9 +2182,15 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
   (without `IFLA_ADDRESS`) its address (`NET_ADDR_STOLEN`), the default
   name `vlan%d`, driver info "802.1Q VLAN Support" 1.8, and the link's
   carrier / dormant / testing state; `iface::vlan_vid_add` registers its VID
-  on the link first. Its frame-ring offloads are the link's checksum / TSO
-  offloads when the link inserts 802.1Q tags in hardware, else none
-  (LINUX-GAP: Linux keeps `vlan_features`).
+  on the link first. Its frame-ring offloads (`vlan_dev_fix_features`) are
+  the link's checksum / TSO offloads for tagged frames: those its
+  `dev->vlan_features` allow, which a driver publishes with
+  `vlan::set_vlan_features(name, NETIF_F_* bits)` when its transmit path
+  finds the network header past an in-frame tag; without that, the link's
+  own offloads when it inserts 802.1Q tags in hardware, else none. Never
+  `NETIF_F_RXCSUM` or tag insertion; TSO only with checksum and with the
+  link's `max_tso_bytes` (`netif_inherit_tso_max`; LINUX-GAP: no
+  `NETIF_F_GSO_SOFTWARE` on the VLAN device, the stack segments instead).
 - Receive (`vlan::vlan_do_receive`, called by the receive core for a
   present tag and again after a stripped priority tag): the device for
   `(skb->dev, proto, VID)` takes the frame (`another_round`: generic XDP and
@@ -2199,7 +2205,11 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
   `validate_xmit_vlan`): TCI = VID | the egress map's PCP for priority 0
   (LINUX-GAP: no `skb->priority` on NARF's transmit path); 802.1Q on a link
   with `OffloadCapabilities::vlan_insert` passes it in `TxMeta::vlan_tag`,
-  otherwise the tag is pushed into the frame with the device's protocol.
+  otherwise the tag is pushed into the frame with the device's protocol. A
+  frame already carrying the device's tag in-band (no `REORDER_HDR`) has it
+  popped into `TxMeta::vlan_tag` when the link inserts tags. An offload the
+  link cannot do on the tagged frame is done in software first
+  (`validate_xmit_skb`: TSO segmented, the L4 checksum completed).
 - Open / stop: opening needs the link up unless `LOOSE_BINDING`
   (the device's `ndo_open` → `vlan::vlan_dev_open_check`, `ENETDOWN`);
   an address other than the link's joins its unicast list while up; address

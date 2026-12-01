@@ -489,3 +489,125 @@ fn smoke_vlan_proc_dev_file() -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/vlan", smoke_vlan_proc_dev_file);
+
+const SRC_IP: [u8; 4] = [10, 0, 124, 1];
+const DST_IP: [u8; 4] = [10, 0, 124, 2];
+
+/// A TCP SYN with its full checksum, and the same frame as the stack
+/// builds it for checksum offload (the pseudo-header seed in the field).
+fn syn_pair() -> (Vec<u8>, Vec<u8>) {
+    let full = crate::vlan_tests::syn_to([2, 0, 0, 0, 0x7c, 2], SRC_IP, DST_IP, 40001, 80);
+    let mut seeded = full.clone();
+    let l4 = crate::pkt::ETH_HDR_LEN + crate::pkt::IPV4_HDR_LEN;
+    let seed = crate::pkt_tcp::ipv4_tcp_pseudo_seed(SRC_IP, DST_IP, (full.len() - l4) as u16);
+    seeded[l4 + 16..l4 + 18].copy_from_slice(&seed.to_be_bytes());
+    (full, seeded)
+}
+
+fn offloads(name: &str) -> crate::OffloadCapabilities {
+    iface::lookup(name).map(|d| d.offloads).unwrap_or_default()
+}
+
+/// `vlan_dev_fix_features` over `vlan_features`: without published
+/// `vlan_features` and without tag insertion the VLAN device has no
+/// checksum / TSO offload; with them (`NETIF_F_HW_CSUM | TSO | TSO6`) it has
+/// the real device's, TSO with `tso_max_size`, never `NETIF_F_RXCSUM` or
+/// tag insertion. With CTAG insertion and nothing published an 802.1Q
+/// device keeps the real offloads and an 802.1ad one has none.
+/// `validate_xmit_skb`: a checksum-offload frame the real device cannot
+/// finish on a tagged frame is finished in software (`skb_checksum_help`).
+fn smoke_vlan_features_and_sw_fallback() -> TestResult {
+    let real = Real::new(0x7b05);
+    let full_csum = crate::OffloadCapabilities {
+        tx_checksum: true,
+        rx_checksum: true,
+        max_tso_bytes: 65_536,
+        vlan_insert: false,
+    };
+    iface::set_offloads(&real.name, full_csum);
+    let r = (|| {
+        let v = add_vlan(&real, "vw5f.10", 10, None).map_err(|_| "newlink")?;
+        let r = (|| {
+            if offloads(&v) != crate::OffloadCapabilities::default() {
+                return Err("offloads without vlan_features or tag insertion");
+            }
+            // The stack asked for checksum offload anyway (the features
+            // changed after it built the frame): finished in software.
+            let (full, seeded) = syn_pair();
+            let dev = iface::lookup(&v).ok_or("vlan dev")?;
+            dev.xmit_meta(&seeded, crate::TxMeta::with_csum(crate::L4CsumKind::Tcp))
+                .map_err(|_| "xmit")?;
+            let tagged = vlan_tag_in(&full, 0x8100, 10);
+            let out = sent(real.cookie);
+            if out.len() != 1 || out[0].0 != tagged || out[0].1 != crate::TxMeta::plain() {
+                return Err("checksum not finished in software before the tag");
+            }
+            vlan::set_vlan_features(&real.name, vlan::NETIF_F_CSUM_MASK | vlan::NETIF_F_TSO_BOTH);
+            let o = offloads(&v);
+            if !o.tx_checksum || o.max_tso_bytes != 65_536 || o.rx_checksum || o.vlan_insert {
+                return Err("offloads differ from vlan_dev_fix_features");
+            }
+            // Now the real device takes the in-frame tagged frame with
+            // the offload request.
+            dev.xmit_meta(&seeded, crate::TxMeta::with_csum(crate::L4CsumKind::Tcp))
+                .map_err(|_| "xmit")?;
+            let out = sent(real.cookie);
+            if out.len() != 1
+                || out[0].0 != vlan_tag_in(&seeded, 0x8100, 10)
+                || out[0].1.csum_l4 != Some(crate::L4CsumKind::Tcp)
+            {
+                return Err("tagged frame not handed over with its offload");
+            }
+            Ok(())
+        })();
+        del_vlan(&v);
+        r
+    })();
+    let r = r.and_then(|()| {
+        // Tag insertion, nothing published.
+        let hw = Real::new(0x7b06);
+        iface::set_offloads(
+            &hw.name,
+            crate::OffloadCapabilities {
+                vlan_insert: true,
+                ..full_csum
+            },
+        );
+        let q = add_vlan(&hw, "vw5f.11", 11, None).map_err(|_| "8021q")?;
+        let mut ad_data = Vec::new();
+        put(&mut ad_data, vlan::IFLA_VLAN_ID, &12u16.to_ne_bytes());
+        put(
+            &mut ad_data,
+            vlan::IFLA_VLAN_PROTOCOL,
+            &vlan::ETH_P_8021AD.to_be_bytes(),
+        );
+        let req = crate::netlink_route::link_ops::LinkReq {
+            ifname: Some("vw5f.12"),
+            link: Some(hw.ifindex()),
+            ..Default::default()
+        };
+        let ad = (vlan::VLAN_LINK_OPS.newlink)(&req, Some(&ad_data)).map_err(|_| "8021ad")?;
+        let (oq, oad) = (offloads(&q), offloads(&ad));
+        del_vlan(&q);
+        del_vlan(&ad);
+        if !oq.tx_checksum
+            || oq.max_tso_bytes != 65_536
+            || oad != crate::OffloadCapabilities::default()
+        {
+            return Err("default vlan_features differ");
+        }
+        Ok(())
+    });
+    drop(real);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/vlan", smoke_vlan_features_and_sw_fallback);
+
+/// `frame` with a `(tpid, vid)` tag after the MAC addresses.
+fn vlan_tag_in(frame: &[u8], tpid: u16, tci: u16) -> Vec<u8> {
+    let mut v = Vec::from(&frame[..12]);
+    v.extend_from_slice(&tpid.to_be_bytes());
+    v.extend_from_slice(&tci.to_be_bytes());
+    v.extend_from_slice(&frame[12..]);
+    v
+}

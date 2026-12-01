@@ -352,6 +352,15 @@ pub mod narf_net {
         }
     }
 
+    /// `narf_net::vlan`: the module KABI carries no `vlan_features`.
+    pub mod vlan {
+        /// LINUX-GAP: no KABI entry; a module interface's VLAN devices take
+        /// its offloads only with hardware tag insertion.
+        pub fn set_vlan_features(_name: &str, _features: u64) -> bool {
+            false
+        }
+    }
+
     /// `narf_net::iface`: the module interface table.
     pub mod iface {
         use alloc::string::String;

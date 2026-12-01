@@ -30,7 +30,12 @@
 //!   plus the egress map's PCP; the real device inserts it in hardware when
 //!   it offers `NETIF_F_HW_VLAN_CTAG_TX` for an 802.1Q device
 //!   (`OffloadCapabilities::vlan_insert`, `TxMeta::vlan_tag`), else the tag
-//!   is pushed into the frame (`__vlan_hwaccel_push_inside`).
+//!   is pushed into the frame (`__vlan_hwaccel_push_inside`). A frame that
+//!   already carries the tag in-band (no `REORDER_HDR`) has it popped into
+//!   the hardware tag when the real device can insert it.
+//! * The offloads (`vlan_dev_fix_features` over the real device's
+//!   `vlan_features`, [`set_vlan_features`]); what the real device cannot do
+//!   on a tagged frame `validate_xmit_skb` does in software.
 //! * `vlan_dev_open` (`-ENETDOWN` while the real device is down, unless
 //!   `LOOSE_BINDING`), `vlan_dev_stop`, `vlan_dev_change_mtu` (`-ERANGE`
 //!   above the real MTU), `vlan_dev_set_mac_address`, the receive-mode
@@ -627,22 +632,148 @@ fn register_vlan_device_common(
     Ok(name)
 }
 
-/// The VLAN device's frame-ring offloads (`vlan_dev_fix_features` over
-/// the real device's `vlan_features`): checksum and TSO pass through when
-/// the real device inserts the tag in hardware, which leaves the frame it
-/// sees laid out as the stack built it. Without that, the tag goes into
-/// the frame and the stack resolves those offloads in software.
-/// LINUX-GAP: Linux keeps `real_dev->vlan_features` either way (drivers
-/// parse in-frame tags); NARF drivers are not required to.
-fn vlan_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::OffloadCapabilities {
-    if proto == ETH_P_8021Q && real.offloads.vlan_insert {
-        crate::OffloadCapabilities {
-            vlan_insert: false,
-            ..real.offloads
-        }
-    } else {
-        crate::OffloadCapabilities::default()
+// ── `vlan_features` ────────────────────────────────────────────────
+
+/// `NETIF_F_CSUM_MASK` and the TSO pair NARF's frame contract has one
+/// capability for (`NETIF_F_TSO | NETIF_F_TSO6`).
+pub const NETIF_F_CSUM_MASK: u64 = (1 << 1) | (1 << 3) | (1 << 4);
+pub const NETIF_F_TSO_BOTH: u64 = (1 << 16) | (1 << 20);
+
+/// `dev->vlan_features` the drivers published, by ifindex.
+static VLAN_FEATURES: IrqSafeSpinLock<Vec<(u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Publish interface `name`'s `dev->vlan_features` (`NETIF_F_*_BIT`
+/// numbering): the offloads its transmit path performs on a frame that
+/// carries one VLAN tag, whether in [`crate::TxMeta::vlan_tag`] or in the
+/// frame (`netif_skb_features` keeps `vlan_features` for any tagged skb;
+/// the driver finds the network header past an in-frame tag, as Atlantic's
+/// `skb_network_offset` use does). A driver that publishes none is taken to
+/// offload tagged frames only when it inserts the tag itself, with the
+/// offloads it has; the VLAN devices on `name` re-derive their features.
+/// `false` when `name` is not registered.
+pub fn set_vlan_features(name: &str, features: u64) -> bool {
+    let Some(dev) = iface::lookup(name) else {
+        return false;
+    };
+    // The notifier forgets the entry with the device.
+    ensure_notifier();
+    {
+        let mut g = VLAN_FEATURES.lock();
+        g.retain(|(i, _)| *i != dev.ifindex);
+        g.push((dev.ifindex, features));
     }
+    real_dev_features_event(name);
+    true
+}
+
+/// `dev->vlan_features` of `ifindex` as published, `None` when its driver
+/// published none.
+pub fn vlan_features(ifindex: u32) -> Option<u64> {
+    VLAN_FEATURES
+        .lock()
+        .iter()
+        .find(|(i, _)| *i == ifindex)
+        .map(|(_, f)| *f)
+}
+
+/// The frame-contract offloads `real` performs on a frame tagged with
+/// `proto`: `netif_skb_features` for a tagged skb (`features &
+/// (vlan_features | NETIF_F_HW_VLAN_*_TX)`), TSO only with checksum
+/// (`netdev_fix_features`). Without published `vlan_features`, the real
+/// device's own offloads when it inserts the tag (802.1Q with
+/// `NETIF_F_HW_VLAN_CTAG_TX`), else none.
+fn tagged_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::OffloadCapabilities {
+    let hw_tag = proto == ETH_P_8021Q && real.offloads.vlan_insert;
+    let vf = match vlan_features(real.ifindex) {
+        Some(vf) => vf,
+        None if hw_tag => NETIF_F_CSUM_MASK | NETIF_F_TSO_BOTH,
+        None => 0,
+    };
+    let csum = real.offloads.tx_checksum && vf & NETIF_F_CSUM_MASK != 0;
+    let tso = csum && vf & NETIF_F_TSO_BOTH == NETIF_F_TSO_BOTH;
+    crate::OffloadCapabilities {
+        tx_checksum: csum,
+        rx_checksum: false,
+        max_tso_bytes: if tso { real.offloads.max_tso_bytes } else { 0 },
+        vlan_insert: false,
+    }
+}
+
+/// The VLAN device's frame-contract offloads: `vlan_dev_init`'s
+/// `hw_features` (`NETIF_F_HW_CSUM`, `NETIF_F_GSO_SOFTWARE`, ... but no
+/// `NETIF_F_RXCSUM` or tag insertion) through `vlan_dev_fix_features`
+/// (`netdev_intersect_features(real_dev->vlan_features | NETIF_F_RXCSUM,
+/// real_dev->features)`), with `netif_inherit_tso_max`.
+/// LINUX-GAP: Linux keeps `NETIF_F_GSO_SOFTWARE` on the VLAN device and
+/// segments in `validate_xmit_skb` of a real device that cannot; NARF's
+/// stack segments for a device without TSO, so the VLAN device has TSO
+/// only when the real device does it on tagged frames.
+fn vlan_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::OffloadCapabilities {
+    tagged_offloads(real, proto)
+}
+
+/// `validate_xmit_skb`'s software fallbacks on the real device, for a
+/// frame whose `meta` asks for an offload `allowed` lacks (the features
+/// changed after the stack built it): `skb_gso_segment` of a TSO frame,
+/// `skb_checksum_help` of a checksum-offload one. The frames to send, or
+/// `None` to send `frame` as it is.
+fn sw_fallback(
+    frame: &[u8],
+    meta: &crate::TxMeta,
+    allowed: &crate::OffloadCapabilities,
+) -> Option<Result<Vec<Vec<u8>>, ()>> {
+    if let Some(mss) = meta.tso_mss {
+        if allowed.max_tso_bytes == 0 {
+            let segs = match frame.get(12..14) {
+                Some([0x86, 0xdd]) => crate::gso::segment_ipv6_tcp(frame, usize::from(mss)),
+                _ => crate::gso::segment_ipv4_tcp(frame, usize::from(mss)),
+            };
+            return Some(match segs {
+                // A payload within one MSS comes back as it was, with the
+                // checksum seed still in it.
+                Some(v) if v.len() == 1 && v[0].as_slice() == frame => {
+                    checksum_help(frame, crate::L4CsumKind::Tcp).map(|f| alloc::vec![f])
+                }
+                Some(v) => Ok(v),
+                None => Err(()),
+            });
+        }
+        return None;
+    }
+    let kind = meta.csum_l4?;
+    if allowed.tx_checksum {
+        return None;
+    }
+    Some(checksum_help(frame, kind).map(|f| alloc::vec![f]))
+}
+
+/// `skb_checksum_help`: complete the L4 checksum whose pseudo-header
+/// seed the stack left in place. SCTP's CRC32c has no fallback here.
+fn checksum_help(frame: &[u8], kind: crate::L4CsumKind) -> Result<Vec<u8>, ()> {
+    let eth = crate::pkt::ETH_HDR_LEN;
+    let (l4, proto) = match frame.get(12..14).ok_or(())? {
+        [0x08, 0x00] => {
+            let ihl = usize::from(frame.get(eth).ok_or(())? & 0x0f) * 4;
+            (eth + ihl, *frame.get(eth + 9).ok_or(())?)
+        }
+        [0x86, 0xdd] => (eth + 40, *frame.get(eth + 6).ok_or(())?),
+        _ => return Err(()),
+    };
+    let field = match (kind, proto) {
+        (crate::L4CsumKind::Tcp, crate::pkt::IP_PROTO_TCP) => l4 + 16,
+        (crate::L4CsumKind::Udp, crate::pkt::IP_PROTO_UDP) => l4 + 6,
+        _ => return Err(()),
+    };
+    if frame.len() < field + 2 {
+        return Err(());
+    }
+    let mut out = frame.to_vec();
+    let mut csum = crate::pkt::ip_checksum(&out[l4..]);
+    if proto == crate::pkt::IP_PROTO_UDP && csum == 0 {
+        csum = 0xffff;
+    }
+    out[field..field + 2].copy_from_slice(&csum.to_be_bytes());
+    Ok(out)
 }
 
 /// `netif_stacked_transfer_operstate(real, vlan)` unless `BRIDGE_BINDING`:
@@ -897,32 +1028,92 @@ fn vlan_dev_hard_start_xmit(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> R
     if frame.len() < crate::pkt::ETH_HDR_LEN {
         return Err(());
     }
-    // "Handle non-VLAN frames if they are sent to us": a frame that does not
-    // already carry this device's tag gets it as a hardware-style tag.
-    let in_frame = u16::from_be_bytes([frame[12], frame[13]]);
-    if v.flags & VLAN_FLAG_REORDER_HDR == 0 && in_frame == v.proto {
-        return real.xmit_meta(frame, meta);
-    }
-    let tci = v.vid | egress_qos_mask(&v, 0);
     // `vlan_hw_offload_capable`: 802.1Q needs NETIF_F_HW_VLAN_CTAG_TX (the
     // frame-ring contract has no STAG insertion).
-    if v.proto == ETH_P_8021Q && real.offloads.vlan_insert {
-        let meta = crate::TxMeta {
-            vlan_tag: Some(tci),
-            ..meta
-        };
-        return real.xmit_meta(frame, meta);
+    let hw_capable = v.proto == ETH_P_8021Q && real.offloads.vlan_insert;
+    // `netif_skb_features` of the tagged skb on the real device; what it
+    // lacks `validate_xmit_skb` does in software.
+    let allowed = tagged_offloads(&real, v.proto);
+    let in_frame = u16::from_be_bytes([frame[12], frame[13]]);
+    if v.flags & VLAN_FLAG_REORDER_HDR == 0 && in_frame == v.proto {
+        // The frame carries its outer tag in-band (`vlan_dev_hard_header`
+        // or the sender). "Let the real device insert it: some NICs can
+        // not offload checksum or TSO for frames carrying an in-band tag."
+        // A frame shorter than `VLAN_ETH_HLEN + 2`, or one already
+        // carrying a hardware-style tag, goes unchanged.
+        if hw_capable && meta.vlan_tag.is_none() && frame.len() >= crate::pkt::ETH_HDR_LEN + 6 {
+            let tci = u16::from_be_bytes([frame[14], frame[15]]);
+            let popped = pop_tag(frame);
+            return xmit_tagged(&real, &popped, meta, Some(tci), &allowed);
+        }
+        return xmit_tagged(&real, frame, meta, None, &allowed);
     }
-    // `__vlan_hwaccel_push_inside`. The device advertises no checksum / TSO
-    // offloads in this case, so `meta` carries none.
-    let tagged = insert_tag(frame, v.proto, tci);
-    real.xmit_meta(
-        &tagged,
-        crate::TxMeta {
-            vlan_tag: None,
-            ..meta
-        },
-    )
+    let tci = v.vid | egress_qos_mask(&v, 0);
+    if hw_capable {
+        return xmit_tagged(&real, frame, meta, Some(tci), &allowed);
+    }
+    // `validate_xmit_vlan` → `__vlan_hwaccel_push_inside`.
+    let (resolved, meta) = match sw_fallback(frame, &meta, &allowed) {
+        None => (alloc::vec![frame.to_vec()], meta),
+        Some(r) => (
+            r?,
+            crate::TxMeta {
+                more: meta.more,
+                ..crate::TxMeta::plain()
+            },
+        ),
+    };
+    let mut result = Ok(());
+    for f in &resolved {
+        let tagged = insert_tag(f, v.proto, tci);
+        result = result.and(real.xmit_meta(
+            &tagged,
+            crate::TxMeta {
+                vlan_tag: None,
+                ..meta
+            },
+        ));
+    }
+    result
+}
+
+/// `dev_queue_xmit` on the real device of a frame (untagged, the tag in
+/// `hw_tag`; or tagged in-band, `hw_tag` `None`), with `validate_xmit_skb`'s
+/// software fallback for the offloads `allowed` lacks.
+fn xmit_tagged(
+    real: &NetIfaceSnapshot,
+    frame: &[u8],
+    meta: crate::TxMeta,
+    hw_tag: Option<u16>,
+    allowed: &crate::OffloadCapabilities,
+) -> Result<(), ()> {
+    let Some(resolved) = sw_fallback(frame, &meta, allowed) else {
+        return real.xmit_meta(
+            frame,
+            crate::TxMeta {
+                vlan_tag: hw_tag.or(meta.vlan_tag),
+                ..meta
+            },
+        );
+    };
+    let plain = crate::TxMeta {
+        vlan_tag: hw_tag.or(meta.vlan_tag),
+        more: meta.more,
+        ..crate::TxMeta::plain()
+    };
+    let mut result = Ok(());
+    for f in resolved? {
+        result = result.and(real.xmit_meta(&f, plain));
+    }
+    result
+}
+
+/// `__skb_vlan_pop`: the outer in-frame tag out of `frame`.
+fn pop_tag(frame: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(frame.len() - VLAN_HLEN);
+    v.extend_from_slice(&frame[..12]);
+    v.extend_from_slice(&frame[12 + VLAN_HLEN..]);
+    v
 }
 
 /// `ndo_open` (`vlan_dev_open`, before IFF_UP is set: its `-ENETDOWN` is
@@ -1308,6 +1499,9 @@ pub(crate) fn dev_unregistered(dev: &NetIfaceSnapshot) {
 /// `vlan_device_event` / `vlan_dev_work` for a VLAN device's real device
 /// and for VLAN devices themselves, on the netdev notifier chain.
 fn vlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
+    if event == nn::NETDEV_UNREGISTER {
+        VLAN_FEATURES.lock().retain(|(i, _)| *i != info.dev.ifindex);
+    }
     if !active() {
         return nn::NOTIFY_DONE;
     }
