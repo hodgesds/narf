@@ -103,4 +103,28 @@ pub fn aq_ethtool_get_ts_info(nic: &crate::nic::AqNic) -> AqTsInfo {
     info.phc_index = crate::ptp::aq_ptp_get_ptp_clock(ptp).map_or(-1, |i| i as i32);
 
     info
+
+    // PORT(fw): thin ndo hooks added by lane data — the bodies are
+    // aq_main.c's (`netdev.rs`); lane fw keeps or folds them into its
+    // full NicControl.
+
+    /// `ndo_fix_features` = `aq_ndev_fix_features`.
+    fn fix_features(&self, features: u64) -> u64 {
+        crate::netdev::aq_ndev_fix_features(&self.nic, features)
+    }
+
+    /// `ndo_set_features` = `aq_ndev_set_features`.
+    fn set_features(&self, features: u64, _changed: u64) -> narf_net::nic::Result<()> {
+        crate::netdev::aq_ndev_set_features(&self.nic, features).map_err(crate::hw::NicError::errno)
+    }
+
+    /// `ndo_vlan_rx_add_vid` = `aq_ndo_vlan_rx_add_vid`.
+    fn vlan_rx_add_vid(&self, _proto: u16, vid: u16) -> narf_net::nic::Result<()> {
+        crate::netdev::aq_ndo_vlan_rx_add_vid(&self.nic, vid).map_err(crate::hw::NicError::errno)
+    }
+
+    /// `ndo_vlan_rx_kill_vid` = `aq_ndo_vlan_rx_kill_vid`.
+    fn vlan_rx_kill_vid(&self, _proto: u16, vid: u16) -> narf_net::nic::Result<()> {
+        crate::netdev::aq_ndo_vlan_rx_kill_vid(&self.nic, vid).map_err(crate::hw::NicError::errno)
+    }
 }
