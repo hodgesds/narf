@@ -13,12 +13,13 @@
 //! hash and type, timestamp, `skb_record_rx_queue`), the administrative UP
 //! / DOWN the stack commits (sampled by every poller pass,
 //! [`iface::poll_admin`], and handed to the driver's `OpenStopTarget` as
-//! built in) and the driver's own `IFF_UP` changes (`narf_netif_set_admin`).
-//! What does not, with no KABI behind it yet: the stack-facing
-//! `Interface` / `HwNic` registry adapter and its frame rings (owned-frame
-//! send, per-queue RX rings), `DeviceControl` (MAC / MTU / rx-mode from
-//! the stack), ethtool (`NicControl`), the TX-queue backpressure contract
-//! and the bypass classifier (XDP).
+//! built in), the driver's own `IFF_UP` changes (`narf_netif_set_admin`)
+//! and the stack's MAC / MTU / rx-mode changes to the driver's
+//! `DeviceControl` (`narf_netif_set_config_callback`). What does not, with
+//! no KABI behind it yet: the stack-facing `Interface` / `HwNic` registry
+//! adapter and its frame rings (owned-frame send, per-queue RX rings),
+//! ethtool (`NicControl`), the TX-queue backpressure contract and the
+//! bypass classifier (XDP).
 
 #![allow(clippy::result_unit_err)]
 
@@ -687,6 +688,9 @@ pub mod narf_net {
             /// `IFF_UP` as the last admin sample saw it.
             admin_up: bool,
             target: Option<Arc<dyn OpenStopTarget>>,
+            /// The driver's `ndo_set_mac_address` / `ndo_change_mtu` /
+            /// `ndo_set_rx_mode`.
+            control: Option<Arc<dyn DeviceControl>>,
         }
 
         static NETIFS: SpinLock<Vec<Netif>> = SpinLock::new(Vec::new());
@@ -802,6 +806,7 @@ pub mod narf_net {
                 send,
                 admin_up: false,
                 target: None,
+                control: None,
             });
             Some(name)
         }
@@ -957,10 +962,70 @@ pub mod narf_net {
             unsafe { ffi::narf_netif_set_hw_features(dev, ifindex, hw_features, features) == 0 }
         }
 
-        /// `DeviceControl` (MAC / MTU / rx-mode from the stack): no KABI
-        /// upcall carries it to a module.
-        pub fn set_device_control(_name: &str, _ops: Arc<dyn DeviceControl>) -> bool {
-            false
+        /// The stack's configuration of interface `cookie`'s device
+        /// (`narf_netif_set_config_callback`): MAC, MTU and the rx-mode with
+        /// its unicast / multicast lists, to the driver's `DeviceControl`.
+        extern "C" fn config_upcall(
+            cookie: u64,
+            mac: *const u8,
+            mtu: u32,
+            flags: u32,
+            addrs: *const u8,
+            n: usize,
+        ) -> i32 {
+            if mac.is_null() || (addrs.is_null() && n != 0) {
+                return -22;
+            }
+            let Some(ops) = NETIFS
+                .lock()
+                .iter()
+                .find(|x| x.dev == cookie)
+                .and_then(|x| x.control.clone())
+            else {
+                return -19;
+            };
+            // SAFETY: the kernel lends six MAC bytes and `n` 8-byte records.
+            let (mac, records) = unsafe {
+                (
+                    *(mac as *const [u8; 6]),
+                    core::slice::from_raw_parts(addrs, n * 8),
+                )
+            };
+            let addresses = records
+                .chunks_exact(8)
+                .map(|r| HwAddr {
+                    addr: [r[0], r[1], r[2], r[3], r[4], r[5]],
+                    unicast: r[6] != 0,
+                    refcount: 1,
+                })
+                .collect();
+            let config = DeviceConfig {
+                mac,
+                mtu,
+                promiscuous: flags & 1 != 0,
+                all_multicast: flags & 2 != 0,
+                addresses,
+            };
+            match ops.configure(&config) {
+                Ok(()) => 0,
+                Err(e) => -e.abs(),
+            }
+        }
+
+        /// The driver's device control, reached by the stack through
+        /// `narf_netif_set_config_callback` (ethtool, `nic()`, is not).
+        pub fn set_device_control(name: &str, ops: Arc<dyn DeviceControl>) -> bool {
+            let Some((dev, ifindex)) = with_netif(name, |n| {
+                n.control = Some(ops);
+                (n.dev, n.ifindex)
+            }) else {
+                return false;
+            };
+            // SAFETY: `config_upcall` is module text; the hook goes with the
+            // interface at device teardown.
+            unsafe {
+                ffi::narf_netif_set_config_callback(dev, ifindex, config_upcall as usize, dev) == 0
+            }
         }
         pub fn set_tx_backpressure(
             _name: &str,

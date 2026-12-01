@@ -94,6 +94,12 @@ unsafe extern "C" {
     ) -> i32;
     pub fn narf_netif_set_admin(dev: u64, ifindex: u32, up: u32) -> i32;
     pub fn narf_netif_set_tx_meta_callback(dev: u64, ifindex: u32, callback: usize) -> i32;
+    pub fn narf_netif_set_config_callback(
+        dev: u64,
+        ifindex: u32,
+        callback: usize,
+        cookie: u64,
+    ) -> i32;
 
     pub fn narf_cpu_count() -> u32;
     pub fn narf_current_cpu() -> u32;
