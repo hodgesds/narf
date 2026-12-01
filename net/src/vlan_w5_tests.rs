@@ -698,3 +698,70 @@ fn smoke_vlan_hard_header_reorder_hdr_off() -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/vlan", smoke_vlan_hard_header_reorder_hdr_off);
+
+/// `RTM_DELLINK` with only `IFLA_GROUP`, sent with CAP_NET_ADMIN: the
+/// reply's errno (0 = ACK).
+fn group_dellink(group: u32) -> i64 {
+    let mut body = alloc::vec![0u8; 16];
+    put(
+        &mut body,
+        crate::netlink_route::IFLA_GROUP,
+        &group.to_ne_bytes(),
+    );
+    let len = 16 + body.len();
+    let mut m = Vec::new();
+    m.extend_from_slice(&(len as u32).to_ne_bytes());
+    m.extend_from_slice(&crate::netlink_route::RTM_DELLINK.to_ne_bytes());
+    m.extend_from_slice(&(0x01u16 | 0x04).to_ne_bytes());
+    m.extend_from_slice(&9u32.to_ne_bytes());
+    m.extend_from_slice(&0u32.to_ne_bytes());
+    m.extend_from_slice(&body);
+    let options = crate::netlink_route::ReplyOptions {
+        net_admin: true,
+        ..Default::default()
+    };
+    let replies =
+        crate::netlink_route::build_replies_with_options(&m, None, options).unwrap_or_default();
+    match replies.first() {
+        Some(r) if r.len() >= 20 => -(i32::from_ne_bytes(r[16..20].try_into().unwrap()) as i64),
+        _ => i64::MIN,
+    }
+}
+
+fn set_group(name: &str, group: u32) {
+    let _ = iface::with_features(name, |e| e.netdev_group = group);
+}
+
+/// `rtnl_group_dellink`: group 0 is -EPERM, an empty group -ENODEV, a
+/// group with a device of no link kind -EOPNOTSUPP with nothing deleted;
+/// otherwise every member goes.
+fn smoke_rtnl_group_dellink() -> TestResult {
+    let real = Real::new(0x7b08);
+    let r = (|| {
+        let a = add_vlan(&real, "vw5d.30", 30, None).map_err(|_| "vlan 30")?;
+        let b = add_vlan(&real, "vw5d.31", 31, None).map_err(|_| "vlan 31")?;
+        set_group(&a, 0x5e7);
+        set_group(&b, 0x5e7);
+        if group_dellink(0) != 1 || group_dellink(0x5e8) != 19 {
+            return Err("group 0 / empty group errnos");
+        }
+        set_group(&real.name, 0x5e7);
+        let refused = group_dellink(0x5e7);
+        let kept = vlan::is_vlan_dev(&a) && vlan::is_vlan_dev(&b);
+        set_group(&real.name, 0);
+        if refused != 95 || !kept {
+            del_vlan(&a);
+            del_vlan(&b);
+            return Err("a member without dellink did not refuse the whole group");
+        }
+        if group_dellink(0x5e7) != 0 || vlan::is_vlan_dev(&a) || vlan::is_vlan_dev(&b) {
+            del_vlan(&a);
+            del_vlan(&b);
+            return Err("the group's devices were not deleted");
+        }
+        Ok(())
+    })();
+    drop(real);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/vlan", smoke_rtnl_group_dellink);

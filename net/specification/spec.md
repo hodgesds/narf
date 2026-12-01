@@ -1160,9 +1160,11 @@ device type"), needs CAP_NET_ADMIN over the namespace (`EPERM` for a
 handle delegated for one interface), runs `newlink`, then
 `rtnl_configure_link`'s IFF_UP; a device that fails to open is removed with
 `dellink` and the open's errno returned. `RTM_DELLINK` finds the device by
-ifindex or `IFLA_IFNAME` (unknown: `ENODEV`; neither: `EINVAL`; only
-`IFLA_GROUP`: `EOPNOTSUPP`, LINUX-GAP) and calls its kind's `dellink`
-(`EOPNOTSUPP` without one). Link dumps carry `IFLA_LINK` (when it differs
+ifindex or `IFLA_IFNAME` (unknown: `ENODEV`; neither: `EINVAL`) and calls
+its kind's `dellink` (`EOPNOTSUPP` without one); with only `IFLA_GROUP` it
+deletes every device of that group in the namespace (`rtnl_group_dellink`:
+group 0 `EPERM`, a member without `dellink` `EOPNOTSUPP` before any goes,
+no member `ENODEV`). Link dumps carry `IFLA_LINK` (when it differs
 from the device) and `IFLA_LINKINFO { IFLA_INFO_KIND, IFLA_INFO_DATA }`
 (`rtnl_link_fill`) for a device with link ops, and an `IFLA_LINKINFO` kind
 in a dump request filters to that kind's devices with

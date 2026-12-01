@@ -2457,10 +2457,53 @@ fn rtnl_dellink(request: &[u8], authority: &MutationAuthority<'_>) -> Result<(),
             dellink(&dev)
         }
         None if ifindex > 0 || requested_name.is_some() => Err(ENODEV),
-        // LINUX-GAP: `rtnl_group_dellink`.
-        None if find_attr(request, 16, IFLA_GROUP).is_some() => Err(EOPNOTSUPP),
-        None => Err(EINVAL),
+        None => match find_attr(request, 16, IFLA_GROUP) {
+            Some(raw) => {
+                let group = u32::from_ne_bytes(raw.get(..4).ok_or(EINVAL)?.try_into().unwrap());
+                rtnl_group_dellink(net_ns_id, group, authority)
+            }
+            None => Err(EINVAL),
+        },
     }
+}
+
+/// `rtnl_group_dellink`: every device of `group` in the namespace goes
+/// through its kind's `dellink`. Group 0 (`INIT_NETDEV_GROUP`) is -EPERM; a
+/// member of no kind, or of one without `dellink`, -EOPNOTSUPP before any
+/// is deleted; no member -ENODEV.
+fn rtnl_group_dellink(
+    net_ns_id: u64,
+    group: u32,
+    authority: &MutationAuthority<'_>,
+) -> Result<(), i32> {
+    if group == 0 {
+        return Err(EPERM);
+    }
+    let members: Vec<alloc::string::String> = crate::iface::snapshot_all_in(net_ns_id)
+        .into_iter()
+        .filter(|d| d.netdev_group == group)
+        .map(|d| d.name)
+        .collect();
+    if members.is_empty() {
+        return Err(ENODEV);
+    }
+    let mut kill = Vec::with_capacity(members.len());
+    for dev in members {
+        let dellink = link_ops::ops_of(&dev)
+            .and_then(|ops| ops.dellink)
+            .ok_or(EOPNOTSUPP)?;
+        authority.for_iface(&dev)?;
+        kill.push((dev, dellink));
+    }
+    // `ops->dellink(dev, &list_kill)` for each, then
+    // `unregister_netdevice_many`; a device an earlier one took with it
+    // (stacked on it) is already gone.
+    for (dev, dellink) in kill {
+        if crate::iface::lookup_in(net_ns_id, &dev).is_some() {
+            let _ = dellink(&dev);
+        }
+    }
+    Ok(())
 }
 
 /// Who may change interface `iface` with this request. Linux
