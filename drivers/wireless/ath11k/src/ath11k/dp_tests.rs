@@ -2689,6 +2689,85 @@ kernel_test_in!(
     smoke_ath11k_dp_defrag_reinject_golden
 );
 
+/// Linux `ath11k_dp_rx_h_null_q_desc` honours `rxcb->is_frag`
+/// (dp_rx.c:3965-3998): a reinjected reassembled MPDU that the REO releases
+/// as `DESC_ADDR_ZERO` (its queue went away meanwhile) is not taken for a
+/// scatter list even when it is longer than one buffer's payload, and its
+/// MPDU follows the descriptor directly. An ordinary buffer of that length
+/// is still a scatter list and dropped.
+fn smoke_ath11k_dp_rx_wbm_null_q_desc_reinjected_frag() -> TestResult {
+    let mut r = frag_rig();
+    let mut refill = lmac(&r.msgs[0]);
+    let mut idle = umac_src(&r.io, WBM_IDLE_R0, WBM_IDLE_HP);
+    let mut exc = umac_dst(&r.io, REO2TCL_R0, REO2TCL_TP);
+    let mut reinj = umac_src(&r.io, SW2REO_R0, SW2REO_HP);
+    let mut rel = umac_dst(&r.io, WBM2SW3_R0, WBM2SW3_TP);
+    // Two 1000-byte bodies: the reassembled MPDU (24 + 8 + 2000 + 8 + 4)
+    // exceeds DP_RX_BUFFER_SIZE - hal_desc_sz (2048 - 392).
+    let mut body0 = vec![0xaa, 0xaa, 0x03, 0, 0, 0, 0x08, 0x00];
+    body0.extend((0..992).map(|i| i as u8));
+    let body1: Vec<u8> = (0..1000).map(|i| (i * 7) as u8).collect();
+    for f in [
+        raw_frag(FRAG_SEQ, 0, false, 0x10, &body0),
+        raw_frag(FRAG_SEQ, 1, true, 0x11, &body1),
+    ] {
+        frag_entry(&r, &mut refill, &mut idle, &mut exc, &f, FRAG_SEQ, false);
+        r.dp.process_rx_err(&mut r.hal, &r.io, 64);
+    }
+    check!(r.dp.stats.rx_defrag_reinjected == 1, "reinjected");
+    let e = reinj.consume(&r.io).expect("reinject entry");
+    let (lpa, _, _) = buf_addr_get(e[0], e[1]);
+    let mut ld = [0u8; 40];
+    phys_read(lpa, &mut ld);
+    let w = |i: usize| u32::from_le_bytes([ld[i * 4], ld[i * 4 + 1], ld[i * 4 + 2], ld[i * 4 + 3]]);
+    let (bpa, cookie, _) = buf_addr_get(w(8), w(9));
+    let mpdu_len = 24 + 8 + body0.len() + body1.len() + 8 + 4;
+    check!(
+        mpdu_len + DESC_SZ > 2048
+            && r.dp.rx_buf(cookie).and_then(|b| b.frag_len) == Some((DESC_SZ + mpdu_len) as u32),
+        "the reinjected buffer is a reassembled MPDU longer than one buffer"
+    );
+    // REO, ERR_DETECTED, DESC_ADDR_ZERO for the reinjected buffer.
+    check!(
+        rel.produce(&r.io, &wbm_rx_err(bpa, cookie, 4, 2, 0, 0)),
+        "WBM release"
+    );
+    let (_, rx) = r.dp.rx_process_wbm_err(&mut r.hal, &r.io, 64);
+    check!(rx.len() == 1, "delivered, not a scatter list");
+    // Raw, decrypted CCMP: FCS, MIC and IV stripped, then 802.11 → 802.3.
+    let mut eth = STA.to_vec();
+    eth.extend_from_slice(&SRC);
+    eth.extend_from_slice(&[0x08, 0x00]);
+    eth.extend_from_slice(&body0[8..]);
+    eth.extend_from_slice(&body1);
+    check!(
+        rx[0].frame == eth && rx[0].decrypted && rx[0].from_err_path,
+        "the whole MPDU after the descriptor"
+    );
+    check!(r.dp.stats.rx_invalid_len == 0, "no length drop");
+    // An ordinary buffer claiming the same length: a scatter list, dropped.
+    let (pa, c) = fw_take(&r.io, &mut refill);
+    let mut d = good_rxd(mpdu_len, 0);
+    d.sw_peer_id = FRAG_PEER;
+    let mut b = rx_desc_bytes(&d);
+    b.resize(2048, 0);
+    phys_write(pa, &b);
+    check!(
+        rel.produce(&r.io, &wbm_rx_err(pa, c, 4, 2, 0, 0)),
+        "WBM release"
+    );
+    let (_, rx) = r.dp.rx_process_wbm_err(&mut r.hal, &r.io, 64);
+    check!(
+        rx.is_empty() && r.dp.stats.rx_invalid_len == 1,
+        "non-fragment over one buffer: scatter-list drop"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_dp_rx_wbm_null_q_desc_reinjected_frag
+);
+
 fn smoke_ath11k_dp_defrag_negatives() -> TestResult {
     let mut r = frag_rig();
     let mut refill = lmac(&r.msgs[0]);

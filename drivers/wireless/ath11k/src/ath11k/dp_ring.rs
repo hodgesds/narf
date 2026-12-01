@@ -3718,7 +3718,9 @@ impl Dp {
             };
             let buf_id = field_get(DP_RXDMA_BUF_COOKIE_BUF_ID, cookie);
             let mac_id = field_get(DP_RXDMA_BUF_COOKIE_PDEV_ID, cookie) as u8;
-            let Some(data) = self.take_rx_buf_for(mac_id as u32, buf_id) else {
+            // The IDR entry keeps `rxcb->is_frag`: a reassembled MPDU the
+            // host reinjected can come back here too.
+            let Some((data, is_frag)) = self.take_rx_buf_frag_for(mac_id as u32, buf_id) else {
                 self.stats.rx_invalid_cookie += 1;
                 continue;
             };
@@ -3731,6 +3733,7 @@ impl Dp {
             let mut skb = RxSkb::new(data, mac_id);
             skb.err_rel_src = src;
             skb.err_code = code;
+            skb.is_frag = is_frag;
             list.push_back(skb);
         }
         hal.access_end(io, id);
@@ -3778,7 +3781,10 @@ impl Dp {
         (total, out)
     }
 
-    /// Linux `ath11k_dp_rx_h_null_q_desc` (+ `null_q_desc_sg_drop`).
+    /// Linux `ath11k_dp_rx_h_null_q_desc` (dp_rx.c:3952-4013, +
+    /// `null_q_desc_sg_drop`). A reinjected reassembled MPDU
+    /// (`rxcb->is_frag`) is never a scatter list and carries the whole MPDU
+    /// after its descriptor (`skb_pull(msdu, hal_rx_desc_sz)`).
     fn h_null_q_desc(
         &mut self,
         mut skb: RxSkb,
@@ -3788,7 +3794,7 @@ impl Dp {
         let bufsz = DP_RX_BUFFER_SIZE as usize;
         let rxd = rx_desc(self.cfg.hw.hw_rev, &skb.data);
         let msdu_len = rxd.msdu_len() as usize;
-        if msdu_len + desc_sz > bufsz {
+        if !skb.is_frag && msdu_len + desc_sz > bufsz {
             // First buffer is dropped by the caller; drop the rest of the
             // scatter list.
             let rest = msdu_len - (bufsz - desc_sz);
@@ -3812,11 +3818,15 @@ impl Dp {
         }
         skb.is_first_msdu = rxd.first_msdu();
         skb.is_last_msdu = rxd.last_msdu();
-        let l3pad = rxd.l3_pad_bytes() as usize;
-        if desc_sz + l3pad + msdu_len > bufsz {
-            return Err(RxDrop::InvalidLen);
-        }
-        let payload = skb.data[desc_sz + l3pad..desc_sz + l3pad + msdu_len].to_vec();
+        let payload = if skb.is_frag {
+            skb.data[desc_sz..].to_vec()
+        } else {
+            let l3pad = rxd.l3_pad_bytes() as usize;
+            if desc_sz + l3pad + msdu_len > bufsz {
+                return Err(RxDrop::InvalidLen);
+            }
+            skb.data[desc_sz + l3pad..desc_sz + l3pad + msdu_len].to_vec()
+        };
         skb.tid = rxd.mpdu_tid();
         skb.peer_id = 0;
         let r = self.h_mpdu(skb, &rxd, payload, true)?;
