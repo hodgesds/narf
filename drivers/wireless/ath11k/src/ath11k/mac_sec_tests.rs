@@ -1,0 +1,742 @@
+//! The in-driver supplicant beyond CCMP-128 (audit SEC-1): the mixed-mode
+//! WPA/WPA2 router (CCMP pairwise, TKIP group), GCMP-256 / CCMP-256,
+//! TKIP pairwise (legacy mode, Key Descriptor Version 1) and WPA1, against
+//! a hostapd-side authenticator plugged into the fake AP
+//! (`FwCfg::eth_hook`). The authenticator follows hostapd
+//! `__wpa_send_eapol`: the descriptor version of `authenticator_key_version`
+//! (1 for TKIP pairwise), M3 Key Data = the AP's security elements (its
+//! `wpa_auth->wpa_ie`: RSNE then WPA element on a mixed AP) + GTK KDE,
+//! RC4 (version 1) or AES key wrap, and for WPA1 an unencrypted M3 and a
+//! separate Group Key message. MICs come from the RFC-pinned primitives.
+//! Expected key material is laid out by hand from wpa_supplicant's
+//! "Supplicant: swap tx/rx Mic keys" (`wpa_derive_ptk`,
+//! `wpa_supplicant_install_gtk`) and ath11k `ath11k_install_key`.
+
+use super::*;
+use narf_wireless::eapol::{suites as wpa, Cipher, KeyMgmt, Proto};
+
+const KEY_IV: [u8; 16] = [
+    0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10,
+];
+
+/// A 32-octet TKIP GTK with distinguishable halves: TK, Authenticator Tx
+/// Michael key, Authenticator Rx Michael key.
+fn tkip_gtk() -> Vec<u8> {
+    let mut g = vec![0x6B; 16];
+    g.extend_from_slice(&[0xA1; 8]);
+    g.extend_from_slice(&[0xB2; 8]);
+    g
+}
+
+/// The driver-order TKIP key: our TX Michael key (the 802.11 key's
+/// second Michael half, `Supplicant → Authenticator`) at 16.
+fn swapped(k: &[u8]) -> Vec<u8> {
+    let mut v = k[..16].to_vec();
+    v.extend_from_slice(&k[24..32]);
+    v.extend_from_slice(&k[16..24]);
+    v
+}
+
+#[derive(Clone)]
+struct Auth {
+    proto: Proto,
+    pairwise: Cipher,
+    group: Cipher,
+    /// The AP's security elements hostapd puts in M3.
+    m3_ies: Vec<u8>,
+    /// The element the AP expects in M2 (our RSNE / WPA element).
+    sta_ie: Vec<u8>,
+    gtk: Vec<u8>,
+    bad_m3_mic: bool,
+    ptk: Option<eapol::Ptk>,
+    m2_ok: bool,
+    m4_ok: bool,
+    g2_ok: bool,
+}
+
+static AUTH: IrqSafeSpinLock<Option<Auth>> = IrqSafeSpinLock::new(None);
+
+/// The Key MIC by descriptor version, from the primitives.
+fn mic(ver: u16, kck: &[u8], pdu: &[u8]) -> [u8; 16] {
+    let mut z = pdu.to_vec();
+    z[EAPOL_MIC_OFFSET..EAPOL_MIC_OFFSET + 16].fill(0);
+    let mut out = [0u8; 16];
+    match ver {
+        1 => out = narf_crypto::md5::hmac_md5(kck, &z),
+        2 => out.copy_from_slice(&narf_crypto::pbkdf2_sha1::hmac_sha1(kck, &z)[..16]),
+        _ => out = narf_crypto::cmac_aes128::cmac_aes128(kck.try_into().unwrap(), &z),
+    }
+    out
+}
+
+fn ver_of(a: &Auth) -> u16 {
+    eapol::authenticator_key_version(KeyMgmt::Psk, a.pairwise)
+}
+
+/// One authenticator EAPOL-Key PDU (eapol_version 2). `wrap`: 0 = clear,
+/// 1 = RC4 (`Key IV || KEK`, 256 skipped), 2 = AES key wrap (padded
+/// `dd 00…` to 8 / at least 16).
+#[allow(clippy::too_many_arguments)]
+fn ap_pdu(
+    proto: Proto,
+    ki: u16,
+    rc: u64,
+    nonce: [u8; 32],
+    key_len: usize,
+    kd: &[u8],
+    wrap: u8,
+    ptk: &eapol::Ptk,
+    bad_mic: bool,
+) -> Vec<u8> {
+    let mut k = KeyFrame::empty(16);
+    k.descriptor_type = proto.descriptor_type();
+    k.key_information = ki;
+    k.key_length = key_len as u16;
+    k.replay_counter = rc;
+    k.key_nonce = nonce;
+    let kek: [u8; 16] = ptk.kek.as_slice().try_into().unwrap();
+    k.key_data = match wrap {
+        1 => {
+            k.key_iv = KEY_IV;
+            let mut ek = KEY_IV.to_vec();
+            ek.extend_from_slice(&kek);
+            let mut d = kd.to_vec();
+            narf_crypto::rc4::rc4_skip(&ek, 256, &mut d);
+            d
+        }
+        2 => {
+            let mut d = kd.to_vec();
+            if d.len() % 8 != 0 || d.len() < 16 {
+                d.push(0xDD);
+                while d.len() % 8 != 0 || d.len() < 16 {
+                    d.push(0);
+                }
+            }
+            aes_key_wrap(&kek, &d)
+        }
+        _ => kd.to_vec(),
+    };
+    let mut b = k.into_eapol();
+    b[0] = 2;
+    if ki & eapol::KI_KEY_MIC != 0 {
+        let mut m = mic(ki & eapol::KI_VERSION_MASK, &ptk.kck, &b);
+        if bad_mic {
+            m[0] ^= 1;
+        }
+        b[EAPOL_MIC_OFFSET..EAPOL_MIC_OFFSET + 16].copy_from_slice(&m);
+    }
+    b
+}
+
+/// Message 1/4 of [`Auth`]: Pairwise | Ack, Key Length = the pairwise
+/// cipher's.
+fn m1_of(a: &Auth) -> Vec<u8> {
+    let mut k = KeyFrame::empty(16);
+    k.descriptor_type = a.proto.descriptor_type();
+    k.key_information = 0x0088 | ver_of(a);
+    k.key_length = a.pairwise.key_len() as u16;
+    k.replay_counter = 1;
+    k.key_nonce = ANONCE;
+    frame::eapol_eth(&OWN, &BSSID, &k.into_eapol())
+}
+
+/// `FwCfg::eth_hook`: M2 → M3, M4 → (WPA1) Group 1/2, 2/2 → done.
+fn authenticator(w: &mut World, f: &[u8]) {
+    let mut g = AUTH.lock();
+    let Some(a) = g.as_mut() else {
+        return;
+    };
+    let Some((_, pdu)) = frame::parse_eapol_eth(f) else {
+        return;
+    };
+    let Some(k) = KeyFrame::decode(&pdu[4..], 16) else {
+        return;
+    };
+    let ver = ver_of(a);
+    let desc_ok = k.descriptor_type == a.proto.descriptor_type();
+    let wpa1 = a.proto == Proto::Wpa;
+    // wpa_supplicant_send_{2,4}_of_4: Key Length 0 (RSN) or copied (WPA1).
+    let klen = if wpa1 { a.pairwise.key_len() as u16 } else { 0 };
+    let wrap = if ver == 1 { 1 } else { 2 };
+    let pairwise = k.key_information & eapol::KI_KEY_TYPE_PAIRWISE != 0;
+    if pairwise && k.key_nonce != [0; 32] {
+        let ptk = eapol::wpa_pmk_to_ptk(
+            KeyMgmt::Psk,
+            &PMK,
+            &BSSID,
+            &OWN,
+            &ANONCE,
+            &k.key_nonce,
+            a.pairwise.key_len(),
+        );
+        a.m2_ok = desc_ok
+            && k.key_information == 0x0108 | ver
+            && k.key_length == klen
+            && k.key_data == a.sta_ie
+            && mic(ver, &ptk.kck, pdu)[..] == pdu[EAPOL_MIC_OFFSET..EAPOL_MIC_OFFSET + 16];
+        let m3 = if wpa1 {
+            // WPA1 3/4: Install | Ack | MIC, the WPA element in the clear.
+            let ki = 0x01C8 | ver;
+            ap_pdu(
+                a.proto,
+                ki,
+                2,
+                ANONCE,
+                a.pairwise.key_len(),
+                &a.m3_ies,
+                0,
+                &ptk,
+                a.bad_m3_mic,
+            )
+        } else {
+            let mut kd = a.m3_ies.clone();
+            kd.extend_from_slice(&[0xDD, (6 + a.gtk.len()) as u8, 0x00, 0x0F, 0xAC, 0x01]);
+            kd.extend_from_slice(&[GTK_IDX, 0x00]);
+            kd.extend_from_slice(&a.gtk);
+            ap_pdu(
+                a.proto,
+                0x13C8 | ver,
+                2,
+                ANONCE,
+                a.pairwise.key_len(),
+                &kd,
+                wrap,
+                &ptk,
+                a.bad_m3_mic,
+            )
+        };
+        w.eapol_rx.push_back(frame::eapol_eth(&OWN, &BSSID, &m3));
+        a.ptk = Some(ptk);
+    } else if pairwise {
+        let Some(ptk) = a.ptk.clone() else {
+            return;
+        };
+        let secure = if wpa1 { 0 } else { eapol::KI_SECURE };
+        a.m4_ok = desc_ok
+            && k.key_information == 0x0108 | ver | secure
+            && k.key_length == klen
+            && k.replay_counter == 2
+            && mic(ver, &ptk.kck, pdu)[..] == pdu[EAPOL_MIC_OFFSET..EAPOL_MIC_OFFSET + 16];
+        if wpa1 {
+            // WPA1 Group 1/2: Secure | MIC | Ack | Key Index, Key Length
+            // = the GTK's, the raw GTK encrypted (hostapd sets no Encrypted
+            // Key Data bit for WPA1).
+            let ki = 0x0380 | ((GTK_IDX as u16) << 4) | ver;
+            let g1 = ap_pdu(
+                a.proto,
+                ki,
+                3,
+                [0; 32],
+                a.gtk.len(),
+                &a.gtk,
+                wrap,
+                &ptk,
+                false,
+            );
+            w.eapol_rx.push_back(frame::eapol_eth(&OWN, &BSSID, &g1));
+        }
+    } else if k.key_information & eapol::KI_KEY_MIC != 0 {
+        let Some(ptk) = a.ptk.as_ref() else {
+            return;
+        };
+        // wpa_supplicant_send_2_of_2 (WPA1): Key Index | ver | Secure | MIC,
+        // Key Length copied.
+        a.g2_ok = desc_ok
+            && k.key_information == ((GTK_IDX as u16) << 4) | ver | 0x0300
+            && k.key_length == a.gtk.len() as u16
+            && k.replay_counter == 3
+            && mic(ver, &ptk.kck, pdu)[..] == pdu[EAPOL_MIC_OFFSET..EAPOL_MIC_OFFSET + 16];
+    }
+}
+
+/// A started, scanned station whose AP advertises `sec` and runs `auth`;
+/// M1 is queued for the 4-way.
+fn scanned_with(sec: &[u8], auth: Auth) -> (TestMac, Shared) {
+    let reg = us_reg(false);
+    let cfg = FwCfg {
+        beacons: vec![(6, 50, beacon_sec(&BSSID, SSID, 6, Some(sec)))],
+        send_m1: false,
+        eth_hook: Some(authenticator),
+        ..Default::default()
+    };
+    let (mut m, w) = started_mac(default_caps(), Some(&reg), cfg);
+    block(m.hw_scan(&[], &[2412, 2437], None, false)).unwrap();
+    take_sent(&w);
+    w.lock().mgmt.clear();
+    w.lock().eapol_rx.push_back(m1_of(&auth));
+    *AUTH.lock() = Some(auth);
+    (m, w)
+}
+
+fn auth_state() -> Auth {
+    AUTH.lock().clone().unwrap()
+}
+
+/// `WMI_VDEV_INSTALL_KEY` as `ath11k_install_key` builds it.
+fn install(idx: u32, pairwise: bool, wmi_cipher: u32, key: &[u8], mic_len: u32) -> WmiCmd {
+    vdev_install_key_cmd(&VdevInstallKeyArg {
+        vdev_id: 0,
+        macaddr: BSSID,
+        key_idx: idx,
+        key_flags: if pairwise {
+            WMI_KEY_PAIRWISE
+        } else {
+            WMI_KEY_GROUP
+        },
+        key_cipher: wmi_cipher,
+        key_data: key.to_vec(),
+        key_txmic_len: mic_len,
+        key_rxmic_len: mic_len,
+        ..Default::default()
+    })
+}
+
+fn authorize() -> WmiCmd {
+    peer_set_param_cmd(&BSSID, 0, peer_param::AUTHORIZE, 1)
+}
+
+/// The element `id` of the Association Request we sent.
+fn assoc_elem(w: &Shared, id: u8) -> Option<Vec<u8>> {
+    let g = w.lock();
+    let f = g
+        .mgmt
+        .iter()
+        .find(|f| f[0] == frame::stype::ASSOC_REQ as u8)?;
+    frame::find_elem(&f[28..], id).map(|e| e.to_vec())
+}
+
+/// RSNE body: version 1, group `g`, pairwise list `p`, AKMs `akms`,
+/// capabilities `caps`.
+fn rsne(g: u8, p: &[u8], akms: &[u8], caps: u16) -> Vec<u8> {
+    let mut b = vec![0x01, 0x00, 0x00, 0x0F, 0xAC, g];
+    b.extend_from_slice(&(p.len() as u16).to_le_bytes());
+    for &c in p {
+        b.extend_from_slice(&[0x00, 0x0F, 0xAC, c]);
+    }
+    b.extend_from_slice(&(akms.len() as u16).to_le_bytes());
+    for &a in akms {
+        b.extend_from_slice(&[0x00, 0x0F, 0xAC, a]);
+    }
+    b.extend_from_slice(&caps.to_le_bytes());
+    let mut e = vec![0x30, b.len() as u8];
+    e.extend_from_slice(&b);
+    e
+}
+
+/// Our RSNE for a PSK join (`wpa_gen_wpa_ie_rsn`): the AP's group cipher,
+/// our one pairwise cipher, PSK, MFPC + 16 PTKSA replay counters (the
+/// beacon has WMM), no PMF.
+fn our_rsne(g: u8, p: u8) -> Vec<u8> {
+    rsne(g, &[p], &[2], 0x008C)
+}
+
+/// The WPA/WPA2 mixed-mode home router: RSN with CCMP + TKIP pairwise,
+/// a TKIP group cipher, and a TKIP WPA1 element. wpa_supplicant picks
+/// RSN, CCMP pairwise, the TKIP group; HT stays (only a TKIP pairwise
+/// cipher limits mac80211 to legacy); the GTK is installed as TKIP with
+/// its Michael keys in driver order.
+fn smoke_ath11k_sec_mixed_mode_tkip_group() -> TestResult {
+    run(|| {
+        let ap_rsne = rsne(2, &[2, 4], &[2], 0);
+        let ap_wpa = wpa::wpa_ie(Cipher::Tkip, Cipher::Tkip).unwrap();
+        let mut sec = ap_rsne.clone();
+        sec.extend_from_slice(&ap_wpa);
+        let auth = Auth {
+            proto: Proto::Rsn,
+            pairwise: Cipher::Ccmp,
+            group: Cipher::Tkip,
+            m3_ies: sec.clone(),
+            sta_ie: our_rsne(2, 4),
+            gtk: tkip_gtk(),
+            bad_m3_mic: false,
+            ptk: None,
+            m2_ok: false,
+            m4_ok: false,
+            g2_ok: false,
+        };
+        let (mut m, w) = scanned_with(&sec, auth);
+        ensure!(block(m.connect(&wpa2_req())).is_ok(), "mixed-mode connect");
+        let a = auth_state();
+        ensure!(a.m2_ok && a.m4_ok, "M2 / M4 (version 2, our RSNE)");
+        let l = m.link().ok_or("link")?;
+        let p = l.rsn.as_ref().ok_or("plan")?;
+        ensure!(
+            p.proto == Proto::Rsn && p.pairwise == Cipher::Ccmp && p.group == Cipher::Tkip,
+            "RSN, CCMP pairwise, TKIP group"
+        );
+        ensure!(l.mode == peer::ConnMode::Ht, "TKIP group keeps HT");
+        ensure!(
+            assoc_elem(&w, 48) == Some(our_rsne(2, 4)[2..].to_vec()),
+            "our RSNE in the Association Request"
+        );
+        let sent = take_sent(&w);
+        let tk = a.ptk.unwrap().tk;
+        let gtk_cmd = install(
+            GTK_IDX as u32,
+            false,
+            cipher::TKIP,
+            &swapped(&tkip_gtk()),
+            8,
+        );
+        ensure!(
+            sent.contains(&install(0, true, cipher::AES_CCM, &tk, 0)),
+            "PTK: AES-CCM, 16 octets"
+        );
+        ensure!(sent.contains(&gtk_cmd), "GTK: TKIP, Michael keys swapped");
+        ensure!(l.authorized && sent.contains(&authorize()), "authorized");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_sec_mixed_mode_tkip_group
+);
+
+/// GCMP-256 and CCMP-256 (pairwise and group): 32-octet keys through
+/// ath11k's AES-GCM / AES-CCM selectors (`ath11k_install_key`).
+fn smoke_ath11k_sec_256_bit_ciphers() -> TestResult {
+    run(|| {
+        for (suite, c, wmi) in [
+            (9u8, Cipher::Gcmp256, cipher::AES_GCM),
+            (10, Cipher::Ccmp256, cipher::AES_CCM),
+            (8, Cipher::Gcmp, cipher::AES_GCM),
+        ] {
+            let ap_rsne = rsne(suite, &[suite], &[2], 0);
+            let gtk = vec![0x3C; c.key_len()];
+            let auth = Auth {
+                proto: Proto::Rsn,
+                pairwise: c,
+                group: c,
+                m3_ies: ap_rsne.clone(),
+                sta_ie: our_rsne(suite, suite),
+                gtk: gtk.clone(),
+                bad_m3_mic: false,
+                ptk: None,
+                m2_ok: false,
+                m4_ok: false,
+                g2_ok: false,
+            };
+            let (mut m, w) = scanned_with(&ap_rsne, auth);
+            ensure!(block(m.connect(&wpa2_req())).is_ok(), "connect");
+            let a = auth_state();
+            ensure!(a.m2_ok && a.m4_ok, "M2 / M4");
+            let tk = a.ptk.unwrap().tk;
+            ensure!(tk.len() == c.key_len(), "TK length = cipher key length");
+            let sent = take_sent(&w);
+            ensure!(
+                sent.contains(&install(0, true, wmi, &tk, 0)),
+                "PTK with the cipher's WMI selector"
+            );
+            ensure!(
+                sent.contains(&install(GTK_IDX as u32, false, wmi, &gtk, 0)),
+                "GTK with the cipher's WMI selector"
+            );
+            ensure!(m.link().is_some_and(|l| l.authorized), "authorized");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_sec_256_bit_ciphers);
+
+/// WPA2 with TKIP pairwise only: mac80211 "WEP/TKIP use, limiting to
+/// legacy" (no HT Capabilities in the Association Request), a version-1
+/// handshake (HMAC-MD5, RC4 Key Data), PTK and GTK as TKIP with swapped
+/// Michael keys.
+fn smoke_ath11k_sec_tkip_pairwise_legacy() -> TestResult {
+    run(|| {
+        let ap_rsne = rsne(2, &[2], &[2], 0);
+        let auth = Auth {
+            proto: Proto::Rsn,
+            pairwise: Cipher::Tkip,
+            group: Cipher::Tkip,
+            m3_ies: ap_rsne.clone(),
+            sta_ie: our_rsne(2, 2),
+            gtk: tkip_gtk(),
+            bad_m3_mic: false,
+            ptk: None,
+            m2_ok: false,
+            m4_ok: false,
+            g2_ok: false,
+        };
+        let (mut m, w) = scanned_with(&ap_rsne, auth);
+        ensure!(block(m.connect(&wpa2_req())).is_ok(), "TKIP connect");
+        let a = auth_state();
+        ensure!(a.m2_ok && a.m4_ok, "version-1 M2 / M4");
+        ensure!(
+            m.link().is_some_and(|l| l.mode == peer::ConnMode::Legacy),
+            "legacy mode"
+        );
+        ensure!(
+            assoc_elem(&w, frame::eid::HT_CAPABILITY).is_none(),
+            "no HT Capabilities element"
+        );
+        let tk = a.ptk.unwrap().tk;
+        let sent = take_sent(&w);
+        ensure!(
+            sent.contains(&install(0, true, cipher::TKIP, &swapped(&tk), 8)),
+            "PTK: TKIP, Michael keys swapped"
+        );
+        ensure!(
+            sent.contains(&install(
+                GTK_IDX as u32,
+                false,
+                cipher::TKIP,
+                &swapped(&tkip_gtk()),
+                8
+            )),
+            "GTK: TKIP"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_sec_tkip_pairwise_legacy
+);
+
+/// WPA1 (vendor element only, TKIP): our WPA element in the Association
+/// Request and M2, descriptor 254, the PTK after 4/4, the GTK from the
+/// WPA1 Group Key message, and only then `WMI_PEER_AUTHORIZE`.
+fn smoke_ath11k_sec_wpa1_tkip() -> TestResult {
+    run(|| {
+        let ap_wpa = wpa::wpa_ie(Cipher::Tkip, Cipher::Tkip).unwrap();
+        let auth = Auth {
+            proto: Proto::Wpa,
+            pairwise: Cipher::Tkip,
+            group: Cipher::Tkip,
+            m3_ies: ap_wpa.clone(),
+            sta_ie: ap_wpa.clone(),
+            gtk: tkip_gtk(),
+            bad_m3_mic: false,
+            ptk: None,
+            m2_ok: false,
+            m4_ok: false,
+            g2_ok: false,
+        };
+        let (mut m, w) = scanned_with(&ap_wpa, auth);
+        ensure!(block(m.connect(&wpa2_req())).is_ok(), "WPA1 connect");
+        let a = auth_state();
+        ensure!(a.m2_ok && a.m4_ok && a.g2_ok, "M2 / M4 / Group 2/2");
+        let l = m.link().ok_or("link")?;
+        ensure!(
+            l.rsn.as_ref().is_some_and(|p| p.proto == Proto::Wpa),
+            "WPA1 plan"
+        );
+        ensure!(l.mode == peer::ConnMode::Legacy, "legacy (TKIP)");
+        ensure!(l.gtk_idx == Some(GTK_IDX), "GTK index from Key Information");
+        ensure!(
+            assoc_elem(&w, 48).is_none()
+                && w.lock().mgmt.iter().any(|f| {
+                    f[0] == frame::stype::ASSOC_REQ as u8
+                        && f.windows(ap_wpa.len()).any(|x| x == &ap_wpa[..])
+                }),
+            "WPA element, no RSNE, in the Association Request"
+        );
+        let tk = a.ptk.unwrap().tk;
+        let sent = take_sent(&w);
+        let ptk_at = sent
+            .iter()
+            .position(|c| *c == install(0, true, cipher::TKIP, &swapped(&tk), 8));
+        let gtk_at = sent.iter().position(|c| {
+            *c == install(
+                GTK_IDX as u32,
+                false,
+                cipher::TKIP,
+                &swapped(&tkip_gtk()),
+                8,
+            )
+        });
+        let auth_at = sent.iter().position(|c| *c == authorize());
+        ensure!(
+            matches!((ptk_at, gtk_at, auth_at), (Some(p), Some(g), Some(z)) if p < g && g < z),
+            "PTK, then GTK (group message), then authorize"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_sec_wpa1_tkip);
+
+/// The failures wpa_supplicant deauthenticates for, and the MIC it never
+/// answers: a WPA1 M3 with an RSNE the Beacon lacked ("Possible downgrade
+/// attack detected", reason 17), a mixed-mode M3 whose WPA element
+/// differs from the Beacon's (17), and a bad version-1 M3 MIC (dropped
+/// until the 4-way times out).
+fn smoke_ath11k_sec_handshake_negatives() -> TestResult {
+    run(|| {
+        let ap_wpa = wpa::wpa_ie(Cipher::Tkip, Cipher::Tkip).unwrap();
+        let base = Auth {
+            proto: Proto::Wpa,
+            pairwise: Cipher::Tkip,
+            group: Cipher::Tkip,
+            m3_ies: ap_wpa.clone(),
+            sta_ie: ap_wpa.clone(),
+            gtk: tkip_gtk(),
+            bad_m3_mic: false,
+            ptk: None,
+            m2_ok: false,
+            m4_ok: false,
+            g2_ok: false,
+        };
+        // Downgrade: RSNE in 3/4, none in the Beacon.
+        let mut down = ap_wpa.clone();
+        down.extend_from_slice(&rsne(2, &[2], &[2], 0));
+        let (mut m, w) = scanned_with(
+            &ap_wpa,
+            Auth {
+                m3_ies: down,
+                ..base.clone()
+            },
+        );
+        let (r, err, detail) = latched(|| block(m.connect(&wpa2_req())));
+        ensure!(
+            r.is_err_and(|e| e.errno == errno::EPROTO) && err == step::EAPOL_PROTO && detail == 4,
+            "downgrade → EAPOL_PROTO / RSN IE mismatch"
+        );
+        ensure!(
+            deauth_reason(&w) == Some(17),
+            "deauthenticated with WLAN_REASON_IE_IN_4WAY_DIFFERS"
+        );
+        // Mixed-mode AP whose 3/4 WPA element is not the Beacon's.
+        let ap_rsne = rsne(2, &[2, 4], &[2], 0);
+        let mut sec = ap_rsne.clone();
+        sec.extend_from_slice(&ap_wpa);
+        let mut other = ap_rsne.clone();
+        other.extend_from_slice(&wpa::wpa_ie(Cipher::Ccmp, Cipher::Tkip).unwrap());
+        let (mut m, w) = scanned_with(
+            &sec,
+            Auth {
+                proto: Proto::Rsn,
+                pairwise: Cipher::Ccmp,
+                m3_ies: other,
+                sta_ie: our_rsne(2, 4),
+                ..base.clone()
+            },
+        );
+        let (r, err, detail) = latched(|| block(m.connect(&wpa2_req())));
+        ensure!(
+            r.is_err() && err == step::EAPOL_PROTO && detail == 4,
+            "WPA element mismatch in 3/4"
+        );
+        ensure!(deauth_reason(&w) == Some(17), "reason 17");
+        // A bad HMAC-MD5 on a TKIP 3/4: dropped, the 4-way times out.
+        let ap_rsne = rsne(2, &[2], &[2], 0);
+        let (mut m, _w) = scanned_with(
+            &ap_rsne,
+            Auth {
+                proto: Proto::Rsn,
+                m3_ies: ap_rsne.clone(),
+                sta_ie: our_rsne(2, 2),
+                bad_m3_mic: true,
+                ..base
+            },
+        );
+        let (r, err, _) = latched(|| block(m.connect(&wpa2_req())));
+        ensure!(
+            r.is_err_and(|e| e.errno == errno::ETIMEDOUT) && err == step::EAPOL_MIC,
+            "bad M3 MIC → EAPOL_MIC timeout"
+        );
+        ensure!(
+            m.link().is_none() && !auth_state().m4_ok,
+            "no M4, torn down"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_sec_handshake_negatives
+);
+
+/// The reason of the last Deauthentication we sent.
+fn deauth_reason(w: &Shared) -> Option<u16> {
+    let g = w.lock();
+    g.mgmt
+        .iter()
+        .rev()
+        .find(|f| f[0] == frame::stype::DEAUTH as u8)
+        .map(|f| u16::from_le_bytes([f[24], f[25]]))
+}
+
+/// `wpa_supplicant_ssid_bss_match` / `wpa_supplicant_set_suites` without
+/// I/O: RSN over WPA1, WPA1 when RSN does not match a PSK, the
+/// `wpa_pick_pairwise_cipher` order, unsupported ciphers, TKIP and PMF.
+fn smoke_ath11k_sec_select_rsn_suites() -> TestResult {
+    use super::mac::sec::{self, refuse};
+    run(|| {
+        let psk = SecurityConfig::Wpa2 { psk: PMK };
+        let sae = SecurityConfig::Wpa3 {
+            password: b"pw".to_vec(),
+        };
+        let ap_wpa = wpa::wpa_ie(Cipher::Tkip, Cipher::Tkip).unwrap();
+        let ies = |parts: &[&[u8]]| frame::ParsedIes::parse(&parts.concat());
+        let pick = |p: &[&[u8]], s: &SecurityConfig| {
+            sec::select_rsn(&ies(p), 0x0411, s).map(|r| r.map(|(plan, _)| plan))
+        };
+        // RSN preferred on a mixed AP; the AP's WPA element is retained.
+        let mixed = rsne(2, &[2, 4], &[2], 0);
+        let p = pick(&[&mixed, &ap_wpa], &psk).unwrap().unwrap();
+        ensure!(
+            p.proto == Proto::Rsn
+                && p.pairwise == Cipher::Ccmp
+                && p.group == Cipher::Tkip
+                && p.ap_wpa_ie.as_deref() == Some(&ap_wpa[..])
+                && p.ap_rsn_ie == mixed,
+            "RSN on a mixed AP"
+        );
+        // wpa_pick_pairwise_cipher: CCMP-256 > GCMP-256 > CCMP > GCMP > TKIP.
+        let p = pick(&[&rsne(4, &[2, 4, 9, 8], &[2], 0)], &psk)
+            .unwrap()
+            .unwrap();
+        ensure!(p.pairwise == Cipher::Gcmp256, "GCMP-256 over CCMP");
+        let p = pick(&[&rsne(4, &[8, 10], &[2], 0)], &psk).unwrap().unwrap();
+        ensure!(p.pairwise == Cipher::Ccmp256, "CCMP-256 over GCMP-128");
+        // A WPA3-only RSNE with a PSK WPA1 element: a PSK joins WPA1.
+        let sae_only = rsne(4, &[4], &[8], 0x00C0);
+        let p = pick(&[&sae_only, &ap_wpa], &psk).unwrap().unwrap();
+        ensure!(
+            p.proto == Proto::Wpa && p.pairwise == Cipher::Tkip && !p.mfp,
+            "WPA1 fallback"
+        );
+        ensure!(
+            p.ap_rsn_ie == sae_only,
+            "the RSNE is kept for the 3/4 downgrade check"
+        );
+        // ...but SAE never uses WPA1.
+        ensure!(
+            pick(&[&ap_wpa], &sae) == Err(refuse::RSN),
+            "SAE with only a WPA element"
+        );
+        // WEP-40 group, no WPA element: no usable element.
+        ensure!(
+            pick(&[&rsne(1, &[4], &[2], 0)], &psk) == Err(refuse::RSN),
+            "WEP-40 group refused"
+        );
+        // Only a "use group cipher" pairwise selector: nothing to pick.
+        ensure!(
+            pick(&[&rsne(4, &[0], &[2], 0)], &psk) == Err(refuse::RSN),
+            "no supported pairwise cipher"
+        );
+        // A WPA1 element with an 802.1X AKM only.
+        let mut eap = ap_wpa.clone();
+        let n = eap.len();
+        eap[n - 1] = 1;
+        ensure!(pick(&[&eap], &psk) == Err(refuse::RSN), "WPA1 without PSK");
+        // TKIP pairwise cannot carry MFP: off with MFPC, refused with MFPR.
+        let p = pick(&[&rsne(2, &[2], &[2], 0x0080)], &psk)
+            .unwrap()
+            .unwrap();
+        ensure!(!p.mfp, "TKIP: no MFP");
+        ensure!(
+            pick(&[&rsne(2, &[2], &[2], 0x00C0)], &psk) == Err(refuse::PMF),
+            "TKIP with MFPR refused"
+        );
+        // Our WPA1 element (wpa_gen_wpa_ie_wpa) for the association.
+        let wpa1 = pick(&[&ap_wpa], &psk).unwrap().unwrap();
+        ensure!(sec::assoc_ies(&wpa1, &[]) == ap_wpa, "our WPA element");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_sec_select_rsn_suites
+);

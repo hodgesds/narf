@@ -10407,7 +10407,23 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     ) -> Result<(), MacError> {
         let vdev_id = self.vif.as_ref().unwrap().vdev_id;
         let band = freq_band(bss.freq);
+        // ieee80211_determine_our_sta_mode: "WEP/TKIP use, limiting to
+        // legacy" for the association's pairwise cipher (mlme.c; the
+        // request's ciphers_pairwise is wpa_supplicant's one choice). A
+        // TKIP group cipher does not limit the mode.
+        let tkip = rsn
+            .as_ref()
+            .is_some_and(|p| p.pairwise == narf_wireless::eapol::Cipher::Tkip);
         let (mode, def) = if band == Band::Ghz6 {
+            if tkip {
+                // Legacy is not a 6 GHz mode (HE is mandatory there).
+                return fail(
+                    step::CONNECT_UNSUPPORTED,
+                    14,
+                    errno::EOPNOTSUPP,
+                    "connect (6 GHz TKIP)",
+                );
+            }
             // 802.11ax is mandatory in 6 GHz. Unlike 2.4/5 GHz there are
             // no HT or VHT Operation IEs: the optional HE Operation tail
             // provides the primary channel and width.
@@ -10479,7 +10495,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 &self.wiphy,
                 &self.own,
                 bss.freq,
-                ies.ht_cap.as_ref(),
+                // No HT (hence no VHT / HE) under TKIP.
+                ies.ht_cap.as_ref().filter(|_| !tkip),
                 ies.ht_oper.as_ref(),
                 ies.vht_cap.as_ref(),
                 ies.vht_oper.as_ref(),
@@ -11775,9 +11792,15 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         Ok(())
     }
 
-    /// `ath11k_mac_op_set_key(SET_KEY, CCMP)` → `ath11k_install_key` +
-    /// `ath11k_dp_peer_rx_pn_replay_config` for the in-kernel CCMP
-    /// supplicant path.
+    /// The in-kernel supplicant's `wpa_sm_set_key` → `ath11k_mac_op_set_key(
+    /// SET_KEY)` → `ath11k_install_key` + `ath11k_dp_peer_rx_pn_replay_config`:
+    /// the link's negotiated pairwise or group cipher (CCMP-128 without a
+    /// plan). `key` is the 802.11 TK / GTK; a TKIP key gets its Michael keys
+    /// swapped into driver order first, as wpa_supplicant does
+    /// (`wpa_derive_ptk` / `wpa_supplicant_install_gtk`: "Supplicant: swap
+    /// tx/rx Mic keys"), so offset 16 is our TX and 24 our RX Michael key
+    /// (`NL80211_TKIP_DATA_OFFSET_*`, which `ath11k_install_key` hands to
+    /// `WMI_VDEV_INSTALL_KEY` with `key_txmic_len` / `key_rxmic_len` 8).
     pub(super) async fn install_key(
         &mut self,
         addr: [u8; 6],
@@ -11785,7 +11808,22 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         key: &[u8],
         pairwise: bool,
     ) -> Result<(), MacError> {
-        self.install_key_with_cipher(addr, idx, key, pairwise, CIPHER_SUITE_CCMP)
+        let cipher = self.link.as_ref().and_then(|l| l.rsn.as_ref()).map_or(
+            narf_wireless::eapol::Cipher::Ccmp,
+            |p| {
+                if pairwise {
+                    p.pairwise
+                } else {
+                    p.group
+                }
+            },
+        );
+        let key = if cipher == narf_wireless::eapol::Cipher::Tkip {
+            narf_wireless::eapol::tkip_supplicant_key(key)
+        } else {
+            zeroize::Zeroizing::new(key.to_vec())
+        };
+        self.install_key_with_cipher(addr, idx, &key, pairwise, cipher.suite())
             .await
     }
 

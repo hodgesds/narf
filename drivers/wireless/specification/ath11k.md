@@ -1103,10 +1103,10 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   response / deauth parsers, Open-System auth, (re)association request
   (`ieee80211_send_assoc` element order), deauth, EAPOL ↔ 802.3.
 - WPA2-PSK: `narf_wireless::eapol::Supplicant` + HMAC-SHA1 MICs, M3 key
-  data AES-unwrapped (`iwlwifi::rekey::aes_key_unwrap`), the M3 RSN
-  element must equal the beacon's, GTK from the KDE; PTK then GTK via
-  `WMI_VDEV_INSTALL_KEY` (CCMP, pairwise / group flags) and
-  `WMI_PEER_AUTHORIZE`.
+  data AES-unwrapped (`narf_crypto::aes_kw`), the M3 RSN element must
+  equal the beacon's, GTK from the KDE; PTK then GTK via
+  `WMI_VDEV_INSTALL_KEY` (the negotiated cipher, pairwise / group flags)
+  and `WMI_PEER_AUTHORIZE`.
 - RX Block Ack (`mgmt_rx` ACTION → `pending.back_rx` →
   `run_deferred` → `process_back`, as `ieee80211_rx_h_action` → the
   interface work): BACK frames from our AP to us with the action's fixed
@@ -1168,9 +1168,27 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   deauthenticates with reason 1 (`wpa_sm_deauthenticate`,
   `LinkLoss::Supplicant`).
 - RSN selection + 4-way (`mac/sec.rs`, wpa_supplicant
-  `wpa_supplicant_set_suites` / `wpa_gen_wpa_ie_rsn` / `wpa_sm_rx_eapol`):
+  `wpa_supplicant_ssid_bss_match` / `wpa_supplicant_set_suites` /
+  `wpa_gen_wpa_ie_rsn` / `wpa_sm_rx_eapol`):
   `SecurityConfig::Wpa2 { psk }` picks PSK-SHA256 (AKM 6) over PSK (2),
-  `Wpa3 { password }` picks SAE (8); CCMP-128 group + pairwise only. PMF
+  `Wpa3 { password }` picks SAE (8). Ciphers are ath11k's firmware set
+  (`ath11k_install_key`): the AP's group cipher (TKIP, CCMP-128/256,
+  GCMP-128/256) and its best pairwise cipher in `wpa_pick_pairwise_cipher`
+  order (CCMP-256, GCMP-256, CCMP, GCMP, TKIP); WEP and "use group" are
+  refused (detail 2). A PSK profile whose RSNE does not match (ciphers, AKM,
+  PMF) joins the WPA1 element instead (`Proto::Wpa`: our
+  `wpa_gen_wpa_ie_wpa` element in the Association Request and M2,
+  descriptor 254, the GTK from the WPA1 Group Key message after 4/4 and only
+  then `WMI_PEER_AUTHORIZE`); SAE never uses WPA1. The AP's RSNE and WPA
+  element are both kept for the 3/4 checks (an RSNE in a WPA1 3/4 that the
+  Beacon lacked is a downgrade, reason 17). A TKIP pairwise cipher limits the
+  connection to legacy as `ieee80211_determine_our_sta_mode` does ("WEP/TKIP
+  use, limiting to legacy"; refused on 6 GHz, detail 14), uses Key
+  Descriptor Version 1 (HMAC-MD5, RC4 Key Data) and leaves MFP off. Keys go
+  to `WMI_VDEV_INSTALL_KEY` with the negotiated cipher's WMI selector and
+  length; a TKIP PTK / GTK has its Michael keys swapped into driver order
+  first (wpa_supplicant "Supplicant: swap tx/rx Mic keys"; tx/rx MIC length
+  8). PMF
   policy = NetworkManager's: optional for PSK (our RSNE always has MFPC),
   required for SAE (MFPC | MFPR); MFP is used when the AP has MFPC and
   BIP-CMAC-128 (default or explicit), refused when the AP or SAE require

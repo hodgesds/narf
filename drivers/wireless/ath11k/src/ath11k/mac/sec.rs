@@ -4,8 +4,8 @@
 //!
 //! | NARF | Linux / hostap |
 //! |---|---|
-//! | [`select_rsn`] | wpa_supplicant `wpa_supplicant_set_suites` (AKM order, `wpas_get_ssid_pmf`, `wpas_set_mgmt_group_cipher`) |
-//! | [`sta_rsn_ie`] | `wpa_gen_wpa_ie_rsn` + `rsn_supp_capab` |
+//! | [`select_rsn`] | wpa_supplicant `wpa_supplicant_ssid_bss_match` + `wpa_supplicant_set_suites` (proto, `wpa_pick_pairwise_cipher` / `_group_cipher`, AKM order, `wpas_get_ssid_pmf`, `wpas_set_mgmt_group_cipher`) |
+//! | [`sta_rsn_ie`] / [`assoc_ies`] | `wpa_gen_wpa_ie_rsn` + `rsn_supp_capab`; `wpa_gen_wpa_ie_wpa` for WPA1 |
 //! | `Mac::rsna_4way` | `wpa_sm_rx_eapol` → `wpa_supplicant_process_{1,3}_of_4` (shared `narf_wireless::eapol`), `wpa_supplicant_install_ptk` / `_gtk` / `_igtk` → `ath11k_mac_op_set_key` |
 //! | `Mac::mfp_rx` | mac80211 `ieee80211_rx_h_decrypt` (CCMP mgmt PN, `ieee80211_crypto_aes_cmac_decrypt`) + `ieee80211_drop_unencrypted_mgmt` |
 //! | `Mac::mfp_tx` | `ieee80211_tx_h_select_key` + `ccmp_encrypt_skb` with `IEEE80211_KEY_FLAG_GENERATE_IV_MGMT` + `ath11k_mac_mgmt_tx_wmi` MIC tailroom |
@@ -26,7 +26,8 @@ use alloc::vec::Vec;
 use zeroize::Zeroizing;
 
 use narf_crypto::bip::{self, Cipher as BipCipher};
-use narf_wireless::eapol::KeyMgmt;
+use narf_wireless::eapol::suites as wpa;
+use narf_wireless::eapol::{Cipher, KeyMgmt, Proto};
 use narf_wireless::rsn::{self, RsnIe, Suite};
 use narf_wireless::{
     SecurityConfig, CIPHER_SUITE_AES_CMAC, CIPHER_SUITE_BIP_CMAC_256, CIPHER_SUITE_BIP_GMAC_128,
@@ -85,9 +86,16 @@ pub const fn protected_mgmt_mic_len(suite: u32) -> Option<usize> {
     }
 }
 
-/// What the SME negotiated for an RSN association.
+/// What the SME negotiated for an RSN (or WPA1) association.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RsnPlan {
+    /// `wpa_s->wpa_proto`: RSN, or WPA1 (vendor element) for a PSK BSS
+    /// whose RSN element is missing or unusable.
+    pub proto: Proto,
+    /// `wpa_s->pairwise_cipher` (`wpa_pick_pairwise_cipher`) and
+    /// `wpa_s->group_cipher` (the AP's).
+    pub pairwise: Cipher,
+    pub group: Cipher,
     pub key_mgmt: KeyMgmt,
     /// `wpas_get_ssid_pmf(...) == MGMT_FRAME_PROTECTION_REQUIRED` (our
     /// MFPR): SAE (WPA3-Personal); PSK is optional (MFPC only).
@@ -95,11 +103,13 @@ pub struct RsnPlan {
     /// MFP in use (`assoc_data->use_mfp` → `sta->mfp`): the AP is MFP
     /// capable and has a usable BIP group-management cipher.
     pub mfp: bool,
-    /// The AP's group cipher (ours = the AP's, `wpa_gen_wpa_ie_rsn`).
-    pub group_cipher: Suite,
-    /// The AP's RSNE / RSNXE elements (`sm->ap_rsn_ie`, `sm->ap_rsnxe`).
+    /// The AP's RSNE / RSNXE elements (`sm->ap_rsn_ie`, `sm->ap_rsnxe`);
+    /// the RSNE is empty when the BSS has none (WPA1 only).
     pub ap_rsn_ie: Vec<u8>,
     pub ap_rsnxe: Option<Vec<u8>>,
+    /// The AP's WPA1 element (`sm->ap_wpa_ie`), whichever protocol was
+    /// chosen: wpa_supplicant checks both against message 3/4.
+    pub ap_wpa_ie: Option<Vec<u8>>,
     /// SAE: the AP's RSNXE advertises SAE H2E (`use_pt`).
     pub sae_h2e: bool,
 }
@@ -117,8 +127,8 @@ pub enum Credential {
 pub mod refuse {
     /// Open requested for a protected BSS.
     pub const OPEN_TO_PROTECTED: u32 = 1;
-    /// No usable RSN element: not CCMP-128 pairwise + group, or no AKM
-    /// we can do with this credential.
+    /// No usable RSN (or, for a PSK, WPA1) element: no group / pairwise
+    /// cipher we support, or no AKM we can do with this credential.
     pub const RSN: u32 = 2;
     /// SAE requested of a BSS without AKM 8.
     pub const NO_SAE: u32 = 3;
@@ -135,11 +145,34 @@ fn rsnxe_capa(rsnxe: Option<&[u8]>) -> u8 {
     rsnxe.filter(|r| r.len() >= 3).map_or(0, |r| r[2])
 }
 
-/// wpa_supplicant `wpa_supplicant_set_suites` for a station that does
-/// CCMP-128 and the AKMs PSK (2), PSK-SHA256 (6) and SAE (8), with the
-/// PMF policy of a WPA2/WPA3-Personal profile: PMF optional for PSK
-/// (MFPC, NetworkManager's / iwd's default — standalone wpa_supplicant's
-/// `pmf=0` would leave it off), required for SAE (WPA3). The AKM
+/// The data ciphers ath11k does in firmware (`cipher_suites[]` of
+/// `ath11k_mac_setup_iface_combinations` / `ath11k_install_key`): TKIP,
+/// CCMP-128/256 and GCMP-128/256 — every pairwise / group suite a default
+/// wpa_supplicant profile negotiates.
+fn rsn_cipher(s: Suite) -> Option<Cipher> {
+    (s.oui == rsn::RSN_OUI)
+        .then_some(s.suite_type)
+        .and_then(Cipher::from_rsn_suite_type)
+}
+
+/// The element as it appeared in the Beacon / Probe Response (ID, length,
+/// body), for the message 3/4 comparisons.
+fn element(id: u8, body: &[u8]) -> Vec<u8> {
+    let mut v = alloc::vec![id, body.len() as u8];
+    v.extend_from_slice(body);
+    v
+}
+
+/// wpa_supplicant `wpa_supplicant_ssid_bss_match` + `wpa_supplicant_set_suites`
+/// for a station doing the data ciphers of [`rsn_cipher`] and the AKMs
+/// PSK (2), PSK-SHA256 (6) and SAE (8), with the PMF policy of a
+/// WPA2/WPA3-Personal profile: PMF optional for PSK (MFPC,
+/// NetworkManager's / iwd's default — standalone wpa_supplicant's `pmf=0`
+/// would leave it off), required for SAE (WPA3). The RSN element is used
+/// when its ciphers, AKM and PMF match (`proto = RSN`); otherwise a PSK
+/// profile falls back to the WPA1 element (`proto = WPA`, wpa_supplicant's
+/// default `proto=WPA RSN`). The pairwise cipher is the AP's best by
+/// `wpa_pick_pairwise_cipher`, the group cipher the AP's. The AKM
 /// preference is wpa_supplicant's (SAE before PSK-SHA256 before PSK):
 /// [`SecurityConfig::Wpa3`] (a password) picks SAE when the AP offers it
 /// — transition mode included — and [`SecurityConfig::Wpa2`] (a PMK)
@@ -167,12 +200,38 @@ pub fn select_rsn(
         // the association's elements).
         SecurityConfig::External(_) => return Ok(None),
     };
-    let body = ies.rsn.as_deref().ok_or(refuse::RSN)?;
+    let ap_wpa_ie = ies.wpa.as_deref().map(|b| element(eid::VENDOR_SPECIFIC, b));
+    let rsn = match ies.rsn.as_deref() {
+        Some(body) => select_rsn_proto(ies, body, want, &cred),
+        None => Err(refuse::RSN),
+    };
+    let plan = match rsn {
+        Ok(p) => p,
+        // "skip RSN IE - …": a PSK profile tries the WPA element next.
+        Err(e) => match (&cred, ies.wpa.as_deref()) {
+            (Credential::Pmk(_), Some(w)) => select_wpa1(ies, w).ok_or(e)?,
+            _ => return Err(e),
+        },
+    };
+    Ok(Some((RsnPlan { ap_wpa_ie, ..plan }, cred)))
+}
+
+/// The RSN half of [`select_rsn`]: ciphers, AKM, PMF.
+fn select_rsn_proto(
+    ies: &ParsedIes,
+    body: &[u8],
+    want: &[KeyMgmt],
+    cred: &Credential,
+) -> Result<RsnPlan, u32> {
     let r = RsnIe::decode_body(body).ok_or(refuse::RSN)?;
-    let ccmp = Suite::standard(rsn::CIPHER_CCMP_128);
-    if r.group_cipher != ccmp || !r.pairwise_ciphers.contains(&ccmp) {
-        return Err(refuse::RSN);
-    }
+    // "skip RSN IE - GTK cipher mismatch" / "PTK cipher mismatch".
+    let group = rsn_cipher(r.group_cipher).ok_or(refuse::RSN)?;
+    let offered: Vec<Cipher> = r
+        .pairwise_ciphers
+        .iter()
+        .filter_map(|&c| rsn_cipher(c))
+        .collect();
+    let pairwise = wpa::pick_pairwise_cipher(&offered).ok_or(refuse::RSN)?;
     let Some(&key_mgmt) = want
         .iter()
         .find(|k| r.akms.contains(&Suite::standard(k.suite_type())))
@@ -189,39 +248,61 @@ pub fn select_rsn(
     // wpas_set_mgmt_group_cipher: the AP's (default AES-128-CMAC when
     // the RSNE leaves it out) masked with what we do (AES-128-CMAC only;
     // mac80211 also has the GMAC / CMAC-256 BIPs, ath11k hands them all
-    // to software, NARF has only CMAC-128).
+    // to software, NARF has only CMAC-128). TKIP cannot carry robust
+    // management frames (`protected_mgmt_mic_len`), so a TKIP pairwise
+    // cipher leaves MFP off.
     let bip_ok = r
         .group_management_cipher
         .is_none_or(|c| c == Suite::standard(rsn::CIPHER_BIP_CMAC_128));
-    let mfp = ap_mfpc && bip_ok;
+    let mfp = ap_mfpc && bip_ok && pairwise != Cipher::Tkip;
     if (pmf_required || ap_mfpr) && !mfp {
         return Err(refuse::PMF);
     }
-    let mut ap_rsn_ie = alloc::vec![eid::RSN, body.len() as u8];
-    ap_rsn_ie.extend_from_slice(body);
-    let ap_rsnxe = ies.rsnxe.as_ref().map(|b| {
-        let mut v = alloc::vec![EID_RSNX, b.len() as u8];
-        v.extend_from_slice(b);
-        v
-    });
+    let ap_rsnxe = ies.rsnxe.as_ref().map(|b| element(EID_RSNX, b));
     let sae_h2e = key_mgmt == KeyMgmt::Sae
         && rsnxe_capa(ap_rsnxe.as_deref()) & (1 << RSNX_CAPAB_SAE_H2E) != 0;
-    Ok(Some((
-        RsnPlan {
-            key_mgmt,
-            pmf_required,
-            mfp,
-            group_cipher: r.group_cipher,
-            ap_rsn_ie,
-            ap_rsnxe,
-            sae_h2e,
-        },
-        cred,
-    )))
+    Ok(RsnPlan {
+        proto: Proto::Rsn,
+        pairwise,
+        group,
+        key_mgmt,
+        pmf_required,
+        mfp,
+        ap_rsn_ie: element(eid::RSN, body),
+        ap_rsnxe,
+        ap_wpa_ie: None,
+        sae_h2e,
+    })
+}
+
+/// The WPA1 half of [`select_rsn`] for a PSK: the WPA element's group
+/// cipher, the best pairwise cipher (TKIP or CCMP), AKM 00-50-F2:2; no PMF
+/// (WPA1 has none). `wpa` is the element's data (after the length).
+fn select_wpa1(ies: &ParsedIes, wpa: &[u8]) -> Option<RsnPlan> {
+    let w = wpa::parse_wpa_ie(wpa)?;
+    if !w.akms.contains(&wpa::WPA_AKM_PSK) {
+        return None; // "skip WPA IE - key mgmt mismatch"
+    }
+    Some(RsnPlan {
+        proto: Proto::Wpa,
+        pairwise: wpa::pick_pairwise_cipher(&w.pairwise)?,
+        group: w.group?,
+        key_mgmt: KeyMgmt::Psk,
+        pmf_required: false,
+        mfp: false,
+        // sm->ap_rsn_ie: kept for the downgrade check of message 3/4.
+        ap_rsn_ie: ies
+            .rsn
+            .as_deref()
+            .map_or_else(Vec::new, |b| element(eid::RSN, b)),
+        ap_rsnxe: None,
+        ap_wpa_ie: None,
+        sae_h2e: false,
+    })
 }
 
 /// Our RSN element (`wpa_gen_wpa_ie_rsn`): version 1, the AP's group
-/// cipher, CCMP pairwise, the AKM, `rsn_supp_capab` (16 PTKSA replay
+/// cipher, the chosen pairwise cipher, the AKM, `rsn_supp_capab` (16 PTKSA replay
 /// counters with WMM — wpa_supplicant claims WMM for any HT/VHT/HE
 /// association or a WMM AP —, MFPC for PMF optional or required, MFPR
 /// for required) and, when PMF is in use, PMKID count 0 + BIP-CMAC-128.
@@ -235,8 +316,8 @@ pub fn sta_rsn_ie(plan: &RsnPlan, wmm: bool) -> Vec<u8> {
     }
     let body = RsnIe {
         version: 1,
-        group_cipher: plan.group_cipher,
-        pairwise_ciphers: alloc::vec![Suite::standard(rsn::CIPHER_CCMP_128)],
+        group_cipher: Suite::standard(plan.group.rsn_suite_type()),
+        pairwise_ciphers: alloc::vec![Suite::standard(plan.pairwise.rsn_suite_type())],
         akms: alloc::vec![Suite::standard(plan.key_mgmt.suite_type())],
         rsn_capabilities: caps,
         pmkids: Vec::new(),
@@ -522,8 +603,14 @@ pub fn wpa_wmm(bss_ies: &[u8]) -> bool {
 }
 
 /// Our RSNE (+ RSNXE) as sent in the Association Request and in M2
-/// (`sm->assoc_wpa_ie` || `sm->assoc_rsnxe`).
+/// (`sm->assoc_wpa_ie` || `sm->assoc_rsnxe`); for WPA1 our WPA element
+/// (`wpa_gen_wpa_ie_wpa`).
 pub fn assoc_ies(plan: &RsnPlan, bss_ies: &[u8]) -> Vec<u8> {
+    if plan.proto == Proto::Wpa {
+        // select_wpa1 only picks TKIP / CCMP, both of which have a WPA1
+        // selector.
+        return wpa::wpa_ie(plan.pairwise, plan.group).unwrap_or_default();
+    }
     let mut v = sta_rsn_ie(plan, wpa_wmm(bss_ies));
     if let Some(x) = sta_rsnxe(plan) {
         v.extend_from_slice(&x);
@@ -534,7 +621,7 @@ pub fn assoc_ies(plan: &RsnPlan, bss_ies: &[u8]) -> Vec<u8> {
 // ── The mac layer's security operations ─────────────────────────────
 
 use narf_wireless::eapol::{
-    EapolRx, EapolRxError, GroupKeyDrop, GroupKeyFail, PairwiseFail, RsnaParams, Supplicant,
+    EapolRx, EapolRxError, GroupKeyDrop, GroupKeyFail, PairwiseFail, RsnaParams, Suites, Supplicant,
 };
 
 use super::{errno, fail, step, timeout, DataPort, LinkLoss, Mac, MacError, ScanBss, WmiPort};
@@ -570,6 +657,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     /// the installs `wpa_supplicant_process_3_of_4` does after message
     /// 4/4: PTK (`ath11k_mac_op_set_key` pairwise), GTK (group), IGTK
     /// (software BIP: ath11k returns 1 for every BIP suite, no WMI command).
+    /// A WPA1 message 3/4 carries no GTK and no Secure bit: the handshake
+    /// is complete (and the port opens) only after the Group Key message
+    /// that follows (`wpa_supplicant_process_1_of_2` →
+    /// `wpa_supplicant_key_neg_complete(.., secure)`).
     pub(super) async fn rsna_4way(
         &mut self,
         bss: &ScanBss,
@@ -578,18 +669,30 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     ) -> Result<(), MacError> {
         let own = self.caps.mac_addr;
         let aa = bss.bssid;
+        // wpa_sm_set_param: the key lengths are wpa_cipher_key_len of the
+        // negotiated ciphers (TKIP 32, CCMP / GCMP 16, the 256-bit ones 32).
         let params = RsnaParams {
             key_mgmt: plan.key_mgmt,
             pmk: pmk.to_vec(),
             assoc_ie: assoc_ies(plan, &bss.ies),
             ap_rsn_ie: plan.ap_rsn_ie.clone(),
             ap_rsnxe: plan.ap_rsnxe.clone(),
-            pairwise_key_len: 16,
-            group_key_len: 16,
+            pairwise_key_len: plan.pairwise.key_len(),
+            group_key_len: plan.group.key_len(),
             mgmt_group_key_len: plan.mfp.then_some(16),
             pmf: plan.mfp,
         };
-        let mut sup = Supplicant::new(aa, own, [0; 32]).with_rsna(params);
+        let suites = Suites {
+            proto: plan.proto,
+            pairwise: plan.pairwise,
+            group: plan.group,
+            ap_wpa_ie: plan.ap_wpa_ie.clone(),
+        };
+        let mut sup = Supplicant::new(aa, own, [0; 32])
+            .with_rsna(params)
+            .with_suites(suites);
+        // WPA1: message 3/4 is done, the Group Key message is next.
+        let mut await_group = false;
         let deadline = self.wmi.now_ms() + timeout::EAPOL as u64;
         let mut mic_failures = 0u32;
         loop {
@@ -655,6 +758,15 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                         sup.pairwise_key_installed();
                         self.mfp.mgmt_rx_pn = 0;
                         self.mfp.mgmt_tx_pn = 0;
+                        // The MIC tailroom of host-protected management
+                        // frames under this pairwise cipher (CCMP-128 8,
+                        // CCMP-256 / GCMP 16); TKIP has no MFP.
+                        self.mfp.mgmt_mic_len =
+                            protected_mgmt_mic_len(plan.pairwise.suite()).unwrap_or(CCMP_MIC_LEN);
+                    }
+                    if plan.proto == Proto::Wpa && m3.gtk.is_none() {
+                        await_group = true;
+                        continue;
                     }
                     if let Some(g) = m3.gtk.as_ref() {
                         self.install_key(aa, g.key_id, &g.key, false).await?;
@@ -674,6 +786,22 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                             return fail(step::EAPOL_GTK, 4, errno::EINVAL, "4-way (IGTK)");
                         }
                         sup.group_keys_installed(None, Some(&i.key));
+                    }
+                    self.sup = Some(sup);
+                    return Ok(());
+                }
+                Ok(EapolRx::Group1(g1)) if await_group => {
+                    // wpa_supplicant_process_1_of_2 (WPA1): install the
+                    // GTK, send 2/2, then the key negotiation is complete.
+                    if let Some(g) = g1.gtk.as_ref() {
+                        self.install_key(aa, g.key_id, &g.key, false).await?;
+                        self.seed_group_rsc(aa, g.key_id, &g.rsc).await;
+                        self.link.as_mut().unwrap().gtk_idx = Some(g.key_id);
+                        sup.group_keys_installed(Some(&g.key), None);
+                    }
+                    let f = frame::eapol_eth(&aa, &own, &g1.reply);
+                    if let Err(e) = self.dp.send_eth(&f).await {
+                        return fail(step::EAPOL_GTK, 0x300, e, "WPA1 group (2/2 TX)");
                     }
                     self.sup = Some(sup);
                     return Ok(());
@@ -885,9 +1013,16 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             if self.install_key_cmd(&old).await.is_err() {
                 return Err(3);
             }
+            let pairwise = self
+                .link
+                .as_ref()
+                .and_then(|l| l.rsn.as_ref())
+                .map_or(Cipher::Ccmp, |p| p.pairwise);
+            let wmi_cipher = super::firmware_key_cipher(pairwise.suite())
+                .map_or(super::cipher::AES_CCM, |c| c.0);
             let _ = self
                 .dp
-                .rx_pn_replay_config(vdev_id, aa, super::cipher::AES_CCM, 16, 0, true, false)
+                .rx_pn_replay_config(vdev_id, aa, wmi_cipher, pairwise.key_len(), 0, true, false)
                 .await;
             if self.install_key(aa, 0, tk, true).await.is_err() {
                 return Err(4);

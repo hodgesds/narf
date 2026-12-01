@@ -253,6 +253,9 @@ pub(super) struct FwCfg {
     pub(super) assoc_extra: Vec<u8>,
     /// Retransmit M3 once (next replay counter) right after it.
     pub(super) m3_repeat: bool,
+    /// Replace the built-in CCMP authenticator: every EAPOL frame the
+    /// station sends goes here (`mac_sec_tests.rs`: TKIP / GCMP / WPA1).
+    pub(super) eth_hook: Option<fn(&mut World, &[u8])>,
 }
 
 /// The fake AP's SAE behaviour.
@@ -295,6 +298,7 @@ impl Default for FwCfg {
             sae: None,
             assoc_extra: Vec::new(),
             m3_repeat: false,
+            eth_hook: None,
         }
     }
 }
@@ -692,6 +696,9 @@ impl World {
     pub(super) fn on_eth(&mut self, f: &[u8]) {
         self.eth_tx.push(f.to_vec());
         let cfg = self.cfg();
+        if let Some(hook) = cfg.eth_hook {
+            return hook(self, f);
+        }
         let Some((_, pdu)) = frame::parse_eapol_eth(f) else {
             return;
         };
@@ -5832,3 +5839,6 @@ kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_mac_bitrate_mask_ranges
 );
+
+#[path = "mac_sec_tests.rs"]
+mod sec;
