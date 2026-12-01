@@ -2469,9 +2469,13 @@ fn smoke_abi_ethtool_carrier_and_feature_status() -> TestResult {
                 "GLINK must require administrative up and carrier",
             )?;
         }
-        let mut features = [0u8; 16];
+        // struct ethtool_sfeatures: cmd, size, then `size` blocks of
+        // {valid, requested}. Linux's ethtool_set_features requires
+        // size == ETHTOOL_DEV_FEATURE_WORDS (2) and returns -EINVAL
+        // otherwise; the second block is left zero.
+        let mut features = [0u8; 24];
         features[..4].copy_from_slice(&0x3bu32.to_ne_bytes());
-        features[4..8].copy_from_slice(&1u32.to_ne_bytes());
+        features[4..8].copy_from_slice(&2u32.to_ne_bytes());
         features[8..12].copy_from_slice(&1u32.to_ne_bytes());
         features[12..16].copy_from_slice(&1u32.to_ne_bytes());
         ifr[16..24].copy_from_slice(&(features.as_mut_ptr() as u64).to_ne_bytes());

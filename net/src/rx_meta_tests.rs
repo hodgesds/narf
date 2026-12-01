@@ -657,7 +657,7 @@ fn smoke_rx_meta_xdp_redirect_uses_ndo_xdp_xmit() -> TestResult {
     iface::set_link_state(IFACE, false);
     let down = xdp_redirect(ifindex, &frame);
     iface::set_link_state(IFACE, true);
-    let sent_to_hook = TX.lock().iter().any(|f| *f == frame);
+    let sent_to_hook = TX.lock().contains(&frame);
     unregister_xdp_device(IFACE);
     let no_xmit = rec_dev(false);
     let _ = register_xdp_device(IFACE, no_xmit);
@@ -665,7 +665,7 @@ fn smoke_rx_meta_xdp_redirect_uses_ndo_xdp_xmit() -> TestResult {
     unregister_xdp_device(IFACE);
     TX.lock().clear();
     let fallback = xdp_redirect(ifindex, &frame);
-    let via_send = TX.lock().iter().any(|f| *f == frame);
+    let via_send = TX.lock().contains(&frame);
     iface::set_link_state(IFACE, false);
     let xmits = dev.xmits.lock();
     if ok.is_err() || xmits.first() != Some(&(frame.clone(), XDP_XMIT_FLUSH)) {
