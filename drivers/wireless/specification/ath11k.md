@@ -937,7 +937,10 @@ Vec<BssInfo>` / `hw_scan(ssids, freqs, random_mac, colocated_6ghz)`
 (`ath11k_mac_op_hw_scan`,
 `ath11k_start_scan`, scan event state machine, timeout work, cfg80211
 BSS table), `associate(&AssociateRequest)` / `connect`, `disassociate()`,
-`poll() -> Option<LinkLoss>` (dispatch events: kickout; beacon miss,
+`poll() -> Option<LinkLoss>` (dispatch events: a `PEER_STA_KICKOUT` of
+the AP or an AP client is `ieee80211_report_low_ack(sta, 10)` — a CQM
+packet-loss event only (`Mac::take_cqm_pktloss`), the station stays
+associated; beacon miss,
 ported from `ath11k_mac_handle_beacon_miss_iter`: unless a hardware scan
 is running, `ieee80211_beacon_loss` → `ieee80211_mgd_probe_ap` raises a
 CQM beacon-loss notification (`Mac::take_cqm_beacon_loss`) and probes the
@@ -1527,8 +1530,8 @@ wrapped GTK checked both ways), and negatives (scan start timeout /
 failure / completion timeout, VDEV_START status / timeout, PEER_MAP
 timeout, auth denied / timeout + BSS unlink, assoc reject / timeout,
 peer-assoc-conf timeout, 4-way MIC failure / timeout / RSN mismatch,
-key install status / timeout, kickout, beacon loss, deauth RX, 11d new
-country).
+key install status / timeout, kickout (CQM only, no disconnect), beacon
+loss, deauth RX, 11d new country).
 
 ### 3.10 Peer REO queues + REO commands (`dp_peer.rs`, Linux `dp.c`, `dp_rx.c`, `dp_tx.c`, `hal_rx.c`)
 
@@ -1908,9 +1911,8 @@ the stack's. When the carrier drops, the reason cfg80211 would report
 (`__cfg80211_disconnected`) goes to `nl80211::notify_disconnect(name,
 reason, from_ap)` (`Sinks::disconnected`, from `Mac::take_disconnect`): a
 Deauthentication / Disassociation from the AP → its reason code +
-  `NL80211_ATTR_DISCONNECTED_BY_AP`; beacon / connection loss, rejected CSA
-  (and kickout,
-see §8) → 4 (`WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY`,
+  `NL80211_ATTR_DISCONNECTED_BY_AP`; beacon / connection loss, a failed
+  AP probe, rejected CSA → 4 (`WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY`,
 `__ieee80211_disconnect`), locally generated; `disassociate` and the
 stop path → 3 (`DEAUTH_LEAVING`), locally generated. The reason
 attribute is omitted for 0, as `nl80211_send_disconnected`.
@@ -2136,7 +2138,8 @@ the TX ring to TCL (802.11 + TCL descriptor goldens, BE and EF), RX to
 the RX ring and the stack as Ethernet II, multicast-echo drop, the poll
 fallback with every DP interrupt lost, unauthorized RX drop, disconnect
 (carrier off, deauth, HTT unmap clears the data state, TX refused),
-kickout link loss through the runtime loop, PEER_MAP timeout, DP
+kickout as a CQM-only event and beacon-loss link loss through the runtime
+loop, PEER_MAP timeout, DP
 unsupported / DP alloc / HTT version timeout / SRING_SETUP send
 failures (latched step, firmware stopped, unwound), missing caps, the
 `tx_hdr` goldens (non-QoS, QoS, DSCP table, IPv6, EAPOL, port control, the shared management / non-QoS sequence counter over the device,
@@ -3028,8 +3031,10 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   implemented for trusted beacons and robust
   Spectrum-Management actions, while public unprotected extended CSA only
   takes effect after its matching beacon.
-  Kickout is treated as
-  link loss (Linux reports low-ack to userspace); deauth reason after a
+  A firmware kickout of the AP is reported as a CQM packet-loss event and
+  the station stays associated, as Linux's `ieee80211_report_low_ack`; the
+  module build has no CQM surface yet, so there it is not reported; deauth
+  reason after a
   4-way timeout is 3, after a failed message 3/4 1 (17 for an RSNE / RSNXE
   mismatch); the 11d "fin" path and the
   6 GHz LPI re-handling follow Linux but are untested on hardware.

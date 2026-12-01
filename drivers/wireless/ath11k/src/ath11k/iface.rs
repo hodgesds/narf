@@ -14,8 +14,8 @@
 //! - the **runtime loop** ([`Ath11kNetdev::run`]): service the device
 //!   (CE, WMI / HTT routing, DP groups, timers), deliver received data to
 //!   the stack and the RX frame ring, run the mac layer's housekeeping
-//!   (`Mac::poll`: kickout / beacon loss / deauth → carrier off, and AP
-//!   peer kickout → CQM packet-loss event) when no control operation holds
+//!   (`Mac::poll`: beacon loss / deauth → carrier off, and a station or
+//!   AP peer kickout → CQM packet-loss event only) when no control operation holds
 //!   it, sleep ≤ 10 ms on the device interrupts;
 //! - the **TX pump** ([`Ath11kNetdev::tx_pump`]): Ethernet frames from the
 //!   TX frame ring (the stack's send hook queues there) → 802.11 → TCL.

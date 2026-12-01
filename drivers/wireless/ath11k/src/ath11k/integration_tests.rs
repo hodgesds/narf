@@ -2892,8 +2892,10 @@ kernel_test_in!(
     smoke_ath11k_int_back_frames_golden
 );
 
-/// PEER_STA_KICKOUT for the AP: the runtime loop's mac housekeeping
-/// tears the link down and drops the carrier.
+/// PEER_STA_KICKOUT for the AP is a CQM packet-loss report only
+/// (`ieee80211_report_low_ack`): the runtime loop keeps the link. A beacon
+/// miss whose AP probe goes unacknowledged is the link loss that tears the
+/// link down and drops the carrier.
 fn smoke_ath11k_int_link_loss() -> TestResult {
     check(|| {
         let u = up(wpa2_cfg())?;
@@ -2906,8 +2908,36 @@ fn smoke_ath11k_int_link_loss() -> TestResult {
             wmi::WMI_PEER_STA_KICKOUT_EVENTID,
             &[tlv(wmi::WMI_TAG_PEER_STA_KICKOUT_EVENT, &le(&w))],
         ));
-        let (_, err, _, stage) = latched(|| pump(&u, 5));
-        ensure!(err == super::mac::step::LINK_KICKOUT, "kickout latched");
+        let (_, err, _, _) = latched(|| pump(&u, 5));
+        ensure!(err == 0, "kickout latches no link-loss step");
+        ensure!(u.netdev.link_up(), "carrier stays on after a kickout");
+        ensure!(*LINK_SEEN.lock() == [true], "no carrier-off event");
+        ensure!(DISC_SEEN.lock().is_empty(), "no disconnect reported");
+        ensure!(
+            u.netdev.stats.link_losses.load(Ordering::Relaxed) == 0,
+            "no link loss"
+        );
+        ensure!(!run!(u.shared.lock()).dp.peers.is_empty(), "AP peer kept");
+
+        // Beacon miss with the AP gone (TQM drops the probes).
+        u.dev.st.borrow_mut().tx_rel = TxRel::Tqm {
+            reason: super::dp_ring::tqm::CMD_REMOVE_TX,
+            peer: AP_PEER_ID as u32,
+            tries: 1,
+        };
+        let mut roam = Vec::new();
+        for v in [0u32, super::mac::WMI_ROAM_REASON_BEACON_MISS, 0] {
+            roam.extend_from_slice(&v.to_le_bytes());
+        }
+        u.dev.st.borrow_mut().world.events.push_back(wmi_event(
+            wmi::WMI_ROAM_EVENTID,
+            &[tlv(wmi::WMI_TAG_ROAM_EVENT, &roam)],
+        ));
+        let (_, err, _, stage) = latched(|| pump(&u, 400));
+        ensure!(
+            err == super::mac::step::LINK_BEACON_LOSS,
+            "beacon loss latched"
+        );
         ensure!(
             stage == narf_memory::diag::WifiStage::Scan,
             "stage back to scan"

@@ -368,7 +368,6 @@ pub mod step {
     pub const KEY_INSTALL_TIMEOUT: u32 = 190;
     pub const KEY_INSTALL_STATUS: u32 = 191;
     pub const PEER_AUTHORIZE: u32 = 192;
-    pub const LINK_KICKOUT: u32 = 193;
     pub const LINK_BEACON_LOSS: u32 = 194;
     pub const LINK_DEAUTH_RX: u32 = 195;
     pub const VDEV_STOP_TIMEOUT: u32 = 196;
@@ -1212,8 +1211,6 @@ impl core::fmt::Debug for ApStation {
 /// A link-loss reason latched by an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkLoss {
-    /// `PEER_STA_KICKOUT` for the AP.
-    Kickout,
     /// `WMI_ROAM_REASON_BEACON_MISS` with no beacon for
     /// `ATH11K_CONNECTION_LOSS_HZ`: ath11k's `connection_loss_work` →
     /// `ieee80211_connection_loss` → `__ieee80211_disconnect` (a
@@ -1812,7 +1809,7 @@ impl LinkLoss {
     /// `_disassoc` → `cfg80211_rx_mlme_mgmt`); a beacon / connection loss
     /// is a locally generated Deauthentication with
     /// `WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY` (`__ieee80211_disconnect`
-    /// → `cfg80211_tx_mlme_mgmt`); NARF tears a kickout down the same way.
+    /// → `cfg80211_tx_mlme_mgmt`).
     pub fn disconnect(&self, bssid: [u8; 6]) -> Disconnect {
         match *self {
             LinkLoss::Deauth { deauth, reason } => Disconnect {
@@ -1821,10 +1818,7 @@ impl LinkLoss {
                 deauth,
                 bssid,
             },
-            LinkLoss::Kickout
-            | LinkLoss::BeaconLoss
-            | LinkLoss::ProbeFailed
-            | LinkLoss::ChannelSwitch => Disconnect {
+            LinkLoss::BeaconLoss | LinkLoss::ProbeFailed | LinkLoss::ChannelSwitch => Disconnect {
                 reason: frame::WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY,
                 from_ap: false,
                 deauth: true,
@@ -3951,7 +3945,6 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 .is_some_and(|l| l.authorized || l.external.is_some() && l.assoc)
             {
                 let (s, d) = match loss {
-                    LinkLoss::Kickout => (step::LINK_KICKOUT, 0),
                     LinkLoss::BeaconLoss => (step::LINK_BEACON_LOSS, 0),
                     LinkLoss::ProbeFailed => (step::LINK_BEACON_LOSS, 1),
                     LinkLoss::ChannelSwitch => (step::AP_CHANNEL_SWITCH, 0),
@@ -4379,12 +4372,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             WmiEvent::PeerDeleteResp(p) => self.pending.peer_deleted = Some(p),
             WmiEvent::MgmtTxCompl(c) => self.pending.mgmt_tx.push(c),
             WmiEvent::PeerStaKickout(addr) => {
-                // ath11k feeds every firmware kickout to
-                // ieee80211_report_low_ack(sta, 10).  AP mode must not
-                // remove the client here: the CQM event lets hostapd's
-                // inactivity policy decide whether and how to disassociate
-                // it.  Station mode retains the existing connection-loss
-                // path, and also gets the matching CQM indication.
+                // ath11k_peer_sta_kickout_event (wmi.c:7848-7900) feeds every
+                // kickout of a known station to ieee80211_report_low_ack(sta,
+                // 10), which is cfg80211_cqm_pktloss_notify alone
+                // (status.c:1280-1285). Neither mode removes the peer: in AP
+                // mode hostapd's inactivity policy decides, and a managed
+                // station stays associated (wpa_supplicant does not
+                // disconnect on a station low-ACK event); beacon loss and
+                // the AP's own deauth remain the link-loss paths.
                 let ap_peer = self
                     .ap
                     .as_ref()
@@ -4395,11 +4390,6 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     .is_some_and(|link| addr == link.bss.bssid && link.peer_created);
                 if (ap_peer || sta_peer) && !self.pending.cqm_pktloss.contains(&addr) {
                     self.pending.cqm_pktloss.push(addr);
-                }
-                if let Some(l) = self.link.as_mut() {
-                    if addr == l.bss.bssid && l.peer_created && l.loss.is_none() {
-                        l.loss = Some(LinkLoss::Kickout);
-                    }
                 }
             }
             WmiEvent::Roam(r) if r.reason == WMI_ROAM_REASON_BEACON_MISS => {

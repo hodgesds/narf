@@ -4615,13 +4615,17 @@ kernel_test_in!(
 
 fn smoke_ath11k_mac_link_loss() -> TestResult {
     run(|| {
-        // Kickout of the AP peer → disconnected, deauth reason 4.
+        // PEER_STA_KICKOUT of the AP (ath11k_peer_sta_kickout_event,
+        // wmi.c:7848-7900) is ieee80211_report_low_ack(sta, 10) =
+        // cfg80211_cqm_pktloss_notify only (status.c:1280-1285): the managed
+        // station stays associated and nothing is transmitted.
         let (mut m, w) = open_ap_mac();
         block(m.connect(&open_req())).unwrap();
         take_sent(&w);
         w.lock().mgmt.clear();
         let mw = mac_words(&BSSID);
-        // A kickout for another peer is ignored.
+        // A kickout for an unknown peer has no station: "Spurious quick
+        // kickout" — no CQM event.
         let other = mac_words(&[0x02, 1, 1, 1, 1, 1]);
         w.lock().events.push_back(event(
             WMI_PEER_STA_KICKOUT_EVENTID,
@@ -4634,25 +4638,28 @@ fn smoke_ath11k_mac_link_loss() -> TestResult {
             block(m.poll()).is_none() && m.connected_bssid().is_some(),
             "foreign kickout ignored"
         );
-        w.lock().events.push_back(event(
+        ensure!(m.take_cqm_pktloss().is_empty(), "no CQM for a foreign peer");
+        let kickout = event(
             WMI_PEER_STA_KICKOUT_EVENTID,
             &[tlv(WMI_TAG_PEER_STA_KICKOUT_EVENT, &le(&[mw[0], mw[1]]))],
-        ));
+        );
+        w.lock().events.push_back(kickout.clone());
         let (l, err, _) = latched(|| block(m.poll()));
+        ensure!(l.is_none() && err == 0, "kickout is not a link loss");
         ensure!(
-            l == Some(LinkLoss::Kickout) && err == step::LINK_KICKOUT,
-            "kickout → link loss"
+            m.connected_bssid() == Some(BSSID) && m.link().is_some_and(|l| l.assoc),
+            "still associated after the kickout"
         );
-        ensure!(m.link().is_none(), "torn down");
+        ensure!(m.take_cqm_pktloss() == [BSSID], "one CQM packet-loss event");
         ensure!(
-            w.lock().mgmt.last().unwrap() == &frame::build_deauth(&OWN, &BSSID, 4),
-            "deauth reason 4"
+            w.lock().mgmt.is_empty() && take_sent(&w).is_empty(),
+            "no deauth, no WMI teardown"
         );
-        let sent = take_sent(&w);
-        ensure!(
-            same_cmds(&sent, &exp_disconnect(false)),
-            "same teardown as disassociate"
-        );
+        ensure!(m.take_disconnect().is_none(), "no disconnect reported");
+        // Every kickout is reported again once the previous one is drained.
+        w.lock().events.push_back(kickout);
+        ensure!(block(m.poll()).is_none(), "second kickout");
+        ensure!(m.take_cqm_pktloss() == [BSSID], "reported again");
 
         // Beacon miss (ath11k_mac_handle_beacon_miss_iter, mac.c:1759-1782):
         // ieee80211_beacon_loss probes the AP at once and connection_loss_work
