@@ -30,7 +30,9 @@ use core::fmt;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-pub use coherent_pool::{alloc_coherent_for, CoherentPool, DmaCoherence, DmaDevice};
+pub use coherent_pool::{
+    alloc_coherent_for, dma_alloc_coherent, dma_bit_mask, CoherentPool, DmaCoherence, DmaDevice,
+};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_capabilities::{Cap, CapError, CapKind, CapOp, CapType};
 use narf_lib::id::DomainId;
@@ -215,6 +217,9 @@ pub enum IoError {
     /// An IOMMU command (invalidation + completion wait) did not complete
     /// in time; the affected translation must be treated as live.
     Timeout,
+    /// `dma_set_mask` / `dma_set_coherent_mask` with a mask the device
+    /// cannot use (Linux `-EIO` from `dma_supported`).
+    MaskUnsupported,
 }
 
 impl fmt::Display for IoError {
@@ -230,6 +235,7 @@ impl fmt::Display for IoError {
             IoError::InvalidPageList => f.write_str("io: page list is empty, unaligned or short"),
             IoError::PoolRejected => f.write_str("io: reserved DMA pool range refused"),
             IoError::Timeout => f.write_str("io: IOMMU command completion timed out"),
+            IoError::MaskUnsupported => f.write_str("io: DMA mask not supported by the device"),
         }
     }
 }

@@ -267,16 +267,91 @@ pub struct DmaDevice {
     /// The device's IOMMU DMA domain in `IommuMode::PerDomain` (Linux
     /// `iommu_get_dma_domain(dev)`); `None` = DMA addresses are physical.
     iommu: Option<Arc<crate::iommu::IommuDomain>>,
+    /// `*dev->dma_mask` (streaming) and `dev->coherent_dma_mask`.
+    dma_mask: u64,
+    coherent_dma_mask: u64,
 }
+
+/// Linux `DMA_BIT_MASK(n)`.
+pub const fn dma_bit_mask(n: u32) -> u64 {
+    if n >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << n) - 1
+    }
+}
+
+/// The lowest mask the direct mapping can always satisfy: Linux
+/// `zone_dma_limit` (x86 `ZONE_DMA`, 16 MiB; arm64 32-bit by default).
+const ZONE_DMA_LIMIT: u64 = if cfg!(target_arch = "x86_64") {
+    dma_bit_mask(24)
+} else {
+    dma_bit_mask(32)
+};
 
 impl DmaDevice {
     /// A snooping device with no pool: exactly [`crate::alloc_coherent`].
+    /// Its masks are all-ones, so [`dma_alloc_coherent`] is that too.
     pub const fn coherent() -> Self {
         Self {
             coherence: DmaCoherence::Coherent,
             pool: None,
             iommu: None,
+            dma_mask: u64::MAX,
+            coherent_dma_mask: u64::MAX,
         }
+    }
+
+    /// The masks a PCI function starts with (Linux `pci_setup_device`:
+    /// `dma_mask` and `coherent_dma_mask` = `DMA_BIT_MASK(32)`).
+    pub fn with_pci_default_masks(mut self) -> Self {
+        self.dma_mask = dma_bit_mask(32);
+        self.coherent_dma_mask = dma_bit_mask(32);
+        self
+    }
+
+    /// `*dev->dma_mask`.
+    pub fn dma_mask(&self) -> u64 {
+        self.dma_mask
+    }
+
+    /// `dev->coherent_dma_mask`.
+    pub fn coherent_dma_mask(&self) -> u64 {
+        self.coherent_dma_mask
+    }
+
+    /// Linux `dma_supported`: any mask behind an IOMMU (`iommu_dma_ops`
+    /// has no `dma_supported`, so the core answers 1); for the direct
+    /// mapping (`dma_direct_supported`) a 32-bit or wider mask, or one
+    /// that still covers the DMA zone.
+    pub fn dma_supported(&self, mask: u64) -> bool {
+        self.iommu.is_some() || mask >= dma_bit_mask(32) || mask >= ZONE_DMA_LIMIT
+    }
+
+    /// Linux `dma_set_mask`: `-EIO` ([`IoError::MaskUnsupported`]) for a
+    /// mask the device cannot use, the mask unchanged.
+    pub fn dma_set_mask(&mut self, mask: u64) -> Result<(), IoError> {
+        if !self.dma_supported(mask) {
+            return Err(IoError::MaskUnsupported);
+        }
+        self.dma_mask = mask;
+        Ok(())
+    }
+
+    /// Linux `dma_set_coherent_mask`.
+    pub fn dma_set_coherent_mask(&mut self, mask: u64) -> Result<(), IoError> {
+        if !self.dma_supported(mask) {
+            return Err(IoError::MaskUnsupported);
+        }
+        self.coherent_dma_mask = mask;
+        Ok(())
+    }
+
+    /// Linux `dma_set_mask_and_coherent`: the coherent mask follows only a
+    /// successful streaming one.
+    pub fn dma_set_mask_and_coherent(&mut self, mask: u64) -> Result<(), IoError> {
+        self.dma_set_mask(mask)?;
+        self.dma_set_coherent_mask(mask)
     }
 
     /// Linux `dma_alloc_attrs` pool selection: the device's own
@@ -297,6 +372,8 @@ impl DmaDevice {
             coherence,
             pool,
             iommu: None,
+            dma_mask: u64::MAX,
+            coherent_dma_mask: u64::MAX,
         }
     }
 
@@ -362,4 +439,14 @@ pub fn alloc_coherent_for(
         buf.map_into(iommu, dma_mask, true)?;
     }
     Ok(buf)
+}
+
+/// Linux `dma_alloc_coherent(dev, …)`: [`alloc_coherent_for`] under the
+/// device's own `coherent_dma_mask`.
+pub fn dma_alloc_coherent(
+    dev: &DmaDevice,
+    len: usize,
+    domain: DomainId,
+) -> Result<DmaBuffer, IoError> {
+    alloc_coherent_for(dev, len, domain, dev.coherent_dma_mask)
 }
