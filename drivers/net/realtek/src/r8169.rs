@@ -205,6 +205,56 @@ const RXD_LS: u32 = 1 << 28;
 // (after the NIC clears OWN). It overlaps the BufferSize field of the
 // command layout but is read after the NIC has flipped OWN to 0.
 
+// RX status bits (Linux `enum rtl_register_content` RxStatusDesc,
+// r8169_main.c:533-536, and `enum rtl_desc_bit`).
+const RXD_FS: u32 = 1 << 29;
+const RX_RWT: u32 = 1 << 22;
+const RX_RES: u32 = 1 << 21;
+const RX_RUNT: u32 = 1 << 20;
+const RX_CRC: u32 = 1 << 19;
+/// `ETH_FCS_LEN`.
+const ETH_FCS_LEN: usize = 4;
+
+/// Why `rtl_rx` drops a chip-returned descriptor.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum RxDrop {
+    /// `RxRES`: counted in `rx_errors`, plus `rx_length_errors` for
+    /// RWT/RUNT and `rx_crc_errors` for CRC.
+    Error { length: bool, crc: bool },
+    /// Not both FirstFrag and LastFrag.
+    Fragment,
+    /// Shorter than the FCS (or empty after stripping it): nothing to
+    /// deliver. Linux's unsigned `pkt_size` would underflow into a
+    /// failed allocation (`rx_dropped`); counted the same here.
+    Runt,
+}
+
+/// `rtl_rx`'s drop decision for a status word, in Linux's check order.
+fn rx_drop_reason(status: u32) -> Option<RxDrop> {
+    if status & RX_RES != 0 {
+        return Some(RxDrop::Error {
+            length: status & (RX_RWT | RX_RUNT) != 0,
+            crc: status & RX_CRC != 0,
+        });
+    }
+    if status & (RXD_FS | RXD_LS) != (RXD_FS | RXD_LS) {
+        return Some(RxDrop::Fragment);
+    }
+    if ((status & 0x3fff) as usize) <= ETH_FCS_LEN {
+        return Some(RxDrop::Runt);
+    }
+    None
+}
+
+/// The deliverable length (`pkt_size` minus the FCS) for a status
+/// word, or `None` when `rtl_rx` drops it.
+fn rx_classify(status: u32) -> Option<usize> {
+    match rx_drop_reason(status) {
+        Some(_) => None,
+        None => Some(((status & 0x3fff) as usize - ETH_FCS_LEN).min(RX_BUF_LEN)),
+    }
+}
+
 // ── Sizing constants ────────────────────────────────────────────────
 
 /// Descriptor count per ring. Datasheet §2.1 caps each ring at 1024
@@ -374,6 +424,14 @@ pub struct RtlNic {
     tx_timeouts: AtomicU64,
     /// Controller resets performed by [`RtlNic::recover`].
     tx_resets: AtomicU64,
+    /// `dev->stats.rx_errors` (RxRES descriptors).
+    rx_errors: AtomicU64,
+    /// `dev->stats.rx_length_errors` (RWT/RUNT, fragmented frames).
+    rx_length_errors: AtomicU64,
+    /// `dev->stats.rx_crc_errors`.
+    rx_crc_errors: AtomicU64,
+    /// `dev->stats.rx_dropped` (fragments, runts, allocation failure).
+    rx_dropped: AtomicU64,
     /// Set while [`RtlNic::recover`] owns the reset sequence: TX
     /// posts fail fast instead of racing the ring reprogram (a post
     /// landing mid-reset could be zeroed with the stale ring or
@@ -583,6 +641,10 @@ impl RtlNic {
             tx_posted_at: IrqSafeSpinLock::new([0; RING_LEN]),
             tx_timeouts: AtomicU64::new(0),
             tx_resets: AtomicU64::new(0),
+            rx_errors: AtomicU64::new(0),
+            rx_length_errors: AtomicU64::new(0),
+            rx_crc_errors: AtomicU64::new(0),
+            rx_dropped: AtomicU64::new(0),
             recovering: AtomicBool::new(false),
             tx_epoch: AtomicU64::new(0),
             rx_ring,
@@ -1016,80 +1078,130 @@ impl RtlNic {
 
     /// Like [`RtlNic::receive`], plus the chip's RX checksum
     /// verification result decoded from the returned descriptor.
+    ///
+    /// Linux `rtl_rx` (r8169_main.c:4764), per descriptor: stop at an
+    /// OWN descriptor; drop `RxRES` error frames (counting
+    /// `rx_errors`, `rx_length_errors` for RWT/RUNT, `rx_crc_errors`
+    /// for CRC — NARF has no `NETIF_F_RXALL`); strip the 4-byte FCS
+    /// (no `NETIF_F_RXFCS`); drop any frame not both FirstFrag and
+    /// LastFrag ("seen as a symptom of over-mtu sized frames",
+    /// `rx_dropped` + `rx_length_errors`); then copy the frame out.
+    /// Every consumed descriptor is re-armed (`rtl8169_mark_to_asic`)
+    /// whether delivered or dropped. Dropped descriptors are skipped,
+    /// so the call returns the next good frame or `None`.
     pub fn receive_with_meta(&self) -> Option<(alloc::vec::Vec<u8>, RxCsumResult)> {
         if self.suspended.load(Ordering::Acquire) {
             return None;
         }
         let mut head_g = self.rx_head.lock();
-        let slot = (*head_g) as usize % RING_LEN;
-        let ring_phys = self.rx_ring.dma_addr().raw();
-        let desc_addr = ring_phys + (slot * 16) as u64;
-
-        // SAFETY: identity-mapped DMA ring.
-        let flags_len = unsafe {
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>())
-        };
-        if flags_len & RXD_OWN != 0 {
-            return None;
-        }
-
-        // Decode the RX checksum result now, before rearming
-        // overwrites the descriptor.
-        let csum = Desc {
-            flags_len,
-            vlan: 0,
-            addr_lo: 0,
-            addr_hi: 0,
-        }
-        .rx_csum_result();
-
-        // Status layout: bits[13:0] = received frame length (incl.
-        // CRC unless RCR.SECRC strips it; Stage-4 leaves SECRC off
-        // so the CRC is preserved — caller can strip if they care).
-        // We require LS to be set, otherwise we'd have a multi-
-        // segment packet — Stage-4 drops those.
-        let len = (flags_len & 0x3FFF) as usize;
-        let buf_phys = self.rx_pool[slot].dma_addr().raw();
-
-        let mut out = alloc::vec::Vec::with_capacity(len.min(RX_BUF_LEN));
-        if flags_len & RXD_LS != 0 {
-            let copy_len = len.min(RX_BUF_LEN);
-            for i in 0..copy_len {
-                // SAFETY: `buf_phys` is the identity-mapped DMA address of
-                // this slot's RX buffer (`rx_pool[slot]`, `RX_BUF_LEN` bytes);
-                // `i < copy_len <= RX_BUF_LEN`, so `buf_phys + i` is in range.
-                // SAFETY: Valid MMIO bounds or trusted driver environment
-                out.push(unsafe {
-                    core::ptr::read_volatile(self.rx_pool[slot].cpu_ptr_at::<u8>(i as u64))
-                });
+        for _ in 0..RING_LEN {
+            let slot = (*head_g) as usize % RING_LEN;
+            let desc_addr = self.rx_ring.dma_addr().raw() + (slot * 16) as u64;
+            // SAFETY: coherent DMA ring; slot < RING_LEN.
+            let status = unsafe {
+                core::ptr::read_volatile(narf_memory::PhysAddr::new(desc_addr).kernel_ptr::<u32>())
+            };
+            if status & RXD_OWN != 0 {
+                return None;
+            }
+            // dma_rmb: read nothing else from the descriptor or buffer
+            // until OWN is known clear.
+            compiler_fence(Ordering::SeqCst);
+            let out = rx_classify(status).map(|len| {
+                let mut v = alloc::vec::Vec::with_capacity(len);
+                // SAFETY: the slot's coherent buffer holds at least
+                // `RX_BUF_LEN >= len` bytes the chip has written and
+                // handed back (OWN clear); `v` has capacity `len`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.rx_pool[slot].cpu_ptr::<u8>(),
+                        v.as_mut_ptr(),
+                        len,
+                    );
+                    v.set_len(len);
+                }
+                (
+                    v,
+                    Desc {
+                        flags_len: status,
+                        vlan: 0,
+                        addr_lo: 0,
+                        addr_hi: 0,
+                    }
+                    .rx_csum_result(),
+                )
+            });
+            match rx_drop_reason(status) {
+                Some(RxDrop::Error { length, crc }) => {
+                    self.rx_errors.fetch_add(1, Ordering::Relaxed);
+                    if length {
+                        self.rx_length_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if crc {
+                        self.rx_crc_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Some(RxDrop::Fragment) => {
+                    self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                    self.rx_length_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(RxDrop::Runt) => {
+                    self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                None => {}
+            }
+            self.rearm_rx(slot);
+            *head_g = (*head_g + 1) % (RING_LEN as u32);
+            if let Some(frame) = out {
+                return Some(frame);
             }
         }
-        // (For non-LS descriptors we still rearm + advance — the
-        //  partial frame is discarded.)
+        None
+    }
 
-        // Rearm the descriptor: OWN=1, BufferSize=RX_BUF_LEN, EOR
-        // preserved if this is the wrap slot.
-        let mut new_flags = RXD_OWN | (RX_BUF_LEN as u32 & 0x3FFF);
+    /// `rtl8169_mark_to_asic` for one slot: opts2 = 0, then OWN |
+    /// buffer size, keeping RingEnd on the last slot.
+    fn rearm_rx(&self, slot: usize) {
+        let buf_phys = self.rx_pool[slot].dma_addr().raw();
+        let desc_addr = self.rx_ring.dma_addr().raw() + (slot * 16) as u64;
+        let mut flags = RXD_OWN | (RX_BUF_LEN as u32 & 0x3FFF);
         if slot == RING_LEN - 1 {
-            new_flags |= RXD_EOR;
+            flags |= RXD_EOR;
         }
-        let d = Desc {
-            flags_len: new_flags,
-            vlan: 0,
-            addr_lo: buf_phys as u32,
-            addr_hi: (buf_phys >> 32) as u32,
-        };
-        // SAFETY: same.
+        // SAFETY: coherent DMA ring; slot < RING_LEN. opts2 and the
+        // address go first, then (after the fence) the OWN word.
         unsafe {
             core::ptr::write_volatile(
-                narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<Desc>(),
-                d,
+                narf_memory::PhysAddr::new(desc_addr + 4).kernel_mut_ptr::<u32>(),
+                0,
+            );
+            core::ptr::write_volatile(
+                narf_memory::PhysAddr::new(desc_addr + 8).kernel_mut_ptr::<u32>(),
+                buf_phys as u32,
+            );
+            core::ptr::write_volatile(
+                narf_memory::PhysAddr::new(desc_addr + 12).kernel_mut_ptr::<u32>(),
+                (buf_phys >> 32) as u32,
+            );
+            compiler_fence(Ordering::SeqCst);
+            core::ptr::write_volatile(
+                narf_memory::PhysAddr::new(desc_addr).kernel_mut_ptr::<u32>(),
+                flags,
             );
         }
         compiler_fence(Ordering::SeqCst);
+    }
 
-        *head_g = (*head_g + 1) % (RING_LEN as u32);
-        Some((out, csum))
+    /// RX error/drop counters: `(rx_errors, rx_length_errors,
+    /// rx_crc_errors, rx_dropped)` (Linux `dev->stats` fields `rtl_rx`
+    /// and the RX pump maintain).
+    pub fn rx_error_counters(&self) -> (u64, u64, u64, u64) {
+        (
+            self.rx_errors.load(Ordering::Relaxed),
+            self.rx_length_errors.load(Ordering::Relaxed),
+            self.rx_crc_errors.load(Ordering::Relaxed),
+            self.rx_dropped.load(Ordering::Relaxed),
+        )
     }
 
     /// Program a validated MTU switch on live hardware (Linux
@@ -1811,8 +1923,14 @@ async fn r8169_rx_pump(device: Arc<RtlNic>, mut rx_prod: Producer<Frame, RX_RING
             crate::publish::publish_link(device.ifname(), sample);
         }
         if let Some((pkt, csum)) = device.receive_with_meta() {
-            let dma_buf =
-                alloc_coherent(pkt.len(), DomainId::DRIVER_0).expect("Frame alloc failed");
+            // An allocation failure drops the frame and counts it,
+            // as `rtl_rx` does when `napi_alloc_skb` fails
+            // (r8169_main.c:4816-4820) — never a panic.
+            let Ok(dma_buf) = alloc_coherent(pkt.len(), DomainId::DRIVER_0) else {
+                device.rx_dropped.fetch_add(1, Ordering::Relaxed);
+                narf_scheduler::yield_now().await;
+                continue;
+            };
             let mut frame = Frame::new(dma_buf, pkt.len() as u32);
             frame.payload_mut().copy_from_slice(&pkt);
             // RX checksum verification from the descriptor: only
@@ -2300,6 +2418,10 @@ mod tests {
                 tx_posted_at: IrqSafeSpinLock::new([0; RING_LEN]),
                 tx_timeouts: AtomicU64::new(0),
                 tx_resets: AtomicU64::new(0),
+                rx_errors: AtomicU64::new(0),
+                rx_length_errors: AtomicU64::new(0),
+                rx_crc_errors: AtomicU64::new(0),
+                rx_dropped: AtomicU64::new(0),
                 recovering: AtomicBool::new(false),
                 tx_epoch: AtomicU64::new(0),
                 rx_ring,
@@ -2506,4 +2628,88 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_open_policy_constants);
+
+    /// Hand RX slot `slot` back to the host with `status` (OWN clear)
+    /// and `len` payload bytes `0, 1, 2, ...` in its buffer.
+    fn fixture_rx_complete(device: &RtlNic, slot: usize, status: u32, len: usize) {
+        for i in 0..len {
+            // SAFETY: fixture-owned coherent buffer of RX_BUF_LEN bytes.
+            unsafe {
+                core::ptr::write_volatile(
+                    device.rx_pool[slot].cpu_mut_ptr_at::<u8>(i as u64),
+                    i as u8,
+                )
+            };
+        }
+        let desc = device.rx_ring.dma_addr().raw() + (slot * 16) as u64;
+        // SAFETY: fixture-owned DMA ring.
+        unsafe {
+            core::ptr::write_volatile(
+                narf_memory::PhysAddr::new(desc).kernel_mut_ptr::<u32>(),
+                status,
+            )
+        };
+    }
+
+    fn fixture_rx_owned(device: &RtlNic, slot: usize) -> bool {
+        let desc = device.rx_ring.dma_addr().raw() + (slot * 16) as u64;
+        // SAFETY: fixture-owned DMA ring.
+        let w = unsafe {
+            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc).kernel_ptr::<u32>())
+        };
+        w & RXD_OWN != 0 && w & 0x3fff == RX_BUF_LEN as u32
+    }
+
+    fn smoke_r8169_rx_rtl_rx_rules() -> TestResult {
+        // Status bits from Linux: FirstFrag bit 29, LastFrag bit 28,
+        // RxRES bit 21, RxRUNT bit 20, RxCRC bit 19, PID0 (TCP) bit 17
+        // (r8169_main.c:533-536, 546-552, 591-598).
+        const FS: u32 = 1 << 29;
+        const LS: u32 = 1 << 28;
+        const RES: u32 = 1 << 21;
+        const CRC: u32 = 1 << 19;
+        const PID_TCP: u32 = 1 << 17;
+        let fixture = TxTimeoutFixture::new();
+        let d = &fixture.device;
+        fixture_rx_complete(d, 0, FS | LS | 64, 64);
+        // rtl_rx strips the 4-byte FCS: 64 on the wire -> 60 delivered.
+        match d.receive_with_meta() {
+            Some((pkt, _)) if pkt.len() == 60 && pkt[59] == 59 && pkt[0] == 0 => {}
+            _ => return TestResult::Fail("r8169 RX did not strip the FCS"),
+        }
+        if !fixture_rx_owned(d, 0) {
+            return TestResult::Fail("r8169 RX did not re-arm the delivered slot");
+        }
+        // Error, fragment and runt descriptors are dropped (and re-armed)
+        // and the next good frame is delivered.
+        fixture_rx_complete(d, 1, RES | CRC | FS | LS | 64, 64);
+        fixture_rx_complete(d, 2, LS | 100, 100);
+        fixture_rx_complete(d, 3, FS | LS | 4, 4);
+        fixture_rx_complete(d, 4, FS | LS | PID_TCP | 70, 70);
+        match d.receive_with_meta() {
+            Some((pkt, csum)) if pkt.len() == 66 && csum == super::RxCsumResult::Ok => {}
+            _ => return TestResult::Fail("r8169 RX did not skip drops to the next good frame"),
+        }
+        for slot in 1..=4 {
+            if !fixture_rx_owned(d, slot) {
+                return TestResult::Fail("r8169 RX left a consumed slot host-owned");
+            }
+        }
+        // (rx_errors, rx_length_errors, rx_crc_errors, rx_dropped):
+        // RxRES+CRC -> errors 1, crc 1; fragment -> dropped 1, length 1;
+        // runt -> dropped 1.
+        if d.rx_error_counters() != (1, 1, 1, 2) {
+            return TestResult::Fail("r8169 RX error counters mismatch");
+        }
+        // Slot 5 is still NIC-owned: nothing more.
+        if d.receive_with_meta().is_some() {
+            return TestResult::Fail("r8169 RX delivered a NIC-owned slot");
+        }
+        // Pure rules: a 4-byte frame never reaches allocation.
+        if super::rx_classify(FS | LS | 4).is_some() || super::rx_classify(FS | LS | 5) != Some(1) {
+            return TestResult::Fail("r8169 RX runt boundary mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_rx_rtl_rx_rules);
 }
