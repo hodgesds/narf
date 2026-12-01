@@ -7184,25 +7184,23 @@ impl SocketFile {
                     crate::handlers::xdp_prog_fd_resolver,
                 );
                 let admin = self.netlink_admin.lock().clone();
-                let mut msgs = match narf_net::netlink_route::build_replies_with_options_in(
-                    self.net_ns_id(),
-                    buf,
-                    admin.as_ref(),
-                    narf_net::netlink_route::ReplyOptions {
-                        ext_ack: self.netlink_ext_ack.load(Ordering::Acquire),
-                        cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
-                        strict_check: self.netlink_strict_check.load(Ordering::Acquire),
-                        net_admin: self.netlink_net_admin(),
-                    },
-                ) {
-                    Ok(msgs) => msgs,
-                    Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
-                };
-                let notifications = narf_net::netlink_route::successful_mutation_notifications_in(
-                    self.net_ns_id(),
-                    buf,
-                    &msgs,
-                );
+                // Replies and the multicasts of the mutations that succeeded,
+                // link messages built from the devices themselves.
+                let (mut msgs, notifications) =
+                    match narf_net::netlink_route::build_replies_and_notifications_in(
+                        self.net_ns_id(),
+                        buf,
+                        admin.as_ref(),
+                        narf_net::netlink_route::ReplyOptions {
+                            ext_ack: self.netlink_ext_ack.load(Ordering::Acquire),
+                            cap_ack: self.netlink_cap_ack.load(Ordering::Acquire),
+                            strict_check: self.netlink_strict_check.load(Ordering::Acquire),
+                            net_admin: self.netlink_net_admin(),
+                        },
+                    ) {
+                        Ok(out) => out,
+                        Err(()) => return SocketOpResult::Err(SockError::InvalidArg),
+                    };
                 Self::stamp_netlink_reply_portid(&mut msgs, dest_portid);
                 let reply_count = msgs.len();
                 {

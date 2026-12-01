@@ -1122,6 +1122,16 @@ complete post-mutation interface snapshot (flags including `IFF_LOWER_UP`,
 operstate, carrier, address, MTU, queue metadata, and statistics), rather than
 echoing the caller's partial `RTM_SETLINK` request. Only sockets subscribed
 through `nl_groups` or `NETLINK_ADD_MEMBERSHIP` receive them.
+`build_replies_and_notifications_in(net_ns_id, datagram, admin, options) ->
+(replies, notifications)` builds the link ones while the mutation runs
+(`rtmsg_ifinfo`): a created device's RTM_NEWLINK names the device it made
+(also from a `"<kind>%d"` pattern), and an RTM_DELLINK is the deleted device's
+ifinfo, closed (`unregister_netdevice_many_notify`), not the request. The
+older `successful_mutation_notifications_in(net_ns_id, datagram, replies)`
+re-derives every notification from the requests. LINUX-GAP: only rtnetlink
+mutations multicast link messages; kernel-originated changes (carrier,
+driver MTU / feature changes, NETDEV_CHANGEUPPER, registrations by drivers)
+send none, and a SETLINK that changes nothing still sends one.
 
 Creation and replacement honor Linux `NLM_F_CREATE`, `NLM_F_EXCL`, and
 `NLM_F_REPLACE` semantics per object, with the errnos of the Linux handler:

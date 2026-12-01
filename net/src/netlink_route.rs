@@ -2393,7 +2393,7 @@ fn rtnl_newlink_create(
     data: Option<&[u8]>,
     authority: &MutationAuthority<'_>,
     msg: &mut Option<&'static str>,
-) -> Result<(), i32> {
+) -> Result<alloc::string::String, i32> {
     // IFLA_PROTINFO (12), IFLA_MAP (14).
     if find_attr(request, 16, 12).is_some() || find_attr(request, 16, 14).is_some() {
         return Err(EOPNOTSUPP);
@@ -2428,12 +2428,16 @@ fn rtnl_newlink_create(
             return Err(e);
         }
     }
-    Ok(())
+    Ok(name)
 }
 
 /// `rtnl_dellink`: the device by index, else by `IFLA_IFNAME`; its kind's
 /// `dellink` (`rtnl_delete_link`: -EOPNOTSUPP for a device of no kind).
-fn rtnl_dellink(request: &[u8], authority: &MutationAuthority<'_>) -> Result<(), i32> {
+fn rtnl_dellink(
+    request: &[u8],
+    authority: &MutationAuthority<'_>,
+    events: &mut Vec<(u32, Vec<u8>)>,
+) -> Result<(), i32> {
     if request.len() < NLMSG_HDRLEN + 16 {
         return Err(EINVAL);
     }
@@ -2454,7 +2458,13 @@ fn rtnl_dellink(request: &[u8], authority: &MutationAuthority<'_>) -> Result<(),
             let dellink = link_ops::ops_of(&dev)
                 .and_then(|ops| ops.dellink)
                 .ok_or(EOPNOTSUPP)?;
-            dellink(&dev)
+            // `unregister_netdevice_many_notify`'s RTM_DELLINK
+            // (`rtmsg_ifinfo_build_skb(RTM_DELLINK, dev, ~0U)`): the device as
+            // it is after `dev_close_many`, built before it goes.
+            let event = link_message(net_ns_id, &dev, RTM_DELLINK);
+            dellink(&dev)?;
+            events.extend(event);
+            Ok(())
         }
         None if ifindex > 0 || requested_name.is_some() => Err(ENODEV),
         // LINUX-GAP: `rtnl_group_dellink`.
@@ -2535,6 +2545,7 @@ fn apply_mutation(
     request: &[u8],
     authority: &MutationAuthority<'_>,
     msg: &mut Option<&'static str>,
+    events: &mut Vec<(u32, Vec<u8>)>,
 ) -> Result<(), i32> {
     let hdr = parse_hdr(request).ok_or(EINVAL)?;
     if !authority.any() {
@@ -2581,10 +2592,15 @@ fn apply_mutation(
             let Some(iface_name) =
                 resolve_link(request, hdr.msg_type, hdr.flags, authority.net_ns_id)?
             else {
-                return rtnl_newlink_create(request, ops, &req, info_data, authority, msg);
+                let name = rtnl_newlink_create(request, ops, &req, info_data, authority, msg)?;
+                // `register_netdevice`'s RTM_NEWLINK for the new device.
+                events.extend(link_message(authority.net_ns_id, &name, RTM_NEWLINK));
+                return Ok(());
             };
             if let Some(net_ns_id) = authority.own_loopback(&iface_name)? {
-                return change_own_loopback_link(request, net_ns_id);
+                change_own_loopback_link(request, net_ns_id)?;
+                events.extend(link_message(net_ns_id, "lo", RTM_NEWLINK));
+                return Ok(());
             }
             let admin = authority.for_iface(&iface_name)?;
             // `rtnl_changelink`: IFLA_INFO_DATA goes to the device's own kind.
@@ -2619,6 +2635,8 @@ fn apply_mutation(
             if let Some(xdp) = find_attr(request, 16, IFLA_XDP) {
                 setlink_xdp(admin.iface_name(), xdp)?;
             }
+            // The device's ifinfo after the change.
+            events.extend(link_message(authority.net_ns_id, &iface_name, RTM_NEWLINK));
             Ok(())
         }
         RTM_NEWADDR | RTM_DELADDR => {
@@ -3071,7 +3089,7 @@ fn apply_mutation(
             }
         }
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
-        RTM_DELLINK => rtnl_dellink(request, authority),
+        RTM_DELLINK => rtnl_dellink(request, authority, events),
         _ => Err(EOPNOTSUPP),
     }
 }
@@ -3133,9 +3151,28 @@ pub fn build_replies_with_options_in(
     admin: Option<&crate::AdminHandle>,
     options: ReplyOptions,
 ) -> Result<Vec<Vec<u8>>, ()> {
+    build_replies_and_notifications_in(net_ns_id, datagram, admin, options).map(|(r, _)| r)
+}
+
+/// [`build_replies_with_options_in`] together with the multicast
+/// notifications of the mutations that succeeded, as
+/// `(legacy group mask, message)` in request order. A link mutation's
+/// message is built from the device itself when the change is made
+/// (`rtmsg_ifinfo`): the new device of a create (also one named from a
+/// `"<kind>%d"` pattern), the device after a change, and for `RTM_DELLINK`
+/// the deleted device as it was once closed. Address, route and neighbour
+/// notifications are the request's, as [`successful_mutation_notifications_in`]
+/// builds them.
+pub fn build_replies_and_notifications_in(
+    net_ns_id: u64,
+    datagram: &[u8],
+    admin: Option<&crate::AdminHandle>,
+    options: ReplyOptions,
+) -> Result<(Vec<Vec<u8>>, Vec<(u32, Vec<u8>)>), ()> {
     let admin = admin.filter(|admin| admin.net_ns_id() == Ok(net_ns_id));
     let mut offset = 0usize;
     let mut replies = Vec::new();
+    let mut notifications = Vec::new();
     // Mutation failures whose Linux handler sets an extended-ACK message:
     // `(index into replies, text)`.
     let mut ext_ack_msgs: Vec<(usize, &'static str)> = Vec::new();
@@ -3188,10 +3225,16 @@ pub fn build_replies_with_options_in(
                 net_ns_id,
             };
             let mut msg = None;
-            match apply_mutation(request, &authority, &mut msg) {
+            let mut events = Vec::new();
+            match apply_mutation(request, &authority, &mut msg, &mut events) {
                 Ok(()) => {
                     if wants_ack {
                         replies.push(build_ack(hdr.seq, request));
+                    }
+                    if matches!(hdr.msg_type, RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK) {
+                        notifications.extend(events);
+                    } else {
+                        notifications.extend(request_notification(net_ns_id, request, &hdr));
                     }
                 }
                 Err(errno) => {
@@ -3236,7 +3279,32 @@ pub fn build_replies_with_options_in(
             }
         }
     }
-    Ok(replies)
+    Ok((replies, notifications))
+}
+
+/// One link notification: `link` as an `RTM_NEWLINK` / `RTM_DELLINK`
+/// multicast (`rtnl_fill_ifinfo`, kernel-originated: seq and pid 0) for
+/// `RTNLGRP_LINK` (legacy mask 1).
+fn link_notification(link: &LinkInfo, msg_type: u16) -> (u32, Vec<u8>) {
+    let mut message = build_newlink(link, 0, 0);
+    clear_multipart(&mut message);
+    message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
+    message[6..8].copy_from_slice(&0u16.to_ne_bytes());
+    (1, message)
+}
+
+/// [`link_notification`] for device `name` of `net_ns_id` as it is now; an
+/// `RTM_DELLINK` shows it closed (`dev_close_many` runs before the message
+/// is built).
+fn link_message(net_ns_id: u64, name: &str, msg_type: u16) -> Option<(u32, Vec<u8>)> {
+    let mut link = enumerate_in(net_ns_id)
+        .0
+        .into_iter()
+        .find(|link| link.name == name)?;
+    if msg_type == RTM_DELLINK {
+        link.flags &= !(IFF_UP | IFF_RUNNING);
+    }
+    Some(link_notification(&link, msg_type))
 }
 
 fn cap_acknowledgement(message: &mut Vec<u8>) {
@@ -3286,7 +3354,10 @@ pub fn successful_mutation_notifications(
     successful_mutation_notifications_in(0, datagram, replies)
 }
 
-/// Namespace-aware form of [`successful_mutation_notifications`]. Link
+/// Namespace-aware form of [`successful_mutation_notifications`], which
+/// re-derives each notification from its request after the fact (a device
+/// created from a `"<kind>%d"` pattern, or deleted, cannot be found again;
+/// [`build_replies_and_notifications_in`] builds those from the device). Link
 /// notifications are rebuilt from the post-mutation interface state, just as
 /// Linux's `rtmsg_ifinfo()` snapshots `struct net_device`; a userspace
 /// `RTM_SETLINK` request normally contains only the fields being changed and
@@ -3326,68 +3397,74 @@ pub fn successful_mutation_notifications_in(
                 ) < 0
         });
         if !failed {
-            let family = datagram.get(offset + NLMSG_HDRLEN).copied().unwrap_or(0);
-            let (msg_type, group) = match hdr.msg_type {
-                RTM_NEWLINK | RTM_SETLINK => (RTM_NEWLINK, 1),
-                RTM_DELLINK => (RTM_DELLINK, 1),
-                RTM_NEWNEIGH | RTM_DELNEIGH => (hdr.msg_type, 1u32 << (3 - 1)),
-                RTM_NEWADDR | RTM_DELADDR => {
-                    let group = if family == AF_INET6 { 9 } else { 5 };
-                    (hdr.msg_type, 1u32 << (group - 1))
-                }
-                RTM_NEWROUTE | RTM_DELROUTE => {
-                    let group = if family == AF_INET6 { 11 } else { 7 };
-                    (hdr.msg_type, 1u32 << (group - 1))
-                }
-                _ => {
-                    offset += nlmsg_align(len);
-                    continue;
-                }
-            };
-            let request = &datagram[offset..offset + len];
-            let mut message = if matches!(hdr.msg_type, RTM_NEWLINK | RTM_SETLINK) {
-                let requested_ifindex = request
-                    .get(20..24)
-                    .and_then(|raw| raw.try_into().ok())
-                    .map(i32::from_ne_bytes)
-                    .filter(|index| *index > 0)
-                    .map(|index| index as u32);
-                let requested_name = find_attr(request, 16, IFLA_IFNAME).and_then(|raw| {
-                    core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok()
-                });
-                enumerate_in(net_ns_id)
-                    .0
-                    .into_iter()
-                    .find(|link| {
-                        requested_ifindex == Some(link.ifindex)
-                            || requested_name.is_some_and(|name| name == link.name)
-                    })
-                    .map(|link| {
-                        let mut message = build_newlink(&link, 0, 0);
-                        clear_multipart(&mut message);
-                        message
-                    })
-                    // A successful link mutation names an existing device, so
-                    // this is only a defensive fallback for inconsistent
-                    // internal state. Never panic the kernel on user input.
-                    .unwrap_or_else(|| request.to_vec())
-            } else {
-                request.to_vec()
-            };
-            message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
-            message[6..8].copy_from_slice(&0u16.to_ne_bytes());
-            message[8..12].copy_from_slice(&0u32.to_ne_bytes());
-            message[12..16].copy_from_slice(&0u32.to_ne_bytes());
-            let declared_len = u32::from_ne_bytes(message[0..4].try_into().unwrap()) as usize;
-            message.resize(nlmsg_align(declared_len), 0);
-            if matches!(msg_type, RTM_NEWADDR | RTM_DELADDR) {
-                complete_addr_notification(&mut message);
-            }
-            out.push((group, message));
+            out.extend(request_notification(
+                net_ns_id,
+                &datagram[offset..offset + len],
+                &hdr,
+            ));
         }
         offset += nlmsg_align(len);
     }
     out
+}
+
+/// The multicast for one successful mutation `request`, rebuilt from the
+/// request (a link mutation from the device it names, found by its ifindex
+/// or `IFLA_IFNAME`; an address change completed with the kernel's flags).
+fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Option<(u32, Vec<u8>)> {
+    let family = request.get(NLMSG_HDRLEN).copied().unwrap_or(0);
+    let (msg_type, group) = match hdr.msg_type {
+        RTM_NEWLINK | RTM_SETLINK => (RTM_NEWLINK, 1),
+        RTM_DELLINK => (RTM_DELLINK, 1),
+        RTM_NEWNEIGH | RTM_DELNEIGH => (hdr.msg_type, 1u32 << (3 - 1)),
+        RTM_NEWADDR | RTM_DELADDR => {
+            let group = if family == AF_INET6 { 9 } else { 5 };
+            (hdr.msg_type, 1u32 << (group - 1))
+        }
+        RTM_NEWROUTE | RTM_DELROUTE => {
+            let group = if family == AF_INET6 { 11 } else { 7 };
+            (hdr.msg_type, 1u32 << (group - 1))
+        }
+        _ => return None,
+    };
+    let mut message = if matches!(hdr.msg_type, RTM_NEWLINK | RTM_SETLINK) {
+        let requested_ifindex = request
+            .get(20..24)
+            .and_then(|raw| raw.try_into().ok())
+            .map(i32::from_ne_bytes)
+            .filter(|index| *index > 0)
+            .map(|index| index as u32);
+        let requested_name = find_attr(request, 16, IFLA_IFNAME)
+            .and_then(|raw| core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok());
+        enumerate_in(net_ns_id)
+            .0
+            .into_iter()
+            .find(|link| {
+                requested_ifindex == Some(link.ifindex)
+                    || requested_name.is_some_and(|name| name == link.name)
+            })
+            .map(|link| {
+                let mut message = build_newlink(&link, 0, 0);
+                clear_multipart(&mut message);
+                message
+            })
+            // A successful link mutation names an existing device, so
+            // this is only a defensive fallback for inconsistent
+            // internal state. Never panic the kernel on user input.
+            .unwrap_or_else(|| request.to_vec())
+    } else {
+        request.to_vec()
+    };
+    message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
+    message[6..8].copy_from_slice(&0u16.to_ne_bytes());
+    message[8..12].copy_from_slice(&0u32.to_ne_bytes());
+    message[12..16].copy_from_slice(&0u32.to_ne_bytes());
+    let declared_len = u32::from_ne_bytes(message[0..4].try_into().unwrap()) as usize;
+    message.resize(nlmsg_align(declared_len), 0);
+    if matches!(msg_type, RTM_NEWADDR | RTM_DELADDR) {
+        complete_addr_notification(&mut message);
+    }
+    Some((group, message))
 }
 
 #[path = "netlink_route/dump.rs"]
