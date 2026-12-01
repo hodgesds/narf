@@ -108,6 +108,148 @@ pub fn gmac(key: &[u8], nonce: &[u8; NONCE_LEN], aad: &[u8]) -> Result<[u8; TAG_
     Cipher::new(key)?.seal(nonce, aad, &mut [])
 }
 
+/// Linux `crypto_gcm_check_authsize`: a GCM tag is 4, 8 or 12..=16 octets.
+pub const fn authsize_ok(len: usize) -> bool {
+    matches!(len, 4 | 8 | 12..=16)
+}
+
+/// The raw block cipher, for the hash subkey and `E(K, J0)` of a truncated
+/// tag check.
+enum BlockCipher {
+    Aes128(Box<aes::Aes128>),
+    Aes256(Box<aes::Aes256>),
+}
+impl BlockCipher {
+    fn encrypt(&self, block: &mut [u8; 16]) {
+        use aes::cipher::BlockEncrypt;
+        let b = GenericArray::from_mut_slice(block);
+        match self {
+            Self::Aes128(c) => c.encrypt_block(b),
+            Self::Aes256(c) => c.encrypt_block(b),
+        }
+    }
+}
+
+/// An expanded AES-GCM key with a fixed tag length: Linux
+/// `crypto_alloc_aead("gcm(aes)")` + `crypto_aead_setkey` +
+/// `crypto_aead_setauthsize` (MACsec `macsec_alloc_tfm`). The tag is the
+/// leftmost `tag_len` octets of the full GCM tag (SP 800-38D §5.2.1.2).
+/// The key schedules are zeroed on drop; `Debug` prints only the lengths.
+pub struct Key {
+    cipher: Cipher,
+    block: BlockCipher,
+    tag_len: usize,
+}
+impl core::fmt::Debug for Key {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let bits = match self.block {
+            BlockCipher::Aes128(_) => 128,
+            BlockCipher::Aes256(_) => 256,
+        };
+        f.debug_struct("gcm::Key")
+            .field("bits", &bits)
+            .field("tag_len", &self.tag_len)
+            .finish_non_exhaustive()
+    }
+}
+impl Key {
+    /// `Error::Key` for a key that is neither 16 nor 32 octets, and for a
+    /// tag length [`authsize_ok`] refuses (Linux: `-EINVAL` from
+    /// `crypto_aead_setkey` / `crypto_aead_setauthsize`).
+    pub fn new(key: &[u8], tag_len: usize) -> Result<Self, Error> {
+        use aes::cipher::KeyInit as _;
+        if !authsize_ok(tag_len) {
+            return Err(Error::Key);
+        }
+        let block = match key.len() {
+            16 => BlockCipher::Aes128(Box::new(aes::Aes128::new(GenericArray::from_slice(key)))),
+            32 => BlockCipher::Aes256(Box::new(aes::Aes256::new(GenericArray::from_slice(key)))),
+            _ => return Err(Error::Key),
+        };
+        Ok(Self {
+            cipher: Cipher::new(key)?,
+            block,
+            tag_len,
+        })
+    }
+    pub fn tag_len(&self) -> usize {
+        self.tag_len
+    }
+    /// Encrypt `body` in place and write the `tag_len`-octet tag to `tag`
+    /// (which must be that long). With an empty `body` this is GMAC.
+    pub fn seal(
+        &self,
+        nonce: &[u8; NONCE_LEN],
+        aad: &[u8],
+        body: &mut [u8],
+        tag: &mut [u8],
+    ) -> Result<(), Error> {
+        if tag.len() != self.tag_len {
+            return Err(Error::Length);
+        }
+        let full = self.cipher.seal(nonce, aad, body)?;
+        tag.copy_from_slice(&full[..self.tag_len]);
+        Ok(())
+    }
+    /// Authenticate (constant-time compare of the truncated tag) and
+    /// decrypt `body` in place. Every error leaves `body` unchanged.
+    pub fn open(
+        &self,
+        nonce: &[u8; NONCE_LEN],
+        aad: &[u8],
+        body: &mut [u8],
+        tag: &[u8],
+    ) -> Result<(), Error> {
+        if tag.len() != self.tag_len {
+            return Err(Error::Authentication);
+        }
+        if self.tag_len == TAG_LEN {
+            let full: &[u8; TAG_LEN] = tag.try_into().map_err(|_| Error::Authentication)?;
+            return self.cipher.open(nonce, aad, body, full);
+        }
+        let expected = zeroize::Zeroizing::new(self.tag_over(nonce, aad, body)?);
+        if !bool::from(expected[..self.tag_len].ct_eq(tag)) {
+            return Err(Error::Authentication);
+        }
+        // GCM encryption and decryption apply the same CTR keystream
+        // (from inc32(J0)); the tag `seal` computes is discarded.
+        self.cipher.seal(nonce, aad, body).map(|_| ())
+    }
+    /// The full GCM tag of ciphertext `ct` under `aad` (SP 800-38D
+    /// Algorithm 5 steps 1, 5-6): `GHASH_H(A || C || len) xor E(K, J0)`.
+    fn tag_over(
+        &self,
+        nonce: &[u8; NONCE_LEN],
+        aad: &[u8],
+        ct: &[u8],
+    ) -> Result<[u8; TAG_LEN], Error> {
+        use ghash::universal_hash::{KeyInit as _, UniversalHash as _};
+        // SP 800-38D §5.2.1.1 bounds (aes-gcm's `A_MAX` / `C_MAX`).
+        if aad.len() as u64 > (1 << 61) - 1 || ct.len() as u64 > (1 << 36) {
+            return Err(Error::Length);
+        }
+        let mut h = zeroize::Zeroizing::new([0u8; 16]);
+        self.block.encrypt(&mut h);
+        let mut j0 = zeroize::Zeroizing::new([0u8; 16]);
+        j0[..NONCE_LEN].copy_from_slice(nonce);
+        j0[15] = 1;
+        self.block.encrypt(&mut j0);
+        let mut ghash = ghash::GHash::new(GenericArray::from_slice(&h[..]));
+        ghash.update_padded(aad);
+        ghash.update_padded(ct);
+        let mut lens = ghash::Block::default();
+        lens[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+        lens[8..].copy_from_slice(&((ct.len() as u64) * 8).to_be_bytes());
+        ghash.update(&[lens]);
+        let s = ghash.finalize();
+        let mut tag = [0u8; TAG_LEN];
+        for (i, out) in tag.iter_mut().enumerate() {
+            *out = s[i] ^ j0[i];
+        }
+        Ok(tag)
+    }
+}
+
 /// Check a received GMAC in constant time.
 pub fn gmac_verify(
     key: &[u8],
