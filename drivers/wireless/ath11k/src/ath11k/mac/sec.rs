@@ -74,6 +74,16 @@ pub const fn bip_cipher(suite: u32) -> Option<BipCipher> {
     }
 }
 
+/// The RSN suite type of a BIP cipher (00-0F-AC:6 / 13 / 11 / 12).
+pub const fn bip_suite_type(c: BipCipher) -> u8 {
+    match c {
+        BipCipher::Cmac128 => rsn::CIPHER_BIP_CMAC_128,
+        BipCipher::Cmac256 => rsn::CIPHER_BIP_CMAC_256,
+        BipCipher::Gmac128 => rsn::CIPHER_BIP_GMAC_128,
+        BipCipher::Gmac256 => rsn::CIPHER_BIP_GMAC_256,
+    }
+}
+
 /// The hardware MIC tailroom for a protected robust management frame under
 /// an installed pairwise data cipher. TKIP cannot protect an MFP frame.
 pub const fn protected_mgmt_mic_len(suite: u32) -> Option<usize> {
@@ -103,6 +113,10 @@ pub struct RsnPlan {
     /// MFP in use (`assoc_data->use_mfp` → `sta->mfp`): the AP is MFP
     /// capable and has a usable BIP group-management cipher.
     pub mfp: bool,
+    /// `wpa_s->mgmt_group_cipher` when [`Self::mfp`]: the AP's BIP suite
+    /// (BIP-CMAC-128 when its RSNE omits it), any of the four ath11k
+    /// leaves to mac80211's software BIP.
+    pub mgmt_group: Option<BipCipher>,
     /// The AP's RSNE / RSNXE elements (`sm->ap_rsn_ie`, `sm->ap_rsnxe`);
     /// the RSNE is empty when the BSS has none (WPA1 only).
     pub ap_rsn_ie: Vec<u8>,
@@ -146,7 +160,7 @@ fn rsnxe_capa(rsnxe: Option<&[u8]>) -> u8 {
 }
 
 /// The data ciphers ath11k does in firmware (`cipher_suites[]` of
-/// `ath11k_mac_setup_iface_combinations` / `ath11k_install_key`): TKIP,
+/// `__ath11k_mac_register`, mac.c:10458, / `ath11k_install_key`): TKIP,
 /// CCMP-128/256 and GCMP-128/256 — every pairwise / group suite a default
 /// wpa_supplicant profile negotiates.
 fn rsn_cipher(s: Suite) -> Option<Cipher> {
@@ -246,15 +260,19 @@ fn select_rsn_proto(
     let ap_mfpc = r.rsn_capabilities & rsn::RSN_CAP_MFP_CAPABLE != 0;
     let ap_mfpr = r.rsn_capabilities & rsn::RSN_CAP_MFP_REQUIRED != 0;
     // wpas_set_mgmt_group_cipher: the AP's (default AES-128-CMAC when
-    // the RSNE leaves it out) masked with what we do (AES-128-CMAC only;
-    // mac80211 also has the GMAC / CMAC-256 BIPs, ath11k hands them all
-    // to software, NARF has only CMAC-128). TKIP cannot carry robust
+    // the RSNE leaves it out) masked with what we do: ath11k advertises
+    // BIP-CMAC-128/256 and BIP-GMAC-128/256 (`cipher_suites[]`) and
+    // returns 1 from `ath11k_mac_op_set_key` for all four ("BIP needs to
+    // be done in software", mac.c:4514), so mac80211's software BIP —
+    // here `narf_crypto::bip` — does them all. TKIP cannot carry robust
     // management frames (`protected_mgmt_mic_len`), so a TKIP pairwise
     // cipher leaves MFP off.
-    let bip_ok = r
-        .group_management_cipher
-        .is_none_or(|c| c == Suite::standard(rsn::CIPHER_BIP_CMAC_128));
-    let mfp = ap_mfpc && bip_ok && pairwise != Cipher::Tkip;
+    let bip = match r.group_management_cipher {
+        None => Some(BipCipher::Cmac128),
+        Some(c) if c.oui == rsn::RSN_OUI => bip_cipher(0x000f_ac00 | c.suite_type as u32),
+        Some(_) => None,
+    };
+    let mfp = ap_mfpc && bip.is_some() && pairwise != Cipher::Tkip;
     if (pmf_required || ap_mfpr) && !mfp {
         return Err(refuse::PMF);
     }
@@ -268,6 +286,7 @@ fn select_rsn_proto(
         key_mgmt,
         pmf_required,
         mfp,
+        mgmt_group: bip.filter(|_| mfp),
         ap_rsn_ie: element(eid::RSN, body),
         ap_rsnxe,
         ap_wpa_ie: None,
@@ -290,6 +309,7 @@ fn select_wpa1(ies: &ParsedIes, wpa: &[u8]) -> Option<RsnPlan> {
         key_mgmt: KeyMgmt::Psk,
         pmf_required: false,
         mfp: false,
+        mgmt_group: None,
         // sm->ap_rsn_ie: kept for the downgrade check of message 3/4.
         ap_rsn_ie: ies
             .rsn
@@ -305,7 +325,8 @@ fn select_wpa1(ies: &ParsedIes, wpa: &[u8]) -> Option<RsnPlan> {
 /// cipher, the chosen pairwise cipher, the AKM, `rsn_supp_capab` (16 PTKSA replay
 /// counters with WMM — wpa_supplicant claims WMM for any HT/VHT/HE
 /// association or a WMM AP —, MFPC for PMF optional or required, MFPR
-/// for required) and, when PMF is in use, PMKID count 0 + BIP-CMAC-128.
+/// for required) and, when PMF is in use, PMKID count 0 + the negotiated
+/// BIP suite.
 pub fn sta_rsn_ie(plan: &RsnPlan, wmm: bool) -> Vec<u8> {
     let mut caps = rsn::RSN_CAP_MFP_CAPABLE;
     if wmm {
@@ -322,8 +343,9 @@ pub fn sta_rsn_ie(plan: &RsnPlan, wmm: bool) -> Vec<u8> {
         rsn_capabilities: caps,
         pmkids: Vec::new(),
         group_management_cipher: plan
-            .mfp
-            .then_some(Suite::standard(rsn::CIPHER_BIP_CMAC_128)),
+            .mgmt_group
+            .filter(|_| plan.mfp)
+            .map(|c| Suite::standard(bip_suite_type(c))),
     }
     .encode_body();
     let mut v = alloc::vec![eid::RSN, body.len() as u8];
@@ -679,7 +701,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             ap_rsnxe: plan.ap_rsnxe.clone(),
             pairwise_key_len: plan.pairwise.key_len(),
             group_key_len: plan.group.key_len(),
-            mgmt_group_key_len: plan.mfp.then_some(16),
+            mgmt_group_key_len: plan.mgmt_group.filter(|_| plan.mfp).map(|c| c.key_len()),
             pmf: plan.mfp,
         };
         let suites = Suites {
@@ -775,12 +797,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                         sup.group_keys_installed(Some(&g.key), None);
                     }
                     if let Some(i) = m3.igtk.as_ref() {
-                        if !self
-                            .mfp
-                            .install_igtk(BipCipher::Cmac128, i.key_id, &i.key, i.ipn)
-                        {
+                        let bip = plan.mgmt_group.unwrap_or(BipCipher::Cmac128);
+                        if !self.mfp.install_igtk(bip, i.key_id, &i.key, i.ipn) {
                             // "Failed to configure IGTK": cfg80211 allows
-                            // only key index 4 / 5 for AES-CMAC.
+                            // only key index 4 / 5 for a BIP suite.
                             self.link.as_mut().unwrap().deauth_reason =
                                 frame::WLAN_REASON_UNSPECIFIED;
                             return fail(step::EAPOL_GTK, 4, errno::EINVAL, "4-way (IGTK)");
@@ -942,7 +962,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 // IGTK", not fatal.
                 if self
                     .mfp
-                    .install_igtk(BipCipher::Cmac128, i.key_id, &i.key, i.ipn)
+                    .install_igtk(self.sta_bip(), i.key_id, &i.key, i.ipn)
                 {
                     if let Some(s) = self.sup.as_mut() {
                         s.group_keys_installed(None, Some(&i.key));
@@ -1048,7 +1068,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         if let Some(i) = m3.igtk.as_ref() {
             if !self
                 .mfp
-                .install_igtk(BipCipher::Cmac128, i.key_id, &i.key, i.ipn)
+                .install_igtk(self.sta_bip(), i.key_id, &i.key, i.ipn)
             {
                 return Err(6);
             }
@@ -1057,6 +1077,15 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             }
         }
         Ok(())
+    }
+
+    /// The association's negotiated BIP suite (BIP-CMAC-128 without one).
+    fn sta_bip(&self) -> BipCipher {
+        self.link
+            .as_ref()
+            .and_then(|l| l.rsn.as_ref())
+            .and_then(|p| p.mgmt_group)
+            .unwrap_or(BipCipher::Cmac128)
     }
 
     /// mac80211's MFP receive path for a robust frame from our AP while

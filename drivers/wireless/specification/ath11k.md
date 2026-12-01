@@ -1190,11 +1190,14 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   first (wpa_supplicant "Supplicant: swap tx/rx Mic keys"; tx/rx MIC length
   8). PMF
   policy = NetworkManager's: optional for PSK (our RSNE always has MFPC),
-  required for SAE (MFPC | MFPR); MFP is used when the AP has MFPC and
-  BIP-CMAC-128 (default or explicit), refused when the AP or SAE require
-  it and it is impossible (`step::CONNECT_UNSUPPORTED` detail 4). Our RSNE:
-  `rsn_supp_capab` (16 PTKSA replay counters when the BSS has a WMM
-  element, MFPC / MFPR) + PMKID count 0 + BIP-CMAC-128 when MFP. The
+  required for SAE (MFPC | MFPR); MFP is used when the AP has MFPC and a
+  BIP suite (`wpas_set_mgmt_group_cipher`: BIP-CMAC-128 when omitted, or
+  BIP-CMAC-256 / BIP-GMAC-128 / BIP-GMAC-256, all of which ath11k leaves
+  to software and `narf_crypto::bip` verifies), refused when the AP or SAE
+  require it and it is impossible (`step::CONNECT_UNSUPPORTED` detail 4).
+  Our RSNE: `rsn_supp_capab` (16 PTKSA replay counters when the BSS has a
+  WMM element, MFPC / MFPR) + PMKID count 0 + the negotiated BIP when MFP;
+  the IGTK length is that suite's (16 / 32). The
   4-way runs on `narf_wireless::eapol::Supplicant::rx_eapol` (AKM-aware
   PTK / MIC / descriptor version, RSNE / RSNXE checks with reason 17), then
   PTK, GTK (WMI) and IGTK (software). `sta->mfp` → `WMI_PEER_PMF` in

@@ -52,6 +52,8 @@ struct Auth {
     m2_ok: bool,
     m4_ok: bool,
     g2_ok: bool,
+    /// An IGTK KDE in an RSN 3/4 (key 4, IPN 1).
+    igtk: Option<Vec<u8>>,
 }
 
 static AUTH: IrqSafeSpinLock<Option<Auth>> = IrqSafeSpinLock::new(None);
@@ -193,6 +195,12 @@ fn authenticator(w: &mut World, f: &[u8]) {
             kd.extend_from_slice(&[0xDD, (6 + a.gtk.len()) as u8, 0x00, 0x0F, 0xAC, 0x01]);
             kd.extend_from_slice(&[GTK_IDX, 0x00]);
             kd.extend_from_slice(&a.gtk);
+            if let Some(igtk) = a.igtk.as_ref() {
+                // IGTK KDE: dd len 00-0F-AC:9 | Key ID 4 (LE) | IPN | IGTK.
+                kd.extend_from_slice(&[0xDD, (12 + igtk.len()) as u8, 0x00, 0x0F, 0xAC, 0x09]);
+                kd.extend_from_slice(&[4, 0, 1, 0, 0, 0, 0, 0]);
+                kd.extend_from_slice(igtk);
+            }
             ap_pdu(
                 a.proto,
                 0x13C8 | ver,
@@ -353,6 +361,7 @@ fn smoke_ath11k_sec_mixed_mode_tkip_group() -> TestResult {
             m2_ok: false,
             m4_ok: false,
             g2_ok: false,
+            igtk: None,
         };
         let (mut m, w) = scanned_with(&sec, auth);
         ensure!(block(m.connect(&wpa2_req())).is_ok(), "mixed-mode connect");
@@ -415,6 +424,7 @@ fn smoke_ath11k_sec_256_bit_ciphers() -> TestResult {
                 m2_ok: false,
                 m4_ok: false,
                 g2_ok: false,
+                igtk: None,
             };
             let (mut m, w) = scanned_with(&ap_rsne, auth);
             ensure!(block(m.connect(&wpa2_req())).is_ok(), "connect");
@@ -457,6 +467,7 @@ fn smoke_ath11k_sec_tkip_pairwise_legacy() -> TestResult {
             m2_ok: false,
             m4_ok: false,
             g2_ok: false,
+            igtk: None,
         };
         let (mut m, w) = scanned_with(&ap_rsne, auth);
         ensure!(block(m.connect(&wpa2_req())).is_ok(), "TKIP connect");
@@ -512,6 +523,7 @@ fn smoke_ath11k_sec_wpa1_tkip() -> TestResult {
             m2_ok: false,
             m4_ok: false,
             g2_ok: false,
+            igtk: None,
         };
         let (mut m, w) = scanned_with(&ap_wpa, auth);
         ensure!(block(m.connect(&wpa2_req())).is_ok(), "WPA1 connect");
@@ -576,6 +588,7 @@ fn smoke_ath11k_sec_handshake_negatives() -> TestResult {
             m2_ok: false,
             m4_ok: false,
             g2_ok: false,
+            igtk: None,
         };
         // Downgrade: RSNE in 3/4, none in the Beacon.
         let mut down = ap_wpa.clone();
@@ -740,3 +753,106 @@ kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_sec_select_rsn_suites
 );
+
+/// RSNE with PMF fields: [`rsne`] + PMKID count 0 + group management
+/// cipher 00-0F-AC:`gmc`.
+fn rsne_pmf(g: u8, p: u8, caps: u16, gmc: u8) -> Vec<u8> {
+    let mut e = rsne(g, &[p], &[2], caps);
+    e.extend_from_slice(&[0x00, 0x00, 0x00, 0x0F, 0xAC, gmc]);
+    e[1] += 6;
+    e
+}
+
+/// A group-addressed Deauthentication from the AP protected with `cipher`
+/// under `igtk` (key 4); `bad` flips a MIC bit.
+fn bip_deauth(cipher: narf_crypto::bip::Cipher, igtk: &[u8], ipn: u64, bad: bool) -> Vec<u8> {
+    let hdr = frame::mgmt_hdr(frame::stype::DEAUTH, &[0xFF; 6], &BSSID, &BSSID);
+    let mut body = vec![3, 0];
+    let mut tx = ipn - 1;
+    narf_crypto::bip::protect_mmie(cipher, igtk, 4, &mut tx, &hdr, &mut body).unwrap();
+    if bad {
+        let n = body.len();
+        body[n - 1] ^= 1;
+    }
+    let mut f = hdr;
+    f.extend_from_slice(&body);
+    f
+}
+
+/// SEC-3, PMF beyond BIP-CMAC-128: wpas_set_mgmt_group_cipher takes the
+/// AP's BIP-GMAC-256 (ath11k advertises all four BIP suites and leaves
+/// them to software, `ath11k_mac_op_set_key` returns 1); our RSNE names
+/// it, the 32-octet IGTK from 3/4 verifies a group-addressed
+/// Deauthentication (accepted → link loss), and a bad MIC or a CMAC-128
+/// MMIE is dropped. A 16-octet IGTK KDE under GMAC-256 fails the 4-way
+/// ("Invalid IGTK KDE length", EAPOL_GTK detail 5).
+fn smoke_ath11k_sec_pmf_bip_gmac256() -> TestResult {
+    use narf_crypto::bip::Cipher as Bip;
+    run(|| {
+        let ap_rsne = rsne_pmf(4, 4, 0x0080, 12);
+        let igtk = vec![0x9E; 32];
+        let base = Auth {
+            proto: Proto::Rsn,
+            pairwise: Cipher::Ccmp,
+            group: Cipher::Ccmp,
+            m3_ies: ap_rsne.clone(),
+            sta_ie: rsne_pmf(4, 4, 0x008C, 12),
+            gtk: GTK.to_vec(),
+            bad_m3_mic: false,
+            ptk: None,
+            m2_ok: false,
+            m4_ok: false,
+            g2_ok: false,
+            igtk: Some(igtk.clone()),
+        };
+        let (mut m, w) = scanned_with(&ap_rsne, base.clone());
+        ensure!(block(m.connect(&wpa2_req())).is_ok(), "PMF connect");
+        ensure!(
+            auth_state().m2_ok,
+            "M2 carries our RSNE naming BIP-GMAC-256"
+        );
+        let l = m.link().ok_or("link")?;
+        ensure!(
+            l.sta.mfp
+                && l.rsn
+                    .as_ref()
+                    .is_some_and(|p| p.mgmt_group == Some(Bip::Gmac256)),
+            "MFP with BIP-GMAC-256"
+        );
+        for f in [
+            bip_deauth(Bip::Gmac256, &igtk, 2, true),
+            bip_deauth(Bip::Cmac128, &igtk[..16], 3, false),
+        ] {
+            w.lock()
+                .events
+                .push_back(super::mgmt_rx_event(6, 60, 2437, 0, &f));
+            ensure!(block(m.poll()).is_none(), "bad / wrong-suite MMIE dropped");
+        }
+        w.lock().events.push_back(super::mgmt_rx_event(
+            6,
+            60,
+            2437,
+            0,
+            &bip_deauth(Bip::Gmac256, &igtk, 4, false),
+        ));
+        ensure!(
+            matches!(block(m.poll()), Some(LinkLoss::Deauth { reason: 3, .. })),
+            "BIP-GMAC-256 protected deauth accepted"
+        );
+        // A 16-octet IGTK where GMAC-256 needs 32.
+        let (mut m, _w) = scanned_with(
+            &ap_rsne,
+            Auth {
+                igtk: Some(vec![0x9E; 16]),
+                ..base
+            },
+        );
+        let (r, err, detail) = latched(|| block(m.connect(&wpa2_req())));
+        ensure!(
+            r.is_err() && err == step::EAPOL_GTK && detail == 5,
+            "IGTK KDE length"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_sec_pmf_bip_gmac256);

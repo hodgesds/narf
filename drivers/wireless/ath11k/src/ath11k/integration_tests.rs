@@ -5247,13 +5247,30 @@ fn smoke_ath11k_pmf_rsn_selection() -> TestResult {
             sec::select_rsn(&parse(&bad), 0x0411, &psk) == Err(refuse::PMF),
             "MFPR without MFPC"
         );
-        // A BIP-GMAC-256 AP that requires PMF: no common BIP.
+        // A BIP-GMAC-256 AP that requires PMF: wpas_set_mgmt_group_cipher
+        // takes it (ath11k advertises all four BIP suites and does them in
+        // software; this case was refused while NARF had CMAC-128 only).
         let mut gmac = AP_RSNE_PMF;
         gmac[24] = 0xCC;
         gmac[31] = 0x0C;
+        let (g, _) = sec::select_rsn(&parse(&gmac), 0x0411, &psk)
+            .unwrap()
+            .unwrap();
         ensure!(
-            sec::select_rsn(&parse(&gmac), 0x0411, &psk) == Err(refuse::PMF),
-            "no BIP-CMAC-128"
+            g.mfp && g.mgmt_group == Some(narf_crypto::bip::Cipher::Gmac256),
+            "BIP-GMAC-256 negotiated"
+        );
+        ensure!(
+            sec::sta_rsn_ie(&g, true).ends_with(&[0x00, 0x0F, 0xAC, 0x0C]),
+            "our RSNE names BIP-GMAC-256"
+        );
+        // A group management suite that is no BIP (00-0F-AC:5, WEP-104)
+        // with PMF required: no common BIP.
+        let mut wep = gmac;
+        wep[31] = 0x05;
+        ensure!(
+            sec::select_rsn(&parse(&wep), 0x0411, &psk) == Err(refuse::PMF),
+            "no usable BIP"
         );
         // SAE asked of a PSK-only AP.
         ensure!(
