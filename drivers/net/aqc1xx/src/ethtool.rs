@@ -6,11 +6,16 @@
 //! `aq_ndev_set_features`, `aq_ndo_vlan_rx_{add,kill}_vid`).
 //!
 //! Each Linux op keeps its name as a function over the NIC; the
-//! `NicControl` impl at the bottom is the dispatcher. NARF's codec
-//! commits most set commands (SSET / SLINKSETTINGS, SWOL, SRINGPARAM,
-//! SPAUSEPARAM, SEEE, SRXFH / SRSSH) as one `set_settings(Settings)`;
-//! [`AqNetIf::set_settings`] compares against the current settings and
-//! runs the Linux op of the part that changed.
+//! `NicControl` impl at the bottom is the dispatcher. Every set member
+//! of `aq_ethtool_ops` has its own `NicControl` op (`set_link_ksettings`,
+//! `set_wol`, `set_ringparam`, `set_pauseparam`, `set_eee`, `set_rxfh`),
+//! which the codec calls on every request after the ethtool core's
+//! checks, so a repeated set re-runs the firmware call as in Linux; the
+//! gets the core reads for SWOL / SRINGPARAM (`aq_ethtool_get_wol`,
+//! `aq_get_ringparam`, `aq_ethtool_get_pauseparam`) are their own ops
+//! too, so they do not run the firmware EEE read of `settings()`.
+//! Atlantic has no `get_channels` / `set_channels`, so the
+//! whole-settings `set_settings` is -EOPNOTSUPP.
 //!
 //! Locking: Linux's `fwreq_mutex` / rtnl are the NIC lock here
 //! ([`AqNic::lock`]); `aq_ndev_close` / `aq_ndev_open` (Linux
@@ -23,9 +28,11 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::os::{narf_bus, narf_net};
 use narf_net::nic::{
-    Coalesce, EeeStatus, FlowRule, HwTstampConfig, LinkKsettings, LinkSettings, ModuleInfo, Mqprio,
-    NicControl, Pause, PhysIdState, RingBounds, RxnfcCaps, Settings, SettingsBounds, Statistic,
+    Coalesce, EeeStatus, FlowRule, HwTstampConfig, KeeeSet, LinkKsettings, LinkKsettingsSet,
+    LinkSettings, ModuleInfo, Mqprio, NicControl, Pause, PhysIdState, RingBounds, RingParam,
+    RingParamInfo, RxfhSet, RxnfcCaps, Settings, SettingsBounds, Statistic, WolInfo,
 };
 
 use crate::hw::{
@@ -37,12 +44,10 @@ use crate::hw::{
     AQ_NIC_RATE_100M, AQ_NIC_RATE_100M_HALF, AQ_NIC_RATE_10G, AQ_NIC_RATE_10M,
     AQ_NIC_RATE_10M_HALF, AQ_NIC_RATE_1G, AQ_NIC_RATE_1G_HALF, AQ_NIC_RATE_2G5, AQ_NIC_RATE_5G,
     AQ_NIC_RATE_EEE_100M, AQ_NIC_RATE_EEE_10G, AQ_NIC_RATE_EEE_1G, AQ_NIC_RATE_EEE_MSK,
-    AQ_NIC_WOL_MODES, AQ_RX_MAX_RXNFC_LOC, ATL_HW_CHIP_ANTIGUA,
+    AQ_NIC_WOL_MODES, ATL_HW_CHIP_ANTIGUA,
 };
 use crate::netdev::AqNetIf;
-use crate::nic::{
-    link_mode, AqDuplex, AqLinkKsettings, AqNic, AqNicInner, AqPort, NARF_RING_SIZE_MAX,
-};
+use crate::nic::{link_mode, AqDuplex, AqLinkKsettings, AqNic, AqNicInner, AqPort};
 use crate::ring::AtlRingType;
 
 type R<T> = narf_net::nic::Result<T>;
@@ -358,12 +363,22 @@ const KSETTINGS_TO_ETHTOOL: [(u64, u32); 14] = [
     (link_mode::FIBRE, narf_net::nic::ETHTOOL_LINK_MODE_FIBRE),
 ];
 
-/// `ethtool_link_ksettings_add_link_mode` for a `link_mode::*` mask.
-pub fn ksettings_to_ethtool(msk: u64) -> u64 {
+/// `ethtool_link_ksettings_add_link_mode` for a `link_mode::*` mask
+/// (a `__ETHTOOL_LINK_MODE_MASK_NBITS` bitmap).
+pub fn ksettings_to_ethtool(msk: u64) -> u128 {
     KSETTINGS_TO_ETHTOOL
         .iter()
         .filter(|(m, _)| msk & m != 0)
-        .fold(0, |a, (_, b)| a | (1u64 << b))
+        .fold(0, |a, (_, b)| a | (1u128 << b))
+}
+
+/// `ETHTOOL_LINK_MODE_*` bits → `link_mode::*` (bits with no Atlantic
+/// mode drop; `aq_nic_set_link_ksettings` never reads the masks).
+pub fn ksettings_from_ethtool(bits: u128) -> u64 {
+    KSETTINGS_TO_ETHTOOL
+        .iter()
+        .filter(|(_, b)| bits & (1u128 << b) != 0)
+        .fold(0, |a, (m, _)| a | m)
 }
 
 /// `eee_mask_to_ethtool_mask`: only 10G, 1G and 100M EEE map.
@@ -409,20 +424,26 @@ pub fn aq_ethtool_get_link_ksettings(nic: &AqNic) -> LinkKsettings {
     }
 }
 
-/// `aq_ethtool_set_link_ksettings` → `aq_nic_set_link_ksettings`.
-pub fn aq_ethtool_set_link_ksettings(nic: &AqNic, link: &LinkSettings) -> AqResult {
+/// `aq_ethtool_set_link_ksettings` → `aq_nic_set_link_ksettings`, which
+/// reads `cmd->base.duplex == DUPLEX_FULL`, `cmd->base.autoneg ==
+/// AUTONEG_ENABLE` and `cmd->base.speed` (the masks are not used).
+pub fn aq_ethtool_set_link_ksettings(nic: &AqNic, ks: &LinkKsettingsSet) -> AqResult {
     let cmd = AqLinkKsettings {
-        port: AqPort::Tp,
-        duplex: if link.full_duplex {
-            AqDuplex::Full
+        port: if ks.port == narf_net::nic::PORT_FIBRE {
+            AqPort::Fibre
         } else {
-            AqDuplex::Half
+            AqPort::Tp
         },
-        autoneg: link.autoneg,
-        speed: link.speed_mbps,
-        supported: 0,
-        advertising: 0,
-        lp_advertising: 0,
+        duplex: match ks.duplex {
+            narf_net::nic::DUPLEX_FULL => AqDuplex::Full,
+            narf_net::nic::DUPLEX_HALF => AqDuplex::Half,
+            _ => AqDuplex::Unknown,
+        },
+        autoneg: ks.autoneg == narf_net::nic::AUTONEG_ENABLE,
+        speed: ks.speed,
+        supported: ksettings_from_ethtool(ks.supported),
+        advertising: ksettings_from_ethtool(ks.advertising),
+        lp_advertising: ksettings_from_ethtool(ks.lp_advertising),
     };
     nic.lock().aq_nic_set_link_ksettings(&cmd)
 }
@@ -521,9 +542,34 @@ pub fn aq_ethtool_set_pauseparam(nic: &mut AqNicInner, pause: &Pause) -> AqResul
     fw.set_flow_control(&mut nic.hw)
 }
 
+/// `aq_ethtool_get_wol`: `supported` = `AQ_NIC_WOL_MODES`, `wolopts` =
+/// `cfg->wol` (no SecureOn password).
+pub fn aq_ethtool_get_wol(nic: &AqNicInner) -> WolInfo {
+    WolInfo {
+        supported: AQ_NIC_WOL_MODES,
+        wolopts: nic.aq_nic_get_cfg().wol,
+        sopass: [0; 6],
+    }
+}
+
+/// `aq_get_ringparam`: the configured descriptor counts and the caps
+/// maxima (no mini / jumbo rings).
+pub fn aq_get_ringparam(nic: &AqNicInner) -> RingParamInfo {
+    let cfg = nic.aq_nic_get_cfg();
+    let caps = nic.hw.caps();
+    RingParamInfo {
+        rx_max_pending: caps.rxds_max,
+        tx_max_pending: caps.txds_max,
+        rx_pending: cfg.rxds,
+        tx_pending: cfg.txds,
+        ..RingParamInfo::default()
+    }
+}
+
 /// `aq_ethtool_set_wol`: `-EOPNOTSUPP` outside `AQ_NIC_WOL_MODES`,
-/// else the new `cfg.wol` (consumed by `aq_nic_set_power`). NARF has
-/// no `device_set_wakeup_enable`.
+/// else the new `cfg.wol` (consumed by `aq_nic_set_power`). The
+/// caller then runs `device_set_wakeup_enable` (`pci.rs`), which
+/// `aq_pci_shutdown`'s `pci_wake_from_d3` reads.
 pub fn aq_ethtool_set_wol(nic: &mut AqNicInner, wolopts: u32) -> AqResult {
     if wolopts & !AQ_NIC_WOL_MODES != 0 {
         return Err(NicError::NotSupported);
@@ -537,10 +583,13 @@ const fn align(x: u32, a: u32) -> u32 {
     x.div_ceil(a) * a
 }
 
-/// `aq_set_ringparam`: close a running device, clamp both ring sizes
-/// to the caps and round up to the descriptor multiple, reallocate the
-/// vectors, reopen.
-pub fn aq_set_ringparam(nic: &Arc<AqNic>, rx_pending: u32, tx_pending: u32) -> AqResult {
+/// `aq_set_ringparam`: `-EOPNOTSUPP` for mini / jumbo rings; close a
+/// running device, clamp both ring sizes to the caps and round up to
+/// the descriptor multiple, reallocate the vectors, reopen.
+pub fn aq_set_ringparam(nic: &Arc<AqNic>, ring: &RingParam) -> AqResult {
+    if ring.rx_mini_pending != 0 || ring.rx_jumbo_pending != 0 {
+        return Err(NicError::NotSupported);
+    }
     let ndev_running = crate::netdev::netif_running(nic);
     if ndev_running {
         let _ = crate::netdev::aq_ndev_close(nic);
@@ -549,10 +598,10 @@ pub fn aq_set_ringparam(nic: &Arc<AqNic>, rx_pending: u32, tx_pending: u32) -> A
         let mut g = nic.lock();
         let caps = g.hw.caps();
         let cfg = &mut g.hw.cfg;
-        cfg.rxds = rx_pending.max(caps.rxds_min);
+        cfg.rxds = ring.rx_pending.max(caps.rxds_min);
         cfg.rxds = cfg.rxds.min(caps.rxds_max);
         cfg.rxds = align(cfg.rxds, AQ_HW_RXD_MULTIPLE);
-        cfg.txds = tx_pending.max(caps.txds_min);
+        cfg.txds = ring.tx_pending.max(caps.txds_min);
         cfg.txds = cfg.txds.min(caps.txds_max);
         cfg.txds = align(cfg.txds, AQ_HW_TXD_MULTIPLE);
         g.aq_nic_realloc_vectors()?;
@@ -574,22 +623,24 @@ pub fn aq_rss_key_bytes(nic: &AqNicInner) -> Vec<u8> {
         .collect()
 }
 
-/// `aq_ethtool_set_rss`: copy `indirection_table_size` entries of the
-/// new table, then (with a key) the key + `hw_rss_hash_set`, then
-/// `hw_rss_set`.
-pub fn aq_ethtool_set_rss(
-    nic: &mut AqNicInner,
-    indir: Option<&[u8]>,
-    key: Option<&[u8]>,
-) -> AqResult {
+/// `aq_ethtool_set_rss`: `-EOPNOTSUPP` for a hash function other than
+/// Toeplitz; copy `indirection_table_size` entries of the new table
+/// (the `u8` table takes the low byte), then (with a key) the key +
+/// `hw_rss_hash_set`, then `hw_rss_set`.
+pub fn aq_ethtool_set_rss(nic: &mut AqNicInner, rxfh: &RxfhSet<'_>) -> AqResult {
     let rss_entries = usize::from(nic.hw.cfg.aq_rss.indirection_table_size);
-    if let Some(indir) = indir {
+    if rxfh.hfunc != narf_net::nic::ETH_RSS_HASH_NO_CHANGE
+        && rxfh.hfunc != narf_net::nic::ETH_RSS_HASH_TOP
+    {
+        return Err(NicError::NotSupported);
+    }
+    if let Some(indir) = rxfh.indir {
         for (i, q) in indir.iter().enumerate().take(rss_entries) {
-            nic.hw.cfg.aq_rss.indirection_table[i] = *q;
+            nic.hw.cfg.aq_rss.indirection_table[i] = *q as u8;
         }
     }
     let ops = nic.aq_hw_ops;
-    if let Some(key) = key {
+    if let Some(key) = rxfh.key {
         for (w, k) in nic
             .hw
             .cfg
@@ -670,7 +721,10 @@ pub fn aq_ethtool_set_priv_flags(nic: &Arc<AqNic>, flags: u32) -> AqResult {
             return Err(NicError::NotSupported);
         }
         if ((flags | priv_flags) & AQ_HW_LOOPBACK_MASK).count_ones() > 1 {
-            // "Can't enable more than one loopback simultaneously".
+            narf_net::netdev_info!(
+                nic.ifname(),
+                "Can't enable more than one loopback simultaneously"
+            );
             return Err(NicError::Invalid);
         }
         g.hw.cfg.priv_flags = flags;
@@ -946,10 +1000,10 @@ pub fn aq_ethtool_init(nic: &Arc<AqNic>) {
 
 /// `aq_ndev_hwtstamp_get`: `-EOPNOTSUPP` without PTP.
 pub fn aq_ndev_hwtstamp_get(nic: &AqNicInner) -> R<HwTstampConfig> {
-    if nic.aq_ptp.is_none() {
+    let Some(ptp) = nic.aq_ptp.as_deref() else {
         return Err(95);
-    }
-    Ok(crate::ptp::aq_ptp_hwtstamp_config_get(nic))
+    };
+    Ok(crate::ptp::aq_ptp_hwtstamp_config_get(ptp))
 }
 
 /// `aq_ndev_hwtstamp_set`: `-EOPNOTSUPP` without PTP, TX OFF / ON only
@@ -979,12 +1033,7 @@ pub fn aq_ndev_hwtstamp_set(nic: &mut AqNicInner, mut config: HwTstampConfig) ->
         n::HWTSTAMP_FILTER_PTP_V2_EVENT | n::HWTSTAMP_FILTER_NONE => {}
         _ => return Err(34),
     }
-    crate::ptp::aq_ptp_hwtstamp_config_set(
-        nic,
-        config.tx_type == n::HWTSTAMP_TX_ON,
-        config.rx_filter,
-    )
-    .map_err(errno)?;
+    crate::ptp::aq_ptp_hwtstamp_config_set(nic, &config).map_err(errno)?;
     Ok(config)
 }
 
@@ -992,21 +1041,27 @@ pub fn aq_ndev_hwtstamp_set(nic: &mut AqNicInner, mut config: HwTstampConfig) ->
 /// TCs, a power of two, and a min rate only on Antigua
 /// (`-EOPNOTSUPP` each).
 pub fn aq_validate_mqprio_opt(nic: &AqNicInner, mqprio: &Mqprio, num_tc: u32) -> AqResult {
+    match aq_mqprio_opt_error(nic, mqprio, num_tc) {
+        Some(_) => Err(NicError::NotSupported),
+        None => Ok(()),
+    }
+}
+
+/// The `netdev_err` text of the first `aq_validate_mqprio_opt` check
+/// that fails, `None` when the request is valid.
+fn aq_mqprio_opt_error(nic: &AqNicInner, mqprio: &Mqprio, num_tc: u32) -> Option<&'static str> {
     let has_min_rate = mqprio.flags & narf_net::nic::TC_MQPRIO_F_MIN_RATE != 0;
     let tcs_max = u32::from(nic.hw.caps().tcs_max).min(AQ_CFG_TCS_MAX);
     if num_tc > tcs_max {
-        // "Too many TCs requested".
-        return Err(NicError::NotSupported);
+        return Some("Too many TCs requested");
     }
     if num_tc != 0 && !num_tc.is_power_of_two() {
-        // "TC count should be power of 2".
-        return Err(NicError::NotSupported);
+        return Some("TC count should be power of 2");
     }
     if has_min_rate && !nic.hw.is_chip_feature(ATL_HW_CHIP_ANTIGUA) {
-        // "Min tx rate is not supported".
-        return Err(NicError::NotSupported);
+        return Some("Min tx rate is not supported");
     }
-    Ok(())
+    None
 }
 
 /// `aq_ndo_setup_tc(TC_SETUP_QDISC_MQPRIO)`: validate, set the per-TC
@@ -1021,7 +1076,10 @@ pub fn aq_ndo_setup_tc_mqprio(nic: &Arc<AqNic>, mqprio: &mut Mqprio) -> AqResult
     let num_tc = u32::from(mqprio.num_tc);
     {
         let mut g = nic.lock();
-        aq_validate_mqprio_opt(&g, mqprio, num_tc)?;
+        if let Some(msg) = aq_mqprio_opt_error(&g, mqprio, num_tc) {
+            narf_net::netdev_err!(nic.ifname(), "{}", msg);
+            return Err(NicError::NotSupported);
+        }
         for i in 0..num_tc {
             if has_max_rate {
                 let max_rate = mqprio.max_rate[i as usize] / u64::from(AQ_MBPS_DIVISOR);
@@ -1094,16 +1152,6 @@ impl AqNetIf {
     }
 }
 
-/// Whether an SSET / SLINKSETTINGS asked for a different link: the
-/// autoneg switch or the advertised modes, or — on a forced link —
-/// the speed / duplex (Linux ignores them under autoneg).
-fn link_changed(old: &LinkSettings, new: &LinkSettings) -> bool {
-    old.autoneg != new.autoneg
-        || old.advertised != new.advertised
-        || (!new.autoneg
-            && (old.speed_mbps != new.speed_mbps || old.full_duplex != new.full_duplex))
-}
-
 /// `aq_ethtool_ops`.
 impl NicControl for AqNetIf {
     /// `get_link_ksettings` / `get_wolinfo` / `get_ringparam` /
@@ -1112,37 +1160,64 @@ impl NicControl for AqNetIf {
         Ok(self.aq_settings())
     }
 
-    /// The set half: the part that changed goes to its Linux op
-    /// (`aq_ethtool_set_link_ksettings`, `aq_ethtool_set_pauseparam`,
-    /// `aq_set_ringparam`, `aq_ethtool_set_wol`, `aq_ethtool_set_eee`,
-    /// `aq_ethtool_set_rss`). Atlantic has no `set_channels`.
-    fn set_settings(&self, s: Settings) -> R<()> {
-        let old = self.aq_settings();
-        if s.channels != old.channels {
-            return Err(95);
-        }
-        if link_changed(&old.link, &s.link) {
-            aq_ethtool_set_link_ksettings(&self.nic, &s.link).map_err(errno)?;
-        }
-        if s.pause != old.pause {
-            aq_ethtool_set_pauseparam(&mut self.nic.lock(), &s.pause).map_err(errno)?;
-        }
-        if s.rx_entries != old.rx_entries || s.tx_entries != old.tx_entries {
-            aq_set_ringparam(&self.nic, s.rx_entries, s.tx_entries).map_err(errno)?;
-        }
-        if s.wake != old.wake {
-            aq_ethtool_set_wol(&mut self.nic.lock(), s.wake).map_err(errno)?;
-        }
-        if s.eee != old.eee {
-            aq_ethtool_set_eee(&mut self.nic.lock(), s.eee).map_err(errno)?;
-        }
-        if s.rss != old.rss {
-            let indir =
-                (s.rss.indirection != old.rss.indirection).then_some(&s.rss.indirection[..]);
-            let key = (s.rss.key != old.rss.key).then_some(&s.rss.key[..]);
-            aq_ethtool_set_rss(&mut self.nic.lock(), indir, key).map_err(errno)?;
-        }
+    /// No whole-settings commit: each `aq_ethtool_ops` set member is its
+    /// own op below. Atlantic has no `get_channels` / `set_channels`: the
+    /// trait defaults refuse both (no `other_channels` bound), so
+    /// GCHANNELS / SCHANNELS are -EOPNOTSUPP as in Linux.
+    fn set_settings(&self, _: Settings) -> R<()> {
+        Err(95)
+    }
+
+    /// `aq_ethtool_get_wol` (GWOL and SWOL's current value, without the
+    /// rest of `settings()`).
+    fn wol(&self) -> R<WolInfo> {
+        Ok(aq_ethtool_get_wol(&self.nic.lock()))
+    }
+
+    /// `aq_get_ringparam` (GRINGPARAM and SRINGPARAM's maxima).
+    fn ringparam(&self) -> R<RingParamInfo> {
+        Ok(aq_get_ringparam(&self.nic.lock()))
+    }
+
+    /// `aq_ethtool_get_pauseparam`.
+    fn pauseparam(&self) -> R<Pause> {
+        Ok(aq_ethtool_get_pauseparam(&self.nic.lock()))
+    }
+
+    /// `aq_ethtool_set_link_ksettings`.
+    fn set_link_ksettings(&self, ks: &LinkKsettingsSet) -> R<()> {
+        aq_ethtool_set_link_ksettings(&self.nic, ks).map_err(errno)
+    }
+
+    /// `aq_ethtool_set_wol`: `cfg->wol`, then return
+    /// `device_set_wakeup_enable(&pdev->dev, !!cfg->wol)` (the PCI
+    /// function, outside the NIC lock): -EINVAL for a function that
+    /// cannot wake, -EEXIST for a second enable, with `cfg->wol` already
+    /// stored, as in Linux.
+    fn set_wol(&self, wol: WolInfo) -> R<()> {
+        aq_ethtool_set_wol(&mut self.nic.lock(), wol.wolopts).map_err(errno)?;
+        crate::pci::device_set_wakeup_enable(&self.nic, wol.wolopts != 0).map_err(errno)?;
         Ok(())
+    }
+
+    /// `aq_set_ringparam`.
+    fn set_ringparam(&self, ring: RingParam) -> R<()> {
+        aq_set_ringparam(&self.nic, &ring).map_err(errno)
+    }
+
+    /// `aq_ethtool_set_pauseparam`.
+    fn set_pauseparam(&self, pause: Pause) -> R<()> {
+        aq_ethtool_set_pauseparam(&mut self.nic.lock(), &pause).map_err(errno)
+    }
+
+    /// `aq_ethtool_set_eee` (only `eee_enabled` is read).
+    fn set_eee(&self, eee: KeeeSet) -> R<()> {
+        aq_ethtool_set_eee(&mut self.nic.lock(), eee.eee_enabled).map_err(errno)
+    }
+
+    /// `aq_ethtool_set_rss`.
+    fn set_rxfh(&self, rxfh: &RxfhSet<'_>) -> R<()> {
+        aq_ethtool_set_rss(&mut self.nic.lock(), rxfh).map_err(errno)
     }
 
     /// `get_eee`.
@@ -1177,9 +1252,10 @@ impl NicControl for AqNetIf {
         Ok(self.nic.lock().aq_nic_get_regs_count() * 4)
     }
 
-    /// `aq_ethtool_get_regs` leaves `regs->version` as the caller's (0).
+    /// `aq_ethtool_get_regs` → `aq_nic_get_regs`: `regs->version = 1`
+    /// (every Atlantic `aq_hw_ops` has `hw_get_regs`).
     fn registers_version(&self) -> u32 {
-        0
+        1
     }
 
     /// `aq_get_msg_level`.
@@ -1270,12 +1346,12 @@ impl NicControl for AqNetIf {
             max_queues: caps.vecs as u16,
             rx_ring: RingBounds {
                 min: caps.rxds_min,
-                max: caps.rxds_max.min(NARF_RING_SIZE_MAX),
+                max: caps.rxds_max,
                 multiple: AQ_HW_RXD_MULTIPLE,
             },
             tx_ring: RingBounds {
                 min: caps.txds_min,
-                max: caps.txds_max.min(NARF_RING_SIZE_MAX),
+                max: caps.txds_max,
                 multiple: AQ_HW_TXD_MULTIPLE,
             },
             coalesce_max: AQ_CFG_INTERRUPT_MODERATION_USEC_MAX,
@@ -1366,20 +1442,16 @@ impl NicControl for AqNetIf {
     /// `ETHTOOL_GRXCLSRLALL` + `GRXCLSRULE` for every location.
     fn flow_rules(&self) -> R<Vec<FlowRule>> {
         let g = self.nic.lock();
-        let locs = crate::filters::aq_get_rxnfc_all_rules(&g).map_err(errno)?;
+        let locs = crate::filters::aq_get_rxnfc_all_rules(&g, u32::MAX).map_err(errno)?;
         locs.into_iter()
             .map(|l| crate::filters::aq_get_rxnfc_rule(&g, l).map_err(errno))
             .collect()
     }
 
-    /// Locations `0..=AQ_RX_MAX_RXNFC_LOC`, the lossless decoder (the
+    /// `filters::AQ_RXNFC_CAPS`: locations `0..=AQ_RX_MAX_RXNFC_LOC`, the lossless decoder (the
     /// driver's `aq_check_rule` validates), Linux's `data` semantics.
     fn rxnfc_caps(&self) -> RxnfcCaps {
-        RxnfcCaps {
-            max_rules: (AQ_RX_MAX_RXNFC_LOC + 1) as u16,
-            extended: true,
-            table_size_in_data: false,
-        }
+        crate::filters::AQ_RXNFC_CAPS
     }
 
     /// `aq_get_rxnfc_rule`.
@@ -1400,7 +1472,8 @@ impl NicControl for AqNetIf {
     /// `aq_ndev_fix_features` over the `NETIF_F_*` bits it knows;
     /// others pass through.
     fn fix_features(&self, features: u64) -> u64 {
-        let fixed = crate::netdev::aq_ndev_fix_features(aq_features_from_netif(features));
+        let fixed =
+            crate::netdev::aq_ndev_fix_features(&self.nic, aq_features_from_netif(features));
         (features & !netif_mapped_mask()) | netif_features_from_aq(fixed)
     }
 
@@ -1421,129 +1494,19 @@ impl NicControl for AqNetIf {
     }
 
     /// `aq_ndo_vlan_rx_add_vid`.
-    fn vlan_rx_add_vid(&self, _proto: u16, vid: u16) -> R<()> {
-        crate::netdev::aq_ndo_vlan_rx_add_vid(&self.nic, vid).map_err(errno)
+    fn vlan_rx_add_vid(&self, proto: u16, vid: u16) -> R<()> {
+        crate::filters::aq_ndo_vlan_rx_add_vid(&mut self.nic.lock(), proto, vid).map_err(errno)
     }
 
     /// `aq_ndo_vlan_rx_kill_vid`.
-    fn vlan_rx_kill_vid(&self, _proto: u16, vid: u16) -> R<()> {
-        crate::netdev::aq_ndo_vlan_rx_kill_vid(&self.nic, vid).map_err(errno)
+    fn vlan_rx_kill_vid(&self, proto: u16, vid: u16) -> R<()> {
+        crate::filters::aq_ndo_vlan_rx_kill_vid(&mut self.nic.lock(), proto, vid).map_err(errno)
     }
 
-    // ── lane ptp: get_ts_info + the ndo_hwtstamp_{get,set} hooks ────
-    fn timestamp_info(&self) -> (u32, u32, u32) {
-        let i = aq_ethtool_get_ts_info(&self.nic);
-        (i.so_timestamping, i.tx_types, i.rx_filters)
-    }
-    fn clock_index(&self) -> i32 {
-        aq_ethtool_get_ts_info(&self.nic).phc_index
-    }
-    fn hwtstamp_get(&self) -> narf_net::nic::Result<narf_net::nic::HwTstampConfig> {
-        crate::netdev::aq_ndev_hwtstamp_get(&self.nic).map_err(crate::hw::NicError::errno)
-    }
-    fn hwtstamp_set(
-        &self,
-        c: narf_net::nic::HwTstampConfig,
-    ) -> narf_net::nic::Result<narf_net::nic::HwTstampConfig> {
-        crate::netdev::aq_ndev_hwtstamp_set(&self.nic, c).map_err(crate::hw::NicError::errno)
-    }
-}
-
-/// `struct kernel_ethtool_ts_info` (the fields Atlantic fills).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct AqTsInfo {
-    pub so_timestamping: u32,
-    pub phc_index: i32,
-    pub tx_types: u32,
-    pub rx_filters: u32,
-}
-
-// `SOF_TIMESTAMPING_*` (uapi `linux/net_tstamp.h`).
-const SOF_TIMESTAMPING_TX_HARDWARE: u32 = 1 << 0;
-const SOF_TIMESTAMPING_TX_SOFTWARE: u32 = 1 << 1;
-const SOF_TIMESTAMPING_RX_HARDWARE: u32 = 1 << 2;
-const SOF_TIMESTAMPING_RX_SOFTWARE: u32 = 1 << 3;
-const SOF_TIMESTAMPING_SOFTWARE: u32 = 1 << 4;
-const SOF_TIMESTAMPING_RAW_HARDWARE: u32 = 1 << 6;
-
-/// `aq_ethtool_get_ts_info` (lane ptp): `ethtool_op_get_ts_info`'s
-/// software timestamping, plus — with PTP — hardware TX / RX / raw
-/// timestamps, TX OFF / ON, the NONE / PTPv2 L4 / L2 / any-layer EVENT
-/// filters, and the PHC index.
-pub fn aq_ethtool_get_ts_info(nic: &crate::nic::AqNic) -> AqTsInfo {
-    use narf_net::nic::{
-        HWTSTAMP_FILTER_NONE, HWTSTAMP_FILTER_PTP_V2_EVENT, HWTSTAMP_FILTER_PTP_V2_L2_EVENT,
-        HWTSTAMP_FILTER_PTP_V2_L4_EVENT, HWTSTAMP_TX_OFF, HWTSTAMP_TX_ON,
-    };
-    // ethtool_op_get_ts_info
-    let mut info = AqTsInfo {
-        so_timestamping: SOF_TIMESTAMPING_TX_SOFTWARE
-            | SOF_TIMESTAMPING_RX_SOFTWARE
-            | SOF_TIMESTAMPING_SOFTWARE,
-        phc_index: -1,
-        tx_types: 0,
-        rx_filters: 0,
-    };
-
-    let g = nic.lock();
-    let Some(ptp) = g.aq_ptp.as_ref() else {
-        return info;
-    };
-
-    info.so_timestamping |=
-        SOF_TIMESTAMPING_TX_HARDWARE | SOF_TIMESTAMPING_RX_HARDWARE | SOF_TIMESTAMPING_RAW_HARDWARE;
-
-    info.tx_types = (1 << HWTSTAMP_TX_OFF) | (1 << HWTSTAMP_TX_ON);
-
-    info.rx_filters = 1 << HWTSTAMP_FILTER_NONE;
-
-    info.rx_filters |= (1 << HWTSTAMP_FILTER_PTP_V2_L4_EVENT)
-        | (1 << HWTSTAMP_FILTER_PTP_V2_L2_EVENT)
-        | (1 << HWTSTAMP_FILTER_PTP_V2_EVENT);
-
-    info.phc_index = crate::ptp::aq_ptp_get_ptp_clock(ptp).map_or(-1, |i| i as i32);
-
-    info
-
-    // PORT(fw): thin ndo hooks added by lane data — the bodies are
-    // aq_main.c's (`netdev.rs`); lane fw keeps or folds them into its
-    // full NicControl.
-
-    /// `ndo_fix_features` = `aq_ndev_fix_features`.
-    fn fix_features(&self, features: u64) -> u64 {
-        crate::netdev::aq_ndev_fix_features(&self.nic, features)
-    }
-
-    /// `ndo_set_features` = `aq_ndev_set_features`.
-    fn set_features(&self, features: u64, _changed: u64) -> narf_net::nic::Result<()> {
-        crate::netdev::aq_ndev_set_features(&self.nic, features).map_err(crate::hw::NicError::errno)
-    }
-
-    /// `ndo_vlan_rx_add_vid` = `aq_ndo_vlan_rx_add_vid`.
-    fn vlan_rx_add_vid(&self, _proto: u16, vid: u16) -> narf_net::nic::Result<()> {
-        crate::netdev::aq_ndo_vlan_rx_add_vid(&self.nic, vid).map_err(crate::hw::NicError::errno)
-    }
-
-    /// `ndo_vlan_rx_kill_vid` = `aq_ndo_vlan_rx_kill_vid`.
-    fn vlan_rx_kill_vid(&self, _proto: u16, vid: u16) -> narf_net::nic::Result<()> {
-        crate::netdev::aq_ndo_vlan_rx_kill_vid(&self.nic, vid).map_err(crate::hw::NicError::errno)
-    }
-
-    /// `ndo_setup_tc(TC_SETUP_QDISC_MQPRIO)` = `aq_ndo_setup_tc`
-    /// (`aq_main.c`). In offload mode the qdisc reports the TC queues
-    /// the driver set with `netdev_set_tc_queue` in `aq_nic_start`
-    /// (`mqprio_dump` → `mqprio_qopt_reconstruct` reads
-    /// `dev->tc_to_txq`), so those are copied back.
-    // Added by lane life (aq_ndo_setup_tc lives in netdev.rs).
-    fn setup_tc_mqprio(&self, mqprio: &mut narf_net::nic::Mqprio) -> narf_net::nic::Result<()> {
-        crate::netdev::aq_ndo_setup_tc(&self.nic, mqprio).map_err(crate::hw::NicError::errno)?;
-        let g = self.nic.lock();
-        let n = core::cmp::min(usize::from(mqprio.num_tc), g.ndev.tc_queue.len());
-        for tc in 0..n {
-            let (count, offset) = g.ndev.tc_queue[tc];
-            mqprio.count[tc] = count;
-            mqprio.offset[tc] = offset;
-        }
-        Ok(())
+    /// `netif_device_present(ndev)`: cleared by `netif_device_detach`
+    /// (`aq_suspend_common`, `aq_pci_remove`, surprise unplug), so the
+    /// VLAN core answers -ENODEV instead of calling the two ops above.
+    fn device_present(&self) -> bool {
+        crate::netdev::netif_device_present(&self.nic)
     }
 }

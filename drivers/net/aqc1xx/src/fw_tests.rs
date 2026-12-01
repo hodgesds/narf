@@ -1150,23 +1150,28 @@ fn smoke_aqc_ethtool_link_pause_wol_eee() -> TestResult {
     kt_assert_eq!(s.channels, 1);
     kt_assert_eq!(s.rss.key.len(), 40);
     kt_assert_eq!(s.rss.indirection.len(), 64);
-    let mut t = s.clone();
-    t.pause.tx = false;
+    // Each `aq_ethtool_ops` set member is its own op (`set_pauseparam`,
+    // `set_wol`, `set_eee`); the whole-settings commit is gone.
+    let mut pause = s.pause;
+    pause.tx = false;
     fake.set_reg(MPI_CONTROL2, 0);
-    kt_assert!(nif.set_settings(t.clone()).is_ok());
+    kt_assert!(nif.set_pauseparam(pause).is_ok());
     // FULL with AQ_NIC_FC_TX (1) cleared: AQ_NIC_FC_RX (2).
     kt_assert_eq!(nif.nic.lock().hw.cfg.fc.req, 2);
     kt_assert_eq!(fake.reg(MPI_CONTROL2), 0x18);
-    t.pause.autoneg = true;
-    kt_assert_eq!(nif.set_settings(t), Err(95));
+    pause.autoneg = true;
+    kt_assert_eq!(nif.set_pauseparam(pause), Err(95));
+    kt_assert_eq!(nif.set_settings(s.clone()), Err(95));
 
     // WoL: MAGIC | PHY accepted, anything else -EOPNOTSUPP.
-    let mut t = nif.settings().unwrap_or(s.clone());
-    t.wake = 0x21;
-    kt_assert!(nif.set_settings(t.clone()).is_ok());
+    let wol = |wolopts| narf_net::nic::WolInfo {
+        supported: crate::hw::AQ_NIC_WOL_MODES,
+        wolopts,
+        sopass: [0; 6],
+    };
+    kt_assert!(nif.set_wol(wol(0x21)).is_ok());
     kt_assert_eq!(nif.nic.lock().hw.cfg.wol, 0x21);
-    t.wake = 0x02;
-    kt_assert_eq!(nif.set_settings(t), Err(95));
+    kt_assert_eq!(nif.set_wol(wol(0x02)), Err(95));
 
     // EEE: supported 10G + 1G (caps_hi 11, 8), partner 1G (state2 8).
     fake.set_mem(MBOX + 136, (1 << 11) | (1 << 8));
@@ -1181,11 +1186,14 @@ fn smoke_aqc_ethtool_link_pause_wol_eee() -> TestResult {
     kt_assert!(st.active);
     kt_assert!(!st.tx_lpi);
     kt_assert!(nif.check_eee(false, false, true, 5).is_ok());
-    let mut t = nif.settings().unwrap_or(s.clone());
-    kt_assert!(!t.eee);
-    t.eee = true;
+    kt_assert!(!nif.settings().unwrap_or(s.clone()).eee);
     fake.set_reg(MPI_CONTROL2, 0);
-    kt_assert!(nif.set_settings(t).is_ok());
+    kt_assert!(nif
+        .set_eee(narf_net::nic::KeeeSet {
+            eee_enabled: true,
+            ..Default::default()
+        })
+        .is_ok());
     // eee_speeds = the supported rates (EEE_10G bit 9 | EEE_1G bit 12),
     // control2 EEE bits 11 and 8.
     kt_assert_eq!(nif.nic.lock().hw.cfg.eee_speeds, (1 << 9) | (1 << 12));
