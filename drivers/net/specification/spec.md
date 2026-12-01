@@ -342,6 +342,15 @@ pass after each poll and the 10 ms maintenance task runs it as well.
 `tx_queue_N_restart` counts wakes. `IgcError::TxBusy` is never counted in
 `tx_rejected`.
 
+Atlantic (aqc1xx) uses `stop()` / `wake()`: one persistent `TxQueue` per
+`netdev_queue` (32, `alloc_etherdev_mq`), bound to each TX ring
+(`AQ_NIC_RING2QMAP`) when the queues start and replaced only when the ring
+size changes; `aq_nic_xmit` stops it before the map once
+`avail <= AQ_CFG_SKB_FRAGS_MAX` (32) and `aq_vec_poll` wakes it after the
+clean once `avail > AQ_CFG_RESTART_DESC_THRES` (64), counting
+`queue_restarts`; the vector's poll runs the wake pass. `try_xmit_copy`
+copies into a frame that carries the charge until the clean.
+
 Not implemented: the adaptive per-queue byte limit of
 `lib/dynamic_queue_limits.c` (BQL). `sent`/`completed` already carry the
 bytes and packets it needs.
