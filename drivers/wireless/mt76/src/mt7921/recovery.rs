@@ -1,6 +1,11 @@
 //! Verified WFSYS reset followed by a fresh firmware/radio initialization.
-//! Linux reference: mt792x_dma.c::mt792x_wfsys_reset_default.
+//! Linux references: mt792x_dma.c::mt792x_wfsys_reset,
+//! mt7925/pci_mac.c::mt7925e_mac_reset and mt7925/mac.c::mt7925_mac_reset_work.
 use super::{Backend, Error, RadioInfo, Session, Stage, State};
+
+/// The `for (i = 0; i < 10; i++)` bound of `mt7925_mac_reset_work`
+/// (mt7925/mac.c) and `mt7921_mac_reset_work` (mt7921/mac.c).
+pub(super) const RESET_ATTEMPTS: usize = 10;
 
 impl<B: Backend> Session<B> {
     pub(super) async fn recover(&mut self, expected_mac: [u8; 6]) -> Result<RadioInfo, Error> {
@@ -37,11 +42,30 @@ impl<B: Backend> Session<B> {
             .p2p_owner
             .as_ref()
             .and_then(|owner| owner.pending.clone());
-        self.boot_started = None;
-        self.station.rx_ba.fence();
-        self.station.tx_ba.fence();
-        self.stage(Stage::RecoveryPark);
-        let result = self.recover_inner(expected_mac).await;
+        // mt7925_mac_reset_work / mt7921_mac_reset_work: at most
+        // RESET_ATTEMPTS mt792x_dev_reset passes, then "chip reset failed".
+        // Each pass is the whole park/WFSYS-reset/firmware reload; only an
+        // error no reset can cure (the function revoked or gone, a changed
+        // identity) ends the loop early.
+        let mut result = Err(Error::Timeout);
+        for _ in 0..RESET_ATTEMPTS {
+            self.boot_started = None;
+            self.station.rx_ba.fence();
+            self.station.tx_ba.fence();
+            self.stage(Stage::RecoveryPark);
+            result = self.recover_inner(expected_mac).await;
+            match result {
+                Ok(_)
+                | Err(
+                    Error::Authority
+                    | Error::DeviceGone
+                    | Error::InvalidIdentity
+                    | Error::Bounds
+                    | Error::Cancelled,
+                ) => break,
+                Err(_) => {}
+            }
+        }
         if let Err(error) = result {
             let stage = match self.state {
                 State::Running(stage) | State::Failed { stage, .. } => stage,

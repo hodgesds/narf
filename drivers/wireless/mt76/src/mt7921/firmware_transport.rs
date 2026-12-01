@@ -1439,6 +1439,8 @@ pub enum Stage {
     Resume,
     Quiesce,
     Initialize,
+    /// MT7925 only: the firmware-own half of the post-DMA ownership cycle.
+    FirmwareOwn,
     DriverOwn,
     Restart,
     RomReady,
@@ -2536,13 +2538,28 @@ impl<B: Backend> Session<B> {
             .await?;
         self.stage(Stage::Initialize);
         self.backend.initialize()?;
-        self.stage(Stage::DriverOwn);
-        self.backend.request_driver_own()?;
-        self.wait(500, |b| b.driver_owned().map(|ready| ready.then_some(())))
-            .await?;
-        // MT7925 PCI has already reset WFSYS and reacquired ownership.
-        // mt7925e_mcu_init starts the ROM patch semaphore directly.
-        if !self.firmware.connac3 {
+        if self.firmware.connac3 {
+            // mt7925e_mcu_init (mt7925/pci_mcu.c) and mt7925e_mac_reset
+            // (mt7925/pci_mac.c) both run with the rings enabled, after the
+            // WFSYS reset: hand the HIF to firmware (mt792xe_mcu_fw_pmctrl:
+            // SET_OWN, OWN_SYNC set) and take it back
+            // (__mt792xe_mcu_drv_pmctrl: CLR_OWN, OWN_SYNC clear) before
+            // mt7925_run_firmware sends the ROM patch semaphore. A CLR_OWN
+            // alone is no ownership transition while the host still holds
+            // the link, as it does across the recovery WFSYS reset; without
+            // the cycle the WM ring consumed the semaphore command and the
+            // restarted ROM never answered it.
+            self.stage(Stage::FirmwareOwn);
+            self.give_firmware_own().await?;
+            self.stage(Stage::DriverOwn);
+            self.take_driver_own().await?;
+        } else {
+            // mt7921e_mcu_init -> mt7921e_driver_own: one DRV_OWN write,
+            // a 500 ms FW_OWN-clear poll, then the ROM restart.
+            self.stage(Stage::DriverOwn);
+            self.backend.request_driver_own()?;
+            self.wait(500, |b| b.driver_owned().map(|ready| ready.then_some(())))
+                .await?;
             self.stage(Stage::Restart);
             self.command(4, &[1, 0, 0, 0], false).await?;
             self.stage(Stage::RomReady);

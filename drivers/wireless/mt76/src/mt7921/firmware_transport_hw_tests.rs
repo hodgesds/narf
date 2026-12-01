@@ -341,6 +341,33 @@ kernel_test_in!(
     mt76_mt7925_wfsys_reset_uses_connac3_register
 );
 
+/// The MT7925 boot's ownership cycle is mt792xe_mcu_fw_pmctrl then
+/// __mt792xe_mcu_drv_pmctrl on MT_CONN_ON_LPCTL: SET_OWN (bit 0) until
+/// OWN_SYNC (bit 2) is set, then CLR_OWN (bit 1) until it clears.
+fn mt76_mt7925_hif_ownership_cycle_uses_lpctl() -> TestResult {
+    let (_words, mut hw) = match rig_7925() {
+        Ok(rig) => rig,
+        Err(_) => return TestResult::Fail("ownership register fixture allocation"),
+    };
+    if hw.request_firmware_own().is_err()
+        || hw.read(MT_CONN_ON_LPCTL) != Ok(PCIE_LPCR_HOST_SET_OWN)
+        || hw.firmware_owned() != Ok(false)
+        || hw.write(MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_OWN_SYNC).is_err()
+        || hw.firmware_owned() != Ok(true)
+        || hw.driver_owned() != Ok(false)
+        || hw.request_driver_own().is_err()
+        || hw.read(MT_CONN_ON_LPCTL) != Ok(PCIE_LPCR_HOST_CLR_OWN)
+        || hw.driver_owned() != Ok(true)
+    {
+        return TestResult::Fail("MT7925 HIF ownership cycle missed MT_CONN_ON_LPCTL");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/recovery",
+    mt76_mt7925_hif_ownership_cycle_uses_lpctl
+);
+
 fn mcu_dma_production_rx_copies_before_rearm_and_checks_lengths() -> TestResult {
     let (mut words, mut hw) = match rig() {
         Ok(rig) => rig,

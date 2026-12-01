@@ -1097,17 +1097,42 @@ impl Hardware {
     /// changes device/ring ownership, and never runs in the polling loop.
     #[cold]
     #[inline(never)]
-    fn boot_timeout(&self, seq: u8, queued_events: usize) {
+    fn boot_timeout(&self, stage: super::Stage, seq: u8, queued_events: usize) {
         use core::fmt::Write;
-        let own = self.read(0x18060010);
+        // The per-chip driver-own latch (`driver_owned`): MT_CONN_ON_LPCTL
+        // OWN_SYNC on MT7925 (mt792xe_mcu_drv_pmctrl), the MT7921
+        // MT_TOP_LPCR_HOST_BAND0 FW_OWN bit (mt7921e_driver_own) otherwise.
+        let mt7925 = is_mt7925_did(self.device.id.device);
+        let (own_reg, own_bit) = if mt7925 {
+            (MT_CONN_ON_LPCTL, PCIE_LPCR_HOST_OWN_SYNC)
+        } else {
+            (0x18060010, 1)
+        };
+        let own = self.read(own_reg);
         let _ = writeln!(
             crate::platform::Console,
-            "mt76: boot timeout seq={seq} queued_events={queued_events} own={own:x?}"
+            "mt76: boot timeout stage={stage:?} seq={seq} queued_events={queued_events} own={own:x?}"
         );
         // Only HIF ownership is safe to inspect while firmware owns the
         // device. Each subsequent read also invokes current PCI authority.
-        if !matches!(own, Ok(value) if value & 1 == 0) {
+        if !matches!(own, Ok(value) if value & own_bit == 0) {
             return;
+        }
+        if mt7925 {
+            // The WFSYS reset latch/INIT_DONE (mt792x_wfsys_reset), the
+            // host and PCIe MAC interrupt enables (mt7925e_mac_reset), the
+            // MCU software-interrupt enable/status (mt792x_dma_enable,
+            // mt792x_irq_tasklet) and the SWDEF mode word.
+            let _ = writeln!(
+                crate::platform::Console,
+                "mt76: boot timeout rst={:x?} int_ena={:x?} pcie_int={:x?} sw_int_ena={:x?} mcu_cmd={:x?} swdef={:x?}",
+                self.read(wfsys_sw_rst_b(self.device.id.device)),
+                self.read(MT_WFDMA0_HOST_INT_ENA),
+                self.read(MT_PCIE_MAC_INT_ENABLE),
+                self.read(MT_MCU2HOST_SW_INT_ENA),
+                self.read(MT_MCU_CMD),
+                self.read(0x0041f23c),
+            );
         }
         let _ = writeln!(
             crate::platform::Console,
@@ -2273,18 +2298,35 @@ impl Transport {
         transport.session.backend.irq = crate::mt7921::irq::Binding::bind(&device, &authority);
         Ok(transport)
     }
+    /// A boot or recovery that ended on a timed-out ownership handshake or
+    /// ROM patch semaphore: one register snapshot, after the last attempt.
     fn diagnose_boot_timeout(&self) {
-        if matches!(
-            self.session.state,
-            State::Failed {
-                stage: super::Stage::PatchSemaphore,
-                error: Error::Timeout,
-            }
-        ) {
+        use super::Stage;
+        if let State::Failed {
+            stage: stage @ (Stage::FirmwareOwn | Stage::DriverOwn | Stage::PatchSemaphore),
+            error: Error::Timeout,
+        } = self.session.state
+        {
             self.session
                 .backend
-                .boot_timeout(self.session.seq, self.session.events.len());
+                .boot_timeout(stage, self.session.seq, self.session.events.len());
         }
+    }
+    /// `mt7925_mac_reset_work`'s `dev_err(.., "chip reset failed")` once the
+    /// bounded reset attempts (`recovery::RESET_ATTEMPTS`) are spent, or an
+    /// attempt failed in a way no reset cures. A request refused before any reset
+    /// (bad identity, a GO role) leaves the state alone and logs nothing.
+    #[cold]
+    fn chip_reset_failed(&self, error: Error) {
+        use core::fmt::Write;
+        if !matches!(self.session.state, State::Failed { error: failed, .. } if failed == error) {
+            return;
+        }
+        let _ = writeln!(
+            crate::platform::Console,
+            "mt76: chip reset failed: {error:?}"
+        );
+        self.diagnose_boot_timeout();
     }
 
     #[cold]
@@ -2703,15 +2745,15 @@ impl Transport {
     /// attempted; a fresh scan/association is required after successful recovery.
     pub async fn recover(&mut self, expected_mac: [u8; 6]) -> Result<RadioInfo, Error> {
         let result = self.session.recover(expected_mac).await;
-        if result.is_err() {
-            self.diagnose_boot_timeout();
+        if let Err(error) = result {
+            self.chip_reset_failed(error);
         }
         result
     }
     pub(super) async fn recover_unregistered(&mut self) -> Result<RadioInfo, Error> {
         let result = self.session.recover_unregistered().await;
-        if result.is_err() {
-            self.diagnose_boot_timeout();
+        if let Err(error) = result {
+            self.chip_reset_failed(error);
         }
         result
     }

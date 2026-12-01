@@ -317,6 +317,9 @@ struct Model {
     recovery_trace: Vec<(&'static str, u64)>,
     reset_asserted_at: Option<u64>,
     reset_stall: bool,
+    /// When set, the next N WFSYS resets never report INIT_DONE and the
+    /// ones after them do (`reset_stall` per assert).
+    failed_resets: Option<usize>,
     link_stall: bool,
     pm: PowerModel,
     data_tids: Vec<u8>,
@@ -485,6 +488,7 @@ impl Model {
             recovery_trace: Vec::new(),
             reset_asserted_at: None,
             reset_stall: false,
+            failed_resets: None,
             link_stall: false,
             pm: PowerModel::default(),
             data_tids: Vec::new(),
@@ -1044,6 +1048,10 @@ impl Backend for Model {
         self.check()
     }
     fn assert_reset(&mut self) -> Result<(), Error> {
+        if let Some(remaining) = self.failed_resets.as_mut() {
+            self.reset_stall = *remaining > 0;
+            *remaining = remaining.saturating_sub(1);
+        }
         self.reset_asserted_at = Some(self.ticks.get());
         self.recovery_trace.push(("assert", self.ticks.get()));
         self.check()
@@ -4540,6 +4548,108 @@ fn mt76_unregistered_boot_failure_can_recover_before_mac_discovery() -> TestResu
 kernel_test_in!(
     "drivers/wireless/mt7921/recovery",
     mt76_unregistered_boot_failure_can_recover_before_mac_discovery
+);
+
+/// mt7925e_mcu_init / mt7925e_mac_reset: with the rings enabled, the HIF
+/// goes to firmware (mt792xe_mcu_fw_pmctrl) and back
+/// (__mt792xe_mcu_drv_pmctrl) before mt7925_run_firmware's patch
+/// semaphore; CONNAC2 keeps mt7921e_driver_own alone. Either half that
+/// never syncs ends the boot before any MCU command.
+fn mt7925_boot_cycles_hif_ownership_before_patch_semaphore() -> TestResult {
+    let mut session = Session::new(Model::new(), firmware(32));
+    if run(session.run()).is_err() || !session.backend.pm.trace.is_empty() {
+        return TestResult::Fail("CONNAC2 boot handed the HIF to firmware");
+    }
+    let mut session = Session::new(Model::new(), firmware(32));
+    session.firmware.connac3 = true;
+    if run(session.run()).is_err()
+        || session.backend.pm.trace != ["fw-own"]
+        || session.backend.pm.firmware_owned
+        || !session
+            .backend
+            .frames
+            .first()
+            .is_some_and(|(scatter, frame)| !scatter && frame[36] == 0x10)
+    {
+        return TestResult::Fail("MT7925 boot skipped the firmware-own/driver-own cycle");
+    }
+    for (firmware_stall, stage) in [(true, Stage::FirmwareOwn), (false, Stage::DriverOwn)] {
+        let mut model = Model::new();
+        model.pm.firmware_own_stall = firmware_stall;
+        model.pm.driver_own_stall = !firmware_stall;
+        let mut session = Session::new(model, firmware(32));
+        session.firmware.connac3 = true;
+        if run(session.run()) != Err(Error::Timeout)
+            || session.state
+                != (State::Failed {
+                    stage,
+                    error: Error::Timeout,
+                })
+            || !session.backend.frames.is_empty()
+            || session.backend.pm.trace.len() != if firmware_stall { 10 } else { 1 }
+        {
+            return TestResult::Fail("unsynced HIF ownership reached the patch semaphore");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/recovery",
+    mt7925_boot_cycles_hif_ownership_before_patch_semaphore
+);
+
+/// mt7925_mac_reset_work: up to ten mt792x_dev_reset passes, stopping at the
+/// first success; all ten failing is "chip reset failed", not an endless
+/// loop. An error no reset cures stops after one pass.
+fn mt76_reset_retries_bounded_like_mac_reset_work() -> TestResult {
+    use super::recovery::RESET_ATTEMPTS;
+    let resets = |session: &NativeSession, start: usize| {
+        session.backend.recovery_trace[start..]
+            .iter()
+            .filter(|(label, _)| *label == "assert")
+            .count()
+    };
+    let mut session = secure_model();
+    let State::Associated { info, .. } = session.state else {
+        unreachable!()
+    };
+    let mac = info.capabilities.mac;
+    session.backend.failed_resets = Some(RESET_ATTEMPTS - 1);
+    let start = session.backend.recovery_trace.len();
+    if run(session.recover(mac)).is_err()
+        || resets(&session, start) != RESET_ATTEMPTS
+        || !matches!(session.state, State::RadioReady(_))
+    {
+        return TestResult::Fail("a reset that succeeds on its last pass was abandoned");
+    }
+    let mut session = secure_model();
+    session.backend.reset_stall = true;
+    let start = session.backend.recovery_trace.len();
+    if run(session.recover(mac)) != Err(Error::Timeout)
+        || resets(&session, start) != RESET_ATTEMPTS
+        || session.state
+            != (State::Failed {
+                stage: Stage::RecoveryReady,
+                error: Error::Timeout,
+            })
+        || session.backend.recovery_trace[start..]
+            .iter()
+            .any(|(label, _)| matches!(*label, "recycle" | "initialize"))
+    {
+        return TestResult::Fail("a failing reset was not bounded at ten passes");
+    }
+    let mut session = secure_model();
+    let start = session.backend.recovery_trace.len();
+    if run(session.recover([2, 0, 0, 0, 0, 99])) != Err(Error::InvalidIdentity)
+        || resets(&session, start) != 1
+    {
+        return TestResult::Fail("a changed radio identity was reset again");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/mt7921/recovery",
+    mt76_reset_retries_bounded_like_mac_reset_work
 );
 
 fn mt76_dual_band_scan_encodes_extension_and_rejects_6ghz_aliases() -> TestResult {
