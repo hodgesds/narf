@@ -2424,16 +2424,23 @@ fn smoke_mhi_power_cycle_reboots_firmware() -> TestResult {
     check!(d.bhi_loads == 2, "firmware downloaded again over BHI");
     drop(d);
     let w = h.bus.writes();
-    // mhi_pm_disable_transition: MHI RESET, then INTVEC re-programmed.
-    let reset = w[w0..]
-        .iter()
-        .position(|&(a, v)| a == MHICTRL && v & MHICTRL_RESET_MASK != 0)
-        .map(|i| i + w0);
-    check!(reset.is_some(), "MHI RESET requested");
-    let reset = reset.unwrap();
+    // mhi_pm_disable_transition (pm.c:489-492): "Skip MHI RESET if in RDDM
+    // state" — the crashed device reads EE RDDM and ath11k gave MHI an RDDM
+    // image, so the power-down half writes no MHICTRL.RESET and does not run
+    // the RESET-clear / READY polls: no MHICTRL.RESET at all before the
+    // firmware is downloaded again.
+    let bhi = find_write(&w, w0, BHI + BHI_IMGTXDB);
+    check!(bhi.is_some(), "BHI download after the power cycle");
     check!(
-        w[reset + 1..].first() == Some(&(BHI + BHI_INTVEC, 0)),
-        "INTVEC re-programmed after the reset"
+        !w[w0..bhi.unwrap()]
+            .iter()
+            .any(|&(a, v)| a == MHICTRL && v & MHICTRL_RESET_MASK != 0),
+        "RDDM power-down must skip MHI RESET"
+    );
+    check!(
+        !h.bus.logged("device failed to clear MHI Reset")
+            && !h.bus.logged("device failed to enter READY state"),
+        "RDDM power-down must not poll RESET / READY"
     );
     check!(h.ee.in_mission_mode(), "mission mode again");
     check!(h.pm_state == pm::M0, "M0");
@@ -2486,6 +2493,72 @@ fn smoke_mhi_power_down_states() -> TestResult {
         h.bus.writes().len() == n,
         "second power down touches nothing"
     );
+    TestResult::Pass
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_mhi_power_down_states);
+
+/// `mhi_pm_disable_transition` (pm.c:487-516): a healthy (non-RDDM) device
+/// gets MHI RESET, BHI_INTVEC re-programmed and the READY poll; a device in
+/// RDDM with an RDDM image skips all three ("Skip MHI RESET if in RDDM
+/// state", pm.c:490-492).
+fn smoke_mhi_disable_transition_skips_reset_only_in_rddm() -> TestResult {
+    let reset_writes = |w: &[(u32, u32)]| {
+        w.iter()
+            .filter(|&&(a, v)| a == MHICTRL && v & MHICTRL_RESET_MASK != 0)
+            .count()
+    };
+    // Mission mode, EE AMSS: the RESET handshake runs.
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    let w0 = h.bus.writes().len();
+    run(h.power_down());
+    let w = h.bus.writes();
+    let reset = w[w0..]
+        .iter()
+        .position(|&(a, v)| a == MHICTRL && v & MHICTRL_RESET_MASK != 0)
+        .map(|i| i + w0);
+    check!(reset.is_some(), "non-RDDM power-down must send MHI RESET");
+    check!(
+        w[reset.unwrap() + 1..].first() == Some(&(BHI + BHI_INTVEC, 0)),
+        "INTVEC re-programmed after the reset"
+    );
+    check!(h.pm_state == pm::DISABLE, "DISABLE after the reset");
+    // Crashed into RDDM: no RESET, no INTVEC write, no polls.
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    raise_intvec(&h, (0xff << 8) | MHISTATUS_SYSERR_MASK, MhiEe::RDDM);
+    h.service();
+    check!(h.ee == MhiEe::RDDM, "crashed into RDDM");
+    let w0 = h.bus.writes().len();
+    let t0 = h.bus.now_ms();
+    run(h.power_down());
+    let w = h.bus.writes();
+    check!(
+        reset_writes(&w[w0..]) == 0,
+        "RDDM power-down must skip MHI RESET"
+    );
+    check!(
+        !w[w0..].iter().any(|&(a, _)| a == BHI + BHI_INTVEC),
+        "RDDM power-down leaves BHI_INTVEC alone"
+    );
+    check!(
+        h.bus.now_ms() == t0,
+        "RDDM power-down must not wait on RESET / READY"
+    );
+    check!(h.pm_state == pm::DISABLE, "DISABLE in RDDM too");
+    check!(h.ctxt_addrs().is_none(), "contexts freed in RDDM too");
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_mhi_disable_transition_skips_reset_only_in_rddm
+);
+
+fn smoke_mhi_power_down_failures() -> TestResult {
     // A device that never clears MHI RESET: logged, power-down goes on.
     let beh = Behaviour {
         reset_clears: false,
@@ -2532,7 +2605,7 @@ fn smoke_mhi_power_down_states() -> TestResult {
     check!(r.is_err(), "power-up failure surfaces");
     TestResult::Pass
 }
-kernel_test_in!("drivers/wireless/ath11k", smoke_mhi_power_down_states);
+kernel_test_in!("drivers/wireless/ath11k", smoke_mhi_power_down_failures);
 
 fn smoke_mhi_entropy_failure_precedes_image_and_rddm_publication() -> TestResult {
     for failed_sample in 1..=3 {

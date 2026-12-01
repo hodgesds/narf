@@ -116,7 +116,8 @@ the physical radio's `FirmwareCrashDump` retrieval slot before recovery;
 `mhi_pm_st_worker` items queued after mission mode are logged and
 dropped. `power_down()` = `mhi_power_down(graceful)` (SHUTDOWN_PROCESS,
 EE DISABLE, `mhi_pm_disable_transition`: MHI RESET + INTVEC re-program +
-READY wait — failures only logged, as Linux —, IPCR channels dropped
+READY wait — failures only logged, as Linux; all three skipped while the
+device reads EE RDDM ("Skip MHI RESET if in RDDM state") —, IPCR channels dropped
 without the RESET command, event / command rings reset, DISABLE) +
 `mhi_unprepare_after_power_down` (FBC BHIe table, contexts, per-boot state
 freed; the RDDM receive table is retained and any completed CPU snapshot has

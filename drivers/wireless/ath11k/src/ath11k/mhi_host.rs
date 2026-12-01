@@ -3030,9 +3030,15 @@ impl<B: MhiBus> MhiController<B> {
             pm::name(self.pm_state)
         );
         // "Trigger MHI RESET so that the device will not access host
-        // memory". The RDDM image was collected by ath11k before this
-        // recovery/power-down path reaches MHI RESET.
-        if !pm::in_fatal_state(self.pm_state) {
+        // memory" — except in RDDM: "Skip MHI RESET if in RDDM state"
+        // (pm.c:489-492, `rddm_image && mhi_get_exec_env() == MHI_EE_RDDM`).
+        // A crashed WCN6855 sits in RDDM and never answers the RESET / READY
+        // handshake, so each of the two polls below would run its full
+        // `timeout_ms` on every crash recovery. ath11k collected the RDDM
+        // image before this power-down path runs.
+        if !pm::in_fatal_state(self.pm_state)
+            && !(self.rddm_image.is_some() && self.get_exec_env() == MhiEe::RDDM)
+        {
             self.set_mhi_state(MhiState::RESET);
             let t = self.params.timeout_ms;
             if self
