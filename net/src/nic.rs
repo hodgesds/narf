@@ -1737,12 +1737,21 @@ mod tests {
         if crate::ethtool::execute(&name.0, &mut indir).is_err() || get(&indir, 4) != 128 {
             return TestResult::Fail("GRXFHINDIR size query failed");
         }
+        // Linux `ethtool_get_rxfh_indir`: a user size below the table's
+        // is -EINVAL; the table's size gets every entry.
         let mut indir = alloc::vec![0; 16];
         put(&mut indir, 0, 0x38);
         put(&mut indir, 4, 2);
+        if crate::ethtool::execute(&name.0, &mut indir) != Err(22) {
+            return TestResult::Fail("GRXFHINDIR accepted a short user table");
+        }
+        let mut indir = alloc::vec![0; 8 + 128 * 4];
+        put(&mut indir, 0, 0x38);
+        put(&mut indir, 4, 128);
         if crate::ethtool::execute(&name.0, &mut indir).is_err()
             || get(&indir, 8) != 0
             || get(&indir, 12) != 1
+            || get(&indir, 8 + 127 * 4) != 1
         {
             return TestResult::Fail("GRXFHINDIR entries wrong");
         }
@@ -1859,6 +1868,105 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/ethtool", smoke_ethtool_igc_surface_roundtrip);
+
+    /// The RSS gets and `rss_indir_user_size`, as `net/ethtool/ioctl.c`:
+    /// `ethtool_get_rxfh_indir` (size query, short user table -EINVAL, a
+    /// larger one gets the table), `ethtool_get_rxfh` (reserved -EINVAL,
+    /// RSS context -EOPNOTSUPP, sizes written back, a size neither 0 nor
+    /// the device's — ETH_RXFH_INDIR_NO_CHANGE included — -EINVAL, hfunc
+    /// Toeplitz and input_xfrm 0 whatever the caller sent), and the
+    /// user-size bookkeeping of `ethtool_set_rxfh_indir` /
+    /// `ethtool_set_rxfh` behind `netif_is_rxfh_configured`.
+    fn smoke_ethtool_rxfh_gets_and_user_size() -> TestResult {
+        let (name, _m) = setup();
+        let run = |b: &mut [u8]| crate::ethtool::execute(&name.0, b);
+        let mut big = alloc::vec![0u8; 8 + 200 * 4];
+        put(&mut big, 0, 0x38);
+        put(&mut big, 4, 200);
+        if run(&mut big).is_err()
+            || get(&big, 4) != 128
+            || get(&big, 12) != 1
+            || get(&big, 8 + 128 * 4) != 0
+        {
+            return TestResult::Fail("GRXFHINDIR larger user table wrong");
+        }
+        let rssh = |n: u32, k: u32| {
+            let entries = if n == u32::MAX { 0 } else { n as usize };
+            let mut b = alloc::vec![0u8; 24 + entries * 4 + k as usize];
+            put(&mut b, 0, 0x46);
+            put(&mut b, 8, n);
+            put(&mut b, 12, k);
+            b
+        };
+        let mut nochange = rssh(u32::MAX, 0);
+        if crate::ethtool::request_size(&nochange) != Ok(24) || run(&mut nochange) != Err(22) {
+            return TestResult::Fail("GRSSH indir_size NO_CHANGE not -EINVAL");
+        }
+        let mut rsvd = rssh(0, 0);
+        rsvd[19] = 1;
+        let mut ctx = rssh(0, 0);
+        put(&mut ctx, 4, 3);
+        let mut short = rssh(64, 0);
+        if run(&mut rsvd) != Err(22) || run(&mut ctx) != Err(95) || run(&mut short) != Err(22) {
+            return TestResult::Fail("GRSSH core checks wrong");
+        }
+        let mut query = rssh(0, 0);
+        query[16] = 7;
+        query[17] = 5;
+        if run(&mut query).is_err()
+            || get(&query, 8) != 128
+            || get(&query, 12) != 40
+            || query[16] != ETH_RSS_HASH_TOP
+            || query[17] != 0
+        {
+            return TestResult::Fail("GRSSH size query wrong");
+        }
+        let mut full = rssh(128, 40);
+        if run(&mut full).is_err() || get(&full, 24 + 4) != 1 || full[24 + 128 * 4] != 0x6d {
+            return TestResult::Fail("GRSSH table / key wrong");
+        }
+        // rss_indir_user_size: a user table sets it, NO_CHANGE keeps it,
+        // size 0 (the default table) clears it; a failed set changes
+        // nothing.
+        let sindir = |size: u32, q: u32| {
+            let mut b = alloc::vec![0u8; 8 + size as usize * 4];
+            put(&mut b, 0, 0x39);
+            put(&mut b, 4, size);
+            for i in 0..size as usize {
+                put(&mut b, 8 + i * 4, q);
+            }
+            b
+        };
+        let ssh = |n: u32, k: u32| {
+            let entries = if n == u32::MAX { 0 } else { n as usize };
+            let mut b = alloc::vec![0u8; 24 + entries * 4 + k as usize];
+            put(&mut b, 0, 0x47);
+            put(&mut b, 8, n);
+            put(&mut b, 12, k);
+            b[17] = RXH_XFRM_NO_CHANGE;
+            b
+        };
+        let size = || crate::ethtool::rss_indir_user_size(&name.0);
+        let configured = || crate::ethtool::netif_is_rxfh_configured(&name.0);
+        if configured() || size() != 0 {
+            return TestResult::Fail("a fresh device reports a user RSS table");
+        }
+        let steps: [(Vec<u8>, Result<()>, u32); 6] = [
+            (sindir(128, 1), Ok(()), 128),
+            (ssh(u32::MAX, 40), Ok(()), 128),
+            (sindir(0, 0), Ok(()), 0),
+            (ssh(128, 0), Ok(()), 128),
+            (sindir(128, 9), Err(22), 128),
+            (ssh(0, 0), Ok(()), 0),
+        ];
+        for (mut b, want, after) in steps {
+            if run(&mut b) != want || size() != after || configured() != (after != 0) {
+                return TestResult::Fail("rss_indir_user_size does not follow Linux");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ethtool", smoke_ethtool_rxfh_gets_and_user_size);
     fn smoke_umem_dma_lease_revocation_and_duplicates() -> TestResult {
         let umem = crate::bypass::umem::Umem::register(4096, 2048).unwrap();
         let read = umem.frame_bytes(0).unwrap();

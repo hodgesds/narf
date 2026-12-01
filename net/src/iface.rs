@@ -292,6 +292,10 @@ pub struct NetIfaceEntry {
     pub(crate) driver_hw_features: u64,
     /// The active subset of `driver_hw_features` (Linux `dev->features`).
     pub(crate) driver_features: u64,
+    /// Linux `dev->ethtool->rss_indir_user_size`: the user-set entries of
+    /// the default RSS indirection table, 0 while it is the driver's
+    /// default (`netif_is_rxfh_configured`), see `ethtool`.
+    pub(crate) rss_indir_user_size: u32,
     /// Registered VLAN ids (Linux `vlan_info` vid list): `(proto, vid,
     /// refcount)`, see [`vlan_vid_add`].
     pub(crate) vlan_vids: Vec<(u16, u16, u32)>,
@@ -1434,6 +1438,7 @@ fn register_inner(
         gro_supported: old.as_ref().is_some_and(|old| old.gro_supported),
         driver_hw_features: old.as_ref().map_or(0, |old| old.driver_hw_features),
         driver_features: old.as_ref().map_or(0, |old| old.driver_features),
+        rss_indir_user_size: old.as_ref().map_or(0, |old| old.rss_indir_user_size),
         vlan_vids: old
             .as_ref()
             .map_or_else(Vec::new, |old| old.vlan_vids.clone()),
@@ -2198,6 +2203,7 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         gro_supported: false,
         driver_hw_features: 0,
         driver_features: 0,
+        rss_indir_user_size: 0,
         vlan_vids: Vec::new(),
         mqprio: None,
         software_gro: false,

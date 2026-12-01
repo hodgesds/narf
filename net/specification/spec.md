@@ -157,7 +157,16 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   request -EOPNOTSUPP, sizes other than 0 / the device's (indir also
   `ETH_RXFH_INDIR_NO_CHANGE`) -EINVAL, a request changing nothing
   -EINVAL, indir_size 0 resets to the default table; every entry must
-  name an RX ring). Each default is the historical commit through
+  name an RX ring). A successful SRXFHINDIR / SRSSH records Linux's
+  `rss_indir_user_size` (0 after a size-0 reset, the table size after a
+  user table, unchanged for `ETH_RXFH_INDIR_NO_CHANGE`):
+  `ethtool::netif_is_rxfh_configured(name)` / `rss_indir_user_size(name)`
+  read it and `ethtool_rxfh_indir_lost(name)` clears it. The gets follow
+  `ethtool_get_rxfh_indir` (no table -EOPNOTSUPP, size 0 a query, a
+  smaller user size -EINVAL, a larger one the whole table) and
+  `ethtool_get_rxfh` (reserved -EINVAL, RSS context -EOPNOTSUPP, sizes
+  written back, a size neither 0 nor the device's — including
+  `ETH_RXFH_INDIR_NO_CHANGE` — -EINVAL, hfunc Toeplitz, input_xfrm 0). Each default is the historical commit through
   `set_settings` (SSET drops unsupported modes; SLINKSETTINGS checks the
   advertised modes against the reported supported mask +
   Autoneg/TP/Pause/Asym_Pause and an autoneg of 0/1; SEEE runs

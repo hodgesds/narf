@@ -511,7 +511,7 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 });
             }
             0x02 | 0x4d | 0x06 | 0x11 | 0x13 | 0x45 | 0x39 | 0x47 => {
-                return set_op(driver, cmd, b);
+                return set_op(name, driver, cmd, b);
             }
             _ => {}
         }
@@ -599,35 +599,52 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 put(b, 24, u32::from(status.tx_lpi));
             }
             0x38 => {
-                // Legacy RXFH indirection (struct ethtool_rxfh_indir: cmd,
-                // size, then size u32 queue indices). A GET with size 0
-                // reports the table size with no entries.
-                let size = get(b, 4) as usize;
+                // Linux `ethtool_get_rxfh_indir` (struct ethtool_rxfh_indir:
+                // cmd, size, then u32 ring indices): no table is
+                // -EOPNOTSUPP; the size word reports the table size; a
+                // user size of 0 is just that query, a smaller nonzero one
+                // -EINVAL, a larger one gets the table's entries.
+                let user_size = get(b, 4) as usize;
                 let table = s.rss.indirection.len();
-                if size > table {
-                    return Err(22);
+                if table == 0 {
+                    return Err(95);
                 }
                 put(b, 4, table as u32);
-                for i in 0..size {
+                if user_size < table {
+                    return if user_size == 0 { Ok(()) } else { Err(22) };
+                }
+                for i in 0..table {
                     put(b, 8 + i * 4, u32::from(s.rss.indirection[i]));
                 }
             }
             0x46 => {
-                if get(b, 4) != 0 || b[17] != 0 || (b[16] != 0 && b[16] != 1) {
-                    return Err(95);
-                }
-                let n = get(b, 8);
-                let k = get(b, 12);
-                let table = s.rss.indirection.len();
-                let key = s.rss.key.len();
-                let entries = if n == u32::MAX { 0 } else { n as usize };
-                if (n != 0 && n != u32::MAX && n as usize != table) || (k != 0 && k as usize != key)
-                {
+                // Linux `ethtool_get_rxfh` (struct ethtool_rxfh:
+                // rss_context 4, indir_size 8, key_size 12, hfunc 16,
+                // input_xfrm 17, rsvd8 18..20, rsvd32 20, rss_config 24):
+                // reserved fields -EINVAL; an RSS context -EOPNOTSUPP (no
+                // `create_rxfh_context`); the device sizes are reported,
+                // then a user size neither 0 nor the device's (including
+                // ETH_RXFH_INDIR_NO_CHANGE) is -EINVAL; then hfunc
+                // (Toeplitz), `input_xfrm` (none) and `user_indir_size`
+                // entries + `user_key_size` key bytes. The hfunc /
+                // input_xfrm the caller passed in are not looked at.
+                if b[18] != 0 || b[19] != 0 || get(b, 20) != 0 {
                     return Err(22);
                 }
+                if get(b, 4) != 0 {
+                    return Err(95);
+                }
+                let (n, k) = (get(b, 8), get(b, 12));
+                let table = s.rss.indirection.len();
+                let key = s.rss.key.len();
                 put(b, 8, table as u32);
                 put(b, 12, key as u32);
-                b[16] = 1;
+                if (n != 0 && n as usize != table) || (k != 0 && k as usize != key) {
+                    return Err(22);
+                }
+                let entries = n as usize;
+                b[16] = nic::ETH_RSS_HASH_TOP;
+                b[17] = 0;
                 for i in 0..entries {
                     put(b, 24 + i * 4, u32::from(s.rss.indirection[i]));
                 }
@@ -707,7 +724,7 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
 /// the Linux core's checks for it (`net/ethtool/ioctl.c`). The driver op
 /// runs on every request, as Linux's does, except where the core itself
 /// skips it (`ethtool_set_wol` with unchanged options).
-fn set_op(driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::Result<()> {
+fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::Result<()> {
     let u16_at = |at: usize| u32::from(u16::from_ne_bytes([b[at], b[at + 1]]));
     match cmd {
         0x02 => {
@@ -824,7 +841,10 @@ fn set_op(driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::Result<()> {
                 key: None,
                 hfunc: nic::ETH_RSS_HASH_NO_CHANGE,
                 input_xfrm: nic::RXH_XFRM_NO_CHANGE,
-            })
+            })?;
+            // Indicate whether rxfh was set to default.
+            set_rss_indir_user_size(name, if size == 0 { 0 } else { table as u32 });
+            Ok(())
         }
         0x47 => {
             // `ethtool_set_rxfh` (struct ethtool_rxfh: rss_context 4,
@@ -884,10 +904,47 @@ fn set_op(driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::Result<()> {
                 key,
                 hfunc,
                 input_xfrm: xfrm,
-            })
+            })?;
+            // Indicate whether rxfh was set to default.
+            if n == 0 {
+                set_rss_indir_user_size(name, 0);
+            } else if n != ETH_RXFH_INDIR_NO_CHANGE {
+                set_rss_indir_user_size(name, table as u32);
+            }
+            Ok(())
         }
         _ => Err(95),
     }
+}
+
+/// Linux `dev->ethtool->rss_indir_user_size` after a successful set of
+/// the default RSS context's indirection table.
+fn set_rss_indir_user_size(name: &str, size: u32) {
+    let _ = crate::iface::with_features(name, |e| e.rss_indir_user_size = size);
+}
+
+/// Linux `netif_is_rxfh_configured`: the default RSS indirection table
+/// was set by the user (`rss_indir_user_size` != 0: SRXFHINDIR / SRSSH
+/// with a table, not the size-0 reset), so a driver must not regenerate
+/// it (for instance when the channel count changes) and SCHANNELS may
+/// not shrink below the rings it uses (`ethtool_check_max_channel`).
+pub fn netif_is_rxfh_configured(name: &str) -> bool {
+    crate::iface::with_features(name, |e| e.rss_indir_user_size != 0).unwrap_or(false)
+}
+
+/// Linux `dev->ethtool->rss_indir_user_size` (0 while the table is the
+/// driver's default).
+pub fn rss_indir_user_size(name: &str) -> u32 {
+    crate::iface::with_features(name, |e| e.rss_indir_user_size).unwrap_or(0)
+}
+
+/// Linux `ethtool_rxfh_indir_lost`: the device could not keep the
+/// user's indirection table (a fault recovery that reduced the queue
+/// count), so it is the default again ("device error, RSS indirection
+/// table lost").
+pub fn ethtool_rxfh_indir_lost(name: &str) {
+    narf_console::klog!("{}: device error, RSS indirection table lost", name);
+    set_rss_indir_user_size(name, 0);
 }
 
 /// The indirection table an RXFH set installs: `size` user entries at
