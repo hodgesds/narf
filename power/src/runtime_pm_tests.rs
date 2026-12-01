@@ -558,9 +558,18 @@ kernel_test_in!(
 /// state (`runtime_pm_pci::link_pci_dev_pm`): runtime suspend arms PME
 /// through `pci_finish_runtime_suspend`'s `__pci_enable_wake(dev, target,
 /// pci_dev_run_wake(dev))`, so the function joins the PME poll list and
-/// counts as `pm_runtime_suspended`; a PME the scan finds queues the
-/// owner's resume (`pm_request_resume`), and the resume disarms PME
-/// (`__pci_enable_wake(dev, D0, false)`) and leaves the list.
+/// counts as `pm_runtime_suspended`; a PME the scan finds
+/// (`pci_pme_list_scan` → `pci_pme_wakeup` → `pci_check_pme_status`, which
+/// acks PME_Status and clears PME_En) queues the owner's resume
+/// (`pm_request_resume`), and the resume disarms PME
+/// (`pci_pm_runtime_resume`'s `pci_enable_wake(dev, PCI_D0, false)`) and
+/// leaves the list.
+///
+/// A successful `rpm_resume` ends with `rpm_idle(dev, RPM_ASYNC)`, and
+/// `rpm_idle` suspends again unless the driver's `runtime_idle` refuses
+/// (`retval ? retval : rpm_suspend(dev, rpmflags | RPM_AUTO)`). So with
+/// the driver busy the function stays active and disarmed; with the driver
+/// idle a PME's resume is followed by a new suspend that re-arms PME.
 fn runtime_pm_pci_owner_feeds_the_pme_poll_list() -> TestResult {
     use crate::pci_pm::{PciDevPm, PciSleepIo, PciState};
     use narf_bus::{BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, PcieAddr};
@@ -616,11 +625,18 @@ fn runtime_pm_pci_owner_feeds_the_pme_poll_list() -> TestResult {
     });
     let driver = Ops::new("drv", &l);
     let env_dyn: Arc<dyn RpmEnv> = env.clone();
-    let Ok(node) = register_with_io("nic", model, driver, None, None, env_dyn) else {
+    let Ok(node) = register_with_io("nic", model, driver.clone(), None, None, env_dyn) else {
         return TestResult::Fail("runtime PM registration");
     };
     crate::runtime_pm_pci::link_pci_dev_pm(&node, Some(&dev_pm));
     crate::pci_pm::__test_hold_pme_work(true);
+    // The driver's callbacks only (the log also has the PCI model's accesses).
+    let driver_events = |l: &Log| {
+        taken(l)
+            .into_iter()
+            .filter(|e| e.starts_with("drv:"))
+            .collect::<Vec<_>>()
+    };
     let r = (|| {
         node.device.allow();
         node.device.put_noidle();
@@ -635,22 +651,56 @@ fn runtime_pm_pci_owner_feeds_the_pme_poll_list() -> TestResult {
             return Err("pci_finish_runtime_suspend must arm PME and join the poll list");
         }
         // A PME latched in D3hot: the scan finds it and queues the resume.
+        // The driver's runtime_idle refuses (-EBUSY), so the idle that
+        // rpm_resume queues leaves the function active.
+        driver.idle.store(BUSY, Ordering::Release);
+        let _ = taken(&l);
         *sleep.0.lock() = 0x8103;
         let _ = crate::pci_pm::pci_pme_list_scan();
         let _ = run(env.run_pending());
-        if node.device.status() != RpmStatus::Active
+        let pmcsr = *sleep.0.lock();
+        if driver_events(&l) != ["drv:resume", "drv:idle"]
+            || node.device.status() != RpmStatus::Active
             || dev_pm.pm_runtime_suspended()
             || dev_pm.on_pme_list()
             || dev_pm.wakeup_prepared()
             || dev_pm.current_state() != PciState::D0
+            || pmcsr != 0x0003
         {
             return Err("a polled PME must resume the owner and disarm PME");
         }
+        // The driver idle again: pm_runtime_idle suspends and re-arms PME.
+        driver.idle.store(OK, Ordering::Release);
+        if run(node.device.idle()).is_err()
+            || node.device.status() != RpmStatus::Suspended
+            || !dev_pm.on_pme_list()
+            || !dev_pm.wakeup_prepared()
+        {
+            return Err("pm_runtime_idle must suspend the owner and re-arm PME");
+        }
+        // The next PME: resume, then rpm_idle(dev, RPM_ASYNC) suspends the
+        // function again, so PME is armed and polled once more.
+        let _ = taken(&l);
+        *sleep.0.lock() |= 0x8000;
+        let _ = crate::pci_pm::pci_pme_list_scan();
+        let _ = run(env.run_pending());
+        let pmcsr = *sleep.0.lock();
+        if driver_events(&l) != ["drv:resume", "drv:idle", "drv:suspend"]
+            || node.device.status() != RpmStatus::Suspended
+            || !dev_pm.pm_runtime_suspended()
+            || !dev_pm.on_pme_list()
+            || !dev_pm.wakeup_prepared()
+            || dev_pm.current_state() != PciState::D3Hot
+            || pmcsr != 0x0103
+        {
+            return Err("rpm_resume's rpm_idle(dev, RPM_ASYNC) must suspend again and re-arm PME");
+        }
         Ok(())
     })();
-    crate::pci_pm::__test_hold_pme_work(false);
-    crate::runtime_pm_pci::link_pci_dev_pm(&node, None);
+    // Leave the poll list before the poll work is released.
     dev_pm.pci_pme_active(false);
+    crate::runtime_pm_pci::link_pci_dev_pm(&node, None);
+    crate::pci_pm::__test_hold_pme_work(false);
     let _ = narf_bus::wakeup::device_set_wakeup_capable(&cap, &device, false);
     match r {
         Ok(()) => TestResult::Pass,

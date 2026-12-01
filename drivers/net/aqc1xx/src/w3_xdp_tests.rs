@@ -154,8 +154,22 @@ pub(crate) fn xdp_clean(
     out: &mut Vec<AqRxFrame>,
     xout: &mut AqXdpOut,
 ) -> bool {
+    xdp_clean_on("", r, hw, tx, out, xout)
+}
+
+/// [`xdp_clean`] for a ring that receives on interface `iface`
+/// (`xdp->rxq->dev`, which `xdp_update_frame_from_buff` records as
+/// `xdpf->dev_rx`).
+pub(crate) fn xdp_clean_on(
+    iface: &str,
+    r: &mut AqRing,
+    hw: &mut AqHw,
+    tx: Option<&mut AqRing>,
+    out: &mut Vec<AqRxFrame>,
+    xout: &mut AqXdpOut,
+) -> bool {
     let mut ctx = AqXdpCtx {
-        iface: "",
+        iface,
         tx,
         ops: ops(),
         mirror_all: false,

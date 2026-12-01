@@ -241,6 +241,43 @@ impl ArgFlags {
     /// The copied width comes from an earlier `SIZED_BY_NEXT` memory argument.
     pub const OBJECT_FIELD_OFFSET: ArgFlags = ArgFlags(1 << 6);
 
+    /// Bits 8..15 carry a [`Self::fixed_size`] byte count.
+    const FIXED_SIZE_SHIFT: u32 = 8;
+
+    /// A [`PtrKind::Mem`] region of exactly `n` bytes with no length
+    /// argument: the pointee of `&mut MaybeUninit<T>`, `n = size_of::<T>()`.
+    ///
+    /// Linux's `ARG_PTR_TO_MEM | MEM_FIXED_SIZE`: a kfunc pointer to a scalar
+    /// or a struct of scalars (`u32 *hash` in `bpf_xdp_metadata_rx_hash`) gets
+    /// the pointee's size from `btf_resolve_size` (`resolve_func_arg_type`), and
+    /// `check_func_arg` bounds the region with `check_mem_reg(.., arg_size,
+    /// ..)`. The count lives in bits 8..15, so `n` must be 1..=255; any other
+    /// `n` gives [`Self::NONE`], which leaves the argument unsized, and the
+    /// verifier refuses it at every call site.
+    ///
+    /// Compose it with [`Self::with`] and read it back with
+    /// [`Self::fixed_len`]. [`Self::contains`] tests bits, so it is not a size
+    /// comparison.
+    #[inline]
+    #[must_use]
+    pub const fn fixed_size(n: usize) -> ArgFlags {
+        if n == 0 || n > 0xff {
+            ArgFlags::NONE
+        } else {
+            ArgFlags((n as u16) << Self::FIXED_SIZE_SHIFT)
+        }
+    }
+
+    /// The byte count [`Self::fixed_size`] recorded, if any.
+    #[inline]
+    #[must_use]
+    pub const fn fixed_len(self) -> Option<u64> {
+        match self.0 >> Self::FIXED_SIZE_SHIFT {
+            0 => None,
+            n => Some(n as u64),
+        }
+    }
+
     /// Union of two flag sets.
     ///
     /// Duplicates [`core::ops::BitOr`] because a trait impl cannot be `const`
@@ -703,6 +740,9 @@ pub enum KfuncError {
     /// release) had no single `CONST` argument to size it, which would leave
     /// the returned region unbounded.
     AcquiredMemWithoutConstSize,
+    /// [`ArgFlags::fixed_size`] on something other than a [`PtrKind::Mem`]
+    /// region, or together with [`ArgFlags::SIZED_BY_NEXT`].
+    FixedSizeOnWrongType(usize),
 }
 
 /// Validate one type descriptor in isolation.
@@ -719,6 +759,20 @@ pub const fn validate_type(a: ArgDesc, at: usize) -> Result<(), KfuncError> {
         if !matches!(bits, 8 | 16 | 32 | 64) {
             return Err(KfuncError::BadScalarWidth { at, bits });
         }
+    }
+    // A fixed size describes a byte region, and one with no length argument:
+    // a region sized twice, or a size on anything else, has no meaning.
+    if a.flags.fixed_len().is_some()
+        && (a.flags.contains(ArgFlags::SIZED_BY_NEXT)
+            || !matches!(
+                a.kind,
+                TypeKind::Ptr {
+                    kind: PtrKind::Mem,
+                    ..
+                }
+            ))
+    {
+        return Err(KfuncError::FixedSizeOnWrongType(at));
     }
     Ok(())
 }

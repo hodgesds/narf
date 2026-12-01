@@ -1769,18 +1769,21 @@ impl<'a, S: VmStack> Vm<'a, S> {
             // `SIZED_BY_NEXT` puts the length in the following register. The
             // descriptor validator guarantees that register exists and is a
             // scalar, so `k + 1` is in range.
+            let fixed = arg.flags.fixed_len();
             let len = if arg
                 .flags
                 .contains(narf_bpf_verifier::ArgFlags::SIZED_BY_NEXT)
             {
                 args.get(k + 1).copied().unwrap_or(0)
+            } else if let Some(n) = fixed {
+                // `&mut MaybeUninit<T>`: `size_of::<T>()`, as the descriptor
+                // states (`ArgFlags::fixed_size`).
+                n
             } else {
-                // No declared length: the callee reads a fixed-size `T`, and
-                // the narrowest thing we can safely admit is a single byte —
-                // anything more would be asserting a size the descriptor did
-                // not state. `check_mem_arg` currently rejects this shape
-                // outright, so this arm is unreachable today and exists so that
-                // enabling it cannot silently skip the bounds check.
+                // No declared length. `check_mem_arg` rejects this shape
+                // outright, so this arm is unreachable; the narrowest thing
+                // to admit is a single byte, so that reaching it cannot
+                // silently skip the bounds check.
                 1
             };
             let (lo, hi) = self
@@ -1794,7 +1797,22 @@ impl<'a, S: VmStack> Vm<'a, S> {
             let base = self.stack.bytes_mut().as_mut_ptr();
             // SAFETY: `stack_range` proved `lo..hi` lies inside the frame, so
             // `base.add(lo)` is in bounds of the same allocation.
-            args[k] = unsafe { base.add(lo) } as u64;
+            let real = unsafe { base.add(lo) } as u64;
+            // A fixed-size region becomes a `&mut MaybeUninit<T>`: the
+            // verifier proved the frame offset aligned, and this proves the
+            // address is (the frame's backing bytes have no alignment of
+            // their own).
+            if let Some(n) = fixed {
+                let align = 1u64 << n.trailing_zeros().min(3);
+                if real % align != 0 {
+                    return Err(Trap::BadAccess {
+                        at,
+                        addr: synthetic,
+                        len: usize::try_from(len).unwrap_or(usize::MAX),
+                    });
+                }
+            }
+            args[k] = real;
         }
         let (a0, a1, a2, a3, a4) = (args[0], args[1], args[2], args[3], args[4]);
         self.regs[0] = match entry.shim {

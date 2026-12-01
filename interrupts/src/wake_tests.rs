@@ -5,8 +5,21 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 const VECTOR: u8 = 0xe7;
 
 fn smoke_irq_wake_depth_is_balanced() -> TestResult {
+    // x86_64: vector 31 is a CPU exception, not an interrupt.
+    #[cfg(target_arch = "x86_64")]
     if enable_irq_wake(31) != Err(WakeError::InvalidVector) {
         return TestResult::Fail("an exception vector was armed for wake");
+    }
+    // aarch64: slot 31 is an interrupt like any other (an ITS LPI,
+    // `LPI_BASE + 31`, or an SPI whose INTID's low byte is 31), and
+    // `vector::alloc` hands it out; `irq_set_irq_wake` accepts any IRQ
+    // with a descriptor.
+    #[cfg(target_arch = "aarch64")]
+    {
+        let armed = enable_irq_wake(31).is_ok() && wake_armed(31);
+        if disable_irq_wake(31).is_err() || !armed {
+            return TestResult::Fail("a low aarch64 IRQ slot could not be armed for wake");
+        }
     }
     if disable_irq_wake(VECTOR) != Err(WakeError::Unbalanced) || wake_armed(VECTOR) {
         return TestResult::Fail("unbalanced disable was accepted");

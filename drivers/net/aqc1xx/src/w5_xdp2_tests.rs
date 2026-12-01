@@ -17,8 +17,8 @@ use narf_net::bypass::classifier::{
 
 use crate::ring::{AqTxData, AqXdpOut};
 use crate::w3_xdp_tests::{
-    as_prog, b0_hw, cfg, published_nic, receive_singles, refuse_send, xdp_clean, xdp_rx_ring,
-    ActProg,
+    as_prog, b0_hw, cfg, published_nic, receive_singles, refuse_send, xdp_clean, xdp_clean_on,
+    xdp_rx_ring, ActProg,
 };
 
 // ── the owned xdp_frame ─────────────────────────────────────────────
@@ -47,18 +47,27 @@ impl XdpDevice for HoldDev {
 /// queued `xdp_frame` is the RX page window itself (`MEM_TYPE_PAGE_SHARED`,
 /// `xdpf->data` at the page's own address and DMA address, `headroom =
 /// AQ_XDP_HEADROOM - sizeof(struct xdp_frame)`, `frame_sz` the ring's
-/// window) and owns the page reference; `bq_xmit_all` hands it to the
+/// window, `dev_rx` the receiving device `xdp->rxq->dev` — not the redirect
+/// target) and owns the page reference; `bq_xmit_all` hands it to the
 /// target's `ndo_xdp_xmit`, which keeps it until its clean, and dropping it
 /// there (`xdp_return_frame`) gives the reference back.
 fn smoke_aqc_w5_xdp2_redirect_hands_over_rx_page() -> TestResult {
     let name = narf_net::iface::register("aqw5ho%d", [0x02, 0, 0, 0, 0x79, 1], refuse_send);
     narf_net::iface::set_link_state(&name, true);
+    // The Atlantic interface the ring receives on (`aq_ring.c`'s
+    // `xdp_rxq_info_reg(&ring->xdp_rxq, aq_nic->ndev, ..)`).
+    let rx_name = narf_net::iface::register("aqw5hr%d", [0x02, 0, 0, 0, 0x79, 2], refuse_send);
+    narf_net::iface::set_link_state(&rx_name, true);
     let dev = Arc::new(HoldDev {
         held: IrqSafeSpinLock::new(Vec::new()),
     });
     let _ = classifier::register_xdp_device(&name, dev.clone());
     let ifindex = narf_net::iface::ifindex_of(&name).unwrap_or(0);
+    let rx_ifindex = narf_net::iface::ifindex_of(&rx_name).unwrap_or(0);
     let result = (|| {
+        if ifindex == 0 || rx_ifindex == 0 || rx_ifindex == ifindex {
+            return TestResult::Fail("fixture interfaces not registered");
+        }
         let prog = ActProg::new(XdpAction::Redirect { ifindex }, false);
         let mut hw = b0_hw();
         let Some(mut r) = xdp_rx_ring(8, Some(as_prog(&prog))) else {
@@ -74,7 +83,7 @@ fn smoke_aqc_w5_xdp2_redirect_hands_over_rx_page() -> TestResult {
         }
         let mut out = Vec::new();
         let mut xout = AqXdpOut::default();
-        let _ = xdp_clean(&mut r, &mut hw, None, &mut out, &mut xout);
+        let _ = xdp_clean_on(&rx_name, &mut r, &mut hw, None, &mut out, &mut xout);
         if r.stats.rx.xdp_redirect != 1 || xout.redirects.len() != 1 {
             return TestResult::Fail("the redirect was not counted and queued");
         }
@@ -87,7 +96,7 @@ fn smoke_aqc_w5_xdp2_redirect_hands_over_rx_page() -> TestResult {
             if f.mem_type != XdpMemType::PageShared
                 || f.headroom != 256 - 40
                 || f.frame_sz != 256 + 2048 + 320
-                || f.dev_rx != ifindex
+                || f.dev_rx != rx_ifindex
             {
                 return TestResult::Fail("xdp_update_frame_from_buff fields wrong");
             }
@@ -111,8 +120,10 @@ fn smoke_aqc_w5_xdp2_redirect_hands_over_rx_page() -> TestResult {
         TestResult::Pass
     })();
     classifier::unregister_xdp_device(&name);
-    narf_net::iface::set_link_state(&name, false);
-    let _ = narf_net::iface::unregister(&name);
+    for n in [&name, &rx_name] {
+        narf_net::iface::set_link_state(n, false);
+        let _ = narf_net::iface::unregister(n);
+    }
     result
 }
 kernel_test_in!(

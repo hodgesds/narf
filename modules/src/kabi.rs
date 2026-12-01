@@ -1681,9 +1681,10 @@ kernel_abi! {
     /// `bpf_prog_run_xdp` over the module's buffer: `hard` .. `hard_len` is
     /// `data_hard_start` .. `frame_sz`, `rec` the `rec_len`-word in/out
     /// record (`data`, `data_end`, `queue_index`, frags flag and
-    /// `frag_size`, `nr_frags`, then address / length / size per frag).
-    /// Returns the verdict (`kabi_data_xdp::ACT_*`, target in bits 32..63)
-    /// or `-EINVAL`.
+    /// `frag_size`, `nr_frags`, `data_meta` — `data + 1` without metadata
+    /// room — then address / length / size per frag; see
+    /// `kabi_data_xdp::RUN_HDR_WORDS`). Returns the verdict
+    /// (`kabi_data_xdp::ACT_*`, target in bits 32..63) or `-EINVAL`.
     ///
     /// # Safety
     /// `hard`, `rec` and every frag address name writable, non-overlapping
