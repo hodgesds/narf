@@ -2965,7 +2965,8 @@ impl NetIfaceSnapshot {
             return self.hook_xmit(skb, meta, protocol, origin.get());
         };
         let len = skb.bytes().len();
-        if !txq.is_active() {
+        let kind = txq.qdisc_kind();
+        if !txq.is_active() || kind == crate::txq::QdiscKind::Noop {
             // `noop_enqueue`: dropped, `tx_dropped`, `NET_XMIT_CN` (which
             // senders count as sent).
             if let TxSkb::Owned(frame) = skb {
@@ -2976,6 +2977,9 @@ impl NetIfaceSnapshot {
             });
             return Ok(());
         }
+        if kind == crate::txq::QdiscKind::Noqueue {
+            return self.noqueue_xmit(driver, &txq, q, skb, meta, protocol, origin);
+        }
         let qdisc_skb = |frame: crate::Frame| crate::txq::QdiscSkb {
             frame,
             meta,
@@ -2983,10 +2987,16 @@ impl NetIfaceSnapshot {
             protocol,
             origin: origin.weak(),
         };
-        // `__dev_xmit_skb` for a `TCQ_F_NOLOCK` qdisc: an empty qdisc this
-        // sender can run takes the frame straight to the driver
-        // (`TCQ_F_CAN_BYPASS` → `sch_direct_xmit`), inside the run.
-        if txq.nolock_qdisc_is_empty() && txq.qdisc_run_begin() {
+        // `__dev_xmit_skb`: an empty qdisc this sender can run takes the
+        // frame straight to the driver (`TCQ_F_CAN_BYPASS` →
+        // `sch_direct_xmit`), inside the run. `pfifo_fast` is
+        // `TCQ_F_NOLOCK` (`nolock_qdisc_is_empty`); `pfifo` bypasses on an
+        // empty queue when its limit is at least one (`__fifo_init`).
+        let can_bypass = match kind {
+            crate::txq::QdiscKind::Pfifo => txq.qdisc_limit() >= 1 && txq.qdisc_len() == 0,
+            _ => txq.nolock_qdisc_is_empty(),
+        };
+        if can_bypass && txq.qdisc_run_begin() {
             // "Retest nolock_qdisc_is_empty() within the protection of
             // q->seqlock to protect from racing with requeuing."
             if !txq.nolock_qdisc_is_empty() {
@@ -2995,8 +3005,10 @@ impl NetIfaceSnapshot {
                 txq.qdisc_run_end();
                 return rc;
             }
-            // `sch_direct_xmit`: a stopped queue takes nothing and the frame
-            // is requeued (`qdisc_maybe_clear_missed`, `dev_requeue_skb`).
+            // `qdisc_bstats_cpu_update`, then `sch_direct_xmit`: a stopped
+            // queue takes nothing and the frame is requeued
+            // (`qdisc_maybe_clear_missed`, `dev_requeue_skb`).
+            txq.bstats_update(len as u32);
             if txq.xmit_stopped() {
                 txq.qdisc_maybe_clear_missed();
                 let rc = match self.qdisc_frame(skb, q) {
@@ -3013,40 +3025,7 @@ impl NetIfaceSnapshot {
                 return rc;
             }
             crate::raw_sock::dev_queue_xmit_nit(self, skb.bytes(), protocol, origin.get());
-            let (sent, requeue) = if driver.tx_uses_picked_queue() {
-                match skb {
-                    TxSkb::Lent(bytes) => match driver.try_xmit_copy(q, bytes, meta, None) {
-                        Ok(()) => (true, None),
-                        Err(crate::txq::TxRefusal::Busy) => {
-                            (false, self.qdisc_frame(TxSkb::Lent(bytes), q))
-                        }
-                        Err(crate::txq::TxRefusal::Dropped) => (false, None),
-                    },
-                    TxSkb::Owned(frame) => match driver.try_xmit_requeue(q, frame, meta) {
-                        Ok(()) => (true, None),
-                        Err((crate::txq::TxRefusal::Busy, Some(frame))) => (false, Some(frame)),
-                        Err((_, frame)) => {
-                            if let Some(frame) = frame {
-                                self.tx_return(frame);
-                            }
-                            (false, None)
-                        }
-                    },
-                }
-            } else {
-                match skb {
-                    TxSkb::Lent(bytes) => match self.driver_send.call(bytes, meta) {
-                        Ok(()) => (true, None),
-                        // A driver that stopped its queue refusing the
-                        // frame answered `NETDEV_TX_BUSY`.
-                        Err(()) if txq.is_stopped() => {
-                            (false, self.qdisc_frame(TxSkb::Lent(bytes), q))
-                        }
-                        Err(()) => (false, None),
-                    },
-                    TxSkb::Owned(frame) => (self.owned_hook(frame, meta).is_ok(), None),
-                }
-            };
+            let (sent, requeue) = self.hard_start_xmit(driver, &txq, q, skb, meta);
             let rc = if let Some(frame) = requeue {
                 txq.qdisc_requeue(self, q, qdisc_skb(frame));
                 Ok(())
@@ -3068,6 +3047,87 @@ impl NetIfaceSnapshot {
         let rc = self.qdisc_enqueue(&txq, q, skb, len, |f| qdisc_skb(f));
         txq.qdisc_run_on(self);
         rc
+    }
+
+    /// `dev_hard_start_xmit` for one frame that did not wait in the qdisc:
+    /// whether the driver took it, and the frame to requeue when it
+    /// answered `NETDEV_TX_BUSY`.
+    fn hard_start_xmit(
+        &self,
+        driver: &Arc<dyn crate::txq::TxBackpressure>,
+        txq: &crate::txq::TxQueue,
+        q: u16,
+        skb: TxSkb<'_>,
+        meta: crate::TxMeta,
+    ) -> (bool, Option<crate::Frame>) {
+        if driver.tx_uses_picked_queue() {
+            match skb {
+                TxSkb::Lent(bytes) => match driver.try_xmit_copy(q, bytes, meta, None) {
+                    Ok(()) => (true, None),
+                    Err(crate::txq::TxRefusal::Busy) => {
+                        (false, self.qdisc_frame(TxSkb::Lent(bytes), q))
+                    }
+                    Err(crate::txq::TxRefusal::Dropped) => (false, None),
+                },
+                TxSkb::Owned(frame) => match driver.try_xmit_requeue(q, frame, meta) {
+                    Ok(()) => (true, None),
+                    Err((crate::txq::TxRefusal::Busy, Some(frame))) => (false, Some(frame)),
+                    Err((_, frame)) => {
+                        if let Some(frame) = frame {
+                            self.tx_return(frame);
+                        }
+                        (false, None)
+                    }
+                },
+            }
+        } else {
+            match skb {
+                TxSkb::Lent(bytes) => match self.driver_send.call(bytes, meta) {
+                    Ok(()) => (true, None),
+                    // A driver that stopped its queue refusing the
+                    // frame answered `NETDEV_TX_BUSY`.
+                    Err(()) if txq.is_stopped() => (false, self.qdisc_frame(TxSkb::Lent(bytes), q)),
+                    Err(()) => (false, None),
+                },
+                TxSkb::Owned(frame) => (self.owned_hook(frame, meta).is_ok(), None),
+            }
+        }
+    }
+
+    /// `__dev_queue_xmit` for a qdisc without `enqueue` (`noqueue`): an up
+    /// device whose queue runs hands the frame to the driver; a frame the
+    /// device is down for, that finds the queue stopped or that the driver
+    /// refuses is dropped and counted (`dev_core_stats_tx_dropped_inc`),
+    /// `-ENETDOWN` ("Virtual device %s asks to queue packet!").
+    #[allow(clippy::too_many_arguments)]
+    fn noqueue_xmit(
+        &self,
+        driver: &Arc<dyn crate::txq::TxBackpressure>,
+        txq: &crate::txq::TxQueue,
+        q: u16,
+        skb: TxSkb<'_>,
+        meta: crate::TxMeta,
+        protocol: u16,
+        origin: TxOrigin<'_>,
+    ) -> Result<(), ()> {
+        let len = skb.bytes().len();
+        if self.link_up && !txq.xmit_stopped() {
+            crate::raw_sock::dev_queue_xmit_nit(self, skb.bytes(), protocol, origin.get());
+            let (sent, refused) = self.hard_start_xmit(driver, txq, q, skb, meta);
+            if let Some(frame) = refused {
+                self.tx_return(frame);
+            }
+            if sent {
+                record_tx_result_dev(self, len, true);
+                return Ok(());
+            }
+        } else if let TxSkb::Owned(frame) = skb {
+            self.tx_return(frame);
+        }
+        with_stats_mut(&self.name, |stats| {
+            stats.tx_drop = stats.tx_drop.saturating_add(1);
+        });
+        Err(())
     }
 
     /// `dev_qdisc_enqueue` → `pfifo_fast_enqueue` for a frame the qdisc keeps
@@ -3828,6 +3888,32 @@ fn update_link_media(
             entry.phy_type_name = Some(phy_type_name);
         }
     }
+}
+
+/// `netif_change_tx_queue_len`: a new `tx_queue_len`, NETDEV_CHANGE_TX_QUEUE_LEN,
+/// then `dev_qdisc_change_tx_queue_len` (`pfifo_fast` rings resized).
+pub fn change_tx_queue_len(name: &str, len: u32) -> Result<(), i32> {
+    let old = lookup(name)
+        .ok_or(crate::raw_sock::errno::ENODEV)?
+        .tx_queue_len;
+    if old == len {
+        return Ok(());
+    }
+    configure_device(
+        |e| e.name == name,
+        |e| {
+            e.tx_queue_len = len;
+            Ok(())
+        },
+    )?;
+    if let Some(dev) = lookup(name) {
+        crate::netdev_notifier::call_netdevice_notifiers(
+            crate::netdev_notifier::NETDEV_CHANGE_TX_QUEUE_LEN,
+            &dev,
+        );
+        crate::txq::dev_qdisc_change_tx_queue_len(&dev);
+    }
+    Ok(())
 }
 
 pub fn set_mtu(name: &str, mtu: u32) -> bool {

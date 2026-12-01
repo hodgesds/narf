@@ -370,6 +370,22 @@ carrier, and `set_tx_backpressure` on an up device gives the new queues the
 device's state. A driver that never reported carrier counts as having it
 (`NetIfaceEntry::carrier_known`). A driver need not call them itself.
 
+`tc qdisc` (rtnetlink `RTM_NEWQDISC` / `RTM_DELQDISC` / `RTM_GETQDISC` dumps,
+`net/src/netlink_route/tc.rs`, `sch_api.c`'s `__tc_modify_qdisc` /
+`__tc_get_qdisc` / `tc_fill_qdisc`) shows and changes these qdiscs: a
+multi-queue device's root `mq` (handle 0 by default; `txq::root_qdisc`)
+with each queue's qdisc in class `<mq>:<n + 1>`, a single-queue device's
+queue qdisc at the root. Kinds: `pfifo_fast`, `pfifo` (`limit`, default
+`tx_queue_len`), `noqueue` (root only; never queues: a stopped queue or a
+down device drops), and `mq` (root of a multi-queue device). Deleting a
+class's qdisc leaves `noop_qdisc` there; deleting the root restores the
+default tree. A root `pfifo` / `pfifo_fast` on a multi-queue device (one
+qdisc shared by every queue) is `-EOPNOTSUPP`. Each queue reports its kind,
+handle, limit and `qdisc_stats()` (bytes / packets that left it, qlen,
+backlog, drops, requeues). `IFLA_TXQLEN` in `RTM_SETLINK`
+(`iface::change_tx_queue_len`, `netif_change_tx_queue_len`) resizes the
+`pfifo_fast` bands; `IFLA_QDISC` is the root's kind.
+
 `TxQueue::stopped_too_long(now, threshold)` lets the driver's periodic task
 report a queue that stays stopped; igc logs one rate-limited line after a
 second and exports `tx_queue_N_busy`, `tx_queue_N_stopped_long`,

@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
+use super::{QdiscKind, TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
 use crate::iface::{self, TxSkbInfo};
 
 /// Frames the interface's ordinary copy hook was handed.
@@ -731,6 +731,495 @@ kernel_test_in!(
     "net/txq/linkwatch",
     txq_linkwatch_new_contract_takes_the_device_state
 );
+
+// ── tc qdisc over rtnetlink (`net/txq/tc`) ─────────────────────────────
+
+/// A four-queue device that takes every frame, on the queue the stack
+/// picks (`frame[14] % 4`).
+#[derive(Debug)]
+struct MqNic {
+    queues: Vec<Arc<TxQueue>>,
+    posted: IrqSafeSpinLock<Vec<(u16, u8)>>,
+}
+
+impl MqNic {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queues: (0..4)
+                .map(|_| {
+                    TxQueue::new(TxQueueGeometry {
+                        ring_len: 64,
+                        max_frame_descs: 2,
+                    })
+                })
+                .collect(),
+            posted: IrqSafeSpinLock::new(Vec::new()),
+        })
+    }
+}
+
+impl TxBackpressure for MqNic {
+    fn tx_queue_count(&self) -> u16 {
+        4
+    }
+    fn tx_queue(&self, q: u16) -> Option<Arc<TxQueue>> {
+        self.queues.get(usize::from(q)).cloned()
+    }
+    fn tx_select_queue(&self, frame: &[u8]) -> u16 {
+        u16::from(frame.get(14).copied().unwrap_or(0) % 4)
+    }
+    fn tx_link_speed_mbps(&self) -> u32 {
+        0
+    }
+    fn try_xmit(&self, q: u16, frame: crate::Frame, _: crate::TxMeta) -> Result<(), TxRefusal> {
+        self.posted.lock().push((q, frame.payload()[14]));
+        Ok(())
+    }
+    fn try_xmit_copy(
+        &self,
+        q: u16,
+        frame: &[u8],
+        _: crate::TxMeta,
+        _: Option<TxCharge>,
+    ) -> Result<(), TxRefusal> {
+        self.posted.lock().push((q, frame[14]));
+        Ok(())
+    }
+    fn tx_uses_picked_queue(&self) -> bool {
+        true
+    }
+}
+
+const RTM_NEWQDISC: u16 = 36;
+const RTM_DELQDISC: u16 = 37;
+const RTM_GETQDISC: u16 = 38;
+const RTM_SETLINK: u16 = 19;
+const F_REQUEST: u16 = 0x1;
+const F_ACK: u16 = 0x4;
+const F_DUMP: u16 = 0x300;
+const F_REPLACE: u16 = 0x100;
+const F_EXCL: u16 = 0x200;
+const F_CREATE: u16 = 0x400;
+const ROOT: u32 = 0xFFFF_FFFF;
+
+fn nla(kind: u16, payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
+    v.extend_from_slice(&kind.to_ne_bytes());
+    v.extend_from_slice(payload);
+    while v.len() % 4 != 0 {
+        v.push(0);
+    }
+    v
+}
+
+fn nl_msg(ty: u16, flags: u16, payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_slice(&((16 + payload.len()) as u32).to_ne_bytes());
+    v.extend_from_slice(&ty.to_ne_bytes());
+    v.extend_from_slice(&flags.to_ne_bytes());
+    v.extend_from_slice(&7u32.to_ne_bytes());
+    v.extend_from_slice(&0u32.to_ne_bytes());
+    v.extend_from_slice(payload);
+    v
+}
+
+fn tcmsg(ifindex: u32, handle: u32, parent: u32) -> Vec<u8> {
+    let mut v = alloc::vec![0u8; 4];
+    v.extend_from_slice(&(ifindex as i32).to_ne_bytes());
+    v.extend_from_slice(&handle.to_ne_bytes());
+    v.extend_from_slice(&parent.to_ne_bytes());
+    v.extend_from_slice(&0u32.to_ne_bytes());
+    v
+}
+
+/// `tc qdisc <op>`: the errno of the reply (0 for the ACK).
+fn tc(
+    ty: u16,
+    flags: u16,
+    ifindex: u32,
+    handle: u32,
+    parent: u32,
+    kind: &str,
+    opt: Option<&[u8]>,
+) -> i32 {
+    let mut p = tcmsg(ifindex, handle, parent);
+    if !kind.is_empty() {
+        let mut k = Vec::from(kind.as_bytes());
+        k.push(0);
+        p.extend(nla(1, &k));
+    }
+    if let Some(opt) = opt {
+        p.extend(nla(2, opt));
+    }
+    let replies = crate::netlink_route::build_replies_with_options(
+        &nl_msg(ty, F_REQUEST | F_ACK | flags, &p),
+        None,
+        crate::netlink_route::ReplyOptions {
+            net_admin: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_or_default();
+    replies
+        .iter()
+        .find_map(|r| {
+            (r.len() >= 20 && u16::from_ne_bytes([r[4], r[5]]) == 2)
+                .then(|| -i32::from_ne_bytes([r[16], r[17], r[18], r[19]]))
+        })
+        .unwrap_or(-1)
+}
+
+fn attr(msg: &[u8], kind: u16) -> Option<Vec<u8>> {
+    let mut off = 16 + 20;
+    while off + 4 <= msg.len() {
+        let len = usize::from(u16::from_ne_bytes([msg[off], msg[off + 1]]));
+        let ty = u16::from_ne_bytes([msg[off + 2], msg[off + 3]]) & 0x3FFF;
+        if len < 4 || off + len > msg.len() {
+            break;
+        }
+        if ty == kind {
+            return Some(msg[off + 4..off + len].to_vec());
+        }
+        off += (len + 3) & !3;
+    }
+    None
+}
+
+/// `(kind, handle, parent, tcm_info)` of every qdisc dumped for `ifindex`.
+fn qdiscs(ifindex: u32) -> Vec<(alloc::string::String, u32, u32, u32)> {
+    let msgs =
+        crate::netlink_route::build_dump(&nl_msg(RTM_GETQDISC, F_REQUEST | F_DUMP, &[0u8; 20]));
+    msgs.iter()
+        .filter(|m| m.len() >= 36 && u16::from_ne_bytes([m[4], m[5]]) == RTM_NEWQDISC)
+        .filter(|m| u32::from_ne_bytes([m[20], m[21], m[22], m[23]]) == ifindex)
+        .map(|m| {
+            let u = |o: usize| u32::from_ne_bytes([m[o], m[o + 1], m[o + 2], m[o + 3]]);
+            let kind = attr(m, 1).unwrap_or_default();
+            let kind =
+                alloc::string::String::from_utf8_lossy(kind.strip_suffix(&[0]).unwrap_or(&kind))
+                    .into_owned();
+            (kind, u(24), u(28), u(32))
+        })
+        .collect()
+}
+
+fn mq_device() -> (Arc<MqNic>, alloc::string::String, u32) {
+    let name = iface::register("tcmq%d", [2, 0, 0, 0, 0, 7], hook);
+    let nic = MqNic::new();
+    let _ = iface::set_tx_backpressure(&name, nic.clone());
+    let ifindex = iface::ifindex_of(&name).expect("registered");
+    (nic, name, ifindex)
+}
+
+fn s(v: &str) -> alloc::string::String {
+    alloc::string::String::from(v)
+}
+
+/// `attach_default_qdiscs` on a multi-queue device: root `mq 0:`
+/// (refcnt 1), each queue's `pfifo_fast 0:` under class `:n` (dumped
+/// newest first, as the qdisc hash walk returns them) with `pfifo_fast_dump`'s
+/// `tc_prio_qopt`; a single-queue device has `pfifo_fast 0: root refcnt 2`.
+fn tc_dump_shows_the_default_tree() -> TestResult {
+    let (_nic, name, ifindex) = mq_device();
+    let mq = qdiscs(ifindex);
+    let msgs =
+        crate::netlink_route::build_dump(&nl_msg(RTM_GETQDISC, F_REQUEST | F_DUMP, &[0u8; 20]));
+    let child = msgs
+        .iter()
+        .find(|m| {
+            m.len() >= 36
+                && u32::from_ne_bytes([m[20], m[21], m[22], m[23]]) == ifindex
+                && u32::from_ne_bytes([m[28], m[29], m[30], m[31]]) == 1
+        })
+        .and_then(|m| attr(m, 2));
+    iface::unregister(&name);
+    let (_one, _dev, single) = setup("tcone%d");
+    let one = qdiscs(iface::ifindex_of(&single).unwrap_or(0));
+    iface::unregister(&single);
+    kt_assert_eq!(
+        mq,
+        alloc::vec![
+            (s("mq"), 0, ROOT, 1),
+            (s("pfifo_fast"), 0, 4, 1),
+            (s("pfifo_fast"), 0, 3, 1),
+            (s("pfifo_fast"), 0, 2, 1),
+            (s("pfifo_fast"), 0, 1, 1),
+        ]
+    );
+    let mut prio = alloc::vec![3u8, 0, 0, 0];
+    prio.extend_from_slice(&[1, 2, 2, 2, 1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1]);
+    kt_assert_eq!(child, Some(prio), "not tc_prio_qopt");
+    kt_assert_eq!(one, alloc::vec![(s("pfifo_fast"), 0, ROOT, 2)]);
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/tc", tc_dump_shows_the_default_tree);
+
+/// `tc qdisc replace dev X parent :1 pfifo limit 2`: an auto handle
+/// (`qdisc_alloc_handle`), the queue's frames in one FIFO of two (requeued
+/// included, then `qdisc_drop`); `tc qdisc del` of it leaves `noop_qdisc`
+/// in the class (not dumped, every frame dropped). The default child
+/// cannot be deleted ("Cannot delete qdisc with handle of zero").
+fn tc_class_pfifo_replace_and_delete() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let (nic, name, ifindex) = mq_device();
+    let r = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        1,
+        "pfifo",
+        Some(&2u32.to_ne_bytes()),
+    );
+    let q0 = nic.queues[0].clone();
+    let (kind, handle, limit) = (q0.qdisc_kind(), q0.qdisc_handle(), q0.qdisc_limit());
+    let tree = qdiscs(ifindex);
+    q0.stop();
+    let dev = iface::lookup(&name).expect("registered");
+    let sent = [send(&dev, 4, 0), send(&dev, 8, 0), send(&dev, 12, 0)];
+    let stats = q0.qdisc_stats();
+    let del_default = tc(RTM_DELQDISC, 0, ifindex, 0, 2, "", None);
+    let del = tc(RTM_DELQDISC, 0, ifindex, handle, 1, "", None);
+    let after = qdiscs(ifindex);
+    let _ = q0.wake();
+    let noop = send(&dev, 16, 0);
+    let posted = nic.posted.lock().clone();
+    iface::unregister(&name);
+    kt_assert_eq!(r, 0);
+    kt_assert!(kind == QdiscKind::Pfifo && limit == 2);
+    kt_assert!(
+        handle >= 0x8000_0000 && handle & 0xFFFF == 0,
+        "not an auto handle"
+    );
+    kt_assert!(tree.contains(&(s("pfifo"), handle, 1, 1)));
+    kt_assert_eq!(sent, [Ok(()), Ok(()), Err(())]);
+    kt_assert!(stats.qlen == 2 && stats.drops == 1 && stats.requeues == 1);
+    kt_assert_eq!(del_default, 2, "the default child was deleted");
+    kt_assert_eq!(del, 0);
+    kt_assert!(
+        !after.iter().any(|(_, _, parent, _)| *parent == 1),
+        "noop_qdisc was dumped"
+    );
+    kt_assert_eq!(noop, Ok(()), "noop_enqueue is NET_XMIT_CN");
+    kt_assert!(
+        posted.iter().all(|(q, _)| *q != 0),
+        "a frame left through noop_qdisc"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/tc", tc_class_pfifo_replace_and_delete);
+
+/// `tc qdisc replace dev X root mq` makes a new `mq` with fresh default
+/// children under its handle; deleting it brings the default tree back
+/// (`attach_default_qdiscs`), whose root then cannot be deleted. The
+/// errors are `__tc_modify_qdisc`'s and the kinds' own.
+fn tc_root_mq_and_errors() -> TestResult {
+    let (_nic, name, ifindex) = mq_device();
+    let r = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        ROOT,
+        "mq",
+        None,
+    );
+    let tree = qdiscs(ifindex);
+    let h = tree.first().map_or(0, |q| q.1);
+    let change_opts = tc(RTM_NEWQDISC, 0, ifindex, h, ROOT, "mq", Some(&[0u8; 4]));
+    let excl = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_EXCL,
+        ifindex,
+        h,
+        ROOT,
+        "mq",
+        None,
+    );
+    let no_create = tc(RTM_NEWQDISC, F_REPLACE, ifindex, 0, h | 2, "pfifo", None);
+    // Handle 0 under a named `mq` is its default child, which has no
+    // classes ("Parent qdisc is not classful").
+    let classless = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        2,
+        "pfifo",
+        None,
+    );
+    let class_noqueue = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        h | 2,
+        "noqueue",
+        None,
+    );
+    let bad_class = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        h | 9,
+        "pfifo",
+        None,
+    );
+    let root_pfifo = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        ROOT,
+        "pfifo",
+        None,
+    );
+    let minor = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0x1_0001,
+        ROOT,
+        "mq",
+        None,
+    );
+    let del = tc(RTM_DELQDISC, 0, ifindex, h, ROOT, "", None);
+    let back = qdiscs(ifindex);
+    let del_default = tc(RTM_DELQDISC, 0, ifindex, 0, ROOT, "", None);
+    let noqueue = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        ROOT,
+        "noqueue",
+        None,
+    );
+    let noqueue_tree = qdiscs(ifindex);
+    iface::unregister(&name);
+    let (_one, _dev, single) = setup("tcone%d");
+    let single_mq = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        iface::ifindex_of(&single).unwrap_or(0),
+        0,
+        ROOT,
+        "mq",
+        None,
+    );
+    iface::unregister(&single);
+    kt_assert_eq!(r, 0);
+    kt_assert!(h >= 0x8000_0000 && h & 0xFFFF == 0);
+    kt_assert_eq!(tree.len(), 5);
+    kt_assert!(tree
+        .iter()
+        .skip(1)
+        .all(|(k, hd, p, _)| k == "pfifo_fast" && *hd == 0 && p & 0xFFFF_0000 == h));
+    kt_assert_eq!(change_opts, 22, "mq has no change op");
+    kt_assert_eq!(excl, 17);
+    kt_assert_eq!(no_create, 2, "created without NLM_F_CREATE");
+    kt_assert_eq!(classless, 95);
+    kt_assert_eq!(class_noqueue, 22, "noqueue assigned to a class");
+    kt_assert_eq!(bad_class, 2);
+    kt_assert_eq!(root_pfifo, 95, "a root pfifo shared by every queue");
+    kt_assert_eq!(minor, 22, "Invalid minor handle");
+    kt_assert_eq!(del, 0);
+    kt_assert_eq!(back.first().cloned(), Some((s("mq"), 0, ROOT, 1)));
+    kt_assert_eq!(del_default, 2);
+    kt_assert_eq!(noqueue, 0);
+    kt_assert!(noqueue_tree.len() == 1 && noqueue_tree[0].0 == "noqueue" && noqueue_tree[0].3 == 5);
+    kt_assert_eq!(single_mq, 95, "mq on a single-queue device");
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/tc", tc_root_mq_and_errors);
+
+/// A `noqueue` queue never queues (`__dev_queue_xmit` without
+/// `q->enqueue`): an up device's running queue sends at once, a stopped one
+/// drops ("Virtual device asks to queue packet!", `tx_dropped`), as does a
+/// device that is down.
+fn tc_noqueue_sends_or_drops() -> TestResult {
+    let (nic, dev, name) = setup("tcnoq%d");
+    let ifindex = iface::ifindex_of(&name).unwrap_or(0);
+    nic.picked.store(true, Ordering::SeqCst);
+    let r = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        0,
+        ROOT,
+        "noqueue",
+        None,
+    );
+    let down = send(&dev, 1, 0);
+    iface::set_link_state(&name, true);
+    let dev = iface::lookup(&name).expect("registered");
+    let up = send(&dev, 2, 0);
+    let q = nic.q();
+    q.stop();
+    let drops = iface::lookup(&name).map_or(0, |d| d.stats.tx_drop);
+    let stopped = send(&dev, 3, 0);
+    let drops_after = iface::lookup(&name).map_or(0, |d| d.stats.tx_drop);
+    let (len, posted) = (q.qdisc_len(), nic.posted());
+    iface::unregister(&name);
+    kt_assert_eq!(r, 0);
+    kt_assert_eq!(down, Err(()), "a down device sent through noqueue");
+    kt_assert_eq!(up, Ok(()));
+    kt_assert_eq!(stopped, Err(()));
+    kt_assert_eq!(drops_after, drops + 1);
+    kt_assert!(
+        len == 0 && posted == alloc::vec![2],
+        "noqueue queued a frame"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/tc", tc_noqueue_sends_or_drops);
+
+/// `ip link set dev X txqueuelen 1` (`netif_change_tx_queue_len` →
+/// `pfifo_fast_change_tx_queue_len`): each band keeps its oldest frame and
+/// frees the rest; later frames see the new length.
+fn tc_txqueuelen_resizes_pfifo_fast() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let (nic, dev, name) = setup("tclen%d");
+    let ifindex = iface::ifindex_of(&name).unwrap_or(0);
+    let q = nic.q();
+    q.stop();
+    for tag in 1..=4u8 {
+        let _ = send(&dev, tag, 0);
+    }
+    let held = q.qdisc_len();
+    let mut p = alloc::vec![0u8; 16];
+    p[4..8].copy_from_slice(&(ifindex as i32).to_ne_bytes());
+    p.extend(nla(13, &1u32.to_ne_bytes()));
+    let replies = crate::netlink_route::build_replies_with_options(
+        &nl_msg(RTM_SETLINK, F_REQUEST | F_ACK, &p),
+        None,
+        crate::netlink_route::ReplyOptions {
+            net_admin: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_or_default();
+    let ack = replies
+        .iter()
+        .any(|r| r.len() >= 20 && r[16..20] == [0, 0, 0, 0]);
+    let len = iface::lookup(&name).map_or(0, |d| d.tx_queue_len);
+    let trimmed = q.qdisc_len();
+    let dev = iface::lookup(&name).expect("registered");
+    let over = send(&dev, 5, 0);
+    let _ = q.wake();
+    q.run_wakeups();
+    let order = nic.posted();
+    iface::unregister(&name);
+    kt_assert_eq!(held, 4, "one requeued frame and three in band 1");
+    kt_assert!(ack && len == 1);
+    kt_assert_eq!(trimmed, 2, "the band kept more than tx_queue_len");
+    kt_assert_eq!(over, Err(()));
+    kt_assert_eq!(order, alloc::vec![1, 2]);
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/tc", tc_txqueuelen_resizes_pfifo_fast);
 
 // ── skb fields reaching queue selection (`net/tx-skb`) ─────────────────
 

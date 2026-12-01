@@ -330,6 +330,8 @@ struct LinkInfo {
     /// The device's link kind (`dev->rtnl_link_ops->kind`), for the dump's
     /// kind filter.
     kind: Option<&'static str>,
+    /// `dev->qdisc->ops->id` (`IFLA_QDISC`).
+    qdisc: &'static str,
 }
 
 fn link_stats64(stats: Option<&crate::iface::IfaceCounterSnapshot>) -> Vec<u8> {
@@ -399,7 +401,9 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32) -> Vec<u8> {
         push_rtattr(&mut body, IFLA_BROADCAST, &[0xFF; 6]);
     }
     push_rtattr(&mut body, IFLA_MTU, &link.mtu.to_le_bytes());
-    push_rtattr(&mut body, IFLA_QDISC, b"noqueue\0");
+    let mut qdisc = Vec::from(link.qdisc.as_bytes());
+    qdisc.push(0);
+    push_rtattr(&mut body, IFLA_QDISC, &qdisc);
     push_rtattr(&mut body, IFLA_TXQLEN, &link.tx_queue_len.to_ne_bytes());
     let running = link.flags & IFF_UP != 0 && link.carrier;
     push_rtattr(
@@ -833,7 +837,14 @@ fn mqprio_options(m: &crate::nic::Mqprio) -> Vec<u8> {
     opts
 }
 
-fn build_qdisc_messages(link: &LinkInfo, seq: u32, pid: u32) -> Vec<Vec<u8>> {
+/// A device without an offload qdisc: its software qdiscs when it has a
+/// transmit-queue contract (`tc::dump_messages`), else `noqueue`.
+fn software_or_noqueue(net_ns_id: u64, link: &LinkInfo, seq: u32, pid: u32) -> Vec<Vec<u8>> {
+    tc::dump_messages(net_ns_id, link.ifindex, seq, pid)
+        .unwrap_or_else(|| alloc::vec![build_newqdisc(link.ifindex, seq, pid)])
+}
+
+fn build_qdisc_messages(net_ns_id: u64, link: &LinkInfo, seq: u32, pid: u32) -> Vec<Vec<u8>> {
     if let Some((m, handle)) = crate::iface::mqprio(&link.name) {
         return alloc::vec![build_qdisc_msg(
             link.ifindex,
@@ -846,14 +857,14 @@ fn build_qdisc_messages(link: &LinkInfo, seq: u32, pid: u32) -> Vec<Vec<u8>> {
         )];
     }
     let Ok(sched) = crate::nic::with_control(&link.name, |nic| nic.traffic_schedule()) else {
-        return alloc::vec![build_newqdisc(link.ifindex, seq, pid)];
+        return software_or_noqueue(net_ns_id, link, seq, pid);
     };
     let active = !sched.gates.is_empty()
         || !sched.shapers.is_empty()
         || sched.launch_time_queues != 0
         || sched.preemptible_queues != 0;
     if !active {
-        return alloc::vec![build_newqdisc(link.ifindex, seq, pid)];
+        return software_or_noqueue(net_ns_id, link, seq, pid);
     }
     let mut out = Vec::new();
     if !sched.gates.is_empty() || sched.preemptible_queues != 0 || sched.base_time_ns != 0 {
@@ -964,7 +975,7 @@ fn build_qdisc_messages(link: &LinkInfo, seq: u32, pid: u32) -> Vec<Vec<u8>> {
         }
     }
     if out.is_empty() {
-        out.push(build_newqdisc(link.ifindex, seq, pid));
+        return software_or_noqueue(net_ns_id, link, seq, pid);
     }
     out
 }
@@ -1042,6 +1053,7 @@ fn enumerate_in(net_ns_id: u64) -> (Vec<LinkInfo>, Vec<AddrInfo>) {
             netdev_group: 0,
             stats: Some(lo.stats),
             kind: None,
+            qdisc: "noqueue",
         });
         for (addr, prefix_len) in lo.ipv4 {
             addrs.push(AddrInfo {
@@ -1076,6 +1088,7 @@ fn push_initial_loopback(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut 
             .into_iter()
             .find(|stats| stats.name == "lo"),
         kind: None,
+        qdisc: "noqueue",
     });
     addrs.push(AddrInfo {
         ifindex: 1,
@@ -1118,6 +1131,9 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
             netdev_group: nic.netdev_group,
             stats: Some(nic.stats.clone()),
             kind: link_ops::ops_of(&nic.name).map(|ops| ops.kind),
+            qdisc: nic
+                .tx_backpressure()
+                .map_or("noqueue", crate::txq::root_qdisc_id),
         });
         let configured = crate::iface::get_addrs(&nic.name);
         for (address, prefix_len) in &configured {
@@ -1175,6 +1191,7 @@ fn enumerate_devices_in(net_ns_id: u64, links: &mut Vec<LinkInfo>, addrs: &mut V
             netdev_group: 0,
             stats: None,
             kind: None,
+            qdisc: "noqueue",
         });
     }
 }
@@ -2048,6 +2065,31 @@ fn apply_qdisc_mutation(
     {
         return apply_mqprio(msg_type, request, handle, parent, target);
     }
+    // The software qdiscs of a device with a transmit-queue contract
+    // (`mq`, `pfifo_fast`, `pfifo`, `noqueue`); a kind-less delete names
+    // one when no offload schedule is installed.
+    if let Some(dev) = crate::iface::lookup_in(authority.net_ns_id, target) {
+        let software = match kind {
+            Some(k) => tc::software_kind(k),
+            None => {
+                msg_type == RTM_DELQDISC
+                    && !crate::nic::with_control(target, |nic| nic.traffic_schedule()).is_ok_and(
+                        |s| {
+                            !s.gates.is_empty()
+                                || !s.shapers.is_empty()
+                                || s.launch_time_queues != 0
+                                || s.preemptible_queues != 0
+                        },
+                    )
+                    && tc::owns(&dev, parent, handle)
+            }
+        };
+        if software {
+            let nl_flags = u16::from_ne_bytes([request[6], request[7]]);
+            let options = find_attr(request, 20, TCA_OPTIONS);
+            return tc::modify(&dev, msg_type, nl_flags, handle, parent, kind, options);
+        }
+    }
     let mut sched = crate::nic::with_control(target, |nic| nic.traffic_schedule())?;
 
     if msg_type == RTM_DELQDISC {
@@ -2605,6 +2647,11 @@ fn apply_mutation(
                 admin
                     .set_mac(mac.try_into().map_err(|_| EINVAL)?)
                     .map_err(link_admin_errno)?;
+            }
+            // `do_setlink` → `netif_change_tx_queue_len` (`NLA_U32`).
+            if let Some(len) = find_attr(request, 16, IFLA_TXQLEN) {
+                let len: [u8; 4] = len.get(..4).ok_or(EINVAL)?.try_into().map_err(|_| EINVAL)?;
+                crate::iface::change_tx_queue_len(admin.iface_name(), u32::from_ne_bytes(len))?;
             }
             if let Some(xdp) = find_attr(request, 16, IFLA_XDP) {
                 setlink_xdp(admin.iface_name(), xdp)?;
@@ -3384,6 +3431,8 @@ pub fn successful_mutation_notifications_in(
 mod dump;
 #[path = "netlink_route/link_ops.rs"]
 pub mod link_ops;
+#[path = "netlink_route/tc.rs"]
+mod tc;
 
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "netlink_route/tests.rs"]

@@ -206,6 +206,70 @@ pub const PFIFO_FAST_BANDS: usize = 3;
 pub const PRIO2BAND: [u8; TC_PRIO_MAX as usize + 1] =
     [1, 2, 2, 2, 1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
 
+/// A queue's qdisc (`Qdisc_ops`): what `tc qdisc` attaches to one transmit
+/// queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum QdiscKind {
+    /// `pfifo_fast` (`TCQ_F_NOLOCK`, three bands of `tx_queue_len` frames):
+    /// the default.
+    PfifoFast = 0,
+    /// `pfifo` (`sch_fifo.c`): one FIFO of `limit` frames, requeued ones
+    /// included.
+    Pfifo = 1,
+    /// `noqueue`: no enqueue; `__dev_queue_xmit` hands the frame to the
+    /// driver or drops it.
+    Noqueue = 2,
+    /// `noop_qdisc` left by deleting a class's qdisc (`mq_graft` with no
+    /// qdisc): every frame is dropped.
+    Noop = 3,
+}
+
+impl QdiscKind {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Pfifo,
+            2 => Self::Noqueue,
+            3 => Self::Noop,
+            _ => Self::PfifoFast,
+        }
+    }
+    /// `Qdisc_ops->id`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::PfifoFast => "pfifo_fast",
+            Self::Pfifo => "pfifo",
+            Self::Noqueue => "noqueue",
+            Self::Noop => "noop",
+        }
+    }
+}
+
+/// A queue qdisc's counters (`gnet_stats_basic` + `gnet_stats_queue`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QdiscStats {
+    pub bytes: u64,
+    pub packets: u64,
+    pub qlen: u32,
+    pub backlog: u64,
+    pub drops: u64,
+    pub requeues: u64,
+    pub overlimits: u64,
+}
+
+impl QdiscStats {
+    /// `gnet_stats_add_basic` + `gnet_stats_add_queue` (`mq_dump`).
+    pub fn add(&mut self, o: &QdiscStats) {
+        self.bytes += o.bytes;
+        self.packets += o.packets;
+        self.qlen += o.qlen;
+        self.backlog += o.backlog;
+        self.drops += o.drops;
+        self.requeues += o.requeues;
+        self.overlimits += o.overlimits;
+    }
+}
+
 /// One frame in a queue's qdisc: the skb with what `dev_hard_start_xmit`
 /// needs to send it later.
 #[derive(Debug)]
@@ -294,6 +358,15 @@ pub struct TxQueue {
     qdisc_sched: AtomicBool,
     qdisc_drops: AtomicU64,
     qdisc_requeues: AtomicU64,
+    /// The attached qdisc's [`QdiscKind`], `tc` handle (0: the default one)
+    /// and `pfifo` limit.
+    qdisc_kind: core::sync::atomic::AtomicU8,
+    qdisc_handle: AtomicU32,
+    fifo_limit: AtomicU32,
+    /// `bstats` (frames that left the qdisc) and `qstats.backlog`.
+    bstats_bytes: AtomicU64,
+    bstats_packets: AtomicU64,
+    backlog: AtomicU64,
     /// This queue, for `__netif_schedule` to list it.
     me: Weak<TxQueue>,
     /// `dev_queue->dql`.
@@ -352,6 +425,12 @@ impl TxQueue {
             qdisc_sched: AtomicBool::new(false),
             qdisc_drops: AtomicU64::new(0),
             qdisc_requeues: AtomicU64::new(0),
+            qdisc_kind: core::sync::atomic::AtomicU8::new(QdiscKind::PfifoFast as u8),
+            qdisc_handle: AtomicU32::new(0),
+            fifo_limit: AtomicU32::new(0),
+            bstats_bytes: AtomicU64::new(0),
+            bstats_packets: AtomicU64::new(0),
+            backlog: AtomicU64::new(0),
             me: me.clone(),
             dql: crate::dql::Dql::default(),
             uses_bql,
@@ -654,9 +733,27 @@ impl TxQueue {
         skb: QdiscSkb,
         limit: u32,
     ) -> Result<(), QdiscSkb> {
-        let band = usize::from(PRIO2BAND[(skb.priority & TC_PRIO_MAX) as usize]);
+        let kind = self.qdisc_kind();
+        // `pfifo_enqueue`: one FIFO (band 0) of `sch->limit` frames counted
+        // with the requeued ones (`sch->q.qlen`).
+        let (band, full) = match kind {
+            QdiscKind::PfifoFast => {
+                let band = usize::from(PRIO2BAND[(skb.priority & TC_PRIO_MAX) as usize]);
+                (band, None)
+            }
+            QdiscKind::Pfifo => (0, Some(self.fifo_limit.load(Ordering::SeqCst))),
+            QdiscKind::Noqueue | QdiscKind::Noop => {
+                self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
+                return Err(skb);
+            }
+        };
+        let len = u64::from(skb.frame.len());
         let mut state = self.qdisc.lock();
-        if state.bands[band].len() >= limit as usize {
+        let over = match full {
+            Some(limit) => self.qdisc_len() >= limit,
+            None => state.bands[band].len() >= limit as usize,
+        };
+        if over {
             drop(state);
             self.qdisc_drops.fetch_add(1, Ordering::Relaxed);
             return Err(skb);
@@ -664,7 +761,63 @@ impl TxQueue {
         Self::note_dev(&mut state, dev, queue);
         state.bands[band].push_back(skb);
         self.qlen.fetch_add(1, Ordering::SeqCst);
+        self.backlog.fetch_add(len, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// The attached qdisc's kind.
+    pub fn qdisc_kind(&self) -> QdiscKind {
+        QdiscKind::from_u8(self.qdisc_kind.load(Ordering::SeqCst))
+    }
+    /// The attached qdisc's `tc` handle; 0 for the default qdisc.
+    pub fn qdisc_handle(&self) -> u32 {
+        self.qdisc_handle.load(Ordering::SeqCst)
+    }
+    /// `pfifo`'s `limit`.
+    pub fn qdisc_limit(&self) -> u32 {
+        self.fifo_limit.load(Ordering::SeqCst)
+    }
+    /// The qdisc's counters (`tc -s qdisc`).
+    pub fn qdisc_stats(&self) -> QdiscStats {
+        QdiscStats {
+            bytes: self.bstats_bytes.load(Ordering::Relaxed),
+            packets: self.bstats_packets.load(Ordering::Relaxed),
+            qlen: self.qdisc_len(),
+            backlog: self.backlog.load(Ordering::Relaxed),
+            drops: self.qdisc_drops(),
+            requeues: self.qdisc_requeues(),
+            overlimits: 0,
+        }
+    }
+    /// `qdisc_bstats_update`: a frame left the qdisc (bypass or dequeue).
+    pub(crate) fn bstats_update(&self, len: u32) {
+        self.bstats_bytes
+            .fetch_add(u64::from(len), Ordering::Relaxed);
+        self.bstats_packets.fetch_add(1, Ordering::Relaxed);
+    }
+    /// `dev_graft_qdisc`: `kind` (handle, `pfifo` limit) replaces the
+    /// queue's qdisc; the old one is reset (`qdisc_reset`, its frames
+    /// dropped) and its counters go with it.
+    pub(crate) fn qdisc_graft(
+        &self,
+        dev: Option<&crate::iface::NetIfaceSnapshot>,
+        kind: QdiscKind,
+        handle: u32,
+        limit: u32,
+    ) {
+        self.qdisc_purge(dev);
+        self.qdisc_drops.store(0, Ordering::Relaxed);
+        self.qdisc_requeues.store(0, Ordering::Relaxed);
+        self.bstats_bytes.store(0, Ordering::Relaxed);
+        self.bstats_packets.store(0, Ordering::Relaxed);
+        self.backlog.store(0, Ordering::Relaxed);
+        self.fifo_limit.store(limit, Ordering::SeqCst);
+        self.qdisc_handle.store(handle, Ordering::SeqCst);
+        self.qdisc_kind.store(kind as u8, Ordering::SeqCst);
+    }
+    /// `fifo_init` as `pfifo`'s `change`: a new `limit`.
+    pub(crate) fn qdisc_set_limit(&self, limit: u32) {
+        self.fifo_limit.store(limit, Ordering::SeqCst);
     }
 
     /// `dev_requeue_skb`: a frame the driver refused goes back ahead of the
@@ -677,12 +830,14 @@ impl TxQueue {
         queue: u16,
         skb: QdiscSkb,
     ) {
+        let len = u64::from(skb.frame.len());
         {
             let mut state = self.qdisc.lock();
             Self::note_dev(&mut state, dev, queue);
             state.requeued.push_front(skb);
         }
         self.qlen.fetch_add(1, Ordering::SeqCst);
+        self.backlog.fetch_add(len, Ordering::Relaxed);
         self.qdisc_requeues.fetch_add(1, Ordering::Relaxed);
         self.wake_pending.store(true, Ordering::SeqCst);
         self.qdisc_missed.store(true, Ordering::SeqCst);
@@ -694,6 +849,8 @@ impl TxQueue {
     fn qdisc_requeue_list(&self, mut list: VecDeque<QdiscSkb>) {
         let n = list.len();
         if n != 0 {
+            let bytes: u64 = list.iter().map(|s| u64::from(s.frame.len())).sum();
+            self.backlog.fetch_add(bytes, Ordering::Relaxed);
             let mut state = self.qdisc.lock();
             while let Some(skb) = list.pop_back() {
                 state.requeued.push_front(skb);
@@ -716,6 +873,7 @@ impl TxQueue {
         if frames.is_empty() {
             return;
         }
+        self.backlog.store(0, Ordering::Relaxed);
         self.qlen.fetch_sub(frames.len() as u32, Ordering::SeqCst);
         self.qdisc_drops
             .fetch_add(frames.len() as u64, Ordering::Relaxed);
@@ -900,6 +1058,8 @@ impl TxQueue {
             let skb = state.requeued.pop_front()?;
             drop(state);
             self.qlen.fetch_sub(1, Ordering::SeqCst);
+            self.backlog
+                .fetch_sub(u64::from(skb.frame.len()), Ordering::Relaxed);
             return Some((skb, VecDeque::new()));
         }
         if self.xmit_stopped() {
@@ -933,6 +1093,10 @@ impl TxQueue {
         loop {
             if let Some(skb) = state.band_dequeue() {
                 self.qlen.fetch_sub(1, Ordering::SeqCst);
+                // `qdisc_update_stats_at_dequeue`.
+                self.backlog
+                    .fetch_sub(u64::from(skb.frame.len()), Ordering::Relaxed);
+                self.bstats_update(skb.frame.len());
                 return Some(skb);
             }
             if need_retry
@@ -1181,6 +1345,120 @@ pub fn linkwatch_do_dev(dev: &crate::iface::NetIfaceSnapshot) {
 /// device's new queues take the state the link watch gave the device.
 pub fn linkwatch_attach(dev: &crate::iface::NetIfaceSnapshot) {
     linkwatch_do_dev(dev);
+}
+
+// ── the device's root qdisc (`dev->qdisc`) and `tc` handles ────────────
+
+/// What `dev->qdisc` is for a device with a transmit-queue contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootQdisc {
+    /// `mq` with this handle; each queue's qdisc is the leaf of class
+    /// `<handle>:<queue + 1>`.
+    Mq { handle: u32 },
+    /// The queues' own qdisc (`dev_graft_qdisc` on every queue): a
+    /// single-queue device's default, or one kind grafted at the root.
+    Queues,
+}
+
+struct RootEntry {
+    driver: Weak<dyn TxBackpressure>,
+    root: RootQdisc,
+}
+
+static ROOTS: IrqSafeSpinLock<Vec<RootEntry>> = IrqSafeSpinLock::new(Vec::new());
+
+/// `dev->qdisc` of the device `driver` serves. `attach_default_qdiscs`
+/// gives a multi-queue device `mq` (handle 0) and a single-queue one its
+/// queue's qdisc.
+pub fn root_qdisc(driver: &Arc<dyn TxBackpressure>) -> RootQdisc {
+    ROOTS
+        .lock()
+        .iter()
+        .find(|e| core::ptr::addr_eq(e.driver.as_ptr(), Arc::as_ptr(driver)))
+        .map(|e| e.root)
+        .unwrap_or(if driver.tx_queue_count() > 1 {
+            RootQdisc::Mq { handle: 0 }
+        } else {
+            RootQdisc::Queues
+        })
+}
+
+/// Record `dev->qdisc` for `driver`'s device; entries of contracts that
+/// went away are dropped.
+pub(crate) fn set_root_qdisc(driver: &Arc<dyn TxBackpressure>, root: RootQdisc) {
+    let mut roots = ROOTS.lock();
+    roots.retain(|e| e.driver.strong_count() != 0);
+    match roots
+        .iter_mut()
+        .find(|e| core::ptr::addr_eq(e.driver.as_ptr(), Arc::as_ptr(driver)))
+    {
+        Some(e) => e.root = root,
+        None => roots.push(RootEntry {
+            driver: Arc::downgrade(driver),
+            root,
+        }),
+    }
+}
+
+/// `dev->qdisc->ops->id` (`IFLA_QDISC`).
+pub fn root_qdisc_id(driver: &Arc<dyn TxBackpressure>) -> &'static str {
+    match root_qdisc(driver) {
+        RootQdisc::Mq { .. } => "mq",
+        RootQdisc::Queues => driver
+            .tx_queue(0)
+            .map_or("noqueue", |q| q.qdisc_kind().id()),
+    }
+}
+
+/// `dev_qdisc_change_tx_queue_len`: every `pfifo_fast` (the only kind with
+/// `change_tx_queue_len`) resizes its bands to the device's new
+/// `tx_queue_len`; frames past the new length are freed, the newest first
+/// (`ptr_ring_resize`).
+pub fn dev_qdisc_change_tx_queue_len(dev: &crate::iface::NetIfaceSnapshot) {
+    for_each_tx_queue(dev, |q| {
+        if q.qdisc_kind() != QdiscKind::PfifoFast {
+            return;
+        }
+        let mut freed = Vec::new();
+        {
+            let mut state = q.qdisc.lock();
+            for band in &mut state.bands {
+                while band.len() > dev.tx_queue_len as usize {
+                    if let Some(skb) = band.pop_back() {
+                        freed.push(skb);
+                    }
+                }
+            }
+        }
+        let bytes: u64 = freed.iter().map(|s| u64::from(s.frame.len())).sum();
+        q.qlen.fetch_sub(freed.len() as u32, Ordering::SeqCst);
+        q.backlog.fetch_sub(bytes, Ordering::Relaxed);
+        for skb in freed {
+            dev.tx_return(skb.frame);
+        }
+    });
+}
+
+/// `qdisc_alloc_handle`'s cursor (`autohandle`), shared by every device.
+static AUTOHANDLE: AtomicU32 = AtomicU32::new(0x8000_0000);
+
+/// `qdisc_alloc_handle`: the first auto-handle major (`8000:`..`fffe:`)
+/// after the last one handed out that `in_use` does not report, wrapping
+/// once; `None` (`-ENOSPC`) when all are taken.
+pub(crate) fn qdisc_alloc_handle(in_use: impl Fn(u32) -> bool) -> Option<u32> {
+    const BASE: u32 = 0x8000;
+    const END: u32 = 0xFFFE;
+    const COUNT: u32 = END - BASE + 1;
+    let auto = AUTOHANDLE.load(Ordering::SeqCst);
+    let start = ((auto >> 16).wrapping_sub(BASE).wrapping_add(1)) % COUNT;
+    for i in 0..COUNT {
+        let handle = (((start + i) % COUNT) + BASE) << 16;
+        if !in_use(handle) {
+            AUTOHANDLE.store(handle, Ordering::SeqCst);
+            return Some(handle);
+        }
+    }
+    None
 }
 
 /// What `dev_hard_start_xmit` did with a frame from the qdisc.
