@@ -2104,20 +2104,49 @@ receiving CPU, so a backlog carries merged frames.
   connected TCB (`sock_rps_save_rxhash`, from the receive core's per-CPU
   current hash) and `recv` on an ESTABLISHED connection records the flow
   for the calling CPU (`inet_recvmsg` → `sock_rps_record_flow`).
-- `rps::softnet_stat(cpu)`: processed, dropped, received_rps.
+- `rps::softnet_stat(cpu)`: processed, dropped, received_rps;
+  `rps::render_softnet_stat()` is `softnet_seq_show` (a line per online
+  CPU, fifteen `%08x` columns: processed — every `__netif_receive_skb_core`
+  round on the CPU, `rps::note_processed` —, dropped, `time_squeeze` (0),
+  four retired fastroute counters and `cpu_collision` (0), received_rps —
+  the IPIs `napi_schedule_rps` sends to another CPU's empty backlog —,
+  the flow-limit count, the backlog length, the CPU, the input and process
+  queue lengths; NARF has no separate process queue, so that one is 0).
+- `skb_flow_limit` in `enqueue_to_backlog`: with a table for the
+  enqueueing CPU (`rps::store_flow_limit_cpu_bitmap` /
+  `show_flow_limit_cpu_bitmap`, `flow_limit_cpu_sysctl`;
+  `rps::set_flow_limit_table_len` / `flow_limit_table_len`,
+  `flow_limit_table_len_sysctl`, a power of two or `EINVAL`, default 4096,
+  read when a table is allocated) and the target backlog at least half
+  full, a flow holding more than 64 of the last 128 `FLOW_LIMIT_HISTORY`
+  slots is dropped (`cpu_backlog_drop`). A frame for a device that is not
+  running drops without counting on the CPU (`bad_dev`).
+- `rps_default_mask` per namespace (`rps::show_rps_default_mask(ns)` /
+  `store_rps_default_mask(ns, text)`, `rps_default_mask_sysctl`; no
+  isolated CPUs, so `rps_cpumask_housekeeping` keeps the mask):
+  `rps::rx_queue_default_mask(ns, ifindex, queue)` gives a queue created
+  afterwards the mask as its map when it is not empty
+  (`rx_queue_add_kobject` → `rx_queue_default_mask`; sysfs calls it for
+  every `queues/rx-<n>` it creates).
+- `rps::netif_set_real_num_rx_queues(name, old, new)`: the queues past
+  `new` lose their map and flow table (`rx_queue_release`) and sysfs
+  re-publishes the device (`NetSysfsEvent::Updated`), adding or removing
+  `queues/rx-<n>`; `ETHTOOL_SCHANNELS` (ioctl and netlink) calls it after
+  a successful `set_channels`, and a driver that changes its RX queue count
+  otherwise calls it where Linux calls `netif_set_real_num_rx_queues`.
 
 Files (installed by `narf-userspace` at `init_per_task_state` over
 `narf_filesystem::sysfs::install_net_rx_queue_hooks` and `register_sysctl`):
 `/sys/class/net/<dev>/queues/rx-<n>/rps_cpus` and `rps_flow_cnt` for
 `n < real_num_rx_queues` (`rps::real_num_rx_queues`: the driver's channel
-count, else 1; stores need CAP_NET_ADMIN, `EPERM`), and
-`/proc/sys/net/core/rps_sock_flow_entries`.
+count, else 1; stores need CAP_NET_ADMIN, `EPERM`; `EOVERFLOW` and `ERANGE`
+reach `write(2)` unchanged), `/proc/sys/net/core/rps_sock_flow_entries`,
+`rps_default_mask` (the caller's namespace), `flow_limit_cpu_bitmap`,
+`flow_limit_table_len`, and `/proc/net/softnet_stat`.
 
-LINUX-GAP: accelerated RFS (`ndo_rx_flow_steer`), `skb_flow_limit`,
-`rps_default_mask`, `/proc/net/softnet_stat` and UDP `sk_rxhash` are not
-implemented; the `queues/rx-<n>` directories are
-built when the device is published and do not follow a later channel
-change.
+LINUX-GAP: accelerated RFS (`ndo_rx_flow_steer`) and UDP `sk_rxhash` are
+not implemented; `net.core.netdev_max_backlog` is not wired to
+`NETDEV_MAX_BACKLOG`.
 
 ### VLAN devices (`vlan`, Linux `net/8021q`)
 

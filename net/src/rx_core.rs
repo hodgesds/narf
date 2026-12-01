@@ -384,7 +384,8 @@ fn receive_core(
     // `skb->dev` once a VLAN device took the frame over.
     let mut steered: Option<Box<NetIfaceSnapshot>> = None;
     loop {
-        // `another_round`.
+        // `another_round`: `__this_cpu_inc(softnet_data.processed)`.
+        crate::rps::note_processed();
         let next = {
             let here = steered.as_deref().or(orig);
             if let Some(vdev) = steered.as_deref() {

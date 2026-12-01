@@ -334,3 +334,151 @@ fn smoke_rfs_steers_to_recorded_cpu() -> TestResult {
     })
 }
 kernel_test_in!("net/rps", smoke_rfs_steers_to_recorded_cpu);
+
+/// The `index`-th (0-based) `%08x` column of `cpu`'s `/proc/net/softnet_stat`
+/// line (`softnet_seq_show`; column 12 is the CPU).
+fn softnet_column(cpu: u32, index: usize) -> Option<u32> {
+    rps::render_softnet_stat().lines().find_map(|line| {
+        let cols: Vec<u32> = line
+            .split(' ')
+            .filter_map(|c| u32::from_str_radix(c, 16).ok())
+            .collect();
+        (cols.len() == 15 && cols[12] == cpu).then(|| cols[index])
+    })
+}
+
+/// A frame from the peer with a driver L4 hash, through the metadata entry
+/// on RX queue 0.
+fn rx_hashed(sport: u16, hash: u32) {
+    let mut f = tcp_frame(PEER_IP, LOCAL_IP, sport, 9);
+    let meta = crate::RxMeta {
+        rx_hash: hash,
+        rx_hash_type: crate::RxHashType::L4,
+        ..crate::RxMeta::default()
+    };
+    crate::tcp_stack::rx_handler_meta(None, IFACE, &mut f, &meta, Some(0), false);
+}
+
+/// `skb_flow_limit`: with `flow_limit_cpu_bitmap` naming the enqueueing CPU,
+/// once the target backlog is half full (`qlen >= max_backlog >> 1`) a flow
+/// owning more than `FLOW_LIMIT_HISTORY / 2` (64) of the last 128 history
+/// slots is dropped: counted in `drop_counters`, the device's `rx_dropped`
+/// and the flow-limit count (`softnet_stat` column 11). Without a table the
+/// same frame is queued.
+fn smoke_rps_flow_limit_drops_a_dominant_flow() -> TestResult {
+    isolated(|ifindex| {
+        let me = this_cpu();
+        let _ = rps::store_rps_map(ifindex, 0, &alloc::format!("{:x}", 1u64 << me));
+        if rps::store_flow_limit_cpu_bitmap(&alloc::format!("{:x}\n", 1u64 << me)).is_err()
+            || rps::show_flow_limit_cpu_bitmap() != pb(1 << me)
+        {
+            return TestResult::Fail("flow_limit_cpu_bitmap did not take this CPU");
+        }
+        for i in 0..rps::NETDEV_MAX_BACKLOG as u32 / 2 {
+            rx_hashed(20000 + i as u16, 0x1000 + i);
+        }
+        let half = rps::__backlog_len(me as usize);
+        if half != rps::NETDEV_MAX_BACKLOG / 2 {
+            return TestResult::Fail("the filler frames did not all wait in the backlog");
+        }
+        let dropped0 = softnet_column(me, 1).unwrap_or(0);
+        for _ in 0..64 {
+            rx_hashed(30000, 1);
+        }
+        if rps::__backlog_len(me as usize) != half + 64 {
+            return TestResult::Fail("a flow under the limit was dropped");
+        }
+        rx_hashed(30000, 1);
+        if rps::__backlog_len(me as usize) != half + 64
+            || softnet_column(me, 10) != Some(1)
+            || softnet_column(me, 1) != Some(dropped0 + 1)
+        {
+            return TestResult::Fail("the 65th frame of one flow was not dropped and counted");
+        }
+        // Another flow still passes.
+        rx_hashed(30001, 2);
+        if rps::__backlog_len(me as usize) != half + 65 {
+            return TestResult::Fail("the flow limit dropped an unrelated flow");
+        }
+        if rps::store_flow_limit_cpu_bitmap("0\n").is_err()
+            || rps::show_flow_limit_cpu_bitmap() != pb(0)
+        {
+            return TestResult::Fail("an empty flow_limit_cpu_bitmap kept a table");
+        }
+        rx_hashed(30000, 1);
+        if rps::__backlog_len(me as usize) != half + 66 {
+            return TestResult::Fail("without a flow-limit table the frame was dropped");
+        }
+        if rps::set_flow_limit_table_len(1000) != Err(22) || rps::flow_limit_table_len() != 4096 {
+            return TestResult::Fail("a table length that is not a power of two must be -EINVAL");
+        }
+        if rps::set_flow_limit_table_len(256).is_err() || rps::flow_limit_table_len() != 256 {
+            return TestResult::Fail("flow_limit_table_len 256 was refused");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("net/rps", smoke_rps_flow_limit_drops_a_dominant_flow);
+
+/// `softnet_seq_show`: a line per online CPU, fifteen `%08x` columns with the
+/// CPU in column 12; `processed` counts each `__netif_receive_skb_core`
+/// round on the CPU, steered or not; the backlog length is columns 11/13.
+fn smoke_rps_softnet_stat_lines() -> TestResult {
+    isolated(|_| {
+        let me = this_cpu();
+        let text = rps::render_softnet_stat();
+        let online = (0..narf_lib::smp::cpu_count().min(64))
+            .filter(|c| narf_lib::smp::is_online(*c))
+            .count();
+        if text.lines().count() != online
+            || text
+                .lines()
+                .any(|l| l.split(' ').count() != 15 || l.split(' ').any(|c| c.len() != 8))
+        {
+            return TestResult::Fail("softnet_stat lines are not fifteen %08x columns per CPU");
+        }
+        let before = softnet_column(me, 0).unwrap_or(0);
+        rx_hashed(30100, 5);
+        if softnet_column(me, 0) != Some(before.wrapping_add(1)) {
+            return TestResult::Fail("a received frame did not count as processed on this CPU");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("net/rps", smoke_rps_softnet_stat_lines);
+
+/// `rps_default_mask` (per namespace): `cpumask_parse`'s errors, `%*pb`
+/// read-back, and `rx_queue_default_mask` giving a new queue the mask as
+/// its map only in the mask's namespace and only when it is not empty.
+fn smoke_rps_default_mask_seeds_new_queues() -> TestResult {
+    isolated(|ifindex| {
+        let me = this_cpu();
+        if rps::show_rps_default_mask(0) != pb(0) {
+            return TestResult::Fail("an unset rps_default_mask does not read as cpu_none_mask");
+        }
+        if rps::store_rps_default_mask(0, "zz") != Err(22)
+            || rps::store_rps_default_mask(0, "123456789") != Err(75)
+        {
+            return TestResult::Fail("rps_default_mask parse errors are not bitmap_parse's");
+        }
+        rps::rx_queue_default_mask(0, ifindex, 3);
+        if rps::show_rps_map(ifindex, 3) != pb(0) || rps::rps_needed() {
+            return TestResult::Fail("an empty default mask installed a map");
+        }
+        if rps::store_rps_default_mask(0, &alloc::format!("{:x}\n", 1u64 << me)).is_err()
+            || rps::show_rps_default_mask(0) != pb(1 << me)
+        {
+            return TestResult::Fail("rps_default_mask does not read back the stored CPU");
+        }
+        rps::rx_queue_default_mask(77, ifindex, 2);
+        if rps::show_rps_map(ifindex, 2) != pb(0) {
+            return TestResult::Fail("another namespace's queue took this namespace's mask");
+        }
+        rps::rx_queue_default_mask(0, ifindex, 3);
+        if rps::show_rps_map(ifindex, 3) != pb(1 << me) || !rps::rps_needed() {
+            return TestResult::Fail("a new queue did not take rps_default_mask as its map");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("net/rps", smoke_rps_default_mask_seeds_new_queues);

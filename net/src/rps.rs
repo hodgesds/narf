@@ -25,13 +25,18 @@
 //!   deep, a device that is not running drops), processed by that CPU's
 //!   backlog task (`process_backlog`: the receive core without RPS).
 //!
+//! * [`skb_flow_limit`]: with `flow_limit_cpu_bitmap` set for the enqueueing
+//!   CPU, a flow holding more than half of the last `FLOW_LIMIT_HISTORY`
+//!   enqueues is dropped once the target backlog is half full.
+//! * `rps_default_mask` (per namespace) seeds the map of every RX queue
+//!   created afterwards ([`rx_queue_default_mask`], `rx_queue_add_kobject`);
+//!   [`netif_set_real_num_rx_queues`] drops the state of queues a channel
+//!   change removed (`rx_queue_release`).
+//!
 //! NARF has no per-CPU softirq: the backlog of a CPU is drained by a task
 //! pinned to it in softirq work class (the pump spec `napi::rx_pump_spec`),
 //! woken on the first frame of an empty queue (`napi_schedule_rps`). No
 //! scheduler-core change is involved.
-//!
-//! LINUX-GAP: accelerated RFS (`ndo_rx_flow_steer`, `rx_cpu_rmap`) is not
-//! implemented; `skb_flow_limit` (`flow_limit_cpu_bitmap`) is not.
 
 extern crate alloc;
 
@@ -366,7 +371,16 @@ pub fn show_rps_map(ifindex: u32, queue: u16) -> String {
 /// the mask in order; an empty result removes the map. The caller checks
 /// CAP_NET_ADMIN (`-EPERM`).
 pub fn store_rps_map(ifindex: u32, queue: u16, buf: &str) -> Result<(), i32> {
+    // `rps_cpumask_housekeeping`: NARF isolates no CPUs (no `isolcpus` /
+    // `nohz_full` housekeeping masks), so the mask is kept as parsed.
     let mask = bitmap_parse(buf, nr_cpu_ids())?;
+    netdev_rx_queue_set_rps_mask(ifindex, queue, mask);
+    Ok(())
+}
+
+/// `netdev_rx_queue_set_rps_mask`: the online CPUs of `mask` in order; an
+/// empty result removes the map.
+fn netdev_rx_queue_set_rps_mask(ifindex: u32, queue: u16, mask: u64) {
     let cpus: Vec<u32> = (0..MAX_CPUS as u32)
         .filter(|c| mask & (1 << c) != 0 && cpu_online(*c))
         .collect();
@@ -381,7 +395,6 @@ pub fn store_rps_map(ifindex: u32, queue: u16, buf: &str) -> Result<(), i32> {
     } else if had && !has {
         RPS_NEEDED.fetch_sub(1, Ordering::AcqRel);
     }
-    Ok(())
 }
 
 /// `show_rps_dev_flow_table_cnt`.
@@ -508,6 +521,60 @@ pub fn sock_rps_delete_flow(hash: u32) {
         let index = (hash as usize) & (table.len() - 1);
         table[index] = RPS_NO_CPU;
     }
+}
+
+// ── RX queue lifetime (`rx_queue_add_kobject` / `rx_queue_release`) ─────
+
+/// `net->core.rps_default_mask` per namespace (`None` = never written).
+static DEFAULT_MASK: IrqSafeSpinLock<BTreeMap<u64, u64>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+/// `/proc/sys/net/core/rps_default_mask` read (`dump_cpumask` of the mask,
+/// or `cpu_none_mask` before one was written).
+pub fn show_rps_default_mask(net_ns_id: u64) -> String {
+    bitmap_print(DEFAULT_MASK.lock().get(&net_ns_id).copied().unwrap_or(0))
+}
+
+/// `rps_default_mask_sysctl` write: `cpumask_parse` (`EINVAL` / `EOVERFLOW`
+/// as `bitmap_parse`), then `rps_cpumask_housekeeping` (NARF has no
+/// isolated CPUs, so a non-empty mask stays as given).
+pub fn store_rps_default_mask(net_ns_id: u64, buf: &str) -> Result<(), i32> {
+    let mask = bitmap_parse(buf, nr_cpu_ids())?;
+    DEFAULT_MASK.lock().insert(net_ns_id, mask);
+    Ok(())
+}
+
+/// `rx_queue_default_mask`: a new RX queue `queue` of device `ifindex` in
+/// `net_ns_id` takes the namespace's `rps_default_mask` as its map when the
+/// mask is not empty. `rx_queue_add_kobject` calls it for every
+/// `queues/rx-<n>` it creates (registration, a channel increase).
+pub fn rx_queue_default_mask(net_ns_id: u64, ifindex: u32, queue: u16) {
+    let mask = DEFAULT_MASK.lock().get(&net_ns_id).copied().unwrap_or(0);
+    if mask != 0 {
+        netdev_rx_queue_set_rps_mask(ifindex, queue, mask);
+    }
+}
+
+/// `netif_set_real_num_rx_queues(dev, rxq)` after a channel change from
+/// `old` to `new` RX queues on device `name`: `net_rx_queue_update_kobjects`
+/// releases the queues past `new` (`rx_queue_release` frees their
+/// `rps_map` and flow table) and adds the new ones; the sysfs update
+/// creates or removes their `queues/rx-<n>` directories (which applies the
+/// default mask, [`rx_queue_default_mask`]).
+pub fn netif_set_real_num_rx_queues(name: &str, old: u16, new: u16) {
+    if old == new {
+        return;
+    }
+    if let Some(ifindex) = crate::iface::ifindex_of(name) {
+        let mut g = QUEUES.lock();
+        for q in new..old {
+            if let Some(rxq) = g.remove(&(ifindex, q)) {
+                if rxq.map.is_some() {
+                    RPS_NEEDED.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+    crate::iface::net_sysfs_notify(crate::iface::NetSysfsEvent::Updated(name));
 }
 
 // ── Socket side (`sk->sk_rxhash`) ───────────────────────────────────────
@@ -674,10 +741,12 @@ struct Backlog {
     spawned: AtomicBool,
     /// `sd->drop_counters` (`/proc/net/softnet_stat` column 2).
     dropped: AtomicU64,
-    /// `sd->processed`.
+    /// `sd->processed`: rounds of `__netif_receive_skb_core` on this CPU.
     processed: AtomicU64,
-    /// `sd->received_rps`.
+    /// `sd->received_rps`: RPS IPIs this CPU took (`rps_trigger_softirq`).
     received_rps: AtomicU64,
+    /// `sd->flow_limit` (`flow_limit_cpu_bitmap`).
+    flow_limit: IrqSafeSpinLock<Option<alloc::boxed::Box<SdFlowLimit>>>,
 }
 
 static BACKLOGS: [Backlog; MAX_CPUS] = [const {
@@ -688,23 +757,144 @@ static BACKLOGS: [Backlog; MAX_CPUS] = [const {
         dropped: AtomicU64::new(0),
         processed: AtomicU64::new(0),
         received_rps: AtomicU64::new(0),
+        flow_limit: IrqSafeSpinLock::new(None),
     }
 }; MAX_CPUS];
+
+/// `__netif_receive_skb_core`'s `__this_cpu_inc(softnet_data.processed)`,
+/// once per `another_round`.
+pub(crate) fn note_processed() {
+    let cpu = narf_lib::percpu::current_cpu().min(MAX_CPUS - 1);
+    BACKLOGS[cpu].processed.fetch_add(1, Ordering::Relaxed);
+}
+
+// ── Flow limit (`CONFIG_NET_FLOW_LIMIT`) ────────────────────────────────
+
+/// `FLOW_LIMIT_HISTORY` (net/core/dev.h).
+const FLOW_LIMIT_HISTORY: usize = 1 << 7;
+/// `netdev_flow_limit_table_len`.
+static FLOW_LIMIT_TABLE_LEN: AtomicU32 = AtomicU32::new(1 << 12);
+
+/// `struct sd_flow_limit`.
+struct SdFlowLimit {
+    count: u32,
+    log_buckets: u32,
+    history_head: usize,
+    history: [u16; FLOW_LIMIT_HISTORY],
+    buckets: Vec<u8>,
+}
+
+/// `skb_flow_limit(skb, qlen, max_backlog)` with the enqueueing CPU's table:
+/// past half of `max_backlog`, a flow holding more than half of the last
+/// `FLOW_LIMIT_HISTORY` buckets is dropped and counted.
+fn skb_flow_limit(hash: u32, qlen: usize, max_backlog: usize) -> bool {
+    if qlen < max_backlog >> 1 {
+        return false;
+    }
+    let cpu = narf_lib::percpu::current_cpu().min(MAX_CPUS - 1);
+    let mut g = BACKLOGS[cpu].flow_limit.lock();
+    let Some(fl) = g.as_mut() else {
+        return false;
+    };
+    let new_flow = hash_32(hash, fl.log_buckets) as usize;
+    let old_flow = usize::from(fl.history[fl.history_head]);
+    fl.history[fl.history_head] = new_flow as u16;
+    fl.history_head = (fl.history_head + 1) & (FLOW_LIMIT_HISTORY - 1);
+    if let Some(b) = fl.buckets.get_mut(old_flow) {
+        if *b != 0 {
+            *b -= 1;
+        }
+    }
+    let Some(b) = fl.buckets.get_mut(new_flow) else {
+        return false;
+    };
+    *b = b.wrapping_add(1);
+    if usize::from(*b) > FLOW_LIMIT_HISTORY >> 1 {
+        fl.count = fl.count.wrapping_add(1);
+        return true;
+    }
+    false
+}
+
+/// `/proc/sys/net/core/flow_limit_cpu_bitmap` read: the CPUs with a table.
+pub fn show_flow_limit_cpu_bitmap() -> String {
+    let mask = (0..MAX_CPUS)
+        .filter(|c| BACKLOGS[*c].flow_limit.lock().is_some())
+        .fold(0u64, |m, c| m | 1 << c);
+    bitmap_print(mask)
+}
+
+/// `flow_limit_cpu_sysctl` write: `cpumask_parse`, then every possible CPU
+/// in the mask gets a table of `flow_limit_table_len` buckets (one it
+/// already has is kept) and every other loses its table.
+pub fn store_flow_limit_cpu_bitmap(buf: &str) -> Result<(), i32> {
+    let mask = bitmap_parse(buf, nr_cpu_ids())?;
+    let len = FLOW_LIMIT_TABLE_LEN.load(Ordering::Relaxed);
+    for (cpu, b) in BACKLOGS.iter().enumerate() {
+        let want = cpu < 64 && mask & (1 << cpu) != 0;
+        let mut g = b.flow_limit.lock();
+        match (g.is_some(), want) {
+            (true, false) => *g = None,
+            (false, true) => {
+                *g = Some(alloc::boxed::Box::new(SdFlowLimit {
+                    count: 0,
+                    // `ilog2(netdev_flow_limit_table_len)`.
+                    log_buckets: 31 - len.max(1).leading_zeros(),
+                    history_head: 0,
+                    history: [0; FLOW_LIMIT_HISTORY],
+                    buckets: alloc::vec![0; len as usize],
+                }))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `/proc/sys/net/core/flow_limit_table_len` read.
+pub fn flow_limit_table_len() -> u32 {
+    FLOW_LIMIT_TABLE_LEN.load(Ordering::Relaxed)
+}
+
+/// `flow_limit_table_len_sysctl` write: a value that is not a power of two
+/// is `-EINVAL` and leaves the old one; tables already allocated keep
+/// their size.
+pub fn set_flow_limit_table_len(len: i64) -> Result<(), i32> {
+    // `proc_dointvec` into an unsigned int.
+    let len = len as u32;
+    if !len.is_power_of_two() {
+        return Err(EINVAL);
+    }
+    FLOW_LIMIT_TABLE_LEN.store(len, Ordering::Relaxed);
+    Ok(())
+}
 
 /// In tests, backlog tasks are not spawned: the test drains the queues
 /// itself ([`__drain_backlogs_for_test`]).
 static INLINE_FOR_TEST: AtomicBool = AtomicBool::new(false);
 
 /// `enqueue_to_backlog`: `false` (`NET_RX_DROP`) when the CPU's queue is
-/// past `netdev_max_backlog` or the device is not running; the drop counts
-/// on the CPU and in the device's `rx_dropped`.
+/// past `netdev_max_backlog` or [`skb_flow_limit`] drops the flow (counted
+/// on the CPU, `cpu_backlog_drop`), or the device is not running
+/// (`bad_dev`); every drop counts in the device's `rx_dropped`.
 fn enqueue_to_backlog(target: RpsTarget, skb: BacklogSkb, flow: Option<(u32, u16)>) -> bool {
     let cpu = target.cpu as usize;
     let b = &BACKLOGS[cpu];
+    let qlen = b.queue.lock().len();
+    if qlen > NETDEV_MAX_BACKLOG || skb_flow_limit(skb.meta.rx_hash, qlen, NETDEV_MAX_BACKLOG) {
+        b.dropped.fetch_add(1, Ordering::Relaxed);
+        crate::iface::note_rx_drop(&skb.dev.name, 1);
+        return false;
+    }
     let mut q = b.queue.lock();
-    if q.len() > NETDEV_MAX_BACKLOG || !skb.dev.link_up {
+    if q.len() > NETDEV_MAX_BACKLOG {
         drop(q);
         b.dropped.fetch_add(1, Ordering::Relaxed);
+        crate::iface::note_rx_drop(&skb.dev.name, 1);
+        return false;
+    }
+    if !skb.dev.link_up {
+        drop(q);
         crate::iface::note_rx_drop(&skb.dev.name, 1);
         return false;
     }
@@ -726,9 +916,13 @@ fn enqueue_to_backlog(target: RpsTarget, skb: BacklogSkb, flow: Option<(u32, u16
             }
         }
     }
-    b.received_rps.fetch_add(1, Ordering::Relaxed);
     if was_empty {
-        // `napi_schedule_rps`.
+        // `napi_schedule_rps`: another CPU's backlog is kicked by an IPI
+        // (`net_rps_send_ipi` → `rps_trigger_softirq`, which counts
+        // `received_rps` there); this CPU's own is scheduled directly.
+        if target.cpu as usize != narf_lib::percpu::current_cpu() {
+            b.received_rps.fetch_add(1, Ordering::Relaxed);
+        }
         schedule_backlog(target.cpu);
     }
     true
@@ -759,7 +953,6 @@ fn process_backlog(cpu: usize, quota: usize) -> usize {
             break;
         };
         INPUT_QUEUE_HEAD[cpu].fetch_add(1, Ordering::AcqRel);
-        b.processed.fetch_add(1, Ordering::Relaxed);
         crate::rx_core::netif_receive_skb_core(
             Some(&skb.dev),
             skb.name.as_deref(),
@@ -834,6 +1027,47 @@ pub fn softnet_stat(cpu: usize) -> (u64, u64, u64) {
     })
 }
 
+/// `/proc/net/softnet_stat` (`softnet_seq_show`): one line per online CPU,
+/// fifteen `%08x` columns — processed, dropped, `time_squeeze` (NARF's
+/// pumps have no `net_rx_action` budget squeeze to count: 0), the four
+/// retired fastroute counters and `cpu_collision` (0), `received_rps`,
+/// the flow-limit count, the backlog length (`input_qlen + process_qlen`;
+/// NARF drains straight from the input queue, so `process_qlen` is 0), the
+/// CPU and the input and process queue lengths.
+pub fn render_softnet_stat() -> String {
+    use core::fmt::Write as _;
+    let mut out = String::new();
+    for cpu in 0..(nr_cpu_ids() as usize).min(MAX_CPUS) {
+        if !cpu_online(cpu as u32) {
+            continue;
+        }
+        let b = &BACKLOGS[cpu];
+        let input = b.queue.lock().len() as u32;
+        let process = 0u32;
+        let flow_limit = b.flow_limit.lock().as_ref().map_or(0, |fl| fl.count);
+        let _ = writeln!(
+            out,
+            "{:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+            b.processed.load(Ordering::Relaxed) as u32,
+            b.dropped.load(Ordering::Relaxed) as u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            b.received_rps.load(Ordering::Relaxed) as u32,
+            flow_limit,
+            input + process,
+            cpu as u32,
+            input,
+            process,
+        );
+    }
+    out
+}
+
 /// Forget a device's RX queue state (unregister).
 pub(crate) fn remove_device(ifindex: u32) {
     let mut g = QUEUES.lock();
@@ -874,14 +1108,18 @@ pub fn __backlog_len(cpu: usize) -> usize {
     BACKLOGS.get(cpu).map_or(0, |b| b.queue.lock().len())
 }
 
-/// Tests: drop every map and table.
+/// Tests: drop every map and table, the default masks and the flow
+/// limits.
 #[doc(hidden)]
 pub fn __reset_for_test() {
     QUEUES.lock().clear();
     *SOCK_FLOW.lock() = None;
     RPS_NEEDED.store(0, Ordering::Release);
     RFS_NEEDED.store(false, Ordering::Release);
+    DEFAULT_MASK.lock().clear();
+    FLOW_LIMIT_TABLE_LEN.store(1 << 12, Ordering::Relaxed);
     for b in &BACKLOGS {
         b.queue.lock().clear();
+        *b.flow_limit.lock() = None;
     }
 }

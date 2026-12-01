@@ -2004,11 +2004,14 @@ static NET_PUBLICATION: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 /// `net-sysfs.c` `rx_queue_default_groups`: `rps_cpus`, `rps_flow_cnt`):
 /// the device's RX queue count (`real_num_rx_queues`) and show / store by
 /// `(device, queue, attribute)`; a store returns the positive Linux errno.
+/// `added(device, queue)` runs for each `rx-<n>` directory created
+/// (`rx_queue_add_kobject` → `rx_queue_default_mask`).
 #[derive(Clone, Copy, Debug)]
 pub struct NetRxQueueHooks {
     pub count: fn(&str) -> u16,
     pub show: fn(&str, u16, &str) -> String,
     pub store: fn(&str, u16, &str, &[u8]) -> Result<(), i32>,
+    pub added: fn(&str, u16),
 }
 
 static NET_RX_QUEUE_HOOKS: IrqSafeSpinLock<Option<NetRxQueueHooks>> = IrqSafeSpinLock::new(None);
@@ -2038,14 +2041,33 @@ pub(crate) fn net_rx_queue_errno(errno: i32) -> FsError {
     }
 }
 
-/// `rx_queue_add_kobject` for each RX queue of `name` under `kobj`.
+/// `net_rx_queue_update_kobjects(dev, old, real_num_rx_queues)` under
+/// `kobj`: `rx_queue_add_kobject` for each RX queue of `name` that has no
+/// directory yet (the stack then applies `rps_default_mask`), and the
+/// `rx-<n>` directories at or past the count are removed (a channel
+/// change lowered it). Other entries of `queues/` are left alone.
 fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str) {
     let Some(hooks) = *NET_RX_QUEUE_HOOKS.lock() else {
         return;
     };
     let queues = get_or_create_child(kobj, "queues");
-    for q in 0..(hooks.count)(name) {
-        let rx = get_or_create_child(&queues, &format!("rx-{q}"));
+    let count = (hooks.count)(name);
+    for child in queues.child_names() {
+        let stale = child
+            .strip_prefix("rx-")
+            .and_then(|n| n.parse::<u16>().ok())
+            .is_some_and(|n| n >= count);
+        if stale {
+            queues.remove_child(&child);
+        }
+    }
+    for q in 0..count {
+        let dir = format!("rx-{q}");
+        let created = queues.get_child(&dir).is_none();
+        let rx = get_or_create_child(&queues, &dir);
+        if created {
+            (hooks.added)(name, q);
+        }
         for attr in ["rps_cpus", "rps_flow_cnt"] {
             let (show_name, store_name) = (String::from(name), String::from(name));
             kobject_add_writable_attr(
