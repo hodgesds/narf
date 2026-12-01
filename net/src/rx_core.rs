@@ -23,6 +23,7 @@
 extern crate alloc;
 
 use alloc::borrow::Cow;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::iface::NetIfaceSnapshot;
@@ -197,7 +198,7 @@ enum Next {
     /// The frame is freed.
     Drop,
     /// A VLAN device took the frame (`skb->dev` changed): `another_round`.
-    Steered(NetIfaceSnapshot),
+    Steered(Box<NetIfaceSnapshot>),
 }
 
 /// `__netif_receive_skb_core` → `check_vlan_id` for a tag nothing claimed
@@ -368,12 +369,12 @@ fn receive_core(
     }
     let stack = entry != Entry::Hooks;
     // `skb->dev` once a VLAN device took the frame over.
-    let mut steered: Option<NetIfaceSnapshot> = None;
+    let mut steered: Option<Box<NetIfaceSnapshot>> = None;
     loop {
         // `another_round`.
         let next = {
-            let here = steered.as_ref().or(orig);
-            if let Some(vdev) = steered.as_ref() {
+            let here = steered.as_deref().or(orig);
+            if let Some(vdev) = steered.as_deref() {
                 if !generic_xdp(vdev, &mut skb) {
                     return;
                 }
@@ -405,12 +406,12 @@ fn receive_core(
             Next::Steered(vdev) => steered = Some(vdev),
         }
     }
-    let here = steered.as_ref().or(orig);
+    let here = steered.as_deref().or(orig);
     if let Some(here) = here {
         crate::raw_sock::deliver_ptype_base(here, orig.unwrap_or(here), &skb);
     }
     if stack {
-        match steered.as_ref() {
+        match steered.as_deref() {
             Some(vdev) => {
                 crate::tcp_stack::l3_receive(orig, Some(vdev.name.as_str()), vdev.net_ns_id, &skb)
             }

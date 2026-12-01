@@ -50,6 +50,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -610,8 +611,9 @@ pub enum VlanRx {
     /// The VLAN device is down: the frame is freed.
     Dropped,
     /// The frame now belongs to this VLAN device (`skb->dev`): another
-    /// round of the receive core.
-    Steered(NetIfaceSnapshot),
+    /// round of the receive core. Boxed: only a frame a VLAN device claims
+    /// pays for it, the untagged and unclaimed paths return a small value.
+    Steered(Box<NetIfaceSnapshot>),
 }
 
 /// `vlan_do_receive` for the tag present on `skb`, received on `dev`.
@@ -656,7 +658,7 @@ pub fn vlan_do_receive(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> VlanRx {
         bytes,
         skb.pkt_type == crate::raw_sock::PACKET_MULTICAST,
     );
-    VlanRx::Steered(vdev)
+    VlanRx::Steered(Box::new(vdev))
 }
 
 /// `vlan_insert_tag`: a `(tpid, tci)` tag after the MAC addresses.

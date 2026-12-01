@@ -32,6 +32,8 @@ pub type LinkValidateFn = fn(&LinkReq<'_>, Option<&[u8]>) -> Result<(), i32>;
 pub type LinkNewFn = fn(&LinkReq<'_>, Option<&[u8]>) -> Result<String, i32>;
 /// `ops->changelink(dev, tb, data)`.
 pub type LinkChangeFn = fn(&str, Option<&[u8]>) -> Result<(), i32>;
+/// `ops->dellink(dev, head)`.
+pub type LinkDelFn = fn(&str) -> Result<(), i32>;
 
 /// One link kind.
 #[derive(Debug)]
@@ -44,7 +46,7 @@ pub struct RtnlLinkOps {
     /// `ops->changelink(dev, tb, data)`.
     pub changelink: Option<LinkChangeFn>,
     /// `ops->dellink(dev)` + `unregister_netdevice`.
-    pub dellink: Option<fn(&str) -> Result<(), i32>>,
+    pub dellink: Option<LinkDelFn>,
     /// `dev->rtnl_link_ops == ops`.
     pub owns: fn(&str) -> bool,
     /// `ops->fill_info`: the `IFLA_INFO_DATA` attributes.

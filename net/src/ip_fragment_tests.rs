@@ -857,7 +857,7 @@ fn smoke_ipfrag_reassembly_checksum_state_both_families() -> TestResult {
     let b = piece(IP_PROTO_UDP, 0x1023, &dg, 40, 40);
     let _ = ip_fragment::ip_defrag_csum(0, IFACE, &b, false);
     let r = ip_fragment::ip_defrag_csum(0, IFACE, &a, true);
-    if !r.as_ref().is_some_and(|r| !r.csum_unnecessary) {
+    if r.as_ref().is_none_or(|r| r.csum_unnecessary) {
         return TestResult::Fail("IPv4: a CHECKSUM_NONE fragment was ignored");
     }
     crate::ipv6_stack::__reset_for_test();
@@ -880,7 +880,7 @@ fn smoke_ipfrag_reassembly_checksum_state_both_families() -> TestResult {
     }
     let _ = process_fragment_csum_at(3, s, d, &hdr(0, true, 10), &[1u8; 16], &[], false);
     let (done, _) = process_fragment_csum_at(4, s, d, &hdr(16, false, 10), &[2u8; 8], &[], true);
-    if !done.is_some_and(|(_, _, unnecessary)| !unnecessary) {
+    if done.is_none_or(|(_, _, unnecessary)| unnecessary) {
         return TestResult::Fail("IPv6: a CHECKSUM_NONE fragment was ignored");
     }
     TestResult::Pass

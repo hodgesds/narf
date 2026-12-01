@@ -194,6 +194,11 @@ pub fn process_fragment_at(
     (done.map(|(nh, body, _)| (nh, body)), expired)
 }
 
+/// A reassembly [`process_fragment_csum_at`] completed: the next header,
+/// the reassembled payload, and whether the datagram keeps
+/// `CHECKSUM_UNNECESSARY`.
+pub type ReassembledCsum = (u8, Vec<u8>, bool);
+
 /// [`process_fragment_at`] for a fragment whose skb is
 /// `CHECKSUM_UNNECESSARY` (`csum_unnecessary`). The completed reassembly
 /// also says whether it keeps `CHECKSUM_UNNECESSARY`: only when every
@@ -207,7 +212,7 @@ pub fn process_fragment_csum_at(
     fragment_payload: &[u8],
     invoking_packet: &[u8],
     csum_unnecessary: bool,
-) -> (Option<(u8, Vec<u8>, bool)>, Vec<ExpiredReassembly>) {
+) -> (Option<ReassembledCsum>, Vec<ExpiredReassembly>) {
     if frag_hdr.len() < 8 {
         return (None, Vec::new());
     }

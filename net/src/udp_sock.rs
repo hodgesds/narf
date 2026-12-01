@@ -777,15 +777,14 @@ fn udp_send_inner(
         && ip_total <= mtu as usize
         && iface.zero_copy_tx()
     {
-        iface.tx_acquire_ipv4_proto(
-            frame_len,
-            IP_PROTO_UDP,
-            src_ip,
-            dst_ip,
+        let flow = crate::iface::Ipv4Flow {
+            proto: IP_PROTO_UDP,
+            src: src_ip,
+            dst: dst_ip,
             src_port,
             dst_port,
-            info,
-        )
+        };
+        iface.tx_acquire_ipv4_proto(frame_len, flow, info)
     } else {
         None
     };
