@@ -338,7 +338,9 @@ kernel_test_in!("net/fanout", smoke_fanout_defrag);
 /// `__netif_receive_skb_core` runs the newest hook first: the namespace's
 /// unbound `ETH_P_ALL` hooks, then the device's, sockets and fanout groups
 /// interleaved by registration (`__fanout_link` registers the group's hook
-/// with its first member). A bind re-registers the hook at the head.
+/// with its first member). A bind that changes the device or protocol
+/// re-registers the hook at the head; one that changes neither leaves it
+/// (`packet_do_bind`'s `need_rehook`).
 fn smoke_fanout_hooks_run_newest_first() -> TestResult {
     let ifindex = setup();
     let id = |s: &Arc<PacketSock>| (false, Arc::as_ptr(s) as usize);
@@ -352,21 +354,33 @@ fn smoke_fanout_hooks_run_newest_first() -> TestResult {
         {
             return TestResult::Fail("joining the fanout group failed");
         }
-        let order = crate::raw_sock::__ptype_all_order_for_test(0, ifindex as u32);
-        let mine: Vec<_> = order
-            .iter()
-            .copied()
-            .filter(|h| [id(&a), id(&b), id(&c), (true, 0x5a5a)].contains(h))
-            .collect();
-        if mine != [id(&c), id(&a), (true, 0x5a5a), id(&b)] {
+        let group = (true, 0x5a5a);
+        let walk = || -> Vec<(bool, usize)> {
+            crate::raw_sock::__ptype_all_order_for_test(0, ifindex as u32)
+                .into_iter()
+                .filter(|h| [id(&a), id(&b), id(&c), group].contains(h))
+                .collect()
+        };
+        if walk() != [id(&c), id(&a), group, id(&b)] {
             return TestResult::Fail("the hooks are not walked newest first, namespace list first");
         }
-        if b.bind(None, ifindex, ETH_P_ALL.to_be()).is_err() {
-            return TestResult::Fail("rebinding failed");
+        // `packet_do_bind`: the same device and protocol need no rehook
+        // (`need_rehook` false), so the hook keeps its place.
+        if b.bind(None, ifindex, ETH_P_ALL.to_be()).is_err()
+            || walk() != [id(&c), id(&a), group, id(&b)]
+        {
+            return TestResult::Fail("a bind to the same device and protocol re-registered");
         }
-        let order = crate::raw_sock::__ptype_all_order_for_test(0, ifindex as u32);
-        let pos = |h| order.iter().position(|x| *x == h);
-        if pos(id(&b)) > pos((true, 0x5a5a)) {
+        // A new protocol unregisters the hook and `register_prot_hook`
+        // adds it again (`dev_add_pack`: the head of the IPv4 list); back
+        // to ETH_P_ALL it is the newest hook of the device's list.
+        if b.bind(None, ifindex, 0x0800u16.to_be()).is_err()
+            || walk() != [id(&c), id(&a), group]
+            || b.bind(None, ifindex, ETH_P_ALL.to_be()).is_err()
+        {
+            return TestResult::Fail("rebinding to another protocol failed");
+        }
+        if walk() != [id(&c), id(&a), id(&b), group] {
             return TestResult::Fail("a rebound hook did not move to the head of its list");
         }
         TestResult::Pass
