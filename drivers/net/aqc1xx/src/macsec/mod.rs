@@ -8,6 +8,11 @@
 
 #![allow(dead_code)]
 
+pub(crate) mod macsec_api;
+pub(crate) mod macsec_struct;
+pub(crate) mod mss_egress_registers;
+pub(crate) mod mss_ingress_registers;
+
 use crate::hw::AqResult;
 use crate::nic::AqNicInner;
 
