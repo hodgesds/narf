@@ -376,7 +376,9 @@ pub fn aq_ndev_start_xmit(nic: &AqNic, frame: &[u8], meta: &TxMeta) -> AqResult 
         return Err(NicError::TxRingFull);
     }
     if nic.flags_test(AQ_NIC_PTP_DPATH_UP) && is_ptp_frame(frame) {
-        return crate::ptp::aq_ptp_xmit(&mut nic.lock(), frame);
+        // The copy send hook carries no `TxTiming`, so no frame here
+        // asks for a hardware timestamp (`SKBTX_HW_TSTAMP`).
+        return crate::ptp::aq_ptp_xmit(&mut nic.lock(), frame, None);
     }
     nic.aq_nic_xmit(frame, meta)
 }

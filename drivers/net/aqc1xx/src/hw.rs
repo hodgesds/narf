@@ -58,6 +58,7 @@ pub const ETIME: i32 = 62;
 pub const ENOSR: i32 = 63;
 pub const EOPNOTSUPP: i32 = 95;
 pub const ETIMEDOUT: i32 = 110;
+pub const EREMOTEIO: i32 = 121;
 
 /// Driver error. Each variant maps to the errno Linux returns on the
 /// same path ([`NicError::errno`]).
@@ -97,6 +98,8 @@ pub enum NicError {
     Range,
     /// `-ENODEV`.
     NoDevice,
+    /// `-EREMOTEIO`.
+    RemoteIo,
     /// Catch-all with a message.
     Other(&'static str),
 }
@@ -123,6 +126,7 @@ impl NicError {
             NicError::NoSpace => ENOSPC,
             NicError::Range => ERANGE,
             NicError::NoDevice => ENODEV,
+            NicError::RemoteIo => EREMOTEIO,
             NicError::Other(_) => EIO,
         }
     }
