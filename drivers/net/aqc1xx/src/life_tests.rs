@@ -1381,3 +1381,112 @@ fn smoke_aqc_life_shutdown() -> TestResult {
     r
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_shutdown);
+
+// ── remove (aq_pci_remove) ─────────────────────────────────────────
+
+/// A prepared, recording fixture NIC published through the real
+/// `register_netdev` (with a send cookie no controller owns) and its
+/// `aq_pm_ops`, as `aq_pci_probe` leaves it.
+fn registered_nic(dev: &Arc<A2Dev>) -> Option<Arc<crate::nic::AqNic>> {
+    let nic = a2_nic(dev);
+    nic.aq_nic_ndev_prepare().ok()?;
+    nic.lock().hw.fw_ops = Some(&REC_FW);
+    nic.ndev
+        .cookie
+        .store(usize::MAX - 1, core::sync::atomic::Ordering::Release);
+    crate::netdev::register_netdev(&nic).ok()?;
+    narf_power::device_pm::register_device_pm_ops(
+        nic.ifname(),
+        Arc::new(crate::pci::AqPmOps(Arc::downgrade(&nic))),
+    );
+    Some(nic)
+}
+
+fn in_registry(name: &str) -> bool {
+    narf_net::registry().with_interface(name, |_| ()).is_some()
+}
+
+fn pm_registered(name: &str) -> bool {
+    narf_power::device_pm::registered_devices()
+        .iter()
+        .any(|e| e.name == name)
+}
+
+fn smoke_aqc_life_remove() -> TestResult {
+    use core::sync::atomic::Ordering;
+    let dev = A2Dev::new();
+    let Some(nic) = registered_nic(&dev) else {
+        return TestResult::Fail("fixture register_netdev failed");
+    };
+    let name = nic.ifname();
+    // Registered down, with the admin target, the registry adapter and
+    // the PM ops.
+    if narf_net::iface::lookup(name).is_none_or(|e| e.link_up)
+        || !in_registry(name)
+        || !pm_registered(name)
+    {
+        crate::pci::aq_pci_remove_nic(&nic);
+        return TestResult::Fail("register_netdev did not publish a down interface");
+    }
+    narf_net::iface::set_link_state(name, true);
+    if crate::netdev::aq_ndev_admin_work(&nic).is_err() || !running(&nic) {
+        crate::pci::aq_pci_remove_nic(&nic);
+        return TestResult::Fail("could not open the registered interface");
+    }
+    // aq_pci_remove: unregister_netdev closes (firmware deinit with the
+    // link down), the name and the adapter go, PM ops withdrawn, rings
+    // and vectors freed, the IPC rings released, detached.
+    FW_LOG.lock().clear();
+    crate::pci::aq_pci_remove_nic(&nic);
+    if running(&nic) || fw_log() != [FwCall::Deinit] || dev.host_mode() != DEV_HOST_MODE_SHUTDOWN {
+        return TestResult::Fail("remove did not close the running device");
+    }
+    if narf_net::iface::lookup(name).is_some() || in_registry(name) || pm_registered(name) {
+        return TestResult::Fail("remove left the interface, adapter or PM ops registered");
+    }
+    if nic.lock().aq_vecs() != 0
+        || crate::netdev::netif_device_present(&nic)
+        || nic.ndev.tx_ipc_ring.lock().is_some()
+        || !nic.removed.load(Ordering::Acquire)
+    {
+        return TestResult::Fail("remove left vectors, presence or the IPC rings");
+    }
+    // Idempotent.
+    crate::pci::aq_pci_remove_nic(&nic);
+    if fw_log() != [FwCall::Deinit] {
+        return TestResult::Fail("a second remove touched the device");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_life_remove);
+
+fn smoke_aqc_life_remove_after_surprise_unplug() -> TestResult {
+    use core::sync::atomic::Ordering;
+    // Hot-unplug: every read is all-ones, so aq_hw_read_reg sets
+    // AQ_HW_FLAG_ERR_UNPLUG, the close's stop fails with -ENXIO, and
+    // aq_nic_deinit skips the firmware deinit (pci_device_is_present).
+    let dev = A2Dev::new();
+    let Some(nic) = registered_nic(&dev) else {
+        return TestResult::Fail("fixture register_netdev failed");
+    };
+    let name = nic.ifname();
+    narf_net::iface::set_link_state(name, true);
+    let opened = crate::netdev::aq_ndev_admin_work(&nic).is_ok();
+    dev.unplugged.store(true, Ordering::Release);
+    FW_LOG.lock().clear();
+    crate::pci::aq_pci_remove_nic(&nic);
+    if !opened {
+        return TestResult::Fail("could not open");
+    }
+    if !fw_log().is_empty() || running(&nic) || narf_net::iface::lookup(name).is_some() {
+        return TestResult::Fail("unplugged remove: firmware touched or interface left behind");
+    }
+    if nic.lock().hw.err_from_flags() != Err(crate::hw::NicError::Unplugged) {
+        return TestResult::Fail("unplug not latched as -ENXIO");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/aqc113",
+    smoke_aqc_life_remove_after_surprise_unplug
+);
