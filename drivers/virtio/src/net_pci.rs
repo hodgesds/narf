@@ -117,6 +117,13 @@ const VIRTIO_NET_F_CSUM: u64 = 0;
 /// The device validates RX transport checksums and reports
 /// `VIRTIO_NET_HDR_F_DATA_VALID` on valid frames (VirtIO 1.2 §5.1.3).
 const VIRTIO_NET_F_GUEST_CSUM: u64 = 1;
+/// VirtIO 1.2 §5.1.3 — VIRTIO_NET_F_CTRL_GUEST_OFFLOADS (bit 2): the driver
+/// reconfigures the GUEST_* receive offloads at runtime with
+/// `VIRTIO_NET_CTRL_GUEST_OFFLOADS_SET`. Requires F_CTRL_VQ. Linux
+/// `virtnet_xdp_set` turns the offloads off with it while a program is
+/// attached (`virtnet_clear_guest_offloads`), and refuses XDP without it
+/// when any GUEST_* receive offload is on.
+const VIRTIO_NET_F_CTRL_GUEST_OFFLOADS: u64 = 2;
 const VIRTIO_NET_F_MTU: u64 = 3;
 const VIRTIO_NET_F_MAC: u64 = 5;
 /// The device can segment a driver-supplied IPv4/TCP GSO packet.
@@ -227,6 +234,13 @@ const VIRTIO_NET_CTRL_VLAN_DEL: u8 = 1;
 /// just the 2-byte header + 1-byte ack.
 const VIRTIO_NET_CTRL_ANNOUNCE: u8 = 3;
 const VIRTIO_NET_CTRL_ANNOUNCE_ACK: u8 = 0;
+
+/// VirtIO 1.2 §5.1.6.5.6 — VIRTIO_NET_CTRL_GUEST_OFFLOADS class.
+/// `VIRTIO_NET_CTRL_GUEST_OFFLOADS_SET` (cmd 0) takes the receive-offload
+/// bitmap (GUEST_* feature bits) as a `__virtio64`, 8 bytes LE. Only valid
+/// when `VIRTIO_NET_F_CTRL_GUEST_OFFLOADS` was negotiated.
+const VIRTIO_NET_CTRL_GUEST_OFFLOADS: u8 = 5;
+const VIRTIO_NET_CTRL_GUEST_OFFLOADS_SET: u8 = 0;
 
 /// 802.1Q tag protocol identifier, big-endian on the wire.
 const ETHERTYPE_VLAN: u16 = 0x8100;
@@ -647,11 +661,22 @@ pub struct VirtioNetPci {
     tx_tso4: bool,
     tx_tso6: bool,
     tx_uso: bool,
-    /// True when `VIRTIO_NET_F_GUEST_CSUM` was negotiated. The RX
-    /// forwarder then enforces the DATA_VALID verdict (see
+    /// True while the device's GUEST_CSUM receive offload is on: it was
+    /// negotiated and XDP has not turned it off (`virtnet_xdp_set`). The
+    /// RX forwarder then enforces the DATA_VALID verdict (see
     /// `rx_csum_deliver`); when false the device never reports
     /// validity, so the forwarder delivers everything as before.
-    rx_guest_csum: bool,
+    rx_guest_csum: AtomicBool,
+    /// True when `VIRTIO_NET_F_CTRL_GUEST_OFFLOADS` was negotiated.
+    has_ctrl_guest_offloads: bool,
+    /// `vi->guest_offloads`: the GUEST_* receive offloads negotiated, as
+    /// feature bits (only GUEST_CSUM is ever taken here).
+    guest_offloads: u64,
+    /// `rq->xdp_prog` (`virtnet_xdp_set`): the native XDP program.
+    xdp_prog: XdpProgSlot,
+    /// `dev->xdp_features` ([`virtnet_xdp_features`]), read lock-free by a
+    /// redirect into this device (`__xdp_enqueue`).
+    xdp_features: AtomicU64,
     /// True when `VIRTIO_NET_F_MRG_RXBUF` was negotiated. RX frames may
     /// then span several posted buffers (`num_buffers` in the header);
     /// `rx_take_on` reassembles them before delivery. False keeps the
@@ -1430,6 +1455,12 @@ impl VirtioNetPci {
         // path below reads the device-supplied flag only).
         let want_guest_csum = feats & (1u64 << VIRTIO_NET_F_GUEST_CSUM) != 0;
         let want_ctrl_vq = feats & (1u64 << VIRTIO_NET_F_CTRL_VQ) != 0;
+        // F_CTRL_GUEST_OFFLOADS travels over the control queue too (Linux
+        // `virtnet_validate_features` fails it without CTRL_VQ). Taking it
+        // changes nothing until a SET command is sent: XDP attach is the
+        // only sender (`virtnet_xdp_set`).
+        let want_ctrl_guest_offloads =
+            (feats & (1u64 << VIRTIO_NET_F_CTRL_GUEST_OFFLOADS) != 0) && want_ctrl_vq;
         // F_MQ requires F_CTRL_VQ (we can only command the device to
         // enable a pair count through the control queue). Reject MQ
         // when the device skipped F_CTRL_VQ — keeps the pair vector
@@ -1464,6 +1495,7 @@ impl VirtioNetPci {
             | ((1u32 << VIRTIO_NET_F_MTU) * (want_mtu as u32))
             | ((1u32 << VIRTIO_NET_F_CSUM) * (want_csum as u32))
             | ((1u32 << VIRTIO_NET_F_GUEST_CSUM) * (want_guest_csum as u32))
+            | ((1u32 << VIRTIO_NET_F_CTRL_GUEST_OFFLOADS) * (want_ctrl_guest_offloads as u32))
             | ((1u32 << VIRTIO_NET_F_HOST_TSO4) * (want_tso4 as u32))
             | ((1u32 << VIRTIO_NET_F_HOST_TSO6) * (want_tso6 as u32))
             | ((1u32 << VIRTIO_NET_F_MRG_RXBUF) * (want_mrg as u32))
@@ -1811,7 +1843,15 @@ impl VirtioNetPci {
             tx_tso4: want_tso4,
             tx_tso6: want_tso6,
             tx_uso: want_uso,
-            rx_guest_csum: want_guest_csum,
+            rx_guest_csum: AtomicBool::new(want_guest_csum),
+            has_ctrl_guest_offloads: want_ctrl_guest_offloads,
+            guest_offloads: if want_guest_csum {
+                1 << VIRTIO_NET_F_GUEST_CSUM
+            } else {
+                0
+            },
+            xdp_prog: XdpProgSlot::new(),
+            xdp_features: AtomicU64::new(virtnet_xdp_features(want_mrg, false)),
             mrg_rxbuf: want_mrg,
             ctrl_qidx,
             ctrl,
@@ -2053,11 +2093,12 @@ impl VirtioNetPci {
         self.pairs.len()
     }
 
-    /// True when `VIRTIO_NET_F_GUEST_CSUM` was negotiated with this
-    /// device. The negotiated set is immutable after probe, so the RX
-    /// forwarder snapshots this once instead of consulting it per frame.
+    /// True while the device's GUEST_CSUM receive offload is on: it was
+    /// negotiated, and XDP has not turned it off (`virtnet_xdp_set` →
+    /// `virtnet_clear_guest_offloads`). The RX forwarder reads it once
+    /// per round.
     pub fn rx_guest_csum(&self) -> bool {
-        self.rx_guest_csum
+        self.rx_guest_csum.load(Ordering::Acquire)
     }
 
     fn tx_offload_profile(&self) -> TxOffloadProfile {
@@ -3741,6 +3782,13 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
         // (see the CONTROLLERS doc comment).
         let ctrl = CONTROLLERS.lock().get(idx).and_then(|o| o.clone());
         if let Some(ctrl) = ctrl {
+            // `virtnet_netdev.ndo_bpf` / `.ndo_xdp_xmit` and the
+            // `xdp_features` `virtnet_probe` set, registered with the
+            // netdev (`register_netdevice`).
+            let _ = narf_net::bypass::classifier::register_xdp_device(
+                &name,
+                Arc::new(VirtnetXdp(Arc::downgrade(&ctrl))),
+            );
             let ops: Arc<dyn narf_net::iface::DeviceControl> = ctrl;
             let _ = narf_net::iface::set_device_control(&name, ops);
         }
@@ -3818,13 +3866,18 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                 if pair_idx == 0 {
                     narf_scheduler::wake_race_track(narf_scheduler::current_task_id().raw());
                 }
-                // GUEST_CSUM is negotiated once at probe and never
-                // re-negotiated, so snapshot it here instead of
-                // consulting the controller per frame. A vanished
-                // controller (None) disables enforcement — the drain
-                // loop returns on the first take anyway.
-                let rx_guest_csum = with_at(idx, |c| c.rx_guest_csum()).unwrap_or(false);
                 loop {
+                    // The GUEST_CSUM verdict and the native XDP program
+                    // (`rq->xdp_prog`, read once per NAPI poll) for this
+                    // round: `virtnet_xdp_set` changes both at runtime.
+                    // A vanished controller (None) disables both — the
+                    // drain loop returns on the first take anyway.
+                    let (rx_guest_csum, xdp) =
+                        with_at(idx, |c| (c.rx_guest_csum(), c.xdp_prog.get()))
+                            .unwrap_or((false, None));
+                    // `VIRTIO_XDP_TX`: an XDP_TX frame waits for the
+                    // round's kick.
+                    let mut xdp_tx = false;
                     // Snapshot the IRQ generation BEFORE draining (Linux NAPI
                     // re-check pattern). A frame that lands during or after the
                     // drain below bumps the vector's `fire_count` past this
@@ -3911,10 +3964,24 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                             // for the duration (recycled into the RX pool on the
                             // next take); the device is not reading it back, so an
                             // in-place write before dispatch is sound.
-                            narf_net::iface::on_rx_frame_from(
-                                primary_iface_name(),
-                                &mut buf.as_mut_slice()[rx_hdr_len..end],
-                            );
+                            if let Some(prog) = xdp.as_ref() {
+                                // `receive_small_xdp` / `receive_mergeable_xdp`.
+                                xdp_tx |= with_at(idx, |c| {
+                                    c.xdp_receive(
+                                        prog,
+                                        primary_iface_name(),
+                                        buf.as_mut_slice(),
+                                        rx_hdr_len,
+                                        end,
+                                    )
+                                })
+                                .unwrap_or(false);
+                            } else {
+                                narf_net::iface::on_rx_frame_from(
+                                    primary_iface_name(),
+                                    &mut buf.as_mut_slice()[rx_hdr_len..end],
+                                );
+                            }
                             // The tap consumed the frame synchronously + completely.
                             // (The legacy rx_prod/rx_cons channel is NOT drained in
                             // production, so pushing there would wedge after 64
@@ -3962,6 +4029,11 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                     // round has no next take — release it here (≤1 with_at/round).
                     if let Some(b) = to_recycle.take() {
                         with_at(idx, |c| c.rx_buf_release_on(pair_idx, b));
+                    }
+                    // `virtnet_poll`: one kick of the XDP send queue for the
+                    // round's XDP_TX frames.
+                    if xdp_tx {
+                        with_at(idx, |c| c.xdp_tx_kick());
                     }
                     // NAPI-complete for this pair: the RX ring drained this round,
                     // so flush any TCP segments GRO coalesced for the frames just
@@ -4360,10 +4432,23 @@ impl VirtioNetPci {
             if deliver {
                 // `&mut`: as in the async pump, the program may rewrite header bytes in
                 // place. `buf` is owned here until it is recycled below.
-                narf_net::iface::on_rx_frame_from(
-                    primary_iface_name(),
-                    &mut buf.as_mut_slice()[rx_hdr_len..end],
-                );
+                match self.xdp_prog.get() {
+                    Some(prog) => {
+                        if self.xdp_receive(
+                            &prog,
+                            primary_iface_name(),
+                            buf.as_mut_slice(),
+                            rx_hdr_len,
+                            end,
+                        ) {
+                            self.xdp_tx_kick();
+                        }
+                    }
+                    None => narf_net::iface::on_rx_frame_from(
+                        primary_iface_name(),
+                        &mut buf.as_mut_slice()[rx_hdr_len..end],
+                    ),
+                }
             }
         }
         // Recycle the consumed buffer into the RX frame pool instead of freeing.
@@ -4410,6 +4495,388 @@ fn vnet0_drain_fn() -> bool {
         })
     })
     .unwrap_or(false)
+}
+
+// ── XDP (virtio_net.c `virtnet_xdp_set`, `virtnet_xdp_xmit`) ──────────
+
+use narf_net::bypass::classifier::{XdpFrame, XdpProgInfo, XdpProgram};
+
+const EINVAL: i32 = 22;
+const ENODEV: i32 = 19;
+const ENXIO: i32 = 6;
+const EOPNOTSUPP: i32 = 95;
+/// `XDP_PACKET_HEADROOM`.
+const XDP_PACKET_HEADROOM: usize = 256;
+/// `SKB_DATA_ALIGN`: `SMP_CACHE_BYTES` (64) alignment.
+const fn skb_data_align(n: usize) -> usize {
+    (n + 63) & !63
+}
+/// `virtnet_xdp_set`'s `max_sz`: `PAGE_SIZE - room - ETH_HLEN`, `room` being
+/// `SKB_DATA_ALIGN(XDP_PACKET_HEADROOM + sizeof(struct skb_shared_info))`.
+/// A single-buffer program needs the MTU at or below it.
+pub(crate) const VIRTNET_XDP_MAX_SZ: u32 = (4096
+    - skb_data_align(XDP_PACKET_HEADROOM + narf_net::bypass::xdp_buff::XDP_SKB_SHARED_INFO_SIZE)
+    - ETH_HDR_LEN) as u32;
+
+/// `dev->xdp_features`: `virtnet_probe` sets `NETDEV_XDP_ACT_BASIC |
+/// NETDEV_XDP_ACT_REDIRECT | NETDEV_XDP_ACT_XSK_ZEROCOPY`, plus
+/// `NETDEV_XDP_ACT_RX_SG` with mergeable buffers; the first program adds
+/// `NETDEV_XDP_ACT_NDO_XMIT | _NDO_XMIT_SG`
+/// (`xdp_features_set_redirect_target(dev, true)`) and its removal clears
+/// them. NARF's virtio-net has no AF_XDP zero-copy (Linux
+/// `virtnet_xsk_pool_setup`; `bind_xsk` refuses), so `_XSK_ZEROCOPY` is not
+/// claimed.
+pub(crate) const fn virtnet_xdp_features(mrg_rxbuf: bool, redirect_target: bool) -> u64 {
+    use narf_net::bypass::classifier::{
+        NETDEV_XDP_ACT_BASIC, NETDEV_XDP_ACT_NDO_XMIT, NETDEV_XDP_ACT_NDO_XMIT_SG,
+        NETDEV_XDP_ACT_REDIRECT, NETDEV_XDP_ACT_RX_SG,
+    };
+    let mut f = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT;
+    if mrg_rxbuf {
+        f |= NETDEV_XDP_ACT_RX_SG;
+    }
+    if redirect_target {
+        f |= NETDEV_XDP_ACT_NDO_XMIT | NETDEV_XDP_ACT_NDO_XMIT_SG;
+    }
+    f
+}
+
+/// `rq->xdp_prog`, swapped by `virtnet_xdp_set` and read once per poll
+/// (`rcu_dereference`); a poll that read a program finishes with it.
+pub(crate) struct XdpProgSlot(IrqSafeSpinLock<Option<Arc<dyn XdpProgram>>>);
+
+impl XdpProgSlot {
+    const fn new() -> Self {
+        Self(IrqSafeSpinLock::new(None))
+    }
+    pub(crate) fn get(&self) -> Option<Arc<dyn XdpProgram>> {
+        self.0.lock().clone()
+    }
+    fn replace(&self, prog: Option<Arc<dyn XdpProgram>>) -> Option<Arc<dyn XdpProgram>> {
+        core::mem::replace(&mut *self.0.lock(), prog)
+    }
+}
+
+impl core::fmt::Debug for XdpProgSlot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let name = self
+            .0
+            .lock()
+            .as_ref()
+            .map(|p| alloc::string::String::from(p.name()));
+        f.debug_tuple("XdpProgSlot").field(&name).finish()
+    }
+}
+
+impl VirtioNetPci {
+    /// `virtnet_xdp_set` (`virtnet_xdp`, `XDP_SETUP_PROG`), under the XDP
+    /// rtnl lock, with Linux's checks in Linux's order:
+    /// - any GUEST_* receive offload (TSO4/TSO6/ECN/UFO/CSUM/USO4/USO6) on
+    ///   without `VIRTIO_NET_F_CTRL_GUEST_OFFLOADS` is `-EOPNOTSUPP` ("Can't
+    ///   set XDP while host is implementing GRO_HW/CSUM");
+    /// - mergeable buffers without `any_header_sg` is `-EINVAL`: never here,
+    ///   `VIRTIO_F_VERSION_1` is always negotiated;
+    /// - a single-buffer program with the MTU above [`VIRTNET_XDP_MAX_SZ`] is
+    ///   `-EINVAL` ("MTU too large to enable XDP without frags").
+    ///
+    /// XDP queue pairs: Linux asks for `nr_cpu_ids` extra pairs for XDP_TX
+    /// and falls back to 0 ("slower locked tx mode") when `curr_qp +
+    /// xdp_qp` exceeds `max_queue_pairs`. NARF brings up no virtqueue past
+    /// the pairs it uses, so `max_queue_pairs` is `num_pairs`, `xdp_qp` is
+    /// always 0 and the pair count is unchanged (`virtnet_set_queues` would
+    /// resend it). The first program turns the guest offloads off
+    /// (`virtnet_clear_guest_offloads`) and makes the device a redirect
+    /// target; removing the last turns them back on.
+    ///
+    /// Linux pauses RX (`virtnet_rx_pause_all`) and TX NAPI around the
+    /// change; here the forwarder reads the program once per round, so a
+    /// round in flight finishes with the program it read.
+    fn xdp_set(&self, prog: Option<XdpProgInfo>) -> Result<(), i32> {
+        if !self.has_ctrl_guest_offloads && self.guest_offloads != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        if prog.as_ref().is_some_and(|p| !p.has_frags) && self.mtu() > VIRTNET_XDP_MAX_SZ {
+            return Err(EINVAL);
+        }
+        let old = self.xdp_prog.get();
+        let Some(prog) = prog else {
+            if old.is_none() {
+                return Ok(());
+            }
+            drop(self.xdp_prog.replace(None));
+            let _ = self.restore_guest_offloads();
+            // xdp_features_clear_redirect_target(dev).
+            self.set_xdp_features(false);
+            return Ok(());
+        };
+        drop(self.xdp_prog.replace(Some(prog.prog)));
+        if old.is_none() {
+            let _ = self.clear_guest_offloads();
+            // xdp_features_set_redirect_target(dev, true).
+            self.set_xdp_features(true);
+        }
+        Ok(())
+    }
+
+    /// `xdp_set_features_flag`: a change on a registered device is
+    /// `NETDEV_XDP_FEAT_CHANGE`.
+    fn set_xdp_features(&self, redirect_target: bool) {
+        let features = virtnet_xdp_features(self.mrg_rxbuf, redirect_target);
+        if self.xdp_features.swap(features, Ordering::AcqRel) == features {
+            return;
+        }
+        let name = self.ifname.lock().clone();
+        if let Some(name) = name {
+            narf_net::netdev_genl::notify_xdp_feat_change(&name);
+        }
+    }
+
+    /// `virtnet_set_guest_offloads`: `VIRTIO_NET_CTRL_GUEST_OFFLOADS_SET`
+    /// with the offload bitmap; a refused command is `-EINVAL`.
+    fn set_guest_offloads(&self, offloads: u64) -> Result<(), i32> {
+        match self.submit_control(
+            VIRTIO_NET_CTRL_GUEST_OFFLOADS,
+            VIRTIO_NET_CTRL_GUEST_OFFLOADS_SET,
+            &offloads.to_le_bytes(),
+        ) {
+            Ok(VIRTIO_NET_OK) => Ok(()),
+            _ => Err(EINVAL),
+        }
+    }
+
+    /// `virtnet_clear_guest_offloads`. Without GUEST_CSUM the device stops
+    /// reporting DATA_VALID, so the RX verdict stops enforcing it first, and
+    /// enforces it again if the device refused.
+    fn clear_guest_offloads(&self) -> Result<(), i32> {
+        if self.guest_offloads == 0 {
+            return Ok(());
+        }
+        self.rx_guest_csum.store(false, Ordering::Release);
+        let result = self.set_guest_offloads(0);
+        if result.is_err() {
+            self.rx_guest_csum.store(
+                self.guest_offloads & (1 << VIRTIO_NET_F_GUEST_CSUM) != 0,
+                Ordering::Release,
+            );
+        }
+        result
+    }
+
+    /// `virtnet_restore_guest_offloads`: the negotiated offloads back; the
+    /// RX verdict enforces DATA_VALID again once the device has them.
+    fn restore_guest_offloads(&self) -> Result<(), i32> {
+        if self.guest_offloads == 0 {
+            return Ok(());
+        }
+        self.set_guest_offloads(self.guest_offloads)?;
+        self.rx_guest_csum.store(
+            self.guest_offloads & (1 << VIRTIO_NET_F_GUEST_CSUM) != 0,
+            Ordering::Release,
+        );
+        Ok(())
+    }
+
+    /// `virtnet_xdp_get_sq`: with no XDP queue pairs (see [`Self::xdp_set`])
+    /// the CPU's pair, `cpu % curr_queue_pairs`, shared with the stack.
+    fn xdp_sq(&self) -> usize {
+        narf_lib::percpu::current_cpu() % self.num_pairs().max(1)
+    }
+
+    /// `virtqueue_kick_prepare` + `virtqueue_notify` on pair `pair_idx`'s
+    /// TX queue: the doorbell for frames queued with `TxMeta::more`.
+    fn tx_kick_on(&self, pair_idx: usize) {
+        if self.datapath_gated() {
+            return;
+        }
+        let Some(pair) = self.pairs.get(pair_idx) else {
+            return;
+        };
+        let needs_kick = pair
+            .tx_queue
+            .lock()
+            .as_mut()
+            .is_some_and(|q| q.needs_kick());
+        if needs_kick {
+            let off = (pair.tx_notify_off as u64) * (self.notify_off_multiplier as u64);
+            compiler_fence(Ordering::SeqCst);
+            // SAFETY: identity-mapped notify region, as the TX path's kick.
+            unsafe {
+                self.notify.write16(off, pair.tx_qidx);
+            }
+        }
+    }
+
+    /// `virtnet_poll`'s kick of the XDP send queue after a poll that sent
+    /// XDP_TX frames (`VIRTIO_XDP_TX`).
+    fn xdp_tx_kick(&self) {
+        self.tx_kick_on(self.xdp_sq());
+    }
+
+    /// `virtnet_xdp_xmit` (`ndo_xdp_xmit`): `-ENXIO` unless a program is
+    /// attached ("XDP resources have been successfully allocated"),
+    /// `-EINVAL` for a flag outside `XDP_XMIT_FLAGS_MASK`; then each frame
+    /// on [`Self::xdp_sq`] until one does not fit (`-ENOSPC`), and one kick
+    /// with `XDP_XMIT_FLUSH`. Returns how many frames were taken.
+    ///
+    /// `__virtnet_xdp_xmit_one` writes a zeroed header into the frame's
+    /// headroom; NARF has no owned `xdp_frame`, so the frame (head and frags)
+    /// is copied after the header space of one TX pool buffer, and the TX
+    /// path writes the header zeroed for a plain frame. Linux's
+    /// `check_sq_full_and_disable` has no counterpart: this driver has no
+    /// transmit-queue stop.
+    fn xdp_xmit(&self, frames: &[XdpFrame<'_>], flags: u32) -> Result<u32, i32> {
+        if self.xdp_prog.get().is_none() {
+            return Err(ENXIO);
+        }
+        let pair = self.xdp_sq();
+        if flags & !narf_net::bypass::classifier::XDP_XMIT_FLUSH != 0 {
+            return Err(EINVAL);
+        }
+        let mut nxmit = 0;
+        for frame in frames {
+            let len = frame.len();
+            let Some(mut buf) = self.tx_buf_acquire_on(pair) else {
+                break;
+            };
+            if len == 0 || buf.len() < VIRTIO_NET_HDR_LEN + len {
+                self.tx_buf_release_on(pair, buf);
+                break;
+            }
+            {
+                let dst = &mut buf.as_mut_slice()[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + len];
+                let (head, mut rest) = dst.split_at_mut(frame.data.len());
+                head.copy_from_slice(frame.data);
+                for frag in frame.frags() {
+                    let (part, tail) = core::mem::take(&mut rest).split_at_mut(frag.len());
+                    part.copy_from_slice(frag);
+                    rest = tail;
+                }
+            }
+            let meta = narf_net::TxMeta {
+                more: true,
+                ..narf_net::TxMeta::plain()
+            };
+            if self
+                .tx_dma_on_with_meta(pair, buf, len as u32, meta)
+                .is_err()
+            {
+                break;
+            }
+            nxmit += 1;
+        }
+        if flags & narf_net::bypass::classifier::XDP_XMIT_FLUSH != 0 {
+            self.tx_kick_on(pair);
+        }
+        Ok(nxmit)
+    }
+
+    /// `receive_small_xdp` / `receive_mergeable_xdp` → `virtnet_xdp_handler`
+    /// for one frame: `buf` holds the virtio-net header at `[..rx_hdr_len]`
+    /// and the frame at `[rx_hdr_len..end]`. A GSO or partially checksummed
+    /// frame is dropped before the program runs (`err_xdp`: XDP handles
+    /// neither; `virtnet_xdp_set` turned the offloads off). Every `err_xdp`
+    /// drop counts as an RX drop, as Linux's `stats->drops` does. The program runs
+    /// through the slice entry: NARF's RX buffers have no
+    /// `XDP_PACKET_HEADROOM` (`virtnet_get_headroom`), and the staging buffer
+    /// gives a resizing program its headroom. Returns whether an XDP_TX frame
+    /// was queued (`VIRTIO_XDP_TX`), for the poll's kick.
+    fn xdp_receive(
+        &self,
+        prog: &Arc<dyn XdpProgram>,
+        name: &str,
+        buf: &mut [u8],
+        rx_hdr_len: usize,
+        end: usize,
+    ) -> bool {
+        use narf_net::bypass::classifier::{self, XdpAction};
+        let flags = buf.first().copied().unwrap_or(0);
+        let gso_type = buf.get(1).copied().unwrap_or(VIRTIO_NET_HDR_GSO_NONE);
+        if gso_type != VIRTIO_NET_HDR_GSO_NONE || flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0 {
+            narf_net::iface::note_rx_drop(name, 1);
+            return false;
+        }
+        let Some(frame) = buf.get_mut(rx_hdr_len..end) else {
+            return false;
+        };
+        let (action, len) = classifier::bpf_prog_run_xdp_slice(prog, name, frame);
+        let frame = &mut frame[..len];
+        match action {
+            XdpAction::Pass | XdpAction::RedirectCpu { .. } => {
+                narf_net::iface::on_rx_frame_from(name, frame);
+                false
+            }
+            // virtnet_xdp_xmit(dev, 1, &xdpf, 0): none taken returns the
+            // frame (`xdp_return_frame_rx_napi`, an XDP TX drop) and still
+            // marks VIRTIO_XDP_TX; an error is XDP_DROP (`err_xdp`).
+            XdpAction::Tx => match self.xdp_xmit(&[XdpFrame::linear(frame)], 0) {
+                Ok(1) => true,
+                Ok(_) => {
+                    classifier::count_xdp_tx_drop();
+                    true
+                }
+                Err(_) => {
+                    classifier::count_xdp_tx_drop();
+                    narf_net::iface::note_rx_drop(name, 1);
+                    false
+                }
+            },
+            // xdp_do_redirect, then xdp_do_flush: the target needs
+            // `ndo_xdp_xmit` (`__xdp_enqueue`); a failure is XDP_DROP.
+            XdpAction::Redirect { ifindex } => {
+                if classifier::xdp_redirect(ifindex, frame).is_err() {
+                    classifier::count_xdp_tx_drop();
+                    narf_net::iface::note_rx_drop(name, 1);
+                }
+                false
+            }
+            // dev_map_enqueue_multi: the ports that pass is_valid_dst.
+            XdpAction::Broadcast => {
+                let mut ports = [0u32; classifier::MAX_XDP_BROADCAST_PORTS];
+                let (n, exclude) = classifier::take_xdp_broadcast(&mut ports);
+                let ingress = if exclude {
+                    narf_net::iface::ifindex_of(name)
+                } else {
+                    None
+                };
+                let len = frame.len();
+                let xdpf = XdpFrame::linear(frame);
+                for t in classifier::xdp_do_redirect_multi(&ports[..n], ingress, len, false) {
+                    classifier::xdp_do_flush(&t, core::slice::from_ref(&xdpf));
+                }
+                false
+            }
+            // `err_xdp`: `stats->xdp_drops` and `stats->drops` (rx_dropped).
+            XdpAction::Drop | XdpAction::Aborted => {
+                narf_net::iface::note_rx_drop(name, 1);
+                false
+            }
+        }
+    }
+}
+
+/// The primary controller's `ndo_bpf` (`virtnet_xdp`) and `ndo_xdp_xmit`
+/// (`virtnet_xdp_xmit`), registered with its netdev and dropped at detach.
+/// Holds the controller weakly.
+#[derive(Debug)]
+struct VirtnetXdp(alloc::sync::Weak<VirtioNetPci>);
+
+impl narf_net::bypass::classifier::XdpDevice for VirtnetXdp {
+    /// `virtnet_xdp` → `virtnet_xdp_set` for `XDP_SETUP_PROG`.
+    fn xdp_setup(&self, prog: Option<XdpProgInfo>) -> Result<(), i32> {
+        self.0.upgrade().ok_or(ENODEV)?.xdp_set(prog)
+    }
+    /// `virtnet_xdp`'s default: any other command is `-EINVAL`.
+    fn xdp_setup_hw(&self, _prog: Option<XdpProgInfo>) -> Result<(), i32> {
+        Err(EINVAL)
+    }
+    fn xdp_xmit(&self, frames: &[XdpFrame<'_>], flags: u32) -> Result<u32, i32> {
+        self.0.upgrade().ok_or(ENXIO)?.xdp_xmit(frames, flags)
+    }
+    fn xdp_features(&self) -> u64 {
+        self.0
+            .upgrade()
+            .map_or(0, |c| c.xdp_features.load(Ordering::Acquire))
+    }
 }
 
 pub fn register_pci_driver() {
@@ -4526,6 +4993,10 @@ pub fn virtio_net_detach(idx: usize) {
     // one, so clear unconditionally rather than reasoning about
     // the current pump.
     narf_drivers_net_core::publish::clear_rx_mirror_attached(&name);
+    // `unregister_netdev` → `dev_xdp_uninstall`; the program reference the
+    // device held goes with it.
+    narf_net::bypass::classifier::unregister_xdp_device(&name);
+    drop(device.xdp_prog.replace(None));
     let _ = narf_net::iface::unregister(&name);
     let _ = narf_net::registry().unregister(&name);
     if idx == 0 || name == primary_iface_name() {
@@ -4635,7 +5106,11 @@ mod tx_tests {
                 tx_tso4: true,
                 tx_tso6: true,
                 tx_uso: true,
-                rx_guest_csum: false,
+                rx_guest_csum: AtomicBool::new(false),
+                has_ctrl_guest_offloads: false,
+                guest_offloads: 0,
+                xdp_prog: XdpProgSlot::new(),
+                xdp_features: AtomicU64::new(virtnet_xdp_features(false, false)),
                 mrg_rxbuf: false,
                 ctrl_qidx: 4,
                 ctrl: None,
@@ -5742,7 +6217,15 @@ mod tx_tests {
                 tx_tso4: true,
                 tx_tso6: false,
                 tx_uso: false,
-                rx_guest_csum: guest_csum,
+                rx_guest_csum: AtomicBool::new(guest_csum),
+                has_ctrl_guest_offloads: false,
+                guest_offloads: if guest_csum {
+                    1 << VIRTIO_NET_F_GUEST_CSUM
+                } else {
+                    0
+                },
+                xdp_prog: XdpProgSlot::new(),
+                xdp_features: AtomicU64::new(virtnet_xdp_features(false, false)),
                 mrg_rxbuf: false,
                 has_rss: false,
                 has_hash_report: rx_hdr_len == 20,
@@ -6625,5 +7108,227 @@ mod tx_tests {
     kernel_test_in!(
         "drivers/virtio/net-pci",
         smoke_virtio_net_announce_notify_peers_na
+    );
+
+    // ── XDP (virtio_net.c `virtnet_xdp_set` / `virtnet_xdp_xmit`) ──────
+
+    /// A native program with a fixed verdict, single-buffer or frags-aware.
+    struct FixedXdp(narf_net::bypass::classifier::XdpAction, bool);
+
+    impl narf_net::bypass::classifier::XdpProgram for FixedXdp {
+        fn name(&self) -> &str {
+            "virtnet-xdp-fixed"
+        }
+        fn run(
+            &self,
+            _iface: &str,
+            frame: &mut [u8],
+        ) -> (narf_net::bypass::classifier::XdpAction, usize) {
+            (self.0, frame.len())
+        }
+        fn xdp_has_frags(&self) -> bool {
+            self.1
+        }
+    }
+
+    fn xdp_info(action: narf_net::bypass::classifier::XdpAction, frags: bool) -> XdpProgInfo {
+        XdpProgInfo {
+            prog: Arc::new(FixedXdp(action, frags)),
+            has_frags: frags,
+            flags: 0,
+        }
+    }
+
+    /// `virtnet_xdp_set`: GUEST_CSUM on without CTRL_GUEST_OFFLOADS is
+    /// `-EOPNOTSUPP`; a single-buffer program above `max_sz` (4096 -
+    /// SKB_DATA_ALIGN(256 + 320) - 14) is `-EINVAL`, a frags-aware one is
+    /// not; the first program makes the device a redirect target
+    /// (`NDO_XMIT | NDO_XMIT_SG` on top of `virtnet_probe`'s `BASIC |
+    /// REDIRECT`, plus `RX_SG` with mergeable buffers) and its removal
+    /// clears that; removing nothing is a no-op.
+    fn smoke_virtio_net_xdp_set_follows_linux() -> TestResult {
+        use narf_net::bypass::classifier::XdpAction;
+        let run = || -> Result<(), &'static str> {
+            if VIRTNET_XDP_MAX_SZ != 3506 {
+                return Err("max_sz is not PAGE_SIZE - SKB_DATA_ALIGN(256 + 320) - ETH_HLEN");
+            }
+            if virtnet_xdp_features(false, false) != 0x03
+                || virtnet_xdp_features(true, false) != 0x23
+                || virtnet_xdp_features(true, true) != 0x67
+            {
+                return Err("xdp_features differ from virtnet_probe / set_redirect_target");
+            }
+            let csum = RxFixture::new(12, true, 0)?;
+            if csum.dev.xdp_set(Some(xdp_info(XdpAction::Pass, false))) != Err(95) {
+                return Err("GUEST_CSUM without CTRL_GUEST_OFFLOADS was not -EOPNOTSUPP");
+            }
+            let fx = TxFixture::new()?;
+            if fx.dev.xdp_set(None) != Ok(()) {
+                return Err("removing no program failed");
+            }
+            fx.dev.mtu.store(VIRTNET_XDP_MAX_SZ + 1, Ordering::Release);
+            if fx.dev.xdp_set(Some(xdp_info(XdpAction::Pass, false))) != Err(22) {
+                return Err("a single-buffer program was accepted above max_sz");
+            }
+            if fx.dev.xdp_prog.get().is_some()
+                || fx.dev.xdp_features.load(Ordering::Acquire) != 0x03
+            {
+                return Err("a refused program changed the device");
+            }
+            if fx
+                .dev
+                .xdp_set(Some(xdp_info(XdpAction::Pass, true)))
+                .is_err()
+                || fx.dev.xdp_features.load(Ordering::Acquire) != 0x47
+            {
+                return Err("a frags-aware program did not make the device a redirect target");
+            }
+            if fx.dev.xdp_set(None).is_err()
+                || fx.dev.xdp_prog.get().is_some()
+                || fx.dev.xdp_features.load(Ordering::Acquire) != 0x03
+            {
+                return Err("removing the program left it or its redirect features");
+            }
+            Ok(())
+        };
+        match run() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "drivers/virtio/net-pci",
+        smoke_virtio_net_xdp_set_follows_linux
+    );
+
+    /// `virtnet_xdp_xmit`: `-ENXIO` without a program, `-EINVAL` for a flag
+    /// outside `XDP_XMIT_FLAGS_MASK`, then every frame on the CPU's pair
+    /// behind a zeroed virtio-net header, counted, with one kick.
+    fn smoke_virtio_net_xdp_xmit_follows_linux() -> TestResult {
+        use narf_net::bypass::classifier::{XdpAction, XDP_XMIT_FLUSH};
+        let run = || -> Result<(), &'static str> {
+            let fx = TxFixture::new()?;
+            let bytes = [0x5au8; 60];
+            let frame = XdpFrame::linear(&bytes);
+            if fx.dev.xdp_xmit(&[frame], XDP_XMIT_FLUSH) != Err(6) {
+                return Err("ndo_xdp_xmit without a program was not -ENXIO");
+            }
+            fx.dev
+                .xdp_set(Some(xdp_info(XdpAction::Pass, false)))
+                .map_err(|_| "attach failed")?;
+            if fx.dev.xdp_xmit(&[frame], 2) != Err(22) {
+                return Err("an unknown XDP_XMIT flag was not -EINVAL");
+            }
+            let pair = fx.dev.xdp_sq();
+            let layout = fx.layouts[pair];
+            let avail = narf_memory::PhysAddr::new(layout.avail_ring).kernel_ptr::<u16>();
+            let descs = narf_memory::PhysAddr::new(layout.desc_table).kernel_ptr::<VirtqDesc>();
+            // SAFETY: the fixture exclusively owns this aligned ring page.
+            let before = unsafe { core::ptr::read_volatile(avail.add(1)) };
+            if fx.dev.xdp_xmit(&[frame, frame], XDP_XMIT_FLUSH) != Ok(2) {
+                return Err("ndo_xdp_xmit did not take both frames");
+            }
+            // SAFETY: as above; indices are masked to QSIZE.
+            let after = unsafe { core::ptr::read_volatile(avail.add(1)) };
+            if after != before.wrapping_add(2) {
+                return Err("the frames did not reach the CPU's send queue");
+            }
+            let buffers = fx.dev.pairs[pair].tx_buffers.lock();
+            for i in 0..2u16 {
+                let slot = usize::from(before.wrapping_add(i) % QSIZE);
+                // SAFETY: as above.
+                let (head, desc) = unsafe {
+                    let head = core::ptr::read_volatile(avail.add(2 + slot));
+                    (head, core::ptr::read_volatile(descs.add(usize::from(head))))
+                };
+                let buf = buffers[usize::from(head)]
+                    .as_ref()
+                    .ok_or("an XDP frame has no TX owner")?;
+                let data = buf.as_slice();
+                if desc.len as usize != VIRTIO_NET_HDR_LEN + bytes.len()
+                    || data[..VIRTIO_NET_HDR_LEN].iter().any(|&b| b != 0)
+                    || data[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + bytes.len()] != bytes
+                {
+                    return Err("an XDP frame was not sent behind a zeroed header");
+                }
+            }
+            Ok(())
+        };
+        match run() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "drivers/virtio/net-pci",
+        smoke_virtio_net_xdp_xmit_follows_linux
+    );
+
+    /// `receive_small_xdp` → `virtnet_xdp_handler` on the drain path: an
+    /// XDP_PASS frame reaches the stack; XDP_DROP and a partially
+    /// checksummed frame (dropped before the program, `err_xdp`) count as
+    /// RX drops, and only the program's drop as an XDP drop.
+    fn smoke_virtio_net_xdp_receive_follows_linux() -> TestResult {
+        use narf_net::bypass::classifier::{self, XdpAction};
+        fn run_case(
+            hdr_flags: u8,
+            action: XdpAction,
+            expect: (u64, u64, u64),
+        ) -> Result<(), &'static str> {
+            let fixture = RxFixture::new(12, false, hdr_flags)?;
+            drop(
+                fixture
+                    .dev
+                    .xdp_prog
+                    .replace(Some(Arc::new(FixedXdp(action, false)))),
+            );
+            let name = narf_net::iface::register_static(
+                "drain%d",
+                [0x02, 0, 0, 0, 0, 0x02],
+                super::vnet0_send_fn,
+            );
+            let prev = {
+                let mut g = super::PRIMARY_IFNAME.lock();
+                let prev = *g;
+                *g = Some(name);
+                prev
+            };
+            let _restore = RestorePrimaryName(prev);
+            let counters = |name: &str| {
+                narf_net::iface::snapshot_counters()
+                    .into_iter()
+                    .find(|s| s.name.as_str() == name)
+                    .ok_or("drain iface not registered")
+            };
+            let before = counters(name)?;
+            let (xdp_drops, _) = classifier::xdp_stats();
+            if !fixture.dev.drain_one_on(0) {
+                return Err("drain reported no frame");
+            }
+            let after = counters(name)?;
+            let got = (
+                after.rx_packets - before.rx_packets,
+                after.rx_drop - before.rx_drop,
+                classifier::xdp_stats().0 - xdp_drops,
+            );
+            if got != expect {
+                return Err("an XDP verdict was not delivered or counted as Linux does");
+            }
+            Ok(())
+        }
+        let run = || -> Result<(), &'static str> {
+            run_case(0, XdpAction::Pass, (1, 0, 0))?;
+            run_case(0, XdpAction::Drop, (0, 1, 1))?;
+            run_case(VIRTIO_NET_HDR_F_NEEDS_CSUM, XdpAction::Pass, (0, 1, 0))?;
+            Ok(())
+        };
+        match run() {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "drivers/virtio/net-pci",
+        smoke_virtio_net_xdp_receive_follows_linux
     );
 }
