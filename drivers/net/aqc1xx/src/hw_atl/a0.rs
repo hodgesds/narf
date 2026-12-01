@@ -242,10 +242,8 @@ impl HwOps for HwAtlA0 {
         hw.err_from_flags()
     }
 
-    /// `hw_atl_a0_hw_ring_tx_xmit` — the B0 builder covers A0's (A0 has
-    /// no VLAN context and no TS bits; neither is ever requested here).
     fn hw_ring_tx_xmit(&self, hw: &mut AqHw, ring: &mut AqRing, frags: u32) -> AqResult {
-        b0ring::hw_atl_b0_hw_ring_tx_xmit(hw, ring, frags)
+        hw_atl_a0_hw_ring_tx_xmit(hw, ring, frags)
     }
 
     /// `hw_atl_a0_hw_ring_tx_head_update` (no range check on A0).
@@ -575,5 +573,67 @@ pub fn hw_atl_a0_hw_offload_set(hw: &mut AqHw) -> AqResult {
     llh::rpo_tcp_udp_crc_offload_en_set(hw, 1);
     // LSO offloads.
     llh::tdm_large_send_offload_en_set(hw, 0xFFFF_FFFF);
+    hw.err_from_flags()
+}
+
+/// `hw_atl_a0_hw_ring_tx_xmit`: A0's descriptor builder — a TCP LSO
+/// context (L2/L3/L4 lengths, MSS, IPv6) is the only context A0 knows
+/// (no UDP LSO, no VLAN insertion, no timestamp request); data
+/// descriptors carry PAY_LEN, LSO + context-enable after a context, the
+/// checksum requests, and EOP + writeback on the last buffer. Then the
+/// tail (`hw_atl_a0_hw_tx_ring_tail_update`).
+pub fn hw_atl_a0_hw_ring_tx_xmit(hw: &mut AqHw, ring: &mut AqRing, frags: u32) -> AqResult {
+    let first = ring.buff_ring[ring.sw_tail as usize];
+    let mut pkt_len = if first.is_eop && first.is_sop {
+        u32::from(first.len)
+    } else {
+        first.len_pkt
+    };
+    let mut is_gso = false;
+    for _ in 0..frags {
+        let buff = ring.buff_ring[ring.sw_tail as usize];
+        let mut txd = b0ring::TxDesc::default();
+        if buff.is_gso_tcp {
+            txd.ctl |= (u32::from(buff.len_l3) << 31)
+                | (u32::from(buff.len_l2) << 24)
+                | HW_ATL_A0_TXD_CTL_CMD_TCP
+                | HW_ATL_A0_TXD_CTL_DESC_TYPE_TXC;
+            txd.ctl2 |=
+                (buff.mss << 16) | (u32::from(buff.len_l4) << 8) | (u32::from(buff.len_l3) >> 1);
+            pkt_len = pkt_len.wrapping_sub(
+                u32::from(buff.len_l4) + u32::from(buff.len_l3) + u32::from(buff.len_l2),
+            );
+            is_gso = true;
+            if buff.is_ipv6 {
+                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_IPV6;
+            }
+        } else {
+            txd.buf_addr = buff.pa;
+            txd.ctl |= HW_ATL_A0_TXD_CTL_BLEN & (u32::from(buff.len) << 4);
+            txd.ctl |= HW_ATL_A0_TXD_CTL_DESC_TYPE_TXD;
+            // PAY_LEN
+            txd.ctl2 |= HW_ATL_A0_TXD_CTL2_LEN & (pkt_len << 14);
+            if is_gso {
+                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_LSO;
+                txd.ctl2 |= HW_ATL_A0_TXD_CTL2_CTX_EN;
+            }
+            // Tx checksum offloads.
+            if buff.is_ip_cso {
+                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_IPCSO;
+            }
+            if buff.is_udp_cso || buff.is_tcp_cso {
+                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_TUCSO;
+            }
+            if buff.is_eop {
+                txd.ctl |= HW_ATL_A0_TXD_CTL_EOP;
+                txd.ctl |= HW_ATL_A0_TXD_CTL_CMD_WB;
+                is_gso = false;
+            }
+        }
+        ring.write_desc(ring.sw_tail, txd.words());
+        ring.sw_tail = ring.next_dx(ring.sw_tail);
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    b0ring::tx_ring_tail_update(hw, ring);
     hw.err_from_flags()
 }

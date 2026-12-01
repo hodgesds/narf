@@ -980,7 +980,9 @@ fn nic_state_machine(fake: &Arc<FakeRegs>, nic: &Arc<AqNic>) -> TestResult {
     {
         return TestResult::Fail("RX ring base != allocated ring");
     }
-    if fake.observed(FAKE_TX_CTL) != 0x40 || fake.observed(FAKE_RX_CTL) != 0x40 {
+    // RX also carries the VLAN-strip bit 29 (is_vlan_rx_strip from
+    // NETIF_F_HW_VLAN_CTAG_RX, aq_nic_cfg_start).
+    if fake.observed(FAKE_TX_CTL) != 0x40 || fake.observed(FAKE_RX_CTL) != 0x2000_0040 {
         return TestResult::Fail("ring LEN != 0x40 before start");
     }
     if fake.observed(FAKE_RX_TAIL) != 63 {
@@ -997,7 +999,7 @@ fn nic_state_machine(fake: &Arc<FakeRegs>, nic: &Arc<AqNic>) -> TestResult {
     if nic.aq_nic_start().is_err() {
         return TestResult::Fail("aq_nic_start failed");
     }
-    if fake.observed(FAKE_TX_CTL) != 0x8000_0040 || fake.observed(FAKE_RX_CTL) != 0x8000_0040 {
+    if fake.observed(FAKE_TX_CTL) != 0x8000_0040 || fake.observed(FAKE_RX_CTL) != 0xA000_0040 {
         return TestResult::Fail("ring EN not set by aq_vec_start");
     }
     if fake.observed(FAKE_TPB_TX_BUF) & 1 != 1 || fake.observed(FAKE_RPB_RX_BUF) & 1 != 1 {
