@@ -142,7 +142,10 @@ impl Effects {
         if let Some((event, dev, old_mtu)) = self.netdev {
             nn::call_netdevice_notifiers_info(
                 event,
-                &nn::NetdevNotifierInfo { dev: &dev, old_mtu },
+                &nn::NetdevNotifierInfo {
+                    old_mtu,
+                    ..nn::NetdevNotifierInfo::new(&dev)
+                },
             );
         }
         let Some(LinkEffect {

@@ -101,6 +101,7 @@ pub mod macsec;
 pub mod mqtt;
 pub mod napi;
 pub mod native_emission;
+pub mod netdev_adj;
 pub mod netdev_genl;
 pub mod netdev_notifier;
 pub mod netdev_printk;

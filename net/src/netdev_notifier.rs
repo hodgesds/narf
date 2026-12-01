@@ -23,6 +23,7 @@
 //! | `NETDEV_CHANGEMTU` | an MTU change (`netif_set_mtu_ext`), with the old MTU |
 //! | `NETDEV_CHANGEADDR` | a MAC change (`netif_set_mac_address`) |
 //! | `NETDEV_FEAT_CHANGE` | an active-feature change (`netdev_features_change` from ethtool SFEATURES / FEATURES_SET and `netdev_update_features`) |
+//! | `NETDEV_PRECHANGEUPPER`, `NETDEV_CHANGEUPPER` | an upper-device link or unlink ([`crate::netdev_adj`]), with [`NetdevNotifierInfo::upper`] |
 //!
 //! The in-tree listeners NARF had before the chain (`raw_sock`'s
 //! `packet_notifier`, the 8021q VID-0 hook) keep their fixed place in
@@ -159,14 +160,29 @@ pub const fn notifier_to_errno(ret: i32) -> i32 {
     }
 }
 
-/// Linux `struct netdev_notifier_info` (+ the `_info_ext` MTU): the
-/// device as it was when the event was raised.
+/// Linux `struct netdev_notifier_info` (+ the `_info_ext` MTU and the
+/// `_changeupper_info` of `NETDEV_PRECHANGEUPPER` / `NETDEV_CHANGEUPPER`):
+/// the device as it was when the event was raised.
 #[derive(Clone, Copy, Debug)]
 pub struct NetdevNotifierInfo<'a> {
     pub dev: &'a NetIfaceSnapshot,
     /// `NETDEV_CHANGEMTU`: the MTU before the change
     /// (`call_netdevice_notifiers_mtu`'s `info.ext.mtu`).
     pub old_mtu: Option<u32>,
+    /// `NETDEV_PRECHANGEUPPER` / `NETDEV_CHANGEUPPER`: the upper device and
+    /// the kind of link change (`netdev_notifier_info_to_changeupper_info`).
+    pub upper: Option<&'a crate::netdev_adj::ChangeUpperInfo>,
+}
+
+impl<'a> NetdevNotifierInfo<'a> {
+    /// The plain `struct netdev_notifier_info` for `dev`.
+    pub const fn new(dev: &'a NetIfaceSnapshot) -> Self {
+        Self {
+            dev,
+            old_mtu: None,
+            upper: None,
+        }
+    }
 }
 
 /// Linux `struct notifier_block`: `notifier_call(event, info)` returns a
@@ -215,7 +231,7 @@ fn chain_unregister(ns: Option<u64>, nb: &'static NotifierBlock) -> Result<(), i
 
 /// Linux `call_netdevice_notifier`: one block, one event.
 fn call_one(nb: &NotifierBlock, event: u32, dev: &NetIfaceSnapshot) -> i32 {
-    (nb.notifier_call)(event, &NetdevNotifierInfo { dev, old_mtu: None })
+    (nb.notifier_call)(event, &NetdevNotifierInfo::new(dev))
 }
 
 /// Linux `call_netdevice_register_notifiers`: `NETDEV_REGISTER`, then
@@ -350,7 +366,7 @@ pub fn call_netdevice_notifiers_info(event: u32, info: &NetdevNotifierInfo<'_>) 
 
 /// Linux `call_netdevice_notifiers(val, dev)`.
 pub fn call_netdevice_notifiers(event: u32, dev: &NetIfaceSnapshot) -> i32 {
-    call_netdevice_notifiers_info(event, &NetdevNotifierInfo { dev, old_mtu: None })
+    call_netdevice_notifiers_info(event, &NetdevNotifierInfo::new(dev))
 }
 
 /// Linux `call_netdevice_notifiers_mtu(val, dev, old_mtu)`.
@@ -358,8 +374,8 @@ pub fn call_netdevice_notifiers_mtu(event: u32, dev: &NetIfaceSnapshot, old_mtu:
     call_netdevice_notifiers_info(
         event,
         &NetdevNotifierInfo {
-            dev,
             old_mtu: Some(old_mtu),
+            ..NetdevNotifierInfo::new(dev)
         },
     )
 }

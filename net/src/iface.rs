@@ -1562,6 +1562,9 @@ pub fn unregister(name: &str) -> bool {
                 nn::call_netdevice_notifiers(nn::NETDEV_DOWN, dev);
             }
             nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, dev);
+            // The notifiers unlinked the device's upper / lower devices
+            // (Linux WARNs on any left); drop whatever remains.
+            crate::netdev_adj::netdev_unregistered(dev.ifindex);
         }
     }
     removed

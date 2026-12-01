@@ -1388,7 +1388,8 @@ family is -ENOENT, no such socket (or a full queue) -ECONNREFUSED.
 `netdev_notifier` is Linux's `netdev_chain`: `register_netdevice_notifier` /
 `unregister_netdevice_notifier` (and the `_net` per-namespace variants) take a
 `&'static NotifierBlock { notifier_call(event, &NetdevNotifierInfo { dev,
-old_mtu }), priority }` — highest priority first, -EEXIST twice, -ENOENT when
+old_mtu, upper }), priority }` (`NetdevNotifierInfo::new(dev)` for the plain
+info) — highest priority first, -EEXIST twice, -ENOENT when
 absent; registration replays NETDEV_REGISTER (+ NETDEV_UP) for every existing
 device, rolling back on a failing REGISTER, and unregistration synthesizes
 NETDEV_GOING_DOWN / NETDEV_DOWN / NETDEV_UNREGISTER. `call_netdevice_notifiers`
@@ -1414,6 +1415,28 @@ wait on hardware under it; a waiter yields its stackful task
 (the current task, else the CPU), and must not be taken under an
 `IrqSafeSpinLock` or from an interrupt handler. The MACsec core
 (`macsec::dev::rtnl_lock`) uses it.
+
+`netdev_adj` is Linux's `dev->adj_list`, keyed by ifindex:
+`netdev_upper_dev_link(dev, upper)` / `netdev_master_upper_dev_link` /
+`netdev_upper_dev_unlink` take the two `NetIfaceSnapshot`s and run under
+`rtnl_lock`, with `__netdev_upper_dev_link`'s errnos (-EBUSY self or loop,
+-EMLINK past `MAX_NEST_DEV` = 8 by `lower_level + upper_level`, -EEXIST for
+an upper already reachable, -EEXIST / -EBUSY for a second master) and
+NETDEV_PRECHANGEUPPER / NETDEV_CHANGEUPPER carrying `ChangeUpperInfo {
+upper_dev, master, linking }` (either refuses a link; the second rolls it
+back; unlink notifies both and cannot fail). The master link is first on the
+upper list; a repeated insert counts `ref_nr`. Queries by ifindex:
+`netdev_has_upper_dev` (= `_all_rcu`, the whole upper stack, as Linux's
+implementation), `netdev_has_any_upper_dev`, `netdev_has_any_lower_dev`,
+`netdev_master_upper_dev_get`, `netdev_upper_devs` / `netdev_lower_devs`
+(immediate, list order), `netdev_upper_adjacent`, `netdev_levels`, and the
+walkers `netdev_walk_all_upper_dev` / `netdev_walk_all_lower_dev(dev, f)`
+(Linux's depth-first loop, which calls `f` again on an intermediate device
+when it backtracks; a non-zero return stops). `iface::unregister` drops any
+links the NETDEV_UNREGISTER listeners left (Linux WARNs). RTM_NEWLINK
+carries IFLA_MASTER, and the link dump's IFLA_MASTER filter follows
+`link_master_filtered`. Not modelled: the `upper_*` / `lower_*` / `master`
+sysfs links.
 
 `register_release_notifier` / `notify_release(net_ns_id, portid)` model the
 `NETLINK_URELEASE` notifier chain: the socket layer calls `notify_release`
