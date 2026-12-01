@@ -271,7 +271,10 @@ queue-local recycling. `Frame::tx_timing` carries an optional hardware timestamp
 cookie, PHC launch time and queue; `RxMeta::timestamp_ns` carries the hardware
 receive time. SCTP CRC32c is a separate L4 checksum kind; unsupported drivers
 reject it. Native RX dispatch runs XDP once and carries packet timestamps to
-AF_PACKET. Packet timestamp requests remain bound to their sending socket and
+AF_PACKET. A driver that runs the program itself (native XDP) asks
+`bypass::classifier::xdp_attached(iface)` where Linux tests `dev->xdp_prog`
+(ring layout, XDP receive path, per-queue XDP counters); it is lock-free while
+no program is attached anywhere. Packet timestamp requests remain bound to their sending socket and
 interface; completion/error reports wake its error queue.
 
 `Umem::frame_bytes` returns a CPU read guard that excludes DMA for its lifetime.

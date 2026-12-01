@@ -115,6 +115,9 @@ fn classify_label(dev: &dyn HwmonDevice, label: &str) -> Option<LabelKind> {
         || label.starts_with("Core")
         || label.starts_with("Package")
         || matches!(label, "cpu" | "gpu" | "hdd" | "ambient")
+        // Linux driver labels such as atlantic's "PHY Temperature" /
+        // "MAC Temperature" (aq_drvinfo.c).
+        || label.ends_with("Temperature")
     {
         return Some(LabelKind::Temp);
     }
