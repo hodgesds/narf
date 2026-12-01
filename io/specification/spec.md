@@ -75,8 +75,7 @@ impl DmaDevice {
     pub fn coherent_dma_mask(&self) -> u64;
     pub fn with_pci_default_masks(self) -> Self;
     /// `dma_supported`: any mask behind an IOMMU domain; for the direct
-    /// mapping a mask of 32 bits or more, or one covering the DMA zone
-    /// (24 bits on x86_64, 32 on aarch64).
+    /// mapping `dma_direct_supported(mask, phys_alloc_ceiling())`.
     pub fn dma_supported(&self, mask: u64) -> bool;
     /// `dma_set_mask` / `dma_set_coherent_mask` / `dma_set_mask_and_coherent`:
     /// `Err(MaskUnsupported)` (Linux -EIO), mask unchanged, for an
@@ -87,6 +86,10 @@ impl DmaDevice {
     pub fn dma_set_mask_and_coherent(&mut self, mask: u64) -> Result<(), IoError>;
 }
 pub const fn dma_bit_mask(n: u32) -> u64;              // DMA_BIT_MASK(n)
+/// Linux dma_direct_supported with ram_end = max_pfn << PAGE_SHIFT: a 32-bit
+/// or wider mask, else one >= min(ram_end - 1, zone limit: 24 bits x86_64,
+/// 32 aarch64); ram_end 0 (unknown) uses the zone limit.
+pub fn coherent_pool::dma_direct_supported(mask: u64, ram_end: u64) -> bool;
 /// `dma_alloc_coherent(dev, …)` under the device's coherent mask.
 pub fn dma_alloc_coherent(dev: &DmaDevice, len: usize, domain: DomainId)
     -> Result<DmaBuffer, IoError>;
@@ -120,6 +123,9 @@ pub struct DmaPoolStats {
 }
 impl DmaPool {
     pub const fn new(buf_len: usize, domain: DomainId, cap: usize) -> Self;
+    /// Fresh buffers from dma_alloc_coherent(&dev, buf_len) (its coherent
+    /// mask and pool) instead of alloc_coherent.
+    pub fn new_for(dev: DmaDevice, buf_len: usize, domain: DomainId, cap: usize) -> Self;
     pub fn prepare(&self) -> bool;
     pub fn prefill(&self, n: usize) -> usize;
     pub fn try_acquire(&self) -> Option<DmaBuffer>;

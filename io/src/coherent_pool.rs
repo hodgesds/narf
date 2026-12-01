@@ -289,6 +289,22 @@ const ZONE_DMA_LIMIT: u64 = if cfg!(target_arch = "x86_64") {
     dma_bit_mask(32)
 };
 
+/// Linux `dma_direct_supported(dev, mask)` with `ram_end` = `max_pfn <<
+/// PAGE_SHIFT`: a 32-bit or wider mask always; a narrower one when it
+/// reaches the last RAM byte or the DMA zone limit (`zone_dma_limit`),
+/// whichever is lower. `ram_end == 0` (not known yet) is taken as RAM
+/// above the zone.
+pub fn dma_direct_supported(mask: u64, ram_end: u64) -> bool {
+    if mask >= dma_bit_mask(32) {
+        return true;
+    }
+    let min_mask = match ram_end {
+        0 => ZONE_DMA_LIMIT,
+        end => (end - 1).min(ZONE_DMA_LIMIT),
+    };
+    mask >= min_mask
+}
+
 impl DmaDevice {
     /// A snooping device with no pool: exactly [`crate::alloc_coherent`].
     /// Its masks are all-ones, so [`dma_alloc_coherent`] is that too.
@@ -322,10 +338,9 @@ impl DmaDevice {
 
     /// Linux `dma_supported`: any mask behind an IOMMU (`iommu_dma_ops`
     /// has no `dma_supported`, so the core answers 1); for the direct
-    /// mapping (`dma_direct_supported`) a 32-bit or wider mask, or one
-    /// that still covers the DMA zone.
+    /// mapping, [`dma_direct_supported`] against the top of System RAM.
     pub fn dma_supported(&self, mask: u64) -> bool {
-        self.iommu.is_some() || mask >= dma_bit_mask(32) || mask >= ZONE_DMA_LIMIT
+        self.iommu.is_some() || dma_direct_supported(mask, narf_memory::frame::phys_alloc_ceiling())
     }
 
     /// Linux `dma_set_mask`: `-EIO` ([`IoError::MaskUnsupported`]) for a
