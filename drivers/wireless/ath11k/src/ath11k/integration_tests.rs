@@ -915,6 +915,11 @@ impl DpIrq for DevIrq {
     fn take_dp_pending(&self) -> u32 {
         core::mem::take(&mut self.0.st.borrow_mut().dp_pending)
     }
+    /// NAPI kept the groups scheduled: pending again without the device
+    /// raising anything.
+    fn reschedule_dp(&self, mask: u32) {
+        self.0.st.borrow_mut().dp_pending |= mask;
+    }
 }
 
 // ── rig ───────────────────────────────────────────────────────────
@@ -1165,16 +1170,37 @@ fn up_down_caps(
 ) -> Result<Up, &'static str> {
     up_down_caps_for_rev(cfg, adjust, HwRev::Wcn6855Hw21)
 }
-// Keep by-value core/Rt reconstruction in this transient fixture frame.
-// Inlining it into both up_caps and a multi-radio HE test previously left
-// roughly27KiB reserved in each caller on the64KiB ARM64 boot stack.
 #[inline(never)]
 fn up_down_caps_for_rev(
     cfg: FwCfg,
     adjust: impl FnOnce(&mut super::mac::DeviceCaps),
     revision: HwRev,
 ) -> Result<Up, &'static str> {
-    let (mut core, mut hooks, dev) = rig_for_rev(script(), cfg, SIZES, revision);
+    up_down_caps_for_rev_sizes(cfg, adjust, revision, SIZES)
+}
+
+/// [`up`] with DP ring sizes `sizes` (e.g. REO / refill rings deep
+/// enough for more than one service pass of RX).
+fn up_sizes(cfg: FwCfg, sizes: DpRingSizes) -> Result<Up, &'static str> {
+    let u = up_down_caps_for_rev_sizes(cfg, |_| {}, HwRev::Wcn6855Hw21, sizes)?;
+    ensure!(narf_net::iface::set_link_state(u.name, true), "IFF_UP");
+    let (_, err, _, _) = latched(|| pump(&u, 1));
+    ensure!(err == 0, "mac start over the runtime");
+    LINK_SEEN.lock().clear();
+    Ok(u)
+}
+
+// Keep by-value core/Rt reconstruction in this transient fixture frame.
+// Inlining it into both up_caps and a multi-radio HE test previously left
+// roughly27KiB reserved in each caller on the64KiB ARM64 boot stack.
+#[inline(never)]
+fn up_down_caps_for_rev_sizes(
+    cfg: FwCfg,
+    adjust: impl FnOnce(&mut super::mac::DeviceCaps),
+    revision: HwRev,
+    sizes: DpRingSizes,
+) -> Result<Up, &'static str> {
+    let (mut core, mut hooks, dev) = rig_for_rev(script(), cfg, sizes, revision);
     let (r, err, _, stage) = bring_up(&mut core, &mut hooks);
     ensure!(r.is_ok() && err == 0, "bring-up with the DP");
     ensure!(
@@ -1847,6 +1873,133 @@ fn smoke_ath11k_int_dp_poll_fallback() -> TestResult {
     })
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_dp_poll_fallback);
+
+/// The NAPI contract of `ath11k_pcic_ext_grp_napi_poll` (pcic.c:523-543):
+/// a poll that uses its whole budget leaves NAPI scheduled (no
+/// `napi_complete_done`, no `enable_irq`) and the group is polled again
+/// without a new interrupt; a poll under budget completes. With REO and
+/// refill rings deep enough (1024) for a backlog larger than one pass
+/// (`DP_MAX_ROUNDS` × `NAPI_BUDGET` = 512 MSDUs), the first pass ends at
+/// full budget and reschedules group 7 (REO2SW1); the second pass, with
+/// no device activity in between, drains the rest as a scheduled poll.
+/// A partial batch — fewer than a budget, or exactly one budget followed
+/// by an empty round — completes and reschedules nothing.
+fn smoke_ath11k_int_dp_napi_repoll() -> TestResult {
+    use super::runtime::{DP_MAX_ROUNDS, NAPI_BUDGET};
+    const RX_GRP: u32 = 1 << 7;
+    check(|| {
+        let deep = DpRingSizes {
+            reo_dst: 1024,
+            rxdma_buf: 1024,
+            ..SIZES
+        };
+        let u = up_sizes(wpa2_cfg(), deep)?;
+        connect(&u)?;
+        pump(&u, 2);
+        let pass = (DP_MAX_ROUNDS * NAPI_BUDGET) as usize;
+        // The device fills the rings once (one model step: MSI on group 7),
+        // then stays silent: every later poll is the runtime's own.
+        let backlog = |u: &Up, n: usize| {
+            let mut st = u.dev.st.borrow_mut();
+            for i in 0..n {
+                st.rx_queue
+                    .push_back(ipv4_frame(&OWN, &GW, 0, &(i as u16).to_be_bytes()));
+            }
+            drop(st);
+            u.dev.step();
+            let st = u.dev.st.borrow();
+            (st.rx_queue.is_empty(), st.dp_pending & RX_GRP != 0)
+        };
+        let one_pass = |u: &Up| {
+            let mut g = run!(u.shared.lock());
+            g.service();
+            for vdev in g.vdevs.iter_mut() {
+                vdev.link.data_rx.clear();
+            }
+            g.stats
+        };
+        let extra = 40usize;
+        ensure!(
+            backlog(&u, pass + extra) == (true, true),
+            "the whole backlog is on the REO ring, one interrupt raised"
+        );
+        let base = run!(u.shared.lock()).stats;
+        let s1 = one_pass(&u);
+        ensure!(
+            s1.rx_data == base.rx_data + pass as u32,
+            "first pass: DP_MAX_ROUNDS full budgets"
+        );
+        ensure!(
+            s1.dp_napi_resched == base.dp_napi_resched + 1
+                && u.dev.st.borrow().dp_pending & RX_GRP != 0,
+            "full budget to the end: group 7 stays scheduled (pending again)"
+        );
+        ensure!(
+            s1.dp_irqs[7] == base.dp_irqs[7] + 1,
+            "the first pass answered the interrupt"
+        );
+        let s2 = one_pass(&u);
+        ensure!(
+            s2.rx_data == s1.rx_data + extra as u32,
+            "the rest drained without a new interrupt"
+        );
+        ensure!(
+            s2.dp_irqs[7] == s1.dp_irqs[7] && s2.dp_polled_without_irq == s1.dp_polled_without_irq,
+            "the re-poll is a scheduled NAPI poll, not an interrupt or a fallback poll"
+        );
+        ensure!(
+            s2.dp_napi_resched == s1.dp_napi_resched && u.dev.st.borrow().dp_pending & RX_GRP == 0,
+            "under budget: NAPI completes, nothing rescheduled"
+        );
+        // Partial batches: fewer than one budget, and exactly one budget
+        // (its second round is empty).
+        for n in [extra, NAPI_BUDGET as usize] {
+            ensure!(backlog(&u, n) == (true, true), "batch on the ring");
+            let before = run!(u.shared.lock()).stats;
+            let after = one_pass(&u);
+            ensure!(
+                after.rx_data == before.rx_data + n as u32,
+                "batch delivered in one pass"
+            );
+            ensure!(
+                after.dp_napi_resched == before.dp_napi_resched
+                    && u.dev.st.borrow().dp_pending & RX_GRP == 0,
+                "partial batch: NAPI completes, no reschedule"
+            );
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_dp_napi_repoll);
+
+/// [`DpIrq::reschedule_dp`] on the real MSI source: the groups become
+/// pending (so the CE wait resolves at once) without counting a delivered
+/// interrupt, and nothing happens while ext interrupts are disabled — as
+/// no NAPI is scheduled in Linux then.
+fn smoke_ath11k_int_dp_napi_reschedule_msi() -> TestResult {
+    use super::ce::MsiCeIrq;
+    check(|| {
+        runtime::set_dp_irqs_enabled(true);
+        let _ = MsiCeIrq.take_dp_pending();
+        let fires = runtime::DP_MSI_FIRES.load(Ordering::Relaxed);
+        MsiCeIrq.reschedule_dp(1 << 7);
+        let pending = runtime::dp_irq_pending();
+        let taken = MsiCeIrq.take_dp_pending();
+        let fires_after = runtime::DP_MSI_FIRES.load(Ordering::Relaxed);
+        runtime::set_dp_irqs_enabled(false);
+        MsiCeIrq.reschedule_dp(1 << 7);
+        let pending_disabled = runtime::dp_irq_pending();
+        let _ = MsiCeIrq.take_dp_pending();
+        ensure!(pending && taken == 1 << 7, "rescheduled group pending");
+        ensure!(fires_after == fires, "not counted as a delivered interrupt");
+        ensure!(!pending_disabled, "ignored with ext interrupts disabled");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_dp_napi_reschedule_msi
+);
 
 /// Before the port opens only EAPOL passes; after a disconnect the
 /// carrier drops, the AP peer is unmapped and data is refused.

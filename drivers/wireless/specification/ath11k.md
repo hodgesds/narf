@@ -1694,7 +1694,10 @@ step starts with `Rt::service()`:
    `core.drain_rx()` (HTC / WMI events queued, HTT queued);
 2. HTT T2H → `dp.htt_t2h_msg_handler` (version, PEER_MAP / UNMAP);
 3. every DP group with rings: `dp.service_srng(grp, 64)` (re-polled
-   while it uses the whole budget, ≤ 8 rounds), work on a group whose MSI
+   while it uses the whole budget, ≤ 8 rounds; a group still at full
+   budget stays NAPI-scheduled, as `ath11k_pcic_ext_grp_napi_poll` without
+   `napi_complete_done`: `DpIrq::reschedule_dp` makes it pending again so
+   the next pass polls it without an interrupt), work on a group whose MSI
    did not fire is counted (`dp_polled_without_irq`, the poll
    fallback); RX MSDUs are classified (the station found again as
    `ath11k_dp_rx_h_find_peer`: `Dp::rx_find_peer` by a non-zero peer id,

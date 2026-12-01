@@ -464,7 +464,9 @@ fn he_ru_alloc(tones: u16) -> u8 {
 
 /// `NAPI_POLL_WEIGHT`.
 pub const NAPI_BUDGET: u32 = 64;
-/// NAPI re-polls of one group in one pass before yielding.
+/// NAPI re-polls of one group in one pass before yielding. A group still
+/// at full budget after these rounds stays scheduled
+/// ([`DpIrq::reschedule_dp`]) and is polled again in the next pass.
 pub const DP_MAX_ROUNDS: u32 = 8;
 /// `ATH11K_MON_TIMER_INTERVAL` (ms).
 pub const ATH11K_MON_TIMER_INTERVAL: u64 = 10;
@@ -624,6 +626,28 @@ impl<T: QmiFw + Send + 'static> RtQmi for T {}
 pub trait DpIrq: CeIrq + Clone + Send + Sync + 'static {
     /// Take the bitmask of ext groups that interrupted.
     fn take_dp_pending(&self) -> u32;
+    /// Keep the ext groups in `mask` scheduled: their NAPI poll used its
+    /// whole budget, so `ath11k_pcic_ext_grp_napi_poll` (pcic.c:523-543)
+    /// neither completes NAPI nor re-enables the interrupt, and the core
+    /// polls them again without waiting for one. Report them pending again
+    /// so the owner's next `wait` returns at once and the next service
+    /// pass polls them as scheduled.
+    fn reschedule_dp(&self, mask: u32) {
+        dp_napi_reschedule(mask);
+    }
+}
+
+/// The MSI side of [`DpIrq::reschedule_dp`]: the groups become pending
+/// and the device owner wakes, as [`raise_dp`] does for an interrupt, but
+/// without counting a delivered interrupt. Ignored while ext interrupts
+/// are disabled (no NAPI runs then in Linux either).
+pub(crate) fn dp_napi_reschedule(mask: u32) -> bool {
+    if mask == 0 || !DP_IRQ_ENABLED.load(Ordering::Acquire) {
+        return false;
+    }
+    DP_IRQ_PENDING.fetch_or(mask, Ordering::AcqRel);
+    ce::wake_waiters();
+    true
 }
 
 impl DpIrq for MsiCeIrq {
@@ -919,6 +943,9 @@ pub struct RtStats {
     pub dp_irqs: [u32; ATH11K_EXT_IRQ_GRP_NUM_MAX],
     /// DP work found on a group whose MSI had not fired.
     pub dp_polled_without_irq: u32,
+    /// Groups left NAPI-scheduled at the end of a pass (whole budget in
+    /// all [`DP_MAX_ROUNDS`] rounds) and rescheduled without an interrupt.
+    pub dp_napi_resched: u32,
     pub htt_rx: u32,
     pub htt_bad: u32,
     pub rx_data: u32,
@@ -1030,6 +1057,9 @@ pub struct Rt<Io: RtIo, Irq: DpIrq, Q: RtQmi> {
     /// the WoW handoff.  Its deadline is restarted, rather than replayed,
     /// after MHI resumes.
     wowlan_mon_reap_active: bool,
+    /// Ext groups left NAPI-scheduled by the last service pass (whole
+    /// budget used in every round): their next poll is not an interrupt.
+    napi_scheduled: u32,
     qmi_service_at: u64,
     /// A firmware crash / restart the transport reported, not yet acted
     /// on.
@@ -1156,6 +1186,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             monitor_vdevs: Vec::new(),
             wowlan_suspended: false,
             wowlan_mon_reap_active: false,
+            napi_scheduled: 0,
             qmi_service_at: 0,
             fw_notice: None,
             crash_flush: false,
@@ -1819,14 +1850,19 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
         self.dp.now_ms = now;
         let mask = *self.dp.cfg.hw.ring_mask;
         let pending = self.core.hif.irq.take_dp_pending();
+        let was_scheduled = core::mem::take(&mut self.napi_scheduled);
+        let mut still_scheduled = 0u32;
         for grp in 0..ATH11K_EXT_IRQ_GRP_NUM_MAX {
             if !group_has_rings(&mask, grp) {
                 continue;
             }
             let fired = pending & (1 << grp) != 0;
-            if fired {
+            // A group NAPI kept scheduled has its interrupt off in Linux:
+            // this poll is the re-poll, not an interrupt.
+            if fired && was_scheduled & (1 << grp) == 0 {
                 self.stats.dp_irqs[grp] += 1;
             }
+            let mut again = false;
             for _ in 0..DP_MAX_ROUNDS {
                 let out = {
                     let hif = &mut self.core.hif;
@@ -1838,12 +1874,20 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                     self.stats.dp_polled_without_irq += 1;
                 }
                 // napi_complete_done when under budget; else re-poll.
-                let again = out.work_done >= NAPI_BUDGET;
+                again = out.work_done >= NAPI_BUDGET;
                 self.handle_dp_output(out, now);
                 if !again {
                     break;
                 }
             }
+            if again {
+                still_scheduled |= 1 << grp;
+            }
+        }
+        if still_scheduled != 0 {
+            self.napi_scheduled = still_scheduled;
+            self.stats.dp_napi_resched += still_scheduled.count_ones();
+            self.core.hif.irq.reschedule_dp(still_scheduled);
         }
         self.route_monitor_rx();
         for failure in self.dp.take_mic_failures() {
