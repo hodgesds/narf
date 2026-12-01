@@ -1528,10 +1528,29 @@ state / reference-counted power resources sorted by resource order, then
 hibernation's freeze/snapshot/thaw and again for its poweroff phase
 (`acpi_hibernation_begin`, `hibernation_platform_enter`), and S0 otherwise
 (s2idle and power-off included, as in Linux).
+Platform power states follow `drivers/pci/pci.c`: `pci_target_state` asks
+`platform_pci_choose_state` for a power-manageable function (`None` /
+unknown is D3hot; `set_d3cold_allowed` is sysfs `d3cold_allowed`), D3cold
+is D3hot through PMCSR then `pci_platform_power_transition(D3cold)`
+(`acpi_pci_set_power_state`: `_REG` disconnect, `_PS3`, the D0 resources
+dropped), other low-power states PMCSR then the platform's transition (a
+failed one returns the native result), `pci_power_up` runs
+`platform_pci_set_power_state(D0)` first, `pci_update_current_state`
+trusts a platform D3cold, and `pci_pm_init` syncs a D0 function's platform
+state. A PME-capable function has `pme_poll`; `pci_pme_active` puts it on
+the PME poll list, scanned every `PME_TIMEOUT_MS` (1 s) by one task while
+the list is not empty: `pci_pme_list_scan` checks every listed function that
+is runtime-suspended (`set_runtime_suspended`) outside D3cold with
+`pci_pme_wakeup` (`pci_check_pme_status`, `pm_wakeup_event(dev, 100)`, the
+`set_resume_request` callback). New: `pci_platform_power_transition`,
+`pci_refresh_power_state`, `set_d3cold_allowed`, `pme_poll`,
+`on_pme_list`, `set_runtime_suspended`, `set_resume_request`,
+`pci_check_pme_status`, `pci_pme_wakeup`, `pci_pme_list_scan`,
+`pme_list_len`, `PME_TIMEOUT_MS`.
 Not modelled: runtime-PM
-interplay, PTM, the PME poll list, platform D-states (D3cold enters
-D3hot), `pci_dev_wait`, bridges' `skip_bus_pm`, `pci_restore_bars`, and
-the PCIe parts of `pci_save_state`.
+interplay, PTM, `pci_dev_wait`, bridges' `skip_bus_pm` and D3cold
+hierarchy, the poll list's bridge check, `pci_restore_bars`, and the PCIe
+parts of `pci_save_state`.
 
 ### 3.6 System transitions
 

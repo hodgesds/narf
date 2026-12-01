@@ -792,6 +792,15 @@ pub fn kobject_notify(kobj: &Kobject, name: &str) {
     }
 }
 
+/// Remove a text attribute (and its store, mode and notification state).
+/// Linux ref: `sysfs_remove_file` / `sysfs_unmerge_group`.
+pub fn kobject_remove_attr(kobj: &Kobject, name: &str) {
+    kobj.attrs.lock().remove(name);
+    kobj.store_attrs.lock().remove(name);
+    kobj.modes.lock().remove(name);
+    kobj.attr_events.lock().remove(name);
+}
+
 /// Add a binary attribute to a kobject.
 /// Linux ref: `sysfs_create_bin_file` (fs/sysfs/bin.c:209).
 pub fn kobject_add_bin_attr(kobj: &Kobject, name: &'static str, read: BinAttrRead) {
@@ -1788,6 +1797,101 @@ pub fn publish_pci_driver_bindings() {
     }
 }
 
+/// `pm_wakeup_attr_group` (`drivers/base/power/sysfs.c`) in a device's
+/// `power/` directory, merged while the device can wake
+/// (`wakeup_sysfs_add`) and removed when it no longer can
+/// (`wakeup_sysfs_remove`): `wakeup` (read-write) and the wakeup-source
+/// statistics, each an empty line without a source. As in Linux,
+/// `wakeup_abort_count` shows `wakeup_count`.
+pub fn pm_wakeup_attr_group(kobj: &Arc<Kobject>, device: narf_bus::BusDevice, capable: bool) {
+    const NAMES: [&str; 9] = [
+        "wakeup",
+        "wakeup_count",
+        "wakeup_active_count",
+        "wakeup_abort_count",
+        "wakeup_expire_count",
+        "wakeup_active",
+        "wakeup_total_time_ms",
+        "wakeup_max_time_ms",
+        "wakeup_last_time_ms",
+    ];
+    let power = get_or_create_child(kobj, "power");
+    if !capable {
+        for name in NAMES {
+            kobject_remove_attr(&power, name);
+        }
+        return;
+    }
+    kobject_add_writable_attr(
+        &power,
+        "wakeup",
+        move || narf_bus::wakeup::wakeup_show(&device),
+        move |buf| {
+            narf_bus::wakeup::wakeup_store(&device, buf).map_err(|_| crate::FsError::InvalidData)
+        },
+    );
+    fn stat(
+        device: narf_bus::BusDevice,
+        f: fn(&narf_bus::wakeup::WakeupStats) -> u64,
+    ) -> impl Fn() -> String + Send + Sync + 'static {
+        move || {
+            narf_bus::wakeup::wakeup_stats(&device)
+                .map_or_else(|| String::from("\n"), |s| format!("{}\n", f(&s)))
+        }
+    }
+    kobject_add_attr(&power, "wakeup_count", stat(device, |s| s.wakeup_count));
+    kobject_add_attr(
+        &power,
+        "wakeup_active_count",
+        stat(device, |s| s.active_count),
+    );
+    kobject_add_attr(
+        &power,
+        "wakeup_abort_count",
+        stat(device, |s| s.wakeup_count),
+    );
+    kobject_add_attr(
+        &power,
+        "wakeup_expire_count",
+        stat(device, |s| s.expire_count),
+    );
+    kobject_add_attr(
+        &power,
+        "wakeup_active",
+        stat(device, |s| u64::from(s.active)),
+    );
+    kobject_add_attr(
+        &power,
+        "wakeup_total_time_ms",
+        stat(device, |s| s.total_time_ns / 1_000_000),
+    );
+    kobject_add_attr(
+        &power,
+        "wakeup_max_time_ms",
+        stat(device, |s| s.max_time_ns / 1_000_000),
+    );
+    kobject_add_attr(
+        &power,
+        "wakeup_last_time_ms",
+        stat(device, |s| s.last_time_ns / 1_000_000),
+    );
+}
+
+/// `dpm_sysfs_wakeup_change` for a PCI function already in sysfs.
+fn pci_wakeup_sysfs_change(device: &narf_bus::BusDevice, capable: bool) {
+    let narf_bus::BusKind::Pcie { addr, .. } = device.kind else {
+        return;
+    };
+    let Some(kobj) = get_root()
+        .get_child("devices")
+        .and_then(|d| d.get_child(&pci_host_name(addr)))
+        .and_then(|h| h.get_child(&pci_slot_name(addr)))
+    else {
+        return;
+    };
+    pm_wakeup_attr_group(&kobj, *device, capable);
+}
+
 /// Populate the canonical PCIe sysfs projection from the bus registry.
 ///
 /// Every discovered function gets one real kobject beneath
@@ -1797,6 +1901,7 @@ pub fn publish_pci_driver_bindings() {
 /// extend these exact kobjects with their class-specific children; they must
 /// not create synthetic PCI identities or config data.
 pub fn populate_pci_devices() {
+    narf_bus::wakeup::set_sysfs_hook(pci_wakeup_sysfs_change);
     let root = get_root();
     let devices = get_or_create_child(&root, "devices");
     let bus = get_or_create_child(&root, "bus");
@@ -1842,6 +1947,9 @@ pub fn populate_pci_devices() {
         }
         add_writable_uevent(&pci_device, pci_uevent_body(&device, &slot_name));
         pci_device.add_symlink("subsystem", "../../../bus/pci");
+        if narf_bus::wakeup::device_can_wakeup(&device) {
+            pm_wakeup_attr_group(&pci_device, device, true);
+        }
 
         kobject_add_bin_attr(
             &pci_device,

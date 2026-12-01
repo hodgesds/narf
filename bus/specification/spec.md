@@ -801,6 +801,16 @@ pub fn wakeup::device_init_wakeup(cap: &Cap<BusDeviceCap, Write>, device: &BusDe
                                   enable: bool) -> Result<(), WakeupError>;
 pub fn wakeup::device_can_wakeup(device: &BusDevice) -> bool;
 pub fn wakeup::device_may_wakeup(device: &BusDevice) -> bool;
+// wakeup sources and the power/wakeup* sysfs group:
+pub struct wakeup::WakeupStats { event_count, active_count, relax_count, expire_count,
+    wakeup_count, active, total_time_ns, max_time_ns, last_time_ns, timer_expires_ns }
+pub fn wakeup::pm_wakeup_event(device: &BusDevice, msec: u32);
+pub fn wakeup::wakeup_stats(device: &BusDevice) -> Option<WakeupStats>;
+pub fn wakeup::set_events_check_enabled(enabled: bool);
+pub fn wakeup::wakeup_show(device: &BusDevice) -> String;
+pub fn wakeup::wakeup_store(device: &BusDevice, buf: &[u8]) -> Result<(), WakeupError>;
+pub type wakeup::SysfsHook = fn(&BusDevice, bool);
+pub fn wakeup::set_sysfs_hook(hook: SysfsHook);
 ```
 
 Per bus device (keyed by `BusAddr`) the module keeps `can_wakeup` and
@@ -811,8 +821,19 @@ clearing `can_wakeup` keeps the source, so `device_may_wakeup` (capable and
 attached) follows the capability. `pci::pme::pm_init` sets the capability
 for a PME-capable function; drivers enable it from ethtool WoL; the PCI PM
 layer (`power/` §3.5a) reads `device_may_wakeup`. Mutations check the
-device capability's epoch; queries need none. There are no wakeup-source
-statistics (`/sys/class/wakeup`).
+device capability's epoch; queries need none.
+
+An attached source carries `struct wakeup_source`'s statistics, reset with
+the source. `pm_wakeup_event(dev, msec)` is `pm_wakeup_ws_event`: the event
+is counted (`wakeup_count` too while `events_check_enabled`), an inactive
+source activates, and it relaxes at once for `msec == 0`, else when its
+timer expires (`pm_wakeup_timer_fn`: `expire_count`), evaluated at the next
+event or read. `wakeup_show` / `wakeup_store` are `power/wakeup`
+(`enabled` / `disabled`, an empty line or `-EINVAL` without the
+capability; the store claims the device through the bus registry's own
+authority). A capability change calls the installed `SysfsHook`
+(`dpm_sysfs_wakeup_change`), with which sysfs merges or removes the
+group. There is no `/sys/class/wakeup` class.
 
 ## 4. Invariants & safety properties
 

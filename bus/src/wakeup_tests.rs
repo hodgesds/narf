@@ -127,3 +127,88 @@ fn smoke_bus_device_wakeup_flags_match_linux() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("bus/pme", smoke_bus_device_wakeup_flags_match_linux);
+
+/// Wakeup-source statistics (`pm_wakeup_ws_event`,
+/// `wakeup_source_activate` / `_deactivate`, `pm_wakeup_timer_fn`), the
+/// `power/wakeup` show / store and `dpm_sysfs_wakeup_change`.
+fn smoke_bus_wakeup_source_stats_and_sysfs() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static HOOK_CALLS: AtomicU32 = AtomicU32::new(0);
+    fn hook(_: &crate::BusDevice, capable: bool) {
+        HOOK_CALLS.fetch_add(if capable { 1 } else { 0x100 }, Ordering::AcqRel);
+    }
+    let dev = fake_pcie(0x7f43, 1, 0x1d6a, 0x04c0, 0x020000, 0);
+    let saved_devices = crate::registry::devices();
+    crate::registry::install(alloc::vec![dev]);
+    let saved_hook = wakeup::__test_swap_sysfs_hook(Some(hook));
+    HOOK_CALLS.store(0, Ordering::Release);
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let r = (|| {
+        // Not capable: `wakeup` is an empty line, writes are -EINVAL.
+        if wakeup::wakeup_show(&dev) != "\n"
+            || wakeup::wakeup_store(&dev, b"enabled\n") != Err(WakeupError::NotCapable)
+        {
+            return Err("an incapable device's power/wakeup differs from Linux");
+        }
+        // Capable: the group is merged once (a repeat is no change).
+        let _ = wakeup::device_set_wakeup_capable(&cap, &dev, true);
+        let _ = wakeup::device_set_wakeup_capable(&cap, &dev, true);
+        if HOOK_CALLS.load(Ordering::Acquire) != 1 || wakeup::wakeup_show(&dev) != "disabled\n" {
+            return Err("wakeup_sysfs_add or wakeup_show differs from Linux");
+        }
+        if wakeup::wakeup_store(&dev, b"on") != Err(WakeupError::NotCapable)
+            || wakeup::wakeup_store(&dev, b"enabled\n").is_err()
+            || wakeup::wakeup_show(&dev) != "enabled\n"
+        {
+            return Err("wakeup_store differs from Linux");
+        }
+        let stats = wakeup::wakeup_stats(&dev).ok_or("no source after enable")?;
+        if stats != wakeup::WakeupStats::default() {
+            return Err("a new source must start with zero statistics");
+        }
+        // pm_wakeup_event(dev, 0): reported, activated and relaxed at once.
+        wakeup::pm_wakeup_event(&dev, 0);
+        let s = wakeup::wakeup_stats(&dev).ok_or("source lost")?;
+        if s.event_count != 1
+            || s.active_count != 1
+            || s.relax_count != 1
+            || s.active
+            || s.wakeup_count != 0
+        {
+            return Err("an immediate event differs from pm_wakeup_ws_event");
+        }
+        // pm_wakeup_event(dev, 100) while events count as wakeups: active
+        // until the 100 ms timer expires (expire_count).
+        wakeup::set_events_check_enabled(true);
+        wakeup::pm_wakeup_event(&dev, 100);
+        wakeup::set_events_check_enabled(false);
+        let s = wakeup::wakeup_stats(&dev).ok_or("source lost")?;
+        if !s.active || s.event_count != 2 || s.active_count != 2 || s.wakeup_count != 1 {
+            return Err("a timed event must keep the source active and count the wakeup");
+        }
+        let _ = narf_scheduler::responsive_spin_until(|| false, narf_time::Deadline::after_ms(120));
+        let s = wakeup::wakeup_stats(&dev).ok_or("source lost")?;
+        if s.active || s.expire_count != 1 || s.relax_count != 2 || s.total_time_ns < 90_000_000 {
+            return Err("pm_wakeup_timer_fn's expiry differs from Linux");
+        }
+        // Disabled: the source and its statistics go.
+        if wakeup::wakeup_store(&dev, b"disabled").is_err() || wakeup::wakeup_stats(&dev).is_some()
+        {
+            return Err("disabling must unregister the source");
+        }
+        wakeup::pm_wakeup_event(&dev, 0);
+        let _ = wakeup::device_set_wakeup_capable(&cap, &dev, false);
+        if HOOK_CALLS.load(Ordering::Acquire) != 0x101 {
+            return Err("wakeup_sysfs_remove missing");
+        }
+        Ok(())
+    })();
+    let _ = wakeup::device_init_wakeup(&cap, &dev, false);
+    wakeup::__test_swap_sysfs_hook(saved_hook);
+    crate::registry::install(saved_devices);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("bus/pme", smoke_bus_wakeup_source_stats_and_sysfs);

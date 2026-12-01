@@ -208,3 +208,129 @@ kernel_test_in!(
     "power/acpi",
     smoke_power_acpi_pci_endpoint_companion_arms_its_own_gpe
 );
+
+/// D3cold through the platform: `pci_target_state` asks
+/// `acpi_pci_choose_state` (`_S3D` = 3, `_S3W` = 4 with wakeup: D3cold),
+/// `pci_prepare_to_sleep` arms PME and the companion's GPE, then
+/// `__pci_set_power_state(D3cold)`: D3hot through PMCSR, then
+/// `acpi_pci_set_power_state` (`_REG` disconnect, `_PS3`, the D0 power
+/// resource off). D0 comes back through `pci_power_up`: the platform first
+/// (resource on, `_PS0`, `_REG` connect), then PMCSR.
+fn smoke_power_acpi_pci_d3cold_through_the_platform() -> TestResult {
+    use crate::acpi_device_pm::tests::{path, Target};
+    use crate::pci_pm::PciState;
+    let model = namespace(true);
+    for (p, o) in [
+        (
+            "\\_SB.PCI0.RP01.PXSX._PR0",
+            pkg(&[path("\\_SB.PCI0.RP01.PXP")]),
+        ),
+        (
+            "\\_SB.PCI0.RP01.PXSX._PR3",
+            pkg(&[path("\\_SB.PCI0.RP01.PXP")]),
+        ),
+        ("\\_SB.PCI0.RP01.PXSX._PS0", Obj::Method),
+        ("\\_SB.PCI0.RP01.PXSX._PS3", Obj::Method),
+        ("\\_SB.PCI0.RP01.PXSX._S3D", int(3)),
+        ("\\_SB.PCI0.RP01.PXSX._S3W", int(4)),
+        ("\\_SB.PCI0.RP01.PXSX._REG", Obj::Method),
+        ("\\_SB.PCI0.RP01.PXP._STA", int(1)),
+        ("\\_SB.PCI0.RP01.PXP._ON", Obj::Method),
+        ("\\_SB.PCI0.RP01.PXP._OFF", Obj::Method),
+    ] {
+        model.set(p, o);
+    }
+    let model = {
+        let objects = model.objects.lock().clone();
+        Arc::new(Model {
+            objects: IrqSafeSpinLock::new(objects),
+            resources: alloc::vec![(alloc::string::String::from("\\_SB.PCI0.RP01.PXP"), 0, 0)],
+            log: IrqSafeSpinLock::new(Vec::new()),
+        })
+    };
+    let Some(p) = platform(&model, 0) else {
+        return TestResult::Fail("no ACPI platform");
+    };
+    if !p.power_manageable() {
+        return TestResult::Fail("_PS0 / _PR0 make the companion power-manageable");
+    }
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let writes = Arc::new(IrqSafeSpinLock::new(Vec::new()));
+    // PME from D0, D3hot and D3cold.
+    struct Pme(IrqSafeSpinLock<u16>, Arc<IrqSafeSpinLock<Vec<u16>>>);
+    impl PciSleepIo for Pme {
+        fn pmc(&self) -> Option<u16> {
+            Some(0b11001 << 11 | 3)
+        }
+        fn read_pmcsr(&self) -> u16 {
+            *self.0.lock()
+        }
+        fn write_pmcsr(&self, v: u16) {
+            *self.0.lock() = v & !0x8000;
+            self.1.lock().push(v);
+        }
+        fn save_state(&self) -> Result<(), PciError> {
+            Ok(())
+        }
+        fn restore_state(&self) -> Result<(), PciError> {
+            Ok(())
+        }
+        fn delay_us(&self, _: u64) {}
+    }
+    let io: Arc<dyn PciSleepIo> = Arc::new(Pme(IrqSafeSpinLock::new(0), writes.clone()));
+    let dev = PciDevPm::with_io(cap, *p.device(), io, Some(p.clone()), true);
+    let _target = Target;
+    crate::acpi_device_pm::acpi_pm_start(crate::acpi_device_pm::ACPI_STATE_S3);
+    let r = (|| {
+        narf_bus::wakeup::device_set_wakeup_enable(&cap, dev.device(), true)
+            .map_err(|_| "wakeup enable refused")?;
+        if dev.pci_target_state(true) != PciState::D3Cold {
+            return Err("_S3D 3 / _S3W 4 with wakeup must choose D3cold");
+        }
+        dev.set_d3cold_allowed(false);
+        let hot = dev.pci_target_state(true);
+        dev.set_d3cold_allowed(true);
+        if hot != PciState::D3Hot {
+            return Err("d3cold_allowed off must cap the choice at D3hot");
+        }
+        let _ = model.taken();
+        writes.lock().clear();
+        if dev.pci_prepare_to_sleep() != 0
+            || dev.current_state() != PciState::D3Cold
+            || *writes.lock() != [0x8100, 0x0103]
+            || model.taken()
+                != [
+                    exec("\\_SB.PCI0.RP01.PXSX._DSW", &[1, 3, 3]),
+                    Call::GpeOn(0x69),
+                    exec("\\_SB.PCI0.RP01.PXSX._REG", &[2, 0]),
+                    exec("\\_SB.PCI0.RP01.PXSX._PS3", &[]),
+                    exec("\\_SB.PCI0.RP01.PXP._OFF", &[]),
+                ]
+        {
+            return Err("D3cold entry differs from pci_prepare_to_sleep + __pci_set_power_state");
+        }
+        writes.lock().clear();
+        if dev.pci_set_power_state(PciState::D0) != 0
+            || dev.current_state() != PciState::D0
+            || model.taken()
+                != [
+                    exec("\\_SB.PCI0.RP01.PXP._ON", &[]),
+                    exec("\\_SB.PCI0.RP01.PXSX._PS0", &[]),
+                    exec("\\_SB.PCI0.RP01.PXSX._REG", &[2, 1]),
+                ]
+            || *writes.lock() != [0x0000]
+        {
+            return Err("D0 from D3cold differs from pci_power_up");
+        }
+        Ok(())
+    })();
+    let _ = narf_bus::wakeup::device_init_wakeup(&cap, dev.device(), false);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/acpi",
+    smoke_power_acpi_pci_d3cold_through_the_platform
+);

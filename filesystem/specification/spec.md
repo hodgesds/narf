@@ -2249,6 +2249,15 @@ probing binds anything, so the binding projection is re-published from
 a `Stage::Late` initcall (`sysfs-pci-driver-bindings`) and again at the
 end of every `populate_pci_devices` run; both are idempotent. No
 `numa_node` file is published: no per-device NUMA mapping exists.
+A wakeup-capable function gets Linux's `pm_wakeup_attr_group` in its
+`power/` directory (`pm_wakeup_attr_group(kobj, device, capable)`):
+`wakeup` (read-write, `bus/` §3.16) and `wakeup_count`,
+`wakeup_active_count`, `wakeup_abort_count` (which, as in Linux, shows
+`wakeup_count`), `wakeup_expire_count`, `wakeup_active`,
+`wakeup_total_time_ms`, `wakeup_max_time_ms`, `wakeup_last_time_ms`, each an
+empty line without a wakeup source. `populate_pci_devices` installs the bus
+hook that merges or removes the group when the capability changes later
+(`kobject_remove_attr` removes a text attribute).
 `/sys/class/net/<dev>` is a discovery symlink. They are populated from the network stack's interface list after the
 NIC drivers have probed and the cross-crate snapshot hook plus loopback device
 are installed. That completed projection begins or extends the bounded udev

@@ -21,21 +21,28 @@
 //! (Linux `dpm_suspend` / `dpm_suspend_late` / `dpm_suspend_noirq`), and the
 //! reverse on resume.
 //!
+//! Platform power states come from the [`PciPlatformWake`] (ACPI:
+//! [`crate::pci_acpi::AcpiPciPlatform`]): `pci_target_state` asks
+//! `platform_pci_choose_state` for a power-manageable function, D3cold is
+//! D3hot through PMCSR then `pci_platform_power_transition(D3cold)`
+//! (`_PS3`, the D0 power resources dropped), and `pci_power_up` /
+//! `pci_update_current_state` consult the platform first. The PME poll
+//! list (`pci_pme_list_scan`) runs every `PME_TIMEOUT` while a function
+//! with `pme_poll` has PME enabled.
+//!
 //! Not modelled, each a no-op here: runtime-PM interplay in the sleep
 //! callbacks (`pm_runtime_resume`, smart-suspend, direct-complete), PTM,
-//! legacy PCI PM, fixups, the PME poll list (`pci_pme_list_scan`),
-//! platform power states (`platform_pci_power_manageable` is false: NARF
-//! evaluates no `_PSx`/`_PRx` for this layer, so D3cold is D3hot and
-//! `pci_target_state` uses the PM capability only), `pci_no_d1d2` and the
-//! `PCI_DEV_FLAGS_NO_D3` quirk, `pci_dev_wait` after a D3hot exit, the
-//! upstream bridge's `skip_bus_pm`, `pci_restore_bars` (the saved header
-//! carries the BARs), and the PCIe / PCI-X / MSI-X parts of
-//! `pci_save_state` (the type-0 header and an enabled MSI capability are
-//! saved). `pm_suspend_no_platform()` is taken as false.
+//! legacy PCI PM, fixups, `pci_no_d1d2` and the `PCI_DEV_FLAGS_NO_D3`
+//! quirk, `pci_dev_wait` after a D3hot exit, bridges (their `skip_bus_pm`,
+//! `__pci_bus_set_current_state` after a bridge's D3cold, the poll list's
+//! bridge `pm_runtime_get_if_active`), `pci_restore_bars` (the saved
+//! header carries the BARs), and the PCIe / PCI-X parts of
+//! `pci_save_state`. `pm_suspend_no_platform()` is taken as false.
 
 extern crate alloc;
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -225,6 +232,78 @@ impl PciSleepIo for EcamSleepIo {
     }
 }
 
+/// `PME_TIMEOUT`: how long between PME checks (ms).
+pub const PME_TIMEOUT_MS: u64 = 1000;
+
+/// `pci_pme_list`: the functions whose PME is polled.
+static PME_LIST: IrqSafeSpinLock<Vec<Weak<PciDevPm>>> = IrqSafeSpinLock::new(Vec::new());
+/// `pci_pme_work` is queued.
+static PME_WORK_QUEUED: AtomicBool = AtomicBool::new(false);
+/// Fixtures hold the poll work so it cannot race their own scan.
+static PME_WORK_HELD: AtomicBool = AtomicBool::new(false);
+
+/// `queue_delayed_work(system_freezable_wq, &pci_pme_work, PME_TIMEOUT)`:
+/// one task rescans every `PME_TIMEOUT` while the list is not empty.
+fn queue_pme_scan() {
+    if PME_WORK_QUEUED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    narf_scheduler::spawn(async {
+        loop {
+            narf_time::sleep_ms(PME_TIMEOUT_MS).await;
+            if PME_WORK_HELD.load(Ordering::Acquire) {
+                continue;
+            }
+            if !pci_pme_list_scan() {
+                PME_WORK_QUEUED.store(false, Ordering::Release);
+                // A function that joined after the last scan saw the work
+                // still queued; requeue for it.
+                if !PME_LIST.lock().is_empty() {
+                    queue_pme_scan();
+                }
+                return;
+            }
+        }
+    });
+}
+
+/// `pci_pme_list_scan`: every listed function with `pme_poll` that is
+/// runtime-suspended outside D3cold is checked (`pci_pme_wakeup`); one
+/// whose `pme_poll` was cleared, or that is gone, leaves the list. Returns
+/// whether the list still has entries (the work is requeued).
+pub fn pci_pme_list_scan() -> bool {
+    let entries = {
+        let mut list = PME_LIST.lock();
+        list.retain(|d| d.upgrade().is_some_and(|d| d.pme_poll()));
+        list.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
+    };
+    for dev in &entries {
+        // The device should be suspended, but its config space must be
+        // accessible: not D3cold.
+        if dev.runtime_suspended.load(Ordering::Acquire) && dev.current_state() != PciState::D3Cold
+        {
+            dev.pci_pme_wakeup(false);
+        }
+    }
+    !PME_LIST.lock().is_empty()
+}
+
+/// Number of functions on the PME poll list.
+pub fn pme_list_len() -> usize {
+    PME_LIST
+        .lock()
+        .iter()
+        .filter(|d| d.strong_count() > 0)
+        .count()
+}
+
+/// Hold (or release) the poll work while a fixture drives
+/// [`pci_pme_list_scan`] itself.
+#[doc(hidden)]
+pub fn __test_hold_pme_work(hold: bool) {
+    PME_WORK_HELD.store(hold, Ordering::Release);
+}
+
 #[derive(Copy, Clone, Debug)]
 struct Caps {
     pme_support: u8,
@@ -236,6 +315,8 @@ struct Caps {
 /// `drivers/pci/pci.c` that work on it. Return values follow Linux: 0, a
 /// positive "not done" (`__pci_enable_wake`'s 1) or a negative errno.
 pub struct PciDevPm {
+    /// This device, for the PME poll list.
+    me: Weak<PciDevPm>,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
     io: Arc<dyn PciSleepIo>,
@@ -249,6 +330,14 @@ pub struct PciDevPm {
     wakeup_prepared: AtomicBool,
     skip_bus_pm: AtomicBool,
     current: IrqSafeSpinLock<PciState>,
+    /// `pme_poll`: PME is polled (`pci_pme_list_scan`) while enabled.
+    pme_poll: AtomicBool,
+    /// `d3cold_allowed` (sysfs `d3cold_allowed`, default on).
+    d3cold_allowed: AtomicBool,
+    /// `pm_runtime_suspended(&dev->dev)`, as the runtime-PM owner reports it.
+    runtime_suspended: AtomicBool,
+    /// `pm_request_resume(&dev->dev)` for a PME the poll list found.
+    resume_request: IrqSafeSpinLock<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl fmt::Debug for PciDevPm {
@@ -288,7 +377,8 @@ impl PciDevPm {
             d1: pmc & (1 << 9) != 0,
             d2: pmc & (1 << 10) != 0,
         });
-        let dev = Arc::new(Self {
+        let dev = Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             cap,
             device,
             io,
@@ -299,6 +389,10 @@ impl PciDevPm {
             wakeup_prepared: AtomicBool::new(false),
             skip_bus_pm: AtomicBool::new(false),
             current: IrqSafeSpinLock::new(PciState::Unknown),
+            pme_poll: AtomicBool::new(false),
+            d3cold_allowed: AtomicBool::new(true),
+            runtime_suspended: AtomicBool::new(false),
+            resume_request: IrqSafeSpinLock::new(None),
         });
         dev.pci_pm_init();
         dev.pci_acpi_setup();
@@ -326,11 +420,15 @@ impl PciDevPm {
     fn pci_pm_init(&self) {
         self.wakeup_prepared.store(false, Ordering::Release);
         if self.caps.is_some_and(|c| c.pme_support != 0) {
+            self.pme_poll.store(true, Ordering::Release);
             let _ = narf_bus::wakeup::device_set_wakeup_capable(&self.cap, &self.device, true);
             self.pci_pme_active(false);
         }
         self.pci_update_current_state(PciState::Unknown);
-        if self.current_state() != PciState::D0 {
+        if self.current_state() == PciState::D0 {
+            // No need for a full power-up, just sync the platform state.
+            self.platform_pci_set_power_state(PciState::D0);
+        } else {
             let _ = self.pci_set_full_power_state();
         }
         self.pci_update_current_state(PciState::D0);
@@ -384,7 +482,9 @@ impl PciDevPm {
     /// `pci_update_current_state(dev, state)`: PMCSR's PowerState (D3cold
     /// for an all-ones read), or `state` without a PM capability.
     pub fn pci_update_current_state(&self, state: PciState) {
-        if self.caps.is_some() {
+        if self.platform_pci_get_power_state() == PciState::D3Cold {
+            self.set_current(PciState::D3Cold);
+        } else if self.caps.is_some() {
             let pmcsr = self.io.read_pmcsr();
             if pmcsr == u16::MAX {
                 self.set_current(PciState::D3Cold);
@@ -402,8 +502,8 @@ impl PciDevPm {
             .is_some_and(|c| c.pme_support & (1 << state as u8) != 0)
     }
 
-    /// `pci_pme_active(dev, enable)` (`__pci_pme_active`; no PME poll list).
-    pub fn pci_pme_active(&self, enable: bool) {
+    /// `__pci_pme_active(dev, enable)`.
+    fn __pci_pme_active(&self, enable: bool) {
         if self.pme_support() == 0 {
             return;
         }
@@ -413,6 +513,83 @@ impl PciDevPm {
             pmcsr &= !PCI_PM_CTRL_PME_ENABLE;
         }
         self.io.write_pmcsr(pmcsr);
+    }
+
+    /// `pci_pme_active(dev, enable)`: `__pci_pme_active`, then a function
+    /// with `pme_poll` joins (or leaves) the PME poll list; the first entry
+    /// queues `pci_pme_list_scan` after `PME_TIMEOUT`.
+    pub fn pci_pme_active(&self, enable: bool) {
+        self.__pci_pme_active(enable);
+        if !self.pme_poll.load(Ordering::Acquire) {
+            return;
+        }
+        let mut list = PME_LIST.lock();
+        list.retain(|d| d.strong_count() > 0 && !Weak::ptr_eq(d, &self.me));
+        if enable {
+            list.push(self.me.clone());
+            if list.len() == 1 {
+                drop(list);
+                queue_pme_scan();
+            }
+        }
+    }
+
+    /// `dev->pme_poll`.
+    pub fn pme_poll(&self) -> bool {
+        self.pme_poll.load(Ordering::Acquire)
+    }
+
+    /// Whether the function is on the PME poll list.
+    pub fn on_pme_list(&self) -> bool {
+        PME_LIST.lock().iter().any(|d| Weak::ptr_eq(d, &self.me))
+    }
+
+    /// `pm_runtime_suspended(&dev->dev)` as the runtime-PM owner sees it
+    /// (the poll list only checks runtime-suspended functions).
+    pub fn set_runtime_suspended(&self, suspended: bool) {
+        self.runtime_suspended.store(suspended, Ordering::Release);
+    }
+
+    /// The function's `pm_request_resume` for a PME found by polling.
+    pub fn set_resume_request(&self, request: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.resume_request.lock() = request;
+    }
+
+    /// `pci_check_pme_status`: a set PME_Status is cleared and PME_En turned
+    /// off; true when both were set.
+    pub fn pci_check_pme_status(&self) -> bool {
+        if self.caps.is_none() {
+            return false;
+        }
+        let mut pmcsr = self.io.read_pmcsr();
+        if pmcsr & PCI_PM_CTRL_PME_STATUS == 0 {
+            return false;
+        }
+        let mut ret = false;
+        // Clear PME status; disable PME to avoid an interrupt flood.
+        pmcsr |= PCI_PM_CTRL_PME_STATUS;
+        if pmcsr & PCI_PM_CTRL_PME_ENABLE != 0 {
+            pmcsr &= !PCI_PM_CTRL_PME_ENABLE;
+            ret = true;
+        }
+        self.io.write_pmcsr(pmcsr);
+        ret
+    }
+
+    /// `pci_pme_wakeup(dev, pme_poll_reset)`: a PME found is a wakeup event
+    /// (`pci_wakeup_event`: `pm_wakeup_event(&dev->dev, 100)`) and a resume
+    /// request.
+    pub fn pci_pme_wakeup(&self, pme_poll_reset: bool) {
+        if pme_poll_reset {
+            self.pme_poll.store(false, Ordering::Release);
+        }
+        if self.pci_check_pme_status() {
+            narf_bus::wakeup::pm_wakeup_event(&self.device, 100);
+            let request = self.resume_request.lock().clone();
+            if let Some(request) = request {
+                request();
+            }
+        }
     }
 
     /// `pci_pme_restore`: PME_En as `wakeup_prepared` says; PME_Status
@@ -430,6 +607,52 @@ impl PciDevPm {
             pmcsr |= PCI_PM_CTRL_PME_STATUS;
         }
         self.io.write_pmcsr(pmcsr);
+    }
+
+    /// `platform_pci_power_manageable`.
+    fn platform_pci_power_manageable(&self) -> bool {
+        self.platform.as_ref().is_some_and(|p| p.power_manageable())
+    }
+
+    /// `platform_pci_set_power_state`: `-ENODEV` without a platform.
+    fn platform_pci_set_power_state(&self, state: PciState) -> i32 {
+        self.platform
+            .as_ref()
+            .map_or(-ENODEV, |p| p.set_power_state(state))
+    }
+
+    /// `platform_pci_get_power_state`.
+    fn platform_pci_get_power_state(&self) -> PciState {
+        self.platform
+            .as_ref()
+            .map_or(PciState::Unknown, |p| p.get_power_state())
+    }
+
+    /// `pci_platform_power_transition(dev, state)`: the platform's
+    /// transition, then the state read back; a failure leaves a function
+    /// without a PM capability in D0.
+    pub fn pci_platform_power_transition(&self, state: PciState) -> i32 {
+        let error = self.platform_pci_set_power_state(state);
+        if error == 0 {
+            self.pci_update_current_state(state);
+        } else if self.caps.is_none() {
+            self.set_current(PciState::D0);
+        }
+        error
+    }
+
+    /// `pci_refresh_power_state`: the platform's view refreshed, then the
+    /// current state read again.
+    pub fn pci_refresh_power_state(&self) {
+        if let Some(p) = self.platform.as_ref() {
+            p.refresh_power_state();
+        }
+        self.pci_update_current_state(self.current_state());
+    }
+
+    /// `dev->d3cold_allowed` (sysfs `d3cold_allowed`).
+    pub fn set_d3cold_allowed(&self, allowed: bool) {
+        self.d3cold_allowed.store(allowed, Ordering::Release);
     }
 
     /// `platform_pci_set_wakeup`.
@@ -491,10 +714,24 @@ impl PciDevPm {
         self.pci_enable_wake(state, enable)
     }
 
-    /// `pci_target_state(dev, wakeup)` without a platform: D3cold stays,
-    /// no PM capability is D0, a waking device takes the deepest state it
-    /// can signal PME from (D0 when only D0 can), otherwise D3hot.
+    /// `pci_target_state(dev, wakeup)`: the platform's choice for a
+    /// power-manageable function (`PCI_POWER_ERROR` / unknown is D3hot);
+    /// otherwise D3cold stays, no PM capability is D0, a waking device takes
+    /// the deepest state it can signal PME from (D0 when only D0 can), else
+    /// D3hot.
     pub fn pci_target_state(&self, wakeup: bool) -> PciState {
+        if self.platform_pci_power_manageable() {
+            // Call the platform to find the target state for the device.
+            let d3cold = self.d3cold_allowed.load(Ordering::Acquire);
+            return match self
+                .platform
+                .as_ref()
+                .and_then(|p| p.choose_state(self.device_may_wakeup(), d3cold))
+            {
+                None | Some(PciState::Unknown) => PciState::D3Hot,
+                Some(state) => state,
+            };
+        }
         if self.current_state() == PciState::D3Cold {
             return PciState::D3Cold;
         }
@@ -534,9 +771,16 @@ impl PciDevPm {
     /// state with the transition delay. 1 when the D3hot exit reset the
     /// function (no No_Soft_Reset), 0, or `-EIO`.
     fn pci_power_up(&self) -> i32 {
+        // The platform makes sure main power is on (and completes its own
+        // delays when it leaves the device in D0).
+        self.platform_pci_set_power_state(PciState::D0);
         if self.caps.is_none() {
-            // platform_pci_get_power_state is PCI_UNKNOWN: assume D0.
-            self.set_current(PciState::D0);
+            let state = self.platform_pci_get_power_state();
+            self.set_current(if state == PciState::Unknown {
+                PciState::D0
+            } else {
+                state
+            });
             return -EIO;
         }
         let pmcsr = self.io.read_pmcsr();
@@ -608,10 +852,11 @@ impl PciDevPm {
         0
     }
 
-    /// `pci_set_power_state(dev, state)` (`__pci_set_power_state`). D3cold
-    /// is entered as D3hot: there is no platform to remove power, and that
-    /// failed platform transition leaves a function without a PM
-    /// capability in D0 (`pci_platform_power_transition`).
+    /// `pci_set_power_state(dev, state)` (`__pci_set_power_state`): D3cold
+    /// is D3hot through PMCSR, then `pci_platform_power_transition(D3cold)`;
+    /// any other low-power state is PMCSR, then the platform's transition.
+    /// A failed platform transition returns the native result (and leaves a
+    /// function without a PM capability in D0); a successful one is 0.
     pub fn pci_set_power_state(&self, state: PciState) -> i32 {
         let state = state.min(PciState::D3Cold);
         if self.current_state() == state {
@@ -626,10 +871,10 @@ impl PciDevPm {
             state
         };
         let error = self.pci_set_low_power_state(native);
-        if self.caps.is_none() {
-            self.set_current(PciState::D0);
+        if self.pci_platform_power_transition(state) != 0 {
+            return error;
         }
-        error
+        0
     }
 
     /// `pci_pm_power_up_and_verify_state`.

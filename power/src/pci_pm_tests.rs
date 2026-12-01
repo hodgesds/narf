@@ -548,3 +548,67 @@ fn smoke_power_pci_pm_every_suspend_before_any_noirq() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power", smoke_power_pci_pm_every_suspend_before_any_noirq);
+
+fn smoke_power_pci_pme_poll_list_scan() -> TestResult {
+    use core::sync::atomic::AtomicU32;
+    // pci_pm_init sets pme_poll for a PME-capable function; pci_pme_active
+    // puts it on pci_pme_list, and pci_pme_list_scan checks a
+    // runtime-suspended one: pci_check_pme_status (PME_Status acked, PME_En
+    // off), pci_wakeup_event, pm_request_resume.
+    super::__test_hold_pme_work(true);
+    let f = fixture(32, Some(pmc(0b01001)), 0x0000, false);
+    static RESUMES: AtomicU32 = AtomicU32::new(0);
+    RESUMES.store(0, Ordering::Release);
+    f.pci.set_resume_request(Some(Arc::new(|| {
+        RESUMES.fetch_add(1, Ordering::AcqRel);
+    })));
+    let r = (|| {
+        if !f.pci.pme_poll() || f.pci.on_pme_list() {
+            return Err("pci_pm_init must set pme_poll with PME off");
+        }
+        let _ = narf_bus::wakeup::device_set_wakeup_enable(&f.cap, f.pci.device(), true);
+        let _ = taken(&f.log);
+        f.pci.pci_pme_active(true);
+        if !f.pci.on_pme_list() || taken(&f.log) != [Op::Write(0x8100)] {
+            return Err("pci_pme_active(true) must add the function to the poll list");
+        }
+        // A PME latched in D3hot, the function runtime-active: not checked.
+        *f.model.pmcsr.lock() = 0x8103;
+        if !super::pci_pme_list_scan() || !taken(&f.log).is_empty() {
+            return Err("a runtime-active function must not be polled");
+        }
+        f.pci.set_runtime_suspended(true);
+        let _ = super::pci_pme_list_scan();
+        let events = narf_bus::wakeup::wakeup_stats(f.pci.device()).map(|s| s.event_count);
+        if taken(&f.log) != [Op::Write(0x8003)]
+            || RESUMES.load(Ordering::Acquire) != 1
+            || events != Some(1)
+        {
+            return Err("pci_pme_wakeup differs from Linux");
+        }
+        // Nothing pending now: no event, no write.
+        let _ = super::pci_pme_list_scan();
+        if !taken(&f.log).is_empty() || RESUMES.load(Ordering::Acquire) != 1 {
+            return Err("a clear PME_Status must not wake");
+        }
+        f.pci.pci_pme_active(false);
+        if f.pci.on_pme_list() {
+            return Err("pci_pme_active(false) must leave the poll list");
+        }
+        // pme_poll reset (a working PME interrupt): the scan drops it.
+        f.pci.pci_pme_active(true);
+        f.pci.pci_pme_wakeup(true);
+        let _ = super::pci_pme_list_scan();
+        if f.pci.on_pme_list() || f.pci.pme_poll() {
+            return Err("pci_pme_wakeup(dev, true) must end polling");
+        }
+        Ok(())
+    })();
+    f.pci.set_resume_request(None);
+    super::__test_hold_pme_work(false);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("power", smoke_power_pci_pme_poll_list_scan);
