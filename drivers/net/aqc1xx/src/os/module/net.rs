@@ -2,17 +2,23 @@
 //! the netdev as a module-owned Ethernet interface
 //! (`narf_netif_register_with_context`).
 //!
-//! What reaches the kernel: the registration (MAC, the TX callback), the
-//! carrier, RX frames and the administrative UP / DOWN the stack commits
-//! (sampled by every poller pass, [`iface::poll_admin`], and handed to the
-//! driver's `OpenStopTarget` as built in). What does not, with no KABI
-//! behind it yet: the stack-facing `Interface` / `HwNic` registry adapter
-//! and its frame rings, `DeviceControl` (MAC / MTU / rx-mode changes from
-//! the stack), the TX-queue backpressure contract, the bypass classifier
-//! (XDP), the per-queue RX rings and the RX metadata (VLAN tag, checksum
-//! verdict, hash, queue): a hardware-stripped VLAN tag is re-inserted into
-//! the bytes (`narf_net::vlan_reinsert`, what a bytes-only receive entry
-//! needs) and the stack verifies checksums in software.
+//! What reaches the kernel: the registration under the kernel's name
+//! (`narf_netif_name`), frames to transmit with their offload requests
+//! (`narf_netif_set_tx_meta_callback`: checksum, TSO, VLAN insertion, as
+//! the built-in copy send hook gets them), the frame-contract offloads and
+//! the driver's feature bits (`narf_netif_set_offloads` /
+//! `_set_hw_features`), carrier with speed and duplex
+//! (`narf_netif_set_link_info`), RX frames with their skb fields
+//! (`narf_netif_rx_meta`: stripped VLAN tag, checksum verdict and level,
+//! hash and type, timestamp, `skb_record_rx_queue`), the administrative UP
+//! / DOWN the stack commits (sampled by every poller pass,
+//! [`iface::poll_admin`], and handed to the driver's `OpenStopTarget` as
+//! built in) and the driver's own `IFF_UP` changes (`narf_netif_set_admin`).
+//! What does not, with no KABI behind it yet: the stack-facing
+//! `Interface` / `HwNic` registry adapter and its frame rings (owned-frame
+//! send, per-queue RX rings), `DeviceControl` (MAC / MTU / rx-mode from
+//! the stack), ethtool (`NicControl`), the TX-queue backpressure contract
+//! and the bypass classifier (XDP).
 
 #![allow(clippy::result_unit_err)]
 
@@ -636,27 +642,69 @@ pub mod narf_net {
             r == 0 && state & ADMIN_UP != 0
         }
 
-        /// The module's TX callback: the frame the stack lends, to the
-        /// driver's copy send hook (`ndo_start_xmit`), plain (module
-        /// interfaces advertise no TX offload).
-        extern "C" fn tx_upcall(dev: u64, frame: *const u8, len: usize) -> i32 {
-            if frame.is_null() || len == 0 {
-                return -22;
-            }
-            let hook = NETIFS
+        fn send_hook(dev: u64) -> Option<(SendCtxFn, u64)> {
+            NETIFS
                 .lock()
                 .iter()
                 .find(|n| n.dev == dev)
-                .map(|n| (n.send, n.cookie));
-            let Some((send, cookie)) = hook else {
+                .map(|n| (n.send, n.cookie))
+        }
+
+        /// The module's first TX callback (plain frames, before the
+        /// meta-aware one replaces it at registration).
+        extern "C" fn tx_upcall(dev: u64, frame: *const u8, len: usize) -> i32 {
+            tx_meta_upcall(dev, frame, len, 0)
+        }
+
+        /// The `TxMeta` a `narf_netif_set_tx_meta_callback` callback gets
+        /// (`narf_bus::pack_module_tx_meta`).
+        fn unpack_tx_meta(meta: u64) -> TxMeta {
+            TxMeta {
+                csum_l4: match meta & 3 {
+                    1 => Some(super::L4CsumKind::Tcp),
+                    2 => Some(super::L4CsumKind::Udp),
+                    3 => Some(super::L4CsumKind::Sctp),
+                    _ => None,
+                },
+                more: meta & (1 << 2) != 0,
+                tso_mss: match (meta >> 16) as u16 {
+                    0 => None,
+                    mss => Some(mss),
+                },
+                vlan_tag: (meta & (1 << 32) != 0).then_some((meta >> 48) as u16),
+            }
+        }
+
+        /// The module's TX callback: the frame the stack lends, with its
+        /// offload requests, to the driver's copy send hook
+        /// (`ndo_start_xmit`).
+        extern "C" fn tx_meta_upcall(dev: u64, frame: *const u8, len: usize, meta: u64) -> i32 {
+            if frame.is_null() || len == 0 {
+                return -22;
+            }
+            let Some((send, cookie)) = send_hook(dev) else {
                 return -19;
             };
             // SAFETY: the kernel lends `len` readable bytes for the call.
             let bytes = unsafe { core::slice::from_raw_parts(frame, len) };
-            match send(cookie, bytes, TxMeta::plain()) {
+            match send(cookie, bytes, unpack_tx_meta(meta)) {
                 Ok(()) => 0,
                 Err(()) => -105,
             }
+        }
+
+        /// The kernel's name of the interface (`eth%d`).
+        fn kernel_name(dev: u64, ifindex: u32) -> Option<String> {
+            let mut buf = [0u8; 32];
+            let mut len = 0usize;
+            // SAFETY: a live buffer and output.
+            let r = unsafe {
+                ffi::narf_netif_name(dev, ifindex, buf.as_mut_ptr(), buf.len(), &mut len)
+            };
+            if r != 0 || len > buf.len() {
+                return None;
+            }
+            core::str::from_utf8(&buf[..len]).ok().map(String::from)
         }
 
         /// Register the module interface of the probing device.
@@ -680,8 +728,14 @@ pub mod narf_net {
             if r != 0 {
                 return None;
             }
-            let name: &'static str =
-                alloc::boxed::Box::leak(alloc::format!("aq{ifindex}").into_boxed_str());
+            // Frames reach the driver with their offload requests from here
+            // on (`register_netdev` then advertises the offloads).
+            // SAFETY: a TX callback in module text, removed with the context.
+            let _ = unsafe {
+                ffi::narf_netif_set_tx_meta_callback(dev, ifindex, tx_meta_upcall as usize)
+            };
+            let name = kernel_name(dev, ifindex).unwrap_or_else(|| alloc::format!("aq{ifindex}"));
+            let name: &'static str = alloc::boxed::Box::leak(name.into_boxed_str());
             NETIFS.lock().push(Netif {
                 dev,
                 ifindex,
@@ -698,13 +752,32 @@ pub mod narf_net {
             NETIFS.lock().iter_mut().find(|n| n.name == name).map(f)
         }
 
-        /// Publish carrier (`narf_netif_set_link`).
-        pub(crate) fn set_carrier(name: &str, carrier: bool) -> bool {
+        /// Publish carrier with speed and duplex (`netif_carrier_on` and
+        /// the `ethtool` link facts, `narf_netif_set_link_info`).
+        pub(crate) fn set_carrier(
+            name: &str,
+            carrier: bool,
+            speed_mbps: Option<u32>,
+            duplex: Option<LinkDuplex>,
+        ) -> bool {
             let Some((dev, ifindex)) = with_netif(name, |n| (n.dev, n.ifindex)) else {
                 return false;
             };
+            let duplex = match duplex {
+                None => 0,
+                Some(LinkDuplex::Half) => 1,
+                Some(LinkDuplex::Full) => 2,
+            };
             // SAFETY: plain values; the KABI validates the owner.
-            unsafe { ffi::narf_netif_set_link(dev, ifindex, u32::from(carrier)) == 0 }
+            unsafe {
+                ffi::narf_netif_set_link_info(
+                    dev,
+                    ifindex,
+                    u32::from(carrier),
+                    speed_mbps.unwrap_or(0),
+                    duplex,
+                ) == 0
+            }
         }
 
         /// Every poller pass: hand an administrative UP / DOWN the stack
@@ -764,27 +837,38 @@ pub mod narf_net {
                 .map(|n| n.ifindex)
         }
 
-        /// A frame to the stack (`napi_gro_receive`): the bytes, with a
-        /// stripped tag re-inserted (no RX-metadata KABI yet).
-        pub fn on_rx_frame_meta(name: &str, frame: &mut [u8], meta: &RxMeta, _queue: Option<u16>) {
+        /// A frame to the stack (`napi_gro_receive`) with the skb fields the
+        /// RX clean set (`narf_netif_rx_meta`).
+        pub fn on_rx_frame_meta(name: &str, frame: &mut [u8], meta: &RxMeta, queue: Option<u16>) {
             let Some((dev, ifindex)) = with_netif(name, |n| (n.dev, n.ifindex)) else {
                 return;
             };
-            match meta.vlan_tag {
-                Some(tci) => {
-                    let mut tagged = super::vlan_reinsert(frame, tci);
-                    // SAFETY: a live buffer for the call.
-                    let _ = unsafe {
-                        ffi::narf_netif_rx(dev, ifindex, tagged.as_mut_ptr(), tagged.len())
-                    };
-                }
-                None => {
-                    // SAFETY: a live buffer for the call.
-                    let _ = unsafe {
-                        ffi::narf_netif_rx(dev, ifindex, frame.as_mut_ptr(), frame.len())
-                    };
-                }
-            }
+            let vlan = meta.vlan_tag.map_or(0, |t| (1 << 16) | u32::from(t));
+            let csum = u32::from(meta.csum_l3)
+                | (u32::from(meta.csum_l4) << 1)
+                | (meta.csum_level.map_or(0, |l| u32::from(l) + 1) << 4)
+                | (u32::from(meta.gro_segs) << 16);
+            let hash_type = match meta.rx_hash_type {
+                super::RxHashType::None => 0,
+                super::RxHashType::L2 => 1,
+                super::RxHashType::L3 => 2,
+                super::RxHashType::L4 => 3,
+            };
+            // SAFETY: a live buffer for the call.
+            let _ = unsafe {
+                ffi::narf_netif_rx_meta(
+                    dev,
+                    ifindex,
+                    frame.as_mut_ptr(),
+                    frame.len(),
+                    queue.map_or(u32::MAX, u32::from),
+                    vlan,
+                    csum,
+                    meta.rx_hash,
+                    hash_type,
+                    meta.timestamp_ns.unwrap_or(u64::MAX),
+                )
+            };
         }
 
         /// As [`on_rx_frame_meta`] (no program runs on a module interface).
@@ -792,12 +876,31 @@ pub mod narf_net {
             on_rx_frame_meta(name, frame, meta, queue)
         }
 
-        /// The registrations the KABI cannot carry yet are recorded nowhere
-        /// (see the module docs).
-        pub fn set_offloads(_name: &str, _offloads: OffloadCapabilities) {}
-        pub fn set_hw_features(_name: &str, _hw_features: u64, _features: u64) -> bool {
-            false
+        /// The frame-contract offloads (`narf_netif_set_offloads`).
+        pub fn set_offloads(name: &str, offloads: OffloadCapabilities) {
+            let Some((dev, ifindex)) = with_netif(name, |n| (n.dev, n.ifindex)) else {
+                return;
+            };
+            let flags = u32::from(offloads.tx_checksum)
+                | (u32::from(offloads.rx_checksum) << 1)
+                | (u32::from(offloads.vlan_insert) << 2);
+            // SAFETY: plain values; the KABI validates the owner.
+            let _ = unsafe {
+                ffi::narf_netif_set_offloads(dev, ifindex, flags, offloads.max_tso_bytes)
+            };
         }
+
+        /// The driver's own feature bits (`narf_netif_set_hw_features`).
+        pub fn set_hw_features(name: &str, hw_features: u64, features: u64) -> bool {
+            let Some((dev, ifindex)) = with_netif(name, |n| (n.dev, n.ifindex)) else {
+                return false;
+            };
+            // SAFETY: plain values; the KABI validates the owner.
+            unsafe { ffi::narf_netif_set_hw_features(dev, ifindex, hw_features, features) == 0 }
+        }
+
+        /// `DeviceControl` (MAC / MTU / rx-mode from the stack): no KABI
+        /// upcall carries it to a module.
         pub fn set_device_control(_name: &str, _ops: Arc<dyn DeviceControl>) -> bool {
             false
         }
@@ -821,10 +924,14 @@ pub mod narf_net {
         ) {
         }
 
-        /// `IFF_UP` from the driver (a failed open going back down): no
-        /// KABI sets the administrative state of a module interface.
-        pub fn set_link_state(_name: &str, _up: bool) -> bool {
-            false
+        /// `IFF_UP` from the driver (`dev_open` / `dev_close` from inside
+        /// it, a failed open going back down): `narf_netif_set_admin`.
+        pub fn set_link_state(name: &str, up: bool) -> bool {
+            let Some((dev, ifindex)) = with_netif(name, |n| (n.dev, n.ifindex)) else {
+                return false;
+            };
+            // SAFETY: plain values; the KABI validates the owner.
+            unsafe { ffi::narf_netif_set_admin(dev, ifindex, u32::from(up)) == 0 }
         }
 
         /// Interfaces are withdrawn with the device context at unload.
@@ -1073,7 +1180,7 @@ pub mod narf_drivers_net_core {
 
         /// Carrier to the kernel.
         pub fn publish_link(name: &str, sample: LinkSample) -> bool {
-            iface::set_carrier(name, sample.carrier)
+            iface::set_carrier(name, sample.carrier, sample.speed_mbps, sample.duplex)
         }
 
         /// No ring consumer exists for a module interface.

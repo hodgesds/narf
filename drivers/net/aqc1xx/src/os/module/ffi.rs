@@ -58,7 +58,57 @@ unsafe extern "C" {
     pub fn narf_netif_set_link(dev: u64, ifindex: u32, carrier: u32) -> i32;
     pub fn narf_netif_rx(dev: u64, ifindex: u32, frame: *mut u8, len: usize) -> i32;
     pub fn narf_netif_link_state(dev: u64, ifindex: u32, out_state: *mut u32) -> i32;
+    pub fn narf_netif_name(
+        dev: u64,
+        ifindex: u32,
+        out: *mut u8,
+        cap: usize,
+        out_len: *mut usize,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn narf_netif_rx_meta(
+        dev: u64,
+        ifindex: u32,
+        frame: *mut u8,
+        len: usize,
+        queue: u32,
+        vlan: u32,
+        csum: u32,
+        hash: u32,
+        hash_type: u32,
+        timestamp_ns: u64,
+    ) -> i32;
+    pub fn narf_netif_set_link_info(
+        dev: u64,
+        ifindex: u32,
+        carrier: u32,
+        speed_mbps: u32,
+        duplex: u32,
+    ) -> i32;
+    pub fn narf_netif_set_offloads(dev: u64, ifindex: u32, flags: u32, max_tso_bytes: u32) -> i32;
+    pub fn narf_netif_set_hw_features(
+        dev: u64,
+        ifindex: u32,
+        hw_features: u64,
+        features: u64,
+    ) -> i32;
+    pub fn narf_netif_set_admin(dev: u64, ifindex: u32, up: u32) -> i32;
+    pub fn narf_netif_set_tx_meta_callback(dev: u64, ifindex: u32, callback: usize) -> i32;
+
+    pub fn narf_cpu_count() -> u32;
+    pub fn narf_current_cpu() -> u32;
+
+    pub fn narf_pci_pm_register(dev: u64, ifindex: u32, callback: usize, cookie: u64) -> i32;
+    pub fn narf_pci_pm_op(dev: u64, op: u32, arg: u32) -> i32;
+    pub fn narf_pci_pm_unregister(dev: u64) -> i32;
 }
+
+/// `narf_pci_pm_op` operations (`modules/src/kabi_net.rs`).
+pub const PM_OP_SET_POWER_STATE: u32 = 1;
+pub const PM_OP_RESTORE_STATE: u32 = 2;
+pub const PM_OP_WAKE_FROM_D3: u32 = 3;
+pub const PM_OP_SET_WAKEUP_ENABLE: u32 = 4;
+pub const PM_OP_SAVE_STATE: u32 = 5;
 
 /// `0` → `Ok`, a negative errno → `Err`.
 pub fn rc(r: i32) -> Result<(), i32> {

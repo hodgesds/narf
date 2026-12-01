@@ -198,17 +198,18 @@ pub mod narf_lib {
     }
 
     pub mod smp {
-        /// `num_online_cpus`. No KABI reports the CPU count yet, so the
-        /// module sizes its vectors for one CPU.
+        /// `num_online_cpus` (`narf_cpu_count`).
         pub fn online_count() -> u32 {
-            1
+            // SAFETY: argument-free query.
+            unsafe { super::super::super::ffi::narf_cpu_count() }
         }
     }
 
     pub mod percpu {
-        /// `smp_processor_id`. No KABI reports it yet; CPU 0.
+        /// `smp_processor_id` of the running upcall (`narf_current_cpu`).
         pub fn current_cpu() -> usize {
-            0
+            // SAFETY: argument-free query.
+            unsafe { super::super::super::ffi::narf_current_cpu() as usize }
         }
     }
 

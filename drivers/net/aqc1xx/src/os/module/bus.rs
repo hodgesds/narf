@@ -859,15 +859,27 @@ pub mod narf_bus {
             AuthorityRevoked,
         }
 
-        /// `device_set_wakeup_enable`: the module has no wake-source
-        /// export, so the function is not wakeup-capable (`-EINVAL`, as
-        /// for a function without PME).
+        /// `device_set_wakeup_enable`, on the PCI PM state the driver
+        /// registered (`narf_pci_pm_op`; before that registration the
+        /// function is not wakeup-capable).
         pub fn device_set_wakeup_enable(
-            _cap: &Cap<BusDeviceCap, Write>,
+            cap: &Cap<BusDeviceCap, Write>,
             _device: &BusDevice,
-            _enable: bool,
+            enable: bool,
         ) -> Result<(), WakeupError> {
-            Err(WakeupError::NotCapable)
+            // SAFETY: plain values; the KABI validates the token.
+            match unsafe {
+                super::super::super::ffi::narf_pci_pm_op(
+                    cap.token,
+                    super::super::super::ffi::PM_OP_SET_WAKEUP_ENABLE,
+                    u32::from(enable),
+                )
+            } {
+                0 => Ok(()),
+                -17 => Err(WakeupError::Exists),
+                -1 => Err(WakeupError::AuthorityRevoked),
+                _ => Err(WakeupError::NotCapable),
+            }
         }
     }
 
@@ -1046,16 +1058,23 @@ pub mod narf_power {
         }
 
         /// `unregister_device_pm`.
-        pub fn unregister_device_pm(_name: &str) {}
+        pub fn unregister_device_pm(name: &str) {
+            super::pci_pm::unregister(name);
+        }
     }
 
-    /// `narf_power::pci_pm`: the PCI bus PM layer of the function.
+    /// `narf_power::pci_pm`: the PCI bus PM layer of the function, held by
+    /// the kernel (`narf_pci_pm_register` / `narf_pci_pm_op`).
     pub mod pci_pm {
         use alloc::sync::Arc;
+        use alloc::vec::Vec;
 
+        use narf_module_rt::sync::SpinLock;
+
+        use super::super::super::ffi;
         use super::super::narf_bus::{BusDevice, BusDeviceCap};
         use super::super::narf_capabilities::{Cap, Write};
-        use super::device_pm::DevicePmOps;
+        use super::device_pm::{DevicePmError, DevicePmOps};
 
         /// `PciState` (`pci_power_t`).
         #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1067,8 +1086,8 @@ pub mod narf_power {
             D3Cold,
         }
 
-        /// The function's PCI PM state. The module build has no system-PM
-        /// export: the device stays in D0 and nothing is saved.
+        /// The function's PCI PM state: the kernel's `PciDevPm`, reached
+        /// once [`register_pci_driver_pm`] registered it.
         #[derive(Debug)]
         pub struct PciDevPm {
             token: u64,
@@ -1079,33 +1098,101 @@ pub mod narf_power {
                 Arc::new(Self { token: cap.token })
             }
 
-            /// `pci_set_power_state`: only D0 is reachable (`-EIO`
-            /// otherwise).
-            pub fn pci_set_power_state(&self, state: PciState) -> i32 {
-                let _ = self.token;
-                if state == PciState::D0 {
-                    0
-                } else {
-                    -5
-                }
+            fn op(&self, op: u32, arg: u32) -> i32 {
+                // SAFETY: plain values; the KABI validates the token.
+                unsafe { ffi::narf_pci_pm_op(self.token, op, arg) }
             }
 
-            /// `pci_restore_state`: nothing was saved.
-            pub fn pci_restore_state(&self) {}
+            /// `pci_set_power_state`.
+            pub fn pci_set_power_state(&self, state: PciState) -> i32 {
+                let arg = match state {
+                    PciState::D0 => 0,
+                    PciState::D1 => 1,
+                    PciState::D2 => 2,
+                    PciState::D3Hot => 3,
+                    PciState::D3Cold => 4,
+                };
+                self.op(ffi::PM_OP_SET_POWER_STATE, arg)
+            }
 
-            /// `pci_wake_from_d3`: no wake source (`-EINVAL` to enable).
+            /// `pci_save_state`.
+            pub fn pci_save_state(&self) -> i32 {
+                self.op(ffi::PM_OP_SAVE_STATE, 0)
+            }
+
+            /// `pci_restore_state`.
+            pub fn pci_restore_state(&self) {
+                let _ = self.op(ffi::PM_OP_RESTORE_STATE, 0);
+            }
+
+            /// `pci_wake_from_d3`.
             pub fn pci_wake_from_d3(&self, enable: bool) -> i32 {
-                if enable {
-                    -22
-                } else {
-                    0
-                }
+                self.op(ffi::PM_OP_WAKE_FROM_D3, u32::from(enable))
             }
         }
 
-        /// `pci_bus_type.pm` around the driver's `dev_pm_ops`: not
-        /// reachable from a module (no PM upcall), so not registered.
-        pub fn register_pci_driver_pm(_name: &str, _pm: Arc<PciDevPm>, _ops: Arc<dyn DevicePmOps>) {
+        struct Registered {
+            token: u64,
+            name: alloc::string::String,
+            ops: Arc<dyn DevicePmOps>,
+        }
+
+        static OPS: SpinLock<Vec<Registered>> = SpinLock::new(Vec::new());
+
+        /// The system-PM upcall (`narf_pci_pm_register`'s callback): one
+        /// `dev_pm_ops` phase of the device `cookie` names.
+        extern "C" fn pm_upcall(cookie: u64, phase: u32) -> i32 {
+            let Some(ops) = OPS
+                .lock()
+                .iter()
+                .find(|r| r.token == cookie)
+                .map(|r| r.ops.clone())
+            else {
+                return 0;
+            };
+            let r = match phase {
+                1 => ops.suspend(),
+                2 => ops.resume(),
+                3 => ops.freeze(),
+                4 => ops.thaw(),
+                5 => ops.poweroff(),
+                6 => ops.restore(),
+                _ => return -22,
+            };
+            match r {
+                Ok(()) => 0,
+                Err(DevicePmError::Busy) => -16,
+                Err(DevicePmError::DriverError) => -5,
+            }
+        }
+
+        /// `pci_bus_type.pm` around the driver's `dev_pm_ops`: registered
+        /// with the kernel's PCI bus PM layer under interface `name`.
+        pub fn register_pci_driver_pm(name: &str, pm: Arc<PciDevPm>, ops: Arc<dyn DevicePmOps>) {
+            let ifindex = super::super::super::net::narf_net::iface::ifindex_of(name).unwrap_or(0);
+            OPS.lock().push(Registered {
+                token: pm.token,
+                name: alloc::string::String::from(name),
+                ops,
+            });
+            // SAFETY: `pm_upcall` is module text; the kernel withdraws the
+            // registration with the device context.
+            let _ = unsafe {
+                ffi::narf_pci_pm_register(pm.token, ifindex, pm_upcall as usize, pm.token)
+            };
+        }
+
+        /// `unregister_device_pm` for the registration under `name`.
+        pub(crate) fn unregister(name: &str) {
+            let token = {
+                let mut g = OPS.lock();
+                let Some(i) = g.iter().position(|r| r.name == name) else {
+                    return;
+                };
+                g.swap_remove(i).token
+            };
+            // SAFETY: plain value; the KABI validates the token.
+            let _ = unsafe { ffi::narf_pci_pm_unregister(token) };
         }
     }
 }
