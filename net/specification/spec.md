@@ -1665,22 +1665,72 @@ is `packet_snd` / `packet_sendmsg_spkt` with Linux's errno order;
 cell set on every enqueue, error and device event), `set_filter`,
 `set_rcvbuf`, `with_opts` and `release` complete the surface.
 
-Transmit timestamps: `sendmsg_tsflags(data, sockaddr, tsflags, txtime,
-priority)` takes the socket's `SO_TIMESTAMPING` flags (`sock_tx_timestamp`):
-`SOF_TIMESTAMPING_TX_HARDWARE` puts the request's cookie in
-`TxTiming::timestamp_cookie` (`SKBTX_HW_TSTAMP`), `_TX_SOFTWARE` asks for a
-software one (`SKBTX_SW_TSTAMP`), `_OPT_TX_SWHW` reports both. The request
-is an `Arc<raw_sock::TxTstamp>` the frame carries (`Frame::tx_tstamp`); its
-pending error-queue record lives exactly as long as a holder does — the
-frame, a driver's clone (`skb_get`), or a request the driver `keep()`s to
-complete by cookie later. When the last holder goes without a timestamp,
-nothing is reported and nothing stays pending (Linux frees the skb). A
-driver calls `Frame::skb_tx_timestamp()` / `raw_sock::skb_tx_timestamp(&frame)`
-where Linux calls `skb_tx_timestamp`: a software request is answered at once
-(`__skb_tstamp_tx`, `ENOMSG`, no hardware time), unless the driver set
-`TxTstamp::set_in_progress()` (`SKBTX_IN_PROGRESS`) and the socket has no
-`OPT_TX_SWHW`. `complete_tx_timestamp(name, event)` delivers a hardware
-timestamp by cookie. At most 1024 requests are in flight at once.
+Transmit timestamps: `sendmsg_sockc(data, sockaddr, sockc, txtime,
+priority)` is `packet_snd` with the send's `sock_tstamp::Sockcm`
+(`skb_setup_tx_timestamp`); `sendmsg_tsflags(.., tsflags, ..)` stores
+`tsflags` as the socket's `SO_TIMESTAMPING` flags first (in-kernel callers)
+and sends with `sockcm_init`'s cookie. `PacketSock::tstamp()` is the
+socket's `SockTstamp`; `create_with_tstamp` lets the socket layer own it.
+The request, its reports and `complete_tx_timestamp` are §3.6b's
+(`raw_sock` re-exports `TxTstamp`, `skb_tx_timestamp`,
+`complete_tx_timestamp` and the `SOF_TIMESTAMPING_*` flags it used to
+define). Reports reach `recv_timestamp()` as `PacketRecord`s with
+`timestamp_error` (`ENOMSG`), `tstamp_info` (`SCM_TSTAMP_*`), `tstamp_key`
+(`OPT_ID`) and `opt_stats`, charged to `SO_RCVBUF` like received frames.
+
+### 3.6b Socket timestamping (`sock_tstamp`, Linux `SO_TIMESTAMPING`)
+
+The protocol-independent half of `SO_TIMESTAMPING` for every socket family
+(net/core/sock.c, skbuff.c, socket.c, timestamping.c, ptp_classifier.c):
+
+- `SockTstamp` is a socket's `sk_tsflags`, `sk_tskey`, `sk_bind_phc` and
+  `SOCK_TSTAMP_NEW` (shared with `SO_TIMESTAMP{,NS}_NEW`), with `sk_is_tcp`,
+  the opener's `CAP_NET_RAW` and its `ErrQueue` (`sock_queue_err_skb`).
+  `set_timestamping(optname, SoTimestamping, tcp_base, bound_dev, ns)` is
+  `sock_set_timestamping` (its checks in Linux's order; a TCP key starts at
+  `snd_una`, `write_seq` with `OPT_ID_TCP`; `BIND_PHC` is `EOPNOTSUPP`
+  unbound and `EINVAL` bound, NARF having no PHC virtual clocks);
+  `get_timestamping(optname)` is `sk_getsockopt`.
+- `Sockcm` is a send's cookie: `init` (`sockcm_init`), `cmsg_timestamping`
+  / `cmsg_ts_opt_id` (`__sock_cmsg_send`; `parse_cmsg_*` for a socket-free
+  parser).
+- `TxReq` is one send's request (`tx_flags`, `tskey`, `skb->sk`, TCP's
+  `txstamp_ack` and statistics): `sock_tx_timestamp` (packet sockets),
+  `ip_append` (`ip_setup_cork` + `__ip_append_data`, with `abort` for the
+  `hold_tskey` path), `tcp_tx_timestamp`. `frame_tstamp(frame, dev, ..)`
+  makes the frame's `Arc<TxTstamp>` and, for `SKBTX_HW_TSTAMP` on a device
+  whose owned-frame hook takes `TxTiming` (`NetIfaceSnapshot::takes_tx_timing`),
+  the cookie; `attach_tstamp`, `tstamp_frame` and `xmit_tstamped` put a
+  request on a frame (a timestamped send leaves owned). A device without
+  timing support sends the frame without a hardware timestamp. At most 1024
+  hardware requests are in flight; more leave unstamped.
+- `TxTstamp` (`Frame::tx_tstamp`) lives as long as the frame or a driver's
+  reference: `skb_tx_timestamp()` (`skb_clone_tx_timestamp`, then
+  `SCM_TSTAMP_SND` with `SKBTX_SW_TSTAMP` unless `set_in_progress()` and no
+  `OPT_TX_SWHW`), `tstamp_sched()` (`__dev_queue_xmit`'s
+  `SCM_TSTAMP_SCHED`), `keep()`, `cookie()`. The device layer stamps
+  `SCHED` on `xmit_frame*` / `try_xmit_frame` (not on `PACKET_QDISC_BYPASS`)
+  and calls `tx_handed_off()` when a driver hook accepts an owned frame: a
+  driver that made no `skb_tx_timestamp` call is stamped then, never twice.
+  `complete_tx_timestamp(name, event)` is `skb_tstamp_tx` with
+  `skb_hwtstamps` by cookie; an `event.error` frees the request silently.
+  Reports follow `__skb_tstamp_tx` / `__skb_complete_tx_timestamp`
+  (`OPT_TSONLY`, `OPT_STATS`, `OPT_ID`, `net.core.tstamp_allow_data` via
+  `set_tstamp_allow_data`) and reach the `ErrQueue` as `TstampSkb`.
+- `TcpTsMark` / `tcp_ack_tstamp(mark)` and `TcpOptStats::encode()`
+  (`tcp_get_timestamping_opt_stats`, 64-bit layout) serve TCP (§3.7).
+- Receive: `sock_recv_timestamp(mode, tsflags, &RxSkbTstamp, data)` and
+  `tcp_recv_timestamp(mode, tsflags, sw, hw)` return the control messages
+  (`(level, type, data)`) Linux emits, in its order. The receive core holds
+  `RxTstampScope::enter(meta.timestamp_ns)` while protocol handlers run;
+  sockets read `current_rx_hwtstamp()`.
+- PHY timestamping: `MiiTimestamper` (`rxtstamp`, `txtstamp`) registered
+  per device with `register_mii_timestamper(dev, ts, default_timestamp)`.
+  `skb_clone_tx_timestamp` hands a `PhyTxSkb` clone of a PTP frame
+  (`ptp_classify_raw`) to the PHY, `skb_complete_tx_timestamp(clone, ns)`
+  reports it; `skb_defer_rx_timestamp(dev, frame, meta)` (called by
+  `tcp_stack::rx_handler*` before the receive core) lets the PHY hold a PTP
+  frame, `skb_complete_rx_timestamp(dev, frame, meta, ns)` re-enters it.
 
 Delivery: `tcp_stack::rx_handler` calls `netif_receive(dev, frame)` after any
 XDP program and before L3 (`__netif_receive_skb_core`): frames of a device

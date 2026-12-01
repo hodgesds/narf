@@ -2785,6 +2785,13 @@ impl NetIfaceSnapshot {
             }
         }
     }
+    /// Whether the owned-frame hook takes [`crate::TxTiming`] (a hardware
+    /// timestamp cookie, a launch time): [`Self::xmit_frame`] refuses a timed
+    /// frame otherwise.
+    #[must_use]
+    pub fn takes_tx_timing(&self) -> bool {
+        self.send_frame_context.is_some()
+    }
     /// `dev->type`: `ARPHRD_LOOPBACK` for `lo`, `ARPHRD_ETHER` otherwise.
     #[must_use]
     pub fn hatype(&self) -> u16 {

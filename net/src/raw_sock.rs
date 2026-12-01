@@ -33,7 +33,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -189,7 +189,15 @@ pub struct PacketRecord {
     pub tstamp_secs: i64,
     pub tstamp_nanos: u32,
     pub hardware_ns: Option<u64>,
+    /// `ee_errno` of an error-queue report (`ENOMSG`), `None` for a
+    /// received frame.
     pub timestamp_error: Option<i32>,
+    /// An error-queue report's `ee_info` (`SCM_TSTAMP_*`) and `ee_data`
+    /// (the `SOF_TIMESTAMPING_OPT_ID` key).
+    pub tstamp_info: u32,
+    pub tstamp_key: u32,
+    /// `serr->opt_stats`.
+    pub opt_stats: bool,
     /// `spkt_device` for `SOCK_PACKET` receivers.
     pub dev_name: [u8; 14],
     charge: usize,
@@ -277,6 +285,8 @@ pub struct PacketSock {
     /// socket's send completes synchronously, so `sock_writeable` holds),
     /// POLL_ERR while `sk_err` is set.
     readiness: Readiness,
+    /// `sk_tsflags`, `sk_tskey` and the error queue reports go to.
+    tstamp: Arc<crate::sock_tstamp::SockTstamp>,
 }
 
 /// `net->packet.sklist`: every live packet socket.
@@ -291,6 +301,20 @@ impl PacketSock {
     /// `protocol_be` is the `socket(2)` argument as given (network order).
     #[must_use]
     pub fn create(net_ns_id: u64, sock_type: u32, protocol_be: u16, rcvbuf: usize) -> Arc<Self> {
+        Self::create_with_tstamp(net_ns_id, sock_type, protocol_be, rcvbuf, None)
+    }
+
+    /// [`Self::create`] for a socket whose `SO_TIMESTAMPING` state (and the
+    /// error queue it reports to) the socket layer owns; `None` gives the
+    /// socket its own, reporting to this socket's error queue.
+    #[must_use]
+    pub fn create_with_tstamp(
+        net_ns_id: u64,
+        sock_type: u32,
+        protocol_be: u16,
+        rcvbuf: usize,
+        tstamp: Option<Arc<crate::sock_tstamp::SockTstamp>>,
+    ) -> Arc<Self> {
         let num = u16::from_be(protocol_be);
         let sock = Arc::new_cyclic(|me| Self {
             net_ns_id,
@@ -320,6 +344,14 @@ impl PacketSock {
             }),
             tp_drops: AtomicU32::new(0),
             readiness: Readiness::new(POLL_OUT),
+            // `packet_create` requires `CAP_NET_RAW` of its opener.
+            tstamp: tstamp.clone().unwrap_or_else(|| {
+                Arc::new(crate::sock_tstamp::SockTstamp::new(
+                    false,
+                    true,
+                    me.clone() as Weak<dyn crate::sock_tstamp::ErrQueue>,
+                ))
+            }),
         });
         if num != 0 {
             let mut g = sock.inner.lock();
@@ -333,6 +365,12 @@ impl PacketSock {
     #[must_use]
     pub fn readiness(&self) -> &Readiness {
         &self.readiness
+    }
+
+    /// The socket's `SO_TIMESTAMPING` state (`sk_tsflags`, `sk_tskey`).
+    #[must_use]
+    pub fn tstamp(&self) -> &Arc<crate::sock_tstamp::SockTstamp> {
+        &self.tstamp
     }
 
     /// The live POLL_IN / POLL_OUT / POLL_ERR level (`packet_poll` →
@@ -371,9 +409,7 @@ impl PacketSock {
     /// the queue.
     pub fn release(self: &Arc<Self>) {
         SKLIST.lock().retain(|s| !Arc::ptr_eq(s, self));
-        TX_TIMESTAMPS
-            .lock()
-            .retain(|p| !p.socket.ptr_eq(&Arc::downgrade(self)));
+        crate::sock_tstamp::forget_socket(&self.tstamp);
         let mclist = {
             let mut g = self.inner.lock();
             unregister_prot_hook(&mut g);
@@ -741,6 +777,9 @@ impl PacketSock {
             tstamp_nanos: wall.nanos,
             hardware_ns: skb.hardware_ns,
             timestamp_error: None,
+            tstamp_info: 0,
+            tstamp_key: 0,
+            opt_stats: false,
             dev_name,
             charge,
         };
@@ -791,12 +830,10 @@ impl PacketSock {
         self.sendmsg_tsflags(data, name, tsflags, launch_time_ns, priority)
     }
 
-    /// `packet_sendmsg` with the socket's `SO_TIMESTAMPING` flags
-    /// (`sock_tx_timestamp`: `SOF_TIMESTAMPING_TX_HARDWARE` →
-    /// `SKBTX_HW_TSTAMP`, `_TX_SOFTWARE` → `SKBTX_SW_TSTAMP`,
-    /// `_OPT_TX_SWHW`), the launch time (`SCM_TXTIME`) and `skb->priority`
-    /// (`sockc.priority`, the socket's `SO_PRIORITY`: `packet_snd` sets it
-    /// on every frame).
+    /// `packet_sendmsg` from an in-kernel caller that sets the socket's
+    /// `SO_TIMESTAMPING` flags to `tsflags` first (stored as given, without
+    /// `sock_set_timestamping`'s checks) and sends with `sockcm_init`'s
+    /// cookie.
     pub fn sendmsg_tsflags(
         self: &Arc<Self>,
         data: &[u8],
@@ -805,8 +842,24 @@ impl PacketSock {
         launch_time_ns: Option<u64>,
         priority: u32,
     ) -> Result<usize, i32> {
-        let hardware = tsflags & SOF_TIMESTAMPING_TX_HARDWARE != 0;
-        let software = tsflags & SOF_TIMESTAMPING_TX_SOFTWARE != 0;
+        self.tstamp.store_tsflags(tsflags);
+        let sockc = crate::sock_tstamp::Sockcm::init(&self.tstamp);
+        self.sendmsg_sockc(data, name, sockc, launch_time_ns, priority)
+    }
+
+    /// `packet_sendmsg` → `packet_snd` with the send's `sockcm_cookie`:
+    /// its `tsflags` (`skb_setup_tx_timestamp`: `SKBTX_HW_TSTAMP`,
+    /// `SKBTX_SW_TSTAMP`, `SKBTX_SCHED_TSTAMP` and the `OPT_ID` key), the
+    /// launch time (`SCM_TXTIME`) and `skb->priority` (`sockc.priority`,
+    /// the socket's `SO_PRIORITY`: `packet_snd` sets it on every frame).
+    pub fn sendmsg_sockc(
+        self: &Arc<Self>,
+        data: &[u8],
+        name: Option<&[u8]>,
+        sockc: crate::sock_tstamp::Sockcm,
+        launch_time_ns: Option<u64>,
+        priority: u32,
+    ) -> Result<usize, i32> {
         if self.sock_type == SOCK_PACKET {
             return self.sendmsg_spkt(data, name);
         }
@@ -913,78 +966,37 @@ impl PacketSock {
         let Some(snap) = crate::iface::by_index_in(self.net_ns_id, dev.ifindex) else {
             return Err(errno::ENXIO);
         };
-        if hardware || software || launch_time_ns.is_some() {
-            let tstamp = if hardware || software {
-                let cookie = NEXT_TIMESTAMP.fetch_add(1, Ordering::Relaxed);
-                let pending = PendingTimestamp {
-                    name: snap.name.clone(),
-                    socket: Arc::downgrade(self),
-                    cookie,
-                    record: PacketRecord {
-                        data: frame.clone(),
-                        origlen: frame.len() as u32,
-                        ifindex: dev.ifindex,
-                        hatype: dev.hatype,
-                        pkttype: PACKET_OUTGOING,
-                        halen: 6,
-                        addr: [0; 8],
-                        protocol,
-                        net_off: 14,
-                        vlan: None,
-                        csum_valid: false,
-                        tstamp_secs: 0,
-                        tstamp_nanos: 0,
-                        hardware_ns: None,
-                        timestamp_error: None,
-                        dev_name: [0; 14],
-                        charge: 0,
-                    },
-                };
-                {
-                    let mut requests = TX_TIMESTAMPS.lock();
-                    if requests.len() >= TX_TIMESTAMPS_MAX {
-                        return Err(errno::ENOBUFS);
-                    }
-                    requests.push(pending);
+        // `skb_setup_tx_timestamp(skb, &sockc)`.
+        let req = crate::sock_tstamp::TxReq::sock_tx_timestamp(&self.tstamp, &sockc);
+        if req.is_some() || launch_time_ns.is_some() {
+            // The request lives as long as the frame (or a driver's
+            // reference to it); `SKBTX_HW_TSTAMP` is the cookie the driver's
+            // timestamp names, on a device whose hook takes timing.
+            let (tstamp, cookie) = match &req {
+                Some(req) => {
+                    let (t, c) = req.frame_tstamp(&frame, &snap, protocol, Some(ETH_HDR_LEN));
+                    (Some(t), c)
                 }
-                Some(Arc::new(TxTstamp {
-                    cookie,
-                    software,
-                    opt_tx_swhw: tsflags & SOF_TIMESTAMPING_OPT_TX_SWHW != 0,
-                    in_progress: core::sync::atomic::AtomicBool::new(false),
-                    kept: core::sync::atomic::AtomicBool::new(false),
-                }))
-            } else {
-                None
+                None => (None, None),
             };
-            // `SKBTX_HW_TSTAMP`: the cookie the driver's timestamp names.
-            let cookie = tstamp.as_ref().filter(|_| hardware).map(|t| t.cookie);
             let mut buffer =
                 match narf_io::alloc_coherent(frame.len(), narf_lib::id::DomainId::DRIVER_0) {
                     Ok(b) => b,
-                    Err(_) => {
-                        if let Some(cookie) = cookie {
-                            cancel_tx_timestamp(cookie);
-                        }
-                        return Err(errno::ENOBUFS);
-                    }
+                    Err(_) => return Err(errno::ENOBUFS),
                 };
             buffer.as_mut_slice()[..frame.len()].copy_from_slice(&frame);
             let mut owned = crate::Frame::new(buffer, frame.len() as u32);
-            owned.set_tx_timing(crate::TxTiming {
-                timestamp_cookie: cookie,
-                launch_time_ns,
-                queue,
-            });
-            // The request now lives as long as the frame (or a driver's
-            // reference to it).
+            if cookie.is_some() || launch_time_ns.is_some() {
+                owned.set_tx_timing(crate::TxTiming {
+                    timestamp_cookie: cookie,
+                    launch_time_ns,
+                    queue,
+                });
+            }
             if let Some(tstamp) = tstamp {
                 owned.set_tx_tstamp(tstamp);
             }
             if snap.xmit_frame_sock(owned, info, self, bypass).is_err() {
-                if let Some(cookie) = cookie {
-                    cancel_tx_timestamp(cookie);
-                }
                 return Err(errno::ENOBUFS);
             }
             return Ok(len);
@@ -1001,9 +1013,12 @@ impl PacketSock {
         Ok(len)
     }
 
+    /// `sock_recv_errqueue` → `sock_dequeue_err_skb`: the oldest report,
+    /// uncharged from `sk_rmem_alloc`.
     pub fn recv_timestamp(&self) -> Result<PacketRecord, i32> {
         let mut g = self.inner.lock();
         let record = g.timestamp_queue.pop_front().ok_or(errno::EAGAIN)?;
+        g.rmem = g.rmem.saturating_sub(record.charge);
         self.sync_readiness(&g);
         Ok(record)
     }
@@ -1564,168 +1579,59 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     }
 }
 
-#[derive(Debug)]
-struct PendingTimestamp {
-    name: String,
-    socket: Weak<PacketSock>,
-    cookie: u64,
-    record: PacketRecord,
-}
-static NEXT_TIMESTAMP: AtomicU64 = AtomicU64::new(1 << 63);
-static TX_TIMESTAMPS: IrqSafeSpinLock<Vec<PendingTimestamp>> = IrqSafeSpinLock::new(Vec::new());
-/// Timestamp requests in flight at once (frames in rings and qdiscs).
-const TX_TIMESTAMPS_MAX: usize = 1024;
-fn cancel_tx_timestamp(cookie: u64) {
-    TX_TIMESTAMPS.lock().retain(|r| r.cookie != cookie);
-}
+// ── transmit timestamps (`SO_TIMESTAMPING`) ─────────────────────────────
 
-/// `SOF_TIMESTAMPING_TX_HARDWARE`.
-pub const SOF_TIMESTAMPING_TX_HARDWARE: u32 = 1 << 0;
-/// `SOF_TIMESTAMPING_TX_SOFTWARE`.
-pub const SOF_TIMESTAMPING_TX_SOFTWARE: u32 = 1 << 1;
-/// `SOF_TIMESTAMPING_OPT_TX_SWHW`: report a software timestamp even while a
-/// hardware one is in progress.
-pub const SOF_TIMESTAMPING_OPT_TX_SWHW: u32 = 1 << 14;
-/// `ENOMSG`: `ee_errno` of a timestamping error-queue entry.
-const ENOMSG: i32 = 42;
-
-/// A frame's transmit-timestamp request: the `SKBTX_HW_TSTAMP` /
-/// `SKBTX_SW_TSTAMP` flags `sock_tx_timestamp` sets on the skb, with the
-/// skb's own lifetime. The pending error-queue record lives exactly as long
-/// as some holder does — the frame, or a driver that took a reference for
-/// the hardware timestamp (Linux `skb_get`). When the last one goes without
-/// a hardware timestamp nothing is reported and nothing stays pending, as
-/// when Linux frees the skb (a driver that never stamps it, a frame that
-/// left on a non-PTP ring, a timeout). A driver that delivers the
-/// timestamp by cookie after freeing the frame calls [`Self::keep`].
-#[derive(Debug)]
-pub struct TxTstamp {
-    cookie: u64,
-    /// `SKBTX_SW_TSTAMP` (`SOF_TIMESTAMPING_TX_SOFTWARE`).
-    software: bool,
-    /// The socket's `SOF_TIMESTAMPING_OPT_TX_SWHW`.
-    opt_tx_swhw: bool,
-    /// `SKBTX_IN_PROGRESS`: a driver took the frame for a hardware
-    /// timestamp.
-    in_progress: core::sync::atomic::AtomicBool,
-    /// The driver completes the cookie itself after the frame is gone.
-    kept: core::sync::atomic::AtomicBool,
-}
-
-impl TxTstamp {
-    /// The cookie [`complete_tx_timestamp`] matches.
-    pub fn cookie(&self) -> u64 {
-        self.cookie
-    }
-    /// `skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS`: the driver will
-    /// produce the hardware timestamp. A software timestamp taken after
-    /// this is suppressed unless the socket set
-    /// `SOF_TIMESTAMPING_OPT_TX_SWHW` (`__skb_tstamp_tx`).
-    pub fn set_in_progress(&self) {
-        self.in_progress.store(true, Ordering::Release);
-    }
-    /// The driver reports this cookie itself through
-    /// [`complete_tx_timestamp`] — a timestamp or an error — after it has
-    /// freed the frame: the request then outlives the frame until it does.
-    pub fn keep(&self) {
-        self.kept.store(true, Ordering::Release);
-    }
-    /// `skb_tx_timestamp` → `skb_tstamp_tx(skb, NULL)` → `__skb_tstamp_tx`
-    /// for `SCM_TSTAMP_SND`: with `SKBTX_SW_TSTAMP` the sender's error queue
-    /// gets a clone of the frame stamped now (`__net_timestamp`), unless a
-    /// hardware timestamp is in progress and the socket did not ask for
-    /// both. NARF has no PHY timestamping (`skb_clone_tx_timestamp`).
-    pub fn skb_tx_timestamp(&self) {
-        if !self.software || (self.in_progress.load(Ordering::Acquire) && !self.opt_tx_swhw) {
-            return;
-        }
-        let found = {
-            let requests = TX_TIMESTAMPS.lock();
-            requests
-                .iter()
-                .find(|p| p.cookie == self.cookie)
-                .map(|p| (p.socket.clone(), p.record.clone()))
-        };
-        if let Some((socket, record)) = found {
-            if let Some(socket) = socket.upgrade() {
-                queue_tx_timestamp(&socket, record, None, ENOMSG);
-            }
-        }
-    }
-}
-
-impl Drop for TxTstamp {
-    fn drop(&mut self) {
-        if !self.kept.load(Ordering::Acquire) {
-            cancel_tx_timestamp(self.cookie);
-        }
-    }
-}
-
-/// `skb_tx_timestamp(skb)` for a driver: the frame's software transmit
-/// timestamp, if its sender asked for one ([`TxTstamp::skb_tx_timestamp`]).
-pub fn skb_tx_timestamp(frame: &crate::Frame) {
-    if let Some(tstamp) = frame.tx_tstamp() {
-        tstamp.skb_tx_timestamp();
-    }
-}
-
-/// `__skb_complete_tx_timestamp` → `sock_queue_err_skb`: `record` (the
-/// frame's clone) stamped now, with `hardware_ns` (`skb_hwtstamps`), on
-/// the socket's error queue (`ee_errno`, `SO_EE_ORIGIN_TIMESTAMPING`,
-/// `SCM_TSTAMP_SND`).
-fn queue_tx_timestamp(
-    socket: &Arc<PacketSock>,
-    mut record: PacketRecord,
-    hardware_ns: Option<u64>,
-    error: i32,
-) {
-    record.hardware_ns = hardware_ns;
-    record.timestamp_error = Some(error);
-    let wall = narf_scheduler::narf_time::now_wall();
-    record.tstamp_secs = wall.secs;
-    record.tstamp_nanos = wall.nanos;
-    {
-        let mut g = socket.inner.lock();
-        if g.timestamp_queue.len() >= 64 {
-            return;
-        }
-        g.timestamp_queue.push_back(record);
-        socket.sync_readiness(&g);
-    }
-    socket.readiness.notify(POLL_ERR);
-    crate::readiness::notify(0);
-}
-
-/// Requests waiting for a frame to be stamped or freed.
 #[cfg(any(test, feature = "kernel-test"))]
-pub(crate) fn pending_tx_timestamps() -> usize {
-    TX_TIMESTAMPS.lock().len()
-}
+pub(crate) use crate::sock_tstamp::pending_tx_timestamps;
+pub use crate::sock_tstamp::{
+    complete_tx_timestamp, skb_tx_timestamp, TxTstamp, SOF_TIMESTAMPING_OPT_TX_SWHW,
+    SOF_TIMESTAMPING_TX_HARDWARE, SOF_TIMESTAMPING_TX_SOFTWARE,
+};
 
-/// Route a driver timestamp to its AF_PACKET error queue. Unmatched cookies
-/// remain available to native users of the NIC timestamp API.
-pub fn complete_tx_timestamp(name: &str, event: crate::nic::Timestamp) -> bool {
-    let pending = {
-        let mut requests = TX_TIMESTAMPS.lock();
-        requests
-            .iter()
-            .position(|p| p.cookie == event.cookie && p.name == name)
-            .map(|i| requests.remove(i))
-    };
-    let Some(pending) = pending else {
-        return false;
-    };
-    let Some(socket) = pending.socket.upgrade() else {
-        return true;
-    };
-    queue_tx_timestamp(
-        &socket,
-        pending.record,
-        event.error.is_none().then_some(event.nanoseconds),
-        event.error.unwrap_or(ENOMSG),
-    );
-    true
+/// `sock_queue_err_skb(sk, skb)` for a packet socket: the report is
+/// charged to `sk_rmem_alloc` (-ENOMEM when it would reach `sk_rcvbuf`),
+/// marked `PACKET_OUTGOING` (`skb_set_err_queue`) and queued on
+/// `sk_error_queue`; `sk_error_report` raises POLL_ERR.
+impl crate::sock_tstamp::ErrQueue for PacketSock {
+    fn queue_err_skb(&self, skb: crate::sock_tstamp::TstampSkb) -> bool {
+        let truesize = skb.truesize();
+        {
+            let mut g = self.inner.lock();
+            if g.rmem + truesize >= g.rcvbuf {
+                return false;
+            }
+            let secs = skb.tstamp_ns.div_euclid(1_000_000_000);
+            let nanos = skb.tstamp_ns.rem_euclid(1_000_000_000) as u32;
+            let record = PacketRecord {
+                origlen: skb.data.len() as u32,
+                ifindex: skb.iif,
+                hatype: skb.hatype,
+                pkttype: PACKET_OUTGOING,
+                halen: 6,
+                addr: [0; 8],
+                protocol: skb.protocol,
+                net_off: skb.network_offset.unwrap_or(0) as u16,
+                vlan: None,
+                csum_valid: false,
+                tstamp_secs: secs,
+                tstamp_nanos: nanos,
+                hardware_ns: skb.hwtstamp_ns,
+                timestamp_error: Some(crate::sock_tstamp::ENOMSG as i32),
+                tstamp_info: skb.tstype,
+                tstamp_key: skb.ee_data,
+                opt_stats: skb.opt_stats,
+                dev_name: [0; 14],
+                charge: truesize,
+                data: skb.data,
+            };
+            g.rmem += truesize;
+            g.timestamp_queue.push_back(record);
+            self.sync_readiness(&g);
+        }
+        self.readiness.notify(POLL_ERR);
+        crate::readiness::notify(0);
+        true
+    }
 }
 
 // ── PACKET_FANOUT (`fanout_add`, `packet_rcv_fanout`) ──────────────────────
