@@ -186,7 +186,13 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   smaller user size -EINVAL, a larger one the whole table) and
   `ethtool_get_rxfh` (reserved -EINVAL, RSS context -EOPNOTSUPP, sizes
   written back, a size neither 0 nor the device's — including
-  `ETH_RXFH_INDIR_NO_CHANGE` — -EINVAL, hfunc Toeplitz, input_xfrm 0). Each default is the historical commit through
+  `ETH_RXFH_INDIR_NO_CHANGE` — -EINVAL, hfunc Toeplitz, input_xfrm 0).
+  `ethtool::execute_ioctl(name, buf) -> Result<u32, (errno, copied)>` is
+  the `SIOCETHTOOL` entry: on failure `copied` is the prefix of `buf` the
+  Linux handler had already written to the caller (GRSSH's header with the
+  device sizes before its size -EINVAL, GRXFHINDIR's size word before its
+  short-table -EINVAL), which the ioctl path copies out before returning
+  the error; a GRSSH size no device has moves only the header. Each default is the historical commit through
   `set_settings` (SSET drops unsupported modes; SLINKSETTINGS checks the
   advertised modes against the reported supported mask +
   Autoneg/TP/Pause/Asym_Pause and an autoneg of 0/1; SEEE runs

@@ -2066,6 +2066,61 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/ethtool", smoke_ethtool_rxfh_gets_and_user_size);
+
+    /// What a failed RSS get has already copied out on the ioctl path
+    /// (`ethtool::execute_ioctl`): `ethtool_get_rxfh` writes `struct
+    /// ethtool_rxfh` with the device's sizes (128 entries, a 40-byte key)
+    /// before its size -EINVAL — also for a size no device has, whose
+    /// request is just the header — but nothing for the reserved-field
+    /// -EINVAL or the RSS-context -EOPNOTSUPP before it;
+    /// `ethtool_get_rxfh_indir` writes the size word before its
+    /// short-table -EINVAL.
+    fn smoke_ethtool_rxfh_error_write_back() -> TestResult {
+        let (name, _m) = setup();
+        let ioctl = |b: &mut [u8]| crate::ethtool::execute_ioctl(&name.0, b);
+        let rssh = |n: u32, k: u32, entries: usize| {
+            let mut b = alloc::vec![0u8; 24 + entries * 4 + k as usize];
+            put(&mut b, 0, 0x46);
+            put(&mut b, 8, n);
+            put(&mut b, 12, k);
+            b
+        };
+        let mut short = rssh(64, 0, 64);
+        if ioctl(&mut short) != Err((22, 24)) || get(&short, 8) != 128 || get(&short, 12) != 40 {
+            return TestResult::Fail("GRSSH size -EINVAL did not report the device sizes");
+        }
+        let mut nochange = rssh(u32::MAX, 0, 0);
+        if ioctl(&mut nochange) != Err((22, 24)) || get(&nochange, 8) != 128 {
+            return TestResult::Fail("GRSSH NO_CHANGE did not report the device sizes");
+        }
+        let mut huge = rssh(1 << 20, 0, 0);
+        if crate::ethtool::request_size(&huge) != Ok(24)
+            || ioctl(&mut huge) != Err((22, 24))
+            || get(&huge, 8) != 128
+            || get(&huge, 12) != 40
+        {
+            return TestResult::Fail("GRSSH oversized request not a header-only -EINVAL");
+        }
+        let mut rsvd = rssh(64, 0, 64);
+        put(&mut rsvd, 20, 1);
+        let mut ctx = rssh(64, 0, 64);
+        put(&mut ctx, 4, 1);
+        if ioctl(&mut rsvd) != Err((22, 0)) || ioctl(&mut ctx) != Err((95, 0)) {
+            return TestResult::Fail("GRSSH copied out before its early checks");
+        }
+        let mut full = rssh(128, 40, 128);
+        if ioctl(&mut full) != Ok(0) {
+            return TestResult::Fail("GRSSH with the device sizes failed");
+        }
+        let mut indir = alloc::vec![0u8; 8 + 16 * 4];
+        put(&mut indir, 0, 0x38);
+        put(&mut indir, 4, 16);
+        if ioctl(&mut indir) != Err((22, 8)) || get(&indir, 4) != 128 {
+            return TestResult::Fail("GRXFHINDIR short table did not report the size");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/ethtool", smoke_ethtool_rxfh_error_write_back);
     fn smoke_umem_dma_lease_revocation_and_duplicates() -> TestResult {
         let umem = crate::bypass::umem::Umem::register(4096, 2048).unwrap();
         let read = umem.frame_bytes(0).unwrap();

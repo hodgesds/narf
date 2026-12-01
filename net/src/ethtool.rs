@@ -86,6 +86,12 @@ pub fn request_size(header: &[u8]) -> nic::Result<usize> {
             let indir = get(header, 8);
             let key = get(header, 12);
             if (indir != u32::MAX && indir as usize > RSS_INDIR_MAX) || key as usize > RSS_KEY_MAX {
+                // `ethtool_get_rxfh` reads only the header and fails a size
+                // no device has (-EINVAL) after writing the device's sizes
+                // back: the get moves just the header.
+                if cmd == 0x46 {
+                    return Ok(base);
+                }
                 return Err(22);
             }
             (if indir == u32::MAX {
@@ -158,6 +164,23 @@ pub fn execute(name: &str, b: &mut [u8]) -> nic::Result<()> {
 
 /// Linux SFEATURES returns a nonnegative status bitmap, not just zero.
 pub fn execute_with_result(name: &str, b: &mut [u8]) -> nic::Result<u32> {
+    execute_inner(name, b, &core::cell::Cell::new(0))
+}
+
+/// `dev_ethtool` for the `SIOCETHTOOL` path: [`execute_with_result`], and
+/// with a failure the length of the prefix of `b` the Linux handler had
+/// already copied back to the caller when it failed (0: nothing), which
+/// the ioctl path writes out before returning the error.
+/// `ethtool_get_rxfh` copies `struct ethtool_rxfh` with the device's
+/// `indir_size` / `key_size` before its size check (-EINVAL), and
+/// `ethtool_get_rxfh_indir` the `size` word before its short-table
+/// -EINVAL, so `ethtool -x` learns the sizes from the failed call.
+pub fn execute_ioctl(name: &str, b: &mut [u8]) -> Result<u32, (i32, usize)> {
+    let copied = core::cell::Cell::new(0);
+    execute_inner(name, b, &copied).map_err(|e| (e, copied.get().min(b.len())))
+}
+
+fn execute_inner(name: &str, b: &mut [u8], copied: &core::cell::Cell<usize>) -> nic::Result<u32> {
     if request_size(b)? != b.len() {
         return Err(22);
     }
@@ -203,7 +226,7 @@ pub fn execute_with_result(name: &str, b: &mut [u8]) -> nic::Result<u32> {
         }
         _ => {}
     }
-    execute_device(name, b).map(|_| 0)
+    execute_device(name, b, copied).map(|_| 0)
 }
 
 fn strings(name: Option<&str>, id: u32) -> nic::Result<alloc::vec::Vec<alloc::string::String>> {
@@ -230,7 +253,7 @@ fn strings(name: Option<&str>, id: u32) -> nic::Result<alloc::vec::Vec<alloc::st
     })
 }
 
-fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
+fn execute_device(name: &str, b: &mut [u8], copied: &core::cell::Cell<usize>) -> nic::Result<()> {
     let size = request_size(b)?;
     if b.len() != size {
         return Err(22);
@@ -630,6 +653,8 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                     return Err(95);
                 }
                 put(b, 4, table as u32);
+                // `copy_to_user` of the size word, before the size check.
+                copied.set(8);
                 if user_size < table {
                     return if user_size == 0 { Ok(()) } else { Err(22) };
                 }
@@ -660,6 +685,10 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 let key = s.rss.key.len();
                 put(b, 8, table as u32);
                 put(b, 12, key as u32);
+                // `copy_to_user(useraddr, &rxfh, sizeof(rxfh))` with the
+                // device sizes, before the size check: a failed call
+                // still reports them.
+                copied.set(24);
                 if (n != 0 && n as usize != table) || (k != 0 && k as usize != key) {
                     return Err(22);
                 }
