@@ -5381,6 +5381,97 @@ kernel_test_in!(
     smoke_ath11k_mac_ap_power_constraint
 );
 
+/// `ieee80211_handle_bss_capability` (net/mac80211/mlme.c:3897-3940) on
+/// each associated beacon: ERP Use_Protection / Barker_Preamble (or, with
+/// no ERP element, the Short Preamble capability) and the Short Slot
+/// capability → `BSS_CHANGED_ERP_CTS_PROT` / `_SLOT` / `_PREAMBLE` →
+/// `WMI_VDEV_PARAM_PROTECTION_MODE` / `SLOT_TIME` / `PREAMBLE` (ath11k
+/// mac.c:3634-3690, in that order).
+fn smoke_ath11k_mac_beacon_erp_tracking() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        take_sent(&w);
+        ensure!(
+            m.vif()
+                .is_some_and(|v| !v.use_cts_prot && v.use_short_slot && v.use_short_preamble),
+            "association: no protection, short slot, short preamble"
+        );
+        // The test beacon's ERP element is the only [0x2A, 0x01, x].
+        let with = |capab: u16, erp: Option<u8>| {
+            let mut b = beacon(&BSSID, SSID, 6, false);
+            b[34..36].copy_from_slice(&capab.to_le_bytes());
+            let pos = b.windows(3).position(|w| w == [0x2A, 0x01, 0x00]).unwrap();
+            match erp {
+                Some(e) => b[pos + 2] = e,
+                None => {
+                    b.drain(pos..pos + 3);
+                }
+            }
+            b
+        };
+        let rx = |m: &mut TestMac, w: &Shared, b: Vec<u8>| {
+            w.lock().events.push_back(mgmt_rx_event(6, 50, 2437, 0, &b));
+            let _ = block(m.poll());
+            take_sent(w)
+        };
+        // ESS | Short Preamble | Short Slot, as the test AP.
+        const CAP: u16 = 0x0421;
+        // An 11b station joined: Use_Protection.
+        let sent = rx(&mut m, &w, with(CAP, Some(0x02)));
+        ensure!(
+            same_cmds(&sent, &[vdev(WMI_VDEV_PARAM_PROTECTION_MODE, 1)]),
+            "protection on"
+        );
+        ensure!(m.vif().is_some_and(|v| v.use_cts_prot), "use_cts_prot");
+        let sent = rx(&mut m, &w, with(CAP, Some(0x02)));
+        ensure!(sent.is_empty(), "unchanged ERP sends nothing");
+        // Barker_Preamble → long preamble (WMI_VDEV_PREAMBLE_LONG = 1).
+        let sent = rx(&mut m, &w, with(CAP, Some(0x06)));
+        ensure!(
+            same_cmds(&sent, &[vdev(WMI_VDEV_PARAM_PREAMBLE, 1)]),
+            "long preamble"
+        );
+        // Everything flips: protection off, long slot (no Short Slot bit,
+        // WMI_VDEV_SLOT_TIME_LONG = 1), short preamble — in CTS, slot,
+        // preamble order.
+        let sent = rx(&mut m, &w, with(0x0021, Some(0x00)));
+        ensure!(
+            same_cmds(
+                &sent,
+                &[
+                    vdev(WMI_VDEV_PARAM_PROTECTION_MODE, 0),
+                    vdev(WMI_VDEV_PARAM_SLOT_TIME, 1),
+                    vdev(WMI_VDEV_PARAM_PREAMBLE, 2),
+                ]
+            ),
+            "CTS, slot, preamble in ath11k order"
+        );
+        // No ERP element: no protection, preamble from the capability
+        // (Short Preamble clear → long).
+        let sent = rx(&mut m, &w, with(0x0001, None));
+        ensure!(
+            same_cmds(&sent, &[vdev(WMI_VDEV_PARAM_PREAMBLE, 1)]),
+            "no ERP: preamble from capability"
+        );
+        // A beacon from another BSS changes nothing.
+        let mut other = with(CAP, Some(0x02));
+        other[10..22].copy_from_slice(&[
+            0x02, 0x44, 0x44, 0x44, 0x44, 0x44, 0x02, 0x44, 0x44, 0x44, 0x44, 0x44,
+        ]);
+        let sent = rx(&mut m, &w, other);
+        ensure!(
+            sent.is_empty() && m.vif().is_some_and(|v| !v.use_cts_prot),
+            "foreign beacon ignored"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_beacon_erp_tracking
+);
+
 /// `ieee80211_sta_process_chanswitch` through ath11k's live-vdev restart:
 /// a mode-1 beacon CSA closes data immediately, waits `(count - 1)` TBTTs,
 /// sends `WMI_VDEV_RESTART_REQUEST`, and only releases data after a beacon on

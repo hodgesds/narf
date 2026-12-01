@@ -963,6 +963,10 @@ beacon has been seen — from the cfg80211 BSS's beacon IEs at association,
 or on the first associated beacon, which also programs
 `WMI_VDEV_PARAM_DTIM_PERIOD` (`elems->dtim_period ?: 1`), as
 `ieee80211_rx_mgmt_beacon`'s `!have_beacon` branch does.
+Each associated beacon also re-runs `ieee80211_handle_bss_capability`
+(ERP Use_Protection / Barker_Preamble, Short Preamble / Short Slot
+capability), so a changed value re-programs `WMI_VDEV_PARAM_PROTECTION_MODE`,
+`SLOT_TIME` and `PREAMBLE` in ath11k's order.
 Station TX power follows `__ieee80211_recalc_txpower`: the operating
 channel's maximum, capped by the AP level `ieee80211_handle_pwr_constr`
 derives from each associated beacon (Country-element channel power minus

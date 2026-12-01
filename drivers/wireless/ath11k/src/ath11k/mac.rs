@@ -1563,6 +1563,10 @@ struct Pending {
     /// A beacon changed `ap_power_level`: `BSS_CHANGED_TXPOWER` waits for
     /// the deferred `ath11k_mac_txpower_recalc`.
     station_txpower: bool,
+    /// `BSS_CHANGED_ERP_CTS_PROT` / `_SLOT` / `_PREAMBLE` from an
+    /// associated beacon (`ieee80211_handle_bss_capability`), waiting for
+    /// the deferred `ath11k_mac_bss_info_changed` writes.
+    station_erp: (bool, bool, bool),
     /// Software CQM RSSI threshold crossings from associated-AP beacons.
     cqm_rssi: Vec<CqmRssiEvent>,
     /// Pdev-wide BSS channel-counter samples. The runtime drains these into
@@ -5558,6 +5562,19 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         })
     }
 
+    /// The deferred effects of the associated AP's beacons, in
+    /// mac80211 / ath11k order: the first beacon's `BSS_CHANGED_PS`, then
+    /// one `ath11k_mac_bss_info_changed` with `BEACON_INFO` (DTIM, mac.c:
+    /// 3584), `ERP_*` (mac.c:3634-3690) and `TXPOWER` (mac.c:3700).
+    async fn station_beacon_changes(&mut self) {
+        self.station_first_beacon().await;
+        let (cts, slot, preamble) = core::mem::take(&mut self.pending.station_erp);
+        if (cts || slot || preamble) && self.link.as_ref().is_some_and(|l| l.assoc) {
+            self.bss_erp_changed(cts, slot, preamble).await;
+        }
+        self.station_txpower_deferred().await;
+    }
+
     /// `BSS_CHANGED_TXPOWER` after `ieee80211_handle_pwr_constr` changed the
     /// AP level: `arvif->txpower = bss_conf->txpower` and
     /// `ath11k_mac_txpower_recalc` (ath11k mac.c:3700-3706), only when the
@@ -5608,8 +5625,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
         self.process_back().await;
         self.mfp_deferred().await;
-        self.station_first_beacon().await;
-        self.station_txpower_deferred().await;
+        self.station_beacon_changes().await;
         self.finish_channel_switch().await;
         self.finish_ap_channel_switch().await;
         self.finish_ap_color_change().await;
@@ -9783,6 +9799,32 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                             }
                             l.have_beacon = true;
                             if l.assoc {
+                                // ieee80211_handle_bss_capability (mlme.c:
+                                // 3897-3940) on every changed beacon.
+                                let (erp_valid, erp) = ies.erp.map_or((false, 0), |e| (true, e));
+                                let use_prot = erp_valid && erp & frame::erp::USE_PROTECTION != 0;
+                                let short_pre = if erp_valid {
+                                    erp & frame::erp::BARKER_PREAMBLE == 0
+                                } else {
+                                    b.capability & capab::SHORT_PREAMBLE != 0
+                                };
+                                let short_slot = b.capability & capab::SHORT_SLOT_TIME != 0
+                                    || l.def.band != Band::Ghz2;
+                                if let Some(v) = self.vif.as_mut() {
+                                    let erp_changed = &mut self.pending.station_erp;
+                                    if use_prot != v.use_cts_prot {
+                                        v.use_cts_prot = use_prot;
+                                        erp_changed.0 = true;
+                                    }
+                                    if short_slot != v.use_short_slot {
+                                        v.use_short_slot = short_slot;
+                                        erp_changed.1 = true;
+                                    }
+                                    if short_pre != v.use_short_preamble {
+                                        v.use_short_preamble = short_pre;
+                                        erp_changed.2 = true;
+                                    }
+                                }
                                 // ieee80211_rx_mgmt_beacon →
                                 // ieee80211_handle_pwr_constr on the
                                 // operating channel; no advertised level
@@ -11001,6 +11043,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         });
         self.mfp = MfpState::default();
         self.pending.first_beacon_dtim = None;
+        self.pending.station_erp = (false, false, false);
+        self.pending.station_txpower = false;
         // ── ieee80211_prep_connection ──
         // ieee80211_link_use_channel → ath11k_mac_op_assign_vif_chanctx
         self.vif.as_mut().unwrap().chanctx = Some(def);
