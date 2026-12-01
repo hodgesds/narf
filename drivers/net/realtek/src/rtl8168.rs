@@ -3511,9 +3511,13 @@ pub(crate) mod fake {
                         self.store(off, 4, value | 0x8000_0000);
                     }
                 }
-                // OCPDR (MAC OCP): bit 31 write, address at bit 15.
+                // OCPDR (MAC OCP): bit 31 write, the (even) register
+                // address shifted left by 15 (`reg << 15`,
+                // r8169_main.c:1141), data in bits 15:0. Address bit 0
+                // is always zero, so bit 15 belongs to the data: decode
+                // the address from bits 30:16.
                 (0xb0, 4) => {
-                    let addr = (value >> 15) & 0xffff;
+                    let addr = ocp_cmd_addr(value);
                     if value & 0x8000_0000 != 0 {
                         self.mac_ocp.push((addr, value as u16));
                         self.log.push(Access::MacOcp(addr, value as u16));
@@ -3524,9 +3528,11 @@ pub(crate) mod fake {
                     }
                 }
                 // GPHY_OCP: bit 31 write (cleared on retire) / read
-                // ready (set with data), address at bit 15.
+                // ready (set with data); address encoded as for OCPDR
+                // (`reg << 15`, r8169_main.c:1117), so data bit 15 is
+                // never part of the address.
                 (0xb8, 4) => {
-                    let addr = (value >> 15) & 0xffff;
+                    let addr = ocp_cmd_addr(value);
                     if value & 0x8000_0000 != 0 {
                         // BMCR (OCP 0xa400) bit 15 self-clears (IEEE
                         // 802.3 22.2.4.1.1).
@@ -3555,6 +3561,14 @@ pub(crate) mod fake {
                 }
             }
         }
+    }
+
+    /// The register address of an OCP command word (`OCPAR_FLAG |
+    /// reg << 15 | data`): `reg` is even (`rtl_ocp_reg_failure` rejects
+    /// odd addresses), so its bits 15:1 sit in word bits 30:16 and word
+    /// bit 15 is data bit 15.
+    fn ocp_cmd_addr(value: u32) -> u32 {
+        ((value >> 16) & 0x7fff) << 1
     }
 
     // SAFETY: the model performs no hardware access.
@@ -3599,6 +3613,16 @@ mod mac_tests {
             }
             if mac::mac_ocp_read(&mut f, 0xe8de) != 0x1234 {
                 return TestResult::Fail("MAC-OCP read did not round-trip");
+            }
+            // Data bit 15 shares command-word bit 15 with `reg << 15`
+            // (whose bit 15 is the always-zero address bit 0): a word
+            // with data bit 15 set still addresses the even register.
+            mac::mac_ocp_write(&mut f, 0xc0b2, 0xffff);
+            if f.peek(0xb0, 4) != 0x8000_0000 | (0xc0b2 << 15) | 0xffff
+                || mac::mac_ocp_read(&mut f, 0xc0b2) != 0xffff
+                || f.mac_ocp(0xc0b3) != 0
+            {
+                return TestResult::Fail("MAC-OCP data bit 15 leaked into the address");
             }
             // modify: (cur & ~mask) | set — 0xe8de clear bit 14
             // then set bit 15 is the rtl_hw_init_8168g pair.
