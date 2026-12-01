@@ -4996,18 +4996,23 @@ pub struct WowWakeup {
     pub data_len: u32,
 }
 
-/// Decode `ath11k_wmi_event_wow_wakeup_host`.  The event's optional byte
-/// array (page-fault data on some targets) is intentionally not retained:
-/// WCN6855's ath11k path only logs it and completes the wake transition.
+/// Decode `ath11k_wmi_event_wow_wakeup_host` (wmi.c).  The event's optional
+/// byte array (page-fault data on some targets) is intentionally not
+/// retained: WCN6855's ath11k path only logs it and completes the wake
+/// transition.  Linux completes `wakeup_completed` whenever the TLV walk
+/// succeeds: `ath11k_wmi_tlv_wow_wakeup_host_parse` copies WOW_EVENT_INFO
+/// when it is present and never fails, so a missing info TLV still wakes
+/// with the zeroed `wmi_wow_ev_arg`; words a short TLV lacks read as zero
+/// here.  Only a TLV framing error (`ath11k_wmi_tlv_iter` -EINVAL) is an
+/// error.
 pub fn decode_wow_wakeup(payload: &[u8]) -> Result<WowWakeup, WmiError> {
     let tb = TlvTable::parse(payload)?;
-    let v = tb.need(WMI_TAG_WOW_EVENT_INFO)?.value;
-    need_len(v, 16, "WoW wakeup: short event info")?;
+    let v = tb.get(WMI_TAG_WOW_EVENT_INFO).map_or(&[][..], |t| t.value);
     Ok(WowWakeup {
-        vdev_id: rd32(v, 0),
-        flags: rd32(v, 4),
-        reason: rd32(v, 8),
-        data_len: rd32(v, 12),
+        vdev_id: rd32z(v, 0),
+        flags: rd32z(v, 4),
+        reason: rd32z(v, 8),
+        data_len: rd32z(v, 12),
     })
 }
 

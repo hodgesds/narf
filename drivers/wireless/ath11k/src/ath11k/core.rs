@@ -1009,9 +1009,15 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
                 }
                 self.push_event(id, frame);
             }
+            // `ath11k_wmi_event_wow_wakeup_host`: a TLV parse failure is a
+            // warning with no completion (the resume waiter times out), not
+            // a fatal transport error.
             wmi::WMI_WOW_WAKEUP_HOST_EVENTID => match wmi::decode_wow_wakeup(p) {
                 Ok(wakeup) => self.wow_wakeup = Some(wakeup),
-                Err(e) => self.fail_decode(wmi_decode_error(id, e)),
+                Err(e) => {
+                    self.stats.wmi_bad_events += 1;
+                    log(format_args!("wmi: failed to parse wmi wow tlv: {:?}", e));
+                }
             },
             _ => self.push_event(id, frame),
         }

@@ -1099,6 +1099,39 @@ fn smoke_ath11k_wmi_wow_golden() -> TestResult {
         }),
         "WoW host wakeup decoder"
     );
+    // ath11k_wmi_event_wow_wakeup_host completes whenever the TLV walk
+    // succeeds: no WOW_EVENT_INFO (only a 4-byte ARRAY_BYTE, tag 0x11)
+    // leaves the zeroed wmi_wow_ev_arg; a short info TLV (8 bytes) still
+    // wakes, the missing words zero.
+    let zero = WowWakeup {
+        vdev_id: 0,
+        flags: 0,
+        reason: 0,
+        data_len: 0,
+    };
+    ensure!(
+        decode_wow_wakeup(&le(&[0x0011_0004, 0])) == Ok(zero),
+        "WoW wakeup without event info still completes"
+    );
+    ensure!(
+        decode_wow_wakeup(&[]) == Ok(zero),
+        "WoW wakeup with no TLV still completes"
+    );
+    ensure!(
+        decode_wow_wakeup(&le(&[0x0031_0008, 2, 1]))
+            == Ok(WowWakeup {
+                vdev_id: 2,
+                flags: 1,
+                ..zero
+            }),
+        "short WoW event info: present words kept, the rest zero"
+    );
+    // ath11k_wmi_tlv_iter: a TLV longer than the buffer is -EINVAL (no
+    // completion).
+    ensure!(
+        decode_wow_wakeup(&le(&[0x0031_0010, 2, 0])).is_err(),
+        "overrunning WoW event info TLV rejected"
+    );
     TestResult::Pass
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_wmi_wow_golden);
