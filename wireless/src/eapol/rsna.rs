@@ -12,11 +12,18 @@
 //! answer without reinstalling the key (KRACK, `wpa_supplicant_install_ptk`
 //! "Do not re-install same PTK to the driver").
 //!
-//! Not modelled (no NARF caller): WPA1, TKIP / GCMP, FT, FILS, OWE,
-//! DPP, OCV, MLO, Extended Key ID, PMKSA caching (the PMK is given).
+//! The protocol (RSN or WPA1) and the pairwise / group ciphers come from
+//! [`Supplicant::with_suites`] (`suites.rs`): they select the descriptor
+//! type, the descriptor-version rules, Key Descriptor Version 1 (HMAC-MD5
+//! MIC, RC4 Key Data) for TKIP, the WPA1 element checks of message 3/4
+//! and the WPA1 Group Key Handshake.
+//!
+//! Not modelled (no NARF caller): FT, FILS, OWE, DPP, OCV, Extended Key
+//! ID, PMKSA caching (the PMK is given; the caller picks a cached one).
 
 use alloc::vec::Vec;
 
+use super::suites::{key_ver_allowed_for, rc4_key_data, Cipher, Proto, WPA_OUI, WPA_OUI_TYPE};
 use super::{
     eapol_key_mic, EapolHeader, EapolType, FourWayState, GroupKeyDrop, GroupKeyFail, GroupKeyM1,
     Gtk, Igtk, KeyFrame, Ptk, Supplicant, KEY_DESCRIPTOR_RSN, KI_ENCRYPTED_KEY_DATA, KI_INSTALL,
@@ -118,37 +125,18 @@ impl KeyMgmt {
     }
 }
 
-/// `wpa_sm_rx_eapol`'s Key Descriptor Version checks for a CCMP
-/// pairwise cipher: PSK accepts 2 and, by the interoperability
+/// `wpa_sm_rx_eapol`'s Key Descriptor Version checks for a pairwise
+/// frame of a CCMP-128 pairwise / group association
+/// ([`key_ver_allowed_for`]): PSK accepts 2 and, by the interoperability
 /// workaround, 3; the SHA-256 AKMs need 3; SAE needs 0 (AKM-defined).
 pub fn key_ver_allowed(km: KeyMgmt, ver: u16) -> bool {
-    if ver != KI_VERSION_HMAC_MD5_RC4
-        && ver != KI_VERSION_AES_128_CMAC
-        && ver != KI_VERSION_HMAC_SHA1_AES
-        && !km.akm_defined()
-    {
-        return false;
-    }
-    // RC4 needs TKIP pairwise (not supported).
-    if ver == KI_VERSION_HMAC_MD5_RC4 {
-        return false;
-    }
-    if ver == KI_VERSION_HMAC_SHA1_AES && km != KeyMgmt::Psk {
-        return false;
-    }
-    if km.akm_defined() && ver != KI_VERSION_AKM_DEFINED {
-        return false;
-    }
-    if km.sha256() {
-        return ver == KI_VERSION_AES_128_CMAC || km.akm_defined();
-    }
-    // CCMP, not AKM-defined: 2, or 3 ("allow incorrect … but stronger").
-    ver == KI_VERSION_HMAC_SHA1_AES || ver == KI_VERSION_AES_128_CMAC
+    key_ver_allowed_for(km, Cipher::Ccmp, Cipher::Ccmp, KI_KEY_TYPE_PAIRWISE, ver)
 }
 
-/// `wpa_eapol_key_mic` for `km`: version 2 = HMAC-SHA1-128, 3 =
-/// AES-128-CMAC, 0 (AKM-defined) with SAE = AES-128-CMAC and with
-/// SAE-EXT-KEY = HMAC-SHA-256 over a 16-octet KCK, truncated to 16.
+/// `wpa_eapol_key_mic` for `km`: version 1 = HMAC-MD5, 2 =
+/// HMAC-SHA1-128, 3 = AES-128-CMAC, 0 (AKM-defined) with SAE =
+/// AES-128-CMAC and with SAE-EXT-KEY = HMAC-SHA-256 over a 16-octet KCK,
+/// truncated to 16.
 pub fn wpa_eapol_key_mic(km: KeyMgmt, ver: u16, kck: &[u8], pdu: &[u8]) -> Option<Vec<u8>> {
     match ver {
         KI_VERSION_AKM_DEFINED if km == KeyMgmt::Sae => {
@@ -157,7 +145,7 @@ pub fn wpa_eapol_key_mic(km: KeyMgmt, ver: u16, kck: &[u8], pdu: &[u8]) -> Optio
         KI_VERSION_AKM_DEFINED if km == KeyMgmt::SaeExtKey && kck.len() == 16 => {
             Some(narf_crypto::hkdf::hmac_sha256(kck, pdu)[..kck.len()].to_vec())
         }
-        KI_VERSION_HMAC_SHA1_AES | KI_VERSION_AES_128_CMAC => {
+        KI_VERSION_HMAC_MD5_RC4 | KI_VERSION_HMAC_SHA1_AES | KI_VERSION_AES_128_CMAC => {
             eapol_key_mic(ver, kck, pdu, km.mic_len())
         }
         _ => None,
@@ -315,6 +303,8 @@ pub enum EapolRxError {
 struct KdeIes<'a> {
     rsn_ie: Option<&'a [u8]>,
     rsnxe: Option<&'a [u8]>,
+    /// A WPA1 element (`ie->wpa_ie`, whole element).
+    wpa_ie: Option<&'a [u8]>,
     gtk: Option<&'a [u8]>,
     igtk: Option<&'a [u8]>,
     key_id: Option<&'a [u8]>,
@@ -337,6 +327,15 @@ fn parse_kde_ies(buf: &[u8]) -> Result<KdeIes<'_>, ()> {
         match e[0] {
             EID_RSN => ie.rsn_ie = Some(e),
             EID_RSNX => ie.rsnxe = Some(e),
+            // wpa_parse_generic: 00-50-F2:1 with version 1 is the WPA IE.
+            0xdd if e[1] >= 6
+                && e[2..5] == WPA_OUI
+                && e[5] == WPA_OUI_TYPE
+                && e[6] == 1
+                && e[7] == 0 =>
+            {
+                ie.wpa_ie = Some(e)
+            }
             0xdd if e[1] as usize > 4 => {
                 let sel = &e[2..6];
                 let data = &e[6..];
@@ -505,11 +504,16 @@ impl Supplicant {
         if key_info & super::KI_REQUEST != 0 {
             return Err(D::Request);
         }
-        if tmp[body] != KEY_DESCRIPTOR_RSN {
+        // The negotiated protocol's descriptor type only. wpa_supplicant
+        // accepts either type and lets `sm->proto` pick the processing;
+        // NARF refuses the other one (LINUX-GAP: stricter, see the
+        // `wireless/eapol` descriptor tests).
+        if tmp[body] != self.suites.proto.descriptor_type() {
             return Err(D::BadDescriptor);
         }
         let ver = key_info & super::KI_VERSION_MASK;
-        if !key_ver_allowed(self.key_mgmt, ver) {
+        let (pairwise, group) = (self.suites.pairwise, self.suites.group);
+        if !key_ver_allowed_for(self.key_mgmt, pairwise, group, key_info, ver) {
             return Err(D::BadVersion);
         }
         if key_info & KI_KEY_MIC != 0 {
@@ -538,21 +542,37 @@ impl Supplicant {
         }
         let kd_off = kdl_off + 2;
         let mut key_data = tmp[kd_off..kd_off + key_data_len].to_vec();
-        if key_info & KI_ENCRYPTED_KEY_DATA != 0 {
+        // Only RSN Key Data is decrypted here; a WPA1 group message's
+        // GTK is (`wpa_supplicant_process_1_of_2_wpa`).
+        if self.suites.proto == Proto::Rsn && key_info & KI_ENCRYPTED_KEY_DATA != 0 {
             if key_info & KI_KEY_MIC == 0 {
                 return Err(D::EncryptedUnauthenticated);
             }
+            // wpa_supplicant_decrypt_key_data
             let Some(ptk) = self.ptk.as_ref() else {
                 return Err(D::Decrypt);
             };
-            if key_data_len < 8 || key_data_len % 8 != 0 {
+            if ver == KI_VERSION_HMAC_MD5_RC4 && ptk.kek.len() == 16 {
+                let iv = &tmp[body + 45..body + 61];
+                if !rc4_key_data(iv, &ptk.kek, &mut key_data) {
+                    return Err(D::Decrypt);
+                }
+            } else if ver == KI_VERSION_HMAC_SHA1_AES
+                || ver == KI_VERSION_AES_128_CMAC
+                || self.key_mgmt.akm_defined()
+            {
+                if key_data_len < 8 || key_data_len % 8 != 0 {
+                    return Err(D::Decrypt);
+                }
+                key_data_len -= 8;
+                let kek: Option<&[u8; 16]> = ptk.kek.as_slice().try_into().ok();
+                match kek.and_then(|k| narf_crypto::aes_kw::aes_unwrap(k, &key_data)) {
+                    Some(k) if k.len() == key_data_len => key_data = k,
+                    _ => return Err(D::Decrypt),
+                }
+            } else {
+                // "WPA: Unsupported key_info type"
                 return Err(D::Decrypt);
-            }
-            key_data_len -= 8;
-            let kek: Option<&[u8; 16]> = ptk.kek.as_slice().try_into().ok();
-            match kek.and_then(|k| narf_crypto::aes_kw::aes_unwrap(k, &key_data)) {
-                Some(k) if k.len() == key_data_len => key_data = k,
-                _ => return Err(D::Decrypt),
             }
         }
         Ok(Front {
@@ -623,7 +643,7 @@ impl Supplicant {
     }
 
     /// The 802.1X header + an EAPOL-Key body with its MIC.
-    fn build_reply(&self, k: KeyFrame, ver: u16, kck: &[u8]) -> Vec<u8> {
+    pub(super) fn build_reply(&self, k: KeyFrame, ver: u16, kck: &[u8]) -> Vec<u8> {
         let body = k.encode();
         let mut out = Vec::with_capacity(4 + body.len());
         EapolHeader {
@@ -653,7 +673,9 @@ impl Supplicant {
             // PMF is enabled"
             return Err(EapolRxError::Drop(GroupKeyDrop::Unencrypted));
         }
-        if parse_kde_ies(&f.key_data).is_err() {
+        // "RSN: msg 1/4 should contain PMKID for the selected PMK": the
+        // Key Data is parsed for RSN only.
+        if self.suites.proto == Proto::Rsn && parse_kde_ies(&f.key_data).is_err() {
             // "Discard EAPOL-Key msg 1/4 with invalid IEs/KDEs"
             return Err(EapolRxError::Drop(GroupKeyDrop::KeyData));
         }
@@ -680,11 +702,21 @@ impl Supplicant {
             r.pairwise_key_len,
         );
         let rekey = self.ptk.is_some();
+        let proto = self.suites.proto;
         let mut m2 = KeyFrame::empty(r.key_mgmt.mic_len());
-        m2.descriptor_type = KEY_DESCRIPTOR_RSN;
-        m2.key_information =
-            f.ver | KI_KEY_TYPE_PAIRWISE | if rekey { KI_SECURE } else { 0 } | KI_KEY_MIC;
-        m2.key_length = 0;
+        m2.descriptor_type = proto.descriptor_type();
+        // wpa_supplicant_send_2_of_4: Secure on a rekey (not WPA1); Key
+        // Length 0 for RSN, M1's for WPA1.
+        let secure = if rekey && proto != Proto::Wpa {
+            KI_SECURE
+        } else {
+            0
+        };
+        m2.key_information = f.ver | KI_KEY_TYPE_PAIRWISE | secure | KI_KEY_MIC;
+        m2.key_length = match proto {
+            Proto::Rsn => 0,
+            Proto::Wpa => u16::from_be_bytes([f.tmp[4 + 3], f.tmp[4 + 4]]),
+        };
         m2.replay_counter = f.replay_counter;
         m2.key_nonce = self.snonce;
         m2.key_data = match self.mlo.as_deref() {
@@ -736,15 +768,46 @@ impl Supplicant {
             reason: WLAN_REASON_IE_IN_4WAY_DIFFERS,
             why,
         };
-        match ie.rsn_ie {
-            None => return Err(ie_differs(PairwiseFail::RsnIeMismatch)),
-            Some(m3) if m3 != &r.ap_rsn_ie[..] => {
-                return Err(ie_differs(PairwiseFail::RsnIeMismatch))
-            }
-            _ => {}
+        let proto = self.suites.proto;
+        let ap_wpa_ie = self.suites.ap_wpa_ie.as_deref();
+        let ap_rsn_ie = (!r.ap_rsn_ie.is_empty()).then_some(&r.ap_rsn_ie[..]);
+        // A WPA element in 3/4 must be the one the AP advertised.
+        if ie
+            .wpa_ie
+            .is_some_and(|m3| ap_wpa_ie.is_some_and(|ap| m3 != ap))
+        {
+            return Err(ie_differs(PairwiseFail::RsnIeMismatch));
         }
-        if ie.rsnxe != r.ap_rsnxe.as_deref() {
-            return Err(ie_differs(PairwiseFail::RsnxeMismatch));
+        match proto {
+            Proto::Rsn => {
+                // NARF needs the RSNE itself for RSN; wpa_supplicant would
+                // also take a WPA element alone ("no IE?" only when both
+                // are missing). LINUX-GAP: stricter on a malformed 3/4.
+                match ie.rsn_ie {
+                    None => return Err(ie_differs(PairwiseFail::RsnIeMismatch)),
+                    Some(m3) if Some(m3) != ap_rsn_ie => {
+                        return Err(ie_differs(PairwiseFail::RsnIeMismatch))
+                    }
+                    _ => {}
+                }
+                if ie.rsnxe != r.ap_rsnxe.as_deref() {
+                    return Err(ie_differs(PairwiseFail::RsnxeMismatch));
+                }
+            }
+            Proto::Wpa => {
+                // The WPA element itself (NARF; wpa_supplicant fails only
+                // when both elements are missing, "(no IE?)"), a differing
+                // RSNE, or "Possible downgrade attack detected - RSN was
+                // enabled and RSN IE was in msg 3/4, but not in
+                // Beacon/ProbeResp".
+                if ie.wpa_ie.is_none()
+                    || ie
+                        .rsn_ie
+                        .is_some_and(|m3| ap_rsn_ie.is_none_or(|ap| m3 != ap))
+                {
+                    return Err(ie_differs(PairwiseFail::RsnIeMismatch));
+                }
+            }
         }
         // wpa_handle_ext_key_id (Extended Key ID not enabled).
         if ie.key_id.is_some_and(|k| k[0] & 0x03 != 0) {
@@ -763,14 +826,29 @@ impl Supplicant {
             return Err(EapolRxError::Drop(GroupKeyDrop::BadMic));
         };
         let mut m4 = KeyFrame::empty(r.key_mgmt.mic_len());
-        m4.descriptor_type = KEY_DESCRIPTOR_RSN;
+        m4.descriptor_type = proto.descriptor_type();
         m4.key_information = (f.key_info & KI_SECURE) | f.ver | KI_KEY_TYPE_PAIRWISE | KI_KEY_MIC;
-        m4.key_length = 0;
+        // wpa_supplicant_send_4_of_4: Key Length 0 for RSN, 3/4's for WPA1.
+        m4.key_length = match proto {
+            Proto::Rsn => 0,
+            Proto::Wpa => keylen as u16,
+        };
         m4.replay_counter = f.replay_counter;
         let reply = self.build_reply(m4, f.ver, &ptk.kck);
         self.renew_snonce = true;
         let tk = (f.key_info & KI_INSTALL != 0 && !self.ptk_installed).then(|| ptk.tk.clone());
         self.state = FourWayState::PtkDone;
+        if proto == Proto::Wpa {
+            // WPA1 delivers the GTK in the Group Key Handshake that
+            // follows; the port opens there (3/4 has no Secure bit).
+            return Ok(PairwiseM3 {
+                reply,
+                tk,
+                gtk: None,
+                igtk: None,
+                secure: f.key_info & KI_SECURE != 0,
+            });
+        }
         // wpa_supplicant_pairwise_gtk
         let Some(g) = ie.gtk else {
             return Err(fail(PairwiseFail::NoGtk));

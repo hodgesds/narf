@@ -51,10 +51,17 @@ use alloc::{boxed::Box, vec::Vec};
 
 pub mod mlo;
 mod rsna;
+pub mod suites;
+#[cfg(any(test, feature = "kernel-test"))]
+mod suites_tests;
 pub use rsna::{
     key_ver_allowed, wpa_eapol_key_mic, wpa_pmk_to_ptk, EapolRx, EapolRxError, KeyMgmt,
     PairwiseFail, PairwiseM1, PairwiseM3, RsnaParams, KI_VERSION_AKM_DEFINED,
     WLAN_REASON_IE_IN_4WAY_DIFFERS,
+};
+pub use suites::{
+    authenticator_key_version, key_ver_allowed_for, pick_pairwise_cipher, tkip_supplicant_key,
+    Cipher, Proto, Suites,
 };
 
 // ── EAPOL header constants ─────────────────────────────────────────
@@ -402,6 +409,12 @@ pub struct Supplicant {
     /// `sm->ptk.installed`.
     pub ptk_installed: bool,
     mlo: Option<Box<crate::association::mlo::Context>>,
+    /// `sm->proto` / `sm->pairwise_cipher` / `sm->group_cipher` /
+    /// `sm->ap_wpa_ie` ([`Self::with_suites`]; RSN + CCMP-128 otherwise).
+    suites: Suites,
+    /// `sm->request_counter`: the replay counter of the next EAPOL-Key
+    /// Request ([`Self::key_request`]).
+    request_counter: u64,
 }
 
 impl Supplicant {
@@ -423,6 +436,8 @@ impl Supplicant {
             renew_snonce: false,
             ptk_installed: false,
             mlo: None,
+            suites: Suites::default(),
+            request_counter: 0,
         }
     }
 
@@ -530,15 +545,19 @@ impl Supplicant {
 // `wpa_supplicant_process_1_of_2` / `wpa_supplicant_rsn_process_1_of_2`
 // and `wpa_supplicant_send_2_of_2` (hostap `src/rsn_supp/wpa.c`), with
 // the Key Data parsed by the rules of `wpa_parse_kde_ies`
-// (`src/common/wpa_common.c`). RSN only (no WPA1, no FILS / AEAD AKMs,
-// no OCV, no MLO).
+// (`src/common/wpa_common.c`). The WPA1 variant
+// (`wpa_supplicant_process_1_of_2_wpa`) is in `suites.rs`; no FILS /
+// AEAD AKMs, no OCV.
 
 /// `wpa_eapol_key_mic` for the Key Descriptor Versions a PSK / 802.1X
-/// AKM uses: HMAC-SHA1-128 (version 2) and AES-128-CMAC (version 3),
-/// truncated to `mic_len`. `None` for any other version or a KCK of the
-/// wrong length.
+/// AKM uses: HMAC-MD5 (version 1, TKIP pairwise), HMAC-SHA1-128
+/// (version 2) and AES-128-CMAC (version 3), truncated to `mic_len`.
+/// `None` for any other version or a KCK of the wrong length.
 pub fn eapol_key_mic(ver: u16, kck: &[u8], pdu: &[u8], mic_len: usize) -> Option<Vec<u8>> {
     match ver {
+        KI_VERSION_HMAC_MD5_RC4 if mic_len <= 16 && !kck.is_empty() => {
+            Some(narf_crypto::md5::hmac_md5(kck, pdu)[..mic_len].to_vec())
+        }
         KI_VERSION_HMAC_SHA1_AES if mic_len <= 20 => {
             Some(narf_crypto::pbkdf2_sha1::hmac_sha1(kck, pdu)[..mic_len].to_vec())
         }
@@ -742,6 +761,9 @@ impl Supplicant {
     ) -> Result<GroupKeyM1, GroupKeyError> {
         use GroupKeyDrop as D;
         use GroupKeyError::{Drop, Fail};
+        if self.suites.proto == Proto::Wpa {
+            return self.process_1_of_2_wpa(f, group_key_len);
+        }
         let normalized = self
             .mlo_front(f, mlo::Kind::Group1)
             .map_err(|_| Fail(GroupKeyFail::KeyData))?;
@@ -800,7 +822,7 @@ impl Supplicant {
 
         // wpa_supplicant_send_2_of_2
         let mut reply = KeyFrame::empty(mic_len);
-        reply.descriptor_type = KEY_DESCRIPTOR_RSN;
+        reply.descriptor_type = self.suites.proto.descriptor_type();
         reply.key_information = (key_info & KI_KEY_INDEX_MASK) | ver | KI_SECURE | KI_KEY_MIC;
         reply.key_length = 0;
         reply.replay_counter = replay_counter;
