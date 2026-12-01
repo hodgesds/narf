@@ -469,7 +469,8 @@ fn smoke_bridge_failed_reads_empty_genuine_zero_renders() -> TestResult {
         Some(k) => k,
         None => return TestResult::Fail("hwmon1 (zero device) not found"),
     };
-    for attr in ["temp1_input", "fan1_input", "in1_input"] {
+    // `hwmon_attr_base`: `in` channels start at 0, temp / fan at 1.
+    for attr in ["temp1_input", "fan1_input", "in0_input"] {
         match fail_kobj.attr_show(attr) {
             Some(s) if s.is_empty() => {}
             Some(_) => return TestResult::Fail("failed read rendered a value instead of empty"),

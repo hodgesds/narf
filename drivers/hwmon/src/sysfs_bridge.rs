@@ -74,10 +74,12 @@
 //! KOBJ_ADD uevent once its attributes exist, a KOBJ_REMOVE before it
 //! goes (`SUBSYSTEM=hwmon`, `DEVPATH=/class/hwmon/hwmon<N>`).
 //!
-//! Within each device, labels are numbered starting at 1:
+//! Within each device, channels are numbered as Linux's
+//! `hwmon_attr_base` does: `in` (and `intrusion`) from 0, every other
+//! type from 1:
 //! - temperature labels → `temp1_*`, `temp2_*`, ...
 //! - fan labels         → `fan1_*`, `fan2_*`, ...
-//! - voltage labels     → `in1_*`, `in2_*`, ...
+//! - voltage labels     → `in0_*`, `in1_*`, ...
 //!
 //! ## String interning
 //!
@@ -242,7 +244,8 @@ fn populate_one_device(
     let labels = dev.list_labels();
     let mut temp_idx: u32 = 1;
     let mut fan_idx: u32 = 1;
-    let mut in_idx: u32 = 1;
+    // `hwmon_attr_base(hwmon_in)` is 0.
+    let mut in_idx: u32 = 0;
 
     for label in labels {
         let kind = match classify_label(dev.as_ref(), label) {

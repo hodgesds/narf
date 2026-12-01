@@ -526,7 +526,9 @@ ID `-EINVAL`. I2C timeouts are `ETIMEDOUT`; every other bus failure is
 
 `register_device(Arc<dyn HwmonDevice>) -> HwmonId` is Linux
 `hwmon_device_register_with_info`: the device takes the lowest free id
-(`hwmon_ida`), which is the `N` of `/sys/class/hwmon/hwmon<N>`.
+(`hwmon_ida`), which is the `N` of `/sys/class/hwmon/hwmon<N>`. Channels are
+numbered as Linux's `hwmon_attr_base`: `in<N>` from 0, `temp<N>` / `fan<N>`
+/ `pwm<N>` from 1.
 `hwmon_device_register_with_info(RegisteredSensor, dev)` also records the
 name / description snapshot under that id. The sysfs bridge
 (`sysfs_bridge::populate_hwmon_class`, Stage::Late) publishes every device
