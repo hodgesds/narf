@@ -275,7 +275,8 @@ impl narf_net::iface::DeviceControl for ModuleDeviceControl {
 }
 
 /// Install the module's configuration callback as the interface's
-/// `DeviceControl` (no ethtool ops: `nic()` stays `None`).
+/// `DeviceControl` (`nic()` is the module's ethtool ops once
+/// `narf_netif_set_ethtool_callback` gave it some).
 pub(crate) fn set_config_callback(
     owner: u64,
     dev: u64,
@@ -292,7 +293,9 @@ pub(crate) fn set_config_callback(
         callback,
         cookie,
     });
-    if narf_net::iface::set_device_control(&name, ops) {
+    // Kept beside the interface's ethtool ops (`kabi_ctl`), whichever
+    // came first.
+    if crate::kabi_ctl::install_config(owner, dev, ifindex, &name, ops) {
         0
     } else {
         ENODEV

@@ -44,6 +44,7 @@ pub mod domain;
 pub mod elf;
 pub mod got;
 pub mod kabi;
+pub mod kabi_ctl;
 pub mod kabi_net;
 pub mod kabi_platform;
 pub mod lifecycle;
@@ -247,6 +248,7 @@ fn install_bus_call_gate() {
     narf_bus::set_module_tx_call_gate(module_tx_call_gate);
     narf_bus::set_module_wireless_event_call_gate(module_wireless_event_call_gate);
     narf_bus::set_module_context_retired_hook(module_context_retired);
+    narf_bus::driver_match::set_module_shutdown_hook(kabi_ctl::module_shutdown);
 }
 
 /// A module device context (bus or USB) went away: retire every sink tied
@@ -255,6 +257,7 @@ fn module_context_retired(owner: u64, token: u64) {
     module_block::retire_token(owner, token);
     usb_wifi::retire_token(owner, token);
     kabi_net::retire_token(owner, token);
+    kabi_ctl::retire_token(owner, token);
 }
 
 /// Per-name registry of loaded modules. Acts as the single source

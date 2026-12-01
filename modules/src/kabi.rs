@@ -2798,6 +2798,302 @@ kernel_abi! {
     fn narf_led_audio_mic_muted() -> u8 {
         u8::from(narf_drivers_leds::triggers::audio_mic_muted())
     }
+
+    // ── Control plane: 64-bit MMIO, ethtool, hwmon, shutdown, OF, INTx ─
+    //
+    // Additive (aqc1xx.ko). The ethtool and hwmon objects are op channels:
+    // one `extern "C" fn(cookie, op, req, req_len, reply, reply_cap,
+    // out_len) -> i32` per object, registered with the encoding's version;
+    // the request / reply records are `kabi_ctl_abi.rs` (and
+    // `kabi_ptp_abi.rs`, `kabi_macsec_abi.rs`; compiled by the kernel and
+    // the module alike). See `MODULE_AUTHORING.md`, "Control
+    // plane", and `kabi_ctl.rs`.
+
+    /// Read the 8-byte-aligned 64-bit register at `off` of BAR handle `bar`
+    /// as one access (`readq`). Returns 0, or `-EINVAL` for a bad handle,
+    /// offset, alignment or pointer.
+    ///
+    /// # Safety
+    /// `out` must point to a writable, aligned `u64`. `dev`/`bar` identify a
+    /// mapped BAR.
+    fn narf_mmio_read64(dev: u64, bar: u64, off: u64, out: *mut u64) -> i32 {
+        if out.is_null() {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        match narf_bus::driver_match::module_mmio_read64(owner, dev, bar, off) {
+            Some(v) => {
+                // SAFETY: `out` is non-null; the module promises it is writable.
+                unsafe { out.write(v) };
+                0
+            }
+            None => -22,
+        }
+    }
+
+    /// Write `val` to the 8-byte-aligned 64-bit register at `off` of BAR
+    /// handle `bar` as one access (`writeq`). Returns 0 or `-EINVAL`.
+    ///
+    /// # Safety
+    /// `dev`/`bar` identify a mapped BAR of the module's device.
+    fn narf_mmio_write64(dev: u64, bar: u64, off: u64, val: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::driver_match::module_mmio_write64(owner, dev, bar, off, val)
+    }
+
+    /// Give interface `ifindex` the module's ethtool ops (`ethtool_ops`
+    /// plus the ndo hooks NARF routes through `NicControl`): every op the
+    /// encoding of `version` defines (`ETH_OP_*`) becomes one call of
+    /// `callback(cookie, op, ..)` in the module's domain. `priv_names` /
+    /// `priv_len` are its `ETH_SS_PRIV_FLAGS` strings, NUL-terminated back
+    /// to back. Returns 0, `-EPROTO` for another encoding version,
+    /// `-ENODEV` / `-EINVAL` for a foreign device or interface.
+    ///
+    /// # Safety
+    /// `callback` is a `CtlFn` that stays mapped until device teardown;
+    /// `priv_names` names `priv_len` readable bytes for the call.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_ethtool_callback(
+        dev: u64,
+        ifindex: u32,
+        version: u32,
+        callback: usize,
+        cookie: u64,
+        priv_names: *const u8,
+        priv_len: usize,
+    ) -> i32 {
+        if callback == 0 {
+            return -22;
+        }
+        // SAFETY: the module lends `priv_len` bytes for the call.
+        let Some(names) = (unsafe { crate::kabi_ctl::arg_bytes(priv_names, priv_len) }) else {
+            return -22;
+        };
+        // SAFETY: the module supplies the documented C callback address; the
+        // context-retirement hook retires it before module text goes.
+        let callback: crate::kabi_ctl::abi::CtlFn = unsafe { core::mem::transmute(callback) };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_ctl::set_ethtool_callback(owner, dev, ifindex, version, callback, cookie, names)
+    }
+
+    /// `ETHTOOL_GDRVINFO`'s driver, version and bus info for interface
+    /// `ifindex`: `driver\0version\0bus_info` (an empty version is none).
+    ///
+    /// # Safety
+    /// `info` names `len` readable bytes for the call.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_driver_info(dev: u64, ifindex: u32, info: *const u8, len: usize) -> i32 {
+        // SAFETY: the module lends `len` bytes for the call.
+        let Some(info) = (unsafe { crate::kabi_ctl::arg_bytes(info, len) }) else {
+            return -22;
+        };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_ctl::set_driver_info(owner, dev, ifindex, info)
+    }
+
+    /// `ETHTOOL_GDRVINFO`'s firmware version for interface `ifindex`.
+    ///
+    /// # Safety
+    /// `fw` names `len` readable UTF-8 bytes for the call.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_fw_version(dev: u64, ifindex: u32, fw: *const u8, len: usize) -> i32 {
+        // SAFETY: the module lends `len` bytes for the call.
+        let Some(fw) = (unsafe { crate::kabi_ctl::arg_bytes(fw, len) }) else {
+            return -22;
+        };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_ctl::set_fw_version(owner, dev, ifindex, fw)
+    }
+
+    /// `hwmon_device_register_with_info(dev, name, ..)`: a hwmon device
+    /// whose readings (`HWMON_OP_*`) are calls of `callback(cookie, op, ..)`.
+    /// `info` carries its name, description and channels (labels with their
+    /// visibility, fixed at registration as in Linux), encoded as
+    /// `kabi_ctl_abi::encode_hwmon_info`. Stores the hwmon id (`hwmon<N>`)
+    /// in `out_id`. `-EPROTO` for another encoding version.
+    ///
+    /// # Safety
+    /// `info` names `len` readable bytes, `out_id` a writable `u32`;
+    /// `callback` is a `CtlFn` that stays mapped until device teardown.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_hwmon_register(
+        dev: u64,
+        info: *const u8,
+        len: usize,
+        version: u32,
+        callback: usize,
+        cookie: u64,
+        out_id: *mut u32,
+    ) -> i32 {
+        if callback == 0 || out_id.is_null() {
+            return -22;
+        }
+        // SAFETY: the module lends `len` bytes for the call.
+        let Some(info) = (unsafe { crate::kabi_ctl::arg_bytes(info, len) }) else {
+            return -22;
+        };
+        // SAFETY: the module supplies the documented C callback address.
+        let callback: crate::kabi_ctl::abi::CtlFn = unsafe { core::mem::transmute(callback) };
+        let owner = crate::symbols::current_execution_id().0;
+        match crate::kabi_ctl::hwmon_register(owner, dev, info, version, callback, cookie) {
+            Ok(id) => {
+                // SAFETY: non-null (checked); the module promises it is writable.
+                unsafe { out_id.write(id) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// `hwmon_device_unregister` of [`narf_hwmon_register`]'s device `id`.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_hwmon_unregister(dev: u64, id: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_ctl::hwmon_unregister(owner, dev, id)
+    }
+
+    /// `pci_driver.shutdown` for the module's function: `callback(cookie,
+    /// state)` (0 restart, 1 power-off) runs in the module's domain from
+    /// `device_shutdown()`, newest probe first. A second call replaces it.
+    ///
+    /// # Safety
+    /// `callback` is an `extern "C" fn(u64, u32) -> i32` that stays mapped
+    /// until device teardown.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_register_shutdown(dev: u64, callback: usize, cookie: u64) -> i32 {
+        if callback == 0 {
+            return -22;
+        }
+        // SAFETY: the module supplies the documented C callback address.
+        let callback: crate::kabi_ctl::ModuleShutdownFn = unsafe { core::mem::transmute(callback) };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_ctl::pci_register_shutdown(owner, dev, callback, cookie)
+    }
+
+    /// The properties of the function's Devicetree node into `out`
+    /// (records: `u32` name length, `u32` value length, name, value);
+    /// the length in `out_len`. `-ENODEV` without a Devicetree or node,
+    /// `-ENOBUFS` (length still written) when `cap` is too small.
+    ///
+    /// # Safety
+    /// `out` names `cap` writable bytes, `out_len` a writable `usize`.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_of_node_props(dev: u64, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
+        if out_len.is_null() || (out.is_null() && cap != 0) {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        let props = match crate::kabi_ctl::pci_of_node_props(owner, dev) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        // SAFETY: non-null (checked); the module promises it is writable.
+        unsafe { out_len.write(props.len()) };
+        if props.len() > cap {
+            return -105;
+        }
+        // SAFETY: `out` names `cap >= props.len()` writable bytes.
+        unsafe { core::ptr::copy_nonoverlapping(props.as_ptr(), out, props.len()) };
+        0
+    }
+
+    /// `PCI_INTERRUPT_PIN` of the module's function (0 none, 1..=4 INTA..D).
+    ///
+    /// # Safety
+    /// `out_pin` must point to a writable `u8`.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_intx_pin(dev: u64, out_pin: *mut u8) -> i32 {
+        if out_pin.is_null() {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        match crate::kabi_ctl::intx_pin(owner, dev) {
+            Ok(pin) => {
+                // SAFETY: non-null (checked); the module promises it is writable.
+                unsafe { out_pin.write(pin) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// The function's routed INTx (`pdev->irq`): the IOAPIC GSI (x86_64,
+    /// `_PRT`) or GIC SPI (aarch64, `interrupt-map`) in `out_line`, and in
+    /// `out_flags` bit 0 level, bit 1 active-low, bit 2 GIC. `-ENOENT`
+    /// without a pin, `-ENXIO` without a route.
+    ///
+    /// # Safety
+    /// `out_line` / `out_flags` must point to writable `u32`s.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_intx_route(dev: u64, out_line: *mut u32, out_flags: *mut u32) -> i32 {
+        if out_line.is_null() || out_flags.is_null() {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        match crate::kabi_ctl::intx_route(owner, dev) {
+            Ok((line, flags)) => {
+                // SAFETY: non-null (checked); the module promises both are
+                // writable.
+                unsafe {
+                    out_line.write(line);
+                    out_flags.write(flags);
+                }
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Bind the function's routed INTx as a masked oneshot line and run
+    /// `callback(cookie)` in the module's domain after each delivery (as
+    /// [`narf_irq_set_handler`] does for a claimed vector). The kernel
+    /// vector goes to `out_vector`. `-EBUSY` for a shared or bound line,
+    /// `-ENXIO` for no level route.
+    ///
+    /// # Safety
+    /// `callback` is an `extern "C" fn(u64) -> i32` that stays mapped until
+    /// device teardown; `out_vector` points to a writable `u16`.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_intx_bind(dev: u64, callback: usize, cookie: u64, out_vector: *mut u16) -> i32 {
+        if callback == 0 || out_vector.is_null() {
+            return -22;
+        }
+        // SAFETY: the module supplies the documented C callback address.
+        let callback: narf_bus::ModuleCallbackFn = unsafe { core::mem::transmute(callback) };
+        let owner = crate::symbols::current_execution_id().0;
+        match crate::kabi_ctl::intx_bind(owner, dev, callback, cookie) {
+            Ok(v) => {
+                // SAFETY: non-null (checked); the module promises it is writable.
+                unsafe { out_vector.write(v) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// Unmask the bound INTx line once its handler cleared the source.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_intx_unmask(dev: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_ctl::intx_unmask(owner, dev)
+    }
+
+    /// Release the bound INTx line (masked, handler removed, vector freed).
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_intx_release(dev: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_ctl::intx_release(owner, dev)
+    }
+
 }
 
 // ── In-kernel smokes ───────────────────────────────────────────────────

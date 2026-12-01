@@ -355,6 +355,14 @@ pub fn shutdown_bound(
     let hooks = SHUTDOWN_FNS.lock().clone();
     let mut ran = 0;
     for (device, name) in bound.into_iter().rev() {
+        // A module-bound function runs the module's own shutdown callback
+        // (the match name may be shared with a built-in driver's hook).
+        if let Some((owner, token)) = module_context_at(device.addr) {
+            if call_module_shutdown(owner, token, state) {
+                ran += 1;
+            }
+            continue;
+        }
         let Some(&(_, shutdown)) = hooks.iter().find(|e| e.0 == name) else {
             continue;
         };
@@ -722,6 +730,40 @@ static MODULE_CONTEXT_RETIRED_HOOK: core::sync::atomic::AtomicUsize =
 /// Install the module-context retirement hook (the module subsystem does).
 pub fn set_module_context_retired_hook(hook: ModuleContextRetiredHook) {
     MODULE_CONTEXT_RETIRED_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// `pci_driver.shutdown` of a module-bound function: told `(owner, token)`
+/// and the target state by [`shutdown_bound`]; `true` when the module had
+/// a shutdown callback for it. Runs outside every context lock.
+pub type ModuleShutdownHook = fn(owner: u64, token: u64, state: SystemState) -> bool;
+
+static MODULE_SHUTDOWN_HOOK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Install the module shutdown hook (the module subsystem does).
+pub fn set_module_shutdown_hook(hook: ModuleShutdownHook) {
+    MODULE_SHUTDOWN_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// The module context bound to `addr`, as `(owner, token)`.
+fn module_context_at(addr: BusAddr) -> Option<(u64, u64)> {
+    DEVICE_CTXS
+        .lock()
+        .iter()
+        .find(|c| c.device.addr == addr)
+        .map(|c| (c.owner, c.token))
+}
+
+/// Run the module shutdown hook for a module-bound function.
+fn call_module_shutdown(owner: u64, token: u64, state: SystemState) -> bool {
+    let hook = MODULE_SHUTDOWN_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if hook == 0 {
+        return false;
+    }
+    // SAFETY: only `set_module_shutdown_hook` stores here, and it stores a
+    // `ModuleShutdownHook` address.
+    let hook: ModuleShutdownHook = unsafe { core::mem::transmute(hook) };
+    hook(owner, token, state)
 }
 
 /// Report a retired module device context to the installed hook, if any.
@@ -1455,6 +1497,30 @@ pub fn module_mmio_write16(owner: u64, token: u64, handle: u64, off: u64, val: u
         }
         // SAFETY: aligned, bounds-checked against the mapped region length.
         unsafe { region.write16(off, val) };
+        0
+    })
+    .unwrap_or(-22)
+}
+
+/// Read a naturally aligned 64-bit register as one access (`readq`).
+/// Reached from `narf_mmio_read64`. `None` on a bad token/handle/offset.
+pub fn module_mmio_read64(owner: u64, token: u64, handle: u64, off: u64) -> Option<u64> {
+    with_bar(owner, token, handle, |region| {
+        // SAFETY: aligned, bounds-checked against the mapped region length.
+        sized_access_ok(region, off, 8).then(|| unsafe { region.read64(off) })
+    })
+    .flatten()
+}
+
+/// Write a naturally aligned 64-bit register as one access (`writeq`).
+/// Reached from `narf_mmio_write64`. 0 or `-EINVAL`.
+pub fn module_mmio_write64(owner: u64, token: u64, handle: u64, off: u64, val: u64) -> i32 {
+    with_bar(owner, token, handle, |region| {
+        if !sized_access_ok(region, off, 8) {
+            return -22;
+        }
+        // SAFETY: aligned, bounds-checked against the mapped region length.
+        unsafe { region.write64(off, val) };
         0
     })
     .unwrap_or(-22)

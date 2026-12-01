@@ -48,6 +48,12 @@ narf-drivers-usb  = { path = "../drivers/usb" }
 # `narf_smbios_read`: the firmware SMBIOS table, for drivers whose board data
 # is keyed on an OEM structure (ath11k's type-0xF8 BDF variant).
 narf-firmware-smbios = { path = "../firmware/smbios" }
+# Control plane (`kabi_ctl.rs`, aqc1xx.ko): a module's hwmon devices
+# (`narf_hwmon_*`), its function's Devicetree node (`narf_pci_of_node_props`)
+# and its oneshot INTx line (`narf_pci_intx_*`).
+narf-drivers-hwmon = { path = "../drivers/hwmon" }
+narf-firmware-fdt = { path = "../firmware/fdt" }
+narf-interrupts   = { path = "../interrupts" }
 
 [lints]
 workspace = true
