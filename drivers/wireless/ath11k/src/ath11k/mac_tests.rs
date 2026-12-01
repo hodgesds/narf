@@ -2107,16 +2107,71 @@ fn all_freqs(m: &TestMac) -> Vec<u32> {
         .collect()
 }
 
+/// One `ieee80211_put_preq_ies_band` block without caller IEs for a wiphy
+/// without 6 GHz: Supported (+ Extended) Rates, HT, VHT (80 MHz usable),
+/// HE (unadjusted).
+fn exp_preq_block(m: &TestMac, band: Band) -> Vec<u8> {
+    let mut v = match band {
+        // ath11k_g_rates in 500 kb/s units, eight then four.
+        Band::Ghz2 => vec![1u8, 8, 2, 4, 11, 22, 12, 18, 24, 36, 50, 4, 48, 72, 96, 108],
+        // ath11k_a_rates.
+        _ => vec![1u8, 8, 12, 18, 24, 36, 48, 72, 96, 108],
+    };
+    if band != Band::Ghz6 {
+        let h = m.own_caps().ht(band);
+        frame::HtCapIe {
+            cap_info: h.cap,
+            ampdu_params_info: h.ampdu_factor | (h.ampdu_density << 2),
+            rx_mask: h.rx_mask,
+            rx_highest: h.rx_highest,
+            tx_params: h.tx_params,
+            ..Default::default()
+        }
+        .put(&mut v);
+    }
+    let have_80 = m
+        .wiphy()
+        .band(band)
+        .iter()
+        .any(|c| c.flags & (chan_flag::DISABLED | chan_flag::NO_80MHZ) == 0);
+    if let (Some(x), true) = (m.own_caps().vht(band), have_80) {
+        frame::VhtCapIe {
+            vht_cap_info: x.cap,
+            rx_mcs_map: x.rx_mcs_map,
+            rx_highest: x.rx_highest,
+            tx_mcs_map: x.tx_mcs_map,
+            tx_highest: x.tx_highest,
+        }
+        .put(&mut v);
+    }
+    if let Some(h) = m.own_he(band) {
+        v.extend(exp_he_cap_ie(h));
+    }
+    // A wiphy with 6 GHz would add the HE 6 GHz element here; callers use
+    // 2.4 / 5 GHz-only wiphys (see smoke_ath11k_mac_probe_req_ies for 6 GHz).
+    v
+}
+
+/// The `req->ie` of a scan over every enabled channel of a 2.4 + 5 GHz
+/// wiphy, no caller IEs.
+fn exp_preq_ies_2g_5g(m: &TestMac) -> Vec<u8> {
+    let mut v = exp_preq_block(m, Band::Ghz2);
+    v.extend(exp_preq_block(m, Band::Ghz5));
+    v
+}
+
+/// `ath11k_mac_op_hw_scan` copies `req->ie` (`arg->extraie`) for active
+/// and passive scans alike.
 fn exp_scan_start(m: &TestMac, ssids: &[Vec<u8>], prio_11d: bool, extraie: Vec<u8>) -> WmiCmd {
     let mut a = ScanReqParams::start_scan_init(prio_11d, false);
     a.vdev_id = 0;
     a.scan_id = ATH11K_SCAN_ID;
     a.scan_ctrl_flags |= scan_flag::FILTER_PROBE_REQ;
+    a.extraie = extraie;
     if ssids.is_empty() {
         a.scan_ctrl_flags |= scan_flag::PASSIVE;
     } else {
         a.ssids = ssids.to_vec();
-        a.extraie = extraie;
     }
     a.chan_list = all_freqs(m);
     scan_start_cmd(&a).unwrap()
@@ -2171,11 +2226,17 @@ fn smoke_ath11k_mac_scan_collects() -> TestResult {
         // FILTER_PROBE_REQ, PASSIVE, every enabled channel; then
         // ath11k_mac_11d_scan_start (still PREPARING) = 11D_SCAN_START
         // (vdev 0, 600000 ms, 0).
+        // The passive scan still carries mac80211's req->ie (F-CMD-10: the
+        // old expectation of an empty extra-IE array was NARF's).
         let want = vec![
-            exp_scan_start(&m, &[], true, Vec::new()),
+            exp_scan_start(&m, &[], true, exp_preq_ies_2g_5g(&m)),
             scan_11d_start_cmd(0, 600_000, 0),
         ];
         ensure!(same_cmds(&sent, &want), "hw_scan command list");
+        ensure!(
+            !exp_preq_ies_2g_5g(&m).is_empty(),
+            "a passive scan's extra IEs are not empty"
+        );
         ensure!(m.state_11d() == State11d::Running, "11d running");
         ensure!(m.scan_state() == ScanState::Idle, "scan finished");
         ensure!(res.len() == 2, "two BSSes");

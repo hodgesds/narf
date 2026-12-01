@@ -1329,7 +1329,8 @@ singleton hysteresis or the moving low/high range before
   the timeout uses Linux ath11k's capped channel-rest plus per-channel event
   overhead computation.
   The wiphy's 512-byte scan-IE limit is enforced on the caller's Probe
-  Request IEs; the WMI start-scan extra-IE array is then built as
+  Request IEs; the WMI start-scan extra-IE array (sent for passive scans
+  too, as `ath11k_mac_op_hw_scan` copies any non-empty `req->ie`) is built as
   `ieee80211_build_preq_ies` builds `req->ie` for a
   `SINGLE_SCAN_ON_ALL_BANDS` driver: one block per band of the requested
   channels (2.4 / 5 / 6 GHz order) with Supported / Extended Supported

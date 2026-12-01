@@ -10049,11 +10049,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         if self.cfg.single_pdev_only {
             arg.scan_ctrl_flags |= scan_flag::FILTER_PROBE_REQ;
         }
+        // `ath11k_mac_op_hw_scan` copies mac80211's `req->ie` whenever it
+        // is non-empty, which it always is (the rates are unconditional),
+        // passive scans included.
+        arg.extraie = self.probe_req_ies(freqs, extra_ies);
         if ssids.is_empty() {
             arg.scan_ctrl_flags |= scan_flag::PASSIVE;
         } else {
             arg.ssids = ssids.to_vec();
-            arg.extraie = self.probe_req_ies(freqs, extra_ies);
         }
         if let Some(random_mac) = random_mac {
             // `ath11k_mac_op_hw_scan`: cfg80211 has already ensured that
