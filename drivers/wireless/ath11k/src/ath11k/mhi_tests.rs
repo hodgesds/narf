@@ -2774,6 +2774,83 @@ kernel_test_in!(
     smoke_ath11k_pcic_access_wakes_device_above_always_off
 );
 
+// ── coredump tables (ath11k_pci_coredump_download) ───────────────
+
+/// `ath11k_pci_coredump_download` (pci.c:745-777) copies every entry of
+/// `fbc_image` into `FW_CRASH_DUMP_PAGING_DATA` and every entry of
+/// `rddm_image` into `FW_CRASH_DUMP_RDDM_DATA`, `mhi_buf[i].len` bytes each —
+/// the data segments and then the vector table (`mhi_alloc_bhie_table`'s
+/// last entry, 16 bytes per data segment).
+fn smoke_mhi_coredump_tables_include_vector_entry() -> TestResult {
+    // No firmware download yet: no paging data.
+    let h = host(Behaviour::default());
+    check!(
+        h.firmware_paging_snapshot().is_empty(),
+        "no FBC table, no paging data"
+    );
+    let mut h = match booted() {
+        Some(h) => h,
+        None => return TestResult::Fail("boot + IPCR start failed"),
+    };
+    let Some((fbc_vec, fbc_vec_len, n)) = h.fbc_table() else {
+        return TestResult::Fail("FBC table kept after boot");
+    };
+    let paging = h.firmware_paging_snapshot();
+    check!(
+        paging.len() == n * ATH11K_SEG_LEN + 16 * n && fbc_vec_len == 16 * n,
+        "paging = every data segment + the 16-byte-per-segment vector table"
+    );
+    let image = h.bus.d.borrow().bhie_image.clone();
+    check!(
+        paging[..image.len()] == image[..],
+        "paging data starts with the downloaded image"
+    );
+    check!(
+        paging[n * ATH11K_SEG_LEN..] == phys_read(fbc_vec, 16 * n)[..],
+        "paging ends with the FBC vector table"
+    );
+
+    // Not in RDDM: nothing to collect.
+    check!(run(h.collect_rddm()).is_ok(), "collect outside RDDM");
+    check!(
+        h.take_rddm_snapshot().is_none(),
+        "no RDDM snapshot outside RDDM"
+    );
+    // Crash into RDDM, the device finishes its BHIe RX transfer.
+    raise_intvec(&h, (0xff << 8) | MHISTATUS_SYSERR_MASK, MhiEe::RDDM);
+    h.service();
+    check!(h.ee == MhiEe::RDDM, "crashed into RDDM");
+    let Some((rddm_vec, segments)) = h.rddm_table() else {
+        return TestResult::Fail("RDDM table allocated");
+    };
+    phys_write(phys_rd64(rddm_vec), b"RDDM");
+    h.bus.d.borrow_mut().regs.insert(
+        BHIE + BHIE_RXVECSTATUS_OFFS,
+        BHIE_RXVECSTATUS_STATUS_XFER_COMPL << 30,
+    );
+    check!(run(h.collect_rddm()).is_ok(), "RDDM collected");
+    let Some(snap) = h.take_rddm_snapshot() else {
+        return TestResult::Fail("RDDM snapshot kept");
+    };
+    check!(
+        snap.bytes.len() == segments * ATH11K_SEG_LEN + 16 * segments,
+        "RDDM = every data segment + the vector table"
+    );
+    check!(
+        &snap.bytes[..4] == b"RDDM",
+        "device-written RDDM data copied"
+    );
+    check!(
+        snap.bytes[segments * ATH11K_SEG_LEN..] == phys_read(rddm_vec, 16 * segments)[..],
+        "RDDM ends with its vector table"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_mhi_coredump_tables_include_vector_entry
+);
+
 // ── power cycle (ath11k_core_reset) ──────────────────────────────
 
 fn smoke_mhi_power_cycle_reboots_firmware() -> TestResult {

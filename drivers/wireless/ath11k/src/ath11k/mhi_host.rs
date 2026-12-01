@@ -506,8 +506,11 @@ pub struct MhiStats {
 pub struct RddmSnapshot {
     /// Controller monotonic time when BHIe reported transfer completion.
     pub captured_at_ms: u64,
-    /// The concatenated 512 KiB RDDM data segments: `RDDM_DUMP_SIZE`
-    /// rounded up to whole segments (9 × 512 KiB for ath11k PCI parts).
+    /// Every entry of the RDDM BHIe table, concatenated as
+    /// `ath11k_pci_coredump_download` puts them in `FW_CRASH_DUMP_RDDM_DATA`
+    /// (pci.c:770-777): the 512 KiB data segments (`RDDM_DUMP_SIZE` rounded
+    /// up to whole segments, 9 for ath11k PCI parts), then the vector table
+    /// describing them (16 bytes per segment).
     pub bytes: Vec<u8>,
 }
 
@@ -1396,15 +1399,12 @@ impl<B: MhiBus> MhiController<B> {
             .rddm_image
             .as_ref()
             .expect("RDDM table was checked above");
-        let data_segments = table.len() - 1;
-        let len = data_segments * self.params.seg_len;
+        let len = Self::bhie_table_len(table, self.params.seg_len);
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(len)
             .map_err(|_| MhiError::new(step::NO_DMA_MEMORY, len as u32, errno::ENOMEM))?;
-        for segment in &table[..data_segments] {
-            bytes.extend_from_slice(&segment.bytes()[..self.params.seg_len]);
-        }
+        Self::copy_bhie_table(table, self.params.seg_len, &mut bytes);
         self.stats.rddm_captures = self.stats.rddm_captures.saturating_add(1);
         self.stats.rddm_bytes = bytes.len().min(u32::MAX as usize) as u32;
         self.rddm_snapshot = Some(RddmSnapshot {
@@ -3419,17 +3419,44 @@ impl<B: MhiBus> MhiController<B> {
         })
     }
 
-    /// Copy the FBC BHIe data segments exactly as Linux puts them in the
-    /// `FW_CRASH_DUMP_PAGING_DATA` TLV. The final table entry is metadata,
-    /// not firmware data, and is intentionally omitted.
+    /// The FBC BHIe table exactly as Linux puts it in the
+    /// `FW_CRASH_DUMP_PAGING_DATA` TLV (`ath11k_pci_coredump_download`,
+    /// pci.c:651-658, 745-756): every `fbc_image` entry, the trailing vector
+    /// table included, each `mhi_buf->len` bytes long.
     pub fn firmware_paging_snapshot(&self) -> Vec<u8> {
         let Some(table) = self.fbc_image.as_ref() else {
             return Vec::new();
         };
-        let mut bytes = Vec::new();
-        for segment in &table[..table.len().saturating_sub(1)] {
-            bytes.extend_from_slice(segment.bytes());
-        }
+        let mut bytes = Vec::with_capacity(Self::bhie_table_len(table, self.params.seg_len));
+        Self::copy_bhie_table(table, self.params.seg_len, &mut bytes);
         bytes
+    }
+
+    /// `mhi_buf->len` of entry `i` of an `n`-entry BHIe table
+    /// (`mhi_alloc_bhie_table`, boot.c:385-391): `seg_len` for every data
+    /// segment, `sizeof(struct bhi_vec_entry) * (n - 1)` for the vector table
+    /// that ends it. The allocations behind them may be page-rounded.
+    fn bhie_entry_len(i: usize, n: usize, seg_len: usize) -> usize {
+        if i + 1 == n {
+            core::mem::size_of::<BhiVecEntry>() * (n - 1)
+        } else {
+            seg_len
+        }
+    }
+
+    /// Bytes [`Self::copy_bhie_table`] appends.
+    fn bhie_table_len(table: &[Dma], seg_len: usize) -> usize {
+        (0..table.len())
+            .map(|i| Self::bhie_entry_len(i, table.len(), seg_len))
+            .sum()
+    }
+
+    /// The `for (i = 0; i < img->entries; i++) memcpy_fromio(buf,
+    /// mhi_buf[i].buf, mhi_buf[i].len)` loop of the coredump.
+    fn copy_bhie_table(table: &[Dma], seg_len: usize, out: &mut Vec<u8>) {
+        for (i, entry) in table.iter().enumerate() {
+            let len = Self::bhie_entry_len(i, table.len(), seg_len).min(entry.len());
+            out.extend_from_slice(&entry.bytes()[..len]);
+        }
     }
 }

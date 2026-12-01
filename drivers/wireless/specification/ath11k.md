@@ -117,7 +117,8 @@ re-enter SYS_ERR_DETECT) and then resets and re-boots the device; NARF runs
 the first two steps and replaces the rest with one ath11k reset request
 (`FwNotice::Reset(SysError)`, LINUX-GAP). Before
 the reset, `MhiController::collect_rddm` waits for `BHIE_RXVECSTATUS`,
-copies the device-written segments into `RddmSnapshot`, then moves it to
+copies every RDDM table entry — the device-written segments, then the
+vector table, as Linux's coredump does — into `RddmSnapshot`, then moves it to
 the physical radio's `FirmwareCrashDump` retrieval slot before recovery;
 `take_reset_request` hands the one EE_RDDM request to the core
 (`FwNotice::Reset`).
@@ -711,7 +712,8 @@ never replace it),
   (`ATH11K_QMI_EVENT_SERVER_EXIT`), `Restart` (FW_INIT_DONE with
   REGISTERED → `restart_work`). `QmiFw::collect_crash_dump()` is a default
   no-op; `Wlfw` invokes `QrtrPipe::collect_crash_dump` for the RDDM image
-  before a reset, then moves the completed image, BHIe FBC paging data and
+  before a reset, then moves the completed image, BHIe FBC paging data
+  (every `fbc_image` entry, its vector table included) and
   Linux-dump-eligible QMI target memory into
   `Shared::take_firmware_crash_dump()` as a `FirmwareCrashDump`. Its
   `into_linux_v2()` produces the `ATH11K-FW-DUMP` v2 header and paging,
