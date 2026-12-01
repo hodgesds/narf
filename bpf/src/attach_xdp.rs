@@ -73,6 +73,10 @@ impl XdpProgram for BpfXdp {
         &self.name
     }
 
+    fn xdp_has_frags(&self) -> bool {
+        self.prog.xdp_has_frags()
+    }
+
     fn run(&self, _iface: &str, frame: &mut [u8]) -> (XdpAction, usize) {
         // Drop any redirect target a prior frame's `bpf_redirect` left on this
         // CPU: a program that calls `bpf_redirect` and then returns something

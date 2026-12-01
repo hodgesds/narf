@@ -178,6 +178,8 @@ pub struct BpfProg {
     /// Separate from `context`: several Linux program types execute in the
     /// same atomic context but are not interchangeable at attach time.
     linux_prog_type: Option<u32>,
+    /// `prog->aux->xdp_has_frags`: loaded with `BPF_F_XDP_HAS_FRAGS`.
+    xdp_has_frags: bool,
     /// The validated instruction image. Verification does not rewrite
     /// instructions — lowering happens once, in the JIT (spec §1.7).
     insns: Vec<Insn>,
@@ -281,6 +283,8 @@ pub struct LoadMetadata {
     pub created_by_uid: u32,
     /// Declared Linux program type, absent for direct in-kernel loaders.
     pub linux_prog_type: Option<u32>,
+    /// `BPF_F_XDP_HAS_FRAGS` in `prog_flags` (`prog->aux->xdp_has_frags`).
+    pub xdp_has_frags: bool,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -408,6 +412,7 @@ impl BpfProg {
                 gpl_compatible,
                 created_by_uid: 0,
                 linux_prog_type: None,
+                xdp_has_frags: false,
             },
         )
     }
@@ -754,6 +759,7 @@ impl BpfProg {
             load_time_ns: narf_time::monotonic_ns(),
             created_by_uid: metadata.created_by_uid,
             linux_prog_type: metadata.linux_prog_type,
+            xdp_has_frags: metadata.xdp_has_frags,
             insns: req.insns,
             context: req.context,
             struct_ops,
@@ -892,6 +898,13 @@ impl BpfProg {
     #[must_use]
     pub const fn linux_prog_type(&self) -> Option<u32> {
         self.linux_prog_type
+    }
+
+    /// `prog->aux->xdp_has_frags`: the loader set `BPF_F_XDP_HAS_FRAGS`.
+    #[inline]
+    #[must_use]
+    pub const fn xdp_has_frags(&self) -> bool {
+        self.xdp_has_frags
     }
 
     /// The map named by this file descriptor, or `None`.

@@ -194,6 +194,9 @@ pub enum ClassifyError {
     /// An XDP hook is `Atomic`; a program verified for `Sleepable` cannot run
     /// here, and installing one anyway made the interface fail open.
     WrongContext,
+    /// The interface's driver refused the program change (`ndo_bpf`
+    /// `XDP_SETUP_PROG` returned this errno); the previous program stays.
+    Device(i32),
 }
 
 /// The capability kind an XDP attach/detach requires.
@@ -378,6 +381,138 @@ pub trait XdpProgram: Send + Sync + 'static {
     /// program that only rewrites bytes (or does nothing) returns `frame.len()`.
     /// `len` never exceeds `frame.len()`.
     fn run(&self, iface: &str, frame: &mut [u8]) -> (XdpAction, usize);
+    /// `prog->aux->xdp_has_frags`: the program was loaded as multi-buffer
+    /// capable (`BPF_F_XDP_HAS_FRAGS`). Linux's default — and this one —
+    /// is a single-buffer program.
+    fn xdp_has_frags(&self) -> bool {
+        false
+    }
+}
+
+// ── Native XDP devices (`ndo_bpf` / `ndo_xdp_xmit`) ─────────────────
+
+/// `XDP_XMIT_FLUSH`: the transmit is the last of a bulk (`xdp_do_flush`).
+pub const XDP_XMIT_FLUSH: u32 = 1;
+
+/// What `ndo_bpf(XDP_SETUP_PROG)` tells a driver about the program that is
+/// about to take effect (`struct bpf_prog` as drivers read it).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct XdpProgInfo {
+    /// `prog->aux->xdp_has_frags`.
+    pub has_frags: bool,
+}
+
+/// A driver that runs XDP itself (Linux: `ndo_bpf` and `ndo_xdp_xmit` in
+/// its `net_device_ops`). Registered per interface with
+/// [`register_xdp_device`]; its frames then reach the stack through the
+/// native receive entries only, so the stack never runs the program again.
+pub trait XdpDevice: Send + Sync {
+    /// `ndo_bpf(XDP_SETUP_PROG)`: `prog` is the program about to take
+    /// effect on the interface (`None`: detach). `Err(errno)` refuses the
+    /// change and the classifier keeps the previous program
+    /// (`dev_xdp_install` returns the driver's error). Called with no
+    /// classifier lock held; the driver serialises itself (Linux: rtnl).
+    fn xdp_setup(&self, prog: Option<XdpProgInfo>) -> Result<(), i32>;
+    /// `ndo_xdp_xmit(dev, n, frames, flags)`: transmit frames a program
+    /// redirected into this device; `flags` carries [`XDP_XMIT_FLUSH`].
+    /// Returns how many frames the driver took (the caller drops the rest),
+    /// or an errno for none. The default has no `ndo_xdp_xmit`
+    /// (`-EOPNOTSUPP`).
+    fn xdp_xmit(&self, frames: &[&[u8]], flags: u32) -> Result<u32, i32> {
+        let _ = (frames, flags);
+        Err(95)
+    }
+}
+
+type XdpDeviceSlot = (String, Arc<dyn XdpDevice>);
+static XDP_DEVICES: IrqSafeSpinLock<Vec<XdpDeviceSlot>> = IrqSafeSpinLock::new(Vec::new());
+
+fn xdp_device(iface: &str) -> Option<Arc<dyn XdpDevice>> {
+    XDP_DEVICES
+        .lock()
+        .iter()
+        .find(|(n, _)| n == iface)
+        .map(|(_, d)| d.clone())
+}
+
+/// The program attached to `iface`, as `ndo_bpf` describes it.
+pub fn xdp_prog_info(iface: &str) -> Option<XdpProgInfo> {
+    if !XDP_ANY.load(Ordering::Relaxed) {
+        return None;
+    }
+    XDP_PROGS
+        .lock()
+        .iter()
+        .find(|(n, _)| n == iface)
+        .map(|(_, p)| XdpProgInfo {
+            has_frags: p.xdp_has_frags(),
+        })
+}
+
+/// Register `iface`'s native XDP driver (Linux: a netdev whose ops have
+/// `ndo_bpf`), replacing an earlier one. A program already attached to the
+/// name is handed to it at once (`ndo_bpf(XDP_SETUP_PROG)`), and its
+/// result returned.
+pub fn register_xdp_device(iface: &str, dev: Arc<dyn XdpDevice>) -> Result<(), i32> {
+    {
+        let mut g = XDP_DEVICES.lock();
+        g.retain(|(n, _)| n != iface);
+        g.push((String::from(iface), dev.clone()));
+    }
+    match xdp_prog_info(iface) {
+        Some(info) => dev.xdp_setup(Some(info)),
+        None => Ok(()),
+    }
+}
+
+/// Forget `iface`'s native XDP driver (`unregister_netdevice` →
+/// `dev_xdp_uninstall`: an attached program is taken off it with
+/// `ndo_bpf(XDP_SETUP_PROG, NULL)` first). The program itself stays with
+/// its owner.
+pub fn unregister_xdp_device(iface: &str) {
+    let dev = {
+        let mut g = XDP_DEVICES.lock();
+        let dev = g.iter().find(|(n, _)| n == iface).map(|(_, d)| d.clone());
+        g.retain(|(n, _)| n != iface);
+        dev
+    };
+    if let Some(dev) = dev {
+        if xdp_prog_info(iface).is_some() {
+            let _ = dev.xdp_setup(None);
+        }
+    }
+}
+
+/// `VLAN_HLEN` + `ETH_HLEN`, `xdp_ok_fwd_dev`'s allowance over the MTU.
+const XDP_FWD_OVERHEAD: usize = 4 + 14;
+
+/// `xdp_do_redirect` + `xdp_do_flush` for a native-XDP driver's frame that
+/// a program redirected to interface `ifindex` (`bpf_redirect`). A target
+/// with a native XDP driver gets it through `ndo_xdp_xmit`
+/// (`__xdp_enqueue`: refused while the target is down, `-ENETDOWN`, or
+/// longer than its MTU + `ETH_HLEN` + `VLAN_HLEN`, `-EMSGSIZE`, or with no
+/// `ndo_xdp_xmit`, `-EOPNOTSUPP`); once queued the redirect has succeeded,
+/// and frames the driver did not take are dropped (`bq_xmit_all`) and
+/// counted as send failures. A target without a native driver gets the
+/// frame through its ordinary send hook (NARF: Linux refuses those).
+pub fn xdp_redirect(ifindex: u32, frame: &[u8]) -> Result<(), ()> {
+    let Some(target) = crate::iface::lookup_ifindex(ifindex) else {
+        return Err(());
+    };
+    let Some(dev) = xdp_device(&target.name) else {
+        return crate::iface::send_on_ifindex(ifindex, frame);
+    };
+    if !target.link_up || frame.len() > target.mtu as usize + XDP_FWD_OVERHEAD {
+        return Err(());
+    }
+    match dev.xdp_xmit(&[frame], XDP_XMIT_FLUSH) {
+        Err(95) => Err(()),
+        Ok(sent) if sent >= 1 => Ok(()),
+        _ => {
+            count_xdp_tx_drop();
+            Ok(())
+        }
+    }
 }
 
 /// What an [`XdpProgram`] decided.
@@ -503,6 +638,14 @@ pub fn install_xdp<M: CapType>(
 ) -> Result<(), ClassifyError> {
     require_attach_cap::<M>()?;
     cap.check_live().map_err(|_| ClassifyError::CapRevoked)?;
+    // `dev_xdp_install` → `ndo_bpf(XDP_SETUP_PROG)` before the program
+    // takes effect; the driver's error refuses it.
+    if let Some(dev) = xdp_device(&iface) {
+        let info = XdpProgInfo {
+            has_frags: prog.xdp_has_frags(),
+        };
+        dev.xdp_setup(Some(info)).map_err(ClassifyError::Device)?;
+    }
     let mut g = XDP_PROGS.lock();
     g.retain(|(n, _)| *n != iface);
     g.push((iface, prog));
@@ -521,6 +664,13 @@ pub fn xdp_attached(iface: &str) -> bool {
 pub fn remove_xdp<M: CapType>(cap: &Cap<M, Grant>, iface: &str) -> Result<bool, ClassifyError> {
     require_attach_cap::<M>()?;
     cap.check_live().map_err(|_| ClassifyError::CapRevoked)?;
+    // `ndo_bpf(XDP_SETUP_PROG, NULL)` for an attached program; a driver
+    // error keeps it recorded, as `dev_xdp_attach` does.
+    if xdp_prog_info(iface).is_some() {
+        if let Some(dev) = xdp_device(iface) {
+            dev.xdp_setup(None).map_err(ClassifyError::Device)?;
+        }
+    }
     let mut g = XDP_PROGS.lock();
     let before = g.len();
     g.retain(|(n, _)| n != iface);

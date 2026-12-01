@@ -100,6 +100,9 @@ pub enum LinkError {
     NoAtomicReplace,
     /// The hook refused for a reason with no more specific variant.
     Refused,
+    /// The interface's driver refused the XDP program with this errno
+    /// (`ndo_bpf` `XDP_SETUP_PROG`, returned as-is by `dev_xdp_attach`).
+    Driver(i32),
 }
 
 /// The capabilities a link needs for the whole of its life.
@@ -240,6 +243,7 @@ impl From<ClassifyError> for LinkError {
             ClassifyError::CapRevoked => LinkError::AuthorityRevoked,
             ClassifyError::WrongContext => LinkError::ContextMismatch,
             ClassifyError::AlreadyAttached => LinkError::Busy,
+            ClassifyError::Device(errno) => LinkError::Driver(errno),
             // `WrongCapKind` cannot arise from this module — every call site
             // passes a `Cap<BpfAttach, _>`, and the kind is part of that type.
             // It still needs an arm, and lumping it with the rest is right:

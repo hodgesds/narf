@@ -1852,6 +1852,16 @@ pub fn send_on_ifindex(ifindex: u32, frame: &[u8]) -> Result<(), ()> {
 /// name. Used by XDP `BPF_F_EXCLUDE_INGRESS` to skip the ingress iface in a
 /// broadcast fan-out.
 #[must_use]
+/// The interface whose ifindex is `ifindex`, in any namespace (as
+/// [`send_on_ifindex`] resolves a redirect target).
+pub fn lookup_ifindex(ifindex: u32) -> Option<NetIfaceSnapshot> {
+    let g = IFACES.lock();
+    g.as_ref()?
+        .iter()
+        .find(|e| e.ifindex == ifindex)
+        .map(snapshot)
+}
+
 pub fn ifindex_of(iface_name: &str) -> Option<u32> {
     if iface_name == "lo" {
         return Some(1);

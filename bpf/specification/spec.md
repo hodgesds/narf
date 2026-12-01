@@ -381,6 +381,12 @@ program's provenance. `BpfProg::load_time_ns()` and
 `BpfProg::created_by_uid()` expose the immutable values through
 `bpf_prog_info.load_time` and `created_by_uid`. Direct in-kernel loaders have
 no userspace credential and therefore use uid 0.
+`BPF_F_XDP_HAS_FRAGS` in `prog_flags` is kept as `LoadMetadata::xdp_has_frags`
+(`prog->aux->xdp_has_frags`, false for in-kernel loaders);
+`BpfProg::xdp_has_frags()` exposes it and an XDP attach hands it to the
+interface's native driver (`XdpProgram::xdp_has_frags`, net's `ndo_bpf`
+seam). A driver's refusal of the attach is `LinkError::Driver(errno)`,
+returned by `bpf(2)` as that errno.
 
 ### 3.11 Program verifier log
 

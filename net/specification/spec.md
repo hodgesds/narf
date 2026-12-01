@@ -331,7 +331,26 @@ reject it. Native RX dispatch runs XDP once and carries packet timestamps to
 AF_PACKET. A driver that runs the program itself (native XDP) asks
 `bypass::classifier::xdp_attached(iface)` where Linux tests `dev->xdp_prog`
 (ring layout, XDP receive path, per-queue XDP counters); it is lock-free while
-no program is attached anywhere. Packet timestamp requests remain bound to their sending socket and
+no program is attached anywhere. A native-XDP driver registers its
+`ndo_bpf` / `ndo_xdp_xmit` with
+`bypass::classifier::register_xdp_device(iface, Arc<dyn XdpDevice>) ->
+Result<(), i32>` (an attached program is replayed to it) and
+`unregister_xdp_device(iface)` (an attached program is taken off it first,
+`dev_xdp_uninstall`). `install_xdp` / `remove_xdp` call
+`XdpDevice::xdp_setup(Option<XdpProgInfo>)` (`dev_xdp_install` →
+`ndo_bpf(XDP_SETUP_PROG)`) before the change takes effect, with no
+classifier lock held; a driver errno comes back as
+`ClassifyError::Device(errno)` (`bpf(2)` returns it) and the previous
+program stays. `XdpProgInfo::has_frags` is `XdpProgram::xdp_has_frags()`
+(`prog->aux->xdp_has_frags`, default false; BPF programs take it from
+`BPF_F_XDP_HAS_FRAGS` in `prog_flags`). `classifier::xdp_redirect(ifindex,
+frame)` is a native driver's `xdp_do_redirect` + `xdp_do_flush` for a
+`bpf_redirect` target: a target with an `XdpDevice` gets
+`xdp_xmit(&[frame], XDP_XMIT_FLUSH)` (refused while down, past MTU +
+`ETH_HLEN` + `VLAN_HLEN`, or without `ndo_xdp_xmit`; frames the driver did
+not take count as XDP send drops); a target without one gets its ordinary
+send hook. The stack's own (generic XDP) redirect keeps the ordinary
+transmit, as Linux's `generic_xdp_tx` does. Packet timestamp requests remain bound to their sending socket and
 interface; completion/error reports wake its error queue.
 
 `Umem::frame_bytes` returns a CPU read guard that excludes DMA for its lifetime.

@@ -303,6 +303,7 @@ fn errno(e: LinkError) -> i64 {
         LinkError::ProgMismatch => -EINVAL,
         LinkError::NoAtomicReplace => -ENOTSUP,
         LinkError::Refused => -EINVAL,
+        LinkError::Driver(errno) => -i64::from(errno),
     }
 }
 
