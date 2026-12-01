@@ -3831,7 +3831,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             match f[frame::MGMT_HDR_LEN + 1] {
                 frame::WLAN_ACTION_ADDBA_REQ => {
                     if let Some(r) = frame::parse_addba_req(&f) {
-                        self.start_rx_ba_session(&r).await;
+                        self.start_rx_ba_session(&r, &f).await;
                     }
                 }
                 frame::WLAN_ACTION_DELBA => {
@@ -3852,40 +3852,36 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
     }
 
-    /// `__ieee80211_start_rx_ba_session(sta, …, tx = true)` for an ADDBA
-    /// Request, with ath11k's `SUPPORTS_REORDERING_BUFFER` (no mac80211
-    /// reorder buffer, so no session timer; the driver does the
-    /// reordering in the REO) and an HT / VHT AP (`max_buf_size =
-    /// IEEE80211_MAX_AMPDU_BUF_HT`; `max_rx_aggregation_subframes =
-    /// IEEE80211_MAX_AMPDU_BUF_HE`), then `ieee80211_send_addba_resp`.
-    async fn start_rx_ba_session(&mut self, r: &frame::AddbaReq) {
+    /// `__ieee80211_start_rx_ba_session(sta, …, tx = true)`
+    /// (net/mac80211/agg-rx.c:270-480) for an ADDBA Request `f`, with
+    /// ath11k's `SUPPORTS_REORDERING_BUFFER` (no mac80211 reorder buffer,
+    /// so no session timer; the driver does the reordering in the REO) and
+    /// `max_rx_aggregation_subframes = IEEE80211_MAX_AMPDU_BUF_HE` (ath11k
+    /// mac.c), then `ieee80211_send_addba_resp`. The admission rules are
+    /// [`rx_ba_admit`]; an HE AP's response carries the ADDBA Extension
+    /// element built from the request's ([`addba_resp_ext`]).
+    async fn start_rx_ba_session(&mut self, r: &frame::AddbaReq, f: &[u8]) {
         let Some(l) = self.link.as_ref() else {
             return;
         };
-        let (addr, bssid, ht) = (l.bss.bssid, l.bss.bssid, l.sta.ht_cap.ht_supported);
+        let (addr, bssid) = (l.bss.bssid, l.bss.bssid);
+        let ht = l.sta.ht_cap.ht_supported;
+        // sta->sta.deflink.he_cap.has_he
+        let he = l.he.as_ref().is_some_and(|h| h.cap.has_he);
         let tid = r.tid;
+        // ieee80211_retrieve_addba_ext_data (HE only; the 1k buffer-size
+        // extension is EHT / MLO, which ath11k does not do).
+        let req_ext = if he { addba_req_ext_data(f) } else { 0 };
         let mut buf_size = r.buf_size;
         let mut status = frame::WLAN_STATUS_REQUEST_DECLINED;
         'end: {
-            // IEEE80211_FIRST_TSPEC_TSID
-            if tid >= 8 {
-                break 'end;
-            }
-            // "erroneously requests BA session on tid %d w/o HT"
-            if !ht {
-                break 'end;
-            }
-            // IEEE80211_MAX_AMPDU_BUF_HT; delayed BA needs S1G here.
-            if r.policy != 1 || buf_size > 0x40 {
-                status = frame::WLAN_STATUS_INVALID_QOS_PARAM;
-                break 'end;
-            }
-            if buf_size == 0 {
-                buf_size = 0x40;
-            }
-            // sta->sta.max_rx_aggregation_subframes (0x100) never clamps
-            // below 0x40.
-            buf_size = buf_size.min(0x100);
+            buf_size = match rx_ba_admit(tid, r.policy, buf_size, ht, he) {
+                Ok(b) => b,
+                Err(e) => {
+                    status = e;
+                    break 'end;
+                }
+            };
             let l = self.link.as_ref().unwrap();
             if l.ba_rx_valid & (1 << tid) != 0 {
                 if l.ba_rx_token[tid as usize] == r.dialog_token {
@@ -3921,7 +3917,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             }
         }
         let own = self.caps.mac_addr;
-        let f = frame::build_addba_resp(
+        let mut f = frame::build_addba_resp(
             &own,
             &addr,
             &bssid,
@@ -3932,6 +3928,9 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             buf_size,
             r.timeout,
         );
+        if he {
+            f.extend_from_slice(&addba_resp_ext(req_ext, buf_size));
+        }
         self.tx_mgmt_nowait(&f).await;
     }
 
@@ -11971,6 +11970,99 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 .report("peer delete (no response)");
         }
     }
+}
+
+/// `IEEE80211_MAX_AMPDU_BUF_HT` / `IEEE80211_MAX_AMPDU_BUF_HE`.
+const MAX_AMPDU_BUF_HT: u16 = 0x40;
+const MAX_AMPDU_BUF_HE: u16 = 0x100;
+
+/// The admission half of `__ieee80211_start_rx_ba_session`
+/// (net/mac80211/agg-rx.c:295-352) for an ath11k station: `Ok(buf_size)`
+/// for the session, or `Err(status)` for the ADDBA Response. A TID ≥
+/// `IEEE80211_FIRST_TSPEC_TSID` or a peer with neither HT nor HE (no S1G
+/// here) is `REQUEST_DECLINED`; `max_buf_size` is
+/// `IEEE80211_MAX_AMPDU_BUF_HE` for an HE peer, else `_HT` (EHT / MLO is
+/// not ath11k's); a policy other than immediate (delayed BA needs an S1G
+/// capability) or a window above `max_buf_size` is `INVALID_QOS_PARAM`;
+/// window 0 means `max_buf_size`; `sta->sta.max_rx_aggregation_subframes`
+/// (ath11k: `IEEE80211_MAX_AMPDU_BUF_HE`) bounds the rest.
+pub(super) fn rx_ba_admit(
+    tid: u16,
+    policy: u16,
+    buf_size: u16,
+    ht: bool,
+    he: bool,
+) -> Result<u16, u16> {
+    // IEEE80211_FIRST_TSPEC_TSID
+    if tid >= 8 {
+        return Err(frame::WLAN_STATUS_REQUEST_DECLINED);
+    }
+    // "erroneously requests BA session on tid %d w/o HT"
+    if !ht && !he {
+        return Err(frame::WLAN_STATUS_REQUEST_DECLINED);
+    }
+    let max_buf_size = if he {
+        MAX_AMPDU_BUF_HE
+    } else {
+        MAX_AMPDU_BUF_HT
+    };
+    if policy != 1 || buf_size > max_buf_size {
+        return Err(frame::WLAN_STATUS_INVALID_QOS_PARAM);
+    }
+    let buf_size = if buf_size == 0 {
+        max_buf_size
+    } else {
+        buf_size
+    };
+    Ok(buf_size.min(MAX_AMPDU_BUF_HE))
+}
+
+/// `WLAN_EID_ADDBA_EXT` and its `IEEE80211_ADDBA_EXT_*` bits.
+const WLAN_EID_ADDBA_EXT: u8 = 159;
+const ADDBA_EXT_NO_FRAG: u8 = 1 << 0;
+const ADDBA_EXT_BUF_SIZE_SHIFT: u16 = 10;
+const ADDBA_EXT_BUF_SIZE_MASK: u8 = 0b111 << 5;
+
+/// `ieee80211_retrieve_addba_ext_data` (agg-rx.c:196-230) for an HE peer:
+/// the ADDBA Extension element's octet from the request's elements, or 0
+/// when there is none or the elements do not parse (an element running
+/// past the frame, or an ADDBA Extension shorter than its one octet:
+/// `ieee802_11_parse_elems`' `parse_error`). The last element wins.
+pub(super) fn addba_req_ext_data(f: &[u8]) -> u8 {
+    let start = frame::IEEE80211_MIN_ACTION_SIZE + frame::ADDBA_REQ_LEN;
+    let Some(mut ies) = f.get(start..).filter(|ies| !ies.is_empty()) else {
+        return 0;
+    };
+    let mut data = None;
+    while !ies.is_empty() {
+        let Some(&[id, len]) = ies.get(..2) else {
+            return 0;
+        };
+        let Some(body) = ies.get(2..2 + len as usize) else {
+            return 0;
+        };
+        if id == WLAN_EID_ADDBA_EXT {
+            match body.first() {
+                Some(&d) => data = Some(d),
+                None => return 0,
+            }
+        }
+        ies = &ies[2 + len as usize..];
+    }
+    data.unwrap_or(0)
+}
+
+/// `ieee80211_add_addbaext` (agg-rx.c:175-194): the ADDBA Extension
+/// element an HE peer's ADDBA Response carries — No-Fragmentation,
+/// masked by the request's octet when it sent a non-zero one, and the
+/// window's 1k extension bits.
+pub(super) fn addba_resp_ext(req_ext_data: u8, buf_size: u16) -> [u8; 3] {
+    let mut data = ADDBA_EXT_NO_FRAG;
+    if req_ext_data != 0 {
+        data &= req_ext_data;
+    }
+    data |= (((buf_size >> ADDBA_EXT_BUF_SIZE_SHIFT) as u8) << 5) & ADDBA_EXT_BUF_SIZE_MASK;
+    [WLAN_EID_ADDBA_EXT, 1, data]
 }
 
 /// `channel_number → MHz` for `narf_wireless` channel numbers

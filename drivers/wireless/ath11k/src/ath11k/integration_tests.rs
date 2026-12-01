@@ -5804,6 +5804,181 @@ fn smoke_ath11k_int_he_connect() -> TestResult {
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_he_connect);
 
+/// RX Block Ack with an HE AP (`__ieee80211_start_rx_ba_session`,
+/// net/mac80211/agg-rx.c:295-352, and `ieee80211_send_addba_resp` /
+/// `ieee80211_add_addbaext`, agg-rx.c:175-268): `max_buf_size` is
+/// `IEEE80211_MAX_AMPDU_BUF_HE` (256), so a 256-MPDU window is accepted
+/// and programmed, 257 is `INVALID_QOS_PARAM`, window 0 means 256; every
+/// response to an HE peer carries the ADDBA Extension element (159, 1,
+/// No-Fragmentation masked by a non-zero request octet).
+fn smoke_ath11k_int_rx_ba_session_he() -> TestResult {
+    use super::mac_tests::mgmt_rx_event;
+    check(|| {
+        let mut b = beacon_sec(&BSSID, SSID, 6, None);
+        b.extend_from_slice(&AP_HE_CAP);
+        b.extend_from_slice(&AP_HE_OPER);
+        let mut extra = AP_HE_CAP.to_vec();
+        extra.extend_from_slice(&AP_HE_OPER);
+        let cfg = FwCfg {
+            beacons: vec![(6, 50, b)],
+            assoc_extra: extra,
+            ..FwCfg::default()
+        };
+        let u = up_caps(cfg, |c| {
+            he_band_cap(&mut c.pdev.band_2g);
+            c.pdev.band_2g.ht_cap_info = 0x185F;
+            c.pdev.tx_chain_mask = 3;
+            c.pdev.rx_chain_mask = 3;
+            c.pdev.tx_chain_mask_shift = 0;
+        })?;
+        scan6(&u)?;
+        let req = AssociateRequest {
+            bssid: BSSID,
+            ssid: SSID.to_vec(),
+            frequency_mhz: 2437,
+            channel: 6,
+            security: SecurityConfig::Open,
+            ie: Vec::new(),
+        };
+        let (r, err, _, _) = latched(|| run!(u.netdev.associate(req)));
+        ensure!(r.is_ok() && err == 0, "HE associate");
+        ensure!(
+            run!(u.netdev.mac.lock())
+                .link()
+                .is_some_and(|l| l.he.as_ref().is_some_and(|h| h.cap.has_he)),
+            "HE association"
+        );
+        let rx = |f: Vec<u8>| {
+            u.dev
+                .st
+                .borrow_mut()
+                .world
+                .events
+                .push_back(mgmt_rx_event(6, 60, 2437, 0, &f));
+            pump(&u, 3);
+        };
+        // The last ADDBA Response sent, and the golden for it (its own
+        // sequence control) with the HE ADDBA Extension appended.
+        let last_resp = || -> Result<Vec<u8>, &'static str> {
+            u.dev
+                .st
+                .borrow()
+                .world
+                .mgmt
+                .iter()
+                .rev()
+                .find(|f| f.len() > 25 && f[0] == 0xd0 && f[24] == 3 && f[25] == 1)
+                .cloned()
+                .ok_or("ADDBA Response")
+        };
+        let golden = |resp: &[u8], token, status, tid, buf, ext: u8| {
+            let seq = u16::from_le_bytes([resp[22], resp[23]]);
+            let mut g = addba_resp_golden(seq, token, status, tid, buf, 0);
+            g.extend_from_slice(&[159, 1, ext]);
+            g
+        };
+        let w0 = u.dev.st.borrow().wmi.len();
+        rx(addba_req(1, 1, 0, 256, 0, 0x10));
+        let resp = last_resp()?;
+        ensure!(
+            resp == golden(&resp, 1, 0, 0, 256, 1),
+            "window 256 accepted; ADDBA Extension No-Fragmentation"
+        );
+        let pa0 = {
+            let g = run!(u.shared.lock());
+            let t = &g.dp.peer_rx.peer(0, &BSSID).ok_or("AP rx peer")?.rx_tid[0];
+            ensure!(t.ba_win_sz == 256, "TID 0 REO queue at window 256");
+            t.paddr
+        };
+        let want = wmi::peer_rx_reorder_queue_setup_cmd(0, &BSSID, pa0, 0, 1, 256);
+        ensure!(
+            u.dev.st.borrow().wmi[w0..]
+                .iter()
+                .any(|c| c.cmd_id == wmi::WMI_PEER_REORDER_QUEUE_SETUP_CMDID && *c == want),
+            "REORDER_QUEUE_SETUP tid 0 window 256"
+        );
+        rx(addba_req(2, 1, 1, 257, 0, 0));
+        let resp = last_resp()?;
+        ensure!(
+            resp == golden(&resp, 2, 38, 1, 257, 1),
+            "window 257: INVALID_QOS_PARAM (window echoed)"
+        );
+        rx(addba_req(3, 1, 2, 0, 0, 0));
+        let resp = last_resp()?;
+        ensure!(resp == golden(&resp, 3, 0, 2, 256, 1), "window 0 → 256");
+        // A request ADDBA Extension octet without No-Fragmentation masks
+        // it out of the response.
+        let mut f = addba_req(4, 1, 3, 64, 0, 0);
+        f.extend_from_slice(&[159, 1, 0x02]);
+        rx(f);
+        let resp = last_resp()?;
+        ensure!(
+            resp == golden(&resp, 4, 0, 3, 64, 0),
+            "request extension 0x02 → response extension 0"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_rx_ba_session_he);
+
+/// `__ieee80211_start_rx_ba_session`'s admission (agg-rx.c:295-352) and
+/// the ADDBA Extension helpers, against values worked out from the Linux
+/// code: HE without HT (a 6 GHz AP) is admitted with the HE limit; neither
+/// is declined; HT alone keeps 64.
+fn smoke_ath11k_int_rx_ba_admit_table() -> TestResult {
+    use super::mac::{addba_req_ext_data, addba_resp_ext, rx_ba_admit};
+    const DECLINED: u16 = 37;
+    const INVALID_QOS: u16 = 38;
+    // (tid, policy, buf, ht, he) → result.
+    let cases: [((u16, u16, u16, bool, bool), Result<u16, u16>); 11] = [
+        ((0, 1, 64, true, false), Ok(64)),
+        ((0, 1, 65, true, false), Err(INVALID_QOS)),
+        ((0, 1, 0, true, false), Ok(64)),
+        ((0, 1, 256, true, true), Ok(256)),
+        ((0, 1, 256, false, true), Ok(256)),
+        ((0, 1, 0, false, true), Ok(256)),
+        ((0, 1, 257, false, true), Err(INVALID_QOS)),
+        ((0, 0, 64, false, true), Err(INVALID_QOS)),
+        ((0, 1, 64, false, false), Err(DECLINED)),
+        ((8, 1, 64, true, true), Err(DECLINED)),
+        ((7, 1, 32, true, true), Ok(32)),
+    ];
+    for ((tid, policy, buf, ht, he), want) in cases {
+        if rx_ba_admit(tid, policy, buf, ht, he) != want {
+            return TestResult::Fail("rx_ba_admit table");
+        }
+    }
+    let base = addba_req(1, 1, 0, 64, 0, 0);
+    let with = |ies: &[u8]| {
+        let mut f = base.clone();
+        f.extend_from_slice(ies);
+        f
+    };
+    if addba_req_ext_data(&base) != 0
+        || addba_req_ext_data(&with(&[159, 1, 0x07])) != 0x07
+        // Another element first, then the extension.
+        || addba_req_ext_data(&with(&[221, 2, 0, 0, 159, 1, 0x03])) != 0x03
+        // Empty ADDBA Extension / truncated element: parse_error → 0.
+        || addba_req_ext_data(&with(&[159, 0])) != 0
+        || addba_req_ext_data(&with(&[159, 1, 0x01, 7])) != 0
+    {
+        return TestResult::Fail("ieee80211_retrieve_addba_ext_data");
+    }
+    if addba_resp_ext(0, 256) != [159, 1, 0x01]
+        || addba_resp_ext(0x02, 64) != [159, 1, 0x00]
+        || addba_resp_ext(0x03, 64) != [159, 1, 0x01]
+        // 1k buffer-size bits (EHT windows; never reached on ath11k).
+        || addba_resp_ext(0, 1024) != [159, 1, 0x21]
+    {
+        return TestResult::Fail("ieee80211_add_addbaext");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_rx_ba_admit_table
+);
+
 // ── PTK rekey ─────────────────────────────────────────────────────
 
 /// The authenticator's message 1/4 (ver 2: Pairwise | Ack) with `rc` /

@@ -1052,16 +1052,20 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   interface work): BACK frames from our AP to us with the action's fixed
   fields present. ADDBA Request → `__ieee80211_start_rx_ba_session` with
   ath11k's `SUPPORTS_REORDERING_BUFFER` (no mac80211 reorder buffer and so
-  no session timer: the timeout is only echoed) and no HE: TID ≥ 8 or a
-  non-HT AP → 37 (`REQUEST_DECLINED`); policy ≠ 1 or window > 64 → 38
-  (`INVALID_QOS_PARAM`); window 0 → 64; the same dialog token on a valid
+  no session timer: the timeout is only echoed) and
+  `max_rx_aggregation_subframes = IEEE80211_MAX_AMPDU_BUF_HE`
+  (`mac::rx_ba_admit`): TID ≥ 8 or an AP with neither HT nor HE → 37
+  (`REQUEST_DECLINED`); `max_buf_size` = 256 for an HE AP (HE without HT,
+  i.e. 6 GHz, is admitted), else 64; policy ≠ 1 or window > `max_buf_size`
+  → 38 (`INVALID_QOS_PARAM`); window 0 → `max_buf_size`; the same dialog token on a valid
   session → 37 (the timeout compare needs a `tid_rx`); a new token stops
   the old session first; else `DataPort::ampdu_rx_start` =
   `ath11k_dp_rx_ampdu_start` (`ath11k_peer_rx_tid_setup`: REO UPDATE with
   window + SSN, `WMI_PEER_REORDER_QUEUE_SETUP`, `pn_type` WPA once the PTK
   is in) → 0. The ADDBA Response (`ieee80211_send_addba_resp`: A-MSDU
-  bit set, policy 1, no ADDBA Extension) goes out on WMI without a TX
-  status wait. DELBA from the originator → `__ieee80211_stop_rx_ba_session`
+  bit set, policy 1; to an HE AP with the ADDBA Extension element of
+  `ieee80211_add_addbaext`: No-Fragmentation, masked by the request's
+  non-zero extension octet) goes out on WMI without a TX status wait. DELBA from the originator → `__ieee80211_stop_rx_ba_session`
   → `ampdu_rx_stop` = `ath11k_dp_rx_ampdu_stop` (window 1; Linux's TID 0
   REO-update quirk kept), no answer; a DELBA for a TX session finds none
   (TX aggregation is the firmware's: `-EOPNOTSUPP`), ADDBA Responses are
