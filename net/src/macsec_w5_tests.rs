@@ -365,3 +365,81 @@ fn smoke_macsec_rx_keeps_queue_resets_csum() -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/macsec", smoke_macsec_rx_keeps_queue_resets_csum);
+
+/// An offload whose device marks the frames it decrypted
+/// (`ops->rx_uses_md_dst`).
+#[derive(Debug)]
+struct MdDst;
+impl MacsecOffload for MdDst {
+    fn dev_open(&self, _: &MacsecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn dev_stop(&self, _: &MacsecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn add_secy(&self, _: &MacsecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn del_secy(&self, _: &MacsecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn add_rxsc(&self, _: &MacsecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn del_rxsc(&self, _: &MacsecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn rx_uses_md_dst(&self) -> bool {
+        true
+    }
+}
+
+/// `handle_not_macsec` with `rx_uses_md_dst`: a frame without a
+/// `METADATA_MACSEC` dst is not diverted, even to the SecY's own address;
+/// one whose dst names no RX SC of the SecY neither; one whose dst names
+/// its RX SC goes to the MACsec device (`RX_HANDLER_ANOTHER`).
+fn smoke_macsec_metadata_dst_diverts() -> TestResult {
+    use crate::iface::RxHandlerResult::{Consumed, Pass};
+    let lower = Lower::new(0x5E54, [2, 0x5e, 5, 0, 0, 5], CTAG_FILTER, CTAG_FILTER);
+    set_macsec_offload(&lower.name, Arc::new(MdDst));
+    let r = (|| {
+        let d = newlink(&lower, offload(OffloadKind::Mac)).map_err(|_| "newlink")?;
+        let r = (|| {
+            let peer = make_sci([2, 0x5e, 5, 0, 0, 9], 1);
+            dev::macsec_add_rxsc(&d, peer, None).map_err(|_| "rxsc")?;
+            dev::dev_change_up(&d, true).map_err(|_| "open")?;
+            crate::iface::netdev_rx_handler_register(&d.name, probe).map_err(|_| "probe")?;
+            PROBE.lock().clear();
+            let mac = crate::iface::lookup(&d.name).ok_or("dev")?.mac;
+            let mut plain = Vec::from(mac);
+            plain.extend_from_slice(&[2, 0x5e, 5, 0, 0, 9]);
+            plain.extend_from_slice(&0x88b5u16.to_be_bytes());
+            plain.extend_from_slice(&[0x5a; 50]);
+            let snap = crate::iface::lookup(&lower.name).ok_or("lower")?;
+            let meta = crate::RxMeta::default();
+            let rx = |f: &[u8]| {
+                let mut f = f.to_vec();
+                dev::macsec_handle_frame(&snap, &mut f, &meta, Some(1))
+            };
+            let unmarked = rx(&plain);
+            let other = netif_receive_with_md_dst(make_sci([2, 0, 0, 0, 0, 1], 1), || rx(&plain));
+            let none_yet = PROBE.lock().is_empty();
+            let marked = netif_receive_with_md_dst(peer, || rx(&plain));
+            let after = super::rx_md_dst();
+            crate::iface::netdev_rx_handler_unregister(&d.name);
+            let seen = PROBE.lock().clone();
+            if unmarked != Pass(None) || other != Pass(None) || !none_yet {
+                return Err("a frame without the SecY's metadata dst was diverted");
+            }
+            if marked != Consumed || seen.len() != 1 || seen[0].0 != Some(1) || after.is_some() {
+                return Err("a frame with the SecY's metadata dst was not diverted");
+            }
+            Ok(())
+        })();
+        dev::macsec_dellink(&d);
+        r
+    })();
+    drop(lower);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/macsec", smoke_macsec_metadata_dst_diverts);

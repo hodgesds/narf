@@ -362,7 +362,10 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   `add/upd/del_txsa` and `get_dev/tx_sc/tx_sa/rx_sc/rx_sa_stats` (filling
   the zeroed `&mut *Stats` they are handed and returning `Result<()>`;
   partial stats alongside an error are allowed; the core drops the
-  error), plus `rx_uses_md_dst` (default false), each taking a
+  error), plus `rx_uses_md_dst` (default false; a driver that sets it
+  marks each frame it decrypted with `macsec::netif_receive_with_md_dst(sci,
+  || receive)`, the `METADATA_MACSEC` dst, and only marked frames are
+  diverted, to the SecY with that RX SC), each taking a
   `MacsecContext { iface, offload, secy, rx_sc, sa: SaContext {
   update_pn, assoc_num, key, rx_sa, tx_sa }, live }`. Every op defaults to
   -EOPNOTSUPP (Linux treats a *missing* op as success). Ops run under the

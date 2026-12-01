@@ -646,12 +646,44 @@ pub trait MacsecOffload: core::fmt::Debug + Send + Sync {
     fn get_rx_sa_stats(&self, _: &MacsecContext<'_>, _: &mut RxSaStats) -> Result<()> {
         Err(95)
     }
-    /// `ops->rx_uses_md_dst`: the device marks decrypted frames with the
-    /// SCI they matched. NARF's receive metadata has no MACsec field, so
-    /// an offload that needs it never sees its frames diverted.
+    /// `ops->rx_uses_md_dst`: the device marks the frames it decrypted
+    /// with the SCI they matched ([`netif_receive_with_md_dst`]); the MACsec
+    /// core then diverts only marked frames, to the SecY with that RX SC.
     fn rx_uses_md_dst(&self) -> bool {
         false
     }
+}
+
+/// The `METADATA_MACSEC` dst (`md_dst->u.macsec_info.sci`) of the frame
+/// this CPU's driver is delivering now, 0 for none (an SCI is never 0).
+static RX_MD_DST: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];
+
+fn md_dst_slot() -> &'static AtomicU64 {
+    &RX_MD_DST[narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
+}
+
+/// `skb_dst_set(skb, &md_dst->dst)` with a `METADATA_MACSEC` dst on the
+/// frame a driver hands the stack in `receive` (its receive call for that
+/// one frame): the SCI of the RX SC the hardware decrypted it for, which
+/// `handle_not_macsec` reads (`skb_metadata_dst`). A driver whose
+/// [`MacsecOffload::rx_uses_md_dst`] is true marks every frame it
+/// decrypted this way.
+/// LINUX-GAP: the mark rides beside the frame on the receiving CPU for the
+/// synchronous call, so a frame RPS steers to another CPU's backlog loses
+/// it.
+pub fn netif_receive_with_md_dst<R>(sci: Sci, receive: impl FnOnce() -> R) -> R {
+    let slot = md_dst_slot();
+    let prev = slot.swap(sci, Ordering::AcqRel);
+    let r = receive();
+    md_dst_slot().store(prev, Ordering::Release);
+    r
+}
+
+/// `skb_metadata_dst(skb)` of type `METADATA_MACSEC` for the frame being
+/// received on this CPU.
+pub(crate) fn rx_md_dst() -> Option<Sci> {
+    Some(md_dst_slot().load(Ordering::Acquire)).filter(|s| *s != 0)
 }
 
 type Registry = Vec<(String, Arc<dyn MacsecOffload>)>;

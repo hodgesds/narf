@@ -26,8 +26,10 @@
 //!   an offload decrypted without GRO (`__netif_rx`, `RX_HANDLER_ANOTHER`).
 //! * The device is an upper device of the lower one
 //!   ([`crate::netdev_adj::netdev_upper_dev_link`]).
-//! * Linux-only pieces with no NARF counterpart: the
-//!   `METADATA_MACSEC` dst (no driver here sets `rx_uses_md_dst`), the PHY
+//! * The `METADATA_MACSEC` dst a driver puts on a frame it decrypted
+//!   ([`super::netif_receive_with_md_dst`]) steers it in `handle_not_macsec`.
+//! * Linux-only pieces with no NARF counterpart: the transmit side of the
+//!   `METADATA_MACSEC` dst (no driver here reads it), the PHY
 //!   offload (`phydev->macsec_ops`; `offload phy` is -EOPNOTSUPP as for a
 //!   PHY without ops) and the cross-namespace checks (devices live in the
 //!   initial namespace).
@@ -2553,14 +2555,26 @@ fn handle_not_macsec(
     use crate::iface::RxHandlerResult::{Consumed, Pass};
     let mut dst = [0u8; 6];
     dst.copy_from_slice(&frame[..ETH_ALEN]);
+    // `skb_metadata_dst(skb)`, `md_dst->type == METADATA_MACSEC`.
+    let md_dst = super::rx_md_dst();
     for d in secys {
         if d.is_offloaded() && d.running() {
             let Some(ops) = macsec_get_ops(d) else {
                 continue;
             };
-            // No NARF driver attaches METADATA_MACSEC.
-            if ops.rx_uses_md_dst() {
+            if ops.rx_uses_md_dst() && md_dst.is_none() {
                 continue;
+            }
+            if let Some(sci) = md_dst {
+                // "device indicated macsec offload occurred": to the SecY
+                // with an RX SC for that SCI (`find_rx_sc`), as
+                // RX_HANDLER_ANOTHER (`eth_skb_pkt_type` on the MACsec
+                // device).
+                if d.secy.lock().rx_sc(sci).is_none() {
+                    continue;
+                }
+                let _ = deliver_on(d, frame, meta, queue, Deliver::NetifRx);
+                return Consumed;
             }
             let mac = d.rx_mode.lock().mac;
             let promisc = crate::iface::lookup_ifindex(d.ifindex).is_some_and(|s| s.promisc);
