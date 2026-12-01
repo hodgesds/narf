@@ -1389,6 +1389,8 @@ fn smoke_ath11k_wmi_install_key_golden() -> TestResult {
         key_txmic_len: 0,
         key_rxmic_len: 0,
         key_rsc_counter: 0x0000_0001_0000_0002,
+        // Ignored: key_data is present.
+        null_key_len: 32,
     };
     let mut want = vec![
         0x0060_0064, // VDEV_INSTALL_KEY_CMD, 104 - 4
@@ -1428,6 +1430,36 @@ fn smoke_ath11k_wmi_install_key_golden() -> TestResult {
     ensure!(
         c.buf[104..116] == le(&[0x0011_0008, 0x0403_0201, 0x0000_0005])[..],
         "WEP key padded"
+    );
+    // ath11k_install_key(DISABLE_KEY) (mac.c:4364-4384): key_cipher NONE,
+    // key_len = key->keylen, key_data = NULL → ath11k_wmi_vdev_install_key
+    // (wmi.c:1834-1870) sends key_len and an ARRAY_BYTE of
+    // roundup(key_len, 4) bytes that memcpy never touched (zero).
+    let mut d = w.clone();
+    d.key_cipher = cipher::NONE;
+    d.key_data = Vec::new();
+    d.key_rsc_counter = 0;
+    // 16 = CCMP-128 / GCMP-128, 32 = CCMP-256 / GCMP-256 (key->keylen).
+    for keylen in [16usize, 32] {
+        d.null_key_len = keylen as u32;
+        let c = vdev_install_key_cmd(&d);
+        ensure!(c.buf.len() == 104 + 4 + keylen, "delete command length");
+        ensure!(c.buf[24..28] == le(&[cipher::NONE])[..], "cipher NONE");
+        ensure!(c.buf[84..88] == le(&[keylen as u32])[..], "key_len kept");
+        ensure!(
+            c.buf[104..108] == le(&[0x0011_0000 | keylen as u32])[..],
+            "ARRAY_BYTE of the key length"
+        );
+        ensure!(c.buf[108..].iter().all(|&b| b == 0), "zeroed key bytes");
+    }
+    // No length at all (the pre-fix NARF form) stays an empty array.
+    d.null_key_len = 0;
+    let c = vdev_install_key_cmd(&d);
+    ensure!(
+        c.buf.len() == 108
+            && c.buf[84..88] == le(&[0])[..]
+            && c.buf[104..108] == le(&[0x0011_0000])[..],
+        "empty NULL key"
     );
     TestResult::Pass
 }

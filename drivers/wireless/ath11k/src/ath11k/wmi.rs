@@ -2485,6 +2485,13 @@ pub struct VdevInstallKeyArg {
     pub key_txmic_len: u32,
     pub key_rxmic_len: u32,
     pub key_rsc_counter: u64,
+    /// `key_len` when `key_data` is NULL. `ath11k_install_key(DISABLE_KEY)`
+    /// (ath11k mac.c:4364-4384) keeps `arg.key_len = key->keylen` and sets
+    /// `key_data = NULL`, so the command still carries the deleted key's
+    /// length and an `ARRAY_BYTE` of its 4-aligned size that stays zeroed
+    /// (`ath11k_wmi_vdev_install_key`, wmi.c:1834-1870). Ignored when
+    /// `key_data` is present.
+    pub null_key_len: u32,
 }
 
 /// `ath11k_wmi_vdev_install_key` → `WMI_VDEV_INSTALL_KEY_CMDID`: install
@@ -2496,7 +2503,12 @@ pub struct VdevInstallKeyArg {
 /// zero-fills them. All station ciphers (CCMP/GCMP-128/256, TKIP)
 /// have 4-aligned keys, where the output is identical.
 pub fn vdev_install_key_cmd(a: &VdevInstallKeyArg) -> WmiCmd {
-    let aligned = roundup4(a.key_data.len());
+    let key_len = if a.key_data.is_empty() {
+        a.null_key_len as usize
+    } else {
+        a.key_data.len()
+    };
+    let aligned = roundup4(key_len);
     let len = WMI_VDEV_INSTALL_KEY_CMD_SIZE + TLV_HDR_SIZE + aligned;
     let mut w = W::new(len);
     w.tlv(
@@ -2515,13 +2527,15 @@ pub fn vdev_install_key_cmd(a: &VdevInstallKeyArg) -> WmiCmd {
     w.zeros(8); // key_tsc_counter
     w.zeros(16); // wpi_key_rsc_counter
     w.zeros(16); // wpi_key_tsc_counter
-    w.u32(a.key_data.len() as u32);
+    w.u32(key_len as u32);
     w.u32(a.key_txmic_len);
     w.u32(a.key_rxmic_len);
     w.u32(0); // is_group_key_id_valid
     w.u32(0); // group_key_id
     debug_assert_eq!(w.b.len(), WMI_VDEV_INSTALL_KEY_CMD_SIZE);
     w.tlv(WMI_TAG_ARRAY_BYTE, aligned);
+    // A NULL key leaves the array as ath11k_wmi_alloc_skb zeroed it;
+    // `finish` zero-fills to the Linux length.
     w.bytes(&a.key_data);
     w.finish(WMI_VDEV_INSTALL_KEY_CMDID, len)
 }
