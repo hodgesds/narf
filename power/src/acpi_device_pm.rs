@@ -32,9 +32,10 @@
 //! namespace device's references counted, so it acts only after
 //! [`AcpiPm::acpi_bus_scan`] scanned the whole namespace (Linux's
 //! `acpi_scan_init`, which NARF's on-demand scan does not run at boot), and
-//! then also from [`acpi_pm_end`]. Not modelled: `_IRC` / `_DSC`, PM QoS
-//! `NO_POWER_OFF`, wake IRQs (`dev->power.wakeirq`), and the
-//! `dmi_leave_unused_power_resources_on` quirk table (no DMI matching). The ACPI device's own
+//! then also from [`acpi_pm_end`]. PM QoS `NO_POWER_OFF` and the device's
+//! wake IRQ come in through [`AcpiPm::acpi_pm_device_sleep_state_qos`]. Not
+//! modelled: `_IRC` / `_DSC` and the `dmi_leave_unused_power_resources_on`
+//! quirk table (no DMI matching). The ACPI device's own
 //! `device_may_wakeup(&adev->dev)` is false (no ACPI-device sysfs), so
 //! [`AcpiPm::acpi_enable_wakeup_devices`] only sets the wake masks of devices
 //! whose wakeup power a driver prepared, as Linux does for PCI companions.
@@ -1137,11 +1138,24 @@ impl AcpiPm {
     }
 
     /// `acpi_dev_pm_get_state(dev, adev, target_state, &d_min, &d_max)`:
-    /// `may_wakeup` is `device_may_wakeup(dev)` of the physical device.
+    /// `may_wakeup` is `device_may_wakeup(dev)` of the physical device and
+    /// `wake_irq` whether it has a wake IRQ (`dev->power.wakeirq`), which
+    /// at S0 makes `_S0W` decide even without a `_PRW` GPE.
     pub fn acpi_dev_pm_get_state(
         &self,
         dev: &AcpiDevice,
         may_wakeup: bool,
+        target_state: u8,
+    ) -> Result<(u8, u8), i32> {
+        self.acpi_dev_pm_get_state_irq(dev, may_wakeup, false, target_state)
+    }
+
+    /// [`Self::acpi_dev_pm_get_state`] with the device's wake IRQ.
+    pub fn acpi_dev_pm_get_state_irq(
+        &self,
+        dev: &AcpiDevice,
+        may_wakeup: bool,
+        wake_irq: bool,
         target_state: u8,
     ) -> Result<(u8, u8), i32> {
         let mut d_min = ACPI_STATE_D0;
@@ -1177,6 +1191,10 @@ impl AcpiPm {
                 && wakeup_info
                     .as_ref()
                     .is_some_and(|w| w.valid && w.sleep_state >= target_state);
+        } else if may_wakeup && wake_irq {
+            // ExclusiveAndWake / SharedAndWake IRQs are managed by the PM
+            // core (dev_pm_set_wake_irq); _S0W gives their wake D-state.
+            wakeup = true;
         } else {
             wakeup = wakeup_info.as_ref().is_some_and(|w| w.valid);
         }
@@ -1210,14 +1228,38 @@ impl AcpiPm {
         may_wakeup: bool,
         d_max_in: u8,
     ) -> i32 {
+        self.acpi_pm_device_sleep_state_qos(dev, may_wakeup, false, false, d_max_in)
+    }
+
+    /// [`Self::acpi_pm_device_sleep_state`] with the physical device's wake
+    /// IRQ and PM QoS: `no_power_off` (`dev_pm_qos_flags(dev,
+    /// PM_QOS_FLAG_NO_POWER_OFF) == PM_QOS_FLAGS_ALL`) caps a `d_max_in`
+    /// deeper than D2 at D2.
+    pub fn acpi_pm_device_sleep_state_qos(
+        &self,
+        dev: &AcpiDevice,
+        may_wakeup: bool,
+        wake_irq: bool,
+        no_power_off: bool,
+        d_max_in: u8,
+    ) -> i32 {
         if d_max_in > ACPI_STATE_D3_COLD {
             return -EINVAL;
         }
-        let (d_min, mut d_max) =
-            match self.acpi_dev_pm_get_state(dev, may_wakeup, acpi_target_system_state()) {
-                Ok(range) => range,
-                Err(e) => return e,
-            };
+        let d_max_in = if d_max_in > ACPI_STATE_D2 && no_power_off {
+            ACPI_STATE_D2
+        } else {
+            d_max_in
+        };
+        let (d_min, mut d_max) = match self.acpi_dev_pm_get_state_irq(
+            dev,
+            may_wakeup,
+            wake_irq,
+            acpi_target_system_state(),
+        ) {
+            Ok(range) => range,
+            Err(e) => return e,
+        };
         if d_max_in < d_min {
             return -EINVAL;
         }

@@ -246,6 +246,10 @@ impl PciPlatformWake for AcpiPciPlatform {
                 return -22;
             };
             if state == PciState::D3Cold {
+                // PM_QOS_FLAG_NO_POWER_OFF: -EBUSY.
+                if narf_bus::pm_qos::no_power_off(&self.device) {
+                    return -16;
+                }
                 self.config_space_access(adev, false);
             }
             let error = self.pm.acpi_device_set_power(adev, acpi);
@@ -306,8 +310,11 @@ impl PciPlatformWake for AcpiPciPlatform {
         } else {
             ACPI_STATE_D3_HOT
         };
+        let wake_irq = narf_bus::wakeup::device_wake_irq(&self.device).is_some();
+        let no_power_off = narf_bus::pm_qos::no_power_off(&self.device);
         let state = self.with_power(-ENODEV, || {
-            self.pm.acpi_pm_device_sleep_state(adev, may_wakeup, d_max)
+            self.pm
+                .acpi_pm_device_sleep_state_qos(adev, may_wakeup, wake_irq, no_power_off, d_max)
         });
         u8::try_from(state)
             .ok()

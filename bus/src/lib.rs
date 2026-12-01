@@ -61,6 +61,7 @@ pub mod pcie;
 pub mod pcie_aer;
 pub mod pcie_dpc;
 pub mod pcie_recovery;
+pub mod pm_qos;
 pub mod registry;
 pub mod sriov;
 pub mod vmd_domain;

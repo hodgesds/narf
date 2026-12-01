@@ -1452,6 +1452,10 @@ impl AcpiPm {
            acpi_device_update_power;
     pub fn acpi_dev_pm_get_state(&self, dev, may_wakeup, target) -> Result<(u8, u8), i32>;
     pub fn acpi_pm_device_sleep_state(&self, dev, may_wakeup, d_max_in) -> i32;
+    pub fn acpi_dev_pm_get_state_irq(&self, dev, may_wakeup, wake_irq, target)
+        -> Result<(u8, u8), i32>;               // dev->power.wakeirq at S0
+    pub fn acpi_pm_device_sleep_state_qos(&self, dev, may_wakeup, wake_irq,
+        no_power_off, d_max_in) -> i32;         // PM_QOS_FLAG_NO_POWER_OFF: D2 cap
     pub fn acpi_enable_wakeup_devices / acpi_disable_wakeup_devices(&self, sleep_state);
     pub fn acpi_enter_sleep_state_prep / acpi_sleep_prepare(&self, sleep_state) -> i32;
     pub fn acpi_power_off_prepare(&self);

@@ -212,3 +212,92 @@ fn smoke_bus_wakeup_source_stats_and_sysfs() -> TestResult {
     }
 }
 kernel_test_in!("bus/pme", smoke_bus_wakeup_source_stats_and_sysfs);
+
+/// `dev_pm_qos_flags` (`__dev_pm_qos_flags`): undefined without a request,
+/// the union of the live requests against the mask, a dropped request gone.
+fn smoke_bus_pm_qos_flags_follow_requests() -> TestResult {
+    use crate::pm_qos::{self, PmQosFlagsStatus, PM_QOS_FLAG_NO_POWER_OFF};
+    let dev = fake_pcie(0x7f42, 1, 0x1d6a, 0x04c0, 0x020000, 0);
+    if pm_qos::dev_pm_qos_flags(&dev, PM_QOS_FLAG_NO_POWER_OFF) != PmQosFlagsStatus::Undefined {
+        return TestResult::Fail("no request is PM_QOS_FLAGS_UNDEFINED");
+    }
+    let a = pm_qos::dev_pm_qos_add_request(&dev, 0);
+    if pm_qos::dev_pm_qos_flags(&dev, PM_QOS_FLAG_NO_POWER_OFF) != PmQosFlagsStatus::None
+        || pm_qos::no_power_off(&dev)
+    {
+        return TestResult::Fail("a request without the flag is PM_QOS_FLAGS_NONE");
+    }
+    let b = pm_qos::dev_pm_qos_add_request(&dev, PM_QOS_FLAG_NO_POWER_OFF);
+    if !pm_qos::no_power_off(&dev)
+        || pm_qos::dev_pm_qos_flags(&dev, PM_QOS_FLAG_NO_POWER_OFF | 1 << 1)
+            != PmQosFlagsStatus::Some
+    {
+        return TestResult::Fail("the union of requests decides ALL / SOME");
+    }
+    b.update(0);
+    if pm_qos::no_power_off(&dev) {
+        return TestResult::Fail("dev_pm_qos_update_request must take effect");
+    }
+    b.update(PM_QOS_FLAG_NO_POWER_OFF);
+    drop(b);
+    if pm_qos::no_power_off(&dev) {
+        return TestResult::Fail("dev_pm_qos_remove_request must drop the flag");
+    }
+    drop(a);
+    if pm_qos::dev_pm_qos_flags(&dev, PM_QOS_FLAG_NO_POWER_OFF) != PmQosFlagsStatus::Undefined {
+        return TestResult::Fail("no request left is undefined again");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bus/wakeup", smoke_bus_pm_qos_flags_follow_requests);
+
+/// `dev_pm_set_wake_irq` (`-EEXIST` twice) and `device_wakeup_arm_wake_irqs`
+/// / `device_wakeup_disarm_wake_irqs`: only a device that may wake gets its
+/// wake IRQ armed, and the disarm undoes exactly that.
+fn smoke_bus_wake_irq_arms_only_devices_that_may_wake() -> TestResult {
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let dev = fake_pcie(0x7f42, 2, 0x1d6a, 0x04c0, 0x020000, 0);
+    let Ok(v) = narf_interrupts::vector::alloc() else {
+        return TestResult::Skip("no free vector");
+    };
+    let r = (|| {
+        wakeup::dev_pm_set_wake_irq(&cap, &dev, v).map_err(|_| "set wake irq")?;
+        if wakeup::dev_pm_set_wake_irq(&cap, &dev, v) != Err(WakeupError::Exists)
+            || wakeup::device_wake_irq(&dev) != Some(v)
+        {
+            return Err("a second wake IRQ is -EEXIST");
+        }
+        // Not wakeup-capable: nothing is armed.
+        wakeup::device_wakeup_arm_wake_irqs();
+        let armed = narf_interrupts::wake::wake_armed(v);
+        wakeup::device_wakeup_disarm_wake_irqs();
+        if armed {
+            return Err("a device that may not wake has its wake IRQ armed");
+        }
+        wakeup::device_init_wakeup(&cap, &dev, true).map_err(|_| "init wakeup")?;
+        wakeup::device_wakeup_arm_wake_irqs();
+        let armed = narf_interrupts::wake::wake_armed(v);
+        wakeup::device_wakeup_disarm_wake_irqs();
+        let disarmed = !narf_interrupts::wake::wake_armed(v);
+        // A second disarm without an arm must not unbalance the depth.
+        wakeup::device_wakeup_disarm_wake_irqs();
+        if !armed || !disarmed {
+            return Err("dev_pm_arm_wake_irq / dev_pm_disarm_wake_irq differ from Linux");
+        }
+        Ok(())
+    })();
+    let _ = wakeup::dev_pm_clear_wake_irq(&cap, &dev);
+    let _ = wakeup::device_init_wakeup(&cap, &dev, false);
+    let _ = narf_interrupts::vector::free(v);
+    if let Err(e) = r {
+        return TestResult::Fail(e);
+    }
+    if wakeup::device_wake_irq(&dev).is_some() {
+        return TestResult::Fail("dev_pm_clear_wake_irq must detach it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "bus/wakeup",
+    smoke_bus_wake_irq_arms_only_devices_that_may_wake
+);

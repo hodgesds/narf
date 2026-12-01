@@ -644,3 +644,46 @@ kernel_test_in!(
     "power/acpi",
     smoke_power_acpi_power_resource_dependents_and_unused
 );
+
+/// `acpi_dev_pm_get_state` at S0 with a wake IRQ (`dev->power.wakeirq`:
+/// `_S0W` decides without a `_PRW` GPE) and `acpi_pm_device_sleep_state`'s
+/// PM QoS `NO_POWER_OFF` cap at D2.
+fn smoke_power_acpi_wake_irq_and_no_power_off() -> TestResult {
+    let model = Model::new(
+        &[
+            ("\\_SB.I2C0.TPD0", Obj::Device),
+            ("\\_SB.I2C0.TPD0._PS0", Obj::Method),
+            ("\\_SB.I2C0.TPD0._PS3", Obj::Method),
+            ("\\_SB.I2C0.TPD0._S0W", int(3)),
+        ],
+        &[],
+    );
+    let pm = AcpiPm::new(model);
+    let Some(dev) = pm.device("\\_SB.I2C0.TPD0") else {
+        return TestResult::Fail("device lookup failed");
+    };
+    let _target = Target;
+    acpi_pm_end();
+    // No _PRW and no wake IRQ: nothing to wake with, D3cold is the limit.
+    if pm.acpi_dev_pm_get_state_irq(&dev, true, false, ACPI_STATE_S0) != Ok((0, 4)) {
+        return TestResult::Fail("without a wake source _S0W is not consulted");
+    }
+    // A wake IRQ of a device that may wake: _S0W (D3hot) is the deepest.
+    if pm.acpi_dev_pm_get_state_irq(&dev, true, true, ACPI_STATE_S0) != Ok((0, 3))
+        || pm.acpi_dev_pm_get_state_irq(&dev, false, true, ACPI_STATE_S0) != Ok((0, 4))
+    {
+        return TestResult::Fail("a wake IRQ makes _S0W decide when the device may wake");
+    }
+    if pm.acpi_pm_device_sleep_state_qos(&dev, true, true, false, ACPI_STATE_D3_COLD) != 3 {
+        return TestResult::Fail("acpi_pm_device_sleep_state with a wake IRQ differs");
+    }
+    // PM_QOS_FLAG_NO_POWER_OFF: d_max_in becomes D2; with no D1/D2 the
+    // walk down ends at d_min.
+    if pm.acpi_pm_device_sleep_state_qos(&dev, true, true, true, ACPI_STATE_D3_COLD) != 0
+        || pm.acpi_pm_device_sleep_state_qos(&dev, true, true, true, ACPI_STATE_D1) != 0
+    {
+        return TestResult::Fail("NO_POWER_OFF must cap d_max_in at D2");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/acpi", smoke_power_acpi_wake_irq_and_no_power_off);

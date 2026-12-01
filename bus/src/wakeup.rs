@@ -9,7 +9,9 @@
 //! (`dev->power.wakeup`) with its statistics ([`WakeupStats`],
 //! [`pm_wakeup_event`]), and serves the device's `power/wakeup*` sysfs
 //! attributes ([`wakeup_show`], [`wakeup_store`], `dpm_sysfs_wakeup_change`
-//! through [`set_sysfs_hook`]). There is no `/sys/class/wakeup` class.
+//! through [`set_sysfs_hook`]) and its wake IRQ (`dev->power.wakeirq`,
+//! [`dev_pm_set_wake_irq`], armed by [`device_wakeup_arm_wake_irqs`]).
+//! There is no `/sys/class/wakeup` class.
 //! The PCI core sets `can_wakeup` from the PM capability
 //! ([`crate::pci::pme::pm_init`]); a driver's ethtool WoL op enables it
 //! (`aq_ethtool_set_wol` → `device_set_wakeup_enable`); the PCI PM layer
@@ -58,6 +60,8 @@ impl WakeupError {
 struct Flags {
     can_wakeup: bool,
     wakeup: bool,
+    /// `dev->power.wakeirq` (`dev_pm_set_wake_irq`): the vector.
+    wakeirq: Option<u8>,
     /// The attached source's statistics (reset with the source).
     stats: WakeupStats,
 }
@@ -341,6 +345,78 @@ pub fn wakeup_store(device: &BusDevice, buf: &[u8]) -> Result<(), WakeupError> {
         .map_err(|_| WakeupError::AuthorityRevoked)?;
     let _ = device_set_wakeup_enable(&cap, device, enable);
     Ok(())
+}
+
+// ── Wake IRQs (drivers/base/power/wakeirq.c) ───────────────────────
+
+/// `dev_pm_set_wake_irq(dev, irq)`: the device's IO interrupt (`vector`)
+/// becomes its wake IRQ, armed for system wake while the device may wake
+/// ([`device_wakeup_arm_wake_irqs`]). `-EEXIST` when one is attached
+/// (`dev_pm_attach_wake_irq`).
+pub fn dev_pm_set_wake_irq(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    vector: u8,
+) -> Result<(), WakeupError> {
+    update(cap, device, |f| {
+        if f.wakeirq.is_some() {
+            return Err(WakeupError::Exists);
+        }
+        f.wakeirq = Some(vector);
+        Ok(())
+    })?
+}
+
+/// `dev_pm_clear_wake_irq(dev)`.
+pub fn dev_pm_clear_wake_irq(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+) -> Result<(), WakeupError> {
+    update(cap, device, |f| f.wakeirq = None)
+}
+
+/// `dev->power.wakeirq`'s vector.
+pub fn device_wake_irq(device: &BusDevice) -> Option<u8> {
+    flags(device).wakeirq
+}
+
+/// The wake IRQs `dev_pm_arm_wake_irq` acts on: those of devices that may
+/// wake (`device_may_wakeup`; Linux walks the wakeup sources, which only
+/// such devices have).
+fn armable_wake_irqs() -> Vec<u8> {
+    TABLE
+        .lock()
+        .iter()
+        .filter(|(_, f)| f.can_wakeup && f.wakeup)
+        .filter_map(|(_, f)| f.wakeirq)
+        .collect()
+}
+
+/// The wake IRQs the last [`device_wakeup_arm_wake_irqs`] armed.
+static ARMED_WAKE_IRQS: IrqSafeSpinLock<Vec<u8>> = IrqSafeSpinLock::new(Vec::new());
+
+/// `device_wakeup_arm_wake_irqs` (`dpm_suspend_noirq`, before the devices'
+/// noirq callbacks): `enable_irq_wake` for every wake IRQ of a device that
+/// may wake (`dev_pm_arm_wake_irq`).
+pub fn device_wakeup_arm_wake_irqs() {
+    let mut armed = ARMED_WAKE_IRQS.lock();
+    for vector in armable_wake_irqs() {
+        if narf_interrupts::wake::enable_irq_wake(vector).is_ok() {
+            armed.push(vector);
+        }
+    }
+}
+
+/// `device_wakeup_disarm_wake_irqs` (`dpm_resume_noirq`, after the devices'
+/// noirq callbacks): `disable_irq_wake` (`dev_pm_disarm_wake_irq`) for the
+/// wake IRQs the arm step enabled. Linux re-evaluates `device_may_wakeup`
+/// here; NARF also reaches the resume side after a suspend that never
+/// armed, so it undoes exactly what was armed and nothing else.
+pub fn device_wakeup_disarm_wake_irqs() {
+    let armed = core::mem::take(&mut *ARMED_WAKE_IRQS.lock());
+    for vector in armed {
+        let _ = narf_interrupts::wake::disable_irq_wake(vector);
+    }
 }
 
 /// `dpm_sysfs_wakeup_change`: called with the device and its new

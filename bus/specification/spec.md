@@ -811,6 +811,19 @@ pub fn wakeup::wakeup_show(device: &BusDevice) -> String;
 pub fn wakeup::wakeup_store(device: &BusDevice, buf: &[u8]) -> Result<(), WakeupError>;
 pub type wakeup::SysfsHook = fn(&BusDevice, bool);
 pub fn wakeup::set_sysfs_hook(hook: SysfsHook);
+// wake IRQs (drivers/base/power/wakeirq.c):
+pub fn wakeup::dev_pm_set_wake_irq(cap, device, vector: u8) -> Result<(), WakeupError>; // -EEXIST
+pub fn wakeup::dev_pm_clear_wake_irq(cap, device) -> Result<(), WakeupError>;
+pub fn wakeup::device_wake_irq(device: &BusDevice) -> Option<u8>;
+pub fn wakeup::device_wakeup_arm_wake_irqs();      // dpm_suspend_noirq
+pub fn wakeup::device_wakeup_disarm_wake_irqs();   // dpm_resume_noirq
+// device PM QoS flags (drivers/base/power/qos.c):
+pub const pm_qos::PM_QOS_FLAG_NO_POWER_OFF: u32;
+pub enum pm_qos::PmQosFlagsStatus { Undefined, None, Some, All }
+pub struct pm_qos::DevPmQosFlagsRequest;           // update(flags); Drop = remove
+pub fn pm_qos::dev_pm_qos_add_request(device: &BusDevice, flags: u32) -> DevPmQosFlagsRequest;
+pub fn pm_qos::dev_pm_qos_flags(device: &BusDevice, mask: u32) -> PmQosFlagsStatus;
+pub fn pm_qos::no_power_off(device: &BusDevice) -> bool;
 ```
 
 Per bus device (keyed by `BusAddr`) the module keeps `can_wakeup` and
@@ -834,6 +847,18 @@ capability; the store claims the device through the bus registry's own
 authority). A capability change calls the installed `SysfsHook`
 (`dpm_sysfs_wakeup_change`), with which sysfs merges or removes the
 group. There is no `/sys/class/wakeup` class.
+
+A device's wake IRQ (`dev_pm_set_wake_irq`) is armed with `enable_irq_wake`
+by `device_wakeup_arm_wake_irqs` when the device may wake, which the
+`device_pm` fan-out (`power/` §3.5) runs before the noirq suspend phase;
+`device_wakeup_disarm_wake_irqs` after the noirq resume undoes exactly the
+vectors that were armed (Linux re-evaluates `device_may_wakeup`; NARF's
+resume side also runs after suspends that never armed). `pm_qos` keeps
+`DEV_PM_QOS_FLAGS` requests per device; `dev_pm_qos_flags` is
+`__dev_pm_qos_flags` (undefined without a request, else NONE / SOME / ALL of
+the union against the mask). ACPI device PM caps the D-state at D2 and the
+PCI ACPI platform refuses D3cold (`-EBUSY`) under `PM_QOS_FLAG_NO_POWER_OFF`;
+a wake IRQ makes `_S0W` give the S0 wake D-state (`acpi_dev_pm_get_state`).
 
 ## 4. Invariants & safety properties
 
