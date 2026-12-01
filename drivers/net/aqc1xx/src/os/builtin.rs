@@ -4,7 +4,9 @@
 //! crate, so a driver file's `use crate::os::narf_net;` is a no-op here.
 
 pub(crate) use ::narf_bus;
+pub(crate) use ::narf_console;
 pub(crate) use ::narf_driver_runtime;
+pub(crate) use ::narf_drivers_hwmon;
 pub(crate) use ::narf_drivers;
 pub(crate) use ::narf_firmware_fdt;
 pub(crate) use ::narf_interrupts;

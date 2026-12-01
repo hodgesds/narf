@@ -22,6 +22,8 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::os::{narf_console, narf_scheduler, narf_time};
+
 use crate::aq_phy::{aq_mdio_read_word, aq_mdio_write_word};
 use crate::hw::{AqHw, EINVAL, ETIME, ETIMEDOUT};
 use crate::hw_atl::llh;

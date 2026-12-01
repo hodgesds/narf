@@ -158,6 +158,24 @@ pub fn vec_bind(v: u8, dev: u64, kvec: u16) -> Result<(), i32> {
     ffi::rc(unsafe { ffi::narf_irq_set_handler(dev, kvec, irq_upcall as usize, u64::from(v)) })
 }
 
+/// Record that vector id `v` is kernel vector `kvec` of `dev` whose
+/// callback the kernel attached itself (a bound INTx line,
+/// `narf_pci_intx_bind` with [`irq_upcall_addr`]).
+pub fn vec_note_kernel(v: u8, dev: u64, kvec: u16) -> Result<(), i32> {
+    let s = slot(v)
+        .filter(|s| s.used.load(Ordering::Acquire))
+        .ok_or(-22)?;
+    s.dev.store(dev, Ordering::Release);
+    s.kvec.store(u32::from(kvec), Ordering::Release);
+    Ok(())
+}
+
+/// The per-vector interrupt callback's address (its cookie is the vector
+/// id), for kernel exports that attach it themselves.
+pub fn irq_upcall_addr() -> usize {
+    irq_upcall as usize
+}
+
 /// Interrupts delivered on vector id `v` so far.
 pub fn vec_fired(v: u8) -> u64 {
     slot(v).map_or(0, |s| s.fired.load(Ordering::Acquire))

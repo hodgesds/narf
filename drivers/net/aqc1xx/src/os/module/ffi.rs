@@ -107,6 +107,77 @@ unsafe extern "C" {
     pub fn narf_pci_pm_register(dev: u64, ifindex: u32, callback: usize, cookie: u64) -> i32;
     pub fn narf_pci_pm_op(dev: u64, op: u32, arg: u32) -> i32;
     pub fn narf_pci_pm_unregister(dev: u64) -> i32;
+
+    // The control plane (`modules/src/kabi_ctl.rs`, `ctl.rs`, `ctl_pci.rs`).
+    pub fn narf_mmio_read64(dev: u64, bar: u64, off: u64, out: *mut u64) -> i32;
+    pub fn narf_mmio_write64(dev: u64, bar: u64, off: u64, value: u64) -> i32;
+    pub fn narf_netif_set_ethtool_callback(
+        dev: u64,
+        ifindex: u32,
+        version: u32,
+        callback: usize,
+        cookie: u64,
+        priv_names: *const u8,
+        priv_len: usize,
+    ) -> i32;
+    pub fn narf_netif_set_driver_info(dev: u64, ifindex: u32, info: *const u8, len: usize) -> i32;
+    pub fn narf_netif_set_fw_version(dev: u64, ifindex: u32, fw: *const u8, len: usize) -> i32;
+    pub fn narf_hwmon_register(
+        dev: u64,
+        info: *const u8,
+        len: usize,
+        version: u32,
+        callback: usize,
+        cookie: u64,
+        out_id: *mut u32,
+    ) -> i32;
+    pub fn narf_hwmon_unregister(dev: u64, id: u32) -> i32;
+    pub fn narf_pci_register_shutdown(dev: u64, callback: usize, cookie: u64) -> i32;
+    pub fn narf_pci_of_node_props(dev: u64, out: *mut u8, cap: usize, out_len: *mut usize) -> i32;
+    pub fn narf_pci_intx_pin(dev: u64, out_pin: *mut u8) -> i32;
+    pub fn narf_pci_intx_route(dev: u64, out_line: *mut u32, out_flags: *mut u32) -> i32;
+    pub fn narf_pci_intx_bind(dev: u64, callback: usize, cookie: u64, out_vector: *mut u16) -> i32;
+    pub fn narf_pci_intx_unmask(dev: u64) -> i32;
+    pub fn narf_pci_intx_release(dev: u64) -> i32;
+
+    pub fn narf_phc_register(
+        dev: u64,
+        info: *const u8,
+        len: usize,
+        version: u32,
+        callback: usize,
+        cookie: u64,
+        out_index: *mut u32,
+    ) -> i32;
+    pub fn narf_phc_unregister(dev: u64, index: u32) -> i32;
+    pub fn narf_phc_clock_event(dev: u64, index: u32, kind: u32, channel: u32, value: u64) -> i32;
+    pub fn narf_wall_time(out_secs: *mut i64, out_nanos: *mut u32) -> i32;
+
+    pub fn narf_macsec_set_offload(
+        dev: u64,
+        ifindex: u32,
+        version: u32,
+        callback: usize,
+        cookie: u64,
+    ) -> i32;
+    pub fn narf_macsec_clear_offload(dev: u64, ifindex: u32) -> i32;
+    pub fn narf_macsec_secy_get(
+        dev: u64,
+        handle: u64,
+        out: *mut u8,
+        cap: usize,
+        out_len: *mut usize,
+    ) -> i32;
+    pub fn narf_macsec_secy_state(dev: u64, handle: u64, out_flags: *mut u32) -> i32;
+    pub fn narf_macsec_sa_set_next_pn(
+        dev: u64,
+        handle: u64,
+        rx: u32,
+        sci: u64,
+        an: u32,
+        pn: u64,
+    ) -> i32;
+    pub fn narf_macsec_pn_wrapped(dev: u64, handle: u64, an: u32) -> i32;
 }
 
 /// `narf_pci_pm_op` operations (`modules/src/kabi_net.rs`).

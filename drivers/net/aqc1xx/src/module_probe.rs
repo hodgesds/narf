@@ -16,6 +16,9 @@
 //!   DMA pinned across a teardown that cannot prove a drain, runs
 //!   `aq_pci_probe` and, on success, starts the device's 1 ms poller (the
 //!   module executor's heartbeat);
+//! - a bound function's `aq_pci_ops.shutdown` is registered with
+//!   `narf_pci_register_shutdown` (`aq_pci_shutdown` at power-off arms WoL
+//!   and drops to D3hot, as built in);
 //! - `narf_module_exit` is `pci_unregister_driver`: `aq_pci_remove` for
 //!   every bound function, then the executor stops, and a function whose
 //!   descriptor engines read back disabled releases its DMA.
@@ -54,6 +57,10 @@ extern "C" fn aq_pci_probe_thunk(dev_token: u64, _reserved: u64) -> i32 {
     rt::begin_probe(dev_token);
     let probed = crate::pci::aq_pci_probe(device, Cap::device(dev_token));
     let ok = probed.is_ok() && rt::spawn_poller(dev_token).is_ok();
+    if ok {
+        // `aq_pci_ops.shutdown`.
+        let _ = crate::os::module::ctl_pci::register_shutdown(dev_token, aq_pci_shutdown_thunk);
+    }
     rt::end_probe(dev_token, ok);
     rt::run();
     match probed {
@@ -62,6 +69,31 @@ extern "C" fn aq_pci_probe_thunk(dev_token: u64, _reserved: u64) -> i32 {
         Err(ProbeError::NoMemory) => -12,
         Err(_) => ENODEV,
     }
+}
+
+/// `aq_pci_ops.shutdown` (`narf_pci_register_shutdown`'s callback, run
+/// by `device_shutdown()`): `aq_pci_shutdown` for the bound function the
+/// token names, `state` 1 being `SYSTEM_POWER_OFF`.
+extern "C" fn aq_pci_shutdown_thunk(token: u64, state: u32) -> i32 {
+    let state = if state == 1 {
+        crate::os::narf_bus::SystemState::PowerOff
+    } else {
+        crate::os::narf_bus::SystemState::Restart
+    };
+    for family in [AqFamily::Atl, AqFamily::Atl2] {
+        let mut i = 0;
+        while let Some(nic) = crate::pci::family_entry(family, i) {
+            i += 1;
+            let bound = !nic.removed.load(Ordering::Acquire)
+                && nic.pdev.as_ref().is_some_and(|p| p.device.token == token);
+            if bound {
+                crate::pci::aq_pci_shutdown(&nic, state);
+                rt::run();
+                return 0;
+            }
+        }
+    }
+    0
 }
 
 /// `module_pci_driver(aq_pci_ops)`: every `aq_pci_tbl` id, under its

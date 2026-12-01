@@ -418,12 +418,23 @@ pub mod narf_bus {
     pub struct BusDeviceCap;
 
     /// `PcieAddr`.
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[derive(Copy, Clone, PartialEq, Eq)]
     pub struct PcieAddr {
         pub segment: u16,
         pub bus: u8,
         pub device: u8,
         pub function: u8,
+    }
+
+    /// As the kernel's: `ssss:bb:dd.f` (`ETHTOOL_GDRVINFO`'s bus info).
+    impl core::fmt::Debug for PcieAddr {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            write!(
+                f,
+                "{:04x}:{:02x}:{:02x}.{}",
+                self.segment, self.bus, self.device, self.function
+            )
+        }
     }
 
     /// `BusAddr`.
@@ -488,6 +499,9 @@ pub mod narf_bus {
                 token,
                 revision: id[8],
             })
+            .inspect(|_| {
+                super::super::ctl_pci::note_device(addr.segment, addr.bus, id[15], token);
+            })
         }
     }
 
@@ -529,9 +543,11 @@ pub mod narf_bus {
     /// the driver's table walk is not used in the module build.
     pub fn register_pci_driver(_m: PciMatch) {}
 
-    /// The remove and shutdown callbacks. The KABI has no PCI remove or
-    /// shutdown upcall: module exit removes every function
-    /// (`module_probe.rs`), and nothing runs `aq_pci_shutdown`.
+    /// The remove and shutdown callbacks. The KABI has no PCI remove
+    /// upcall: module exit removes every function (`module_probe.rs`). The
+    /// shutdown upcall is registered per probed function there
+    /// (`narf_pci_register_shutdown`, which runs `aq_pci_shutdown`), so the
+    /// driver's table walk does not register one here.
     pub fn register_pci_remove(_name: &str, _f: fn(BusDevice, Cap<BusDeviceCap, Write>)) {}
     pub fn register_pci_shutdown(
         _name: &str,
@@ -539,12 +555,14 @@ pub mod narf_bus {
     ) {
     }
 
-    /// `boot_dtb`: the module cannot read the firmware Devicetree.
+    /// `boot_dtb`: the kernel holds the firmware Devicetree and answers
+    /// for the probed function (`narf_pci_of_node_props`,
+    /// `narf_pci_intx_route`); without one those answer `-ENODEV`.
     pub fn boot_dtb() -> Option<DtbPhys> {
-        None
+        Some(DtbPhys(0))
     }
 
-    /// The DTB's physical address (never built here).
+    /// The DTB's physical address (not visible to a module: 0).
     #[derive(Copy, Clone, Debug)]
     pub struct DtbPhys(u64);
 
@@ -682,17 +700,29 @@ pub mod narf_bus {
             }
         }
 
-        /// A 64-bit register as two 32-bit reads, low half first (Linux
-        /// `lo_hi_readq`); the KABI has no 64-bit access.
+        /// A 64-bit register as one access (`readq`, `narf_mmio_read64`).
         ///
         /// # Safety
         /// `off` names a 64-bit register.
         pub unsafe fn read64(&self, off: u64) -> u64 {
-            // SAFETY: forwarded.
-            let lo = unsafe { self.read32(off) };
-            // SAFETY: forwarded.
-            let hi = unsafe { self.read32(off + 4) };
-            u64::from(lo) | (u64::from(hi) << 32)
+            match super::super::ctl_pci::mmio_read64(self.dev, self.bar, off) {
+                Some(v) => v,
+                None => {
+                    self.failed.store(true, Ordering::Release);
+                    u64::MAX
+                }
+            }
+        }
+
+        /// A 64-bit register write as one access (`writeq`,
+        /// `narf_mmio_write64`).
+        ///
+        /// # Safety
+        /// `off` names a writable 64-bit register.
+        pub unsafe fn write64(&self, off: u64, value: u64) {
+            if !super::super::ctl_pci::mmio_write64(self.dev, self.bar, off, value) {
+                self.failed.store(true, Ordering::Release);
+            }
         }
 
         pub fn len(&self) -> u64 {
@@ -952,23 +982,28 @@ pub mod narf_bus {
             command(cap, bits, 0)
         }
 
-        /// The Interrupt Pin (standard header 0x3D) is not readable
-        /// through the KABI, and no KABI routes INTx: no legacy line.
+        /// The Interrupt Pin (standard header 0x3D, `narf_pci_intx_pin`).
         pub fn read_intx_pin(
-            _cap: &Cap<BusDeviceCap, Write>,
+            cap: &Cap<BusDeviceCap, Write>,
             _device: &BusDevice,
         ) -> Result<u8, i32> {
-            Err(-95)
+            super::super::super::ctl_pci::intx_pin(cap.token)
         }
 
-        /// The upstream bridge (not visible to a module).
+        /// The upstream bridge (not visible to a module): the kernel's
+        /// INTx route swizzles through the bridges itself
+        /// (`narf_pci_intx_route`).
         pub fn upstream_bridge(_device: &BusDevice) -> Option<BusDevice> {
             None
         }
 
-        /// The devfn path from the root bus (not visible to a module).
-        pub fn devfn_path(_device: &BusDevice) -> Option<alloc::vec::Vec<u8>> {
-            None
+        /// The devfn path from the root bus: the kernel walks it for the
+        /// function (`narf_pci_of_node_props`), so the path names the
+        /// function's token.
+        pub fn devfn_path(device: &BusDevice) -> Option<super::super::super::ctl_pci::DevfnPath> {
+            Some(super::super::super::ctl_pci::DevfnPath {
+                token: device.token,
+            })
         }
     }
 
@@ -1124,10 +1159,17 @@ pub mod narf_interrupts {
         }
     }
 
-    /// `narf_interrupts::of_irq`: `of_irq_parse_raw` over the Devicetree
-    /// (never reached: the module has no Devicetree).
+    /// `narf_interrupts::of_irq`: `of_irq_parse_and_map_pci` for the
+    /// probed function at `(domain, bus, devfn)` is the kernel's
+    /// (`narf_pci_intx_route`: the pin swizzled to the root bus, then every
+    /// `interrupt-map` nexus); a GIC route comes back as the controller
+    /// [`GIC`] with `<0 spi level>`-shaped args.
     pub mod of_irq {
+        use super::super::super::ctl_pci;
         use super::super::narf_firmware_fdt::Fdt;
+
+        /// The controller of a kernel-resolved GIC route.
+        pub const GIC: u32 = u32::MAX;
 
         /// A resolved interrupt specifier.
         #[derive(Copy, Clone, Debug)]
@@ -1137,67 +1179,77 @@ pub mod narf_interrupts {
             pub count: usize,
         }
 
-        pub fn pci_intx(blob: Fdt, _domain: u16, _bus: u8, _devfn: u8, _pin: u8) -> Option<OfIrq> {
-            match blob {}
+        pub fn pci_intx(_blob: Fdt, domain: u16, bus: u8, devfn: u8, _pin: u8) -> Option<OfIrq> {
+            let token = ctl_pci::token_at(domain, bus, devfn)?;
+            let (line, flags) = ctl_pci::intx_route(token)?;
+            (flags & ctl_pci::INTX_GIC != 0).then_some(OfIrq {
+                controller: GIC,
+                args: [line, u32::from(flags & ctl_pci::INTX_LEVEL != 0), 0, 0],
+                count: 2,
+            })
         }
 
-        pub fn is_gic(blob: Fdt, _phandle: u32) -> bool {
-            match blob {}
+        pub fn is_gic(_blob: Fdt, phandle: u32) -> bool {
+            phandle == GIC
         }
 
-        pub fn gic_spi(_irq: &OfIrq) -> Option<(u32, bool)> {
-            None
+        /// `(intid, level)` of a kernel-resolved GIC route.
+        pub fn gic_spi(irq: &OfIrq) -> Option<(u32, bool)> {
+            (irq.controller == GIC && irq.count == 2).then_some((irq.args[0], irq.args[1] != 0))
         }
     }
 
-    /// `narf_interrupts::oneshot`: the aarch64 INTx line. No KABI binds a
-    /// GIC SPI, so no line exists in the module build.
+    /// `narf_interrupts::oneshot`: the function's INTx line, bound by the
+    /// kernel (`narf_pci_intx_bind`) after the route lookup the driver
+    /// made, its deliveries counted on a module vector id.
     pub mod oneshot {
         use alloc::sync::Arc;
 
-        /// `oneshot::Line` (uninhabited here).
+        use super::super::super::ctl_pci::{self, IntxLine};
+
+        /// `oneshot::Line`.
         #[derive(Debug)]
-        pub enum Line {}
+        pub struct Line(IntxLine);
 
         impl Line {
             /// # Safety
             /// As built in.
             pub unsafe fn bind_spi(
-                _intid: u32,
+                intid: u32,
                 _name: &'static str,
                 _hook: Arc<dyn Fn() + Send + Sync>,
             ) -> Result<Line, ()> {
-                Err(())
+                ctl_pci::intx_bind(intid, true).map(Line)
             }
 
             /// # Safety
             /// As built in.
             pub unsafe fn bind_exclusive_polarity(
-                _gsi: u32,
+                gsi: u32,
                 _active_low: bool,
                 _name: &'static str,
                 _hook: Arc<dyn Fn() + Send + Sync>,
             ) -> Result<Line, ()> {
-                Err(())
+                ctl_pci::intx_bind(gsi, false).map(Line)
             }
 
             /// # Safety
             /// As built in.
             pub unsafe fn bind_spi_trigger(
-                _intid: u32,
+                intid: u32,
                 _level: bool,
                 _name: &'static str,
                 _hook: Arc<dyn Fn() + Send + Sync>,
             ) -> Result<Line, ()> {
-                Err(())
+                ctl_pci::intx_bind(intid, true).map(Line)
             }
 
             pub fn vector(&self) -> u8 {
-                match *self {}
+                self.0.vector()
             }
 
             pub fn unmask(&self) {
-                match *self {}
+                self.0.unmask()
             }
         }
     }
@@ -1238,9 +1290,10 @@ pub mod narf_power {
         }
     }
 
-    /// `narf_power::pci_acpi`: the `_PRT` INTx walk (no AML evaluation
-    /// reaches a module, so no legacy line is found).
+    /// `narf_power::pci_acpi`: the `_PRT` INTx walk, the kernel's
+    /// (`narf_pci_intx_route`).
     pub mod pci_acpi {
+        use super::super::super::ctl_pci;
         use super::super::narf_bus::{BusDevice, BusDeviceCap};
         use super::super::narf_capabilities::{Cap, Write};
 
@@ -1253,11 +1306,16 @@ pub mod narf_power {
         }
 
         pub fn acpi_pci_irq_lookup(
-            _endpoint: &Cap<BusDeviceCap, Write>,
+            endpoint: &Cap<BusDeviceCap, Write>,
             _device: BusDevice,
             _pin: u8,
         ) -> Option<PciIrq> {
-            None
+            let (gsi, flags) = ctl_pci::intx_route(endpoint.token)?;
+            (flags & ctl_pci::INTX_GIC == 0).then_some(PciIrq {
+                gsi,
+                level: flags & ctl_pci::INTX_LEVEL != 0,
+                active_low: flags & ctl_pci::INTX_ACTIVE_LOW != 0,
+            })
         }
     }
 
@@ -1425,43 +1483,50 @@ pub mod narf_drivers {
     pub fn record_bound(_b: BoundDriver) {}
 }
 
-/// `narf_firmware_fdt`: the module cannot read the Devicetree
-/// (`narf_bus::boot_dtb` is `None`), so these are never reached.
+/// `narf_firmware_fdt`: the kernel reads the Devicetree for the probed
+/// function (`narf_pci_of_node_props`); [`Fdt`] only marks that a query
+/// may be made.
 pub mod narf_firmware_fdt {
-    /// A parsed blob (uninhabited here).
+    use super::super::ctl_pci::{self, DevfnPath, PropIter};
+
+    /// The firmware blob, held by the kernel.
     #[derive(Copy, Clone, Debug)]
-    pub enum Fdt {}
+    pub struct Fdt;
 
     /// # Safety
     /// As built in.
     pub unsafe fn discover(_addr: usize, _max: usize) -> Option<Fdt> {
-        None
+        Some(Fdt)
     }
 
-    /// Visit the node of a PCI function: `f(node, properties, depth)`.
-    pub fn for_pci_function<F>(blob: Fdt, _segment: u16, _devfns: &[u8], _f: F)
+    /// Visit the node of the PCI function `devfns` names:
+    /// `f(node, properties, depth)`. Nothing without a Devicetree or node.
+    pub fn for_pci_function<F>(_blob: Fdt, _segment: u16, devfns: &DevfnPath, mut f: F)
     where
-        F: FnMut(u32, core::iter::Empty<(&'static str, &'static [u8])>, u32),
+        F: FnMut(u32, PropIter<'_>, u32),
     {
-        match blob {}
+        if let Some(props) = ctl_pci::of_node_props(devfns.token) {
+            f(0, PropIter::new(&props), 0);
+        }
     }
 
-    /// `narf_firmware_fdt::pci`.
+    /// `narf_firmware_fdt::pci` (the aarch64 INTx walk is the kernel's:
+    /// `narf_interrupts::of_irq::pci_intx`).
     pub mod pci {
         use super::Fdt;
 
-        /// An `interrupt-map` resolution (uninhabited here).
+        /// An `interrupt-map` resolution (never built here).
         #[derive(Copy, Clone, Debug)]
         pub enum IntxRoute {}
 
         pub fn intx_route(
-            blob: Fdt,
+            _blob: Fdt,
             _seg: u16,
             _bus: u8,
             _devfn: u8,
             _pin: u8,
         ) -> Option<IntxRoute> {
-            match blob {}
+            None
         }
 
         pub fn gic_spi(route: &IntxRoute) -> Option<(u32, bool)> {

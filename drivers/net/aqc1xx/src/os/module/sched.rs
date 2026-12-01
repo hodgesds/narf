@@ -64,6 +64,8 @@ pub mod narf_scheduler {
 pub mod narf_time {
     use super::super::ffi;
 
+    pub use super::super::ctl_ptp::{now_wall, phc};
+
     /// Nanoseconds on the kernel's monotonic clock.
     pub fn monotonic_ns() -> u64 {
         // SAFETY: argument-free clock read.

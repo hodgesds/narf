@@ -18,6 +18,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::os::{narf_drivers_hwmon, narf_lib};
 use narf_drivers_hwmon::registry::HwmonId;
 use narf_drivers_hwmon::HwmonDevice;
 use narf_lib::sync::IrqSafeSpinLock;

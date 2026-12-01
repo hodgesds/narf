@@ -44,12 +44,14 @@ pub(crate) mod macsec_struct;
 pub(crate) mod mss_egress_registers;
 pub(crate) mod mss_ingress_registers;
 
+#[cfg(feature = "builtin")]
 pub(crate) mod tests;
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::os::{narf_console, narf_net};
 use narf_net::macsec::{
     DevStats, MacsecContext, MacsecOffload, RxSa, RxSaStats, RxScStats, SaKey, Sci, SecYHandle,
     TxSa, TxSaStats, TxScStats, ValidationType, MACSEC_NUM_AN,

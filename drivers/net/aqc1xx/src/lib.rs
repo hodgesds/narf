@@ -43,26 +43,15 @@ mod vec;
 #[path = "phy.rs"]
 mod aq_phy;
 
-// Built in: PTP, MACsec, hwmon and ethtool reach kernel frameworks the
-// KABI has no exports for; the module build compiles Linux's
-// `CONFIG_PTP_1588_CLOCK=n` / `CONFIG_MACSEC=n` / `CONFIG_HWMON=n`
-// stubs in their place and has no ethtool ops.
-#[cfg(feature = "builtin")]
+// hwmon (`aq_drvinfo.c`) and ethtool (`aq_ethtool.c`): the same files in
+// both builds (the module's reach the kernel through the control-plane
+// op channels, `os/module/ctl.rs`).
 mod drvinfo;
-#[cfg(all(feature = "module", not(feature = "builtin")))]
-#[path = "os/module/drvinfo_off.rs"]
-mod drvinfo;
-#[cfg(feature = "builtin")]
 mod ethtool;
-#[cfg(feature = "builtin")]
+// PTP (`aq_ptp.c`) and MACsec (`aq_macsec.c`): the same files in both
+// builds (the module's clock and offload are registered with the kernel's
+// PHC registry and MACsec core, `os/module/ctl_ptp.rs` / `ctl_macsec.rs`).
 mod macsec;
-#[cfg(all(feature = "module", not(feature = "builtin")))]
-#[path = "os/module/macsec_off.rs"]
-mod macsec;
-#[cfg(feature = "builtin")]
-mod ptp;
-#[cfg(all(feature = "module", not(feature = "builtin")))]
-#[path = "os/module/ptp_off.rs"]
 mod ptp;
 
 #[cfg(feature = "builtin")]

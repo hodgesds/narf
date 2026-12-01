@@ -17,11 +17,8 @@
 //!   A framework the KABI cannot reach is a typed refusal there (see
 //!   `module/mod.rs`), never a parallel surface.
 //!
-//! Files compiled only into the built-in driver (`ptp.rs`, `macsec/`,
-//! `drvinfo.rs`, `ethtool.rs` and the fixtures) keep naming the kernel
-//! crates directly; the module build compiles Linux's
-//! `CONFIG_PTP_1588_CLOCK=n` / `CONFIG_MACSEC=n` / `CONFIG_HWMON=n` stubs
-//! in their place (`module/{ptp,macsec,drvinfo}_off.rs`).
+//! The fixtures (`*_tests.rs`, `macsec/tests.rs`) are compiled only
+//! into the built-in driver and keep naming the kernel crates directly.
 
 #[cfg(feature = "builtin")]
 mod builtin;

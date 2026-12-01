@@ -206,6 +206,12 @@ pub mod narf_net {
     /// `narf_net::raw_sock`: socket TX timestamps (no socket of the stack
     /// sends owned frames to a module).
     pub mod raw_sock {
+        /// `complete_tx_timestamp`: no frame reaches a module with a
+        /// timestamp request here, so no TX timestamp is owed.
+        pub fn complete_tx_timestamp(_name: &str, _event: super::nic::Timestamp) -> bool {
+            false
+        }
+
         /// A sender's timestamp request (uninhabited here).
         #[derive(Debug)]
         pub enum TxTstamp {}
@@ -213,6 +219,10 @@ pub mod narf_net {
         impl TxTstamp {
             /// `skb_tx_timestamp`.
             pub fn skb_tx_timestamp(&self) {
+                match *self {}
+            }
+            /// `SKBTX_IN_PROGRESS`.
+            pub fn set_in_progress(&self) {
                 match *self {}
             }
         }
@@ -425,119 +435,17 @@ pub mod narf_net {
         }
     }
 
-    /// `narf_net::nic`: the ethtool types `aq_filters.c` works on. The
-    /// module build has no ethtool (`NicControl` is not reachable through
-    /// the KABI), so `NicControl` is a marker here.
-    pub mod nic {
-        /// `ethtool_ops` (a marker: no ethtool request reaches a module).
-        pub trait NicControl {}
-        impl<T: ?Sized> NicControl for T {}
+    /// `narf_net::nic`: the kernel's ethtool types and the `NicControl`
+    /// ops a module carries across the KABI (`ctl_nic.rs`; the channel is
+    /// `ctl.rs`).
+    pub(crate) use super::super::ctl_nic as nic;
 
-        pub type Result<T> = core::result::Result<T, i32>;
+    /// `netdev_info!` / `netdev_err!` (`netdev_printk`).
+    pub(crate) use super::super::ctl::{netdev_err, netdev_info};
 
-        pub const TCP_V4_FLOW: u32 = 0x01;
-        pub const UDP_V4_FLOW: u32 = 0x02;
-        pub const SCTP_V4_FLOW: u32 = 0x03;
-        pub const TCP_V6_FLOW: u32 = 0x05;
-        pub const UDP_V6_FLOW: u32 = 0x06;
-        pub const SCTP_V6_FLOW: u32 = 0x07;
-        pub const IPV4_USER_FLOW: u32 = 0x0d;
-        pub const IPV6_USER_FLOW: u32 = 0x0e;
-        pub const IPV4_FLOW: u32 = 0x10;
-        pub const IPV6_FLOW: u32 = 0x11;
-        pub const ETHER_FLOW: u32 = 0x12;
-        pub const FLOW_EXT: u32 = 0x8000_0000;
-        pub const FLOW_MAC_EXT: u32 = 0x4000_0000;
-        pub const FLOW_RSS: u32 = 0x2000_0000;
-        pub const RX_CLS_FLOW_DISC: u64 = u64::MAX;
-        pub const ETH_RX_NFC_IP4: u8 = 1;
-        pub const VLAN_VID_MASK: u16 = 0x0fff;
-        pub const VLAN_PRIO_MASK: u16 = 0xe000;
-
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-        pub struct Ip4Header {
-            pub src: [u8; 4],
-            pub dst: [u8; 4],
-            pub src_port: u16,
-            pub dst_port: u16,
-            pub l4_4_bytes: [u8; 4],
-            pub tos: u8,
-            pub ip_ver: u8,
-            pub proto: u8,
-        }
-
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-        pub struct Ip6Header {
-            pub src: [u8; 16],
-            pub dst: [u8; 16],
-            pub src_port: u16,
-            pub dst_port: u16,
-            pub l4_4_bytes: [u8; 4],
-            pub tclass: u8,
-            pub l4_proto: u8,
-        }
-
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub enum FlowHeader {
-            Ether {
-                dst: [u8; 6],
-                src: [u8; 6],
-                proto: u16,
-            },
-            Ip4(Ip4Header),
-            Ip6(Ip6Header),
-        }
-
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-        pub struct FlowExtFields {
-            pub h_dest: [u8; 6],
-            pub vlan_etype: u16,
-            pub vlan_tci: u16,
-            pub data: [u8; 8],
-        }
-
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub struct FlowSpec {
-            pub flow_type: u32,
-            pub value: FlowHeader,
-            pub mask: FlowHeader,
-            pub ext: FlowExtFields,
-            pub ext_mask: FlowExtFields,
-        }
-
-        impl FlowSpec {
-            pub const fn base_type(&self) -> u32 {
-                self.flow_type & !(FLOW_EXT | FLOW_MAC_EXT | FLOW_RSS)
-            }
-            pub const fn is_ipv6(&self) -> bool {
-                matches!(self.value, FlowHeader::Ip6(_))
-            }
-        }
-
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-        pub struct RxnfcCaps {
-            pub max_rules: u16,
-            pub extended: bool,
-            pub table_size_in_data: bool,
-        }
-
-        #[derive(Clone, Debug, Default, PartialEq, Eq)]
-        pub struct FlowRule {
-            pub location: u16,
-            pub queue: u16,
-            pub ethertype: Option<u16>,
-            pub destination_mac: Option<[u8; 6]>,
-            pub source_mac: Option<[u8; 6]>,
-            pub vlan_priority: Option<u8>,
-            pub vlan_etype: Option<u16>,
-            pub vlan_tci: Option<u16>,
-            pub user_data: Option<[u8; 8]>,
-            pub user_mask: Option<[u8; 8]>,
-            pub default_queue: bool,
-            pub spec: Option<FlowSpec>,
-            pub drop: bool,
-        }
-    }
+    /// `narf_net::macsec`: the offload behind the kernel's MACsec core
+    /// (`ctl_macsec.rs`).
+    pub use super::super::ctl_macsec::macsec;
 
     /// `narf_net::bypass`: XDP. No program can be attached to a module
     /// interface (the classifier's attach path, `register_xdp_device`, is
@@ -841,7 +749,9 @@ pub mod narf_net {
             pub addresses: Vec<HwAddr>,
         }
 
-        /// `DeviceControl` (kept, not reachable through the KABI).
+        /// `DeviceControl`: `configure` is reached through
+        /// `narf_netif_set_config_callback`, `nic()` through
+        /// `narf_netif_set_ethtool_callback` (`ctl.rs`).
         pub trait DeviceControl: core::fmt::Debug + Send + Sync {
             fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
             fn nic(&self) -> Option<&dyn super::nic::NicControl> {
@@ -1226,8 +1136,10 @@ pub mod narf_net {
         }
 
         /// The driver's device control, reached by the stack through
-        /// `narf_netif_set_config_callback` (ethtool, `nic()`, is not).
+        /// `narf_netif_set_config_callback` and, for its ethtool ops
+        /// (`nic()`), `narf_netif_set_ethtool_callback`.
         pub fn set_device_control(name: &str, ops: Arc<dyn DeviceControl>) -> bool {
+            let ethtool = ops.clone();
             let Some((dev, ifindex)) = with_netif(name, |n| {
                 n.control = Some(ops);
                 (n.dev, n.ifindex)
@@ -1236,10 +1148,21 @@ pub mod narf_net {
             };
             // SAFETY: `config_upcall` is module text; the hook goes with the
             // interface at device teardown.
-            unsafe {
+            let ok = unsafe {
                 ffi::narf_netif_set_config_callback(dev, ifindex, config_upcall as usize, dev) == 0
-            }
+            };
+            super::super::super::ctl::attach_ethtool(dev, ifindex, ethtool);
+            ok
         }
+
+        /// The `(device token, ifindex)` of a module interface.
+        pub(crate) fn netif_of(name: &str) -> Option<(u64, u32)> {
+            with_netif(name, |n| (n.dev, n.ifindex))
+        }
+
+        /// `ETHTOOL_GDRVINFO`'s facts (`narf_netif_set_driver_info` /
+        /// `_set_fw_version`).
+        pub use super::super::super::ctl::{set_driver_fw_version, set_driver_info};
         pub fn set_tx_backpressure(
             _name: &str,
             _driver: Arc<dyn super::txq::TxBackpressure>,
