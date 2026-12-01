@@ -158,5 +158,6 @@ pub fn aq_drvinfo_init(nic: &Arc<AqNic>) -> AqResult {
         bus_loc: "",
     });
     narf_drivers_hwmon::registry::register_device(Arc::new(AqHwmon::new(nic.clone())));
+    crate::ethtool::aq_ethtool_init(nic);
     Ok(())
 }
