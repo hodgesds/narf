@@ -1724,6 +1724,12 @@ maps a driver/qdisc drop to packet-socket `ENOBUFS`, while legacy
 `packet_sendmsg_spkt` ignores it as Linux does. XDP `XDP_TX`/redirect
 (`send_on`, `send_on_ifindex`) bypass the taps as in Linux. `set_link_state`
 and `set_net_ns` raise `netdev_event` (`NETDEV_UP`/`DOWN`/`UNREGISTER`).
+Hook order is Linux's: a hook registered (`dev_add_pack`: socket creation,
+bind, `NETDEV_UP`, a fanout group's first member) goes to the head of its
+list, so each list runs newest first, sockets and fanout groups
+interleaved; `ptype_all` walks the namespace's unbound hooks then the
+device's, the protocol hooks the namespace's, then `orig_dev`'s, then
+`skb->dev`'s (`__netif_receive_skb_core`, `dev_queue_xmit_nit`).
 `iface::by_index_in`, `dev_set_promiscuity`, `dev_set_allmulti`,
 `dev_hw_addr_add`/`del` model `dev_get_by_index`, the promiscuity/allmulti
 reference counts (`NetIfaceSnapshot::promisc`/`allmulti`) and the device

@@ -333,3 +333,45 @@ fn smoke_fanout_defrag() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/fanout", smoke_fanout_defrag);
+
+/// `dev_add_pack` adds at the head of its list (`list_add_rcu`), so
+/// `__netif_receive_skb_core` runs the newest hook first: the namespace's
+/// unbound `ETH_P_ALL` hooks, then the device's, sockets and fanout groups
+/// interleaved by registration (`__fanout_link` registers the group's hook
+/// with its first member). A bind re-registers the hook at the head.
+fn smoke_fanout_hooks_run_newest_first() -> TestResult {
+    let ifindex = setup();
+    let id = |s: &Arc<PacketSock>| (false, Arc::as_ptr(s) as usize);
+    let a = PacketSock::create(0, SOCK_RAW, ETH_P_ALL.to_be(), 212_992);
+    let b = open(ifindex, 212_992);
+    let c = PacketSock::create(0, SOCK_RAW, ETH_P_ALL.to_be(), 212_992);
+    let d = open(ifindex, 212_992);
+    let r = (|| {
+        if d.fanout_add(u16::from(PACKET_FANOUT_LB), 0x5a5a, 0)
+            .is_err()
+        {
+            return TestResult::Fail("joining the fanout group failed");
+        }
+        let order = crate::raw_sock::__ptype_all_order_for_test(0, ifindex as u32);
+        let mine: Vec<_> = order
+            .iter()
+            .copied()
+            .filter(|h| [id(&a), id(&b), id(&c), (true, 0x5a5a)].contains(h))
+            .collect();
+        if mine != [id(&c), id(&a), (true, 0x5a5a), id(&b)] {
+            return TestResult::Fail("the hooks are not walked newest first, namespace list first");
+        }
+        if b.bind(None, ifindex, ETH_P_ALL.to_be()).is_err() {
+            return TestResult::Fail("rebinding failed");
+        }
+        let order = crate::raw_sock::__ptype_all_order_for_test(0, ifindex as u32);
+        let pos = |h| order.iter().position(|x| *x == h);
+        if pos(id(&b)) > pos((true, 0x5a5a)) {
+            return TestResult::Fail("a rebound hook did not move to the head of its list");
+        }
+        TestResult::Pass
+    })();
+    release(&[&a, &b, &c, &d]);
+    r
+}
+kernel_test_in!("net/fanout", smoke_fanout_hooks_run_newest_first);

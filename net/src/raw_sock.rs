@@ -246,6 +246,9 @@ struct Inner {
     bound_generation: Option<u64>,
     /// `PACKET_SOCK_RUNNING`: the hook is registered.
     running: bool,
+    /// When the hook was last registered ([`next_hook_seq`]): `dev_add_pack`
+    /// puts it at the head of its list, so later hooks run first.
+    hook_seq: u64,
     filter: Option<Arc<cbpf::Program>>,
     queue: VecDeque<PacketRecord>,
     timestamp_queue: VecDeque<PacketRecord>,
@@ -289,6 +292,15 @@ static SKLIST: IrqSafeSpinLock<Vec<Arc<PacketSock>>> = IrqSafeSpinLock::new(Vec:
 /// Number of sockets with a registered hook; lets the per-frame paths skip
 /// all work when nobody is listening.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// The registration clock of the hook lists ([`next_hook_seq`]).
+static HOOK_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// `dev_add_pack`'s `list_add_rcu(&pt->list, head)`: a hook registered now
+/// goes in front of every hook already on its list. The lists are walked in
+/// descending order of this stamp.
+fn next_hook_seq() -> u64 {
+    HOOK_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 impl PacketSock {
     /// `packet_create` after its checks: `po->num = protocol` and, for a
@@ -306,6 +318,7 @@ impl PacketSock {
                 bound_dev: None,
                 bound_generation: None,
                 running: false,
+                hook_seq: 0,
                 filter: None,
                 queue: VecDeque::new(),
                 timestamp_queue: VecDeque::new(),
@@ -1100,8 +1113,10 @@ fn register_prot_hook(g: &mut Inner) {
     if !g.running {
         g.running = true;
         RUNNING.fetch_add(1, Ordering::AcqRel);
-        if let Some(f) = &g.fanout {
-            f.link(g.me.clone());
+        match &g.fanout {
+            Some(f) => f.link(g.me.clone()),
+            // `dev_add_pack(&po->prot_hook)`.
+            None => g.hook_seq = next_hook_seq(),
         }
     }
 }
@@ -1189,29 +1204,66 @@ pub(crate) fn eth_skb_pkt_type(frame: &[u8], dev_addr: [u8; 6], hatype: u16) -> 
     }
 }
 
-/// Snapshot the hooks that match `(dev, protocol)` in `net_ns_id`.
-fn hooks(net_ns_id: u64, ifindex: u32, matches: impl Fn(u16) -> bool) -> Vec<Arc<PacketSock>> {
-    hooks_on(net_ns_id, &[ifindex], matches)
+/// One entry of a hook list: a packet socket's own `prot_hook`, or a
+/// fanout group's (`match->prot_hook`, `packet_rcv_fanout`).
+enum Hook {
+    Sock(Arc<PacketSock>),
+    Group(Arc<Fanout>),
 }
 
-/// The hooks that match `protocol` and are either unbound or bound to one
-/// of `devs` (`ptype_head`: an unbound hook is on the namespace list, a
-/// bound one on its device's list).
-fn hooks_on(net_ns_id: u64, devs: &[u32], matches: impl Fn(u16) -> bool) -> Vec<Arc<PacketSock>> {
-    SKLIST
+/// The packet hooks of one list for a matching protocol, in Linux's walk
+/// order (newest first, `dev_add_pack`): `dev` `None` is the namespace's
+/// list of unbound hooks (`net->ptype_all` / `net->ptype_specific`, by
+/// `ptype_head` for an `af_packet_net` hook), `Some(ifindex)` that device's
+/// own (`dev->ptype_all` / `dev->ptype_specific`). Sockets and fanout
+/// groups share the lists.
+fn ptype_list(net_ns_id: u64, dev: Option<u32>, matches: impl Fn(u16) -> bool) -> Vec<Hook> {
+    let mut list: Vec<(u64, Hook)> = SKLIST
         .lock()
         .iter()
         .filter(|s| s.net_ns_id == net_ns_id)
-        .filter(|s| {
+        .filter_map(|s| {
             let g = s.inner.lock();
             // A fanout member's own hook is off the lists; its group's is on.
-            g.running
-                && g.fanout.is_none()
-                && g.bound_dev.is_none_or(|d| devs.contains(&d))
-                && matches(g.num)
+            (g.running && g.fanout.is_none() && g.bound_dev == dev && matches(g.num))
+                .then(|| (g.hook_seq, Hook::Sock(s.clone())))
         })
-        .cloned()
+        .collect();
+    {
+        let all = FANOUTS.lock();
+        for f in all.iter() {
+            if f.net_ns_id != net_ns_id || f.dev != dev || !matches(f.num) {
+                continue;
+            }
+            let st = f.state.lock();
+            if !st.arr.is_empty() {
+                list.push((st.hook_seq, Hook::Group(f.clone())));
+            }
+        }
+    }
+    list.sort_by(|a, b| b.0.cmp(&a.0));
+    list.into_iter().map(|(_, h)| h).collect()
+}
+
+/// Tests: the `ptype_all` walk for `ifindex` as `(group?, id)` — a fanout
+/// group's id, or a socket's address.
+#[doc(hidden)]
+pub fn __ptype_all_order_for_test(net_ns_id: u64, ifindex: u32) -> Vec<(bool, usize)> {
+    ptype_all(net_ns_id, ifindex)
+        .into_iter()
+        .map(|h| match h {
+            Hook::Sock(s) => (false, Arc::as_ptr(&s) as usize),
+            Hook::Group(f) => (true, usize::from(f.id)),
+        })
         .collect()
+}
+
+/// `ptype_all` hooks for a frame on `ifindex`: the namespace's list, then the
+/// device's (`__netif_receive_skb_core`, `dev_queue_xmit_nit`).
+fn ptype_all(net_ns_id: u64, ifindex: u32) -> Vec<Hook> {
+    let mut hooks = ptype_list(net_ns_id, None, |num| num == ETH_P_ALL);
+    hooks.extend(ptype_list(net_ns_id, Some(ifindex), |num| num == ETH_P_ALL));
+    hooks
 }
 
 /// mac80211 monitor ingress: no Ethernet header or protocol-stack delivery.
@@ -1237,10 +1289,20 @@ pub(crate) fn monitor_receive(dev: &NetIfaceSnapshot, frame: &[u8]) {
         csum_unnecessary: false,
         gso_tcp: false,
     };
-    for sock in hooks(dev.net_ns_id, dev.ifindex, |num| {
-        num == ETH_P_ALL || num == ETH_P_802_2
-    }) {
-        sock.rcv(&dev, dev.ifindex, dev.ifindex, &skb);
+    // `__netif_receive_skb_core`: the `ptype_all` lists, then the
+    // `ETH_P_802_2` ones (`ptype_specific` of the namespace and the device).
+    let mut hooks = ptype_all(dev.net_ns_id, dev.ifindex);
+    let llc = |num| num == ETH_P_802_2;
+    hooks.extend(ptype_list(dev.net_ns_id, None, llc));
+    hooks.extend(ptype_list(dev.net_ns_id, Some(dev.ifindex), llc));
+    for hook in hooks {
+        match hook {
+            Hook::Sock(sock) => sock.rcv(&dev, dev.ifindex, dev.ifindex, &skb),
+            Hook::Group(f) => {
+                let hook_dev = f.dev.unwrap_or(dev.ifindex);
+                packet_rcv_fanout(&f, &dev, dev.ifindex, hook_dev, &skb);
+            }
+        }
     }
 }
 
@@ -1300,25 +1362,29 @@ fn hooks_live(dev: &NetIfaceSnapshot) -> bool {
 }
 
 /// `__netif_receive_skb_core`'s `ptype_all` walk for one round: the
-/// namespace's unbound `ETH_P_ALL` hooks, then `dev`'s own.
+/// namespace's unbound `ETH_P_ALL` hooks, then `dev`'s own, each list newest
+/// first, sockets and fanout groups interleaved as registered.
 pub(crate) fn deliver_ptype_all(dev: &NetIfaceSnapshot, skb: &crate::rx_core::RxSkb<'_>) {
     if !hooks_live(dev) || skb.frame.len() < ETH_HDR_LEN {
         return;
     }
     let net_dev = NetDev::from_snapshot(dev);
     let view = hook_skb(skb);
-    for sock in hooks(net_dev.net_ns_id, net_dev.ifindex, |num| num == ETH_P_ALL) {
-        sock.rcv(&net_dev, dev.ifindex, dev.ifindex, &view);
-    }
-    for f in fanout_hooks(net_dev.net_ns_id, &[dev.ifindex], |num| num == ETH_P_ALL) {
-        let hook_dev = f.dev.unwrap_or(dev.ifindex);
-        packet_rcv_fanout(&f, &net_dev, dev.ifindex, hook_dev, &view);
+    for hook in ptype_all(net_dev.net_ns_id, dev.ifindex) {
+        match hook {
+            Hook::Sock(sock) => sock.rcv(&net_dev, dev.ifindex, dev.ifindex, &view),
+            Hook::Group(f) => {
+                let hook_dev = f.dev.unwrap_or(dev.ifindex);
+                packet_rcv_fanout(&f, &net_dev, dev.ifindex, hook_dev, &view);
+            }
+        }
     }
 }
 
-/// `deliver_ptype_list_skb` over `ptype_base[protocol]`, the namespace's
-/// specific list, `orig_dev->ptype_specific` and, for a frame another
-/// device took over (a VLAN device), `skb->dev->ptype_specific`. `dev` is
+/// `deliver_ptype_list_skb` over the namespace's specific list (unbound
+/// hooks; `ptype_base[protocol]` holds only the stack's own handlers),
+/// `orig_dev->ptype_specific` and, for a frame another device took over (a
+/// VLAN device), `skb->dev->ptype_specific`, each newest first. `dev` is
 /// `skb->dev`, `orig` the device the frame arrived on.
 pub(crate) fn deliver_ptype_base(
     dev: &NetIfaceSnapshot,
@@ -1331,18 +1397,24 @@ pub(crate) fn deliver_ptype_base(
     let net_dev = NetDev::from_snapshot(dev);
     let view = hook_skb(skb);
     let protocol = skb.protocol;
-    let devs = [dev.ifindex, orig.ifindex];
-    for sock in hooks_on(net_dev.net_ns_id, &devs, |num| {
-        num == protocol && num != ETH_P_ALL
-    }) {
-        let hook_dev = sock.inner.lock().bound_dev.unwrap_or(dev.ifindex);
-        sock.rcv(&net_dev, orig.ifindex, hook_dev, &view);
+    let matches = |num: u16| num == protocol && num != ETH_P_ALL;
+    let ns = net_dev.net_ns_id;
+    let mut hooks = ptype_list(ns, None, matches);
+    hooks.extend(ptype_list(ns, Some(orig.ifindex), matches));
+    if dev.ifindex != orig.ifindex {
+        hooks.extend(ptype_list(ns, Some(dev.ifindex), matches));
     }
-    for f in fanout_hooks(net_dev.net_ns_id, &devs, |num| {
-        num == protocol && num != ETH_P_ALL
-    }) {
-        let hook_dev = f.dev.unwrap_or(dev.ifindex);
-        packet_rcv_fanout(&f, &net_dev, orig.ifindex, hook_dev, &view);
+    for hook in hooks {
+        match hook {
+            Hook::Sock(sock) => {
+                let hook_dev = sock.inner.lock().bound_dev.unwrap_or(dev.ifindex);
+                sock.rcv(&net_dev, orig.ifindex, hook_dev, &view);
+            }
+            Hook::Group(f) => {
+                let hook_dev = f.dev.unwrap_or(dev.ifindex);
+                packet_rcv_fanout(&f, &net_dev, orig.ifindex, hook_dev, &view);
+            }
+        }
     }
 }
 
@@ -1391,25 +1463,29 @@ pub fn dev_queue_xmit_nit(
         csum_unnecessary: false,
         gso_tcp: false,
     };
-    for sock in hooks(dev.net_ns_id, dev.ifindex, |num| num == ETH_P_ALL) {
-        if origin.is_some_and(|o| core::ptr::eq(o, Arc::as_ptr(&sock))) {
-            continue;
-        }
-        if sock.inner.lock().opts.ignore_outgoing {
-            continue;
-        }
-        sock.rcv(&dev, dev.ifindex, dev.ifindex, &skb);
-    }
     // Fanout groups on `ptype_all`: `PACKET_FANOUT_FLAG_IGNORE_OUTGOING`
     // skips, and so does the sender's own group (`skb_loop_sk` →
     // `match_fanout_group`).
     let origin_group = origin.and_then(|o| o.inner.lock().fanout.clone());
-    for f in fanout_hooks(dev.net_ns_id, &[dev.ifindex], |num| num == ETH_P_ALL) {
-        if f.ignore_outgoing || origin_group.as_ref().is_some_and(|o| Arc::ptr_eq(o, &f)) {
-            continue;
+    for hook in ptype_all(dev.net_ns_id, dev.ifindex) {
+        match hook {
+            Hook::Sock(sock) => {
+                if origin.is_some_and(|o| core::ptr::eq(o, Arc::as_ptr(&sock))) {
+                    continue;
+                }
+                if sock.inner.lock().opts.ignore_outgoing {
+                    continue;
+                }
+                sock.rcv(&dev, dev.ifindex, dev.ifindex, &skb);
+            }
+            Hook::Group(f) => {
+                if f.ignore_outgoing || origin_group.as_ref().is_some_and(|o| Arc::ptr_eq(o, &f)) {
+                    continue;
+                }
+                let hook_dev = f.dev.unwrap_or(dev.ifindex);
+                packet_rcv_fanout(&f, &dev, dev.ifindex, hook_dev, &skb);
+            }
         }
-        let hook_dev = f.dev.unwrap_or(dev.ifindex);
-        packet_rcv_fanout(&f, &dev, dev.ifindex, hook_dev, &skb);
     }
 }
 
@@ -1800,6 +1876,9 @@ pub struct Fanout {
 struct FanoutState {
     /// `f->arr[0 .. num_members]`: the members whose hook is registered.
     arr: Vec<Weak<PacketSock>>,
+    /// When `match->prot_hook` was last added to its list (the first member
+    /// linking, [`next_hook_seq`]).
+    hook_seq: u64,
     /// `sk_ref`: every member, linked or not.
     sk_ref: u32,
     /// `f->bpf_prog` (CBPF mode).
@@ -1811,9 +1890,14 @@ impl Fanout {
         self.flags & (flag >> 8) as u8 != 0
     }
 
-    /// `__fanout_link`.
+    /// `__fanout_link`: the first member registers the group's hook
+    /// (`dev_add_pack(&f->prot_hook)`).
     fn link(&self, me: Weak<PacketSock>) {
-        self.state.lock().arr.push(me);
+        let mut st = self.state.lock();
+        st.arr.push(me);
+        if st.arr.len() == 1 {
+            st.hook_seq = next_hook_seq();
+        }
     }
 
     /// `__fanout_unlink`: the last member moves into the hole.
@@ -1829,23 +1913,6 @@ impl Fanout {
 static FANOUTS: IrqSafeSpinLock<Vec<Arc<Fanout>>> = IrqSafeSpinLock::new(Vec::new());
 /// `fanout_next_id`.
 static FANOUT_NEXT_ID: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
-
-/// The groups on the hook lists for `devs` and a matching protocol.
-fn fanout_hooks(net_ns_id: u64, devs: &[u32], matches: impl Fn(u16) -> bool) -> Vec<Arc<Fanout>> {
-    let all = FANOUTS.lock();
-    if all.is_empty() {
-        return Vec::new();
-    }
-    all.iter()
-        .filter(|f| {
-            f.net_ns_id == net_ns_id
-                && f.dev.is_none_or(|d| devs.contains(&d))
-                && matches(f.num)
-                && !f.state.lock().arr.is_empty()
-        })
-        .cloned()
-        .collect()
-}
 
 /// `__packet_rcv_has_room` for a socket without a ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
