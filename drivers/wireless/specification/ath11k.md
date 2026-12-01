@@ -567,7 +567,11 @@ the transport, the QMI session, `Htc`, the HTT / WMI endpoints
 `svc_map` (SERVICE_READY + SERVICE_AVAILABLE), `svc_ext`
 (`ServiceReadyExt`: hw modes, MAC/PHY caps, per-pdev band / HT / VHT /
 HE caps for the mac layer, HAL reg caps), `dma_ring_caps`, `ready` +
-`mac_addr` (WMI READY), `reg_info` (latest REG_CHAN_LIST_CC[_EXT]),
+`mac_addr` (WMI READY), `reg_info` (the start-up REG_CHAN_LIST_CC[_EXT]
+Linux builds `default_regd` from: the first event
+`mac_reg::is_default_regd_source` accepts — PASS status, a host pdev's
+phy, buildable rules; WCN6855's phy-1 copies and failed-status events
+never replace it),
 `seen` bits, `state` (`Idle` / `Ready` / `Failed(err)`), `stats`.
 
 - `Hif` — `shadow_reg_v2`, `init_pipes`, `start` (`ath11k_hif_start`),
@@ -836,7 +840,10 @@ physical-radio DFS non-occupancy table.
 
 **`Mac<P, D>`**: `new(wmi, dp, DeviceCaps, MacConfig, initial_reg)`
 (`ath11k_mac_register`: wiphy bands from `hal_reg_cap`, the default
-regdomain from the start-up REG_CHAN_LIST_CC, world regd otherwise),
+regdomain from the core's `reg_info` seed, world regd otherwise; the
+core's queued start-up REG events reach the MAC after `new`, so an
+accepted event that finds no default yet is applied then and, on a
+started pdev, re-sends WMI_SCAN_CHAN_LIST like any `new_regd` update),
 `start()` (`ath11k_mac_op_start`), `add_interface()`
 (`ieee80211_do_open` → `ath11k_mac_op_add_interface`, ERP reset,
 `ieee80211_set_wmm_default` → `conf_tx` ×4), `scan(&ScanRequest) ->

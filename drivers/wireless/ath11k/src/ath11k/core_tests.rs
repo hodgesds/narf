@@ -201,6 +201,9 @@ pub(super) struct Script {
     pub(super) extra: Vec<(u32, Vec<u8>)>,
     /// Answer HTT VERSION_REQ (msg type 0) with VERSION_CONF.
     pub(super) htt_version_conf: bool,
+    /// REG_CHAN_LIST events after READY, in order, instead of the one
+    /// [`reg_ext_event`] (needs `reg_cc_ext`).
+    pub(super) reg_events: Option<Vec<Vec<u8>>>,
 }
 
 impl Default for Script {
@@ -224,6 +227,7 @@ impl Default for Script {
             return_init_credit: true,
             extra: Vec::new(),
             htt_version_conf: true,
+            reg_events: None,
         }
     }
 }
@@ -293,6 +297,29 @@ fn reg_ext_event() -> Vec<u8> {
                 wmi::WMI_TAG_REG_CHAN_LIST_CC_EXT_EVENT,
                 &le(&ext_fixed(1, 1, 0, 0)),
             ),
+            tlv(
+                wmi::WMI_TAG_ARRAY_STRUCT,
+                &cat(&[
+                    ext_rule(2402, 2482, 40, 20, 0),
+                    ext_rule(5170, 5730, 160, 23, 0),
+                ]),
+            ),
+        ],
+    )
+}
+
+/// A REG_CHAN_LIST_CC_EXT event like [`reg_ext_event`] with the given
+/// host `status_code` (`enum cc_setting_code`, wmi.h: 0 = PASS,
+/// 1 = CURRENT_ALPHA2_NOT_FOUND ...), `phy_id` and alpha2.
+fn reg_ext_event_for(status: u32, phy_id: u32, alpha2: [u8; 2]) -> Vec<u8> {
+    let mut fixed = ext_fixed(1, 1, 0, 0);
+    fixed[0] = status;
+    fixed[1] = phy_id;
+    fixed[2] = u32::from_le_bytes([alpha2[0], alpha2[1], 0, 0]);
+    event(
+        wmi::WMI_REG_CHAN_LIST_CC_EXT_EVENTID,
+        &[
+            tlv(wmi::WMI_TAG_REG_CHAN_LIST_CC_EXT_EVENT, &le(&fixed)),
             tlv(
                 wmi::WMI_TAG_ARRAY_STRUCT,
                 &cat(&[
@@ -429,7 +456,14 @@ impl Fw {
                     };
                     self.wmi(ev, tr);
                     if self.s.reg_cc_ext {
-                        self.wmi(reg_ext_event(), &[]);
+                        match self.s.reg_events.take() {
+                            Some(evs) => {
+                                for e in evs {
+                                    self.wmi(e, &[]);
+                                }
+                            }
+                            None => self.wmi(reg_ext_event(), &[]),
+                        }
                     }
                 } else if !tr.is_empty() {
                     // Credit report alone (trailer-only frame).
@@ -874,6 +908,107 @@ fn smoke_ath11k_core_bring_up_order_wcn6855() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_core_bring_up_order_wcn6855
+);
+
+/// The default regdomain seed is the event Linux builds `default_regd`
+/// from, whatever arrives after it (`ath11k_reg_handle_chan_list`,
+/// reg.c:874-980, run per event by `ath11k_reg_chan_list_event`).
+/// WCN6855 firmware sends one REG event per phy (84eee3c845d3), and on
+/// the 21ME a rejected country answers with a failed-status event.
+fn smoke_ath11k_core_reg_seed_is_linux_default() -> TestResult {
+    // (events in arrival order, expected seed (phy, alpha2), label).
+    // Oracle: Linux reg.c — status != PASS returns before any state
+    // (886-892); phy_id >= num_radios (1, single-pdev) with phy_id <
+    // num_rxdma_per_pdev (2) returns 0 untouched (908-920); the first
+    // accepted event becomes default_regd (966-980), later ones new_regd.
+    const PASS: u32 = 0;
+    const ALPHA2_NOT_FOUND: u32 = 1;
+    let cases: [(Vec<Vec<u8>>, Option<(u32, [u8; 2])>, &str); 6] = [
+        (
+            vec![
+                reg_ext_event_for(PASS, 0, *b"DE"),
+                reg_ext_event_for(PASS, 1, *b"DE"),
+            ],
+            Some((0, *b"DE")),
+            "phy1 copy last: default stays phy0's",
+        ),
+        (
+            vec![
+                reg_ext_event_for(PASS, 0, *b"DE"),
+                reg_ext_event_for(ALPHA2_NOT_FOUND, 0, *b"US"),
+            ],
+            Some((0, *b"DE")),
+            "failed-status event last: default stays the PASS one",
+        ),
+        (
+            vec![
+                reg_ext_event_for(PASS, 0, *b"DE"),
+                reg_ext_event_for(ALPHA2_NOT_FOUND, 0, *b"US"),
+                reg_ext_event_for(ALPHA2_NOT_FOUND, 1, *b"US"),
+            ],
+            Some((0, *b"DE")),
+            "rejected country on both phys (21ME): default kept",
+        ),
+        (
+            vec![
+                reg_ext_event_for(PASS, 1, *b"US"),
+                reg_ext_event_for(PASS, 0, *b"DE"),
+            ],
+            Some((0, *b"DE")),
+            "phy1 first: the later phy0 event is the default",
+        ),
+        (
+            vec![
+                reg_ext_event_for(PASS, 0, *b"DE"),
+                reg_ext_event_for(PASS, 0, *b"US"),
+            ],
+            Some((0, *b"DE")),
+            "second accepted event is new_regd, not the default",
+        ),
+        (
+            vec![
+                reg_ext_event_for(ALPHA2_NOT_FOUND, 0, *b"US"),
+                reg_ext_event_for(PASS, 1, *b"US"),
+            ],
+            None,
+            "no accepted event: no seed (world regd at registration)",
+        ),
+    ];
+    for (events, want, label) in cases {
+        let n = events.len();
+        let (mut core, trace) = fake_core(Script {
+            reg_events: Some(events),
+            ..Script::default()
+        });
+        let mut h = hooks(&trace);
+        let (r, err, _, _) = bring_up(&mut core, &mut h);
+        if r.is_err() || err != 0 {
+            return TestResult::Fail(label);
+        }
+        let got = core.reg_info.as_ref().map(|i| (i.phy_id, i.alpha2));
+        if got != want {
+            return TestResult::Fail(label);
+        }
+        if let Some(i) = core.reg_info.as_ref() {
+            if i.status_code != 0 {
+                return TestResult::Fail(label);
+            }
+        }
+        // Every event still reaches the MAC, in order.
+        let regs = core
+            .queued_event_ids()
+            .iter()
+            .filter(|&&id| id == wmi::WMI_REG_CHAN_LIST_CC_EXT_EVENTID)
+            .count();
+        if regs != n || core.seen & seen::REG_CHAN_LIST == 0 {
+            return TestResult::Fail(label);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_core_reg_seed_is_linux_default
 );
 
 /// Without EXT2_MSG advertised, SERVICE_READY_EXT completes service

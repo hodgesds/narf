@@ -4215,6 +4215,117 @@ fn smoke_ath11k_mac_11d_new_country() -> TestResult {
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_11d_new_country);
 
+/// A legacy WMI_REG_CHAN_LIST_CC_EVENTID (`wmi_reg_chan_list_cc_event`,
+/// wmi.h:4532-4547: status, phy_id, alpha2, num_phy, country_id,
+/// domain_code, dfs_region, phybitmap, min/max bw 2g/5g, num 2g/5g)
+/// with 2.4 GHz 2400-2483 and the 5 GHz U-NII-2C rule 5490-5730, which
+/// `ath11k_world_regd` (reg.c:11-30) does not have.
+fn reg_cc_event(status: u32, phy_id: u32, alpha2: [u8; 2]) -> Vec<u8> {
+    let fixed = le(&[
+        status,
+        phy_id,
+        u32::from_le_bytes([alpha2[0], alpha2[1], 0, 0]),
+        2,
+        840,
+        0x3a,
+        1,
+        0,
+        20,
+        40,
+        20,
+        160,
+        1,
+        1,
+    ]);
+    let rule =
+        |s: u32, e: u32, bw: u32, p: u32, f: u32| le(&[12, s | (e << 16), bw | (p << 16), f]);
+    let mut rules = rule(2400, 2483, 40, 20, 0);
+    rules.extend(rule(5490, 5730, 160, 23, 0));
+    let mut ev = le(&[WMI_REG_CHAN_LIST_CC_EVENTID]);
+    ev.extend(tlv(WMI_TAG_REG_CHAN_LIST_CC_EVENT, &fixed));
+    ev.extend(tlv(WMI_TAG_ARRAY_STRUCT, &rules));
+    ev
+}
+
+/// REG-01: the MAC registered without a default (no accepted start-up
+/// event yet) and started from `ath11k_world_regd`. The first accepted
+/// event then arrives from the core's queue: Linux would have applied it
+/// at `ath11k_mac_register` and sent it with `ath11k_mac_op_start`'s
+/// `ath11k_reg_update_chan_list` (mac.c:6702), so the started pdev must
+/// get WMI_SCAN_CHAN_LIST again rather than keep the world table.
+fn smoke_ath11k_mac_reg_late_default_resends_chan_list() -> TestResult {
+    run(|| {
+        let (mut m, w) = new_mac(default_caps(), None, FwCfg::default());
+        ensure!(m.regd().alpha2 == *b"00", "world regd without a seed");
+        ensure!(
+            m.wiphy().get(5500).unwrap().flags & chan_flag::DISABLED != 0,
+            "world regd: ch100 disabled"
+        );
+        block(m.start()).unwrap();
+        take_sent(&w);
+        // Negative first: a failed-status and a phy-1 event build nothing
+        // (reg.c:886-892, 908-920) and send nothing.
+        w.lock().events.push_back(reg_cc_event(1, 0, *b"US"));
+        w.lock().events.push_back(reg_cc_event(0, 1, *b"US"));
+        let _ = block(m.poll());
+        ensure!(take_sent(&w).is_empty(), "rejected events send nothing");
+        ensure!(m.regd().alpha2 == *b"00", "rejected events keep world");
+        // The accepted phy-0 event: default regd, applied and re-sent.
+        w.lock().events.push_back(reg_cc_event(0, 0, *b"US"));
+        let _ = block(m.poll());
+        ensure!(m.regd().alpha2 == *b"US", "default regd applied");
+        ensure!(
+            m.wiphy().get(5500).unwrap().flags & chan_flag::DISABLED == 0,
+            "US default: ch100 enabled"
+        );
+        let sent = take_sent(&w);
+        ensure!(
+            !sent.is_empty() && sent == chan_list_cmds(&m),
+            "started pdev gets the default regd's channel list"
+        );
+        // The same event again (the core queue replays every start-up
+        // event): same alpha2, no new regd → ignored (reg.c:923-930).
+        w.lock().events.push_back(reg_cc_event(0, 0, *b"US"));
+        let _ = block(m.poll());
+        ensure!(take_sent(&w).is_empty(), "duplicate default ignored");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_reg_late_default_resends_chan_list
+);
+
+/// REG-01, not started: a late default updates the wiphy, but nothing
+/// is sent (the driver-initiated notifier returns unless
+/// `ar->state == ATH11K_STATE_ON`, reg.c:57-66); `start` then sends the
+/// default regd's table once.
+fn smoke_ath11k_mac_reg_late_default_before_start() -> TestResult {
+    run(|| {
+        let (mut m, w) = new_mac(default_caps(), None, FwCfg::default());
+        w.lock().events.push_back(reg_cc_event(0, 0, *b"US"));
+        let _ = block(m.poll());
+        ensure!(take_sent(&w).is_empty(), "nothing sent while stopped");
+        ensure!(m.regd().alpha2 == *b"US", "default regd applied");
+        block(m.start()).unwrap();
+        let sent = take_sent(&w);
+        let chan = chan_list_cmds(&m);
+        let lists = sent
+            .iter()
+            .filter(|c| c.cmd_id == WMI_SCAN_CHAN_LIST_CMDID)
+            .count();
+        ensure!(
+            lists == chan.len() && sent.windows(chan.len()).any(|win| win == &chan[..]),
+            "start sends the default regd's channel list once"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_reg_late_default_before_start
+);
+
 /// Unused helper kept for symmetry with the wiphy type in signatures.
 fn _wiphy_type(_: &Wiphy) {}
 

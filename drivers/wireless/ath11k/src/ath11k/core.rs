@@ -651,7 +651,11 @@ pub struct Ath11kCore<H: Hif, Q: QmiFw> {
     pub ready: Option<Ready>,
     /// `ab->mac_addr`.
     pub mac_addr: Option<[u8; 6]>,
-    /// Latest REG_CHAN_LIST_CC[_EXT] (`ab->default_regd` source).
+    /// The REG_CHAN_LIST_CC[_EXT] event Linux builds `ab->default_regd`
+    /// from: the first one `ath11k_reg_handle_chan_list` accepts
+    /// ([`super::mac_reg::is_default_regd_source`]). Failed-status and
+    /// per-phy duplicate events never replace it; every event is still
+    /// queued for the MAC.
     pub reg_info: Option<Box<RegInfo>>,
     /// `seen::*`.
     pub seen: u32,
@@ -953,7 +957,23 @@ impl<H: Hif, Q: QmiFw> Ath11kCore<H, Q> {
                 };
                 match r {
                     Ok(info) => {
-                        self.reg_info = Some(Box::new(info));
+                        // `ath11k_reg_chan_list_event` → `_handle_chan_list`
+                        // per event (wmi.c:7242-7275): a failed-status event
+                        // changes nothing (reg.c:886-892, the firmware keeps
+                        // its regd), WCN6855's phy-1 copy is dropped
+                        // (reg.c:908-920, 84eee3c845d3), and only the first
+                        // accepted event becomes `default_regd`
+                        // (reg.c:966-980). Later accepted events are
+                        // `new_regd` updates the MAC takes from the queue.
+                        if self.reg_info.is_none()
+                            && super::mac_reg::is_default_regd_source(
+                                &info,
+                                self.num_radios(),
+                                self.cfg.num_rxdma_per_pdev,
+                            )
+                        {
+                            self.reg_info = Some(Box::new(info));
+                        }
                         self.seen |= seen::REG_CHAN_LIST;
                     }
                     Err(e) => {

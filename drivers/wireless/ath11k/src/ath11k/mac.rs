@@ -4147,7 +4147,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     }
 
     /// `ath11k_reg_chan_list_event` → `ath11k_reg_handle_chan_list(…,
-    /// IEEE80211_REG_UNSET_AP)`.
+    /// IEEE80211_REG_UNSET_AP)`. NARF hands the MAC the core's queued
+    /// start-up events after [`Self::new`], so a `Default` here is one
+    /// Linux would already have applied at `ath11k_mac_register`: apply
+    /// it now and, as for `New` (`ath11k_regd_update_work` → the
+    /// driver-initiated notifier → `ath11k_reg_update_chan_list`), queue
+    /// the regd update so a started pdev gets WMI_SCAN_CHAN_LIST again
+    /// instead of keeping the channel table `start` sent from the world
+    /// regd.
     fn reg_event(&mut self, info: &RegInfo) {
         let kind = self.vdev_kind();
         match self.reg.handle_chan_list(
@@ -4158,7 +4165,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             self.cfg.num_rxdma_per_pdev,
         ) {
             Ok(RegUpdate::New) => self.pending.regd_update = true,
-            Ok(RegUpdate::Default) => self.wiphy.apply_regd(&self.reg.current()),
+            Ok(RegUpdate::Default) => {
+                self.wiphy.apply_regd(&self.reg.current());
+                self.pending.regd_update = true;
+            }
             Ok(RegUpdate::Unchanged) => {}
             Err(e) => {
                 let detail = match e {
