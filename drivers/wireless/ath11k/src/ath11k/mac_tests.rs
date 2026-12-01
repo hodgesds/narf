@@ -5254,6 +5254,133 @@ kernel_test_in!(
     smoke_ath11k_mac_ps_inactivity_time
 );
 
+/// [`beacon`] (open, channel 6) with capability bits added and elements
+/// appended.
+fn beacon_with(capab_or: u16, extra: &[u8]) -> Vec<u8> {
+    let mut b = beacon(&BSSID, SSID, 6, false);
+    // 24-byte header + 8-byte TSF + 2-byte beacon interval.
+    let cap = u16::from_le_bytes([b[34], b[35]]) | capab_or;
+    b[34..36].copy_from_slice(&cap.to_le_bytes());
+    b.extend_from_slice(extra);
+    b
+}
+
+/// `ieee80211_handle_pwr_constr` (net/mac80211/mlme.c:3205-3352) on the
+/// associated AP's beacons → `__ieee80211_recalc_txpower` (iface.c:47-74:
+/// min of the channel max power and `ap_power_level`) →
+/// `BSS_CHANGED_TXPOWER` → `ath11k_mac_txpower_recalc` (ath11k mac.c:735-790:
+/// `WMI_PDEV_PARAM_TXPOWER_LIMIT2G/5G` = 2 × dBm, skipped for a txpower ≤ 0).
+fn smoke_ath11k_mac_ap_power_constraint() -> TestResult {
+    run(|| {
+        const SPECTRUM_MGMT: u16 = 1 << 8; // WLAN_CAPABILITY_SPECTRUM_MGMT
+        const RADIO_MEASURE: u16 = 1 << 12; // WLAN_CAPABILITY_RADIO_MEASURE
+        let (mut m, w) = open_ap_mac();
+        block(m.connect(&open_req())).unwrap();
+        take_sent(&w);
+        ensure!(
+            m.vif().and_then(|v| v.txpower) == Some(30),
+            "channel max (US 2.4 GHz 30 dBm) at association"
+        );
+        let txp = |dbm: u32| {
+            vec![
+                pdev(WMI_PDEV_PARAM_TXPOWER_LIMIT2G, 2 * dbm),
+                pdev(WMI_PDEV_PARAM_TXPOWER_LIMIT5G, 2 * dbm),
+            ]
+        };
+        // Country "US " with one subband triplet (first channel, count,
+        // max dBm): six data bytes, the minimum even length.
+        let country =
+            |first: u8, n: u8, dbm: i8| vec![7u8, 6, b'U', b'S', b' ', first, n, dbm as u8];
+        let pc = |db: u8| vec![32u8, 1, db];
+        let dtpc = |dbm: i8| vec![221u8, 6, 0x00, 0x40, 0x96, 0x00, dbm as u8, 0x00];
+        let cat = |parts: &[Vec<u8>]| parts.concat();
+        let step = |m: &mut TestMac, w: &Shared, capab: u16, extra: Vec<u8>| {
+            w.lock()
+                .events
+                .push_back(mgmt_rx_event(6, 50, 2437, 0, &beacon_with(capab, &extra)));
+            let _ = block(m.poll());
+            take_sent(w)
+        };
+        // Without Spectrum Management / Radio Measurement the Country
+        // element is not an 802.11h power limit.
+        let sent = step(&mut m, &w, 0, cat(&[country(1, 11, 20), pc(3)]));
+        ensure!(
+            sent.is_empty(),
+            "Country ignored without 802.11h capability"
+        );
+        // 20 dBm − 3 dB constraint = 17 dBm → 34.
+        let sent = step(&mut m, &w, SPECTRUM_MGMT, cat(&[country(1, 11, 20), pc(3)]));
+        ensure!(
+            same_cmds(&sent, &txp(17)),
+            "Power Constraint applied: 17 dBm"
+        );
+        ensure!(
+            m.vif().and_then(|v| v.txpower) == Some(17),
+            "bss txpower 17"
+        );
+        // Unchanged level: no BSS_CHANGED_TXPOWER.
+        let sent = step(&mut m, &w, SPECTRUM_MGMT, cat(&[country(1, 11, 20), pc(3)]));
+        ensure!(sent.is_empty(), "same level, no command");
+        // No power element at all: ieee80211_handle_pwr_constr returns 0 and
+        // keeps the previous level.
+        let sent = step(&mut m, &w, 0, Vec::new());
+        ensure!(
+            sent.is_empty() && m.vif().and_then(|v| v.txpower) == Some(17),
+            "level retained without power elements"
+        );
+        // A subband that does not cover channel 6 (step 1 on 2.4 GHz).
+        let sent = step(&mut m, &w, RADIO_MEASURE, cat(&[country(36, 4, 5), pc(3)]));
+        ensure!(sent.is_empty(), "triplet not covering the channel ignored");
+        // An operating (extension, ≥ 201) triplet is skipped; the padded
+        // two-triplet element (length 10) still matches 1..=11 at 15 dBm.
+        let ext = vec![7u8, 10, b'U', b'S', b' ', 201, 1, 0, 1, 11, 15, 0];
+        let sent = step(&mut m, &w, RADIO_MEASURE, cat(&[ext, pc(3)]));
+        ensure!(
+            same_cmds(&sent, &txp(12)),
+            "15 − 3 after an extension triplet"
+        );
+        // Cisco DTPC alone: its signed level.
+        let sent = step(&mut m, &w, 0, dtpc(10));
+        ensure!(same_cmds(&sent, &txp(10)), "Cisco DTPC 10 dBm");
+        // Both: the smaller of 802.11h (17) and DTPC.
+        let sent = step(
+            &mut m,
+            &w,
+            SPECTRUM_MGMT,
+            cat(&[country(1, 11, 20), pc(3), dtpc(25)]),
+        );
+        ensure!(same_cmds(&sent, &txp(17)), "802.11h 17 < DTPC 25");
+        let sent = step(
+            &mut m,
+            &w,
+            SPECTRUM_MGMT,
+            cat(&[country(1, 11, 20), pc(3), dtpc(9)]),
+        );
+        ensure!(same_cmds(&sent, &txp(9)), "DTPC 9 < 802.11h 17");
+        // An AP level above the channel maximum leaves the channel max.
+        let sent = step(&mut m, &w, SPECTRUM_MGMT, country(1, 11, 40));
+        ensure!(same_cmds(&sent, &txp(30)), "min(channel 30, AP 40) = 30");
+        // 2 − 5 floors at 0; ath11k_mac_txpower_recalc skips txpower ≤ 0.
+        let sent = step(&mut m, &w, SPECTRUM_MGMT, cat(&[country(1, 11, 2), pc(5)]));
+        ensure!(
+            sent.is_empty() && m.vif().and_then(|v| v.txpower) == Some(0),
+            "0 dBm is recorded but not sent"
+        );
+        // An odd-length Country element is invalid.
+        let odd = vec![7u8, 7, b'U', b'S', b' ', 1, 11, 20, 0];
+        let sent = step(&mut m, &w, SPECTRUM_MGMT, odd);
+        ensure!(
+            sent.is_empty() && m.vif().and_then(|v| v.txpower) == Some(0),
+            "invalid Country element ignored"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_ap_power_constraint
+);
+
 /// `ieee80211_sta_process_chanswitch` through ath11k's live-vdev restart:
 /// a mode-1 beacon CSA closes data immediately, waits `(count - 1)` TBTTs,
 /// sends `WMI_VDEV_RESTART_REQUEST`, and only releases data after a beacon on

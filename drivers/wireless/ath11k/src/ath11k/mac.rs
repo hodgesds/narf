@@ -1284,6 +1284,10 @@ pub struct Link {
     /// `ieee80211_mgd_probe_ap` to probe the AP; cleared by the probe's
     /// result or a beacon (`ieee80211_reset_ap_probe`).
     pub connection_poll: bool,
+    /// `link->ap_power_level` (dBm) from the associated AP's beacons
+    /// (`ieee80211_handle_pwr_constr`); `None` is
+    /// `IEEE80211_UNSET_POWER_LEVEL`.
+    pub ap_power_level: Option<i32>,
     pub loss: Option<LinkLoss>,
     /// `ieee80211_mgd_assoc`'s `uapsd` / `wmm` decisions.
     pub wmm: bool,
@@ -1556,6 +1560,9 @@ struct Pending {
     /// `ieee80211_rx_mgmt_beacon`): its DTIM period (`?: 1`) waits for the
     /// deferred `ieee80211_recalc_ps_vif` + `BSS_CHANGED_BEACON_INFO`.
     first_beacon_dtim: Option<u32>,
+    /// A beacon changed `ap_power_level`: `BSS_CHANGED_TXPOWER` waits for
+    /// the deferred `ath11k_mac_txpower_recalc`.
+    station_txpower: bool,
     /// Software CQM RSSI threshold crossings from associated-AP beacons.
     cqm_rssi: Vec<CqmRssiEvent>,
     /// Pdev-wide BSS channel-counter samples. The runtime drains these into
@@ -5423,7 +5430,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             return;
         }
         self.vif.as_mut().unwrap().chanctx = Some(csa.def);
-        self.vif.as_mut().unwrap().txpower = self.wiphy.get(csa.def.freq).map(|c| c.max_power);
+        // The chanctx change recomputes bss_conf.txpower with the AP's
+        // retained ap_power_level.
+        let power = self.station_txpower(&csa.def);
+        self.vif.as_mut().unwrap().txpower = power;
         if let Err(error) = self.txpower_recalc().await {
             error.report("CSA txpower");
         }
@@ -5469,6 +5479,108 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             .await;
     }
 
+    /// `ieee80211_find_80211h_pwr_constr`, `ieee80211_find_cisco_dtpc` and
+    /// the level choice of `ieee80211_handle_pwr_constr`
+    /// (net/mac80211/mlme.c:3205-3352) for a beacon on the operating channel
+    /// `freq`. The 802.11h level is the Country element's channel power
+    /// minus the Power Constraint (floored at 0), only when the AP sets
+    /// Spectrum Management or Radio Measurement; a valid Cisco DTPC
+    /// vendor element (parse.c: OUI 00:40:96 type 0, length 6) gives a
+    /// signed dBm level; with both the smaller wins. `None` means neither
+    /// was advertised.
+    fn ap_power_level(
+        freq: u32,
+        band: Band,
+        capability: u16,
+        ies: &[u8],
+        pwr_constr: Option<u8>,
+    ) -> Option<i32> {
+        let mut level_80211h = None;
+        if capability & (capab::SPECTRUM_MGMT | capab::RADIO_MEASURE) != 0 {
+            if let Some(country) = frame::find_elem(ies, eid::COUNTRY) {
+                level_80211h = Self::country_chan_power(country, freq, band)
+                    .map(|chan_pwr| (chan_pwr - pwr_constr.unwrap_or(0) as i32).max(0));
+            }
+        }
+        // WLAN_EID_CISCO_VENDOR_SPECIFIC: the last valid element is kept.
+        let cisco = frame::elements(ies)
+            .0
+            .iter()
+            .rev()
+            .find(|e| {
+                e.id == eid::VENDOR_SPECIFIC
+                    && e.data.len() == 6
+                    && e.data[..4] == [0x00, 0x40, 0x96, 0x00]
+            })
+            .map(|e| e.data[4] as i8 as i32);
+        match (level_80211h, cisco) {
+            (Some(h), Some(c)) => Some(h.min(c)),
+            (h, c) => h.or(c),
+        }
+    }
+
+    /// `ieee80211_find_80211h_pwr_constr`'s Country-element walk: the
+    /// subband triplet covering the channel of `freq` (channel step 1 on
+    /// 2.4 GHz, 4 on 5 GHz; operating triplets ≥ 201 skipped). 6 GHz
+    /// triplets carry a reserved power field and are never used.
+    fn country_chan_power(country: &[u8], freq: u32, band: Band) -> Option<i32> {
+        // IEEE80211_COUNTRY_IE_MIN_LEN, even length.
+        if country.len() % 2 != 0 || country.len() < 6 {
+            return None;
+        }
+        let step = match band {
+            Band::Ghz2 => 1u32,
+            Band::Ghz5 => 4,
+            Band::Ghz6 => return None,
+        };
+        let chan = frame::freq_to_channel(freq);
+        for t in country[3..].chunks_exact(3) {
+            let first = t[0] as u32;
+            // IEEE80211_COUNTRY_EXTENSION_ID
+            if first >= 201 {
+                continue;
+            }
+            if (0..t[1] as u32).any(|i| first + i * step == chan) {
+                return Some(t[2] as i8 as i32);
+            }
+        }
+        None
+    }
+
+    /// `__ieee80211_recalc_txpower` for the station link: the operating
+    /// channel's `ieee80211_chandef_max_power` (the channel limit for every
+    /// width ath11k uses), capped by `ap_power_level`.
+    fn station_txpower(&self, def: &ChanDef) -> Option<i32> {
+        let max = self.wiphy.get(def.freq)?.max_power;
+        Some(match self.link.as_ref().and_then(|l| l.ap_power_level) {
+            Some(ap) => max.min(ap),
+            None => max,
+        })
+    }
+
+    /// `BSS_CHANGED_TXPOWER` after `ieee80211_handle_pwr_constr` changed the
+    /// AP level: `arvif->txpower = bss_conf->txpower` and
+    /// `ath11k_mac_txpower_recalc` (ath11k mac.c:3700-3706), only when the
+    /// recomputed power differs.
+    async fn station_txpower_deferred(&mut self) {
+        if !core::mem::take(&mut self.pending.station_txpower) {
+            return;
+        }
+        let Some(def) = self.vif.as_ref().and_then(|v| v.chanctx) else {
+            return;
+        };
+        let Some(power) = self.station_txpower(&def) else {
+            return;
+        };
+        if self.vif.as_ref().and_then(|v| v.txpower) == Some(power) {
+            return;
+        }
+        self.vif.as_mut().unwrap().txpower = Some(power);
+        if let Err(e) = self.txpower_recalc().await {
+            e.report("AP power constraint txpower");
+        }
+    }
+
     /// Send probe responses queued by management RX. `tx_mgmt_nowait` leaves
     /// the target descriptor live until the ordinary completion drain, which
     /// is exactly the mac80211 AP response ownership model.
@@ -5497,6 +5609,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.process_back().await;
         self.mfp_deferred().await;
         self.station_first_beacon().await;
+        self.station_txpower_deferred().await;
         self.finish_channel_switch().await;
         self.finish_ap_channel_switch().await;
         self.finish_ap_color_change().await;
@@ -9669,6 +9782,24 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                                 self.pending.first_beacon_dtim = Some(dtim as u32);
                             }
                             l.have_beacon = true;
+                            if l.assoc {
+                                // ieee80211_rx_mgmt_beacon →
+                                // ieee80211_handle_pwr_constr on the
+                                // operating channel; no advertised level
+                                // leaves the previous one in place.
+                                if let Some(level) = Self::ap_power_level(
+                                    l.def.freq,
+                                    l.def.band,
+                                    b.capability,
+                                    b.ies,
+                                    ies.power_constraint,
+                                ) {
+                                    if l.ap_power_level != Some(level) {
+                                        l.ap_power_level = Some(level);
+                                        self.pending.station_txpower = true;
+                                    }
+                                }
+                            }
                             l.last_signal = Some(st.signal);
                             l.bss.capability = b.capability;
                             l.bss.beacon_int = b.beacon_int;
@@ -10845,6 +10976,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             have_beacon: bss.beacon_ies.is_some(),
             conn_loss_deadline: None,
             connection_poll: false,
+            ap_power_level: None,
             loss: None,
             wmm: ies.wmm_used,
             wmm_last_param_set: None,

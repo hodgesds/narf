@@ -963,6 +963,15 @@ beacon has been seen — from the cfg80211 BSS's beacon IEs at association,
 or on the first associated beacon, which also programs
 `WMI_VDEV_PARAM_DTIM_PERIOD` (`elems->dtim_period ?: 1`), as
 `ieee80211_rx_mgmt_beacon`'s `!have_beacon` branch does.
+Station TX power follows `__ieee80211_recalc_txpower`: the operating
+channel's maximum, capped by the AP level `ieee80211_handle_pwr_constr`
+derives from each associated beacon (Country-element channel power minus
+the Power Constraint when the AP sets Spectrum Management or Radio
+Measurement, and the Cisco DTPC level; the smaller wins, an absent level
+keeps the previous one, CSA keeps it across the restart);
+`ath11k_mac_txpower_recalc` then writes the 2.4 / 5 GHz pdev limits. The
+user power level and Linux's minimum across the pdev's vifs are not
+modelled: each `Mac` writes its own vif's value.
 `set_cqm_rssi(Option<CqmRssiConfig>)` retains mac80211's software CQM policy:
 no ath11k WMI command is required because this profile does not filter
 associated AP beacons. It exposes CQM_RSSI_LIST and uses their four-sample
