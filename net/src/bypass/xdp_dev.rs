@@ -517,7 +517,16 @@ fn dev_xdp_attach_locked(iface: &str, req: XdpAttachReq) -> Result<(), ClassifyE
     if cur.as_ref().is_some_and(|s| s.link.is_some()) {
         return Err(attach_err(EBUSY, "Can't replace active BPF XDP link"));
     }
-    // (netdev_for_each_upper_dev_rcu: NARF has no upper devices.)
+    // Don't allow if an upper device already has a program
+    // (`netdev_for_each_upper_dev_rcu`: VLAN devices).
+    for upper in crate::vlan::upper_devs(iface) {
+        if dev_xdp_prog_count(&upper) > 0 {
+            return Err(attach_err(
+                EEXIST,
+                "Cannot attach when an upper device already has a program",
+            ));
+        }
+    }
     let cur_prog = cur.as_ref().map(|s| s.prog.clone());
     // Can't replace attached prog with link.
     if req.link.is_some() && cur_prog.is_some() {

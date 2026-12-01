@@ -424,7 +424,9 @@ core's refusals, `ClassifyError::Device(errno)` for the driver's):
 mode is native when the interface registered an `XdpDevice` (`ndo_bpf`), else
 generic; native and generic are exclusive (`-EEXIST`); native / offload
 without a driver is `-EOPNOTSUPP`; links and programs do not replace each
-other (`-EBUSY`). All of it, and `register_xdp_device` /
+other (`-EBUSY`); a device one of whose upper devices (`vlan::upper_devs`,
+its VLAN devices) has a program refuses with `-EEXIST` ("Cannot attach when
+an upper device already has a program"). All of it, and `register_xdp_device` /
 `unregister_xdp_device`, runs under `xdp_rtnl_lock()` (a sleep-pump spin, never
 an IRQ-masking lock), held across `ndo_bpf`. `install_xdp` / `remove_xdp`
 (`install_xdp_flags`, `remove_xdp_flags`, `install_xdp_link`,
@@ -2130,6 +2132,8 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
   address change runs `vlan_sync_address`; unregistering the link
   unregisters its VLAN devices. `RTM_DELLINK` of a VLAN device closes it,
   unregisters it and deletes its VID from the link.
+- `vlan::upper_devs(dev)` / `netdev_has_any_upper_dev(dev)`: the VLAN
+  devices on `dev` (`netdev_for_each_upper_dev_rcu`).
 - `ip -d link show`: `vlan_fill_info` (`IFLA_VLAN_PROTOCOL`, `IFLA_VLAN_ID`,
   `IFLA_VLAN_FLAGS {flags, ~0}` when non-zero, the QoS nests) and
   `IFLA_LINK`.

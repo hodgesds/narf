@@ -153,6 +153,23 @@ pub fn vlan_dev_info(name: &str) -> Option<(u32, u16, u16, u32)> {
         .map(|v| (v.real_ifindex, v.vid, v.proto, v.flags))
 }
 
+/// `netdev_for_each_upper_dev_rcu(dev, ...)`: the VLAN devices stacked on
+/// `name` (its only upper devices in NARF).
+pub fn upper_devs(name: &str) -> Vec<String> {
+    if !active() {
+        return Vec::new();
+    }
+    let Some(real) = iface::lookup(name) else {
+        return Vec::new();
+    };
+    on_real(real.ifindex).into_iter().map(|v| v.name).collect()
+}
+
+/// `netdev_has_any_upper_dev`.
+pub fn netdev_has_any_upper_dev(name: &str) -> bool {
+    !upper_devs(name).is_empty()
+}
+
 /// The parsed `IFLA_INFO_DATA` of a `vlan` link (`vlan_policy`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VlanData {
