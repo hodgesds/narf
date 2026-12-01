@@ -102,7 +102,7 @@ fn sibling_ap(u: &Up) -> Result<Sibling, &'static str> {
 }
 fn reservations(u: &Up) -> R {
     ensure!(
-        u.shared.operating_channels() == [2437, 5180, 0, 0],
+        u.shared.operating_channels() == [2437, 5180, 0],
         "recovery lost a retained STA/AP channel claim"
     );
     ensure!(
@@ -181,9 +181,7 @@ fn smoke_ath11k_native_recovery_failed_sibling_releases_only_closed_claim() -> T
             "firmware start failure did not fail sibling replay"
         );
         ensure!(
-            u.shared.is_dead()
-                && !s.dev.link_up()
-                && u.shared.operating_channels() == [2437, 0, 0, 0],
+            u.shared.is_dead() && !s.dev.link_up() && u.shared.operating_channels() == [2437, 0, 0],
             "failed sibling erased live STA claim or kept closed AP claim"
         );
         Ok(())
@@ -225,7 +223,7 @@ fn smoke_ath11k_native_recovery_cancelled_sibling_keeps_its_claim_and_dma() -> T
         u.dev.pause_wait.store(false, Ordering::Release);
         u.dev.step();
         ensure!(
-            u.shared.operating_channels() == [2437, 5180, 0, 0],
+            u.shared.operating_channels() == [2437, 5180, 0],
             "late native credit freed cancelled replay claim"
         );
         ensure!(

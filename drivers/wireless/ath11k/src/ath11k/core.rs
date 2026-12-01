@@ -466,8 +466,9 @@ pub struct CoreConfig {
     pub single_pdev_only: bool,
     pub num_rxdma_per_pdev: u32,
     pub max_radios: u8,
-    /// NARF's requested vdev resources (currently limited to three).
-    /// Local Linux's WCN6855-family hardware profile uses four.
+    /// `hw_params.num_vdevs`: the vdev count requested in
+    /// `wmi_resource_config` (`ath11k_init_wmi_config_qca6390` /
+    /// `_ipq8074`) and the size of the host's vdev slot space.
     pub num_vdevs: u32,
     /// `hw_params.num_peers` (the multi-pdev WMI resource config).
     pub num_peers: u32,
@@ -485,7 +486,12 @@ pub struct CoreConfig {
 impl CoreConfig {
     /// `ath11k_hw_params[]` for the parts the core supports:
     /// QCA6390 and WCN6855-layout families share Linux's single-pdev,
-    /// two-RXDMA, four-vdev resource configuration and HTC service map.
+    /// two-RXDMA resource configuration and HTC service map, with
+    /// `num_vdevs = 2 + 1` (core.c: "qca6390 hw2.0", "wcn6855 hw2.0",
+    /// "wcn6855 hw2.1", "qca2066 hw2.1", "qca6698aq hw2.1"; set by
+    /// f019f4dff2e4 "support 2 station interfaces", which also made
+    /// `ath11k_init_wmi_config_qca6390` send `hw_params.num_vdevs`
+    /// instead of its old literal 4).
     /// QCN9074 still requires its independent HAL/DP/core profile.
     pub fn for_hw(params: &HwParams) -> Option<Self> {
         match params.hw_rev {
@@ -500,7 +506,7 @@ impl CoreConfig {
                 single_pdev_only: true,
                 num_rxdma_per_pdev: 2,
                 max_radios: 3,
-                num_vdevs: 4,
+                num_vdevs: 2 + 1,
                 num_peers: 512,
                 svc_to_ce_map: &htc::TARGET_SERVICE_TO_CE_MAP_WLAN_QCA6390,
                 htc_wait_ms: 1000,

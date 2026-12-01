@@ -672,7 +672,14 @@ fn smoke_ath11k_core_config_wcn6855() -> TestResult {
         c.single_pdev_only && c.num_rxdma_per_pdev == 2 && c.max_radios == 3,
         "WCN6855 hw_params"
     );
-    ensure!(c.num_vdevs == 4, "Linux QCA6390/WCN6855 four-vdev profile");
+    // core.c "wcn6855 hw2.1": `.num_vdevs = 2 + 1` (f019f4dff2e4). The
+    // literal 4 that `ath11k_init_wmi_config_qca6390` sent before that
+    // commit is not current Linux.
+    ensure!(c.num_vdevs == 3, "Linux WCN6855 num_vdevs 2 + 1");
+    ensure!(
+        c.num_vdevs as usize == super::runtime::WCN6855_MAX_VDEVS,
+        "host vdev slot space equals the firmware vdev request"
+    );
     ensure!(
         c.initial_hw_mode() == hw_mode::SINGLE,
         "wmi_attach: SINGLE (single_pdev_only, 2 rxdma)"
@@ -698,8 +705,31 @@ fn smoke_ath11k_core_config_wcn6855() -> TestResult {
     );
     let q = HwRev::Qca6390Hw20.params().expect("qca6390 params");
     ensure!(
-        CoreConfig::for_hw(&q).is_some_and(|cfg| cfg.num_vdevs == 4 && cfg.num_rxdma_per_pdev == 2),
-        "QCA6390 native RX/DP shares the four-vdev core resource profile"
+        CoreConfig::for_hw(&q).is_some_and(|cfg| cfg.num_vdevs == 3 && cfg.num_rxdma_per_pdev == 2),
+        "QCA6390 native RX/DP shares the 2 + 1 vdev core resource profile"
+    );
+    // Every QCA6390-layout PCI part in core.c has `.num_vdevs = 2 + 1`
+    // ("qca6390 hw2.0", "wcn6855 hw2.0/hw2.1", "qca2066 hw2.1",
+    // "qca6698aq hw2.1"); QCN9074 keeps its own 8.
+    for rev in [
+        HwRev::Qca6390Hw20,
+        HwRev::Wcn6855Hw20,
+        HwRev::Wcn6855Hw21,
+        HwRev::Qca2066Hw21,
+        HwRev::Qca6698aqHw21,
+    ] {
+        let Some(p) = rev.params() else {
+            return TestResult::Fail("PCI part params");
+        };
+        ensure!(
+            CoreConfig::for_hw(&p).is_some_and(|cfg| cfg.num_vdevs == 3),
+            "QCA6390-family num_vdevs 2 + 1"
+        );
+    }
+    ensure!(
+        CoreConfig::for_hw(&HwRev::Qcn9074Hw10.params().expect("qcn9074 params"))
+            .is_some_and(|cfg| cfg.num_vdevs == 8),
+        "QCN9074 is not folded into the 2 + 1 profile"
     );
     TestResult::Pass
 }

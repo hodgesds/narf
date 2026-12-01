@@ -781,8 +781,9 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
         ))
     }
 
-    /// Opaque net-stack dispatch identity. NARF currently admits four vdevs,
-    /// leaving the low two bits for the slot under the physical radio id.
+    /// Opaque net-stack dispatch identity. NARF admits three vdevs
+    /// (`WCN6855_MAX_VDEVS`), leaving the low two bits for the slot under
+    /// the physical radio id.
     fn dispatch_cookie(&self) -> u64 {
         (self.shared.radio_id << 2) | u64::from(self.vdev_id)
     }
@@ -2503,8 +2504,9 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Interface for Ath11kNetdev<Io, Irq, Q> {
 /// generic single-interface constructor intentionally does not provide one.
 pub(super) fn supported_interface_combinations() -> Vec<narf_wireless::InterfaceCombination> {
     // Linux `ath11k_mac_setup_iface_combinations`: QCA6390/WCN6855
-    // request four vdevs, including at most two station vdevs on two
-    // channels. AP/GO beaconing shares the infrastructure beacon interval.
+    // (`support_dual_stations`) cap the total at `hw_params.num_vdevs`
+    // (`2 + 1`), including at most two station vdevs on two channels.
+    // AP/GO beaconing shares the infrastructure beacon interval.
     alloc::vec![narf_wireless::InterfaceCombination {
         limits: alloc::vec![
             narf_wireless::InterfaceTypeLimit {

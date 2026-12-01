@@ -5623,7 +5623,8 @@ kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_ptk_rekey);
 mod supplicant;
 
 /// Native QCA6390 production profile: real CE/WMI initialization and DP hook
-/// setup, four owned slots, WPA2 over native RX, then packet TX/RX through
+/// setup, three owned slots (core.c `num_vdevs = 2 + 1`), WPA2 over native
+/// RX, then packet TX/RX through
 /// the family's literal TCL/WBM/REO register geometry.
 fn smoke_ath11k_qca6390_production_profile_station_and_capacity() -> TestResult {
     check(|| {
@@ -5631,29 +5632,33 @@ fn smoke_ath11k_qca6390_production_profile_station_and_capacity() -> TestResult 
         {
             let rt = run!(u.shared.lock());
             ensure!(
-                rt.core.cfg.num_vdevs == 4 && rt.dp.cfg.hal_desc_sz == 384,
+                rt.core.cfg.num_vdevs == 3 && rt.dp.cfg.hal_desc_sz == 384,
                 "production QCA6390 core and native DP profile"
             );
             ensure!(
-                rt.vdev(3).is_some() && rt.vdev(4).is_none(),
-                "four isolated host vdev states"
+                rt.vdev(2).is_some() && rt.vdev(3).is_none(),
+                "three isolated host vdev states"
             );
         }
+        // `ab->free_vdev_map` covers `num_vdevs` ids only; a fourth
+        // interface is refused (`ath11k_mac_op_add_interface`: -EBUSY).
         ensure!(
             u.shared.reserve_vdev() == Some(1)
                 && u.shared.reserve_vdev() == Some(2)
-                && u.shared.reserve_vdev() == Some(3)
                 && u.shared.reserve_vdev().is_none(),
-            "slot3 available without aliasing a fifth slot"
+            "slot2 available without aliasing a fourth slot"
         );
         ensure!(
             u.shared.assign_vdev_iftype(1, 2)
                 && !u.shared.assign_vdev_iftype(2, 2)
-                && u.shared.assign_vdev_iftype(2, 3)
-                && u.shared.assign_vdev_iftype(3, 9),
-            "dual-station and four-total interface constraints"
+                && u.shared.assign_vdev_iftype(2, 9),
+            "dual-station and three-total interface constraints"
         );
-        for id in 1..=3 {
+        ensure!(
+            !u.shared.assign_vdev_iftype(3, 3),
+            "no role for a slot beyond num_vdevs"
+        );
+        for id in 1..=2 {
             u.shared.release_vdev(id);
         }
         // The generic fixture has no host registry/virtual lifecycle and
@@ -5668,8 +5673,8 @@ fn smoke_ath11k_qca6390_production_profile_station_and_capacity() -> TestResult 
             .first()
             .ok_or("production interface combination")?;
         ensure!(
-            combination.max_interfaces == 4,
-            "nl80211 capacity equals firmware request"
+            combination.max_interfaces == 3,
+            "nl80211 capacity equals firmware request (num_vdevs 2 + 1)"
         );
         ensure!(narf_net::iface::set_link_state(u.name, true), "IFF_UP");
         pump(&u, 1);

@@ -178,11 +178,15 @@ pub const ATH11K_WOW_RETRY_WAIT_MS: u32 = 200;
 /// `ath11k_wow_enable` / `ath11k_wow_wakeup` wait up to 3 HZ, i.e. three
 /// seconds on the normal 1 kHz kernel tick.
 pub const ATH11K_WOW_COMPLETION_TIMEOUT_MS: u32 = 3_000;
-/// Linux QCA6390/WCN6855 resource request and retained host capacity.
-/// A vdev remains owned
-/// by one netdev from WMI_VDEV_CREATE until its delete completion; the radio
-/// never aliases station/AP state between these slots.
-pub const WCN6855_MAX_VDEVS: usize = 4;
+/// Linux QCA6390/WCN6855 `hw_params.num_vdevs` (`2 + 1`, core.c), which is
+/// both the firmware resource request (`ath11k_init_wmi_config_qca6390`)
+/// and the host slot space (`ab->free_vdev_map`, mac.c:10718 in
+/// `ath11k_mac_allocate`; `ath11k_mac_op_add_interface` refuses a fourth
+/// vdev with `-EBUSY`, mac.c:7103-7108). Keep it equal to `CoreConfig::num_vdevs` for these parts:
+/// firmware never knows a vdev id outside the requested range. A vdev
+/// remains owned by one netdev from WMI_VDEV_CREATE until its delete
+/// completion; the radio never aliases station/AP state between slots.
+pub const WCN6855_MAX_VDEVS: usize = 2 + 1;
 
 // `struct hal_tx_rate_stats.info0` in Linux's `ath11k/hal_desc.h`. The WBM
 // release records a PHY rate for the first MSDU of a PPDU; firmware-native
@@ -834,7 +838,7 @@ pub struct ApTxState {
 
 /// Runtime-owned state for one firmware vdev.  Linux keeps the equivalent
 /// state below its `ath11k_vif` / mac80211 vif; NARF keeps a compact entry
-/// per WCN6855 vdev because all four slots share one core/DP runtime.
+/// per WCN6855 vdev because all three slots share one core/DP runtime.
 #[derive(Debug, Default)]
 pub struct VdevRuntime {
     /// Station data path, including its native-Wi-Fi VIF attachment.
