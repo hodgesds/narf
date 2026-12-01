@@ -2574,6 +2574,30 @@ impl Transport {
                         report.ignored,
                         report.bss.len()
                     );
+                    // Why each band's frames did or did not become results,
+                    // and which results only a Probe Response produced (an
+                    // active pass with none on a band elicited no answer).
+                    let by_band = super::scan::rx_diag::snapshot();
+                    let mut bss = [0u32; 3];
+                    let mut probed = [0u32; 3];
+                    for entry in &report.bss {
+                        let band = match super::super::channel::band(entry.channel) {
+                            _ if entry.band.is_some() => 2,
+                            Some(super::super::channel::Band::Ghz5) => 1,
+                            _ => 0,
+                        };
+                        bss[band] += 1;
+                        if entry.band.is_none()
+                            && !report.beaconed.contains(&(entry.bssid, entry.channel))
+                        {
+                            probed[band] += 1;
+                        }
+                    }
+                    let _ = writeln!(
+                        crate::platform::Console,
+                        "mt7925: scan RX by band [result, bad RXD, no channel, not beacon/probe-resp, bad address, bad elements, off-channel]: 2.4 GHz {:?} 5 GHz {:?} 6 GHz {:?} unknown {:?}; BSS 2.4/5/6 GHz {:?}, probe-response-only {:?}",
+                        by_band[0], by_band[1], by_band[2], by_band[3], bss, probed
+                    );
                 }
                 Err(error) => {
                     let _ = writeln!(

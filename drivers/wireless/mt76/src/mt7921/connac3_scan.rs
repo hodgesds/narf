@@ -16,6 +16,125 @@ fn tlv(bytes: &mut Vec<u8>, tag: u16, length: usize) -> &mut [u8] {
     &mut bytes[start + 4..]
 }
 
+/// The capability elements of the wiphy's sbands that mac80211 puts in a
+/// Probe Request (`ieee80211_put_preq_ies_band`): the HT capability of
+/// both legacy sbands and the 5 GHz VHT capability, as the netdev reports
+/// them (`phy_capabilities`). No HE sband is advertised, so no HE/EHT
+/// capability is added (`ieee80211_put_he_cap` / `_eht_cap` need one).
+#[derive(Clone, Copy)]
+pub(super) struct ProbeCaps {
+    pub(super) ht: Option<[u8; 26]>,
+    pub(super) vht: Option<[u8; 12]>,
+}
+impl ProbeCaps {
+    pub(super) fn of(info: RadioInfo) -> Self {
+        Self {
+            ht: info
+                .capabilities
+                .phy
+                .ht
+                .then(|| crate::mt7921::vht::ht_capability(info)),
+            vht: crate::mt7921::vht::capability(info),
+        }
+    }
+}
+
+/// `ieee80211_ie_split` (net/wireless/util.c `ieee80211_ie_split_ric` with
+/// `ieee80211_id_in_list`): the end of the run of elements from `offset`
+/// whose IDs are in `ids`; `(255, ext)` names an Element ID Extension.
+fn ie_split(ies: &[u8], ids: &[(u8, Option<u8>)], offset: usize) -> usize {
+    let mut pos = offset;
+    while pos < ies.len() {
+        let id = ies[pos];
+        let ext = if id == 255 {
+            match ies.get(pos + 2) {
+                Some(&ext) => Some(ext),
+                None => break,
+            }
+        } else {
+            None
+        };
+        if !ids.contains(&(id, ext)) {
+            break;
+        }
+        // skip_ie; validate_scan_probe_ies already proved the lengths.
+        pos += 2 + usize::from(ies.get(pos + 1).copied().unwrap_or(0));
+    }
+    pos.min(ies.len())
+}
+
+/// mac80211 `ieee80211_put_preq_ies_band` for one band of the
+/// SINGLE_SCAN_ON_ALL_BANDS hw scan (`ieee80211_prep_hw_scan` passes a
+/// chandef without a channel, so no DS Parameter Set), with every sband
+/// bitrate requested (nl80211_trigger_scan's default `rates[band]`): the
+/// Supported Rates and Extended Supported Rates of the mt76 sband
+/// (`mt76_rates`, the 5/6 GHz sbands without the four CCK rates), the
+/// capability elements, and the userspace elements spliced in mac80211's
+/// order. Linux mt7925 sends only this per-band part
+/// (`mt7925_mcu_build_scan_ie_tlv` drops `common_ies`); the remaining
+/// userspace elements are kept here at the end, as mt7921's
+/// `mt76_connac_mcu_hw_scan` (whole `sreq->ie`) and NARF before this did.
+///
+/// Without these the firmware's Probe Requests carried no Supported Rates
+/// element, which an AP may ignore (hostapd `handle_probe_req`: "without
+/// SSID or supported rates element").
+fn preq_band_ies(tag: u8, caps: ProbeCaps, ies: &[u8]) -> Vec<u8> {
+    // 500 kb/s units of mt76_rates: CCK 1, 2, 5.5, 11, then OFDM.
+    const CCK: [u8; 4] = [2, 4, 11, 22];
+    const OFDM: [u8; 8] = [12, 18, 24, 36, 48, 72, 96, 108];
+    let rates: Vec<u8> = if tag == 1 {
+        CCK.iter().chain(OFDM.iter()).copied().collect()
+    } else {
+        OFDM.to_vec()
+    };
+    let mut out = Vec::new();
+    let element = |out: &mut Vec<u8>, id: u8, body: &[u8]| {
+        out.push(id);
+        out.push(body.len() as u8);
+        out.extend_from_slice(body);
+    };
+    element(&mut out, 1, &rates[..rates.len().min(8)]);
+    // before_extrates: SSID, SUPP_RATES, REQUEST.
+    let mut offset = ie_split(ies, &[(0, None), (1, None), (10, None)], 0);
+    out.extend_from_slice(&ies[..offset]);
+    if rates.len() > 8 {
+        element(&mut out, 50, &rates[8..]);
+    }
+    // before_ht: DS_PARAMS, SUPPORTED_REGULATORY_CLASSES.
+    let next = ie_split(ies, &[(3, None), (59, None)], offset);
+    out.extend_from_slice(&ies[offset..next]);
+    offset = next;
+    if tag != 3 {
+        if let Some(ht) = caps.ht {
+            element(&mut out, 45, &ht);
+        }
+    }
+    // before_vht: BSS_COEX_2040, EXT_CAPABILITY, SSID_LIST, CHANNEL_USAGE,
+    // INTERWORKING, MESH_ID.
+    let before_vht = [
+        (72, None),
+        (127, None),
+        (84, None),
+        (97, None),
+        (107, None),
+        (114, None),
+    ];
+    let next = ie_split(ies, &before_vht, offset);
+    out.extend_from_slice(&ies[offset..next]);
+    offset = next;
+    if tag == 2 {
+        if let Some(vht) = caps.vht {
+            element(&mut out, 191, &vht);
+        }
+    }
+    // before_he: EXT FILS_REQ_PARAMS, AP_CSN.
+    let next = ie_split(ies, &[(255, Some(2)), (239, None)], offset);
+    out.extend_from_slice(&ies[offset..next]);
+    offset = next;
+    out.extend_from_slice(&ies[offset..]);
+    out
+}
+
 pub(super) fn request(
     sequence: u8,
     vif: u8,
@@ -23,6 +142,7 @@ pub(super) fn request(
     ssids: &[Vec<u8>],
     ies: &[u8],
     random: Option<[u8; 6]>,
+    caps: ProbeCaps,
 ) -> Result<Vec<u8>, Error> {
     validate_channels(sequence, channels)?;
     validate_ssids(ssids)?;
@@ -62,21 +182,26 @@ pub(super) fn request(
     if let Some(address) = random {
         misc[..6].copy_from_slice(&address);
     }
-    if !ies.is_empty() {
+    if !ssids.is_empty() {
+        // mt7925_mcu_build_scan_ie_tlv: one UNI_SCAN_IE per band scanned,
+        // each carrying that band's mac80211 Probe Request elements.
+        let band_ies: Vec<(u8, Vec<u8>)> = bands
+            .iter()
+            .enumerate()
+            .filter(|(_, &present)| present)
+            .map(|(i, _)| (i as u8 + 1, preq_band_ies(i as u8 + 1, caps, ies)))
+            .collect();
         // Linux reserves one shared scan IE budget for all band TLVs.
-        let ie_size = 8 + ies.len();
-        if bands.iter().filter(|&&present| present).count() * ie_size
+        if band_ies.iter().map(|(_, ies)| 8 + ies.len()).sum::<usize>()
             > 8 + usize::from(MAX_SCAN_IE_LEN)
         {
             return Err(Error::Bounds);
         }
-        for (i, present) in bands.iter().enumerate() {
-            if *present {
-                let ie = tlv(&mut body, 13, ie_size);
-                ie[..2].copy_from_slice(&(ies.len() as u16).to_le_bytes());
-                ie[2] = i as u8 + 1;
-                ie[4..].copy_from_slice(ies);
-            }
+        for (band, band_ies) in band_ies {
+            let ie = tlv(&mut body, 13, 8 + band_ies.len());
+            ie[..2].copy_from_slice(&(band_ies.len() as u16).to_le_bytes());
+            ie[2] = band;
+            ie[4..].copy_from_slice(&band_ies);
         }
     }
     Ok(body)

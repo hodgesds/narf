@@ -4770,12 +4770,17 @@ async fn execute(
                     if !authorized_link(&admin, iface.as_ref(), ns, index) {
                         return Err(crate::WirelessError::Denied);
                     }
+                    // cfg80211_inform_bss for the connect's own scan: the
+                    // results join the BSS table; nothing is replaced
+                    // wholesale (cfg80211_bss_update).
+                    let held = iface.connected_bssid();
+                    let now = narf_time::wall::monotonic_ns();
                     if let Some(cache) = CACHE
                         .lock()
                         .iter_mut()
                         .find(|c| c.matches(iface.name(), ns, index))
                     {
-                        cache.results = entries;
+                        cache.merge(entries, held, now, true);
                     }
                 }
                 let bss = selected.as_ref().ok_or(crate::WirelessError::InvalidArgs)?;

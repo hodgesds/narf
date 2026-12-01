@@ -73,6 +73,49 @@ pub struct ScanReport {
     pub truncated: bool,
 }
 
+/// The per-scan RX diagnostic (`mt7925: scan RX by band ...`): every packet
+/// a foreground scan received, by its RXD band (2.4, 5, 6 GHz, unknown)
+/// and outcome (index 0 a result, 1..=5 an [`Ignored`] reason, 6 a valid
+/// result on a channel this scan does not cover). Diagnostics only.
+pub(super) mod rx_diag {
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static COUNTS: [[AtomicU32; 7]; 4] = [const { [const { AtomicU32::new(0) }; 7] }; 4];
+
+    pub(in crate::mt7921) fn reset() {
+        for row in &COUNTS {
+            for count in row {
+                count.store(0, Relaxed);
+            }
+        }
+    }
+    pub(super) fn count(band: usize, outcome: usize) {
+        if let Some(count) = COUNTS.get(band).and_then(|row| row.get(outcome)) {
+            count.fetch_add(1, Relaxed);
+        }
+    }
+    /// `[band][outcome]` since the last `reset`.
+    pub(in crate::mt7921) fn snapshot() -> [[u32; 7]; 4] {
+        core::array::from_fn(|band| core::array::from_fn(|i| COUNTS[band][i].load(Relaxed)))
+    }
+}
+
+/// The RXD band of a scan packet for `rx_diag`: CONNAC3 RXD3 CH_FREQ
+/// (bits 15:8; above 180 is 6 GHz, as mt7925_mac_fill_rx decodes it).
+fn diag_band(packet: &[u8], modern: bool) -> usize {
+    use super::super::channel::{from_rx_channel, Band};
+    let id = if modern {
+        word(packet, 12).map(|r3| (r3 >> 8) as u8)
+    } else {
+        rx_native(packet).map(|rx| rx.channel)
+    };
+    match id.and_then(from_rx_channel) {
+        Some((Band::Ghz2, _)) => 0,
+        Some((Band::Ghz5, _)) => 1,
+        Some((Band::Ghz6, _)) => 2,
+        None => 3,
+    }
+}
+
 impl ScanReport {
     fn observe(&mut self, packet: &[u8], nss: u8, channels: &[u8], modern: bool) {
         self.received = self.received.saturating_add(1);
@@ -85,12 +128,20 @@ impl ScanReport {
                 "mt7925: scan RXD {words:x?}, frame control {fc:x?}"
             );
         }
-        if let Some((bss, beacon)) = scan_observation(packet, nss, modern) {
-            if scan_id(&bss).is_some_and(|id| channels.contains(&id)) {
-                self.record_observation(beacon, bss);
+        let band = diag_band(packet, modern);
+        match scan_observation_why(packet, nss, modern) {
+            Ok((bss, beacon)) => {
+                if scan_id(&bss).is_some_and(|id| channels.contains(&id)) {
+                    rx_diag::count(band, 0);
+                    self.record_observation(beacon, bss);
+                } else {
+                    rx_diag::count(band, 6);
+                }
             }
-        } else {
-            self.ignored = self.ignored.saturating_add(1);
+            Err(why) => {
+                rx_diag::count(band, why as usize);
+                self.ignored = self.ignored.saturating_add(1);
+            }
         }
     }
 
@@ -310,16 +361,40 @@ pub(super) fn beacon(packet: &[u8], nss: u8) -> Option<ScanBss> {
 }
 
 fn scan_observation(packet: &[u8], nss: u8, modern: bool) -> Option<(ScanBss, bool)> {
+    scan_observation_why(packet, nss, modern).ok()
+}
+
+/// Why a scan RX packet became no result (the per-scan diagnostic).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ignored {
+    /// The RXD was rejected, or carried a protected/aggregated MPDU.
+    Descriptor = 1,
+    /// CH_FREQ names no channel.
+    Channel = 2,
+    /// Not an unfragmented Beacon / Probe Response.
+    Frame = 3,
+    /// No unicast BSSID, or SA != BSSID.
+    Address = 4,
+    /// A malformed or missing element (SSID, DS Parameter Set, RSN).
+    Elements = 5,
+}
+
+pub(super) fn scan_observation_why(
+    packet: &[u8],
+    nss: u8,
+    modern: bool,
+) -> Result<(ScanBss, bool), Ignored> {
+    use Ignored::*;
     let (frame, id, rcpi) = if modern {
-        connac3::observation(packet)?
+        connac3::observation(packet).ok_or(Descriptor)?
     } else {
-        let rx = rx_native(packet)?;
+        let rx = rx_native(packet).ok_or(Descriptor)?;
         if rx.ccmp.is_some() {
-            return None;
+            return Err(Descriptor);
         }
         (rx.frame, rx.channel, rx.rcpi)
     };
-    let (band, channel) = super::super::channel::from_rx_channel(id)?;
+    let (band, mut channel) = super::super::channel::from_rx_channel(id).ok_or(Channel)?;
     let mut signal = None;
     if let Some(rcpi) = rcpi {
         for chain in 0..nss.min(2) {
@@ -331,51 +406,67 @@ fn scan_observation(packet: &[u8], nss: u8, modern: bool) -> Option<(ScanBss, bo
         }
     }
     if frame.len() < 36 {
-        return None;
+        return Err(Frame);
     }
     let fc = u16::from_le_bytes([frame[0], frame[1]]);
     if !matches!(fc & 0x00ff, 0x0080 | 0x0050) || fc & 0xc700 != 0 {
-        return None;
+        return Err(Frame);
     }
-    let bssid: [u8; 6] = frame[16..22].try_into().ok()?;
+    let bssid: [u8; 6] = frame[16..22].try_into().map_err(|_| Frame)?;
     if bssid == [0; 6] || bssid[0] & 1 != 0 || frame[10..16] != bssid {
-        return None;
+        return Err(Address);
     }
     let ies = &frame[36..];
     if ies.len() > 2048 {
-        return None;
+        return Err(Elements);
     }
     let mut rest = ies;
     let mut ssid = None;
     let mut ds = None;
     while !rest.is_empty() {
-        let header = rest.get(..2)?;
+        let header = rest.get(..2).ok_or(Elements)?;
         let len = usize::from(header[1]);
-        let data = rest.get(2..2 + len)?;
+        let data = rest.get(2..2 + len).ok_or(Elements)?;
         match header[0] {
             0 => {
                 if len > 32 || ssid.is_some() {
-                    return None;
+                    return Err(Elements);
                 }
                 ssid = Some(data.to_vec());
             }
             3 => {
-                if len != 1 || ds.is_some() || data[0] != channel {
-                    return None;
+                if len != 1 || ds.is_some() {
+                    return Err(Elements);
                 }
                 ds = Some(data[0]);
             }
             48 => {
-                narf_wireless::rsn::RsnIe::decode_body(data)?;
+                narf_wireless::rsn::RsnIe::decode_body(data).ok_or(Elements)?;
             }
             _ => {}
         }
         rest = &rest[2 + len..];
     }
-    Some((
+    if let Some(ds) = ds.filter(|&ds| ds != channel) {
+        use super::super::channel::Band;
+        // cfg80211_get_bss_channel: a 2.4/5 GHz Beacon or Probe Response
+        // overheard on another channel names its own in the DS Parameter
+        // Set, and the BSS is reported there. An unknown 2.4 GHz channel
+        // (beyond the sband's 1..=11) drops the frame; an unknown 5 GHz
+        // one keeps the RX channel. 6 GHz geometry is the HE Operation's,
+        // so a contradicting DS Parameter Set stays a malformed frame.
+        match band {
+            Band::Ghz2 | Band::Ghz5 if super::super::channel::band(ds) == Some(band) => {
+                channel = ds;
+            }
+            Band::Ghz5 => {}
+            _ => return Err(Elements),
+        }
+    }
+    Ok((
         ScanBss {
             bssid,
-            ssid: ssid?,
+            ssid: ssid.ok_or(Elements)?,
             channel,
             band: (band == super::super::channel::Band::Ghz6)
                 .then_some(narf_wireless::association::channel::Band::Ghz6),
@@ -931,6 +1022,7 @@ impl<B: Backend> Session<B> {
                 ssids,
                 options.extra_ies,
                 random_address,
+                connac3::ProbeCaps::of(info),
             )?
         } else {
             let mut body = if ssids.is_empty() {
@@ -1022,6 +1114,7 @@ impl<B: Backend> Session<B> {
                 )
                 .await?;
             }
+            rx_diag::reset();
             let mut report = ScanReport {
                 bss: Vec::new(),
                 beaconed: Vec::new(),

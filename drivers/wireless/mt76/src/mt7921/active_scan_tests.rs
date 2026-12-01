@@ -795,9 +795,116 @@ fn mt7925_foreground_scan_delivers_bss_and_orders_unified_commands() -> TestResu
         || req[28..30] != [4, 1]
         || req[32..42] != *b"\x06\0\0\0hidden"
         || req[548..554] != [2, 1, 2, 3, 4, 5]
-        || req[556..] != [13, 0, 13, 0, 5, 0, 1, 0, 221, 3, 1, 2, 3]
     {
-        return TestResult::Fail("MT7925 SKU ceiling, probe SSID, IEs or random address");
+        return TestResult::Fail("MT7925 SKU ceiling, probe SSID or random address");
+    }
+    // mt7925_mcu_build_scan_ie_tlv: the 2.4 GHz UNI_SCAN_IE carries
+    // mac80211's band elements (ieee80211_put_preq_ies_band: Supported and
+    // Extended Supported Rates of mt76_rates, HT Capabilities when the sband
+    // has HT), then the userspace vendor element.
+    let ie = &req[556..];
+    let rates = [1, 8, 2, 4, 11, 22, 12, 18, 24, 36, 50, 4, 48, 72, 96, 108];
+    let body = ie.get(8..).unwrap_or_default();
+    let ht = body
+        .get(rates.len()..body.len().saturating_sub(5))
+        .unwrap_or_default();
+    if ie.get(..2) != Some(&[13, 0][..])
+        || usize::from(u16::from_le_bytes([ie[2], ie[3]])) != ie.len()
+        || usize::from(u16::from_le_bytes([ie[4], ie[5]])) != body.len()
+        || ie[6] != 1
+        || !body.starts_with(&rates)
+        || !body.ends_with(&[221, 3, 1, 2, 3])
+        || !(ht.is_empty() || ht.len() == 28 && ht[..2] == [45, 26])
+    {
+        return TestResult::Fail("MT7925 probe request elements");
+    }
+
+    // Both bands: one UNI_SCAN_IE each, the userspace elements spliced in
+    // mac80211's order (Request before Extended Supported Rates, Extended
+    // Capabilities before VHT, the vendor element last); no 5 GHz CCK rates.
+    let before = session.backend.frames.len();
+    let user = [10, 1, 0, 127, 2, 0, 0, 221, 3, 1, 2, 3];
+    let opts = ScanOptions {
+        extra_ies: &user,
+        random_mac: None,
+    };
+    if run(session.scan_with_options_and_policy(&[6, 36], &[Vec::new()], opts, || Ok(policy())))
+        .is_err()
+    {
+        return TestResult::Fail("MT7925 dual-band wildcard scan");
+    }
+    let Some(req) = session.backend.frames[before..]
+        .iter()
+        .find(|(_, f)| f.get(34) == Some(&0x16))
+        .map(|(_, f)| &f[48..])
+    else {
+        return TestResult::Fail("MT7925 dual-band scan request missing");
+    };
+    let mut bands = Vec::new();
+    let mut tlvs = &req[4..];
+    while tlvs.len() >= 4 {
+        let len = usize::from(u16::from_le_bytes([tlvs[2], tlvs[3]]));
+        if len < 4 || len > tlvs.len() {
+            return TestResult::Fail("MT7925 scan TLV framing");
+        }
+        if tlvs[..2] == [13, 0] {
+            bands.push((tlvs[6], tlvs[8..len].to_vec()));
+        }
+        tlvs = &tlvs[len..];
+    }
+    // Drop the capability elements this radio adds; the rest is fixed.
+    let strip = |ies: &[u8]| {
+        let mut out = Vec::new();
+        let mut rest = ies;
+        while rest.len() >= 2 && rest.len() >= 2 + usize::from(rest[1]) {
+            let end = 2 + usize::from(rest[1]);
+            if rest[0] != 45 && rest[0] != 191 {
+                out.extend_from_slice(&rest[..end]);
+            }
+            rest = &rest[end..];
+        }
+        out
+    };
+    let two: Vec<u8> = [
+        &[1, 8, 2, 4, 11, 22, 12, 18, 24, 36][..],
+        &[10, 1, 0],
+        &[50, 4, 48, 72, 96, 108],
+        &[127, 2, 0, 0, 221, 3, 1, 2, 3],
+    ]
+    .concat();
+    let five: Vec<u8> = [
+        &[1, 8, 12, 18, 24, 36, 48, 72, 96, 108][..],
+        &[10, 1, 0, 127, 2, 0, 0, 221, 3, 1, 2, 3],
+    ]
+    .concat();
+    let ids = |ies: &[u8]| {
+        let mut out = Vec::new();
+        let mut rest = ies;
+        while rest.len() >= 2 && rest.len() >= 2 + usize::from(rest[1]) {
+            out.push(rest[0]);
+            rest = &rest[2 + usize::from(rest[1])..];
+        }
+        out
+    };
+    if bands.len() != 2
+        || bands[0].0 != 1
+        || bands[1].0 != 2
+        || strip(&bands[0].1) != two
+        || strip(&bands[1].1) != five
+        || ids(&bands[0].1).contains(&191)
+    {
+        return TestResult::Fail("MT7925 per-band probe request elements or their order");
+    }
+    // HT follows the rates; VHT, when present, follows Extended
+    // Capabilities, on 5 GHz only.
+    for (band, ies) in &bands {
+        let ids = ids(ies);
+        let at = |id: u8| ids.iter().position(|&x| x == id);
+        if at(45).is_some_and(|ht| at(127).is_none_or(|ext| ht > ext))
+            || *band == 2 && at(191).is_some_and(|vht| at(127).is_none_or(|ext| vht < ext))
+        {
+            return TestResult::Fail("MT7925 capability element order");
+        }
     }
     TestResult::Pass
 }

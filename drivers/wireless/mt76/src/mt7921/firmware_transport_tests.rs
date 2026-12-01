@@ -2430,10 +2430,26 @@ fn mcu_passive_scan_wire_layout_and_beacon_validation() -> TestResult {
             return TestResult::Fail("FCS/translated/AMSDU/length error accepted");
         }
     }
-    let mut bad = packet.clone();
-    *bad.last_mut().unwrap() = 11;
-    if scan::beacon(&bad, 2).is_some() {
-        return TestResult::Fail("DS/RX channel mismatch");
+    // cfg80211_get_bss_channel: an overheard 2.4 GHz Beacon is reported on
+    // its DS Parameter Set channel; one beyond the sband (1..=11) is dropped.
+    let mut overheard = packet.clone();
+    *overheard.last_mut().unwrap() = 11;
+    if scan::beacon(&overheard, 2).is_none_or(|bss| bss.channel != 11) {
+        return TestResult::Fail("DS channel did not correct the RX channel");
+    }
+    *overheard.last_mut().unwrap() = 13;
+    if scan::beacon(&overheard, 2).is_some() {
+        return TestResult::Fail("DS channel outside the 2.4 GHz sband accepted");
+    }
+    // A 5 GHz DS channel the sband lacks leaves the RX channel.
+    let mut five = scan_beacon(36, b"narf-test");
+    *five.last_mut().unwrap() = 200;
+    if scan::beacon(&five, 2).is_none_or(|bss| bss.channel != 36) {
+        return TestResult::Fail("unknown 5 GHz DS channel replaced the RX channel");
+    }
+    *five.last_mut().unwrap() = 6;
+    if scan::beacon(&five, 2).is_none_or(|bss| bss.channel != 36) {
+        return TestResult::Fail("2.4 GHz DS channel moved a 5 GHz BSS across bands");
     }
     TestResult::Pass
 }
