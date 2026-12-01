@@ -46,8 +46,13 @@
 //!   shrinks it, an address change syncs (`vlan_sync_address`), and
 //!   unregistering the real device unregisters its VLAN devices.
 //!
-//! LINUX-GAP: GVRP/MVRP flags are stored and reported but no GARP/MRP
-//! applicant runs; `skb->priority` is not carried on NARF's transmit path,
+//! * GVRP / MVRP (`vlan_gvrp.c`, `vlan_mvrp.c`): the first VLAN device on
+//!   a real device starts its GARP and MRP applicants ([`garp`], [`mrp`]),
+//!   the last one stops them; a VLAN device with `GVRP` / `MVRP` declares
+//!   its VID when it opens (and when the flag is set while it runs) and
+//!   withdraws it when the flag is cleared or the device is deleted.
+//!
+//! LINUX-GAP: `skb->priority` is not carried on NARF's transmit path,
 //! so the egress map is applied to priority 0; frames a packet socket sends
 //! on the VLAN device without `REORDER_HDR` are tagged like any other (Linux
 //! builds the tag in `vlan_dev_hard_header`).
@@ -57,6 +62,11 @@ extern crate alloc;
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "vlan_w5_tests.rs"]
 mod w5_tests;
+
+#[path = "vlan_garp.rs"]
+pub mod garp;
+#[path = "vlan_mrp.rs"]
+pub mod mrp;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -373,6 +383,70 @@ fn find_dev(real_ifindex: u32, proto: u16, vid: u16) -> Option<Vlan> {
         .cloned()
 }
 
+/// `vlan_gvrp_request_join`: 802.1Q VLANs only.
+fn gvrp_request_join(v: &Vlan) {
+    if v.proto == ETH_P_8021Q {
+        let _ = garp::garp_request_join(v.real_ifindex, &v.vid.to_be_bytes(), garp::GVRP_ATTR_VID);
+    }
+}
+/// `vlan_gvrp_request_leave`.
+fn gvrp_request_leave(v: &Vlan) {
+    if v.proto == ETH_P_8021Q {
+        garp::garp_request_leave(v.real_ifindex, &v.vid.to_be_bytes(), garp::GVRP_ATTR_VID);
+    }
+}
+/// `vlan_mvrp_request_join`.
+fn mvrp_request_join(v: &Vlan) {
+    if v.proto == ETH_P_8021Q {
+        let _ = mrp::mrp_request_join(v.real_ifindex, &v.vid.to_be_bytes(), mrp::MVRP_ATTR_VID);
+    }
+}
+/// `vlan_mvrp_request_leave`.
+fn mvrp_request_leave(v: &Vlan) {
+    if v.proto == ETH_P_8021Q {
+        mrp::mrp_request_leave(v.real_ifindex, &v.vid.to_be_bytes(), mrp::MVRP_ATTR_VID);
+    }
+}
+
+/// `register_vlan_dev`'s first-device step: `vlan_gvrp_init_applicant`
+/// then `vlan_mvrp_init_applicant` (the GVRP one undone if MRP fails).
+fn init_applicants(real_ifindex: u32) -> Result<(), i32> {
+    garp::garp_init_applicant(real_ifindex)?;
+    if let Err(e) = mrp::mrp_init_applicant(real_ifindex) {
+        garp::garp_uninit_applicant(real_ifindex);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// `unregister_vlan_dev`'s last-device step: `vlan_mvrp_uninit_applicant`
+/// then `vlan_gvrp_uninit_applicant`.
+fn uninit_applicants(real_ifindex: u32) {
+    mrp::mrp_uninit_applicant(real_ifindex);
+    garp::garp_uninit_applicant(real_ifindex);
+}
+
+/// `unregister_vlan_dev` for `v`, which already left the VLAN list:
+/// MVRP / GVRP leave, the device goes (`unregister`), the applicants with
+/// the real device's last VLAN device, then the VID (`vlan_vid_del`).
+fn unregister_vlan_dev(v: &Vlan, unregister: bool) {
+    if v.flags & VLAN_FLAG_MVRP != 0 {
+        mvrp_request_leave(v);
+    }
+    if v.flags & VLAN_FLAG_GVRP != 0 {
+        gvrp_request_leave(v);
+    }
+    if unregister {
+        iface::unregister(&v.name);
+    }
+    if on_real(v.real_ifindex).is_empty() {
+        uninit_applicants(v.real_ifindex);
+    }
+    if let Some(real) = iface::lookup_ifindex(v.real_ifindex) {
+        let _ = iface::vlan_vid_del(&real.name, v.proto, v.vid);
+    }
+}
+
 /// `vlan_newlink` + `register_vlan_dev` + `vlan_dev_init`.
 fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     let data = data.map(parse_data).transpose()?.unwrap_or_default();
@@ -435,8 +509,15 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
     };
     apply_changes(&mut v, &data)?;
     ensure_notifier();
-    // `register_vlan_dev`: the VID on the real device first.
+    // `register_vlan_dev`: the VID on the real device first, then the
+    // GARP / MRP applicants when this is its first VLAN device.
     iface::vlan_vid_add(&real.name, proto, vid)?;
+    if on_real(real.ifindex).is_empty() {
+        if let Err(e) = init_applicants(real.ifindex) {
+            let _ = iface::vlan_vid_del(&real.name, proto, vid);
+            return Err(e);
+        }
+    }
     let (mac, stolen) = match req.address {
         Some(addr) => (addr, false),
         None => (real.mac, true),
@@ -509,9 +590,38 @@ fn transfer_operstate(name: &str, real: &NetIfaceSnapshot) {
 /// `vlan_changelink`.
 fn vlan_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
     let data = data.map(parse_data).transpose()?.unwrap_or_default();
-    let mut g = VLANS.lock();
-    let v = g.iter_mut().find(|v| v.name == name).ok_or(ENODEV)?;
-    apply_changes(v, &data)
+    let (old, new) = {
+        let mut g = VLANS.lock();
+        let v = g.iter_mut().find(|v| v.name == name).ok_or(ENODEV)?;
+        let old = v.clone();
+        apply_changes(v, &data)?;
+        (old, v.clone())
+    };
+    flags_changed(&old, &new);
+    Ok(())
+}
+
+/// The tail of `vlan_dev_change_flags`: on a running device, a `GVRP` /
+/// `MVRP` flag that changed joins or leaves.
+fn flags_changed(old: &Vlan, new: &Vlan) {
+    if !iface::lookup(&new.name).is_some_and(|d| d.link_up) {
+        return;
+    }
+    let changed = old.flags ^ new.flags;
+    if changed & VLAN_FLAG_GVRP != 0 {
+        if new.flags & VLAN_FLAG_GVRP != 0 {
+            gvrp_request_join(new);
+        } else {
+            gvrp_request_leave(new);
+        }
+    }
+    if changed & VLAN_FLAG_MVRP != 0 {
+        if new.flags & VLAN_FLAG_MVRP != 0 {
+            mvrp_request_join(new);
+        } else {
+            mvrp_request_leave(new);
+        }
+    }
 }
 
 /// `vlan_dellink` → `unregister_vlan_dev`: the device leaves the registry
@@ -529,10 +639,7 @@ fn vlan_dellink(name: &str) -> Result<(), i32> {
         // `unregister_netdevice` closes it first (`vlan_dev_stop`).
         stop(&v);
     }
-    iface::unregister(name);
-    if let Some(real) = iface::lookup_ifindex(v.real_ifindex) {
-        let _ = iface::vlan_vid_del(&real.name, v.proto, v.vid);
-    }
+    unregister_vlan_dev(&v, true);
     Ok(())
 }
 
@@ -671,6 +778,27 @@ pub fn vlan_do_receive(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> VlanRx {
     VlanRx::Steered(Box::new(vdev))
 }
 
+/// The 802 layer's `dev_add_pack` handlers, after the packet sockets'
+/// (`deliver_ptype_list_skb`): MRP's `ETH_P_MVRP` (`mrp_rcv`) and LLC's
+/// `ETH_P_802_2` (`llc_rcv` → `stp_pdu_rcv` → `garp_pdu_rcv`). Only real
+/// devices with VLAN devices have applicants.
+pub(crate) fn ptype_base_rcv(dev: &NetIfaceSnapshot, skb: &RxSkb<'_>) {
+    if !active() {
+        return;
+    }
+    match skb.protocol {
+        mrp::ETH_P_MVRP => {
+            if let Some(pdu) = skb.frame.get(skb.net_off..) {
+                mrp::mrp_rcv(dev, skb.pkt_type, pdu);
+            }
+        }
+        crate::raw_sock::ETH_P_802_2 => {
+            garp::stp_llc_rcv(dev, skb.pkt_type, &skb.frame, skb.net_off)
+        }
+        _ => {}
+    }
+}
+
 /// `vlan_insert_tag`: a `(tpid, tci)` tag after the MAC addresses.
 fn insert_tag(frame: &[u8], tpid: u16, tci: u16) -> Vec<u8> {
     let mut v = Vec::with_capacity(frame.len() + VLAN_HLEN);
@@ -765,6 +893,12 @@ fn open(v: &Vlan) {
         let _ = iface::dev_hw_addr_add(real.net_ns_id, real.ifindex, dev.mac, true);
     }
     set_real_dev_addr(&v.name, real.mac);
+    if v.flags & VLAN_FLAG_GVRP != 0 {
+        gvrp_request_join(v);
+    }
+    if v.flags & VLAN_FLAG_MVRP != 0 {
+        mvrp_request_join(v);
+    }
     // `dev_open` → `dev_set_rx_mode` → `vlan_dev_set_rx_mode`: the address
     // lists only. Promiscuity / allmulti set while down are not passed on
     // (`vlan_dev_change_rx_flags` acts only while IFF_UP).
@@ -1069,7 +1203,7 @@ pub(crate) fn real_dev_unregister(ifindex: u32) {
             g.retain(|x| x.id != v.id);
             NR_VLANS.store(g.len(), Ordering::Release);
         }
-        iface::unregister(&v.name);
+        unregister_vlan_dev(&v, true);
     }
 }
 
@@ -1088,9 +1222,7 @@ pub(crate) fn dev_unregistered(name: &str) {
         NR_VLANS.store(g.len(), Ordering::Release);
         v
     };
-    if let Some(real) = iface::lookup_ifindex(v.real_ifindex) {
-        let _ = iface::vlan_vid_del(&real.name, v.proto, v.vid);
-    }
+    unregister_vlan_dev(&v, false);
 }
 
 /// `vlan_device_event` / `vlan_dev_work` for a VLAN device's real device

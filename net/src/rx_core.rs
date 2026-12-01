@@ -439,6 +439,11 @@ fn receive_core(
     let here = steered.as_deref().or(orig);
     if let Some(here) = here {
         crate::raw_sock::deliver_ptype_base(here, orig.unwrap_or(here), &skb);
+        // The kernel's own `ptype_base` handlers of the 802 layer (MRP,
+        // LLC/STP for GARP).
+        if stack {
+            crate::vlan::ptype_base_rcv(here, &skb);
+        }
     }
     if stack {
         match steered.as_deref() {

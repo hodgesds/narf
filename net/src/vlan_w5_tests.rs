@@ -1,5 +1,7 @@
 //! VLAN device tests for the wave-5 ports (group `net/vlan`): the VLAN
-//! ethtool ops (`vlan_ethtool_ops`).
+//! ethtool ops (`vlan_ethtool_ops`) and the GVRP / MVRP applicants
+//! (`net/802/garp.c`, `net/802/mrp.c`). Expected PDUs are the bytes those
+//! Linux functions produce.
 
 #![allow(dead_code)]
 
@@ -13,7 +15,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface;
-use crate::vlan;
+use crate::vlan::{self, garp, mrp};
 
 const REAL_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x7b, 0x01];
 
@@ -172,3 +174,134 @@ fn smoke_vlan_ethtool_ops_follow_real_dev() -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/vlan", smoke_vlan_ethtool_ops_follow_real_dev);
+
+fn hex(text: &str) -> Vec<u8> {
+    let d = |v: u8| {
+        if v <= b'9' {
+            v - b'0'
+        } else {
+            (v | 0x20) - b'a' + 10
+        }
+    };
+    text.as_bytes()
+        .chunks_exact(2)
+        .map(|p| d(p[0]) << 4 | d(p[1]))
+        .collect()
+}
+
+/// The GVRP and MVRP PDUs of VID 100: `garp_pdu_append_attr` (JoinIn /
+/// LeaveEmpty, `[len, event, vid]`, two EndMarks, LLC UI 42 42 03, an
+/// 802.3 length) and `mrp_pdu_append_vecattr_event` (version 0, Message
+/// type 1 length 2, VectorAttribute of one value, the event times 36, two
+/// EndMarks), both to 01:80:c2:00:00:21 from the real device.
+fn gvrp(event: &str) -> Vec<u8> {
+    let mut f = hex("0180c2000021");
+    f.extend_from_slice(&REAL_MAC);
+    f.extend_from_slice(&hex("000c424203000101"));
+    f.extend_from_slice(&hex(event));
+    f.extend_from_slice(&hex("00640000"));
+    f
+}
+fn mvrp(event_byte: &str) -> Vec<u8> {
+    let mut f = hex("0180c2000021");
+    f.extend_from_slice(&REAL_MAC);
+    f.extend_from_slice(&hex("88f5000102000100"));
+    f.extend_from_slice(&hex("64"));
+    f.extend_from_slice(&hex(event_byte));
+    f.extend_from_slice(&hex("00000000"));
+    f
+}
+
+/// The frames sent to the GVRP / MVRP group address (the stack may send
+/// others, IPv6 address configuration, on the VLAN device).
+fn group_frames(cookie: u64) -> Vec<Vec<u8>> {
+    sent(cookie)
+        .into_iter()
+        .map(|(f, _)| f)
+        .filter(|f| f.get(..6) == Some(&mrp::MRP_MVRP_ADDRESS[..]))
+        .collect()
+}
+
+/// `register_vlan_dev` starts both applicants (and joins the group
+/// address) with the first VLAN device; `vlan_dev_open` with GVRP / MVRP
+/// declares the VID (VO → VP on JOIN); a transmit opportunity sends JoinIn
+/// (VP → AA); a JoinIn received from a peer moves it on (AA → QA, both
+/// tables); deleting the device leaves (AA/QA → LA) and the last device's
+/// `uninit_applicant` flushes the Leave (MVRP's LV, event 5 → 0xb4;
+/// GVRP's LeaveEmpty) before the group address goes.
+fn smoke_vlan_gvrp_mvrp_applicants() -> TestResult {
+    garp::__set_timers(false);
+    mrp::__set_timers(false);
+    let real = Real::new(0x7b02);
+    let r = (|| {
+        let flags = vlan::VLAN_FLAG_GVRP | vlan::VLAN_FLAG_MVRP;
+        let v = add_vlan(&real, "vw5g.100", 100, Some((flags, flags))).map_err(|_| "newlink")?;
+        let ri = real.ifindex();
+        let group = mrp::MRP_MVRP_ADDRESS;
+        let joined = iface::dev_hw_addrs(0, ri)
+            .iter()
+            .any(|a| a.addr == group && !a.unicast && a.refcount == 2);
+        if !garp::has_applicant(ri) || !mrp::has_applicant(ri) || !joined {
+            del_vlan(&v);
+            return Err("applicants / group address not set up by the first VLAN device");
+        }
+        let vid = 100u16.to_be_bytes();
+        if !set_up(&v)
+            || garp::attr_state(ri, &vid, 1) != Some(garp::GARP_APPLICANT_VP)
+            || mrp::attr_state(ri, &vid, 1) != Some(mrp::MRP_APPLICANT_VP)
+        {
+            del_vlan(&v);
+            return Err("open did not declare the VID");
+        }
+        garp::__join_timer_fire(ri);
+        mrp::__join_timer_fire(ri);
+        let frames = group_frames(real.cookie);
+        if frames != [gvrp("0402"), mvrp("24")] {
+            del_vlan(&v);
+            return Err("JoinIn PDUs differ");
+        }
+        // A peer's JoinIn for VID 100 (`garp_pdu_rcv`, `mrp_rcv`).
+        let snap = iface::lookup(&real.name).ok_or("real")?;
+        let mut peer_g = gvrp("0402");
+        peer_g[6..12].copy_from_slice(&[2, 0, 0, 0, 0x7b, 9]);
+        let skb = crate::rx_core::RxSkb::eth_type_trans(
+            &peer_g,
+            Some(&snap),
+            &crate::RxMeta::default(),
+            None,
+        );
+        vlan::ptype_base_rcv(&snap, &skb);
+        let mut peer_m = mvrp("24");
+        peer_m[6..12].copy_from_slice(&[2, 0, 0, 0, 0x7b, 9]);
+        let skb = crate::rx_core::RxSkb::eth_type_trans(
+            &peer_m,
+            Some(&snap),
+            &crate::RxMeta::default(),
+            None,
+        );
+        vlan::ptype_base_rcv(&snap, &skb);
+        if garp::attr_state(ri, &vid, 1) != Some(garp::GARP_APPLICANT_QA)
+            || mrp::attr_state(ri, &vid, 1) != Some(mrp::MRP_APPLICANT_QA)
+        {
+            del_vlan(&v);
+            return Err("a received JoinIn did not move AA to QA");
+        }
+        del_vlan(&v);
+        let frames = group_frames(real.cookie);
+        if frames != [mvrp("b4"), gvrp("0403")] {
+            return Err("Leave PDUs differ");
+        }
+        if garp::has_applicant(ri)
+            || mrp::has_applicant(ri)
+            || iface::dev_hw_addrs(0, ri).iter().any(|a| a.addr == group)
+        {
+            return Err("the last VLAN device left the applicants / group address");
+        }
+        Ok(())
+    })();
+    drop(real);
+    garp::__set_timers(true);
+    mrp::__set_timers(true);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/vlan", smoke_vlan_gvrp_mvrp_applicants);
