@@ -298,3 +298,68 @@ fn smoke_aqc_w2_pm_dma_mask_64() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/aqc113", smoke_aqc_w2_pm_dma_mask_64);
+
+fn smoke_aqc_w2_pm_msix_affinity_hint() -> TestResult {
+    use crate::pci::{aq_pci_func_alloc_irq, aq_pci_func_free_irqs, AqIrqHandler};
+    use narf_interrupts::affinity::affinity_hint;
+    let Some(f) = fixture(5, PMC_WAKE, "aqw2irq%d") else {
+        return TestResult::Fail("fixture NIC prepare failed");
+    };
+    let Some(p) = f.nic.pdev.as_ref() else {
+        return TestResult::Fail("fixture NIC has no PCI function");
+    };
+    let (Ok(v0), Ok(v1)) = (
+        narf_interrupts::vector::alloc(),
+        narf_interrupts::vector::alloc(),
+    ) else {
+        return TestResult::Skip("no free vectors");
+    };
+    *p.vectors.lock() = alloc::vec![v0, v1];
+    *p.msix.lock() = Some(narf_bus::msix::__synth_msix_table(2));
+    let r = (|| {
+        // aq_nic_start: aq_pci_func_alloc_irq(self, i, ..., &aq_vec[i]->aff_mask)
+        // with aff_mask = cpumask_set_cpu(i + base_cpu_number).
+        for (i, mask) in [(0u32, 1u64 << 0), (1, 1 << 1)] {
+            if aq_pci_func_alloc_irq(&f.nic, i, "aqw2", AqIrqHandler::Vec(i), Some(mask)).is_err() {
+                return Err("aq_pci_func_alloc_irq failed");
+            }
+        }
+        if affinity_hint(v0) != Some(1) || affinity_hint(v1) != Some(2) {
+            return Err("MSI-X vectors must carry their ring's affinity hint");
+        }
+        if f.nic.lock().msix_entry_mask != 0b11 {
+            return Err("msix_entry_mask differs");
+        }
+        // aq_pci_func_free_irqs: irq_update_affinity_hint(irq, NULL).
+        {
+            let mut g = f.nic.lock();
+            aq_pci_func_free_irqs(&f.nic, &mut g);
+        }
+        if affinity_hint(v0).is_some() || affinity_hint(v1).is_some() {
+            return Err("freeing the IRQs must clear the hints");
+        }
+        // Without MSI-X (INTx here) no hint is set: `pdev->msix_enabled`.
+        *p.msix.lock() = None;
+        if aq_pci_func_alloc_irq(&f.nic, 0, "aqw2", AqIrqHandler::Vec(0), Some(1)).is_err() {
+            return Err("INTx aq_pci_func_alloc_irq failed");
+        }
+        let hinted = affinity_hint(v0).is_some();
+        {
+            let mut g = f.nic.lock();
+            aq_pci_func_free_irqs(&f.nic, &mut g);
+        }
+        if hinted {
+            return Err("a non-MSI-X vector got an affinity hint");
+        }
+        Ok(())
+    })();
+    *p.msix.lock() = None;
+    p.vectors.lock().clear();
+    let _ = narf_interrupts::vector::free(v0);
+    let _ = narf_interrupts::vector::free(v1);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("drivers/net/aqc113", smoke_aqc_w2_pm_msix_affinity_hint);
