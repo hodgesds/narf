@@ -732,8 +732,24 @@ feeding that interface flushes the current CPU's GRO table at poll completion.
 Enabling one interface never changes receive semantics for another interface;
 `NetIfaceSnapshot::software_gro` records the selected state.
 
+`gro::napi_gro_receive(dev, name, net_ns_id, frame, meta, queue)` is where
+every received frame whose XDP verdict was PASS enters the stack
+(`napi_gro_receive` → `dev_gro_receive`), before RPS and the receive core:
+the AF_PACKET taps see merged frames, as on Linux. GRO is skipped
+(`netif_elide_gro`) without `software_gro`, with a generic XDP program on
+the device (`xdp_dev::generic_prog`), on loopback and for an unnamed legacy
+ingress. Held flows sit in `GRO_HASH_BUCKETS` (8) buckets by `hash & 7`, at
+most `MAX_GRO_SKBS` (8) each (the bucket's oldest is evicted,
+`gro_flush_oldest`); `gro::gro_flush()` (also `tcp_stack::gro_flush()`)
+drains this CPU's node bucket by bucket, oldest first (`__gro_flush`).
+Released frames go to `rx_core::netif_receive_skb` with the first segment's
+`RxMeta`, `CHECKSUM_UNNECESSARY` (`skb_gro_incr_csum_unnecessary`) and
+`gro_segs`; a frame GRO validated but did not hold is delivered
+`CHECKSUM_UNNECESSARY` too.
+
 The coalescer follows Linux's merge rules (`inet_gro_receive`,
-`tcp4_gro_receive`, `tcp_gro_receive`). `gro::Gro::offer_skb(&GroSkb, frame,
+`ipv6_gro_receive`, `vlan_gro_receive`, `tcp4_gro_receive`,
+`tcp6_gro_receive`, `tcp_gro_receive`). `gro::Gro::offer_skb(&GroSkb, frame,
 flushed)` takes the flow identity `gro_list_prepare` compares besides the
 headers: the delivering interface and namespace, the tags the frame arrived
 with (`rx_core::TagTrail`: the hardware `vlan_all` and the in-frame headers
@@ -743,16 +759,27 @@ header up to `net_off` (`compare_ether_header`; a VLAN device without
 the driver's `CHECKSUM_UNNECESSARY` (`csum_cnt` non-zero): the TCP checksum
 is then not summed (`skb_gro_checksum_validate` is skipped), the IPv4
 header still is. Released frames (`gro::Released`) carry their own
-interface, namespace and network offset. Only an unfragmented IPv4 segment
-without IP options, whose total length matches the frame (no Ethernet
-padding) and whose IPv4 and TCP checksums verify, is eligible; anything else
-is delivered unchanged, after any segments held for its flow. A segment joins
-a held flow only when it continues the sequence, is no larger than the flow's
-first segment (its MSS), and matches the held header in every other field:
-TCP flags except PSH, ACK, window, all option bytes (timestamps included),
-TTL, TOS, DF, and a fixed or per-segment-incrementing IP ID. PSH, a short
-segment, or the size ceiling ends the batch. SYN/FIN/RST/URG, pure ACKs and
-segments without ACK are never held; they flush their flow first.
+interface, namespace and network offset. Eligible are an unfragmented IPv4
+segment without IP options whose total length matches the frame (no
+Ethernet padding) and whose IPv4 and TCP checksums verify, and an IPv6
+segment whose payload length matches the frame, behind at most 12
+hop-by-hop / routing / destination-options headers
+(`ipv6_gro_pull_exthdrs`), whose TCP checksum verifies; anything else is
+delivered unchanged, after any segments held for its flow. IPv6 flows are
+told apart by version and flow label, next header and the extension-header
+bytes (`ipv6_gro_receive`'s `same_flow`). A segment joins a held flow only
+when it continues the sequence, is no larger than the flow's first segment
+(its MSS), keeps the merged packet under `GRO_LEGACY_MAX_SIZE` (65536) from
+its network header (`skb_gro_receive`), and matches the held header in
+every other field: TCP flags except PSH, ACK, window, all option bytes
+(timestamps included), and for IPv4 TTL, TOS, DF and a fixed or
+per-segment-incrementing IP ID (`inet_gro_flush`), for IPv6 the traffic
+class and hop limit (`ipv6_gro_flush`). PSH or a short segment ends the
+batch. SYN/FIN/RST/URG, pure ACKs and segments without ACK are never held;
+they flush their flow first. A merged segment carries a full TCP checksum
+(LINUX-GAP: `tcp_gro_complete` leaves `CHECKSUM_PARTIAL`'s pseudo-header
+sum); its auxdata status is `TP_STATUS_CSUMNOTREADY` as for Linux's
+`CHECKSUM_PARTIAL` skb.
 
 ### 3.2a Software checksum primitives
 
@@ -1814,12 +1841,11 @@ it preserves the partial byte count and the `SO_SNDTIMEO`/`SO_RCVTIMEO`
 deadline across each readiness park, returning a partial count after progress
 when a signal or timeout ends the loop.
 
-The opt-in software GRO path coalesces contiguous Ethernet/IPv4/TCP data up to
-65,000 payload bytes per flow and flushes at a driver's RX-poll completion.
-Plain 20-byte TCP headers and Linux's established-flow NOP/NOP/timestamp
-layout are eligible. A timestamped merge retains the first sequence number
-and newest ACK, window, flags, TSval, and TSecr; other option layouts and all
-control, urgent, fragmented, out-of-order, or non-IPv4 traffic bypass GRO.
+The opt-in software GRO path coalesces contiguous Ethernet/IPv4 or IPv6/TCP
+data while the merged packet stays under 64 KiB from its network header and
+flushes at a driver's RX-poll completion. Any TCP option layout is eligible
+when every segment carries the same option bytes; control, urgent,
+fragmented, out-of-order, or non-IP traffic bypasses GRO.
 
 TCP socket buffers start at 256 KiB and autotune as Linux does. Receive:
 `tcp_rcv_space_adjust`/`tcp_rcvbuf_grow` run on every read; once per receiver
@@ -1999,13 +2025,14 @@ away/back or DOWN/UP cycle cannot revive a prior socket/mode operation.
 ### Receive core (`rx_core`, Linux `__netif_receive_skb_core`)
 
 Every frame whose XDP verdict was PASS, from the bytes-only and the
-metadata entries alike, goes through `rx_core::netif_receive_skb(dev, name,
-net_ns_id, frame, meta, queue)`; `raw_sock::netif_receive*` run the same
-core without the stack's protocol handlers (`rx_core::netif_receive_hooks`).
-`rx_core::RxSkb` is the skb it passes on: the frame from the MAC header,
-`net_off`, `protocol`, `pkt_type`, the present tag `vlan` (`(tci, tpid)`),
-the driver's `RxMeta`, the recorded queue, and `wire_tags` (every tag the
-frame arrived with, outermost first). In Linux's order:
+metadata entries alike, goes through software GRO
+(`gro::napi_gro_receive`) and then, merged or not,
+`rx_core::netif_receive_skb(dev, name, net_ns_id, frame, meta, queue)`;
+`raw_sock::netif_receive*` run the same core without the stack's protocol
+handlers (`rx_core::netif_receive_hooks`). `rx_core::RxSkb` is the skb it
+passes on: the frame from the MAC header, `net_off`, `protocol`,
+`pkt_type`, the present tag `vlan` (`(tci, tpid)`), the driver's `RxMeta`
+and the recorded queue. In Linux's order:
 
 - `eth_type_trans` (`rx_core::eth_proto`, `raw_sock::eth_skb_pkt_type`);
   a hardware-stripped tag is `skb->vlan_all` with `ETH_P_8021Q`.
@@ -2031,7 +2058,7 @@ frame arrived with, outermost first). In Linux's order:
 - `tcp_stack::l3_receive`: a VLAN `PACKET_OTHERHOST` frame is dropped by
   ARP, IPv4 and IPv6, the latter two counting `rx_otherhost_dropped`
   (`iface::note_rx_otherhost_dropped`); a destination MAC other than the
-  device's own is not checked by NARF's L3 (unchanged). Then GRO or the
+  device's own is not checked by NARF's L3 (unchanged). Then the
   protocol handler for `protocol` over `frame[net_off..]`.
 
 ### Receive packet / flow steering (`rps`)
@@ -2045,7 +2072,8 @@ that CPU's backlog (`enqueue_to_backlog`: dropped with the device's
 it with the receive-pump spec (`napi::rx_pump_spec`), spawned on first use
 and woken when its queue turns non-empty (`napi_schedule_rps`);
 `process_backlog` runs `rx_core::netif_receive_skb_core` (the core
-without RPS) in `DEFAULT_BUDGET` polls and flushes that CPU's GRO.
+without RPS) in `DEFAULT_BUDGET` polls. GRO ran before steering, on the
+receiving CPU, so a backlog carries merged frames.
 
 - `get_rps_cpu`: the recorded RX queue (none: queue 0); no map and no flow
   table for it → no steering; `rps::skb_get_hash` (a driver L4 hash as
@@ -2081,9 +2109,7 @@ count, else 1; stores need CAP_NET_ADMIN, `EPERM`), and
 
 LINUX-GAP: accelerated RFS (`ndo_rx_flow_steer`), `skb_flow_limit`,
 `rps_default_mask`, `/proc/net/softnet_stat` and UDP `sk_rxhash` are not
-implemented; NARF's software GRO runs in the protocol stage, so with RPS it
-runs on the backlog CPU (Linux merges on the receiving CPU before steering);
-the `queues/rx-<n>` directories are
+implemented; the `queues/rx-<n>` directories are
 built when the device is published and do not follow a later channel
 change.
 

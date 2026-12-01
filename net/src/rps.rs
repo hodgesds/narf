@@ -770,9 +770,6 @@ fn process_backlog(cpu: usize, quota: usize) -> usize {
         );
         done += 1;
     }
-    if done != 0 {
-        crate::tcp_stack::gro_flush();
-    }
     done
 }
 

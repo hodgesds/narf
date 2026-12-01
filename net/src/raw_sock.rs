@@ -185,6 +185,11 @@ pub struct PacketRecord {
     /// `TP_STATUS_CSUM_VALID`: a received frame (not `PACKET_OUTGOING`)
     /// whose driver set `CHECKSUM_UNNECESSARY` (`skb_csum_unnecessary`).
     pub csum_valid: bool,
+    /// A segment software GRO merged: `skb_is_gso_tcp` and
+    /// `CHECKSUM_PARTIAL` (`tcp_gro_complete`), so `packet_recvmsg` reports
+    /// `TP_STATUS_GSO_TCP | TP_STATUS_CSUMNOTREADY` instead of
+    /// `TP_STATUS_CSUM_VALID`.
+    pub gso_tcp: bool,
     /// `skb->tstamp` (CLOCK_REALTIME) taken at enqueue.
     pub tstamp_secs: i64,
     pub tstamp_nanos: u32,
@@ -734,9 +739,10 @@ impl PacketSock {
             protocol,
             net_off: (skb.net_off - data_off) as u16,
             vlan,
-            // `packet_recvmsg`: `skb->pkt_type != PACKET_OUTGOING &&
-            // skb_csum_unnecessary(skb)`.
-            csum_valid: skb.pkt_type != PACKET_OUTGOING && skb.csum_unnecessary,
+            // `packet_recvmsg`: `CHECKSUM_PARTIAL` first, else
+            // `skb->pkt_type != PACKET_OUTGOING && skb_csum_unnecessary(skb)`.
+            csum_valid: !skb.gso_tcp && skb.pkt_type != PACKET_OUTGOING && skb.csum_unnecessary,
+            gso_tcp: skb.gso_tcp,
             tstamp_secs: wall.secs,
             tstamp_nanos: wall.nanos,
             hardware_ns: skb.hardware_ns,
@@ -932,6 +938,7 @@ impl PacketSock {
                         net_off: 14,
                         vlan: None,
                         csum_valid: false,
+                        gso_tcp: false,
                         tstamp_secs: 0,
                         tstamp_nanos: 0,
                         hardware_ns: None,
@@ -1138,6 +1145,9 @@ struct Skb<'a> {
     l4_hash: bool,
     /// `skb_csum_unnecessary`.
     csum_unnecessary: bool,
+    /// Merged by software GRO (`RxMeta::gro_segs` above 1): `skb_is_gso_tcp`
+    /// with `CHECKSUM_PARTIAL`.
+    gso_tcp: bool,
 }
 
 impl Skb<'_> {
@@ -1225,6 +1235,7 @@ pub(crate) fn monitor_receive(dev: &NetIfaceSnapshot, frame: &[u8]) {
         hash: 0,
         l4_hash: false,
         csum_unnecessary: false,
+        gso_tcp: false,
     };
     for sock in hooks(dev.net_ns_id, dev.ifindex, |num| {
         num == ETH_P_ALL || num == ETH_P_802_2
@@ -1275,6 +1286,7 @@ fn hook_skb<'a>(skb: &'a crate::rx_core::RxSkb<'_>) -> Skb<'a> {
         hash: skb.meta.rx_hash,
         l4_hash: skb.meta.l4_hash(),
         csum_unnecessary: skb.meta.csum_unnecessary(),
+        gso_tcp: skb.meta.gro_segs > 1,
     }
 }
 
@@ -1377,6 +1389,7 @@ pub fn dev_queue_xmit_nit(
         hash: 0,
         l4_hash: false,
         csum_unnecessary: false,
+        gso_tcp: false,
     };
     for sock in hooks(dev.net_ns_id, dev.ifindex, |num| num == ETH_P_ALL) {
         if origin.is_some_and(|o| core::ptr::eq(o, Arc::as_ptr(&sock))) {
@@ -1888,7 +1901,6 @@ impl Skb<'_> {
             queue: None,
             vlan_otherhost: false,
             priority: 0,
-            wire_tags: Default::default(),
         };
         crate::rps::skb_get_hash(&rx).0
     }

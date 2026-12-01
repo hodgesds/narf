@@ -4,7 +4,9 @@
 //!
 //! Every Ethernet frame the stack receives, by bytes or with driver
 //! metadata, comes through [`netif_receive_skb`] once its XDP verdict was
-//! PASS. In Linux's order it:
+//! PASS and software GRO ([`crate::gro::napi_gro_receive`]) released it,
+//! merged or not; RPS may first move it to another CPU's backlog. In
+//! Linux's order the core then:
 //!
 //! 1. sets `skb->protocol` and `skb->pkt_type` (`eth_type_trans`);
 //! 2. splits an in-frame 802.1Q / 802.1ad tag into `skb->vlan_all`
@@ -66,14 +68,11 @@ pub struct RxSkb<'a> {
     /// `skb->priority`: set from a VLAN device's ingress priority map
     /// (`vlan_get_ingress_priority`), else 0.
     pub priority: u32,
-    /// Every tag the frame carried when it arrived, outermost first: the
-    /// hardware-stripped one (`skb->vlan_all` at `napi_gro_receive`) and the
-    /// in-frame ones (`vlan_gro_receive`'s headers). GRO keeps flows whose
-    /// tags differ apart.
-    pub wire_tags: TagTrail,
 }
 
-/// The tags a frame arrived with (see [`RxSkb::wire_tags`]).
+/// The tags a frame arrived with, outermost first: the hardware-stripped one
+/// (`skb->vlan_all` at `napi_gro_receive`) and the in-frame ones
+/// (`vlan_gro_receive`'s headers). GRO keeps flows whose tags differ apart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TagTrail {
     tags: [(u16, u16); VLAN_MAX_DEPTH + 1],
@@ -122,10 +121,6 @@ impl<'a> RxSkb<'a> {
         });
         // `__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), tci)`.
         let vlan = meta.vlan_tag.map(|tci| (tci, crate::raw_sock::ETH_P_8021Q));
-        let mut wire_tags = TagTrail::default();
-        if let Some(tag) = vlan {
-            wire_tags.push(tag);
-        }
         Self {
             frame: Cow::Borrowed(frame),
             net_off: ETH_HDR_LEN,
@@ -136,7 +131,6 @@ impl<'a> RxSkb<'a> {
             queue,
             vlan_otherhost: false,
             priority: 0,
-            wire_tags,
         }
     }
 
@@ -180,7 +174,6 @@ pub fn skb_vlan_untag(skb: &mut RxSkb<'_>) -> bool {
     }
     let tci = u16::from_be_bytes([skb.frame[off], skb.frame[off + 1]]);
     skb.vlan = Some((tci, skb.protocol));
-    skb.wire_tags.push((tci, skb.protocol));
     skb.protocol = eth_proto(&skb.frame, off + 2);
     // The type field in front of the tag and the TCI go; what was the
     // encapsulated type now ends the MAC header.
@@ -442,9 +435,9 @@ fn receive_core(
     if stack {
         match steered.as_deref() {
             Some(vdev) => {
-                crate::tcp_stack::l3_receive(orig, Some(vdev.name.as_str()), vdev.net_ns_id, &skb)
+                crate::tcp_stack::l3_receive(Some(vdev.name.as_str()), vdev.net_ns_id, &skb)
             }
-            None => crate::tcp_stack::l3_receive(orig, name, net_ns_id, &skb),
+            None => crate::tcp_stack::l3_receive(name, net_ns_id, &skb),
         }
     }
 }
