@@ -96,6 +96,9 @@ mod w3_ctl2_tests;
 mod w3_macsec_tests;
 
 #[cfg(feature = "builtin")]
+mod w3_pmwake_tests;
+
+#[cfg(feature = "builtin")]
 pub mod aqc100;
 
 #[cfg(feature = "builtin")]

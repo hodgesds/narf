@@ -477,6 +477,10 @@ pub struct AqNicCfg {
     pub tc_min_rate: [u32; AQ_CFG_TCS],
     pub aq_rss: AqRssParameters,
     pub eee_speeds: u32,
+    /// NARF: the PCI function's DMA facts (`&pdev->dev`'s masks and
+    /// coherence, Linux `aq_nic_get_dev(aq_nic)`), which the ring
+    /// allocations use; `None` for a fixture NIC without a function.
+    pub dma: Option<narf_io::DmaDevice>,
 }
 
 impl AqNicCfg {
@@ -522,6 +526,7 @@ impl AqNicCfg {
             tc_min_rate: [0; AQ_CFG_TCS],
             aq_rss: AqRssParameters::default(),
             eee_speeds: 0,
+            dma: None,
         }
     }
 
