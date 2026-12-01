@@ -208,7 +208,7 @@ impl Effects {
     }
 
     /// Run the effects; returns the registry-only change's notifier errno
-    /// (`notifier_to_errno`, 0 when none refused).
+    /// (`notifier_to_errno`: negative, 0 when none refused).
     fn notify(self) -> i32 {
         use crate::netdev_notifier as nn;
         for native in self.native {
@@ -418,9 +418,11 @@ pub(crate) fn apply(
     let err = effects.notify();
     if let (Some((old, new)), true) = (refused_mtu, err != 0) {
         // `netif_set_mtu_ext`: a NETDEV_CHANGEMTU errno puts the old MTU
-        // back and notifies again.
+        // back and notifies again. `notifier_to_errno` is negative; the
+        // request fails with the positive errno, as the kernel path's
+        // `netif_set_mtu_ext` returns it.
         revert_mtu(admin.iface_name(), old, new);
-        return Err(crate::stack::AdminError::DeviceError(err));
+        return Err(crate::stack::AdminError::DeviceError(-err));
     }
     // Hardware-aware commit for DeviceControl interfaces, preserving the
     // driver's Linux errno.
