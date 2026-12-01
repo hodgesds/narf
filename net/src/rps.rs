@@ -610,6 +610,17 @@ pub(crate) fn set_current_rx_hash(hash: u32) {
     CURRENT_RX_HASH[cpu].store(hash, Ordering::Relaxed);
 }
 
+/// `skb->hash` of the frame whose protocol handlers run on this CPU, for a
+/// socket layer outside this crate to save as `sk_rxhash`
+/// (`sock_rps_save_rxhash`); 0 when none runs or RFS is off.
+pub fn current_rx_hash() -> u32 {
+    if !RFS_NEEDED.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let cpu = narf_lib::percpu::current_cpu().min(MAX_CPUS - 1);
+    CURRENT_RX_HASH[cpu].load(Ordering::Relaxed)
+}
+
 /// `sock_rps_save_rxhash(sk, skb)` for connection `id` while its segment
 /// is processed.
 pub fn sock_rps_save_rxhash(id: u32) {

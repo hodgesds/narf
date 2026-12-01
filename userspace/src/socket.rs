@@ -1051,6 +1051,10 @@ pub struct SocketFile {
     /// `sk_shutdown`: `RCV_SHUTDOWN` / `SEND_SHUTDOWN` bits set by
     /// shutdown(2). Read by the AF_INET datagram path.
     sk_shutdown: AtomicU8,
+    /// `sk->sk_rxhash` of a connected AF_INET / AF_INET6 datagram socket:
+    /// the hash of the last datagram it queued (`sock_rps_save_rxhash`),
+    /// which `recvmsg` records for RFS (`sock_rps_record_flow`).
+    sk_rxhash: core::sync::atomic::AtomicU32,
     /// Network-namespace id this socket belongs to (0 = host/default
     /// netns). Stamped by `sys_socket` from the creator's net-ns at
     /// socket() time. Keys AF_INET bind tables and selects namespace-scoped
@@ -2255,6 +2259,7 @@ impl SocketFile {
             send_udp_gso: IrqSafeSpinLock::new(BTreeMap::new()),
             send_txtime: IrqSafeSpinLock::new(BTreeMap::new()),
             sk_shutdown: AtomicU8::new(0),
+            sk_rxhash: core::sync::atomic::AtomicU32::new(0),
             net_ns_id: core::sync::atomic::AtomicU64::new(net_ns_id),
             icmp_echo: IrqSafeSpinLock::new(IcmpEchoState::default()),
             bound_unix_path: IrqSafeSpinLock::new(None),

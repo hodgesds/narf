@@ -649,3 +649,97 @@ fn smoke_rfs_accel_steers_to_the_cpus_queue() -> TestResult {
     })
 }
 kernel_test_in!("net/rps", smoke_rfs_accel_steers_to_the_cpus_queue);
+
+/// A UDP datagram from the peer's `sport` to `LOCAL_IP:dport` (no checksum).
+fn udp_frame(sport: u16, dport: u16) -> Vec<u8> {
+    use crate::pkt::{set_ipv4_checksum, write_eth_header, write_ipv4_header, ETH_HDR_LEN};
+    let mut f = alloc::vec![0u8; ETH_HDR_LEN + 20 + 8 + 4];
+    write_eth_header(&mut f, MAC, PEER_MAC, crate::pkt::ETHERTYPE_IPV4);
+    write_ipv4_header(
+        &mut f[ETH_HDR_LEN..],
+        (20 + 8 + 4) as u16,
+        crate::pkt::IP_PROTO_UDP,
+        PEER_IP,
+        LOCAL_IP,
+    );
+    set_ipv4_checksum(&mut f[ETH_HDR_LEN..ETH_HDR_LEN + 20]);
+    let u = ETH_HDR_LEN + 20;
+    f[u..u + 2].copy_from_slice(&sport.to_be_bytes());
+    f[u + 2..u + 4].copy_from_slice(&dport.to_be_bytes());
+    f[u + 4..u + 6].copy_from_slice(&12u16.to_be_bytes());
+    f[u + 8..].copy_from_slice(b"rfs!");
+    f
+}
+
+/// UDP RFS: `__udp_queue_rcv_skb` saves `skb->hash` in a connected socket's
+/// `sk_rxhash` (`sock_rps_save_rxhash`), and `recvmsg` records it against
+/// the reading CPU (`inet_recvmsg` → `sock_rps_record_flow`), so the flow is
+/// then steered there; an unconnected socket records nothing.
+fn smoke_rfs_udp_records_connected_flows() -> TestResult {
+    isolated(|ifindex| {
+        use crate::udp_sock::{self, SocketAddrV4, UdpOptions};
+        let Some(dev) = iface::lookup(IFACE) else {
+            return TestResult::Fail("no device");
+        };
+        let me = this_cpu();
+        let _ = rps::set_sock_flow_entries(256);
+        let _ = rps::store_rps_flow_cnt(ifindex, 0, "64");
+        let meta = |hash| crate::RxMeta {
+            rx_hash: hash,
+            rx_hash_type: crate::RxHashType::L4,
+            ..crate::RxMeta::default()
+        };
+        let rx = |sport, dport, hash| {
+            let mut f = udp_frame(sport, dport);
+            crate::tcp_stack::rx_handler_meta(None, IFACE, &mut f, &meta(hash), Some(0), false);
+        };
+        let Ok(connected) =
+            udp_sock::udp_bind(SocketAddrV4::new(LOCAL_IP, 24150), UdpOptions::default())
+        else {
+            return TestResult::Fail("bind failed");
+        };
+        let Ok(open) =
+            udp_sock::udp_bind(SocketAddrV4::new(LOCAL_IP, 24151), UdpOptions::default())
+        else {
+            udp_sock::udp_close(&connected);
+            return TestResult::Fail("bind failed");
+        };
+        udp_sock::udp_connect(&connected, SocketAddrV4::new(PEER_IP, 41000));
+        let steered = |hash| {
+            rps::get_rps_cpu(
+                &dev,
+                &mut skb_of(&tcp_frame(PEER_IP, LOCAL_IP, 1, 2), &meta(hash), Some(0)),
+            )
+            .map(|t| t.cpu)
+        };
+        let r = (|| {
+            rx(41000, 24150, 0x0055_0000);
+            rx(41001, 24151, 0x0066_0000);
+            if connected
+                .sk_rxhash
+                .load(core::sync::atomic::Ordering::Relaxed)
+                != 0x0055_0000
+                || open.sk_rxhash.load(core::sync::atomic::Ordering::Relaxed) != 0
+            {
+                return TestResult::Fail("sk_rxhash was not saved for the connected socket only");
+            }
+            let mut buf = [0u8; 16];
+            if udp_sock::udp_recv(&connected, &mut buf).is_err()
+                || udp_sock::udp_recv(&open, &mut buf).is_err()
+            {
+                return TestResult::Fail("the datagrams were not queued");
+            }
+            if steered(0x0055_0000) != Some(me) {
+                return TestResult::Fail("recvmsg on the connected socket did not record its flow");
+            }
+            if steered(0x0066_0000).is_some() {
+                return TestResult::Fail("an unconnected socket recorded a flow");
+            }
+            TestResult::Pass
+        })();
+        udp_sock::udp_close(&connected);
+        udp_sock::udp_close(&open);
+        r
+    })
+}
+kernel_test_in!("net/rps", smoke_rfs_udp_records_connected_flows);

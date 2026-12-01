@@ -2156,8 +2156,15 @@ reach `write(2)` unchanged), `/proc/sys/net/core/rps_sock_flow_entries`,
   and hash and becomes the flow's entry. `rps::rps_may_expire_flow(ifindex,
   rxq, flow_id, filter_id)` tells a driver whether a filter may go.
 
-LINUX-GAP: UDP `sk_rxhash` is not implemented;
-`net.core.netdev_max_backlog` is not wired to `NETDEV_MAX_BACKLOG`.
+- UDP: `__udp_queue_rcv_skb` / `__udpv6_queue_rcv_skb` save the frame's
+  hash in a connected socket's `sk_rxhash` (`udp_sock::sock_rps_save_rxhash`
+  with `rps::current_rx_hash()`; in-kernel `UdpSocket::sk_rxhash` and the
+  userspace datagram sockets), and `recvmsg` on a connected socket records
+  it for the calling CPU (`inet_recvmsg` / `inet6_recvmsg` →
+  `sock_rps_record_flow`; not for `MSG_ERRQUEUE`).
+
+LINUX-GAP: `net.core.netdev_max_backlog` is not wired to
+`NETDEV_MAX_BACKLOG`.
 
 ### VLAN devices (`vlan`, Linux `net/8021q`)
 
