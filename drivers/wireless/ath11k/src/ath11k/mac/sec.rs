@@ -1174,22 +1174,25 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             }
             self.dp.flush_tx().await;
             let vdev_id = self.vif.as_ref().map_or(0, |v| v.vdev_id);
+            let pairwise = self
+                .link
+                .as_ref()
+                .and_then(|l| l.rsn.as_ref())
+                .map_or(Cipher::Ccmp, |p| p.pairwise);
+            // The old PTK's `key->keylen`, which DISABLE_KEY keeps
+            // (`ath11k_install_key`, mac.c:4364-4384).
             let old = super::VdevInstallKeyArg {
                 vdev_id,
                 macaddr: aa,
                 key_idx: 0,
                 key_flags: super::WMI_KEY_PAIRWISE,
                 key_cipher: super::cipher::NONE,
+                null_key_len: pairwise.key_len() as u32,
                 ..Default::default()
             };
             if self.install_key_cmd(&old).await.is_err() {
                 return Err(3);
             }
-            let pairwise = self
-                .link
-                .as_ref()
-                .and_then(|l| l.rsn.as_ref())
-                .map_or(Cipher::Ccmp, |p| p.pairwise);
             let wmi_cipher = super::firmware_key_cipher(pairwise.suite())
                 .map_or(super::cipher::AES_CCM, |c| c.0);
             let _ = self

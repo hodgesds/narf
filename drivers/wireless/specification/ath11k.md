@@ -1220,7 +1220,8 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   `ieee80211_pairwise_rekey`: no Extended Key ID, HW crypto,
   `AMPDU_AGGREGATION`, no `CAN_REPLACE_PTK0`): every RX BA session stopped
   with a DELBA, `ieee80211_flush_queues(false)`, `DISABLE_KEY` of the old
-  PTK (cipher NONE + PN config off), `SET_KEY` of the new (fragment flush,
+  PTK (cipher NONE with the deleted key's `key->keylen` and a zeroed key
+  array of it, as every DISABLE_KEY + PN config off), `SET_KEY` of the new (fragment flush,
   install, PN config = REO PN reset), management PNs restarted
   (`_ieee80211_set_tx_key`); a retransmitted 3/4 only gets its 4/4. A new
   GTK / IGTK in the 3/4 is installed; an unchanged one is not. A failure

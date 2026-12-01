@@ -9131,7 +9131,11 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     };
                     alloc::vec![(
                         station.mac,
-                        station.pairwise_key.as_ref().map(|(idx, _, _)| *idx)
+                        station.pairwise_key.as_ref().map(|(idx, suite, key)| (
+                            *idx,
+                            *suite,
+                            key.len()
+                        ))
                     )]
                 }
                 None => ap
@@ -9140,7 +9144,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     .map(|station| {
                         (
                             station.mac,
-                            station.pairwise_key.as_ref().map(|(idx, _, _)| *idx),
+                            station
+                                .pairwise_key
+                                .as_ref()
+                                .map(|(idx, suite, key)| (*idx, *suite, key.len())),
                         )
                     })
                     .collect::<Vec<_>>(),
@@ -9148,11 +9155,11 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         };
         let vdev_id = self.vif.as_ref().unwrap().vdev_id;
         for (station, pairwise_key) in stations {
-            if let Some(idx) = pairwise_key {
+            if let Some((idx, suite, key_len)) = pairwise_key {
                 // Peer teardown must progress even if a damaged firmware
                 // rejects a DISABLE_KEY completion, as in mac80211's
                 // best-effort sta flush.
-                let _ = self.disable_key(station, idx, true).await;
+                let _ = self.disable_key(station, idx, true, suite, key_len).await;
             }
             // Stop data selection before handing the peer to the DP
             // teardown path; an in-flight Ethernet TX cannot target a
@@ -9291,8 +9298,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 // Same-material PTK reinstallation is a KRACK no-op.
                 return Ok(());
             }
-            if let Some((idx, _, _)) = previous {
-                self.disable_key(peer, idx, true).await?;
+            if let Some((idx, suite, old)) = previous {
+                self.disable_key(peer, idx, true, suite, old.len()).await?;
             }
             self.install_key_with_cipher(peer, key.idx, &key.key, true, key.cipher)
                 .await?;
@@ -9382,24 +9389,27 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                     "AP del PTK (no peer)",
                 );
             };
-            let present = self.ap.as_ref().is_some_and(|ap| {
-                ap.stations.iter().any(|station| {
-                    station.mac == peer
-                        && station
+            let present = self.ap.as_ref().and_then(|ap| {
+                ap.stations
+                    .iter()
+                    .filter(|station| station.mac == peer)
+                    .find_map(|station| {
+                        station
                             .pairwise_key
                             .as_ref()
-                            .is_some_and(|(key_idx, _, _)| *key_idx == idx)
-                })
+                            .filter(|(key_idx, _, _)| *key_idx == idx)
+                            .map(|(_, suite, key)| (*suite, key.len()))
+                    })
             });
-            if !present {
+            let Some((suite, key_len)) = present else {
                 return fail(
                     step::KEY_INSTALL,
                     0x431,
                     errno::ENOENT,
                     "AP del PTK (missing)",
                 );
-            }
-            self.disable_key(peer, idx, true).await?;
+            };
+            self.disable_key(peer, idx, true, suite, key_len).await?;
             let station = self
                 .ap
                 .as_mut()
@@ -9428,19 +9438,23 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             (
                 self.vif.as_ref().unwrap().addr,
                 !ap.stations.is_empty(),
-                ap.group_keys.iter().any(|key| key.idx == idx),
+                ap.group_keys
+                    .iter()
+                    .find(|key| key.idx == idx)
+                    .map(|key| (key.cipher, key.key.len())),
             )
         };
-        if !present {
+        let Some((suite, key_len)) = present else {
             return fail(
                 step::KEY_INSTALL,
                 0x434,
                 errno::ENOENT,
                 "AP del GTK (missing)",
             );
-        }
+        };
         if !has_clients {
-            self.disable_key(own_addr, idx, false).await?;
+            self.disable_key(own_addr, idx, false, suite, key_len)
+                .await?;
         }
         let vdev_id = self.vif.as_ref().unwrap().vdev_id;
         let keys_remain = {
@@ -12640,11 +12654,16 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     /// key with cipher NONE, then stop DP replay checking for that key slot.
     /// Unlike the station-only helper in `ext`, AP client teardown and AP
     /// key replacement use this for both pairwise and group entries.
+    /// `suite` / `key_len` are the deleted key's: `ath11k_install_key`
+    /// keeps `arg.key_len = key->keylen` for DISABLE_KEY (mac.c:4364-4384),
+    /// so the command carries that length and a zeroed key array of it.
     async fn disable_key(
         &mut self,
         addr: [u8; 6],
         idx: u8,
         pairwise: bool,
+        suite: u32,
+        key_len: usize,
     ) -> Result<(), MacError> {
         let Some(vdev_id) = self.vif.as_ref().map(|vif| vif.vdev_id) else {
             return fail(
@@ -12664,12 +12683,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 WMI_KEY_GROUP
             },
             key_cipher: cipher::NONE,
+            null_key_len: key_len as u32,
             ..Default::default()
         };
         self.install_key_cmd(&old).await?;
+        let wmi_cipher = firmware_key_cipher(suite).map_or(cipher::AES_CCM, |c| c.0);
         let _ = self
             .dp
-            .rx_pn_replay_config(vdev_id, addr, cipher::AES_CCM, 16, idx, pairwise, false)
+            .rx_pn_replay_config(vdev_id, addr, wmi_cipher, key_len, idx, pairwise, false)
             .await;
         if pairwise {
             let _ = self.dp.tkip_rx_mic_config(vdev_id, addr, None).await;
@@ -12844,18 +12865,35 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         // (DISABLE_KEY for the pairwise key; the group DISABLE_KEY is
         // skipped by ath11k for a STA vif), then NONE → NOTEXIST.
         if l.ptk_installed {
+            // The deleted PTK's suite and `key->keylen` (DISABLE_KEY keeps
+            // it, mac.c:4364-4384): userspace's key for an external
+            // supplicant, else the in-kernel supplicant's pairwise cipher.
+            let (suite, key_len) = self
+                .ext_keys
+                .ptk
+                .as_ref()
+                .filter(|_| l.external.is_some())
+                .map(|k| (k.cipher, k.key.len()))
+                .or_else(|| {
+                    l.rsn
+                        .as_ref()
+                        .map(|p| (p.pairwise.suite(), p.pairwise.key_len()))
+                })
+                .unwrap_or((CIPHER_SUITE_CCMP, 16));
             let arg = VdevInstallKeyArg {
                 vdev_id,
                 macaddr: bssid,
                 key_idx: 0,
                 key_flags: WMI_KEY_PAIRWISE,
                 key_cipher: cipher::NONE,
+                null_key_len: key_len as u32,
                 ..Default::default()
             };
             let _ = self.install_key_cmd(&arg).await;
+            let wmi_cipher = firmware_key_cipher(suite).map_or(cipher::AES_CCM, |c| c.0);
             let _ = self
                 .dp
-                .rx_pn_replay_config(vdev_id, bssid, cipher::AES_CCM, 16, 0, true, false)
+                .rx_pn_replay_config(vdev_id, bssid, wmi_cipher, key_len, 0, true, false)
                 .await;
         }
         if l.peer_created {

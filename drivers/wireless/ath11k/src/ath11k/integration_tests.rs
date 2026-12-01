@@ -6579,6 +6579,15 @@ fn smoke_ath11k_int_ptk_rekey() -> TestResult {
             rd32(&new[0].buf, 16) == 0 && rd32(&new[0].buf, 20) == 0 && rd32(&new[0].buf, 24) == 0,
             "old PTK: idx 0, WMI_KEY_PAIRWISE (0), WMI_CIPHER_NONE"
         );
+        // DISABLE_KEY keeps key->keylen (ath11k_install_key, mac.c:
+        // 4364-4384): key_len 16 for the CCMP-128 PTK, then an ARRAY_BYTE
+        // of 16 zeroed octets (wmi.c:1834-1870).
+        ensure!(
+            rd32(&new[0].buf, 84) == 16
+                && rd32(&new[0].buf, 104) == 0x0011_0010
+                && new[0].buf[108..124].iter().all(|&b| b == 0),
+            "old PTK: key_len 16, zeroed key array"
+        );
         ensure!(
             rd32(&new[1].buf, 20) == 0 && rd32(&new[1].buf, 24) == 4,
             "new PTK: WMI_KEY_PAIRWISE, WMI_CIPHER_AES_CCM (4)"

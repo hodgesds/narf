@@ -1247,3 +1247,124 @@ kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_sec_sae_pmksa_caching
 );
+
+/// `ath11k_install_key(DISABLE_KEY)` of the PTK as Linux builds it: cipher
+/// NONE, no key data, but `key_len = key->keylen` (mac.c:4364-4384) and
+/// so a zeroed `ARRAY_BYTE` of that length (wmi.c:1834-1870).
+fn delete_ptk(key_len: u32) -> WmiCmd {
+    vdev_install_key_cmd(&VdevInstallKeyArg {
+        vdev_id: 0,
+        macaddr: BSSID,
+        key_idx: 0,
+        key_flags: WMI_KEY_PAIRWISE,
+        key_cipher: cipher::NONE,
+        null_key_len: key_len,
+        ..Default::default()
+    })
+}
+
+/// F-CMD-04 call sites: every DISABLE_KEY carries the deleted key's
+/// `key->keylen` — mac80211's `WLAN_KEY_LEN_*`: 16 for CCMP-128, 32 for
+/// GCMP-256 and TKIP (TK + both Michael keys) — on the in-kernel
+/// supplicant's teardown, and on an external supplicant's PTK replacement
+/// (`ieee80211_key_replace`) and DEL_KEY. A zero-length delete (the old
+/// NARF form) is never sent.
+fn smoke_ath11k_sec_disable_key_lengths() -> TestResult {
+    run(|| {
+        for (suite, c, len) in [
+            (4u8, Cipher::Ccmp, 16u32),
+            (9, Cipher::Gcmp256, 32),
+            (2, Cipher::Tkip, 32),
+        ] {
+            let ap_rsne = rsne(suite, &[suite], &[2], 0);
+            let gtk = if c == Cipher::Tkip {
+                tkip_gtk()
+            } else {
+                vec![0x3C; c.key_len()]
+            };
+            let auth = Auth {
+                proto: Proto::Rsn,
+                pairwise: c,
+                group: c,
+                m3_ies: ap_rsne.clone(),
+                sta_ie: our_rsne(suite, suite),
+                gtk,
+                bad_m3_mic: false,
+                ptk: None,
+                m2_ok: false,
+                m4_ok: false,
+                g2_ok: false,
+                igtk: None,
+            };
+            let (mut m, w) = scanned_with(&ap_rsne, auth);
+            ensure!(block(m.connect(&wpa2_req())).is_ok(), "connect");
+            take_sent(&w);
+            block(m.disassociate()).map_err(|_| "disassociate")?;
+            let sent = take_sent(&w);
+            ensure!(
+                sent.contains(&delete_ptk(len)),
+                "teardown DISABLE_KEY length"
+            );
+            ensure!(!sent.contains(&delete_ptk(0)), "no zero-length delete");
+        }
+        // External supplicant: CCMP-256 PTK, a replacement, then DEL_KEY.
+        let ap_rsne = rsne(10, &[10], &[2], 0);
+        let reg = us_reg(false);
+        let cfg = FwCfg {
+            beacons: vec![(6, 50, beacon_sec(&BSSID, SSID, 6, Some(&ap_rsne)))],
+            ..Default::default()
+        };
+        let (mut m, w) = started_mac(default_caps(), Some(&reg), cfg);
+        block(m.hw_scan(&[], &[2412, 2437], None, false)).unwrap();
+        let ext = ExternalSecurity {
+            use_mfp: false,
+            privacy: true,
+            control_port: ControlPort {
+                enabled: true,
+                ethertype: 0x888e,
+                no_encrypt: true,
+                over_nl80211: true,
+                no_preauth: false,
+            },
+        };
+        let req = AssociateRequest {
+            security: SecurityConfig::External(ext),
+            ie: our_rsne(10, 10),
+            ..wpa2_req()
+        };
+        ensure!(block(m.connect(&req)).is_ok(), "external connect");
+        let ptk = |b: u8| narf_wireless::KeyParams {
+            idx: 0,
+            pairwise: true,
+            peer: Some(BSSID),
+            cipher: narf_wireless::CIPHER_SUITE_CCMP_256,
+            key: vec![b; 32],
+            seq: Vec::new(),
+            default_mgmt: false,
+        };
+        take_sent(&w);
+        ensure!(block(m.ext_add_key(&ptk(0x11))).is_ok(), "PTK");
+        ensure!(
+            !take_sent(&w)
+                .iter()
+                .any(|c| *c == delete_ptk(32) || *c == delete_ptk(0)),
+            "first PTK: nothing deleted"
+        );
+        ensure!(block(m.ext_add_key(&ptk(0x22))).is_ok(), "PTK replacement");
+        ensure!(
+            take_sent(&w).contains(&delete_ptk(32)),
+            "replacement deletes the old 32-octet PTK"
+        );
+        ensure!(block(m.ext_del_key(0, true)).is_ok(), "DEL_KEY");
+        let sent = take_sent(&w);
+        ensure!(
+            sent.contains(&delete_ptk(32)) && !sent.contains(&delete_ptk(0)),
+            "DEL_KEY carries key_len 32"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_sec_disable_key_lengths
+);

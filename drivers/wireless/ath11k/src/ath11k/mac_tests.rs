@@ -4121,12 +4121,15 @@ fn open_req() -> AssociateRequest {
 fn exp_disconnect(ptk: bool) -> Vec<WmiCmd> {
     let mut v = Vec::new();
     if ptk {
+        // ath11k_install_key(DISABLE_KEY) keeps key->keylen (mac.c:
+        // 4364-4384): 16 for the fixture's CCMP-128 PTK.
         v.push(vdev_install_key_cmd(&VdevInstallKeyArg {
             vdev_id: 0,
             macaddr: BSSID,
             key_idx: 0,
             key_flags: WMI_KEY_PAIRWISE,
             key_cipher: cipher::NONE,
+            null_key_len: 16,
             ..Default::default()
         }));
     }
