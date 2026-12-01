@@ -357,3 +357,88 @@ kernel_test_in!(
     "drivers/wireless/ath11k/integration",
     smoke_ath11k_int_ctl_failsafe_check_event
 );
+
+/// `struct wmi_pdev_temperature_event` {temp (°C), pdev_id}.
+fn temperature_event(temp: i32, pdev: u32) -> Vec<u8> {
+    wmi_event(0x4008, &[tlv(0x157, &le(&[temp as u32, pdev]))])
+}
+fn sent(u: &Up, cmd_id: u32) -> Vec<WmiCmd> {
+    u.dev
+        .st
+        .borrow()
+        .wmi
+        .iter()
+        .filter(|c| c.cmd_id == cmd_id)
+        .cloned()
+        .collect()
+}
+
+/// thermal.c over the composed fake: `ath11k_thermal_show_temp` sends
+/// `WMI_PDEV_GET_TEMPERATURE_CMDID` and waits (5 s) for
+/// `WMI_PDEV_TEMPERATURE_EVENTID`, reporting millidegrees; a single-pdev
+/// part takes the event whatever its pdev id. No event is -ETIMEDOUT
+/// after 5 s; a closed radio is -ENETDOWN with nothing sent. The cooling
+/// device's set_cur_state sends `WMI_THERM_THROT_SET_CONF_CMDID` and
+/// records the state, refuses > 100 with -EINVAL, and with the radio off
+/// only records it.
+fn smoke_ath11k_int_thermal_temperature_and_throttling() -> TestResult {
+    check(|| {
+        let u = rig(HwRev::Wcn6855Hw21)?;
+        let pdev = run!(u.netdev.mac.lock()).pdev_id();
+        u.dev
+            .st
+            .borrow_mut()
+            .world
+            .events
+            .push_back(temperature_event(45, pdev + 1));
+        let r = run!(u.shared.read_temperature_millic(pdev));
+        ensure!(r == Ok(45_000), "45 C reported as 45000 m°C");
+        ensure!(
+            sent(&u, 0x4010) == [super::super::wmi::pdev_get_temperature_cmd(pdev)],
+            "one PDEV_GET_TEMPERATURE"
+        );
+        let t0 = NOW.load(Ordering::Relaxed);
+        let r = run!(u.shared.read_temperature_millic(pdev));
+        ensure!(
+            r == Err(runtime::ETIMEDOUT) && NOW.load(Ordering::Relaxed) - t0 >= 5_000,
+            "no event: -ETIMEDOUT after ATH11K_THERMAL_SYNC_TIMEOUT_HZ"
+        );
+        ensure!(
+            run!(u.shared.set_thermal_throttling(pdev, 50)).is_ok()
+                && run!(u.shared.thermal_throttle_state()) == 50,
+            "throttle state 50 recorded"
+        );
+        ensure!(
+            sent(&u, 0x1d017) == [super::super::wmi::therm_throt_set_conf_cmd(pdev, 50)],
+            "THERM_THROT_SET_CONF sent"
+        );
+        ensure!(
+            run!(u.shared.set_thermal_throttling(pdev, 101)) == Err(runtime::EINVAL)
+                && run!(u.shared.thermal_throttle_state()) == 50
+                && sent(&u, 0x1d017).len() == 1,
+            "101 > ATH11K_THERMAL_THROTTLE_MAX: -EINVAL, nothing sent"
+        );
+        drop(u);
+
+        // The radio never opened (ar->state != ATH11K_STATE_ON).
+        let u = up_down(wpa2_cfg())?;
+        ensure!(
+            run!(u.shared.read_temperature_millic(0)) == Err(runtime::ENETDOWN),
+            "closed radio: -ENETDOWN"
+        );
+        ensure!(
+            run!(u.shared.set_thermal_throttling(0, 20)).is_ok()
+                && run!(u.shared.thermal_throttle_state()) == 20,
+            "closed radio: state recorded"
+        );
+        ensure!(
+            sent(&u, 0x4010).is_empty() && sent(&u, 0x1d017).is_empty(),
+            "closed radio: nothing sent"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k/integration",
+    smoke_ath11k_int_thermal_temperature_and_throttling
+);

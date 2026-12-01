@@ -497,6 +497,36 @@ fn smoke_ath11k_wmi_simple_cmd_goldens() -> TestResult {
         pdev_get_temperature_cmd(0).frame() == frame(0x4010, &[0x0156_0008, 0, 0]),
         "temperature golden"
     );
+    // therm throt set conf (0x1d017): wmi_therm_throt_config_request_cmd
+    // {tlv 0x28b len 20, pdev_id, enable, dc = 100, dc_per_event = ~0,
+    // levels = THERMAL_LEVELS (1)}, ARRAY_STRUCT (0x12) of one
+    // wmi_therm_throt_level_config_info {tlv 0x28c len 16, temp_lwm = -100,
+    // temp_hwm = 150, dc_off_percent, prio = 0} (thermal.c / wmi.c).
+    ensure!(
+        therm_throt_set_conf_cmd(1, 50).frame()
+            == frame(
+                0x1d017,
+                &[
+                    0x028b_0014,
+                    1,
+                    1,
+                    100,
+                    0xffff_ffff,
+                    1,
+                    0x0012_0014,
+                    0x028c_0010,
+                    (-100i32) as u32,
+                    150,
+                    50,
+                    0,
+                ]
+            ),
+        "thermal throttling golden"
+    );
+    ensure!(
+        therm_throt_set_conf_cmd(0, 0).frame()[8..12] == [0, 0, 0, 0],
+        "state 0: enable = 0"
+    );
     // stop scan: {tlv, requestor, scan_id, req_type, vdev, pdev}
     ensure!(
         scan_stop_cmd(0, 0, 0xA000, 0, ScanCancel::Single).frame()

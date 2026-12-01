@@ -257,6 +257,18 @@ them.
   — transfer the latest physical-radio dump to diagnostics;
   `FirmwareCrashDump::into_linux_v2()` emits Linux-compatible
   `ATH11K-FW-DUMP` v2 paging/RDDM/remote/pageable/M3 TLVs.
+- `runtime::Shared::{read_temperature_millic, set_thermal_throttling,
+  thermal_throttle_state}` — the WMI half of Linux thermal.c: the hwmon
+  `temp1_input` read (`WMI_PDEV_GET_TEMPERATURE_CMDID`, 5 s wait for
+  `WMI_PDEV_TEMPERATURE_EVENTID`, millidegrees; `-ENETDOWN` with the radio
+  closed, `-ESHUTDOWN` / last value across a crash, `-ETIMEDOUT`) and the
+  cooling device's get/set state (0..=100 % data-TX off through
+  `WMI_THERM_THROT_SET_CONF_CMDID`, `-EINVAL` above 100, recorded only
+  while the radio is closed). Not yet published: NARF's hwmon
+  `HwmonDevice::read_temp` is synchronous and lives in a crate ath11k does
+  not depend on, and `power::thermal` cooling devices are all driven by
+  the system governor, whereas Linux leaves ath11k's cooling device
+  unbound on x86 (state 0).
 - `mhi_host::MhiController::{system_suspend, system_resume_force,
   power_down_for_system_suspend}` — Linux MHI M3 WoW transport handoff and
   the separate normal-suspend power-off half.

@@ -124,6 +124,24 @@ pub const EIO: i32 = 5;
 pub const ENOTCONN: i32 = 107;
 pub const ENOENT: i32 = 2;
 pub const ENODEV: i32 = 19;
+pub const ENETDOWN: i32 = 100;
+pub const EINVAL: i32 = 22;
+/// `ATH11K_THERMAL_SYNC_TIMEOUT_HZ` (5 s).
+pub const ATH11K_THERMAL_SYNC_TIMEOUT_MS: u32 = 5_000;
+/// `ATH11K_THERMAL_THROTTLE_MAX` (`get_max_state` of the cooling device).
+pub const ATH11K_THERMAL_THROTTLE_MAX: u32 = 100;
+
+/// `struct ath11k_thermal` (thermal.h): the last firmware temperature
+/// (°C), the `wmi_sync` completion and the cooling-device state. It lives
+/// in `struct ath11k`, so it survives a firmware restart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Thermal {
+    pub temperature: i32,
+    /// `complete(&ar->thermal.wmi_sync)` since the last request.
+    pub completed: bool,
+    /// `ar->thermal.throttle_state`: percent of time data TX is off.
+    pub throttle_state: u32,
+}
 /// Stable identity source for physical WCN6855 radios.  nl80211's `phyN`
 /// grouping must survive virtual-interface creation and deletion.
 static NEXT_RADIO_ID: AtomicU64 = AtomicU64::new(1);
@@ -1028,6 +1046,8 @@ pub struct Rt<Io: RtIo, Irq: DpIrq, Q: RtQmi> {
     /// Radio-wide radar-detector record (shared with [`Shared`] so it and
     /// its `dfs_block_radar_events` switch survive recovery).
     radar: Arc<IrqSafeSpinLock<super::mac::diag::RadarDiagnostics>>,
+    /// `ar->thermal` (`ath11k_thermal_event_temperature` fills it).
+    pub thermal: Thermal,
 }
 
 /// A synchronous port call, applied at the next locked step.
@@ -1145,6 +1165,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
             radar: Arc::new(IrqSafeSpinLock::new(
                 super::mac::diag::RadarDiagnostics::default(),
             )),
+            thermal: Thermal::default(),
         }
     }
 
@@ -2518,6 +2539,28 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Rt<Io, Irq, Q> {
                 }
                 continue;
             }
+            if let Ok(wmi::WmiEvent::PdevTemperature(ev)) = &decoded {
+                // `ath11k_wmi_pdev_temperature_event` →
+                // `ath11k_thermal_event_temperature`, for the radio
+                // `ath11k_mac_get_ar_by_pdev_id` picks: the only one on a
+                // single-pdev part, else the matching pdev.
+                let ours = self.core.cfg.single_pdev_only
+                    || self
+                        .core
+                        .svc_ext
+                        .as_ref()
+                        .is_some_and(|ext| ext.pdevs.iter().any(|p| p.pdev_id == ev.pdev_id));
+                if ours {
+                    self.thermal.temperature = ev.temp;
+                    self.thermal.completed = true;
+                } else {
+                    log(format_args!(
+                        "invalid pdev id in pdev temperature ev {}",
+                        ev.pdev_id
+                    ));
+                }
+                continue;
+            }
             if let Ok(wmi::WmiEvent::DfsRadarDetected(ev)) = &decoded {
                 // `ath11k_wmi_pdev_dfs_radar_detected_event` runs once per
                 // report, before mac80211 sees it on any vdev.
@@ -3116,6 +3159,88 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         self.tx_power_stats.lock().cached(self.now_ms())
     }
 
+    /// `ar->state == ATH11K_STATE_ON`: some interface opened the radio
+    /// (`ath11k_mac_op_start`) and no recovery is rebuilding it.
+    fn radio_on(&self) -> bool {
+        !self.is_dead() && self.radio_mac_users.load(Ordering::Acquire) != 0
+    }
+
+    /// `ath11k_thermal_show_temp` (thermal.c), the hwmon `temp1_input`
+    /// read: the chip temperature in millidegrees Celsius. `-ENETDOWN`
+    /// while the radio is off, the WMI send error, `-ESHUTDOWN` when the
+    /// firmware crashed after the send, `-ETIMEDOUT` when no
+    /// `WMI_PDEV_TEMPERATURE_EVENTID` came within
+    /// `ATH11K_THERMAL_SYNC_TIMEOUT_HZ`. A crash during the wait completes
+    /// `wmi_sync` (`ath11k_core_pre_reconfigure_recovery`), so, as in
+    /// Linux, the last known temperature is returned then.
+    pub async fn read_temperature_millic(&self, pdev_id: u32) -> Result<i32, i32> {
+        if !self.radio_on() {
+            return Err(ENETDOWN);
+        }
+        // reinit_completion(&ar->thermal.wmi_sync).
+        self.lock().await.thermal.completed = false;
+        self.wmi_send(&wmi::pdev_get_temperature_cmd(pdev_id))
+            .await?;
+        if self.lock().await.crash_flush {
+            return Err(ESHUTDOWN);
+        }
+        let completed = self
+            .wait_until(ATH11K_THERMAL_SYNC_TIMEOUT_MS, |rt| {
+                rt.route_wmi_events();
+                rt.thermal.completed.then_some(rt.thermal.temperature)
+            })
+            .await;
+        match completed {
+            Some(temperature) => Ok(temperature * 1000),
+            None => {
+                let rt = self.lock().await;
+                if rt.crash_flush {
+                    Ok(rt.thermal.temperature * 1000)
+                } else {
+                    log(format_args!("failed to synchronize thermal read"));
+                    Err(ETIMEDOUT)
+                }
+            }
+        }
+    }
+
+    /// The cooling device's `get_cur_state` (`ar->thermal.throttle_state`);
+    /// `get_max_state` is [`ATH11K_THERMAL_THROTTLE_MAX`].
+    pub async fn thermal_throttle_state(&self) -> u32 {
+        self.lock().await.thermal.throttle_state
+    }
+
+    /// The cooling device's `set_cur_state`
+    /// (`ath11k_thermal_set_cur_throttle_state` →
+    /// `ath11k_thermal_set_throttling`, thermal.c): `state` is the percent
+    /// of time firmware keeps data TX off. Above
+    /// [`ATH11K_THERMAL_THROTTLE_MAX`] is `-EINVAL`; with the radio off
+    /// nothing is sent and the state is recorded; otherwise the state is
+    /// recorded only when `WMI_THERM_THROT_SET_CONF_CMDID` was sent.
+    pub async fn set_thermal_throttling(&self, pdev_id: u32, state: u32) -> Result<(), i32> {
+        if state > ATH11K_THERMAL_THROTTLE_MAX {
+            log(format_args!(
+                "throttle state {} is exceeding the limit {}",
+                state, ATH11K_THERMAL_THROTTLE_MAX
+            ));
+            return Err(EINVAL);
+        }
+        if self.radio_on() {
+            if let Err(error) = self
+                .wmi_send(&wmi::therm_throt_set_conf_cmd(pdev_id, state))
+                .await
+            {
+                log(format_args!(
+                    "failed to send thermal mitigation duty cycle {} ret {}",
+                    state, -error
+                ));
+                return Err(error);
+            }
+        }
+        self.lock().await.thermal.throttle_state = state;
+        Ok(())
+    }
+
     /// Serialize the untagged PDEV statistics transaction in the physical
     /// runtime. Send/credit waits service CE/HTC/DP with the lock released.
     /// A dropped future leaves its reservation, even before publication;
@@ -3633,6 +3758,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
             vdevs,
             stats,
             reset,
+            thermal,
             ..
         } = *rt;
         let (dp_cfg, sizes, msi) = (dp.cfg, dp.sizes, dp.msi());
@@ -3696,6 +3822,13 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
         rt.vdevs = vdevs;
         rt.stats = stats;
         rt.reset = reset;
+        // `ar->thermal` lives in `struct ath11k` across the restart; the
+        // firmware's own throttling configuration does not (Linux does not
+        // resend it either).
+        rt.thermal = Thermal {
+            completed: false,
+            ..thermal
+        };
         // The caps belong to the recovering netdev's radio, not pdev 0:
         // a radio-1 netdev rebuilt with radio-0 bands/chains/MAC would
         // come up as the wrong radio. Pdev 0 keeps the legacy path

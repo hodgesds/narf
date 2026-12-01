@@ -2987,6 +2987,43 @@ pub fn pdev_get_temperature_cmd(pdev_id: u32) -> WmiCmd {
     )
 }
 
+/// `ATH11K_THERMAL_TEMP_LOW_MARK` / `_HIGH_MARK` (thermal.h), °C.
+pub const ATH11K_THERMAL_TEMP_LOW_MARK: i32 = -100;
+pub const ATH11K_THERMAL_TEMP_HIGH_MARK: i32 = 150;
+/// `ATH11K_THERMAL_DEFAULT_DUTY_CYCLE` (thermal.h).
+pub const ATH11K_THERMAL_DEFAULT_DUTY_CYCLE: u32 = 100;
+/// `THERMAL_LEVELS` (wmi.h).
+pub const WMI_THERMAL_LEVELS: usize = 1;
+
+/// `ath11k_thermal_set_throttling` (thermal.c) →
+/// `ath11k_wmi_send_thermal_mitigation_param_cmd` (wmi.c) →
+/// `WMI_THERM_THROT_SET_CONF_CMDID`: `struct
+/// wmi_therm_throt_config_request_cmd` {pdev_id, enable = state != 0,
+/// dc = 100, dc_per_event = 0xffffffff, therm_throt_levels = 1}, then an
+/// ARRAY_STRUCT of one `wmi_therm_throt_level_config_info` {temp_lwm = -100,
+/// temp_hwm = 150, dc_off_percent = state, prio = 0 (all data TX queues)}.
+pub fn therm_throt_set_conf_cmd(pdev_id: u32, throttle_state: u32) -> WmiCmd {
+    const FIXED: usize = 24;
+    const LEVEL: usize = 20;
+    let len = FIXED + TLV_HDR_SIZE + WMI_THERMAL_LEVELS * LEVEL;
+    let mut w = W::new(len);
+    w.tlv(WMI_TAG_THERM_THROT_CONFIG_REQUEST, FIXED - TLV_HDR_SIZE);
+    w.u32(pdev_id);
+    w.u32((throttle_state != 0) as u32);
+    w.u32(ATH11K_THERMAL_DEFAULT_DUTY_CYCLE);
+    w.u32(0xffff_ffff);
+    w.u32(WMI_THERMAL_LEVELS as u32);
+    w.tlv(WMI_TAG_ARRAY_STRUCT, WMI_THERMAL_LEVELS * LEVEL);
+    for _ in 0..WMI_THERMAL_LEVELS {
+        w.tlv(WMI_TAG_THERM_THROT_LEVEL_CONFIG_INFO, LEVEL - TLV_HDR_SIZE);
+        w.u32(ATH11K_THERMAL_TEMP_LOW_MARK as u32);
+        w.u32(ATH11K_THERMAL_TEMP_HIGH_MARK as u32);
+        w.u32(throttle_state);
+        w.u32(0);
+    }
+    w.finish(WMI_THERM_THROT_SET_CONF_CMDID, len)
+}
+
 /// `ath11k_wmi_pdev_bss_chan_info_request` with
 /// `WMI_BSS_SURVEY_REQ_TYPE_READ` → `WMI_PDEV_BSS_CHAN_INFO_REQUEST_CMDID`.
 /// The target returns the pdev-wide 64-bit channel counters in
