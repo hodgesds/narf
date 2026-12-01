@@ -519,10 +519,10 @@ pub struct RtlNic {
     mtu: IrqSafeSpinLock<u32>,
     /// Last WoL option set programmed via [`RtlNic::set_wol_opts`].
     wol_opts: IrqSafeSpinLock<crate::features::WolOpts>,
-    /// True when PHYStatus.LinkSts read 1 at bring-up. Probe-time
-    /// snapshot only — the RX pump re-samples PHYStatus every pass
-    /// and republishes transitions into iface metadata (issue #791),
-    /// which is where live carrier lives; see `r8169_rx_pump`.
+    /// Link state cached by [`RtlNic::refresh_link_state`]. The live
+    /// carrier is PHYStatus, sampled by the interrupt pump on LinkChg
+    /// and republished into iface metadata (issue #791); the
+    /// `Interface` / `HwNic` views read it live.
     pub link_up: bool,
     /// Set by `suspend`, cleared by `resume`: the datapath gates
     /// refuse TX and RX while this is set (issue #793).
@@ -2359,7 +2359,7 @@ impl narf_net::Interface for Rtl8168Nic {
         *self.nic.mtu.lock()
     }
     fn link_up(&self) -> bool {
-        self.nic.link_up
+        self.nic.is_up() && r8169_link_sample(self.nic.phy_status()).carrier
     }
     fn offloads(&self) -> narf_net::OffloadCapabilities {
         // The TSO byte cap is the TX slot buffer: a TSO packet is
@@ -2407,7 +2407,7 @@ impl crate::HwNic for Rtl8168Nic {
         *self.nic.mtu.lock()
     }
     fn link_up(&self) -> bool {
-        self.nic.link_up
+        self.nic.is_up() && r8169_link_sample(self.nic.phy_status()).carrier
     }
     fn model(&self) -> crate::NicModel {
         crate::NicModel::RealtekRtl8168
