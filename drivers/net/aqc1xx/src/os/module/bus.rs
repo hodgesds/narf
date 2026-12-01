@@ -357,6 +357,16 @@ pub mod narf_io {
                 let handle = unsafe { ffi::narf_txpool_create(buf_len, capacity) };
                 Self { handle, buf_len }
             }
+            /// `DmaPool::new_for`: the kernel creates the pool (its buffers
+            /// are the kernel stack's), so the device adds nothing here.
+            pub fn new_for(
+                _dev: super::DmaDevice,
+                buf_len: usize,
+                domain: DomainId,
+                capacity: usize,
+            ) -> Self {
+                Self::new(buf_len, domain, capacity)
+            }
             /// The kernel pool's handle (`narf_netif_set_tx_pools`).
             pub(crate) fn handle(&self) -> u64 {
                 self.handle
