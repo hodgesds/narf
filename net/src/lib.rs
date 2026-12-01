@@ -170,6 +170,8 @@ mod e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod errno_linux_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod fanout_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod ip_fragment_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ip_output_tests;

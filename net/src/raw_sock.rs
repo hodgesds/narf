@@ -254,6 +254,14 @@ struct Inner {
     tp_packets: u32,
     mclist: Vec<McEntry>,
     opts: PacketOpts,
+    /// `po->fanout`: the group this socket joined (`fanout_add`).
+    fanout: Option<Arc<Fanout>>,
+    /// `po->rollover`.
+    rollover: Option<Rollover>,
+    /// `PACKET_SOCK_PRESSURE`.
+    pressure: bool,
+    /// This socket, for a fanout group's member array.
+    me: Weak<PacketSock>,
 }
 
 /// An AF_PACKET socket's kernel half.
@@ -284,7 +292,7 @@ impl PacketSock {
     #[must_use]
     pub fn create(net_ns_id: u64, sock_type: u32, protocol_be: u16, rcvbuf: usize) -> Arc<Self> {
         let num = u16::from_be(protocol_be);
-        let sock = Arc::new(Self {
+        let sock = Arc::new_cyclic(|me| Self {
             net_ns_id,
             sock_type,
             inner: IrqSafeSpinLock::new(Inner {
@@ -305,6 +313,10 @@ impl PacketSock {
                     tp_version: 0, // TPACKET_V1
                     ..PacketOpts::default()
                 },
+                fanout: None,
+                rollover: None,
+                pressure: false,
+                me: me.clone(),
             }),
             tp_drops: AtomicU32::new(0),
             readiness: Readiness::new(POLL_OUT),
@@ -370,6 +382,7 @@ impl PacketSock {
             g.rmem = 0;
             core::mem::take(&mut g.mclist)
         };
+        self.fanout_release();
         // `packet_flush_mclist`: one device reference per entry, whatever its
         // socket-level count.
         for ml in mclist {
@@ -400,6 +413,10 @@ impl PacketSock {
             None
         };
         let mut g = self.inner.lock();
+        // "fanout groups can't change their dev/proto" (`packet_do_bind`).
+        if g.fanout.is_some() {
+            return Err(errno::EINVAL);
+        }
         let proto = if proto_be == 0 {
             g.num
         } else {
@@ -516,6 +533,10 @@ impl PacketSock {
             }
             record
         };
+        // `packet_rcv_try_clear_pressure`.
+        if g.pressure && rcv_room(&g, 0) == Room::Normal {
+            g.pressure = false;
+        }
         match record {
             Some(r) => {
                 if g.queue.is_empty() {
@@ -1066,17 +1087,26 @@ fn packet_dev_mc(dev: &NetDev, ml: &McEntry, add: bool) -> Result<(), i32> {
     }
 }
 
+/// `__register_prot_hook`: a fanout member links into its group instead
+/// (`__fanout_link`).
 fn register_prot_hook(g: &mut Inner) {
     if !g.running {
         g.running = true;
         RUNNING.fetch_add(1, Ordering::AcqRel);
+        if let Some(f) = &g.fanout {
+            f.link(g.me.clone());
+        }
     }
 }
 
+/// `__unregister_prot_hook` (`__fanout_unlink` for a fanout member).
 fn unregister_prot_hook(g: &mut Inner) {
     if g.running {
         g.running = false;
         RUNNING.fetch_sub(1, Ordering::AcqRel);
+        if let Some(f) = &g.fanout {
+            f.unlink(&g.me);
+        }
     }
 }
 
@@ -1104,6 +1134,8 @@ struct Skb<'a> {
     queue_mapping: u16,
     /// `skb->hash` as the driver set it (`skb_set_hash`).
     hash: u32,
+    /// `skb->l4_hash`.
+    l4_hash: bool,
     /// `skb_csum_unnecessary`.
     csum_unnecessary: bool,
 }
@@ -1162,7 +1194,11 @@ fn hooks_on(net_ns_id: u64, devs: &[u32], matches: impl Fn(u16) -> bool) -> Vec<
         .filter(|s| s.net_ns_id == net_ns_id)
         .filter(|s| {
             let g = s.inner.lock();
-            g.running && g.bound_dev.is_none_or(|d| devs.contains(&d)) && matches(g.num)
+            // A fanout member's own hook is off the lists; its group's is on.
+            g.running
+                && g.fanout.is_none()
+                && g.bound_dev.is_none_or(|d| devs.contains(&d))
+                && matches(g.num)
         })
         .cloned()
         .collect()
@@ -1187,6 +1223,7 @@ pub(crate) fn monitor_receive(dev: &NetIfaceSnapshot, frame: &[u8]) {
         hardware_ns: None,
         queue_mapping: 0,
         hash: 0,
+        l4_hash: false,
         csum_unnecessary: false,
     };
     for sock in hooks(dev.net_ns_id, dev.ifindex, |num| {
@@ -1236,6 +1273,7 @@ fn hook_skb<'a>(skb: &'a crate::rx_core::RxSkb<'_>) -> Skb<'a> {
         vlan: skb.vlan,
         queue_mapping: skb.queue.map_or(0, |q| q.wrapping_add(1)),
         hash: skb.meta.rx_hash,
+        l4_hash: skb.meta.l4_hash(),
         csum_unnecessary: skb.meta.csum_unnecessary(),
     }
 }
@@ -1260,6 +1298,10 @@ pub(crate) fn deliver_ptype_all(dev: &NetIfaceSnapshot, skb: &crate::rx_core::Rx
     for sock in hooks(net_dev.net_ns_id, net_dev.ifindex, |num| num == ETH_P_ALL) {
         sock.rcv(&net_dev, dev.ifindex, dev.ifindex, &view);
     }
+    for f in fanout_hooks(net_dev.net_ns_id, &[dev.ifindex], |num| num == ETH_P_ALL) {
+        let hook_dev = f.dev.unwrap_or(dev.ifindex);
+        packet_rcv_fanout(&f, &net_dev, dev.ifindex, hook_dev, &view);
+    }
 }
 
 /// `deliver_ptype_list_skb` over `ptype_base[protocol]`, the namespace's
@@ -1283,6 +1325,12 @@ pub(crate) fn deliver_ptype_base(
     }) {
         let hook_dev = sock.inner.lock().bound_dev.unwrap_or(dev.ifindex);
         sock.rcv(&net_dev, orig.ifindex, hook_dev, &view);
+    }
+    for f in fanout_hooks(net_dev.net_ns_id, &devs, |num| {
+        num == protocol && num != ETH_P_ALL
+    }) {
+        let hook_dev = f.dev.unwrap_or(dev.ifindex);
+        packet_rcv_fanout(&f, &net_dev, orig.ifindex, hook_dev, &view);
     }
 }
 
@@ -1327,6 +1375,7 @@ pub fn dev_queue_xmit_nit(
         vlan: None,
         queue_mapping: 0,
         hash: 0,
+        l4_hash: false,
         csum_unnecessary: false,
     };
     for sock in hooks(dev.net_ns_id, dev.ifindex, |num| num == ETH_P_ALL) {
@@ -1337,6 +1386,17 @@ pub fn dev_queue_xmit_nit(
             continue;
         }
         sock.rcv(&dev, dev.ifindex, dev.ifindex, &skb);
+    }
+    // Fanout groups on `ptype_all`: `PACKET_FANOUT_FLAG_IGNORE_OUTGOING`
+    // skips, and so does the sender's own group (`skb_loop_sk` →
+    // `match_fanout_group`).
+    let origin_group = origin.and_then(|o| o.inner.lock().fanout.clone());
+    for f in fanout_hooks(dev.net_ns_id, &[dev.ifindex], |num| num == ETH_P_ALL) {
+        if f.ignore_outgoing || origin_group.as_ref().is_some_and(|o| Arc::ptr_eq(o, &f)) {
+            continue;
+        }
+        let hook_dev = f.dev.unwrap_or(dev.ifindex);
+        packet_rcv_fanout(&f, &dev, dev.ifindex, hook_dev, &skb);
     }
 }
 
@@ -1671,3 +1731,508 @@ pub fn complete_tx_timestamp(name: &str, event: crate::nic::Timestamp) -> bool {
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "raw_tstamp_tests.rs"]
 mod tstamp_tests;
+
+// ── PACKET_FANOUT (`fanout_add`, `packet_rcv_fanout`) ──────────────────────
+
+/// Fanout modes (`PACKET_FANOUT_*`, include/uapi/linux/if_packet.h).
+pub const PACKET_FANOUT_HASH: u8 = 0;
+pub const PACKET_FANOUT_LB: u8 = 1;
+pub const PACKET_FANOUT_CPU: u8 = 2;
+pub const PACKET_FANOUT_ROLLOVER: u8 = 3;
+pub const PACKET_FANOUT_RND: u8 = 4;
+pub const PACKET_FANOUT_QM: u8 = 5;
+pub const PACKET_FANOUT_CBPF: u8 = 6;
+pub const PACKET_FANOUT_EBPF: u8 = 7;
+/// Fanout flags (the high byte of `type_flags`).
+pub const PACKET_FANOUT_FLAG_ROLLOVER: u16 = 0x1000;
+pub const PACKET_FANOUT_FLAG_UNIQUEID: u16 = 0x2000;
+pub const PACKET_FANOUT_FLAG_IGNORE_OUTGOING: u16 = 0x4000;
+pub const PACKET_FANOUT_FLAG_DEFRAG: u16 = 0x8000;
+/// `PACKET_FANOUT_MAX`.
+pub const PACKET_FANOUT_MAX: u32 = 1 << 16;
+/// `ROLLOVER_HLEN`: `L1_CACHE_BYTES / sizeof(u32)`.
+const ROLLOVER_HLEN: usize = 16;
+/// `ROOM_POW_OFF`.
+const ROOM_POW_OFF: usize = 2;
+const EALREADY: i32 = 114;
+const ENOSPC: i32 = 28;
+const ENOMEM: i32 = 12;
+const EPERM: i32 = 1;
+
+/// `struct packet_rollover`.
+#[derive(Debug, Default)]
+struct Rollover {
+    sock: usize,
+    history: [u32; ROLLOVER_HLEN],
+    num: u64,
+    num_huge: u64,
+    num_failed: u64,
+}
+
+/// `struct packet_fanout`.
+#[derive(Debug)]
+pub struct Fanout {
+    net_ns_id: u64,
+    id: u16,
+    kind: u8,
+    /// `type_flags >> 8`, `UNIQUEID` dropped.
+    flags: u8,
+    max_num_members: u32,
+    /// `prot_hook.type` (host order) and `prot_hook.dev`.
+    num: u16,
+    dev: Option<u32>,
+    /// `prot_hook.ignore_outgoing`.
+    ignore_outgoing: bool,
+    rr_cur: AtomicU32,
+    state: IrqSafeSpinLock<FanoutState>,
+}
+
+#[derive(Debug, Default)]
+struct FanoutState {
+    /// `f->arr[0 .. num_members]`: the members whose hook is registered.
+    arr: Vec<Weak<PacketSock>>,
+    /// `sk_ref`: every member, linked or not.
+    sk_ref: u32,
+    /// `f->bpf_prog` (CBPF mode).
+    prog: Option<Arc<cbpf::Program>>,
+}
+
+impl Fanout {
+    fn has_flag(&self, flag: u16) -> bool {
+        self.flags & (flag >> 8) as u8 != 0
+    }
+
+    /// `__fanout_link`.
+    fn link(&self, me: Weak<PacketSock>) {
+        self.state.lock().arr.push(me);
+    }
+
+    /// `__fanout_unlink`: the last member moves into the hole.
+    fn unlink(&self, me: &Weak<PacketSock>) {
+        let mut st = self.state.lock();
+        if let Some(i) = st.arr.iter().position(|w| w.ptr_eq(me)) {
+            st.arr.swap_remove(i);
+        }
+    }
+}
+
+/// `fanout_list`.
+static FANOUTS: IrqSafeSpinLock<Vec<Arc<Fanout>>> = IrqSafeSpinLock::new(Vec::new());
+/// `fanout_next_id`.
+static FANOUT_NEXT_ID: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+
+/// The groups on the hook lists for `devs` and a matching protocol.
+fn fanout_hooks(net_ns_id: u64, devs: &[u32], matches: impl Fn(u16) -> bool) -> Vec<Arc<Fanout>> {
+    let all = FANOUTS.lock();
+    if all.is_empty() {
+        return Vec::new();
+    }
+    all.iter()
+        .filter(|f| {
+            f.net_ns_id == net_ns_id
+                && f.dev.is_none_or(|d| devs.contains(&d))
+                && matches(f.num)
+                && !f.state.lock().arr.is_empty()
+        })
+        .cloned()
+        .collect()
+}
+
+/// `__packet_rcv_has_room` for a socket without a ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    None,
+    Low,
+    Normal,
+}
+
+fn rcv_room(g: &Inner, truesize: usize) -> Room {
+    let rcvbuf = g.rcvbuf as isize;
+    let avail = rcvbuf - g.rmem as isize - truesize as isize;
+    if avail > rcvbuf >> ROOM_POW_OFF {
+        Room::Normal
+    } else if avail > 0 {
+        Room::Low
+    } else {
+        Room::None
+    }
+}
+
+/// `packet_rcv_has_room`: also sets or clears `PACKET_SOCK_PRESSURE`.
+fn packet_rcv_has_room(po: &PacketSock, truesize: usize) -> Room {
+    let mut g = po.inner.lock();
+    let room = rcv_room(&g, truesize);
+    g.pressure = room != Room::Normal;
+    room
+}
+
+/// `get_random_u32_below`.
+fn random_below(ceil: u32) -> u32 {
+    if ceil <= 1 {
+        return 0;
+    }
+    let mut b = [0u8; 4];
+    crate::ip_output::get_random_bytes(&mut b);
+    crate::rps::reciprocal_scale(u32::from_ne_bytes(b), ceil)
+}
+
+impl Skb<'_> {
+    /// `skb_get_hash` on the hook's view (no RPS recompute stored back).
+    fn get_hash(&self) -> u32 {
+        if self.l4_hash && self.hash != 0 {
+            return self.hash;
+        }
+        let rx = crate::rx_core::RxSkb {
+            frame: alloc::borrow::Cow::Borrowed(self.frame),
+            net_off: self.net_off,
+            protocol: self.protocol,
+            pkt_type: self.pkt_type,
+            vlan: self.vlan,
+            meta: crate::RxMeta::default(),
+            queue: None,
+            vlan_otherhost: false,
+            priority: 0,
+            wire_tags: Default::default(),
+        };
+        crate::rps::skb_get_hash(&rx).0
+    }
+}
+
+/// `fanout_flow_is_huge`.
+fn fanout_flow_is_huge(po: &PacketSock, skb: &Skb<'_>) -> bool {
+    let rxhash = skb.get_hash();
+    let victim = random_below(ROLLOVER_HLEN as u32) as usize;
+    let mut g = po.inner.lock();
+    let Some(r) = g.rollover.as_mut() else {
+        return false;
+    };
+    let count = r.history.iter().filter(|h| **h == rxhash).count();
+    if r.history[victim] != rxhash {
+        r.history[victim] = rxhash;
+    }
+    count > ROLLOVER_HLEN >> 1
+}
+
+/// `fanout_demux_rollover`.
+fn fanout_demux_rollover(
+    arr: &[Arc<PacketSock>],
+    skb: &Skb<'_>,
+    idx: usize,
+    try_self: bool,
+    truesize: usize,
+) -> usize {
+    let num = arr.len();
+    let po = &arr[idx];
+    let mut room = Room::None;
+    let mut po_skip: Option<&Arc<PacketSock>> = None;
+    if try_self {
+        room = packet_rcv_has_room(po, truesize);
+        if room == Room::Normal || (room == Room::Low && !fanout_flow_is_huge(po, skb)) {
+            return idx;
+        }
+        po_skip = Some(po);
+    }
+    let start = po.inner.lock().rollover.as_ref().map_or(0, |r| r.sock);
+    let j = start.min(num - 1);
+    let mut i = j;
+    loop {
+        let po_next = &arr[i];
+        let skip = po_skip.is_some_and(|p| Arc::ptr_eq(p, po_next));
+        if !skip
+            && !po_next.inner.lock().pressure
+            && packet_rcv_has_room(po_next, truesize) == Room::Normal
+        {
+            let mut g = po.inner.lock();
+            if let Some(r) = g.rollover.as_mut() {
+                if i != j {
+                    r.sock = i;
+                }
+                r.num += 1;
+                if room == Room::Low {
+                    r.num_huge += 1;
+                }
+            }
+            return i;
+        }
+        i += 1;
+        if i == num {
+            i = 0;
+        }
+        if i == j {
+            break;
+        }
+    }
+    if let Some(r) = po.inner.lock().rollover.as_mut() {
+        r.num_failed += 1;
+    }
+    idx
+}
+
+/// `packet_rcv_fanout`: pick one member of `f` for the frame and run its
+/// `packet_rcv`.
+fn packet_rcv_fanout(
+    f: &Arc<Fanout>,
+    dev: &NetDev,
+    orig_ifindex: u32,
+    hook_dev: u32,
+    skb: &Skb<'_>,
+) {
+    let (arr, prog): (Vec<Arc<PacketSock>>, Option<Arc<cbpf::Program>>) = {
+        let st = f.state.lock();
+        (
+            st.arr.iter().filter_map(Weak::upgrade).collect(),
+            st.prog.clone(),
+        )
+    };
+    let num = arr.len();
+    if dev.net_ns_id != f.net_ns_id || num == 0 {
+        return;
+    }
+    // `ip_check_defrag(net, skb, IP_DEFRAG_AF_PACKET)`.
+    let whole;
+    let defragged;
+    let skb = if f.has_flag(PACKET_FANOUT_FLAG_DEFRAG) {
+        match crate::ip_fragment::ip_check_defrag(
+            dev.net_ns_id,
+            &dev.name,
+            skb.frame,
+            skb.net_off,
+            skb.protocol,
+        ) {
+            crate::ip_fragment::CheckDefrag::Pass => skb,
+            crate::ip_fragment::CheckDefrag::Stolen => return,
+            crate::ip_fragment::CheckDefrag::Whole(frame) => {
+                whole = frame;
+                // `skb_clear_hash`.
+                defragged = Skb {
+                    frame: &whole,
+                    hash: 0,
+                    l4_hash: false,
+                    ..*skb
+                };
+                &defragged
+            }
+        }
+    } else {
+        skb
+    };
+    let truesize = skb.frame.len() + SKB_TRUESIZE_OVERHEAD;
+    let n = num as u32;
+    let mut idx = match f.kind {
+        PACKET_FANOUT_LB => (f.rr_cur.fetch_add(1, Ordering::AcqRel).wrapping_add(1) % n) as usize,
+        PACKET_FANOUT_CPU => narf_lib::percpu::current_cpu() % num,
+        PACKET_FANOUT_RND => random_below(n) as usize,
+        // `skb_get_queue_mapping`: the recorded RX queue + 1.
+        PACKET_FANOUT_QM => usize::from(skb.queue_mapping) % num,
+        PACKET_FANOUT_ROLLOVER => fanout_demux_rollover(&arr, skb, 0, false, truesize),
+        PACKET_FANOUT_CBPF | PACKET_FANOUT_EBPF => match &prog {
+            Some(prog) => {
+                let view = cbpf::SkbView {
+                    frame: skb.frame,
+                    data_off: skb.net_off,
+                    len: skb.frame.len() - skb.net_off,
+                    mac_off: 0,
+                    net_off: skb.net_off,
+                    protocol: skb.protocol,
+                    pkt_type: skb.pkt_type,
+                    ifindex: dev.ifindex,
+                    hatype: dev.hatype,
+                    vlan: skb.vlan,
+                    queue_mapping: skb.queue_mapping,
+                    hash: skb.hash,
+                };
+                (cbpf::run(prog, &view) % n) as usize
+            }
+            None => 0,
+        },
+        // PACKET_FANOUT_HASH and the default: `__skb_get_hash_symmetric`.
+        _ => crate::rps::reciprocal_scale(
+            crate::rps::skb_get_hash_symmetric(skb.frame, skb.net_off, skb.protocol),
+            n,
+        ) as usize,
+    };
+    if f.has_flag(PACKET_FANOUT_FLAG_ROLLOVER) {
+        idx = fanout_demux_rollover(&arr, skb, idx, true, truesize);
+    }
+    arr[idx].rcv(dev, orig_ifindex, hook_dev, skb);
+}
+
+impl PacketSock {
+    /// `fanout_add` (setsockopt `PACKET_FANOUT`): join group `id` of mode
+    /// and flags `type_flags`, at most `max_num_members` (0: 256) members.
+    pub fn fanout_add(&self, type_flags: u16, id: u16, max_num_members: u32) -> Result<(), i32> {
+        let kind = (type_flags & 0xff) as u8;
+        let mut flags = (type_flags >> 8) as u8;
+        let mut id = id;
+        match kind {
+            PACKET_FANOUT_ROLLOVER => {
+                if type_flags & PACKET_FANOUT_FLAG_ROLLOVER != 0 {
+                    return Err(errno::EINVAL);
+                }
+            }
+            PACKET_FANOUT_HASH | PACKET_FANOUT_LB | PACKET_FANOUT_CPU | PACKET_FANOUT_RND
+            | PACKET_FANOUT_QM | PACKET_FANOUT_CBPF | PACKET_FANOUT_EBPF => {}
+            _ => return Err(errno::EINVAL),
+        }
+        // `fanout_mutex`.
+        let mut all = FANOUTS.lock();
+        if self.inner.lock().fanout.is_some() {
+            return Err(EALREADY);
+        }
+        let rollover = (kind == PACKET_FANOUT_ROLLOVER
+            || type_flags & PACKET_FANOUT_FLAG_ROLLOVER != 0)
+            .then(Rollover::default);
+        if type_flags & PACKET_FANOUT_FLAG_UNIQUEID != 0 {
+            if id != 0 {
+                return Err(errno::EINVAL);
+            }
+            // `fanout_find_new_id`.
+            let start = FANOUT_NEXT_ID.load(Ordering::Relaxed);
+            let mut candidate = start;
+            loop {
+                if !all
+                    .iter()
+                    .any(|f| f.id == candidate && f.net_ns_id == self.net_ns_id)
+                {
+                    id = candidate;
+                    FANOUT_NEXT_ID.store(candidate.wrapping_add(1), Ordering::Relaxed);
+                    break;
+                }
+                candidate = candidate.wrapping_add(1);
+                if candidate == start {
+                    return Err(ENOMEM);
+                }
+            }
+            // "ephemeral flag for the first socket in the group: drop it".
+            flags &= !((PACKET_FANOUT_FLAG_UNIQUEID >> 8) as u8);
+        }
+        let (num, dev) = {
+            let g = self.inner.lock();
+            (g.num, g.bound_dev)
+        };
+        let found = all
+            .iter()
+            .find(|f| f.id == id && f.net_ns_id == self.net_ns_id)
+            .cloned();
+        let created = found.is_none();
+        let group = match found {
+            Some(f) => {
+                if f.flags != flags
+                    || (max_num_members != 0 && max_num_members != f.max_num_members)
+                {
+                    return Err(errno::EINVAL);
+                }
+                f
+            }
+            None => {
+                if max_num_members > PACKET_FANOUT_MAX {
+                    return Err(errno::EINVAL);
+                }
+                let f = Arc::new(Fanout {
+                    net_ns_id: self.net_ns_id,
+                    id,
+                    kind,
+                    flags,
+                    max_num_members: if max_num_members == 0 {
+                        256
+                    } else {
+                        max_num_members
+                    },
+                    num,
+                    dev,
+                    ignore_outgoing: type_flags & PACKET_FANOUT_FLAG_IGNORE_OUTGOING != 0,
+                    rr_cur: AtomicU32::new(0),
+                    state: IrqSafeSpinLock::new(FanoutState::default()),
+                });
+                all.push(f.clone());
+                f
+            }
+        };
+        let mut err = errno::EINVAL;
+        {
+            let mut g = self.inner.lock();
+            if g.num != 0 && group.kind == kind && group.num == g.num && group.dev == g.bound_dev {
+                err = ENOSPC;
+                let joined = {
+                    let mut st = group.state.lock();
+                    if st.sk_ref < group.max_num_members {
+                        st.sk_ref += 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if joined {
+                    g.fanout = Some(group.clone());
+                    g.rollover = rollover;
+                    if g.running {
+                        group.link(g.me.clone());
+                    }
+                    err = 0;
+                }
+            }
+        }
+        if err != 0 {
+            if created && group.state.lock().sk_ref == 0 {
+                all.retain(|f| !Arc::ptr_eq(f, &group));
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// `fanout_release`: leave the group; the last member removes it.
+    fn fanout_release(&self) {
+        let mut all = FANOUTS.lock();
+        let Some(f) = self.inner.lock().fanout.take() else {
+            return;
+        };
+        let last = {
+            let mut st = f.state.lock();
+            st.sk_ref = st.sk_ref.saturating_sub(1);
+            st.sk_ref == 0
+        };
+        if last {
+            all.retain(|x| !Arc::ptr_eq(x, &f));
+        }
+    }
+
+    /// setsockopt `PACKET_FANOUT_DATA` for a `PACKET_FANOUT_CBPF` group
+    /// (`fanout_set_data_cbpf`): the classic BPF program that picks the
+    /// member. `-EINVAL` without a group or for another mode
+    /// (`fanout_set_data`).
+    pub fn fanout_set_data_cbpf(&self, prog: Arc<cbpf::Program>) -> Result<(), i32> {
+        let f = self.inner.lock().fanout.clone().ok_or(errno::EINVAL)?;
+        match f.kind {
+            PACKET_FANOUT_CBPF => {
+                f.state.lock().prog = Some(prog);
+                Ok(())
+            }
+            _ => Err(errno::EINVAL),
+        }
+    }
+
+    /// The group's mode, for `PACKET_FANOUT_DATA` (`None` without one).
+    pub fn fanout_kind(&self) -> Option<u8> {
+        self.inner.lock().fanout.as_ref().map(|f| f.kind)
+    }
+
+    /// getsockopt `PACKET_FANOUT`: `id | type << 16 | flags << 24`, 0
+    /// without a group.
+    pub fn fanout_info(&self) -> u32 {
+        self.inner.lock().fanout.as_ref().map_or(0, |f| {
+            u32::from(f.id) | u32::from(f.kind) << 16 | u32::from(f.flags) << 24
+        })
+    }
+
+    /// getsockopt `PACKET_ROLLOVER_STATS`: `(tp_all, tp_huge, tp_failed)`;
+    /// `-EINVAL` without rollover.
+    pub fn rollover_stats(&self) -> Result<(u64, u64, u64), i32> {
+        let g = self.inner.lock();
+        let r = g.rollover.as_ref().ok_or(errno::EINVAL)?;
+        Ok((r.num, r.num_huge, r.num_failed))
+    }
+}
+
+#[allow(dead_code)]
+const _: (i32, i32) = (ENOMEM, EPERM);

@@ -1696,6 +1696,37 @@ reference counts (`NetIfaceSnapshot::promisc`/`allmulti`) and the device
 address lists. LINUX-GAP: NIC drivers do not reprogram their receive filters
 from those counts (`ndo_set_rx_mode`).
 
+Fanout (`fanout_add`, `packet_rcv_fanout`): `PacketSock::fanout_add(type_flags,
+id, max_num_members)` (setsockopt `PACKET_FANOUT`, an int `id | type_flags <<
+16` or `struct fanout_args`) joins group `id` of the socket's namespace:
+`EINVAL` for an unknown mode, `ROLLOVER` with `FLAG_ROLLOVER`, `UNIQUEID` with
+an id, more than `PACKET_FANOUT_MAX` members, other flags or another
+`max_num_members` than the group's, a mode, protocol or device other than the
+group's, or a socket without a protocol; `EALREADY` for a second join;
+`ENOSPC` for a full group (default 256). `UNIQUEID` picks a free id
+(`fanout_find_new_id`) and is not kept in the flags. A member's own hook
+leaves the lists and the group's takes its place (`__fanout_link` /
+`__fanout_unlink` keep Linux's member order); a member cannot rebind
+(`EINVAL`); the last member's release removes the group. The group hook
+picks one member per frame: `HASH` `reciprocal_scale(__skb_get_hash_symmetric,
+num)`, `LB` `atomic_inc_return(rr_cur) % num`, `CPU` the current CPU, `RND`,
+`QM` `skb_get_queue_mapping` (RX queue + 1), `ROLLOVER` (and
+`FLAG_ROLLOVER` after any mode) moving off members without room
+(`packet_rcv_has_room`: more than a quarter of `SO_RCVBUF` free is normal,
+`PACKET_SOCK_PRESSURE`, `fanout_flow_is_huge` over a 16-entry hash
+history) with the `tp_all` / `tp_huge` / `tp_failed` counts of
+`PACKET_ROLLOVER_STATS`; `CBPF` the return of the classic program given by
+`PACKET_FANOUT_DATA` (`fanout_set_data_cbpf`; member 0 without one).
+`FLAG_DEFRAG` reassembles IPv4 fragments for the group first
+(`ip_fragment::ip_check_defrag`, queues of user `IP_DEFRAG_AF_PACKET` that
+send no ICMP on expiry; the datagram keeps the first fragment's MAC header
+and loses its hash). `FLAG_IGNORE_OUTGOING` keeps an `ETH_P_ALL` group off
+transmitted frames, which also skip the sender's own group. getsockopt
+`PACKET_FANOUT` reads `id | type << 16 | flags << 24`. LINUX-GAP:
+`PACKET_FANOUT_EBPF` groups are created but `PACKET_FANOUT_DATA` for them is
+`EINVAL` (NARF has no `BPF_PROG_TYPE_SOCKET_FILTER` programs); NARF has no
+packet rings, so room is the socket queue's only.
+
 Monitor capture takes a separate `raw_sock::monitor_receive` path from the
 current `MonitorRxToken` publisher. It uses `ETH_P_802_2`, `PACKET_OTHERHOST`,
 `ARPHRD_IEEE80211_RADIOTAP` and network offset zero. Both RAW and DGRAM
@@ -2038,9 +2069,9 @@ count, else 1; stores need CAP_NET_ADMIN, `EPERM`), and
 
 LINUX-GAP: accelerated RFS (`ndo_rx_flow_steer`), `skb_flow_limit`,
 `rps_default_mask`, `/proc/net/softnet_stat` and UDP `sk_rxhash` are not
-implemented; RPS steers before the AF_PACKET taps and the protocol
-handlers but after NARF's GRO position is reached only on the backlog CPU
-(NARF runs GRO in the protocol stage); the `queues/rx-<n>` directories are
+implemented; NARF's software GRO runs in the protocol stage, so with RPS it
+runs on the backlog CPU (Linux merges on the receiving CPU before steering);
+the `queues/rx-<n>` directories are
 built when the device is published and do not follow a later channel
 change.
 
