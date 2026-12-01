@@ -1604,7 +1604,16 @@ is runtime-suspended (`set_runtime_suspended`) outside D3cold with
 `pci_refresh_power_state`, `set_d3cold_allowed`, `pme_poll`,
 `on_pme_list`, `set_runtime_suspended`, `set_resume_request`,
 `pci_check_pme_status`, `pci_pme_wakeup`, `pci_pme_list_scan`,
-`pme_list_len`, `PME_TIMEOUT_MS`.
+`pme_list_len`, `PME_TIMEOUT_MS`. `runtime_pm_pci::link_pci_dev_pm(&node,
+Some(&dev_pm))` makes a function's runtime-PM node its owner:
+`pm_runtime_suspended` is the node's `RPM_SUSPENDED`, `pm_request_resume`
+(poll-list PME, ACPI wake notify, power-resource dependent) queues the node's
+resume, runtime suspend runs `pci_runtime_suspend_wake(target)`
+(`__pci_enable_wake(dev, target, pci_dev_run_wake(dev))`, undone if the
+transition fails) and runtime resume `pci_runtime_resume_wake`
+(`__pci_enable_wake(dev, D0, false)`); `note_runtime_state` keeps
+`current_state` in step. New: `set_runtime_pm`, `pm_runtime_suspended`,
+`pm_request_resume`, `pci_dev_run_wake`, `pci_acpi_wake_dev`.
 Not modelled: runtime-PM
 interplay, PTM, `pci_dev_wait`, bridges' `skip_bus_pm` and D3cold
 hierarchy, the poll list's bridge check, `pci_restore_bars`, and the PCIe

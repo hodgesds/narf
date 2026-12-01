@@ -30,6 +30,10 @@
 //! list (`pci_pme_list_scan`) runs every `PME_TIMEOUT` while a function
 //! with `pme_poll` has PME enabled.
 //!
+//! A runtime-PM owner ([`crate::runtime_pm_pci::link_pci_dev_pm`]) makes
+//! `pm_runtime_suspended` and `pm_request_resume` real and arms PME for
+//! runtime wake (`pci_dev_run_wake`, `pci_finish_runtime_suspend`).
+//!
 //! Not modelled, each a no-op here: runtime-PM interplay in the sleep
 //! callbacks (`pm_runtime_resume`, smart-suspend, direct-complete), PTM,
 //! legacy PCI PM, fixups, `pci_no_d1d2` and the `PCI_DEV_FLAGS_NO_D3`
@@ -293,8 +297,7 @@ pub fn pci_pme_list_scan() -> bool {
     for dev in &entries {
         // The device should be suspended, but its config space must be
         // accessible: not D3cold.
-        if dev.runtime_suspended.load(Ordering::Acquire) && dev.current_state() != PciState::D3Cold
-        {
+        if dev.pm_runtime_suspended() && dev.current_state() != PciState::D3Cold {
             dev.pci_pme_wakeup(false);
         }
     }
@@ -347,8 +350,11 @@ pub struct PciDevPm {
     pme_poll: AtomicBool,
     /// `d3cold_allowed` (sysfs `d3cold_allowed`, default on).
     d3cold_allowed: AtomicBool,
-    /// `pm_runtime_suspended(&dev->dev)`, as the runtime-PM owner reports it.
+    /// `pm_runtime_suspended(&dev->dev)`, as a fixture reports it.
     runtime_suspended: AtomicBool,
+    /// The runtime-PM owner (`dev->power` of a function whose PCI runtime
+    /// PM layer is linked, [`crate::runtime_pm_pci::link_pci_dev_pm`]).
+    runtime: IrqSafeSpinLock<Option<Weak<crate::runtime_pm::RuntimePmDevice>>>,
     /// `pm_request_resume(&dev->dev)` for a PME the poll list found.
     resume_request: IrqSafeSpinLock<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -406,6 +412,7 @@ impl PciDevPm {
             pme_poll: AtomicBool::new(false),
             d3cold_allowed: AtomicBool::new(true),
             runtime_suspended: AtomicBool::new(false),
+            runtime: IrqSafeSpinLock::new(None),
             resume_request: IrqSafeSpinLock::new(None),
         });
         dev.pci_pm_init();
@@ -621,6 +628,76 @@ impl PciDevPm {
     /// The function's `pm_request_resume` for a PME found by polling.
     pub fn set_resume_request(&self, request: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.resume_request.lock() = request;
+    }
+
+    /// Link (or unlink) the function's runtime-PM owner: its status is
+    /// `pm_runtime_suspended` from now on, and `pm_request_resume` queues
+    /// its resume (`RuntimePmDevice::request_resume`).
+    pub fn set_runtime_pm(&self, rpm: Option<&Arc<crate::runtime_pm::RuntimePmDevice>>) {
+        *self.runtime.lock() = rpm.map(Arc::downgrade);
+        let request: Option<Arc<dyn Fn() + Send + Sync>> = rpm.map(|rpm| {
+            let rpm = Arc::downgrade(rpm);
+            Arc::new(move || {
+                if let Some(rpm) = rpm.upgrade() {
+                    let _ = rpm.request_resume();
+                }
+            }) as Arc<dyn Fn() + Send + Sync>
+        });
+        *self.resume_request.lock() = request;
+    }
+
+    /// `pm_runtime_suspended(&dev->dev)`: the linked runtime-PM owner's
+    /// status is `RPM_SUSPENDED`, else what a fixture set.
+    pub fn pm_runtime_suspended(&self) -> bool {
+        let rpm = self.runtime.lock().as_ref().and_then(Weak::upgrade);
+        match rpm {
+            Some(rpm) => rpm.status() == crate::runtime_pm::RpmStatus::Suspended,
+            None => self.runtime_suspended.load(Ordering::Acquire),
+        }
+    }
+
+    /// `pci_dev_run_wake(dev)`: PME can signal runtime wakeup from the
+    /// runtime target state, and the function or a bridge above it can
+    /// wake (`device_can_wakeup`).
+    pub fn pci_dev_run_wake(&self) -> bool {
+        if self.pme_support() == 0 {
+            return false;
+        }
+        // PME-capable in principle, but not from the target power state.
+        if !self.pci_pme_capable(self.pci_target_state(true)) {
+            return false;
+        }
+        if narf_bus::wakeup::device_can_wakeup(&self.device) {
+            return true;
+        }
+        let mut dev = self.device;
+        while let Some(bridge) = narf_bus::pci::upstream_bridge(&dev) {
+            if narf_bus::wakeup::device_can_wakeup(&bridge) {
+                return true;
+            }
+            dev = bridge;
+        }
+        false
+    }
+
+    /// `pci_finish_runtime_suspend`'s wake half, before the function goes
+    /// to `target`: `__pci_enable_wake(dev, target, pci_dev_run_wake(dev))`,
+    /// which puts a polled function on the PME poll list.
+    pub fn pci_runtime_suspend_wake(&self, target: PciState) {
+        let run_wake = self.pci_dev_run_wake();
+        let _ = self.enable_wake(target, run_wake);
+    }
+
+    /// `pci_pm_runtime_resume`'s `__pci_enable_wake(pci_dev, PCI_D0, false)`
+    /// (also `pci_finish_runtime_suspend`'s undo when the transition fails).
+    pub fn pci_runtime_resume_wake(&self) {
+        let _ = self.enable_wake(PciState::D0, false);
+    }
+
+    /// The runtime PCI layer moved the function to `state`
+    /// (`dev->current_state`).
+    pub fn note_runtime_state(&self, state: PciState) {
+        self.set_current(state);
     }
 
     /// `pci_check_pme_status`: a set PME_Status is cleared and PME_En turned
