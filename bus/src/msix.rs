@@ -108,6 +108,57 @@ fn msix_entry_mask(cookie: u64, masked: bool) {
     unsafe { narf_arch::mmio::write32(cookie, masked as u32) }
 }
 
+/// The MSI-X chip's `irq_set_affinity` for one vector (Linux
+/// `msi_set_affinity` / `its_set_affinity`). x86_64: `cookie` is the entry's
+/// kernel VA; the message is recomposed for `cpu`'s APIC and written as
+/// `__pci_write_msi_msg` writes an MSI-X entry (masked around the write when
+/// it was unmasked, then read back). aarch64: `cookie` is `DeviceID << 32 |
+/// EventID`; the doorbell message stays, the ITS moves the event (MOVI).
+fn msix_retarget(cookie: u64, vector: u8, cpu: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let Some(apic) = narf_interrupts::apic_id_of_cpu(cpu) else {
+            return false;
+        };
+        // An xAPIC MSI address carries an 8-bit destination.
+        if apic > 0xFF {
+            return false;
+        }
+        let words = msix_entry_words(apic, vector);
+        // SAFETY: `program_vector` registered the VA of a live, retained
+        // table entry; the vector's descriptor lock serializes movers.
+        unsafe {
+            let ctrl = narf_arch::mmio::read32(cookie + 12);
+            let unmasked = ctrl & 1 == 0;
+            if unmasked {
+                narf_arch::mmio::write32(cookie + 12, ctrl | 1);
+            }
+            narf_arch::mmio::write32(cookie, words[0]);
+            narf_arch::mmio::write32(cookie + 4, words[1]);
+            narf_arch::mmio::write32(cookie + 8, words[2]);
+            if unmasked {
+                narf_arch::mmio::write32(cookie + 12, ctrl);
+            }
+            let _ = narf_arch::mmio::read32(cookie + 8);
+        }
+        true
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = vector;
+        // SAFETY: program_vector mapped this device's event.
+        unsafe {
+            narf_interrupts::aarch64::its::move_event((cookie >> 32) as u32, cookie as u32, cpu)
+        }
+        .is_ok()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (cookie, vector, cpu);
+        false
+    }
+}
+
 /// Snapshot of a device's MSI-X table after `enable_msix`. Holding
 /// this type is the type-level proof that the device had MSI-X
 /// discovered and that the caller holds a live authority cap at the
@@ -337,7 +388,7 @@ impl MsixTable {
         // no entry and the IRQ is silently dropped. On x86_64 the
         // LAPIC delivers directly so no analog is needed.
         #[cfg(target_arch = "aarch64")]
-        {
+        let its_event = {
             use narf_interrupts::aarch64::its;
             let rid = crate::pci::requester_id(&self.device).ok_or(MsixError::NotPcie)?;
             let segment = match self.device.kind {
@@ -355,7 +406,8 @@ impl MsixTable {
                 its::map_event(device_id, event_id, lpi, collection)
                     .map_err(|_| MsixError::Unsupported)?;
             }
-        }
+            (u64::from(device_id) << 32) | u64::from(event_id)
+        };
 
         // Without interrupt remapping an xAPIC MSI address carries an
         // 8-bit destination; a wider APIC ID would silently alias another
@@ -390,6 +442,26 @@ impl MsixTable {
                 mask: msix_entry_mask,
                 cookie: region.virt + entry_off + 12,
             },
+        );
+        // The MSI chip's irq_set_affinity for this vector: x86_64 rewrites
+        // the entry's destination, aarch64 moves the ITS event.
+        #[cfg(target_arch = "x86_64")]
+        let (cookie, cpu) = (
+            region.virt + entry_off,
+            narf_interrupts::cpu_of_apic_id(target_apic_id).unwrap_or(0),
+        );
+        // map_event routes every event to collection 0, the BSP.
+        #[cfg(target_arch = "aarch64")]
+        let (cookie, cpu) = (its_event, 0);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        narf_interrupts::affinity::set_retarget(
+            irq_vector,
+            narf_interrupts::affinity::Retarget {
+                kind: "PCI-MSIX",
+                retarget: msix_retarget,
+                cookie,
+            },
+            cpu,
         );
 
         Ok(MsixVector {

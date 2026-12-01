@@ -121,6 +121,12 @@ around the message write, read back) and its Vector Control restored, then
 MASKALL cleared. `narf_power::pci_pm::EcamSleepIo` saves and restores it with
 the header and MSI.
 
+`MsixTable::program_vector` installs the vector's
+`narf_interrupts::affinity::Retarget` (`irq_set_affinity` for MSI-X:
+x86_64 recomposes the entry's address for the target CPU's APIC, masking an
+unmasked entry around the write; aarch64 moves the ITS event to the CPU's
+collection). VMD children are not retargetable.
+
 `pci_express::clear_and_set_link_control(cap, dev, clear, set) -> u16`
 read-modify-writes PCIe Link Control and returns the prior value (Linux
 `pcie_capability_clear_and_set_word(PCI_EXP_LNKCTL)`); `LNKCTL_ASPMC` names

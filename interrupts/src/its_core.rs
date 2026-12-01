@@ -722,6 +722,11 @@ pub fn cmd_mapti(devid: u32, event: u32, lpi: u32, icid: u16) -> Cmd {
     ]
 }
 
+/// MOVI (`its_build_movi_cmd`): EventID DW1 [31:0], ICID DW2 [15:0].
+pub fn cmd_movi(devid: u32, event: u32, icid: u16) -> Cmd {
+    [dev_cmd(CMD_MOVI, devid), event as u64, icid as u64, 0]
+}
+
 pub fn cmd_inv(devid: u32, event: u32) -> Cmd {
     [dev_cmd(CMD_INV, devid), event as u64, 0, 0]
 }

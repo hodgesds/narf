@@ -243,12 +243,39 @@ pub fn vector::free(vector: u8) -> Result<(), VectorError>;
 pub fn affinity::irq_update_affinity_hint(vector: u8, mask: Option<u64>)
     -> Result<(), affinity::AffinityError>;
 pub fn affinity::affinity_hint(vector: u8) -> Option<u64>;
-pub enum affinity::AffinityError { NoVector }
+pub enum affinity::AffinityError { NoVector, NotSettable, NoOnlineCpu, Chip }
+/// The MSI chip's irq_set_affinity for one vector, installed by whoever
+/// programmed its message (narf_bus::msix for every MSI-X entry).
+pub struct affinity::Retarget { kind: &'static str,
+    retarget: fn(cookie: u64, vector: u8, cpu: usize) -> bool, cookie: u64 }
+pub fn affinity::set_retarget(vector: u8, r: Retarget, cpu: usize);
+pub fn affinity::clear_retarget(vector: u8);
+pub fn affinity::irq_set_affinity(vector: u8, mask: u64) -> Result<(), AffinityError>;
+pub fn affinity::irq_set_affinity_and_hint(vector: u8, mask: Option<u64>) -> Result<(), AffinityError>;
+pub fn affinity::irq_set_affinity_hint(vector: u8, mask: Option<u64>) -> Result<(), AffinityError>;
+pub fn affinity::irq_get_affinity(vector: u8) -> u64;        // u64::MAX = default
+pub fn affinity::irq_effective_cpu(vector: u8) -> Option<usize>;
+pub fn its_core::cmd_movi(devid: u32, event: u32, icid: u16) -> Cmd;
+pub unsafe fn aarch64::its::move_event(device_id: u32, event_id: u32, cpu: usize) -> Result<(), ItsError>;
+pub fn aarch64::gic::gicr_phys(cpu_index: u32) -> u64;
 ```
 
-A hint only records the driver's preference, as Linux's does; it never
-retargets the interrupt (`irq_set_affinity_and_hint`'s `__irq_set_affinity`
-is not provided). The MSI / MSI-X owner programs its own target CPU.
+A hint only records the driver's preference, as Linux's does
+(`irq_update_affinity_hint`). `irq_set_affinity` is `__irq_set_affinity(irq,
+mask, false)`: `-EINVAL` for a free vector, one without a `Retarget` chip
+(`!irq_can_set_affinity`) or a mask with no online CPU; otherwise the chip
+moves the vector to the first online CPU of the mask (Linux's vector matrix
+picks the least-loaded one), `-EIO` if it cannot, and the mask becomes the
+affinity. `irq_set_affinity_and_hint` (and the deprecated
+`irq_set_affinity_hint`) records the hint and applies a non-`None` mask,
+ignoring its result as `__irq_apply_affinity_hint` does. `vector::free`
+drops the descriptor (hint, affinity, chip). The MSI-X chip
+(`narf_bus::msix`) rewrites the entry's x2APIC destination on x86_64
+(entry masked around the write) and issues ITS `MOVI` + `SYNC` on aarch64;
+the first move to an AP brings that CPU's redistributor up for LPIs (shared
+property table, own pending table) and maps collection `cpu` to it (MAPC,
+INVALL, SYNC). There is no `/proc/irq` directory to drive it from user
+space.
 
 SPI contract (aarch64). `configure_spi` disables the INTID, clears its
 pending state, sets priority 0xA0, programs `GICD_ICFGR` (edge/level),

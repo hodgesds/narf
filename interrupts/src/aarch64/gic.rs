@@ -290,6 +290,13 @@ pub fn gicr_base(cpu_index: u32) -> usize {
     }
 }
 
+/// Physical base of `cpu_index`'s redistributor frame (GICv3), as
+/// [`gicr_base`] computes it before the frame is mapped.
+pub fn gicr_phys(cpu_index: u32) -> u64 {
+    (CPU_PA.load(Ordering::Relaxed) + cpu_index as usize * REDIST_STRIDE.load(Ordering::Relaxed))
+        as u64
+}
+
 /// Move the GIC off its physical bases and onto `ioremap` windows.
 ///
 /// Must run after `init_mmu` (so `ioremap` works) and before the boot

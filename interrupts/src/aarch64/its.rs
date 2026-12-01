@@ -30,9 +30,13 @@
 //! - **Commands**: a 64 KiB queue under `CMD_LOCK`, bounded `GITS_CREADR`
 //!   polling, wrap handling, and `GITS_CREADR.Stalled` reported as an error.
 //!
+//! - **Affinity** ([`move_event`], `its_set_affinity`): an event is mapped
+//!   to collection 0 on the BSP; moving it to another online CPU brings that
+//!   CPU's redistributor up for LPIs, maps collection `cpu` to it, then MOVI.
+//!
 //! What stays QEMU-shaped: only one ITS is driven (the first described),
-//! every LPI targets collection 0 on the BSP, and the distributor /
-//! per-CPU redistributor setup in `gic.rs` still uses QEMU `virt` bases.
+//! and the distributor / per-CPU redistributor setup in `gic.rs` (which
+//! [`move_event`] also uses for the target CPU) still uses QEMU `virt` bases.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -798,6 +802,75 @@ pub unsafe fn map_event(
         None => d.events.push((event_id, lpi_intid)),
     }
     Ok(())
+}
+
+/// Collections mapped for CPUs other than the BSP: `(icid = cpu, RDbase)`.
+static COLLECTIONS: IrqSafeSpinLock<Vec<(u16, u64)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The collection that targets logical CPU `cpu`: the BSP's collection 0,
+/// or, the first time an interrupt moves to another online CPU, that CPU's
+/// redistributor brought up for LPIs (`its_cpu_init_lpis`: the shared
+/// property table, a pending table of its own) and collection `cpu` mapped
+/// to it (`its_cpu_init_collection`: MAPC, INVALL, SYNC). The redistributor
+/// is the one `gic::init_ap` woke for that CPU.
+fn collection_for(its: &Its, cpu: usize) -> Result<(u16, u64), ItsError> {
+    if cpu == 0 {
+        return Ok((0, its.rd_target));
+    }
+    if let Some(&c) = COLLECTIONS
+        .lock()
+        .iter()
+        .find(|(icid, _)| usize::from(*icid) == cpu)
+    {
+        return Ok(c);
+    }
+    let icid = u16::try_from(cpu).map_err(|_| ItsError::NoRedistributor)?;
+    if cpu >= narf_lib::percpu::MAX_CPUS || !narf_lib::smp::is_online(cpu as u32) {
+        return Err(ItsError::NoRedistributor);
+    }
+    let mut rd = Regs {
+        va: super::gic::gicr_base(cpu as u32),
+    };
+    let gicr_typer = rd.read64(reg::GICR_TYPER);
+    let pend_bytes = itsc::pend_table_bytes(its.id_bits);
+    let pend_pa = FrameMem
+        .alloc(pend_bytes, itsc::PEND_ALIGN)
+        .ok_or(ItsError::NoMemory)?;
+    FrameMem.flush(pend_pa, pend_bytes);
+    itsc::init_lpis(&mut rd, its.prop_pa, pend_pa, its.id_bits)?;
+    let target = itsc::rd_target(its.typer, super::gic::gicr_phys(cpu as u32), gicr_typer);
+    submit(&[
+        itsc::cmd_mapc(icid, target, true),
+        itsc::cmd_invall(icid),
+        itsc::cmd_sync(target),
+    ])?;
+    COLLECTIONS.lock().push((icid, target));
+    Ok((icid, target))
+}
+
+/// Move `(device_id, event_id)` to logical CPU `cpu` (`its_set_affinity` →
+/// `its_send_movi`: MOVI to the CPU's collection, then SYNC on its
+/// redistributor).
+///
+/// # Safety
+/// `init_bsp` succeeded; the event was mapped by [`map_event`] for the
+/// caller's device.
+pub unsafe fn move_event(device_id: u32, event_id: u32, cpu: usize) -> Result<(), ItsError> {
+    let g = STATE.lock();
+    let its = g.as_ref().ok_or(ItsError::NotInitialised)?;
+    let mapped = its
+        .devices
+        .iter()
+        .find(|d| d.id == device_id)
+        .is_some_and(|d| d.events.iter().any(|&(e, _)| e == event_id));
+    if !mapped {
+        return Err(ItsError::UnknownDevice);
+    }
+    let (icid, target) = collection_for(its, cpu)?;
+    submit(&[
+        itsc::cmd_movi(device_id, event_id, icid),
+        itsc::cmd_sync(target),
+    ])
 }
 
 /// DISCARD one event and disable its LPI.
