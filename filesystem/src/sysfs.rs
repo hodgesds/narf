@@ -2022,6 +2022,22 @@ pub fn install_net_rx_queue_hooks(hooks: NetRxQueueHooks) {
     }
 }
 
+/// The `FsError` for the positive Linux errno a `queues/rx-<n>/` store
+/// returned, so `write(2)` reports it unchanged: `bitmap_parse`'s
+/// `-EOVERFLOW` for a mask wider than `nr_cpumask_bits` (`store_rps_map`),
+/// `kstrtoul`'s `-ERANGE` (`store_rps_dev_flow_table_cnt`), the `-EPERM`
+/// of `!capable(CAP_NET_ADMIN)`.
+pub(crate) fn net_rx_queue_errno(errno: i32) -> FsError {
+    match errno {
+        1 => FsError::OperationNotPermitted,
+        12 => FsError::OutOfMemory,
+        19 => FsError::NoDevice,
+        34 => FsError::OutOfRange,
+        75 => FsError::Overflow,
+        _ => FsError::InvalidData,
+    }
+}
+
 /// `rx_queue_add_kobject` for each RX queue of `name` under `kobj`.
 fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str) {
     let Some(hooks) = *NET_RX_QUEUE_HOOKS.lock() else {
@@ -2037,13 +2053,7 @@ fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str) {
                 attr,
                 move || (hooks.show)(&show_name, q, attr),
                 move |data: &[u8]| {
-                    (hooks.store)(&store_name, q, attr, data).map_err(|errno| match errno {
-                        1 => FsError::OperationNotPermitted,
-                        12 => FsError::OutOfMemory,
-                        19 => FsError::NoDevice,
-                        // EINVAL, ERANGE, EOVERFLOW.
-                        _ => FsError::InvalidData,
-                    })
+                    (hooks.store)(&store_name, q, attr, data).map_err(net_rx_queue_errno)
                 },
             );
         }
