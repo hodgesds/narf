@@ -2379,8 +2379,9 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
   multicast and the bytes past the MAC header. Protocol-specific packet
   hooks bound to the link still see the frame (`orig_dev`).
 - Transmit (the device's send hook, `vlan_dev_hard_start_xmit` +
-  `validate_xmit_vlan`): TCI = VID | the egress map's PCP for priority 0
-  (LINUX-GAP: no `skb->priority` on NARF's transmit path); 802.1Q on a link
+  `validate_xmit_vlan`, installed with `iface::set_send_info`): TCI = VID |
+  the egress map's PCP for `skb->priority` (`TxSkbInfo::priority`), which
+  goes on to the link with the recorded queue; 802.1Q on a link
   with `OffloadCapabilities::vlan_insert` passes it in `TxMeta::vlan_tag`,
   otherwise the tag is pushed into the frame with the device's protocol. A
   frame already carrying the device's tag in-band (no `REORDER_HDR`) has it

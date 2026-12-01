@@ -68,8 +68,9 @@
 //!   the tag is part of the header the stack (and a `SOCK_DGRAM` packet
 //!   socket) builds on the VLAN device, so the device's own taps see it.
 //!
-//! LINUX-GAP: `skb->priority` is not carried to the VLAN device's transmit
-//! hook, so with `REORDER_HDR` the egress map is applied to priority 0.
+//! The egress map applies to `skb->priority` (`TxSkbInfo::priority`, the
+//! device's send hook installed with `iface::set_send_info`), which with the
+//! RX queue stays on the frame through the real device.
 
 extern crate alloc;
 
@@ -588,9 +589,11 @@ fn register_vlan_device_common(
         }
         let _ = iface::vlan_vid_del(&real.name, proto, vid);
     };
-    let name =
-        iface::try_register_with_context(pattern, mac, v.id, vlan_dev_hard_start_xmit, ifindex)
-            .inspect_err(|_| undo())?;
+    let name = iface::try_register_with_context(pattern, mac, v.id, vlan_dev_xmit_ctx, ifindex)
+        .inspect_err(|_| undo())?;
+    // `ndo_start_xmit` with the skb's fields (`skb->priority` for the
+    // egress map).
+    iface::set_send_info(&name, v.id, vlan_dev_hard_start_xmit);
     // `register_vlan_dev`: `netdev_upper_dev_link(real_dev, dev)` after
     // `register_netdevice`; a failure unregisters the device
     // (`out_unregister_netdev`) and unwinds as above.
@@ -1021,7 +1024,7 @@ pub(crate) fn dev_hard_header(
         return None;
     }
     let (cookie, send) = dev.send_context()?;
-    if send as usize != vlan_dev_hard_start_xmit as usize {
+    if send != vlan_dev_hard_start_xmit as usize {
         return None;
     }
     let v = VLANS.lock().iter().find(|v| v.id == cookie).cloned()?;
@@ -1043,9 +1046,22 @@ fn insert_tag(frame: &[u8], tpid: u16, tci: u16) -> Vec<u8> {
     v
 }
 
-/// `vlan_dev_hard_start_xmit`, then `dev_queue_xmit` on the real device
-/// with `validate_xmit_vlan`.
-fn vlan_dev_hard_start_xmit(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
+/// The registration-time context hook: a send that carries no skb fields
+/// (the device's [`vlan_dev_hard_start_xmit`] replaces it at once).
+fn vlan_dev_xmit_ctx(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
+    vlan_dev_hard_start_xmit(cookie, frame, meta, iface::TxSkbInfo::default())
+}
+
+/// `vlan_dev_hard_start_xmit` (the device's send hook with the skb fields,
+/// [`iface::set_send_info`]), then `dev_queue_xmit` on the real device with
+/// `validate_xmit_vlan`; `skb->priority` and the recorded queue stay on the
+/// skb.
+fn vlan_dev_hard_start_xmit(
+    cookie: u64,
+    frame: &[u8],
+    meta: crate::TxMeta,
+    info: iface::TxSkbInfo,
+) -> Result<(), ()> {
     let v = VLANS
         .lock()
         .iter()
@@ -1072,13 +1088,14 @@ fn vlan_dev_hard_start_xmit(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> R
         if hw_capable && meta.vlan_tag.is_none() && frame.len() >= crate::pkt::ETH_HDR_LEN + 6 {
             let tci = u16::from_be_bytes([frame[14], frame[15]]);
             let popped = pop_tag(frame);
-            return xmit_tagged(&real, &popped, meta, Some(tci), &allowed);
+            return xmit_tagged(&real, &popped, meta, info, Some(tci), &allowed);
         }
-        return xmit_tagged(&real, frame, meta, None, &allowed);
+        return xmit_tagged(&real, frame, meta, info, None, &allowed);
     }
-    let tci = v.vid | egress_qos_mask(&v, 0);
+    // `vlan_dev_get_egress_qos_mask(dev, skb->priority)`.
+    let tci = v.vid | egress_qos_mask(&v, info.priority);
     if hw_capable {
-        return xmit_tagged(&real, frame, meta, Some(tci), &allowed);
+        return xmit_tagged(&real, frame, meta, info, Some(tci), &allowed);
     }
     // `validate_xmit_vlan` → `__vlan_hwaccel_push_inside`.
     let (resolved, meta) = match sw_fallback(frame, &meta, &allowed) {
@@ -1094,12 +1111,13 @@ fn vlan_dev_hard_start_xmit(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> R
     let mut result = Ok(());
     for f in &resolved {
         let tagged = insert_tag(f, v.proto, tci);
-        result = result.and(real.xmit_meta(
+        result = result.and(real.xmit_meta_info(
             &tagged,
             crate::TxMeta {
                 vlan_tag: None,
                 ..meta
             },
+            info,
         ));
     }
     result
@@ -1112,16 +1130,18 @@ fn xmit_tagged(
     real: &NetIfaceSnapshot,
     frame: &[u8],
     meta: crate::TxMeta,
+    info: iface::TxSkbInfo,
     hw_tag: Option<u16>,
     allowed: &crate::OffloadCapabilities,
 ) -> Result<(), ()> {
     let Some(resolved) = sw_fallback(frame, &meta, allowed) else {
-        return real.xmit_meta(
+        return real.xmit_meta_info(
             frame,
             crate::TxMeta {
                 vlan_tag: hw_tag.or(meta.vlan_tag),
                 ..meta
             },
+            info,
         );
     };
     let plain = crate::TxMeta {
@@ -1131,7 +1151,7 @@ fn xmit_tagged(
     };
     let mut result = Ok(());
     for f in resolved? {
-        result = result.and(real.xmit_meta(&f, plain));
+        result = result.and(real.xmit_meta_info(&f, plain, info));
     }
     result
 }

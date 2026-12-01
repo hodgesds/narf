@@ -27,6 +27,26 @@ fn capture(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
     Ok(())
 }
 
+static TX_INFO: IrqSafeSpinLock<Vec<(u64, iface::TxSkbInfo)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The real device's send hook with the skb fields (`iface::set_send_info`).
+fn capture_info(
+    cookie: u64,
+    frame: &[u8],
+    meta: crate::TxMeta,
+    info: iface::TxSkbInfo,
+) -> Result<(), ()> {
+    TX_INFO.lock().push((cookie, info));
+    capture(cookie, frame, meta)
+}
+
+fn sent_info(cookie: u64) -> Vec<iface::TxSkbInfo> {
+    let mut g = TX_INFO.lock();
+    let (mine, rest): (Vec<_>, Vec<_>) = g.drain(..).partition(|(c, _)| *c == cookie);
+    *g = rest;
+    mine.into_iter().map(|(_, i)| i).collect()
+}
+
 fn sent(cookie: u64) -> Vec<(Vec<u8>, crate::TxMeta)> {
     let mut g = TX.lock();
     let (mine, rest): (Vec<_>, Vec<_>) = g.drain(..).partition(|(c, _, _)| *c == cookie);
@@ -42,10 +62,12 @@ struct Real {
 impl Real {
     fn new(cookie: u64) -> Self {
         let name = iface::register_with_context("vw5r%d", REAL_MAC, cookie, capture);
+        iface::set_send_info(&name, cookie, capture_info);
         iface::set_mtu(&name, 1500);
         iface::set_link_state(&name, true);
         iface::set_link_metadata(&name, true, Some(1000), Some(iface::LinkDuplex::Full));
         let _ = sent(cookie);
+        let _ = sent_info(cookie);
         Self { name, cookie }
     }
     fn ifindex(&self) -> u32 {
@@ -765,3 +787,50 @@ fn smoke_rtnl_group_dellink() -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/vlan", smoke_rtnl_group_dellink);
+
+/// `vlan_dev_hard_start_xmit`: the egress map applies to `skb->priority`
+/// (`vlan_dev_get_egress_qos_mask(dev, skb->priority)`), and the priority
+/// and recorded queue go on with the frame to the real device.
+fn smoke_vlan_egress_map_uses_skb_priority() -> TestResult {
+    let real = Real::new(0x7b0a);
+    iface::set_offloads(
+        &real.name,
+        crate::OffloadCapabilities {
+            vlan_insert: true,
+            ..Default::default()
+        },
+    );
+    let r = (|| {
+        let v = add_vlan(&real, "vw5q.50", 50, None).map_err(|_| "newlink")?;
+        let r = (|| {
+            let mut a = args(vlan::SET_VLAN_EGRESS_PRIORITY_CMD, &v, 3, 5);
+            vlan::vlan_ioctl_handler(0, &mut a, true).map_err(|_| "egress map")?;
+            let (full, _) = syn_pair();
+            let info = iface::TxSkbInfo {
+                priority: 3,
+                rx_queue: Some(2),
+            };
+            let dev = iface::lookup(&v).ok_or("vlan dev")?;
+            dev.xmit_meta_info(&full, crate::TxMeta::plain(), info)
+                .map_err(|_| "xmit")?;
+            dev.xmit_meta_info(&full, crate::TxMeta::plain(), Default::default())
+                .map_err(|_| "xmit")?;
+            let out = sent(real.cookie);
+            let infos = sent_info(real.cookie);
+            // PCP 5 over VID 50 (0xA032) for priority 3, PCP 0 for 0.
+            let tags: Vec<Option<u16>> = out.iter().map(|o| o.1.vlan_tag).collect();
+            if tags != [Some(0xA032), Some(0x0032)] {
+                return Err("the egress map did not follow skb->priority");
+            }
+            if infos != [info, iface::TxSkbInfo::default()] {
+                return Err("skb->priority / the queue did not reach the real device");
+            }
+            Ok(())
+        })();
+        del_vlan(&v);
+        r
+    })();
+    drop(real);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/vlan", smoke_vlan_egress_map_uses_skb_priority);
