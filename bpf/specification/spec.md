@@ -635,6 +635,29 @@ the boxed kfunc future and all continuation storage. The caller-frame array is
 bounded by the verifier's `MAX_CALL_DEPTH`; capturing or reconstructing a host
 return-address stack is forbidden.
 
+### 3.19 Socket filter programs
+
+`BPF_PROG_TYPE_SOCKET_FILTER` (`prog::BPF_PROG_TYPE_SOCKET_FILTER`, 1) loads
+through `BpfProg::load_with_metadata` with that `linux_prog_type`; the
+program must be atomic and may not call the XDP packet intrinsics
+(`LoadError::SocketFilterContext`). Its context is NARF's four-word
+`__sk_buff`: word 0 a read-only `PtrKind::Mem` packet pointer at `skb->data`
+(the MAC header for a `SOCK_RAW` packet socket, the network header for
+`SOCK_DGRAM` and a fanout demux), word 1 its `MemEnd`, word 2
+`__sk_buff.protocol` (the big-endian `skb->protocol` read natively, compared
+with `bpf_htons(ETH_P_*)`), word 3 `__sk_buff.pkt_type`. Packet reads follow
+§3.15's dominating-comparison rule; stores are rejected by the descriptor.
+Where Linux offers `bpf_skb_load_bytes` and `LD_ABS` / `LD_IND`, NARF
+offers this bounded region. `BpfProg::run_socket_filter(&SkFilterSkb)` runs
+it over a private copy of the bytes and returns the low 32 bits of R0 (0 on
+a trap); raw-context execution refuses such a program. `BpfProg`
+implements `narf_net::raw_sock::SkFilterProg`, which `SO_ATTACH_BPF` and
+`PACKET_FANOUT_DATA` install. `BPF_PROG_TEST_RUN` is
+`bpf_prog_test_run_skb`: `data_in` (at least `ETH_HLEN`, at most 64 KiB) is
+parsed by `eth_type_trans` on the loopback device, the program runs from
+the network header, `data_out` holds the frame with a zeroed Ethernet
+header; `ctx_in` / `ctx_out` are `EINVAL` (no `__sk_buff` to initialise).
+
 ## 4. Invariants
 
 Numbered for cross-reference from PR safety arguments. **This subsystem touches

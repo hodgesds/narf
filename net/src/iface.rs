@@ -1074,7 +1074,7 @@ pub(crate) fn swap_net_sysfs_hook(hook: usize) -> usize {
     NET_SYSFS_HOOK.swap(hook, Ordering::AcqRel)
 }
 
-fn net_sysfs_notify(event: NetSysfsEvent<'_>) {
+pub(crate) fn net_sysfs_notify(event: NetSysfsEvent<'_>) {
     let v = NET_SYSFS_HOOK.load(Ordering::Acquire);
     if v == 0 {
         return;

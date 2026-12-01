@@ -900,7 +900,15 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
                 return Err(22);
             }
             ethtool_check_max_channel(name, driver, &ch)?;
-            driver.set_channels(ch)
+            // The driver's `netif_set_real_num_rx_queues` after the change.
+            let old_rx = crate::rps::real_num_rx_queues(name);
+            driver.set_channels(ch)?;
+            crate::rps::netif_set_real_num_rx_queues(
+                name,
+                old_rx,
+                crate::rps::real_num_rx_queues(name),
+            );
+            Ok(())
         }
         0x13 => driver.set_pauseparam(Pause {
             // `ethtool_set_pauseparam`: no core check.

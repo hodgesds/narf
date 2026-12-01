@@ -46,9 +46,11 @@ const TPACKET_V3: i32 = 2;
 
 /// `TP_STATUS_*` bits reported in `tpacket_auxdata.tp_status`.
 pub const TP_STATUS_USER: u32 = 1 << 0;
+pub const TP_STATUS_CSUMNOTREADY: u32 = 1 << 3;
 pub const TP_STATUS_VLAN_VALID: u32 = 1 << 4;
 pub const TP_STATUS_VLAN_TPID_VALID: u32 = 1 << 6;
 pub const TP_STATUS_CSUM_VALID: u32 = 1 << 7;
+pub const TP_STATUS_GSO_TCP: u32 = 1 << 8;
 
 /// `sizeof(struct packet_mreq)` and `sizeof(struct packet_mreq_max)`.
 const PACKET_MREQ_LEN: usize = 16;
@@ -222,8 +224,13 @@ impl SocketFile {
         buf[..copied].copy_from_slice(&record.data[..copied]);
         let auxdata = (flags & MSG_ERRQUEUE == 0 && sock.with_opts(|o| o.auxdata)).then(|| {
             let mut status = TP_STATUS_USER;
-            // `packet_recvmsg`: a received skb with `CHECKSUM_UNNECESSARY`.
-            if record.csum_valid {
+            // `packet_recvmsg`: `CHECKSUM_PARTIAL` (a segment GRO merged) is
+            // `TP_STATUS_CSUMNOTREADY`, else a received skb with
+            // `CHECKSUM_UNNECESSARY` is `TP_STATUS_CSUM_VALID`; a GSO TCP skb
+            // adds `TP_STATUS_GSO_TCP`.
+            if record.gso_tcp {
+                status |= TP_STATUS_CSUMNOTREADY | TP_STATUS_GSO_TCP;
+            } else if record.csum_valid {
                 status |= TP_STATUS_CSUM_VALID;
             }
             let (tci, tpid) = match record.vlan {
@@ -393,15 +400,23 @@ impl SocketFile {
                     }
                 }
                 Some(packet::PACKET_FANOUT_EBPF) => {
-                    // `fanout_set_data_ebpf`. LINUX-GAP: NARF has no
-                    // BPF_PROG_TYPE_SOCKET_FILTER programs, so no fd can name
-                    // one and `bpf_prog_get_type` fails as for a program of
-                    // another type (-EINVAL; a closed fd's -EBADF is not told
-                    // apart).
+                    // `fanout_set_data_ebpf`: SOCK_FILTER_LOCKED, a u32 fd,
+                    // then `bpf_prog_get_type(fd, BPF_PROG_TYPE_SOCKET_FILTER)`.
                     if self.options.lock().ext.filter_locked {
                         return SocketOpResult::Err(SockError::Stack(1));
                     }
-                    SocketOpResult::Err(SockError::InvalidArg)
+                    if value.len() != 4 {
+                        return SocketOpResult::Err(SockError::InvalidArg);
+                    }
+                    let fd = u32::from_ne_bytes([value[0], value[1], value[2], value[3]]);
+                    match super::bpf_prog_get_type(fd, narf_bpf::prog::BPF_PROG_TYPE_SOCKET_FILTER)
+                    {
+                        Ok(prog) => match sock.fanout_set_data_ebpf(prog) {
+                            Ok(()) => SocketOpResult::Ok(0),
+                            Err(e) => sock_err(e),
+                        },
+                        Err(e) => SocketOpResult::Err(SockError::Stack(e)),
+                    }
                 }
                 _ => SocketOpResult::Err(SockError::InvalidArg),
             },
@@ -565,16 +580,22 @@ impl SocketFile {
     /// Push the `SOL_SOCKET` state the delivery path reads (`sk_filter`,
     /// `sk_rcvbuf`) down into the kernel half after a successful setsockopt.
     fn sync_packet_socket_options(&self, sock: &PacketSock) {
-        let (filter, rcvbuf) = {
+        let (classic, bpf, rcvbuf) = {
             let o = self.options.lock();
-            (o.classic_filter.clone(), o.rcvbuf as usize)
+            (
+                o.classic_filter.clone(),
+                o.bpf_filter.clone(),
+                o.rcvbuf as usize,
+            )
         };
-        sock.set_filter(
-            filter
+        let filter = match bpf {
+            Some(prog) => Some(packet::SkFilter::Ebpf(prog)),
+            None => classic
                 .as_deref()
                 .and_then(narf_net::cbpf::Program::from_bytes)
-                .map(Arc::new),
-        );
+                .map(|p| packet::SkFilter::Classic(Arc::new(p))),
+        };
+        sock.set_sk_filter(filter);
         sock.set_rcvbuf(rcvbuf);
     }
 }

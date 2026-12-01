@@ -333,3 +333,140 @@ fn smoke_fanout_defrag() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/fanout", smoke_fanout_defrag);
+
+/// `dev_add_pack` adds at the head of its list (`list_add_rcu`), so
+/// `__netif_receive_skb_core` runs the newest hook first: the namespace's
+/// unbound `ETH_P_ALL` hooks, then the device's, sockets and fanout groups
+/// interleaved by registration (`__fanout_link` registers the group's hook
+/// with its first member). A bind re-registers the hook at the head.
+fn smoke_fanout_hooks_run_newest_first() -> TestResult {
+    let ifindex = setup();
+    let id = |s: &Arc<PacketSock>| (false, Arc::as_ptr(s) as usize);
+    let a = PacketSock::create(0, SOCK_RAW, ETH_P_ALL.to_be(), 212_992);
+    let b = open(ifindex, 212_992);
+    let c = PacketSock::create(0, SOCK_RAW, ETH_P_ALL.to_be(), 212_992);
+    let d = open(ifindex, 212_992);
+    let r = (|| {
+        if d.fanout_add(u16::from(PACKET_FANOUT_LB), 0x5a5a, 0)
+            .is_err()
+        {
+            return TestResult::Fail("joining the fanout group failed");
+        }
+        let order = crate::raw_sock::__ptype_all_order_for_test(0, ifindex as u32);
+        let mine: Vec<_> = order
+            .iter()
+            .copied()
+            .filter(|h| [id(&a), id(&b), id(&c), (true, 0x5a5a)].contains(h))
+            .collect();
+        if mine != [id(&c), id(&a), (true, 0x5a5a), id(&b)] {
+            return TestResult::Fail("the hooks are not walked newest first, namespace list first");
+        }
+        if b.bind(None, ifindex, ETH_P_ALL.to_be()).is_err() {
+            return TestResult::Fail("rebinding failed");
+        }
+        let order = crate::raw_sock::__ptype_all_order_for_test(0, ifindex as u32);
+        let pos = |h| order.iter().position(|x| *x == h);
+        if pos(id(&b)) > pos((true, 0x5a5a)) {
+            return TestResult::Fail("a rebound hook did not move to the head of its list");
+        }
+        TestResult::Pass
+    })();
+    release(&[&a, &b, &c, &d]);
+    r
+}
+kernel_test_in!("net/fanout", smoke_fanout_hooks_run_newest_first);
+
+/// A socket filter program for the tests: keeps `keep` bytes of IPv4
+/// frames, drops anything else (or, as a fanout demux, answers `pick`).
+#[derive(Debug)]
+struct Filter {
+    keep: u32,
+    pick: u32,
+    seen: narf_lib::sync::IrqSafeSpinLock<Vec<(usize, u16, u8)>>,
+}
+impl crate::raw_sock::SkFilterProg for Filter {
+    fn run(&self, skb: &crate::raw_sock::SkFilterSkb<'_>) -> u32 {
+        self.seen
+            .lock()
+            .push((skb.data.len(), skb.protocol, skb.pkt_type));
+        if self.pick != 0 {
+            return self.pick;
+        }
+        if skb.protocol == 0x0800 {
+            self.keep
+        } else {
+            0
+        }
+    }
+}
+
+/// `run_filter` with an eBPF `sk_filter` (`SO_ATTACH_BPF`): the program
+/// sees the frame from the MAC header for `SOCK_RAW`, its return is the
+/// snap length (0 drops); `fanout_demux_bpf` for a `PACKET_FANOUT_EBPF`
+/// group picks `ret % num` over the skb from its network header, and
+/// `fanout_set_data_ebpf` is `-EINVAL` for another mode.
+fn smoke_fanout_ebpf_filter_and_demux() -> TestResult {
+    use crate::raw_sock::{SkFilter, PACKET_FANOUT_EBPF};
+    let ifindex = setup();
+    let s = open(ifindex, 212_992);
+    let a = open(ifindex, 212_992);
+    let b = open(ifindex, 212_992);
+    let r = (|| {
+        let filter = Arc::new(Filter {
+            keep: 20,
+            pick: 0,
+            seen: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+        });
+        s.set_sk_filter(Some(SkFilter::Ebpf(filter.clone())));
+        let f = udp_frame(A, B, 1000, 2000);
+        rx(&f, None);
+        let mut arp = f.clone();
+        arp[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        rx(&arp, None);
+        let got = s.recv(false);
+        if !got
+            .as_ref()
+            .is_ok_and(|r| r.data.len() == 20 && r.origlen == f.len() as u32)
+        {
+            return TestResult::Fail("an eBPF filter's return was not the snap length");
+        }
+        if s.recv(false).is_ok() {
+            return TestResult::Fail("an eBPF filter's 0 did not drop the frame");
+        }
+        if filter.seen.lock().first() != Some(&(f.len(), 0x0800, crate::raw_sock::PACKET_HOST)) {
+            return TestResult::Fail("the eBPF filter did not see the frame from its MAC header");
+        }
+        let demux = Arc::new(Filter {
+            keep: 0,
+            pick: 3,
+            seen: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+        });
+        if a.fanout_add(u16::from(PACKET_FANOUT_LB), 0x77, 0).is_err()
+            || a.fanout_set_data_ebpf(demux.clone()) != Err(22)
+        {
+            return TestResult::Fail("PACKET_FANOUT_DATA eBPF on an LB group must be -EINVAL");
+        }
+        if b.fanout_add(u16::from(PACKET_FANOUT_EBPF), 0x78, 0)
+            .is_err()
+            || s.fanout_add(u16::from(PACKET_FANOUT_EBPF), 0x78, 0)
+                .is_err()
+            || b.fanout_set_data_ebpf(demux.clone()).is_err()
+        {
+            return TestResult::Fail("could not set an eBPF demux on an EBPF group");
+        }
+        let _ = (count(&a), count(&b), count(&s));
+        rx(&f, None);
+        // `3 % 2` = member 1: `s`, which joined second; its own filter still
+        // runs in `packet_rcv`.
+        if count(&b) != 0 || count(&s) != 1 {
+            return TestResult::Fail("the eBPF demux did not pick member ret % num");
+        }
+        if demux.seen.lock().first().map(|v| v.0) != Some(f.len() - crate::pkt::ETH_HDR_LEN) {
+            return TestResult::Fail("the eBPF demux did not see the skb from its network header");
+        }
+        TestResult::Pass
+    })();
+    release(&[&s, &a, &b]);
+    r
+}
+kernel_test_in!("net/fanout", smoke_fanout_ebpf_filter_and_demux);
