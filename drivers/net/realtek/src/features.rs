@@ -417,8 +417,17 @@ pub enum WolMagic {
 pub enum WolPmeReg {
     /// `Config1` bit 0 (`PMEnable`) — VER_02..06.
     Config1,
-    /// `Config2` bit 0 (`PME_SIGNAL`) — VER_34, VER_37, VER_39..LAST.
+    /// `Config2` bit 0, as the RTL8125/8126/8127 drivers program it.
+    ///
+    /// LINUX-GAP (8125 family, kept unchanged on purpose): Linux's
+    /// `__rtl8169_set_wol` sets `PME_SIGNAL`, which is `Config2` **bit 5**
+    /// (r8169_main.c:291), on VER_34, VER_37 and VER_39..LAST — the 8125
+    /// family included. The r8169 driver uses [`WolPmeReg::Config2PmeSignal`];
+    /// moving the 8125 drivers over is their change to make.
     Config2,
+    /// `Config2` bit 5 (`PME_SIGNAL`, "8168c and later") — Linux's PME
+    /// register for VER_34, VER_37 and VER_39..LAST.
+    Config2PmeSignal,
     /// No PME register is programmed for this class (Linux's
     /// default arm); WoL still programs `Config3`/`Config5`.
     None,
@@ -436,8 +445,11 @@ pub const CONFIG5_MWF: u8 = 1 << 5;
 pub const CONFIG5_BWF: u8 = 1 << 6;
 /// `Config5` LanWake enable bit.
 pub const CONFIG5_LANWAKE: u8 = 1 << 1;
-/// `Config1` PME enable / `Config2` PME signal bit (both bit 0).
+/// `Config1` PME enable (`PMEnable`, bit 0) — also the bit the
+/// [`WolPmeReg::Config2`] (8125-family) arm sets in `Config2`.
 pub const CONFIG_PME_BIT: u8 = 1 << 0;
+/// `Config2` `PME_SIGNAL` (bit 5, r8169_main.c:291).
+pub const CONFIG2_PME_SIGNAL: u8 = 1 << 5;
 
 /// The magic-packet step `apply_wol` could not perform on the plain
 /// MMIO map, returned so the caller performs it on the right window
@@ -516,18 +528,19 @@ pub unsafe fn apply_wol<R: RegFile>(
     // SAFETY: as above.
     unsafe { regs.write8(REG_CONFIG5, c5) };
 
-    let (reg, do_pme) = match pme {
-        WolPmeReg::Config1 => (REG_CONFIG1, true),
-        WolPmeReg::Config2 => (REG_CONFIG2, true),
-        WolPmeReg::None => (REG_CONFIG1, false),
+    let (reg, bit, do_pme) = match pme {
+        WolPmeReg::Config1 => (REG_CONFIG1, CONFIG_PME_BIT, true),
+        WolPmeReg::Config2 => (REG_CONFIG2, CONFIG_PME_BIT, true),
+        WolPmeReg::Config2PmeSignal => (REG_CONFIG2, CONFIG2_PME_SIGNAL, true),
+        WolPmeReg::None => (REG_CONFIG1, 0, false),
     };
     if do_pme {
         // SAFETY: as above.
         let mut v = unsafe { regs.read8(reg) };
         if opts.0 != 0 {
-            v |= CONFIG_PME_BIT;
+            v |= bit;
         } else {
-            v &= !CONFIG_PME_BIT;
+            v &= !bit;
         }
         // SAFETY: as above.
         unsafe { regs.write8(reg, v) };

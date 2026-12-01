@@ -1,5 +1,12 @@
-//! Realtek RTL8168-family suspend / resume register plans (issue
+//! Realtek RTL8125-family suspend / resume register plans (issue
 //! #793).
+//!
+//! The r8169 (8168) driver no longer uses these plans: its suspend /
+//! resume / shutdown are Linux's `rtl8169_down` / `rtl8169_resume` →
+//! `rtl8169_up` / `rtl_shutdown` (full cleanup, WoL arming, DASH
+//! driver-stop, and a complete reprogram on resume), built from
+//! `crate::rtl8168::mac`. The legacy 16-bit [`IMR_LEGACY`] port stays
+//! for the fixtures below.
 //!
 //! The register conversation every chip's `suspend` / `resume` runs,
 //! factored over a minimal bank so fixtures drive the exact program

@@ -137,11 +137,7 @@ const TCR_MXDMA_UNLIMITED: u32 = 0b111 << 8;
 const TCR_IFG_STD: u32 = 0b11 << 24;
 
 // ISR / IMR bits we actually wire.
-const INT_ROK: u16 = 1 << 0;
-const INT_TOK: u16 = 1 << 2;
 const INT_LINKCHG: u16 = 1 << 5;
-const INT_RDU: u16 = 1 << 4;
-const INT_TDU: u16 = 1 << 7;
 
 // PHYStatus bits (same layout as the 8125 family: Linux `enum
 // rtl_register_content` — bit 7 TBI_Enable, bit 6 TxFlowCtrl,
@@ -772,9 +768,28 @@ impl RtlNic {
             mac::set_d3_pll_down(&mut regs, ver, !self.dash_enabled);
             // Probe tail: rtl8168_driver_start (r8169_main.c:5810).
             mac::driver_start(&mut regs, ver, self.dash_type, self.dash_enabled);
-            // rtl8169_up: rtl8168_driver_start again.
-            mac::driver_start(&mut regs, ver, self.dash_type, self.dash_enabled);
         }
+        // rtl_open: request_irq. Before the reset so rtl_hw_start
+        // programs the interrupt mask.
+        if let Err(e) = self.alloc_irq() {
+            log_line(format_args!(
+                "  r8169: MSI-X unavailable ({:?}); polling",
+                e
+            ));
+        }
+        self.up_path().await
+    }
+
+    /// `rtl8169_up` (r8169_main.c:5022): `rtl8168_driver_start`, bus
+    /// master on, PHY power-up + table + soft reset, `rtl_reset_work`,
+    /// `phy_start`. Shared by open and resume.
+    async fn up_path(&self) -> Result<(), NicError> {
+        let ver = self.ver();
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2; the datapath is down.
+        unsafe {
+            crate::rtl8168::mac::driver_start(&mut regs, ver, self.dash_type, self.dash_enabled)
+        };
         // rtl8169_up: pci_set_master — only now, after the reset.
         if let Some((cap, device)) = &self.bus {
             narf_bus::pci::set_command(
@@ -812,14 +827,6 @@ impl RtlNic {
             if let Err(e) = unsafe { crate::rtl8168::gphy::soft_reset(&mut regs) }.await {
                 log_line(format_args!("  r8169: PHY soft reset failed: {:?}", e));
             }
-        }
-        // rtl_open: request_irq. Done before the reset so rtl_hw_start
-        // programs the interrupt mask.
-        if let Err(e) = self.alloc_irq() {
-            log_line(format_args!(
-                "  r8169: MSI-X unavailable ({:?}); polling",
-                e
-            ));
         }
         self.reset_work().await?;
         // phy_start: autoneg with phylib's advertisement.
@@ -1379,15 +1386,7 @@ impl RtlNic {
         if !opts.is_valid() {
             return Err(NicError::UnsupportedOffload);
         }
-        let magic = match self.mac_version {
-            Some(34) => crate::features::WolMagic::Eri0dc,
-            _ => crate::features::WolMagic::Config3Bit,
-        };
-        let pme = match self.mac_version {
-            Some(2..=6) => crate::features::WolPmeReg::Config1,
-            Some(34) | Some(37) | Some(39..) => crate::features::WolPmeReg::Config2,
-            _ => crate::features::WolPmeReg::None,
-        };
+        let (magic, pme) = wol_regs_for(self.ver());
         // SAFETY: bring_up owns the BAR; `set_wol_opts` is called
         // only on the live controller, whose MMIO is exclusively
         // owned by this instance.
@@ -1424,6 +1423,11 @@ impl RtlNic {
             };
             self.mmio.write8(REG_9346CR, EEM_NORMAL);
             *self.wol_opts.lock() = opts;
+            // Without DASH the D3 PLL may power down only when no wake
+            // source needs it (`rtl_set_d3_pll_down(tp, !wolopts)`).
+            if !self.dash_enabled {
+                crate::rtl8168::mac::set_d3_pll_down(&mut regs, self.ver(), opts.0 == 0);
+            }
             Ok(pending)
         }
     }
@@ -1573,62 +1577,108 @@ impl RtlNic {
         up
     }
 
-    /// Suspend the device for system suspend (issue #793): mask
-    /// interrupts, acknowledge pending causes, stop the TX/RX DMA
-    /// engines via the shared `pm` plan, and publish link down. A
-    /// second suspend is a no-op success. The PHY stays powered
-    /// (its autoneg advertisement persists), and the descriptor
-    /// rings persist — only the CR EN bits gate DMA.
+    /// System suspend (Linux `rtl8169_suspend` → `rtl8169_net_suspend`
+    /// → `rtl8169_down`, r8169_main.c:4997-5205). A second suspend is a
+    /// no-op success.
     pub fn suspend(&self) -> Result<(), NicError> {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        crate::pm::suspend_plan(&crate::pm::MmioBank::new(&self.mmio), crate::pm::IMR_LEGACY);
+        if self.is_up() {
+            run_sync(self.down());
+        }
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
         Ok(())
     }
 
-    /// Resume a suspended device (issue #793): re-kick the PHY so
-    /// the link re-negotiates after the DMA stop, restore the DMA
-    /// engines + interrupt mask via the shared `pm` plan, and
-    /// republish link from live PHYStatus. Resuming a running
-    /// device is a no-op success. The PHY re-kick is best-effort:
-    /// a failed MDIO read leaves the advertisement as it was, and
-    /// the link still comes back on its own.
+    /// System resume (Linux `rtl8169_resume`, r8169_main.c:5207):
+    /// `rtl_init_rxcfg` ("Some chip versions may truncate packets
+    /// without this initialization"), `rtl_rar_set`, `__rtl8169_set_wol`
+    /// with the saved options, then the whole `rtl8169_up` — after
+    /// D3cold/S3 the chip is at reset defaults, so nothing is assumed to
+    /// have survived. Resuming a running device is a no-op success.
     pub fn resume(&self) -> Result<(), NicError> {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
-        // VER_40+ PHYs are reached only through the OCP window, as in
-        // Linux (rtl_writephy); older chips keep the PHYAR path.
-        if self.ver() >= 40 {
-            let mut regs = crate::features::MmioRegs(&self.mmio);
-            // SAFETY: this controller owns BAR2.
-            unsafe {
-                use crate::rtl8168::gphy;
-                if let Ok(bmcr) = gphy::read(&mut regs, gphy::MII_BMCR) {
-                    if let Some(word) = crate::phy_access::bmcr_restart_value(bmcr) {
-                        let _ = gphy::write(&mut regs, gphy::MII_BMCR, word);
-                    }
+        let ver = self.ver();
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2.
+        unsafe {
+            crate::rtl8168::mac::init_rxcfg(&mut regs, ver);
+            crate::rtl8168::mac::rar_set(&mut regs, ver, self.mac());
+        }
+        let _ = self.set_wol_opts(self.wol_opts());
+        self.suspended.store(false, Ordering::Release);
+        let r = run_sync(self.up_path());
+        crate::publish::publish_link(self.ifname(), r8169_link_sample(self.phy_status()));
+        r
+    }
+
+    /// `rtl8169_down` (r8169_main.c:4997): stop the datapath, clear bus
+    /// mastering, `rtl8169_cleanup`, `rtl_disable_exit_l1`,
+    /// `rtl_prepare_power_down` (with WoL armed: keep accepting
+    /// broadcast/multicast/my-phys and open the RXDV gate,
+    /// `rtl_wol_enable_rx`), and tell the OOB firmware the driver
+    /// stopped unless WoL needs it (`rtl8168_driver_stop`).
+    ///
+    /// LINUX-GAP: `phy_speed_down` (renegotiating the slowest speed
+    /// for WoL) and the tally-counter dump are not done.
+    pub async fn down(&self) {
+        let ver = self.ver();
+        self.up.store(false, Ordering::Release);
+        if let Some((cap, device)) = &self.bus {
+            let _ = narf_bus::pci::clear_command(cap, device, narf_bus::pci::cmd::BUS_MASTER);
+        }
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        let wol = self.wol_opts().0 != 0;
+        // SAFETY: this controller owns BAR2; `up` is down.
+        unsafe {
+            crate::rtl8168::mac::pci_commit(&regs);
+            let _ = crate::rtl8168::mac::cleanup(&mut regs, ver);
+            crate::rtl8168::mac::disable_exit_l1(&mut regs, ver);
+            if wol {
+                use crate::rtl8168::mac;
+                if ver >= 25 {
+                    mac::mod32(
+                        &mut regs,
+                        mac::RX_CONFIG,
+                        0,
+                        mac::ACCEPT_BROADCAST | mac::ACCEPT_MULTICAST | mac::ACCEPT_MY_PHYS,
+                    );
                 }
-            }
-        } else {
-            let phy = crate::phy_access::PhyAccess::new(&self.mmio);
-            if let Ok(bmcr) = phy.phyar_read(crate::phy_access::MII_BMCR_REG) {
-                if let Some(word) = crate::phy_access::bmcr_restart_value(bmcr) {
-                    let _ = phy.phyar_write(crate::phy_access::MII_BMCR_REG, word);
+                if ver >= 40 {
+                    mac::disable_rxdvgate(&mut regs);
                 }
             }
         }
-        crate::pm::resume_plan(
-            &crate::pm::MmioBank::new(&self.mmio),
-            crate::pm::IMR_LEGACY,
-            (INT_ROK | INT_TOK | INT_LINKCHG | INT_RDU | INT_TDU) as u32,
-            self.irq_vector().is_some(),
-        );
-        self.suspended.store(false, Ordering::Release);
-        crate::publish::publish_link(self.ifname(), r8169_link_sample(self.phy_status()));
-        Ok(())
+        if self.dash_type != crate::rtl8168::mac::DashType::None && !wol {
+            // SAFETY: as above.
+            unsafe {
+                crate::rtl8168::mac::driver_stop(
+                    &mut regs,
+                    ver,
+                    self.dash_type,
+                    self.dash_enabled,
+                    crate::rtl8168::mac::STOP_CMAC_POLL,
+                )
+            }
+            .await;
+        }
+    }
+
+    /// `rtl_shutdown` (r8169_main.c:5256): `rtl8169_net_suspend`, then
+    /// restore the permanent MAC address.
+    ///
+    /// LINUX-GAP: `pci_prepare_to_sleep` on power-off is not done (the
+    /// bus layer owns PCI power states).
+    pub fn shutdown(&self) {
+        if self.is_up() {
+            run_sync(self.down());
+        }
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2.
+        unsafe { crate::rtl8168::mac::rar_set(&mut regs, self.ver(), *self.perm_mac.lock()) };
     }
 }
 
@@ -1766,6 +1816,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // hand-over can take seconds), so they run as a task; the netdev
     // is published once the controller is up, as Linux registers it
     // at the end of probe.
+    // `.shutdown = rtl_shutdown`: quiesce the chip and restore the
+    // permanent MAC before reboot / power-off (idempotent by name).
+    narf_power::system::register_shutdown_hook("r8169", shutdown_all);
     narf_scheduler::spawn(async move {
         match dev.open().await {
             Ok(()) => publish_controller(&dev, index),
@@ -1834,6 +1887,46 @@ fn publish_controller(dev: &Arc<RtlNic>, index: usize) {
     let halves = dev.pump_halves.lock().take();
     if let Some((rx_prod, tx_cons)) = halves {
         spawn_pumps(dev.clone(), rx_prod, tx_cons);
+    }
+}
+
+/// Where `__rtl8169_set_wol` (r8169_main.c:1717-1760) programs the
+/// magic-packet and PME bits for an 8168 MAC version: ERI 0x0dc
+/// MagicPacket_v2 on every evl-up part (VER_34..=52 except 39),
+/// Config3.MagicPacket otherwise; Config1.PMEnable on VER_02..06,
+/// Config2.PME_SIGNAL (bit 5) on VER_34, VER_37 and VER_39..LAST, none
+/// otherwise.
+fn wol_regs_for(ver: u32) -> (crate::features::WolMagic, crate::features::WolPmeReg) {
+    let magic = if crate::rtl8168::mac::is_8168evl_up(ver) {
+        crate::features::WolMagic::Eri0dc
+    } else {
+        crate::features::WolMagic::Config3Bit
+    };
+    let pme = match ver {
+        2..=6 => crate::features::WolPmeReg::Config1,
+        34 | 37 | 39.. => crate::features::WolPmeReg::Config2PmeSignal,
+        _ => crate::features::WolPmeReg::None,
+    };
+    (magic, pme)
+}
+
+/// Drive a chip future to completion from a synchronous PM / shutdown
+/// callback: the halting bridge (`block_on`, idles between interrupts)
+/// outside an executor poll, the spinning one inside (AGENTS.md bridge
+/// rules: `block_on` must never run inside a poll).
+fn run_sync<F: core::future::Future>(fut: F) -> F::Output {
+    if narf_scheduler::current_task_id() == narf_scheduler::TaskId::NONE {
+        narf_scheduler::block_on(fut)
+    } else {
+        narf_scheduler::block_on_spin(fut)
+    }
+}
+
+/// `rtl_shutdown` for every bound controller (reboot / power-off hook).
+fn shutdown_all() {
+    let all: alloc::vec::Vec<Arc<RtlNic>> = CONTROLLERS.lock().clone();
+    for c in all {
+        c.shutdown();
     }
 }
 
@@ -2743,6 +2836,108 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_tx_many_in_flight);
+
+    fn smoke_r8169_wol_registers_by_version() -> TestResult {
+        use crate::features::{WolMagic, WolPmeReg};
+        // VER_51 is evl-up: ERI 0x0dc magic, Config2.PME_SIGNAL (the old
+        // table gave it Config3.MagicPacket + Config2 bit 0 — the
+        // VER_34-only ERI rule and a wrong bit, r8169_main.c:1720, 1752).
+        if super::wol_regs_for(51) != (WolMagic::Eri0dc, WolPmeReg::Config2PmeSignal) {
+            return TestResult::Fail("VER_51 WoL registers are not Linux's");
+        }
+        if super::wol_regs_for(34) != (WolMagic::Eri0dc, WolPmeReg::Config2PmeSignal)
+            || super::wol_regs_for(39) != (WolMagic::Config3Bit, WolPmeReg::Config2PmeSignal)
+            || super::wol_regs_for(37) != (WolMagic::Eri0dc, WolPmeReg::Config2PmeSignal)
+            || super::wol_regs_for(25) != (WolMagic::Config3Bit, WolPmeReg::None)
+            || super::wol_regs_for(4) != (WolMagic::Config3Bit, WolPmeReg::Config1)
+        {
+            return TestResult::Fail("8168 WoL register table mismatch");
+        }
+        // PME_SIGNAL is Config2 bit 5 and only bit 5 moves.
+        let mut regs = crate::features::RegLog::new();
+        // SAFETY: RegLog fixture.
+        unsafe {
+            use crate::features::RegFile as _;
+            regs.write8(crate::features::REG_CONFIG2, 0x81);
+            let _ = crate::features::apply_wol(
+                &mut regs,
+                crate::features::WolOpts::MAGIC,
+                WolMagic::Eri0dc,
+                WolPmeReg::Config2PmeSignal,
+            );
+        }
+        match regs.last_write_to(crate::features::REG_CONFIG2) {
+            Some(w) if w.value == 0xa1 => {}
+            _ => return TestResult::Fail("PME_SIGNAL did not set Config2 bit 5 alone"),
+        }
+        let mut off = crate::features::RegLog::new();
+        // SAFETY: RegLog fixture.
+        unsafe {
+            use crate::features::RegFile as _;
+            off.write8(crate::features::REG_CONFIG2, 0xa1);
+            let _ = crate::features::apply_wol(
+                &mut off,
+                crate::features::WolOpts::NONE,
+                WolMagic::Eri0dc,
+                WolPmeReg::Config2PmeSignal,
+            );
+        }
+        match off.last_write_to(crate::features::REG_CONFIG2) {
+            Some(w) if w.value == 0x81 => {}
+            _ => return TestResult::Fail("PME_SIGNAL was not cleared with no wake source"),
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_wol_registers_by_version);
+
+    fn smoke_r8169_suspend_resume_reprograms() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let d = &fixture.device;
+        // A posted frame and an RX ring the chip owns.
+        if d.transmit(&[0u8; 60], &TxMeta::plain()).is_err() {
+            return TestResult::Fail("r8169 fixture post failed");
+        }
+        // Suspend = rtl8169_down: the datapath stops and the chip is
+        // reset (cleanup); TX/RX are refused while suspended.
+        if d.suspend().is_err() || d.is_up() {
+            return TestResult::Fail("r8169 suspend did not take the device down");
+        }
+        if d.transmit(&[0u8; 60], &TxMeta::plain()) != Err(super::NicError::Suspended) {
+            return TestResult::Fail("r8169 accepted TX while suspended");
+        }
+        // Simulate D3cold: the ring bases and RxConfig are lost.
+        // SAFETY: fixture-owned fake MMIO.
+        unsafe {
+            d.mmio.write32(super::REG_TNPDS, 0);
+            d.mmio.write32(super::REG_RDSAR, 0);
+            d.mmio.write32(super::REG_RCR, 0);
+        }
+        // Resume = rtl_init_rxcfg + rtl_rar_set + rtl8169_up: everything
+        // is programmed again and the datapath comes back.
+        if d.resume().is_err() || !d.is_up() || d.tx_in_flight() != 0 {
+            return TestResult::Fail("r8169 resume did not bring the device back up");
+        }
+        // SAFETY: as above.
+        let (tx, rx, rcr) = unsafe {
+            (
+                d.mmio.read32(super::REG_TNPDS) as u64,
+                d.mmio.read32(super::REG_RDSAR) as u64,
+                d.mmio.read32(super::REG_RCR),
+            )
+        };
+        if tx != d.tx_ring.dma_addr().raw() & 0xffff_ffff
+            || rx != d.rx_ring.dma_addr().raw() & 0xffff_ffff
+        {
+            return TestResult::Fail("r8169 resume did not reprogram the ring bases");
+        }
+        // rtl_hw_start's RxConfig: rtl_init_rxcfg default arm
+        // (RX128_INT_EN | RX_DMA_BURST, version unknown here) + accept bits.
+        if rcr != 0x0000_8700 | 0x0e {
+            return TestResult::Fail("r8169 resume did not reprogram RxConfig");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_suspend_resume_reprograms);
 
     fn smoke_r8169_open_policy_constants() -> TestResult {
         // rtl_set_irq_mask (r8169_main.c:5314): RxOK | RxErr | TxOK |
