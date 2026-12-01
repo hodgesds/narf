@@ -410,6 +410,34 @@ pub fn unregister_xdp_device(iface: &str) {
     });
 }
 
+/// `unregister_netdevice_many_notify` → `dev_xdp_uninstall(dev)` for every
+/// device, also one without an `ndo_bpf` driver (its generic slot): the
+/// interface keeps no XDP state past its unregistration. A namespace move
+/// raises `NETDEV_UNREGISTER` too but keeps the device (and, as
+/// `__dev_change_net_namespace`, its programs): only a device that is gone
+/// is uninstalled. Registered with the first attach.
+fn xdp_netdevice_event(event: u32, info: &crate::netdev_notifier::NetdevNotifierInfo<'_>) -> i32 {
+    if event == crate::netdev_notifier::NETDEV_UNREGISTER
+        && crate::iface::lookup(&info.dev.name).is_none()
+        && DEVS.lock().iter().any(|d| d.iface == info.dev.name)
+    {
+        unregister_xdp_device(&info.dev.name);
+    }
+    crate::netdev_notifier::NOTIFY_DONE
+}
+
+static XDP_NB: crate::netdev_notifier::NotifierBlock = crate::netdev_notifier::NotifierBlock {
+    notifier_call: xdp_netdevice_event,
+    priority: 0,
+};
+static XDP_NB_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+fn ensure_uninstall_notifier() {
+    if !XDP_NB_REGISTERED.swap(true, Ordering::AcqRel) {
+        let _ = crate::netdev_notifier::register_netdevice_notifier(&XDP_NB);
+    }
+}
+
 fn info(prog: &Arc<dyn XdpProgram>, flags: u32) -> XdpProgInfo {
     XdpProgInfo {
         prog: prog.clone(),
@@ -530,6 +558,7 @@ fn dev_xdp_install(
 /// install (`-EOPNOTSUPP` without a driver for DRV / HW, `-EEXIST` while the
 /// other of SKB / DRV holds a program, the driver's errno).
 fn dev_xdp_attach_locked(iface: &str, req: XdpAttachReq) -> Result<(), ClassifyError> {
+    ensure_uninstall_notifier();
     let flags = req.flags;
     let num_modes = (flags & XDP_FLAGS_MODES).count_ones();
     // Either link or prog attachment, never both.

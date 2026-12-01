@@ -458,7 +458,10 @@ the config is stored), `QUEUE_GET` for each running device's queues
 (`netif_queue_set_napi`, the `XSK` nest for a zero-copy socket), and
 `QSTATS_GET` / `PAGE_POOL_GET` / `PAGE_POOL_STATS_GET` for drivers without
 `netdev_stat_ops` or page pools; `BIND_RX` / `BIND_TX` / `QUEUE_CREATE`
-check their attributes and device, then refuse (`-EOPNOTSUPP`).
+check their attributes and device, then refuse (`-EOPNOTSUPP`). Every
+interface's XDP state is cleared at its unregistration (`dev_xdp_uninstall`
+from the `NETDEV_UNREGISTER` notifier), with or without an `ndo_bpf`
+driver.
 
 **`xdp_buff` (`bypass::xdp_buff`).** `XdpBuff { hard, data, data_end, frags }`
 is `struct xdp_buff` over the driver's buffer (`hard.len()` = `frame_sz`, the
