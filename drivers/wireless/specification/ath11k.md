@@ -111,9 +111,11 @@ the previous reason was EE_RDDM. An RDDM-capable controller does not
 reset on the earlier SYS_ERROR indication: it waits for the RDDM event,
 including a second interrupt that races the PM-state transition. SYS_ERROR
 itself is only logged by `status_cb`, as ath11k does; without an RDDM image
-(its allocation failed) the MHI core's `mhi_pm_sys_error_transition` would
-reset and re-boot the device, which NARF does not port and replaces with an
-ath11k reset request (`FwNotice::Reset(SysError)`, LINUX-GAP). Before
+(its allocation failed) the MHI core's `mhi_pm_sys_error_transition`
+calls back, moves to SYS_ERR_PROCESS (so a further SYS_ERR interrupt cannot
+re-enter SYS_ERR_DETECT) and then resets and re-boots the device; NARF runs
+the first two steps and replaces the rest with one ath11k reset request
+(`FwNotice::Reset(SysError)`, LINUX-GAP). Before
 the reset, `MhiController::collect_rddm` waits for `BHIE_RXVECSTATUS`,
 copies the device-written segments into `RddmSnapshot`, then moves it to
 the physical radio's `FirmwareCrashDump` retrieval slot before recovery;

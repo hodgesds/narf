@@ -1689,15 +1689,29 @@ impl<B: MhiBus> MhiController<B> {
             }
             return;
         }
-        // mhi_pm_sys_error_transition's first step (pm.c:613).
+        // mhi_pm_sys_error_transition's first steps (pm.c:597-627): "We must
+        // notify MHI control driver so it can clean up first", then
+        // SYS_ERR_DETECT -> SYS_ERR_PROCESS, or "Failed to transition" and
+        // nothing more. While SYS_ERR_PROCESS holds, a further SYS_ERR
+        // interrupt cannot re-enter SYS_ERR_DETECT (dev_state_transitions),
+        // so one SYS_ERR episode makes one recovery request.
         self.status_cb(MhiNotify::SysError);
-        // LINUX-GAP: `mhi_pm_sys_error_transition`'s own MHI RESET + device
-        // re-boot is not ported. NARF asks for the same outcome through
-        // ath11k's reset path instead (power cycle + QMI rerun, the request
-        // the runtime takes as `FwNotice::Reset(SysError)`). Reached only
-        // without an RDDM image (its allocation failed); WCN6855 normally has
-        // one and recovers through EE_RDDM above. Once per SYS_ERR_DETECT
-        // entry: the PM transition table refuses a second one.
+        let from = self.pm_state;
+        if self.tryset_pm_state(pm::SYS_ERR_PROCESS) != pm::SYS_ERR_PROCESS {
+            mlog!(
+                self,
+                "mhi: failed to transition from PM state: {} to: {}",
+                pm::name(from),
+                pm::name(pm::SYS_ERR_PROCESS)
+            );
+            return;
+        }
+        // LINUX-GAP: the rest of `mhi_pm_sys_error_transition` — its own MHI
+        // RESET and device re-boot — is not ported. NARF asks for the same
+        // outcome through ath11k's reset path instead (power cycle + QMI
+        // rerun, the request the runtime takes as `FwNotice::Reset(SysError)`).
+        // Reached only without an RDDM image (its allocation failed); WCN6855
+        // normally has one and recovers through EE_RDDM above.
         self.reset_request.get_or_insert(MhiNotify::SysError);
         let st = self.read_reg(0, MHISTATUS);
         mlog!(

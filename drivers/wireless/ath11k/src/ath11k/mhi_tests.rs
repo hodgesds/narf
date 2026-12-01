@@ -2524,7 +2524,12 @@ fn smoke_mhi_sys_error_without_rddm_image() -> TestResult {
     h.__drop_rddm_image_for_test();
     raise_intvec(&h, syserr, MhiEe::AMSS);
     h.service();
-    check!(h.pm_state == pm::SYS_ERR_DETECT, "SYS_ERR_DETECT");
+    // mhi_pm_sys_error_transition (pm.c:597-627): MHI_CB_SYS_ERROR first,
+    // then SYS_ERR_DETECT -> SYS_ERR_PROCESS.
+    check!(
+        h.pm_state == pm::SYS_ERR_PROCESS,
+        "the SYS_ERR transition moves to SYS_ERR_PROCESS"
+    );
     check!(
         h.bus.d.borrow().notes.contains(&MhiNotify::SysError)
             && h.bus.logged("firmware crashed: MHI_CB_SYS_ERROR"),
@@ -2537,11 +2542,25 @@ fn smoke_mhi_sys_error_without_rddm_image() -> TestResult {
         h.take_reset_request() == Some(MhiNotify::SysError),
         "no-RDDM SYS_ERR asks for the MHI-core recovery stand-in"
     );
+    // A second SYS_ERR interrupt while that is processed: the intvec's
+    // SYS_ERR_DETECT is refused from SYS_ERR_PROCESS (dev_state_transitions),
+    // so neither a second callback nor a second recovery.
     raise_intvec(&h, syserr, MhiEe::AMSS);
     h.service();
     check!(
         h.take_reset_request().is_none(),
-        "one recovery per SYS_ERR_DETECT entry"
+        "one recovery per SYS_ERR episode"
+    );
+    check!(
+        h.bus
+            .d
+            .borrow()
+            .notes
+            .iter()
+            .filter(|&&n| n == MhiNotify::SysError)
+            .count()
+            == 1,
+        "one MHI_CB_SYS_ERROR per SYS_ERR episode"
     );
     // The intvec with the EE already RDDM but no RDDM image: nothing.
     let mut h = match booted() {
