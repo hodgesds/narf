@@ -249,8 +249,9 @@ fn run_rx_handler(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
         return true;
     }
     let meta = skb.meta;
+    let queue = skb.queue;
     let frame = skb.frame.to_mut();
-    match crate::iface::run_rx_handler(dev, frame, &meta) {
+    match crate::iface::run_rx_handler(dev, frame, &meta, queue) {
         crate::iface::RxHandlerResult::Consumed => false,
         crate::iface::RxHandlerResult::Pass(Some((start, end))) if start <= end => {
             let end = end.min(frame.len());

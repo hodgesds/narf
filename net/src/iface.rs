@@ -4024,8 +4024,10 @@ pub enum RxHandlerResult {
 }
 
 /// `rx_handler_func_t`: sees every frame the device receives, after the
-/// packet taps (`__netif_receive_skb_core`).
-pub type NetdevRxHandler = fn(&NetIfaceSnapshot, &mut [u8], &crate::RxMeta) -> RxHandlerResult;
+/// packet taps (`__netif_receive_skb_core`), with the skb's metadata and
+/// recorded RX queue (`skb_get_rx_queue`, `None` when not recorded).
+pub type NetdevRxHandler =
+    fn(&NetIfaceSnapshot, &mut [u8], &crate::RxMeta, Option<u16>) -> RxHandlerResult;
 
 static RX_HANDLERS: IrqSafeSpinLock<Vec<(String, NetdevRxHandler)>> =
     IrqSafeSpinLock::new(Vec::new());
@@ -4072,9 +4074,10 @@ pub(crate) fn run_rx_handler(
     dev: &NetIfaceSnapshot,
     frame: &mut [u8],
     meta: &crate::RxMeta,
+    queue: Option<u16>,
 ) -> RxHandlerResult {
     match netdev_rx_handler(&dev.name) {
-        Some(handler) => handler(dev, frame, meta),
+        Some(handler) => handler(dev, frame, meta, queue),
         None => RxHandlerResult::Pass(None),
     }
 }

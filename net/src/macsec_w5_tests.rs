@@ -2,9 +2,10 @@
 //! paths ported in wave 5 (group `net/macsec`). Expected values follow
 //! `drivers/net/macsec.c`: `macsec_check_offload` (`NETIF_F_HW_MACSEC`),
 //! `macsec_fix_features` / `MACSEC_FEATURES`, `macsec_update_offload`'s
-//! VLAN filter hand-over and `macsec_vlan_rx_add_vid` /
-//! `macsec_vlan_rx_kill_vid`.
-use super::dev::{self, LinkData, MacsecDev, NewLink};
+//! VLAN filter hand-over, `macsec_vlan_rx_add_vid` /
+//! `macsec_vlan_rx_kill_vid`, `macsec_finalize_skb` (`CHECKSUM_NONE`) and
+//! `gro_cells_receive`.
+use super::dev::{self, LinkData, MacsecDev, NewLink, PnAttr, SaRequest};
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -271,3 +272,96 @@ fn smoke_macsec_vlan_filter_handover() -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/macsec", smoke_macsec_vlan_filter_handover);
+
+static PROBE: IrqSafeSpinLock<Vec<(Option<u16>, crate::RxMeta, usize)>> =
+    IrqSafeSpinLock::new(Vec::new());
+fn probe(
+    _: &crate::iface::NetIfaceSnapshot,
+    frame: &mut [u8],
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+) -> crate::iface::RxHandlerResult {
+    PROBE.lock().push((queue, *meta, frame.len()));
+    crate::iface::RxHandlerResult::Consumed
+}
+
+/// A decrypted frame reaches the MACsec device through `gro_cells_receive`
+/// with the skb fields Linux keeps: the RX queue and hash stay, the
+/// checksum state is reset (`macsec_finalize_skb`: `CHECKSUM_NONE`); the
+/// device has GRO on (`gro_cells_init`, `NETIF_F_GRO`).
+fn smoke_macsec_rx_keeps_queue_resets_csum() -> TestResult {
+    let lower = Lower::new(0x5E53, [2, 0x5e, 5, 0, 0, 4], CTAG_FILTER, CTAG_FILTER);
+    let r = (|| {
+        let sci = make_sci([2, 0x5e, 5, 0, 0, 4], 1);
+        let d = newlink(
+            &lower,
+            LinkData {
+                sci: Some(sci),
+                inc_sci: Some(true),
+                encoding_sa: Some(0),
+                ..LinkData::default()
+            },
+        )
+        .map_err(|_| "newlink")?;
+        let r = (|| {
+            if !crate::iface::lookup(&d.name).is_some_and(|s| s.software_gro) {
+                return Err("MACsec device without GRO");
+            }
+            let key = [0x33u8; 16];
+            let sa = |pn| SaRequest {
+                pn: Some(PnAttr { pn, len: 4 }),
+                active: Some(true),
+                key: Some(&key),
+                key_id: Some([1; MACSEC_KEYID_LEN]),
+                ssci: None,
+                salt: None,
+            };
+            dev::macsec_add_txsa(&d, 0, sa(1)).map_err(|_| "txsa")?;
+            dev::macsec_add_rxsc(&d, sci, None).map_err(|_| "rxsc")?;
+            dev::macsec_add_rxsa(&d, sci, 0, sa(1)).map_err(|_| "rxsa")?;
+            dev::dev_change_up(&d, true).map_err(|_| "open")?;
+            let mut plain = alloc::vec![0xffu8; 6];
+            plain.extend_from_slice(&[2, 0x5e, 5, 0, 0, 9]);
+            plain.extend_from_slice(&0x88b5u16.to_be_bytes());
+            plain.extend_from_slice(&[0x5a; 60]);
+            let protected = dev::macsec_encrypt(&d, &plain).map_err(|_| "encrypt")?;
+            crate::iface::netdev_rx_handler_register(&d.name, probe).map_err(|_| "probe")?;
+            PROBE.lock().clear();
+            let meta = crate::RxMeta {
+                csum_l4: true,
+                csum_level: Some(0),
+                rx_hash: 77,
+                rx_hash_type: crate::RxHashType::L4,
+                ..crate::RxMeta::default()
+            };
+            let snap = crate::iface::lookup(&lower.name).ok_or("lower")?;
+            crate::rx_core::netif_receive_skb_core(
+                Some(&snap),
+                Some(&snap.name),
+                0,
+                &protected,
+                &meta,
+                Some(3),
+            );
+            crate::iface::netdev_rx_handler_unregister(&d.name);
+            let seen = PROBE.lock().clone();
+            match seen.as_slice() {
+                [(Some(3), m, len)]
+                    if *len == plain.len()
+                        && m.rx_hash == 77
+                        && m.rx_hash_type == crate::RxHashType::L4
+                        && !m.csum_unnecessary() =>
+                {
+                    Ok(())
+                }
+                [] => Err("decrypted frame not delivered on the MACsec device"),
+                _ => Err("queue / hash / checksum state differ"),
+            }
+        })();
+        dev::macsec_dellink(&d);
+        r
+    })();
+    drop(lower);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/macsec", smoke_macsec_rx_keeps_queue_resets_csum);

@@ -21,12 +21,11 @@
 //!   the inline continuations.
 //! * The lower device's `rx_handler` is [`crate::iface::netdev_rx_handler_register`];
 //!   a frame "delivered on the MACsec port" is received again on the
-//!   MACsec device ([`crate::iface::on_rx_frame_from`], Linux
-//!   `RX_HANDLER_ANOTHER` / `__netif_rx` / `gro_cells_receive`).
+//!   MACsec device with its skb fields and RX queue: a decrypted one
+//!   through the device's GRO (`gro_cells_receive`), a clone or a frame
+//!   an offload decrypted without GRO (`__netif_rx`, `RX_HANDLER_ANOTHER`).
 //! * Linux-only pieces with no NARF counterpart: `netdev_upper_dev_link`,
-//!   the VLAN filter hand-over of `macsec_update_offload`
-//!   (`vlan_{get,drop}_rx_*_filter_info`), the TSO limit inheritance, the
-//!   `METADATA_MACSEC` dst (no driver here sets `rx_uses_md_dst`), the PHY
+//!   the `METADATA_MACSEC` dst (no driver here sets `rx_uses_md_dst`), the PHY
 //!   offload (`phydev->macsec_ops`; `offload phy` is -EOPNOTSUPP as for a
 //!   PHY without ops) and the cross-namespace checks (devices live in the
 //!   initial namespace).
@@ -537,6 +536,9 @@ fn newlink_locked(
     let name = crate::iface::register_with_context(pattern, mac, token, macsec_xmit);
     let ifindex = crate::iface::ifindex_of(&name).ok_or(ENOMEM)?;
     crate::iface::set_sw_netstats(&name, true);
+    // `gro_cells_init`, and `register_netdevice`'s `NETIF_F_SOFT_FEATURES`
+    // (`NETIF_F_GRO`), which `macsec_fix_features` keeps.
+    crate::iface::set_software_gro(&name, true);
     crate::iface::set_mtu(&name, mtu);
     secy.netdev = name.clone();
     secy.ifindex = ifindex;
@@ -2321,22 +2323,68 @@ fn macsec_frame_sci(frame: &[u8], sci_present: bool, secys: &[Arc<MacsecDev>]) -
     }
 }
 
-/// `gro_cells_receive` / `__netif_rx` on the MACsec device: dropped while
-/// the device is down.
-fn deliver_on(dev: &MacsecDev, frame: &mut [u8]) -> bool {
-    let up = crate::iface::lookup_ifindex(dev.ifindex).is_some_and(|d| d.link_up);
-    if !up || !dev.running() {
+/// How a frame reaches the MACsec device's own receive path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Deliver {
+    /// `gro_cells_receive`: a decrypted frame, through the device's GRO.
+    GroCells,
+    /// `__netif_rx` of a clone (the backlog, no GRO), or
+    /// `RX_HANDLER_ANOTHER` (another round of the receive core).
+    NetifRx,
+}
+
+/// Deliver `frame` on the MACsec device `dev` with the skb fields it keeps
+/// (`meta`: hash, timestamp, checksum state; `queue`:
+/// `skb_record_rx_queue`). Dropped while the device is down
+/// (`gro_cells_receive`'s `IFF_UP`, `enqueue_to_backlog`'s
+/// `netif_running`). [`Deliver::GroCells`] runs the device's GRO unless
+/// it is off (`netif_elide_gro`); the cell's NAPI completes (flushing
+/// what it held) at the end of the lower device's poll, which the lower
+/// driver's `gro_flush` is when it polls with GRO, and right away when it
+/// does not.
+fn deliver_on(
+    dev: &MacsecDev,
+    frame: &mut [u8],
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+    how: Deliver,
+) -> bool {
+    let Some(mut ndev) = crate::iface::lookup_ifindex(dev.ifindex) else {
+        return false;
+    };
+    if !ndev.link_up || !dev.running() {
         return false;
     }
-    crate::iface::on_rx_frame_from(&dev.name, frame);
+    let gro = how == Deliver::GroCells && ndev.software_gro;
+    if !gro {
+        ndev.software_gro = false;
+    }
+    let name = ndev.name.clone();
+    crate::tcp_stack::rx_handler_meta(Some(&ndev), &name, frame, meta, queue, false);
+    if gro && !crate::iface::lookup_ifindex(dev.real_ifindex).is_some_and(|r| r.software_gro) {
+        crate::tcp_stack::gro_flush();
+    }
     true
+}
+
+/// The skb fields of a frame `macsec_finalize_skb` leaves: the checksum
+/// state is reset (`CHECKSUM_NONE`), the hash and timestamp stay. A tag
+/// the lower device stripped belonged to the protected frame.
+fn decrypted_meta(meta: &crate::RxMeta) -> crate::RxMeta {
+    crate::RxMeta {
+        timestamp_ns: meta.timestamp_ns,
+        rx_hash: meta.rx_hash,
+        rx_hash_type: meta.rx_hash_type,
+        ..crate::RxMeta::default()
+    }
 }
 
 /// The lower device's `rx_handler`: `macsec_handle_frame`.
 pub(crate) fn macsec_handle_frame(
     real: &crate::iface::NetIfaceSnapshot,
     frame: &mut [u8],
-    _meta: &crate::RxMeta,
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
 ) -> crate::iface::RxHandlerResult {
     use crate::iface::RxHandlerResult::{Consumed, Pass};
     if frame.len() < ETH_HLEN {
@@ -2344,7 +2392,7 @@ pub(crate) fn macsec_handle_frame(
     }
     let secys = secys_on(&real.name);
     if u16::from_be_bytes([frame[12], frame[13]]) != ETH_P_MACSEC {
-        return handle_not_macsec(&secys, frame);
+        return handle_not_macsec(&secys, frame, meta, queue);
     }
     let payload = frame.len() - ETH_HLEN;
     let pulled_sci = payload >= macsec_extra_len(true);
@@ -2374,7 +2422,7 @@ pub(crate) fn macsec_handle_frame(
         }
     }
     let Some((dev, rx_sc, secy)) = found else {
-        return nosci(&secys, frame, has_sci);
+        return nosci(&secys, frame, has_sci, meta, queue);
     };
     let rxsc_stats = &rx_sc.stats;
     if !macsec_validate_skb(frame, secy.icv_len, secy.xpn) {
@@ -2427,7 +2475,7 @@ pub(crate) fn macsec_handle_frame(
     let (start, end) = finalize(frame, usize::from(secy.icv_len), macsec_extra_len(has_sci));
     let inner = &mut frame[start..end];
     let len = inner.len();
-    if deliver_on(&dev, inner) {
+    if deliver_on(&dev, inner, &decrypted_meta(meta), queue, Deliver::GroCells) {
         crate::iface::dev_sw_netstats_rx_add(&dev.name, len);
     } else {
         crate::iface::note_rx_drop(&dev.name, 1);
@@ -2442,6 +2490,8 @@ fn nosci(
     secys: &[Arc<MacsecDev>],
     frame: &mut [u8],
     has_sci: bool,
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
 ) -> crate::iface::RxHandlerResult {
     use crate::iface::RxHandlerResult::{Consumed, Pass};
     let cbit = frame[ETH_HLEN] & MACSEC_TCI_C != 0;
@@ -2461,7 +2511,7 @@ fn nosci(
             continue;
         }
         let mut copy = frame[window.0..window.1].to_vec();
-        if deliver_on(d, &mut copy) {
+        if deliver_on(d, &mut copy, meta, queue, Deliver::NetifRx) {
             add64(&d.stats.in_pkts_unknown_sci, 1);
         } else {
             crate::iface::note_rx_drop(&d.name, 1);
@@ -2474,7 +2524,12 @@ fn nosci(
 /// offloaded, running SecY takes frames for its address (and multicast,
 /// and everything when promiscuous); a non-strict software SecY gets a
 /// copy.
-fn handle_not_macsec(secys: &[Arc<MacsecDev>], frame: &mut [u8]) -> crate::iface::RxHandlerResult {
+fn handle_not_macsec(
+    secys: &[Arc<MacsecDev>],
+    frame: &mut [u8],
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+) -> crate::iface::RxHandlerResult {
     use crate::iface::RxHandlerResult::{Consumed, Pass};
     let mut dst = [0u8; 6];
     dst.copy_from_slice(&frame[..ETH_ALEN]);
@@ -2491,12 +2546,12 @@ fn handle_not_macsec(secys: &[Arc<MacsecDev>], frame: &mut [u8]) -> crate::iface
             let promisc = crate::iface::lookup_ifindex(d.ifindex).is_some_and(|s| s.promisc);
             if dst == mac || (dst[0] & 1 == 0 && promisc) {
                 // RX_HANDLER_ANOTHER on the MACsec device.
-                let _ = deliver_on(d, frame);
+                let _ = deliver_on(d, frame, meta, queue, Deliver::NetifRx);
                 return Consumed;
             }
             if dst[0] & 1 != 0 {
                 let mut copy = frame.to_vec();
-                let _ = deliver_on(d, &mut copy);
+                let _ = deliver_on(d, &mut copy, meta, queue, Deliver::NetifRx);
             }
             continue;
         }
@@ -2506,7 +2561,7 @@ fn handle_not_macsec(secys: &[Arc<MacsecDev>], frame: &mut [u8]) -> crate::iface
             continue;
         }
         let mut copy = frame.to_vec();
-        if deliver_on(d, &mut copy) {
+        if deliver_on(d, &mut copy, meta, queue, Deliver::NetifRx) {
             add64(&d.stats.in_pkts_untagged, 1);
         }
     }

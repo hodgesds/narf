@@ -262,7 +262,8 @@ fn kat_case(k: &Kat, cookie: u64) -> core::result::Result<(), &'static str> {
         }
         // Receive the frame on the lower device.
         let mut frame = want.clone();
-        let r = dev::macsec_handle_frame(&lower.snap(), &mut frame, &crate::RxMeta::default());
+        let r =
+            dev::macsec_handle_frame(&lower.snap(), &mut frame, &crate::RxMeta::default(), None);
         if r != crate::iface::RxHandlerResult::Consumed {
             return Err("protected frame not consumed");
         }
@@ -344,7 +345,7 @@ fn rx_validation(lower: &Lower, dev: &Arc<MacsecDev>) -> core::result::Result<()
     }
     let rx = |f: &[u8]| {
         let mut f = f.to_vec();
-        dev::macsec_handle_frame(&lower.snap(), &mut f, &crate::RxMeta::default())
+        dev::macsec_handle_frame(&lower.snap(), &mut f, &crate::RxMeta::default(), None)
     };
     // PN 109 first (next PN 110, lowest 106), then 104 (late: dropped
     // before decryption), then 106 (in the window: OK).
