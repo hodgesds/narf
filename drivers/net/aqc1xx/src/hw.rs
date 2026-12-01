@@ -301,23 +301,26 @@ pub const IFF_UNICAST_FLT: u32 = 1 << 13;
 pub const ETH_HLEN: u32 = 14;
 pub const ETH_FCS_LEN: u32 = 4;
 
-/// Netdev feature bits the caps tables name (`linux/netdev_features.h`
-/// names; the bit values are NARF-local — only their identity matters).
+/// Netdev feature bits the caps tables name, at their Linux
+/// `NETIF_F_*_BIT` positions (`linux/netdev_features.h`) — the numbering
+/// `narf_net::iface::set_hw_features` and the ethtool feature strings
+/// use, so the driver's feature words cross the framework unchanged.
 pub mod netif_f {
     pub const SG: u64 = 1 << 0;
-    pub const HW_CSUM: u64 = 1 << 1;
-    pub const RXCSUM: u64 = 1 << 2;
-    pub const RXHASH: u64 = 1 << 3;
-    pub const TSO: u64 = 1 << 4;
-    pub const TSO6: u64 = 1 << 5;
-    pub const LRO: u64 = 1 << 6;
-    pub const NTUPLE: u64 = 1 << 7;
-    pub const HW_VLAN_CTAG_FILTER: u64 = 1 << 8;
-    pub const HW_VLAN_CTAG_RX: u64 = 1 << 9;
-    pub const HW_VLAN_CTAG_TX: u64 = 1 << 10;
-    pub const GSO_UDP_L4: u64 = 1 << 11;
-    pub const GSO_PARTIAL: u64 = 1 << 12;
-    pub const HW_TC: u64 = 1 << 13;
+    pub const HW_CSUM: u64 = 1 << 3;
+    pub const HW_VLAN_CTAG_TX: u64 = 1 << 7;
+    pub const HW_VLAN_CTAG_RX: u64 = 1 << 8;
+    pub const HW_VLAN_CTAG_FILTER: u64 = 1 << 9;
+    pub const GRO: u64 = 1 << 14;
+    pub const LRO: u64 = 1 << 15;
+    pub const TSO: u64 = 1 << 16;
+    pub const TSO6: u64 = 1 << 20;
+    pub const GSO_PARTIAL: u64 = 1 << 28;
+    pub const GSO_UDP_L4: u64 = 1 << 33;
+    pub const NTUPLE: u64 = 1 << 38;
+    pub const RXHASH: u64 = 1 << 39;
+    pub const RXCSUM: u64 = 1 << 40;
+    pub const HW_TC: u64 = 1 << 49;
 }
 
 // ── aq_hw.h types ───────────────────────────────────────────────────
