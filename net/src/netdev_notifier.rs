@@ -15,14 +15,18 @@
 //!
 //! | event | raised by |
 //! |---|---|
-//! | `NETDEV_REGISTER` | a new registration (`register_netdevice`) |
+//! | `NETDEV_REGISTER` | a new registration (`register_netdevice`); a namespace move, in the new namespace (`__dev_change_net_namespace`) |
 //! | `NETDEV_GOING_DOWN`, `NETDEV_DOWN` | an `IFF_UP` → down transition (`__dev_close_many`), and an up device's unregistration |
+//! | `NETDEV_PRE_UP` | before a down device's `ndo_open` (`__dev_open`); can veto |
 //! | `NETDEV_UP` | a down → `IFF_UP` transition (`__dev_open`) |
-//! | `NETDEV_UNREGISTER` | `unregister` (`unregister_netdevice_many_notify`) |
+//! | `NETDEV_UNREGISTER` | `unregister` (`unregister_netdevice_many_notify`); a namespace move, in the old namespace |
 //! | `NETDEV_CHANGE` | a carrier change while up (`linkwatch_do_dev` → `netif_state_change`) |
-//! | `NETDEV_CHANGEMTU` | an MTU change (`netif_set_mtu_ext`), with the old MTU |
+//! | `NETDEV_PRECHANGEMTU` | before an MTU change (`netif_set_mtu_ext`); can veto |
+//! | `NETDEV_CHANGEMTU` | an MTU change (`netif_set_mtu_ext`), with the old MTU; an errno puts the old MTU back |
+//! | `NETDEV_PRE_CHANGEADDR` | before a MAC set, with the new address (`netif_pre_changeaddr_notify`); can veto |
 //! | `NETDEV_CHANGEADDR` | a MAC change (`netif_set_mac_address`) |
 //! | `NETDEV_FEAT_CHANGE` | an active-feature change (`netdev_features_change` from ethtool SFEATURES / FEATURES_SET and `netdev_update_features`) |
+//! | `NETDEV_PRECHANGEUPPER`, `NETDEV_CHANGEUPPER` | an upper-device link or unlink ([`crate::netdev_adj`]), with [`NetdevNotifierInfo::upper`] |
 //!
 //! The in-tree listeners NARF had before the chain (`raw_sock`'s
 //! `packet_notifier`, the 8021q VID-0 hook) keep their fixed place in
@@ -35,10 +39,11 @@
 //! listener sees a consistent device list (Linux has no boot-phase
 //! exemption here: the registry exists before any notifier).
 //!
-//! Return values of `NETDEV_REGISTER` / the `PRE_*` events cannot veto in
-//! NARF: registration and the admin paths have no failure return for a
-//! notifier, so their result is only used for the registration rollback
-//! of [`register_netdevice_notifier`].
+//! `NETDEV_PRE_UP` vetoes an open ([`crate::iface::try_set_link_state`],
+//! `AdminHandle::set_link`), `NETDEV_PRECHANGEMTU` an MTU change and
+//! `NETDEV_PRE_CHANGEADDR` a MAC change ([`crate::iface::try_set_mtu`] /
+//! [`crate::iface::try_set_mac`], `AdminHandle::set_mtu` / `set_mac`): a
+//! notifier's errno is the caller's and nothing changes.
 
 use crate::iface::NetIfaceSnapshot;
 use alloc::vec::Vec;
@@ -159,14 +164,33 @@ pub const fn notifier_to_errno(ret: i32) -> i32 {
     }
 }
 
-/// Linux `struct netdev_notifier_info` (+ the `_info_ext` MTU): the
-/// device as it was when the event was raised.
+/// Linux `struct netdev_notifier_info` (+ the `_info_ext` MTU and the
+/// `_changeupper_info` of `NETDEV_PRECHANGEUPPER` / `NETDEV_CHANGEUPPER`):
+/// the device as it was when the event was raised.
 #[derive(Clone, Copy, Debug)]
 pub struct NetdevNotifierInfo<'a> {
     pub dev: &'a NetIfaceSnapshot,
     /// `NETDEV_CHANGEMTU`: the MTU before the change
     /// (`call_netdevice_notifiers_mtu`'s `info.ext.mtu`).
     pub old_mtu: Option<u32>,
+    /// `NETDEV_PRECHANGEUPPER` / `NETDEV_CHANGEUPPER`: the upper device and
+    /// the kind of link change (`netdev_notifier_info_to_changeupper_info`).
+    pub upper: Option<&'a crate::netdev_adj::ChangeUpperInfo>,
+    /// `NETDEV_PRE_CHANGEADDR`: the address being set
+    /// (`netdev_notifier_pre_changeaddr_info.dev_addr`).
+    pub new_addr: Option<[u8; 6]>,
+}
+
+impl<'a> NetdevNotifierInfo<'a> {
+    /// The plain `struct netdev_notifier_info` for `dev`.
+    pub const fn new(dev: &'a NetIfaceSnapshot) -> Self {
+        Self {
+            dev,
+            old_mtu: None,
+            upper: None,
+            new_addr: None,
+        }
+    }
 }
 
 /// Linux `struct notifier_block`: `notifier_call(event, info)` returns a
@@ -215,7 +239,7 @@ fn chain_unregister(ns: Option<u64>, nb: &'static NotifierBlock) -> Result<(), i
 
 /// Linux `call_netdevice_notifier`: one block, one event.
 fn call_one(nb: &NotifierBlock, event: u32, dev: &NetIfaceSnapshot) -> i32 {
-    (nb.notifier_call)(event, &NetdevNotifierInfo { dev, old_mtu: None })
+    (nb.notifier_call)(event, &NetdevNotifierInfo::new(dev))
 }
 
 /// Linux `call_netdevice_register_notifiers`: `NETDEV_REGISTER`, then
@@ -350,7 +374,7 @@ pub fn call_netdevice_notifiers_info(event: u32, info: &NetdevNotifierInfo<'_>) 
 
 /// Linux `call_netdevice_notifiers(val, dev)`.
 pub fn call_netdevice_notifiers(event: u32, dev: &NetIfaceSnapshot) -> i32 {
-    call_netdevice_notifiers_info(event, &NetdevNotifierInfo { dev, old_mtu: None })
+    call_netdevice_notifiers_info(event, &NetdevNotifierInfo::new(dev))
 }
 
 /// Linux `call_netdevice_notifiers_mtu(val, dev, old_mtu)`.
@@ -358,8 +382,8 @@ pub fn call_netdevice_notifiers_mtu(event: u32, dev: &NetIfaceSnapshot, old_mtu:
     call_netdevice_notifiers_info(
         event,
         &NetdevNotifierInfo {
-            dev,
             old_mtu: Some(old_mtu),
+            ..NetdevNotifierInfo::new(dev)
         },
     )
 }
@@ -473,14 +497,17 @@ mod tests {
             {
                 return Err("IFF_UP -> down not GOING_DOWN then DOWN by priority");
             }
+            // `__dev_open`: NETDEV_PRE_UP before `ndo_open`, NETDEV_UP after.
             crate::iface::set_link_state(&dev, true);
             if take()
                 != [
+                    ev('b', NETDEV_PRE_UP, &dev, None),
+                    ev('a', NETDEV_PRE_UP, &dev, None),
                     ev('b', NETDEV_UP, &dev, None),
                     ev('a', NETDEV_UP, &dev, None),
                 ]
             {
-                return Err("down -> IFF_UP not NETDEV_UP");
+                return Err("down -> IFF_UP not NETDEV_PRE_UP then NETDEV_UP");
             }
             // NOTIFY_STOP ends the walk.
             if call_netdevice_notifiers_by_name(STOP_EVENT, &dev) != NOTIFY_STOP
@@ -505,11 +532,24 @@ mod tests {
             let old_mtu = crate::iface::lookup(&dev).map(|d| d.mtu).ok_or("lookup")?;
             crate::iface::set_mtu(&dev, old_mtu - 100);
             crate::iface::set_mtu(&dev, old_mtu - 100);
-            if take() != [ev('a', NETDEV_CHANGEMTU, &dev, Some(old_mtu))] {
+            // `netif_set_mtu_ext`: NETDEV_PRECHANGEMTU, then NETDEV_CHANGEMTU.
+            if take()
+                != [
+                    ev('a', NETDEV_PRECHANGEMTU, &dev, None),
+                    ev('a', NETDEV_CHANGEMTU, &dev, Some(old_mtu)),
+                ]
+            {
                 return Err("NETDEV_CHANGEMTU wrong");
             }
             crate::iface::set_mac(&dev, [2, 0x4e, 0x42, 0, 0, 2]);
-            if take() != [ev('a', NETDEV_CHANGEADDR, &dev, None)] {
+            // `netif_set_mac_address`: NETDEV_PRE_CHANGEADDR, then
+            // NETDEV_CHANGEADDR.
+            if take()
+                != [
+                    ev('a', NETDEV_PRE_CHANGEADDR, &dev, None),
+                    ev('a', NETDEV_CHANGEADDR, &dev, None),
+                ]
+            {
                 return Err("NETDEV_CHANGEADDR missing");
             }
             // A carrier change while up is NETDEV_CHANGE, once.
@@ -593,4 +633,320 @@ mod tests {
         "net/netdev-notifier",
         smoke_netdev_notifier_chain_follows_linux
     );
+
+    /// Events of `nbopen*` devices: notifier events, and `OPEN` / `STOP` for
+    /// the driver's fallible hook, in order.
+    static OPEN_LOG: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+    static OPEN_FAIL: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+    static PRE_UP_VETO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    const OPEN: u32 = 1000;
+    const STOP: u32 = 1001;
+    fn ndo(name: &str, up: bool) -> core::result::Result<(), i32> {
+        if name.starts_with("nbopen") {
+            OPEN_LOG.lock().push(if up { OPEN } else { STOP });
+        }
+        match OPEN_FAIL.load(core::sync::atomic::Ordering::Relaxed) {
+            e if up && e != 0 => Err(e),
+            _ => Ok(()),
+        }
+    }
+    fn open_events(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
+        if !info.dev.name.starts_with("nbopen")
+            || !matches!(
+                event,
+                NETDEV_PRE_UP | NETDEV_UP | NETDEV_GOING_DOWN | NETDEV_DOWN
+            )
+        {
+            return NOTIFY_DONE;
+        }
+        OPEN_LOG.lock().push(event);
+        if event == NETDEV_PRE_UP && PRE_UP_VETO.load(core::sync::atomic::Ordering::Relaxed) {
+            return notifier_from_errno(-1);
+        }
+        NOTIFY_DONE
+    }
+    static OPEN_NB: NotifierBlock = NotifierBlock {
+        notifier_call: open_events,
+        priority: 0,
+    };
+    /// A device that `netif_device_present` reports detached.
+    #[derive(Debug)]
+    struct Absent;
+    impl crate::iface::DeviceControl for Absent {
+        fn configure(&self, _: &crate::iface::DeviceConfig) -> core::result::Result<(), i32> {
+            Ok(())
+        }
+        fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
+            Some(self)
+        }
+    }
+    impl crate::nic::NicControl for Absent {
+        fn device_present(&self) -> bool {
+            false
+        }
+    }
+
+    /// Linux `__dev_open` / `netif_open` / `__dev_close_many` on the admin
+    /// path: `netif_device_present` (-ENODEV) before NETDEV_PRE_UP, a
+    /// PRE_UP veto, a failing `ndo_open` returned to the caller with
+    /// `IFF_UP` left clear and no NETDEV_UP, nothing for a device already
+    /// up, and NETDEV_GOING_DOWN / `ndo_stop` / NETDEV_DOWN on close.
+    fn smoke_netdev_open_is_fallible_and_vetoable() -> TestResult {
+        use crate::AdminError::DeviceError;
+        use core::sync::atomic::Ordering::Relaxed;
+        let dev = crate::iface::register("nbopen%d", [2, 0x4e, 0x42, 0, 1, 1], send);
+        let result = (|| {
+            crate::iface::set_ndo_open_stop(&dev, ndo);
+            register_netdevice_notifier(&OPEN_NB).map_err(|_| "register")?;
+            let take = || core::mem::take(&mut *OPEN_LOG.lock());
+            let up = || crate::iface::lookup(&dev).is_some_and(|d| d.link_up);
+            take();
+            OPEN_FAIL.store(5, Relaxed);
+            if crate::iface::try_set_link_state(&dev, true) != Err(5)
+                || up()
+                || take() != [NETDEV_PRE_UP, OPEN]
+            {
+                return Err("failing ndo_open not returned, or IFF_UP set");
+            }
+            let admin = crate::stack::kernel_admin(&dev).ok_or("admin")?;
+            if admin.set_link(true) != Err(DeviceError(5)) || up() {
+                return Err("admin open did not return the driver's errno");
+            }
+            take();
+            OPEN_FAIL.store(0, Relaxed);
+            if admin.set_link(true).is_err() || !up() || take() != [NETDEV_PRE_UP, OPEN, NETDEV_UP]
+            {
+                return Err("open not PRE_UP, ndo_open, UP");
+            }
+            if admin.set_link(true).is_err() || !take().is_empty() {
+                return Err("opening an up device did something");
+            }
+            if admin.set_link(false).is_err()
+                || up()
+                || take() != [NETDEV_GOING_DOWN, STOP, NETDEV_DOWN]
+            {
+                return Err("close not GOING_DOWN, ndo_stop, DOWN");
+            }
+            PRE_UP_VETO.store(true, Relaxed);
+            let vetoed = admin.set_link(true);
+            PRE_UP_VETO.store(false, Relaxed);
+            if vetoed != Err(DeviceError(1)) || up() || take() != [NETDEV_PRE_UP] {
+                return Err("a NETDEV_PRE_UP veto did not stop the open");
+            }
+            crate::iface::set_device_control(&dev, alloc::sync::Arc::new(Absent));
+            if admin.set_link(true) != Err(DeviceError(19)) || up() || !take().is_empty() {
+                return Err("a detached device's open not -ENODEV before PRE_UP");
+            }
+            Ok(())
+        })();
+        let _ = unregister_netdevice_notifier(&OPEN_NB);
+        OPEN_FAIL.store(0, core::sync::atomic::Ordering::Relaxed);
+        crate::iface::unregister(&dev);
+        OPEN_LOG.lock().clear();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "net/netdev-notifier",
+        smoke_netdev_open_is_fallible_and_vetoable
+    );
+
+    /// `(event, mtu or old MTU, address)` of `nbmtu*` devices.
+    type MtuSeen = (u32, u32, [u8; 6]);
+    static MTU_LOG: IrqSafeSpinLock<Vec<MtuSeen>> = IrqSafeSpinLock::new(Vec::new());
+    /// The event (and, for CHANGEMTU, the new MTU) `mtu_veto` refuses.
+    static MTU_VETO: IrqSafeSpinLock<Option<(u32, u32)>> = IrqSafeSpinLock::new(None);
+    fn mtu_events(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
+        if !info.dev.name.starts_with("nbmtu")
+            || !matches!(
+                event,
+                NETDEV_PRECHANGEMTU | NETDEV_CHANGEMTU | NETDEV_PRE_CHANGEADDR | NETDEV_CHANGEADDR
+            )
+        {
+            return NOTIFY_DONE;
+        }
+        let value = info.old_mtu.unwrap_or(info.dev.mtu);
+        MTU_LOG
+            .lock()
+            .push((event, value, info.new_addr.unwrap_or(info.dev.mac)));
+        let veto = *MTU_VETO.lock();
+        match veto {
+            Some((e, mtu)) if e == event && (mtu == 0 || mtu == info.dev.mtu) => {
+                notifier_from_errno(-16)
+            }
+            _ => NOTIFY_DONE,
+        }
+    }
+    static MTU_NB: NotifierBlock = NotifierBlock {
+        notifier_call: mtu_events,
+        priority: 0,
+    };
+
+    /// Linux `netif_set_mtu_ext` / `netif_set_mac_address` veto events, on
+    /// the kernel path and the admin path: NETDEV_PRECHANGEMTU refuses
+    /// before anything changes; a NETDEV_CHANGEMTU errno puts the old MTU
+    /// back and notifies again with the refused one as the old MTU;
+    /// NETDEV_PRE_CHANGEADDR carries the new address and refuses; an
+    /// unchanged MTU raises nothing; a detached device is -ENODEV.
+    fn smoke_netdev_mtu_and_address_vetoes() -> TestResult {
+        let mac = [2, 0x4e, 0x42, 0, 2, 1];
+        let new_mac = [2, 0x4e, 0x42, 0, 2, 2];
+        let dev = crate::iface::register("nbmtu%d", mac, send);
+        let result = (|| {
+            register_netdevice_notifier(&MTU_NB).map_err(|_| "register")?;
+            let take = || core::mem::take(&mut *MTU_LOG.lock());
+            let snap = || crate::iface::lookup(&dev).ok_or("lookup");
+            take();
+            *MTU_VETO.lock() = Some((NETDEV_PRECHANGEMTU, 0));
+            if crate::iface::try_set_mtu(&dev, 1400) != Err(16)
+                || snap()?.mtu != 1500
+                || take() != [(NETDEV_PRECHANGEMTU, 1500, mac)]
+            {
+                return Err("NETDEV_PRECHANGEMTU veto not honoured");
+            }
+            // CHANGEMTU refuses 1400: back to 1500, notified again.
+            *MTU_VETO.lock() = Some((NETDEV_CHANGEMTU, 1400));
+            if crate::iface::try_set_mtu(&dev, 1400) != Err(16)
+                || snap()?.mtu != 1500
+                || take()
+                    != [
+                        (NETDEV_PRECHANGEMTU, 1500, mac),
+                        (NETDEV_CHANGEMTU, 1500, mac),
+                        (NETDEV_CHANGEMTU, 1400, mac),
+                    ]
+            {
+                return Err("a NETDEV_CHANGEMTU errno did not roll the MTU back");
+            }
+            // The same on the admin path (a registry-only device).
+            let admin = crate::stack::kernel_admin(&dev).ok_or("admin")?;
+            if admin.set_mtu(1400) != Err(crate::AdminError::DeviceError(16))
+                || snap()?.mtu != 1500
+                || take().len() != 3
+            {
+                return Err("admin MTU change not rolled back on a CHANGEMTU errno");
+            }
+            *MTU_VETO.lock() = None;
+            if admin.set_mtu(1500).is_err() || !take().is_empty() {
+                return Err("an unchanged MTU raised events");
+            }
+            *MTU_VETO.lock() = Some((NETDEV_PRE_CHANGEADDR, 0));
+            if crate::iface::try_set_mac(&dev, new_mac) != Err(16)
+                || admin.set_mac(new_mac) != Err(crate::AdminError::DeviceError(16))
+                || snap()?.mac != mac
+                || take()
+                    != [
+                        (NETDEV_PRE_CHANGEADDR, 1500, new_mac),
+                        (NETDEV_PRE_CHANGEADDR, 1500, new_mac),
+                    ]
+            {
+                return Err("NETDEV_PRE_CHANGEADDR veto or its address wrong");
+            }
+            *MTU_VETO.lock() = None;
+            if admin.set_mac(new_mac).is_err()
+                || snap()?.mac != new_mac
+                || take()
+                    != [
+                        (NETDEV_PRE_CHANGEADDR, 1500, new_mac),
+                        (NETDEV_CHANGEADDR, 1500, new_mac),
+                    ]
+            {
+                return Err("MAC change not PRE_CHANGEADDR then CHANGEADDR");
+            }
+            crate::iface::set_device_control(&dev, alloc::sync::Arc::new(Absent));
+            if crate::iface::try_set_mtu(&dev, 1400) != Err(19)
+                || crate::iface::try_set_mac(&dev, mac) != Err(19)
+                || !take().is_empty()
+            {
+                return Err("a detached device's MTU / MAC change not -ENODEV");
+            }
+            Ok(())
+        })();
+        let _ = unregister_netdevice_notifier(&MTU_NB);
+        *MTU_VETO.lock() = None;
+        crate::iface::unregister(&dev);
+        MTU_LOG.lock().clear();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("net/netdev-notifier", smoke_netdev_mtu_and_address_vetoes);
+
+    /// `(event, namespace)` of `nbns*` devices.
+    static NS_LOG: IrqSafeSpinLock<Vec<(u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
+    fn ns_events(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
+        if info.dev.name.starts_with("nbns") {
+            NS_LOG.lock().push((event, info.dev.net_ns_id));
+        }
+        NOTIFY_DONE
+    }
+    static NS_NB: NotifierBlock = NotifierBlock {
+        notifier_call: ns_events,
+        priority: 0,
+    };
+
+    /// Linux `__dev_change_net_namespace` on `AdminHandle::move_to_net_ns`:
+    /// an up device is closed first (GOING_DOWN, DOWN), NETDEV_UNREGISTER is
+    /// raised in the old namespace and NETDEV_REGISTER in the new one, the
+    /// address lists are flushed and the device arrives down; the same
+    /// namespace does nothing; `lo` cannot move (-EINVAL).
+    fn smoke_netdev_namespace_move_events() -> TestResult {
+        const NS: u64 = 0x5e75;
+        let dev = crate::iface::register("nbns%d", [2, 0x4e, 0x42, 0, 3, 1], send);
+        let result = (|| {
+            register_netdevice_notifier(&NS_NB).map_err(|_| "register")?;
+            let admin = crate::stack::kernel_admin(&dev).ok_or("admin")?;
+            let ifindex = crate::iface::ifindex_of(&dev).ok_or("ifindex")?;
+            crate::iface::set_link_state(&dev, true);
+            crate::iface::dev_hw_addr_add(0, ifindex, [0x33, 0x33, 0, 0, 0, 1], false)
+                .map_err(|_| "mc add")?;
+            NS_LOG.lock().clear();
+            admin.move_to_net_ns(NS).map_err(|_| "move")?;
+            let seen = core::mem::take(&mut *NS_LOG.lock());
+            if seen
+                != [
+                    (NETDEV_GOING_DOWN, 0),
+                    (NETDEV_DOWN, 0),
+                    (NETDEV_UNREGISTER, 0),
+                    (NETDEV_REGISTER, NS),
+                ]
+            {
+                return Err("move not close, UNREGISTER (old ns), REGISTER (new ns)");
+            }
+            let moved = crate::iface::lookup(&dev).ok_or("lookup")?;
+            if moved.net_ns_id != NS
+                || moved.link_up
+                || !crate::iface::dev_hw_addrs(NS, ifindex).is_empty()
+            {
+                return Err("moved device still up or kept its address lists");
+            }
+            if admin.move_to_net_ns(NS).is_err() || !NS_LOG.lock().is_empty() {
+                return Err("a move to the same namespace did something");
+            }
+            admin.move_to_net_ns(0).map_err(|_| "move back")?;
+            if core::mem::take(&mut *NS_LOG.lock())
+                != [(NETDEV_UNREGISTER, NS), (NETDEV_REGISTER, 0)]
+            {
+                return Err("a down device's move not UNREGISTER then REGISTER");
+            }
+            if crate::stack::kernel_admin("lo")
+                .ok_or("lo admin")?
+                .move_to_net_ns(NS)
+                != Err(crate::AdminError::DeviceError(22))
+            {
+                return Err("lo moved (netns_immutable)");
+            }
+            Ok(())
+        })();
+        let _ = unregister_netdevice_notifier(&NS_NB);
+        crate::iface::unregister(&dev);
+        NS_LOG.lock().clear();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("net/netdev-notifier", smoke_netdev_namespace_move_events);
 }
