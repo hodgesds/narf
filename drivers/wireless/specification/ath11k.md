@@ -904,6 +904,9 @@ timeout)` (HTT PEER_MAP / UNMAP), `peer_setup` / `peer_cleanup`,
 Michael direction for a hardware-decrypted, fragmented pairwise TKIP MPDU),
 `send_eth(frame)` / `recv_eapol(timeout)` (EAPOL as 802.3,
 `ETH_P_PAE`, with whether the MPDU was decrypted),
+`take_mic_failures()` (the DP's Michael MIC failures for this vdev as
+`(transmitter, group)`; consumed only for an in-kernel supplicant
+association, else left for nl80211 `MICHAEL_MIC_FAILURE`),
 `send_eapol(frame, no_encrypt)` (the in-kernel supplicant's EAPOL over the
 control port, `IEEE80211_TX_INTFL_DONT_ENCRYPT` decided at enqueue: set
 while no PTK is installed, as wpa_supplicant's `wpa_ether_send`, so 4/4 of
@@ -1173,6 +1176,18 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   `step::EAPOL_GTK` detail `0x101..0x106` / `0x200` / `0x300` and
   deauthenticates with reason 1 (`wpa_sm_deauthenticate`,
   `LinkLoss::Supplicant`).
+- Michael MIC failures (`Mac::poll` → `michael_mic_failures`, wpa_supplicant
+  `wpa_supplicant_event_michael_mic_failure` without
+  `CONFIG_DELAYED_MIC_ERROR_REPORT`): each failure the DP reports for an
+  in-kernel supplicant association is sent to the AP as
+  `Supplicant::key_request(error, pairwise)` (Request | Error | Secure |
+  MIC, request counter); a second within 60 s of the last starts TKIP
+  countermeasures: the TXQ is flushed (wpa_supplicant's 10 ms wait for the
+  report), the link is deauthenticated with `WLAN_REASON_MICHAEL_MIC_FAILURE`
+  (step 296 `TKIP_COUNTERMEASURES`, detail 1 pairwise / 2 group), and a TKIP
+  join (pairwise or group) is refused for 60 s (`CONNECT_UNSUPPORTED` detail
+  5, `EBUSY`; wpa_supplicant ignores the BSSID and keeps `countermeasures`
+  for the same 60 s). The state survives the association.
 - RSN selection + 4-way (`mac/sec.rs`, wpa_supplicant
   `wpa_supplicant_ssid_bss_match` / `wpa_supplicant_set_suites` /
   `wpa_gen_wpa_ie_rsn` / `wpa_sm_rx_eapol`):

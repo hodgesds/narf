@@ -151,7 +151,25 @@ pub mod refuse {
     /// ("Management frame protection required but the selected AP does
     /// not enable it").
     pub const PMF: u32 = 4;
+    /// A TKIP join (pairwise or group) while TKIP countermeasures last
+    /// ([`super::TkipCountermeasures`]).
+    pub const TKIP_COUNTERMEASURES: u32 = 5;
 }
+
+/// wpa_supplicant's Michael MIC failure state
+/// (`wpa_supplicant_event_michael_mic_failure`): the time of the last
+/// failure (`last_michael_mic_error`) and the end of the TKIP
+/// countermeasures it started (`countermeasures` +
+/// `wpa_supplicant_stop_countermeasures` 60 s later). IEEE 802.11-2020
+/// §12.5.2.4: two failures within 60 s, then no TKIP for 60 s.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TkipCountermeasures {
+    pub last_failure_ms: Option<u64>,
+    pub until_ms: Option<u64>,
+}
+
+/// `WPA_TKIP_COUNTERMEASURES_INTERVAL` in ms.
+const TKIP_CM_MS: u64 = wpa::TKIP_COUNTERMEASURES_INTERVAL_S * 1000;
 
 /// The RSN Extended Capabilities field of an RSNXE element (the first
 /// octet; `rsnxe[2]`).
@@ -1087,6 +1105,87 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             }
         }
         Ok(())
+    }
+
+    /// A TKIP join while countermeasures last is refused: wpa_supplicant
+    /// puts the BSSID on its ignore list and keeps `countermeasures` set
+    /// for 60 s; NARF refuses any TKIP association (pairwise or group,
+    /// 802.11 §12.5.2.4) until then. `EBUSY` = try again later.
+    pub(super) fn tkip_countermeasures_check(&self, plan: &RsnPlan) -> Result<(), MacError> {
+        let tkip = plan.pairwise == Cipher::Tkip || plan.group == Cipher::Tkip;
+        let now = self.wmi.now_ms();
+        if tkip && self.tkip_cm.until_ms.is_some_and(|t| now < t) {
+            return fail(
+                step::CONNECT_UNSUPPORTED,
+                refuse::TKIP_COUNTERMEASURES,
+                errno::EBUSY,
+                "connect (TKIP countermeasures)",
+            );
+        }
+        Ok(())
+    }
+
+    /// The DP's Michael MIC failures for the in-kernel supplicant's
+    /// association (an external supplicant gets them over nl80211).
+    pub(super) async fn michael_mic_failures(&mut self) {
+        let ours = self
+            .link
+            .as_ref()
+            .is_some_and(|l| l.assoc && l.external.is_none() && l.loss.is_none());
+        if !ours || self.sup.is_none() {
+            return;
+        }
+        for (_, group) in self.dp.take_mic_failures().await {
+            self.michael_mic_failure(!group).await;
+            if self.link.as_ref().is_none_or(|l| l.loss.is_some()) {
+                return;
+            }
+        }
+    }
+
+    /// wpa_supplicant `wpa_supplicant_event_michael_mic_failure` (no
+    /// `CONFIG_DELAYED_MIC_ERROR_REPORT`, off by default): report every
+    /// failure to the AP (`wpa_sm_key_request(sm, 1, pairwise)`, an
+    /// EAPOL-Key Request with the Error bit); a second one within 60 s of
+    /// the last starts countermeasures: the report is let out first
+    /// (wpa_supplicant sleeps 10 ms; NARF flushes the TXQ), then
+    /// `wpa_supplicant_deauthenticate(WLAN_REASON_MICHAEL_MIC_FAILURE)`
+    /// and no TKIP association for 60 s.
+    async fn michael_mic_failure(&mut self, pairwise: bool) {
+        let now = self.wmi.now_ms();
+        let again = self
+            .tkip_cm
+            .last_failure_ms
+            .is_some_and(|t| now < t + TKIP_CM_MS);
+        self.tkip_cm.last_failure_ms = Some(now);
+        let (Some(aa), own) = (self.link.as_ref().map(|l| l.bss.bssid), self.caps.mac_addr) else {
+            return;
+        };
+        if let Some(req) = self
+            .sup
+            .as_mut()
+            .and_then(|s| s.key_request(true, pairwise))
+        {
+            let clear = self.eapol_no_encrypt();
+            let _ = self
+                .dp
+                .send_eapol(&frame::eapol_eth(&aa, &own, &req), clear)
+                .await;
+        }
+        if !again {
+            return;
+        }
+        self.tkip_cm.until_ms = Some(now + TKIP_CM_MS);
+        self.dp.flush_tx().await;
+        if let Some(l) = self.link.as_mut() {
+            if l.loss.is_none() {
+                l.loss = Some(LinkLoss::Supplicant {
+                    reason: wpa::WLAN_REASON_MICHAEL_MIC_FAILURE,
+                    step: step::TKIP_COUNTERMEASURES,
+                    detail: if pairwise { 1 } else { 2 },
+                });
+            }
+        }
     }
 
     /// `wpa_ether_send`'s `!encrypt`: no pairwise key in the firmware yet

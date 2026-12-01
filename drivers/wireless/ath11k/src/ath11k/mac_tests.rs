@@ -395,6 +395,8 @@ pub(super) struct World {
     pub(super) eth_tx: Vec<Vec<u8>>,
     /// `DataPort::send_eapol`'s DONT_ENCRYPT flag, per supplicant frame.
     pub(super) eapol_no_encrypt: Vec<bool>,
+    /// Michael MIC failures for `DataPort::take_mic_failures`.
+    pub(super) mic_failures: Vec<([u8; 6], bool)>,
     pub(super) ap: Ap,
     pub(super) dp_calls: Vec<&'static str>,
     pub(super) authorized: Option<bool>,
@@ -925,6 +927,9 @@ impl DataPort for FakeDp {
     fn send_eth(&self, f: &[u8]) -> impl Future<Output = Result<(), i32>> + Send {
         self.0.lock().on_eth(f);
         core::future::ready(Ok(()))
+    }
+    fn take_mic_failures(&self) -> impl Future<Output = Vec<([u8; 6], bool)>> + Send {
+        core::future::ready(core::mem::take(&mut self.0.lock().mic_failures))
     }
     fn send_eapol(
         &self,

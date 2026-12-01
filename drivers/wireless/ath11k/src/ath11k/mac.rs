@@ -225,6 +225,16 @@ pub trait DataPort {
     ) -> impl Future<Output = ()> + Send {
         core::future::ready(())
     }
+    /// The Michael MIC failures the DP detected on this port's vdev since
+    /// the last call (`ieee80211_rx_h_michael_mic_verify` →
+    /// `mac80211_ev_michael_mic_failure`): `(transmitter, group)`. The
+    /// in-kernel supplicant consumes them for its MIC failure reports and
+    /// TKIP countermeasures; with an external supplicant they are left for
+    /// the nl80211 `MICHAEL_MIC_FAILURE` event. A default empty answer keeps
+    /// pure codec ports independent of the live DP.
+    fn take_mic_failures(&self) -> impl Future<Output = Vec<([u8; 6], bool)>> + Send {
+        core::future::ready(Vec::new())
+    }
     /// Supply or clear the eight-byte receive Michael direction of a
     /// pairwise TKIP key. WCN6855 decrypts TKIP itself, but its fragmented
     /// receive path leaves the one MSDU-level Michael MIC for host
@@ -389,6 +399,12 @@ pub mod step {
     /// TX, 3 old-key DISABLE, 4 new PTK install, 5 GTK, 6 IGTK):
     /// deauthenticated with `WLAN_REASON_UNSPECIFIED`.
     pub const PTK_REKEY: u32 = 277;
+    /// TKIP countermeasures (`wpa_supplicant_event_michael_mic_failure`):
+    /// a second Michael MIC failure within 60 s deauthenticated with
+    /// `WLAN_REASON_MICHAEL_MIC_FAILURE` (detail 1 pairwise, 2 group), or a
+    /// TKIP join was refused while they last (`CONNECT_UNSUPPORTED` detail
+    /// `sec::refuse::TKIP_COUNTERMEASURES`).
+    pub const TKIP_COUNTERMEASURES: u32 = 296;
     /// GTK low-power-offload setup, enable, disable, or firmware status
     /// handling failed (details: 1 enable, 2 status request, 3 disable).
     pub const GTK_REKEY_OFFLOAD: u32 = 279;
@@ -1652,6 +1668,10 @@ pub struct Mac<P: WmiPort, D: DataPort> {
     /// The RSN supplicant of the association after its 4-way handshake
     /// (PTK, replay counter, GTK in use) for the Group Key Handshake.
     sup: Option<Supplicant>,
+    /// wpa_supplicant's Michael MIC failure / TKIP countermeasures state
+    /// (`last_michael_mic_error`, `countermeasures`), kept across
+    /// associations.
+    tkip_cm: sec::TkipCountermeasures,
     /// 802.11w host state (software BIP keys, management PNs, SA Query).
     mfp: MfpState,
     /// Our HE capabilities per band (`ar->mac.iftype[band][STATION]`):
@@ -1929,6 +1949,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             mlme_prev_bssid: None,
             disconnect: None,
             sup: None,
+            tkip_cm: sec::TkipCountermeasures::default(),
             mfp: MfpState::default(),
             own_he,
             own_he_6ghz,
@@ -3884,6 +3905,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             self.scan_abort().await;
         }
         self.rx_eapol().await;
+        self.michael_mic_failures().await;
         let probe_due = self.link.as_ref().is_some_and(|l| {
             l.loss.is_none()
                 && l.assoc
@@ -10328,6 +10350,9 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 )
             }
         };
+        if let Some((plan, _)) = rsn.as_ref() {
+            self.tkip_countermeasures_check(plan)?;
+        }
         if self.scan.state != ScanState::Idle {
             // ieee80211_prep_connection: "Cancel scan to ensure that
             // nothing interferes with connection".

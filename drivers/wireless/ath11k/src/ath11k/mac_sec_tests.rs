@@ -903,3 +903,108 @@ fn smoke_ath11k_sec_eapol_no_encrypt() -> TestResult {
     })
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_sec_eapol_no_encrypt);
+
+/// The last EAPOL-Key frame the station sent, as (Key Information,
+/// replay counter, MIC ok under `kck` with version `ver`).
+fn last_key_frame(w: &Shared, kck: &[u8], ver: u16) -> Option<(u16, u64, bool)> {
+    let g = w.lock();
+    let (_, pdu) = frame::parse_eapol_eth(g.eth_tx.last()?)?;
+    let k = KeyFrame::decode(&pdu[4..], 16)?;
+    let ok = mic(ver, kck, &pdu)[..] == pdu[EAPOL_MIC_OFFSET..EAPOL_MIC_OFFSET + 16];
+    Some((k.key_information, k.replay_counter, ok))
+}
+
+/// wpa_supplicant `wpa_supplicant_event_michael_mic_failure` on a TKIP
+/// group: every failure is reported (EAPOL-Key Request | Error | Secure
+/// | MIC, request counter 0, 1, 2…; Key Type for a pairwise failure); a
+/// failure 60 s after the last is only reported; a second within 60 s
+/// starts countermeasures — the report is flushed out, then a
+/// Deauthentication with `WLAN_REASON_MICHAEL_MIC_FAILURE` (14) — and a
+/// TKIP join is refused (EBUSY) until 60 s have passed, then allowed.
+fn smoke_ath11k_sec_tkip_countermeasures() -> TestResult {
+    run(|| {
+        let ap_rsne = rsne(2, &[2, 4], &[2], 0);
+        let auth = Auth {
+            proto: Proto::Rsn,
+            pairwise: Cipher::Ccmp,
+            group: Cipher::Tkip,
+            m3_ies: ap_rsne.clone(),
+            sta_ie: our_rsne(2, 4),
+            gtk: tkip_gtk(),
+            bad_m3_mic: false,
+            ptk: None,
+            m2_ok: false,
+            m4_ok: false,
+            g2_ok: false,
+            igtk: None,
+        };
+        let (mut m, w) = scanned_with(&ap_rsne, auth.clone());
+        ensure!(block(m.connect(&wpa2_req())).is_ok(), "connect");
+        let kck = auth_state().ptk.unwrap().kck;
+        // First (group) failure: reported, the association stays.
+        w.lock().mic_failures.push((BSSID, true));
+        ensure!(block(m.poll()).is_none(), "one failure: still associated");
+        ensure!(
+            last_key_frame(&w, &kck, 2) == Some((0x0F02, 0, true)),
+            "group report: Request | Error | Secure | MIC | ver 2, counter 0"
+        );
+        // 61 s later: again only a report.
+        w.lock().now += 61_000;
+        w.lock().mic_failures.push((BSSID, true));
+        ensure!(block(m.poll()).is_none(), "61 s apart: no countermeasures");
+        ensure!(
+            last_key_frame(&w, &kck, 2).is_some_and(|(_, rc, ok)| rc == 1 && ok),
+            "second report, counter 1"
+        );
+        // A pairwise failure right after: countermeasures.
+        w.lock().dp_calls.clear();
+        w.lock().mic_failures.push((BSSID, false));
+        let loss = block(m.poll());
+        ensure!(
+            matches!(
+                loss,
+                Some(LinkLoss::Supplicant {
+                    reason: 14,
+                    step: 296,
+                    detail: 1
+                })
+            ),
+            "deauthenticated for Michael MIC failure"
+        );
+        ensure!(
+            w.lock()
+                .eth_tx
+                .iter()
+                .rev()
+                .find_map(|f| {
+                    let (_, pdu) = frame::parse_eapol_eth(f)?;
+                    KeyFrame::decode(&pdu[4..], 16)
+                })
+                .is_some_and(|k| k.key_information == 0x0F0A && k.replay_counter == 2),
+            "pairwise report (Key Type), counter 2, before the deauth"
+        );
+        ensure!(w.lock().dp_calls.contains(&"flush"), "report flushed out");
+        ensure!(deauth_reason(&w) == Some(14), "reason 14 on the air");
+        // A TKIP join during the 60 s: refused.
+        let (r, err, detail) = latched(|| block(m.connect(&wpa2_req())));
+        ensure!(
+            r.is_err_and(|e| e.errno == errno::EBUSY)
+                && err == step::CONNECT_UNSUPPORTED
+                && detail == 5,
+            "TKIP join refused during countermeasures"
+        );
+        // After them: allowed again.
+        w.lock().now += 60_001;
+        w.lock().eapol_rx.push_back(m1_of(&auth));
+        *AUTH.lock() = Some(auth);
+        ensure!(
+            block(m.connect(&wpa2_req())).is_ok(),
+            "TKIP join after the countermeasure window"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_sec_tkip_countermeasures
+);

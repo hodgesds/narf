@@ -4664,6 +4664,15 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> DataPort for Port<Io, Irq, Q> {
         }
     }
 
+    async fn take_mic_failures(&self) -> Vec<([u8; 6], bool)> {
+        self.0
+            .take_mic_failures_for(self.1)
+            .await
+            .into_iter()
+            .map(|f| (f.source, f.group))
+            .collect()
+    }
+
     async fn tkip_rx_mic_config(
         &self,
         vdev_id: u32,
