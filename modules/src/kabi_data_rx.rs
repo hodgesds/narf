@@ -17,9 +17,9 @@
 //!   the aggregate ring (`Interface::rx_ring`) or, once a consumer took it,
 //!   its queue's own ring (`Interface::rx_queue_ring`, Linux's per-vector
 //!   NAPI delivery tagged by `skb_record_rx_queue`). Which rings consumers
-//!   took is [`attach_state`]; the module samples it on its poller pass and
-//!   attaches its driver's rings then, so a consumer's first frames arrive
-//!   within a poller period of the take. The IPC TX ring
+//!   took is [`attach_state`]; the module asks at the start of every
+//!   receive pass (and on its poller pass) and attaches its driver's rings
+//!   then, so the first frame received after a take reaches the consumer. The IPC TX ring
 //!   (`Interface::tx_ring`) is drained by a kernel task into the module's
 //!   owned-frame path ([`crate::kabi_data::XMIT_OWNED`]), as built-in
 //!   Atlantic's TX pump hands its frames to `aq_ndev_start_xmit`.
