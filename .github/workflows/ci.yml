@@ -786,7 +786,11 @@ jobs:
     # step), plus the production boot + btrfs postflight once at the end.
     # Secondary hardware/feature shards use --kernel-tests-only so they
     # do not repeat that same postflight.
-    timeout-minutes: 60
+    # Job cap grounded in measured durations: completed legs run 33-59 min
+    # (slowest observed 59m06s on run 46356649791) and four legs on runs
+    # 46538778670 / 46486167748 were cancelled at ~60m15s by the old 60-min
+    # cap. 90 min leaves ~30 min headroom over the slowest completion.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
