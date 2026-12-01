@@ -1923,6 +1923,19 @@ pub fn udp_snapshot_in(net_ns_id: u64) -> Vec<UdpSocketSnapshot> {
     inet_dgram::snapshot_in(net_ns_id)
 }
 
+/// `vlan_ioctl_handler`'s errno as the ioctl path carries it.
+fn vlan_ioctl_error(errno: i32) -> FsError {
+    match errno {
+        1 => FsError::OperationNotPermitted,
+        12 => FsError::OutOfMemory,
+        17 => FsError::AlreadyExists,
+        19 => FsError::NoDevice,
+        34 => FsError::OutOfRange,
+        95 => FsError::Unsupported,
+        _ => FsError::InvalidData,
+    }
+}
+
 fn map_admin_ioctl_error(error: narf_net::AdminError) -> FsError {
     match error {
         narf_net::AdminError::DeviceError(22 | 34) => FsError::InvalidPath,
@@ -4255,6 +4268,26 @@ impl FileOps for SocketFile {
     /// `$NOTIFY_SOCKET` AF_UNIX/SOCK_DGRAM socket; SIOCOUTQ must likewise
     /// succeed or dbus-broker treats the ENOTTY as fatal.
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
+        // `sock_ioctl`: SIOCGIFVLAN / SIOCSIFVLAN go to `vlan_ioctl_hook`
+        // (8021q's `vlan_ioctl_handler`) whatever the socket's family.
+        const SIOCGIFVLAN: u32 = 0x8982;
+        const SIOCSIFVLAN: u32 = 0x8983;
+        if cmd == SIOCGIFVLAN || cmd == SIOCSIFVLAN {
+            let mut args = [0u8; narf_net::vlan::VLAN_IOCTL_ARGS_LEN];
+            // SAFETY: the fixed-size `struct vlan_ioctl_args` is copied in.
+            unsafe { crate::handlers::copy_from_user(&mut args, arg as u64) }
+                .map_err(|_| FsError::BadAddress)?;
+            let net_admin = self.task_net_admin(crate::handlers::current_task_id());
+            let copy_back =
+                narf_net::vlan::vlan_ioctl_handler(self.net_ns_id(), &mut args, net_admin)
+                    .map_err(vlan_ioctl_error)?;
+            if copy_back {
+                // SAFETY: the same validated fixed-size struct goes back.
+                unsafe { crate::handlers::copy_to_user(arg as u64, &args) }
+                    .map_err(|_| FsError::BadAddress)?;
+            }
+            return Ok(0);
+        }
         if matches!(cmd, 0x89b0 | 0x89b1) {
             let mut req = [0u8; 40];
             // SAFETY: bounded Linux ifreq user copy.

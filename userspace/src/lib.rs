@@ -89,6 +89,7 @@ pub mod process;
 pub mod ptrace;
 mod rlimit;
 mod rps_files;
+mod vlan_files;
 pub mod seccomp;
 pub mod select;
 pub mod socket;

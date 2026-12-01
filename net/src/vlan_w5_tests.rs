@@ -1,7 +1,8 @@
 //! VLAN device tests for the wave-5 ports (group `net/vlan`): the VLAN
 //! ethtool ops (`vlan_ethtool_ops`) and the GVRP / MVRP applicants
-//! (`net/802/garp.c`, `net/802/mrp.c`). Expected PDUs are the bytes those
-//! Linux functions produce.
+//! (`net/802/garp.c`, `net/802/mrp.c`), the vconfig ioctls
+//! (`vlan_ioctl_handler`) and `/proc/net/vlan` (`vlanproc.c`). Expected
+//! PDUs and texts are the bytes those Linux functions produce.
 
 #![allow(dead_code)]
 
@@ -305,3 +306,186 @@ fn smoke_vlan_gvrp_mvrp_applicants() -> TestResult {
     r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("net/vlan", smoke_vlan_gvrp_mvrp_applicants);
+
+/// `struct vlan_ioctl_args` for `cmd` on `device1`, the union's u32 and
+/// `vlan_qos`.
+fn args(cmd: i32, dev: &str, u: u32, qos: i16) -> [u8; vlan::VLAN_IOCTL_ARGS_LEN] {
+    let mut a = [0u8; vlan::VLAN_IOCTL_ARGS_LEN];
+    a[0..4].copy_from_slice(&cmd.to_ne_bytes());
+    a[4..4 + dev.len()].copy_from_slice(dev.as_bytes());
+    a[28..32].copy_from_slice(&u.to_ne_bytes());
+    a[52..54].copy_from_slice(&qos.to_ne_bytes());
+    a
+}
+
+/// `vlan_ioctl_handler`: ADD names the device by the namespace's name
+/// type (default `RAW_PLUS_VID_NO_PAD`: `<real>.<vid>`; `RAW_PLUS_VID`:
+/// `<real>.%04d`, `PLUS_VID`: `vlan%04d`, `PLUS_VID_NO_PAD`: `vlan%d`);
+/// -ERANGE for VID 4095, -EEXIST twice; GET_VID / GET_REALDEV_NAME copy
+/// back; SET_FLAG / SET_*_PRIORITY change the device; -EPERM without
+/// CAP_NET_ADMIN (after the device lookup: -ENODEV first); -EINVAL on a
+/// device that is not a VLAN and for an unknown name type; GET_*_PRIORITY
+/// and unknown commands -EOPNOTSUPP; DEL removes it.
+fn smoke_vlan_vconfig_ioctls() -> TestResult {
+    let real = Real::new(0x7b03);
+    let r = (|| {
+        let ns = 0;
+        let rn = real.name.clone();
+        let call = |a: &mut [u8; 56], admin| vlan::vlan_ioctl_handler(ns, a, admin);
+        if call(&mut args(vlan::ADD_VLAN_CMD, "vw5-none", 5, 0), false) != Err(19) {
+            return Err("ENODEV must come before EPERM");
+        }
+        if call(&mut args(vlan::ADD_VLAN_CMD, &rn, 5, 0), false) != Err(1) {
+            return Err("ADD without CAP_NET_ADMIN");
+        }
+        if call(&mut args(vlan::ADD_VLAN_CMD, &rn, 4095, 0), true) != Err(34) {
+            return Err("VID 4095 not ERANGE");
+        }
+        if call(&mut args(vlan::ADD_VLAN_CMD, &rn, 5, 0), true) != Ok(false) {
+            return Err("ADD failed");
+        }
+        let name = alloc::format!("{rn}.5");
+        if !vlan::is_vlan_dev(&name) {
+            return Err("RAW_PLUS_VID_NO_PAD name");
+        }
+        if call(&mut args(vlan::ADD_VLAN_CMD, &rn, 5, 0), true) != Err(17) {
+            return Err("second ADD not EEXIST");
+        }
+        let mut a = args(vlan::GET_VLAN_VID_CMD, &name, 0, 0);
+        if call(&mut a, false) != Ok(true) || a[28..32] != 5i32.to_ne_bytes() {
+            return Err("GET_VLAN_VID_CMD");
+        }
+        let mut a = args(vlan::GET_VLAN_REALDEV_NAME_CMD, &name, 0, 0);
+        if call(&mut a, false) != Ok(true)
+            || &a[28..28 + rn.len()] != rn.as_bytes()
+            || a[28 + rn.len()] != 0
+        {
+            return Err("GET_VLAN_REALDEV_NAME_CMD");
+        }
+        if call(&mut args(vlan::GET_VLAN_VID_CMD, &rn, 0, 0), false) != Err(22) {
+            return Err("GET_VLAN_VID_CMD on the real device");
+        }
+        // REORDER_HDR off: `vlan_dev_change_flags(dev, qos ? flag : 0, flag)`.
+        if call(&mut args(vlan::SET_VLAN_FLAG_CMD, &name, 1, 0), true) != Ok(false)
+            || vlan::vlan_dev_info(&name).map(|i| i.3 & vlan::VLAN_FLAG_REORDER_HDR) != Some(0)
+        {
+            return Err("SET_VLAN_FLAG_CMD");
+        }
+        if call(&mut args(vlan::SET_VLAN_FLAG_CMD, &name, 0x40, 1), true) != Err(22) {
+            return Err("unknown flag accepted");
+        }
+        if call(
+            &mut args(vlan::SET_VLAN_EGRESS_PRIORITY_CMD, &name, 3, 5),
+            true,
+        ) != Ok(false)
+            || call(
+                &mut args(vlan::SET_VLAN_INGRESS_PRIORITY_CMD, &name, 9, 2),
+                true,
+            ) != Ok(false)
+        {
+            return Err("SET_VLAN_*_PRIORITY_CMD");
+        }
+        let text = vlan::proc_dev_show(&name);
+        if !text.contains(" EGRESS priority mappings: 3:5 \n")
+            || !text.contains("INGRESS priority mappings: 0:0  1:0  2:9  3:0")
+        {
+            return Err("priority maps not applied");
+        }
+        for cmd in [
+            vlan::GET_VLAN_INGRESS_PRIORITY_CMD,
+            vlan::GET_VLAN_EGRESS_PRIORITY_CMD,
+            42,
+        ] {
+            if call(&mut args(cmd, &name, 0, 0), true) != Err(95) {
+                return Err("GET_*_PRIORITY / unknown command not EOPNOTSUPP");
+            }
+        }
+        if call(&mut args(vlan::SET_VLAN_NAME_TYPE_CMD, "", 4, 0), true) != Err(22) {
+            return Err("name type 4 accepted");
+        }
+        let types = [
+            (
+                vlan::VLAN_NAME_TYPE_RAW_PLUS_VID,
+                alloc::format!("{rn}.0006"),
+            ),
+            (vlan::VLAN_NAME_TYPE_PLUS_VID, String::from("vlan0007")),
+            (vlan::VLAN_NAME_TYPE_PLUS_VID_NO_PAD, String::from("vlan8")),
+        ];
+        let mut made = Vec::new();
+        for (i, (t, want)) in types.iter().enumerate() {
+            call(&mut args(vlan::SET_VLAN_NAME_TYPE_CMD, "", *t, 0), true)
+                .map_err(|_| "name type")?;
+            call(&mut args(vlan::ADD_VLAN_CMD, &rn, 6 + i as u32, 0), true).map_err(|_| "ADD")?;
+            made.push(want.clone());
+        }
+        let _ = call(
+            &mut args(
+                vlan::SET_VLAN_NAME_TYPE_CMD,
+                "",
+                vlan::VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD,
+                0,
+            ),
+            true,
+        );
+        let named = made.iter().all(|n| vlan::is_vlan_dev(n));
+        let config = vlan::proc_config_show(ns);
+        for n in made.iter().chain([&name]) {
+            let _ = call(&mut args(vlan::DEL_VLAN_CMD, n, 0, 0), true);
+        }
+        if !named {
+            return Err("name types differ");
+        }
+        let line = alloc::format!("{:<15}| 5  | {rn}\n", name);
+        if !config.starts_with(
+            "VLAN Dev name\t | VLAN ID\nName-Type: VLAN_NAME_TYPE_RAW_PLUS_VID_NO_PAD\n",
+        ) || !config.contains(&line)
+        {
+            return Err("/proc/net/vlan/config differs");
+        }
+        if vlan::is_vlan_dev(&name) || made.iter().any(|n| vlan::is_vlan_dev(n)) {
+            return Err("DEL_VLAN_CMD left a device");
+        }
+        Ok(())
+    })();
+    drop(real);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/vlan", smoke_vlan_vconfig_ioctls);
+
+/// `vlandev_seq_show`: the header line (`REORDER_HDR`, `priv_flags`
+/// 0x81001), the five `%30s %12llu` counters, the real device, both maps.
+fn smoke_vlan_proc_dev_file() -> TestResult {
+    let real = Real::new(0x7b04);
+    let r = (|| {
+        let v = add_vlan(&real, "vw5p.9", 9, None).map_err(|_| "newlink")?;
+        let text = vlan::proc_dev_show(&v);
+        del_vlan(&v);
+        let want = alloc::format!(
+            "vw5p.9  VID: 9\t REORDER_HDR: 1  dev->priv_flags: 81001\n\
+             {:>30} {:>12}\n{:>30} {:>12}\n{:>30} {:>12}\n\n{:>30} {:>12}\n{:>30} {:>12}\n\
+             Device: {}\nINGRESS priority mappings: 0:0  1:0  2:0  3:0  4:0  5:0  6:0 7:0\n \
+             EGRESS priority mappings: \n",
+            "total frames received",
+            0,
+            "total bytes received",
+            0,
+            "Broadcast/Multicast Rcvd",
+            0,
+            "total frames transmitted",
+            0,
+            "total bytes transmitted",
+            0,
+            real.name
+        );
+        if text != want {
+            return Err("/proc/net/vlan/<dev> differs");
+        }
+        if !vlan::proc_dev_show(&v).is_empty() {
+            return Err("a deleted device still renders");
+        }
+        Ok(())
+    })();
+    drop(real);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/vlan", smoke_vlan_proc_dev_file);
