@@ -1,0 +1,111 @@
+//! MSI-X state across a power loss (`bus/msix`): `pci_save_state`'s MSI-X
+//! snapshot and `__pci_restore_msix_state`, against a synthetic
+//! configuration space and a RAM table. Expected values are Linux's
+//! (`drivers/pci/msi/msi.c`, `include/uapi/linux/pci_regs.h`).
+
+use super::*;
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+const MSIX_CAP: usize = 0x50;
+
+fn function(words: &mut [u32]) -> (BusDevice, PhysAddr) {
+    // Status bit 4: capability list. MSI-X at 0x50, 4 entries, enabled;
+    // table at BAR0 offset 0.
+    words[1] = 0x0010_0000;
+    words[0x34 / 4] = MSIX_CAP as u32;
+    words[MSIX_CAP / 4] = 0x11 | (0x8003 << 16);
+    words[MSIX_CAP / 4 + 1] = 0;
+    let cfg = PhysAddr::from_kernel_ptr(words.as_ptr());
+    let addr = crate::PcieAddr::new(0x7f36, 0x05, 0x00, 0x0);
+    let device = BusDevice {
+        addr: crate::BusAddr::Pcie(addr),
+        id: crate::DeviceId {
+            vendor: 0x1d6a,
+            device: 0x04c0,
+            class: 0x020000,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: BusKind::Pcie {
+            addr,
+            cfg_phys: cfg,
+        },
+    };
+    (device, cfg)
+}
+
+fn smoke_bus_msix_state_survives_power_loss() -> TestResult {
+    let mut words = alloc::vec![0u32; 1024];
+    let mut table = alloc::vec![0u32; 16];
+    let (device, cfg) = function(&mut words);
+    // SAFETY: the owned window outlives the scoped ECAM map.
+    let _mapping =
+        unsafe { crate::ecam::__test_windows(&[(cfg, words.as_mut_ptr().cast(), 4096)]) };
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let entries = [
+        [0xfee0_1000, 0, 0x41, 0],
+        [0xfee0_2000, 0, 0x42, 1],
+        [0xfee0_1000, 0, 0x43, 0],
+        [0xfee0_3000, 0, 0x44, 1],
+    ];
+    for (i, e) in entries.iter().enumerate() {
+        table[i * 4..i * 4 + 4].copy_from_slice(e);
+    }
+    // No driver mapped a table yet: MSI-X on but unreachable.
+    if save_msix(&cap, &device) != Err(MsixError::NotEnabled) {
+        return TestResult::Fail("an unmapped live table must not be saved");
+    }
+    // SAFETY: the table vector outlives the registration (forgotten below).
+    if unsafe { __test_register_live_table(&device, table.as_mut_ptr() as u64, 64, 0, 4) }.is_err()
+    {
+        return TestResult::Fail("live table registration failed");
+    }
+    let r = (|| {
+        let saved = save_msix(&cap, &device)
+            .map_err(|_| "save refused")?
+            .ok_or("an enabled MSI-X function must be saved")?;
+        let want: alloc::vec::Vec<SavedMsixEntry> = entries
+            .iter()
+            .map(|e| SavedMsixEntry {
+                addr_lo: e[0],
+                addr_hi: e[1],
+                data: e[2],
+                ctrl: e[3],
+            })
+            .collect();
+        if saved.entries() != want.as_slice() {
+            return Err("saved entries differ from the table");
+        }
+        // Power loss: the table and MSI-X enable are gone (Table Size stays,
+        // it is read-only), INTx is no longer disabled.
+        table.iter_mut().for_each(|w| *w = 0);
+        words[MSIX_CAP / 4] = 0x11 | (0x0003 << 16);
+        words[1] = 0x0010_0000;
+        restore_msix(&cap, &device, &saved).map_err(|_| "restore refused")?;
+        // __pci_restore_msix_state: INTx disabled, every message and Vector
+        // Control back, MSI-X enabled with the function mask cleared.
+        if words[1] & u32::from(crate::pci::cmd::INTX_DISABLE) == 0 {
+            return Err("pci_intx_for_msi(dev, 0) missing");
+        }
+        if words[MSIX_CAP / 4] >> 16 != 0x8003 {
+            return Err("Message Control must end ENABLE without MASKALL");
+        }
+        for (i, e) in entries.iter().enumerate() {
+            if table[i * 4..i * 4 + 4] != e[..] {
+                return Err("an entry's message or Vector Control was not restored");
+            }
+        }
+        // MSI-X off: nothing to save (!dev->msix_enabled).
+        words[MSIX_CAP / 4] = 0x11 | (0x0003 << 16);
+        if save_msix(&cap, &device) != Ok(None) {
+            return Err("a function with MSI-X off has no MSI-X state");
+        }
+        Ok(())
+    })();
+    __test_forget_live_table(&device);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("bus/msix", smoke_bus_msix_state_survives_power_loss);

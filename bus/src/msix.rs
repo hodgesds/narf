@@ -187,6 +187,15 @@ impl MsixTable {
         // size-detection write/restore against cfg-space.
         let region = unsafe { map_bar_control(&self.device, self.bir)? };
         self.region = Some(region);
+        // The bus layer keeps the table reachable for pci_save_state /
+        // pci_restore_state (Linux reaches it through dev->msix_base).
+        register_live(LiveTable {
+            addr: self.device.addr,
+            region,
+            table_offset: self.table_offset,
+            size: self.size,
+            cap_offset: self.cap_offset,
+        });
         Ok(region)
     }
 
@@ -516,6 +525,247 @@ impl MsixTable {
         (mc & (1 << 15)) != 0
     }
 }
+
+// ── MSI-X state across a power loss ─────────────────────────────────
+
+/// Message Control bits (`include/uapi/linux/pci_regs.h`).
+const PCI_MSIX_FLAGS_MASKALL: u16 = 1 << 14;
+const PCI_MSIX_FLAGS_ENABLE: u16 = 1 << 15;
+/// Vector Control per-entry mask (`PCI_MSIX_ENTRY_CTRL_MASKBIT`).
+const PCI_MSIX_ENTRY_CTRL_MASKBIT: u32 = 1;
+
+/// Where a function's live MSI-X table is mapped: what Linux reaches
+/// through `dev->msix_base` and the MSI descriptors. Registered by
+/// [`MsixTable`] when it first maps its table BAR, dropped with the table.
+#[derive(Copy, Clone, Debug)]
+struct LiveTable {
+    addr: crate::addr::BusAddr,
+    region: MmioRegion,
+    table_offset: u32,
+    size: u16,
+    cap_offset: u64,
+}
+
+static LIVE_TABLES: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<LiveTable>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+fn register_live(table: LiveTable) {
+    let mut live = LIVE_TABLES.lock();
+    live.retain(|t| t.addr != table.addr);
+    live.push(table);
+}
+
+fn forget_live(addr: crate::addr::BusAddr, virt: Option<u64>) {
+    LIVE_TABLES
+        .lock()
+        .retain(|t| t.addr != addr || virt.is_some_and(|v| v != t.region.virt));
+}
+
+fn live_table(addr: crate::addr::BusAddr) -> Option<LiveTable> {
+    LIVE_TABLES.lock().iter().find(|t| t.addr == addr).copied()
+}
+
+/// One table entry as `__pci_restore_msix_state` writes it back: the
+/// message (`entry->msg`) and the Vector Control word
+/// (`entry->pci.msix_ctrl`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedMsixEntry {
+    pub addr_lo: u32,
+    pub addr_hi: u32,
+    pub data: u32,
+    pub ctrl: u32,
+}
+
+/// A function's enabled MSI-X state, captured by [`save_msix`] at
+/// `pci_save_state` time. Linux keeps the same values cached in the MSI
+/// descriptors (written whenever a message is composed or an entry masked);
+/// here the bus layer reads them from the live table it owns a mapping of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedMsix {
+    cap_offset: u64,
+    entries: alloc::vec::Vec<SavedMsixEntry>,
+}
+
+impl SavedMsix {
+    /// The saved entries, table order.
+    pub fn entries(&self) -> &[SavedMsixEntry] {
+        &self.entries
+    }
+}
+
+fn msix_cap(device: &BusDevice) -> Result<(PhysAddr, u64), MsixError> {
+    let cfg_phys = match device.kind {
+        BusKind::Pcie { cfg_phys, .. } => cfg_phys,
+        BusKind::VirtioMmio { .. } => return Err(MsixError::NotPcie),
+    };
+    // SAFETY: bounded standard capability-list walk.
+    match unsafe { crate::pci_cap::find_cap(device, MSIX_CAP_ID) } {
+        Ok(Some(off)) => Ok((cfg_phys, off)),
+        _ => Err(MsixError::CapabilityNotFound),
+    }
+}
+
+/// The MSI-X half of `pci_save_state`: `None` when MSI-X is not enabled
+/// (`!dev->msix_enabled`), else every entry of the function's live table.
+/// [`MsixError::NotEnabled`] when MSI-X is on but no [`MsixTable`] of this
+/// function mapped its table (no driver programmed it). Cap-gated.
+pub fn save_msix(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+) -> Result<Option<SavedMsix>, MsixError> {
+    cap.check_live()?;
+    let (cfg, cap_offset) = msix_cap(device)?;
+    // SAFETY: the capability header lies in the function's config window.
+    let control = unsafe { cfg_read16(cfg, cap_offset + 2) };
+    if control == u16::MAX || control & PCI_MSIX_FLAGS_ENABLE == 0 {
+        return Ok(None);
+    }
+    let table = live_table(device.addr)
+        .filter(|t| t.cap_offset == cap_offset)
+        .ok_or(MsixError::NotEnabled)?;
+    let mut entries = alloc::vec::Vec::with_capacity(usize::from(table.size));
+    for i in 0..u64::from(table.size) {
+        let off = u64::from(table.table_offset) + i * 16;
+        // SAFETY: the entry lies inside the retained table mapping.
+        entries.push(unsafe {
+            SavedMsixEntry {
+                addr_lo: table.region.read32(off),
+                addr_hi: table.region.read32(off + 4),
+                data: table.region.read32(off + 8),
+                ctrl: table.region.read32(off + 12),
+            }
+        });
+    }
+    Ok(Some(SavedMsix {
+        cap_offset,
+        entries,
+    }))
+}
+
+/// `pci_msix_clear_and_set_ctrl(dev, clear, set)`.
+///
+/// # Safety
+/// `cfg + cap_offset` is the function's MSI-X capability.
+unsafe fn msix_clear_and_set_ctrl(cfg: PhysAddr, cap_offset: u64, clear: u16, set: u16) {
+    // SAFETY: forwarded.
+    unsafe {
+        let ctrl = cfg_read16(cfg, cap_offset + 2);
+        cfg_write16(cfg, cap_offset + 2, (ctrl & !clear) | set);
+    }
+}
+
+/// `pci_restore_state` → `pci_restore_msi_state` → `__pci_restore_msix_state`:
+/// INTx disabled (`pci_intx_for_msi(dev, 0)`), MSI-X enabled with every
+/// vector function-masked, each entry's message rewritten
+/// (`__pci_write_msi_msg`: an unmasked entry is masked around the write,
+/// then read back) and its Vector Control restored
+/// (`pci_msix_write_vector_ctrl`), then the function mask cleared. The
+/// caller owns the function's configuration space and has returned it to
+/// D0 with its header (BARs, Memory Space) restored.
+pub fn restore_msix(
+    cap: &Cap<BusDeviceCap, Write>,
+    device: &BusDevice,
+    saved: &SavedMsix,
+) -> Result<(), MsixError> {
+    cap.check_live()?;
+    let (cfg, cap_offset) = msix_cap(device)?;
+    if cap_offset != saved.cap_offset {
+        return Err(MsixError::CapabilityNotFound);
+    }
+    let table = live_table(device.addr)
+        .filter(|t| t.cap_offset == cap_offset)
+        .ok_or(MsixError::NotEnabled)?;
+    crate::pci::set_command(cap, device, crate::pci::cmd::INTX_DISABLE)
+        .map_err(|_| MsixError::AuthorityRevoked)?;
+    // SAFETY: capability found above in this function's config window;
+    // the caller owns configuration space.
+    unsafe {
+        msix_clear_and_set_ctrl(
+            cfg,
+            cap_offset,
+            0,
+            PCI_MSIX_FLAGS_ENABLE | PCI_MSIX_FLAGS_MASKALL,
+        );
+    }
+    for (i, e) in saved
+        .entries
+        .iter()
+        .enumerate()
+        .take(usize::from(table.size))
+    {
+        let off = u64::from(table.table_offset) + i as u64 * 16;
+        let unmasked = e.ctrl & PCI_MSIX_ENTRY_CTRL_MASKBIT == 0;
+        // SAFETY: the entry lies inside the retained table mapping; the
+        // function is masked as a whole while its entries are rewritten.
+        unsafe {
+            if unmasked {
+                table
+                    .region
+                    .write32(off + 12, e.ctrl | PCI_MSIX_ENTRY_CTRL_MASKBIT);
+            }
+            table.region.write32(off, e.addr_lo);
+            table.region.write32(off + 4, e.addr_hi);
+            table.region.write32(off + 8, e.data);
+            if unmasked {
+                table.region.write32(off + 12, e.ctrl);
+            }
+            let _ = table.region.read32(off + 8);
+            table.region.write32(off + 12, e.ctrl);
+        }
+    }
+    // SAFETY: as above.
+    unsafe { msix_clear_and_set_ctrl(cfg, cap_offset, PCI_MSIX_FLAGS_MASKALL, 0) };
+    Ok(())
+}
+
+/// Register `table_virt` as `device`'s live MSI-X table (fixtures stand in
+/// for the BAR mapping a programmed [`MsixTable`] registers).
+///
+/// # Safety
+/// `table_virt` covers `size * 16` bytes from `table_offset` until
+/// [`__test_forget_live_table`].
+#[cfg(feature = "kernel-test")]
+pub unsafe fn __test_register_live_table(
+    device: &BusDevice,
+    table_virt: u64,
+    len: u64,
+    table_offset: u32,
+    size: u16,
+) -> Result<(), MsixError> {
+    let (_, cap_offset) = msix_cap(device)?;
+    register_live(LiveTable {
+        addr: device.addr,
+        region: MmioRegion {
+            phys: PhysAddr::new(table_virt),
+            virt: table_virt,
+            len,
+            kind: crate::bar::BarKind::Mmio32 {
+                prefetchable: false,
+            },
+        },
+        table_offset,
+        size,
+        cap_offset,
+    });
+    Ok(())
+}
+
+#[cfg(feature = "kernel-test")]
+pub fn __test_forget_live_table(device: &BusDevice) {
+    forget_live(device.addr, None);
+}
+
+impl Drop for MsixTable {
+    fn drop(&mut self) {
+        if let Some(region) = self.region {
+            forget_live(self.device.addr, Some(region.virt));
+        }
+    }
+}
+
+#[cfg(feature = "kernel-test")]
+#[path = "msix_state_tests.rs"]
+mod state_tests;
 
 /// Enable MSI-X on a PCIe device.
 ///

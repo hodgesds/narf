@@ -40,6 +40,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_bus::msi::SavedMsi;
+use narf_bus::msix::SavedMsix;
 use narf_bus::pci::{PciError, SavedPciConfig};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -140,12 +141,20 @@ pub trait PciPlatformWake: Send + Sync {
 }
 
 /// ECAM-backed [`PciSleepIo`]: PMC/PMCSR through `narf_bus::pci::pme`, the
-/// type-0 header of `narf_bus::pci::save_config` and an enabled MSI
-/// capability (`narf_bus::msi::save_msi`).
+/// type-0 header of `narf_bus::pci::save_config`, an enabled MSI
+/// capability (`narf_bus::msi::save_msi`) and enabled MSI-X with its table
+/// (`narf_bus::msix::save_msix`).
 pub struct EcamSleepIo {
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
-    saved: IrqSafeSpinLock<Option<(SavedPciConfig, Option<SavedMsi>)>>,
+    saved: IrqSafeSpinLock<Option<SavedState>>,
+}
+
+#[derive(Clone)]
+struct SavedState {
+    header: SavedPciConfig,
+    msi: Option<SavedMsi>,
+    msix: Option<SavedMsix>,
 }
 
 impl fmt::Debug for EcamSleepIo {
@@ -187,18 +196,26 @@ impl PciSleepIo for EcamSleepIo {
         let msi = narf_bus::msi::save_msi(&self.cap, &self.device)
             .ok()
             .filter(SavedMsi::enabled);
-        *self.saved.lock() = Some((header, msi));
+        // The MSI-X table as Linux's MSI descriptors cache it.
+        let msix = narf_bus::msix::save_msix(&self.cap, &self.device)
+            .ok()
+            .flatten();
+        *self.saved.lock() = Some(SavedState { header, msi, msix });
         Ok(())
     }
     fn restore_state(&self) -> Result<(), PciError> {
-        let saved = *self.saved.lock();
-        let Some((header, msi)) = saved else {
+        let saved = self.saved.lock().clone();
+        let Some(saved) = saved else {
             return Ok(());
         };
-        narf_bus::pci::restore_config(&self.cap, &self.device, &header)?;
-        if let Some(msi) = msi {
-            // pci_restore_msi_state: only a function whose MSI was on.
+        narf_bus::pci::restore_config(&self.cap, &self.device, &saved.header)?;
+        // pci_restore_msi_state: __pci_restore_msi_state then
+        // __pci_restore_msix_state, each only when it was enabled.
+        if let Some(msi) = saved.msi {
             let _ = narf_bus::msi::restore_msi(&self.cap, &self.device, &msi);
+        }
+        if let Some(msix) = saved.msix {
+            let _ = narf_bus::msix::restore_msix(&self.cap, &self.device, &msix);
         }
         Ok(())
     }

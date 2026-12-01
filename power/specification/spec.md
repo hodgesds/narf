@@ -1391,7 +1391,7 @@ the bare suspend/resume fan-out without usage counting.
 pub enum PciState { D0, D1, D2, D3Hot, D3Cold, Unknown }   // pci_power_t order
 pub trait PciSleepIo: Send + Sync { pmc, read_pmcsr, write_pmcsr, save_state,
                                     restore_state, delay_us }
-pub struct EcamSleepIo;                 // bus::pci::pme registers, type-0 header + enabled MSI
+pub struct EcamSleepIo;                 // bus::pci::pme registers, type-0 header + enabled MSI / MSI-X
 pub trait PciPlatformWake: Send + Sync {   // platform_pci_* (drivers/pci/pci.c)
     fn set_wakeup(&self, enable: bool) -> i32;                  // acpi_pci_wakeup
     fn wakeup_valid(&self) -> bool { false }                    // pci_acpi_setup
@@ -1505,7 +1505,7 @@ hibernation's freeze/snapshot/thaw and again for its poweroff phase
 Not modelled: runtime-PM
 interplay, PTM, the PME poll list, platform D-states (D3cold enters
 D3hot), `pci_dev_wait`, bridges' `skip_bus_pm`, `pci_restore_bars`, and
-the PCIe / MSI-X parts of `pci_save_state`.
+the PCIe parts of `pci_save_state`.
 
 ### 3.6 System transitions
 

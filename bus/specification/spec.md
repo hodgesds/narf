@@ -107,6 +107,20 @@ layout), mask, then Multi-Message Enable and Enable last; it reads the whole
 capability back and fails unless it equals the snapshot. Drivers use it after
 a D3hot->D0 transition that kept the function owner (e.g. rtw89 WoW).
 
+The bus layer keeps every mapped MSI-X table reachable (Linux
+`dev->msix_base` + the MSI descriptors): the first `MsixTable` access that
+maps the table BAR registers it by bus address; dropping the table forgets
+it. `msix::save_msix(&authority, &device) -> Result<Option<SavedMsix>, _>`
+is the MSI-X part of `pci_save_state`: `None` with MSI-X off, otherwise every
+entry's message and Vector Control (`SavedMsix::entries`, `SavedMsixEntry`);
+`NotEnabled` when MSI-X is on but no table of the function is mapped.
+`msix::restore_msix(&authority, &device, &SavedMsix)` is
+`__pci_restore_msix_state`: INTx disabled, MSI-X enabled with MASKALL, each
+entry rewritten as `__pci_write_msi_msg` does (an unmasked entry masked
+around the message write, read back) and its Vector Control restored, then
+MASKALL cleared. `narf_power::pci_pm::EcamSleepIo` saves and restores it with
+the header and MSI.
+
 `pci_express::clear_and_set_link_control(cap, dev, clear, set) -> u16`
 read-modify-writes PCIe Link Control and returns the prior value (Linux
 `pcie_capability_clear_and_set_word(PCI_EXP_LNKCTL)`); `LNKCTL_ASPMC` names
