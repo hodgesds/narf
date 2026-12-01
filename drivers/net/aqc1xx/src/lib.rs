@@ -57,6 +57,8 @@ mod aq_phy;
 #[cfg(feature = "builtin")]
 mod ptp;
 #[cfg(feature = "builtin")]
+mod ptp_tests;
+#[cfg(feature = "builtin")]
 mod ring;
 #[cfg(feature = "builtin")]
 mod vec;
