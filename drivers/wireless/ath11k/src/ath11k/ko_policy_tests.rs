@@ -49,3 +49,55 @@ kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_ko_restart_disconnects_station
 );
+
+/// The module side of `narf_register_device_pm`'s polled protocol
+/// (`modules/src/module_pm.rs`: 1 = in progress, 0 / -errno = done).
+fn smoke_ath11k_ko_polled_pm_protocol() -> TestResult {
+    run_test(|| {
+        let op = PolledPm::new();
+        let mut started = 0;
+        // First call starts the work once and reports it running.
+        ensure!(
+            op.poll(pm::SUSPEND, || started += 1) == pm::IN_PROGRESS,
+            "first suspend call not in progress"
+        );
+        ensure!(
+            op.poll(pm::SUSPEND, || started += 1) == pm::IN_PROGRESS,
+            "suspend still running"
+        );
+        ensure!(started == 1, "work started more than once");
+        // Another phase while one runs is -EBUSY (errno-base.h: 16).
+        ensure!(
+            op.poll(pm::RESUME, || {}) == -16,
+            "overlapping phase accepted"
+        );
+        // A finish for the wrong phase is ignored.
+        op.finish(pm::RESUME, 0);
+        ensure!(
+            op.poll(pm::SUSPEND, || {}) == pm::IN_PROGRESS,
+            "wrong-phase finish completed the suspend"
+        );
+        // The real finish is collected once, then the op is idle again.
+        op.finish(pm::SUSPEND, -5);
+        ensure!(op.poll(pm::SUSPEND, || {}) == -5, "suspend result lost");
+        let mut resumed = 0;
+        ensure!(
+            op.poll(pm::RESUME, || resumed += 1) == pm::IN_PROGRESS,
+            "resume did not start after the suspend was collected"
+        );
+        ensure!(resumed == 1, "resume work not started");
+        op.finish(pm::RESUME, 0);
+        ensure!(op.poll(pm::RESUME, || {}) == 0, "resume result lost");
+        // Work that finishes inside `start` completes on the same call.
+        let op2 = PolledPm::new();
+        ensure!(
+            op2.poll(pm::SUSPEND, || op2.finish(pm::SUSPEND, 0)) == 0,
+            "synchronous completion not collected"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_ko_polled_pm_protocol
+);

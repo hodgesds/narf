@@ -27,8 +27,15 @@
 //!   on an `EE_RDDM` reset), rebuilds the MAC and reopens the station, then
 //!   disconnects it as Linux does for WCN6855 ([`super::ko_policy`]).
 //!
-//! Not carried yet (built-in only): AP/P2P/monitor, WoW/system PM, power
-//! save control, checksum offload and the userspace SME.
+//! - **system PM** — `narf_register_device_pm` (`pci_kabi.rs`) delivers
+//!   suspend/resume to [`device_pm`]: Linux's `ATH11K_PM_DEFAULT` cold
+//!   cycle (the station leaves and the HIF powers down; resume powers it up,
+//!   rebuilds firmware/CE/DP/WMI and reopens the station), and shutdown /
+//!   module exit power the device down into reset ([`shutdown_netdev`],
+//!   [`remove_netdev`]).
+//!
+//! Not carried yet (built-in only): AP/P2P/monitor, WoW, power save
+//! control, checksum offload and the userspace SME.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -136,9 +143,15 @@ pub struct ModuleNetdev {
     /// Centre frequency of the association.
     frequency: AtomicU32,
     up: AtomicBool,
-    /// Stop servicing: a firmware recovery failed (the runtime parked the
-    /// device), so the radio is gone until the module is reloaded.
+    /// Stop servicing: a firmware recovery or resume failed (the runtime
+    /// parked the device), or the device was powered down for shutdown or
+    /// removal.
     dead: AtomicBool,
+    /// The HIF is powered down for system sleep ([`Self::system_suspend`]).
+    suspended: AtomicBool,
+    /// The station was open when system suspend closed it; resume reopens
+    /// it (`ieee80211_reconfig` for an interface still IFF_UP).
+    reopen: AtomicBool,
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     /// The last scan's networks, for a `CONNECT` without a BSSID.
     last_scan: IrqSafeSpinLock<Vec<BssInfo>>,
@@ -515,6 +528,166 @@ impl ModuleNetdev {
                 dump.m3.len()
             ));
         }
+    }
+
+    /// `ieee80211_do_stop` for the station (the built-in netdev's
+    /// `do_stop`, station subset): leave the BSS, flush and purge TX,
+    /// delete the vdev, then stop the radio when this was its last user.
+    async fn do_stop(&self, m: &mut PciMac) {
+        if m.link().is_some() {
+            self.shared.flush_queues_for(self.vdev_id, true).await;
+            let _ = m.disassociate().await;
+        }
+        let why = m.take_disconnect();
+        self.link_down(why);
+        self.shared.lock().await.purge_txqs_for(self.vdev_id);
+        if let Err(e) = m.remove_interface().await {
+            log(format_args!(
+                "failed to delete vdev: (-{}) (step {})",
+                e,
+                super::runtime::step::IF_DOWN_VDEV_DELETE
+            ));
+        }
+        {
+            let mut g = self.shared.lock().await;
+            g.drop_vdev_mgmt(self.vdev_id);
+            if let Some(vdev) = g.vdev_mut(self.vdev_id) {
+                vdev.link.vif = None;
+                let pending: Vec<u32> = vdev.ack_frames.ids().collect();
+                for id in pending {
+                    vdev.ack_frames.remove(id);
+                    vdev.ack_status
+                        .push_back((id, super::txq::TxStatus::DROPPED));
+                }
+            }
+        }
+        if self.shared.release_radio_mac() {
+            m.stop().await;
+        } else {
+            m.leave_shared_start();
+        }
+    }
+
+    /// Linux's system suspend for WCN6855 without WoWLAN. The 21ME is not
+    /// in `ath11k_pm_quirk_table` (core.c:931-1045), so the policy is
+    /// `ATH11K_PM_DEFAULT`. cfg80211 `wiphy_suspend` → `cfg80211_leave_all`
+    /// disconnects the station (net/wireless/sysfs.c:104-106). mac80211's
+    /// suspend removes the interface and stops the hardware
+    /// (`ieee80211_stop_device`). `ath11k_core_suspend_default` waited for
+    /// TX completion and stopped the shadow timers, and
+    /// `ath11k_core_suspend_late` disables interrupts and powers the HIF
+    /// down (core.c:1204-1283) — the runtime's
+    /// [`Shared::system_hif_power_down`]. A radio already given up has
+    /// nothing to save and does not hold the machine awake. A failed
+    /// suspend (positive errno, as the runtime reports it) leaves the
+    /// station as it was.
+    pub async fn system_suspend(&self) -> Result<(), i32> {
+        if self.shared.is_dead() || self.dead.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if self.suspended.load(Ordering::Acquire) {
+            return Err(super::mac::errno::EBUSY);
+        }
+        let open = {
+            let mut m = self.mac.lock().await;
+            let open = m.vif().is_some();
+            if open {
+                super::future_heap::build(|| self.do_stop(&mut m)).await;
+            }
+            open
+        };
+        if let Err(errno) = super::future_heap::build(|| self.shared.system_hif_power_down()).await
+        {
+            if open {
+                let mut m = self.mac.lock().await;
+                let _ = self.ensure_open(&mut m).await;
+            }
+            return Err(errno);
+        }
+        self.reopen.store(open, Ordering::Release);
+        self.suspended.store(true, Ordering::Release);
+        log(format_args!("suspended (HIF powered down)"));
+        Ok(())
+    }
+
+    /// `ath11k_core_resume_early` (`ath11k_hif_power_up`), the restart that
+    /// follows FW_READY, and `ath11k_core_resume_default` waiting for it
+    /// (core.c:1285-1345): the runtime's
+    /// [`Shared::resume_after_system_suspend`] rebuilds firmware, CE, DP and
+    /// WMI. Then mac80211's `ieee80211_reconfig` restarts the hardware and
+    /// reopens the station if it was up; association is userspace's, as
+    /// cfg80211 left it at suspend. A failed resume gives the radio up.
+    pub async fn system_resume(&self) -> Result<(), i32> {
+        if !self.suspended.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let dev =
+            match super::future_heap::build(|| self.shared.resume_after_system_suspend()).await {
+                Ok(dev) => dev,
+                Err(e) => {
+                    self.give_up("firmware restart after resume failed");
+                    return Err(e.errno);
+                }
+            };
+        let reopen = self.reopen.swap(false, Ordering::AcqRel);
+        let mut m = self.mac.lock().await;
+        let config = m.config();
+        let pdev_id = m.pdev_id();
+        let mut caps = dev.caps;
+        caps.mac_addr = self.mac_addr;
+        let mut mac = Mac::new(
+            Port(self.shared.clone(), self.vdev_id, pdev_id),
+            Port(self.shared.clone(), self.vdev_id, pdev_id),
+            caps,
+            config,
+            dev.reg_info.as_deref(),
+        );
+        let opened = !reopen || super::future_heap::build(|| self.ensure_open(&mut mac)).await;
+        *m = mac;
+        drop(m);
+        if !opened {
+            self.shared.park(Box::new(()));
+            self.give_up("reopening the station after resume failed");
+            return Err(super::runtime::EIO);
+        }
+        super::future_heap::build(|| self.shared.reconfig_complete()).await;
+        log(format_args!("resumed"));
+        Ok(())
+    }
+
+    /// The device into reset: Linux `ath11k_pci_power_down(ab, false)`
+    /// (pci.c:842-856, aspm restore, force wake, MSI off, `mhi_stop`,
+    /// `sw_reset(false)`). With `deinit` (module removal), first the rest of
+    /// `ath11k_core_deinit` (core.c:2720-2734): `ath11k_core_pdev_destroy`
+    /// unregisters the MAC, which closes the station, and
+    /// `ath11k_core_stop` sends `wlan_mode OFF` unless the firmware crashed.
+    /// Servicing stops for good. `true` when the device is powered down
+    /// (now, or already for system sleep); `false` when the runtime gave
+    /// the device up and only the register reset is left.
+    async fn power_down(&self, deinit: bool) -> bool {
+        self.dead.store(true, Ordering::Release);
+        if self.shared.is_dead() {
+            return false;
+        }
+        if deinit {
+            {
+                let mut m = self.mac.lock().await;
+                if m.vif().is_some() {
+                    super::future_heap::build(|| self.do_stop(&mut m)).await;
+                }
+            }
+            if !self.suspended.load(Ordering::Acquire) {
+                let mut rt = self.shared.lock().await;
+                if !rt.crash_flush {
+                    use super::core::QmiFw as _;
+                    super::future_heap::build(|| rt.core.qmi.firmware_stop()).await;
+                }
+            }
+        }
+        self.suspended.load(Ordering::Acquire)
+            || super::future_heap::build(|| self.shared.system_hif_power_down())
+                .await
+                .is_ok()
     }
 
     /// The runtime loop task.
@@ -925,6 +1098,8 @@ pub fn register_pci_module(
         frequency: AtomicU32::new(0),
         up: AtomicBool::new(false),
         dead: AtomicBool::new(false),
+        suspended: AtomicBool::new(false),
+        reopen: AtomicBool::new(false),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
         last_scan: IrqSafeSpinLock::new(Vec::new()),
     });
@@ -953,4 +1128,81 @@ pub fn register_pci_module(
         Err(e) => log(format_args!("ignoring ath11k.* parameters: {:?}", e)),
     }
     alloc::format!("wlan (ifindex {ifindex})")
+}
+
+/// The device PM callback's suspend/resume state (`pci_kabi.rs` registers
+/// the callback with `narf_register_device_pm`).
+static PM: super::ko_policy::PolledPm = super::ko_policy::PolledPm::new();
+
+/// `narf_register_device_pm` events for the bound radio. Suspend and resume
+/// run on the executor and are polled ([`super::ko_policy::PolledPm`]).
+/// Before the netdev exists (firmware still booting) there is nothing to
+/// suspend, as Linux's `ath11k_core_continue_suspend_resume` returns 0
+/// while `ab->pdevs[0].ar` is unset (core.c:1138-1153).
+pub fn device_pm(event: u32, _target: u32) -> i32 {
+    use super::ko_policy::pm;
+    match event {
+        pm::SUSPEND | pm::RESUME => {
+            let Some(dev) = netdev() else {
+                return 0;
+            };
+            let rc = PM.poll(event, || {
+                platform::spawn(async move {
+                    let r = if event == pm::SUSPEND {
+                        dev.system_suspend().await
+                    } else {
+                        dev.system_resume().await
+                    };
+                    // The runtime's errnos are positive; the KABI's negative.
+                    PM.finish(event, r.map_or_else(|e| -e.abs(), |()| 0));
+                })
+            });
+            if rc == pm::IN_PROGRESS {
+                let _ = platform::EXEC.run();
+            }
+            rc
+        }
+        pm::SHUTDOWN => {
+            super::pci::shutdown();
+            0
+        }
+        _ => -22,
+    }
+}
+
+/// How long shutdown and removal drive the executor for the power-down
+/// before falling back to the register-only reset. MHI's graceful power
+/// down polls RESET / READY for up to the controller timeout; a device that
+/// stops answering must not hold reboot or `rmmod` forever.
+const POWER_DOWN_BUDGET_MS: u64 = 10_000;
+
+/// Run [`ModuleNetdev::power_down`] to completion from a synchronous
+/// upcall (module exit or the kernel's shutdown hook, where nothing else
+/// may run the executor for us). `true` when the device was powered down
+/// in time.
+fn power_down_sync(dev: Arc<ModuleNetdev>, deinit: bool) -> bool {
+    let done = Arc::new(AtomicU32::new(0));
+    let flag = done.clone();
+    platform::spawn(async move {
+        let powered = dev.power_down(deinit).await;
+        flag.store(if powered { 1 } else { 2 }, Ordering::Release);
+    });
+    platform::run_until(|| done.load(Ordering::Acquire) != 0, POWER_DOWN_BUDGET_MS)
+        && done.load(Ordering::Acquire) == 1
+}
+
+/// Linux `ath11k_pci_shutdown` (pci.c:1207-1214): the radio into reset
+/// before reboot or power-off. `true` when the runtime powered it down; the
+/// caller resets it by register otherwise.
+pub fn shutdown_netdev() -> bool {
+    netdev().is_some_and(|dev| power_down_sync(dev, false))
+}
+
+/// Linux `ath11k_pci_remove` (pci.c:1173-1205) on module exit:
+/// `ath11k_core_deinit` and the HIF power-down, so unload leaves the device
+/// in reset rather than only with bus mastering off. `true` when the
+/// runtime powered it down; the caller resets it by register otherwise.
+pub fn remove_netdev() -> bool {
+    let dev = NETDEV.lock().take();
+    dev.is_some_and(|dev| power_down_sync(dev, true))
 }

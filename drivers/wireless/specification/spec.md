@@ -1887,20 +1887,42 @@ feature off).
   `support_fw_mac_sequence` (mac.c:9284-9288). A failed recovery parks the
   device and the radio stays down until reload. The coredump has no
   devcoredump export: its section sizes are logged and it is freed.
+- **System PM.** Probe registers `narf_register_device_pm`. The 21ME is not
+  in `ath11k_pm_quirk_table`, so the policy is Linux's `ATH11K_PM_DEFAULT`
+  for every target (s2idle, S3, S4). Suspend runs `cfg80211_leave_all`,
+  which disconnects the station with reason 3. mac80211's
+  `ieee80211_stop_device` follows: the vdev is deleted and the radio
+  stopped. Then `ath11k_core_suspend_late` powers the HIF down
+  (`Shared::system_hif_power_down`). Resume runs `ath11k_core_resume_early`
+  plus the FW_READY restart (`Shared::resume_after_system_suspend`). It
+  rebuilds the MAC, reopens the station if it was open, and leaves
+  reconnecting to userspace. Before the netdev exists, both calls are
+  no-ops (`ath11k_core_continue_suspend_resume`). A radio already given up
+  does not block suspend.
+- **Shutdown and removal.** Shutdown runs `ath11k_pci_shutdown`: the HIF
+  powers down into reset (`ath11k_pci_power_down`). Module exit runs
+  `ath11k_pci_remove`: the station closes, `wlan_mode OFF` is sent (unless
+  the firmware crashed), then the same power-down. Both drive the module
+  executor synchronously for at most 10 s. When the runtime cannot power
+  the device down, the register-only `ath11k_pci_power_down` resets it:
+  ASPM restore, force wake, MSI off, then `sw_reset(false)` and its SOC
+  global reset. Firmware-owned DMA stays retained, because nothing proves
+  a terminal DMA stop to the kernel (LINUX-GAP: Linux frees it).
 - **Parameters.** `.narf_kparams` declares `ssid`, `psk`, `passphrase` and
   `scan`, so `ath11k.<name>=` on the kernel command line reaches the
   autoconnect bring-up aid unchanged.
 - **Not carried (built-in only).**
   - AP, P2P and monitor roles, and virtual interfaces.
-  - WoW and system PM.
+  - WoW (suspend always takes the cold cycle).
   - Power-save control.
   - Checksum offload.
   - The userspace SME (`SecurityConfig::External`).
 - **Proof.** `modules/e2e/ath11k` loads the real `.ko` on both
   architectures. It checks that the relocations resolve, init runs, the
   parameters are declared and a load argument applies, exactly the WCN6855
-  id is claimed, a probe with no device context is refused, and unload
-  leaves no match. QEMU emulates no WCN6855, so bring-up and RF behavior
+  id is claimed, a probe with no device context is refused, the exit hook
+  exists and runs with no device bound, and unload leaves no match or
+  device PM registration. QEMU emulates no WCN6855, so bring-up and RF behavior
   are first proven on hardware (`docs/BOOTING_ON_CACHYOS.md`).
 
 ### 4.3 `iwlwifi.ko`: the iwlwifi stations as a loadable module

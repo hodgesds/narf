@@ -27,3 +27,86 @@ pub fn restart_disconnect(sta_up: bool, bssid: [u8; 6]) -> Option<Disconnect> {
         bssid,
     })
 }
+
+/// `narf_register_device_pm` events and the in-progress answer
+/// (`modules/src/module_pm.rs`).
+pub mod pm {
+    /// Prepare for system sleep; `arg` is the ACPI target (0, 3, 4).
+    pub const SUSPEND: u32 = 1;
+    /// Undo a completed SUSPEND.
+    pub const RESUME: u32 = 2;
+    /// Reboot or power-off.
+    pub const SHUTDOWN: u32 = 3;
+    /// "Started or still running; call again."
+    pub const IN_PROGRESS: i32 = 1;
+}
+
+const EBUSY: i32 = -16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PmOp {
+    Idle,
+    Running(u32),
+    Done(u32, i32),
+}
+
+/// The module side of the polled suspend/resume protocol: the kernel calls
+/// the device PM callback again about every millisecond while it answers
+/// [`pm::IN_PROGRESS`]. The first call for a phase starts its work (on the
+/// module's executor), which reports its errno through [`Self::finish`];
+/// the next call collects it. A call for another phase while one is still
+/// running is `-EBUSY` (a retryable suspend abort, `module_pm.rs`).
+#[derive(Debug)]
+pub struct PolledPm {
+    state: crate::ath11k::platform::IrqSafeSpinLock<PmOp>,
+}
+
+impl PolledPm {
+    pub const fn new() -> Self {
+        Self {
+            state: crate::ath11k::platform::IrqSafeSpinLock::new(PmOp::Idle),
+        }
+    }
+
+    /// One callback for `event`. `start` runs once per phase, without the
+    /// state lock held, and must lead to exactly one [`Self::finish`].
+    pub fn poll(&self, event: u32, start: impl FnOnce()) -> i32 {
+        {
+            let mut state = self.state.lock();
+            match *state {
+                PmOp::Idle => *state = PmOp::Running(event),
+                PmOp::Running(e) if e == event => return pm::IN_PROGRESS,
+                PmOp::Done(e, rc) if e == event => {
+                    *state = PmOp::Idle;
+                    return rc;
+                }
+                _ => return EBUSY,
+            }
+        }
+        start();
+        // The work may have completed synchronously.
+        let mut state = self.state.lock();
+        match *state {
+            PmOp::Done(e, rc) if e == event => {
+                *state = PmOp::Idle;
+                rc
+            }
+            _ => pm::IN_PROGRESS,
+        }
+    }
+
+    /// The phase's work ended with `rc` (0 or a negative errno). Ignored
+    /// unless that phase is the one running.
+    pub fn finish(&self, event: u32, rc: i32) {
+        let mut state = self.state.lock();
+        if *state == PmOp::Running(event) {
+            *state = PmOp::Done(event, rc);
+        }
+    }
+}
+
+impl Default for PolledPm {
+    fn default() -> Self {
+        Self::new()
+    }
+}

@@ -42,6 +42,7 @@ mod ffi {
         pub fn narf_pcie_aspm(dev: u64, aspmc: u16, out_prev: *mut u16) -> i32;
         pub fn narf_spawn_poller(dev: u64, callback: usize, cookie: u64) -> i32;
         pub fn narf_dma_retain_on_teardown(dev: u64, retain: u32) -> i32;
+        pub fn narf_register_device_pm(dev: u64, callback: usize, cookie: u64) -> i32;
     }
 }
 
@@ -263,6 +264,66 @@ pub fn register_pci_driver() {
 extern "C" fn poll(_cookie: u64) -> i32 {
     let _ = crate::ath11k::platform::EXEC.run();
     0
+}
+
+/// `narf_register_device_pm`'s callback: Linux `ath11k_pci_pm_ops`
+/// (pci.c:1277-1282) and `ath11k_pci_shutdown`, for the netdev.
+extern "C" fn device_pm_c(_cookie: u64, event: u32, arg: u32) -> i32 {
+    crate::ath11k::iface_module::device_pm(event, arg)
+}
+
+/// `ath11k_pci_power_down(ab, false)` (pci.c:842-856) by registers alone,
+/// for when the runtime cannot do it (firmware still booting, the runtime
+/// given up, or its power-down overran its budget): ASPM restored, force
+/// wake, MSI off, then `ath11k_pci_sw_reset(ab, false)`, whose SOC global
+/// reset stops the device whatever MHI's state. `mhi_stop`'s RESET
+/// handshake needs the MHI controller, which only the runtime owns.
+pub fn power_down_registers() {
+    let Some(native) = with_controller(|d| d.native) else {
+        return;
+    };
+    let io = Bar0Io(&native);
+    pci_aspm_restore();
+    power::force_wake(&io);
+    msi_set(false);
+    let _ = power::sw_reset(&io, false, None);
+}
+
+/// Linux `ath11k_pci_shutdown`: the device into reset before reboot or
+/// power-off, through the runtime when it is up.
+pub fn shutdown() {
+    if !crate::ath11k::iface_module::shutdown_netdev() {
+        power_down_registers();
+    }
+}
+
+/// `narf_module_exit`: Linux `ath11k_pci_remove` for the bound function.
+/// The kernel has stopped the module's callbacks, so the removal drives the
+/// executor itself; then the executor stops (no future may outlive the
+/// image). Firmware-owned DMA stays retained: the power-down proves no
+/// terminal DMA stop the kernel could rely on to free it.
+pub fn exit() {
+    use core::fmt::Write as _;
+    if CONTROLLER.lock().is_none() {
+        crate::ath11k::platform::EXEC.stop();
+        return;
+    }
+    let powered = crate::ath11k::iface_module::remove_netdev();
+    crate::ath11k::platform::EXEC.stop();
+    let _ = crate::ath11k::platform::EXEC.run();
+    if !powered {
+        power_down_registers();
+    }
+    let _ = writeln!(
+        crate::ath11k::platform::Console,
+        "  ath11k.ko: removed; device {}",
+        if powered {
+            "powered down"
+        } else {
+            "reset by register"
+        }
+    );
+    crate::ath11k::platform::set_device(0);
 }
 
 /// The function's identity (`narf_pci_identity`).
@@ -511,6 +572,16 @@ fn probe_device(dev: u64) -> i32 {
     // retires the poller before unmapping it.
     if unsafe { ffi::narf_spawn_poller(dev, poll as usize, 0) } != 0 {
         return EIO;
+    }
+    // SAFETY: `device_pm_c` is a valid callback of the documented signature
+    // in this image; the kernel retires it with the device context, before
+    // unload unmaps it.
+    let pm = unsafe { ffi::narf_register_device_pm(dev, device_pm_c as usize, 0) };
+    if pm != 0 {
+        let _ = writeln!(
+            crate::ath11k::platform::Console,
+            "  ath11k.ko: no system PM ({pm}); suspend will not save the radio"
+        );
     }
     match start {
         Some(s) => crate::ath11k::platform::spawn(mhi_task(s)),
