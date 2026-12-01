@@ -270,7 +270,12 @@ pub fn affinity::set_irq_proc_hooks(register: fn(u8), unregister: fn(u8));
 pub fn dispatch::spurious_stats(vector: u8) -> dispatch::SpuriousStats;
 pub fn its_core::cmd_movi(devid: u32, event: u32, icid: u16) -> Cmd;
 pub unsafe fn aarch64::its::move_event(device_id: u32, event_id: u32, cpu: usize) -> Result<(), ItsError>;
-pub fn aarch64::gic::gicr_phys(cpu_index: u32) -> u64;
+pub fn aarch64::gic::gicr_phys(cpu_index: u32) -> u64; // the populate_rdist frame
+/// gic_iterate_rdists(__gic_populate_rdist): the frame whose GICR_TYPER
+/// affinity is `aff`, over regions (or, without any, the ACPI GICC frames).
+pub fn its_fw::populate_rdist(regions: &[(u64, u64)], stride: Option<u64>,
+    gicc_rd: &[(u32, u64)], aff: u32, read_typer: impl FnMut(u64) -> Option<u64>)
+    -> Option<(u64, u64)>;
 ```
 
 A hint only records the driver's preference, as Linux's does
@@ -568,10 +573,17 @@ local timer, IPIs and the other fixed vectors are never judged.
 - ITS bring-up follows Linux `irq-gic-v3-its.c` (`its_alloc_tables`,
   `its_setup_baser`, `its_cpu_init_lpis`, `its_create_device`); DeviceIDs
   follow `iort_node_map_id` / `of_map_id`. Indirect (two-level) tables,
-  multiple ITSes, per-CPU collections and vLPIs are not implemented; the
-  per-CPU redistributor frame is found as `reg[1] + cpu * stride` from the
-  devicetree (not yet by `GICR_TYPER` affinity), and the ITS keeps its own
-  firmware discovery. Validated on QEMU and against register models only.
+  multiple ITSes and vLPIs are not implemented. Each CPU's redistributor
+  frame is found by `GICR_TYPER` affinity (`gic::populate_rdist`, Linux
+  `gic_populate_rdist` / `gic_iterate_rdists`, through
+  `its_fw::populate_rdist`): every firmware region (ACPI MADT GICR
+  structures, else the GICC frames; devicetree `reg[1..]` with
+  `#redistributor-regions` and `redistributor-stride`) once the ITS
+  discovery has read them, the devicetree's first region before that (the
+  BSP at `init_bsp`, read physically). The BSP resolves an AP with the MPIDR
+  it hands PSCI `CPU_ON`; the AP re-resolves with its own `MPIDR_EL1` when
+  that differs. No match keeps `reg[1] + cpu * stride`. Validated on QEMU and
+  against register models only.
 - User-mode delivery: no direct UIPI equivalent; closest is FIQ or
   explicit event-register polling by the driver task.
 
@@ -764,9 +776,9 @@ the rest of the cap bundle.
 - **GIC discovery residue (aarch64).** Resolved for the common case:
   the GIC version and windows come from the devicetree and GICv2 is a
   full backend (§3, §5). Still open: `ranges` translation for a GIC
-  behind a non-identity bus, ACPI MADT GICD/GICC-driven selection,
-  redistributor lookup by `GICR_TYPER` affinity on multi-cluster v3
-  silicon, and GICv2m MSI frames for PCIe on IPQ parts.
+  behind a non-identity bus, ACPI MADT GICD/GICC-driven selection of the
+  distributor and the BSP's redistributor (APs already use the MADT), and
+  GICv2m MSI frames for PCIe on IPQ parts.
 
 - **aarch64 PCI INTx behind bridges.** `firmware/fdt::pci::intx_route`
   resolves root-bus functions only; bridge swizzle and nested

@@ -1014,6 +1014,42 @@ fn its_redistributor_walk_follows_typer() -> TestResult {
 }
 kernel_test_in!("interrupts/its", its_redistributor_walk_follows_typer);
 
+/// `gic_iterate_rdists(__gic_populate_rdist)`: every region in order, then
+/// (an ACPI MADT without GICR structures) the GICC frames, matched by
+/// `GICR_TYPER` affinity rather than by position.
+fn its_populate_rdist_walks_every_region() -> TestResult {
+    let frames = [
+        (0x1000_0000u64, (0x1u64 << 32) | c::GICR_TYPER_LAST),
+        (0x2000_0000, 0x100u64 << 32),
+        (0x2002_0000, (0x0u64 << 32) | c::GICR_TYPER_LAST),
+    ];
+    let read = |pa: u64| frames.iter().find(|f| f.0 == pa).map(|f| f.1);
+    let regions = [(0x1000_0000, 0x2_0000), (0x2000_0000, 0x4_0000)];
+    check!(
+        fw::populate_rdist(&regions, None, &[], 0, read).map(|h| h.0) == Some(0x2002_0000),
+        "CPU 0's frame is the second region's last, not the first frame"
+    );
+    check!(
+        fw::populate_rdist(&regions, None, &[], 1, read).map(|h| h.0) == Some(0x1000_0000),
+        "first region"
+    );
+    check!(
+        fw::populate_rdist(&regions, None, &[], 0x200, read).is_none(),
+        "no frame for an unknown affinity"
+    );
+    let gicc = [(0x100, 0x2000_0000u64), (0, 0x2002_0000)];
+    check!(
+        fw::populate_rdist(&[], None, &gicc, 0x100, read).map(|h| h.0) == Some(0x2000_0000),
+        "single_redist: the GICC frame whose GICR_TYPER matches"
+    );
+    check!(
+        fw::populate_rdist(&[], None, &gicc, 0x1, read).is_none(),
+        "single_redist frames are not walked"
+    );
+    TestResult::Pass
+}
+kernel_test_in!("interrupts/its", its_populate_rdist_walks_every_region);
+
 // ── Live ITS (QEMU virt) ────────────────────────────────────────────
 
 #[cfg(target_arch = "aarch64")]
