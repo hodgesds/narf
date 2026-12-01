@@ -794,6 +794,60 @@ pub(crate) fn module_shutdown(owner: u64, token: u64, state: narf_bus::SystemSta
     true
 }
 
+// ── PCI remove ──────────────────────────────────────────────────────
+
+/// `narf_pci_register_remove`'s callback (`pci_driver.remove`).
+pub type ModuleRemoveFn = extern "C" fn(cookie: u64) -> i32;
+
+struct RemoveReg {
+    owner: u64,
+    dev: u64,
+    callback: ModuleRemoveFn,
+    cookie: u64,
+}
+
+static REMOVE: IrqSafeSpinLock<Vec<RemoveReg>> = IrqSafeSpinLock::new(Vec::new());
+
+/// `pci_driver.remove` for the module's function: Linux `pci_device_remove`
+/// runs it when the function is unbound while the module stays (hot
+/// removal, `narf_bus::driver_match::detach`). A second call replaces it.
+pub(crate) fn pci_register_remove(
+    owner: u64,
+    dev: u64,
+    callback: ModuleRemoveFn,
+    cookie: u64,
+) -> i32 {
+    if !narf_bus::driver_match::module_device_live(owner, dev) {
+        return ENODEV;
+    }
+    let mut g = REMOVE.lock();
+    g.retain(|r| !(r.owner == owner && r.dev == dev));
+    g.push(RemoveReg {
+        owner,
+        dev,
+        callback,
+        cookie,
+    });
+    0
+}
+
+/// The bus's module remove hook (`set_module_remove_hook`): the module's
+/// remove callback for the function, run once (the registration is taken,
+/// as a device is removed once); `true` when there was one.
+pub(crate) fn module_remove(owner: u64, token: u64) -> bool {
+    let reg = {
+        let mut g = REMOVE.lock();
+        g.iter()
+            .position(|r| r.owner == owner && r.dev == token)
+            .map(|i| g.swap_remove(i))
+    };
+    let Some(r) = reg else {
+        return false;
+    };
+    let _ = crate::call_in_module_context(owner, || (r.callback)(r.cookie));
+    true
+}
+
 // ── Devicetree node ─────────────────────────────────────────────────
 
 /// `narf_pci_of_node_props`: the properties of the function's Devicetree
@@ -1056,6 +1110,9 @@ pub(crate) fn retire_token(owner: u64, token: u64) {
         narf_drivers_hwmon::registry::unregister_device(r.id);
     }
     SHUTDOWN
+        .lock()
+        .retain(|r| !(r.owner == owner && r.dev == token));
+    REMOVE
         .lock()
         .retain(|r| !(r.owner == owner && r.dev == token));
     let _ = intx_release(owner, token);
@@ -1468,3 +1525,46 @@ fn smoke_kabi_ctl_pci_platform() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/kabi", smoke_kabi_ctl_pci_platform);
+
+static REMOVE_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// `narf_pci_register_remove` (Linux `pci_driver.remove`, run by
+/// `pci_device_remove`): only the function's owner registers it, the
+/// bus hook runs it once for that function with its cookie, and a
+/// registration goes with the device context.
+fn smoke_kabi_ctl_pci_remove_upcall() -> TestResult {
+    const OWNER: u64 = crate::symbols::KERNEL_MODULE_ID.0;
+    const TOKEN: u64 = 0xffff_ff57;
+    extern "C" fn remove(cookie: u64) -> i32 {
+        REMOVE_SEEN.fetch_add(cookie, Ordering::SeqCst);
+        0
+    }
+    REMOVE_SEEN.store(0, Ordering::SeqCst);
+    if narf_bus::driver_match::__install_module_netif_for_test(OWNER, TOKEN, [2, 0, 0, 0, 0x57, 1])
+        .is_none()
+    {
+        return TestResult::Fail("device fixture unavailable");
+    }
+    let checks = [
+        pci_register_remove(OWNER + 1, TOKEN, remove, 5) == ENODEV,
+        pci_register_remove(OWNER, TOKEN, remove, 5) == 0,
+        !module_remove(OWNER, TOKEN + 1),
+        !module_remove(OWNER + 1, TOKEN),
+        module_remove(OWNER, TOKEN) && REMOVE_SEEN.load(Ordering::SeqCst) == 5,
+        // Removed once: the registration is gone.
+        !module_remove(OWNER, TOKEN) && REMOVE_SEEN.load(Ordering::SeqCst) == 5,
+        pci_register_remove(OWNER, TOKEN, remove, 7) == 0,
+    ];
+    narf_bus::driver_match::__remove_module_device_for_test(TOKEN);
+    retire_token(OWNER, TOKEN);
+    let withdrawn = !module_remove(OWNER, TOKEN) && REMOVE_SEEN.load(Ordering::SeqCst) == 5;
+    if let Some(i) = checks.iter().position(|ok| !ok) {
+        narf_console::write_str(&alloc::format!("kabi-ctl: remove check {i} failed\n"));
+        return TestResult::Fail("module PCI remove upcall misbehaved");
+    }
+    if !withdrawn {
+        return TestResult::Fail("remove callback outlived its device context");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_ctl_pci_remove_upcall);

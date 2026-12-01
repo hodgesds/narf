@@ -269,6 +269,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_macsec_sa_set_next_pn` | `(u64, u64, u32, u64, u32, u64) -> i32` | `sa->next_pn = pn` on the live SA (`rx` 1: RX SA `an` of channel `sci`; 0: TX SA `an`); requires `NetIface` |
 | `narf_macsec_pn_wrapped` | `(u64, u64, u32) -> i32` | `macsec_pn_wrapped(secy, tx_sa[an])` on the live SecY; requires `NetIface` |
 | `narf_pci_register_shutdown` | `(u64, usize, u64) -> i32` | `pci_driver.shutdown`: `extern "C" fn(cookie, state) -> i32` (0 restart, 1 power-off) from `device_shutdown()`, newest probe first; requires `BusDevice` |
+| `narf_pci_register_remove` | `(u64, usize, u64) -> i32` | `pci_driver.remove`: `extern "C" fn(cookie) -> i32` from the kernel's `pci_device_remove` when the function is unbound while the module stays (hot removal), before its device context goes; requires `BusDevice` |
 | `narf_pci_of_node_props` | `(u64, *mut u8, usize, *mut usize) -> i32` | the function's Devicetree node properties (records: `u32` name length, `u32` value length, name, value); `-19` without a Devicetree or node, `-105` with the length when short; requires `BusDevice` |
 | `narf_pci_intx_pin` | `(u64, *mut u8) -> i32` | `PCI_INTERRUPT_PIN` (0 none, 1..=4); requires `BusDevice` |
 | `narf_pci_intx_route` | `(u64, *mut u32, *mut u32) -> i32` | `pdev->irq`: the IOAPIC GSI (`_PRT`) or GIC SPI (`interrupt-map`, pin swizzled to the root bus) with flags bit 0 level, bit 1 active-low, bit 2 GIC; `-2` no pin, `-6` no route; requires `BusDevice` |

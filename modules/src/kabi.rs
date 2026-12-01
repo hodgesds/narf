@@ -3419,6 +3419,25 @@ kernel_abi! {
         crate::kabi_ctl::pci_register_shutdown(owner, dev, callback, cookie)
     }
 
+    /// `pci_driver.remove` for the module's function: `callback(cookie)`
+    /// runs in the module's domain when the function is unbound while the
+    /// module stays loaded (Linux `pci_device_remove`: hot removal), before
+    /// its device context goes. A second call replaces it.
+    ///
+    /// # Safety
+    /// `callback` is an `extern "C" fn(u64) -> i32` that stays mapped
+    /// until device teardown.
+    requires narf_capabilities::CapKind::BusDevice;
+    fn narf_pci_register_remove(dev: u64, callback: usize, cookie: u64) -> i32 {
+        if callback == 0 {
+            return -22;
+        }
+        // SAFETY: the module supplies the documented C callback address.
+        let callback: crate::kabi_ctl::ModuleRemoveFn = unsafe { core::mem::transmute(callback) };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_ctl::pci_register_remove(owner, dev, callback, cookie)
+    }
+
     /// The properties of the function's Devicetree node into `out`
     /// (records: `u32` name length, `u32` value length, name, value);
     /// the length in `out_len`. `-ENODEV` without a Devicetree or node,

@@ -2541,7 +2541,7 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
     // resolved each against KSYMTAB with its signature CRC. (Driving them
     // needs an Atlantic function: the in-kernel smokes in `modules/kabi`
     // run the same channels with a fixture device.)
-    const CONTROL_PLANE: [&[u8]; 12] = [
+    const CONTROL_PLANE: [&[u8]; 13] = [
         b"narf_netif_set_ethtool_callback\0",
         b"narf_netif_set_driver_info\0",
         b"narf_netif_set_fw_version\0",
@@ -2552,6 +2552,7 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
         b"narf_macsec_secy_get\0",
         b"narf_pci_register_shutdown\0",
         b"narf_pci_of_node_props\0",
+        b"narf_pci_register_remove\0",
         b"narf_pci_intx_bind\0",
         b"narf_mmio_read64\0",
     ];

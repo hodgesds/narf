@@ -1,6 +1,7 @@
 //! The module build's PCI control plane: the function's Devicetree node
 //! (`narf_pci_of_node_props`), its legacy INTx line (`narf_pci_intx_*`),
-//! the shutdown upcall (`narf_pci_register_shutdown`) and 64-bit MMIO
+//! the shutdown and remove upcalls (`narf_pci_register_shutdown` /
+//! `narf_pci_register_remove`) and 64-bit MMIO
 //! (`narf_mmio_read64` / `_write64`).
 //!
 //! The built-in driver walks these itself (`pci.rs`: `devfn_path` +
@@ -209,6 +210,16 @@ pub(crate) fn register_shutdown(token: u64, callback: extern "C" fn(u64, u32) ->
     // SAFETY: `callback` is module text; the registration goes with the
     // device context.
     unsafe { ffi::narf_pci_register_shutdown(token, callback as usize, token) }
+}
+
+// ── remove ──────────────────────────────────────────────────────────
+
+/// `narf_pci_register_remove(token, callback, token)`: `callback(token)`
+/// runs when the kernel unbinds the function (`pci_device_remove`).
+pub(crate) fn register_remove(token: u64, callback: extern "C" fn(u64) -> i32) -> i32 {
+    // SAFETY: `callback` is module text; the registration goes with the
+    // device context.
+    unsafe { ffi::narf_pci_register_remove(token, callback as usize, token) }
 }
 
 // ── 64-bit MMIO ─────────────────────────────────────────────────────

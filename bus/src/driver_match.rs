@@ -324,6 +324,14 @@ pub fn detach(authority: &Cap<BusRegistryCap, Grant>, addr: BusAddr) -> Result<b
     // dispatch to a vector whose driver is gone. No-op for devices
     // that were never remapped.
     crate::vmd_irq::release_device(addr);
+    // A module-bound function: Linux `pci_device_remove` runs the module
+    // driver's own `remove` (never a built-in hook sharing its match name),
+    // then the function's device context goes with the device.
+    if let Some((owner, token)) = module_context_at(addr) {
+        let _ = call_module_remove(owner, token);
+        remove_device_ctx(token);
+        return Ok(true);
+    }
     let remove = REMOVE_FNS
         .lock()
         .iter()
@@ -743,6 +751,32 @@ static MODULE_SHUTDOWN_HOOK: core::sync::atomic::AtomicUsize =
 /// Install the module shutdown hook (the module subsystem does).
 pub fn set_module_shutdown_hook(hook: ModuleShutdownHook) {
     MODULE_SHUTDOWN_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// `pci_driver.remove` of a module-bound function: told `(owner, token)` by
+/// [`detach`] (Linux `pci_device_remove` → `drv->remove(pci_dev)`) before
+/// the function's device context is retired; `true` when the module had a
+/// remove callback for it. Runs outside every context lock.
+pub type ModuleRemoveHook = fn(owner: u64, token: u64) -> bool;
+
+static MODULE_REMOVE_HOOK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Install the module remove hook (the module subsystem does).
+pub fn set_module_remove_hook(hook: ModuleRemoveHook) {
+    MODULE_REMOVE_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// Run the module remove hook for a module-bound function.
+fn call_module_remove(owner: u64, token: u64) -> bool {
+    let hook = MODULE_REMOVE_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if hook == 0 {
+        return false;
+    }
+    // SAFETY: only `set_module_remove_hook` stores here, and it stores a
+    // `ModuleRemoveHook` address.
+    let hook: ModuleRemoveHook = unsafe { core::mem::transmute(hook) };
+    hook(owner, token)
 }
 
 /// The module context bound to `addr`, as `(owner, token)`.
