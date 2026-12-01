@@ -926,7 +926,8 @@ kernel_test_in!("drivers/net/aqc113", smoke_aqc_data_vector_layout);
 // ── netdev helpers ──────────────────────────────────────────────────
 
 fn smoke_aqc_data_netdev_helpers() -> TestResult {
-    use crate::netdev::{aq_ndev_offloads, netdev_pick_tx, vlan_reinsert};
+    use crate::netdev::{aq_ndev_offloads, netdev_pick_tx};
+    use narf_net::vlan_reinsert;
     // Offload contract: B0 has HW_CSUM, RXCSUM, TSO + TSO6, CTAG_TX.
     let b0 = aq_ndev_offloads(HW_ATL_B0_CAPS_AQC107.hw_features);
     if !b0.tx_checksum || !b0.rx_checksum || b0.max_tso_bytes != 65536 || !b0.vlan_insert {
