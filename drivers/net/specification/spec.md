@@ -322,15 +322,24 @@ charge for the frame the driver builds.
 
 Every frame that is not new TCP data goes through the queue's qdisc
 (`TxQueue`, Linux's default `pfifo_fast` under `mq`): the stack picks the
-queue (`tx_select_queue_skb`); a running queue with an empty qdisc sends at
-once (`TCQ_F_CAN_BYPASS`); a stopped queue, or one with frames waiting,
-enqueues the frame in band `PRIO2BAND[priority & 15]` (three bands,
-`tx_queue_len` frames each, a full band drops: `NET_XMIT_DROP`). A busy
-refusal requeues the frame ahead of the bands (`dev_requeue_skb`): a
+queue (`tx_select_queue_skb`); an empty qdisc whose run the sender takes
+sends at once (`TCQ_F_NOLOCK`: `nolock_qdisc_is_empty` + `qdisc_run_begin`,
+`TCQ_F_CAN_BYPASS`); otherwise the frame is enqueued in band
+`PRIO2BAND[priority & 15]` (three bands, `tx_queue_len` frames each, a full
+band drops: `NET_XMIT_DROP`). A busy refusal, or a bypassing frame that
+finds the queue stopped, is requeued at the head (`dev_requeue_skb`): a
 `try_xmit_requeue` that hands it back, or an ordinary-hook refusal from a
 driver that stopped its queue. `run_wakeups` runs the qdisc first
-(`net_tx_action` → `qdisc_run`, one runner at a time, stopping at a stopped
-queue or a busy refusal) and then resumes waiting connections. No send path
+(`qdisc_run`, one runner at a time, stopping at a stopped queue or a busy
+refusal) and then resumes waiting connections. What a run cannot finish —
+a busy refusal on a queue the driver did not stop, a contended run, the
+`dev_tx_weight` quota (`txq::DEV_TX_WEIGHT`, 64 frames) spent — sets
+`__QDISC_STATE_MISSED`, and `qdisc_run_end` schedules the qdisc
+(`TxQueue::netif_schedule`, `__netif_schedule`) on the CPU's output queue;
+`txq::net_tx_action(cpu)`, a work on that CPU's `system_highpri_wq` pool
+(NARF's `NET_TX_SOFTIRQ`), runs it again. A stopped queue is marked
+draining instead (`qdisc_maybe_clear_missed`) and runs at the driver's
+wake. A deactivated queue is never scheduled. No send path
 offers a frame to a stopped queue (`netif_xmit_frozen_or_stopped`);
 `PACKET_QDISC_BYPASS` frames skip the qdisc and are refused on a stopped
 queue (`__dev_direct_xmit`). A queue the driver replaced has its qdisc reset

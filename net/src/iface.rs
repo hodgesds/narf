@@ -2931,13 +2931,16 @@ impl NetIfaceSnapshot {
 
     /// `__dev_queue_xmit` for a device with a transmit-queue contract:
     /// `netdev_core_pick_tx` ([`crate::txq::TxBackpressure::tx_select_queue_skb`]),
-    /// then `__dev_xmit_skb` on that queue's qdisc. A running queue with an
-    /// empty qdisc sends the frame at once (`TCQ_F_CAN_BYPASS` →
-    /// `sch_direct_xmit`); a busy refusal requeues it (`dev_requeue_skb`).
-    /// A stopped queue, or one with frames waiting, enqueues it
-    /// (`pfifo_fast_enqueue`, `tx_queue_len` per band); a full band drops it
-    /// (`NET_XMIT_DROP`, `Err`). Taps see a frame each time the driver is
-    /// offered it (`dev_hard_start_xmit` → `dev_queue_xmit_nit`).
+    /// then `__dev_xmit_skb` on that queue's `TCQ_F_NOLOCK` qdisc. An empty
+    /// qdisc (`nolock_qdisc_is_empty`) whose run this sender takes
+    /// (`qdisc_run_begin`) sends the frame at once (`TCQ_F_CAN_BYPASS` →
+    /// `sch_direct_xmit`): a stopped queue or a busy refusal requeues it
+    /// (`dev_requeue_skb`) and the run owed is scheduled (`qdisc_run_end` →
+    /// `__netif_schedule`). Otherwise the frame is enqueued
+    /// (`pfifo_fast_enqueue`, `tx_queue_len` per band; a full band drops it,
+    /// `NET_XMIT_DROP`, `Err`) and the qdisc run. Taps see a frame each time
+    /// the driver is offered it (`dev_hard_start_xmit` →
+    /// `dev_queue_xmit_nit`).
     fn dev_queue_xmit(
         &self,
         driver: &Arc<dyn crate::txq::TxBackpressure>,
@@ -2971,7 +2974,35 @@ impl NetIfaceSnapshot {
             protocol,
             origin: origin.weak(),
         };
-        if !txq.is_stopped() && txq.qdisc_len() == 0 {
+        // `__dev_xmit_skb` for a `TCQ_F_NOLOCK` qdisc: an empty qdisc this
+        // sender can run takes the frame straight to the driver
+        // (`TCQ_F_CAN_BYPASS` → `sch_direct_xmit`), inside the run.
+        if txq.nolock_qdisc_is_empty() && txq.qdisc_run_begin() {
+            // "Retest nolock_qdisc_is_empty() within the protection of
+            // q->seqlock to protect from racing with requeuing."
+            if !txq.nolock_qdisc_is_empty() {
+                let rc = self.qdisc_enqueue(&txq, q, skb, len, |f| qdisc_skb(f));
+                txq.qdisc_run_locked(Some(self));
+                txq.qdisc_run_end();
+                return rc;
+            }
+            // `sch_direct_xmit`: a stopped queue takes nothing and the frame
+            // is requeued (`qdisc_maybe_clear_missed`, `dev_requeue_skb`).
+            if txq.xmit_stopped() {
+                txq.qdisc_maybe_clear_missed();
+                let rc = match self.qdisc_frame(skb, q) {
+                    Some(frame) => {
+                        txq.qdisc_requeue(self, q, qdisc_skb(frame));
+                        Ok(())
+                    }
+                    None => {
+                        record_tx_result_dev(self, len, false);
+                        Err(())
+                    }
+                };
+                txq.qdisc_run_end();
+                return rc;
+            }
             crate::raw_sock::dev_queue_xmit_nit(self, skb.bytes(), protocol, origin.get());
             let (sent, requeue) = if driver.tx_uses_picked_queue() {
                 match skb {
@@ -3007,22 +3038,45 @@ impl NetIfaceSnapshot {
                     TxSkb::Owned(frame) => (self.owned_hook(frame, meta).is_ok(), None),
                 }
             };
-            if let Some(frame) = requeue {
+            let rc = if let Some(frame) = requeue {
                 txq.qdisc_requeue(self, q, qdisc_skb(frame));
-                return Ok(());
-            }
-            record_tx_result_dev(self, len, sent);
-            return if sent { Ok(()) } else { Err(()) };
+                Ok(())
+            } else {
+                record_tx_result_dev(self, len, sent);
+                // `sch_direct_xmit` returned true: send what queued behind.
+                if sent && !txq.nolock_qdisc_is_empty() {
+                    txq.qdisc_run_locked(Some(self));
+                }
+                if sent {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            };
+            txq.qdisc_run_end();
+            return rc;
         }
+        let rc = self.qdisc_enqueue(&txq, q, skb, len, |f| qdisc_skb(f));
+        txq.qdisc_run_on(self);
+        rc
+    }
+
+    /// `dev_qdisc_enqueue` → `pfifo_fast_enqueue` for a frame the qdisc keeps
+    /// ([`Self::qdisc_frame`]); a full band drops it (`NET_XMIT_DROP`).
+    fn qdisc_enqueue(
+        &self,
+        txq: &crate::txq::TxQueue,
+        q: u16,
+        skb: TxSkb<'_>,
+        len: usize,
+        wrap: impl FnOnce(crate::Frame) -> crate::txq::QdiscSkb,
+    ) -> Result<(), ()> {
         let Some(frame) = self.qdisc_frame(skb, q) else {
             record_tx_result_dev(self, len, false);
             return Err(());
         };
-        match txq.qdisc_enqueue(self, q, qdisc_skb(frame), self.tx_queue_len) {
-            Ok(()) => {
-                txq.qdisc_run_on(self);
-                Ok(())
-            }
+        match txq.qdisc_enqueue(self, q, wrap(frame), self.tx_queue_len) {
+            Ok(()) => Ok(()),
             Err(skb) => {
                 self.tx_return(skb.frame);
                 Err(())

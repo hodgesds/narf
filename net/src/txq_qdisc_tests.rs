@@ -2,7 +2,8 @@
 //! for a device with a transmit-queue contract. Expected values follow
 //! `net/sched/sch_generic.c` (`prio2band`, `pfifo_fast_enqueue` /
 //! `_dequeue`, `dev_requeue_skb`, `sch_direct_xmit`) and `net/core/dev.c`
-//! (`__dev_xmit_skb`, `__dev_direct_xmit`).
+//! (`__dev_xmit_skb`, `__dev_direct_xmit`, `__netif_schedule`,
+//! `net_tx_action`).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -49,6 +50,10 @@ struct QdiscNic {
     /// `(buffer length, lent)` of every frame offered: owned frames keep
     /// their DMA buffer, lent ones (`try_xmit_copy`) have none.
     offered: IrqSafeSpinLock<Vec<(usize, bool)>>,
+    /// With no room, answer busy without stopping the queue.
+    busy_without_stop: AtomicBool,
+    /// `xmit_more` of every frame posted.
+    more: IrqSafeSpinLock<Vec<bool>>,
 }
 
 impl QdiscNic {
@@ -64,6 +69,8 @@ impl QdiscNic {
             picked: AtomicBool::new(false),
             picks: IrqSafeSpinLock::new(Vec::new()),
             offered: IrqSafeSpinLock::new(Vec::new()),
+            busy_without_stop: AtomicBool::new(false),
+            more: IrqSafeSpinLock::new(Vec::new()),
         })
     }
     fn q(&self) -> Arc<TxQueue> {
@@ -71,7 +78,9 @@ impl QdiscNic {
     }
     fn take(&self, bytes: &[u8]) -> Result<(), TxRefusal> {
         if self.room.load(Ordering::SeqCst) == 0 {
-            self.q().stop();
+            if !self.busy_without_stop.load(Ordering::SeqCst) {
+                self.q().stop();
+            }
             return Err(TxRefusal::Busy);
         }
         self.room.fetch_sub(1, Ordering::SeqCst);
@@ -122,11 +131,14 @@ impl TxBackpressure for QdiscNic {
         &self,
         _q: u16,
         frame: crate::Frame,
-        _: crate::TxMeta,
+        meta: crate::TxMeta,
     ) -> Result<(), (TxRefusal, Option<crate::Frame>)> {
         self.offered.lock().push((frame.buf().len(), false));
         match self.take(frame.payload()) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.more.lock().push(meta.more);
+                Ok(())
+            }
             Err(r) if self.hand_back.load(Ordering::SeqCst) => Err((r, Some(frame))),
             Err(r) => Err((r, None)),
         }
@@ -144,6 +156,24 @@ fn frame(tag: u8) -> [u8; 60] {
     f[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
     f[14] = tag;
     f
+}
+
+/// The softirq runs where the test says (`__net_tx_action_for_test`) while
+/// this lives; dropping it runs what is still scheduled.
+struct InlineTxAction;
+
+impl InlineTxAction {
+    fn new() -> Self {
+        super::__set_tx_action_inline_for_test(true);
+        Self
+    }
+}
+
+impl Drop for InlineTxAction {
+    fn drop(&mut self) {
+        super::__net_tx_action_for_test();
+        super::__set_tx_action_inline_for_test(false);
+    }
 }
 
 fn setup(
@@ -174,11 +204,16 @@ fn send(dev: &iface::NetIfaceSnapshot, tag: u8, priority: u32) -> Result<(), ()>
     )
 }
 
-/// A stopped queue takes nothing from the driver path; its qdisc holds the
-/// frames in `pfifo_fast` bands (`prio2band`: priority 6 and 7 → band 0,
-/// 0 → band 1, 1 → band 2) and the wake pass sends band 0 first, each band
-/// in arrival order. The ordinary hook is never used for them.
+/// A stopped queue takes nothing from the driver path. The first frame,
+/// offered while the qdisc was empty, takes the bypass and finds the queue
+/// stopped in `sch_direct_xmit`: it is requeued (`dev_requeue_skb`, the
+/// qdisc's `gso_skb`) and the qdisc marked draining
+/// (`qdisc_maybe_clear_missed`), so the rest queue in the `pfifo_fast` bands
+/// (`prio2band`: priority 6 and 7 → band 0, 0 → band 1, 1 → band 2). The
+/// wake pass sends the requeued frame, then band 0 first, each band in
+/// arrival order. The ordinary hook is never used for them.
 fn txq_qdisc_stopped_queue_sends_by_band_at_the_wake() -> TestResult {
+    let _inline = InlineTxAction::new();
     let (nic, dev, name) = setup("qdisc%d");
     let q = nic.q();
     q.stop();
@@ -186,7 +221,7 @@ fn txq_qdisc_stopped_queue_sends_by_band_at_the_wake() -> TestResult {
         .iter()
         .map(|&(tag, prio)| send(&dev, tag, prio))
         .collect();
-    let held = q.qdisc_len();
+    let (held, requeues) = (q.qdisc_len(), q.qdisc_requeues());
     let early = nic.posted();
     kt_assert!(q.wake());
     q.run_wakeups();
@@ -195,14 +230,15 @@ fn txq_qdisc_stopped_queue_sends_by_band_at_the_wake() -> TestResult {
     iface::unregister(&name);
     kt_assert!(sent.iter().all(Result::is_ok), "a queued frame was refused");
     kt_assert_eq!(held, 5, "the stopped queue's qdisc did not hold the frames");
+    kt_assert_eq!(requeues, 1, "the bypassing frame was not requeued");
     kt_assert!(
         early.is_empty(),
         "the driver was offered a frame on a stopped queue"
     );
     kt_assert_eq!(
         order,
-        alloc::vec![2, 4, 1, 5, 3],
-        "not pfifo_fast band order"
+        alloc::vec![1, 2, 4, 5, 3],
+        "not gso_skb, then pfifo_fast band order"
     );
     kt_assert_eq!(hooked, 0, "a queued frame went through the ordinary hook");
     kt_assert_eq!(q.qdisc_len(), 0);
@@ -214,8 +250,10 @@ kernel_test_in!(
 );
 
 /// Each band holds `tx_queue_len` frames; the next is dropped
-/// (`qdisc_drop` → `NET_XMIT_DROP`) while another band still has room.
+/// (`qdisc_drop` → `NET_XMIT_DROP`) while another band still has room. The
+/// first frame is the requeued one (`gso_skb`), outside the bands.
 fn txq_qdisc_band_holds_tx_queue_len() -> TestResult {
+    let _inline = InlineTxAction::new();
     let (nic, _, name) = setup("qdisc%d");
     let _ = iface::with_features(&name, |e| e.tx_queue_len = 2);
     let dev = iface::lookup(&name).expect("registered");
@@ -225,12 +263,13 @@ fn txq_qdisc_band_holds_tx_queue_len() -> TestResult {
         send(&dev, 1, 0),
         send(&dev, 2, 0),
         send(&dev, 3, 0),
-        send(&dev, 4, 6),
+        send(&dev, 4, 0),
+        send(&dev, 5, 6),
     ];
     let (len, drops) = (q.qdisc_len(), q.qdisc_drops());
     iface::unregister(&name);
-    kt_assert_eq!(r, [Ok(()), Ok(()), Err(()), Ok(())]);
-    kt_assert_eq!(len, 3);
+    kt_assert_eq!(r, [Ok(()), Ok(()), Ok(()), Err(()), Ok(())]);
+    kt_assert_eq!(len, 4);
     kt_assert_eq!(drops, 1);
     TestResult::Pass
 }
@@ -242,6 +281,7 @@ kernel_test_in!("net/txq/qdisc", txq_qdisc_band_holds_tx_queue_len);
 /// it; the wake sends them in order. A driver on the picked queue gets
 /// every frame through the contract, none through the hook.
 fn txq_qdisc_busy_frame_is_requeued_first() -> TestResult {
+    let _inline = InlineTxAction::new();
     let (nic, dev, name) = setup("qdisc%d");
     nic.picked.store(true, Ordering::SeqCst);
     nic.room.store(1, Ordering::SeqCst);
@@ -275,6 +315,7 @@ kernel_test_in!("net/txq/qdisc", txq_qdisc_busy_frame_is_requeued_first);
 /// is `NETDEV_TX_BUSY` and the frame is requeued; the frames behind it
 /// queue, and the wake sends them through the contract in order.
 fn txq_qdisc_hook_refusal_on_a_stopped_queue_requeues() -> TestResult {
+    let _inline = InlineTxAction::new();
     let (nic, dev, name) = setup("qdisc%d");
     let q = nic.q();
     HOOK_REFUSES.store(true, Ordering::SeqCst);
@@ -340,6 +381,7 @@ kernel_test_in!("net/txq/qdisc", txq_qdisc_direct_xmit_skips_the_qdisc);
 /// qdisc reset when it runs: the waiting frames are dropped, never sent
 /// on a ring they were not queued for.
 fn txq_qdisc_replaced_queue_is_reset() -> TestResult {
+    let _inline = InlineTxAction::new();
     let (nic, dev, name) = setup("qdisc%d");
     let old = nic.q();
     old.stop();
@@ -362,6 +404,134 @@ fn txq_qdisc_replaced_queue_is_reset() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/txq/qdisc", txq_qdisc_replaced_queue_is_reset);
+
+/// A busy refusal on a queue the driver did not stop is retried from the
+/// softirq, not left for a wake that never comes: `dev_requeue_skb` sets
+/// `__QDISC_STATE_MISSED`, `qdisc_run_end` schedules the qdisc
+/// (`__netif_schedule`), and `net_tx_action` runs it again. A refusal that
+/// persists is requeued and rescheduled each time; once the driver takes
+/// frames the queue drains in order.
+fn txq_qdisc_busy_without_stop_is_retried_by_net_tx_action() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let (nic, dev, name) = setup("qdisc%d");
+    nic.picked.store(true, Ordering::SeqCst);
+    nic.busy_without_stop.store(true, Ordering::SeqCst);
+    nic.room.store(0, Ordering::SeqCst);
+    let q = nic.q();
+    let r = [send(&dev, 1, 0), send(&dev, 2, 0)];
+    let (stopped, len, sched) = (q.is_stopped(), q.qdisc_len(), q.qdisc_scheduled());
+    // Still busy: requeued and scheduled again.
+    let ran = super::__net_tx_action_for_test();
+    let (len_busy, sched_busy, requeues) = (q.qdisc_len(), q.qdisc_scheduled(), q.qdisc_requeues());
+    nic.room.store(u32::MAX, Ordering::SeqCst);
+    let ran_again = super::__net_tx_action_for_test();
+    let (order, left, sched_after) = (nic.posted(), q.qdisc_len(), q.qdisc_scheduled());
+    iface::unregister(&name);
+    kt_assert_eq!(r, [Ok(()), Ok(())]);
+    kt_assert!(!stopped, "the driver stopped the queue");
+    kt_assert_eq!(len, 2);
+    kt_assert!(sched, "the busy refusal did not schedule the qdisc");
+    kt_assert_eq!(ran, 1);
+    kt_assert!(
+        len_busy == 2 && sched_busy,
+        "a persisting refusal was not rescheduled"
+    );
+    // The bypass, the second sender's run and the softirq's retry each
+    // requeue the refused frame (`qstats.requeues`).
+    kt_assert_eq!(requeues, 3);
+    kt_assert_eq!(ran_again, 1);
+    kt_assert_eq!(order, alloc::vec![1, 2], "the retry lost the order");
+    kt_assert!(left == 0 && !sched_after);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/txq/qdisc",
+    txq_qdisc_busy_without_stop_is_retried_by_net_tx_action
+);
+
+/// `__qdisc_run` sends at most `dev_tx_weight` (64) frames, then leaves the
+/// rest to `net_tx_action` (`__QDISC_STATE_MISSED` → `__netif_schedule`).
+fn txq_qdisc_run_stops_at_dev_tx_weight() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let (nic, dev, name) = setup("qdisc%d");
+    nic.picked.store(true, Ordering::SeqCst);
+    let q = nic.q();
+    q.stop();
+    let sent = (0..100u32)
+        .filter(|i| send(&dev, *i as u8, 0).is_ok())
+        .count();
+    kt_assert!(q.wake());
+    q.run_wakeups();
+    let (first_run, left, sched) = (nic.posted().len(), q.qdisc_len(), q.qdisc_scheduled());
+    super::__net_tx_action_for_test();
+    let (all, left_after) = (nic.posted(), q.qdisc_len());
+    iface::unregister(&name);
+    kt_assert_eq!(sent, 100);
+    kt_assert_eq!(super::DEV_TX_WEIGHT.load(Ordering::Relaxed), 64);
+    kt_assert_eq!(first_run, 64, "the wake pass did not stop at the quota");
+    kt_assert!(
+        left == 36 && sched,
+        "the rest was not handed to the softirq"
+    );
+    kt_assert_eq!(all.len(), 100);
+    kt_assert!(
+        all.iter().enumerate().all(|(i, t)| *t == i as u8),
+        "frames left out of order"
+    );
+    kt_assert_eq!(left_after, 0);
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/qdisc", txq_qdisc_run_stops_at_dev_tx_weight);
+
+/// A sender that finds the qdisc running (`qdisc_run_begin` fails) enqueues
+/// and marks the run owed (`MISSED`); the runner's `qdisc_run_end`
+/// schedules it and the softirq sends the frame.
+fn txq_qdisc_contended_run_is_rescheduled() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let (nic, dev, name) = setup("qdisc%d");
+    nic.picked.store(true, Ordering::SeqCst);
+    let q = nic.q();
+    // Another CPU's run.
+    kt_assert!(q.qdisc_run_begin());
+    let r = send(&dev, 7, 0);
+    let (posted_during, len) = (nic.posted(), q.qdisc_len());
+    q.qdisc_run_end();
+    let sched = q.qdisc_scheduled();
+    super::__net_tx_action_for_test();
+    let posted = nic.posted();
+    iface::unregister(&name);
+    kt_assert_eq!(r, Ok(()));
+    kt_assert!(
+        posted_during.is_empty() && len == 1,
+        "the frame bypassed a running qdisc"
+    );
+    kt_assert!(sched, "qdisc_run_end did not schedule the owed run");
+    kt_assert_eq!(posted, alloc::vec![7]);
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/qdisc", txq_qdisc_contended_run_is_rescheduled);
+
+/// A deactivated qdisc (`noop_qdisc`) is never scheduled
+/// (`__QDISC_STATE_DEACTIVATED` in `__netif_schedule`).
+fn txq_qdisc_deactivated_is_not_scheduled() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let q = TxQueue::new(TxQueueGeometry {
+        ring_len: 64,
+        max_frame_descs: 2,
+    });
+    q.deactivate();
+    q.netif_schedule();
+    let off = q.qdisc_scheduled();
+    q.activate();
+    q.netif_schedule();
+    let on = q.qdisc_scheduled();
+    super::__net_tx_action_for_test();
+    kt_assert!(!off, "a deactivated qdisc was scheduled");
+    kt_assert!(on);
+    kt_assert!(!q.qdisc_scheduled(), "net_tx_action left SCHED set");
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/qdisc", txq_qdisc_deactivated_is_not_scheduled);
 
 // ── skb fields reaching queue selection (`net/tx-skb`) ─────────────────
 

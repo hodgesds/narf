@@ -1897,7 +1897,12 @@ delayed-ACK timer (`__tcp_send_ack`'s fallback); an RTO retransmission is
 retried after `min(RTO, TCP_RESOURCE_PROBE_INTERVAL)`; SYN, FIN and fast
 retransmissions are covered by their retransmission timers; RST and non-TCP
 frames are dropped and counted. A refusal from a driver that stopped its
-queue is requeued in the qdisc (`dev_requeue_skb`).
+queue is requeued in the qdisc (`dev_requeue_skb`). A run of the qdisc that
+cannot finish — a busy refusal the driver handed back on a running queue,
+a contended run, 64 frames sent (`txq::DEV_TX_WEIGHT`, `dev_tx_weight`) —
+is rescheduled on the CPU's output queue (`__netif_schedule`) and finished
+by `txq::net_tx_action`, a work on the CPU's high-priority workqueue pool
+(`NET_TX_SOFTIRQ`).
 
 ### Transmit watchdog (`watchdog`, Linux `dev_watchdog` / `ndo_tx_timeout`)
 
