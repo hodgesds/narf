@@ -3161,6 +3161,86 @@ kernel_test_in!(
     smoke_igc_refused_frame_returns_its_buffer_to_the_pool
 );
 
+/// Linux `igc_xmit_frame_ring` returns `NETDEV_TX_BUSY` from
+/// `igc_maybe_stop_tx` before `igc_tso` / `igc_tx_csum` touch the skb, and
+/// `dev_requeue_skb` keeps it at the head of the qdisc. A frame refused as
+/// busy therefore comes back to the requeue path byte for byte, still
+/// charged to its connection and not counted as rejected, and posts once
+/// the queue wakes.
+fn smoke_igc_busy_frame_is_handed_back_for_requeue() -> TestResult {
+    // Planning leaves the frame alone; the header writes are what prepare adds.
+    let original = tcp4(3000);
+    let Ok(plan) = TxPlan::plan(&original, TxMeta::with_tso(1460), 0, 1500) else {
+        return TestResult::Fail("a valid TSO frame was not planned");
+    };
+    let mut planned = original.clone();
+    plan.write_headers(&mut planned);
+    let mut prepared = original.clone();
+    check!(
+        TxPlan::prepare(&mut prepared, TxMeta::with_tso(1460), 0, 1500).is_ok()
+            && planned == prepared
+            && planned != original,
+        "plan + write_headers differ from prepare"
+    );
+
+    let q = Queue::new_sized(64, 64).unwrap();
+    let m = Model::new();
+    let account = narf_net::txq::TxAccount::new(0xfff1_0003, q.txq().clone());
+    let aware = crate::queue::TxOptions {
+        backpressure: true,
+        ..Default::default()
+    };
+    let mut posted = 0usize;
+    while q
+        .post_options(&m, 0, dma_frame(&tcp4(0)), TxMeta::plain(), 1500, aware)
+        .is_ok()
+    {
+        posted += 1;
+        check!(posted < 64, "the queue never pushed back");
+    }
+    check!(q.txq().is_stopped(), "the queue did not stop");
+    let mut frame = dma_frame(&original);
+    let len = frame.len();
+    frame.set_tx_charge(account.charge(len));
+    let back = match q.post_options_requeue(&m, 0, frame, TxMeta::with_tso(1460), 1500, aware) {
+        Err((IgcError::TxBusy, Some(frame))) => frame,
+        Err((IgcError::TxBusy, None)) => {
+            return TestResult::Fail("a busy frame was consumed instead of handed back")
+        }
+        _ => return TestResult::Fail("a stopped queue took a backpressured frame"),
+    };
+    check!(
+        back.payload() == &original[..],
+        "a busy frame came back with its headers rewritten"
+    );
+    check!(
+        account.queued() == len,
+        "a busy frame lost its connection's charge"
+    );
+    check!(
+        q.statistics()[3] == 0,
+        "a frame refused as busy was counted as rejected"
+    );
+    for slot in 0..posted {
+        complete_tx(&q, slot);
+    }
+    check!(
+        q.reclaim() == posted && !q.txq().is_stopped(),
+        "the drained ring stayed stopped"
+    );
+    check!(
+        q.post_options_requeue(&m, 0, back, TxMeta::with_tso(1460), 1500, aware)
+            .is_ok()
+            && q.statistics()[3] == 0,
+        "the requeued frame was refused after the wake"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/igc",
+    smoke_igc_busy_frame_is_handed_back_for_requeue
+);
+
 fn smoke_igc_txpool_rejected_frames_return_their_buffers() -> TestResult {
     // A refused frame's buffer goes back to its pool; a rejected one (a
     // closed traffic gate, a full ring for a sender that does not honour

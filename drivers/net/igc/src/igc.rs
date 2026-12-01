@@ -1275,6 +1275,25 @@ impl Igc {
         meta: TxMeta,
         queue: Option<usize>,
     ) -> Result<(), IgcError> {
+        self.submit_frame_requeue(frame, meta, queue)
+            .map_err(|(error, frame)| {
+                if let Some(frame) = frame {
+                    self.give_back(frame);
+                }
+                error
+            })
+    }
+    /// [`Self::submit_frame_on`] that hands back, untouched, a frame refused
+    /// with [`IgcError::TxBusy`] (`igc_xmit_frame_ring`'s `NETDEV_TX_BUSY`
+    /// leaves the skb to the caller); every other error consumes it.
+    // The refused frame comes back by value (no allocation on the busy path).
+    #[allow(clippy::result_large_err)]
+    fn submit_frame_requeue(
+        &self,
+        frame: Frame,
+        meta: TxMeta,
+        queue: Option<usize>,
+    ) -> Result<(), (IgcError, Option<Frame>)> {
         // An error before the frame reaches a ring gives its buffer back to
         // the queue it was built for (`Frame::queue`), as `post_options`
         // does for the errors it returns; dropping it shrank that queue's
@@ -1284,7 +1303,7 @@ impl Igc {
             Ok(q) => q,
             Err(error) => {
                 self.give_back(frame);
-                return Err(error);
+                return Err((error, None));
             }
         };
         // An operation on ring `q` alone (`igc_xmit_frame` takes only that
@@ -1293,14 +1312,14 @@ impl Igc {
             Ok(operation) => operation,
             Err(error) => {
                 self.give_back(frame);
-                return Err(error);
+                return Err((error, None));
             }
         };
         let options = match self.tx_options(q, queue.is_some(), timing) {
             Ok(options) => options,
             Err(error) => {
                 self.give_back(frame);
-                return Err(error);
+                return Err((error, None));
             }
         };
         // The reserved cookie is delivered (or failed) by maintenance after
@@ -1312,17 +1331,21 @@ impl Igc {
             tstamp.keep();
         }
         let result = match self.queues.get(q) {
-            Some(queue) => queue.post_options(&self.hw, q, frame, meta, self.mtu(), options),
+            Some(queue) => {
+                queue.post_options_requeue(&self.hw, q, frame, meta, self.mtu(), options)
+            }
             None => {
                 self.give_back(frame);
-                Err(IgcError::QueueTooSmall)
+                Err((IgcError::QueueTooSmall, None))
             }
         };
-        if result.is_err() && timing.timestamp_cookie.is_some() {
-            self.ptp.lock().pending[q] = None;
-        }
-        if result.is_err() && result != Err(IgcError::TxBusy) {
-            self.queues.note_tx_rejected(q);
+        if let Err((error, _)) = &result {
+            if timing.timestamp_cookie.is_some() {
+                self.ptp.lock().pending[q] = None;
+            }
+            if *error != IgcError::TxBusy {
+                self.queues.note_tx_rejected(q);
+            }
         }
         result
     }
@@ -1868,6 +1891,23 @@ impl narf_net::txq::TxBackpressure for Igc {
             .map_err(|e| match e {
                 IgcError::TxBusy => narf_net::txq::TxRefusal::Busy,
                 _ => narf_net::txq::TxRefusal::Dropped,
+            })
+    }
+    /// `dev_hard_start_xmit` → `igc_xmit_frame_ring` for a frame the qdisc
+    /// dequeued: `NETDEV_TX_BUSY` (the queue stopped, or the frame needs
+    /// more descriptors than are free) leaves the frame with the caller,
+    /// untouched, and `dev_requeue_skb` puts it back at the head of the
+    /// qdisc. Every other error frees it (`NETDEV_TX_OK` after `out_drop`).
+    fn try_xmit_requeue(
+        &self,
+        q: u16,
+        frame: Frame,
+        meta: TxMeta,
+    ) -> Result<(), (narf_net::txq::TxRefusal, Option<Frame>)> {
+        self.submit_frame_requeue(frame, meta, Some(usize::from(q)))
+            .map_err(|(e, frame)| match e {
+                IgcError::TxBusy => (narf_net::txq::TxRefusal::Busy, frame),
+                _ => (narf_net::txq::TxRefusal::Dropped, None),
             })
     }
     fn try_xmit_copy(

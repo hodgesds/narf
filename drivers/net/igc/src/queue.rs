@@ -737,11 +737,36 @@ impl Queue {
         &self,
         r: &impl Registers,
         q: usize,
-        mut frame: Frame,
+        frame: Frame,
         meta: TxMeta,
         mtu: u32,
         options: TxOptions,
     ) -> Result<(), IgcError> {
+        self.post_options_requeue(r, q, frame, meta, mtu, options)
+            .map_err(|(error, frame)| {
+                if let Some(frame) = frame {
+                    self.recycle(frame.into_parts().0);
+                }
+                error
+            })
+    }
+    /// [`Self::post_options`] for the qdisc (`dev_hard_start_xmit`): a frame
+    /// refused with [`IgcError::TxBusy`] comes back untouched, as
+    /// `igc_xmit_frame_ring` returns `NETDEV_TX_BUSY` without consuming the
+    /// skb, so the qdisc can requeue it (`dev_requeue_skb`). Every other
+    /// error consumes the frame and returns `None`.
+    // The refused frame comes back by value, as Linux keeps the skb for
+    // `dev_requeue_skb`; boxing it would allocate on the busy path.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn post_options_requeue(
+        &self,
+        r: &impl Registers,
+        q: usize,
+        mut frame: Frame,
+        meta: TxMeta,
+        mtu: u32,
+        options: TxOptions,
+    ) -> Result<(), (IgcError, Option<Frame>)> {
         // A frame this returns an error for was not posted: its buffer goes
         // back to the pool a completion would return it to (`recycle`), as
         // a refusal's does. Dropped, it freed the buffer and shrank the
@@ -749,13 +774,15 @@ impl Queue {
         if self.gate_closed.load(Ordering::Acquire) {
             self.tx.lock().rejects += 1;
             self.recycle(frame.into_parts().0);
-            return Err(IgcError::Other("traffic gate closed"));
+            return Err((IgcError::Other("traffic gate closed"), None));
         }
-        let mut plan = match TxPlan::prepare(frame.payload_mut(), meta, q, mtu) {
+        // The headers are rewritten only once the frame is certain to be
+        // posted, below: a busy refusal hands back the frame as it came.
+        let mut plan = match TxPlan::plan(frame.payload(), meta, q, mtu) {
             Ok(plan) => plan,
             Err(error) => {
                 self.recycle(frame.into_parts().0);
-                return Err(error);
+                return Err((error, None));
             }
         };
         plan.command |= options.command;
@@ -776,7 +803,7 @@ impl Queue {
                 Ok(b) => b,
                 Err(error) => {
                     self.recycle(frame.into_parts().0);
-                    return Err(error);
+                    return Err((error, None));
                 }
             };
             b.as_mut_slice()[..60].fill(0);
@@ -806,20 +833,22 @@ impl Queue {
             self.txq.refused();
             fence(Ordering::Release);
             r.write(0xe018 + q as u64 * 0x40, tx.next as u32);
-            // The frame was not posted, so its buffer goes back where a
-            // completed frame's does. Dropping it instead freed the pages
-            // and shrank the queue's zero-copy pool by one per refusal, for
-            // good. `into_parts` returns the charge.
-            self.recycle(frame.into_parts().0);
-            return Err(IgcError::TxBusy);
+            // The frame was not posted and is handed back unmodified, with
+            // its charge: `post_options` returns its buffer where a
+            // completed frame's goes (dropping it freed the pages and shrank
+            // the queue's zero-copy pool by one per refusal, for good), the
+            // qdisc requeues it.
+            return Err((IgcError::TxBusy, Some(frame)));
         }
         if needed > free {
             tx.rejects += 1;
             fence(Ordering::Release);
             r.write(0xe018 + q as u64 * 0x40, tx.next as u32);
             self.recycle(frame.into_parts().0);
-            return Err(IgcError::QueueTooSmall);
+            return Err((IgcError::QueueTooSmall, None));
         }
+        // `igc_tso` / `igc_tx_csum`: the frame is posted from here on.
+        plan.write_headers(frame.payload_mut());
         let mut slot = tx.next;
         if empty {
             let frame = empty_candidate.expect("future launch allocated empty frame");
