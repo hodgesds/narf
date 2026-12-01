@@ -1239,7 +1239,16 @@ fn smoke_aqc1xx_ptp_b1_init_phc_and_rings() -> TestResult {
     kt_assert_eq!(clock.adjfine(65_536), Ok(()));
     kt_assert_eq!(fw.last_req(), b0_adj_freq_req(&B0_ADJ_FREQ[1].1));
     kt_assert_eq!(clock.frequency_ppb(), 1000);
-    kt_assert_eq!(clock.adjfine(1i64 << 40), Err(34));
+    // Beyond max_adj: the PTP core's -ERANGE (`ptp_clock_adjtime`); the
+    // driver is not asked.
+    let mut tx = narf_time::phc::PhcTimex {
+        modes: narf_time::phc::ADJ_FREQUENCY,
+        freq: 1i64 << 40,
+        ..Default::default()
+    };
+    kt_assert_eq!(narf_time::phc::clock_adjtime(&*clock, &mut tx), Err(34));
+    kt_assert_eq!(fw.last_req(), b0_adj_freq_req(&B0_ADJ_FREQ[1].1));
+    kt_assert_eq!(clock.frequency_ppb(), 1000);
     kt_assert_eq!(clock.set_ns(5_000_000_000_000), Ok(()));
     kt_assert_eq!(clock.read_ns(), Ok(5_000_000_000_000));
     kt_assert_eq!(clock.adjust(1_000, 0), Ok(()));

@@ -1947,15 +1947,13 @@ impl HardwareClock for AqPtpClock {
     fn max_adjust_ppb(&self) -> u32 {
         AQ_PTP_MAX_ADJ
     }
-    /// `aq_ptp_adjfine`, behind the PTP core's `max_adj` bound
-    /// (`ptp_clock_adjtime`: -ERANGE), which NARF's PHC core does not
-    /// apply itself.
+    /// `aq_ptp_adjfine`. The `max_adj` bound (-ERANGE) is the PTP core's
+    /// (`narf_time::phc::clock_adjtime`, Linux `ptp_clock_adjtime`); the
+    /// dialed frequency it reads back is recorded here after a successful
+    /// call.
     fn adjfine(&self, scaled_ppm: i64) -> Result<(), i32> {
-        let ppb = narf_time::phc::scaled_ppm_to_ppb(scaled_ppm);
-        if ppb > i64::from(AQ_PTP_MAX_ADJ) || ppb < -i64::from(AQ_PTP_MAX_ADJ) {
-            return Err(crate::hw::ERANGE);
-        }
         self.with_ptp(|g| aq_ptp_adjfine(g, scaled_ppm))??;
+        let ppb = narf_time::phc::scaled_ppm_to_ppb(scaled_ppm);
         self.dialed_ppb.store(ppb as i32, Ordering::Release);
         Ok(())
     }
