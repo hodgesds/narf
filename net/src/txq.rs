@@ -1121,6 +1121,68 @@ pub fn __net_tx_action_for_test() -> usize {
     ran
 }
 
+// ── link watch (`net/core/link_watch.c`, `sch_generic.c` `dev_activate` /
+// `dev_deactivate`) for every device with a transmit-queue contract ──────
+
+/// `netif_carrier_ok` as the link watch reads it: the carrier the driver
+/// last reported, or on for a driver that never reported one (Linux's
+/// `__LINK_STATE_NOCARRIER` starts clear; `netif_carrier_off` sets it).
+fn carrier_ok(dev: &crate::iface::NetIfaceSnapshot) -> bool {
+    dev.carrier || !dev.carrier_known
+}
+
+fn for_each_tx_queue(dev: &crate::iface::NetIfaceSnapshot, f: impl Fn(&Arc<TxQueue>)) {
+    let Some(driver) = dev.tx_backpressure() else {
+        return;
+    };
+    for q in 0..driver.tx_queue_count() {
+        if let Some(txq) = driver.tx_queue(q) {
+            f(&txq);
+        }
+    }
+}
+
+/// `dev_activate`: with carrier, every queue gets its qdisc back
+/// (`transition_one_qdisc`); without, "Delay activation until next
+/// carrier-on event".
+pub fn dev_activate(dev: &crate::iface::NetIfaceSnapshot) {
+    if !carrier_ok(dev) {
+        return;
+    }
+    for_each_tx_queue(dev, |q| q.activate());
+}
+
+/// `dev_deactivate`: every queue's qdisc becomes `noop_qdisc`
+/// (`dev_deactivate_queue`) and what waited in it is dropped
+/// (`dev_reset_queue`), pool buffers back to their pools.
+pub fn dev_deactivate(dev: &crate::iface::NetIfaceSnapshot) {
+    for_each_tx_queue(dev, |q| {
+        q.active.store(false, Ordering::SeqCst);
+        q.qdisc_purge(Some(dev));
+    });
+}
+
+/// `linkwatch_do_dev` for a carrier change: an up device (`IFF_UP`) is
+/// activated with carrier and deactivated without. NARF runs it when the
+/// driver reports the change, as Linux's urgent events are; Linux defers
+/// a carrier loss to the next `linkwatch_event` (at most a second).
+pub fn linkwatch_do_dev(dev: &crate::iface::NetIfaceSnapshot) {
+    if !dev.link_up {
+        return;
+    }
+    if carrier_ok(dev) {
+        dev_activate(dev);
+    } else {
+        dev_deactivate(dev);
+    }
+}
+
+/// A driver installed or replaced its transmit-queue contract: an up
+/// device's new queues take the state the link watch gave the device.
+pub fn linkwatch_attach(dev: &crate::iface::NetIfaceSnapshot) {
+    linkwatch_do_dev(dev);
+}
+
 /// What `dev_hard_start_xmit` did with a frame from the qdisc.
 // `Busy` carries the frame back by value for the requeue (no allocation on
 // the busy path).

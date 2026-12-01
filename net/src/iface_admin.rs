@@ -153,9 +153,11 @@ impl Effects {
         else {
             return;
         };
-        // `__dev_close_many`: NETDEV_GOING_DOWN before `ndo_stop`.
+        // `__dev_close_many`: NETDEV_GOING_DOWN, then `dev_deactivate_many`
+        // (`noop_qdisc` on every queue), before `ndo_stop`.
         if !event.up() && event.current() {
             nn::call_netdevice_notifiers(nn::NETDEV_GOING_DOWN, &event.snapshot);
+            crate::txq::dev_deactivate(&event.snapshot);
         }
         // Neither IFACES, Registry nor PUBLISH is held over driver code.
         if let Some(target) = target {
@@ -166,6 +168,11 @@ impl Effects {
             if event.current() {
                 legacy(event.name(), event.up());
             }
+        }
+        // `__dev_open`: `ndo_open`, then `dev_activate` (which waits for
+        // carrier).
+        if event.up() && event.current() {
+            crate::txq::dev_activate(&event.snapshot);
         }
         // A reentrant callback may retire/rebind or reverse the transition.
         // Serialize this final original-event check with registration/mode

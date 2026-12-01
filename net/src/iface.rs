@@ -239,6 +239,10 @@ pub struct NetIfaceEntry {
     /// Physical carrier/link-mode state, distinct from administrative
     /// `link_up` (IFF_UP). Drivers update it from hardware observations.
     pub carrier: bool,
+    /// The driver has reported carrier at least once. Until then the
+    /// device counts as having carrier for the link watch (Linux's
+    /// `__LINK_STATE_NOCARRIER` starts clear).
+    pub carrier_known: bool,
     pub carrier_changes: u32,
     pub carrier_up_count: u32,
     pub carrier_down_count: u32,
@@ -1368,6 +1372,7 @@ fn register_inner(
         .as_ref()
         .is_some_and(|old| old.carrier && old.link_layer == LinkLayer::Ethernet)
         || name == "lo";
+    let carrier_known = old.as_ref().is_some_and(|old| old.carrier_known);
     let carrier_changes = old.as_ref().map_or(0, |old| old.carrier_changes);
     let carrier_up_count = old.as_ref().map_or(0, |old| old.carrier_up_count);
     let carrier_down_count = old.as_ref().map_or(0, |old| old.carrier_down_count);
@@ -1439,6 +1444,7 @@ fn register_inner(
         proto_down,
         threaded,
         carrier,
+        carrier_known,
         carrier_changes,
         carrier_up_count,
         carrier_down_count,
@@ -2332,6 +2338,7 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         proto_down: false,
         threaded: false,
         carrier: true,
+        carrier_known: true,
         carrier_changes: 0,
         carrier_up_count: 0,
         carrier_down_count: 0,
@@ -2449,6 +2456,8 @@ pub struct NetIfaceSnapshot {
     pub proto_down: bool,
     pub threaded: bool,
     pub carrier: bool,
+    /// See `NetIfaceEntry::carrier_known`.
+    pub carrier_known: bool,
     pub carrier_changes: u32,
     pub carrier_up_count: u32,
     pub carrier_down_count: u32,
@@ -3261,6 +3270,7 @@ fn snapshot(entry: &NetIfaceEntry) -> NetIfaceSnapshot {
         proto_down: entry.proto_down,
         threaded: entry.threaded,
         carrier: entry.carrier,
+        carrier_known: entry.carrier_known,
         carrier_changes: entry.carrier_changes,
         carrier_up_count: entry.carrier_up_count,
         carrier_down_count: entry.carrier_down_count,
@@ -3310,7 +3320,7 @@ fn with_dev<R>(net_ns_id: u64, ifindex: u32, f: impl FnOnce(&mut NetIfaceEntry) 
 /// on TCP offers its data through [`crate::txq::TxBackpressure::try_xmit`]
 /// and waits when a queue is stopped instead of losing the segment.
 pub fn set_tx_backpressure(name: &str, driver: Arc<dyn crate::txq::TxBackpressure>) -> bool {
-    {
+    let dev = {
         let mut g = IFACES.lock();
         let Some(e) = g
             .as_mut()
@@ -3319,7 +3329,11 @@ pub fn set_tx_backpressure(name: &str, driver: Arc<dyn crate::txq::TxBackpressur
             return false;
         };
         e.tx_backpressure = Some(driver);
-    }
+        snapshot(e)
+    };
+    // An up device's new queues get the qdisc state the link watch gave
+    // the device (`dev_activate` after `netif_set_real_num_tx_queues`).
+    crate::txq::linkwatch_attach(&dev);
     // `queues/tx-<n>/` follow the device's queues
     // (`netdev_queue_update_kobjects`).
     net_sysfs_notify(NetSysfsEvent::Updated(name));
@@ -3756,6 +3770,7 @@ fn update_link_metadata(
     duplex: Option<LinkDuplex>,
 ) -> Option<NetIfaceSnapshot> {
     let changed = entry.carrier != carrier;
+    entry.carrier_known = true;
     if entry.carrier != carrier {
         entry.carrier = carrier;
         entry.carrier_changes = entry.carrier_changes.saturating_add(1);
@@ -3770,9 +3785,12 @@ fn update_link_metadata(
     (changed && entry.link_up).then(|| snapshot(entry))
 }
 
-/// NETDEV_CHANGE for a carrier change [`update_link_metadata`] reported.
+/// `linkwatch_do_dev` for a carrier change [`update_link_metadata`]
+/// reported on an up device: `dev_activate` / `dev_deactivate`, then
+/// NETDEV_CHANGE (`netif_state_change`).
 fn notify_state_change(dev: Option<NetIfaceSnapshot>) {
     if let Some(dev) = dev {
+        crate::txq::linkwatch_do_dev(&dev);
         crate::netdev_notifier::call_netdevice_notifiers(
             crate::netdev_notifier::NETDEV_CHANGE,
             &dev,

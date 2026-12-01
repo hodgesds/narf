@@ -635,6 +635,103 @@ fn txq_bql_holds_frames_in_the_qdisc_and_bulks() -> TestResult {
 }
 kernel_test_in!("net/txq/bql", txq_bql_holds_frames_in_the_qdisc_and_bulks);
 
+// ── link watch (`net/txq/linkwatch`) ──────────────────────────────────
+
+/// `linkwatch_do_dev` for any driver with a transmit-queue contract: on an
+/// up device a reported carrier loss puts `noop_qdisc` on its queues
+/// (`dev_deactivate`: what waited is dropped, a frame sent is dropped and
+/// counted in `tx_dropped` while the sender sees success, `NET_XMIT_CN`) and
+/// carrier back attaches them (`dev_activate`). `dev_close` deactivates;
+/// `dev_open` activates only with carrier ("Delay activation until next
+/// carrier-on event"). A driver that never reported carrier counts as having
+/// it.
+fn txq_linkwatch_follows_carrier_and_admin_state() -> TestResult {
+    let _inline = InlineTxAction::new();
+    let (nic, _, name) = setup("lwatch%d");
+    let q = nic.q();
+    iface::set_link_state(&name, true);
+    let never_reported = q.is_active();
+    iface::set_link_metadata(&name, true, Some(1000), None);
+    let on = q.is_active();
+    q.stop();
+    let dev = iface::lookup(&name).expect("registered");
+    let _ = send(&dev, 1, 0);
+    let held = q.qdisc_len();
+    iface::set_link_metadata(&name, false, None, None);
+    let (off, purged) = (!q.is_active(), q.qdisc_len());
+    let drops_before = iface::lookup(&name).map_or(0, |d| d.stats.tx_drop);
+    let dev = iface::lookup(&name).expect("registered");
+    let noop = send(&dev, 2, 0);
+    let drops_after = iface::lookup(&name).map_or(0, |d| d.stats.tx_drop);
+    let _ = q.wake();
+    iface::set_link_metadata(&name, true, Some(1000), None);
+    let back = q.is_active();
+    iface::set_link_state(&name, false);
+    let closed = !q.is_active();
+    iface::set_link_metadata(&name, false, None, None);
+    iface::set_link_state(&name, true);
+    let opened_without_carrier = q.is_active();
+    iface::set_link_metadata(&name, true, Some(1000), None);
+    let opened_with_carrier = q.is_active();
+    let posted = nic.posted();
+    iface::unregister(&name);
+    kt_assert!(
+        never_reported,
+        "a device that never reported carrier was deactivated"
+    );
+    kt_assert!(on);
+    kt_assert_eq!(held, 1);
+    kt_assert!(off && purged == 0, "carrier loss did not reset the qdisc");
+    kt_assert_eq!(noop, Ok(()), "noop_enqueue is NET_XMIT_CN");
+    kt_assert_eq!(
+        drops_after,
+        drops_before + 1,
+        "noop_qdisc did not count tx_dropped"
+    );
+    kt_assert!(back, "carrier on did not dev_activate");
+    kt_assert!(closed, "dev_close did not dev_deactivate");
+    kt_assert!(
+        !opened_without_carrier,
+        "dev_open activated without carrier"
+    );
+    kt_assert!(opened_with_carrier);
+    kt_assert!(
+        posted.is_empty(),
+        "a frame reached the driver through noop_qdisc"
+    );
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/txq/linkwatch",
+    txq_linkwatch_follows_carrier_and_admin_state
+);
+
+/// A contract installed on an up device without carrier starts
+/// deactivated, as `dev_activate` left the device.
+fn txq_linkwatch_new_contract_takes_the_device_state() -> TestResult {
+    let _inline = InlineTxAction::new();
+    HOOKED.lock().clear();
+    let name = iface::register("lwatch%d", [2, 0, 0, 0, 0, 3], hook);
+    iface::set_link_state(&name, true);
+    iface::set_link_metadata(&name, false, None, None);
+    let nic = QdiscNic::new();
+    let _ = iface::set_tx_backpressure(&name, nic.clone());
+    let inactive = !nic.q().is_active();
+    iface::set_link_metadata(&name, true, None, None);
+    let active = nic.q().is_active();
+    iface::unregister(&name);
+    kt_assert!(
+        inactive,
+        "a carrier-less up device's new queues were active"
+    );
+    kt_assert!(active);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/txq/linkwatch",
+    txq_linkwatch_new_contract_takes_the_device_state
+);
+
 // ── skb fields reaching queue selection (`net/tx-skb`) ─────────────────
 
 /// `rt_tos2priority` is `route.c`'s `ip_tos2prio[IPTOS_TOS(tos) >> 1]`:

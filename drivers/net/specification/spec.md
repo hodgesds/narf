@@ -361,7 +361,14 @@ the next time it runs. `qdisc_len()`, `qdisc_drops()` and
 `activate()` are `dev_deactivate` / `dev_activate` (`noop_qdisc` while
 deactivated: a frame offered is dropped and counted in `tx_dropped`, and
 the sender sees success, `NET_XMIT_CN`; what waited is dropped); a queue
-starts active.
+starts active. The core's link watch drives them for every device with the
+contract: a carrier change the driver reports (`iface::set_link_metadata*`)
+on an up device is `linkwatch_do_dev` (`txq::dev_activate` with carrier,
+`txq::dev_deactivate` without, before NETDEV_CHANGE), `dev_close`
+deactivates after NETDEV_GOING_DOWN, `dev_open` activates if the device has
+carrier, and `set_tx_backpressure` on an up device gives the new queues the
+device's state. A driver that never reported carrier counts as having it
+(`NetIfaceEntry::carrier_known`). A driver need not call them itself.
 
 `TxQueue::stopped_too_long(now, threshold)` lets the driver's periodic task
 report a queue that stays stopped; igc logs one rate-limited line after a
