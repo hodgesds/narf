@@ -1977,8 +1977,26 @@ restart; detail 1, 3 caps).
    discarded, as in mac80211 restart. A shared PCI radio waits until every
    live vdev has finished this pass before `reconfig_complete`
    (`fail_cont_count` = 0, queues woken, `diag::note_wifi_recovered`) then
-   follows. Only a pre-key in-kernel handshake lacks retained key state and
+   follows. A pre-key in-kernel handshake lacks retained key state and
    performs the existing directed scan + `associate` retry.
+   After `reconfig_complete`, every rebuilt MAC runs
+   `Mac::hw_restart_disconnect` (`ath11k_mac_op_reconfig_complete`
+   mac.c:9284-9289 → `ieee80211_hw_restart_disconnect` →
+   `ieee80211_sta_restart` → `ieee80211_sta_connection_lost(
+   WLAN_REASON_UNSPECIFIED, tx = true)`): on a `support_fw_mac_sequence`
+   part (`MacConfig::support_fw_mac_sequence`; WCN6855 hw2.0/2.1 and every
+   client chip, core.c:571) the firmware owns the 802.11 sequence number
+   and TX PN and restarted both, so the AP would drop the replayed
+   station's frames as duplicates/replays. Every up station vif is
+   therefore disconnected: a Deauthentication with reason 1 on the
+   replayed vdev, the normal teardown, carrier off and a locally generated
+   DEAUTHENTICATE + DISCONNECT (`Ath11kNetdev::restart_disconnect`). An
+   in-kernel (autoconnect) association is retried by the directed scan +
+   `associate` path; an nl80211 association is left to its supplicant.
+   AP vifs and the AP-class parts (`support_fw_mac_sequence = false`) keep
+   the replayed state. The contract for both builds is documented on
+   `Shared::recover_device`: recover the device, rebuild + replay each MAC,
+   one `reconfig_complete` per radio, then `hw_restart_disconnect` per MAC.
    Three native CE/HTC/WMI regressions keep a real WPA2 station and a sibling
    legacy5GHz AP across reset, check both actual replayed channel contexts and
    the two-channel admission limit, fail the sibling's native VDEV_START, and
@@ -2014,8 +2032,12 @@ bridge tunnel, 802.3 length frames), and the autoconnect parameters
 choice, a directed-scan connect on the fake device). Recovery: transport
 servicing on IRQ / poll; crash → recover → reconnected on the composed
 fake (RDDM while connected with WPA2: power cycle of the device model,
-the bring-up HTT sequence again, the same ring ids, carrier off → on,
-4-way again, data on the new TCL ring, panel counters); CRASH_FLUSH
+the bring-up HTT sequence again, the same ring ids, PTK + GTK replayed,
+then the `support_fw_mac_sequence` Deauthentication reason 1, carrier
+off → on, 4-way again, data on the new TCL ring, panel counters); the
+same crash without `support_fw_mac_sequence` keeps the replayed
+association (no DISCONNECT, no new handshake); an nl80211 station is
+disconnected and not reassociated in-kernel; CRASH_FLUSH
 semantics + a SERVER_EXIT recovery without power cycle (queues stopped
 then woken); firmware / restart failures (latched, dead, control
 operations refused) and the reset gate.

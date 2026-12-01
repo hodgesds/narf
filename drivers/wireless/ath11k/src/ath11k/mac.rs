@@ -641,6 +641,13 @@ pub struct MacConfig {
     /// `ath11k_mac_register`; on a recovery / cold-resume rebuild the old
     /// MAC's `ar->alpha2` ([`Mac::config`]). `None` = nothing to send.
     pub alpha2: Option<[u8; 2]>,
+    /// `hw_params.support_fw_mac_sequence` (core.c, `true` for QCA6390,
+    /// WCN6855 hw2.0/2.1, WCN6750, QCA2066, QCA6698AQ; `false` for IPQ8074,
+    /// IPQ6018, QCN9074, IPQ5018): the firmware owns the 802.11 sequence
+    /// number (and the TX PN), so a restarted firmware starts them again and
+    /// an associated station must disconnect after a recovery
+    /// ([`Mac::hw_restart_disconnect`]).
+    pub support_fw_mac_sequence: bool,
 }
 
 impl MacConfig {
@@ -658,8 +665,9 @@ impl MacConfig {
     }
 
     /// The mac-layer fields of the chip's `ath11k_hw_params[]` entry
-    /// (Linux core.c). `idle_ps`, `supports_sta_ps`, `vdev_start_delay`
-    /// and `current_cc_support` are `true` on the client parts (QCA6390,
+    /// (Linux core.c). `idle_ps`, `supports_sta_ps`, `vdev_start_delay`,
+    /// `current_cc_support` and `support_fw_mac_sequence` are `true` on the
+    /// client parts (QCA6390,
     /// WCN6855 hw2.0/2.1, QCA2066, QCA6698AQ, WCN6750) and `false` on the
     /// AP-class parts (IPQ8074, IPQ6018, IPQ5018, QCN9074). The two
     /// data-path fields come from the same table through the DP config
@@ -693,6 +701,7 @@ impl MacConfig {
                 HwRev::Ipq8074 | HwRev::Ipq6018Hw10 | HwRev::Qcn9074Hw10
             ),
             alpha2: None,
+            support_fw_mac_sequence: client,
         }
     }
 
@@ -2542,7 +2551,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
     /// still considers the association live, so recreate the vdev, peer, BSS
     /// and key state through WMI but never retransmit authentication or
     /// association management frames. The port remains blocked until the
-    /// retained firmware keys have all been reinstalled.
+    /// retained firmware keys have all been reinstalled. On a
+    /// `support_fw_mac_sequence` part (WCN6855) the replayed association is
+    /// then dropped by [`Mac::hw_restart_disconnect`] once the whole radio
+    /// has been reconfigured, as Linux does.
     pub(super) async fn restore_station_recovery(
         &mut self,
         state: StationRecovery,
@@ -2732,6 +2744,47 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             crate::ath11k::platform::diag::WifiStage::Connected,
         );
         Ok(())
+    }
+
+    /// `ath11k_mac_op_reconfig_complete` (mac.c:9284-9289) →
+    /// `ieee80211_hw_restart_disconnect`, then mac80211's
+    /// `ieee80211_sta_restart` (mlme.c:8889-8915) →
+    /// `ieee80211_sta_connection_lost(sdata, WLAN_REASON_UNSPECIFIED, true)`.
+    ///
+    /// On a `support_fw_mac_sequence` part the firmware owns the 802.11
+    /// sequence number and the TX PN; a restarted firmware starts both
+    /// again, so the AP drops our frames as duplicates / replays (commit
+    /// a018750a2cce). Linux therefore disconnects every up station vif
+    /// (`arvif->is_up && vdev_type == WMI_VDEV_TYPE_STA`) once the restart
+    /// has been reconfigured: a Deauthentication with reason 1 is sent on
+    /// the replayed vdev, the link is torn down, and cfg80211 reports a
+    /// locally generated disconnect so the SME reconnects with a fresh
+    /// association and handshake.
+    ///
+    /// Call it after the radio-wide `reconfig_complete`
+    /// ([`super::runtime::Shared::reconfig_complete`]). Returns the
+    /// disconnect to report (`cfg80211_tx_mlme_mgmt` / DISCONNECT), or
+    /// `None` when nothing was torn down: an AP-class part, a vif that is
+    /// not an up station, or no association (`ifmgd->associated`).
+    pub async fn hw_restart_disconnect(&mut self) -> Option<Disconnect> {
+        if !self.cfg.support_fw_mac_sequence {
+            return None;
+        }
+        let vif = self.vif.as_ref()?;
+        if !vif.kind.is_station() || !vif.is_up {
+            return None;
+        }
+        let bssid = self.link.as_ref().filter(|l| l.assoc)?.bss.bssid;
+        self.teardown(true, frame::WLAN_REASON_UNSPECIFIED).await;
+        crate::ath11k::platform::diag::set_wifi_stage(
+            crate::ath11k::platform::diag::WifiStage::Scan,
+        );
+        Some(Disconnect {
+            reason: frame::WLAN_REASON_UNSPECIFIED,
+            from_ap: false,
+            deauth: true,
+            bssid,
+        })
     }
 
     /// Capture a beaconing AP or P2P GO before a firmware restart replaces

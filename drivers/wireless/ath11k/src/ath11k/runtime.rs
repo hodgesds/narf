@@ -3398,7 +3398,11 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
     }
 
     /// Linux `ath11k_mac_op_reconfig_complete` on a reset: the recovery
-    /// succeeded, `fail_cont_count` = 0.
+    /// succeeded, `fail_cont_count` = 0, the radio's queues are woken. This
+    /// is the radio-wide half; the per-vif half (mac.c:9284-9289, the
+    /// `support_fw_mac_sequence` station disconnect) is
+    /// [`super::mac::Mac::hw_restart_disconnect`], which each rebuilt MAC
+    /// instance calls after this returns.
     pub async fn reconfig_complete(&self) {
         let mut g = self.lock().await;
         g.reset.fail_cont_count = 0;
@@ -3431,6 +3435,26 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Shared<Io, Irq, Q> {
     /// for the whole of it (no lock is held across the awaits; `lock`
     /// callers wait). On failure the step is latched, what the firmware
     /// was given is parked and the device is marked dead.
+    ///
+    /// Contract for both builds (built-in `iface.rs`, `ath11k.ko`
+    /// `iface_module.rs`), mirroring `ath11k_core_restart` →
+    /// `ieee80211_restart_hw` → `ieee80211_reconfig`:
+    /// 1. call with the transport's [`FwNotice`] (taken once with
+    ///    [`Self::take_fw_notice`]) and the recovering radio's `pdev_id`;
+    ///    nothing else may hold the runtime across it;
+    /// 2. on `Ok`, build a new [`super::mac::Mac`] from the returned caps and
+    ///    regulatory snapshot with the old instance's `config()`, open it
+    ///    (`ath11k_mac_op_start` + `add_interface`) and replay what mac80211
+    ///    retains (`restore_station_recovery` / `restore_ap_recovery`);
+    /// 3. once every vif of the radio is rebuilt, call
+    ///    [`Self::reconfig_complete`] once for the radio;
+    /// 4. then call [`super::mac::Mac::hw_restart_disconnect`] on every
+    ///    rebuilt MAC and report a returned disconnect to the SME (carrier
+    ///    off + DISCONNECT, then reconnect). On WCN6855
+    ///    (`support_fw_mac_sequence`) an associated station never survives
+    ///    a firmware restart.
+    ///
+    /// On `Err` the device is dead (parked): report the link loss and stop.
     pub async fn recover_device(
         &self,
         notice: FwNotice,

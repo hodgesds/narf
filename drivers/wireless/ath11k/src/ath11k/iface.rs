@@ -32,7 +32,16 @@
 //! for the station (mac layer restarted: `ath11k_mac_op_start` +
 //! `ath11k_mac_op_add_interface`). A replay-safe associated station (external
 //! SME, Open, or a completed in-kernel RSN handshake) is reconfigured in
-//! place; only a pre-key in-kernel handshake reconnects.
+//! place, as `ieee80211_reconfig` does; a pre-key in-kernel handshake
+//! reconnects. On a `support_fw_mac_sequence` part (WCN6855, every client
+//! chip) the firmware restarted its 802.11 sequence numbers and TX PN, so
+//! once the radio is reconfigured every up station is then disconnected
+//! (`ath11k_mac_op_reconfig_complete` → `ieee80211_hw_restart_disconnect`
+//! → `ieee80211_sta_restart`: Deauthentication reason 1 + a locally
+//! generated DISCONNECT) and its SME reconnects: the in-kernel autoconnect
+//! here, userspace's supplicant for an nl80211 connection
+//! ([`Ath11kNetdev::restart_disconnect`]). Only the AP-class parts keep the
+//! replayed association.
 
 extern crate alloc;
 
@@ -150,9 +159,9 @@ pub struct Sinks {
 }
 
 /// Who asked for the association a recovery may need to retry. Completed
-/// associations are reconfigured in place; a pre-key command-line handshake
-/// retries in-kernel, while a failed userspace association is reported to its
-/// supplicant.
+/// associations are reconfigured in place (and then disconnected on a
+/// `support_fw_mac_sequence` part); a kernel association retries in-kernel,
+/// while a userspace association's loss is reported to its supplicant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectOrigin {
     Kernel,
@@ -2005,8 +2014,9 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
         }
     }
 
-    /// `associate` for the in-kernel autoconnect. A recovery retries only if
-    /// no replay-safe association state has been established yet.
+    /// `associate` for the in-kernel autoconnect. A recovery retries it when
+    /// no replay-safe association state had been established yet, or when
+    /// [`Self::restart_disconnect`] dropped the replayed association.
     pub async fn associate_kernel(&self, req: AssociateRequest) -> Result<(), WirelessError> {
         self.associate_from(req, ConnectOrigin::Kernel).await
     }
@@ -2133,7 +2143,10 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
     /// → `ath11k_core_halt` + `ieee80211_restart_hw`): a replay-safe managed
     /// station is rebuilt in place, including its firmware keys, while an
     /// incomplete in-kernel handshake uses its established reconnect path.
-    /// `true` when the device came back.
+    /// With `complete_reconfig` the radio's `reconfig_complete` and the
+    /// station restart disconnect ([`Self::restart_disconnect`]) follow here;
+    /// a radio coordinator passes `false` and runs both after every sibling
+    /// vif was rebuilt. `true` when the device came back.
     pub(super) async fn recover_one(&self, notice: FwNotice, complete_reconfig: bool) -> bool {
         use core::fmt::Write as _;
         self.stats.recoveries.fetch_add(1, Ordering::Relaxed);
@@ -2146,7 +2159,9 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
         let mut m = self.mac.lock().await;
         // Linux's ieee80211_reconfig keeps an associated station and
         // re-enables its keys after the WMI vdev is recreated. Do not send
-        // a spurious DISCONNECT before that replay has actually failed.
+        // a spurious DISCONNECT before that replay has actually failed; a
+        // `support_fw_mac_sequence` part disconnects only after the
+        // reconfiguration (`restart_disconnect`), as mac80211 does.
         let station_recovery = m.external_recovery().or_else(|| m.kernel_recovery());
         let restoring_station = station_recovery.is_some();
         let ap_recovery = m.ap_recovery();
@@ -2250,9 +2265,10 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
         // existing scan-and-associate retry path.
         let last = self.last_assoc.lock().take();
         match last {
-            // A successfully replayed kernel station still needs its request
-            // retained: a later reset can occur during a new handshake, when
-            // only the directed scan-and-associate fallback is safe.
+            // A successfully replayed station keeps its request until
+            // `restart_disconnect` decides whether the replay stands; a
+            // later reset can also occur during a new handshake, when only
+            // the directed scan-and-associate fallback is safe.
             Some((req, origin)) if restoring_station => {
                 *self.last_assoc.lock() = Some((req, origin));
             }
@@ -2262,7 +2278,38 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             }
             Some((_, ConnectOrigin::Nl80211)) | None => {}
         }
+        if complete_reconfig {
+            super::future_heap::build(|| self.restart_disconnect()).await;
+        }
         true
+    }
+
+    /// The station half of `ieee80211_reconfig`'s tail for this vif, after
+    /// the radio's `reconfig_complete`: `ath11k_mac_op_reconfig_complete`
+    /// (mac.c:9284-9289) marks every up station vif of a
+    /// `support_fw_mac_sequence` part with `ieee80211_hw_restart_disconnect`,
+    /// and `ieee80211_sta_restart` (mlme.c:8907-8913) then calls
+    /// `ieee80211_sta_connection_lost(WLAN_REASON_UNSPECIFIED, tx = true)`
+    /// ([`Mac::hw_restart_disconnect`]). The loss is reported like any
+    /// locally generated one (carrier off, DEAUTHENTICATE + DISCONNECT with
+    /// reason 1) so the SME reconnects: the in-kernel autoconnect's request
+    /// is retried here through the directed scan-and-associate path, and an
+    /// nl80211 connection is left to its supplicant.
+    pub(super) async fn restart_disconnect(&self) {
+        let mut m = self.mac.lock().await;
+        let why = m.hw_restart_disconnect().await;
+        drop(m);
+        let Some(why) = why else {
+            return;
+        };
+        // ieee80211_set_disassoc → ieee80211_flush_queues(drop).
+        self.shared.lock().await.purge_txqs_for(self.vdev_id);
+        self.link_down(Some(why));
+        let last = self.last_assoc.lock().take();
+        if let Some((req, ConnectOrigin::Kernel)) = last {
+            *self.last_assoc.lock() = Some((copy_request(&req), ConnectOrigin::Kernel));
+            super::future_heap::build(|| self.reconnect(req)).await;
+        }
     }
 
     /// Finish the userspace-visible half of a successful recovery. A shared
@@ -2414,6 +2461,8 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> Ath11kNetdev<Io, Irq, Q> {
             }
             Some((_, ConnectOrigin::Nl80211)) | None => {}
         }
+        // The coordinator runs `restart_disconnect` for this vif after the
+        // radio-wide `reconfig_complete`.
         true
     }
 
@@ -4562,6 +4611,11 @@ fn pci_radio_recover<'a>(
         // interface reconfiguration pass, not after the coordinator vif.
         coordinator.shared.reconfig_complete().await;
         coordinator.record_recovered();
+        // ieee80211_reconfig → ieee80211_sta_restart for every running
+        // station sdata, after drv_reconfig_complete.
+        for dev in devices.iter() {
+            dev.restart_disconnect().await;
+        }
         true
     })
 }

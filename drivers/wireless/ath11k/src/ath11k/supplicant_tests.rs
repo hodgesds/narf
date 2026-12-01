@@ -921,10 +921,15 @@ kernel_test_in!(
     smoke_ath11k_int_wpas_sae_authenticate
 );
 
-/// A connection made over nl80211 survives a firmware reset like any
-/// other: mac80211's `ieee80211_reconfig` replays the associated station
-/// whoever connected it, so no loss is reported (no DEAUTHENTICATE or
-/// DISCONNECT), the carrier stays on and NARF does not reassociate.
+/// A connection made over nl80211 across a firmware reset: mac80211's
+/// `ieee80211_reconfig` replays the associated station whoever connected
+/// it, then — WCN6855 has `support_fw_mac_sequence` (core.c:571) —
+/// `ath11k_mac_op_reconfig_complete` (mac.c:9284-9289) →
+/// `ieee80211_hw_restart_disconnect` → `ieee80211_sta_restart` →
+/// `ieee80211_sta_connection_lost(WLAN_REASON_UNSPECIFIED, tx = true)`:
+/// a Deauthentication with reason 1 to the AP, carrier off and a locally
+/// generated DEAUTHENTICATE + DISCONNECT. Reconnecting is the
+/// supplicant's job: NARF does not reassociate an nl80211 connection.
 fn smoke_ath11k_int_recover_nl80211_origin() -> TestResult {
     check(|| {
         let u = up(wpa2_cfg())?;
@@ -935,6 +940,7 @@ fn smoke_ath11k_int_recover_nl80211_origin() -> TestResult {
         LINK_SEEN.lock().clear();
         DISC_SEEN.lock().clear();
         MLME_SEEN.lock().clear();
+        let mgmt_before = u.dev.st.borrow().world.mgmt.len();
         crash(&u, FwNotice::Reset(MhiNotify::EeRddm));
         let (_, err, _, _) = latched(|| pump(&u, 3));
         ensure!(err == 0, "nothing latched");
@@ -943,14 +949,25 @@ fn smoke_ath11k_int_recover_nl80211_origin() -> TestResult {
             "recovered"
         );
         ensure!(
-            u.netdev.stats.reconnects.load(Ordering::Relaxed) == 0
-                && u.netdev.link_up()
-                && u.netdev.connected_bssid() == Some(BSSID),
-            "station replayed in place, no reassociation"
+            u.dev.st.borrow().world.mgmt[mgmt_before..]
+                == [crate::ath11k::mac_frame::build_deauth(&OWN, &BSSID, 1)],
+            "one Deauthentication, reason 1, to the AP"
         );
-        ensure!(DISC_SEEN.lock().is_empty(), "no loss reported");
-        ensure!(MLME_SEEN.lock().is_empty(), "no Deauthentication");
-        ensure!(LINK_SEEN.lock().is_empty(), "carrier stays on");
+        ensure!(
+            *DISC_SEEN.lock() == [(1, false)],
+            "locally generated loss, reason 1"
+        );
+        ensure!(
+            *MLME_SEEN.lock() == [crate::ath11k::mac_frame::build_deauth(&OWN, &BSSID, 1)],
+            "DEAUTHENTICATE carries the frame we sent"
+        );
+        ensure!(*LINK_SEEN.lock() == [false], "carrier off");
+        ensure!(
+            u.netdev.stats.reconnects.load(Ordering::Relaxed) == 0
+                && !u.netdev.link_up()
+                && u.netdev.connected_bssid().is_none(),
+            "no in-kernel reassociation for an nl80211 connection"
+        );
         Ok(())
     })
 }

@@ -1367,10 +1367,14 @@ fn smoke_ath11k_mac_config_per_hw_rev() -> TestResult {
         for (revs, want) in [(&client[..], true), (&ap[..], false)] {
             for &rev in revs {
                 let c = MacConfig::for_hw(rev, 1, false);
+                // support_fw_mac_sequence: core.c `true` for qca6390 hw2.0,
+                // wcn6855 hw2.0/hw2.1, wcn6750, qca2066, qca6698aq; `false`
+                // for ipq8074, ipq6018, qcn9074, ipq5018.
                 if c.idle_ps != want
                     || c.supports_sta_ps != want
                     || c.vdev_start_delay != want
                     || c.current_cc_support != want
+                    || c.support_fw_mac_sequence != want
                 {
                     return Err("per-hw policy flags differ from ath11k_hw_params");
                 }
@@ -3717,6 +3721,106 @@ fn smoke_ath11k_mac_open_connect_disconnect() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_mac_open_connect_disconnect
+);
+
+/// An open station on a MAC built with `mac_cfg` (the fake AP scanned).
+fn open_ap_mac_cfg(mac_cfg: MacConfig) -> (TestMac, Shared) {
+    let reg = us_reg(false);
+    let w: Shared = Arc::new(IrqSafeSpinLock::new(World {
+        cfg: Some(FwCfg {
+            beacons: vec![(6, 50, beacon(&BSSID, SSID, 6, false))],
+            ..Default::default()
+        }),
+        next_desc: 1,
+        ..Default::default()
+    }));
+    let mut m = Mac::new(
+        FakeWmi(w.clone()),
+        FakeDp(w.clone()),
+        default_caps(),
+        mac_cfg,
+        Some(&reg),
+    );
+    block(m.start()).unwrap();
+    block(m.add_interface()).unwrap();
+    block(m.hw_scan(&[], &[2437], None, false)).unwrap();
+    take_sent(&w);
+    (m, w)
+}
+
+/// `ath11k_mac_op_reconfig_complete` (mac.c:9284-9289) on a
+/// `support_fw_mac_sequence` part: `ieee80211_hw_restart_disconnect` for
+/// the up station vif, then `ieee80211_sta_restart` →
+/// `ieee80211_sta_connection_lost(sdata, WLAN_REASON_UNSPECIFIED, true)`:
+/// a Deauthentication with reason 1 (tx = true) and the normal
+/// `ieee80211_set_disassoc` teardown, reported as a locally generated
+/// disconnect. Not on an AP-class part, and not without an association.
+fn smoke_ath11k_mac_hw_restart_disconnect() -> TestResult {
+    run(|| {
+        // WCN6855 (core.c:571 support_fw_mac_sequence = true).
+        let (mut m, w) = open_ap_mac();
+        ensure!(block(m.connect(&open_req())).is_ok(), "open connect");
+        take_sent(&w);
+        w.lock().mgmt.clear();
+        let d = block(m.hw_restart_disconnect());
+        ensure!(
+            d == Some(Disconnect {
+                reason: 1,
+                from_ap: false,
+                deauth: true,
+                bssid: BSSID,
+            }),
+            "locally generated deauth, WLAN_REASON_UNSPECIFIED"
+        );
+        let sent = take_sent(&w);
+        ensure!(
+            same_cmds(&sent, &exp_disconnect(false)),
+            "ieee80211_set_disassoc teardown"
+        );
+        ensure!(
+            w.lock().mgmt == [frame::build_deauth(&OWN, &BSSID, 1)],
+            "Deauthentication reason 1 sent to the AP (tx = true)"
+        );
+        ensure!(
+            m.link().is_none() && m.connected_bssid().is_none() && !m.vif().unwrap().is_up,
+            "station disconnected"
+        );
+        // ieee80211_sta_restart: `!ifmgd->associated` returns at once.
+        ensure!(
+            block(m.hw_restart_disconnect()).is_none() && take_sent(&w).is_empty(),
+            "nothing to disconnect without an association"
+        );
+        ensure!(w.lock().mgmt.len() == 1, "no second Deauthentication");
+
+        // An AP-class part (support_fw_mac_sequence = false, e.g. ipq8074
+        // core.c:211): ath11k_mac_op_reconfig_complete keeps the station.
+        let mut cfg = MacConfig::wcn6855();
+        cfg.support_fw_mac_sequence = false;
+        let (mut m, w) = open_ap_mac_cfg(cfg);
+        ensure!(
+            block(m.connect(&open_req())).is_ok(),
+            "open connect (AP-class)"
+        );
+        take_sent(&w);
+        w.lock().mgmt.clear();
+        ensure!(
+            block(m.hw_restart_disconnect()).is_none(),
+            "no disconnect without support_fw_mac_sequence"
+        );
+        ensure!(
+            take_sent(&w).is_empty() && w.lock().mgmt.is_empty(),
+            "no command and no frame"
+        );
+        ensure!(
+            m.connected_bssid() == Some(BSSID),
+            "AP-class station kept associated"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_hw_restart_disconnect
 );
 
 fn smoke_ath11k_mac_connect_negatives() -> TestResult {

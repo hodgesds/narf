@@ -4709,15 +4709,58 @@ fn htt_types(u: &Up) -> Vec<u8> {
     u.dev.st.borrow().htt_h2t.iter().map(|m| m[0]).collect()
 }
 
+fn wmi_install_keys(u: &Up) -> usize {
+    u.dev
+        .st
+        .borrow()
+        .wmi
+        .iter()
+        .filter(|c| c.cmd_id == wmi::WMI_VDEV_INSTALL_KEY_CMDID)
+        .count()
+}
+
+/// [`up`] on a MAC built without `support_fw_mac_sequence` (the AP-class
+/// parts' `ath11k_hw_params`: ipq8074, ipq6018, qcn9074, ipq5018), over
+/// the same composed WCN6855 device model.
+fn up_without_fw_mac_sequence(cfg: FwCfg) -> Result<Up, &'static str> {
+    let u = up_down(cfg)?;
+    let (caps, reg) = {
+        let rt = run!(u.shared.lock());
+        (
+            rt.device_caps().map_err(|_| "device caps")?,
+            rt.core.reg_info.clone(),
+        )
+    };
+    let mut mac_cfg = MacConfig::wcn6855();
+    mac_cfg.support_fw_mac_sequence = false;
+    *run!(u.netdev.mac.lock()) = Mac::new(
+        Port(u.shared.clone(), 0, 0),
+        Port(u.shared.clone(), 0, 0),
+        caps,
+        mac_cfg,
+        reg.as_deref(),
+    );
+    ensure!(narf_net::iface::set_link_state(u.name, true), "IFF_UP");
+    let (_, err, _, _) = latched(|| pump(&u, 1));
+    ensure!(err == 0, "mac start over the runtime");
+    LINK_SEEN.lock().clear();
+    Ok(u)
+}
+
 /// The whole crash → recover → reconnected path on the composed fake:
 /// MHI RDDM (`ath11k_mhi_op_status_cb` → `reset_work`) while connected
 /// with WPA2; `ath11k_core_reset` (CRASH_FLUSH, pre-reconfigure, power
 /// cycle of the device model, QMI to FW_INIT_DONE), `restart_work` →
 /// `ath11k_core_reconfigure_on_crash` (DP / CE / HAL torn down after the
 /// reset, QMI firmware start, CE / HTC / WMI / DP again), the mac layer
-/// restarted and the station replayed in place as `ieee80211_reconfig`
-/// does (keys re-enabled, no new 4-way handshake, the carrier never
-/// dropped), then data through the new rings.
+/// restarted and the station replayed as `ieee80211_reconfig` does (keys
+/// re-enabled). WCN6855 has `support_fw_mac_sequence` (core.c:571): the
+/// restarted firmware began its 802.11 sequence numbers and TX PN again,
+/// so `ath11k_mac_op_reconfig_complete` (mac.c:9284-9289) →
+/// `ieee80211_hw_restart_disconnect` → `ieee80211_sta_restart` drops the
+/// association (Deauthentication reason 1, a locally generated
+/// DISCONNECT) and the in-kernel SME associates again with a new 4-way
+/// handshake; then data through the new rings.
 fn smoke_ath11k_int_crash_recover_reconnect() -> TestResult {
     check(|| {
         let mut u = up(wpa2_cfg())?;
@@ -4725,17 +4768,12 @@ fn smoke_ath11k_int_crash_recover_reconnect() -> TestResult {
         ensure!(u.netdev.link_up(), "connected before the crash");
         let rings = run!(u.shared.lock()).core.hif.ce.hal.srng_ids();
         let htt_before = htt_types(&u);
-        let install_keys = |u: &Up| {
-            u.dev
-                .st
-                .borrow()
-                .wmi
-                .iter()
-                .filter(|c| c.cmd_id == wmi::WMI_VDEV_INSTALL_KEY_CMDID)
-                .count()
+        ensure!(wmi_install_keys(&u) == 2, "PTK + GTK from the 4-way");
+        u.dev.st.borrow_mut().world.ap.m4_ok = false;
+        let (wmi_before, mgmt_before) = {
+            let st = u.dev.st.borrow();
+            (st.wmi.len(), st.world.mgmt.len())
         };
-        ensure!(install_keys(&u) == 2, "PTK + GTK from the 4-way");
-        let m4_before = u.dev.st.borrow().world.ap.m4_ok;
         LINK_SEEN.lock().clear();
         DISC_SEEN.lock().clear();
         crash(&u, FwNotice::Reset(MhiNotify::EeRddm));
@@ -4780,25 +4818,50 @@ fn smoke_ath11k_int_crash_recover_reconnect() -> TestResult {
                 && htt[htt_before.len()..].starts_with(&[0x0, 0xb, 0xb, 0xb, 0xb, 0xb, 0xb, 0xb]),
             "VERSION_REQ + 7 SRING_SETUP after the reset"
         );
-        // ieee80211_reconfig keeps the association: no carrier change and
-        // no DISCONNECT for a station it can replay.
-        ensure!(LINK_SEEN.lock().is_empty(), "carrier stays on");
-        ensure!(DISC_SEEN.lock().is_empty(), "no disconnect reported");
+        {
+            let st = u.dev.st.borrow();
+            let after = &st.wmi[wmi_before..];
+            // ieee80211_reconfig re-enables the PTK and GTK before
+            // drv_reconfig_complete; the Deauthentication is the first
+            // management frame after the reset.
+            let deauth_at = after
+                .iter()
+                .position(|c| c.cmd_id == wmi::WMI_MGMT_TX_SEND_CMDID)
+                .ok_or("no management frame after the reset")?;
+            ensure!(
+                after[..deauth_at]
+                    .iter()
+                    .filter(|c| c.cmd_id == wmi::WMI_VDEV_INSTALL_KEY_CMDID)
+                    .count()
+                    == 2,
+                "PTK + GTK re-enabled before the restart disconnect"
+            );
+            // ieee80211_sta_connection_lost(WLAN_REASON_UNSPECIFIED, tx).
+            ensure!(
+                st.world.mgmt.get(mgmt_before)
+                    == Some(&super::mac_frame::build_deauth(&OWN, &BSSID, 1)),
+                "Deauthentication reason 1 to the AP"
+            );
+            ensure!(st.world.ap.m4_ok, "a new 4-way handshake");
+        }
+        // cfg80211: carrier off + a locally generated DISCONNECT with
+        // reason 1, then carrier on for the new association.
+        ensure!(
+            *DISC_SEEN.lock() == [(1, false)],
+            "locally generated disconnect, reason 1"
+        );
+        ensure!(
+            *LINK_SEEN.lock() == [false, true],
+            "carrier off, then on again"
+        );
         ensure!(
             u.netdev.link_up() && u.netdev.connected_bssid() == Some(BSSID),
-            "still associated to the AP"
+            "associated to the AP again"
         );
         ensure!(
             u.netdev.stats.recovered.load(Ordering::Relaxed) == 1
-                && u.netdev.stats.reconnects.load(Ordering::Relaxed) == 0,
-            "netdev counters: recovered, no reconnect"
-        );
-        // ieee80211_reenable_keys: the same PTK and GTK installed again,
-        // with no new handshake.
-        ensure!(install_keys(&u) == 4, "PTK + GTK re-enabled");
-        ensure!(
-            u.dev.st.borrow().world.ap.m4_ok == m4_before,
-            "no new 4-way handshake"
+                && u.netdev.stats.reconnects.load(Ordering::Relaxed) == 1,
+            "netdev counters: recovered, reconnected"
         );
         // Data through the rebuilt DP rings.
         let before = u.dev.st.borrow().tcl_tx.len();
@@ -4825,6 +4888,53 @@ fn smoke_ath11k_int_crash_recover_reconnect() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/ath11k",
     smoke_ath11k_int_crash_recover_reconnect
+);
+
+/// The same crash on a MAC without `support_fw_mac_sequence` (Linux
+/// `ath11k_mac_op_reconfig_complete` skips `ieee80211_hw_restart_disconnect`
+/// there): `ieee80211_reconfig` keeps the association, so the station is
+/// replayed in place (the same PTK and GTK re-enabled, no new handshake),
+/// the carrier never drops and no DISCONNECT is reported.
+fn smoke_ath11k_int_crash_recover_replay_without_fw_mac_sequence() -> TestResult {
+    check(|| {
+        let u = up_without_fw_mac_sequence(wpa2_cfg())?;
+        connect(&u)?;
+        ensure!(wmi_install_keys(&u) == 2, "PTK + GTK from the 4-way");
+        let m4_before = u.dev.st.borrow().world.ap.m4_ok;
+        let mgmt_before = u.dev.st.borrow().world.mgmt.len();
+        LINK_SEEN.lock().clear();
+        DISC_SEEN.lock().clear();
+        crash(&u, FwNotice::Reset(MhiNotify::EeRddm));
+        let (_, err, _, stage) = latched(|| pump(&u, 1));
+        ensure!(err == 0, "nothing latched");
+        ensure!(
+            stage == narf_memory::diag::WifiStage::Connected,
+            "stage back to connected"
+        );
+        ensure!(LINK_SEEN.lock().is_empty(), "carrier stays on");
+        ensure!(DISC_SEEN.lock().is_empty(), "no disconnect reported");
+        ensure!(
+            u.netdev.link_up() && u.netdev.connected_bssid() == Some(BSSID),
+            "still associated to the AP"
+        );
+        ensure!(
+            u.netdev.stats.recovered.load(Ordering::Relaxed) == 1
+                && u.netdev.stats.reconnects.load(Ordering::Relaxed) == 0,
+            "netdev counters: recovered, no reconnect"
+        );
+        // ieee80211_reenable_keys: the same PTK and GTK installed again.
+        ensure!(wmi_install_keys(&u) == 4, "PTK + GTK re-enabled");
+        ensure!(
+            u.dev.st.borrow().world.ap.m4_ok == m4_before
+                && u.dev.st.borrow().world.mgmt.len() == mgmt_before,
+            "no Deauthentication, no new association"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_crash_recover_replay_without_fw_mac_sequence
 );
 
 /// Between the crash report and the recovery (CRASH_FLUSH): WMI sends
