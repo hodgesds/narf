@@ -1815,8 +1815,16 @@ pub fn connect_errno_in(ns: u64, addr: [u8; 4], port: u16) -> Result<u32, i32>;
 pub fn connect6_errno_in(ns: u64, addr: [u8; 16], port: u16) -> Result<u32, i32>;
 pub fn listen6_in(ns: u64, addr: [u8; 16], port: u16, backlog: usize) -> Result<u32, ()>;
 pub fn send_errno(id: u32, buf: &[u8]) -> Result<usize, i32>;
+// `tcp_sendmsg_locked`'s `sockc`: `tcp_tx_timestamp` keys on the last byte.
+pub fn send_errno_sockc(id: u32, buf: &[u8],
+                        tstamp: Option<(&Arc<SockTstamp>, &Sockcm)>) -> Result<usize, i32>;
 pub fn recv_errno(id: u32, buf: &mut [u8]) -> Result<usize, i32>; // Ok(0) = EOF
 pub fn recv_peek_errno(id: u32, buf: &mut [u8]) -> Result<usize, i32>;
+// The last copied segment's (skb->tstamp, hwtstamp) for `tcp_recv_timestamp`.
+pub fn recv_errno_tstamp(id: u32, buf: &mut [u8], peek: bool)
+    -> Result<(usize, Option<(i64, Option<u64>)>), i32>;
+pub fn tskey_base(id: u32) -> Option<TcpTskeyBase>; // SOF_TIMESTAMPING_OPT_ID
+pub fn set_rx_tstamp(id: u32, on: bool); // keep segments' receive stamps
 pub fn readable(id: u32) -> bool; // recv would not return EAGAIN
 pub fn writable(id: u32) -> bool; // send would not return EAGAIN
 pub fn shutdown_errno(id: u32, how: Shutdown) -> Result<(), i32>;
@@ -1842,6 +1850,13 @@ Successful `recv` / `recv_errno` calls track the last raw receive window sent
 on the connection. Once application reads cumulatively reopen at least one
 peer MSS, the stack emits an immediate pure ACK/window update; a sender is not
 left waiting for its persist timer after userspace has drained a full buffer.
+
+Timestamps (`tcp::tstamp`): the segment holding a request's key carries it
+on every transmission (`tcp_fragment_tstamp` / `tcp_gso_tstamp` keep it with
+its byte; keys one segment holds merge into the newest), the cumulative ACK
+past the key ends it with `SCM_TSTAMP_ACK` when asked (the segment's payload
+as the report's bytes), and every queued segment keeps its arrival and
+hardware stamps until read.
 
 `recv_peek_errno` is `MSG_PEEK`: it copies the current in-order receive
 prefix without consuming it or sending a window update. `queue_ioctl` supplies

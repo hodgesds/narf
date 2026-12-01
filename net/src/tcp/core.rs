@@ -388,6 +388,9 @@ pub struct Tcb {
     /// open. IPv6 fills this on first data send. Data segments reuse the
     /// snapshot without taking the route-table and interface-registry locks.
     pub egress: Option<CachedEgress>,
+    /// `SO_TIMESTAMPING`: the requests of unacknowledged sends and the
+    /// receive timestamps of unread data ([`super::tstamp`]).
+    pub tstamp: Option<Box<super::tstamp::TcpTstamp>>,
 }
 
 /// Cached per-connection egress: the chosen NIC's source MAC and its
@@ -507,6 +510,31 @@ impl TxFrame {
     }
 }
 
+/// The sequence number of a TCP segment frame and where its payload lies:
+/// `(seq, payload offset, payload length)`.
+fn segment_span(frame: &[u8], v6: bool) -> Option<(u32, usize, usize)> {
+    let eth = crate::pkt::ETH_HDR_LEN;
+    let (tcp, end) = if v6 {
+        let plen = usize::from(u16::from_be_bytes([
+            *frame.get(eth + 4)?,
+            *frame.get(eth + 5)?,
+        ]));
+        (eth + 40, eth + 40 + plen)
+    } else {
+        let ihl = usize::from(*frame.get(eth)? & 0x0f) * 4;
+        let total = usize::from(u16::from_be_bytes([
+            *frame.get(eth + 2)?,
+            *frame.get(eth + 3)?,
+        ]));
+        (eth + ihl, eth + total)
+    };
+    let seq = u32::from_be_bytes(frame.get(tcp + 4..tcp + 8)?.try_into().ok()?);
+    let doff = usize::from(*frame.get(tcp + 12)? >> 4) * 4;
+    let off = tcp + doff;
+    let end = end.min(frame.len());
+    (off <= end).then_some((seq, off, end - off))
+}
+
 fn emit_tcb_frame(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     dev: &iface::NetIfaceSnapshot,
@@ -535,9 +563,18 @@ fn emit_tcb_frame_on(
     charge: bool,
 ) -> Result<(), TxRefusal> {
     let iface_name = dev.name.as_str();
-    let (net_ns_id, is_ipv6, priority) = {
-        let tcb = arc.lock();
-        (tcb.net_ns_id, tcb.is_ipv6, tcb.priority)
+    let (net_ns_id, is_ipv6, priority, tstamp) = {
+        let mut tcb = arc.lock();
+        // The `SO_TIMESTAMPING` request of the key this segment holds.
+        let tstamp = if tcb.tstamp.is_some() {
+            let v6 = tcb.is_ipv6;
+            segment_span(frame.bytes(), v6).and_then(|(seq, off, len)| {
+                super::tstamp::segment_tstamp(&mut tcb, seq, &frame.bytes()[off..off + len])
+            })
+        } else {
+            None
+        };
+        (tcb.net_ns_id, tcb.is_ipv6, tcb.priority, tstamp)
     };
     // `skb->priority = sk->sk_priority` (`__ip_queue_xmit`).
     let info = crate::iface::TxSkbInfo {
@@ -596,7 +633,7 @@ fn emit_tcb_frame_on(
                     }
                 }
                 v[..6].copy_from_slice(&mac);
-                let _ = dev.xmit_meta_info(&v, meta, info);
+                let _ = crate::sock_tstamp::xmit_tstamped(&dev, &v, meta, info, tstamp.as_ref());
             }
             None => neigh_failed(&tcb, &v),
         });
@@ -609,6 +646,19 @@ fn emit_tcb_frame_on(
         discard(frame);
         return Err(TxRefusal::Busy);
     }
+    // A segment with a timestamp request leaves as an owned frame carrying
+    // it (`skb_shinfo(skb)->tx_flags`), whatever buffer it was built in.
+    let frame = match (frame, tstamp) {
+        (TxFrame::Dma(mut f), Some(req)) => {
+            crate::sock_tstamp::attach_tstamp(dev, &mut f, &req);
+            TxFrame::Dma(f)
+        }
+        (TxFrame::Owned(v), Some(req)) => match crate::sock_tstamp::tstamp_frame(dev, &v, &req) {
+            Some(f) => TxFrame::Dma(f),
+            None => TxFrame::Owned(v),
+        },
+        (frame, None) => frame,
+    };
     match (frame, queued) {
         (TxFrame::Dma(mut f), Some((driver, bind))) => {
             if charge {
@@ -989,6 +1039,7 @@ impl Tcb {
             sk_err_soft: 0,
             rcv_shutdown: false,
             egress: None,
+            tstamp: None,
         }
     }
 
@@ -2544,6 +2595,20 @@ pub fn writable(id: u32) -> bool {
 ///
 /// The caller raises `SIGPIPE` for `EPIPE` (unless `MSG_NOSIGNAL`).
 pub fn send_errno(id: u32, buf: &[u8]) -> Result<usize, i32> {
+    send_errno_sockc(id, buf, None)
+}
+
+/// [`send_errno`] with the send's `SO_TIMESTAMPING` cookie (the socket and
+/// `tcp_sendmsg_locked`'s `sockc`): once bytes are queued,
+/// `tcp_tx_timestamp` keys the request on the last of them.
+pub fn send_errno_sockc(
+    id: u32,
+    buf: &[u8],
+    tstamp: Option<(
+        &Arc<crate::sock_tstamp::SockTstamp>,
+        &crate::sock_tstamp::Sockcm,
+    )>,
+) -> Result<usize, i32> {
     let epipe = errno::EPIPE as i32;
     let Some(arc) = lookup_tcb(id) else {
         // TCP_CLOSE: `sk_stream_wait_connect` → `sock_error` ?: -EPIPE.
@@ -2569,13 +2634,37 @@ pub fn send_errno(id: u32, buf: &[u8]) -> Result<usize, i32> {
             return Err(errno::EAGAIN as i32);
         }
         let room = t.notsent_lowat.saturating_sub(queued) as usize;
-        t.send_buf.write(&buf[..buf.len().min(room)])
+        let n = t.send_buf.write(&buf[..buf.len().min(room)]);
+        if let (true, Some((sk, sockc))) = (n > 0, tstamp) {
+            let write_seq = t
+                .send_buf
+                .unacked_head_seq
+                .wrapping_add(t.send_buf.len() as u32);
+            super::tstamp::tcp_tx_timestamp(&arc, &mut t, sk, sockc, write_seq.wrapping_sub(1));
+        }
+        n
     };
     if n == 0 {
         return Err(errno::EAGAIN as i32);
     }
     pump_send(&arc);
     Ok(n)
+}
+
+/// What `sock_set_timestamping` reads off connection `id` for
+/// `SOF_TIMESTAMPING_OPT_ID`: whether it is `TCP_CLOSE` / `TCP_LISTEN`,
+/// `snd_una` and `write_seq`. `None` when the connection is gone.
+pub fn tskey_base(id: u32) -> Option<crate::sock_tstamp::TcpTskeyBase> {
+    let arc = lookup_tcb(id)?;
+    let t = arc.lock();
+    Some(crate::sock_tstamp::TcpTskeyBase {
+        closed_or_listen: matches!(t.state, TcpState::Closed | TcpState::Listen),
+        snd_una: t.snd_una,
+        write_seq: t
+            .send_buf
+            .unacked_head_seq
+            .wrapping_add(t.send_buf.len() as u32),
+    })
 }
 
 /// Linux `tcp_recvmsg_locked` (net/ipv4/tcp.c). Queued data is returned
@@ -2585,17 +2674,45 @@ pub fn send_errno(id: u32, buf: &[u8]) -> Result<usize, i32> {
 /// A connection torn down by `tcp_done` has `RCV_SHUTDOWN` set, so after
 /// its error has been reported, reads return 0.
 pub fn recv_errno(id: u32, buf: &mut [u8]) -> Result<usize, i32> {
-    recv_errno_flags(id, buf, false)
+    recv_errno_flags(id, buf, false, None)
+}
+
+/// [`recv_errno`] / [`recv_peek_errno`] that also returns the receive
+/// timestamps of the last segment the read copied from
+/// (`tcp_update_recv_tstamps`: `skb->tstamp` and the hardware stamp), for
+/// `tcp_recv_timestamp`.
+pub fn recv_errno_tstamp(
+    id: u32,
+    buf: &mut [u8],
+    peek: bool,
+) -> Result<(usize, Option<(i64, Option<u64>)>), i32> {
+    let mut stamp = None;
+    let n = recv_errno_flags(id, buf, peek, Some(&mut stamp))?;
+    Ok((n, stamp))
+}
+
+/// The socket on connection `id` wants receive timestamps (`on`), or no
+/// longer does: from now on every queued segment keeps its arrival and
+/// hardware stamps until read.
+pub fn set_rx_tstamp(id: u32, on: bool) {
+    if let Some(arc) = lookup_tcb(id) {
+        super::tstamp::set_rx_enabled(&mut arc.lock(), on);
+    }
 }
 
 /// [`recv_errno`] with `MSG_PEEK`: queued bytes are copied but stay queued
 /// (`tcp_recvmsg_locked` with `MSG_PEEK` leaves `copied_seq` alone), so no
 /// window update follows. EOF and error reporting are the same.
 pub fn recv_peek_errno(id: u32, buf: &mut [u8]) -> Result<usize, i32> {
-    recv_errno_flags(id, buf, true)
+    recv_errno_flags(id, buf, true, None)
 }
 
-fn recv_errno_flags(id: u32, buf: &mut [u8], peek: bool) -> Result<usize, i32> {
+fn recv_errno_flags(
+    id: u32,
+    buf: &mut [u8],
+    peek: bool,
+    stamp: Option<&mut Option<(i64, Option<u64>)>>,
+) -> Result<usize, i32> {
     let Some(arc) = lookup_tcb(id) else {
         // `tcp_done` set RCV_SHUTDOWN. SOCK_DONE is checked before
         // `sk_err`, so after a FIN the error stays pending (for a send).
@@ -2612,14 +2729,36 @@ fn recv_errno_flags(id: u32, buf: &mut [u8], peek: bool) -> Result<usize, i32> {
     if buf.is_empty() {
         return Ok(0);
     }
+    // A reader that wants the stamps has the connection keep them from now
+    // on (an `SO_TIMESTAMP` set after the connection was wired).
+    if stamp.is_some() && t.tstamp.as_ref().is_none_or(|s| !s.rx_enabled()) {
+        super::tstamp::set_rx_enabled(&mut t, true);
+    }
+    // `copied_seq`: the first unread byte (`rcv_nxt` counts a received
+    // FIN's sequence number too).
+    let copied_seq = t
+        .rcv_nxt
+        .wrapping_sub(t.recv_buf.in_order_len() as u32)
+        .wrapping_sub(u32::from(t.fin_received));
     if peek {
         let n = t.recv_buf.peek(buf);
         if n > 0 {
+            if let Some(stamp) = stamp {
+                let last = copied_seq.wrapping_add(n as u32 - 1);
+                *stamp = super::tstamp::rx_tstamp(&mut t, last, None);
+            }
             return Ok(n);
         }
     }
     let n = if peek { 0 } else { t.recv_buf.read(buf) };
     if n > 0 {
+        // A consuming read forgets the segments it finished, with or
+        // without a reader that wants their stamps.
+        let last = copied_seq.wrapping_add(n as u32 - 1);
+        let found = super::tstamp::rx_tstamp(&mut t, last, Some(copied_seq.wrapping_add(n as u32)));
+        if let Some(stamp) = stamp {
+            *stamp = found;
+        }
         rcv_space_adjust(&mut t, n);
         let window_update = receive_window_update_due(&t);
         drop(t);
@@ -5792,9 +5931,15 @@ fn handle_ack(
         }
     }
     // Cumulative ACK math.
+    let mut acked_tstamps = Vec::new();
     if seq_lt(t.snd_una, ack) && seq_leq(ack, snd_max) {
         let acked = ack.wrapping_sub(t.snd_una);
+        let prior_snd_una = t.snd_una;
         t.snd_una = ack;
+        // `tcp_clean_rtx_queue` → `tcp_ack_tstamp`.
+        if t.tstamp.is_some() {
+            acked_tstamps = super::tstamp::ack_tstamps(&mut t, prior_snd_una, ack);
+        }
         if seq_lt(t.snd_nxt, ack) {
             // The ACK covers data sent before an RTO rewind: resume after it.
             t.snd_nxt = ack;
@@ -5897,6 +6042,7 @@ fn handle_ack(
     }
     let writable_after = t.user_can_write();
     drop(t);
+    super::tstamp::report_acked(acked_tstamps);
     if !writable_before && writable_after {
         crate::readiness::notify(id as u64);
     }
@@ -5982,6 +6128,8 @@ fn enqueue_recv(
     }
     let before = t.rcv_nxt;
     let rcv = t.rcv_nxt;
+    // `TCP_SKB_CB(skb)->has_rxtstamp`: `skb->tstamp` / `skb_hwtstamps`.
+    super::tstamp::note_rx(&mut t, seq, payload.len());
     let new_rcv = t.recv_buf.accept(seq, payload, rcv);
     if new_rcv != before {
         // Contiguous bytes advanced — clear SACK ranges fully

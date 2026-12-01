@@ -49,6 +49,7 @@ pub use crate::tcp::core::{
     TCP_SYNCNT, TCP_THIN_DUPACK, TCP_THIN_LINEAR_TIMEOUTS, TCP_USER_TIMEOUT,
 };
 pub use crate::tcp::state_machine::{DropCause, Shutdown, TcpState};
+pub use crate::tcp::core::{recv_errno_tstamp, send_errno_sockc, set_rx_tstamp, tskey_base};
 
 // ── ARP legacy cache (kept for compat with non-TCP callers) ─────
 
