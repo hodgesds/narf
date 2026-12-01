@@ -45,6 +45,7 @@ pub mod elf;
 pub mod got;
 pub mod kabi;
 pub mod kabi_ctl;
+pub mod kabi_macsec;
 pub mod kabi_net;
 pub mod kabi_platform;
 pub mod kabi_ptp;
@@ -260,6 +261,7 @@ fn module_context_retired(owner: u64, token: u64) {
     kabi_net::retire_token(owner, token);
     kabi_ctl::retire_token(owner, token);
     kabi_ptp::retire_token(owner, token);
+    kabi_macsec::retire_token(owner, token);
 }
 
 /// Per-name registry of loaded modules. Acts as the single source

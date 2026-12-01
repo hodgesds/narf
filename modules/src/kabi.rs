@@ -3176,6 +3176,103 @@ kernel_abi! {
         0
     }
 
+    // ── MACsec offload (aqc1xx.ko) ─────────────────────────────────────
+    //
+    // Additive. See `kabi_macsec.rs`.
+
+    /// `ndev->macsec_ops` for interface `ifindex`: every `mdo_*`
+    /// (`MACSEC_OP_*`) becomes a call of `callback(cookie, op, ..)` with
+    /// the encoded `macsec_context`; `ip link add .. type macsec offload
+    /// mac` on the interface reaches the module. `-EPROTO` for another
+    /// encoding version.
+    ///
+    /// # Safety
+    /// `callback` is a `CtlFn` that stays mapped until device teardown.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_macsec_set_offload(dev: u64, ifindex: u32, version: u32, callback: usize, cookie: u64) -> i32 {
+        if callback == 0 {
+            return -22;
+        }
+        // SAFETY: the module supplies the documented C callback address.
+        let callback: crate::kabi_ctl::abi::CtlFn = unsafe { core::mem::transmute(callback) };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_macsec::set_offload(owner, dev, ifindex, version, callback, cookie)
+    }
+
+    /// Withdraw interface `ifindex`'s MACsec offload.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_macsec_clear_offload(dev: u64, ifindex: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_macsec::clear_offload(owner, dev, ifindex)
+    }
+
+    /// The live SecY behind `handle` (a context's `live`) now, encoded as
+    /// a context's SecY part, into `out`; its length in `out_len`.
+    /// `-ENOENT` for a deleted SecY, `-ENOBUFS` (length still written)
+    /// when `cap` is too small.
+    ///
+    /// # Safety
+    /// `out` names `cap` writable bytes, `out_len` a writable `usize`.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_macsec_secy_get(dev: u64, handle: u64, out: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
+        if out_len.is_null() || (out.is_null() && cap != 0) {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        let bytes = match crate::kabi_macsec::secy_get(owner, dev, handle) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
+        // SAFETY: non-null (checked); the module promises it is writable.
+        unsafe { out_len.write(bytes.len()) };
+        if bytes.len() > cap {
+            return -105;
+        }
+        // SAFETY: `out` names `cap >= bytes.len()` writable bytes.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+        0
+    }
+
+    /// The SecY behind `handle`: bit 0 its device runs
+    /// (`netif_running`), bit 1 it was deleted (an unknown handle is).
+    ///
+    /// # Safety
+    /// `out_flags` must point to a writable `u32`.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_macsec_secy_state(dev: u64, handle: u64, out_flags: *mut u32) -> i32 {
+        if out_flags.is_null() {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        let flags = crate::kabi_macsec::secy_state(owner, dev, handle);
+        // SAFETY: non-null (checked); the module promises it is writable.
+        unsafe { out_flags.write(flags) };
+        0
+    }
+
+    /// `sa->next_pn = pn` on the live SA of `handle`'s SecY: `rx` 1 the RX
+    /// SA `an` of channel `sci`, 0 the TX SA `an`. `-ENOENT` for none.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_macsec_sa_set_next_pn(dev: u64, handle: u64, rx: u32, sci: u64, an: u32, pn: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_macsec::sa_set_next_pn(owner, dev, handle, rx != 0, sci, an, pn)
+    }
+
+    /// `macsec_pn_wrapped(secy, tx_sa)` for TX SA `an` of `handle`'s SecY.
+    ///
+    /// # Safety
+    /// The caller must use its module execution context.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_macsec_pn_wrapped(dev: u64, handle: u64, an: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_macsec::pn_wrapped(owner, dev, handle, an)
+    }
 }
 
 // ── In-kernel smokes ───────────────────────────────────────────────────
