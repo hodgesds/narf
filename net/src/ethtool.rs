@@ -3,6 +3,12 @@
 use crate::nic::{self, Pause};
 pub(crate) mod features;
 mod genl;
+pub use genl::{
+    ethtool_notify, ETHTOOL_MSG_CHANNELS_NTF, ETHTOOL_MSG_COALESCE_NTF, ETHTOOL_MSG_DEBUG_NTF,
+    ETHTOOL_MSG_EEE_NTF, ETHTOOL_MSG_FEATURES_NTF, ETHTOOL_MSG_LINKINFO_NTF,
+    ETHTOOL_MSG_LINKMODES_NTF, ETHTOOL_MSG_MM_NTF, ETHTOOL_MSG_PAUSE_NTF,
+    ETHTOOL_MSG_PRIVFLAGS_NTF, ETHTOOL_MSG_RINGS_NTF, ETHTOOL_MSG_WOL_NTF,
+};
 
 fn get(b: &[u8], at: usize) -> u32 {
     u32::from_ne_bytes(b[at..at + 4].try_into().unwrap())
@@ -154,6 +160,40 @@ const fn mode_bit(bit: u32) -> u128 {
 
 pub fn execute(name: &str, b: &mut [u8]) -> nic::Result<()> {
     execute_with_result(name, b).map(|_| ())
+}
+
+/// `SIOCETHTOOL` (Linux `dev_ethtool`): [`execute_with_result`], then the
+/// netlink change notification(s) the ioctl's `ethtool_set_*` sends
+/// (`ethtool_notify`): link settings, WoL, message level, coalescing,
+/// rings, pause, private flags, channels, EEE. `ethtool_set_wol` and
+/// `ethtool_set_channels` return early, without one, for a request that
+/// changes nothing; features changes notify through NETDEV_FEAT_CHANGE.
+pub fn dev_ethtool(name: &str, b: &mut [u8]) -> nic::Result<u32> {
+    let cmd = if b.len() >= 4 { get(b, 0) } else { 0 };
+    let unchanged = match cmd {
+        // `wol.wolopts == cur_wol.wolopts && !memcmp(sopass)`.
+        0x06 if b.len() >= 18 => {
+            let mut cur = alloc::vec![0u8; b.len()];
+            put(&mut cur, 0, 0x05);
+            execute_with_result(name, &mut cur).is_ok()
+                && get(b, 8) == get(&cur, 8)
+                && b[12..18] == cur[12..18]
+        }
+        // The four counts equal the current ones.
+        0x3d if b.len() >= 36 => {
+            let mut cur = alloc::vec![0u8; b.len()];
+            put(&mut cur, 0, 0x3c);
+            execute_with_result(name, &mut cur).is_ok() && b[20..36] == cur[20..36]
+        }
+        _ => false,
+    };
+    let result = execute_with_result(name, b)?;
+    if !unchanged {
+        for ntf in genl::ioctl_notifications(cmd) {
+            genl::ethtool_notify(name, *ntf);
+        }
+    }
+    Ok(result)
 }
 
 /// Linux SFEATURES returns a nonnegative status bitmap, not just zero.
@@ -860,7 +900,15 @@ fn set_op(name: &str, driver: &dyn nic::NicControl, cmd: u32, b: &[u8]) -> nic::
                 return Err(22);
             }
             ethtool_check_max_channel(name, driver, &ch)?;
-            driver.set_channels(ch)
+            // The driver's `netif_set_real_num_rx_queues` after the change.
+            let old_rx = crate::rps::real_num_rx_queues(name);
+            driver.set_channels(ch)?;
+            crate::rps::netif_set_real_num_rx_queues(
+                name,
+                old_rx,
+                crate::rps::real_num_rx_queues(name),
+            );
+            Ok(())
         }
         0x13 => driver.set_pauseparam(Pause {
             // `ethtool_set_pauseparam`: no core check.
@@ -1592,10 +1640,15 @@ pub fn ensure_genl_registered() {
         version: ETHTOOL_GENL_VERSION,
         max_attr: 11,
         operations: ETHTOOL_GENL_OPS,
-        groups: &[],
+        groups: &[crate::netlink_generic::GenlMulticastGroup {
+            name: "monitor",
+            id: genl::ETHNL_MCGRP_MONITOR,
+        }],
         handler: unsupported_genl,
     });
     let _ = crate::netlink_generic::register_context_handler(GENL_ID_ETHTOOL, handle_genl);
+    // `ethnl_init`: `register_netdevice_notifier(&ethnl_netdev_notifier)`.
+    let _ = crate::netdev_notifier::register_netdevice_notifier(&genl::ETHNL_NETDEV_NOTIFIER);
 }
 
 fn push_nla(body: &mut alloc::vec::Vec<u8>, kind: u16, payload: &[u8]) {
@@ -1918,6 +1971,7 @@ pub(crate) fn handle_genl(
                     .map_err(|_| 1)?;
             }
             let (mut cfg, _) = nic::with_control(&name, |d| d.preemption())?;
+            let current = cfg;
             if let Some(v) = pmac_enabled {
                 cfg.enabled = v;
             }
@@ -1933,7 +1987,12 @@ pub(crate) fn handle_genl(
             if let Some(v) = min_frag {
                 cfg.minimum_fragment = v;
             }
-            nic::with_control(&name, |d| d.set_preemption(cfg))?;
+            // `ethnl_set_mm`: "if (!mod) return 0" — no driver call and no
+            // ETHTOOL_MSG_MM_NTF for a request that changes nothing.
+            if cfg != current {
+                nic::with_control(&name, |d| d.set_preemption(cfg))?;
+                genl::ethtool_notify(&name, genl::ETHTOOL_MSG_MM_NTF);
+            }
             Ok(alloc::vec::Vec::new())
         }
         _ => Err(95),

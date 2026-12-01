@@ -728,3 +728,53 @@ fn smoke_rx_meta_xdp_redirect_uses_ndo_xdp_xmit() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/rx-meta", smoke_rx_meta_xdp_redirect_uses_ndo_xdp_xmit);
+
+/// `eth_type_trans`: a unicast destination other than the device's address
+/// is `PACKET_OTHERHOST`, which `ip_rcv_core` drops (counting
+/// `rx_otherhost_dropped`) after the `ptype_all` taps saw it; the device's
+/// own address is delivered.
+fn smoke_rx_meta_otherhost_mac_dropped_at_l3() -> TestResult {
+    const PORT: u16 = 24160;
+    setup();
+    if crate::tcp::core::listen(LOCAL_IP, PORT, 8).is_err() {
+        return TestResult::Fail("listen failed");
+    }
+    let otherhost = || {
+        iface::snapshot_counters()
+            .into_iter()
+            .find(|c| c.name == IFACE)
+            .map_or(0, |c| c.rx_otherhost_dropped)
+    };
+    let ifindex = iface::ifindex_of(IFACE).unwrap_or(0) as i32;
+    let tap = crate::raw_sock::PacketSock::create(
+        0,
+        crate::raw_sock::SOCK_RAW,
+        crate::raw_sock::ETH_P_ALL.to_be(),
+        1 << 20,
+    );
+    let _ = tap.bind(None, ifindex, crate::raw_sock::ETH_P_ALL.to_be());
+    let before = otherhost();
+    let mut other = syn(41040, PORT);
+    other[..6].copy_from_slice(&[0x02, 0, 0, 0, 0x5d, 0x77]);
+    iface::on_rx_frame_meta(IFACE, &mut other, &RxMeta::default(), None);
+    let dropped = !answered(41040) && otherhost() == before + 1;
+    let tapped = tap
+        .recv(false)
+        .is_ok_and(|r| r.pkttype == crate::raw_sock::PACKET_OTHERHOST);
+    let mut own = syn(41041, PORT);
+    iface::on_rx_frame_meta(IFACE, &mut own, &RxMeta::default(), None);
+    let own_ok = answered(41041);
+    tap.release();
+    iface::set_link_state(IFACE, false);
+    if !dropped {
+        return TestResult::Fail("a frame to another host's MAC reached TCP or was not counted");
+    }
+    if !tapped {
+        return TestResult::Fail("the tap did not see the PACKET_OTHERHOST frame");
+    }
+    if !own_ok {
+        return TestResult::Fail("a frame to this host's MAC was not delivered");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/rx-meta", smoke_rx_meta_otherhost_mac_dropped_at_l3);

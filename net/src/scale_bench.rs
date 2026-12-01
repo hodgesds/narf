@@ -1075,6 +1075,10 @@ fn hairpin_worker(a: &mut HairpinArgs, ctl: &Ctl) -> HairpinOut {
 
         let delivered = !wire.is_empty();
         for frame in wire.iter_mut() {
+            // The hairpin port returns each frame addressed to the DUT: the
+            // test TCBs resolve their peer to `PEER_MAC`, and a frame left
+            // addressed there would be `PACKET_OTHERHOST` (`ip_rcv_core`).
+            frame[..6].copy_from_slice(&DUT_MAC);
             iface::on_native_rx_timestamped(HAIRPIN_IFACE, frame, None);
         }
         wire.clear();

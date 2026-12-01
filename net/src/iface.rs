@@ -78,6 +78,17 @@ impl SendDispatch {
 /// [`set_link_state`] when the open fails.
 pub type OpenStopFn = fn(&str, bool);
 
+/// A fallible `ndo_open` / `ndo_stop` ([`set_ndo_open_stop`]): called with
+/// the interface name and `true` before `IFF_UP` is committed (Linux
+/// `__dev_open`: after `NETDEV_PRE_UP`, with the registry locks released);
+/// an `Err` (positive errno) leaves the device down and is what
+/// `ip link set up` / `SIOCSIFFLAGS` return. Called with `false` after
+/// `NETDEV_GOING_DOWN` of a close (`__dev_close_many`), its result ignored
+/// as Linux ignores `ndo_stop`'s. Like [`OpenStopFn`] it runs in the
+/// caller's context and must not `block_on`; unlike it, the open must have
+/// finished (or failed) when it returns.
+pub type NdoOpenStopFn = fn(&str, bool) -> Result<(), i32>;
+
 /// Hardware configuration applied before registry metadata is committed.
 /// Calls run without the registry lock. Drivers must reject unsupported
 /// changes before touching hardware; an error leaves metadata unchanged.
@@ -209,6 +220,8 @@ pub struct NetIfaceEntry {
     /// The driver's `ndo_open` / `ndo_stop` ([`set_open_stop`]); `None` for
     /// a device that is always running.
     pub open_stop: Option<OpenStopFn>,
+    /// The driver's fallible `ndo_open` / `ndo_stop` ([`set_ndo_open_stop`]).
+    pub(crate) ndo_open_stop: Option<NdoOpenStopFn>,
     control: Option<Arc<Control>>,
     open_stop_target: Option<Arc<dyn OpenStopTarget>>,
     /// Owning network namespace. Zero is the initial namespace.
@@ -458,6 +471,25 @@ pub fn set_open_stop(name: &str, hook: OpenStopFn) -> bool {
         return false;
     };
     entry.open_stop = Some(hook);
+    entry.ndo_open_stop = None;
+    entry.open_stop_target = None;
+    true
+}
+
+/// Install interface `name`'s fallible `ndo_open` / `ndo_stop`
+/// ([`NdoOpenStopFn`]) in place of any other open/stop hook. A driver calls
+/// this right after [`register`]. Returns `false` when `name` is not
+/// registered.
+pub fn set_ndo_open_stop(name: &str, hook: NdoOpenStopFn) -> bool {
+    let mut g = IFACES.lock();
+    let Some(entry) = g
+        .as_mut()
+        .and_then(|ifaces| ifaces.iter_mut().find(|entry| entry.name == name))
+    else {
+        return false;
+    };
+    entry.ndo_open_stop = Some(hook);
+    entry.open_stop = None;
     entry.open_stop_target = None;
     true
 }
@@ -886,10 +918,24 @@ pub fn stable_ifindex(name: &str) -> u32 {
     if let Some(ifindex) = ifindex_of(name) {
         return ifindex;
     }
+    if let Some(ifindex) = REGISTRY_IFINDEX.lock().get(name) {
+        return *ifindex;
+    }
+    // An index a registration requested is skipped (`dev_index_reserve`).
+    let candidate = loop {
+        let ifindex = NEXT_IFINDEX.fetch_add(1, Ordering::Relaxed);
+        let used = IFACES
+            .lock()
+            .as_ref()
+            .is_some_and(|v| v.iter().any(|e| e.ifindex == ifindex));
+        if !used {
+            break ifindex;
+        }
+    };
     *REGISTRY_IFINDEX
         .lock()
         .entry(String::from(name))
-        .or_insert_with(|| NEXT_IFINDEX.fetch_add(1, Ordering::Relaxed))
+        .or_insert(candidate)
 }
 
 /// Names handed out by [`reserve_name`] that are not registered yet. They
@@ -1047,7 +1093,7 @@ pub(crate) fn swap_net_sysfs_hook(hook: usize) -> usize {
     NET_SYSFS_HOOK.swap(hook, Ordering::AcqRel)
 }
 
-fn net_sysfs_notify(event: NetSysfsEvent<'_>) {
+pub(crate) fn net_sysfs_notify(event: NetSysfsEvent<'_>) {
     let v = NET_SYSFS_HOOK.load(Ordering::Acquire);
     if v == 0 {
         return;
@@ -1261,7 +1307,25 @@ pub fn register_loopback_iface() {
 /// pattern the name `dev_alloc_name` chose. Drivers address their device by
 /// the returned name afterwards.
 pub fn register(name: &str, mac: [u8; 6], send: SendFn) -> String {
-    register_inner(name, mac, send, None, None)
+    register_infallible(register_inner(name, mac, send, None, None, 0))
+}
+
+/// [`register`] with Linux `register_netdevice`'s result: `ifindex` 0 takes
+/// the next free index, another one that index (`dev_index_reserve`:
+/// -EBUSY when a device has it, -EINVAL above `INT_MAX`); a
+/// `NETDEV_REGISTER` notifier's errno unregisters the new device again
+/// (`unregister_netdevice_queue`) and is returned.
+pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32) -> Result<String, i32> {
+    register_inner(name, mac, send, None, None, ifindex).map_err(|(_, e)| e)
+}
+
+/// The name a registration gave, also when a `NETDEV_REGISTER` notifier
+/// refused it and unregistered the device again (the infallible
+/// registrations keep returning the name; [`try_register`] reports it).
+fn register_infallible(r: Result<String, (String, i32)>) -> String {
+    match r {
+        Ok(name) | Err((name, _)) => name,
+    }
 }
 
 /// Register a NIC driver as a network interface along with its driver
@@ -1276,13 +1340,14 @@ pub fn register_with_driver(
     driver_version: Option<&'static str>,
     bus_info: String,
 ) -> String {
-    register_inner(
+    register_infallible(register_inner(
         name,
         mac,
         send,
         None,
         Some((driver, driver_version, bus_info)),
-    )
+        0,
+    ))
 }
 
 fn context_send_placeholder(_frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
@@ -1294,22 +1359,77 @@ fn context_send_placeholder(_frame: &[u8], _meta: crate::TxMeta) -> Result<(), (
 /// after releasing it, with the same deadlock/re-entry guarantees as
 /// [`register`]'s plain hook.
 pub fn register_with_context(name: &str, mac: [u8; 6], cookie: u64, send: SendCtxFn) -> String {
+    register_infallible(register_inner(
+        name,
+        mac,
+        context_send_placeholder,
+        Some((cookie, send)),
+        None,
+        0,
+    ))
+}
+
+/// [`register_with_context`] with [`try_register`]'s requested ifindex and
+/// result (the rtnl link kinds' `register_netdevice`).
+pub fn try_register_with_context(
+    name: &str,
+    mac: [u8; 6],
+    cookie: u64,
+    send: SendCtxFn,
+    ifindex: u32,
+) -> Result<String, i32> {
     register_inner(
         name,
         mac,
         context_send_placeholder,
         Some((cookie, send)),
         None,
+        ifindex,
     )
+    .map_err(|(_, e)| e)
 }
 
+/// Whether `ifindex` belongs to a device: registered, retired for a rebind,
+/// or known to the frame-ring registry (`dev_index_reserve`'s xarray).
+/// NARF keeps ifindexes unique across namespaces.
+fn ifindex_in_use(entries: &[NetIfaceEntry], ifindex: u32, except: &str) -> bool {
+    ifindex == LOOPBACK_IFINDEX
+        || entries
+            .iter()
+            .any(|e| e.ifindex == ifindex && e.name != except)
+        || RETIRED
+            .lock()
+            .iter()
+            .any(|e| e.ifindex == ifindex && e.name != except)
+        || REGISTRY_IFINDEX
+            .lock()
+            .iter()
+            .any(|(name, i)| *i == ifindex && name != except)
+}
+
+/// `dev_index_reserve(net, 0)`: the next index no device holds.
+fn alloc_ifindex(entries: &[NetIfaceEntry]) -> u32 {
+    loop {
+        let ifindex = NEXT_IFINDEX.fetch_add(1, Ordering::Relaxed);
+        if !ifindex_in_use(entries, ifindex, "") {
+            return ifindex;
+        }
+    }
+}
+
+/// `register_netdevice`. `Err` carries the name with the errno of a
+/// refused registration (`ifindex` taken: no device was made; a
+/// `NETDEV_REGISTER` veto: the device was unregistered again).
 fn register_inner(
     name: &str,
     mac: [u8; 6],
     send: SendFn,
     send_context: Option<(u64, SendCtxFn)>,
     driver_info: Option<(&'static str, Option<&'static str>, String)>,
-) -> String {
+    requested_ifindex: u32,
+) -> Result<String, (String, i32)> {
+    const EBUSY: i32 = 16;
+    const EINVAL: i32 = 22;
     let _capture = monitor::PUBLISH.lock();
     let enumerated_name = name.contains("%d");
     // Control capture takes the same PUBLISH -> Registry -> IFACES order.
@@ -1318,6 +1438,16 @@ fn register_inner(
     let mut typed = crate::registry().inner.lock();
     let mut g = IFACES.lock();
     let v = g.get_or_insert_with(Vec::new);
+    // `dev_index_reserve(net, dev->ifindex)` for a requested index, before
+    // anything is allocated. A re-registration of a name keeps its own.
+    if requested_ifindex != 0 {
+        if requested_ifindex > i32::MAX as u32 {
+            return Err((String::from(name), EINVAL));
+        }
+        if ifindex_in_use(v, requested_ifindex, name) {
+            return Err((String::from(name), EBUSY));
+        }
+    }
     let name = {
         let mut reserved = RESERVED.lock();
         let name = alloc_name(v, &reserved, name, Some(mac));
@@ -1343,8 +1473,10 @@ fn register_inner(
         1
     } else if let Some(old) = old.as_ref() {
         old.ifindex
+    } else if requested_ifindex != 0 {
+        requested_ifindex
     } else {
-        NEXT_IFINDEX.fetch_add(1, Ordering::Relaxed)
+        alloc_ifindex(v)
     };
     // `register_netdevice`: a new device is down (no IFF_UP) and has no
     // address; userspace (NetworkManager, `ip`) or the boot-time IP
@@ -1432,6 +1564,7 @@ fn register_inner(
         link_up,
         // Installed by the driver after every (re-)registration.
         open_stop: None,
+        ndo_open_stop: None,
         control: None,
         open_stop_target: None,
         net_ns_id,
@@ -1525,12 +1658,16 @@ fn register_inner(
     dev_conf_register(&name);
     net_sysfs_notify(NetSysfsEvent::Added(&name));
     if let Some(dev) = registered {
-        crate::netdev_notifier::call_netdevice_notifiers(
-            crate::netdev_notifier::NETDEV_REGISTER,
-            &dev,
-        );
+        use crate::netdev_notifier as nn;
+        let err = nn::notifier_to_errno(nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &dev));
+        if err != 0 {
+            // "Expect explicit free_netdev() on failure":
+            // `unregister_netdevice_queue`, then the error.
+            unregister(&name);
+            return Err((name, -err));
+        }
     }
-    name
+    Ok(name)
 }
 
 /// Remove a registered interface by name. Any snapshots copied before this
@@ -1567,8 +1704,8 @@ pub fn unregister(name: &str) -> bool {
         // state of the device's RX queues goes with it.
         if let Some(old) = old.as_ref() {
             crate::rps::remove_device(old.ifindex);
+            crate::macsec::netdev_unregister(old);
         }
-        crate::macsec::netdev_unregister(name);
         crate::ipv4::remove_interface_binding(name);
         crate::udp_sock::remove_interface(name);
         crate::arp_cache::remove_interface_pending(name);
@@ -1584,6 +1721,9 @@ pub fn unregister(name: &str) -> bool {
                 nn::call_netdevice_notifiers(nn::NETDEV_DOWN, dev);
             }
             nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, dev);
+            // The notifiers unlinked the device's upper / lower devices
+            // (Linux WARNs on any left); drop whatever remains.
+            crate::netdev_adj::netdev_unregistered(dev.ifindex);
         }
     }
     removed
@@ -2093,8 +2233,62 @@ pub fn lookup_in(net_ns_id: u64, name: &str) -> Option<NetIfaceSnapshot> {
 }
 
 /// Move an interface between network namespaces. Callers must gate this with
-/// the interface's live `AdminHandle`; this primitive only changes ownership.
+/// the interface's live `AdminHandle`; this primitive only changes ownership
+/// ([`dev_change_net_namespace`]); the tests' form.
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn set_net_ns(name: &str, net_ns_id: u64) -> bool {
+    dev_change_net_namespace(name, net_ns_id).is_ok()
+}
+
+/// Linux `__dev_change_net_namespace(dev, net, NULL, 0)`: -EINVAL for a
+/// namespace-local device (`netns_immutable`: `lo`), nothing for the same
+/// namespace; else the "mini version of register_netdevice /
+/// unregister_netdevice": a running device is closed (`netif_close`:
+/// NETDEV_GOING_DOWN, `ndo_stop`, NETDEV_DOWN), NETDEV_UNREGISTER is raised
+/// in the old namespace, the unicast and multicast lists are flushed
+/// (`dev_uc_flush` / `dev_mc_flush`), the device moves, and NETDEV_REGISTER
+/// is raised in the new one. NARF names and ifindexes are unique across
+/// namespaces, so neither a name clash (-EEXIST) nor an ifindex clash
+/// (re-numbering) can arise. `Err(19)` when `name` is not registered.
+pub(crate) fn dev_change_net_namespace(name: &str, net_ns_id: u64) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    const EINVAL: i32 = 22;
+    let dev = lookup(name).ok_or(19)?;
+    if dev.name == "lo" {
+        return Err(EINVAL);
+    }
+    if dev.net_ns_id == net_ns_id {
+        return Ok(());
+    }
+    // "If device is running close it first."
+    if dev.link_up {
+        let _ = admin::apply_name(name, admin::Change::Link(false));
+    }
+    // "Notify protocols, that we are about to destroy this device."
+    if let Some(closed) = lookup(name) {
+        nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, &closed);
+    }
+    let _ = configure_device(
+        |e| e.name == name,
+        |e| {
+            e.hw_addrs.clear();
+            Ok(())
+        },
+    );
+    if !move_net_ns(name, net_ns_id) {
+        return Err(19);
+    }
+    // "Notify protocols, that a new device appeared."
+    if let Some(moved) = lookup(name) {
+        nn::call_netdevice_notifiers(nn::NETDEV_REGISTER, &moved);
+    }
+    Ok(())
+}
+
+/// The namespace switch of [`dev_change_net_namespace`] (and of a released
+/// namespace's devices): ownership, identities, routes and the per-device
+/// state the old namespace held.
+fn move_net_ns(name: &str, net_ns_id: u64) -> bool {
     let _capture = monitor::PUBLISH.lock();
     let mut g = IFACES.lock();
     let Some(entry) = g
@@ -2348,6 +2542,7 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         mtu: 64 * 1024,
         link_up: false,
         open_stop: None,
+        ndo_open_stop: None,
         control: None,
         open_stop_target: None,
         net_ns_id,
@@ -3753,8 +3948,23 @@ pub fn dev_promisc_counts(net_ns_id: u64, ifindex: u32) -> Option<(u32, u32)> {
     with_dev(net_ns_id, ifindex, |e| (e.promiscuity, e.allmulti))
 }
 
+/// Publish an administrative `IFF_UP` change (`dev_open` / `dev_close`
+/// from inside the kernel). Returns `false` when `name` is not registered
+/// or the open failed ([`try_set_link_state`]).
 pub fn set_link_state(name: &str, up: bool) -> bool {
+    try_set_link_state(name, up).is_ok()
+}
+
+/// [`set_link_state`] with Linux's result: `-ENODEV` (19) for an unknown
+/// device, else a `NETDEV_PRE_UP` veto or the fallible `ndo_open`'s errno
+/// (the device stays down).
+pub fn try_set_link_state(name: &str, up: bool) -> Result<(), i32> {
+    if up {
+        admin::dev_pre_open(name)?;
+    }
     admin::apply_name(name, admin::Change::Link(up))
+        .then_some(())
+        .ok_or(19)
 }
 
 /// Publish a driver's latest physical-link sample. Administrative IFF_UP is
@@ -4062,26 +4272,73 @@ pub fn set_mtu(name: &str, mtu: u32) -> bool {
     try_set_mtu(name, mtu).is_ok()
 }
 
-/// Hardware-aware MTU mutation, preserving the driver's Linux errno.
+/// Hardware-aware MTU mutation, preserving the driver's Linux errno
+/// (Linux `netif_set_mtu_ext`, see [`netif_set_mtu_ext`]).
 pub fn try_set_mtu(name: &str, mtu: u32) -> Result<(), i32> {
-    let old_mtu = lookup(name).map(|d| d.mtu);
-    configure_device(
-        |e| e.name == name,
-        |e| {
-            e.mtu = mtu;
-            Ok(())
-        },
-    )?;
-    // `netif_set_mtu_ext`: NETDEV_CHANGEMTU with the old MTU (an
-    // unchanged MTU returns before anything happens).
-    if let (Some(old), Some(dev)) = (old_mtu, lookup(name)) {
-        if old != mtu {
-            crate::netdev_notifier::call_netdevice_notifiers_mtu(
-                crate::netdev_notifier::NETDEV_CHANGEMTU,
-                &dev,
-                old,
-            );
+    netif_set_mtu_ext(name, mtu, false)
+}
+
+/// Linux `netif_device_present`: a driver's
+/// [`crate::nic::NicControl::device_present`]; a device without one is
+/// present.
+pub fn netif_device_present(name: &str) -> bool {
+    crate::nic::with_control(name, |d| Ok(d.device_present())) != Ok(false)
+}
+
+/// `netif_set_mtu_ext`'s checks before the change: `netif_device_present`
+/// (-ENODEV), then a `NETDEV_PRECHANGEMTU` notifier's veto.
+pub(crate) fn netif_pre_changemtu(dev: &NetIfaceSnapshot) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    if !netif_device_present(&dev.name) {
+        return Err(19);
+    }
+    let err = nn::notifier_to_errno(nn::call_netdevice_notifiers(nn::NETDEV_PRECHANGEMTU, dev));
+    if err != 0 {
+        return Err(-err);
+    }
+    Ok(())
+}
+
+/// Linux `netif_set_mtu_ext`: an unchanged MTU does nothing; then
+/// [`netif_pre_changemtu`] (unless the caller ran it: `checked`); the change
+/// (`__netif_set_mtu`: the driver's `DeviceControl`, else the registry);
+/// `NETDEV_CHANGEMTU` with the old MTU, whose errno puts the old MTU back,
+/// notifies again (with the refused MTU as the old one) and is returned.
+pub(crate) fn netif_set_mtu_ext(name: &str, mtu: u32, checked: bool) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    let dev = lookup(name).ok_or(19)?;
+    if dev.mtu == mtu {
+        return Ok(());
+    }
+    if !checked {
+        netif_pre_changemtu(&dev)?;
+    }
+    let set = |mtu: u32| {
+        configure_device(
+            |e| e.name == name,
+            |e| {
+                e.mtu = mtu;
+                Ok(())
+            },
+        )
+    };
+    set(mtu)?;
+    let Some(now) = lookup(name) else {
+        return Ok(());
+    };
+    let err = nn::notifier_to_errno(nn::call_netdevice_notifiers_mtu(
+        nn::NETDEV_CHANGEMTU,
+        &now,
+        dev.mtu,
+    ));
+    if err != 0 {
+        // "setting mtu back and notifying everyone again, so that they have
+        // a chance to revert changes."
+        let _ = set(dev.mtu);
+        if let Some(back) = lookup(name) {
+            nn::call_netdevice_notifiers_mtu(nn::NETDEV_CHANGEMTU, &back, mtu);
         }
+        return Err(-err);
     }
     Ok(())
 }
@@ -4090,21 +4347,57 @@ pub fn set_mac(name: &str, mac: [u8; 6]) -> bool {
     try_set_mac(name, mac).is_ok()
 }
 
-/// Hardware-aware MAC mutation, preserving the driver's Linux errno.
+/// Hardware-aware MAC mutation, preserving the driver's Linux errno
+/// (Linux `netif_set_mac_address`, see [`netif_set_mac_address`]).
 pub fn try_set_mac(name: &str, mac: [u8; 6]) -> Result<(), i32> {
-    configure_device(
-        |e| e.name == name,
-        |e| {
-            if e.mac != mac {
-                e.ownership_epoch = next_ownership_epoch();
-            }
-            e.mac = mac;
-            e.addr_assign_type = 3;
-            Ok(())
+    netif_set_mac_address(name, mac, false)
+}
+
+/// Linux `netif_pre_changeaddr_notify` with `netif_set_mac_address`'s
+/// `netif_device_present` check first: -ENODEV, else a
+/// `NETDEV_PRE_CHANGEADDR` notifier's veto (the info carries `mac`).
+pub(crate) fn netif_pre_changeaddr(dev: &NetIfaceSnapshot, mac: [u8; 6]) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    if !netif_device_present(&dev.name) {
+        return Err(19);
+    }
+    let err = nn::notifier_to_errno(nn::call_netdevice_notifiers_info(
+        nn::NETDEV_PRE_CHANGEADDR,
+        &nn::NetdevNotifierInfo {
+            new_addr: Some(mac),
+            ..nn::NetdevNotifierInfo::new(dev)
         },
-    )?;
-    // `netif_set_mac_address`: NETDEV_CHANGEADDR after every successful
-    // set.
+    ));
+    if err != 0 {
+        return Err(-err);
+    }
+    Ok(())
+}
+
+/// Linux `netif_set_mac_address`: [`netif_pre_changeaddr`] (unless the
+/// caller ran it: `checked`); `ndo_set_mac_address` (the driver's
+/// `DeviceControl`, else the registry) only for a different address;
+/// `NET_ADDR_SET` and `NETDEV_CHANGEADDR` either way.
+pub(crate) fn netif_set_mac_address(name: &str, mac: [u8; 6], checked: bool) -> Result<(), i32> {
+    let dev = lookup(name).ok_or(19)?;
+    if !checked {
+        netif_pre_changeaddr(&dev, mac)?;
+    }
+    if dev.mac != mac {
+        configure_device(
+            |e| e.name == name,
+            |e| {
+                if e.mac != mac {
+                    e.ownership_epoch = next_ownership_epoch();
+                }
+                e.mac = mac;
+                e.addr_assign_type = 3;
+                Ok(())
+            },
+        )?;
+    } else {
+        with_features(name, |e| e.addr_assign_type = 3)?;
+    }
     crate::netdev_notifier::call_netdevice_notifiers_by_name(
         crate::netdev_notifier::NETDEV_CHANGEADDR,
         name,

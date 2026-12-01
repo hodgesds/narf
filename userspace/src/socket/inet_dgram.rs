@@ -630,6 +630,7 @@ pub(super) fn deliver_wire(
                 .unwrap_or_default()
         };
         for t in &targets {
+            t.udp_save_rxhash();
             enqueue(
                 t,
                 DgramPacket {
@@ -662,6 +663,7 @@ pub(super) fn deliver_wire(
     let Some(sock) = sock else {
         return false;
     };
+    sock.udp_save_rxhash();
     enqueue(
         &sock,
         DgramPacket {
@@ -682,6 +684,37 @@ pub(super) fn deliver_wire(
 impl SocketFile {
     pub(super) fn sk_shutdown(&self) -> u8 {
         self.sk_shutdown.load(Ordering::Acquire)
+    }
+
+    /// Whether this AF_INET / AF_INET6 datagram socket is connected
+    /// (`inet->inet_daddr` / `sk_v6_daddr` set: `TCP_ESTABLISHED`).
+    pub(super) fn udp_connected(&self) -> bool {
+        match &*self.state.lock() {
+            SocketState::InetDgram { peer, .. } => peer.is_some(),
+            SocketState::Inet6Dgram { peer, .. } => peer.is_some(),
+            _ => false,
+        }
+    }
+
+    /// `__udp_queue_rcv_skb` / `__udpv6_queue_rcv_skb`: a connected socket
+    /// saves the hash of the datagram it is about to queue
+    /// (`sock_rps_save_rxhash`).
+    pub(super) fn udp_save_rxhash(&self) {
+        if self.udp_connected() {
+            narf_net::udp_sock::sock_rps_save_rxhash(
+                &self.sk_rxhash,
+                narf_net::rps::current_rx_hash(),
+            );
+        }
+    }
+
+    /// `inet_recvmsg` / `inet6_recvmsg` → `sock_rps_record_flow(sk)` (not for
+    /// `MSG_ERRQUEUE`): a connected socket records its `sk_rxhash` against
+    /// this CPU.
+    pub(super) fn udp_record_flow(&self) {
+        if narf_net::rps::rfs_needed() && self.udp_connected() {
+            narf_net::rps::sock_rps_record_flow_hash(self.sk_rxhash.load(Ordering::Relaxed));
+        }
     }
 
     /// `bind(2)` — `__inet_bind` (`net/ipv4/af_inet.c:473`).
@@ -1491,6 +1524,7 @@ impl SocketFile {
             ));
             return SocketOpResult::Received { n: 0, peer };
         }
+        self.udp_record_flow();
         // `__skb_recv_udp` reports a pending socket error before looking at
         // the queue (`net/ipv4/udp.c:1729`).
         if let Some(e) = self.take_pending_error() {

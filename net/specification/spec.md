@@ -115,6 +115,21 @@ and with autoneg on and SPEED / DUPLEX / LANES but no OURS it advertises exactly
 the supported modes matching them (`ethnl_auto_linkmodes` over Linux's
 `link_mode_params`). LANES is not passed to `set_link_ksettings`.
 
+Change notifications follow `ethtool_notify` (`ethnl_default_notify`): the
+family has the "monitor" multicast group (`ETHNL_MCGRP_MONITOR`, NARF group
+50), and `ethtool::ethtool_notify(name, cmd)` sends `cmd`
+(`ETHTOOL_MSG_{LINKINFO,LINKMODES,DEBUG,WOL,FEATURES,PRIVFLAGS,RINGS,CHANNELS,
+COALESCE,PAUSE,EEE,MM}_NTF` = 3, 5, 8, 10, 13, 15, 17, 19, 21, 23, 25, 43)
+with the matching GET reply's attributes (device header, compact bitsets) to
+it in the device's namespace. A netlink set that changed something notifies
+its `set_ntf_cmd` (COALESCE_SET and MM_SET now also skip the driver when
+nothing changes, `!mod`); `ethtool::dev_ethtool` — the `SIOCETHTOOL` entry —
+notifies as `net/ethtool/ioctl.c` does (SSET / SLINKSETTINGS: LINKINFO +
+LINKMODES; SWOL and SCHANNELS only when they change something; SMSGLVL,
+SCOALESCE, SRINGPARAM, SPAUSEPARAM, SPFLAGS, SEEE); NETDEV_FEAT_CHANGE sends
+FEATURES_NTF (`ethnl_netdev_event`). Not sent: RSS_NTF and the
+PLCA / module / cable-test / PSE notifications (no NARF GET for them).
+
 Generic Netlink supports string sets, link information/modes/state, debug, WOL,
 features, private flags, rings, channels, coalescing, pause, EEE and timestamp
 information, plus MAC Merge (Linux command IDs 42/43, reply 42). Compact and
@@ -335,8 +350,8 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   device — rtnl link kind `macsec` (`IFLA_MACSEC_*` with
   `macsec_rtnl_policy`, `macsec_validate_attr`, `macsec_newlink` /
   `macsec_changelink` / `macsec_dellink`, `macsec_fill_info` + `IFLA_LINK`
-  in dumps), `ndo_open` / `ndo_stop` through `iface::set_open_stop` (a
-  failed open brings the interface back down), MTU / MAC / rx-flags /
+  in dumps), `ndo_open` / `ndo_stop` through `iface::set_ndo_open_stop` (a
+  failed open is the `ip link set up` error), MTU / MAC / rx-flags /
   address-list sync through `DeviceControl` (`macsec_change_mtu` -ERANGE,
   `macsec_set_mac_address`, `macsec_dev_change_rx_flags`,
   `macsec_dev_set_rx_mode`), the software datapath (`macsec_start_xmit` /
@@ -532,6 +547,15 @@ pub fn register_with_context(
     cookie: u64,
     send: SendCtxFn,
 ) -> String;
+pub fn try_register(name: &str, mac: [u8; 6], send: SendFn, ifindex: u32)
+    -> Result<String, i32>;
+pub fn try_register_with_context(
+    name: &str,
+    mac: [u8; 6],
+    cookie: u64,
+    send: SendCtxFn,
+    ifindex: u32,
+) -> Result<String, i32>;
 pub fn reserve_ethernet_name(mac: [u8; 6]) -> &'static str;
 pub fn unregister(name: &str) -> bool;
 pub fn retire_for_rebind(name: &str) -> bool;
@@ -548,6 +572,14 @@ even if a different port probes first. Names use canonical decimal indices.
 The first valid mapping for a name or MAC wins. A duplicate hardware MAC
 falls back to an available unpinned name if the mapped name is occupied.
 Explicit driver names and rebind reservations keep their existing semantics.
+
+The `try_` forms are `register_netdevice` with its result: a non-zero
+`ifindex` is the index the device must get (`dev_index_reserve`: -EBUSY when
+any device, in any namespace, holds it, -EINVAL above `INT_MAX`; NARF keeps
+ifindexes unique across namespaces), and a NETDEV_REGISTER notifier's errno
+unregisters the new device again (`unregister_netdevice_queue`, so listeners
+see NETDEV_UNREGISTER) and is returned. The infallible forms behave the same
+but return the name either way. Allocated ifindexes skip indexes in use.
 
 `register_with_context` stores only an opaque cookie and a permanent in-tree
 trampoline. It never stores module text directly. A snapshot may outlive
@@ -732,8 +764,24 @@ feeding that interface flushes the current CPU's GRO table at poll completion.
 Enabling one interface never changes receive semantics for another interface;
 `NetIfaceSnapshot::software_gro` records the selected state.
 
+`gro::napi_gro_receive(dev, name, net_ns_id, frame, meta, queue)` is where
+every received frame whose XDP verdict was PASS enters the stack
+(`napi_gro_receive` → `dev_gro_receive`), before RPS and the receive core:
+the AF_PACKET taps see merged frames, as on Linux. GRO is skipped
+(`netif_elide_gro`) without `software_gro`, with a generic XDP program on
+the device (`xdp_dev::generic_prog`), on loopback and for an unnamed legacy
+ingress. Held flows sit in `GRO_HASH_BUCKETS` (8) buckets by `hash & 7`, at
+most `MAX_GRO_SKBS` (8) each (the bucket's oldest is evicted,
+`gro_flush_oldest`); `gro::gro_flush()` (also `tcp_stack::gro_flush()`)
+drains this CPU's node bucket by bucket, oldest first (`__gro_flush`).
+Released frames go to `rx_core::netif_receive_skb` with the first segment's
+`RxMeta`, `CHECKSUM_UNNECESSARY` (`skb_gro_incr_csum_unnecessary`) and
+`gro_segs`; a frame GRO validated but did not hold is delivered
+`CHECKSUM_UNNECESSARY` too.
+
 The coalescer follows Linux's merge rules (`inet_gro_receive`,
-`tcp4_gro_receive`, `tcp_gro_receive`). `gro::Gro::offer_skb(&GroSkb, frame,
+`ipv6_gro_receive`, `vlan_gro_receive`, `tcp4_gro_receive`,
+`tcp6_gro_receive`, `tcp_gro_receive`). `gro::Gro::offer_skb(&GroSkb, frame,
 flushed)` takes the flow identity `gro_list_prepare` compares besides the
 headers: the delivering interface and namespace, the tags the frame arrived
 with (`rx_core::TagTrail`: the hardware `vlan_all` and the in-frame headers
@@ -743,16 +791,27 @@ header up to `net_off` (`compare_ether_header`; a VLAN device without
 the driver's `CHECKSUM_UNNECESSARY` (`csum_cnt` non-zero): the TCP checksum
 is then not summed (`skb_gro_checksum_validate` is skipped), the IPv4
 header still is. Released frames (`gro::Released`) carry their own
-interface, namespace and network offset. Only an unfragmented IPv4 segment
-without IP options, whose total length matches the frame (no Ethernet
-padding) and whose IPv4 and TCP checksums verify, is eligible; anything else
-is delivered unchanged, after any segments held for its flow. A segment joins
-a held flow only when it continues the sequence, is no larger than the flow's
-first segment (its MSS), and matches the held header in every other field:
-TCP flags except PSH, ACK, window, all option bytes (timestamps included),
-TTL, TOS, DF, and a fixed or per-segment-incrementing IP ID. PSH, a short
-segment, or the size ceiling ends the batch. SYN/FIN/RST/URG, pure ACKs and
-segments without ACK are never held; they flush their flow first.
+interface, namespace and network offset. Eligible are an unfragmented IPv4
+segment without IP options whose total length matches the frame (no
+Ethernet padding) and whose IPv4 and TCP checksums verify, and an IPv6
+segment whose payload length matches the frame, behind at most 12
+hop-by-hop / routing / destination-options headers
+(`ipv6_gro_pull_exthdrs`), whose TCP checksum verifies; anything else is
+delivered unchanged, after any segments held for its flow. IPv6 flows are
+told apart by version and flow label, next header and the extension-header
+bytes (`ipv6_gro_receive`'s `same_flow`). A segment joins a held flow only
+when it continues the sequence, is no larger than the flow's first segment
+(its MSS), keeps the merged packet under `GRO_LEGACY_MAX_SIZE` (65536) from
+its network header (`skb_gro_receive`), and matches the held header in
+every other field: TCP flags except PSH, ACK, window, all option bytes
+(timestamps included), and for IPv4 TTL, TOS, DF and a fixed or
+per-segment-incrementing IP ID (`inet_gro_flush`), for IPv6 the traffic
+class and hop limit (`ipv6_gro_flush`). PSH or a short segment ends the
+batch. SYN/FIN/RST/URG, pure ACKs and segments without ACK are never held;
+they flush their flow first. A merged segment carries a full TCP checksum
+(LINUX-GAP: `tcp_gro_complete` leaves `CHECKSUM_PARTIAL`'s pseudo-header
+sum); its auxdata status is `TP_STATUS_CSUMNOTREADY` as for Linux's
+`CHECKSUM_PARTIAL` skb.
 
 ### 3.2a Software checksum primitives
 
@@ -824,7 +883,16 @@ transition, with the registry lock released and before NETDEV_UP / NETDEV_DOWN.
 The hook runs in the caller's context and must not block, so an asynchronous
 open completes in the driver's own task, which brings the interface back down
 with `set_link_state(name, false)` if it fails (Linux `dev_open` fails
-synchronously and never sets `IFF_UP`). Common ingress and
+synchronously and never sets `IFF_UP`). A driver whose open can finish
+synchronously installs `iface::set_ndo_open_stop(name, hook: fn(&str, bool)
+-> Result<(), i32>)` instead (or implements `OpenStopTarget::open`): an open
+(`try_set_link_state(name, true)` -> `Result<(), i32>`, `AdminHandle::set_link`)
+of a down device first raises NETDEV_PRE_UP (a notifier errno vetoes), then
+runs the hook's open before `IFF_UP` is committed; its errno is returned and
+the device stays down; its stop runs after NETDEV_GOING_DOWN.
+`AdminHandle::set_link(true)` checks the handle's authority, then
+`netif_device_present` (`NicControl::device_present`, -ENODEV), before any
+of that. VLAN and MACsec devices use this hook. Common ingress and
 egress paths update packet/byte/multicast/drop counters once, and procfs,
 sysfs, and rtnetlink consume the same snapshots rather than constructing
 compatibility-only values.
@@ -1096,6 +1164,16 @@ complete post-mutation interface snapshot (flags including `IFF_LOWER_UP`,
 operstate, carrier, address, MTU, queue metadata, and statistics), rather than
 echoing the caller's partial `RTM_SETLINK` request. Only sockets subscribed
 through `nl_groups` or `NETLINK_ADD_MEMBERSHIP` receive them.
+`build_replies_and_notifications_in(net_ns_id, datagram, admin, options) ->
+(replies, notifications)` builds the link ones while the mutation runs
+(`rtmsg_ifinfo`): a created device's RTM_NEWLINK names the device it made
+(also from a `"<kind>%d"` pattern), and an RTM_DELLINK is the deleted device's
+ifinfo, closed (`unregister_netdevice_many_notify`), not the request. The
+older `successful_mutation_notifications_in(net_ns_id, datagram, replies)`
+re-derives every notification from the requests. LINUX-GAP: only rtnetlink
+mutations multicast link messages; kernel-originated changes (carrier,
+driver MTU / feature changes, NETDEV_CHANGEUPPER, registrations by drivers)
+send none, and a SETLINK that changes nothing still sends one.
 
 Creation and replacement honor Linux `NLM_F_CREATE`, `NLM_F_EXCL`, and
 `NLM_F_REPLACE` semantics per object, with the errnos of the Linux handler:
@@ -1120,7 +1198,8 @@ Link kinds (`netlink_route::link_ops::RtnlLinkOps`, Linux `rtnl_link_ops`;
 built in: `macsec`, `vlan`) follow `rtnl_newlink`: `IFLA_LINKINFO` /
 `IFLA_INFO_KIND` selects the ops (`rtnl_link_ops_get`) and their `validate`
 runs on the request (`link_ops::LinkReq`: `IFLA_IFNAME`, `IFLA_LINK`,
-`IFLA_ADDRESS` as a MAC and as given (`address_raw`), `IFLA_MTU`, plus
+`IFLA_ADDRESS` as a MAC and as given (`address_raw`), `IFLA_MTU`, the
+header's `ifi_index` (`ifindex`, the index a created device must get), plus
 `IFLA_INFO_DATA`) before the device lookup; a failing op's
 `link_ops::set_extack` text becomes the extended ACK.
 `IFLA_INFO_DATA` for an existing device goes to its own kind's
@@ -1137,7 +1216,9 @@ from the device) and `IFLA_LINKINFO { IFLA_INFO_KIND, IFLA_INFO_DATA }`
 (`rtnl_link_fill`) for a device with link ops, and an `IFLA_LINKINFO` kind
 in a dump request filters to that kind's devices with
 `NLM_F_DUMP_FILTERED` (`linkinfo_to_kind_ops`; an unknown kind does not
-filter). LINUX-GAP: a requested ifindex on create is not honoured.
+filter). A created device gets the request's `ifi_index` when it is
+non-zero (`rtnl_newlink_create`: `dev->ifindex = ifm->ifi_index`; the kinds
+register with `try_register_with_context`).
 
 Interface identity follows Linux `register_netdevice`. `lo` is ifindex 1;
 every other device takes the next unused ifindex when it registers
@@ -1388,7 +1469,8 @@ family is -ENOENT, no such socket (or a full queue) -ECONNREFUSED.
 `netdev_notifier` is Linux's `netdev_chain`: `register_netdevice_notifier` /
 `unregister_netdevice_notifier` (and the `_net` per-namespace variants) take a
 `&'static NotifierBlock { notifier_call(event, &NetdevNotifierInfo { dev,
-old_mtu }), priority }` — highest priority first, -EEXIST twice, -ENOENT when
+old_mtu, upper }), priority }` (`NetdevNotifierInfo::new(dev)` for the plain
+info) — highest priority first, -EEXIST twice, -ENOENT when
 absent; registration replays NETDEV_REGISTER (+ NETDEV_UP) for every existing
 device, rolling back on a failing REGISTER, and unregistration synthesizes
 NETDEV_GOING_DOWN / NETDEV_DOWN / NETDEV_UNREGISTER. `call_netdevice_notifiers`
@@ -1399,10 +1481,63 @@ NETDEV_UP (admin transitions; also before NETDEV_UNREGISTER for an up device
 being unregistered), NETDEV_CHANGE (carrier change while up), NETDEV_CHANGEMTU
 (with the old MTU; not for an unchanged MTU), NETDEV_CHANGEADDR (every MAC set)
 and NETDEV_FEAT_CHANGE (an active-feature change from SFEATURES / FEATURES_SET
-/ `set_hw_features` / `set_offloads`). Blocks run with no registry lock held,
-after the in-tree `packet_notifier` and 8021q hooks. Not raised: the `PRE_*`
-veto events, NETDEV_CHANGENAME, and namespace moves / driver rebinds
+/ `set_hw_features` / `set_offloads`). The veto events: NETDEV_PRE_UP before a
+down device's `ndo_open`, NETDEV_PRECHANGEMTU before an MTU change and
+NETDEV_PRE_CHANGEADDR (`NetdevNotifierInfo::new_addr` = the address being
+set) before a MAC set; a notifier's errno is returned by
+`try_set_link_state` / `try_set_mtu` / `try_set_mac` and the
+`AdminHandle::set_link` / `set_mtu` / `set_mac` paths, and nothing changes.
+MTU and MAC changes follow `netif_set_mtu_ext` / `netif_set_mac_address`:
+`netif_device_present` (`iface::netif_device_present`) first (-ENODEV), an
+unchanged MTU does nothing, an unchanged MAC skips the driver but still
+raises NETDEV_CHANGEADDR, and a NETDEV_CHANGEMTU errno puts the old MTU back
+and raises NETDEV_CHANGEMTU again with the refused MTU as the old one. Blocks
+run with no registry lock held, after the in-tree `packet_notifier` and 8021q
+hooks. A namespace move (`AdminHandle::move_to_net_ns` →
+`iface::dev_change_net_namespace`, Linux `__dev_change_net_namespace`)
+closes a running device (NETDEV_GOING_DOWN / NETDEV_DOWN), raises
+NETDEV_UNREGISTER in the old namespace, flushes the unicast / multicast
+lists, moves the device and raises NETDEV_REGISTER in the new namespace;
+`lo` cannot move (-EINVAL, `netns_immutable`). A released namespace's
+devices go back to the initial namespace without these events (LINUX-GAP:
+`default_device_exit_net` moves them with `__dev_change_net_namespace`; the
+release runs from `NetNamespace::drop`, whose caller's lock state is not
+known, so no driver op or notifier runs there). Not raised:
+NETDEV_CHANGENAME (NARF has no rename) and driver rebinds
 (`retire_for_rebind`), which keep the registration.
+
+`rtnl` is Linux's `rtnl_mutex`: `rtnl_lock()` returns a `!Send`
+`RtnlGuard` (`rtnl_unlock` on drop), with `rtnl_trylock`,
+`rtnl_is_locked`, `rtnl_is_held` (`lockdep_rtnl_is_held`) and
+`assert_rtnl` (`ASSERT_RTNL`). It masks no interrupts, so driver ops may
+wait on hardware under it; a waiter yields its stackful task
+(`cooperative_yield`) or runs the sleep pumps, and the holder keeps
+`sleep_pumps::block_nested()` for the hold. It is re-entrant for its owner
+(the current task, else the CPU), and must not be taken under an
+`IrqSafeSpinLock` or from an interrupt handler. The MACsec core
+(`macsec::dev::rtnl_lock`) uses it.
+
+`netdev_adj` is Linux's `dev->adj_list`, keyed by ifindex:
+`netdev_upper_dev_link(dev, upper)` / `netdev_master_upper_dev_link` /
+`netdev_upper_dev_unlink` take the two `NetIfaceSnapshot`s and run under
+`rtnl_lock`, with `__netdev_upper_dev_link`'s errnos (-EBUSY self or loop,
+-EMLINK past `MAX_NEST_DEV` = 8 by `lower_level + upper_level`, -EEXIST for
+an upper already reachable, -EEXIST / -EBUSY for a second master) and
+NETDEV_PRECHANGEUPPER / NETDEV_CHANGEUPPER carrying `ChangeUpperInfo {
+upper_dev, master, linking }` (either refuses a link; the second rolls it
+back; unlink notifies both and cannot fail). The master link is first on the
+upper list; a repeated insert counts `ref_nr`. Queries by ifindex:
+`netdev_has_upper_dev` (= `_all_rcu`, the whole upper stack, as Linux's
+implementation), `netdev_has_any_upper_dev`, `netdev_has_any_lower_dev`,
+`netdev_master_upper_dev_get`, `netdev_upper_devs` / `netdev_lower_devs`
+(immediate, list order), `netdev_upper_adjacent`, `netdev_levels`, and the
+walkers `netdev_walk_all_upper_dev` / `netdev_walk_all_lower_dev(dev, f)`
+(Linux's depth-first loop, which calls `f` again on an intermediate device
+when it backtracks; a non-zero return stops). `iface::unregister` drops any
+links the NETDEV_UNREGISTER listeners left (Linux WARNs). RTM_NEWLINK
+carries IFLA_MASTER, and the link dump's IFLA_MASTER filter follows
+`link_master_filtered`. Not modelled: the `upper_*` / `lower_*` / `master`
+sysfs links.
 
 `register_release_notifier` / `notify_release(net_ns_id, portid)` model the
 `NETLINK_URELEASE` notifier chain: the socket layer calls `notify_release`
@@ -1697,6 +1832,12 @@ maps a driver/qdisc drop to packet-socket `ENOBUFS`, while legacy
 `packet_sendmsg_spkt` ignores it as Linux does. XDP `XDP_TX`/redirect
 (`send_on`, `send_on_ifindex`) bypass the taps as in Linux. `set_link_state`
 and `set_net_ns` raise `netdev_event` (`NETDEV_UP`/`DOWN`/`UNREGISTER`).
+Hook order is Linux's: a hook registered (`dev_add_pack`: socket creation,
+bind, `NETDEV_UP`, a fanout group's first member) goes to the head of its
+list, so each list runs newest first, sockets and fanout groups
+interleaved; `ptype_all` walks the namespace's unbound hooks then the
+device's, the protocol hooks the namespace's, then `orig_dev`'s, then
+`skb->dev`'s (`__netif_receive_skb_core`, `dev_queue_xmit_nit`).
 `iface::by_index_in`, `dev_set_promiscuity`, `dev_set_allmulti`,
 `dev_hw_addr_add`/`del` model `dev_get_by_index`, the promiscuity/allmulti
 reference counts (`NetIfaceSnapshot::promisc`/`allmulti`) and the device
@@ -1729,10 +1870,24 @@ history) with the `tp_all` / `tp_huge` / `tp_failed` counts of
 send no ICMP on expiry; the datagram keeps the first fragment's MAC header
 and loses its hash). `FLAG_IGNORE_OUTGOING` keeps an `ETH_P_ALL` group off
 transmitted frames, which also skip the sender's own group. getsockopt
-`PACKET_FANOUT` reads `id | type << 16 | flags << 24`. LINUX-GAP:
-`PACKET_FANOUT_EBPF` groups are created but `PACKET_FANOUT_DATA` for them is
-`EINVAL` (NARF has no `BPF_PROG_TYPE_SOCKET_FILTER` programs); NARF has no
-packet rings, so room is the socket queue's only.
+`PACKET_FANOUT` reads `id | type << 16 | flags << 24`. `EBPF` picks the
+member by the return of the `BPF_PROG_TYPE_SOCKET_FILTER` program given by
+`PACKET_FANOUT_DATA` (`PacketSock::fanout_set_data_ebpf`, a u32 fd;
+`fanout_demux_bpf` runs it from the network header; member 0 without one).
+LINUX-GAP: NARF has no packet rings, so room is the socket queue's only.
+
+Socket filters: `sk->sk_filter` is `raw_sock::SkFilter` — `Classic`
+(`SO_ATTACH_FILTER`, `cbpf`) or `Ebpf(Arc<dyn SkFilterProg>)`
+(`SO_ATTACH_BPF`, `sk_attach_bpf`: a u32 fd naming a
+`BPF_PROG_TYPE_SOCKET_FILTER` program, `EBADF` / `EINVAL` from
+`bpf_prog_get_type`, `EPERM` while `SO_LOCK_FILTER` holds); attaching one
+replaces the other and `SO_DETACH_FILTER` removes either.
+`PacketSock::set_sk_filter`; `run_filter` hands an eBPF program a
+`raw_sock::SkFilterSkb` (`data` from the socket's data offset, protocol,
+packet type, ifindex) and its return is the snap length, 0 dropping.
+LINUX-GAP: other socket families keep an attached filter but do not run it
+on receive (`sk_filter` in `tcp_v4_rcv` / `udp_queue_rcv_skb`), as for
+classic filters.
 
 Monitor capture takes a separate `raw_sock::monitor_receive` path from the
 current `MonitorRxToken` publisher. It uses `ETH_P_802_2`, `PACKET_OTHERHOST`,
@@ -1814,12 +1969,11 @@ it preserves the partial byte count and the `SO_SNDTIMEO`/`SO_RCVTIMEO`
 deadline across each readiness park, returning a partial count after progress
 when a signal or timeout ends the loop.
 
-The opt-in software GRO path coalesces contiguous Ethernet/IPv4/TCP data up to
-65,000 payload bytes per flow and flushes at a driver's RX-poll completion.
-Plain 20-byte TCP headers and Linux's established-flow NOP/NOP/timestamp
-layout are eligible. A timestamped merge retains the first sequence number
-and newest ACK, window, flags, TSval, and TSecr; other option layouts and all
-control, urgent, fragmented, out-of-order, or non-IPv4 traffic bypass GRO.
+The opt-in software GRO path coalesces contiguous Ethernet/IPv4 or IPv6/TCP
+data while the merged packet stays under 64 KiB from its network header and
+flushes at a driver's RX-poll completion. Any TCP option layout is eligible
+when every segment carries the same option bytes; control, urgent,
+fragmented, out-of-order, or non-IP traffic bypasses GRO.
 
 TCP socket buffers start at 256 KiB and autotune as Linux does. Receive:
 `tcp_rcv_space_adjust`/`tcp_rcvbuf_grow` run on every read; once per receiver
@@ -2031,13 +2185,14 @@ away/back or DOWN/UP cycle cannot revive a prior socket/mode operation.
 ### Receive core (`rx_core`, Linux `__netif_receive_skb_core`)
 
 Every frame whose XDP verdict was PASS, from the bytes-only and the
-metadata entries alike, goes through `rx_core::netif_receive_skb(dev, name,
-net_ns_id, frame, meta, queue)`; `raw_sock::netif_receive*` run the same
-core without the stack's protocol handlers (`rx_core::netif_receive_hooks`).
-`rx_core::RxSkb` is the skb it passes on: the frame from the MAC header,
-`net_off`, `protocol`, `pkt_type`, the present tag `vlan` (`(tci, tpid)`),
-the driver's `RxMeta`, the recorded queue, and `wire_tags` (every tag the
-frame arrived with, outermost first). In Linux's order:
+metadata entries alike, goes through software GRO
+(`gro::napi_gro_receive`) and then, merged or not,
+`rx_core::netif_receive_skb(dev, name, net_ns_id, frame, meta, queue)`;
+`raw_sock::netif_receive*` run the same core without the stack's protocol
+handlers (`rx_core::netif_receive_hooks`). `rx_core::RxSkb` is the skb it
+passes on: the frame from the MAC header, `net_off`, `protocol`,
+`pkt_type`, the present tag `vlan` (`(tci, tpid)`), the driver's `RxMeta`
+and the recorded queue. In Linux's order:
 
 - `eth_type_trans` (`rx_core::eth_proto`, `raw_sock::eth_skb_pkt_type`);
   a hardware-stripped tag is `skb->vlan_all` with `ETH_P_8021Q`.
@@ -2060,10 +2215,12 @@ frame arrived with, outermost first). In Linux's order:
 - The protocol-specific hooks (`raw_sock::deliver_ptype_base(dev, orig,
   skb)`: unbound hooks, hooks bound to `orig_dev` and to `skb->dev`;
   `PACKET_ORIGDEV` reports `orig_dev` as `sll_ifindex`).
-- `tcp_stack::l3_receive`: a VLAN `PACKET_OTHERHOST` frame is dropped by
-  ARP, IPv4 and IPv6, the latter two counting `rx_otherhost_dropped`
-  (`iface::note_rx_otherhost_dropped`); a destination MAC other than the
-  device's own is not checked by NARF's L3 (unchanged). Then GRO or the
+- `tcp_stack::l3_receive`: a `PACKET_OTHERHOST` frame — from
+  `check_vlan_id`, or from `eth_type_trans` (a unicast destination other
+  than the address of the device it is delivered on; a legacy unnamed
+  ingress and `lo` are not checked) — is dropped by ARP, IPv4 and IPv6,
+  the latter two counting `rx_otherhost_dropped`
+  (`iface::note_rx_otherhost_dropped`), after the taps saw it. Then the
   protocol handler for `protocol` over `frame[net_off..]`.
 
 ### Receive packet / flow steering (`rps`)
@@ -2077,7 +2234,8 @@ that CPU's backlog (`enqueue_to_backlog`: dropped with the device's
 it with the receive-pump spec (`napi::rx_pump_spec`), spawned on first use
 and woken when its queue turns non-empty (`napi_schedule_rps`);
 `process_backlog` runs `rx_core::netif_receive_skb_core` (the core
-without RPS) in `DEFAULT_BUDGET` polls and flushes that CPU's GRO.
+without RPS) in `DEFAULT_BUDGET` polls. GRO ran before steering, on the
+receiving CPU, so a backlog carries merged frames.
 
 - `get_rps_cpu`: the recorded RX queue (none: queue 0); no map and no flow
   table for it → no steering; `rps::skb_get_hash` (a driver L4 hash as
@@ -2102,22 +2260,67 @@ without RPS) in `DEFAULT_BUDGET` polls and flushes that CPU's GRO.
   connected TCB (`sock_rps_save_rxhash`, from the receive core's per-CPU
   current hash) and `recv` on an ESTABLISHED connection records the flow
   for the calling CPU (`inet_recvmsg` → `sock_rps_record_flow`).
-- `rps::softnet_stat(cpu)`: processed, dropped, received_rps.
+- `rps::softnet_stat(cpu)`: processed, dropped, received_rps;
+  `rps::render_softnet_stat()` is `softnet_seq_show` (a line per online
+  CPU, fifteen `%08x` columns: processed — every `__netif_receive_skb_core`
+  round on the CPU, `rps::note_processed` —, dropped, `time_squeeze` (0),
+  four retired fastroute counters and `cpu_collision` (0), received_rps —
+  the IPIs `napi_schedule_rps` sends to another CPU's empty backlog —,
+  the flow-limit count, the backlog length, the CPU, the input and process
+  queue lengths; NARF has no separate process queue, so that one is 0).
+- `skb_flow_limit` in `enqueue_to_backlog`: with a table for the
+  enqueueing CPU (`rps::store_flow_limit_cpu_bitmap` /
+  `show_flow_limit_cpu_bitmap`, `flow_limit_cpu_sysctl`;
+  `rps::set_flow_limit_table_len` / `flow_limit_table_len`,
+  `flow_limit_table_len_sysctl`, a power of two or `EINVAL`, default 4096,
+  read when a table is allocated) and the target backlog at least half
+  full, a flow holding more than 64 of the last 128 `FLOW_LIMIT_HISTORY`
+  slots is dropped (`cpu_backlog_drop`). A frame for a device that is not
+  running drops without counting on the CPU (`bad_dev`).
+- `rps_default_mask` per namespace (`rps::show_rps_default_mask(ns)` /
+  `store_rps_default_mask(ns, text)`, `rps_default_mask_sysctl`; no
+  isolated CPUs, so `rps_cpumask_housekeeping` keeps the mask):
+  `rps::rx_queue_default_mask(ns, ifindex, queue)` gives a queue created
+  afterwards the mask as its map when it is not empty
+  (`rx_queue_add_kobject` → `rx_queue_default_mask`; sysfs calls it for
+  every `queues/rx-<n>` it creates).
+- `rps::netif_set_real_num_rx_queues(name, old, new)`: the queues past
+  `new` lose their map and flow table (`rx_queue_release`) and sysfs
+  re-publishes the device (`NetSysfsEvent::Updated`), adding or removing
+  `queues/rx-<n>`; `ETHTOOL_SCHANNELS` (ioctl and netlink) calls it after
+  a successful `set_channels`, and a driver that changes its RX queue count
+  otherwise calls it where Linux calls `netif_set_real_num_rx_queues`.
 
 Files (installed by `narf-userspace` at `init_per_task_state` over
 `narf_filesystem::sysfs::install_net_rx_queue_hooks` and `register_sysctl`):
 `/sys/class/net/<dev>/queues/rx-<n>/rps_cpus` and `rps_flow_cnt` for
 `n < real_num_rx_queues` (`rps::real_num_rx_queues`: the driver's channel
-count, else 1; stores need CAP_NET_ADMIN, `EPERM`), and
-`/proc/sys/net/core/rps_sock_flow_entries`.
+count, else 1; stores need CAP_NET_ADMIN, `EPERM`; `EOVERFLOW` and `ERANGE`
+reach `write(2)` unchanged), `/proc/sys/net/core/rps_sock_flow_entries`,
+`rps_default_mask` (the caller's namespace), `flow_limit_cpu_bitmap`,
+`flow_limit_table_len`, and `/proc/net/softnet_stat`.
 
-LINUX-GAP: accelerated RFS (`ndo_rx_flow_steer`), `skb_flow_limit`,
-`rps_default_mask`, `/proc/net/softnet_stat` and UDP `sk_rxhash` are not
-implemented; NARF's software GRO runs in the protocol stage, so with RPS it
-runs on the backlog CPU (Linux merges on the receiving CPU before steering);
-the `queues/rx-<n>` directories are
-built when the device is published and do not follow a later channel
-change.
+- Accelerated RFS (`CONFIG_RFS_ACCEL`): a driver registers
+  `rps::RxFlowSteer` (`rx_cpu_rmap_lookup` = `cpu_rmap_lookup_index`,
+  `ndo_rx_flow_steer`) with `rps::netif_set_rx_flow_steer(ifindex, ..)`.
+  When RFS switches a flow to a CPU (`set_rps_cpu`) for a frame with a
+  recorded queue on a device with `NETIF_F_NTUPLE` active, and the CPU's
+  queue differs and has a flow table whose entry for the hash holds no
+  active filter of another flow (`rps_flow_is_active`: fewer than `10 <<
+  log` packets processed since), the driver is asked to steer the flow
+  there; on success the entry of that queue's table takes the filter id
+  and hash and becomes the flow's entry. `rps::rps_may_expire_flow(ifindex,
+  rxq, flow_id, filter_id)` tells a driver whether a filter may go.
+
+- UDP: `__udp_queue_rcv_skb` / `__udpv6_queue_rcv_skb` save the frame's
+  hash in a connected socket's `sk_rxhash` (`udp_sock::sock_rps_save_rxhash`
+  with `rps::current_rx_hash()`; in-kernel `UdpSocket::sk_rxhash` and the
+  userspace datagram sockets), and `recvmsg` on a connected socket records
+  it for the calling CPU (`inet_recvmsg` / `inet6_recvmsg` →
+  `sock_rps_record_flow`; not for `MSG_ERRQUEUE`).
+
+LINUX-GAP: `net.core.netdev_max_backlog` is not wired to
+`NETDEV_MAX_BACKLOG`.
 
 ### VLAN devices (`vlan`, Linux `net/8021q`)
 
@@ -2160,7 +2363,7 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
   with `OffloadCapabilities::vlan_insert` passes it in `TxMeta::vlan_tag`,
   otherwise the tag is pushed into the frame with the device's protocol.
 - Open / stop: opening needs the link up unless `LOOSE_BINDING`
-  (`AdminHandle::set_link` → `vlan::vlan_dev_open_check`, `ENETDOWN`);
+  (the device's `ndo_open` → `vlan::vlan_dev_open_check`, `ENETDOWN`);
   an address other than the link's joins its unicast list while up; address
   lists follow to the link while up, promiscuity / allmulti changes made
   while up too (`vlan_dev_change_rx_flags`); stop takes the lists off and
