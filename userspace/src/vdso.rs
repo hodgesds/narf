@@ -358,30 +358,43 @@ mod tests {
             if vraw_mult != raw_mult || vraw_shift != raw_shift {
                 return Err("the vvar raw scale is not the counter's");
             }
-            let (mono, raw, cyc) = narf_lib::sync::without_interrupts(|| {
-                let cyc = narf_time::now_cycles();
-                (
-                    narf_time::steer::monotonic_ns(),
-                    narf_time::monotonic_ns(),
-                    cyc,
-                )
+            // Bracket the counter reads: under TCG one counter read costs
+            // ~10 us of virtual time, so a vdso value computed from one
+            // cycle sample cannot be compared against a kernel value read
+            // at another instant within a 2 us tolerance. Sample cyc0,
+            // then the kernel clocks, then cyc1, and require the kernel
+            // value to lie in the vdso interval [vdso(cyc0), vdso(cyc1)]
+            // +/- 2000 ns. The mult check (+/-2) above stays the primary
+            // guard for a wrong or stale multiplier.
+            let (mono, raw, cyc0, cyc1) = narf_lib::sync::without_interrupts(|| {
+                let cyc0 = narf_time::now_cycles();
+                let mono = narf_time::steer::monotonic_ns();
+                let raw = narf_time::monotonic_ns();
+                let cyc1 = narf_time::now_cycles();
+                (mono, raw, cyc0, cyc1)
             });
-            let since = u128::from(cyc.saturating_sub(cycle_last));
-            let vdso_mono = base_ns + ((since * u128::from(mult)) >> shift) as u64;
-            let vdso_raw = ((u128::from(cyc) * u128::from(vraw_mult)) >> vraw_shift) as u64;
-            if vdso_mono.abs_diff(mono) > 2_000 {
+            let vdso_at = |cyc: u64| -> (u64, u64) {
+                let since = u128::from(cyc.saturating_sub(cycle_last));
+                (
+                    base_ns + ((since * u128::from(mult)) >> shift) as u64,
+                    ((u128::from(cyc) * u128::from(vraw_mult)) >> vraw_shift) as u64,
+                )
+            };
+            let (vdso_mono_lo, vdso_raw_lo) = vdso_at(cyc0);
+            let (vdso_mono_hi, vdso_raw_hi) = vdso_at(cyc1);
+            if mono < vdso_mono_lo.saturating_sub(2_000) || mono > vdso_mono_hi + 2_000 {
                 // Discriminator for #2654: the mult check above passed,
                 // so the page carries the steered multiplier — the
                 // disagreement must come from the anchor. Report the
-                // divergence plus the page anchor against the live steer
+                // interval plus the page anchor against the live steer
                 // params, so the next failure pins a stale page vs a
                 // live-anchor move between the two reads.
                 let live = narf_time::steer::params();
                 let msg = alloc::format!(
-                    "the vDSO's CLOCK_MONOTONIC disagrees with the kernel's (vdso {} vs kernel {} ns, diff {} ns; page mult {} shift {} cycle_last {} base_ns {}; live mult {} shift {} cycle_last {} base_ns {} rate {})",
-                    vdso_mono,
+                    "the vDSO's CLOCK_MONOTONIC disagrees with the kernel's (kernel {} ns, vdso [{}..{}] ns; page mult {} shift {} cycle_last {} base_ns {}; live mult {} shift {} cycle_last {} base_ns {} rate {})",
                     mono,
-                    vdso_mono as i128 - mono as i128,
+                    vdso_mono_lo,
+                    vdso_mono_hi,
                     mult,
                     shift,
                     cycle_last,
@@ -395,12 +408,12 @@ mod tests {
                 let s: &'static str = alloc::boxed::Box::leak(msg.into_boxed_str());
                 return Err(s);
             }
-            if vdso_raw.abs_diff(raw) > 2_000 {
+            if raw < vdso_raw_lo.saturating_sub(2_000) || raw > vdso_raw_hi + 2_000 {
                 let msg = alloc::format!(
-                    "the vDSO's CLOCK_MONOTONIC_RAW disagrees with the kernel's (vdso {} vs kernel {} ns, diff {} ns)",
-                    vdso_raw,
+                    "the vDSO's CLOCK_MONOTONIC_RAW disagrees with the kernel's (kernel {} ns, vdso [{}..{}] ns)",
                     raw,
-                    vdso_raw as i128 - raw as i128
+                    vdso_raw_lo,
+                    vdso_raw_hi
                 );
                 let s: &'static str = alloc::boxed::Box::leak(msg.into_boxed_str());
                 return Err(s);

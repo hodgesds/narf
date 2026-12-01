@@ -1202,7 +1202,7 @@ fn smoke_ntp_frequency_and_slew_steer_the_clock_rate() -> TestResult {
     };
     use crate::{ntp, wall};
     const NOW_SEC: i64 = 1_700_000_000;
-    const WINDOW_NS: u64 = 20_000_000;
+    const WINDOW_NS: u64 = 200_000_000;
     let set = |modes: u32, freq: i64, offset: i64, status: i32| {
         let mut tx = Timex {
             modes,

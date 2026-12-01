@@ -2624,10 +2624,10 @@ fn bracketed(clock: u64, reference: &dyn Fn() -> Option<i128>) -> Option<(i128, 
 }
 
 /// How much faster than `reference` the syscall clock `clock` advances over
-/// a 50 ms busy wait, in ppm.
+/// a 200 ms busy wait, in ppm.
 fn clock_rate_ppm(clock: u64, reference: &dyn Fn() -> Option<i128>) -> Result<i64, &'static str> {
     let (r0, c0) = bracketed(clock, reference).ok_or("clock_gettime failed")?;
-    while reference().ok_or("clock_gettime failed")? < r0 + 50_000_000 {
+    while reference().ok_or("clock_gettime failed")? < r0 + 200_000_000 {
         core::hint::spin_loop();
     }
     let (r1, c1) = bracketed(clock, reference).ok_or("clock_gettime failed")?;
