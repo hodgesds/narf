@@ -4207,10 +4207,15 @@ mod tests {
         let speed = 1000u32.to_ne_bytes();
         // SPEED 1000 alone: advertise the supported 1000 modes (half and
         // full), keep Autoneg / TP.
-        if nl(5, &[(5, &speed)]).is_err()
-            || links().iter().map(|l| l.advertising).collect::<Vec<_>>()
-                != [(1 << 4) | (1 << 5) | specials]
-        {
+        let r = nl(5, &[(5, &speed)]);
+        let got = links().iter().map(|l| l.advertising).collect::<Vec<_>>();
+        if r.is_err() || got != [(1 << 4) | (1 << 5) | specials] {
+            narf_console::klog!(
+                "ethtool auto-linkmodes: set {:?}, advertising sets {:x?}, want {:x}",
+                r,
+                got,
+                (1u128 << 4) | (1 << 5) | specials
+            );
             return TestResult::Fail("ethnl_auto_linkmodes for SPEED wrong");
         }
         // SPEED + DUPLEX full: 1000baseT/Full only. Repeating it changes

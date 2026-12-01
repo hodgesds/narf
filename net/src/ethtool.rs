@@ -575,7 +575,10 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
             }
             _ => {}
         }
-        let s = driver.settings()?;
+        // Linux's get ops call only their own driver op (`get_link_ksettings`
+        // for GSET/GLINKSETTINGS): `settings()` is read only by the arms (or
+        // legacy fallbacks) that need it.
+        let settings = driver.settings();
         match cmd {
             0x01 => {
                 if let Ok(ks) = driver.link_ksettings() {
@@ -593,6 +596,7 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                     put(b, 32, ks.lp_advertising as u32);
                     return Ok(());
                 }
+                let s = settings?;
                 let link = crate::iface::lookup(name).ok_or(19)?;
                 put(b, 4, legacy_modes(driver.supported_link_modes()) | (1 << 6));
                 put(b, 8, legacy_modes(s.link.advertised));
@@ -603,6 +607,7 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 b[28..30].copy_from_slice(&((speed >> 16) as u16).to_ne_bytes());
             }
             0x44 => {
+                let s = settings?;
                 b[4..].fill(0);
                 let status = driver.eee_status()?;
                 put(b, 4, legacy_eee(driver.eee_supported()));
@@ -618,6 +623,7 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 // -EOPNOTSUPP; the size word reports the table size; a
                 // user size of 0 is just that query, a smaller nonzero one
                 // -EINVAL, a larger one gets the table's entries.
+                let s = settings?;
                 let user_size = get(b, 4) as usize;
                 let table = s.rss.indirection.len();
                 if table == 0 {
@@ -632,6 +638,7 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                 }
             }
             0x46 => {
+                let s = settings?;
                 // Linux `ethtool_get_rxfh` (struct ethtool_rxfh:
                 // rss_context 4, indir_size 8, key_size 12, hfunc 16,
                 // input_xfrm 17, rsvd8 18..20, rsvd32 20, rss_config 24):
@@ -698,6 +705,7 @@ fn execute_device(name: &str, b: &mut [u8]) -> nic::Result<()> {
                     put_mask(b, LINK_LP_ADVERTISING_AT, ks.lp_advertising);
                     return Ok(());
                 }
+                let s = settings?;
                 let link = crate::iface::lookup(name).ok_or(19)?;
                 put(b, 4, link.speed_mbps.unwrap_or(u32::MAX));
                 b[8] = u8::from(link.duplex == Some(crate::iface::LinkDuplex::Full));
