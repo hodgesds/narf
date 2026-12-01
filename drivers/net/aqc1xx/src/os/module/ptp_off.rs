@@ -56,6 +56,13 @@ pub fn aq_ptp_tx_skb_drop_head(_nic: &mut AqNicInner) {}
 pub fn aq_ptp_xmit(_nic: &mut AqNicInner, _frame: &[u8], _cookie: Option<u64>) -> AqResult {
     Err(NicError::NotSupported)
 }
+/// `aq_ptp_xmit` for an skb (`-EOPNOTSUPP`; the frame is dropped).
+pub fn aq_ptp_xmit_skb<'a>(
+    _nic: &mut AqNicInner,
+    _skb: crate::nic::AqSkb<'a>,
+) -> Result<(), (NicError, Option<crate::nic::AqSkb<'a>>)> {
+    Err((NicError::NotSupported, None))
+}
 pub fn aq_ptp_tx_hwtstamp(_nic: &mut AqNicInner, _timestamp: u64) {}
 pub fn aq_ptp_ring(_ring: &AqRing) -> bool {
     false

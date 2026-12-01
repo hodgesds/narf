@@ -192,6 +192,29 @@ pub mod narf_net {
         pub fn set_rx_meta(&mut self, meta: RxMeta) {
             self.rx_meta = meta;
         }
+        /// The sender's timestamp request (none reaches a module frame).
+        pub fn tx_tstamp(&self) -> Option<&alloc::sync::Arc<raw_sock::TxTstamp>> {
+            None
+        }
+        /// The buffer and the frame length.
+        pub fn into_parts(self) -> (DmaBuffer, u32) {
+            (self.buf, self.len)
+        }
+    }
+
+    /// `narf_net::raw_sock`: socket TX timestamps (no socket of the stack
+    /// sends owned frames to a module).
+    pub mod raw_sock {
+        /// A sender's timestamp request (uninhabited here).
+        #[derive(Debug)]
+        pub enum TxTstamp {}
+
+        impl TxTstamp {
+            /// `skb_tx_timestamp`.
+            pub fn skb_tx_timestamp(&self) {
+                match *self {}
+            }
+        }
     }
 
     use super::narf_ipc::{Consumer, Producer};
@@ -307,12 +330,36 @@ pub mod narf_net {
                 meta: TxMeta,
                 charge: Option<TxCharge>,
             ) -> Result<(), TxRefusal>;
+            fn tx_select_queue_skb(&self, frame: &[u8], skb: TxSkbInfo) -> u16 {
+                let _ = skb;
+                self.tx_select_queue(frame)
+            }
+            fn try_xmit_requeue(
+                &self,
+                q: u16,
+                frame: Frame,
+                meta: TxMeta,
+            ) -> Result<(), (TxRefusal, Option<Frame>)> {
+                self.try_xmit(q, frame, meta).map_err(|r| (r, None))
+            }
+            fn tx_uses_picked_queue(&self) -> bool {
+                false
+            }
+        }
+
+        /// The skb fields queue selection reads besides the frame.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct TxSkbInfo {
+            pub priority: u32,
+            pub rx_queue: Option<u16>,
         }
 
         /// `netdev_queue`'s `__QUEUE_STATE_DRV_XOFF` and counters.
         #[derive(Debug)]
         pub struct TxQueue {
             geometry: TxQueueGeometry,
+            /// Bound to a live TX ring (`netdev_queue` of a real queue).
+            active: AtomicBool,
             stopped: AtomicBool,
             restarts: AtomicU64,
             busy: AtomicU64,
@@ -322,6 +369,7 @@ pub mod narf_net {
             pub fn new(geometry: TxQueueGeometry) -> Arc<Self> {
                 Arc::new(Self {
                     geometry,
+                    active: AtomicBool::new(true),
                     stopped: AtomicBool::new(false),
                     restarts: AtomicU64::new(0),
                     busy: AtomicU64::new(0),
@@ -332,6 +380,16 @@ pub mod narf_net {
             }
             pub fn is_stopped(&self) -> bool {
                 self.stopped.load(Ordering::Acquire)
+            }
+            /// Unbind from the ring (nothing is queued in a module's qdisc).
+            pub fn deactivate(&self) {
+                self.active.store(false, Ordering::SeqCst);
+            }
+            pub fn activate(&self) {
+                self.active.store(true, Ordering::SeqCst);
+            }
+            pub fn is_active(&self) -> bool {
+                self.active.load(Ordering::SeqCst)
             }
             pub fn restarts(&self) -> u64 {
                 self.restarts.load(Ordering::Acquire)
@@ -910,15 +968,11 @@ pub mod narf_net {
         ) -> bool {
             false
         }
-        /// `DmaPool` (no zero-copy pools are registered by the driver).
-        #[derive(Debug)]
-        pub struct DmaPool;
-
         pub fn enable_zero_copy_tx_context(
             _name: &str,
             _cookie: u64,
             _send: SendFrameCtxFn,
-            _pools: Vec<Arc<DmaPool>>,
+            _pools: Vec<Arc<super::super::super::bus::narf_io::pool::DmaPool>>,
             _headroom: usize,
             _flow_affine: bool,
         ) {

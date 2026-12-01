@@ -236,6 +236,81 @@ pub mod narf_io {
         }
     }
 
+    /// `narf_io::pool`: per-queue pools of coherent TX buffers.
+    pub mod pool {
+        use alloc::vec::Vec;
+
+        use narf_module_rt::sync::SpinLock;
+
+        use super::super::narf_lib_id::DomainId;
+        use super::{alloc_coherent, DmaBuffer};
+
+        /// `DmaPool`: up to `capacity` buffers of `buf_len` bytes, allocated
+        /// on demand (`acquire`) and returned by `release`.
+        ///
+        /// Built in, a queue's pool is handed to the stack, which builds TCP /
+        /// UDP frames in its buffers (`enable_zero_copy_tx_context`). No
+        /// stack frame reaches a module in a pool buffer (the module TX
+        /// callback lends bytes), so `prefill` reserves nothing here: a
+        /// pool only holds what `acquire` allocated and `release` returned.
+        #[derive(Debug)]
+        pub struct DmaPool {
+            buf_len: usize,
+            domain: DomainId,
+            capacity: usize,
+            free: SpinLock<Vec<DmaBuffer>>,
+            outstanding: SpinLock<usize>,
+        }
+
+        impl DmaPool {
+            pub fn new(buf_len: usize, domain: DomainId, capacity: usize) -> Self {
+                Self {
+                    buf_len,
+                    domain,
+                    capacity,
+                    free: SpinLock::new(Vec::new()),
+                    outstanding: SpinLock::new(0),
+                }
+            }
+            pub fn buf_len(&self) -> usize {
+                self.buf_len
+            }
+            pub fn available(&self) -> usize {
+                self.free.lock().len()
+            }
+            /// Reserve nothing (see the type docs).
+            pub fn prefill(&self, _n: usize) -> usize {
+                0
+            }
+            /// A free buffer, without allocating.
+            pub fn try_acquire(&self) -> Option<DmaBuffer> {
+                let b = self.free.lock().pop()?;
+                *self.outstanding.lock() += 1;
+                Some(b)
+            }
+            /// A free buffer, allocating one while under capacity.
+            pub fn acquire(&self) -> Option<DmaBuffer> {
+                if let Some(b) = self.try_acquire() {
+                    return Some(b);
+                }
+                let mut out = self.outstanding.lock();
+                if *out + self.free.lock().len() >= self.capacity {
+                    return None;
+                }
+                let b = alloc_coherent(self.buf_len, self.domain).ok()?;
+                *out += 1;
+                Some(b)
+            }
+            pub fn release(&self, buf: DmaBuffer) {
+                let mut out = self.outstanding.lock();
+                *out = out.saturating_sub(1);
+                if buf.len() >= self.buf_len {
+                    self.free.lock().push(buf);
+                }
+            }
+        }
+    }
+
     /// `DMA_BIT_MASK(n)`.
     pub const fn dma_bit_mask(n: u32) -> u64 {
         if n >= 64 {
