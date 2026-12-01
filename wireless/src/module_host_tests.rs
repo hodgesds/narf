@@ -147,7 +147,8 @@ fn register(f: &Fixture) -> Option<Arc<dyn WirelessNetIface>> {
 }
 
 /// Like [`register`], but with the caller's mode bits — a monitor-capable
-/// module advertises STATION | MONITOR (0x5).
+/// module advertises STATION | MONITOR (0x5); a P2P-capable one STATION |
+/// MONITOR | P2P (0xD).
 fn register_modes(f: &Fixture, modes: u32) -> Option<Arc<dyn WirelessNetIface>> {
     let mut request = valid_request(f.ifindex, f.mac);
     request[10..14].copy_from_slice(&modes.to_le_bytes());
@@ -568,11 +569,21 @@ static LAST_BYTE6: AtomicUsize = AtomicUsize::new(0);
 /// First four payload bytes as a little-endian u32 (a monitor channel's
 /// frequency, or an iftype word).
 static LAST_U32: AtomicU32 = AtomicU32::new(0);
+/// A CONNECT carried a P2P IE (Wi-Fi Alliance OUI + P2P OUI type).
+static LAST_P2P_IE: AtomicBool = AtomicBool::new(false);
 static CALLBACK_TOKEN: AtomicU64 = AtomicU64::new(0);
 static CALLBACK_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 const AP: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
 const AP2: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x66];
+
+/// Wi-Fi Alliance OUI + P2P OUI type, the first four bytes of every P2P IE
+/// (vendor element 221).
+const P2P_OUI_TYPE: &[u8] = &[0x50, 0x6f, 0x9a, 9];
+/// One P2P IE in Linux's frame format: vendor element 221, WFA OUI
+/// 50:6F:9A, OUI type 9 (P2P), one capability byte — the same literal
+/// `mt7921/active_scan_tests.rs` carries as a P2P IE.
+const P2P_IE: &[u8] = &[221, 5, 0x50, 0x6f, 0x9a, 9, 0];
 
 extern "C" fn scripted_module(token: u64, event: u32, payload: *const u8, len: usize) -> i32 {
     CALLBACK_TOKEN.store(token, Ordering::Release);
@@ -592,6 +603,9 @@ extern "C" fn scripted_module(token: u64, event: u32, payload: *const u8, len: u
             .unwrap_or(0),
         Ordering::Release,
     );
+    if event == EVENT_CONNECT && bytes.windows(4).any(|w| w == P2P_OUI_TYPE) {
+        LAST_P2P_IE.store(true, Ordering::Release);
+    }
     let id = SCRIPT_SESSION.load(Ordering::Acquire);
     let mode = SCRIPT_MODE.load(Ordering::Acquire);
     if mode == 0 {
@@ -933,4 +947,191 @@ fn smoke_module_host_monitor_iftype_busy_while_associated() -> TestResult {
 kernel_test_in!(
     "wireless/module-host",
     smoke_module_host_monitor_iftype_busy_while_associated
+);
+
+// ── P2P (mt76.ko slice 2) ───────────────────────────────────────────────
+
+/// A P2P-capable `REGISTER_WIPHY` advertises P2P beside STATION and
+/// MONITOR, the P2P device/client/GO interface types, and exactly one
+/// interface combination (at most two STATION|P2P_CLIENT, one AP|P2P_GO,
+/// one P2P_DEVICE, three interfaces on one channel — the built-in
+/// combination). A station-only one advertises none of them. NoA offload
+/// stays unadvertised: the wiphy does not claim GO power save.
+fn smoke_module_host_p2p_advertised_and_one_combination() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(station) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let Some(station_shell) = register(&station) else {
+        return TestResult::Fail("REGISTER_WIPHY failed");
+    };
+    if station_shell
+        .get_wireless_info()
+        .modes
+        .contains(WirelessModes::P2P)
+        || !station_shell.interface_combinations().is_empty()
+    {
+        return TestResult::Fail("station-only REGISTER_WIPHY advertised P2P or a combination");
+    }
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let Some(shell) = register_modes(&f, 0xD) else {
+        return TestResult::Fail("P2P REGISTER_WIPHY failed");
+    };
+    let mut types = shell.p2p_interface_types();
+    types.sort_unstable();
+    let expected = InterfaceCombination {
+        limits: alloc::vec![
+            InterfaceTypeLimit {
+                max: 2,
+                iftypes: alloc::vec![2, 8],
+            },
+            InterfaceTypeLimit {
+                max: 1,
+                iftypes: alloc::vec![3, 9],
+            },
+            InterfaceTypeLimit {
+                max: 1,
+                iftypes: alloc::vec![10],
+            },
+        ],
+        max_interfaces: 3,
+        max_channels: 1,
+        sta_ap_beacon_interval_match: false,
+        beacon_interval_min_gcd: None,
+        radar_detect_widths: None,
+    };
+    if !shell.get_wireless_info().modes.contains(WirelessModes::P2P)
+        || types != alloc::vec![8, 9, 10]
+        || shell.interface_combinations() != alloc::vec![expected]
+        || shell.supports_p2p_go_power_save()
+    {
+        return TestResult::Fail(
+            "P2P wiphy did not advertise device/client/GO and one combination, or advertised NoA",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_p2p_advertised_and_one_combination
+);
+
+/// `SET_IFTYPE` to P2P client (8) reaches the module as the event with the
+/// documented payload; AP (3), P2P GO (9) and P2P device (10) are refused
+/// by the host and never reach it — GO needs the AP owner, DEVICE is a
+/// control-only interface, never a mode of this netdev.
+fn smoke_module_host_p2p_iftype_events() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let Some(shell) = register_modes(&f, 0xD) else {
+        return TestResult::Fail("P2P REGISTER_WIPHY failed");
+    };
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    if shell.set_iftype(3).is_ok()
+        || shell.set_iftype(9).is_ok()
+        || shell.set_iftype(10).is_ok()
+        || CALLBACK_CALLS.load(Ordering::Acquire) != 0
+        || shell.set_iftype(8).is_err()
+        || shell.current_iftype() != 8
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_SET_IFTYPE)
+        || LAST_LEN.load(Ordering::Acquire) != 4
+        || LAST_U32.load(Ordering::Acquire) != 8
+    {
+        return TestResult::Fail(
+            "P2P client mode change did not reach the module as SET_IFTYPE, or a refused role did",
+        );
+    }
+    if shell.set_iftype(2).is_err()
+        || shell.current_iftype() != 2
+        || LAST_EVENT.load(Ordering::Acquire) != u64::from(EVENT_SET_IFTYPE)
+        || LAST_U32.load(Ordering::Acquire) != 2
+    {
+        return TestResult::Fail("return to station mode did not reach the module");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("wireless/module-host", smoke_module_host_p2p_iftype_events);
+
+/// A P2P-client join is a multi-event sequence: `SET_IFTYPE` to client,
+/// then a `CONNECT` carrying a P2P IE in Linux's frame format, then
+/// disconnect and back to station. The scripted module reports the join,
+/// and the P2P IE in the CONNECT payload is what the module's P2P-client
+/// join keys off. A mode change is refused while the P2P client is
+/// associated, exactly as for a station link.
+fn smoke_module_host_p2p_client_join_sequence() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(1) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let Some(shell) = register_modes(&f, 0xD) else {
+        return TestResult::Fail("P2P REGISTER_WIPHY failed");
+    };
+    if shell.set_iftype(8).is_err() || shell.current_iftype() != 8 {
+        return TestResult::Fail("P2P client mode change failed");
+    }
+    LAST_P2P_IE.store(false, Ordering::Release);
+    let req = AssociateRequest {
+        bssid: AP,
+        ssid: b"narf".to_vec(),
+        frequency_mhz: 2437,
+        channel: 6,
+        security: SecurityConfig::Wpa2 { psk: [0x42; 32] },
+        ie: P2P_IE.to_vec(),
+    };
+    if narf_scheduler::block_on_spin(shell.associate(req)).is_err()
+        || !shell.link_up()
+        || !LAST_P2P_IE.load(Ordering::Acquire)
+    {
+        return TestResult::Fail("P2P client join did not reach the module with its P2P IE");
+    }
+    CALLBACK_CALLS.store(0, Ordering::Release);
+    if shell.set_iftype(2).is_ok()
+        || shell.current_iftype() != 8
+        || CALLBACK_CALLS.load(Ordering::Acquire) != 0
+    {
+        return TestResult::Fail(
+            "mode change reached the module while the P2P client was associated",
+        );
+    }
+    if narf_scheduler::block_on_spin(shell.disassociate()).is_err()
+        || shell.set_iftype(2).is_err()
+        || shell.current_iftype() != 2
+    {
+        return TestResult::Fail("P2P client disconnect or return to station mode failed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_p2p_client_join_sequence
+);
+
+/// A second P2P interface — a second combination member beside the one
+/// netdev — is refused: the module supports no virtual interfaces. NoA
+/// offload stays a remainder: the wiphy does not advertise GO power save,
+/// so a NoA request has no capability to ask for.
+fn smoke_module_host_p2p_second_combination_and_noa_refused() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let Some(shell) = register_modes(&f, 0xD) else {
+        return TestResult::Fail("P2P REGISTER_WIPHY failed");
+    };
+    if shell.supports_virtual_interfaces()
+        || shell.new_virtual_interface("p2p0", 8, None).is_ok()
+        || shell.new_virtual_interface("p2p1", 9, None).is_ok()
+        || shell.supports_p2p_go_power_save()
+    {
+        return TestResult::Fail("a second P2P interface or NoA offload was admitted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_p2p_second_combination_and_noa_refused
 );

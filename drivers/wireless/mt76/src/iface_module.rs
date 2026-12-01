@@ -31,13 +31,25 @@
 //!   into the station RX epoch or Ethernet/IP. ACTIVE/injection,
 //!   error-frame and cooked/control flag requests are refused exactly as
 //!   built in (any explicit mask);
+//! - **p2p** — the P2P-client role the built-in netdev owns, carried here:
+//!   `REGISTER_WIPHY` advertises P2P beside STATION and MONITOR, the host
+//!   renders the P2P device/client/GO interface types and the one
+//!   combination (at most two STATION|P2P_CLIENT, one AP|P2P_GO, one
+//!   P2P_DEVICE, three interfaces on one channel), and the down-only mode
+//!   change admits P2P client (8) as a station role: the join carries the
+//!   P2P network flag into the retained boot owner, so the BSS-basic
+//!   record retargets to `CONNECTION_P2P_CLIENT` exactly as built in. P2P
+//!   GO (9) needs the AP owner and P2P device (10) is a control-only
+//!   interface, never a mode of this netdev, so both are refused; NoA
+//!   offload stays unadvertised (a remainder), and no second interface can
+//!   be created under this wiphy;
 //! - **data** — the service task is the built-in worker pass: mask and
 //!   acknowledge the device sources, one packet step (queued TX, a batch of
 //!   RX), key service, unmask; a peer or firmware loss is reported as
 //!   `DISCONNECTED` with mac80211's reason, and the built-in recovery
 //!   schedule (1 s, 5 s, 30 s) resets the radio.
 //!
-//! Not carried (built-in only): AP and P2P roles; WoW and system PM;
+//! Not carried (built-in only): AP roles; WoW and system PM;
 //! scheduled scan; roaming; CQM, survey and station statistics; power-save
 //! control; the association-comeback event; the userspace SME.
 
@@ -119,6 +131,10 @@ mod wifi {
     pub const EVENT_SET_MONITOR_CHANNEL: u32 = 0x06;
     pub const MODE_STATION: u32 = 1;
     pub const MODE_MONITOR: u32 = 4;
+    /// `WirelessModes::P2P` (`wireless/src/iface.rs`): the module advertises
+    /// the P2P device/client/GO interface types through this bit; the host
+    /// renders them and the one interface combination from it.
+    pub const MODE_P2P: u32 = 8;
     /// `narf_netif_link_state` bits: link-up, carrier, radiotap link layer.
     pub const LINK_UP: u32 = 1;
     pub const LINK_CARRIER: u32 = 1 << 1;
@@ -179,7 +195,7 @@ pub struct ModuleNetdev {
     recovery_attempts: AtomicU32,
     recovery_after_ns: AtomicU64,
     /// Current `NL80211_IFTYPE_*` (station = 2 until a `SET_IFTYPE` the
-    /// host accepted moves it to monitor = 6).
+    /// host accepted moves it to monitor = 6 or P2P client = 8).
     iftype: AtomicU32,
     /// Retained receive-only monitor channel, selected while down.
     monitor_channel: IrqSafeSpinLock<Option<narf_wireless::monitor::Channel>>,
@@ -490,7 +506,9 @@ impl ModuleNetdev {
     /// The built-in netdev's `associate`: validation, the previous link's
     /// teardown, BSS/security resolution against the scan cache and the
     /// current regulatory grant, then the station owner's join (open, or the
-    /// in-driver WPA2-PSK / WPA3-SAE handshake).
+    /// in-driver WPA2-PSK / WPA3-SAE handshake). In P2P-client mode (8) the
+    /// join carries the P2P network flag, so the BSS-basic record retargets
+    /// to `CONNECTION_P2P_CLIENT` exactly as built in (`p2p_wire::group_bss`).
     pub async fn associate(&self, mut req: AssociateRequest) -> Result<(), WirelessError> {
         let _control = self.control.lock().await;
         let six = validate_join(self.radio, &req)?;
@@ -509,7 +527,10 @@ impl ModuleNetdev {
             &req.ssid,
             security,
             &req.ie,
-            false,
+            // P2P client (8) joins as a P2P network; station (2) as
+            // infrastructure. The transport retargets the BSS-basic record
+            // only on the P2P flag (`p2p_wire::group_bss`).
+            self.iftype.load(Ordering::Acquire) == 8,
             heard_beacon,
         )
         .await
@@ -558,15 +579,20 @@ impl ModuleNetdev {
         }
     }
 
-    /// The built-in `change_iftype`, module subset: station (2) and monitor
-    /// (6) only — AP/P2P stay built-in-only. Synchronous: the host drives it
+    /// The built-in `change_iftype`, module subset: station (2), monitor
+    /// (6) and P2P client (8) only — AP (3) and P2P GO (9) stay built-in-only
+    /// (the GO needs the AP owner), and P2P device (10) is a control-only
+    /// interface, never a mode of this netdev (the built-in `change_iftype`
+    /// likewise never accepts 10). Synchronous: the host drives it
     /// through `EVENT_SET_IFTYPE` and records the new type only on 0. The
     /// link-layer switch is the KABI `narf_netif_set_link_layer` call, which
     /// bumps the packet generation and retires bound packet hooks; a monitor
     /// capture already running, an association, a pending station teardown,
-    /// or an up/carrier netdev refuses with `-16`.
+    /// or an up/carrier netdev refuses with `-16`. A P2P client keeps the
+    /// Ethernet link layer: mac80211 runs it as a STATION vif, so the
+    /// station data path below serves it unchanged.
     fn change_iftype(&self, iftype: u32) -> i32 {
-        if !matches!(iftype, 2 | 6) {
+        if !matches!(iftype, 2 | 6 | 8) {
             return -95;
         }
         let _control = match self.control.try_lock() {
@@ -804,7 +830,8 @@ impl ModuleNetdev {
     /// packet step and the key/control service of an associated link.
     /// Monitor mode returns into `poll_monitor` first, before any station
     /// work: no station BSS, key service, or TX queue runs under a monitor
-    /// capture.
+    /// capture. P2P client (8) runs the station path: mac80211 runs it as
+    /// a STATION vif, so no branch is needed here.
     async fn poll_data(&self) {
         if self.iftype.load(Ordering::Acquire) == 6 {
             self.poll_monitor().await;
@@ -1143,7 +1170,9 @@ fn encode_register_wiphy(ifindex: u32, radio: RadioInfo) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&ifindex.to_le_bytes());
     out.extend_from_slice(&radio.capabilities.mac);
-    out.extend_from_slice(&(wifi::MODE_STATION | wifi::MODE_MONITOR).to_le_bytes());
+    out.extend_from_slice(
+        &(wifi::MODE_STATION | wifi::MODE_MONITOR | wifi::MODE_P2P).to_le_bytes(),
+    );
     out.push(hw);
     out.push(CIPHER_SUITES.len() as u8);
     out.push(bands.len() as u8);
