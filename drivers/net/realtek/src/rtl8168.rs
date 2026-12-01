@@ -2768,6 +2768,29 @@ pub mod mac {
         }
     }
 
+    /// `rtl_enable_tx_lpi` (r8169_main.c:4924), 8168 arm (VER_34..52,
+    /// EEE-capable): adjust the EEE LED frequency (EEE_LED &= ~0x07,
+    /// not on VER_38) and set / clear ERI 0x1b0 bits 1:0 (MAC TX LPI).
+    ///
+    /// # Safety
+    /// The caller owns the register window.
+    pub unsafe fn enable_tx_lpi<R: RegFile>(regs: &mut R, ver: u32, enable: bool) {
+        if !features::eee_supported(ver) || !(34..=52).contains(&ver) {
+            return;
+        }
+        // SAFETY: forwarded contract.
+        unsafe {
+            if ver != 38 {
+                mod8(regs, EEE_LED, 0x07, 0);
+            }
+            if enable {
+                features::eri_set_bits(regs, 0x1b0, 0x0003);
+            } else {
+                features::eri_clear_bits(regs, 0x1b0, 0x0003);
+            }
+        }
+    }
+
     /// One `struct ephy_info` row: `(offset, mask, bits)`.
     pub type EphyInfo = (u32, u16, u16);
 
@@ -2979,6 +3002,23 @@ pub mod gphy {
     /// The OCP address of the emulated PCS EEE abilities
     /// (`RTL_MDIO_PCS_EEE_ABLE`, realtek_main.c): page 0xa5c reg 0x12.
     pub const OCP_EEE_ABLE: u32 = 0xa5c4;
+    /// The OCP address of the emulated AN MMD EEE link-partner ability
+    /// (`RTL_MDIO_AN_EEE_LPABLE`, realtek_main.c:189).
+    pub const OCP_EEE_LPABLE: u32 = 0xa5d2;
+
+    /// phylib's `eee_active` for a resolved link: both ends advertise
+    /// EEE for the link's speed (`genphy_c45_eee_is_active` +
+    /// `phy_check_valid`: 100TX -> bit 1, 1000T -> bit 2, full duplex
+    /// only). `enable_tx_lpi` follows it (`tx_lpi_enabled` defaults on).
+    pub const fn eee_active(adv: u16, lp: u16, speed_mbps: u32, full_duplex: bool) -> bool {
+        let bit = match speed_mbps {
+            100 => 0x0002,
+            1000 => 0x0004,
+            _ => 0,
+        };
+        full_duplex && adv & lp & bit != 0
+    }
+
     /// `MDIO_EEE_100TX | MDIO_EEE_1000T`.
     pub const EEE_100TX_1000T: u16 = 0x0002 | 0x0004;
     /// The field `genphy_c45_an_config_eee_aneg` modifies:
@@ -4272,4 +4312,39 @@ mod mac_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/net/r8169", smoke_r8169_gphy_resume_reset_aneg);
+
+    fn smoke_r8169_ver51_tx_lpi() -> TestResult {
+        // rtl_enable_tx_lpi (r8169_main.c:4924-4938): EEE_LED low 3 bits
+        // cleared, ERI 0x1b0 |= 0x0003 (enable) / &= ~0x0003 (disable).
+        let mut f = Fake8168::new(0x502);
+        f.preset(0x1b, 1, 0x07 | 0x40);
+        // SAFETY: register model.
+        unsafe { mac::enable_tx_lpi(&mut f, 51, true) };
+        if f.peek(0x1b, 1) != 0x40 || f.eri(0, 0x1b0) & 0x3 != 0x3 {
+            return TestResult::Fail("VER_51 TX LPI enable mismatch");
+        }
+        // SAFETY: register model.
+        unsafe { mac::enable_tx_lpi(&mut f, 51, false) };
+        if f.eri(0, 0x1b0) & 0x3 != 0 {
+            return TestResult::Fail("VER_51 TX LPI disable mismatch");
+        }
+        // No EEE on VER_37: nothing touched.
+        let mut n = Fake8168::new(0x440);
+        // SAFETY: register model.
+        unsafe { mac::enable_tx_lpi(&mut n, 37, true) };
+        if !n.log.is_empty() {
+            return TestResult::Fail("TX LPI touched a non-EEE chip");
+        }
+        // eee_active: both ends advertise 1000T at 1000/full.
+        use super::gphy::eee_active;
+        if !eee_active(0x6, 0x4, 1000, true)
+            || eee_active(0x6, 0x2, 1000, true)
+            || eee_active(0x6, 0x6, 1000, false)
+            || eee_active(0x6, 0x6, 10, true)
+        {
+            return TestResult::Fail("eee_active rule mismatch");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/net/r8169", smoke_r8169_ver51_tx_lpi);
 }

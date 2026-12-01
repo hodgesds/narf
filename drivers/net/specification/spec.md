@@ -668,9 +668,14 @@ frame itself and builds its descriptors from the shared builders.
 - **TX offload.** `Interface::offloads` and `HwNic::caps` advertise
   TX checksum (TCP/UDP, IPv4/IPv6), RX checksum reporting, TSO up
   to the 16 KiB TX slot buffer, and VLAN insertion on all four
-  drivers. The v2 layout is GTSENV + GTTCPHO in word0 and MSS +
-  IP/TCP/UDP checksum bits + TCPHO in word1; the v1 layout carries
-  LSO + MSS + csum bits in word0. The transport offset comes from
+  drivers. The v2 checksum layout is IP/TCP/UDP checksum bits +
+  TCPHO in word1; v2 TSO is GTSENV + GTTCPHO in word0 and, on r8169,
+  the MSS alone in word1 (Linux `rtl8169_tso_csum_v2`; the 8125
+  family still ORs the checksum bits into TSO word1 — LINUX-GAP
+  pinned in `features.rs`); the v1 layout carries LSO + MSS + csum
+  bits in word0. r8169 finishes the L4 checksum in software for
+  frames shorter than ETH_ZLEN, for TCPHO > 0x3ff and on VER_34
+  (Linux `rtl8169_features_check` → `skb_checksum_help`). The transport offset comes from
   a driver-local frame parser (Ethernet + up to two VLAN tags,
   IPv4 IHL, IPv6 fixed header + Hop-by-Hop / Routing / Fragment /
   Destination Options / AH / Mobility headers); fragmented frames,
@@ -686,9 +691,11 @@ frame itself and builds its descriptors from the shared builders.
   `TxMeta::vlan_tag`. RX stripping stays OFF: `Frame::rx_meta`
   has no VLAN-tag field, so stripping would discard tags the
   stack needs; tags stay in the frame for the stack to parse.
-- **Jumbo.** RX buffers are 16 KiB − 1, RMS is the buffer bound
-  (16383), TX slots are 16 KiB, and MTPS is sized from the
-  chip's jumbo tagged frame (with Linux's VER_31..33 override).
+- **Jumbo.** RX buffers are 16 KiB − 1 and TX slots 16 KiB. On
+  r8169, RxMaxSize is Linux's 16384 and MaxTxPacketSize is EarlySize
+  0x27 on evl-up parts (TxPacketMax 0x3f before; VER_31..33 jumbo
+  override), with TXCFG_AUTO_FIFO; the 8125 family sizes MTPS from
+  the jumbo tagged frame.
   Jumbo frames are therefore receivable and transmittable
   through the driver API. The runtime MTU switch (#1276) is
   wired for the r8169 family: `try_set_mtu` validates
@@ -707,10 +714,12 @@ frame itself and builds its descriptors from the shared builders.
   none otherwise), under the 9346CR unlock. The 8125 family
   additionally programs the MAC-OCP steps (0xe0c6 LinkUp,
   0xc0b6 magic bit) through the shared OCP accessor, so nothing
-  is left pending there. On 8168evl (VER_34) the magic bit lives
-  in ERI space and is programmed through the shared ERI accessor
-  (ERIDR 0x70 / ERIAR 0x74, `MagicPacket_v2` bit 16 at ERI 0x0dc),
-  so nothing is left pending there either. The other wired families
+  is left pending there. On every 8168 evl-up part (VER_34..52
+  except 39) the magic bit lives in ERI space (`MagicPacket_v2`,
+  bit 16 at ERI 0x0dc) and r8169 sets PME through Config2
+  `PME_SIGNAL` (bit 5); the 8125 family still sets Config2 bit 0
+  (LINUX-GAP pinned in `features.rs`). r8169 re-applies the saved
+  options on resume and applies Linux's D3 PLL rule. The other wired families
   arm magic-packet WoL with their own driver-local surfaces
   (issue #792): igb programs WUC/WUFC/WUS (`set_wol_filters` +
   `suspend`); ixgbe arms WUC/WUFC/WUS plus IPv4/IPv6 wake
@@ -746,9 +755,40 @@ frame itself and builds its descriptors from the shared builders.
   mid-table, so its table splits into pre/post parts. RTL8126
   applies its existing 6-entry table from a `Stage::Late` hook
   (firmware first; unknown XIDs skip with a log line). RTL8127
-  keeps its existing table and late hook. Per-revision 8168
-  PHY tables are future work; r8169 decodes the version but
-  transcribes no 8168 revision table.
+  keeps its existing table and late hook. r8169 runs the per-revision
+  8168 PHY tables (`rtl8168.rs`) during open; from VER_40 on every PHY
+  access goes through GPHY_OCP only (register 0x1f is a software page,
+  as in Linux's `r8168g_mdio_*`), and open powers the PHY up
+  (BMCR.PDOWN clear + 20 ms), soft-resets it after the table and
+  programs phylib's autoneg advertisement (10/100/1000 from
+  BMSR/ESTATUS + Pause/AsymPause, withdrawn for good on a jumbo MTU;
+  EEE 7.60 = abilities ∩ 100/1000).
+- **r8169 (8168) bring-up and datapath.** Probe follows
+  `rtl_init_one`: refuse an all-ones TxConfig or unknown XID, clear
+  link ASPM L1 unless MAC-OCP 0xc0b2 flags it safe
+  (`aspm_manageable` follows), detect DASH, `rtl_init_rxcfg`, mask
+  interrupts — without bus mastering. The rest of probe and
+  `rtl8169_up` run as an async open task (`RtlNic::open`): the OOB
+  hand-over (`rtl8168ep_stop_cmac`, whose up-to-100 s wait sleeps on
+  the timer, + `rtl_hw_init_8168g`), `rtl_hw_reset`, MAC from ERI
+  0xe0/0xe4 → MAC0 → random (`rtl_rar_set`), D3 PLL, DASH
+  DRIVER_START, bus master, PHY, MSI-X, then `rtl_reset_work`
+  (`rtl8169_cleanup` + RX re-arm + the full `rtl_hw_start`, for
+  VER_51 including `rtl_hw_start_8168ep_3`). The netdev is published
+  once open completes. The datapath is interrupt-driven (one MSI-X
+  vector, Linux's IRQ mask; a NAPI-style pump with budget 64 that
+  sleeps on the interrupt), TX posts without waiting and completions
+  are reaped asynchronously, RX follows `rtl_rx` (FCS stripped,
+  RxRES / fragments dropped and counted, no panics). TX timeout runs
+  `rtl_task` (dead-chip guard, ASPM L0s/L1 off, `rtl_reset_work`).
+  Suspend/resume/shutdown are `rtl8169_down` / `rtl8169_resume` +
+  `rtl8169_up` / `rtl_shutdown`. The `DeviceControl` hook programs
+  MTU, the station address (`rtl_rar_set`) and the receive filter
+  (`rtl_set_rx_mode`). LINUX-GAPs: all-multicast is forced because
+  the stack does not register its own groups; no MSI/INTx fallback
+  (polled at 1 ms); no ethtool WoL/stats/EEE surface; no runtime PM;
+  no `pci_reset_bus`; the per-revision `rtl_hw_config` table is
+  ported for VER_51 only.
 - **RSS (RTL8127 only).** Linux enables RSS only on VER_80.
   Bring-up selects the RX queue count by Linux's rule
   (`rounddown_pow2(min(cpu_count, 8))`, minimum 1); when it

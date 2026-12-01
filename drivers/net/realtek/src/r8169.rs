@@ -2,28 +2,18 @@
 //! controller used on a wide swathe of consumer / laptop boards
 //! (including the user's AMD Ryzen 7 PRO 8840HS Phoenix laptop).
 //!
-//! Stage-4 cut + Linux compared feature set: probe + reset +
-//! TX/RX rings + one MSI-X vector, plus XID-decoded MAC version,
-//! TX checksum (TCP/UDP, v4/v6) and TSO (v2 layout on csum-v2
-//! chips, v1 layout on older chips), VLAN tag insertion on TX,
-//! RX checksum decode, jumbo-sized rings / RMS / MTPS, WoL
-//! register programming, and an EEE capability model. Deliberate
-//! asymmetries, all Linux-faithful: RX VLAN stripping stays OFF
-//! (NARF's `Frame::rx_meta` has no VLAN-tag field, so stripping
-//! would discard tags); the interface MTU starts at 1500 with
-//! offloads advertised, and the runtime MTU switch (#1276)
-//! keeps them consistent: it validates 68..=version-max,
-//! programs the jumbo Config bits (+ MTPS override on
-//! VER_31..33), and republishes the offload advertisement
-//! exactly where Linux's `rtl8169_fix_features` withdraws it
-//! (jumbo MTU on MAC > VER_06 drops CSUM + TSO; MTU > 2047
-//! drops TSO on every version), so advertised caps always
-//! match the programmed hardware; RSS is not a gap here (Linux keeps
-//! one RX ring on 8168). Still missing: GMII auto-negotiation
-//! tuning, EEE PHY advertisement, and the 8168evl (VER_34) ERI
-//! step for WoL magic packets. Per-revision 8168 PHY tables are
-//! programmed by `crate::rtl8168` during bring-up.
-//! (reported by `set_wol_opts`, not silently dropped).
+//! Linux-parity port of `drivers/net/ethernet/realtek/r8169_main.c`
+//! for the 8168 family (verified against VER_51, the RTL8168ep/8111ep
+//! of the ThinkPad P14s Gen 5 AMD): probe/open follow `rtl_init_one`
+//! and `rtl8169_up` (OOB hand-over, reset, MAC, DASH, PHY, the full
+//! `rtl_hw_start`), the datapath is MSI-X + a NAPI-style pump with
+//! asynchronous TX completion, RX follows `rtl_rx`, TX offloads follow
+//! `rtl8169_tso_csum_v2` / `rtl8169_features_check`, and PM follows
+//! `rtl8169_down` / `rtl8169_up` / `rtl_shutdown`. The register
+//! conversations live in `crate::rtl8168::{mac, gphy}`; see
+//! drivers/net/specification/spec.md §3.2 for the surface and the
+//! remaining LINUX-GAPs. RX VLAN stripping stays OFF (NARF's
+//! `Frame::rx_meta` has no VLAN-tag field).
 //!
 //! ## Reference
 //!
@@ -922,6 +912,27 @@ impl RtlNic {
         *self.irq_vector.lock() = Some(v);
         *self.msix.lock() = Some(table);
         Ok(v)
+    }
+
+    /// `r8169_phylink_handler`'s link-up arm (r8169_main.c:4959):
+    /// `rtl_enable_tx_lpi(tp, phydev->enable_tx_lpi)` — MAC TX LPI on
+    /// when EEE was negotiated for this link. LINUX-GAP:
+    /// `rtl_link_chg_patch` (VER_34..38 only) is not ported.
+    fn link_up_hook(&self, sample: &crate::publish::LinkSample) {
+        let ver = self.ver();
+        if ver < 40 {
+            return;
+        }
+        let mut regs = crate::features::MmioRegs(&self.mmio);
+        // SAFETY: this controller owns BAR2.
+        unsafe {
+            use crate::rtl8168::gphy;
+            let adv = gphy::ocp_read(&mut regs, gphy::OCP_EEE_ADV).unwrap_or(0);
+            let lp = gphy::ocp_read(&mut regs, gphy::OCP_EEE_LPABLE).unwrap_or(0);
+            let full = sample.duplex == Some(narf_net::iface::LinkDuplex::Full);
+            let on = gphy::eee_active(adv, lp, sample.speed_mbps.unwrap_or(0), full);
+            crate::rtl8168::mac::enable_tx_lpi(&mut regs, ver, on);
+        }
     }
 
     /// The bound interrupt vector, if MSI-X came up.
@@ -2038,6 +2049,9 @@ async fn r8169_napi_pump(device: Arc<RtlNic>, mut rx_prod: Producer<Frame, RX_RI
         if resample || status & INT_LINKCHG != 0 {
             let sample = r8169_link_sample(device.phy_status());
             if sample != last_sample {
+                if sample.carrier {
+                    device.link_up_hook(&sample);
+                }
                 last_sample = sample;
                 crate::publish::publish_link(device.ifname(), sample);
             }
