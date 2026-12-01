@@ -2190,7 +2190,17 @@ drain cadence.
 - **P-states:** Intel HWP (Hardware P-States) preferred; fallback
   to ACPI `_PSS`. AMD CPPC analogous.
 - **Suspend:** ACPI S3 via `FADT`'s `PM1a_CNT` block; S4 via
-  `hibernate` image written to a pre-configured partition.
+  `hibernate` image written to a pre-configured partition. Past the
+  production / test S3 gate (and only there), the entry finishes Linux's
+  `acpi_sleep_prepare(S3)` (`acpi_enable_wakeup_devices(S3)`,
+  `\_SST(3)`) and sleeps through `acpi_hw_legacy_sleep` (all GPEs off, only
+  the wake GPEs on, SLP_TYP then SLP_EN); the wake path, or a sleep that did
+  not happen, runs `acpi_leave_sleep_state_prep` (SLP_TYP back to `\_S0_`,
+  `s0_slp_typ()`) and `acpi_pm_finish`'s `acpi_disable_wakeup_devices(S3)` +
+  `acpi_leave_sleep_state(S3)` (`\_SST(2)`, GPEs off then the runtime set,
+  `\_WAK(3)`, WAK_STS cleared, power / sleep button events enabled,
+  `\_SST(1)`), before the devices resume (Linux runs `acpi_pm_finish` after
+  the noirq resume phase). Unarmed S3 is unchanged.
 - **Thermal:** MSR-based package temperature + ACPI thermal zones.
 
 ### aarch64
