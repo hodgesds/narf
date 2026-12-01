@@ -335,8 +335,8 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   device — rtnl link kind `macsec` (`IFLA_MACSEC_*` with
   `macsec_rtnl_policy`, `macsec_validate_attr`, `macsec_newlink` /
   `macsec_changelink` / `macsec_dellink`, `macsec_fill_info` + `IFLA_LINK`
-  in dumps), `ndo_open` / `ndo_stop` through `iface::set_open_stop` (a
-  failed open brings the interface back down), MTU / MAC / rx-flags /
+  in dumps), `ndo_open` / `ndo_stop` through `iface::set_ndo_open_stop` (a
+  failed open is the `ip link set up` error), MTU / MAC / rx-flags /
   address-list sync through `DeviceControl` (`macsec_change_mtu` -ERANGE,
   `macsec_set_mac_address`, `macsec_dev_change_rx_flags`,
   `macsec_dev_set_rx_mode`), the software datapath (`macsec_start_xmit` /
@@ -824,7 +824,16 @@ transition, with the registry lock released and before NETDEV_UP / NETDEV_DOWN.
 The hook runs in the caller's context and must not block, so an asynchronous
 open completes in the driver's own task, which brings the interface back down
 with `set_link_state(name, false)` if it fails (Linux `dev_open` fails
-synchronously and never sets `IFF_UP`). Common ingress and
+synchronously and never sets `IFF_UP`). A driver whose open can finish
+synchronously installs `iface::set_ndo_open_stop(name, hook: fn(&str, bool)
+-> Result<(), i32>)` instead (or implements `OpenStopTarget::open`): an open
+(`try_set_link_state(name, true)` -> `Result<(), i32>`, `AdminHandle::set_link`)
+of a down device first raises NETDEV_PRE_UP (a notifier errno vetoes), then
+runs the hook's open before `IFF_UP` is committed; its errno is returned and
+the device stays down; its stop runs after NETDEV_GOING_DOWN.
+`AdminHandle::set_link(true)` checks the handle's authority, then
+`netif_device_present` (`NicControl::device_present`, -ENODEV), before any
+of that. VLAN and MACsec devices use this hook. Common ingress and
 egress paths update packet/byte/multicast/drop counters once, and procfs,
 sysfs, and rtnetlink consume the same snapshots rather than constructing
 compatibility-only values.
@@ -2162,7 +2171,7 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
   with `OffloadCapabilities::vlan_insert` passes it in `TxMeta::vlan_tag`,
   otherwise the tag is pushed into the frame with the device's protocol.
 - Open / stop: opening needs the link up unless `LOOSE_BINDING`
-  (`AdminHandle::set_link` → `vlan::vlan_dev_open_check`, `ENETDOWN`);
+  (the device's `ndo_open` → `vlan::vlan_dev_open_check`, `ENETDOWN`);
   an address other than the link's joins its unicast list while up; address
   lists follow to the link while up, promiscuity / allmulti changes made
   while up too (`vlan_dev_change_rx_flags`); stop takes the lists off and

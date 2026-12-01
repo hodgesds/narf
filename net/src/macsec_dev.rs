@@ -529,7 +529,7 @@ fn newlink_locked(
     }
     DEVS.lock().push(dev.clone());
     netdev_update_features(&dev);
-    crate::iface::set_open_stop(&name, macsec_open_stop);
+    crate::iface::set_ndo_open_stop(&name, macsec_open_stop);
     crate::iface::set_device_control(
         &name,
         Arc::new(MacsecControl {
@@ -847,50 +847,50 @@ fn macsec_notify(event: u32, info: &crate::netdev_notifier::NetdevNotifierInfo<'
 
 // ── open / stop and the device-control hooks ────────────────────────
 
-/// The interface's `ndo_open` / `ndo_stop` hook ([`crate::iface::set_open_stop`]).
-/// A failed open brings the interface back down (`dev_open` returning
-/// the error to `ip link set up` has no NARF path: the admin change is
-/// already committed when the hook runs).
-fn macsec_open_stop(name: &str, up: bool) {
-    let Some(dev) = by_name(name) else {
-        return;
-    };
-    if dev_change_up(&dev, up).is_err() && up {
-        crate::iface::set_link_state(name, false);
+/// The interface's `ndo_open` / `ndo_stop` hook
+/// ([`crate::iface::set_ndo_open_stop`]): `__dev_open` runs it before
+/// `IFF_UP` is set, so a failed `macsec_dev_open` is what `ip link set up`
+/// returns.
+fn macsec_open_stop(name: &str, up: bool) -> core::result::Result<(), i32> {
+    match by_name(name) {
+        Some(dev) => set_running(&dev, up),
+        None => Ok(()),
     }
 }
 
-/// `__dev_open` / `__dev_close` of the MACsec device:
-/// `__LINK_STATE_START` set before `ndo_open` (cleared on failure),
-/// cleared before `ndo_stop`. Idempotent.
-pub(crate) fn dev_change_up(dev: &Arc<MacsecDev>, up: bool) -> Result<()> {
-    let r = {
-        let _rtnl = rtnl_lock();
-        if dev.dead.load(Ordering::Acquire) {
-            return Err(ENODEV);
-        }
-        if up {
-            if dev.running.swap(true, Ordering::AcqRel) {
-                return Ok(());
-            }
-            let r = macsec_dev_open_locked(dev);
-            if r.is_err() {
-                dev.running.store(false, Ordering::Release);
-            }
-            r
-        } else {
-            if !dev.running.swap(false, Ordering::AcqRel) {
-                return Ok(());
-            }
-            macsec_dev_stop_locked(dev);
-            Ok(())
-        }
-    };
-    if r.is_ok() {
-        // Commit IFF_UP; the hook this runs sees the state already applied.
-        crate::iface::set_link_state(&dev.name, up);
+/// `__dev_open` / `__dev_close` of the MACsec device: `__LINK_STATE_START`
+/// set before `ndo_open` (cleared on failure), cleared before `ndo_stop`.
+/// Idempotent.
+fn set_running(dev: &Arc<MacsecDev>, up: bool) -> Result<()> {
+    let _rtnl = rtnl_lock();
+    if dev.dead.load(Ordering::Acquire) {
+        return Err(ENODEV);
     }
-    r
+    if up {
+        if dev.running.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let r = macsec_dev_open_locked(dev);
+        if r.is_err() {
+            dev.running.store(false, Ordering::Release);
+        }
+        r
+    } else {
+        if dev.running.swap(false, Ordering::AcqRel) {
+            macsec_dev_stop_locked(dev);
+        }
+        Ok(())
+    }
+}
+
+/// `dev_open` / `dev_close` of the MACsec device: the `IFF_UP` change, whose
+/// open / stop is [`macsec_open_stop`]; the open's error is returned and
+/// leaves the device down.
+pub(crate) fn dev_change_up(dev: &Arc<MacsecDev>, up: bool) -> Result<()> {
+    if dev.dead.load(Ordering::Acquire) {
+        return Err(ENODEV);
+    }
+    crate::iface::try_set_link_state(&dev.name, up)
 }
 
 /// `macsec_dev_open`.

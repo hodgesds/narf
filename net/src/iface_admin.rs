@@ -7,6 +7,17 @@ use super::*;
 /// use that receiver's actual device grant, never a fresh name lookup.
 pub trait OpenStopTarget: core::fmt::Debug + Send + Sync {
     fn transition(&self, event: OpenStopEvent);
+    /// A synchronous, fallible `ndo_open` (Linux `__dev_open`), run after
+    /// `NETDEV_PRE_UP` and before `IFF_UP` is committed for this
+    /// registration (`expected`), with no registry lock held. An `Err`
+    /// (positive errno) leaves the device down and is returned to the
+    /// caller; the UP [`OpenStopTarget::transition`] still follows a
+    /// success. The default opens nothing here (the transition does the
+    /// work after the commit).
+    fn open(&self, expected: &NetIfaceSnapshot) -> Result<(), i32> {
+        let _ = expected;
+        Ok(())
+    }
 }
 
 /// The original metadata transition. This observation supplies no grant.
@@ -95,8 +106,58 @@ pub fn set_open_stop_target(expected: &NetIfaceSnapshot, target: Arc<dyn OpenSto
         return false;
     };
     entry.open_stop = None;
+    entry.ndo_open_stop = None;
     entry.open_stop_target = Some(target);
     true
+}
+
+/// Linux `__dev_open` up to `ndo_open`, for a device that is not up yet:
+/// `NETDEV_PRE_UP` (a notifier's errno vetoes), then the fallible
+/// `ndo_open` ([`NdoOpenStopFn`] or [`OpenStopTarget::open`]). Nothing for
+/// an up or unknown device (`netif_open`'s `IFF_UP` check; the commit
+/// reports the unknown one). Runs with no registry lock held; `Err` is a
+/// positive errno.
+pub(crate) fn dev_pre_open(name: &str) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    let (dev, hook, target) = {
+        let guard = IFACES.lock();
+        let Some(entry) = guard
+            .as_ref()
+            .and_then(|entries| entries.iter().find(|entry| entry.name == name))
+        else {
+            return Ok(());
+        };
+        if entry.link_up {
+            return Ok(());
+        }
+        (
+            snapshot(entry),
+            entry.ndo_open_stop,
+            entry.open_stop_target.clone(),
+        )
+    };
+    let err = nn::notifier_to_errno(nn::call_netdevice_notifiers(nn::NETDEV_PRE_UP, &dev));
+    if err != 0 {
+        return Err(-err);
+    }
+    match (hook, target) {
+        (Some(hook), _) => hook(&dev.name, true),
+        (None, Some(target)) => target.open(&dev),
+        (None, None) => Ok(()),
+    }
+}
+
+/// Undo a [`dev_pre_open`] whose `IFF_UP` commit then failed: the fallible
+/// hook's `ndo_stop`.
+pub(crate) fn dev_pre_open_undo(name: &str) {
+    let hook = IFACES
+        .lock()
+        .as_ref()
+        .and_then(|entries| entries.iter().find(|entry| entry.name == name))
+        .and_then(|entry| entry.ndo_open_stop);
+    if let Some(hook) = hook {
+        let _ = hook(name, false);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -126,6 +187,8 @@ pub(crate) struct Effects {
 struct LinkEffect {
     event: OpenStopEvent,
     legacy: Option<OpenStopFn>,
+    /// The fallible hook: its open ran before the commit, its stop runs here.
+    ndo: Option<NdoOpenStopFn>,
     target: Option<Arc<dyn OpenStopTarget>>,
 }
 impl Effects {
@@ -151,6 +214,7 @@ impl Effects {
         let Some(LinkEffect {
             event,
             legacy,
+            ndo,
             target,
         }) = self.link
         else {
@@ -161,7 +225,12 @@ impl Effects {
             nn::call_netdevice_notifiers(nn::NETDEV_GOING_DOWN, &event.snapshot);
         }
         // Neither IFACES, Registry nor PUBLISH is held over driver code.
-        if let Some(target) = target {
+        if let Some(ndo) = ndo {
+            // `ndo_stop` (the open ran in `dev_pre_open`, before the commit).
+            if !event.up() && event.current() {
+                let _ = ndo(event.name(), false);
+            }
+        } else if let Some(target) = target {
             target.transition(event.clone());
         } else if let Some(legacy) = legacy {
             // Legacy hooks keep their existing original-device binding
@@ -280,6 +349,7 @@ pub(crate) fn mutate(name: &str, binding: Binding, change: Change) -> Option<Eff
                         snapshot: snapshot(entry),
                     },
                     legacy: entry.open_stop,
+                    ndo: entry.ndo_open_stop,
                     target: entry.open_stop_target.clone(),
                 });
             }

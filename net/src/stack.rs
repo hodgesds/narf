@@ -236,12 +236,22 @@ impl AdminHandle {
         if self.iface_name == "lo" && up {
             return Ok(());
         }
-        // `vlan_dev_open`: -ENETDOWN while a VLAN device's real device is
-        // down (unless LOOSE_BINDING).
         if up {
-            crate::vlan::vlan_dev_open_check(&self.iface_name).map_err(AdminError::DeviceError)?;
+            // `__dev_open` for this handle, after its authority over the
+            // device is checked: `netif_device_present` (-ENODEV), then
+            // NETDEV_PRE_UP and the driver's fallible `ndo_open`; their
+            // errno is the request's and IFF_UP stays clear.
+            self.authorize_interface(&self.iface_name, self.net_ns_id()?)?;
+            if crate::nic::with_control(&self.iface_name, |d| Ok(d.device_present())) == Ok(false) {
+                return Err(AdminError::DeviceError(19));
+            }
+            crate::iface::admin::dev_pre_open(&self.iface_name).map_err(AdminError::DeviceError)?;
         }
-        crate::iface::admin::apply(self, crate::iface::admin::Change::Link(up))
+        let r = crate::iface::admin::apply(self, crate::iface::admin::Change::Link(up));
+        if up && r.is_err() {
+            crate::iface::admin::dev_pre_open_undo(&self.iface_name);
+        }
+        r
     }
 
     /// Transfer this interface to a network namespace. The interface-bound

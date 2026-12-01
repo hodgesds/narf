@@ -17,6 +17,7 @@
 //! |---|---|
 //! | `NETDEV_REGISTER` | a new registration (`register_netdevice`) |
 //! | `NETDEV_GOING_DOWN`, `NETDEV_DOWN` | an `IFF_UP` → down transition (`__dev_close_many`), and an up device's unregistration |
+//! | `NETDEV_PRE_UP` | before a down device's `ndo_open` (`__dev_open`); can veto |
 //! | `NETDEV_UP` | a down → `IFF_UP` transition (`__dev_open`) |
 //! | `NETDEV_UNREGISTER` | `unregister` (`unregister_netdevice_many_notify`) |
 //! | `NETDEV_CHANGE` | a carrier change while up (`linkwatch_do_dev` → `netif_state_change`) |
@@ -36,10 +37,9 @@
 //! listener sees a consistent device list (Linux has no boot-phase
 //! exemption here: the registry exists before any notifier).
 //!
-//! Return values of `NETDEV_REGISTER` / the `PRE_*` events cannot veto in
-//! NARF: registration and the admin paths have no failure return for a
-//! notifier, so their result is only used for the registration rollback
-//! of [`register_netdevice_notifier`].
+//! `NETDEV_PRE_UP` vetoes an open ([`crate::iface::try_set_link_state`],
+//! `AdminHandle::set_link`): a notifier's errno is the caller's and the
+//! device stays down.
 
 use crate::iface::NetIfaceSnapshot;
 use alloc::vec::Vec;
@@ -489,14 +489,17 @@ mod tests {
             {
                 return Err("IFF_UP -> down not GOING_DOWN then DOWN by priority");
             }
+            // `__dev_open`: NETDEV_PRE_UP before `ndo_open`, NETDEV_UP after.
             crate::iface::set_link_state(&dev, true);
             if take()
                 != [
+                    ev('b', NETDEV_PRE_UP, &dev, None),
+                    ev('a', NETDEV_PRE_UP, &dev, None),
                     ev('b', NETDEV_UP, &dev, None),
                     ev('a', NETDEV_UP, &dev, None),
                 ]
             {
-                return Err("down -> IFF_UP not NETDEV_UP");
+                return Err("down -> IFF_UP not NETDEV_PRE_UP then NETDEV_UP");
             }
             // NOTIFY_STOP ends the walk.
             if call_netdevice_notifiers_by_name(STOP_EVENT, &dev) != NOTIFY_STOP
@@ -608,5 +611,124 @@ mod tests {
     kernel_test_in!(
         "net/netdev-notifier",
         smoke_netdev_notifier_chain_follows_linux
+    );
+
+    /// Events of `nbopen*` devices: notifier events, and `OPEN` / `STOP` for
+    /// the driver's fallible hook, in order.
+    static OPEN_LOG: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+    static OPEN_FAIL: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+    static PRE_UP_VETO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    const OPEN: u32 = 1000;
+    const STOP: u32 = 1001;
+    fn ndo(name: &str, up: bool) -> core::result::Result<(), i32> {
+        if name.starts_with("nbopen") {
+            OPEN_LOG.lock().push(if up { OPEN } else { STOP });
+        }
+        match OPEN_FAIL.load(core::sync::atomic::Ordering::Relaxed) {
+            e if up && e != 0 => Err(e),
+            _ => Ok(()),
+        }
+    }
+    fn open_events(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
+        if !info.dev.name.starts_with("nbopen")
+            || !matches!(
+                event,
+                NETDEV_PRE_UP | NETDEV_UP | NETDEV_GOING_DOWN | NETDEV_DOWN
+            )
+        {
+            return NOTIFY_DONE;
+        }
+        OPEN_LOG.lock().push(event);
+        if event == NETDEV_PRE_UP && PRE_UP_VETO.load(core::sync::atomic::Ordering::Relaxed) {
+            return notifier_from_errno(-1);
+        }
+        NOTIFY_DONE
+    }
+    static OPEN_NB: NotifierBlock = NotifierBlock {
+        notifier_call: open_events,
+        priority: 0,
+    };
+    /// A device that `netif_device_present` reports detached.
+    #[derive(Debug)]
+    struct Absent;
+    impl crate::iface::DeviceControl for Absent {
+        fn configure(&self, _: &crate::iface::DeviceConfig) -> core::result::Result<(), i32> {
+            Ok(())
+        }
+        fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
+            Some(self)
+        }
+    }
+    impl crate::nic::NicControl for Absent {
+        fn device_present(&self) -> bool {
+            false
+        }
+    }
+
+    /// Linux `__dev_open` / `netif_open` / `__dev_close_many` on the admin
+    /// path: `netif_device_present` (-ENODEV) before NETDEV_PRE_UP, a
+    /// PRE_UP veto, a failing `ndo_open` returned to the caller with
+    /// `IFF_UP` left clear and no NETDEV_UP, nothing for a device already
+    /// up, and NETDEV_GOING_DOWN / `ndo_stop` / NETDEV_DOWN on close.
+    fn smoke_netdev_open_is_fallible_and_vetoable() -> TestResult {
+        use crate::AdminError::DeviceError;
+        use core::sync::atomic::Ordering::Relaxed;
+        let dev = crate::iface::register("nbopen%d", [2, 0x4e, 0x42, 0, 1, 1], send);
+        let result = (|| {
+            crate::iface::set_ndo_open_stop(&dev, ndo);
+            register_netdevice_notifier(&OPEN_NB).map_err(|_| "register")?;
+            let take = || core::mem::take(&mut *OPEN_LOG.lock());
+            let up = || crate::iface::lookup(&dev).is_some_and(|d| d.link_up);
+            take();
+            OPEN_FAIL.store(5, Relaxed);
+            if crate::iface::try_set_link_state(&dev, true) != Err(5)
+                || up()
+                || take() != [NETDEV_PRE_UP, OPEN]
+            {
+                return Err("failing ndo_open not returned, or IFF_UP set");
+            }
+            let admin = crate::stack::kernel_admin(&dev).ok_or("admin")?;
+            if admin.set_link(true) != Err(DeviceError(5)) || up() {
+                return Err("admin open did not return the driver's errno");
+            }
+            take();
+            OPEN_FAIL.store(0, Relaxed);
+            if admin.set_link(true).is_err() || !up() || take() != [NETDEV_PRE_UP, OPEN, NETDEV_UP]
+            {
+                return Err("open not PRE_UP, ndo_open, UP");
+            }
+            if admin.set_link(true).is_err() || !take().is_empty() {
+                return Err("opening an up device did something");
+            }
+            if admin.set_link(false).is_err()
+                || up()
+                || take() != [NETDEV_GOING_DOWN, STOP, NETDEV_DOWN]
+            {
+                return Err("close not GOING_DOWN, ndo_stop, DOWN");
+            }
+            PRE_UP_VETO.store(true, Relaxed);
+            let vetoed = admin.set_link(true);
+            PRE_UP_VETO.store(false, Relaxed);
+            if vetoed != Err(DeviceError(1)) || up() || take() != [NETDEV_PRE_UP] {
+                return Err("a NETDEV_PRE_UP veto did not stop the open");
+            }
+            crate::iface::set_device_control(&dev, alloc::sync::Arc::new(Absent));
+            if admin.set_link(true) != Err(DeviceError(19)) || up() || !take().is_empty() {
+                return Err("a detached device's open not -ENODEV before PRE_UP");
+            }
+            Ok(())
+        })();
+        let _ = unregister_netdevice_notifier(&OPEN_NB);
+        OPEN_FAIL.store(0, core::sync::atomic::Ordering::Relaxed);
+        crate::iface::unregister(&dev);
+        OPEN_LOG.lock().clear();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "net/netdev-notifier",
+        smoke_netdev_open_is_fallible_and_vetoable
     );
 }

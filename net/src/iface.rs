@@ -65,6 +65,17 @@ impl SendDispatch {
 /// [`set_link_state`] when the open fails.
 pub type OpenStopFn = fn(&str, bool);
 
+/// A fallible `ndo_open` / `ndo_stop` ([`set_ndo_open_stop`]): called with
+/// the interface name and `true` before `IFF_UP` is committed (Linux
+/// `__dev_open`: after `NETDEV_PRE_UP`, with the registry locks released);
+/// an `Err` (positive errno) leaves the device down and is what
+/// `ip link set up` / `SIOCSIFFLAGS` return. Called with `false` after
+/// `NETDEV_GOING_DOWN` of a close (`__dev_close_many`), its result ignored
+/// as Linux ignores `ndo_stop`'s. Like [`OpenStopFn`] it runs in the
+/// caller's context and must not `block_on`; unlike it, the open must have
+/// finished (or failed) when it returns.
+pub type NdoOpenStopFn = fn(&str, bool) -> Result<(), i32>;
+
 /// Hardware configuration applied before registry metadata is committed.
 /// Calls run without the registry lock. Drivers must reject unsupported
 /// changes before touching hardware; an error leaves metadata unchanged.
@@ -194,6 +205,8 @@ pub struct NetIfaceEntry {
     /// The driver's `ndo_open` / `ndo_stop` ([`set_open_stop`]); `None` for
     /// a device that is always running.
     pub open_stop: Option<OpenStopFn>,
+    /// The driver's fallible `ndo_open` / `ndo_stop` ([`set_ndo_open_stop`]).
+    pub(crate) ndo_open_stop: Option<NdoOpenStopFn>,
     control: Option<Arc<Control>>,
     open_stop_target: Option<Arc<dyn OpenStopTarget>>,
     /// Owning network namespace. Zero is the initial namespace.
@@ -439,6 +452,25 @@ pub fn set_open_stop(name: &str, hook: OpenStopFn) -> bool {
         return false;
     };
     entry.open_stop = Some(hook);
+    entry.ndo_open_stop = None;
+    entry.open_stop_target = None;
+    true
+}
+
+/// Install interface `name`'s fallible `ndo_open` / `ndo_stop`
+/// ([`NdoOpenStopFn`]) in place of any other open/stop hook. A driver calls
+/// this right after [`register`]. Returns `false` when `name` is not
+/// registered.
+pub fn set_ndo_open_stop(name: &str, hook: NdoOpenStopFn) -> bool {
+    let mut g = IFACES.lock();
+    let Some(entry) = g
+        .as_mut()
+        .and_then(|ifaces| ifaces.iter_mut().find(|entry| entry.name == name))
+    else {
+        return false;
+    };
+    entry.ndo_open_stop = Some(hook);
+    entry.open_stop = None;
     entry.open_stop_target = None;
     true
 }
@@ -1411,6 +1443,7 @@ fn register_inner(
         link_up,
         // Installed by the driver after every (re-)registration.
         open_stop: None,
+        ndo_open_stop: None,
         control: None,
         open_stop_target: None,
         net_ns_id,
@@ -2309,6 +2342,7 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         mtu: 64 * 1024,
         link_up: false,
         open_stop: None,
+        ndo_open_stop: None,
         control: None,
         open_stop_target: None,
         net_ns_id,
@@ -3481,8 +3515,23 @@ pub fn dev_promisc_counts(net_ns_id: u64, ifindex: u32) -> Option<(u32, u32)> {
     with_dev(net_ns_id, ifindex, |e| (e.promiscuity, e.allmulti))
 }
 
+/// Publish an administrative `IFF_UP` change (`dev_open` / `dev_close`
+/// from inside the kernel). Returns `false` when `name` is not registered
+/// or the open failed ([`try_set_link_state`]).
 pub fn set_link_state(name: &str, up: bool) -> bool {
+    try_set_link_state(name, up).is_ok()
+}
+
+/// [`set_link_state`] with Linux's result: `-ENODEV` (19) for an unknown
+/// device, else a `NETDEV_PRE_UP` veto or the fallible `ndo_open`'s errno
+/// (the device stays down).
+pub fn try_set_link_state(name: &str, up: bool) -> Result<(), i32> {
+    if up {
+        admin::dev_pre_open(name)?;
+    }
     admin::apply_name(name, admin::Change::Link(up))
+        .then_some(())
+        .ok_or(19)
 }
 
 /// Publish a driver's latest physical-link sample. Administrative IFF_UP is

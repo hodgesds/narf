@@ -448,7 +448,7 @@ fn vlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         NR_VLANS.store(g.len(), Ordering::Release);
     }
     let _ = iface::set_device_control(&name, Arc::new(VlanControl { name: name.clone() }));
-    iface::set_open_stop(&name, vlan_open_stop);
+    iface::set_ndo_open_stop(&name, vlan_open_stop);
     // `vlan_dev_init` starts with carrier off; `register_vlan_dev` then
     // transfers the real device's operstate.
     transfer_operstate(&name, &real);
@@ -712,20 +712,24 @@ fn vlan_dev_hard_start_xmit(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> R
     )
 }
 
-/// `ndo_open` / `ndo_stop` of a VLAN device, after the IFF_UP change.
-fn vlan_open_stop(name: &str, up: bool) {
+/// `ndo_open` (`vlan_dev_open`, before IFF_UP is set: its `-ENETDOWN` is
+/// what `ip link set up` returns) / `ndo_stop` (`vlan_dev_stop`) of a VLAN
+/// device.
+fn vlan_open_stop(name: &str, up: bool) -> Result<(), i32> {
     let Some(v) = VLANS.lock().iter().find(|v| v.name == name).cloned() else {
-        return;
+        return Ok(());
     };
     if up {
+        vlan_dev_open_check(name)?;
         open(&v);
     } else {
         stop(&v);
     }
+    Ok(())
 }
 
-/// `vlan_dev_open` before IFF_UP is set: `-ENETDOWN` while the real device
-/// is down, unless `LOOSE_BINDING`. `Ok` for anything but a VLAN device.
+/// `vlan_dev_open`'s first check: `-ENETDOWN` while the real device is
+/// down, unless `LOOSE_BINDING`. `Ok` for anything but a VLAN device.
 pub fn vlan_dev_open_check(name: &str) -> Result<(), i32> {
     if !active() {
         return Ok(());
