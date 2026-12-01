@@ -121,9 +121,35 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   supported / advertising / lp_advertising as raw link-mode bits, port
   (`PORT_TP`/`PORT_FIBRE`), autoneg, speed, duplex — returned verbatim by
   GLINKSETTINGS, GSET (low 32 bits) and netlink LINKINFO/LINKMODES. The
-  default (`Err(95)`) builds the igc reply from `settings()`. Sets still
-  commit through `set_settings` after the subset check against the reported
-  supported mask (+ Autoneg/Pause/Asym_Pause).
+  default (`Err(95)`) builds the igc reply from `settings()`.
+- **Per-op set hooks** (one per Linux `ethtool_ops` set member, each
+  called on every request after the Linux core's own checks, as
+  `net/ethtool/ioctl.c` does): `set_link_ksettings(&LinkKsettingsSet)`
+  (SSET via `convert_legacy_settings_to_link_ksettings`: nonzero
+  maxtxpkt/maxrxpkt -EINVAL; SLINKSETTINGS: wrong mask word count or
+  nonzero master-slave cfg/state -EINVAL; the request carries speed,
+  duplex, port, phy address, autoneg, mdio, MDI-X and the three masks,
+  `legacy` for SSET), `set_wol(WolInfo { supported, wolopts, sopass })`
+  (`ethtool_set_wol`: a mode outside `supported` -EINVAL, unchanged
+  wolopts + sopass return 0 without a call), `set_ringparam(RingParam)`
+  (counts above the reported maxima, any mini/jumbo count -EINVAL),
+  `set_pauseparam(Pause)`, `set_eee(KeeeSet { advertised, eee_enabled,
+  tx_lpi_enabled, tx_lpi_timer })` and `set_rxfh(&RxfhSet { indir, key,
+  hfunc, input_xfrm })` (SRXFHINDIR: no table -EOPNOTSUPP, size neither 0
+  nor the table's -EINVAL, size 0 installs `ethtool_rxfh_indir_default`;
+  SRSSH: reserved bytes -EINVAL, an RSS context -EOPNOTSUPP, `input_xfrm`
+  outside {0, SYM_XOR, SYM_OR_XOR, NO_CHANGE} -EINVAL and a transform
+  request -EOPNOTSUPP, sizes other than 0 / the device's (indir also
+  `ETH_RXFH_INDIR_NO_CHANGE`) -EINVAL, a request changing nothing
+  -EINVAL, indir_size 0 resets to the default table; every entry must
+  name an RX ring). Each default is the historical commit through
+  `set_settings` (SSET drops unsupported modes; SLINKSETTINGS checks the
+  advertised modes against the reported supported mask +
+  Autoneg/TP/Pause/Asym_Pause and an autoneg of 0/1; SEEE runs
+  `check_eee`; SRXFH refuses an hfunc other than NO_CHANGE/TOP with
+  -EOPNOTSUPP). Netlink LINKMODES / RINGS / CHANNELS / PAUSE / EEE / WOL
+  sets that change nothing return without reaching the driver (`!mod` in
+  `ethnl_set_*`). SCHANNELS still commits through `set_settings`.
 - **`bounds() -> SettingsBounds`**: max queues, rx/tx `RingBounds`
   (min/max/multiple, `clamp` = Linux `ALIGN(min(max(n,min),max),mult)`),
   coalesce max, RSS key and indirection lengths, link / forced-link modes,

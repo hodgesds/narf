@@ -133,6 +133,98 @@ pub const PORT_TP: u8 = 0;
 /// Linux `PORT_FIBRE`.
 pub const PORT_FIBRE: u8 = 3;
 
+/// Linux `DUPLEX_HALF` / `DUPLEX_FULL` / `DUPLEX_UNKNOWN`.
+pub const DUPLEX_HALF: u8 = 0;
+pub const DUPLEX_FULL: u8 = 1;
+pub const DUPLEX_UNKNOWN: u8 = 0xff;
+/// Linux `AUTONEG_DISABLE` / `AUTONEG_ENABLE`.
+pub const AUTONEG_DISABLE: u8 = 0;
+pub const AUTONEG_ENABLE: u8 = 1;
+
+/// Linux `struct ethtool_link_ksettings` as an ethtool set hands it to
+/// [`NicControl::set_link_ksettings`]: ETHTOOL_SLINKSETTINGS and netlink
+/// LINKMODES_SET carry it as sent, ETHTOOL_SSET through
+/// `convert_legacy_settings_to_link_ksettings` (the legacy `u32` masks
+/// as the low link-mode bits, `ethtool_cmd_speed`). Byte fields keep the
+/// caller's value: the driver decides what an `autoneg` of 2 means.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkKsettingsSet {
+    /// `base.speed` in Mb/s (`SPEED_UNKNOWN` is `u32::MAX`).
+    pub speed: u32,
+    /// `base.duplex` (`DUPLEX_*`).
+    pub duplex: u8,
+    /// `base.port` (`PORT_*`).
+    pub port: u8,
+    pub phy_address: u8,
+    /// `base.autoneg` (`AUTONEG_*`).
+    pub autoneg: u8,
+    pub mdio_support: u8,
+    pub eth_tp_mdix: u8,
+    pub eth_tp_mdix_ctrl: u8,
+    /// `link_modes.*` as `ETHTOOL_LINK_MODE_*` bits.
+    pub supported: u64,
+    pub advertising: u64,
+    pub lp_advertising: u64,
+    /// The request came from legacy ETHTOOL_SSET.
+    pub legacy: bool,
+}
+
+/// Linux `struct ethtool_wolinfo` as `set_wol` gets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WolInfo {
+    /// `get_wol`'s `supported` (`SettingsBounds::wake_modes`).
+    pub supported: u32,
+    /// Requested `WAKE_*` bits.
+    pub wolopts: u32,
+    /// `SecureOn` password (`WAKE_MAGICSECURE`).
+    pub sopass: [u8; 6],
+}
+
+/// The `struct ethtool_ringparam` pending counts `set_ringparam` gets
+/// (the core has already checked them against the reported maxima).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RingParam {
+    pub rx_pending: u32,
+    pub rx_mini_pending: u32,
+    pub rx_jumbo_pending: u32,
+    pub tx_pending: u32,
+}
+
+/// Linux `struct ethtool_keee` as `set_eee` gets it (ETHTOOL_SEEE
+/// through `eee_to_keee`: the legacy `advertised` word as the low
+/// link-mode bits).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeeeSet {
+    /// `ETHTOOL_LINK_MODE_*` bits.
+    pub advertised: u64,
+    pub eee_enabled: bool,
+    pub tx_lpi_enabled: bool,
+    pub tx_lpi_timer: u32,
+}
+
+/// Linux `ETH_RSS_HASH_NO_CHANGE` / `ETH_RSS_HASH_TOP` (Toeplitz).
+pub const ETH_RSS_HASH_NO_CHANGE: u8 = 0;
+pub const ETH_RSS_HASH_TOP: u8 = 1;
+/// Linux `RXH_XFRM_SYM_XOR` / `RXH_XFRM_SYM_OR_XOR` / `RXH_XFRM_NO_CHANGE`.
+pub const RXH_XFRM_SYM_XOR: u8 = 1;
+pub const RXH_XFRM_SYM_OR_XOR: u8 = 2;
+pub const RXH_XFRM_NO_CHANGE: u8 = 0xff;
+
+/// Linux `struct ethtool_rxfh_param` (RSS context 0) as `set_rxfh` gets
+/// it: `indir` is a whole table of the reported size (already checked
+/// against the RX ring count, or the `ethtool_rxfh_indir_default`
+/// table), `key` a whole key of the reported size; `None` leaves that
+/// part unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RxfhSet<'a> {
+    pub indir: Option<&'a [u32]>,
+    pub key: Option<&'a [u8]>,
+    /// `ETH_RSS_HASH_NO_CHANGE` or an `ETH_RSS_HASH_*` bit.
+    pub hfunc: u8,
+    /// `RXH_XFRM_*` or `RXH_XFRM_NO_CHANGE`.
+    pub input_xfrm: u8,
+}
+
 /// One descriptor-ring bound (Linux `aq_hw_caps_s.{rx,tx}ds_{min,max}` +
 /// `AQ_HW_{R,T}XD_MULTIPLE`; igc `IGC_{MIN,MAX}_{R,T}XD` +
 /// `REQ_{R,T}X_DESCRIPTOR_MULTIPLE`).
@@ -851,10 +943,110 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     /// Linux `get_link_ksettings` with driver-built masks. `Err(95)` (the
     /// default) makes the codec derive the reply from `settings()` and
     /// `supported_link_modes()` the way `igc_ethtool_get_link_ksettings`
-    /// does. SLINKSETTINGS / SSET still commit through `set_settings`
-    /// (`Settings::link` carries autoneg, speed, duplex, advertised).
+    /// does.
     fn link_ksettings(&self) -> Result<LinkKsettings> {
         Err(95)
+    }
+    /// Linux `ethtool_ops.set_link_ksettings`: ETHTOOL_SSET /
+    /// SLINKSETTINGS / netlink LINKMODES_SET, called on every request
+    /// after the core's checks (`ethtool_set_settings`: deprecated
+    /// maxtxpkt / maxrxpkt -EINVAL; `ethtool_set_link_ksettings`: the mask
+    /// word count and zero master-slave fields; netlink skips a request
+    /// that changes nothing). The default is the historical
+    /// `Settings::link` commit through `set_settings`: SSET drops the
+    /// modes the device cannot run (`supported_link_modes()`);
+    /// SLINKSETTINGS requires the advertised modes inside the reported
+    /// supported mask (+ Autoneg / TP / Pause / Asym_Pause) and an autoneg
+    /// of 0 or 1 (`igc_ethtool_set_link_ksettings`), else -EINVAL.
+    fn set_link_ksettings(&self, ks: &LinkKsettingsSet) -> Result<()> {
+        let mut s = self.settings()?;
+        if ks.legacy {
+            s.link = LinkSettings {
+                advertised: link_modes_from_ethtool(ks.advertising) & self.supported_link_modes(),
+                autoneg: ks.autoneg != 0,
+                speed_mbps: ks.speed,
+                full_duplex: ks.duplex != 0,
+            };
+        } else {
+            let fixed = (1u64 << ETHTOOL_LINK_MODE_AUTONEG)
+                | (1u64 << ETHTOOL_LINK_MODE_PAUSE)
+                | (1u64 << ETHTOOL_LINK_MODE_ASYM_PAUSE);
+            // Linux advertises Asym_Pause although it is not in the
+            // supported mask, so it is allowed here.
+            let allowed = match self.link_ksettings() {
+                Ok(reported) => reported.supported | fixed,
+                Err(_) => {
+                    link_modes_to_ethtool(self.supported_link_modes())
+                        | fixed
+                        | (1u64 << ETHTOOL_LINK_MODE_TP)
+                }
+            };
+            if ks.advertising & !allowed != 0 || ks.autoneg > AUTONEG_ENABLE {
+                return Err(22);
+            }
+            s.link = LinkSettings {
+                advertised: link_modes_from_ethtool(ks.advertising),
+                autoneg: ks.autoneg != 0,
+                speed_mbps: ks.speed,
+                full_duplex: ks.duplex != 0,
+            };
+        }
+        self.set_settings(s)
+    }
+    /// Linux `ethtool_ops.set_wol`, after `ethtool_set_wol`: -EINVAL for a
+    /// mode outside `supported`, and no call at all when `wolopts` and
+    /// `sopass` are unchanged. Default: `Settings::wake` through
+    /// `set_settings` (`sopass` is not modelled there).
+    fn set_wol(&self, wol: WolInfo) -> Result<()> {
+        let mut s = self.settings()?;
+        s.wake = wol.wolopts;
+        self.set_settings(s)
+    }
+    /// Linux `ethtool_ops.set_ringparam`, after `ethtool_set_ringparam`
+    /// refused counts above the reported maxima (mini / jumbo maxima are
+    /// 0). Default: `Settings::{rx,tx}_entries` through `set_settings`.
+    fn set_ringparam(&self, ring: RingParam) -> Result<()> {
+        let mut s = self.settings()?;
+        s.rx_entries = ring.rx_pending;
+        s.tx_entries = ring.tx_pending;
+        self.set_settings(s)
+    }
+    /// Linux `ethtool_ops.set_pauseparam` (`ethtool_set_pauseparam` has
+    /// no core check). Default: `Settings::pause` through `set_settings`.
+    fn set_pauseparam(&self, pause: Pause) -> Result<()> {
+        let mut s = self.settings()?;
+        s.pause = pause;
+        self.set_settings(s)
+    }
+    /// Linux `ethtool_ops.set_eee` (`ethtool_set_eee` has no core check).
+    /// Default: [`check_eee`](Self::check_eee), then `Settings::eee`
+    /// through `set_settings`.
+    fn set_eee(&self, eee: KeeeSet) -> Result<()> {
+        let mut s = self.settings()?;
+        self.check_eee(s.eee, eee.eee_enabled, eee.tx_lpi_enabled, eee.tx_lpi_timer)?;
+        s.eee = eee.eee_enabled;
+        self.set_settings(s)
+    }
+    /// Linux `ethtool_ops.set_rxfh` for RSS context 0 (ETHTOOL_SRXFHINDIR,
+    /// ETHTOOL_SRSSH), after `ethtool_set_rxfh{,_indir}`'s size, ring
+    /// index and `input_xfrm` checks. Default: the igc rule (an `hfunc`
+    /// other than NO_CHANGE / TOP is -EOPNOTSUPP), then `Settings::rss`
+    /// through `set_settings`.
+    fn set_rxfh(&self, rxfh: &RxfhSet<'_>) -> Result<()> {
+        if rxfh.hfunc != ETH_RSS_HASH_NO_CHANGE && rxfh.hfunc != ETH_RSS_HASH_TOP {
+            return Err(95);
+        }
+        let mut s = self.settings()?;
+        if let Some(indir) = rxfh.indir {
+            for (slot, q) in s.rss.indirection.iter_mut().zip(indir) {
+                *slot = *q as u8;
+            }
+        }
+        if let Some(key) = rxfh.key {
+            let n = s.rss.key.len().min(key.len());
+            s.rss.key[..n].copy_from_slice(&key[..n]);
+        }
+        self.set_settings(s)
     }
     /// EEE-capable native modes (Linux `ethtool_keee.supported`). Atlantic
     /// reports the firmware's `get_eee_rate` supported mask
@@ -2993,4 +3185,303 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net", smoke_nic_hwtstamp_filter_coercion);
+
+    /// One per-op ethtool set hook call (Linux `ethtool_ops` set members).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum SetCall {
+        Link(LinkKsettingsSet),
+        Wol(WolInfo),
+        Ring(RingParam),
+        Pause(Pause),
+        Eee(KeeeSet),
+        Rxfh(Option<Vec<u32>>, Option<Vec<u8>>, u8, u8),
+    }
+    /// Overrides every per-op set hook and records the calls; `settings()`
+    /// follows what the hooks stored (`get_wol` / `get_ringparam` ...).
+    #[derive(Debug)]
+    struct PerOp(IrqSafeSpinLock<Settings>, IrqSafeSpinLock<Vec<SetCall>>);
+    impl crate::iface::DeviceControl for PerOp {
+        fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
+            Ok(())
+        }
+        fn nic(&self) -> Option<&dyn NicControl> {
+            Some(self)
+        }
+    }
+    impl NicControl for PerOp {
+        fn settings(&self) -> Result<Settings> {
+            Ok(self.0.lock().clone())
+        }
+        fn set_link_ksettings(&self, ks: &LinkKsettingsSet) -> Result<()> {
+            self.1.lock().push(SetCall::Link(*ks));
+            Ok(())
+        }
+        fn set_wol(&self, wol: WolInfo) -> Result<()> {
+            self.0.lock().wake = wol.wolopts;
+            self.1.lock().push(SetCall::Wol(wol));
+            Ok(())
+        }
+        fn set_ringparam(&self, ring: RingParam) -> Result<()> {
+            self.1.lock().push(SetCall::Ring(ring));
+            Ok(())
+        }
+        fn set_pauseparam(&self, pause: Pause) -> Result<()> {
+            self.1.lock().push(SetCall::Pause(pause));
+            Ok(())
+        }
+        fn set_eee(&self, eee: KeeeSet) -> Result<()> {
+            self.1.lock().push(SetCall::Eee(eee));
+            Ok(())
+        }
+        fn set_rxfh(&self, r: &RxfhSet<'_>) -> Result<()> {
+            self.1.lock().push(SetCall::Rxfh(
+                r.indir.map(<[u32]>::to_vec),
+                r.key.map(<[u8]>::to_vec),
+                r.hfunc,
+                r.input_xfrm,
+            ));
+            Ok(())
+        }
+    }
+    /// Each set command reaches its own hook on every request (Linux
+    /// `ethtool_set_settings` / `_link_ksettings` / `_ringparam` /
+    /// `_pauseparam` / `_eee` / `_rxfh{,_indir}` call the driver op each
+    /// time), after the Linux core's checks; `ethtool_set_wol` and the
+    /// netlink `ethnl_set_*` skip a request that changes nothing.
+    fn smoke_ethtool_per_op_set_hooks_follow_linux_core() -> TestResult {
+        let name = Interface(crate::iface::register("per-op%d", [2, 9, 9, 9, 9, 5], send));
+        let m = Arc::new(PerOp(
+            IrqSafeSpinLock::new(defaults()),
+            IrqSafeSpinLock::new(Vec::new()),
+        ));
+        crate::iface::set_device_control(&name.0, m.clone());
+        let run = |b: &mut [u8]| crate::ethtool::execute(&name.0, b);
+        let take = || core::mem::take(&mut *m.1.lock());
+        // SSET (ethtool_cmd): 1000 Mb/s full, autoneg on, advertising
+        // 0x2f; called twice, the op runs twice.
+        let mut sset = alloc::vec![0u8; 44];
+        put(&mut sset, 0, 0x02);
+        put(&mut sset, 4, 0x2f);
+        put(&mut sset, 8, 0x2f);
+        sset[12..14].copy_from_slice(&1000u16.to_ne_bytes());
+        sset[14] = DUPLEX_FULL;
+        sset[18] = AUTONEG_ENABLE;
+        let want = LinkKsettingsSet {
+            speed: 1000,
+            duplex: DUPLEX_FULL,
+            autoneg: AUTONEG_ENABLE,
+            supported: 0x2f,
+            advertising: 0x2f,
+            legacy: true,
+            ..LinkKsettingsSet::default()
+        };
+        if run(&mut sset).is_err()
+            || run(&mut sset).is_err()
+            || take() != [SetCall::Link(want), SetCall::Link(want)]
+        {
+            return TestResult::Fail("SSET did not reach set_link_ksettings every time");
+        }
+        // convert_legacy_settings_to_link_ksettings: maxtxpkt is -EINVAL.
+        put(&mut sset, 20, 1);
+        if run(&mut sset) != Err(22) || !take().is_empty() {
+            return TestResult::Fail("SSET with maxtxpkt reached the driver");
+        }
+        // SLINKSETTINGS: 2 mask words, speed 2500, 2.5G advertised
+        // (bit 47); master_slave_cfg nonzero or a wrong word count is
+        // -EINVAL before the driver.
+        let mut slink = alloc::vec![0u8; 72];
+        put(&mut slink, 0, 0x4d);
+        put(&mut slink, 4, 2500);
+        slink[8] = DUPLEX_FULL;
+        slink[11] = AUTONEG_ENABLE;
+        slink[15] = 2;
+        put(&mut slink, 60, 1 << 15);
+        let want = LinkKsettingsSet {
+            speed: 2500,
+            duplex: DUPLEX_FULL,
+            autoneg: AUTONEG_ENABLE,
+            advertising: 1 << 47,
+            ..LinkKsettingsSet::default()
+        };
+        if run(&mut slink).is_err()
+            || run(&mut slink).is_err()
+            || take() != [SetCall::Link(want), SetCall::Link(want)]
+        {
+            return TestResult::Fail("SLINKSETTINGS did not reach set_link_ksettings");
+        }
+        slink[17] = 1;
+        let ms = run(&mut slink);
+        slink[17] = 0;
+        slink[15] = 1;
+        if ms != Err(22) || run(&mut slink[..48]) != Err(22) || !take().is_empty() {
+            return TestResult::Fail("SLINKSETTINGS core checks wrong");
+        }
+        // SWOL: WAKE_MAGIC (0x20) once; the same options again do not
+        // call the driver; WAKE_ARP (0x10) is outside igc's 0x2f.
+        let mut wol = alloc::vec![0u8; 20];
+        put(&mut wol, 0, 0x06);
+        put(&mut wol, 8, 0x20);
+        let first = run(&mut wol);
+        let repeat = run(&mut wol);
+        let calls = take();
+        if first.is_err()
+            || repeat.is_err()
+            || calls
+                != [SetCall::Wol(WolInfo {
+                    supported: 0x2f,
+                    wolopts: 0x20,
+                    sopass: [0; 6],
+                })]
+        {
+            return TestResult::Fail("SWOL did not skip unchanged options");
+        }
+        wol[12] = 7;
+        let sopass = run(&mut wol);
+        wol[12] = 0;
+        put(&mut wol, 8, 0x10);
+        if sopass.is_err() || run(&mut wol) != Err(22) || take().len() != 1 {
+            return TestResult::Fail("SWOL sopass / supported check wrong");
+        }
+        // SRINGPARAM: every request; above max (4096) or any mini count
+        // is -EINVAL first.
+        let mut ring = alloc::vec![0u8; 36];
+        put(&mut ring, 0, 0x11);
+        put(&mut ring, 20, 512);
+        put(&mut ring, 32, 1024);
+        let want = RingParam {
+            rx_pending: 512,
+            tx_pending: 1024,
+            ..RingParam::default()
+        };
+        if run(&mut ring).is_err()
+            || run(&mut ring).is_err()
+            || take() != [SetCall::Ring(want), SetCall::Ring(want)]
+        {
+            return TestResult::Fail("SRINGPARAM did not reach set_ringparam");
+        }
+        put(&mut ring, 24, 1);
+        let mini = run(&mut ring);
+        put(&mut ring, 24, 0);
+        put(&mut ring, 20, 4097);
+        if mini != Err(22) || run(&mut ring) != Err(22) || !take().is_empty() {
+            return TestResult::Fail("SRINGPARAM maxima not enforced by the core");
+        }
+        // SPAUSEPARAM / SEEE: no core check, the op runs every time.
+        let mut pause = alloc::vec![0u8; 16];
+        put(&mut pause, 0, 0x13);
+        put(&mut pause, 8, 1);
+        let mut eee = alloc::vec![0u8; 40];
+        put(&mut eee, 0, 0x45);
+        put(&mut eee, 8, 1 << 5);
+        put(&mut eee, 20, 1);
+        put(&mut eee, 28, 7);
+        let p = SetCall::Pause(Pause {
+            autoneg: false,
+            rx: true,
+            tx: false,
+        });
+        let e = SetCall::Eee(KeeeSet {
+            advertised: 1 << 5,
+            eee_enabled: true,
+            tx_lpi_enabled: false,
+            tx_lpi_timer: 7,
+        });
+        if run(&mut pause).is_err()
+            || run(&mut pause).is_err()
+            || run(&mut eee).is_err()
+            || run(&mut eee).is_err()
+            || take() != [p.clone(), p, e.clone(), e]
+        {
+            return TestResult::Fail("SPAUSEPARAM / SEEE did not reach their ops");
+        }
+        // SRXFHINDIR size 0: ethtool_rxfh_indir_default (i % 2 rings);
+        // a queue past the rings or a short table is -EINVAL.
+        let mut indir = alloc::vec![0u8; 8];
+        put(&mut indir, 0, 0x39);
+        let default: Vec<u32> = (0..128).map(|i| i % 2).collect();
+        if run(&mut indir).is_err()
+            || take() != [SetCall::Rxfh(Some(default.clone()), None, 0, 0xff)]
+        {
+            return TestResult::Fail("SRXFHINDIR size 0 did not install the default table");
+        }
+        let mut indir = alloc::vec![0u8; 8 + 128 * 4];
+        put(&mut indir, 0, 0x39);
+        put(&mut indir, 4, 128);
+        put(&mut indir, 8 + 5 * 4, 2);
+        let mut short = alloc::vec![0u8; 8 + 64 * 4];
+        put(&mut short, 0, 0x39);
+        put(&mut short, 4, 64);
+        if run(&mut indir) != Err(22) || run(&mut short) != Err(22) || !take().is_empty() {
+            return TestResult::Fail("SRXFHINDIR ring / size checks wrong");
+        }
+        // SRSSH: key only (indir NO_CHANGE), then hfunc TOP with
+        // indir_size 0 (default table).
+        let rssh = |n: u32, k: u32, hfunc: u8, xfrm: u8| {
+            let entries = if n == u32::MAX { 0 } else { n as usize };
+            let mut b = alloc::vec![0u8; 24 + entries * 4 + k as usize];
+            put(&mut b, 0, 0x47);
+            put(&mut b, 8, n);
+            put(&mut b, 12, k);
+            b[16] = hfunc;
+            b[17] = xfrm;
+            for i in 0..k as usize {
+                b[24 + entries * 4 + i] = i as u8;
+            }
+            b
+        };
+        let key: Vec<u8> = (0..40).collect();
+        if run(&mut rssh(u32::MAX, 40, 0, 0xff)).is_err()
+            || run(&mut rssh(0, 0, 1, 0xff)).is_err()
+            || take()
+                != [
+                    SetCall::Rxfh(None, Some(key), 0, 0xff),
+                    SetCall::Rxfh(Some(default), None, 1, 0xff),
+                ]
+        {
+            return TestResult::Fail("SRSSH did not reach set_rxfh");
+        }
+        let mut rsvd = rssh(u32::MAX, 40, 0, 0xff);
+        rsvd[18] = 1;
+        let mut ctx = rssh(u32::MAX, 40, 0, 0xff);
+        put(&mut ctx, 4, 1);
+        if run(&mut rsvd) != Err(22)
+            || run(&mut ctx) != Err(95)
+            || run(&mut rssh(u32::MAX, 40, 0, 3)) != Err(22)
+            || run(&mut rssh(u32::MAX, 40, 0, 1)) != Err(95)
+            || run(&mut rssh(u32::MAX, 0, 0, 0xff)) != Err(22)
+            || run(&mut rssh(64, 0, 0, 0xff)) != Err(22)
+            || !take().is_empty()
+        {
+            return TestResult::Fail("SRSSH core checks wrong");
+        }
+        // Netlink RINGS_SET / PAUSE_SET: nothing changed, no driver call
+        // (`!mod`); a changed RX count reaches set_ringparam.
+        let req = eth_request(&name.0);
+        let mut same = req.clone();
+        nla(&mut same, 6, &256u32.to_ne_bytes());
+        let mut more = req.clone();
+        nla(&mut more, 6, &1024u32.to_ne_bytes());
+        let mut pause_same = req.clone();
+        nla(&mut pause_same, 3, &[0]);
+        let nl =
+            |cmd: u8, r: &[u8]| crate::ethtool::handle_genl(cmd, r, false, eth_context(true, 0));
+        if nl(16, &same).is_err() || nl(22, &pause_same).is_err() || !take().is_empty() {
+            return TestResult::Fail("unchanged netlink set reached the driver");
+        }
+        if nl(16, &more).is_err()
+            || take()
+                != [SetCall::Ring(RingParam {
+                    rx_pending: 1024,
+                    tx_pending: 256,
+                    ..RingParam::default()
+                })]
+        {
+            return TestResult::Fail("netlink RINGS_SET did not reach set_ringparam");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/ethtool",
+        smoke_ethtool_per_op_set_hooks_follow_linux_core
+    );
 }

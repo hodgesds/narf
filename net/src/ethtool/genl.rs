@@ -577,6 +577,7 @@ fn one(
         let mut b = wire(name, cmd)?;
         reply = response;
         if set {
+            let current = b.clone();
             for &(kind, offset, width) in fields {
                 if let Some(p) = attrs[kind as usize] {
                     if p.len() != width {
@@ -593,8 +594,13 @@ fn one(
                     put(&mut b, offset, v);
                 }
             }
-            put(&mut b, 0, cmd + 1);
-            execute(name, &mut b)?;
+            // Linux `ethnl_set_rings` / `_channels` / `_pause` / `_eee`:
+            // a request that changes nothing (`!mod`) returns 0 without
+            // reaching the driver.
+            if b != current {
+                put(&mut b, 0, cmd + 1);
+                execute(name, &mut b)?;
+            }
         } else {
             for &(kind, offset, width) in fields {
                 let v = get(&b, offset).to_ne_bytes();
@@ -628,6 +634,7 @@ fn one(
             4 | 5 => {
                 let mut b = wire(name, 0x4c)?;
                 if set {
+                    let current = b.clone();
                     if let Some(p) = attrs[2] {
                         if p.len() != 1 || p[0] > 1 {
                             return Err(22);
@@ -650,8 +657,12 @@ fn one(
                         put(&mut b, 56, v as u32);
                         put(&mut b, 60, (v >> 32) as u32);
                     }
-                    put(&mut b, 0, 0x4d);
-                    execute(name, &mut b)?;
+                    // Linux `ethnl_set_linkmodes`: nothing changed
+                    // (`!mod`), no `set_link_ksettings`.
+                    if b != current {
+                        put(&mut b, 0, 0x4d);
+                        execute(name, &mut b)?;
+                    }
                 } else {
                     push_nla(&mut out, 2, &[b[11]]);
                     push_nla(&mut out, 5, &b[4..8]);
