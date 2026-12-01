@@ -582,3 +582,74 @@ kernel_test_in!(
     "modules/kabi",
     smoke_kabi_data_native_xdp_runs_on_module_memory
 );
+
+// ── link-time gating ────────────────────────────────────────────────
+
+/// The datapath exports resolve only for a module that declared their cap:
+/// `NetIface` for the netdev ones, `DmaBuffer` for the TX pools (which
+/// allocate DMA memory).
+fn smoke_kabi_data_exports_are_cap_gated() -> TestResult {
+    use narf_capabilities::CapKind;
+    crate::kabi::register_all();
+    let manifest = |kind: Option<CapKind>| {
+        let mut m = crate::manifest::Manifest::default();
+        if let Some(kind) = kind {
+            m.required_caps.push(crate::manifest::RequiredCap {
+                kind,
+                right: <narf_capabilities::Write as narf_capabilities::Rights>::BITS,
+            });
+        }
+        m
+    };
+    let (denied, net, dma) = (
+        manifest(None),
+        manifest(Some(CapKind::NetIface)),
+        manifest(Some(CapKind::DmaBuffer)),
+    );
+    let gated = |name: &str, kind: CapKind, allowed: &crate::manifest::Manifest| {
+        matches!(
+            crate::symbols::resolve(name, None, &denied),
+            Err(crate::symbols::ResolveError::CapMissing(k)) if k == kind
+        ) && crate::symbols::resolve(name, None, allowed).is_ok()
+    };
+    let netdev = [
+        "narf_netif_set_tx_frame_callback",
+        "narf_netif_set_tx_backpressure",
+        "narf_netif_set_tx_pools",
+        "narf_txq_create",
+        "narf_txq_op",
+        "narf_txq_release",
+        "narf_txf_free",
+        "narf_txf_recycle",
+        "narf_tx_tstamp_op",
+        "narf_netif_tx_tstamp_complete",
+        "narf_netif_publish_rings",
+        "narf_netif_set_queue_info",
+        "narf_netif_set_rss",
+        "narf_netif_set_queue_affinity",
+        "narf_netif_ring_attach_state",
+        "narf_netif_ring_rx",
+        "narf_netif_set_xdp",
+        "narf_xdp_prog_release",
+        "narf_xdp_run",
+        "narf_xdp_take_broadcast",
+        "narf_xdp_redirect",
+        "narf_xdp_flush",
+        "narf_xdp_target_release",
+    ];
+    let pools = [
+        "narf_txpool_create",
+        "narf_txpool_op",
+        "narf_txpool_release",
+    ];
+    let mut results: Vec<bool> = netdev
+        .iter()
+        .map(|n| gated(n, CapKind::NetIface, &net))
+        .collect();
+    results.extend(pools.iter().map(|n| gated(n, CapKind::DmaBuffer, &dma)));
+    if fail_at("caps", &results).is_some() {
+        return TestResult::Fail("a datapath export resolved without its cap declaration");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/kabi", smoke_kabi_data_exports_are_cap_gated);
