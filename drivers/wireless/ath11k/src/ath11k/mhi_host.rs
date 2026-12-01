@@ -1679,10 +1679,11 @@ impl<B: MhiBus> MhiController<B> {
             // SYS_ERR MSI. Firmware enters RDDM shortly afterwards and the
             // EE_RDDM notification owns the one dump-and-reset sequence.
             mlog!(self, "mhi: SYS_ERR waiting for RDDM (EE {})", ee.name());
-            // Before mission mode the PM state SYS_ERR_DETECT is what ends
-            // `mhi_sync_power_up`'s wait (MHI_PM_IN_ERROR_STATE): bring-up
-            // fails now rather than at the ready timeout. Record why, without
-            // the SYS_ERROR callback Linux skips here.
+            // SYS_ERR_DETECT does not end `mhi_sync_power_up`'s wait
+            // (`MHI_PM_FATAL_ERROR` is FW_DL_ERR or >= SYS_ERR_FAIL,
+            // internal.h:173): before mission mode bring-up still runs to its
+            // timeout. Record why it will fail, without the SYS_ERROR
+            // callback Linux skips here.
             if self.in_sync_power_up {
                 self.fail(MhiError::new(step::SYS_ERR, (ee.0 << 8) | 0xff, errno::EIO));
             }
@@ -2610,9 +2611,11 @@ impl<B: MhiBus> MhiController<B> {
         }
     }
 
-    /// `mhi_sync_power_up`: power up and wait for mission mode (or a
-    /// fatal error). A SYS_ERR ends the wait too (bring-up does not run
-    /// Linux's recovery path).
+    /// `mhi_sync_power_up` (pm.c:1277-1297): power up and wait for mission
+    /// mode or a fatal error (`MHI_PM_FATAL_ERROR`). Any end other than
+    /// mission mode is `-ETIMEDOUT`, as Linux returns; the step and detail
+    /// are the first failure's (kept with its own errno in
+    /// [`Self::failure`]), else `POWER_UP_TIMEOUT`.
     pub async fn sync_power_up(&mut self) -> Result<(), MhiError> {
         self.in_sync_power_up = true;
         let r = self.sync_power_up_inner().await;
@@ -2637,11 +2640,6 @@ impl<B: MhiBus> MhiController<B> {
             if self.ee.in_mission_mode() || pm::fatal_error(self.pm_state) {
                 break;
             }
-            if let Some(f) = self.failure {
-                if f.step == step::SYS_ERR {
-                    break;
-                }
-            }
             // The deadline only covers waiting for the device: each
             // transition bounds its own waits by timeout_ms, like the
             // Linux worker running alongside `wait_event_timeout`.
@@ -2653,11 +2651,17 @@ impl<B: MhiBus> MhiController<B> {
         if self.ee.in_mission_mode() && self.failure.is_none() {
             return Ok(());
         }
-        let e = self.failure.unwrap_or(MhiError::new(
+        let mut e = self.failure.unwrap_or(MhiError::new(
             step::POWER_UP_TIMEOUT,
             (self.ee.0 << 16) | (self.pm_state & 0xffff),
             errno::ETIMEDOUT,
         ));
+        // "ret = (MHI_IN_MISSION_MODE(mhi_cntrl->ee)) ? 0 : -ETIMEDOUT"
+        // (pm.c:1291). A failure after mission mode (NARF-stricter: the
+        // M0 vote of the mission-mode transition) keeps its own errno.
+        if !self.ee.in_mission_mode() {
+            e.errno = errno::ETIMEDOUT;
+        }
         mlog!(
             self,
             "mhi: power up failed: step {} detail {:#x} (EE {}, PM {}, MHISTATUS {:#x})",

@@ -2557,7 +2557,10 @@ After collection, the snapshot moves from the MHI controller to the physical
 radio's `Shared::take_firmware_crash_dump()` retrieval slot, so reset cannot
 invalidate a diagnostic consumer's owned payload.
 A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
-  ignores an unregistered device).
+  ignores an unregistered device) — after `mhi_sync_power_up`'s full
+  timeout, as Linux (SYS_ERR_DETECT is not `MHI_PM_FATAL_ERROR`), and like
+  every non-mission-mode end of it with `-ETIMEDOUT` (the first failure's
+  step and errno stay in `MhiController::failure`).
 - Core after bring-up: `ATH11K_FLAG_*` crypto / raw mode are not modelled (HW
   crypto, native-wifi encap / decap as in the INIT resource config).
 - Recovery deviations from Linux (deliberate): `reset_count` /

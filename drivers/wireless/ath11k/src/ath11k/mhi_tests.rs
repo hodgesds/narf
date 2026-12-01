@@ -1723,9 +1723,15 @@ fn smoke_mhi_bhi_error_dumps_registers() -> TestResult {
         ..Behaviour::default()
     };
     let (h, r) = boot(beh, firmware(FW_LEN, false));
+    // mhi_fw_load_bhi's -EIO stays in `failure`; mhi_sync_power_up itself
+    // returns -ETIMEDOUT for every non-mission-mode end (pm.c:1291).
     check!(
-        r == Err(MhiError::new(step::BHI_ERROR, 0xdead, errno::EIO)),
-        "BHI error must report BHI_ERRCODE with -EIO"
+        r == Err(MhiError::new(step::BHI_ERROR, 0xdead, errno::ETIMEDOUT)),
+        "BHI error must report BHI_ERRCODE; sync power-up fails -ETIMEDOUT"
+    );
+    check!(
+        h.failure == Some(MhiError::new(step::BHI_ERROR, 0xdead, errno::EIO)),
+        "the BHI failure itself is -EIO"
     );
     check!(
         h.pm_state == pm::FW_DL_ERR,
@@ -1794,8 +1800,12 @@ fn smoke_mhi_bhie_error() -> TestResult {
     let (h, r) = boot(beh, firmware(FW_LEN, false));
     let raw = (BHIE_TXVECSTATUS_STATUS_ERROR << 30) | BHIE_SEQ;
     check!(
-        r == Err(MhiError::new(step::BHIE_ERROR, raw, errno::EIO)),
-        "BHIe error must report TXVECSTATUS with -EIO"
+        r == Err(MhiError::new(step::BHIE_ERROR, raw, errno::ETIMEDOUT)),
+        "BHIe error must report TXVECSTATUS; sync power-up fails -ETIMEDOUT"
+    );
+    check!(
+        h.failure == Some(MhiError::new(step::BHIE_ERROR, raw, errno::EIO)),
+        "the BHIe failure itself is -EIO"
     );
     check!(h.pm_state == pm::FW_DL_ERR, "FW_DL_ERR after BHIe failure");
     check!(h.ee == MhiEe::SBL, "stuck in SBL");
@@ -1826,9 +1836,22 @@ fn smoke_mhi_sys_err_event_stops_boot() -> TestResult {
         !h.bus.d.borrow().notes.contains(&MhiNotify::SysError),
         "RDDM-capable controller skips MHI_CB_SYS_ERROR"
     );
+    // SYS_ERR_DETECT is not MHI_PM_FATAL_ERROR (internal.h:173):
+    // mhi_sync_power_up keeps waiting for mission mode until its timeout
+    // (pm.c:1287-1290), then returns -ETIMEDOUT.
     check!(
-        h.bus.now_ms() < 1000,
-        "SYS_ERR ends the wait without a timeout"
+        h.bus.now_ms() >= u64::from(ATH11K_MHI_TIMEOUT_DEFAULT_MS),
+        "SYS_ERR before mission mode waits out the power-up timeout"
+    );
+    check!(
+        matches!(
+            r,
+            Err(MhiError {
+                errno: errno::ETIMEDOUT,
+                ..
+            })
+        ),
+        "sync power-up ends -ETIMEDOUT"
     );
     // MHISTATUS-detected SYS_ERR (intvec path) during SBL bring-up.
     let beh = Behaviour {
@@ -1956,9 +1979,9 @@ fn smoke_mhi_mission_mode_bad_ee() -> TestResult {
         r == Err(MhiError::new(
             step::MISSION_BAD_EE,
             MhiEe::SBL.0,
-            errno::EIO
+            errno::ETIMEDOUT
         )),
-        "mission mode transition must re-read the EE"
+        "mission mode transition must re-read the EE (-ETIMEDOUT, pm.c:1291)"
     );
     check!(
         h.pm_state == pm::LD_ERR_FATAL_DETECT,
@@ -1973,8 +1996,8 @@ fn smoke_mhi_no_firmware() -> TestResult {
     check!(h.prepare_for_power_up().is_ok(), "prepare");
     let r = run(h.sync_power_up());
     check!(
-        r == Err(MhiError::new(step::NO_FIRMWARE_IMAGE, 0, errno::EIO)),
-        "PBL with no image must fail"
+        r == Err(MhiError::new(step::NO_FIRMWARE_IMAGE, 0, errno::ETIMEDOUT)),
+        "PBL with no image must fail (-ETIMEDOUT, pm.c:1291)"
     );
     check!(h.pm_state == pm::FW_DL_ERR, "FW_DL_ERR without an image");
     TestResult::Pass
