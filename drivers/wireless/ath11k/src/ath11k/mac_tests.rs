@@ -361,6 +361,8 @@ const GTK_IDX: u8 = 1;
 pub(super) struct Ap {
     /// The PMK (`None` = [`PMK`]; SAE sets it).
     pub(super) pmk: Option<[u8; 32]>,
+    /// The PMKID of the last completed SAE (`sae->pmkid`).
+    pub(super) pmkid: Option<[u8; 16]>,
     /// The AKM the station chose (from its M2 RSNE).
     pub(super) km: Option<eapol::KeyMgmt>,
     /// The ANonce of the handshake in progress (`None` = [`ANONCE`]).
@@ -696,6 +698,7 @@ impl World {
                     confirm[5] ^= 1;
                 }
                 self.ap.pmk = ap.pmk().copied();
+                self.ap.pmkid = ap.pmkid().copied();
                 reply(self, 2, 0, &confirm);
             }
             _ => {}

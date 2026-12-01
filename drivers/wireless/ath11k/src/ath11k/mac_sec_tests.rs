@@ -1098,3 +1098,152 @@ fn smoke_ath11k_sec_sae_ext_key() -> TestResult {
     })
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_sec_sae_ext_key);
+
+/// SEC-4, PMKSA caching for the in-kernel SAE SME (wpa_supplicant
+/// `pmksa_cache` + `sme_send_authentication`): after a full SAE join the
+/// PMKSA is cached; the next join to the same AP and network uses Open
+/// System authentication, names the PMKID in its RSNE (Association
+/// Request and M2) and runs the 4-way with the cached PMK. A changed
+/// password does not match the entry (full SAE). An AP that rejects the
+/// cached association (WLAN_STATUS_INVALID_PMKID) makes the join drop the
+/// entry and fall back to full SAE at once (`sme_event_assoc_reject`); the
+/// PMKSA of that SAE stays (wpa_supplicant adds it when SAE completes,
+/// before the association) and serves the next join.
+fn smoke_ath11k_sec_sae_pmksa_caching() -> TestResult {
+    run(|| {
+        let pw = b"wpa3-pmksa".to_vec();
+        let rsnxe = [0xF4, 0x01, 0x20];
+        let ap_rsne = rsne(4, &[4], &[8], 0x00CC);
+        let mut sec_ies = ap_rsne.clone();
+        sec_ies.extend_from_slice(&rsnxe);
+        // Our RSNE: AKM 8, MFPC | MFPR | 16 PTKSA, then `pmkid` (count 1 +
+        // PMKID) or count 0, BIP-CMAC-128; then our RSNXE.
+        let ours = |pmkid: Option<[u8; 16]>| {
+            let mut e = rsne(4, &[4], &[8], 0x00CC);
+            match pmkid {
+                Some(id) => {
+                    e.extend_from_slice(&[0x01, 0x00]);
+                    e.extend_from_slice(&id);
+                    e[1] += 18;
+                }
+                None => {
+                    e.extend_from_slice(&[0x00, 0x00]);
+                    e[1] += 2;
+                }
+            }
+            e.extend_from_slice(&[0x00, 0x0F, 0xAC, 0x06]);
+            e[1] += 4;
+            e.extend_from_slice(&rsnxe);
+            e
+        };
+        let reg = us_reg(false);
+        let cfg = FwCfg {
+            beacons: vec![(6, 50, beacon_sec(&BSSID, SSID, 6, Some(&sec_ies)))],
+            eapol: true,
+            ap_sec_ies: Some(sec_ies.clone()),
+            sta_ies: Some(ours(None)),
+            sae: Some(SaeAp {
+                password: pw.clone(),
+                h2e: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (mut m, w) = started_mac(default_caps(), Some(&reg), cfg);
+        block(m.hw_scan(&[], &[2412, 2437], None, false)).unwrap();
+        let req = |pw: &[u8]| AssociateRequest {
+            security: SecurityConfig::Wpa3 {
+                password: pw.to_vec(),
+            },
+            ..wpa2_req()
+        };
+        let sae_frames = |w: &Shared| w.lock().ap.sae_rx.len();
+        let open_auths = |w: &Shared| {
+            w.lock()
+                .mgmt
+                .iter()
+                .filter(|f| f[0] == frame::stype::AUTH as u8 && f[24] == 0)
+                .count()
+        };
+        // 1. Full SAE; the PMKSA is cached.
+        ensure!(block(m.connect(&req(&pw))).is_ok(), "first SAE join");
+        let pmkid = w.lock().ap.pmkid.ok_or("AP PMKID")?;
+        ensure!(
+            sae_frames(&w) == 2 && open_auths(&w) == 0,
+            "Commit + Confirm"
+        );
+        ensure!(w.lock().ap.m4_ok, "4-way with the SAE PMK");
+        block(m.disassociate()).map_err(|_| "disassociate")?;
+        // 2. PMKSA caching: Open System, the PMKID in the RSNE.
+        w.lock().mgmt.clear();
+        w.lock().ap.m4_ok = false;
+        set_cfg(&w, |c| c.sta_ies = Some(ours(Some(pmkid))));
+        ensure!(block(m.connect(&req(&pw))).is_ok(), "cached join");
+        ensure!(
+            sae_frames(&w) == 2 && open_auths(&w) == 1,
+            "no SAE frames, one Open System authentication"
+        );
+        let mut want = ours(Some(pmkid));
+        want.truncate(want.len() - rsnxe.len());
+        ensure!(
+            assoc_elem(&w, 48) == Some(want[2..].to_vec()),
+            "PMKID in the Association Request RSNE"
+        );
+        let g = w.lock();
+        ensure!(
+            g.ap.m2_rsn_ok && g.ap.m2_mic_ok && g.ap.m4_ok,
+            "M2 names the PMKID; 4-way with the cached PMK"
+        );
+        drop(g);
+        block(m.disassociate()).map_err(|_| "disassociate")?;
+        // 3. Another password: no match, full SAE (the AP then has this
+        // password too).
+        w.lock().mgmt.clear();
+        set_cfg(&w, |c| {
+            c.sta_ies = Some(ours(None));
+            c.sae.as_mut().unwrap().password = b"another-pw".to_vec();
+        });
+        ensure!(
+            block(m.connect(&req(b"another-pw"))).is_ok(),
+            "new password"
+        );
+        ensure!(sae_frames(&w) == 4 && open_auths(&w) == 0, "full SAE again");
+        block(m.disassociate()).map_err(|_| "disassociate")?;
+        // 4. The AP rejects the cached association (status 53): the entry
+        // goes and the join falls back to SAE, whose association is then
+        // accepted.
+        w.lock().mgmt.clear();
+        let pmkid2 = w.lock().ap.pmkid.ok_or("second PMKID")?;
+        set_cfg(&w, |c| {
+            c.assoc_status = Some(53);
+            c.sta_ies = Some(ours(Some(pmkid2)));
+        });
+        // The fake AP answers every association with `assoc_status`; flip
+        // it to success once the cached attempt has been rejected.
+        let (r, _, _) = latched(|| block(m.connect(&req(b"another-pw"))));
+        ensure!(r.is_err(), "both attempts rejected by the 53-AP");
+        ensure!(
+            open_auths(&w) == 1 && sae_frames(&w) == 6,
+            "Open System + rejected association, then full SAE"
+        );
+        let pmkid3 = w.lock().ap.pmkid.ok_or("fallback PMKID")?;
+        set_cfg(&w, |c| {
+            c.assoc_status = Some(0);
+            c.sta_ies = Some(ours(Some(pmkid3)));
+        });
+        w.lock().mgmt.clear();
+        ensure!(
+            block(m.connect(&req(b"another-pw"))).is_ok(),
+            "the fallback SAE's PMKSA serves the next join"
+        );
+        ensure!(
+            sae_frames(&w) == 6 && open_auths(&w) == 1 && w.lock().ap.m2_rsn_ok,
+            "Open System with the new PMKID"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_sec_sae_pmksa_caching
+);

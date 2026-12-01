@@ -1227,6 +1227,17 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   PTK, GTK (WMI) and IGTK (software). `sta->mfp` → `WMI_PEER_PMF` in
   PEER_ASSOC (`ath11k_peer_assoc_h_crypto`; the vdev-start PMF flag stays
   clear, as ath11k leaves `arg.pmf_enabled` unset for a STA).
+- SAE PMKSA caching (`sec::PmksaCache`, wpa_supplicant `pmksa_cache` +
+  `sme_send_authentication`): a completed SAE adds a PMKSA (AP, SSID,
+  SHA-256 of the password, AKM, PMK, PMKID; 43200 s
+  `dot11RSNAConfigPMKLifetime`, 32 entries, replaced per AP and network).
+  A later join with a matching, unexpired entry authenticates with Open
+  System, names the PMKID in our RSNE (Association Request and M2) and
+  runs the 4-way with the cached PMK. A rejected association drops the
+  entry and the join falls back to full SAE once (`sme_event_assoc_reject`
+  "PMKSA caching attempt rejected"); a failed 4-way drops it too
+  (`wpa_sm_aborted_cached`). PSK has no PMKSA cache (wpa_supplicant adds
+  none for a passphrase PMK).
 - WPA3-SAE (`mac/sae.rs`, wpa_supplicant `sme_send_authentication` /
   `sme_sae_auth` over mac80211 `ieee80211_auth` / `ieee80211_rx_mgmt_auth`):
   `SecurityConfig::Wpa3 { password }` to an AP with AKM 8 (WPA3-only or

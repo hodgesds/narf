@@ -1672,6 +1672,11 @@ pub struct Mac<P: WmiPort, D: DataPort> {
     /// (`last_michael_mic_error`, `countermeasures`), kept across
     /// associations.
     tkip_cm: sec::TkipCountermeasures,
+    /// The in-kernel SAE SME's PMKSA cache (wpa_supplicant `pmksa_cache`).
+    pmksa: sec::PmksaCache,
+    /// A PMKSA-caching association was rejected: `connect` falls back to
+    /// full SAE once (wpa_supplicant `sme_event_assoc_reject`).
+    pmksa_fallback: bool,
     /// 802.11w host state (software BIP keys, management PNs, SA Query).
     mfp: MfpState,
     /// Our HE capabilities per band (`ar->mac.iftype[band][STATION]`):
@@ -1950,6 +1955,8 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             disconnect: None,
             sup: None,
             tkip_cm: sec::TkipCountermeasures::default(),
+            pmksa: sec::PmksaCache::default(),
+            pmksa_fallback: false,
             mfp: MfpState::default(),
             own_he,
             own_he_6ghz,
@@ -10358,8 +10365,17 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             // nothing interferes with connection".
             self.scan_abort().await;
         }
-        let r = self
-            .join(&bss, &ies, &req.ssid, rsn, external, &req.ie, prev_bssid)
+        self.pmksa_fallback = false;
+        let mut r = self
+            .join(
+                &bss,
+                &ies,
+                &req.ssid,
+                rsn.clone(),
+                external,
+                &req.ie,
+                prev_bssid,
+            )
             .await;
         if r.is_err() {
             let (assoc, reason) = self
@@ -10367,6 +10383,21 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 .as_ref()
                 .map_or((false, 0), |l| (l.assoc, l.deauth_reason));
             self.teardown(assoc, reason).await;
+            if core::mem::take(&mut self.pmksa_fallback) {
+                // sme_event_assoc_reject: "PMKSA caching attempt rejected -
+                // drop PMKSA cache entry and fall back to SAE
+                // authentication" → wpa_supplicant_connect again.
+                r = self
+                    .join(&bss, &ies, &req.ssid, rsn, external, &req.ie, prev_bssid)
+                    .await;
+                if r.is_err() {
+                    let (assoc, reason) = self
+                        .link
+                        .as_ref()
+                        .map_or((false, 0), |l| (l.assoc, l.deauth_reason));
+                    self.teardown(assoc, reason).await;
+                }
+            }
         }
         r
     }
@@ -10385,11 +10416,30 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.prep_connection(bss, ies, rsn.as_ref().map(|(p, _)| p.clone()), external)
             .await?;
         // ── ieee80211_mgd_auth ──
-        // Open System, or SAE whose PMK feeds the 4-way handshake.
+        // Open System, or SAE whose PMK feeds the 4-way handshake, or —
+        // with a cached SAE PMKSA for this AP and network
+        // (sme_send_authentication "SAE: Use PMKSA caching") — Open System
+        // with the PMKID in our RSNE.
+        let mut rsn = rsn;
         let mut pmk = None;
-        match rsn.as_ref() {
+        let mut pmksa_used = false;
+        let bss_ssid = bss.ssid();
+        match rsn.as_mut() {
             Some((plan, Credential::Sae(pw))) => {
-                pmk = Some(self.sae_authenticate(bss, plan, pw).await?);
+                let now = self.wmi.now_ms();
+                if let Some((cached, pmkid)) =
+                    self.pmksa.get(bss.bssid, &bss_ssid, plan.key_mgmt, pw, now)
+                {
+                    plan.pmkid = Some(pmkid);
+                    if let Some(p) = self.link.as_mut().and_then(|l| l.rsn.as_mut()) {
+                        p.pmkid = Some(pmkid);
+                    }
+                    self.authenticate(bss.bssid).await?;
+                    pmk = Some(cached);
+                    pmksa_used = true;
+                } else {
+                    pmk = Some(self.sae_authenticate(bss, plan, pw).await?);
+                }
             }
             Some((_, Credential::Pmk(p))) => {
                 pmk = Some(*p);
@@ -10400,9 +10450,19 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         self.link.as_mut().unwrap().authenticated = true;
         // ── ieee80211_mgd_assoc ──
         let plan = rsn.as_ref().map(|(p, _)| p.clone());
-        let resp = self
+        let resp = match self
             .associate_frames_with_prev(bss, ies, ssid, plan.as_ref(), user_ies, prev_bssid)
-            .await?;
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                if pmksa_used && e.step == step::ASSOC_REJECTED {
+                    self.pmksa.remove(bss.bssid, &bss_ssid);
+                    self.pmksa_fallback = true;
+                }
+                return Err(e);
+            }
+        };
         if rsn.is_none() && external.is_none_or(|e| !e.control_port.enabled) {
             // !IEEE80211_STA_CONTROL_PORT: ieee80211_assoc_success moves the
             // AP to AUTHORIZED before BSS_CHANGED_ASSOC (ath11k only sets
@@ -10424,7 +10484,14 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         }
         // ── wpa_supplicant ──
         if let (Some((plan, _)), Some(pmk)) = (rsn, pmk) {
-            self.rsna_4way(bss, &plan, &pmk).await?;
+            if let Err(e) = self.rsna_4way(bss, &plan, &pmk).await {
+                // wpa_sm_aborted_cached: this PMKSA did not work; the next
+                // join runs full SAE.
+                if pmksa_used {
+                    self.pmksa.remove(bss.bssid, &bss_ssid);
+                }
+                return Err(e);
+            }
         }
         self.authorize().await?;
         self.setup_ps().await;

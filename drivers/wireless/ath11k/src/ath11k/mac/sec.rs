@@ -126,6 +126,119 @@ pub struct RsnPlan {
     pub ap_wpa_ie: Option<Vec<u8>>,
     /// SAE: the AP's RSNXE advertises SAE H2E (`use_pt`).
     pub sae_h2e: bool,
+    /// The cached PMKSA's PMKID this association names in our RSNE
+    /// (`pmksa_cache_set_current` → `wpa_gen_wpa_ie_rsn` with the PMKID):
+    /// set by the SME for an SAE PMKSA-caching attempt.
+    pub pmkid: Option<[u8; 16]>,
+}
+
+/// wpa_supplicant `dot11RSNAConfigPMKLifetime` default (43200 s).
+pub const PMKSA_LIFETIME_MS: u64 = 43_200 * 1000;
+/// `pmksa_cache_max_entries` default.
+const PMKSA_MAX_ENTRIES: usize = 32;
+
+/// One PMKSA (`struct rsn_pmksa_cache_entry`): the AP (`aa`), the network
+/// it belongs to (SSID + the credential's SHA-256: wpa_supplicant ties an
+/// entry to its network block and flushes it when the password changes),
+/// the AKM, the PMK and PMKID, and its expiry.
+#[derive(Clone)]
+struct PmksaEntry {
+    aa: [u8; 6],
+    ssid: Vec<u8>,
+    akm: KeyMgmt,
+    cred: [u8; 32],
+    pmk: Zeroizing<[u8; 32]>,
+    pmkid: [u8; 16],
+    expires_ms: u64,
+}
+
+/// wpa_supplicant's PMKSA cache (`rsn_supp/pmksa_cache.c`) for the
+/// in-kernel SAE SME. PSK has none: wpa_supplicant adds PMKSAs only for
+/// EAP / SAE / OWE / FILS / DPP, a PSK PMK is the passphrase's.
+#[derive(Clone, Default)]
+pub struct PmksaCache {
+    entries: Vec<PmksaEntry>,
+}
+
+/// Redacted: the PMKs.
+impl core::fmt::Debug for PmksaCache {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PmksaCache")
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
+impl PmksaCache {
+    fn cred(password: &[u8]) -> [u8; 32] {
+        let mut h = narf_crypto::sha256::Sha256::new();
+        h.update(password);
+        h.finalize()
+    }
+
+    /// `pmksa_cache_add`: replaces the entry for the same AP and network,
+    /// drops the oldest beyond `pmksa_cache_max_entries`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add(
+        &mut self,
+        aa: [u8; 6],
+        ssid: &[u8],
+        akm: KeyMgmt,
+        password: &[u8],
+        pmk: &[u8; 32],
+        pmkid: [u8; 16],
+        now_ms: u64,
+    ) {
+        self.remove(aa, ssid);
+        if self.entries.len() >= PMKSA_MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push(PmksaEntry {
+            aa,
+            ssid: ssid.to_vec(),
+            akm,
+            cred: Self::cred(password),
+            pmk: Zeroizing::new(*pmk),
+            pmkid,
+            expires_ms: now_ms.saturating_add(PMKSA_LIFETIME_MS),
+        });
+    }
+
+    /// `pmksa_cache_get` for this AP, network, AKM and credential, not
+    /// expired: `(PMK, PMKID)`.
+    pub fn get(
+        &self,
+        aa: [u8; 6],
+        ssid: &[u8],
+        akm: KeyMgmt,
+        password: &[u8],
+        now_ms: u64,
+    ) -> Option<([u8; 32], [u8; 16])> {
+        let cred = Self::cred(password);
+        self.entries
+            .iter()
+            .find(|e| {
+                e.aa == aa
+                    && e.ssid == ssid
+                    && e.akm == akm
+                    && e.cred == cred
+                    && now_ms < e.expires_ms
+            })
+            .map(|e| (*e.pmk, e.pmkid))
+    }
+
+    /// `pmksa_cache_flush` for one AP of a network.
+    pub fn remove(&mut self, aa: [u8; 6], ssid: &[u8]) {
+        self.entries.retain(|e| !(e.aa == aa && e.ssid == ssid));
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 /// The credential that goes with an [`RsnPlan`].
@@ -316,6 +429,7 @@ fn select_rsn_proto(
         ap_rsnxe,
         ap_wpa_ie: None,
         sae_h2e,
+        pmkid: None,
     })
 }
 
@@ -343,6 +457,7 @@ fn select_wpa1(ies: &ParsedIes, wpa: &[u8]) -> Option<RsnPlan> {
         ap_rsnxe: None,
         ap_wpa_ie: None,
         sae_h2e: false,
+        pmkid: None,
     })
 }
 
@@ -350,8 +465,8 @@ fn select_wpa1(ies: &ParsedIes, wpa: &[u8]) -> Option<RsnPlan> {
 /// cipher, the chosen pairwise cipher, the AKM, `rsn_supp_capab` (16 PTKSA replay
 /// counters with WMM — wpa_supplicant claims WMM for any HT/VHT/HE
 /// association or a WMM AP —, MFPC for PMF optional or required, MFPR
-/// for required) and, when PMF is in use, PMKID count 0 + the negotiated
-/// BIP suite.
+/// for required), the PMKID of a PMKSA-caching attempt, and, when PMF is
+/// in use, the PMKID count (0 without one) + the negotiated BIP suite.
 pub fn sta_rsn_ie(plan: &RsnPlan, wmm: bool) -> Vec<u8> {
     let mut caps = rsn::RSN_CAP_MFP_CAPABLE;
     if wmm {
@@ -366,7 +481,7 @@ pub fn sta_rsn_ie(plan: &RsnPlan, wmm: bool) -> Vec<u8> {
         pairwise_ciphers: alloc::vec![Suite::standard(plan.pairwise.rsn_suite_type())],
         akms: alloc::vec![Suite::standard(plan.key_mgmt.suite_type())],
         rsn_capabilities: caps,
-        pmkids: Vec::new(),
+        pmkids: plan.pmkid.into_iter().collect(),
         group_management_cipher: plan
             .mgmt_group
             .filter(|_| plan.mfp)

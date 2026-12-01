@@ -250,7 +250,15 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
         if sae.is_sae_pk() {
             self.verify_sae_pk(&sae, &ssid, password, bssid)?;
         }
-        Ok(*sae.pmk().unwrap())
+        let pmk = *sae.pmk().unwrap();
+        // sme_sae_auth → wpa_sm_set_pmk(.., sae.pmkid, bssid) →
+        // pmksa_cache_add: the next join to this AP can skip SAE.
+        if let Some(pmkid) = sae.pmkid().copied() {
+            let now = self.wmi.now_ms();
+            self.pmksa
+                .add(bssid, &ssid, plan.key_mgmt, password, &pmk, pmkid, now);
+        }
+        Ok(pmk)
     }
 
     /// Validate the AP-side portion of WPA3 SAE-PK after the regular SAE
