@@ -15,11 +15,11 @@
 //!
 //! | event | raised by |
 //! |---|---|
-//! | `NETDEV_REGISTER` | a new registration (`register_netdevice`) |
+//! | `NETDEV_REGISTER` | a new registration (`register_netdevice`); a namespace move, in the new namespace (`__dev_change_net_namespace`) |
 //! | `NETDEV_GOING_DOWN`, `NETDEV_DOWN` | an `IFF_UP` → down transition (`__dev_close_many`), and an up device's unregistration |
 //! | `NETDEV_PRE_UP` | before a down device's `ndo_open` (`__dev_open`); can veto |
 //! | `NETDEV_UP` | a down → `IFF_UP` transition (`__dev_open`) |
-//! | `NETDEV_UNREGISTER` | `unregister` (`unregister_netdevice_many_notify`) |
+//! | `NETDEV_UNREGISTER` | `unregister` (`unregister_netdevice_many_notify`); a namespace move, in the old namespace |
 //! | `NETDEV_CHANGE` | a carrier change while up (`linkwatch_do_dev` → `netif_state_change`) |
 //! | `NETDEV_PRECHANGEMTU` | before an MTU change (`netif_set_mtu_ext`); can veto |
 //! | `NETDEV_CHANGEMTU` | an MTU change (`netif_set_mtu_ext`), with the old MTU; an errno puts the old MTU back |
@@ -873,4 +873,80 @@ mod tests {
         }
     }
     kernel_test_in!("net/netdev-notifier", smoke_netdev_mtu_and_address_vetoes);
+
+    /// `(event, namespace)` of `nbns*` devices.
+    static NS_LOG: IrqSafeSpinLock<Vec<(u32, u64)>> = IrqSafeSpinLock::new(Vec::new());
+    fn ns_events(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
+        if info.dev.name.starts_with("nbns") {
+            NS_LOG.lock().push((event, info.dev.net_ns_id));
+        }
+        NOTIFY_DONE
+    }
+    static NS_NB: NotifierBlock = NotifierBlock {
+        notifier_call: ns_events,
+        priority: 0,
+    };
+
+    /// Linux `__dev_change_net_namespace` on `AdminHandle::move_to_net_ns`:
+    /// an up device is closed first (GOING_DOWN, DOWN), NETDEV_UNREGISTER is
+    /// raised in the old namespace and NETDEV_REGISTER in the new one, the
+    /// address lists are flushed and the device arrives down; the same
+    /// namespace does nothing; `lo` cannot move (-EINVAL).
+    fn smoke_netdev_namespace_move_events() -> TestResult {
+        const NS: u64 = 0x5e75;
+        let dev = crate::iface::register("nbns%d", [2, 0x4e, 0x42, 0, 3, 1], send);
+        let result = (|| {
+            register_netdevice_notifier(&NS_NB).map_err(|_| "register")?;
+            let admin = crate::stack::kernel_admin(&dev).ok_or("admin")?;
+            let ifindex = crate::iface::ifindex_of(&dev).ok_or("ifindex")?;
+            crate::iface::set_link_state(&dev, true);
+            crate::iface::dev_hw_addr_add(0, ifindex, [0x33, 0x33, 0, 0, 0, 1], false)
+                .map_err(|_| "mc add")?;
+            NS_LOG.lock().clear();
+            admin.move_to_net_ns(NS).map_err(|_| "move")?;
+            let seen = core::mem::take(&mut *NS_LOG.lock());
+            if seen
+                != [
+                    (NETDEV_GOING_DOWN, 0),
+                    (NETDEV_DOWN, 0),
+                    (NETDEV_UNREGISTER, 0),
+                    (NETDEV_REGISTER, NS),
+                ]
+            {
+                return Err("move not close, UNREGISTER (old ns), REGISTER (new ns)");
+            }
+            let moved = crate::iface::lookup(&dev).ok_or("lookup")?;
+            if moved.net_ns_id != NS
+                || moved.link_up
+                || !crate::iface::dev_hw_addrs(NS, ifindex).is_empty()
+            {
+                return Err("moved device still up or kept its address lists");
+            }
+            if admin.move_to_net_ns(NS).is_err() || !NS_LOG.lock().is_empty() {
+                return Err("a move to the same namespace did something");
+            }
+            admin.move_to_net_ns(0).map_err(|_| "move back")?;
+            if core::mem::take(&mut *NS_LOG.lock())
+                != [(NETDEV_UNREGISTER, NS), (NETDEV_REGISTER, 0)]
+            {
+                return Err("a down device's move not UNREGISTER then REGISTER");
+            }
+            if crate::stack::kernel_admin("lo")
+                .ok_or("lo admin")?
+                .move_to_net_ns(NS)
+                != Err(crate::AdminError::DeviceError(22))
+            {
+                return Err("lo moved (netns_immutable)");
+            }
+            Ok(())
+        })();
+        let _ = unregister_netdevice_notifier(&NS_NB);
+        crate::iface::unregister(&dev);
+        NS_LOG.lock().clear();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("net/netdev-notifier", smoke_netdev_namespace_move_events);
 }

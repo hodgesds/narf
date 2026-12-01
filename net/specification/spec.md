@@ -1441,7 +1441,17 @@ unchanged MTU does nothing, an unchanged MAC skips the driver but still
 raises NETDEV_CHANGEADDR, and a NETDEV_CHANGEMTU errno puts the old MTU back
 and raises NETDEV_CHANGEMTU again with the refused MTU as the old one. Blocks
 run with no registry lock held, after the in-tree `packet_notifier` and 8021q
-hooks. Not raised: NETDEV_CHANGENAME (NARF has no rename) and driver rebinds
+hooks. A namespace move (`AdminHandle::move_to_net_ns` →
+`iface::dev_change_net_namespace`, Linux `__dev_change_net_namespace`)
+closes a running device (NETDEV_GOING_DOWN / NETDEV_DOWN), raises
+NETDEV_UNREGISTER in the old namespace, flushes the unicast / multicast
+lists, moves the device and raises NETDEV_REGISTER in the new namespace;
+`lo` cannot move (-EINVAL, `netns_immutable`). A released namespace's
+devices go back to the initial namespace without these events (LINUX-GAP:
+`default_device_exit_net` moves them with `__dev_change_net_namespace`; the
+release runs from `NetNamespace::drop`, whose caller's lock state is not
+known, so no driver op or notifier runs there). Not raised:
+NETDEV_CHANGENAME (NARF has no rename) and driver rebinds
 (`retire_for_rebind`), which keep the registration.
 
 `rtnl` is Linux's `rtnl_mutex`: `rtnl_lock()` returns a `!Send`

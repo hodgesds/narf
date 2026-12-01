@@ -258,9 +258,10 @@ impl AdminHandle {
     /// capability is checked immediately before changing ownership.
     pub fn move_to_net_ns(&self, net_ns_id: u64) -> Result<(), AdminError> {
         self.check_live()?;
-        crate::iface::set_net_ns(&self.iface_name, net_ns_id)
-            .then_some(())
-            .ok_or(AdminError::NoIface)
+        crate::iface::dev_change_net_namespace(&self.iface_name, net_ns_id).map_err(|e| match e {
+            19 => AdminError::NoIface,
+            e => AdminError::DeviceError(e),
+        })
     }
 
     pub fn set_mtu(&self, mtu: u32) -> Result<(), AdminError> {
