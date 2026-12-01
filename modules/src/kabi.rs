@@ -1281,6 +1281,447 @@ kernel_abi! {
         crate::kabi_net::set_config_callback(owner, dev, ifindex, callback, cookie)
     }
 
+    // ── Module netdev datapath (kernel side: kabi_data*.rs) ─────────────
+    //
+    // Owned-frame TX, the transmit-queue contract, zero-copy pools, TX
+    // timestamps, the registry adapter's rings and native XDP. Kernel
+    // objects stay in the kernel; the module holds `u64` handles
+    // (`DATAPATH_ABI_DESIGN.md`, "Module netdev datapath").
+
+    /// Owned frames reach the module through `extern "C" fn(dev, q, mode,
+    /// frame, rec, rec_len, meta) -> i32` (`kabi_data::ModuleTxFrameFn`):
+    /// the owned-frame send hook, the queue contract and the IPC TX ring.
+    /// `-EBUSY` when installed.
+    ///
+    /// # Safety
+    /// `callback` has that signature and stays mapped until device teardown.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_tx_frame_callback(dev: u64, ifindex: u32, callback: usize) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        let domain = narf_lib::assert::current_domain();
+        if callback == 0 || owner == crate::symbols::KERNEL_MODULE_ID.0 || domain == narf_lib::id::DomainId::FRAME {
+            return -22;
+        }
+        // SAFETY: the module supplies the documented C callback address; the
+        // context-retirement hook drops it before module text goes.
+        let callback: crate::kabi_data::ModuleTxFrameFn = unsafe { core::mem::transmute(callback) };
+        crate::kabi_data::set_tx_frame_callback(owner, dev, ifindex, callback, domain)
+    }
+
+    /// The interface's per-queue transmit contract (`TxBackpressure`): the
+    /// stack's `pfifo_fast` qdisc runs for it. `query(dev, op, q) -> u64`
+    /// answers the queue count, queue `q`'s TX-queue handle and the link
+    /// speed; `select(dev, frame, len, priority, rx_queue, mode) -> u32` is
+    /// `ndo_select_queue`; `flags` bit 0 `tx_uses_picked_queue`. Needs
+    /// [`narf_netif_set_tx_frame_callback`] first (`-EOPNOTSUPP`).
+    ///
+    /// # Safety
+    /// Both callbacks have those signatures and stay mapped until teardown.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_tx_backpressure(dev: u64, ifindex: u32, query: usize, select: usize, flags: u32) -> i32 {
+        if query == 0 || select == 0 {
+            return -22;
+        }
+        // SAFETY: documented C callback addresses, dropped at teardown.
+        let (query, select): (crate::kabi_data::ModuleTxQueryFn, crate::kabi_data::ModuleTxSelectFn) =
+            unsafe { (core::mem::transmute(query), core::mem::transmute(select)) };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data::set_tx_backpressure(owner, dev, ifindex, query, select, flags)
+    }
+
+    /// `enable_zero_copy_tx_context`: the stack builds queue `i`'s frames in
+    /// the module's pool `pools[i]` (`n` handles, `headroom` bytes before
+    /// each payload, `flow_affine` 0/1) and sends them owned.
+    ///
+    /// # Safety
+    /// `pools` names `n` readable `u64`s (or is null with `n == 0`).
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_tx_pools(dev: u64, ifindex: u32, pools: *const u64, n: usize, headroom: usize, flow_affine: u32) -> i32 {
+        if (pools.is_null() && n != 0) || n > crate::kabi_data_rx::RING_QUEUES_MAX || flow_affine > 1 {
+            return -22;
+        }
+        let pools = if n == 0 {
+            &[][..]
+        } else {
+            // SAFETY: non-null; the module promises `n` readable handles.
+            unsafe { core::slice::from_raw_parts(pools, n) }
+        };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data::set_tx_pools(owner, dev, ifindex, pools, headroom, flow_affine != 0)
+    }
+
+    /// A kernel TX queue (`struct netdev_queue`) for a `ring_len`-descriptor
+    /// ring whose worst frame takes `max_frame_descs`; owned by the calling
+    /// module until [`narf_txq_release`] or unload. 0 on failure.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_txq_create(ring_len: u32, max_frame_descs: u32) -> u64 {
+        let owner = crate::symbols::current_execution_id().0;
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            return 0;
+        }
+        crate::kabi_data::txq_create(owner, ring_len, max_frame_descs)
+    }
+
+    /// One operation on the module's TX queue (`kabi_data::TXQ_*`: stopped,
+    /// stop, wake, refused, reset, the wake pass, activate / deactivate,
+    /// counters). Returns the value or a negative errno.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract. `TXQ_RUN_WAKEUPS` may call
+    /// back into the module: hold none of its locks across it.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_txq_op(txq: u64, op: u32, a: u64, b: u64) -> i64 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data::txq_op(owner, txq, op, a, b)
+    }
+
+    /// The module's reference to its TX queue goes.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_txq_release(txq: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        if crate::kabi_data::owner_release(owner, txq) { 0 } else { -22 }
+    }
+
+    /// A kernel pool of up to `cap` coherent `buf_len`-byte TX buffers in the
+    /// module's effective domain (`narf_io::pool::DmaPool`), for
+    /// [`narf_netif_set_tx_pools`]. 0 on failure.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    requires narf_capabilities::CapKind::DmaBuffer;
+    fn narf_txpool_create(buf_len: usize, cap: usize) -> u64 {
+        let owner = crate::symbols::current_execution_id().0;
+        let domain = narf_lib::assert::current_domain();
+        if owner == crate::symbols::KERNEL_MODULE_ID.0 || domain == narf_lib::id::DomainId::FRAME {
+            return 0;
+        }
+        crate::kabi_data::pool_create(owner, buf_len, cap, domain)
+    }
+
+    /// One operation on the module's TX pool (`kabi_data::POOL_*`: prefill,
+    /// available, buffer length).
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    requires narf_capabilities::CapKind::DmaBuffer;
+    fn narf_txpool_op(pool: u64, op: u32, arg: u64) -> i64 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data::pool_op(owner, pool, op, arg)
+    }
+
+    /// The module's reference to its TX pool goes (the stack's references
+    /// keep it while it builds frames in it).
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    requires narf_capabilities::CapKind::DmaBuffer;
+    fn narf_txpool_release(pool: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        if crate::kabi_data::owner_release(owner, pool) { 0 } else { -22 }
+    }
+
+    /// `dev_kfree_skb_any` of an owned frame the module holds.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract; the module stops using the
+    /// frame's buffer before the call.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_txf_free(dev: u64, frame: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data::frame_free(owner, dev, frame)
+    }
+
+    /// `pool.release(frame.into_parts().0)`: the frame ends, its buffer goes
+    /// back to the module's TX pool `pool`.
+    ///
+    /// # Safety
+    /// As [`narf_txf_free`].
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_txf_recycle(dev: u64, frame: u64, pool: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data::frame_recycle(owner, dev, frame, pool)
+    }
+
+    /// One operation on a frame's timestamp request
+    /// (`kabi_data::TS_*`: cookie through `out`, `SKBTX_IN_PROGRESS`,
+    /// keep, `skb_tx_timestamp`, release).
+    ///
+    /// # Safety
+    /// `out` names writable `u64` storage.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_tx_tstamp_op(dev: u64, tstamp: u64, op: u32, out: *mut u64) -> i32 {
+        if out.is_null() {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        let mut v = 0u64;
+        let r = crate::kabi_data::tstamp_op(owner, dev, tstamp, op, &mut v);
+        // SAFETY: non-null; the module promises storage.
+        unsafe { out.write(v) };
+        r
+    }
+
+    /// A hardware transmit timestamp for `cookie` (`ns`), or the positive
+    /// errno `error`, to the request's socket (`skb_tstamp_tx` with
+    /// `skb_hwtstamps`). 1 matched, 0 none.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_tx_tstamp_complete(dev: u64, ifindex: u32, cookie: u64, ns: u64, error: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data::tstamp_complete(owner, dev, ifindex, cookie, ns, error)
+    }
+
+    /// Register the interface's `narf_net::Interface` adapter with its frame
+    /// rings (`register_netdev`'s registry half). Needs
+    /// [`narf_netif_set_tx_frame_callback`] first.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_publish_rings(dev: u64, ifindex: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        let domain = narf_lib::assert::current_domain();
+        if domain == narf_lib::id::DomainId::FRAME {
+            return -22;
+        }
+        crate::kabi_data_rx::publish_rings(owner, dev, ifindex, domain)
+    }
+
+    /// `real_num_rx_queues` / `real_num_tx_queues` for the adapter (1..=64).
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_queue_info(dev: u64, ifindex: u32, nrx: u32, ntx: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data_rx::set_queue_info(owner, dev, ifindex, nrx, ntx)
+    }
+
+    /// The RSS key and indirection table (stack queues) the hardware runs;
+    /// both empty: RSS off.
+    ///
+    /// # Safety
+    /// `key` / `table` name `key_len` / `table_len` readable bytes (or are
+    /// null with a zero length).
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_rss(dev: u64, ifindex: u32, key: *const u8, key_len: usize, table: *const u8, table_len: usize) -> i32 {
+        if (key.is_null() && key_len != 0) || (table.is_null() && table_len != 0)
+            || key_len > crate::kabi_data_rx::RSS_KEY_MAX || table_len > crate::kabi_data_rx::RSS_TABLE_MAX
+        {
+            return -22;
+        }
+        // SAFETY: checked non-null for a non-zero length; the module promises
+        // the bytes.
+        let (key, table) = unsafe {
+            (
+                if key_len == 0 { &[][..] } else { core::slice::from_raw_parts(key, key_len) },
+                if table_len == 0 { &[][..] } else { core::slice::from_raw_parts(table, table_len) },
+            )
+        };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data_rx::set_rss(owner, dev, ifindex, key, table)
+    }
+
+    /// Queue `q`'s CPU and kernel interrupt vector (`irq`, `u32::MAX` none).
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_queue_affinity(dev: u64, ifindex: u32, q: u32, core: u32, irq: u32) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data_rx::set_queue_affinity(owner, dev, ifindex, q, core, irq)
+    }
+
+    /// Which of the adapter's rings consumers took: the aggregate ring
+    /// (`out_all` 0/1) and each queue's own (`out_queues` bit per queue).
+    ///
+    /// # Safety
+    /// Both outputs name writable storage.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_ring_attach_state(dev: u64, ifindex: u32, out_all: *mut u32, out_queues: *mut u64) -> i32 {
+        if out_all.is_null() || out_queues.is_null() {
+            return -22;
+        }
+        let owner = crate::symbols::current_execution_id().0;
+        match crate::kabi_data_rx::attach_state(owner, dev, ifindex) {
+            Ok((all, queues)) => {
+                // SAFETY: non-null; the module promises storage.
+                unsafe {
+                    out_all.write(u32::from(all));
+                    out_queues.write(queues);
+                }
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// A ring consumer's copy of a received frame, with
+    /// [`narf_netif_rx_meta`]'s skb fields, into the aggregate ring
+    /// (`ring` `u32::MAX`) or queue `ring`'s own; copied before return.
+    ///
+    /// # Safety
+    /// `frame` names `len` readable bytes.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_ring_rx(
+        dev: u64,
+        ifindex: u32,
+        ring: u32,
+        frame: *const u8,
+        len: usize,
+        queue: u32,
+        vlan: u32,
+        csum: u32,
+        hash: u32,
+        hash_type: u32,
+        timestamp_ns: u64,
+    ) -> i32 {
+        if frame.is_null() || len == 0 || len > u16::MAX as usize || queue > u32::from(u16::MAX) {
+            return -22;
+        }
+        let meta = match crate::kabi_net::rx_meta(vlan, csum, hash, hash_type, timestamp_ns) {
+            Ok(m) => m,
+            Err(e) => return e,
+        };
+        // SAFETY: the module promises `len` readable bytes for the call.
+        let bytes = unsafe { core::slice::from_raw_parts(frame, len) };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data_rx::ring_rx(owner, dev, ifindex, ring, bytes, queue as u16, meta)
+    }
+
+    /// Register (`callback` non-zero) or withdraw the interface's `ndo_bpf`
+    /// / `ndo_xdp_xmit`: `extern "C" fn(dev, op, a, b, c) -> i64`
+    /// (`kabi_data_xdp::ModuleXdpFn`) with `xdp_features`
+    /// (`NETDEV_XDP_ACT_*`). A program already attached reaches the module
+    /// from inside this call.
+    ///
+    /// # Safety
+    /// `callback` has that signature and stays mapped until teardown.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_netif_set_xdp(dev: u64, ifindex: u32, callback: usize, features: u64) -> i32 {
+        let callback: Option<crate::kabi_data_xdp::ModuleXdpFn> = if callback == 0 {
+            None
+        } else {
+            // SAFETY: the documented C callback address, dropped at teardown.
+            Some(unsafe { core::mem::transmute::<usize, crate::kabi_data_xdp::ModuleXdpFn>(callback) })
+        };
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data_xdp::set_xdp(owner, dev, ifindex, callback, features)
+    }
+
+    /// The module's last reference to an attached XDP program goes.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_xdp_prog_release(prog: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data_xdp::prog_release(owner, prog)
+    }
+
+    /// `bpf_prog_run_xdp` over the module's buffer: `hard` .. `hard_len` is
+    /// `data_hard_start` .. `frame_sz`, `rec` the `rec_len`-word in/out
+    /// record (`data`, `data_end`, `queue_index`, frags flag and
+    /// `frag_size`, `nr_frags`, then address / length / size per frag).
+    /// Returns the verdict (`kabi_data_xdp::ACT_*`, target in bits 32..63)
+    /// or `-EINVAL`.
+    ///
+    /// # Safety
+    /// `hard`, `rec` and every frag address name writable, non-overlapping
+    /// module memory of their lengths for the call.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_xdp_run(prog: u64, hard: *mut u8, hard_len: usize, rec: *mut u64, rec_len: usize) -> i64 {
+        if hard.is_null() || hard_len == 0 || hard_len > 1 << 20 || rec.is_null() || rec_len == 0 || rec_len > 128 {
+            return -22;
+        }
+        // SAFETY: the module promises both writable ranges for the call.
+        let (hard, rec) = unsafe {
+            (core::slice::from_raw_parts_mut(hard, hard_len), core::slice::from_raw_parts_mut(rec, rec_len))
+        };
+        let owner = crate::symbols::current_execution_id().0;
+        // SAFETY: frag addresses as the caller promises.
+        unsafe { crate::kabi_data_xdp::xdp_run(owner, prog, hard, rec) }
+    }
+
+    /// `take_xdp_broadcast`: up to `cap` devmap ports the last program
+    /// staged on this CPU; returns their count, the exclude-ingress flag
+    /// through `out_exclude`.
+    ///
+    /// # Safety
+    /// `out` names `cap` writable `u32`s; `out_exclude` writable storage.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_xdp_take_broadcast(out: *mut u32, cap: usize, out_exclude: *mut u32) -> i32 {
+        if (out.is_null() && cap != 0) || out_exclude.is_null() || cap > 1024 {
+            return -22;
+        }
+        let mut ports = [0u32; narf_net::bypass::classifier::MAX_XDP_BROADCAST_PORTS];
+        let (n, exclude) = crate::kabi_data_xdp::take_broadcast(&mut ports);
+        let n = n.min(cap);
+        // SAFETY: the module promises `cap >= n` slots and the flag storage.
+        unsafe {
+            core::ptr::copy_nonoverlapping(ports.as_ptr(), out, n);
+            out_exclude.write(u32::from(exclude));
+        }
+        n as i32
+    }
+
+    /// `xdp_do_redirect(ifindex)` for a `len`-byte frame (`has_frags` 0/1):
+    /// the target's handle through `out_target`, or its errno.
+    ///
+    /// # Safety
+    /// `out_target` names writable `u64` storage.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_xdp_redirect(ifindex: u32, len: usize, has_frags: u32, out_target: *mut u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        if out_target.is_null() || has_frags > 1 || owner == crate::symbols::KERNEL_MODULE_ID.0 {
+            return -22;
+        }
+        match crate::kabi_data_xdp::redirect(owner, ifindex, len, has_frags != 0) {
+            Ok(h) => {
+                // SAFETY: non-null; the module promises storage.
+                unsafe { out_target.write(h) };
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// `xdp_do_flush` of the frames in `rec` (`rec_len` words: count, then
+    /// per frame address, length, frag count, frag address / length) to
+    /// redirect target `target`, borrowed for the call.
+    ///
+    /// # Safety
+    /// `rec` and every address in it name readable memory for the call.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_xdp_flush(target: u64, rec: *const u64, rec_len: usize) -> i32 {
+        if rec.is_null() || rec_len == 0 || rec_len > 1 + 1024 * (3 + 2 * 17) {
+            return -22;
+        }
+        // SAFETY: the module promises `rec_len` readable words.
+        let rec = unsafe { core::slice::from_raw_parts(rec, rec_len) };
+        let owner = crate::symbols::current_execution_id().0;
+        // SAFETY: the addresses in `rec` as the caller promises.
+        unsafe { crate::kabi_data_xdp::flush(owner, target, rec) }
+    }
+
+    /// The module's redirect target goes.
+    ///
+    /// # Safety
+    /// None beyond the ABI's blanket contract.
+    requires narf_capabilities::CapKind::NetIface;
+    fn narf_xdp_target_release(target: u64) -> i32 {
+        let owner = crate::symbols::current_execution_id().0;
+        crate::kabi_data_xdp::target_release(owner, target)
+    }
+
     /// `num_online_cpus()`.
     ///
     /// # Safety

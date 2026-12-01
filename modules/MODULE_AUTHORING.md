@@ -220,6 +220,32 @@ So the surface is small and grows deliberately. Today:
 | `narf_netif_set_hw_features` | `(u64, u32, u64, u64) -> i32` | the driver's own `NETIF_F_*` `hw_features` / `features` outside the frame contract (`ethtool -k`); requires `NetIface` |
 | `narf_netif_set_admin` | `(u64, u32, u32) -> i32` | set `IFF_UP` from the driver (its own `dev_open` / `dev_close`, a failed open going back down); requires `NetIface` |
 | `narf_netif_set_config_callback` | `(u64, u32, usize, u64) -> i32` | the interface's device control: `extern "C" fn(cookie, mac, mtu, flags, addrs, n) -> i32` gets the stack's MAC, MTU and rx-mode (bit 0 promiscuous, bit 1 all-multicast; `n` 8-byte records: MAC, 1 unicast / 0 multicast, pad); a negative return fails the change; requires `NetIface` |
+| `narf_netif_set_tx_frame_callback` | `(u64, u32, usize) -> i32` | owned frames reach `extern "C" fn(dev, q, mode, frame, rec, rec_len, meta) -> i32`: mode 0 `try_xmit`, 1 `try_xmit_requeue`, 2 the owned-frame send hook; `rec` the 64-byte frame record (buffer CPU / device address, length, payload offset / length, queue, flags, `TxTiming`, timestamp-request handle); return 0 sent, 1 busy, 2 dropped, bit 2 = handed back; `-16` installed; requires `NetIface` |
+| `narf_netif_set_tx_backpressure` | `(u64, u32, usize, usize, u32) -> i32` | the per-queue transmit contract: `query(dev, op, q) -> u64` (0 queue count, 1 queue `q`'s handle, 2 link speed), `select(dev, frame, len, priority, rx_queue, mode) -> u32` (`netdev_pick_tx`; mode 1 with `skb->priority` / RX queue, `u32::MAX` none); flags bit 0 `tx_uses_picked_queue`; `-95` before the frame callback; requires `NetIface` |
+| `narf_netif_set_tx_pools` | `(u64, u32, *const u64, usize, usize, u32) -> i32` | `enable_zero_copy_tx_context`: queue `i`'s frames built in pool handle `i`, `headroom`, `flow_affine` 0/1 (0 pools: the owned-frame hook alone); requires `NetIface` |
+| `narf_txq_create` | `(u32, u32) -> u64` | a kernel `struct netdev_queue` (ring length, worst-frame descriptors), owned by the module until release or unload; 0 on failure; requires `NetIface` |
+| `narf_txq_op` | `(u64, u32, u64, u64) -> i64` | 0 stopped, 1 stop, 2 wake (was stopped), 3 refused, 4 reset, 5 the wake pass (may call back: hold no module lock), 6 activate, 7 deactivate, 8 active, 9 restarts, 10 busy, 11 sent(bytes, free), 12 completed(pkts \| free << 32, bytes), 13 qdisc length; requires `NetIface` |
+| `narf_txq_release` | `(u64) -> i32` | drop the module's queue handle; requires `NetIface` |
+| `narf_txpool_create` | `(usize, usize) -> u64` | a kernel TX pool of up to `cap` (≤ 256) `buf_len`-byte (≤ 64 KiB) buffers in the module's domain; requires `DmaBuffer` |
+| `narf_txpool_op` | `(u64, u32, u64) -> i64` | 0 prefill(n) → added, 1 available, 2 buffer length; requires `DmaBuffer` |
+| `narf_txpool_release` | `(u64) -> i32` | drop the module's pool handle (the stack's references keep it); requires `DmaBuffer` |
+| `narf_txf_free` | `(u64, u64) -> i32` | end an owned frame (`dev_kfree_skb_any`); requires `NetIface` |
+| `narf_txf_recycle` | `(u64, u64, u64) -> i32` | end an owned frame, its buffer back to pool handle `pool`; requires `NetIface` |
+| `narf_tx_tstamp_op` | `(u64, u64, u32, *mut u64) -> i32` | on a timestamp request: 0 cookie (through `out`), 1 `SKBTX_IN_PROGRESS`, 2 keep, 3 `skb_tx_timestamp`, 4 release; requires `NetIface` |
+| `narf_netif_tx_tstamp_complete` | `(u64, u32, u64, u64, u32) -> i32` | a hardware TX timestamp (`cookie`, `ns`, or positive errno `error`) to its socket; 1 matched, 0 none; requires `NetIface` |
+| `narf_netif_publish_rings` | `(u64, u32) -> i32` | register the interface's `Interface` adapter (frame rings) with the net registry; after the frame callback; requires `NetIface` |
+| `narf_netif_set_queue_info` | `(u64, u32, u32, u32) -> i32` | real RX / TX queue counts (1..=64) for the adapter; requires `NetIface` |
+| `narf_netif_set_rss` | `(u64, u32, *const u8, usize, *const u8, usize) -> i32` | RSS key (≤ 64 bytes) and indirection table of stack queues (≤ 512); both empty: off; requires `NetIface` |
+| `narf_netif_set_queue_affinity` | `(u64, u32, u32, u32, u32) -> i32` | queue `q`'s CPU and kernel vector (`u32::MAX` none); requires `NetIface` |
+| `narf_netif_ring_attach_state` | `(u64, u32, *mut u32, *mut u64) -> i32` | which adapter rings consumers took: the aggregate one (0/1), each queue's (bit per queue); requires `NetIface` |
+| `narf_netif_ring_rx` | `(u64, u32, u32, *const u8, usize, u32, u32, u32, u32, u32, u64) -> i32` | a consumer copy into ring `ring` (`u32::MAX` aggregate, else the queue) with `narf_netif_rx_meta`'s fields; `-2` ring not taken, `-105` full; requires `NetIface` |
+| `narf_netif_set_xdp` | `(u64, u32, usize, u64) -> i32` | `ndo_bpf` / `ndo_xdp_xmit` with `xdp_features`: `extern "C" fn(dev, op, a, b, c) -> i64`, op 1 setup (`a` program handle or 0, `b` bit 0 has-frags, 32..63 flags), op 2 xmit (`a`/`b` a frame list lent for the call, `c` flags; returns frames taken); 0 callback withdraws; requires `NetIface` |
+| `narf_xdp_prog_release` | `(u64) -> i32` | the module's last reference to an attached program; requires `NetIface` |
+| `narf_xdp_run` | `(u64, *mut u8, usize, *mut u64, usize) -> i64` | `bpf_prog_run_xdp` on module memory: `hard`/`hard_len` the head buffer, in/out record (`data`, `data_end`, queue, frags flag + `frag_size << 32`, `nr_frags`, then address / reach / size per frag); verdict 0 pass, 1 drop, 2 aborted, 3 tx, 4 redirect, 5 cpumap, 6 broadcast (target in bits 32..63); requires `NetIface` |
+| `narf_xdp_take_broadcast` | `(*mut u32, usize, *mut u32) -> i32` | this CPU's staged devmap broadcast ports and exclude-ingress flag; requires `NetIface` |
+| `narf_xdp_redirect` | `(u32, usize, u32, *mut u64) -> i32` | `xdp_do_redirect(ifindex)` for a frame of `len` (`has_frags` 0/1): a target handle, or its errno; requires `NetIface` |
+| `narf_xdp_flush` | `(u64, *const u64, usize) -> i32` | `xdp_do_flush` of a lent frame list to a target; requires `NetIface` |
+| `narf_xdp_target_release` | `(u64) -> i32` | drop a redirect target; requires `NetIface` |
 | `narf_cpu_count` | `() -> u32` | `num_online_cpus()` |
 | `narf_current_cpu` | `() -> u32` | `smp_processor_id()` of the calling upcall |
 | `narf_pci_pm_register` | `(u64, u32, usize, u64) -> i32` | the module's `dev_pm_ops` behind the PCI bus PM layer: `extern "C" fn(cookie, phase) -> i32` with phase 1 suspend, 2 resume, 3 freeze, 4 thaw, 5 poweroff, 6 restore (0 ok, `-16` busy); named after interface `ifindex` (0 none); withdrawn at unload; requires `BusDevice` |
@@ -459,7 +485,14 @@ same names over the KABI. The Linux-ported files import those names from
 interface transmits through `narf_netif_set_tx_meta_callback` (checksum,
 TSO and VLAN requests reach the driver), receives through
 `narf_netif_rx_meta`, and registers its `dev_pm_ops` with
-`narf_pci_pm_register`. Its control plane crosses through op channels:
+`narf_pci_pm_register`. Its datapath is
+the built-in one over the netdev datapath exports (`src/os/module/data*.rs`,
+`DATAPATH_ABI_DESIGN.md` "Module netdev datapath"): kernel TX queues behind
+the stack's `pfifo_fast` qdisc with busy frames handed back for requeue,
+owned frames built in kernel pools and mapped in place, `skb->priority` and
+TX timestamp requests with each frame, the `Interface` adapter with its
+per-queue RX rings, and native XDP run on the RX pages in place.
+Its control plane crosses through op channels:
 ethtool (`narf_netif_set_ethtool_callback`, hooked under the facade's
 `set_device_control`), hwmon, the PHC and the MACsec offload, plus the
 shutdown upcall, the Devicetree MAC, the routed INTx line and 64-bit MMIO

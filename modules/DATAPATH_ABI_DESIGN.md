@@ -858,10 +858,173 @@ narf_pci_pm_unregister(dev) -> i32
   context's retirement (failed probe, unload) withdraws the registration,
   so system PM never calls unmapped module text.
 
-Still Rust-only after this section: the `Interface` registry and its frame
-rings, `TxBackpressure` and the bypass classifier (XDP) — the datapath —
-and the PCI remove upcall (module exit removes every function). The
-control plane crosses as op channels, next section.
+Still Rust-only: the PCI remove upcall (module exit removes every
+function). The datapath (the transmit-queue contract, owned frames, the
+`Interface` registry adapter and native XDP) and the control plane
+(ethtool, the PHC, MACsec, hwmon, the PCI shutdown upcall and platform
+services) are carried by the next two sections.
+
+## Module netdev datapath: owned frames, queue contract, pools, rings, XDP
+
+Status: **implemented**; `aqc1xx.ko` is the first consumer. Kernel side in
+`modules/src/kabi_data.rs` (TX), `kabi_data_rx.rs` (registry adapter) and
+`kabi_data_xdp.rs` (XDP); smokes in `kabi_data_tests.rs` (`modules/kabi`).
+
+The copy-mode interface lends every frame to the module, so a full driver
+lost what its built-in build has: the stack's `pfifo_fast` qdisc with
+per-queue `netif_tx_stop_queue` / `netif_tx_wake_queue` and
+`dev_requeue_skb`, frames the stack builds in the queue's DMA pool and the
+driver maps in place, `skb->priority`, `skb_tx_timestamp`, per-queue RX
+publication and native XDP. Every object involved (`TxQueue`, `DmaPool`,
+`Frame`, `TxTstamp`, `XdpProgram`, `XdpRedirectTarget`, the `Interface`
+adapter and its `narf_ipc` rings) is `repr(Rust)` or a trait object, so the
+handle-table pattern above applies: **the kernel keeps the object, the
+module holds a `u64` handle**, and every kernel→module call goes through
+the module call gate.
+
+```text
+narf_netif_set_tx_frame_callback(dev, ifindex, callback) -> i32            NetIface
+narf_netif_set_tx_backpressure(dev, ifindex, query, select, flags) -> i32  NetIface
+narf_netif_set_tx_pools(dev, ifindex, pools, n, headroom, flow_affine) -> i32 NetIface
+narf_txq_create(ring_len, max_frame_descs) -> u64                          NetIface
+narf_txq_op(txq, op, a, b) -> i64                                          NetIface
+narf_txq_release(txq) -> i32                                               NetIface
+narf_txpool_create(buf_len, cap) -> u64                                    DmaBuffer
+narf_txpool_op(pool, op, arg) -> i64                                       DmaBuffer
+narf_txpool_release(pool) -> i32                                           DmaBuffer
+narf_txf_free(dev, frame) -> i32                                           NetIface
+narf_txf_recycle(dev, frame, pool) -> i32                                  NetIface
+narf_tx_tstamp_op(dev, tstamp, op, out) -> i32                             NetIface
+narf_netif_tx_tstamp_complete(dev, ifindex, cookie, ns, error) -> i32      NetIface
+narf_netif_publish_rings(dev, ifindex) -> i32                              NetIface
+narf_netif_set_queue_info(dev, ifindex, nrx, ntx) -> i32                   NetIface
+narf_netif_set_rss(dev, ifindex, key, key_len, table, table_len) -> i32    NetIface
+narf_netif_set_queue_affinity(dev, ifindex, q, core, irq) -> i32           NetIface
+narf_netif_ring_attach_state(dev, ifindex, out_all, out_queues) -> i32     NetIface
+narf_netif_ring_rx(dev, ifindex, ring, frame, len, queue, vlan, csum, hash, hash_type, ts) -> i32 NetIface
+narf_netif_set_xdp(dev, ifindex, callback, features) -> i32                NetIface
+narf_xdp_prog_release(prog) -> i32                                         NetIface
+narf_xdp_run(prog, hard, hard_len, rec, rec_len) -> i64                    NetIface
+narf_xdp_take_broadcast(out, cap, out_exclude) -> i32                      NetIface
+narf_xdp_redirect(ifindex, len, has_frags, out_target) -> i32              NetIface
+narf_xdp_flush(target, rec, rec_len) -> i32                                NetIface
+narf_xdp_target_release(target) -> i32                                     NetIface
+```
+
+### Owned-frame handoff
+
+- **One callback for owned frames.** `narf_netif_set_tx_frame_callback`
+  installs `extern "C" fn(dev, q, mode, frame, rec, rec_len, meta) -> i32`.
+  The kernel parks each owned `Frame` the stack offers in the device's
+  generation-checked slab and calls it with the handle, a 64-byte
+  little-endian record and the packed `TxMeta`
+  (`pack_module_tx_meta`). `mode` is 0 `try_xmit`, 1 `try_xmit_requeue`
+  (the qdisc's `dev_hard_start_xmit`), 2 the owned-frame send hook (the
+  IPC TX ring, a packet socket's hardware-timestamped frame).
+- **The record:** CPU and device address of the buffer's byte 0, buffer
+  length, payload offset and length, `Frame::queue`, flags, the
+  `TxTiming` (`SKBTX_HW_TSTAMP` cookie, launch time, `skb->priority`) and
+  a separate handle for the sender's `raw_sock::TxTstamp` (0 none). Layout
+  in `kabi_data.rs` (`TXF_REC_LEN`).
+- **Results:** 0 sent (the module now owns the handle), 1 busy, 2
+  dropped; bit 2 (`RETURNED`) hands the frame back without ending it, and
+  the stack requeues it (`dev_requeue_skb`). A module that was not entered
+  (unloading, retired device) never owned the handles: the kernel takes the
+  frame back and drops it.
+- **Ending a frame.** The clean calls `narf_txf_free`
+  (`dev_kfree_skb_any`: the buffer is freed, the sender's byte charge and
+  timestamp request released) or `narf_txf_recycle` (`pool.release(
+  frame.into_parts().0)`). A frame still held when the device context
+  retires is a buffer the device may yet read, so its memory is
+  quarantined; its charge and request are released.
+- **No byte charge crosses.** `try_xmit_copy` (a frame the stack lends) is
+  copied by the kernel into the queue's pool (or a coherent buffer of the
+  module's domain), with the charge attached, and offered owned; the
+  order of the checks is the driver's (queue past the real ones, stopped,
+  empty).
+- **Reachability.** The record's CPU address is the reason
+  `narf_dma_alloc_mapped` returns one ("DMA safety"): the kernel's direct
+  map is reachable from module scope, so the pointer grants nothing the
+  domain did not have.
+
+### Transmit-queue contract
+
+`narf_txq_create` makes a kernel `narf_net::txq::TxQueue` (`struct
+netdev_queue`) owned by the module, not a device (a driver makes its queues
+before and between probes); unload retires the module's queues and pools
+(`retire_owner`). `narf_txq_op` is the queue's whole driver surface:
+stopped, stop, wake, refused, reset, the wake pass (`net_tx_action` →
+`qdisc_run`, which may call back into the module, so no module lock may be
+held across it), activate / deactivate (`dev_activate`, `noop_qdisc`),
+counters, `sent` / `completed`.
+`narf_netif_set_tx_backpressure` registers the kernel's `TxBackpressure`
+for the interface: `query(dev, op, q) -> u64` (queue count, queue `q`'s
+handle, link speed), `select(dev, frame, len, priority, rx_queue, mode) ->
+u32` (`ndo_select_queue` / `netdev_pick_tx` with `skb->priority` and the
+recorded RX queue), `flags` bit 0 `tx_uses_picked_queue`. The stack's
+`pfifo_fast` then runs for the module device exactly as for a built-in one.
+
+### Zero-copy pools
+
+`narf_txpool_create` makes a kernel `narf_io::pool::DmaPool` (at most 256
+buffers of at most 64 KiB) in the caller's effective domain;
+`narf_txpool_op` prefills it and reads it. `narf_netif_set_tx_pools` is
+`enable_zero_copy_tx_context`: queue `i`'s frames are built in pool `i`, by
+the stack, in device-visible memory, and reach the module owned.
+
+### Registry adapter and RX rings
+
+`narf_netif_publish_rings` registers a kernel `narf_net::Interface` for the
+module's interface. Its answers never call module code — registry
+consumers call it under the registry lock: name, MAC, MTU, carrier and
+offloads come from the interface entry; queue counts, RSS (key and
+indirection table of stack queues) and per-queue affinity (CPU, kernel
+vector) are pushed by the module. `rx_ring` / `rx_queue_ring(q)` are
+kernel rings; which ones consumers took is `narf_netif_ring_attach_state`,
+which the module samples on its poller pass and then attaches its own
+rings, so a consumer's first frames arrive within a poller period. The
+module pushes each consumer copy with `narf_netif_ring_rx`
+(`narf_netif_rx_meta`'s skb fields, copied before return; a full ring
+drops, `-ENOBUFS`). The IPC TX ring is drained by a kernel task into the
+owned-frame callback (mode 2). The device's retirement unregisters the
+adapter and closes its producers.
+
+### Native XDP
+
+`narf_netif_set_xdp` registers a kernel `XdpDevice` for the interface with
+the module's `xdp_features` and `extern "C" fn(dev, op, a, b, c) -> i64`:
+
+- op 1 `ndo_bpf(XDP_SETUP_PROG)`: `a` a program handle (0 detach), `b`
+  bit 0 `xdp_has_frags`, bits 32..63 the attach flags. The module keeps the
+  handle as long as Linux keeps `bpf_prog` references; the last one goes
+  with `narf_xdp_prog_release`. A refusal returns `-errno`.
+- op 2 `ndo_xdp_xmit`: `a`/`b` a frame list (count, then per frame
+  address, length, frag count, frag address / length), lent for the call;
+  `c` the flags. Returns the frames taken.
+
+`narf_xdp_run` is `bpf_prog_run_xdp` over module memory: the kernel builds
+the `xdp_buff` from `hard` (`data_hard_start` .. `frame_sz`) and an in/out
+record — `data`, `data_end`, `queue_index`, frags flag with
+`rxq->frag_size`, `nr_frags`, then per frag address, reach and size — runs
+the program there, and writes back the window, frags flag, frag count and
+sizes with the verdict (low byte; the redirect ifindex or cpumap CPU in bits
+32..63). The program sees the interface it was attached to, never a name the
+module supplies. `narf_xdp_redirect` / `narf_xdp_flush` /
+`narf_xdp_target_release` are `xdp_do_redirect` (the checks and errnos of
+`__xdp_enqueue`), `xdp_do_flush` (frames lent for the call) and the end of
+the `bq` entry; `narf_xdp_take_broadcast` reads this CPU's devmap broadcast
+staging.
+
+### Not carried
+
+- **An owned frame between devices.** `ndo_xdp_xmit` and a redirect lend
+  bytes for the call, as the kernel's own XDP path does (no refcounted
+  `xdp_frame` with a return path exists in-tree either).
+- **Attach latency of a ring consumer.** A ring taken in the kernel is
+  attached on the module's next poller pass (≤ 1 ms); the frames in
+  between go to the stack only.
+- **A module-side copy of a lent frame.** The module's pool has no
+  `try_acquire`: the kernel copies a lent frame before the module sees it.
 
 ## Control plane: op channels and PCI platform services
 

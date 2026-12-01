@@ -3643,6 +3643,8 @@ dependencies = [
  "narf-init",
  "narf-initramfs",
  "narf-interrupts",
+ "narf-io",
+ "narf-ipc",
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
