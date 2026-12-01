@@ -64,10 +64,12 @@
 //!   its VID when it opens (and when the flag is set while it runs) and
 //!   withdraws it when the flag is cleared or the device is deleted.
 //!
-//! LINUX-GAP: `skb->priority` is not carried on NARF's transmit path,
-//! so the egress map is applied to priority 0; frames a packet socket sends
-//! on the VLAN device without `REORDER_HDR` are tagged like any other (Linux
-//! builds the tag in `vlan_dev_hard_header`).
+//! * `vlan_dev_hard_header` ([`dev_hard_header`]): without `REORDER_HDR`
+//!   the tag is part of the header the stack (and a `SOCK_DGRAM` packet
+//!   socket) builds on the VLAN device, so the device's own taps see it.
+//!
+//! LINUX-GAP: `skb->priority` is not carried to the VLAN device's transmit
+//! hook, so with `REORDER_HDR` the egress map is applied to priority 0.
 
 extern crate alloc;
 
@@ -1002,6 +1004,32 @@ pub(crate) fn ptype_base_rcv(dev: &NetIfaceSnapshot, skb: &RxSkb<'_>) {
         }
         _ => {}
     }
+}
+
+/// `vlan_dev_hard_header` (the VLAN device's `header_ops->create`) for a
+/// frame the stack built on `dev` with a plain Ethernet header: a VLAN
+/// device without `REORDER_HDR` puts its tag in the header (the VID and
+/// the egress map's PCP for `priority`, the type after it; `skb->protocol`
+/// becomes the VLAN protocol), so its own taps and qdisc see it tagged.
+/// `None`: `dev` is not such a device, the frame stays as it is.
+pub(crate) fn dev_hard_header(
+    dev: &NetIfaceSnapshot,
+    frame: &[u8],
+    priority: u32,
+) -> Option<Vec<u8>> {
+    if !active() || frame.len() < crate::pkt::ETH_HDR_LEN {
+        return None;
+    }
+    let (cookie, send) = dev.send_context()?;
+    if send as usize != vlan_dev_hard_start_xmit as usize {
+        return None;
+    }
+    let v = VLANS.lock().iter().find(|v| v.id == cookie).cloned()?;
+    if v.flags & VLAN_FLAG_REORDER_HDR != 0 {
+        return None;
+    }
+    let tci = v.vid | egress_qos_mask(&v, priority);
+    Some(insert_tag(frame, v.proto, tci))
 }
 
 /// `vlan_insert_tag`: a `(tpid, tci)` tag after the MAC addresses.

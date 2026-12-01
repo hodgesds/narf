@@ -2926,6 +2926,15 @@ impl NetIfaceSnapshot {
             }
         }
     }
+    /// The context send hook and its cookie (`dev->netdev_ops` of a device
+    /// registered with [`register_with_context`]).
+    pub(crate) fn send_context(&self) -> Option<(u64, SendCtxFn)> {
+        match self.driver_send {
+            SendDispatch::Context { cookie, send } => Some((cookie, send)),
+            SendDispatch::Plain(_) => None,
+        }
+    }
+
     /// `dev->type`: `ARPHRD_LOOPBACK` for `lo`, `ARPHRD_ETHER` otherwise.
     #[must_use]
     pub fn hatype(&self) -> u16 {
@@ -3020,6 +3029,20 @@ impl NetIfaceSnapshot {
         if self.link_layer != LinkLayer::Ethernet {
             return Err(());
         }
+        // `dev->header_ops->create` of a device whose stack-built frames
+        // need another link header than Ethernet's (`vlan_dev_hard_header`).
+        // A packet socket's frame arrives with its header built.
+        let rebuilt;
+        let (frame, protocol) = match origin.get() {
+            None => match crate::vlan::dev_hard_header(self, frame, info.priority) {
+                Some(f) => {
+                    rebuilt = f;
+                    (&rebuilt[..], crate::raw_sock::tx_protocol(&rebuilt))
+                }
+                None => (frame, protocol),
+            },
+            Some(_) => (frame, protocol),
+        };
         if let Some(driver) = self.tx_backpressure.clone() {
             return self.dev_queue_xmit(&driver, TxSkb::Lent(frame), meta, info, protocol, origin);
         }

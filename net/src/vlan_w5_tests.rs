@@ -611,3 +611,90 @@ fn vlan_tag_in(frame: &[u8], tpid: u16, tci: u16) -> Vec<u8> {
     v.extend_from_slice(&frame[12..]);
     v
 }
+
+/// The frames a tap on `ifindex` saw going out.
+fn outgoing(tap: &alloc::sync::Arc<crate::raw_sock::PacketSock>) -> Vec<Vec<u8>> {
+    let mut seen = Vec::new();
+    while let Ok(r) = tap.recv(false) {
+        if r.pkttype == crate::raw_sock::PACKET_OUTGOING {
+            seen.push(r.data);
+        }
+    }
+    seen
+}
+
+/// `vlan_dev_hard_header`: without `REORDER_HDR` the stack's frame on the
+/// VLAN device gets the tag in its header (the VID and the egress map's
+/// PCP for `skb->priority`), so the device's own tap sees it tagged; on a
+/// real device without tag insertion it goes out as it is. With
+/// insertion, `vlan_dev_hard_start_xmit` pops the in-band tag into
+/// `TxMeta::vlan_tag`. With `REORDER_HDR` the VLAN tap sees the frame
+/// untagged.
+fn smoke_vlan_hard_header_reorder_hdr_off() -> TestResult {
+    use crate::raw_sock::{PacketSock, ETH_P_ALL, SOCK_RAW};
+    let real = Real::new(0x7b07);
+    let r = (|| {
+        let flags = Some((0, vlan::VLAN_FLAG_REORDER_HDR));
+        let v = add_vlan(&real, "vw5h.20", 20, flags).map_err(|_| "newlink")?;
+        let r = (|| {
+            let mut a = args(vlan::SET_VLAN_EGRESS_PRIORITY_CMD, &v, 3, 5);
+            vlan::vlan_ioctl_handler(0, &mut a, true).map_err(|_| "egress map")?;
+            let ifindex = iface::ifindex_of(&v).ok_or("ifindex")?;
+            let tap = PacketSock::create(0, SOCK_RAW, 0, 212_992);
+            let _ = tap.bind(None, ifindex as i32, ETH_P_ALL.to_be());
+            let (full, _) = syn_pair();
+            let dev = iface::lookup(&v).ok_or("vlan dev")?;
+            let info = crate::iface::TxSkbInfo {
+                priority: 3,
+                rx_queue: None,
+            };
+            dev.xmit_meta_info(&full, crate::TxMeta::plain(), info)
+                .map_err(|_| "xmit")?;
+            // PCP 5 over VID 20: 0xA014.
+            let want = vlan_tag_in(&full, 0x8100, 0xA014);
+            let seen = outgoing(&tap);
+            let out = sent(real.cookie);
+            let ok_sw = seen == [want.clone()] && out.len() == 1 && out[0].0 == want;
+            // Tag insertion on the real device: popped into the meta.
+            iface::set_offloads(
+                &real.name,
+                crate::OffloadCapabilities {
+                    vlan_insert: true,
+                    ..Default::default()
+                },
+            );
+            let dev = iface::lookup(&v).ok_or("vlan dev")?;
+            dev.xmit_meta_info(&full, crate::TxMeta::plain(), info)
+                .map_err(|_| "xmit")?;
+            let seen_hw = outgoing(&tap);
+            let out = sent(real.cookie);
+            let ok_hw = seen_hw == [want.clone()]
+                && out.len() == 1
+                && out[0].0 == full
+                && out[0].1.vlan_tag == Some(0xA014);
+            // REORDER_HDR on again: the VLAN tap sees the frame untagged.
+            let mut a = args(vlan::SET_VLAN_FLAG_CMD, &v, vlan::VLAN_FLAG_REORDER_HDR, 1);
+            vlan::vlan_ioctl_handler(0, &mut a, true).map_err(|_| "flag")?;
+            dev.xmit_meta_info(&full, crate::TxMeta::plain(), Default::default())
+                .map_err(|_| "xmit")?;
+            let seen_on = outgoing(&tap);
+            let out = sent(real.cookie);
+            tap.release();
+            if !ok_sw {
+                return Err("REORDER_HDR off: header not tagged / not sent as built");
+            }
+            if !ok_hw {
+                return Err("REORDER_HDR off: in-band tag not popped into the hardware tag");
+            }
+            if seen_on != [full.clone()] || out.len() != 1 || out[0].1.vlan_tag != Some(0x0014) {
+                return Err("REORDER_HDR on: the VLAN tap did not see the frame untagged");
+            }
+            Ok(())
+        })();
+        del_vlan(&v);
+        r
+    })();
+    drop(real);
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("net/vlan", smoke_vlan_hard_header_reorder_hdr_off);

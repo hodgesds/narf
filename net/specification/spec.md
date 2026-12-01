@@ -2232,10 +2232,14 @@ default `ETH_P_8021Q`), `IFLA_VLAN_FLAGS` (`{flags, mask}`) and the
   `IFLA_VLAN_FLAGS {flags, ~0}` when non-zero, the QoS nests) and
   `IFLA_LINK`.
 
+Without `REORDER_HDR` the tag is part of the link header the stack (and a
+`SOCK_DGRAM` packet socket) builds on the device (`vlan_dev_hard_header`,
+`vlan::dev_hard_header`, run from `NetIfaceSnapshot::xmit_*` for a frame of
+no packet socket): the device's own taps and qdisc see it tagged, with the
+egress map's PCP for `skb->priority`.
+
 LINUX-GAP: GVRP / MVRP flags are kept and reported, no GARP / MRP
-applicant runs; NARF has no `vlan_dev_hard_header`, so with `REORDER_HDR`
-off transmitted frames are tagged in the send hook and the device's own
-outgoing taps see them untagged.
+applicant runs.
 
 ### Receive pumps in softirq context (`napi`)
 
