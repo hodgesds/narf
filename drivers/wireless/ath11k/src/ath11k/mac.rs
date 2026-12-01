@@ -1198,6 +1198,26 @@ pub enum LinkLoss {
     Supplicant { reason: u16, step: u32, detail: u32 },
 }
 
+/// `ath11k_mgmt_rx_event` (wmi.c): firmware delivers a unicast protected
+/// management frame already decrypted (`RX_FLAG_DECRYPTED`); for a frame
+/// that is not robust (`ieee80211_is_robust_mgmt_frame`, e.g. a shared-key
+/// Authentication) the IV and MIC are stripped too, so ath11k clears the
+/// Protected bit before mac80211 sees it. Returns that frame, or `None`
+/// when the frame passes unchanged (unprotected, group-addressed, or
+/// robust: the MFP path handles those).
+fn strip_decrypted_non_robust(f: &[u8]) -> Option<Vec<u8>> {
+    if f.len() < frame::MGMT_HDR_LEN {
+        return None;
+    }
+    let fc = u16::from_le_bytes([f[0], f[1]]);
+    if fc & frame::FCTL_PROTECTED == 0 || f[4] & 1 != 0 || sec::is_robust_mgmt(f) {
+        return None;
+    }
+    let mut plain = f.to_vec();
+    plain[..2].copy_from_slice(&(fc & !frame::FCTL_PROTECTED).to_le_bytes());
+    Some(plain)
+}
+
 /// The association in progress / established.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
@@ -4204,7 +4224,10 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 // frames to mac80211 while target DFS availability checks
                 // are in progress on the AP channel.
                 if self.pending.dfs_cac.is_none() {
-                    self.mgmt_rx(&m);
+                    match strip_decrypted_non_robust(m.frame) {
+                        Some(plain) => self.mgmt_rx(&MgmtRx { frame: &plain, ..m }),
+                        None => self.mgmt_rx(&m),
+                    }
                 }
             }
             WmiEvent::VdevStartResp(r) if Some(r.vdev_id) == our_vdev => {

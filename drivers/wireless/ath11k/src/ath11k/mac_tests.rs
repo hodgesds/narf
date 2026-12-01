@@ -4290,6 +4290,43 @@ fn smoke_ath11k_mac_roc_scan_init() -> TestResult {
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_mac_roc_scan_init);
 
+/// `ath11k_mgmt_rx_event`: a unicast protected frame arrives decrypted; a
+/// non-robust one (here a shared-key Authentication, transaction 3) also
+/// has IV/MIC stripped, so the Protected bit is cleared before mac80211 /
+/// cfg80211 registrations see it. A group-addressed protected frame keeps
+/// the bit (firmware delivers those encrypted), and an unprotected frame
+/// passes unchanged.
+fn smoke_ath11k_mac_mgmt_rx_clears_protected_non_robust() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        let _ = m.take_registered_mgmt_rx();
+        let auth = |da: &[u8; 6], protected: bool| {
+            let fc = frame::stype::AUTH | if protected { frame::FCTL_PROTECTED } else { 0 };
+            let mut f = frame::mgmt_hdr(fc, da, &BSSID, &BSSID);
+            f.extend_from_slice(&[1, 0, 3, 0, 0, 0]);
+            f
+        };
+        for f in [auth(&OWN, true), auth(&[0xff; 6], true), auth(&OWN, false)] {
+            w.lock().events.push_back(mgmt_rx_event(6, 40, 2437, 0, &f));
+        }
+        block(m.poll());
+        let got: Vec<Vec<u8>> = m
+            .take_registered_mgmt_rx()
+            .into_iter()
+            .map(|r| r.frame)
+            .collect();
+        ensure!(
+            got == [auth(&OWN, false), auth(&[0xff; 6], true), auth(&OWN, false)],
+            "unicast non-robust: Protected cleared; group / plain unchanged"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_mgmt_rx_clears_protected_non_robust
+);
+
 fn smoke_ath11k_mac_connect_negatives() -> TestResult {
     run(|| {
         // VDEV_START_RESP with a failure status.
