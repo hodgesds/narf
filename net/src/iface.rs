@@ -3572,6 +3572,113 @@ impl RxBatch<'_> {
         let handler: ResolvedRxHandler = unsafe { core::mem::transmute(handler) };
         handler(dev, frame, timestamp);
     }
+
+    /// [`Self::receive`] with the driver's receive metadata and recorded
+    /// RX queue (see [`on_native_rx_meta`]).
+    pub fn receive_meta(&mut self, frame: &mut [u8], meta: &crate::RxMeta, queue: Option<u16>) {
+        let handler = RX_META_HANDLER.load(Ordering::Acquire);
+        if handler == 0 {
+            return with_tag_reinserted(frame, meta, |bytes| {
+                self.receive(bytes, meta.timestamp_ns)
+            });
+        }
+        let Some(dev) = self.dev.as_ref() else {
+            let Some(name) = self.unknown.as_deref().filter(|n| !n.is_empty()) else {
+                return;
+            };
+            return on_native_rx_meta(name, frame, meta, queue);
+        };
+        let dev = dev.get();
+        self.packets += 1;
+        self.bytes += frame.len() as u64;
+        if frame.len() >= 6 && frame[0] & 1 != 0 && frame[..6] != [0xff; 6] {
+            self.multicast += 1;
+        }
+        // SAFETY: the pointer was installed with the RxMetaHandler signature.
+        let handler: RxMetaHandler = unsafe { core::mem::transmute(handler) };
+        handler(Some(dev), dev.name.as_str(), frame, meta, queue, true);
+    }
+}
+
+/// The stack's receive entry with the driver's metadata (Linux: the
+/// `sk_buff` fields a driver sets before `napi_gro_receive`): the ingress
+/// device when the caller resolved it, its name, the frame, the
+/// [`crate::RxMeta`] (stripped VLAN tag = `__vlan_hwaccel_put_tag`,
+/// checksum verdict = `skb->ip_summed` / `csum_level`, hash =
+/// `skb_set_hash`, hardware timestamp), the recorded RX queue
+/// (`skb_record_rx_queue`; `None` = not recorded) and whether the driver
+/// already ran XDP (native).
+type RxMetaHandler =
+    fn(Option<&NetIfaceSnapshot>, &str, &mut [u8], &crate::RxMeta, Option<u16>, bool);
+
+static RX_META_HANDLER: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the stack's metadata receive handler (`tcp_stack::init`).
+/// [`install_rx_handler`] replaces only the bytes-only entry's handler.
+pub fn install_rx_meta_handler(h: RxMetaHandler) {
+    RX_META_HANDLER.store(h as usize, Ordering::Release);
+}
+
+/// With no metadata handler installed, a frame whose tag the hardware
+/// stripped reaches the bytes-only entry with the tag back in place.
+fn with_tag_reinserted<R>(
+    frame: &mut [u8],
+    meta: &crate::RxMeta,
+    body: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    match meta.vlan_tag {
+        Some(tci) => {
+            let mut tagged = crate::vlan_reinsert(frame, tci);
+            body(&mut tagged)
+        }
+        None => body(frame),
+    }
+}
+
+/// `napi_gro_receive` with the skb metadata, for a driver that runs no XDP
+/// itself: the stack runs the interface's XDP program (generic XDP) and
+/// the software claims, then the protocol handlers. The frame is the
+/// wire bytes without a tag the hardware stripped (`meta.vlan_tag`). An
+/// unpublished (empty) name delivers nothing, as `publish::deliver_rx`.
+pub fn on_rx_frame_meta(name: &str, frame: &mut [u8], meta: &crate::RxMeta, queue: Option<u16>) {
+    rx_meta_by_name(name, frame, meta, queue, false)
+}
+
+/// [`on_rx_frame_meta`] for a frame whose native XDP action was PASS (the
+/// driver ran the program; the stack runs only the software claims).
+pub fn on_native_rx_meta(name: &str, frame: &mut [u8], meta: &crate::RxMeta, queue: Option<u16>) {
+    rx_meta_by_name(name, frame, meta, queue, true)
+}
+
+fn rx_meta_by_name(
+    name: &str,
+    frame: &mut [u8],
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+    native: bool,
+) {
+    if name.is_empty() {
+        return;
+    }
+    let handler = RX_META_HANDLER.load(Ordering::Acquire);
+    if handler == 0 {
+        return with_tag_reinserted(frame, meta, |bytes| {
+            if native {
+                on_native_rx_timestamped(name, bytes, meta.timestamp_ns)
+            } else {
+                on_rx_frame_from(name, bytes)
+            }
+        });
+    }
+    if monitor::HAS_MONITOR.load(Ordering::Acquire)
+        && lookup(name).is_some_and(|entry| entry.link_layer != LinkLayer::Ethernet)
+    {
+        return;
+    }
+    record_rx_frame(name, frame);
+    // SAFETY: the pointer was installed with the RxMetaHandler signature.
+    let handler: RxMetaHandler = unsafe { core::mem::transmute(handler) };
+    handler(None, name, frame, meta, queue, native);
 }
 
 impl Drop for RxBatch<'_> {

@@ -48,6 +48,7 @@ const TPACKET_V3: i32 = 2;
 pub const TP_STATUS_USER: u32 = 1 << 0;
 pub const TP_STATUS_VLAN_VALID: u32 = 1 << 4;
 pub const TP_STATUS_VLAN_TPID_VALID: u32 = 1 << 6;
+pub const TP_STATUS_CSUM_VALID: u32 = 1 << 7;
 
 /// `sizeof(struct packet_mreq)` and `sizeof(struct packet_mreq_max)`.
 const PACKET_MREQ_LEN: usize = 16;
@@ -223,6 +224,10 @@ impl SocketFile {
         buf[..copied].copy_from_slice(&record.data[..copied]);
         let auxdata = (flags & MSG_ERRQUEUE == 0 && sock.with_opts(|o| o.auxdata)).then(|| {
             let mut status = TP_STATUS_USER;
+            // `packet_recvmsg`: a received skb with `CHECKSUM_UNNECESSARY`.
+            if record.csum_valid {
+                status |= TP_STATUS_CSUM_VALID;
+            }
             let (tci, tpid) = match record.vlan {
                 Some(v) => {
                     status |= TP_STATUS_VLAN_VALID | TP_STATUS_VLAN_TPID_VALID;

@@ -641,6 +641,14 @@ pub fn run_xdp(iface: &str, frame: &mut [u8]) -> (XdpAction, usize) {
 /// must use. On a `Consumed` verdict the frame is already staged into UMEM +
 /// posted to the RX ring of the chosen socket. `len` never exceeds `frame.len()`.
 pub fn classify(iface_name: &str, frame: &mut [u8]) -> (Verdict, usize) {
+    classify_on(iface_name, frame, None)
+}
+
+/// [`classify`] for a frame whose RX queue the driver recorded
+/// (`skb_record_rx_queue`): a socket bound to another queue of the
+/// interface does not take it (`xsk_rcv_check`: `xs->queue_id !=
+/// xdp->rxq->queue_index`). `None` (queue not recorded) matches any queue.
+pub fn classify_on(iface_name: &str, frame: &mut [u8], queue: Option<u16>) -> (Verdict, usize) {
     // An XDP program runs first — ahead of the daemon claim and the flow
     // table, mirroring Linux, where XDP sits in front of everything in
     // `netif_receive_skb_core`. It takes the frame `&mut` (in-place header
@@ -664,10 +672,15 @@ pub fn classify(iface_name: &str, frame: &mut [u8]) -> (Verdict, usize) {
         // as `Pass` does, over the possibly-resized `frame[..len]`.
         (XdpAction::Pass | XdpAction::RedirectCpu { .. }, len) => len,
     };
-    (classify_after_xdp(iface_name, &frame[..len]), len)
+    (classify_after_xdp_on(iface_name, &frame[..len], queue), len)
 }
 /// Software claims after a native driver has already executed XDP.
 pub fn classify_after_xdp(iface_name: &str, packet: &[u8]) -> Verdict {
+    classify_after_xdp_on(iface_name, packet, None)
+}
+
+/// [`classify_after_xdp`] with the recorded RX queue (see [`classify_on`]).
+pub fn classify_after_xdp_on(iface_name: &str, packet: &[u8], queue: Option<u16>) -> Verdict {
     // Whole-NIC daemon attach — pure forward, no L3 parse needed.
     if let Some(sock) = daemon_socket(iface_name) {
         return stage_into_socket(&sock, packet);
@@ -684,7 +697,12 @@ pub fn classify_after_xdp(iface_name: &str, packet: &[u8]) -> Verdict {
         let g = CLAIMS.lock();
         // Table is pre-sorted most-specific-first; first match wins.
         g.iter()
-            .find(|c| c.socket.bound_iface().is_none_or(|n| n == iface_name) && c.key.matches(&key))
+            .find(|c| {
+                let bound = c.socket.bound_iface();
+                let queue_ok =
+                    bound.is_none() || queue.is_none_or(|q| c.socket.queue_id() == u32::from(q));
+                bound.is_none_or(|n| n == iface_name) && queue_ok && c.key.matches(&key)
+            })
             .map(|c| c.socket.clone())
     };
     match candidate {

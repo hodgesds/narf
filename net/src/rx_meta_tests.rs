@@ -1,0 +1,398 @@
+//! The stack's metadata receive entry (`iface::on_rx_frame_meta` /
+//! `on_native_rx_meta` / `RxBatch::receive_meta`): the skb fields a Linux
+//! driver sets before `napi_gro_receive` reach the protocol handlers.
+//!
+//! Expected values are Linux's:
+//! - `skb_csum_unnecessary` skips `tcp_v4_rcv` / `udp4_csum_init` /
+//!   `icmp_rcv` checksums; `ip_rcv_core` sums the IPv4 header regardless.
+//! - `__netif_receive_skb_core` → `check_vlan_id`: a hardware tag with a
+//!   non-zero VID and no VLAN device is `PACKET_OTHERHOST` (`ip_rcv_core`
+//!   drops it); a priority tag (VID 0) is cleared and the frame delivered.
+//! - `packet_rcv` sees `skb->vlan_tci` without re-parsing; cBPF
+//!   `SKF_AD_QUEUE` reads `skb->queue_mapping` = rx queue + 1
+//!   (`skb_record_rx_queue`), `SKF_AD_RXHASH` reads `skb->hash`;
+//!   `packet_recvmsg` sets `TP_STATUS_CSUM_VALID` under
+//!   `CHECKSUM_UNNECESSARY`.
+//! - `xsk_rcv_check`: a socket bound to queue N takes only queue N's frames.
+
+#![allow(dead_code)]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::iface;
+use crate::pkt::{
+    set_ipv4_checksum, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4, ETH_HDR_LEN,
+    IPV4_HDR_LEN, IP_PROTO_TCP,
+};
+use crate::pkt_tcp::{ipv4_pseudo_checksum, TcpHeader, FLAG_ACK, FLAG_SYN, TCP_HDR_MIN};
+use crate::RxMeta;
+
+const IFACE: &str = "rxmeta0";
+const MAC: [u8; 6] = [0x02, 0, 0, 0, 0x5d, 0x01];
+const LOCAL_IP: [u8; 4] = [10, 0, 93, 1];
+const PEER_IP: [u8; 4] = [10, 0, 93, 2];
+const PEER_MAC: [u8; 6] = [0x02, 0, 0, 0, 0x5d, 0x02];
+
+static TX: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+
+fn capture(frame: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+    TX.lock().push(frame.to_vec());
+    Ok(())
+}
+
+/// A clean stack with `IFACE` up at `LOCAL_IP` and the peer's MAC known.
+fn setup() {
+    crate::tcp::core::__reset_for_test();
+    crate::route::__reset_for_test();
+    crate::arp_cache::__reset_for_test();
+    crate::ifaddr::__reset_for_test();
+    crate::bypass::__reset_for_test();
+    crate::netfilter::__reset_all_for_test();
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    TX.lock().clear();
+    iface::register(IFACE, MAC, capture);
+    iface::set_link_state(IFACE, true);
+    iface::set_iface_ipv4_fields(IFACE, LOCAL_IP, PEER_IP);
+    iface::add_addr(IFACE, LOCAL_IP, 24);
+    crate::arp_cache::insert(IFACE, PEER_IP, PEER_MAC);
+    crate::tcp_stack::__arp_insert_legacy(PEER_IP, PEER_MAC);
+    crate::tcp_stack::init();
+}
+
+/// A SYN from the peer to `LOCAL_IP:port`, from `sport`.
+fn syn(sport: u16, port: u16) -> Vec<u8> {
+    let total = ETH_HDR_LEN + IPV4_HDR_LEN + TCP_HDR_MIN;
+    let mut frame = alloc::vec![0u8; total];
+    write_eth_header(&mut frame, MAC, PEER_MAC, ETHERTYPE_IPV4);
+    write_ipv4_header(
+        &mut frame[ETH_HDR_LEN..],
+        (IPV4_HDR_LEN + TCP_HDR_MIN) as u16,
+        IP_PROTO_TCP,
+        PEER_IP,
+        LOCAL_IP,
+    );
+    set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);
+    let off = ETH_HDR_LEN + IPV4_HDR_LEN;
+    let mut hdr = TcpHeader {
+        src_port: sport,
+        dst_port: port,
+        sequence: 0x1000,
+        acknowledgement: 0,
+        header_len: TCP_HDR_MIN as u8,
+        flags: FLAG_SYN,
+        window: 65535,
+        checksum: 0,
+        urgent_ptr: 0,
+        options: Vec::new(),
+    };
+    frame[off..off + TCP_HDR_MIN].copy_from_slice(&hdr.encode());
+    hdr.checksum = ipv4_pseudo_checksum(PEER_IP, LOCAL_IP, &frame[off..]);
+    frame[off..off + TCP_HDR_MIN].copy_from_slice(&hdr.encode());
+    frame
+}
+
+/// Whether a SYN-ACK to `sport` went out since the last call.
+fn answered(sport: u16) -> bool {
+    let off = ETH_HDR_LEN + IPV4_HDR_LEN;
+    let sent = core::mem::take(&mut *TX.lock());
+    sent.iter().any(|f| {
+        f.len() >= off + TCP_HDR_MIN
+            && u16::from_be_bytes([f[off + 2], f[off + 3]]) == sport
+            && f[off + 13] & (FLAG_SYN | FLAG_ACK) == (FLAG_SYN | FLAG_ACK)
+    })
+}
+
+fn unnecessary() -> RxMeta {
+    let mut m = RxMeta::default();
+    m.incr_checksum_unnecessary();
+    m
+}
+
+/// `__skb_incr_checksum_unnecessary` levels and `skb_csum_unnecessary`.
+fn smoke_rx_meta_checksum_levels() -> TestResult {
+    let mut m = RxMeta::default();
+    if m.csum_unnecessary() {
+        return TestResult::Fail("a fresh RxMeta is CHECKSUM_UNNECESSARY");
+    }
+    // csum_l4 alone (no level set) is the usual driver mapping.
+    m.csum_l4 = true;
+    if !m.csum_unnecessary() {
+        return TestResult::Fail("csum_l4 did not mean CHECKSUM_UNNECESSARY");
+    }
+    let mut m = RxMeta::default();
+    m.incr_checksum_unnecessary();
+    if m.csum_level != Some(0) {
+        return TestResult::Fail("NONE -> UNNECESSARY is not level 0");
+    }
+    for _ in 0..5 {
+        m.incr_checksum_unnecessary();
+    }
+    if m.csum_level != Some(crate::SKB_MAX_CSUM_LEVEL) {
+        return TestResult::Fail("the level went past SKB_MAX_CSUM_LEVEL");
+    }
+    let tagged = crate::vlan_reinsert(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 8, 0], 0x2064);
+    if tagged
+        != [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0x81, 0, 0x20, 0x64, 8, 0,
+        ]
+    {
+        return TestResult::Fail("vlan_reinsert did not put 81 00 TCI after the MACs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/rx-meta", smoke_rx_meta_checksum_levels);
+
+/// `CHECKSUM_UNNECESSARY` skips the TCP checksum but never the IPv4
+/// header checksum; without a level, a hardware-verified IP header alone
+/// (`csum_l3`) is not `CHECKSUM_UNNECESSARY`.
+fn smoke_rx_meta_checksum_unnecessary_skips_tcp_only() -> TestResult {
+    use crate::tcp_stack::rx_csum::{IP_HDR_ERRORS, TCP_CSUM_ERRORS};
+    use core::sync::atomic::Ordering::Relaxed;
+    const PORT: u16 = 24093;
+    setup();
+    if crate::tcp::core::listen(LOCAL_IP, PORT, 8).is_err() {
+        return TestResult::Fail("listen failed");
+    }
+    let off = ETH_HDR_LEN + IPV4_HDR_LEN;
+    let tcp_errs = TCP_CSUM_ERRORS.load(Relaxed);
+    let ip_errs = IP_HDR_ERRORS.load(Relaxed);
+
+    // A corrupted TCP checksum under CHECKSUM_UNNECESSARY is accepted.
+    let mut bad_tcp = syn(40001, PORT);
+    bad_tcp[off + 16] ^= 0x5a;
+    iface::on_rx_frame_meta(IFACE, &mut bad_tcp, &unnecessary(), None);
+    if !answered(40001) || TCP_CSUM_ERRORS.load(Relaxed) != tcp_errs {
+        return TestResult::Fail("CHECKSUM_UNNECESSARY did not skip the TCP checksum");
+    }
+
+    // The IPv4 header is summed regardless (`ip_rcv_core`).
+    let mut bad_ip = syn(40002, PORT);
+    bad_ip[ETH_HDR_LEN + 10] ^= 0x5a;
+    iface::on_rx_frame_meta(IFACE, &mut bad_ip, &unnecessary(), None);
+    if answered(40002) || IP_HDR_ERRORS.load(Relaxed) != ip_errs + 1 {
+        return TestResult::Fail("a bad IPv4 header checksum passed under CHECKSUM_UNNECESSARY");
+    }
+
+    // csum_l3 without a level is CHECKSUM_NONE: the TCP checksum is checked.
+    let mut l3_only = syn(40003, PORT);
+    l3_only[off + 16] ^= 0x5a;
+    let meta = RxMeta {
+        csum_l3: true,
+        ..RxMeta::default()
+    };
+    iface::on_rx_frame_meta(IFACE, &mut l3_only, &meta, None);
+    if answered(40003) || TCP_CSUM_ERRORS.load(Relaxed) != tcp_errs + 1 {
+        return TestResult::Fail("csum_l3 alone skipped the TCP checksum");
+    }
+
+    // The native entry honours it the same way.
+    let mut native = syn(40004, PORT);
+    native[off + 16] ^= 0x5a;
+    iface::on_native_rx_meta(IFACE, &mut native, &unnecessary(), Some(0));
+    if !answered(40004) {
+        return TestResult::Fail("the native metadata entry re-verified the TCP checksum");
+    }
+    let mut batch = iface::rx_batch(IFACE);
+    let mut batched = syn(40005, PORT);
+    batched[off + 16] ^= 0x5a;
+    batch.receive_meta(&mut batched, &unnecessary(), Some(0));
+    drop(batch);
+    if !answered(40005) {
+        return TestResult::Fail("RxBatch::receive_meta re-verified the TCP checksum");
+    }
+    iface::set_link_state(IFACE, false);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/rx-meta",
+    smoke_rx_meta_checksum_unnecessary_skips_tcp_only
+);
+
+/// A hardware-stripped tag: VID != 0 is `PACKET_OTHERHOST` (dropped by
+/// `ip_rcv_core`), a priority tag (VID 0, PCP 5) is cleared and the SYN
+/// answered.
+fn smoke_rx_meta_vlan_tag_other_host_and_priority() -> TestResult {
+    const PORT: u16 = 24094;
+    setup();
+    if crate::tcp::core::listen(LOCAL_IP, PORT, 8).is_err() {
+        return TestResult::Fail("listen failed");
+    }
+    let vid100 = RxMeta {
+        vlan_tag: Some(0x0064),
+        ..RxMeta::default()
+    };
+    let mut f = syn(40011, PORT);
+    iface::on_rx_frame_meta(IFACE, &mut f, &vid100, None);
+    if answered(40011) {
+        return TestResult::Fail("a VID 100 frame with no VLAN device reached TCP");
+    }
+    let prio = RxMeta {
+        vlan_tag: Some(0xA000),
+        ..RxMeta::default()
+    };
+    let mut f = syn(40012, PORT);
+    iface::on_rx_frame_meta(IFACE, &mut f, &prio, None);
+    if !answered(40012) {
+        return TestResult::Fail("a priority-tagged (VID 0) frame was not delivered");
+    }
+    iface::set_link_state(IFACE, false);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/rx-meta",
+    smoke_rx_meta_vlan_tag_other_host_and_priority
+);
+
+/// `struct sock_filter` image from `(code, jt, jf, k)`.
+fn cbpf(insns: &[(u16, u8, u8, u32)]) -> Option<alloc::sync::Arc<crate::cbpf::Program>> {
+    let mut image = Vec::new();
+    for &(code, jt, jf, k) in insns {
+        image.extend_from_slice(&code.to_ne_bytes());
+        image.push(jt);
+        image.push(jf);
+        image.extend_from_slice(&k.to_ne_bytes());
+    }
+    crate::cbpf::Program::from_bytes(&image).map(alloc::sync::Arc::new)
+}
+
+/// AF_PACKET sees the skb the driver built: the hardware tag in
+/// `tp_vlan_tci` with the frame left as received, `TP_STATUS_CSUM_VALID`,
+/// `SKF_AD_QUEUE` = queue + 1 and `SKF_AD_RXHASH` = the hash.
+fn smoke_rx_meta_packet_tap_sees_skb_fields() -> TestResult {
+    use crate::cbpf::{SKF_AD_OFF, SKF_AD_QUEUE, SKF_AD_RXHASH};
+    use crate::raw_sock::{PacketSock, ETH_P_ALL, PACKET_OUTGOING, SOCK_RAW};
+    setup();
+    let Some(ifindex) = iface::ifindex_of(IFACE) else {
+        return TestResult::Fail("no ifindex");
+    };
+    let open = || {
+        let s = PacketSock::create(0, SOCK_RAW, 0, 212_992);
+        let _ = s.bind(None, ifindex as i32, ETH_P_ALL.to_be());
+        s
+    };
+    let plain = open();
+    // `ld [SKF_AD_QUEUE]; ret a`: the snap length is queue_mapping.
+    let queue = open();
+    let Some(q_prog) = cbpf(&[(0x20, 0, 0, SKF_AD_OFF + SKF_AD_QUEUE), (0x16, 0, 0, 0)]) else {
+        return TestResult::Fail("queue filter refused");
+    };
+    queue.set_filter(Some(q_prog));
+    // `ld [SKF_AD_RXHASH]; jeq #0x5eed1234, accept, drop`.
+    let hash = open();
+    let Some(h_prog) = cbpf(&[
+        (0x20, 0, 0, SKF_AD_OFF + SKF_AD_RXHASH),
+        (0x15, 0, 1, 0x5eed_1234),
+        (0x06, 0, 0, 0xffff),
+        (0x06, 0, 0, 0),
+    ]) else {
+        return TestResult::Fail("hash filter refused");
+    };
+    hash.set_filter(Some(h_prog));
+
+    // Received records only: the RSTs the stack sends back are tapped too.
+    let incoming = |s: &PacketSock| {
+        let mut v = Vec::new();
+        while let Ok(r) = s.recv(false) {
+            if r.pkttype != PACKET_OUTGOING {
+                v.push(r);
+            }
+        }
+        v
+    };
+
+    let mut frame = syn(40021, 24095);
+    let sent = frame.clone();
+    let mut meta = unnecessary();
+    meta.vlan_tag = Some(0xA000);
+    meta.rx_hash = 0x5eed_1234;
+    meta.rx_hash_type = crate::RxHashType::L4;
+    iface::on_rx_frame_meta(IFACE, &mut frame, &meta, Some(3));
+    let p = incoming(&plain);
+    let q = incoming(&queue);
+    let h = incoming(&hash);
+    // A hash the filter does not match is dropped by it.
+    let mut other = syn(40022, 24095);
+    meta.rx_hash = 7;
+    iface::on_rx_frame_meta(IFACE, &mut other, &meta, Some(3));
+    let h2 = incoming(&hash);
+    let _ = incoming(&plain);
+    let _ = incoming(&queue);
+    // The bytes-only entry: no queue recorded, no checksum verdict.
+    let mut bytes = syn(40023, 24095);
+    crate::tcp_stack::rx_handler(IFACE, &mut bytes);
+    let q0 = incoming(&queue);
+    let p0 = incoming(&plain);
+    for s in [&plain, &queue, &hash] {
+        s.release();
+    }
+    iface::set_link_state(IFACE, false);
+    match p.first() {
+        Some(r) if r.vlan == Some((0xA000, 0x8100)) && r.data == sent && r.csum_valid => {}
+        Some(_) => return TestResult::Fail("tap record lost the tag, the bytes or CSUM_VALID"),
+        None => return TestResult::Fail("ETH_P_ALL tap received nothing"),
+    }
+    if q.len() != 1 || q[0].data.len() != 4 {
+        return TestResult::Fail("SKF_AD_QUEUE was not rx queue + 1");
+    }
+    if h.len() != 1 || !h2.is_empty() {
+        return TestResult::Fail("SKF_AD_RXHASH did not read the driver's hash");
+    }
+    if !q0.is_empty() {
+        return TestResult::Fail("SKF_AD_QUEUE was not 0 with no queue recorded");
+    }
+    if p0.len() != 1 || p0[0].csum_valid || p0[0].vlan.is_some() {
+        return TestResult::Fail("the bytes-only entry reported CSUM_VALID or a tag");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/rx-meta", smoke_rx_meta_packet_tap_sees_skb_fields);
+
+/// `xsk_rcv_check`: a socket bound to queue 1 takes only queue 1's frames;
+/// a frame without a recorded queue (bytes-only drivers) still matches.
+fn smoke_rx_meta_xsk_queue_binding() -> TestResult {
+    use crate::bypass::{classifier, FlowKey, UmemSlot, Verdict, XdpSocket};
+    setup();
+    let umem = match crate::bypass::Umem::register(8192, 2048) {
+        Ok(u) => u,
+        Err(_) => return TestResult::Skip("Umem::register NoMemory (no DMA in test env)"),
+    };
+    let mut parts = XdpSocket::create(umem);
+    for i in 0..4 {
+        let _ = parts.fill_prod.try_send(
+            UmemSlot {
+                frame_idx: i,
+                len: 0,
+            }
+            .pack(),
+        );
+    }
+    if parts
+        .socket
+        .bind(alloc::string::String::from(IFACE), 1)
+        .is_err()
+    {
+        return TestResult::Fail("bind to queue 1 failed");
+    }
+    if classifier::register_flow(FlowKey::default(), parts.socket.clone()).is_err() {
+        return TestResult::Fail("register_flow failed");
+    }
+    let frame = syn(40031, 24096);
+    let other_queue = classifier::classify_after_xdp_on(IFACE, &frame, Some(0));
+    let own_queue = classifier::classify_after_xdp_on(IFACE, &frame, Some(1));
+    let unrecorded = classifier::classify_after_xdp_on(IFACE, &frame, None);
+    crate::bypass::__reset_for_test();
+    iface::set_link_state(IFACE, false);
+    if other_queue != Verdict::PassThrough {
+        return TestResult::Fail("a queue-1 socket took a queue-0 frame");
+    }
+    if own_queue != Verdict::Consumed || unrecorded != Verdict::Consumed {
+        return TestResult::Fail("a queue-1 socket missed its own (or an unrecorded) frame");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/rx-meta", smoke_rx_meta_xsk_queue_binding);

@@ -188,5 +188,6 @@ pub(crate) fn rx_metadata(status: u32, hash: u32) -> RxMeta {
         vlan_tag: None,
         gro_segs: 1,
         rx_hash: hash,
+        ..RxMeta::default()
     }
 }

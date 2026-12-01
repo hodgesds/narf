@@ -192,6 +192,9 @@ pub struct PacketRecord {
     pub net_off: u16,
     /// `tp_vlan_tci` / `tp_vlan_tpid` when `TP_STATUS_VLAN_VALID` applies.
     pub vlan: Option<(u16, u16)>,
+    /// `TP_STATUS_CSUM_VALID`: a received frame (not `PACKET_OUTGOING`)
+    /// whose driver set `CHECKSUM_UNNECESSARY` (`skb_csum_unnecessary`).
+    pub csum_valid: bool,
     /// `skb->tstamp` (CLOCK_REALTIME) taken at enqueue.
     pub tstamp_secs: i64,
     pub tstamp_nanos: u32,
@@ -636,6 +639,8 @@ impl PacketSock {
             ifindex: dev.ifindex,
             hatype: dev.hatype,
             vlan: skb.vlan,
+            queue_mapping: skb.queue_mapping,
+            hash: skb.hash,
         };
         let mut snaplen = len;
         if let Some(filter) = &g.filter {
@@ -706,6 +711,9 @@ impl PacketSock {
             protocol,
             net_off: (skb.net_off - data_off) as u16,
             vlan,
+            // `packet_recvmsg`: `skb->pkt_type != PACKET_OUTGOING &&
+            // skb_csum_unnecessary(skb)`.
+            csum_valid: skb.pkt_type != PACKET_OUTGOING && skb.csum_unnecessary,
             tstamp_secs: wall.secs,
             tstamp_nanos: wall.nanos,
             hardware_ns: skb.hardware_ns,
@@ -867,6 +875,7 @@ impl PacketSock {
                         protocol,
                         net_off: 14,
                         vlan: None,
+                        csum_valid: false,
                         tstamp_secs: 0,
                         tstamp_nanos: 0,
                         hardware_ns: None,
@@ -1042,6 +1051,13 @@ struct Skb<'a> {
     pkt_type: u8,
     /// A tag split off the frame (`skb_vlan_tag_present`).
     vlan: Option<(u16, u16)>,
+    /// `skb->queue_mapping`: the recorded RX queue + 1
+    /// (`skb_record_rx_queue`), 0 when none was recorded.
+    queue_mapping: u16,
+    /// `skb->hash` as the driver set it (`skb_set_hash`).
+    hash: u32,
+    /// `skb_csum_unnecessary`.
+    csum_unnecessary: bool,
 }
 
 impl Skb<'_> {
@@ -1137,6 +1153,9 @@ pub(crate) fn monitor_receive(dev: &NetIfaceSnapshot, frame: &[u8]) {
         pkt_type: PACKET_OTHERHOST,
         vlan: None,
         hardware_ns: None,
+        queue_mapping: 0,
+        hash: 0,
+        csum_unnecessary: false,
     };
     for sock in hooks(dev.net_ns_id, dev.ifindex, |num| {
         num == ETH_P_ALL || num == ETH_P_802_2
@@ -1152,6 +1171,25 @@ pub fn netif_receive(dev: &NetIfaceSnapshot, frame: &[u8]) {
     netif_receive_timestamped(dev, frame, None)
 }
 pub fn netif_receive_timestamped(dev: &NetIfaceSnapshot, frame: &[u8], timestamp: Option<u64>) {
+    let meta = crate::RxMeta {
+        timestamp_ns: timestamp,
+        ..crate::RxMeta::default()
+    };
+    netif_receive_meta(dev, frame, &meta, None)
+}
+
+/// [`netif_receive_timestamped`] with the driver's receive metadata: a
+/// hardware-stripped tag is already `skb->vlan_tci` (`skb_vlan_untag`
+/// leaves it alone), the hash, checksum verdict and recorded RX queue
+/// (`queue`, `skb_record_rx_queue`) ride on the skb the hooks see.
+pub fn netif_receive_meta(
+    dev: &NetIfaceSnapshot,
+    frame: &[u8],
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+) {
+    let timestamp = meta.timestamp_ns;
+    let queue_mapping = queue.map_or(0, |q| q.wrapping_add(1));
     if dev.link_layer != crate::iface::LinkLayer::Ethernet
         || RUNNING.load(Ordering::Acquire) == 0
         || frame.len() < ETH_HDR_LEN
@@ -1165,10 +1203,12 @@ pub fn netif_receive_timestamped(dev: &NetIfaceSnapshot, frame: &[u8], timestamp
     }
     let pkt_type = eth_pkt_type(frame, &dev);
     let mut protocol = eth_proto(frame, 12);
-    // `if (eth_type_vlan(skb->protocol)) skb = skb_vlan_untag(skb);`
+    // `if (eth_type_vlan(skb->protocol)) skb = skb_vlan_untag(skb);` —
+    // which returns at once when the driver already put a tag
+    // (`__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), tci)`).
     let mut owned: Option<Vec<u8>> = None;
-    let mut vlan = None;
-    if eth_type_vlan(protocol) {
+    let mut vlan = meta.vlan_tag.map(|tci| (tci, ETH_P_8021Q));
+    if vlan.is_none() && eth_type_vlan(protocol) {
         if let Some((untagged, tag, inner)) = vlan_untag(frame, protocol) {
             owned = Some(untagged);
             vlan = Some(tag);
@@ -1186,6 +1226,9 @@ pub fn netif_receive_timestamped(dev: &NetIfaceSnapshot, frame: &[u8], timestamp
             protocol,
             pkt_type,
             vlan,
+            queue_mapping,
+            hash: meta.rx_hash,
+            csum_unnecessary: meta.csum_unnecessary(),
         };
         for sock in hooks(ns, dev.ifindex, |num| num == ETH_P_ALL) {
             sock.rcv(&dev, &skb);
@@ -1221,6 +1264,9 @@ pub fn netif_receive_timestamped(dev: &NetIfaceSnapshot, frame: &[u8], timestamp
         protocol,
         pkt_type,
         vlan: None,
+        queue_mapping,
+        hash: meta.rx_hash,
+        csum_unnecessary: meta.csum_unnecessary(),
     };
     // `ptype_base[protocol]` plus the device's specific list.
     for sock in hooks(ns, dev.ifindex, |num| num == protocol && num != ETH_P_ALL) {
@@ -1267,6 +1313,9 @@ pub fn dev_queue_xmit_nit(
         protocol,
         pkt_type: PACKET_OUTGOING,
         vlan: None,
+        queue_mapping: 0,
+        hash: 0,
+        csum_unnecessary: false,
     };
     for sock in hooks(dev.net_ns_id, dev.ifindex, |num| num == ETH_P_ALL) {
         if origin.is_some_and(|o| core::ptr::eq(o, Arc::as_ptr(&sock))) {

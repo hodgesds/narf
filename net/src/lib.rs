@@ -177,6 +177,8 @@ mod tcp_robust_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tcp_timer_e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod rx_meta_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod tls_client_tests;
@@ -1260,6 +1262,77 @@ pub struct RxMeta {
     /// Flow hash the device (RSS) or software computed over the 4-tuple, for
     /// queue steering. 0 = none provided.
     pub rx_hash: u32,
+    /// What `rx_hash` covers: the type Linux drivers pass to
+    /// `skb_set_hash(skb, hash, type)`. Only [`RxHashType::L4`] sets
+    /// `skb->l4_hash`.
+    pub rx_hash_type: RxHashType,
+    /// The driver's own `CHECKSUM_UNNECESSARY` verdict: `Some(level)` is
+    /// `skb->ip_summed = CHECKSUM_UNNECESSARY` with `skb->csum_level =
+    /// level`, as `__skb_incr_checksum_unnecessary` leaves them (level 0:
+    /// one checksum verified; each further level one more). `None`: the
+    /// driver set no level, and [`RxMeta::csum_unnecessary`] follows
+    /// `csum_l4` (the usual Linux mapping: `CHECKSUM_UNNECESSARY` when the
+    /// TCP/UDP checksum verified).
+    pub csum_level: Option<u8>,
+}
+
+/// Linux `enum pkt_hash_types`: the coverage of a receive hash
+/// (`skb_set_hash`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum RxHashType {
+    /// `PKT_HASH_TYPE_NONE`: a hash of unknown coverage.
+    #[default]
+    None,
+    /// `PKT_HASH_TYPE_L2`.
+    L2,
+    /// `PKT_HASH_TYPE_L3`.
+    L3,
+    /// `PKT_HASH_TYPE_L4`: over the 4-tuple (`skb->l4_hash = 1`).
+    L4,
+}
+
+/// `SKB_MAX_CSUM_LEVEL`.
+pub const SKB_MAX_CSUM_LEVEL: u8 = 3;
+
+/// `VLAN_VID_MASK`.
+pub const VLAN_VID_MASK: u16 = 0x0fff;
+
+impl RxMeta {
+    /// `skb_csum_unnecessary`: `ip_summed == CHECKSUM_UNNECESSARY`, so the
+    /// stack skips the transport checksum. The IPv4 header checksum is
+    /// verified in software regardless (`ip_rcv_core`).
+    pub fn csum_unnecessary(&self) -> bool {
+        self.csum_level.is_some() || self.csum_l4
+    }
+
+    /// `__skb_incr_checksum_unnecessary`: `CHECKSUM_NONE` becomes
+    /// `CHECKSUM_UNNECESSARY` level 0; an existing level goes up by one,
+    /// to at most `SKB_MAX_CSUM_LEVEL`.
+    pub fn incr_checksum_unnecessary(&mut self) {
+        self.csum_level = Some(match self.csum_level {
+            None => 0,
+            Some(l) if l < SKB_MAX_CSUM_LEVEL => l + 1,
+            Some(l) => l,
+        });
+    }
+
+    /// `skb->l4_hash`.
+    pub fn l4_hash(&self) -> bool {
+        self.rx_hash_type == RxHashType::L4
+    }
+}
+
+/// Insert a stripped 802.1Q tag back after the MAC addresses
+/// (`vlan_insert_tag` with `ETH_P_8021Q`): what a receive entry that
+/// takes bytes only needs for a frame whose tag the hardware stripped.
+pub fn vlan_reinsert(bytes: &[u8], tci: u16) -> Vec<u8> {
+    let mut v = Vec::with_capacity(bytes.len() + 4);
+    let split = bytes.len().min(12);
+    v.extend_from_slice(&bytes[..split]);
+    v.extend_from_slice(&0x8100u16.to_be_bytes());
+    v.extend_from_slice(&tci.to_be_bytes());
+    v.extend_from_slice(&bytes[split..]);
+    v
 }
 
 /// Capabilities of the frame-ring offload path, not just the underlying silicon.

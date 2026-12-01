@@ -9270,6 +9270,8 @@ fn cbpf_view(frame: &[u8], data_off: usize) -> crate::cbpf::SkbView<'_> {
         ifindex: 7,
         hatype: 1,
         vlan: Some((0x2005, 0x8100)),
+        queue_mapping: 0,
+        hash: 0,
     }
 }
 
@@ -9458,6 +9460,8 @@ fn smoke_cbpf_nlattr_lookup() -> TestResult {
         ifindex: 0,
         hatype: 0,
         vlan: None,
+        queue_mapping: 0,
+        hash: 0,
     };
     let find = |ty: u32| {
         cbpf_prog(&[

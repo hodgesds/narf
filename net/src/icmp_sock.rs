@@ -681,6 +681,20 @@ pub fn on_icmp_rx_meta(
     icmp_body: &[u8],
     meta: EchoRxMeta,
 ) {
+    on_icmp_rx_csum(net_ns_id, src_ip, dst_ip, icmp_body, meta, false)
+}
+
+/// [`on_icmp_rx_meta`] for a packet whose driver set
+/// `CHECKSUM_UNNECESSARY`: `icmp_rcv` → `skb_checksum_simple_validate`
+/// skips the ICMP checksum.
+pub fn on_icmp_rx_csum(
+    net_ns_id: u64,
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    icmp_body: &[u8],
+    meta: EchoRxMeta,
+    csum_unnecessary: bool,
+) {
     if icmp_body.len() < 4 {
         return;
     }
@@ -688,7 +702,7 @@ pub fn on_icmp_rx_meta(
     let icmp_code = icmp_body[1];
 
     // Verify checksum.
-    if ip_checksum(icmp_body) != 0 {
+    if !csum_unnecessary && ip_checksum(icmp_body) != 0 {
         return;
     }
 

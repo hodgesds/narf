@@ -445,10 +445,10 @@ pub fn __neigh_timer_pending(name: &str, ip: [u8; 4]) -> Option<bool> {
 /// `XDP_REDIRECT` — retransmit), so downstream code sees the *possibly-
 /// modified* frame, which is exactly what those verdicts must reflect.
 pub fn rx_handler(iface_name: &str, frame: &mut [u8]) {
-    rx_handler_inner(iface_name, frame, false, None)
+    rx_handler_inner(iface_name, frame, false, &bytes_only(None), None)
 }
 pub fn rx_handler_native(iface_name: &str, frame: &mut [u8], timestamp: Option<u64>) {
-    rx_handler_inner(iface_name, frame, true, timestamp)
+    rx_handler_inner(iface_name, frame, true, &bytes_only(timestamp), None)
 }
 /// [`rx_handler_native`] for a caller that already holds the ingress device
 /// (`iface::RxBatch`): no registry lookup and no allocation per frame.
@@ -457,22 +457,62 @@ pub fn rx_handler_native_resolved(
     frame: &mut [u8],
     timestamp: Option<u64>,
 ) {
-    rx_handler_with(Some(dev), dev.name.as_str(), frame, true, timestamp)
+    rx_handler_with(
+        Some(dev),
+        dev.name.as_str(),
+        frame,
+        true,
+        &bytes_only(timestamp),
+        None,
+    )
 }
-fn rx_handler_inner(iface_name: &str, frame: &mut [u8], native: bool, timestamp: Option<u64>) {
+/// The metadata receive entry (`iface::install_rx_meta_handler`): the
+/// skb fields the driver set — a stripped VLAN tag (`skb->vlan_tci`), the
+/// checksum verdict (`ip_summed` / `csum_level`), the hash
+/// (`skb_set_hash`), the hardware timestamp — and the recorded RX queue
+/// (`skb_record_rx_queue`).
+pub fn rx_handler_meta(
+    dev: Option<&iface::NetIfaceSnapshot>,
+    iface_name: &str,
+    frame: &mut [u8],
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+    native: bool,
+) {
+    match dev {
+        Some(dev) => rx_handler_with(Some(dev), iface_name, frame, native, meta, queue),
+        None => rx_handler_inner(iface_name, frame, native, meta, queue),
+    }
+}
+/// What a bytes-only receive entry knows about a frame: its hardware
+/// timestamp at most.
+fn bytes_only(timestamp: Option<u64>) -> crate::RxMeta {
+    crate::RxMeta {
+        timestamp_ns: timestamp,
+        ..crate::RxMeta::default()
+    }
+}
+fn rx_handler_inner(
+    iface_name: &str,
+    frame: &mut [u8],
+    native: bool,
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+) {
     let ingress = if iface_name.is_empty() {
         None
     } else {
         iface::lookup(iface_name)
     };
-    rx_handler_with(ingress.as_ref(), iface_name, frame, native, timestamp)
+    rx_handler_with(ingress.as_ref(), iface_name, frame, native, meta, queue)
 }
 fn rx_handler_with(
     ingress: Option<&iface::NetIfaceSnapshot>,
     iface_name: &str,
     frame: &mut [u8],
     native: bool,
-    timestamp: Option<u64>,
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
 ) {
     if frame.len() < ETH_HDR_LEN {
         return;
@@ -512,13 +552,15 @@ fn rx_handler_with(
     // (`bpf_xdp_adjust_head`/`_tail`). The effective packet is `frame[..len]`;
     // everything below transmits or delivers that window rather than the
     // original slice.
+    // The recorded RX queue reaches the claims, so a socket bound to one
+    // queue sees only that queue's frames (`xsk_rcv_check`).
     let (verdict, len) = if native {
         (
-            crate::bypass::classifier::classify_after_xdp(bypass_iface, frame),
+            crate::bypass::classifier::classify_after_xdp_on(bypass_iface, frame, queue),
             frame.len(),
         )
     } else {
-        crate::bypass::classifier::classify(bypass_iface, frame)
+        crate::bypass::classifier::classify_on(bypass_iface, frame, queue)
     };
     match verdict {
         crate::bypass::classifier::Verdict::Consumed => return,
@@ -590,8 +632,22 @@ fn rx_handler_with(
         }
     };
     if let Some(dev) = tap_dev {
-        crate::raw_sock::netif_receive_timestamped(dev, frame, timestamp);
+        crate::raw_sock::netif_receive_meta(dev, frame, meta, queue);
     }
+
+    // `__netif_receive_skb_core` → `check_vlan_id`: with no VLAN device
+    // (NARF has none) a hardware-stripped tag with a non-zero VID makes the
+    // frame `PACKET_OTHERHOST`, which `ip_rcv_core`, `arp_rcv` and
+    // `ipv6_rcv` drop; a priority tag (VID 0) is cleared
+    // (`__vlan_hwaccel_clear_tag`) and the frame goes on untagged. A tag
+    // still in the frame takes the bytes path below (dropped by ethertype).
+    if meta
+        .vlan_tag
+        .is_some_and(|tci| tci & crate::VLAN_VID_MASK != 0)
+    {
+        return;
+    }
+    let csum = RxCsum::from_meta(meta);
 
     // Software GRO coalesces in-order TCP segments into one large frame before
     // L3 dispatch, cutting per-segment stack work on the receive side. It holds
@@ -601,19 +657,52 @@ fn rx_handler_with(
     //   * interfaces that have not opted in (GRO stays disabled by default).
     // Linux ref: `napi_gro_receive` sits exactly here — after the `packet_rcv`
     // AF_PACKET taps and before the protocol handlers.
-    if ingress.is_some_and(|dev| dev.software_gro) && iface_name != "lo" {
-        gro_rx::offer(iface_name, net_ns_id, frame);
+    // A frame that carried a hardware tag skips GRO: Linux GRO keeps
+    // flows with different `vlan_tci` apart (`gro_list_prepare`), which
+    // the coalescer's flow key does not.
+    if ingress.is_some_and(|dev| dev.software_gro) && iface_name != "lo" && meta.vlan_tag.is_none()
+    {
+        gro_rx::offer(iface_name, net_ns_id, frame, csum);
     } else {
-        dispatch_l3(_iface_name, net_ns_id, frame, false);
+        dispatch_l3(_iface_name, net_ns_id, frame, csum);
+    }
+}
+
+/// The checksum state a received frame reaches the protocol handlers with.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct RxCsum {
+    /// GRO already summed the IPv4 header (software GRO only: Linux
+    /// always re-verifies it in `ip_rcv_core`).
+    hdr: bool,
+    /// `skb_csum_unnecessary`: the transport checksum need not be verified
+    /// (GRO validated it, or the driver set `CHECKSUM_UNNECESSARY`).
+    l4: bool,
+}
+
+impl RxCsum {
+    /// GRO's verdict: header and TCP checksum both summed.
+    const GRO: Self = Self {
+        hdr: true,
+        l4: true,
+    };
+
+    /// The driver's verdict: `CHECKSUM_UNNECESSARY` covers the transport
+    /// checksum, never the IPv4 header.
+    fn from_meta(meta: &crate::RxMeta) -> Self {
+        Self {
+            hdr: false,
+            l4: meta.csum_unnecessary(),
+        }
     }
 }
 
 /// Parse L2 and hand the frame to the ARP, IPv4 or IPv6 protocol handler.
 /// Split out of `rx_handler` so the GRO path can dispatch a coalesced frame
-/// through the identical sequence. `csum_verified` is Linux's
-/// `CHECKSUM_UNNECESSARY`: GRO already validated the IPv4 header and TCP
-/// checksums, so they are not summed a second time.
-fn dispatch_l3(iface_name: Option<&str>, net_ns_id: u64, frame: &[u8], csum_verified: bool) {
+/// through the identical sequence. `csum` is Linux's `CHECKSUM_UNNECESSARY`
+/// state: GRO already validated the IPv4 header and TCP checksums, and a
+/// driver may have verified the transport checksum, so those are not summed
+/// a second time.
+fn dispatch_l3(iface_name: Option<&str>, net_ns_id: u64, frame: &[u8], csum: RxCsum) {
     let (eth, body) = match parse_eth_header(frame) {
         Some(t) => t,
         None => return,
@@ -621,7 +710,7 @@ fn dispatch_l3(iface_name: Option<&str>, net_ns_id: u64, frame: &[u8], csum_veri
     match eth.ethertype {
         ETHERTYPE_ARP => handle_arp_on_in(body, net_ns_id, iface_name),
         ETHERTYPE_IPV4 => {
-            handle_ipv4(body, net_ns_id, iface_name.unwrap_or(""), csum_verified);
+            handle_ipv4(body, net_ns_id, iface_name.unwrap_or(""), csum);
         }
         ETHERTYPE_IPV6 => {
             // The IPv6 stack resolves its namespace from the iface name
@@ -638,7 +727,7 @@ fn dispatch_l3(iface_name: Option<&str>, net_ns_id: u64, frame: &[u8], csum_veri
             // exist on main yet; switching the arm once #2038 lands is a
             // one-line follow-up.
             if ipv6_deliver_locally(net_ns_id, body) {
-                let _ = crate::ipv6_stack::rx_frame(iface_name.unwrap_or(""), body);
+                let _ = crate::ipv6_stack::rx_frame_csum(iface_name.unwrap_or(""), body, csum.l4);
             }
         }
         _ => {}
@@ -666,7 +755,7 @@ fn ipv6_deliver_locally(net_ns_id: u64, body: &[u8]) -> bool {
 /// of data L1/L2-local and lock-free across cores; the per-CPU lock guards
 /// against a mid-poll task migration or a nested RX only.
 mod gro_rx {
-    use super::{dispatch_l3, iface, IrqSafeSpinLock};
+    use super::{dispatch_l3, iface, IrqSafeSpinLock, RxCsum};
     use crate::gro::{Disposition, Gro};
 
     const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
@@ -682,16 +771,17 @@ mod gro_rx {
     /// lock is dropped before dispatch so the protocol handlers never run under
     /// it. Released frames all carry the ingress iface they were offered under,
     /// so the current `net_ns_id` applies to every one.
-    pub fn offer(iface_name: &str, net_ns_id: u64, frame: &[u8]) {
+    pub fn offer(iface_name: &str, net_ns_id: u64, frame: &[u8], csum: RxCsum) {
         // An empty Vec does not allocate: a frame GRO neither holds nor
         // flushes for costs no copy and no allocation.
         let mut released = alloc::vec::Vec::new();
         let disposition = TABLES[cpu()].lock().offer(iface_name, frame, &mut released);
         for (_tag, f) in released {
-            dispatch_l3(Some(iface_name), net_ns_id, &f, true);
+            dispatch_l3(Some(iface_name), net_ns_id, &f, RxCsum::GRO);
         }
         if let Disposition::Deliver { verified } = disposition {
-            dispatch_l3(Some(iface_name), net_ns_id, frame, verified);
+            let csum = if verified { RxCsum::GRO } else { csum };
+            dispatch_l3(Some(iface_name), net_ns_id, frame, csum);
         }
     }
 
@@ -702,7 +792,7 @@ mod gro_rx {
         let drained = TABLES[cpu()].lock().flush();
         for (tag, f) in drained {
             let net_ns_id = iface::lookup(&tag).map_or(0, |e| e.net_ns_id);
-            dispatch_l3(Some(&tag), net_ns_id, &f, true);
+            dispatch_l3(Some(&tag), net_ns_id, &f, RxCsum::GRO);
         }
     }
 }
@@ -827,7 +917,7 @@ pub mod rx_csum {
     pub static UDP_CSUM_ERRORS: AtomicU64 = AtomicU64::new(0);
 }
 
-fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, csum_verified: bool) {
+fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, csum: RxCsum) {
     // ── Netfilter PRE_ROUTING + LOCAL_IN dispatch ──
     //
     // The hooks only READ the packet (conntrack parses the tuple, filter
@@ -849,7 +939,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, csum_verified: bool)
     let ihl = (body[0] & 0x0f) as usize * 4;
     if ihl < pkt::IPV4_HDR_LEN
         || body.len() < ihl
-        || (!csum_verified && pkt::ip_checksum(&body[..ihl]) != 0)
+        || (!csum.hdr && pkt::ip_checksum(&body[..ihl]) != 0)
     {
         rx_csum::IP_HDR_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return;
@@ -928,7 +1018,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, csum_verified: bool)
     if crate::netfilter::nf_dispatch(&mut ctx) == crate::netfilter::Verdict::Drop {
         return;
     }
-    local_deliver_finish(net_ns_id, iface_in, ctx.packet(), csum_verified);
+    local_deliver_finish(net_ns_id, iface_in, ctx.packet(), csum.l4);
 }
 
 /// Packets dropped by reverse-path filtering (Linux `LINUX_MIB_IPRPFILTER`,
@@ -996,8 +1086,11 @@ fn local_deliver_finish(net_ns_id: u64, iface_in: &str, body: &[u8], csum_verifi
             // carried the NAME all along; only the index was missing, which
             // is why SO_BINDTODEVICE could not be checked on receive.
             iface::ifindex_of(iface_in).unwrap_or(0),
+            csum_verified,
         ),
-        IP_PROTO_ICMP => crate::icmp_sock::on_icmp_rx_meta(
+        // `icmp_rcv` → `skb_checksum_simple_validate`: skipped under
+        // `CHECKSUM_UNNECESSARY`.
+        IP_PROTO_ICMP => crate::icmp_sock::on_icmp_rx_csum(
             net_ns_id,
             ip.src_ip,
             ip.dst_ip,
@@ -1008,6 +1101,7 @@ fn local_deliver_finish(net_ns_id: u64, iface_in: &str, body: &[u8], csum_verifi
                 ifindex: iface::ifindex_of(iface_in).unwrap_or(0),
                 dst: ip.dst_ip,
             },
+            csum_verified,
         ),
         _ => {}
     }
@@ -1020,6 +1114,7 @@ fn handle_udp(
     datagram: &[u8],
     meta: crate::udp_sock::RxIpMeta,
     in_ifindex: u32,
+    csum_unnecessary: bool,
 ) {
     if datagram.len() < 8 {
         return;
@@ -1033,8 +1128,11 @@ fn handle_udp(
     }
     let payload = &datagram[8..end];
     // `udp4_csum_init`: a zero checksum means the sender computed none
-    // (RFC 768); any other value must verify over the whole datagram.
-    if datagram[6..8] != [0, 0]
+    // (RFC 768); any other value must verify over the whole datagram,
+    // unless the driver set `CHECKSUM_UNNECESSARY`
+    // (`__skb_checksum_validate_needed`).
+    if !csum_unnecessary
+        && datagram[6..8] != [0, 0]
         && crate::pkt_tcp::ipv4_pseudo_checksum_proto(
             src_ip,
             dst_ip,
@@ -1122,6 +1220,7 @@ pub fn init() {
     iface::install_rx_handler(rx_handler);
     iface::install_native_rx_handler(rx_handler_native);
     iface::install_native_rx_resolved_handler(rx_handler_native_resolved);
+    iface::install_rx_meta_handler(rx_handler_meta);
     // Register default netfilter hooks: conntrack at PRE_ROUTING &
     // LOCAL_OUT, filter at all five points, NAT at PRE_ROUTING /
     // POST_ROUTING. Idempotent — calling twice double-registers, so

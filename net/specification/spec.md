@@ -530,8 +530,49 @@ when a device advertises the generic limit.
 is false. `RxMeta::vlan_tag` carries the stripped 802.1Q tag (TCI: PCP + CFI +
 VID, same meaning as `TxMeta::vlan_tag`) when hardware stripped the tag and
 reported it in the RX descriptor; `None` means no stripped tag was reported.
+`RxMeta::rx_hash_type` is the `skb_set_hash` type of `rx_hash`
+(`RxHashType::{None, L2, L3, L4}` = `PKT_HASH_TYPE_*`; only `L4` is
+`skb->l4_hash`). `RxMeta::csum_level` is a driver's own
+`CHECKSUM_UNNECESSARY` level (`__skb_incr_checksum_unnecessary`,
+`RxMeta::incr_checksum_unnecessary`); `None` leaves the verdict to
+`csum_l4`. `RxMeta::csum_unnecessary()` is `skb_csum_unnecessary`.
 These fields describe the in-kernel frame-ring contract; they do not
 change the stack-daemon attach wire ABI.
+
+The stack's metadata receive entry carries these fields to the protocol
+handlers (Linux: the skb a driver hands `napi_gro_receive`):
+
+```rust
+pub fn iface::on_rx_frame_meta(name: &str, frame: &mut [u8], meta: &RxMeta, queue: Option<u16>);
+pub fn iface::on_native_rx_meta(name: &str, frame: &mut [u8], meta: &RxMeta, queue: Option<u16>);
+pub fn iface::RxBatch::receive_meta(&mut self, frame: &mut [u8], meta: &RxMeta, queue: Option<u16>);
+pub fn iface::install_rx_meta_handler(h: RxMetaHandler); // tcp_stack::init
+pub fn vlan_reinsert(bytes: &[u8], tci: u16) -> Vec<u8>;
+```
+
+`frame` is the wire bytes without a tag the hardware stripped; `queue` is
+the recorded RX queue (`skb_record_rx_queue`; `None` = not recorded).
+`on_rx_frame_meta` runs the interface's XDP program in the stack (a driver
+without native XDP); `on_native_rx_meta` / `receive_meta` follow a native
+XDP PASS. An unpublished (empty) name delivers nothing. With no metadata
+handler installed the frame goes to the bytes-only entry with the tag
+re-inserted (`vlan_reinsert`), so `install_rx_handler` fixtures keep seeing
+wire bytes; the bytes-only entries are unchanged. The stack honours the
+metadata as Linux does: the bypass claims see `queue` (a socket bound to
+another queue of the interface does not take the frame, `xsk_rcv_check`;
+`classifier::classify_on` / `classify_after_xdp_on`); AF_PACKET hooks
+(`raw_sock::netif_receive_meta`) see the hardware tag as `skb->vlan_tci`
+without re-parsing the frame, `SKF_AD_QUEUE` reads `queue + 1`
+(`skb->queue_mapping`), `SKF_AD_RXHASH` reads `rx_hash`, and
+`PACKET_AUXDATA` reports `TP_STATUS_CSUM_VALID` under
+`CHECKSUM_UNNECESSARY`; a hardware tag with a non-zero VID is
+`PACKET_OTHERHOST` (no VLAN devices: ARP / IPv4 / IPv6 drop it) and a
+priority tag (VID 0) is cleared; `CHECKSUM_UNNECESSARY` skips the TCP, UDP
+and ICMP checksums over IPv4 and IPv6 (`ipv6_stack::rx_frame_csum`,
+`icmp_sock::on_icmp_rx_csum`; the IPv4 header checksum is always verified,
+`ip_rcv_core`); a frame with a hardware tag skips software GRO.
+`csum_level` and the hash type have no NARF consumer yet (no tunnel
+decapsulation, RPS or packet fanout).
 
 Software GRO is an explicit per-interface receive property:
 
