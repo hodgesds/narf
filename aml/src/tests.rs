@@ -3971,7 +3971,20 @@ kernel_test_in!("aml", smoke_aml_silent_zero_void_is_not_zero);
 /// level alike. A void callee used as an operand fails closed
 /// (`NoReturnValue`); a void callee called as a statement is
 /// still success, because the statement discards the value.
+///
+/// Self-contained: the void helper is defined here, not borrowed
+/// from `smoke_aml_silent_zero_void_is_not_zero`. The runner lays
+/// tests out in ELF-section (link) order, not file order, and a
+/// namespace-resetting test (`smoke_aml_sec1291_store_remaining_cap`)
+/// runs between the two — so the `\SZV0` that test defines is gone
+/// by the time this test runs, and the void-operand case read
+/// `NameNotFound` instead of `NoReturnValue` (main run 46544991954).
 fn smoke_aml_silent_zero_nested_call_failure_propagates() -> TestResult {
+    // Void helper \SZV1 { Store(One, Local0) } — no Return.
+    let blob = build_eval_method_blob(b"SZV1", 0, &[0x70, 0x01, 0x60]);
+    if crate::__parse_body_for_test(&blob, "\\").is_err() {
+        return TestResult::Fail("void helper parse failed");
+    }
     // Helper \SZH0 { Return(0x5B 0xFF) } — always errors.
     let blob = build_eval_method_blob(b"SZH0", 0, &[0xA4, 0x5B, 0xFF]);
     if crate::__parse_body_for_test(&blob, "\\").is_err() {
@@ -3997,8 +4010,8 @@ fn smoke_aml_silent_zero_nested_call_failure_propagates() -> TestResult {
         Ok(_) => return TestResult::Fail("swallowed statement call failure returned Ok"),
         Err(_) => return TestResult::Fail("statement call failure propagated the wrong error"),
     }
-    // Caller \SZH3 { Return(\SZV0) } — void helper as an operand.
-    let blob = build_eval_method_blob(b"SZH3", 0, &[0xA4, b'\\', b'S', b'Z', b'V', b'0']);
+    // Caller \SZH3 { Return(\SZV1) } — void helper as an operand.
+    let blob = build_eval_method_blob(b"SZH3", 0, &[0xA4, b'\\', b'S', b'Z', b'V', b'1']);
     if crate::__parse_body_for_test(&blob, "\\").is_err() {
         return TestResult::Fail("void-operand caller parse failed");
     }
@@ -4007,11 +4020,11 @@ fn smoke_aml_silent_zero_nested_call_failure_propagates() -> TestResult {
         Ok(_) => return TestResult::Fail("void helper used as a value returned Ok"),
         Err(_) => return TestResult::Fail("void helper used as a value failed wrongly"),
     }
-    // Caller \SZH4 { \SZV0; Return(7) } — void helper as a statement.
+    // Caller \SZH4 { \SZV1; Return(7) } — void helper as a statement.
     let blob = build_eval_method_blob(
         b"SZH4",
         0,
-        &[b'\\', b'S', b'Z', b'V', b'0', 0xA4, 0x0A, 0x07],
+        &[b'\\', b'S', b'Z', b'V', b'1', 0xA4, 0x0A, 0x07],
     );
     if crate::__parse_body_for_test(&blob, "\\").is_err() {
         return TestResult::Fail("void-statement caller parse failed");

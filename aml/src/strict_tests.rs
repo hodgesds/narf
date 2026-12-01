@@ -46,7 +46,14 @@ fn native_scoped_names_and_nested_method_failures_are_real_receipts() -> Result<
     ));
     body.extend_from_slice(&method(b"GOOD", 1, b"HELP\x68\xa4VALU"));
     // A truncated helper must fail callers that discard its value and
-    // callers that use the value; the compatibility evaluator drops both.
+    // callers that use the value. The compatibility evaluator fails
+    // closed on the same nested failure instead of dropping it: #2673
+    // resolves the relative call to \ZST0.BADH (before, it missed at
+    // root and the call was silently skipped) and the silent-zero
+    // sweep propagates nested-call failures in the compat evaluator
+    // too — the same discipline the aml smoke asserts for SZH2.
+    // Strict mode changes nothing here; the compat failure comes
+    // from the compat evaluator's own fail-closed discipline.
     body.extend_from_slice(&method(b"BADH", 0, &[0xa4, 0x0a]));
     body.extend_from_slice(&method(b"CALL", 0, b"BADH"));
     body.extend_from_slice(&method(b"CAL2", 0, b"\xa4BADH"));
@@ -72,8 +79,8 @@ fn native_scoped_names_and_nested_method_failures_are_real_receipts() -> Result<
         if evaluate_method(path, &[]) != Err(Error::Bounds) {
             return Err("strict method call discarded a nested helper failure");
         }
-        if crate::eval::evaluate_method(path, &[]).is_err() {
-            return Err("opt-in strict mode changed the compatibility evaluator");
+        if crate::eval::evaluate_method(path, &[]).is_ok() {
+            return Err("compatibility evaluator dropped a nested helper failure");
         }
     }
     if evaluate_method("\\ZST0.MISS", &[]) != Err(Error::Missing)
