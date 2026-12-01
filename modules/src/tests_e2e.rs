@@ -2471,6 +2471,12 @@ fn e2e_wired_module_images() -> TestResult {
             return TestResult::Fail("wired module fixture missing");
         };
         fresh_state(0);
+        // The built-in driver registers the same match names, and
+        // `driver_match::register` replaces a same-name match, so a table
+        // left as boot populated it would absorb the module's rows. Start
+        // from an empty table, as the bus smokes do, so the counts below
+        // are the module's own.
+        narf_bus::driver_match::__reset_for_test();
         let abi = crate::symbols::compute_abi_hash();
         crate::symbols::set_kernel_abi(abi);
         let Some(image) = stamp_fixture_abi(staged, abi) else {
@@ -2580,6 +2586,9 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
         ));
         return TestResult::Fail("aqc1xx.ko does not run its datapath over the datapath exports");
     }
+    // As in `e2e_wired_module_images`: the built-in Atlantic driver's
+    // same-name matches would absorb the module's rows.
+    narf_bus::driver_match::__reset_for_test();
     let before = count();
     let Ok(module) = sys_init_module_with_params(&image, "domain=driver2") else {
         return TestResult::Fail("aqc1xx module relocation or init failed");
