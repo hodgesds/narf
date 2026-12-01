@@ -1806,7 +1806,10 @@ P2P remain-on-channel operation; a normal scan owns a cancellation-safe lease:
 dropping its generic-netlink future queues WMI scan-stop on the vdev worker,
 which releases the claim only after firmware is no longer using the fixed scan
 id. Terminal scan, ROC expiry/cancel, teardown, and firmware reconstruction
-also release their long-lived grants. Radar records its 30-minute NOP in the physical-radio table
+also release their long-lived grants. A ROC reports ready-on-channel at
+STARTED, then (`ath11k_mac_op_remain_on_channel`) waits up to 3 s for the
+SCAN FOREIGN_CHAN event at its frequency before its `duration` timer runs;
+without it the scan is stopped and the ROC fails with `-ETIMEDOUT`. Radar records its 30-minute NOP in the physical-radio table
 as well as the receiving MAC's wiphy state, so siblings and newly-created
 vdevs cannot select an overlapping DFS chandef even if the reporting vdev is
 deleted before expiry.

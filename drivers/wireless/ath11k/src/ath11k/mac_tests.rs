@@ -4167,6 +4167,88 @@ kernel_test_in!(
     smoke_ath11k_mac_chan_info_scan_survey
 );
 
+/// SCAN FOREIGN_CHAN (`struct wmi_scan_event`: event_type, reason,
+/// channel_freq, scan_req_id, scan_id, vdev_id, tsf).
+fn foreign_chan_ev(freq: u32) -> Vec<u8> {
+    event(
+        WMI_SCAN_EVENTID,
+        &[tlv(
+            WMI_TAG_SCAN_EVENT,
+            &le(&[scan_event::FOREIGN_CHAN, 0, freq, 1, ATH11K_SCAN_ID, 0, 0]),
+        )],
+    )
+}
+
+/// `ath11k_mac_op_remain_on_channel`: ready-on-channel at STARTED, then
+/// `wait_for_completion_timeout(&ar->scan.on_channel, 3 * HZ)` for the
+/// FOREIGN_CHAN at `roc_freq` (`ath11k_wmi_event_scan_foreign_chan`);
+/// without it the scan is stopped and the op fails with -ETIMEDOUT, the
+/// stop's completion reporting the ROC expired.
+fn smoke_ath11k_mac_roc_waits_for_foreign_chan() -> TestResult {
+    run(|| {
+        let (mut m, w) = open_ap_mac();
+        set_cfg(&w, |c| c.scan_completed = false);
+        w.lock().scan_events = vec![foreign_chan_ev(2437)];
+        ensure!(
+            block(m.remain_on_channel(7, 2437, 100)).is_ok(),
+            "FOREIGN_CHAN at roc_freq: on channel"
+        );
+        ensure!(
+            m.take_remain_on_channel_events()
+                == [RemainOnChannelEvent {
+                    cookie: 7,
+                    frequency_mhz: 2437,
+                    duration_ms: 100,
+                    started: true,
+                }]
+                && m.remain_on_channel_active(2437),
+            "ready on channel, ROC active"
+        );
+        block(m.cancel_remain_on_channel(7)).map_err(|_| "cancel")?;
+        let _ = m.take_remain_on_channel_events();
+        take_sent(&w);
+
+        // FOREIGN_CHAN on another frequency only: -ETIMEDOUT after 3 s.
+        w.lock().scan_events = vec![foreign_chan_ev(2412)];
+        let t0 = w.lock().now;
+        let r = block(m.remain_on_channel(8, 2437, 100));
+        ensure!(
+            r.is_err_and(|e| e.errno == mac::errno::ETIMEDOUT) && w.lock().now - t0 >= 3000,
+            "no FOREIGN_CHAN at roc_freq: -ETIMEDOUT after 3 s"
+        );
+        ensure!(
+            take_sent(&w)
+                .last()
+                .is_some_and(|c| c.cmd_id == WMI_STOP_SCAN_CMDID)
+                && m.scan_state() == ScanState::Idle,
+            "ath11k_scan_stop"
+        );
+        ensure!(
+            m.take_remain_on_channel_events()
+                == [
+                    RemainOnChannelEvent {
+                        cookie: 8,
+                        frequency_mhz: 2437,
+                        duration_ms: 100,
+                        started: true,
+                    },
+                    RemainOnChannelEvent {
+                        cookie: 8,
+                        frequency_mhz: 2437,
+                        duration_ms: 100,
+                        started: false,
+                    },
+                ],
+            "ready at STARTED, expired at the stop's completion"
+        );
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_mac_roc_waits_for_foreign_chan
+);
+
 fn smoke_ath11k_mac_connect_negatives() -> TestResult {
     run(|| {
         // VDEV_START_RESP with a failure status.

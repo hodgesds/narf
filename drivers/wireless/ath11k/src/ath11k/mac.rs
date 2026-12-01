@@ -1533,6 +1533,8 @@ struct RocCtx {
     frequency_mhz: u32,
     duration_ms: u32,
     started: bool,
+    /// `complete(&ar->scan.on_channel)`: FOREIGN_CHAN reported `roc_freq`.
+    on_channel: bool,
 }
 
 /// HMAC-SHA1 for the PSK AKM's PRF and MIC.
@@ -9306,7 +9308,22 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 }
             }
             scan_event::DEQUEUED => self.scan_finish(),
-            // BSS_CHANNEL / FOREIGN_CHAN only move ar->scan_channel.
+            // ath11k_wmi_event_scan_foreign_chan: in a RUNNING / ABORTING
+            // scan it moves ar->scan_channel and, for a ROC scan on
+            // `roc_freq`, completes `scan.on_channel`.
+            scan_event::FOREIGN_CHAN => {
+                if matches!(self.scan.state, ScanState::Running | ScanState::Aborting) {
+                    if let Some(roc) = self
+                        .scan
+                        .roc
+                        .as_mut()
+                        .filter(|roc| roc.frequency_mhz == s.channel_freq)
+                    {
+                        roc.on_channel = true;
+                    }
+                }
+            }
+            // BSS_CHANNEL only moves ar->scan_channel.
             _ => {}
         }
     }
@@ -9996,6 +10013,7 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
                 frequency_mhz,
                 duration_ms,
                 started: false,
+                on_channel: false,
             }),
         };
         let mut arg = ScanReqParams::start_scan_init(false, false);
@@ -10024,15 +10042,39 @@ impl<P: WmiPort, D: DataPort> Mac<P, D> {
             };
             return Err(error);
         }
+        // ath11k_wmi_event_scan_started: `ieee80211_ready_on_channel` at
+        // STARTED, before the on-channel wait below.
         let roc = self.scan.roc.as_mut().unwrap();
         roc.started = true;
-        self.scan.deadline = Some(self.wmi.now_ms() + duration_ms as u64);
         self.pending.roc_events.push_back(RemainOnChannelEvent {
             cookie,
             frequency_mhz,
             duration_ms,
             started: true,
         });
+        // `wait_for_completion_timeout(&ar->scan.on_channel, 3 * HZ)`: the
+        // FOREIGN_CHAN event for `roc_freq` says firmware is on the
+        // channel. Without it Linux stops the scan and fails with
+        // -ETIMEDOUT; the scan's completion then reports the expiry.
+        const ROC_ON_CHANNEL_MS: u32 = 3000;
+        let on_channel = self
+            .wait_for(ROC_ON_CHANNEL_MS, |s| {
+                s.scan.roc.is_some_and(|roc| roc.on_channel).then_some(())
+            })
+            .await;
+        if on_channel.is_none() {
+            if self.scan.state != ScanState::Idle {
+                self.scan_abort().await;
+            }
+            return fail(
+                step::ROC_START,
+                frequency_mhz,
+                errno::ETIMEDOUT,
+                "remain on channel (no FOREIGN_CHAN)",
+            );
+        }
+        // The ROC timeout work is queued for `duration` only now.
+        self.scan.deadline = Some(self.wmi.now_ms() + duration_ms as u64);
         Ok(())
     }
 
