@@ -482,3 +482,82 @@ fn smoke_rps_default_mask_seeds_new_queues() -> TestResult {
     })
 }
 kernel_test_in!("net/rps", smoke_rps_default_mask_seeds_new_queues);
+
+/// A driver whose channel count `ETHTOOL_SCHANNELS` changes.
+#[derive(Debug)]
+struct ChannelCtl(core::sync::atomic::AtomicU32);
+impl crate::iface::DeviceControl for ChannelCtl {
+    fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<(), i32> {
+        Ok(())
+    }
+    fn nic(&self) -> Option<&dyn crate::nic::NicControl> {
+        Some(self)
+    }
+}
+impl crate::nic::NicControl for ChannelCtl {
+    fn settings(&self) -> crate::nic::Result<crate::nic::Settings> {
+        let n = self.0.load(core::sync::atomic::Ordering::Relaxed) as u16;
+        Ok(crate::nic::Settings {
+            rx_entries: 256,
+            tx_entries: 256,
+            channels: n,
+            coalesce_us: 0,
+            rss: crate::rss::RssConfig::standard(usize::from(n), 128),
+            link: crate::nic::LinkSettings::default(),
+            pause: crate::nic::Pause::default(),
+            eee: false,
+            wake: 0,
+        })
+    }
+    fn channels(&self) -> crate::nic::Result<crate::nic::Channels> {
+        Ok(crate::nic::Channels {
+            max_combined: 8,
+            combined_count: self.0.load(core::sync::atomic::Ordering::Relaxed),
+            ..crate::nic::Channels::default()
+        })
+    }
+    fn set_channels(&self, ch: crate::nic::Channels) -> crate::nic::Result<()> {
+        self.0
+            .store(ch.combined_count, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// `ethtool -L` lowering the RX channel count: the driver's
+/// `netif_set_real_num_rx_queues` releases the queues past the new count
+/// (`net_rx_queue_update_kobjects` → `rx_queue_release` frees their
+/// `rps_map` and flow table), the remaining queues keep theirs.
+fn smoke_rps_channel_change_releases_queues() -> TestResult {
+    isolated(|ifindex| {
+        let me = this_cpu();
+        let ctl = alloc::sync::Arc::new(ChannelCtl(core::sync::atomic::AtomicU32::new(4)));
+        if !iface::set_device_control(IFACE, ctl.clone()) {
+            return TestResult::Fail("could not install the device control");
+        }
+        if rps::real_num_rx_queues(IFACE) != 4 {
+            return TestResult::Fail("real_num_rx_queues does not follow the driver's channels");
+        }
+        let mask = alloc::format!("{:x}", 1u64 << me);
+        for q in [0, 3] {
+            let _ = rps::store_rps_map(ifindex, q, &mask);
+            let _ = rps::store_rps_flow_cnt(ifindex, q, "8");
+        }
+        let mut cmd = [0u8; 36];
+        cmd[0..4].copy_from_slice(&0x3du32.to_ne_bytes());
+        cmd[32..36].copy_from_slice(&2u32.to_ne_bytes());
+        let r = crate::ethtool::execute(IFACE, &mut cmd);
+        let gone =
+            rps::show_rps_map(ifindex, 3) == pb(0) && rps::show_rps_flow_cnt(ifindex, 3) == "0\n";
+        let kept = rps::show_rps_map(ifindex, 0) == pb(1 << me);
+        // A fresh registration for the next smoke (`rps::remove_device`).
+        iface::unregister(IFACE);
+        if r.is_err() || rps::real_num_rx_queues(IFACE) != 2 {
+            return TestResult::Fail("ETHTOOL_SCHANNELS did not reach the driver");
+        }
+        if !gone || !kept {
+            return TestResult::Fail("the channel change did not release only the removed queues");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("net/rps", smoke_rps_channel_change_releases_queues);
