@@ -1239,6 +1239,14 @@ pub trait NicControl: core::fmt::Debug + Send + Sync {
     fn vlan_rx_kill_vid(&self, _proto: u16, _vid: u16) -> Result<()> {
         Err(95)
     }
+    /// Linux `netif_device_present(dev)`: false while the device is
+    /// detached (`netif_device_detach`: suspend, surprise removal). The
+    /// VLAN filter core (`vlan_add_rx_filter_info` /
+    /// `vlan_kill_rx_filter_info`) then answers -ENODEV instead of calling
+    /// `vlan_rx_add_vid` / `vlan_rx_kill_vid`. Default: present.
+    fn device_present(&self) -> bool {
+        true
+    }
     /// Attach a queue to registered UMEM. Caller holds network administration
     /// authority; driver holds each lease through DMA completion or quiescence.
     /// Bind a native queue while preserving DMA ownership on failure. If a
@@ -2741,12 +2749,14 @@ mod tests {
             return TestResult::Fail("CTAG filter disable did not drop VIDs");
         }
         // While off, membership changes do not reach the driver; enabling
-        // pushes every VID.
+        // pushes every VID, newest first: `vlan_vid_add` `list_add`s each
+        // VID at the head of `vid_list`, which `vlan_filter_push_vids`
+        // walks from the head.
         m.vlans.lock().clear();
         if crate::iface::vlan_vid_add(&name.0, q, 200).is_err()
             || !m.vlans.lock().is_empty()
             || sfeatures(F_VLAN_FILTER, F_VLAN_FILTER).is_err()
-            || *m.vlans.lock() != [(true, 100), (true, 200)]
+            || *m.vlans.lock() != [(true, 200), (true, 100)]
         {
             return TestResult::Fail("CTAG filter enable did not push VIDs");
         }
@@ -2773,6 +2783,153 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/ethtool", smoke_ethtool_driver_features_and_vlan_filter);
+
+    /// `ndo_vlan_rx_{add,kill}_vid` recorder with a failing VID and a
+    /// `netif_device_present` switch.
+    #[derive(Debug)]
+    struct VlanNic {
+        /// `(add?, vid)` for every driver call, failed adds included.
+        calls: IrqSafeSpinLock<Vec<(bool, u16)>>,
+        /// `vlan_rx_add_vid` of this VID fails with -EIO (0: none).
+        fail_vid: core::sync::atomic::AtomicU16,
+        present: core::sync::atomic::AtomicBool,
+    }
+    impl crate::iface::DeviceControl for VlanNic {
+        fn configure(&self, _: &crate::iface::DeviceConfig) -> Result<()> {
+            Ok(())
+        }
+        fn nic(&self) -> Option<&dyn NicControl> {
+            Some(self)
+        }
+    }
+    impl NicControl for VlanNic {
+        fn device_present(&self) -> bool {
+            self.present.load(core::sync::atomic::Ordering::Relaxed)
+        }
+        fn vlan_rx_add_vid(&self, _: u16, vid: u16) -> Result<()> {
+            self.calls.lock().push((true, vid));
+            if self.fail_vid.load(core::sync::atomic::Ordering::Relaxed) == vid {
+                return Err(5);
+            }
+            Ok(())
+        }
+        fn vlan_rx_kill_vid(&self, _: u16, vid: u16) -> Result<()> {
+            self.calls.lock().push((false, vid));
+            Ok(())
+        }
+    }
+    /// Linux `net/8021q/vlan_core.c`: `vlan_vid_add` puts each new VID at
+    /// the head of `vid_list` (`list_add`), so `vlan_filter_push_vids` /
+    /// `vlan_filter_drop_vids` walk newest first; a push error kills the
+    /// VIDs already pushed (`list_for_each_entry_continue_reverse`) and
+    /// `__netdev_update_features` still commits the features; with the
+    /// device not present `vlan_{add,kill}_rx_filter_info` return -ENODEV
+    /// without calling the driver. `ethtool_set_features` refuses a block
+    /// count other than ETHTOOL_DEV_FEATURE_WORDS (2) and the
+    /// never-change VLAN_CHALLENGED bit; `ethtool_get_features` reports 2
+    /// blocks and NETIF_F_NEVER_CHANGE.
+    fn smoke_vlan_filter_sync_newest_first_unwind_enodev() -> TestResult {
+        use core::sync::atomic::Ordering::Relaxed;
+        let name = Interface(crate::iface::register(
+            "vlan-sync%d",
+            [2, 9, 9, 9, 9, 6],
+            send,
+        ));
+        let m = Arc::new(VlanNic {
+            calls: IrqSafeSpinLock::new(Vec::new()),
+            fail_vid: core::sync::atomic::AtomicU16::new(0),
+            present: core::sync::atomic::AtomicBool::new(true),
+        });
+        crate::iface::set_device_control(&name.0, m.clone());
+        crate::iface::set_hw_features(&name.0, F_VLAN_FILTER, 0);
+        let q = crate::iface::ETH_P_8021Q;
+        let take = || core::mem::take(&mut *m.calls.lock());
+        let sfeatures = |blocks: u32, valid: u64, wanted: u64| {
+            let mut b = alloc::vec![0; 8 + blocks as usize * 8];
+            put(&mut b, 0, 0x3b);
+            put(&mut b, 4, blocks);
+            for i in 0..blocks as usize {
+                let (v, w) = if i < 2 {
+                    ((valid >> (32 * i)) as u32, (wanted >> (32 * i)) as u32)
+                } else {
+                    (0, 0)
+                };
+                put(&mut b, 8 + i * 8, v);
+                put(&mut b, 12 + i * 8, w);
+            }
+            crate::ethtool::execute_with_result(&name.0, &mut b)
+        };
+        let filtering = || crate::iface::active_features(&name.0).unwrap_or(0) & F_VLAN_FILTER != 0;
+        // ETHTOOL_DEV_FEATURE_WORDS is 2 (64 features): 1 or 3 blocks and
+        // VLAN_CHALLENGED (bit 10) in `valid` are -EINVAL.
+        if sfeatures(1, F_VLAN_FILTER, F_VLAN_FILTER) != Err(22)
+            || sfeatures(3, F_VLAN_FILTER, F_VLAN_FILTER) != Err(22)
+            || sfeatures(2, 1 << 10, 0) != Err(22)
+            || filtering()
+        {
+            return TestResult::Fail("SFEATURES block count / never-change check wrong");
+        }
+        let mut g = alloc::vec![0; 8 + 3 * 16];
+        put(&mut g, 0, 0x3a);
+        put(&mut g, 4, 3);
+        if crate::ethtool::execute(&name.0, &mut g).is_err()
+            || get(&g, 4) != 2
+            || get(&g, 20) != 1 << 10
+            || get(&g, 36) != 0
+            || g[40..].iter().any(|b| *b != 0)
+        {
+            return TestResult::Fail("GFEATURES did not report 2 blocks / NEVER_CHANGE");
+        }
+        // Filter off: membership only. Then 300 → 200 → 100 are pushed,
+        // newest first; 100 fails, so 200 and 300 are killed again.
+        for vid in [100, 200, 300] {
+            if crate::iface::vlan_vid_add(&name.0, q, vid).is_err() {
+                return TestResult::Fail("vlan_vid_add with the filter off failed");
+            }
+        }
+        m.fail_vid.store(100, Relaxed);
+        if !take().is_empty()
+            || sfeatures(2, F_VLAN_FILTER, F_VLAN_FILTER) != Ok(0)
+            || take()
+                != [
+                    (true, 300),
+                    (true, 200),
+                    (true, 100),
+                    (false, 200),
+                    (false, 300),
+                ]
+            || !filtering()
+        {
+            return TestResult::Fail("push not newest-first / not unwound / features dropped");
+        }
+        // Off again: dropped newest first; on again: all pushed.
+        m.fail_vid.store(0, Relaxed);
+        if sfeatures(2, F_VLAN_FILTER, 0) != Ok(0)
+            || take() != [(false, 300), (false, 200), (false, 100)]
+            || sfeatures(2, F_VLAN_FILTER, F_VLAN_FILTER) != Ok(0)
+            || take() != [(true, 300), (true, 200), (true, 100)]
+        {
+            return TestResult::Fail("drop / push order wrong");
+        }
+        // Not present: add is -ENODEV and records nothing; the last del
+        // still forgets the VID; feature flips reach no driver op.
+        m.present.store(false, Relaxed);
+        if crate::iface::vlan_vid_add(&name.0, q, 400) != Err(19)
+            || crate::iface::vlan_vid_del(&name.0, q, 300).is_err()
+            || crate::iface::vlan_vids(&name.0) != [(q, 100), (q, 200)]
+            || sfeatures(2, F_VLAN_FILTER, 0) != Ok(0)
+            || sfeatures(2, F_VLAN_FILTER, F_VLAN_FILTER) != Ok(0)
+            || !filtering()
+            || !take().is_empty()
+        {
+            return TestResult::Fail("absent device reached the VLAN driver ops");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/ethtool",
+        smoke_vlan_filter_sync_newest_first_unwind_enodev
+    );
 
     /// `aq_ndo_setup_tc`-shaped mqprio offload: power-of-two TC counts up
     /// to 8, four queues per TC written back into the queue layout.

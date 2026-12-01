@@ -76,6 +76,13 @@ const TSO: u64 = (1 << 16) | (1 << 20);
 /// `NETIF_F_HW_VLAN_CTAG_FILTER` / `NETIF_F_HW_VLAN_STAG_FILTER`.
 const CTAG_FILTER: u64 = 1 << 9;
 const STAG_FILTER: u64 = 1 << 47;
+/// `NETIF_F_NEVER_CHANGE` (`NETIF_F_VLAN_CHALLENGED`): the one feature
+/// outside `NETIF_F_ETHTOOL_BITS`.
+const NEVER_CHANGE: u64 = 1 << 10;
+/// `ETHTOOL_DEV_FEATURE_WORDS`: `DIV_ROUND_UP(NETDEV_FEATURE_COUNT, 32)`
+/// with Linux 7.4's 64 feature bits (`netdev_features_t` is a `u64`;
+/// `ethtool_get_features` BUILD_BUG_ONs more than two words).
+pub(super) const ETHTOOL_DEV_FEATURE_WORDS: u32 = 2;
 
 /// Frame-contract capabilities (`OffloadCapabilities` + software GRO).
 fn contract(e: &NetIfaceEntry) -> u64 {
@@ -146,15 +153,22 @@ pub(crate) fn snapshot(name: &str) -> nic::Result<(u64, u64, u64)> {
         )
     })
 }
-/// Linux `ethtool_set_features` + `__netdev_update_features`: commit the
-/// wanted bits, resolve them, run the driver's `ndo_fix_features` and,
-/// when the result differs from the active set, `ndo_set_features(new,
-/// changed)`. A driver error leaves the active set unchanged (the caller
-/// sees the WISH flag for the requested bits, as in Linux). A
-/// HW_VLAN_{C,S}TAG_FILTER flip then
-/// pushes / drops the registered VLAN ids (`vlan_get_rx_ctag_filter_info`
-/// / `vlan_drop_rx_ctag_filter_info`). No lock is held across driver code.
+/// Linux `ethtool_set_features` + `__netdev_update_features`: a `valid`
+/// bit outside `NETIF_F_ETHTOOL_BITS` is -EINVAL; commit the wanted bits,
+/// resolve them, run the driver's `ndo_fix_features` and, when the result
+/// differs from the active set, `ndo_set_features(new, changed)`. A
+/// driver error leaves the active set unchanged (the caller sees the WISH
+/// flag for the requested bits, as in Linux). A HW_VLAN_{C,S}TAG_FILTER
+/// flip then pushes / drops the registered VLAN ids
+/// (`vlan_get_rx_ctag_filter_info` / `vlan_drop_rx_ctag_filter_info`); a
+/// failed push has unwound itself and, as in Linux, the new features stay
+/// committed (`__netdev_update_features` then returns 0, which only
+/// suppresses the NETDEV_FEAT_CHANGE notification NARF does not have).
+/// No lock is held across driver code.
 pub(super) fn update(name: &str, valid: u64, requested: u64) -> nic::Result<u32> {
+    if valid & NEVER_CHANGE != 0 {
+        return Err(22);
+    }
     let (old, candidate, hw, wanted) = crate::iface::with_features(name, |e| {
         let hw = hardware(e);
         let old = e.feature_wanted.unwrap_or_else(|| active(e));
@@ -177,12 +191,14 @@ pub(super) fn update(name: &str, valid: u64, requested: u64) -> nic::Result<u32>
                 commit(e, features);
                 active(e)
             })?;
+            // `err |= vlan_get_rx_{c,s}tag_filter_info(dev)`: both are
+            // attempted; the result has no consumer here (see above).
             for (bit, proto) in [
                 (CTAG_FILTER, crate::iface::ETH_P_8021Q),
                 (STAG_FILTER, crate::iface::ETH_P_8021AD),
             ] {
                 if changed & bit != 0 {
-                    crate::iface::vlan_filter_sync(name, proto, features & bit != 0);
+                    let _ = crate::iface::vlan_filter_sync(name, proto, features & bit != 0);
                 }
             }
         }
@@ -198,28 +214,31 @@ pub(super) fn legacy(name: &str, b: &mut [u8]) -> nic::Result<Option<u32>> {
     let cmd = get(b, 0);
     match cmd {
         0x3a => {
-            let blocks = get(b, 4) as usize;
+            // Linux `ethtool_get_features`: the reply says
+            // ETHTOOL_DEV_FEATURE_WORDS blocks and copies
+            // `min(user size, ETHTOOL_DEV_FEATURE_WORDS)` of them
+            // (available, requested, active, NETIF_F_NEVER_CHANGE).
+            let blocks = get(b, 4).min(ETHTOOL_DEV_FEATURE_WORDS) as usize;
             let (hw, wanted, active) = snapshot(name)?;
-            put(b, 4, 2);
-            for i in 0..blocks.min(2) {
+            put(b, 4, ETHTOOL_DEV_FEATURE_WORDS);
+            for i in 0..blocks {
                 put(b, 8 + i * 16, (hw >> (i * 32)) as u32);
                 put(b, 12 + i * 16, (wanted >> (i * 32)) as u32);
                 put(b, 16 + i * 16, (active >> (i * 32)) as u32);
-                put(b, 20 + i * 16, 0);
+                put(b, 20 + i * 16, (NEVER_CHANGE >> (i * 32)) as u32);
             }
         }
         0x3b => {
+            // Linux `ethtool_set_features`: -EINVAL unless the request
+            // carries exactly ETHTOOL_DEV_FEATURE_WORDS blocks.
+            if get(b, 4) != ETHTOOL_DEV_FEATURE_WORDS {
+                return Err(22);
+            }
             let mut valid = 0u64;
             let mut wanted = 0u64;
-            for i in 0..get(b, 4) as usize {
-                let v = get(b, 8 + i * 8);
-                let w = get(b, 12 + i * 8);
-                if i < 2 {
-                    valid |= u64::from(v) << (i * 32);
-                    wanted |= u64::from(w) << (i * 32);
-                } else if v != 0 {
-                    return Err(22);
-                }
+            for i in 0..ETHTOOL_DEV_FEATURE_WORDS as usize {
+                valid |= u64::from(get(b, 8 + i * 8)) << (i * 32);
+                wanted |= u64::from(get(b, 12 + i * 8)) << (i * 32);
             }
             return update(name, valid, wanted).map(Some);
         }

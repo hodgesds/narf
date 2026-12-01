@@ -80,7 +80,13 @@ requested set independently; feature strings also work without driver controls.
 
 Both ioctl and Generic Netlink expose feature names and HW/wanted/active
 bitmaps. `GFEATURES` / `SFEATURES` use 32-bit blocks and preserve Linux's
-nonnegative UNSUPPORTED/WISH result flags. `GFLAGS` / `SFLAGS` expose the VLAN
+nonnegative UNSUPPORTED/WISH result flags. The block count is
+`ETHTOOL_DEV_FEATURE_WORDS` = 2 (Linux 7.4's 64 feature bits in a `u64`
+`netdev_features_t`): GFEATURES reports 2 and copies `min(user count, 2)`
+blocks with `never_changed` = `NETIF_F_NEVER_CHANGE` (VLAN_CHALLENGED, bit
+10); SFEATURES with any other count is -EINVAL (`ethtool_set_features`), and
+a SFEATURES / FEATURES_SET `valid` mask naming bit 10 (outside
+`NETIF_F_ETHTOOL_BITS`) is -EINVAL. `GFLAGS` / `SFLAGS` expose the VLAN
 insertion policy. Feature changes select the kernel stack's checksum, VLAN and
 TSO requests through `iface::offloads`; they preserve the hardware capabilities
 and wanted policy across reinitialization. They do not reprogram the silicon
@@ -208,7 +214,15 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   vid)`; the first add / last del call `NicControl::vlan_rx_add_vid /
   vlan_rx_kill_vid` while HW_VLAN_CTAG_FILTER (`ETH_P_8021Q`) or
   STAG_FILTER (`ETH_P_8021AD`) is active, and a filter-feature flip pushes
-  / drops every registered VID. NARF has no 802.1Q sub-interfaces or
+  / drops every registered VID. Pushes and drops walk Linux's `vid_list`
+  order, newest VID first (`list_add` in `__vlan_vid_add`); a push error
+  kills the VIDs already pushed, most recent first, and is returned by
+  `iface::vlan_filter_sync` while the new features stay committed
+  (`__netdev_update_features`). While `NicControl::device_present()`
+  (Linux `netif_device_present`, default true) is false,
+  `vlan_add_rx_filter_info` / `vlan_kill_rx_filter_info` answer -ENODEV
+  without calling the driver: `vlan_vid_add` fails and records nothing,
+  `vlan_vid_del` still forgets the VID. NARF has no 802.1Q sub-interfaces or
   `ip link add type vlan` yet: the in-tree driver of the hook is the admin
   up/down path, which adds / removes VID 0 on a CTAG-filtering device like
   the 8021q module's NETDEV_UP / NETDEV_DOWN handler; a future VLAN device

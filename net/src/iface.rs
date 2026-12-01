@@ -513,15 +513,46 @@ fn vlan_filter_active(active: u64, proto: u16) -> bool {
     }
 }
 
+/// Linux `vlan_add_rx_filter_info`: nothing to do while the device does
+/// not filter `proto` in hardware (`vlan_hw_filter_capable`, here
+/// `filter`); -ENODEV while it is not present (`netif_device_present`,
+/// [`crate::nic::NicControl::device_present`]); else
+/// `ndo_vlan_rx_add_vid`.
+fn vlan_add_rx_filter_info(name: &str, filter: bool, proto: u16, vid: u16) -> Result<(), i32> {
+    if !filter {
+        return Ok(());
+    }
+    crate::nic::with_control(name, |d| {
+        if !d.device_present() {
+            return Err(19);
+        }
+        d.vlan_rx_add_vid(proto, vid)
+    })
+}
+
+/// Linux `vlan_kill_rx_filter_info`: as [`vlan_add_rx_filter_info`] for
+/// `ndo_vlan_rx_kill_vid`.
+fn vlan_kill_rx_filter_info(name: &str, filter: bool, proto: u16, vid: u16) -> Result<(), i32> {
+    if !filter {
+        return Ok(());
+    }
+    crate::nic::with_control(name, |d| {
+        if !d.device_present() {
+            return Err(19);
+        }
+        d.vlan_rx_kill_vid(proto, vid)
+    })
+}
+
 /// Linux `vlan_vid_add(dev, proto, vid)`: register VLAN membership. The
-/// first reference to a `(proto, vid)` calls the driver's
-/// `NicControl::vlan_rx_add_vid` when the matching filter feature is
-/// active (a driver error is returned and nothing is recorded); later ones
-/// only count. NARF has no 802.1Q sub-interfaces yet, so the in-tree
-/// callers are the admin up/down path (VID 0, as the 8021q module does on
-/// NETDEV_UP / NETDEV_DOWN) and in-kernel users; a future VLAN device
-/// calls this on creation. -EINVAL for `vid >= 4096`, -ENODEV for an
-/// unknown interface.
+/// first reference to a `(proto, vid)` runs `vlan_add_rx_filter_info`
+/// (the driver's `NicControl::vlan_rx_add_vid` when the matching filter
+/// feature is active, -ENODEV while the device is not present); its error
+/// is returned and nothing is recorded. Later references only count.
+/// NARF has no 802.1Q sub-interfaces yet, so the in-tree callers are the
+/// admin up/down path (VID 0, as the 8021q module does on NETDEV_UP /
+/// NETDEV_DOWN) and in-kernel users; a future VLAN device calls this on
+/// creation. -EINVAL for `vid >= 4096`, -ENODEV for an unknown interface.
 pub fn vlan_vid_add(name: &str, proto: u16, vid: u16) -> Result<(), i32> {
     if vid >= 4096 {
         return Err(22);
@@ -542,9 +573,7 @@ pub fn vlan_vid_add(name: &str, proto: u16, vid: u16) -> Result<(), i32> {
         }
         vlan_filter_active(crate::ethtool::features::active_bits(entry), proto)
     };
-    if filter {
-        crate::nic::with_control(name, |d| d.vlan_rx_add_vid(proto, vid))?;
-    }
+    vlan_add_rx_filter_info(name, filter, proto, vid)?;
     let mut g = IFACES.lock();
     let entry = g
         .as_mut()
@@ -561,10 +590,12 @@ pub fn vlan_vid_add(name: &str, proto: u16, vid: u16) -> Result<(), i32> {
     Ok(())
 }
 
-/// Linux `vlan_vid_del`: drop one reference; the last one calls
-/// `NicControl::vlan_rx_kill_vid` while the filter feature is active (its
-/// error is not propagated, as in `__vlan_vid_del`). -ENOENT when the
-/// `(proto, vid)` is not registered (Linux returns silently).
+/// Linux `vlan_vid_del`: drop one reference; the last one runs
+/// `vlan_kill_rx_filter_info` (the driver's `NicControl::vlan_rx_kill_vid`
+/// while the filter feature is active and the device present; its error
+/// is not propagated, as in `__vlan_vid_del`) and forgets the VID.
+/// -ENOENT when the `(proto, vid)` is not registered (Linux returns
+/// silently).
 pub fn vlan_vid_del(name: &str, proto: u16, vid: u16) -> Result<(), i32> {
     let filter = {
         let mut g = IFACES.lock();
@@ -584,13 +615,13 @@ pub fn vlan_vid_del(name: &str, proto: u16, vid: u16) -> Result<(), i32> {
         entry.vlan_vids.remove(i);
         vlan_filter_active(crate::ethtool::features::active_bits(entry), proto)
     };
-    if filter {
-        let _ = crate::nic::with_control(name, |d| d.vlan_rx_kill_vid(proto, vid));
-    }
+    let _ = vlan_kill_rx_filter_info(name, filter, proto, vid);
     Ok(())
 }
 
-/// The registered `(proto, vid)` pairs, in registration order.
+/// The registered `(proto, vid)` pairs, in registration order (Linux's
+/// `vlan_info->vid_list` is the reverse: `__vlan_vid_add` puts each new
+/// VID at its head with `list_add`).
 pub fn vlan_vids(name: &str) -> Vec<(u16, u16)> {
     IFACES
         .lock()
@@ -600,26 +631,36 @@ pub fn vlan_vids(name: &str) -> Vec<(u16, u16)> {
         .unwrap_or_default()
 }
 
-/// Linux `vlan_get_rx_{c,s}tag_filter_info` / `vlan_drop_rx_*_filter_info`:
-/// after the filter feature for `proto` turned on, push every registered
-/// VID to the driver; after it turned off, kill them. Membership itself is
-/// unchanged.
-pub(crate) fn vlan_filter_sync(name: &str, proto: u16, on: bool) {
+/// Linux `vlan_get_rx_{c,s}tag_filter_info` / `vlan_drop_rx_*_filter_info`
+/// (`vlan_filter_push_vids` / `vlan_filter_drop_vids`), walking `vid_list`
+/// from its head, newest VID first. After the filter feature for `proto`
+/// turned on, each VID goes through `vlan_add_rx_filter_info`; the first
+/// error kills the VIDs already pushed, most recent first
+/// (`list_for_each_entry_continue_reverse`), and is returned. After it
+/// turned off, each goes through `vlan_kill_rx_filter_info`, errors
+/// ignored. Membership itself is unchanged.
+pub(crate) fn vlan_filter_sync(name: &str, proto: u16, on: bool) -> Result<(), i32> {
     let vids: Vec<u16> = vlan_vids(name)
         .into_iter()
+        .rev()
         .filter(|(p, _)| *p == proto)
         .map(|(_, v)| v)
         .collect();
-    let _ = crate::nic::with_control(name, |d| {
+    if !on {
         for vid in vids {
-            let _ = if on {
-                d.vlan_rx_add_vid(proto, vid)
-            } else {
-                d.vlan_rx_kill_vid(proto, vid)
-            };
+            let _ = vlan_kill_rx_filter_info(name, true, proto, vid);
         }
-        Ok(())
-    });
+        return Ok(());
+    }
+    for (i, vid) in vids.iter().enumerate() {
+        if let Err(e) = vlan_add_rx_filter_info(name, true, proto, *vid) {
+            for pushed in vids[..i].iter().rev() {
+                let _ = vlan_kill_rx_filter_info(name, true, proto, *pushed);
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// 8021q `vlan_device_event` NETDEV_UP / NETDEV_DOWN: VID 0 joins a
