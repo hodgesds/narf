@@ -120,4 +120,6 @@ pub extern "C" fn narf_module_exit() {
     }
     rt::EXEC.stop();
     rt::run();
+    // The dropped tasks returned their buffers to the DMA cache.
+    crate::os::narf_io::drain_cache();
 }

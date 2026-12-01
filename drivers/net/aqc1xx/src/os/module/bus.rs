@@ -69,7 +69,8 @@ pub mod narf_io {
 
     /// A coherent DMA buffer the module's CPU code may dereference
     /// (`narf_dma_alloc_mapped`): its CPU mapping, device address and
-    /// length, freed (`narf_dma_free`) on drop.
+    /// length. Dropping it returns it to the [`cache`] of its size class,
+    /// or frees it (`narf_dma_free`).
     #[derive(Debug)]
     pub struct DmaBuffer {
         dev: u64,
@@ -77,6 +78,59 @@ pub mod narf_io {
         cpu: usize,
         bus: u64,
         len: usize,
+        /// The allocation's size class (its reserved length).
+        class: usize,
+    }
+
+    /// Freed buffers kept for reuse, by device and size class.
+    ///
+    /// A module DMA handle is never reused within its device context (a
+    /// stale handle must not alias a later buffer), so a free-then-allocate
+    /// pattern — one copy buffer per transmitted frame, `aq_tx_copy` — would
+    /// grow the context's handle table per packet. Buffers of the classes
+    /// below are recycled instead (zeroed on reuse, as a fresh allocation
+    /// is); each class keeps at most [`cache::BYTES`] bytes.
+    mod cache {
+        use alloc::vec::Vec;
+
+        use narf_module_rt::sync::SpinLock;
+
+        /// Size classes: 256 B .. 64 KiB, powers of two.
+        pub const MIN: usize = 256;
+        pub const MAX: usize = 64 * 1024;
+        /// Bytes cached per class.
+        pub const BYTES: usize = 1024 * 1024;
+
+        /// `(dev, handle, cpu, bus, class)`.
+        pub type Entry = (u64, u64, usize, u64, usize);
+
+        static FREE: SpinLock<Vec<Entry>> = SpinLock::new(Vec::new());
+
+        /// The class `len` rounds up to, `None` above [`MAX`].
+        pub fn class(len: usize) -> Option<usize> {
+            (len <= MAX).then(|| len.max(MIN).next_power_of_two())
+        }
+
+        pub fn take(dev: u64, class: usize) -> Option<Entry> {
+            let mut g = FREE.lock();
+            let i = g.iter().position(|e| e.0 == dev && e.4 == class)?;
+            Some(g.swap_remove(i))
+        }
+
+        pub fn take_any() -> Option<Entry> {
+            FREE.lock().pop()
+        }
+
+        /// Keep `e` unless its class is full; `false` = the caller frees it.
+        pub fn put(e: Entry) -> bool {
+            let mut g = FREE.lock();
+            let held = g.iter().filter(|x| x.0 == e.0 && x.4 == e.4).count();
+            if (held + 1) * e.4 > BYTES {
+                return false;
+            }
+            g.push(e);
+            true
+        }
     }
 
     // SAFETY: the buffer is plain coherent memory owned by this handle; the
@@ -122,6 +176,12 @@ pub mod narf_io {
 
     impl Drop for DmaBuffer {
         fn drop(&mut self) {
+            let class = cache::class(self.class).filter(|&c| c == self.class);
+            if class.is_some()
+                && cache::put((self.dev, self.handle, self.cpu, self.bus, self.class))
+            {
+                return;
+            }
             // SAFETY: the handle came from `narf_dma_alloc_mapped` on `dev`
             // and nothing uses the mapping after this.
             let _ = unsafe { ffi::narf_dma_free(self.dev, self.handle) };
@@ -129,17 +189,31 @@ pub mod narf_io {
     }
 
     /// `alloc_coherent(len, domain)`: zeroed, below 2^64, charged to the
-    /// module's DMA device (see `rt`).
+    /// module's DMA device (see `rt`); small sizes come from the [`cache`].
     pub fn alloc_coherent(len: usize, _domain: DomainId) -> Result<DmaBuffer, IoError> {
         let dev = rt::dma_token();
         if dev == 0 || len == 0 {
             return Err(IoError);
         }
+        let class = cache::class(len);
+        if let Some((dev, handle, cpu, bus, class)) = class.and_then(|c| cache::take(dev, c)) {
+            // SAFETY: a cached buffer of `class >= len` bytes nobody holds.
+            unsafe { core::ptr::write_bytes(cpu as *mut u8, 0, class) };
+            return Ok(DmaBuffer {
+                dev,
+                handle,
+                cpu,
+                bus,
+                len,
+                class,
+            });
+        }
+        let want = class.unwrap_or(len);
         let (mut cpu, mut bus, mut rlen) = (0usize, 0u64, 0usize);
         // SAFETY: three live outputs; the KABI validates the token.
         let handle =
-            unsafe { ffi::narf_dma_alloc_mapped(dev, len, 64, &mut cpu, &mut bus, &mut rlen) };
-        if handle == 0 || cpu == 0 {
+            unsafe { ffi::narf_dma_alloc_mapped(dev, want, 64, &mut cpu, &mut bus, &mut rlen) };
+        if handle == 0 || cpu == 0 || rlen < len {
             return Err(IoError);
         }
         Ok(DmaBuffer {
@@ -147,8 +221,19 @@ pub mod narf_io {
             handle,
             cpu,
             bus,
-            len: len.min(rlen),
+            len,
+            // A class buffer is recycled only while the kernel reserved the
+            // whole class (`rlen >= want`).
+            class: if rlen >= want { want } else { rlen },
         })
+    }
+
+    /// Module exit: free the cached buffers of every device.
+    pub(crate) fn drain_cache() {
+        while let Some((dev, handle, ..)) = cache::take_any() {
+            // SAFETY: a cached handle nobody holds.
+            let _ = unsafe { ffi::narf_dma_free(dev, handle) };
+        }
     }
 
     /// `DMA_BIT_MASK(n)`.
