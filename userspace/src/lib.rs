@@ -88,6 +88,7 @@ mod proc_identity;
 pub mod process;
 pub mod ptrace;
 mod rlimit;
+mod rps_files;
 pub mod seccomp;
 pub mod select;
 pub mod socket;

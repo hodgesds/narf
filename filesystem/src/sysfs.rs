@@ -2000,6 +2000,56 @@ pub fn emit_block_device_add_events() -> usize {
 // Callers in `narf-net` must release `IFACES` before invoking sysfs sync hooks.
 static NET_PUBLICATION: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
+/// The network stack's `queues/rx-<n>/` attributes (Linux
+/// `net-sysfs.c` `rx_queue_default_groups`: `rps_cpus`, `rps_flow_cnt`):
+/// the device's RX queue count (`real_num_rx_queues`) and show / store by
+/// `(device, queue, attribute)`; a store returns the positive Linux errno.
+#[derive(Clone, Copy, Debug)]
+pub struct NetRxQueueHooks {
+    pub count: fn(&str) -> u16,
+    pub show: fn(&str, u16, &str) -> String,
+    pub store: fn(&str, u16, &str, &[u8]) -> Result<(), i32>,
+}
+
+static NET_RX_QUEUE_HOOKS: IrqSafeSpinLock<Option<NetRxQueueHooks>> = IrqSafeSpinLock::new(None);
+
+/// Install the `queues/rx-<n>/` hooks and add the directories to every
+/// network device already published.
+pub fn install_net_rx_queue_hooks(hooks: NetRxQueueHooks) {
+    *NET_RX_QUEUE_HOOKS.lock() = Some(hooks);
+    for info in net_snapshots() {
+        sync_net_iface(&info.name, false);
+    }
+}
+
+/// `rx_queue_add_kobject` for each RX queue of `name` under `kobj`.
+fn add_net_rx_queues(kobj: &Arc<Kobject>, name: &str) {
+    let Some(hooks) = *NET_RX_QUEUE_HOOKS.lock() else {
+        return;
+    };
+    let queues = get_or_create_child(kobj, "queues");
+    for q in 0..(hooks.count)(name) {
+        let rx = get_or_create_child(&queues, &format!("rx-{q}"));
+        for attr in ["rps_cpus", "rps_flow_cnt"] {
+            let (show_name, store_name) = (String::from(name), String::from(name));
+            kobject_add_writable_attr(
+                &rx,
+                attr,
+                move || (hooks.show)(&show_name, q, attr),
+                move |data: &[u8]| {
+                    (hooks.store)(&store_name, q, attr, data).map_err(|errno| match errno {
+                        1 => FsError::OperationNotPermitted,
+                        12 => FsError::OutOfMemory,
+                        19 => FsError::NoDevice,
+                        // EINVAL, ERANGE, EOVERFLOW.
+                        _ => FsError::InvalidData,
+                    })
+                },
+            );
+        }
+    }
+}
+
 fn pci_net_dir(devices: &Arc<Kobject>, parent: &NetPciParent) -> Option<Arc<Kobject>> {
     let host_name = format!("pci{:04x}:{:02x}", parent.segment, parent.bus);
     let slot_name = format!(
@@ -2528,6 +2578,8 @@ fn publish_net_iface_entry(
     // Linux's `netstat_group` is present on every netdev. Read the same
     // live counters that back /proc/net/dev and rtnetlink, so the three
     // compatibility surfaces never drift or manufacture placeholder data.
+    add_net_rx_queues(&kobj, &name_owned);
+
     let statistics = get_or_create_child(&kobj, "statistics");
     for name in [
         "rx_packets",

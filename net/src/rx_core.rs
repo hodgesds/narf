@@ -288,6 +288,9 @@ fn generic_xdp(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
 /// core, then the protocol handlers. `dev` is the ingress device (`None`
 /// for a legacy caller that named none: no taps then), `name` the name the
 /// stack's handlers see as ingress, `net_ns_id` its namespace.
+/// With RPS configured for the frame's RX queue the frame goes to the
+/// chosen CPU's backlog instead (`netif_receive_skb_internal` →
+/// `get_rps_cpu` → `enqueue_to_backlog`, [`crate::rps`]).
 pub fn netif_receive_skb(
     dev: Option<&NetIfaceSnapshot>,
     name: Option<&str>,
@@ -296,7 +299,31 @@ pub fn netif_receive_skb(
     meta: &crate::RxMeta,
     queue: Option<u16>,
 ) {
-    receive_core(dev, name, net_ns_id, frame, meta, queue, true);
+    receive_core(dev, name, net_ns_id, frame, meta, queue, Entry::Rps);
+}
+
+/// `__netif_receive_skb`: [`netif_receive_skb`] without RPS, for a frame a
+/// CPU's backlog delivers (`process_backlog`).
+pub fn netif_receive_skb_core(
+    dev: Option<&NetIfaceSnapshot>,
+    name: Option<&str>,
+    net_ns_id: u64,
+    frame: &[u8],
+    meta: &crate::RxMeta,
+    queue: Option<u16>,
+) {
+    receive_core(dev, name, net_ns_id, frame, meta, queue, Entry::Stack);
+}
+
+/// Which entry the receive core runs for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    /// `netif_receive_skb_internal`: RPS, then the core and the stack.
+    Rps,
+    /// `__netif_receive_skb`: the core and the stack.
+    Stack,
+    /// The packet hooks only (`raw_sock::netif_receive`).
+    Hooks,
 }
 
 /// The packet-socket half of [`netif_receive_skb`]: taps and
@@ -315,7 +342,7 @@ pub fn netif_receive_hooks(
         frame,
         meta,
         queue,
-        false,
+        Entry::Hooks,
     );
 }
 
@@ -326,13 +353,21 @@ fn receive_core(
     frame: &[u8],
     meta: &crate::RxMeta,
     queue: Option<u16>,
-    stack: bool,
+    entry: Entry,
 ) {
     if frame.len() < ETH_HDR_LEN {
         return;
     }
     let orig = dev;
     let mut skb = RxSkb::eth_type_trans(frame, dev, meta, queue);
+    if entry == Entry::Rps {
+        if let Some(dev) = dev {
+            if crate::rps::steer(dev, name, net_ns_id, &mut skb) {
+                return;
+            }
+        }
+    }
+    let stack = entry != Entry::Hooks;
     // `skb->dev` once a VLAN device took the frame over.
     let mut steered: Option<NetIfaceSnapshot> = None;
     loop {

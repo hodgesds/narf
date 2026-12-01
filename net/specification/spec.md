@@ -1991,6 +1991,59 @@ frame arrived with, outermost first). In Linux's order:
   device's own is not checked by NARF's L3 (unchanged). Then GRO or the
   protocol handler for `protocol` over `frame[net_off..]`.
 
+### Receive packet / flow steering (`rps`)
+
+`rx_core::netif_receive_skb` is `netif_receive_skb_internal`: while
+`rps::rps_needed()` (an `rps_map` or the socket flow table exists),
+`rps::steer` runs `get_rps_cpu` and, when it picks a CPU, the frame goes to
+that CPU's backlog (`enqueue_to_backlog`: dropped with the device's
+`rx_dropped` when the device is not running or the queue is past
+`NETDEV_MAX_BACKLOG`). Each CPU's backlog is drained by a task pinned to
+it with the receive-pump spec (`napi::rx_pump_spec`), spawned on first use
+and woken when its queue turns non-empty (`napi_schedule_rps`);
+`process_backlog` runs `rx_core::netif_receive_skb_core` (the core
+without RPS) in `DEFAULT_BUDGET` polls and flushes that CPU's GRO.
+
+- `get_rps_cpu`: the recorded RX queue (none: queue 0); no map and no flow
+  table for it → no steering; `rps::skb_get_hash` (a driver L4 hash as
+  given, anything else recomputed: `__skb_get_hash` over the flow keys,
+  siphash with a boot key, both directions alike, 0 → 1), stored on the
+  skb (`__skb_set_sw_hash`); RFS when both tables exist (the socket table
+  entry for the hash, the queue's `rps_dev_flow` at `hash_32(hash, log)`,
+  switching CPU only once the old CPU's `input_queue_head` passed the
+  flow's `last_qtail`); else `map[reciprocal_scale(hash, len)]`; an offline
+  CPU → no steering.
+- `rps::store_rps_map(ifindex, queue, text)` / `show_rps_map`:
+  `bitmap_parse` over `nr_cpu_ids` bits (`EINVAL` bad characters,
+  `EOVERFLOW` a chunk over 32 bits or bits past `nr_cpu_ids`), the online
+  CPUs of the mask, an empty mask removes the map; read as `%*pb`.
+- `rps::store_rps_flow_cnt` / `show_rps_flow_cnt`: `kstrtoul(.., 0)`,
+  rounded up to a power of two, at least 2 (`EINVAL` for 1), 0 removes.
+- `rps::set_sock_flow_entries(n)` / `sock_flow_entries()`
+  (`rps_sock_flow_sysctl`): rounded up to a power of two, above `1 << 29`
+  (or negative) `EINVAL`, every entry reset, 0 removes; also `rfs_needed`.
+- Sockets: `rps::sock_rps_record_flow_hash(hash)` (`rps_record_sock_flow`),
+  `sock_rps_delete_flow`; TCP records the frame hash of each segment of a
+  connected TCB (`sock_rps_save_rxhash`, from the receive core's per-CPU
+  current hash) and `recv` on an ESTABLISHED connection records the flow
+  for the calling CPU (`inet_recvmsg` → `sock_rps_record_flow`).
+- `rps::softnet_stat(cpu)`: processed, dropped, received_rps.
+
+Files (installed by `narf-userspace` at `init_per_task_state` over
+`narf_filesystem::sysfs::install_net_rx_queue_hooks` and `register_sysctl`):
+`/sys/class/net/<dev>/queues/rx-<n>/rps_cpus` and `rps_flow_cnt` for
+`n < real_num_rx_queues` (`rps::real_num_rx_queues`: the driver's channel
+count, else 1; stores need CAP_NET_ADMIN, `EPERM`), and
+`/proc/sys/net/core/rps_sock_flow_entries`.
+
+LINUX-GAP: accelerated RFS (`ndo_rx_flow_steer`), `skb_flow_limit`,
+`rps_default_mask`, `/proc/net/softnet_stat` and UDP `sk_rxhash` are not
+implemented; RPS steers before the AF_PACKET taps and the protocol
+handlers but after NARF's GRO position is reached only on the backlog CPU
+(NARF runs GRO in the protocol stage); the `queues/rx-<n>` directories are
+built when the device is published and do not follow a later channel
+change.
+
 ### VLAN devices (`vlan`, Linux `net/8021q`)
 
 `ip link add link <dev> name <name> type vlan id <vid> [protocol 802.1ad]

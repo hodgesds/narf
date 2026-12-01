@@ -131,6 +131,7 @@ pub mod raw_sock;
 pub mod readiness;
 pub mod resolv_conf;
 pub mod route;
+pub mod rps;
 pub mod rss;
 pub mod rtnl_link;
 pub mod rx_core;
@@ -176,6 +177,8 @@ mod ip_output_tests;
 mod ipv6_e2e_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod protocol_coverage_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod rps_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod rx_meta_tests;
 #[cfg(any(test, feature = "kernel-test"))]
