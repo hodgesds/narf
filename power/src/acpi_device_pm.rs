@@ -1604,6 +1604,27 @@ fn acpi_pm_notify_handler(target: &str, value: u64) {
     }
 }
 
+/// The machine namespace's ACPI device at `path` if it has been scanned
+/// already (no scan is started; `None` before [`AcpiPm::firmware`] exists).
+pub fn cached_firmware_device(path: &str) -> Option<Arc<AcpiDevice>> {
+    FIRMWARE
+        .get()?
+        .devices
+        .lock()
+        .iter()
+        .find(|d| d.path == path)
+        .cloned()
+}
+
+/// Drop the machine namespace's cached ACPI device at `path` (fixtures
+/// whose scoped namespace ends).
+#[doc(hidden)]
+pub fn __test_forget_firmware_device(path: &str) {
+    if let Some(pm) = FIRMWARE.get() {
+        pm.devices.lock().retain(|d| d.path != path);
+    }
+}
+
 /// ACPICA's implicit notify for an SCI's GPE without a `_Lxx` / `_Exx`
 /// method (the platform's GPE dispatch calls this): see
 /// [`AcpiPm::acpi_ev_implicit_notify`]. `false` before any ACPI device was

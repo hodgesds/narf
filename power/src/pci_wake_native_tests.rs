@@ -440,3 +440,87 @@ fn native_s5_wake_route() -> TestResult {
         .map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
 kernel_test_in!("power/pci_wake", native_s5_wake_route);
+
+/// A wake route whose `_PRW` device the shared ACPI device PM already
+/// prepared (the ACPI platform of another function under the same root
+/// port): the owner joins that preparation instead of running `_DSW`
+/// itself, so its disarm leaves the other user's wake enabled and only the
+/// last undo runs `_DSW(0, 0, 0)` (`acpi_enable_wakeup_device_power` /
+/// `acpi_disable_wakeup_device_power`'s `prepare_count`).
+fn native_owner_shares_acpi_wakeup_preparation() -> Result<(), &'static str> {
+    const PATH: &str = "\\ZWK0.RP01";
+    let _restore = Restore {
+        authority: *AUTHORITY.lock(),
+        devices: narf_bus::registry::devices(),
+        sci: narf_acpi::sci_vector(),
+    };
+    // SAFETY: serialized fixture owns namespace and OpRegion tables until
+    // the wake owner is retired and the cached ACPI device forgotten.
+    let _namespace = unsafe { narf_aml::__test_namespace_scope() };
+    narf_aml::__parse_body_for_test(&firmware(), "\\")
+        .map_err(|_| "native wake AML fixture parse")?;
+    let bridge = Config::new();
+    let endpoint = Config::new();
+    // SAFETY: the owned config windows outlive the scoped ECAM guard.
+    let _ecam = unsafe {
+        narf_bus::ecam::__test_windows(&[
+            (bridge.physical, bridge.pointer, 4096),
+            (endpoint.physical, endpoint.pointer, 4096),
+        ])
+    };
+    bridge.put(0x0c, 1 << 16);
+    bridge.put(0x18, 0x0003_0300);
+    endpoint.put(0x04, 0x0010_0000);
+    endpoint.put(0x34, 0x80);
+    endpoint.put(0x80, 0x4803_0001);
+    endpoint.put(0x84, 0xa55a_0000);
+    let child = device(&endpoint, 3, 0);
+    let parent = device(&bridge, 0, 1);
+    narf_bus::registry::install(vec![parent, child]);
+    let cap = Cap::<BusDeviceCap, Write>::bootstrap();
+    let power = crate::bootstrap_power_authority();
+    install_authority(&power).map_err(|_| "real platform grant refused")?;
+    narf_acpi::record_sci_vector(0x67);
+    let mut bytes = [0x20, 0, 0x20, 0];
+    let block = narf_acpi::GpeBlockInfo {
+        address: 0x700,
+        byte_count: 4,
+        base_gsi: 64,
+        address_space: 1,
+        bit_offset: 0,
+        access_size: 1,
+    };
+    // SAFETY: exact scoped byte-register model; no live production lease.
+    let _registers = unsafe { narf_acpi::gpe_wake::__test_registers(block, &mut bytes) }
+        .map_err(|_| "native fixed-GPE fixture could not be installed")?;
+    let r = (|| {
+        let pm = crate::acpi_device_pm::AcpiPm::firmware();
+        let adev = pm.device(PATH).ok_or("the root port's ACPI device")?;
+        if !adev.can_wakeup() || pm.acpi_enable_wakeup_device_power(&adev, 3) != 0 {
+            return Err("the other function's ACPI platform could not prepare wake");
+        }
+        let mut owner = PciWake::discover(&cap, child).map_err(|_| "route rejected")?;
+        owner
+            .arm(SleepState::S3, WakeState::D3Hot)
+            .map_err(|_| "owner could not arm on a shared preparation")?;
+        if value("ENAB")? != 1 || adev.wakeup().map(|w| w.prepare_count) != Some(2) {
+            return Err("the owner must join the ACPI device's preparation");
+        }
+        owner.disarm().map_err(|_| "owner cleanup failed")?;
+        if value("ENAB")? != 1 || adev.wakeup().map(|w| w.prepare_count) != Some(1) {
+            return Err("the owner's disarm must leave the other user's _DSW enable");
+        }
+        if pm.acpi_disable_wakeup_device_power(&adev) != 0 || value("ENAB")? != 0 {
+            return Err("the last undo runs _DSW(0, 0, 0)");
+        }
+        Ok(())
+    })();
+    crate::acpi_device_pm::__test_forget_firmware_device(PATH);
+    r
+}
+
+fn native_wake_owner_shares_acpi_preparation() -> TestResult {
+    native_owner_shares_acpi_wakeup_preparation()
+        .map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+kernel_test_in!("power/pci_wake", native_wake_owner_shares_acpi_preparation);

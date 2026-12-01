@@ -107,6 +107,11 @@ struct Owned {
     route: Route,
     gpe: Option<WakeGpe>,
     firmware: bool,
+    /// The route's ACPI device when the shared ACPI device PM
+    /// ([`crate::acpi_device_pm`]) already manages it: the `_DSW` and wake
+    /// power resources then go through its reference count
+    /// (`acpi_enable_wakeup_device_power`), as every Linux wake user's do.
+    acpi_prepared: Option<alloc::sync::Arc<crate::acpi_device_pm::AcpiDevice>>,
     endpoint_armed: bool,
     ready: bool,
     evidence: WakeEvidence,
@@ -450,6 +455,7 @@ impl PciWake {
                 route,
                 gpe: None,
                 firmware: false,
+                acpi_prepared: None,
                 endpoint_armed: false,
                 ready: false,
                 evidence: WakeEvidence::default(),
@@ -511,7 +517,26 @@ impl PciWake {
                 return Err(WakeError::Gpe(WakeGpeError::Readback));
             }
             owned.firmware = true; // retain even a partially failed AML call
-            set_firmware_wake(&owned.route, true, sleep.number(), state as u8)?;
+                                   // The ACPI platform of another function may hold this device's
+                                   // wakeup preparation (shared _PRW owner: a root port). Linux has
+                                   // one reference-counted preparation per ACPI device
+                                   // (prepare_count), so _DSW(1, ..) runs once and only the last
+                                   // user's undo runs _DSW(0, 0, 0); share it instead of calling
+                                   // _DSW behind that owner's back.
+            let shared = crate::acpi_device_pm::cached_firmware_device(&owned.route.path)
+                .filter(|adev| adev.can_wakeup());
+            match shared {
+                Some(adev) => {
+                    let pm = crate::acpi_device_pm::AcpiPm::firmware();
+                    if pm.acpi_enable_wakeup_device_power(&adev, sleep.number()) != 0 {
+                        // It undid itself; nothing of ours is left to undo.
+                        owned.firmware = false;
+                        return Err(WakeError::Firmware);
+                    }
+                    owned.acpi_prepared = Some(adev);
+                }
+                None => set_firmware_wake(&owned.route, true, sleep.number(), state as u8)?,
+            }
             match pme::arm(&owned.endpoint, &owned.device, state) {
                 Ok(()) => owned.endpoint_armed = true,
                 Err(error) => {
@@ -591,7 +616,16 @@ fn cleanup_with_handoff(
             owned.endpoint_armed = false;
         }
         if owned.firmware {
-            set_firmware_wake(&owned.route, false, 0, 0)?;
+            match owned.acpi_prepared.as_ref() {
+                Some(adev) => {
+                    let pm = crate::acpi_device_pm::AcpiPm::firmware();
+                    if pm.acpi_disable_wakeup_device_power(adev) != 0 {
+                        return Err(WakeError::Firmware);
+                    }
+                    owned.acpi_prepared = None;
+                }
+                None => set_firmware_wake(&owned.route, false, 0, 0)?,
+            }
             owned.firmware = false;
         }
         if let Some(gpe) = owned.gpe.as_mut() {

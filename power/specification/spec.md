@@ -507,7 +507,15 @@ The endpoint's grant cannot authorize another PCI function or a Root Port.
 `PciWake::arm(SleepState, pci::pme::WakeState)` checks both current grants,
 the actual PME-support bit and `_PRW` sleep bound. It retains the GPE lease,
 calls `_DSW(1,Sx,Dx)` or `_PSW(1)` only when `_DSW` is absent, and enables the
-endpoint PME source with native readback. Both firmware methods may be absent;
+endpoint PME source with native readback. When the shared ACPI device PM
+(`acpi_device_pm`) already scanned the route's `_PRW` device and it can wake
+(the ACPI platform of another function under the same root port), the owner
+joins that device's reference-counted preparation instead
+(`acpi_enable_wakeup_device_power` / `acpi_disable_wakeup_device_power`:
+`_DSW(1, Sx, 3)` and the wake power resources once, `_DSW(0, 0, 0)` only at
+the last undo), so neither user disables the other's wake. GPE leases stay
+exclusive between `PciWake` owners (a second claim is `Busy`); ACPI device
+PM's `acpi_enable_gpe` references coexist with a lease. Both firmware methods may be absent;
 an existing failing method is a failure. The GPE lease preserves pre-existing
 and subsequently requested runtime enables. D3cold is refused because the
 power-resource/auxiliary-supply owner is absent. The route owner does not
