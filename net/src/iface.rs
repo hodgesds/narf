@@ -9,7 +9,7 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_io::pool::DmaPool;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -326,6 +326,10 @@ pub struct NetIfaceEntry {
     /// (virtio-net's 12-byte header). 0 for a device that DMAs from offset 0
     /// (e1000). [`tx_acquire`] returns a `Frame` whose payload starts after it.
     pub tx_headroom: usize,
+    /// The device counts its own packets and bytes (Linux
+    /// `NETDEV_PCPU_STAT_TSTATS`: `dev_sw_netstats_{rx,tx}_add`), so the
+    /// core's per-frame accounting skips it ([`set_sw_netstats`]).
+    pub(crate) sw_netstats: bool,
 }
 
 impl NetIfaceEntry {
@@ -1472,6 +1476,7 @@ fn register_inner(
         // installs its own.
         tx_backpressure: None,
         tx_headroom: old.as_ref().map_or(0, |old| old.tx_headroom),
+        sw_netstats: false,
     });
     // `register_netdevice` → NETDEV_REGISTER for a new device (a re-probe
     // or rebind of a known one keeps its registration).
@@ -1536,7 +1541,7 @@ pub fn unregister(name: &str) -> bool {
         retirement.notify();
     }
     if removed {
-        crate::macsec::clear_macsec_offload(name);
+        crate::macsec::netdev_unregister(name);
         crate::ipv4::remove_interface_binding(name);
         crate::udp_sock::remove_interface(name);
         crate::arp_cache::remove_interface_pending(name);
@@ -1760,8 +1765,68 @@ fn with_stats_mut(name: &str, update: impl FnOnce(&mut IfaceCounterSnapshot)) {
     }
 }
 
+/// The core's per-frame accounting: skipped for a device that counts its
+/// own packets ([`set_sw_netstats`]).
+fn with_core_stats_mut(name: &str, update: impl FnOnce(&mut IfaceCounterSnapshot)) {
+    let mut guard = IFACES.lock_counters();
+    if let Some(entry) = guard
+        .as_mut()
+        .and_then(|entries| entries.iter_mut().find(|entry| entry.name == name))
+    {
+        if !entry.sw_netstats {
+            update(&mut entry.stats);
+        }
+    }
+}
+
+/// Mark `name` as counting its own RX/TX packets and bytes (Linux
+/// `dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS`, a stacked device such
+/// as MACsec): the transmit result and receive entry no longer count
+/// them, [`dev_sw_netstats_rx_add`] / [`dev_sw_netstats_tx_add`] do.
+pub fn set_sw_netstats(name: &str, on: bool) -> bool {
+    let mut guard = IFACES.lock();
+    let Some(entry) = guard
+        .as_mut()
+        .and_then(|entries| entries.iter_mut().find(|entry| entry.name == name))
+    else {
+        return false;
+    };
+    entry.sw_netstats = on;
+    true
+}
+
+/// Linux `dev_sw_netstats_rx_add(dev, len)`.
+pub fn dev_sw_netstats_rx_add(name: &str, len: usize) {
+    with_stats_mut(name, |stats| {
+        stats.rx_packets = stats.rx_packets.saturating_add(1);
+        stats.rx_bytes = stats.rx_bytes.saturating_add(len as u64);
+    });
+}
+
+/// Linux `dev_sw_netstats_tx_add(dev, packets, len)`.
+pub fn dev_sw_netstats_tx_add(name: &str, packets: u64, len: usize) {
+    with_stats_mut(name, |stats| {
+        stats.tx_packets = stats.tx_packets.saturating_add(packets);
+        stats.tx_bytes = stats.tx_bytes.saturating_add(len as u64);
+    });
+}
+
+/// `DEV_STATS_ADD(dev, tx_dropped, n)`.
+pub fn note_tx_dropped(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.tx_drop = stats.tx_drop.saturating_add(n);
+    });
+}
+
+/// `DEV_STATS_ADD(dev, rx_errors, n)`.
+pub fn note_rx_errors(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.rx_errs = stats.rx_errs.saturating_add(n);
+    });
+}
+
 fn record_tx_result(name: &str, bytes: usize, success: bool) {
-    with_stats_mut(name, |stats| apply_tx_result(stats, bytes, success));
+    with_core_stats_mut(name, |stats| apply_tx_result(stats, bytes, success));
 }
 
 fn apply_tx_result(stats: &mut IfaceCounterSnapshot, bytes: usize, success: bool) {
@@ -1787,7 +1852,7 @@ fn record_tx_result_dev(dev: &NetIfaceSnapshot, bytes: usize, success: bool) {
 }
 
 fn record_rx_frame(name: &str, frame: &[u8]) {
-    with_stats_mut(name, |stats| {
+    with_core_stats_mut(name, |stats| {
         stats.rx_packets = stats.rx_packets.saturating_add(1);
         stats.rx_bytes = stats.rx_bytes.saturating_add(frame.len() as u64);
         // Linux's multicast counter excludes the all-ones broadcast address.
@@ -2265,6 +2330,7 @@ fn namespace_loopback_entry(net_ns_id: u64) -> NetIfaceEntry {
         send_frame_context: None,
         tx_pools: None,
         tx_headroom: 0,
+        sw_netstats: false,
     }
 }
 
@@ -3900,6 +3966,76 @@ pub fn set_gateway(iface_name: &str, gateway: [u8; 4]) {
         table: TABLE_MAIN,
         protocol: crate::route::RTPROT_KERNEL,
     });
+}
+
+// ── Per-device rx_handler ───────────────────────────────────────
+
+/// Linux `rx_handler_result_t` as a handler returns it. `Another` is the
+/// handler re-delivering the frame on its own device (it calls
+/// [`on_rx_frame_from`] with that device) and then answering `Consumed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RxHandlerResult {
+    /// `RX_HANDLER_CONSUMED`: the frame stops here.
+    Consumed,
+    /// `RX_HANDLER_PASS`: the device's own stack goes on with the frame,
+    /// or with the `start..end` window of it the handler left there.
+    Pass(Option<(usize, usize)>),
+}
+
+/// `rx_handler_func_t`: sees every frame the device receives, after the
+/// packet taps (`__netif_receive_skb_core`).
+pub type NetdevRxHandler = fn(&NetIfaceSnapshot, &mut [u8], &crate::RxMeta) -> RxHandlerResult;
+
+static RX_HANDLERS: IrqSafeSpinLock<Vec<(String, NetdevRxHandler)>> =
+    IrqSafeSpinLock::new(Vec::new());
+static ANY_RX_HANDLER: AtomicBool = AtomicBool::new(false);
+
+/// Linux `netdev_rx_handler_register(dev, handler, data)`: -EBUSY when
+/// the device already has another handler; registering the same handler
+/// again is a no-op (the caller keeps its own per-device data).
+pub fn netdev_rx_handler_register(name: &str, handler: NetdevRxHandler) -> Result<(), i32> {
+    let mut handlers = RX_HANDLERS.lock();
+    if let Some((_, h)) = handlers.iter().find(|(n, _)| n == name) {
+        return if *h as usize == handler as usize {
+            Ok(())
+        } else {
+            Err(16)
+        };
+    }
+    handlers.push((String::from(name), handler));
+    ANY_RX_HANDLER.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Linux `netdev_rx_handler_unregister`.
+pub fn netdev_rx_handler_unregister(name: &str) {
+    let mut handlers = RX_HANDLERS.lock();
+    handlers.retain(|(n, _)| n != name);
+    ANY_RX_HANDLER.store(!handlers.is_empty(), Ordering::Release);
+}
+
+/// `rcu_dereference(dev->rx_handler)`.
+pub fn netdev_rx_handler(name: &str) -> Option<NetdevRxHandler> {
+    if !ANY_RX_HANDLER.load(Ordering::Acquire) {
+        return None;
+    }
+    RX_HANDLERS
+        .lock()
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, h)| *h)
+}
+
+/// Run `dev`'s rx_handler, if it has one (`__netif_receive_skb_core`).
+pub(crate) fn run_rx_handler(
+    dev: &NetIfaceSnapshot,
+    frame: &mut [u8],
+    meta: &crate::RxMeta,
+) -> RxHandlerResult {
+    match netdev_rx_handler(&dev.name) {
+        Some(handler) => handler(dev, frame, meta),
+        None => RxHandlerResult::Pass(None),
+    }
 }
 
 // ── RX dispatch hook ────────────────────────────────────────────

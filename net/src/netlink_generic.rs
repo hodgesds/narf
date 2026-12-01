@@ -470,6 +470,7 @@ fn build_one(
     endpoint: Option<&alloc::sync::Arc<dyn DeferredReplySink>>,
 ) -> Result<Vec<Vec<u8>>, ()> {
     crate::ethtool::ensure_genl_registered();
+    crate::macsec::genl::ensure_registered();
     if request.len() < NLMSG_HDRLEN + 4 {
         return Err(());
     }

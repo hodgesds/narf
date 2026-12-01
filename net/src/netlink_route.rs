@@ -394,6 +394,9 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32) -> Vec<u8> {
     push_rtattr(&mut body, IFLA_GROUP, &link.netdev_group.to_ne_bytes());
     push_rtattr(&mut body, IFLA_CARRIER, &[u8::from(link.carrier)]);
     push_rtattr(&mut body, IFLA_STATS64, &link_stats64(link.stats.as_ref()));
+    // `rtnl_fill_link_ifindex` + `rtnl_link_fill` for a device of a link
+    // kind (MACsec): IFLA_LINK and IFLA_LINKINFO.
+    body.extend_from_slice(&link_ops::fill_link(&link.name, link.ifindex));
 
     frame_message(RTM_NEWLINK, NLM_F_MULTI, seq, pid, &body)
 }
@@ -2215,7 +2218,7 @@ fn resolve_link(
     msg_type: u16,
     flags: u16,
     net_ns_id: u64,
-) -> Result<alloc::string::String, i32> {
+) -> Result<Option<alloc::string::String>, i32> {
     let ifindex = i32::from_ne_bytes(request[20..24].try_into().map_err(|_| EINVAL)?);
     let requested_name = find_attr(request, 16, IFLA_IFNAME)
         .and_then(|raw| core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok());
@@ -2245,13 +2248,91 @@ fn resolve_link(
                     return Err(EOPNOTSUPP);
                 }
             }
-            Ok(name)
+            Ok(Some(name))
         }
         // SETLINK, or NEWLINK without NLM_F_CREATE: the device does not exist.
         None if msg_type == RTM_SETLINK || flags & NLM_F_CREATE == 0 => Err(ENODEV),
-        // NEWLINK create: NARF registers no `rtnl_link_ops` kinds, which is
-        // `__rtnl_newlink`'s "Unknown device type" -EOPNOTSUPP.
-        None => Err(EOPNOTSUPP),
+        // NEWLINK create (`rtnl_newlink_create` with the request's kind).
+        None => Ok(None),
+    }
+}
+
+/// `rtnl_newlink` for a request whose device does not exist yet:
+/// `IFLA_MAP` / `IFLA_PROTINFO` are -EOPNOTSUPP, an unknown kind is
+/// "Unknown device type" -EOPNOTSUPP; the kind's `newlink` creates the
+/// device (CAP_NET_ADMIN only: a delegated handle names an existing
+/// interface), then `rtnl_configure_link` applies the header's flags.
+fn rtnl_newlink_create(
+    request: &[u8],
+    ops: Option<&'static link_ops::RtnlLinkOps>,
+    req: &link_ops::LinkReq<'_>,
+    data: Option<&[u8]>,
+    authority: &MutationAuthority<'_>,
+    msg: &mut Option<&'static str>,
+) -> Result<(), i32> {
+    // IFLA_PROTINFO (12), IFLA_MAP (14).
+    if find_attr(request, 16, 12).is_some() || find_attr(request, 16, 14).is_some() {
+        return Err(EOPNOTSUPP);
+    }
+    let Some(ops) = ops else {
+        *msg = Some("Unknown device type");
+        return Err(EOPNOTSUPP);
+    };
+    if !authority.net_admin {
+        return Err(EPERM);
+    }
+    let name = (ops.newlink)(req, data)?;
+    // rtnl_configure_link: `rtnl_dev_combine_flags` (ifi_change == 0 is ~0).
+    let flags = u32::from_ne_bytes(request[24..28].try_into().map_err(|_| EINVAL)?);
+    let change = u32::from_ne_bytes(request[28..32].try_into().map_err(|_| EINVAL)?);
+    let up = if change == 0 {
+        flags & IFF_UP != 0
+    } else {
+        flags & change & IFF_UP != 0
+    };
+    if (flags != 0 || change != 0) && up {
+        let configured = crate::stack::kernel_admin(&name)
+            .ok_or(ENODEV)
+            .and_then(|admin| admin.set_link(true).map_err(admin_errno));
+        if let Err(e) = configured {
+            if let Some(dellink) = ops.dellink {
+                let _ = dellink(&name);
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// `rtnl_dellink`: the device by index, else by `IFLA_IFNAME`; its kind's
+/// `dellink` (`rtnl_delete_link`: -EOPNOTSUPP for a device of no kind).
+fn rtnl_dellink(request: &[u8], authority: &MutationAuthority<'_>) -> Result<(), i32> {
+    if request.len() < NLMSG_HDRLEN + 16 {
+        return Err(EINVAL);
+    }
+    let ifindex = i32::from_ne_bytes(request[20..24].try_into().map_err(|_| EINVAL)?);
+    let requested_name = find_attr(request, 16, IFLA_IFNAME)
+        .and_then(|raw| core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok());
+    let net_ns_id = authority.net_ns_id;
+    let dev = if ifindex > 0 {
+        iface_name_for_index_in(net_ns_id, ifindex as u32)
+    } else {
+        requested_name.and_then(|name| {
+            ifindex_for_name_in(net_ns_id, name).map(|_| alloc::string::String::from(name))
+        })
+    };
+    match dev {
+        Some(dev) => {
+            authority.for_iface(&dev)?;
+            let dellink = link_ops::ops_of(&dev)
+                .and_then(|ops| ops.dellink)
+                .ok_or(EOPNOTSUPP)?;
+            dellink(&dev)
+        }
+        None if ifindex > 0 || requested_name.is_some() => Err(ENODEV),
+        // LINUX-GAP: `rtnl_group_dellink`.
+        None if find_attr(request, 16, IFLA_GROUP).is_some() => Err(EOPNOTSUPP),
+        None => Err(EINVAL),
     }
 }
 
@@ -2337,11 +2418,44 @@ fn apply_mutation(
             if request.len() < NLMSG_HDRLEN + 16 {
                 return Err(EINVAL);
             }
-            let iface_name = resolve_link(request, hdr.msg_type, hdr.flags, authority.net_ns_id)?;
+            // `rtnl_newlink`: IFLA_LINKINFO's kind, its IFLA_INFO_DATA policy
+            // and `validate` run before the device is looked up.
+            let (kind, info_data) = match find_attr(request, 16, link_ops::IFLA_LINKINFO) {
+                Some(raw) if hdr.msg_type == RTM_NEWLINK => link_ops::parse_linkinfo(raw)?,
+                _ => (None, None),
+            };
+            let ops = kind.and_then(link_ops::rtnl_link_ops_get);
+            let req = link_ops::LinkReq {
+                ifname: find_attr(request, 16, IFLA_IFNAME).and_then(|raw| {
+                    core::str::from_utf8(raw.strip_suffix(&[0]).unwrap_or(raw)).ok()
+                }),
+                link: find_attr(request, 16, link_ops::IFLA_LINK)
+                    .and_then(|raw| <[u8; 4]>::try_from(raw.get(..4)?).ok())
+                    .map(u32::from_ne_bytes),
+                address: find_attr(request, 16, IFLA_ADDRESS)
+                    .and_then(|raw| <[u8; 6]>::try_from(raw).ok()),
+                net_ns_id: authority.net_ns_id,
+            };
+            if let Some(ops) = ops {
+                (ops.validate)(&req, info_data)?;
+            }
+            let Some(iface_name) =
+                resolve_link(request, hdr.msg_type, hdr.flags, authority.net_ns_id)?
+            else {
+                return rtnl_newlink_create(request, ops, &req, info_data, authority, msg);
+            };
             if let Some(net_ns_id) = authority.own_loopback(&iface_name)? {
                 return change_own_loopback_link(request, net_ns_id);
             }
             let admin = authority.for_iface(&iface_name)?;
+            // `rtnl_changelink`: IFLA_INFO_DATA goes to the device's own kind.
+            if let Some(data) = info_data {
+                let changelink = ops
+                    .filter(|ops| (ops.owns)(&iface_name))
+                    .and_then(|ops| ops.changelink)
+                    .ok_or(EOPNOTSUPP)?;
+                changelink(&iface_name, Some(data))?;
+            }
             let flags = u32::from_ne_bytes(request[24..28].try_into().map_err(|_| EINVAL)?);
             let change = u32::from_ne_bytes(request[28..32].try_into().map_err(|_| EINVAL)?);
             if change & IFF_UP != 0 {
@@ -2815,7 +2929,7 @@ fn apply_mutation(
             }
         }
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
-        RTM_DELLINK => Err(EOPNOTSUPP),
+        RTM_DELLINK => rtnl_dellink(request, authority),
         _ => Err(EOPNOTSUPP),
     }
 }
@@ -3136,6 +3250,8 @@ pub fn successful_mutation_notifications_in(
 
 #[path = "netlink_route/dump.rs"]
 mod dump;
+#[path = "netlink_route/link_ops.rs"]
+pub mod link_ops;
 
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "netlink_route/tests.rs"]

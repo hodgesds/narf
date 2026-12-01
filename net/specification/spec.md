@@ -330,48 +330,74 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   the applied config; `nic::hwtstamp_get` backs SIOCGHWTSTAMP. The defaults
   bridge to the boolean `timestamps()` / `timestamp_config()` pair (TX
   OFF/ON only, any filter → ALL). `timestamp_info()` remains ts_info.
-- **MACsec offload** (`net::macsec`, Linux `include/net/macsec.h`):
+- **MACsec** (`net::macsec`, Linux `drivers/net/macsec.c` +
+  `include/net/macsec.h`). *Device*: `macsec::dev` is the MACsec net
+  device — rtnl link kind `macsec` (`IFLA_MACSEC_*` with
+  `macsec_rtnl_policy`, `macsec_validate_attr`, `macsec_newlink` /
+  `macsec_changelink` / `macsec_dellink`, `macsec_fill_info` + `IFLA_LINK`
+  in dumps), `ndo_open` / `ndo_stop` through `iface::set_open_stop` (a
+  failed open brings the interface back down), MTU / MAC / rx-flags /
+  address-list sync through `DeviceControl` (`macsec_change_mtu` -ERANGE,
+  `macsec_set_mac_address`, `macsec_dev_change_rx_flags`,
+  `macsec_dev_set_rx_mode`), the software datapath (`macsec_start_xmit` /
+  `macsec_encrypt` with GCM-AES-128/256 and XPN through
+  `narf_crypto::gcm::Key`, `macsec_handle_frame` as the lower device's
+  `rx_handler`: SecTAG validation, replay window, validation modes,
+  `macsec_post_decrypt`, `handle_not_macsec`, the `nosci` path) and the
+  counters Linux keeps (per-SA / per-SC / per-SecY, `tstats` packets and
+  bytes, `rx_dropped` / `tx_dropped` / `rx_errors`). Devices live in the
+  initial namespace; `iface::unregister` of a lower device deletes its
+  MACsec devices (`macsec_notify(NETDEV_UNREGISTER)`). *Genl*:
+  `macsec::genl` registers family `macsec` (id `MACSEC_GENL_ID` = 0x1E,
+  resolved by name) with `MACSEC_CMD_GET_TXSC` (dump, `ip macsec show`
+  incl. stats) and `ADD/DEL/UPD_RXSC`, `ADD/DEL/UPD_TXSA`,
+  `ADD/DEL/UPD_RXSA`, `UPD_OFFLOAD` (`GENL_ADMIN_PERM`), attributes parsed
+  as `nla_parse_nested_deprecated` does. *Offload contract*:
   `MacsecOffload` is `struct macsec_ops` — `dev_open/dev_stop`,
   `add/upd/del_secy`, `add/upd/del_rxsc`, `add/upd/del_rxsa`,
   `add/upd/del_txsa` and `get_dev/tx_sc/tx_sa/rx_sc/rx_sa_stats` (filling
-  the zeroed `&mut DevStats` / `TxScStats` / `TxSaStats` / `RxScStats` /
-  `RxSaStats` they are handed — Linux's `ctx->stats.*` — and returning
-  `Result<()>`; partial stats alongside an error are allowed), each taking
-  a `MacsecContext { iface, offload, secy, rx_sc, sa: SaContext {
-  update_pn, assoc_num, key, rx_sa, tx_sa } }`.
-  `SecY` carries sci, mac, key/icv length, validate_frames, xpn,
-  operational, protect_frames, replay_protect/window, `TxSc { active,
-  encoding_sa, encrypt, send_sci, end_station, scb, sa[4] }` and the `RxSc
-  { sci, active, sa[4] }` list; `RxSa` / `TxSa` hold next_pn, active, ssci,
-  key id + XPN salt and the key as an `SaKey` (zeroed on drop, length-only
-  `Debug`). Every op defaults to -EOPNOTSUPP (Linux treats a *missing* op
-  as success; a driver wanting that returns `Ok`). `set_macsec_offload /
-  macsec_offload / clear_macsec_offload` keep a per-interface registry,
-  cleared on unregister. NARF has **no software MACsec netdev and no `ip
-  macsec` netlink**: `OffloadedSecY` is the in-kernel entry point a future
-  MACsec device calls (`create` = `mdo_add_secy`, `open`/`stop`,
-  `update_secy`, rxsc/rxsa/txsa add/upd/del, stats, `destroy` / drop =
-  `mdo_del_secy`). It ports `drivers/net/macsec.c` request rules: key
-  length = `key_len`, PN ≠ 0 and 32-bit unless XPN, XPN needs SSCI + salt,
-  TX SA needs a PN, occupied AN -EBUSY, deleting an active SA -EBUSY,
-  duplicate RX SCI -EEXIST, unknown SC/SA -ENODEV; the SA reaches
-  `mdo_add_*sa` (with its key) before it joins the tree, the active
-  encoding SA sets `operational`, and updates roll back on a driver error.
-  Stats: `dev_stats()` / `tx_sc_stats()` return the stats as the driver
-  left them and `tx_sa_stats(an)` / `rx_sc_stats(sci)` / `rx_sa_stats(sci,
-  an)` do so for an existing SA / SC (-ENODEV otherwise): the op's error
-  is dropped, as Linux's `get_*_stats` ignore `macsec_offload()`'s return.
-  **Write-back** (Linux drivers write into the live `struct macsec_secy`):
-  `macsec_tx_sa_set_next_pn(iface, secy, an, pn)` /
-  `macsec_rx_sa_set_next_pn(iface, secy, sci, an, pn)` (`tx_sa->next_pn` /
-  `rx_sa->next_pn` from `mdo_get_*_sa_stats`) and `macsec_pn_wrapped(iface,
-  secy, an)` (the SA goes inactive and, with `protect_frames`, the SecY
-  non-operational) name the SecY by offloading interface and
-  `SecY::netdev`, return `false` for no live SecY, and may be called from
-  inside an op or from driver context (an interrupt / service task). The
-  next `OffloadedSecY` call applies them (every method, and `secy(&mut
-  self)`, which is why the accessors take `&mut self`); a report made
-  inside an op is visible when the op returns.
+  the zeroed `&mut *Stats` they are handed and returning `Result<()>`;
+  partial stats alongside an error are allowed; the core drops the
+  error), plus `rx_uses_md_dst` (default false), each taking a
+  `MacsecContext { iface, offload, secy, rx_sc, sa: SaContext {
+  update_pn, assoc_num, key, rx_sa, tx_sa }, live }`. Every op defaults to
+  -EOPNOTSUPP (Linux treats a *missing* op as success). Ops run under the
+  MACsec configuration lock (`rtnl_lock`), never under a SecY lock, in
+  `drivers/net/macsec.c`'s order (`macsec_add_dev` / `macsec_upd_*`;
+  `mdo_del_secy` before `mdo_dev_stop` on delete). `set_macsec_offload /
+  macsec_offload` keep a per-interface registry (= `macsec_ops` +
+  `NETIF_F_HW_MACSEC`); `clear_macsec_offload` withdraws it without
+  running an op (a driver may call it under its own lock).
+  *Live SecY*: `SecY` (sci, netdev name + `ifindex`, mac, key/icv length,
+  validate_frames, xpn, `operational()`, protect_frames,
+  replay_protect/window, `TxSc { active, encoding_sa, encrypt, send_sci,
+  end_station, scb, sa[4] }`, the `RxSc { sci, active, sa[4] }` list newest
+  first) is a view: every clone shares the device's live state — an SA's
+  `next_pn()` / `next_pn_halves()` / `set_next_pn()` (`tx_sa->lock`) and
+  `active()`, and the SecY's operational flag. `SecYHandle` (from
+  `MacsecContext::live`, `secy_by_ifindex`) is a durable reference to the
+  device, as drivers keep `ctx->secy`: `ifindex()`, `netif_running()`,
+  `secy()` (a view), `with(f)`, `is_dead()`. `macsec_pn_wrapped(&secy,
+  &tx_sa)` is Linux's. Write-backs therefore take effect at once.
+  `TxSa::new` / `RxSa::new` build stand-alone SAs (driver fixtures).
+  `OffloadedSecY` is an in-kernel caller's MACsec device with `offload
+  mac` (`create` = `macsec_newlink` with the SecY's configuration,
+  `open`/`stop` = `dev_open`/`dev_close`, `update_secy` = changelink
+  (cipher / ICV / SCI changes -EINVAL), the SC/SA requests, stats,
+  `destroy` / drop = `macsec_dellink`), with `drivers/net/macsec.c`'s
+  request rules: key length = `key_len`, PN attribute length 4 / 8 (XPN),
+  PN ≥ 1, XPN needs SSCI + salt, TX SA needs a PN, occupied AN -EBUSY,
+  deleting an active SA -EBUSY, duplicate RX SCI on the lower device
+  -EEXIST, duplicate SecY SCI -EBUSY, taken name -EEXIST, unknown SC/SA
+  -ENODEV, rollback on a driver error. Framework hooks it added:
+  `iface::netdev_rx_handler_register` / `_unregister` / `netdev_rx_handler`
+  (`RxHandlerResult::{Consumed, Pass(window)}`, run after the packet taps),
+  `iface::set_sw_netstats` + `dev_sw_netstats_rx_add` / `_tx_add`,
+  `iface::note_tx_dropped` / `note_rx_errors`, and
+  `netlink_route::link_ops` (`RtnlLinkOps`, `rtnl_link_register`,
+  `rtnl_link_ops_get`; `RTM_NEWLINK` create / changelink by
+  `IFLA_LINKINFO`, `RTM_DELLINK` → the kind's `dellink`, -EOPNOTSUPP for a
+  device of no kind).
 
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside

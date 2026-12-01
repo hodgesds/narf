@@ -17,31 +17,22 @@
 //!   anyway. `aq_macsec_enable` / `aq_macsec_work` / the ethtool helpers
 //!   are called with it already held, the way Linux's callers take
 //!   `macsec_mutex`.
-//! * **SecY identity.** Linux keeps `sw_secy` / `sw_rxsc` pointers into
-//!   the live MACsec device and reads the SecY tree through them on
-//!   link-up (`aq_apply_macsec_cfg`), in `dev_stop` and in the
-//!   SA-expiry worker. NARF hands the driver a SecY only for the length
-//!   of one op. So the driver keeps its own copy of the tree
-//!   ([`AqSwSecy`]: configuration, SA presence / `next_pn` / `active`,
-//!   RX SCs in Linux list order (newest first), and
-//!   `netif_running(secy->netdev)`), updated in each op the same way
-//!   the macsec core updates its tree around that op. `sw_secy` is the
-//!   MACsec device name and `sw_rxsc` the SCI. Keys are never copied
-//!   into it: they are held only in `tx_sa_key` / `rx_sa_key`, as in
-//!   Linux.
+//! * **SecY identity.** `sw_secy` is the SecY's [`SecYHandle`] (its
+//!   MACsec device, by ifindex) and `sw_rxsc` the RX SC's SCI within
+//!   it: the driver reads the live SecY through them as Linux reads
+//!   `sw_secy` / `sw_rxsc` (on link-up in `aq_apply_macsec_cfg`, in
+//!   `dev_stop` and in the SA-expiry worker), and
+//!   `netif_running(secy->netdev)` is [`SecYHandle::netif_running`].
+//!   Keys are held only in `tx_sa_key` / `rx_sa_key`, as in Linux.
 //! * **Carrier.** `netif_carrier_ok(nic->ndev)` is the NARF carrier in
 //!   the ops. In `aq_macsec_enable` / `aq_macsec_work`, which run inside
 //!   `aq_nic_update_link_status` / the service task after the carrier
 //!   was decided but before NARF applies it, it is
 //!   `link_status.mbps != 0`: the value Linux's carrier has there.
-//! * **Write-backs into the SecY.** Linux's `get_tx_sa_stats` /
-//!   `get_rx_sa_stats` store the hardware next PN into the SA, and the
-//!   expiry worker calls `macsec_pn_wrapped`. Both update the driver's
-//!   copy (which later re-applies use, as Linux's re-apply reads the
-//!   SA) and the live SecY, through
-//!   `narf_net::macsec::macsec_{tx,rx}_sa_set_next_pn` /
-//!   `macsec_pn_wrapped` (SecY named by the offloading interface and
-//!   `sw_secy`).
+//! * **Write-backs into the SecY.** `get_tx_sa_stats` /
+//!   `get_rx_sa_stats` store the hardware next PN into the live SA
+//!   ([`TxSa::set_next_pn`] / [`RxSa::set_next_pn`]) and the expiry
+//!   worker calls [`narf_net::macsec::macsec_pn_wrapped`] on it.
 //! * **Stats.** Each `aq_mdo_get_*_stats` fills the zeroed
 //!   `ctx->stats.*` it is handed and may leave it partly filled when it
 //!   fails, as in Linux; the core shows it either way.
@@ -55,14 +46,13 @@ pub(crate) mod mss_ingress_registers;
 
 mod tests;
 
-use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_net::macsec::{
-    DevStats, MacsecContext, MacsecOffload, RxSa, RxSaStats, RxScStats, SaKey, Sci, SecY, TxSa,
-    TxSaStats, TxScStats, ValidationType, MACSEC_NUM_AN,
+    DevStats, MacsecContext, MacsecOffload, RxSa, RxSaStats, RxScStats, SaKey, Sci, SecYHandle,
+    TxSa, TxSaStats, TxScStats, ValidationType, MACSEC_NUM_AN,
 };
 
 use crate::hw::{
@@ -189,8 +179,8 @@ pub struct AqMacsecTxScStats {
 pub struct AqMacsecTxsc {
     pub hw_sc_idx: u32,
     pub tx_sa_idx_busy: u64,
-    /// `sw_secy`: the SecY's MACsec device name (see the module header).
-    pub sw_secy: Option<String>,
+    /// `sw_secy`: the SecY (see the module header).
+    pub sw_secy: Option<SecYHandle>,
     /// `tx_sa_key[MACSEC_NUM_AN][MACSEC_MAX_KEY_LEN]` (wiped on drop and
     /// when the SA's busy bit is cleared).
     tx_sa_key: [Option<SaKey>; MACSEC_NUM_AN],
@@ -203,139 +193,13 @@ pub struct AqMacsecTxsc {
 pub struct AqMacsecRxsc {
     pub hw_sc_idx: u32,
     pub rx_sa_idx_busy: u64,
-    /// `sw_secy`: the SecY's MACsec device name.
-    pub sw_secy: Option<String>,
-    /// `sw_rxsc`: the RX SC's SCI.
+    /// `sw_secy`: the SecY.
+    pub sw_secy: Option<SecYHandle>,
+    /// `sw_rxsc`: the RX SC's SCI in `sw_secy`.
     pub sw_rxsc: Option<Sci>,
     /// `rx_sa_key[MACSEC_NUM_AN][MACSEC_MAX_KEY_LEN]`.
     rx_sa_key: [Option<SaKey>; MACSEC_NUM_AN],
     pub rx_sa_stats: [AqMacsecRxSaStats; MACSEC_NUM_AN],
-}
-
-/// The driver's copy of one SA (`next_pn`, `active`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AqSwSa {
-    pub next_pn: u64,
-    pub active: bool,
-}
-
-impl AqSwSa {
-    fn from_tx(sa: &TxSa) -> Self {
-        Self {
-            next_pn: sa.next_pn,
-            active: sa.active,
-        }
-    }
-    fn from_rx(sa: &RxSa) -> Self {
-        Self {
-            next_pn: sa.next_pn,
-            active: sa.active,
-        }
-    }
-}
-
-/// The driver's copy of one RX SC.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AqSwRxsc {
-    pub sci: Sci,
-    pub active: bool,
-    pub sa: [Option<AqSwSa>; MACSEC_NUM_AN],
-}
-
-/// What `aq_macsec.c` reads through `sw_secy` (the live
-/// `struct macsec_secy` in Linux), kept by the driver: see the module
-/// header.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AqSwSecy {
-    /// `secy->netdev` (identity).
-    pub netdev: String,
-    /// `netif_running(secy->netdev)`: from `mdo_dev_open` to
-    /// `mdo_dev_stop`.
-    pub running: bool,
-    /// `secy->netdev->dev_addr`.
-    pub mac: [u8; 6],
-    pub sci: Sci,
-    pub key_len: u16,
-    pub icv_len: u16,
-    pub validate_frames: ValidationType,
-    pub protect_frames: bool,
-    pub replay_protect: bool,
-    pub replay_window: u32,
-    pub encoding_sa: u8,
-    pub encrypt: bool,
-    pub send_sci: bool,
-    pub end_station: bool,
-    pub scb: bool,
-    /// `secy->tx_sc.sa[]`.
-    pub tx_sa: [Option<AqSwSa>; MACSEC_NUM_AN],
-    /// `secy->rx_sc` list, newest first as Linux links it.
-    pub rx_sc: Vec<AqSwRxsc>,
-}
-
-impl AqSwSecy {
-    /// A copy of `secy` (its SAs without keys).
-    fn new(secy: &SecY) -> Self {
-        let mut s = Self {
-            netdev: secy.netdev.clone(),
-            running: false,
-            mac: [0; 6],
-            sci: 0,
-            key_len: 0,
-            icv_len: 0,
-            validate_frames: ValidationType::Strict,
-            protect_frames: false,
-            replay_protect: false,
-            replay_window: 0,
-            encoding_sa: 0,
-            encrypt: false,
-            send_sci: false,
-            end_station: false,
-            scb: false,
-            tx_sa: [None; MACSEC_NUM_AN],
-            rx_sc: Vec::new(),
-        };
-        s.sync_cfg(secy);
-        for (an, sa) in secy.tx_sc.sa.iter().enumerate() {
-            s.tx_sa[an] = sa.as_ref().map(AqSwSa::from_tx);
-        }
-        for sc in secy.rx_sc.iter() {
-            let mut rx = AqSwRxsc {
-                sci: sc.sci,
-                active: sc.active,
-                sa: [None; MACSEC_NUM_AN],
-            };
-            for (an, sa) in sc.sa.iter().enumerate() {
-                rx.sa[an] = sa.as_ref().map(AqSwSa::from_rx);
-            }
-            s.rx_sc.insert(0, rx);
-        }
-        s
-    }
-
-    /// The SecY configuration Linux reads live (not the SC/SA tree).
-    fn sync_cfg(&mut self, secy: &SecY) {
-        self.mac = secy.mac;
-        self.sci = secy.sci;
-        self.key_len = secy.key_len;
-        self.icv_len = secy.icv_len;
-        self.validate_frames = secy.validate_frames;
-        self.protect_frames = secy.protect_frames;
-        self.replay_protect = secy.replay_protect;
-        self.replay_window = secy.replay_window;
-        self.encoding_sa = secy.tx_sc.encoding_sa;
-        self.encrypt = secy.tx_sc.encrypt;
-        self.send_sci = secy.tx_sc.send_sci;
-        self.end_station = secy.tx_sc.end_station;
-        self.scb = secy.tx_sc.scb;
-    }
-
-    fn rx_sc(&self, sci: Sci) -> Option<&AqSwRxsc> {
-        self.rx_sc.iter().find(|sc| sc.sci == sci)
-    }
-
-    fn rx_sc_mut(&mut self, sci: Sci) -> Option<&mut AqSwRxsc> {
-        self.rx_sc.iter_mut().find(|sc| sc.sci == sci)
-    }
 }
 
 /// `struct aq_macsec_cfg`.
@@ -351,8 +215,6 @@ pub struct AqMacsecCfg {
     pub aq_rxsc: Vec<AqMacsecRxsc>,
     /// Statistics / counters.
     pub stats: AqMacsecCommonStats,
-    /// The driver's copies of the SecYs `sw_secy` names.
-    pub sw_secys: Vec<AqSwSecy>,
     /// The interface [`AqMacsecOps`] is registered on.
     pub iface: Option<&'static str>,
 }
@@ -372,33 +234,8 @@ impl AqMacsecCfg {
                 .map(|_| AqMacsecRxsc::default())
                 .collect(),
             stats: AqMacsecCommonStats::default(),
-            sw_secys: Vec::new(),
             iface: None,
         }
-    }
-
-    fn sw_secy(&self, name: Option<&str>) -> Option<&AqSwSecy> {
-        let name = name?;
-        self.sw_secys.iter().find(|s| s.netdev == name)
-    }
-
-    fn sw_secy_mut(&mut self, name: &str) -> Option<&mut AqSwSecy> {
-        self.sw_secys.iter_mut().find(|s| s.netdev == name)
-    }
-
-    /// `netif_running(secy->netdev)`.
-    fn secy_running(&self, name: &str) -> bool {
-        self.sw_secy(Some(name)).is_some_and(|s| s.running)
-    }
-
-    /// `secy->tx_sc.sa[an]` in the driver's copy.
-    fn tx_sa_slot(&mut self, secy: &str, an: usize) -> Option<&mut Option<AqSwSa>> {
-        self.sw_secy_mut(secy)?.tx_sa.get_mut(an)
-    }
-
-    /// `rx_sc->sa[an]` in the driver's copy.
-    fn rx_sa_slot(&mut self, secy: &str, sci: Sci, an: usize) -> Option<&mut Option<AqSwSa>> {
-        self.sw_secy_mut(secy)?.rx_sc_mut(sci)?.sa.get_mut(an)
     }
 }
 
@@ -472,12 +309,12 @@ fn sci_mac(sci: Sci) -> [u8; 6] {
 
 /// There's a 1:1 mapping between SecY and TX SC:
 /// `aq_get_txsc_idx_from_secy`.
-fn aq_get_txsc_idx_from_secy(macsec_cfg: &AqMacsecCfg, secy: Option<&str>) -> i32 {
+fn aq_get_txsc_idx_from_secy(macsec_cfg: &AqMacsecCfg, secy: Option<&SecYHandle>) -> i32 {
     let Some(secy) = secy else {
         return -1;
     };
     for i in 0..AQ_MACSEC_MAX_SC {
-        if macsec_cfg.aq_txsc[i].sw_secy.as_deref() == Some(secy) {
+        if macsec_cfg.aq_txsc[i].sw_secy.as_ref() == Some(secy) {
             return i as i32;
         }
     }
@@ -485,13 +322,13 @@ fn aq_get_txsc_idx_from_secy(macsec_cfg: &AqMacsecCfg, secy: Option<&str>) -> i3
 }
 
 /// `aq_get_rxsc_idx_from_rxsc` (an RX SC is its SecY plus its SCI).
-fn aq_get_rxsc_idx_from_rxsc(macsec_cfg: &AqMacsecCfg, rxsc: Option<(&str, Sci)>) -> i32 {
+fn aq_get_rxsc_idx_from_rxsc(macsec_cfg: &AqMacsecCfg, rxsc: Option<(&SecYHandle, Sci)>) -> i32 {
     let Some((secy, sci)) = rxsc else {
         return -1;
     };
     for i in 0..AQ_MACSEC_MAX_SC {
         let sc = &macsec_cfg.aq_rxsc[i];
-        if sc.sw_secy.as_deref() == Some(secy) && sc.sw_rxsc == Some(sci) {
+        if sc.sw_secy.as_ref() == Some(secy) && sc.sw_rxsc == Some(sci) {
             return i as i32;
         }
     }
@@ -499,8 +336,13 @@ fn aq_get_rxsc_idx_from_rxsc(macsec_cfg: &AqMacsecCfg, rxsc: Option<(&str, Sci)>
 }
 
 /// `ctx->rx_sc` (for RX SA ops `ctx->sa.rx_sa->sc`) as `(secy, sci)`.
-fn ctx_rx<'a>(ctx: &'a MacsecContext<'_>) -> Option<(&'a str, Sci)> {
-    ctx.rx_sc.map(|sc| (ctx.secy.netdev.as_str(), sc.sci))
+fn ctx_rx<'a>(ctx: &'a MacsecContext<'_>) -> Option<(&'a SecYHandle, Sci)> {
+    ctx.live.zip(ctx.rx_sc).map(|(h, sc)| (h, sc.sci))
+}
+
+/// `netif_running(secy->netdev)` of the SecY an op names.
+fn ctx_running(ctx: &MacsecContext<'_>) -> bool {
+    ctx.live.is_some_and(SecYHandle::netif_running)
 }
 
 /// `aq_get_txsc_idx_from_sc_idx`.
@@ -688,7 +530,7 @@ fn aq_mdo_dev_open(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssRes
     let mut ret = Ok(());
 
     if (nic.carrier_ok)() {
-        ret = aq_apply_secy_cfg(nic, &ctx.secy.netdev);
+        ret = aq_apply_secy_cfg(nic, ctx.live);
     }
 
     ret
@@ -700,7 +542,7 @@ fn aq_mdo_dev_stop(nic: &mut AqMacsecNic<'_>, _ctx: &MacsecContext<'_>) -> MssRe
     for i in 0..AQ_MACSEC_MAX_SC {
         if nic.cfg.txsc_idx_busy & (1 << i) != 0 {
             let secy = nic.cfg.aq_txsc[i].sw_secy.clone();
-            let _ = aq_clear_secy(nic, secy.as_deref(), AQ_CLEAR_HW);
+            let _ = aq_clear_secy(nic, secy.as_ref(), AQ_CLEAR_HW);
         }
     }
 
@@ -711,9 +553,10 @@ fn aq_mdo_dev_stop(nic: &mut AqMacsecNic<'_>, _ctx: &MacsecContext<'_>) -> MssRe
 /// record (row `hw_sc_idx`).
 fn aq_set_txsc(nic: &mut AqMacsecNic<'_>, txsc_idx: usize) -> MssResult {
     let aq_txsc = &nic.cfg.aq_txsc[txsc_idx];
-    let Some(secy) = nic.cfg.sw_secy(aq_txsc.sw_secy.as_deref()) else {
+    let Some(secy) = aq_txsc.sw_secy.as_ref().map(SecYHandle::secy) else {
         return Err(EINVAL);
     };
+    let tx_sc = &secy.tx_sc;
     let mut tx_class_rec = aq_mss_egress_class_record::default();
     let mut sc_rec = aq_mss_egress_sc_record::default();
     let sc_idx = aq_txsc.hw_sc_idx;
@@ -733,28 +576,28 @@ fn aq_set_txsc(nic: &mut AqMacsecNic<'_>, txsc_idx: usize) -> MssResult {
     tx_class_rec.sc_sa = nic.cfg.sc_sa;
 
     sc_rec.protect = u32::from(secy.protect_frames);
-    if secy.encrypt {
+    if tx_sc.encrypt {
         sc_rec.tci |= 1 << 1;
     }
-    if secy.scb {
+    if tx_sc.scb {
         sc_rec.tci |= 1 << 2;
     }
-    if secy.send_sci {
+    if tx_sc.send_sci {
         sc_rec.tci |= 1 << 3;
     }
-    if secy.end_station {
+    if tx_sc.end_station {
         sc_rec.tci |= 1 << 4;
     }
     // The C bit is clear if and only if the Secure Data is exactly the
     // same as the User Data and the ICV is 16 octets long.
-    if secy.icv_len != 16 || secy.encrypt {
+    if secy.icv_len != 16 || tx_sc.encrypt {
         sc_rec.tci |= 1 << 0;
     }
 
     sc_rec.an_roll = 0;
 
     let key_len = secy.key_len;
-    let curr_an = u32::from(secy.encoding_sa);
+    let curr_an = u32::from(tx_sc.encoding_sa);
 
     aq_mss_set_egress_class_record(nic.hw, &tx_class_rec, txsc_idx as u16)?;
 
@@ -836,14 +679,10 @@ fn aq_mdo_add_secy(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssRes
 
     nic.cfg.sc_sa = sc_sa;
     nic.cfg.aq_txsc[txsc_idx as usize].hw_sc_idx = aq_to_hw_sc_idx(txsc_idx, sc_sa);
-    nic.cfg.aq_txsc[txsc_idx as usize].sw_secy = Some(secy.netdev.clone());
-    // NARF: the copy `sw_secy` now names.
-    if nic.cfg.sw_secy(Some(&secy.netdev)).is_none() {
-        nic.cfg.sw_secys.push(AqSwSecy::new(secy));
-    }
+    nic.cfg.aq_txsc[txsc_idx as usize].sw_secy = ctx.live.cloned();
 
     let mut ret = Ok(());
-    if (nic.carrier_ok)() && nic.cfg.secy_running(&secy.netdev) {
+    if (nic.carrier_ok)() && ctx_running(ctx) {
         ret = aq_set_txsc(nic, txsc_idx as usize);
     }
 
@@ -854,15 +693,13 @@ fn aq_mdo_add_secy(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssRes
 
 /// `aq_mdo_upd_secy`.
 fn aq_mdo_upd_secy(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssResult {
-    let secy = ctx.secy;
-
-    let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, Some(&secy.netdev));
+    let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, ctx.live);
     if txsc_idx < 0 {
         return Err(ENOENT);
     }
 
     let mut ret = Ok(());
-    if (nic.carrier_ok)() && nic.cfg.secy_running(&secy.netdev) {
+    if (nic.carrier_ok)() && ctx_running(ctx) {
         ret = aq_set_txsc(nic, txsc_idx as usize);
     }
 
@@ -900,27 +737,9 @@ fn aq_clear_txsc(nic: &mut AqMacsecNic<'_>, txsc_idx: usize, clear_type: u32) ->
     ret
 }
 
-/// `aq_mdo_del_secy` (`0` without `macsec_cfg`). NARF then drops its
-/// copy of the SecY once nothing names it.
+/// `aq_mdo_del_secy` (`0` without `macsec_cfg`).
 fn aq_mdo_del_secy(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssResult {
-    let ret = aq_clear_secy(nic, Some(&ctx.secy.netdev), AQ_CLEAR_ALL);
-
-    let name = ctx.secy.netdev.as_str();
-    let named = nic
-        .cfg
-        .aq_txsc
-        .iter()
-        .any(|t| t.sw_secy.as_deref() == Some(name))
-        || nic
-            .cfg
-            .aq_rxsc
-            .iter()
-            .any(|r| r.sw_secy.as_deref() == Some(name));
-    if !named {
-        nic.cfg.sw_secys.retain(|s| s.netdev != name);
-    }
-
-    ret
+    aq_clear_secy(nic, ctx.live, AQ_CLEAR_ALL)
 }
 
 /// `aq_update_txsa`: the SA record (`valid` = active, the low 32 PN
@@ -930,15 +749,15 @@ fn aq_update_txsa(
     hw: &mut AqHw,
     sc_idx: u32,
     key_len: u16,
-    tx_sa: &AqSwSa,
+    tx_sa: &TxSa,
     key: Option<&[u8]>,
     an: u32,
 ) -> MssResult {
-    let next_pn = tx_sa.next_pn as u32; // next_pn_halves.lower
+    let next_pn = tx_sa.next_pn_halves().0;
     let sa_idx = sc_idx | an;
 
     let sa_rec = aq_mss_egress_sa_record {
-        valid: u32::from(tx_sa.active),
+        valid: u32::from(tx_sa.active()),
         fresh: 1,
         next_pn,
         ..Default::default()
@@ -964,7 +783,7 @@ fn aq_update_txsa(
 fn aq_mdo_add_txsa(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssResult {
     let secy = ctx.secy;
 
-    let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, Some(&secy.netdev));
+    let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, ctx.live);
     if txsc_idx < 0 {
         return Err(EINVAL);
     }
@@ -979,14 +798,14 @@ fn aq_mdo_add_txsa(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssRes
     }
 
     let mut ret = Ok(());
-    if (nic.carrier_ok)() && nic.cfg.secy_running(&secy.netdev) {
-        let tx_sa = ctx.sa.tx_sa.map(AqSwSa::from_tx).ok_or(EINVAL)?;
+    if (nic.carrier_ok)() && ctx_running(ctx) {
+        let tx_sa = ctx.sa.tx_sa.ok_or(EINVAL)?;
         let hw_sc_idx = nic.cfg.aq_txsc[txsc_idx].hw_sc_idx;
         ret = aq_update_txsa(
             nic.hw,
             hw_sc_idx,
             secy.key_len,
-            &tx_sa,
+            tx_sa,
             Some(ctx_key(ctx)),
             an,
         );
@@ -999,20 +818,20 @@ fn aq_mdo_add_txsa(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssRes
 fn aq_mdo_upd_txsa(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssResult {
     let secy = ctx.secy;
 
-    let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, Some(&secy.netdev));
+    let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, ctx.live);
     if txsc_idx < 0 {
         return Err(EINVAL);
     }
 
     let mut ret = Ok(());
-    if (nic.carrier_ok)() && nic.cfg.secy_running(&secy.netdev) {
-        let tx_sa = ctx.sa.tx_sa.map(AqSwSa::from_tx).ok_or(EINVAL)?;
+    if (nic.carrier_ok)() && ctx_running(ctx) {
+        let tx_sa = ctx.sa.tx_sa.ok_or(EINVAL)?;
         let hw_sc_idx = nic.cfg.aq_txsc[txsc_idx as usize].hw_sc_idx;
         ret = aq_update_txsa(
             nic.hw,
             hw_sc_idx,
             secy.key_len,
-            &tx_sa,
+            tx_sa,
             None,
             u32::from(ctx.sa.assoc_num),
         );
@@ -1057,7 +876,7 @@ fn aq_clear_txsa(
 
 /// `aq_mdo_del_txsa`.
 fn aq_mdo_del_txsa(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssResult {
-    let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, Some(&ctx.secy.netdev));
+    let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, ctx.live);
     if txsc_idx < 0 {
         return Err(EINVAL);
     }
@@ -1084,7 +903,7 @@ fn aq_rxsc_validate_frames(validate: ValidationType) -> u32 {
 /// SC record.
 fn aq_set_rxsc(nic: &mut AqMacsecNic<'_>, rxsc_idx: u32) -> MssResult {
     let aq_rxsc = &nic.cfg.aq_rxsc[rxsc_idx as usize];
-    let Some(secy) = nic.cfg.sw_secy(aq_rxsc.sw_secy.as_deref()) else {
+    let Some(secy) = aq_rxsc.sw_secy.as_ref().map(SecYHandle::secy) else {
         return Err(EINVAL);
     };
     let Some(rx_sci) = aq_rxsc.sw_rxsc else {
@@ -1158,11 +977,11 @@ fn aq_mdo_add_rxsc(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssRes
     let sc_sa = nic.cfg.sc_sa;
     let e = &mut nic.cfg.aq_rxsc[rxsc_idx as usize];
     e.hw_sc_idx = aq_to_hw_sc_idx(rxsc_idx, sc_sa);
-    e.sw_secy = Some(ctx.secy.netdev.clone());
+    e.sw_secy = ctx.live.cloned();
     e.sw_rxsc = Some(rx_sc.sci);
 
     let mut ret = Ok(());
-    if (nic.carrier_ok)() && nic.cfg.secy_running(&ctx.secy.netdev) {
+    if (nic.carrier_ok)() && ctx_running(ctx) {
         ret = aq_set_rxsc(nic, rxsc_idx);
     }
 
@@ -1181,7 +1000,7 @@ fn aq_mdo_upd_rxsc(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssRes
     }
 
     let mut ret = Ok(());
-    if (nic.carrier_ok)() && nic.cfg.secy_running(&ctx.secy.netdev) {
+    if (nic.carrier_ok)() && ctx_running(ctx) {
         ret = aq_set_rxsc(nic, rxsc_idx as u32);
     }
 
@@ -1243,15 +1062,15 @@ fn aq_update_rxsa(
     hw: &mut AqHw,
     sc_idx: u32,
     key_len: u16,
-    rx_sa: &AqSwSa,
+    rx_sa: &RxSa,
     key: Option<&[u8]>,
     an: u32,
 ) -> MssResult {
-    let next_pn = rx_sa.next_pn as u32; // next_pn_halves.lower
+    let next_pn = rx_sa.next_pn_halves().0;
     let sa_idx = sc_idx | an;
 
     let sa_record = aq_mss_ingress_sa_record {
-        valid: u32::from(rx_sa.active),
+        valid: u32::from(rx_sa.active()),
         fresh: 1,
         next_pn,
         ..Default::default()
@@ -1298,14 +1117,14 @@ fn aq_mdo_add_rxsa(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssRes
     }
 
     let mut ret = Ok(());
-    if (nic.carrier_ok)() && nic.cfg.secy_running(&secy.netdev) {
-        let rx_sa = ctx.sa.rx_sa.map(AqSwSa::from_rx).ok_or(EINVAL)?;
+    if (nic.carrier_ok)() && ctx_running(ctx) {
+        let rx_sa = ctx.sa.rx_sa.ok_or(EINVAL)?;
         let hw_sc_idx = nic.cfg.aq_rxsc[rxsc_idx].hw_sc_idx;
         ret = aq_update_rxsa(
             nic.hw,
             hw_sc_idx,
             secy.key_len,
-            &rx_sa,
+            rx_sa,
             Some(ctx_key(ctx)),
             an,
         );
@@ -1324,14 +1143,14 @@ fn aq_mdo_upd_rxsa(nic: &mut AqMacsecNic<'_>, ctx: &MacsecContext<'_>) -> MssRes
     }
 
     let mut ret = Ok(());
-    if (nic.carrier_ok)() && nic.cfg.secy_running(&secy.netdev) {
-        let rx_sa = ctx.sa.rx_sa.map(AqSwSa::from_rx).ok_or(EINVAL)?;
+    if (nic.carrier_ok)() && ctx_running(ctx) {
+        let rx_sa = ctx.sa.rx_sa.ok_or(EINVAL)?;
         let hw_sc_idx = nic.cfg.aq_rxsc[rxsc_idx as usize].hw_sc_idx;
         ret = aq_update_rxsa(
             nic.hw,
             hw_sc_idx,
             secy.key_len,
-            &rx_sa,
+            rx_sa,
             None,
             u32::from(ctx.sa.assoc_num),
         );
@@ -1415,7 +1234,7 @@ fn aq_mdo_get_tx_sc_stats(
     ctx: &MacsecContext<'_>,
     out: &mut TxScStats,
 ) -> MssResult {
-    let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, Some(&ctx.secy.netdev));
+    let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, ctx.live);
     if txsc_idx < 0 {
         return Err(ENOENT);
     }
@@ -1441,7 +1260,7 @@ fn aq_mdo_get_tx_sa_stats(
     ctx: &MacsecContext<'_>,
     out: &mut TxSaStats,
 ) -> MssResult {
-    let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, Some(&ctx.secy.netdev));
+    let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, ctx.live);
     if txsc_idx < 0 {
         return Err(EINVAL);
     }
@@ -1458,14 +1277,15 @@ fn aq_mdo_get_tx_sa_stats(
     out.out_pkts_protected = stats.sa_protected_pkts as u32;
     out.out_pkts_encrypted = stats.sa_encrypted_pkts as u32;
 
-    let secy = aq_txsc.sw_secy.clone();
+    // tx_sa = secy->tx_sc.sa[an] through `sw_secy`.
+    let tx_sa = aq_txsc
+        .sw_secy
+        .as_ref()
+        .and_then(|s| s.with(|y| y.tx_sc.sa[an].clone()));
     let mut next_pn = 0u32;
     let ret = aq_get_txsa_next_pn(nic.hw, sa_idx, &mut next_pn);
-    if let (Ok(()), Some(name)) = (ret, secy) {
-        if let Some(Some(sa)) = nic.cfg.tx_sa_slot(&name, an) {
-            sa.next_pn = u64::from(next_pn);
-        }
-        narf_net::macsec::macsec_tx_sa_set_next_pn(ctx.iface, &name, an as u8, u64::from(next_pn));
+    if let (Ok(()), Some(tx_sa)) = (ret, tx_sa) {
+        tx_sa.set_next_pn(u64::from(next_pn));
     }
 
     ret
@@ -1539,20 +1359,15 @@ fn aq_mdo_get_rx_sa_stats(
     out.in_pkts_not_using_sa = stats.not_using_sa as u32;
     out.in_pkts_unused_sa = stats.unused_sa as u32;
 
-    let (secy, sci) = (aq_rxsc.sw_secy.clone(), aq_rxsc.sw_rxsc);
+    // rx_sa = sw_rxsc->sa[an].
+    let rx_sa = match (aq_rxsc.sw_secy.as_ref(), aq_rxsc.sw_rxsc) {
+        (Some(s), Some(sci)) => s.with(|y| y.rx_sc(sci).and_then(|sc| sc.sa[an].clone())),
+        _ => None,
+    };
     let mut next_pn = 0u32;
     let ret = aq_get_rxsa_next_pn(nic.hw, sa_idx, &mut next_pn);
-    if let (Ok(()), Some(n), Some(sci)) = (ret, secy, sci) {
-        if let Some(Some(sa)) = nic.cfg.rx_sa_slot(&n, sci, an) {
-            sa.next_pn = u64::from(next_pn);
-        }
-        narf_net::macsec::macsec_rx_sa_set_next_pn(
-            ctx.iface,
-            &n,
-            sci,
-            an as u8,
-            u64::from(next_pn),
-        );
+    if let (Ok(()), Some(rx_sa)) = (ret, rx_sa) {
+        rx_sa.set_next_pn(u64::from(next_pn));
     }
 
     ret
@@ -1562,14 +1377,15 @@ fn aq_mdo_get_rx_sa_stats(
 /// TX SC and every present SA with its saved key.
 fn apply_txsc_cfg(nic: &mut AqMacsecNic<'_>, txsc_idx: usize) -> MssResult {
     let aq_txsc = &nic.cfg.aq_txsc[txsc_idx];
-    let Some(secy) = nic.cfg.sw_secy(aq_txsc.sw_secy.as_deref()) else {
+    let Some(handle) = aq_txsc.sw_secy.as_ref() else {
         return Ok(());
     };
 
-    if !secy.running {
+    if !handle.netif_running() {
         return Ok(());
     }
-    let (key_len, tx_sa) = (secy.key_len, secy.tx_sa);
+    let secy = handle.secy();
+    let (key_len, tx_sa) = (secy.key_len, secy.tx_sc.sa);
 
     aq_set_txsc(nic, txsc_idx)?;
 
@@ -1593,18 +1409,19 @@ fn apply_txsc_cfg(nic: &mut AqMacsecNic<'_>, txsc_idx: usize) -> MssResult {
 /// `apply_rxsc_cfg`.
 fn apply_rxsc_cfg(nic: &mut AqMacsecNic<'_>, rxsc_idx: usize) -> MssResult {
     let aq_rxsc = &nic.cfg.aq_rxsc[rxsc_idx];
-    let Some(secy) = nic.cfg.sw_secy(aq_rxsc.sw_secy.as_deref()) else {
+    let Some(handle) = aq_rxsc.sw_secy.as_ref() else {
         return Ok(());
     };
 
-    if !secy.running {
+    if !handle.netif_running() {
         return Ok(());
     }
+    let secy = handle.secy();
     let key_len = secy.key_len;
-    let rx_sa = aq_rxsc
+    let rx_sa: [Option<RxSa>; MACSEC_NUM_AN] = aq_rxsc
         .sw_rxsc
         .and_then(|sci| secy.rx_sc(sci))
-        .map_or([None; MACSEC_NUM_AN], |sc| sc.sa);
+        .map_or_else(Default::default, |sc| sc.sa.clone());
 
     aq_set_rxsc(nic, rxsc_idx as u32)?;
 
@@ -1625,15 +1442,18 @@ fn apply_rxsc_cfg(nic: &mut AqMacsecNic<'_>, rxsc_idx: usize) -> MssResult {
     Ok(())
 }
 
-/// The RX SCs of SecY `secy` as `(sci, active)`, in Linux list order.
-fn secy_rx_scs(cfg: &AqMacsecCfg, secy: &str) -> Vec<(Sci, bool)> {
-    cfg.sw_secy(Some(secy))
-        .map(|s| s.rx_sc.iter().map(|sc| (sc.sci, sc.active)).collect())
-        .unwrap_or_default()
+/// `for (rx_sc = rcu_dereference_bh(secy->rx_sc); rx_sc; ...)`: the RX
+/// SCs of `secy` as `(sci, active)`, in Linux list order.
+fn secy_rx_scs(secy: &SecYHandle) -> Vec<(Sci, bool)> {
+    secy.with(|s| s.rx_sc.iter().map(|sc| (sc.sci, sc.active)).collect())
 }
 
 /// `aq_clear_secy`.
-fn aq_clear_secy(nic: &mut AqMacsecNic<'_>, secy: Option<&str>, clear_type: u32) -> MssResult {
+fn aq_clear_secy(
+    nic: &mut AqMacsecNic<'_>,
+    secy: Option<&SecYHandle>,
+    clear_type: u32,
+) -> MssResult {
     let mut ret = Ok(());
 
     let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, secy);
@@ -1644,7 +1464,7 @@ fn aq_clear_secy(nic: &mut AqMacsecNic<'_>, secy: Option<&str>, clear_type: u32)
     let Some(secy) = secy else {
         return ret;
     };
-    for (sci, _) in secy_rx_scs(nic.cfg, secy) {
+    for (sci, _) in secy_rx_scs(secy) {
         let rxsc_idx = aq_get_rxsc_idx_from_rxsc(nic.cfg, Some((secy, sci)));
         if rxsc_idx < 0 {
             continue;
@@ -1659,15 +1479,18 @@ fn aq_clear_secy(nic: &mut AqMacsecNic<'_>, secy: Option<&str>, clear_type: u32)
 
 /// `aq_apply_secy_cfg`: the TX SC (its result ignored, as in Linux),
 /// then the RX SCs up to the first inactive one.
-fn aq_apply_secy_cfg(nic: &mut AqMacsecNic<'_>, secy: &str) -> MssResult {
+fn aq_apply_secy_cfg(nic: &mut AqMacsecNic<'_>, secy: Option<&SecYHandle>) -> MssResult {
     let mut ret = Ok(());
 
-    let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, Some(secy));
+    let txsc_idx = aq_get_txsc_idx_from_secy(nic.cfg, secy);
     if txsc_idx >= 0 {
         let _ = apply_txsc_cfg(nic, txsc_idx as usize);
     }
 
-    for (sci, active) in secy_rx_scs(nic.cfg, secy) {
+    let Some(secy) = secy else {
+        return ret;
+    };
+    for (sci, active) in secy_rx_scs(secy) {
         if !active {
             break;
         }
@@ -1729,10 +1552,9 @@ fn aq_sc_idx_from_sa_idx(sc_sa: u32, sa_idx: i32) -> i32 {
 }
 
 /// `aq_check_txsa_expiration`: for each expired egress SA of a busy,
-/// running TX SC, `macsec_pn_wrapped` (the SA goes inactive in the
-/// driver's copy and, through `narf_net::macsec::macsec_pn_wrapped`, in
-/// the live SecY, which also stops being operational while it protects
-/// frames), then write the expired bits back to clear them.
+/// running TX SC, `macsec_pn_wrapped` on the live SA (it goes inactive,
+/// and the SecY stops being operational while it protects frames), then
+/// write the expired bits back to clear them.
 fn aq_check_txsa_expiration(nic: &mut AqMacsecNic<'_>) {
     let mut egress_sa_expired = 0u32;
     let mut egress_sa_threshold_expired = 0u32;
@@ -1762,8 +1584,10 @@ fn aq_check_txsa_expiration(nic: &mut AqMacsecNic<'_>) {
         }
 
         let aq_txsc = &nic.cfg.aq_txsc[txsc_idx as usize];
-        let secy = aq_txsc.sw_secy.clone().unwrap_or_default();
-        if !nic.cfg.secy_running(&secy) {
+        let Some(secy) = aq_txsc.sw_secy.clone() else {
+            continue;
+        };
+        if !secy.netif_running() {
             narf_console::klog!("atlantic: PN threshold expired on down TX SC");
             continue;
         }
@@ -1773,12 +1597,11 @@ fn aq_check_txsa_expiration(nic: &mut AqMacsecNic<'_>) {
             continue;
         }
 
-        // macsec_pn_wrapped(secy, tx_sa): the SA stops being active.
-        if let Some(Some(tx_sa)) = nic.cfg.tx_sa_slot(&secy, usize::from(an)) {
-            tx_sa.active = false;
-        }
-        if let Some(iface) = nic.cfg.iface {
-            narf_net::macsec::macsec_pn_wrapped(iface, &secy, an);
+        // tx_sa = rcu_dereference_bh(secy->tx_sc.sa[an]);
+        // macsec_pn_wrapped(secy, tx_sa).
+        let view = secy.secy();
+        if let Some(tx_sa) = view.tx_sc.sa.get(usize::from(an)).and_then(Option::as_ref) {
+            narf_net::macsec::macsec_pn_wrapped(&view, tx_sa);
         }
     }
 
@@ -1819,10 +1642,7 @@ impl AqMacsecOps {
         let mut g = nic.lock();
         let inner: &mut AqNicInner = &mut g;
         let cfg = inner.macsec_cfg.as_deref_mut().ok_or(ENODEV)?;
-        // The SecY configuration Linux reads live through `sw_secy`.
-        if let Some(s) = cfg.sw_secy_mut(&ctx.secy.netdev) {
-            s.sync_cfg(ctx.secy);
-        }
+        let _ = ctx;
         let mut m = AqMacsecNic {
             cfg,
             hw: &mut inner.hw,
@@ -1833,34 +1653,16 @@ impl AqMacsecOps {
 }
 
 impl MacsecOffload for AqMacsecOps {
-    /// `aq_locked_mdo_dev_open`. The SecY's device is running during the
-    /// op (`__dev_open` sets `__LINK_STATE_START` before `ndo_open`) and
-    /// after it unless it fails.
+    /// `aq_locked_mdo_dev_open` (the core sets the SecY's device running
+    /// before the op, as `__dev_open` sets `__LINK_STATE_START`).
     fn dev_open(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<()> {
-        self.aq_locked_mdo(ctx, |m| {
-            let name = ctx.secy.netdev.as_str();
-            if let Some(s) = m.cfg.sw_secy_mut(name) {
-                s.running = true;
-            }
-            let r = aq_mdo_dev_open(m, ctx);
-            if r.is_err() {
-                if let Some(s) = m.cfg.sw_secy_mut(name) {
-                    s.running = false;
-                }
-            }
-            r
-        })
+        self.aq_locked_mdo(ctx, |m| aq_mdo_dev_open(m, ctx))
     }
 
     /// `aq_locked_mdo_dev_stop` (the device stopped running before
     /// `ndo_stop`).
     fn dev_stop(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<()> {
-        self.aq_locked_mdo(ctx, |m| {
-            if let Some(s) = m.cfg.sw_secy_mut(&ctx.secy.netdev) {
-                s.running = false;
-            }
-            aq_mdo_dev_stop(m, ctx)
-        })
+        self.aq_locked_mdo(ctx, |m| aq_mdo_dev_stop(m, ctx))
     }
 
     /// `aq_locked_mdo_add_secy`.
@@ -1881,175 +1683,50 @@ impl MacsecOffload for AqMacsecOps {
         }
     }
 
-    /// `aq_locked_mdo_add_rxsc`. The core links the SC into the SecY (at
-    /// the head of Linux's list) before the op and unlinks it if the op
-    /// fails.
+    /// `aq_locked_mdo_add_rxsc` (the core has linked the SC into the SecY,
+    /// at the head of its list).
     fn add_rxsc(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<()> {
-        self.aq_locked_mdo(ctx, |m| {
-            let Some(rx_sc) = ctx.rx_sc else {
-                return aq_mdo_add_rxsc(m, ctx);
-            };
-            let name = ctx.secy.netdev.as_str();
-            let mut linked = false;
-            match m.cfg.sw_secy_mut(name) {
-                Some(s) if s.rx_sc(rx_sc.sci).is_none() => {
-                    s.rx_sc.insert(
-                        0,
-                        AqSwRxsc {
-                            sci: rx_sc.sci,
-                            active: rx_sc.active,
-                            sa: [None; MACSEC_NUM_AN],
-                        },
-                    );
-                    linked = true;
-                }
-                Some(_) => {}
-                None => m.cfg.sw_secys.push(AqSwSecy::new(ctx.secy)),
-            }
-            let r = aq_mdo_add_rxsc(m, ctx);
-            if r.is_err() && linked {
-                if let Some(s) = m.cfg.sw_secy_mut(name) {
-                    s.rx_sc.retain(|sc| sc.sci != rx_sc.sci);
-                }
-            }
-            r
-        })
+        self.aq_locked_mdo(ctx, |m| aq_mdo_add_rxsc(m, ctx))
     }
 
-    /// `aq_locked_mdo_upd_rxsc` (`active` changes before the op and is
-    /// restored if it fails).
+    /// `aq_locked_mdo_upd_rxsc`.
     fn upd_rxsc(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<()> {
-        self.aq_locked_mdo(ctx, |m| {
-            let rx = ctx_rx(ctx);
-            let new = ctx.rx_sc.map(|sc| sc.active);
-            let mut was = None;
-            if let (Some((n, sci)), Some(a)) = (rx, new) {
-                if let Some(sc) = m.cfg.sw_secy_mut(n).and_then(|s| s.rx_sc_mut(sci)) {
-                    was = Some(core::mem::replace(&mut sc.active, a));
-                }
-            }
-            let r = aq_mdo_upd_rxsc(m, ctx);
-            if let (true, Some((n, sci)), Some(w)) = (r.is_err(), rx, was) {
-                if let Some(sc) = m.cfg.sw_secy_mut(n).and_then(|s| s.rx_sc_mut(sci)) {
-                    sc.active = w;
-                }
-            }
-            r
-        })
+        self.aq_locked_mdo(ctx, |m| aq_mdo_upd_rxsc(m, ctx))
     }
 
-    /// `aq_locked_mdo_del_rxsc` (the core unlinks the SC after the op).
+    /// `aq_locked_mdo_del_rxsc` (the core has unlinked the SC).
     fn del_rxsc(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<()> {
-        self.aq_locked_mdo(ctx, |m| {
-            let r = aq_mdo_del_rxsc(m, ctx);
-            if let (true, Some((n, sci))) = (r.is_ok(), ctx_rx(ctx)) {
-                if let Some(s) = m.cfg.sw_secy_mut(n) {
-                    s.rx_sc.retain(|sc| sc.sci != sci);
-                }
-            }
-            r
-        })
+        self.aq_locked_mdo(ctx, |m| aq_mdo_del_rxsc(m, ctx))
     }
 
     /// `aq_locked_mdo_add_rxsa` (the SA joins the channel after the op).
     fn add_rxsa(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<()> {
-        self.aq_locked_mdo(ctx, |m| {
-            let r = aq_mdo_add_rxsa(m, ctx);
-            if let (true, Some((n, sci))) = (r.is_ok(), ctx_rx(ctx)) {
-                let an = usize::from(ctx.sa.assoc_num);
-                if let Some(slot) = m.cfg.rx_sa_slot(n, sci, an) {
-                    *slot = ctx.sa.rx_sa.map(AqSwSa::from_rx);
-                }
-            }
-            r
-        })
+        self.aq_locked_mdo(ctx, |m| aq_mdo_add_rxsa(m, ctx))
     }
 
-    /// `aq_locked_mdo_upd_rxsa` (the SA changes before the op and is
-    /// restored if it fails).
+    /// `aq_locked_mdo_upd_rxsa`.
     fn upd_rxsa(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<()> {
-        self.aq_locked_mdo(ctx, |m| {
-            let an = usize::from(ctx.sa.assoc_num);
-            let mut old = None;
-            if let Some((n, sci)) = ctx_rx(ctx) {
-                if let Some(slot) = m.cfg.rx_sa_slot(n, sci, an) {
-                    old = Some(*slot);
-                    if slot.is_some() {
-                        *slot = ctx.sa.rx_sa.map(AqSwSa::from_rx);
-                    }
-                }
-            }
-            let r = aq_mdo_upd_rxsa(m, ctx);
-            if let (true, Some((n, sci)), Some(o)) = (r.is_err(), ctx_rx(ctx), old) {
-                if let Some(slot) = m.cfg.rx_sa_slot(n, sci, an) {
-                    *slot = o;
-                }
-            }
-            r
-        })
+        self.aq_locked_mdo(ctx, |m| aq_mdo_upd_rxsa(m, ctx))
     }
 
-    /// `aq_locked_mdo_del_rxsa` (the core drops the SA after the op).
+    /// `aq_locked_mdo_del_rxsa`.
     fn del_rxsa(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<()> {
-        self.aq_locked_mdo(ctx, |m| {
-            let r = aq_mdo_del_rxsa(m, ctx);
-            if let (true, Some((n, sci))) = (r.is_ok(), ctx_rx(ctx)) {
-                if let Some(slot) = m.cfg.rx_sa_slot(n, sci, usize::from(ctx.sa.assoc_num)) {
-                    *slot = None;
-                }
-            }
-            r
-        })
+        self.aq_locked_mdo(ctx, |m| aq_mdo_del_rxsa(m, ctx))
     }
 
     /// `aq_locked_mdo_add_txsa` (the SA joins the TX SC after the op).
     fn add_txsa(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<()> {
-        self.aq_locked_mdo(ctx, |m| {
-            let r = aq_mdo_add_txsa(m, ctx);
-            if r.is_ok() {
-                let an = usize::from(ctx.sa.assoc_num);
-                if let Some(slot) = m.cfg.tx_sa_slot(&ctx.secy.netdev, an) {
-                    *slot = ctx.sa.tx_sa.map(AqSwSa::from_tx);
-                }
-            }
-            r
-        })
+        self.aq_locked_mdo(ctx, |m| aq_mdo_add_txsa(m, ctx))
     }
 
-    /// `aq_locked_mdo_upd_txsa` (the SA changes before the op and is
-    /// restored if it fails).
+    /// `aq_locked_mdo_upd_txsa`.
     fn upd_txsa(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<()> {
-        self.aq_locked_mdo(ctx, |m| {
-            let (n, an) = (ctx.secy.netdev.as_str(), usize::from(ctx.sa.assoc_num));
-            let mut old = None;
-            if let Some(slot) = m.cfg.tx_sa_slot(n, an) {
-                old = Some(*slot);
-                if slot.is_some() {
-                    *slot = ctx.sa.tx_sa.map(AqSwSa::from_tx);
-                }
-            }
-            let r = aq_mdo_upd_txsa(m, ctx);
-            if let (true, Some(o)) = (r.is_err(), old) {
-                if let Some(slot) = m.cfg.tx_sa_slot(n, an) {
-                    *slot = o;
-                }
-            }
-            r
-        })
+        self.aq_locked_mdo(ctx, |m| aq_mdo_upd_txsa(m, ctx))
     }
 
-    /// `aq_locked_mdo_del_txsa` (the core drops the SA after the op).
+    /// `aq_locked_mdo_del_txsa`.
     fn del_txsa(&self, ctx: &MacsecContext<'_>) -> narf_net::macsec::Result<()> {
-        self.aq_locked_mdo(ctx, |m| {
-            let r = aq_mdo_del_txsa(m, ctx);
-            if r.is_ok() {
-                let an = usize::from(ctx.sa.assoc_num);
-                if let Some(slot) = m.cfg.tx_sa_slot(&ctx.secy.netdev, an) {
-                    *slot = None;
-                }
-            }
-            r
-        })
+        self.aq_locked_mdo(ctx, |m| aq_mdo_del_txsa(m, ctx))
     }
 
     /// `aq_locked_mdo_get_dev_stats`.

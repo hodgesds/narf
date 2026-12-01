@@ -24,8 +24,8 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_net::macsec::{
-    make_sci, MacsecContext, MacsecKeyId, OffloadKind, OffloadedSecY, SaContext, SaKey, SaParams,
-    SecY, TxSa, ValidationType,
+    make_sci, MacsecContext, OffloadKind, OffloadedSecY, SaContext, SaParams, SecY, TxSa,
+    ValidationType,
 };
 
 use super::*;
@@ -64,23 +64,23 @@ const FAKE_CAPS_LO: u32 = FAKE_MBOX + 132;
 const FAKE_CAPS_MACSEC: u32 = 1 << 15;
 
 #[derive(Default)]
-struct MssState {
-    regs: BTreeMap<u64, u32>,
-    writes: Vec<(u64, u32)>,
-    reads: Vec<u64>,
-    mdio_addr: u16,
-    phy: BTreeMap<u16, u16>,
-    lut_e: BTreeMap<(u16, u16), Vec<u16>>,
-    lut_i: BTreeMap<(u16, u16), Vec<u16>>,
-    lut_log: Vec<(bool, u16, u16, Vec<u16>)>,
+pub(crate) struct MssState {
+    pub(crate) regs: BTreeMap<u64, u32>,
+    pub(crate) writes: Vec<(u64, u32)>,
+    pub(crate) reads: Vec<u64>,
+    pub(crate) mdio_addr: u16,
+    pub(crate) phy: BTreeMap<u16, u16>,
+    pub(crate) lut_e: BTreeMap<(u16, u16), Vec<u16>>,
+    pub(crate) lut_i: BTreeMap<(u16, u16), Vec<u16>>,
+    pub(crate) lut_log: Vec<(bool, u16, u16, Vec<u16>)>,
     /// MMD 0x1E writes `(addr, data)` and reads `addr`.
-    mdio_writes: Vec<(u16, u16)>,
-    mdio_reads: Vec<u16>,
+    pub(crate) mdio_writes: Vec<(u16, u16)>,
+    pub(crate) mdio_reads: Vec<u16>,
     /// The MIB rows hold `fake_counter` values.
-    counters: bool,
-    mif: BTreeMap<u32, u32>,
-    mif_addr: u32,
-    mif_val: u32,
+    pub(crate) counters: bool,
+    pub(crate) mif: BTreeMap<u32, u32>,
+    pub(crate) mif_addr: u32,
+    pub(crate) mif_val: u32,
 }
 
 /// The preloaded counter word of a MIB row (the oracle's
@@ -155,12 +155,12 @@ impl MssState {
     }
 }
 
-struct FakeMss {
-    st: IrqSafeSpinLock<MssState>,
+pub(crate) struct FakeMss {
+    pub(crate) st: IrqSafeSpinLock<MssState>,
 }
 
 impl FakeMss {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         let mut st = MssState::default();
         st.mif.insert(FAKE_CAPS_LO, FAKE_CAPS_MACSEC);
         // MPI control holds the requested link rates (`aq_fw2x_set_link_speed`:
@@ -173,7 +173,7 @@ impl FakeMss {
         })
     }
 
-    fn take_luts(&self) -> Vec<(bool, u16, u16, Vec<u16>)> {
+    pub(crate) fn take_luts(&self) -> Vec<(bool, u16, u16, Vec<u16>)> {
         core::mem::take(&mut self.st.lock().lut_log)
     }
 }
@@ -260,15 +260,15 @@ fn send(_: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
     Ok(())
 }
 
-const MAC0: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+pub(crate) const MAC0: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
 const MAC1: [u8; 6] = [0x02, 0x66, 0x77, 0x88, 0x99, 0xaa];
 const PEER: [u8; 6] = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
 const PEER2: [u8; 6] = [0x02, 0x01, 0x02, 0x03, 0x04, 0x05];
 
-fn k1() -> [u8; 16] {
+pub(crate) fn k1() -> [u8; 16] {
     core::array::from_fn(|i| i as u8)
 }
-fn k2() -> [u8; 16] {
+pub(crate) fn k2() -> [u8; 16] {
     core::array::from_fn(|i| 0x10 + i as u8)
 }
 fn k3() -> [u8; 32] {
@@ -278,7 +278,7 @@ fn k3() -> [u8; 32] {
 /// An AQC107 (B1, FW 2.x) NIC over `fake` with carrier up, after
 /// `aq_macsec_init`, registered as an interface with its MACsec ops
 /// (`aq_macsec_register_ops`, the probe path).
-fn fake_nic(fake: &Arc<FakeMss>) -> Result<(Arc<AqNic>, String), &'static str> {
+pub(crate) fn fake_nic(fake: &Arc<FakeMss>) -> Result<(Arc<AqNic>, String), &'static str> {
     let board =
         crate::pci::aq_pci_probe_get_hw_by_id(0x1D6A, 0x07B1, 0).ok_or("no AQC107 board")?;
     let regs: Arc<dyn RegIo + Send + Sync> = fake.clone();
@@ -307,10 +307,14 @@ fn fake_nic(fake: &Arc<FakeMss>) -> Result<(Arc<AqNic>, String), &'static str> {
     Ok((nic, name))
 }
 
+/// The oracle's SecYs spell out every field (`harness_mdo.c`), where
+/// Linux's `macsec_init_secy` defaults differ (`encrypt` off, `send_sci`
+/// on).
 fn secy0() -> SecY {
     let mut s = SecY::new("macsec0", MAC0);
     s.replay_protect = true;
     s.replay_window = 32;
+    s.tx_sc.encrypt = true;
     s.tx_sc.send_sci = true;
     s
 }
@@ -321,6 +325,7 @@ fn secy1() -> SecY {
     s.validate_frames = ValidationType::Check;
     s.tx_sc.encoding_sa = 3;
     s.tx_sc.encrypt = false;
+    s.tx_sc.send_sci = false;
     s.tx_sc.end_station = true;
     s.tx_sc.scb = true;
     s
@@ -335,7 +340,11 @@ fn sa(pn: u64, active: bool) -> SaParams {
 }
 
 /// The LUT writes of one step against the oracle's.
-fn check_step(fake: &FakeMss, step: &str, ret: Result<(), i32>) -> Result<(), &'static str> {
+pub(crate) fn check_step(
+    fake: &FakeMss,
+    step: &str,
+    ret: Result<(), i32>,
+) -> Result<(), &'static str> {
     let luts = fake.take_luts();
     let Some((_, want_ret, want)) = ORACLE_STEPS.iter().find(|s| s.0 == step) else {
         return Err("step missing from the oracle");
@@ -368,7 +377,7 @@ struct Secys {
     s1: OffloadedSecY,
 }
 
-fn peer() -> Sci {
+pub(crate) fn peer() -> Sci {
     make_sci(PEER, 1)
 }
 fn peer2() -> Sci {
@@ -406,6 +415,9 @@ fn setup_secys(
     chk("add_rxsc1", s1.add_rxsc(peer2(), None))?;
     let mut x = secy0();
     x.netdev = String::from("macsec2");
+    // Another SCI: `macsec_newlink` refuses a lower device's SCI twice
+    // (-EBUSY) before the driver is asked.
+    x.sci = make_sci(MAC0, 2);
     x.xpn = true;
     let xpn = OffloadedSecY::create(name, x);
     if check {
@@ -669,7 +681,7 @@ fn smoke_aqc107_macsec_sc_sa_record_images() -> TestResult {
         // TX SC + SA (128-bit), RX SC + SA, a 256-bit TX SA, an RX SC with
         // CHECK validation, the XPN refusal, the link-up re-apply.
         let s = setup_secys(&nic, &fake, &name, true)?;
-        let Secys { mut s0, s1 } = s;
+        let Secys { mut s0, mut s1 } = s;
 
         // Keys never reach Debug output.
         {
@@ -689,17 +701,12 @@ fn smoke_aqc107_macsec_sc_sa_record_images() -> TestResult {
 
         check_step(&fake, "upd_txsa0", s0.upd_txsa(0, Some(100), Some(false)))?;
         // next_pn_halves.lower: only the low 32 PN bits reach the record.
-        let tx = TxSa {
-            key: MacsecKeyId::default(),
-            key_bytes: SaKey::new(&[]).map_err(|_| "key")?,
-            ssci: 0,
-            next_pn: 0x1_0000_0005,
-            active: false,
-        };
+        let tx = TxSa::new(&k1(), 16, 0x1_0000_0005, false).map_err(|_| "TX SA")?;
+        let y = s0.secy();
         let ctx = MacsecContext {
             iface: &name,
             offload: OffloadKind::Mac,
-            secy: s0.secy(),
+            secy: &y,
             rx_sc: None,
             sa: SaContext {
                 update_pn: true,
@@ -708,6 +715,7 @@ fn smoke_aqc107_macsec_sc_sa_record_images() -> TestResult {
                 rx_sa: None,
                 tx_sa: Some(&tx),
             },
+            live: Some(s0.handle()),
         };
         let ops = narf_net::macsec::macsec_offload(&name).ok_or("ops")?;
         check_step(&fake, "upd_txsa0_pn64", ops.upd_txsa(&ctx))?;
@@ -734,6 +742,11 @@ fn smoke_aqc107_macsec_sc_sa_record_images() -> TestResult {
         if s0.update_secy(|y| y.replay_window = 64).is_err() || !fake.take_luts().is_empty() {
             return Err("upd_secy programmed a stopped SecY");
         }
+        // `macsec_dellink` of a running device runs `mdo_dev_stop` after
+        // `mdo_del_secy` (the queued unregister's `dev_close`); the oracle
+        // drove the ops directly, so macsec1 stops first (its own step).
+        s1.stop();
+        fake.take_luts();
         s1.destroy();
         check_step(&fake, "del_secy1", Ok(()))?;
         s0.destroy();
@@ -749,7 +762,11 @@ fn smoke_aqc107_macsec_sc_sa_record_images() -> TestResult {
             return Err("SC / SA counts after teardown differ from Linux");
         }
         let cfg = g.macsec_cfg.as_deref().ok_or("cfg")?;
-        if !cfg.sw_secys.is_empty() || cfg.txsc_idx_busy != 0 || cfg.rxsc_idx_busy != 0 {
+        if cfg.aq_txsc.iter().any(|t| t.sw_secy.is_some())
+            || cfg.aq_rxsc.iter().any(|r| r.sw_secy.is_some())
+            || cfg.txsc_idx_busy != 0
+            || cfg.rxsc_idx_busy != 0
+        {
             return Err("SecY bookkeeping left behind after teardown");
         }
         Ok(())
@@ -772,11 +789,16 @@ fn smoke_aqc107_macsec_stats_counter_mapping() -> TestResult {
         fake.st.lock().counters = true;
         // Stale next PNs in the live SecY: the stats ops below write the
         // hardware's back (`tx_sa->next_pn` / `rx_sa->next_pn`).
-        if !narf_net::macsec::macsec_tx_sa_set_next_pn(&name, "macsec0", 0, 999)
-            || !narf_net::macsec::macsec_rx_sa_set_next_pn(&name, "macsec0", peer(), 0, 999)
-            || s.s0.secy().tx_sc.sa[0].as_ref().map(|a| a.next_pn) != Some(999)
         {
-            return Err("write-back registry missed macsec0");
+            let y = s.s0.secy();
+            y.tx_sc.sa[0].as_ref().ok_or("TX SA 0")?.set_next_pn(999);
+            y.rx_sc(peer())
+                .and_then(|sc| sc.sa[0].as_ref())
+                .ok_or("RX SA 0")?
+                .set_next_pn(999);
+            if s.s0.secy().tx_sc.sa[0].as_ref().map(|a| a.next_pn()) != Some(999) {
+                return Err("a view's PN write missed the live SA");
+            }
         }
 
         let d = s.s0.dev_stats();
@@ -836,10 +858,10 @@ fn smoke_aqc107_macsec_stats_counter_mapping() -> TestResult {
         }
         {
             let y = s.s0.secy();
-            if y.tx_sc.sa[0].as_ref().map(|a| a.next_pn) != Some(ORACLE_TXSA.3)
+            if y.tx_sc.sa[0].as_ref().map(|a| a.next_pn()) != Some(ORACLE_TXSA.3)
                 || y.rx_sc(peer())
                     .and_then(|sc| sc.sa[0].as_ref())
-                    .map(|a| a.next_pn)
+                    .map(|a| a.next_pn())
                     != Some(ORACLE_RXSA.2)
             {
                 return Err("next PN not written back into the live SecY");
@@ -847,17 +869,6 @@ fn smoke_aqc107_macsec_stats_counter_mapping() -> TestResult {
         }
 
         let mut g = nic.lock();
-        {
-            // The hardware next PN written back into the SAs.
-            let cfg = g.macsec_cfg.as_deref().ok_or("cfg")?;
-            let s0 = cfg.sw_secy(Some("macsec0")).ok_or("macsec0 copy")?;
-            let rx = s0.rx_sc(peer()).ok_or("rx sc copy")?;
-            if s0.tx_sa[0].map(|a| a.next_pn) != Some(ORACLE_TXSA.3)
-                || rx.sa[0].map(|a| a.next_pn) != Some(ORACLE_RXSA.2)
-            {
-                return Err("next PN not written back like Linux");
-            }
-        }
         let cnt = [
             aq_macsec_tx_sc_cnt(&g),
             aq_macsec_tx_sa_cnt(&g),
@@ -915,8 +926,8 @@ fn smoke_aqc107_macsec_sa_expiry_pn_wrap() -> TestResult {
         Err(e) => return TestResult::Fail(e),
     };
     let r = (|| {
-        let mut s = setup_secys(&nic, &fake, &name, false)?;
-        if !s.s0.secy().operational {
+        let s = setup_secys(&nic, &fake, &name, false)?;
+        if !s.s0.secy().operational() {
             return Err("macsec0 not operational after setup");
         }
         {
@@ -948,19 +959,11 @@ fn smoke_aqc107_macsec_sa_expiry_pn_wrap() -> TestResult {
         if w1c[..] != ORACLE_EXPIRY_W1C[..] {
             return Err("expired-status write-back differs from Linux");
         }
-        {
-            let g = nic.lock();
-            let cfg = g.macsec_cfg.as_deref().ok_or("cfg")?;
-            let s0 = cfg.sw_secy(Some("macsec0")).ok_or("macsec0 copy")?;
-            if s0.tx_sa[0].map(|a| a.active) != Some(false) {
-                return Err("macsec_pn_wrapped did not deactivate the SA");
-            }
-        }
         // __macsec_pn_wrapped in the live SecY: the SA inactive and, as
         // macsec0 protects frames, the SecY no longer operational.
         {
             let y = s.s0.secy();
-            if y.tx_sc.sa[0].as_ref().map(|a| a.active) != Some(false) || y.operational {
+            if y.tx_sc.sa[0].as_ref().map(|a| a.active()) != Some(false) || y.operational() {
                 return Err("macsec_pn_wrapped did not reach the live SecY");
             }
         }
@@ -1669,7 +1672,7 @@ const ORACLE_TXSC: (i32, [u64; 4]) = (
     ],
 );
 /// `(ret, OutPktsProtected, OutPktsEncrypted, next_pn written back)`.
-const ORACLE_TXSA: (i32, u32, u32, u64) = (0, 56099205, 59310518, 1);
+pub(crate) const ORACLE_TXSA: (i32, u32, u32, u64) = (0, 56099205, 59310518, 1);
 const ORACLE_RXSC: (i32, [u64; 10]) = (
     0,
     [

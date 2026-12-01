@@ -634,6 +634,15 @@ fn rx_handler_with(
     if let Some(dev) = tap_dev {
         crate::raw_sock::netif_receive_meta(dev, frame, meta, queue);
     }
+    // `__netif_receive_skb_core` → `dev->rx_handler` (MACsec's
+    // `macsec_handle_frame`): after the taps, before the protocols.
+    let frame = match tap_dev.map(|dev| iface::run_rx_handler(dev, frame, meta)) {
+        Some(iface::RxHandlerResult::Consumed) => return,
+        Some(iface::RxHandlerResult::Pass(Some((start, end)))) if start <= end => {
+            &mut frame[start..end.min(len)]
+        }
+        _ => frame,
+    };
 
     // `__netif_receive_skb_core` → `check_vlan_id`: with no VLAN device
     // (NARF has none) a hardware-stripped tag with a non-zero VID makes the
