@@ -17,6 +17,12 @@
 //! - **service** — `step_native`'s station branch: idle polling, RX with the
 //!   rekey hand-off (`Operation::Maintain`), beacon/data liveness, TX
 //!   publication with the BA-pipeline / A-MSDU batching (`Operation::Transmit`);
+//! - **external supplicant** — `FLAG_EXTERNAL_SME`: a `SECURITY_EXTERNAL`
+//!   CONNECT joins with `Credential::External` and the supplicant's
+//!   elements; ADD_KEY/DEL_KEY/SET_AUTHORIZED/CONTROL_PORT_TX are admitted
+//!   by external_sme.rs and applied by `Operation::Maintain`
+//!   (`apply_external_using`), received control-port frames are reported as
+//!   CONTROL_PORT_RX;
 //! - **disconnect** — `Operation::Close`;
 //! - **recovery** — a failed owner is restarted (`Operation::Recover`)
 //!   before the next scan.
@@ -25,7 +31,8 @@
 //! the current regulatory domain's channel policy and, for maintenance and
 //! TX, the current power qualification. Signed power programs are read
 //! through the module's firmware loader with their verified signer, as built
-//! in. Not carried: AP/P2P, scheduled scan, WoWLAN/D3 and system PM.
+//! in. Not carried: AP/P2P, scheduled scan, WoWLAN/D3 and system PM; no
+//! control-port TX status (the WIFI v2 host has no record for it).
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -186,6 +193,8 @@ struct Radio {
     generation: Arc<AtomicU64>,
     /// The controlled port's publication authority.
     fence: IrqSafeSpinLock<Option<Publication>>,
+    /// External-supplicant key/port/control-port requests (external_sme.rs).
+    external: Box<super::super::external_sme::Requests>,
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     last_scan: IrqSafeSpinLock<Vec<BssInfo>>,
 }
@@ -195,6 +204,15 @@ static RADIO: IrqSafeSpinLock<Option<Arc<Radio>>> = IrqSafeSpinLock::new(None);
 fn radio() -> Option<Arc<Radio>> {
     RADIO.lock().clone()
 }
+
+/// One service pass: frames for the stack, control-port frames for the
+/// owner, carrier lost, more work ready.
+type Step = (
+    Vec<Vec<u8>>,
+    Vec<super::super::external_sme::ControlRx>,
+    bool,
+    bool,
+);
 
 /// How an operation is fenced (`mvm_device::begin`).
 #[derive(Clone, Copy)]
@@ -244,6 +262,31 @@ impl Radio {
         self.up.load(Ordering::Acquire)
     }
 
+    /// Netdev TX admission (`mvm_device::Device::admitted_tx`): an external
+    /// supplicant may also send its control port protocol on the netdev
+    /// (tx.c `ieee80211_build_hdr`).
+    fn admitted_tx(&self, bytes: &[u8]) -> bool {
+        admitted(bytes, self.mac)
+            || (14..=1514).contains(&bytes.len())
+                && bytes[6..12] == self.mac
+                && self.external.control_protocol()
+                    == Some(u16::from_be_bytes([bytes[12], bytes[13]]))
+    }
+
+    /// The RSN suite types an external supplicant's keys may use (the
+    /// built-in `add_key` list: AEAD suites under the new RX API).
+    fn key_ciphers(&self) -> &'static [u8] {
+        const LEGACY: [u8; 2] = [
+            narf_wireless::rsn::CIPHER_CCMP_128,
+            narf_wireless::rsn::CIPHER_BIP_CMAC_128,
+        ];
+        if self.aead {
+            &super::super::sc_security::STATION_KEY_CIPHERS
+        } else {
+            &LEGACY
+        }
+    }
+
     /// `retire_port_locked`: a new generation closes the old port.
     fn retire_port(&self) {
         match self.generation.load(Ordering::Acquire).checked_add(1) {
@@ -255,6 +298,7 @@ impl Radio {
 
     /// `down_locked`: carrier off. `true` when carrier was up.
     fn down(&self, terminal: bool) -> bool {
+        self.external.end();
         self.retire_port();
         if terminal {
             self.terminal.store(true, Ordering::Release);
@@ -504,7 +548,16 @@ impl Radio {
             AuthMethod::Wpa3Sae { password } if self.sae => {
                 Credential::Sae(Zeroizing::new(password))
             }
+            // The built-in `SecurityConfig::External` gate: the station key
+            // path (ADD_STA_KEY v2/v3) exists.
+            AuthMethod::External(join) if self.wpa2 => {
+                Credential::External(Box::new(join.security))
+            }
             _ => return Err(WirelessError::NotSupported),
+        };
+        let control_port = match &credential {
+            Credential::External(security) => Some(security.control_port),
+            _ => None,
         };
         let mut state = self.state.try_lock().ok_or(WirelessError::Busy)?;
         if self.terminal.load(Ordering::Acquire)
@@ -513,6 +566,7 @@ impl Radio {
         {
             return Err(WirelessError::Busy);
         }
+        self.external.end();
         let bssid = request.bssid;
         let ssid = request.ssid;
         let elements = request.ie;
@@ -566,7 +620,12 @@ impl Radio {
             self.report_loss();
         }
         match result {
-            Ok(()) if self.link_up() => Ok(bssid),
+            Ok(()) if self.link_up() => {
+                if let Some(port) = &control_port {
+                    self.external.begin(bssid, port);
+                }
+                Ok(bssid)
+            }
             Ok(()) => Err(WirelessError::Busy),
             Err(error) => {
                 netdev::log(format_args!("association failed: {error}"));
@@ -592,20 +651,18 @@ impl Radio {
     }
 
     /// One `step_native` station pass with its follow-up operation.
-    /// Returns frames for the stack, whether carrier was lost, and whether
-    /// more work is ready.
-    async fn step(&self, state: &mut State) -> (Vec<Vec<u8>>, bool, bool) {
+    async fn step(&self, state: &mut State) -> Step {
         if self.terminal.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
-            return (Vec::new(), false, false);
+            return (Vec::new(), Vec::new(), false, false);
         }
-        let result: Result<(Vec<Vec<u8>>, bool, bool), &'static str> = (|| {
+        let result: Result<Step, &'static str> = (|| {
             self.source.invoke(|| Ok(()))?;
             state
                 .owner
                 .set_user_power_save(self.power_save.load(Ordering::Acquire));
             if state.owner.phase() != Phase::DataPrepared {
                 state.owner.station_poll_idle()?;
-                return Ok((Vec::new(), false, false));
+                return Ok((Vec::new(), Vec::new(), false, false));
             }
             let mut output = Vec::new();
             for _ in 0..64 {
@@ -618,17 +675,27 @@ impl Radio {
                     None => break,
                 }
             }
+            let mut control = Vec::new();
+            for rx in state.owner.station_take_control_rx() {
+                if rx.to_owner {
+                    control.push(rx);
+                } else {
+                    output.push(rx.ethernet);
+                }
+            }
             state
                 .owner
                 .station_set_power(self.power_save.load(Ordering::Acquire), None);
             // The WIFI v2 host has no CQM event.
             let _ = state.owner.station_take_cqm_rssi();
-            if state.owner.station_needs_security() {
+            if state.owner.station_needs_security()
+                || state.owner.station_external() && self.external.pending()
+            {
                 for frame in output.into_iter().rev() {
                     state.owner.station_defer_packet(frame);
                 }
                 self.retire_port();
-                return Ok((Vec::new(), true, false));
+                return Ok((Vec::new(), control, true, false));
             }
             if state.owner.station_expired() {
                 return Err("MVM current AP beacon/data liveness expired");
@@ -654,19 +721,19 @@ impl Radio {
             if state.pending.is_none() {
                 let mut tx = self.tx.lock();
                 while let Some(frame) = tx.pop_front() {
-                    if admitted(&frame, self.mac) {
+                    if self.admitted_tx(&frame) {
                         state.pending = Some(frame);
                         break;
                     }
                 }
             }
-            Ok((delivered, false, state.pending.is_some()))
+            Ok((delivered, control, false, state.pending.is_some()))
         })();
-        let (output, maintenance, transmit) = match result {
+        let (output, control, maintenance, transmit) = match result {
             Ok(step) => step,
             Err(_) => {
                 state.owner.station_fail();
-                return (Vec::new(), self.down(true), false);
+                return (Vec::new(), Vec::new(), self.down(true), false);
             }
         };
         if maintenance {
@@ -674,11 +741,20 @@ impl Radio {
             let qualification = self.fence.lock().clone();
             let result = {
                 let State { owner, .. } = &mut *state;
-                self.fenced(
-                    Fence::Qualified,
-                    qualification,
-                    crate::future_heap::build(|| owner.station_security(nonce, policy)),
-                )
+                self.fenced(Fence::Qualified, qualification, async {
+                    crate::future_heap::build(|| owner.station_security(nonce, policy)).await?;
+                    if owner.station_external() {
+                        // The WIFI v2 host has no control-port TX status
+                        // record (no cookie reaches the module).
+                        for request in self.external.take(16) {
+                            let _ = crate::future_heap::build(|| {
+                                owner.apply_external_using(request, policy)
+                            })
+                            .await?;
+                        }
+                    }
+                    Ok(())
+                })
                 .await
                 .and_then(|()| {
                     if owner.phase() != Phase::DataPrepared {
@@ -692,15 +768,15 @@ impl Radio {
                 })
             };
             let lost = self.settle(state, result.is_err()).await;
-            return (Vec::new(), lost, result.is_ok());
+            return (Vec::new(), control, lost, result.is_ok());
         }
         if transmit {
             let qualification = self.fence.lock().clone();
             let result = self.transmit(state, qualification).await;
             let lost = self.settle(state, result.is_err()).await;
-            return (output, lost, result.is_ok());
+            return (output, control, lost, result.is_ok());
         }
-        (output, false, false)
+        (output, control, false, false)
     }
 
     /// `Operation::Transmit`: the pending frame, batched with queued frames
@@ -717,7 +793,9 @@ impl Radio {
         }
         let tid = owner.data_tid(&frame);
         let amsdu = owner.station_can_amsdu_batch(tid);
-        if (owner.station_can_pipeline() && tid == 0) || amsdu {
+        if ((owner.station_can_pipeline() && tid == 0) || amsdu)
+            && owner.station_batch_allowed(&frame)
+        {
             let mut packets = alloc::vec![(frame, 0u32)];
             {
                 let mut tx = self.tx.lock();
@@ -725,10 +803,10 @@ impl Radio {
                     let Some(next) = tx.pop_front() else {
                         break;
                     };
-                    if !admitted(&next, self.mac) {
+                    if !self.admitted_tx(&next) {
                         continue;
                     }
-                    if owner.data_tid(&next) != tid {
+                    if owner.data_tid(&next) != tid || !owner.station_batch_allowed(&next) {
                         // Keep order within this TID: it is the next single send.
                         *pending = Some(next);
                         break;
@@ -814,11 +892,18 @@ impl Radio {
                 refreshed = now;
             }
             let activity = super::super::iwl_msix::Activity::new(self.irq, 20);
-            let (output, lost, progress) = match self.state.try_lock() {
+            let (output, control, lost, progress) = match self.state.try_lock() {
                 Some(mut state) => self.step(&mut state).await,
-                None => (Vec::new(), false, false),
+                None => (Vec::new(), Vec::new(), false, false),
             };
             self.deliver(output);
+            for rx in control {
+                // cfg80211_rx_control_port while the station is current.
+                if let Some(record) = netdev::encode_control_port_rx(&rx).filter(|_| self.link_up())
+                {
+                    let _ = self.report(wifi::OP_CONTROL_PORT_RX, &record);
+                }
+            }
             if lost {
                 self.report_loss();
             }
@@ -841,7 +926,7 @@ extern "C" fn tx_callback(_dev: u64, frame: *const u8, len: usize) -> i32 {
     }
     // SAFETY: the bridge lends `len` readable bytes for the call.
     let bytes = unsafe { core::slice::from_raw_parts(frame, len) }.to_vec();
-    if !admitted(&bytes, radio.mac) {
+    if !radio.admitted_tx(&bytes) {
         return EINVAL;
     }
     let mut queue = radio.tx.lock();
@@ -952,6 +1037,20 @@ pub(super) fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
             0
         }
         wifi::EVENT_SET_POWER_SAVE => EINVAL,
+        wifi::EVENT_ADD_KEY
+        | wifi::EVENT_DEL_KEY
+        | wifi::EVENT_SET_AUTHORIZED
+        | wifi::EVENT_CONTROL_PORT_TX
+            if radio.wpa2 =>
+        {
+            netdev::external_event(
+                &radio.external,
+                radio.mac,
+                radio.key_ciphers(),
+                event,
+                &bytes,
+            )
+        }
         _ => EOPNOTSUPP,
     }
 }
@@ -993,7 +1092,7 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
     let hw = u8::from(radio.ht20) | u8::from(radio.vht) << 1 | u8::from(radio.he) << 2;
     let mut flags = wifi::FLAG_REPORTS_DISCONNECT | wifi::FLAG_POWER_SAVE;
     if radio.wpa2 {
-        flags |= wifi::FLAG_PSK_OFFLOAD;
+        flags |= wifi::FLAG_PSK_OFFLOAD | wifi::FLAG_EXTERNAL_SME;
     }
     if radio.sae {
         flags |= wifi::FLAG_SAE_OFFLOAD;
@@ -1117,6 +1216,7 @@ pub(crate) async fn start(
         bssid: AtomicU64::new(0),
         generation: Arc::new(AtomicU64::new(0)),
         fence: IrqSafeSpinLock::new(None),
+        external: Box::new(super::super::external_sme::Requests::new()),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
         last_scan: IrqSafeSpinLock::new(Vec::new()),
     });

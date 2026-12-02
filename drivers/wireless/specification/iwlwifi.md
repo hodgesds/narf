@@ -5402,7 +5402,7 @@ the driver side is `mld/key.c::iwl_mld_add_key`/`iwl_mld_remove_key`
 `mvm/sta.c::{iwl_mvm_send_sta_key,iwl_mvm_send_sta_igtk}`. Code:
 `external_sme.rs`, `connection_external.rs` + `device.rs` (Gen3),
 `mvm_external.rs` + `mvm_device.rs` (Gen2), `module/netdev.rs` (Gen3
-iwlwifi.ko).
+iwlwifi.ko), `module/mvm_netdev.rs` (Gen2 iwlwifi.ko).
 
 **Advertised.** The Gen3 device, and the Gen2 device when its firmware
 has the station key path (`wpa2`: ADD_STA_KEY v2/v3 with TKIP_MIC_KEYS
@@ -5458,12 +5458,15 @@ management queue like the native EAPOL replies; the netdev may also send
 the control port protocol. BA/A-MSDU batching is not used while the port
 is closed or for the control protocol.
 
-**iwlwifi.ko (Gen3).** The module registers `FLAG_EXTERNAL_SME`, decodes
-`SECURITY_EXTERNAL` CONNECTs and takes `ADD_KEY`/`DEL_KEY`/`SET_AUTHORIZED`/
-`CONTROL_PORT_TX` events through the same admission; received control-port
-frames return as `CONTROL_PORT_RX`. The WIFI v2 host carries no
-control-port TX status, so the module wiphy does not report it. The Gen2
-module (`mvm_netdev.rs`) does not register `FLAG_EXTERNAL_SME` yet.
+**iwlwifi.ko.** The module registers `FLAG_EXTERNAL_SME` (Gen2:
+`mvm_netdev.rs`, under the same `wpa2` gate as built in), decodes
+`SECURITY_EXTERNAL` CONNECTs (Gen2: `Credential::External`) and takes
+`ADD_KEY`/`DEL_KEY`/`SET_AUTHORIZED`/`CONTROL_PORT_TX` events through the
+same admission (Gen2: the built-in key-suite list, AEAD only under the new
+RX API), applied by the service's maintenance step; received control-port
+frames return as `CONTROL_PORT_RX`, and the Gen2 netdev admits the control
+port protocol. The WIFI v2 host carries no control-port TX status, so the
+module wiphy does not report it.
 
 **Not covered.** Roaming (CONNECT while connected) with an external
 supplicant returns -EOPNOTSUPP; P2P client, 6 GHz (SAE-H2E only), EHT and

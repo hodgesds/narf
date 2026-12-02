@@ -1216,15 +1216,9 @@ impl Radio {
     /// `CONTROL_PORT_RX`: `src[6] | proto u16 (BE) | unencrypted u8 |
     /// reserved u8 | pdu` (`cfg80211_rx_control_port`).
     fn report_control_port(&self, rx: &super::super::external_sme::ControlRx) {
-        if rx.ethernet.len() < 14 {
-            return;
+        if let Some(record) = encode_control_port_rx(rx) {
+            let _ = self.report(wifi::OP_CONTROL_PORT_RX, &record);
         }
-        let mut record = Vec::with_capacity(rx.ethernet.len() - 4);
-        record.extend_from_slice(&rx.ethernet[6..14]);
-        record.push(u8::from(rx.unencrypted));
-        record.push(0);
-        record.extend_from_slice(&rx.ethernet[14..]);
-        let _ = self.report(wifi::OP_CONTROL_PORT_RX, &record);
     }
 
     /// Unsolicited carrier loss (`notify_disconnect(name, 1, false)` built in).
@@ -1326,7 +1320,13 @@ extern "C" fn event_callback(dev: u64, event: u32, payload: *const u8, len: usiz
         wifi::EVENT_ADD_KEY
         | wifi::EVENT_DEL_KEY
         | wifi::EVENT_SET_AUTHORIZED
-        | wifi::EVENT_CONTROL_PORT_TX => external_event(&radio, event, &bytes),
+        | wifi::EVENT_CONTROL_PORT_TX => external_event(
+            &radio.external,
+            radio.mac,
+            &super::super::sc_security::STATION_KEY_CIPHERS,
+            event,
+            &bytes,
+        ),
         _ => EOPNOTSUPP,
     }
 }
@@ -1547,14 +1547,37 @@ pub(super) fn decode_add_key(b: &[u8]) -> Option<narf_wireless::KeyParams> {
     })
 }
 
+/// `CONTROL_PORT_RX`: `src[6] | proto u16 (BE) | unencrypted u8 |
+/// reserved u8 | pdu` (`cfg80211_rx_control_port`), from the 802.3 frame.
+pub(super) fn encode_control_port_rx(
+    rx: &super::super::external_sme::ControlRx,
+) -> Option<Vec<u8>> {
+    if rx.ethernet.len() < 14 {
+        return None;
+    }
+    let mut record = Vec::with_capacity(rx.ethernet.len() - 4);
+    record.extend_from_slice(&rx.ethernet[6..14]);
+    record.push(u8::from(rx.unencrypted));
+    record.push(0);
+    record.extend_from_slice(&rx.ethernet[14..]);
+    Some(record)
+}
+
 /// External-supplicant events (`FLAG_EXTERNAL_SME`): the same synchronous
 /// admission as the built-in device, applied by the service in order.
-/// Returns 0 or a negative errno.
-fn external_event(radio: &Radio, event: u32, b: &[u8]) -> i32 {
-    let requests = &radio.external;
+/// `ciphers` are the RSN suite types the radio's firmware installs; `mac`
+/// is the station address control-port frames are sent from. Returns 0 or
+/// a negative errno.
+pub(super) fn external_event(
+    requests: &super::super::external_sme::Requests,
+    mac: [u8; 6],
+    ciphers: &[u8],
+    event: u32,
+    b: &[u8],
+) -> i32 {
     let result = match event {
         wifi::EVENT_ADD_KEY => match decode_add_key(b) {
-            Some(key) => requests.add_key(key, &super::super::sc_security::STATION_KEY_CIPHERS),
+            Some(key) => requests.add_key(key, ciphers),
             None => return EINVAL,
         },
         wifi::EVENT_DEL_KEY if b.len() == 10 && b[1] <= 1 && b[2] <= 1 && b[3] == 0 => {
@@ -1571,7 +1594,7 @@ fn external_event(radio: &Radio, event: u32, b: &[u8]) -> i32 {
             let mut dest = [0u8; 6];
             dest.copy_from_slice(&b[..6]);
             let proto = u16::from_be_bytes([b[6], b[7]]);
-            requests.transmit(radio.mac, dest, proto, b[10..].to_vec(), b[8] == 1, None)
+            requests.transmit(mac, dest, proto, b[10..].to_vec(), b[8] == 1, None)
         }
         _ => return EINVAL,
     };
