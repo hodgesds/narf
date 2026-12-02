@@ -1790,20 +1790,43 @@ impl IntelHda {
     /// stream first (`snd_pcm_suspend_all`: DMA stops; HDA has no
     /// SNDRV_PCM_INFO_RESUME, so the stream is prepared again after resume),
     /// the codecs are force-suspended (`hda_codec_pm_suspend`) and
-    /// `azx_suspend` shuts the chip down, whatever runtime PM holds. Only a
-    /// stream whose DMA does not stop fails it.
+    /// `azx_suspend` shuts the chip down, whatever runtime PM holds.
+    ///
+    /// None of that fails in Linux: `do_pcm_suspend` returns 0,
+    /// `snd_hdac_stream_stop` clears RUN and `running` without waiting, and
+    /// `azx_suspend` returns 0. So a stream whose DMA does not report
+    /// stopped is marked stopped anyway (the controller reset below stops
+    /// its engine), and once the park has stopped the engines (`suspended`
+    /// is set) a link reset that does not acknowledge is logged, not
+    /// returned: the PM core resumes only devices whose suspend succeeded,
+    /// and the resume's full reinit takes the controller from there. A park
+    /// refused before that point (the PM or command lease, a codec power
+    /// verb) leaves the controller live and is returned.
     fn system_suspend(&self) -> Result<(), HdaError> {
         let _pm = self.lock_pm()?;
         if self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
         for stream in &self.streams {
-            stream
-                .lock()
-                .stop(self)
-                .map_err(|_| HdaError::DeviceFailed)?;
+            let mut stream = stream.lock();
+            if stream.stop(self).is_err() {
+                if let Some(ring) = stream.ring.as_mut() {
+                    ring.running = false;
+                    ring.prepared = false;
+                }
+            }
         }
-        self.park(&|| true, false)
+        match self.park(&|| true, false) {
+            Err(error) if self.suspended.load(Ordering::Acquire) => {
+                narf_console::write_str(&alloc::format!(
+                    "hda: system suspend of {:#x}: {:?} after the engines stopped; resume re-inits it\n",
+                    self.bar0.phys.raw(),
+                    error
+                ));
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     /// The park itself, under the PM lock: codecs to D3 (unless their own
@@ -2243,8 +2266,9 @@ impl core::future::Future for PmIdle<'_> {
 /// device_pm registry holds one entry per name, so a single unit
 /// struct fans out over CONTROLLERS instead of one entry per
 /// controller; the lock is dropped before touching any device.
-/// Suspend refuses (Busy) while any controller has a running or
-/// prepared stream; resume re-inits every suspended controller.
+/// Suspend stops every stream and parks each controller
+/// (`IntelHda::system_suspend`); resume re-inits every suspended
+/// controller.
 struct HdaSystemPm;
 impl narf_power::device_pm::DevicePmOps for HdaSystemPm {
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
@@ -2254,7 +2278,14 @@ impl narf_power::device_pm::DevicePmOps for HdaSystemPm {
             .iter()
             .map(|(_, dev, _)| dev.clone())
             .collect();
-        for dev in devs {
+        // Each controller is its own PCI device in Linux: `dpm_suspend`
+        // takes them last-probed first, stops at the first failure, and
+        // `dpm_resume` resumes only those whose suspend succeeded
+        // (`power.is_suspended`). One registration covers them all here,
+        // so a refused controller's predecessors are re-initialised now,
+        // in probe order, and the refused one is left as its refusal left
+        // it.
+        for (i, dev) in devs.iter().enumerate().rev() {
             if let Err(error) = dev.system_suspend() {
                 // What a refused system suspend needs on the console.
                 narf_console::write_str(&alloc::format!(
@@ -2263,6 +2294,9 @@ impl narf_power::device_pm::DevicePmOps for HdaSystemPm {
                     error,
                     dev.pm_state()
                 ));
+                for parked in &devs[i + 1..] {
+                    let _ = parked.reinit();
+                }
                 return Err(match error {
                     HdaError::Busy => E::Busy,
                     _ => E::DriverError,
