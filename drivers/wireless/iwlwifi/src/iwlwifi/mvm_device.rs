@@ -1276,12 +1276,11 @@ impl Device {
             Operation::NetDetectSuspend(detect) => {
                 *pending = None;
                 *scan_time = None;
-                // Heap-held: keep execute's poll frame inside
-                // build/frame-budget.txt.
-                crate::future_heap::build(|| {
-                    self.execute_net_detect(owner, scheduled, d3_scan, *detect)
-                })
-                .await
+                // Inline like the scheduled-start arm (a heap future of this
+                // chain would be a new >8 KiB frame); the arm's own
+                // temporaries stay boxed (build/frame-budget.txt).
+                self.execute_net_detect(owner, scheduled, d3_scan, detect)
+                    .await
             }
         }
     }

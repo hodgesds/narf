@@ -62,9 +62,9 @@ impl Device {
         owner: &mut Owner,
         slot: &mut Option<scheduled::Control>,
         d3_scan: &mut Option<Box<super::super::mvm_boot::scheduled::Scheduled>>,
-        detect: NetDetect,
+        detect: Box<NetDetect>,
     ) -> Result<Outcome, &'static str> {
-        self.execute_scheduled_stop(owner, slot).await?;
+        crate::future_heap::build(|| self.execute_scheduled_stop(owner, slot)).await?;
         let request = detect
             .wake
             .net_detect
