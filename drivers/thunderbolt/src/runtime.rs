@@ -179,11 +179,14 @@ pub(crate) fn start() -> narf_init::InitResult {
             let mut ctl = Control::new(ring);
             let result = super::topology::run(domain as u32, control, &mut ctl).await;
             // Stop interrupt generation even if subsequent capability-checked
-            // PCI bus-master revocation fails and DMA must stay quarantined.
-            ctl.ring.stop();
-            // Revoke bus mastering before dropping DMA memory on every exit.
-            let disabled =
-                narf_bus::pci::clear_command(&cap, &device, narf_bus::pci::cmd::BUS_MASTER).is_ok();
+            // PCI bus-master revocation fails and DMA must stay quarantined;
+            // revoke bus mastering before dropping DMA memory on every exit.
+            let disabled = shut_down(&mut Controller {
+                ring: &mut ctl.ring,
+                device: &device,
+                cap: &cap,
+                bar: nhi.bar0,
+            });
             if !disabled {
                 core::mem::forget(ctl);
             }
@@ -205,6 +208,9 @@ pub(crate) trait Hardware {
     fn stop_rings(&mut self) -> bool;
     /// Linux `nhi_reset` (USB4 v2 hosts only).
     async fn reset_host(&mut self) -> HostReset;
+    /// Linux `nhi_disable_interrupts`: mask every ring interrupt and
+    /// clear the latched status.
+    fn disable_interrupts(&mut self) -> Result<(), Error>;
     /// MSI-X for ring zero. Not fatal: the CM polls without it.
     fn install_irq(&mut self) -> Result<(), Error>;
     /// Memory space + bus master (`pci_set_master`).
@@ -229,6 +235,8 @@ pub(crate) enum StartError {
     OldRingsRunning,
     /// A host-router reset register access failed.
     Reset(Error),
+    /// The ring interrupts could not be masked and cleared.
+    Interrupts(Error),
     /// Bus mastering could not be enabled; no ring was started.
     BusMaster(Error),
     /// Ring zero could not be started; bus mastering was revoked.
@@ -239,8 +247,10 @@ pub(crate) enum StartError {
 }
 
 /// Bring one natively managed NHI up to a running ring zero, in Linux's
-/// order: `nhi_probe` resets a v2 host router (`nhi.c:1377`), sets up
-/// MSI-X (`nhi_init_msi`, `nhi.c:1379`) and enables bus mastering
+/// order: `nhi_probe` resets a v2 host router (`nhi.c:1377`), masks and
+/// clears the ring interrupts and sets up MSI-X (`nhi_init_msi`,
+/// `nhi.c:1379`, which starts with `nhi_disable_interrupts` "in case
+/// someone left them on", `nhi.c:1271`) and enables bus mastering
 /// (`pci_set_master`, `nhi.c:1389`) before `tb_domain_add` starts the
 /// control rings (`domain.c:448` -> `tb_ctl_start`, `ctl.c:730-740`). No
 /// ring runs before the function may master the bus: until then it can
@@ -253,6 +263,9 @@ pub(crate) async fn bring_up(hw: &mut impl Hardware) -> Result<Started, StartErr
     if let HostReset::Failed(e) = reset {
         return Err(StartError::Reset(e));
     }
+    if let Err(e) = hw.disable_interrupts() {
+        return Err(StartError::Interrupts(e));
+    }
     let irq = hw.install_irq();
     if let Err(e) = hw.enable_bus_master() {
         return Err(StartError::BusMaster(e));
@@ -264,6 +277,19 @@ pub(crate) async fn bring_up(hw: &mut impl Hardware) -> Result<Started, StartErr
         });
     }
     Ok(Started { reset, irq })
+}
+
+/// Release a controller whose CM has exited, in Linux's remove order:
+/// stop the control rings (`tb_ctl_stop`), mask and clear the ring
+/// interrupts (`nhi_shutdown` -> `nhi_disable_interrupts`), then revoke
+/// bus mastering. Returns whether bus mastering was revoked; when it was
+/// not, the caller must keep the DMA memory owned.
+pub(crate) fn shut_down(hw: &mut impl Hardware) -> bool {
+    // Interrupt generation stops even when the capability-checked steps
+    // that follow fail.
+    let _ = hw.stop_rings();
+    let _ = hw.disable_interrupts();
+    hw.disable_bus_master().is_ok()
 }
 
 /// The owned NHI: ring zero, its PCI function and the bus capability.
@@ -284,6 +310,12 @@ impl Hardware for Controller<'_> {
             cap: self.cap,
         })
         .await
+    }
+    fn disable_interrupts(&mut self) -> Result<(), Error> {
+        let ring = &*self.ring;
+        self.cap
+            .invoke(IoOp(|| ring.disable_interrupts()))
+            .map_err(|_| Error::Failed)
     }
     fn install_irq(&mut self) -> Result<(), Error> {
         let (ring, device, cap) = (&mut *self.ring, self.device, self.cap);
@@ -343,6 +375,9 @@ mod tests {
                 Err(e) => HostReset::Failed(e),
             }
         }
+        fn disable_interrupts(&mut self) -> Result<(), Error> {
+            self.step("ints-off")
+        }
         fn install_irq(&mut self) -> Result<(), Error> {
             self.step("irq")
         }
@@ -366,11 +401,11 @@ mod tests {
     }
 
     /// Linux order (`nhi.c:1377-1389`, then `domain.c:448` ->
-    /// `tb_ctl_start`): reset, MSI-X, bus master, and only then the
-    /// rings.
+    /// `tb_ctl_start`): reset, interrupts masked and cleared, MSI-X,
+    /// bus master, and only then the rings.
     fn usb4_bring_up_masters_bus_before_rings() -> TestResult {
         let (result, log) = run(&[]);
-        if log != ["stop", "reset", "irq", "bus-master", "start"] {
+        if log != ["stop", "reset", "ints-off", "irq", "bus-master", "start"] {
             return TestResult::Fail("bring-up order differs from Linux nhi_probe");
         }
         if result
@@ -384,7 +419,7 @@ mod tests {
         // MSI-X is optional: the CM falls back to timed polling.
         let (result, log) = run(&["irq"]);
         if !matches!(result, Ok(Started { irq: Err(_), .. }))
-            || log != ["stop", "reset", "irq", "bus-master", "start"]
+            || log != ["stop", "reset", "ints-off", "irq", "bus-master", "start"]
         {
             return TestResult::Fail("missing MSI-X stopped the bring-up");
         }
@@ -421,10 +456,39 @@ mod tests {
         if result != Err(StartError::Reset(Error::Failed)) || log != ["stop", "reset"] {
             return TestResult::Fail("failed reset access did not stop the bring-up");
         }
+        let (result, log) = run(&["ints-off"]);
+        if result != Err(StartError::Interrupts(Error::Failed))
+            || log != ["stop", "reset", "ints-off"]
+        {
+            return TestResult::Fail("uncleared interrupts did not stop the bring-up");
+        }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/thunderbolt/runtime",
         usb4_bring_up_failures_never_leave_rings_running
+    );
+
+    /// Teardown in Linux's remove order (`tb_ctl_stop`, then
+    /// `nhi_shutdown` -> `nhi_disable_interrupts`, then bus mastering
+    /// off). Interrupts are masked even when bus mastering cannot be
+    /// revoked, and that failure is reported so the DMA stays owned.
+    fn usb4_shut_down_masks_interrupts_then_revokes_bus_master() -> TestResult {
+        let mut hw = Recorder::default();
+        if !shut_down(&mut hw) || hw.log != ["stop", "ints-off", "bus-master-off"] {
+            return TestResult::Fail("teardown order differs from Linux remove");
+        }
+        let mut hw = Recorder {
+            log: Vec::new(),
+            fail: alloc::vec!["stop", "bus-master-off"],
+        };
+        if shut_down(&mut hw) || hw.log != ["stop", "ints-off", "bus-master-off"] {
+            return TestResult::Fail("failed revocation not reported, or interrupts left on");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/runtime",
+        usb4_shut_down_masks_interrupts_then_revokes_bus_master
     );
 }

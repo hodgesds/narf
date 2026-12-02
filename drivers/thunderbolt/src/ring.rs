@@ -246,6 +246,26 @@ impl Ring {
             );
         }
     }
+    /// Linux `nhi_disable_interrupts` (`nhi.c:163-173`): mask every
+    /// ring interrupt, then clear the latched status of all three
+    /// notify bitfields (TX, RX, RX overflow) —
+    /// `RING_NOTIFY_REG_COUNT = (31 + 3 * hop_count) / 32` words.
+    /// Without `QUIRK_AUTO_CLEAR_INT` (every non-Intel NHI, AMD
+    /// included) the status is write-1-to-clear at `REG_RING_INT_CLEAR`
+    /// (0x37808); Intel clears it by reading `REG_RING_NOTIFY_BASE`
+    /// (0x37800) (`nhi_clear_interrupt`, `nhi.c:74-80`). Linux runs it
+    /// "in case someone left them on" before MSI-X setup
+    /// (`nhi_init_msi`, `nhi.c:1271`) and again at shutdown.
+    pub fn disable_interrupts(&self) {
+        self.mask();
+        for word in 0..(3 * self.hops as u64).div_ceil(32) {
+            if self.intel {
+                let _ = self.read(0x37800 + word * 4);
+            } else {
+                self.write(0x37808 + word * 4, u32::MAX);
+            }
+        }
+    }
     pub fn start(&mut self) {
         self.mask();
         self.tx_head = 0;
@@ -661,5 +681,54 @@ mod tests {
     kernel_test_in!(
         "drivers/thunderbolt/ring",
         usb4_ring_rx_accepts_raw_sof_and_checks_crc_like_linux
+    );
+
+    /// Linux `nhi_disable_interrupts` (`nhi.c:163-173`) with
+    /// `nhi_mask_interrupt` / `nhi_clear_interrupt` (`nhi.c:62-80`).
+    /// AMD (no `QUIRK_AUTO_CLEAR_INT`): ~0 to `REG_RING_INTERRUPT_MASK_CLEAR`
+    /// for each of the `(31 + 2 * hops) / 32` interrupt words, and ~0 to
+    /// `REG_RING_INT_CLEAR` for each of the `(31 + 3 * hops) / 32`
+    /// notify words — and to nothing past them. Intel: the enable
+    /// words are cleared and the status is read, never written.
+    fn usb4_ring_disable_interrupts_clears_status_like_linux() -> TestResult {
+        const HOPS: u16 = 16; // 1 interrupt word, 2 notify words.
+        for intel in [false, true] {
+            let mut mmio = alloc::vec![0u32; 0x3a000 / 4];
+            mmio[0x38200 / 4] = u32::MAX;
+            let bar = MmioRegion {
+                phys: narf_memory::PhysAddr::new(0),
+                virt: mmio.as_mut_ptr() as u64,
+                len: 0x3a000,
+                kind: narf_bus::BarKind::Mmio32 {
+                    prefetchable: false,
+                },
+            };
+            // SAFETY: the model owns the backing array; no device runs.
+            let ring = match unsafe { Ring::new(bar, HOPS, intel) } {
+                Ok(ring) => ring,
+                Err(_) => return TestResult::Fail("model DMA allocation"),
+            };
+            ring.disable_interrupts();
+            let word = |offset: u64| ring.read(offset);
+            if intel {
+                if word(0x38200) != 0 || word(0x37808) != 0 || word(0x3780c) != 0 {
+                    return TestResult::Fail("Intel status must be read-cleared, not written");
+                }
+            } else if word(0x38208) != u32::MAX
+                || word(0x37808) != u32::MAX
+                || word(0x3780c) != u32::MAX
+            {
+                return TestResult::Fail("AMD interrupts not masked and status not cleared");
+            } else if word(0x37810) != 0 || word(0x3820c) != 0 {
+                return TestResult::Fail("clear ran past RING_NOTIFY/INTERRUPT_REG_COUNT");
+            }
+            drop(ring);
+            drop(mmio);
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/ring",
+        usb4_ring_disable_interrupts_clears_status_like_linux
     );
 }
