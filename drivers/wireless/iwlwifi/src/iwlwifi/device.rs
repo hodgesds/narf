@@ -2794,7 +2794,7 @@ impl WirelessNetIface for Device {
         let hardware = &mut state.hardware;
         let leave = crate::future_heap::build(|| old.disconnect(hardware));
         if leave.await.is_err() {
-            self.stop_locked(&mut state).await;
+            crate::future_heap::build(|| self.stop_locked(&mut state)).await;
             return Err(WirelessError::HardwareError);
         }
         state.hardware.clear_rf_policy();
@@ -2835,7 +2835,7 @@ impl WirelessNetIface for Device {
             Ok(connection) => {
                 state.connection = Some(*connection);
                 if self.install_station_policy(&mut state).is_err() {
-                    self.stop_locked(&mut state).await;
+                    crate::future_heap::build(|| self.stop_locked(&mut state)).await;
                     return Err(WirelessError::HardwareError);
                 }
                 state.needs_reset = false;
@@ -2849,7 +2849,7 @@ impl WirelessNetIface for Device {
                         // data while that close waits for this state guard.
                         state.connection.as_mut().unwrap().authorized = false;
                     } else {
-                        self.stop_locked(&mut state).await;
+                        crate::future_heap::build(|| self.stop_locked(&mut state)).await;
                     }
                 }
                 result.map_err(|_| WirelessError::HardwareError)
@@ -2857,7 +2857,7 @@ impl WirelessNetIface for Device {
             Err(error) => {
                 use core::fmt::Write;
                 let _ = writeln!(narf_console::Writer, "iwlwifi: roam failed: {}", error);
-                self.stop_locked(&mut state).await;
+                crate::future_heap::build(|| self.stop_locked(&mut state)).await;
                 Err(WirelessError::HardwareError)
             }
         }
