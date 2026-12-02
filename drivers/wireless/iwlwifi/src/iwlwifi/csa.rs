@@ -156,8 +156,13 @@ impl Chandef {
     }
     /// cfg80211 `NL80211_CHAN_WIDTH_*` and centre frequency for nl80211.
     pub(super) fn nl80211(self) -> (u32, u32, u32) {
-        let mhz =
-            |channel: u8| super::native_band::Channel::legacy(channel).map_or(0, |c| c.frequency());
+        // ieee80211_channel_to_frequency in the primary's band: a 40/80/160
+        // centre (38, 42, 50, ...) is no 20 MHz channel of its own.
+        let mhz = |channel: u8| match (two_ghz(self.primary), channel) {
+            (true, 14) => 2484,
+            (true, channel) => 2407 + 5 * u32::from(channel),
+            (false, channel) => 5000 + 5 * u32::from(channel),
+        };
         let width = match self.width {
             // NL80211_CHAN_WIDTH_20 / 40 / 80 / 160.
             0 => 1,
