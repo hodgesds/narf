@@ -1178,6 +1178,9 @@ impl Hardware {
         use super::regs::*;
         self.eht_source = None;
         let alive = self.wait_notification(0, 1, 2000).await?;
+        // iwl_pcie_check_hw_rf_kill at firmware start. Unified images run
+        // in RF-kill (`run_in_rfkill`); the state goes to cfg80211.
+        self.read_hw_rfkill();
         let alive_version = self
             .version(0, 1)
             .or_else(|| self.version(1, 1))
@@ -1281,10 +1284,16 @@ impl Hardware {
             if causes.fatal(self.format == rx_rfh::CompletionFormat::Bz) {
                 return Err("Wi-Fi firmware/device error");
             }
-            if causes.hw & (1 << 7) != 0
-                && self.mmio.read(super::regs::CSR_GP_CNTRL) & (1 << 27) == 0
-            {
-                return Err("Wi-Fi hardware radio disabled");
+            // MSIX_HW_INT_CAUSES_REG_RF_KILL: iwl_pcie_handle_rfkill_irq.
+            // The switch's hardware block reaches cfg80211, which takes the
+            // device down (the transport stops here); its release is
+            // reported and the next operation restarts firmware.
+            if causes.hw & (1 << 7) != 0 {
+                let killed = self.mmio.read(super::regs::CSR_GP_CNTRL) & (1 << 27) == 0;
+                self.set_hw_rfkill(killed);
+                if killed {
+                    return Err("Wi-Fi hardware radio disabled");
+                }
             }
         }
         // Fixed original source/provider observations only. A closed probe

@@ -16,6 +16,8 @@ pub(in crate::iwlwifi) struct Thermal {
     state: Option<thermal::State>,
     /// The hardware-kill state last given to `wiphy_rfkill_set_hw_state`.
     radio_kill_reported: bool,
+    /// `STATUS_RFKILL_HW`: CSR_GP_CNTRL `HW_RF_KILL_SW` (bit 27) reads 0.
+    hw_rfkill: bool,
     /// `narf_power::thermal` zone id (`iwlwifi_<n>`).
     #[cfg(feature = "builtin")]
     zone: Option<u32>,
@@ -28,6 +30,7 @@ impl core::fmt::Debug for Thermal {
         f.debug_struct("IwlThermal")
             .field("state", &self.state)
             .field("radio_kill_reported", &self.radio_kill_reported)
+            .field("hw_rfkill", &self.hw_rfkill)
             .finish_non_exhaustive()
     }
 }
@@ -188,15 +191,75 @@ impl Hardware {
         Ok(true)
     }
 
-    /// The radio is hardware-killed: CT-kill.
+    /// The radio is hardware-killed: CT-kill or the RF-kill switch
+    /// (`iwl_mvm_is_radio_killed`, mld `radio_kill.hw || radio_kill.ct`).
     pub(in crate::iwlwifi) fn radio_killed(&self) -> bool {
         self.thermal_state().is_some_and(thermal::State::in_ct_kill)
+            || self
+                .thermal
+                .as_ref()
+                .is_some_and(|thermal| thermal.hw_rfkill)
+    }
+
+    /// `iwl_pcie_handle_rfkill_irq` / `iwl_pcie_check_hw_rf_kill`: record
+    /// the switch state read from CSR_GP_CNTRL (`iwl_is_rfkill_set`).
+    pub(super) fn set_hw_rfkill(&mut self, killed: bool) {
+        let owner = self.thermal_owner();
+        if owner.hw_rfkill != killed {
+            use core::fmt::Write;
+            let _ = writeln!(
+                narf_console::Writer,
+                "iwlwifi: RF_KILL bit toggled to {} radio",
+                if killed { "disable" } else { "enable" }
+            );
+            owner.hw_rfkill = killed;
+        }
+    }
+
+    /// Read the RF-kill switch (`iwl_is_rfkill_set`) under the caller's
+    /// PCI authority. The RAM model has no switch; an all-ones read
+    /// (device gone) is ignored.
+    pub(super) fn read_hw_rfkill(&mut self) {
+        #[cfg(any(test, feature = "kernel-test"))]
+        if model::is_model(self) {
+            return;
+        }
+        let value = self.mmio.read(super::super::regs::CSR_GP_CNTRL);
+        if value != u32::MAX {
+            self.set_hw_rfkill(value & (1 << 27) == 0);
+        }
+    }
+    /// [`Self::read_hw_rfkill`] under the transport's source fence, for a
+    /// stopped device.
+    fn sample_hw_rfkill(&mut self) {
+        #[cfg(any(test, feature = "kernel-test"))]
+        if model::is_model(self) {
+            return;
+        }
+        let Ok(value) = self.source_fence().and_then(|fence| {
+            fence.invoke(|| Ok(self.mmio.read(super::super::regs::CSR_GP_CNTRL)))
+        }) else {
+            return;
+        };
+        if value != u32::MAX {
+            self.set_hw_rfkill(value & (1 << 27) == 0);
+        }
     }
 
     /// Advance the CT-kill exit timer and return the radio's hardware-kill
     /// state when it changed since the last call, for
     /// `wiphy_rfkill_set_hw_state`.
     pub(in crate::iwlwifi) fn radio_kill_changed(&mut self) -> Option<bool> {
+        // A stopped transport has its interrupts masked: watch the switch
+        // for its release (Linux keeps only the RF-kill interrupt enabled
+        // while the device is down, `iwl_enable_rfkill_int`).
+        if self
+            .thermal
+            .as_ref()
+            .is_some_and(|thermal| thermal.hw_rfkill)
+        {
+            self.sample_hw_rfkill();
+        }
         if let Some(state) = self.thermal_state_mut() {
             if state.tick(narf_time::now_cycles()) {
                 use core::fmt::Write;
@@ -299,3 +362,7 @@ impl Thermal {
         }
     }
 }
+
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "runtime_thermal_tests.rs"]
+mod tests;

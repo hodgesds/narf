@@ -5838,6 +5838,40 @@ owner), hooks in `mvm_boot.rs`, `mld_start.rs`, `device.rs` and
   iwlwifi.ko module: init commands and notification intake only, with no
   rfkill report (no KABI), zone, cooling device or runtime commands.
 
+### 3.103 Hardware RF-kill (B21)
+
+Linux pcie/gen1_2 `iwl_pcie_handle_rfkill_irq` / `iwl_pcie_check_hw_rf_kill`
+(`iwl_is_rfkill_set`: CSR_GP_CNTRL `HW_RF_KILL_SW`, bit 27, reads 0), mvm
+`iwl_mvm_set_hw_rfkill_state` and mld `iwl_mld_set_hwkill`; code in
+`runtime_thermal.rs` (the transport's hardware-kill owner, shared with
+CT-kill, §3.102).
+
+- **Detection.** The MSI-X `RF_KILL` hardware cause samples bit 27 and
+  records the switch. After ALIVE the switch is read once
+  (`iwl_pcie_check_hw_rf_kill` at firmware start; unified images run in
+  RF-kill). While the transport is stopped its interrupts are masked, so the
+  device step samples bit 27 under the source fence until the switch is
+  released (Linux keeps only the RF-kill interrupt enabled while the device
+  is down). An all-ones read (device gone) is ignored. The RAM model has no
+  switch.
+- **Reporting.** `radio_killed()` is CT-kill OR the switch
+  (`iwl_mvm_is_radio_killed`, mld `radio_kill.hw || radio_kill.ct`). Each
+  change goes to `narf_wireless::rfkill::set_hw_blocked` from the Gen3
+  (`device.rs`) and Gen2 (`mvm_device.rs`) steps, even while the station is
+  down (`wiphy_rfkill_set_hw_state`). cfg80211 then shuts the interfaces
+  down and refuses UP/scan/connect.
+- **Stop/start.** With unified images, mvm and mld do not stop the
+  transport themselves; cfg80211's shutdown brings the device down. NARF
+  stops the transport on the kill edge (the existing failure path). On
+  release the block clears and nothing restarts until the next station
+  operation, which recovers the firmware, as a user's UP does in Linux.
+- **Not covered.** A switch that is already killed at probe is reported, but
+  the probe-time firmware keeps running idle (Linux stops it after the NVM
+  read). The soft rfkill block still only disconnects (`rfkill.rs`); the
+  iwlwifi firmware keeps running under it. Commands are not refused with
+  `-ERFKILL`. iwlwifi.ko: the kill edge still stops the transport, but no
+  rfkill report (no KABI).
+
 ### 3.110 Monitor mode (Gen3 MLD-API owners; implementation, validation pending)
 
 Linux: iwlwifi sets `WANT_MONITOR_VIF` and never combines a monitor with
