@@ -811,7 +811,7 @@ impl Connection {
         // Box the connection: it is several KiB (reorder windows, MLD
         // state, regulatory program) and holding it by value in this
         // future overflows the 8 KiB frame budget in the callers.
-        let mut this = alloc::boxed::Box::new(Self {
+        let mut this = boxed_in_own_frame(|| Self {
             beacon,
             local,
             management_queue,
@@ -3951,6 +3951,14 @@ fn extract_anti_clogging_token(body: &[u8]) -> Option<alloc::vec::Vec<u8>> {
 
 /// `sta_mask`: the pairwise key spans every active link STA; the
 /// association link's group keys name only STA0 (`iwl_mld_get_key_sta_mask`).
+/// Construct `T` in a frame of its own, then box it: a several-KiB literal
+/// built inline in an async fn occupies the caller's poll frame
+/// (build/frame-budget.txt) even though the value ends up on the heap.
+#[inline(never)]
+fn boxed_in_own_frame<T>(make: impl FnOnce() -> T) -> alloc::boxed::Box<T> {
+    alloc::boxed::Box::new(make())
+}
+
 async fn remove_key(
     hw: &mut Hardware,
     sta_mask: u32,
