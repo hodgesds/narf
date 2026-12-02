@@ -56,7 +56,8 @@ impl Hardware {
         #[cfg(not(any(test, feature = "kernel-test")))]
         let input =
             super::super::mld_platform::read_for(self.device, &self.cap, self.bios_profile());
-        self.prepare_platform_power_using(input).await
+        self.prepare_platform_power_using(alloc::boxed::Box::new(input))
+            .await
     }
 
     fn bios_revision(&self, source: u8, group: u8, command: u8, default: u8) -> u8 {
@@ -115,7 +116,8 @@ impl Hardware {
     }
     pub(in crate::iwlwifi) async fn prepare_platform_power_using(
         &mut self,
-        input: Inputs,
+        // Boxed: an async fn's arguments live in every suspend state.
+        input: alloc::boxed::Box<Inputs>,
     ) -> Result<(), &'static str> {
         if self.platform_power.phase != Phase::Initial || self.failed {
             return Err("MLD platform power is already applied, pending or failed");
@@ -126,7 +128,7 @@ impl Hardware {
         let mld = self.bios_mld();
         let commands = self.bios_commands(&input, mld)?;
         self.source_fence()?.invoke(|| Ok(()))?;
-        self.platform_power.inputs = Some(alloc::boxed::Box::new(input));
+        self.platform_power.inputs = Some(input);
         self.platform_power.phase = Phase::Publishing;
         for super::super::bios_cmd::Command {
             id: (group, command),

@@ -2494,7 +2494,7 @@ impl WirelessNetIface for Device {
         // Heap-held child futures keep roam's poll frame inside
         // build/frame-budget.txt; both are infrequent control paths.
         let hardware = &mut state.hardware;
-        let leave = narf_drivers_wireless_core::future_heap::build(|| old.disconnect(hardware));
+        let leave = crate::future_heap::build(|| old.disconnect(hardware));
         if leave.await.is_err() {
             self.stop_locked(&mut state).await;
             return Err(WirelessError::HardwareError);
@@ -2521,7 +2521,7 @@ impl WirelessNetIface for Device {
             .map_err(|_| WirelessError::HardwareError)?;
         let hardware = &mut state.hardware;
         let (mac, tx_chains, phy) = (self.mac, self.tx_chains, self.phy);
-        let join = narf_drivers_wireless_core::future_heap::build(|| {
+        let join = crate::future_heap::build(|| {
             Connection::associate_in_domain(
                 hardware,
                 mac,

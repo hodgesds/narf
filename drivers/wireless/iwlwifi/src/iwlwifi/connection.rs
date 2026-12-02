@@ -874,7 +874,8 @@ impl Connection {
             }
             AuthMethod::Wpa3Sae { password } => {
                 let join = profile.sae.as_ref().ok_or("MLD SAE negotiation missing")?;
-                let (pmk, pmkid) = this.sae_authenticate(hw, password, join).await?;
+                let (pmk, pmkid) =
+                    crate::future_heap::build(|| this.sae_authenticate(hw, password, join)).await?;
                 profile.rsne = Some(join.station_rsne(Some(pmkid)));
                 Some(pmk)
             }
@@ -1376,7 +1377,10 @@ impl Connection {
                     let Some(mpdu) = scan_api::mpdu(&packet.payload) else {
                         continue;
                     };
-                    this.receive(hw, &mpdu).await?;
+                    // Heap-held: this is the association future's largest
+                    // suspend state (build/frame-budget.txt).
+                    let receive = crate::future_heap::build(|| this.receive(hw, &mpdu));
+                    receive.await?;
                 }
                 if deadline.expired() {
                     return Err("WPA2 handshake timed out");
