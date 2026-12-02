@@ -7,6 +7,7 @@ pub(crate) use control::scheduled_results;
 #[cfg(any(test, feature = "kernel-test"))]
 pub use control::connect_for_test;
 pub use control::ibss::{notify_ibss_joined, notify_station};
+pub use control::tdls::notify_tdls_oper_request;
 pub use control::notify_assoc_comeback;
 
 pub use control::station::{
@@ -993,6 +994,11 @@ fn wiphy_attrs(
     if iface.is_some_and(|iface| iface.supports_offchannel_mgmt_tx()) {
         push_attr(&mut attrs, NL80211_ATTR_OFFCHANNEL_TX_OK, &[]);
     }
+    // WIPHY_FLAG_SUPPORTS_TDLS; mac80211 adds WIPHY_FLAG_TDLS_EXTERNAL_SETUP.
+    if iface.is_some_and(|iface| iface.supports_tdls()) {
+        push_attr(&mut attrs, 139, &[]); // NL80211_ATTR_TDLS_SUPPORT
+        push_attr(&mut attrs, 140, &[]); // NL80211_ATTR_TDLS_EXTERNAL_SETUP
+    }
     if let Some(antenna) = iface.and_then(|iface| iface.antenna_info()) {
         push_attr(
             &mut attrs,
@@ -1418,6 +1424,13 @@ fn wiphy_attrs(
             43, // JOIN_IBSS
             44, // LEAVE_IBSS
         ]);
+    }
+    if iface.is_some_and(|iface| iface.supports_tdls()) {
+        command_list.extend_from_slice(&[81, 82]); // TDLS_OPER, TDLS_MGMT
+        if !iface.is_some_and(|iface| iface.supports_ap()) {
+            // change_station / add_station for TDLS peers.
+            command_list.extend_from_slice(&[18, 19]);
+        }
     }
     if p2p_go_power {
         command_list.push(25);

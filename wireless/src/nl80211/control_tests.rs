@@ -6,6 +6,8 @@ use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 
 #[path = "ibss_parse_tests.rs"]
 mod ibss_parse;
+#[path = "tdls_parse_tests.rs"]
+mod tdls_parse;
 #[path = "p2p_iftype_tests.rs"]
 mod p2p_iftype;
 #[path = "p2p_scan_tests.rs"]

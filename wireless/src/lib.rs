@@ -43,6 +43,7 @@ pub mod rsn;
 pub mod sae;
 pub mod scan;
 pub mod station_security;
+pub mod tdls;
 pub mod txpower;
 pub mod wmm;
 
@@ -766,6 +767,23 @@ pub trait WirelessNetIface: Interface {
 
     /// Disconnects from the current Access Point.
     async fn disassociate(&self) -> Result<(), WirelessError>;
+
+    /// `WIPHY_FLAG_SUPPORTS_TDLS`. mac80211 then also sets
+    /// `WIPHY_FLAG_TDLS_EXTERNAL_SETUP` (main.c): wpa_supplicant runs the
+    /// setup through NL80211_CMD_TDLS_MGMT / TDLS_OPER and TDLS-peer
+    /// NEW/SET/DEL_STATION, and installs the TPK with NEW_KEY (tdls.rs).
+    fn supports_tdls(&self) -> bool {
+        false
+    }
+
+    /// One TDLS request on a station interface, already validated as
+    /// cfg80211 does (`rdev_tdls_mgmt`, `rdev_tdls_oper`, the TDLS-peer
+    /// `rdev_add_station` / `rdev_change_station` / `rdev_del_station`,
+    /// and `rdev_add_key` / `rdev_del_key` naming a non-AP peer). The
+    /// driver applies mac80211's rules with [`tdls::Peers`].
+    fn tdls(&self, _request: tdls::Request) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
 
     /// Whether this netdev can join an IBSS (`NL80211_IFTYPE_ADHOC`,
     /// `rdev->ops->join_ibss`). A driver returning true also reports

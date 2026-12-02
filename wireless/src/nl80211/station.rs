@@ -863,6 +863,14 @@ pub(super) fn new_key(
         seq: k.seq.take().unwrap_or_default(),
         default_mgmt: k.defmgmt,
     };
+    // ieee80211_add_key: a pairwise key naming a TDLS peer (the TPK).
+    if pairwise
+        && iface.supports_tdls()
+        && mac.is_some_and(|peer| Some(peer) != iface.connected_bssid())
+    {
+        iface.tdls(crate::tdls::Request::AddKey(params))?;
+        return Ok(Vec::new());
+    }
     iface.add_key(params).map_err(errno_of)?;
     Ok(Vec::new())
 }
@@ -937,6 +945,15 @@ pub(super) fn del_key(
         return Err(ENOENT);
     }
     no_link_id(attrs)?;
+    if let Some(peer) = mac
+        .filter(|peer| pairwise && iface.supports_tdls() && Some(*peer) != iface.connected_bssid())
+    {
+        iface.tdls(crate::tdls::Request::DelKey {
+            peer,
+            idx: k.idx as u8,
+        })?;
+        return Ok(Vec::new());
+    }
     iface
         .del_key(k.idx as u8, pairwise, mac)
         .map_err(errno_of)?;
@@ -1019,8 +1036,12 @@ pub(super) fn set_station(
     } else {
         (0, 0)
     };
-    // ieee80211_change_station: sta_info_get_bss.
+    // ieee80211_change_station: sta_info_get_bss. A non-AP entry of a
+    // TDLS-capable station is a TDLS peer (tdls.rs).
     let ap = iface.connected_bssid();
+    if ap != Some(mac) && iface.supports_tdls() {
+        return super::tdls::set_station(iface.as_ref(), attrs, mac);
+    }
     if ap != Some(mac) {
         return Err(ENOENT);
     }

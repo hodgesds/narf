@@ -20,6 +20,8 @@ mod ap_async;
 mod ap_key_async;
 #[path = "ibss.rs"]
 pub(super) mod ibss;
+#[path = "tdls.rs"]
+pub(super) mod tdls;
 #[path = "p2p_async.rs"]
 mod p2p_async;
 #[path = "p2p_scan_async.rs"]
@@ -1481,6 +1483,13 @@ fn route(
     ) || command == SET_STATION && station_iface(bytes, context.net_ns_id)
     {
         return station_handle(command, bytes, context, deferred);
+    }
+    if matches!(command, tdls::TDLS_MGMT | tdls::TDLS_OPER) && !dump {
+        return tdls::handle(command, bytes, context);
+    }
+    // nl80211_new_station on a station interface admits only TDLS peers.
+    if command == NEW_STATION && station_iface(bytes, context.net_ns_id) {
+        return tdls::new_station(bytes, context);
     }
     if command == station::GET_REG {
         return station::get_reg(bytes, dump, context.net_ns_id);

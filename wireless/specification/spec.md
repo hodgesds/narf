@@ -1427,6 +1427,26 @@ Set, extra IEs, WMM Information), `create_bssid`, `Frame::parse`,
 `peer_rates` and `rx_timestamp` (`ieee80211_calculate_rx_timestamp`,
 legacy). IBSS_RSN is not advertised.
 
+**TDLS (external setup).** `supports_tdls()` is `WIPHY_FLAG_SUPPORTS_TDLS`;
+the wiphy then also carries `NL80211_ATTR_TDLS_SUPPORT` and
+`NL80211_ATTR_TDLS_EXTERNAL_SETUP` (mac80211 sets the latter) and the
+`TDLS_OPER`/`TDLS_MGMT` commands (81/82; NEW/SET_STATION 19/18 too when the
+driver is not AP-capable). Requests reach `tdls(tdls::Request)` already
+validated as cfg80211 does: `TDLS_MGMT` (ACTION, STATUS_CODE,
+DIALOG_TOKEN, IE and MAC required; INITIATOR, PEER_CAPABILITY, link id
+optional), `TDLS_OPER` (OPERATION and MAC), NEW_STATION on a station or
+P2P-client interface (LISTEN_INTERVAL, SUPPORTED_RATES and STA_AID or
+PEER_AID 1..=2007 required, TDLS_PEER set, AUTHENTICATED/ASSOCIATED
+refused, AUTHORIZED dropped, HT/VHT dropped and HE refused without WME),
+SET_STATION naming a non-AP peer (TDLS_PEER required, only
+AUTHORIZED/WME may change, no listen interval), and NEW_KEY/DEL_KEY of a
+pairwise key whose MAC is not the connected AP (the TPK). Each netdev must
+be up. `nl80211::notify_tdls_oper_request(name, peer, oper, reason)` is
+`cfg80211_tdls_oper_request`. `tdls.rs` holds mac80211's rules for the
+driver (`tdls::Peers`: add/change/oper/expire/route/receives_from and
+`mgmt`, the tdls.c frame builder over a `tdls::Local` without PHY
+capability elements) plus `ie_split` and `operating_class`.
+
 ### 3.1.1 Physical wiphys and virtual interfaces
 
 `WirelessNetIface::wiphy_id() -> u64` identifies the physical radio, not a
