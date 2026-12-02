@@ -80,6 +80,7 @@ fn connection() -> Connection {
         ps: None,
         external: None,
         csa: None,
+        leave: Some((0xa0, 3)),
     }
 }
 

@@ -33,7 +33,6 @@
 10808 narf_drivers_wireless_rtl::rtl8xxxu::service_runtime::Service<C,B,E>::connect::{{closure}}
 10408 narf_drivers_wireless_rtl::rtlwifi::prepare_native::initialize_registered_on_channel::{{closure}}
 10328 narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot::new
-10248 narf_drivers_wireless_iwlwifi::iwlwifi::connection::Connection::associate_links_in_domain::{{closure}}
 9976 narf_drivers_wireless_iwlwifi::iwlwifi::device::dhcp_composition::check
 9688 narf_drivers_wireless_iwlwifi::iwlwifi::mvm_device::Device::execute::{{closure}}
 9512 narf_drivers_net_igb::igb::vmdq::VtState::set_vf_vlan_admin

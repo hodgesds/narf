@@ -129,6 +129,32 @@ impl Join {
     }
 }
 
+/// The userspace elements of an unprotected association (`assoc_data->ie`
+/// without a supplicant RSNE): the request's elements less those the native
+/// owner builds itself. Security elements need the external path.
+pub fn user_elements(ie: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut elements = Vec::new();
+    let mut rest = ie;
+    while !rest.is_empty() {
+        let [id, len, tail @ ..] = rest else {
+            return Err("truncated ASSOCIATE element");
+        };
+        let body = tail
+            .get(..usize::from(*len))
+            .ok_or("truncated ASSOCIATE element")?;
+        match *id {
+            48 | 244 => return Err("ASSOCIATE security element outside the external path"),
+            221 if body.starts_with(&[0x00, 0x50, 0xf2, 1]) => {
+                return Err("WPA (non-RSN) association unsupported")
+            }
+            id if driver_owned(id, body) => {}
+            _ => elements.extend_from_slice(&rest[..2 + body.len()]),
+        }
+        rest = &tail[body.len()..];
+    }
+    Ok(elements)
+}
+
 /// A received control-port frame for the interface owner.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::iwlwifi) struct ControlRx {

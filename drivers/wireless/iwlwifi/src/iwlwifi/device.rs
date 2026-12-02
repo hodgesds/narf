@@ -75,6 +75,8 @@ pub struct Device {
     /// External-supplicant key/port/control-port requests
     /// (external_sme.rs), applied in order by the maintenance worker.
     external: Box<super::external_sme::Requests>,
+    /// How the carrier's loss is reported (device_mlme.rs `LINK_*`).
+    mlme_link: core::sync::atomic::AtomicU8,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: [IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>; 4],
 }
@@ -110,6 +112,8 @@ struct State {
     pending: [Option<PendingTx<Frame>>; 4],
     pending_next: [Option<PendingTx<Frame>>; 4],
     tx_progress: bool,
+    /// Userspace MLME authentication state (`ifmgd->auth_data`).
+    mlme: Option<Box<userspace_mlme::Pending>>,
 }
 
 #[derive(Default)]
@@ -325,6 +329,7 @@ impl Device {
                 pending: core::array::from_fn(|_| None),
                 pending_next: core::array::from_fn(|_| None),
                 tx_progress: false,
+                mlme: None,
             }),
             control: Mutex::new(None),
             publication: AtomicBool::new(false),
@@ -351,6 +356,7 @@ impl Device {
             power_save: AtomicBool::new(super::ps::ps_on_by_default(super::ps::POWER_SCHEME)),
             cqm: IrqSafeSpinLock::new(None),
             external: Box::new(super::external_sme::Requests::new()),
+            mlme_link: core::sync::atomic::AtomicU8::new(userspace_mlme::LINK_CONNECT),
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         }))
@@ -596,6 +602,7 @@ impl Device {
         }
         let was_up = self.up.swap(up, Ordering::AcqRel);
         let current = self.current_owner();
+        let left = if up { None } else { self.cached_bssid() };
         if current {
             narf_net::iface::set_link_metadata(self.name(), up, None, None);
         }
@@ -606,7 +613,7 @@ impl Device {
             self.external.end();
         }
         if was_up && !up && current && self.current_iftype() == 2 {
-            narf_wireless::nl80211::notify_disconnect(self.name(), 1, false);
+            self.report_link_down(left);
         }
     }
     fn current_owner(&self) -> bool {
@@ -640,6 +647,7 @@ impl Device {
     /// The retained transport owner stops autonomous firmware emission and
     /// pins uncertain DMA. It does not need continuing RF/source authority.
     async fn stop_locked(&self, state: &mut State) {
+        state.mlme = None;
         self.retire_ap(state);
         self.retire_monitor(state);
         self.set_link(false);
@@ -660,6 +668,7 @@ impl Device {
         self.closing.store(false, Ordering::Release);
     }
     fn start_repair(self: &Arc<Self>, state: &mut State) {
+        state.mlme = None;
         self.retire_ap(state);
         self.set_link(false);
         // Copied scan callbacks leave State before the retained physical
@@ -713,7 +722,9 @@ impl Device {
         self.retire_receive_ipc(state);
         state.clear_transmit();
         state.eapol.clear();
-        if state.connection.is_none() && (state.needs_reset || state.hardware.is_failed()) {
+        if state.connection.is_none()
+            && (state.needs_reset || state.hardware.is_failed() || state.mlme.is_some())
+        {
             self.stop_locked(state).await;
             return if self.quarantined.load(Ordering::Acquire) {
                 Err(WirelessError::HardwareError)
@@ -931,6 +942,7 @@ impl Device {
             || ap_lost
             || policy_lost
             || state.needs_reset
+            || state.mlme.as_ref().is_some_and(|pending| pending.expired())
             || self.quarantined.load(Ordering::Acquire)
         {
             self.start_repair(&mut state);
@@ -1461,6 +1473,8 @@ impl Device {
         if state.hardware.p2p_started() {
             return Err(WirelessError::Busy);
         }
+        // A CONNECT replaces a userspace authentication state.
+        self.drop_pending(&mut state).await;
         if state.needs_reset
             || state.hardware.is_failed()
             || state
@@ -1967,6 +1981,37 @@ impl WirelessNetIface for Device {
     fn supports_external_supplicant(&self) -> bool {
         true
     }
+    /// mac80211 drives the station MLME (mlme.c) for wpa_supplicant's SME;
+    /// device_mlme.rs. An MLO-capable wiphy keeps the in-driver CONNECT.
+    fn supports_userspace_mlme(&self) -> bool {
+        self.mlme_capable()
+    }
+    async fn mlme_authenticate(
+        &self,
+        req: narf_wireless::MlmeAuthRequest,
+    ) -> Result<Vec<u8>, WirelessError> {
+        self.mlme_auth(req).await
+    }
+    async fn mlme_associate(
+        &self,
+        req: narf_wireless::MlmeAssocRequest,
+    ) -> Result<Vec<u8>, WirelessError> {
+        self.mlme_assoc(req).await
+    }
+    async fn mlme_deauthenticate(
+        &self,
+        peer: [u8; 6],
+        reason: u16,
+    ) -> Result<Vec<u8>, WirelessError> {
+        self.mlme_leave(peer, reason, 0xc0, true).await
+    }
+    async fn mlme_disassociate(
+        &self,
+        peer: [u8; 6],
+        reason: u16,
+    ) -> Result<Vec<u8>, WirelessError> {
+        self.mlme_leave(peer, reason, 0xa0, true).await
+    }
     fn add_key(&self, key: narf_wireless::KeyParams) -> Result<(), i32> {
         if self.current_iftype() != 2 {
             return Err(narf_wireless::EOPNOTSUPP);
@@ -2207,6 +2252,9 @@ impl WirelessNetIface for Device {
         }
         let mut state = self.state.try_lock().ok_or(WirelessError::Busy)?;
         if state.hardware.p2p_started() {
+            return Err(WirelessError::Busy);
+        }
+        if state.mlme.is_some() {
             return Err(WirelessError::Busy);
         }
         if state.needs_reset
@@ -2845,6 +2893,8 @@ mod monitor;
 pub(in crate::iwlwifi) mod p2p;
 #[path = "sc_scheduled.rs"]
 mod scheduled;
+#[path = "device_mlme.rs"]
+mod userspace_mlme;
 
 #[path = "client_device.rs"]
 mod client_control;

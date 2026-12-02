@@ -1921,6 +1921,7 @@ impl Guard {
             pending: core::array::from_fn(|_| None),
             pending_next: core::array::from_fn(|_| None),
             tx_progress: false,
+            mlme: None,
         };
         let tx = core::array::from_fn(|category| {
             let (producer, consumer) = narf_ipc::channel();
@@ -1991,6 +1992,7 @@ impl Guard {
             power_save: AtomicBool::new(true),
             cqm: IrqSafeSpinLock::new(None),
             external: alloc::boxed::Box::new(super::super::external_sme::Requests::new()),
+            mlme_link: core::sync::atomic::AtomicU8::new(0),
             rx: IrqSafeSpinLock::new(Some(rx_consumer)),
             tx,
         });

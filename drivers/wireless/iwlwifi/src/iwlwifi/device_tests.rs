@@ -70,6 +70,7 @@ impl Fixture {
                 pending: core::array::from_fn(|_| None),
                 pending_next: core::array::from_fn(|_| None),
                 tx_progress: false,
+                mlme: None,
             }),
             control: Mutex::new(None),
             publication: AtomicBool::new(false),
@@ -96,6 +97,7 @@ impl Fixture {
             power_save: AtomicBool::new(true),
             cqm: IrqSafeSpinLock::new(None),
             external: alloc::boxed::Box::new(super::super::external_sme::Requests::new()),
+            mlme_link: core::sync::atomic::AtomicU8::new(0),
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         });

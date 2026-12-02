@@ -5819,6 +5819,73 @@ Tests (`drivers/wireless/iwlwifi/monitor`, unexecuted):
 `smoke_iwl_mvm_monitor_snif_station_layout`,
 `smoke_iwl_mvm_monitor_span_matches_ctrl_pos`.
 
+### 3.83 Userspace MLME: AUTHENTICATE/ASSOCIATE/DEAUTHENTICATE/DISASSOCIATE (B7b)
+
+**Linux source.** mac80211 `mlme.c::{ieee80211_mgd_auth,ieee80211_prep_connection,ieee80211_auth,ieee80211_send_auth,ieee80211_rx_mgmt_auth,ieee80211_mark_sta_auth,ieee80211_mgd_assoc,ieee80211_do_assoc,ieee80211_assoc_success,ieee80211_mgd_deauth,ieee80211_mgd_disassoc,ieee80211_set_disassoc,ieee80211_report_disconnect}`;
+the driver side is the station add at prep (mld/sta.c `iwl_mld_add_sta`,
+mvm `iwl_mvm_mac_sta_state` NOTEXIST→NONE), `mgd_prepare_tx` session
+protection and the AUTH→ASSOC update. Code: `connection.rs`
+(`prepare_links`, `Prepared::{authenticate,request_association}`,
+`complete_association`: the in-driver association is now these phases in
+order), `connection_mlme.rs` (frames, response classification, security
+adoption), `device_mlme.rs` (authentication state and the nl80211 calls).
+
+**Advertised.** Gen3 (AX210 mvm API89, Bz/Sc mld) returns true from
+`supports_userspace_mlme` when the wiphy is not MLO-capable (no admitted
+EHT PHY): NARF's nl80211 has no MLO AUTHENTICATE/ASSOCIATE, so an
+MLO-capable wiphy keeps CONNECT with in-driver further links. With it
+nl80211 advertises AUTHENTICATE/ASSOCIATE/DEAUTHENTICATE/DISASSOCIATE and
+`NL80211_FEATURE_SAE`, and (as for every mac80211 driver) no longer the
+PSK/SAE handshake offloads, so wpa_supplicant runs its own SME; CONNECT
+keeps the in-driver owner for other callers.
+
+**Authentication.** `NL80211_AUTHTYPE_OPEN_SYSTEM`, `FT` and `SAE` map to
+WLAN_AUTH 0/2/3; SAE takes transaction and status from AUTH_DATA. Shared
+key and Network-EAP (WEP/LEAP) and FILS are refused. The first AUTHENTICATE
+for a BSS prepares the native owner (`prepare_links` on the beacon without
+its security elements, as for an external join; 6 GHz is refused), then
+sends up to `IEEE80211_AUTH_MAX_TRIES` frames; the response is classified
+as `ieee80211_rx_mgmt_auth` does (expected algorithm/transaction, SAE
+anti-clogging/H2E/PK status waiting for userspace, SAE commit then
+confirm) and returned as the received frame; every try timing out reports
+`cfg80211_auth_timeout`. Another AUTHENTICATE to the same BSS continues on
+the prepared owner; another BSS, a denial or a timeout destroys the state
+(stop and repair of the partially configured owner). The state expires
+5 s after authentication (`IEEE80211_AUTH_WAIT_ASSOC`), 2 s after an SAE
+step (`IEEE80211_AUTH_WAIT_SAE_RETRY`) and at the end of the 10.24 s
+session protection armed at prep. A current association is left first
+without a frame on air (`ieee80211_set_disassoc(.., tx = false)`) and
+reported as a local deauthentication.
+
+**Association.** Only on the authenticated state of the same BSS. A
+supplicant RSNE makes the external-supplicant association of §3.82
+(`external_sme::Join`, USE_MFP, the control port); without one an
+unprotected BSS associates with the supplicant's other elements appended
+(the driver-built ones dropped); privacy without an RSNE (WEP) is refused.
+`prev_bssid` sends a Reassociation Request naming it. Up to
+`IEEE80211_ASSOC_MAX_TRIES` requests; a rejection returns the response
+frame and destroys the state; success runs `complete_association` and
+publishes the link. Keys, authorization and control-port frames then
+follow §3.82.
+
+**Leaving.** DEAUTHENTICATE of the authenticating BSS sends the frame and
+destroys the state (DEAUTHENTICATE event); of the current AP, and
+DISASSOCIATE, the owner's teardown sends the requested subtype and reason
+(none for a local state change) and reports DEAUTHENTICATE/DISASSOCIATE
+plus DISCONNECT. Carrier loss of a userspace-SME association is reported as
+a local deauthentication (wpa_supplicant ignores DISCONNECT with its own
+SME).
+
+**Not covered.** Gen2 (AX200/AX201) and the iwlwifi.ko module (the WIFI v2
+host has no MLME events) keep CONNECT only; MLO and 6 GHz over MLME; FT
+over the DS and SA Query (no station REGISTER_FRAME/FRAME); association
+comeback (status 30) is treated as a rejection; an AP Deauthentication
+received while authenticating ends the state without forwarding the frame,
+and an AP-initiated disconnect is reported with reason 1, not the AP's.
+Tests (unexecuted): `smoke_iwl_mlme_auth_frame_matches_mac80211`,
+`smoke_iwl_mlme_auth_response_states`, `smoke_iwl_mlme_assoc_security_choice`,
+`smoke_iwl_mlme_frame_layouts`.
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`
