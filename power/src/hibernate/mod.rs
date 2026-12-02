@@ -303,26 +303,31 @@ fn snapshot_and_write(
     // `power_down()`. HIBERNATION_SHUTDOWN is `kernel_power_off`: the thawed
     // devices get their shutdown callbacks (`device_shutdown`), never
     // their poweroff ones. HIBERNATION_PLATFORM's `hibernation_platform_enter`
-    // runs `dpm_suspend_start(PMSG_HIBERNATE)` first; a busy device rolls the
-    // hibernation back (`-EBUSY`), any other failure resumes the devices
-    // (`dpm_resume_end(PMSG_RESTORE)`) and falls through to the shutdown
-    // power-off, since the image on disk is valid.
+    // runs `dpm_suspend_start(PMSG_HIBERNATE)` + `dpm_suspend_end` first; on
+    // a failure it goes to `Resume_devices`, `dpm_resume_end(PMSG_RESTORE)`,
+    // which restores the devices that did power off (the failing one and
+    // those never reached stay as the thaw left them). `power_down` then
+    // rolls the hibernation back on `-EBUSY` (`goto exit`: `swsusp_unmark`,
+    // the image must not be restored later) and otherwise falls through to
+    // the shutdown power-off, since the image on disk is valid.
     if crate::system::hibernation_runs_poweroff(mode) {
         // hibernation_platform_enter: `hibernation_ops->begin` again.
         let _acpi =
             crate::acpi_device_pm::AcpiPmTransition::begin(crate::acpi_device_pm::ACPI_STATE_S4);
         let report = device_pm::poweroff_all_devices();
         if !report.ok() {
+            let _ = device_pm::restore_all_devices();
             if report
                 .outcomes
                 .iter()
                 .any(|o| o.result == Err(device_pm::DeviceSuspendError::Busy))
             {
                 secondary.restart();
-                recover_after_thaw();
+                // swsusp_unmark.
+                let _ = file.store().write_all(0, &[0u8; BLOCK as usize]);
+                let _ = file.store().flush();
                 return Err(HibernateError::Devices);
             }
-            let _ = device_pm::restore_all_devices();
             crate::system::hibernation_power_down(crate::system::HibernationMode::Shutdown)
         }
     }
