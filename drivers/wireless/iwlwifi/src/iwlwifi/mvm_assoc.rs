@@ -19,6 +19,12 @@ pub(super) const DEAUTHENTICATION: u8 = 0xc0;
 /// IEEE 802.11-2020 Table 9-49 reason 3, Linux `WLAN_REASON_DEAUTH_LEAVING`,
 /// the reason cfg80211/wpa_supplicant use for a local disconnect.
 pub(super) const DEAUTH_LEAVING: u16 = 3;
+/// Every (re)association try timed out; the peer is disabled again and the
+/// owner is back at `LinkActive` (userspace MLME retries, mvm_mlme.rs).
+pub(super) const ASSOC_TIMED_OUT: &str = "AP association response timed out";
+/// The AP refused the (re)association; as [`ASSOC_TIMED_OUT`], with the
+/// response retained in `Context::response`.
+pub(super) const ASSOC_REJECTED: &str = "AP association rejection";
 
 pub(super) struct Authenticated {
     pub status: AuthenticationStatus,
@@ -34,6 +40,15 @@ pub(super) struct Context {
     pub(super) sae: Option<alloc::boxed::Box<super::pmf::SaeAuthenticated>>,
     /// SAE PMK retained by a completed PMF association for its 4-way owner.
     pub(super) sae_pmk: Option<zeroize::Zeroizing<[u8; 32]>>,
+    /// The checked (Re)Association Response of the last exchange, for
+    /// userspace MLME (`cfg80211_rx_assoc_resp`).
+    pub(super) response: Option<Vec<u8>>,
+    /// The leave `station_close` sends instead of the CONNECT one
+    /// (Deauthentication, reason 3): userspace DEAUTHENTICATE/DISASSOCIATE
+    /// (subtype, reason), or `Some(None)` for a local state change.
+    pub(super) leave: Option<Option<(u8, u16)>>,
+    /// The next sequence number of userspace-MLME management frames.
+    pub(super) sequence: u16,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AssociationStatus {
@@ -252,6 +267,11 @@ impl Owner {
                 self.phase = Phase::Associated;
                 Ok(status)
             }
+            Err(e @ (ASSOC_REJECTED | ASSOC_TIMED_OUT)) => {
+                self.power.prepared.as_mut().unwrap().mlme.plan = None;
+                self.phase = Phase::LinkActive;
+                Err(e)
+            }
             Err(e) => {
                 self.hardware.fail();
                 self.phase = Phase::Failed;
@@ -284,7 +304,7 @@ impl Owner {
         }
         self.qualified_management_transmit(queue, frame, rate, policy)
             .await?;
-        let status = self.association_response(local, policy).await?;
+        let response = self.association_response(local, policy).await;
         // Re-disable before any associated MAC/link update. A late/failed
         // response can never promote this private packet producer to data TX.
         let reply = self
@@ -296,6 +316,17 @@ impl Owner {
         {
             return Err("association peer disable failed");
         }
+        // A refusal or a silent AP leaves the disabled peer on its active
+        // link (`ieee80211_destroy_assoc_data` decides what follows).
+        let status = match response {
+            Err(error @ (ASSOC_REJECTED | ASSOC_TIMED_OUT)) => {
+                if !self.hardware.idle_tx_binding(queue, 0, 15) {
+                    return Err("association queue not terminal");
+                }
+                return Err(error);
+            }
+            response => response?,
+        };
         self.check_link_power(&policy()?)?;
         let peer = self
             .power
@@ -402,7 +433,7 @@ impl Owner {
                 if mpdu.channel != active.channel
                     || mpdu.amsdu
                     || f.len() < 30
-                    || f[0] != 0x10
+                    || !matches!(f[0], 0x10 | 0x30)
                     || f[1] & 0xc7 != 0
                     || f[4..10] != local
                     || f[10..16] != active.bssid
@@ -422,10 +453,15 @@ impl Owner {
                     client.plan.response(&body[6..])?;
                 }
                 let plan = power.mlme.plan.as_mut().unwrap();
-                if let Some(aid) = plan
-                    .association_response(&response)
-                    .map_err(|_| "AP association rejection/invalid response")?
-                {
+                let accepted = match plan.association_response(&response) {
+                    Ok(accepted) => accepted,
+                    Err(narf_wireless::association::Error::Rejected(_)) => {
+                        power.mlme.response = Some(response);
+                        return Err(ASSOC_REJECTED);
+                    }
+                    Err(_) => return Err("AP association invalid response"),
+                };
+                if let Some(aid) = accepted {
                     let (supported_rates, basic_rates) = plan.legacy_rates();
                     self.power.phy.confirm(plan, &body[6..])?;
                     let protected_twt = self.hardware.protected_twt();
@@ -468,11 +504,12 @@ impl Owner {
                         erp_protection: active.channel <= 14 && erp.is_some_and(|erp| erp & 2 != 0),
                     };
                     power.mlme.prepared = Some(status);
+                    power.mlme.response = Some(response);
                     return Ok(status);
                 }
             }
             if deadline.expired() {
-                return Err("AP association response timed out");
+                return Err(ASSOC_TIMED_OUT);
             }
             activity.await;
         }
@@ -495,6 +532,17 @@ impl Owner {
     /// Returns whether the AP acknowledged the frame.
     pub(super) async fn deauthenticate_using(
         &mut self,
+        reason: u16,
+        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+    ) -> Result<bool, &'static str> {
+        self.leave_using(DEAUTHENTICATION, reason, policy).await
+    }
+    /// [`Self::deauthenticate_using`] with the subtype userspace asked for
+    /// (Deauthentication 0xc0 or Disassociation 0xa0,
+    /// `ieee80211_send_deauth_disassoc`).
+    pub(super) async fn leave_using(
+        &mut self,
+        subtype: u8,
         reason: u16,
         policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
     ) -> Result<bool, &'static str> {
@@ -527,7 +575,7 @@ impl Owner {
             .ok_or("MVM deauthentication data owner absent")?;
         data.port_open = false;
         let mut frame = super::super::frame_api::management(
-            DEAUTHENTICATION,
+            subtype,
             local,
             data.status.bssid,
             data.sequence,

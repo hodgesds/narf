@@ -382,6 +382,8 @@ mod ftm;
 mod ps_station;
 #[path = "mvm_station.rs"]
 mod station;
+#[path = "mvm_mlme.rs"]
+mod mlme;
 #[path = "mvm_stats.rs"]
 mod station_statistics;
 #[path = "mvm_wowlan.rs"]

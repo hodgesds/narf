@@ -836,7 +836,11 @@ impl super::Owner {
     }
     /// mlme.c ieee80211_mgd_assoc: a TKIP/WEP pairwise cipher associates
     /// without HT/VHT/HE ("disabling HT/VHT/HE due to WEP/TKIP use").
-    fn external_legacy(&self, security: SecurityMode, elements: &[u8]) -> bool {
+    pub(in crate::iwlwifi) fn external_legacy(
+        &self,
+        security: SecurityMode,
+        elements: &[u8],
+    ) -> bool {
         matches!(security, SecurityMode::External { .. })
             && self
                 .external_station_ciphers(security, elements)
@@ -849,6 +853,26 @@ impl super::Owner {
         channel: u8,
         elements: &[u8],
         mode: SecurityMode,
+    ) -> Result<(), &'static str> {
+        self.select_offer(bssid, ssid, channel, Some((mode, elements)))
+    }
+    /// The PHY offer of a userspace-MLME AUTHENTICATE (mvm_mlme.rs), before
+    /// userspace names its security: a TKIP/WEP ASSOCIATE after an HT
+    /// selection is refused there.
+    pub(in crate::iwlwifi) fn select_mlme_offer(
+        &mut self,
+        bssid: [u8; 6],
+        ssid: &[u8],
+        channel: u8,
+    ) -> Result<(), &'static str> {
+        self.select_offer(bssid, ssid, channel, None)
+    }
+    fn select_offer(
+        &mut self,
+        bssid: [u8; 6],
+        ssid: &[u8],
+        channel: u8,
+        security: Option<(SecurityMode, &[u8])>,
     ) -> Result<(), &'static str> {
         if self.phase != super::Phase::Configured {
             return Err("MVM offer requires configured owner");
@@ -874,8 +898,10 @@ impl super::Owner {
             && wmm.is_some()
             && channel != 14
             && self.supports_native_ht20()
-            && !self.external_legacy(mode, elements);
-        self.station_plan(&bss, ssid, mode, elements, selected)?;
+            && security.is_none_or(|(mode, elements)| !self.external_legacy(mode, elements));
+        if let Some((mode, elements)) = security {
+            self.station_plan(&bss, ssid, mode, elements, selected)?;
+        }
         let ba = selected
             && narf_wireless::association::phy::ApElements::parse(&bss.information_elements)
                 .is_ok_and(|p| p.ht_capability().is_some())

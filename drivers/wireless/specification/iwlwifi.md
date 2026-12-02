@@ -6144,8 +6144,8 @@ plus DISCONNECT. Carrier loss of a userspace-SME association is reported as
 a local deauthentication (wpa_supplicant ignores DISCONNECT with its own
 SME).
 
-**Not covered.** Gen2 (AX200/AX201) and the iwlwifi.ko module (the WIFI v2
-host has no MLME events) keep CONNECT only; MLO and 6 GHz over MLME; FT
+**Not covered.** Gen2 (AX200/AX201) is §3.180; the iwlwifi.ko module (the
+WIFI v2 host has no MLME events) keeps CONNECT only; MLO and 6 GHz over MLME; FT
 over the DS and SA Query (no station REGISTER_FRAME/FRAME); association
 comeback (status 30) is treated as a rejection; an AP Deauthentication
 received while authenticating ends the state without forwarding the frame,
@@ -7186,6 +7186,82 @@ frame; a value outside the TX ring restarts. Reset-required D3_END restarts
 (`drivers/wireless/iwlwifi/gen3/wowlan`).
 
 
+### 3.119 Peer measurement / FTM initiator (B17; AX200/AX201 API77 and AX210 API89, implementation, validation pending)
+
+Linux: cfg80211 pmsr.c (`nl80211_pmsr_start`, `pmsr_parse_peer`,
+`pmsr_parse_ftm`, `cfg80211_pmsr_report`, `cfg80211_pmsr_complete`,
+`cfg80211_release_pmsr`, `cfg80211_pmsr_wdev_down`), nl80211.c
+(`nl80211_send_pmsr_capa`, the PMSR policies, `nl80211_parse_random_mac`,
+`nl80211_parse_chandef`); mvm/mac80211.c (`iwl_mvm_pmsr_capa`,
+`iwl_mvm_start_pmsr`, `iwl_mvm_abort_pmsr`), mvm/ftm-initiator.c
+(`iwl_mvm_ftm_start` and its v7..v14 builders, `iwl_mvm_ftm_abort`,
+`iwl_mvm_ftm_range_resp`, `iwl_mvm_ftm_lc_notif`, `iwl_mvm_ftm_restart`,
+`iwl_mvm_ftm_get_host_time`), mvm/ops.c (`cmd_ver.range_resp`).
+
+`narf_wireless::pmsr` is the `cfg80211_pmsr_*` model; nl80211 parses
+NL80211_CMD_PEER_MEASUREMENT_START (131, `GENL_UNS_ADMIN_PERM`, wdev up)
+in pmsr.c's order and errnos: the peer count against `max_peers`, TIMEOUT
+(min 1), MAC/MAC_MASK only with `randomize_mac_addr`, per peer ADDR, the
+CHAN chandef (`cfg80211_chandef_valid`), REQ DATA with exactly one FTM
+nest, the advertised bandwidths/preambles, ASAP/non-ASAP, LCI/civic
+(-EOPNOTSUPP), TB/NTB (HE only, not both), the 15/3/31 defaults and
+limits, LMR feedback and BSS colour only for non-EDCA ranging. PD
+requests, RSTA ranging and the per-role peer limits have no modelled
+capability and are refused as on a wiphy without them. GET_WIPHY carries
+the NL80211_ATTR_PEER_MEASUREMENTS capability nest and lists the command.
+A started request is kept with the sender's port id; the ACK (with the
+cookie in the extended ACK) is deferred until the driver's `start_pmsr`
+returns, as cfg80211 returns `rdev_start_pmsr`'s result. RESULT (132) and
+COMPLETE (133) are unicast to that port (`genlmsg_unicast`; the netlink
+unicast and NETLINK_URELEASE support already existed, net spec unchanged).
+The socket's release, NETDEV_GOING_DOWN and unregistration abort the
+request at the driver (`abort_pmsr`) without a completion.
+
+The Gen2 netdev (AX200/AX201) and the Gen3 netdev on the mvm-driven AX210
+(API89) advertise `iwl_mvm_pmsr_capa` (5 peers, AP TSF, random MAC, ASAP
+and non-ASAP, LCI/civic, TB/NTB, 20_NOHT/20/40/80/160, legacy/HT/VHT/HE)
+with
+`IWL_UCODE_TLV_CAPA_FTM_CALIBRATED`, `IWL_UCODE_TLV_API_FTM_NEW_RANGE_REQ`,
+a known TOF_RANGE_REQ_CMD version (7, 8, 9/10, 11, 12, 13, 14/15; an
+absent version is Linux's v7) and range response 6..9. Bz/Sc are not
+advertised: Linux mld sets no `pmsr_capa`; neither is Gen2 under the
+signed TX qualification (§3.11 has no FTM emission program). Targets must
+be NVM-listed channels. A managed netdev measures while idle (Gen3 recovers
+the firmware as its scan path does; Gen2 in the Configured phase) or
+associated (Gen2 DataPrepared)
+(range BSSID, TSF MAC 0 and the AP station 0 for the BSS peer, PMF for
+non-EDCA ranging with MFP; other peers IWL_INVALID_STA where Linux leaves
+the field unwritten). TOF_RANGE_REQ_CMD (LOCATION_GROUP 0x8/0x0) follows
+the version's layout (TOF bandwidth enum for v7, format/bandwidth byte
+from v8, 160 MHz from v13, NDP parameters from v12, band/BSS colour/NTB
+timing from v13, the v14 entry order) and its status maps to -EBUSY/-EIO.
+TOF_RANGE_RESPONSE_NOTIF (0xff) of the exact advertised size, the request
+id and peer count are checked; each entry becomes a result (success,
+timeout, no-response, busy with its refusal period, unspecified), with the
+per-peer burst index, RSSI, RTT/variance/spread, the start TSF, the GP2
+timestamp converted to boottime, and LCI/civic Measurement Reports from
+TOF_LC_NOTIF (0xfc); the last report completes. Abort sends
+TOF_RANGE_ABORT_CMD (0x2; Gen2 as an owner operation, skipped when the
+control slot is busy). A stop, repair, recovery, suspend or terminal
+failure reports every peer failed and completes (`iwl_mvm_ftm_restart`).
+Gen2 runs start/abort as ordered owner operations and filters
+LOCATION_GROUP notifications before the idle clear / station receive;
+Gen3 filters them ahead of the station / AP consumers.
+Reports are flushed outside the native owner lock.
+
+Not covered: the FTM responder (§3.150), the pre-NEW_RANGE_REQ v5 layout,
+6 GHz targets on Gen2, a scan or join beside a running measurement (both
+generations refuse it with -EBUSY: their scan owners drain or reset the
+firmware's notifications),
+secure (PASN) ranging and RTT smoothing (debugfs/vendor only and compiled
+out in Linux), measurement on AP/P2P/IBSS/monitor roles of the netdev,
+host NO_IR admission of the off-channel FTM frames (the firmware schedules
+them under its MCC, as in Linux), MLO, and `iwlwifi.ko`. Tests
+(unexecuted): `wireless/pmsr` (start parse contract, capability and result
+nests, release/complete/wdev-down list), `drivers/wireless/iwlwifi/ftm`
+(TOF_RANGE_REQ_CMD layouts v7..v15, firmware gating and status, range
+response / LC notification reports, GP2 wrap).
+
 ### 3.160 Negotiated TID-to-link mapping (B27, Sc/Bz MLD; implementation, validation pending)
 
 **Linux source.** mac80211 `mlme.c` `ieee80211_req_neg_ttlm`,
@@ -7331,82 +7407,6 @@ is not covered either; the built-in driver has none. Tests: none new (the
 module callback is reached only through the module loader; the
 `modules/e2e` iwlwifi fixture does not suspend).
 
-### 3.119 Peer measurement / FTM initiator (B17; AX200/AX201 API77 and AX210 API89, implementation, validation pending)
-
-Linux: cfg80211 pmsr.c (`nl80211_pmsr_start`, `pmsr_parse_peer`,
-`pmsr_parse_ftm`, `cfg80211_pmsr_report`, `cfg80211_pmsr_complete`,
-`cfg80211_release_pmsr`, `cfg80211_pmsr_wdev_down`), nl80211.c
-(`nl80211_send_pmsr_capa`, the PMSR policies, `nl80211_parse_random_mac`,
-`nl80211_parse_chandef`); mvm/mac80211.c (`iwl_mvm_pmsr_capa`,
-`iwl_mvm_start_pmsr`, `iwl_mvm_abort_pmsr`), mvm/ftm-initiator.c
-(`iwl_mvm_ftm_start` and its v7..v14 builders, `iwl_mvm_ftm_abort`,
-`iwl_mvm_ftm_range_resp`, `iwl_mvm_ftm_lc_notif`, `iwl_mvm_ftm_restart`,
-`iwl_mvm_ftm_get_host_time`), mvm/ops.c (`cmd_ver.range_resp`).
-
-`narf_wireless::pmsr` is the `cfg80211_pmsr_*` model; nl80211 parses
-NL80211_CMD_PEER_MEASUREMENT_START (131, `GENL_UNS_ADMIN_PERM`, wdev up)
-in pmsr.c's order and errnos: the peer count against `max_peers`, TIMEOUT
-(min 1), MAC/MAC_MASK only with `randomize_mac_addr`, per peer ADDR, the
-CHAN chandef (`cfg80211_chandef_valid`), REQ DATA with exactly one FTM
-nest, the advertised bandwidths/preambles, ASAP/non-ASAP, LCI/civic
-(-EOPNOTSUPP), TB/NTB (HE only, not both), the 15/3/31 defaults and
-limits, LMR feedback and BSS colour only for non-EDCA ranging. PD
-requests, RSTA ranging and the per-role peer limits have no modelled
-capability and are refused as on a wiphy without them. GET_WIPHY carries
-the NL80211_ATTR_PEER_MEASUREMENTS capability nest and lists the command.
-A started request is kept with the sender's port id; the ACK (with the
-cookie in the extended ACK) is deferred until the driver's `start_pmsr`
-returns, as cfg80211 returns `rdev_start_pmsr`'s result. RESULT (132) and
-COMPLETE (133) are unicast to that port (`genlmsg_unicast`; the netlink
-unicast and NETLINK_URELEASE support already existed, net spec unchanged).
-The socket's release, NETDEV_GOING_DOWN and unregistration abort the
-request at the driver (`abort_pmsr`) without a completion.
-
-The Gen2 netdev (AX200/AX201) and the Gen3 netdev on the mvm-driven AX210
-(API89) advertise `iwl_mvm_pmsr_capa` (5 peers, AP TSF, random MAC, ASAP
-and non-ASAP, LCI/civic, TB/NTB, 20_NOHT/20/40/80/160, legacy/HT/VHT/HE)
-with
-`IWL_UCODE_TLV_CAPA_FTM_CALIBRATED`, `IWL_UCODE_TLV_API_FTM_NEW_RANGE_REQ`,
-a known TOF_RANGE_REQ_CMD version (7, 8, 9/10, 11, 12, 13, 14/15; an
-absent version is Linux's v7) and range response 6..9. Bz/Sc are not
-advertised: Linux mld sets no `pmsr_capa`; neither is Gen2 under the
-signed TX qualification (§3.11 has no FTM emission program). Targets must
-be NVM-listed channels. A managed netdev measures while idle (Gen3 recovers
-the firmware as its scan path does; Gen2 in the Configured phase) or
-associated (Gen2 DataPrepared)
-(range BSSID, TSF MAC 0 and the AP station 0 for the BSS peer, PMF for
-non-EDCA ranging with MFP; other peers IWL_INVALID_STA where Linux leaves
-the field unwritten). TOF_RANGE_REQ_CMD (LOCATION_GROUP 0x8/0x0) follows
-the version's layout (TOF bandwidth enum for v7, format/bandwidth byte
-from v8, 160 MHz from v13, NDP parameters from v12, band/BSS colour/NTB
-timing from v13, the v14 entry order) and its status maps to -EBUSY/-EIO.
-TOF_RANGE_RESPONSE_NOTIF (0xff) of the exact advertised size, the request
-id and peer count are checked; each entry becomes a result (success,
-timeout, no-response, busy with its refusal period, unspecified), with the
-per-peer burst index, RSSI, RTT/variance/spread, the start TSF, the GP2
-timestamp converted to boottime, and LCI/civic Measurement Reports from
-TOF_LC_NOTIF (0xfc); the last report completes. Abort sends
-TOF_RANGE_ABORT_CMD (0x2; Gen2 as an owner operation, skipped when the
-control slot is busy). A stop, repair, recovery, suspend or terminal
-failure reports every peer failed and completes (`iwl_mvm_ftm_restart`).
-Gen2 runs start/abort as ordered owner operations and filters
-LOCATION_GROUP notifications before the idle clear / station receive;
-Gen3 filters them ahead of the station / AP consumers.
-Reports are flushed outside the native owner lock.
-
-Not covered: the FTM responder (§3.150), the pre-NEW_RANGE_REQ v5 layout,
-6 GHz targets on Gen2, a scan or join beside a running measurement (both
-generations refuse it with -EBUSY: their scan owners drain or reset the
-firmware's notifications),
-secure (PASN) ranging and RTT smoothing (debugfs/vendor only and compiled
-out in Linux), measurement on AP/P2P/IBSS/monitor roles of the netdev,
-host NO_IR admission of the off-channel FTM frames (the firmware schedules
-them under its MCC, as in Linux), MLO, and `iwlwifi.ko`. Tests
-(unexecuted): `wireless/pmsr` (start parse contract, capability and result
-nests, release/complete/wdev-down list), `drivers/wireless/iwlwifi/ftm`
-(TOF_RANGE_REQ_CMD layouts v7..v15, firmware gating and status, range
-response / LC notification reports, GP2 wrap).
-
 ### 3.172 iwlwifi.ko WoWLAN (B29, part)
 
 **Linux.** `iwl_mvm_suspend` / `iwl_mld_suspend` with a WoWLAN
@@ -7450,6 +7450,73 @@ because a module cannot read the interface's IPv4/IPv6 addresses (built in:
 (neither is it built in). Tests (unexecuted): `wireless/module-wire`
 `smoke_module_wire_wowlan_records`; `wireless/module-host`
 `smoke_module_host_wowlan_follows_ext_flags`.
+
+### 3.180 Gen2 userspace MLME: AUTHENTICATE/ASSOCIATE/DEAUTHENTICATE/DISASSOCIATE (B7b)
+
+**Linux source.** mac80211 `mlme.c::{ieee80211_mgd_auth,ieee80211_prep_connection,ieee80211_auth,ieee80211_rx_mgmt_auth,ieee80211_mgd_assoc,ieee80211_do_assoc,ieee80211_mgd_deauth,ieee80211_mgd_disassoc,ieee80211_report_disconnect}`
+over mvm (`iwl_mvm_mac_sta_state` NOTEXIST→NONE at prep,
+`iwl_mvm_mac_mgd_prepare_tx`). Code: `mvm_mlme.rs` (owner exchanges),
+`mvm_mlme_device.rs` (state and the nl80211 calls), `mvm_station.rs`
+(`station_join` split into `station_prepare` and the rest), `mvm_assoc.rs`
+(a refused or unanswered association returns the disabled peer to
+`LinkActive`; Reassociation Response admitted; the leave subtype).
+
+**Advertised.** AX200/AX201 return true from `supports_userspace_mlme`
+where the external-supplicant key path exists (`supports_external_supplicant`).
+As for Gen3 (§3.83), nl80211 then advertises AUTHENTICATE/ASSOCIATE/
+DEAUTHENTICATE/DISASSOCIATE and `NL80211_FEATURE_SAE` and drops the
+PSK/SAE offload flags, so wpa_supplicant runs its own SME (SAE included);
+CONNECT keeps the in-driver PSK and SAE owners (`supports_sae_offload` is
+unchanged and CONNECT with SAE still uses the native SAE owner).
+
+**Authentication.** Open System, FT and SAE (`AuthFrame`, shared with
+Gen3). The first AUTHENTICATE for a BSS runs on the retained worker
+(`Operation::MlmeAuth`): the PHY offer is selected without a security
+check (`select_mlme_offer`), then `station_prepare` builds PHY context,
+AP station, management queue, link power and the active link, and the
+owner stays at `LinkActive`. Each AUTHENTICATE enables the peer (STA
+MODIFY v12 `disable_tx` off), sends the frame up to
+`IEEE80211_AUTH_MAX_TRIES` times on the management queue with the
+management rate and its own sequence counter, waits 2 s per try for an
+Authentication frame of the same algorithm, classifies it as
+`ieee80211_rx_mgmt_auth` does and disables the peer again. Denied or
+timed out releases the owner (`station_close` from `LinkActive`);
+Authenticated keeps it 5 s (`IEEE80211_AUTH_WAIT_ASSOC`), an SAE step 2 s,
+and never past 10 s from the prep. The pump releases an expired state. A
+current association is left first, locally, reported as a local
+deauthentication.
+
+**Association.** Only on the authenticated state of the same BSS and
+channel. A supplicant RSNE/WPA element or Privacy makes the
+external-supplicant association (`Credential::External`, §3.82); without
+them only an unprotected BSS associates. The shared plan is built with
+the supplicant's security and elements and returns its request without
+running an authentication of its own (`JoinPlan::authenticated_externally`);
+`prev_bssid` sends it as a Reassociation Request. WMM, sequence and SMPS
+handling are those of the CONNECT request. Up to
+`IEEE80211_ASSOC_MAX_TRIES` requests; a refusal returns the response frame
+and releases the owner; success runs the CONNECT tail (AID/LINK/MAC, data
+owner, `secure_external_using`, port, power save) and opens the port with
+the response frame returned. A TKIP/WEP ASSOCIATE after an HT/VHT/HE prep
+is refused (mac80211 would re-prep in legacy mode). Request errors found
+before any frame leave the authentication state unchanged.
+
+**Leaving.** DEAUTHENTICATE of the authenticating BSS sends a best-effort
+Deauthentication and releases the owner. For the current AP the close
+sends the requested subtype and reason (none for a local state change)
+instead of the CONNECT Deauthentication (reason 3), and reports
+DEAUTHENTICATE/DISASSOCIATE plus DISCONNECT. Carrier loss of a
+userspace-SME association is reported as a local deauthentication.
+
+**Not covered.** The module (`mvm_netdev`, no MLME events in the WIFI v2
+host) keeps CONNECT only; FT over the DS and SA Query (no station
+REGISTER_FRAME/FRAME); association comeback is a refusal; an AP
+Deauthentication received while authenticating is not forwarded; frames
+received between AUTHENTICATE calls are not kept (an AP SAE confirm sent
+before the station's is lost). Tests (unexecuted):
+`smoke_gen2_mlme_authentication_exchange`,
+`smoke_gen2_mlme_association_accept_and_refusal`,
+`smoke_gen2_mlme_worker_admission`.
 
 
 ## 4. References

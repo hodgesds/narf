@@ -187,6 +187,12 @@ enum Operation {
     /// `iwl_mvm_ftm_start` / `iwl_mvm_ftm_abort` (mvm_ftm_device.rs).
     Ftm(Box<narf_wireless::pmsr::Request>),
     FtmAbort([u8; 4]),
+    /// Userspace MLME (mvm_mlme_device.rs): one AUTHENTICATE, one
+    /// ASSOCIATE, and the release of the authentication state (with the
+    /// reason of a Deauthentication to send first).
+    MlmeAuth(Box<mlme::Auth>),
+    MlmeAssoc(Box<mlme::Assoc>),
+    MlmeRelease(Option<u16>),
 }
 struct Join {
     client_role: Option<narf_net::native_emission::Lifetime>,
@@ -198,7 +204,9 @@ struct Join {
 }
 enum Outcome {
     Scan(Vec<BssInfo>),
-    Joined([u8; 6]),
+    /// The port opens; a userspace ASSOCIATE carries its response frame.
+    Joined([u8; 6], Option<Vec<u8>>),
+    Mlme(mlme::Reply),
     Done,
     SharedMemory(super::mvm_boot::SharedMemory),
     Wowlan(super::mvm_boot::WowlanResumed),
@@ -268,6 +276,8 @@ pub(super) struct Device {
     rts_threshold: core::sync::atomic::AtomicU32,
     /// External-supplicant key/port/control-port requests (external_sme.rs).
     external: Box<super::external_sme::Requests>,
+    /// Userspace MLME state (mvm_mlme_device.rs).
+    mlme: Box<mlme::Host>,
     /// `bss_conf.cqm_rssi_thold/hyst` (SET_CQM), applied by maintenance.
     cqm: IrqSafeSpinLock<Option<(i32, u32)>>,
     /// The last resume's `ieee80211_report_wowlan_wakeup` report.
@@ -524,6 +534,7 @@ impl Device {
             scan_caps,
             rts_threshold: core::sync::atomic::AtomicU32::new(u32::MAX),
             external: Box::new(super::external_sme::Requests::new()),
+            mlme: mlme::Host::new(),
             cqm: IrqSafeSpinLock::new(None),
             wowlan_wakeup: IrqSafeSpinLock::new(None),
             ftm,
@@ -577,6 +588,7 @@ impl Device {
         }
     }
     fn down_locked(&self, terminal: bool) {
+        let bssid = self.connected_bssid();
         super::mei::disassociated(self.mac);
         self.external.end();
         self.retire_port_locked();
@@ -589,7 +601,7 @@ impl Device {
         let was_up = self.up.swap(false, Ordering::AcqRel);
         narf_net::iface::set_link_metadata(self.name(), false, None, None);
         if was_up && !matches!(self.current_iftype(), 3 | 9) {
-            narf_wireless::nl80211::notify_disconnect(self.name(), 1, false);
+            self.report_link_down(bssid);
         }
     }
     fn admit_port(&self, owner: &mut Owner, bssid: [u8; 6]) -> Result<(), &'static str> {
@@ -709,6 +721,7 @@ impl Device {
                 || (wowlan_suspending && phase != Phase::DataPrepared)
                 || (net_detecting && phase != Phase::Configured)
                 || (wowlan_resuming && !matches!(phase, Phase::DataPrepared | Phase::Scanning))
+                || mlme::admits(&operation, phase) == Some(false)
             {
                 return Err("MVM control busy");
             }
@@ -734,15 +747,22 @@ impl Device {
         // radiate nothing.
         let reading_geometry =
             matches!(operation, Operation::QuerySharedMemory | Operation::Thermal);
+        // Like a close: its one optional frame is qualified by the owner.
+        let releasing = matches!(operation, Operation::MlmeRelease(_));
         let port_commit = matches!(operation, Operation::Join(_) | Operation::Maintain);
         let channels = match &operation {
             Operation::Scan(channels, _, _) => channels.clone(),
             Operation::StartScheduled(start) => start.channels.clone(),
             Operation::NetDetectSuspend(detect) => detect.channels.clone(),
             Operation::Join(request) => alloc::vec![request.channel],
+            Operation::MlmeAuth(auth) => alloc::vec![auth.channel],
+            Operation::MlmeAssoc(assoc) => alloc::vec![assoc.channel],
             _ => Vec::new(),
         };
-        let transmit_policy = matches!(operation, Operation::Join(_));
+        let transmit_policy = matches!(
+            operation,
+            Operation::Join(_) | Operation::MlmeAuth(_) | Operation::MlmeAssoc(_)
+        );
         let qualification = if matches!(operation, Operation::Maintain | Operation::Transmit) {
             self.fence.lock().clone()
         } else {
@@ -775,6 +795,7 @@ impl Device {
                             || wowlan_resuming
                             || reading_geometry
                             || stopping_schedule
+                            || releasing
                         {
                             return Ok(future.as_mut().poll(cx));
                         }
@@ -818,14 +839,16 @@ impl Device {
             }
             let result = match result {
                 Ok(_) if !closing && device.stopping.load(Ordering::Acquire) => Ok(Outcome::Done),
-                Ok(Outcome::Joined(bssid)) => device.admit_port(owner, bssid).map(|()| {
+                Ok(Outcome::Joined(bssid, frame)) => device.admit_port(owner, bssid).map(|()| {
                     // iwl_mvm_mei_host_associated once the port is open.
                     if let (Some((pairwise, akm)), Some(data)) =
                         (owner.mei_suites(), owner.prepared_legacy_data())
                     {
                         super::mei::joined(device.mac, bssid, data.channel, pairwise, akm);
                     }
-                    Outcome::Done
+                    frame.map_or(Outcome::Done, |frame| {
+                        Outcome::Mlme(mlme::Reply::Associated(frame))
+                    })
                 }),
                 Ok(Outcome::Wowlan(mut resumed)) => {
                     // iwl_mvm_d3_disconnect_iter: only a kept connection
@@ -1164,7 +1187,7 @@ impl Device {
                     )
                 })
                 .await?;
-                Ok(Outcome::Joined(request.bssid))
+                Ok(Outcome::Joined(request.bssid, None))
             }
             Operation::Thermal => {
                 crate::future_heap::build(|| owner.service_thermal()).await?;
@@ -1176,6 +1199,12 @@ impl Device {
             Operation::FtmAbort(command) => {
                 owner.ftm_range_abort(command).await;
                 Ok(Outcome::Done)
+            }
+            operation @ (Operation::MlmeAuth(_)
+            | Operation::MlmeAssoc(_)
+            | Operation::MlmeRelease(_)) => {
+                let scan_time = *scan_time;
+                crate::future_heap::build(|| self.execute_mlme(owner, scan_time, operation)).await
             }
             Operation::Maintain => {
                 crate::future_heap::build(|| {
@@ -1266,6 +1295,10 @@ impl Device {
                             break;
                         }
                     }
+                }
+                // A userspace DEAUTHENTICATE/DISASSOCIATE names its frame.
+                if let Some(leave) = self.mlme.take_leave() {
+                    owner.set_mlme_leave(leave);
                 }
                 owner.station_close(|| (self.environment.policy)()).await?;
                 Ok(Outcome::Done)
@@ -1378,6 +1411,9 @@ impl Device {
         }
         if self.stopping.load(Ordering::Acquire) {
             let _ = self.begin(Operation::Close);
+            return Vec::new();
+        }
+        if self.mlme_step() {
             return Vec::new();
         }
         let Some(mut state) = self.state.try_lock() else {
@@ -1948,6 +1984,37 @@ impl WirelessNetIface for Device {
     }
     fn supports_external_supplicant(&self) -> bool {
         self.wpa2
+    }
+    /// mac80211 drives the station MLME (mlme.c) for wpa_supplicant's SME
+    /// (mvm_mlme_device.rs); CONNECT keeps the in-driver PSK/SAE owners.
+    fn supports_userspace_mlme(&self) -> bool {
+        self.mlme_capable()
+    }
+    async fn mlme_authenticate(
+        &self,
+        req: narf_wireless::MlmeAuthRequest,
+    ) -> Result<Vec<u8>, WirelessError> {
+        self.mlme_auth(req).await
+    }
+    async fn mlme_associate(
+        &self,
+        req: narf_wireless::MlmeAssocRequest,
+    ) -> Result<Vec<u8>, WirelessError> {
+        self.mlme_assoc(req).await
+    }
+    async fn mlme_deauthenticate(
+        &self,
+        peer: [u8; 6],
+        reason: u16,
+    ) -> Result<Vec<u8>, WirelessError> {
+        self.mlme_leave(peer, reason, 0xc0, true).await
+    }
+    async fn mlme_disassociate(
+        &self,
+        peer: [u8; 6],
+        reason: u16,
+    ) -> Result<Vec<u8>, WirelessError> {
+        self.mlme_leave(peer, reason, 0xa0, true).await
     }
     fn add_key(&self, key: narf_wireless::KeyParams) -> Result<(), i32> {
         if self.current_iftype() != 2 || !self.wpa2 {
@@ -2671,6 +2738,8 @@ mod tests;
 
 #[path = "mvm_d3_device.rs"]
 mod d3_device;
+#[path = "mvm_mlme_device.rs"]
+mod mlme;
 #[path = "mvm_scheduled_device.rs"]
 mod scheduled;
 
