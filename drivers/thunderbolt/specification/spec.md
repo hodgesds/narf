@@ -354,13 +354,16 @@ no host-router reset and is never written. Only natively managed
 controllers are reset. Next, every ring interrupt is masked and its
 latched status is cleared (`nhi_disable_interrupts`: write-1-to-clear at
 `REG_RING_INT_CLEAR` on non-Intel NHIs such as AMD, a status read on
-Intel). Then come ring-zero MSI-X, memory space plus bus mastering
-(`pci_set_master`, `nhi.c:1389`), and only then the rings
+Intel). Then come ring-zero MSI-X — with the PCI INTx Disable bit set
+while MSI-X is on, as Linux `pci_intx_for_msi` does (`msi.c:745`) —
+memory space plus bus mastering (`pci_set_master`, `nhi.c:1389`), and
+only then the rings
 (`tb_ctl_start`): no ring runs before the function may master the bus. A
 ring start that fails revokes bus mastering. If revocation also fails,
 the DMA memory stays owned (quarantined). Teardown follows Linux remove:
-stop the rings, mask and clear the interrupts again, then revoke bus
-mastering.
+stop the rings (which turns MSI-X off), mask and clear the interrupts
+again, give INTx back if MSI-X was on (`pci_msix_shutdown`), then revoke
+bus mastering.
 
 ## 6. Dependencies and references
 

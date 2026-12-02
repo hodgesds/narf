@@ -127,6 +127,7 @@ pub(crate) fn start() -> narf_init::InitResult {
                 bar: nhi.bar0,
             })
             .await;
+            let msix = matches!(started, Ok(Started { irq: Ok(()), .. }));
             match started {
                 Ok(started) => {
                     match started.reset {
@@ -181,12 +182,15 @@ pub(crate) fn start() -> narf_init::InitResult {
             // Stop interrupt generation even if subsequent capability-checked
             // PCI bus-master revocation fails and DMA must stay quarantined;
             // revoke bus mastering before dropping DMA memory on every exit.
-            let disabled = shut_down(&mut Controller {
-                ring: &mut ctl.ring,
-                device: &device,
-                cap: &cap,
-                bar: nhi.bar0,
-            });
+            let disabled = shut_down(
+                &mut Controller {
+                    ring: &mut ctl.ring,
+                    device: &device,
+                    cap: &cap,
+                    bar: nhi.bar0,
+                },
+                msix,
+            );
             if !disabled {
                 core::mem::forget(ctl);
             }
@@ -213,6 +217,9 @@ pub(crate) trait Hardware {
     fn disable_interrupts(&mut self) -> Result<(), Error>;
     /// MSI-X for ring zero. Not fatal: the CM polls without it.
     fn install_irq(&mut self) -> Result<(), Error>;
+    /// The PCI Command INTx Disable bit, cleared (`enabled`) or set —
+    /// Linux `pci_intx_for_msi`.
+    fn set_intx(&mut self, enabled: bool) -> Result<(), Error>;
     /// Memory space + bus master (`pci_set_master`).
     fn enable_bus_master(&mut self) -> Result<(), Error>;
     /// Start ring zero (TX + RX), posting the RX descriptors.
@@ -267,6 +274,12 @@ pub(crate) async fn bring_up(hw: &mut impl Hardware) -> Result<Started, StartErr
         return Err(StartError::Interrupts(e));
     }
     let irq = hw.install_irq();
+    if irq.is_ok() {
+        // Linux `msix_capability_init` disables INTx once the MSI-X
+        // vectors are set up (drivers/pci/msi/msi.c:745). Its result
+        // is not checked there either (`pci_intx` returns nothing).
+        let _ = hw.set_intx(false);
+    }
     if let Err(e) = hw.enable_bus_master() {
         return Err(StartError::BusMaster(e));
     }
@@ -280,15 +293,20 @@ pub(crate) async fn bring_up(hw: &mut impl Hardware) -> Result<Started, StartErr
 }
 
 /// Release a controller whose CM has exited, in Linux's remove order:
-/// stop the control rings (`tb_ctl_stop`), mask and clear the ring
-/// interrupts (`nhi_shutdown` -> `nhi_disable_interrupts`), then revoke
-/// bus mastering. Returns whether bus mastering was revoked; when it was
-/// not, the caller must keep the DMA memory owned.
-pub(crate) fn shut_down(hw: &mut impl Hardware) -> bool {
+/// stop the control rings (`tb_ctl_stop`; NARF's ring stop also turns
+/// MSI-X off), mask and clear the ring interrupts (`nhi_shutdown` ->
+/// `nhi_disable_interrupts`), give INTx back once MSI-X is off when
+/// bring-up took it (`pci_msix_shutdown`, drivers/pci/msi/msi.c:905-906),
+/// then revoke bus mastering. Returns whether bus mastering was revoked;
+/// when it was not, the caller must keep the DMA memory owned.
+pub(crate) fn shut_down(hw: &mut impl Hardware, msix: bool) -> bool {
     // Interrupt generation stops even when the capability-checked steps
     // that follow fail.
     let _ = hw.stop_rings();
     let _ = hw.disable_interrupts();
+    if msix {
+        let _ = hw.set_intx(true);
+    }
     hw.disable_bus_master().is_ok()
 }
 
@@ -321,6 +339,15 @@ impl Hardware for Controller<'_> {
         let (ring, device, cap) = (&mut *self.ring, self.device, self.cap);
         cap.invoke(IoOp(|| ring.install_irq(device, cap)))
             .unwrap_or(Err(Error::Failed))
+    }
+    fn set_intx(&mut self, enabled: bool) -> Result<(), Error> {
+        let disable = narf_bus::pci::cmd::INTX_DISABLE;
+        if enabled {
+            narf_bus::pci::clear_command(self.cap, self.device, disable).map(|_| ())
+        } else {
+            narf_bus::pci::set_command(self.cap, self.device, disable).map(|_| ())
+        }
+        .map_err(|_| Error::Failed)
     }
     fn enable_bus_master(&mut self) -> Result<(), Error> {
         narf_bus::pci::set_command(
@@ -381,6 +408,9 @@ mod tests {
         fn install_irq(&mut self) -> Result<(), Error> {
             self.step("irq")
         }
+        fn set_intx(&mut self, enabled: bool) -> Result<(), Error> {
+            self.step(if enabled { "intx-on" } else { "intx-off" })
+        }
         fn enable_bus_master(&mut self) -> Result<(), Error> {
             self.step("bus-master")
         }
@@ -405,7 +435,17 @@ mod tests {
     /// bus master, and only then the rings.
     fn usb4_bring_up_masters_bus_before_rings() -> TestResult {
         let (result, log) = run(&[]);
-        if log != ["stop", "reset", "ints-off", "irq", "bus-master", "start"] {
+        if log
+            != [
+                "stop",
+                "reset",
+                "ints-off",
+                "irq",
+                "intx-off",
+                "bus-master",
+                "start",
+            ]
+        {
             return TestResult::Fail("bring-up order differs from Linux nhi_probe");
         }
         if result
@@ -416,12 +456,13 @@ mod tests {
         {
             return TestResult::Fail("clean bring-up not reported as started");
         }
-        // MSI-X is optional: the CM falls back to timed polling.
+        // MSI-X is optional: the CM falls back to timed polling, and
+        // INTx is only taken when MSI-X is set up (msi.c:745).
         let (result, log) = run(&["irq"]);
         if !matches!(result, Ok(Started { irq: Err(_), .. }))
             || log != ["stop", "reset", "ints-off", "irq", "bus-master", "start"]
         {
-            return TestResult::Fail("missing MSI-X stopped the bring-up");
+            return TestResult::Fail("missing MSI-X stopped the bring-up or touched INTx");
         }
         TestResult::Pass
     }
@@ -470,19 +511,26 @@ mod tests {
     );
 
     /// Teardown in Linux's remove order (`tb_ctl_stop`, then
-    /// `nhi_shutdown` -> `nhi_disable_interrupts`, then bus mastering
-    /// off). Interrupts are masked even when bus mastering cannot be
+    /// `nhi_shutdown` -> `nhi_disable_interrupts`, INTx given back by
+    /// `pci_msix_shutdown` when MSI-X was on (msi.c:905-906), then bus
+    /// mastering off). Interrupts are masked even when bus mastering cannot be
     /// revoked, and that failure is reported so the DMA stays owned.
     fn usb4_shut_down_masks_interrupts_then_revokes_bus_master() -> TestResult {
         let mut hw = Recorder::default();
-        if !shut_down(&mut hw) || hw.log != ["stop", "ints-off", "bus-master-off"] {
+        if !shut_down(&mut hw, true) || hw.log != ["stop", "ints-off", "intx-on", "bus-master-off"]
+        {
             return TestResult::Fail("teardown order differs from Linux remove");
+        }
+        // A polled controller never had INTx taken: not touched.
+        let mut hw = Recorder::default();
+        if !shut_down(&mut hw, false) || hw.log != ["stop", "ints-off", "bus-master-off"] {
+            return TestResult::Fail("polled teardown touched INTx");
         }
         let mut hw = Recorder {
             log: Vec::new(),
             fail: alloc::vec!["stop", "bus-master-off"],
         };
-        if shut_down(&mut hw) || hw.log != ["stop", "ints-off", "bus-master-off"] {
+        if shut_down(&mut hw, true) || hw.log != ["stop", "ints-off", "intx-on", "bus-master-off"] {
             return TestResult::Fail("failed revocation not reported, or interrupts left on");
         }
         TestResult::Pass
