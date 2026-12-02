@@ -977,6 +977,27 @@ pub trait WirelessNetIface: Interface {
     fn mgmt_tx_cancel_wait(&self, _cookie: u64) -> Result<(), i32> {
         Err(EOPNOTSUPP)
     }
+
+    /// `wiphy->hw_timestamp_max_peers` (NL80211_ATTR_MAX_HW_TIMESTAMP_PEERS):
+    /// the peers whose Timing Measurement / FTM frames can be timestamped
+    /// at once, `nl80211::ALL_HW_TIMESTAMP_PEERS` for every peer, 0 for none.
+    fn hw_timestamp_max_peers(&self) -> u16 {
+        0
+    }
+
+    /// `rdev_set_hw_timestamp` (NL80211_CMD_SET_HW_TIMESTAMP): enable or
+    /// disable hardware timestamps for `peer` (None: every peer); the
+    /// result is the request's errno.
+    async fn set_hw_timestamp(&self, _peer: Option<[u8; 6]>, _enable: bool) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
+
+    /// The hardware TX and ACK RX times (ns) of the FRAME sent under
+    /// `cookie`, for its FRAME_TX_STATUS (`cfg80211_mgmt_tx_status_ext`'s
+    /// `tx_tstamp` / `ack_tstamp`). Taken once, after the native TX.
+    fn take_mgmt_tx_timestamps(&self, _cookie: u64) -> Option<(u64, u64)> {
+        None
+    }
     /// Native AP userspace-SME counterpart. This uses the same synchronous
     /// control reservation and exact source/interface guard as AP lifecycle
     /// operations; completion must report actual native peer ACK status.

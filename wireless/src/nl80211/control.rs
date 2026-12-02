@@ -39,6 +39,9 @@ mod mlo;
 #[path = "mgmt_rx.rs"]
 pub(super) mod mgmt_rx;
 
+#[path = "hw_timestamp.rs"]
+pub(super) mod hw_timestamp;
+
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "control_tests.rs"]
 mod tests;
@@ -1490,6 +1493,9 @@ fn route(
     }
     if command == FRAME_WAIT_CANCEL && !dump {
         return mgmt_rx::cancel_wait(bytes, context);
+    }
+    if command == hw_timestamp::SET_HW_TIMESTAMP && !dump {
+        return hw_timestamp::handle(bytes, context, deferred);
     }
     if matches!(
         command,

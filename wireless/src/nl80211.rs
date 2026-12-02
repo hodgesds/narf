@@ -6,6 +6,7 @@ pub(crate) use control::{module_scheduled_results, scheduled_results};
 
 #[cfg(any(test, feature = "kernel-test"))]
 pub use control::connect_for_test;
+pub use control::hw_timestamp::ALL_PEERS as ALL_HW_TIMESTAMP_PEERS;
 pub use control::ibss::{notify_ibss_joined, notify_station};
 pub use control::mgmt_rx::{rx_mgmt, RxMgmt};
 pub use control::notify_assoc_comeback;
@@ -1265,6 +1266,17 @@ fn wiphy_attrs(
     if iface.is_some_and(|iface| iface.supports_mlo()) {
         push_attr(&mut attrs, NL80211_ATTR_MLO_SUPPORT, &[]);
     }
+    // wiphy->hw_timestamp_max_peers.
+    if let Some(peers) = iface
+        .map(|iface| iface.hw_timestamp_max_peers())
+        .filter(|peers| *peers != 0)
+    {
+        push_attr(
+            &mut attrs,
+            control::hw_timestamp::ATTR_MAX_HW_TIMESTAMP_PEERS,
+            &peers.to_ne_bytes(),
+        );
+    }
     if iface.is_some_and(|iface| iface.supports_ap_uapsd()) {
         push_attr(&mut attrs, NL80211_ATTR_SUPPORT_AP_UAPSD, &[]);
     }
@@ -1996,6 +2008,7 @@ pub(crate) const OPERATIONS: &[GenlOperation] = &[
     op(58, DO, UNS),    // REGISTER_FRAME
     op(59, DO, UNS),    // FRAME
     op(67, DO, UNS),    // FRAME_WAIT_CANCEL
+    op(153, DO, UNS),   // SET_HW_TIMESTAMP
     op(127, DO, ADMIN), // EXTERNAL_AUTH
     // Access-Point mode commands.
     op(14, DO, UNS),  // SET_BEACON

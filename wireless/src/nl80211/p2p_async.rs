@@ -307,6 +307,8 @@ pub(super) fn defer(
                             .mgmt_tx_radio_async(&call, cookie, request)
                             .await
                             .map_err(errno)?;
+                        // cfg80211_mgmt_tx_status_ext's tx_tstamp/ack_tstamp.
+                        let stamps = iface.take_mgmt_tx_timestamps(cookie);
                         call.check_for(iface.as_ref()).map_err(errno)?;
                         let wiphy = crate::registry::wiphy_index(iface.wiphy_id()).ok_or(ENODEV)?;
                         let mut attrs = Vec::new();
@@ -324,6 +326,22 @@ pub(super) fn defer(
                         push_attr(&mut attrs, 88, &cookie.to_ne_bytes());
                         if acked {
                             push_attr(&mut attrs, 92, &[]);
+                        }
+                        if let Some((tx, ack)) = stamps {
+                            if tx != 0 {
+                                push_attr(
+                                    &mut attrs,
+                                    super::mgmt_rx::ATTR_TX_HW_TIMESTAMP,
+                                    &tx.to_ne_bytes(),
+                                );
+                            }
+                            if ack != 0 {
+                                push_attr(
+                                    &mut attrs,
+                                    super::mgmt_rx::ATTR_RX_HW_TIMESTAMP,
+                                    &ack.to_ne_bytes(),
+                                );
+                            }
                         }
                         // Native ACK and packet retirement are already complete.
                         // Status is MLME multicast using the original netdev

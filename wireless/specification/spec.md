@@ -1497,6 +1497,18 @@ before the native path (a non-Public Action frame only to the connected AP,
 (67) reaches `mgmt_tx_cancel_wait(cookie)` on an up interface when
 `supports_mgmt_tx_cancel_wait()`, which also lists it in GET_WIPHY.
 
+**Hardware timestamps (`nl80211/hw_timestamp.rs`).** `hw_timestamp_max_peers()`
+is `wiphy->hw_timestamp_max_peers` (GET_WIPHY NL80211_ATTR_MAX_HW_TIMESTAMP_PEERS
+when nonzero; `nl80211::ALL_HW_TIMESTAMP_PEERS` = 0xffff). NL80211_CMD_SET_HW_TIMESTAMP
+(153, `GENL_UNS_ADMIN_PERM`, up netdev) follows `nl80211_set_hw_timestamp`:
+-EOPNOTSUPP without peers, or without NL80211_ATTR_MAC unless every peer is
+supported; NL80211_ATTR_HW_TIMESTAMP_ENABLED selects enable. The ACK waits for
+the driver's `set_hw_timestamp(peer, enable)` (deferred). A received Timing
+Measurement / FTM frame carries its RX and ACK TX times in `RxMgmt`
+(NL80211_ATTR_RX_HW_TIMESTAMP / TX_HW_TIMESTAMP); a native FRAME's
+FRAME_TX_STATUS adds TX_HW_TIMESTAMP (frame TX) and RX_HW_TIMESTAMP (ACK RX)
+from `take_mgmt_tx_timestamps(cookie)` (`cfg80211_mgmt_tx_status_ext`).
+
 ### 3.1.1 Physical wiphys and virtual interfaces
 
 `WirelessNetIface::wiphy_id() -> u64` identifies the physical radio, not a
