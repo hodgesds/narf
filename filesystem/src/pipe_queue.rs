@@ -1,5 +1,6 @@
 //! Sleepable ownership for payload work; lockless snapshots for poll/close.
 use crate::pipe_buffer::PipeBufs;
+use crate::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT};
 use core::{
     ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -7,6 +8,110 @@ use core::{
 use narf_lib::mutex::{Mutex, MutexGuard};
 
 const FULL: u64 = 1 << 63;
+
+/// What one completed pipe transfer changed, sampled under the payload mutex.
+///
+/// These are the locals Linux `anon_pipe_read`/`anon_pipe_write` keep
+/// (fs/pipe.c): a write wakes readers only when the ring `was_empty`; a read
+/// wakes writers only when it freed a slot of a full ring (`wake_writer |=
+/// pipe_full(...)` before each retired buffer); once poll/select/epoll has
+/// registered (`poll_usage`) every transfer notifies. A task that slept during
+/// this call passes the baton to the next exclusive waiter on its own side
+/// when work remains (`wake_next_reader` / `wake_next_writer`). `level` marks a
+/// transfer that moved the opposite readiness bit down (a write that filled
+/// the ring, a read that drained it): the durable readiness cell must publish
+/// that level, but Linux wakes nobody for it.
+///
+/// No wake carries a preemption request: Linux issues the same `WF_SYNC`
+/// `wake_up_interruptible_sync_poll` for every transfer size, and with
+/// `NEXT_BUDDY` off (kernel/sched/features.h) a sync wake never asks the
+/// scheduler to preempt the waker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    /// `POLL_IN` for bytes added, `POLL_OUT` for room freed, 0 for a pure
+    /// level reconciliation.
+    pub event: u32,
+    /// Linux's wake condition for the opposite side.
+    pub wake_peer: bool,
+    /// The opposite readiness bit fell: publish without waking.
+    pub level: bool,
+    /// Wake the next exclusive waiter on the caller's own side.
+    pub relay: bool,
+}
+
+impl Transfer {
+    /// Reconcile the durable level only (first activation of the cell).
+    pub const LEVEL: Self = Self {
+        event: 0,
+        wake_peer: false,
+        level: true,
+        relay: false,
+    };
+
+    /// `F_SETPIPE_SZ`: `pipe_resize_ring` ends with
+    /// `wake_up_interruptible(&pipe->wr_wait)`, and a shrink can make the
+    /// ring full.
+    pub const RESIZED: Self = Self {
+        event: POLL_OUT,
+        wake_peer: true,
+        level: true,
+        relay: false,
+    };
+
+    /// Bytes were added. `slept`: this caller blocked during the call, or
+    /// cannot tell (a re-executed syscall); passing `true` only permits a
+    /// relay to a writer that can make progress.
+    pub fn write(was_empty: bool, now_full: bool, slept: bool) -> Self {
+        Self {
+            event: POLL_IN,
+            wake_peer: was_empty,
+            level: now_full,
+            relay: slept && !now_full,
+        }
+    }
+
+    /// Bytes were consumed. `freed_room`: the ring was full and is no longer.
+    pub fn read(freed_room: bool, now_empty: bool, slept: bool) -> Self {
+        Self {
+            event: POLL_OUT,
+            wake_peer: freed_room,
+            level: now_empty,
+            relay: slept && !now_empty,
+        }
+    }
+
+    /// Linux makes no wake call at all for such a transfer.
+    pub fn is_silent(&self, poll_usage: bool) -> bool {
+        !(self.wake_peer || self.level || self.relay || poll_usage)
+    }
+}
+
+/// Publish `transfer` into a pipe's durable readiness cell whose current
+/// level is `add` (bits to set) / `clear` (bits to clear). Callers hold their
+/// publication lock so a delayed older transfer cannot overwrite a newer level.
+pub fn publish(
+    cell: &narf_lib::readiness::Readiness,
+    add: u32,
+    clear: u32,
+    transfer: Transfer,
+    poll_usage: bool,
+) {
+    // A wake event is an explicit wait-queue wakeup: it reaches ordinary
+    // observers and one exclusive blocker even when the level did not rise.
+    let notify = if transfer.wake_peer || poll_usage {
+        (transfer.event | POLL_HUP | POLL_ERR) & add
+    } else {
+        0
+    };
+    let continuation = if transfer.relay && transfer.event != 0 {
+        (POLL_IN | POLL_OUT) & !transfer.event
+    } else {
+        0
+    };
+    let _ = cell.set_event_with_continuation(add, clear, notify, continuation, |_, waker| {
+        waker.wake_by_ref()
+    });
+}
 
 #[derive(Debug)]
 pub struct Queue {

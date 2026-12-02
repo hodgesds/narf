@@ -890,6 +890,79 @@ fn smoke_filesystem_fifo_pipe_buf_atomic_and_poll() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_filesystem_fifo_pipe_buf_atomic_and_poll);
 
+/// A named FIFO shares `pipe_inode_info` wake rules with anonymous pipes: a
+/// blocked reader is woken by the empty→non-empty write, a same-level write
+/// makes no wake call, a blocking wait does not set `poll_usage`, and a poll
+/// observer (which does) sees every write.
+fn smoke_filesystem_fifo_wakes_follow_pipe_rules() -> TestResult {
+    use crate::fifo::FifoNode;
+    use crate::{FileOps, POLL_HUP, POLL_IN};
+    use alloc::sync::Arc;
+    use alloc::task::Wake;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::task::{Poll, Waker};
+
+    struct CountWake(AtomicU32);
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let node = FifoNode::new(0x7000, 0o666);
+    let shared = node.fifo_shared().expect("shared");
+    let writer = crate::fifo::FifoHandle::open(shared.clone(), 0x7000, 0o666, 0, 0, false, true);
+    let reader = crate::fifo::FifoHandle::open(shared.clone(), 0x7000, 0o666, 0, 0, true, false);
+    let blocked = Arc::new(CountWake(AtomicU32::new(0)));
+    let blocked_waker = Waker::from(blocked.clone());
+    if reader.arm_readiness_exclusive(0x92_0001, POLL_IN | POLL_HUP, &blocked_waker)
+        != Some(Poll::Pending)
+    {
+        return TestResult::Fail("empty FIFO did not park a blocking reader");
+    }
+    let cell = reader.readiness().expect("FIFO readiness cell");
+    let result = 'checks: {
+        if !matches!(fifo_poll_once(writer.write(0, &[1; 64])), Some(Ok(64)))
+            || blocked.0.load(Ordering::Relaxed) != 1
+        {
+            break 'checks TestResult::Fail(
+                "a write to an empty FIFO did not wake the reader once",
+            );
+        }
+        let seq = cell.seq();
+        if !matches!(fifo_poll_once(writer.write(0, &[2; 64])), Some(Ok(64)))
+            || blocked.0.load(Ordering::Relaxed) != 1
+            || cell.seq() != seq
+        {
+            break 'checks TestResult::Fail("a write to a non-empty FIFO issued a wakeup");
+        }
+        let observer = Arc::new(CountWake(AtomicU32::new(0)));
+        let observer_waker = Waker::from(observer.clone());
+        if reader
+            .arm_readiness_persistent(0x92_0002, POLL_IN, &observer_waker)
+            .is_none()
+        {
+            break 'checks TestResult::Fail("FIFO refused an epoll registration");
+        }
+        if !matches!(fifo_poll_once(writer.write(0, &[3; 64])), Some(Ok(64)))
+            || observer.0.load(Ordering::Relaxed) != 1
+        {
+            break 'checks TestResult::Fail("epoll missed a same-level FIFO write");
+        }
+        TestResult::Pass
+    };
+    reader.disarm_readiness(0x92_0001);
+    reader.disarm_readiness(0x92_0002);
+    result
+}
+kernel_test_in!(
+    "filesystem/fifo",
+    smoke_filesystem_fifo_wakes_follow_pipe_rules
+);
+
 /// A write with NO readers left is a broken pipe (`FsError::BrokenPipe`), which
 /// the syscall layer turns into SIGPIPE + -EPIPE.
 fn smoke_filesystem_fifo_broken_pipe_no_readers() -> TestResult {

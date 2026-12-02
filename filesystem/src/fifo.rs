@@ -86,6 +86,10 @@ pub struct FifoShared {
     /// sequence, so an open+close that completes before it runs is durable.
     reader_presence: narf_lib::readiness::Readiness,
     writer_presence: narf_lib::readiness::Readiness,
+    /// Linux `pipe_inode_info::poll_usage`, shared with anonymous pipes: set
+    /// once poll/select/epoll registers on this FIFO, after which every
+    /// transfer notifies observers even at the same level.
+    poll_usage: AtomicBool,
 }
 
 impl FifoShared {
@@ -94,10 +98,18 @@ impl FifoShared {
         &self.queue
     }
 
-    /// Publish a completed transfer after releasing the payload mutex.
-    pub fn notify_transfer(&self, event: u32, transferred: usize) {
+    /// Publish a completed transfer after releasing the payload mutex, with
+    /// the wake rules Linux applies to every `pipe_inode_info` (see
+    /// [`crate::pipe_queue::Transfer`]). Opener counts do not change here, so
+    /// the presence cells are left alone.
+    pub fn publish_transfer(&self, transfer: crate::pipe_queue::Transfer) {
+        let poll_usage = self.poll_usage.load(Ordering::Acquire);
+        if transfer.is_silent(poll_usage) {
+            return;
+        }
         let _publish = self.publish.lock();
-        self.sync_readiness_locked(event, false, transferred != 0 && transferred < 4096);
+        let (add, clear) = self.level();
+        crate::pipe_queue::publish(&self.readiness, add, clear, transfer, poll_usage);
     }
 
     /// Shared unread byte count for FIONREAD on either open direction.
@@ -114,12 +126,14 @@ impl FifoShared {
             readiness: narf_lib::readiness::Readiness::new(POLL_OUT | POLL_HUP | POLL_ERR),
             reader_presence: narf_lib::readiness::Readiness::new(0),
             writer_presence: narf_lib::readiness::Readiness::new(0),
+            poll_usage: AtomicBool::new(false),
         }
     }
 
-    /// Publish levels while `publish` is held. Open/close use this form so the
-    /// count transition and its derived presence edge are one ordered action.
-    fn sync_readiness_locked(&self, event: u32, wake_all: bool, urgent_handoff: bool) {
+    /// The data-cell level as `(add, clear)`: POLL_IN (bytes queued),
+    /// POLL_OUT (a free buffer slot), POLL_HUP (no writers), POLL_ERR (no
+    /// readers).
+    fn level(&self) -> (u32, u32) {
         let (len, full) = self.queue.snapshot();
         let mut mask = 0;
         if len != 0 {
@@ -134,34 +148,16 @@ impl FifoShared {
         if self.readers.load(Ordering::Acquire) == 0 {
             mask |= POLL_ERR;
         }
-        let clear = (POLL_IN | POLL_OUT | POLL_HUP | POLL_ERR) & !mask;
-        if wake_all {
-            self.readiness.set_wake_all(mask, clear);
-        } else {
-            let continuation = if event == 0 {
-                0
-            } else {
-                (POLL_IN | POLL_OUT) & !event
-            };
-            let selected = self.readiness.set_event_with_continuation(
-                mask,
-                clear,
-                event,
-                continuation,
-                |task_id, waker| {
-                    if urgent_handoff {
-                        narf_scheduler::wake_urgent_task(waker, task_id);
-                    } else {
-                        waker.wake_by_ref();
-                    }
-                },
-            );
-            if urgent_handoff {
-                if let Some(task_id) = selected {
-                    narf_scheduler::stackful::note_urgent_wake_preempt(task_id);
-                }
-            }
-        }
+        (mask, (POLL_IN | POLL_OUT | POLL_HUP | POLL_ERR) & !mask)
+    }
+
+    /// Publish levels and wake every sleeper while `publish` is held. Open and
+    /// close use this form so the count transition and its derived presence
+    /// edge are one ordered action (Linux `wake_up_partner` /
+    /// `wake_up_interruptible_all` in `fifo_open` and `pipe_release`).
+    fn publish_open_close_locked(&self) {
+        let (add, clear) = self.level();
+        self.readiness.set_wake_all(add, clear);
         let readers = self.readers.load(Ordering::Acquire);
         let writers = self.writers.load(Ordering::Acquire);
         self.reader_presence.set(
@@ -384,7 +380,7 @@ impl FifoHandle {
         if can_write {
             shared.writers.fetch_add(1, Ordering::AcqRel);
         }
-        shared.sync_readiness_locked(0, true, false);
+        shared.publish_open_close_locked();
         drop(publish);
         FifoHandle {
             shared,
@@ -496,6 +492,7 @@ impl FifoHandle {
                 Err(VmspliceDrainError::WouldBlock)
             };
         }
+        let was_full = q.is_full();
         let mut n = 0;
         while n < max && !q.is_empty() {
             let packet = q.front_info().unwrap().1;
@@ -517,9 +514,16 @@ impl FifoHandle {
                 break;
             }
         }
+        let freed_room = was_full && !q.is_full();
+        let now_empty = q.is_empty();
         drop(q);
         if n != 0 {
-            self.shared.notify_transfer(POLL_OUT, n);
+            // Callers re-execute after a park, so they cannot tell whether
+            // they slept: relay conservatively.
+            self.shared
+                .publish_transfer(crate::pipe_queue::Transfer::read(
+                    freed_room, now_empty, true,
+                ));
         }
         Ok(n)
     }
@@ -545,16 +549,21 @@ impl FifoHandle {
         if self.shared.readers.load(Ordering::Acquire) == 0 {
             return Err(FifoWriteError::BrokenPipe);
         }
+        let was_empty = q.is_empty();
         let n = q
             .write_with(max, self.packetized.load(Ordering::Acquire), |_, dst| {
                 copy(dst)
             })
             .map_err(FifoWriteError::User)?;
+        let full = q.is_full();
         drop(q);
         if n == 0 && max != 0 {
             return Err(FifoWriteError::WouldBlock);
         }
-        self.shared.notify_transfer(POLL_IN, n);
+        if n != 0 {
+            self.shared
+                .publish_transfer(crate::pipe_queue::Transfer::write(was_empty, full, true));
+        }
         Ok(n)
     }
 
@@ -569,6 +578,11 @@ impl FifoHandle {
         waker: &Waker,
         exclusive: bool,
     ) -> Option<Poll<u32>> {
+        // Linux `pipe_poll` sets `poll_usage` for poll/select callers; a
+        // blocking read/write (`wait_event_interruptible_exclusive`) does not.
+        if !exclusive {
+            self.shared.poll_usage.store(true, Ordering::Release);
+        }
         // The shared cell is the union of both endpoint views.  Restrict the
         // interest to bits this open description can actually observe, or a
         // read-only fd polling POLLOUT (for example) would spin on the shared
@@ -656,7 +670,7 @@ impl Drop for FifoHandle {
                 .expect("last FIFO handle owns no active I/O")
                 .reset();
         }
-        self.shared.sync_readiness_locked(0, true, false);
+        self.shared.publish_open_close_locked();
         drop(publish);
     }
 }
@@ -688,11 +702,19 @@ impl FileOps for FifoHandle {
                     Err(FsError::WouldBlock)
                 };
             }
+            let was_full = q.is_full();
             let (n, consumed) = q.read_span(buf.len());
             q.copy_out(0, &mut buf[..n]);
             q.commit(consumed);
+            let freed_room = was_full && !q.is_full();
+            let now_empty = q.is_empty();
             drop(q);
-            self.shared.notify_transfer(POLL_OUT, n);
+            if n != 0 {
+                self.shared
+                    .publish_transfer(crate::pipe_queue::Transfer::read(
+                        freed_room, now_empty, true,
+                    ));
+            }
             Ok(n)
         })
     }
@@ -712,6 +734,7 @@ impl FileOps for FifoHandle {
                 return Err(FsError::BrokenPipe);
             }
             let mut q = self.shared.queue.lock_async().await;
+            let was_empty = q.is_empty();
             let n = q
                 .write_with(
                     buf.len(),
@@ -722,9 +745,11 @@ impl FileOps for FifoHandle {
                     },
                 )
                 .map_err(|_| FsError::OutOfMemory)?;
+            let full = q.is_full();
             drop(q);
             if n != 0 {
-                self.shared.notify_transfer(POLL_IN, n);
+                self.shared
+                    .publish_transfer(crate::pipe_queue::Transfer::write(was_empty, full, true));
             }
             Ok(n)
         })
@@ -793,6 +818,27 @@ impl FileOps for FifoHandle {
         waker: &Waker,
     ) -> Option<Poll<u32>> {
         self.arm_data(task_id, interest, waker, true)
+    }
+
+    fn arm_readiness_persistent(&self, id: u64, interest: u32, waker: &Waker) -> Option<u32> {
+        // An epoll registration is a `pipe_poll` caller: same-level transfers
+        // must keep notifying it (`poll_usage`).
+        self.shared.poll_usage.store(true, Ordering::Release);
+        Some(self.shared.readiness.arm_persistent(id, interest, waker))
+    }
+
+    fn arm_readiness_persistent_exclusive(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &Waker,
+    ) -> Option<u32> {
+        self.shared.poll_usage.store(true, Ordering::Release);
+        Some(
+            self.shared
+                .readiness
+                .arm_persistent_exclusive(id, interest, waker),
+        )
     }
 
     fn disarm_readiness(&self, task_id: u64) -> bool {

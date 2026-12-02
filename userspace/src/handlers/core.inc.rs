@@ -5808,8 +5808,11 @@ fn read_pipe_user(
     // signal that ends the park keeps the rewound restart-pending frame
     // (return without a value), so the exit trap still applies the
     // EINTR/SA_RESTART rule exactly as a re-execution would.
+    // `slept` is Linux `anon_pipe_read`'s `wake_next_reader`: a reader woken
+    // from the exclusive wait passes the baton on when data remains.
+    let mut slept = false;
     loop {
-        match crate::pipe::read_endpoint(pipe, count, true, &mut copy) {
+        match crate::pipe::read_endpoint(pipe, count, true, slept, &mut copy) {
             Ok(n) => {
                 ctx.set_return(SyscallReturn::ok(n as u64));
                 return;
@@ -5828,9 +5831,13 @@ fn read_pipe_user(
                     return;
                 }
                 if has_interrupting_signal(current_task_id()) {
+                    // This reader may have been the one exclusive waiter a
+                    // write selected; it restarts instead of consuming.
+                    pipe.pass_on_wakeup(true);
                     return;
                 }
                 resume_parked_syscall_in_place(ctx);
+                slept = true;
             }
             Err(errno) => {
                 ctx.set_return(errno_ret(errno as i64));
@@ -5856,9 +5863,12 @@ unsafe fn write_pipe_user(
 ) {
     let task = current_task_id();
     let mut total = 0;
+    // `slept` is Linux `anon_pipe_write`'s `wake_next_writer`: a writer woken
+    // from the exclusive wait passes the baton on when room remains.
+    let mut slept = false;
     loop {
         // SAFETY: the syscall adapter guarantees full initialization on Ok.
-        match unsafe { crate::pipe::write_from_raw_iter(pipe, count - total, |offset, ptr, len| copy(total + offset, ptr, len)) } {
+        match unsafe { crate::pipe::write_from_raw_iter(pipe, count - total, slept, |offset, ptr, len| copy(total + offset, ptr, len)) } {
             Ok((n, full)) => {
                 total += n;
                 if total == count || (n != 0 && !full) { break; }
@@ -5889,9 +5899,13 @@ unsafe fn write_pipe_user(
             )
         {
             if has_interrupting_signal(task) {
+                // This writer may have been the one exclusive waiter a read
+                // selected; it restarts instead of consuming the room.
+                pipe.pass_on_wakeup(false);
                 return;
             }
             resume_parked_syscall_in_place(ctx);
+            slept = true;
             continue;
         }
         if has_interrupting_signal(task) {
@@ -5915,9 +5929,11 @@ unsafe fn write_pipe_user(
         drop_signal_waker(task);
         endpoint.ops.disarm_readiness(task);
         if ready != Some(true) {
+            pipe.pass_on_wakeup(false);
             if total == 0 { ctx.set_return(errno_ret(EINTR)); return; }
             break;
         }
+        slept = true;
     }
     if total != 0 { wake_fifo_io_waiters(endpoint.ops.as_ref()); }
     ctx.set_return(SyscallReturn::ok(total as u64));

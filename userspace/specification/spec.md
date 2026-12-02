@@ -1442,9 +1442,11 @@ failed claim falls back to executor selection. When the caller is the sole
 runnable task it returns directly because an executor round could only select
 that same task. Queue contention conservatively preserves the transfer.
 Anonymous pipes implement `FIONREAD` on both ends and report the shared
-immediately-readable byte count. Writes and final endpoint closure publish a
-readiness notification so parked `poll`/`epoll` waiters wake without unrelated
-system activity. A write after the final reader closes raises `SIGPIPE` and
+immediately-readable byte count. Transfers and final endpoint closure follow
+Linux `fs/pipe.c` wake rules (`narf_filesystem::pipe_queue::Transfer`): a write
+wakes readers only when the pipe was empty, a read wakes writers only when it
+freed a slot of a full pipe, and poll/select/epoll registration sets
+`poll_usage`, after which every transfer notifies those observers. A write after the final reader closes raises `SIGPIPE` and
 returns `EPIPE`. Blocking pipe reads and writes use FIFO exclusive readiness
 waits: one consumable transition wakes one blocked syscall, while all ordinary
 poll and persistent epoll observers still wake. This mirrors Linux's
@@ -1452,13 +1454,15 @@ poll and persistent epoll observers still wake. This mirrors Linux's
 thundering herd without changing readiness or errno semantics. Final endpoint
 closure uses the corresponding wake-all path so every blocked peer runs to
 observe EOF or `EPIPE`. A normal pipe event wakes the exact exclusive blocker
-selected by the readiness cell. Sub-`PIPE_BUF` token transfers also pass that
-task to the scheduler's revalidated urgent-handoff hint, matching the latency
-intent of Linux's synchronous (`WF_SYNC`) pipe wakeup. Page-sized and bulk
-transfers retain the exact targeted wake but use ordinary next-buddy scheduling,
-allowing the running endpoint to batch ring work until it naturally blocks.
-Ordinary poll/epoll observers do not request a handoff, and remote or ineligible
-targets fall back to normal scheduling.
+selected by the readiness cell with an ordinary wake and no preemption request,
+for every transfer size: Linux's `WF_SYNC` pipe wakeup does not preempt the
+waker while `NEXT_BUDDY` is off, so a streaming writer keeps the CPU and fills
+the ring before the reader runs. A blocked read or write does not set
+`poll_usage`. A reader or writer that blocked during the syscall relays one
+exclusive waiter on its own side when work remains (`wake_next_reader` /
+`wake_next_writer`); one that leaves its park for a signal restart without
+transferring passes the wakeup on (`Endpoint::pass_on_wakeup`), since Linux's
+selected exclusive waiter would have consumed it.
 Readiness wakeups are being consolidated behind a single durable per-descriptor
 cell (`narf_lib::readiness::Readiness`): registering a waiter and checking the
 current readiness are fused under one lock, so a `poll`/`epoll` waiter can never
