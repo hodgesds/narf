@@ -6385,9 +6385,9 @@ pub unsafe fn arm_s3_waking_vector_real_mode(stub_phys: u64) -> Result<(), WakeV
     // 64-bit `XFirmwareWakingVector` at +24 stays ZERO when the
     // table is long enough to hold it, so no stale 64-bit vector
     // can be taken.
-    // SAFETY: as above, for +24..32; `Length >= 32` checked.
-    // SAFETY: Valid memory or trusted environment
     if length >= 32 {
+        // SAFETY: as above, for +24..32; `Length >= 32` checked.
+        // SAFETY: Valid memory or trusted environment
         unsafe {
             core::ptr::write_volatile(
                 narf_memory::PhysAddr::new(facs + 24).kernel_mut_ptr::<u64>(),
@@ -6399,11 +6399,11 @@ pub unsafe fn arm_s3_waking_vector_real_mode(stub_phys: u64) -> Result<(), WakeV
     // take the 64-bit environment for a stub that expects real
     // mode. Read-modify-write — other bits may be defined by later
     // revisions.
-    // SAFETY: as above, for +36..40; `Length >= 40` checked.
-    // SAFETY: Valid memory or trusted environment
     let mut ospm_flags = FACS_DATA.lock().ospm_flags;
     if length >= 40 {
-        let p = unsafe { narf_memory::PhysAddr::new(facs + 36).kernel_mut_ptr::<u32>() };
+        let p = narf_memory::PhysAddr::new(facs + 36).kernel_mut_ptr::<u32>();
+        // SAFETY: as above, for +36..40; `Length >= 40` checked.
+        // SAFETY: Valid memory or trusted environment
         ospm_flags = unsafe {
             let updated = core::ptr::read_volatile(p) & !FACS_OSPM_FLAG_64BIT_WAKE;
             core::ptr::write_volatile(p, updated);
