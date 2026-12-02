@@ -285,6 +285,12 @@ impl State {
 fn install_connection(slot: &mut Option<Connection>, connection: Box<Connection>) {
     *slot = Some(*connection);
 }
+/// The inverse of [`install_connection`]: take the station Connection out
+/// of its slot straight into a box, outside the caller's poll frame.
+#[inline(never)]
+fn take_connection(slot: &mut Option<Connection>) -> Option<Box<Connection>> {
+    slot.take().map(Box::new)
+}
 
 impl Device {
     /// Shared with the module build (`mld_start.rs`).
@@ -2765,13 +2771,15 @@ impl WirelessNetIface for Device {
         // A roam reassociates over one link: no MLO view survives it.
         *self.mlo_report.lock() = None;
         // Roaming requires an existing association to reassociate away from.
-        let Some(old) = state.connection.take() else {
+        // Boxed in a frame of its own: a by-value Connection would occupy
+        // this poll frame (build/frame-budget.txt).
+        let Some(old) = take_connection(&mut state.connection) else {
             return Err(WirelessError::InvalidArgs);
         };
         let current_ap = old.beacon.bssid;
         if current_ap == request.bssid {
             // Already on the requested BSS — restore and report success.
-            state.connection = Some(old);
+            install_connection(&mut state.connection, old);
             return Ok(());
         }
         let beacon = match state.beacons.iter().find(|b| {
@@ -2787,7 +2795,7 @@ impl WirelessNetIface for Device {
             Some(beacon) => beacon.clone(),
             None => {
                 // Target not in the scan cache: keep the current link.
-                state.connection = Some(old);
+                install_connection(&mut state.connection, old);
                 return Err(WirelessError::InvalidArgs);
             }
         };
@@ -2800,7 +2808,7 @@ impl WirelessNetIface for Device {
         // Heap-held child futures keep roam's poll frame inside
         // build/frame-budget.txt; both are infrequent control paths.
         let hardware = &mut state.hardware;
-        let leave = crate::future_heap::build(|| old.disconnect(hardware));
+        let leave = crate::future_heap::build(|| (*old).disconnect(hardware));
         if leave.await.is_err() {
             crate::future_heap::build(|| self.stop_locked(&mut state)).await;
             return Err(WirelessError::HardwareError);
