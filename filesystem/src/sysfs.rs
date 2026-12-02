@@ -4112,32 +4112,34 @@ kernel_test_in!("filesystem/sysfs/lscpu", smoke_sysfs_lscpu_siblings);
 
 /// Populate the Linux perf event-source discovery tree.
 ///
-/// Only interfaces backed by the current compatibility adapter are exposed:
-/// the generic CPU raw-PMU type and software counters. Model-specific event
-/// aliases are deliberately omitted until they can be generated from the
-/// detected PMU rather than guessed.
+/// The core PMUs follow Linux's registration: on x86_64 `perf_x86` builds
+/// `cpu`, or `cpu_core` + `cpu_atom` on a hybrid Intel part, from the
+/// boot CPU's PMU identification and the core-PMU topology
+/// (`narf_arch::x86_64::pmu_hybrid`). No core PMU has a `cpumask` file:
+/// perf (`pmu_is_uncore`, tools/perf/util/pmu.c) takes any PMU that has
+/// one for an uncore PMU and forces system-wide counting on it.
+///
+/// The directory set is decided here, not at read time: the per-CPU core
+/// types it depends on are recorded during SMP bring-up (`start_aps` runs
+/// before the `Stage::Fs` initcall that calls this), and a later call
+/// reconciles it. The hybrid `cpus` lists are computed at read time.
 pub fn populate_perf_event_sources() {
     let root = get_root();
     let bus = get_or_create_child(&root, "bus");
     let event_source = get_or_create_child(&bus, "event_source");
     let devices = get_or_create_child(&event_source, "devices");
 
-    let cpu = get_or_create_child(&devices, "cpu");
-    kobject_add_attr(&cpu, "type", || "4\n".to_string());
-    let cpumask = cpu_range_string(smp::cpu_count().max(1));
-    kobject_add_attr(&cpu, "cpumask", move || cpumask.clone());
-    let format = get_or_create_child(&cpu, "format");
     #[cfg(target_arch = "x86_64")]
-    {
-        kobject_add_attr(&format, "event", || "config:0-7\n".to_string());
-        kobject_add_attr(&format, "umask", || "config:8-15\n".to_string());
-        kobject_add_attr(&format, "edge", || "config:18\n".to_string());
-        kobject_add_attr(&format, "any", || "config:21\n".to_string());
-        kobject_add_attr(&format, "inv", || "config:23\n".to_string());
-        kobject_add_attr(&format, "cmask", || "config:24-31\n".to_string());
-    }
+    perf_x86::populate_core_pmus(
+        &devices,
+        &perf_x86::X86PmuIdent::sample(),
+        narf_arch::x86_64::pmu_hybrid::topology,
+    );
     #[cfg(target_arch = "aarch64")]
     {
+        let cpu = get_or_create_child(&devices, "cpu");
+        kobject_add_attr(&cpu, "type", || "4\n".to_string());
+        let format = get_or_create_child(&cpu, "format");
         kobject_add_attr(&format, "event", || "config:0-15\n".to_string());
         let events = get_or_create_child(&cpu, "events");
         for (name, event) in [
@@ -4164,6 +4166,808 @@ pub fn populate_perf_event_sources() {
     kobject_add_attr(&narf_trace, "type", || "2\n".to_string());
     let trace_format = get_or_create_child(&narf_trace, "format");
     kobject_add_attr(&trace_format, "id", || "config:0-63\n".to_string());
+}
+
+// ── x86 core PMUs (/sys/bus/event_source/devices/{cpu,cpu_core,cpu_atom}) ──
+
+/// The x86 core-PMU sysfs devices, attribute for attribute as Linux builds
+/// them: arch/x86/events/core.c `x86_pmu_attr_groups` (`format`, `events`
+/// with `is_visible`, `caps/max_precise`) merged with the `attr_update`
+/// list intel/core.c `intel_pmu_init` selects — `attr_update` on a
+/// non-hybrid part, `hybrid_attr_update` (per-PMU `events`/`format`
+/// extras, `caps/pmu_name`, `cpus`) on a hybrid one.
+///
+/// Inputs are the boot CPU's identification ([`X86PmuIdent`]) and the
+/// core-PMU topology (`narf_arch::x86_64::pmu_hybrid::Topology`), both
+/// passed in so the layout can be generated for any part under test.
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod perf_x86 {
+    use alloc::format;
+    use alloc::string::{String, ToString};
+    use alloc::sync::Arc;
+
+    use narf_arch::x86_64::pmu_hybrid::{CorePmu, Topology};
+
+    use super::{bitmap_list, get_or_create_child, kobject_add_attr, Kobject};
+
+    /// `X86_RAW_EVENT_MASK`: the `config_mask` every PMU starts with.
+    const X86_RAW_EVENT_MASK: u64 = narf_arch::x86_64::pmu_events::X86_RAW_EVENT_MASK;
+    /// `ARCH_PERFMON_EVENTSEL_EQ`.
+    const ARCH_PERFMON_EVENTSEL_EQ: u64 = 1 << 36;
+    /// `ARCH_PERFMON_EVENTSEL_UMASK2`.
+    const ARCH_PERFMON_EVENTSEL_UMASK2: u64 = 0xff << 40;
+    /// `ARCH_PERFMON_EVENTS_COUNT`: `intel_pmu_init` gives up below it.
+    const ARCH_PERFMON_EVENTS_COUNT: u32 = 7;
+    /// `MSR_IA32_PERF_CAPABILITIES`.
+    const MSR_IA32_PERF_CAPABILITIES: u32 = 0x345;
+    /// `union perf_capabilities` (arch/x86/events/perf_event.h) bits.
+    const PERF_CAP_PERF_METRICS: u64 = 1 << 15;
+    const PERF_CAP_ANYTHREAD_DEPRECATED: u64 = 1 << 18;
+    const PERF_CAP_RDPMC_METRICS_CLEAR: u64 = 1 << 19;
+
+    /// `enum hybrid_pmu_type`: `hybrid_small` (the Atom PMU, hybrid index
+    /// `X86_HYBRID_PMU_ATOM_IDX` = 0), `hybrid_big` (the Core PMU, index 1)
+    /// and `hybrid_tiny` (index 2).
+    const SMALL: u8 = 1 << 0;
+    const BIG: u8 = 1 << 1;
+    const TINY: u8 = 1 << 2;
+    const BIG_SMALL: u8 = BIG | SMALL;
+    const SMALL_TINY: u8 = SMALL | TINY;
+    const BIG_SMALL_TINY: u8 = BIG | SMALL | TINY;
+
+    /// What `intel_pmu_init` (and `init_intel`) read from the boot CPU.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct X86PmuIdent {
+        /// `X86_VENDOR_INTEL`. Other vendors keep NARF's legacy `cpu` PMU.
+        pub(crate) intel: bool,
+        /// `boot_cpu_data.x86` (display family).
+        pub(crate) family: u16,
+        /// `boot_cpu_data.x86_model` (display model).
+        pub(crate) model: u16,
+        /// CPUID 0xA EAX, EBX, EDX; zero when `cpuid_level` is below 0xA.
+        pub(crate) leaf_0a: [u32; 3],
+        /// `X86_FEATURE_RTM` (CPUID 7.0 EBX bit 11).
+        pub(crate) rtm: bool,
+        /// `MSR_IA32_PERF_CAPABILITIES` when `X86_FEATURE_PDCM`, else 0.
+        pub(crate) perf_capabilities: u64,
+        /// CPUID 0x23 as `update_pmu_cap` reads it, when
+        /// `X86_FEATURE_ARCH_PERFMON_EXT` (CPUID 7.1 EAX bit 8) is set.
+        pub(crate) perfmon_ext: Option<PerfmonExt>,
+        /// The logical CPU the leaves were read on.
+        pub(crate) cpu: usize,
+    }
+
+    /// The part of CPUID leaf 0x23 (`ARCH_PERFMON_EXT_LEAF`) that reaches
+    /// sysfs.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct PerfmonExt {
+        /// Sub-leaf 0 EBX (`union cpuid35_ebx`: `umask2` bit 0, `eq` bit 1).
+        pub(crate) ebx: u32,
+        /// `intel_pmu_has_acr`: sub-leaf 0 EAX `acr_subleaf` is set and
+        /// sub-leaf 2's ECX/EDX (`acr_cause_mask64`) are not both zero.
+        pub(crate) acr: bool,
+    }
+
+    impl X86PmuIdent {
+        /// Read the identification on the current CPU (the boot CPU when
+        /// called from the `Stage::Fs` initcall).
+        pub(crate) fn sample() -> Self {
+            use narf_arch::x86_64::cpuid::cpuid;
+            // SAFETY: CPUID is legal at CPL 0; leaf 0 is always defined.
+            let max = unsafe { cpuid(0, 0) }.0;
+            let leaf = |index: u32, sub: u32| {
+                if index > max {
+                    return (0, 0, 0, 0);
+                }
+                // SAFETY: CPUID is legal at CPL 0; `index` is a basic leaf
+                // the CPU enumerates.
+                unsafe { cpuid(index, sub) }
+            };
+            let id = narf_arch::x86_64::ident::read();
+            let intel = id.vendor == narf_arch::x86_64::ident::Vendor::Intel;
+            let (_, _, ecx_1, _) = leaf(1, 0);
+            let (_, ebx_7, _, _) = leaf(7, 0);
+            let (eax_7_1, _, _, _) = leaf(7, 1);
+            let (eax_a, ebx_a, _, edx_a) = leaf(0xa, 0);
+            // intel_pmu_init: rdmsrq(MSR_IA32_PERF_CAPABILITIES) under
+            // X86_FEATURE_PDCM (CPUID 1 ECX bit 15).
+            let perf_capabilities = if intel && ecx_1 & (1 << 15) != 0 {
+                narf_arch::x86_64::msr::rdmsr_or_gp(MSR_IA32_PERF_CAPABILITIES).unwrap_or(0)
+            } else {
+                0
+            };
+            let perfmon_ext = (intel && eax_7_1 & (1 << 8) != 0).then(|| {
+                let (eax, ebx, _, _) = leaf(0x23, 0);
+                let (_, _, ecx_2, edx_2) = if eax & (1 << 2) != 0 {
+                    leaf(0x23, 2)
+                } else {
+                    (0, 0, 0, 0)
+                };
+                PerfmonExt {
+                    ebx,
+                    acr: ecx_2 | edx_2 != 0,
+                }
+            });
+            Self {
+                intel,
+                family: id.family,
+                model: id.model,
+                leaf_0a: [eax_a, ebx_a, edx_a],
+                rtm: ebx_7 & (1 << 11) != 0,
+                perf_capabilities,
+                perfmon_ext,
+                cpu: narf_lib::percpu::current_cpu(),
+            }
+        }
+
+        /// `x86_pmu.version`: CPUID 0xA EAX[7:0].
+        fn version(&self) -> u32 {
+            self.leaf_0a[0] & 0xff
+        }
+
+        /// Whether `intel_pmu_init` registers a PMU: `init_intel` sets
+        /// `X86_FEATURE_ARCH_PERFMON` only for a non-zero version with more
+        /// than one counter, and `intel_pmu_init` returns `-ENODEV` when
+        /// EAX's `mask_length` is below `ARCH_PERFMON_EVENTS_COUNT`.
+        fn has_intel_pmu(&self) -> bool {
+            let eax = self.leaf_0a[0];
+            eax & 0xff != 0 && (eax >> 8) & 0xff > 1 && eax >> 24 >= ARCH_PERFMON_EVENTS_COUNT
+        }
+
+        /// `x86_pmu.intel_cap.anythread_deprecated`: CPUID 0xA EDX bit 15
+        /// from version 5 on; below that, whatever bit 18 of the
+        /// PERF_CAPABILITIES value copied into `intel_cap` holds.
+        fn anythread_deprecated(&self) -> bool {
+            if self.version() >= 5 {
+                self.leaf_0a[2] & (1 << 15) != 0
+            } else {
+                self.perf_capabilities & PERF_CAP_ANYTHREAD_DEPRECATED != 0
+            }
+        }
+    }
+
+    /// The per-PMU attribute tables a hybrid `intel_pmu_init` case selects.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    enum HybridAttrs {
+        /// Alder Lake / Raptor Lake: `adl_hybrid_events_attrs`,
+        /// `adl_hybrid_mem_attrs`, `adl_hybrid_extra_attr[_rtm]`.
+        Adl,
+        /// Meteor Lake / Arrow Lake U: ADL topdown, `mtl_hybrid_mem_attrs`,
+        /// `mtl_hybrid_extra_attr[_rtm]`.
+        Mtl,
+        /// Lunar Lake / Arrow Lake / Panther Lake / Wildcat Lake / Nova
+        /// Lake: `lnl_hybrid_events_attrs` with the MTL mem and extras.
+        Lnl,
+        /// Arrow Lake H (`hybrid_big_small_tiny`): `arl_h_*` tables.
+        ArlH,
+    }
+
+    impl HybridAttrs {
+        /// The `pmu_type`s of `x86_pmu.hybrid_pmu[]` (`intel_pmu_init_hybrid`).
+        fn registered(self) -> u8 {
+            match self {
+                Self::ArlH => BIG_SMALL_TINY,
+                _ => BIG_SMALL,
+            }
+        }
+    }
+
+    /// One `intel_pmu_init` model-switch case, as far as sysfs sees it.
+    struct IntelModel {
+        /// `pmu_name_str`.
+        name: &'static str,
+        /// The hybrid attribute tables (`hybrid_group_*`), if any.
+        hybrid: Option<HybridAttrs>,
+        /// `intel_pmu_ref_cycles_ext` ran (`intel_pmu_init_glc` / `_grt`).
+        ref_cycles_ext: bool,
+        /// `intel_perfmon_event_map[STALLED_CYCLES_FRONTEND/BACKEND]`.
+        stalled: [u64; 2],
+        /// `x86_add_quirk(intel_nehalem_quirk)`.
+        nehalem_quirk: bool,
+    }
+
+    /// The `intel_pmu_init` model switch (`boot_cpu_data.x86_vfm`).
+    fn intel_model(family: u16, model: u16, version: u32) -> IntelModel {
+        /// X86_CONFIG(.event=0x0e, .umask=0x01, .inv=1, .cmask=1).
+        const UOPS_ISSUED_STALLS: u64 = 0x0180_010e;
+        /// X86_CONFIG(.event=0xb1, .umask=0x3f, .inv=1, .cmask=1).
+        const UOPS_EXECUTED_STALLS: u64 = 0x0180_3fb1;
+        /// X86_CONFIG(.event=0xb1, .umask=0x01, .inv=1, .cmask=1).
+        const UOPS_DISPATCHED_STALLS: u64 = 0x0180_01b1;
+        let plain = |name| IntelModel {
+            name,
+            hybrid: None,
+            ref_cycles_ext: false,
+            stalled: [0, 0],
+            nehalem_quirk: false,
+        };
+        let glc = |name| IntelModel {
+            ref_cycles_ext: true,
+            ..plain(name)
+        };
+        let hybrid = |name, attrs| IntelModel {
+            hybrid: Some(attrs),
+            ..glc(name)
+        };
+        let stalls = |name, stalled| IntelModel {
+            stalled,
+            ..plain(name)
+        };
+        match (family, model) {
+            (6, 0x0e) => plain("core"),
+            (6, 0x0f | 0x16 | 0x17 | 0x1d) => plain("core2"),
+            (6, 0x1e | 0x1a | 0x2e) => IntelModel {
+                nehalem_quirk: true,
+                ..stalls("nehalem", [UOPS_ISSUED_STALLS, UOPS_EXECUTED_STALLS])
+            },
+            (6, 0x1c | 0x26 | 0x36 | 0x27 | 0x35) => plain("bonnell"),
+            (6, 0x37 | 0x4d | 0x4a | 0x4c | 0x75 | 0x5a) => plain("silvermont"),
+            (6, 0x5c | 0x5f) => plain("goldmont"),
+            (6, 0x7a) => plain("goldmont_plus"),
+            (6, 0x86 | 0x96 | 0x9c) => plain("Tremont"),
+            (6, 0xbe) => glc("gracemont"),
+            (6, 0xb6 | 0xaf) => glc("crestmont"),
+            (6, 0xdd) => glc("darkmont"),
+            (6, 0x25 | 0x2c | 0x2f) => {
+                stalls("westmere", [UOPS_ISSUED_STALLS, UOPS_EXECUTED_STALLS])
+            }
+            (6, 0x2a | 0x2d) => stalls("sandybridge", [UOPS_ISSUED_STALLS, UOPS_DISPATCHED_STALLS]),
+            (6, 0x3a | 0x3e) => stalls("ivybridge", [UOPS_ISSUED_STALLS, 0]),
+            (6, 0x3c | 0x3f | 0x45 | 0x46) => plain("haswell"),
+            (6, 0x3d | 0x56 | 0x47 | 0x4f) => plain("broadwell"),
+            (6, 0x57 | 0x85) => plain("knights-landing"),
+            (6, 0x55 | 0x4e | 0x5e | 0x8e | 0x9e | 0xa6 | 0xa5) => plain("skylake"),
+            (6, 0x6a | 0x6c | 0x7e | 0x7d | 0x8c | 0x8d | 0xa7) => plain("icelake"),
+            (6, 0x8f | 0xcf) => glc("sapphire_rapids"),
+            (6, 0xad | 0xae) => glc("granite_rapids"),
+            (19, 0x01) => glc("panthercove"),
+            (6, 0x97 | 0x9a | 0xb7 | 0xba | 0xbf) => hybrid("alderlake_hybrid", HybridAttrs::Adl),
+            (6, 0xac | 0xaa | 0xb5) => hybrid("meteorlake_hybrid", HybridAttrs::Mtl),
+            (6, 0xcc | 0xd5) => hybrid("pantherlake_hybrid", HybridAttrs::Lnl),
+            (6, 0xbd | 0xc6) => hybrid("lunarlake_hybrid", HybridAttrs::Lnl),
+            (6, 0xc5) => hybrid("arrowlake_h_hybrid", HybridAttrs::ArlH),
+            (18, 0x01 | 0x03) => hybrid("novalake_hybrid", HybridAttrs::Lnl),
+            _ => plain(match version {
+                1 => "generic_arch_v1",
+                2..=4 => "generic_arch_v2+",
+                _ => "generic_arch_v5+",
+            }),
+        }
+    }
+
+    /// `intel_pmu_broken_perf_cap`: Meteor Lake always clears Perf Metric.
+    fn broken_perf_cap(family: u16, model: u16) -> bool {
+        matches!((family, model), (6, 0xac | 0xaa))
+    }
+
+    /// `events_attr` names, in `enum perf_hw_id` order.
+    const GENERIC_EVENTS: [&str; 10] = [
+        "cpu-cycles",
+        "instructions",
+        "cache-references",
+        "cache-misses",
+        "branch-instructions",
+        "branch-misses",
+        "bus-cycles",
+        "stalled-cycles-frontend",
+        "stalled-cycles-backend",
+        "ref-cycles",
+    ];
+
+    /// `intel_perfmon_event_map` once `intel_pmu_init` and the quirks
+    /// `init_hw_perf_events` runs have edited it: `intel_pmu_ref_cycles_ext`,
+    /// the model's stalled-cycles events, `intel_nehalem_quirk`, and last
+    /// `intel_arch_events_quirk`, which zeroes every event CPUID 0xA EBX
+    /// marks unavailable (`intel_arch_events_map` bit order).
+    fn event_map(ident: &X86PmuIdent, model: &IntelModel) -> [u64; 10] {
+        let mut map = [
+            0x003c, 0x00c0, 0x4f2e, 0x412e, 0x00c4, 0x00c5, 0x013c, 0, 0, 0x0300,
+        ];
+        let mut events_mask = ident.leaf_0a[1];
+        [map[7], map[8]] = model.stalled;
+        // intel_pmu_ref_cycles_ext: fixed counter 2 (ref cycles) is
+        // enumerated, so ref-cycles uses its 0x013c encoding.
+        if model.ref_cycles_ext && events_mask & (1 << 2) == 0 {
+            map[9] = 0x013c;
+        }
+        // intel_nehalem_quirk: erratum AAJ80 (no_branch_misses_retired).
+        if model.nehalem_quirk && events_mask & (1 << 6) != 0 {
+            map[5] = 0x7f89;
+            events_mask &= !(1 << 6);
+        }
+        // intel_arch_events_map: cycles, instructions, bus cycles, cache
+        // references, cache misses, branch instructions, branch misses.
+        for (bit, id) in [0usize, 1, 6, 2, 3, 4, 5].into_iter().enumerate() {
+            if events_mask & (1 << bit) != 0 {
+                map[id] = 0;
+            }
+        }
+        map
+    }
+
+    /// `x86_event_sysfs_show` (via `intel_event_sysfs_show`).
+    fn x86_event_sysfs_show(config: u64) -> String {
+        let mut out = format!("event=0x{:02x}", config & 0xff);
+        let umask = (config >> 8) & 0xff;
+        let cmask = (config >> 24) & 0xff;
+        if umask != 0 {
+            out.push_str(&format!(",umask=0x{umask:02x}"));
+        }
+        for (bit, name) in [(18, ",edge"), (19, ",pc"), (21, ",any"), (23, ",inv")] {
+            if config & (1 << bit) != 0 {
+                out.push_str(name);
+            }
+        }
+        if cmask != 0 {
+            out.push_str(&format!(",cmask=0x{cmask:02x}"));
+        }
+        out.push('\n');
+        out
+    }
+
+    /// `EVENT_ATTR_STR_HYBRID`: one encoding per PMU in `pmu_type`, in
+    /// hybrid-PMU index order, separated by `;`.
+    struct HybridEvent {
+        name: &'static str,
+        event_str: &'static str,
+        pmu_type: u8,
+    }
+
+    const fn hybrid_event(
+        name: &'static str,
+        event_str: &'static str,
+        pmu_type: u8,
+    ) -> HybridEvent {
+        HybridEvent {
+            name,
+            event_str,
+            pmu_type,
+        }
+    }
+
+    const SLOTS_ADL: HybridEvent = hybrid_event("slots", "event=0x00,umask=0x4", BIG);
+    const TD_RETIRING_ADL: HybridEvent = hybrid_event(
+        "topdown-retiring",
+        "event=0xc2,umask=0x0;event=0x00,umask=0x80",
+        BIG_SMALL,
+    );
+    const TD_BAD_SPEC_ADL: HybridEvent = hybrid_event(
+        "topdown-bad-spec",
+        "event=0x73,umask=0x0;event=0x00,umask=0x81",
+        BIG_SMALL,
+    );
+    const TD_FE_BOUND_ADL: HybridEvent = hybrid_event(
+        "topdown-fe-bound",
+        "event=0x71,umask=0x0;event=0x00,umask=0x82",
+        BIG_SMALL,
+    );
+    const TD_BE_BOUND_ADL: HybridEvent = hybrid_event(
+        "topdown-be-bound",
+        "event=0x74,umask=0x0;event=0x00,umask=0x83",
+        BIG_SMALL,
+    );
+    const TD_HEAVY_OPS_ADL: HybridEvent =
+        hybrid_event("topdown-heavy-ops", "event=0x00,umask=0x84", BIG);
+    const TD_BR_MIS_ADL: HybridEvent =
+        hybrid_event("topdown-br-mispredict", "event=0x00,umask=0x85", BIG);
+    const TD_FETCH_LAT_ADL: HybridEvent =
+        hybrid_event("topdown-fetch-lat", "event=0x00,umask=0x86", BIG);
+    const TD_MEM_BOUND_ADL: HybridEvent =
+        hybrid_event("topdown-mem-bound", "event=0x00,umask=0x87", BIG);
+
+    /// `adl_hybrid_events_attrs`.
+    static ADL_HYBRID_EVENTS: [HybridEvent; 9] = [
+        SLOTS_ADL,
+        TD_RETIRING_ADL,
+        TD_BAD_SPEC_ADL,
+        TD_FE_BOUND_ADL,
+        TD_BE_BOUND_ADL,
+        TD_HEAVY_OPS_ADL,
+        TD_BR_MIS_ADL,
+        TD_FETCH_LAT_ADL,
+        TD_MEM_BOUND_ADL,
+    ];
+
+    /// `lnl_hybrid_events_attrs`.
+    static LNL_HYBRID_EVENTS: [HybridEvent; 9] = [
+        SLOTS_ADL,
+        hybrid_event(
+            "topdown-retiring",
+            "event=0xc2,umask=0x02;event=0x00,umask=0x80",
+            BIG_SMALL,
+        ),
+        TD_BAD_SPEC_ADL,
+        hybrid_event(
+            "topdown-fe-bound",
+            "event=0x9c,umask=0x01;event=0x00,umask=0x82",
+            BIG_SMALL,
+        ),
+        hybrid_event(
+            "topdown-be-bound",
+            "event=0xa4,umask=0x02;event=0x00,umask=0x83",
+            BIG_SMALL,
+        ),
+        TD_HEAVY_OPS_ADL,
+        TD_BR_MIS_ADL,
+        TD_FETCH_LAT_ADL,
+        TD_MEM_BOUND_ADL,
+    ];
+
+    /// `arl_h_hybrid_events_attrs`.
+    static ARL_H_HYBRID_EVENTS: [HybridEvent; 9] = [
+        SLOTS_ADL,
+        hybrid_event(
+            "topdown-retiring",
+            "event=0xc2,umask=0x02;event=0x00,umask=0x80;event=0xc2,umask=0x0",
+            BIG_SMALL_TINY,
+        ),
+        hybrid_event(
+            "topdown-bad-spec",
+            "event=0x73,umask=0x0;event=0x00,umask=0x81;event=0x73,umask=0x0",
+            BIG_SMALL_TINY,
+        ),
+        hybrid_event(
+            "topdown-fe-bound",
+            "event=0x9c,umask=0x01;event=0x00,umask=0x82;event=0x71,umask=0x0",
+            BIG_SMALL_TINY,
+        ),
+        hybrid_event(
+            "topdown-be-bound",
+            "event=0xa4,umask=0x02;event=0x00,umask=0x83;event=0x74,umask=0x0",
+            BIG_SMALL_TINY,
+        ),
+        TD_HEAVY_OPS_ADL,
+        TD_BR_MIS_ADL,
+        TD_FETCH_LAT_ADL,
+        TD_MEM_BOUND_ADL,
+    ];
+
+    const MEM_LD_ADL: HybridEvent = hybrid_event(
+        "mem-loads",
+        "event=0xd0,umask=0x5,ldlat=3;event=0xcd,umask=0x1,ldlat=3",
+        BIG_SMALL,
+    );
+    const MEM_ST_ADL: HybridEvent = hybrid_event(
+        "mem-stores",
+        "event=0xd0,umask=0x6;event=0xcd,umask=0x2",
+        BIG_SMALL,
+    );
+
+    /// `adl_hybrid_mem_attrs`.
+    static ADL_HYBRID_MEM: [HybridEvent; 3] = [
+        MEM_LD_ADL,
+        MEM_ST_ADL,
+        hybrid_event("mem-loads-aux", "event=0x03,umask=0x82", BIG),
+    ];
+
+    /// `mtl_hybrid_mem_attrs`.
+    static MTL_HYBRID_MEM: [HybridEvent; 2] = [MEM_LD_ADL, MEM_ST_ADL];
+
+    /// `arl_h_hybrid_mem_attrs`.
+    static ARL_H_HYBRID_MEM: [HybridEvent; 2] = [
+        hybrid_event(
+            "mem-loads",
+            "event=0xd0,umask=0x5,ldlat=3;event=0xcd,umask=0x1,ldlat=3;event=0xd0,umask=0x5,ldlat=3",
+            BIG_SMALL_TINY,
+        ),
+        hybrid_event(
+            "mem-stores",
+            "event=0xd0,umask=0x6;event=0xcd,umask=0x2;event=0xd0,umask=0x6",
+            BIG_SMALL_TINY,
+        ),
+    ];
+
+    /// `adl_hybrid_tsx_attrs` (every hybrid case uses it).
+    static ADL_HYBRID_TSX: [HybridEvent; 8] = [
+        hybrid_event("tx-start", "event=0xc9,umask=0x1", BIG),
+        hybrid_event("tx-abort", "event=0xc9,umask=0x4", BIG),
+        hybrid_event("tx-commit", "event=0xc9,umask=0x2", BIG),
+        hybrid_event("tx-capacity-read", "event=0x54,umask=0x80", BIG),
+        hybrid_event("tx-capacity-write", "event=0x54,umask=0x2", BIG),
+        hybrid_event("tx-conflict", "event=0x54,umask=0x1", BIG),
+        hybrid_event("cycles-t", "event=0x3c,in_tx=1", BIG),
+        hybrid_event("cycles-ct", "event=0x3c,in_tx=1,in_tx_cp=1", BIG),
+    ];
+
+    impl HybridAttrs {
+        /// `td_attr` (`hybrid_group_events_td`).
+        fn td(self) -> &'static [HybridEvent] {
+            match self {
+                Self::Adl | Self::Mtl => &ADL_HYBRID_EVENTS,
+                Self::Lnl => &LNL_HYBRID_EVENTS,
+                Self::ArlH => &ARL_H_HYBRID_EVENTS,
+            }
+        }
+
+        /// `mem_attr` (`hybrid_group_events_mem`).
+        fn mem(self) -> &'static [HybridEvent] {
+            match self {
+                Self::Adl => &ADL_HYBRID_MEM,
+                Self::Mtl | Self::Lnl => &MTL_HYBRID_MEM,
+                Self::ArlH => &ARL_H_HYBRID_MEM,
+            }
+        }
+
+        /// `extra_attr` (`hybrid_group_format_extra`): the `adl_` or `mtl_`
+        /// `hybrid_extra_attr`, with the `_rtm` variant's `in_tx` /
+        /// `in_tx_cp` when the boot CPU has RTM.
+        fn extra_formats(self, rtm: bool) -> impl Iterator<Item = HybridFormat> {
+            let rtm_formats = [
+                HybridFormat("in_tx", "config:32\n", BIG),
+                HybridFormat("in_tx_cp", "config:33\n", BIG),
+            ];
+            let formats = [
+                HybridFormat("offcore_rsp", "config1:0-63\n", BIG_SMALL_TINY),
+                HybridFormat("ldlat", "config1:0-15\n", BIG_SMALL_TINY),
+                HybridFormat("frontend", "config1:0-23\n", BIG),
+            ];
+            let snoop = HybridFormat("snoop_rsp", "config1:0-63\n", SMALL_TINY);
+            rtm_formats
+                .into_iter()
+                .filter(move |_| rtm)
+                .chain(formats)
+                .chain(core::iter::once(snoop).filter(move |_| self != Self::Adl))
+        }
+    }
+
+    /// `FORMAT_ATTR_HYBRID`: name, `PMU_FORMAT_ATTR` text, `pmu_type`.
+    struct HybridFormat(&'static str, &'static str, u8);
+
+    /// `events_hybrid_sysfs_show` for the PMU whose `pmu_type` is `this`.
+    ///
+    /// The encoding of a PMU other than the last one listed is copied with
+    /// `snprintf(page, next_str - str + 1, ...)`, whose return value — the
+    /// length sysfs reports — is the length of the whole remaining string;
+    /// `sysfs_kf_seq_show` zeroed the page, so the read is the encoding
+    /// followed by NUL bytes up to that length. The returned string keeps
+    /// those NULs.
+    fn events_hybrid_sysfs_show(attr: &HybridEvent, registered: u8, this: u8) -> String {
+        if attr.pmu_type.count_ones() == 1 {
+            return attr.event_str.to_string();
+        }
+        let mut rest = attr.event_str;
+        for index in 0..3 {
+            let pmu_type = 1u8 << index;
+            if registered & pmu_type == 0 || attr.pmu_type & pmu_type == 0 {
+                continue;
+            }
+            if pmu_type & this != 0 {
+                return match rest.find(';') {
+                    Some(end) => {
+                        let mut out = String::from(&rest[..end]);
+                        out.extend(core::iter::repeat_n('\0', rest.len() - end));
+                        out
+                    }
+                    None => rest.to_string(),
+                };
+            }
+            rest = rest.split_once(';').map_or("", |(_, next)| next);
+        }
+        String::new()
+    }
+
+    /// The `hybrid_pmu_type` of a core PMU.
+    fn hybrid_type(pmu: CorePmu) -> u8 {
+        match pmu {
+            CorePmu::Core => BIG,
+            CorePmu::Atom => SMALL,
+            CorePmu::Cpu => 0,
+        }
+    }
+
+    /// The per-PMU state the visibility callbacks read.
+    struct PmuCaps {
+        /// `hybrid(pmu, config_mask)`.
+        config_mask: u64,
+        /// `hybrid(pmu, intel_cap)`.
+        intel_cap: u64,
+        /// `intel_pmu_has_acr`.
+        acr: bool,
+    }
+
+    /// `intel_pmu_init_hybrid` copies the boot CPU's PERF_CAPABILITIES to
+    /// each hybrid PMU and forces `perf_metrics` (1 on the big core, 0 on
+    /// the others); `update_pmu_cap` then applies CPUID 0x23 — on the boot
+    /// CPU for a non-hybrid part, on the first CPU of each type for a hybrid
+    /// one (`init_hybrid_pmu`), re-reading PERF_CAPABILITIES there unless
+    /// `intel_pmu_broken_perf_cap`. Only the CPU `ident` was sampled on is
+    /// observable here, so a hybrid PMU of another core type keeps the
+    /// `intel_pmu_init_hybrid` values.
+    fn pmu_caps(ident: &X86PmuIdent, topo: &Topology, pmu: CorePmu) -> PmuCaps {
+        let mut intel_cap = ident.perf_capabilities;
+        match pmu {
+            CorePmu::Core => intel_cap |= PERF_CAP_PERF_METRICS,
+            CorePmu::Atom => intel_cap &= !PERF_CAP_PERF_METRICS,
+            CorePmu::Cpu => {}
+        }
+        let mut caps = PmuCaps {
+            config_mask: X86_RAW_EVENT_MASK,
+            intel_cap,
+            acr: false,
+        };
+        let updated_here = !topo.hybrid || topo.pmu_of_cpu(ident.cpu) == Some(pmu);
+        if let (Some(ext), true) = (ident.perfmon_ext, updated_here) {
+            if ext.ebx & (1 << 0) != 0 {
+                caps.config_mask |= ARCH_PERFMON_EVENTSEL_UMASK2;
+            }
+            if ext.ebx & (1 << 1) != 0 {
+                caps.config_mask |= ARCH_PERFMON_EVENTSEL_EQ;
+            }
+            caps.acr = ext.acr;
+            if topo.hybrid && !broken_perf_cap(ident.family, ident.model) {
+                caps.intel_cap = ident.perf_capabilities;
+            }
+        }
+        caps
+    }
+
+    fn add_text(dir: &Kobject, name: &'static str, text: String) {
+        kobject_add_attr(dir, name, move || text.clone());
+    }
+
+    /// Replace the core-PMU devices under `devices` with the ones Linux
+    /// registers for `ident` and the topology `topology` returns.
+    ///
+    /// `topology` is called once now for the device set and attribute
+    /// visibility, and again on every read of a hybrid PMU's `cpus`.
+    pub(crate) fn populate_core_pmus<T>(devices: &Arc<Kobject>, ident: &X86PmuIdent, topology: T)
+    where
+        T: Fn() -> Topology + Clone + Send + Sync + 'static,
+    {
+        for name in ["cpu", "cpu_core", "cpu_atom"] {
+            devices.remove_child(name);
+        }
+        if !ident.intel {
+            populate_legacy_cpu(devices);
+            return;
+        }
+        if !ident.has_intel_pmu() {
+            // init_hw_perf_events: "no PMU driver, software events only".
+            return;
+        }
+        let topo = topology();
+        let model = intel_model(ident.family, ident.model, ident.version());
+        let events = event_map(ident, &model);
+        for &pmu in topo.pmus() {
+            let dir = get_or_create_child(devices, pmu.name());
+            add_text(&dir, "type", format!("{}\n", pmu.type_id()));
+            if topo.hybrid {
+                // intel_hybrid_get_attr_cpus: cpumap_print_to_pagebuf(true, ..).
+                let topology = topology.clone();
+                kobject_add_attr(&dir, "cpus", move || {
+                    bitmap_list(topology().cpus_of(pmu), u64::BITS as usize)
+                });
+            }
+            let caps = pmu_caps(ident, &topo, pmu);
+            populate_formats(&dir, ident, &topo, &model, pmu, &caps);
+            populate_events(&dir, ident, &topo, &model, pmu, &caps, &events);
+            let caps_dir = get_or_create_child(&dir, "caps");
+            // max_precise_show: x86_pmu_max_precise is 0 while
+            // `pebs_active` is clear, and NARF never allocates PEBS buffers
+            // (perf_event_open rejects precise_ip).
+            add_text(&caps_dir, "max_precise", "0\n".to_string());
+            // group_caps_gen: DEVICE_STRING_ATTR_RO(pmu_name) → "%s\n".
+            add_text(&caps_dir, "pmu_name", format!("{}\n", model.name));
+            // group_caps_lbr `branches` is hidden: lbr_is_visible needs
+            // x86_pmu.lbr_nr, and NARF has no LBR call-stack support.
+        }
+    }
+
+    /// `format/`: `x86_pmu.format_attrs`, then the `attr_update` groups
+    /// `group_format_evtsel_ext`, `group_format_acr` and (hybrid)
+    /// `hybrid_group_format_extra`.
+    fn populate_formats(
+        dir: &Arc<Kobject>,
+        ident: &X86PmuIdent,
+        topo: &Topology,
+        model: &IntelModel,
+        pmu: CorePmu,
+        caps: &PmuCaps,
+    ) {
+        let format = get_or_create_child(dir, "format");
+        // core_pmu (version 1) and an AnyThread-deprecated PMU use
+        // intel_arch_formats_attr; intel_pmu uses intel_arch3_formats_attr,
+        // which adds `any`.
+        let any = ident.version() >= 2 && !ident.anythread_deprecated();
+        for (name, text) in [
+            ("event", "config:0-7\n"),
+            ("edge", "config:18\n"),
+            ("pc", "config:19\n"),
+            ("inv", "config:23\n"),
+            ("cmask", "config:24-31\n"),
+        ] {
+            add_text(&format, name, text.to_string());
+        }
+        if any {
+            add_text(&format, "any", "config:21\n".to_string());
+        }
+        // evtsel_ext_is_visible always shows umask2_show's `umask`, which
+        // falls back to the plain field without ARCH_PERFMON_EVENTSEL_UMASK2.
+        let umask =
+            if caps.config_mask & ARCH_PERFMON_EVENTSEL_UMASK2 == ARCH_PERFMON_EVENTSEL_UMASK2 {
+                "config:8-15,40-47\n"
+            } else {
+                "config:8-15\n"
+            };
+        add_text(&format, "umask", umask.to_string());
+        if caps.config_mask & ARCH_PERFMON_EVENTSEL_EQ != 0 {
+            add_text(&format, "eq", "config:36\n".to_string());
+        }
+        if caps.intel_cap & PERF_CAP_RDPMC_METRICS_CLEAR != 0 {
+            add_text(&format, "metrics_clear", "config1:0\n".to_string());
+        }
+        // acr_is_visible.
+        if caps.acr {
+            add_text(&format, "acr_mask", "config2:0-63\n".to_string());
+        }
+        // hybrid_format_is_visible: the PMU has a CPU and the attr is its.
+        if let (Some(attrs), true) = (model.hybrid, topo.cpus_of(pmu) != 0) {
+            for HybridFormat(name, text, pmu_type) in attrs.extra_formats(ident.rtm) {
+                if pmu_type & hybrid_type(pmu) != 0 {
+                    add_text(&format, name, text.to_string());
+                }
+            }
+        }
+    }
+
+    /// `events/`: `x86_pmu_events_group` (`events_sysfs_show`, hidden by
+    /// `is_visible` when the event map has 0), then on a hybrid part
+    /// `hybrid_group_events_td`, `_mem` and `_tsx`.
+    #[allow(clippy::too_many_arguments)]
+    fn populate_events(
+        dir: &Arc<Kobject>,
+        ident: &X86PmuIdent,
+        topo: &Topology,
+        model: &IntelModel,
+        pmu: CorePmu,
+        caps: &PmuCaps,
+        events: &[u64; 10],
+    ) {
+        let events_dir = get_or_create_child(dir, "events");
+        for (name, &config) in GENERIC_EVENTS.into_iter().zip(events.iter()) {
+            if config != 0 {
+                add_text(&events_dir, name, x86_event_sysfs_show(config));
+            }
+        }
+        let Some(attrs) = model.hybrid.filter(|_| topo.hybrid) else {
+            return;
+        };
+        let this = hybrid_type(pmu);
+        let registered = attrs.registered();
+        let mine = |attr: &HybridEvent| attr.pmu_type & this != 0;
+        // hybrid_td_is_visible: only the big core's perf metrics gate it.
+        let td_visible = pmu != CorePmu::Core || caps.intel_cap & PERF_CAP_PERF_METRICS != 0;
+        // hybrid_tsx_is_visible: the PMU's first CPU has RTM.
+        let tsx_visible = topo.cpus_of(pmu) != 0 && ident.rtm;
+        let td = attrs.td().iter().filter(|_| td_visible);
+        let mem = attrs.mem().iter();
+        let tsx = ADL_HYBRID_TSX.iter().filter(|_| tsx_visible);
+        for attr in td.chain(mem).chain(tsx).filter(|attr| mine(attr)) {
+            add_text(
+                &events_dir,
+                attr.name,
+                events_hybrid_sysfs_show(attr, registered, this),
+            );
+        }
+    }
+
+    /// The `cpu` PMU NARF publishes for a non-Intel CPU: Linux's type and
+    /// Intel's architectural raw-event fields.
+    fn populate_legacy_cpu(devices: &Arc<Kobject>) {
+        let cpu = get_or_create_child(devices, "cpu");
+        add_text(&cpu, "type", "4\n".to_string());
+        let format = get_or_create_child(&cpu, "format");
+        for (name, text) in [
+            ("event", "config:0-7\n"),
+            ("umask", "config:8-15\n"),
+            ("edge", "config:18\n"),
+            ("any", "config:21\n"),
+            ("inv", "config:23\n"),
+            ("cmask", "config:24-31\n"),
+        ] {
+            add_text(&format, name, text.to_string());
+        }
+    }
 }
 
 // ── Desktop/laptop device classes (LED / power_supply / thermal / hwmon) ──
