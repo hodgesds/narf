@@ -304,7 +304,27 @@ impl Owner {
         }
         self.qualified_management_transmit(queue, frame, rate, policy)
             .await?;
-        let response = self.association_response(local, policy).await;
+        let status = match self.association_response(local, policy).await {
+            Ok(status) => status,
+            // A refusal or a silent AP leaves the re-disabled peer on its
+            // active link (mac80211 `ieee80211_destroy_assoc_data` with
+            // ASSOC_REJECTED / ASSOC_TIMEOUT keeps the authentication).
+            Err(error @ (ASSOC_REJECTED | ASSOC_TIMED_OUT)) => {
+                let reply = self
+                    .hardware
+                    .command_with_header_version(1, 0x18, &super::auth::disable_tx(true), 0)
+                    .await?;
+                if reply.payload.len() != 4
+                    || u32::from_le_bytes(reply.payload[..4].try_into().unwrap()) & 255 != 1
+                    || !self.hardware.idle_tx_binding(queue, 0, 15)
+                {
+                    return Err("association peer disable failed");
+                }
+                return Err(error);
+            }
+            // An invalid response or lost authority fails closed at once.
+            Err(error) => return Err(error),
+        };
         // Re-disable before any associated MAC/link update. A late/failed
         // response can never promote this private packet producer to data TX.
         let reply = self
@@ -316,17 +336,6 @@ impl Owner {
         {
             return Err("association peer disable failed");
         }
-        // A refusal or a silent AP leaves the disabled peer on its active
-        // link (`ieee80211_destroy_assoc_data` decides what follows).
-        let status = match response {
-            Err(error @ (ASSOC_REJECTED | ASSOC_TIMED_OUT)) => {
-                if !self.hardware.idle_tx_binding(queue, 0, 15) {
-                    return Err("association queue not terminal");
-                }
-                return Err(error);
-            }
-            response => response?,
-        };
         self.check_link_power(&policy()?)?;
         let peer = self
             .power

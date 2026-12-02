@@ -369,20 +369,45 @@ fn smoke_gen2_association_bound_aid_rate_status_and_header_validation() -> TestR
         for fault in 0..5 {
             let mut f = authenticated_fixture(false)?;
             let owner = f.owner.as_mut().unwrap();
-            let mut op =
-                pin!(owner.associate_legacy_using(b"net", SecurityMode::Open, || Ok(policy())));
-            until(2, op.as_mut(), &mut f.firmware, false)?;
-            let mut bad = response(false);
-            match fault {
-                0 => bad[76] = 0,
-                1 => bad[77] = 0,
-                2 => bad[74] = 13,
-                3 => bad[80] = 0x84,
-                _ => bad[79] = 2,
+            {
+                let mut op =
+                    pin!(owner.associate_legacy_using(b"net", SecurityMode::Open, || Ok(policy())));
+                until(2, op.as_mut(), &mut f.firmware, false)?;
+                let mut bad = response(false);
+                match fault {
+                    0 => bad[76] = 0,
+                    1 => bad[77] = 0,
+                    2 => bad[74] = 13,
+                    3 => bad[80] = 0x84,
+                    _ => bad[79] = 2,
+                };
+                f.firmware.inject(0xc1, 0, 0x8000, &bad);
+                if fault == 2 {
+                    // A refusal (status 13) re-disables the peer and returns
+                    // the owner to its active link (mac80211
+                    // ieee80211_destroy_assoc_data keeps the authentication).
+                    if !poll(op.as_mut()).is_pending() {
+                        return Err("association refusal skipped the peer re-disable");
+                    }
+                    inject(3, &mut f.firmware, false);
+                    if poll(op.as_mut()) != Poll::Ready(Err(ASSOC_REJECTED)) {
+                        return Err("association refusal not reported as a rejection");
+                    }
+                } else if !matches!(poll(op.as_mut()), Poll::Ready(Err(_))) {
+                    return Err("invalid bound association AID/status/rates/IE accepted");
+                }
+            }
+            let expected = if fault == 2 {
+                Phase::LinkActive
+            } else {
+                // An invalid response fails closed at once.
+                Phase::Failed
             };
-            f.firmware.inject(0xc1, 0, 0x8000, &bad);
-            if !matches!(poll(op.as_mut()), Poll::Ready(Err(_))) {
-                return Err("invalid bound association AID/status/rates/IE accepted");
+            if owner.phase() != expected
+                || owner.associated_station().is_some()
+                || fault == 2 && !owner.hardware.idle_tx_binding(23, 0, 15)
+            {
+                return Err("association refusal/invalid response left the wrong owner");
             }
         }
         let mut f = authenticated_fixture(false)?;
