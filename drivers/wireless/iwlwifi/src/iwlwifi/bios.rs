@@ -585,6 +585,38 @@ pub(super) fn pwr_limit(platform: &mut impl Platform) -> u64 {
     reader.splc()
 }
 
+/// `IWL_DSBR_FW_MODIFIED_URM_MASK`, `IWL_DSBR_PERMANENT_URM_MASK`.
+const DSBR_FW_MODIFIED_URM: u32 = 1 << 8;
+const DSBR_PERMANENT_URM: u32 = 1 << 9;
+
+pub(super) use super::boot_context::BootConfig;
+
+/// The BIOS boot configuration after the UEFI lock check, which
+/// `iwl_m{vm,ld}_get_bios_tables` reads first at op-mode start.
+pub(super) fn boot_config(platform: &mut impl Platform, profile: Profile) -> BootConfig {
+    let mut reader = Reader { platform, lock: 0 };
+    reader.glai();
+    let mut config = BootConfig::default();
+    if profile.mld {
+        config.phy_filters = reader.phy_filters(true).unwrap_or_default();
+    }
+    if profile.integrated && profile.bz {
+        // iwl_bios_get_dsbr failing leaves dsbr 0.
+        let dsbr = reader.dsbr().unwrap_or(0);
+        config.urm_fw_dependent = dsbr & DSBR_FW_MODIFIED_URM != 0;
+        config.urm_permanent = dsbr & DSBR_PERMANENT_URM != 0;
+    }
+    if profile.ax210 {
+        if let Some(step) = reader.step() {
+            config.step = step;
+        }
+    }
+    if profile.mld {
+        config.ext_32khz = reader.eckv().is_some_and(|value| value != 0);
+    }
+    config
+}
+
 /// `iwl_bios_get_eckv` alone (after the UEFI lock check): a valid external
 /// 32K clock (`mvm->ext_clock_valid`).
 pub(super) fn eckv_valid(platform: &mut impl Platform) -> bool {

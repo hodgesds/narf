@@ -122,6 +122,20 @@ pub(super) fn pwr_limit_for(device: BusDevice, pci: &Cap<BusDeviceCap, Write>) -
     bios::pwr_limit(&mut platform)
 }
 
+/// The BIOS boot configuration at the exact endpoint (all-default when
+/// unavailable).
+#[inline(never)]
+pub(super) fn boot_config_for(
+    device: BusDevice,
+    pci: &Cap<BusDeviceCap, Write>,
+    profile: Profile,
+) -> bios::BootConfig {
+    let mut platform = Native {
+        metadata: PciMetadata::discover(pci, device).map_err(error),
+    };
+    bios::boot_config(&mut platform, profile)
+}
+
 /// ECKV at the exact endpoint (`iwl_bios_get_eckv`; false when unavailable).
 pub(super) fn ext_clock_valid_for(device: BusDevice, pci: &Cap<BusDeviceCap, Write>) -> bool {
     let mut platform = Native {

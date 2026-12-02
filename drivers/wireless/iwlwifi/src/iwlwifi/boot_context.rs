@@ -64,6 +64,37 @@ pub fn context(
 /// descriptors (the debug destination bits are added at start).
 pub const SCRATCH_CONTROL_FLAGS: u32 = (1 << 16) | (1 << 17) | (3 << 18);
 
+/// `control.control_flags_ext` and `step_cfg` (`mbx_addr_0/1`) offsets
+/// in `struct iwl_prph_scratch_ctrl_cfg`.
+pub const SCRATCH_CONTROL_FLAGS_EXT: usize = 12;
+pub const SCRATCH_STEP_CFG: usize = 76;
+
+/// What the op mode reads from the BIOS before the firmware starts
+/// (`trans->conf` and `fwrt->phy_filters`): `iwl_bios_setup_step` (DSBR,
+/// integrated Bz and later), `iwl_uefi_get_step_table` (AX210 and later),
+/// mld's ECKV (`iwl_mld_configure_trans`: `ext_32khz_clock_valid`) and its
+/// PHY filters (`iwl_bios_get_phy_filters`, WPFC).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BootConfig {
+    pub urm_fw_dependent: bool,
+    pub urm_permanent: bool,
+    pub ext_32khz: bool,
+    /// `mbx_addr_0_step`, `mbx_addr_1_step`.
+    pub step: [u32; 2],
+    /// `struct iwl_phy_specific_cfg` (mld only; zero without WPFC).
+    pub phy_filters: [u32; 4],
+}
+
+impl BootConfig {
+    /// `iwl_prph_scratch_control.control_flags_ext`: `URM_FW` (bit 4),
+    /// `URM_PERM` (bit 5), `32KHZ_CLK_VALID` (bit 8).
+    pub fn control_flags_ext(&self) -> u32 {
+        u32::from(self.urm_fw_dependent) << 4
+            | u32::from(self.urm_permanent) << 5
+            | u32::from(self.ext_32khz) << 8
+    }
+}
+
 pub fn scratch(hw_rev: u16, free: u64) -> [u8; SCRATCH_BYTES] {
     let mut out = [0; SCRATCH_BYTES];
     put16(&mut out, 0, hw_rev);

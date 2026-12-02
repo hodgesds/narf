@@ -555,6 +555,58 @@ fn uefi_ewrd_ppag_extents() -> Result<(), &'static str> {
 fn check(f: fn() -> Result<(), &'static str>) -> TestResult {
     f().map_or_else(TestResult::Fail, |()| TestResult::Pass)
 }
+/// The op mode's BIOS boot configuration (`iwl_bios_setup_step`,
+/// `iwl_uefi_get_step_table`, mld ECKV and WPFC) and its scratch flags.
+fn boot_config_follows_linux() -> Result<(), &'static str> {
+    let mut fake = Fake {
+        acpi: vec![
+            (Method::Eckv, table(0, &[7, 1])),
+            (Method::Dsbr, table(1, &[7, 0x300])),
+            (Method::Wpfc, table(0, &[7, 1, 2, 3, 4])),
+        ],
+        uefi: vec![(name::STEP, Guid::WifiBt, vec![1, 0, 2, 3, 4, 5])],
+        ..Fake::default()
+    };
+    let config = boot_config(&mut fake, mld());
+    if config
+        != (BootConfig {
+            urm_fw_dependent: true,
+            urm_permanent: true,
+            ext_32khz: true,
+            step: [1 | 2 << 8 | 3 << 16 | 4 << 24, 5],
+            phy_filters: [1, 2, 3, 4],
+        })
+        || config.control_flags_ext() != (1 << 4 | 1 << 5 | 1 << 8)
+    {
+        return Err("mld boot configuration differs from Linux");
+    }
+    // AX210 (mvm): STEP only; Gen2: nothing.
+    let ax210 = Profile {
+        ax210: true,
+        ..mvm()
+    };
+    let config = boot_config(&mut fake, ax210);
+    if config.step[1] != 5 || config.control_flags_ext() != 0 || config.phy_filters != [0; 4] {
+        return Err("AX210 boot configuration differs from mvm/ops.c");
+    }
+    if boot_config(&mut fake, mvm()) != BootConfig::default() {
+        return Err("Gen2 boot configuration read");
+    }
+    // Discrete Bz (BE200): no DSBR; a STEP revision other than 1 is ignored.
+    fake.uefi[0].2[0] = 2;
+    let discrete = Profile {
+        integrated: false,
+        ..mld()
+    };
+    let config = boot_config(&mut fake, discrete);
+    if config.urm_fw_dependent || config.urm_permanent || config.step != [0; 2] {
+        return Err("discrete Bz DSBR or bad STEP revision used");
+    }
+    Ok(())
+}
+fn smoke_iwl_bios_boot_config_follows_linux() -> TestResult {
+    check(boot_config_follows_linux)
+}
 fn smoke_iwl_bios_uefi_first_only_when_glai_locked() -> TestResult {
     check(uefi_first_only_when_glai_locked)
 }
@@ -582,6 +634,10 @@ fn smoke_iwl_bios_uefi_ewrd_and_ppag_extents() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/iwlwifi/bios",
     smoke_iwl_bios_uefi_first_only_when_glai_locked
+);
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/bios",
+    smoke_iwl_bios_boot_config_follows_linux
 );
 kernel_test_in!(
     "drivers/wireless/iwlwifi/bios",

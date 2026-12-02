@@ -34,6 +34,8 @@ pub(in crate::iwlwifi) struct Thermal {
     /// The running image's error tables and version (runtime_fw_dump.rs).
     pub(super) error_tables: super::super::fw_dump::ErrorTables,
     pub(super) fw_version: Option<(u32, u32, u32)>,
+    /// The BIOS boot configuration, read once (runtime_mld_power.rs).
+    pub(super) boot_config: Option<super::super::boot_context::BootConfig>,
 }
 
 impl core::fmt::Debug for Thermal {

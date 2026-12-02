@@ -167,6 +167,35 @@ impl Hardware {
         Ok(())
     }
 
+    /// The BIOS boot configuration (bios.rs `boot_config`), read at the
+    /// first Gen3 start as Linux reads it at op-mode start and kept across
+    /// restarts. Gen2 (context-info v1 has none of it) and models keep the
+    /// defaults.
+    #[inline(never)]
+    pub(in crate::iwlwifi) fn bios_boot_config(
+        &mut self,
+    ) -> super::super::boot_context::BootConfig {
+        if self.format == rx_rfh::CompletionFormat::Qu {
+            return Default::default();
+        }
+        if let Some(config) = self.thermal.as_ref().and_then(|t| t.boot_config) {
+            return config;
+        }
+        #[cfg(any(test, feature = "kernel-test"))]
+        if model::is_model(self) {
+            return Default::default();
+        }
+        let config = super::super::mld_platform::boot_config_for(
+            self.device,
+            &self.cap,
+            self.bios_profile(),
+        );
+        self.thermal
+            .get_or_insert_with(Default::default)
+            .boot_config = Some(config);
+        config
+    }
+
     /// AX210 (mvm API89) `iwl_mvm_get_bios_tables`' ECKV, read once at boot
     /// before the first POWER_TABLE (`iwl_mvm_power_update_device`): the
     /// 32K clock flag of every later device power command too. mld (Bz/Sc)

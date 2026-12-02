@@ -1288,6 +1288,9 @@ impl Hardware {
         self.resources.rx.publish(&mut self.mmio)?;
         dma_barrier();
         self.debug_early(parsed);
+        if self.format != rx_rfh::CompletionFormat::Qu {
+            self.write_scratch_bios();
+        }
         let boot = &self.resources.boot;
         if self.format == rx_rfh::CompletionFormat::Qu {
             super::context_v1::publish(&mut self.mmio, boot.context.dma_addr().raw())
@@ -1317,6 +1320,25 @@ impl Hardware {
         }
         self.finish_boot(parsed).await
     }
+    /// `iwl_pcie_ctxt_info_v2_alloc`'s BIOS fields: `control_flags_ext`
+    /// (DSBR URM bits, ECKV 32K clock) and `step_cfg` (UEFI STEP).
+    #[inline(never)]
+    fn write_scratch_bios(&mut self) {
+        let config = self.bios_boot_config();
+        let mut step = [0; 8];
+        boot_context::put32(&mut step, 0, config.step[0]);
+        boot_context::put32(&mut step, 4, config.step[1]);
+        if let Some(scratch) = self.resources.boot.scratch.as_ref() {
+            write_dma(
+                scratch,
+                boot_context::SCRATCH_CONTROL_FLAGS_EXT,
+                &config.control_flags_ext().to_le_bytes(),
+            );
+            write_dma(scratch, boot_context::SCRATCH_STEP_CFG, &step);
+            dma_barrier();
+        }
+    }
+
     async fn finish_boot(&mut self, parsed: &ParsedUcode<'_>) -> Result<[u8; 6], &'static str> {
         use super::regs::*;
         self.eht_source = None;
@@ -1396,6 +1418,14 @@ impl Hardware {
             boot_context::put32(&mut phy, 0, parsed.api.phy_config);
             boot_context::put32(&mut phy, 4, parsed.api.calibration[0]);
             boot_context::put32(&mut phy, 8, parsed.api.calibration[1]);
+            if size == 28 {
+                // iwl_mld_send_phy_cfg_cmd: phy_specific_cfg = the BIOS
+                // phy filters (WPFC).
+                let filters = self.bios_boot_config().phy_filters;
+                for (index, filter) in filters.iter().enumerate() {
+                    boot_context::put32(&mut phy, 12 + 4 * index, *filter);
+                }
+            }
             self.command(1, 0x6a, &phy).await?;
             self.wait_notification(0, 4, 2000).await?;
         }
