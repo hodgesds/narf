@@ -465,8 +465,14 @@ A missing exact endpoint produces `None`; an ancestor never supplies its
 policy tables. Root/topology ambiguity, firmware evaluation failure and
 unavailable/revoked authority remain distinct diagnostics.
 
-`object(PciMetadataKey::{Wrds,Ewrd,Wgds,Ppag})` returns the actual optional
-`narf_aml::Value` from the selected known endpoint object. Every query runs
+`object(PciMetadataKey::{Wrds,Ewrd,Wgds,Ppag,Wtas,Wrdd,Splc,Eckv,Wbem,Dsbr,
+Glai,Wpfc})` returns the actual optional `narf_aml::Value` from the selected
+known endpoint object (Linux `iwlwifi/fw/acpi.h` method names).
+`dsm(PciDsm::IntelWifi, function)` executes the exact endpoint's `_DSM` with
+the fixed Intel Wi-Fi GUID F21202BF-8F78-4DC6-A5B3-1F738E285ADE, revision 0
+and an empty argument package, as `acpi_evaluate_dsm(.., NULL)` does; an
+absent endpoint or `_DSM` is `Ok(None)`, a failing or void `_DSM` a firmware
+error. Callers choose only the function index, never a GUID or arguments. Every query runs
 inside both current endpoint and retained platform invocations, including
 queries whose cached endpoint is absent. Existing firmware errors cannot
 become absent optional data. Firmware methods may have supported side effects;
