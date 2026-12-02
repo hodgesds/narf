@@ -288,6 +288,205 @@ impl PendingReconf {
     }
 }
 
+/// RECONF per-STA profile control bits for the AP removal path
+/// (ieee80211-eht.h).
+const MLE_STA_RECONF_CONTROL_AP_REM_TIMER_PRESENT: u16 = 0x0040;
+const MLE_STA_RECONF_CONTROL_OPERATION_PARAMS_PRESENT: u16 = 0x0800;
+
+/// RECONF common-info presence bit beyond those the request builder uses.
+const MLC_RECONF_PRES_EXT_MLD_CAPA_OP: u16 = 0x0080;
+
+/// Element Fragment (`WLAN_EID_FRAGMENT`).
+const ELEMENT_FRAGMENT: u8 = 242;
+
+/// parse.c: the Reconfiguration Multi-Link element body (after the
+/// extension id) of an element stream, reassembled from the Fragment
+/// elements that follow a 255-octet element; the last one wins.
+fn reconf_body(mut ies: &[u8]) -> Option<Vec<u8>> {
+    let mut found: Option<Vec<u8>> = None;
+    let mut continuing = false;
+    while ies.len() >= 2 {
+        let len = usize::from(ies[1]);
+        let Some(body) = ies.get(2..2 + len) else {
+            break;
+        };
+        let id = ies[0];
+        ies = &ies[2 + len..];
+        if id == ELEMENT_FRAGMENT && continuing {
+            if let Some(reconf) = found.as_mut() {
+                reconf.extend_from_slice(body);
+            }
+            continuing = len == 255;
+            continue;
+        }
+        continuing = false;
+        if id == 255
+            && body.first() == Some(&ML_EXT_ID)
+            && body
+                .get(1)
+                .is_some_and(|c| u16::from(c & 7) == ML_CONTROL_TYPE_RECONF)
+        {
+            found = Some(body[1..].to_vec());
+            continuing = len == 255;
+        }
+    }
+    found
+}
+
+/// ieee80211-eht.h `ieee80211_mle_size_ok` for a RECONF element body
+/// (control onwards): the common-info length covers its present fields.
+fn reconf_size_ok(body: &[u8]) -> bool {
+    let Some(control) = body.get(..2).map(|c| u16::from_le_bytes([c[0], c[1]])) else {
+        return false;
+    };
+    let mut common = 1;
+    for (bit, len) in [
+        (MLC_RECONF_PRES_MLD_MAC_ADDR, 6),
+        (MLC_RECONF_PRES_EML_CAPA, 2),
+        (MLC_RECONF_PRES_MLD_CAPA_OP, 2),
+        (MLC_RECONF_PRES_EXT_MLD_CAPA_OP, 2),
+    ] {
+        if control & bit != 0 {
+            common += len;
+        }
+    }
+    let Some(&common_len) = body.get(2) else {
+        return false;
+    };
+    body.len() >= 2 + common
+        && usize::from(common_len) >= common
+        && usize::from(common_len) <= body.len() - 2
+}
+
+/// ieee80211-eht.h `ieee80211_mle_reconf_sta_prof_size_ok` over a
+/// per-STA profile subelement's data.
+fn reconf_sta_prof_size_ok(data: &[u8]) -> bool {
+    if data.len() < 3 {
+        return false;
+    }
+    let control = u16::from_le_bytes([data[0], data[1]]);
+    let mut info_len = 1;
+    if control & MLE_STA_RECONF_CONTROL_STA_MAC_ADDR_PRESENT != 0 {
+        info_len += 6;
+    }
+    if control & MLE_STA_RECONF_CONTROL_AP_REM_TIMER_PRESENT != 0 {
+        info_len += 2;
+    }
+    if control & MLE_STA_RECONF_CONTROL_OPERATION_PARAMS_PRESENT != 0 {
+        info_len += 2;
+    }
+    let sta_info_len = usize::from(data[2]);
+    sta_info_len >= info_len && 2 + sta_info_len <= data.len()
+}
+
+/// The AP MLD's announced link removal in one beacon (mlme.c
+/// `ieee80211_ml_reconfiguration`): every per-STA profile names a link
+/// being removed (mac80211 does not look at the operation type) with its
+/// AP Removal Timer (0 when absent: immediate). `None` without a
+/// Reconfiguration element or with an undersized profile, which mac80211
+/// ignores without cancelling a planned removal.
+pub(super) fn ap_removal(ies: &[u8]) -> Option<(u16, [u16; 15])> {
+    let body = reconf_body(ies)?;
+    if !reconf_size_ok(&body) {
+        return None;
+    }
+    let mut removed = 0u16;
+    let mut timers = [0u16; 15];
+    let mut rest = &body[2 + usize::from(body[2])..];
+    while rest.len() >= 2 {
+        let len = usize::from(rest[1]);
+        let Some(data) = rest.get(2..2 + len) else {
+            break;
+        };
+        let id = rest[0];
+        rest = &rest[2 + len..];
+        if id != MLE_SUBELEM_PER_STA_PROFILE {
+            continue;
+        }
+        if !reconf_sta_prof_size_ok(data) {
+            return None;
+        }
+        let control = u16::from_le_bytes([data[0], data[1]]);
+        let link_id = (control & MLE_STA_RECONF_CONTROL_LINK_ID) as u8;
+        if link_id >= MLD_MAX_NUM_LINKS {
+            continue;
+        }
+        removed |= 1 << link_id;
+        let mut pos = 3;
+        if control & MLE_STA_RECONF_CONTROL_STA_MAC_ADDR_PRESENT != 0 {
+            pos += 6;
+        }
+        if control & MLE_STA_RECONF_CONTROL_AP_REM_TIMER_PRESENT != 0 {
+            timers[usize::from(link_id)] = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        }
+    }
+    Some((removed, timers))
+}
+
+/// `ifmgd->removed_links` and `ml_reconf_work`: a link removal the AP
+/// MLD announced, due when the earliest removal timer expires, and the
+/// links removed since the device last reported them
+/// (`cfg80211_links_removed`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ApRemoval {
+    pub removed: u16,
+    pub due_ms: Option<u64>,
+    pub reported: u16,
+}
+
+impl ApRemoval {
+    /// mlme.c `ieee80211_ml_reconfiguration` after parsing: only valid
+    /// links count; none cancels a planned removal. The delay is the
+    /// first non-zero `beacon_int * (timer - 1)` TU, else the smallest,
+    /// as mac80211 computes it; `beacon_int(link)` is the link's beacon
+    /// interval in TU.
+    pub(super) fn beacon(
+        &mut self,
+        parsed: Option<(u16, [u16; 15])>,
+        valid: u16,
+        beacon_int: impl Fn(u8) -> Option<u16>,
+        now_ms: u64,
+    ) {
+        let Some((removed, timers)) = parsed else {
+            return;
+        };
+        let mut removed = removed & valid;
+        if removed == 0 {
+            self.removed = 0;
+            self.due_ms = None;
+            return;
+        }
+        let mut delay = 0u32;
+        for link in 0..15u8 {
+            if removed & (1 << link) == 0 {
+                continue;
+            }
+            let Some(interval) = beacon_int(link) else {
+                removed &= !(1 << link);
+                continue;
+            };
+            let timer = timers[usize::from(link)];
+            let link_delay = if timer < 1 {
+                0
+            } else {
+                u32::from(interval) * u32::from(timer - 1)
+            };
+            delay = if delay == 0 {
+                link_delay
+            } else {
+                delay.min(link_delay)
+            };
+        }
+        self.removed = removed;
+        self.due_ms = Some(now_ms + u64::from(delay) * 1024 / 1000);
+    }
+
+    /// The removal whose work is due.
+    pub(super) fn due(&self, now_ms: u64) -> Option<u16> {
+        self.due_ms.filter(|at| now_ms >= *at).map(|_| self.removed)
+    }
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "sc_ml_reconf_tests.rs"]
 mod tests;

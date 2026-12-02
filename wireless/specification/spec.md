@@ -2326,6 +2326,12 @@ P2P-client netdev (-EOPNOTSUPP otherwise), connected (-ENOLINK), both
 required (-EINVAL), and calls `set_ttlm(TtlmParams { dlink, ulink })`
 (default -EOPNOTSUPP, `rdev_set_ttlm`). The command is not listed in the
 wiphy command set (nl80211.c does not list it either).
+`nl80211::notify_links_removed(name, links)` is `cfg80211_links_removed`:
+NL80211_CMD_LINKS_REMOVED (154) on the MLME group with WIPHY, IFINDEX and
+`NL80211_ATTR_MLO_LINKS` nesting entry `link_id + 1` per removed link with
+its `MLO_LINK_ID`. `association::mlo::BasicMultiLink::from_ies` reads only
+the Basic Multi-Link element: elements of another Multi-Link type and
+their fragments are skipped (parse.c), a second Basic element is refused.
 
 `wiphy_mac_addresses()` supplies a multi-vdev radio's preallocated address
 pool; a pool with more than one member is emitted as nested

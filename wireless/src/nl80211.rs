@@ -378,6 +378,44 @@ pub fn notify_cqm_packet_loss(name: &str, peer: [u8; 6], packets: u32) {
 /// `cfg80211_cqm_beacon_loss_notify`: the driver's beacon-loss threshold
 /// was crossed (`cfg80211_prepare_cqm` with no peer address, then the
 /// `NL80211_ATTR_CQM_BEACON_LOSS_EVENT` flag). Userspace owns any roam.
+/// `cfg80211_links_removed`: NL80211_CMD_LINKS_REMOVED (154) on the MLME
+/// group with `NL80211_ATTR_MLO_LINKS` nesting entry `link_id + 1` per
+/// removed link with its `NL80211_ATTR_MLO_LINK_ID`.
+pub fn notify_links_removed(name: &str, links: u16) {
+    const LINKS_REMOVED: u8 = 154;
+    let Some(ifindex) = narf_net::netlink_route::ifindex_for_name(name) else {
+        return;
+    };
+    let Some(net) = narf_net::iface::lookup(name) else {
+        return;
+    };
+    let Some(wiphy) = wiphy_for_name(name) else {
+        return;
+    };
+    if links == 0 {
+        return;
+    }
+    let mut nested = Vec::new();
+    for link_id in (0..15u8).filter(|link| links & (1 << link) != 0) {
+        let mut entry = Vec::new();
+        push_attr(&mut entry, NL80211_ATTR_MLO_LINK_ID, &[link_id]);
+        push_attr(&mut nested, (u16::from(link_id) + 1) | NLA_F_NESTED, &entry);
+    }
+    let mut attrs = Vec::new();
+    push_attr(&mut attrs, NL80211_ATTR_WIPHY, &wiphy.to_ne_bytes());
+    push_attr(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
+    push_attr(&mut attrs, NL80211_ATTR_MLO_LINKS | NLA_F_NESTED, &nested);
+    narf_net::netlink_generic::publish_event(
+        NL80211_FAMILY_ID,
+        19,
+        net.net_ns_id,
+        GenlReply {
+            command: LINKS_REMOVED,
+            attrs,
+        },
+    );
+}
+
 pub fn notify_cqm_beacon_loss(name: &str) {
     const NOTIFY_CQM: u8 = 64;
     const ATTR_CQM: u16 = 94;

@@ -321,3 +321,91 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/mlo",
     smoke_iwl_mld_ml_reconfiguration_response
 );
+
+/// A beacon's Reconfiguration MLE: control RECONF | MLD MAC present,
+/// common info length 7, then one per-STA profile per `(link, timer)`
+/// (`None`: no AP Removal Timer).
+fn reconf_beacon(profiles: &[(u8, Option<u16>)]) -> Vec<u8> {
+    let mut body = alloc::vec![ML_EXT_ID, 0x12, 0x00, 7, 2, 0, 0, 0, 0, 0x20];
+    for (link, timer) in profiles {
+        let mut control = u16::from(*link);
+        let mut info = alloc::vec![1u8];
+        if let Some(timer) = timer {
+            control |= 0x0040;
+            info.extend_from_slice(&timer.to_le_bytes());
+        }
+        info[0] = info.len() as u8;
+        body.push(MLE_SUBELEM_PER_STA_PROFILE);
+        body.push((2 + info.len()) as u8);
+        body.extend_from_slice(&control.to_le_bytes());
+        body.extend_from_slice(&info);
+    }
+    // A Basic MLE beside it is not a reconfiguration.
+    let mut ies = alloc::vec![255, body.len() as u8];
+    ies.extend_from_slice(&body);
+    ies.extend_from_slice(&[255, 10, ML_EXT_ID, 0x10, 0, 7, 2, 0, 0, 0, 0, 0x20]);
+    ies
+}
+
+fn smoke_iwl_mld_ap_link_removal_timer_and_cancel() -> TestResult {
+    // Link 2 removed in 5 beacons, link 4 (not valid) ignored.
+    let parsed = ap_removal(&reconf_beacon(&[(2, Some(5)), (4, Some(1))]));
+    let mut timers = [0u16; 15];
+    timers[2] = 5;
+    timers[4] = 1;
+    if parsed != Some((0b10100, timers)) {
+        return TestResult::Fail("Reconfiguration MLE per-STA profiles");
+    }
+    // ieee80211_ml_reconfiguration: beacon_int * (timer - 1) TU.
+    let mut removal = ApRemoval::default();
+    removal.beacon(parsed, 0b0110, |_| Some(100), 1000);
+    if removal.removed != 0b0100 || removal.due(1408).is_some() || removal.due(1409) != Some(0b0100)
+    {
+        return TestResult::Fail("AP removal timer");
+    }
+    // A Reconfiguration MLE naming no valid link cancels it; a beacon
+    // without one, or with an undersized profile, changes nothing.
+    let mut cancelled = removal;
+    cancelled.beacon(
+        ap_removal(&reconf_beacon(&[(4, None)])),
+        0b0110,
+        |_| Some(100),
+        1100,
+    );
+    if cancelled.removed != 0 || cancelled.due(5000).is_some() {
+        return TestResult::Fail("cancelled AP removal still due");
+    }
+    let mut undersized = reconf_beacon(&[(2, Some(5))]);
+    // sta_info_len 1 although the AP Removal Timer is present.
+    undersized[16] = 1;
+    if ap_removal(&undersized).is_some() || ap_removal(&[]).is_some() {
+        return TestResult::Fail("undersized or absent Reconfiguration MLE parsed");
+    }
+    // No timer (or a timer of 0) is an immediate removal; the first
+    // non-zero delay is kept over an earlier zero one.
+    let mut now = ApRemoval::default();
+    now.beacon(
+        ap_removal(&reconf_beacon(&[(1, None)])),
+        0b0110,
+        |_| Some(100),
+        1000,
+    );
+    if now.due(1000) != Some(0b0010) {
+        return TestResult::Fail("immediate AP removal not due");
+    }
+    let mut mixed = ApRemoval::default();
+    mixed.beacon(
+        ap_removal(&reconf_beacon(&[(1, Some(0)), (2, Some(3))])),
+        0b0110,
+        |_| Some(100),
+        1000,
+    );
+    if mixed.removed != 0b0110 || mixed.due(1203).is_some() || mixed.due(1204).is_none() {
+        return TestResult::Fail("mac80211 removal delay selection");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/mlo",
+    smoke_iwl_mld_ap_link_removal_timer_and_cancel
+);

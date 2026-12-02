@@ -279,6 +279,9 @@ pub(super) struct NegotiatedTtlm {
     dialog_token_alloc: u8,
     response_deadline_ms: Option<u64>,
     ap_mld_capa_op: u16,
+    /// `ifmgd->removed_links` and its work (sc_ml_reconf.rs), kept with
+    /// the other per-association MLO link state.
+    pub(super) removal: super::sc_ml_reconf::ApRemoval,
 }
 
 impl NegotiatedTtlm {

@@ -896,6 +896,16 @@ impl Session {
         Ok(())
     }
 
+    /// Links the AP MLD removed (ML reconfiguration) no longer receive
+    /// group keys: their MLO GTK/IGTK KDEs are not required any more.
+    pub(super) fn remove_further_links(&mut self, links: u16) {
+        for link in &mut self.further {
+            if links & (1 << link.context.link_id()) != 0 {
+                link.accepted = false;
+            }
+        }
+    }
+
     /// Echo `rsn` (the exact association-request RSNE body) in message 2
     /// instead of the AKM default, as wpa_supplicant echoes `assoc_wpa_ie`
     /// (IEEE 802.11-2020 12.7.6.3). Pairwise rekeys keep the same body.

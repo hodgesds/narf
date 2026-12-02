@@ -135,7 +135,9 @@ impl Connection {
     pub(super) fn ttlm_maintenance_due(&self) -> bool {
         let now = now_ms();
         self.mld.is_some()
-            && (self.neg_ttlm.timed_out(now) || self.ttlm.switch_at_ms.is_some_and(|at| now >= at))
+            && (self.neg_ttlm.timed_out(now)
+                || self.ttlm.switch_at_ms.is_some_and(|at| now >= at)
+                || self.neg_ttlm.removal.due(now).is_some())
     }
 
     /// The facts `Device::set_ttlm` checks synchronously

@@ -7556,6 +7556,46 @@ Tests (unexecuted): `drivers/wireless/iwlwifi/ftm`
 `smoke_iwl_ftm_responder_config_layouts`,
 `smoke_iwl_ftm_responder_dynamic_config`.
 
+### 3.161 AP-initiated ML link removal (B27, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** mac80211 `mlme.c` `ieee80211_ml_reconfiguration` (from
+`ieee80211_rx_mgmt_beacon`), `ieee80211_ml_reconf_work`; `parse.c` (one
+element per Multi-Link type); `ieee80211-eht.h` `ieee80211_mle_size_ok`,
+`ieee80211_mle_reconf_sta_prof_size_ok`; cfg80211
+`cfg80211_links_removed`. Code: `sc_ml_reconf.rs` (`ap_removal`,
+`ApRemoval`), `connection_ml_reconf.rs`, narf-wireless
+`nl80211::notify_links_removed`.
+
+**Behaviour.** Every beacon of an MLD association is searched for the
+Reconfiguration Multi-Link element (type 2, defragmented). Each per-STA
+profile names a removed link (mac80211 ignores the operation type) with
+its AP Removal Timer; an undersized profile or no element changes
+nothing, and an element naming no valid link cancels a planned removal.
+The removal is due after the first non-zero `beacon_int * (timer - 1)`
+TU (else the smallest), as mac80211 computes it. When due: no usable link
+left disconnects; a removed active link is left first through the
+active-link request (kept dormant meanwhile; mac80211 sets the active
+links inside the same work); then the link leaves the valid links, its
+group keys are no longer required by the session, the dormant bit is
+cleared, NL80211_CMD_LINKS_REMOVED (154, MLO_LINKS nesting MLO_LINK_ID per
+link) is sent and the reported MLO connection drops the link. No firmware
+command is involved beyond the ordinary link deactivation. narf-wireless
+`BasicMultiLink::from_ies` now skips Multi-Link elements of other types
+(and their fragments), so a Reconfiguration MLE beside the Basic MLE no
+longer fails the beacon's Basic MLE parse.
+
+**Not covered.** Removal of the native association link disconnects
+(it holds FWlink0/STA0; mac80211 continues on another link). Station
+ML reconfiguration (NL80211_CMD_ASSOC_MLO_RECONF,
+`ieee80211_mgd_assoc_ml_reconf`) is not offered: adding links needs the
+response's per-STA profile admission and the Group Key Data that mac80211
+hands to the supplicant (in-driver here), so the command is not listed and
+LINK_RECONF_SUPPORT stays unadvertised. The request builder and response
+parser in `sc_ml_reconf.rs` follow Linux and are fixture-tested only.
+Tests (unexecuted): `smoke_iwl_mld_ap_link_removal_timer_and_cancel`
+(`drivers/wireless/iwlwifi/mlo`), `smoke_mld_basic_mle_beside_reconfiguration_mle`
+(narf-wireless association).
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`

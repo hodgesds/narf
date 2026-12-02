@@ -2707,6 +2707,8 @@ impl Connection {
                 ) {
                     let valid = self.mld_valid_links() | 1 << mld.association().spec_link;
                     self.emlsr.update_bss_param(link, ies, valid);
+                    // mlme.c ieee80211_ml_reconfiguration (connection_ml_reconf.rs).
+                    self.ml_reconf_beacon(ies, valid);
                     // mlme.c ieee80211_process_adv_ttlm with the beacon TSF.
                     let tsf = u64::from_le_bytes(
                         mpdu.body(24, 0)
@@ -3390,6 +3392,7 @@ impl Connection {
         };
         let valid = self.mld_valid_links() | 1 << mld.association().spec_link;
         self.check_neg_ttlm_timeout()?;
+        self.service_ml_reconf()?;
         if let Some((active, dormant)) = self.ttlm.due(now_ms(), valid) {
             let current = self.mld_active_links();
             match self
@@ -4491,6 +4494,8 @@ fn ensure_domain() -> Result<narf_wireless::reg::RegulatoryDomain, &'static str>
 pub(super) mod channel_switch;
 #[path = "connection_external.rs"]
 mod external;
+#[path = "connection_ml_reconf.rs"]
+mod ml_reconf;
 #[path = "connection_ttlm.rs"]
 pub(super) mod negotiated_ttlm;
 #[cfg(feature = "builtin")]

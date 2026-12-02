@@ -1192,6 +1192,16 @@ impl Device {
                 }
             }
             self.publish_statistics(connection, hardware);
+            // mlme.c ieee80211_ml_reconf_work -> cfg80211_links_removed.
+            let removed = connection.take_links_removed();
+            if removed != 0 {
+                if let Some(mlo) = self.mlo_report.lock().as_mut() {
+                    mlo.links.retain(|link| removed & (1 << link.link_id) == 0);
+                }
+                if self.current_owner() {
+                    narf_wireless::nl80211::notify_links_removed(self.name(), removed);
+                }
+            }
             // cfg80211_ch_switch_started_notify / cfg80211_ch_switch_notify.
             while let Some(event) = connection.take_channel_switch_event() {
                 if self.current_owner() {
