@@ -6683,6 +6683,38 @@ scans off the joined channel, IBSS CSA/DFS, more than 8 peers, Gen2/API77
 `drivers/wireless/iwlwifi/ibss` layouts, `wireless/ibss` protocol and
 JOIN_IBSS contract.
 
+### 3.116 PTP hardware clock over GP2 (B18, part; Gen2 and Gen3; implementation, validation pending)
+
+Linux: mld/ptp.c and mvm/ptp.c (`iwl_*_ptp_init`, `_gettime`, `_adjtime`,
+`_adjfine`, `_get_adj_time`, `_update_new_read`, the hourly wrap work), and
+`iwl_base_params.gp2_reg_addr` (cfg/22000.c 0xa02c68; ax210/bz/sc 0xd02c68).
+
+Every published Gen2 (AX200/AX201) and Gen3 (AX210/AX211/AX411, Bz, Sc)
+netdev registers one `narf_time::phc` clock ("iwlwifi-PTP"), as Linux does
+unconditionally at op-mode start. `read_ns` reads GP2 through
+`iwl_read_prph`: the family's MAC access request (Bz-family
+BZ_MAC_ACCESS_REQ/MAC_STATUS, otherwise MAC_ACCESS_REQ with
+MAC_CLOCK_READY and !GOING_TO_SLEEP), a bounded wake poll, the 20-bit
+(22000) or 24-bit (AX210+) PRPH address mask, and release of only the
+driver's own request. A 0x5a5a5a5a read is refused. The µs value goes
+through Linux's arithmetic: a backwards step under 5 ms is a stale read,
+otherwise a wrap of 2^32 µs. `adjtime` accumulates a delta. `adjfine`
+folds the delta, the wraps and the old rate into a new scale origin and
+sets `scaled_freq = 65536 * 10^6 + scaled_ppm`. `settime` is EOPNOTSUPP;
+`max_adj` is 0x7fffffff. A task samples GP2 hourly so a wrap is never
+missed.
+
+A read needs the native State owner. When State is busy, the transport is
+stopped, the device is suspended or in D3, or firmware has failed, gettime
+returns EIO and adjfine returns EBUSY.
+
+Not covered: `getcrosststamp` (WNM_PLATFORM_PTM_REQUEST_CMD; NARF's
+`HardwareClock` has no cross-timestamp hook), `set_hw_timestamp` /
+TIME_SYNC_CONFIG_CMD and the 802.11v TM/FTM timestamp notifications
+(time-sync.c). Hardware RX/TX timestamps of frames are not modelled. The
+module (`iwlwifi.ko`) registers no clock. Tests (unexecuted):
+`drivers/wireless/iwlwifi/ptp`.
+
 ### 3.121 Gen2 ARP and IPv6 NS offload in D3 (B25)
 
 **Linux source.** `mvm/offloading.c::iwl_mvm_send_proto_offload`

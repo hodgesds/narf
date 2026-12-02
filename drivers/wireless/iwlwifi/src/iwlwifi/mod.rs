@@ -167,6 +167,8 @@ mod p2p_wire;
 pub mod pnvm;
 mod progress;
 mod ps;
+#[cfg(feature = "builtin")]
+mod ptp;
 pub mod qos;
 pub mod rates;
 mod reg_source;

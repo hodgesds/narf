@@ -550,6 +550,7 @@ impl Device {
             "iwlwifi-mld",
             Arc::new(SystemPm(self.clone())),
         );
+        super::ptp::register(&(self.clone() as Arc<dyn super::ptp::Gp2>));
         let device = self.clone();
         narf_scheduler::spawn(async move {
             device.pump().await;
@@ -3054,6 +3055,20 @@ fn drain_network() -> bool {
 /// Interrupt-driven half of Linux `iwl_pci_suspend`/`iwl_pci_resume`; it
 /// needs the scheduler and device interrupts, so it runs in the
 /// asynchronous system-PM phase.
+/// The PHC's GP2 source (`iwl_mld_get_systime`) under the State owner.
+impl super::ptp::Gp2 for Device {
+    fn read_gp2(&self) -> Result<u32, i32> {
+        if self.suspended.load(Ordering::Acquire) || self.quarantined.load(Ordering::Acquire) {
+            return Err(19);
+        }
+        let mut state = self.state.try_lock().ok_or(16)?;
+        if state.stop_completed || state.needs_reset {
+            return Err(19);
+        }
+        state.hardware.read_gp2()
+    }
+}
+
 struct SystemPm(Arc<Device>);
 fn pm_error(error: WirelessError) -> narf_power::device_pm::DevicePmError {
     if error == WirelessError::Busy {

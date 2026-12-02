@@ -1617,6 +1617,7 @@ impl Device {
                 "iwlwifi-mvm",
                 Arc::new(SystemPm(self.clone())),
             );
+            super::ptp::register(&(self.clone() as Arc<dyn super::ptp::Gp2>));
             let device = self.clone();
             narf_scheduler::spawn(async move {
                 device.pump().await;
@@ -2435,6 +2436,20 @@ struct Registered(Arc<Device>);
 /// (`mvm/d3.c` without WoWLAN): it needs the scheduler and device
 /// interrupts, so it runs in the asynchronous system-PM phase rather than
 /// the interrupt-gated `DevicePmOps` fan-out.
+/// The PHC's GP2 source (`iwl_mvm_get_systime`) under the State owner.
+impl super::ptp::Gp2 for Device {
+    fn read_gp2(&self) -> Result<u32, i32> {
+        if self.terminal.load(Ordering::Acquire)
+            || self.wowlan_d3.load(Ordering::Acquire)
+            || self.suspended.load(Ordering::Acquire)
+        {
+            return Err(19);
+        }
+        let mut state = self.state.try_lock().ok_or(16)?;
+        state.owner.as_mut().ok_or(19)?.ap_hardware().read_gp2()
+    }
+}
+
 struct SystemPm(Arc<Device>);
 fn pm_error(error: &'static str) -> narf_power::device_pm::DevicePmError {
     if error == "MVM control busy" || error == "MVM station is closing" {

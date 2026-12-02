@@ -2546,6 +2546,9 @@ mod smem;
 
 #[path = "runtime_profile.rs"]
 mod station_profile;
+#[cfg(feature = "builtin")]
+#[path = "runtime_ptp.rs"]
+mod ptp_clock;
 
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "runtime_gen3_tests.rs"]
