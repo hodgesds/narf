@@ -333,8 +333,15 @@ impl Ring {
         }
         let len = (flags & 0xfff) as usize;
         let mut bytes = [0u8; FRAME];
-        let valid =
-            (4..=FRAME).contains(&len) && flags & ((1 | 4) << 20) == 0 && flags & (15 << 16) == 0;
+        // What Linux checks on a control frame, and only that: the
+        // length (`tb_ctl_rx_callback`, ctl.c:458 — at least the 4 CRC
+        // bytes and a DWORD multiple), then the software CRC32C, in
+        // `decode`. The descriptor's SOF PDF and its CRC_ERROR /
+        // BUFFER_OVERRUN flags are copied into the frame by
+        // `ring_work` (nhi.c:299-304) and never consulted on the
+        // control path; on a RAW ring the NHI reports the packet's PDF
+        // in SOF as well as EOF. Our buffer bounds the length at FRAME.
+        let valid = (4..=FRAME).contains(&len) && len % 4 == 0;
         if valid {
             // SAFETY: completed descriptor transfers this bounded buffer to CPU.
             unsafe {
@@ -551,4 +558,108 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/thunderbolt/ring", usb4_wire_crc_and_order);
+
+    /// Stage one completed RX descriptor carrying `words` (CRC appended
+    /// by `encode`), with the raw descriptor `extra` flag bits OR-ed in,
+    /// then receive it. `corrupt` flips a payload bit after encoding.
+    fn receive_staged(
+        ring: &mut Ring,
+        words: &[u32],
+        extra: u32,
+        corrupt: bool,
+    ) -> Result<Option<Packet>, Error> {
+        let mut bytes = [0; FRAME];
+        let len = encode(words, &mut bytes).unwrap();
+        if corrupt {
+            bytes[5] ^= 1;
+        }
+        // SAFETY: bounded model RX slot; encode produced at most FRAME
+        // bytes; the model owns the descriptors and no device runs.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                ring.buffers
+                    .cpu_mut_ptr_at::<u8>(((COUNT + ring.rx_tail) * FRAME) as u64),
+                len,
+            );
+            ring.desc(true, ring.rx_tail)
+                .add(2)
+                .write_volatile(COMPLETED | extra | len as u32);
+        }
+        ring.receive()
+    }
+
+    /// The NHI reports a RAW-ring packet's PDF in both SOF and EOF
+    /// (Linux transmits control packets with `sof = eof = type`,
+    /// ctl.c `tb_ctl_tx`). Linux's control path reads only EOF and
+    /// never consults SOF or the descriptor's CRC_ERROR / BUFFER_OVERRUN
+    /// flags (nhi.c:299-304 `ring_work`, ctl.c:445-485
+    /// `tb_ctl_rx_callback`): the length and the software CRC32C decide.
+    /// Positive: sof = eof = kind is delivered with kind = EOF, also
+    /// with the descriptor flag bits set. Negative: a corrupt payload,
+    /// and a length that is not a DWORD multiple, are dropped — each
+    /// consuming exactly one descriptor.
+    fn usb4_ring_rx_accepts_raw_sof_and_checks_crc_like_linux() -> TestResult {
+        let mut mmio = alloc::vec![0u32; 0x3a000 / 4];
+        let bar = MmioRegion {
+            phys: narf_memory::PhysAddr::new(0),
+            virt: mmio.as_mut_ptr() as u64,
+            len: 0x3a000,
+            kind: narf_bus::BarKind::Mmio32 {
+                prefetchable: false,
+            },
+        };
+        // SAFETY: the model owns the backing array; DMA descriptors are
+        // coherent allocations only this test touches.
+        let mut ring = match unsafe { Ring::new(bar, 16, false) } {
+            Ok(ring) => ring,
+            Err(_) => return TestResult::Fail("model DMA allocation"),
+        };
+        ring.bind_authority(Cap::<BusDeviceCap, Write>::bootstrap());
+        ring.start();
+        let reply = [0x8000_0000, 0, 0x0400_2002, 0x1234_5678];
+        for kind in [1u32, 2, 3, 5] {
+            let sof_eof = (kind << 16) | (kind << 12);
+            match receive_staged(&mut ring, &reply, sof_eof, false) {
+                Ok(Some(Packet { kind: k, words })) if k as u32 == kind && words == reply => {}
+                _ => return TestResult::Fail("RX packet with SOF = EOF = PDF was rejected"),
+            }
+        }
+        // CRC_ERROR (flag bit 0) and BUFFER_OVERRUN (flag bit 2): not
+        // consulted by Linux; an intact frame is still delivered.
+        let flagged = (1 << 12) | (1 << 16) | (1 << 20) | (4 << 20);
+        if !matches!(
+            receive_staged(&mut ring, &reply, flagged, false),
+            Ok(Some(Packet { kind: 1, .. }))
+        ) {
+            return TestResult::Fail("descriptor CRC/overrun flags overrode the software CRC");
+        }
+        // Negative: the software CRC catches a corrupted payload.
+        if !matches!(
+            receive_staged(&mut ring, &reply, (1 << 16) | (1 << 12), true),
+            Err(Error::Invalid)
+        ) || !matches!(ring.receive(), Ok(None))
+        {
+            return TestResult::Fail("corrupt RX payload accepted or slot leaked");
+        }
+        // Negative: a length that is not a DWORD multiple (ctl.c:458).
+        // SAFETY: model-owned descriptor; only the length is bad.
+        unsafe {
+            ring.desc(true, ring.rx_tail)
+                .add(2)
+                .write_volatile(COMPLETED | (1 << 16) | (1 << 12) | 14);
+        }
+        if !matches!(ring.receive(), Err(Error::Invalid)) || !matches!(ring.receive(), Ok(None)) {
+            return TestResult::Fail("non-DWORD RX length accepted or slot leaked");
+        }
+        if !ring.stop() {
+            return TestResult::Fail("model ring did not stop");
+        }
+        drop(ring);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/ring",
+        usb4_ring_rx_accepts_raw_sof_and_checks_crc_like_linux
+    );
 }

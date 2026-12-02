@@ -203,7 +203,12 @@ submission and receive/repost operations run through the PCI capability's
 the owned hardware. A malformed terminal reply poisons the channel. Config
 replies must match route, port, space, offset, length and sequence; a timeout
 or cancelled transaction poisons the channel so a late reply cannot satisfy a
-new command. Wire packets carry big-endian DWORDs and CRC32C.
+new command. Wire packets carry big-endian DWORDs and CRC32C. A received
+control frame is accepted on its length (at least the CRC, a DWORD
+multiple, within the 256-byte frame) and its software CRC32C alone, as in
+Linux `tb_ctl_rx_callback`; the packet type is the descriptor's EOF PDF.
+The descriptor's SOF PDF (on a RAW ring the NHI reports the PDF there too)
+and its CRC_ERROR / BUFFER_OVERRUN flags are not consulted.
 
 Capability chains, topology depth, event queues and packet lengths are
 bounded. Detach removes the affected subtree before rediscovery, including
