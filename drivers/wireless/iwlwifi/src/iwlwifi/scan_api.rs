@@ -227,9 +227,22 @@ pub struct Mpdu<'a> {
     pub amsdu: bool,
     pub amsdu_index: u8,
     pub amsdu_last: bool,
+    /// `FH_RSCSR_RADA_EN` of the RX packet: the data path stripped a TKIP
+    /// ICV and Michael MIC (or a WEP ICV). Parsers start with it set, as
+    /// for every data frame of a station; [`Self::with_packet_flags`]
+    /// applies the packet's own word.
+    pub rada: bool,
 }
 
+/// `FH_RSCSR_RADA_EN` (iwl-trans.h).
+pub const FH_RSCSR_RADA_EN: u32 = 1 << 26;
+
 impl<'a> Mpdu<'a> {
+    /// Take `rada` from the RX packet's `len_n_flags`.
+    pub fn with_packet_flags(mut self, len_n_flags: u32) -> Self {
+        self.rada = len_n_flags & FH_RSCSR_RADA_EN != 0;
+        self
+    }
     /// Firmware padding follows the MAC header and any crypto IV.
     /// The envelope says how many CRC/MIC bytes remain at the tail.
     pub fn body(&self, header_len: usize, crypto_len: usize) -> Option<&'a [u8]> {
@@ -282,6 +295,7 @@ fn mpdu_layout(bytes: &[u8], prefix: usize, energy_offset: usize) -> Option<Mpdu
         amsdu: bytes[3] & 0x40 != 0,
         amsdu_index: bytes[4] & 0x7f,
         amsdu_last: bytes[4] & 0x80 != 0,
+        rada: true,
     })
 }
 

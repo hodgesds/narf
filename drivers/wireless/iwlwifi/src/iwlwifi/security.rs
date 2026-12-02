@@ -43,11 +43,14 @@ pub struct Key {
 }
 
 impl Key {
-    /// `material` must be exactly the data (CCMP/GCMP) or BIP cipher's
-    /// key length (`wpa_cipher_key_len`).
+    /// `material` must be exactly the data (CCMP/GCMP), BIP, TKIP (32: TK,
+    /// TX and RX Michael keys in nl80211 order) or WEP (5/13) cipher's key
+    /// length (`wpa_cipher_key_len`). Only an external supplicant installs
+    /// TKIP/WEP keys; the in-driver handshake never negotiates them.
     pub fn new(cipher: u8, material: &[u8]) -> Option<Self> {
         let len = narf_wireless::rsn::data_cipher_key_len(cipher)
-            .or(narf_wireless::rsn::mgmt_cipher_key_len(cipher))?;
+            .or(narf_wireless::rsn::mgmt_cipher_key_len(cipher))
+            .or(legacy_cipher_key_len(cipher))?;
         if material.len() != len {
             return None;
         }
@@ -79,6 +82,31 @@ impl Key {
     pub fn cipher(&self) -> u8 {
         self.cipher
     }
+}
+
+/// The key length of a pre-RSNA or TKIP data cipher (`WLAN_KEY_LEN_*`).
+pub const fn legacy_cipher_key_len(cipher: u8) -> Option<usize> {
+    use narf_wireless::rsn::{CIPHER_TKIP, CIPHER_WEP104, CIPHER_WEP40};
+    match cipher {
+        CIPHER_WEP40 => Some(5),
+        CIPHER_TKIP => Some(32),
+        CIPHER_WEP104 => Some(13),
+        _ => None,
+    }
+}
+
+/// TKIP or WEP: mac80211 associates without HT/VHT/HE/EHT when the
+/// pairwise cipher is one of these (`ieee80211_mgd_assoc`).
+pub const fn legacy_cipher(cipher: u8) -> bool {
+    legacy_cipher_key_len(cipher).is_some()
+}
+
+/// WEP-40 or WEP-104.
+pub const fn wep_cipher(cipher: u8) -> bool {
+    matches!(
+        cipher,
+        narf_wireless::rsn::CIPHER_WEP40 | narf_wireless::rsn::CIPHER_WEP104
+    )
 }
 
 impl Zeroize for Key {

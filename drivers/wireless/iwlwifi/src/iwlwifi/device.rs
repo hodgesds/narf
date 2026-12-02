@@ -1137,6 +1137,18 @@ impl Device {
             if connection.take_cqm_beacon_loss() && self.current_owner() {
                 narf_wireless::nl80211::notify_cqm_beacon_loss(self.name());
             }
+            // wpa.c ieee80211_rx_h_michael_mic_verify ->
+            // cfg80211_michael_mic_failure (TKIP, §3.89).
+            if let Some((source, failure)) = connection.take_michael_failure() {
+                if self.current_owner() {
+                    narf_wireless::nl80211::notify_michael_mic_failure(
+                        self.name(),
+                        source,
+                        failure.group,
+                        Some(failure.key_idx),
+                    );
+                }
+            }
             // mvm/rx.c iwl_mvm_update_link_sig, mld/stats.c
             // iwl_mld_update_link_sig -> ieee80211_cqm_rssi_notify.
             if let Some((high, level)) = connection.take_cqm_rssi() {
@@ -1562,7 +1574,7 @@ impl Device {
                     super::external_sme::Join::new(
                         security,
                         &request.ie,
-                        &super::sc_security::DATA_CIPHERS,
+                        &super::sc_security::EXTERNAL_DATA_CIPHERS,
                         &super::sc_security::MGMT_CIPHERS,
                     )
                     .map_err(|_| WirelessError::InvalidArgs)?,
@@ -1871,10 +1883,11 @@ impl WirelessNetIface for Device {
         true
     }
     /// mld/mac80211.c `iwl_mld_hw_set_security` (`mld_ciphers`) and the
-    /// API89 mvm path's new-RX-API list: CCMP, GCMP, GCMP-256, AES-CMAC,
-    /// BIP-GMAC-128/256 (WEP and TKIP are not installed by this path).
+    /// API89 mvm path's new-RX-API list: WEP-40, WEP-104, TKIP, CCMP, GCMP,
+    /// GCMP-256, AES-CMAC, BIP-GMAC-128/256. WEP and TKIP keys come only
+    /// through the external supplicant (§3.89).
     fn cipher_suites(&self) -> &'static [u32] {
-        super::sc_security::station_cipher_suites(true)
+        super::sc_security::station_cipher_suites(true, true)
     }
     fn ap_control_generation(&self) -> Option<core::num::NonZeroU64> {
         self.ap_capable
@@ -2238,7 +2251,13 @@ impl WirelessNetIface for Device {
             return Err(narf_wireless::EOPNOTSUPP);
         }
         self.external
-            .add_key(key, &super::sc_security::STATION_KEY_CIPHERS)
+            .add_key(key, super::sc_security::station_key_ciphers(true))
+    }
+    fn set_default_key(&self, idx: u8, unicast: bool, multicast: bool) -> Result<(), i32> {
+        if self.current_iftype() != 2 {
+            return Ok(());
+        }
+        self.external.default_key(idx, unicast, multicast)
     }
     fn del_key(&self, idx: u8, pairwise: bool, peer: Option<[u8; 6]>) -> Result<(), i32> {
         if self.current_iftype() != 2 {

@@ -46,18 +46,59 @@ const REQUEST_BOUND: usize = 32;
 #[derive(Clone, Debug)]
 pub struct Join {
     pub security: ExternalSecurity,
-    /// The supplicant's RSNE body: transmitted as given.
-    pub rsne: Vec<u8>,
+    /// The supplicant's RSNE body: transmitted as given. `None` for a WPA
+    /// (vendor element, kept in `elements`) or WEP association.
+    pub rsne: Option<Vec<u8>>,
     /// The supplicant's RSNXE body, if any.
     pub rsnxe: Option<Vec<u8>>,
     /// The supplicant's remaining association elements (MDE, FTE, OWE DH,
     /// Extended Capabilities, vendor elements, ...), excluding those the
     /// native owner builds from its own PHY/QoS/MLO state.
     pub elements: Vec<u8>,
-    /// The pairwise, group and group-management suites the RSNE names
-    /// (`cfg80211_crypto_settings` ciphers_pairwise[0] / cipher_group /
-    /// the BIP suite, BIP-CMAC-128 when omitted).
+    /// The pairwise, group and group-management suites the RSNE (or WPA
+    /// element) names (`cfg80211_crypto_settings` ciphers_pairwise[0] /
+    /// cipher_group / the BIP suite, BIP-CMAC-128 when omitted). A WEP
+    /// association (Privacy without either element) is WEP-40 here; its
+    /// keys' own lengths pick WEP-40 or WEP-104.
     pub ciphers: Ciphers,
+}
+
+/// An RSNE's single pairwise suite and its group suite, with TKIP (and a
+/// WEP group) admitted, which `Ciphers::of_station` (the in-driver
+/// handshake's choice) leaves out.
+fn rsn_ciphers(rsn: &RsnIe) -> Option<Ciphers> {
+    use narf_wireless::rsn::{data_cipher_key_len, mgmt_cipher_key_len, CIPHER_BIP_CMAC_128};
+    let [pairwise] = rsn.pairwise_ciphers.as_slice() else {
+        return None;
+    };
+    let standard =
+        |suite: narf_wireless::rsn::Suite| (suite.oui == RSN_OUI).then_some(suite.suite_type);
+    let data = |cipher: u8| {
+        data_cipher_key_len(cipher).is_some() || super::security::legacy_cipher(cipher)
+    };
+    let ciphers = Ciphers {
+        pairwise: standard(*pairwise).filter(|c| data(*c) && !super::security::wep_cipher(*c))?,
+        group: standard(rsn.group_cipher).filter(|c| data(*c))?,
+        group_mgmt: match rsn.group_management_cipher {
+            Some(suite) => standard(suite)?,
+            None => CIPHER_BIP_CMAC_128,
+        },
+    };
+    mgmt_cipher_key_len(ciphers.group_mgmt).map(|_| ciphers)
+}
+
+/// A WPA element's single pairwise cipher and its group cipher
+/// (`wpa_parse_wpa_ie_wpa`), as RSN suite types.
+fn wpa_ciphers(body: &[u8]) -> Option<Ciphers> {
+    let wpa = narf_wireless::eapol::suites::parse_wpa_ie(body)?;
+    let [pairwise] = wpa.pairwise.as_slice() else {
+        return None;
+    };
+    Some(Ciphers {
+        pairwise: pairwise.rsn_suite_type(),
+        group: wpa.group?.rsn_suite_type(),
+        group_mgmt: narf_wireless::rsn::CIPHER_BIP_CMAC_128,
+    })
 }
 
 /// Elements the native association owner emits itself: SSID, rates, HT,
@@ -85,6 +126,7 @@ impl Join {
         mgmt: &[u8],
     ) -> Result<Self, &'static str> {
         let (mut rsne, mut rsnxe, mut elements) = (None, None, Vec::new());
+        let mut wpa = None;
         let mut rest = ie;
         while !rest.is_empty() {
             let [id, len, tail @ ..] = rest else {
@@ -97,26 +139,24 @@ impl Join {
                 48 if rsne.is_none() => rsne = Some(body.to_vec()),
                 244 if rsnxe.is_none() => rsnxe = Some(body.to_vec()),
                 48 | 244 => return Err("duplicate CONNECT RSNE/RSNXE"),
-                // WPA1 needs TKIP, which this path does not install.
+                // WPA1 (TKIP): sent as given among the elements.
                 221 if body.starts_with(&[0x00, 0x50, 0xf2, 1]) => {
-                    return Err("WPA (non-RSN) external association unsupported")
+                    if wpa.is_some() {
+                        return Err("duplicate CONNECT WPA element");
+                    }
+                    wpa = Some(wpa_ciphers(body).ok_or("invalid CONNECT WPA element")?);
+                    elements.extend_from_slice(&rest[..2 + body.len()]);
                 }
                 id if driver_owned(id, body) => {}
                 _ => elements.extend_from_slice(&rest[..2 + body.len()]),
             }
             rest = &tail[body.len()..];
         }
-        let rsne = rsne.ok_or("external supplicant CONNECT without RSNE")?;
-        let rsn = RsnIe::decode_body(&rsne).ok_or("invalid CONNECT RSNE")?;
-        let ciphers = Ciphers::of_station(&rsn).ok_or("CONNECT RSNE names no cipher set")?;
-        let mfpc = rsn.rsn_capabilities & RSN_CAP_MFP_CAPABLE != 0;
+        let (ciphers, mfpc) = security_ciphers(rsne.as_deref(), wpa, security.privacy)?;
         if security.use_mfp && !mfpc {
             return Err("MFP required with an RSNE that is not MFP capable");
         }
-        if !data.contains(&ciphers.pairwise)
-            || !data.contains(&ciphers.group)
-            || mfpc && !mgmt.contains(&ciphers.group_mgmt)
-        {
+        if !installable(ciphers, mfpc, data, mgmt) {
             return Err("CONNECT RSNE cipher not installed by this firmware");
         }
         Ok(Self {
@@ -127,6 +167,88 @@ impl Join {
             ciphers,
         })
     }
+
+    /// The pairwise cipher is TKIP or WEP: mac80211 associates without
+    /// HT/VHT/HE/EHT ("disabling HT/VHT/HE due to WEP/TKIP use",
+    /// `ieee80211_mgd_assoc`).
+    pub fn legacy(&self) -> bool {
+        super::security::legacy_cipher(self.ciphers.pairwise)
+    }
+}
+
+/// The suites of the request's RSNE body (TKIP admitted), else its WPA
+/// element's, else WEP for Privacy alone; and whether the RSNE is MFP
+/// capable.
+fn security_ciphers(
+    rsne: Option<&[u8]>,
+    wpa: Option<Ciphers>,
+    privacy: bool,
+) -> Result<(Ciphers, bool), &'static str> {
+    Ok(match (rsne, wpa) {
+        (Some(rsne), _) => {
+            let rsn = RsnIe::decode_body(rsne).ok_or("invalid CONNECT RSNE")?;
+            let ciphers = rsn_ciphers(&rsn).ok_or("CONNECT RSNE names no cipher set")?;
+            (ciphers, rsn.rsn_capabilities & RSN_CAP_MFP_CAPABLE != 0)
+        }
+        (None, Some(ciphers)) => (ciphers, false),
+        // WEP: NL80211_ATTR_PRIVACY without a security element
+        // (wpa_supplicant's static or IEEE 802.1X dynamic WEP).
+        (None, None) if privacy => {
+            let wep = narf_wireless::rsn::CIPHER_WEP40;
+            (
+                Ciphers {
+                    pairwise: wep,
+                    group: wep,
+                    group_mgmt: narf_wireless::rsn::CIPHER_BIP_CMAC_128,
+                },
+                false,
+            )
+        }
+        (None, None) => return Err("external supplicant CONNECT without security"),
+    })
+}
+
+/// The firmware installs these suites (`data`/`mgmt`: RSN suite types);
+/// WEP-104 keys share a WEP-40 association.
+fn installable(ciphers: Ciphers, mfpc: bool, data: &[u8], mgmt: &[u8]) -> bool {
+    let installs = |cipher: u8| {
+        data.contains(&cipher)
+            || super::security::wep_cipher(cipher)
+                && data.contains(&narf_wireless::rsn::CIPHER_WEP104)
+    };
+    installs(ciphers.pairwise)
+        && installs(ciphers.group)
+        && (!mfpc || mgmt.contains(&ciphers.group_mgmt))
+}
+
+/// The suites of an external supplicant's association elements (the
+/// Gen2 shared plan's `JoinOptions::ciphers`), checked against the
+/// firmware's lists like [`Join::new`].
+pub fn station_ciphers(
+    privacy: bool,
+    use_mfp: bool,
+    ie: &[u8],
+    data: &[u8],
+    mgmt: &[u8],
+) -> Result<Ciphers, &'static str> {
+    let (mut rsne, mut wpa) = (None, None);
+    let mut rest = ie;
+    while let [id, len, tail @ ..] = rest {
+        let body = tail.get(..usize::from(*len)).ok_or("truncated element")?;
+        match *id {
+            48 if rsne.is_none() => rsne = Some(body),
+            221 if wpa.is_none() && body.starts_with(&[0x00, 0x50, 0xf2, 1]) => {
+                wpa = Some(wpa_ciphers(body).ok_or("invalid WPA element")?)
+            }
+            _ => {}
+        }
+        rest = &tail[body.len()..];
+    }
+    let (ciphers, mfpc) = security_ciphers(rsne, wpa, privacy)?;
+    if use_mfp && !mfpc || !installable(ciphers, mfpc, data, mgmt) {
+        return Err("external cipher not installed by this firmware");
+    }
+    Ok(ciphers)
 }
 
 /// The userspace elements of an unprotected association (`assoc_data->ie`
@@ -174,6 +296,12 @@ pub(in crate::iwlwifi) struct Port {
     /// `WLAN_STA_AUTHORIZED`.
     pub open: bool,
     rx: VecDeque<ControlRx>,
+    /// `default_unicast_key` (`set_default_key`): the WEP key index a frame
+    /// without a pairwise key is protected with.
+    pub default_key: Option<u8>,
+    /// The host encrypts WEP (mld) and keeps `local->wep_iv`.
+    pub host_wep: bool,
+    wep_iv: Option<u32>,
 }
 
 impl Port {
@@ -182,7 +310,21 @@ impl Port {
             control: security.control_port,
             open: !security.control_port.enabled,
             rx: VecDeque::new(),
+            default_key: None,
+            host_wep: false,
+            wep_iv: None,
         }
+    }
+
+    /// `ieee80211_wep_get_iv` for the next host-encrypted frame; the
+    /// counter starts random (`local->wep_iv = get_random_u32()`).
+    pub fn next_wep_iv(&mut self, key_len: usize) -> [u8; 3] {
+        let state = self.wep_iv.get_or_insert_with(|| {
+            super::security::fresh_nonce()
+                .map(|n| u32::from_le_bytes([n[0], n[1], n[2], n[3]]))
+                .unwrap_or(0)
+        });
+        super::frame_api::legacy::next_wep_iv(state, key_len)
     }
 
     /// `ieee80211_frame_allowed` then `ieee80211_deliver_skb_to_local_stack`
@@ -255,6 +397,12 @@ pub(in crate::iwlwifi) enum Request {
         pairwise: bool,
     },
     Authorize(bool),
+    /// `set_default_key`: the default (WEP) data key index.
+    DefaultKey {
+        idx: u8,
+        unicast: bool,
+        multicast: bool,
+    },
     /// An 802.3 control-port frame and its nl80211 TX-status cookie.
     Transmit {
         ethernet: Zeroizing<Vec<u8>>,
@@ -277,6 +425,10 @@ impl core::fmt::Debug for Request {
                 .field("pairwise", pairwise)
                 .finish(),
             Request::Authorize(on) => f.debug_tuple("Authorize").field(on).finish(),
+            Request::DefaultKey { idx, .. } => f
+                .debug_struct("DefaultKey")
+                .field("idx", idx)
+                .finish_non_exhaustive(),
             Request::Transmit { cookie, .. } => f
                 .debug_struct("Transmit")
                 .field("cookie", cookie)
@@ -285,12 +437,23 @@ impl core::fmt::Debug for Request {
     }
 }
 
-/// The installed-key slot a key occupies: 0 pairwise, 1..=3 GTK, 4..=5 IGTK.
-fn slot(idx: u8, pairwise: bool) -> Option<usize> {
+/// The installed-key slot a key occupies: 0 pairwise, 1..=3 GTK, 4..=5
+/// IGTK, 6 the WEP default key 0 (a group key at index 0).
+fn slot(idx: u8, pairwise: bool, cipher: u8) -> Option<usize> {
     match (pairwise, idx) {
         (true, 0) => Some(0),
+        (false, 0) if super::security::wep_cipher(cipher) => Some(6),
         (false, 1..=5) => Some(usize::from(idx)),
         _ => None,
+    }
+}
+
+/// [`slot`] for a removal, which names no cipher: group index 0 can only be
+/// a WEP key.
+fn removal_slot(idx: u8, pairwise: bool) -> Option<usize> {
+    match (pairwise, idx) {
+        (false, 0) => Some(6),
+        _ => slot(idx, pairwise, 0),
     }
 }
 
@@ -318,7 +481,7 @@ pub(in crate::iwlwifi) fn rx_pn(seq: &[u8]) -> Result<u64, &'static str> {
 pub(in crate::iwlwifi) struct Requests {
     port: AtomicU32,
     peer: AtomicU64,
-    keys: IrqSafeSpinLock<[bool; 6]>,
+    keys: IrqSafeSpinLock<[bool; 7]>,
     queue: IrqSafeSpinLock<VecDeque<Request>>,
 }
 
@@ -336,7 +499,7 @@ impl Requests {
         Self {
             port: AtomicU32::new(0),
             peer: AtomicU64::new(0),
-            keys: IrqSafeSpinLock::new([false; 6]),
+            keys: IrqSafeSpinLock::new([false; 7]),
             queue: IrqSafeSpinLock::new(VecDeque::new()),
         }
     }
@@ -360,7 +523,7 @@ impl Requests {
     pub fn end(&self) {
         self.port.store(0, Ordering::Release);
         self.peer.store(0, Ordering::Release);
-        *self.keys.lock() = [false; 6];
+        *self.keys.lock() = [false; 7];
         self.queue.lock().clear();
     }
 
@@ -412,8 +575,8 @@ impl Requests {
             .filter(|cipher| ciphers.contains(cipher))
             .ok_or(EOPNOTSUPP)?;
         let bip = narf_wireless::rsn::mgmt_cipher_key_len(cipher).is_some();
-        let index = slot(key.idx, key.pairwise).ok_or(EINVAL)?;
-        if bip != (index >= 4)
+        let index = slot(key.idx, key.pairwise, cipher).ok_or(EINVAL)?;
+        if bip != (4..=5).contains(&index)
             || super::security::Key::new(cipher, &key.key).is_none()
             || rx_pn(&key.seq).is_err()
         {
@@ -430,13 +593,27 @@ impl Requests {
         if pairwise && peer != Some(ap) || peer.is_some_and(|peer| peer != ap) {
             return Err(ENOENT);
         }
-        let index = slot(idx, pairwise).ok_or(ENOENT)?;
+        let index = removal_slot(idx, pairwise).ok_or(ENOENT)?;
         if !self.keys.lock()[index] {
             return Err(ENOENT);
         }
         self.push(Request::DelKey { idx, pairwise })?;
         self.keys.lock()[index] = false;
         Ok(())
+    }
+
+    /// `ieee80211_config_default_key`: mac80211 records the index even
+    /// without a key there (TX then has no default key). Only the current
+    /// association's owner keeps it.
+    pub fn default_key(&self, idx: u8, unicast: bool, multicast: bool) -> Result<(), i32> {
+        if !self.current() {
+            return Ok(());
+        }
+        self.push(Request::DefaultKey {
+            idx,
+            unicast,
+            multicast,
+        })
     }
 
     /// `ieee80211_change_station` AUTHORIZED for the AP's entry.

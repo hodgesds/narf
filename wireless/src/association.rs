@@ -692,8 +692,9 @@ pub enum SmeRsna {
     },
     /// WPA3-Personal: SAE, CCMP-128, PMF required.
     Wpa3Sae,
-    /// An external supplicant's RSNA: exactly one RSNE (transmitted as
-    /// given), and its RSNXE and FT (MDE/FTE/TIE) elements.
+    /// An external supplicant's association: at most one RSNE (transmitted
+    /// as given), its RSNXE and FT (MDE/FTE/TIE) elements, or a WPA element
+    /// (TKIP), or no security element (WEP).
     External,
 }
 
@@ -786,14 +787,18 @@ pub fn validate_sme_ies_for(bytes: &[u8], rsna: SmeRsna) -> Result<(), Error> {
         {
             Err(Error::UnsupportedRates)
         }
+        // A WPA (pre-RSN, TKIP) element goes out as given from an external
+        // supplicant (mac80211 copies `req->ie`).
+        221 if body.starts_with(&[0, 0x50, 0xf2, 1]) && rsna == SmeRsna::External => Ok(()),
         221 if body.starts_with(&[0, 0x50, 0xf2, 1]) => Err(Error::UnsupportedSecurity),
         221 if body.starts_with(&[0, 0x50, 0xf2, 2]) => Err(Error::UnsupportedRates),
         221 if body.len() < 3 => Err(Error::InvalidBss),
         _ => Ok(()),
     })?;
-    if rsna == SmeRsna::External && !rsn_seen {
-        return Err(Error::UnsupportedSecurity);
-    }
+    // An external supplicant may also associate with a WPA element or, for
+    // WEP (NL80211_ATTR_PRIVACY without an RSNE), with no security element
+    // at all; its owner decides which it admits.
+    let _ = rsn_seen;
     Ok(())
 }
 fn management(subtype: u8, own: [u8; 6], peer: [u8; 6]) -> Vec<u8> {
@@ -1439,8 +1444,11 @@ impl JoinPlan {
             }
             SecurityMode::External { mfp } => {
                 // ieee80211_mgd_assoc: the supplicant chose AKM and suites
-                // from this RSNE; the owner only needs them installable.
-                if rsn.is_none() || bss.capability & 0x10 == 0 {
+                // from this RSNE (or a WPA element, or none for WEP with
+                // NL80211_ATTR_PRIVACY); the owner only needs them
+                // installable. mac80211 sends whatever security elements
+                // the request carries on any Privacy BSS.
+                if bss.capability & 0x10 == 0 {
                     return Err(Error::UnsupportedSecurity);
                 }
                 wpa2 = Wpa2Profile {

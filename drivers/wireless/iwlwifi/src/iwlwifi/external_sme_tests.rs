@@ -103,7 +103,7 @@ fn check_join_keeps_supplicant_elements() -> Result<(), &'static str> {
     ie.extend(element(255, &[107, 0, 0]));
     ie.extend(element(255, &[32, 19, 0, 0xaa]));
     let join = Join::new(security(true, true, true), &ie, &DATA, &MGMT).map_err(|_| "join")?;
-    if join.rsne != rsne || join.rsnxe.as_deref() != Some(&[0x20][..]) {
+    if join.rsne.as_deref() != Some(&rsne[..]) || join.rsnxe.as_deref() != Some(&[0x20][..]) {
         return Err("supplicant RSNE/RSNXE not retained as given");
     }
     let mut expected = element(54, &[0x12, 0x34, 0x01]);
@@ -133,8 +133,10 @@ fn check_join_rejects_unsupported_requests() -> Result<(), &'static str> {
         48,
         &station_rsne(rsn::CIPHER_CCMP_128, rsn::CIPHER_CCMP_128, false),
     );
-    if Join::new(security(true, false, false), &[], &DATA, &MGMT).is_ok() {
-        return Err("CONNECT without RSNE admitted");
+    let mut open = security(true, false, false);
+    open.privacy = false;
+    if Join::new(open, &[], &DATA, &MGMT).is_ok() {
+        return Err("CONNECT without security admitted");
     }
     let mut twice = ccmp.clone();
     twice.extend_from_slice(&ccmp);
@@ -152,18 +154,19 @@ fn check_join_rejects_unsupported_requests() -> Result<(), &'static str> {
     if Join::new(security(true, false, false), &gcmp, &DATA[..1], &MGMT[..1]).is_ok() {
         return Err("GCMP admitted on a CCMP-only firmware");
     }
-    // TKIP group (mixed mode) is not installed by this path yet.
+    // A TKIP group (mixed mode) needs a firmware list with TKIP.
     let tkip = element(
         48,
         &station_rsne(rsn::CIPHER_CCMP_128, rsn::CIPHER_TKIP, false),
     );
     if Join::new(security(true, false, false), &tkip, &DATA, &MGMT).is_ok() {
-        return Err("TKIP group admitted");
+        return Err("TKIP group admitted without TKIP in the firmware list");
     }
+    // A malformed WPA element (no group suite after the version).
     let mut wpa = ccmp.clone();
-    wpa.extend(element(221, &[0x00, 0x50, 0xf2, 1, 1, 0]));
+    wpa.extend(element(221, &[0x00, 0x50, 0xf2, 1, 1, 0, 0]));
     if Join::new(security(true, false, false), &wpa, &DATA, &MGMT).is_ok() {
-        return Err("WPA1 vendor element admitted");
+        return Err("malformed WPA1 vendor element admitted");
     }
     if Join::new(security(true, false, false), &[48, 20, 1], &DATA, &MGMT).is_ok() {
         return Err("truncated element admitted");
@@ -309,7 +312,7 @@ fn check_requests_mirror_mac80211_errors() -> Result<(), &'static str> {
         return Err("invalid key index/length admitted");
     }
     if requests.add_key(key(1, false, None, rsn::CIPHER_GCMP_128, 16), &ALL[..1]) != Err(EOPNOTSUPP)
-        || requests.add_key(key(1, false, None, rsn::CIPHER_TKIP, 32), &ALL) != Err(EOPNOTSUPP)
+        || requests.add_key(key(1, false, None, rsn::CIPHER_TKIP, 32), &ALL[..6]) != Err(EOPNOTSUPP)
     {
         return Err("uninstallable cipher not -EOPNOTSUPP");
     }
@@ -345,6 +348,7 @@ fn check_requests_mirror_mac80211_errors() -> Result<(), &'static str> {
             Request::AddKey(_) => 1,
             Request::Authorize(_) => 2,
             Request::DelKey { .. } => 3,
+            Request::DefaultKey { .. } => 4,
         })
         .collect();
     if order != [0, 1, 1, 1, 0, 2, 3] {
@@ -395,4 +399,122 @@ fn smoke_iwl_ext_key_sequence_and_suite_decoding() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/iwlwifi/external",
     smoke_iwl_ext_key_sequence_and_suite_decoding
+);
+
+/// TKIP and WEP through the external supplicant (§3.89): an RSNE naming
+/// TKIP, a WPA (vendor) element and Privacy alone (WEP) each make a join,
+/// the pairwise TKIP/WEP ones legacy (`ieee80211_mgd_assoc` disables
+/// HT/VHT/HE); WEP keys use group indices 0..=3 and SET_KEY's default.
+fn check_tkip_and_wep_joins_and_keys() -> Result<(), &'static str> {
+    use super::super::sc_security::{EXTERNAL_DATA_CIPHERS, EXTERNAL_KEY_CIPHERS};
+    let tkip = element(48, &station_rsne(rsn::CIPHER_TKIP, rsn::CIPHER_TKIP, false));
+    let join = Join::new(
+        security(true, false, false),
+        &tkip,
+        &EXTERNAL_DATA_CIPHERS,
+        &MGMT,
+    )?;
+    if !join.legacy() || join.ciphers.pairwise != rsn::CIPHER_TKIP || join.rsne.is_none() {
+        return Err("RSN TKIP join");
+    }
+    // Mixed mode: CCMP pairwise with a TKIP group stays HT-capable.
+    let mixed = element(
+        48,
+        &station_rsne(rsn::CIPHER_CCMP_128, rsn::CIPHER_TKIP, false),
+    );
+    let join = Join::new(
+        security(true, false, false),
+        &mixed,
+        &EXTERNAL_DATA_CIPHERS,
+        &MGMT,
+    )?;
+    if join.legacy() || join.ciphers.group != rsn::CIPHER_TKIP {
+        return Err("mixed CCMP/TKIP join");
+    }
+    // WPA1: version 1, TKIP group, one TKIP pairwise, AKM PSK; sent as given.
+    let wpa = element(
+        221,
+        &[
+            0x00, 0x50, 0xf2, 1, 1, 0, 0x00, 0x50, 0xf2, 2, 1, 0, 0x00, 0x50, 0xf2, 2, 1, 0, 0x00,
+            0x50, 0xf2, 2,
+        ],
+    );
+    let join = Join::new(
+        security(true, false, false),
+        &wpa,
+        &EXTERNAL_DATA_CIPHERS,
+        &MGMT,
+    )?;
+    if !join.legacy() || join.rsne.is_some() || join.elements != wpa {
+        return Err("WPA1 join");
+    }
+    if Join::new(
+        security(true, false, true),
+        &wpa,
+        &EXTERNAL_DATA_CIPHERS,
+        &MGMT,
+    )
+    .is_ok()
+    {
+        return Err("MFP admitted without an RSNE");
+    }
+    let join = Join::new(
+        security(true, false, false),
+        &[127, 1, 4],
+        &EXTERNAL_DATA_CIPHERS,
+        &MGMT,
+    )?;
+    if !join.legacy() || join.rsne.is_some() || join.elements != [127, 1, 4] {
+        return Err("WEP join");
+    }
+    // Keys: WEP-40/104 at group index 0..=3 (index 0 has its own slot) and
+    // as a pairwise key-mapping key; TKIP needs its 32-octet key.
+    let requests = Requests::new();
+    requests.begin(AP, &ControlPort::default());
+    let ciphers = &EXTERNAL_KEY_CIPHERS;
+    if requests.add_key(key(0, false, None, rsn::CIPHER_WEP40, 5), ciphers) != Ok(())
+        || requests.add_key(key(3, false, None, rsn::CIPHER_WEP104, 13), ciphers) != Ok(())
+        || requests.add_key(key(0, true, Some(AP), rsn::CIPHER_WEP40, 5), ciphers) != Ok(())
+        || requests.add_key(key(0, true, Some(AP), rsn::CIPHER_TKIP, 32), ciphers) != Ok(())
+        || requests.add_key(key(1, false, None, rsn::CIPHER_TKIP, 32), ciphers) != Ok(())
+    {
+        return Err("TKIP/WEP keys refused");
+    }
+    if requests.add_key(key(0, false, None, rsn::CIPHER_WEP40, 13), ciphers) != Err(EINVAL)
+        || requests.add_key(key(0, false, None, rsn::CIPHER_TKIP, 32), ciphers) != Err(EINVAL)
+        || requests.add_key(key(1, false, None, rsn::CIPHER_TKIP, 16), ciphers) != Err(EINVAL)
+    {
+        return Err("invalid TKIP/WEP key admitted");
+    }
+    if requests.default_key(3, true, true) != Ok(())
+        || requests.del_key(0, false, None) != Ok(())
+        || requests.del_key(0, false, None) != Err(ENOENT)
+    {
+        return Err("WEP default key / removal");
+    }
+    let queued = requests.take(16);
+    if !matches!(
+        queued.get(5),
+        Some(Request::DefaultKey {
+            idx: 3,
+            unicast: true,
+            multicast: true
+        })
+    ) || !matches!(
+        queued.get(6),
+        Some(Request::DelKey {
+            idx: 0,
+            pairwise: false
+        })
+    ) {
+        return Err("TKIP/WEP request order");
+    }
+    Ok(())
+}
+fn smoke_iwl_ext_tkip_and_wep_joins_and_keys() -> TestResult {
+    outcome(check_tkip_and_wep_joins_and_keys())
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/external",
+    smoke_iwl_ext_tkip_and_wep_joins_and_keys
 );

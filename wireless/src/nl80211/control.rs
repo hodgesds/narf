@@ -3745,11 +3745,10 @@ fn sme_command(
             {
                 return Err(EINVAL);
             }
-            // A WEP key (nl80211_parse_key) needs a WEP cipher suite, which
-            // no NARF wiphy has.
-            if attr(attrs, 80).is_some() || attr(attrs, 8).is_some() {
-                return Err(EINVAL);
-            }
+            // A WEP key (nl80211_parse_key) needs a listed WEP cipher suite;
+            // it serves Shared Key authentication, which no NARF owner runs
+            // (the driver refuses that auth type), so it is not passed on.
+            station::authenticate_key(iface.as_ref(), attrs)?;
             if !has_op || !station {
                 return Err(EOPNOTSUPP);
             }

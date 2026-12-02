@@ -1626,6 +1626,15 @@ pub trait WirelessNetIface: Interface {
         Ok(())
     }
 
+    /// `set_default_key` (`nl80211_set_key` with NL80211_KEY_DEFAULT): the
+    /// data key index used for transmission (`default_unicast_key`) and for
+    /// group-addressed frames (`default_multicast_key`). mac80211 only
+    /// records the choice; it selects the WEP key a station transmits with
+    /// (`ieee80211_tx_h_select_key`). Drivers without WEP keep the no-op.
+    fn set_default_key(&self, _idx: u8, _unicast: bool, _multicast: bool) -> Result<(), i32> {
+        Ok(())
+    }
+
     /// Remove a key (`ieee80211_del_key`: -ENOENT when there is none).
     fn del_key(&self, _idx: u8, _pairwise: bool, _peer: Option<[u8; 6]>) -> Result<(), i32> {
         Err(EOPNOTSUPP)

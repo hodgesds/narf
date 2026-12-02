@@ -616,7 +616,7 @@ impl Owner {
         } else {
             data.tid_sequences[usize::from(tid)]
         };
-        let frame = if qos {
+        let mut frame = if qos {
             frame_api::transmit_qos(
                 self.mac.unwrap(),
                 status.bssid,
@@ -640,6 +640,9 @@ impl Owner {
         } else {
             let next = &mut data.tid_sequences[usize::from(tid)];
             *next = next.wrapping_add(1) & 0xfff;
+        }
+        if self.security.external() {
+            self.finish_external_frame(&mut frame);
         }
         self.phase = Phase::TransmittingData;
         let result = async {
@@ -840,6 +843,7 @@ impl Owner {
         self.power.phy.ba.tick()?;
         for _ in 0..256 {
             self.check_link_power(&policy()?)?;
+            let mut len_n_flags = None;
             let (payload, released, receive_queue, receive_epoch) =
                 if let Some((queue, epoch, bytes)) = self.power.phy.ba.pop() {
                     (bytes, true, queue, epoch)
@@ -860,6 +864,7 @@ impl Owner {
                         }
                         continue;
                     }
+                    len_n_flags = Some(packet.header.len_n_flags);
                     (
                         packet.payload,
                         false,
@@ -867,7 +872,11 @@ impl Owner {
                         packet.receive_epoch,
                     )
                 };
-            let Some(mpdu) = scan_api::mpdu_gen2(&payload) else {
+            // A BA-released copy no longer has its packet word (RADA).
+            let Some(mpdu) = scan_api::mpdu_gen2(&payload).map(|mpdu| match len_n_flags {
+                Some(flags) => mpdu.with_packet_flags(flags),
+                None => mpdu,
+            }) else {
                 self.clear_data_queue(receive_queue, false);
                 continue;
             };

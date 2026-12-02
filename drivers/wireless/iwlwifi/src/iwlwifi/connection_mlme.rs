@@ -136,7 +136,7 @@ pub(in crate::iwlwifi) fn classify(request: &AuthFrame, body: &[u8]) -> Option<A
 pub(in crate::iwlwifi) fn provisional_auth() -> AuthMethod {
     AuthMethod::External(Box::new(external_sme::Join {
         security: narf_wireless::ExternalSecurity::default(),
-        rsne: Vec::new(),
+        rsne: Some(Vec::new()),
         rsnxe: None,
         elements: Vec::new(),
         ciphers: narf_wireless::rsn::Ciphers::LEGACY,
@@ -181,24 +181,36 @@ pub(in crate::iwlwifi) fn leave_frame(
 }
 
 /// The ASSOCIATE request's security (`nl80211_crypto_settings`, USE_MFP):
-/// a supplicant RSNE makes an external-supplicant association; without
-/// one only an unprotected BSS associates, with the supplicant's other
-/// elements appended (`assoc_data->ie`). WEP (privacy without an RSNE) is
-/// not run by this driver.
+/// a supplicant RSNE or WPA element, or Privacy without either (WEP), makes
+/// an external-supplicant association; otherwise only an unprotected BSS
+/// associates, with the supplicant's other elements appended
+/// (`assoc_data->ie`).
 pub(in crate::iwlwifi) fn assoc_auth(
     security: narf_wireless::ExternalSecurity,
     ie: &[u8],
 ) -> Result<(AuthMethod, Vec<u8>), &'static str> {
-    if super::super::sc_security::rsn_element(ie).is_some() {
+    let wpa = {
+        let mut rest = ie;
+        let mut found = false;
+        while let [id, len, tail @ ..] = rest {
+            let Some(body) = tail.get(..usize::from(*len)) else {
+                break;
+            };
+            found |= *id == 221 && body.starts_with(&[0x00, 0x50, 0xf2, 1]);
+            rest = &tail[body.len()..];
+        }
+        found
+    };
+    if super::super::sc_security::rsn_element(ie).is_some() || wpa || security.privacy {
         let join = external_sme::Join::new(
             security,
             ie,
-            &super::super::sc_security::DATA_CIPHERS,
+            &super::super::sc_security::EXTERNAL_DATA_CIPHERS,
             &super::super::sc_security::MGMT_CIPHERS,
         )?;
         return Ok((AuthMethod::External(Box::new(join)), Vec::new()));
     }
-    if security.privacy || security.use_mfp {
+    if security.use_mfp {
         return Err("protected userspace association without an RSNE");
     }
     Ok((AuthMethod::Open, external_sme::user_elements(ie)?))
@@ -236,6 +248,14 @@ impl Prepared {
         Ok(None)
     }
 
+    /// The owner was prepared without HT/VHT/HE, so a TKIP/WEP association
+    /// can follow (mac80211 re-preps the connection in legacy mode, which
+    /// this owner does not: such an ASSOCIATE after a non-legacy prep is
+    /// refused).
+    pub(in crate::iwlwifi) fn legacy_phy(&self) -> bool {
+        self.this.phy.mode == 0
+    }
+
     /// `ieee80211_mgd_assoc`: the association runs with the request's
     /// security instead of the provisional prep profile; there is no
     /// in-driver handshake. The AP STA's MFP flag follows USE_MFP when the
@@ -245,7 +265,7 @@ impl Prepared {
             AuthMethod::External(join) => {
                 self.profile.pmf = join.security.use_mfp;
                 self.profile.ciphers = join.ciphers;
-                self.profile.rsne = Some(join.rsne.clone());
+                self.profile.rsne = join.rsne.clone();
                 self.secure = true;
             }
             _ => {

@@ -96,8 +96,16 @@ fn smoke_shared_join_external_rsna_admission() -> TestResult {
     if plan.pmf() {
         return TestResult::Fail("MFP without NL80211_ATTR_USE_MFP");
     }
-    if plan.append_sme_ies(&[127, 2, 0, 0]) != Err(Error::UnsupportedSecurity) {
-        return TestResult::Fail("external SME elements without an RSNE admitted");
+    // WEP (NL80211_ATTR_PRIVACY without an RSNE) carries no security
+    // element; the owner decides what it admits.
+    let Ok(mut wep) = JoinPlan::prepare(&protected_bss(), OWN, b"narf", mode) else {
+        return TestResult::Fail("external RSNA refused");
+    };
+    if wep.append_sme_ies(&[127, 2, 0, 0]).is_err() {
+        return TestResult::Fail("external SME elements without an RSNE refused");
+    }
+    if validate_sme_ies_for(&[221, 6, 0, 0x50, 0xf2, 1, 1, 0], SmeRsna::Wpa2Psk).is_ok() {
+        return TestResult::Fail("WPA element admitted for an in-driver PSK owner");
     }
     let station = rsne(1, false);
     let mut twice = vec![48, station.len() as u8];
@@ -114,4 +122,60 @@ fn smoke_shared_join_external_rsna_admission() -> TestResult {
 kernel_test_in!(
     "wireless/association",
     smoke_shared_join_external_rsna_admission
+);
+
+/// WEP and WPA (TKIP) through an external supplicant: a Privacy BSS without
+/// an RSNE is joinable, the request carries the supplicant's WPA element (or
+/// none) as given, and the plan holds no RSNE of its own.
+fn smoke_shared_join_external_wep_and_wpa() -> TestResult {
+    let mut wep = protected_bss();
+    wep.information_elements.truncate(12);
+    let mode = SecurityMode::External { mfp: false };
+    let Ok(mut plan) = JoinPlan::prepare(&wep, OWN, b"narf", mode) else {
+        return TestResult::Fail("external join refused on a WEP BSS");
+    };
+    if plan.rsn_body().is_some() || plan.append_sme_ies(&[127, 1, 0]).is_err() {
+        return TestResult::Fail("WEP external join elements");
+    }
+    // WPA IE: version 1, TKIP group, one TKIP pairwise, AKM 802.1X.
+    let wpa = [
+        221, 22, 0, 0x50, 0xf2, 1, 1, 0, 0, 0x50, 0xf2, 2, 1, 0, 0, 0x50, 0xf2, 2, 1, 0, 0, 0x50,
+        0xf2, 1,
+    ];
+    let mut wpa_bss = protected_bss();
+    wpa_bss.information_elements.truncate(12);
+    wpa_bss.information_elements.extend_from_slice(&wpa);
+    let Ok(mut plan) = JoinPlan::prepare(&wpa_bss, OWN, b"narf", mode) else {
+        return TestResult::Fail("external join refused on a WPA BSS");
+    };
+    if plan.append_sme_ies(&wpa).is_err() {
+        return TestResult::Fail("supplicant WPA element refused");
+    }
+    if plan.start_authentication().is_err() {
+        return TestResult::Fail("external WPA plan refused authentication");
+    }
+    let mut response = management(0xb0, AP, OWN);
+    response[16..22].copy_from_slice(&AP);
+    response.extend_from_slice(&[0, 0, 2, 0, 0, 0]);
+    let Some(assoc) = plan
+        .authentication_response(&response)
+        .ok()
+        .flatten()
+        .map(<[u8]>::to_vec)
+    else {
+        return TestResult::Fail("external WPA plan built no association request");
+    };
+    if u16::from_le_bytes([assoc[24], assoc[25]]) & 0x10 == 0
+        || !assoc.windows(wpa.len()).any(|w| w == wpa.as_slice())
+        || assoc
+            .windows(2)
+            .any(|w| w[0] == 48 && usize::from(w[1]) == 20)
+    {
+        return TestResult::Fail("WPA request: Privacy, element or a stray RSNE");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/association",
+    smoke_shared_join_external_wep_and_wpa
 );

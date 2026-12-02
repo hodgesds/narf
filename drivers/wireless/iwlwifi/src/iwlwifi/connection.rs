@@ -533,6 +533,14 @@ impl Connection {
             }
             local_phy = super::ht_vht::Local::from_nvm(0, 1, 1);
         }
+        // mlme.c ieee80211_mgd_assoc: a TKIP/WEP pairwise cipher associates
+        // without HT/VHT/HE/EHT (IEEE80211_CONN_MODE_LEGACY).
+        if matches!(auth, AuthMethod::External(join) if join.legacy()) {
+            local_phy.ht = false;
+            local_phy.vht = false;
+            local_phy.he = false;
+            local_phy.eht = false;
+        }
         //6GHz admission precedes even receive-queue I/O. MVM API59 and
         // AP-power API1 are source facts, never inferred from the channel.
         local_phy.eht &= hw.eht_supported();
@@ -1949,10 +1957,11 @@ impl Connection {
         let Some(protected) = self.tx_protection(ethernet, false) else {
             return Ok(true);
         };
-        let (queue, frame, header) = self.ethernet_frame(ethernet, protected, ac)?;
+        let (queue, mut frame, header) = self.ethernet_frame(ethernet, protected, ac)?;
         if !hw.transmit_space(queue)? {
             return Ok(false);
         }
+        let assist = assist | self.protect_tx(&mut frame, header);
         match hw.enqueue_transmit_assisted(queue, &frame, header, None, assist) {
             Err(super::six_ghz_station::UPDATE_REQUIRED | super::p2p_client::UPDATE_REQUIRED) => {
                 return Ok(false)
@@ -2070,9 +2079,11 @@ impl Connection {
         protected: bool,
     ) -> Result<(), &'static str> {
         self.service_power(hw).await?;
-        let (queue, frame, header) = self.ethernet_frame(ethernet, protected, None)?;
+        let (queue, mut frame, header) = self.ethernet_frame(ethernet, protected, None)?;
         self.sequence = self.sequence.wrapping_add(1);
-        hw.transmit(queue, &frame, header, None).await
+        let assist = self.protect_tx(&mut frame, header);
+        hw.transmit_assisted(queue, &frame, header, None, assist)
+            .await
     }
 
     pub async fn receive(
@@ -2180,7 +2191,9 @@ impl Connection {
         let now = narf_time::now_cycles();
         match packet.header.cmd {
             0xc1 => {
-                let Some(mpdu) = scan_api::mpdu(&packet.payload) else {
+                let Some(mpdu) = scan_api::mpdu(&packet.payload)
+                    .map(|mpdu| mpdu.with_packet_flags(packet.header.len_n_flags))
+                else {
                     return Ok(output);
                 };
                 if self.mlo_select.scan_running {

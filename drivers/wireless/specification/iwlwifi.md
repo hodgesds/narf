@@ -5371,9 +5371,9 @@ unvalidated.
 `mvm/rxmq.c::iwl_mvm_rx_crypto`, `mld/rx.c::iwl_mld_rx_crypto`.
 
 **Advertised.** Both families list CCMP, GCMP, GCMP-256, AES-CMAC,
-BIP-GMAC-128 and BIP-GMAC-256 (Linux's list without WEP40/104 and TKIP,
-which this path does not install; neither op-mode lists CCMP-256 or
-BIP-CMAC-256). Gen2 lists GCMP/GMAC only with
+BIP-GMAC-128 and BIP-GMAC-256, after WEP-40/104 and TKIP where the
+external supplicant installs those (§3.89); neither op-mode lists
+CCMP-256 or BIP-CMAC-256. Gen2 lists GCMP/GMAC only with
 `IWL_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT` (68, `iwl_mvm_has_new_rx_api`),
 else CCMP and AES-CMAC. The module wiphys report the same lists.
 
@@ -5493,7 +5493,7 @@ module wiphy does not report it.
 **Not covered.** Roaming (CONNECT while connected) with an external
 supplicant returns -EOPNOTSUPP; P2P client, 6 GHz (SAE-H2E only), EHT and
 MLO keep the in-driver owner; extended key ID and BIGTK are not
-advertised; WPA1/TKIP/WEP land with B6. Tests (unexecuted):
+advertised; WPA1/TKIP/WEP: §3.89. Tests (unexecuted):
 `smoke_iwl_ext_join_keeps_supplicant_elements`,
 `smoke_iwl_ext_join_rejects_unsupported_requests`,
 `smoke_iwl_ext_port_rx_follows_frame_allowed`,
@@ -6977,6 +6977,81 @@ completion format (Linux mld has no iwlmei). One device registers
   and the loadable `iwlwifi.ko` (no iwlmei, Linux `!CONFIG_IWLMEI`).
   Untested on hardware with AMT.
 
+### 3.89 TKIP and WEP through the external supplicant (B6)
+
+**Linux source.** mvm/mac80211.c `__iwl_mvm_mac_set_key` (station TKIP:
+`PUT_MIC_SPACE` on gen2; station WEP in firmware), mvm/sta.c
+`iwl_mvm_set_sta_key`/`iwl_mvm_send_sta_key` (ADD_STA_KEY TKIP and WEP,
+WEP installed as multicast and unicast at one offset), mvm/mld-key.c
+`iwl_mvm_mld_send_key`/`iwl_mvm_get_sec_flags` (AX210 SEC_KEY_CMD),
+mld/mac80211.c `iwl_mld_set_key_add` (Bz/Sc: TKIP in firmware, WEP
+-EOPNOTSUPP so mac80211 runs it), mld/key.c `iwl_mld_add_key_to_fw`,
+mvm/rxmq.c `iwl_mvm_rx_crypto`, mld/rx.c `iwl_mld_rx_crypto`; mac80211
+mlme.c `ieee80211_mgd_assoc` (legacy connection for TKIP/WEP), tkip.c
+`ieee80211_tkip_decrypt_data`, wpa.c `ieee80211_tx_h_michael_mic_add` /
+`ieee80211_rx_h_michael_mic_verify`, wep.c, cfg.c
+`ieee80211_config_default_key`. Code: `frame_api_legacy.rs`,
+`external_sme.rs`, `connection_external.rs` (Gen3), `mvm_external.rs` and
+`mvm_security.rs` (Gen2), `sc_security.rs`.
+
+**Advertised.** With the external-supplicant path (§3.82: Gen3; Gen2 with
+the `wpa2` key contract) the wiphy lists WEP-40, WEP-104 and TKIP ahead of
+CCMP in Linux order. The in-driver PSK/SAE owner still never negotiates
+them. iwlwifi.ko keeps its list without them (no Michael MIC failure
+event on the WIFI v2 host).
+
+**Association.** The supplicant's RSNE may name TKIP (pairwise and/or
+group); a WPA vendor element (WPA1) or Privacy alone (WEP) also make an
+external join, the element going out as given (shared
+`SmeRsna::External` admits them). MFP needs an RSNE. A TKIP or WEP
+pairwise cipher associates without HT/VHT/HE/EHT, as mac80211 does: Gen3
+`prepare_links` clears the local HT/VHT/HE/EHT PHY, Gen2 does not select
+its HT offer. Over userspace MLME (§3.83) the owner was prepared at
+AUTHENTICATE; a TKIP/WEP ASSOCIATE after a non-legacy prep is
+-EOPNOTSUPP (mac80211 re-preps). A mixed BSS (CCMP pairwise, TKIP group)
+keeps HT.
+
+**Keys.** NEW_KEY TKIP (32 octets, nl80211 order: TK, TX and RX Michael
+keys) at PTK index 0 or GTK 1..=3; WEP-40/104 at group index 0..=3 or as a
+pairwise key at 0. SET_KEY's default key (new
+`WirelessNetIface::set_default_key`) selects the WEP TX key. Gen3
+SEC_KEY_CMD: TKIP CIPHER_TKIP (3) with the key and the RX/TX Michael keys
+at 48/56; WEP (AX210) CIPHER_WEP (1, KEY_SIZE for WEP-104) at key + 3,
+multicast without NO_TX then MCAST toggled for the unicast copy (REMOVE
+both); Bz/Sc keep WEP on the host. Gen2 ADD_STA_KEY v2/v3: TKIP (3) with
+tx/rx Michael keys at 60/52 and the RX TSC low octet first (v2 hole);
+WEP (1, WEP_13BYTES) at key + 3, multicast and unicast at one offset. WEP
+keys bypass the retired-key ledger (static, no packet number).
+
+**Transmit.** A TKIP TX key appends the 8-octet Michael MIC space
+(firmware inserts IV and MIC). Firmware WEP needs nothing on the new TX
+API. Bz/Sc host WEP inserts the IV (`ieee80211_wep_get_iv`, weak IVs
+skipped) and RC4-encrypts body and CRC-32 ICV, sent with
+`IWL_TX_FLAGS_ENCRYPT_DIS`. No A-MSDU under a TKIP/WEP TX key.
+
+**Receive.** SEC_TKIP needs ICV_OK (and TTAK_OK before
+`IWL_UCODE_TLV_API_DEPRECATE_TTAK`, Gen2); the TSC from the IV is checked
+per key and TID like a PN and updated only after the Michael check;
+`!MIC_OK` is a Michael MIC failure; without `FH_RSCSR_RADA_EN` the host
+strips the ICV and verifies Michael with the RX key. A failure drops the
+frame and is reported as NL80211_CMD_MICHAEL_MIC_FAILURE (group for a
+group-addressed A1, with the key index); countermeasures are the
+supplicant's. SEC_WEP needs ICV_OK (ICV stripped unless RADA). An
+undecrypted Protected frame whose index has a host WEP key is RC4/CRC-32
+decrypted (Bz/Sc).
+
+**Not covered.** Software TKIP (Linux falls back to it before
+DEPRECATE_TTAK; such frames are dropped), TKIP/WEP on AP, P2P GO and
+IBSS, Shared Key authentication (AUTHENTICATE validates and ignores the
+WEP key), WEP pairwise keys at an index other than 0, the BA-released
+Gen2 copy's RADA bit (assumed set), iwlwifi.ko. Tests (unexecuted):
+`smoke_iwl_tkip_rx_firmware_mic_and_tsc_replay`,
+`smoke_iwl_tkip_rx_host_michael_without_rada`,
+`smoke_iwl_wep_host_crypto_and_firmware_rx`,
+`smoke_iwl_ext_tkip_and_wep_joins_and_keys`,
+`smoke_iwl_sec_key_cmd_tkip_wep_layout_matches_linux`,
+`smoke_gen2_sta_key_tkip_wep_layout_matches_linux`, narf-wireless
+`smoke_shared_join_external_wep_and_wpa`.
 
 ## 4. References
 

@@ -295,6 +295,13 @@ impl Device {
             self.drop_pending(&mut state).await;
             return Err(WirelessError::InvalidArgs);
         }
+        // A TKIP/WEP association needs the legacy PHY (ieee80211_mgd_assoc
+        // re-preps; this owner prepared at AUTHENTICATE).
+        if matches!(&auth, AuthMethod::External(join) if join.legacy())
+            && !state.mlme.as_ref().unwrap().prepared.legacy_phy()
+        {
+            return Err(WirelessError::NotSupported);
+        }
         let epoch = self.generation.load(Ordering::Acquire);
         let mut prepared = state.mlme.take().unwrap().prepared;
         let control_port = match &auth {

@@ -275,3 +275,66 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/security",
     smoke_iwl_sec_cipher_selection_follows_ap_offer
 );
+
+/// SEC_KEY_CMD v1 for TKIP and WEP (mld/key.c `iwl_mld_add_key_to_fw`,
+/// mvm/mld-key.c `iwl_mvm_mld_send_key`): TKIP is CIPHER_TKIP with the
+/// whole 32-octet key and its Michael RX/TX keys at 48/56; WEP is
+/// CIPHER_WEP (WEP-104 with KEY_SIZE) at IWL_SEC_WEP_KEY_OFFSET, multicast
+/// without NO_TX, then the same key as unicast (MCAST_KEY toggled).
+fn smoke_iwl_sec_key_cmd_tkip_wep_layout_matches_linux() -> TestResult {
+    use super::super::sc_security::{key_command, key_command_for, wep_unicast_command};
+    let get = |body: &[u8], at: usize| u32::from_le_bytes(body[at..at + 4].try_into().unwrap());
+    let mut material = [0x11; 32];
+    material[16..24].fill(0x22);
+    material[24..32].fill(0x33);
+    let tkip = Key::new(rsn::CIPHER_TKIP, &material).unwrap();
+    let Ok(ptk) = key_command_for(1, 0, false, false, &tkip, true, 0x0102_0304_0506) else {
+        return TestResult::Fail("SEC_KEY ADD refused TKIP");
+    };
+    if get(&ptk[..], 12) != 3
+        || ptk[16..48] != material
+        || ptk[48..56] != [0x33; 8]
+        || ptk[56..64] != [0x22; 8]
+        || ptk[64..70] != [6, 5, 4, 3, 2, 1]
+    {
+        return TestResult::Fail("SEC_KEY TKIP pairwise body differs from Linux");
+    }
+    let gtk = key_command(2, true, false, &tkip, true, 0).unwrap();
+    if get(&gtk[..], 12) != 3 | 0x48 || get(&gtk[..], 8) != 2 {
+        return TestResult::Fail("SEC_KEY TKIP GTK flags");
+    }
+    let wep = Key::new(rsn::CIPHER_WEP104, &[0x44; 13]).unwrap();
+    let group = key_command(0, true, false, &wep, true, 0).unwrap();
+    let Ok(unicast) = wep_unicast_command(1, 0, &wep, true) else {
+        return TestResult::Fail("WEP unicast copy refused");
+    };
+    if get(&group[..], 12) != 1 | 0x10 | 0x40
+        || group[16..19] != [0; 3]
+        || group[19..32] != [0x44; 13]
+        || group[32..48] != [0; 16]
+        || get(&unicast[..], 12) != 1 | 0x10
+        || unicast[16..48] != group[16..48]
+    {
+        return TestResult::Fail("SEC_KEY WEP bodies differ from iwl_mvm_mld_send_key");
+    }
+    let removed = wep_unicast_command(1, 0, &wep, false).unwrap();
+    if get(&removed[..], 0) != 3 || get(&removed[..], 12) != 1 | 0x10 || removed[16..] != [0; 64] {
+        return TestResult::Fail("SEC_KEY WEP unicast REMOVE");
+    }
+    if wep_unicast_command(1, 0, &tkip, true).is_ok()
+        || wep_unicast_command(1, 4, &wep, true).is_ok()
+    {
+        return TestResult::Fail("WEP unicast copy of a non-WEP key or index");
+    }
+    if Key::new(rsn::CIPHER_WEP40, &[1; 5]).is_none()
+        || Key::new(rsn::CIPHER_WEP40, &[1; 13]).is_some()
+        || Key::new(rsn::CIPHER_TKIP, &[1; 16]).is_some()
+    {
+        return TestResult::Fail("TKIP/WEP key lengths");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/security",
+    smoke_iwl_sec_key_cmd_tkip_wep_layout_matches_linux
+);

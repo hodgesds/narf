@@ -1764,8 +1764,10 @@ impl Hardware {
         }
     }
 
-    fn count_protected(&mut self, frame: &[u8]) {
-        if frame.get(1).is_some_and(|fc| fc & 0x40 != 0) {
+    fn count_protected(&mut self, frame: &[u8], assist: u32) {
+        if assist & super::data_queue::HOST_PROTECTED == 0
+            && frame.get(1).is_some_and(|fc| fc & 0x40 != 0)
+        {
             self.protected_tx = self.protected_tx.saturating_add(1);
         }
     }
@@ -2086,7 +2088,7 @@ impl Hardware {
         sources.invoke_packet(|| {
             queue.send_assisted(&mut self.mmio, frame, header_len, rate, assist)
         })?;
-        self.count_protected(frame);
+        self.count_protected(frame, assist);
         Ok(())
     }
 
@@ -2239,7 +2241,7 @@ impl Hardware {
             Some(encrypt) => queue.send_ap(&mut self.mmio, frame, header_len, rate, encrypt),
             None => queue.send_assisted(&mut self.mmio, frame, header_len, rate, assist),
         })?;
-        self.count_protected(frame);
+        self.count_protected(frame, assist);
         let deadline = narf_time::Deadline::after_ms(2000);
         loop {
             let activity = self.activity();
@@ -2514,11 +2516,11 @@ mod stop_tests;
 #[path = "runtime_smem.rs"]
 mod smem;
 
-#[path = "runtime_profile.rs"]
-mod station_profile;
 #[cfg(feature = "builtin")]
 #[path = "runtime_ptp.rs"]
 mod ptp_clock;
+#[path = "runtime_profile.rs"]
+mod station_profile;
 
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "runtime_gen3_tests.rs"]

@@ -51,7 +51,14 @@ impl Connection {
         second: &[u8],
         category: usize,
     ) -> Result<Batch, &'static str> {
-        if !self.can_batch(category) {
+        // No A-MSDU under a TKIP/WEP TX key (mac80211 only aggregates on HT
+        // links, which TKIP/WEP never negotiate; a mixed BSS's TKIP group
+        // key protects no transmission).
+        if !self.can_batch(category)
+            || self
+                .tx_key()
+                .is_some_and(|key| super::super::security::legacy_cipher(key.cipher()))
+        {
             return Ok(Batch::Unsuited);
         }
         let tid = super::super::qos::TIDS[category];

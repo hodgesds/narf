@@ -707,13 +707,13 @@ IEs, SSID, supported/basic rates and Open or WPA2-PSK/CCMP negotiation, builds
 open-authentication and association requests, and binds responses to the
 local/AP addresses, transaction phase, status and AID. `SecurityMode` carries
 no PMK. `SecurityMode::External { mfp }` is an external supplicant's RSNA
-(`SecurityConfig::External`): it requires a protected BSS with an RSNE,
+(`SecurityConfig::External`): it requires a protected (Privacy) BSS,
 negotiates no AKM or RSNE of its own (`akm()`/`rsn_body()` are `None`),
 takes its suites from `JoinOptions::ciphers` and `pmf()` from `mfp`
-(`NL80211_ATTR_USE_MFP`); `append_sme_ies` then requires exactly one
-supplicant RSNE (`SmeRsna::External`), admits its RSNXE and FT
-MDE/FTE/TIE, and transmits them as given; the response RSNE is the
-supplicant's to validate. Fragmented responses (including a final fragment with nonzero
+(`NL80211_ATTR_USE_MFP`); `append_sme_ies` (`SmeRsna::External`) admits at
+most one supplicant RSNE, its RSNXE and FT MDE/FTE/TIE, or a WPA (TKIP)
+vendor element, or no security element (WEP), and transmits them as
+given; the response RSNE is the supplicant's to validate. Fragmented responses (including a final fragment with nonzero
 SequenceControl fragment number) leave the phase unchanged.
 `mgmt_defrag::Reassembler` is the admission path for them: it reassembles
 unprotected unicast management MPDUs per IEEE802.11-2020 10.6/10.7 with
@@ -1895,10 +1895,15 @@ userspace over AUTHENTICATE as on Linux. The external mode is:
   `nl80211_key_allowed` (-ENOLINK unless connected), no MLO link
   (-EINVAL), then `WirelessNetIface::add_key` / `del_key` (mac80211:
   -ENOENT for a peer that is not the associated AP or a key that is not
-  installed; a group key with a MAC -ENOENT). SET_KEY records a default key;
-  a default-management IGTK additionally calls
+  installed; a group key with a MAC -ENOENT). SET_KEY with a default data
+  key calls `WirelessNetIface::set_default_key(idx, unicast, multicast)`
+  (`rdev_set_default_key`; it selects a station's WEP transmit key, default
+  no-op); a default-management IGTK calls
   `WirelessNetIface::set_default_mgmt_key` so an AP selects the BIP transmit
-  key. `KEY_MODE = SET_TX` is -EINVAL (no Extended Key ID).
+  key. `KEY_MODE = SET_TX` is -EINVAL (no Extended Key ID). AUTHENTICATE
+  validates a WEP key as `nl80211_authenticate` does (group type, index
+  0..=3, 5/13 octets, a listed WEP suite; -EINVAL otherwise) and does not
+  pass it on (no Shared Key authentication owner).
 - **GTK low-power rekey.** `SET_REKEY_OFFLOAD` takes nested KEK (16 bytes,
   or 32 with `supports_ext_kek_kck`), KCK (16 bytes, or 24 with
   `supports_ext_kek_kck`), replay counter (8 bytes) and optional AKM exactly as

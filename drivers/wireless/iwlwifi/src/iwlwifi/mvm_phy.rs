@@ -787,20 +787,13 @@ impl super::Owner {
                 Pmf::Disabled
             },
         );
-        // An external supplicant chose its suites in its own RSNE
-        // (`cfg80211_crypto_settings`); they must be installable here.
+        // An external supplicant chose its suites in its own RSNE or WPA
+        // element, or WEP by Privacy alone (`cfg80211_crypto_settings`);
+        // they must be installable here.
         let external = match security {
-            SecurityMode::External { .. } => Some(
-                super::super::sc_security::rsn_element(elements)
-                    .and_then(narf_wireless::rsn::RsnIe::decode_body)
-                    .and_then(|rsn| narf_wireless::rsn::Ciphers::of_station(&rsn))
-                    .filter(|c| {
-                        data.contains(&c.pairwise)
-                            && data.contains(&c.group)
-                            && (!security_mfp(security) || mgmt.contains(&c.group_mgmt))
-                    })
-                    .ok_or("MVM external RSNE cipher not installable")?,
-            ),
+            SecurityMode::External { .. } => {
+                Some(self.external_station_ciphers(security, elements)?)
+            }
             _ => None,
         };
         let options = match chosen.map(|(ciphers, _)| ciphers).or(external) {
@@ -823,6 +816,31 @@ impl super::Owner {
         plan.append_sme_ies(elements)
             .map_err(|_| "unsupported MVM native SME elements")?;
         Ok(plan)
+    }
+    /// The suites of an external supplicant's association elements, among
+    /// those this firmware installs (TKIP/WEP included).
+    fn external_station_ciphers(
+        &self,
+        security: SecurityMode,
+        elements: &[u8],
+    ) -> Result<narf_wireless::rsn::Ciphers, &'static str> {
+        let (data, mgmt) = self.security.external_ciphers();
+        super::super::external_sme::station_ciphers(
+            true,
+            security_mfp(security),
+            elements,
+            data,
+            mgmt,
+        )
+        .map_err(|_| "MVM external cipher not installable")
+    }
+    /// mlme.c ieee80211_mgd_assoc: a TKIP/WEP pairwise cipher associates
+    /// without HT/VHT/HE ("disabling HT/VHT/HE due to WEP/TKIP use").
+    fn external_legacy(&self, security: SecurityMode, elements: &[u8]) -> bool {
+        matches!(security, SecurityMode::External { .. })
+            && self
+                .external_station_ciphers(security, elements)
+                .is_ok_and(|c| super::super::security::legacy_cipher(c.pairwise))
     }
     pub(in crate::iwlwifi) fn select_station_offer(
         &mut self,
@@ -852,7 +870,11 @@ impl super::Owner {
         };
         let wmm = parameters(&bss.information_elements)?;
         let client = self.hardware.p2p_client_native().is_some();
-        let selected = !client && wmm.is_some() && channel != 14 && self.supports_native_ht20();
+        let selected = !client
+            && wmm.is_some()
+            && channel != 14
+            && self.supports_native_ht20()
+            && !self.external_legacy(mode, elements);
         self.station_plan(&bss, ssid, mode, elements, selected)?;
         let ba = selected
             && narf_wireless::association::phy::ApElements::parse(&bss.information_elements)

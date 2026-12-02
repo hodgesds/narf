@@ -117,7 +117,7 @@ fn check_assoc_auth() -> Result<(), &'static str> {
     };
     match assoc_auth(security, &ie)? {
         (AuthMethod::External(join), extra) if extra.is_empty() => {
-            if join.rsne != rsne[2..] || join.elements != [127, 1, 4] {
+            if join.rsne.as_deref() != Some(&rsne[2..]) || join.elements != [127, 1, 4] {
                 return Err("external join elements");
             }
         }
@@ -130,9 +130,12 @@ fn check_assoc_auth() -> Result<(), &'static str> {
         (AuthMethod::Open, extra) if extra == [127, 1, 4] => {}
         _ => return Err("open association elements"),
     }
-    // Privacy without an RSNE is WEP, which this driver does not run.
-    if assoc_auth(security, &[127, 1, 4]).is_ok() {
-        return Err("WEP association admitted");
+    // Privacy without an RSNE is WEP: an external association whose
+    // elements go out as given and which needs the legacy PHY.
+    match assoc_auth(security, &[127, 1, 4])? {
+        (AuthMethod::External(join), extra)
+            if extra.is_empty() && join.rsne.is_none() && join.legacy() => {}
+        _ => return Err("WEP association"),
     }
     Ok(())
 }

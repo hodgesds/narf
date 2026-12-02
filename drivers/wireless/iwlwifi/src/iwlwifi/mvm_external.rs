@@ -49,10 +49,54 @@ impl Owner {
         no_encrypt: bool,
     ) -> Option<bool> {
         let active = self.security.active.as_ref()?;
+        active.port.as_ref()?.transmit(
+            self.mac?,
+            ethernet,
+            self.external_tx_cipher().is_some(),
+            no_encrypt,
+        )
+    }
+
+    /// The cipher of the unicast TX key (`ieee80211_tx_h_select_key`): the
+    /// PTK, else the default WEP key (`default_unicast_key`).
+    fn external_tx_cipher(&self) -> Option<u8> {
+        let active = self.security.active.as_ref()?;
+        if let Some(key) = &active.keys[0] {
+            return Some(key.material.cipher());
+        }
+        let idx = active.port.as_ref()?.default_key?;
         active
-            .port
-            .as_ref()?
-            .transmit(self.mac?, ethernet, active.keys[0].is_some(), no_encrypt)
+            .keys
+            .get(usize::from(idx) + 1)?
+            .as_ref()
+            .map(|key| key.material.cipher())
+            .filter(|cipher| security::wep_cipher(*cipher))
+    }
+
+    /// Finish a Protected data frame for the external TX key: a TKIP key
+    /// gets the Michael MIC space (`IEEE80211_KEY_FLAG_PUT_MIC_SPACE`;
+    /// firmware inserts IV and MIC). Firmware WEP and CCMP/GCMP need
+    /// nothing on the new TX API.
+    pub(in crate::iwlwifi) fn finish_external_frame(&self, frame: &mut Vec<u8>) {
+        if frame.get(1).is_some_and(|fc| fc & 0x40 != 0)
+            && self.external_tx_cipher() == Some(narf_wireless::rsn::CIPHER_TKIP)
+        {
+            frame_api::legacy::put_mic_space(frame);
+        }
+    }
+
+    /// A TKIP Michael MIC failure seen on receive, with the AP's address
+    /// (`cfg80211_michael_mic_failure`).
+    pub(in crate::iwlwifi) fn station_take_michael_failure(
+        &mut self,
+    ) -> Option<([u8; 6], frame_api::legacy::MichaelFailure)> {
+        let data = self.power.prepared.as_mut()?.mlme.data.as_mut()?;
+        let peer = data.status.bssid;
+        let mut failure = None;
+        data.each_receiver(|replay, _| {
+            failure = failure.or(replay.take_michael_failure());
+        });
+        failure.map(|failure| (peer, failure))
     }
 
     /// Start the external-supplicant RSNA on a completed protected data
@@ -143,6 +187,18 @@ impl Owner {
                 }
                 Ok(None)
             }
+            Request::DefaultKey { idx, unicast, .. } => {
+                if let Some(port) = self
+                    .security
+                    .active
+                    .as_mut()
+                    .and_then(|active| active.port.as_mut())
+                    .filter(|_| unicast)
+                {
+                    port.default_key = Some(idx);
+                }
+                Ok(None)
+            }
             Request::Transmit {
                 ethernet,
                 no_encrypt,
@@ -193,6 +249,7 @@ impl Owner {
         data.sequence = data.sequence.wrapping_add(1) & 4095;
         // A3 is the BSSID; the 802.3 destination is the AP (control port).
         frame[16..22].copy_from_slice(&status.bssid);
+        self.finish_external_frame(&mut frame);
         let rate = super::super::super::rates::Rates {
             supported: status.supported_rates,
             basic,
@@ -251,13 +308,17 @@ impl Owner {
             tx_base: 0,
             restored: None,
         };
+        // A WEP key has no packet number to protect: static keys return
+        // with every association and stay outside the retired-key ledger.
+        let wep = security::wep_cipher(cipher);
+        let tkip = cipher == narf_wireless::rsn::CIPHER_TKIP;
         let digest = key_digest(key.material.material());
-        if self.security.history.iter().any(|h| h.digest == digest) {
+        if !wep && self.security.history.iter().any(|h| h.digest == digest) {
             // mac80211 would accept it; this owner never reuses a PN
             // history (KRACK floors), so fail closed instead.
             return Err("MVM external key material already used");
         }
-        if self.security.history.len() >= HISTORY {
+        if !wep && self.security.history.len() >= HISTORY {
             return Err("MVM key history exhausted");
         }
         let pmf = active.pmf;
@@ -269,33 +330,35 @@ impl Owner {
         success(&reply)?;
         let mut retired = None;
         if self.security.active.as_ref().unwrap().keys[index].is_some() {
-            let history = self.snapshot_key_history(index)?;
-            let old = self.security.active.as_ref().unwrap().keys[index]
-                .as_ref()
-                .unwrap();
-            let remove = key_command(old, true, pmf);
-            let reply = self
-                .qualified_link_command(1, KEY, &remove[..], policy)
+            self.remove_external_slot(index, pmf, policy, &mut retired)
                 .await?;
-            success(&reply)?;
-            self.security.active.as_mut().unwrap().keys[index] = None;
-            retired = Some(history);
         }
-        self.security.history.push(KeyHistory {
-            digest,
-            peer: key.peer,
-            group,
-            id,
-            floors: [key.rsc; 17],
-            tx_floor: 0,
-            retired: false,
-        });
+        if !wep {
+            self.security.history.push(KeyHistory {
+                digest,
+                peer: key.peer,
+                group,
+                id,
+                floors: [key.rsc; 17],
+                tx_floor: 0,
+                retired: false,
+            });
+        }
         let body = key_command(&key, false, pmf);
         let tx_base = self.hardware.protected_transmits();
         let reply = self
             .qualified_link_command(1, KEY, &body[..], policy)
             .await?;
         success(&reply)?;
+        if wep {
+            // iwl_mvm_set_sta_key: the WEP key again, at the same offset, as
+            // the other of multicast/unicast.
+            let again = key_command_cast(&key, false, pmf, !group);
+            let reply = self
+                .qualified_link_command(1, KEY, &again[..], policy)
+                .await?;
+            success(&reply)?;
+        }
         let rsc = key.rsc;
         self.security.active.as_mut().unwrap().keys[index] = Some(NativeKey { tx_base, ..key });
         self.sync_security_rx(Some(&mut *policy)).await?;
@@ -318,12 +381,59 @@ impl Owner {
             data.each_receiver(|replay, _| replay.reset_pairwise());
             data.pmf.mgmt_pn = 0;
         }
+        // The host checks TKIP's Michael MIC when RADA left it in place.
+        let ttak = !self.security.deprecate_ttak;
+        data.each_receiver(|replay, _| {
+            let legacy = replay.legacy_mut();
+            legacy.ttak_status = ttak;
+            legacy.firmware_wep |= wep;
+            legacy.remove(!group, id);
+            if tkip {
+                legacy.install_tkip(!group, id, &params.key);
+            }
+        });
         let reply = self
             .qualified_link_command(1, 0x18, &super::super::auth::disable_tx(false), policy)
             .await?;
         success(&reply)?;
         self.security.active.as_mut().unwrap().first_keys = false;
         self.check_link_power(&policy()?)
+    }
+
+    /// REMOVE the key in `index` (a WEP key's multicast and unicast copies,
+    /// `iwl_mvm_remove_sta_key`). A ledger-tracked key's history entry is
+    /// returned in `retired` for the caller to retire once RX resynced.
+    async fn remove_external_slot(
+        &mut self,
+        index: usize,
+        pmf: bool,
+        policy: &mut impl FnMut() -> Result<RegulatoryDomain, &'static str>,
+        retired: &mut Option<usize>,
+    ) -> Result<(), &'static str> {
+        let old = self.security.active.as_ref().unwrap().keys[index]
+            .as_ref()
+            .unwrap();
+        let wep = security::wep_cipher(old.material.cipher());
+        if !wep {
+            *retired = Some(self.snapshot_key_history(index)?);
+        }
+        let old = self.security.active.as_ref().unwrap().keys[index]
+            .as_ref()
+            .unwrap();
+        let remove = key_command(old, true, pmf);
+        let again = wep.then(|| key_command_cast(old, true, pmf, !old.group));
+        let reply = self
+            .qualified_link_command(1, KEY, &remove[..], policy)
+            .await?;
+        success(&reply)?;
+        if let Some(again) = again {
+            let reply = self
+                .qualified_link_command(1, KEY, &again[..], policy)
+                .await?;
+            success(&reply)?;
+        }
+        self.security.active.as_mut().unwrap().keys[index] = None;
+        Ok(())
     }
 
     /// An IGTK (4/5): MGMT_MCAST_KEY, then host BIP verification with the
@@ -420,21 +530,21 @@ impl Owner {
             return Ok(());
         }
         let pmf = self.security.active.as_ref().unwrap().pmf;
-        let history = self.snapshot_key_history(index)?;
-        let remove = key_command(
-            self.security.active.as_ref().unwrap().keys[index]
-                .as_ref()
-                .unwrap(),
-            true,
-            pmf,
-        );
-        let reply = self
-            .qualified_link_command(1, KEY, &remove[..], policy)
+        let mut retired = None;
+        self.remove_external_slot(index, pmf, policy, &mut retired)
             .await?;
-        success(&reply)?;
-        self.security.active.as_mut().unwrap().keys[index] = None;
         self.sync_security_rx(Some(&mut *policy)).await?;
-        self.security.history[history].retired = true;
+        if let Some(history) = retired {
+            self.security.history[history].retired = true;
+        }
+        if let Some(data) = self
+            .power
+            .prepared
+            .as_mut()
+            .and_then(|p| p.mlme.data.as_mut())
+        {
+            data.each_receiver(|replay, _| replay.legacy_mut().remove(pairwise, idx));
+        }
         if !pairwise {
             self.power
                 .prepared

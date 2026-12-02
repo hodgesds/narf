@@ -139,6 +139,9 @@ pub(super) struct Context {
     /// `iwl_mvm_has_new_rx_api` gates GCMP, GCMP-256 and BIP-GMAC-128/256
     /// (mvm/mac80211.c `iwl_mvm_mac_setup_register`, `iwl_mvm_send_sta_igtk`).
     new_rx_api: bool,
+    /// `IWL_UCODE_TLV_API_DEPRECATE_TTAK` (41): RX status bit 7 is
+    /// REPLAY_ERROR, not TTAK_OK (`iwl_mvm_rx_crypto`).
+    deprecate_ttak: bool,
     /// Station identity whose radio-scoped ledger this owner adopted.
     ledger: Option<[u8; 6]>,
     /// WOWLAN_KEK_KCK_MATERIAL was sent for the current D3 (mvm_d3_keys.rs).
@@ -208,6 +211,7 @@ impl Context {
             cookie: 0,
             mic_keys: api.api_changes[0] & (1 << 29) != 0,
             new_rx_api: api.has_capability(68),
+            deprecate_ttak: api.api_changes[1] & (1 << 9) != 0,
             ledger: None,
             d3_rekey: false,
         }
@@ -231,6 +235,17 @@ impl Context {
             (&DATA_CIPHERS, &MGMT_CIPHERS)
         } else {
             (&DATA_CIPHERS[..1], &MGMT_CIPHERS[..1])
+        }
+    }
+    /// [`Self::ciphers`] plus the TKIP/WEP data ciphers an external
+    /// supplicant installs (mvm: firmware TKIP with MIC space and firmware
+    /// WEP for a station, `__iwl_mvm_mac_set_key`).
+    pub(super) fn external_ciphers(&self) -> (&'static [u8], &'static [u8]) {
+        use super::super::sc_security::{EXTERNAL_DATA_CIPHERS, MGMT_CIPHERS};
+        if self.new_rx_api {
+            (&EXTERNAL_DATA_CIPHERS, &MGMT_CIPHERS)
+        } else {
+            (&EXTERNAL_DATA_CIPHERS[..4], &MGMT_CIPHERS[..1])
         }
     }
     pub(super) fn started(&self) -> bool {
@@ -266,19 +281,30 @@ impl Context {
 }
 
 /// `iwl_mvm_send_sta_key` cipher flags (`fw/api/sta.h`): CCM (2) for
-/// CCMP; GCMP (5), plus KEY_32BYTES (bit 12) for GCMP-256. `None` for a
-/// suite this ADD_STA_KEY path does not install.
+/// CCMP; GCMP (5), plus KEY_32BYTES (bit 12) for GCMP-256; TKIP (3); WEP
+/// (1), plus WEP_13BYTES (bit 12) for WEP-104. `None` for a suite this
+/// ADD_STA_KEY path does not install.
 pub(super) fn sta_key_cipher_flags(cipher: u8) -> Option<u16> {
     use narf_wireless::rsn::*;
     match cipher {
         CIPHER_CCMP_128 => Some(2),
         CIPHER_GCMP_128 => Some(5),
         CIPHER_GCMP_256 => Some(5 | 1 << 12),
+        CIPHER_TKIP => Some(3),
+        CIPHER_WEP40 => Some(1),
+        CIPHER_WEP104 => Some(1 | 1 << 12),
         _ => None,
     }
 }
 
 fn key_command(key: &NativeKey, remove: bool, mfp: bool) -> Zeroizing<[u8; 76]> {
+    key_command_cast(key, remove, mfp, key.group)
+}
+
+/// [`key_command`] with an explicit STA_KEY_MULTICAST: a WEP key goes to
+/// firmware as both (`iwl_mvm_set_sta_key`: "the same key is used for
+/// multicast and unicast", one key offset).
+fn key_command_cast(key: &NativeKey, remove: bool, mfp: bool, mcast: bool) -> Zeroizing<[u8; 76]> {
     let mut bytes = Zeroizing::new([0; 76]);
     bytes[1] = key.slot;
     // Linux iwl_mvm_send_sta_key adds STA_KEY_MFP for an MFP station; the
@@ -287,10 +313,34 @@ fn key_command(key: &NativeKey, remove: bool, mfp: bool) -> Zeroizing<[u8; 76]> 
     let cipher = sta_key_cipher_flags(key.material.cipher()).unwrap_or(2);
     let flags = 8
         | u16::from(key.id) << 8
-        | if key.group { 1 << 14 } else { 0 }
+        | if mcast { 1 << 14 } else { 0 }
         | if mfp { super::pmf::STA_KEY_MFP } else { 0 }
         | if remove { 1 << 11 } else { cipher };
     put16(&mut bytes[..], 2, flags);
+    if !remove && security::wep_cipher(key.material.cipher()) {
+        // memcpy(u.cmd.common.key + 3, key->key, key->keylen); no PN.
+        let material = key.material.material();
+        bytes[7..7 + material.len()].copy_from_slice(material);
+        return bytes;
+    }
+    if !remove && key.material.cipher() == narf_wireless::rsn::CIPHER_TKIP {
+        // The whole 32-octet key, then (API v2+) tx_mic_key/rx_mic_key from
+        // NL80211_TKIP_DATA_OFFSET_TX_MIC_KEY (16) / _RX_MIC_KEY (24). The
+        // RX TSC is iv16 then iv32, low octet first, with the v2 hole at
+        // 2/3; the TX TSC is LE64 like a PN.
+        let field = key.material.field();
+        bytes[4..36].copy_from_slice(field);
+        bytes[52..60].copy_from_slice(&field[24..32]);
+        bytes[60..68].copy_from_slice(&field[16..24]);
+        let tsc = key.rsc.to_le_bytes();
+        bytes[36..38].copy_from_slice(&tsc[..2]);
+        let tail = if key.api == 2 { 40 } else { 38 };
+        bytes[tail..tail + 4].copy_from_slice(&tsc[2..6]);
+        if !key.group {
+            bytes[68..76].copy_from_slice(&key.tx_pn.to_le_bytes());
+        }
+        return bytes;
+    }
     if !remove {
         // memcpy(key->key, key->keylen) into the zeroed 32-octet field.
         bytes[4..36].copy_from_slice(key.material.field());

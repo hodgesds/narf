@@ -1632,7 +1632,7 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
     let hw =
         u8::from(phy.ht) | u8::from(phy.vht) << 1 | u8::from(phy.he) << 2 | u8::from(phy.eht) << 3;
     // The built-in wiphy's list (mld/mac80211.c `mld_ciphers`).
-    let ciphers = super::super::sc_security::station_cipher_suites(true);
+    let ciphers = super::super::sc_security::station_cipher_suites(true, false);
     let bands: Vec<(u32, &Vec<u8>)> = [(2412u32, &b2), (5180, &b5), (5955, &b6)]
         .into_iter()
         .filter(|(_, list)| !list.is_empty())

@@ -1119,7 +1119,7 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
         flags |= wifi::FLAG_SAE_OFFLOAD;
     }
     // The built-in wiphy's list (mvm/mac80211.c, new-RX-API gated).
-    let ciphers = super::super::sc_security::station_cipher_suites(radio.aead);
+    let ciphers = super::super::sc_security::station_cipher_suites(radio.aead, false);
     let bands: Vec<(u32, &Vec<u8>)> = [(2412u32, &b2), (5180, &b5)]
         .into_iter()
         .filter(|(_, list)| !list.is_empty())

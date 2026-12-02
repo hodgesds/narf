@@ -163,7 +163,7 @@ impl Hardware {
             .find(|queue| queue.id() == Some(id))
             .ok_or("GO host group native queue absent")?;
         source.invoke(|| queue.send_go_group(&mut self.mmio, session, frame, header, rate))?;
-        self.count_protected(frame);
+        self.count_protected(frame, 0);
         Ok(())
     }
     #[allow(clippy::too_many_arguments)]
@@ -192,7 +192,7 @@ impl Hardware {
         source.invoke(|| {
             queue.send_ap_assisted(&mut self.mmio, frame, header, rate, encrypt, assist)
         })?;
-        self.count_protected(frame);
+        self.count_protected(frame, 0);
         Ok(())
     }
 }

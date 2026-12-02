@@ -803,6 +803,33 @@ pub(super) fn native_ap_key(
     }
 }
 
+/// `nl80211_authenticate`'s key: a WEP key (index 0..=3, group type) for
+/// Shared Key authentication, whose cipher the wiphy must list
+/// (-EINVAL otherwise). wpa_supplicant's SME also attaches the static WEP TX
+/// key to an Open System AUTHENTICATE; mac80211 uses it only for Shared Key.
+/// Returns whether a key was given.
+pub(super) fn authenticate_key(
+    iface: &dyn crate::WirelessNetIface,
+    attrs: &[(u16, &[u8])],
+) -> Result<bool, i32> {
+    let k = parse_key(attrs)?;
+    if k.idx < 0 {
+        return Ok(false);
+    }
+    const WEP40: u32 = 0x000f_ac01;
+    const WEP104: u32 = 0x000f_ac05;
+    let len = k.key.as_ref().map_or(0, Vec::len);
+    if k.ktype != -1 && k.ktype != 0
+        || len == 0
+        || !(k.cipher == WEP40 && len == 5 || k.cipher == WEP104 && len == 13)
+        || k.idx > 3
+        || !cipher_suites(iface).contains(&k.cipher)
+    {
+        return Err(EINVAL);
+    }
+    Ok(true)
+}
+
 /// `nl80211_new_key`.
 pub(super) fn new_key(
     iface: Arc<dyn crate::WirelessNetIface>,
@@ -861,6 +888,10 @@ pub(super) fn set_key(
         }
         key_allowed(iface.as_ref())?;
         no_link_id(attrs)?;
+        // rdev_set_default_key(.., key.def_uni, key.def_multi).
+        iface
+            .set_default_key(k.idx as u8, k.def_uni, k.def_multi)
+            .map_err(errno_of)?;
         return Ok(Vec::new());
     }
     if k.defmgmt || k.defbeacon {

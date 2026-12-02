@@ -253,7 +253,7 @@ impl Profile {
         profile.akm = None;
         profile.pmf = join.security.use_mfp;
         profile.ciphers = join.ciphers;
-        profile.rsne = Some(join.rsne.clone());
+        profile.rsne = join.rsne.clone();
         profile.sae = None;
         profile.mld = None;
         profile.links = None;
@@ -468,9 +468,43 @@ pub(super) const STATION_KEY_CIPHERS: [u8; 6] = [
     MGMT_CIPHERS[1],
     MGMT_CIPHERS[2],
 ];
-/// The nl80211 cipher suites of these ciphers, in Linux `mld_ciphers`
-/// order (without the WEP/TKIP entries this path does not install).
-pub(super) const STATION_CIPHER_SUITES: [u32; 6] = [
+/// `WLAN_CIPHER_SUITE_WEP40` / `_WEP104`.
+pub(super) const CIPHER_SUITE_WEP40: u32 = 0x000f_ac01;
+pub(super) const CIPHER_SUITE_WEP104: u32 = 0x000f_ac05;
+/// The pre-RSNA and TKIP data ciphers an external supplicant installs
+/// (mvm: firmware TKIP and WEP for a station; mld: firmware TKIP, host WEP).
+pub(super) const LEGACY_CIPHERS: [u8; 3] = [
+    narf_wireless::rsn::CIPHER_WEP40,
+    narf_wireless::rsn::CIPHER_WEP104,
+    narf_wireless::rsn::CIPHER_TKIP,
+];
+/// The data ciphers of an external-supplicant association (`Join::new`).
+pub(super) const EXTERNAL_DATA_CIPHERS: [u8; 6] = [
+    LEGACY_CIPHERS[0],
+    LEGACY_CIPHERS[1],
+    LEGACY_CIPHERS[2],
+    DATA_CIPHERS[0],
+    DATA_CIPHERS[1],
+    DATA_CIPHERS[2],
+];
+/// [`STATION_KEY_CIPHERS`] plus TKIP and WEP (external keys).
+pub(super) const EXTERNAL_KEY_CIPHERS: [u8; 9] = [
+    LEGACY_CIPHERS[0],
+    LEGACY_CIPHERS[1],
+    LEGACY_CIPHERS[2],
+    DATA_CIPHERS[0],
+    DATA_CIPHERS[1],
+    DATA_CIPHERS[2],
+    MGMT_CIPHERS[0],
+    MGMT_CIPHERS[1],
+    MGMT_CIPHERS[2],
+];
+/// The nl80211 cipher suites, in Linux `mld_ciphers` order (mvm's list is
+/// the same with the new RX API).
+pub(super) const STATION_CIPHER_SUITES: [u32; 9] = [
+    CIPHER_SUITE_WEP40,
+    CIPHER_SUITE_WEP104,
+    narf_wireless::CIPHER_SUITE_TKIP,
     narf_wireless::CIPHER_SUITE_CCMP,
     narf_wireless::CIPHER_SUITE_GCMP,
     narf_wireless::CIPHER_SUITE_GCMP_256,
@@ -479,17 +513,33 @@ pub(super) const STATION_CIPHER_SUITES: [u32; 6] = [
     narf_wireless::CIPHER_SUITE_BIP_GMAC_256,
 ];
 
-/// The wiphy cipher suites: the full station list, or CCMP and AES-CMAC
-/// when the firmware lacks the GCMP/GMAC path.
-pub(super) fn station_cipher_suites(aead: bool) -> &'static [u32] {
-    const LEGACY: [u32; 2] = [
+/// The wiphy cipher suites: the full station list, or (mvm without the new
+/// RX API) WEP-40, WEP-104, TKIP, CCMP and AES-CMAC. `legacy` is false
+/// where the TKIP/WEP path is not wired (no external supplicant): the list
+/// then starts at CCMP.
+pub(super) fn station_cipher_suites(aead: bool, legacy: bool) -> &'static [u32] {
+    const NO_AEAD: [u32; 5] = [
+        CIPHER_SUITE_WEP40,
+        CIPHER_SUITE_WEP104,
+        narf_wireless::CIPHER_SUITE_TKIP,
         narf_wireless::CIPHER_SUITE_CCMP,
         narf_wireless::CIPHER_SUITE_AES_CMAC,
     ];
-    if aead {
-        &STATION_CIPHER_SUITES
+    match (aead, legacy) {
+        (true, true) => &STATION_CIPHER_SUITES,
+        (true, false) => &STATION_CIPHER_SUITES[3..],
+        (false, true) => &NO_AEAD,
+        (false, false) => &NO_AEAD[3..],
+    }
+}
+
+/// The station key suites of [`station_cipher_suites`]: TKIP/WEP only with
+/// `legacy`.
+pub(super) fn station_key_ciphers(legacy: bool) -> &'static [u8] {
+    if legacy {
+        &EXTERNAL_KEY_CIPHERS
     } else {
-        &LEGACY
+        &STATION_KEY_CIPHERS
     }
 }
 
@@ -547,14 +597,41 @@ pub(super) fn rsn_element(mut ies: &[u8]) -> Option<&[u8]> {
 /// `iwl_mld_get_key_flags`, `IWL_SEC_KEY_FLAG_*`): CCMP and AES-CMAC use
 /// CIPHER_CCMP (2); GCMP and BIP-GMAC-128 CIPHER_GCMP (5); GCMP-256 and
 /// BIP-GMAC-256 add KEY_SIZE (0x10). Other suites have no native flags.
+/// TKIP is CIPHER_TKIP (3) and WEP CIPHER_WEP (1), WEP-104 with KEY_SIZE
+/// (`iwl_mvm_get_sec_flags`; mld installs no WEP key).
 pub(super) fn cipher_flags(cipher: u8) -> Option<u32> {
     use narf_wireless::rsn::*;
     match cipher {
         CIPHER_CCMP_128 | CIPHER_BIP_CMAC_128 => Some(2),
         CIPHER_GCMP_128 | CIPHER_BIP_GMAC_128 => Some(5),
         CIPHER_GCMP_256 | CIPHER_BIP_GMAC_256 => Some(5 | 0x10),
+        CIPHER_TKIP => Some(3),
+        CIPHER_WEP40 => Some(1),
+        CIPHER_WEP104 => Some(1 | 0x10),
         _ => None,
     }
+}
+
+/// `IWL_SEC_WEP_KEY_OFFSET`: WEP material starts three octets into the key.
+const WEP_KEY_OFFSET: usize = 3;
+
+/// The WEP key's second (unicast) copy of mvm/mld-key.c
+/// `iwl_mvm_mld_send_key` ("the same key is used for multicast and
+/// unicast"): the group install's flags with MCAST_KEY toggled. `add`
+/// false is the matching REMOVE (`_iwl_mvm_sec_key_del`).
+pub(super) fn wep_unicast_command(
+    sta_mask: u32,
+    id: u8,
+    key: &super::security::Key,
+    add: bool,
+) -> Result<Zeroizing<[u8; 80]>, &'static str> {
+    if !super::security::wep_cipher(key.cipher()) || id > 3 || sta_mask == 0 {
+        return Err("invalid WEP unicast key identity");
+    }
+    let mut body = key_command_for(sta_mask, id, true, false, key, add, 0)?;
+    let flags = u32::from_le_bytes(body[12..16].try_into().unwrap()) ^ 0x40;
+    put32(&mut body[..], 12, flags);
+    Ok(body)
 }
 
 /// ADD/REMOVE SEC_KEY_CMD v1. CMAC IGTKs use the CCMP cipher selector;
@@ -581,9 +658,15 @@ pub(super) fn key_command(
 /// pairwise key. BIGTK (6/7) is neither IGTK nor pairwise.
 pub(super) fn key_flags(cipher: u8, id: u8, group: bool, pmf: bool) -> Option<u32> {
     let igtk = group && matches!(id, 4 | 5);
+    // A WEP key also transmits (mvm `iwl_mvm_get_sec_flags` sets no NO_TX).
+    let group_flags = if super::security::wep_cipher(cipher) {
+        0x40
+    } else {
+        0x48
+    };
     Some(
         cipher_flags(cipher)?
-            | if group { 0x48 } else { 0 }
+            | if group { group_flags } else { 0 }
             | if igtk || (!group && pmf) { 0x20 } else { 0 },
     )
 }
@@ -616,7 +699,21 @@ pub(super) fn key_command_for(
     put32(&mut body[..], 8, u32::from(id));
     put32(&mut body[..], 12, flags);
     if add {
-        body[16..48].copy_from_slice(key.field());
+        let cipher = key.cipher();
+        if super::security::wep_cipher(cipher) {
+            // memcpy(cmd.u.add.key + IWL_SEC_WEP_KEY_OFFSET, ..).
+            let material = key.material();
+            body[16 + WEP_KEY_OFFSET..16 + WEP_KEY_OFFSET + material.len()]
+                .copy_from_slice(material);
+        } else {
+            body[16..48].copy_from_slice(key.field());
+        }
+        if cipher == narf_wireless::rsn::CIPHER_TKIP {
+            // tkip_mic_rx_key / tkip_mic_tx_key from the nl80211 key's
+            // NL80211_TKIP_DATA_OFFSET_RX_MIC_KEY (24) / _TX_MIC_KEY (16).
+            body[48..56].copy_from_slice(&key.field()[24..32]);
+            body[56..64].copy_from_slice(&key.field()[16..24]);
+        }
         put64(&mut body[..], 64, rx_pn);
     }
     Ok(body)

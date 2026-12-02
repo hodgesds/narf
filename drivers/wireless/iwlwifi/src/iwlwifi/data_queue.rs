@@ -16,6 +16,12 @@ use super::{
 
 pub const DEPTH: usize = 128;
 
+/// Driver-private `assist` marker (never a firmware `offload_assist` bit):
+/// the host already protected this frame (software WEP, mld
+/// `iwl_mld_set_key_add` -EOPNOTSUPP), so it goes out with
+/// `IWL_TX_FLAGS_ENCRYPT_DIS` as mvm/mld TX does for `control.hw_key == NULL`.
+pub(in crate::iwlwifi) const HOST_PROTECTED: u32 = 1 << 31;
+
 #[derive(Debug)]
 pub struct DataQueue {
     pre_ax210: bool,
@@ -272,7 +278,8 @@ impl DataQueue {
 
     /// `assist` carries the checksum `offload_assist` bits prepared by
     /// [`super::csum::prepare_tx`]; the MAC-header size and pad bits are
-    /// always derived here from the actual header geometry.
+    /// always derived here from the actual header geometry. With
+    /// [`HOST_PROTECTED`] the frame is already protected by the host.
     pub fn send_assisted(
         &mut self,
         mmio: &mut impl IwlMmio,
@@ -281,6 +288,20 @@ impl DataQueue {
         rate: Option<u32>,
         assist: u32,
     ) -> Result<u16, &'static str> {
+        if assist & HOST_PROTECTED != 0 {
+            if frame.get(1).is_none_or(|fc| fc & 0x40 == 0) {
+                return Err("host-protected frame without Protected");
+            }
+            return self.send_inner(
+                mmio,
+                frame,
+                header_len,
+                rate,
+                assist & !HOST_PROTECTED,
+                Some(false),
+                false,
+            );
+        }
         self.send_inner(mmio, frame, header_len, rate, assist, None, false)
     }
     /// AP key authority chooses encryption independently of Protected FC:

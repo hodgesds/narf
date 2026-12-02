@@ -1401,6 +1401,16 @@ impl Device {
             if let Some((high, level)) = owner.station_take_cqm_rssi() {
                 narf_wireless::nl80211::notify_cqm_rssi(self.name(), high, level);
             }
+            // wpa.c ieee80211_rx_h_michael_mic_verify ->
+            // cfg80211_michael_mic_failure (TKIP, §3.89).
+            if let Some((source, failure)) = owner.station_take_michael_failure() {
+                narf_wireless::nl80211::notify_michael_mic_failure(
+                    self.name(),
+                    source,
+                    failure.group,
+                    Some(failure.key_idx),
+                );
+            }
             self.statistics
                 .publish(owner.station_snapshot(), owner.station_survey());
             // cfg80211_ch_switch_started_notify / cfg80211_ch_switch_notify.
@@ -1909,14 +1919,23 @@ impl WirelessNetIface for Device {
             return Err(narf_wireless::EOPNOTSUPP);
         }
         let ciphers: &[u8] = if self.aead_ciphers {
-            &super::sc_security::STATION_KEY_CIPHERS
+            &super::sc_security::EXTERNAL_KEY_CIPHERS
         } else {
             &[
+                narf_wireless::rsn::CIPHER_WEP40,
+                narf_wireless::rsn::CIPHER_WEP104,
+                narf_wireless::rsn::CIPHER_TKIP,
                 narf_wireless::rsn::CIPHER_CCMP_128,
                 narf_wireless::rsn::CIPHER_BIP_CMAC_128,
             ]
         };
         self.external.add_key(key, ciphers)
+    }
+    fn set_default_key(&self, idx: u8, unicast: bool, multicast: bool) -> Result<(), i32> {
+        if self.current_iftype() != 2 || !self.wpa2 {
+            return Ok(());
+        }
+        self.external.default_key(idx, unicast, multicast)
     }
     fn del_key(&self, idx: u8, pairwise: bool, peer: Option<[u8; 6]>) -> Result<(), i32> {
         if self.current_iftype() != 2 || !self.wpa2 {
@@ -1953,11 +1972,12 @@ impl WirelessNetIface for Device {
         self.external
             .transmit(self.mac, dest, proto, frame, no_encrypt, cookie)
     }
-    /// mvm/mac80211.c `iwl_mvm_mac_setup_register`: CCMP and AES-CMAC,
-    /// with GCMP/GCMP-256/BIP-GMAC-128/256 under the new RX API (WEP and
-    /// TKIP are not installed by this path, so not listed).
+    /// mvm/mac80211.c `iwl_mvm_mac_setup_register`: WEP-40, WEP-104, TKIP,
+    /// CCMP and AES-CMAC, with GCMP/GCMP-256/BIP-GMAC-128/256 under the new
+    /// RX API. TKIP/WEP keys need the external-supplicant path (§3.89), so
+    /// they are listed only with it.
     fn cipher_suites(&self) -> &'static [u32] {
-        super::sc_security::station_cipher_suites(self.aead_ciphers)
+        super::sc_security::station_cipher_suites(self.aead_ciphers, self.wpa2)
     }
     fn ap_control_generation(&self) -> Option<core::num::NonZeroU64> {
         self.ap_capable
