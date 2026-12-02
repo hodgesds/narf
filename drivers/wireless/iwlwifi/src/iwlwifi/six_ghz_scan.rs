@@ -17,6 +17,9 @@ pub(super) struct Active<'a> {
     pub tpc: bool,
     pub fixed: bool,
     pub extra_ies: &'a [u8],
+    /// NL80211_SCAN_FLAG_MIN_PREQ_CONTENT: the band segment carries only
+    /// the rates (mac80211 `IEEE80211_PROBE_FLAG_MIN_CONTENT`).
+    pub min_content: bool,
 }
 pub(super) fn power(
     local: Local,
@@ -201,19 +204,21 @@ fn probe_template(
 ) -> Result<(), &'static str> {
     let header = super::frame_api::management(0x40, local, [0xff; 6], 0, &[0, 0]);
     let mut phy = vec![1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108];
-    let he = super::sc_he::local_six_width(scan.phy, 0)?;
-    let body = he.capability_body();
-    phy.extend_from_slice(&[255, body.len() as u8]);
-    phy.extend_from_slice(&body);
-    if scan.phy.eht {
-        let eht = super::sc_eht::local_six_width(scan.phy, &he, 0)?.capability_body();
-        phy.extend_from_slice(&[255, eht.len() as u8]);
-        phy.extend_from_slice(&eht);
+    if !scan.min_content {
+        let he = super::sc_he::local_six_width(scan.phy, 0)?;
+        let body = he.capability_body();
+        phy.extend_from_slice(&[255, body.len() as u8]);
+        phy.extend_from_slice(&body);
+        if scan.phy.eht {
+            let eht = super::sc_eht::local_six_width(scan.phy, &he, 0)?.capability_body();
+            phy.extend_from_slice(&[255, eht.len() as u8]);
+            phy.extend_from_slice(&eht);
+        }
+        phy.extend_from_slice(
+            &narf_wireless::association::six_ghz::He6GhzCapability::new(4 | (3 << 3) | (3 << 9))
+                .element(),
+        );
     }
-    phy.extend_from_slice(
-        &narf_wireless::association::six_ghz::He6GhzCapability::new(4 | (3 << 3) | (3 << 9))
-            .element(),
-    );
     let mut common = scan.extra_ies.to_vec();
     let mut rest = common.as_slice();
     while !rest.is_empty() {

@@ -1475,6 +1475,11 @@ fn wiphy_security_attrs(attrs: &mut Vec<u8>, iface: &dyn crate::WirelessNetIface
         // NL80211_FEATURE_SAE: SAE over AUTHENTICATE.
         feature_flags |= 1 << 5;
     }
+    let scan_features = iface.scan_features();
+    if scan_features.low_priority {
+        // NL80211_FEATURE_LOW_PRIORITY_SCAN.
+        feature_flags |= 1 << 6;
+    }
     if iface.supports_scan_random_mac() {
         // NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR.  The request parser applies
         // the same feature gating before ath11k reaches WMI.
@@ -1543,6 +1548,17 @@ fn wiphy_security_attrs(attrs: &mut Vec<u8>, iface: &dyn crate::WirelessNetIface
     }
     if iface.supports_scan_random_sn() {
         bits.push(29); // SCAN_RANDOM_SN
+    }
+    for (supported, bit) in [
+        (scan_features.fils_max_channel_time, 17), // FILS_MAX_CHANNEL_TIME
+        (scan_features.accept_bcast_probe_resp, 18), // ACCEPT_BCAST_PROBE_RESP
+        (scan_features.oce_probe_req_high_tx_rate, 19), // OCE_PROBE_REQ_HIGH_TX_RATE
+        (scan_features.oce_probe_req_deferral_suppression, 20), // ..._DEFERRAL_SUPPRESSION
+        (scan_features.min_preq_content, 30),      // SCAN_MIN_PREQ_CONTENT
+    ] {
+        if supported {
+            bits.push(bit);
+        }
     }
     if iface.supports_cqm_rssi_list() {
         bits.push(13); // CQM_RSSI_LIST

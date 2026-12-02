@@ -81,6 +81,8 @@ pub struct Device {
     mlme_link: core::sync::atomic::AtomicU8,
     /// `local->user_power_level` in dBm (`i32::MIN`: AUTOMATIC).
     user_tx_power: core::sync::atomic::AtomicI32,
+    /// Scan facts fixed at registration (scan_features.rs).
+    scan_caps: super::scan_features::Caps,
     /// GET_STATION / GET_SURVEY records (station_stats.rs).
     statistics: Box<super::station_stats::Published>,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
@@ -311,6 +313,8 @@ impl Device {
         let source = hardware.source_fence()?;
         let ap_capable = super::ap_session::supported(&hardware);
         let protected_twt = hardware.protected_twt();
+        let scan_caps =
+            super::scan_features::Caps::new(&hardware, &nvm.phy, !nvm.six_channels.is_empty());
         let monitor_capable = Self::monitor_capable(&hardware);
         let go_capable = ap_capable
             && matches!(
@@ -380,6 +384,7 @@ impl Device {
             external: Box::new(super::external_sme::Requests::new()),
             mlme_link: core::sync::atomic::AtomicU8::new(userspace_mlme::LINK_CONNECT),
             user_tx_power: core::sync::atomic::AtomicI32::new(i32::MIN),
+            scan_caps,
             statistics: Box::new(super::station_stats::Published::new()),
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
@@ -2042,6 +2047,18 @@ impl WirelessNetIface for Device {
     fn max_scan_ssids(&self) -> u8 {
         20
     }
+    /// mvm `iwl_mvm_max_scan_ie_len` / mld `iwl_mld_scan_max_template_size`
+    /// less mac80211's own `scan_ies_len`.
+    fn max_scan_ie_len(&self) -> u16 {
+        self.scan_caps.max_scan_ie_len()
+    }
+    /// NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR (mvm and mld).
+    fn supports_scan_random_mac(&self) -> bool {
+        true
+    }
+    fn scan_features(&self) -> narf_wireless::ScanFeatures {
+        self.scan_caps.features()
+    }
 
     fn phy_capabilities(&self, band_mhz: u32) -> Option<narf_wireless::iface::PhyCapabilities> {
         if band_mhz == 6000 || matches!(self.current_iftype(), 3 | 8 | 9) {
@@ -2319,13 +2336,26 @@ impl WirelessNetIface for Device {
         }
     }
 
-    async fn scan(&self, mut request: ScanRequest) -> Result<Vec<BssInfo>, WirelessError> {
+    async fn scan(&self, request: ScanRequest) -> Result<Vec<BssInfo>, WirelessError> {
+        self.scan_with_flags(request, narf_wireless::ScanFlags::default())
+            .await
+    }
+
+    /// The scan flags reach the template as mvm/mld build it
+    /// (scan_features.rs): random source, MIN_PREQ_CONTENT, OCE.
+    async fn scan_with_flags(
+        &self,
+        mut request: ScanRequest,
+        flags: narf_wireless::ScanFlags,
+    ) -> Result<Vec<BssInfo>, WirelessError> {
         if !matches!(self.current_iftype(), 2 | 8) {
             return Err(WirelessError::Busy);
         }
         if request.ssids.len() > 20 || request.ssids.iter().any(|ssid| ssid.len() > 32) {
             return Err(WirelessError::InvalidArgs);
         }
+        let source = super::scan_features::probe_source(request.random_mac.as_ref(), self.mac)
+            .map_err(|_| WirelessError::HardwareError)?;
         // Frequencies are authoritative; numeric-only selectors retain the
         // legacy2.4/5GHz interpretation. Keep separate bounded native jobs.
         let mut supported: Vec<_> = self
@@ -2504,7 +2534,7 @@ impl WirelessNetIface for Device {
                                 version,
                                 uid,
                                 &channels,
-                                self.mac,
+                                source,
                                 &super::six_ghz_scan::Active {
                                     permitted: &permitted,
                                     ssids: &request.ssids,
@@ -2516,6 +2546,7 @@ impl WirelessNetIface for Device {
                                     tpc: hw.scan_tpc_supported(),
                                     fixed: hw.scan_fixed_antenna_supported(),
                                     extra_ies: &request.extra_ies,
+                                    min_content: flags.min_preq_content,
                                 },
                             )
                             .map_err(|_| WirelessError::InvalidArgs)?;
@@ -2526,15 +2557,24 @@ impl WirelessNetIface for Device {
                                 uid,
                                 &numbers,
                                 &permitted,
-                                self.mac,
+                                source,
                                 &request.ssids,
                             )
                             .map_err(|_| WirelessError::InvalidArgs)?;
-                            scan_api::with_phy_capabilities(version, &mut body, phy)
-                                .map_err(|_| WirelessError::InvalidArgs)?;
+                            if !flags.min_preq_content {
+                                scan_api::with_phy_capabilities(version, &mut body, phy)
+                                    .map_err(|_| WirelessError::InvalidArgs)?;
+                            }
+                            super::scan_features::with_extra_ies(
+                                version,
+                                &mut body,
+                                &request.extra_ies,
+                            )
+                            .map_err(|_| WirelessError::InvalidArgs)?;
                         }
                     }
                 }
+                self.scan_caps.apply_flags(&mut body, &flags);
                 hw.notifications
                     .retain(|p| !(p.header.group_id == 0 && matches!(p.header.cmd, 0xf | 0xc1)));
                 hw.command(1, 0xd, &body)

@@ -6501,6 +6501,57 @@ the ACS channel survey (CHANNEL_SURVEY_NOTIF) of AP scans; iwlwifi.ko
 `smoke_rate_expected_throughput_mac80211_airtime`; the extended
 `smoke_nl80211_ext_power_reg_interface_station`.
 
+### 3.87 Scan features (B15)
+
+**Linux source.** mvm/mac80211.c `iwl_mvm_mac_setup_register` and mld/mac80211.c
+(wiphy features and scan ext features), mvm/scan.c
+`iwl_mvm_build_scan_probe`, `iwl_mvm_max_scan_ie_fw_cmd_room`,
+`iwl_mvm_scan_umac_flags_v2`; mld/scan.c `iwl_mld_scan_build_probe_req`,
+`iwl_mld_scan_max_template_size`, `iwl_mld_scan_get_cmd_gen_flags`; mac80211
+main.c `scan_ies_len`, util.c `ieee80211_put_preq_ies` (MIN_CONTENT). Code:
+`scan_features.rs`, `device.rs` (`scan_with_flags`), `six_ghz_scan.rs`
+(`Active::min_content`), `mvm_device.rs`, `module/netdev.rs`; narf-wireless
+`ScanFeatures`, `ScanFlags`, `scan_features()`.
+
+**Advertised.** Both op-modes: `NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR`
+(SCHED_SCAN_RANDOM_MAC was already set by the scheduled owners),
+`LOW_PRIORITY_SCAN` and `SCAN_MIN_PREQ_CONTENT`; ACCEPT_BCAST_PROBE_RESP,
+FILS_MAX_CHANNEL_TIME and OCE_PROBE_REQ_HIGH_TX_RATE on mld always and on
+AX210 mvm with `IWL_UCODE_TLV_API_OCE` (33); OCE_PROBE_REQ_DEFERRAL_SUPPRESSION
+on mvm only before SCAN_REQ_UMAC v15. `max_scan_ie_len` is the driver template
+room (mvm 512 - 35, - 3 with `CAPA_DS_PARAM_SET_IE_SUPPORT`; mld 474) less
+mac80211's own IEs (19 + HT 28 + VHT 14 + HE 57, + 5 with a 6 GHz band, + 55
+with EHT). `max_scan_ssids` stays 20 (PROBE_OPTION_MAX). SET_SCAN_DWELL stays
+unadvertised (Linux iwlwifi does not set it).
+
+**Behaviour (Gen3).** A RANDOM_ADDR request randomizes the probe source with
+the request's address/mask (`get_random_mask_addr`) in the 2.4/5 GHz and 6 GHz
+templates. The caller's probe elements follow the band segments in the common
+segment of the 2.4/5 GHz template (the 6 GHz template already did); elements
+the driver generates (SSID, rates, DS, HT/VHT, HE/EHT) are refused and an
+overflowing template is -EINVAL. MIN_PREQ_CONTENT leaves only the rates in the
+band segments. ACCEPT_BCAST_PROBE_RESP / OCE_PROBE_REQ_HIGH_TX_RATE /
+FILS_MAX_CHANNEL_TIME set `IWL_UMAC_SCAN_GEN_FLAGS_V2_OCE`. LOW_PRIORITY and
+DEFERRAL_SUPPRESSION change nothing in the v2 command, as in Linux (mac80211
+uses low priority only for software scans). iwlwifi.ko now places the KABI's
+probe elements in the 2.4/5 GHz template too.
+
+**Behaviour (Gen2).** The AX200/AX201 owner scans passively (no SSIDs are
+admitted), so a random source and caller elements are accepted and have no
+probe to change; the OCE ext features stay unadvertised.
+
+**Not covered.** SCAN_START_TIME / BSS_PARENT_TSF (no scan start TSF or parent
+TSF in narf-wireless scan results); the low-latency scan type
+(`iwl_mvm_get_scan_type`, mld scan type): NARF refuses triggered scans while
+associated, so every scan is the unassociated type; ND_RANDOM_MAC_ADDR (no
+net-detect); the WFA TPC and DS parameter elements Linux adds to legacy
+templates; scheduled-scan probe elements and flags; the P2P device's scans;
+iwlwifi.ko random MAC / flags (not in the WIFI v2 KABI) and its 512
+`MAX_SCAN_IE_LEN`. Tests (unexecuted): `drivers/wireless/iwlwifi/scan`
+`smoke_iwl_scan_random_source_and_ie_room`,
+`smoke_iwl_scan_common_probe_elements`; extended `wireless/nl80211`
+`smoke_nl80211_frag_threshold_sched_scan_and_random_sn`.
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`

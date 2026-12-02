@@ -978,6 +978,10 @@ impl Hardware {
     pub(in crate::iwlwifi) fn firmware_capa(&self, bit: usize) -> bool {
         self.platform_facts.capa(bit)
     }
+    /// `fw_has_api(&fw->ucode_capa, bit)` for the running image.
+    pub(in crate::iwlwifi) fn firmware_api(&self, bit: usize) -> bool {
+        self.platform_facts.api(bit)
+    }
     pub(in crate::iwlwifi) fn user_tx_power(&self) -> Option<i8> {
         self.user_tx_power
     }

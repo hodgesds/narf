@@ -922,28 +922,55 @@ fn elements(mut ie: &[u8]) -> Result<Vec<(u8, &[u8])>, i32> {
 /// FREQ_KHZ is refused because the frequency list would then be in kHz,
 /// which this handler does not decode.
 fn scan_flags(flags: u32, random_mac_supported: bool, connected: bool) -> Result<(), i32> {
-    scan_flags_sn(flags, random_mac_supported, connected, false)
+    scan_flags_sn(
+        flags,
+        random_mac_supported,
+        connected,
+        false,
+        crate::ScanFeatures::default(),
+    )
 }
 
 /// `scan_flags` plus `NL80211_SCAN_FLAG_RANDOM_SN` (bit 11), which
-/// `nl80211_check_scan_flags` gates on `NL80211_EXT_FEATURE_SCAN_RANDOM_SN`.
+/// `nl80211_check_scan_flags` gates on `NL80211_EXT_FEATURE_SCAN_RANDOM_SN`,
+/// and the flags a wiphy's `ScanFeatures` admit: LOW_PRIORITY (bit 0,
+/// `NL80211_FEATURE_LOW_PRIORITY_SCAN`), FILS_MAX_CHANNEL_TIME (4),
+/// ACCEPT_BCAST_PROBE_RESP (5), OCE_PROBE_REQ_HIGH_TX_RATE (6),
+/// OCE_PROBE_REQ_DEFERRAL_SUPPRESSION (7) and MIN_PREQ_CONTENT (12).
 fn scan_flags_sn(
     flags: u32,
     random_mac_supported: bool,
     connected: bool,
     random_sn_supported: bool,
+    features: crate::ScanFeatures,
 ) -> Result<(), i32> {
     const LOW_PRIORITY: u32 = 1 << 0;
     const RANDOM_ADDR: u32 = 1 << 3;
     const RANDOM_SN: u32 = 1 << 11;
     const FEATURE_GATED: u32 = 0x1ff0; // bits 4..=12
     const FREQ_KHZ: u32 = 1 << 13;
-    let gated = if random_sn_supported {
+    let mut gated = if random_sn_supported {
         FEATURE_GATED & !RANDOM_SN
     } else {
         FEATURE_GATED
     };
-    if flags & (LOW_PRIORITY | gated | FREQ_KHZ) != 0 {
+    for (supported, bit) in [
+        (features.fils_max_channel_time, 4),
+        (features.accept_bcast_probe_resp, 5),
+        (features.oce_probe_req_high_tx_rate, 6),
+        (features.oce_probe_req_deferral_suppression, 7),
+        (features.min_preq_content, 12),
+    ] {
+        if supported {
+            gated &= !(1 << bit);
+        }
+    }
+    let low_priority = if features.low_priority {
+        0
+    } else {
+        LOW_PRIORITY
+    };
+    if flags & (low_priority | gated | FREQ_KHZ) != 0 {
         return Err(EOPNOTSUPP);
     }
     if flags & RANDOM_ADDR != 0 && (!random_mac_supported || connected) {
@@ -1008,6 +1035,7 @@ struct ConnectCaps {
     max_scan_ssids: u8,
     max_scan_ie_len: u16,
     scan_random_sn: bool,
+    scan_features: crate::ScanFeatures,
 }
 
 impl ConnectCaps {
@@ -1028,6 +1056,7 @@ impl ConnectCaps {
             max_scan_ssids: iface.max_scan_ssids(),
             max_scan_ie_len: iface.max_scan_ie_len(),
             scan_random_sn: iface.supports_scan_random_sn(),
+            scan_features: iface.scan_features(),
         }
     }
 }
@@ -1057,6 +1086,7 @@ fn parse_operation(
             max_scan_ssids: 16,
             max_scan_ie_len: 512,
             scan_random_sn: false,
+            scan_features: crate::ScanFeatures::default(),
         },
         0,
     )
@@ -1093,6 +1123,7 @@ fn parse_operation_caps(
                 caps.scan_random_mac,
                 caps.connected,
                 caps.scan_random_sn,
+                caps.scan_features,
             )?;
             let random_mac = scan_random_mac(attrs, flags)?;
             let ssids = attr(attrs, 45)
@@ -1146,6 +1177,12 @@ fn parse_operation_caps(
             };
             let scan_flags = crate::ScanFlags {
                 random_sn: flags & (1 << 11) != 0,
+                low_priority: flags & 1 != 0,
+                fils_max_channel_time: flags & (1 << 4) != 0,
+                accept_bcast_probe_resp: flags & (1 << 5) != 0,
+                oce_probe_req_high_tx_rate: flags & (1 << 6) != 0,
+                oce_probe_req_deferral_suppression: flags & (1 << 7) != 0,
+                min_preq_content: flags & (1 << 12) != 0,
             };
             Ok(if scan_flags == crate::ScanFlags::default() {
                 Operation::Scan(request)

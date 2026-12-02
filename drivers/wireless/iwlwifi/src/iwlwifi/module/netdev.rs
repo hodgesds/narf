@@ -631,6 +631,7 @@ impl Radio {
                                 tpc: hw.scan_tpc_supported(),
                                 fixed: hw.scan_fixed_antenna_supported(),
                                 extra_ies: &request.extra_ies,
+                                min_content: false,
                             },
                         )
                         .map_err(|_| WirelessError::InvalidArgs)?;
@@ -647,6 +648,12 @@ impl Radio {
                         .map_err(|_| WirelessError::InvalidArgs)?;
                         scan_api::with_phy_capabilities(version, &mut body, phy)
                             .map_err(|_| WirelessError::InvalidArgs)?;
+                        super::super::scan_features::with_extra_ies(
+                            version,
+                            &mut body,
+                            &request.extra_ies,
+                        )
+                        .map_err(|_| WirelessError::InvalidArgs)?;
                     }
                 }
             }

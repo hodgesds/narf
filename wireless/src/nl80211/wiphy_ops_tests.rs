@@ -245,7 +245,10 @@ fn smoke_nl80211_frag_threshold_sched_scan_and_random_sn() -> TestResult {
         parse_operation_caps(SCAN, &attributes(&attrs).unwrap(), caps(true), 0),
         Ok(Operation::ScanFlagged(
             _,
-            crate::ScanFlags { random_sn: true }
+            crate::ScanFlags {
+                random_sn: true,
+                ..
+            }
         ))
     ) {
         return TestResult::Fail("RANDOM_SN not carried to the driver");
@@ -255,6 +258,55 @@ fn smoke_nl80211_frag_threshold_sched_scan_and_random_sn() -> TestResult {
         Ok(Operation::Scan(_))
     ) {
         return TestResult::Fail("flagless scan changed shape");
+    }
+    // LOW_PRIORITY and the OCE/FILS/MIN_PREQ_CONTENT bits need the wiphy's
+    // ScanFeatures (nl80211_check_scan_flags) and then reach the driver.
+    let oce = ((1u32 << 0) | (1 << 5) | (1 << 6) | (1 << 12)).to_ne_bytes();
+    let oce_scan = attributes_owned(&[(158u16, &oce[..])]);
+    let featured = |features| ConnectCaps {
+        max_scan_ssids: 16,
+        max_scan_ie_len: 512,
+        scan_features: features,
+        ..ConnectCaps::default()
+    };
+    if !matches!(
+        parse_operation_caps(SCAN, &attributes(&oce_scan).unwrap(), caps(false), 0),
+        Err(EOPNOTSUPP)
+    ) {
+        return TestResult::Fail("OCE/low-priority flags accepted without the features");
+    }
+    let partial = crate::ScanFeatures {
+        low_priority: true,
+        accept_bcast_probe_resp: true,
+        oce_probe_req_high_tx_rate: true,
+        ..Default::default()
+    };
+    if !matches!(
+        parse_operation_caps(SCAN, &attributes(&oce_scan).unwrap(), featured(partial), 0),
+        Err(EOPNOTSUPP)
+    ) {
+        return TestResult::Fail("MIN_PREQ_CONTENT accepted without its ext feature");
+    }
+    let all = crate::ScanFeatures {
+        min_preq_content: true,
+        ..partial
+    };
+    if !matches!(
+        parse_operation_caps(SCAN, &attributes(&oce_scan).unwrap(), featured(all), 0),
+        Ok(Operation::ScanFlagged(
+            _,
+            crate::ScanFlags {
+                low_priority: true,
+                accept_bcast_probe_resp: true,
+                oce_probe_req_high_tx_rate: true,
+                min_preq_content: true,
+                fils_max_channel_time: false,
+                random_sn: false,
+                ..
+            }
+        ))
+    ) {
+        return TestResult::Fail("admitted scan flags not carried to the driver");
     }
     TestResult::Pass
 }

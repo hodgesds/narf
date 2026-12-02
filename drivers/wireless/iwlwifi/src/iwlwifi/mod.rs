@@ -188,6 +188,7 @@ mod sc_security;
 mod sc_ttlm_neg;
 mod sc_tx_amsdu;
 pub mod scan_api;
+mod scan_features;
 mod scheduled_epoch;
 #[cfg(feature = "builtin")]
 mod scheduled_wire;

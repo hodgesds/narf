@@ -1754,7 +1754,13 @@ the request reaches the driver as
 `scan_with_flags(ScanRequest, scan::ScanFlags { random_sn })`. The default
 implementation forwards to `scan`. Requests without a flag still call `scan`.
 `ScanFlags` sits beside `ScanRequest` rather than inside it, so the many
-existing request literals stay valid. `CONNECT` accepts the attributes wpa_supplicant and NetworkManager
+existing request literals stay valid. `WirelessNetIface::scan_features() ->
+ScanFeatures` admits LOW_PRIORITY (bit 0, advertised as
+`NL80211_FEATURE_LOW_PRIORITY_SCAN`), FILS_MAX_CHANNEL_TIME (4),
+ACCEPT_BCAST_PROBE_RESP (5), OCE_PROBE_REQ_HIGH_TX_RATE (6),
+OCE_PROBE_REQ_DEFERRAL_SUPPRESSION (7) and MIN_PREQ_CONTENT (12), each with
+its `NL80211_EXT_FEATURE_*` (17, 18, 19, 20, 30); admitted flags reach the
+driver as the `ScanFlags` booleans of the same names. `CONNECT` accepts the attributes wpa_supplicant and NetworkManager
 always send (`MAC_HINT`, `WIPHY_FREQ_HINT`, `BG_SCAN_PERIOD`, `PREV_BSSID`,
 HT/VHT capability + mask, `CONTROL_PORT`, `CONTROL_PORT_ETHERTYPE` = ETH_P_PAE,
 `CONTROL_PORT_NO_ENCRYPT`, `SOCKET_OWNER`, `EXTERNAL_AUTH_SUPPORT`, `SAE_PWE`,

@@ -250,6 +250,8 @@ pub(super) struct Device {
     user_tx_power: core::sync::atomic::AtomicI32,
     /// GET_STATION / GET_SURVEY records (station_stats.rs).
     statistics: Box<super::station_stats::Published>,
+    /// Scan facts fixed at registration (scan_features.rs).
+    scan_caps: super::scan_features::Caps,
     /// External-supplicant key/port/control-port requests (external_sme.rs).
     external: Box<super::external_sme::Requests>,
     /// `bss_conf.cqm_rssi_thold/hyst` (SET_CQM), applied by maintenance.
@@ -425,6 +427,7 @@ impl Device {
         }
         let (mac, nvm) = owner.identity().ok_or("MVM native identity missing")?;
         let channels = nvm.channels.clone();
+        let scan_phy = nvm.phy;
         let irq = owner.station_irq();
         let wpa2 = owner.station_wpa2_supported();
         let sae = owner.station_sae_supported();
@@ -434,6 +437,7 @@ impl Device {
         let schedule_profiles = owner.scheduled_profile()?.0 as u8;
         let ap_capable = owner.ap_capable();
         let protected_twt = owner.ap_hardware().protected_twt();
+        let scan_caps = super::scan_features::Caps::gen2(owner.ap_hardware(), &scan_phy);
         let aead_ciphers = owner.security_ciphers().0.len() > 1;
         let wowlan_capable = owner.wowlan_capable();
         let p2p_capable = owner.p2p_capable();
@@ -497,6 +501,7 @@ impl Device {
             power_save: AtomicBool::new(super::ps::ps_on_by_default(super::ps::POWER_SCHEME)),
             user_tx_power: core::sync::atomic::AtomicI32::new(i32::MIN),
             statistics: Box::new(super::station_stats::Published::new()),
+            scan_caps,
             external: Box::new(super::external_sme::Requests::new()),
             cqm: IrqSafeSpinLock::new(None),
             wowlan_wakeup: IrqSafeSpinLock::new(None),
@@ -1755,6 +1760,18 @@ impl WirelessNetIface for Device {
             .store(level.unwrap_or(i32::MIN), Ordering::Release);
         Ok(())
     }
+    /// `iwl_mvm_max_scan_ie_len` less mac80211's own `scan_ies_len`.
+    fn max_scan_ie_len(&self) -> u16 {
+        self.scan_caps.max_scan_ie_len()
+    }
+    /// NL80211_FEATURE_SCAN_RANDOM_MAC_ADDR; the scheduled scan randomizes
+    /// its probes (mvm_scheduled.rs), the passive triggered scan has none.
+    fn supports_scan_random_mac(&self) -> bool {
+        self.current_iftype() == 2
+    }
+    fn scan_features(&self) -> narf_wireless::ScanFeatures {
+        self.scan_caps.features()
+    }
     /// mac80211 `sta_set_sinfo` with mvm `iwl_mvm_mac_sta_statistics`
     /// (station_stats.rs).
     fn station_info(&self) -> Option<narf_wireless::StationInfo> {
@@ -2150,10 +2167,10 @@ impl WirelessNetIface for Device {
         if !matches!(self.current_iftype(), 2 | 8) {
             return Err(WirelessError::Busy);
         }
-        if request.random_mac.is_some()
-            || request.colocated_6ghz
+        // The owner scans passively (no SSIDs are admitted): a random
+        // probe source and caller probe elements have no probe to change.
+        if request.colocated_6ghz
             || request.duration_mandatory
-            || !request.extra_ies.is_empty()
             || request.ssids.len() > 20
             || request.ssids.iter().any(|s| s.len() > 32)
             || request.duration_tu.is_some()

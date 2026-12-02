@@ -49,8 +49,8 @@ pub mod wmm;
 pub use iface::WirelessIface;
 pub use iface::{AccessCategory, WirelessError, WirelessIfaceInfo};
 pub use scan::{
-    BssInfo, ColocatedAp, Scan6GhzPlan, Scan6GhzTarget, ScanFlags, ScanRandomMac, ScanRequest,
-    ScanResult,
+    BssInfo, ColocatedAp, Scan6GhzPlan, Scan6GhzTarget, ScanFeatures, ScanFlags, ScanRandomMac,
+    ScanRequest, ScanResult,
 };
 
 /// One `struct ieee80211_iface_limit` exposed through nl80211.
@@ -576,6 +576,12 @@ pub trait WirelessNetIface: Interface {
     /// `scan_with_flags`; otherwise cfg80211's EOPNOTSUPP applies.
     fn supports_scan_random_sn(&self) -> bool {
         false
+    }
+
+    /// The optional scan flags this wiphy implements (`ScanFeatures`); the
+    /// admitted ones reach `scan_with_flags`, the rest are -EOPNOTSUPP.
+    fn scan_features(&self) -> ScanFeatures {
+        ScanFeatures::default()
     }
 
     /// Whether this wiphy exposes `NL80211_EXT_FEATURE_SET_SCAN_DWELL` and
