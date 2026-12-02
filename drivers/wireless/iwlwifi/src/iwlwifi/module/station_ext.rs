@@ -22,6 +22,10 @@
 //!   (station_stats.rs) becomes `STATION_INFO` (at most every
 //!   [`STATS_PERIOD_MS`], the host advancing the connected and inactive
 //!   times to the query) and `SURVEY`;
+//! - **hardware RF-kill** — the RF-kill switch / CT-kill change
+//!   (`radio_kill_changed`, the built-in `platform_step`) goes out as
+//!   `RFKILL` for `wiphy_rfkill_set_hw_state`, also while the radio is
+//!   down;
 //! - **user TX power** — `ieee80211_set_tx_power` arrives as `SET_TX_POWER`
 //!   ([`Settings::user_tx_limit`], applied as built in); the link power
 //!   (`ieee80211_get_tx_power`) goes out as `TX_POWER` when it changes.
@@ -182,6 +186,11 @@ pub(super) fn station(snapshot: &Snapshot, now_ms: u64) -> Report {
         connected_ms: Some(snapshot.connected_age_ms(now_ms).min(u64::from(u32::MAX)) as u32),
     };
     (wire::OP_STATION_INFO, wire::encode_station_record(&record))
+}
+
+/// `RFKILL` (`wiphy_rfkill_set_hw_state`, the built-in `platform_step`).
+pub(super) fn rfkill(blocked: bool) -> Report {
+    (wire::OP_RFKILL, wire::encode_rfkill(blocked).to_vec())
 }
 
 pub(super) fn survey(survey: narf_wireless::SurveyInfo) -> Report {

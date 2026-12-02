@@ -310,3 +310,16 @@ fn smoke_module_wire_wowlan_records() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("wireless/module-wire", smoke_module_wire_wowlan_records);
+
+fn smoke_module_wire_rfkill_record() -> TestResult {
+    if decode_rfkill(&encode_rfkill(true)) != Ok(true)
+        || decode_rfkill(&encode_rfkill(false)) != Ok(false)
+        || decode_rfkill(&[2, 0, 0, 0]).is_ok()
+        || decode_rfkill(&[1, 0, 0]).is_ok()
+        || decode_rfkill(&[1, 0, 1, 0]).is_ok()
+    {
+        return TestResult::Fail("RFKILL record wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("wireless/module-wire", smoke_module_wire_rfkill_record);

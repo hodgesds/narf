@@ -1664,6 +1664,9 @@ copy-mode host services").
   (nl80211 CONNECT to another BSS of the ESS) becomes `ROAM` (0x10, the
   `CONNECT` record). The module answers with `CONNECT_RESULT`, followed by
   `DISCONNECTED` when a failed reassociation also lost the old link.
+  Any registered module may report its hardware kill state as `RFKILL`
+  (0x0f, `blocked u8 | reserved u8[3]`), which the shell passes to
+  `rfkill::set_hw_blocked` (`wiphy_rfkill_set_hw_state`).
 - **Not carried (version 2).** The frame-level userspace MLME
   (AUTHENTICATE/ASSOCIATE) is refused; so are AP/P2P GO and the virtual
   interfaces. Those are a later protocol version. Station power save is carried for a module that sets

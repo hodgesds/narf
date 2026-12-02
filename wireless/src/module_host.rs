@@ -30,6 +30,7 @@
 //! | `STATION_INFO` / `SURVEY` | the AP station record / survey (`ext::STATION_STATS`) | empty |
 //! | `TX_POWER` | the link's TX power in dBm (`ext::TX_POWER`) | empty |
 //! | `WOWLAN_SUPPORT` / `GTK_REKEY` | `wiphy->wowlan`; a D3 rekey's replay counter (`ext::WOWLAN`) | empty |
+//! | `RFKILL` | the radio's hardware kill state (`wiphy_rfkill_set_hw_state`) | empty |
 //!
 //! Native → module, through the session's event callback (registered by
 //! `narf_wireless_open_with_event`; the callback's return is the module's
@@ -1650,6 +1651,7 @@ fn validate(opcode: u32, request: &[u8]) -> Result<(), i32> {
         wire::OP_TX_POWER => wire::decode_power(request, false).map(|_| ()),
         wire::OP_WOWLAN_SUPPORT => wire::decode_wowlan_support(request).map(|_| ()),
         wire::OP_GTK_REKEY => wire::decode_gtk_rekey(request).map(|_| ()),
+        wire::OP_RFKILL => wire::decode_rfkill(request).map(|_| ()),
         _ => Err(-95),
     }
 }
@@ -1718,6 +1720,11 @@ fn execute(session: &Arc<Session>, opcode: u32, request: &[u8]) -> Result<Vec<u8
         wire::OP_GTK_REKEY => {
             let (bssid, replay) = wire::decode_gtk_rekey(request)?;
             shell.report_gtk_rekey(bssid, replay)?
+        }
+        // wiphy_rfkill_set_hw_state: the rfkill core is told and a newly
+        // blocked radio's interfaces go down.
+        wire::OP_RFKILL => {
+            crate::rfkill::set_hw_blocked(shell.wiphy_id, wire::decode_rfkill(request)?)
         }
         _ => return Err(-95),
     }

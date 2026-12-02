@@ -197,6 +197,12 @@ impl Owner {
     pub(in crate::iwlwifi) fn platform_step(&mut self, wiphy: u64) {
         self.hardware.platform_step(wiphy);
     }
+    /// The hardware-kill change `wiphy_rfkill_set_hw_state` reports (the
+    /// module build's `platform_step`).
+    #[cfg(feature = "module")]
+    pub(in crate::iwlwifi) fn radio_kill_changed(&mut self) -> Option<bool> {
+        self.hardware.radio_kill_changed()
+    }
     pub(in crate::iwlwifi) fn thermal_pending(&self) -> bool {
         self.hardware.thermal_pending()
     }

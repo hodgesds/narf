@@ -833,10 +833,15 @@ impl Radio {
     async fn step(&self, state: &mut State, reports: &mut Vec<station_ext::Report>) -> Step {
         // Nothing touches the transport while suspended (in D3 firmware
         // owns the device).
-        if self.terminal.load(Ordering::Acquire)
-            || self.stopping.load(Ordering::Acquire)
-            || self.suspended.load(Ordering::Acquire)
-        {
+        if self.suspended.load(Ordering::Acquire) {
+            return (Vec::new(), Vec::new(), false, false);
+        }
+        // CT-kill / RF-kill reach cfg80211 even while the station is down
+        // (the built-in `platform_step`).
+        if let Some(killed) = state.owner.radio_kill_changed() {
+            reports.push(station_ext::rfkill(killed));
+        }
+        if self.terminal.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
             return (Vec::new(), Vec::new(), false, false);
         }
         let result: Result<Step, &'static str> = (|| {
@@ -1118,11 +1123,10 @@ impl Radio {
                 None => (Vec::new(), Vec::new(), false, false),
             };
             self.deliver(output);
-            // Reported while the station is current (`notify_*` built in).
-            if self.link_up() {
-                for (opcode, record) in reports {
-                    let _ = self.report(opcode, &record);
-                }
+            // The host refuses association reports once the station is
+            // gone; RFKILL goes out whatever the link state.
+            for (opcode, record) in reports {
+                let _ = self.report(opcode, &record);
             }
             for rx in control {
                 // cfg80211_rx_control_port while the station is current.

@@ -78,6 +78,10 @@ pub const OP_SURVEY: u32 = 0x0b;
 pub const OP_TX_POWER: u32 = 0x0c;
 /// `wiphy->wowlan` ([`WowlanCapability`], only with [`ext::WOWLAN`]).
 pub const OP_WOWLAN_SUPPORT: u32 = 0x0d;
+/// `wiphy_rfkill_set_hw_state`: `blocked u8 | reserved u8[3]` — the
+/// radio's hardware kill (RF-kill switch, thermal CT-kill) changed. Any
+/// registered module may report it; no capability bit.
+pub const OP_RFKILL: u32 = 0x0f;
 /// `cfg80211_gtk_rekey_notify` after a resume: `bssid[6] | reserved u16 |
 /// replay_counter[8]` (big-endian, as nl80211 carries it).
 pub const OP_GTK_REKEY: u32 = 0x0e;
@@ -824,6 +828,18 @@ pub fn decode_rekey_data(b: &[u8]) -> Result<GtkRekeyMaterial, i32> {
         (b[2] == 1).then(|| u32_at(b, 4)),
     )
     .ok_or(EINVAL)
+}
+
+/// Encode [`OP_RFKILL`].
+pub fn encode_rfkill(blocked: bool) -> [u8; 4] {
+    [u8::from(blocked), 0, 0, 0]
+}
+
+pub fn decode_rfkill(b: &[u8]) -> Result<bool, i32> {
+    match b {
+        [state, 0, 0, 0] if *state <= 1 => Ok(*state == 1),
+        _ => Err(EINVAL),
+    }
 }
 
 /// Encode [`OP_GTK_REKEY`].

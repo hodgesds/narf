@@ -1260,6 +1260,11 @@ impl Radio {
         if self.dead.load(Ordering::Acquire) || self.suspended.load(Ordering::Acquire) {
             return step;
         }
+        // CT-kill / RF-kill reach cfg80211 even while the device is down
+        // (the built-in `platform_step`).
+        if let Some(killed) = state.hardware.radio_kill_changed() {
+            step.reports.push(station_ext::rfkill(killed));
+        }
         if self.link_up() && self.policy_current().is_err() {
             step.lost = self.stop_locked(state).await;
             return step;

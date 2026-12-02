@@ -5819,8 +5819,8 @@ owner), hooks in `mvm_boot.rs`, `mld_start.rs`, `device.rs` and
   before leaving CT-kill (`check_exit_ctkill`); NARF leaves after the
   duration, and the next boot's DTS notifications re-enter it if still hot.
   No on-demand DTS measurement or debugfs temperature test mode. In the
-  iwlwifi.ko module: init commands and notification intake only, with no
-  rfkill report (no KABI), zone, cooling device or runtime commands.
+  iwlwifi.ko module: init commands and notification intake, and the
+  CT-kill hard block (§3.174); no zone, cooling device or runtime commands.
 
 ### 3.103 Hardware RF-kill (B21)
 
@@ -5853,8 +5853,7 @@ CT-kill, §3.102).
   the probe-time firmware keeps running idle (Linux stops it after the NVM
   read). The soft rfkill block still only disconnects (`rfkill.rs`); the
   iwlwifi firmware keeps running under it. Commands are not refused with
-  `-ERFKILL`. iwlwifi.ko: the kill edge still stops the transport, but no
-  rfkill report (no KABI).
+  `-ERFKILL`. iwlwifi.ko reports the hardware block too (§3.174).
 
 ### 3.104 RFI mitigation (B22)
 
@@ -7663,6 +7662,30 @@ the new link as on a connect.
 either, so `supports_roam` stays false. MLO roaming (B27). Tests
 (unexecuted): `wireless/module-host`
 `smoke_module_host_roam_follows_ext_flags`.
+
+### 3.174 iwlwifi.ko hardware RF-kill report (B29, part)
+
+**Linux.** `wiphy_rfkill_set_hw_state` from mvm `iwl_mvm_set_hw_rfkill_state`
+/ `iwl_mvm_set_hw_ctkill_state` and mld `iwl_mld_set_hw_rfkill_state`: the
+rfkill core learns the hard block, and cfg80211 shuts a newly blocked
+radio's interfaces down (`cfg80211_rfkill_block_work`).
+
+**Module.** Both service steps call `radio_kill_changed` on every pass,
+also while the radio is down. This is the built-in `platform_step`'s
+first half (§3.102, §3.103): the RF-kill switch sampled while stopped, and
+CT-kill. Each change is reported as `RFKILL` (`module_wire` opcode 0x0f,
+`blocked u8`, no capability bit). The host calls `rfkill::set_hw_blocked`
+for the shell's wiphy. Gen2 gets a small `Owner::radio_kill_changed`
+accessor (module build). The Gen2 module service now sends every extension
+report whatever the carrier; the host refuses association reports when
+there is no association.
+
+**Not covered.** CSME's "not owner" hard block (no iwlmei in the module,
+§3.132). The radio LED: the LED class KABI needs the `PlatformDriver` cap,
+which the iwlwifi.ko manifest does not request. The thermal zone and
+cooling device: no KABI. Tests (unexecuted): `wireless/module-wire`
+`smoke_module_wire_rfkill_record`; `wireless/module-host`
+`smoke_module_host_rfkill_report_sets_hw_state`.
 
 
 ## 4. References

@@ -1794,3 +1794,35 @@ kernel_test_in!(
     "wireless/module-host",
     smoke_module_host_roam_follows_ext_flags
 );
+
+/// `RFKILL` reaches `wiphy_rfkill_set_hw_state` for the shell's wiphy, on
+/// any registered wiphy and whatever the link state.
+fn smoke_module_host_rfkill_report_sets_hw_state() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    if report(f.id, wire::OP_RFKILL, &wire::encode_rfkill(true)) != -22 {
+        return TestResult::Fail("RFKILL before REGISTER_WIPHY accepted");
+    }
+    let Some(shell) = register(&f) else {
+        return TestResult::Fail("REGISTER_WIPHY failed");
+    };
+    let wiphy = shell.wiphy_id();
+    if report(f.id, wire::OP_RFKILL, &wire::encode_rfkill(true)) != 0
+        || !crate::rfkill::hw_blocked(wiphy)
+    {
+        return TestResult::Fail("RFKILL did not set the hardware block");
+    }
+    if report(f.id, wire::OP_RFKILL, &wire::encode_rfkill(false)) != 0
+        || crate::rfkill::hw_blocked(wiphy)
+        || report(f.id, wire::OP_RFKILL, &[2, 0, 0, 0]) != -22
+    {
+        return TestResult::Fail("RFKILL release or validation wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_rfkill_report_sets_hw_state
+);
