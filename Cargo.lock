@@ -2986,6 +2986,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "narf-drivers-wireless-iwlmei"
+version = "0.0.0"
+dependencies = [
+ "narf-drivers-platform",
+ "narf-kernel-test",
+ "narf-lib",
+ "narf-scheduler",
+ "narf-time",
+]
+
+[[package]]
 name = "narf-drivers-wireless-iwlwifi"
 version = "0.0.0"
 dependencies = [

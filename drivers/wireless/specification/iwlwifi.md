@@ -6918,6 +6918,24 @@ on the module, as before).
   the client drivers with the link still enabled (Linux marks it powering
   down first). D0i3 is not used.
 
+### 3.131 CSME/AMT link sharing: the iwlmei SAP client (B24)
+
+Linux `iwlwifi/mei/` (main.c, net.c, sap.h, iwl-mei.h), as the new crate
+`narf-drivers-wireless-iwlmei` (its own spec). The MEI WLAN client
+(`13280904-7792-4fcb-a1aa-5e70cbb1e865`) maps the shared area with buffer
+id 1 (SAP v4 size first, then v3, three tries 100 ms apart), connects,
+sends `SAP_ME_MSG_START`; `START_OK` of the exact size and version brings
+SAP up. All `main.c` CSME notifications and host messages, the
+CHECK_SHARED_AREA throttle (100 ms), the 60 s ownership retake, PLDR
+request/ack/end, NVM, the `net.c` RX filters (Ethernet, ARP, IPv4
+TCP/UDP flex, ICMP, ICMPv6-in-IPv4; IPv6 passes as in Linux) and the
+DHCP TX copy (`SAP_MSG_CB_DATA_PACKET`, filter bit 30) are ported. One
+task per bind receives (`iwl_mei_rx`) and runs the delayed work; it wakes
+on the HECI interrupt or on work the RX filter queued.
+
+- **Not covered.** debugfs; tracepoints. Linux's `compare_ether_header`
+  in the multicast Ethernet filter compares 14 bytes and is kept as is.
+
 
 ## 4. References
 

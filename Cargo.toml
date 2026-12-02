@@ -91,6 +91,7 @@ members = [
     "drivers/wireless/brcm",
     "drivers/wireless/core",
     "drivers/wireless/iwlwifi",
+    "drivers/wireless/iwlmei",
     "drivers/wireless/mt76",
     "drivers/wireless/rtl",
     "drivers/wireless/rtl-chip",
