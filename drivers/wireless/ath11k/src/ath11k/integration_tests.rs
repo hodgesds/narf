@@ -1961,8 +1961,45 @@ fn smoke_ath11k_int_dp_napi_repoll() -> TestResult {
             s2.rx_data == s1.rx_data + extra as u32,
             "the rest drained without a new interrupt"
         );
+        // Discriminator for the re-poll failure (main run 46906887318,
+        // 9th sighting): the combined ensure below used to report one
+        // message for two counters, and static analysis could not name
+        // which group did the extra work in pass 2. This block runs
+        // only when that ensure would already fail, so it cannot change
+        // the test's pass/fail outcome - it only names the culprit: a
+        // new interrupt on group 7, TX completions (WBM release ring,
+        // group 0), REO status (group 0), or - if neither counter
+        // moved - work_done-only work (RX err, WBM err, monitor
+        // status, or RXDMA err). The per-group `dp_irqs` array and
+        // the `tx_completed` / `reo_status` counters are the
+        // runtime's own stats; no production code changes, and no
+        // assertion is relaxed.
+        if s2.dp_irqs[7] != s1.dp_irqs[7] || s2.dp_polled_without_irq != s1.dp_polled_without_irq {
+            if s2.dp_irqs[7] != s1.dp_irqs[7] {
+                return Err(
+                    "napi_repoll discriminator: group 7 took a new interrupt in the re-poll",
+                );
+            }
+            if s2.tx_completed != s1.tx_completed {
+                return Err(
+                    "napi_repoll discriminator: pass 2 found TX completions without an interrupt (WBM release ring, group 0)",
+                );
+            }
+            if s2.reo_status != s1.reo_status {
+                return Err(
+                    "napi_repoll discriminator: pass 2 found REO status without an interrupt (group 0)",
+                );
+            }
+            return Err(
+                "the re-poll is a scheduled NAPI poll, not an interrupt or a fallback poll (discriminator: no TX completion or REO status moved; the work is RX err, WBM err, monitor status, or RXDMA err)",
+            );
+        }
         ensure!(
-            s2.dp_irqs[7] == s1.dp_irqs[7] && s2.dp_polled_without_irq == s1.dp_polled_without_irq,
+            s2.dp_irqs[7] == s1.dp_irqs[7],
+            "the re-poll took a new interrupt on group 7"
+        );
+        ensure!(
+            s2.dp_polled_without_irq == s1.dp_polled_without_irq,
             "the re-poll is a scheduled NAPI poll, not an interrupt or a fallback poll"
         );
         ensure!(
