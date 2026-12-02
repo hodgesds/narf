@@ -71,6 +71,20 @@ impl Owner {
     }
 }
 
+impl Prepared {
+    /// The AP/GO role's first SET_LINK power (mvm_ap_power.rs): `planned`
+    /// bounded by the user level, as `bss_conf.txpower` for an AP.
+    pub(in crate::iwlwifi) fn ap_user_power(planned: i16, user: Option<i8>) -> i16 {
+        user_bounded(planned, user)
+    }
+    /// The AP/GO link's SET_LINK after a user-level change: its
+    /// acknowledged (host-qualified) power bounded by the new level.
+    pub(in crate::iwlwifi) fn ap_user_link(&self, user: Option<i8>) -> Option<[u8; 44]> {
+        self.applied
+            .map(|planned| self.link_command(user_bounded(planned, user)))
+    }
+}
+
 /// `planned` (1/8 dBm) bounded by the user level in dBm.
 pub(super) fn user_bounded(planned: i16, user: Option<i8>) -> i16 {
     user.map_or(planned, |dbm| planned.min(i16::from(dbm) * 8))

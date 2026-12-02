@@ -6262,7 +6262,7 @@ the user level at preparation, and a change re-sends SET_LINK from
 22 dBm ceiling). `tx_power_dbm` (GET_INTERFACE) reports the associated
 link's committed power.
 
-**Not covered.** AP and P2P GO link power ignore the user level
+**Not covered.** AP and P2P GO link power: §3.182
 (iwlwifi.ko: §3.170); per-vif power (NL80211_FEATURE_VIF_TXPOWER
 is not advertised: the limit is wiphy-wide). RTS/fragmentation thresholds,
 antennas, bitrate mask, TX power insertion and ack signal (rest of B16) are
@@ -7734,6 +7734,30 @@ notifications), the D3 power/regulatory updates of the resume (as
 §3.125), 11-profile firmwares, iwlwifi.ko (B29). Tests (unexecuted):
 `smoke_gen3_wowlan_net_detect_scans_in_d3_and_reports_the_match`
 (`drivers/wireless/iwlwifi/gen3/wowlan`).
+
+### 3.182 User TX power on the AP/GO link (B16)
+
+**Linux source.** mac80211 `iface.c::__ieee80211_recalc_txpower` (an AP's
+`bss_conf.txpower` = min(channel power, `user_power_level`)) and
+BSS_CHANGED_TXPOWER into mvm/mac80211.c `iwl_mvm_set_tx_power`
+(`iwl_mvm_link_changed`) and mld/power.c `iwl_mld_set_tx_power`. Code:
+`ap_session.rs` (`user_link_power`, `service_power`), `mvm_ap_power.rs`,
+`mvm_txpower.rs` (`ap_user_power`, `ap_user_link`), `ap_device.rs`
+(`start_ap_power`), `mvm_ap_device.rs`, `device.rs`.
+
+**Behaviour.** The §3.85 user level now bounds AP and P2P GO links too. At
+the role's start the link's REDUCE_TX_POWER carries min(regulatory program
+power, user level) on Gen3, and on Gen2 the role's SET_LINK is the
+host-qualified planned power bounded by the user level (the SAR chain
+table and the acknowledged power used by the emission fence are
+unchanged). A later SET_WIPHY TX power change marks the AP session
+(BSS_CHANGED_TXPOWER) and the pump runs one control job that re-sends the
+link power from the current level; a failed re-send stops the AP.
+
+**Not covered.** Per-vif power (NL80211_FEATURE_VIF_TXPOWER is not
+advertised); iwlwifi.ko; the remaining B16 items of §3.88. Tests
+(unexecuted): `smoke_iwl_user_tx_power_bounds_ap_link`
+(`drivers/wireless/iwlwifi/power`).
 
 
 ## 4. References

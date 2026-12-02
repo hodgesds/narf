@@ -37,3 +37,21 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/power",
     smoke_iwl_user_tx_power_bounds_link
 );
+
+/// The AP/GO link: the role's first SET_LINK and the re-send after a user
+/// change bound the planned power the same way (`bss_conf.txpower`).
+fn smoke_iwl_user_tx_power_bounds_ap_link() -> TestResult {
+    use super::super::Prepared;
+    if Prepared::ap_user_power(176, Some(15)) != 120
+        || Prepared::ap_user_power(176, None) != 176
+        || Prepared::ap_user_power(80, Some(20)) != 80
+        || Prepared::ap_user_power(176, Some(0)) != 0
+    {
+        return TestResult::Fail("AP link power not bounded by the user level");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/power",
+    smoke_iwl_user_tx_power_bounds_ap_link
+);

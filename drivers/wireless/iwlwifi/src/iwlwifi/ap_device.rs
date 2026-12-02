@@ -121,6 +121,31 @@ impl Device {
         native.notify();
         Ok(())
     }
+    /// The AP/GO link power after a user-level change
+    /// (`iwl_mld_set_tx_power` / `iwl_mvm_set_tx_power`), on the ordered
+    /// control slot.
+    pub(super) fn start_ap_power(self: &Arc<Self>) {
+        let Some(mut slot) = self.control.try_lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
+        let device = self.clone();
+        *slot = Some(Work::new(async move {
+            let mut state = device.state.lock().await;
+            let State { hardware, ap, .. } = &mut *state;
+            let Some(ap) = ap.as_mut() else {
+                return;
+            };
+            if crate::future_heap::build(|| ap.service_power(hardware))
+                .await
+                .is_err()
+            {
+                device.stop_locked(&mut state).await;
+            }
+        }));
+    }
     pub(super) fn retire_ap(&self, state: &mut State) {
         if let Some(ap) = state.ap.take() {
             ap.proof.retire();

@@ -57,6 +57,17 @@ pub(super) struct Session {
     default_igtk: Option<u8>,
     history: Arc<IrqSafeSpinLock<super::sc_security::KeyHistory>>,
     qualification: Option<alloc::boxed::Box<super::mvm_boot::ApPreparedPower>>,
+    /// BSS_CHANGED_TXPOWER after a user-level change: the link power is
+    /// re-sent by the device's control worker (`service_power`).
+    power_pending: bool,
+}
+
+/// `bss_conf.txpower` of the AP/GO link (mac80211
+/// `__ieee80211_recalc_txpower`): the channel's regulatory power bounded by
+/// the user level (SET_WIPHY TX power, §3.85).
+fn user_link_power(program: &super::mld_policy::Program, hw: &Hardware) -> i8 {
+    hw.user_tx_power()
+        .map_or(program.power(), |user| user.min(program.power()))
 }
 pub(super) fn supported(hw: &Hardware) -> bool {
     let tuple = if hw.is_mvm89() {
@@ -195,7 +206,7 @@ impl Session {
             let power = super::station_api::tx_power(
                 hw.command_version(1, 0x9f)
                     .ok_or("AP native TX power ABI absent")?,
-                program.power(),
+                user_link_power(&program, hw),
             )?;
             command(hw, 1, 0x9f, &power).await?;
         }
@@ -232,7 +243,39 @@ impl Session {
             default_igtk: None,
             history,
             qualification,
+            power_pending: false,
         })
+    }
+    /// A user TX power change (`ieee80211_recalc_txpower` →
+    /// BSS_CHANGED_TXPOWER) for the AP/GO link.
+    pub fn request_power_update(&mut self) {
+        self.power_pending = true;
+    }
+    pub fn power_pending(&self) -> bool {
+        self.power_pending
+    }
+    /// mvm/mac80211.c `iwl_mvm_set_tx_power` / mld/power.c
+    /// `iwl_mld_set_tx_power` on BSS_CHANGED_TXPOWER: the AP/GO link's
+    /// REDUCE_TX_POWER with the regulatory (or Gen2 qualified) power
+    /// bounded by the current user level.
+    pub async fn service_power(&mut self, hw: &mut Hardware) -> Result<(), &'static str> {
+        self.power_pending = false;
+        self.current()?;
+        let body = match &self.qualification {
+            Some(prepared) => prepared
+                .ap_user_link(hw.user_tx_power())
+                .ok_or("AP link power has no acknowledged receipt")?
+                .to_vec(),
+            None => {
+                hw.ensure_platform_power().await?;
+                super::station_api::tx_power(
+                    hw.command_version(1, 0x9f)
+                        .ok_or("AP native TX power ABI absent")?,
+                    user_link_power(&self.program, hw),
+                )?
+            }
+        };
+        command(hw, 1, 0x9f, &body).await
     }
     pub(super) fn data_publication(&self) -> super::ap_owner::DataPublication {
         self.data_epoch.publication()

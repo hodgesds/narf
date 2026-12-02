@@ -1309,6 +1309,15 @@ impl Device {
                         || self.mlo_requests.pending()
                         || connection.external() && self.external.pending())
             });
+        if user_power {
+            if let Some(ap) = state.ap.as_mut() {
+                // BSS_CHANGED_TXPOWER for the AP/GO link (ap_device.rs).
+                ap.request_power_update();
+            }
+        }
+        if state.ap.as_ref().is_some_and(|ap| ap.power_pending()) {
+            self.start_ap_power();
+        }
         if !maintenance && state.hardware.thermal_pending() {
             self.start_thermal();
         }

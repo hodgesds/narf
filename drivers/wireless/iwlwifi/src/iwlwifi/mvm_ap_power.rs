@@ -202,7 +202,11 @@ impl Plan {
         self,
         hw: &mut super::super::runtime::Hardware,
     ) -> Result<Box<power::Prepared>, &'static str> {
-        let (chains, link) = self.prepared.ap_commands(self.fence.planned);
+        // bss_conf.txpower: the user level bounds the AP/GO link (§3.182).
+        let (chains, link) = self.prepared.ap_commands(power::Prepared::ap_user_power(
+            self.fence.planned,
+            hw.user_tx_power(),
+        ));
         for body in chains.into_iter().chain([link]) {
             let response = hw.command(1, 0x9f, &body).await?;
             if !response.payload.is_empty() {
