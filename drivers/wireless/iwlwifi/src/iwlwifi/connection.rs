@@ -4494,13 +4494,15 @@ fn ensure_domain() -> Result<narf_wireless::reg::RegulatoryDomain, &'static str>
 pub(super) mod channel_switch;
 #[path = "connection_external.rs"]
 mod external;
-#[path = "connection_ml_reconf.rs"]
-mod ml_reconf;
-#[path = "connection_ttlm.rs"]
-pub(super) mod negotiated_ttlm;
 #[cfg(feature = "builtin")]
 #[path = "connection_ftm.rs"]
 mod ftm_view;
+#[path = "connection_ml_reconf.rs"]
+mod ml_reconf;
+#[path = "connection_mlo_coex.rs"]
+mod mlo_coex;
+#[path = "connection_ttlm.rs"]
+pub(super) mod negotiated_ttlm;
 #[path = "connection_ps.rs"]
 mod power_save;
 #[path = "connection_stats.rs"]

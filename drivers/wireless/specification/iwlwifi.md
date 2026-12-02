@@ -5942,10 +5942,9 @@ the boxed platform owner of §3.102).
   as Linux sends them.
 - **EMLSR input (mld).** `bt_is_active` reaches link selection
   (`iwl_mld_emlsr_disallowed_with_link`: `EXIT_BT_COEX` on a 2.4GHz link).
-- **Not covered.** mld `iwl_mld_emlsr_check_bt` (exit EMLSR when BT turns
-  on with a 2.4GHz link, retry when it turns off) waits for the MLO exit
-  path (B27). The channel inhibition covers the one station vif: an AP/GO on
-  2.4GHz is not made primary, so no secondary channel or 10 s TCM swap
+- **Not covered.** (mld `iwl_mld_emlsr_check_bt` is §3.162.) The channel
+  inhibition covers the one station vif: an AP/GO on 2.4GHz is not made
+  primary, so no secondary channel or 10 s TCM swap
   exists. A station that left keeps the last inhibition until the next
   notification, as Linux. The 2.4GHz non-shared-antenna choice for
   host-rate frames (`iwl_mvm_get_tx_ant` with
@@ -7661,6 +7660,34 @@ the new link as on a connect.
 either, so `supports_roam` stays false. MLO roaming (B27). Tests
 (unexecuted): `wireless/module-host`
 `smoke_module_host_roam_follows_ext_flags`.
+
+### 3.162 EMLSR exit and retry on BT activity (B27/B20, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** mld `coex.c` `iwl_mld_handle_bt_coex_notif` (a change
+of `bt_is_active` calls) `mlo.c` `iwl_mld_emlsr_check_bt` and
+`iwl_mld_retry_emlsr`. Code: `sc_emlsr::bt_check`,
+`connection_mlo_coex.rs`; the input is `Hardware::bt_active()` (§3.106),
+fed through `Connection::set_bt_coex` each worker step.
+
+**Behaviour.** Only on a change of BT activity and only for an
+EMLSR-capable MLD association: BT turning on while in EMLSR with an
+active 2.4 GHz link exits EMLSR with EXIT_BT_COEX keeping the primary link
+(the prevention timer of `iwl_mld_check_emlsr_prevention` applies); BT
+turning off outside EMLSR with no blocking reason requests the internal
+MLO scan (IWL_MLD_AUTO_EML_ENABLE), whose selection may enter EMLSR again.
+Link grading already refuses a 2.4 GHz EMLSR link while BT is active
+(`iwl_mld_emlsr_disallowed_with_link`). No firmware command beyond the
+ordinary link deactivation is involved.
+
+**Not covered.** EMLSR exits Linux takes that NARF still lacks: low
+RSSI from the per-link statistics (stats.c `iwl_mld_update_link_sig`:
+EXIT_LOW_RSSI in EMLSR, an internal MLO scan below
+IWL_MLD_LOW_RSSI_MLO_SCAN_THRESH outside it; only per-PHY loads of
+STATISTICS_OPER_NOTIF are consumed), low latency
+(`iwl_mld_emlsr_check_low_latency`, no MLO classification), CSA on a link
+(§3.93 keeps MLO out), the channel-load rescan
+(`iwl_mld_emlsr_check_chan_load`) and RFI. Test (unexecuted):
+`smoke_iwl_mld_emlsr_bt_exit_and_retry` (`drivers/wireless/iwlwifi/mlo`).
 
 ### 3.174 iwlwifi.ko hardware RF-kill report (B29, part)
 

@@ -250,9 +250,13 @@ impl Connection {
         &mut self,
         (mode, bt_active): (super::super::smps::Mode, bool),
     ) {
-        self.bt_active = bt_active;
+        let was_active = core::mem::replace(&mut self.bt_active, bt_active);
         if let Some(smps) = self.ps.as_mut().and_then(|ps| ps.smps.as_mut()) {
             smps.request(super::super::smps::Requester::BtCoex, mode);
+        }
+        // mld/coex.c: a BT activity change runs iwl_mld_emlsr_check_bt.
+        if was_active != bt_active {
+            self.emlsr_check_bt();
         }
     }
 

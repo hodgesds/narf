@@ -1119,6 +1119,41 @@ impl Selector {
     }
 }
 
+/// What `iwl_mld_emlsr_check_bt` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BtCheck {
+    /// `iwl_mld_exit_emlsr(EXIT_BT_COEX)`: the single link to keep.
+    Exit(u16),
+    /// `iwl_mld_retry_emlsr`: run the internal MLO scan.
+    Retry,
+}
+
+/// mld/mlo.c `iwl_mld_emlsr_check_bt` after mld/coex.c saw `bt_is_active`
+/// change: with EMLSR capability, BT off retries EMLSR when not in EMLSR
+/// and nothing blocks it (IWL_MLD_AUTO_EML_ENABLE); BT on exits EMLSR,
+/// keeping the primary link, when an active link is on 2.4 GHz.
+pub(super) fn bt_check(
+    emlsr: &mut Emlsr,
+    capable: bool,
+    bt_active: bool,
+    active_two_ghz: bool,
+    now_ms: u64,
+) -> Option<BtCheck> {
+    if !capable {
+        return None;
+    }
+    if !bt_active {
+        return (!emlsr.emlsr_active() && emlsr.blocked == 0).then_some(BtCheck::Retry);
+    }
+    if !emlsr.emlsr_active() || !active_two_ghz {
+        return None;
+    }
+    let primary = emlsr.primary_link();
+    emlsr
+        .exit(exit::BT_COEX, primary, now_ms)
+        .map(BtCheck::Exit)
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "sc_emlsr_tests.rs"]
 mod tests;

@@ -569,3 +569,39 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/mlo",
     smoke_iwl_mld_advertised_ttlm_dormant_links_and_switch
 );
+
+/// mld/mlo.c iwl_mld_emlsr_check_bt: BT on exits EMLSR for a 2.4 GHz
+/// active link (keeping the primary), BT off retries unless blocked.
+fn smoke_iwl_mld_emlsr_bt_exit_and_retry() -> TestResult {
+    let mut emlsr = Emlsr::default();
+    emlsr.links_activated(0b011, 1000);
+    if !emlsr.emlsr_active() {
+        return TestResult::Fail("EMLSR fixture not active");
+    }
+    let check =
+        |mut state: Emlsr, capable, bt, two_ghz| bt_check(&mut state, capable, bt, two_ghz, 2000);
+    if check(emlsr, false, true, true).is_some() || check(emlsr, true, true, false).is_some() {
+        return TestResult::Fail("BT check acted without capability or 2.4 GHz link");
+    }
+    let primary = emlsr.primary_link();
+    let mut exiting = emlsr;
+    if bt_check(&mut exiting, true, true, true, 2000) != Some(BtCheck::Exit(1 << primary))
+        || exiting.blocked & blocked::PREVENTION == 0
+    {
+        return TestResult::Fail("BT on did not exit EMLSR to the primary link");
+    }
+    // BT off: not in EMLSR and nothing blocking -> internal MLO scan.
+    let mut single = Emlsr::default();
+    single.links_activated(0b001, 1000);
+    if check(single, true, false, true) != Some(BtCheck::Retry)
+        || check(emlsr, true, false, true).is_some()
+        || check(exiting, true, false, true).is_some()
+    {
+        return TestResult::Fail("BT off retry rules");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/mlo",
+    smoke_iwl_mld_emlsr_bt_exit_and_retry
+);
