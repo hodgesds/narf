@@ -372,6 +372,9 @@ fn smoke_mvm_gen2_wowlan_rekey_report_fails_closed_without_offload_or_on_reuse()
         if h.device.link_up() {
             return Err("unoffloaded rekey report kept the association");
         }
+        // The harness is a singleton: release the open-BSS one first
+        // (shadowing would keep it owned).
+        drop(h);
         // Protected: firmware reports the current GTK again (-EALREADY) and
         // no new key; the association stays.
         let h = Harness::new(true)?;

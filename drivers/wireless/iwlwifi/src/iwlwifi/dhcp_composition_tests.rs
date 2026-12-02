@@ -845,7 +845,17 @@ impl Wire {
                 body == self.phy.map_or(1, PhyModel::chains).to_le_bytes(),
                 "Sc NVM chain identity",
             )?,
-            (1, 0x9b) => require(body == [1, 0, 0, 0, 17, 0, 0, 0], "Sc coexistence defaults")?,
+            // BT_CONFIG: AX210 API89 runs Linux mvm (HIGH_BAND_RET |
+            // SYNC2SCO, MPLUT with capability 67); Bz/Sc run mld
+            // (MPLUT | HIGH_BAND_RET = 17). coex_tests pin each exactly.
+            (1, 0x9b) => require(
+                if self.api89.is_some() {
+                    matches!(body, [1, 0, 0, 0, 0x14 | 0x15, 0, 0, 0])
+                } else {
+                    body == [1, 0, 0, 0, 17, 0, 0, 0]
+                },
+                "Sc coexistence defaults",
+            )?,
             (2, 1) => require(
                 body == self.bz.map_or_else(
                     || {

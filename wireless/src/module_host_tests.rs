@@ -251,7 +251,11 @@ fn smoke_module_host_register_wiphy_decode_rejects_malformed() -> TestResult {
     cases.push(band_reserved);
     cases.push(register_request(0, mac, 1, 1, 0, 0, &[], &[(2412, &[1])])); // ifindex 0
     cases.push(r(0, 0x1, 0, 0, &[], &[(2412, &[1])])); // zero modes
-    cases.push(r(0x10, 0x1, 0, 0, &[], &[(2412, &[1])])); // unknown mode bit
+                                                       // The first mode bit the protocol does not define, derived like the
+                                                       // flag bits below: a hard-coded 0x10 became WirelessModes::ADHOC.
+    let defined = crate::iface::WirelessModes::all().bits();
+    let unknown_mode = 1 << (32 - defined.leading_zeros());
+    cases.push(r(unknown_mode, 0x1, 0, 0, &[], &[(2412, &[1])])); // unknown mode bit
     cases.push(r(0x1, 0x10, 0, 0, &[], &[(2412, &[1])])); // unknown hw-cap bit
                                                           // Every flag bit the protocol does not define. Derived from
                                                           // KNOWN_FLAGS: a hard-coded "unknown" bit silently becomes valid when
