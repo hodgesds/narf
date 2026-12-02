@@ -1951,8 +1951,15 @@ pub unsafe fn jump(temp_cr3, loop_phys, first_pb_phys, entry_virt, image_pml4_ph
    fresh epoch whose only slot the TPM wraps.
 6. `poweroff_all_devices`; `hibernation_power_down`.
 
-A failure on the way thaws everything, recovering (every device resumes),
-and returns the error. The restored image returns from step 4 with
+A failure up to the snapshot thaws, recovering (`PMSG_RECOVER`: the
+devices whose freeze succeeded resume), and returns the error. A failed
+image write is Linux `hibernate()`'s `swsusp_write` error: no device
+callback runs, so the devices stay as the step 5 thaw left them. A failed
+`poweroff_all_devices` restores the devices that powered off
+(`hibernation_platform_enter`'s `dpm_resume_end(PMSG_RESTORE)`); a Busy
+device then rolls the hibernation back with the image header zeroed
+(`power_down`'s `swsusp_unmark`), any other failure powers off as
+`HIBERNATION_SHUTDOWN`. The restored image returns from step 4 with
 `Captured::Restored`. It frees its copy frames, runs `restore_all_devices`,
 thaws, zeroes the image header and returns `Ok(())`.
 

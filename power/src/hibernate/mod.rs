@@ -292,11 +292,13 @@ fn snapshot_and_write(
     // `platform_end`: the image is written with the target back at S0.
     drop(acpi);
     // The image is written on the boot CPU alone; the others stay stopped
-    // until the power-down.
+    // until the power-down. A failed write is Linux `hibernate()`'s
+    // `swsusp_write` error: no `power_down`, and no device callback either;
+    // the devices stay as the thaw for the write left them (amdgpu's thaw,
+    // for one, does not resume a normal hibernation's GPU).
     if let Err(e) = write_image(file, tpm, &prealloc, &record) {
         drop(prealloc);
         secondary.restart();
-        recover_after_thaw();
         return Err(e);
     }
     drop(prealloc);
@@ -411,13 +413,6 @@ fn recover() {
     device_pm::set_hibernate_recovering(true);
     let _ = device_pm::thaw_all_devices();
     device_pm::set_hibernate_recovering(false);
-}
-
-/// Bring back the devices a normal thaw left frozen, after a failed write
-/// or poweroff: they suspend once more and resume.
-fn recover_after_thaw() {
-    let _ = device_pm::freeze_all_devices();
-    recover();
 }
 
 /// `swsusp_write`: seal the payload into the image file, under a fresh
