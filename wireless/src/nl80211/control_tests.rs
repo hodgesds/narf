@@ -828,12 +828,14 @@ impl crate::WirelessNetIface for OffloadStub {
 
 static INTEROP_EVENTS: IrqSafeSpinLock<Vec<(u64, u32, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
 fn interop_sink(net_ns_id: u64, group: u32, message: &[u8]) {
-    // This sink observes nl80211 (mlme group 19) only: other families'
-    // multicast notifications — e.g. the netdev family's DEV_ADD/DEL_NTF
-    // on every register/unregister — are not nl80211 events and must not
-    // pollute the retirement assertions below, which count exact nl80211
-    // deliveries.
-    if group != 19 {
+    // This sink observes nl80211 (scan group 18 and mlme group 19) only:
+    // other families' multicast notifications — e.g. the netdev family's
+    // DEV_ADD/DEL_NTF on every register/unregister — are not nl80211
+    // events and must not pollute the retirement assertions below, which
+    // count exact nl80211 deliveries. Both nl80211 groups are needed:
+    // the supplicant interop test asserts the scan group's
+    // NEW_SCAN_RESULTS, while the retirement tests assert on mlme.
+    if group != 18 && group != 19 {
         return;
     }
     INTEROP_EVENTS
