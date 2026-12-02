@@ -1471,6 +1471,10 @@ with `nl80211::pmsr_report(name, cookie, &PmsrResult)` and
 (PEER_MEASUREMENT_RESULT 132 / _COMPLETE 133). A NETLINK_URELEASE of that
 port, NETDEV_GOING_DOWN / NETDEV_UNREGISTER or `nl80211::pmsr_wdev_down`
 call `abort_pmsr(cookie)` and free the request without a completion.
+On the native async AP path START_AP carries an enabled FTM responder in
+`ApConfig::ftm_responder` and SET_BEACON's `NL80211_ATTR_FTM_RESPONDER`
+reaches `set_ap_ftm_responder_async(authority, FtmResponderConfig)` after
+any beacon update of the same request (mac80211 BSS_CHANGED_FTM_RESPONDER).
 
 ### 3.1.1 Physical wiphys and virtual interfaces
 

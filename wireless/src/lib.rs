@@ -1481,6 +1481,18 @@ pub trait WirelessNetIface: Interface {
         Err(WirelessError::NotSupported)
     }
 
+    /// The native async AP path's SET_BEACON NL80211_ATTR_FTM_RESPONDER
+    /// (mac80211 BSS_CHANGED_FTM_RESPONDER), after any beacon update in the
+    /// same request.
+    async fn set_ap_ftm_responder_async(
+        &self,
+        authority: &ap_control::ApControlAuthority,
+        _config: FtmResponderConfig,
+    ) -> Result<(), WirelessError> {
+        authority.check_for(self)?;
+        Err(WirelessError::NotSupported)
+    }
+
     /// Update AP HE BSS-color collision detection. `disabled` is the
     /// on-air HE Operation setting; the color remains present in the nested
     /// nl80211 form even when collision detection is disabled.

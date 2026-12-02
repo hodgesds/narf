@@ -4335,11 +4335,7 @@ fn ap_handle_with(
                 return Err(EINVAL);
             }
             if iface.ap_control_generation().is_some() {
-                if fils.is_some()
-                    || unsol_bcast_probe_resp.is_some()
-                    || ftm_responder.is_some()
-                    || he_bss_color.is_some()
-                {
+                if fils.is_some() || unsol_bcast_probe_resp.is_some() || he_bss_color.is_some() {
                     return Err(EOPNOTSUPP);
                 }
                 return ap_async::defer(
@@ -4352,6 +4348,7 @@ fn ap_handle_with(
                         head.map(|value| value.to_vec()),
                         tail.map(|value| value.to_vec()),
                         probe_resp.map(|value| value.to_vec()),
+                        ftm_responder,
                     ),
                 );
             }

@@ -8,7 +8,14 @@ pub(super) enum Operation {
     Start(Box<(crate::ApConfig, crate::ApStartSettings)>),
     Stop,
     PowerSave(crate::P2pGoPowerSave),
-    Beacon(Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>),
+    /// SET_BEACON: head / tail / probe response, and an enabled
+    /// NL80211_ATTR_FTM_RESPONDER (BSS_CHANGED_FTM_RESPONDER).
+    Beacon(
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<crate::FtmResponderConfig>,
+    ),
     AddStation(crate::StationConfig),
     SetStation(crate::StationConfig),
     DelStation(Option<[u8; 6]>, u16),
@@ -82,10 +89,24 @@ pub(super) fn defer(
                             .await
                             .map_err(errno)
                     }
-                    Operation::Beacon(head, tail, probe) => iface
-                        .set_beacon_async(&call_authority, head, tail, probe)
-                        .await
-                        .map_err(errno),
+                    Operation::Beacon(head, tail, probe, ftm) => {
+                        let beacon = head.is_some() || tail.is_some() || probe.is_some();
+                        let updated = if beacon || ftm.is_none() {
+                            iface
+                                .set_beacon_async(&call_authority, head, tail, probe)
+                                .await
+                                .map_err(errno)
+                        } else {
+                            Ok(())
+                        };
+                        match (updated, ftm) {
+                            (Ok(()), Some(config)) => iface
+                                .set_ap_ftm_responder_async(&call_authority, config)
+                                .await
+                                .map_err(errno),
+                            (result, _) => result,
+                        }
+                    }
                     Operation::AddStation(station) => iface
                         .add_station_async(&call_authority, station)
                         .await
