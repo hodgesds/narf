@@ -285,7 +285,6 @@ mod active_scan;
 #[cfg(feature = "builtin")]
 #[path = "mvm_net_detect.rs"]
 mod net_detect;
-#[cfg(feature = "builtin")]
 #[path = "mvm_scheduled.rs"]
 pub(super) mod scheduled;
 #[path = "mvm_smem.rs"]
@@ -346,14 +345,14 @@ pub(in crate::iwlwifi) use power::TxPowerSource;
 #[cfg(feature = "builtin")]
 #[path = "mvm_ibss.rs"]
 mod ibss;
+#[path = "mvm_monitor.rs"]
+pub(super) mod monitor;
 #[cfg(feature = "builtin")]
 #[path = "mvm_tdls.rs"]
 mod tdls_station;
 #[cfg(feature = "builtin")]
 #[path = "mvm_station_frames.rs"]
 mod station_mgmt;
-#[path = "mvm_monitor.rs"]
-pub(super) mod monitor;
 
 #[path = "mvm_link.rs"]
 mod link;

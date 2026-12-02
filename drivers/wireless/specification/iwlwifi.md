@@ -7996,8 +7996,8 @@ notification stops the transport and ends the request.
 
 **Not covered.** The associated (MLD serving-link) scheduled scan: its
 RF authority (`mld_policy::ScanAuthority`) is bound to the built-in
-device, so the module refuses a start while associated, as mvm does. The
-Gen2 (AX200/AX201) scheduled scan and WoWLAN net-detect in the module.
+device, so the module refuses a start while associated, as mvm does.
+WoWLAN net-detect in the module. The Gen2 radio is §3.177.
 Tests (unexecuted): `wireless/module-wire`
 `smoke_module_wire_sched_scan_records`; `wireless/module-host`
 `smoke_module_host_sched_scan_follows_ext_flags`.
@@ -8109,6 +8109,37 @@ filter, as on Linux mvm); `iwlwifi.ko`. Tests (unexecuted):
 `smoke_iwl_station_frames_tx_frame_and_rate`,
 `smoke_iwl_station_management_rx_collection`.
 
+### 3.177 iwlwifi.ko Gen2 scheduled scan (B29, part; AX200/AX201 idle station)
+
+**Linux.** `mvm/scan.c::iwl_mvm_sched_scan_start` (SCAN_OFFLOAD_UPDATE_PROFILES_CMD
+with `iwl_umac_scan_get_max_profiles` profiles, SCAN_REQ_UMAC on the
+scheduled UID), `iwl_mvm_rx_umac_scan_iter_complete_notif` /
+`iwl_mvm_rx_scan_match_found` (`ieee80211_sched_scan_results`),
+`iwl_mvm_rx_umac_scan_complete_notif` (`ieee80211_sched_scan_stopped`),
+`iwl_mvm_scan_stop(SCHED)`, and `iwl_mvm_check_running_scans` (a host scan
+stops the scheduled one, `notify = true`).
+
+**Module.** `module/mvm_scheduled.rs` runs the built-in API77 owner
+(`mvm_scheduled.rs`, now compiled in both builds) over the §3.176 host
+surface. The limits are `Device::scheduled_support`'s: 8 match sets with
+SCAN_OFFLOAD_UPDATE_PROFILES v3 else 11, 20 SSIDs, 256 IE octets, two plans
+of 65535 s / 254 iterations, every NVM channel, random address, pass-all.
+START is admitted for an idle Configured (or failed: restarted first)
+owner with valid profiles and channels (the request's frequencies, else the
+NVM channels the domain lets the station receive on) and runs
+`scheduled_start_using` under the passive channel-policy fence, with the
+scan power program only for directed probes. While it runs, the service
+polls only the scan (`scheduled_tick`): matches are published (and kept for
+a `CONNECT` without BSSID) only while the scan's receive fence holds, a
+firmware completion ends the request, a failed poll fails the station.
+As built in (`ensure_scheduled_stopped`), a host scan, a join, a close or
+system sleep stops the scan first (SCAN_ABORT_UMAC and its terminal UID),
+reported as `SCHED_SCAN_STOPPED`; a failed stop leaves the station for the
+restart. The host request epoch replaces the built-in scan generation.
+
+**Not covered.** The associated scheduled scan (mvm idle-only as built in).
+Tests: none new (the wire and host records are §3.176's).
+
 ### 3.186 Region-based firmware error dump (B28, part 3)
 
 **Linux source.** fw/dbg.c (`iwl_fw_error_ini_dump`,
@@ -8153,6 +8184,7 @@ write-to-delete; the legacy (non-ini) `iwl_fw_error_dump`. Tests
 (unexecuted): `smoke_iwl_fw_ini_dump_file_layout`,
 `smoke_iwl_fw_ini_dump_collection_rules`
 (`drivers/wireless/iwlwifi/fw_dump`).
+
 
 ## 4. References
 
