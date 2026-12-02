@@ -441,6 +441,7 @@ pub(in crate::iwlwifi) fn firmware_profile(
     hardware.scan_fixed_antenna = parsed.api.has_capability(111);
     hardware.scan_six_capabilities =
         u8::from(parsed.api.has_capability(59)) | (u8::from(parsed.api.has_capability(10)) << 1);
+    hardware.power_save_firmware = super::super::ps::Firmware::from_api(&parsed.api);
     // A metadata inventory alone is not a new ALIVE/PNVM source proof.
     hardware.eht_source = None;
     hardware.ap_gen2 = None;
