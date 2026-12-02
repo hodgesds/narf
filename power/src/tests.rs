@@ -3461,7 +3461,7 @@ fn poll_once_watchdog<F: core::future::Future>(mut fut: F) -> Option<F::Output> 
 // Smoke 1: write any byte → kick_count increments.
 // Linux ref: watchdog_dev.c:watchdog_write (lines 238–275) — any write = ping.
 fn smoke_watchdog_write_any_byte_kicks() -> TestResult {
-    use crate::watchdog_bridge::{__new_test_state, DevWatchdog};
+    use crate::watchdog_bridge::{DevWatchdog, __new_test_state};
     use core::sync::atomic::Ordering;
     use narf_filesystem::FileOps;
 
@@ -3540,7 +3540,7 @@ kernel_test_in!(
 // Smoke 4: /sys/class/watchdog/watchdog0/identity returns "SP5100 TCO\n".
 // Linux ref: watchdog_dev.c WDIOC_GETSUPPORT — identity string.
 fn smoke_watchdog_sysfs_identity() -> TestResult {
-    use crate::watchdog_bridge::{__new_test_state, WatchdogDevDir};
+    use crate::watchdog_bridge::{WatchdogDevDir, __new_test_state};
     use narf_filesystem::DirOps;
 
     let state = __new_test_state("SP5100 TCO", 60);
@@ -3568,7 +3568,7 @@ kernel_test_in!("power/watchdog", smoke_watchdog_sysfs_identity);
 // Smoke 5: /sys/class/watchdog/watchdog0/timeout: reads initial, writes new, reads back.
 // Linux ref: watchdog_dev.c:watchdog_set_timeout (lines 95–123).
 fn smoke_watchdog_sysfs_timeout_rw() -> TestResult {
-    use crate::watchdog_bridge::{__new_test_state, WatchdogDevDir};
+    use crate::watchdog_bridge::{WatchdogDevDir, __new_test_state};
     use narf_filesystem::DirOps;
 
     let state = __new_test_state("SP5100 TCO", 30);
@@ -3619,7 +3619,7 @@ kernel_test_in!("power/watchdog", smoke_watchdog_sysfs_timeout_rw);
 // Smoke 6: bootstatus reflects the CONTROL_FIRED bit.
 // Linux ref: sp5100_tco.c lines 291–327 — CONTROL_FIRED latched at probe.
 fn smoke_watchdog_sysfs_bootstatus() -> TestResult {
-    use crate::watchdog_bridge::{__new_test_state, WatchdogDevDir};
+    use crate::watchdog_bridge::{WatchdogDevDir, __new_test_state};
     use core::sync::atomic::Ordering;
     use narf_filesystem::DirOps;
 
@@ -4118,7 +4118,7 @@ kernel_test_in!(
 /// An interrupt-context `power_off()` request is served by the worker as
 /// the kernel power-off the caller asked for: no poweroff command, no sync.
 fn smoke_orderly_irq_request_is_kernel_power_off() -> TestResult {
-    use crate::orderly::{__swap_usermode_helper_for_test, OrderlyOutcome, OrderlyReason};
+    use crate::orderly::{OrderlyOutcome, OrderlyReason, __swap_usermode_helper_for_test};
     let saved_helper = __swap_usermode_helper_for_test(Some(helper_starts));
     HELPER_CALLS.lock().clear();
     let (outcome, steps) = run_orderly_work(OrderlyReason::IrqContextRequest, true);
