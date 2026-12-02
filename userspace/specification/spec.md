@@ -2002,23 +2002,77 @@ are not exposed.
 Unsupported sample layouts and platforms without a routed PMU overflow IRQ
 fail explicitly.
 An absent PMU returns `ENODEV`, permitting upstream perf record/top to retry
-legacy cycles with software CPU/task clocks. Unsupported events/layouts retain
-`EOPNOTSUPP`; exhausted hardware counters retain `EBUSY`.
+legacy cycles with software CPU/task clocks. Unsupported layouts retain
+`EOPNOTSUPP`; a sampling per-CPU event that finds no free counter at open
+retains `EBUSY`. Counting events never fail open for lack of a counter: they
+multiplex.
 
-Task-scoped x86_64 and aarch64 hardware events are scheduler-attributed: a switch hook
-allocates and programs a counter in the destination CPU's PMU bank immediately
-before entering the target continuation, then stops, folds, and releases it
-immediately after every yield or preemption. Migration therefore carries the
-accumulated value while never reusing an origin CPU's MSR identity. PMU slot
-allocation, sampling overflow state, and LVT-PC routing are per logical CPU;
-the switch-in path installs the shared PMI vector in each destination CPU
-before arming its first sampled counter. When enabled task counting events
-outnumber the remaining physical slots, the user-mode timer tick rotates their
-allocation order at a 1 ms quantum. A rotation occurs only while an eligible
-event is waiting, folds the exact stopped counter values, and keeps
-`time_running` separate from `time_enabled`. Sampling events carry the exact
-hardware `period_left` across rotation and migration; the first overflow after
-resume reports that shortened period, then reloads the configured full period.
+Hardware events are scheduled the way Linux `kernel/events/core.c` schedules
+perf contexts. Each event keeps, under its scheduling lock (Linux
+`ctx->lock`), the counter it owns on each CPU with its last folded raw value
+(`hwc->prev_count`), the CPUs its task context is switched in on, and its
+enabled/running intervals (`perf_event_sched.rs`, pure and unit-tested).
+Task-scoped x86_64 and aarch64 hardware events are scheduler-attributed: the
+switch hook switches the task context in (`perf_event_context_sched_in`), then
+schedules its pinned groups and, in the context's rotated order, its flexible
+groups (`merge_sched_in`: the first flexible group that cannot get counters
+stops further hardware additions and marks the context `rotate_necessary`).
+Switch-out folds the final delta (`counter_delta`, modulo the counter width)
+and releases every counter (`perf_event_context_sched_out`), so migration
+carries the accumulated value while never reusing an origin CPU's MSR identity.
+PMU slot allocation, sampling overflow state, and LVT-PC routing are per
+logical CPU; the switch-in path installs the shared PMI vector in each
+destination CPU before arming its first sampled counter. On x86_64, counting
+`pid == -1` events form the CPU context of their CPU: they hold no counter from
+open, are scheduled by that CPU, and multiplex like task events, so an
+oversubscribed CPU no longer returns `EBUSY`. A sampling `pid == -1` event, and
+any aarch64 one, still owns its counter from open to close.
+Rotation is Linux `perf_mux_hrtimer_handler`: one pinned hard-IRQ hrtimer per
+CPU, armed when a context on it has a waiting flexible group and ticking every
+`PERF_CPU_HRTIMER` (1000/HZ = 1 ms) while one does. Each tick schedules the
+flexible groups of the CPU context and of the task context switched in there
+out, moves the first to the tail (`rotate_ctx`) and schedules them in again,
+independently of user-mode returns, so a task running in the kernel also
+rotates. The same timer, started with no delay, is how another CPU asks this
+one to schedule an event in (an enable) or out (a disable or close from a
+context holding locks); the callback takes the registry only with `try_lock`
+and retries, because a peer holding it may be waiting on this CPU's IPI.
+`time_enabled` advances while the event is enabled and its context is
+switched in (for a task event: only while a tracked task runs; a sleep adds
+nothing) and `time_running` while it owns a counter (`__perf_update_times`);
+inherited descendants running concurrently add their own intervals, as Linux
+sums child events. `PERF_EVENT_IOC_RESET` zeroes the count only.
+`enable_on_exec`, `inherit`, `PERF_FORMAT_TOTAL_TIME_{ENABLED,RUNNING}` and
+`PERF_FORMAT_GROUP` (the leader's times) follow from this. `read(2)` first
+folds every counter the event (and, for a group read, each sibling) owns on
+another CPU there, through the remote-PMU IPI mailbox (`perf_event_read`);
+`PERF_EVENT_IOC_DISABLE` reads, disables, then schedules the counters out the
+same way. Close releases a counter on another CPU through that CPU's mux
+timer. Sampling events carry the exact hardware `period_left` across rotation
+and migration; the first overflow after resume reports that shortened period,
+then reloads the configured full period.
+
+On x86_64 the core PMUs come from `pmu_hybrid::topology()`: `cpu` on a
+non-hybrid part, `cpu_core` (`PERF_TYPE_RAW`) and `cpu_atom` (its dynamic
+type) on a hybrid one. `perf_event_open` routes `PERF_TYPE_HARDWARE` and
+`PERF_TYPE_HW_CACHE` configs by the extended type in bits 63:32 and raw
+configs by `attr.type` (`perf_init_event`), resolves them through the
+`pmu_events` tables (Intel per microarchitecture and core type, AMD per
+family), and reports resolution failures as `ENOENT`, `EINVAL` or
+`EOPNOTSUPP`. An event bound to a CPU its PMU does not cover is `ENOENT`
+(`x86_pmu_event_init`); a group mixing hardware events of two PMUs is
+`EINVAL`; an event the counter layer cannot place even on an idle PMU of its
+type is `EINVAL` (`validate_event`, checked on a CPU of that PMU; a busy PMU
+is not an error); `precise_ip` is `EOPNOTSUPP` (no PEBS). A topdown metric
+event must not sample and needs a non-sampling `slots` group leader
+(`EINVAL`, `intel_pmu_hw_config`). A topdown group reads TOPDOWN.SLOTS and
+PERF_METRICS once per fold and adds each event's value relative to the saved
+pair (`icl_update_topdown_event`): a read then resets both registers, a
+schedule-out saves the pair and the next schedule-in restores it, and enable
+or `PERF_EVENT_IOC_RESET` restarts the group from zero. A task event of one
+PMU stays INACTIVE while its task runs on the other core type
+(`intel_pmu_filter`): `time_enabled` advances, `time_running` does not.
+Opening a counting event reserves no counter.
 `inherit` extends
 that task set at every process or thread clone and removes the child at its
 thread-exit callback; concurrently running descendants therefore receive
@@ -2033,8 +2087,7 @@ starts from the calibrated TSC-rate estimate and, after each real overflow,
 adjusts the following reload period from observed elapsed time toward
 `sample_freq`; each correction is bounded to fourfold to prevent a delayed
 drain from creating an interrupt storm. `PERF_SAMPLE_PERIOD` reports the period
-that caused that overflow, not the next adaptive period. Per-CPU events on SMP
-still require remote-CPU PMU calls and fail explicitly.
+that caused that overflow, not the next adaptive period.
 `PERF_TYPE_TRACEPOINT` subscribes to real `narf-tracing` typed events and
 dynamic-probe fires by numeric ID. Producers enter a bounded allocation-free
 per-CPU queue; payloads up to 256 bytes become `PERF_SAMPLE_RAW`, while
@@ -2097,9 +2150,8 @@ no countable source (no instruction-emulation path in the tree) and
 map type, no `bpf_perf_event_output` helper); both still decline as
 EOPNOTSUPP. On aarch64 a major fault on a swapped page has no counting site
 yet (swap-in batching lives only in the x86_64 demand path).
-Hardware events require x86_64 and a real programmable PMU. Task-scoped events
-follow scheduler execution across CPUs; per-CPU events currently require a
-uniprocessor target matching the calling CPU.
+Hardware events require a real programmable PMU. Task-scoped events follow
+scheduler execution across CPUs; per-CPU events count on their named CPU.
 
 ### 3.2 Shared file-mapping lifetime
 

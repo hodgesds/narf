@@ -268,7 +268,60 @@ pub unsafe fn pmu::pause_sampling(
 #[cfg(target_arch = "x86_64")]
 pub fn pmu::update_sampling_period(counter: &pmu::PmuCounter, period: u64);
 #[cfg(target_arch = "x86_64")]
-pub fn pmu::last_overflow_period(cpu: usize, counter: usize) -> u64;
+pub fn pmu::last_overflow_period(cpu: usize, counter: usize) -> u64; // counter = sample slot
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn pmu::handle_sampling_overflow_slots() -> u32; // GP bits 0-7, fixed N bit 8+N
+
+// x86_64 hybrid core PMUs (Linux intel/core.c). pmu_hybrid: CorePmu
+// {Cpu, Core, Atom}, Topology/topology(), ResolveError, CounterClass,
+// HwEvent. pmu_events: per-PMU tables (intel_perfmon_event_map,
+// glc/glp hw_cache_event_ids + extra regs, glc/grt/gen constraints).
+#[cfg(target_arch = "x86_64")]
+pub fn pmu_events::resolve_hardware(pmu: CorePmu, id: u64) -> Result<HwEvent, ResolveError>;
+#[cfg(target_arch = "x86_64")]
+pub fn pmu_events::resolve_cache(pmu: CorePmu, config: u64) -> Result<HwEvent, ResolveError>;
+#[cfg(target_arch = "x86_64")]
+pub fn pmu_events::resolve_raw(
+    pmu: CorePmu, config: u64, config1: u64, config2: u64,
+) -> Result<HwEvent, ResolveError>;
+// Pure forms over an explicit pmu_events::PmuModel (CPUID 0xA facts):
+// resolve_{hardware,cache,raw}_on, constraint_class, schedulable,
+// extra_reg_for, alt_extra_reg.
+#[cfg(target_arch = "x86_64")]
+pub struct pmu::CounterInventory { pmu, version, gp_mask, fixed_mask, width,
+    fixed_width, full_width_write, perf_metrics, metrics_clear }
+#[cfg(target_arch = "x86_64")]
+pub fn pmu::inventory_from(pmu: CorePmu, eax: u32, ecx: u32, edx: u32,
+    perf_caps: u64, hypervisor: bool) -> Option<pmu::CounterInventory>;
+#[cfg(target_arch = "x86_64")]
+pub fn pmu::current_inventory() -> Option<pmu::CounterInventory>;
+#[cfg(target_arch = "x86_64")]
+pub enum pmu::CounterKind { Gp, Fixed, Slots, Metric }
+// PmuCounter gains `kind`, `width`; `idx` is Linux hwc->idx (GP N, fixed
+// 32+N, metric 48+N); PmuCounter::sample_slot() -> Option<usize> indexes
+// the per-CPU sampling state (SAMPLE_SLOTS = 24).
+#[cfg(target_arch = "x86_64")]
+pub fn pmu::pick_counter(class: CounterClass, inv: &pmu::CounterInventory,
+    gp_used: u32, fixed_used: u32, metric_used: u32)
+    -> Result<(pmu::CounterKind, u8), pmu::PmuError>;
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn pmu::alloc_event(event: &HwEvent, os: bool, usr: bool)
+    -> Result<pmu::PmuCounter, pmu::PmuError>;
+#[cfg(target_arch = "x86_64")]
+pub fn pmu::counter_delta(counter: &pmu::PmuCounter, prev: u64, now: u64) -> u64;
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn pmu::read_topdown(counter: &pmu::PmuCounter)
+    -> Result<(u64, u64), pmu::PmuError>; // (FIXED_CTR3, PERF_METRICS)
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn pmu::reset_topdown(counter: &pmu::PmuCounter) -> Result<(), pmu::PmuError>;
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn pmu::restore_topdown(counter: &pmu::PmuCounter, slots: u64, metrics: u64)
+    -> Result<(), pmu::PmuError>;
+#[cfg(target_arch = "x86_64")]
+pub fn pmu::topdown_value(counter: &pmu::PmuCounter, slots: u64, metrics: u64) -> u64;
+#[cfg(target_arch = "x86_64")]
+pub fn pmu::topdown_delta(counter: &pmu::PmuCounter, slots: u64, metrics: u64,
+    last_slots: u64, last_metrics: u64) -> u64;
 #[cfg(target_arch = "x86_64")]
 // Caller supplies a mapped, device-typed virtual address. Current-CPU APIC
 // mode selection and mapping ownership live in narf_interrupts::x86_64::apic.

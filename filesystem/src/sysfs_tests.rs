@@ -2247,7 +2247,9 @@ fn smoke_sysfs_cpumask_pb_format() -> TestResult {
 kernel_test_in!("filesystem/sysfs/cpu", smoke_sysfs_cpumask_pb_format);
 
 /// Linux perf discovers PMU type numbers and raw-event bitfields through
-/// `/sys/bus/event_source/devices`.
+/// `/sys/bus/event_source/devices`. No core PMU has a `cpumask`: perf's
+/// `pmu_is_uncore` would take it for an uncore PMU and force system-wide
+/// counting.
 fn smoke_sysfs_perf_event_sources() -> TestResult {
     crate::sysfs::__reset_for_test();
     crate::sysfs::populate_perf_event_sources();
@@ -2260,25 +2262,47 @@ fn smoke_sysfs_perf_event_sources() -> TestResult {
         Some(devices) => devices,
         None => return TestResult::Fail("perf event-source devices directory missing"),
     };
-    let cpu = match devices.get_child("cpu") {
-        Some(cpu) => cpu,
-        None => return TestResult::Fail("cpu PMU directory missing"),
-    };
-    let format = match cpu.get_child("format") {
-        Some(format) => format,
-        None => return TestResult::Fail("cpu PMU format directory missing"),
-    };
+    let core_pmus: Vec<_> = ["cpu", "cpu_core", "cpu_atom"]
+        .into_iter()
+        .filter_map(|name| devices.get_child(name))
+        .collect();
+    if core_pmus.iter().any(|pmu| pmu.has_attr("cpumask")) {
+        return TestResult::Fail("a core PMU publishes cpumask, which perf reads as uncore");
+    }
+    // intel_pmu_init registers nothing without architectural perfmon.
     #[cfg(target_arch = "x86_64")]
-    let format_valid = format.attr_show("event").as_deref() == Some("config:0-7\n")
-        && format.attr_show("umask").as_deref() == Some("config:8-15\n");
+    let expect_core_pmu = {
+        use narf_arch::x86_64::{cpuid::cpuid, ident};
+        // SAFETY: CPUID at CPL 0; leaf 0 is always defined.
+        let max = unsafe { cpuid(0, 0) }.0;
+        let eax = if max >= 0xa {
+            // SAFETY: CPUID at CPL 0; leaf 0xA is enumerated.
+            unsafe { cpuid(0xa, 0) }.0
+        } else {
+            0
+        };
+        ident::read().vendor != ident::Vendor::Intel
+            || (eax & 0xff != 0 && (eax >> 8) & 0xff > 1 && eax >> 24 >= 7)
+    };
     #[cfg(target_arch = "aarch64")]
-    let format_valid = format.attr_show("event").as_deref() == Some("config:0-15\n")
-        && format.attr_show("umask").is_none();
-    if cpu.attr_show("type").as_deref() != Some("4\n")
-        || cpu.attr_show("cpumask").is_none()
-        || !format_valid
-    {
-        return TestResult::Fail("cpu PMU discovery attributes invalid");
+    let expect_core_pmu = true;
+    if core_pmus.is_empty() == expect_core_pmu {
+        return TestResult::Fail("core PMU presence does not follow the detected PMU");
+    }
+    if let Some(cpu) = core_pmus.first() {
+        let format = match cpu.get_child("format") {
+            Some(format) => format,
+            None => return TestResult::Fail("core PMU format directory missing"),
+        };
+        #[cfg(target_arch = "x86_64")]
+        let format_valid = format.attr_show("event").as_deref() == Some("config:0-7\n")
+            && format.attr_show("umask").is_some();
+        #[cfg(target_arch = "aarch64")]
+        let format_valid = format.attr_show("event").as_deref() == Some("config:0-15\n")
+            && format.attr_show("umask").is_none();
+        if cpu.attr_show("type").as_deref() != Some("4\n") || !format_valid {
+            return TestResult::Fail("core PMU discovery attributes invalid");
+        }
     }
     if devices
         .get_child("software")
@@ -2290,6 +2314,9 @@ fn smoke_sysfs_perf_event_sources() -> TestResult {
     }
     #[cfg(target_arch = "aarch64")]
     {
+        let Some(cpu) = devices.get_child("cpu") else {
+            return TestResult::Fail("aarch64 cpu PMU missing");
+        };
         let events = match cpu.get_child("events") {
             Some(events) => events,
             None => return TestResult::Fail("aarch64 PMU events directory missing"),
@@ -2310,6 +2337,337 @@ fn smoke_sysfs_perf_event_sources() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem", smoke_sysfs_perf_event_sources);
+
+/// The x86 core-PMU layout generated for parts the test machine is not:
+/// hybrid Alder Lake, non-hybrid Intel models, no PMU, non-Intel.
+#[cfg(target_arch = "x86_64")]
+mod perf_x86_layout {
+    use super::*;
+    use crate::sysfs::perf_x86::{populate_core_pmus, PerfmonExt, X86PmuIdent};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use narf_arch::x86_64::pmu_hybrid::{topology_from, Topology, PERF_TYPE_CPU_ATOM};
+    use narf_lib::percpu::CpuType;
+
+    /// Core i3-1220P (Alder Lake, family 6 model 0x9A) as its CPUID reads:
+    /// arch perfmon v5, 6 GP counters of 48 bits, 3 fixed, every
+    /// architectural event present, AnyThread deprecated, no RTM, maximum
+    /// basic leaf 0x20 (no leaf 0x23).
+    fn i3_1220p() -> X86PmuIdent {
+        X86PmuIdent {
+            intel: true,
+            family: 6,
+            model: 0x9a,
+            leaf_0a: [0x0730_0605, 0, 0x8603],
+            rtm: false,
+            perf_capabilities: 0,
+            perfmon_ext: None,
+            cpu: 0,
+        }
+    }
+
+    /// The first `cpus` CPUs of an i3-1220P: 0-3 Golden Cove, 4-11 Gracemont.
+    fn i3_1220p_topology(cpus: usize) -> Topology {
+        let mut types = [CpuType::Atom; 12];
+        types[..4].fill(CpuType::Core);
+        topology_from(&types[..cpus], true)
+    }
+
+    fn layout(ident: X86PmuIdent, topo: Topology) -> Arc<Kobject> {
+        let devices = Kobject::new_root("devices");
+        populate_core_pmus(&devices, &ident, move || topo);
+        devices
+    }
+
+    fn node(dir: &Arc<Kobject>, path: &[&str]) -> Option<Arc<Kobject>> {
+        path.iter()
+            .try_fold(dir.clone(), |node, part| node.get_child(part))
+    }
+
+    fn read(dir: &Arc<Kobject>, path: &[&str], name: &str) -> Option<String> {
+        node(dir, path)?.attr_show(name)
+    }
+
+    fn names(dir: &Arc<Kobject>, path: &[&str]) -> Vec<&'static str> {
+        let mut names = node(dir, path).map_or_else(Vec::new, |n| n.attr_names());
+        names.sort_unstable();
+        names
+    }
+
+    fn children(dir: &Arc<Kobject>) -> Vec<String> {
+        let mut names = dir.child_names();
+        names.sort_unstable();
+        names
+    }
+
+    /// Every `(name, value)` reads back exactly.
+    fn all_match<V: AsRef<str>>(dir: &Arc<Kobject>, path: &[&str], want: &[(&str, V)]) -> bool {
+        want.iter()
+            .all(|(name, value)| read(dir, path, name).as_deref() == Some(value.as_ref()))
+    }
+
+    /// A non-last `events_hybrid_sysfs_show` encoding: the text, then NULs
+    /// up to the length of the remaining `;`-separated string.
+    fn padded(text: &str, total: usize) -> String {
+        let mut out = String::from(text);
+        out.extend(core::iter::repeat_n('\0', total - text.len()));
+        out
+    }
+
+    const GENERIC_ADL: [(&str, &str); 8] = [
+        ("cpu-cycles", "event=0x3c\n"),
+        ("instructions", "event=0xc0\n"),
+        ("cache-references", "event=0x2e,umask=0x4f\n"),
+        ("cache-misses", "event=0x2e,umask=0x41\n"),
+        ("branch-instructions", "event=0xc4\n"),
+        ("branch-misses", "event=0xc5\n"),
+        ("bus-cycles", "event=0x3c,umask=0x01\n"),
+        ("ref-cycles", "event=0x3c,umask=0x01\n"),
+    ];
+
+    /// Alder Lake: `cpu_core` (type 4, CPUs 0-3) and `cpu_atom` (CPUs
+    /// 4-11) with `cpus` and no `cpumask`; intel_arch_formats_attr plus
+    /// adl_hybrid_extra_attr; the generic events and each PMU's share of
+    /// adl_hybrid_events_attrs / adl_hybrid_mem_attrs; caps/pmu_name.
+    fn perf_x86_hybrid_alder_lake_layout() -> TestResult {
+        let devices = layout(i3_1220p(), i3_1220p_topology(12));
+        if children(&devices) != ["cpu_atom", "cpu_core"] {
+            return TestResult::Fail("hybrid part must register exactly cpu_core and cpu_atom");
+        }
+        let atom_type = alloc::format!("{PERF_TYPE_CPU_ATOM}\n");
+        if read(&devices, &["cpu_core"], "type").as_deref() != Some("4\n")
+            || read(&devices, &["cpu_atom"], "type").as_deref() != Some(atom_type.as_str())
+            || read(&devices, &["cpu_core"], "cpus").as_deref() != Some("0-3\n")
+            || read(&devices, &["cpu_atom"], "cpus").as_deref() != Some("4-11\n")
+            || names(&devices, &["cpu_core"]) != ["cpus", "type"]
+            || names(&devices, &["cpu_atom"]) != ["cpus", "type"]
+        {
+            return TestResult::Fail("hybrid PMU type/cpus wrong, or a cpumask is present");
+        }
+        let formats = [
+            ("event", "config:0-7\n"),
+            ("umask", "config:8-15\n"),
+            ("edge", "config:18\n"),
+            ("pc", "config:19\n"),
+            ("inv", "config:23\n"),
+            ("cmask", "config:24-31\n"),
+            ("offcore_rsp", "config1:0-63\n"),
+            ("ldlat", "config1:0-15\n"),
+        ];
+        if !all_match(&devices, &["cpu_core", "format"], &formats)
+            || !all_match(&devices, &["cpu_atom", "format"], &formats)
+            || read(&devices, &["cpu_core", "format"], "frontend").as_deref()
+                != Some("config1:0-23\n")
+            || names(&devices, &["cpu_core", "format"]).len() != formats.len() + 1
+            || names(&devices, &["cpu_atom", "format"]).len() != formats.len()
+        {
+            return TestResult::Fail("hybrid format/ is not intel_arch_formats_attr + adl extras");
+        }
+        let core = [
+            ("slots", "event=0x00,umask=0x4"),
+            ("topdown-retiring", "event=0x00,umask=0x80"),
+            ("topdown-bad-spec", "event=0x00,umask=0x81"),
+            ("topdown-fe-bound", "event=0x00,umask=0x82"),
+            ("topdown-be-bound", "event=0x00,umask=0x83"),
+            ("topdown-heavy-ops", "event=0x00,umask=0x84"),
+            ("topdown-br-mispredict", "event=0x00,umask=0x85"),
+            ("topdown-fetch-lat", "event=0x00,umask=0x86"),
+            ("topdown-mem-bound", "event=0x00,umask=0x87"),
+            ("mem-loads", "event=0xcd,umask=0x1,ldlat=3"),
+            ("mem-stores", "event=0xcd,umask=0x2"),
+            ("mem-loads-aux", "event=0x03,umask=0x82"),
+        ];
+        if !all_match(&devices, &["cpu_core", "events"], &GENERIC_ADL)
+            || !all_match(&devices, &["cpu_core", "events"], &core)
+            || names(&devices, &["cpu_core", "events"]).len() != GENERIC_ADL.len() + core.len()
+        {
+            return TestResult::Fail("cpu_core events/ does not match Linux");
+        }
+        let atom = [
+            ("topdown-retiring", padded("event=0xc2,umask=0x0", 42)),
+            ("topdown-bad-spec", padded("event=0x73,umask=0x0", 42)),
+            ("topdown-fe-bound", padded("event=0x71,umask=0x0", 42)),
+            ("topdown-be-bound", padded("event=0x74,umask=0x0", 42)),
+            ("mem-loads", padded("event=0xd0,umask=0x5,ldlat=3", 57)),
+            ("mem-stores", padded("event=0xd0,umask=0x6", 41)),
+        ];
+        if !all_match(&devices, &["cpu_atom", "events"], &GENERIC_ADL)
+            || !all_match(&devices, &["cpu_atom", "events"], &atom)
+            || names(&devices, &["cpu_atom", "events"]).len() != GENERIC_ADL.len() + atom.len()
+        {
+            return TestResult::Fail("cpu_atom events/ does not match events_hybrid_sysfs_show");
+        }
+        for pmu in ["cpu_core", "cpu_atom"] {
+            if read(&devices, &[pmu, "caps"], "pmu_name").as_deref() != Some("alderlake_hybrid\n")
+                || read(&devices, &[pmu, "caps"], "max_precise").as_deref() != Some("0\n")
+                || names(&devices, &[pmu, "caps"]) != ["max_precise", "pmu_name"]
+            {
+                return TestResult::Fail("hybrid caps/ wrong");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("filesystem/sysfs/perf", perf_x86_hybrid_alder_lake_layout);
+
+    /// With RTM, adl_hybrid_extra_attr_rtm's in_tx/in_tx_cp and
+    /// adl_hybrid_tsx_attrs reach the big core only; `cpus` follows the
+    /// topology at read time.
+    fn perf_x86_hybrid_rtm_and_live_cpus() -> TestResult {
+        let ident = X86PmuIdent {
+            rtm: true,
+            ..i3_1220p()
+        };
+        let devices = Kobject::new_root("devices");
+        let online = Arc::new(AtomicUsize::new(6));
+        let live = online.clone();
+        populate_core_pmus(&devices, &ident, move || {
+            i3_1220p_topology(live.load(Ordering::Relaxed))
+        });
+        if read(&devices, &["cpu_core", "format"], "in_tx").as_deref() != Some("config:32\n")
+            || read(&devices, &["cpu_core", "format"], "in_tx_cp").as_deref() != Some("config:33\n")
+            || read(&devices, &["cpu_atom", "format"], "in_tx").is_some()
+            || read(&devices, &["cpu_core", "events"], "cycles-ct").as_deref()
+                != Some("event=0x3c,in_tx=1,in_tx_cp=1")
+            || read(&devices, &["cpu_core", "events"], "tx-capacity-read").as_deref()
+                != Some("event=0x54,umask=0x80")
+            || read(&devices, &["cpu_atom", "events"], "tx-start").is_some()
+        {
+            return TestResult::Fail("RTM formats/events must appear on cpu_core only");
+        }
+        if read(&devices, &["cpu_atom"], "cpus").as_deref() != Some("4-5\n") {
+            return TestResult::Fail("cpu_atom cpus wrong for six CPUs");
+        }
+        online.store(12, Ordering::Relaxed);
+        if read(&devices, &["cpu_atom"], "cpus").as_deref() != Some("4-11\n") {
+            return TestResult::Fail("cpus is not computed at read time");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("filesystem/sysfs/perf", perf_x86_hybrid_rtm_and_live_cpus);
+
+    /// Non-hybrid: one `cpu` with neither `cpus` nor `cpumask`, the generic
+    /// events, format by AnyThread deprecation, pmu_name from the
+    /// intel_pmu_init model switch or its version fallback.
+    fn perf_x86_non_hybrid_layout() -> TestResult {
+        let plain = topology_from(&[CpuType::Unknown; 4], true);
+        // Skylake (0x5E), perfmon v4: intel_arch3_formats_attr.
+        let skylake = X86PmuIdent {
+            model: 0x5e,
+            leaf_0a: [0x0730_0804, 0, 0x0603],
+            ..i3_1220p()
+        };
+        let devices = layout(skylake, plain);
+        if children(&devices) != ["cpu"]
+            || names(&devices, &["cpu"]) != ["type"]
+            || read(&devices, &["cpu"], "type").as_deref() != Some("4\n")
+            || read(&devices, &["cpu", "format"], "any").as_deref() != Some("config:21\n")
+            || read(&devices, &["cpu", "format"], "pc").as_deref() != Some("config:19\n")
+            || names(&devices, &["cpu", "format"]).len() != 7
+            || read(&devices, &["cpu", "events"], "ref-cycles").as_deref()
+                != Some("event=0x00,umask=0x03\n")
+            || read(&devices, &["cpu", "events"], "stalled-cycles-frontend").is_some()
+            || names(&devices, &["cpu", "events"]).len() != 8
+            || read(&devices, &["cpu", "caps"], "pmu_name").as_deref() != Some("skylake\n")
+        {
+            return TestResult::Fail("Skylake cpu PMU does not match Linux");
+        }
+        // Tiger Lake (0x8C), v5 with AnyThread deprecated: no `any`.
+        let tigerlake = X86PmuIdent {
+            model: 0x8c,
+            leaf_0a: [0x0730_0805, 0, 0x8603],
+            ..i3_1220p()
+        };
+        let devices = layout(tigerlake, plain);
+        if read(&devices, &["cpu", "format"], "any").is_some()
+            || read(&devices, &["cpu", "caps"], "pmu_name").as_deref() != Some("icelake\n")
+        {
+            return TestResult::Fail("AnyThread-deprecated PMU must use intel_arch_formats_attr");
+        }
+        // Unknown v5 model with bus cycles marked unavailable (EBX bit 2):
+        // generic_arch_v5+, and intel_arch_events_quirk hides bus-cycles.
+        let unknown = X86PmuIdent {
+            model: 0xfe,
+            leaf_0a: [0x0730_0805, 1 << 2, 0x8603],
+            ..i3_1220p()
+        };
+        let devices = layout(unknown, plain);
+        if read(&devices, &["cpu", "events"], "bus-cycles").is_some()
+            || read(&devices, &["cpu", "events"], "cpu-cycles").is_none()
+            || read(&devices, &["cpu", "caps"], "pmu_name").as_deref() != Some("generic_arch_v5+\n")
+        {
+            return TestResult::Fail("generic fallback or arch-events quirk wrong");
+        }
+        // Sandy Bridge: the model's stalled-cycles encodings.
+        let sandybridge = X86PmuIdent {
+            model: 0x2a,
+            leaf_0a: [0x0730_0803, 0, 0x0603],
+            ..i3_1220p()
+        };
+        let devices = layout(sandybridge, plain);
+        if read(&devices, &["cpu", "events"], "stalled-cycles-frontend").as_deref()
+            != Some("event=0x0e,umask=0x01,inv,cmask=0x01\n")
+            || read(&devices, &["cpu", "events"], "stalled-cycles-backend").as_deref()
+                != Some("event=0xb1,umask=0x01,inv,cmask=0x01\n")
+        {
+            return TestResult::Fail("Sandy Bridge stalled-cycles aliases wrong");
+        }
+        // CPUID 0x23 umask2 + eq + ACR: umask2_show, `eq`, `acr_mask`.
+        let ext = X86PmuIdent {
+            perfmon_ext: Some(PerfmonExt {
+                ebx: 0b11,
+                acr: true,
+            }),
+            ..tigerlake
+        };
+        let devices = layout(ext, plain);
+        if read(&devices, &["cpu", "format"], "umask").as_deref() != Some("config:8-15,40-47\n")
+            || read(&devices, &["cpu", "format"], "eq").as_deref() != Some("config:36\n")
+            || read(&devices, &["cpu", "format"], "acr_mask").as_deref() != Some("config2:0-63\n")
+        {
+            return TestResult::Fail("evtsel_ext / acr formats wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("filesystem/sysfs/perf", perf_x86_non_hybrid_layout);
+
+    /// No architectural perfmon (a VM hiding leaf 0xA): Linux registers no
+    /// core PMU. A non-Intel CPU keeps NARF's legacy `cpu`, without
+    /// `cpumask`. A second populate reconciles the device set.
+    fn perf_x86_no_pmu_non_intel_and_repopulate() -> TestResult {
+        let plain = topology_from(&[CpuType::Unknown; 4], false);
+        let no_pmu = X86PmuIdent {
+            leaf_0a: [0, 0, 0],
+            ..i3_1220p()
+        };
+        if !layout(no_pmu, plain).child_names().is_empty() {
+            return TestResult::Fail("Intel without arch perfmon must have no core PMU");
+        }
+        let amd = X86PmuIdent {
+            intel: false,
+            family: 0x19,
+            model: 0x50,
+            leaf_0a: [0, 0, 0],
+            ..i3_1220p()
+        };
+        let devices = layout(amd, plain);
+        if children(&devices) != ["cpu"]
+            || names(&devices, &["cpu"]) != ["type"]
+            || read(&devices, &["cpu", "format"], "event").as_deref() != Some("config:0-7\n")
+        {
+            return TestResult::Fail("non-Intel cpu PMU layout changed");
+        }
+        let devices = layout(i3_1220p(), i3_1220p_topology(12));
+        let plain_intel = topology_from(&[CpuType::Unknown; 4], true);
+        populate_core_pmus(&devices, &i3_1220p(), move || plain_intel);
+        if children(&devices) != ["cpu"] {
+            return TestResult::Fail("re-populate must replace cpu_core/cpu_atom with cpu");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/sysfs/perf",
+        perf_x86_no_pmu_non_intel_and_repopulate
+    );
+}
 
 // ── Test 14: THP `enabled` attr renders with [never] active ──────────
 

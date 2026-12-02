@@ -1,0 +1,357 @@
+//! Event scheduling and timekeeping of the perf_event core, as plain data.
+//!
+//! Linux keeps one `perf_event_context` per task and per CPU, schedules the
+//! context's groups into hardware counters when it is switched in
+//! (`perf_event_context_sched_in` -> `ctx_sched_in` -> `merge_sched_in`), and
+//! derives `total_time_enabled` / `total_time_running` from the context time
+//! (`perf_event_time`, `__perf_update_times`), which for a task context only
+//! advances while the task is scheduled in. NARF keeps the same state per
+//! event: which CPU currently has the tracked task's context switched in, the
+//! counter the event owns on each CPU, and the open enabled/running intervals.
+//!
+//! Everything here is pure: no hardware, no locks, no clock reads. The
+//! perf_event core holds a [`SchedState`] under the event's scheduling lock
+//! and passes timestamps in, so the timekeeping, rotation, hybrid filter and
+//! group validation rules are testable without a PMU (QEMU TCG has none).
+
+use narf_lib::percpu::MAX_CPUS;
+
+/// `ctx_task` value of a CPU on which no tracked task is switched in.
+pub(crate) const NO_TASK: u64 = u64::MAX;
+
+/// Per-event times. Linux keeps `total_time_enabled`, `total_time_running`
+/// and one `tstamp`, advancing each by `perf_event_time(event) - tstamp`
+/// when the event is at least INACTIVE (enabled) or ACTIVE (running)
+/// (`__perf_update_times`). An inherited event here is one event whose
+/// children may run concurrently on several CPUs, where Linux keeps one
+/// child event per task and sums their times on read
+/// (`perf_event_read_value` / `perf_read_group` add the child totals), so the
+/// state is an open interval per CPU instead of a single `tstamp`.
+#[derive(Clone, Copy)]
+pub(crate) struct TimeLedger {
+    enabled_total: u64,
+    running_total: u64,
+    /// Start of the open enabled interval on each CPU (0 = closed).
+    enabled_since: [u64; MAX_CPUS],
+    /// Start of the open running interval on each CPU (0 = closed).
+    running_since: [u64; MAX_CPUS],
+}
+
+impl Default for TimeLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TimeLedger {
+    pub(crate) const fn new() -> Self {
+        Self {
+            enabled_total: 0,
+            running_total: 0,
+            enabled_since: [0; MAX_CPUS],
+            running_since: [0; MAX_CPUS],
+        }
+    }
+
+    /// Whether the event is INACTIVE or ACTIVE in a context switched in on
+    /// `cpu`.
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn enabled_on(&self, cpu: usize) -> bool {
+        self.enabled_since[cpu] != 0
+    }
+
+    /// Whether the event is ACTIVE (owns a counter) on `cpu`.
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn running_on(&self, cpu: usize) -> bool {
+        self.running_since[cpu] != 0
+    }
+
+    /// `perf_event_set_state(INACTIVE)` in a context switched in on `cpu`:
+    /// time_enabled advances from `now`.
+    pub(crate) fn start_enabled(&mut self, cpu: usize, now: u64) {
+        if self.enabled_since[cpu] == 0 {
+            self.enabled_since[cpu] = now.max(1);
+        }
+    }
+
+    /// `event_sched_in` (ACTIVE): time_running advances from `now`. Running
+    /// implies enabled.
+    pub(crate) fn start_running(&mut self, cpu: usize, now: u64) {
+        self.start_enabled(cpu, now);
+        if self.running_since[cpu] == 0 {
+            self.running_since[cpu] = now.max(1);
+        }
+    }
+
+    /// `event_sched_out` back to INACTIVE: time_running stops, time_enabled
+    /// keeps advancing.
+    pub(crate) fn stop_running(&mut self, cpu: usize, now: u64) {
+        let since = core::mem::take(&mut self.running_since[cpu]);
+        if since != 0 {
+            self.running_total = self.running_total.saturating_add(now.saturating_sub(since));
+        }
+    }
+
+    /// The context is switched out on `cpu` (its time stops) or the event is
+    /// disabled there (OFF): both intervals close.
+    pub(crate) fn stop_enabled(&mut self, cpu: usize, now: u64) {
+        self.stop_running(cpu, now);
+        let since = core::mem::take(&mut self.enabled_since[cpu]);
+        if since != 0 {
+            self.enabled_total = self.enabled_total.saturating_add(now.saturating_sub(since));
+        }
+    }
+
+    /// `perf_event_disable`: OFF everywhere.
+    pub(crate) fn stop_all(&mut self, now: u64) {
+        for cpu in 0..MAX_CPUS {
+            self.stop_enabled(cpu, now);
+        }
+    }
+
+    /// `__perf_update_times` at `now`: (time_enabled, time_running).
+    /// time_running never exceeds time_enabled.
+    pub(crate) fn read(&self, now: u64) -> (u64, u64) {
+        let open = |since: &[u64; MAX_CPUS]| {
+            since
+                .iter()
+                .filter(|&&start| start != 0)
+                .fold(0u64, |sum, &start| {
+                    sum.saturating_add(now.saturating_sub(start))
+                })
+        };
+        let enabled = self.enabled_total.saturating_add(open(&self.enabled_since));
+        let running = self.running_total.saturating_add(open(&self.running_since));
+        (enabled, running.min(enabled))
+    }
+}
+
+/// A counter an event owns on one CPU (Linux `hw_perf_event`: the counter
+/// index and `prev_count`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Slot<C: Copy> {
+    pub(crate) counter: C,
+    /// The raw value already folded into the event count
+    /// (`hwc->prev_count`). Unused by topdown events, whose values come from
+    /// the slots leader's saved TOPDOWN.SLOTS / PERF_METRICS pair.
+    pub(crate) prev: u64,
+    /// For a topdown metric event, its PERF_METRICS field.
+    pub(crate) metric: Option<u8>,
+}
+
+/// One event's scheduling state, guarded by the event's scheduling lock
+/// (Linux `ctx->lock`).
+pub(crate) struct SchedState<C: Copy> {
+    /// The counter the event owns on each CPU.
+    pub(crate) slots: [Option<Slot<C>>; MAX_CPUS],
+    /// The tracked task whose context is switched in on each CPU
+    /// (`cpuctx->task_ctx`), or [`NO_TASK`]. Task events only.
+    pub(crate) ctx_task: [u64; MAX_CPUS],
+    pub(crate) times: TimeLedger,
+}
+
+impl<C: Copy> Default for SchedState<C> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<C: Copy> SchedState<C> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: [None; MAX_CPUS],
+            ctx_task: [NO_TASK; MAX_CPUS],
+            times: TimeLedger::new(),
+        }
+    }
+
+    /// `perf_event_context_sched_in` for a task event: `task`'s context is
+    /// switched in on `cpu`. An enabled event becomes INACTIVE there; the
+    /// caller then tries to make it ACTIVE (`ctx_sched_in`).
+    pub(crate) fn task_ctx_in(&mut self, cpu: usize, task: u64, now: u64, enabled: bool) {
+        self.ctx_task[cpu] = task;
+        if enabled {
+            self.times.start_enabled(cpu, now);
+        }
+    }
+
+    /// `perf_event_context_sched_out`: `task`'s context leaves `cpu`. Both
+    /// intervals close; the counter (if any) is returned for the caller to
+    /// fold and release (`event_sched_out`).
+    pub(crate) fn task_ctx_out(&mut self, cpu: usize, task: u64, now: u64) -> Option<Slot<C>> {
+        if self.ctx_task[cpu] == task {
+            self.ctx_task[cpu] = NO_TASK;
+        }
+        self.times.stop_enabled(cpu, now);
+        self.slots[cpu].take()
+    }
+
+    /// Whether a tracked task's context is switched in on `cpu`.
+    pub(crate) fn ctx_in(&self, cpu: usize) -> bool {
+        self.ctx_task[cpu] != NO_TASK
+    }
+
+    /// Install the counter won by `event_sched_in` on `cpu` (ACTIVE).
+    pub(crate) fn install(&mut self, cpu: usize, slot: Slot<C>, now: u64) {
+        self.slots[cpu] = Some(slot);
+        self.times.start_running(cpu, now);
+    }
+
+    /// `event_sched_out` on `cpu` without leaving the context (rotation):
+    /// back to INACTIVE, the counter returned for folding and release.
+    pub(crate) fn uninstall(&mut self, cpu: usize, now: u64) -> Option<Slot<C>> {
+        self.times.stop_running(cpu, now);
+        self.slots[cpu].take()
+    }
+
+    /// CPUs on which the event owns a counter.
+    pub(crate) fn active_cpus(&self) -> u64 {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.is_some())
+            .fold(0, |mask, (cpu, _)| mask | (1u64 << cpu))
+    }
+
+    /// CPUs on which a tracked task's context is switched in.
+    pub(crate) fn ctx_cpus(&self) -> u64 {
+        self.ctx_task
+            .iter()
+            .enumerate()
+            .filter(|&(_, &task)| task != NO_TASK)
+            .fold(0, |mask, (cpu, _)| mask | (1u64 << cpu))
+    }
+}
+
+/// Linux `event_filter_match` for a core-PMU event: the event's own CPU
+/// (`event->cpu == -1 || event->cpu == smp_processor_id()`) and its PMU's
+/// CPUs (`pmu_filter_match` -> `intel_pmu_filter`, `supported_cpus`). An
+/// event that fails it stays INACTIVE on `cpu`: time_enabled advances while
+/// its context is in, time_running does not.
+pub(crate) fn event_filter_match(target_cpu: i32, pmu_cpus: u64, cpu: usize) -> bool {
+    (target_cpu < 0 || target_cpu as usize == cpu) && cpu < 64 && pmu_cpus & (1u64 << cpu) != 0
+}
+
+/// Linux `merge_sched_in` over a context's flexible groups, walked in the
+/// context's (rotated) order: a group is tried only while `can_add_hw`
+/// holds; the first group that cannot be scheduled clears it, so every later
+/// group waits for the next rotation, and marks the context
+/// `rotate_necessary` (which arms `perf_mux_hrtimer_restart`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FlexibleSchedIn {
+    can_add_hw: bool,
+    pub(crate) rotate_necessary: bool,
+}
+
+impl Default for FlexibleSchedIn {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FlexibleSchedIn {
+    pub(crate) const fn new() -> Self {
+        Self {
+            can_add_hw: true,
+            rotate_necessary: false,
+        }
+    }
+
+    /// Visit one enabled group that passed `event_filter_match` and is not
+    /// already ACTIVE. `group_sched_in` is called only while counters may
+    /// still be added; returns whether the group is now ACTIVE.
+    pub(crate) fn visit(&mut self, group_sched_in: impl FnOnce() -> bool) -> bool {
+        if self.can_add_hw && group_sched_in() {
+            return true;
+        }
+        self.can_add_hw = false;
+        self.rotate_necessary = true;
+        false
+    }
+}
+
+/// Which ordinal a two-pass circular walk visits: pass 0 covers
+/// `[start, len)`, pass 1 `[0, start)`. This is the flexible-group order
+/// after `rotate_ctx` moved the first `start` groups to the tail, walked
+/// without allocating in IRQ context.
+pub(crate) fn rotated_pass_selects(pass: usize, ordinal: usize, start: usize) -> bool {
+    if pass == 0 {
+        ordinal >= start
+    } else {
+        ordinal < start
+    }
+}
+
+/// The rotation cursor after one `perf_rotate_context` (`rotate_ctx` moves
+/// the first group to the tail).
+pub(crate) fn rotate_cursor(cursor: usize) -> usize {
+    cursor.wrapping_add(1)
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86::*;
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use crate::errno::{EINVAL, ENOENT, EOPNOTSUPP};
+    use narf_arch::x86_64::pmu_hybrid::{CorePmu, CounterClass, ResolveError, Topology};
+
+    /// `-ENOENT`/`-EINVAL`/`-EOPNOTSUPP` as perf_event_open reports a
+    /// resolution failure (`perf_init_event`, `x86_pmu_event_init`,
+    /// `intel_pmu_hw_config`, `set_ext_hw_attr`).
+    pub(crate) fn resolve_errno(error: ResolveError) -> i64 {
+        match error {
+            ResolveError::NoEnt => ENOENT,
+            ResolveError::Inval => EINVAL,
+            ResolveError::OpNotSupp => EOPNOTSUPP,
+        }
+    }
+
+    /// Linux `x86_pmu_event_init`: on a hybrid part an event bound to a CPU
+    /// must name a CPU of its PMU (`hybrid_pmu->supported_cpus`), otherwise
+    /// `-ENOENT` (perf then tries the next PMU).
+    pub(crate) fn check_event_cpu(topo: &Topology, pmu: CorePmu, cpu: i32) -> Result<(), i64> {
+        if cpu >= 0 && topo.hybrid && !topo.counts_on(pmu, cpu as usize) {
+            return Err(ENOENT);
+        }
+        Ok(())
+    }
+
+    /// The hardware PMU a group's events are counted on: the first core-PMU
+    /// event's (Linux moves a pure software group onto the first hardware
+    /// sibling's context, `move_group`).
+    pub(crate) fn group_pmu(events: impl IntoIterator<Item = Option<CorePmu>>) -> Option<CorePmu> {
+        events.into_iter().flatten().next()
+    }
+
+    /// Linux perf_event_open "Don't allow group of multiple hw events from
+    /// different pmus" and `validate_group` "Reject events from different
+    /// hybrid PMUs": `-EINVAL`. Software events join any group.
+    pub(crate) fn check_group_pmu(group: Option<CorePmu>, new: Option<CorePmu>) -> Result<(), i64> {
+        match (group, new) {
+            (Some(group), Some(new)) if group != new => Err(EINVAL),
+            _ => Ok(()),
+        }
+    }
+
+    /// Linux `intel_pmu_hw_config` topdown rules for a new event of `class`:
+    /// a metric event may not sample and needs a group leader that is a
+    /// non-sampling slots event; every violation is `-EINVAL`.
+    /// `leader` is `None` when the new event is its own group leader.
+    pub(crate) fn check_topdown(
+        class: CounterClass,
+        sampling: bool,
+        leader: Option<(Option<CounterClass>, bool)>,
+    ) -> Result<(), i64> {
+        if !matches!(class, CounterClass::Metric(_)) {
+            return Ok(());
+        }
+        if sampling {
+            return Err(EINVAL);
+        }
+        match leader {
+            Some((Some(CounterClass::Slots), false)) => Ok(()),
+            _ => Err(EINVAL),
+        }
+    }
+}

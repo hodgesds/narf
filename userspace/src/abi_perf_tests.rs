@@ -7,6 +7,10 @@
 #[cfg(feature = "kernel-test")]
 mod software_clock_tests;
 
+#[path = "abi_perf_sched_tests.rs"]
+#[cfg(feature = "kernel-test")]
+mod sched_tests;
+
 use crate::abi_test_support::*;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_BPF_EVENT, PERF_ATTR_FLAG_EXCLUDE_KERNEL,
