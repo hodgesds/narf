@@ -7179,22 +7179,35 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 /// per-endpoint state is left in DRAM; resume re-asserts R/S.
 /// On real silicon a fuller path would also disable interrupts
 /// and snapshot Operational registers.
+///
+/// Each controller is its own PCI device in Linux, and `dpm_suspend`
+/// takes them last-probed first and stops at the first failure.
+/// `xhci_suspend` clears Run/Stop and, when HCHalted does not follow,
+/// returns `-ETIMEDOUT` with Run/Stop left cleared (`handshake_error`
+/// undoes nothing); `dpm_resume` then resumes the controllers that did
+/// suspend and skips the failed one (`power.is_suspended`). One
+/// registration covers every controller here, so this handler does the
+/// same: it halts in reverse probe order, stops at the controller that
+/// does not halt, leaves that one halted as Linux does, and runs the
+/// ones it already halted again, in probe order, before failing.
 fn xhci_suspend_handler() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     // The controller may not be probed (e.g. no xHCI on the box).
     if !is_probed() {
         return Ok(());
     }
-    // Halt: clear USBCMD.R/S on every bound controller.
-    // Halt every controller even if one fails.
-    let halted = controllers().iter().fold(true, |ok, c| {
+    let controllers = controllers();
+    for (i, c) in controllers.iter().enumerate().rev() {
         // SAFETY: BAR mapped, exclusive owner.
-        (unsafe { c.halt_for_suspend() }) && ok
-    });
-    if halted {
-        Ok(())
-    } else {
-        Err(narf_power::device_pm::DeviceSuspendError::DriverError)
+        if !unsafe { c.halt_for_suspend() } {
+            for halted in &controllers[i + 1..] {
+                // SAFETY: same.
+                let _ = unsafe { halted.run_for_resume() };
+                halted.kick_supervisor();
+            }
+            return Err(narf_power::device_pm::DeviceSuspendError::DriverError);
+        }
     }
+    Ok(())
 }
 
 /// xHCI resume handler — re-asserts USBCMD.R/S so the controller
