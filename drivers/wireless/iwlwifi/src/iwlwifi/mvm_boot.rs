@@ -345,6 +345,9 @@ pub(in crate::iwlwifi) use power::TxPowerSource;
 #[path = "mvm_ibss.rs"]
 mod ibss;
 #[cfg(feature = "builtin")]
+#[path = "mvm_tdls.rs"]
+mod tdls_station;
+#[cfg(feature = "builtin")]
 #[path = "mvm_monitor.rs"]
 pub(super) mod monitor;
 

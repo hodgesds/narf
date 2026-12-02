@@ -33,7 +33,7 @@ fn smoke_iwl_tdls_station_config_layout() -> TestResult {
     if word(&protect, 0) != 0
         || word(&protect, 4) != 1
         || word(&protect, 8) != 0
-        || word(&protect, 12) != 600
+        || word(&protect, 12) != 585
     {
         return TestResult::Fail("discovery session protection");
     }

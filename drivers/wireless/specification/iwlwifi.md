@@ -7091,9 +7091,9 @@ sessions with a peer, TDLS channel switch (`NL80211_FEATURE_TDLS_CHANNEL_SWITCH`
 unadvertised), buffer STA / peer PSM, U-APSD toward a peer, TDLS beside MLO
 links or on a P2P client, a teardown re-sent through the AP after a missing
 ACK, discovery responses to non-peers (dropped, as mvm/mld have no queue
-for them), waiting for the session-protection start notification,
-Gen2/API77 (not advertised: the API77 owner has no TDLS station,
-queue or TDLS_CONFIG_CMD path yet) and `iwlwifi.ko`. Tests (unexecuted):
+for them), waiting for the session-protection start notification, and `iwlwifi.ko`.
+Gen2/API77 is §3.152. The discovery protection duration is
+`MSEC_TO_TU(2 * dtim_period * beacon_int)`, as both op-modes convert it. Tests (unexecuted):
 `wireless/tdls` (frame layouts, peer state machine, IE split / operating
 class, SET_STATION contract), `drivers/wireless/iwlwifi/tdls` (STA_CONFIG and
 session protection, admission/action order, direct data path).
@@ -7636,30 +7636,44 @@ peers), scanning while in ADHOC mode, rejoin after resume, and `iwlwifi.ko`.
 Tests (unexecuted): `drivers/wireless/iwlwifi/ibss`
 `smoke_iwl_mvm_ibss_station_layouts`, `smoke_iwl_mvm_ibss_power_role`.
 
-### 3.173 iwlwifi.ko roaming (B29, part; Gen3)
+### 3.152 Gen2 (API77) TDLS (B3; AX200/AX201 station, implementation, validation pending)
 
-**Linux.** cfg80211 `cfg80211_connect` on a connected station with another
-BSS of the ESS makes mac80211 reassociate: the Reassociation Request names
-the current AP (`ieee80211_mgd_assoc` with `prev_bssid`), and the driver
-moves its station, keys and queues.
+Linux: mvm/mac80211.c (`iwl_mvm_mac_sta_state_common` for `sta->tdls`:
+`IWL_TDLS_STA_COUNT`, P2P refusal, `iwl_mvm_recalc_tdls_state`), mvm/sta.c
+(`iwl_mvm_add_sta` with `IWL_STA_TDLS_LINK`, `iwl_mvm_sta_send_to_fw`,
+`iwl_mvm_send_sta_key`, `iwl_mvm_rm_sta`), mvm/tdls.c (`iwl_mvm_tdls_config`,
+`iwl_mvm_mac_mgd_protect_tdls_discover`), mvm/power.c
+(`iwl_mvm_power_set_pm`: no PM with a TDLS station); mac80211 as §3.118.
 
-**Module.** The Gen3 radio (`module/netdev.rs`) registers `ext::ROAM`, and
-`ROAM` events run `Device::roam`'s steps. A refusal before anything
-changes keeps the link: an External credential (as built in), a target that
-is not in the last scan, or no authorized association. Otherwise the radio
-drops the carrier, leaves the current AP (`Connection::disconnect`),
-installs a policy transaction, and runs
-`Connection::associate_links_in_domain` with `roam_from` (the current AP),
-followed by the station policy fence and carrier. The outcome is
-`CONNECT_RESULT`. If a failure comes after the old AP was left, the radio
-stops the transport and reports `DISCONNECTED`, as built in, where the roam
-failure loses the station. The user TX power and power save are applied to
-the new link as on a connect.
+The AX200/AX201 netdev advertises TDLS (§3.118's nl80211 surface) with
+`IWL_UCODE_TLV_CAPA_TDLS_SUPPORT` and the exact ADD_STA v12, REMOVE_STA v2,
+SCD_QUEUE_CONFIG v3, TXPATH_FLUSH v2, TLC v3/v4 and ADD_STA_KEY v2/v3
+commands, under Linux power (§3.11). The shared `tdls::Control` answers
+requests; the Maintain work applies the actions in the data owner
+(`mvm_tdls.rs`), each command under the station's applied link power: a
+peer is ADD_STA `IWL_STA_TDLS_LINK` (ids 1..4, legacy SISO 20 MHz mask, WMM:
+`STA_MODIFY_UAPSD_ACS` with SP 128) with four TVQM AC queues; authorization
+re-sends ADD_STA with the AID and a TLC of the peer's legacy rates; the TPK
+is ADD_STA_KEY for the peer's station id (CCMP, or GCMP with the new RX API)
+at key offset 8 + n; removal flushes, removes the key, queues and REMOVE_STA.
+With `IWL_UCODE_TLV_CAPA_TDLS_CHANNEL_SWITCH`, TDLS_CONFIG_CMD (VER_1, 100
+octets: `IWL_MVM_TDLS_FW_TID` 4, SSN 0, `is_initiator`) follows each peer
+add/remove. A discovery request first sends SESSION_PROTECTION_CMD (with
+`IWL_UCODE_TLV_CAPA_SESSION_PROT_CMD`; its notifications are consumed).
+Data to an enabled peer goes direct on its AC queue (DA SA BSSID, QoS on a
+WMM association, protected once keyed), never in an AP-path BA/A-MSDU
+batch; no-DS data from an authorized peer is delivered with the per-TID,
+per-RX-queue PN check. A peer present turns PM and automatic SMPS off.
+Disassociation removes every peer before the AP station.
 
-**Not covered.** Gen2: the built-in AX200/AX201 owner does not roam
-either, so `supports_roam` stays false. MLO roaming (B27). Tests
-(unexecuted): `wireless/module-host`
-`smoke_module_host_roam_follows_ext_flags`.
+Not covered: as §3.118 (HT/VHT links, BA, channel switch, buffer STA, peer
+PSM/U-APSD, teardown via the AP), discovery protection without session
+protection (mvm's time event), the AC of AP-path TDLS frames (they take the
+data path's TID), the signed qualification (no TDLS emission program, so
+TDLS stays unadvertised with `signed-tx-qualification`), and `iwlwifi.ko`.
+Tests (unexecuted): `drivers/wireless/iwlwifi/tdls`
+`smoke_iwl_mvm_tdls_station_layout`, `smoke_iwl_mvm_tdls_key_and_config_layout`,
+`smoke_iwl_mvm_tdls_rate_bitmap`.
 
 ### 3.162 EMLSR exit and retry on BT activity (B27/B20, Sc/Bz MLD; implementation, validation pending)
 
@@ -7688,6 +7702,31 @@ STATISTICS_OPER_NOTIF are consumed), low latency
 (§3.93 keeps MLO out), the channel-load rescan
 (`iwl_mld_emlsr_check_chan_load`) and RFI. Test (unexecuted):
 `smoke_iwl_mld_emlsr_bt_exit_and_retry` (`drivers/wireless/iwlwifi/mlo`).
+
+### 3.173 iwlwifi.ko roaming (B29, part; Gen3)
+
+**Linux.** cfg80211 `cfg80211_connect` on a connected station with another
+BSS of the ESS makes mac80211 reassociate: the Reassociation Request names
+the current AP (`ieee80211_mgd_assoc` with `prev_bssid`), and the driver
+moves its station, keys and queues.
+
+**Module.** The Gen3 radio (`module/netdev.rs`) registers `ext::ROAM`, and
+`ROAM` events run `Device::roam`'s steps. A refusal before anything
+changes keeps the link: an External credential (as built in), a target that
+is not in the last scan, or no authorized association. Otherwise the radio
+drops the carrier, leaves the current AP (`Connection::disconnect`),
+installs a policy transaction, and runs
+`Connection::associate_links_in_domain` with `roam_from` (the current AP),
+followed by the station policy fence and carrier. The outcome is
+`CONNECT_RESULT`. If a failure comes after the old AP was left, the radio
+stops the transport and reports `DISCONNECTED`, as built in, where the roam
+failure loses the station. The user TX power and power save are applied to
+the new link as on a connect.
+
+**Not covered.** Gen2: the built-in AX200/AX201 owner does not roam
+either, so `supports_roam` stays false. MLO roaming (B27). Tests
+(unexecuted): `wireless/module-host`
+`smoke_module_host_roam_follows_ext_flags`.
 
 ### 3.174 iwlwifi.ko hardware RF-kill report (B29, part)
 

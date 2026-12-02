@@ -107,6 +107,16 @@ impl Control {
         !self.inner.lock().actions.is_empty()
     }
 
+    /// `sta->sta.tdls_initiator`: the peer initiated the setup (the
+    /// `is_initiator` of mvm's TDLS_CONFIG_CMD station info).
+    pub fn peer_initiator(&self, mac: [u8; 6]) -> bool {
+        self.inner
+            .lock()
+            .peers
+            .get(mac)
+            .is_some_and(|peer| peer.peer_initiator)
+    }
+
     pub fn take(&self, limit: usize) -> Vec<Action> {
         let mut inner = self.inner.lock();
         let count = inner.actions.len().min(limit);
@@ -523,18 +533,17 @@ pub(in crate::iwlwifi) fn station_config(
 }
 
 /// SESSION_PROTECTION_CMD (MAC_CONF_GROUP 0x5) for the station's link/MAC
-/// 0 with `SESSION_PROTECT_CONF_ASSOC`: `2 * dtim_period * beacon_int` TU
-/// so the direct TDLS discovery response can be heard
-/// (`iwl_mld_mac80211_mgd_protect_tdls_discover`,
-/// `iwl_mvm_mac_mgd_protect_tdls_discover`).
+/// 0 with `SESSION_PROTECT_CONF_ASSOC` so the direct TDLS discovery response
+/// can be heard (`iwl_mld_mac80211_mgd_protect_tdls_discover`,
+/// `iwl_mvm_mac_mgd_protect_tdls_discover`). Both pass
+/// `2 * dtim_period * beacon_int` as the duration that
+/// `iwl_mld_schedule_session_protection` /
+/// `iwl_mvm_schedule_session_protection` convert with `MSEC_TO_TU`.
 pub(in crate::iwlwifi) fn discovery_protection(dtim: u8, beacon_int: u16) -> [u8; 24] {
     let mut body = [0; 24];
     put32(&mut body, 4, 1);
-    put32(
-        &mut body,
-        12,
-        2 * u32::from(dtim.max(1)) * u32::from(beacon_int),
-    );
+    let duration = 2 * u32::from(dtim.max(1)) * u32::from(beacon_int);
+    put32(&mut body, 12, duration * 1000 / 1024);
     body
 }
 

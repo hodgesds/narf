@@ -158,7 +158,18 @@ impl Owner {
     /// 802.1X port (`WLAN_STA_AUTHORIZED`) into mac80211's
     /// `ieee80211_recalc_ps_vif` / BSS_CHANGED_CQM inputs.
     pub(in crate::iwlwifi) fn station_set_power(&mut self, enabled: bool, cqm: Option<(i32, u32)>) {
+        // mvm/power.c iwl_mvm_power_set_pm: no PM while a TDLS station
+        // exists; mac80211 resolves automatic SMPS to off.
+        #[cfg(feature = "builtin")]
+        let tdls = self.station_tdls_present();
         if let Some((ps, port)) = self.power_save_owner() {
+            #[cfg(feature = "builtin")]
+            {
+                ps.station.set_tdls(tdls);
+                if let Some(smps) = ps.smps.as_mut() {
+                    smps.set_tdls(tdls);
+                }
+            }
             ps.station.set_user_ps(enabled);
             ps.station.set_authorized(port);
             ps.station.set_cqm(cqm);

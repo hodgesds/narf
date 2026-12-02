@@ -68,6 +68,9 @@ pub(super) struct Prepared {
     pub(super) csa: Option<alloc::boxed::Box<super::csa_station::Switch>>,
     /// The AP station's statistics (mvm_stats.rs).
     pub(super) stats: Option<alloc::boxed::Box<super::super::station_stats::Counters>>,
+    /// The association's TDLS peers (mvm_tdls.rs).
+    #[cfg(feature = "builtin")]
+    pub(super) tdls: Option<alloc::boxed::Box<super::tdls_station::Peers>>,
 }
 
 /// 802.1D user priority of an Ethernet frame, as Linux
@@ -139,7 +142,7 @@ fn edca(local: [u8; 6], use_11b: bool) -> [u8; 208] {
     bytes
 }
 
-fn tlc(version: u8, rates: u16, chains: u8) -> Result<Vec<u8>, &'static str> {
+pub(super) fn tlc(version: u8, rates: u16, chains: u8) -> Result<Vec<u8>, &'static str> {
     // rs-fw.c converts v4 to v3 and omits the final max_tx_op dword
     // belowv3. Legacy20 has no HT/SGI/A-MSDU, so all remaining fields0.
     let length = match version {
@@ -360,6 +363,8 @@ impl Owner {
                 association.channel,
                 narf_time::wall::monotonic_ns() / 1_000_000,
             ),
+            #[cfg(feature = "builtin")]
+            tdls: None,
         });
         self.phase = Phase::PreparingData;
         let result = self.prepare_data_inner(&edca, &payload, &mut policy).await;
@@ -595,6 +600,15 @@ impl Owner {
             }
             status.protected
         };
+        // tx.c ieee80211_lookup_ra_sta: a TDLS peer's frame goes direct.
+        #[cfg(feature = "builtin")]
+        if crate::future_heap::build(|| {
+            self.tdls_transmit(ethernet, status.bssid, assist, &mut policy)
+        })
+        .await?
+        {
+            return Ok(());
+        }
         let qos = self.power.phy.negotiated.is_some();
         let tid = self.data_tid(ethernet);
         let data = self
@@ -818,6 +832,8 @@ impl Owner {
         // the notification queue or get mistaken for an Ethernet frame.
         self.power_save_notifications();
         self.channel_switch_notifications()?;
+        #[cfg(feature = "builtin")]
+        self.tdls_notifications();
         for _ in 0..32 {
             let Some(index) = self
                 .hardware
@@ -888,6 +904,18 @@ impl Owner {
             }
             if self.receive_ba_bar(&mpdu, local, status.bssid, status.channel) {
                 continue;
+            }
+            // rx.c: no-DS data of a TDLS peer of this BSS.
+            #[cfg(feature = "builtin")]
+            if mpdu.channel == status.channel {
+                if let Some(received) = self.tdls_receive(&mpdu, local, status.bssid, receive_queue)
+                {
+                    self.clear_data_queue(receive_queue, true);
+                    match received {
+                        Some(ethernet) => return Ok(Some(LegacyReceive::Ethernet(ethernet))),
+                        None => continue,
+                    }
+                }
             }
             if mpdu.channel != status.channel || f.len() < 24 || f[10..16] != status.bssid {
                 self.clear_data_queue(receive_queue, true);
@@ -1170,6 +1198,8 @@ impl Owner {
         self.power.phy.actions.clear();
         self.phase = Phase::ClosingData;
         let result = async {
+            #[cfg(feature = "builtin")]
+            self.remove_tdls_peers().await?;
             self.retire_ba(None::<&mut fn() -> Result<RegulatoryDomain, &'static str>>)
                 .await?;
             let reply = self

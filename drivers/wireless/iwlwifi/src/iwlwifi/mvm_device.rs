@@ -287,6 +287,10 @@ pub(super) struct Device {
     wowlan_wakeup: IrqSafeSpinLock<Option<super::mvm_d3::WakeReport>>,
     /// The FTM initiator (mvm_ftm_device.rs).
     ftm: Box<ftm::Ftm>,
+    /// TDLS admission and the actions the worker applies (tdls.rs,
+    /// mvm_tdls.rs).
+    tdls: Box<super::tdls::Control>,
+    tdls_capable: bool,
     stopping: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     up: AtomicBool,
@@ -481,6 +485,8 @@ impl Device {
             );
         let monitor = Self::monitor_host(&owner);
         let ibss = Self::ibss_host(&owner);
+        // The signed qualification (§3.11) has no TDLS emission program.
+        let tdls_capable = owner.station_tdls_capable() && !environment.signed_power;
         let ftm = ftm::Ftm::boxed(&owner, environment.signed_power);
         let stopping = Arc::new(AtomicBool::new(false));
         owner.bind_station_stop(stopping.clone());
@@ -544,6 +550,8 @@ impl Device {
             cqm: IrqSafeSpinLock::new(None),
             wowlan_wakeup: IrqSafeSpinLock::new(None),
             ftm,
+            tdls: Box::new(super::tdls::Control::new()),
+            tdls_capable,
             stopping,
             generation: Arc::new(AtomicU64::new(0)),
             up: AtomicBool::new(false),
@@ -1239,6 +1247,14 @@ impl Device {
                         }
                     }
                 }
+                // mac80211's TDLS driver callbacks, in order (mvm_tdls.rs).
+                if self.tdls.pending() {
+                    let actions = self.tdls.take(16);
+                    crate::future_heap::build(|| {
+                        owner.station_tdls(actions, &self.tdls, || (self.environment.policy)())
+                    })
+                    .await?;
+                }
                 Ok(Outcome::Done)
             }
             Operation::Transmit => {
@@ -1257,6 +1273,7 @@ impl Device {
                 let amsdu = owner.station_can_amsdu_batch(tid);
                 if ((owner.station_can_pipeline() && tid == 0) || amsdu)
                     && owner.station_batch_allowed(frame.payload())
+                    && !owner.station_tdls_routed(frame.payload())
                 {
                     let mut packets = alloc::vec![prepare(&frame)?];
                     if let Some(tx) = transmit.as_mut() {
@@ -1269,7 +1286,9 @@ impl Device {
                             if !self.admitted_tx(next.payload(), next.tx_meta()) {
                                 continue;
                             }
-                            if owner.data_tid(next.payload()) != tid {
+                            if owner.data_tid(next.payload()) != tid
+                                || owner.station_tdls_routed(next.payload())
+                            {
                                 // Keep order within this TID: it is the next
                                 // single send.
                                 *pending = Some(next);
@@ -1457,6 +1476,24 @@ impl Device {
             // BT coex sees the station link, or its absence (mvm_ps.rs).
             owner.station_coex();
             self.ftm_poll(owner)?;
+            // The TDLS view of the association and the setup timeout (tdls.rs).
+            let tdls_bssid = owner.station_tdls_bssid().filter(|_| self.tdls_capable);
+            self.tdls.sync(tdls_bssid, || {
+                owner
+                    .station_tdls_local()
+                    .unwrap_or_else(|| narf_wireless::tdls::Local {
+                        own: self.mac,
+                        bssid: [0; 6],
+                        frequency_mhz: 0,
+                        rates: Vec::new(),
+                        channels: Vec::new(),
+                        oper_class: None,
+                        wmm: true,
+                        edca: super::tdls::edca(None),
+                    })
+            });
+            self.tdls
+                .expire(narf_time::wall::monotonic_ns() / 1_000_000);
             if owner.phase() != Phase::DataPrepared {
                 owner.station_poll_idle()?;
                 return Ok((Vec::new(), false, false, Vec::new()));
@@ -1578,7 +1615,7 @@ impl Device {
                     .into_iter()
                     .map(|(frame, _)| (frame, authority.clone()))
                     .collect(),
-                false,
+                self.tdls.pending(),
                 send,
                 control,
             ))
@@ -1890,6 +1927,25 @@ impl WirelessNetIface for Device {
     }
     fn supports_ibss(&self) -> bool {
         self.ibss.capable
+    }
+    fn supports_tdls(&self) -> bool {
+        self.tdls_capable
+    }
+    /// mac80211 tdls.c / cfg.c through tdls.rs; the worker applies the
+    /// firmware side (mvm_tdls.rs).
+    fn tdls(&self, request: narf_wireless::tdls::Request) -> Result<(), i32> {
+        use narf_wireless::rsn::{CIPHER_CCMP_128, CIPHER_GCMP_128, CIPHER_GCMP_256};
+        super::tdls::admit(self.tdls_capable, self.current_iftype(), &request)?;
+        let ciphers: &[u8] = if self.aead_ciphers {
+            &[CIPHER_CCMP_128, CIPHER_GCMP_128, CIPHER_GCMP_256]
+        } else {
+            &[CIPHER_CCMP_128]
+        };
+        self.tdls.request(
+            request,
+            narf_time::wall::monotonic_ns() / 1_000_000,
+            ciphers,
+        )
     }
     async fn join_ibss(
         &self,
