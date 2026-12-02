@@ -247,3 +247,161 @@ kernel_test_in!(
     "wireless/monitor",
     smoke_monitor_rx_status_he_vht_fill_and_tlv_tail
 );
+
+fn injected(radiotap: &[u8], mpdu: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut frame = radiotap.to_vec();
+    frame.extend_from_slice(mpdu);
+    frame
+}
+
+/// ieee80211_parse_tx_radiotap over FLAGS/RATE/TX_FLAGS/DATA_RETRIES, the
+/// FCS trim and ieee80211_monitor_start_xmit's extent checks.
+fn smoke_monitor_parse_tx_legacy_flags() -> TestResult {
+    let mut beacon = vec![0u8; 28];
+    beacon[0] = 0x80;
+    let plain = injected(&[0, 0, 8, 0, 0, 0, 0, 0], &beacon[..24]);
+    let Ok(base) = parse_tx(&plain, 20) else {
+        return TestResult::Fail("minimal radiotap injection refused");
+    };
+    if base.header_len != 8
+        || base.end != 32
+        || base.mac_header_len != 24
+        || !base.dont_encrypt
+        || !base.dont_fragment
+        || base.no_ack
+        || base.rate.is_some()
+    {
+        return TestResult::Fail("minimal injection defaults differ from mac80211");
+    }
+    // FLAGS@8 (FCS|WEP|FRAG), RATE@9 (6Mbps), TX_FLAGS@10 (NOACK|NOSEQNO),
+    // DATA_RETRIES@12.
+    let present: u32 = (1 << 1) | (1 << 2) | (1 << 15) | (1 << 17);
+    let mut header = vec![0, 0, 13, 0];
+    header.extend_from_slice(&present.to_le_bytes());
+    header.extend_from_slice(&[0x1c, 12, 0x18, 0, 3]);
+    let frame = injected(&header, &beacon);
+    let Ok(parsed) = parse_tx(&frame, 20) else {
+        return TestResult::Fail("legacy injection refused");
+    };
+    if parsed.header_len != 13
+        || parsed.end != frame.len() - 4
+        || parsed.mpdu(&frame) != &beacon[..24]
+        || parsed.dont_encrypt
+        || parsed.dont_fragment
+        || !parsed.no_ack
+        || !parsed.no_seqno
+        || parsed.dont_reorder
+        || parsed.rate
+            != Some(TxRate {
+                kind: TxRateKind::Legacy(12),
+                short_gi: false,
+                width_mhz: 20,
+                count: 4,
+            })
+    {
+        return TestResult::Fail("legacy radiotap fields differ from mac80211");
+    }
+    // Too short for the claimed radiotap/802.11 extents.
+    if parse_tx(&[0, 0, 20, 0, 0, 0, 0, 0, 0x80, 0], 20).is_ok()
+        || parse_tx(&[1, 0, 8, 0, 0, 0, 0, 0, 0x80, 0], 20).is_ok()
+        || parse_tx(&injected(&[0, 0, 8, 0, 0, 0, 0, 0], &beacon[..20]), 20).is_ok()
+        || parse_tx(&injected(&[0, 0, 8, 0, 4, 0, 0, 0], &beacon[..24]), 20).is_ok()
+    {
+        return TestResult::Fail("truncated injection admitted");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("wireless/monitor", smoke_monitor_parse_tx_legacy_flags);
+
+/// MCS and VHT injected rates, antenna reset and ieee80211_rate_bw_usable.
+fn smoke_monitor_parse_tx_ht_vht() -> TestResult {
+    let mut data = vec![0u8; 26];
+    data[0] = 0x88;
+    // MCS@8: known BW|MCS|GI|FEC|STBC, flags BW40|SGI|LDPC|STBC1, MCS 15.
+    let mut header = vec![0, 0, 11, 0];
+    header.extend_from_slice(&(1u32 << 19).to_le_bytes());
+    header.extend_from_slice(&[0x37, 0x01 | 0x04 | 0x10 | 0x20, 15]);
+    let frame = injected(&header, &data);
+    let Ok(ht) = parse_tx(&frame, 40) else {
+        return TestResult::Fail("HT40 injection refused on a 40MHz chandef");
+    };
+    if ht.mac_header_len != 26
+        || !ht.ldpc
+        || ht.stbc != 1
+        || ht.antennas != 0
+        || ht.rate
+            != Some(TxRate {
+                kind: TxRateKind::Ht(15),
+                short_gi: true,
+                width_mhz: 40,
+                count: 1,
+            })
+    {
+        return TestResult::Fail("MCS radiotap differs from mac80211");
+    }
+    if parse_tx(&frame, 20).is_ok() {
+        return TestResult::Fail("40MHz rate admitted on a 20MHz chandef");
+    }
+    // VHT@8 (align 2, 12 octets): known GI|BW, SGI, 80MHz, MCS9 NSS2.
+    let mut header = vec![0, 0, 20, 0];
+    header.extend_from_slice(&(1u32 << 21).to_le_bytes());
+    header.extend_from_slice(&[0x44, 0, 0x04, 4, (9 << 4) | 2, 0, 0, 0, 0, 0, 0, 0]);
+    let frame = injected(&header, &data);
+    match parse_tx(&frame, 80).map(|p| p.rate) {
+        Ok(Some(TxRate {
+            kind: TxRateKind::Vht { mcs: 9, nss: 2 },
+            short_gi: true,
+            width_mhz: 80,
+            count: 1,
+        })) => {}
+        _ => return TestResult::Fail("VHT radiotap differs from mac80211"),
+    }
+    // Out-of-range VHT MCS/NSS fall back to MCS0/NSS1.
+    let mut bad = frame.clone();
+    bad[12] = 0xff;
+    bad[11] = 0;
+    match parse_tx(&bad, 20).map(|p| p.rate.map(|r| r.kind)) {
+        Ok(Some(TxRateKind::Vht { mcs: 0, nss: 1 })) => TestResult::Pass,
+        _ => TestResult::Fail("VHT MCS/NSS clamping differs from mac80211"),
+    }
+}
+kernel_test_in!("wireless/monitor", smoke_monitor_parse_tx_ht_vht);
+
+/// The radiotap iterator: extended bitmaps with a namespace reset, and an
+/// unknown radiotap field ending the parse (-ENOENT) without failing.
+fn smoke_monitor_parse_tx_iterator_namespaces() -> TestResult {
+    let mut mgmt = vec![0u8; 24];
+    mgmt[0] = 0xd0;
+    // present0 = RADIOTAP_NS|EXT, present1 = FLAGS (WEP), FLAGS@12.
+    let mut header = vec![0, 0, 13, 0];
+    header.extend_from_slice(&((1u32 << 29) | (1 << 31)).to_le_bytes());
+    header.extend_from_slice(&(1u32 << 1).to_le_bytes());
+    header.push(0x04);
+    match parse_tx(&injected(&header, &mgmt), 20) {
+        Ok(p) if !p.dont_encrypt && p.header_len == 13 => {}
+        _ => return TestResult::Fail("namespace reset lost the extended FLAGS"),
+    }
+    // FLAGS then the (unknown to Linux) HE field: parsing stops cleanly.
+    let mut header = vec![0, 0, 9, 0];
+    header.extend_from_slice(&((1u32 << 1) | (1 << 23)).to_le_bytes());
+    header.push(0x08);
+    match parse_tx(&injected(&header, &mgmt), 20) {
+        Ok(p) if p.dont_encrypt && !p.dont_fragment => {}
+        _ => return TestResult::Fail("unknown radiotap field was not -ENOENT"),
+    }
+    if hdrlen(0x00d4) != 10
+        || hdrlen(0x00b4) != 16
+        || hdrlen(0x0088) != 26
+        || hdrlen(0x8088) != 30
+        || hdrlen(0x0308) != 30
+        || hdrlen(0x8080) != 28
+        || hdrlen(0x000c) != 4
+    {
+        return TestResult::Fail("ieee80211_hdrlen differs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/monitor",
+    smoke_monitor_parse_tx_iterator_namespaces
+);

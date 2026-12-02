@@ -1364,6 +1364,24 @@ TLV tail follow mac80211's order and alignment. `fcs` marks an MPDU that
 keeps its trailing FCS (`RX_INCLUDES_FCS`). `monitor::tlv(type, data)`
 builds one padded `ieee80211_radiotap_tlv`. `encode` is unchanged.
 
+`monitor::parse_tx(frame, chandef_width_mhz) -> Result<TxInjection, Error>`
+is the transmit counterpart for radiotap injection (`narf_net`'s
+`MonitorTxFn` hook): mac80211 `ieee80211_monitor_start_xmit`'s extent
+checks (version-0 radiotap, `len_rthdr + 2` and `len_rthdr +
+ieee80211_hdrlen`) and `ieee80211_parse_tx_radiotap` over a port of
+net/wireless/radiotap.c's iterator without vendor namespaces (extended
+bitmaps, namespace resets, unknown vendor data skipped, an unknown
+radiotap field ending the parse). `TxInjection` carries the MPDU range
+(after an `F_FCS` trim), `DONT_ENCRYPT`/`DONTFRAG` (cleared by `F_WEP`/
+`F_FRAG`), `NO_ACK`/`NO_SEQNO`/`DONT_REORDER`, the antenna bitmap (reset
+when an HT/VHT rate needs more chains), LDPC/STBC and an injected
+`TxRate` (`Legacy(500kbps units)`, `Ht(mcs)`, `Vht{mcs,nss}` with SGI,
+width and `DATA_RETRIES + 1`); a rate wider than the chandef is refused
+(`ieee80211_rate_bw_usable`). `monitor::hdrlen` is `ieee80211_hdrlen`.
+Mapping a legacy rate onto the band's bitrates, the retry cap and every
+emission/regulatory decision stay with the driver; parsing grants no RF
+authority.
+
 ### 3.1.1 Physical wiphys and virtual interfaces
 
 `WirelessNetIface::wiphy_id() -> u64` identifies the physical radio, not a

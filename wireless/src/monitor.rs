@@ -603,6 +603,10 @@ pub fn tlv(kind: u16, data: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+#[path = "monitor_tx.rs"]
+mod tx;
+pub use tx::{hdrlen, parse_tx, TxInjection, TxRate, TxRateKind};
+
 #[cfg(feature = "kernel-test")]
 #[path = "monitor_tests.rs"]
 mod tests;
