@@ -205,6 +205,8 @@ pub struct SurveyInfo {
     pub time_busy_ms: Option<u64>,
     pub time_rx_ms: Option<u64>,
     pub time_tx_ms: Option<u64>,
+    /// `NL80211_SURVEY_INFO_TIME_SCAN`: radio time spent scanning.
+    pub time_scan_ms: Option<u64>,
 }
 
 /// Current and available antenna masks for one physical wiphy.
@@ -2102,6 +2104,25 @@ pub struct StationInfo {
     /// `NL80211_STA_INFO_RX_DURATION`: aggregate received PPDU airtime, in
     /// microseconds.
     pub rx_duration_us: Option<u64>,
+    /// `NL80211_STA_INFO_RX_BYTES64` (and the truncated u32 `RX_BYTES`):
+    /// MPDU octets received from the peer.
+    pub rx_bytes: Option<u64>,
+    /// `NL80211_STA_INFO_TX_BYTES64` (and the truncated u32 `TX_BYTES`):
+    /// MPDU octets queued to the peer.
+    pub tx_bytes: Option<u64>,
+    /// `NL80211_STA_INFO_CONNECTED_TIME`, seconds since association.
+    pub connected_time_s: Option<u32>,
+    /// `NL80211_STA_INFO_INACTIVE_TIME`, milliseconds since the last frame
+    /// from the peer or the last acknowledged frame to it.
+    pub inactive_time_ms: Option<u32>,
+    /// `NL80211_STA_INFO_BEACON_LOSS`: beacon-loss detections.
+    pub beacon_loss_count: Option<u32>,
+    /// `NL80211_STA_INFO_EXPECTED_THROUGHPUT` in kb/s.
+    pub expected_throughput_kbps: Option<u32>,
+    /// `NL80211_STA_INFO_BEACON_RX`: beacons received from the peer.
+    pub beacon_rx: Option<u64>,
+    /// `NL80211_STA_INFO_BEACON_SIGNAL_AVG` (dBm).
+    pub beacon_signal_avg_dbm: Option<i8>,
 }
 
 pub struct WirelessConfig {

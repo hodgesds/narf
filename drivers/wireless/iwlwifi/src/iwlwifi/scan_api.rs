@@ -217,6 +217,8 @@ pub struct Mpdu<'a> {
     /// Actual native MLD firmware link, independent of the AP spec id.
     pub(super) raw_fw_link: u8,
     pub rssi: i8,
+    /// The descriptor's raw chain energies (A, B), 0 = no measurement.
+    pub energy: [u8; 2],
     pub rate_n_flags: u32,
     pub status: u32,
     pub reorder: u32,
@@ -271,6 +273,7 @@ fn mpdu_layout(bytes: &[u8], prefix: usize, energy_offset: usize) -> Option<Mpdu
         raw_band: bytes[7] >> 6,
         raw_fw_link: bytes[7] & 15,
         rssi: -(energy.min(127) as i8),
+        energy: [energy_a, energy_b],
         rate_n_flags: u32::from_le_bytes(bytes[energy_offset - 4..energy_offset].try_into().ok()?),
         status,
         reorder: u32::from_le_bytes(bytes[16..20].try_into().ok()?),

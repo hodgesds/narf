@@ -652,6 +652,9 @@ pub struct Hardware {
     user_tx_power: Option<i8>,
     /// The user limit changed since the station owner last serviced it.
     user_tx_power_pending: bool,
+    /// TX status counters and radio times for GET_STATION/GET_SURVEY
+    /// (station_stats.rs).
+    station_radio: alloc::boxed::Box<super::station_stats::Radio>,
     station_rx_chains: u32,
     /// The actual installed6GHz AP power/HE snapshot. This constraint
     /// gate is checked after native credit waits at every TX publication.
@@ -807,6 +810,7 @@ impl Hardware {
             user_power_save: super::ps::ps_on_by_default(super::ps::POWER_SCHEME),
             user_tx_power: None,
             user_tx_power_pending: false,
+            station_radio: alloc::boxed::Box::default(),
             station_rx_chains: 0,
             six_tx_profile: None,
             #[cfg(feature = "builtin")]
@@ -962,6 +966,17 @@ impl Hardware {
     }
     pub(in crate::iwlwifi) fn user_tx_power_pending(&self) -> bool {
         self.user_tx_power_pending
+    }
+    /// The radio-wide station statistics (station_stats.rs).
+    pub(in crate::iwlwifi) fn station_radio(&self) -> &super::station_stats::Radio {
+        &self.station_radio
+    }
+    pub(in crate::iwlwifi) fn station_radio_mut(&mut self) -> &mut super::station_stats::Radio {
+        &mut self.station_radio
+    }
+    /// `fw_has_capa(&fw->ucode_capa, bit)` for the running image.
+    pub(in crate::iwlwifi) fn firmware_capa(&self, bit: usize) -> bool {
+        self.platform_facts.capa(bit)
     }
     pub(in crate::iwlwifi) fn user_tx_power(&self) -> Option<i8> {
         self.user_tx_power
@@ -1427,6 +1442,8 @@ impl Hardware {
                     super::aggregation::validate_gen2_tx_ba(&packet.payload)?;
                 }
                 super::aggregation::complete_tx_ba(&mut self.resources.data, &packet.payload)?;
+                self.station_radio
+                    .block_ack(narf_time::wall::monotonic_ns() / 1_000_000);
                 continue;
             }
             if packet.header.group_id == 0 && packet.header.cmd == 0x1c {
@@ -1442,6 +1459,12 @@ impl Hardware {
                     .ok_or("TX completion for unknown queue")?;
                 let first = queue.next_completion();
                 let (ssn, success) = queue.complete(&packet.payload)?;
+                // iwl_tx_resp.failure_frame (offset 3).
+                self.station_radio.tx_response(
+                    packet.payload[3],
+                    success,
+                    narf_time::wall::monotonic_ns() / 1_000_000,
+                );
                 if self.tx_completed.len() == 256 {
                     return Err("unconsumed TX completion overflow");
                 }

@@ -81,6 +81,8 @@ pub struct Device {
     mlme_link: core::sync::atomic::AtomicU8,
     /// `local->user_power_level` in dBm (`i32::MIN`: AUTOMATIC).
     user_tx_power: core::sync::atomic::AtomicI32,
+    /// GET_STATION / GET_SURVEY records (station_stats.rs).
+    statistics: Box<super::station_stats::Published>,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: [IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>; 4],
 }
@@ -364,6 +366,7 @@ impl Device {
             external: Box::new(super::external_sme::Requests::new()),
             mlme_link: core::sync::atomic::AtomicU8::new(userspace_mlme::LINK_CONNECT),
             user_tx_power: core::sync::atomic::AtomicI32::new(i32::MIN),
+            statistics: Box::new(super::station_stats::Published::new()),
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         }))
@@ -1058,6 +1061,7 @@ impl Device {
                 let Some(packet) = hardware.notifications.pop_front() else {
                     break;
                 };
+                connection.stats_notification(hardware, &packet);
                 match connection
                     .receive_packet_checked(&packet, hardware.rx_checksum_includes_snap())
                 {
@@ -1093,6 +1097,7 @@ impl Device {
                     narf_wireless::nl80211::notify_cqm_rssi(self.name(), high, level);
                 }
             }
+            self.publish_statistics(connection, hardware);
             // cfg80211_ch_switch_started_notify / cfg80211_ch_switch_notify.
             while let Some(event) = connection.take_channel_switch_event() {
                 if self.current_owner() {
@@ -1664,6 +1669,23 @@ impl Device {
     }
 }
 
+impl Device {
+    /// Publish the AP station's record and mvm's radio-wide survey record
+    /// (`iwl_mvm_mac_get_survey` index 0) for the synchronous nl80211
+    /// handlers; mld has no radio record.
+    fn publish_statistics(&self, connection: &Connection, hardware: &Hardware) {
+        let survey = if hardware.is_mvm89() {
+            hardware
+                .station_radio()
+                .survey(hardware.firmware_capa(super::station_stats::CAPA_RADIO_BEACON_STATS))
+        } else {
+            None
+        };
+        self.statistics
+            .publish(connection.station_snapshot(hardware), survey);
+    }
+}
+
 #[async_trait::async_trait]
 impl WirelessNetIface for Device {
     fn async_control_interfaces(&self) -> bool {
@@ -2042,6 +2064,22 @@ impl WirelessNetIface for Device {
         self.user_tx_power
             .store(level.unwrap_or(i32::MIN), Ordering::Release);
         Ok(())
+    }
+    /// mac80211 `sta_set_sinfo` with mvm `iwl_mvm_mac_sta_statistics` /
+    /// mld `iwl_mld_mac80211_sta_statistics` (station_stats.rs).
+    fn station_info(&self) -> Option<narf_wireless::StationInfo> {
+        self.statistics.station(
+            self.connected_bssid(),
+            narf_time::wall::monotonic_ns() / 1_000_000,
+        )
+    }
+    /// Both op-modes implement `get_survey`; mld's ACS channel survey is
+    /// only collected by an AP passive scan, which NARF does not run.
+    fn supports_survey(&self) -> bool {
+        true
+    }
+    fn survey_info(&self) -> Vec<narf_wireless::SurveyInfo> {
+        self.statistics.survey()
     }
     /// `ieee80211_get_tx_power`: the associated link's power (`bss_conf.txpower`).
     fn tx_power_dbm(&self) -> Option<i32> {

@@ -351,6 +351,7 @@ pub(in crate::iwlwifi) fn create_for_format(
         user_power_save: true,
         user_tx_power: None,
         user_tx_power_pending: false,
+        station_radio: alloc::boxed::Box::default(),
         station_rx_chains: 0,
         six_tx_profile: None,
         ap_owner: None,
@@ -406,6 +407,7 @@ pub(in crate::iwlwifi) unsafe fn destroy(hardware: Hardware) {
         core::ptr::drop_in_place(&mut hardware.notifications);
         core::ptr::drop_in_place(&mut hardware.responses);
         core::ptr::drop_in_place(&mut hardware.tx_completed);
+        core::ptr::drop_in_place(&mut hardware.station_radio);
         core::ptr::drop_in_place(&mut hardware.versions);
         core::ptr::drop_in_place(&mut hardware.bios_versions);
         core::ptr::drop_in_place(&mut hardware.platform_power);

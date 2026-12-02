@@ -1506,11 +1506,22 @@ leaves unavailable TX or RX measurements absent rather than inferring them.
 neither is a packet-count-derived estimate. `chain_signal_dbm` is the indexed
 eight-chain `NL80211_STA_INFO_CHAIN_SIGNAL` nested array; unavailable chains
 remain absent rather than being fabricated from combined signal.
+`rx_bytes`/`tx_bytes` emit `RX/TX_BYTES64` plus the truncated u32
+`RX/TX_BYTES` (as `nl80211_send_station`); `connected_time_s`,
+`inactive_time_ms`, `beacon_loss_count`, `expected_throughput_kbps`,
+`beacon_rx` and `beacon_signal_avg_dbm` map to `CONNECTED_TIME`,
+`INACTIVE_TIME`, `BEACON_LOSS`, `EXPECTED_THROUGHPUT`, `BEACON_RX` and
+`BEACON_SIGNAL_AVG`. `rate::expected_throughput_kbps(rate, two_ghz)` is
+mac80211's `sta_estimate_expected_throughput` (airtime.c tables, A-MPDU,
+1024-octet frames, +1/16 error allowance) for drivers with hardware rate
+control and no `get_expected_throughput`.
 
 `WirelessNetIface::supports_survey()` and `survey_info() -> Vec<SurveyInfo>`
 opt a physical radio into dump-only `GET_SURVEY`.  Each `SurveyInfo` describes
 one enabled channel and may provide its signed dBm noise floor plus the
-monotonic millisecond `TIME`, `TIME_BUSY`, `TIME_RX`, and `TIME_TX` counters;
+monotonic millisecond `TIME`, `TIME_BUSY`, `TIME_RX`, `TIME_TX` and
+`TIME_SCAN` counters (a zero `frequency_mhz` is a radio-wide record without
+a channel, emitted without `FREQUENCY` as `nl80211_send_survey` does);
 the generic layer emits only measurements the driver supplied.  It marks
 `IN_USE` from the physical radio's current channel context, rather than from a
 cached sample, so a record remains useful before its first hardware update.

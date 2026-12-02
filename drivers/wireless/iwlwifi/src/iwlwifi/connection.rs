@@ -127,6 +127,8 @@ pub struct Connection {
     /// (Disassociation, reason 3, unless a userspace MLME request names
     /// another or none).
     leave: Option<(u8, u16)>,
+    /// The AP station's statistics (connection_stats.rs).
+    stats: Option<Box<super::station_stats::Counters>>,
 }
 
 impl core::fmt::Debug for Connection {
@@ -290,6 +292,7 @@ impl Connection {
             external: None,
             csa: None,
             leave: Some((0xa0, 3)),
+            stats: None,
         }
     }
     #[cfg(any(test, feature = "kernel-test"))]
@@ -883,6 +886,7 @@ impl Connection {
         if started.payload.len() != 16 || started.payload[4..12] != [1, 0, 0, 0, 1, 0, 0, 0] {
             return Err("association channel residency rejected");
         }
+        let stats = Self::station_counters(hw, beacon.band == super::native_band::Band::Two);
         // Box the connection: it is several KiB (reorder windows, MLD
         // state, regulatory program) and holding it by value in this
         // future overflows the 8 KiB frame budget in the callers.
@@ -944,6 +948,7 @@ impl Connection {
             external: None,
             csa: None,
             leave: Some((0xa0, 3)),
+            stats,
         });
         Ok(boxed_in_own_frame(|| Prepared {
             this,
@@ -1935,6 +1940,7 @@ impl Connection {
         }
         self.sequence = self.sequence.wrapping_add(1);
         self.low_latency_tx(&frame);
+        self.stats_tx(&frame);
         Ok(true)
     }
 
@@ -2165,6 +2171,7 @@ impl Connection {
                 let Some((local, peer)) = self.data_addresses(&mpdu) else {
                     return Ok(output);
                 };
+                self.stats_rx(&mpdu, peer);
                 let frame = mpdu.frame;
                 if queue != 0 {
                     // The configured RSS classes hash IP flows. Multicast,
@@ -4416,6 +4423,8 @@ pub(super) mod channel_switch;
 mod external;
 #[path = "connection_ps.rs"]
 mod power_save;
+#[path = "connection_stats.rs"]
+mod station_statistics;
 #[path = "connection_tx_amsdu.rs"]
 pub(super) mod tx_amsdu;
 #[path = "connection_mlme.rs"]

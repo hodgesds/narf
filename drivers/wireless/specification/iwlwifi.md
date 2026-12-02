@@ -6406,6 +6406,63 @@ per-monitor chandef frequency filter and rate validation, MLD
 `drivers/wireless/iwlwifi/monitor` `smoke_iwl_monitor_no_data_capture`.
 
 
+### 3.86 Station statistics and survey (B14)
+
+**Linux source.** mac80211 sta_info.c `sta_set_sinfo` (counters, signal,
+RX rate, `sta_estimate_expected_throughput` over airtime.c
+`ieee80211_rate_expected_tx_airtime`), status.c TX status accounting;
+mvm/mac80211.c `iwl_mvm_mac_sta_statistics`, `iwl_mvm_set_sta_rate`,
+`iwl_mvm_mac_get_survey`; mvm/rx.c `iwl_mvm_handle_rx_statistics_tlv`,
+`iwl_mvm_handle_rx_system_oper_stats`,
+`iwl_mvm_handle_rx_system_oper_part1_stats`; mld/stats.c
+`iwl_mld_mac80211_sta_statistics`, `iwl_mld_process_per_link_stats`,
+`iwl_mld_process_per_sta_stats`; mld/scan.c `iwl_mld_mac80211_get_survey`.
+Code: `station_stats.rs` (shared), `connection_stats.rs` (Gen3),
+`mvm_stats.rs` (Gen2), `runtime.rs` (TX status / radio counters),
+narf-wireless `rate::expected_throughput_kbps`.
+
+**GET_STATION.** Per association: RX bytes/packets, last signal and chain
+signals (`iwl_mvm_get_signal_strength`) for every MPDU whose transmitter
+is the AP, the last unicast data RX rate, TX bytes/packets per queued
+frame, TX retries (`failure_frame`) and failures (no SUCCESS/DIRECT_DONE)
+from TX_CMD responses since the station was added, connected and
+inactive time (last RX or ACK, compressed BA included), BEACON_LOSS 0
+(CONNECTION_MONITOR: mac80211 never counts one here). Op-mode fields:
+the TLC_MNG_UPDATE_NOTIF TX rate (station 0, FLAG_RATE; rate format v2
+converted to v3), the firmware average energy of station 0
+(SIGNAL_AVG), the beacon average signal and, mvm only, BEACON_RX
+(`num_beacons + accu_num_beacons`; the accumulation follows the CLEAR
+flag on v15 and mvm's sticky `statistics_clear` after the association's
+clear request on API89). Sources: Gen2 STATISTICS_NOTIFICATION TLV v15
+(480 octets) unless SYSTEM_STATISTICS_CMD exists; Gen3 the periodic
+STATISTICS_OPER_NOTIF (mvm v3 only, mld v3/v4). mld while EMLSR runs two
+links adds no driver fields; an MLD station gets no top-level RX rate or
+expected throughput (mac80211 `valid_links`). EXPECTED_THROUGHPUT is
+mac80211's estimate from the TX rate (no `get_expected_throughput` op).
+The worker publishes a snapshot after each receive batch; GET_STATION
+reads it for the current BSSID.
+
+**GET_SURVEY.** `supports_survey` on both op-modes. mvm with
+`IWL_UCODE_TLV_CAPA_RADIO_BEACON_STATS` reports the radio-wide record
+(no frequency): TIME_RX/TIME_TX, and on API77 (legacy statistics) also
+TIME and TIME_SCAN; API89 takes the PART1 v4 per-link sums (`accu` grows
+at the association's clear). mld reports nothing (its channel survey
+needs an AP ACS scan).
+
+**Not covered.** Values only refresh from periodic notifications (Linux
+requests statistics synchronously per query); before the first one the
+average/beacon fields are absent. EHT and 320 MHz rates (not in
+`RateInfo`); HE RU allocation beyond the 106-tone flag on RX; per-TID
+stats, BSS_PARAM, STA_FLAGS, RX_DROP_MISC, management-frame TX bytes;
+the ACS channel survey (CHANNEL_SURVEY_NOTIF) of AP scans; iwlwifi.ko
+(the WIFI v2 host has no station/survey op). Tests (unexecuted):
+`drivers/wireless/iwlwifi/stats` `smoke_iwl_station_rate_n_flags_to_rate_info`,
+`smoke_iwl_station_rx_tx_accounting`,
+`smoke_iwl_station_statistics_notifications`,
+`smoke_iwl_station_published_record`; `wireless/rate`
+`smoke_rate_expected_throughput_mac80211_airtime`; the extended
+`smoke_nl80211_ext_power_reg_interface_station`.
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`

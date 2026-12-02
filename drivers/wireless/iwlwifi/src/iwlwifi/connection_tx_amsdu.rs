@@ -115,6 +115,7 @@ impl Connection {
         }
         self.sequence = self.sequence.wrapping_add(1);
         self.low_latency_tx(&frame);
+        self.stats_tx(&frame);
         Ok(Batch::Sent)
     }
 }

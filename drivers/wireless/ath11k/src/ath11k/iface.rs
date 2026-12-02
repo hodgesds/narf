@@ -3817,6 +3817,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
                     time_busy_ms: sample.map(|sample| sample.time_busy_ms),
                     time_rx_ms: sample.and_then(|sample| sample.time_rx_ms),
                     time_tx_ms: sample.and_then(|sample| sample.time_tx_ms),
+                    time_scan_ms: None,
                 }
             })
             .collect()
@@ -3900,6 +3901,7 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
             // AP. This counts accepted MSDUs rather than inferring packets
             // from PPDU reports, which carry independent RX airtime above.
             rx_packets: Some(stats.rx_data.saturating_add(stats.rx_eapol)),
+            ..Default::default()
         })
     }
 

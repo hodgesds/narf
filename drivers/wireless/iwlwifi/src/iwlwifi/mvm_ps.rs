@@ -253,6 +253,9 @@ impl Owner {
                 )
         }) {
             let packet = self.hardware.notifications.remove(index).unwrap();
+            if packet.header.cmd == ps::STATISTICS_NOTIFICATION {
+                self.stats_legacy(&packet.payload);
+            }
             let Some((owner, _)) = self.power_save_owner() else {
                 continue;
             };

@@ -248,6 +248,8 @@ pub(super) struct Device {
     power_save: AtomicBool,
     /// `local->user_power_level` in dBm (`i32::MIN`: AUTOMATIC).
     user_tx_power: core::sync::atomic::AtomicI32,
+    /// GET_STATION / GET_SURVEY records (station_stats.rs).
+    statistics: Box<super::station_stats::Published>,
     /// External-supplicant key/port/control-port requests (external_sme.rs).
     external: Box<super::external_sme::Requests>,
     /// `bss_conf.cqm_rssi_thold/hyst` (SET_CQM), applied by maintenance.
@@ -494,6 +496,7 @@ impl Device {
             wowlan_d3: AtomicBool::new(false),
             power_save: AtomicBool::new(super::ps::ps_on_by_default(super::ps::POWER_SCHEME)),
             user_tx_power: core::sync::atomic::AtomicI32::new(i32::MIN),
+            statistics: Box::new(super::station_stats::Published::new()),
             external: Box::new(super::external_sme::Requests::new()),
             cqm: IrqSafeSpinLock::new(None),
             wowlan_wakeup: IrqSafeSpinLock::new(None),
@@ -1317,6 +1320,8 @@ impl Device {
             if let Some((high, level)) = owner.station_take_cqm_rssi() {
                 narf_wireless::nl80211::notify_cqm_rssi(self.name(), high, level);
             }
+            self.statistics
+                .publish(owner.station_snapshot(), owner.station_survey());
             // cfg80211_ch_switch_started_notify / cfg80211_ch_switch_notify.
             while let Some(event) = owner.station_take_channel_switch_event() {
                 let (frequency, width, center) = event.chandef;
@@ -1749,6 +1754,22 @@ impl WirelessNetIface for Device {
         self.user_tx_power
             .store(level.unwrap_or(i32::MIN), Ordering::Release);
         Ok(())
+    }
+    /// mac80211 `sta_set_sinfo` with mvm `iwl_mvm_mac_sta_statistics`
+    /// (station_stats.rs).
+    fn station_info(&self) -> Option<narf_wireless::StationInfo> {
+        self.statistics.station(
+            self.connected_bssid(),
+            narf_time::wall::monotonic_ns() / 1_000_000,
+        )
+    }
+    /// `iwl_mvm_mac_get_survey`: the radio-wide record; the ACS channel
+    /// survey of an AP passive scan is not collected.
+    fn supports_survey(&self) -> bool {
+        true
+    }
+    fn survey_info(&self) -> Vec<narf_wireless::SurveyInfo> {
+        self.statistics.survey()
     }
     /// `ieee80211_get_tx_power`: the associated station link's power.
     fn tx_power_dbm(&self) -> Option<i32> {

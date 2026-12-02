@@ -341,6 +341,8 @@ pub(super) fn passive_channel(domain: &narf_wireless::reg::RegulatoryDomain, cha
 mod csa_station;
 #[path = "mvm_ps.rs"]
 mod ps_station;
+#[path = "mvm_stats.rs"]
+mod station_statistics;
 #[path = "mvm_station.rs"]
 mod station;
 #[path = "mvm_wowlan.rs"]

@@ -66,6 +66,8 @@ pub(super) struct Prepared {
     pub(super) ps: Option<alloc::boxed::Box<super::ps_station::PowerSave>>,
     /// Station channel-switch following (mvm_csa.rs).
     pub(super) csa: Option<alloc::boxed::Box<super::csa_station::Switch>>,
+    /// The AP station's statistics (mvm_stats.rs).
+    pub(super) stats: Option<alloc::boxed::Box<super::super::station_stats::Counters>>,
 }
 
 /// 802.1D user priority of an Ethernet frame, as Linux
@@ -354,6 +356,10 @@ impl Owner {
             tx_amsdu: super::tx_amsdu::Limits::default(),
             ps: self.power_save_station(association.bssid),
             csa: self.channel_switch_station(),
+            stats: self.station_counters(
+                association.channel,
+                narf_time::wall::monotonic_ns() / 1_000_000,
+            ),
         });
         self.phase = Phase::PreparingData;
         let result = self.prepare_data_inner(&edca, &payload, &mut policy).await;
@@ -666,6 +672,7 @@ impl Owner {
             Ok(()) => {
                 self.phase = Phase::DataPrepared;
                 self.low_latency_tx(qos.then_some(tid));
+                self.stats_tx(frame.len());
                 Ok(())
             }
             Err(error) => self.data_failed(error),
@@ -744,6 +751,9 @@ impl Owner {
         match result {
             Ok(()) => {
                 self.phase = Phase::DataPrepared;
+                for (frame, _) in &frames {
+                    self.stats_tx(frame.len());
+                }
                 Ok(())
             }
             Err(e) => self.data_failed(e),
@@ -825,6 +835,7 @@ impl Owner {
                 .unwrap()
                 .tx_amsdu
                 .observe(&packet.payload);
+            self.stats_tlc(&packet.payload);
         }
         self.power.phy.ba.tick()?;
         for _ in 0..256 {
@@ -873,6 +884,7 @@ impl Owner {
                 self.clear_data_queue(receive_queue, true);
                 continue;
             }
+            self.stats_rx(&mpdu, narf_time::wall::monotonic_ns() / 1_000_000);
             if self.channel_switch_action(&mpdu, local, &domain)?
                 || self.receive_phy_action(&mpdu, local, status.bssid)
             {

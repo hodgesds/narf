@@ -2146,7 +2146,11 @@ fn survey_handle(bytes: &[u8], dump: bool, namespace: u64) -> Result<Vec<GenlRep
             let mut info = Vec::new();
             // enum nl80211_survey_info: FREQUENCY=1, NOISE=2, IN_USE=3,
             // TIME=4, TIME_BUSY=5, TIME_RX=7, TIME_TX=8, PAD=10.
-            push_attr(&mut info, 1, &survey.frequency_mhz.to_ne_bytes());
+            // A zero frequency is a radio-wide record without a channel
+            // (`nl80211_send_survey` puts FREQUENCY only for a channel).
+            if survey.frequency_mhz != 0 {
+                push_attr(&mut info, 1, &survey.frequency_mhz.to_ne_bytes());
+            }
             if let Some(noise) = survey.noise_dbm {
                 push_attr(&mut info, 2, &[noise as u8]);
             }
@@ -2164,6 +2168,9 @@ fn survey_handle(bytes: &[u8], dump: bool, namespace: u64) -> Result<Vec<GenlRep
             }
             if let Some(time_tx) = survey.time_tx_ms {
                 push_attr(&mut info, 8, &time_tx.to_ne_bytes());
+            }
+            if let Some(time_scan) = survey.time_scan_ms {
+                push_attr(&mut info, 9, &time_scan.to_ne_bytes()); // TIME_SCAN
             }
             let mut reply = Vec::new();
             push_attr(&mut reply, 3, &ifindex.to_ne_bytes());
@@ -3060,6 +3067,38 @@ fn put_sta_rate(out: &mut Vec<u8>, kind: u16, r: &crate::RateInfo) {
 
 /// The STA_INFO members a driver tracks (`nl80211_send_station`).
 fn sta_info_attrs(info: &mut Vec<u8>, s: &crate::StationInfo) {
+    if let Some(v) = s.connected_time_s {
+        push_attr(info, 16, &v.to_ne_bytes()); // CONNECTED_TIME
+    }
+    if let Some(v) = s.inactive_time_ms {
+        push_attr(info, 1, &v.to_ne_bytes()); // INACTIVE_TIME
+    }
+    // nl80211_send_station: the u32 RX_BYTES/TX_BYTES carry the truncated
+    // 64-bit count beside RX_BYTES64/TX_BYTES64.
+    if let Some(v) = s.rx_bytes {
+        push_attr(info, 2, &(v as u32).to_ne_bytes());
+    }
+    if let Some(v) = s.tx_bytes {
+        push_attr(info, 3, &(v as u32).to_ne_bytes());
+    }
+    if let Some(v) = s.rx_bytes {
+        push_attr(info, 23, &v.to_ne_bytes()); // RX_BYTES64
+    }
+    if let Some(v) = s.tx_bytes {
+        push_attr(info, 24, &v.to_ne_bytes()); // TX_BYTES64
+    }
+    if let Some(v) = s.expected_throughput_kbps {
+        push_attr(info, 27, &v.to_ne_bytes()); // EXPECTED_THROUGHPUT
+    }
+    if let Some(v) = s.beacon_loss_count {
+        push_attr(info, 18, &v.to_ne_bytes()); // BEACON_LOSS
+    }
+    if let Some(v) = s.beacon_rx {
+        push_attr(info, 29, &v.to_ne_bytes()); // BEACON_RX
+    }
+    if let Some(v) = s.beacon_signal_avg_dbm {
+        push_attr(info, 30, &[v as u8]); // BEACON_SIGNAL_AVG
+    }
     if let Some(v) = s.rx_packets {
         push_attr(info, 9, &v.to_ne_bytes());
     }

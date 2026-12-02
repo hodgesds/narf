@@ -337,6 +337,7 @@ impl Connection {
                 let clear = super::super::sc_emlsr::stats_command(true, false);
                 let periodic = super::super::sc_emlsr::stats_command(false, true);
                 hw.command(group, cmd, &clear).await?;
+                self.stats_cleared(hw);
                 hw.command(group, cmd, &periodic).await?;
                 self.mlo_select.authorized_setup = true;
             }

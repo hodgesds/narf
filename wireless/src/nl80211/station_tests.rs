@@ -302,6 +302,14 @@ impl crate::WirelessNetIface for ExtStub {
             tx_failed: Some(2),
             tx_duration_us: Some(0x1_0000_0001),
             rx_duration_us: Some(0x2_0000_0002),
+            rx_bytes: Some(0x1_0000_0010),
+            tx_bytes: Some(4096),
+            connected_time_s: Some(12),
+            inactive_time_ms: Some(340),
+            beacon_loss_count: Some(1),
+            expected_throughput_kbps: Some(58576),
+            beacon_rx: Some(77),
+            beacon_signal_avg_dbm: Some(-51),
             ..Default::default()
         })
     }
@@ -1002,6 +1010,17 @@ fn smoke_nl80211_ext_power_reg_interface_station() -> TestResult {
         || find_attr(&info, 12) != Some(&2u32.to_ne_bytes()[..])
         || find_attr(&info, 39) != Some(&0x1_0000_0001u64.to_ne_bytes()[..])
         || find_attr(&info, 32) != Some(&0x2_0000_0002u64.to_ne_bytes()[..])
+        // nl80211_send_station: truncated u32 RX/TX_BYTES beside the u64s.
+        || find_attr(&info, 2) != Some(&0x10u32.to_ne_bytes()[..])
+        || find_attr(&info, 23) != Some(&0x1_0000_0010u64.to_ne_bytes()[..])
+        || find_attr(&info, 3) != Some(&4096u32.to_ne_bytes()[..])
+        || find_attr(&info, 24) != Some(&4096u64.to_ne_bytes()[..])
+        || find_attr(&info, 16) != Some(&12u32.to_ne_bytes()[..])
+        || find_attr(&info, 1) != Some(&340u32.to_ne_bytes()[..])
+        || find_attr(&info, 18) != Some(&1u32.to_ne_bytes()[..])
+        || find_attr(&info, 27) != Some(&58576u32.to_ne_bytes()[..])
+        || find_attr(&info, 29) != Some(&77u64.to_ne_bytes()[..])
+        || find_attr(&info, 30) != Some(&[(-51i8) as u8][..])
         || !chain_signal.is_some_and(|chains| {
             find_attr(chains, 0) == Some(&[(-42i8) as u8][..])
                 && find_attr(chains, 1) == Some(&[(-47i8) as u8][..])

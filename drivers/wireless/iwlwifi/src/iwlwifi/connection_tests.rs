@@ -82,6 +82,7 @@ fn connection() -> Connection {
         external: None,
         csa: None,
         leave: Some((0xa0, 3)),
+        stats: None,
     }
 }
 
