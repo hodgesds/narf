@@ -210,6 +210,8 @@ pub(super) struct Device {
     wowlan_d3: AtomicBool,
     /// `wdev->ps` (SET_POWER_SAVE), applied by maintenance (ps.rs).
     power_save: AtomicBool,
+    /// External-supplicant key/port/control-port requests (external_sme.rs).
+    external: Box<super::external_sme::Requests>,
     /// `bss_conf.cqm_rssi_thold/hyst` (SET_CQM), applied by maintenance.
     cqm: IrqSafeSpinLock<Option<(i32, u32)>>,
     /// The last resume's `ieee80211_report_wowlan_wakeup` report.
@@ -448,6 +450,7 @@ impl Device {
             wowlan: IrqSafeSpinLock::new(None),
             wowlan_d3: AtomicBool::new(false),
             power_save: AtomicBool::new(super::ps::ps_on_by_default(super::ps::POWER_SCHEME)),
+            external: Box::new(super::external_sme::Requests::new()),
             cqm: IrqSafeSpinLock::new(None),
             wowlan_wakeup: IrqSafeSpinLock::new(None),
             stopping,
@@ -500,6 +503,7 @@ impl Device {
         }
     }
     fn down_locked(&self, terminal: bool) {
+        self.external.end();
         self.retire_port_locked();
         if terminal {
             self.terminal.store(true, Ordering::Release);
@@ -1025,6 +1029,22 @@ impl Device {
                     )
                 })
                 .await?;
+                if owner.station_external() {
+                    for request in self.external.take(16) {
+                        let status = crate::future_heap::build(|| {
+                            owner.apply_external_using(request, || (self.environment.policy)())
+                        })
+                        .await?;
+                        if let Some((cookie, frame, acked)) = status {
+                            narf_wireless::nl80211::notify_control_port_tx_status(
+                                self.name(),
+                                cookie,
+                                &frame,
+                                acked,
+                            );
+                        }
+                    }
+                }
                 Ok(Outcome::Done)
             }
             Operation::Transmit => {
@@ -1041,7 +1061,9 @@ impl Device {
                 // their own DQA queue singly.
                 let tid = owner.data_tid(frame.payload());
                 let amsdu = owner.station_can_amsdu_batch(tid);
-                if (owner.station_can_pipeline() && tid == 0) || amsdu {
+                if ((owner.station_can_pipeline() && tid == 0) || amsdu)
+                    && owner.station_batch_allowed(frame.payload())
+                {
                     let mut packets = alloc::vec![prepare(&frame)?];
                     if let Some(tx) = transmit.as_mut() {
                         for _ in 1..8 {
@@ -1050,7 +1072,7 @@ impl Device {
                             else {
                                 break;
                             };
-                            if !admitted(next.payload(), self.mac, next.tx_meta()) {
+                            if !self.admitted_tx(next.payload(), next.tx_meta()) {
                                 continue;
                             }
                             if owner.data_tid(next.payload()) != tid {
@@ -1196,7 +1218,7 @@ impl Device {
             owner.set_user_power_save(self.power_save.load(Ordering::Acquire));
             if owner.phase() != Phase::DataPrepared {
                 owner.station_poll_idle()?;
-                return Ok((Vec::new(), false, false));
+                return Ok((Vec::new(), false, false, Vec::new()));
             }
             let mut output = Vec::new();
             for _ in 0..64 {
@@ -1211,18 +1233,27 @@ impl Device {
                     None => break,
                 }
             }
+            let mut control = Vec::new();
+            for rx in owner.station_take_control_rx() {
+                if rx.to_owner {
+                    control.push(rx);
+                } else {
+                    output.push((rx.ethernet, narf_net::RxMeta::default()));
+                }
+            }
             owner.station_set_power(self.power_save.load(Ordering::Acquire), *self.cqm.lock());
             // mvm/rx.c iwl_mvm_update_link_sig -> ieee80211_cqm_rssi_notify.
             if let Some((high, level)) = owner.station_take_cqm_rssi() {
                 narf_wireless::nl80211::notify_cqm_rssi(self.name(), high, level);
             }
-            if owner.station_needs_security() {
+            if owner.station_needs_security() || owner.station_external() && self.external.pending()
+            {
                 for (frame, _) in output.into_iter().rev() {
                     owner.station_defer_packet(frame);
                 }
                 let _publication = self.admission.lock();
                 self.retire_port_locked();
-                return Ok((Vec::new(), true, false));
+                return Ok((Vec::new(), true, false, control));
             }
             if owner.station_expired() {
                 return Err("MVM current AP beacon/data liveness expired");
@@ -1264,7 +1295,7 @@ impl Device {
                         else {
                             break;
                         };
-                        if admitted(frame.payload(), self.mac, frame.tx_meta()) {
+                        if self.admitted_tx(frame.payload(), frame.tx_meta()) {
                             state.pending = Some(frame);
                             break;
                         }
@@ -1279,11 +1310,27 @@ impl Device {
                     .collect(),
                 false,
                 send,
+                control,
             ))
         })();
         match result {
-            Ok((output, maintenance, transmit)) => {
+            Ok((output, maintenance, transmit, control)) => {
                 drop(state);
+                for rx in control {
+                    // cfg80211_rx_control_port while the station is current.
+                    if self.up.load(Ordering::Acquire) && rx.ethernet.len() >= 14 {
+                        let mut src = [0; 6];
+                        src.copy_from_slice(&rx.ethernet[6..12]);
+                        let proto = u16::from_be_bytes([rx.ethernet[12], rx.ethernet[13]]);
+                        narf_wireless::nl80211::rx_control_port(
+                            self.name(),
+                            src,
+                            proto,
+                            &rx.ethernet[14..],
+                            rx.unencrypted,
+                        );
+                    }
+                }
                 if maintenance {
                     let _ = self.begin(Operation::Maintain);
                 } else if transmit {
@@ -1347,7 +1394,7 @@ impl Device {
                 )
                 && super::csum::tx_admissible(bytes, meta)
         } else {
-            admitted(bytes, self.mac, meta)
+            self.admitted_tx(bytes, meta)
         };
         if !valid {
             return Err(());
@@ -1559,7 +1606,7 @@ impl WirelessNetIface for Device {
         self.ap_capable
     }
     fn supports_control_port_tx_status(&self) -> bool {
-        self.ap_capable
+        self.ap_capable || self.supports_external_supplicant()
     }
     fn supports_ap_key_sequence(&self) -> bool {
         self.current_iftype() == 9 && self.go_capable
@@ -1574,7 +1621,61 @@ impl WirelessNetIface for Device {
         self.ap_key_sequence(authority, index, pairwise, peer)
     }
     fn supports_control_port_no_preauth(&self) -> bool {
-        self.ap_capable
+        self.ap_capable || self.supports_external_supplicant()
+    }
+    /// mac80211 without an in-driver supplicant (external_sme.rs): needs the
+    /// station key path (`self.wpa2`, ADD_STA_KEY v2/v3).
+    fn supports_external_supplicant(&self) -> bool {
+        self.wpa2
+    }
+    fn add_key(&self, key: narf_wireless::KeyParams) -> Result<(), i32> {
+        if self.current_iftype() != 2 || !self.wpa2 {
+            return Err(narf_wireless::EOPNOTSUPP);
+        }
+        let ciphers: &[u8] = if self.aead_ciphers {
+            &super::sc_security::STATION_KEY_CIPHERS
+        } else {
+            &[
+                narf_wireless::rsn::CIPHER_CCMP_128,
+                narf_wireless::rsn::CIPHER_BIP_CMAC_128,
+            ]
+        };
+        self.external.add_key(key, ciphers)
+    }
+    fn del_key(&self, idx: u8, pairwise: bool, peer: Option<[u8; 6]>) -> Result<(), i32> {
+        if self.current_iftype() != 2 || !self.wpa2 {
+            return Err(narf_wireless::EOPNOTSUPP);
+        }
+        self.external.del_key(idx, pairwise, peer)
+    }
+    fn set_port_authorized(&self, peer: [u8; 6], authorized: bool) -> Result<(), i32> {
+        if self.current_iftype() != 2 || !self.wpa2 {
+            return Err(narf_wireless::EOPNOTSUPP);
+        }
+        self.external.authorize(peer, authorized)
+    }
+    fn tx_control_port(
+        &self,
+        dest: [u8; 6],
+        proto: u16,
+        frame: Vec<u8>,
+        no_encrypt: bool,
+    ) -> Result<(), i32> {
+        self.tx_control_port_with_status(dest, proto, frame, no_encrypt, None)
+    }
+    fn tx_control_port_with_status(
+        &self,
+        dest: [u8; 6],
+        proto: u16,
+        frame: Vec<u8>,
+        no_encrypt: bool,
+        cookie: Option<u64>,
+    ) -> Result<(), i32> {
+        if self.current_iftype() != 2 || !self.wpa2 {
+            return Err(narf_wireless::EOPNOTSUPP);
+        }
+        self.external
+            .transmit(self.mac, dest, proto, frame, no_encrypt, cookie)
     }
     /// mvm/mac80211.c `iwl_mvm_mac_setup_register`: CCMP and AES-CMAC,
     /// with GCMP/GCMP-256/BIP-GMAC-128/256 under the new RX API (WEP and
@@ -1978,7 +2079,17 @@ impl WirelessNetIface for Device {
                 let secret = Zeroizing::new(core::mem::take(password));
                 Credential::Sae(secret)
             }
+            narf_wireless::SecurityConfig::External(security)
+                if self.wpa2 && self.current_iftype() == 2 =>
+            {
+                Credential::External(Box::new(*security))
+            }
             _ => return Err(WirelessError::NotSupported),
+        };
+        self.external.end();
+        let control_port = match &credential {
+            Credential::External(security) => Some(security.control_port),
+            _ => None,
         };
         let join = Join {
             client_role: (self.current_iftype() == 8).then(|| self.ap_host.role.lock().observe()),
@@ -1989,8 +2100,15 @@ impl WirelessNetIface for Device {
             credential,
         };
         self.ensure_scheduled_stopped().await.map_err(error)?;
+        let bssid = join.bssid;
         let reply = self.begin(Operation::Join(join)).map_err(error)?;
-        self.wait(reply).await.map_err(error).map(|_| ())
+        self.wait(reply).await.map_err(error)?;
+        if let Some(port) = &control_port {
+            if self.connected_bssid() == Some(bssid) {
+                self.external.begin(bssid, port);
+            }
+        }
+        Ok(())
     }
     async fn disassociate(&self) -> Result<(), WirelessError> {
         if self.p2p.active() {
@@ -2102,6 +2220,18 @@ impl narf_power::system_pm::AsyncSystemPm for SystemPm {
     }
     fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
         Box::pin(async move { self.0.system_resume().await.map_err(pm_error) })
+    }
+}
+impl Device {
+    /// Netdev TX admission; an external supplicant may also send its
+    /// control port protocol on the netdev (tx.c `ieee80211_build_hdr`).
+    fn admitted_tx(&self, bytes: &[u8], meta: narf_net::TxMeta) -> bool {
+        admitted(bytes, self.mac, meta)
+            || (14..=1514).contains(&bytes.len())
+                && bytes[6..12] == self.mac
+                && self.external.control_protocol()
+                    == Some(u16::from_be_bytes([bytes[12], bytes[13]]))
+                && super::csum::tx_admissible(bytes, meta)
     }
 }
 fn admitted(bytes: &[u8], mac: [u8; 6], meta: narf_net::TxMeta) -> bool {

@@ -110,7 +110,11 @@ struct InstalledIgtk {
 }
 
 struct Exchange {
-    session: security::Session,
+    /// The in-driver supplicant; `None` for an external supplicant, whose
+    /// keys arrive through `add_key` (mvm_external.rs).
+    session: Option<security::Session>,
+    /// The controlled port of an external-supplicant association.
+    port: Option<alloc::boxed::Box<super::super::external_sme::Port>>,
     /// Negotiated PMF: every key carries `STA_KEY_MFP` and IGTKs are installed.
     pmf: bool,
     igtks: [Option<InstalledIgtk>; 2],
@@ -206,9 +210,15 @@ impl Context {
         }
     }
     pub(super) fn ready(&self) -> bool {
-        self.active
-            .as_ref()
-            .is_some_and(|s| s.complete && !s.waiting && s.pending.is_none() && s.keys[0].is_some())
+        self.active.as_ref().is_some_and(|s| match &s.port {
+            // WLAN_STA_AUTHORIZED from the supplicant.
+            Some(port) => port.open && s.pending.is_none(),
+            None => s.complete && !s.waiting && s.pending.is_none() && s.keys[0].is_some(),
+        })
+    }
+    /// An external-supplicant association owns this RSNA.
+    pub(super) fn external(&self) -> bool {
+        self.active.as_ref().is_some_and(|s| s.port.is_some())
     }
     /// The data and BIP suites this firmware installs: CCMP and AES-CMAC,
     /// plus GCMP/GCMP-256/BIP-GMAC-128/256 with the new RX API.
@@ -235,6 +245,15 @@ impl Context {
         encrypted: bool,
     ) -> Result<(), &'static str> {
         let active = self.active.as_mut().ok_or("MVM RSNA owner missing")?;
+        if let Some(port) = active.port.as_mut() {
+            // rx.c ieee80211_frame_allowed: retained for the control port.
+            // The data owner admitted only EAPOL addressed to this station.
+            let Some(local) = ethernet.get(..6).and_then(|dest| dest.try_into().ok()) else {
+                return Ok(());
+            };
+            let _ = port.receive(local, ethernet, encrypted);
+            return Ok(());
+        }
         if active.incoming.len() == 8 {
             return Err("MVM EAPOL input overflow");
         }
@@ -500,10 +519,11 @@ impl Owner {
             session
         };
         self.security.active = Some(Exchange {
-            session: match station_rsn {
+            session: Some(match station_rsn {
                 Some(body) => session.with_station_rsn(body),
                 None => session,
-            },
+            }),
+            port: None,
             pmf,
             igtks: [None, None],
             keys: core::array::from_fn(|_| None),
@@ -615,7 +635,11 @@ impl Owner {
                 {
                     return Err("unprotected group rekey");
                 }
-                let response = active.session.process_with_nonce(pdu, &mut *nonce)?;
+                let response = active
+                    .session
+                    .as_mut()
+                    .ok_or("MVM RSNA without an in-driver supplicant")?
+                    .process_with_nonce(pdu, &mut *nonce)?;
                 if challenge {
                     active.waiting = true;
                 }
@@ -1346,6 +1370,8 @@ fn key_digest(key: &[u8]) -> [u8; 32] {
     hash.finalize()
 }
 
+#[path = "mvm_external.rs"]
+mod external;
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "mvm_security_tests.rs"]
 pub(super) mod tests;

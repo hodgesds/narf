@@ -1,0 +1,117 @@
+//! `SecurityMode::External`: an external supplicant's RSNA through the
+//! shared plan (mac80211 `ieee80211_mgd_assoc` with `req->ie` and
+//! `req->crypto`, `ieee80211_send_assoc`).
+use super::*;
+use narf_kernel_test::{kernel_test_in, TestResult};
+const OWN: [u8; 6] = [2, 0, 0, 0, 0, 1];
+const AP: [u8; 6] = [2, 0, 0, 0, 0, 2];
+
+fn rsne(akm: u8, mfpc: bool) -> Vec<u8> {
+    let mut ie = RsnIe::wpa2_psk_ccmp();
+    ie.akms = vec![Suite::standard(akm)];
+    if mfpc {
+        ie.rsn_capabilities |= rsn::RSN_CAP_MFP_CAPABLE;
+    }
+    ie.encode_body()
+}
+
+fn protected_bss() -> Bss {
+    let mut ies = vec![0, 4, b'n', b'a', b'r', b'f', 1, 4, 0x82, 0x84, 0x8b, 0x96];
+    let body = rsne(1, true);
+    ies.extend_from_slice(&[48, body.len() as u8]);
+    ies.extend_from_slice(&body);
+    Bss {
+        bssid: AP,
+        ssid: b"narf".to_vec(),
+        channel: 1,
+        band: None,
+        signal_dbm: None,
+        capability: 1 | 0x10,
+        beacon_interval: 100,
+        information_elements: ies,
+    }
+}
+
+fn smoke_shared_join_external_rsna_goes_out_as_given() -> TestResult {
+    let ciphers = rsn::Ciphers::LEGACY;
+    let options = JoinOptions::default().with_ciphers(ciphers);
+    let mode = SecurityMode::External { mfp: true };
+    let Ok(mut plan) =
+        JoinPlan::prepare_with_options(&protected_bss(), OWN, b"narf", mode, None, options)
+    else {
+        return TestResult::Fail("external RSNA refused on a protected BSS");
+    };
+    if !plan.pmf() || plan.akm().is_some() || plan.rsn_body().is_some() || plan.ciphers() != ciphers
+    {
+        return TestResult::Fail("external plan negotiated its own RSNA");
+    }
+    // 802.1X RSNE, RSNXE and an MDE, exactly as the supplicant sent them.
+    let station = rsne(1, true);
+    let mut elements = vec![48, station.len() as u8];
+    elements.extend_from_slice(&station);
+    elements.extend_from_slice(&[244, 1, 0x20, 54, 3, 0x12, 0x34, 0x01]);
+    if plan.append_sme_ies(&elements).is_err() {
+        return TestResult::Fail("supplicant RSNE/RSNXE/MDE refused");
+    }
+    if plan.start_authentication().is_err() {
+        return TestResult::Fail("external plan refused authentication");
+    }
+    let mut response = management(0xb0, AP, OWN);
+    response[16..22].copy_from_slice(&AP);
+    response.extend_from_slice(&[0, 0, 2, 0, 0, 0]);
+    let assoc = plan
+        .authentication_response(&response)
+        .ok()
+        .flatten()
+        .map(<[u8]>::to_vec);
+    let Some(assoc) = assoc else {
+        return TestResult::Fail("external plan built no association request");
+    };
+    if u16::from_le_bytes([assoc[24], assoc[25]]) & 0x10 == 0
+        || !assoc
+            .windows(elements.len())
+            .any(|w| w == elements.as_slice())
+        || assoc.iter().filter(|&&b| b == 48).count() == 0
+    {
+        return TestResult::Fail("Privacy or the supplicant's elements missing");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/association",
+    smoke_shared_join_external_rsna_goes_out_as_given
+);
+
+fn smoke_shared_join_external_rsna_admission() -> TestResult {
+    let mode = SecurityMode::External { mfp: false };
+    let mut open = protected_bss();
+    open.capability = 1;
+    open.information_elements.truncate(12);
+    if JoinPlan::prepare(&open, OWN, b"narf", mode).is_ok() {
+        return TestResult::Fail("external RSNA admitted on an open BSS");
+    }
+    let Ok(mut plan) = JoinPlan::prepare(&protected_bss(), OWN, b"narf", mode) else {
+        return TestResult::Fail("external RSNA refused");
+    };
+    if plan.pmf() {
+        return TestResult::Fail("MFP without NL80211_ATTR_USE_MFP");
+    }
+    if plan.append_sme_ies(&[127, 2, 0, 0]) != Err(Error::UnsupportedSecurity) {
+        return TestResult::Fail("external SME elements without an RSNE admitted");
+    }
+    let station = rsne(1, false);
+    let mut twice = vec![48, station.len() as u8];
+    twice.extend_from_slice(&station);
+    twice.extend_from_slice(&twice.clone());
+    if plan.append_sme_ies(&twice).is_ok() {
+        return TestResult::Fail("duplicate supplicant RSNE admitted");
+    }
+    if validate_sme_ies_for(&[54, 3, 1, 2, 3], SmeRsna::Wpa2Psk).is_ok() {
+        return TestResult::Fail("MDE admitted for an in-driver PSK owner");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/association",
+    smoke_shared_join_external_rsna_admission
+);

@@ -342,6 +342,12 @@ impl Requests {
         self.port.load(Ordering::Acquire) & PORT_CURRENT != 0
     }
 
+    /// The configured control port protocol of the current association.
+    pub fn control_protocol(&self) -> Option<u16> {
+        let port = self.port.load(Ordering::Acquire);
+        (port & PORT_CURRENT != 0).then_some(port as u16)
+    }
+
     fn ap(&self) -> Option<[u8; 6]> {
         let packed = self.peer.load(Ordering::Acquire);
         (packed & (1 << 63) != 0).then(|| core::array::from_fn(|i| (packed >> (8 * i)) as u8))

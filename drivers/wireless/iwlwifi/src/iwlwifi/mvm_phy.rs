@@ -778,8 +778,24 @@ impl super::Owner {
                 Pmf::Disabled
             },
         );
-        let options = match chosen {
-            Some((ciphers, _)) => options.with_ciphers(ciphers),
+        // An external supplicant chose its suites in its own RSNE
+        // (`cfg80211_crypto_settings`); they must be installable here.
+        let external = match security {
+            SecurityMode::External { .. } => Some(
+                super::super::sc_security::rsn_element(elements)
+                    .and_then(narf_wireless::rsn::RsnIe::decode_body)
+                    .and_then(|rsn| narf_wireless::rsn::Ciphers::of_station(&rsn))
+                    .filter(|c| {
+                        data.contains(&c.pairwise)
+                            && data.contains(&c.group)
+                            && (!security_mfp(security) || mgmt.contains(&c.group_mgmt))
+                    })
+                    .ok_or("MVM external RSNE cipher not installable")?,
+            ),
+            _ => None,
+        };
+        let options = match chosen.map(|(ciphers, _)| ciphers).or(external) {
+            Some(ciphers) => options.with_ciphers(ciphers),
             None => options,
         };
         let mut plan = JoinPlan::prepare_with_options(
@@ -1173,4 +1189,9 @@ impl super::Owner {
                 .is_some_and(|v| matches!(v.0, 2..=4))
             && super::super::parse_ucode(&self.firmware).is_ok_and(|p| p.api.has_capability(43))
     }
+}
+
+/// `NL80211_ATTR_USE_MFP` of an external-supplicant join.
+fn security_mfp(security: SecurityMode) -> bool {
+    matches!(security, SecurityMode::External { mfp: true })
 }

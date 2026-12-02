@@ -706,7 +706,14 @@ legacy SoftMAC management plan extracted from MT76. It validates bounded AP
 IEs, SSID, supported/basic rates and Open or WPA2-PSK/CCMP negotiation, builds
 open-authentication and association requests, and binds responses to the
 local/AP addresses, transaction phase, status and AID. `SecurityMode` carries
-no PMK. Fragmented responses (including a final fragment with nonzero
+no PMK. `SecurityMode::External { mfp }` is an external supplicant's RSNA
+(`SecurityConfig::External`): it requires a protected BSS with an RSNE,
+negotiates no AKM or RSNE of its own (`akm()`/`rsn_body()` are `None`),
+takes its suites from `JoinOptions::ciphers` and `pmf()` from `mfp`
+(`NL80211_ATTR_USE_MFP`); `append_sme_ies` then requires exactly one
+supplicant RSNE (`SmeRsna::External`), admits its RSNXE and FT
+MDE/FTE/TIE, and transmits them as given; the response RSNE is the
+supplicant's to validate. Fragmented responses (including a final fragment with nonzero
 SequenceControl fragment number) leave the phase unchanged.
 `mgmt_defrag::Reassembler` is the admission path for them: it reassembles
 unprotected unicast management MPDUs per IEEE802.11-2020 10.6/10.7 with

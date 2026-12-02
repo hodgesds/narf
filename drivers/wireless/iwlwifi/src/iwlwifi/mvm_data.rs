@@ -211,7 +211,9 @@ impl Owner {
             return false;
         }
         match policy().and_then(|p| self.data_ready(&p)) {
-            Ok(status) => !status.protected || self.security.ready(),
+            // An external supplicant's port gates each frame itself
+            // (external_sme.rs), so the data owner is usable before it opens.
+            Ok(status) => !status.protected || self.security.ready() || self.security.external(),
             Err(error) => {
                 let _ = self.data_failed::<()>(error);
                 false
@@ -564,14 +566,26 @@ impl Owner {
             Err(error) if self.phase == Phase::DataPrepared => return self.data_failed(error),
             Err(error) => return Err(error),
         };
-        if status.protected && !self.security.ready() {
-            return Err("MVM secured controlled port requires real RSNA and keys");
-        }
-        // EAPOL belongs to an authenticated security owner, never an ordinary
-        // Ethernet caller. Reject before sequence reservation or native I/O.
-        if ethernet.get(12..14) == Some(&[0x88, 0x8e]) {
-            return Err("MVM ordinary data producer cannot submit EAPOL");
-        }
+        let protected = if self.security.external() {
+            // tx.c ieee80211_build_hdr: a closed external port drops all but
+            // the control port protocol, which userspace may send on the
+            // netdev (no control_port_over_nl80211).
+            match self.external_tx(ethernet, false) {
+                Some(protected) => protected,
+                None => return Ok(()),
+            }
+        } else {
+            if status.protected && !self.security.ready() {
+                return Err("MVM secured controlled port requires real RSNA and keys");
+            }
+            // EAPOL belongs to an authenticated security owner, never an
+            // ordinary Ethernet caller. Reject before sequence reservation
+            // or native I/O.
+            if ethernet.get(12..14) == Some(&[0x88, 0x8e]) {
+                return Err("MVM ordinary data producer cannot submit EAPOL");
+            }
+            status.protected
+        };
         let qos = self.power.phy.negotiated.is_some();
         let tid = self.data_tid(ethernet);
         let data = self
@@ -599,7 +613,7 @@ impl Owner {
                 status.bssid,
                 sequence,
                 ethernet,
-                status.protected,
+                protected,
                 tid,
             )
         } else {
@@ -608,7 +622,7 @@ impl Owner {
                 status.bssid,
                 data.sequence,
                 ethernet,
-                status.protected,
+                protected,
             )
         }
         .ok_or("invalid MVM legacy Ethernet frame")?;

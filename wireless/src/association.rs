@@ -73,6 +73,15 @@ pub enum SecurityMode {
     Wpa3Sae {
         pwe: SaePwe,
     },
+    /// The supplicant runs in userspace (`SecurityConfig::External`): its
+    /// RSNE/RSNXE and FT elements arrive through
+    /// [`JoinPlan::append_sme_ies`] and go out as given; the plan
+    /// negotiates no AKM and holds no RSNE of its own. `mfp` is
+    /// `NL80211_ATTR_USE_MFP` (mac80211 `sta->mfp`); the data/BIP suites
+    /// are the owner's `JoinOptions::ciphers` (from that RSNE).
+    External {
+        mfp: bool,
+    },
 }
 
 impl SecurityMode {
@@ -683,6 +692,9 @@ pub enum SmeRsna {
     },
     /// WPA3-Personal: SAE, CCMP-128, PMF required.
     Wpa3Sae,
+    /// An external supplicant's RSNA: exactly one RSNE (transmitted as
+    /// given), and its RSNXE and FT (MDE/FTE/TIE) elements.
+    External,
 }
 
 /// The RSN element wpa_supplicant puts in a WPA2-Personal request
@@ -752,6 +764,7 @@ pub fn validate_sme_ies_for(bytes: &[u8], rsna: SmeRsna) -> Result<(), Error> {
             rsn.rsn_capabilities &=
                 !(rsn::RSN_CAP_PTKSA_REPLAY_COUNTER_MASK | rsn::RSN_CAP_GTKSA_REPLAY_COUNTER_MASK);
             let admitted = match rsna {
+                SmeRsna::External => true,
                 SmeRsna::Open => false,
                 SmeRsna::Wpa2Psk => rsn == RsnIe::wpa2_psk_ccmp(),
                 SmeRsna::Wpa2 { akm, mfp } => sme_wpa2_rsne(&rsn, akm, mfp),
@@ -763,6 +776,7 @@ pub fn validate_sme_ies_for(bytes: &[u8], rsna: SmeRsna) -> Result<(), Error> {
             Ok(())
         }
         244 if rsna == SmeRsna::Wpa3Sae && body == [rsn::RSNX_CAP_SAE_H2E] => Ok(()),
+        54..=56 | 244 if rsna == SmeRsna::External => Ok(()),
         54..=56 | 244 => Err(Error::UnsupportedSecurity),
         45 | 191 => Err(Error::UnsupportedRates),
         255 if body.is_empty() => Err(Error::InvalidBss),
@@ -776,7 +790,11 @@ pub fn validate_sme_ies_for(bytes: &[u8], rsna: SmeRsna) -> Result<(), Error> {
         221 if body.starts_with(&[0, 0x50, 0xf2, 2]) => Err(Error::UnsupportedRates),
         221 if body.len() < 3 => Err(Error::InvalidBss),
         _ => Ok(()),
-    })
+    })?;
+    if rsna == SmeRsna::External && !rsn_seen {
+        return Err(Error::UnsupportedSecurity);
+    }
+    Ok(())
 }
 fn management(subtype: u8, own: [u8; 6], peer: [u8; 6]) -> Vec<u8> {
     let mut frame = vec![0; 24];
@@ -850,6 +868,7 @@ impl JoinPlan {
                 mfp: self.wpa2.mfp,
             },
             SecurityMode::Wpa3Sae { .. } => SmeRsna::Wpa3Sae,
+            SecurityMode::External { .. } => SmeRsna::External,
         };
         validate_sme_ies_for(bytes, rsna)?;
         if self.cck14 {
@@ -890,10 +909,12 @@ impl JoinPlan {
             })?;
         }
         // The negotiated RSNE is already in the request; under SAE so is
-        // the owner's RSNXE (`SaeJoin::station_rsnxe`).
+        // the owner's RSNXE (`SaeJoin::station_rsnxe`). An external
+        // supplicant's RSNE/RSNXE are the only ones and go out as given.
         let own_rsnxe = rsna == SmeRsna::Wpa3Sae;
+        let external = rsna == SmeRsna::External;
         ies(bytes, |id, body| {
-            if id != 48 && !(own_rsnxe && id == 244) {
+            if external || id != 48 && !(own_rsnxe && id == 244) {
                 self.assoc.extend_from_slice(&[id, body.len() as u8]);
                 self.assoc.extend_from_slice(body);
             }
@@ -1245,7 +1266,9 @@ impl JoinPlan {
     /// True when the station RSNE advertises MFPC and the AP's RSNE does
     /// too: robust management frames are protected (always for SAE).
     pub fn pmf(&self) -> bool {
-        self.sae.is_some() || (self.security.is_wpa2() && self.wpa2.pmf)
+        self.sae.is_some()
+            || (self.security.is_wpa2() || matches!(self.security, SecurityMode::External { .. }))
+                && self.wpa2.pmf
     }
     fn prepare_inner(
         bss: &Bss,
@@ -1412,6 +1435,20 @@ impl JoinPlan {
                 if bss.capability & 0x10 != 0 || rsn.is_some() || wpa {
                     return Err(Error::UnsupportedSecurity);
                 }
+                None
+            }
+            SecurityMode::External { mfp } => {
+                // ieee80211_mgd_assoc: the supplicant chose AKM and suites
+                // from this RSNE; the owner only needs them installable.
+                if rsn.is_none() || bss.capability & 0x10 == 0 {
+                    return Err(Error::UnsupportedSecurity);
+                }
+                wpa2 = Wpa2Profile {
+                    akm: 0,
+                    mfp: 0,
+                    pmf: mfp,
+                    ciphers: options.ciphers.unwrap_or(rsn::Ciphers::LEGACY),
+                };
                 None
             }
             SecurityMode::Wpa2Psk => {
@@ -1898,6 +1935,9 @@ impl JoinPlan {
     }
 }
 
+#[cfg(any(test, feature = "kernel-test"))]
+#[path = "association_external_tests.rs"]
+mod external_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "association_tests.rs"]
 mod tests;

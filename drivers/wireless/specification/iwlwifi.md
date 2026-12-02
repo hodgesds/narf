@@ -5398,11 +5398,15 @@ layout checks.
 `rx.c::{ieee80211_frame_allowed,ieee80211_deliver_skb_to_local_stack}`,
 `tx.c::{ieee80211_build_hdr,ieee80211_tx_h_check_control_port_protocol,ieee80211_tx_control_port}`;
 the driver side is `mld/key.c::iwl_mld_add_key`/`iwl_mld_remove_key`
-(Bz/Sc) and the API89 mvm path's SEC_KEY_CMD (AX210). Code:
-`external_sme.rs`, `connection_external.rs`, `device.rs`.
+(Bz/Sc), the API89 mvm path's SEC_KEY_CMD (AX210) and, for AX200/AX201,
+`mvm/sta.c::{iwl_mvm_send_sta_key,iwl_mvm_send_sta_igtk}`. Code:
+`external_sme.rs`, `connection_external.rs` + `device.rs` (Gen3),
+`mvm_external.rs` + `mvm_device.rs` (Gen2), `module/netdev.rs` (Gen3
+iwlwifi.ko).
 
-**Advertised.** The Gen3 device returns true from
-`supports_external_supplicant` (nl80211 NEW_KEY/DEL_KEY/SET_STATION,
+**Advertised.** The Gen3 device, and the Gen2 device when its firmware
+has the station key path (`wpa2`: ADD_STA_KEY v2/v3 with TKIP_MIC_KEYS
+API, RX sync v1), return true from `supports_external_supplicant` (nl80211 NEW_KEY/DEL_KEY/SET_STATION,
 CONTROL_PORT_FRAME, `CONTROL_PORT_OVER_NL80211`), `supports_control_port_tx_status`
 and `supports_control_port_no_preauth`, as mac80211 does for every driver.
 The PSK/SAE offloads stay: a CONNECT with a PMK or SAE password keeps the
@@ -5441,6 +5445,26 @@ the RX replay floor, an identical key never reinstalled
 change; control-port TX completes with `CONTROL_PORT_FRAME_TX_STATUS`
 for a cookie. Link loss or a new CONNECT drops queued requests.
 
+**Gen2 (API77).** `Credential::External`: the shared JoinPlan's
+`SecurityMode::External { mfp }` builds the request with the supplicant's
+elements (RSNE first, as given) and the RSNE's suites; the RSNA owner
+starts without a session (`disable_tx(false)` after association) and its
+readiness is the port. Keys: ADD_STA_KEY (PTK slot 0, GTK slot id+1) with
+TX held by `disable_tx` around the change, BA retired and the RX epoch
+resynchronized; IGTK through MGMT_MCAST_KEY and host BIP; every key
+fingerprint enters the retired-key ledger, so reused material (which
+mac80211 would accept) fails closed. Control-port frames are sent on the
+management queue like the native EAPOL replies; the netdev may also send
+the control port protocol. BA/A-MSDU batching is not used while the port
+is closed or for the control protocol.
+
+**iwlwifi.ko (Gen3).** The module registers `FLAG_EXTERNAL_SME`, decodes
+`SECURITY_EXTERNAL` CONNECTs and takes `ADD_KEY`/`DEL_KEY`/`SET_AUTHORIZED`/
+`CONTROL_PORT_TX` events through the same admission; received control-port
+frames return as `CONTROL_PORT_RX`. The WIFI v2 host carries no
+control-port TX status, so the module wiphy does not report it. The Gen2
+module (`mvm_netdev.rs`) does not register `FLAG_EXTERNAL_SME` yet.
+
 **Not covered.** Roaming (CONNECT while connected) with an external
 supplicant returns -EOPNOTSUPP; P2P client, 6 GHz (SAE-H2E only), EHT and
 MLO keep the in-driver owner; extended key ID and BIGTK are not
@@ -5452,7 +5476,10 @@ advertised; WPA1/TKIP/WEP land with B6. Tests (unexecuted):
 `smoke_iwl_ext_requests_mirror_mac80211_errors`,
 `smoke_iwl_ext_key_sequence_and_suite_decoding`,
 `smoke_iwl_ext_connection_rx_retains_eapol`,
-`smoke_iwl_ext_connection_tx_follows_port`.
+`smoke_iwl_ext_connection_tx_follows_port`,
+`smoke_iwl_ext_gen2_ready_follows_port`, and in narf-wireless
+`smoke_shared_join_external_rsna_goes_out_as_given`,
+`smoke_shared_join_external_rsna_admission`.
 
 ### 3.90 Station power save (B8)
 

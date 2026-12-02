@@ -18,6 +18,9 @@ pub(in crate::iwlwifi) enum Credential {
     Psk(Zeroizing<[u8; 32]>),
     /// WPA3-Personal password for host SAE (sae_pwe 2) plus PMF.
     Sae(Zeroizing<Vec<u8>>),
+    /// An external supplicant: its elements (RSNE first) are the join's
+    /// `elements`; keys and the port come from `add_key`/SET_STATION.
+    External(alloc::boxed::Box<narf_wireless::ExternalSecurity>),
 }
 impl Credential {
     pub(in crate::iwlwifi) fn mode(&self) -> SecurityMode {
@@ -26,6 +29,9 @@ impl Credential {
             Credential::Psk(_) => SecurityMode::Wpa2Psk,
             Credential::Sae(_) => SecurityMode::Wpa3Sae {
                 pwe: narf_wireless::association::SaePwe::Both,
+            },
+            Credential::External(security) => SecurityMode::External {
+                mfp: security.use_mfp,
             },
         }
     }
@@ -482,6 +488,9 @@ impl Owner {
             }
             Credential::Sae(_) => {
                 future_heap::build(|| self.secure_sae_using(&mut nonce, &mut policy)).await?
+            }
+            Credential::External(security) => {
+                future_heap::build(|| self.secure_external_using(&security, &mut policy)).await?
             }
             Credential::Open => {}
         }

@@ -14,7 +14,7 @@
 //!
 //! The PMK, KCK and password stay inside the caller's `SaeSession`; this
 //! plan only binds frames to the retained addresses and transaction state.
-use super::{management, Error, JoinPlan, Phase};
+use super::{management, Error, JoinPlan, Phase, SecurityMode};
 use crate::eapol::KeyMgmt;
 use crate::rsn::{self, RsnIe, Suite};
 use crate::sae::{SaeError, SaeSession, SaeState};
@@ -473,7 +473,9 @@ impl JoinPlan {
                 .iter()
                 .any(|own| RsnIe::decode_body(own).as_ref() == Some(&got));
         }
-        self.security.is_wpa2() && got == self.wpa2.rsne(false)
+        // An external supplicant validates the AP's RSNE itself.
+        matches!(self.security, SecurityMode::External { .. })
+            || self.security.is_wpa2() && got == self.wpa2.rsne(false)
     }
 }
 
