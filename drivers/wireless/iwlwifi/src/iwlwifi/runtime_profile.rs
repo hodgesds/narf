@@ -181,11 +181,13 @@ impl Hardware {
         }
         Ok(())
     }
-    #[cfg(feature = "builtin")]
+    /// Also the MLD-API monitor station (`monitor_session.rs`), which the
+    /// module build carries.
     pub(in crate::iwlwifi) async fn ap_peer(
         &mut self,
         peer: &[u8; 104],
     ) -> Result<(), &'static str> {
+        #[cfg(feature = "builtin")]
         if let Some(adapter) = &self.ap_gen2 {
             let (id, body) = adapter.peer(peer)?;
             let receipt = self.command(1, 0x18, &body).await?;
@@ -202,11 +204,12 @@ impl Hardware {
         }
         Ok(())
     }
-    #[cfg(feature = "builtin")]
+    /// Also the MLD-API monitor PHY context (`monitor_session.rs`).
     pub(in crate::iwlwifi) async fn ap_phy(
         &mut self,
         canonical: &[u8; 32],
     ) -> Result<(), &'static str> {
+        #[cfg(feature = "builtin")]
         if let Some(adapter) = &self.ap_gen2 {
             let (body, rlc) = adapter.phy(canonical)?;
             if !self.command(1, 8, &body).await?.payload.is_empty() {

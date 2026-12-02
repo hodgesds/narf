@@ -1120,8 +1120,17 @@ impl WirelessNetIface for ModuleWiphy {
     /// Any explicitly supplied MONITOR_FLAGS mask is refused — the built-in
     /// mt76 driver's trait default, so ACTIVE/injection, error-frame and
     /// cooked/control requests never reach the module. Absent flags select
-    /// the module's passive raw OTHER_BSS/CONTROL profile.
-    fn validate_monitor_flags(&self, _flags: u32) -> Result<(), WirelessError> {
+    /// the module's passive raw OTHER_BSS/CONTROL profile. A module with
+    /// `ext::MONITOR_FLAGS` (iwlwifi's fixed listener filter) also takes a
+    /// mask of only CONTROL / OTHER_BSS, as the built-in iwlwifi does; no
+    /// event is sent, the listener passes both anyway.
+    fn validate_monitor_flags(&self, flags: u32) -> Result<(), WirelessError> {
+        if self.ext & wire::ext::MONITOR_FLAGS != 0
+            && self.info.lock().modes.contains(WirelessModes::MONITOR)
+            && flags & !wire::ext::MONITOR_FLAGS_PASSIVE == 0
+        {
+            return Ok(());
+        }
         Err(WirelessError::NotSupported)
     }
 

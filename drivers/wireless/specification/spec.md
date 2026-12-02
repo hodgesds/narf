@@ -1666,7 +1666,12 @@ copy-mode host services").
   `DISCONNECTED` when a failed reassociation also lost the old link.
   Any registered module may report its hardware kill state as `RFKILL`
   (0x0f, `blocked u8 | reserved u8[3]`), which the shell passes to
-  `rfkill::set_hw_blocked` (`wiphy_rfkill_set_hw_state`).
+  `rfkill::set_hw_blocked` (`wiphy_rfkill_set_hw_state`). With
+  `ext::MONITOR_FLAGS` (bit 5) on a MONITOR-capable wiphy the shell's
+  `validate_monitor_flags` admits a mask of only CONTROL / OTHER_BSS (none
+  included): the module's listener passes both whatever the mask
+  (iwlwifi.ko). No event is sent; without the bit every explicit mask is
+  refused.
 - **Not carried (version 2).** The frame-level userspace MLME
   (AUTHENTICATE/ASSOCIATE) is refused; so are AP/P2P GO and the virtual
   interfaces. Those are a later protocol version. Station power save is carried for a module that sets

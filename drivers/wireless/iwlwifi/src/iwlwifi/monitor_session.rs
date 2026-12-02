@@ -12,13 +12,20 @@ use super::{
     runtime::Hardware,
     station_api,
 };
+#[cfg(feature = "builtin")]
 use alloc::{collections::VecDeque, vec::Vec};
+#[cfg(feature = "builtin")]
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "builtin")]
 use narf_lib::sync::IrqSafeSpinLock;
+#[cfg(feature = "builtin")]
 use narf_wireless::monitor::Channel;
 
 /// Netdev-side monitor state shared by the Gen2 and Gen3 netdevs: the
 /// selected channel (`local->monitor_chanreq`) and the capture generation.
+/// The module build keeps its own (`module/monitor.rs`): its capture token
+/// is the KABI's, and it carries no injection hook.
+#[cfg(feature = "builtin")]
 pub(super) struct Host {
     pub capable: bool,
     pub channel: IrqSafeSpinLock<Option<Channel>>,
@@ -38,12 +45,15 @@ pub(super) struct Host {
 
 /// Injected frames buffered between the netdev hook and the pump (the
 /// mac80211 TXQ depth is not modelled; a full buffer drops, NET_XMIT_DROP).
+#[cfg(feature = "builtin")]
 const INJECT_DEPTH: usize = 32;
 
 /// The last injection cookie issued by any host: cookies are unique across
 /// Gen2 and Gen3 netdevs, so a hook can find its device by cookie.
+#[cfg(feature = "builtin")]
 static INJECT_COOKIE: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(feature = "builtin")]
 impl Host {
     pub fn new(capable: bool) -> Self {
         Self {
@@ -129,12 +139,25 @@ impl Session {
     /// MAC (LISTENER) → link → PHY → link activation → monitor station →
     /// its queue, each with its firmware receipt. A failure leaves the
     /// caller's ordinary transport stop to retire partial contexts.
+    #[cfg(feature = "builtin")]
     pub async fn start(
         hw: &mut Hardware,
         plan: Plan,
         own: [u8; 6],
         policy: &super::mld_policy::Source,
         tx_chains: u32,
+    ) -> Result<Self, &'static str> {
+        Self::start_listener(hw, plan, own, Some((policy, tx_chains))).await
+    }
+
+    /// [`Session::start`]; `injection` (the policy source and TX chains)
+    /// absent leaves the listener receive-only: no emission program, no TX
+    /// power command and no injector, as the built-in without permission.
+    pub async fn start_listener(
+        hw: &mut Hardware,
+        plan: Plan,
+        own: [u8; 6],
+        injection: Option<(&super::mld_policy::Source, u32)>,
     ) -> Result<Self, &'static str> {
         if !supported(hw) {
             return Err("native monitor command consumer unsupported");
@@ -181,15 +204,23 @@ impl Session {
         .await?;
         hw.ap_peer(&monitor_wire::station(0)).await?;
         let queue = hw.allocate_tx(0, monitor_wire::TID).await?;
-        let injector = if emission(hw, &plan, policy).await? {
-            Some(super::monitor_inject::Injector {
-                width_mhz: plan.width_mhz(),
-                two_ghz: plan.primary.band == super::native_band::Band::Two,
-                tx_chains,
-                rates_version: rates,
-            })
-        } else {
-            None
+        let injector = match injection {
+            #[cfg(feature = "builtin")]
+            Some((policy, tx_chains)) => {
+                if emission(hw, &plan, policy).await? {
+                    Some(super::monitor_inject::Injector {
+                        width_mhz: plan.width_mhz(),
+                        two_ghz: plan.primary.band == super::native_band::Band::Two,
+                        tx_chains,
+                        rates_version: rates,
+                    })
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(feature = "builtin"))]
+            Some(_) => None,
+            None => None,
         };
         hw.source_fence()?.invoke(|| Ok(()))?;
         Ok(Self {
@@ -204,6 +235,7 @@ impl Session {
 /// A frame mac80211 would drop (radiotap, extent, rate width) or one the
 /// emission program refuses is dropped; only a failed transport is an
 /// error, which stops the listener.
+#[cfg(feature = "builtin")]
 pub(super) fn drain_injection(
     host: &Host,
     hw: &mut Hardware,
@@ -239,6 +271,7 @@ pub(super) fn drain_injection(
 /// installs an initiating (AP-class) program on the primary at the lowest
 /// subchannel ceiling and programs that TX power, as the AP owner does.
 /// `Ok(false)` leaves the listener receive-only.
+#[cfg(feature = "builtin")]
 async fn emission(
     hw: &mut Hardware,
     plan: &Plan,

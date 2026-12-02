@@ -681,6 +681,10 @@ pub struct Hardware {
     p2p: p2p::State,
     #[cfg(feature = "builtin")]
     ap_gen2: Option<super::ap_gen2_wire::Adapter>,
+    /// Module build: the API77 legacy station/PHY ABI facts read (the
+    /// adapter itself is not retained: the module carries no AP role).
+    #[cfg(feature = "module")]
+    gen2_listener_abi: bool,
     mld_link: Option<alloc::sync::Arc<super::sc_mlo::Binding>>,
     eht_source: Option<super::sc_eht::Source>,
     bios_versions: Vec<u8>,
@@ -850,6 +854,8 @@ impl Hardware {
             p2p: p2p::State::new(&parsed.api),
             #[cfg(feature = "builtin")]
             ap_gen2: None,
+            #[cfg(feature = "module")]
+            gen2_listener_abi: false,
             mld_link: None,
             eht_source: None,
             bios_versions: parsed.api.bios_commands.unwrap_or(&[]).to_vec(),
@@ -874,6 +880,28 @@ impl Hardware {
             bz: None,
             mld_station: sc,
         })
+    }
+
+    /// The API77 listener's ABI tuple (`ap_gen2_wire::Adapter`: STA_TYPE,
+    /// ADD_STA v12, the legacy PHY), which the Gen2 monitor requires. Built
+    /// in it is the retained AP consumer itself.
+    pub(in crate::iwlwifi) fn gen2_listener_abi(&self) -> bool {
+        #[cfg(feature = "builtin")]
+        return self.ap_legacy_selected();
+        #[cfg(feature = "module")]
+        return self.gen2_listener_abi;
+    }
+
+    /// Module build: record the API77 listener ABI facts at NVM time
+    /// (`retain_gen2_ap_adapter`'s read, without retaining an AP consumer,
+    /// so the station paths still see `ap_legacy_selected() == false`).
+    #[cfg(feature = "module")]
+    pub(in crate::iwlwifi) fn read_gen2_listener_abi(
+        &mut self,
+        api: &super::firmware_api::FirmwareApi<'_>,
+        nvm: &super::station_api::Nvm,
+    ) {
+        self.gen2_listener_abi = super::ap_gen2_wire::Adapter::read(api, nvm).is_ok();
     }
 
     pub(super) fn gen2_profile(&mut self) -> Result<super::gen2_profile::Profile, &'static str> {

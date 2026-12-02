@@ -21,14 +21,17 @@
 //!   statistics and survey, the user TX power;
 //! - [`system_pm`] — system sleep (`narf_register_device_pm`), with
 //!   [`wowlan`]'s D3 configuration for an associated station;
+//! - [`monitor`] — monitor mode for both radios (`SET_IFTYPE` /
+//!   `SET_MONITOR_CHANNEL`, the receive-only listener, AF_PACKET capture);
 //! - [`absent`] — the roles the module does not carry, as uninhabited types.
 //!
-//! Scope is every id of the built-in table. Built in only: AP/P2P/monitor,
-//! scheduled scan and net-detect, MLO further links, roaming, and BIOS
-//! SAR/PPAG.
+//! Scope is every id of the built-in table. Built in only: AP/P2P, monitor
+//! injection, scheduled scan and net-detect, MLO further links, Gen2
+//! roaming, and BIOS SAR/PPAG.
 
 pub(crate) mod absent;
 pub mod kernel;
+pub(crate) mod monitor;
 pub(crate) mod mvm_netdev;
 pub(crate) mod netdev;
 pub(crate) mod pci;

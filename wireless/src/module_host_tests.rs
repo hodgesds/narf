@@ -1163,6 +1163,75 @@ kernel_test_in!(
     smoke_module_host_monitor_advertised_and_flags_refused
 );
 
+/// `ext::MONITOR_FLAGS` (iwlwifi.ko's fixed listener filter) admits a
+/// MONITOR_FLAGS mask of only CONTROL / OTHER_BSS, none included; every
+/// other flag stays refused, and so does any mask without the MONITOR mode.
+fn smoke_module_host_monitor_flags_follow_ext_flags() -> TestResult {
+    narf_scheduler::__reset_queues_for_test();
+    let Some(f) = scripted_fixture(3) else {
+        return TestResult::Fail("test fixture install failed");
+    };
+    let mut request = register_request(
+        f.ifindex,
+        f.mac,
+        0x5,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    request.extend_from_slice(&wire::ext::MONITOR_FLAGS.to_le_bytes());
+    if report(f.id, OP_REGISTER_WIPHY, &request) != 0 {
+        return TestResult::Fail("extended monitor REGISTER_WIPHY refused");
+    }
+    let Some(shell) = find_shell(f.mac) else {
+        return TestResult::Fail("extended shell not published");
+    };
+    let passive = wire::ext::MONITOR_FLAGS_PASSIVE;
+    if shell.validate_monitor_flags(0).is_err()
+        || shell.validate_monitor_flags(1 << 3).is_err()
+        || shell.validate_monitor_flags(passive).is_err()
+    {
+        return TestResult::Fail("CONTROL / OTHER_BSS refused with ext::MONITOR_FLAGS");
+    }
+    // FCSFAIL (1), PLCPFAIL (2), COOK_FRAMES (5), ACTIVE (6).
+    if [1u32 << 1, 1 << 2, 1 << 5, 1 << 6, passive | 1 << 6]
+        .iter()
+        .any(|&flags| shell.validate_monitor_flags(flags).is_ok())
+    {
+        return TestResult::Fail("an active or error-frame flag accepted");
+    }
+    let Some(g) = scripted_fixture(3) else {
+        return TestResult::Fail("second fixture install failed");
+    };
+    let mut station = register_request(
+        g.ifindex,
+        g.mac,
+        0x1,
+        0x1,
+        FLAG_PSK_OFFLOAD | FLAG_REPORTS_DISCONNECT | FLAG_EXTENDED,
+        4,
+        &[crate::CIPHER_SUITE_CCMP],
+        &[(2412, &[1, 6, 11])],
+    );
+    station.extend_from_slice(&wire::ext::MONITOR_FLAGS.to_le_bytes());
+    if report(g.id, OP_REGISTER_WIPHY, &station) != 0 {
+        return TestResult::Fail("station REGISTER_WIPHY refused");
+    }
+    let Some(plain) = find_shell(g.mac) else {
+        return TestResult::Fail("station shell not published");
+    };
+    if plain.validate_monitor_flags(0).is_ok() {
+        return TestResult::Fail("monitor flags admitted without the MONITOR mode");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "wireless/module-host",
+    smoke_module_host_monitor_flags_follow_ext_flags
+);
+
 /// `SET_IFTYPE` / `SET_MONITOR_CHANNEL` reach the module as the new events
 /// with the documented payloads; unadvertised roles and monitor channel
 /// selection while in station mode never reach it.

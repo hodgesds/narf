@@ -33,7 +33,11 @@
 //!   retained restart on resume;
 //! - **station extensions** (`module/station_ext.rs`) — CQM, channel
 //!   switch and Michael MIC failure events, station statistics and survey,
-//!   the user TX power, as `step_native` raises and applies them.
+//!   the user TX power, as `step_native` raises and applies them;
+//! - **monitor** (`module/monitor.rs`) — `mvm_monitor_device.rs`'s
+//!   down-only role switch and channel, and on administrative UP the
+//!   receive-only API77 listener (`Owner::monitor_start` without a power
+//!   source) with its captures published to AF_PACKET.
 //!
 //! Every operation runs under `begin`'s fence: the executable/PCI source,
 //! the current regulatory domain's channel policy and, for maintenance and
@@ -57,6 +61,8 @@ use narf_wireless::{BssInfo, ScanRequest, WirelessError};
 use zeroize::Zeroizing;
 
 use super::super::connection::AuthMethod;
+use super::super::monitor_rx::{Capture, Decoder, Layout};
+use super::super::monitor_session::Session;
 use super::super::mvm_boot::{
     self, Credential, LegacyReceive, Owner, Phase, PowerEmission, TxPowerSource,
 };
@@ -68,6 +74,7 @@ use super::kernel::narf_firmware::{self, FirmwareBlob};
 use super::kernel::narf_lib::mutex::Mutex;
 use super::kernel::narf_lib::sync::IrqSafeSpinLock;
 use super::kernel::narf_time;
+use super::monitor;
 use super::netdev::{self, ffi, wifi, ConnectRequest};
 use super::station_ext;
 use super::wowlan;
@@ -182,6 +189,8 @@ struct State {
     pending: Option<Vec<u8>>,
     /// When the last scan started (its observations' age bound).
     scan_time: Option<u64>,
+    /// The running monitor listener (`mvm_monitor_device.rs`).
+    monitor: Option<Box<Session>>,
 }
 
 /// One bound Gen2 radio (module build).
@@ -225,6 +234,8 @@ struct Radio {
     wowlan: Box<wowlan::Host>,
     tx: IrqSafeSpinLock<VecDeque<Vec<u8>>>,
     last_scan: IrqSafeSpinLock<Vec<BssInfo>>,
+    /// Monitor mode (`mvm_monitor_device.rs`'s netdev state).
+    monitor: Box<monitor::Host>,
 }
 
 static RADIO: IrqSafeSpinLock<Option<Arc<Radio>>> = IrqSafeSpinLock::new(None);
@@ -696,6 +707,14 @@ impl Radio {
         if self.suspended.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        // `monitor_hold`: a running listener stops first (terminal), so the
+        // stopped owner is restarted on resume.
+        {
+            let mut state = self.state.lock().await;
+            if state.monitor.is_some() {
+                self.monitor_stop(&mut state).await;
+            }
+        }
         // `__iwl_mvm_suspend` with a WoWLAN configuration: an associated
         // station enters D3; an idle one (no net-detect here) takes the
         // ordinary quiesce/stop below. A D3 entry failure aborts suspend.
@@ -840,6 +859,11 @@ impl Radio {
         // (the built-in `platform_step`).
         if let Some(killed) = state.owner.radio_kill_changed() {
             reports.push(station_ext::rfkill(killed));
+        }
+        // Monitor mode runs the listener only: no station work.
+        if self.monitor.active() {
+            crate::future_heap::build(|| self.monitor_step(state)).await;
+            return (Vec::new(), Vec::new(), false, false);
         }
         if self.terminal.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
             return (Vec::new(), Vec::new(), false, false);
@@ -1099,6 +1123,143 @@ impl Radio {
         }
     }
 
+    // ── Monitor (`mvm_monitor_device.rs`) ─────────────────────────────
+
+    fn monitor_plan(
+        &self,
+        owner: &Owner,
+        channel: narf_wireless::monitor::Channel,
+    ) -> Result<super::super::monitor_wire::Plan, WirelessError> {
+        let (_, nvm) = owner.identity().ok_or(WirelessError::HardwareError)?;
+        super::super::monitor_wire::Plan::new(channel, nvm.phy, &self.channels, &[])
+    }
+
+    /// `monitor_stop_locked`: drop the capture and the listener, then the
+    /// owner's bounded transport stop; the failed owner is restarted
+    /// (`Operation::Recover`) by the next listener or station operation.
+    async fn monitor_stop(&self, state: &mut State) {
+        self.monitor.end();
+        state.monitor = None;
+        let _ = self.down(true);
+        let _ = state.owner.monitor_stop().await;
+    }
+
+    /// `monitor_start_locked`, receive-only (no power source, so no
+    /// emission program): the listener's firmware sequence, then the
+    /// capture only after its receipts.
+    async fn monitor_start(&self, state: &mut State) {
+        let plan = self
+            .monitor
+            .channel()
+            .and_then(|channel| self.monitor_plan(&state.owner, channel).ok());
+        let Some(plan) = plan else {
+            self.monitor.refuse();
+            return;
+        };
+        let policy = super::super::mld_policy::Source::native();
+        let started = {
+            let owner = &mut state.owner;
+            crate::future_heap::build(|| owner.monitor_start(plan, None, &policy)).await
+        };
+        let rates = state.owner.monitor_rates();
+        let hw = state.owner.monitor_hardware();
+        let (band_in_rx, no_data) = (
+            hw.band_in_rx_supported(),
+            hw.version(5, 0xf5).map_or(0, |v| v.1),
+        );
+        let capture = rates.and_then(|rates| {
+            Capture::new(Decoder::Mvm, Layout::V1, rates, band_in_rx)
+                .map(|capture| capture.with_no_data_version(no_data))
+        });
+        let (Ok((queue, _)), Some(capture)) = (started, capture) else {
+            netdev::log(format_args!("Gen2 monitor listener start failed"));
+            self.monitor.refuse();
+            self.monitor_stop(state).await;
+            return;
+        };
+        if !self.monitor.begin() {
+            self.monitor_stop(state).await;
+            return;
+        }
+        state.monitor = Some(Box::new(Session {
+            capture,
+            queue,
+            injector: None,
+        }));
+    }
+
+    /// `monitor_step` built in: follow administrative UP/DOWN (restarting a
+    /// failed owner first), then copy REPLY_RX_MPDU_CMD and RX_NO_DATA_NOTIF
+    /// captures as radiotap to AF_PACKET.
+    async fn monitor_step(&self, state: &mut State) {
+        let want = self.monitor.wanted() && self.source.invoke(|| Ok(())).is_ok();
+        let running = state.monitor.is_some();
+        if want != running {
+            if !want {
+                self.monitor_stop(state).await;
+            } else if !self.monitor.refused() {
+                if state.owner.station_failed() {
+                    // `Operation::Recover` requires the terminal station flag.
+                    if !self.terminal.load(Ordering::Acquire) {
+                        let _ = self.down(true);
+                    }
+                    if self.recover(state).await.is_err() {
+                        self.monitor.refuse();
+                    }
+                    return;
+                }
+                self.monitor_start(state).await;
+            }
+            return;
+        }
+        if !running {
+            if !state.owner.station_failed() {
+                let _ = state.owner.station_poll_idle();
+            }
+            state.owner.monitor_hardware().notifications.clear();
+            return;
+        }
+        let frames = {
+            let State { owner, monitor, .. } = &mut *state;
+            let Some(session) = monitor.as_mut() else {
+                return;
+            };
+            let hw = owner.monitor_hardware();
+            if hw.poll().is_err() {
+                None
+            } else {
+                hw.retire_transmits();
+                let mut frames = Vec::new();
+                for _ in 0..64 {
+                    let Some(packet) = hw.notifications.pop_front() else {
+                        break;
+                    };
+                    let frame = match (packet.header.group_id, packet.header.cmd) {
+                        (0, 0xc1) => session
+                            .capture
+                            .capture(&packet.payload, packet.receive_queue),
+                        // RX_NO_DATA_NOTIF, default queue only (iwl_mvm_rx_mq).
+                        (5, 0xf5) if packet.receive_queue == 0 => {
+                            session.capture.no_data(&packet.payload)
+                        }
+                        _ => None,
+                    };
+                    frames.extend(frame);
+                }
+                Some(frames)
+            }
+        };
+        match frames.map(|frames| self.monitor.publish(frames)) {
+            Some(true) => {}
+            // A stale token: stop; the next pass restarts while still UP.
+            Some(false) => self.monitor_stop(state).await,
+            None => {
+                self.monitor.refuse();
+                self.monitor_stop(state).await;
+            }
+        }
+    }
+
     /// Unsolicited carrier loss (`notify_disconnect(name, 1, false)`).
     fn report_loss(&self) {
         let _ = self.report(
@@ -1180,12 +1341,31 @@ pub(super) fn event_callback(_dev: u64, event: u32, payload: *const u8, len: usi
         // SAFETY: the gate lends `len` readable bytes for the call.
         unsafe { core::slice::from_raw_parts(payload, len) }.to_vec()
     };
-    if radio.suspended.load(Ordering::Acquire)
+    // A monitor netdev scans and joins nothing (`Device::scan` built in).
+    if (radio.suspended.load(Ordering::Acquire) || radio.monitor.active())
         && matches!(event, wifi::EVENT_SCAN_REQUEST | wifi::EVENT_CONNECT)
     {
         return EBUSY;
     }
     match event {
+        monitor::EVENT_SET_IFTYPE => {
+            let busy = radio.link_up()
+                || radio.connected_bssid().is_some()
+                || radio.suspended.load(Ordering::Acquire)
+                || radio.state.try_lock().is_none_or(|state| {
+                    state.monitor.is_some()
+                        || state.owner.phase() != Phase::Configured && !state.owner.station_failed()
+                });
+            radio
+                .monitor
+                .set_mode(&bytes, busy, monitor::default_channel(&radio.channels))
+        }
+        monitor::EVENT_SET_MONITOR_CHANNEL => match radio.state.try_lock() {
+            Some(state) => radio
+                .monitor
+                .set_channel(&bytes, |channel| radio.monitor_plan(&state.owner, channel)),
+            None => EBUSY,
+        },
         wifi::EVENT_SCAN_REQUEST => {
             let Some(request) = netdev::decode_scan_request(&bytes) else {
                 return EINVAL;
@@ -1370,7 +1550,12 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&radio.ifindex.to_le_bytes());
     out.extend_from_slice(&radio.mac);
-    out.extend_from_slice(&wifi::MODE_STATION.to_le_bytes());
+    let modes = if radio.monitor.capable {
+        wifi::MODE_STATION | monitor::MODE_MONITOR
+    } else {
+        wifi::MODE_STATION
+    };
+    out.extend_from_slice(&modes.to_le_bytes());
     out.push(hw);
     out.push(ciphers.len() as u8);
     out.push(bands.len() as u8);
@@ -1391,6 +1576,10 @@ fn encode_register_wiphy(radio: &Radio) -> Vec<u8> {
     let mut ext = station_ext::EXT;
     if radio.wowlan.api().is_some() {
         ext |= narf_wireless::module_wire::ext::WOWLAN;
+    }
+    // `monitor_wire::flags_supported`: CONTROL and OTHER_BSS.
+    if radio.monitor.capable {
+        ext |= narf_wireless::module_wire::ext::MONITOR_FLAGS;
     }
     out.extend_from_slice(&ext.to_le_bytes());
     out
@@ -1431,6 +1620,7 @@ pub(crate) async fn start(
     let he = owner.supports_native_he_contract();
     // `wiphy->wowlan` (`mvm_device`'s `wowlan_capable`).
     let wowlan_api = owner.wowlan_capable();
+    let monitor_capable = owner.monitor_capable();
     let stopping = Arc::new(AtomicBool::new(false));
     owner.bind_station_stop(stopping.clone());
     netdev::log(format_args!(
@@ -1476,6 +1666,7 @@ pub(crate) async fn start(
             owner,
             pending: None,
             scan_time: None,
+            monitor: None,
         }),
         terminal: AtomicBool::new(false),
         suspended: AtomicBool::new(false),
@@ -1493,6 +1684,7 @@ pub(crate) async fn start(
         wowlan: wowlan::Host::boxed(wowlan_api),
         tx: IrqSafeSpinLock::new(VecDeque::new()),
         last_scan: IrqSafeSpinLock::new(Vec::new()),
+        monitor: monitor::Host::boxed(monitor_capable, ifindex),
     });
     let rc = radio.report(wifi::OP_REGISTER_WIPHY, &encode_register_wiphy(&radio));
     if let Some((opcode, record)) = radio

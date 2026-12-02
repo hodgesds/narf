@@ -52,8 +52,20 @@ pub mod ext {
     /// the outcome is `CONNECT_RESULT`, followed by `DISCONNECTED` when a
     /// failed reassociation also lost the old link.
     pub const ROAM: u32 = 1 << 4;
+    /// The module's monitor listener passes control frames and other BSSs'
+    /// traffic whatever the mask (iwlwifi's fixed `MAC_CFG_FILTER_PROMISC |
+    /// ACCEPT_CONTROL_AND_MGMT` listener), so the shell's
+    /// `validate_monitor_flags` admits a MONITOR_FLAGS mask of only
+    /// `NL80211_MNTR_FLAG_CONTROL` / `OTHER_BSS` (none included). Without
+    /// the bit every explicit mask stays refused. Only meaningful with the
+    /// MONITOR mode bit.
+    pub const MONITOR_FLAGS: u32 = 1 << 5;
     /// Every bit this host knows.
-    pub const KNOWN: u32 = CQM_RSSI | STATION_STATS | TX_POWER | WOWLAN | ROAM;
+    pub const KNOWN: u32 = CQM_RSSI | STATION_STATS | TX_POWER | WOWLAN | ROAM | MONITOR_FLAGS;
+
+    /// The MONITOR_FLAGS mask [`MONITOR_FLAGS`] admits:
+    /// `1 << NL80211_MNTR_FLAG_CONTROL | 1 << NL80211_MNTR_FLAG_OTHER_BSS`.
+    pub const MONITOR_FLAGS_PASSIVE: u32 = (1 << 3) | (1 << 4);
 }
 
 /// CQM report: `kind u8 | high u8 | reserved u16 | level_dbm i32`. Kind

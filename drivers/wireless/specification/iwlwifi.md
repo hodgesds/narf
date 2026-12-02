@@ -7877,6 +7877,43 @@ Linux's SAR profile selection remain open. Tests (unexecuted):
 `smoke_iwl_bios_scalar_tables_follow_linux` (extended).
 
 
+### 3.175 iwlwifi.ko monitor mode (B29, part; Gen2 and Gen3)
+
+**Linux.** As §3.110 / §3.111: `WANT_MONITOR_VIF`, a monitor never paired
+with another vif, the LISTENER MAC with its fixed promiscuous filter, the
+monitor/sniffer station and its TID-8 queue, and mac80211's radiotap RX.
+
+**Module.** `module/monitor.rs` carries the netdev side for both radios over
+the `WIFI` host's `SET_IFTYPE` (station 2 / monitor 6) and
+`SET_MONITOR_CHANNEL` events and the `narf_netif_set_link_layer` /
+`narf_netif_monitor_*` exports, the path `mt76.ko` uses. MONITOR (mode bit
+4) is advertised exactly when the built-in one is: Gen3 on
+`monitor_session::supported`, Gen2 on `Owner::monitor_capable` (the API77
+ABI tuple is read at NVM time without retaining an AP consumer, so the
+module's station paths are unchanged). The role switch is down-only and is
+refused while associated, suspended, with a capture running or a station
+owner mid-operation; entering keeps cfg80211's default chandef unless a
+channel is kept. `SET_MONITOR_CHANNEL` is validated by `monitor_wire::Plan`
+against the NVM. On administrative UP with the radiotap link layer the
+service step starts the listener (Gen3 `Session::start_listener`, Gen2
+`Owner::monitor_start` with no power source) after a restart when the
+transport is stopped, and only after its receipts takes the kernel capture
+token. REPLY_RX_MPDU_CMD and RX_NO_DATA_NOTIF captures (§3.110, §3.114) go
+to AF_PACKET. DOWN, mode change, system suspend or a failure retire the
+token and run the bounded transport stop; the next listener or station
+operation restarts the firmware. A failed start is not retried until DOWN
+or a new channel. Scan and connect are refused (`-EBUSY`) in monitor mode,
+as built in. The module registers `ext::MONITOR_FLAGS`
+(drivers/wireless/specification/spec.md §4.1): the shell then takes a
+MONITOR_FLAGS mask of CONTROL / OTHER_BSS only (`monitor_wire::flags_supported`).
+
+**Not covered.** Injection (§3.112 / §3.113): the KABI has no monitor TX
+hook, so the listener holds no emission program. The MU-MIMO air sniffer
+(§3.117): the host carries no MU_MIMO_GROUP_DATA / follow address. Tests
+(unexecuted): `wireless/module-host`
+`smoke_module_host_monitor_flags_follow_ext_flags`; the module listener
+itself is reached only through the module loader.
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`

@@ -62,7 +62,7 @@ impl Owner {
     /// ABI tuple (`ap_gen2_wire::Adapter`, incl. STA_TYPE and ADD_STA v12),
     /// DQA queue allocation v3 and rate format v2 RX metadata.
     pub(in crate::iwlwifi) fn monitor_capable(&self) -> bool {
-        self.hardware.ap_legacy_selected()
+        self.hardware.gen2_listener_abi()
             && self.hardware.version(5, 0x17).map(|v| v.0) == Some(3)
             && self.channel.monitor_supported()
             && super::super::sc_he::mvm_rates_version(&self.hardware) == Some(2)
@@ -337,6 +337,12 @@ impl Owner {
 
     /// The bounded transport stop that retires every listener context, as
     /// the AP owner's `ap_stop` does.
+    /// The running listener's transport, for the netdev's capture pass
+    /// (`ap_hardware` built in, which the module build does not carry).
+    pub(in crate::iwlwifi) fn monitor_hardware(&mut self) -> &mut super::super::runtime::Hardware {
+        &mut self.hardware
+    }
+
     pub(in crate::iwlwifi) async fn monitor_stop(&mut self) -> Result<(), &'static str> {
         self.hardware.clear_rf_policy();
         self.station_fail();

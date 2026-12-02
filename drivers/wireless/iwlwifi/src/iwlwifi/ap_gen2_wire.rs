@@ -1,11 +1,9 @@
 //! API77's actual legacy command/RX consumer. Retaining these ABI facts
 //! grants no AP role, power, key, beacon or controlled-port authority.
 //! Linux mvm/{sta,phy-ctxt}.c and fw/api/{sta,phy-ctxt}.h.
-use super::{
-    boot_context::{put16, put32},
-    firmware_api::FirmwareApi,
-    station_api::Nvm,
-};
+#[cfg(feature = "builtin")]
+use super::boot_context::put16;
+use super::{boot_context::put32, firmware_api::FirmwareApi, station_api::Nvm};
 use alloc::{vec, vec::Vec};
 
 pub(super) struct Adapter {
@@ -59,6 +57,7 @@ impl Adapter {
             software_bip: !api.has_capability(109),
         })
     }
+    #[cfg(feature = "builtin")]
     pub fn peer(&self, canonical: &[u8; 104]) -> Result<(u8, [u8; 48]), &'static str> {
         let word = |at| u32::from_le_bytes(canonical[at..at + 4].try_into().unwrap());
         let id = u8::try_from(word(0)).map_err(|_| "API77 AP station ID overflow")?;
@@ -115,6 +114,7 @@ impl Adapter {
     /// and a peer as mvm/sta.c `iwl_mvm_sta_send_to_fw` sends it for an
     /// IBSS member: `IWL_STA_LINK`, `assoc_id` 0 and, only for a WMM peer,
     /// `STA_MODIFY_UAPSD_ACS` with `sp_length` 128 and no U-APSD ACs.
+    #[cfg(feature = "builtin")]
     pub fn ibss_peer(&self, canonical: &[u8; 104]) -> Result<(u8, [u8; 48]), &'static str> {
         let word = |at| u32::from_le_bytes(canonical[at..at + 4].try_into().unwrap());
         let id = u8::try_from(word(0)).map_err(|_| "API77 IBSS station ID overflow")?;

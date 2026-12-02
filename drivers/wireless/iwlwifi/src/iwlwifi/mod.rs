@@ -49,7 +49,6 @@ use alloc::vec::Vec;
 use core::fmt;
 
 pub mod aggregation;
-#[cfg(feature = "builtin")]
 mod ap_gen2_wire;
 #[cfg(feature = "builtin")]
 mod ap_host;
@@ -139,15 +138,11 @@ mod mld_power;
 mod mld_regulatory;
 mod mld_start;
 pub mod mlme;
-#[cfg(feature = "builtin")]
 mod monitor_inject;
 #[cfg(feature = "builtin")]
 mod monitor_mu;
-#[cfg(feature = "builtin")]
 mod monitor_rx;
-#[cfg(feature = "builtin")]
 mod monitor_session;
-#[cfg(feature = "builtin")]
 mod monitor_wire;
 mod mvm_boot;
 mod mvm_d3;

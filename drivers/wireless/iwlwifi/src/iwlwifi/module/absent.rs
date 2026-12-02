@@ -227,12 +227,15 @@ impl Hardware {
         false
     }
     /// The Gen2 boot owner offers its AP and P2P wire adapters for those
-    /// roles; the module carries neither, so nothing is retained.
+    /// roles; the module carries neither, so nothing is retained. The AP
+    /// adapter's ABI facts are kept for the monitor listener
+    /// (`gen2_listener_abi`).
     pub(in crate::iwlwifi) fn retain_gen2_ap_adapter(
         &mut self,
-        _api: &super::super::firmware_api::FirmwareApi<'_>,
-        _nvm: &super::super::station_api::Nvm,
+        api: &super::super::firmware_api::FirmwareApi<'_>,
+        nvm: &super::super::station_api::Nvm,
     ) {
+        self.read_gen2_listener_abi(api, nvm);
     }
     pub(in crate::iwlwifi) fn retain_gen2_p2p_adapter(
         &mut self,
