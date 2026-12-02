@@ -11,12 +11,12 @@
 //!   transfer), then power the SD slot down (`disable_sd_slot`:
 //!   clock off + card power off), power the SSC clock source down
 //!   (FPDCTL `SSC_POWER_DOWN`, the inverse of `init_controller`)
-//!   and mask the completion/card interrupts (BIER = 0). A slot
-//!   power-off failure reports `Busy`, which aborts the system
-//!   suspend; the suspended flag stays set and the orchestrator's
-//!   abort path runs the resume handlers (`power/src/suspend.rs`
-//!   resumes every device after a failed fan-out), exactly like
-//!   AHCI.
+//!   and mask the completion/card interrupts (BIER = 0). The
+//!   suspend cannot fail, as in Linux: `rtsx_pci_suspend` returns 0,
+//!   and the slot power-off is `rtsx_pci_sdmmc.c::sd_power_off`,
+//!   whose error `sdmmc_set_ios` (a `void` callback) drops. A
+//!   power-off batch that fails is logged and the chip is powered
+//!   down regardless; resume re-inits it.
 //! - **Resume**: re-run the controller init (BIER + SSC power) and,
 //!   for a `Ready` slot, re-enable the slot and re-identify the
 //!   card, then compare the fresh identity against the pre-suspend
@@ -225,12 +225,16 @@ fn suspend_all() -> Result<(), DeviceSuspendError> {
     }
     // No I/O can be in flight: `with_controller` holds this lock
     // across a transfer, and the lock acquisition above waited it out.
-    // Power the slot down whenever it is not already empty; a slot
-    // power-off failure aborts the suspend (Busy) instead of
-    // powering down over a live card. The flag stays set and the
-    // orchestrator's abort path runs the resume handlers.
+    // Power the slot down whenever it is not already empty. Linux's
+    // `mmc_power_off` -> `sdmmc_set_ios` -> `sd_set_power_mode` ->
+    // `sd_power_off` drops a failed power-off batch, and
+    // `rtsx_pci_suspend` then powers the chip down and returns 0, so a
+    // failure here is logged, not returned: the PM core resumes only
+    // devices whose suspend succeeded, and resume re-inits the slot.
     if !matches!(ctrl.sd_slot, SlotState::Empty) && ctrl.disable_sd_slot().is_err() {
-        return Err(DeviceSuspendError::Busy);
+        narf_console::write_str(
+            "  rtsx: SD slot power-off failed; powering the chip down anyway\n",
+        );
     }
     chip_power_down(ctrl);
     Ok(())
@@ -311,8 +315,8 @@ mod tests {
         SSC_POWER_DOWN,
     };
     use super::super::{
-        RtsxTransport, __install_for_test, __reset_for_test as reset_controller, poll_card_slot,
-        with_controller,
+        __install_for_test, __reset_for_test as reset_controller, poll_card_slot, with_controller,
+        RtsxTransport,
     };
     use super::*;
 
@@ -463,6 +467,54 @@ mod tests {
     kernel_test_in!(
         "drivers/storage/rtsx/pm",
         fixture_pm_suspend_powers_off_and_resume_reidentifies
+    );
+
+    /// Linux `rtsx_pci_suspend` cannot fail, and `sdmmc_set_ios` drops
+    /// `sd_power_off`'s error: a slot power-off batch the chip fails
+    /// still leaves a suspended controller (chip powered down, I/O
+    /// refused) that the PM core resumes, and resume restores the card.
+    fn fixture_pm_suspend_survives_slot_power_off_failure() -> TestResult {
+        let transport = Arc::new(FixtureTransport::with_card(Some(FixtureCard::sdhc_8gib())));
+        let saved = install(transport.clone());
+        let result = (|| {
+            poll_card_slot();
+            slot_info().ok_or("slot must be Ready after poll")?;
+            write_then_read_block(100, 0x3C)?;
+            transport.fail_cmd_batches(true);
+            let suspended = suspend_all();
+            transport.fail_cmd_batches(false);
+            if suspended.is_err() {
+                return Err("a failed slot power-off must not fail rtsx_pci_suspend");
+            }
+            if !is_system_suspended() {
+                return Err("the controller must be suspended after the failed power-off");
+            }
+            if transport.internal_reg(FPDCTL) & SSC_POWER_DOWN == 0 || transport.read_hba(BIER) != 0
+            {
+                return Err("the chip must still power down (SSC off, BIER 0)");
+            }
+            if read_mmcblk0_block(100).is_ok() {
+                return Err("block I/O must fail while system-suspended");
+            }
+            resume_all().map_err(|_| "resume_all failed")?;
+            let mut expect = [0u8; 512];
+            for (i, x) in expect.iter_mut().enumerate() {
+                *x = 0x3C ^ (i as u8);
+            }
+            if is_system_suspended() || read_mmcblk0_block(100)? != expect {
+                return Err("resume must restore the same card and its data");
+            }
+            Ok(())
+        })();
+        restore(saved);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(m) => TestResult::Fail(m),
+        }
+    }
+    kernel_test_in!(
+        "drivers/storage/rtsx/pm",
+        fixture_pm_suspend_survives_slot_power_off_failure
     );
 
     fn fixture_pm_resume_swapped_card_stays_suspended() -> TestResult {
