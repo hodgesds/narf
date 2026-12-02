@@ -809,6 +809,14 @@ static CONTROL_PORT_STATUS_EVENTS: IrqSafeSpinLock<Vec<(u64, u32, Vec<u8>)>> =
     IrqSafeSpinLock::new(Vec::new());
 
 fn control_port_status_event(namespace: u64, group: u32, message: &[u8]) {
+    // This sink observes nl80211 (mlme group 19) only: other families'
+    // multicast notifications — e.g. the netdev family's DEV_ADD/DEL_NTF
+    // on every register/unregister — are not nl80211 events and must not
+    // pollute the teardown assertions below, which count exact nl80211
+    // deliveries.
+    if group != 19 {
+        return;
+    }
     CONTROL_PORT_STATUS_EVENTS
         .lock()
         .push((namespace, group, message.to_vec()));
