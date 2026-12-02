@@ -121,19 +121,31 @@ pub(crate) fn start() -> narf_init::InitResult {
                 );
                 return;
             }
-            if nhi.nhi_version < 0x40 {
-                // SAFETY: native ownership and validated NHI aperture. v1
-                // interfaces require tHIReset before rings can be reused.
-                if cap
-                    .invoke(super::ring::IoOp(|| {
-                        // SAFETY: invoked under current ownership of this PCI function.
-                        unsafe { nhi.bar0.write32(0x39858, 1) }
-                    }))
-                    .is_err()
-                {
-                    return;
+            // Linux `nhi_probe` resets a USB4 v2 host router before MSI
+            // and bus-master setup (`nhi.c:1382`, `nhi_reset`); a v1 host
+            // interface (Pink Sardine) has no reset and is not written.
+            // Native-CM controllers only: firmware-managed fabrics were
+            // stood down above and are never reset.
+            match super::nhi::reset_host_router(&super::nhi::OwnedRegs {
+                bar: nhi.bar0,
+                cap: &cap,
+            })
+            .await
+            {
+                super::nhi::HostReset::NotSupported => {}
+                super::nhi::HostReset::Done => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "usb4: domain {domain} host router reset successful"
+                    );
                 }
-                narf_time::SleepUntil::new(narf_time::Deadline::after_ms(20).as_instant()).await;
+                super::nhi::HostReset::Timeout => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "usb4: domain {domain} timeout resetting host router"
+                    );
+                }
+                super::nhi::HostReset::Failed(_) => return,
             }
             if let Ok(Err(e)) = cap.invoke(super::ring::IoOp(|| ring.install_irq(&device, &cap))) {
                 let _ = writeln!(

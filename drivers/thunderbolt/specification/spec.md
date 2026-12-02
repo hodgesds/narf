@@ -339,6 +339,15 @@ The transport is shared across x86_64 and aarch64 and uses the bus/DMA/IRQ
 abstractions. Intel MSI-X uses automatic interrupt clearing; AMD uses explicit
 W1C for the TX/RX ring-zero bits. Physical AMD hardware remains unvalidated.
 
+Controller bring-up in the Late-stage worker follows Linux `nhi_probe`
+(`nhi.c:1339-1404`). A USB4 v2 host interface (`REG_CAPS` version
+≥ 0x40) has its host router reset through `REG_RESET.HRR` before
+interrupt and bus-master setup: 100 ms settle, then up to 500 ms for the
+hardware to clear HRR. A timeout is logged and bring-up continues, as in
+Linux. A USB4 v1 host interface — AMD Pink Sardine among them — defines
+no host-router reset and is never written. Only natively managed
+controllers are reset.
+
 ## 6. Dependencies and references
 
 `bus`, `io`, `interrupts`, `capabilities`, `aml`, `scheduler`, `time`, `power`.
