@@ -115,6 +115,9 @@ pub struct Connection {
     /// Station power save and CQM RSSI (connection_ps.rs); absent for
     /// model, P2P-client and unsupported-ABI owners.
     ps: Option<Box<power_save::PowerSave>>,
+    /// The controlled port of an external-supplicant association
+    /// (`SecurityConfig::External`, connection_external.rs).
+    external: Option<Box<super::external_sme::Port>>,
 }
 
 impl core::fmt::Debug for Connection {
@@ -143,7 +146,12 @@ impl Drop for Connection {
 pub enum AuthMethod {
     Open,
     Wpa2Psk([u8; 32]),
-    Wpa3Sae { password: Vec<u8> },
+    Wpa3Sae {
+        password: Vec<u8>,
+    },
+    /// The supplicant runs in userspace: open-system authentication, its
+    /// RSNE/elements in the association request, keys from `add_key`.
+    External(alloc::boxed::Box<super::external_sme::Join>),
 }
 
 impl core::fmt::Debug for AuthMethod {
@@ -153,6 +161,7 @@ impl core::fmt::Debug for AuthMethod {
             AuthMethod::Open => "Open",
             AuthMethod::Wpa2Psk(_) => "Wpa2Psk",
             AuthMethod::Wpa3Sae { .. } => "Wpa3Sae",
+            AuthMethod::External(_) => "External",
         };
         f.debug_struct("AuthMethod").field("kind", &kind).finish()
     }
@@ -249,6 +258,7 @@ impl Connection {
             amsdu_memory_attempted: false,
             tlc_notification_version: None,
             ps: None,
+            external: None,
         }
     }
     #[cfg(any(test, feature = "kernel-test"))]
@@ -469,7 +479,8 @@ impl Connection {
         }
         // Fail before station firmware changes if secure association cannot
         // obtain an unpredictable SNonce. Open networks do not sample entropy.
-        let snonce = if secure {
+        let handshake = secure && !matches!(auth, AuthMethod::External(_));
+        let snonce = if handshake {
             Some(Zeroizing::new(security::fresh_nonce()?))
         } else {
             None
@@ -854,12 +865,13 @@ impl Connection {
             amsdu_memory_attempted: false,
             tlc_notification_version: hw.version(5, 0xf7).map(|v| v.1),
             ps: None,
+            external: None,
         });
         // Authenticate: open-system auth for Open/WPA2-PSK; the SAE
         // commit/confirm exchange for WPA3, which also yields the PMK.
         this.check_six_pending(hw)?;
         let pmk: Option<[u8; 32]> = match &auth {
-            AuthMethod::Open | AuthMethod::Wpa2Psk(_) => {
+            AuthMethod::Open | AuthMethod::Wpa2Psk(_) | AuthMethod::External(_) => {
                 let frame = this.management(0xb0, &mlme::build_open_auth_body());
                 hw.transmit(management_queue, &frame, 24, this.rate())
                     .await?;
@@ -928,6 +940,10 @@ impl Connection {
             request.extend_from_slice(&[244, rsnxe.len() as u8]);
             request.extend_from_slice(&rsnxe);
         }
+        if let Some(rsnxe) = Self::external_join(&auth).and_then(|join| join.rsnxe.as_ref()) {
+            request.extend_from_slice(&[244, rsnxe.len() as u8]);
+            request.extend_from_slice(rsnxe);
+        }
         if this.qos.is_some() {
             request.extend_from_slice(&super::qos::INFORMATION_IE);
         }
@@ -973,6 +989,10 @@ impl Connection {
         if let Some(client) = &this.client {
             request.extend_from_slice(&client.plan.elements);
         }
+        if let Some(join) = Self::external_join(&auth) {
+            // ieee80211_send_assoc: the supplicant's remaining elements.
+            request.extend_from_slice(&join.elements);
+        }
         this.sequence = this.sequence.wrapping_add(1);
         this.check_six_pending(hw)?;
         hw.transmit(management_queue, &request, 24, this.rate())
@@ -983,7 +1003,14 @@ impl Connection {
         if !response.is_success() || !(1..=2007).contains(&response.aid) {
             return Err("AP rejected association");
         }
-        profile.check_response(&reply[6..])?;
+        match Self::external_join(&auth) {
+            // The supplicant validates the AP's response RSNE itself; the
+            // controlled port retains EAPOL from the response onwards.
+            Some(join) => {
+                this.external = Some(Box::new(super::external_sme::Port::new(&join.security)))
+            }
+            None => profile.check_response(&reply[6..])?,
+        }
         if this.mld.is_some() {
             let mle = narf_wireless::association::mlo::BasicMultiLink::from_ies(&reply[6..]).ok();
             this.ap_eml = mle.and_then(|mle| mle.eml_capabilities());
@@ -1361,7 +1388,7 @@ impl Connection {
             Some(client) => regulatory.with_client(client.plan.binding())?,
             None => regulatory,
         };
-        if secure {
+        if handshake {
             let deadline = narf_time::Deadline::after_ms(8000);
             while !this.security.as_ref().unwrap().complete() {
                 let activity = hw.activity();
@@ -1663,8 +1690,10 @@ impl Connection {
         if !self.authorized {
             return Err("controlled port closed");
         }
-        self.send_ethernet(hw, ethernet, self.security.is_some())
-            .await
+        let protected = self
+            .tx_protection(ethernet, false)
+            .ok_or("controlled port closed")?;
+        self.send_ethernet(hw, ethernet, protected).await
     }
 
     pub fn enqueue(&mut self, hw: &mut Hardware, ethernet: &[u8]) -> Result<(), &'static str> {
@@ -1711,7 +1740,11 @@ impl Connection {
         if self.power_pending {
             return Ok(false);
         }
-        let (queue, frame, header) = self.ethernet_frame(ethernet, self.security.is_some(), ac)?;
+        // tx.c ieee80211_build_hdr: a closed external port drops the frame.
+        let Some(protected) = self.tx_protection(ethernet, false) else {
+            return Ok(true);
+        };
+        let (queue, frame, header) = self.ethernet_frame(ethernet, protected, ac)?;
         if !hw.transmit_space(queue)? {
             return Ok(false);
         }
@@ -1848,7 +1881,7 @@ impl Connection {
                 mpdu,
                 local,
                 peer,
-                self.security.is_some(),
+                self.rx_secure(),
                 &mut self.replay.clone(),
             ) else {
                 return Ok(None);
@@ -1950,13 +1983,9 @@ impl Connection {
                         return Ok(output);
                     }
                     let mut replay = self.replay_for(queue).clone();
-                    let Some(ethernet) = frame_api::receive(
-                        &mpdu,
-                        local,
-                        peer,
-                        self.security.is_some(),
-                        &mut replay,
-                    ) else {
+                    let Some(ethernet) =
+                        frame_api::receive(&mpdu, local, peer, self.rx_secure(), &mut replay)
+                    else {
                         return Ok(output);
                     };
                     if ethernet.get(12..14) == Some(&[0x88, 0x8e]) {
@@ -1998,12 +2027,12 @@ impl Connection {
                     if baid != 127 && self.phy.mode != 0 {
                         // An unauthenticated frame cannot advance the BA window
                         // on a secured BSS. Replay state stays unchanged here.
-                        if (self.security.is_some() && frame[1] & 0x40 == 0)
+                        if (self.rx_secure() && frame[1] & 0x40 == 0)
                             || frame_api::receive(
                                 &mpdu,
                                 local,
                                 peer,
-                                self.security.is_some(),
+                                self.rx_secure(),
                                 &mut self.replay_for(queue).clone(),
                             )
                             .is_none()
@@ -2533,7 +2562,7 @@ impl Connection {
                 return Err("AP disconnected");
             }
         }
-        let secure = self.security.is_some();
+        let secure = self.rx_secure();
         let received = match self.further_group_link(mpdu, queue) {
             Some(index) => {
                 self.replay
@@ -2558,6 +2587,10 @@ impl Connection {
             hash.update(&ethernet);
             self.mld_eapol
                 .push_back((self.receive_epoch, hash.finalize()));
+        }
+        if self.external.is_some() {
+            // rx.c ieee80211_frame_allowed: the controlled port.
+            return Ok(self.external_receive(ethernet, frame[1] & 0x40 != 0));
         }
         Ok(Some(ethernet))
     }
@@ -4147,6 +4180,8 @@ fn ensure_domain() -> Result<narf_wireless::reg::RegulatoryDomain, &'static str>
     domain.map_err(|_| "wireless regulatory domain is not configured")
 }
 
+#[path = "connection_external.rs"]
+mod external;
 #[path = "connection_ps.rs"]
 mod power_save;
 #[path = "connection_tx_amsdu.rs"]

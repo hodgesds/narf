@@ -19,7 +19,7 @@ impl Connection {
         }
     }
     pub(in crate::iwlwifi) fn can_batch(&self, category: usize) -> bool {
-        self.authorized
+        self.port_authorized()
             && !self.power_pending
             && self.phy.mode != 0
             && self.qos.is_some()
@@ -84,15 +84,19 @@ impl Connection {
         if !hw.transmit_space(queue)? {
             return Ok(Batch::Busy);
         }
+        // Both subframes share one protection decision (external port:
+        // tx.c `ieee80211_tx_h_check_control_port_protocol` per frame).
+        let protected = match (
+            self.tx_protection(first, false),
+            self.tx_protection(second, false),
+        ) {
+            (Some(first), Some(second)) if first == second => first,
+            _ => return Ok(Batch::Unsuited),
+        };
         let (own, peer) = self.management_addresses();
-        let Some(mut frame) = frame_api::transmit_qos(
-            own,
-            peer,
-            self.sequence,
-            first,
-            self.security.is_some(),
-            tid,
-        ) else {
+        let Some(mut frame) =
+            frame_api::transmit_qos(own, peer, self.sequence, first, protected, tid)
+        else {
             return Ok(Batch::Unsuited);
         };
         frame.truncate(26);

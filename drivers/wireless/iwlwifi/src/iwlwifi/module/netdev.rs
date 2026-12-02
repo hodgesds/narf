@@ -799,6 +799,7 @@ impl Radio {
                     AuthMethod::Wpa3Sae { .. } => {
                         matches!(bss.security, BssSecurity::Wpa2 | BssSecurity::Wpa3)
                     }
+                    AuthMethod::External(_) => !matches!(bss.security, BssSecurity::Open),
                 }
         };
         let bss = scan.iter().filter(fits).max_by_key(|bss| bss.rssi)?;

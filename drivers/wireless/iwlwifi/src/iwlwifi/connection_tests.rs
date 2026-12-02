@@ -78,6 +78,7 @@ fn connection() -> Connection {
         amsdu_memory_attempted: false,
         tlc_notification_version: None,
         ps: None,
+        external: None,
     }
 }
 

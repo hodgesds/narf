@@ -5391,6 +5391,69 @@ the AP offer. WEP and TKIP are separate. Tests (unexecuted):
 `smoke_iwlwifi_rekey_igtk_kde_parse`, MGMT_MCAST_KEY and SEC_KEY MODIFY
 layout checks.
 
+### 3.82 External supplicant over CONNECT (B7a)
+
+**Linux source.** mac80211 `mlme.c::{ieee80211_mgd_assoc,ieee80211_send_assoc,ieee80211_assoc_success}`,
+`cfg.c::{ieee80211_add_key,ieee80211_del_key,ieee80211_change_station}`,
+`rx.c::{ieee80211_frame_allowed,ieee80211_deliver_skb_to_local_stack}`,
+`tx.c::{ieee80211_build_hdr,ieee80211_tx_h_check_control_port_protocol,ieee80211_tx_control_port}`;
+the driver side is `mld/key.c::iwl_mld_add_key`/`iwl_mld_remove_key`
+(Bz/Sc) and the API89 mvm path's SEC_KEY_CMD (AX210). Code:
+`external_sme.rs`, `connection_external.rs`, `device.rs`.
+
+**Advertised.** The Gen3 device returns true from
+`supports_external_supplicant` (nl80211 NEW_KEY/DEL_KEY/SET_STATION,
+CONTROL_PORT_FRAME, `CONTROL_PORT_OVER_NL80211`), `supports_control_port_tx_status`
+and `supports_control_port_no_preauth`, as mac80211 does for every driver.
+The PSK/SAE offloads stay: a CONNECT with a PMK or SAE password keeps the
+in-driver owner, one without (802.1X, FT, OWE, a supplicant-run PSK
+handshake) is `SecurityConfig::External`.
+
+**Association.** Open System authentication, then the association request
+with the supplicant's RSNE and RSNXE in place of the driver's and its
+remaining elements appended (MDE, FTE, OWE DH, Extended Capabilities,
+vendor elements); the elements the owner builds itself (rates, HT, VHT,
+WMM, HE/EHT capabilities, Basic MLE) are dropped from the request copy.
+The PHY/HE offer is negotiated as for an open join on the beacon without
+its security elements; the RSNE's suites (`rsn::Ciphers::of_station`)
+must be firmware-installable and MFP follows `NL80211_ATTR_USE_MFP`
+(`sta->mfp`, firmware STA MFP flag). The response RSNE is the
+supplicant's to validate. Without `NL80211_ATTR_CONTROL_PORT` the port is
+authorized at association.
+
+**Controlled port.** The control port protocol to the station or the PAE
+group address passes a closed port, everything else needs authorization;
+control-port frames go to the owner (`rx_control_port`, with the MPDU's
+real decryption state) under `control_port_over_nl80211` (pre-auth too
+unless `no_preauth`), otherwise to the netdev. TX drops all but the
+control protocol from the station's own address while closed, protects
+with the PTK once installed, and sends the control protocol unencrypted
+under `control_port_no_encrypt` or a request's `no_encrypt`.
+
+**Requests.** `add_key`/`del_key`/`set_port_authorized`/`tx_control_port`
+validate synchronously (mac80211 errnos: -ENOENT for another peer or a
+missing key, -EINVAL for an index/length mismatch or authorizing before
+association, -EOPNOTSUPP for an uninstallable suite) and queue in order;
+the maintenance worker applies them on the native owner: SEC_KEY_CMD v1
+ADD/REMOVE for PTK (index 0), GTK (1..3) and IGTK (4..5) with the RSC as
+the RX replay floor, an identical key never reinstalled
+(`ieee80211_key_identical`), RX key epochs closed/reopened around each
+change; control-port TX completes with `CONTROL_PORT_FRAME_TX_STATUS`
+for a cookie. Link loss or a new CONNECT drops queued requests.
+
+**Not covered.** Roaming (CONNECT while connected) with an external
+supplicant returns -EOPNOTSUPP; P2P client, 6 GHz (SAE-H2E only), EHT and
+MLO keep the in-driver owner; extended key ID and BIGTK are not
+advertised; WPA1/TKIP/WEP land with B6. Tests (unexecuted):
+`smoke_iwl_ext_join_keeps_supplicant_elements`,
+`smoke_iwl_ext_join_rejects_unsupported_requests`,
+`smoke_iwl_ext_port_rx_follows_frame_allowed`,
+`smoke_iwl_ext_port_tx_follows_build_hdr`,
+`smoke_iwl_ext_requests_mirror_mac80211_errors`,
+`smoke_iwl_ext_key_sequence_and_suite_decoding`,
+`smoke_iwl_ext_connection_rx_retains_eapol`,
+`smoke_iwl_ext_connection_tx_follows_port`.
+
 ### 3.90 Station power save (B8)
 
 Linux mvm/power.c (AX200/AX201/AX210), mld/power.c (Bz/Sc),

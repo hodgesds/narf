@@ -142,6 +142,9 @@ impl Profile {
         auth: &AuthMethod,
         mut local: Local,
     ) -> Result<Self, &'static str> {
+        if let AuthMethod::External(join) = auth {
+            return Self::negotiate_external(beacon, own, join, local);
+        }
         let mode = match auth {
             AuthMethod::Open if !local.he && !local.supports160() => {
                 if beacon.privacy {
@@ -161,6 +164,7 @@ impl Profile {
             AuthMethod::Open => SecurityMode::Open,
             AuthMethod::Wpa2Psk(_) => SecurityMode::Wpa2Psk,
             AuthMethod::Wpa3Sae { .. } => SecurityMode::Wpa3Sae { pwe: SaePwe::Both },
+            AuthMethod::External(_) => return Err("external supplicant profile"),
         };
         let bss = bss(beacon);
         // Preserve the legacy no-PMF offer when the peer cannot negotiate
@@ -226,6 +230,34 @@ impl Profile {
             Err(_) => return Err("unsupported MLD station security offer"),
         };
         Self::from_plan(&plan, mode)
+    }
+
+    /// An external supplicant's association (mac80211 `ieee80211_mgd_assoc`
+    /// with `req->crypto`): the PHY/rate/HE offer is the same as an open
+    /// join's, negotiated from the beacon without its security elements;
+    /// the RSNE, its suites and MFP (`req->use_mfp`) are the supplicant's.
+    /// EHT and MLO stay with the SAE/PMF owner (`local.eht` above).
+    fn negotiate_external(
+        beacon: &Beacon,
+        own: [u8; 6],
+        join: &super::external_sme::Join,
+        mut local: Local,
+    ) -> Result<Self, &'static str> {
+        local.eht = false;
+        let mut open = beacon.clone();
+        open.privacy = false;
+        open.rsn = None;
+        open.capabilities &= !0x10;
+        open.information_elements = without_security_elements(&beacon.information_elements);
+        let mut profile = Self::negotiate(&open, own, &AuthMethod::Open, local)?;
+        profile.akm = None;
+        profile.pmf = join.security.use_mfp;
+        profile.ciphers = join.ciphers;
+        profile.rsne = Some(join.rsne.clone());
+        profile.sae = None;
+        profile.mld = None;
+        profile.links = None;
+        Ok(profile)
     }
 
     pub(super) fn from_plan(plan: &JoinPlan, mode: SecurityMode) -> Result<Self, &'static str> {
@@ -427,6 +459,15 @@ pub(super) const MGMT_CIPHERS: [u8; 3] = [
     narf_wireless::rsn::CIPHER_BIP_GMAC_128,
     narf_wireless::rsn::CIPHER_BIP_GMAC_256,
 ];
+/// Every station key suite (`drv_set_key` admission of an external key).
+pub(super) const STATION_KEY_CIPHERS: [u8; 6] = [
+    DATA_CIPHERS[0],
+    DATA_CIPHERS[1],
+    DATA_CIPHERS[2],
+    MGMT_CIPHERS[0],
+    MGMT_CIPHERS[1],
+    MGMT_CIPHERS[2],
+];
 /// The nl80211 cipher suites of these ciphers, in Linux `mld_ciphers`
 /// order (without the WEP/TKIP entries this path does not install).
 pub(super) const STATION_CIPHER_SUITES: [u32; 6] = [
@@ -472,6 +513,22 @@ pub(super) fn select_ciphers(
         .then(|| narf_wireless::rsn::Ciphers::select(&rsn, &DATA_CIPHERS, &MGMT_CIPHERS, false))
         .flatten()
         .map(|ciphers| (ciphers, false))
+}
+
+/// Well-formed elements without the RSNE, RSNXE and WPA (00:50:F2:1)
+/// vendor element.
+fn without_security_elements(mut ies: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ies.len());
+    while let [id, len, rest @ ..] = ies {
+        let Some(body) = rest.get(..usize::from(*len)) else {
+            break;
+        };
+        if !matches!(*id, 48 | 244) && !(*id == 221 && body.starts_with(&[0x00, 0x50, 0xf2, 1])) {
+            out.extend_from_slice(&ies[..2 + body.len()]);
+        }
+        ies = &rest[body.len()..];
+    }
+    out
 }
 
 /// The body of the first RSN element (48) of well-formed elements.

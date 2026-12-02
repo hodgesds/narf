@@ -99,7 +99,7 @@ impl Connection {
             false,
             false,
         );
-        station.set_authorized(self.authorized);
+        station.set_authorized(self.port_authorized());
         let mut smps = self.station_smps(hw);
         let rlc = smps
             .as_ref()
@@ -148,6 +148,14 @@ impl Connection {
     }
 
     /// The next `NL80211_CMD_NOTIFY_CQM` RSSI event `(high, level)`.
+    /// The AP station moved to/from `IEEE80211_STA_AUTHORIZED` after
+    /// association (external-supplicant SET_STATION, connection_external.rs).
+    pub(super) fn set_power_authorized(&mut self, authorized: bool) {
+        if let Some(ps) = self.ps.as_mut() {
+            ps.station.set_authorized(authorized);
+        }
+    }
+
     pub(in crate::iwlwifi) fn take_cqm_rssi(&mut self) -> Option<(bool, i32)> {
         self.ps.as_mut()?.cqm_event.take()
     }

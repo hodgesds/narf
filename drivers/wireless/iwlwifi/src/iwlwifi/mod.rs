@@ -96,6 +96,7 @@ pub mod connection;
 mod context_v1;
 pub mod csum;
 pub mod data_queue;
+pub mod external_sme;
 #[cfg(feature = "builtin")]
 mod bios;
 #[cfg(feature = "builtin")]

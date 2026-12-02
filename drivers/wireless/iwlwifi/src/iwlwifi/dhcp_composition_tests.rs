@@ -1990,6 +1990,7 @@ impl Guard {
             mlo_report: IrqSafeSpinLock::new(None),
             power_save: AtomicBool::new(true),
             cqm: IrqSafeSpinLock::new(None),
+            external: alloc::boxed::Box::new(super::super::external_sme::Requests::new()),
             rx: IrqSafeSpinLock::new(Some(rx_consumer)),
             tx,
         });

@@ -72,6 +72,9 @@ pub struct Device {
     power_save: AtomicBool,
     /// `bss_conf.cqm_rssi_thold/hyst` (SET_CQM), applied by the worker.
     cqm: IrqSafeSpinLock<Option<(i32, u32)>>,
+    /// External-supplicant key/port/control-port requests
+    /// (external_sme.rs), applied in order by the maintenance worker.
+    external: Box<super::external_sme::Requests>,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: [IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>; 4],
 }
@@ -112,6 +115,8 @@ struct State {
 #[derive(Default)]
 struct StepOutcome {
     data: Vec<Delivery>,
+    /// External-supplicant control-port frames for the interface owner.
+    control: Vec<super::external_sme::ControlRx>,
     radio: Vec<scheduled::Publication>,
     ap: Vec<ap::Publication>,
 }
@@ -341,6 +346,7 @@ impl Device {
             mlo_report: IrqSafeSpinLock::new(None),
             power_save: AtomicBool::new(super::ps::ps_on_by_default(super::ps::POWER_SCHEME)),
             cqm: IrqSafeSpinLock::new(None),
+            external: Box::new(super::external_sme::Requests::new()),
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         }))
@@ -593,6 +599,7 @@ impl Device {
         // invokes an administrative open/stop hook under retained locks.
         if !up {
             self.bssid.store(0, Ordering::Release);
+            self.external.end();
         }
         if was_up && !up && current && self.current_iftype() == 2 {
             narf_wireless::nl80211::notify_disconnect(self.name(), 1, false);
@@ -868,6 +875,22 @@ impl Device {
         for publication in self.client_publications() {
             publication.publish();
         }
+        for rx in outcome.control {
+            // cfg80211_rx_control_port; mac80211 frees the frame when the
+            // owner is gone.
+            if self.current_owner() && self.link_up() && rx.ethernet.len() >= 14 {
+                let mut src = [0; 6];
+                src.copy_from_slice(&rx.ethernet[6..12]);
+                let proto = u16::from_be_bytes([rx.ethernet[12], rx.ethernet[13]]);
+                narf_wireless::nl80211::rx_control_port(
+                    self.name(),
+                    src,
+                    proto,
+                    &rx.ethernet[14..],
+                    rx.unencrypted,
+                );
+            }
+        }
         outcome.data
     }
 
@@ -1000,6 +1023,13 @@ impl Device {
                     }
                 }
             }
+            for rx in connection.take_control_port_rx() {
+                if rx.to_owner {
+                    outcome.control.push(rx);
+                } else {
+                    output.push((rx.ethernet, narf_net::RxMeta::default()));
+                }
+            }
             // link.c iwl_mld_handle_missed_beacon_notif ->
             // ieee80211_cqm_beacon_loss_notify (as set_link_locked emits
             // its nl80211 event under the owner lock).
@@ -1062,7 +1092,9 @@ impl Device {
             && !state.hardware.is_failed()
             && state.connection.as_ref().is_some_and(|connection| {
                 connection.authorized
-                    && (!state.eapol.is_empty() || connection.maintenance_pending())
+                    && (!state.eapol.is_empty()
+                        || connection.maintenance_pending()
+                        || connection.external() && self.external.pending())
             });
         if maintenance {
             self.start_control(&mut state);
@@ -1173,6 +1205,7 @@ impl Device {
             }
             // An unexpected drop of the retained owner also fails closed.
             state.needs_reset = true;
+            let mut statuses = Vec::new();
             let result = async {
                 let State {
                     hardware,
@@ -1188,6 +1221,11 @@ impl Device {
                             break;
                         };
                         connection.handle_eapol(hardware, &frame).await?;
+                    }
+                    if connection.external() {
+                        for request in device.external.take(16) {
+                            statuses.extend(connection.apply_external(hardware, request).await?);
+                        }
                     }
                     connection.service_aggregation(hardware).await?;
                 } else {
@@ -1205,6 +1243,15 @@ impl Device {
                 device.stop_locked(&mut state).await;
             } else {
                 state.needs_reset = false;
+                // cfg80211_control_port_tx_status for each requested ACK.
+                for (cookie, frame, acked) in statuses {
+                    narf_wireless::nl80211::notify_control_port_tx_status(
+                        device.name(),
+                        cookie,
+                        &frame,
+                        acked,
+                    );
+                }
                 if device.refresh_receive_ipc(&mut state).is_err() {
                     state.hardware.fail();
                     state.needs_reset = true;
@@ -1359,14 +1406,29 @@ impl Device {
     ) -> Result<(), WirelessError> {
         use super::connection::AuthMethod;
         *self.mlo_report.lock() = None;
+        self.external.end();
         let client_role = (self.current_iftype() == 8).then(|| self.ap_host.role.lock().observe());
+        let mut control_port = None;
         let auth = match request.security {
             narf_wireless::SecurityConfig::Open => AuthMethod::Open,
             narf_wireless::SecurityConfig::Wpa2 { psk } => AuthMethod::Wpa2Psk(psk),
             narf_wireless::SecurityConfig::Wpa3 { password } => AuthMethod::Wpa3Sae { password },
-            // No external-supplicant mode (the MLD firmware path runs the
-            // handshake itself; nl80211 never builds this for it).
-            narf_wireless::SecurityConfig::External(_) => return Err(WirelessError::NotSupported),
+            // A P2P client keeps the in-driver owner (p2p_client.rs).
+            narf_wireless::SecurityConfig::External(_) if client_role.is_some() => {
+                return Err(WirelessError::NotSupported)
+            }
+            narf_wireless::SecurityConfig::External(security) => {
+                control_port = Some(security.control_port);
+                AuthMethod::External(Box::new(
+                    super::external_sme::Join::new(
+                        security,
+                        &request.ie,
+                        &super::sc_security::DATA_CIPHERS,
+                        &super::sc_security::MGMT_CIPHERS,
+                    )
+                    .map_err(|_| WirelessError::InvalidArgs)?,
+                ))
+            }
         };
         if request.ssid.len() > 32 || request.bssid[0] & 1 != 0 {
             return Err(WirelessError::InvalidArgs);
@@ -1476,6 +1538,9 @@ impl Device {
             Ok(connection) => {
                 if mlo {
                     *self.mlo_report.lock() = connection.mlo_report();
+                }
+                if let Some(port) = &control_port {
+                    self.external.begin(bssid, port);
                 }
                 state.connection = Some(*connection);
                 if self.install_station_policy(&mut state).is_err() {
@@ -1587,7 +1652,9 @@ impl WirelessNetIface for Device {
         self.ap_capable
     }
     fn supports_control_port_tx_status(&self) -> bool {
-        self.ap_capable
+        // The station control port reports every requested ACK too
+        // (external_sme.rs); mac80211 sets this unconditionally.
+        true
     }
     fn supports_ap_key_sequence(&self) -> bool {
         self.current_iftype() == 9 && self.go_capable
@@ -1602,7 +1669,7 @@ impl WirelessNetIface for Device {
         self.ap_key_sequence(authority, index, pairwise, peer)
     }
     fn supports_control_port_no_preauth(&self) -> bool {
-        self.ap_capable
+        true
     }
     /// mld/mac80211.c `iwl_mld_hw_set_security` (`mld_ciphers`) and the
     /// API89 mvm path's new-RX-API list: CCMP, GCMP, GCMP-256, AES-CMAC,
@@ -1874,6 +1941,53 @@ impl WirelessNetIface for Device {
         // The driver runs the SAE exchange and the AKM-SAE 4-way handshake
         // in-kernel (WPA3-Personal), so nl80211 advertises SAE_OFFLOAD.
         true
+    }
+    /// mac80211 (no in-driver supplicant): CONNECT without a PMK/password
+    /// leaves the 4-way handshake, 802.1X and FT/OWE to userspace.
+    fn supports_external_supplicant(&self) -> bool {
+        true
+    }
+    fn add_key(&self, key: narf_wireless::KeyParams) -> Result<(), i32> {
+        if self.current_iftype() != 2 {
+            return Err(narf_wireless::EOPNOTSUPP);
+        }
+        self.external
+            .add_key(key, &super::sc_security::STATION_KEY_CIPHERS)
+    }
+    fn del_key(&self, idx: u8, pairwise: bool, peer: Option<[u8; 6]>) -> Result<(), i32> {
+        if self.current_iftype() != 2 {
+            return Err(narf_wireless::EOPNOTSUPP);
+        }
+        self.external.del_key(idx, pairwise, peer)
+    }
+    fn set_port_authorized(&self, peer: [u8; 6], authorized: bool) -> Result<(), i32> {
+        if self.current_iftype() != 2 {
+            return Err(narf_wireless::EOPNOTSUPP);
+        }
+        self.external.authorize(peer, authorized)
+    }
+    fn tx_control_port(
+        &self,
+        dest: [u8; 6],
+        proto: u16,
+        frame: Vec<u8>,
+        no_encrypt: bool,
+    ) -> Result<(), i32> {
+        self.tx_control_port_with_status(dest, proto, frame, no_encrypt, None)
+    }
+    fn tx_control_port_with_status(
+        &self,
+        dest: [u8; 6],
+        proto: u16,
+        frame: Vec<u8>,
+        no_encrypt: bool,
+        cookie: Option<u64>,
+    ) -> Result<(), i32> {
+        if self.current_iftype() != 2 {
+            return Err(narf_wireless::EOPNOTSUPP);
+        }
+        self.external
+            .transmit(self.mac, dest, proto, frame, no_encrypt, cookie)
     }
     /// mld/mac80211.c `iwl_mac_hw_set_wiphy`: WIPHY_FLAG_SUPPORTS_MLO when
     /// the NVM enables 11be (here: the admitted native EHT PHY, which the
