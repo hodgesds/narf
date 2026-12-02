@@ -138,6 +138,13 @@ fn ini_with(regions: &[Vec<u8>], triggers: &[Vec<u8>]) -> Ini {
     name[..8].copy_from_slice(b"AlwaysOn");
     info.extend_from_slice(&name);
     ini.alloc(debug_ini::TLV_DEBUG_BASE, &info, 0);
+    // A DBGC1 DRAM allocation: iwl_dbg_tlv_init_cfg drops a DRAM_BUFFER
+    // region whose allocation id has no buffer (fragments succeed here).
+    let mut alloc = Vec::new();
+    for value in [1u32, 0, 1, 2, 0x1000, 1, 0] {
+        alloc.extend_from_slice(&value.to_le_bytes());
+    }
+    ini.alloc(debug_ini::TLV_DEBUG_BASE + 1, &alloc, 0);
     for tlv in regions {
         ini.alloc(REGION_TLV, tlv, 0);
     }
@@ -253,6 +260,11 @@ fn smoke_iwl_fw_ini_dump_file_layout() -> TestResult {
         .collect();
     let ids: Vec<u32> = regions.iter().map(|r| r.1).collect();
     if ids != [1, 2, 4, 5, 8, 16, 17, 18, 19, 20] {
+        use core::fmt::Write;
+        let _ = writeln!(
+            narf_console::Writer,
+            "fw_ini_dump: collected region ids {ids:?}"
+        );
         return TestResult::Fail("collected regions differ from the trigger's region order");
     }
     let find = |id: u32| regions.iter().find(|r| r.1 == id).unwrap().2;
