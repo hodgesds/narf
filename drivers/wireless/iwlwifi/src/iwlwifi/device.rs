@@ -278,6 +278,14 @@ impl State {
     }
 }
 
+/// Move a boxed association result into the state slot in a frame of its
+/// own: unboxing the several-KiB Connection inline would reserve it in the
+/// caller's async poll frame (roam, associate; build/frame-budget.txt).
+#[inline(never)]
+fn install_connection(slot: &mut Option<Connection>, connection: Box<Connection>) {
+    *slot = Some(*connection);
+}
+
 impl Device {
     /// Shared with the module build (`mld_start.rs`).
     fn validate_station_profile(hardware: &Hardware) -> Result<(), &'static str> {
@@ -1634,7 +1642,7 @@ impl Device {
                 if let Some(port) = &control_port {
                     self.external.begin(bssid, port);
                 }
-                state.connection = Some(*connection);
+                install_connection(&mut state.connection, connection);
                 if self.install_station_policy(&mut state).is_err() {
                     self.stop_locked(&mut state).await;
                     return Err(WirelessError::HardwareError);
@@ -2833,7 +2841,7 @@ impl WirelessNetIface for Device {
         });
         match join.await {
             Ok(connection) => {
-                state.connection = Some(*connection);
+                install_connection(&mut state.connection, connection);
                 if self.install_station_policy(&mut state).is_err() {
                     crate::future_heap::build(|| self.stop_locked(&mut state)).await;
                     return Err(WirelessError::HardwareError);
