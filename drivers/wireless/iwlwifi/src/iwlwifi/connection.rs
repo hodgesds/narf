@@ -3067,13 +3067,10 @@ impl Connection {
                 .ok()
                 .flatten()
         } else if key == sc_emlsr::STATISTICS_OPER_NOTIF {
-            // stats.c iwl_mld_process_per_phy_stats over existing PHYs.
-            if let Ok(loads) = sc_emlsr::per_phy_loads(payload) {
-                let phys = self.active_phy_ids();
-                self.mlo_select.measure.update_phys(&loads, &phys);
-            }
-            // stats.c iwl_mld_process_per_link_stats (connection_mlo_signal.rs).
-            self.link_signals(&mut emlsr, payload, now_ms)
+            // stats.c iwl_mld_handle_stats_oper_notif: per-link stats, then
+            // per-PHY channel load (connection_mlo_signal.rs).
+            let signal = self.link_signals(&mut emlsr, payload, now_ms);
+            self.phy_loads(&mut emlsr, payload, now_ms).or(signal)
         } else if key == sc_emlsr::EMLSR_TRANS_FAIL_NOTIF {
             match emlsr.transition_failure(payload, |fw| self.spec_of_fw_link(fw), now_ms) {
                 Ok(TransitionFailure::Disconnect) => return Err("MLD EMLSR transition failure"),
@@ -3168,6 +3165,11 @@ impl Connection {
             .body(24, 0)
             .and_then(|body| body.get(12..))
             .and_then(super::sc_emlsr::bss_load_channel_util);
+        if frame[0] == 0x80 {
+            if let Some(slot) = self.mlo_select.bss_load.get_mut(usize::from(spec_link)) {
+                *slot = Some(util);
+            }
+        }
         self.mlo_select.observe(super::sc_emlsr::Seen {
             spec_link,
             signal_dbm: mpdu.rssi,
@@ -3181,6 +3183,7 @@ impl Connection {
     /// and request it (`ieee80211_set_active_links_async`).
     fn select_links(&mut self, now: u64) {
         use super::sc_emlsr::{self, Candidate};
+        self.clear_stale_chan_load();
         if !self.authorized || !self.multi_link() || !self.mlo_select.fresh(now) {
             return;
         }
@@ -3250,9 +3253,9 @@ impl Connection {
         // iwl_mld_vif_low_latency (traffic) relaxes the channel-load rule.
         let capable = self.emlsr_capable();
         let low_latency = self.traffic_low_latency();
-        if let Some(selection) = self
-            .emlsr
-            .select(&candidates, capable, self.bt_active, low_latency)
+        if let Some(selection) =
+            self.emlsr
+                .select(&candidates, capable, self.bt_active, low_latency)
         {
             self.active_request = Some(selection.active);
         }

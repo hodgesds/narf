@@ -678,3 +678,134 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/mlo",
     smoke_iwl_mld_link_signal_low_rssi_exit_and_rescan
 );
+
+fn smoke_iwl_mld_chan_load_levels_and_emlsr_triggers() -> TestResult {
+    // link.c iwl_mld_chan_load_requires_scan: enter at the high limit,
+    // keep down to the low limit, scan only on a level-up.
+    let mut level = 0u8;
+    let steps: [(u32, u8, bool); 9] = [
+        (44, 0, false),
+        (45, 1, true),
+        (41, 1, false),
+        (39, 0, false),
+        (70, 2, true),
+        (66, 2, false),
+        (64, 1, false),
+        (90, 3, true),
+        (80, 3, false),
+    ];
+    for (load, expect, scan) in steps {
+        if chan_load_requires_scan(&mut level, load) != scan || level != expect {
+            return TestResult::Fail("channel-load level table or hysteresis differs from link.c");
+        }
+    }
+    // stats.c iwl_mld_fill_chanctx_stats: invalid loads skip the check,
+    // an unknown one keeps the average but still checks.
+    let mut measure = Measurements::default();
+    measure.avg_not_by_us[1] = 20;
+    let loads = [(5, 40), (7, 101), (9, 0xffff_ffff)];
+    let checked = measure.update_phys(&loads, &[0, 1, 2]);
+    if checked != [Some(0), None, Some(0)]
+        || measure.avg_not_by_us != [20, 20, 0]
+        || measure.load_by_us != [5, 0, 9]
+    {
+        return TestResult::Fail("per-PHY load update differs from stats.c");
+    }
+    // Outside EMLSR, on the primary's PHY: a threshold crossing retries.
+    let mut state = Emlsr::default();
+    state.links_activated(0b1, 0);
+    let links = [(0u8, Some(100u8))];
+    let crossing = PhyLoad {
+        links: &links,
+        by_us: 0,
+        width_mhz: 20,
+        old: 8,
+        new: 12,
+    };
+    if state.chan_load_check(&crossing, true, 0) != LoadCheck::Scan
+        || state.chan_load_check(&crossing, false, 0) != LoadCheck::None
+    {
+        return TestResult::Fail("minimum-threshold crossing did not retry EMLSR");
+    }
+    state.blocked = blocked::TPT;
+    if state.chan_load_check(&crossing, true, 0) != LoadCheck::None {
+        return TestResult::Fail("blocked EMLSR retried on channel load");
+    }
+    state.blocked = 0;
+    let steady = PhyLoad {
+        old: 30,
+        new: 35,
+        ..crossing
+    };
+    if state.chan_load_check(&steady, true, 0) != LoadCheck::None {
+        return TestResult::Fail("no threshold crossed, yet EMLSR retried");
+    }
+    // A level-up scans even without EMLSR capability; without a BSS Load
+    // element the level is not tracked.
+    let busy = PhyLoad {
+        old: 50,
+        new: 50,
+        ..crossing
+    };
+    if state.chan_load_check(&busy, false, 0) != LoadCheck::Scan || state.chan_load_lvl[0] != 1 {
+        return TestResult::Fail("channel-load level-up did not request an MLO scan");
+    }
+    let bare = [(0u8, None)];
+    let mut fresh = Emlsr::default();
+    fresh.links_activated(0b1, 0);
+    let unknown = PhyLoad {
+        links: &bare,
+        ..busy
+    };
+    if fresh.chan_load_check(&unknown, false, 0) != LoadCheck::None || fresh.chan_load_lvl[0] != 0 {
+        return TestResult::Fail("a link without BSS Load updated its level");
+    }
+    // In EMLSR: a secondary's level-up does not scan; a nearly idle primary
+    // (load by others below 2 percent) exits keeping the primary.
+    let mut state = Emlsr::default();
+    state.links_activated(0b110, 0);
+    let secondary = [(2u8, Some(200u8))];
+    let other = PhyLoad {
+        links: &secondary,
+        by_us: 0,
+        width_mhz: 80,
+        old: 0,
+        new: 50,
+    };
+    if state.chan_load_check(&other, true, 0) != LoadCheck::None || state.chan_load_lvl[2] != 1 {
+        return TestResult::Fail("EMLSR secondary level-up scanned or kept its level");
+    }
+    let primary = state.primary_link();
+    let cases: [(u8, u32, bool); 3] = [(20, 10, false), (30, 10, false), (30, 11, true)];
+    for (element, by_us, exits) in cases {
+        let links = [(primary, Some(element))];
+        let load = PhyLoad {
+            links: &links,
+            by_us,
+            width_mhz: 80,
+            old: 0,
+            new: 0,
+        };
+        let expect = if exits {
+            LoadCheck::Exit(1 << primary)
+        } else {
+            LoadCheck::None
+        };
+        if state.chan_load_check(&load, true, 0) != expect {
+            return TestResult::Fail("EXIT_CHAN_LOAD differs from iwl_mld_get_chan_load_by_others");
+        }
+    }
+    if !state.take_chan_load_stale() || state.take_chan_load_stale() {
+        return TestResult::Fail("EMLSR exit did not invalidate the average channel load");
+    }
+    // A removed link's level is gone when it becomes active again.
+    state.links_activated(1 << primary, 0);
+    if state.chan_load_lvl[2] != 0 {
+        return TestResult::Fail("deactivated link kept its channel-load level");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/mlo",
+    smoke_iwl_mld_chan_load_levels_and_emlsr_triggers
+);

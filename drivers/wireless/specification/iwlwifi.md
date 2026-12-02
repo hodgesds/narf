@@ -8311,13 +8311,44 @@ the traffic low-latency state (low_latency.rs) to the channel-load rule, so
 a low-latency vif is allowed EMLSR whenever the primary's load clears the
 minimum.
 
-**Not covered.** The channel-load triggers (`iwl_mld_emlsr_check_chan_load`:
-per-link load levels with hysteresis (`iwl_mld_chan_load_requires_scan`),
-the EMLSR exit when the primary's load by others drops below 2 %, the retry
-when a threshold is crossed) are not ported; RFI has no EMLSR trigger in
-Linux 7.3/7.4 mld (`IWL_MLD_EMLSR_EXIT_RFI` is only declared); low-latency
+**Not covered.** The channel-load triggers are §3.168; RFI has no EMLSR
+trigger in Linux 7.3/7.4 mld (`IWL_MLD_EMLSR_EXIT_RFI` is only declared); low-latency
 causes other than traffic do not exist natively. Tests (unexecuted):
 `smoke_iwl_mld_link_signal_low_rssi_exit_and_rescan`
+(`drivers/wireless/iwlwifi/mlo`).
+
+### 3.168 EMLSR and link-selection triggers on channel load (B27, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** iwl mld `stats.c` `iwl_mld_handle_stats_oper_notif`,
+`iwl_mld_fill_chanctx_stats`; `mlo.c` `iwl_mld_emlsr_check_chan_load`,
+`iwl_mld_chan_load_update_iter`, `iwl_mld_get_min_chan_load_thresh`,
+`iwl_mld_retry_emlsr`, `_iwl_mld_exit_emlsr`
+(`iwl_mld_clear_avg_chan_load_iter`); `link.c`
+`iwl_mld_chan_load_requires_scan` (`link_chan_load_thresh_tbl`),
+`iwl_mld_get_chan_load_by_others`, `iwl_mld_get_chan_load_from_element`;
+`constants.h` `IWL_MLD_EXIT_EMLSR_CHAN_LOAD`. Code:
+`connection_mlo_signal.rs` (`phy_loads`), `sc_emlsr.rs`
+(`chan_load_requires_scan`, `Emlsr::chan_load_check`).
+
+**Behaviour.** STATISTICS_OPER_NOTIF is processed in Linux order: per-link
+signals (§3.167), then per-PHY load. Each PHY with a channel context and an
+accepted load updates `avg_channel_load_not_by_us` and runs the check for a
+multi-link association. Every active link on that PHY whose beacon carries a
+BSS Load element moves through levels 1–3 (enter at 45/70/85 %, keep down
+to 40/65/80 %); a level-up requests an internal MLO scan (in EMLSR only for
+the primary link). On the primary's PHY, EMLSR exits (`EXIT_CHAN_LOAD`,
+prevention bookkeeping, keep the primary) when the primary's BSS Load
+utilisation minus our own load is below 2 %; outside EMLSR, the average
+crossing the width's minimum (10/7/5 %), 25, 40 or 50 % retries EMLSR (an
+internal MLO scan when EMLSR-capable and unblocked). A link's level restarts
+at none each time it is activated. Any EMLSR exit zeroes every PHY's
+average before its next use. The element comes from the newest Beacon an
+internal MLO scan saw for that link (cfg80211 `bss->beacon_ies`), else the
+beacon the link was admitted from.
+
+**Not covered.** Beacons heard outside the internal MLO scan (user scans,
+the live beacon of a changed CRC) do not refresh a link's BSS Load. Tests
+(unexecuted): `smoke_iwl_mld_chan_load_levels_and_emlsr_triggers`
 (`drivers/wireless/iwlwifi/mlo`).
 
 ### 3.178 iwlwifi.ko WoWLAN net-detect (B29, part; Gen2 and Gen3)

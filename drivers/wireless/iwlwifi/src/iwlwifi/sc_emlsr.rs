@@ -117,7 +117,7 @@ pub(super) fn link_disallowed(link: &Candidate, bt_active: bool) -> u32 {
 }
 
 /// mlo.c iwl_mld_get_min_chan_load_thresh.
-fn min_chan_load(width_mhz: u32) -> u32 {
+pub(super) fn min_chan_load(width_mhz: u32) -> u32 {
     match width_mhz {
         160 | 320 => 5,
         80 => 7,
@@ -213,6 +213,14 @@ pub(super) struct Emlsr {
     pub bss_param: [Option<(u8, u8)>; 15],
     /// Pending `ieee80211_cqm_beacon_loss_notify` events.
     pub cqm_beacon_loss: bool,
+    /// Per spec link `mld_link->chan_load_lvl` (link.h
+    /// `enum iwl_mld_link_chan_load_level`); a link starts at
+    /// LINK_CHAN_LOAD_LVL_NONE each time it becomes active.
+    pub chan_load_lvl: [u8; 15],
+    /// An EMLSR exit invalidated `avg_channel_load_not_by_us`
+    /// (`iwl_mld_clear_avg_chan_load_iter`); the measurement owner clears
+    /// it before its next use (`take_chan_load_stale`).
+    chan_load_stale: bool,
 }
 
 impl Emlsr {
@@ -273,6 +281,14 @@ impl Emlsr {
         if active.count_ones() > 1 && !self.emlsr_active() {
             self.entered_ms = Some(now_ms);
         }
+        // mac80211.c iwl_mld_change_vif_links frees a removed link's
+        // iwl_mld_link and allocates an added one zeroed.
+        let kept = self.active & active;
+        for (link, level) in self.chan_load_lvl.iter_mut().enumerate() {
+            if kept & (1 << link) == 0 {
+                *level = 0;
+            }
+        }
         self.active = active;
         if active.count_ones() > 1 {
             self.primary = if active == self.selected {
@@ -294,7 +310,16 @@ impl Emlsr {
             self.active.trailing_zeros() as u8
         };
         self.check_prevention(reason, now_ms);
+        // channel_load_not_by_us is invalid when in EMLSR.
+        self.chan_load_stale = true;
         Some(1 << keep)
+    }
+
+    /// Whether an EMLSR exit since the last call invalidated the per-PHY
+    /// `avg_channel_load_not_by_us` (mlo.c `_iwl_mld_exit_emlsr` clears it
+    /// on every channel context).
+    pub fn take_chan_load_stale(&mut self) -> bool {
+        core::mem::take(&mut self.chan_load_stale)
     }
 
     /// mlo.c iwl_mld_check_emlsr_prevention.
@@ -927,7 +952,14 @@ impl Measurements {
     /// stats.c `iwl_mld_fill_chanctx_stats` for each PHY in `active`
     /// (Linux iterates only existing channel contexts). An out-of-range
     /// load leaves that PHY unchanged; an unknown one keeps the average.
-    pub fn update_phys(&mut self, loads: &[(u32, u32); STATS_PHYS], active: &[u8]) {
+    /// Returns, per firmware PHY id, the previous average of each PHY that
+    /// reached `iwl_mld_emlsr_check_chan_load` (every PHY not refused).
+    pub fn update_phys(
+        &mut self,
+        loads: &[(u32, u32); STATS_PHYS],
+        active: &[u8],
+    ) -> [Option<u32>; STATS_PHYS] {
+        let mut checked = [None; STATS_PHYS];
         for &phy in active {
             let Some(&(by_us, new)) = loads.get(usize::from(phy)) else {
                 continue;
@@ -937,10 +969,13 @@ impl Measurements {
             }
             let phy = usize::from(phy);
             self.load_by_us[phy] = by_us;
+            let old = self.avg_not_by_us[phy];
             if new != UNKNOWN_CHANNEL_LOAD {
-                self.avg_not_by_us[phy] = (new >> 1) + (self.avg_not_by_us[phy] >> 1);
+                self.avg_not_by_us[phy] = (new >> 1) + (old >> 1);
             }
+            checked[phy] = Some(old);
         }
+        checked
     }
 
     fn queue(&mut self, queue: usize) -> Option<&mut (u64, [(u32, u32); 4])> {
@@ -1105,6 +1140,10 @@ pub(super) struct Selector {
     pub next_tpt_ms: Option<u64>,
     /// A periodic scan owns the firmware scan slot.
     pub scheduled_busy: bool,
+    /// Per spec link, the BSS Load channel utilisation of the newest
+    /// Beacon a scan saw (`Some(None)`: that beacon had no valid element),
+    /// as cfg80211 refreshes `bss->beacon_ies` from scan results.
+    pub bss_load: [Option<Option<u8>>; 15],
 }
 
 impl Selector {
@@ -1180,6 +1219,109 @@ impl Selector {
     pub fn fresh(&self, now_ms: u64) -> bool {
         self.scan_started_ms
             .is_some_and(|at| now_ms <= at + MLO_SCAN_FRESH_MS)
+    }
+}
+
+/// link.c `link_chan_load_thresh_tbl`: (high_lim, low_lim) in percent for
+/// LINK_CHAN_LOAD_LVL1..LVL3.
+const CHAN_LOAD_LEVELS: [(u32, u32); 3] = [(45, 40), (70, 65), (85, 80)];
+/// constants.h IWL_MLD_EXIT_EMLSR_CHAN_LOAD, percent.
+const EXIT_EMLSR_CHAN_LOAD: u32 = 2;
+
+/// link.c `iwl_mld_chan_load_requires_scan`: the new level of a link
+/// whose PHY reports `new_load` percent not by us. A level is entered at
+/// its high limit and kept down to its low limit (hysteresis); only an
+/// upward transition asks for an internal MLO scan.
+pub(super) fn chan_load_requires_scan(level: &mut u8, new_load: u32) -> bool {
+    let mut new_level = CHAN_LOAD_LEVELS.len() as u8;
+    while new_level > 0 {
+        let (high, low) = CHAN_LOAD_LEVELS[usize::from(new_level - 1)];
+        if new_load >= high || (new_load >= low && *level >= new_level) {
+            break;
+        }
+        new_level -= 1;
+    }
+    let scan = new_level > *level;
+    *level = new_level;
+    scan
+}
+
+/// One firmware PHY's channel-load update as `iwl_mld_chan_load_update_iter`
+/// sees it for the station MLD.
+pub(super) struct PhyLoad<'a> {
+    /// The active links on this PHY with their beacon's BSS Load channel
+    /// utilisation (`iwl_mld_get_chan_load_from_element`).
+    pub links: &'a [(u8, Option<u8>)],
+    /// `phy->channel_load_by_us`, percent.
+    pub by_us: u32,
+    /// The PHY's operating width, MHz (`phy->chandef.width`).
+    pub width_mhz: u32,
+    /// `avg_channel_load_not_by_us` before and after this update, percent.
+    pub old: u32,
+    pub new: u32,
+}
+
+/// What `iwl_mld_chan_load_update_iter` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LoadCheck {
+    None,
+    /// `iwl_mld_int_mlo_scan`: a level-up crossing, or `iwl_mld_retry_emlsr`
+    /// on a load threshold crossing outside EMLSR.
+    Scan,
+    /// `iwl_mld_exit_emlsr(EXIT_CHAN_LOAD)` keeping the primary link.
+    Exit(u16),
+}
+
+impl Emlsr {
+    /// mlo.c `iwl_mld_chan_load_update_iter` for one PHY (the caller checks
+    /// for an MLD with more than one valid link). Every active link on the
+    /// PHY whose beacon carries a BSS Load element updates its level; a
+    /// level-up asks for a scan (in EMLSR only for the primary link). On
+    /// the primary's PHY, EMLSR exits when the primary's load by others is
+    /// below IWL_MLD_EXIT_EMLSR_CHAN_LOAD; outside EMLSR, crossing the
+    /// width's minimum, 25, 40 or 50 percent retries EMLSR.
+    pub fn chan_load_check(&mut self, phy: &PhyLoad<'_>, capable: bool, now_ms: u64) -> LoadCheck {
+        let primary = self.primary_link();
+        for &(link, element) in phy.links {
+            if element.is_none() {
+                continue;
+            }
+            let Some(level) = self.chan_load_lvl.get_mut(usize::from(link)) else {
+                continue;
+            };
+            if chan_load_requires_scan(level, phy.new) {
+                if self.emlsr_active() && link != primary {
+                    continue;
+                }
+                return LoadCheck::Scan;
+            }
+        }
+        let Some(&(_, element)) = phy.links.iter().find(|&&(link, _)| link == primary) else {
+            return LoadCheck::None;
+        };
+        if self.emlsr_active() {
+            // link.c iwl_mld_get_chan_load_by_others, range [0, 255].
+            let Some(element) = element else {
+                return LoadCheck::None;
+            };
+            let (load, by_us) = (u32::from(element), percent_to_255(phy.by_us));
+            let by_others = if by_us <= load { load - by_us } else { load };
+            if by_others < percent_to_255(EXIT_EMLSR_CHAN_LOAD) {
+                return self
+                    .exit(exit::CHAN_LOAD, primary, now_ms)
+                    .map_or(LoadCheck::None, LoadCheck::Exit);
+            }
+            return LoadCheck::None;
+        }
+        let crossed = |threshold: u32| phy.old <= threshold && phy.new > threshold;
+        let retry = [min_chan_load(phy.width_mhz), 25, 40, 50]
+            .into_iter()
+            .any(crossed);
+        // mlo.c iwl_mld_retry_emlsr.
+        if retry && capable && self.blocked == 0 {
+            return LoadCheck::Scan;
+        }
+        LoadCheck::None
     }
 }
 
