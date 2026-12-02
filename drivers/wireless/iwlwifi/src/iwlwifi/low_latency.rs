@@ -132,6 +132,16 @@ impl Detector {
         traffic || expiring
     }
 
+    /// The periodic evaluation when it is due. mvm `iwl_mvm_tcm_work` and
+    /// mld `iwl_mld_low_latency_wk` are host bookkeeping: only a changed
+    /// state reaches firmware ([`Self::pending`]), so the receive/transmit
+    /// path runs this in place instead of scheduling firmware work.
+    pub(super) fn tick(&mut self, now_ms: u64) {
+        if self.due(now_ms) {
+            self.evaluate(now_ms);
+        }
+    }
+
     /// `iwl_mvm_calc_tcm_stats` / `iwl_mld_calc_low_latency` for this MAC.
     pub(super) fn evaluate(&mut self, now_ms: u64) {
         self.last_eval = now_ms;

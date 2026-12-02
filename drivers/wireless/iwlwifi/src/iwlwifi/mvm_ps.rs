@@ -155,6 +155,12 @@ impl Owner {
             if let Some(smps) = ps.smps.as_mut() {
                 smps.set_powersave(enabled);
             }
+            // TCM evaluation in place; a state the firmware already has (or
+            // never receives without DYNAMIC_QUOTA) only changes MAC power.
+            ps.low_latency.tick(low_latency_now());
+            if ps.low_latency.pending().is_none() {
+                ps.station.set_low_latency(ps.low_latency.low_latency());
+            }
         }
         self.hardware.set_user_power_save(enabled);
     }
@@ -293,8 +299,9 @@ impl Owner {
         }
     }
 
+    /// Firmware work the power-save owner still needs. The TCM period itself
+    /// is not work: `station_set_power` evaluates it in place.
     pub(super) fn power_save_pending(&self) -> bool {
-        let now = low_latency_now();
         self.hardware.coex_pending()
             || self
                 .power
@@ -303,8 +310,7 @@ impl Owner {
                 .and_then(|p| p.mlme.data.as_ref())
                 .and_then(|data| data.ps.as_ref())
                 .is_some_and(|ps| {
-                    ps.low_latency.due(now)
-                        || ps.low_latency.pending().is_some()
+                    ps.low_latency.pending().is_some()
                         || ps.station.pending()
                         || ps.action_queued
                         || ps.smps.as_ref().is_some_and(|smps| {

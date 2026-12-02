@@ -154,6 +154,12 @@ impl Connection {
             if let Some(smps) = ps.smps.as_mut() {
                 smps.set_powersave(enabled);
             }
+            // TCM / mld low-latency evaluation in place; only a state the
+            // firmware lacks is maintenance (LOW_LATENCY_CMD).
+            ps.low_latency.tick(now_ms());
+            if ps.low_latency.pending().is_none() {
+                ps.station.set_low_latency(ps.low_latency.low_latency());
+            }
         }
     }
 
@@ -286,11 +292,11 @@ impl Connection {
         }
     }
 
+    /// Firmware work the power-save owner still needs; the low-latency
+    /// period is evaluated in place by [`Self::set_station_power`].
     pub(super) fn power_save_pending(&self) -> bool {
-        let now = now_ms();
         self.ps.as_ref().is_some_and(|ps| {
-            ps.low_latency.due(now)
-                || ps.low_latency.pending().is_some()
+            ps.low_latency.pending().is_some()
                 || !ps.statistics
                 || ps.station.pending()
                 || ps
