@@ -290,7 +290,9 @@ impl Negotiated {
     /// operation elements re-encoded for the target channel and parsed as
     /// its beacon there would be, never wider than `target` (mac80211 uses
     /// the CSA chandef until the new channel's beacon). A contiguous 160
-    /// keeps its retained VHT owner only on the same 160 MHz block.
+    /// moves its retained VHT owner (the negotiated 160 MHz capability) to
+    /// the target 160 MHz block, as mac80211 keeps the link station's VHT
+    /// capabilities across a switch.
     pub(super) fn switched(
         &self,
         mut local: Local,
@@ -304,7 +306,11 @@ impl Negotiated {
         let wide = self
             .wide
             .clone()
-            .filter(|wide| target.width == 3 && wide.center == target.center);
+            .filter(|_| target.width == 3)
+            .map(|mut wide| {
+                wide.center = target.center;
+                wide
+            });
         Self::parse_inner(
             local,
             &ies,
