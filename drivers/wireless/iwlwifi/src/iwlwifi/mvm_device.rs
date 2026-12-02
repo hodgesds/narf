@@ -252,6 +252,8 @@ pub(super) struct Device {
     statistics: Box<super::station_stats::Published>,
     /// Scan facts fixed at registration (scan_features.rs).
     scan_caps: super::scan_features::Caps,
+    /// `wiphy->rts_threshold` (SET_WIPHY RTS_THRESHOLD; `u32::MAX` off).
+    rts_threshold: core::sync::atomic::AtomicU32,
     /// External-supplicant key/port/control-port requests (external_sme.rs).
     external: Box<super::external_sme::Requests>,
     /// `bss_conf.cqm_rssi_thold/hyst` (SET_CQM), applied by maintenance.
@@ -502,6 +504,7 @@ impl Device {
             user_tx_power: core::sync::atomic::AtomicI32::new(i32::MIN),
             statistics: Box::new(super::station_stats::Published::new()),
             scan_caps,
+            rts_threshold: core::sync::atomic::AtomicU32::new(u32::MAX),
             external: Box::new(super::external_sme::Requests::new()),
             cqm: IrqSafeSpinLock::new(None),
             wowlan_wakeup: IrqSafeSpinLock::new(None),
@@ -1771,6 +1774,16 @@ impl WirelessNetIface for Device {
     }
     fn scan_features(&self) -> narf_wireless::ScanFeatures {
         self.scan_caps.features()
+    }
+    /// `wiphy->rts_threshold`. mvm keeps it in `mvm->rts_threshold`, which
+    /// only the pre-22000 TX command consumes (TX_CMD_FLG_PROT_REQUIRE);
+    /// mld ignores it (`iwl_mld_mac80211_set_rts_threshold` returns 0).
+    fn rts_threshold(&self) -> Option<u32> {
+        Some(self.rts_threshold.load(Ordering::Acquire))
+    }
+    fn set_rts_threshold(&self, threshold: u32) -> Result<(), i32> {
+        self.rts_threshold.store(threshold, Ordering::Release);
+        Ok(())
     }
     /// mac80211 `sta_set_sinfo` with mvm `iwl_mvm_mac_sta_statistics`
     /// (station_stats.rs).

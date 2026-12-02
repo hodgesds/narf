@@ -2006,6 +2006,7 @@ impl Guard {
             mlme_link: core::sync::atomic::AtomicU8::new(0),
             user_tx_power: core::sync::atomic::AtomicI32::new(i32::MIN),
             scan_caps: super::super::scan_features::Caps::default(),
+            rts_threshold: core::sync::atomic::AtomicU32::new(u32::MAX),
             statistics: alloc::boxed::Box::new(super::super::station_stats::Published::new()),
             rx: IrqSafeSpinLock::new(Some(rx_consumer)),
             tx,

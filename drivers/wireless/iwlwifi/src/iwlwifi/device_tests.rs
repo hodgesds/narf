@@ -101,6 +101,7 @@ impl Fixture {
             mlme_link: core::sync::atomic::AtomicU8::new(0),
             user_tx_power: core::sync::atomic::AtomicI32::new(i32::MIN),
             scan_caps: super::super::scan_features::Caps::default(),
+            rts_threshold: core::sync::atomic::AtomicU32::new(u32::MAX),
             statistics: alloc::boxed::Box::new(super::super::station_stats::Published::new()),
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
@@ -483,4 +484,23 @@ fn smoke_iwl_device_mld_capa_withholds_unwired_ttlm_and_link_reconf() -> TestRes
 kernel_test_in!(
     "drivers/wireless/iwlwifi/mlo",
     smoke_iwl_device_mld_capa_withholds_unwired_ttlm_and_link_reconf
+);
+
+/// SET_WIPHY RTS_THRESHOLD is retained as mac80211 keeps
+/// `wiphy->rts_threshold` (mvm/mld have no firmware effect on these
+/// families); GET_WIPHY reports it, starting from cfg80211's "off".
+fn smoke_iwl_device_rts_threshold_retained() -> TestResult {
+    let fixture = Fixture::new(false);
+    let device = fixture.device.as_ref().unwrap();
+    if device.rts_threshold() != Some(u32::MAX) {
+        return TestResult::Fail("RTS threshold does not start disabled");
+    }
+    if device.set_rts_threshold(2347).is_err() || device.rts_threshold() != Some(2347) {
+        return TestResult::Fail("RTS threshold not retained");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/rts",
+    smoke_iwl_device_rts_threshold_retained
 );

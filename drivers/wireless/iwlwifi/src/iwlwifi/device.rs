@@ -83,6 +83,8 @@ pub struct Device {
     user_tx_power: core::sync::atomic::AtomicI32,
     /// Scan facts fixed at registration (scan_features.rs).
     scan_caps: super::scan_features::Caps,
+    /// `wiphy->rts_threshold` (SET_WIPHY RTS_THRESHOLD; `u32::MAX` off).
+    rts_threshold: core::sync::atomic::AtomicU32,
     /// GET_STATION / GET_SURVEY records (station_stats.rs).
     statistics: Box<super::station_stats::Published>,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
@@ -385,6 +387,7 @@ impl Device {
             mlme_link: core::sync::atomic::AtomicU8::new(userspace_mlme::LINK_CONNECT),
             user_tx_power: core::sync::atomic::AtomicI32::new(i32::MIN),
             scan_caps,
+            rts_threshold: core::sync::atomic::AtomicU32::new(u32::MAX),
             statistics: Box::new(super::station_stats::Published::new()),
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
@@ -2058,6 +2061,16 @@ impl WirelessNetIface for Device {
     }
     fn scan_features(&self) -> narf_wireless::ScanFeatures {
         self.scan_caps.features()
+    }
+    /// `wiphy->rts_threshold`. mvm keeps it in `mvm->rts_threshold`, which
+    /// only the pre-22000 TX command consumes (TX_CMD_FLG_PROT_REQUIRE);
+    /// mld ignores it (`iwl_mld_mac80211_set_rts_threshold` returns 0).
+    fn rts_threshold(&self) -> Option<u32> {
+        Some(self.rts_threshold.load(Ordering::Acquire))
+    }
+    fn set_rts_threshold(&self, threshold: u32) -> Result<(), i32> {
+        self.rts_threshold.store(threshold, Ordering::Release);
+        Ok(())
     }
 
     fn phy_capabilities(&self, band_mhz: u32) -> Option<narf_wireless::iface::PhyCapabilities> {

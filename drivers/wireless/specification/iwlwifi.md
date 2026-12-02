@@ -6552,6 +6552,34 @@ iwlwifi.ko random MAC / flags (not in the WIFI v2 KABI) and its 512
 `smoke_iwl_scan_common_probe_elements`; extended `wireless/nl80211`
 `smoke_nl80211_frag_threshold_sched_scan_and_random_sn`.
 
+### 3.88 RTS threshold and the remaining wiphy settings (B16)
+
+**Linux source.** mvm/mac80211.c `iwl_mvm_mac_set_rts_threshold` (stores
+`mvm->rts_threshold`, consumed only by the pre-22000 `iwl_mvm_set_tx_cmd`
+TX_CMD_FLG_PROT_REQUIRE), mld/mac80211.c `iwl_mld_mac80211_set_rts_threshold`
+(returns 0); `iwl_mvm_op_{get,set}_antenna`, `iwl_mld_{get,set}_antenna`;
+mac80211 cfg.c `ieee80211_set_wiphy_params`, `ieee80211_set_antenna`,
+`ieee80211_set_bitrate_mask`.
+
+**Implemented.** SET_WIPHY RTS_THRESHOLD is accepted and retained on Gen2 and
+Gen3 (`rts_threshold()` starts at `u32::MAX`, cfg80211's off); it has no
+firmware effect on the claimed families, as in Linux.
+
+**Linux parity without code.** TX bitrate mask: neither op-mode has
+`set_bitrate_mask` and both set HAS_RATE_CONTROL, so mac80211 returns
+-EOPNOTSUPP (NARF does not list the command). ACK signal: iwlwifi never sets
+`NL80211_EXT_FEATURE_ACK_SIGNAL_SUPPORT`.
+
+**Not covered.** Fragmentation threshold (mac80211 fragments in software for
+these drivers; NARF has no TX fragmentation, so SET_WIPHY FRAG_THRESHOLD stays
+-EOPNOTSUPP); antennas (Linux sets them only while the device is stopped and
+re-derives the NVM capabilities through `iwl_reinit_cab`; the NARF devices fix
+chains and PHY capabilities at registration); TX power insertion
+(`NL80211_FEATURE_TX_POWER_INSERTION` needs station mgmt-frame TX with
+TX_CMD_FLG_WRITE_TX_POWER for TPC action frames); the user TX power level on
+the AP/GO link power (§3.85 gap). Test (unexecuted):
+`drivers/wireless/iwlwifi/rts` `smoke_iwl_device_rts_threshold_retained`.
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`
