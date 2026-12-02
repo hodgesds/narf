@@ -2317,7 +2317,8 @@ them. CONNECT's `NL80211_ATTR_MLO_SUPPORT` is an empty flag (a payload is
 -EINVAL) decoded as `CONNECT_REQ_MLO_SUPPORT`: on an MLO wiphy a fresh
 connect calls `associate_mlo(AssociateRequest)` (default: `associate`),
 otherwise `associate` — the driver "shall disable MLO features" then. A
-roam stays `roam`. As in Linux, CONNECT does not take `NL80211_ATTR_MLO_LINKS`
+roam with the flag calls `roam_mlo(AssociateRequest)` (default: `roam`),
+otherwise `roam`. As in Linux, CONNECT does not take `NL80211_ATTR_MLO_LINKS`
 (the SME-offload driver selects the links itself and applies
 `cfg80211_mlme_check_mlo`'s same-AP-MLD/EML/MLD-capability checks);
 `AUTHENTICATE`/`ASSOCIATE` keep rejecting `MLO_LINKS`/`MLO_LINK_ID`

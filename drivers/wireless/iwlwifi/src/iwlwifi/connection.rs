@@ -788,12 +788,12 @@ impl Connection {
             local: local_phy,
         };
         // Further links only for a 2.4/5GHz MLD station owner on the Sc/Bz
-        // MLD ABI with a fresh (non-roaming, non-P2P) association. A 6GHz
+        // MLD ABI, for an association or a roam (mlme.c ieee80211_mgd_assoc
+        // reassociates an MLD with its links), never a P2P client. A 6GHz
         // further link needs SAE hash-to-element (sc_mlo_six.rs).
         if mld.is_some()
             && six.is_none()
             && client.is_none()
-            && roam_from.is_none()
             && !hw.is_mvm89()
             && !further.is_empty()
         {

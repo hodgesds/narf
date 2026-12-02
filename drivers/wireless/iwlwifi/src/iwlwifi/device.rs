@@ -3072,138 +3072,11 @@ impl WirelessNetIface for Device {
     }
 
     async fn roam(&self, request: AssociateRequest) -> Result<(), WirelessError> {
-        if self.current_iftype() != 2 {
-            return Err(WirelessError::Busy);
-        }
-        use super::connection::AuthMethod;
-        if request.ssid.len() > 32 || request.bssid[0] & 1 != 0 {
-            return Err(WirelessError::InvalidArgs);
-        }
-        let auth = match request.security {
-            narf_wireless::SecurityConfig::Open => AuthMethod::Open,
-            narf_wireless::SecurityConfig::Wpa2 { psk } => AuthMethod::Wpa2Psk(psk),
-            narf_wireless::SecurityConfig::Wpa3 { password } => AuthMethod::Wpa3Sae { password },
-            // No external-supplicant mode (the MLD firmware path runs the
-            // handshake itself; nl80211 never builds this for it).
-            narf_wireless::SecurityConfig::External(_) => return Err(WirelessError::NotSupported),
-        };
-        self.finish_control().await;
-        if self.closing.load(Ordering::Acquire) {
-            return Err(WirelessError::Busy);
-        }
-        let mut state = self.state.try_lock().ok_or(WirelessError::Busy)?;
-        // A roam reassociates over one link: no MLO view survives it.
-        *self.mlo_report.lock() = None;
-        // Roaming requires an existing association to reassociate away from.
-        // Boxed in a frame of its own: a by-value Connection would occupy
-        // this poll frame (build/frame-budget.txt).
-        let Some(old) = take_connection(&mut state.connection) else {
-            return Err(WirelessError::InvalidArgs);
-        };
-        let current_ap = old.beacon.bssid;
-        if current_ap == request.bssid {
-            // Already on the requested BSS — restore and report success.
-            install_connection(&mut state.connection, old);
-            return Ok(());
-        }
-        let beacon = match state.beacons.iter().find(|b| {
-            b.bssid == request.bssid
-                && b.ssid == request.ssid
-                && b.channel as u32 == request.channel
-                && super::native_band::Channel::from_frequency(b.channel, request.frequency_mhz)
-                    == Some(super::native_band::Channel {
-                        band: b.band,
-                        number: b.channel,
-                    })
-        }) {
-            Some(beacon) => beacon.clone(),
-            None => {
-                // Target not in the scan cache: keep the current link.
-                install_connection(&mut state.connection, old);
-                return Err(WirelessError::InvalidArgs);
-            }
-        };
-        // Close the carrier before replacing peer/queue/key authority.
-        // Reassociation still carries the previous AP address.
-        self.set_link(false);
-        state.clear_transmit();
-        state.eapol.clear();
-        state.needs_reset = true;
-        // Heap-held child futures keep roam's poll frame inside
-        // build/frame-budget.txt; both are infrequent control paths.
-        let hardware = &mut state.hardware;
-        let leave = crate::future_heap::build(|| (*old).disconnect(hardware));
-        if leave.await.is_err() {
-            crate::future_heap::build(|| self.stop_locked(&mut state)).await;
-            return Err(WirelessError::HardwareError);
-        }
-        state.hardware.clear_rf_policy();
-        *self.policy_fence.lock() = None;
-        if self.closing.load(Ordering::Acquire) {
-            state.needs_reset = false;
-            return Err(WirelessError::Busy);
-        }
-        let bssid = request.bssid;
-        let epoch = self.generation.load(Ordering::Acquire);
-        let domain = self
-            .policy
-            .snapshot()
-            .map_err(|_| WirelessError::HardwareError)?;
-        state
-            .hardware
-            .install_rf_policy(super::mld_policy::Authority::Transaction(
-                self.policy
-                    .transaction(&domain)
-                    .map_err(|_| WirelessError::HardwareError)?,
-            ))
-            .map_err(|_| WirelessError::HardwareError)?;
-        let hardware = &mut state.hardware;
-        let (mac, tx_chains, phy) = (self.mac, self.tx_chains, self.phy);
-        let join = crate::future_heap::build(|| {
-            Connection::associate_in_domain(
-                hardware,
-                mac,
-                beacon,
-                auth,
-                tx_chains,
-                phy,
-                Some(current_ap),
-                &domain,
-            )
-        });
-        match join.await {
-            Ok(connection) => {
-                install_connection(&mut state.connection, connection);
-                if self.install_station_policy(&mut state).is_err() {
-                    crate::future_heap::build(|| self.stop_locked(&mut state)).await;
-                    return Err(WirelessError::HardwareError);
-                }
-                state.needs_reset = false;
-                let result = self
-                    .publish_link(bssid, epoch)
-                    .and_then(|()| self.refresh_receive_ipc(&mut state));
-                if result.is_ok() {
-                    self.mei_associated(&state);
-                }
-                if result.is_err() {
-                    if self.healthy_close_pending(&state) {
-                        // The terminal M4/key owner is still valid. Close
-                        // owns its ordered native retirement; never publish
-                        // data while that close waits for this state guard.
-                        state.connection.as_mut().unwrap().authorized = false;
-                    } else {
-                        crate::future_heap::build(|| self.stop_locked(&mut state)).await;
-                    }
-                }
-                result.map_err(|_| WirelessError::HardwareError)
-            }
-            Err(error) => {
-                use core::fmt::Write;
-                let _ = writeln!(narf_console::Writer, "iwlwifi: roam failed: {}", error);
-                crate::future_heap::build(|| self.stop_locked(&mut state)).await;
-                Err(WirelessError::HardwareError)
-            }
-        }
+        self.roam_links(request, false).await
+    }
+
+    async fn roam_mlo(&self, request: AssociateRequest) -> Result<(), WirelessError> {
+        self.roam_links(request, true).await
     }
 
     async fn set_config(&self, config: WirelessConfig) -> Result<(), WirelessError> {
@@ -3373,6 +3246,8 @@ pub(in crate::iwlwifi) mod p2p;
 mod scheduled;
 #[path = "station_frames_device.rs"]
 mod station_frames_device;
+#[path = "device_roam.rs"]
+mod station_roam;
 #[path = "device_mlme.rs"]
 mod userspace_mlme;
 #[path = "mld_wowlan_device.rs"]

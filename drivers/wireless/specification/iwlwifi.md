@@ -8242,6 +8242,34 @@ no link id. Tests (unexecuted): `smoke_iwl_csa_other_link_inactive_and_rnr`
 (`drivers/wireless/iwlwifi/mlo`), `smoke_mld_cross_link_profile_elements`
 (narf-wireless association).
 
+### 3.165 MLO roaming (B27, Sc/Bz MLD; implementation, validation pending)
+
+**Linux source.** mac80211 `mlme.c` `ieee80211_mgd_assoc` (an MLD roams
+with a fresh multi-link association; `req->prev_bssid` becomes the
+Reassociation Request's current AP, `ieee80211_send_assoc`), cfg80211
+`CONNECT_REQ_MLO_SUPPORT`; IEEE 802.11be 9.4.1.13 (a non-AP MLD's Current
+AP Address is the AP MLD's MLD MAC address). Code: `device_roam.rs`,
+`connection.rs` `prepare_links`, narf-wireless `WirelessNetIface::roam_mlo`
+and the nl80211 CONNECT dispatch.
+
+**Behaviour.** A roam CONNECT that carries `NL80211_ATTR_MLO_SUPPORT` on an
+MLO wiphy calls `roam_mlo` (default `roam`). The iwlwifi roam requests, as a
+fresh MLO association does, every other affiliated link of the target's AP
+MLD seen in the latest scan (`scan_candidates`); the native owner admits or
+drops each one exactly as at association (`prepare_links` no longer skips
+further links for a reassociation). The Reassociation Request carries the
+per-STA profiles after its current-AP field (already offset there) and
+names the old AP MLD's MLD address as the current AP when the old
+association was an MLD (else the old BSSID). The new connection is built
+fresh: binding, valid links, EMLSR/TTLM and the MLO scan selector start
+from their defaults, as mac80211 rebuilds them, and an MLO roam reports
+its links (`mlo_connection`).
+
+**Not covered.** iwlwifi.ko roams without further links. A roam is still
+disassociate-then-reassociate (no FT over the MLD). Tests (unexecuted):
+`smoke_nl80211_connect_mlo_roam_uses_roam_mlo` (`wireless/nl80211`); the
+request and admission paths are the association's (§3.163).
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`

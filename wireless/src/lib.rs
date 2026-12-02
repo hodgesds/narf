@@ -864,6 +864,15 @@ pub trait WirelessNetIface: Interface {
         Err(WirelessError::NotSupported)
     }
 
+    /// A roam CONNECT carrying `NL80211_ATTR_MLO_SUPPORT`
+    /// (`CONNECT_REQ_MLO_SUPPORT`) on an MLO wiphy: as
+    /// [`associate_mlo`](Self::associate_mlo), the driver may request the
+    /// new AP MLD's further links (mac80211 roams an MLD with a fresh
+    /// multi-link association). The default ignores the permission.
+    async fn roam_mlo(&self, req: AssociateRequest) -> Result<(), WirelessError> {
+        self.roam(req).await
+    }
+
     /// Configures PHY-level parameters.
     async fn set_config(&self, cfg: WirelessConfig) -> Result<(), WirelessError>;
 

@@ -4982,7 +4982,9 @@ async fn execute(
                 roaming = iface
                     .connected_bssid()
                     .is_some_and(|current| current != bss.bssid);
-                if roaming {
+                if roaming && mlo && iface.supports_mlo() {
+                    iface.roam_mlo(request).await
+                } else if roaming {
                     iface.roam(request).await
                 } else if mlo && iface.supports_mlo() {
                     iface.associate_mlo(request).await

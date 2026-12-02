@@ -6,8 +6,6 @@ use narf_net::{Frame, Interface, RX_RING_N, TX_RING_N};
 
 #[path = "ibss_parse_tests.rs"]
 mod ibss_parse;
-#[path = "tdls_parse_tests.rs"]
-mod tdls_parse;
 #[path = "p2p_iftype_tests.rs"]
 mod p2p_iftype;
 #[path = "p2p_scan_tests.rs"]
@@ -18,6 +16,8 @@ mod permission;
 mod pmf;
 #[path = "supplicant_e2e_tests.rs"]
 mod supplicant_e2e;
+#[path = "tdls_parse_tests.rs"]
+mod tdls_parse;
 #[path = "wiphy_ops_tests.rs"]
 mod wiphy_ops;
 #[path = "wpa_supplicant_wire_tests.rs"]
@@ -1235,6 +1235,8 @@ const ROAM_NEW_BSSID: [u8; 6] = [2, 0xbb, 0xbb, 0xbb, 0xbb, 0xbb];
 struct RoamStub {
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>,
+    /// `roam_mlo` calls (CONNECT with MLO_SUPPORT on an MLO wiphy).
+    mlo_roams: core::sync::atomic::AtomicUsize,
 }
 impl Interface for RoamStub {
     fn name(&self) -> &str {
@@ -1301,6 +1303,14 @@ impl crate::WirelessNetIface for RoamStub {
         true
     }
     async fn roam(&self, _: crate::AssociateRequest) -> Result<(), crate::WirelessError> {
+        Ok(())
+    }
+    fn supports_mlo(&self) -> bool {
+        true
+    }
+    async fn roam_mlo(&self, _: crate::AssociateRequest) -> Result<(), crate::WirelessError> {
+        self.mlo_roams
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
     async fn disassociate(&self) -> Result<(), crate::WirelessError> {
@@ -2150,13 +2160,29 @@ fn smoke_nl80211_ap_mode() -> TestResult {
 kernel_test_in!("wireless/nl80211", smoke_nl80211_ap_mode);
 
 fn smoke_nl80211_connect_to_new_bss_roams() -> TestResult {
+    roam_connect(false)
+}
+
+/// A roam CONNECT with MLO_SUPPORT on an MLO wiphy calls `roam_mlo`
+/// (CONNECT_REQ_MLO_SUPPORT holds for roams too); without it, `roam`.
+fn smoke_nl80211_connect_mlo_roam_uses_roam_mlo() -> TestResult {
+    roam_connect(true)
+}
+kernel_test_in!(
+    "wireless/nl80211",
+    smoke_nl80211_connect_mlo_roam_uses_roam_mlo
+);
+
+fn roam_connect(mlo: bool) -> TestResult {
     use narf_net::netlink_generic::install_event_sink;
     super::register();
     let _restore = SinkRestore(install_event_sink(interop_sink));
-    let iface: Arc<dyn crate::WirelessNetIface> = Arc::new(RoamStub {
+    let stub = Arc::new(RoamStub {
         rx: IrqSafeSpinLock::new(None),
         tx: IrqSafeSpinLock::new(None),
+        mlo_roams: core::sync::atomic::AtomicUsize::new(0),
     });
+    let iface: Arc<dyn crate::WirelessNetIface> = stub.clone();
     narf_net::iface::register(ROAM_NAME, iface.mac(), |_, _| Ok(()));
     crate::registry::register(iface.clone());
     let ifindex = match narf_net::netlink_route::ifindex_for_name(ROAM_NAME) {
@@ -2185,7 +2211,7 @@ fn smoke_nl80211_connect_to_new_bss_roams() -> TestResult {
             cred: Credential::Open,
             ie: Vec::new(),
             owner: None,
-            mlo: false,
+            mlo,
         },
     ));
     let roamed = INTEROP_EVENTS.lock().iter().any(|(ns, group, msg)| {
@@ -2198,6 +2224,10 @@ fn smoke_nl80211_connect_to_new_bss_roams() -> TestResult {
     CACHE.lock().retain(|c| c.name != ROAM_NAME);
     if !roamed {
         return TestResult::Fail("CONNECT to a new BSS did not emit a ROAM event");
+    }
+    let mlo_roams = stub.mlo_roams.load(core::sync::atomic::Ordering::Acquire);
+    if mlo_roams != usize::from(mlo) {
+        return TestResult::Fail("roam_mlo use differs from CONNECT's MLO_SUPPORT");
     }
     TestResult::Pass
 }
