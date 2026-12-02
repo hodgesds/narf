@@ -1311,6 +1311,12 @@ impl DevicePmOps for PciSystemPm {
         pci.pci_pm_default_resume();
         self.driver.resume()
     }
+    /// `pci_pm_complete`'s `pm_generic_complete`: the driver's
+    /// `.complete`. Its `pci_dev_complete_resume` and the runtime-resume
+    /// of a function firmware left in reset-power-on are not modelled.
+    fn complete(&self) {
+        self.driver.complete();
+    }
     /// `pci_pm_freeze`: `state_saved` cleared, the driver's `.freeze`.
     fn freeze(&self) -> PmResult {
         self.pci.state_saved.store(false, Ordering::Release);

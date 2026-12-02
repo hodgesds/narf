@@ -15,7 +15,8 @@
 //!   every `resume_noirq` (`dpm_resume_noirq`), then every `resume_early`
 //!   (`dpm_resume_early`), then every `resume` (`dpm_resume`), each in
 //!   **forward** registration order. Controllers come up before the
-//!   devices that hang off them.
+//!   devices that hang off them. Then every `complete` (`dpm_complete`),
+//!   in reverse order, for every registered device.
 //!
 //! The hibernation fan-outs have the same three phases (freeze /
 //! freeze_late / freeze_noirq, thaw_noirq / thaw_early / thaw, poweroff /
@@ -141,6 +142,12 @@ pub trait DevicePmOps: Send + Sync {
     fn restore_early(&self) -> Result<(), DevicePmError> {
         self.resume_early()
     }
+    /// `.complete` (`dpm_complete` -> `device_complete`): the end of every
+    /// transition, after its resume pass, for every registered device
+    /// whether or not its suspend ran or succeeded, in reverse registration
+    /// order. It cannot fail. NARF has no `.prepare` phase, so every
+    /// registered device counts as prepared.
+    fn complete(&self) {}
 }
 /// The hibernation callbacks of a function-pointer registration
 /// ([`register_device_pm_hibernation`]); without them, a
@@ -263,6 +270,12 @@ impl DevicePmEntry {
             Phase::Restore => h.map_or(self.resume, |h| h.restore)(),
             // A fn-pointer registration has no late / noirq callbacks.
             _ => Ok(()),
+        }
+    }
+    /// `device_complete`: a fn-pointer registration has no `.complete`.
+    fn complete(&self) {
+        if let Some(ops) = self.ops.as_ref() {
+            ops.complete();
         }
     }
     fn flags(&self) -> u8 {
@@ -444,9 +457,9 @@ pub fn suspend_all_devices() -> FanoutReport {
 pub fn freeze_all_devices() -> FanoutReport {
     suspend_transition(FREEZE)
 }
-/// `dpm_resume_start(PMSG_THAW)` + `dpm_resume(PMSG_THAW)` after the
-/// snapshot, or after a failed image with [`set_hibernate_recovering`] set,
-/// in forward order.
+/// `dpm_resume_start(PMSG_THAW)` + `dpm_resume(PMSG_THAW)` +
+/// `dpm_complete(PMSG_THAW)` after the snapshot, or after a failed image
+/// with [`set_hibernate_recovering`] set, in forward order.
 pub fn thaw_all_devices() -> FanoutReport {
     resume_transition(FREEZE)
 }
@@ -455,7 +468,7 @@ pub fn thaw_all_devices() -> FanoutReport {
 pub fn poweroff_all_devices() -> FanoutReport {
     suspend_transition(HIBERNATE)
 }
-/// `dpm_resume_start(PMSG_RESTORE)` + `dpm_resume(PMSG_RESTORE)` in the
+/// `dpm_resume_start(PMSG_RESTORE)` + `dpm_resume_end(PMSG_RESTORE)` in the
 /// restored image, in forward order.
 pub fn restore_all_devices() -> FanoutReport {
     resume_transition(HIBERNATE)
@@ -567,6 +580,10 @@ fn resume_transition(t: Transition) -> FanoutReport {
         let result = entry.run(t.resume[2]);
         note(&mut report, entry, result);
     }
+    // dpm_complete: every device, children first (dpm_prepared_list.prev).
+    for entry in snap.iter().rev() {
+        entry.complete();
+    }
     report
 }
 
@@ -583,7 +600,8 @@ pub fn hibernate_is_recovering() -> bool {
 /// `dpm_resume_start(PMSG_RESUME)` + `dpm_resume_end(PMSG_RESUME)`: every
 /// `resume_noirq` (of the devices whose `suspend_noirq` ran), then every
 /// `resume_early` (whose `suspend_late` ran), then every registered
-/// device's `resume`, each in **forward** registration order.
+/// device's `resume`, each in **forward** registration order, then every
+/// device's `complete` in reverse order (`dpm_complete`).
 pub fn resume_all_devices() -> FanoutReport {
     resume_transition(SLEEP)
 }

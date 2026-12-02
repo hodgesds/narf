@@ -331,6 +331,7 @@ pub trait DevicePmOps: Send + Sync {
     fn freeze_noirq / poweroff_noirq { self.suspend_noirq() }
     fn thaw_noirq / restore_noirq { self.resume_noirq() }
     fn thaw_early / restore_early { self.resume_early() }
+    fn complete(&self) {}                // dpm_complete, every transition's end
 }
 pub struct HibernationFns { pub freeze: PmFn, pub thaw: PmFn, pub poweroff: PmFn, pub restore: PmFn }
 pub fn register_device_pm(name: &str, suspend: PmFn, resume: PmFn);
@@ -355,7 +356,9 @@ one, resumes only while recovering.
 Each fan-out is Linux's three phases over every registered device: suspend
 side `dpm_suspend` (normal callback, reverse registration order), then
 `dpm_suspend_late`, then `dpm_suspend_noirq`; resume side `dpm_resume_noirq`,
-`dpm_resume_early`, then `dpm_resume` (forward). A failing normal callback
+`dpm_resume_early`, then `dpm_resume` (forward), then `dpm_complete`: every
+registered device's `complete`, in reverse order, whatever its suspend did
+(no `prepare` phase exists, so every registered device counts as prepared). A failing normal callback
 does not stop its pass (the report lists every device) but skips the late
 and noirq passes; a failing late or noirq callback stops that pass and
 resumes the devices it already did (`dpm_resume_early` / `dpm_resume_noirq`).
@@ -1628,7 +1631,8 @@ exit without No_Soft_Reset runs `pci_dev_wait(PCIE_RESET_READY_POLL_MS)`
 (Command register until not all-ones, 1/2/4… ms, `-ENOTTY`; failure leaves
 the function D3cold and `pci_power_up` `-EIO`); `PciSleepIo::read_command`
 defaults to ready. Not modelled: direct-complete / smart-suspend (no
-prepare / complete phase in `device_pm`), PTM, RRS Software Visibility and
+prepare phase in `device_pm`; `complete` forwards to the driver's alone),
+PTM, RRS Software Visibility and
 link retraining in `pci_dev_wait`, the poll list's bridge check,
 `pci_restore_bars`, and the PCIe parts of `pci_save_state`.
 
