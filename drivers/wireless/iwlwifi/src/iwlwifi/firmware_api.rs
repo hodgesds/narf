@@ -20,6 +20,8 @@ pub struct FirmwareApi<'a> {
     /// Optional role consumers must separately require their needed slots.
     pub num_stations: Option<u8>,
     pub num_links: Option<u8>,
+    /// SRAM error-table addresses named by the file (fw_dump.rs).
+    pub(in crate::iwlwifi) error_tables: super::fw_dump::ErrorTables,
 }
 
 impl<'a> FirmwareApi<'a> {
@@ -78,6 +80,14 @@ impl<'a> FirmwareApi<'a> {
                     return Err("duplicate/out-of-range firmware resource count");
                 }
                 *target = Some(value as u8);
+            }
+            super::fw_dump::TLV_UMAC_DEBUG_ADDRS | super::fw_dump::TLV_LMAC_DEBUG_ADDRS => {
+                self.error_tables.debug_addrs_tlv(tag, data)?;
+            }
+            super::fw_dump::TLV_TYPE_REGIONS => {
+                // The ini region is also the debug TLV parser's.
+                self.error_tables.region_tlv(data);
+                return Ok(false);
             }
             18 | 22 | 23 | 29 | 30 | 48 | 52 | 73 | 74 | 0x100 | 0x101 => {
                 return Err("malformed firmware API TLV")

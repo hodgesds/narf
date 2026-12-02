@@ -31,6 +31,9 @@ pub(in crate::iwlwifi) struct Thermal {
     led_radio: Option<bool>,
     /// BT coexistence (runtime_coex.rs).
     pub(super) coex: Option<alloc::boxed::Box<super::super::coex::Device>>,
+    /// The running image's error tables and version (runtime_fw_dump.rs).
+    pub(super) error_tables: super::super::fw_dump::ErrorTables,
+    pub(super) fw_version: Option<(u32, u32, u32)>,
 }
 
 impl core::fmt::Debug for Thermal {

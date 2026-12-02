@@ -5978,6 +5978,44 @@ the boxed platform owner of §3.102).
   iwlwifi.ko: intake, `BT_CONFIG`, the Gen2 SMPS request and the Gen2
   commands through station maintenance; no runtime slot.
 
+### 3.107 Firmware error logs (B28)
+
+Linux fw/dump.c `iwl_fwrt_dump_error_logs` (run by mvm `iwl_mvm_nic_error`
+and mld `iwl_mld_nic_error` before anything else), fw/img.c
+`iwl_fw_lookup_assert_desc`, iwl-drv.c (`UMAC_DEBUG_ADDRS` /
+`LMAC_DEBUG_ADDRS`, `iwl_parse_dbg_tlv_assert_tables`) and the
+`iwl_m{vm,ld}_alive_fn` table pointers; code in `fw_dump.rs` (sources,
+layouts, lines) and `runtime_fw_dump.rs` (SRAM and peripheral reads).
+
+- **Table addresses.** The firmware file's TLV 54 (8 bytes) and 55 (32
+  bytes; another length fails the load, as `invalid_tlv_len`) and each ini
+  `REGIONS` TLV of type `SPECIAL_DEVICE_MEMORY` (sub types 5/7/10/14/16/18/20:
+  UMAC, LMAC1/2, TCM1/2, RCM1/2; `base_addr + offset`, cache-control bits
+  masked) name tables first. ALIVE (v6/v7/v8) then supplies LMAC1 and UMAC
+  unless a TLV did, and LMAC2 always; mvm ignores a zero UMAC pointer.
+- **Dump.** On a fatal MSI-X cause (not an all-ones read: the device is
+  gone) the transport prints, in Linux's order and line format: each LMAC
+  table (`Loaded firmware version`, error id with its assert description,
+  interruptlink2, data1-3; an absent LMAC1 pointer is reported, a hardware
+  error value aborts that table), the UMAC table (with the PNVM-missing
+  hint), TCM1/RCM1/TCM2/RCM2 when a TLV named them, IML/ROM
+  (`UMAG_SB_CPU_{2,1}_STATUS`, `SB_MODIFY_CFG_FLAG` in UMAC peripheral
+  space), the 16 FSEQ registers and, on Bz/Sc, `CSR_FUNC_SCRATCH`. SRAM is
+  read through `HBUS_TARG_MEM_RADDR/RDAT` under NIC access
+  (`MAC_ACCESS_REQ`, Bz `BZ_MAC_ACCESS_REQ`, a 15 000-read bounded poll);
+  peripheral registers with Linux's 20-bit (pre-AX210) or 24-bit mask.
+  Both builds (no KABI needed).
+- **Not covered.** The "Transport status" word (NARF has no `trans->status`
+  bitmap; only `valid` is printed), the firmware file name in the version
+  line, Linux's device reset before reading after a hardware-error value,
+  `INIT_ERRLOG_PTR` / `RUNT_ERRLOG_PTR` fallbacks (ALIVE always supplies
+  LMAC1 on these families), the `CURRENT_PC` TLV PC registers, the
+  ini debug TLVs (`DEBUG_INFO`, `BUFFER_ALLOCATION`, `HCMD`, `TRIGGERS`,
+  `CONF_SET`) with the DRAM monitor buffer, region collection into a crash
+  dump record and devcoredump (NARF has no generic devcoredump; the GPU
+  drivers keep self-contained FileOps dumps), debugfs, testmode and vendor
+  commands.
+
 ### 3.110 Monitor mode (Gen3 MLD-API owners; implementation, validation pending)
 
 Linux: iwlwifi sets `WANT_MONITOR_VIF` and never combines a monitor with

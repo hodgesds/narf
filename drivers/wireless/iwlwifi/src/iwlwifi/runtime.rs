@@ -1241,6 +1241,7 @@ impl Hardware {
         if alive.payload.len() != expected || alive.payload[..2] != 0xcafeu16.to_le_bytes() {
             return Err("invalid firmware ALIVE notification");
         }
+        self.record_error_tables(parsed.api.error_tables, parsed.fw_version, &alive.payload);
         let sku = core::array::from_fn(|i| {
             u32::from_le_bytes(alive.payload[116 + i * 4..120 + i * 4].try_into().unwrap())
         });
@@ -1327,6 +1328,11 @@ impl Hardware {
         if let Some(interrupts) = &self.interrupts {
             let causes = interrupts.take_causes();
             if causes.fatal(self.format == rx_rfh::CompletionFormat::Bz) {
+                // iwl_m{vm,ld}_nic_error -> iwl_fwrt_dump_error_logs,
+                // unless the device is gone (iwl_trans_is_dead).
+                if causes.fh != u32::MAX && causes.hw != u32::MAX {
+                    self.dump_error_logs();
+                }
                 return Err("Wi-Fi firmware/device error");
             }
             // MSIX_HW_INT_CAUSES_REG_RF_KILL: iwl_pcie_handle_rfkill_irq.
@@ -2513,6 +2519,9 @@ mod thermal_owner;
 
 #[path = "runtime_coex.rs"]
 mod coex_owner;
+
+#[path = "runtime_fw_dump.rs"]
+mod fw_dump_owner;
 
 #[cfg(feature = "builtin")]
 #[path = "runtime_mld_power.rs"]
