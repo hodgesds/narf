@@ -46,7 +46,12 @@ pub(super) async fn configure(
     if !nvm.phy.he || !hardware.band_in_rx_supported() {
         nvm.six_channels.clear();
     }
-    let runtime = hardware.runtime_configuration()?;
+    let mut runtime = hardware.runtime_configuration()?;
+    // mvm/power.c iwl_mvm_power_update_device: AX210's POWER_TABLE carries
+    // DEVICE_POWER_FLAGS_32K_CLK_VALID_MSK when BIOS ECKV reports the clock.
+    if hardware.mvm89_ext_clock_valid() {
+        runtime.power[1] |= 0x10;
+    }
     hardware
         .command(1, 0x98, &nvm.tx_chains.to_le_bytes())
         .await?;

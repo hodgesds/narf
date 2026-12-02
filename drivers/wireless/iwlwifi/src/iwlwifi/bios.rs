@@ -585,6 +585,14 @@ pub(super) fn pwr_limit(platform: &mut impl Platform) -> u64 {
     reader.splc()
 }
 
+/// `iwl_bios_get_eckv` alone (after the UEFI lock check): a valid external
+/// 32K clock (`mvm->ext_clock_valid`).
+pub(super) fn eckv_valid(platform: &mut impl Platform) -> bool {
+    let mut reader = Reader { platform, lock: 0 };
+    reader.glai();
+    reader.eckv().is_some_and(|value| value != 0)
+}
+
 /// Read every table in the op-mode's Linux order.
 pub(super) fn acquire(platform: &mut impl Platform, profile: Profile) -> Inputs {
     let mut reader = Reader { platform, lock: 0 };

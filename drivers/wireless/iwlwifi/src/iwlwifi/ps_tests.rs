@@ -28,6 +28,7 @@ fn fw(mac_pm_version: u8) -> Firmware {
         p2p_scm_uapsd: false,
         short_pm_timeouts: false,
         dynamic_quota: true,
+        ext_clock_valid: false,
     }
 }
 

@@ -122,6 +122,14 @@ pub(super) fn pwr_limit_for(device: BusDevice, pci: &Cap<BusDeviceCap, Write>) -
     bios::pwr_limit(&mut platform)
 }
 
+/// ECKV at the exact endpoint (`iwl_bios_get_eckv`; false when unavailable).
+pub(super) fn ext_clock_valid_for(device: BusDevice, pci: &Cap<BusDeviceCap, Write>) -> bool {
+    let mut platform = Native {
+        metadata: PciMetadata::discover(pci, device).map_err(error),
+    };
+    bios::eckv_valid(&mut platform)
+}
+
 /// The MLD (Bz/Sc) profile with Linux's WGDS read (the existing fixture
 /// entry point).
 pub(super) fn read(device: BusDevice, pci: &Cap<BusDeviceCap, Write>) -> Inputs {

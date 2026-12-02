@@ -142,6 +142,10 @@ pub(in crate::iwlwifi) struct Firmware {
     pub short_pm_timeouts: bool,
     /// `IWL_UCODE_TLV_CAPA_DYNAMIC_QUOTA` (mvm sends LOW_LATENCY_CMD).
     pub dynamic_quota: bool,
+    /// mvm `mvm->ext_clock_valid`: BIOS ECKV reports a valid external 32K
+    /// clock (`iwl_mvm_get_bios_tables`); sets
+    /// `DEVICE_POWER_FLAGS_32K_CLK_VALID_MSK` in every POWER_TABLE.
+    pub ext_clock_valid: bool,
 }
 
 impl Firmware {
@@ -162,6 +166,7 @@ impl Firmware {
             p2p_scm_uapsd: api.has_capability(Self::P2P_SCM_UAPSD_CAPA),
             short_pm_timeouts: api.has_capability(Self::SHORT_PM_TIMEOUTS_CAPA),
             dynamic_quota: api.has_capability(super::low_latency::CAPA_DYNAMIC_QUOTA as usize),
+            ext_clock_valid: false,
         }
     }
 
@@ -185,7 +190,7 @@ impl Firmware {
 /// `iwl_mvm_power_update_device` / `iwl_mld_update_device_power`.
 /// `ps_disabled` is mvm's runtime `mvm->ps_disabled` (CAM or a vif that
 /// requires PS off); mld only consults the scheme. ECKV (32K clock valid)
-/// comes from BIOS and is not acquired here.
+/// comes from BIOS (`Firmware::ext_clock_valid`; mld does not use it).
 pub(in crate::iwlwifi) fn device_power(
     op: OpMode,
     scheme: PowerScheme,
@@ -918,7 +923,7 @@ impl Station {
                     self.ps_disabled(),
                     self.d3,
                     self.fw.device_power_version,
-                    false,
+                    self.fw.ext_clock_valid,
                 )
                 .to_vec(),
             ),

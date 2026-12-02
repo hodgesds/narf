@@ -167,6 +167,24 @@ impl Hardware {
         Ok(())
     }
 
+    /// AX210 (mvm API89) `iwl_mvm_get_bios_tables`' ECKV, read once at boot
+    /// before the first POWER_TABLE (`iwl_mvm_power_update_device`): the
+    /// 32K clock flag of every later device power command too. mld (Bz/Sc)
+    /// does not use it; Gen2 reads it with its BIOS tables.
+    #[inline(never)]
+    pub(in crate::iwlwifi) fn mvm89_ext_clock_valid(&mut self) -> bool {
+        if !self.is_mvm89() {
+            return false;
+        }
+        #[cfg(any(test, feature = "kernel-test"))]
+        if model::is_model(self) {
+            return self.power_save_firmware.ext_clock_valid;
+        }
+        let valid = super::super::mld_platform::ext_clock_valid_for(self.device, &self.cap);
+        self.power_save_firmware.ext_clock_valid = valid;
+        valid
+    }
+
     /// Gen2 (AX200/AX201) `mvm/` reads: `iwl_mvm_get_bios_tables` at
     /// op-mode start. Returns the POWER_TABLE flags Linux derives from them
     /// (`DEVICE_POWER_FLAGS_32K_CLK_VALID_MSK` for a valid ECKV clock).

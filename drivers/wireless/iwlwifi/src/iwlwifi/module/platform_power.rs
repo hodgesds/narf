@@ -48,6 +48,10 @@ impl Hardware {
 
     /// No KABI reaches the platform's ACPI/UEFI tables: no POWER_TABLE
     /// flag is derived and no BIOS command is published (`bios.rs` built in).
+    /// No BIOS access in the module (B23 KABI gap): no 32K clock flag.
+    pub(in crate::iwlwifi) fn mvm89_ext_clock_valid(&mut self) -> bool {
+        false
+    }
     pub(in crate::iwlwifi) fn gen2_bios_acquire(&mut self) -> u16 {
         0
     }

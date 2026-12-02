@@ -7854,6 +7854,28 @@ later keeps §3.132's RF-kill behaviour. Tests (unexecuted):
 `smoke_iwl_mei_deferred_start_retries_on_sap_events`
 (`drivers/wireless/iwlwifi/mei`).
 
+### 3.184 AX210 POWER_TABLE 32K clock from BIOS ECKV (B23, part)
+
+**Linux source.** `mvm/fw.c::iwl_mvm_get_bios_tables` (`mvm->ext_clock_valid
+= !iwl_bios_get_eckv(..) && eckv`), `mvm/power.c::iwl_mvm_power_update_device`
+(`DEVICE_POWER_FLAGS_32K_CLK_VALID_MSK`), `fw/regulatory.c::iwl_bios_get_eckv`.
+Code: `bios.rs` (`eckv_valid`), `mld_platform.rs` (`ext_clock_valid_for`),
+`runtime_mld_power.rs` (`mvm89_ext_clock_valid`), `mld_start.rs`, `ps.rs`
+(`Firmware::ext_clock_valid`).
+
+**Behaviour.** AX210/AX211 (mvm API89) read ECKV once at boot, before the
+first POWER_TABLE_CMD (Gen3 otherwise reads the BIOS tables lazily at the
+first association), and set bit 12 in that command and in every device
+power command the station power owner sends later. mld (Bz/Sc) never sets
+it, as Linux; Gen2 already did (§3.101). The module has no BIOS access and
+never sets it.
+
+**Not covered (rest of B23).** ECKV/DSBR/STEP into the Gen3 context-info
+(prph scratch), WRDD as a regulatory hint, WPFC in PHY_CONFIGURATION, UEFI
+OEM PNVM and reduced-power images, BIOS puncturing in channel admission and
+Linux's SAR profile selection remain open. Tests (unexecuted):
+`smoke_iwl_bios_scalar_tables_follow_linux` (extended).
+
 
 ## 4. References
 

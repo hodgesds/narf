@@ -397,6 +397,10 @@ fn scalar_tables_follow_linux() -> Result<(), &'static str> {
     if x.mcc.is_some() || x.splc != 1000 || x.eckv != Some(1) {
         return Err("non-China WRDD, UEFI SPLC or ECKV GUID");
     }
+    // The AX210 boot-time read of ECKV alone (POWER_TABLE 32K clock).
+    if !eckv_valid(&mut fake) {
+        return Err("ECKV read alone differs from the table read");
+    }
     Ok(())
 }
 
