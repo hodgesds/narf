@@ -10002,10 +10002,9 @@ pub fn numa_balance_tick() {
     #[cfg(feature = "syscall-trace")]
     crate::syscall::syscall_trace_timer_tick();
 
-    // This is the existing cross-architecture user-mode timer hook. Keep perf
-    // multiplexing ahead of NUMA's optional per-task state lookup so tasks
-    // without automatic NUMA balancing still rotate oversubscribed counters.
-    crate::perf_event::on_multiplex_tick(current_task_id());
+    // Perf counter multiplexing no longer rides this user-mode return: like
+    // Linux's perf_mux_hrtimer_handler it runs from a per-CPU pinned hrtimer
+    // (perf_event.rs), so a task blocked or running in the kernel rotates too.
 
     // RLIMIT_CPU, sampled where Linux samples process CPU timers. It must
     // run ahead of the NUMA early-return below, which bails for any task
