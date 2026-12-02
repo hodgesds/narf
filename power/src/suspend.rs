@@ -568,6 +568,61 @@ pub fn arm_s3_resume(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), 
     suspend(cap)
 }
 
+/// Copy the real-mode S3 wake stub to phys 0x8000 and patch its
+/// parameter block with the live PML4 phys and `s3_wake_entry`'s
+/// kernel virtual address, for firmware that implements only the
+/// legacy 32-bit `FirmwareWakingVector`.
+///
+/// Refuses (`SuspendError::Aborted`, before touching memory) when
+/// the PML4 is at or above 4 GiB: the stub loads CR3 with a 32-bit
+/// `mov`, which zero-extends, so a PML4 above 4 GiB is
+/// unrepresentable on the 32-bit path. The caller then refuses to
+/// sleep rather than arming a vector that cannot wake.
+///
+/// The copy overwrites the AP trampoline blob at 0x8000, which is
+/// dead after bring-up. The stub's own GDT is self-contained, and
+/// `s3_wake_entry` reloads the kernel GDT on entry, so no GDT
+/// state survives the copy.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn install_real_mode_wake_stub(
+    pml4_phys: u64,
+    wake_entry_virt: u64,
+) -> Result<(), SuspendError> {
+    use narf_arch::x86_64::s3_resume;
+    // 4 GiB rule: the stub's 32-bit `mov cr3, eax` zero-extends.
+    if pml4_phys >= (1 << 32) {
+        return Err(SuspendError::Aborted);
+    }
+    let blob = s3_resume::real_mode_wake_stub();
+    if blob.len() as u64 > s3_resume::REAL_MODE_WAKE_STUB_MAX_LEN {
+        return Err(SuspendError::Aborted);
+    }
+    let cr3_off = s3_resume::real_mode_wake_stub_param_cr3_offset();
+    let entry_off = s3_resume::real_mode_wake_stub_param_entry_offset();
+    if cr3_off + 8 > blob.len() || entry_off + 8 > blob.len() {
+        return Err(SuspendError::Aborted);
+    }
+    // SAFETY: the stub window at 0x8000 is the AP trampoline page,
+    // dead after bring-up; the suspend path owns it for the sleep.
+    // The copy is byte-exact from the linked blob, and the two
+    // parameter writes land inside the blob (checked above).
+    // SAFETY: Valid memory or trusted environment
+    unsafe {
+        let dst =
+            narf_memory::PhysAddr::new(s3_resume::REAL_MODE_WAKE_STUB_PHYS).kernel_mut_ptr::<u8>();
+        core::ptr::copy_nonoverlapping(blob.as_ptr(), dst, blob.len());
+        let cr3_p =
+            narf_memory::PhysAddr::new(s3_resume::REAL_MODE_WAKE_STUB_PHYS + cr3_off as u64)
+                .kernel_mut_ptr::<u64>();
+        cr3_p.write_unaligned(pml4_phys);
+        let entry_p =
+            narf_memory::PhysAddr::new(s3_resume::REAL_MODE_WAKE_STUB_PHYS + entry_off as u64)
+                .kernel_mut_ptr::<u64>();
+        entry_p.write_unaligned(wake_entry_virt);
+    }
+    Ok(())
+}
+
 /// Called only after the outer orchestrator successfully quiesced all drivers.
 #[cfg(target_arch = "x86_64")]
 fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), SuspendError> {
@@ -661,13 +716,23 @@ fn enter_s3_prepared(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), 
         // Either the FACS hasn't been parsed (no `\_S3_` chain on
         // this platform), or the firmware does not advertise the
         // ACPI 4.0 64-bit wake environment
-        // (`FACS.Flags.64BIT_WAKE_SUPPORTED_F`). `s3_wake_entry` is
-        // a long-mode entry and NARF ships no real-mode trampoline,
-        // so the legacy 32-bit `FirmwareWakingVector` is not a
-        // fallback we can take. Either way we cannot wake — refuse
-        // to sleep. `arm_s3_waking_vector` leaves the FACS untouched
-        // when it errors.
-        return Err(SuspendError::Aborted);
+        // (`FACS.Flags.64BIT_WAKE_SUPPORTED_F`). Fall back to the
+        // legacy 32-bit `FirmwareWakingVector`: install the
+        // real-mode stub at phys 0x8000 and arm that slot instead.
+        // `arm_s3_waking_vector` validates before writing, so a
+        // failed 64-bit arm leaves the FACS clean for this one.
+        // Either arm failing means we cannot wake — refuse to
+        // sleep.
+        install_real_mode_wake_stub(cr3, entry_virt)?;
+        if unsafe {
+            narf_acpi::arm_s3_waking_vector_real_mode(
+                narf_arch::x86_64::s3_resume::REAL_MODE_WAKE_STUB_PHYS,
+            )
+        }
+        .is_err()
+        {
+            return Err(SuspendError::Aborted);
+        }
     }
     // The outer orchestrator already suspended the devices exactly once.
     PHASE.store(SuspendPhase::PlatformOff as u8, Ordering::Release);

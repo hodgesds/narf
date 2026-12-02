@@ -6191,8 +6191,9 @@ pub enum WakeVectorError {
     FacsVersionTooOld,
     /// Firmware does not advertise `64BIT_WAKE_SUPPORTED_F`
     /// (FACS `Flags` bit 1), so it will only ever enter the legacy
-    /// real-mode 32-bit `FirmwareWakingVector` — for which NARF has
-    /// no trampoline. See [`arm_s3_waking_vector`].
+    /// real-mode 32-bit `FirmwareWakingVector` — which the caller
+    /// arms via [`arm_s3_waking_vector_real_mode`] instead. See
+    /// [`arm_s3_waking_vector`].
     NoSixtyFourBitWake,
 }
 
@@ -6216,7 +6217,9 @@ pub enum WakeVectorError {
 ///
 /// NARF's wake entry (`narf_arch::x86_64::s3_resume::s3_wake_entry`)
 /// is a long-mode entry point living wherever the kernel was loaded.
-/// There is no real-mode trampoline, so this function:
+/// Firmware that implements only the legacy real-mode 32-bit vector
+/// is handled by [`arm_s3_waking_vector_real_mode`], which arms the
+/// real-mode stub; this function is the 64-bit-only arm. It:
 ///
 /// 1. **refuses** unless the firmware advertises 64-bit wake,
 /// 2. writes `entry_phys` to `XFirmwareWakingVector` only,
@@ -6235,15 +6238,12 @@ pub enum WakeVectorError {
 ///   honours `OspmFlags.64BIT_WAKE_F` + `XFirmwareWakingVector`
 ///   (the ACPI 4.0+ 64-bit wake environment). `entry_phys` may be
 ///   anywhere in the 64-bit physical space.
-/// - **Not supported:** firmware that implements only the legacy
-///   real-mode 32-bit vector — which is most real x86 firmware.
-///   Those now get [`WakeVectorError::NoSixtyFourBitWake`] and the
-///   caller refuses to sleep, instead of sleeping into a machine
-///   that cannot come back. Closing this gap needs a real sub-1 MiB
-///   real-mode trampoline (allocate low memory, relocate a 16-bit
-///   stub into it, build transient GDT + page tables, enter long
-///   mode, then jump to `s3_wake_entry`) — not a different address
-///   in the same slot.
+/// - **Not supported by this function:** firmware that implements
+///   only the legacy real-mode 32-bit vector — which is most real
+///   x86 firmware. Those get [`WakeVectorError::NoSixtyFourBitWake`]
+///   and the caller falls back to
+///   [`arm_s3_waking_vector_real_mode`], which arms the real-mode
+///   stub (`narf_arch::x86_64::s3_resume::real_mode_wake_stub`).
 /// - **Not supported:** FACS `Version == 0`, or a FACS shorter than
 ///   [`FACS_MIN_LEN_64BIT_WAKE`].
 ///
@@ -6255,9 +6255,11 @@ pub enum WakeVectorError {
 /// // (`arch/x86/kernel/acpi/sleep.c`) returns `real_mode_header->wakeup_start`,
 /// // allocated by `reserve_real_mode()` from `[0, 1<<20)`, and
 /// // `arch/x86/realmode/rm/wakeup_asm.S` is `.code16`. Linux never reads
-/// // `64BIT_WAKE_SUPPORTED_F` or writes `OspmFlags` at all. NARF diverges
-/// // because it has no such trampoline; until it does, the 64-bit wake
-/// // environment is the only slot it can honestly arm.
+/// // `64BIT_WAKE_SUPPORTED_F` or writes `OspmFlags` at all. NARF keeps
+/// // the 64-bit arm as the preferred path (firmware creates the 64-bit
+/// // environment) and falls back to its own real-mode stub via
+/// // `arm_s3_waking_vector_real_mode` when the firmware does not
+/// // advertise 64-bit wake.
 ///
 /// FACS must have been parsed via [`parse_facs`] beforehand.
 ///
@@ -6326,6 +6328,95 @@ pub unsafe fn arm_s3_waking_vector(entry_phys: u64) -> Result<(), WakeVectorErro
     let mut g = FACS_DATA.lock();
     g.firmware_waking_vector_32 = 0;
     g.firmware_waking_vector_64 = entry_phys;
+    g.ospm_flags = ospm_flags;
+    Ok(())
+}
+
+/// Program the FACS legacy 32-bit `FirmwareWakingVector` (+12) for
+/// S3 resume, for firmware that does not advertise 64-bit wake.
+///
+/// Unlike [`arm_s3_waking_vector`], this arm has no version or
+/// flag gate: the 32-bit slot exists on every FACS (it predates
+/// `Version` and `OspmFlags`), so the only requirement is that the
+/// FACS has been parsed. What it writes, by FACS length:
+///
+/// - `+12` (always): `stub_phys`, the real-mode stub's sub-1 MiB
+///   physical address — the caller must have copied
+///   `narf_arch::x86_64::s3_resume::real_mode_wake_stub()` there
+///   and patched its parameter block first.
+/// - `+24` (when `Length >= 32`): zero, so firmware that reads
+///   both slots cannot take a stale 64-bit vector.
+/// - `+36` (when `Length >= 40`): clear `OspmFlags.64BIT_WAKE_F`,
+///   so firmware that honours both slots cannot take the 64-bit
+///   environment for a stub that expects real mode.
+///
+/// `stub_phys` above 1 MiB is a caller bug, not a runtime error:
+/// the stub is entered in real mode, so its address must be
+/// 20-bit-addressable. The arch side asserts
+/// `REAL_MODE_WAKE_STUB_PHYS < (1 << 20)` at compile time; this
+/// function debug-asserts the passed address for the same reason.
+///
+/// FACS must have been parsed via [`parse_facs`] beforehand.
+///
+/// # Safety
+/// `stub_phys` must point at the installed real-mode stub, alive
+/// across S3 (not paged out, not in user memory).
+pub unsafe fn arm_s3_waking_vector_real_mode(stub_phys: u64) -> Result<(), WakeVectorError> {
+    debug_assert!(
+        stub_phys < (1 << 20),
+        "real-mode wake stub must live below 1 MiB"
+    );
+    let facs = FACS_PHYS.load(Ordering::Acquire);
+    if facs == 0 || !FACS_PARSED.load(Ordering::Acquire) {
+        return Err(WakeVectorError::FacsNotParsed);
+    }
+    let length = FACS_DATA.lock().length;
+    // 32-bit `FirmwareWakingVector` at +12 — the only slot firmware
+    // enters in real mode.
+    // SAFETY: `facs` is the FACS physical base, reached through the direct
+    // map; the 32-bit slot exists on every FACS.
+    // SAFETY: Valid memory or trusted environment
+    unsafe {
+        core::ptr::write_volatile(
+            narf_memory::PhysAddr::new(facs + 12).kernel_mut_ptr::<u32>(),
+            stub_phys as u32,
+        );
+    }
+    // 64-bit `XFirmwareWakingVector` at +24 stays ZERO when the
+    // table is long enough to hold it, so no stale 64-bit vector
+    // can be taken.
+    // SAFETY: as above, for +24..32; `Length >= 32` checked.
+    // SAFETY: Valid memory or trusted environment
+    if length >= 32 {
+        unsafe {
+            core::ptr::write_volatile(
+                narf_memory::PhysAddr::new(facs + 24).kernel_mut_ptr::<u64>(),
+                0u64,
+            );
+        }
+    }
+    // `OspmFlags` at +36: clear 64BIT_WAKE_F so firmware cannot
+    // take the 64-bit environment for a stub that expects real
+    // mode. Read-modify-write — other bits may be defined by later
+    // revisions.
+    // SAFETY: as above, for +36..40; `Length >= 40` checked.
+    // SAFETY: Valid memory or trusted environment
+    let mut ospm_flags = FACS_DATA.lock().ospm_flags;
+    if length >= 40 {
+        let p = unsafe { narf_memory::PhysAddr::new(facs + 36).kernel_mut_ptr::<u32>() };
+        ospm_flags = unsafe {
+            let updated = core::ptr::read_volatile(p) & !FACS_OSPM_FLAG_64BIT_WAKE;
+            core::ptr::write_volatile(p, updated);
+            updated
+        };
+    }
+    // Reflect into the parsed snapshot so facs_info() agrees with
+    // the post-arm state.
+    let mut g = FACS_DATA.lock();
+    g.firmware_waking_vector_32 = stub_phys as u32;
+    if length >= 32 {
+        g.firmware_waking_vector_64 = 0;
+    }
     g.ospm_flags = ospm_flags;
     Ok(())
 }

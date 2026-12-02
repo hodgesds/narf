@@ -311,6 +311,31 @@ Flow:
    hand `time/` the suspend duration so it can jump forward the
    wall clock without violating monotonic.
 
+Wake environments (x86_64 S3). The FACS has two waking-vector
+slots and firmware enters them in different modes:
+
+- `XFirmwareWakingVector` (+24): firmware creates a 64-bit
+  execution environment, but only when it sets
+  `64BIT_WAKE_SUPPORTED_F` and OSPM sets `64BIT_WAKE_F`. This is
+  the preferred path — the kernel's long-mode `s3_wake_entry`
+  restores EFER (before CR3), CR3, FS/GS/KERNEL_GS, RSP, GDT/IDT,
+  CR0/CR4, XCR0 (via `xsetbv` — XCR0 resets to 0x1 across S3 while
+  CR4.OSXSAVE is restored, issue #2709), then RFLAGS, and jumps to
+  the Rust continuation.
+- `FirmwareWakingVector` (+12): firmware enters it in real mode,
+  at a sub-1 MiB address. The kernel copies a real-mode stub to
+  phys 0x8000 (the AP trampoline page, dead after bring-up) and
+  patches its parameter block with the PML4 phys and
+  `s3_wake_entry`'s virtual address; the stub walks real →
+  protected → long mode and jumps to `s3_wake_entry`. The PML4
+  must be below 4 GiB (the stub loads CR3 with a 32-bit `mov`);
+  otherwise the 32-bit path refuses and the suspend aborts.
+
+Real sleep stays gated behind `S3_VALIDATED` (or the test
+back-door `REAL_SLEEP_ARMED`): the gate is lifted only by Daniel
+after a real S3 cycle is validated on silicon, not by the
+trampoline landing.
+
 `device_pm` is the synchronous fan-out, Linux's `dev_pm_ops`:
 
 ```rust

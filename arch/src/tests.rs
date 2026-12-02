@@ -3754,6 +3754,18 @@ fn smoke_s3_resume_context_save_round_trip() -> TestResult {
     if ctx.rsp == 0 {
         return TestResult::Fail("RSP snapshot zero");
     }
+    // XCR0 must match the live register when the saved CR4 has
+    // OSXSAVE (bit 18) — issue #2709. When OSXSAVE is clear the
+    // save stores 0 by design, so the trampoline skips the replay.
+    if ctx.cr4 & (1 << 18) != 0 {
+        // SAFETY: CR4.OSXSAVE was just read set, on this CPU.
+        let xcr0_live = unsafe { crate::x86_64::xsave::read_xcr0() };
+        if ctx.xcr0 != xcr0_live {
+            return TestResult::Fail("XCR0 snapshot does not match the live register");
+        }
+    } else if ctx.xcr0 != 0 {
+        return TestResult::Fail("XCR0 snapshot non-zero with OSXSAVE clear");
+    }
     __reset_for_test();
     TestResult::Pass
 }
@@ -4884,7 +4896,7 @@ fn smoke_s3_resume_context_offsets_match_trampoline() -> TestResult {
     // consumes `ctx_offset::*` as `const` operands, so it cannot
     // disagree with the struct — but a field reorder would move all
     // of them together and invalidate the documented layout).
-    let want: [(usize, usize, &'static str); 10] = [
+    let want: [(usize, usize, &'static str); 11] = [
         (ctx_offset::CR0, 0, "ResumeContext.cr0 moved off +0"),
         (ctx_offset::CR3, 8, "ResumeContext.cr3 moved off +8"),
         (ctx_offset::CR4, 16, "ResumeContext.cr4 moved off +16"),
@@ -4911,6 +4923,7 @@ fn smoke_s3_resume_context_offsets_match_trampoline() -> TestResult {
         ),
         (ctx_offset::RSP, 64, "ResumeContext.rsp moved off +64"),
         (ctx_offset::EFER, 72, "ResumeContext.efer moved off +72"),
+        (ctx_offset::XCR0, 104, "ResumeContext.xcr0 moved off +104"),
     ];
     for (got, expect, msg) in want {
         if got != expect {
@@ -4958,7 +4971,7 @@ fn smoke_s3_resume_context_addr_selects_the_right_fields() -> TestResult {
     // SAFETY: as above, for the 2-byte limit fields.
     let at16 = |off: usize| unsafe { core::ptr::read_unaligned(base.add(off) as *const u16) };
 
-    let checks: [(u64, u64, &'static str); 8] = [
+    let checks: [(u64, u64, &'static str); 9] = [
         (at64(ctx_offset::CR0), ctx.cr0, "[+CR0] is not ctx.cr0"),
         (at64(ctx_offset::CR3), ctx.cr3, "[+CR3] is not ctx.cr3"),
         (at64(ctx_offset::CR4), ctx.cr4, "[+CR4] is not ctx.cr4"),
@@ -4979,6 +4992,7 @@ fn smoke_s3_resume_context_addr_selects_the_right_fields() -> TestResult {
         ),
         (at64(ctx_offset::RSP), ctx.rsp, "[+RSP] is not ctx.rsp"),
         (at64(ctx_offset::EFER), ctx.efer, "[+EFER] is not ctx.efer"),
+        (at64(ctx_offset::XCR0), ctx.xcr0, "[+XCR0] is not ctx.xcr0"),
     ];
     for (got, want, msg) in checks {
         if got != want {
@@ -5003,6 +5017,63 @@ kernel_test_in!(
     "arch/s3",
     smoke_s3_resume_context_addr_selects_the_right_fields
 );
+
+/// The real-mode S3 wake stub (`s3_resume::real_mode_wake_stub`)
+/// must be a self-contained blob the suspend path can copy to phys
+/// 0x8000: non-empty and inside the AP-trampoline window, with its
+/// parameter block inside the blob, starting with the real-mode
+/// `cli`/`cld` prologue, and carrying the 64-bit code descriptor
+/// the far jump targets.
+#[cfg(target_arch = "x86_64")]
+fn smoke_s3_real_mode_wake_stub_layout() -> TestResult {
+    use crate::x86_64::s3_resume::{
+        real_mode_wake_stub, real_mode_wake_stub_param_cr3_offset,
+        real_mode_wake_stub_param_entry_offset, REAL_MODE_WAKE_STUB_MAX_LEN,
+        REAL_MODE_WAKE_STUB_PHYS,
+    };
+    if REAL_MODE_WAKE_STUB_PHYS >= (1 << 20) {
+        return TestResult::Fail("real-mode wake stub must live below 1 MiB");
+    }
+    let blob = real_mode_wake_stub();
+    if blob.is_empty() {
+        return TestResult::Fail("real-mode wake stub blob is empty");
+    }
+    if blob.len() as u64 > REAL_MODE_WAKE_STUB_MAX_LEN {
+        return TestResult::Fail("real-mode wake stub exceeds its 0x2000 window");
+    }
+    // Real-mode entry: cli (0xFA) then cld (0xFC).
+    if blob[0] != 0xFA || blob[1] != 0xFC {
+        return TestResult::Fail("real-mode wake stub does not start with cli/cld");
+    }
+    let cr3_off = real_mode_wake_stub_param_cr3_offset();
+    let entry_off = real_mode_wake_stub_param_entry_offset();
+    if cr3_off + 8 > blob.len() {
+        return TestResult::Fail("CR3 parameter offset lies outside the stub blob");
+    }
+    if entry_off + 8 > blob.len() {
+        return TestResult::Fail("wake-entry parameter offset lies outside the stub blob");
+    }
+    if cr3_off == entry_off {
+        return TestResult::Fail("stub parameter slots overlap");
+    }
+    // Both parameter slots are zero in the linked copy; the suspend
+    // path patches the runtime copy.
+    if u64::from_le_bytes(blob[cr3_off..cr3_off + 8].try_into().unwrap()) != 0 {
+        return TestResult::Fail("linked CR3 parameter slot is not zero");
+    }
+    if u64::from_le_bytes(blob[entry_off..entry_off + 8].try_into().unwrap()) != 0 {
+        return TestResult::Fail("linked wake-entry parameter slot is not zero");
+    }
+    // The 64-bit code descriptor (0x08) the far jump targets:
+    // 0x00AF9A000000FFFF, little-endian.
+    let gdt64: [u8; 8] = [0xFF, 0xFF, 0x00, 0x00, 0x00, 0x9A, 0xAF, 0x00];
+    if !blob.windows(8).any(|w| w == gdt64.as_slice()) {
+        return TestResult::Fail("stub GDT lacks the 64-bit code descriptor");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/s3", smoke_s3_real_mode_wake_stub_layout);
 
 /// Defect this pins: the resume path used to restore CR0 and CR4 and
 /// never touch IA32_EFER, with a comment claiming NXE lived in CR4.

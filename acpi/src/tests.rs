@@ -3008,6 +3008,24 @@ fn arm_against(f: &mut TestFacs, entry: u64) -> Result<(), crate::WakeVectorErro
     r
 }
 
+/// Point the global FACS state at `f` and arm the real-mode stub
+/// `stub_phys`. Restores `FACS_PHYS` to 0 before returning so no
+/// later test can write through a dangling pointer to a freed
+/// `TestFacs`.
+fn arm_32_against(f: &mut TestFacs, stub_phys: u64) -> Result<(), crate::WakeVectorError> {
+    crate::__test_parse_facs_body(&f.0);
+    crate::__test_set_facs_phys(f.0.as_mut_ptr() as u64);
+    // SAFETY: FACS_PHYS points at this test's own 64-byte, 64-aligned
+    // buffer, so every write the arming code performs (+12, and +24 /
+    // +36 when the FACS length covers them) lands inside it.
+    // `stub_phys` is never dereferenced or jumped to — it is only
+    // stored into the table — so it need not be live code.
+    // SAFETY: Valid memory or trusted environment
+    let r = unsafe { crate::arm_s3_waking_vector_real_mode(stub_phys) };
+    crate::__test_set_facs_phys(0);
+    r
+}
+
 /// The 32-bit `FirmwareWakingVector` is entered by firmware in real
 /// mode, so a long-mode `entry_phys` must NEVER land there — not
 /// truncated, not at all. Only `XFirmwareWakingVector` may carry it,
@@ -3053,10 +3071,10 @@ kernel_test_in!(
 );
 
 /// Firmware that does not advertise `64BIT_WAKE_SUPPORTED_F` will
-/// only ever enter the real-mode 32-bit vector. NARF has no
-/// real-mode trampoline, so arming must be refused — and must leave
-/// the FACS byte-for-byte untouched, so the caller's refusal to
-/// sleep is the only consequence.
+/// only ever enter the real-mode 32-bit vector, so the 64-bit arm
+/// must be refused — and must leave the FACS byte-for-byte
+/// untouched, so the caller can fall back to the real-mode arm on
+/// the clean table.
 fn smoke_acpi_arm_s3_waking_vector_refuses_unsupported_firmware() -> TestResult {
     use crate::WakeVectorError;
     let entry: u64 = 0x1_0000_1234;
@@ -3112,6 +3130,91 @@ fn smoke_acpi_arm_s3_waking_vector_refuses_unsupported_firmware() -> TestResult 
 kernel_test_in!(
     "acpi/wake_vector",
     smoke_acpi_arm_s3_waking_vector_refuses_unsupported_firmware
+);
+
+/// The real-mode arm writes the stub phys to the 32-bit
+/// `FirmwareWakingVector` (+12), zeroes the 64-bit slot when the
+/// FACS is long enough to hold it, and clears
+/// `OspmFlags.64BIT_WAKE_F` when the table holds that field — and
+/// touches nothing the table's Length does not cover.
+fn smoke_acpi_arm_s3_waking_vector_real_mode() -> TestResult {
+    let stub: u64 = 0x8000;
+    // (length, label)
+    let cases: [(u32, &str); 3] = [
+        (16, "FACS length 16 (32-bit slot only)"),
+        (32, "FACS length 32 (64-bit slot, no OspmFlags)"),
+        (64, "FACS length 64 (full table)"),
+    ];
+    for (len, label) in cases {
+        let mut f = build_test_facs(0, 2, len);
+        // Preload the slots the arm should clear, so "written zero"
+        // is distinguishable from "not written at all".
+        f.0[24..32].copy_from_slice(&0xDEAD_BEEF_DEAD_BEEFu64.to_le_bytes());
+        f.0[36..40].copy_from_slice(&crate::FACS_OSPM_FLAG_64BIT_WAKE.to_le_bytes());
+        match arm_32_against(&mut f, stub) {
+            Ok(()) => {}
+            _ => return TestResult::Fail(label),
+        }
+        if facs_u32(&f, 12) != stub as u32 {
+            return TestResult::Fail("FirmwareWakingVector did not receive the stub phys");
+        }
+        if len >= 32 && facs_u64(&f, 24) != 0 {
+            return TestResult::Fail("XFirmwareWakingVector not zeroed on the real-mode arm");
+        }
+        if len < 32 && facs_u64(&f, 24) != 0xDEAD_BEEF_DEAD_BEEF {
+            return TestResult::Fail("real-mode arm wrote past a length-16 FACS");
+        }
+        if len >= 40 && facs_u32(&f, 36) & crate::FACS_OSPM_FLAG_64BIT_WAKE != 0 {
+            return TestResult::Fail("OspmFlags.64BIT_WAKE_F not cleared on the real-mode arm");
+        }
+        if len < 40 && facs_u32(&f, 36) != crate::FACS_OSPM_FLAG_64BIT_WAKE {
+            return TestResult::Fail("real-mode arm wrote OspmFlags past a short FACS");
+        }
+        // The parsed snapshot must agree with the bytes.
+        let info = match crate::facs_info() {
+            Some(i) => i,
+            None => return TestResult::Fail("facs_info() empty after arm"),
+        };
+        if info.firmware_waking_vector_32 != stub as u32 {
+            return TestResult::Fail("facs_info() disagrees with the armed FACS bytes");
+        }
+        if len >= 32 && info.firmware_waking_vector_64 != 0 {
+            return TestResult::Fail(
+                "facs_info() still holds a 64-bit vector after the real-mode arm",
+            );
+        }
+        if len >= 40 && info.ospm_flags & crate::FACS_OSPM_FLAG_64BIT_WAKE != 0 {
+            return TestResult::Fail(
+                "facs_info() still holds 64BIT_WAKE_F after the real-mode arm",
+            );
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "acpi/wake_vector",
+    smoke_acpi_arm_s3_waking_vector_real_mode
+);
+
+/// The real-mode arm has no version or flag gate — the 32-bit slot
+/// exists on every FACS — but it still refuses when no FACS has
+/// been parsed, and must leave the table byte-for-byte untouched.
+fn smoke_acpi_arm_s3_waking_vector_real_mode_requires_facs() -> TestResult {
+    use crate::WakeVectorError;
+    crate::__test_set_facs_phys(0);
+    // SAFETY: with FACS_PHYS forced to 0, the arm returns
+    // Err(FacsNotParsed) before it ever reads or jumps to the
+    // supplied phys, so the stub value is never dereferenced and
+    // need not point at live code.
+    // SAFETY: Valid memory or trusted environment
+    match unsafe { crate::arm_s3_waking_vector_real_mode(0x8000) } {
+        Err(WakeVectorError::FacsNotParsed) => TestResult::Pass,
+        _ => TestResult::Fail("FACS phys=0 must yield FacsNotParsed"),
+    }
+}
+kernel_test_in!(
+    "acpi/wake_vector",
+    smoke_acpi_arm_s3_waking_vector_real_mode_requires_facs
 );
 
 // ── SEC-F2 (#1290): table pointers validated against the mapped window ──────

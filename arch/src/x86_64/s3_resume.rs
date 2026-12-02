@@ -21,18 +21,26 @@
 //!      b. Loads CR3 with the saved kernel page table phys
 //!      c. Loads RSP from the saved kernel stack pointer
 //!      d. Loads the saved GDTR (lgdt) and IDTR (lidt)
-//!      e. Restores CR0 / CR4 / RFLAGS
+//!      e. Restores CR0 / CR4 / XCR0 / RFLAGS
 //!      f. Re-enters the high-half kernel via jmp to a Rust
 //!      continuation function.
 //!   4. Rust continuation: calls power::resume_all_devices() and
 //!      returns to the suspending thread (longjmp-style).
 //!
+//! Firmware that implements only the legacy 32-bit
+//! `FirmwareWakingVector` is entered in real mode instead: the
+//! real-mode stub at the end of this module (copied to phys 0x8000
+//! by the suspend path, `real_mode_wake_stub()`) walks real →
+//! protected → long mode and then jumps to `s3_wake_entry` above.
+//! The 64-bit `XFirmwareWakingVector` path needs no stub — the
+//! firmware creates the 64-bit execution environment itself.
+//!
 //! This module owns step (1) and the static struct that holds the
-//! captured state. Step (3) is a naked asm trampoline that
-//! lives in step (4)'s extern function — currently a stub that
-//! will be filled in once the rest of the suspend integration
-//! settles (the asm depends on layout constants that the linker
-//! script may need to expose).
+//! captured state, plus step (3)'s naked-asm trampoline and the
+//! real-mode stub. XCR0 is saved in step (1) and replayed via
+//! `xsetbv` in step (3) — without it every VEX instruction would
+//! #UD after resume, because XCR0 resets to 0x1 across S3 while
+//! CR4.OSXSAVE is restored (issue #2709).
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -83,6 +91,13 @@ pub struct ResumeContext {
     pub fs_base: u64,
     pub gs_base: u64,
     pub kernel_gs_base: u64,
+    /// `XCR0` (the extended control register, read via `xgetbv`).
+    /// Resets to 0x1 across S3 while CR4.OSXSAVE is restored, so
+    /// without a replay every VEX instruction would #UD after
+    /// resume (issue #2709). Saved only when the captured CR4 has
+    /// OSXSAVE (bit 18); a stored 0 means "unavailable, skip the
+    /// restore", the same convention as `efer`.
+    pub xcr0: u64,
 }
 
 /// `IA32_EFER` MSR number.
@@ -131,6 +146,7 @@ pub mod ctx_offset {
     pub const FS_BASE: usize = offset_of!(ResumeContext, fs_base);
     pub const GS_BASE: usize = offset_of!(ResumeContext, gs_base);
     pub const KERNEL_GS_BASE: usize = offset_of!(ResumeContext, kernel_gs_base);
+    pub const XCR0: usize = offset_of!(ResumeContext, xcr0);
 }
 
 // The trampoline builds its 10-byte lgdt/lidt operands by pairing
@@ -155,6 +171,7 @@ const _: () = {
     assert!(ctx_offset::FS_BASE % 8 == 0);
     assert!(ctx_offset::GS_BASE % 8 == 0);
     assert!(ctx_offset::KERNEL_GS_BASE % 8 == 0);
+    assert!(ctx_offset::XCR0 % 8 == 0);
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -173,6 +190,7 @@ static RESUME_CONTEXT: narf_lib::sync::IrqSafeSpinLock<ResumeContext> =
         fs_base: 0,
         gs_base: 0,
         kernel_gs_base: 0,
+        xcr0: 0,
     });
 
 /// True once `save_resume_context` has run on this boot.
@@ -240,6 +258,17 @@ pub unsafe fn save_resume_context() {
             crate::x86_64::msr::rdmsr(IA32_KERNEL_GS_BASE),
         )
     };
+    // XCR0 resets to 0x1 across S3 while CR4.OSXSAVE is restored,
+    // so the trampoline must replay it (issue #2709). Read it only
+    // when the just-read CR4 has OSXSAVE (bit 18) — `xgetbv` #GPs
+    // without it. A stored 0 means "unavailable, skip the restore",
+    // the same convention as EFER.
+    let xcr0 = if cr4 & (1 << 18) != 0 {
+        // SAFETY: CR4.OSXSAVE was just read set, on this CPU.
+        unsafe { crate::x86_64::xsave::read_xcr0() }
+    } else {
+        0
+    };
     *RESUME_CONTEXT.lock() = ResumeContext {
         cr0,
         cr3,
@@ -254,6 +283,7 @@ pub unsafe fn save_resume_context() {
         fs_base,
         gs_base,
         kernel_gs_base,
+        xcr0,
     };
     CAPTURED.store(true, Ordering::Release);
 }
@@ -283,8 +313,10 @@ pub fn captured_context() -> Option<ResumeContext> {
 //   4. lgdt our saved kernel GDT
 //   5. lidt our saved kernel IDT
 //   6. mov cr0 / mov cr4 from the saved values
-//   7. push our saved RFLAGS + popfq
-//   8. jmp to s3_wake_continuation (a normal Rust extern fn)
+//   7. xsetbv our saved XCR0 (issue #2709) — CR4.OSXSAVE was just
+//      restored, so this is legal; a saved 0 skips it
+//   8. push our saved RFLAGS + popfq
+//   9. jmp to s3_wake_continuation (a normal Rust extern fn)
 //
 // The trampoline reads `RESUME_CONTEXT` via RIP-relative addressing
 // — firmware identity-maps the page containing the wake vector so
@@ -529,6 +561,23 @@ pub unsafe extern "C" fn s3_wake_entry() -> ! {
         "mov cr0, rbx",
         "mov rbx, [r8 + {ofs_cr4}]",
         "mov cr4, rbx",
+        // ── XCR0 (issue #2709) ───────────────────────────────────
+        // XCR0 resets to 0x1 across S3 while CR4.OSXSAVE is
+        // restored, so every VEX instruction would #UD after resume
+        // without this replay. CR4 was just restored (OSXSAVE set
+        // iff the saved value had it — and the save side only
+        // stores a non-zero XCR0 when OSXSAVE was set), so `xsetbv`
+        // is legal here. A saved value of 0 means "unavailable,
+        // skip", the EFER convention. No VEX instruction executes
+        // between here and the continuation.
+        "mov rax, [r8 + {ofs_xcr0}]",
+        "test rax, rax",
+        "jz 4f",
+        "mov rdx, rax",
+        "shr rdx, 32",
+        "mov ecx, 0",
+        "xsetbv",
+        "4:",
         // Restore RFLAGS — preserves IF=0 because we cli'd above;
         // the popfq picks up whatever the saved RFLAGS encoded.
         "push qword ptr [r8 + {ofs_rflags}]",
@@ -547,6 +596,7 @@ pub unsafe extern "C" fn s3_wake_entry() -> ! {
         ofs_cr0 = const ctx_offset::CR0,
         ofs_cr3 = const ctx_offset::CR3,
         ofs_cr4 = const ctx_offset::CR4,
+        ofs_xcr0 = const ctx_offset::XCR0,
         ofs_rflags = const ctx_offset::RFLAGS,
         ofs_gdt_base = const ctx_offset::GDT_BASE,
         ofs_gdt_limit = const ctx_offset::GDT_LIMIT,
@@ -743,4 +793,217 @@ pub fn __test_inject_lapic_state(s: LapicSavedState) {
 pub fn __reset_lapic_for_test() {
     LAPIC_STATE_CAPTURED.store(false, Ordering::Release);
     *LAPIC_STATE.lock() = LapicSavedState::default();
+}
+
+// ── Real-mode S3 wake stub ──────────────────────────────────────────
+//
+// Firmware that implements only the legacy 32-bit
+// `FirmwareWakingVector` (FACS +12) — which is most real x86
+// firmware — enters it in *real mode*, at a sub-1 MiB physical
+// address, with CS:IP = (phys >> 4):(phys & 0xF). The 64-bit
+// `XFirmwareWakingVector` path needs no stub: firmware that sets
+// `64BIT_WAKE_SUPPORTED_F` creates the 64-bit execution environment
+// itself. This stub is the 32-bit path's bridge: it walks real →
+// protected → long mode and then jumps to `s3_wake_entry`, which
+// restores the saved CPU state exactly as it does on the 64-bit
+// path (EFER before CR3, CR3, FS/GS/KERNEL_GS, RSP, GDT/IDT,
+// CR0/CR4, XCR0, RFLAGS).
+//
+// The stub is position-dependent on its load address: it is copied
+// to [`REAL_MODE_WAKE_STUB_PHYS`] (0x8000, the AP trampoline page —
+// the AP blob is dead after bring-up) by the suspend path, which
+// patches the two parameters in its runtime copy (see
+// `power::suspend::install_real_mode_wake_stub`). The linked copy's
+// parameter slots hold 0 and are never executed in place.
+//
+// Sequence (mirrors `frame/src/x86_64/ap_trampoline.S`):
+//   1. Real mode: cli/cld, DS=ES=SS=CS, sp=0x0FF0, lgdt the
+//      stub-local 32-bit GDT (0x66 override — without it, real-mode
+//      LGDT defaults to m16&24 and silently zeros the high byte of
+//      base, the same trap the AP trampoline hit), CR0.PE=1, far
+//      jump to 32-bit code (selector 0x18).
+//   2. Protected mode: data segments = 0x10, CR3 = the patched
+//      PML4 phys. The 32-bit load zero-extends, so the PML4 must
+//      be below 4 GiB — the suspend path refuses the 32-bit vector
+//      otherwise (`SuspendError::Aborted`, fail closed). Then
+//      CR4.PAE=1, IA32_EFER.LME+NXE (NXE before CR0.PG: the PML4
+//      marks almost every leaf NX, so a fetch with NXE clear takes
+//      a reserved-bit #PF with no IDT; SCE is restored later by
+//      `s3_wake_entry`'s full EFER replay — no syscall executes in
+//      this window), CR0.PG=1, far jump to 64-bit code (0x08).
+//   3. Long mode: zero the data segments, then jump to
+//      `s3_wake_entry` at its kernel virtual address (patched
+//      param). The far-jump offset is 32-bit, so the high-half
+//      target goes through the RIP-relative param load, as the AP
+//      stub does for its Rust entry.
+//
+// The stub-local GDT has the same shape as the AP trampoline's:
+// 0x08 is the 64-bit code descriptor so it matches the kernel GDT
+// layout, and CS stays valid across `s3_wake_entry`'s lgdt (which
+// reloads the data segments but not CS).
+
+/// Physical address the real-mode stub is copied to at suspend
+/// time. The AP trampoline page: the AP blob is dead after
+/// bring-up, and 0x8000 is the SIPI-vector convention address.
+pub const REAL_MODE_WAKE_STUB_PHYS: u64 = 0x8000;
+
+// The 32-bit waking vector is entered in real mode, so the stub
+// must live below 1 MiB.
+const _: () = assert!(REAL_MODE_WAKE_STUB_PHYS < (1 << 20));
+
+/// Bytes of the real-mode stub's executable window (== the AP
+/// trampoline window; the blob must fit, asserted by the smoke
+/// test).
+pub const REAL_MODE_WAKE_STUB_MAX_LEN: u64 = 0x2000;
+
+core::arch::global_asm!(
+    ".pushsection .text.narf_s3_wake_trampoline,\"ax\"",
+    ".global _s3_wake_trampoline_start",
+    ".global _s3_wake_trampoline_end",
+    ".global s3_param_cr3",
+    ".global s3_param_wake_entry",
+    ".equ S3_TRAMPOLINE_PHYS, 0x8000",
+    // ─── 16-bit real-mode entry ───────────────────────────────────
+    // Firmware jumps to phys 0x8000 as CS:IP 0x800:0x0 (the SIPI
+    // convention). Mirror CS to DS/ES/SS so absolute symbol
+    // references resolve correctly in real mode.
+    ".code16",
+    "_s3_wake_trampoline_start:",
+    "cli",
+    "cld",
+    "mov ax, cs",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    "mov sp, 0x0FF0",
+    // Load the stub-local 32-bit GDT (see below). The 0x66 override
+    // forces LGDT m16&32.
+    "mov bx, offset S3_GDT32_PTR_OFF",
+    ".byte 0x66",
+    "lgdt [bx]",
+    // CR0.PE = 1 → protected mode.
+    "mov eax, cr0",
+    "or eax, 1",
+    "mov cr0, eax",
+    // Far jump to 32-bit code (selector 0x18). Encoded by hand:
+    // LLVM IAS rejects two-symbol arithmetic in an `ljmp` operand.
+    ".byte 0x66, 0xEA",
+    ".long _s3_wake_protected_start - _s3_wake_trampoline_start + S3_TRAMPOLINE_PHYS",
+    ".word 0x18",
+    // ─── 32-bit protected mode ────────────────────────────────────
+    ".code32",
+    "_s3_wake_protected_start:",
+    "mov ax, 0x10",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    // CR3 = patched PML4 phys. 32-bit load: the PML4 must be below
+    // 4 GiB, enforced by the caller.
+    "mov ebx, offset S3_PARAM_CR3_OFF",
+    "mov eax, [ebx + S3_TRAMPOLINE_PHYS]",
+    "mov cr3, eax",
+    // CR4.PAE = 1 (bit 5).
+    "mov eax, cr4",
+    "or eax, 0x20",
+    "mov cr4, eax",
+    // IA32_EFER.LME + NXE. NXE before CR0.PG (same trap as the AP
+    // trampoline). SCE is restored later by s3_wake_entry.
+    "mov ecx, 0xC0000080",
+    "rdmsr",
+    "or eax, 0x900",
+    "wrmsr",
+    // CR0.PG = 1.
+    "mov eax, cr0",
+    "or eax, 0x80000000",
+    "mov cr0, eax",
+    // Far jump to 64-bit code (selector 0x08).
+    ".byte 0xEA",
+    ".long _s3_wake_long_mode_start - _s3_wake_trampoline_start + S3_TRAMPOLINE_PHYS",
+    ".word 0x08",
+    // ─── 64-bit long mode ─────────────────────────────────────────
+    ".code64",
+    "_s3_wake_long_mode_start:",
+    "xor ax, ax",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov fs, ax",
+    "mov gs, ax",
+    "mov ss, ax",
+    // Jump to s3_wake_entry at its kernel virtual address (patched
+    // param). The far-jump offset is 32-bit, so the high-half
+    // target goes through the RIP-relative param load.
+    "mov rax, qword ptr [rip + s3_param_wake_entry]",
+    "jmp rax",
+    "1:",
+    "hlt",
+    "jmp 1b",
+    // ─── Parameter block ──────────────────────────────────────────
+    ".balign 8",
+    "s3_param_cr3:",
+    ".quad 0",
+    ".balign 8",
+    "s3_param_wake_entry:",
+    ".quad 0",
+    // ─── Stub-local GDT ───────────────────────────────────────────
+    // Same shape as the AP trampoline's: 0x08 is the 64-bit code
+    // descriptor so it matches the kernel GDT layout, and CS stays
+    // valid across s3_wake_entry's lgdt.
+    ".balign 8",
+    "s3_gdt32_start:",
+    ".quad 0",
+    ".quad 0x00AF9A000000FFFF",
+    ".quad 0x00CF92000000FFFF",
+    ".quad 0x00CF9A000000FFFF",
+    "s3_gdt32_end:",
+    ".balign 4",
+    "s3_gdt32_ptr:",
+    ".word s3_gdt32_end - s3_gdt32_start - 1",
+    ".long s3_gdt32_start - _s3_wake_trampoline_start + S3_TRAMPOLINE_PHYS",
+    "_s3_wake_trampoline_end:",
+    // ─── Pre-computed offsets (intra-section, foldable) ───────────
+    ".equ S3_GDT32_PTR_OFF, s3_gdt32_ptr - _s3_wake_trampoline_start",
+    ".equ S3_PARAM_CR3_OFF, s3_param_cr3 - _s3_wake_trampoline_start",
+    ".equ S3_PARAM_ENTRY_OFF, s3_param_wake_entry - _s3_wake_trampoline_start",
+    ".popsection",
+);
+
+unsafe extern "C" {
+    static _s3_wake_trampoline_start: u8;
+    static _s3_wake_trampoline_end: u8;
+    static mut s3_param_cr3: u64;
+    static mut s3_param_wake_entry: u64;
+}
+
+/// The stub's code, to be copied to [`REAL_MODE_WAKE_STUB_PHYS`]
+/// by the suspend path (power crate), which patches the parameter
+/// block below in the runtime copy.
+pub fn real_mode_wake_stub() -> &'static [u8] {
+    // SAFETY: both symbols bound the stub in one text section; the bytes
+    // between them are immutable code.
+    unsafe {
+        let start = &raw const _s3_wake_trampoline_start;
+        let end = &raw const _s3_wake_trampoline_end;
+        core::slice::from_raw_parts(start, end as usize - start as usize)
+    }
+}
+
+/// Offset of the CR3 parameter within the stub blob. The suspend
+/// path patches the runtime copy at this offset with the PML4 phys.
+pub fn real_mode_wake_stub_param_cr3_offset() -> usize {
+    // SAFETY: addresses only; no read through the raw pointers.
+    unsafe {
+        (&raw const s3_param_cr3 as *const u8).offset_from(&raw const _s3_wake_trampoline_start)
+            as usize
+    }
+}
+
+/// Offset of the wake-entry parameter within the stub blob. The
+/// suspend path patches the runtime copy at this offset with
+/// `s3_wake_entry`'s kernel virtual address.
+pub fn real_mode_wake_stub_param_entry_offset() -> usize {
+    // SAFETY: addresses only; no read through the raw pointers.
+    unsafe {
+        (&raw const s3_param_wake_entry as *const u8)
+            .offset_from(&raw const _s3_wake_trampoline_start) as usize
+    }
 }
