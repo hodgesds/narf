@@ -32,6 +32,33 @@ pub struct Port {
     /// completed — including the no-retimer case.
     pub retimer_fault: Option<retimer::Error>,
 }
+/// `TB_TYPE_INACTIVE` (Linux `tb_regs.h:269`): the adapter type of a
+/// port that is not there.
+pub const TB_TYPE_INACTIVE: u32 = 0x000000;
+/// `TB_CFG_ERROR_INVALID_CONFIG_SPACE` (Linux `tb_msgs.h:25`): the
+/// error an unimplemented adapter answers a port config read with.
+pub(crate) const CFG_ERROR_INVALID_CONFIG_SPACE: u8 = 2;
+impl Port {
+    /// An unimplemented adapter: Linux marks it disabled and leaves its
+    /// (zero-allocated) config space untouched, so its type reads
+    /// `TB_TYPE_INACTIVE` and no scan, tunnel or hotplug path uses it
+    /// (`tb_init_port`, switch.c:715-722).
+    pub(crate) fn inactive(number: u8) -> Self {
+        Self {
+            number,
+            kind: TB_TYPE_INACTIVE,
+            adapter_cap: 0,
+            phy_cap: 0,
+            usb4_cap: 0,
+            max_in_hop: 0,
+            max_out_hop: 0,
+            total_credits: 0,
+            secondary: false,
+            retimers: Vec::new(),
+            retimer_fault: None,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Router {
     pub route: u64,
@@ -97,7 +124,15 @@ pub(crate) async fn router_operation(
     Ok((((value >> 24) & 63) as u8, metadata))
 }
 async fn port(ctl: &mut impl Config, route: u64, number: u8) -> Result<Port, Error> {
-    let hdr = ctl.read(route, number, CfgSpace::Port, 0, 8).await?;
+    let hdr = match ctl.read(route, number, CfgSpace::Port, 0, 8).await {
+        Ok(hdr) => hdr,
+        // An unimplemented adapter answers its port config space with
+        // INVALID_CONFIG_SPACE: Linux turns that (port space only) into
+        // -ENODEV (ctl.c:1092-1099) and `tb_init_port` marks the port
+        // disabled instead of failing the router (switch.c:715-722).
+        Err(Error::Remote(CFG_ERROR_INVALID_CONFIG_SPACE)) => return Ok(Port::inactive(number)),
+        Err(e) => return Err(e),
+    };
     let mut p = Port {
         number,
         kind: hdr[2] & 0xffffff,
@@ -673,5 +708,92 @@ mod tests {
     kernel_test_in!(
         "drivers/thunderbolt/topology",
         usb4_router_cs4_plug_delay_and_cmuv_follow_linux
+    );
+
+    /// A `Model` whose reads at one (route, port, space, offset) fail
+    /// with a router error code.
+    struct Refusing {
+        inner: Model,
+        at: (u64, u8, CfgSpace, u16),
+        code: u8,
+    }
+    impl Config for Refusing {
+        async fn read(
+            &mut self,
+            route: u64,
+            port: u8,
+            space: CfgSpace,
+            offset: u16,
+            len: u8,
+        ) -> Result<Vec<u32>, Error> {
+            if (route, port, space, offset) == self.at {
+                return Err(Error::Remote(self.code));
+            }
+            self.inner.read(route, port, space, offset, len).await
+        }
+        async fn write(
+            &mut self,
+            route: u64,
+            port: u8,
+            space: CfgSpace,
+            offset: u16,
+            data: &[u32],
+        ) -> Result<(), Error> {
+            self.inner.write(route, port, space, offset, data).await
+        }
+    }
+    /// Host router with ports 1 (lane), 2 and 3 (PCIe down); port 2's
+    /// config read fails with `code`, or the switch header read does.
+    fn scan_refusing(at: (u64, u8, CfgSpace, u16), code: u8) -> Result<Domain, Error> {
+        let mut m = Model::default();
+        m.put(0, 0, CfgSpace::Switch, 0, 0x1234_1022);
+        m.put(0, 0, CfgSpace::Switch, 1, 3 << 14);
+        m.put(0, 0, CfgSpace::Switch, 4, 1 << 29);
+        for (number, kind) in [(1u8, 1u32), (2, 0x100101), (3, 0x100101)] {
+            m.put(0, number, CfgSpace::Port, 2, kind);
+            m.put(0, number, CfgSpace::Port, 4, 64 << 20);
+        }
+        let mut ctl = Refusing { inner: m, at, code };
+        let previous = Domain {
+            id: 3,
+            routers: Vec::new(),
+        };
+        narf_scheduler::block_on_spin(scan(&mut ctl, 3, 0, &previous))
+    }
+
+    /// An unimplemented adapter (port-space INVALID_CONFIG_SPACE, code 2)
+    /// is recorded as an inactive port and the scan continues, as Linux
+    /// `tb_init_port` (switch.c:715-722, ctl.c:1092-1099). Negative:
+    /// other errors on a host port, and INVALID_CONFIG_SPACE on the
+    /// switch header (not port space), still fail the scan.
+    fn usb4_unimplemented_adapter_is_inactive_not_fatal() -> TestResult {
+        if TB_TYPE_INACTIVE != 0 || CFG_ERROR_INVALID_CONFIG_SPACE != 2 {
+            return TestResult::Fail("TB_TYPE_INACTIVE / INVALID_CONFIG_SPACE differ from Linux");
+        }
+        let domain = match scan_refusing((0, 2, CfgSpace::Port, 0), 2) {
+            Ok(domain) => domain,
+            Err(_) => return TestResult::Fail("unimplemented adapter aborted the host scan"),
+        };
+        let ports = &domain.routers[0].ports;
+        if ports.len() != 3
+            || ports[1] != Port::inactive(2)
+            || ports[0].kind != 1
+            || ports[2].kind != 0x100101
+        {
+            return TestResult::Fail("ports around the unimplemented adapter were lost");
+        }
+        for code in [0u8, 1, 3] {
+            if scan_refusing((0, 2, CfgSpace::Port, 0), code).is_ok() {
+                return TestResult::Fail("a non-INVALID_CONFIG_SPACE port error was ignored");
+            }
+        }
+        if scan_refusing((0, 0, CfgSpace::Switch, 0), 2).is_ok() {
+            return TestResult::Fail("INVALID_CONFIG_SPACE on switch space was ignored");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/topology",
+        usb4_unimplemented_adapter_is_inactive_not_fatal
     );
 }

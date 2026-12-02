@@ -33,6 +33,10 @@ such controllers; it never starts, resets, or speaks to the ICM firmware.
   known Intel NHI IDs; xHCI and PCIe tunnel bridges are separate drivers.
 - `topology::domains() -> Vec<Domain>` snapshots live per-NHI router/adapter
   state. Router route strings are meaningful only within their domain.
+  An unimplemented adapter (its port config read answered with
+  `INVALID_CONFIG_SPACE`) is listed as a `Port` of kind
+  `topology::TB_TYPE_INACTIVE` (0), with no capabilities, hop ranges or
+  credits. It does not fail the router, as in Linux `tb_init_port`.
 - `tunnel::displays()`, `tunnel::usb3_tunnels()` and `tunnel::pcie_tunnels()`
   return `TunnelInfo` snapshots with domain, protocol and input/output
   `(route, port)` endpoints. A DP `dprx_done` flag is reported separately from
