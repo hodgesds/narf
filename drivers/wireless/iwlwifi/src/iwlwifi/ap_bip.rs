@@ -1,13 +1,49 @@
 //! API77 AP software BIP fallback, selected by actual missing BIGTK_TX.
 //! This host key/IPN owner never claims a firmware IGTK install receipt.
+//! AES-CMAC through the CMAC IGTK owner; BIP-GMAC-128/256 (mac80211
+//! wpa.c `ieee80211_crypto_aes_gmac_encrypt`) through `narf_crypto::bip`
+//! with the same key ID and 48-bit IPN.
 use alloc::vec::Vec;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
-pub(super) struct Key(narf_crypto::bip_cmac::Igtk);
+/// A BIP-GMAC key: the suite and its material.
+struct Gmac {
+    cipher: narf_crypto::bip::Cipher,
+    suite: u8,
+    key: Zeroizing<[u8; 32]>,
+    len: usize,
+}
+
+/// The IGTK owner. `.0` carries the key ID and transmit IPN for every
+/// suite and the CMAC key for AES-CMAC (zero, unused, for BIP-GMAC).
+pub(super) struct Key(narf_crypto::bip_cmac::Igtk, Option<Gmac>);
 impl Key {
-    pub fn new(id: u8, material: [u8; 16]) -> Result<Self, &'static str> {
-        narf_crypto::bip_cmac::Igtk::install(material, u16::from(id))
-            .map(Self)
+    pub fn new(id: u8, key: &super::super::security::Key) -> Result<Self, &'static str> {
+        use narf_wireless::rsn::{CIPHER_BIP_CMAC_128, CIPHER_BIP_GMAC_128, CIPHER_BIP_GMAC_256};
+        let (cmac, gmac) = match key.cipher() {
+            CIPHER_BIP_CMAC_128 => (key.material().try_into().unwrap(), None),
+            suite @ (CIPHER_BIP_GMAC_128 | CIPHER_BIP_GMAC_256) => {
+                let mut material = Zeroizing::new([0; 32]);
+                material[..key.material().len()].copy_from_slice(key.material());
+                let cipher = if suite == CIPHER_BIP_GMAC_128 {
+                    narf_crypto::bip::Cipher::Gmac128
+                } else {
+                    narf_crypto::bip::Cipher::Gmac256
+                };
+                (
+                    [0; 16],
+                    Some(Gmac {
+                        cipher,
+                        suite,
+                        key: material,
+                        len: key.material().len(),
+                    }),
+                )
+            }
+            _ => return Err("AP software BIP cipher unsupported"),
+        };
+        narf_crypto::bip_cmac::Igtk::install(cmac, u16::from(id))
+            .map(|igtk| Self(igtk, gmac))
             .map_err(|_| "AP software BIP key ID invalid")
     }
     pub fn with_floor(mut self, floor: u64) -> Result<Self, &'static str> {
@@ -26,6 +62,12 @@ impl Key {
     pub fn id(&self) -> u8 {
         self.0.key_id as u8
     }
+    /// The RSN suite type of this IGTK.
+    pub fn cipher(&self) -> u8 {
+        self.1
+            .as_ref()
+            .map_or(narf_wireless::rsn::CIPHER_BIP_CMAC_128, |gmac| gmac.suite)
+    }
     pub fn protect(&mut self, frame: &mut Vec<u8>, own: [u8; 6]) -> Result<(), &'static str> {
         if frame.len() < 26
             || frame[0] & 12 != 0
@@ -41,8 +83,23 @@ impl Key {
         let mut body = frame[24..].to_vec();
         // Reserve once before publication. A failed/abandoned native send
         // burns this IPN; retries retain the already protected same MPDU.
-        narf_wireless::mfp::protect_outbound(&mut self.0, &frame[..24], &mut body)
-            .map_err(|_| "AP software BIP CMAC failed")?;
+        match &self.1 {
+            None => {
+                narf_wireless::mfp::protect_outbound(&mut self.0, &frame[..24], &mut body)
+                    .map_err(|_| "AP software BIP CMAC failed")?;
+            }
+            Some(gmac) => {
+                narf_crypto::bip::protect_mmie(
+                    gmac.cipher,
+                    &gmac.key[..gmac.len],
+                    self.0.key_id,
+                    &mut self.0.tx_pn,
+                    &frame[..24],
+                    &mut body,
+                )
+                .map_err(|_| "AP software BIP GMAC failed")?;
+            }
+        }
         frame.truncate(24);
         frame.extend_from_slice(&body);
         Ok(())
@@ -70,7 +127,7 @@ mod tests {
         frame
     }
     fn case() -> Result<(), &'static str> {
-        let mut key = Key::new(4, [0x37; 16])?;
+        let mut key = Key::new(4, &super::super::super::security::Key::cmac([0x37; 16]))?;
         let mut bad = frame();
         bad[10] = 4;
         if key.protect(&mut bad, [2; 6]).is_ok() || key.0.tx_pn != 0 {

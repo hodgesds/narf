@@ -87,7 +87,7 @@ impl Session {
                 let peer = &mut self.peers[i];
                 if peer.key.is_none()
                     || !peer.config.mfp.unwrap_or(false)
-                    || mpdu.status & 0x7c0 != 0x240
+                    || !super::super::sc_security::rx_decrypted(mpdu.status & 0x7c0)
                 {
                     return Ok(out);
                 }
@@ -183,7 +183,7 @@ impl Session {
         let encrypted = f[1] & 0x40 != 0;
         let mut pn = None;
         let body = if encrypted {
-            if peer.key.is_none() || mpdu.status & 0x7c0 != 0x240 {
+            if peer.key.is_none() || !super::super::sc_security::rx_decrypted(mpdu.status & 0x7c0) {
                 return Ok(out);
             }
             let Some(iv) = f.get(header..header + 8) else {

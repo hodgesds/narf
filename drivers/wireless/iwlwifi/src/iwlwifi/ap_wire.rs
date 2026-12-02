@@ -110,28 +110,25 @@ impl Plan {
                 && rsn.rsn_capabilities & RSN_CAP_MFP_CAPABLE == 0
                 || rsn.akms.iter().all(|a| matches!(a.suite_type, 8 | 24))
                     && rsn.rsn_capabilities & 0xc0 != 0xc0
-                || rsn.group_cipher != Suite::standard(CIPHER_CCMP_128)
-                || rsn.pairwise_ciphers.is_empty()
-                || rsn
-                    .pairwise_ciphers
-                    .iter()
-                    .any(|&s| s != Suite::standard(CIPHER_CCMP_128))
+                || !rsn_ciphers_native(rsn, true)
                 || rsn.akms.is_empty()
                 || rsn
                     .akms
                     .iter()
                     .any(|s| s.oui != RSN_OUI || !matches!(s.suite_type, 2 | 6 | 8 | 24))
-                || rsn
-                    .group_management_cipher
-                    .is_some_and(|s| s != Suite::standard(CIPHER_BIP_CMAC_128))
             {
-                return Err("AP cipher/AKM has no native CCMP/CMAC contract");
+                return Err("AP cipher/AKM has no native CCMP/GCMP/CMAC/GMAC contract");
             }
+            let suite = |s: &Suite| 0x000f_ac00 | u32::from(s.suite_type);
             if settings.wpa_versions.is_some_and(|v| v != 2)
                 || settings.pairwise_ciphers.as_ref().is_some_and(|s| {
-                    s.len() != rsn.pairwise_ciphers.len() || s.iter().any(|&c| c != 0x000f_ac04)
+                    s.len() != rsn.pairwise_ciphers.len()
+                        || s.iter()
+                            .any(|&c| !rsn.pairwise_ciphers.iter().any(|x| c == suite(x)))
                 })
-                || settings.group_cipher.is_some_and(|c| c != 0x000f_ac04)
+                || settings
+                    .group_cipher
+                    .is_some_and(|c| c != suite(&rsn.group_cipher))
                 || settings.akms.as_ref().is_some_and(|s| {
                     s.len() != rsn.akms.len()
                         || s.iter().any(|&a| {
@@ -302,6 +299,32 @@ impl Plan {
     pub fn secure(&self) -> bool {
         self.rsn.is_some()
     }
+    /// The RSNE's suites are installable by a firmware with (`aead`) or
+    /// without the GCMP/BIP-GMAC key path.
+    pub fn ciphers_installable(&self, aead: bool) -> bool {
+        self.rsn
+            .as_ref()
+            .is_none_or(|rsn| rsn_ciphers_native(rsn, aead))
+    }
+    /// The suite type of the key `pairwise`/`group`/`igtk` installs:
+    /// pairwise keys one of the RSNE's pairwise suites, GTKs the group suite,
+    /// IGTKs the group management suite (BIP-CMAC-128 when omitted).
+    pub fn key_cipher_allowed(&self, cipher: u8, pairwise: bool, igtk: bool) -> bool {
+        use narf_wireless::rsn::{Suite, CIPHER_BIP_CMAC_128};
+        let Some(rsn) = &self.rsn else {
+            return false;
+        };
+        let suite = Suite::standard(cipher);
+        if pairwise {
+            rsn.pairwise_ciphers.contains(&suite)
+        } else if igtk {
+            rsn.group_management_cipher
+                .unwrap_or(Suite::standard(CIPHER_BIP_CMAC_128))
+                == suite
+        } else {
+            rsn.group_cipher == suite
+        }
+    }
     pub fn pmf_required(&self) -> bool {
         self.rsn
             .as_ref()
@@ -451,4 +474,33 @@ pub(super) fn ethernet_qos_from_ap(
     } else {
         Some((frame, 24))
     }
+}
+
+/// The AP's RSNE suites as the AP/GO key path installs them (Linux mvm/mld
+/// `set_key` for an AP vif: CCMP, GCMP and GCMP-256 data keys and the
+/// AES-CMAC/BIP-GMAC-128/256 IGTK; neither op-mode lists CCMP-256 or
+/// BIP-CMAC-256). Without `aead` (API77 lacking the new RX API) only CCMP
+/// and AES-CMAC.
+pub(super) fn rsn_ciphers_native(rsn: &narf_wireless::rsn::RsnIe, aead: bool) -> bool {
+    use narf_wireless::rsn::*;
+    let data = |s: &Suite| {
+        s.oui == RSN_OUI
+            && if aead {
+                super::sc_security::DATA_CIPHERS.contains(&s.suite_type)
+            } else {
+                s.suite_type == CIPHER_CCMP_128
+            }
+    };
+    let mgmt = |s: &Suite| {
+        s.oui == RSN_OUI
+            && if aead {
+                super::sc_security::MGMT_CIPHERS.contains(&s.suite_type)
+            } else {
+                s.suite_type == CIPHER_BIP_CMAC_128
+            }
+    };
+    data(&rsn.group_cipher)
+        && !rsn.pairwise_ciphers.is_empty()
+        && rsn.pairwise_ciphers.iter().all(data)
+        && rsn.group_management_cipher.as_ref().is_none_or(mgmt)
 }

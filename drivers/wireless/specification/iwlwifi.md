@@ -5403,7 +5403,7 @@ checks are shared (GCMP and CCMP headers are identical). Group-addressed
 robust management frames are verified on the host with
 `mfp::BipKeyStore` for the negotiated BIP suite (18- or 26-octet MMIE).
 
-**Not covered.** AP and P2P GO key installation stays CCMP/AES-CMAC.
+**Not covered.** (AP and P2P GO key suites: §3.84.)
 The CONNECT RSNE's cipher choice is not followed; the driver picks from
 the AP offer. WEP and TKIP are separate. Tests (unexecuted):
 `smoke_iwl_sec_gcmp256_session_installs_32_octet_keys`,
@@ -6103,6 +6103,39 @@ re-validation after start (the program re-checks the primary). Tests
 `drivers/wireless/iwlwifi/monitor` `smoke_iwl_monitor_inject_legacy_rates`,
 `smoke_iwl_monitor_inject_ht_vht_rates`.
 
+
+### 3.84 AP/GO key suites: GCMP-128/256 and BIP-GMAC-128/256
+
+**Linux source.** mvm/mac80211.c `__iwl_mvm_mac_set_key` and
+mld/mac80211.c `iwl_mld_mac80211_set_key` on an AP vif (CCMP, GCMP,
+GCMP-256 hardware keys; AES-CMAC/BIP-GMAC IGTKs, in software on an AP
+without beacon protection), mac80211 wpa.c `ieee80211_crypto_gcmp_encrypt`
+/ `gcmp_special_blocks` and `ieee80211_crypto_aes_gmac_encrypt`. Code:
+`ap_wire.rs` (`rsn_ciphers_native`, `Plan::{ciphers_installable,key_cipher_allowed}`),
+`ap_session.rs` key admission, `p2p_go_key.rs` (host GCMP), `ap_bip.rs`
+(host BIP-GMAC), `runtime_rx_multi.rs` (`ap_aead_ciphers`).
+
+**Admission.** The AP plan accepts an RSNE whose group and pairwise suites
+are CCMP-128, GCMP-128 or GCMP-256 and whose group management suite is
+AES-CMAC, BIP-GMAC-128 or BIP-GMAC-256, with START_AP's crypto settings
+naming the same suites; the AEAD suites need the new RX API on API77 (the
+station's §3.81 gate) and are always available on the MLD-API firmware.
+CCMP-256, BIP-CMAC-256, TKIP and WEP stay refused (neither op-mode lists
+them for an AP). NEW_KEY installs a PTK with one of the RSNE's pairwise
+suites, a GTK with its group suite and an IGTK (index 4/5) with its group
+management suite (BIP-CMAC-128 when omitted), each with the suite's key
+length; SEC_KEY_CMD v1 carries the suite's flags (§3.81).
+
+**Host keys.** The GO's host group key encrypts with CCMP or GCMP (nonce
+A2 ‖ PN5..PN0, the CCMP AAD and header, a 16-octet MIC); the host BIP
+(API77 AP without BIGTK TX, and the GO) protects with AES-CMAC or
+BIP-GMAC-128/256 (`narf_crypto::bip`, the same key ID and 48-bit IPN).
+`GET_KEY` sequence reports name the key's real suite. AP RX accepts
+firmware-decrypted CCM or GCM status (`rx_decrypted`).
+
+**Not covered.** No hardware validation; BIP-CMAC-256/CCMP-256 (not in
+Linux iwlwifi). Tests (unexecuted): `smoke_iwl_ap_aead_cipher_admission`,
+`smoke_iwl_go_host_gcmp_group_round_trip`, `smoke_iwl_ap_host_bip_gmac_mmie`.
 
 ## 4. References
 
