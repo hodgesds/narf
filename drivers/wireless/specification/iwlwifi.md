@@ -6572,12 +6572,19 @@ firmware effect on the claimed families, as in Linux.
 
 **Not covered.** Fragmentation threshold (mac80211 fragments in software for
 these drivers; NARF has no TX fragmentation, so SET_WIPHY FRAG_THRESHOLD stays
--EOPNOTSUPP); antennas (Linux sets them only while the device is stopped and
-re-derives the NVM capabilities through `iwl_reinit_cab`; the NARF devices fix
-chains and PHY capabilities at registration); TX power insertion
-(`NL80211_FEATURE_TX_POWER_INSERTION` needs station mgmt-frame TX with
-TX_CMD_FLG_WRITE_TX_POWER for TPC action frames); the user TX power level on
-the AP/GO link power (§3.85 gap). Test (unexecuted):
+-EOPNOTSUPP: a stack gap, not a driver one); antennas (Linux
+`iwl_mvm_op_set_antenna` for 22000/AX210 and `iwl_mld_set_antenna` store the
+masks while mac80211 is stopped, re-derive the NVM band capabilities through
+`iwl_reinit_cab` and apply them at the next start, whose `iwl_send_tx_ant_cfg`
+and PHY configuration use `iwl_mvm_get_valid_tx_ant`; NARF boots the firmware
+once at registration, sends TX_ANT_CONFIGURATION then and fixes chains and PHY
+capabilities in the device, so neither `antenna_info` nor `set_antenna` is
+reported); TX power insertion (mvm advertises
+`NL80211_FEATURE_TX_POWER_INSERTION` with
+`IWL_UCODE_TLV_CAPA_TXPOWER_INSERTION_SUPPORT`, mld always; it needs station
+mgmt-frame TX with TX_CMD_FLG_WRITE_TX_POWER for TPC action frames, which NARF
+lacks); the user TX power level on the AP/GO link power (§3.85 gap: the AP/GO
+power owners' qualified REDUCE_TX_POWER/SET_LINK receipts do not take it). Test (unexecuted):
 `drivers/wireless/iwlwifi/rts` `smoke_iwl_device_rts_threshold_retained`.
 
 ### 3.120 Gen2 GTK rekey offload in D3 (B25)
