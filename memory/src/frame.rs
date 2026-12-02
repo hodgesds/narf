@@ -5904,8 +5904,16 @@ fn smoke_order0_frame_cache_batch_free_is_bounded() -> narf_kernel_test::TestRes
     }
 
     const FRAMES: usize = FRAME_RETURN_CHUNK + 1;
-    let free_before = node_free(node);
+    // Reserve the collection BEFORE reading the baseline: the Vec's own
+    // slab block comes out of the same pool this test measures (65
+    // PhysFrames = 520 bytes, 1024-byte slab class), so a fresh slab page
+    // taken after `free_before` would read as a batch-free leak. The
+    // order-1 spill test reads its baseline after reserving for the same
+    // reason; the batch free itself returns every frame (no refused free
+    // is reported on the failing runs), so the shortfall is the Vec's
+    // slab page, not the free path.
     let mut frames = Vec::with_capacity(FRAMES);
+    let free_before = node_free(node);
     for _ in 0..FRAMES {
         let frame = match alloc_pages_on(node, 0) {
             Ok(frame) => frame,
