@@ -375,6 +375,9 @@ pub(super) fn passive_channel(domain: &narf_wireless::reg::RegulatoryDomain, cha
 }
 #[path = "mvm_csa.rs"]
 mod csa_station;
+#[cfg(feature = "builtin")]
+#[path = "mvm_ftm.rs"]
+mod ftm;
 #[path = "mvm_ps.rs"]
 mod ps_station;
 #[path = "mvm_station.rs"]

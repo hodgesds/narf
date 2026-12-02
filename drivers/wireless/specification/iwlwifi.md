@@ -7331,6 +7331,82 @@ is not covered either; the built-in driver has none. Tests: none new (the
 module callback is reached only through the module loader; the
 `modules/e2e` iwlwifi fixture does not suspend).
 
+### 3.119 Peer measurement / FTM initiator (B17; AX200/AX201 API77 and AX210 API89, implementation, validation pending)
+
+Linux: cfg80211 pmsr.c (`nl80211_pmsr_start`, `pmsr_parse_peer`,
+`pmsr_parse_ftm`, `cfg80211_pmsr_report`, `cfg80211_pmsr_complete`,
+`cfg80211_release_pmsr`, `cfg80211_pmsr_wdev_down`), nl80211.c
+(`nl80211_send_pmsr_capa`, the PMSR policies, `nl80211_parse_random_mac`,
+`nl80211_parse_chandef`); mvm/mac80211.c (`iwl_mvm_pmsr_capa`,
+`iwl_mvm_start_pmsr`, `iwl_mvm_abort_pmsr`), mvm/ftm-initiator.c
+(`iwl_mvm_ftm_start` and its v7..v14 builders, `iwl_mvm_ftm_abort`,
+`iwl_mvm_ftm_range_resp`, `iwl_mvm_ftm_lc_notif`, `iwl_mvm_ftm_restart`,
+`iwl_mvm_ftm_get_host_time`), mvm/ops.c (`cmd_ver.range_resp`).
+
+`narf_wireless::pmsr` is the `cfg80211_pmsr_*` model; nl80211 parses
+NL80211_CMD_PEER_MEASUREMENT_START (131, `GENL_UNS_ADMIN_PERM`, wdev up)
+in pmsr.c's order and errnos: the peer count against `max_peers`, TIMEOUT
+(min 1), MAC/MAC_MASK only with `randomize_mac_addr`, per peer ADDR, the
+CHAN chandef (`cfg80211_chandef_valid`), REQ DATA with exactly one FTM
+nest, the advertised bandwidths/preambles, ASAP/non-ASAP, LCI/civic
+(-EOPNOTSUPP), TB/NTB (HE only, not both), the 15/3/31 defaults and
+limits, LMR feedback and BSS colour only for non-EDCA ranging. PD
+requests, RSTA ranging and the per-role peer limits have no modelled
+capability and are refused as on a wiphy without them. GET_WIPHY carries
+the NL80211_ATTR_PEER_MEASUREMENTS capability nest and lists the command.
+A started request is kept with the sender's port id; the ACK (with the
+cookie in the extended ACK) is deferred until the driver's `start_pmsr`
+returns, as cfg80211 returns `rdev_start_pmsr`'s result. RESULT (132) and
+COMPLETE (133) are unicast to that port (`genlmsg_unicast`; the netlink
+unicast and NETLINK_URELEASE support already existed, net spec unchanged).
+The socket's release, NETDEV_GOING_DOWN and unregistration abort the
+request at the driver (`abort_pmsr`) without a completion.
+
+The Gen2 netdev (AX200/AX201) and the Gen3 netdev on the mvm-driven AX210
+(API89) advertise `iwl_mvm_pmsr_capa` (5 peers, AP TSF, random MAC, ASAP
+and non-ASAP, LCI/civic, TB/NTB, 20_NOHT/20/40/80/160, legacy/HT/VHT/HE)
+with
+`IWL_UCODE_TLV_CAPA_FTM_CALIBRATED`, `IWL_UCODE_TLV_API_FTM_NEW_RANGE_REQ`,
+a known TOF_RANGE_REQ_CMD version (7, 8, 9/10, 11, 12, 13, 14/15; an
+absent version is Linux's v7) and range response 6..9. Bz/Sc are not
+advertised: Linux mld sets no `pmsr_capa`; neither is Gen2 under the
+signed TX qualification (§3.11 has no FTM emission program). Targets must
+be NVM-listed channels. A managed netdev measures while idle (Gen3 recovers
+the firmware as its scan path does; Gen2 in the Configured phase) or
+associated (Gen2 DataPrepared)
+(range BSSID, TSF MAC 0 and the AP station 0 for the BSS peer, PMF for
+non-EDCA ranging with MFP; other peers IWL_INVALID_STA where Linux leaves
+the field unwritten). TOF_RANGE_REQ_CMD (LOCATION_GROUP 0x8/0x0) follows
+the version's layout (TOF bandwidth enum for v7, format/bandwidth byte
+from v8, 160 MHz from v13, NDP parameters from v12, band/BSS colour/NTB
+timing from v13, the v14 entry order) and its status maps to -EBUSY/-EIO.
+TOF_RANGE_RESPONSE_NOTIF (0xff) of the exact advertised size, the request
+id and peer count are checked; each entry becomes a result (success,
+timeout, no-response, busy with its refusal period, unspecified), with the
+per-peer burst index, RSSI, RTT/variance/spread, the start TSF, the GP2
+timestamp converted to boottime, and LCI/civic Measurement Reports from
+TOF_LC_NOTIF (0xfc); the last report completes. Abort sends
+TOF_RANGE_ABORT_CMD (0x2; Gen2 as an owner operation, skipped when the
+control slot is busy). A stop, repair, recovery, suspend or terminal
+failure reports every peer failed and completes (`iwl_mvm_ftm_restart`).
+Gen2 runs start/abort as ordered owner operations and filters
+LOCATION_GROUP notifications before the idle clear / station receive;
+Gen3 filters them ahead of the station / AP consumers.
+Reports are flushed outside the native owner lock.
+
+Not covered: the FTM responder (§3.150), the pre-NEW_RANGE_REQ v5 layout,
+6 GHz targets on Gen2, a scan or join beside a running measurement (both
+generations refuse it with -EBUSY: their scan owners drain or reset the
+firmware's notifications),
+secure (PASN) ranging and RTT smoothing (debugfs/vendor only and compiled
+out in Linux), measurement on AP/P2P/IBSS/monitor roles of the netdev,
+host NO_IR admission of the off-channel FTM frames (the firmware schedules
+them under its MCC, as in Linux), MLO, and `iwlwifi.ko`. Tests
+(unexecuted): `wireless/pmsr` (start parse contract, capability and result
+nests, release/complete/wdev-down list), `drivers/wireless/iwlwifi/ftm`
+(TOF_RANGE_REQ_CMD layouts v7..v15, firmware gating and status, range
+response / LC notification reports, GP2 wrap).
+
 
 ## 4. References
 

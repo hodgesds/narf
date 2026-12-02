@@ -184,6 +184,9 @@ enum Operation {
     QuerySharedMemory,
     /// Runtime thermal commands: cooling-state cTDP, host TX backoff.
     Thermal,
+    /// `iwl_mvm_ftm_start` / `iwl_mvm_ftm_abort` (mvm_ftm_device.rs).
+    Ftm(Box<narf_wireless::pmsr::Request>),
+    FtmAbort([u8; 4]),
 }
 struct Join {
     client_role: Option<narf_net::native_emission::Lifetime>,
@@ -199,6 +202,8 @@ enum Outcome {
     Done,
     SharedMemory(super::mvm_boot::SharedMemory),
     Wowlan(super::mvm_boot::WowlanResumed),
+    /// The TOF_RANGE_REQ_CMD result (an errno for cfg80211).
+    Ftm(Result<(), i32>),
 }
 struct Completion {
     result: Option<Result<Outcome, &'static str>>,
@@ -267,6 +272,8 @@ pub(super) struct Device {
     cqm: IrqSafeSpinLock<Option<(i32, u32)>>,
     /// The last resume's `ieee80211_report_wowlan_wakeup` report.
     wowlan_wakeup: IrqSafeSpinLock<Option<super::mvm_d3::WakeReport>>,
+    /// The FTM initiator (mvm_ftm_device.rs).
+    ftm: Box<ftm::Ftm>,
     stopping: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     up: AtomicBool,
@@ -460,6 +467,7 @@ impl Device {
                 None | Some(1 | 99)
             );
         let monitor = Self::monitor_host(&owner);
+        let ftm = ftm::Ftm::boxed(&owner, environment.signed_power);
         let stopping = Arc::new(AtomicBool::new(false));
         owner.bind_station_stop(stopping.clone());
         Ok(Arc::new_cyclic(|me| Self {
@@ -518,6 +526,7 @@ impl Device {
             external: Box::new(super::external_sme::Requests::new()),
             cqm: IrqSafeSpinLock::new(None),
             wowlan_wakeup: IrqSafeSpinLock::new(None),
+            ftm,
             stopping,
             generation: Arc::new(AtomicU64::new(0)),
             up: AtomicBool::new(false),
@@ -573,6 +582,7 @@ impl Device {
         self.retire_port_locked();
         if terminal {
             self.terminal.store(true, Ordering::Release);
+            self.ftm_restart();
         }
         self.bssid.store(0, Ordering::Release);
         *self.fence.lock() = None;
@@ -646,6 +656,19 @@ impl Device {
         let net_detecting = matches!(operation, Operation::NetDetectSuspend(_));
         let recovering = matches!(operation, Operation::Recover);
         let suspending = matches!(operation, Operation::Suspend);
+        // Scans and joins drain every notification while they run.
+        if matches!(
+            operation,
+            Operation::Scan(..) | Operation::StartScheduled(_) | Operation::Join(_)
+        ) && self.ftm_busy()
+        {
+            return Err("MVM control busy");
+        }
+        if wowlan_suspending || net_detecting || suspending || matches!(operation, Operation::Close)
+        {
+            // The firmware stops under a measurement (iwl_mvm_ftm_restart).
+            self.ftm_restart();
+        }
         let terminal = self.terminal.load(Ordering::Acquire);
         if recovering && !terminal {
             return Err("MVM recovery requires a terminal station");
@@ -677,8 +700,10 @@ impl Device {
             ) && phase != Phase::Configured)
                 || (matches!(operation, Operation::Maintain | Operation::Transmit)
                     && phase != Phase::DataPrepared)
-                || (matches!(operation, Operation::Thermal)
-                    && !matches!(phase, Phase::Configured | Phase::DataPrepared))
+                || (matches!(
+                    operation,
+                    Operation::Thermal | Operation::Ftm(_) | Operation::FtmAbort(_)
+                ) && !matches!(phase, Phase::Configured | Phase::DataPrepared))
                 || (recovering && !owner.station_failed())
                 || (suspending && phase != Phase::Configured && !owner.station_failed())
                 || (wowlan_suspending && phase != Phase::DataPrepared)
@@ -1145,6 +1170,13 @@ impl Device {
                 crate::future_heap::build(|| owner.service_thermal()).await?;
                 Ok(Outcome::Done)
             }
+            Operation::Ftm(request) => {
+                crate::future_heap::build(|| self.ftm_execute(owner, *request)).await
+            }
+            Operation::FtmAbort(command) => {
+                owner.ftm_range_abort(command).await;
+                Ok(Outcome::Done)
+            }
             Operation::Maintain => {
                 crate::future_heap::build(|| {
                     owner.station_security(
@@ -1307,6 +1339,8 @@ impl Device {
     }
     fn step(&self, cx: Option<&mut Context<'_>>) -> Vec<(Vec<u8>, Publication)> {
         let output = self.step_native(cx);
+        // cfg80211_pmsr_report / _complete, outside the native owner.
+        self.ftm_flush();
         for publication in self.client_publications() {
             publication.publish();
         }
@@ -1370,6 +1404,7 @@ impl Device {
             });
             // BT coex sees the station link, or its absence (mvm_ps.rs).
             owner.station_coex();
+            self.ftm_poll(owner)?;
             if owner.phase() != Phase::DataPrepared {
                 owner.station_poll_idle()?;
                 return Ok((Vec::new(), false, false, Vec::new()));
@@ -2641,6 +2676,8 @@ mod scheduled;
 
 #[path = "mvm_ap_device.rs"]
 mod ap;
+#[path = "mvm_ftm_device.rs"]
+mod ftm;
 #[path = "mvm_monitor_device.rs"]
 mod monitor;
 #[path = "mvm_p2p_device.rs"]

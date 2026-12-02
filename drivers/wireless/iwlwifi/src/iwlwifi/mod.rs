@@ -109,6 +109,8 @@ mod firmware_identity;
 #[cfg(any(test, feature = "kernel-test"))]
 mod firmware_parser_tests;
 pub mod frame_api;
+#[cfg(feature = "builtin")]
+mod ftm_initiator;
 pub mod fw_loader;
 mod gen2_prepare;
 mod gen2_profile;

@@ -96,6 +96,8 @@ pub struct Device {
     tdls_capable: bool,
     /// nl80211 MLD link-control requests (mlo_requests.rs).
     mlo_requests: Box<super::mlo_requests::Requests>,
+    /// The FTM initiator (ftm_device.rs).
+    ftm: Box<ftm::Ftm>,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: [IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>; 4],
 }
@@ -333,6 +335,7 @@ impl Device {
         let wowlan = wowlan::Host::boxed(Self::wowlan_admit(&hardware, parsed));
         // mvm/mac80211.c: IWL_UCODE_TLV_CAPA_TDLS_SUPPORT (6); mld always.
         let tdls_capable = !hardware.is_mvm89() || parsed.api.has_capability(6);
+        let ftm = ftm::Ftm::boxed(&hardware);
         let go_capable = ap_capable
             && matches!(
                 hardware.version(3, 0xfc).map(|version| version.1),
@@ -409,6 +412,7 @@ impl Device {
             tdls: Box::new(super::tdls::Control::new()),
             tdls_capable,
             mlo_requests: Box::new(super::mlo_requests::Requests::new()),
+            ftm,
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         }))
@@ -427,6 +431,7 @@ impl Device {
             return Err(WirelessError::HardwareError);
         }
         self.set_link(false);
+        self.ftm_restart();
         *self.policy_fence.lock() = None;
         state.hardware.clear_rf_policy();
         state.needs_reset = true;
@@ -719,6 +724,7 @@ impl Device {
     /// pins uncertain DMA. It does not need continuing RF/source authority.
     async fn stop_locked(&self, state: &mut State) {
         state.mlme = None;
+        self.ftm_restart();
         self.retire_ibss(state);
         self.retire_ap(state);
         self.retire_monitor(state);
@@ -741,6 +747,7 @@ impl Device {
     }
     fn start_repair(self: &Arc<Self>, state: &mut State) {
         state.mlme = None;
+        self.ftm_restart();
         self.retire_ibss(state);
         self.retire_ap(state);
         self.set_link(false);
@@ -984,6 +991,8 @@ impl Device {
             return self.ibss_step(cx);
         }
         let outcome = self.step_owned(cx);
+        // cfg80211_pmsr_report / _complete, outside the native owner.
+        self.ftm_flush();
         // Every native State/control guard is gone before a source/cache
         // callback can run, including receive/transport error paths.
         for publication in outcome.radio {
@@ -1103,6 +1112,7 @@ impl Device {
             ..
         } = &mut *state;
         hardware.retire_transmits();
+        self.ftm_receive(hardware);
         if let Some(ap) = ap {
             for _ in 0..receive_budget {
                 let Some(packet) = hardware.notifications.pop_front() else {
@@ -1880,6 +1890,15 @@ impl WirelessNetIface for Device {
         self.monitor.mu.lock().configure(groups, follow);
         Ok(())
     }
+    fn pmsr_capabilities(&self) -> Option<narf_wireless::pmsr::Capabilities> {
+        self.ftm_capabilities()
+    }
+    async fn start_pmsr(&self, request: narf_wireless::pmsr::Request) -> Result<(), i32> {
+        self.ftm_start(request).await
+    }
+    fn abort_pmsr(&self, cookie: u64) {
+        self.ftm_abort(cookie)
+    }
     fn supports_ibss(&self) -> bool {
         self.ibss_capable()
     }
@@ -2595,7 +2614,8 @@ impl WirelessNetIface for Device {
         if state.hardware.p2p_started() {
             return Err(WirelessError::Busy);
         }
-        if state.mlme.is_some() {
+        // The scan resets the transport afterwards (ftm_device.rs).
+        if state.mlme.is_some() || self.ftm_busy() {
             return Err(WirelessError::Busy);
         }
         if state.needs_reset
@@ -3277,6 +3297,8 @@ mod dhcp_composition;
 
 #[path = "ap_device.rs"]
 mod ap;
+#[path = "ftm_device.rs"]
+mod ftm;
 #[path = "ibss_device.rs"]
 mod ibss;
 #[path = "monitor_device.rs"]

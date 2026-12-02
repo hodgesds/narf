@@ -4493,6 +4493,9 @@ pub(super) mod channel_switch;
 mod external;
 #[path = "connection_ttlm.rs"]
 pub(super) mod negotiated_ttlm;
+#[cfg(feature = "builtin")]
+#[path = "connection_ftm.rs"]
+mod ftm_view;
 #[path = "connection_ps.rs"]
 mod power_save;
 #[path = "connection_stats.rs"]
