@@ -54,7 +54,9 @@ pub struct Connection {
     receive_epoch: u64,
     pub authorized: bool,
     pub last_beacon: u64,
-    group_keys: [Option<security::Key>; 4],
+    // Boxed: 4 x 34-byte keys; Connection is held across station awaits
+    // (build/frame-budget.txt).
+    group_keys: alloc::boxed::Box<[Option<security::Key>; 4]>,
     pairwise_key: Option<security::Key>,
     tx_antenna: u32,
     rates: super::rates::Rates,
@@ -209,7 +211,7 @@ impl Connection {
             receive_epoch: 0, // explicit post-association RAM fixture owner
             authorized: true,
             last_beacon: narf_time::now_cycles(),
-            group_keys: [None; 4],
+            group_keys: alloc::boxed::Box::new([None; 4]),
             pairwise_key: None,
             tx_antenna: 1,
             rates: super::rates::Rates::parse(&[1, 1, 0x82], 1).unwrap(),
@@ -814,7 +816,7 @@ impl Connection {
             receive_epoch,
             authorized: false,
             last_beacon: narf_time::now_cycles(),
-            group_keys: [None; 4],
+            group_keys: alloc::boxed::Box::new([None; 4]),
             pairwise_key: None,
             tx_antenna: tx_chains & tx_chains.wrapping_neg(),
             rates,

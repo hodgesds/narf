@@ -34,7 +34,7 @@ fn connection() -> Connection {
         receive_epoch: 0,
         authorized: true,
         last_beacon: 0,
-        group_keys: [None; 4],
+        group_keys: alloc::boxed::Box::new([None; 4]),
         pairwise_key: None,
         tx_antenna: 1,
         rates: super::super::rates::Rates::parse(&[1, 3, 0x8c, 0x98, 0xb0], 36).unwrap(),

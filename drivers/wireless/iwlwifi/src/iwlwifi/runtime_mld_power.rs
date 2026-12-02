@@ -19,7 +19,9 @@ mod tests;
 #[derive(Default, Debug)]
 pub(super) struct State {
     phase: Phase,
-    pub(super) inputs: Option<Inputs>,
+    // Boxed: the BIOS table set is ~550 bytes and Hardware lives in
+    // every station/boot future (build/frame-budget.txt).
+    pub(super) inputs: Option<alloc::boxed::Box<Inputs>>,
     pub(super) receipts: Vec<(u8, u8, u16)>,
 }
 impl Hardware {
@@ -124,7 +126,7 @@ impl Hardware {
         let mld = self.bios_mld();
         let commands = self.bios_commands(&input, mld)?;
         self.source_fence()?.invoke(|| Ok(()))?;
-        self.platform_power.inputs = Some(input);
+        self.platform_power.inputs = Some(alloc::boxed::Box::new(input));
         self.platform_power.phase = Phase::Publishing;
         for super::super::bios_cmd::Command {
             id: (group, command),
@@ -186,7 +188,7 @@ impl Hardware {
         } else {
             0
         };
-        self.platform_power.inputs = Some(input);
+        self.platform_power.inputs = Some(alloc::boxed::Box::new(input));
         flags
     }
     /// Publish one `iwl_mvm_up` BIOS stage from the tables read by

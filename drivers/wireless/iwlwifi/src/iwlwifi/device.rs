@@ -2491,7 +2491,11 @@ impl WirelessNetIface for Device {
         state.clear_transmit();
         state.eapol.clear();
         state.needs_reset = true;
-        if old.disconnect(&mut state.hardware).await.is_err() {
+        // Heap-held child futures keep roam's poll frame inside
+        // build/frame-budget.txt; both are infrequent control paths.
+        let hardware = &mut state.hardware;
+        let leave = narf_drivers_wireless_core::future_heap::build(|| old.disconnect(hardware));
+        if leave.await.is_err() {
             self.stop_locked(&mut state).await;
             return Err(WirelessError::HardwareError);
         }
@@ -2515,18 +2519,21 @@ impl WirelessNetIface for Device {
                     .map_err(|_| WirelessError::HardwareError)?,
             ))
             .map_err(|_| WirelessError::HardwareError)?;
-        match Connection::associate_in_domain(
-            &mut state.hardware,
-            self.mac,
-            beacon,
-            auth,
-            self.tx_chains,
-            self.phy,
-            Some(current_ap),
-            &domain,
-        )
-        .await
-        {
+        let hardware = &mut state.hardware;
+        let (mac, tx_chains, phy) = (self.mac, self.tx_chains, self.phy);
+        let join = narf_drivers_wireless_core::future_heap::build(|| {
+            Connection::associate_in_domain(
+                hardware,
+                mac,
+                beacon,
+                auth,
+                tx_chains,
+                phy,
+                Some(current_ap),
+                &domain,
+            )
+        });
+        match join.await {
             Ok(connection) => {
                 state.connection = Some(*connection);
                 if self.install_station_policy(&mut state).is_err() {
