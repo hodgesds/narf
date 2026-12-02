@@ -17500,6 +17500,12 @@ fn host_test_cmd() -> Result<()> {
                 // token algorithm. Both are pure and host-testable.
                 "-p",
                 "narf-kallsyms",
+                // The distro firmware loader's core: zstd decompression of
+                // root-owned `/lib/firmware/*.zst`, Linux's path/suffix
+                // order, and the signed-vs-raw admission rule. Its
+                // truncated/corrupt/oversized cases are the point.
+                "-p",
+                "narf-firmware-lookup",
                 // cargo-narf itself: `bench_stats` implements the §8 protocol, and
                 // its distribution functions are anchored on closed forms
                 // (Cauchy at ν=1, the ν=2 closed form, the normal at ±1.96).

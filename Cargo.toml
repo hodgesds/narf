@@ -148,6 +148,7 @@ members = [
     "compat/win",
     "compat/win-rt",
     "firmware",
+    "firmware/lookup",
     "firmware/fw_cfg",
     "firmware/smbios",
     "firmware/fdt",
