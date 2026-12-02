@@ -99,6 +99,8 @@ enum MvmPower {
     Go(Arc<super::mvm_boot::ApPower>),
     P2p(Arc<super::mvm_boot::P2pPower>),
     Client(Arc<super::mvm_boot::PowerFence>),
+    /// API77 monitor injection (mvm/tx.c `iwl_mvm_tx_skb_non_sta`).
+    Monitor(Arc<super::mvm_boot::ApPower>),
 }
 impl MvmPower {
     fn check(&self, domain: &RegulatoryDomain) -> Result<(), &'static str> {
@@ -113,11 +115,15 @@ impl MvmPower {
             }
             Self::P2p(power) => power.check(domain),
             Self::Client(power) => power.invoke(domain, || Ok(())),
+            Self::Monitor(power) => {
+                power.check_monitor()?;
+                power.check(domain)
+            }
         }
     }
     fn ready(&self) -> Result<(), &'static str> {
         match self {
-            Self::Ap(power) | Self::Go(power) => power.ready(),
+            Self::Ap(power) | Self::Go(power) | Self::Monitor(power) => power.ready(),
             Self::P2p(power) => power.ready(),
             // This concrete fence can only be constructed from the actual
             // acknowledged station power owner, never a planned ceiling.
@@ -126,7 +132,7 @@ impl MvmPower {
     }
     fn radiated_dbm(&self) -> Result<i8, &'static str> {
         match self {
-            Self::Ap(power) | Self::Go(power) => power.radiated_dbm(),
+            Self::Ap(power) | Self::Go(power) | Self::Monitor(power) => power.radiated_dbm(),
             Self::P2p(power) => power.radiated_dbm(),
             Self::Client(power) => power.radiated_dbm(),
         }
@@ -148,6 +154,15 @@ impl Transaction {
         power.check_role(true)?;
         power.check(&self.initial)?;
         self.mvm_ap = Some(MvmPower::Go(power));
+        Ok(self)
+    }
+    pub fn with_mvm_monitor(
+        mut self,
+        power: Arc<super::mvm_boot::ApPower>,
+    ) -> Result<Self, &'static str> {
+        power.check_monitor()?;
+        power.check(&self.initial)?;
+        self.mvm_ap = Some(MvmPower::Monitor(power));
         Ok(self)
     }
     pub fn with_mvm_p2p(
@@ -459,6 +474,25 @@ impl Program {
             firmware,
             primary,
             MvmPower::P2p(power),
+            ibss,
+            validity,
+        )
+    }
+    /// The API77 monitor injection program on the chandef primary.
+    pub fn new_mvm_monitor(
+        domain: &RegulatoryDomain,
+        firmware: super::mld_regulatory::Mcc,
+        primary: u8,
+        power: Arc<super::mvm_boot::ApPower>,
+        ibss: bool,
+        validity: Validity,
+    ) -> Result<Self, &'static str> {
+        power.check_monitor()?;
+        Self::new_mvm_initiator(
+            domain,
+            firmware,
+            primary,
+            MvmPower::Monitor(power),
             ibss,
             validity,
         )

@@ -1,7 +1,8 @@
-//! AP/GO transmit power: a planned ceiling is not an installed receipt. Only
-//! the native REDUCE_TX_POWER transaction marks this power owner ready. A
-//! Linux source sends SET_LINK alone (iwl_mvm_set_tx_power at start_ap); a
-//! signed tag7/tag9 program also sends its SET_CHAINS table.
+//! AP/GO/monitor transmit power: a planned ceiling is not an installed
+//! receipt. Only the native REDUCE_TX_POWER transaction marks this power
+//! owner ready. A Linux source sends SET_LINK alone (iwl_mvm_set_tx_power at
+//! start_ap, or BSS_CHANGED_TXPOWER on a monitor vif's chanctx); a signed
+//! tag7/tag9/tag11 program also sends its SET_CHAINS table.
 use super::power;
 #[cfg(feature = "module")]
 use crate::iwlwifi::module::kernel::*;
@@ -16,6 +17,9 @@ pub(in crate::iwlwifi) struct Fence {
     maximum: i16,
     gain: i16,
     channel: u8,
+    /// A monitor chandef's 40/80/160MHz span: every host decision then
+    /// covers each of its subchannels.
+    span: Option<super::phy::Span>,
     planned: i16,
     ready: AtomicBool,
 }
@@ -34,7 +38,7 @@ impl Fence {
         {
             return Err("MVM GO current host NO_P2P prohibits initiation");
         }
-        let power = super::super::connection::host_channel_power(domain, self.channel, true)
+        let power = power::span_power(domain, self.channel, self.span)
             .ok_or("MVM AP current host initiation/power prohibited")?;
         let ceiling = (i16::from(power) * 8 - self.gain).min(self.maximum);
         if ceiling < self.planned {
@@ -69,6 +73,13 @@ impl Fence {
             }
         {
             return Err("MVM AP/GO signed emission purpose differs from actual role");
+        }
+        Ok(())
+    }
+    /// A monitor injection program; an AP/GO program never qualifies it.
+    pub(in crate::iwlwifi) fn check_monitor(&self) -> Result<(), &'static str> {
+        if self.emission != power::Emission::MonitorInject {
+            return Err("MVM monitor injection emission purpose differs from actual role");
         }
         Ok(())
     }
@@ -109,6 +120,27 @@ impl Plan {
     ) -> Result<Self, &'static str> {
         Self::new_role(source, own, channel, domain, true)
     }
+    /// Monitor injection on `channel` (the chandef primary) over `span`:
+    /// the monitor MAC's link power is the lowest host ceiling of every
+    /// subchannel, capped at the NVM default (mac80211 recalculates a
+    /// monitor vif's txpower on chanctx assignment; mvm sends it through
+    /// `iwl_mvm_set_tx_power`).
+    pub(super) fn new_monitor(
+        source: power::TxPowerSource,
+        own: [u8; 6],
+        channel: u8,
+        span: Option<super::phy::Span>,
+        domain: &RegulatoryDomain,
+    ) -> Result<Self, &'static str> {
+        Self::new_emission(
+            source,
+            own,
+            channel,
+            span,
+            domain,
+            power::Emission::MonitorInject,
+        )
+    }
     fn new_role(
         source: power::TxPowerSource,
         own: [u8; 6],
@@ -121,7 +153,18 @@ impl Plan {
         } else {
             power::Emission::ApLegacy
         };
-        let prepared = power::parse_retained(source, own, channel, emission)?;
+        Self::new_emission(source, own, channel, None, domain, emission)
+    }
+    fn new_emission(
+        source: power::TxPowerSource,
+        own: [u8; 6],
+        channel: u8,
+        span: Option<super::phy::Span>,
+        domain: &RegulatoryDomain,
+        emission: power::Emission,
+    ) -> Result<Self, &'static str> {
+        let mut prepared = power::parse_retained(source, own, channel, emission)?;
+        prepared.bind_span(span);
         let planned = prepared.host_ceiling(domain)?;
         let (cap, maximum, gain) = prepared.ap_source();
         let fence = Arc::new(Fence {
@@ -130,6 +173,7 @@ impl Plan {
             maximum,
             gain,
             channel,
+            span,
             planned,
             ready: AtomicBool::new(false),
         });

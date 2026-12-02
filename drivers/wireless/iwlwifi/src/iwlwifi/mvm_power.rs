@@ -101,6 +101,10 @@ pub(in crate::iwlwifi) enum Emission {
     /// Ordinary tag7 AP and tag8 DEVICE qualifications cannot substitute.
     P2pGo,
     P2pClient,
+    /// NL80211_IFTYPE_MONITOR frame injection on the sniffer station's TID-8
+    /// queue (mvm/tx.c `iwl_mvm_tx_skb_non_sta`): host-rate legacy/HT/VHT
+    /// frames on the monitor chandef, with the monitor MAC's link power.
+    MonitorInject,
 }
 
 /// Emitting-feature bits of a tag5 program.
@@ -163,6 +167,7 @@ impl Emission {
             Emission::P2pDevice => 8,
             Emission::P2pGo => 9,
             Emission::P2pClient => 10,
+            Emission::MonitorInject => 11,
         }
     }
     /// Feature bits granted by this program (tag3/4 imply their BA bits).
@@ -174,7 +179,8 @@ impl Emission {
             | Emission::ApLegacy
             | Emission::P2pDevice
             | Emission::P2pGo
-            | Emission::P2pClient => 0,
+            | Emission::P2pClient
+            | Emission::MonitorInject => 0,
             Emission::Ht20Ba => feature::BA,
             Emission::Ht20NestedBa => feature::BA | feature::NESTED_BA,
             Emission::Features(bits) => bits,
@@ -381,6 +387,7 @@ fn request(binding: [u8; 32], mac: [u8; 6], emission: Emission) -> PowerRequest 
         Emission::P2pDevice => "mvm-api77-p2p-device-power-v8",
         Emission::P2pGo => "mvm-api77-p2p-go-power-v9",
         Emission::P2pClient => "mvm-api77-p2p-client-power-v10",
+        Emission::MonitorInject => "mvm-api77-monitor-inject-power-v11",
         Emission::Features(bits) => {
             features = format!("mvm-api77-ht20-siso-wmm-features-{bits:04x}-power-v5");
             &features
@@ -871,6 +878,9 @@ impl Owner {
             }
             Emission::P2pClient => {
                 &b"NARF Intel MVM API77 qualified P2P CLIENT8 MAC0 STA7 PHY0 OFDM-only legacy20 protected RSNA peer-NoA CTWindow original-role source-bound public-P2P FRAME native-ACK program power v10-public1"[..]
+            }
+            Emission::MonitorInject => {
+                &b"NARF Intel MVM API77 qualified monitor LISTENER MAC0 snif-station TID8 host-rate injection legacy/HT/VHT program power v11"[..]
             }
         });
         if let Emission::Features(bits) = emission {

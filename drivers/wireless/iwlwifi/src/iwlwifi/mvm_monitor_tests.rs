@@ -100,3 +100,92 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/monitor",
     smoke_iwl_mvm_monitor_span_matches_ctrl_pos
 );
+
+/// The API77 injection program (tag11): its fence qualifies only monitor
+/// injection (never an AP/GO role, nor an AP fence a monitor), its link
+/// power is the lowest host ceiling of every subchannel capped at mvm's
+/// 22 dBm NVM default, and a subchannel without initiation refuses it.
+fn smoke_iwl_mvm_monitor_injection_power_role() -> TestResult {
+    use narf_wireless::reg::{db::Database, RegFlags, RegRule, RegulatoryDomain};
+    let rule = |start, end, power, flags| RegRule {
+        freq_start_mhz: start,
+        freq_end_mhz: end,
+        max_bandwidth_mhz: 80,
+        max_power_dbm: power,
+        flags,
+    };
+    let domain = |rules| RegulatoryDomain {
+        country_code: *b"US",
+        rules,
+    };
+    let own = [0x02, 0, 0, 0, 0, 1];
+    // 36/40/44/48 at 80MHz around center 42.
+    let span = Some(Span {
+        center: 42,
+        width: 2,
+    });
+    let open = domain(vec![rule(5170, 5250, 23, RegFlags::empty())]);
+    let Ok(monitor) = ap_power::Plan::new_monitor(TxPowerSource::Linux, own, 36, span, &open)
+    else {
+        return TestResult::Fail("Linux monitor power plan refused an open 80MHz span");
+    };
+    if monitor.fence.check_monitor().is_err()
+        || monitor.fence.check_role(false).is_ok()
+        || monitor.fence.check_role(true).is_ok()
+    {
+        return TestResult::Fail("monitor fence role differs from MonitorInject");
+    }
+    if monitor.fence.radiated_dbm() != Ok(22) {
+        return TestResult::Fail("Linux monitor power is not capped at the 22 dBm NVM default");
+    }
+    let Ok(ap) = ap_power::Plan::new(TxPowerSource::Linux, own, 36, &open) else {
+        return TestResult::Fail("Linux AP power plan refused an open channel");
+    };
+    if ap.fence.check_monitor().is_ok() {
+        return TestResult::Fail("an AP fence qualified monitor injection");
+    }
+    // A covering rule plus a lower one over channel 48 only.
+    let low = domain(vec![
+        rule(5170, 5250, 23, RegFlags::empty()),
+        rule(5230, 5250, 14, RegFlags::empty()),
+    ]);
+    match ap_power::Plan::new_monitor(TxPowerSource::Linux, own, 36, span, &low) {
+        Ok(plan) if plan.fence.radiated_dbm() == Ok(14) => {}
+        _ => return TestResult::Fail("monitor power ignores the lowest subchannel ceiling"),
+    }
+    let passive = domain(vec![
+        rule(5170, 5250, 23, RegFlags::empty()),
+        rule(5230, 5250, 23, RegFlags::NO_IR),
+    ]);
+    if ap_power::Plan::new_monitor(TxPowerSource::Linux, own, 36, span, &passive).is_ok() {
+        return TestResult::Fail("monitor power accepted a NO_IR subchannel");
+    }
+    // A policy transaction binds the monitor dispatch to a monitor fence.
+    let db = alloc::sync::Arc::new(Database::new());
+    db.install(open.clone());
+    let source = mld_policy::Source::database(db.clone());
+    let Ok(snapshot) = source.snapshot() else {
+        return TestResult::Fail("policy fixture snapshot absent");
+    };
+    let Ok(transaction) = source.transaction(&snapshot) else {
+        return TestResult::Fail("policy fixture transaction refused");
+    };
+    if transaction.with_mvm_monitor(ap.fence.clone()).is_ok() {
+        return TestResult::Fail("monitor transaction accepted an AP fence");
+    }
+    let Ok(transaction) = source.transaction(&snapshot) else {
+        return TestResult::Fail("policy fixture transaction refused");
+    };
+    if transaction.with_mvm_monitor(monitor.fence.clone()).is_err() {
+        return TestResult::Fail("monitor transaction refused its own fence");
+    }
+    let emission = super::super::power::Emission::MonitorInject;
+    if emission.tag() != 11 || emission.features() != 0 {
+        return TestResult::Fail("MonitorInject NIPW tag or feature bits differ");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/monitor",
+    smoke_iwl_mvm_monitor_injection_power_role
+);

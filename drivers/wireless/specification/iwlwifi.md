@@ -6090,9 +6090,7 @@ which on 5 GHz selects a CCK index); a VHT NSS is encoded as the 0-based
 field (Linux passes the 1-based count to `u32_encode_bits`, swapping one and
 two streams); the management antenna is not toggled on failed TX status.
 
-**Not covered.** Gen2 (API77) injection: Gen2 emission requires a
-role-qualified signed power program (§3.11) and no monitor/injection
-emission class exists, so the API77 listener binds no hook. 6 GHz
+**Not covered.** Gen2 (API77) injection is §3.113. 6 GHz
 injection, injected-frame TX status and its antenna toggle, A-MSDU
 injection (`OFFLD_AMSDU`), the per-frame retry count, mac80211's
 local-address vif selection, the `iwlwifi.ko` module, and per-subchannel
@@ -6136,6 +6134,43 @@ firmware-decrypted CCM or GCM status (`rx_decrypted`).
 **Not covered.** No hardware validation; BIP-CMAC-256/CCMP-256 (not in
 Linux iwlwifi). Tests (unexecuted): `smoke_iwl_ap_aead_cipher_admission`,
 `smoke_iwl_go_host_gcmp_group_round_trip`, `smoke_iwl_ap_host_bip_gmac_mmie`.
+
+### 3.113 Gen2 (API77) monitor frame injection (implementation, validation pending)
+
+Linux: mvm/tx.c `iwl_mvm_tx_skb_non_sta` sends a monitor vif's frame on
+`mvm->snif_queue` with `snif_sta.sta_id` through `iwl_mvm_set_tx_params`
+(22000: `iwl_tx_cmd_v9`, `IWL_TX_FLAGS_ENCRYPT_DIS | IWL_TX_FLAGS_CMD_RATE`,
+`iwl_mvm_get_tx_rate_n_flags` → `iwl_mvm_v3_rate_to_fw` for
+`fw_rates_ver` 2). mac80211 recalculates the monitor vif's txpower on
+chanctx assignment and mvm/mld-mac80211.c `iwl_mvm_mld_link_info_changed`
+sends it as REDUCE_TX_POWER SET_LINK (`iwl_mvm_set_tx_power`).
+
+**NARF.** When the API77 listener of §3.111 has started, the owner
+(`mvm_monitor.rs` `monitor_emission`) installs an injection program only if
+the host policy permits initiation without DFS on every subchannel of the
+monitor chandef and the current firmware MCC (LAR MCC_UPDATE reply, or the
+non-LAR NVM map with NVM_CHANNEL_IBSS) has VALID/ACTIVE/20MHz without RADAR
+on each, as the API77 AP program requires on its channel. The program is a
+new emission class, `Emission::MonitorInject` (NIPW tag 11), used in both
+§3.11 modes: with `TxPowerSource::Linux` (default) its link power is the
+lowest host ceiling over the span capped at the 22 dBm NVM default
+(`IWL_DEV_MAX_TX_POWER` at the cap), sent as SET_LINK on MAC 0; with
+`signed-tx-qualification` the netdev loads
+`iwlwifi/mvm-api77-monitor-inject-power-v11-<mac>.bin` and its SAR table is
+sent first. Its fence (`mvm_ap_power.rs` `Plan::new_monitor`) re-checks
+every subchannel against the host policy; the `mld_policy` dispatch
+(`MvmPower::Monitor`, `Program::new_mvm_monitor`) refuses AP/GO fences and
+vice versa. Otherwise the listener stays receive-only. With the program
+installed the netdev binds the `narf_net` hook (cookies are unique across
+Gen2/Gen3 hosts; a static registry maps them to the netdev) and the pump
+drains up to 32 buffered frames per step onto the sniffer queue with the
+§3.112 `Injector` (rate format v2) and `iwl_tx_cmd_v9`.
+
+**Not covered.** As in §3.112 (TX status and antenna toggle, A-MSDU,
+retry count, vif selection) plus `iwlwifi.ko`; the program re-checks the
+firmware MCC flags of the primary only after start. Test (unexecuted):
+`drivers/wireless/iwlwifi/monitor` `smoke_iwl_mvm_monitor_injection_power_role`.
+
 
 ## 4. References
 

@@ -38,6 +38,10 @@ pub(super) struct Host {
 /// mac80211 TXQ depth is not modelled; a full buffer drops, NET_XMIT_DROP).
 const INJECT_DEPTH: usize = 32;
 
+/// The last injection cookie issued by any host: cookies are unique across
+/// Gen2 and Gen3 netdevs, so a hook can find its device by cookie.
+static INJECT_COOKIE: AtomicU64 = AtomicU64::new(0);
+
 impl Host {
     pub fn new(capable: bool) -> Self {
         Self {
@@ -55,23 +59,18 @@ impl Host {
     /// program is installed; returns the hook cookie.
     pub fn open_injection(&self) -> Option<u64> {
         self.inject.lock().clear();
-        let next = self
-            .inject_generation
-            .load(Ordering::Acquire)
-            .checked_add(1)?;
+        let next = INJECT_COOKIE
+            .fetch_add(1, Ordering::AcqRel)
+            .checked_add(1)
+            .filter(|&next| next != u64::MAX)?;
         self.inject_generation.store(next, Ordering::Release);
         Some(next)
     }
 
-    /// Retire the current injection generation and its buffered frames.
+    /// Retire the current injection generation and its buffered frames
+    /// (cookie 0 is never accepted).
     pub fn close_injection(&self) {
-        if let Some(next) = self
-            .inject_generation
-            .load(Ordering::Acquire)
-            .checked_add(1)
-        {
-            self.inject_generation.store(next, Ordering::Release);
-        }
+        self.inject_generation.store(0, Ordering::Release);
         self.inject.lock().clear();
     }
 

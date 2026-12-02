@@ -4,7 +4,8 @@
 //! monitor with another vif, so the netdev switches its single role while
 //! down, keeps the selected channel and runs the retained owner's listener
 //! (mvm_monitor.rs) while administratively UP. Captures follow mvm/rxmq.c
-//! with the 22000 `iwl_rx_mpdu_desc_v1` geometry.
+//! with the 22000 `iwl_rx_mpdu_desc_v1` geometry; injected radiotap frames
+//! go to the sniffer station's queue (mvm/tx.c `iwl_mvm_tx_skb_non_sta`).
 use super::super::{
     monitor_rx::{Capture, Decoder, Layout},
     monitor_session::{Host, Session},
@@ -12,6 +13,21 @@ use super::super::{
 };
 use super::*;
 use narf_wireless::monitor::Channel;
+
+/// Gen2 netdevs whose listener bound the `narf_net` injection hook, by the
+/// hook cookie (`Host::open_injection` cookies are unique across hosts).
+static INJECTING: IrqSafeSpinLock<Vec<(u64, Weak<Device>)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The `narf_net` radiotap injection hook (`ieee80211_monitor_start_xmit`).
+fn monitor_inject(cookie: u64, frame: &[u8]) -> Result<(), ()> {
+    let device = INJECTING
+        .lock()
+        .iter()
+        .find(|(bound, _)| *bound == cookie)
+        .and_then(|(_, device)| device.upgrade())
+        .ok_or(())?;
+    device.monitor.inject(cookie, frame)
+}
 
 impl Device {
     pub(super) fn monitor_host(owner: &Owner) -> Box<Host> {
@@ -140,9 +156,13 @@ impl Device {
         Ok(())
     }
 
-    /// Drop the AF_PACKET generation and the listener session. The caller's
-    /// transport stop retires the firmware contexts.
+    /// Drop the AF_PACKET generation, the injection hook and the listener
+    /// session. The caller's transport stop retires the firmware contexts.
     fn retire_monitor(&self, state: &mut State) {
+        self.monitor.close_injection();
+        INJECTING
+            .lock()
+            .retain(|(_, device)| !Weak::ptr_eq(device, &self.me));
         let token = self.monitor.token.lock().take();
         if let Some(token) = token {
             narf_net::iface::end_monitor_rx(token);
@@ -172,8 +192,11 @@ impl Device {
             self.monitor.refused.store(true, Ordering::Release);
             return;
         };
-        let started = crate::future_heap::build(|| owner.monitor_start(plan)).await;
-        let capture = owner.monitor_rates().and_then(|rates| {
+        let source = self.monitor_power_source(owner);
+        let policy = &self.environment.ap_policy;
+        let started = crate::future_heap::build(|| owner.monitor_start(plan, source, policy)).await;
+        let rates = owner.monitor_rates();
+        let capture = rates.and_then(|rates| {
             Capture::new(
                 Decoder::Mvm,
                 Layout::V1,
@@ -181,7 +204,8 @@ impl Device {
                 owner.ap_hardware().band_in_rx_supported(),
             )
         });
-        let (Ok(queue), Some(capture)) = (started, capture) else {
+        let tx_chains = owner.identity().map(|(_, nvm)| nvm.tx_chains);
+        let (Ok((queue, injecting)), Some(capture)) = (started, capture) else {
             self.monitor.refused.store(true, Ordering::Release);
             self.monitor_stop_locked(state).await;
             return;
@@ -194,12 +218,41 @@ impl Device {
             self.monitor_stop_locked(state).await;
             return;
         };
+        let injector = match (injecting, tx_chains, rates) {
+            (true, Some(tx_chains), Some(rates_version)) => {
+                Some(super::super::monitor_inject::Injector {
+                    width_mhz: plan.width_mhz(),
+                    two_ghz: plan.primary.band == super::super::native_band::Band::Two,
+                    tx_chains,
+                    rates_version,
+                })
+            }
+            _ => None,
+        };
         state.monitor = Some(Box::new(Session {
             capture,
             queue,
-            injector: None,
+            injector,
         }));
         *self.monitor.token.lock() = Some(token);
+        if injector.is_some() {
+            if let Some(cookie) = self.monitor.open_injection() {
+                INJECTING.lock().push((cookie, self.me.clone()));
+                narf_net::iface::enable_monitor_tx(token, cookie, monitor_inject);
+            }
+        }
+    }
+
+    /// The injection program's power source (§3.11): Linux by default; with
+    /// signed role power, the tag11 program, whose absence leaves the
+    /// listener receive-only.
+    fn monitor_power_source(&self, owner: &mut Owner) -> Option<TxPowerSource> {
+        if !self.environment.signed_power {
+            return Some(TxPowerSource::Linux);
+        }
+        let request = owner.monitor_power_request().ok()?;
+        let asset = (self.environment.ap_power)(&request).ok()?;
+        Some(TxPowerSource::Signed(asset, request.binding))
     }
 
     fn start_monitor_control(&self, start: bool) {
@@ -326,7 +379,13 @@ impl Device {
                 }
             }
         }
+        let injected = super::super::monitor_session::drain_injection(&self.monitor, hw, session);
         drop(state);
+        if injected.is_err() {
+            self.monitor.refused.store(true, Ordering::Release);
+            self.start_monitor_control(false);
+            return;
+        }
         let token = *self.monitor.token.lock();
         if let Some(token) = token {
             for frame in frames {

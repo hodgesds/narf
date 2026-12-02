@@ -7,14 +7,17 @@
 //! `__iwl_mvm_mld_assign_vif_chanctx` (PHY_CONTEXT, link activation and the
 //! sniffer station), with the sniffer station sent as mvm/sta.c
 //! `iwl_mvm_add_snif_sta` → `iwl_mvm_add_int_sta_common` (ADD_STA v12) and
-//! its TID-8 queue (`iwl_mvm_tvqm_enable_txq`). Teardown is the AP owner's
-//! bounded transport stop.
+//! its TID-8 queue (`iwl_mvm_tvqm_enable_txq`). Injection (mvm/tx.c
+//! `iwl_mvm_tx_skb_non_sta` → `snif_queue`) needs the monitor emission
+//! program and the monitor MAC's link power (`iwl_mvm_set_tx_power`).
+//! Teardown is the AP owner's bounded transport stop.
+use super::super::mld_policy::{self, Authority, Program};
 use super::super::{
     boot_context::put16,
     monitor_wire::{self, Plan},
     native_band, station_api,
 };
-use super::{phy::Span, Owner, Phase};
+use super::{ap_power, phy::Span, power::TxPowerSource, Owner, Phase};
 
 /// `mvm->snif_sta.sta_id`: a monitor owner holds no other station.
 pub(in crate::iwlwifi) const SNIF_STA: u8 = 0;
@@ -71,12 +74,16 @@ impl Owner {
     }
 
     /// MAC (LISTENER) → link → PHY (+RLC v2) → link activation → sniffer
-    /// station → its TID-8 queue, each with its native receipt. Returns the
-    /// queue. A failure leaves the owner failed for the transport stop.
+    /// station → its TID-8 queue, each with its native receipt, then, given
+    /// a power `source`, the injection emission program. Returns the queue
+    /// and whether injection is permitted. A failure leaves the owner failed
+    /// for the transport stop.
     pub(in crate::iwlwifi) async fn monitor_start(
         &mut self,
         plan: Plan,
-    ) -> Result<u16, &'static str> {
+        source: Option<TxPowerSource>,
+        policy: &mld_policy::Source,
+    ) -> Result<(u16, bool), &'static str> {
         if self.phase != Phase::Configured
             || self.hardware.is_failed()
             || !self.monitor_capable()
@@ -99,11 +106,25 @@ impl Owner {
             .monitor_commands(plan.primary.number, span, nvm)?;
         self.validate_scan_profile()?;
         self.phase = Phase::PreparingMonitor;
-        let result = self.monitor_start_inner(plan, span, own, &phy, rlc).await;
+        let result = async {
+            let queue = self.monitor_start_inner(plan, span, own, &phy, rlc).await?;
+            let injecting = match source {
+                Some(source) => {
+                    crate::future_heap::build(|| {
+                        self.monitor_emission(&plan, span, own, source, policy)
+                    })
+                    .await?
+                }
+                None => false,
+            };
+            self.hardware.source_fence()?.invoke(|| Ok(()))?;
+            Ok((queue, injecting))
+        }
+        .await;
         match result {
-            Ok(queue) => {
+            Ok(started) => {
                 self.phase = Phase::MonitorActive;
-                Ok(queue)
+                Ok(started)
             }
             Err(error) => {
                 self.station_fail();
@@ -168,12 +189,117 @@ impl Owner {
         if receipt.payload.len() != 4 || receipt.payload[0] != 1 {
             return Err("MVM monitor ADD_STA lacks native success status");
         }
-        let queue = self
-            .hardware
-            .allocate_tx(SNIF_STA, monitor_wire::TID)
-            .await?;
-        self.hardware.source_fence()?.invoke(|| Ok(()))?;
-        Ok(queue)
+        self.hardware.allocate_tx(SNIF_STA, monitor_wire::TID).await
+    }
+
+    /// Injection's emission program. mac80211 `ieee80211_monitor_start_xmit`
+    /// transmits only where `cfg80211_reg_can_beacon` holds for the monitor
+    /// chandef: every subchannel needs host initiation without DFS and the
+    /// firmware MCC VALID/ACTIVE/20MHz flags without RADAR (as the API77 AP
+    /// program requires on its channel). The program is then installed on
+    /// the primary and the monitor MAC's link power is programmed as
+    /// mac80211's BSS_CHANGED_TXPOWER does on chanctx assignment
+    /// (mvm/mld-mac80211.c `iwl_mvm_mld_link_info_changed` →
+    /// `iwl_mvm_set_tx_power`; a signed tag11 program also sends its SAR).
+    /// `Ok(false)` leaves the listener receive-only.
+    async fn monitor_emission(
+        &mut self,
+        plan: &Plan,
+        span: Option<Span>,
+        own: [u8; 6],
+        source: TxPowerSource,
+        policy: &mld_policy::Source,
+    ) -> Result<bool, &'static str> {
+        let Ok(domain) = policy.snapshot() else {
+            return Ok(false);
+        };
+        let channels = plan.subchannels();
+        let primary = plan.primary.number;
+        if channels.is_empty()
+            || channels
+                .iter()
+                .any(|&c| super::super::connection::host_channel_power(&domain, c, true).is_none())
+        {
+            return Ok(false);
+        }
+        let Ok(power) = ap_power::Plan::new_monitor(source, own, primary, span, &domain) else {
+            return Ok(false);
+        };
+        let power = alloc::boxed::Box::new(power);
+        let transaction = policy
+            .transaction(&domain)?
+            .with_mvm_monitor(power.fence.clone())?;
+        self.hardware
+            .install_rf_policy(Authority::Transaction(transaction))?;
+        let (mcc, ibss) = self.monitor_mcc().await?;
+        let required = 1 | 8 | 256 | if ibss { 2 } else { 0 };
+        for &channel in &channels {
+            let flags = station_api::channel_index(channel)
+                .and_then(|index| mcc.channels.get(index).copied())
+                .unwrap_or(0);
+            if flags & required != required || flags & 16 != 0 {
+                self.hardware.clear_rf_policy();
+                return Ok(false);
+            }
+        }
+        let validity = self.hardware.rf_policy_validity()?;
+        let program =
+            Program::new_mvm_monitor(&domain, mcc, primary, power.fence.clone(), ibss, validity)?;
+        self.hardware
+            .install_rf_policy(Authority::Station(policy.bind(program.clone())?))?;
+        // The acknowledged power owner's cap and ceiling live in the fence
+        // the program retains, as for the P2P DEVICE program.
+        let _ = power.apply(&mut self.hardware).await?;
+        program.emission_ready()?;
+        Ok(true)
+    }
+
+    /// The current firmware MCC for an initiating program, as the AP owner
+    /// queries it: the LAR MCC_UPDATE reply, or the non-LAR NVM map (whose
+    /// channels then also need NVM_CHANNEL_IBSS).
+    async fn monitor_mcc(
+        &mut self,
+    ) -> Result<(super::super::mld_regulatory::Mcc, bool), &'static str> {
+        if let Some((version, query)) = self.mcc_request()? {
+            let reply =
+                crate::future_heap::build(|| self.hardware.command(1, 0xc8, &query)).await?;
+            return Ok((
+                super::super::mld_regulatory::Mcc::parse_mvm(version, &reply.payload)?,
+                false,
+            ));
+        }
+        Ok((
+            super::super::mld_regulatory::Mcc {
+                country: *b"00",
+                channels: self
+                    .power
+                    .nvm_permissions
+                    .as_ref()
+                    .ok_or("MVM monitor nonLAR NVM permissions absent")?
+                    .clone()
+                    .into(),
+                etsi_5ghz: false,
+                he_allowed: false,
+                eht_allowed: false,
+                widths: super::super::gen3_wire::Widths {
+                    forty: false,
+                    eighty: false,
+                    one_sixty: false,
+                    three_twenty: false,
+                },
+            },
+            true,
+        ))
+    }
+
+    /// The signed tag11 request for this owner's monitor injection program.
+    pub(in crate::iwlwifi) fn monitor_power_request(
+        &mut self,
+    ) -> Result<super::power::PowerRequest, &'static str> {
+        if !self.monitor_capable() {
+            return Err("MVM monitor injection lacks its listener ABI");
+        }
+        self.transmit_power_request_for(super::power::Emission::MonitorInject)
     }
 
     /// `cfg80211_chandef_usable` against the current firmware profile: every
