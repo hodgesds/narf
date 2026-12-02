@@ -50,6 +50,16 @@ pub fn domains() -> Vec<Domain> {
     DOMAINS.lock().clone()
 }
 
+/// ROUTER_CS_4 plug-events delay (bits 7:0, in ms) a USB4 router is
+/// configured with. Linux `tb_switch_configure` (switch.c:2635):
+/// `sw->config.plug_events_delay = 0xa`.
+pub(crate) const ROUTER_CS_4_PLUG_EVENTS_DELAY: u32 = 0x0a;
+/// ROUTER_CS_4 CMUV (bits 15:8) for USB4 v1 / v2 routers. Linux
+/// `tb_regs.h:201-202`, chosen by `usb4_switch_version(sw) < 2` in
+/// `tb_switch_configure` (switch.c:2631-2634).
+pub(crate) const ROUTER_CS_4_CMUV_V1: u32 = 0x10;
+pub(crate) const ROUTER_CS_4_CMUV_V2: u32 = 0x20;
+
 pub(crate) async fn wait_bit(
     ctl: &mut impl Config,
     route: u64,
@@ -153,7 +163,14 @@ async fn router(
             | ((upstream as u32) << 8);
         h[2] = route as u32;
         h[3] = (route >> 32) as u32 | (1 << 31);
-        h[4] = (h[4] & !0xffff) | 255 | ((if version == 1 { 0x10 } else { 0x20 }) << 8);
+        // ROUTER_CS_4: plug-events delay and CM USB4 version, as Linux
+        // `tb_switch_configure` (switch.c:2632-2635).
+        let cmuv = if version < 2 {
+            ROUTER_CS_4_CMUV_V1
+        } else {
+            ROUTER_CS_4_CMUV_V2
+        };
+        h[4] = (h[4] & !0xffff) | ROUTER_CS_4_PLUG_EVENTS_DELAY | (cmuv << 8);
         ctl.write(route, 0, CfgSpace::Switch, 1, &h[1..5]).await?;
         if route != 0 {
             let mut config = ctl.read(route, 0, CfgSpace::Switch, 5, 1).await?[0];
@@ -609,5 +626,52 @@ mod tests {
     kernel_test_in!(
         "drivers/thunderbolt/topology",
         usb4_router_config_pcie_bit_follows_grant
+    );
+
+    /// Router configuration writes ROUTER_CS_4 the way Linux
+    /// `tb_switch_configure` does (switch.c:2631-2635): plug-events
+    /// delay 0x0a and CMUV 0x10 for a USB4 v1 router, 0x20 for v2
+    /// (tb_regs.h:201-202), keeping bits 31:16. Negative: the 255 ms
+    /// delay a router may carry is not kept, and a v2 router is not
+    /// given the v1 CMUV.
+    fn usb4_router_cs4_plug_delay_and_cmuv_follow_linux() -> TestResult {
+        if ROUTER_CS_4_PLUG_EVENTS_DELAY != 0x0a
+            || ROUTER_CS_4_CMUV_V1 != 0x10
+            || ROUTER_CS_4_CMUV_V2 != 0x20
+        {
+            return TestResult::Fail("ROUTER_CS_4 constants differ from Linux");
+        }
+        for (major, cmuv) in [(1u32, 0x10u32), (2, 0x20)] {
+            let mut m = Model::default();
+            m.put(0, 0, CfgSpace::Switch, 0, 0x1234_1022);
+            m.put(0, 0, CfgSpace::Switch, 1, 1 << 14);
+            // Thunderbolt version byte (USB4 major in bits 31:29), a
+            // stale 255 ms delay and an unrelated byte to preserve.
+            m.put(
+                0,
+                0,
+                CfgSpace::Switch,
+                4,
+                (major << 29) | (0x5a << 16) | 0xff,
+            );
+            m.put(0, 1, CfgSpace::Port, 1, 0);
+            m.put(0, 1, CfgSpace::Port, 2, 0x100101);
+            let previous = Domain {
+                id: 7,
+                routers: Vec::new(),
+            };
+            if narf_scheduler::block_on_spin(scan(&mut m, 7, 0, &previous)).is_err() {
+                return TestResult::Fail("host-router scan failed");
+            }
+            let cs4 = m.get(0, 0, CfgSpace::Switch, 4);
+            if cs4 != (major << 29) | (0x5a << 16) | (cmuv << 8) | 0x0a {
+                return TestResult::Fail("ROUTER_CS_4 not written as Linux tb_switch_configure");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/thunderbolt/topology",
+        usb4_router_cs4_plug_delay_and_cmuv_follow_linux
     );
 }
