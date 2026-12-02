@@ -208,7 +208,10 @@ impl Owner {
         identity: Option<super::firmware_identity::Sc>,
     ) -> Result<(), &'static str> {
         if self.chip.generation == super::Generation::Gen2 {
-            return self.start_mvm(state, authority, candidates).await;
+            // Heap-held: keep the boot children out of this poll frame
+            // (build/frame-budget.txt).
+            return crate::future_heap::build(|| self.start_mvm(state, authority, candidates))
+                .await;
         }
         let format = CompletionFormat::for_mac(self.chip.mac)
             .ok_or("unsupported native completion profile")?;
@@ -263,7 +266,10 @@ impl Owner {
             identity,
         )?;
         hardware.bind_sources(&input.firmware, input.pnvm.as_ref())?;
-        let interface = Device::initialize(hardware, &parsed, &input.firmware.bytes).await?;
+        let interface = crate::future_heap::build(|| {
+            Device::initialize(hardware, &parsed, &input.firmware.bytes)
+        })
+        .await?;
         // Retain this SAME live Device before registration/pump publication.
         state.interface = Some(interface.clone());
         interface.start_pumps()?;
