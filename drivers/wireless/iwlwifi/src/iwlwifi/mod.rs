@@ -89,18 +89,19 @@ pub use bootstrap::{provision, provision_state, ProvisionState};
 pub use mvm_boot::PowerRequest as Gen2TransmitPowerRequest;
 mod gen2_smem;
 pub use gen2_smem::SharedMemory as Gen2SharedMemory;
+#[cfg(feature = "builtin")]
+mod bios;
+#[cfg(feature = "builtin")]
+mod bios_cmd;
 #[cfg(any(test, feature = "kernel-test"))]
 mod bz_fixture;
 mod bz_profile;
 pub mod connection;
 mod context_v1;
+mod csa;
 pub mod csum;
 pub mod data_queue;
 pub mod external_sme;
-#[cfg(feature = "builtin")]
-mod bios;
-#[cfg(feature = "builtin")]
-mod bios_cmd;
 #[cfg(feature = "builtin")]
 pub mod device;
 pub mod firmware_api;

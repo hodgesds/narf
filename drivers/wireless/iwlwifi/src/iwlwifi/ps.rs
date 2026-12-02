@@ -741,6 +741,25 @@ impl Station {
         self.user_ps = enabled;
     }
 
+    /// mvm `mvmvif->ps_disabled`: set by `iwl_mvm_pre_channel_switch` and
+    /// cleared by `iwl_mvm_post_channel_switch` (then
+    /// `iwl_mvm_power_update_ps`).
+    pub(in crate::iwlwifi) fn set_vif_ps_disabled(&mut self, disabled: bool) {
+        self.vif_ps_disabled = disabled;
+    }
+
+    /// `iwl_mvm_power_update_mac` from a channel-context assignment: the
+    /// MAC power command is sent again even when its bytes are unchanged.
+    pub(in crate::iwlwifi) fn resend_mac(&mut self) {
+        if self
+            .inflight
+            .as_ref()
+            .is_none_or(|command| command.slot != Slot::Mac)
+        {
+            self.applied[1] = None;
+        }
+    }
+
     /// The AP station moved to/from `IEEE80211_STA_AUTHORIZED`.
     pub(in crate::iwlwifi) fn set_authorized(&mut self, authorized: bool) {
         self.authorized = authorized;

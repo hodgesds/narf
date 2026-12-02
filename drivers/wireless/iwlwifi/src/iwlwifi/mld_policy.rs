@@ -537,6 +537,48 @@ impl Program {
     pub fn power(&self) -> i8 {
         self.applied_dbm.load(Ordering::Acquire)
     }
+    /// This 2.4/5 GHz station program after a channel switch to the
+    /// `primary`/`width`/`center` span (mlme.c
+    /// `ieee80211_sta_process_chanswitch` -> `cfg80211_chandef_usable`),
+    /// applying at most `limit` dBm (the AP's constraint). Returns the new
+    /// program and the power it applies; the current policy must permit it.
+    pub fn switched(
+        &self,
+        domain: &RegulatoryDomain,
+        primary: u8,
+        width: u8,
+        center: u8,
+        limit: Option<i16>,
+    ) -> Result<(Self, i8), &'static str> {
+        if self.six.is_some()
+            || self.ap
+            || self.go.is_some()
+            || self.client.is_some()
+            || self.mvm_ap.is_some()
+        {
+            return Err("Intel channel switch outside a 2.4/5GHz station program");
+        }
+        let band = super::native_band::Channel::legacy(primary)
+            .ok_or("Intel channel switch target absent")?
+            .band;
+        if band != self.band {
+            return Err("Intel channel switch changes band");
+        }
+        let mut program = self.clone();
+        program.primary = primary;
+        program.width = width;
+        program.center = center;
+        let ceiling = {
+            let firmware = self.firmware.lock();
+            program
+                .allowed_power(domain, &firmware)
+                .ok_or("Intel current policy forbids the channel switch target")?
+        };
+        let power = limit.map_or(ceiling, |limit| i16::from(ceiling).min(limit) as i8);
+        program.applied_dbm = Arc::new(AtomicI8::new(power));
+        program.check(domain)?;
+        Ok((program, power))
+    }
     pub fn ceiling(&self, domain: &RegulatoryDomain) -> Result<i8, &'static str> {
         let firmware = self.firmware.lock();
         self.check_firmware(domain, &firmware)?;

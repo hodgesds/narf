@@ -181,6 +181,10 @@ impl State {
             self.clear_transmit();
             return Ok(());
         };
+        // iface.c ieee80211_vif_block_queues_csa: frames wait in the queues.
+        if connection.channel_switch_blocks_tx() {
+            return Ok(());
+        }
         for category in 0..4 {
             if self.pending[category].is_none() {
                 self.pending[category] = self.pending_next[category].take();
@@ -1041,6 +1045,22 @@ impl Device {
             if let Some((high, level)) = connection.take_cqm_rssi() {
                 if self.current_owner() {
                     narf_wireless::nl80211::notify_cqm_rssi(self.name(), high, level);
+                }
+            }
+            // cfg80211_ch_switch_started_notify / cfg80211_ch_switch_notify.
+            while let Some(event) = connection.take_channel_switch_event() {
+                if self.current_owner() {
+                    let (frequency, width, center) = event.chandef;
+                    narf_wireless::nl80211::notify_channel_switch(
+                        self.name(),
+                        frequency,
+                        width,
+                        center,
+                        0,
+                        event.count,
+                        event.block_tx,
+                        event.started,
+                    );
                 }
             }
             match connection.reorder_tick() {

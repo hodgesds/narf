@@ -79,6 +79,7 @@ fn connection() -> Connection {
         tlc_notification_version: None,
         ps: None,
         external: None,
+        csa: None,
     }
 }
 

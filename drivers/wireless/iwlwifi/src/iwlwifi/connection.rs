@@ -118,6 +118,9 @@ pub struct Connection {
     /// The controlled port of an external-supplicant association
     /// (`SecurityConfig::External`, connection_external.rs).
     external: Option<Box<super::external_sme::Port>>,
+    /// Channel-switch following (connection_csa.rs); 2.4/5 GHz
+    /// single-link station owners only.
+    csa: Option<Box<channel_switch::Switch>>,
 }
 
 impl core::fmt::Debug for Connection {
@@ -259,6 +262,7 @@ impl Connection {
             tlc_notification_version: None,
             ps: None,
             external: None,
+            csa: None,
         }
     }
     #[cfg(any(test, feature = "kernel-test"))]
@@ -866,6 +870,7 @@ impl Connection {
             tlc_notification_version: hw.version(5, 0xf7).map(|v| v.1),
             ps: None,
             external: None,
+            csa: None,
         });
         // Authenticate: open-system auth for Open/WPA2-PSK; the SAE
         // commit/confirm exchange for WPA3, which also yields the PMK.
@@ -1344,6 +1349,7 @@ impl Connection {
             eht.apply_tlc(&mut tlc);
         }
         hw.station_tlc(&tlc).await?;
+        this.start_channel_switch(hw, phy_command, association_link, mac, tlc);
         if this.mld.is_some() {
             this.mld_association = Some(super::sc_mlo_assoc::AssociationBodies {
                 phy: phy_command,
@@ -1800,6 +1806,7 @@ impl Connection {
     pub(super) fn maintenance_pending(&self) -> bool {
         self.power_pending
             || self.power_save_pending()
+            || self.channel_switch_pending()
             || self.six.as_ref().is_some_and(|six| six.pending())
             || self.client.as_ref().is_some_and(|client| client.pending())
             || self.amsdu_memory_pending()
@@ -1932,6 +1939,7 @@ impl Connection {
         self.amsdu_feedback(packet);
         self.power_save_notification(packet);
         if packet.header.group_id != 0 {
+            self.channel_switch_notification(packet)?;
             if self.mld.is_some() {
                 self.mlo_notification(packet)?;
             }
@@ -2007,11 +2015,23 @@ impl Connection {
                     && frame[16..22] == peer
                     && self.authorized
                 {
+                    // mlme.c ieee80211_sta_rx_queued_mgmt: a public ECSA is
+                    // not robust and arrives unprotected even under MFP.
+                    if frame[1] & 0x40 == 0 {
+                        if let Some(body) = mpdu.body(24, 0).filter(|b| b.first() == Some(&4)) {
+                            if self.channel_switch_action(body, false)? {
+                                return Ok(output);
+                            }
+                        }
+                    }
                     if let Some(body) = super::sc_security::robust_unicast_body(
                         &mpdu,
                         self.pmf_negotiated || self.mfp_active,
                         &mut self.management_pn,
                     ) {
+                        if self.channel_switch_action(body, frame[1] & 0x40 != 0)? {
+                            return Ok(output);
+                        }
                         let block_ack =
                             self.phy.mode != 0 && super::aggregation::action(body).is_some();
                         let sa_query =
@@ -2209,6 +2229,7 @@ impl Connection {
             self.active_request = None;
             return Ok(());
         }
+        self.service_channel_switch(hw).await?;
         self.service_power_save(hw).await?;
         self.service_link_selection(hw).await?;
         self.service_active_links(hw).await?;
@@ -2477,7 +2498,13 @@ impl Connection {
                             // already programmed restriction (Linux's no-change).
                         }
                     }
-                    if self.phy.mode != 0 {
+                    // mlme.c ieee80211_rx_mgmt_beacon ->
+                    // ieee80211_sta_process_chanswitch (connection_csa.rs).
+                    let switching = match mpdu.body(24, 0).and_then(|body| body.get(12..)) {
+                        Some(ies) => self.channel_switch_beacon(ies)?,
+                        None => false,
+                    };
+                    if self.phy.mode != 0 && !switching {
                         let body = mpdu.body(24, 0).ok_or("invalid associated beacon")?;
                         let ies = body.get(12..).ok_or("short associated beacon")?;
                         // Live channel/PHY changes require reassociation. Stop TX
@@ -4190,6 +4217,8 @@ fn ensure_domain() -> Result<narf_wireless::reg::RegulatoryDomain, &'static str>
 
 #[path = "connection_external.rs"]
 mod external;
+#[path = "connection_csa.rs"]
+pub(super) mod channel_switch;
 #[path = "connection_ps.rs"]
 mod power_save;
 #[path = "connection_tx_amsdu.rs"]

@@ -5597,6 +5597,67 @@ in `smps.rs`, hooks in `connection_ps.rs` and `mvm_ps.rs`.
   (Linux leaves it zero with RLC v2); P2P DEVICE/GO PHY RLC still uses the
   CAM diversity value (AP/GO keep full chains as Linux).
 
+### 3.93 Station channel switch following (B11, Gen3)
+
+Linux mac80211 spectmgmt.c `ieee80211_parse_ch_switch_ie`, mlme.c
+`ieee80211_sta_process_chanswitch` / `ieee80211_csa_switch_work` /
+`ieee80211_chswitch_post_beacon` / `ieee80211_sta_abort_chanswitch`,
+mvm/mac80211.c `iwl_mvm_{pre,post,abort}_channel_switch`,
+mvm/mac-ctxt.c `iwl_mvm_channel_switch_{start,error}_notif`,
+mvm/mld-mac80211.c and mld/mac80211.c `switch_vif_chanctx`, mld/notif.c;
+code in `csa.rs` (elements, chandef, state machine, firmware encodings)
+and `connection_csa.rs` (Gen3 owner).
+
+- **Flow.** Every claimed firmware advertises `CHANNEL_SWITCH_ERROR_NOTIF`
+  (cc-a0-77 v1, API89/c103 v2), so mvm uses the firmware-timed "new
+  flow": no `CHANNEL_SWITCH_TIME_EVENT_CMD`, no CSA session protection or
+  beacon-filter disable, `channel_switch_rx_beacon` and
+  `abort_channel_switch` return early. CHANCTX_STA_CSA semantics: the
+  switch stays inside the association.
+- **Elements.** CSA (37) or ECSA (60, operating class 81-84/112/115-130
+  wins), Secondary Channel Offset (62), Wide Bandwidth Channel Switch (194,
+  bare or in the Channel Switch Wrapper 196) and the operating-class
+  chandef, downgraded to the association's width and checked for
+  compatibility; an invalid switch on a beacon or protected action drops
+  the link. Spectrum-management CSA actions (robust) and public /
+  protected-dual ECSA actions from the AP are handled as mac80211's
+  PROT/UNPROT sources (an unprotected public ECSA only blocks quiet TX
+  until a beacon decides). Same-channel switches are ignored unless a
+  quiet beacon CSA; band changes and targets the current regulatory
+  program forbids disconnect.
+- **Switch.** Start: mvm (AX210) sets `ps_disabled` (`ps::Station::
+  set_vif_ps_disabled`; device/MAC power resent); quiet CSA blocks host TX
+  on mvm (no `HANDLES_QUIET_CSA` without an MLO wiphy) while mld leaves it
+  to firmware; nl80211 `CH_SWITCH_STARTED_NOTIFY`. `CHANNEL_SWITCH_START_NOTIF`
+  (v3 link id 0) runs the SWAP_CONTEXTS reassignment on PHY 0: LINK
+  MODIFY active=0, PHY REMOVE, PHY ADD on the new chandef, TX power for the
+  new channel's ceiling (min AP constraint), LINK bind then activate, TLC
+  width update when it changed, MAC power resend and (mvm) RLC resend. A
+  start without a known CSA sends `CANCEL_CHANNEL_SWITCH_CMD` (3:6). The
+  first beacon on the new channel posts the switch (mvm: MAC_CONFIG
+  modify, `ps_disabled` cleared; nl80211 `CH_SWITCH_NOTIFY`); a CSA that
+  disappears before the switch aborts it (as Linux, mvm keeps
+  `ps_disabled` then). `CHANNEL_SWITCH_ERROR_NOTIF` COUNT_ERROR /
+  LONG_DELAY_AFTER_CS / TX_BLOCK_TIMER_EXPIRED disconnects. The post-switch
+  PHY is the AP's last operation elements re-encoded for the target and
+  parsed by the ordinary beacon parser; later beacons are confirmed
+  against it.
+- **Not covered.** Gen2 AX200/AX201 (mvm_*.rs): the data owner still
+  ends the link on an HT-operation change (its exact-HT-operation profile,
+  qualified PHY/binding/ADD_STA DISABLE_TX path are not yet ported). 6 GHz,
+  MLO (and its per-link CSA/EMLSR exit and silent deactivation) and
+  P2P-client owners keep "reassociation required". Linux uses a second
+  PHY context (REASSIGN_VIF) when one is free; NARF keeps PHY 0
+  (SWAP_CONTEXTS order). A switch never widens past the associated width,
+  a 160 MHz association moving to another 160 block drops to 80, the EHT
+  Bandwidth Indication element and an EHT Operation Information that names
+  the old channel are not re-derived (the next beacon then fails the PHY
+  confirmation as before), and broadcast CSA action frames are not
+  consumed. AP-side `channel_switch`/`max_csa_counters`, CSA countdown in
+  beacon templates and BSS color change are not implemented. The
+  iwlwifi.ko KABI has no channel-switch event (the receive path is shared,
+  events are not delivered).
+
 ### 3.100 BIOS platform tables: ACPI/UEFI acquisition and commands
 
 Linux `fw/regulatory.c`, `fw/acpi.c`, `fw/uefi.c`, `mvm/fw.c` and

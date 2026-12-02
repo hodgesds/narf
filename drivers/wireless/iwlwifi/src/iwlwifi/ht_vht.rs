@@ -286,6 +286,37 @@ impl Negotiated {
         )
     }
 
+    /// The PHY after a channel switch to `target` (csa.rs): the AP's last
+    /// operation elements re-encoded for the target channel and parsed as
+    /// its beacon there would be, never wider than `target` (mac80211 uses
+    /// the CSA chandef until the new channel's beacon). A contiguous 160
+    /// keeps its retained VHT owner only on the same 160 MHz block.
+    pub(super) fn switched(
+        &self,
+        mut local: Local,
+        ies: &[u8],
+        target: super::csa::Chandef,
+        wmm: bool,
+    ) -> Result<Self, &'static str> {
+        local.ht &= self.mode >= 1;
+        local.vht &= self.mode >= 2;
+        let ies = super::csa::retarget_operation(ies, target);
+        let wide = self
+            .wide
+            .clone()
+            .filter(|wide| target.width == 3 && wide.center == target.center);
+        Self::parse_inner(
+            local,
+            &ies,
+            target.primary,
+            wmm,
+            |width, center| {
+                width <= target.width && (width < target.width || center == target.center)
+            },
+            wide,
+        )
+    }
+
     pub fn parse(
         local: Local,
         ies: &[u8],

@@ -147,6 +147,23 @@ impl Connection {
         }
     }
 
+    /// mvm `ps_disabled` across a channel switch (csa.rs) and, when the
+    /// switch reassigned the channel context, the MAC power resend of
+    /// `iwl_mvm_power_update_mac` plus the RLC the PHY ADD needs again
+    /// (`iwl_mvm_phy_ctxt_apply` -> `iwl_mvm_phy_send_rlc`). mld keeps PS.
+    pub(super) fn power_save_channel_switch(&mut self, disabled: Option<bool>, reassigned: bool) {
+        let Some(ps) = self.ps.as_mut().filter(|ps| ps.op == ps::OpMode::Mvm) else {
+            return;
+        };
+        if let Some(disabled) = disabled {
+            ps.station.set_vif_ps_disabled(disabled);
+        }
+        if reassigned {
+            ps.station.resend_mac();
+            ps.rlc = 0;
+        }
+    }
+
     /// The next `NL80211_CMD_NOTIFY_CQM` RSSI event `(high, level)`.
     /// The AP station moved to/from `IEEE80211_STA_AUTHORIZED` after
     /// association (external-supplicant SET_STATION, connection_external.rs).
