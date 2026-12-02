@@ -46,6 +46,9 @@ mod scheduled_tests;
 #[cfg(feature = "kernel-test")]
 #[path = "six_ghz_native_tests.rs"]
 mod six_ghz_tests;
+#[cfg(feature = "kernel-test")]
+#[path = "mld_wowlan_tests.rs"]
+mod wowlan_tests;
 
 type R<T = ()> = Result<T, &'static str>;
 const OWN: [u8; 6] = [2, 0x71, 2, 3, 4, 5];
@@ -898,6 +901,8 @@ impl Wire {
             )?,
             // connection_ps.rs: clear + periodic statistics at association.
             (2, 0xf) => require(body.len() == 12, "Sc station statistics request")?,
+            // WoWLAN D3 commands (mld_wowlan_tests.rs) answer empty.
+            (1, 0xd3 | 0xd4 | 0xe0 | 0xe1 | 0xe2 | 0xe4) => {}
             _ => return Err("unexpected command in Sc composition"),
         }
         if (group, cmd) == (5, 0x0d) && self.fault == Fault::HoldRfh {
@@ -2019,6 +2024,7 @@ impl Guard {
             scan_caps: super::super::scan_features::Caps::default(),
             rts_threshold: core::sync::atomic::AtomicU32::new(u32::MAX),
             statistics: alloc::boxed::Box::new(super::super::station_stats::Published::new()),
+            wowlan: super::wowlan::Host::boxed(None),
             rx: IrqSafeSpinLock::new(Some(rx_consumer)),
             tx,
         });

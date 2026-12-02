@@ -65,6 +65,8 @@ pub struct Connection {
     data_queues: [Option<u16>; 4],
     qos: Option<super::qos::Parameters>,
     sequence: u16,
+    /// The host's last TID 0 data sequence number (connection_wowlan.rs).
+    wowlan_tid0: Option<u16>,
     security: Option<security::Session>,
     replay: frame_api::Replay,
     extra_rx: Vec<QueueRx>,
@@ -262,6 +264,7 @@ impl Connection {
             data_queues: [None, Some(17), None, None],
             qos: None,
             sequence: 0,
+            wowlan_tid0: None,
             security: None,
             replay: frame_api::Replay::default(),
             extra_rx: Vec::new(),
@@ -923,6 +926,7 @@ impl Connection {
             data_queues,
             qos,
             sequence: 0,
+            wowlan_tid0: None,
             // Set once the PMK is known (after SAE for WPA3).
             security: None,
             replay: frame_api::Replay::default(),
@@ -1968,6 +1972,7 @@ impl Connection {
             }
             result => result?,
         }
+        self.note_tid0(queue);
         self.sequence = self.sequence.wrapping_add(1);
         self.low_latency_tx(&frame);
         self.stats_tx(&frame);
@@ -2080,6 +2085,7 @@ impl Connection {
     ) -> Result<(), &'static str> {
         self.service_power(hw).await?;
         let (queue, mut frame, header) = self.ethernet_frame(ethernet, protected, None)?;
+        self.note_tid0(queue);
         self.sequence = self.sequence.wrapping_add(1);
         let assist = self.protect_tx(&mut frame, header);
         hw.transmit_assisted(queue, &frame, header, None, assist)
@@ -2160,6 +2166,7 @@ impl Connection {
         self.amsdu_feedback(packet);
         self.power_save_notification(packet);
         if packet.header.group_id != 0 {
+            self.wowlan_rsc_notification(packet);
             self.channel_switch_notification(packet)?;
             if self.mld.is_some() {
                 self.mlo_notification(packet)?;
@@ -4482,6 +4489,8 @@ mod station_statistics;
 pub(super) mod tx_amsdu;
 #[path = "connection_mlme.rs"]
 pub(super) mod userspace;
+#[path = "connection_wowlan.rs"]
+pub(in crate::iwlwifi) mod wowlan;
 
 /// Boot-time monotonic milliseconds for EMLSR timing.
 fn now_ms() -> u64 {

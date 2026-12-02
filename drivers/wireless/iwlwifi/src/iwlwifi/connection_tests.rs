@@ -22,6 +22,7 @@ fn connection() -> Connection {
         data_queues: [None; 4],
         qos: None,
         sequence: 0,
+        wowlan_tid0: None,
         security: Some(security::Session::new(
             security::Akm::Wpa2Psk,
             [0; 32],

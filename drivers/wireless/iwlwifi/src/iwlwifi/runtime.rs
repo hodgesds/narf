@@ -1431,7 +1431,9 @@ impl Hardware {
             packet.receive_epoch = capture;
             if packet.receive_queue != 0
                 && !(packet.header.group_id == 0 && matches!(packet.header.cmd, 0xc1..=0xc3)
-                    || packet.header.group_id == 5 && packet.header.cmd == 0xff)
+                    || packet.header.group_id == 5 && packet.header.cmd == 0xff
+                    // RSC_NOTIF reports each queue's own counters after D3.
+                    || packet.header.group_id == 5 && packet.header.cmd == 0xf1)
             {
                 // Command/control ownership belongs to fallback0. A payload
                 // copied from another physical ring cannot complete its DMA.

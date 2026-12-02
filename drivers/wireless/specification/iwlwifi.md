@@ -7060,6 +7060,90 @@ Gen2 copy's RADA bit (assumed set), iwlwifi.ko. Tests (unexecuted):
 `smoke_gen2_sta_key_tkip_wep_layout_matches_linux`, narf-wireless
 `smoke_shared_join_external_wep_and_wpa`.
 
+### 3.125 Gen3 WoWLAN: AX210 API89 (mvm) and Bz/Sc (mld) (B26)
+
+**Linux source.** `mvm/d3.c` (shared with AX200, §3.80) for AX210/AX211/AX411
+API89: `__iwl_mvm_suspend`, `iwl_mvm_wowlan_config`,
+`iwl_mvm_wowlan_config_key_params`, `iwl_mvm_parse_wowlan_info_notif_v3`,
+`iwl_mvm_resume_firmware` (no D0I3_END above 22000),
+`iwl_mvm_query_wakeup_reasons`, `iwl_mvm_setup_connection_keep`,
+`iwl_mvm_gtk_rekey`; `mld/d3.c` for Bz/BE200 and Sc/BE211:
+`iwl_mld_wowlan_suspend/config`, `iwl_mld_set_wowlan_config_cmd`,
+`iwl_mld_suspend_send_security_cmds`, `iwl_mld_send_proto_offload` (BTM
+always), `iwl_mld_handle_wowlan_info_notif` (v5 converted, v6),
+`iwl_mld_handle_rsc_notif`/`iwl_mld_process_rsc_notification`,
+`iwl_mld_wowlan_resume`, `iwl_mld_process_wowlan_status`,
+`iwl_mld_add_all_rekeys`; `mld/mac80211.c::iwl_mld_suspend/resume`,
+`iwl_mld_set_wakeup`. Code: `mld_d3.rs` (wire), `connection_wowlan.rs`
+(conversation), `mld_wowlan_device.rs` (interface glue), §3.124 transport;
+reuses the `mvm_d3.rs` helpers.
+
+**Admission and advertisement.** `mld_d3::Api::admit` runs at registration on
+an AX210+ D3 transport, with the op-mode Linux uses (`is_mvm89`: mvm, else
+mld). Both require capability 17, WOWLAN_PATTERNS 3 with API 53,
+WOWLAN_TSC_RSC_PARAM 5, PROT_OFFLOAD_CONFIG 4 with NEW_NSOFFL_LARGE,
+D3_CONFIG 4, WAKE_PKT 1 and D3_END 1 notifications. mvm requires
+WOWLAN_CONFIGURATION 6 and WOWLAN_INFO 3 (ty/so/ma -89); mld requires
+WOWLAN_CONFIGURATION 7, WOWLAN_INFO 5 (bz c103) or 6 (sc c107) and admits
+RSC_NOTIF (DATA_PATH_GROUP 0xf1) version 1. Anything else leaves WoWLAN
+unadvertised. With KEK/KCK v4 the interface advertises GTK rekey offload and
+`EXT_KEK_KCK`. `wowlan_support` is the §3.80 surface (disconnect, magic
+packet, 20 patterns of 16..128 octets, GTK rekey + failure) without
+net-detect; SET_WOWLAN re-validates (net-detect refused) and a change of
+enablement calls `device_set_wakeup_enable` (§3.123).
+
+**Suspend.** `Device::system_suspend` with a configuration and an authorized
+single-link station (no MLD links, no P2P client, at most two GTKs, no
+scheduled scan) drains TX, then sends (mvm) RSC/TSC v5, KEK/KCK v4,
+WOWLAN_CONFIGURATION v6 with the host QoS sequence for every TID, or (mld)
+WOWLAN_CONFIGURATION v7 first, RSC/TSC, KEK/KCK; then patterns, protocol
+offload (ARP/NS as §3.121; mld always sets BTM) and D3_CONFIG (mvm: 10 s
+minimum sleep; mld: zeroed). PTK floors are the maximum over all RX queues,
+the non-QoS slot folded into TID 0. The transport enters D3; the pump stops
+touching it, the carrier and BSSID stay. Otherwise the ordinary suspend runs
+(Linux returns 1); a failure aborts the suspend and repairs the transport.
+
+**Resume.** The transport resumes with the doorbell (no D0I3_END), then
+WOWLAN_INFO, the wake packet when a packet reason is set, and D3_END within
+333 ms. Counters: mvm raises every RX queue's PTK/GTK floors from
+`gtk[0].sc`; mld takes each RSC_NOTIF on the queue it arrived on (also
+handled whenever one arrives later); floors only rise. The TID 0 sequence
+continues after firmware's last-used value (v5+: `qos_seq` of
+`tid_offloaded_tx`, which must be 0) and the TID 0 queue advances by the
+frames firmware sent (`iwl_trans_set_q_ptrs`, relative; mvm counts from the
+handed sequence, mld from the host's last TID 0 frame, tracked per frame
+because v7 carries no sequence). The connection is kept unless D3_END
+requires a reset, a missed-beacon/deauth/ucode-error reason (mld: also GTK
+rekey failure) is set, the station id differs, a counter or move is not
+representable, or a rekey cannot be adopted. Firmware rekeys are adopted
+without key commands (firmware holds them; `iwl_mvm_mac_set_key` returns in
+D3): the cipher/length of the key at that index, identical material skipped,
+the key history refusing reused material, GTK floors from firmware's counters
+(mvm required; mld from queue 0's RSC_NOTIF, else zero as Linux), the IGTK
+into host BIP at its IPN (v6 OLD_KEY only raises the IPN), under a closed
+and reopened receive epoch; the supplicant replay counter rises and
+`notify_gtk_rekey` reports it. A kept station restarts its beacon monitor;
+anything else runs the full restart and reports the disconnection.
+
+**Not covered.** Net-detect on Gen3, MLO WoWLAN (EMLSR block, MLO GTKs:
+an MLD association takes the ordinary suspend, reported MLO keys fail
+closed), BIGTK (beacon protection is not supported; a reported BIGTK rekey
+restarts), mld fast resume without WoWLAN (`iwl_mld_no_wowlan_suspend`),
+the D3 power/beacon-filter updates (as §3.80), RF-kill/EAP/4-way triggers,
+`device_can_wakeup` gating (§3.123), iwlwifi.ko (no D3: B29). The mld TID 0
+continuation assumes firmware continues the sequence of the host's last TID 0
+frame; a value outside the TX ring restarts. Reset-required D3_END restarts
+(Linux keeps unified d0i3-first images without restart). Tests (unexecuted):
+`smoke_mld_d3_admits_exact_api89_bz_and_sc_versions`,
+`smoke_mld_d3_configuration_v7_layout`, `smoke_mld_d3_info_v3_v5_v6_layouts`,
+`smoke_mld_d3_rsc_notification_layout` (`drivers/wireless/iwlwifi/d3`);
+`smoke_gen3_wowlan_api89_magic_wake_keeps_association_and_counters`,
+`smoke_gen3_wowlan_bz_mld_order_rsc_notif_and_keep`,
+`smoke_gen3_wowlan_disconnect_wake_restarts`,
+`smoke_gen3_wowlan_idle_station_takes_the_ordinary_suspend`
+(`drivers/wireless/iwlwifi/gen3/wowlan`).
+
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`

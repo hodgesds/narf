@@ -73,8 +73,10 @@ impl Hardware {
             return Err("D3 suspend without a live transport");
         }
         let value = self.mmio.read(super::super::regs::CSR_HW_IF_CONFIG_REG);
-        self.mmio
-            .write(super::super::regs::CSR_HW_IF_CONFIG_REG, value | D3_PERSISTENCE);
+        self.mmio.write(
+            super::super::regs::CSR_HW_IF_CONFIG_REG,
+            value | D3_PERSISTENCE,
+        );
         // Linux returns the handshake error before completing suspend; the
         // caller fails the owner and restarts.
         if let Err(error) = self.d3_handshake(true).await {
@@ -131,14 +133,16 @@ impl Hardware {
             GP_CNTRL_MAC_ACCESS_REQ
         };
         let value = self.mmio.read(super::super::regs::CSR_GP_CNTRL);
-        self.mmio.write(super::super::regs::CSR_GP_CNTRL, value | access);
+        self.mmio
+            .write(super::super::regs::CSR_GP_CNTRL, value | access);
         let (request, ready) = if bz {
             (GP_BZ_MAC_ACCESS_REQ | GP_BZ_MAC_INIT, GP_BZ_MAC_STATUS)
         } else {
             (GP_INIT_DONE, GP_MAC_CLOCK_READY)
         };
         let value = self.mmio.read(super::super::regs::CSR_GP_CNTRL);
-        self.mmio.write(super::super::regs::CSR_GP_CNTRL, value | request);
+        self.mmio
+            .write(super::super::regs::CSR_GP_CNTRL, value | request);
         if let Err(error) = self
             .poll_register(super::super::regs::CSR_GP_CNTRL, ready, ready, 25)
             .await
@@ -149,7 +153,11 @@ impl Hardware {
         if gen3 {
             // iwl_pcie_conf_msix_hw: the device stays enabled, so the UMAC
             // MSI-X selector is rewritten before the cause tables.
-            super::super::transport::prph_write_ax210(&mut self.mmio, UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
+            super::super::transport::prph_write_ax210(
+                &mut self.mmio,
+                UREG_CHICK,
+                UREG_CHICK_MSIX_ENABLE,
+            );
         }
         let queues = self.receive_queue_count();
         if let Some(interrupts) = &mut self.interrupts {
@@ -167,10 +175,14 @@ impl Hardware {
         }
         if !gen3 {
             let value = self.mmio.read(super::super::regs::CSR_GP_CNTRL);
-            self.mmio
-                .write(super::super::regs::CSR_GP_CNTRL, value & !GP_CNTRL_MAC_ACCESS_REQ);
+            self.mmio.write(
+                super::super::regs::CSR_GP_CNTRL,
+                value & !GP_CNTRL_MAC_ACCESS_REQ,
+            );
         }
-        if self.mmio.read(super::super::regs::CSR_RESET) & super::super::regs::csr_reset::NEVO_RESET != 0 {
+        if self.mmio.read(super::super::regs::CSR_RESET) & super::super::regs::csr_reset::NEVO_RESET
+            != 0
+        {
             self.fail();
             return Err("device was reset during suspend");
         }

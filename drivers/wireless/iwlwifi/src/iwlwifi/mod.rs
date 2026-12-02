@@ -126,6 +126,7 @@ pub mod mac_ctx;
 /// CSME link sharing glue (Linux mvm's `iwl_mvm_mei_*`).
 #[cfg(feature = "builtin")]
 mod mei;
+mod mld_d3;
 #[cfg(feature = "builtin")]
 mod mld_platform;
 mod mld_policy;

@@ -265,7 +265,9 @@ impl Wake {
             return Err("MVM WoWLAN trigger not advertised");
         }
         if let Some(detect) = &config.net_detect {
-            if detect.matches.len() > usize::from(api.nd_profiles)
+            // No net-detect owner (Gen3): `WIPHY_WOWLAN_NET_DETECT` unset.
+            if api.nd_profiles == 0
+                || detect.matches.len() > usize::from(api.nd_profiles)
                 || detect.plans.is_empty()
                 || detect.plans.len() > 2
             {
@@ -624,6 +626,13 @@ pub(super) struct WakeStatus {
     pub gtks: Vec<ReportedGtk>,
     /// `iwl_mvm_convert_igtk` of `igtk[0]`.
     pub igtk: Option<ReportedIgtk>,
+    /// WOWLAN_INFO v5+: the TID firmware transmitted on (`qos_seq[tid]`
+    /// is then the only valid counter); 0 for older versions.
+    pub tid_offloaded_tx: u8,
+    /// A BIGTK with key material was reported (v3+).
+    pub new_bigtk: bool,
+    /// `num_mlo_link_keys` (v5+).
+    pub mlo_keys: u8,
 }
 
 /// The IGTK firmware reports (`struct iwl_multicast_key_data`): key index

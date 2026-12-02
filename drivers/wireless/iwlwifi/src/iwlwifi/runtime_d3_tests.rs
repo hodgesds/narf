@@ -48,10 +48,19 @@ fn smoke_iwl_d3_ax210_doorbell_suspend_and_resume() -> TestResult {
         answer(&hardware, &mut firmware, SLEEP_STATUS_SUSPEND);
         narf_scheduler::block_on_spin(hardware.d3_suspend())?;
         let suspended = hardware.in_d3
-            && hardware.mmio.read(super::super::super::regs::CSR_HW_IF_CONFIG_REG) & D3_PERSISTENCE != 0
-            && hardware.mmio.read(super::super::super::regs::HBUS_TARG_PRPH_WADDR)
+            && hardware
+                .mmio
+                .read(super::super::super::regs::CSR_HW_IF_CONFIG_REG)
+                & D3_PERSISTENCE
+                != 0
+            && hardware
+                .mmio
+                .read(super::super::super::regs::HBUS_TARG_PRPH_WADDR)
                 == (UREG_DOORBELL_TO_ISR6 & 0xff_ffff) | (3 << 24)
-            && hardware.mmio.read(super::super::super::regs::HBUS_TARG_PRPH_WDAT) == DOORBELL_SUSPEND
+            && hardware
+                .mmio
+                .read(super::super::super::regs::HBUS_TARG_PRPH_WDAT)
+                == DOORBELL_SUSPEND
             && hardware.mmio.read(GP) & (GP_CNTRL_MAC_ACCESS_REQ | GP_INIT_DONE) == 0
             && hardware.mmio.read(super::super::super::regs::CSR_INT_MASK) == 0;
         if !suspended {
@@ -93,7 +102,11 @@ fn smoke_iwl_d3_bz_sleep_control_suspend_and_resume() -> TestResult {
         narf_scheduler::block_on_spin(hardware.d3_suspend())?;
         let suspended = hardware.mmio.read(CSR_IPC_SLEEP_CONTROL) == IPC_SLEEP_CONTROL_SUSPEND
             && hardware.mmio.read(GP) & (GP_BZ_MAC_ACCESS_REQ | GP_BZ_MAC_INIT) == 0
-            && hardware.mmio.read(super::super::super::regs::CSR_HW_IF_CONFIG_REG) & D3_PERSISTENCE != 0;
+            && hardware
+                .mmio
+                .read(super::super::super::regs::CSR_HW_IF_CONFIG_REG)
+                & D3_PERSISTENCE
+                != 0;
         if !suspended {
             release(hardware);
             return Err("Bz D3 suspend did not write IPC sleep control and drop MAC access");

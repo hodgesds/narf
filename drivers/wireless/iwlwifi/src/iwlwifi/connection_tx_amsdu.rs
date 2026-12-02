@@ -120,6 +120,7 @@ impl Connection {
             Err(super::super::six_ghz_station::UPDATE_REQUIRED) => return Ok(Batch::Busy),
             result => result?,
         }
+        self.note_tid0(queue);
         self.sequence = self.sequence.wrapping_add(1);
         self.low_latency_tx(&frame);
         self.stats_tx(&frame);

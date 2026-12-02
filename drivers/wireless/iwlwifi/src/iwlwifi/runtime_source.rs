@@ -91,6 +91,11 @@ impl Fence {
             client_request: None,
         }
     }
+    /// `device_set_wakeup_enable(trans->dev, ..)` on the publication's PCI
+    /// function (`iwl_mvm_set_wakeup`, `iwl_mld_set_wakeup`).
+    pub(in crate::iwlwifi) fn set_wakeup(&self, enabled: bool) {
+        self.pci.set_wakeup(enabled);
+    }
     pub(in crate::iwlwifi) fn invoke<T>(
         &self,
         operation: impl FnOnce() -> Result<T, &'static str>,

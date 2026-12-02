@@ -104,6 +104,7 @@ impl Fixture {
             scan_caps: super::super::scan_features::Caps::default(),
             rts_threshold: core::sync::atomic::AtomicU32::new(u32::MAX),
             statistics: alloc::boxed::Box::new(super::super::station_stats::Published::new()),
+            wowlan: super::wowlan::Host::boxed(None),
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         });

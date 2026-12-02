@@ -87,6 +87,8 @@ pub struct Device {
     rts_threshold: core::sync::atomic::AtomicU32,
     /// GET_STATION / GET_SURVEY records (station_stats.rs).
     statistics: Box<super::station_stats::Published>,
+    /// WoWLAN registration and D3 state (mld_wowlan_device.rs).
+    wowlan: Box<wowlan::Host>,
     rx: IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>>,
     tx: [IrqSafeSpinLock<Option<Producer<Frame, TX_RING_N>>>; 4],
 }
@@ -321,6 +323,7 @@ impl Device {
         let scan_caps =
             super::scan_features::Caps::new(&hardware, &nvm.phy, !nvm.six_channels.is_empty());
         let monitor_capable = Self::monitor_capable(&hardware);
+        let wowlan = wowlan::Host::boxed(Self::wowlan_admit(&hardware, parsed));
         let go_capable = ap_capable
             && matches!(
                 hardware.version(3, 0xfc).map(|version| version.1),
@@ -393,6 +396,7 @@ impl Device {
             scan_caps,
             rts_threshold: core::sync::atomic::AtomicU32::new(u32::MAX),
             statistics: Box::new(super::station_stats::Published::new()),
+            wowlan,
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         }))
@@ -568,6 +572,10 @@ impl Device {
             return Ok(());
         }
         self.p2p.stop_retained().await?;
+        // WoWLAN: an associated station enters D3 (mld_wowlan_device.rs).
+        if self.wowlan_system_suspend().await? {
+            return Ok(());
+        }
         if matches!(self.current_iftype(), 3 | 9) {
             let mut state = self.state.lock().await;
             self.stop_locked(&mut state).await;
@@ -612,6 +620,10 @@ impl Device {
     /// station starts unassociated.
     pub(super) async fn system_resume(&self) -> Result<(), WirelessError> {
         if !self.suspended.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if self.wowlan_system_resume().await {
+            self.suspended.store(false, Ordering::Release);
             return Ok(());
         }
         let mut state = self.state.lock().await;
@@ -994,7 +1006,8 @@ impl Device {
         let mut outcome = StepOutcome::default();
         let mut output = Vec::new();
         let epoch = self.generation.load(Ordering::Acquire);
-        if !self.current_owner() {
+        // Firmware owns the device in WoWLAN D3.
+        if !self.current_owner() || self.wowlan.in_d3() {
             return outcome;
         }
         let mut fallback = Context::from_waker(Waker::noop());
@@ -1428,12 +1441,13 @@ impl Device {
             // until the next unrelated radio interrupt or fallback timer.
             let frames = poll_fn(|cx| {
                 let frames = self.step(Some(cx));
-                let pending = self.state.try_lock().is_some_and(|state| {
-                    !state.hardware.is_failed()
-                        && (state.hardware.has_pending_rx()
-                            || !state.hardware.notifications.is_empty()
-                            || state.tx_progress)
-                });
+                let pending = !self.wowlan.in_d3()
+                    && self.state.try_lock().is_some_and(|state| {
+                        !state.hardware.is_failed()
+                            && (state.hardware.has_pending_rx()
+                                || !state.hardware.notifications.is_empty()
+                                || state.tx_progress)
+                    });
                 if !frames.is_empty() || pending || Pin::new(&mut activity).poll(cx).is_ready() {
                     Poll::Ready(frames)
                 } else {
@@ -2863,6 +2877,24 @@ impl WirelessNetIface for Device {
         self.close_locked(&mut state).await
     }
 
+    fn wowlan_support(&self) -> Option<narf_wireless::WowlanSupport> {
+        self.wowlan_support_gen3()
+    }
+    fn supports_gtk_rekey_offload(&self) -> bool {
+        self.rekey_offload_gen3()
+    }
+    fn supports_ext_kek_kck(&self) -> bool {
+        self.rekey_offload_gen3()
+    }
+    fn set_gtk_rekey_material(&self, data: narf_wireless::GtkRekeyMaterial) -> Result<(), i32> {
+        self.set_rekey_data_gen3(data)
+    }
+    fn set_wowlan(&self, config: Option<narf_wireless::WowlanConfig>) -> Result<(), i32> {
+        self.set_wowlan_gen3(config)
+    }
+    fn wowlan_config(&self) -> Option<narf_wireless::WowlanConfig> {
+        self.wowlan_config_gen3()
+    }
     fn connected_bssid(&self) -> Option<[u8; 6]> {
         self.link_up().then(|| self.cached_bssid()).flatten()
     }
@@ -3191,6 +3223,8 @@ pub(in crate::iwlwifi) mod p2p;
 mod scheduled;
 #[path = "device_mlme.rs"]
 mod userspace_mlme;
+#[path = "mld_wowlan_device.rs"]
+mod wowlan;
 
 #[path = "client_device.rs"]
 mod client_control;
