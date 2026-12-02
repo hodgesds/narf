@@ -1476,6 +1476,27 @@ On the native async AP path START_AP carries an enabled FTM responder in
 reaches `set_ap_ftm_responder_async(authority, FtmResponderConfig)` after
 any beacon update of the same request (mac80211 BSS_CHANGED_FTM_RESPONDER).
 
+**cfg80211-owned management registrations (`nl80211/mgmt_rx.rs`).** A
+driver whose `mgmt_rx_stypes()` is nonzero (`wiphy->mgmt_stypes[iftype].rx`
+for the current type) lets nl80211 keep `wdev->mgmt_registrations`:
+REGISTER_FRAME by IFINDEX or WDEV needs no administrative UP and follows
+`cfg80211_mlme_register_mgmt` (FRAME_TYPE defaults to Action; a non-mgmt or
+unadvertised subtype, or a station Authentication registration with a match
+shorter than the 2-octet algorithm, is -EINVAL; an overlapping prefix of the
+same type -EALREADY; RECEIVE_MULTICAST -EOPNOTSUPP). Registrations end with
+their socket (NETLINK_URELEASE), an interface type change (SET_INTERFACE) or
+NETDEV_UNREGISTER. The driver hands each received management frame its own
+handlers declined to `nl80211::rx_mgmt(name, &RxMgmt)`: the newest matching
+registration of the current type gets NL80211_CMD_FRAME unicast to its port
+(`nl80211_send_mgmt`: WIPHY, IFINDEX, WDEV, WIPHY_FREQ, WIPHY_FREQ_OFFSET,
+RX_SIGNAL_DBM, FRAME, MLO_LINK_ID, RX_/TX_HW_TIMESTAMP), and the call returns
+whether a socket took it. GET_WIPHY lists REGISTER_FRAME for such a driver.
+FRAME on a station IFINDEX runs `cfg80211_mlme_mgmt_tx`'s station checks
+before the native path (a non-Public Action frame only to the connected AP,
+-ENOTCONN otherwise; the own source address; no +HTC). FRAME_WAIT_CANCEL
+(67) reaches `mgmt_tx_cancel_wait(cookie)` on an up interface when
+`supports_mgmt_tx_cancel_wait()`, which also lists it in GET_WIPHY.
+
 ### 3.1.1 Physical wiphys and virtual interfaces
 
 `WirelessNetIface::wiphy_id() -> u64` identifies the physical radio, not a
@@ -1803,7 +1824,7 @@ network namespace. The socket layer supplies both verdicts in
 | GET_WIPHY, GET_INTERFACE, GET_SCAN, GET_STATION, GET_PROTOCOL_FEATURES, GET_REG, GET_POWER_SAVE | none | none |
 | TRIGGER_SCAN, CONNECT, DISCONNECT, SET_INTERFACE | `GENL_UNS_ADMIN_PERM` | `net_admin` or delegated handle |
 | SET_KEY, NEW_KEY, DEL_KEY, SET_PMKSA, DEL_PMKSA, FLUSH_PMKSA, CONTROL_PORT_FRAME, SET_POWER_SAVE, SET_REKEY_OFFLOAD | `GENL_UNS_ADMIN_PERM` | `net_admin` or delegated handle |
-| AUTHENTICATE, ASSOCIATE, DEAUTHENTICATE, DISASSOCIATE, REGISTER_FRAME, FRAME | `GENL_UNS_ADMIN_PERM` | `net_admin` or delegated handle |
+| AUTHENTICATE, ASSOCIATE, DEAUTHENTICATE, DISASSOCIATE, REGISTER_FRAME, FRAME, FRAME_WAIT_CANCEL | `GENL_UNS_ADMIN_PERM` | `net_admin` or delegated handle |
 | SET_BEACON, START_AP, STOP_AP, NEW/SET/DEL_STATION | `GENL_UNS_ADMIN_PERM` | `net_admin` or delegated handle |
 | EXTERNAL_AUTH | `GENL_ADMIN_PERM` | `init_net_admin` or delegated handle |
 

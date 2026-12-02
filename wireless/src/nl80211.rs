@@ -7,6 +7,7 @@ pub(crate) use control::{module_scheduled_results, scheduled_results};
 #[cfg(any(test, feature = "kernel-test"))]
 pub use control::connect_for_test;
 pub use control::ibss::{notify_ibss_joined, notify_station};
+pub use control::mgmt_rx::{rx_mgmt, RxMgmt};
 pub use control::notify_assoc_comeback;
 pub use control::pmsr::{
     complete as pmsr_complete, report as pmsr_report, wdev_down as pmsr_wdev_down,
@@ -1413,6 +1414,7 @@ fn wiphy_attrs(
         if legacy
             || iface.async_radio_management_rx_control()
             || p2p_netdev && iface.async_p2p_netdev_management_rx_control()
+            || iface.mgmt_rx_stypes() != 0
         {
             command_list.push(58); // REGISTER_FRAME.
         }
@@ -1421,6 +1423,9 @@ fn wiphy_attrs(
             || p2p_netdev && iface.async_p2p_netdev_management_tx_control()
         {
             command_list.push(59); // FRAME.
+        }
+        if iface.supports_mgmt_tx_cancel_wait() {
+            command_list.push(67); // FRAME_WAIT_CANCEL.
         }
     }
     if iface.is_some_and(|iface| iface.max_remain_on_channel_duration_ms() != 0) {
@@ -1959,6 +1964,7 @@ pub(crate) const OPERATIONS: &[GenlOperation] = &[
     op(40, DO, UNS),    // DISASSOCIATE
     op(58, DO, UNS),    // REGISTER_FRAME
     op(59, DO, UNS),    // FRAME
+    op(67, DO, UNS),    // FRAME_WAIT_CANCEL
     op(127, DO, ADMIN), // EXTERNAL_AUTH
     // Access-Point mode commands.
     op(14, DO, UNS),  // SET_BEACON
@@ -2043,6 +2049,11 @@ pub fn register() -> bool {
         narf_net::netlink_generic::register_release_notifier(control::pmsr::release);
         let _ =
             narf_net::netdev_notifier::register_netdevice_notifier(&control::pmsr::NETDEV_NOTIFIER);
+        // cfg80211_mlme_unregister_socket / _cfg80211_unregister_wdev's purge.
+        narf_net::netlink_generic::register_release_notifier(control::mgmt_rx::release);
+        let _ = narf_net::netdev_notifier::register_netdevice_notifier(
+            &control::mgmt_rx::NETDEV_NOTIFIER,
+        );
     }
     registered
 }

@@ -36,6 +36,9 @@ mod virtual_async;
 #[path = "mlo.rs"]
 mod mlo;
 
+#[path = "mgmt_rx.rs"]
+pub(super) mod mgmt_rx;
+
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "control_tests.rs"]
 mod tests;
@@ -101,6 +104,8 @@ const ATTR_TIMEOUT: u16 = 272;
 const REGISTER_FRAME: u8 = 58;
 const FRAME: u8 = 59;
 const FRAME_TX_STATUS: u8 = 60;
+/// `NL80211_CMD_FRAME_WAIT_CANCEL` (mgmt_rx.rs).
+const FRAME_WAIT_CANCEL: u8 = 67;
 const EXTERNAL_AUTH: u8 = 127;
 const REMAIN_ON_CHANNEL: u8 = 55;
 const CANCEL_REMAIN_ON_CHANNEL: u8 = 56;
@@ -1482,6 +1487,9 @@ fn route(
     }
     if matches!(command, REMAIN_ON_CHANNEL | CANCEL_REMAIN_ON_CHANNEL) {
         return roc_handle(command, bytes, context, deferred);
+    }
+    if command == FRAME_WAIT_CANCEL && !dump {
+        return mgmt_rx::cancel_wait(bytes, context);
     }
     if matches!(
         command,
@@ -3031,6 +3039,8 @@ fn interface_handle(
             }
             if new != current {
                 iface.set_iftype(new).map_err(mlme_errno)?;
+                // cfg80211_change_iface -> cfg80211_mlme_purge_registrations.
+                mgmt_rx::purge(iface.name());
             }
             if groups.is_some() || follow.is_some() {
                 iface
@@ -3621,6 +3631,10 @@ fn mlme_handle(
         })
         .ok_or(ENODEV)?;
     let admin = authority(&context, iface.as_ref())?;
+    // cfg80211-owned registrations (mgmt_rx.rs): NEED_WDEV, not UP.
+    if command == REGISTER_FRAME && mgmt_rx::supported(iface.as_ref()) {
+        return mgmt_rx::register(iface.as_ref(), index, &attrs, &context);
+    }
     if command == FRAME && p2p_async::netdev_management_supported(iface.as_ref(), true) {
         return p2p_async::frame(bytes, context, deferred);
     }

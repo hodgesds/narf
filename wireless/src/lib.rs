@@ -944,6 +944,30 @@ pub trait WirelessNetIface: Interface {
     async fn mgmt_tx(&self, _cookie: u64, _req: MgmtTxRequest) -> Result<bool, WirelessError> {
         Err(WirelessError::NotSupported)
     }
+
+    /// cfg80211's `wiphy->mgmt_stypes[iftype].rx` (bit `stype >> 4`) for the
+    /// current interface type, when nl80211 owns this interface's
+    /// REGISTER_FRAME registrations (`cfg80211_mlme_register_mgmt`): the
+    /// driver then hands every received management frame its own handlers
+    /// declined to [`nl80211::rx_mgmt`] (`cfg80211_rx_mgmt_ext`), which
+    /// unicasts it to the registering socket. Zero keeps the driver's own
+    /// registration route.
+    fn mgmt_rx_stypes(&self) -> u16 {
+        0
+    }
+
+    /// `rdev->ops->mgmt_tx_cancel_wait` exists
+    /// (NL80211_CMD_FRAME_WAIT_CANCEL is accepted and advertised).
+    fn supports_mgmt_tx_cancel_wait(&self) -> bool {
+        false
+    }
+
+    /// `rdev_mgmt_tx_cancel_wait`: end the off-channel wait of the FRAME
+    /// sent under `cookie`; an errno (mac80211: -ENOENT for a cookie with
+    /// no remain-on-channel wait).
+    fn mgmt_tx_cancel_wait(&self, _cookie: u64) -> Result<(), i32> {
+        Err(EOPNOTSUPP)
+    }
     /// Native AP userspace-SME counterpart. This uses the same synchronous
     /// control reservation and exact source/interface guard as AP lifecycle
     /// operations; completion must report actual native peer ACK status.

@@ -95,6 +95,10 @@ pub(super) fn register_frame(
     let attrs = attributes(bytes)?;
     reject_unknown(&attrs, &[3, 153, 91, 101])?;
     let (iface, index) = interface(&attrs, context.net_ns_id)?;
+    if let Some(index) = index.filter(|_| super::mgmt_rx::supported(iface.as_ref())) {
+        source_authority(&context, iface.as_ref(), slot)?;
+        return super::mgmt_rx::register(iface.as_ref(), index, &attrs, &context);
+    }
     let supported = match index {
         Some(_) => netdev_management_supported(iface.as_ref(), false),
         None => iface.current_iftype() == 10 && iface.async_p2p_management_rx_control(),
@@ -137,6 +141,9 @@ pub(super) fn frame(
     let sent = attr(&attrs, 51).ok_or(EINVAL)?;
     if !(24..=4096).contains(&sent.len()) || sent[0] & 15 != 0 {
         return Err(EINVAL);
+    }
+    if index.is_some() && iface.current_iftype() == 2 {
+        super::mgmt_rx::station_tx_check(sent, iface.mac(), iface.connected_bssid())?;
     }
     let frequency = u32_attr(&attrs, 38)?;
     if let Some(frequency) = frequency {
