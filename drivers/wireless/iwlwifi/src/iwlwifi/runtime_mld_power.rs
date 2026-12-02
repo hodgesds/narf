@@ -170,6 +170,9 @@ impl Hardware {
     /// Gen2 (AX200/AX201) `mvm/` reads: `iwl_mvm_get_bios_tables` at
     /// op-mode start. Returns the POWER_TABLE flags Linux derives from them
     /// (`DEVICE_POWER_FLAGS_32K_CLK_VALID_MSK` for a valid ECKV clock).
+    // Out of line: the BIOS table set is a ~550-byte local that would sit in
+    // the async boot chain's poll frame (build/frame-budget.txt).
+    #[inline(never)]
     pub(in crate::iwlwifi) fn gen2_bios_acquire(&mut self) -> u16 {
         let profile = super::super::bios::Profile {
             ax210: false,

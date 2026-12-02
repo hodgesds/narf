@@ -93,6 +93,9 @@ impl Platform for Native {
 /// Acquire every BIOS table for `profile` (Linux `iwl_m{ld,vm}_get_bios_tables`
 /// and the later per-command reads). A failed endpoint discovery reports
 /// that fact for each profile table; UEFI-only tables are still read.
+// Out of line: the BIOS table set is a ~550-byte local that would sit in
+// the async boot chain's poll frame (build/frame-budget.txt).
+#[inline(never)]
 pub(super) fn read_for(
     device: BusDevice,
     pci: &Cap<BusDeviceCap, Write>,
