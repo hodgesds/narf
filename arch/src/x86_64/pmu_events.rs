@@ -932,7 +932,9 @@ mod tests {
         let core = |e| constraint_class(ADL, CorePmu::Core, e);
         let atom = |e| constraint_class(ADL, CorePmu::Atom, e);
         let ok = core(0x0300) == gp(0, Some(2))
-            && core(0x0100) == gp(ANY_GP, Some(0))
+            // INST_RETIRED.PREC_DIST is a pseudo-encoding (event 0x00):
+            // intel_pmu_check_event_constraints never extends it to GP.
+            && core(0x0100) == gp(0, Some(0))
             && core(0x0400) == CounterClass::Slots
             && core(0x8000) == CounterClass::Metric(0)
             && core(0x8700) == CounterClass::Metric(7)
