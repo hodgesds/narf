@@ -8109,6 +8109,51 @@ filter, as on Linux mvm); `iwlwifi.ko`. Tests (unexecuted):
 `smoke_iwl_station_frames_tx_frame_and_rate`,
 `smoke_iwl_station_management_rx_collection`.
 
+### 3.186 Region-based firmware error dump (B28, part 3)
+
+**Linux source.** fw/dbg.c (`iwl_fw_error_ini_dump`,
+`iwl_dump_ini_file_gen`, `iwl_dump_ini_trigger`,
+`iwl_dump_ini_dump_regions_prep`, `iwl_dump_ini_mem_prep`,
+`iwl_dump_ini_mem`, `iwl_dump_ini_info`, `iwl_dump_ini_region_ops`,
+`iwl_fw_dbg_ini_collect`, `iwl_fw_dbg_collect_sync`), iwl-dbg-tlv.c
+(`iwl_dbg_tlv_tp_trigger`), fw/error-dump.h, drivers/base/devcoredump.c.
+Code: `fw_ini_dump.rs` (file format, region collectors),
+`runtime_debug_ini.rs` (`debug_sync_time_point`, device reads),
+`fw_coredump.rs` (the file).
+
+**Behaviour.** At `FW_ASSERT` / `FW_HW_ERROR` (after the error logs of
+§3.107) and `HOST_ALIVE_TIMEOUT` (ALIVE not received), each active
+trigger of the time point (§3.185) with occurrences left fires once,
+synchronously: the regions of its mask minus the unsupported ones, in id
+order, with the verbose dump type (a v2+ region needs the `NO_LIMIT`
+policy), PHY-periphery regions only at `FW_ASSERT`, all read under one
+NIC-access grab (NIC-access regions are dropped without it). Collectors:
+internal (SMEM) and DRAM monitor buffers with their monitor-pointer header
+(per-family `mon_*_regs`), LMAC/UMAC error tables, special device memory,
+device memory, periphery MAC/PHY (WMAL indirect)/MAC range/PHY range/SNPS
+DPHYIP, CSR, PCI config space (built-in only), DBGI SRAM, paging blocks
+and the response/notification packet when one is given. The file is
+Linux's: `iwl_fw_ini_dump_file_hdr` (barker 0x14789633), the dump-info
+TLV (time point, reason, versions from ALIVE, `CSR_HW_REV` type/step,
+`CSR_HW_RF_ID` fields, monitor mode, regions mask, build tag, debug
+config names), then one TLV per collected region. Built in, the dump
+becomes `/sys/kernel/debug/iwlwifi/<pci device>/devcoredump` (read-only,
+`CAP_SYSLOG`, one dump per device kept for devcoredump's 5 minutes, a
+newer dump dropped meanwhile); the module logs its size. Both builds
+collect.
+
+**Not covered.** TXF/RXF and DRAM_IMR regions; the reset handshake
+(`RESET_DURING_ASSERT`, `SPLIT_DUMP_RESET`: all regions are read in one
+pass); the consecutive-trigger window, dump delay and the worker queue
+(collection is synchronous); stop/restart of recording,
+`DUMP_COMPLETE_CMD`, `reset_fw` policy (NARF always restarts) and the
+NMI for `STOP_FW_ONLY`; triggers at the other time points (§3.185); the
+Bz CNVI MAC step (`hw_step` is `CSR_HW_REV & 0xf`); devcoredump's
+write-to-delete; the legacy (non-ini) `iwl_fw_error_dump`. Tests
+(unexecuted): `smoke_iwl_fw_ini_dump_file_layout`,
+`smoke_iwl_fw_ini_dump_collection_rules`
+(`drivers/wireless/iwlwifi/fw_dump`).
+
 ## 4. References
 
 - Linux `drivers/net/wireless/intel/iwlwifi/`

@@ -40,6 +40,7 @@ pub(in crate::iwlwifi) mod tp {
     pub const FW_ASSERT: u32 = 4;
     pub const FW_HW_ERROR: u32 = 5;
     pub const PERIODIC: u32 = 10;
+    pub const HOST_ALIVE_TIMEOUT: u32 = 13;
     pub const NUM: u32 = 32;
 }
 

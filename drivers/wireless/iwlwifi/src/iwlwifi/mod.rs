@@ -193,6 +193,9 @@ mod sc_mlo_assoc;
 mod smps;
 mod twt;
 mod debug_ini;
+mod fw_ini_dump;
+#[cfg(feature = "builtin")]
+mod fw_coredump;
 pub use sc_mlo_assoc::MldLinkCandidate;
 #[cfg(feature = "builtin")]
 mod led;

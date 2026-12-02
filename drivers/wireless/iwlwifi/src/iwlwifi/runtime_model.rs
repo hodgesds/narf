@@ -319,6 +319,7 @@ pub(in crate::iwlwifi) fn create_for_format(
                 prepare: None,
                 phy_config: 0,
                 _sections: Vec::new(),
+                paging: 0,
             },
             data: vec![queue],
             debug: None,

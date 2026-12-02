@@ -4,6 +4,7 @@
 //! `Resources` so the fragments outlive any device DMA and survive a
 //! restart, and Linux's `_iwl_dbg_tlv_time_point` actions on the device.
 use super::super::debug_ini::{self, location, tp, ConfigOp, Family, Gen2Destination, Ini};
+use super::super::fw_ini_dump::{self, DumpIo, FwVersions};
 use super::*;
 use alloc::{boxed::Box, vec::Vec};
 
@@ -23,6 +24,10 @@ const SCRATCH_HWM_CFG: usize = 32;
 pub(in crate::iwlwifi) struct DebugIni {
     pub(super) ini: Ini,
     frags: [Vec<DmaBuffer>; debug_ini::ALLOCATION_NUM],
+    /// `fwrt->dump.fw_ver` of the running image (ALIVE).
+    pub(super) versions: FwVersions,
+    /// `fw->human_readable` for the dump info.
+    build_tag: [u8; 64],
 }
 
 impl core::fmt::Debug for DebugIni {
@@ -44,11 +49,17 @@ impl DebugIni {
     /// `iwl_dbg_tlv_alloc` over the image's TLVs with the default
     /// `enable_ini`; `None` while no TLV was taken.
     #[inline(never)]
-    fn load(api: &super::super::firmware_api::FirmwareApi<'_>) -> Option<Box<Self>> {
-        let ini = Ini::load(&api.debug_tlvs, debug_ini::ENABLE_INI)?;
+    fn load(parsed: &ParsedUcode<'_>) -> Option<Box<Self>> {
+        let ini = Ini::load(&parsed.api.debug_tlvs, debug_ini::ENABLE_INI)?;
+        let mut build_tag = [0; 64];
+        let tag = parsed.header.human_readable.as_bytes();
+        let len = tag.len().min(build_tag.len());
+        build_tag[..len].copy_from_slice(&tag[..len]);
         Some(Box::new(Self {
             ini,
             frags: Default::default(),
+            versions: FwVersions::default(),
+            build_tag,
         }))
     }
 
@@ -173,7 +184,7 @@ impl Hardware {
             return;
         }
         if self.resources.debug.is_none() {
-            self.resources.debug = DebugIni::load(&parsed.api);
+            self.resources.debug = DebugIni::load(parsed);
         }
         let family = self.debug_family();
         let frag_support = self.firmware_capa(debug_ini::CAPA_DRAM_FRAG);
@@ -297,20 +308,220 @@ impl Hardware {
     /// otherwise). Host commands are not sent: the transport is in error
     /// (`STATUS_FW_ERROR` fails them in Linux).
     pub(super) fn debug_error_time_point(&mut self, hw_error: bool) {
+        self.debug_sync_time_point(if hw_error {
+            tp::FW_HW_ERROR
+        } else {
+            tp::FW_ASSERT
+        });
+    }
+
+    /// `_iwl_dbg_tlv_time_point(.., sync)` where the firmware cannot take
+    /// commands (the error time points, `HOST_ALIVE_TIMEOUT`): collect
+    /// the active triggers' dumps, then apply the config sets.
+    #[inline(never)]
+    pub(super) fn debug_sync_time_point(&mut self, point: u32) {
         #[cfg(any(test, feature = "kernel-test"))]
         if model::is_model(self) {
             return;
         }
-        let point = if hw_error {
-            tp::FW_HW_ERROR
-        } else {
-            tp::FW_ASSERT
-        };
+        self.debug_collect(point);
         let Some(debug) = self.resources.debug.as_deref_mut() else {
             return;
         };
         let ops = debug.ini.configs(point);
         let dbgc1 = debug.first(debug_ini::DBGC1);
         self.apply_debug_config(&ops, dbgc1);
+    }
+
+    /// `iwl_trans_read_prph` (no grab): the family's address mask.
+    fn debug_read_prph(&mut self, address: u32) -> u32 {
+        if self.format == rx_rfh::CompletionFormat::Qu {
+            super::super::transport::prph_read(&mut self.mmio, address)
+        } else {
+            self.mmio.write(
+                super::super::regs::HBUS_TARG_PRPH_RADDR,
+                (address & 0x00ff_ffff) | (3 << 24),
+            );
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            self.mmio.read(super::super::regs::HBUS_TARG_PRPH_RDAT)
+        }
+    }
+
+    /// `iwl_dbg_tlv_tp_trigger` (sync) with `iwl_fw_dbg_ini_collect` and
+    /// `iwl_fw_dbg_collect_sync`: each active trigger of the time point
+    /// with occurrences left fires once and its ini dump (fw_ini_dump.rs)
+    /// becomes the device's error dump file.
+    fn debug_collect(&mut self, point: u32) {
+        // "Device is not enabled - cannot dump error".
+        if !self.armed {
+            return;
+        }
+        let Some(mut debug) = self.resources.debug.take() else {
+            return;
+        };
+        let hw_rev = self.mmio.read(super::super::regs::CSR_HW_REV);
+        let facts = fw_ini_dump::Facts {
+            family: self.debug_family(),
+            hw_rev,
+            hw_step: hw_rev & 0xf,
+            hw_rf_id: self.mmio.read(CSR_HW_RF_ID),
+            versions: debug.versions,
+            build_tag: debug.build_tag,
+        };
+        for index in 0..debug.ini.active_triggers(point).len() {
+            let node = &mut debug.ini.active_triggers_mut(point)[index];
+            let occurrences = u32::from_le_bytes(node[24..28].try_into().unwrap());
+            if occurrences == 0 {
+                continue;
+            }
+            node[24..28].copy_from_slice(&(occurrences - 1).to_le_bytes());
+            let trigger = node.clone();
+            {
+                use core::fmt::Write;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "iwlwifi: WRT: Collecting data: ini trigger {point} fired (delay=0ms)."
+                );
+            }
+            let mut view = DumpView {
+                hw: self,
+                debug: &debug,
+                held: None,
+            };
+            if let Some(file) = fw_ini_dump::file_gen(&debug.ini, &trigger, None, &facts, &mut view)
+            {
+                self.publish_error_dump(file);
+            }
+        }
+        self.resources.debug = Some(debug);
+    }
+
+    /// `dev_coredumpsg`: the device's dump file (fw_coredump.rs); the
+    /// module has no file surface and logs the size.
+    fn publish_error_dump(&self, file: Vec<u8>) {
+        #[cfg(feature = "builtin")]
+        {
+            let name = match self.device.addr {
+                narf_bus::BusAddr::Pcie(a) => alloc::format!(
+                    "{:04x}:{:02x}:{:02x}.{:x}",
+                    a.segment,
+                    a.bus,
+                    a.device,
+                    a.function
+                ),
+                _ => alloc::string::String::from("iwlwifi"),
+            };
+            super::super::fw_coredump::publish(name, file);
+        }
+        #[cfg(not(feature = "builtin"))]
+        {
+            use core::fmt::Write;
+            let _ = writeln!(
+                narf_console::Writer,
+                "iwlwifi: firmware error dump (not exported): {} bytes",
+                file.len()
+            );
+        }
+    }
+}
+
+/// `CSR_HW_RF_ID`; `HBUS_TARG_MEM_RADDR`, `HBUS_TARG_MEM_RDAT`.
+const CSR_HW_RF_ID: u32 = 0x09c;
+const HBUS_TARG_MEM_RADDR: u32 = 0x40c;
+const HBUS_TARG_MEM_RDAT: u32 = 0x41c;
+
+fn read_dma(buffer: &DmaBuffer, out: &mut [u8]) {
+    let count = out.len().min(buffer.len());
+    // SAFETY: `count` is within both buffers; the coherent buffer is this
+    // transport's, read as Linux memcpy()s it while the firmware is halted.
+    unsafe { core::ptr::copy_nonoverlapping(buffer.as_mut_ptr(), out.as_mut_ptr(), count) };
+}
+
+/// The dump's device access (`fw_ini_dump::DumpIo`).
+struct DumpView<'a> {
+    hw: &'a mut Hardware,
+    debug: &'a DebugIni,
+    held: Option<bool>,
+}
+
+impl DumpIo for DumpView<'_> {
+    fn grab_nic_access(&mut self) -> bool {
+        self.held = self.hw.grab_nic_access();
+        self.held.is_some()
+    }
+    fn release_nic_access(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.hw.release_nic_access(held);
+        }
+    }
+    fn read_mem(&mut self, address: u32, out: &mut [u8]) {
+        self.hw.mmio.write(HBUS_TARG_MEM_RADDR, address);
+        for chunk in out.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&self.hw.mmio.read(HBUS_TARG_MEM_RDAT).to_le_bytes());
+        }
+    }
+    fn read_prph(&mut self, address: u32) -> u32 {
+        self.hw.debug_read_prph(address)
+    }
+    fn write_prph(&mut self, address: u32, value: u32) {
+        self.hw.debug_write_prph(address, value);
+    }
+    fn read_umac_prph(&mut self, address: u32) -> u32 {
+        let offset = if self.hw.format == rx_rfh::CompletionFormat::Qu {
+            0
+        } else {
+            super::super::regs::UMAC_PRPH_OFFSET
+        };
+        self.hw.debug_read_prph(address.wrapping_add(offset))
+    }
+    fn read32(&mut self, address: u32) -> u32 {
+        self.hw.mmio.read(address)
+    }
+    fn read_config32(&mut self, offset: u32) -> Option<u32> {
+        #[cfg(feature = "builtin")]
+        {
+            let offset = u16::try_from(offset).ok()?;
+            let (cap, device) = (&self.hw.cap, &self.hw.device);
+            super::super::mmio::invoke(cap, || narf_bus::pci::read_config32(cap, device, offset))
+                .ok()?
+                .ok()
+        }
+        #[cfg(not(feature = "builtin"))]
+        {
+            let _ = offset;
+            None
+        }
+    }
+    fn udelay(&mut self, us: u32) {
+        let deadline = narf_time::Deadline::after_ns(u64::from(us) * 1000);
+        while !deadline.expired() {
+            core::hint::spin_loop();
+        }
+    }
+    fn monitor(&self, alloc_id: usize) -> Vec<(u64, u32)> {
+        if alloc_id < debug_ini::ALLOCATION_NUM {
+            self.debug.spans(alloc_id)
+        } else {
+            Vec::new()
+        }
+    }
+    fn copy_monitor(&self, alloc_id: usize, index: usize, out: &mut [u8]) {
+        if let Some(buffer) = self.debug.frags.get(alloc_id).and_then(|f| f.get(index)) {
+            read_dma(buffer, out);
+        }
+    }
+    fn paging(&self) -> Vec<u32> {
+        self.hw
+            .resources
+            .boot
+            .paging_blocks()
+            .iter()
+            .map(|b| b.len() as u32)
+            .collect()
+    }
+    fn copy_paging(&self, index: usize, out: &mut [u8]) {
+        if let Some(buffer) = self.hw.resources.boot.paging_blocks().get(index) {
+            read_dma(buffer, out);
+        }
     }
 }

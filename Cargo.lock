@@ -3012,6 +3012,7 @@ dependencies = [
  "narf-drivers-wireless-core",
  "narf-drivers-wireless-iwlmei",
  "narf-efi",
+ "narf-filesystem",
  "narf-firmware",
  "narf-firmware-smbios",
  "narf-interrupts",

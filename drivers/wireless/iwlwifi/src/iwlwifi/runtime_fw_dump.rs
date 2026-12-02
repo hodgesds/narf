@@ -32,6 +32,10 @@ impl Hardware {
     ) {
         let mvm = self.format != rx_rfh::CompletionFormat::Bz;
         tables.alive(alive, mvm);
+        // iwl_fwrt_update_fw_versions for the ini dump info.
+        if let Some(debug) = self.resources.debug.as_deref_mut() {
+            debug.versions = super::super::fw_ini_dump::FwVersions::from_alive(alive);
+        }
         let platform = self.thermal.get_or_insert_with(Default::default);
         platform.error_tables = tables;
         platform.fw_version = fw_version;

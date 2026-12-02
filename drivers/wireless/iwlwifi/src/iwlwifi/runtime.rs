@@ -425,9 +425,17 @@ pub struct BootImage {
     prepare: Option<super::gen2_prepare::Owner>,
     phy_config: u32,
     _sections: Vec<DmaBuffer>,
+    /// The trailing `_sections` after the paging separator
+    /// (`trans->init_dram.paging`, CSS block first).
+    paging: usize,
 }
 
 impl BootImage {
+    /// `trans->init_dram.paging` for the ini paging region.
+    pub(super) fn paging_blocks(&self) -> &[DmaBuffer] {
+        &self._sections[self._sections.len() - self.paging..]
+    }
+
     pub fn set_pnvm(&mut self, chunks: &[&[u8]], fragmented: bool) -> Result<(), &'static str> {
         if chunks.is_empty() || chunks.len() > 64 {
             return Err("invalid PNVM chunks");
@@ -492,6 +500,12 @@ impl BootImage {
         let context = dma_alloc(boot_context::CONTEXT_BYTES)?;
         let mut scratch_bytes = boot_context::scratch(hw_rev, rx.free.dma_addr().raw());
         let mut sections = Vec::with_capacity(map.len());
+        // The paging map follows the UMAC and LMAC maps.
+        let paging_map = boot_context::DRAM_MAP_OFFSET + 2 * boot_context::DRAM_ENTRIES * 8;
+        let paging = map
+            .iter()
+            .filter(|(_, offset)| *offset >= paging_map)
+            .count();
         for (index, offset) in map {
             let payload = parsed.rt_sections[index].payload;
             let buffer = dma_alloc(payload.len())?;
@@ -522,6 +536,7 @@ impl BootImage {
             prepare: None,
             phy_config: parsed.api.phy_config,
             _sections: sections,
+            paging,
         })
     }
     fn gen2(
@@ -544,6 +559,11 @@ impl BootImage {
         let mut bytes =
             super::context_v1::header(hw_rev, queues).map_err(|_| "invalid Gen2 boot queues")?;
         let map = super::context_v1::section_map(parsed).map_err(|_| "invalid Gen2 sections")?;
+        let paging_map = super::context_v1::DRAM_OFFSET + 2 * super::context_v1::DRAM_ENTRIES * 8;
+        let paging = map
+            .iter()
+            .filter(|(_, offset)| *offset >= paging_map)
+            .count();
         let mut sections = Vec::with_capacity(map.len());
         for (index, offset) in map {
             let payload = parsed.rt_sections[index].payload;
@@ -575,6 +595,7 @@ impl BootImage {
             prepare: Some(super::gen2_prepare::Owner::default()),
             phy_config: parsed.api.phy_config,
             _sections: sections,
+            paging,
         })
     }
 }
@@ -1299,7 +1320,14 @@ impl Hardware {
     async fn finish_boot(&mut self, parsed: &ParsedUcode<'_>) -> Result<[u8; 6], &'static str> {
         use super::regs::*;
         self.eht_source = None;
-        let alive = self.wait_notification(0, 1, 2000).await?;
+        let alive = match self.wait_notification(0, 1, 2000).await {
+            // iwl_m{vm,ld}: an ALIVE timeout collects HOST_ALIVE_TIMEOUT.
+            Err(e) if e == "firmware notification timed out" => {
+                self.debug_sync_time_point(super::debug_ini::tp::HOST_ALIVE_TIMEOUT);
+                return Err(e);
+            }
+            other => other?,
+        };
         // iwl_pcie_check_hw_rf_kill at firmware start. Unified images run
         // in RF-kill (`run_in_rfkill`); the state goes to cfg80211.
         self.read_hw_rfkill();
