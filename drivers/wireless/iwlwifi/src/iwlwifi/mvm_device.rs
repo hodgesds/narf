@@ -129,6 +129,7 @@ struct State {
     ap: Option<Box<super::ap_session::Session>>,
     ap_probes: alloc::collections::VecDeque<Vec<u8>>,
     ap_pending: Option<super::progress::PendingTx<Frame>>,
+    monitor: Option<Box<super::monitor_session::Session>>,
 }
 enum Operation {
     StartScheduled(Box<scheduled::Start>),
@@ -183,6 +184,7 @@ pub(super) struct Device {
     p2p_capable: bool,
     p2p: super::device::p2p::Host,
     ap_host: super::ap_host::Host,
+    monitor: Box<super::monitor_session::Host>,
     ap_stopped: AtomicBool,
     ap_cleanup: AtomicBool,
     scan_generation: Arc<super::scheduled_epoch::Epoch>,
@@ -404,6 +406,7 @@ impl Device {
                     .map(|version| version.1),
                 None | Some(1 | 99)
             );
+        let monitor = Self::monitor_host(&owner);
         let stopping = Arc::new(AtomicBool::new(false));
         owner.bind_station_stop(stopping.clone());
         Ok(Arc::new_cyclic(|me| Self {
@@ -418,6 +421,7 @@ impl Device {
                 ap: None,
                 ap_probes: alloc::collections::VecDeque::new(),
                 ap_pending: None,
+                monitor: None,
             }),
             control: Mutex::new(None),
             radio_control: Arc::new(narf_wireless::ap_control::ExclusiveControl::new()),
@@ -429,6 +433,7 @@ impl Device {
             p2p_capable,
             p2p: super::device::p2p::Host::new(),
             ap_host: super::ap_host::Host::new(),
+            monitor,
             ap_stopped: AtomicBool::new(true),
             ap_cleanup: AtomicBool::new(false),
             scan_generation: Arc::new(super::scheduled_epoch::Epoch::new()),
@@ -561,7 +566,7 @@ impl Device {
         if self.p2p.active() && !matches!(operation, Operation::Recover) {
             return Err("MVM control busy");
         }
-        if matches!(self.current_iftype(), 3 | 9)
+        if matches!(self.current_iftype(), 3 | 6 | 9)
             && !matches!(
                 operation,
                 Operation::Recover | Operation::Suspend | Operation::Close
@@ -837,6 +842,7 @@ impl Device {
         if self.suspended.load(Ordering::Acquire) {
             return Ok(());
         }
+        self.monitor_hold().await;
         self.p2p
             .stop_retained()
             .await
@@ -901,6 +907,7 @@ impl Device {
         let result = self.recover_failed().await;
         if result.is_ok() {
             self.suspended.store(false, Ordering::Release);
+            self.monitor_release();
         }
         result
     }
@@ -1175,6 +1182,10 @@ impl Device {
         output
     }
     fn step_native(&self, cx: Option<&mut Context<'_>>) -> Vec<(Vec<u8>, Publication)> {
+        if self.current_iftype() == super::monitor_wire::IFTYPE {
+            self.monitor_step(cx);
+            return Vec::new();
+        }
         if matches!(self.current_iftype(), 3 | 9) {
             return self.ap_step(cx);
         }
@@ -1500,7 +1511,7 @@ impl Device {
         loop {
             let mut activity = super::iwl_msix::Activity::new(
                 self.irq,
-                if matches!(self.current_iftype(), 3 | 9) || self.p2p.active() {
+                if matches!(self.current_iftype(), 3 | 6 | 9) || self.p2p.active() {
                     1
                 } else {
                     20
@@ -1578,13 +1589,34 @@ impl WirelessNetIface for Device {
         mode: u32,
         mac: Option<[u8; 6]>,
     ) -> Result<Arc<dyn WirelessNetIface>, WirelessError> {
+        // iwlwifi's interface limits never pair a monitor with another vif.
+        if self.current_iftype() == super::monitor_wire::IFTYPE {
+            return Err(WirelessError::Busy);
+        }
         self.new_p2p_control(authority, name, mode, mac).await
     }
     fn current_iftype(&self) -> u32 {
         self.mode.load(Ordering::Acquire)
     }
     fn set_iftype(&self, mode: u32) -> Result<(), WirelessError> {
+        if mode == super::monitor_wire::IFTYPE
+            || self.current_iftype() == super::monitor_wire::IFTYPE
+        {
+            self.monitor_set_mode(mode)?;
+            if matches!(mode, 2 | 6) {
+                return Ok(());
+            }
+        }
         self.ap_set_mode(mode)
+    }
+    fn validate_monitor_flags(&self, flags: u32) -> Result<(), WirelessError> {
+        self.monitor_validate_flags(flags)
+    }
+    fn set_monitor_channel(
+        &self,
+        channel: narf_wireless::monitor::Channel,
+    ) -> Result<(), WirelessError> {
+        self.monitor_set_channel(channel)
     }
     fn supports_ap(&self) -> bool {
         self.ap_capable
@@ -1975,6 +2007,10 @@ impl WirelessNetIface for Device {
                 WirelessModes::P2P
             } else {
                 WirelessModes::empty()
+            } | if self.monitor.capable {
+                WirelessModes::MONITOR
+            } else {
+                WirelessModes::empty()
             },
             hw_caps: HwCaps {
                 ht_supported: !matches!(self.current_iftype(), 3 | 8 | 9) && self.ht20,
@@ -2293,6 +2329,8 @@ mod scheduled;
 
 #[path = "mvm_ap_device.rs"]
 mod ap;
+#[path = "mvm_monitor_device.rs"]
+mod monitor;
 #[path = "mvm_p2p_device.rs"]
 mod p2p;
 

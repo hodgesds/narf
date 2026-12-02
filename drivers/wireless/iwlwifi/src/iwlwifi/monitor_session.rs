@@ -12,6 +12,34 @@ use super::{
     runtime::Hardware,
     station_api,
 };
+use core::sync::atomic::AtomicBool;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_wireless::monitor::Channel;
+
+/// Netdev-side monitor state shared by the Gen2 and Gen3 netdevs: the
+/// selected channel (`local->monitor_chanreq`) and the capture generation.
+pub(super) struct Host {
+    pub capable: bool,
+    pub channel: IrqSafeSpinLock<Option<Channel>>,
+    pub token: IrqSafeSpinLock<Option<narf_net::iface::MonitorRxToken>>,
+    /// A native start failed for this administrative UP. Retry only after
+    /// DOWN or a new channel selection, never in a pump loop.
+    pub refused: AtomicBool,
+    /// System suspend holds the listener down until resume.
+    pub held: AtomicBool,
+}
+
+impl Host {
+    pub fn new(capable: bool) -> Self {
+        Self {
+            capable,
+            channel: IrqSafeSpinLock::new(None),
+            token: IrqSafeSpinLock::new(None),
+            refused: AtomicBool::new(false),
+            held: AtomicBool::new(false),
+        }
+    }
+}
 
 /// The firmware command consumers this owner drives: MAC_CONFIG,
 /// LINK_CONFIG and PHY_CONTEXT at the versions the retained AP/station
@@ -32,10 +60,12 @@ pub(super) fn supported(hw: &Hardware) -> bool {
         && super::sc_he::rates_version(hw).is_some()
 }
 
-/// The live listener. Its station queue (`mon_sta.queue_id`) is retired
-/// with the transport; no injection producer exists (see spec §3.110).
+/// The live listener. Its station queue (`mon_sta.queue_id`, Gen2
+/// `snif_queue`) is retired with the transport.
 pub(super) struct Session {
     pub capture: Capture,
+    /// The monitor station's TID-8 queue.
+    pub queue: u16,
 }
 
 impl Session {
@@ -86,9 +116,9 @@ impl Session {
         )
         .await?;
         hw.ap_peer(&monitor_wire::station(0)).await?;
-        hw.allocate_tx(0, monitor_wire::TID).await?;
+        let queue = hw.allocate_tx(0, monitor_wire::TID).await?;
         hw.source_fence()?.invoke(|| Ok(()))?;
-        Ok(Self { capture })
+        Ok(Self { capture, queue })
     }
 }
 

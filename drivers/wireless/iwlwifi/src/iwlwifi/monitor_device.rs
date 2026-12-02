@@ -5,32 +5,13 @@
 //! selected channel (`local->monitor_chanreq`), starts the native listener
 //! when the interface is administratively UP and publishes radiotap only
 //! to AF_PACKET. RX metadata follows mld/rx.c or mvm/rxmq.c.
+pub(super) use super::super::monitor_session::Host;
 use super::super::{
     monitor_session::{self, Session},
     monitor_wire,
 };
 use super::*;
 use narf_wireless::monitor::Channel;
-
-pub(super) struct Host {
-    pub capable: bool,
-    channel: IrqSafeSpinLock<Option<Channel>>,
-    token: IrqSafeSpinLock<Option<narf_net::iface::MonitorRxToken>>,
-    /// A native start failed for this administrative UP. Retry only after
-    /// DOWN or a new channel selection, never in a pump loop.
-    refused: AtomicBool,
-}
-
-impl Host {
-    pub fn new(capable: bool) -> Self {
-        Self {
-            capable,
-            channel: IrqSafeSpinLock::new(None),
-            token: IrqSafeSpinLock::new(None),
-            refused: AtomicBool::new(false),
-        }
-    }
-}
 
 impl Device {
     pub(super) fn monitor_capable(hardware: &Hardware) -> bool {

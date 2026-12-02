@@ -12,6 +12,8 @@ pub enum Phase {
     Configured,
     PreparingAp,
     ApActive,
+    PreparingMonitor,
+    MonitorActive,
     Scanning,
     ReadingSharedMemory,
     PreparingChannel,
@@ -302,6 +304,10 @@ pub type PowerStatus = power::PowerStatus;
 #[cfg(feature = "builtin")]
 pub(super) use power::feature as feature_bits;
 pub(super) use power::Emission as PowerEmission;
+
+#[cfg(feature = "builtin")]
+#[path = "mvm_monitor.rs"]
+pub(super) mod monitor;
 
 #[path = "mvm_link.rs"]
 mod link;

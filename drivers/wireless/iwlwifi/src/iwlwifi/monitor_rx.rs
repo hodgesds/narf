@@ -22,8 +22,7 @@ pub(super) enum Decoder {
 /// v3 (64 octets, AX210 and later).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Layout {
-    /// The Gen2 (API77) listener owner is not implemented yet.
-    #[cfg_attr(not(any(test, feature = "kernel-test")), allow(dead_code))]
+    /// The 22000 (API77) listener (mvm_monitor.rs).
     V1,
     V3,
 }

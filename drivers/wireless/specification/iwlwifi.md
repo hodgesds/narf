@@ -5714,10 +5714,46 @@ link layer, so the allocated monitor queue carries nothing),
 `PHY_AIR_SNIFFER_NOTIF` (MLD U-SIG/EHT/VHT/HE-MU details),
 `RX_NO_DATA_NOTIF` no-PSDU captures, `NL80211_EXT_FEATURE_MU_MIMO_AIR_SNIFFER`
 and the debugfs sniffer AID/PTP timestamps, transmit-status monitor copies,
-the Gen2 (API77) listener and the `iwlwifi.ko` module. Kernel tests
+the Gen2 (API77) listener (now §3.111) and the `iwlwifi.ko` module. Kernel tests
 (`drivers/wireless/iwlwifi/monitor`, `wireless/monitor`) cover the radiotap
 layouts and descriptor decoding only and are not yet executed.
 
+
+### 3.111 Gen2 (API77) monitor listener (implementation, validation pending)
+
+Linux: the 22000 firmware runs mvm with the MLD-API MAC/LINK commands
+(`iwl_mvm_mld_mac_ctxt_cmd_listener`, `__iwl_mvm_mld_assign_vif_chanctx`).
+Its captured API77 tables carry no `STA_CONFIG_CMD`, so the sniffer station
+is mvm/sta.c `iwl_mvm_add_snif_sta` → `iwl_mvm_add_int_sta_common`:
+ADD_STA v12, STA_MODE_ADD, MAC 0, no address, `IWL_STA_GENERAL_PURPOSE`
+(STATION_TYPE_BCAST_MGMT), all TIDs TX-disabled, then its TID-8 queue
+(`iwl_mvm_tvqm_enable_txq`, `IWL_MAX_TID_COUNT`).
+
+**NARF.** `mvm_monitor.rs` (retained `Owner`) and `mvm_monitor_device.rs`
+(netdev) mirror the Gen3 owner of §3.110: down-only role switch with the
+radiotap link layer, cfg80211's default chandef, `set_monitor_channel`
+validated by the shared `monitor_wire::Plan` against the actual NVM, and on
+administrative UP: the inactive MAC/link/DQA/awake preparation and MCC
+receipt (`prepare_scan`), every subchannel valid with its NVM 40/80/160 MHz
+flag in the current MCC (or non-LAR NVM) map, default link/MAC removal,
+LISTENER `MAC_CONFIG` v1 (no link-less HE), `LINK_CONFIG` add, legacy
+`PHY_CONTEXT` v1/v2 with width and `iwl_mvm_get_ctrl_pos` plus RLC v2,
+link activation, the ADD_STA sniffer station (ADD_STA_SUCCESS required) and
+`SCD_QUEUE_CONFIG` TID 8. Only after those receipts does the `narf_net`
+capture generation begin (`Phase::MonitorActive`). DOWN, role change,
+failure or system suspend (held until resume) retire the generation and run
+the AP owner's transport stop; the next listener or station operation
+restarts the firmware through `Operation::Recover`. Captures use the
+`iwl_rx_mpdu_desc_v1` (48-octet) geometry with mvm/rxmq.c metadata and rate
+format v2 (`mvm->fw_rates_ver` from mvm/ops.c, `sc_he::mvm_rates_version`).
+Gating: the validated legacy station/PHY tuple (`ap_gen2_wire::Adapter`),
+PHY_CONTEXT v1/v2, queue config v3 and rates v2; `WirelessModes::MONITOR`
+is advertised only then. 6 GHz does not exist on these parts.
+
+**Not covered.** As in §3.110 (injection is §3.112), plus `iwlwifi.ko`.
+Tests (`drivers/wireless/iwlwifi/monitor`, unexecuted):
+`smoke_iwl_mvm_monitor_snif_station_layout`,
+`smoke_iwl_mvm_monitor_span_matches_ctrl_pos`.
 
 ## 4. References
 

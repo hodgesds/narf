@@ -34,6 +34,20 @@ impl ChannelContext {
             span: None,
         }
     }
+    /// PHY_CONTEXT v1/v2 is the only consumer [`Self::command`] encodes.
+    pub(super) fn monitor_supported(&self) -> bool {
+        matches!(self.version, 1 | 2)
+    }
+    /// The monitor channel context (`iwl_mvm_phy_ctxt_add` for the monitor
+    /// chanctx) and its RLC v2 companion, as for a station context.
+    pub(super) fn monitor_commands(
+        &self,
+        primary: u8,
+        span: Option<super::phy::Span>,
+        nvm: &Nvm,
+    ) -> Result<(Vec<u8>, Option<[u8; 32]>), &'static str> {
+        Ok((self.command(1, primary, span, nvm)?, self.rlc_command(nvm)))
+    }
     fn rlc_command(&self, nvm: &Nvm) -> Option<[u8; 32]> {
         if self.rlc_version != 2 {
             // Linux mvm/phy-ctxt.c sends only v2. Earlier versions keep RX
